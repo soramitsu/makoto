@@ -381,6 +381,37 @@ contents and completed results. The service proof uses a separate
 reference schedule. Correspondence with the Windows runtime remains
 open.
 
+[The timed replay](../formal/lean/audit/S1/HostTypedClockPrefixWindows.lean)
+uses the same pair of releases. It distinguishes a service
+handoff from an ordinary return or a resource refusal. For an
+ordinary call it records the host replies and allocation choices.
+The singleton scheduler replays the compatible prefix on both
+cursors. A conflicting sleep reports the first incompatible
+wake code or deadline. Echo's handoff uses the reference
+drivers and has its own proof obligations.
+
+[The packet check](../formal/lean/audit/S1/HostTypedBindingsPosition.lean)
+recomputes the Core digest, the ordered release base and each
+certificate address. It requires a single toolchain build per
+target across the 15 packages. [The release reader](../formal/lean/audit/S1/HostTypedRelease.lean)
+checks the supplied Makoto prelude and regenerates the definition
+and goal text for the supported fragment. Signatures and reviewer
+policy are checked separately.
+
+[Entry safety](../formal/lean/audit/S1/HostTypedReleaseMain.lean)
+starts at the entry named by Core. All 15 packages start without a
+caller contract. Thirteen require a return with sufficient resources.
+Gate and Echo allow continued service. Echo uses the reference
+scheduler. This does not establish safe execution for every host
+implementation or every Core program.
+
+[The Echo launch](../formal/lean/audit/S1/HostTypedDetachWindows.lean)
+covers the two initial allocations and the first checked reply.
+At sufficient depth, a single budget of 66 steps lets the parent
+detach the granted worker or reach the socket close after refusal.
+Any smaller step allowance faults on the same scheduler stream.
+This result starts the replay at tick 57 after both allocations.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,

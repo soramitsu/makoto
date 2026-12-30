@@ -111,11 +111,12 @@ if [ "$paired" != no ]; then
         if [ "$family" = Echo ]; then family=EchoRows; fi
         cp "$checked/${family}Checked.lean" "$tree/"
     done
-    echo HostFuelWindows >"$work/roots"
+    printf '%s\n' HostFuelWindows HostTypedRelease >"$work/roots"
     "$S1_PACKAGE" layers "$work/roots" "$here" "$tree" >"$work/layers"
     bash "$here/../../../native/s1_package/reuse.sh" "$tree" "$work/layers" "$checked"
     probe=HostMixedShutdownWindowsProbe
     cp "$here/$probe.lean" "$here/$probe.expected" "$work/"
+    cp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
     for package in $packages; do cp "$inputs/$package.json" "$work/inputs/"; done
     stage_pair stage
     (
@@ -123,10 +124,11 @@ if [ "$paired" != no ]; then
         ulimit -s "$(ulimit -H -s)"
         export LEAN_PATH="$tree" LEAN_NUM_THREADS=1
         lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" \
-            inputs x86_64 aarch64 >paired.results
+            inputs x86_64 aarch64 --prelude Prelude.lean >paired.results
     )
     for package in $packages; do cmp "$inputs/$package.json" "$work/inputs/$package.json"; done
     stage_pair verify
+    cmp "$here/../../Makoto/Prelude.lean" "$work/Prelude.lean"
     cmp "$here/$probe.lean" "$work/$probe.lean"
     cmp "$here/$probe.expected" "$work/$probe.expected"
     cmp "$work/$probe.expected" "$work/paired.results"

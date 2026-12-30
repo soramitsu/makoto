@@ -128,4 +128,31 @@ deadlock and rejected operations. This is a model of task control.
 It does not establish that Windows follows the model. The probe
 uses a scan depth of 64. It rejects a missing Echo entry, a missing
 worker body and zero scan depth.
+
+[Timed replay](../../lean/audit/S1/HostTypedClockPrefixWindows.lean)
+imports the same paired checker. It covers completed host calls,
+resource refusal with a live execution prefix and the distinct
+service handoff. A scheduler conflict at a sleep is explicit.
+Use [the Files probe](../../lean/audit/S1/HostTypedClockPrefixProbe.lean)
+to check the fuel, step and depth boundaries.
+
+The paired replay also checks the [Core, ordered base and certificate
+digests](../../lean/audit/S1/HostTypedBindingsPair.lean), compares the
+two build labels across the suite and runs the [constructor and launch
+check](../../lean/audit/S1/HostTypedDetachWindows.lean) at the residual
+entry. [The entry theorem](../../lean/audit/S1/HostTypedReleaseMain.lean)
+uses the entry selected by Core. For both targets the reader compares
+the prelude to `formal/lean/Makoto/Prelude.lean` and checks the rendered
+definitions and goal statements against their release labels.
+For file, order, definition and entry controls, run the following in the staged
+directory with the same Lean environment.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedBindingsProbe.lean" inputs x86_64 aarch64
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedDefsProbe.lean" inputs x86_64 aarch64 Prelude.lean
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedMainProbe.lean" inputs
+```
 Archive provenance and operator approval remain separate checks.
