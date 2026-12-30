@@ -111,7 +111,7 @@ if [ "$paired" != no ]; then
         if [ "$family" = Echo ]; then family=EchoRows; fi
         cp "$checked/${family}Checked.lean" "$tree/"
     done
-    echo HostScheduleWindows >"$work/roots"
+    echo HostFuelWindows >"$work/roots"
     "$S1_PACKAGE" layers "$work/roots" "$here" "$tree" >"$work/layers"
     bash "$here/../../../native/s1_package/reuse.sh" "$tree" "$work/layers" "$checked"
     probe=HostMixedShutdownWindowsProbe

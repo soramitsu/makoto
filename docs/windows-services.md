@@ -369,13 +369,17 @@ Echo uses the reference service at task 10. Its [scheduler theorem](../formal/le
 covers admitted decisions in the model, including the choice to report
 a failed lock callback. It establishes neither fairness nor termination.
 
-The [entry and scheduler proof](../formal/lean/audit/S1/HostScheduleWindows.lean)
-reads the entry and checks the spawn targets from that same Core.
-For supported cooperative executions it constructs a sequence of
-task selections and replies that preserves the live stacks, task
-counter, exit or Core fault. The projection hides cell contents and
-completed results. It does not compare this model with the Windows
-runtime or cover deadlock.
+The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
+reads the entry from that same Core and requires a body for every
+spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)
+bounds the cooperative interpreter's first terminal answer by
+`8 * steps + 3` for every seed. It replays the live prefix with
+two task decisions per answer, reproduces exits and Core faults,
+and diagnoses refusals and deadlocks. Later answers leave the
+entire terminal state unchanged. The task projection hides cell
+contents and completed results. The service proof uses a separate
+reference schedule. Correspondence with the Windows runtime remains
+open.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
