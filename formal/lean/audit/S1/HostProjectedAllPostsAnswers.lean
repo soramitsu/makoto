@@ -34,12 +34,12 @@ def Returned (bytes : List UInt8) (p : Schema.Program) (f : Func) (a : HostBox.R
     (∀ c ∈ f.ensures, Specifications.Demands.Typed.Roots.Starts p m u c.prop) ∧
     ((∀ c ∈ f.ensures, OptionCases.Reads p u c.prop) ∨ Fields.Proper p u f.ensures)
 
-theorem returned (ok : verify bytes = some (p,t,ids,fid,table))
+theorem returned (ok : Judgment bytes p t ids fid table)
     (idx : p.fns[a.fid]? = some f) (body : f.body.isSome = true)
     (good : Static.Admissible p f a.args) (pre : Refinements.Precondition m p f a.args)
     (done : OptionCases.Answered bytes p f a ∨ Fields.Answered bytes p f a) :
     Returned bytes p f a := by
-  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Goal.Carriers.Live.package (checked.mp ok).1
+  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Established.package ok.1
   obtain ⟨code,has⟩ := Option.isSome_iff_exists.mp body
   rcases done with ⟨x,run,entry,trace,state,truth,reads⟩ | ⟨x,run,entry,trace,state,truth,fields⟩
   · have checkedRoots := (Specifications.Demands.Typed.Roots.inspected roots).1
@@ -52,7 +52,7 @@ theorem returned (ok : verify bytes = some (p,t,ids,fid,table))
   exact ⟨x,run,entry,trace,state,truth,fields.1,
     fun _ mem => Specifications.Demands.Typed.Roots.postcondition roots idx has good pre run mem,.inr fields.2⟩
 
-theorem answers (ok : verify bytes = some (p,t,ids,fid,table)) (law : Goal.Follows p m)
+theorem Judgment.answers (ok : Judgment bytes p t ids fid table) (law : Goal.Follows p m)
     (idx : p.fns[a.fid]? = some f) (body : f.body.isSome = true) (post : f.ensures ≠ [])
     (good : Static.Admissible p f a.args) (pre : Refinements.Precondition m p f a.args) :
     (Returned bytes p f a ∨ Typed.Mixed.Refused bytes p a) ∧
@@ -61,7 +61,7 @@ theorem answers (ok : verify bytes = some (p,t,ids,fid,table)) (law : Goal.Follo
         ∀ (other : HostLive.Machine.Obs) w fuel, threshold b ≤ fuel →
           ∀ oracle tape, Returned bytes p f
             (actual (obs := other) ⟨a.fid,a.args,b,fuel,a.next,w,a.input⟩ oracle tape)) := by
-  obtain ⟨_,_,_,_,_,_,every⟩ := package ok
+  obtain ⟨_,_,_,_,_,_,every⟩ := Judgment.package ok
   obtain ⟨_,_,_,_,_,route⟩ := every a.fid f idx body post
   rcases route with ⟨_,_,_,_,runs⟩ | runs
   · obtain ⟨safe,total⟩ := runs m law a.next a.args good (Refinements.pre pre) a.input
@@ -81,6 +81,18 @@ theorem answers (ok : verify bytes = some (p,t,ids,fid,table)) (law : Goal.Follo
   exact ⟨d,s,fun b deep long other w fuel room oracle tape =>
     returned ok idx body good pre (.inr (finish b deep long other w fuel room oracle tape))⟩
 
+theorem answers (ok : verify bytes = some (p,t,ids,fid,table)) (law : Goal.Follows p m)
+    (idx : p.fns[a.fid]? = some f) (body : f.body.isSome = true) (post : f.ensures ≠ [])
+    (good : Static.Admissible p f a.args) (pre : Refinements.Precondition m p f a.args) :
+    (Returned bytes p f a ∨ Typed.Mixed.Refused bytes p a) ∧
+    (f.mayDiverge = false → ∃ depth steps, ∀ b : Raw.Budget,
+      depth ≤ b.depth → steps ≤ b.steps →
+        ∀ (other : HostLive.Machine.Obs) w fuel, threshold b ≤ fuel →
+          ∀ oracle tape, Returned bytes p f
+            (actual (obs := other) ⟨a.fid,a.args,b,fuel,a.next,w,a.input⟩ oracle tape)) :=
+  Judgment.answers (judgment ok) law idx body post good pre
+
 #print axioms returned
+#print axioms Judgment.answers
 #print axioms answers
 end Makoto.S1.HostReserve.Projected.AllPosts

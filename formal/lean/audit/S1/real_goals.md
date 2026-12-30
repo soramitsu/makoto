@@ -7110,6 +7110,26 @@ discharge 22 more public claims. The standalone method reaches 680
 of 847 public positions. The combined audit also uses separate proofs
 for 167 public positions and five internal call laws.
 
+[Translation from Core](WindowsSourceGoals.lean) regenerates a packet
+for the accepted Windows fragment and checks the five local call laws
+against their definitions. [Soundness](WindowsSourceSound.lean) uses
+validity of the public claims as its sole logical premise after translation.
+The proof takes no certificates, solver outcome or archive. Correctness
+names the unique decoded program, its typed frames and recursive calls,
+ordinary call behavior on admissible inputs within the bounds, service
+safety and progress from handoff, and a live cooperative replay with
+reclamation. The two scheduler models retain separate guarantees.
+The publication result uses the checked worker and a slice of at least
+19. The cooperative result does not assert native heap correspondence.
+
+[Proof search](WindowsSourceCheck.lean) can then establish those public
+claims. [The final theorem](WindowsSourceVerified.lean) identifies the
+same program, generated packet and original propositions. Run the
+`--core-only` check for this route. The fragment still requires checked
+structural and rank conditions, a supported body scan and either no
+scheduled entry or the verified service at slot 10. The general rules
+v2 implication remains open.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

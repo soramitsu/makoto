@@ -471,7 +471,7 @@ This result starts the replay at tick 57 after both allocations.
 
 ### Checking the Windows contracts from Core alone
 
-The [source checker](../formal/lean/audit/S1/DataCarrierWindows.lean)
+The [source checker](../formal/lean/audit/S1/WindowsSourceVerified.lean)
 takes only the program bytes. With the checked Lean modules from this
 checkout and the fifteen JSON files from staging, run
 
@@ -486,9 +486,18 @@ against proved rules, including the array recipes and the fixed octet
 instance. Package names only select which proof to attempt. The
 [arithmetic fallback](../formal/lean/audit/S1/DataArithmeticMethod.lean)
 proves every transfer claim directly. The combined check covers 847
-public and five internal claims. It keeps the service at task 10 and
-checks the original clauses and recursive arguments. Use `--paired`
-separately for the release witnesses and target identities.
+public and five internal claims.
+
+[Translation](../formal/lean/audit/S1/WindowsSourceGoals.lean) reads
+the Core bytes, checks the supported fragment and justifies the five
+local call laws from their definitions. The [soundness theorem](../formal/lean/audit/S1/WindowsSourceSound.lean)
+takes validity of just the public claims. It covers admissible calls
+within the checked bounds to all 73 ordinary bodies, including 72
+postconditions on 30 bodies. For Echo it covers service safety from
+handoff with a slice of at least 19 and either an exit path or a weakly
+fair continuation. A separate replay accounts for held and reclaimed
+results at live cooperative cuts. Use `--paired` separately for the
+release witnesses and target identities.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)

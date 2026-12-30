@@ -47,18 +47,18 @@ def Decision [m : Goal.Meaning] (bytes : List UInt8) (p : Schema.Program)
     (∀ c ∈ f.requires, Specifications.Demands.Typed.Roots.Starts p m initial c.prop) ∧
     @Executions m bytes p table i f args)
 
-theorem decision (ok : AllPosts.verify bytes = some (p,t,ids,fid,table))
+theorem decision (ok : AllPosts.Judgment bytes p t ids fid table)
     (rules : Transports p table m) (free : i ∉ ids)
     (idx : p.fns[i]? = some f) (has : f.body = some code)
     (good : Static.Admissible p f args) (short : Goal.Within p f args) :
     @Decision m bytes p table i f args := by
   letI := m
-  have live := (AllPosts.checked.mp ok).1
+  have live := ok.1
   have boundary := (entry live).1 i f code args idx has good short
   by_cases pre : Refinements.Precondition (interpretation p table) p f args
   case neg => exact .inl ⟨pre,boundary.2.mp pre⟩
   have needs := rules.2 i f code args idx has pre
-  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Goal.Carriers.Live.package live
+  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Established.package live
   refine .inr ⟨boundary.1.mp pre,pre,needs,?_,?_⟩
   · exact fun _ mem => Specifications.Demands.Typed.Roots.precondition roots idx has good needs mem
   intro next input

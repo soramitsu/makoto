@@ -114,7 +114,7 @@ sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair \
 
 To test the contracts independently of the archives, use the same
 trusted tree and only the staged Core JSON files. This mode rebuilds
-the import list for the [source theorem](../../lean/audit/S1/DataCarrierWindows.lean).
+the import list for the [source theorem](../../lean/audit/S1/WindowsSourceVerified.lean).
 The checker reuses verified Lean objects only after comparing their
 sources with the current tree. The check requires no archive reader,
 prelude file, printed Ukehi goals or certificates.
@@ -126,9 +126,13 @@ sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core \
 
 The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
 lists the public and typed counts for each package. Typed counts include
-the five internal rows. The probe rejects a false transfer result that
-still generates the same number of claims. It also checks wrong proof
-routes, trailing input and a truncated file. Run the paired check for
+the five internal rows, justified from the actual definitions. The
+[implication](../../lean/audit/S1/WindowsSourceSound.lean) uses the
+regenerated public claims independently of the proof search method.
+The probe checks the 73 ordinary bodies and their 72 postconditions
+across 30 bodies. A false Transfer result passes translation with the
+same claim count and fails proof search. The probe also checks repeated
+task entries, wrong proof routes, trailing input and a truncated file. Run the paired check for
 release provenance.
 
 [The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)

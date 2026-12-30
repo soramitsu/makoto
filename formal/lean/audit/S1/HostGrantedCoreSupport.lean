@@ -1,5 +1,5 @@
 import HostGrantedPublishFair
-import DataCarrierWindows
+import DataCarrierJudgment
 
 /-! Recover the publication check and the issued pairs from the input program.
     Every supported slice uses the same decoded service and the actual caller. -/
@@ -49,16 +49,16 @@ local notation "baseDriver" => plain p pick minimum slice Raw.EchoBudget.worker 
 
 namespace CoreOnly
 open Raw.Full.Goal.Carriers.Live
-local notation "selected" => Carriers.Live.windows bs = some (p,packet,[10],10,r)
+local notation "selected" => Carriers.Live.Established bs p packet [10] 10 r
 local notation "inspectedCore" => WindowsPair.inspect bs 2 108 slice = some (p,packet,[10])
 
 theorem resized (ok : selected) (wide : 19 ≤ slice) :
     inspectedCore ∧ ListenerFrames.check p = true ∧ Generated.AllGoals p packet := by
-  obtain ⟨read,_⟩ := Carriers.Live.decided.mp ok
+  have read := ok.1
   obtain ⟨entry,checks⟩ := WindowsPair.framedIff.mp (WindowsPair.programIff.mp read).1
   have sized := (WindowsPair.executableIff.mp entry).1
   exact ⟨WindowsPair.exactSlice.mpr ⟨sized,.inr wide⟩,
-    (WindowsPair.frameInputs checks).2 rfl,(Carriers.Live.coreRows ok).2⟩
+    (WindowsPair.frameInputs checks).2 rfl,(Carriers.Live.Established.coreRows ok).2⟩
 
 theorem support (ok : selected) (wide : 19 ≤ slice) :
     Coverage.Transcript.echo bs = some p ∧ Observation.accepts p = true ∧
@@ -79,7 +79,7 @@ theorem actualPairs (ok : selected) (wide : 19 ≤ slice)
     (id : a.fid = 10) (args : a.args = []) (hit : Dispatch.read bs a = .handoff w) :
     Wrappers.Exact refDriver w := by
   obtain ⟨safe,code,entry⟩ := WindowsPair.serviceFacts (resized ok wide).1 rfl
-  obtain ⟨_,_,_,_,_,_,_,_,_,_,frames,_⟩ := Carriers.Live.package ok
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,frames,_⟩ := Carriers.Live.Established.package ok
   rcases frames with ⟨wrong,_⟩ | ⟨_,_,_,all⟩
   · contradiction
   have workers := Wrappers.mixed code entry safe (all slice wide pick minimum).1.1

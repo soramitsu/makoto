@@ -43410,6 +43410,20 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   and [branch](../formal/lean/audit/S1/HostHeapIndexGuardEntry.lean) rules
   covered 108 executions and 2,088 limits. Thirty decoded edits, six byte
   edits, eleven invalid inputs and six incomplete scans failed.
+* Run `sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core --inputs /tmp/windows-pair/inputs --checked "$levels"`
+  with the checked task modules. [Translation](../formal/lean/audit/S1/WindowsSourceGoals.lean)
+  and [soundness](../formal/lean/audit/S1/WindowsSourceSound.lean) separate
+  the regenerated propositions from the choice of prover. The 15 inputs
+  cover 847 public claims, 73 ordinary bodies, 72 postconditions on 30
+  of those bodies and one scheduled entry. A false Transfer result
+  survives translation and fails proof search. Repeated task slots,
+  wrong proof routes, trailing bytes and a truncated file fail.
+  The result covers the accepted Windows fragment. General task entries,
+  dynamic allocation and arbitrary rules v2 programs remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticInstanceProbe.lean" /tmp/windows-pair/inputs`.
+  The [internal laws](../formal/lean/audit/S1/DataArithmeticInstances.lean)
+  prove all five local instantiations and reject 30 changes to premises,
+  definitions and operands.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -43449,8 +43463,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 46,301 declarations and 8,485 named conclusions
-in 2,945 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 46,335 declarations and 8,509 named conclusions
+in 2,952 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

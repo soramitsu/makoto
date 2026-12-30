@@ -28,10 +28,10 @@ def Transports (p : Schema.Program) (table : Table) (m : Goal.Meaning) :=
     Refinements.Precondition (interpretation p table) p f args →
     Refinements.Precondition m p f args
 
-theorem transport (ok : windows bytes = some (p,t,ids,fid,table)) :
+theorem transport (ok : Established bytes p t ids fid table) :
     ∃ m, Transports p table m := by
-  obtain ⟨_,checks,_,_⟩ := decided.mp ok
-  obtain ⟨_,_,_,model,_,_,_,_,roots,_⟩ := Goal.Carriers.Live.package ok
+  have checks := ok.2.1
+  obtain ⟨_,_,_,model,_,_,_,_,roots,_⟩ := Established.package ok
   by_cases plainTable : table = .acyclic
   · subst table
     have typed := (Specifications.Demands.Typed.Roots.inspected roots).1
@@ -58,11 +58,9 @@ theorem transport (ok : windows bytes = some (p,t,ids,fid,table)) :
   · rename_i other
     rwa [if_neg other] at prior
 
-theorem entry (ok : windows bytes = some (p,t,ids,fid,table)) :
-    Uniform.Boundary p table ∧ Uniform.Truth p table := by
-  obtain ⟨programOK,calls,_,_⟩ := decided.mp ok
-  exact ⟨Uniform.boundary programOK calls,
-    (Uniform.generated programOK calls (coreRows ok).2).2.2⟩
+theorem entry (ok : Established bytes p t ids fid table) :
+    Uniform.Boundary p table ∧ Uniform.Truth p table :=
+  ⟨Uniform.boundary ok.1 ok.2.1,(Uniform.generated ok.1 ok.2.1 (Established.coreRows ok).2).2.2⟩
 
 #print axioms transport
 #print axioms entry

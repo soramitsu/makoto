@@ -42,6 +42,14 @@ theorem checked : verify bytes = some (p,t,ids,fid,table) ↔
     exact ⟨ok,yes⟩
   exact fun ⟨ok,yes⟩ => ⟨_,ok,(),yes,rfl⟩
 
+def Judgment (bytes : List UInt8) (p : Schema.Program) (t : Packet)
+    (ids : List Nat) (fid : Nat) (table : Table) :=
+  Established bytes p t ids fid table ∧ scan p ids = true
+
+theorem judgment (ok : verify bytes = some (p,t,ids,fid,table)) :
+    Judgment bytes p t ids fid table :=
+  ⟨established (checked.mp ok).1,(checked.mp ok).2⟩
+
 theorem reached (all : scan p ids = true) (idx : p.fns[i]? = some f)
     (body : f.body.isSome = true) (post : f.ensures ≠ []) :
     i ∉ ids ∧ Ensure.supported f.ret = true ∧
@@ -77,6 +85,7 @@ theorem prefixRows {row : List Goal.Obligation} (read : EchoProgram.picked p f =
     fun m law g mem => claims.2 m law g (kept g mem)⟩
 
 #print axioms checked
+#print axioms judgment
 #print axioms reached
 #print axioms prefixRows
 end Makoto.S1.HostReserve.Projected.AllPosts

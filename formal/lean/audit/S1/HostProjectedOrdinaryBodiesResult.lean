@@ -44,15 +44,15 @@ def Success (bytes : List UInt8) (p : Schema.Program) (table : Table)
     Uniform.Holds p table (Ensure.view f a.args out.memory.host.calls.live.store out.value) f.ensures) ∧
   (Ensure.supported f.ret = true ∨ f.ensures ≠ [] → AllPosts.Returned bytes p f a)
 
-theorem finish (ok : AllPosts.verify bytes = some (p,t,ids,fid,table))
+theorem finish (ok : AllPosts.Judgment bytes p t ids fid table)
     (rules : Transports p table law)
     (idx : p.fns[a.fid]? = some f) (has : f.body = some code)
     (good : Static.Admissible p f a.args)
     (pre : Refinements.Precondition (interpretation p table) p f a.args)
     (done : Typed.Mixed.Completed (@Typed.MixedReplay) bytes p a f) :
     Success bytes p table f a := by
-  have live := (AllPosts.checked.mp ok).1
-  obtain ⟨_,_,_,_,_,_,_,_,roots,_,_,_,returns,_⟩ := Goal.Carriers.Live.package live
+  have live := ok.1
+  obtain ⟨_,_,_,_,_,_,_,_,roots,_,_,_,returns,_⟩ := Established.package live
   refine ⟨done,?_,?_⟩
   · intro out run
     have typed := Refinements.returnedType idx run
@@ -68,7 +68,7 @@ theorem finish (ok : AllPosts.verify bytes = some (p,t,ids,fid,table))
     refine ⟨x,run,read,replayed,state,truth,?_,?_,.inl ?_⟩ <;>
       intro c mem <;> simp [post] at mem
   have needs := rules.2 _ _ _ _ idx has pre
-  rcases (AllPosts.answers ok rules.1 idx (Option.isSome_iff_exists.mpr ⟨_,has⟩)
+  rcases (AllPosts.Judgment.answers ok rules.1 idx (Option.isSome_iff_exists.mpr ⟨_,has⟩)
       post good needs).1 with valid|⟨_,_,_,limit,_⟩
   · exact valid
   rw [run] at limit

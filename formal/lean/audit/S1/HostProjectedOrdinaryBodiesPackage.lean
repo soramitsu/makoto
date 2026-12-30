@@ -1,6 +1,6 @@
 import HostProjectedOrdinaryBodiesExecution
 
-/-! One model and one source check cover every ordinary body.
+/-! One model of the valid packet covers every ordinary body.
     Keep the scheduler list explicit, even when a task has no requires
     and no ensures. No ordinary execution is claimed for those slots. -/
 namespace Makoto.S1.HostReserve.Projected.OrdinaryBodies
@@ -29,11 +29,11 @@ theorem member : (f,i) ∈ ordinary p ids ↔
   simp only [ordinary,List.mem_filter,List.mk_mem_zipIdx_iff_getElem?,
     Bool.and_eq_true,decide_eq_true_eq]
 
-theorem task (ok : AllPosts.verify bytes = some (p,t,ids,fid,table))
+theorem task (ok : AllPosts.Judgment bytes p t ids fid table)
     (slot : i ∈ ids) (idx : p.fns[i]? = some f) (has : f.body = some code) :
     f.requires = [] ∧ f.ensures = [] := by
-  have live := (AllPosts.checked.mp ok).1
-  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Goal.Carriers.Live.package live
+  have live := ok.1
+  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Established.package live
   have checkedRoots := (Specifications.Demands.Typed.Roots.inspected roots).1
   have demands := (Specifications.Demands.Typed.inspected checkedRoots).1
   have bounds := (Specifications.Demands.inspected demands).1
@@ -51,13 +51,13 @@ def All (bytes : List UInt8) (p : Schema.Program) (t : Packet) (ids : List Nat)
       ((f,i) ∈ ordinary p ids ∧ ∀ args, Static.Admissible p f args → Goal.Within p f args →
         @Decision m bytes p table i f args))
 
-theorem package (ok : AllPosts.verify bytes = some (p,t,ids,fid,table)) :
+theorem packageOfJudgment (ok : AllPosts.Judgment bytes p t ids fid table) :
     Raw.decodeAll bytes = some p ∧ (∀ q, Raw.Represents bytes q ↔ q = p) ∧
     p.entry = some fid ∧ generate p = some t ∧ Goal.Carriers.Live.Complete p t ∧
     Uniform.Boundary p table ∧
     ∃ m, Transports p table m ∧ All bytes p t ids table m := by
-  have live := (AllPosts.checked.mp ok).1
-  obtain ⟨read,same,root,packet,_,proofs,_⟩ := AllPosts.package ok
+  have live := ok.1
+  obtain ⟨read,same,root,packet,_,proofs,_⟩ := AllPosts.Judgment.package ok
   obtain ⟨model,rules⟩ := transport live
   refine ⟨read,same,root,packet,proofs,(entry live).1,model,rules,?_⟩
   intro j g block idx has
@@ -68,7 +68,15 @@ theorem package (ok : AllPosts.verify bytes = some (p,t,ids,fid,table)) :
   exact .inr ⟨member.mpr ⟨idx,present,slot⟩,fun _ good short =>
     decision ok rules slot idx has good short⟩
 
+theorem package (ok : AllPosts.verify bytes = some (p,t,ids,fid,table)) :
+    Raw.decodeAll bytes = some p ∧ (∀ q, Raw.Represents bytes q ↔ q = p) ∧
+    p.entry = some fid ∧ generate p = some t ∧ Goal.Carriers.Live.Complete p t ∧
+    Uniform.Boundary p table ∧
+    ∃ m, Transports p table m ∧ All bytes p t ids table m :=
+  packageOfJudgment (AllPosts.judgment ok)
+
 #print axioms member
 #print axioms task
+#print axioms packageOfJudgment
 #print axioms package
 end Makoto.S1.HostReserve.Projected.OrdinaryBodies

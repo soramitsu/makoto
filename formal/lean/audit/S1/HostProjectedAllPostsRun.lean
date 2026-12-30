@@ -20,7 +20,7 @@ open Cooperative.Network
 
 variable {code : Raw.Block} {m : Goal.Meaning}
 
-theorem guardedRun (ok : windows bytes = some (p,t,ids,fid,table))
+theorem guardedRun (ok : Established bytes p t ids fid table)
     (free : i ∉ ids) (idx : p.fns[i]? = some f) (has : f.body = some code)
     (laws : Goal.Follows p m) (evidence : OptionCases.Evidence bytes p f gs)
     (proofs : @Duty.Valid m p gs) : @OptionCases.Runs m bytes p i f := by
@@ -39,13 +39,13 @@ theorem guardedRun (ok : windows bytes = some (p,t,ids,fid,table))
   exact OptionCases.delivered laws evidence proofs idx has good pre
     (bound b deep long obs w fuel room oracle tape)
 
-theorem projectedRun (ok : windows bytes = some (p,t,ids,fid,table))
+theorem projectedRun (ok : Established bytes p t ids fid table)
     (free : i ∉ ids) (idx : p.fns[i]? = some f) (has : f.body = some code)
     (laws : Goal.Follows p m) (ret : Ensure.supported f.ret = true)
     (typed : Refinements.body p ids i f = true) (viewed : Fields.clauses p f = true) :
     @Fields.Runs m bytes p i f := by
   letI := m
-  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Goal.Carriers.Live.package ok
+  obtain ⟨_,_,_,_,_,_,_,_,roots,_⟩ := Established.package ok
   have sizes := (OptionCases.decoded roots).2
   intro next args good pre
   refine ⟨Fields.atEntry viewed typed idx good pre,?_⟩
