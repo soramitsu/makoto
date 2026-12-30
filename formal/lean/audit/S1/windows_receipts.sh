@@ -122,7 +122,7 @@ if [ "$paired" != no ]; then
         cp "$checked/${family}Checked.lean" "$tree/"
     done
     if [ "$paired" = core ]; then
-        printf '%s\n' WindowsSourceExecutionChecks >"$work/roots"
+        printf '%s\n' WindowsLaunchCheck >"$work/roots"
         probe=DataCarrierRoutesProbe
     else
         printf '%s\n' HostFuelWindows WindowsSourceExecutionChecks HostTypedHeightTransfer >"$work/roots"

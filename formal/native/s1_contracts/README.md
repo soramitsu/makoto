@@ -124,6 +124,12 @@ sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core \
   --inputs /tmp/windows-stage/inputs --checked "$levels"
 ```
 
+The [launch theorem](../../lean/audit/S1/WindowsLaunchCheck.lean)
+gives one sufficient depth and step bound for all tests and the
+total ordinary entry in each program at a fixed starting allocation index
+and call input. The bound works for all host responses and allocation
+oracles with sufficient fuel. Gate's partial entry and Echo's scheduled entry are separate.
+
 The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
 lists the public and typed counts for each package. Typed counts include
 the five internal rows, justified from the actual definitions. The

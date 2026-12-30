@@ -7174,6 +7174,31 @@ under a finite environment preserves failure on an unknown subterm.
 The independent method reaches 731 of 847 public claims and all five
 internal instantiations.
 
+[Executable launches](WindowsLaunchCheck.lean) need no arguments or
+external proofs of preconditions. The checked program selects its own
+entry and every test. [The bound](WindowsLaunchBudget.lean) is shared
+by the total ordinary launches for a fixed starting allocation index and
+call input. For all budgets above it, with sufficient fuel, every
+host tape and allocation oracle gives a return with matching cursor
+histories. Tests return unit. [The result](WindowsLaunchFinished.lean)
+asserts existence of a bound. It does not identify the least bound
+or prescribe a duration for the scheduled service. Gate declares its
+entry as potentially divergent. Every finite budget still gives a typed return or a
+precise limit for it.
+
+[Measured indices](HostHeapMeasuredEntry.lean) use the current row
+length for a projected mutable loan. The checker follows the length
+and unsigned comparison to the true arm and matching bounds check.
+The measurement remains valid across the two temporary writes. The
+returned stock plus grants accounts for the initial fuel. This rule
+also works on ragged vectors. General intervening writes and arbitrary
+index expressions remain open.
+
+[Interval transport](DataArithmeticRegionMethod.lean) keeps invariants
+for the untouched and written parts of a sequence. It proves the last
+seven Fill claims for the independent arithmetic method. The method
+now covers 738 public positions and five local laws.
+
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.
 At a handoff, a bound on the complete Core path bounds the tasks

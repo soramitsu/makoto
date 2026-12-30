@@ -1,4 +1,4 @@
-import WindowsSourceExecutionChecks
+import WindowsLaunchCheck
 
 open Makoto.S1 Raw.Full.Goal
 open HostLive.StaticFlow.Dynamic.Declared.Split.Plan
@@ -19,16 +19,23 @@ def main (args : List String) : IO Unit := do
   let mut positions := 0
   let mut task := 0
   let mut direct := 0
+  let mut tests := 0
+  let mut mains := 0
+  let mut retried := 0
   let mut ordinary := 0
   let mut posts := 0
   let mut clauses := 0
   for name in inputNames do
     let bs := (← IO.FS.readBinFile (dir ++ "/" ++ name ++ ".json")).data.toList
-    let some (p,t,ids,fid,_) := WindowsSource.verify bs | failed s!"{name} undecided"
+    let some (p,t,ids,fid,_,audit) := WindowsSource.Launch.check bs | failed s!"{name} undecided"
     unless p.package == name && p.entry == some fid &&
         ids == (if name == "echo" then [10] else []) do failed s!"{name} entry"
-    let some audit := ValidatorBridge.Flow.Joins.Standalone.scan bs 256 64 ids fid
-      | failed s!"{name} entry scan"
+    for (f,i) in WindowsSource.Launch.entries p ids fid do
+      if f.test then tests := tests + 1
+      if i == fid then
+        mains := mains + 1
+        if f.mayDiverge then retried := retried + 1
+        unless f.mayDiverge == (name == "gate") do failed "entry termination mode"
     unless audit.omitted == (if name == "echo" then [7,10,14] else []) do
       failed s!"{name} omitted body"
     direct := direct + audit.ids.length
@@ -57,6 +64,8 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{name} {(published t).length} public, {(Carriers.rows t).length} typed, tasks {ids}"
     (← IO.getStdout).flush
   unless total == 847 && positions == 852 && task == 1 do failed "incomplete"
+  unless mains == 14 && retried == 1 && tests == 19 do failed "launch coverage"
+  IO.println s!"{mains - retried} total entries, {retried} retrying entry, {tests} tests."
   unless direct == 71 do failed "entry validation"
   IO.println s!"{direct} bodies in direct call tables, 3 handled separately in Echo."
   unless ordinary == 73 && posts == 30 && clauses == 72 do failed "body coverage"

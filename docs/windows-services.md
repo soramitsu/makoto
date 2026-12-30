@@ -511,6 +511,14 @@ accepted call the two cursors agree on the recorded steps, return or
 limit with the same initial stock. These results concern the Lean
 models. The direct validator permits named language faults.
 
+The [launch check](../formal/lean/audit/S1/WindowsLaunchCheck.lean)
+covers 13 total ordinary entry points and 19 tests. Within each program,
+fixing the starting allocation index and call input gives a common
+sufficient depth and step bound for those launches. Every larger
+budget with sufficient fuel returns, for any host tape and allocation
+oracle. Tests return unit. Gate's partial entry has a return-or-limit guarantee.
+Echo's scheduled entry retains its separate service guarantee.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,
