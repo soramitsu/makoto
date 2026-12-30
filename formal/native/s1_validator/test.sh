@@ -161,3 +161,23 @@ cmp expected patched
 echo x >>original
 refuse join-source before original observer
 echo 'Matched the four Lean tables, all sixteen changes and the instrumented Rust test digest.'
+
+printf '%s\n' first 'Some(state) => cur = self.stmt(s, state),' last >block
+printf '%s\n' first 'Some(state) => cur = tests::nested_statement(self, s, state),' last >hooked
+"$bin" nested-hook block >altered
+cmp hooked altered
+cat block block >twice
+refuse nested-hook twice
+cat block hooked >twice
+refuse nested-hook twice
+refuse nested-hook hooked
+refuse nested-hook observer
+body_manifest() { printf '{"crates/makoto-validate/src":{"validate.rs":"%s"}}' "$1"; }
+body_manifest "$(digest <block)" >before
+body_manifest "$(digest <hooked)" >expected
+"$bin" nested-source before block >patched
+cmp expected patched
+refuse nested-source patched block
+echo x >>block
+refuse nested-source before block
+echo 'Checked the nested observer placement, single use and source digests.'

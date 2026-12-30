@@ -1995,6 +1995,36 @@ comparison across all 74 bodies. They track static initialization
 only. The existing ordinary and host safety theorem still covers
 71 bodies.
 
+After the service comparison, run the nested audit.
+
+```sh
+sh "$audit/validator_service.sh" --nested --checked /tmp/s1-validator-service \
+  --join /tmp/s1-validator-join --work /tmp/s1-validator-nested
+```
+
+[The log](ValidatorBridgeJoinLog.lean) visits each branch, switch
+arm, loop header and loop body. It keeps the converged pass of each
+loop. [Erasure](ValidatorBridgeJoinDeep.lean) recovers the complete
+result of the ordinary walk, including failure on exhausted fuel.
+[The projection](ValidatorBridgeJoinDepth.lean) pairs each state
+with its function, depth and site, and requires the two walks to
+agree on the order of all exits. The [probe](ValidatorBridgeJoinDepthProbe.lean)
+checks that an inner assignment bit can change while its containing
+branch's joined state stays the same. It also tests five malformed
+loops and insufficient fuel.
+
+In a disposable validator build the [Makoto driver](../../../native/s1_validator/src/flow.mkt)
+instruments the single call to `Body::stmt` in `Body::block`. The
+[observer](validator_nested.rs) delegates each statement to the
+original method and records its return in order. It skips provisional
+loop rounds when the validator suppresses diagnostics. The source
+inventory must match the expected test and dispatch edits. Across
+all 15 inputs, 35 of 74 bodies had nested statements. Rust agreed
+on all 496 nested exits at depths one through three. Combined with
+the outer comparisons, this checks 74 entries and 1,303 exits.
+This is a corpus comparison. General correspondence and runtime
+safety for the three service bodies still need proofs.
+
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
 [The controls](ValidatorBridgePlaceCases.lean) include a write through

@@ -36041,8 +36041,27 @@ starts and **807 of 807** outer statement exits. The [service rules](../formal/l
 check the handle transfers separately, with 100 theorem declarations,
 11 named conclusions and seven refusal controls. The [handoff](../formal/lean/audit/S1/ValidatorBridgeJoinServiceTransfer.lean)
 connects the closure's two moved handles to its runtime residue. Full
-execution safety for the three bodies, observations of nested statement
-exits and a general implication from Rust acceptance remain open.
+execution safety for these three bodies remains open.
+
+For nested exits use the completed service audit and the same inputs.
+
+```sh
+sh "$audit/validator_service.sh" --nested --checked /tmp/s1-validator-service \
+  --join /tmp/s1-validator-join --work /tmp/s1-validator-nested
+```
+
+The [nested trace](../formal/lean/audit/S1/ValidatorBridgeJoinDeep.lean)
+checked 68 theorem declarations including nine named results.
+Removing the log recovers the original walk on success or failure.
+The [independent observer](../formal/lean/audit/S1/validator_nested.rs)
+agreed at all **496 nested exits** in 35 bodies, including 434 live
+states and 62 absent successors. This covers 395 exits at depth one,
+93 at depth two and eight at depth three. Across all 15 inputs the
+comparisons now include all 74 function starts and **1,303 statement
+exits**. They cover the final validation pass after loop convergence.
+Seven refusal controls include a changed inner assignment whose outer
+join remains unchanged. A general implication from Rust acceptance
+to the modeled safety rules remains open.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It

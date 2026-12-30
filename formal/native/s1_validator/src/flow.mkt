@@ -189,3 +189,31 @@ pub fn compare(log: &[u8], trial: usize, code: usize) -> Option<Vec<u8>> {
     if stop < log.len() && log[stop] != 10 && log[stop] != 13 && log[stop] != 58 { return None; }
     Some(vec_new())
 }
+
+// Replace exactly the recursive call in Body::block. The test helper
+// delegates to the original stmt once and returns its result unmodified.
+pub fn hook(original: &[u8]) -> Option<Vec<u8>> {
+    let needle = b"Some(state) => cur = self.stmt(s, state),";
+    let traced = b"Some(state) => cur = tests::nested_statement(self, s, state),";
+    let at = find(&original,&needle,0);
+    if at >= original.len() || needle.len() > original.len()-at { return None; }
+    let end = at + needle.len();
+    if find(&original,&needle,end) < original.len() || find(&original,&traced,0) < original.len() {
+        return None;
+    }
+    let prefix = concat(&original[0..at],&traced)?;
+    concat(&prefix,&original[end..original.len()])
+}
+
+pub fn nested_source(before: &[u8], original: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_object::checked(&before)?;
+    let src = field(&doc,0,b"crates/makoto-validate/src");
+    let body = field(&doc,src,b"validate.rs");
+    let expected = std::json_value::string(&doc,body)?;
+    let actual = std::sha256::hex(&original);
+    if !equal(&actual,&expected) { return None; }
+    let edited = hook(&original)?;
+    let digest = std::sha256::hex(&edited);
+    let quoted = std::template::render_one(b"\"@0@\"", &digest)?;
+    replace_value(&doc,body,&quoted)
+}
