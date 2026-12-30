@@ -37813,8 +37813,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 8,331 declarations and 2,089 named conclusions
-in 628 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 8,478 declarations and 2,140 named conclusions
+in 642 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
@@ -38111,7 +38111,7 @@ zero or the conclusion with false failed for every success.
 [First-use length order](../formal/lean/audit/S1/HostMixedReceiptOrder.lean)
 closed the last 37 direct cases. [Decoded equations](../formal/lean/audit/S1/HostMixedReceiptModeled.lean)
 added 72 contextual claims under any meaning that satisfies those
-equations. Existence of a model remains a separate obligation. The
+equations. This step alone requires a separate model. The
 [additional checks](../formal/lean/audit/S1/HostMixedReceiptClassified.lean)
 replayed the expanded, computed and workspace tree receipts,
 six more contextual cases and five focused ones. This covers
@@ -38127,8 +38127,21 @@ with even one open position. Checked projections use the recorded
 vectors as well as a semantic proof of the original claim. Under
 the decoded equations the remaining packet duties are exactly its
 internal claims. There are none for version two service rows. This
-result concerns published claims. Proving the generator correct for
-arbitrary decoded Core programs remains open.
+result concerns published claims.
+
+The same `windows_receipts.sh` command checks [the model and five
+internal laws](../formal/lean/audit/S1/HostMixedReceiptTable.lean).
+All 15 packages passed on both architectures. The regular route
+covers ten packages with 428 public claims. [Its source theorem](../formal/lean/audit/S1/HostMixedReceiptByLabel.lean)
+uses the answers at the observed labels to derive package correctness
+under the decoded equations and static checks. The five services
+contribute 419 public claims. The [body check](../formal/lean/audit/S1/HostMixedReceiptPublicBodies.lean)
+located all 330 function questions in 32 bodies, including three
+empty rows. Four services also passed the [execution check](../formal/lean/audit/S1/HostMixedReceiptServices.lean).
+[Echo](../formal/lean/audit/S1/HostMixedReceiptListener.lean)
+retains the parent execution requirement for arbitrary inputs
+and drivers. The generator theorem for arbitrary rules v2 Core
+and the general Rust correspondence proof remain open.
 
 The same `task-levels` command runs the
 [configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).
@@ -38179,6 +38192,16 @@ raised to 107 and 150. Both spawn outcomes closed, an already
 closed prefix retained both clocks and three changes failed.
 The general depth result requires readiness and absence of an
 infinite path. The larger `--whole` command is linked above.
+
+The same cooperative probe checks [progress at each prefix](../formal/lean/audit/S1/HostWorkerJointEarliest.lean).
+At the one-byte handoff with the original worker budget of 106
+and listener budget 150, depth three passed and four failed. With
+listener budget 128 even depth one failed. [The wait proof](../formal/lean/audit/S1/HostWorkerJointWait.lean)
+bounds the retry after a no-deadline park on a checked cooperative
+path even when the service continues indefinitely. Existence of a
+sufficiently long path or a successful shorter exit still requires
+progress. This check does not discharge every parent input or
+bridge the cooperative and ordinary task interpreters.
 
 #### Erased assertions and lemma calls
 

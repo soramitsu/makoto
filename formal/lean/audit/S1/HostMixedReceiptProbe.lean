@@ -1,4 +1,6 @@
-import HostMixedReceiptComplete
+import HostMixedReceiptServices
+import HostMixedReceiptByLabel
+import HostMixedReceiptListener
 import Lean.Data.Json
 
 open Makoto.S1
@@ -11,6 +13,73 @@ open NativeProof EvidenceReplay
     must still verify the archive and its signed release separately. -/
 
 open Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows
+
+private def serviceRoute : String → Option WindowsContracts.Route
+  | "files" => some .files
+  | "tls" => some .tls
+  | "gate" => some .gate
+  | "crypto" => some .crypto
+  | _ => none
+
+private def verifyService (pack : String) (bs obs : Bytes) (profile : String)
+    (base : Bytes) (rows : List Bytes) :=
+  match serviceRoute pack with
+  | some r => Receipts.Services.verify bs obs profile base rows r
+  | none => if pack == "echo" then Receipts.Listener.verify bs obs profile base rows else none
+
+private def sameGoal (a b : Raw.Full.Goal.Obligation) : Bool :=
+  letI : Decidable (a = b) := by
+    cases a
+    cases b
+    rw [Raw.Full.Goal.Obligation.mk.injEq]
+    infer_instance
+  decide (a = b)
+
+private def checkService (pack : String) (d : Document)
+    (p : Schema.Program) (t : Packet) (ls : List Ukehi.Line) (rows : List Bytes) : IO Unit := do
+  let mut n := (t.specs.flatMap id).length
+  let mut empty := 0
+  let start := n
+  unless d.rules == 2 && p.package == pack && (bodies p).length == t.functions.length &&
+      d.bodies.length == t.functions.length do
+    throw (IO.userError s!"{pack} service body count")
+  if pack == "echo" && Receipts.Listener.permits {d with rules := 1} p then
+    throw (IO.userError "Echo rules version")
+  if let some r := serviceRoute pack then
+    let other : WindowsContracts.Route := match r with | .gate => .tls | _ => .gate
+    if Receipts.Services.permits .heap d p || Receipts.Services.permits other d p ||
+        Receipts.Services.permits r {d with rules := 1} p then
+      throw (IO.userError s!"{pack} service controls")
+  for ((f,i),k) in (bodies p).zipIdx do
+    let some qs := Ukehi.tags p f | throw (IO.userError s!"{pack} function tags")
+    let some (slot,gs) := t.functions[k]? | throw (IO.userError s!"{pack} missing body")
+    unless i == slot && gs.length == qs.length && d.bodies[k]? == some (i,Ukehi.name f.name) &&
+        Receipts.PublicBodies.offset t k == n do
+      throw (IO.userError s!"{pack} slot or offset")
+    if gs.isEmpty then empty := empty + 1
+    for (q,j) in qs.zipIdx do
+      let (expected,_) := Receipts.PublicBodies.entry f qs j q
+      let some (key,.obligation g) := ls[n]? | throw (IO.userError s!"{pack} service line")
+      let some o := d.goals[n]? | throw (IO.userError s!"{pack} service key")
+      let some raw := rows[n]? | throw (IO.userError s!"{pack} service wire")
+      let some cert := EvidenceRead.read raw | throw (IO.userError s!"{pack} service receipt")
+      let some src := gs[j]? | throw (IO.userError s!"{pack} service obligation")
+      unless key == expected && o.key == expected && cert.id == expected.id &&
+          sameGoal src q.obligation && sameGoal g q.obligation &&
+          render p (expected,.obligation q.obligation) == some o.text do
+        throw (IO.userError s!"{pack} changed goal or ordinal")
+      n := n + 1
+  unless n + (t.examples.flatMap id).length == d.goals.length do
+    throw (IO.userError s!"{pack} service suffix")
+  let expected := match pack with
+    | "files" => (3,0,12,0)
+    | "tls" => (5,0,99,0)
+    | "gate" => (4,1,4,0)
+    | "crypto" => (4,1,26,3)
+    | "echo" => (16,1,189,4)
+    | _ => (0,0,0,0)
+  unless (t.functions.length,empty,n-start,start) == expected do
+    throw (IO.userError s!"{pack} service counts")
 
 private def checkSelection : IO Unit := do
   let xs : List Raw.Full.Goal.Var := [⟨0,.Slice .MathInt,.result⟩,⟨1,.Slice .MathInt,.result⟩]
@@ -291,24 +360,39 @@ def main (paths : List String) : IO Unit := do
   for pack in packs do
     let obs := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".ukehi")).data.toList
     let core := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".json")).data.toList
-    let some (d,p,_,ls) := Receipts.audit core obs | throw (IO.userError pack)
-    checkModel p
+    let some inventory := decode obs | throw (IO.userError (pack ++ " document"))
     let dir := System.FilePath.mk receipts / pack
     let (profile,base) ← readOfuda dir
     let mut rows := []
-    for i in [:d.goals.length] do
+    for i in [:inventory.goals.length] do
       rows := (← IO.FS.readBinFile (dir / s!"{i}.cert")).data.toList :: rows
     rows := rows.reverse
+    let ordinary := ["transfer","octet","mask","codec","divrem","ledger","search","workspace",
+      "pair","fill"].contains pack
+    let verify := if ordinary then Receipts.Regular.verify else verifyService pack
+    let some (d,p,t,ls) := verify core obs profile base rows | do
+      let some (d,p,t,ls) := Receipts.audit core obs | throw (IO.userError (pack ++ " observation"))
+      let some cs := Receipts.receive d profile base rows | throw (IO.userError (pack ++ " mismatch"))
+      unless Receipts.Table.localChecks p t do throw (IO.userError (pack ++ " model or local laws"))
+      for (c,i) in cs.zipIdx do
+        unless modeled.accepts p rows ls i do
+          throw (IO.userError s!"open receipt {pack} {i} {c.id}")
+      throw (IO.userError (pack ++ " static checks"))
+    if !ordinary then checkService pack d p t ls rows
+    checkModel p
+    if Receipts.Regular.permits p != ordinary then
+      throw (IO.userError (pack ++ " incorrect call route"))
+    let privateRows := Discharged.extra t
+    for law in privateRows do
+      if Raw.Full.Goal.Laws.accepts p { law with claim := .prop false } then
+        throw (IO.userError (pack ++ " false internal law"))
+    let expected := if pack == "codec" then 1 else if ["mask","ledger"].contains pack then 2 else 0
+    unless privateRows.length == expected do throw (IO.userError (pack ++ " internal law count"))
     let some cs := Receipts.receive d profile base rows | throw (IO.userError (pack ++ " mismatch"))
     if cs.length != d.goals.length || (Receipts.receive d profile base rows.reverse).isSome ||
         (Receipts.receive d profile base rows.tail).isSome ||
         (Receipts.receive d profile [] rows).isSome ||
         (Receipts.receive d "" base rows).isSome then throw (IO.userError (pack ++ " controls"))
-    unless Receipts.Subgoals.complete p rows d ls do
-      for (c,i) in cs.zipIdx do
-        unless modeled.accepts p rows ls i do
-          throw (IO.userError s!"open receipt {pack} {i} {c.id}")
-      throw (IO.userError (pack ++ " incomplete"))
     let mut ids := []
     let mut considered := 0
     for (c,i) in cs.zipIdx do

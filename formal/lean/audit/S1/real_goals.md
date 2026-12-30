@@ -4787,6 +4787,36 @@ the generated packet. For version two service rows there are no
 such duties. The original observer and the correspondence between
 the Lean and Rust generators remain separate obligations.
 
+[The table check](HostMixedReceiptTable.lean) constructs a model
+of the decoded equations and checks each internal law. All 15
+packages passed. Codec contributed one internal law, Mask and
+Ledger two each. Replacing any of their conclusions with false
+failed. Release authentication and recomputation of the observed
+statement digests remain separate checks.
+
+[The regular rule](HostMixedReceiptRegular.lean) derives the
+ordinary and host package contracts from the decoded program,
+the checked table, the call and declaration checks and the
+generator's coverage of every body. [The source implication](HostMixedReceiptByLabel.lean)
+also accepts answers by identifier under a meaning satisfying
+the decoded equations. It requires neither prior certification
+nor a particular witness representation. Ten packages with
+428 published claims passed.
+
+[The body proof](HostMixedReceiptPublicBodies.lean) locates each
+service question after the specification prefix and preceding
+bodies. It binds its label, rendered text, digest reference and
+canonical evidence at that position. All 32 bodies passed across
+five programs, including three with no questions. There were
+330 body questions among the 419 public service claims.
+
+[Four service checks](HostMixedReceiptServices.lean) additionally
+check the execution rules of Files, Gate, Crypto and TLS. For
+[Echo](HostMixedReceiptListener.lean), the execution requirement
+reduces to the parent at slot 10 and its continuations. Both
+checks reuse the decoded program and prove equivalence to the
+corresponding byte checks.
+
 ### Echo configuration and the first fork
 
 [The single-task proof](HostMixedSoloAll.lean) applies to every
@@ -4979,6 +5009,26 @@ converse for fixed clocks. Some finite depth suffices exactly
 when every reachable state is ready and no infinite path exists.
 This is a characterization. The bounded search can leave an
 instance undecided.
+
+[The prefix check](HostWorkerJointBefore.lean) inspects the
+states at distances strictly below its depth. A failed check
+has a [shortest failing trace](HostWorkerJointEarliest.lean).
+[The joint result](HostWorkerJointPublished.lean) identifies
+the program in the receipt proof with the one executing the launch.
+At the checked one-byte prefix with worker budget 106 and listener
+budget 150, depth three passed and depth four failed. With the
+listener budget reduced to 128, depth one already failed.
+
+[A delivered wakeup](HostWorkerJointDelivered.lean) includes an
+actual worker notification, retirement and listener retry. For
+a listener parked without a deadline and with no result, the
+[wait bound](HostWorkerJointWait.lean) subtracts prior worker
+turns from the total step allowance of all issued workers and
+adds one for the retry. Every continuation reaching that length
+contains a delivered wakeup, including the prefix of any infinite
+schedule. If progress holds to that bound, a continuation exists
+and shorter maximal paths also deliver the wakeup. These results
+apply to the checked cooperative transition rules.
 
 Run the larger form of the task-levels probe from the checked
 tree with the stack settings above.

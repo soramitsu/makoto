@@ -1,3 +1,4 @@
+import HostWorkerJointEarliest
 import HostWorkerCoopRelease
 import HostTaskRoundWorkerCut
 
@@ -43,6 +44,9 @@ def main (paths : List String) : IO Unit := do
       Signal.Tree.Reserve.price p b d high m ready 2 == some 108 &&
       (Signal.Tree.Reserve.price p b d d m ready 1).isNone &&
       (Signal.Tree.Reserve.price p b d high m altered 2).isNone do bad "clock diagnosis"
+  let before := Signal.Tree.Finite.before p b high m
+  unless before 3 s && !before 4 s && !Signal.Tree.Finite.before p b d m 1 s do
+    bad "earliest blocked prefix"
   let whole := paths.contains "--whole"
   let (prefixSteps,depth) := if whole then ([],24) else (actions,9)
   let qualify := Signal.Tree.Reserve.qualify bs a 57 20
