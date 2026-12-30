@@ -8,13 +8,16 @@ every byte, depth bombs, entry-count bombs, duplicate keys, trailing bytes, inva
 UTF-8, tags and floats) and seeded random values with random head widths and
 mutations. Every case runs under several modes and limits; each output line must
 match reference.py exactly: the accept/reject decision, the refusal reason, the end
-position, the decoded value, the encoder's output and the map lookups.
+position, the decoded value, the encoder's output and the map lookups. Last, one map is
+decoded with its large value in the first entry and in the last: the decoder may not take
+much longer over the first, because an attacker chooses the order.
 
 Run from anywhere (standard library only):
     python3.12 libraries/ciborium/conformance/compare.py --kamotsu <path to kamotsu>
 """
 import argparse
 import random
+import resource
 import struct
 import subprocess
 import sys
@@ -188,6 +191,22 @@ def malformed():
     return out
 
 
+def wide_maps():
+    """Maps wider than one pass of the duplicate check compares, without and with one
+    repeated key at chosen positions."""
+    def entries(keys):
+        return b"\xb9" + struct.pack(">H", len(keys)) + b"".join(ref.encode(py(k)) + b"\x00" for k in keys)
+    out = []
+    for n in (63, 64, 65, 128, 129, 200, 256):
+        out.append(entries(range(n)))
+        for first, second in ((0, 1), (0, 63), (0, 64), (63, 64), (64, 65), (1, 127), (64, 128), (127, 128), (0, n - 1), (n - 2, n - 1)):
+            if first < second < n:
+                keys = list(range(n))
+                keys[second] = keys[first]
+                out.append(entries(keys))
+    return out
+
+
 def random_value(rng, depth):
     kind = rng.randrange(9 if depth < 4 else 7)
     if kind == 0:
@@ -292,6 +311,23 @@ def run(binary, records):
     return r.stdout.decode().splitlines()
 
 
+def entry_order_ratio(binary):
+    """CPU time for a map whose first value is large over the time for the same map with
+    the large value last, the least of three measurements. A repeated key makes both
+    refusals, so that no output is written and the check itself is measured."""
+    large = b"\x00" + ref.encode(py([[0] * 255] * 50))
+    small = b"".join(ref.encode(py(k)) + b"\x00" for k in [*range(1, 255), 1])
+    refused = expected(b"\xb9\x01\x00" + large + small, EXACT, 16, 256)
+
+    def cost(body):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+        lines = run(binary, [record(b"\xb9\x01\x00" + body, EXACT, 16, 256)] * 100)
+        if lines != [refused] * 100:
+            raise RuntimeError(f"the entry-order maps gave {lines[:1]}, not {refused}")
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
+    return min(cost(large + small) / cost(small + large) for _ in range(3))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--kamotsu", type=Path, required=True)
@@ -325,6 +361,7 @@ def main():
         "rfc8949-appendix-a-refused": [bytes.fromhex(e) for e in APPENDIX_A_REFUSED],
         "gateway-known-answers": [bytes.fromhex(e) for e, _ in GATEWAY],
         "malformed": malformed(),
+        "wide-maps": wide_maps(),
     }
     # Truncation at every byte of every accepted corpus entry.
     truncated = []
@@ -373,6 +410,11 @@ def main():
             print(f"gateway known answer {encoding}: {line}")
             failures += 1
     print(f"gateway known answers: {len(GATEWAY)} checked")
+    ratio = entry_order_ratio(binary)
+    print(f"entry order: a large first value takes {ratio:.1f} times as long as a large last value")
+    if ratio > 4:
+        print("the duplicate check steps over the values once per key")
+        failures += 1
     print(f"total: {total_cases} inputs, {total_lines} records, {failures} failures")
     return 1 if failures else 0
 
