@@ -38870,6 +38870,29 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   scan depth each failed. Reproduce with the
   [paired replay](windows-services.md) using the same Core files
   and the two sets of signed receipts.
+* [The lock probe](../formal/lean/audit/S1/HostLockProbe.lean)
+  runs seven edited Echo tables on both cursors with eight seeds.
+  Of 112 runs, 48 returned, 32 deadlocked and 32 reported invalid
+  operations. It checks a recursive lock attempt, absent and busy
+  cells, an atomic update and timed and indefinite waits.
+  Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostLockProbe.lean" /tmp/s1-task/inputs/echo.json`.
+* [The series probe](../formal/lean/audit/S1/DataStreamProbe.lean)
+  checked 20 streams through 257 calls, 80 cutoffs and five larger
+  budgets. It rejected 25 Core edits, an invalid entry index and
+  five byte edits. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataStreamProbe.lean"`.
+* [The Shared export probe](../formal/lean/audit/S1/HostHeapExportProbe.lean)
+  ran four public Core fixtures over 32 allocation paths and
+  96 budget cutoffs. It refused repeat drops, 22 decoded edits,
+  one interface edit, two byte edits and three invalid argument
+  sets. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapExportProbe.lean"`.
+* [The compound call probe](../formal/lean/audit/S1/DataErasedCompoundProbe.lean)
+  ran eight serialized examples with 24 declaration goals,
+  56 function goals, 16 call laws and eight loop decreases.
+  It matched 16 returns and 48 limits and refused 13 edits,
+  six wrong maps and two changed rows. Run
+  `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/DataErasedCompoundProbe.lean"`.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -38909,8 +38932,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 25,899 declarations and 5,231 named conclusions
-in 1,874 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 27,011 declarations and 5,351 named conclusions
+in 1,911 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

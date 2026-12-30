@@ -5940,6 +5940,42 @@ bodies checks the possible spawn targets before any schedule is
 selected. The reference service and the cooperative interpreter
 remain distinct execution models.
 
+[The lock invariant](HostLockExecution.lean) holds for every
+cooperative run, including rejected operations. Each busy cell
+appears once on the lock stack. Fresh identifiers cannot overwrite
+a live cell. [At a terminal tick](HostLockTerminal.lean) on a
+checked program, the selector replay covers the entire live prefix
+and identifies the last instruction. Deadlock means a lock request
+for an already held cell, or an empty lock stack with no ready or
+timed candidate. This result does not guarantee progress.
+
+[The straight-line reader checker](DataStreamScan.lean) reads
+the selected entry directly from Core. It accepts a positive
+sequence of read_byte calls into distinct optional-byte slots
+and a copy of any selected response. [Both interpreters](DataStreamReserve.lean)
+agree on every slot, the remaining input and the limit locations.
+For N calls, depth one, N+1 steps and N+1 driver turns are necessary
+and sufficient. EOF yields an empty option. The result is about
+completed oracle reads.
+
+[The Shared export rule](HostHeapExportEntry.lean) accepts
+straight-line public bodies allocating optional Shared values.
+The return may select one of arbitrarily many pending options,
+with other slots dropped in any order. [The inventory proof](HostHeapExportCaller.lean)
+separates exported owners, retired payloads and unused stock.
+[A fresh caller](HostHeapExportResume.lean) can import and
+drop the returned value once. The engine uses an optional cell
+as its return type. General consuming callers remain open.
+
+[The compound call checker](DataErasedCompoundCheck.lean)
+supports capture-free substitutions of Boolean and conditional
+terms and selected aggregate and slice expressions. The checker
+requires a carrier, the preconditions and the exact specialized
+law. [The inference pass](DataErasedCompoundInfer.lean) only
+proposes substitutions. Successful verification recovers the
+original program, the declaration and function duties and
+Ranked.Correct. Unrestricted lemma instantiation remains open.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,
