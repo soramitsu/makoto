@@ -2,6 +2,7 @@
 # Compare the driver projections and its command line with results recorded
 # from the original driver. Usage: test.sh [EXECUTABLE [COMMAND_LINES]]
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)

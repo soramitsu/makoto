@@ -3,6 +3,7 @@
 # compare every table. This script authenticates their inputs, runs Lean
 # and compares the finished archive with its recorded digest.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
@@ -307,7 +308,8 @@ plain_stage() {
     availability
     proof_pinned join "$(option join)" "$(pin join)"
     same_model join 'incompatible join'
-    [ "$(proof_value "$parent/join/report.json" /parents/sites)" = "$(pin sites)" ] ||
+    digest=$(pin sites) || exit 1
+    [ "$(proof_value "$parent/join/report.json" /parents/sites)" = "$digest" ] ||
         proof_die 'incompatible join'
     shared join 'conflicting module'
     site_split "$parent/join"
@@ -334,7 +336,8 @@ guarded_stage() {
     proof_pinned paths "$(option paths)" "$(pin paths)"
     same_model sites parents
     same_model plain parents
-    [ "$(proof_value "$parent/plain/report.json" /join)" = "$(pin join)" ] || proof_die parents
+    digest=$(pin join) || exit 1
+    [ "$(proof_value "$parent/plain/report.json" /join)" = "$digest" ] || proof_die parents
     for name in sites plain paths; do shared "$name" 'conflicting module'; done
     resolve guards plain "$parent/sites/headers.json"
     cp "$here/InnerGuarded.lean" "$data/"

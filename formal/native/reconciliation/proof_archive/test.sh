@@ -2,6 +2,7 @@
 # Compare sealed reports with fixtures written by the original host and
 # check the refusals of the archive transport. No proof tool runs here.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)

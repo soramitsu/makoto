@@ -32,6 +32,14 @@ attempt() {
     set -e
 }
 
+# same_count A B REASON requires two arrays or objects of equal size. Two
+# failed reads would also be equal strings, so each one is checked first.
+same_count() {
+    counted_first=$(proof_archive count "$1") || exit 1
+    counted_second=$(proof_archive count "$2") || exit 1
+    [ "$counted_first" = "$counted_second" ] || proof_die "$3"
+}
+
 # text FILE POINTER prints one decoded string.
 text() { proof_archive text "$1" "$2"; }
 
@@ -204,8 +212,7 @@ immediate_sources() {
 # operand_rows MODE ROWS OUTPUT makes one observation for each row.
 operand_rows() {
     proof_call "$3" operand_sources "$1" "$2"
-    [ "$(proof_archive count "$3")" = "$(proof_archive count "$2")" ] ||
-        proof_die 'missing operand observations'
+    same_count "$3" "$2" 'missing operand observations'
 }
 
 # events MODE LISTS OUTPUT classifies the events of at most 128 decoders
@@ -256,8 +263,7 @@ conditions() {
 # projections HISTORIES OUTPUT gives a trace and its sorted needs each.
 projections() {
     proof_call "$tmp/projected" write_traces project "$1"
-    [ "$(proof_archive count "$tmp/projected")" = "$(proof_archive count "$1")" ] ||
-        proof_die 'missing write projection'
+    same_count "$tmp/projected" "$1" 'missing write projection'
     rows "$2" map "$tmp/projected" '["$/0",["$!sort","$/1"]]'
 }
 

@@ -66,8 +66,7 @@ call_batch() {
     rows "$tmp/request" map "$batch/rows" '["$/0","$/2","$/4","$/5"]'
     proof_call "$batch/plans" operand_replay orders "$tmp/request"
     for name in atoms plans; do
-        [ "$(proof_archive count "$batch/$name")" = "$(proof_archive count "$batch/rows")" ] ||
-            proof_die 'missing operand observations'
+        same_count "$batch/$name" "$batch/rows" 'missing operand observations'
     done
     call_orders
     call_samples

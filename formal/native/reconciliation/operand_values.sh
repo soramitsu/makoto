@@ -43,7 +43,7 @@ grammars() {
         done <"$tmp/tree.files"
         printf ']'
     } >"$1"
-    [ "$(proof_archive count "$1")" = "$(proof_archive count "$2")" ] || proof_die 'missing helper body'
+    same_count "$1" "$2" 'missing helper body'
 }
 
 # trees OUTPUT NAMES BODIES sail|c gives [name, parameters, body, pointer].
@@ -67,8 +67,7 @@ program() {
         if [ "$4" = c ]; then flag=true; else flag=false; fi
         rows "$tmp/request" map "$3" "[\"\$\",\"\$r/{}\",$flag]" r "$2"
         proof_call "$tmp/bodies" reply_tables "$5" "$tmp/request"
-        [ "$(proof_archive count "$tmp/bodies")" = "$(proof_archive count "$3")" ] ||
-            proof_die 'missing helper body'
+        same_count "$tmp/bodies" "$3" 'missing helper body'
     else rows "$tmp/bodies" map "$3" '"$r/{}"' r "$2"
     fi
     trees "$1" "$3" "$tmp/bodies" "$4"
@@ -167,8 +166,7 @@ replies_stage() {
         [ "$(proof_value "$parent/writes/report.json" /runtime)" = "$runtime_hash" ] ||
         proof_die 'wrong runtime or repaired C'
     proof_call "$tmp/contracts" write_traces contracts "$parent/writes/traces.json"
-    [ "$(proof_archive count "$tmp/contracts")" = "$(proof_archive count "$parent/writes/traces.json")" ] ||
-        proof_die 'missing reply inventory'
+    same_count "$tmp/contracts" "$parent/writes/traces.json" 'missing reply inventory'
     rows "$tmp/request" one '["$t","$b",["$!each","$c",["$!sort","$"]],"$p/requests"]' \
         t "$parent/writes/traces.json" b "$parent/writes/bindings.json" c "$tmp/contracts" p "$programs"
     proof_call "$tmp/records" reply_rows sites "$tmp/request"

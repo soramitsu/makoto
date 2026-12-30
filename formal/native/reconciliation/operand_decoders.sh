@@ -22,8 +22,7 @@ decoder_corpus() {
         d "$parent/dispatch/bindings.json" c "$corpus/code.json"
     proof_archive array "$tmp/rows" "$parent/sites/labels.json" >"$tmp/request"
     proof_call "$corpus/adapted" inner_events corpus "$tmp/request" "$here/inner_events/events.json"
-    [ "$(proof_archive count "$corpus/adapted")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing adapted decoder'
+    same_count "$corpus/adapted" "$corpus/keys.json" 'missing adapted decoder'
     rows "$corpus/source.json" one '"$a/*/0"' a "$corpus/adapted"
     rows "$corpus/target.json" map "$corpus/adapted" \
         '["$!if",["$!equal","$/2",null],"$c/{k/{@}}","$/2"]' c "$corpus/code.json" k "$corpus/keys.json"
@@ -41,8 +40,7 @@ observed_sail() {
     rows "$tmp/calls" map "$tmp/scans" '["$!default","$/1/#calls",[]]'
     rows "$tmp/names" map "$tmp/calls" '"$/*/2"'
     events source "$tmp/names" "$tmp/tagged"
-    [ "$(proof_archive count "$tmp/tagged")" = "$(proof_archive count "$tmp/calls")" ] ||
-        proof_die 'missing source events'
+    same_count "$tmp/tagged" "$tmp/calls" 'missing source events'
     rows "$corpus/observed.json" map "$tmp/tagged" \
         '["$!each","$",[["$/1","$/2"],"$c/{^@}/{/0}/0","$c/{^@}/{/0}/1"]]' c "$tmp/calls"
 }
@@ -87,8 +85,7 @@ flow_stage() {
     observed_c
     proof_pinned paths "$(option paths)" "$(pin paths)"
     syntax c "$corpus/target.json" "$tmp/scans"
-    [ "$(proof_archive count "$parent/paths/events.json")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing path events'
+    same_count "$parent/paths/events.json" "$corpus/keys.json" 'missing path events'
     rows "$tmp/labelled" map "$parent/paths/events.json" '"$"'
     rows "$tmp/inputs" map "$corpus/keys.json" '["$",["$!lines","$q/{@}/0"],
         ["$!each","$g/{@}",[["$/1","$/2"],"$q/{^@}/1/{/0}","$/0"]],
@@ -222,7 +219,8 @@ selector_batch() {
     rows "$batch/pruned" one '["$!each",["$!where",["$!each","$s",["$@","$/3/#"]],["$!more","$/1",0]],"$/0"]' \
         s "$batch/samples"
     echo '{}' >"$batch/reduced"
-    for index in $(proof_archive compact "$batch/pruned" | tr -d '[]' | tr ',' ' '); do
+    proof_archive compact "$batch/pruned" >"$batch/indices" || exit 1
+    for index in $(tr -d '[]' <"$batch/indices" | tr ',' ' '); do
         rows "$batch/one" one "[\"\$s/$index/1\"]" s "$batch/samples"
         syntax prepare "$batch/one" "$batch/ready"
         rows "$batch/request" one '["$c/0",["$!lines","$r/0"]]' c "$batch/one" r "$batch/ready"
@@ -242,8 +240,7 @@ selector_batch() {
     rows "$batch/messages" map "$batch/request" \
         '["$/0","$/1","$/2","$/3","$/4","$/5",["$/6","$/7","$/8"]]'
     selector records "$batch/messages" "$batch/found"
-    [ "$(proof_archive count "$batch/found")" = "$(proof_archive count "$batch/samples")" ] ||
-        proof_die 'missing selector record'
+    same_count "$batch/found" "$batch/samples" 'missing selector record'
     selector_history
 }
 
@@ -572,8 +569,7 @@ path_inputs() {
     rows "$tmp/labelled" one '["$!pairs","$k","$o"]' k "$corpus/keys.json" o "$corpus/observed.json"
     rows "$tmp/arms" map "$tmp/labelled" '"$"'
     proof_call "$corpus/erased" decoder_exits flags "$tmp/arms" "$here/inner_events/events.json"
-    [ "$(proof_archive count "$corpus/erased")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing erased arms'
+    same_count "$corpus/erased" "$corpus/keys.json" 'missing erased arms'
 }
 
 # aligned_events DIRECTORY pairs the live source events with the C
@@ -874,8 +870,10 @@ requests_stage() {
     proof_reader json_rows
     proof_json "$tmp/header" /counts >"$tmp/counts"
     counted=$("$reader" counter "$tmp/counts")
-    listed=$("$reader" python "$tmp/header" | sed "s/'counts': {[^}]*}/'counts': $counted/")
+    listed=$("$reader" python "$tmp/header")
+    listed=$(printf '%s' "$listed" | sed "s/'counts': {[^}]*}/'counts': $counted/")
     listed=${listed#?}
-    echo "{'paths': '$(pin paths)', 'observe': '$(pin observe)', ${listed%?}, 'oracles': $("$reader" python "$tmp/oracles")}"
+    oracles=$("$reader" python "$tmp/oracles")
+    echo "{'paths': '$(pin paths)', 'observe': '$(pin observe)', ${listed%?}, 'oracles': $oracles}"
     seal 1 '' <"$tmp/summary"
 }
