@@ -67,6 +67,52 @@ same "$(jq -c .sample.refusals "$cases")" "$(jq -c '.[1]' "$dir/sample")" 'selec
 same '{"gate_assignments":64,"word_pairs":256,"word_outputs":20,"selector_changes":4,"wsp_masks":31}' \
     "$(bash "$host" --circuit-controls)" 'circuit controls'
 
+# The row archive has its own host. A stand-in records the arguments that
+# it receives and ends with a chosen status.
+rows=$dir/row-host
+mkdir "$rows"
+cp "$host" "$here/../reservation_host.sh" "$rows/"
+cat >"$rows/adaptive_rows.sh" <<'S'
+#!/bin/sh
+printf '%s\n' "$@" >"$ROWS_SEEN"
+if [ "$ROWS_STATUS" != 0 ]; then echo 'row archive refused' >&2; exit "$ROWS_STATUS"; fi
+echo 'row archive report'
+S
+machine() {
+    ROWS_SEEN=$dir/seen ROWS_STATUS=$1 bash "$rows/batch_paths.sh" --machine "$dir/a machine" "${@:2}"
+}
+for variant in default residual; do
+    for mode in replay produce; do
+        for changes in '' --mutations; do
+            printf '%s\n' "$dir/a machine" --certify "$variant" "--$mode" "$dir/a proof" >"$dir/wanted"
+            set -- "--$mode" "$dir/a proof"
+            if [[ $variant != default ]]; then set -- "--$variant" "$@"; fi
+            if [[ $mode == produce ]]; then
+                set -- "$@" --cadical "$dir/a solver"
+                printf '%s\n' --cadical "$dir/a solver" >>"$dir/wanted"
+            fi
+            if [[ $changes ]]; then
+                set -- "$@" "$changes"
+                echo "$changes" >>"$dir/wanted"
+            fi
+            rm -f "$dir/seen"
+            machine 0 "$@" >"$dir/out" 2>"$dir/error" ||
+                { echo "row archive $variant $mode ended with status $?" >&2; exit 1; }
+            cmp "$dir/wanted" "$dir/seen"
+            same 'row archive report' "$(cat "$dir/out")" "row archive $variant $mode"
+            [[ ! -s $dir/error ]]
+            rm "$dir/seen"
+            refuse 'row archive refused' machine 1 "$@"
+            cmp "$dir/wanted" "$dir/seen"
+        done
+    done
+done
+for code in 2 7; do
+    status=0
+    machine "$code" --replay "$dir/a proof" >"$dir/out" 2>"$dir/error" || status=$?
+    [[ $status == "$code" && ! -s $dir/out ]] || { echo "row archive status $status for $code" >&2; exit 1; }
+done
+
 # A solver that repeats a fixed verdict for one question.
 cat >"$dir/solver" <<'S'
 #!/bin/sh

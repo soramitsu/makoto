@@ -87,8 +87,10 @@ if [[ $machine ]]; then
     else set -- "$@" --replay "$evidence"
     fi
     if [[ $changes ]]; then set -- "$@" --mutations; fi
+    # A failure ends the run here and keeps its status.
     bash "$here/adaptive_rows.sh" "$@"
-    exit
+    finished=yes
+    exit 0
 fi
 
 # Build a program once with the self-hosted driver.
