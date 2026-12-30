@@ -6,6 +6,11 @@ mod index;
 mod pool;
 mod candidates;
 mod cost;
+mod calibration;
+mod meter;
+mod pixels;
+mod codec;
+mod exact;
 mod score;
 mod run;
 mod observations;
@@ -30,21 +35,10 @@ use std::json_value::array_offsets;
 use std::byte_writer::put;
 use std::byte_writer::number;
 
-// CLI integers accept an optional sign and leading zeroes. The saved
-// trace continues to require a canonical decimal string for every value.
-fn normalize(text: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if text.len() == 0 { return None; }
-    let neg = text[0] == 45;
-    let mut start = if neg || text[0] == 43 { 1usize } else { 0usize };
-    while start+1 < text.len() && text[start] == 48 { start += 1; }
-    if start >= text.len() || text[start] < 48 || text[start] > 57 { return None; }
-    if neg && text[start] != 48 { return std::bytes::concat(b"-",&text[start..text.len()]); }
-    std::bytes::copy(&text[start..text.len()])
-}
-
 // Keep the JSON representation in the candidate digest. A quoted and an
 // unquoted integer at different positions still count as duplicate inputs.
-fn candidates_file(path: &[u8], rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
+fn candidates_file(sig: &exact::Signature, axes: &[Axis], path: &[u8],
+                   rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
     let raw = match std::file_snapshot::read(&path,16777216) {
         Ok(text) => text,
         Err(_) => { return None; },
@@ -54,71 +48,47 @@ fn candidates_file(path: &[u8], rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses 
     let mut digits: Vec<u8> = vec_new();
     let mut keys: Vec<Key> = vec_new();
     if items.len() < 2 || items.len() > 4096
-        || !vec_try_reserve(&mut keys,items.len()) || !vec_try_reserve(&mut rows,items.len()) {
+        || !vec_try_reserve(&mut keys,items.len()) || !vec_try_reserve(&mut rows,items.len()*axes.len()) {
         return None;
     }
     for i in 0usize..items.len() {
-        let one = array_offsets(&doc,items[i])?;
-        if one.len() != 1 { return None; }
-        let text = coordinate(&doc,one[0])?;
-        let x = saved::decimal(&text)?;
         let start = digits.len();
-        if !append(&mut digits,&text) { return None; }
+        exact::row(&sig,&axes,&doc,items[i],&mut rows,&mut digits)?;
         vec_push(&mut keys,Key { start: start, end: digits.len(), value: i });
-        vec_push(&mut rows,x);
     }
     if !std::byte_index::sort_unique(&digits,&mut keys) { return None; }
     std::makoto_digest::v1(b"source",&doc)
 }
 
-fn identity(inputs: &[u8], rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
+fn identity(name: &[u8], source: &score::Source, sig: &exact::Signature, axes: &[Axis],
+            inputs: &[u8], rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc, fs {
     let mut id: Vec<u8> = vec_new();
-    if !append(&mut id,b"{\"item\":\"cost::loss\",\"teacher_model\":\"selfhost-source-sha256:") { return None; }
-    if !score::digest(&mut id) { return None; }
-    if !append(&mut id,b"\",\"input_types\":[\"BigInt\"],\"output_type\":\"BigInt\"") { return None; }
+    if !append(&mut id,b"{\"item\":\"") || !append(&mut id,&name)
+        || !append(&mut id,b"\",\"teacher_model\":\"selfhost-source-sha256:")
+        || !score::digest(&source,&mut id)
+        || !append(&mut id,b"\",\"input_types\":") || !append(&mut id,&sig.inputs)
+        || !append(&mut id,b",\"output_type\":\"") || !append(&mut id,&sig.output_type)
+        || !append(&mut id,b"\"") { return None; }
     if inputs.len() > 0 {
-        let digest = candidates_file(&inputs,&mut rows)?;
+        let digest = candidates_file(&sig,&axes,&inputs,&mut rows)?;
         if !append(&mut id,b",\"domain\":{\"kind\":\"numeric\",\"digest\":\"") || !append(&mut id,&digest)
-            || !append(&mut id,b"\",\"rows\":") || !std::bytes::append_decimal(&mut id,rows.len() as u64)
+            || !append(&mut id,b"\",\"rows\":") || !std::bytes::append_decimal(&mut id,(rows.len()/axes.len()) as u64)
             || !append(&mut id,b"}") { return None; }
     }
     if !append(&mut id,b"}") { return None; }
     Some(id)
 }
 
-fn coordinate(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
-    if doc[pos] == 34 {
-        let text = std::json_value::string(&doc,pos)?;
-        return normalize(&text);
-    }
-    let stop = std::json::end(&doc,pos);
-    // JSON numbers must fit the legacy signed or unsigned integer token.
-    // Quoted coordinates have no machine-word limit.
-    if std::decimal::parse_i64(&doc[pos..stop]) == None && std::decimal::parse_u64(&doc[pos..stop]) == None {
-        return None;
-    }
-    std::bytes::copy(&doc[pos..stop])
-}
-
-fn interval(text: &[u8]) -> Option<Axis> uses alloc {
-    let doc = std::json_object::checked(&text)?;
-    let axes = array_offsets(&doc,0)?;
-    if axes.len() != 1 { return None; }
-    let pair = array_offsets(&doc,axes[0])?;
-    if pair.len() != 2 { return None; }
-    let lower = !std::json::is_value(&doc,pair[0],b"null");
-    let upper = !std::json::is_value(&doc,pair[1],b"null");
-    let mut a = Axis { lo: 0, hi: 0, lower: lower, upper: upper };
-    if lower { let lo = coordinate(&doc,pair[0])?; a.lo = saved::decimal(&lo)?; }
-    if upper { let hi = coordinate(&doc,pair[1])?; a.hi = saved::decimal(&hi)?; }
-    if lower && upper && a.lo > a.hi { return None; }
-    Some(a)
-}
-
-fn output(report: &session::Summary, x: BigInt) -> Option<()> uses alloc, io {
+fn output(name: &[u8], report: &session::Summary, x: &[BigInt],
+          target: Option<BigInt>) -> Option<u8> uses alloc, io {
     let mut out = std::byte_writer::writer();
-    put(&mut out,b"{\"item\":\"cost::loss\",\"best\":{\"input\":[");
-    recorder::decimal(&mut out,x)?;
+    put(&mut out,b"{\"item\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"best\":{\"input\":[");
+    for j in 0usize..x.len() {
+        if j != 0 { put(&mut out,b","); }
+        recorder::decimal(&mut out,x[j])?;
+    }
     put(&mut out,b"],\"value\":");
     recorder::decimal(&mut out,report.value)?;
     match report.index {
@@ -135,31 +105,43 @@ fn output(report: &session::Summary, x: BigInt) -> Option<()> uses alloc, io {
     number(&mut out,report.rechecks as u64);
     put(&mut out,b",\"stop\":\"");
     if report.stop == run::TARGET { put(&mut out,b"target"); }
+    else if report.stop == run::LOWER_BOUND { put(&mut out,b"type-minimum"); }
     else if report.stop == run::BUDGET { put(&mut out,b"budget"); }
     else if report.stop == run::EXHAUSTED { put(&mut out,b"exhausted"); }
     else { return None; }
-    put(&mut out,b"\"}\n");
+    put(&mut out,b"\",\"spans\":");
+    put(&mut out,&report.spans);
+    put(&mut out,b",\"at_most\":");
+    let mut status = 0u8;
+    match target {
+        Some(t) => {
+            recorder::decimal(&mut out,t)?;
+            if report.value <= t { put(&mut out,b",\"target_met\":true"); }
+            else { put(&mut out,b",\"target_met\":false"); status = 1; }
+        },
+        None => { put(&mut out,b"null,\"target_met\":null"); },
+    }
+    put(&mut out,b"}\n");
     let bytes = std::byte_writer::finish(out)?;
     print_bytes(&bytes);
-    Some(())
+    Some(status)
 }
 
-fn execute(budget: usize, target: Option<BigInt>, requested: &[Axis],
-           resume: &[u8], save: &[u8], inputs: &[u8]) -> Option<()> uses alloc, io, fs, rand, time {
+fn execute(name: &[u8], source: score::Source, sig: &exact::Signature, axes: &[Axis],
+           budget: usize, target: Option<BigInt>, requested: &[Axis],
+           resume: &[u8], save: &[u8], inputs: &[u8]) -> Option<u8> uses alloc, io, fs, rand, time {
     let mut rows: Vec<BigInt> = vec_new();
-    let id = identity(&inputs,&mut rows)?;
-    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
-    let axes = [open];
+    let id = identity(&name,&source,&sig,&axes,&inputs,&mut rows)?;
     let mut data: Vec<BigInt> = vec_new();
     let mut point: Vec<BigInt> = vec_new();
     if rows.len() > 0 {
-        let found = session::numeric(score::fresh(),&id,&axes,&open,&rows,budget,target,
+        let found = session::numeric(source,&id,&axes,&sig.output,&rows,budget,target,
                                      &resume,&save,&data,&mut point)?;
-        return output(&found,point[0]);
+        return output(&name,&found,&point,target);
     }
-    let report = session::search(score::fresh(),&id,&axes,&open,&requested,budget,target,
+    let report = session::search(source,&id,&axes,&sig.output,&requested,budget,target,
                                  &resume,&save,&mut data,&mut point)?;
-    output(&report,point[0])
+    output(&name,&report,&point,target)
 }
 
 fn command() -> Option<u8> uses env, alloc, io, fs, rand, time {
@@ -168,13 +150,14 @@ fn command() -> Option<u8> uses env, alloc, io, fs, rand, time {
     let mut inputs: Vec<u8> = vec_new();
     let mut save: Vec<u8> = vec_new();
     let mut resume: Vec<u8> = vec_new();
-    let mut requested: Vec<Axis> = vec_new();
+    let mut item: Vec<u8> = vec_new();
+    let mut bounds: Vec<u8> = vec_new();
     let mut key = [0u8;32];
     let mut arg = [0u8;4096];
-    for i in 0usize..7 {
+    for i in 0usize..8 {
         let size = os_arg(1+2*i,&mut key);
         if size == -2 { break; }
-        if size <= 0 || i == 6 { return None; }
+        if size <= 0 || i == 7 { return None; }
         let n = os_arg(2+2*i,&mut arg);
         if n <= 0 || (n >= 2 && arg[0] == 45 && arg[1] == 45) { return None; }
         let len = size as usize;
@@ -184,13 +167,13 @@ fn command() -> Option<u8> uses env, alloc, io, fs, rand, time {
             if count == 0 || count > 1024 { return None; }
             budget = count as usize;
         } else if target == None && equal(&key[0..len],b"--at-most") {
-            let text = normalize(&arg[0..m])?;
+            let text = exact::normalize(&arg[0..m])?;
             let y = saved::decimal(&text)?;
             target = Some(y);
-        } else if requested.len() == 0 && equal(&key[0..len],b"--bounds") {
-            let a = interval(&arg[0..m])?;
-            if !vec_try_reserve(&mut requested,1) { return None; }
-            vec_push(&mut requested,a);
+        } else if item.len() == 0 && equal(&key[0..len],b"--item") {
+            if !append(&mut item,&arg[0..m]) { return None; }
+        } else if bounds.len() == 0 && equal(&key[0..len],b"--bounds") {
+            if !append(&mut bounds,&arg[0..m]) { return None; }
         } else if inputs.len() == 0 && equal(&key[0..len],b"--inputs") {
             if !append(&mut inputs,&arg[0..m]) { return None; }
         } else if save.len() == 0 && equal(&key[0..len],b"--save") {
@@ -199,12 +182,21 @@ fn command() -> Option<u8> uses env, alloc, io, fs, rand, time {
             if !append(&mut resume,&arg[0..m]) { return None; }
         } else { return None; }
     }
-    if requested.len() != 0 && inputs.len() != 0 { return None; }
+    if bounds.len() != 0 && inputs.len() != 0 { return None; }
+    if item.len() == 0 && !append(&mut item,b"cost::loss") { return None; }
+    let source = score::select(&item)?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = score::signature(&source,&mut axes)?;
+    let requested = exact::bounds(&sig,&axes,&bounds)?;
+    match target {
+        Some(t) => { if !saved::within(&sig.output,t) { return None; } },
+        None => {},
+    }
     if budget == 0 { budget = 64; }
-    match execute(budget,target,&requested,&resume,&save,&inputs) {
-        Some(_) => Some(0u8),
+    match execute(&item,source,&sig,&axes,budget,target,&requested,&resume,&save,&inputs) {
+        Some(status) => Some(status),
         None => {
-            eprint_bytes(b"Could not run cost::loss. Check the saved history and the output path. To replace a file, resume it first.\n");
+            eprint_bytes(b"Could not run search. Check the inputs, saved history and output path. To replace a file, resume it first.\n");
             Some(1u8)
         },
     }
@@ -214,7 +206,7 @@ fn main() -> u8 uses env, alloc, io, fs, rand, time {
     match command() {
         Some(status) => status,
         None => {
-            eprint_bytes(b"usage: search.sh [--probes N] [--at-most N] [--bounds '[[LOW,HIGH]]' | --inputs FILE] [--resume FILE] [--save FILE]\n");
+            eprint_bytes(b"usage: search.sh [--item MODULE::FN] [--probes N] [--at-most N] [--bounds '[[LOW,HIGH],...]' | --inputs FILE] [--resume FILE] [--save FILE]\nitems: cost::loss (default), cost::distance, calibration::level, calibration::alignment, meter::score, pixels::opaque, codec::decode\n");
             2
         },
     }

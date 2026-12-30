@@ -5,22 +5,26 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fitted-summary.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
-if ! "${KAMOTSU:-kamotsu}" --package "$tmp" build > "$tmp/build.log" 2>&1; then
-    tail -50 "$tmp/build.log" >&2
-    exit 1
-fi
-driver=$tmp/target/debug/fitted_summary
+sh "$here/build.sh" "$tmp"
+driver=$tmp/fitted_summary
 
 # SHA-256 of the former summary's full Markdown output, including model
 # order, both success tables, paired counts and all blank lines.
 gzip -cd < "$here/../fitted.csv.gz" > "$tmp/archive"
 "$driver" "$tmp/archive" > "$tmp/report"
-digest=$(shasum -a 256 "$tmp/report")
+if command -v sha256sum >/dev/null 2>&1; then
+    digest=$(sha256sum < "$tmp/report")
+else
+    digest=$(shasum -a 256 < "$tmp/report")
+fi
 if [ "${digest%% *}" != bd5a84773d7a90e70cca5c74b09afe01be67bb9802be3a9793f3e0ac5e4d475b ]; then
     echo "fitted-guide report mismatch" >&2
     exit 1
 fi
+# Exercise the public launcher without a package compiler.
+KAMOTSU="$tmp/unavailable" sh "$here/../../fitted.sh" --summary > "$tmp/launched"
+cmp "$tmp/report" "$tmp/launched"
+
 # Case matching must be independent of row and column order.
 awk -F, '{
     sub(/\r$/, "", $NF)
@@ -58,8 +62,12 @@ echo "checked budget boundaries, failed fits and training hits"
 
 # Reject corrupt rows before emitting any part of the Markdown report.
 reject() {
-    if "$driver" "$tmp/bad" > "$tmp/report" 2>/dev/null || [ -s "$tmp/report" ]; then
-        echo "invalid input accepted for $1" >&2
+    status=0
+    "$driver" "$tmp/bad" > "$tmp/report" 2> "$tmp/error" || status=$?
+    if [ "$status" -ne 1 ] || [ -s "$tmp/report" ] || \
+        ! grep -Fqx 'invalid, duplicate or incomplete fitted-guide trial' "$tmp/error"; then
+        echo "expected refusal for $1, got status $status" >&2
+        cat "$tmp/error" >&2
         exit 1
     fi
 }

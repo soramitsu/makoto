@@ -9,6 +9,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout
+sh "$here/layout/check.sh" "$tmp/layout"
 for mode in tests replay-tests plan-tests search-tests; do
     sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode"
     "$tmp/$mode"
@@ -17,6 +19,8 @@ sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/inspect" inspect
 sh "$here/inspect-check.sh" "$tmp/inspect"
 sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search
 sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/aggregate-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/archive.sh"
 
 # Keep these samples in the same order as the published study. Include

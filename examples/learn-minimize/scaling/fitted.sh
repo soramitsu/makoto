@@ -40,24 +40,22 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fitted.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 work=$(CDPATH='' cd "$work" && pwd -P)
-build() {
-    cp -R "$here/big/$1/src" "$here/big/$1/Kamotsu.toml" "$work/"
-    "${KAMOTSU:-${binary:-kamotsu}}" --package "$work" build >&2
-}
 if [ -n "$summary" ]; then
-    build fitted_summary
+    sh "$here/big/fitted_summary/build.sh" "$work"
     case $summary in
         -) cat > "$work/summary.csv" ;;
         *.gz) gzip -dc < "$summary" > "$work/summary.csv" ;;
         *) cat < "$summary" > "$work/summary.csv" ;;
     esac
-    "$work/target/debug/fitted_summary" "$work/summary.csv"
+    "$work/fitted_summary" "$work/summary.csv"
     exit
 fi
 binary=$(command -v "$binary") || usage 2 >&2
 case $binary in /*) ;; *) binary=$PWD/$binary ;; esac
 [ -x "$binary" ] || usage 2 >&2
-build fitted
+# Live trials still use the checked package toolchain for source fitting.
+cp -R "$here/big/fitted/src" "$here/big/fitted/Kamotsu.toml" "$work/"
+"${KAMOTSU:-$binary}" --package "$work" build >&2
 "$work/target/debug/guide_trial" 0 "$families" "$cases" > "$work/plan"
 if [ -s "$work/plan" ]; then
     xargs -n 4 -P "$jobs" "$here/big/fitted/trial.sh" "$work" "$binary" "$which" "$tolerance" < "$work/plan"

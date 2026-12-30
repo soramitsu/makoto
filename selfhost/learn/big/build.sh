@@ -22,6 +22,9 @@ case $mode in
     inspect)
         entry=$learn/big/inspect.mkt
         standard="$json fs" ;;
+    layout)
+        entry=$learn/big/layout.mkt
+        standard='bytes hex little_endian utf8 json byte_writer' ;;
     search|search-tests)
         entry=$learn/big/search.mkt
         standard="$json sha256 file_buffer file_snapshot path fs makoto_digest" ;;
@@ -33,16 +36,39 @@ esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp "$entry" "$tmp/main.mkt"
+fixture=$root/examples/learn-minimize/scaling/big/layout
+if [ "$mode" = search-tests ]; then
+    { printf 'mod sample;\n'; cat "$entry"; } > "$tmp/main.mkt"
+else
+    cp "$entry" "$tmp/main.mkt"
+fi
 modules=$(sed -n 's/^mod \([a-z_][a-z_0-9]*\);$/\1/p' "$tmp/main.mkt")
 for name in $modules; do
     case $mode:$name in
+        layout*:lex|layout*:tokens|layout*:number|layout*:emit|layout*:modules|layout*:symbols)
+            file=$root/selfhost/src/$name.mkt
+            cp "$root/selfhost/src/$name.spec.mkt" "$tmp/" ;;
         search*:journal) file=$learn/big/journal.mkt ;;
         *:journal) file=$learn/big/count.mkt ;;
         search*:score) file=$learn/big/lesson.mkt ;;
+        search-tests:sample)
+            file=$fixture/sample.mkt
+            cp "$fixture/sample.spec.mkt" "$tmp/" ;;
         search*:cost)
             file=$root/examples/learn-bigint/src/cost.mkt
             cp "$root/examples/learn-bigint/src/cost.spec.mkt" "$tmp/" ;;
+        search*:calibration)
+            file=$root/examples/learn-minimize/src/calibration.mkt
+            cp "$root/examples/learn-minimize/src/calibration.spec.mkt" "$tmp/" ;;
+        search*:meter)
+            file=$root/examples/learn-general/src/meter.mkt
+            cp "$root/examples/learn-general/src/meter.spec.mkt" "$tmp/" ;;
+        search*:pixels)
+            file=$root/examples/metal-map/src/pixels.mkt
+            cp "$root/examples/metal-map/src/pixels.spec.mkt" "$tmp/" ;;
+        search*:codec)
+            file=$root/examples/codec/src/codec.mkt
+            cp "$root/examples/codec/src/codec.spec.mkt" "$root/examples/codec/src/codec.proof.mkt" "$tmp/" ;;
         replay-tests:score) file=$learn/big/replay_score.mkt ;;
         *:real) file=$learn/real.mkt ;;
         *:score|*:families|*:legacy) file=$example/$name.mkt ;;
@@ -66,9 +92,28 @@ for name in $modules; do
 done
 case $mode in
     search*)
-        # Bind the identity to the frozen objective and its constants.
-        # This example has no imported modules in its objective closure.
-        cat "$tmp/cost.mkt" "$tmp/cost.spec.mkt" > "$tmp/objective"
+        # These modules are self-contained. Hash the frozen files
+        # before expansion, keeping existing cost::loss histories usable.
+        objectives='cost calibration meter pixels codec'
+        set -- cost::loss cost::distance calibration::alignment calibration::level \
+            meter::score pixels::opaque codec::decode
+        if [ "$mode" = search-tests ]; then
+            objectives="$objectives sample"
+            set -- "$@" sample::read sample::last
+        fi
+        for name in $objectives; do
+            cat "$tmp/$name.mkt" "$tmp/$name.spec.mkt" > "$tmp/objective"
+            if [ -f "$tmp/$name.proof.mkt" ]; then
+                cat "$tmp/$name.proof.mkt" >> "$tmp/objective"
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+                digest=$(sha256sum < "$tmp/objective")
+            else
+                digest=$(shasum -a 256 < "$tmp/objective")
+            fi
+            printf '\nfn %s_digest(out: &mut Vec<u8>) -> bool uses alloc { std::bytes::append(&mut out,b"%s") }\n' \
+                "$name" "${digest%% *}" >> "$tmp/score.mkt"
+        done
         # The seed accepts wide typed literals in expressions, but not
         # as named constants. Expand the three constants in both files.
         # Substitute CENTER_SIGNED before its prefix CENTER.
@@ -80,13 +125,13 @@ case $mode in
                 -f "$tmp/constants" "$tmp/cost.$ext" > "$tmp/expanded"
             mv "$tmp/expanded" "$tmp/cost.$ext"
         done
-        if command -v sha256sum >/dev/null 2>&1; then
-            digest=$(sha256sum < "$tmp/objective")
-        else
-            digest=$(shasum -a 256 < "$tmp/objective")
-        fi
-        printf '\npub fn digest(out: &mut Vec<u8>) -> bool uses alloc { std::bytes::append(&mut out,b"%s") }\n' \
-            "${digest%% *}" >> "$tmp/score.mkt" ;;
+        sh "$learn/big/build.sh" "$seed" "$tmp/layout" layout
+        # shellcheck disable=SC2086
+        sh "$root/selfhost/input.sh" "$tmp" $objectives > "$tmp/objectives"
+        "$tmp/layout" "$@" < "$tmp/objectives" >> "$tmp/score.mkt"
+        if [ "$mode" = search-tests ]; then
+            cat "$fixture/checks.mkt" >> "$tmp/score.mkt"
+        fi ;;
 esac
 # shellcheck disable=SC2086
 sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" \

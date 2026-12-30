@@ -1,6 +1,6 @@
 # Multiscale search on unseen stars and EEG participants
 
-The [benchmark](../crates/makoto-learn/benches/extrema_multiscale.rs) fits
+The [benchmark](../selfhost/learn/extrema/multiscale.mkt) fits
 the [multiscale search strategy](learn-extrema-earthquakes.md#fitting-the-schedule)
 separately on Kepler flux and resting EEG. It reuses the stars, participants,
 folds and adaptive refinement baseline of the [transfer benchmark](learn-extrema-transfer.md).
@@ -91,8 +91,8 @@ mean gaps under multiscale search were EEG participants S007 and S015.
 * **Stars.** The [Kepler cohort](../crates/makoto-learn/examples/extrema/data/astronomy/cohort/README.md)
   contains 77,889 retained Q1 and Q2 flux samples in electrons/s.
   Gaps and removed observations make the time between neighboring rows
-  variable. [`RowModel`](../crates/makoto-learn/src/extrema/series/multiscale.rs)
-  uses strides of 1, 2, 4, 8, 16, 32 or 64 retained observations. A jump
+  variable. The [row schedules](../selfhost/learn/extrema/staged.mkt)
+  use strides of 1, 2, 4, 8, 16, 32 or 64 retained observations. A jump
   can cross a gap between quarters. The fixed control uses a 25% pilot
   and a 16-row stride. Twenty of 24 learned schedules started at 64 rows.
 * **EEG.** The [participant cohort](../crates/makoto-learn/examples/extrema/data/neuroscience/cohort/README.md)
@@ -114,14 +114,19 @@ does not classify transits or physiological events.
 
 ## Reproduce offline
 
+From the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and Python 3, run
+
 ```sh
 for field in astronomy neuroscience
 do
     python3 -B "crates/makoto-learn/examples/extrema/data/$field/cohort/refresh.py" --check || exit 1
 done
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale
 mkdir -p target/extrema
-cargo bench --locked --offline -p makoto-learn --bench extrema_multiscale > target/extrema/multiscale.csv
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/multiscale" multiscale
+"$work/multiscale" crates/makoto-learn/examples/extrema/data > target/extrema/multiscale.csv
+sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
 report=crates/makoto-learn/examples/extrema/transfer.py
 python3 -B "$report" --multiscale < target/extrema/multiscale.csv > target/extrema/multiscale-summary.csv
 python3 -B "$report" --multiscale --overview < target/extrema/multiscale.csv > target/extrema/multiscale-overview.csv
@@ -133,9 +138,10 @@ uses one quarter of the probes for exploration and starts refinement
 64 retained rows away. For EEG, `0ms` denotes adjacent refinement.
 The [report script](../crates/makoto-learn/examples/extrema/transfer.py)
 checks memberships, budgets and frozen schedules. Negative gap deltas
-favor the listed method. Median timings include read checks and six
-concurrent budget and direction jobs, so use read counts to compare
-measurement cost.
+favor the listed method. Median timings cover the search alone, over
+values ranked in advance. Use read counts to compare measurement cost.
+The [check](../selfhost/learn/extrema/studies-check.sh) compares the averages
+with the first table and tests every row.
 
 ## Credits
 

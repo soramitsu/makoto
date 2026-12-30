@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the cost::loss session against the checked-out Makoto sources.
+# Build the linked examples and their typed calls from this checkout.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)

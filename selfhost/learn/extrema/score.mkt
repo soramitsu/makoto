@@ -1,0 +1,78 @@
+// Score searches of complete recordings in their original units.
+use cohort::Cohort;
+
+pub const SEEDS: usize = 101;
+
+// Exhaustive reference values. The searches never see them. Best and cutoff
+// are ranks. The cutoff is the last of the most extreme 1%.
+#[derive(Copy)]
+pub struct Truth { pub minimum: bool, pub best: u64, pub cutoff: u64, pub optimum: u64, pub span: u64 }
+
+pub fn truth(c: &Cohort, r: usize, minimum: bool) -> Truth uses alloc {
+    let base = c.starts[r];
+    let len = c.starts[r + 1] - base;
+    let mut sorted: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut sorted, len);
+    for i in 0usize..len { vec_push(&mut sorted, c.ranks[base + i]); }
+    heap::sort(&mut sorted);
+    let mut low = 0u64;
+    let mut high = 0u64;
+    for i in 0usize..len {
+        if c.ranks[base + i] == sorted[0] { low = c.values[base + i]; }
+        if c.ranks[base + i] == sorted[len - 1] { high = c.values[base + i]; }
+    }
+    let tail = (len + 99) / 100;
+    let span = real::sub(high, low);
+    if minimum { return Truth { minimum: true, best: sorted[0], cutoff: sorted[tail - 1], optimum: low, span: span }; }
+    Truth { minimum: false, best: sorted[len - 1], cutoff: sorted[len - tail], optimum: high, span: span }
+}
+
+pub fn field(value: u64, places: usize) uses io { print_str(","); chance::decimal(value, places); }
+
+pub fn room(budget: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, SEEDS * budget);
+    for i in 0usize..SEEDS * budget { vec_push(&mut out, 0usize); }
+    out
+}
+
+// Print the seeds, calls, mean gap, its percentage of the range and both hit
+// rates. The traces hold `budget` times per seed, one seed after another.
+pub fn show(c: &Cohort, r: usize, t: Truth, budget: usize, traces: &[usize]) uses alloc, io {
+    let base = c.starts[r];
+    let mut gaps = 0u64;
+    let mut exact = 0usize;
+    let mut hits = 0usize;
+    assert traces.len() == SEEDS * budget;
+    for seed in 0usize..SEEDS {
+        // Every read counts once and must be new to this search.
+        let mut seen = draws::table(budget);
+        let mut best = traces[seed * budget];
+        for i in 0usize..budget {
+            let time = traces[seed * budget + i];
+            let slot = draws::locate(&seen, time);
+            assert seen[slot] == 0;
+            seen[slot] = time + 1;
+            let rank = c.ranks[base + time];
+            let top = c.ranks[base + best];
+            if (t.minimum && rank < top) || (!t.minimum && rank > top) { best = time; }
+        }
+        let rank = c.ranks[base + best];
+        gaps = real::add(gaps, real::abs(real::sub(t.optimum, c.values[base + best])));
+        if rank == t.best { exact += 1; }
+        if (t.minimum && rank <= t.cutoff) || (!t.minimum && rank >= t.cutoff) { hits += 1; }
+    }
+    let gap = real::div(gaps, real::f(SEEDS));
+    let share = if t.span == 0 { 0u64 } else { real::div(real::mul(gap, real::f(100)), t.span) };
+    field(SEEDS as u64, 0);
+    field(budget as u64, 0);
+    field(recorded::fixed(gap, 12), 12);
+    field(recorded::fixed(share, 12), 12);
+    field(recorded::fixed(real::frac(100 * exact, SEEDS), 9), 9);
+    field(recorded::fixed(real::frac(100 * hits, SEEDS), 9), 9);
+}
+
+pub fn median(elapsed: &mut [u64]) -> u64 {
+    heap::sort(&mut elapsed);
+    elapsed[elapsed.len() / 2]
+}

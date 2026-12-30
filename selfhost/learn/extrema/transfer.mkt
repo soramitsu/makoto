@@ -9,16 +9,16 @@ mod search;
 mod chance;
 mod recorded;
 mod cohort;
+mod score;
 mod region;
 mod lag;
 mod learned;
 use cohort::Cohort;
 use learned::Model;
+use score::Truth;
+use score::field;
 
-const SEEDS: usize = 101;
 const ARRAY: usize = 4;
-
-fn field(value: u64, places: usize) uses io { print_str(","); chance::decimal(value, places); }
 
 fn name(c: &Cohort, r: usize) uses io { print_bytes(&c.names[c.ends[r]..c.ends[r + 1]]); }
 
@@ -35,69 +35,18 @@ fn held(c: &Cohort, fold: usize, r: usize) -> bool {
     c.names[c.ends[r]] == 85
 }
 
-// Reference values for scoring alone. The searches never see them.
-#[derive(Copy)]
-struct Truth { best: u64, cutoff: u64, optimum: u64, span: u64 }
-
-fn truth(c: &Cohort, r: usize, minimum: bool) -> Truth uses alloc {
-    let base = c.starts[r];
-    let len = c.starts[r + 1] - base;
-    let mut sorted: Vec<u64> = vec_new();
-    assert vec_try_reserve(&mut sorted, len);
-    for i in 0usize..len { vec_push(&mut sorted, c.ranks[base + i]); }
-    heap::sort(&mut sorted);
-    let mut low = 0u64;
-    let mut high = 0u64;
-    for i in 0usize..len {
-        if c.ranks[base + i] == sorted[0] { low = c.values[base + i]; }
-        if c.ranks[base + i] == sorted[len - 1] { high = c.values[base + i]; }
-    }
-    let tail = (len + 99) / 100;
-    let span = real::sub(high, low);
-    if minimum { return Truth { best: sorted[0], cutoff: sorted[tail - 1], optimum: low, span: span }; }
-    Truth { best: sorted[len - 1], cutoff: sorted[len - tail], optimum: high, span: span }
-}
-
 fn measure(c: &Cohort, r: usize, m: &Model, method: usize, budget: usize, t: Truth) uses alloc, io, time {
     let base = c.starts[r];
     let end = c.starts[r + 1];
     let mut elapsed = [0u64; 101];
-    let mut gaps = 0u64;
-    let mut exact = 0usize;
-    let mut hits = 0usize;
-    let mut trace: Vec<usize> = vec_new();
-    assert vec_try_reserve(&mut trace, budget);
-    for i in 0usize..budget { vec_push(&mut trace, 0usize); }
-    for seed in 0usize..SEEDS {
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
         let start = os_steady_ns();
-        learned::probe(&m, method, &c.ranks[base..end], seed as u64, &mut trace);
+        learned::probe(&m, method, &c.ranks[base..end], seed as u64, &mut traces[seed * budget..(seed + 1) * budget]);
         elapsed[seed] = (os_steady_ns() - start) as u64;
-        // Every read counts once and must be new to this search.
-        let mut seen = draws::table(budget);
-        let mut at = 0usize;
-        for i in 0usize..budget {
-            let slot = draws::locate(&seen, trace[i]);
-            assert seen[slot] == 0;
-            seen[slot] = trace[i] + 1;
-            let rank = c.ranks[base + trace[i]];
-            let best = c.ranks[base + trace[at]];
-            if (m.minimum && rank < best) || (!m.minimum && rank > best) { at = i; }
-        }
-        let rank = c.ranks[base + trace[at]];
-        gaps = real::add(gaps, real::abs(real::sub(t.optimum, c.values[base + trace[at]])));
-        if rank == t.best { exact += 1; }
-        if (m.minimum && rank <= t.cutoff) || (!m.minimum && rank >= t.cutoff) { hits += 1; }
     }
-    heap::sort(&mut elapsed);
-    let gap = real::div(gaps, real::f(SEEDS));
-    let share = if t.span == 0 { 0u64 } else { real::div(real::mul(gap, real::f(100)), t.span) };
-    field(SEEDS as u64, 0);
-    field(budget as u64, 0);
-    field(recorded::fixed(gap, 12), 12);
-    field(recorded::fixed(share, 12), 12);
-    field(recorded::fixed(real::frac(100 * exact, SEEDS), 9), 9);
-    field(recorded::fixed(real::frac(100 * hits, SEEDS), 9), 9);
-    field(elapsed[SEEDS / 2], 0);
+    score::show(&c, r, t, budget, &traces);
+    field(score::median(&mut elapsed), 0);
 }
 
 fn evaluate(c: &Cohort, source: usize, fold: usize) uses alloc, io, time {
@@ -110,7 +59,7 @@ fn evaluate(c: &Cohort, source: usize, fold: usize) uses alloc, io, time {
         let coded = learned::codes(&c, minimum);
         let m = learned::fit(minimum, &coded, &c.starts, &rows);
         for r in 0usize..c.count {
-            let t = truth(&c, r, minimum);
+            let t = score::truth(&c, r, minimum);
             for size in 0usize..3 {
                 let budget = if size == 0 { 64usize } else if size == 1 { 256 } else { 512 };
                 for method in 0usize..learned::METHODS {

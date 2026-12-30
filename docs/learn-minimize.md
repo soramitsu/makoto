@@ -152,7 +152,10 @@ no minimum. It is not a proof.
 `--save FILE` keeps every measurement and `--resume FILE` continues the
 search. On resume, `--probes N` allows N additional calls. Name the same
 file twice to extend it. The [self-hosted example](../examples/learn-minimize/search.sh)
-links [`cost::loss`](../examples/learn-bigint/src/cost.mkt) directly.
+links [`cost::loss` and `cost::distance`](../examples/learn-bigint/src/cost.mkt),
+[`calibration::alignment` and `calibration::level`](../examples/learn-minimize/src/calibration.mkt)
+and [three record and array examples](../examples/learn-minimize/README.md#search-records-and-arrays).
+Select one with `--item`. The default is `cost::loss`.
 It and the [inspector](../examples/learn-minimize/inspect.sh) use a
 [bootstrapped seed](../selfhost/README.md) and a C11 compiler on a
 64-bit POSIX host. Set `MAKOTO_SEED` to select a seed outside `target/selfhost`.
@@ -167,13 +170,28 @@ sh examples/learn-minimize/search.sh --probes 9 --resume "$run" --save "$run"
 The second search reports nine new evaluations, three reused observations
 and one recheck. It measures a minimum of
 `340282366920938463463374607431768211463`. Use `--at-most N` to stop
-early. To restrict the search, supply either `--bounds '[[0,null]]'`
-or `--inputs FILE` with 2 to 4,096 distinct one-coordinate rows. The
-input file can be up to 16 MiB. Quote integers outside the JSON reader's
-machine range. The default budget is 64 and the maximum is 1,024.
+early. A missed target leaves the best measurement and any requested
+checkpoint available, sets `target_met` to false and returns status 1.
+The default budget is 64 and the maximum is 1,024.
 
-The example identifies the objective by the SHA-256 of its source and
-companion under the prefix `selfhost-source-sha256:`. Kamotsu identifies
+Supply one inclusive pair per coordinate in `--bounds`. Each `null`
+restores that side of the type's range. Omitting the option on resume
+keeps the saved bounds. For a finite pool, use `--inputs FILE` with 2 to
+4,096 distinct numeric rows in at most 16 MiB. Give one entry per scalar
+in parameter, field and array index order. Quote integers outside the range
+from `i64::MIN` through `u64::MAX`. The [argument reader](../selfhost/learn/big/exact.mkt)
+checks every coordinate and the target against the declared types before
+search. The JSON summary reports the effective span of each axis, including
+the full range of each candidate column. An open box side gives a null span.
+
+The example uses the arbitrary-precision solver even for the machine
+types. For `calibration::level --at-most 0`, it measures 2¹²⁷, 2¹²⁷ − 1
+and the exact setpoint. The package command's fixed-width solver takes
+four calls and follows a different sequence.
+
+The example identifies the objective by the SHA-256 of its implementation,
+specification and any proof companion, in that order, under the prefix
+`selfhost-source-sha256:`. Kamotsu identifies
 the checked model instead. Each runner resumes only its own histories.
 Inspection works with either. To search an arbitrary package, use a guide,
 or resume an existing Kamotsu history, continue to use `kamotsu learn`.
@@ -1692,6 +1710,11 @@ the checked program and performs only the file checks described above.
 Build once for repeated runs. The [session tests](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
 compare complete files after split box and pool searches, then check
 reclassification under new bounds and refusal of unrelated outputs.
+The [scalar examples](../examples/learn-minimize/scaling/big/typed-check.sh)
+check a missed target followed by a successful
+resume, full-width endpoints and changes to the saved types or source identity.
+The [aggregate tests](../examples/learn-minimize/scaling/big/aggregate-check.sh)
+verify field order, byte order, shared arrays and incompatible histories.
 
 ```sh
 work=$(mktemp -d)
@@ -1699,7 +1722,24 @@ seed=${MAKOTO_SEED:-target/selfhost/makoto-seed}
 sh selfhost/learn/big/build.sh "$seed" "$work/search" search
 sh selfhost/learn/big/build.sh "$seed" "$work/inspect" inspect
 sh examples/learn-minimize/scaling/big/checkpoint-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/typed-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/aggregate-check.sh "$work/search" "$work/inspect"
 ```
+
+The [layout tool](../selfhost/learn/big/layout.mkt) reads the same frozen
+modules as the search build. It uses the compiler's companion checker
+and symbol resolver. The [adapter generator](../selfhost/learn/big/shape.mkt)
+keeps the declared parameter types in `input_types` and derives a separate list
+of scalar types for bounds and numeric rows. For `pixels::opaque` that
+means one `[u8; 3]` parameter and three byte coordinates. The generated
+Makoto call passes the reconstructed array by shared reference.
+
+The linked examples require a public declaration with a postcondition,
+integer result and a self-contained module. The generator rejects
+preconditions, mutable arguments, unsupported or empty aggregates and
+more than 256 coordinates. The seed also limits which array and reference
+types it can compile. A failed build never invokes the legacy command.
+These checks do not establish the package's proofs or release identity.
 
 The [recorder](../selfhost/learn/big/recorder.mkt) encodes each completed
 row once. The [writer](../selfhost/learn/big/checkpoint.mkt) writes a new
@@ -1709,21 +1749,29 @@ the previous file's identity and use a single rename. Use one writer per
 history. Atomic publication lets readers see a complete file, but it
 does not serialize competing updates or guarantee recovery after power loss.
 
+### Archived fitted guides
+
+The [report reader](../examples/learn-minimize/scaling/big/fitted_summary/src/main.mkt)
+builds with the same seed. It accounts for training hits and falls back
+to the exact search when no guide fitted. Reprint the archived tables
+and check their digest, reordered CSV and malformed inputs.
+
+```sh
+sh examples/learn-minimize/scaling/fitted.sh --summary
+sh examples/learn-minimize/scaling/big/fitted_summary/check.sh
+```
+
 ### Separate Kamotsu experiments
 
 The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/main.mkt)
 uses OpenSSL to hash each text seed. Makoto regenerates the training
 samples and checks each reported observation against the objective.
-The [report reader](../examples/learn-minimize/scaling/big/fitted_summary/src/main.mkt)
-accounts for training hits and falls back to the exact search when no
-guide fitted.
 
 These experiments still require the legacy Kamotsu and Makotoc
 executables on the tool path.
 
 ```sh
 k=$(command -v kamotsu)
-examples/learn-minimize/scaling/fitted.sh --summary
 examples/learn-minimize/scaling/fitted.sh "$k" > fitted.csv
 examples/learn-minimize/scaling/big.sh "$k"
 ```
@@ -1734,7 +1782,7 @@ generates the objective package, thresholds and measurement plan. It
 uses BSD `/usr/bin/time -l` for elapsed time and peak memory. Run
 `big/report/check.sh` and `big/run/test.sh` from the scaling directory to
 check the archive tables and the live runner. Use `big/fitted/test.sh`
-and `big/fitted_summary/check.sh` for the guide experiment. Use
+for the live guide experiment. Use
 `--set tune` with `minimize_big` or `fitted.sh` to select the tuning seeds.
 The sampler stops after 1,024 attempts per training set if it cannot
 produce enough distinct rows.

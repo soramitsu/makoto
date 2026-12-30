@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build an extrema program from this checkout with the self-hosted seed.
 # build.sh SEED NEW_EXECUTABLE panel|transits|policies|windows|open|open_policies|tests
+# or transfer|multiscale|earthquakes|cross_domain
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -16,7 +17,7 @@ standard=''
 floats='binary64 float_parse bytes decimal json hex little_endian byte_writer float_shortest fs'
 case $mode in
     panel|transits|policies|windows) ;;
-    open|open_policies) standard=$floats ;;
+    open|open_policies|transfer|multiscale|earthquakes|cross_domain) standard=$floats ;;
     tests) standard=$floats; flags='-O2 -DMAKOTO_TEST' ;;
     *) echo "unknown extrema program $mode" >&2; exit 2 ;;
 esac

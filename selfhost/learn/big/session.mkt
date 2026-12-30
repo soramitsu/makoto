@@ -14,6 +14,7 @@ pub struct Summary {
     pub stop: usize,
     pub value: BigInt,
     pub index: Option<usize>,
+    pub spans: Vec<u8>,
 }
 
 fn recheck(s: &mut Source, review: &Review, bounds: &[Axis], prior: &[BigInt],
@@ -100,6 +101,7 @@ pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         }
     }
     if budget > usize::MAX-prior.len()/(d+1) { return None; }
+    let spans = exact::spans(&bounds,&prior[0..0],d)?;
     let mut start: Vec<BigInt> = vec_new();
     if !vec_try_reserve(&mut start,d) { return None; }
     for j in 0usize..d {
@@ -119,16 +121,18 @@ pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         || r.stop == run::ACTIVE { return None; }
     run::point(&r,&data,r.best,&mut point);
     Some(Summary { calls: r.calls-r.reused, reused: r.reused, excluded: outside.len()/(d+1),
-                   rechecks: checks, stop: r.stop, value: run::value(&r,&data,r.best), index: None })
+                   spans: spans, rechecks: checks, stop: r.stop, value: run::value(&r,&data,r.best), index: None })
 }
 
-// Numeric pool rows are already flattened in argument order. Keep the
-// original index when rechecking, measuring and reporting the winner.
-pub fn numeric(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
-               rows: &[BigInt], budget: usize, target: Option<BigInt>,
+// Encoded pools use features for ranking and the original row index
+// for every call. Their history carries only indices and measured costs.
+pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
+               rows: &[BigInt], table: &sequence::Table, budget: usize, target: Option<BigInt>,
                resume: &[u8], save: &[u8], data: &[BigInt],
                point: &mut Vec<BigInt>) -> Option<Summary> uses alloc, time, io, fs, rand {
-    let d = axes.len();
+    let d = if source.encoded { sequence::WIDTH } else { axes.len() };
+    let width = axes.len();
+    if source.encoded && (width != 0 || table.offsets.len() != rows.len()/d+1) { return None; }
     if d == 0 || budget == 0 || data.len() != source.prefix || point.len() != 0
         || rows.len() == 0 || rows.len()%d != 0 { return None; }
     let raw = previous(&resume)?;
@@ -141,7 +145,7 @@ pub fn numeric(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         match review.best {
             Some(k) => {
                 let at = prior[k]*d;
-                let value = score::observe(&mut measured,&axes,&data,&rows[at..at+d],source.prefix);
+                let value = score::measure(&mut measured,&axes,&data,&rows[at..at+d],&table,prior[k]);
                 let count = saved::rechecked(&review,value)?;
                 checks = count;
             },
@@ -149,6 +153,7 @@ pub fn numeric(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         }
     }
     let floor = if output.lower { Some(output.lo) } else { None };
+    let spans = exact::spans(&axes,&rows,d)?;
     let mut c = candidates::new(&rows,d,budget,target,floor);
     let mut ids: Vec<usize> = vec_new();
     let mut values: Vec<BigInt> = vec_new();
@@ -158,7 +163,7 @@ pub fn numeric(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         recorder::prepare(&mut log.record,&id,&axes[0..0],&rows[0..0])?;
         for i in 0usize..prior.len() {
             let at = prior[i]*d;
-            if !recorder::push(&mut log.record,Some(prior[i]),&rows[at..at+d],costs[i]) { return None; }
+            if !recorder::push(&mut log.record,Some(prior[i]),&rows[at..at+width],costs[i]) { return None; }
         }
         begin(&mut log,&save,&resume,&raw)?;
     }
@@ -168,16 +173,16 @@ pub fn numeric(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
             None => { break; },
         };
         let at = k*d;
-        let value = score::observe(&mut measured,&axes,&data,&rows[at..at+d],source.prefix);
+        let value = score::measure(&mut measured,&axes,&data,&rows[at..at+d],&table,k);
         if !candidates::record(&mut c,&mut ids,&mut values,k,value) { break; }
         let y = values[values.len()-1];
-        if !journal::append(&mut log,Some(k),&rows[at..at+d],y) { c.stop = run::FAILED; break; }
+        if !journal::append(&mut log,Some(k),&rows[at..at+width],y) { c.stop = run::FAILED; break; }
     }
     if !journal::finish(&mut log) || c.calls == 0 || c.stop == run::FAILED
         || c.stop == run::INVALID || c.stop == run::ACTIVE { return None; }
     let k = ids[c.best];
-    if !vec_try_reserve(&mut point,d) { return None; }
-    for j in 0usize..d { vec_push(&mut point,rows[k*d+j]); }
-    Some(Summary { calls: c.calls-c.reused, reused: c.reused, excluded: 0, rechecks: checks,
+    if !vec_try_reserve(&mut point,width) { return None; }
+    for j in 0usize..width { vec_push(&mut point,rows[k*d+j]); }
+    Some(Summary { calls: c.calls-c.reused, reused: c.reused, excluded: 0, rechecks: checks, spans: spans,
                    stop: c.stop, value: values[c.best], index: Some(k) })
 }

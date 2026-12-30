@@ -194,3 +194,42 @@ fn a_repeated_offset_ranks_first() uses alloc {
     // Unseen groups keep the listed order.
     for o in 0usize..OFFSETS { assert out[2 * OFFSETS + o] == CENTER * 32 + (o as u64); }
 }
+
+// Rebuild every rate from integer counts.
+#[test]
+fn rates_shrink_toward_the_whole_recording() uses alloc {
+    let len = 700usize;
+    let starts = [0usize, len];
+    let rows = [0usize];
+    let mut codes: Vec<u64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut codes, len) && vec_try_reserve(&mut out, CELLS);
+    for i in 0usize..CELLS { vec_push(&mut out, 0u64); }
+    for i in 0usize..len { vec_push(&mut codes, 4 + ((i * i + 3 * i) % 211) as u64); }
+    fit(false, &codes, &starts, &rows, &mut out);
+    let edge = region::tail(false, &codes);
+    for b in 0usize..BINS { for k in 0usize..OFFSETS {
+        let packed = out[b * OFFSETS + k];
+        let o = (packed % 32) as usize;
+        let d = distance(o);
+        let mut seen = 0usize;
+        let mut hits = 0usize;
+        for i in 0usize..len {
+            let to = inside(i, o, len);
+            if to < len && (codes[i] / 4) as usize == b {
+                seen += 1;
+                if codes[to] as usize >= edge[0] { hits += 1; }
+            }
+        }
+        assert d <= 256 && (k == 0 || packed / 32 <= out[b * OFFSETS + k - 1] / 32);
+        let gain = (hits * len) as u128;
+        let share = (edge[1] * seen) as u128;
+        let below = (len * (seen + 4096)) as u128;
+        let size = if gain >= share { gain - share } else { share - gain };
+        let near = (size * 1000000000000 / below) as u64;
+        let found = packed / 32;
+        let away = if found >= CENTER { found - CENTER } else { CENTER - found };
+        assert (gain >= share || found <= CENTER) && (gain <= share || found >= CENTER);
+        assert away == near || away == near + 1;
+    } }
+}
