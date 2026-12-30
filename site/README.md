@@ -28,6 +28,10 @@ hosts ignore it.
 404 page to `/404.html` if it does not pick it up on its own (Netlify, Cloudflare Pages
 and GitHub Pages do).
 
+makoto-lang.org is the Vercel project `makoto-lang-org` in the team `soramitsubots-projects`. It is
+not connected to this repository, so a push publishes nothing. Publish a clean checkout of
+`site/makoto-lang.org` with `vercel deploy --prod`.
+
 On Vercel, each site's `vercel.json` sends security headers with every response,
 including a Content-Security-Policy that allows scripts from the site itself plus inline
 scripts by their SHA-256 hashes. On makoto-lang.org the only inline script is the line in each
@@ -197,6 +201,10 @@ The home page's point clouds are in `assets/scenes.js` and `assets/scenes.css`. 
 which part of the flight shows them. The script pins the section and draws the cloud with WebGL.
 Without the script, with `still`, or on a screen under 560px high, the words stand in rows with at
 most one still picture. `canvas.orb` is a small cloud the reader can turn.
+
+Every cloud is built and drawn once soon after the page settles, before the reader reaches it. A
+browser can scroll a page faster than the page redraws, and a cloud that waits to be seen leaves the
+section black when that happens. Keep it that way when you add a scene.
 
 The clouds are drawn from these sources, so update them together with the words beside them:
 
