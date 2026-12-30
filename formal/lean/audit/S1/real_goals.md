@@ -6415,6 +6415,22 @@ erasure. Terminal states include faults, rejected operations and
 deadlocks. The control result alone neither classifies the actual
 Windows process nor equates this interpreter with the host service.
 
+[The lifetime rule](HostTypedLifetime.lean) extends the strict rule
+with the lengths of the mutable slices at each successful return.
+[The slice proof](HostTypedSpans.lean) first checks a closed set of
+call targets and excludes the two allocation intrinsics that could
+change the projected run. It transfers the actual result to the
+host machine and applies its saved length invariant. The same rule
+covers the two loans in Pair and the recursive call in Workspace.
+
+[The exit proof](HostTypedExitMain.lean) recovers the two Core drops
+on the listener's successful zero exit. [The heap calculation](HostTypedExitSettle.lean)
+uses the remaining references in the task rows, including auxiliary
+slots. A live worker prevents erasure of either published cell.
+An unreferenced cell can be erased once. The scheduler exposes only
+the exit value. These statements concern the projected heap and
+do not observe native deallocation or cleanup on a fault.
+
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64
 socket, waiter zero or one and the installed pair of handles,

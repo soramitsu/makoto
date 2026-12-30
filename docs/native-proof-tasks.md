@@ -42929,6 +42929,13 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   depth. Across 216 prefixes on both cursors, 80 clocks exhausted and
   136 stabilized. Stack-depth independence and correspondence to
   actual host scheduling remain open.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostTypedSpansProbe.lean" /tmp/windows-pair/inputs`.
+  [The return rule](../formal/lean/audit/S1/HostTypedSpans.lean)
+  covers all eight exclusive slice slots in seven bodies, including
+  both TLS and Crypto. It refused 23 changes. With this extra scan
+  [the lifetime theorem](../formal/lean/audit/S1/HostTypedLifetime.lean)
+  also recovers the two listener drops at a successful zero exit.
+  Native reclamation and cleanup on faults remain open.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -42968,8 +42975,8 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 32,348 declarations and 6,295 named conclusions
-in 2,238 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 32,508 declarations and 6,352 named conclusions
+in 2,252 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
