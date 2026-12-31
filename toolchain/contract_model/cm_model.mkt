@@ -11,6 +11,27 @@
 //
 // The model is a value of the record CmModel in the work image. The program
 // image may share cells and is not changed.
+//
+// WHAT EQUAL MODELS NEED BESIDES. This holds for the bytes here and for the
+// models of cm_state, cm_scalar, cm_control and cm_loops.
+//
+// Tested inside, by `comparable`, for those four: the function has no
+// precondition and no ghost parameter, and except for cm_state no &mut
+// parameter. The closure drops contracts and ghost parameters, so nothing in
+// the bytes would show them. `contract` and `vector` do not test this: their
+// bytes also identify a function that is never compared, such as a pinned
+// one with a precondition. Whoever compares two of them tests it first.
+//
+// Left to the caller, because one function cannot show it:
+// - Both functions have the same parameter and result types by name. Names
+//   of types are gone here, so struct A { n: u8 } and struct B { n: u8 }
+//   give equal bytes.
+// - The program is checked and its proofs are complete. An image does not
+//   say whether they are. Without them a step may have no meaning at all.
+// - Equal means equal for the same outcomes of effects and allocations, and
+//   says nothing about whether the functions end.
+// - Whether a method did anything, such as at least one loop on each side.
+//   That only decides which method a report names.
 use cm_work::Work;
 use cm_walk::Ids;
 use cm_walk::Slots;
@@ -169,6 +190,27 @@ pub fn closure(w: &mut Work, p: &Image, root: u64, format: &[u8]) -> Option<u64>
     let all_types = image::list(&mut w.q,&own_types)?;
     let fields = [all_consts,all_fns,name,all_types];
     image::node(&mut w.q,&fields)
+}
+
+// Whether equal models of this function may count as equal behaviour, as far
+// as the function alone can show it. Rust's equivalence.rs establishes the
+// same before it asks for a model: `matching_signature` refuses the first
+// two, and `prove` and `prove_on_success` ask only cm_state about a function
+// with a &mut parameter.
+pub fn comparable(w: &mut Work, p: &Image, root: u64, mutable: bool) -> Option<()> uses alloc {
+    w.refusal = cm_work::UNSUPPORTED;
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if root >= len(&p,fns) as u64 { return None; }
+    let f = item(&p,fns,root as usize);
+    if len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) > 0 { return None; }
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let mode = get(&p,item(&p,params,i),core_ids::PARAM_MODE);
+        if mode == core_ids::PARAMMODE_GHOST { return None; }
+        if mode == core_ids::PARAMMODE_REFMUT && !mutable { return None; }
+    }
+    cm_work::begin(&mut w);
+    Some(())
 }
 
 pub fn write(w: &Work, model: u64) -> Option<Vec<u8>> uses alloc { image::encode(&w.s,w.model,&w.q,model) }
