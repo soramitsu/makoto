@@ -1,0 +1,734 @@
+// Lean terms for the values of Core. Rust's equivalence/lean/values.rs.
+//
+// The caller has checked the program. Locals become names by their number,
+// and a literal is parsed before it is printed, so no text of the source
+// gets into a term. Checked arithmetic has the same bits as wrapping
+// arithmetic wherever the program's own proof excludes a fault. A value that
+// has to be moved, a loan and a proof type have no term here: None.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use core_types::append;
+use core_types::append_byte;
+use core_types::put;
+use core_types::put_number;
+
+// A short array is a product, which reduces by projection. A long product
+// exhausts Lean's elaborator, so a longer array is a Vector.
+pub const PRODUCT_CELLS: usize = 16;
+
+// ---- Parts of a term -------------------------------------------------------
+
+// Products and tuples associate to the right. One component has no brackets.
+pub fn begin(count: usize, out: &mut Vec<u8>) uses alloc { if count != 1 { append_byte(&mut out,40); } }
+pub fn comma(i: usize, out: &mut Vec<u8>) uses alloc { if i > 0 { put(&mut out,b", "); } }
+pub fn times(i: usize, out: &mut Vec<u8>) uses alloc { if i > 0 { put(&mut out,b" × "); } }
+pub fn end(count: usize, out: &mut Vec<u8>) uses alloc { if count != 1 { append_byte(&mut out,41); } }
+
+pub fn index(n: usize, out: &mut Vec<u8>) uses alloc { put_number(n as u64,&mut out); }
+
+pub fn name(local: u64, out: &mut Vec<u8>) uses alloc {
+    append_byte(&mut out,118);
+    put_number(local,&mut out);
+}
+
+// One component of a tuple with `count` components.
+pub fn field(expr: &[u8], i: usize, count: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if i >= count { return None; }
+    if count == 1 { put(&mut out,&expr); return Some(()); }
+    append_byte(&mut out,40);
+    put(&mut out,&expr);
+    append_byte(&mut out,41);
+    for k in 0usize..i { put(&mut out,b".2"); }
+    if i+1 < count { put(&mut out,b".1"); }
+    Some(())
+}
+
+// A variant is an injection into a sum that nests to the right. An enum with
+// one variant is its payload. The payload goes between the two parts.
+pub fn begin_variant(i: usize, count: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if i >= count { return None; }
+    for k in 0usize..i { put(&mut out,b"(Sum.inr "); }
+    if i+1 < count { put(&mut out,b"(Sum.inl "); }
+    Some(())
+}
+
+pub fn end_variant(i: usize, count: usize, out: &mut Vec<u8>) uses alloc {
+    if i+1 < count { append_byte(&mut out,41); }
+    for k in 0usize..i { append_byte(&mut out,41); }
+}
+
+// ---- Types -----------------------------------------------------------------
+
+// The definition behind a number, if it has the wanted form.
+fn definition(p: &Image, id: u64, form: u64) -> Option<u64> {
+    if id >= core_types::type_count(&p) as u64 { return None; }
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != form { return None; }
+    Some(payload(&p,def))
+}
+
+fn variants(p: &Image, def: u64) -> usize { len(&p,get(&p,def,core_ids::ENUMDEF_VARIANTS)) }
+
+// The variants of the enum with a number.
+pub fn variant_count(p: &Image, id: u64) -> Option<usize> {
+    let def = definition(&p,id,core_ids::TYPEDEF_ENUM)?;
+    Some(variants(&p,def))
+}
+
+const ONE: u64 = 0;
+const TYPES: u64 = 1;
+const FIELDS: u64 = 2;
+
+// A type, or the product of a list of types or of fields. A short chain of
+// named types can grow exponentially. `left` bounds the number of parts
+// before the text is made, with the cells of an array. `fuel` is twice the
+// number of levels that are left, less one for a list.
+fn render(p: &Image, what: u64, t: u64, fuel: usize, left: &mut usize, out: &mut Vec<u8>) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    if what != ONE {
+        let count = len(&p,t);
+        if count == 0 { put(&mut out,b"Unit"); return Some(()); }
+        begin(count,&mut out);
+        for i in 0usize..count {
+            times(i,&mut out);
+            let one = item(&p,t,i);
+            render(&p,ONE,if what == FIELDS { get(&p,one,core_ids::FIELDDEF_TY) } else { one },fuel-1,&mut left,&mut out)?;
+        }
+        end(count,&mut out);
+        return Some(());
+    }
+    if left == 0 || fuel < 2 { return None; }
+    left -= 1;
+    let k = tag(&p,t);
+    if k == core_ids::TY_UNIT { put(&mut out,b"Unit"); return Some(()); }
+    if k == core_ids::TY_BOOL { put(&mut out,b"Bool"); return Some(()); }
+    if k == core_ids::TY_INT {
+        put(&mut out,b"BitVec ");
+        put_number(core_types::int_bits(payload(&p,t)) as u64,&mut out);
+        return Some(());
+    }
+    if k == core_ids::TY_REFINED {
+        let def = definition(&p,payload(&p,t),core_ids::TYPEDEF_REFINE)?;
+        return render(&p,ONE,get(&p,def,core_ids::REFINEDEF_BASE),fuel-2,&mut left,&mut out);
+    }
+    if k == core_ids::TY_OPTION {
+        put(&mut out,b"(Option (");
+        render(&p,ONE,payload(&p,t),fuel-2,&mut left,&mut out)?;
+        put(&mut out,b"))");
+        return Some(());
+    }
+    if k == core_ids::TY_ARRAY {
+        let before = left;
+        let count = get(&p,payload(&p,t),core_ids::ARRAYTY_1) as usize;
+        let mut elem: Vec<u8> = vec_new();
+        render(&p,ONE,get(&p,payload(&p,t),core_ids::ARRAYTY_0),fuel-2,&mut left,&mut elem)?;
+        if count > PRODUCT_CELLS {
+            put(&mut out,b"(Vector (");
+            put(&mut out,&elem);
+            put(&mut out,b") ");
+            index(count,&mut out);
+            append_byte(&mut out,41);
+            return Some(());
+        }
+        if count == 0 { put(&mut out,b"Unit"); return Some(()); }
+        let more = (before-left)*(count-1);
+        if more > left { return None; }
+        left -= more;
+        begin(count,&mut out);
+        for i in 0usize..count {
+            times(i,&mut out);
+            put(&mut out,&elem);
+        }
+        end(count,&mut out);
+        return Some(());
+    }
+    if k == core_ids::TY_STRUCT {
+        let def = definition(&p,payload(&p,t),core_ids::TYPEDEF_STRUCT)?;
+        if get(&p,def,core_ids::STRUCTDEF_COPY) == 0 { return None; }
+        return render(&p,FIELDS,get(&p,def,core_ids::STRUCTDEF_FIELDS),fuel-1,&mut left,&mut out);
+    }
+    if k == core_ids::TY_ENUM {
+        let def = definition(&p,payload(&p,t),core_ids::TYPEDEF_ENUM)?;
+        let count = variants(&p,def);
+        if count == 0 || get(&p,def,core_ids::ENUMDEF_ORIGIN) == core_ids::TYPEORIGIN_FNTYPE+1 { return None; }
+        if count > left { return None; }
+        left -= count;
+        append_byte(&mut out,40);
+        for i in 0usize..count {
+            if i > 0 { put(&mut out,b" ⊕ "); }
+            render(&p,TYPES,core_types::payload_list(&p,def,i as u64),fuel-1,&mut left,&mut out)?;
+        }
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    None
+}
+
+pub fn ty(p: &Image, t: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut left = 65536usize;
+    render(&p,ONE,t,256,&mut left,&mut out)
+}
+
+// The type of a local. `locals` is the list of declarations.
+pub fn local_type(p: &Image, locals: u64, id: u64) -> Option<u64> {
+    if id >= len(&p,locals) as u64 { return None; }
+    Some(get(&p,item(&p,locals,id as usize),core_ids::LOCALDECL_TY))
+}
+
+// ---- Operands --------------------------------------------------------------
+
+fn put_wide(n: u128, out: &mut Vec<u8>) uses alloc {
+    let mut digits = [0u8; 39];
+    let mut at = 39usize;
+    let mut left = n;
+    while at > 0
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48+(left%10) as u8;
+        left = left/10;
+        if left == 0 { break; }
+    }
+    put(&mut out,&digits[at..39]);
+}
+
+// The bits of a literal. Text that names no value of the type has no term.
+pub fn integer(text: &[u8], k: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !core_types::int_contains(k,&text) { return None; }
+    let bits = core_types::int_bits(k);
+    append_byte(&mut out,40);
+    if text[0] == 45 {
+        let size = std::decimal::parse_u128(&text[1..text.len()])?;
+        put_wide((0u128 -% size) & (u128::MAX >> (128-bits)),&mut out);
+    } else {
+        put(&mut out,&text);
+    }
+    put(&mut out,b" : BitVec ");
+    put_number(bits as u64,&mut out);
+    append_byte(&mut out,41);
+    Some(())
+}
+
+pub fn put_integer(p: &Image, text: u64, k: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let id = text as usize;
+    integer(&p.bytes[p.starts[id]..p.starts[id+1]],k,&mut out)
+}
+
+// The form of a type and what it carries, as in the image.
+#[derive(Copy)]
+pub struct Kind { pub form: u64, pub value: u64 }
+
+// The type of an operand. With `erased` the refinements around it are gone.
+pub fn operand_type(p: &Image, locals: u64, o: u64, erased: bool) -> Option<Kind> {
+    if tag(&p,o) == core_ids::OPERAND_COPY {
+        let own = local_type(&p,locals,payload(&p,o))?;
+        let t = if erased { core_types::base(&p,own) } else { own };
+        return Some(Kind { form: tag(&p,t), value: payload(&p,t) });
+    }
+    if tag(&p,o) != core_ids::OPERAND_CONST { return None; }
+    let c = payload(&p,o);
+    if tag(&p,c) == core_ids::CONSTVAL_UNIT { return Some(Kind { form: core_ids::TY_UNIT, value: 0 }); }
+    if tag(&p,c) == core_ids::CONSTVAL_BOOL { return Some(Kind { form: core_ids::TY_BOOL, value: 0 }); }
+    if tag(&p,c) != core_ids::CONSTVAL_INT { return None; }
+    Some(Kind { form: core_ids::TY_INT, value: get(&p,payload(&p,c),core_ids::CONSTINT_TY) })
+}
+
+pub fn operand(p: &Image, o: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if tag(&p,o) == core_ids::OPERAND_COPY { name(payload(&p,o),&mut out); return Some(()); }
+    if tag(&p,o) != core_ids::OPERAND_CONST { return None; }
+    let c = payload(&p,o);
+    if tag(&p,c) == core_ids::CONSTVAL_UNIT { put(&mut out,b"()"); return Some(()); }
+    if tag(&p,c) == core_ids::CONSTVAL_BOOL {
+        if payload(&p,c) != 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        return Some(());
+    }
+    if tag(&p,c) != core_ids::CONSTVAL_INT { return None; }
+    let body = payload(&p,c);
+    put_integer(&p,get(&p,body,core_ids::CONSTINT_VALUE),get(&p,body,core_ids::CONSTINT_TY),&mut out)
+}
+
+fn components(p: &Image, list: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let count = len(&p,list);
+    begin(count,&mut out);
+    for i in 0usize..count {
+        comma(i,&mut out);
+        operand(&p,item(&p,list,i),&mut out)?;
+    }
+    end(count,&mut out);
+    Some(())
+}
+
+// Lean reads an array literal as a chain of pushes, and one long literal
+// exhausts its recursion. So the leaves stay short, and an append names both
+// lengths.
+fn vector_literal(p: &Image, list: u64, from: usize, to: usize, out: &mut Vec<u8>) -> Option<()> uses alloc
+    decreases to-from
+{
+    let count = to-from;
+    if count <= 128 {
+        put(&mut out,b"(#[");
+        for i in 0usize..count {
+            comma(i,&mut out);
+            operand(&p,item(&p,list,from+i),&mut out)?;
+        }
+        put(&mut out,b"].toVector)");
+        return Some(());
+    }
+    let half = count/2;
+    put(&mut out,b"(Vector.append (n := ");
+    index(half,&mut out);
+    put(&mut out,b") (m := ");
+    index(count-half,&mut out);
+    put(&mut out,b") ");
+    vector_literal(&p,list,from,from+half,&mut out)?;
+    append_byte(&mut out,32);
+    vector_literal(&p,list,from+half,to,&mut out)?;
+    append_byte(&mut out,41);
+    Some(())
+}
+
+// ---- Operations ------------------------------------------------------------
+
+fn infix(op: u64, out: &mut Vec<u8>) uses alloc {
+    if op == core_ids::BINOP_ADD || op == core_ids::BINOP_ADDWRAP { put(&mut out,b" + "); }
+    if op == core_ids::BINOP_SUB || op == core_ids::BINOP_SUBWRAP { put(&mut out,b" - "); }
+    if op == core_ids::BINOP_MUL || op == core_ids::BINOP_MULWRAP { put(&mut out,b" * "); }
+    if op == core_ids::BINOP_DIV { put(&mut out,b" / "); }
+    if op == core_ids::BINOP_REM { put(&mut out,b" % "); }
+    if op == core_ids::BINOP_SHL || op == core_ids::BINOP_SHLWRAP { put(&mut out,b" <<< "); }
+    if op == core_ids::BINOP_SHR { put(&mut out,b" >>> "); }
+    if op == core_ids::BINOP_BITAND { put(&mut out,b" &&& "); }
+    if op == core_ids::BINOP_BITOR { put(&mut out,b" ||| "); }
+    if op == core_ids::BINOP_BITXOR { put(&mut out,b" ^^^ "); }
+    if op == core_ids::BINOP_EQ { put(&mut out,b" == "); }
+    if op == core_ids::BINOP_NE { put(&mut out,b" != "); }
+}
+
+fn binary(p: &Image, locals: u64, rv: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let op = get(&p,rv,core_ids::RVBINARY_OP);
+    let mut x: Vec<u8> = vec_new();
+    let mut y: Vec<u8> = vec_new();
+    operand(&p,get(&p,rv,core_ids::RVBINARY_LHS),&mut x)?;
+    operand(&p,get(&p,rv,core_ids::RVBINARY_RHS),&mut y)?;
+    let t = operand_type(&p,locals,get(&p,rv,core_ids::RVBINARY_LHS),true)?;
+    let signed = t.form == core_ids::TY_INT && core_types::int_signed(t.value);
+    if op > core_ids::BINOP_GE { return None; }
+    if op >= core_ids::BINOP_LT {
+        let strict = op == core_ids::BINOP_LT || op == core_ids::BINOP_GT;
+        let turned = op == core_ids::BINOP_GT || op == core_ids::BINOP_GE;
+        if signed {
+            if strict { put(&mut out,b"(BitVec.slt "); } else { put(&mut out,b"(BitVec.sle "); }
+        } else {
+            put(&mut out,b"(decide (");
+        }
+        if turned { put(&mut out,&y); } else { put(&mut out,&x); }
+        if signed { append_byte(&mut out,32); }
+        else if strict { put(&mut out,b" < "); }
+        else { put(&mut out,b" ≤ "); }
+        if turned { put(&mut out,&x); } else { put(&mut out,&y); }
+        if signed { append_byte(&mut out,41); } else { put(&mut out,b"))"); }
+        return Some(());
+    }
+    if signed && (op == core_ids::BINOP_DIV || op == core_ids::BINOP_REM || op == core_ids::BINOP_SHR) {
+        if op == core_ids::BINOP_DIV { put(&mut out,b"(BitVec.sdiv "); }
+        if op == core_ids::BINOP_REM { put(&mut out,b"(BitVec.srem "); }
+        if op == core_ids::BINOP_SHR { put(&mut out,b"(BitVec.sshiftRight' "); }
+        put(&mut out,&x);
+        append_byte(&mut out,32);
+    } else {
+        append_byte(&mut out,40);
+        put(&mut out,&x);
+        infix(op,&mut out);
+    }
+    put(&mut out,&y);
+    append_byte(&mut out,41);
+    Some(())
+}
+
+// The number of the active variant.
+fn active(p: &Image, locals: u64, place: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    let own = path(&p,locals,place,&mut steps)?;
+    let count = steps.len()/STEP;
+    let root = read(get(&p,place,core_ids::PLACE_LOCAL),&steps,count)?;
+    let t = core_types::base(&p,own);
+    if tag(&p,t) == core_ids::TY_OPTION {
+        put(&mut out,b"(if Option.isSome ");
+        put(&mut out,&root);
+        put(&mut out,b" then (1 : BitVec 32) else (0 : BitVec 32))");
+        return Some(());
+    }
+    if tag(&p,t) != core_ids::TY_ENUM { return None; }
+    let all = variant_count(&p,payload(&p,t))?;
+    if all == 0 { return None; }
+    if all == 1 { put(&mut out,b"(0 : BitVec 32)"); return Some(()); }
+    append_byte(&mut out,40);
+    for k in 0usize..all-1 {
+        put(&mut out,b"(Sum.elim (fun _ => (");
+        index(k,&mut out);
+        put(&mut out,b" : BitVec 32)) ");
+    }
+    put(&mut out,b"(fun _ => (");
+    index(all-1,&mut out);
+    put(&mut out,b" : BitVec 32))");
+    for k in 0usize..all-1 { append_byte(&mut out,41); }
+    append_byte(&mut out,32);
+    put(&mut out,&root);
+    append_byte(&mut out,41);
+    Some(())
+}
+
+// The term of a right side. `dst` is the type of the local that gets it.
+pub fn rvalue(p: &Image, locals: u64, rv: u64, dst: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = tag(&p,rv);
+    let body = payload(&p,rv);
+    if k == core_ids::RVALUE_USE || k == core_ids::RVALUE_COERCE { return operand(&p,body,&mut out); }
+    if k == core_ids::RVALUE_UNARY {
+        let op = get(&p,body,core_ids::RVUNARY_OP);
+        if op == core_ids::UNOP_NEG { put(&mut out,b"(-"); }
+        else if op == core_ids::UNOP_NOT { put(&mut out,b"(!"); }
+        else if op == core_ids::UNOP_BITNOT { put(&mut out,b"(~~~"); }
+        else { return None; }
+        operand(&p,get(&p,body,core_ids::RVUNARY_ARG),&mut out)?;
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_BINARY { return binary(&p,locals,body,&mut out); }
+    if k == core_ids::RVALUE_CAST {
+        let arg = get(&p,body,core_ids::RVCAST_ARG);
+        let from = operand_type(&p,locals,arg,false)?;
+        if from.form != core_ids::TY_INT { return None; }
+        if core_types::int_signed(from.value) { put(&mut out,b"(BitVec.signExtend "); }
+        else { put(&mut out,b"(BitVec.zeroExtend "); }
+        put_number(core_types::int_bits(get(&p,body,core_ids::RVCAST_TO)) as u64,&mut out);
+        append_byte(&mut out,32);
+        operand(&p,arg,&mut out)?;
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_LOAD { return load(&p,locals,body,&mut out); }
+    if k == core_ids::RVALUE_LEN {
+        let count = array_length(&p,locals,body)?;
+        append_byte(&mut out,40);
+        put_number(count,&mut out);
+        put(&mut out,b" : BitVec 64)");
+        return Some(());
+    }
+    if k == core_ids::RVALUE_ARRAY {
+        let count = len(&p,body);
+        if count > PRODUCT_CELLS { return vector_literal(&p,body,0,count,&mut out); }
+        return components(&p,body,&mut out);
+    }
+    if k == core_ids::RVALUE_STRUCT { return components(&p,get(&p,body,core_ids::RVSTRUCT_FIELDS),&mut out); }
+    if k == core_ids::RVALUE_REPEAT {
+        let count = get(&p,body,core_ids::RVREPEAT_LEN) as usize;
+        let mut elem: Vec<u8> = vec_new();
+        operand(&p,get(&p,body,core_ids::RVREPEAT_ELEM),&mut elem)?;
+        if count > PRODUCT_CELLS {
+            put(&mut out,b"(Vector.replicate ");
+            index(count,&mut out);
+            append_byte(&mut out,32);
+            put(&mut out,&elem);
+            append_byte(&mut out,41);
+            return Some(());
+        }
+        begin(count,&mut out);
+        for i in 0usize..count {
+            comma(i,&mut out);
+            put(&mut out,&elem);
+        }
+        end(count,&mut out);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_SOME {
+        put(&mut out,b"(Option.some ");
+        operand(&p,body,&mut out)?;
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_NONE {
+        put(&mut out,b"(Option.none : ");
+        ty(&p,dst,&mut out)?;
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_VARIANT {
+        let count = variant_count(&p,get(&p,body,core_ids::RVVARIANT_TY))?;
+        let i = get(&p,body,core_ids::RVVARIANT_INDEX) as usize;
+        append_byte(&mut out,40);
+        begin_variant(i,count,&mut out)?;
+        components(&p,get(&p,body,core_ids::RVVARIANT_FIELDS),&mut out)?;
+        end_variant(i,count,&mut out);
+        put(&mut out,b" : ");
+        ty(&p,dst,&mut out)?;
+        append_byte(&mut out,41);
+        return Some(());
+    }
+    if k == core_ids::RVALUE_TAG { return active(&p,locals,body,&mut out); }
+    None
+}
+
+// ---- Places ----------------------------------------------------------------
+
+// One step into a value: its form, a number, a count and a type. A write
+// goes back through the same steps, so the other parts of the root stay.
+const STEP: usize = 4;
+// Component `number` of `count`.
+const FIELD: u64 = 0;
+// The element at the local `number` of an array with `count` elements.
+const ELEMENT: u64 = 1;
+const PRESENT: u64 = 2;
+// Variant `number` of `count` of the type.
+const ACTIVE: u64 = 3;
+
+fn step(steps: &mut Vec<u64>, form: u64, number: u64, count: usize, t: u64) uses alloc {
+    append(&mut steps,form);
+    append(&mut steps,number);
+    append(&mut steps,count as u64);
+    append(&mut steps,t);
+}
+
+// The type of a place, and the steps to it.
+fn path(p: &Image, locals: u64, place: u64, steps: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let mut own = local_type(&p,locals,get(&p,place,core_ids::PLACE_LOCAL))?;
+    let list = get(&p,place,core_ids::PLACE_PROJ);
+    let count = len(&p,list);
+    let mut at = 0usize;
+    while at < count
+        decreases count-at
+    {
+        let proj = item(&p,list,at);
+        at += 1;
+        let k = tag(&p,proj);
+        let v = payload(&p,proj);
+        let t = core_types::base(&p,own);
+        let form = tag(&p,t);
+        if k == core_ids::PROJ_FIELD && form == core_ids::TY_STRUCT {
+            let def = definition(&p,payload(&p,t),core_ids::TYPEDEF_STRUCT)?;
+            let fields = get(&p,def,core_ids::STRUCTDEF_FIELDS);
+            if v >= len(&p,fields) as u64 { return None; }
+            step(&mut steps,FIELD,v,len(&p,fields),0);
+            own = get(&p,item(&p,fields,v as usize),core_ids::FIELDDEF_TY);
+        } else if k == core_ids::PROJ_INDEX && form == core_ids::TY_ARRAY {
+            let size = get(&p,payload(&p,t),core_ids::ARRAYTY_1) as usize;
+            let place_type = local_type(&p,locals,v)?;
+            if size == 0 || !core_types::is_int(&p,place_type,core_ids::INTTY_USIZE) { return None; }
+            step(&mut steps,ELEMENT,v,size,0);
+            own = get(&p,payload(&p,t),core_ids::ARRAYTY_0);
+        } else if k == core_ids::PROJ_VARIANT && (form == core_ids::TY_OPTION || form == core_ids::TY_ENUM) {
+            // A field of the payload has to follow.
+            if at == count { return None; }
+            let inner = item(&p,list,at);
+            at += 1;
+            if tag(&p,inner) != core_ids::PROJ_FIELD { return None; }
+            let i = payload(&p,inner);
+            if form == core_ids::TY_OPTION {
+                if v != 1 || i != 0 { return None; }
+                step(&mut steps,PRESENT,0,0,0);
+                own = payload(&p,t);
+            } else {
+                let def = definition(&p,payload(&p,t),core_ids::TYPEDEF_ENUM)?;
+                let fields = core_types::payload_list(&p,def,v);
+                if i >= len(&p,fields) as u64 { return None; }
+                step(&mut steps,ACTIVE,v,variants(&p,def),own);
+                step(&mut steps,FIELD,i,len(&p,fields),0);
+                own = item(&p,fields,i as usize);
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(own)
+}
+
+fn slot(i: usize, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"mktSlot");
+    index(i,&mut out);
+}
+
+// The names of all components of a value, with `text` in the place `at`.
+fn slots(count: usize, at: usize, text: &[u8], out: &mut Vec<u8>) uses alloc {
+    begin(count,&mut out);
+    for i in 0usize..count {
+        comma(i,&mut out);
+        if i == at { put(&mut out,&text); } else { slot(i,&mut out); }
+    }
+    end(count,&mut out);
+}
+
+fn is_element(local: u64, i: usize, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"if ");
+    name(local,&mut out);
+    put(&mut out,b" == (");
+    index(i,&mut out);
+    put(&mut out,b" : BitVec 64) then ");
+}
+
+// The part of `root` that a step names. A check comes before every such
+// read, so the default only makes the term total.
+fn taken(steps: &[u64], at: usize, root: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let form = steps[STEP*at];
+    let number = steps[STEP*at+1];
+    let count = steps[STEP*at+2] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if form == FIELD { field(&root,number as usize,count,&mut out)?; return Some(out); }
+    if form == ELEMENT && count > PRODUCT_CELLS {
+        put(&mut out,b"(Vector.getD ");
+        put(&mut out,&root);
+        append_byte(&mut out,32);
+        name(number,&mut out);
+        put(&mut out,b".toNat default)");
+        return Some(out);
+    }
+    if form == ELEMENT {
+        put(&mut out,b"(let ");
+        slots(count,count,b"",&mut out);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        for i in 0usize..count {
+            is_element(number,i,&mut out);
+            slot(i,&mut out);
+            put(&mut out,b" else ");
+        }
+        put(&mut out,b"default)");
+        return Some(out);
+    }
+    if form == PRESENT {
+        put(&mut out,b"(Option.getD ");
+        put(&mut out,&root);
+        put(&mut out,b" default)");
+        return Some(out);
+    }
+    if count == 1 { put(&mut out,&root); return Some(out); }
+    put(&mut out,b"(match ");
+    put(&mut out,&root);
+    put(&mut out,b" with | ");
+    begin_variant(number as usize,count,&mut out)?;
+    put(&mut out,b"mktPayload");
+    end_variant(number as usize,count,&mut out);
+    put(&mut out,b" => mktPayload | _ => default)");
+    Some(out)
+}
+
+// `root` with another value in the part that a step names.
+fn replaced(p: &Image, steps: &[u64], at: usize, root: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let form = steps[STEP*at];
+    let number = steps[STEP*at+1];
+    let count = steps[STEP*at+2] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if form == FIELD {
+        if count == 1 { put(&mut out,&value); return Some(out); }
+        put(&mut out,b"(let ");
+        slots(count,number as usize,b"_",&mut out);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        slots(count,number as usize,&value,&mut out);
+        append_byte(&mut out,41);
+        return Some(out);
+    }
+    if form == ELEMENT && count > PRODUCT_CELLS {
+        put(&mut out,b"(Vector.setIfInBounds ");
+        put(&mut out,&root);
+        append_byte(&mut out,32);
+        name(number,&mut out);
+        put(&mut out,b".toNat ");
+        put(&mut out,&value);
+        append_byte(&mut out,41);
+        return Some(out);
+    }
+    if form == ELEMENT {
+        put(&mut out,b"(let mktNew := ");
+        put(&mut out,&value);
+        put(&mut out,b"; let ");
+        slots(count,count,b"",&mut out);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        begin(count,&mut out);
+        for i in 0usize..count {
+            comma(i,&mut out);
+            append_byte(&mut out,40);
+            is_element(number,i,&mut out);
+            put(&mut out,b"mktNew else ");
+            slot(i,&mut out);
+            append_byte(&mut out,41);
+        }
+        end(count,&mut out);
+        append_byte(&mut out,41);
+        return Some(out);
+    }
+    if form == PRESENT {
+        put(&mut out,b"(Option.some ");
+        put(&mut out,&value);
+        append_byte(&mut out,41);
+        return Some(out);
+    }
+    append_byte(&mut out,40);
+    begin_variant(number as usize,count,&mut out)?;
+    put(&mut out,&value);
+    end_variant(number as usize,count,&mut out);
+    put(&mut out,b" : ");
+    ty(&p,steps[STEP*at+3],&mut out)?;
+    append_byte(&mut out,41);
+    Some(out)
+}
+
+// A term that changes as a whole.
+struct Term { text: Vec<u8> }
+
+// The value after the first `count` steps from a local.
+fn read(local: u64, steps: &[u64], count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut now = Term { text: vec_new() };
+    name(local,&mut now.text);
+    for i in 0usize..count {
+        let next = taken(&steps,i,&now.text)?;
+        let gone = mem_replace(&mut now.text,next);
+    }
+    let none: Vec<u8> = vec_new();
+    let out = mem_replace(&mut now.text,none);
+    Some(out)
+}
+
+pub fn load(p: &Image, locals: u64, place: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    path(&p,locals,place,&mut steps)?;
+    let count = steps.len()/STEP;
+    let value = read(get(&p,place,core_ids::PLACE_LOCAL),&steps,count)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+// The length of a place that is an array itself, not a refined one.
+pub fn array_length(p: &Image, locals: u64, place: u64) -> Option<u64> uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    let t = path(&p,locals,place,&mut steps)?;
+    if tag(&p,t) != core_ids::TY_ARRAY { return None; }
+    Some(get(&p,payload(&p,t),core_ids::ARRAYTY_1))
+}
+
+// The whole local of a place with `value` in this place.
+pub fn store(p: &Image, locals: u64, place: u64, value: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    path(&p,locals,place,&mut steps)?;
+    let mut now = Term { text: vec_new() };
+    put(&mut now.text,&value);
+    let mut i = steps.len()/STEP;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let root = read(get(&p,place,core_ids::PLACE_LOCAL),&steps,i)?;
+        let next = replaced(&p,&steps,i,&root,&now.text)?;
+        let gone = mem_replace(&mut now.text,next);
+    }
+    put(&mut out,&now.text);
+    Some(())
+}
