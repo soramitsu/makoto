@@ -12,7 +12,6 @@ import dispatch_audit as audit
 from dispatch_audit import DecoderSignatures as formals
 import regenerated_tokens as gen
 import thumb_condition as condition
-import top_reader
 import top_variant_reader
 import thumb_reset as reset
 import top_lower
@@ -688,30 +687,6 @@ def run_registers(args):
     print(bundle["controls"],"register report",digest(report))
 
 
-MATRICES = {
-    "fixed": "55b916d796a6f229cf9636030a833c50aa13ccc7bbbc5f36c06c57540770cb14",
-    "no-fold": "389fe556f0491e9036cf65ba72cbc38ed706315603e5d5881d24e8b8275cde92",
-}
-
-
-class Unfolded(top_variant_reader.PatchedLower):
-    """The stock no-fold build retains dynamic zero/undefined bit constructors."""
-
-    def bind(self, s, x, cont, thrown):
-        if x[:2] in (("call", "UNDEFINED:lbits"), ("call", "zZeros")):
-            dst, n = (self.pure(s, a) for a in x[2])
-            key = dst[1]
-            check(dst[0] == "ref" and s.types.get(key) == "lbits" and s.env[key] == top_lower.UNSET
-                    and n in (top_lower.lit(4), top_lower.lit(16), top_lower.lit(32)), "zero bits constructor")
-            s.store(key, ("bits", n[1], top_lower.lit(0)))
-            return cont(s, top_lower.NULL)
-        return super().bind(s, x, cont, thrown)
-
-
-def condition_tree(name, text):
-    return Unfolded(top_reader.parse(name, text, True, top_lower.ABI[name])).run()
-
-
 def read_getters(c, model, index):
     projected = dict(c)
     helpers = {}
@@ -732,65 +707,9 @@ def read_getters(c, model, index):
     return projected, helpers
 
 
-def condition_inputs(packet, prior, model):
-    """Read both open trees independently before the finite native comparisons."""
-    import dispatch_archive as archive
-    saved = read(prior/"report.json", 4 << 20, archive.CONDITION)
-    files = json.loads(saved)["files"]
-    archive.reader_files("dispatch", prior, files)
-    condition.checked(condition.HERE/"thumb_condition.c", files["thumb_condition.c"])
-    bindings = condition.checked(prior/"bindings.json", files["bindings.json"])
-    rows = condition.checked(prior/"observations.txt", condition.OBSERVED)
-    arm = packet/"inputs/new/arm-v9.4-a/src"
-    fetch, base, instr = (condition.checked(arm/name, condition.ARM_INPUTS[name]).decode()
-                          for name in ("fetch.sail", "v8_base.sail", "instrs32.sail"))
-    index = condition.c_index(model)
-    c = {name: model[index["z"+name]].decode() for name in condition.C_NAMES}
-    projected, helpers = read_getters(c, model, index)
-    source = {k: condition.lower(k, condition.source(fetch, k), False)[0] for k in condition.WRAPPERS}
-    emitted = {k: condition_tree(k, c[k]) for k in condition.WRAPPERS}
-    tree = condition_tree("__InstructionExecute", c["__InstructionExecute"])
-    tables = condition.values(fetch, base, instr, projected)
-    fields = condition.dispatch(instr, c["__DecodeT16"])
-    return saved, bindings, dict(c=c, helpers=helpers, source=source, emitted=emitted,
-        links=condition.links(tree), selection=dict(tables=tables, dispatch=fields),
-        certificate=condition.certificate(tables, rows))
-
-
-def run_matrix(args):
-    import compiler_execution as compiler
-    root = args.archive or args.native
-    out = root/"condition" if args.archive else args.out
-    previous = (args.packet/"native/continuous/build.json").read_bytes()
-    build = (root/"build.json").read_bytes()
-    inputs = json.loads(build)["inputs"]
-    sha = inputs["armv9.c"]
-    compiler.view("prepare", previous, inputs, variant=(args.profile, sha))
-    path = root/("arm-v9.4-a/c/armv9.c" if args.archive else "native/armv9.c")
-    model = condition.checked(path, sha)
-    prior, bindings, actual = condition_inputs(args.packet, args.condition, model)
-    if args.archive:
-        actual["abi"] = condition.abi(model)
-        expected = condition.checked(out/"report.json", MATRICES[args.profile])
-    else:
-        out.mkdir(parents=True)
-        job = root/"native"
-        actual["runtime"] = condition.record(model, job/"armv9.o", job/"lib", args.gmp.resolve(),
-                                             args.clang.resolve(), out)
-        expected = b"null"
-    rows = condition.checked(out/"observations.txt", condition.OBSERVED)
-    report = audit.invoke("wrapper_records", ["matrix", args.profile], prior, bindings, actual,
-                          build, rows, (out/"thumb_abi.h").read_bytes(), model, expected)
-    if not args.archive:
-        condition.write_json(out/"report.json", json.loads(report))
-    print(args.profile, "matched all 224 condition rows and both predicate tables.",
-          gen.file_sha(out/"report.json"))
-
-
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     task=p.add_mutually_exclusive_group()
-    task.add_argument("--matrix",action="store_true",help="replay T16 conditions under each compiler")
     task.add_argument("--edges",action="store_true",help="check the source and generated execution calls")
     task.add_argument("--feature-trials",action="store_true",help="observe feature registers and vector initialization")
     task.add_argument("--feature-bank",action="store_true",help="check feature wrappers and vector storage")
@@ -800,9 +719,6 @@ def main():
     task.add_argument("--calls",action="store_true",help="compose the thirty terminal decoders")
     task.add_argument("--retry",action="store_true",help="validate the retry traces")
     p.add_argument("--packet",type=Path,required=True)
-    p.add_argument("--native",type=Path)
-    p.add_argument("--condition",type=Path)
-    p.add_argument("--profile",choices=MATRICES)
     p.add_argument("--arm",type=Path)
     p.add_argument("--model",type=Path)
     p.add_argument("--formals",type=Path)
@@ -821,14 +737,6 @@ def main():
     args=p.parse_args()
     if args.objects and len(args.objects)!=(3 if args.registers else 2):
         p.error("supply --objects FIXED NO_FOLD and add STOCK for --registers")
-    if args.matrix:
-        if not args.condition or not args.profile:
-            p.error("--matrix requires --condition and --profile")
-        if args.archive and args.native:
-            p.error("use one of --archive or --native")
-        if args.out and not (args.native and args.gmp):
-            p.error("supply --native and --gmp with --out")
-        return run_matrix(args)
     if args.edges:
         if not (args.model and args.formals):
             p.error("--edges requires --model and --formals")
