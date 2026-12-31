@@ -27639,10 +27639,9 @@ python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-for root in iroha iroha_p2p
+for probe in blocks boundaries
 do
-    python3 -B "$diag/blocks.py" "$work/$root"
-    python3 -B "$diag/boundaries.py" "$work/$root"
+    sh "$diag/compare.sh" "$probe" "$work/iroha"
 done
 python3 -B "$diag/shared.py" "$work/iroha"
 python3 -B "$diag/controls.py" --framing --kamotsu "$bin/kamotsu" "$work/iroha"
@@ -27869,14 +27868,11 @@ python3 -B "$study/diagnostics/check.py" --all-regressions --open-goals "$work/o
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-for name in iroha_config iroha iroha_p2p
-do
-    python3 -B "$study/diagnostics/numeric_frame.py" "$work/$name"
-done
+sh "$study/diagnostics/compare.sh" numeric_frame "$work/iroha"
+sh "$study/diagnostics/compare.sh" streams "$work/iroha"
 python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
 for name in iroha iroha_p2p
 do
-    python3 -B "$study/diagnostics/streams.py" "$work/$name"
     python3 -B "$study/diagnostics/controls.py" --streams --kamotsu "$bin/kamotsu" "$work/$name"
 done
 python3 -B "$study/check_primitives.py" "$work/iroha_config" --kamotsu "$bin/kamotsu"
@@ -27942,7 +27938,7 @@ python3 -B "$study/diagnostics/check.py" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/quantity.py" "$work/iroha_config"
+sh "$study/diagnostics/compare.sh" quantity "$work/iroha"
 python3 -B "$study/diagnostics/decimal.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
 python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
 python3 -B "$study/diagnostics/blake3.py" --controls --kamotsu "$bin/kamotsu"
@@ -27956,7 +27952,7 @@ python3 -B "$study/rs16/check.py" --sanitize --controls \
 count multiplication and exact rendering with an untouched suffix.
 Cancellation at scale 28 exposed 34 undecided checks when the model
 recomputed each quotient byte. Carrying the remainder through one pass
-keeps all 12 [stress cases](../libraries/studies/host-callers/diagnostics/quantity.rs)
+keeps all 12 [stress cases](../libraries/studies/host-callers/diagnostics/quantity.mkt)
 within default limits. All 919,663 checks held. The decimal comparison
 matched 6,709 input spans and 4,472 writes. Fourteen configuration edits
 reopened exactly 17 obligations.
@@ -28193,7 +28189,7 @@ wrong sign, a missing carry, a nondecreasing recursive limit and a
 false short-buffer assertion. Altering the weights of a bounds witness
 and recomputing its address reached K0207. The two typed readers agreed
 on 616 controls and accepted all 420 certificates. Both execution modes
-matched all 364 Rust records. The [linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.py)
+matched all 364 Rust records. The [linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.mkt)
 checked 1,408 additional writes. The final command uses Lean 4.30.0 and
 `leanchecker` to check a [separate model](../libraries/studies/host-callers/diagnostics/Decimal.lean).
 Its correspondence to the pinned sources is manually reviewed.
@@ -28228,7 +28224,7 @@ do
 done
 ```
 
-The [deployment comparison](../libraries/studies/host-callers/diagnostics/domain.py)
+The [deployment comparison](../libraries/studies/host-callers/diagnostics/domain.mkt)
 checked 1,463 calls, including every initial length byte under three
 deployment modes. The [peer comparison](../libraries/studies/host-callers/diagnostics/peer_bytes.py)
 checked 392 calls for credit prefixes, shared-secret destinations and
@@ -28377,13 +28373,13 @@ python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for name in iroha iroha_p2p
 do
-    for probe in boundaries blocks transactions
-    do
-        python3 -B "$diag/$probe.py" "$work/$name"
-    done
     python3 -B "$diag/controls.py" --boundaries --kamotsu target/release/kamotsu "$work/$name"
 done
-python3 -B "$diag/formation.py" "$work/iroha_p2p"
+for probe in boundaries blocks transactions
+do
+    sh "$diag/compare.sh" "$probe" "$work/iroha"
+done
+sh "$diag/compare.sh" formation "$work/iroha_p2p"
 ```
 
 The client passed 50 original tests, 96 examples and 3,793 reference
@@ -28442,12 +28438,12 @@ python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv
     "$work/iroha" "$work/iroha_p2p"
 for name in iroha iroha_p2p
 do
-    python3 -B "$diag/streams.py" "$work/$name"
     python3 -B "$diag/controls.py" --streams --kamotsu target/release/kamotsu "$work/$name"
 done
+sh "$diag/compare.sh" streams "$work/iroha"
 for probe in indices ciphers lattice
 do
-    python3 -B "$diag/$probe.py" "$work/iroha_p2p"
+    sh "$diag/compare.sh" "$probe" "$work/iroha_p2p"
 done
 ```
 
@@ -28557,13 +28553,11 @@ python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers
 python3 -B "$study/check.py" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
 python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
 python3 -B "$study/blake3.py" --controls --kamotsu target/release/kamotsu
-for name in iroha iroha_p2p
+for probe in consensus epoch transfer
 do
-    for probe in consensus epoch genesis transfer
-    do
-        python3 -B "$study/$probe.py" "$work/$name"
-    done
+    sh "$study/compare.sh" "$probe" "$work/iroha"
 done
+python3 -B "$study/genesis.py" "$work/iroha"
 ```
 
 The [linked probes](../libraries/studies/host-callers/diagnostics/README.md#consensus-and-transfer-regressions)
