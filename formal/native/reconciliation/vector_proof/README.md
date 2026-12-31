@@ -46,7 +46,9 @@ changed words of the commit part. With `Z3` it asks every question again.
 With `VECTOR_PATHS`, a built [vector_paths](../vector_paths/README.md),
 it also replays the entry and step controls. With `IMAGE_TOOL`, a built
 [image reader](../../image), it checks a small Mach-O file that holds the
-pinned batch. The expected reports and reasons come from the three Python
+pinned batch. `PATH_CONTROLS`, a built [file reader](../path_controls), adds
+the refusal of `grouped_observe.sh` for a link with a second symbol that
+ends like the batch. The expected reports and reasons come from the three Python
 checkers that this package replaces.
 
 `run.sh` reads one regular file of at most 1 MiB and accepts just the two

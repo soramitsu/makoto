@@ -27,7 +27,10 @@ test "$(digest slices)" = 22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6
 refused() {
     reason=$1
     shift
-    if "$bin" "$@" >out 2>err; then echo "accepted: $reason" >&2; exit 1; fi
+    status=0
+    "$bin" "$@" >out 2>err || status=$?
+    if test "$status" = 0; then echo "accepted: $reason" >&2; fi
+    test "$status" = 1
     test ! -s out
     test "$(cat err)" = "$reason"
 }
@@ -83,6 +86,13 @@ echo end >none
 head -c 828 chain >cut
 "$bin" results step step cut 0 0 none >rows
 test "$(cat rows)" = '["wrong vector fragment length"]'
+# The step selects the batch alone. The other parts need the fallback, too.
+echo "[[1,\"$(od -An -v -tx1 chain | tr -d ' \n')\"]]" >selected
+{ echo '1 0'; cat chain; } >expected
+"$bin" bodies step chain selected | cmp - expected
+refused 'wrong batch' bodies step slices selected
+refused '' bodies entry chain selected
+refused '' bodies commit chain selected
 if test -n "${Z3:-}" && test -n "${VECTOR_PATHS:-}"; then
     export VECTOR_PROOF="$bin"
     for suite in step entry; do
@@ -115,7 +125,9 @@ S
     test "$(jq -c '[.kind,.entry,.words,.iterations,.accumulators,.rejected]' report)" = '["chain",4295248336,208,32,11,{}]'
     test "$(jq -r .image_sha256 report)" = "$(digest linked)"
     no() {
-        if run "$@" >out 2>err; then exit 1; fi
+        status=0
+        run "$@" >out 2>err || status=$?
+        test "$status" = 1
         test "$(tail -n 1 err)" = "$reason"
     }
     reason='wrong batch'
@@ -129,6 +141,35 @@ S
     clang -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic twin.s -o twin 2>/dev/null
     no entry --image twin
     run step --image twin >report
+    # grouped_observe.sh refuses that link as well, even with its digest pinned.
+    if test -n "${PATH_CONTROLS:-}"; then
+        tree=$PWD/tree/formal/native/reconciliation
+        mkdir -p "$tree/study_reports" tree/evidence/niuepay-vector/chain tree/out
+        cp "$here/../grouped_observe.sh" "$tree/"
+        echo 'echo {}' >"$tree/vector_control.sh"
+        jq -n --arg twin "$(digest twin)" '{images: [{chain: $twin}]}' >"$tree/study_reports/plan.json"
+        cp twin tree/evidence/niuepay-vector/chain/measure
+        status=0
+        MACHO_IMAGE="$IMAGE_TOOL" VECTOR_TRIALS=false TIMED_CLOSURE=false VECTOR_CHECKS=false IMAGE_FIELDS=false \
+            RETAIL_LINK=false LINKED_CALLER=false UNICORN_SDK=none \
+            sh "$tree/grouped_observe.sh" chain tree/evidence tree/out sail proofs >out 2>err || status=$?
+        test "$status" = 1
+        test "$(tail -n 1 err)" = "$reason"
+        test -z "$(ls tree/out)"
+    fi
+    # Only the entry and the commit part read the scalar fallback.
+    sed -e 's/_mk_fn7/_mk_fn8/' link.s >alone.s
+    clang -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic alone.s -o alone 2>/dev/null
+    run step --image alone >report
+    reason='missing or ambiguous symbol _mk_fn7'
+    no commit --image alone
+    reason='missing or ambiguous symbol _makoto_23niue_fee_reconciliation_14reconciliation_record_batch'
+    sed -e 's/_makoto_23niue/_other_23niue/' link.s >other.s
+    clang -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic other.s -o other 2>/dev/null
+    no step --image other
+    reason='invalid or unsupported Mach-O image, export or Core entry table'
+    head -c 5000 linked >short
+    for suite in step entry commit; do no "$suite" --image short; done
     # The reference in C is read as one regular file, too.
     reason='invalid vector source'
     ln -s "$here/../../../../crates/makoto-cgen/benchmarks/reconciliation/blocked.h" header

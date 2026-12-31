@@ -130,12 +130,25 @@ test -f "$image" && test ! -L "$image" || stop "$invalid"
 head -c 1048577 <"$image" >"$dir/image" || stop "$invalid"
 test "$(wc -c <"$dir/image")" -le 1048576 || stop "$invalid"
 images=${IMAGE_TOOL:-$(tool image)}
-printf '%s\n' '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$dir/names"
-if test "$suite" = entry; then
-    # No other symbol may end with the name of the batch.
-    name=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
-    echo "[\"*$name\"]" >"$dir/ending"
-    "$images" code "$dir/image" "$dir/ending" >"$dir/only" || stop "ambiguous or absent timing symbol $name"
+# The reader has one message for every function that it cannot select. Keep
+# that message for an unsupported link and give the reason for any other.
+only() {
+    echo "[\"$1\"]" >"$dir/key"
+    status=0
+    "$images" code "$dir/image" "$dir/key" >"$dir/only" 2>/dev/null || status=$?
+    test "$status" != 0 || return 0
+    "$images" index "$dir/image" >"$dir/index" || exit 1
+    test "$status" = 1 || stop 'the image reader failed'
+    stop "$2"
+}
+name=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
+# For the entry, no other symbol may end with the name of the batch.
+if test "$suite" = entry; then only "*$name" "ambiguous or absent timing symbol $name"
+else only "$name" "missing or ambiguous symbol $name"; fi
+if test "$suite" = step; then echo "[\"$name\"]" >"$dir/names"
+else
+    if test "$suite" = commit; then only _mk_fn7 'missing or ambiguous symbol _mk_fn7'; fi
+    echo "[\"$name\",\"_mk_fn7\"]" >"$dir/names"
 fi
 "$images" code "$dir/image" "$dir/names" >"$dir/selected"
 "$proof" bodies "$suite" "$kind" "$dir/selected" >"$dir/bodies"

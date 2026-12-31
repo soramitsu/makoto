@@ -101,8 +101,13 @@ for suffix in '' -rebuild; do
     [ "$(digest "$dir/image$i")" = "$(jq -r ".images[$i].$kind" "$catalog")" ] || fail 'changed grouped image'
     sh "$here/vector_control.sh" --kind "$kind" --before "$evidence/niuepay-collected/$kind/measure" \
         --after "$path" >"$dir/controls"
-    sh "$here/grouped_image.sh" "$dir/image$i" "$kind" "$dir/link$i"
     "$MACHO_IMAGE" index "$dir/image$i" >"$dir/index"
+    # No other symbol may end with the name of the batch.
+    name=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
+    echo "[\"*$name\"]" >"$dir/ending"
+    "$MACHO_IMAGE" code "$dir/image$i" "$dir/ending" >"$dir/only" 2>/dev/null ||
+        fail "ambiguous or absent timing symbol $name"
+    sh "$here/grouped_image.sh" "$dir/image$i" "$kind" "$dir/link$i"
     "$IMAGE_FIELDS" grouped "$(jq '.sections[.text][3]' "$dir/index")" "$dir/image$i" >/dev/null
     if [ "$kind" = chain ]; then
         "$VECTOR_CHECKS" link-layout "$dir/image$i" "$dir/index" >/dev/null

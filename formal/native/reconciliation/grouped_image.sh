@@ -39,7 +39,20 @@ trials=${VECTOR_TRIALS:-$(tool vector_trials)}
 stack=${TIMED_CLOSURE:-$(compiled timed_closure)}
 "$paths" file "$image" 1048576 >"$out/image" 2>/dev/null || fail 'grouped image'
 printf '%s\n' '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$dir/names"
-"$reader" code "$out/image" "$dir/names" >"$dir/selected"
+status=0
+"$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null || status=$?
+if [ "$status" != 0 ]; then
+    # The reader has one message for every function that it cannot select.
+    # Keep that message for an unsupported link and name the symbol otherwise.
+    "$reader" index "$out/image" >"$dir/index" || exit 1
+    [ "$status" = 1 ] || fail 'the image reader failed'
+    for name in _makoto_23niue_fee_reconciliation_14reconciliation_record_batch _mk_fn7; do
+        echo "[\"$name\"]" >"$dir/names"
+        "$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null ||
+            fail "missing or ambiguous symbol $name"
+    done
+    fail 'different grouped code'
+fi
 "$trials" select "$kind" "$dir/selected" >"$dir/bodies" || fail 'different grouped code'
 read -r entry target <"$dir/bodies"
 tail -c 7812 "$dir/bodies" >"$out/code"
