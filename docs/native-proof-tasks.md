@@ -24038,7 +24038,7 @@ from the Makoto root in the shared checkout.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -B libraries/conformance/driver-proofs/survey.py \
+sh libraries/conformance/driver-proofs/survey.sh \
     "$work/makoto" --prepare-from "$PWD" --kamotsu "$KAMOTSU" \
     --slot target/services-build/slot/run.sh
 ```

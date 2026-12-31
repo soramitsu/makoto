@@ -171,7 +171,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 71 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 66 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -186,6 +186,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 71 now.
 | `conformance/itoa`, `conformance/num_bigint` | `check.py` in each | [Edit table](../libraries/conformance/itoa/controls.tsv) for [controls.sh](../libraries/studies/controls.sh) and [check.sh](../libraries/conformance/num_bigint/check.sh) | |
 | `h2` | `compare.py`, `engine.py`, `h2ref.py`, `rfc_vectors.py`, `interop/curl_capture.py`, `interop/node_interop.py` | [test.sh](../libraries/h2/conformance/test.sh) with a [Makoto reference](../libraries/h2/conformance/common) and [interop/test.sh](../libraries/h2/conformance/interop/test.sh) for curl and Node | `interop/node_server.js`, because Node's nghttp2 is the peer under test |
 | `pem` | `compare.py` | [compare.sh](../libraries/pem/conformance/compare.sh) with a [Makoto reference](../libraries/pem/conformance/reference) and keys that OpenSSL makes for each run | |
+| `conformance/driver-proofs` | `verify.py`, `survey.py`, `test_verify.py`, `test_records.py`, `test_readers.py` | [verify.sh](../libraries/conformance/driver-proofs/verify.sh), [survey.sh](../libraries/conformance/driver-proofs/survey.sh), [records.sh](../libraries/conformance/driver-proofs/records.sh), [readers.sh](../libraries/conformance/driver-proofs/readers.sh) and [test.sh](../libraries/conformance/driver-proofs/test.sh) with one [Makoto program](../libraries/conformance/driver-proofs/tool). The prover stays an external command | |
 
 ## Python tools in formal verification
 

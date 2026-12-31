@@ -44,39 +44,41 @@ reasons as the original survey. Together the 167 reports contain 1,695,716
 replayed obligations and zero open goals. The figures below for individual
 checks are included in these totals.
 
-Start in a clean Makoto checkout with the independent commits available
-locally. In a fresh checkout, `python3.12 -B libraries/checkout.py` fetches
-them. The survey command exports the committed Makoto tree, archives each
-independent pin, checks each source hash and applies the selected development
-patches to the new copy. Set `KAMOTSU` to a frozen native compiler.
-In this shared checkout, keep the compiler queue wrapper. Omit `--slot` in
-an isolated environment without that queue.
+The recorded results belong to the library pins of revision `405edbf65`. Set
+`CHECKOUT` to a clean Makoto checkout of that revision with the independent
+commits available locally. In a fresh checkout, `python3.12 -B
+libraries/checkout.py` fetches them. The survey command exports the committed
+Makoto tree, archives each independent pin, checks each source hash and applies
+the selected development patches to the new copy. Set `KAMOTSU` to a frozen
+native prover and `BIN` to the [self-hosted tools](../../../toolchain/README.md),
+by default `target/toolchain`. If the machine has a queue for compilers, name
+its wrapper with `--slot`.
 
 ```sh
 suite=libraries/conformance/driver-proofs
-slot=target/services-build/slot/run.sh
 work=$(mktemp -d)
-python3.12 -B "$suite/survey.py" "$work/makoto" --prepare-from "$PWD" \
-    --kamotsu "$KAMOTSU" --slot "$slot"
+sh "$suite/survey.sh" "$work/makoto" --prepare-from "$CHECKOUT" --kamotsu "$KAMOTSU"
 ```
 
 Omit `--prepare-from` to reuse a prepared tree. A repeatable `--package`
 selects one or more full paths from the CSV, such as `libraries/ml_dsa/conformance`.
 Each result must match its recorded source tree, profile, total and goal
-inventory. The matched prior rows column covers all goals in the 134
+inventory. A row of the CSV without a package name is refused, which the Python
+version accepted. The matched prior rows column covers all goals in the 134
 unchanged programs and only the linked goals in the 31 repaired programs
 that had prior reports. There is no comparison for a former load error.
 
 ## Replay just the 33 repaired drivers
 
-Use Python 3.11 or newer, Git, and an immutable Kamotsu executable with native
-proof support. From the Makoto root set `KAMOTSU` to that executable and
-`PINNED_LIBRARIES` to the directory containing the 70 input libraries.
+Use Git, a C11 compiler, the self-hosted tools and an immutable Kamotsu
+executable with native proof support. From the Makoto root set `KAMOTSU` to
+that executable and `PINNED_LIBRARIES` to the directory containing the 70 input
+libraries. The prover is a separate program that these scripts only call.
 Use either of the following inputs, or a mix.
 
 - For independent Git checkouts, the runner reads the exact commit in the
-  inventory with `git archive`, ignoring working files. The commits correspond
-  to the current development pins. For these checkouts it applies
+  inventory with `git archive`, ignoring working files. The commits are the
+  development pins of revision `405edbf65`. For these checkouts it applies
   development patches from `$PINNED_LIBRARIES/patches` or the directory given
   by `--ports`. All required commits must be present locally. A Git archive
   must already contain its driver fixes.
@@ -89,17 +91,14 @@ Use either of the following inputs, or a mix.
 
 ```sh
 suite=libraries/conformance/driver-proofs
-slot=target/services-build/slot/run.sh
 work=$(mktemp -d)
-python3.12 -B "$suite/test_verify.py"
-python3.12 -B "$suite/verify.py" "$PINNED_LIBRARIES" "$work/libraries" \
-    --ports libraries/patches --kamotsu "$KAMOTSU" --slot "$slot"
+sh "$suite/test.sh"
+sh "$suite/verify.sh" "$PINNED_LIBRARIES" "$work/libraries" \
+    --ports "$CHECKOUT/libraries/patches" --kamotsu "$KAMOTSU"
 ```
 
-In an isolated environment without the shared compiler queue, omit `--slot`
-and the wrapper before direct compiler commands. Keep the wrapper in the
-shared checkout. The output directory must be new and outside the inputs.
-Omit `--kamotsu` for an assembly-only check. Add one or more
+`--slot` works as in the survey. The output directory must be new and outside
+the inputs. Omit `--kamotsu` for an assembly-only check. Add one or more
 `--package` arguments, for example `--package ivm/conformance/memory`, to
 select a subset. All 70 inputs are checked even for a subset.
 
@@ -109,25 +108,43 @@ It checks admission, counters, package profile, source identity and a SHA-256
 digest of rows sorted by obligation ID. Each row contains the ID, goal digest,
 verdict, evidence profile and open reason. The dependency comparison omits
 only the `main::` rows. A different compiler binary is reported, and the
-executable must stay unchanged throughout replay.
+executable must stay unchanged throughout replay. The [Makoto program](tool)
+reads the inventory, the survey and the prover's reports, and computes the
+digests.
+
+Take `libraries/patches` and the plain directories `http1`, `serde_json` and
+`tokio` from revision `405edbf65` as well. `69d620fa0` moved the pins of
+`curve25519_dalek` and `ed25519_dalek`, and `http1` has changed since. With the
+present `sources.toml`, `test.sh` therefore reports one failed test,
+`inventory_uses_catalogue_revisions`. All 22 tests pass with the one of
+`405edbf65`.
 
 ## Runtime checks
 
-Use a disposable prepared copy. Building updates its locks and output files.
+Both scripts compile the drivers with `makoto-package build-checked` in their
+own work directory and leave the prepared copy unchanged. `SANITIZE=1` adds the
+C sanitizers. `records.sh` also takes the names of single drivers after the
+directory. A process may use 180 seconds of processor time, or 1,800 with the
+sanitizers.
 
 ```sh
-python3.12 -B "$suite/test_readers.py" "$work/libraries" --kamotsu "$KAMOTSU" --slot "$slot"
-export KAMOTSU_JOBS=2 KAMOTSU_EVIDENCE_CACHE=off
-python3.12 -B "$suite/test_records.py" --list | while IFS= read -r driver
-do
-    "$slot" "$KAMOTSU" --package "$work/libraries/$driver" build || exit 1
-done
-python3.12 -B "$suite/test_records.py" "$work/libraries"
+sh "$suite/readers.sh" "$work/libraries"
+sh "$suite/records.sh" "$work/libraries"
 ```
 
 The five IVM readers matched 16,392 complete records and refused 79 incomplete
-prefixes without partial output. Ten checked drivers passed 236 process
-tests, including 208 expected failures. These tests exercise known
-answers, invalid records and boundary lengths. They cover selected cases on
-the trusted stage S0 backend. Full Rust oracle comparisons, release verification
-and verified code generation are outside this result.
+prefixes without partial output. The readers run one after another on each
+record. If one of the first four returns a number at the end of the input, the
+next reader still refuses the record, so this test doesn't notice the fault.
+The Python version had the same limit. Ten checked drivers passed 236 process
+tests, including 208 expected failures. Nine of them also passed their 231
+tests with the sanitizers. `blst/conformance` reached the earlier limit of 180
+seconds there and has not completed a run with the present one. These tests
+exercise known answers, invalid records and boundary lengths. They cover
+selected cases on the self-hosted C backend. Full Rust oracle comparisons,
+release verification and verified code generation are outside this result.
+
+The earlier Python versions of these tools are in revision `924fb0a69`. The old
+reader test needs `kamotsu build`, so it was compared with `readers.sh` in
+parts: its records, its expected answers, the source of its probe and its
+checks of the running probe.
