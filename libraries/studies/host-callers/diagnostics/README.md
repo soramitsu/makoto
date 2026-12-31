@@ -379,7 +379,7 @@ Two separate arithmetic checks use Lean 4.30.0 on the maintainer's path.
 
 ```sh
 lean "$diag/HexPositions.lean"
-python3 -B "$diag/arithmetic.py" "$work/iroha"
+sh "$diag/arithmetic.sh" "$work/iroha"
 ```
 
 [HexPositions](HexPositions.lean) proves the equivalence of the
@@ -387,7 +387,7 @@ per-input pair and per-output digit formulas under the same length
 condition. [Decimal](Decimal.lean) models two-limb division, recursive
 reservation of each low digit, signed magnitude and the exact resulting
 buffer. Its unsigned theorem covers every allowed exclusive limit,
-including insufficient space. The [runner](arithmetic.py) checks the
+including insufficient space. The [runner](arithmetic.sh) checks the
 implementation, lemma and specification hashes for a manual correspondence
 review and runs Lean and `leanchecker`. The native proof runs independently
 of this model.

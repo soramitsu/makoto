@@ -18,7 +18,7 @@ from unittest.mock import patch
 if __package__:
     from . import export, report
     from .diagnostics import check
-    from .diagnostics import arithmetic, authority, ciphers, shared
+    from .diagnostics import authority, ciphers, shared
     from .diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from .diagnostics import row_compare, version_compare, wire_compare
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
@@ -27,7 +27,7 @@ else:
     import export
     import report
     from diagnostics import check
-    from diagnostics import arithmetic, authority, ciphers, shared
+    from diagnostics import authority, ciphers, shared
     from diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from diagnostics import row_compare, version_compare, wire_compare
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
@@ -218,15 +218,6 @@ class InterfaceCases(unittest.TestCase):
                         qualification.reject_zero_weights("tool", package, {}, goal)
             self.assertEqual(before, qualification.snapshot(package))
             self.assertEqual(list(Path(tmp).iterdir()), [package])
-
-    def test_decimal_review_covers_implementation_and_specification(self):
-        data = {"itoa.mkt": b"original", "itoa.proof.mkt": b"lemmas", "itoa.spec.mkt": b"contract"}
-        pins = {name: hashlib.sha256(body).hexdigest() for name, body in data.items()}
-        with patch.dict(arithmetic.PINS, pins):
-            arithmetic.validate(data)
-            for name in data:
-                with self.assertRaisesRegex(ValueError, name):
-                    arithmetic.validate(data | {name: data[name] + b" edit"})
 
 
 class BoundaryCases(unittest.TestCase):

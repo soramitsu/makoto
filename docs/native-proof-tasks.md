@@ -28192,7 +28192,7 @@ work=$(mktemp -d)
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
 (cd "$work/export/itoa/conformance" && cargo fetch --locked)
 CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
-python3 -B libraries/studies/host-callers/diagnostics/arithmetic.py "$work/export"
+sh libraries/studies/host-callers/diagnostics/arithmetic.sh "$work/export"
 ```
 
 The [six negative controls](../libraries/conformance/itoa/controls.tsv)
