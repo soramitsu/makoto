@@ -25,7 +25,7 @@ step_read() {
     shift 2
     if ! "$reader" "$@" >"$reply" 2>"$work/reason"; then
         [ -s "$work/reason" ] || proof_die 'invalid Arm probe'
-        cat "$work/reason" >&2
+        proof_told "$work/reason"
         exit 1
     fi
 }

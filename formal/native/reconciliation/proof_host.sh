@@ -50,6 +50,14 @@ proof_reader() {
     rm -rf "$work/packages/$1"
 }
 
+# proof_told FILE prints a kept refusal. It first reads the file to its end.
+# A caller may have sent stderr to the same file, and cat would then append
+# the file to itself until the disk is full.
+proof_told() {
+    proof_text=$(cat "$1") || exit 1
+    printf '%s\n' "$proof_text" >&2
+}
+
 # proof_call OUTPUT PACKAGE ARGUMENT...
 # An observation is never empty. Report the reason given by the reader.
 proof_call() {
@@ -57,7 +65,7 @@ proof_call() {
     proof_reader "$2"
     shift 2
     if ! "$reader" "$@" >"$reply" 2>"$work/reason" || [ ! -s "$reply" ]; then
-        if [ -s "$work/reason" ]; then cat "$work/reason" >&2; exit 1; fi
+        if [ -s "$work/reason" ]; then proof_told "$work/reason"; exit 1; fi
         proof_die 'invalid Core inputs'
     fi
 }

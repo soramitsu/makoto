@@ -996,7 +996,7 @@ trees() {
     jq -cs . "$work/requests" >"$work/requests.json"
     step_control batch "$work/requests.json" >"$work/answers.json" || exit 1
     jq -r 'map(select(.[0] | not) | .[1])[0] // empty' "$work/answers.json" >"$work/tmp/refusal"
-    if [ -s "$work/tmp/refusal" ]; then cat "$work/tmp/refusal" >&2; exit 1; fi
+    if [ -s "$work/tmp/refusal" ]; then proof_told "$work/tmp/refusal"; exit 1; fi
     # shellcheck disable=SC2086
     step_list $wrappers >"$work/tmp/names"
     jq -c --slurpfile names "$work/tmp/names" 'map(.[1][0]) as $trees |

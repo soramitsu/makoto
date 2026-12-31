@@ -57,7 +57,7 @@ dispatch_trial() {
         0) return 0 ;;
         4) if (step_judged "$dispatch_reason"); then return 1; fi ;;
     esac
-    cat "$dispatch_reason" >&2
+    proof_told "$dispatch_reason"
     proof_die 'cannot test an edit'
 }
 
@@ -86,8 +86,8 @@ dispatch_output() {
     dispatch_code=$(cat "$work/tmp/ended")
     case $dispatch_code in
         0) ;;
-        1) cat "$work/tmp/why" >&2; exit "${dispatch_refusal:-1}" ;;
-        *) cat "$work/tmp/why" >&2; proof_die "$dispatch_package ended with status ${dispatch_code:-unknown}" ;;
+        1) proof_told "$work/tmp/why"; exit "${dispatch_refusal:-1}" ;;
+        *) proof_told "$work/tmp/why"; proof_die "$dispatch_package ended with status ${dispatch_code:-unknown}" ;;
     esac
 }
 # dispatch_call is dispatch_output for a reader that never ends silently.

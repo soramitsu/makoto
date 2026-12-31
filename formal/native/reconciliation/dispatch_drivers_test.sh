@@ -118,7 +118,9 @@ operation() { # STATUS TEXT: the case is on the standard input
 operation 0 '' <<'END'
 printf 'one\0\0three' >"$work/fields"
 dispatch_split "$work/fields" "$work/a" "$work/b" "$work/c"
-[ "$(cat "$work/a")" = one ] && [ ! -s "$work/b" ] && [ "$(cat "$work/c")" = three ]
+[ "$(cat "$work/a")" = one ]
+[ ! -s "$work/b" ]
+[ "$(cat "$work/c")" = three ]
 echo '{"a":[1,null,true,false,"x"],"b":{"c":-2}}' >"$work/value"
 [ "$(dispatch_shown .a "$work/value")" = "[1, None, True, False, 'x']" ]
 [ "$(dispatch_shown . "$work/value")" = "{'a': [1, None, True, False, 'x'], 'b': {'c': -2}}" ]
@@ -347,6 +349,26 @@ short() { ulimit -f 1; dispatch_call "$work/reply" long "$work/input"; }
 if dispatch_trial "$work/refusal" short; then exit 4; fi
 dispatch_done
 END
+# A reason is printed once, also when stderr goes to the file that holds it.
+# With cat the file grows until the size limit.
+controlled 0 '' <<'END'
+ulimit -f 64
+each() { echo first >&2; "$@"; }
+for step in 'proof_call' 'step_read' 'dispatch_call'; do
+    kept=$work/reason
+    [ "$step" != dispatch_call ] || kept=$work/tmp/why
+    code=0
+    (each "$step" "$work/reply" refuses "$work/input") 2>"$kept" || code=$?
+    [ "$code" = 1 ]
+    [ "$(wc -c <"$kept")" -lt 100 ]
+    code=0
+    (dispatch_trial "$kept" each "$step" "$work/reply" refuses "$work/input") 2>"$work/said" || code=$?
+    [ "$code" = 1 ]
+    [ "$(wc -c <"$kept")" -lt 100 ]
+    [ "$(wc -c <"$work/said")" -lt 200 ]
+done
+dispatch_done
+END
 # A program that takes too long ends at its limit with a status above 128.
 controlled 0 '' <<'END'
 clang=cc
@@ -374,6 +396,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 196 ] || fail "ran $total cases"
+[ "$total" = 198 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes
