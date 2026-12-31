@@ -52,7 +52,7 @@ mkdir "$folder"
 
 # Create the report without replacing a file.
 save() {
-    proof_archive pretty "$1" >"$work/tmp/saved" || exit 1
+    branch_answer "$work/tmp/saved" proof_archive pretty "$1"
     (set -C; cat "$work/tmp/saved" >"$out") 2>/dev/null || proof_die "cannot create $out"
 }
 
@@ -86,11 +86,11 @@ for name in vector_sail.c branch_profile_probe.c; do
 done
 echo '{}' >"$work/sources"
 for path in "$folder"/*; do
-    pin=$(proof_archive digest "$path")
+    pin=$(probe_digest "$path")
     jq -c --arg k "${path##*/}" --arg v "$pin" '.[$k] = $v' "$work/sources" >"$work/tmp/next"
     mv "$work/tmp/next" "$work/sources"
 done
-pin=$(proof_archive digest "$work/armv9.c")
+pin=$(probe_digest "$work/armv9.c")
 jq -acS --arg model "$pin" '{model: $model, sources: .}' "$work/sources" \
     >"$work/inputs"
 if [ -n "$report" ]; then
@@ -108,7 +108,7 @@ probe_link "$folder" "$gmp" profile-probe branch_profile_probe.c
 proof_call "$work/tmp/shown" branch_trials "observed-$mode" "$work/tmp/observed"
 trusted=false
 [ -z "$object" ] || trusted=true
-pin=$(proof_archive digest "$folder/armv9.o")
+pin=$(probe_digest "$folder/armv9.o")
 jq --slurpfile observed "$work/tmp/shown" --argjson trusted "$trusted" --arg object "$pin" \
     '. + {observed: $observed[0], trusted_object: $trusted, object: $object}' "$work/inputs" >"$work/report"
 save "$work/report"

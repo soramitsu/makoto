@@ -306,7 +306,7 @@ retained() {
     keys=$(jq -r '.keys[]' "$work/probes")
     for key in $keys; do
         jq -acS --arg k "$key" 'del(.[$k])' "$work/record" >"$data/changed"
-        pin=$(proof_archive digest "$data/changed")
+        pin=$(probe_digest "$data/changed")
         if [ "$pin" = "$projection_report" ]; then fact false; else fact true; fi
     done
     jq -ac --slurpfile r "$work/reports" --slurpfile n "$work/tally" --slurpfile s "$1/summary.json" \

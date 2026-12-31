@@ -260,6 +260,9 @@ observe_probes() {
     "$reader" runtime "$runtime" "$work/adapter" >/dev/null || exit 1
     branch_file "$work/adapter/vector_sail.c" "$here/vector_sail.c" 1048576 'invalid Sail adapter'
     probe_sources snapshot
+    while read -r _ name; do
+        probe_written "missing Sail runtime $name" "$work/adapter/$name"
+    done <"$work/tmp/runtime" || exit 1
     gmp=$(CDPATH='' cd -- "$gmp" && pwd -P)
     proof_call "$work/aligned.c" branch_trials aligned "$work/armv9.c"
     probe_entry "$work/adapter" "$work/armv9.c" "$work/requests" snapshot "$gmp" "$work/first-probe"

@@ -27,6 +27,7 @@ build() {
 archive=${BRANCH_ARCHIVE:-$(build branch_archive)}
 archive=$(CDPATH='' cd -- "$(dirname "$archive")" && pwd -P)/${archive##*/}
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from branch_archive'
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 # Read the switches here. A failed command in a condition looks like "no".
 controls=$(get controls)
@@ -78,31 +79,35 @@ symbolic() {
         cp -R "$here/body_execution/src" "$here/body_execution/Kamotsu.toml" "$work/body_execution/"
         "${KAMOTSU:-kamotsu}" --package "$work/body_execution" build >&2
     fi
-    sh "$here/body_execution/run.sh" "$BODY_EXECUTION" "$@"
+    sh "$here/body_execution/run.sh" "$BODY_EXECUTION" "$1" "$2" >"$3"
+    [ -s "$3" ] || proof_die 'no answer from body_execution'
 }
+# project SAIL SNAPSHOT fresh|live project|probes OUTPUT
 project() {
     snapshot=${SAIL_SNAPSHOT:-$(build sail_snapshot)}
     mkdir "$work/model"
     "$snapshot" snapshot "$2" "$work/model"
+    [ -s "$work/model/armv9.c.gz" ] || proof_die 'no answer from sail_snapshot'
     gzip -dc "$work/model/armv9.c.gz" >"$work/model/raw"
     "$snapshot" model "$work/model/raw" "$work/model"
-    "$terms" pairs "$1" "$work/model/armv9.c" >"$work/pairs"
-    "$terms" "$3" "$work/observations" "$work/pairs" >"$work/jobs"
-    symbolic states "$work/jobs" >"$work/states"
-    "$terms" "$4" "$work/observations" "$work/states"
+    [ -s "$work/model/armv9.c" ] || proof_die 'no answer from sail_snapshot'
+    branch_answer "$work/pairs" "$terms" pairs "$1" "$work/model/armv9.c"
+    branch_answer "$work/jobs" "$terms" "$3" "$work/observations" "$work/pairs"
+    symbolic states "$work/jobs" "$work/states"
+    branch_answer "$5" "$terms" "$4" "$work/observations" "$work/states"
 }
 
 if [ -n "$controls" ]; then
     checks=${OPERAND_CHECKS:-$(build operand_checks)}
-    "$checks" expressions >"$work/expressions"
-    "$checks" features "$here/operand_checks/fixtures/features.json" >"$work/features"
+    branch_answer "$work/expressions" "$checks" expressions
+    branch_answer "$work/features" "$checks" features "$here/operand_checks/fixtures/features.json"
     if [ -n "${MAKOTO_TEST_CORRESPONDENCE:-}" ]; then
         arm=$MAKOTO_TEST_CORRESPONDENCE/arm64
-        "$archive" extension "$here" "$arm/operands/branch-operands.json" >"$source"
+        branch_answer "$source" "$archive" extension "$here" "$arm/operands/branch-operands.json"
         observe
-        "$archive" verify "$arm/operands/operand-reports.json" >"$work/logs"
-        "$checks" operands "$work/logs" >/dev/null
-        "$archive" probes "$source" "$work/logs" >"$work/probes"
+        branch_answer "$work/logs" "$archive" verify "$arm/operands/operand-reports.json"
+        branch_answer "$work/reply" "$checks" operands "$work/logs"
+        branch_answer "$work/probes" "$archive" probes "$source" "$work/logs"
         for i in 0 1 2 3 4; do
             jq -jr ".[$i][0]" "$work/probes" >"$work/changed"
             if "$archive" extension "$here" "$work/changed" >/dev/null 2>>"$work/pins"; then
@@ -116,26 +121,27 @@ if [ -n "$controls" ]; then
             fi
         done
         if [ -n "${MAKOTO_TEST_SAIL_SOURCE:-}" ] && [ -n "${MAKOTO_TEST_SAIL_SNAPSHOT:-}" ]; then
-            "$archive" observations "$arm/observations.json" >"$work/observations"
+            branch_answer "$work/observations" "$archive" observations "$arm/observations.json"
         fi
     fi
     terms=${BRANCH_TERMS:-$(build branch_terms)}
-    symbolic expressions "$work/expressions" >"$work/symbols"
-    "$terms" mini "$work/features" >"$work/jobs"
-    symbolic states "$work/jobs" >"$work/states"
-    "$terms" examples "$work/symbols" "$work/jobs" "$work/states" >"$work/examples"
+    symbolic expressions "$work/expressions" "$work/symbols"
+    branch_answer "$work/jobs" "$terms" mini "$work/features"
+    symbolic states "$work/jobs" "$work/states"
+    branch_answer "$work/examples" "$terms" examples "$work/symbols" "$work/jobs" "$work/states"
     if [ -f "$work/pins" ]; then
         jq -Rc . "$work/pins" | jq -cs . >"$work/archive"
     else
         echo null >"$work/archive"
     fi
     if [ -f "$work/observations" ]; then
-        project "$MAKOTO_TEST_SAIL_SOURCE" "$MAKOTO_TEST_SAIL_SNAPSHOT" live probes >"$work/live"
+        project "$MAKOTO_TEST_SAIL_SOURCE" "$MAKOTO_TEST_SAIL_SNAPSHOT" live probes "$work/live"
     else
         echo null >"$work/live"
     fi
     jq -cs . "$work/examples" "$work/archive" "$work/live" >"$work/transcript"
-    "$checks" controls "$work/transcript"
+    branch_answer "$work/reply" "$checks" controls "$work/transcript"
+    cat "$work/reply"
     finished=yes
     exit 0
 fi
@@ -144,29 +150,29 @@ out=$(get out)
 if [ -e "$out" ] || [ -L "$out" ]; then echo '--out must be a new directory' >&2; exit 2; fi
 tools=$(get lean-bin)
 version=$("$tools/lean" --version)
-"$archive" version "$version" >/dev/null
+branch_answer "$work/reply" "$archive" version "$version"
 if [ -n "$sail" ]; then
     folder=$(get bundle)
-    "$archive" observations "$folder/arm64/observations.json" >"$work/observations"
+    branch_answer "$work/observations" "$archive" observations "$folder/arm64/observations.json"
     terms=${BRANCH_TERMS:-$(build branch_terms)}
     model=$(get snapshot)
-    project "$sail" "$model" fresh project >"$work/projection"
+    project "$sail" "$model" fresh project "$work/projection"
     jq -acS '.[0]' "$work/projection" >"$work/generated"
     jq -acS '.[1]' "$work/projection" >"$work/metadata"
-    "$archive" source "$here" "$work/generated" >"$source"
-    "$archive" metadata "$work/metadata" >"$work/data/inputs.json"
+    branch_answer "$source" "$archive" source "$here" "$work/generated"
+    branch_answer "$work/data/inputs.json" "$archive" metadata "$work/metadata"
 else
     calls=$(get extension)
-    "$archive" extension "$here" "$calls" >"$source"
+    branch_answer "$source" "$archive" extension "$here" "$calls"
 fi
-"$archive" modules "$here" "$work/options" "$source" >"$work/modules"
+branch_answer "$work/modules" "$archive" modules "$here" "$work/options" "$source"
 observe
-"$archive" split "$work/data" "$work/options" "$work/modules" "$work/reports" >"$work/conclusions"
+branch_answer "$work/conclusions" "$archive" split "$work/data" "$work/options" "$work/modules" "$work/reports"
 checks=${OPERAND_CHECKS:-$(build operand_checks)}
-"$checks" operands "$work/data/operand-reports.json" >/dev/null
-if [ -n "$halt" ]; then "$checks" halt "$work/data/halt.log" >/dev/null; fi
-if [ -n "$prefixes" ]; then "$checks" prefixes "$work/data/prefixes.log" >/dev/null; fi
-if [ -n "$arbitrary" ]; then "$checks" general "$work/data/general.json" >/dev/null; fi
+branch_answer "$work/reply" "$checks" operands "$work/data/operand-reports.json"
+if [ -n "$halt" ]; then branch_answer "$work/reply" "$checks" halt "$work/data/halt.log"; fi
+if [ -n "$prefixes" ]; then branch_answer "$work/reply" "$checks" prefixes "$work/data/prefixes.log"; fi
+if [ -n "$arbitrary" ]; then branch_answer "$work/reply" "$checks" general "$work/data/general.json"; fi
 mkdir -- "$out"
 cp "$source" "$work/data/"* "$out/"
 cat "$work/conclusions"

@@ -42,8 +42,7 @@ retail_trial() {
 # retail_hashes continuous|segmented OUTPUT lists the observer sources.
 retail_hashes() {
     mkdir "$work/$1" || exit 1
-    proof_reader sail_snapshot
-    "$reader" "$1" "$here" "$work/$1" || proof_die 'changed observation site'
+    probe_sites "$1" "$work/$1"
     probe_digests "$work/$1" "$2"
 }
 
@@ -52,7 +51,7 @@ retail_versions() {
     model=d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa
     [ "$1" = snapshot ] || model=ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748
     for name in regenerated_run.h step_stream.h vector_sail.c vector_continuous.h vector_trace.h; do
-        pin=$(proof_archive digest "$here/$name") || exit 1
+        pin=$(probe_digest "$here/$name") || exit 1
         echo "$pin $name"
     done >"$work/tmp/digests" || exit 1
     jq -acRnS --arg profile "$1" --arg model "$model" \
@@ -125,6 +124,7 @@ retail_samples() {
     jq -c --slurpfile indices "$2" '. as $plan | [$indices[0][] | $plan.segments[.].stop - $plan.base]' \
         "$work/trial/plan" >"$work/tmp/offsets" || exit 1
     "$records" words "$work/tmp/offsets" >"$work/tmp/stops" || proof_die 'wrong schedule'
+    probe_written 'wrong schedule' "$work/tmp/stops"
     [ -d "$work/pcs" ] || mkdir "$work/pcs" || exit 1
     jq -r '.[]' "$2" >"$work/tmp/listed" || exit 1
     set -- "$1"
@@ -189,6 +189,7 @@ retail_splice() {
     done <"$work/tmp/pieces" || exit 1
     jq -c 'map(.steps + 1)' "$work/observations" >"$work/tmp/list" || exit 1
     "$records" words "$work/tmp/list" >"$work/tmp/sizes" || proof_die 'wrong schedule'
+    probe_written 'wrong schedule' "$work/tmp/sizes"
     proof_call "$work/spliced" regenerated_branches stitch "$work/tmp/sizes" "$work/joined"
     retail_samples "$work/states" "$work/cases"
     proof_call "$work/tmp/report" run_records splice "$here/run_records/profile.json" "$work/stats" \
@@ -207,16 +208,17 @@ retail_verify() {
         kind=continuous
         retail_boot
         jq -r .request_sha256 "$work/prior" >"$work/tmp/boot" || exit 1
-        [ "$(proof_archive digest "$work/boot")" = "$(cat "$work/tmp/boot")" ] || proof_die 'different boot data'
-        "$SAIL_PACKETS" boot-data "$work/boot.layout" "$work/boot.memory" >"$work/tmp/pair" || exit 1
+        found=$(probe_digest "$work/boot") || exit 1
+        [ "$found" = "$(cat "$work/tmp/boot")" ] || proof_die 'different boot data'
+        branch_answer "$work/tmp/pair" "$SAIL_PACKETS" boot-data "$work/boot.layout" "$work/boot.memory"
         tail -c +1025 "$work/tmp/pair" >"$work/opening" || exit 1
         rm "$work/tmp/pair" || exit 1
-        "$PATH_CONTROLS" file "$1/opening.bin" "$(($(wc -c <"$work/opening")))" >"$work/tmp/opening" 2>/dev/null ||
-            proof_die 'bad boot'
+        size=$(wc -c <"$work/opening") || exit 1
+        branch_file "$work/tmp/opening" "$1/opening.bin" "$((size))" 'bad boot'
         cmp -s "$work/tmp/opening" "$work/opening" || proof_die 'different opening state'
-        "$PATH_CONTROLS" file "$1/steps.log" 4096 >"$work/tmp/steps" 2>/dev/null || proof_die 'invalid stops'
-        "$SEGMENT_FILES" stops "$work/trial/plan" >"$work/tmp/plan" || exit 1
-        "$SAIL_PACKETS" stops "$work/tmp/plan" "$work/tmp/steps" >"$work/tmp/reply" || exit 1
+        branch_file "$work/tmp/steps" "$1/steps.log" 4096 'invalid stops'
+        branch_answer "$work/tmp/plan" "$SEGMENT_FILES" stops "$work/trial/plan"
+        branch_answer "$work/tmp/reply" "$SAIL_PACKETS" stops "$work/tmp/plan" "$work/tmp/steps"
     fi
     : >"$work/visible" || exit 1
     : >"$work/observed" || exit 1

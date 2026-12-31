@@ -110,11 +110,12 @@ measured() {
     probe_digests "$native" "$work/files"
     probe_object "$native" "$native/armv9.c" "$gmp"
     probe_steps "$native" "$gmp" "$kind"
-    object=$(proof_archive digest "$native/armv9.o")
-    program=$(proof_archive digest "$native/sail-steps")
+    object=$(probe_digest "$native/armv9.o")
+    program=$(probe_digest "$native/sail-steps")
     jq -acS --arg object "$object" --arg program "$program" \
         '{inputs: ., object_sha256: $object, executable_sha256: $program}' "$work/files" >"$work/build"
-    proof_archive pretty "$work/build" >"$out/build.json"
+    branch_answer "$work/pretty" proof_archive pretty "$work/build"
+    cp "$work/pretty" "$out/build.json"
     retail_execute "$native/sail-steps" "$out/run" "$mode" "$jobs"
 }
 case $task in
@@ -127,9 +128,11 @@ observe)
     echo '{}' >"$work/none"
     retail_verify "$root/run" continuous regenerated "$work/none" "$work/report"
     retail_versions regenerated "$work/versions"
+    branch_answer "$work/first" proof_archive pretty "$work/versions"
+    branch_answer "$work/second" proof_archive pretty "$work/report"
     set -C
-    proof_archive pretty "$work/versions" >"$folder/versions"
-    proof_archive pretty "$work/report" >"$folder/stats"
+    cat "$work/first" >"$folder/versions"
+    cat "$work/second" >"$folder/stats"
     set +C
     finished=yes
     exit 0 ;;
@@ -166,10 +169,10 @@ run)
     fi
     retail_versions "$profile" "$work/versions"
     retail_verify "$out$archive/run" "$mode" "$profile" "$work/versions" "$work/report"
-    proof_archive pretty "$work/report" >"$work/pretty"
+    branch_answer "$work/pretty" proof_archive pretty "$work/report"
     if [ -n "$out" ]; then cp "$work/pretty" "$out/report.json"
     else
-        "$PATH_CONTROLS" file "$archive/report.json" 1048576 >"$work/saved" 2>/dev/null || proof_die 'invalid report'
+        branch_file "$work/saved" "$archive/report.json" 1048576 'invalid report'
         cmp -s "$work/saved" "$work/pretty" || proof_die 'unexpected recorded result'
     fi
     echo "$note"
@@ -208,7 +211,8 @@ words() {
     octets "$file" "[$filter | .[] | (., . / 256, . / 65536, . / 16777216) | floor % 256]" "$@"
 }
 listed() { od -An -v -tu1 "$1" | jq -sc .; }
-digest() { proof_archive digest "$1"; }
+digest() { probe_digest "$1"; }
+pretty() { branch_answer "$2" proof_archive pretty "$1"; }
 size() { wc -c <"$1" | tr -d ' '; }
 # flip FILE OFFSET MASK changes one byte.
 flip() {
@@ -357,7 +361,9 @@ refusal align regenerated "$data/changed" "$data/changed"
 # Read branch captures and a build record again as data.
 cp "$data/first" "$root/0/branches.bin"
 cp "$data/second" "$root/32/branches.bin"
-jq -nc --arg a "$(digest "$data/first")" --arg b "$(digest "$data/second")" \
+first=$(digest "$data/first")
+second=$(digest "$data/second")
+jq -nc --arg a "$first" --arg b "$second" \
     '{uninterrupted: false, observations: [{segments: [0], steps: 3, branch_sha256: $a},
       {segments: [32], steps: 2, branch_sha256: $b}]}' >"$data/recorded"
 call "$work/tmp/recording" recordings "$root" "$data/recorded"
@@ -366,29 +372,29 @@ printf '\013\004\010' >"$root/32/branches.bin"
 refusal call "$work/tmp/recording" recordings "$root" "$data/recorded"
 
 mkdir "$data/observer"
-proof_reader sail_snapshot
-"$reader" segmented "$here" "$data/observer" || proof_die 'changed observation site'
+probe_sites segmented "$data/observer"
 echo '{}' >"$data/hashes"
 for file in "$data/observer"/*; do
-    jq -cS --arg k "${file##*/}" --arg v "$(digest "$file")" '.[$k] = $v' "$data/hashes" >"$work/next"
+    pin=$(digest "$file")
+    jq -cS --arg k "${file##*/}" --arg v "$pin" '.[$k] = $v' "$data/hashes" >"$work/next"
     mv "$work/next" "$data/hashes"
 done
 build=$here/regenerated_branches/fixtures/snapshot-build.json
 jq -cS '{profile: "snapshot", model_sha256: "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",
     runtime_sources: .snapshot, uninterrupted: false}' "$here/regenerated_branches/runtime.json" >"$data/report"
 provenance() { call "$work/tmp/build" provenance "$root" "$data/report" "$data/hashes"; }
-proof_archive pretty "$build" >"$root/build.json"
+pretty "$build" "$root/build.json"
 provenance
 fact "$(jq -n --slurpfile a "$work/tmp/build" --slurpfile b "$build" '$a == $b')"
-{ proof_archive pretty "$build"; printf ' '; } >"$root/build.json"
+printf ' ' >>"$root/build.json"
 refusal provenance
 for key in $(get -r '.build[]'); do
     jq --arg k "$key" '.inputs[$k] = "0" * 64' "$build" >"$data/changed"
-    proof_archive pretty "$data/changed" >"$root/build.json"
+    pretty "$data/changed" "$root/build.json"
     refusal provenance
 done
 jq '.object_sha256 = "invalid"' "$build" >"$data/changed"
-proof_archive pretty "$data/changed" >"$root/build.json"
+pretty "$data/changed" "$root/build.json"
 refusal provenance
 
 # Check the branch, control and register files of one short run.
@@ -418,8 +424,11 @@ records "$root/control.bin" controls 5
 refusal observed regenerated
 
 # Split a packet stream. The first packet has one tag and three values.
-pins() { jq -nc --arg h "$(digest "$1")" --argjson n "$(size "$1")" --argjson s "$2" --argjson t "$3" \
-    '{bytes: $n, sha256: $h, segments: $s, steps: $t}' >"$data/pins"; }
+pins() {
+    pin=$(digest "$1")
+    jq -nc --arg h "$pin" --argjson n "$(size "$1")" --argjson s "$2" --argjson t "$3" \
+        '{bytes: $n, sha256: $h, segments: $s, steps: $t}' >"$data/pins"
+}
 { printf '\004\000\000\000\000\000\000\000'; head -c 4 "$data/code"; printf '\001\001\001\002'
     head -c 28 /dev/zero; } >"$data/head"
 head -c 16 /dev/zero >"$data/tail"

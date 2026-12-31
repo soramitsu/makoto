@@ -60,10 +60,21 @@ branch_reader() {
     if [ "$code" != 0 ] || [ ! -s "$reply" ]; then proof_die "$package ended with status $code"; fi
 }
 
-# branch_file OUTPUT FILE LIMIT REASON reads one regular file.
+# branch_answer OUTPUT COMMAND... keeps the answer of a reader that prints
+# its own refusal. Status 0 without an answer comes from a failed reader.
+branch_answer() {
+    answer_file=$1
+    shift
+    "$@" >"$answer_file" || exit 1
+    [ -s "$answer_file" ] || proof_die "no answer from ${1##*/}"
+}
+
+# branch_file OUTPUT FILE LIMIT REASON reads one regular file. No bytes are
+# the right answer only for an empty file.
 branch_file() {
     proof_reader path_controls
     "$reader" file "$2" "$3" >"$1" 2>/dev/null || proof_die "$4"
+    [ -s "$1" ] || [ ! -s "$2" ] || proof_die "$4"
 }
 
 # branch_pinned FILE SHA256 REASON
@@ -369,8 +380,11 @@ branch_snapshot() {
     mkdir "$work/tmp/snapshot"
     proof_reader sail_snapshot
     "$reader" snapshot "$1" "$work/tmp/snapshot" >/dev/null 2>&1 || proof_die 'wrong Arm emulator snapshot'
+    # The reader prints nothing. Its answer is the file.
+    [ -s "$work/tmp/snapshot/armv9.c.gz" ] || proof_die 'wrong Arm emulator snapshot'
     gzip -dc "$work/tmp/snapshot/armv9.c.gz" >"$work/tmp/snapshot/model" || exit 1
     "$reader" model "$work/tmp/snapshot/model" "$2" >/dev/null 2>&1 || proof_die 'wrong Arm model'
+    if [ ! -s "$2/armv9.c" ] || [ ! -s "$2/arm_snapshot.h" ]; then proof_die 'wrong Arm model'; fi
     rm -rf "$work/tmp/snapshot"
 }
 

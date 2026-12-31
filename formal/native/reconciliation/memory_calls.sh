@@ -26,6 +26,7 @@ else
     archive=$reader
 fi
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from memory_archive'
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 # Read the switches here. A failed command in a condition looks like "no".
 controls=$(get controls)
@@ -134,8 +135,8 @@ out=$(get out)
 mkdir -- "$out"
 if [ -n "$sail" ]; then
     sh "$here/memory_sources.sh" --memory-projection "$work"
-    "$archive" source "$here" "$work/modules" >"$work/generated"
-    "$archive" metadata "$work/observations" "$work/terms" >"$work/inputs"
+    branch_answer "$work/generated" "$archive" source "$here" "$work/modules"
+    branch_answer "$work/inputs" "$archive" metadata "$work/observations" "$work/terms"
     cp "$work/inputs" "$out/inputs.json"
 fi
 branch_dependencies "$bundle" "$work/base" "$work/full"
@@ -145,10 +146,10 @@ if [ -n "$sources_only" ]; then
     finished=yes
     exit 0
 fi
-"$archive" reports "$work/reports" >/dev/null
+branch_answer "$work/reply" "$archive" reports "$work/reports"
 version=$(cat "$work/version")
 count=$(cat "$work/count")
-"$archive" summary "$work/options" "$version" "$count" >"$work/summary"
+branch_answer "$work/summary" "$archive" summary "$work/options" "$version" "$count"
 cp "$work/reports" "$out/memory-reports.json"
 head -n 1 "$work/summary" >"$out/summary.json"
 tail -n +2 "$work/summary"

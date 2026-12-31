@@ -206,6 +206,7 @@ handler_observe() {
          offsets: {MemoryCallsOffsets: $offsets}, parts: {MemoryCallsPartRows: $parts[0][0]}}' >"$folder/files"
     proof_call "$folder/exports" sail_handlers exports "$work/proofs" "$folder/files"
     cases=$(cat "$folder/alignment") || exit 1
+    case $cases in *[!0-9]*) proof_die 'invalid alignment cases' ;; esac
     transfers=$(jq '.[2]' "$folder/parts") || exit 1
     echo "Checked $cases alignment cases and $transfers memory transfers."
     jq -acSn --slurpfile dispatch "$folder/slots" --slurpfile scratch "$folder/scratch" \

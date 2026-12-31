@@ -1,8 +1,9 @@
 #!/bin/sh
 # Source model_probe.sh and make each program that it starts fail in turn.
 # A failed step must end the caller, also inside `if`, `!`, `&&`, `||` and
-# `$( )`, where the shell ignores `set -e`. The readers, the compiler and
-# the model are stand-ins. sail_snapshot/test.sh checks the real reader.
+# `$( )`, where the shell ignores `set -e`. A reader or compiler that ends
+# with status 0 and does nothing must end it too. The readers, the compiler
+# and the model are stand-ins. sail_snapshot/test.sh checks the real reader.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 [ "$#" = 0 ] || { echo 'usage: model_probe_test.sh' >&2; exit 2; }
@@ -29,13 +30,14 @@ done | jq -s '{snapshot: add}' >here/regenerated_branches/runtime.json
 echo 'int model;' >model
 echo request >requests
 
-# Every program counts its calls in the file `calls` and fails at call $FAIL.
+# Every program counts its calls in the file `calls` and ends at call $FAIL
+# with status $WITH.
 for name in jq mv cp mkdir dirname cat; do
     printf '#!/bin/sh\n. "%s/count"\nexec "%s" "$@"\n' "$temporary" "$(command -v "$name")" >"tools/$name"
 done
 cat >count <<'EOF'
 echo "$0" >>"$CALLS"
-[ "$(wc -l <"$CALLS")" -ne "$FAIL" ] || exit 1
+[ "$(wc -l <"$CALLS")" -ne "$FAIL" ] || exit "$WITH"
 EOF
 cat >tools/clang <<EOF
 #!/bin/sh
@@ -66,7 +68,10 @@ cat >readers/sail_snapshot <<EOF
 case \$1 in
 instrument) echo '// observed'; exec /bin/cat "\$2" ;;
 adapter) echo kind >"\$3/kind.h"; echo header >"\$3/arm_snapshot.h" ;;
-continuous|segmented) echo "// \$1" >"\$3/vector_sail.c" ;;
+continuous|segmented)
+    for name in vector_sail.c vector_trace.h regenerated_run.h step_stream.h vector_continuous.h; do
+        echo "// \$1" >"\$3/\$name"
+    done ;;
 *) exit 1 ;;
 esac
 EOF
@@ -110,13 +115,14 @@ esac
 echo after
 EOF
 
-# run SHELL CONTEXT STEP CALL starts one step in which one program fails.
+# run SHELL CONTEXT STEP CALL STATUS starts one step in which one program
+# ends early.
 run() {
     rm -rf work
     cp -R "before.$3" work
     : >calls
     status=0
-    CALLS=$PWD/calls FAIL=$4 "$1" caller "$2" "$3" >said 2>why || status=$?
+    CALLS=$PWD/calls FAIL=$4 WITH=$5 "$1" caller "$2" "$3" >said 2>why || status=$?
 }
 shells=sh
 if command -v bash >/dev/null; then shells='sh bash'; fi
@@ -125,33 +131,45 @@ cp model start/model/armv9.c
 cp model start/given.c
 cp model start/given/armv9.c
 echo object >start/given/armv9.o
-trials=0
+trials=0 silent=0
+# stopped CALL refuses a caller that went on after an ended program.
+stopped() {
+    if [ "$status" != 1 ] || grep -Eq '^(reached the end|after)$' said; then
+        echo "went on after a failed program: $shell $context $step $(sed -n "$1p" calls)" >&2
+        exit 1
+    fi
+}
 for step in observer object local steps digests entry text; do
     mv start "before.$step"
     for shell in $shells; do
         for context in plain if not and or value; do
-            run "$shell" "$context" "$step" 0
+            run "$shell" "$context" "$step" 0 1
             [ "$status" = 0 ] && grep -q '^reached the end$' said && grep -q '^after$' said ||
                 { echo "refused a correct step: $shell $context $step" >&2; cat why >&2; exit 1; }
             total=$(($(wc -l <calls)))
+            cp calls names
             [ "$total" -gt 0 ] || { echo "no program ran in $step" >&2; exit 1; }
             call=1
             while [ "$call" -le "$total" ]; do
-                run "$shell" "$context" "$step" "$call"
-                if [ "$status" != 1 ] || grep -Eq '^(reached the end|after)$' said; then
-                    echo "went on after a failed program: $shell $context $step $(sed -n "${call}p" calls)" >&2
-                    exit 1
-                fi
-                trials=$((trials+1)) call=$((call+1))
+                run "$shell" "$context" "$step" "$call" 1
+                stopped "$call"
+                trials=$((trials+1))
+                case $(sed -n "${call}p" names) in */readers/*|*/clang)
+                    run "$shell" "$context" "$step" "$call" 0
+                    stopped "$call"
+                    silent=$((silent+1)) ;;
+                esac
+                call=$((call+1))
             done
         done
     done
     # The next step continues from the files of an accepted one.
-    run sh plain "$step" 0
+    run sh plain "$step" 0 1
     mv work start
 done
 
 # Sourcing the file runs no step and prints nothing.
 [ "$(sh -eu -c '. ./here/proof_host.sh; . ./here/model_probe.sh')" = '' ]
-echo "stopped at each of $trials failed programs"
+[ "$silent" -gt 0 ]
+echo "stopped at each of $trials failed and $silent silent programs"
 finished=yes

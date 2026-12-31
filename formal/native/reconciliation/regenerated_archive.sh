@@ -26,13 +26,15 @@ fi
 proof_reader sail_archive
 archive_reader=$reader
 if ! "$archive_reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from sail_archive'
 packet=$(jq -er '.packet' "$work/options")
 # Read the switches here. A failed command in a condition looks like "no".
 recordings=$(jq 'has("recordings")' "$work/options")
 reextract=$(jq '.reextract == true' "$work/options")
 packet=$(CDPATH='' cd -- "$packet" && pwd -P)
-"$archive_reader" files "$packet" "$root"
-"$archive_reader" inputs "$packet" >"$work/base.zip"
+branch_answer "$work/reply" "$archive_reader" files "$packet" "$root"
+cat "$work/reply"
+branch_answer "$work/base.zip" "$archive_reader" inputs "$packet"
 unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
 mkdir "$work/unpacked"
 unzip -q "$work/base.zip" -d "$work/unpacked"
@@ -49,17 +51,20 @@ e=$packet/s1
     bash "$s1/nested_loan/borrow_certificate.sh" --bundle "$e/ownership"
     bash "$s1/nested_loan/borrow_certificate_link.sh" --bundle "$e/ownership"
 )
-"$archive_reader" generation "$packet/toolchain" >"$work/generation"
-"$archive_reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json" >/dev/null
+branch_answer "$work/generation" "$archive_reader" generation "$packet/toolchain"
+branch_answer "$work/reply" "$archive_reader" helpers "$packet/arm64/replay/observations.json" "$packet/arm64/helper-new.json"
 projection_archive "$packet" "$bundle" "$work/generation"
-"$archive_reader" recordings "$packet" "$here"
+branch_answer "$work/reply" "$archive_reader" recordings "$packet" "$here"
+cat "$work/reply"
 if [ "$recordings" = true ]; then
     zip=$(jq -er '.recordings' "$work/options")
     cp -- "$zip" "$work/recordings.zip"
-    member=$("$archive_reader" companion "$packet" "$work/recordings.zip")
+    branch_answer "$work/member" "$archive_reader" companion "$packet" "$work/recordings.zip"
+    member=$(cat "$work/member")
     LC_ALL=C unzip -Z -t "$work/recordings.zip" >"$work/listing"
     unzip -p "$work/recordings.zip" "$member" >"$work/manifest"
-    "$archive_reader" listing "$packet" "$work/listing" "$work/manifest"
+    branch_answer "$work/reply" "$archive_reader" listing "$packet" "$work/listing" "$work/manifest"
+    cat "$work/reply"
 fi
 if [ "$reextract" = true ]; then
     projection_reextract "$packet" "$bundle"

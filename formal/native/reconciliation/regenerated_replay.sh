@@ -22,6 +22,7 @@ if [ -n "${OPERAND_CHECKS:-}" ]; then
 fi
 proof_reader operand_checks
 if ! "$reader" replay-options "$@" >"$work/options"; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from operand_checks'
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 out=$(get out)
 if [ -e "$out" ] || [ -L "$out" ]; then echo 'choose a new output directory' >&2; exit 2; fi

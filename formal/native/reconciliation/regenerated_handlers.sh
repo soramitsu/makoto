@@ -19,6 +19,7 @@ finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 proof_reader sail_handlers
 if ! "$reader" options "$@" >"$work/options" 2>/dev/null; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from sail_handlers'
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
 out=$(get out)
 if [ -e "$out" ] || [ -L "$out" ]; then echo 'choose a fresh report path' >&2; exit 2; fi
@@ -30,9 +31,9 @@ bundle=$(get bundle)
 new=$(get new)
 model=$(get model)
 projection_handlers "$bundle" "$new" "$model" "$pin" "$dialect" "$work/report"
+identity=$(probe_digest "$work/report")
 set -C
 cat "$work/report" >"$out"
 set +C
-identity=$(proof_archive digest "$work/report")
 echo "$identity"
 finished=yes

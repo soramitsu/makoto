@@ -215,6 +215,7 @@ projection_script() {
         [ -x "$work/readers/$script_reader" ] || ln -s "$reader" "$work/readers/$script_reader"
     done
     PROOF_READERS=$work/readers sh "$here/register_projection.sh" "$@" >"$script_output" || exit 1
+    [ -s "$script_output" ] || proof_die 'no answer from register_projection.sh'
 }
 
 # projection_registers MODEL ROOT LIBRARY OUTPUT
@@ -294,7 +295,7 @@ projection_extract() {
     jq -acn --slurpfile a "$work/old/words" --slurpfile b "$work/old/tokens" '[$a[0], $b[0][0], $b[0][1]]' >"$work/r/old"
     jq -acn --slurpfile a "$work/new/words" --slurpfile b "$work/new/tokens" '[$a[0], $b[0][0], $b[0][1]]' >"$work/r/fresh"
     jq -acn --rawfile a "$work/old/profile" --rawfile b "$work/new/profile" '[$a, $b]' >"$work/r/profiles"
-    pin=$(proof_archive digest "$archive") || exit 1
+    pin=$(probe_digest "$archive") || exit 1
     jq -acSn --slurpfile a "$work/old/info" --slurpfile b "$work/new/info" --slurpfile c "$work/coverage" \
         --slurpfile owner "$work/new/selected" --arg first "$pin" \
         --arg second "$projection_model" --arg requests "$projection_requests" '

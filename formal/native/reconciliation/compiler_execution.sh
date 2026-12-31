@@ -108,6 +108,7 @@ recipe() {
     command=$(jq -er '.arm.commands[1]' "$work/prior") || proof_die 'missing compiler recipe'
     "$reader" recipe "$1" "$command" >"$work/tmp/recipe" ||
         proof_die 'invalid Sail input or destination'
+    probe_written 'no answer from arm_sources' "$work/tmp/recipe"
     jq -acRs '[splits("\\s+") | select(. != "")]' "$work/tmp/recipe" >"$2"
 }
 
@@ -116,6 +117,7 @@ record() {
     branch_canonical "$1" "$work/ordered"
     proof_reader sail_generation
     "$reader" report "$work/ordered" "$2" >/dev/null 2>&1 || proof_die 'invalid Sail input or destination'
+    probe_written 'no report from sail_generation' "$2"
 }
 
 # build_observer CODE FOLDER compiles a model with the step observer. An
@@ -134,9 +136,9 @@ build_observer() {
     probe_object "$folder" "$folder/armv9.c" "$gmp"
     probe_steps "$folder" "$gmp" continuous || exit 1
     patch=''
-    if [ "$#" = 3 ]; then patch=$(proof_archive digest "$3") || exit 1; fi
-    object=$(proof_archive digest "$folder/armv9.o") || exit 1
-    program=$(proof_archive digest "$folder/sail-steps") || exit 1
+    if [ "$#" = 3 ]; then patch=$(probe_digest "$3") || exit 1; fi
+    object=$(probe_digest "$folder/armv9.o") || exit 1
+    program=$(probe_digest "$folder/sail-steps") || exit 1
     jq -acS --arg object "$object" --arg program "$program" --arg patch "$patch" \
         '{inputs: ., object_sha256: $object, executable_sha256: $program}
          + if $patch == "" then {} else {patch: $patch} end' "$work/checked" >"$work/proof"
@@ -208,6 +210,7 @@ compile() {
     build_observer "$code" "$out/native"
     sh "$here/thumb_reset.sh" --model "$folder/armv9.c" --object "$folder/armv9.o" --runtime "$folder/lib" \
         --gmp "$gmp" --clang /usr/bin/clang --output "$out/thumb" >"$work/reset" || exit 1
+    probe_written 'no answer from thumb_reset.sh' "$work/reset"
     printf 'Reset observations '
     cat "$work/reset"
 }
@@ -263,9 +266,9 @@ probe_dispatch() {
     dispatch_split "$work/streams" "$work/requests" "$work/responses" "$work/expected"
     (cd "$folder" && ./probe <"$work/requests" >"$work/observed") || proof_die 'the dispatch probe failed'
     proof_call "$work/tmp/reply" dispatch_trials check "$work/responses" "$work/observed"
-    harness=$(proof_archive digest "$folder/dispatch.c") || exit 1
-    requests=$(proof_archive digest "$work/requests") || exit 1
-    responses=$(proof_archive digest "$work/observed") || exit 1
+    harness=$(probe_digest "$folder/dispatch.c") || exit 1
+    requests=$(probe_digest "$work/requests") || exit 1
+    responses=$(probe_digest "$work/observed") || exit 1
     jq -acS --arg harness "$harness" --arg requests "$requests" --arg responses "$responses" \
         '. + {harness: $harness, requests: $requests, responses: $responses}' "$work/expected" >"$work/probe"
 }

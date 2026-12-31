@@ -11,6 +11,23 @@
 # when the caller runs the function in a condition. Call it in a subshell
 # to go on after a refusal.
 
+# probe_digest FILE prints the SHA-256 digest of FILE. An empty answer
+# would otherwise look like a different file or enter a report.
+probe_digest() {
+    probe_sum=$(proof_archive digest "$1") || exit 1
+    case $probe_sum in *[!0-9a-f]*) probe_sum='' ;; esac
+    [ "${#probe_sum}" = 64 ] || proof_die "proof_archive gave no digest of ${1##*/}"
+    echo "$probe_sum"
+}
+
+# probe_written REASON FILE... requires the files that a reader has to
+# write. Such a reader prints nothing, so status 0 alone shows no result.
+probe_written() {
+    missing=$1
+    shift
+    for path do [ -s "$path" ] || proof_die "$missing"; done
+}
+
 # probe_pinned OUTPUT FILE LIMIT SHA256
 # Only a refusal of the reader or another digest names the file. A reader
 # that did not run says nothing about it.
@@ -21,7 +38,8 @@ probe_pinned() {
         [ "$why" = 'invalid file' ] || proof_die "path_controls did not run: $why"
         proof_die "invalid input $name"
     fi
-    found=$(proof_archive digest "$1") || exit 1
+    [ -s "$1" ] || [ ! -s "$2" ] || proof_die "path_controls gave no bytes of $name"
+    found=$(probe_digest "$1") || exit 1
     [ "$found" = "$4" ] || proof_die "different input $name"
 }
 
@@ -58,7 +76,8 @@ probe_model() {
     fi
     probe_pinned "$work/tmp/archive" "$1" 20971520 44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e
     gzip -dc "$work/tmp/archive" >"$2" || exit 1
-    [ "$(proof_archive digest "$2")" = d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa ] ||
+    found=$(probe_digest "$2") || exit 1
+    [ "$found" = d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa ] ||
         proof_die 'different snapshot C'
 }
 
@@ -72,10 +91,12 @@ probe_object() {
         cmp -s "$beside/armv9.c" "$2" || proof_die 'different input armv9.c'
         proof_reader path_controls
         "$reader" file "$beside/${4##*/}" 536870912 >"$1/armv9.o" 2>/dev/null || proof_die 'bad local object'
+        [ -s "$1/armv9.o" ] || [ ! -s "$4" ] || proof_die 'bad local object'
         return
     fi
     [ "$2" = "$1/armv9.c" ] || cp "$2" "$1/armv9.c" || exit 1
     (cd "$1" && clang -I "$3/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c) || exit 1
+    probe_written 'the compiler wrote no armv9.o' "$1/armv9.o"
 }
 
 # probe_link FOLDER GMP OUTPUT SOURCE [FLAG...] links an observer with the
@@ -93,13 +114,14 @@ probe_link() {
         clang -I "$gmp/include" -DHAVE_SETCONFIG -O2 $flags -o "$output" "$source" armv9.o "$@" \
             -L "$gmp/lib" -lgmp -lz
     ) || exit 1
+    probe_written "the compiler wrote no $output" "$folder/$output"
 }
 
 # probe_digests FOLDER OUTPUT lists the digest of every file in FOLDER.
 probe_digests() {
     for path in "$1"/*; do
         if [ ! -d "$path" ]; then
-            pin=$(proof_archive digest "$path") || exit 1
+            pin=$(probe_digest "$path") || exit 1
             echo "$pin ${path##*/}"
         fi
     done >"$work/tmp/digests" || exit 1
@@ -110,6 +132,7 @@ probe_digests() {
 probe_instrument() {
     proof_reader sail_snapshot
     "$reader" instrument "$1/rts.c" >"$work/tmp/rts" || proof_die 'changed observation site'
+    probe_written 'changed observation site' "$work/tmp/rts"
     mv "$work/tmp/rts" "$1/rts.c" || exit 1
 }
 
@@ -119,7 +142,18 @@ probe_instrument() {
 probe_adapter() {
     proof_reader sail_snapshot
     "$reader" adapter "$1/armv9.c" "$1" || proof_die 'missing branch type'
-    "$reader" "$2" "$here" "$1" || proof_die 'changed observation site'
+    probe_written 'missing branch type' "$1/kind.h" "$1/arm_snapshot.h"
+    probe_sites "$2" "$1"
+}
+
+# probe_sites continuous|segmented FOLDER writes the observer sources.
+probe_sites() {
+    proof_reader sail_snapshot
+    "$reader" "$1" "$here" "$2" || proof_die 'changed observation site'
+    for name in vector_sail.c vector_trace.h regenerated_run.h step_stream.h; do
+        probe_written 'changed observation site' "$2/$name"
+    done
+    [ "$1" != continuous ] || probe_written 'changed observation site' "$2/vector_continuous.h"
 }
 
 # probe_observer FOLDER RUNTIME PROFILE continuous|segmented
@@ -142,6 +176,7 @@ probe_steps() {
         if [ -f sail_config.h ]; then set -- "$@" sail_config.c cJSON.c; fi
         clang -I "$gmp/include" -DHAVE_SETCONFIG -DMAKOTO_SAIL_TRACE "$@" -L "$gmp/lib" -lgmp -lz
     ) || exit 1
+    probe_written 'the compiler wrote no sail-steps' "$1/sail-steps"
 }
 
 # probe_entry FOLDER MODEL REQUESTS PROFILE GMP REPORT [OBJECT]
@@ -164,7 +199,7 @@ probe_entry() {
     [ -z "${7:-}" ] || trusted=true
     : >"$work/tmp/digests" || exit 1
     for path in "$2" "$3" "$folder/armv9.o" "$folder/probe.c" "$folder/vector_sail.c"; do
-        pin=$(proof_archive digest "$path") || exit 1
+        pin=$(probe_digest "$path") || exit 1
         echo "$pin" >>"$work/tmp/digests" || exit 1
     done
     jq -nS --slurpfile observed "$work/tmp/observed" --rawfile digests "$work/tmp/digests" \

@@ -31,11 +31,11 @@ proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-proof_reader helper_bindings
-"$reader" locations "$archive" "$old" "$new" >"$work/locations"
-"$reader" qualify "$archive" "${model:-$archive}" >"$work/qualified"
+# proof_call refuses an empty answer.
+proof_call "$work/locations" helper_bindings locations "$archive" "$old" "$new"
+proof_call "$work/qualified" helper_bindings qualify "$archive" "${model:-$archive}"
 if [ -n "$controls" ]; then
-    "$reader" controls "$archive" >"$work/controls"
+    proof_call "$work/controls" helper_bindings controls "$archive"
 else
     echo null >"$work/controls"
 fi
