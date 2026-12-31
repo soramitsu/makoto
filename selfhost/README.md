@@ -105,7 +105,7 @@ client list. The [Makoto scanner](maintainer/standard-closure.mkt)
 counts example declarations in each locked input using the compiler
 lexer, including primitive trait calls such as `u64::cmp`. The list
 pins both the declared and emitted counts. The current 118 clients
-exercise all 29,535 linked examples, including all 307 in the
+exercise all 29,219 linked examples, including all 307 in the
 `byte_writer` client. The counts refer to the embedded source snapshot.
 Later edits to `std/` require a new source table and new package pins.
 
