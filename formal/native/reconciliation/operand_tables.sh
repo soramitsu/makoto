@@ -20,23 +20,17 @@ holds() {
     reason=$1
     shift
     proof_reader json_rows
-    [ "$("$reader" one "$@" 2>/dev/null)" = true ] || proof_die "$reason"
-}
-
-# attempt COMMAND... sets `status` without leaving the script. Call it as a
-# plain statement, since a condition would disable set -e in the command.
-attempt() {
-    set +e
-    (set -e; "$@") >/dev/null 2>"$tmp/refusal"
-    status=$?
-    set -e
+    call_status=0
+    held=$("$reader" one "$@" 2>/dev/null) || call_status=$?
+    [ "$call_status" -le 1 ] || proof_fail "json_rows ended with status $call_status"
+    [ "$held" = true ] || proof_die "$reason"
 }
 
 # same_count A B REASON requires two arrays or objects of equal size. Two
 # failed reads would also be equal strings, so each one is checked first.
 same_count() {
-    counted_first=$(proof_archive count "$1") || exit 1
-    counted_second=$(proof_archive count "$2") || exit 1
+    counted_first=$(proof_archive count "$1") || exit $?
+    counted_second=$(proof_archive count "$2") || exit $?
     [ "$counted_first" = "$counted_second" ] || proof_die "$3"
 }
 
@@ -128,7 +122,8 @@ syntax() {
         rows "$tmp/lines" lines "$tmp/part" '"$"'
         label=$(printf '%06d' "$start")
         proof_call "$tmp/syntax/$label" decoder_syntax "$1" "$tmp/lines"
-        [ "$(grep -c '' "$tmp/syntax/$label")" = "$size" ] || proof_die 'decoder syntax batch length'
+        replied=$(grep -c '' "$tmp/syntax/$label")
+        [ "$replied" = "$size" ] || proof_die 'decoder syntax batch length'
         start=$((start + 128))
     done
     rows "$3" unlines "$tmp/syntax"/*
@@ -255,11 +250,12 @@ decoder_bindings() {
 # conditions MODE RECORDS OUTPUT [TAGS] resolves predicates. Each record is
 # one line of the request and of the reply.
 conditions() {
-    if [ "$(proof_archive count "$2")" = 0 ]; then echo '[]' >"$3"; return; fi
+    asked=$(proof_archive count "$2")
+    if [ "$asked" = 0 ]; then echo '[]' >"$3"; return; fi
     rows "$tmp/records.lines" lines "$2" '"$"'
     proof_call "$tmp/replies.lines" predicate_terms "$1" "$tmp/records.lines" ${4:+"$4"}
-    [ "$(grep -c '' "$tmp/replies.lines")" = "$(proof_archive count "$2")" ] ||
-        proof_die 'predicate batch length'
+    replied=$(grep -c '' "$tmp/replies.lines")
+    [ "$replied" = "$asked" ] || proof_die 'predicate batch length'
     rows "$3" unlines "$tmp/replies.lines"
 }
 
@@ -296,7 +292,7 @@ scalar_match() {
     change=$4
     while [ "$change" -lt "$last" ]; do
         text "$1" "${2%/*}/$change" >"$tmp/changed"
-        attempt same_text "$tmp/expected" "$tmp/changed"
+        proof_attempt same_text "$tmp/expected" "$tmp/changed"
         [ "$status" != 0 ] || proof_die 'accepted changed scalar C body'
         change=$((change + 1))
     done
@@ -309,7 +305,7 @@ write_feature() { proof_call "$tmp/feature" write_traces feature "$1"; }
 reject() {
     label=$1
     shift
-    attempt "$@"
+    proof_attempt "$@"
     [ "$status" != 0 ] || proof_die "accepted $label"
     printf '%s\n' "$label" >>"$tmp/rejected"
 }

@@ -12,5 +12,7 @@ from the original driver.
 
 `PROOF_READERS=DIR sh formal/native/reconciliation/operand_stages/replies.sh`
 gives the driver replies with missing or surplus rows and other forms that no
-reader may send. The driver must refuse each one. `DIR` holds built copies of
-`json_rows` and `proof_archive`.
+reader may send. The driver must refuse each one. It also checks that a failed
+copy, a missing or killed reader and a time limit stop the driver and do not
+count as the refusal of a changed input. `DIR` holds built copies of `json_rows`
+and `proof_archive`.

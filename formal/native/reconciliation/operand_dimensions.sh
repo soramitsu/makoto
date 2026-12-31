@@ -51,7 +51,8 @@ dimension_row() {
         ["$!each","$n",["$/0","$/1",["$!split",", ","$/2"]]],"$c/scratch","$c/line","$c/shapes",
         "$c/indices","$p/2"]' c "$1" h "$tmp/head" n "$tmp/calls" p "$tmp/parsed"
     proof_call "$2" operand_inventory :dimension "$tmp/request"
-    [ "$(proof_json "$2" /size_slot)" != null ] || return 0
+    slot=$(proof_json "$2" /size_slot)
+    [ "$slot" != null ] || return 0
     holds 'missing C call' '["$!equal","$n/#","$c/site/calls/#"]' n "$tmp/calls" c "$1"
     rows "$tmp/before" one '["$!each","$c/site/calls",[["$!text","int64_t ","$/1/1",";"],
         ["$!at",["$!split",["$!text","$n/{@}/0"," = ","$n/{@}/1","(","$n/{@}/2",");"],"$c/code"],"/0"],

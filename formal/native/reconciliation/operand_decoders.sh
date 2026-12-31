@@ -219,8 +219,9 @@ selector_batch() {
     rows "$batch/pruned" one '["$!each",["$!where",["$!each","$s",["$@","$/3/#"]],["$!more","$/1",0]],"$/0"]' \
         s "$batch/samples"
     echo '{}' >"$batch/reduced"
-    proof_archive compact "$batch/pruned" >"$batch/indices" || exit 1
-    for index in $(tr -d '[]' <"$batch/indices" | tr ',' ' '); do
+    proof_archive compact "$batch/pruned" >"$batch/indices"
+    indices=$(sed 's/[][]//g; s/,/ /g' "$batch/indices")
+    for index in $indices; do
         rows "$batch/one" one "[\"\$s/$index/1\"]" s "$batch/samples"
         syntax prepare "$batch/one" "$batch/ready"
         rows "$batch/request" one '["$c/0",["$!lines","$r/0"]]' c "$batch/one" r "$batch/ready"
@@ -359,7 +360,7 @@ selector_controls() {
         rows "$2/edit/samples" one "[\"\$!with\",[\"\$e/$edit\",\"\$s/{e/$edit/1}\"],
             [[\"\$!each\",\"\$/1\",[\"\$!if\",[\"\$!equal\",\"\$@\",\"\$^/0/2\"],\"\$^/0/3\",\"\$\"]]]]" \
             e "$2/edits" s "$2/chosen"
-        attempt selector_batch "$2/edit"
+        proof_attempt selector_batch "$2/edit"
         [ "$status" != 0 ] || proof_die "accepted change $(text "$2/edits" "/$edit/0")"
         edit=$((edit + 1))
     done
@@ -644,7 +645,10 @@ changed_paths() {
 
 changed_transfer() {
     return_observation transfers "$1" "$tmp/transfer"
-    cmp -s "$tmp/transfer" "$tmp/original" || proof_die 'changed transfer'
+    call_status=0
+    cmp -s "$tmp/transfer" "$tmp/original" || call_status=$?
+    [ "$call_status" -le 1 ] || proof_fail 'cannot compare the transfers'
+    [ "$call_status" = 0 ] || proof_die 'changed transfer'
 }
 
 path_controls() {
