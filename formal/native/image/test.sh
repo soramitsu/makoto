@@ -297,6 +297,30 @@ jq -e --arg ref "$ref" --arg candidate "$(shasum -a 256 "$b" | cut -f1 -d' ')" \
     (.mutation_controls | keys)==["call_binding","codesign_page_hash","constant","header_flags","instruction","relocated_data"] and
     [.code_signatures[].profile]==["ld ad-hoc","codesign ad-hoc"] and
     (.bindings|any(.symbol=="_memcpy")) and (.uuid|length)==36' loader.json >/dev/null
+# Check the two signed extents against the linker layout. The reference
+# CodeDirectory has a single index entry at byte 12 of its SuperBlob.
+otool -l "$a" > commands
+section=$(awk '$1=="sectname" {text=($2=="__text")} text && $1=="size" {print $2;exit}' commands)
+segment=$(awk '$1=="segname" {text=($2=="__TEXT")} text && $1=="filesize" {print $2;exit}' commands)
+version=$(awk '$1=="cmd" {build=($2=="LC_BUILD_VERSION")} build && $1=="version" {print $2;exit}' commands)
+signature=$(awk '$1=="cmd" {sig=($2=="LC_CODE_SIGNATURE")} sig && $1=="dataoff" {print $2;exit}' commands)
+[ -n "$section" ] && [ -n "$segment" ] && [ -n "$version" ] && [ -n "$signature" ] || exit 1
+section=$((section))
+[ "$section" -gt 0 ] && [ "$section" -lt "$segment" ] || exit 1
+case "$version" in
+    955.13|955.13.0) limit=$segment; wrong=$section ;;
+    *) limit=$section; wrong=$segment ;;
+esac
+jq -e --argjson ld "$limit" --argjson signed "$segment" \
+    '[.code_signatures[].exec_segment_limit] == [$ld, $signed]' loader.json >/dev/null
+# Changing this field leaves every hashed page intact. Only one of the
+# two sizes is valid for the recorded linker.
+directory=$(xxd -p -s "$((signature+16))" -l 4 "$a")
+cp "$a" damaged
+printf '%016x' "$wrong" | xxd -r -p |
+    dd of=damaged bs=1 seek="$((signature+0x$directory+72))" conv=notrunc 2>/dev/null
+reject compare damaged "$b"
+echo "Verified linker $version executable extent $limit and refused $wrong"
 reject compare "$a" "$a"
 reject compare "$b" "$a"
 reject loader "$a" "$b" reference.json "$ref"
