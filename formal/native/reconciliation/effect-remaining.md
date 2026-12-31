@@ -1,8 +1,9 @@
 # Deferred SVE vector transfers
 
 The [qualification](vector_tables/src/main.mkt) covers the 21 entries in
-`effect_vector.OUTSIDE`. Together with the [vector proof](effect-vector.md)
-this accounts for all 302 targets selected by that single-loop filter.
+the `deferred` list of the [vector plan](effect_vectors/plan.json).
+Together with the [vector proof](effect-vector.md) this accounts for all
+302 targets selected by that single-loop filter.
 The [predicate proof](effect-predicate.md) covers a disjoint family.
 
 | Operation | Targets | Static calls | Arguments |
@@ -123,7 +124,7 @@ Use the paths and stack setting from the [vector replay](effect-vector.md#replay
 and its proof directory. Choose a new output directory.
 
 ```sh
-python3.12 -OBS "$d/effect_vector.py" --run-remaining --packet "$packet" --arm "$arm" \
+sh "$d/effect_vector.sh" --run-remaining --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --vector "$proofdir" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --jobs 2 --out "$remainingdir"
 ```

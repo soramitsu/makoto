@@ -1,9 +1,11 @@
 #!/bin/sh
 # The expected files were written by integrated_build.py on fixtures/model.c.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
@@ -77,3 +79,4 @@ test "$(jq length bodies)" = 2
 printf '["zmissing"]' >names
 reject 'missing C definition zmissing' bodies names "$f/model.c.spans" "$f/model.c"
 echo 'Matched the joint translation and rejected 15 changed inputs.'
+finished=yes

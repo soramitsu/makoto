@@ -1,0 +1,750 @@
+// Compare the machine states of the float and vector trials with the
+// states that two linked Arm models print, and collect the programs.
+//
+//   driver PLAN MODEL ABI TEMPLATE
+//       Write the observer. MODEL must declare every register and layout
+//       that PLAN lists.
+//   find PROGRAMS NAME
+//       The position of the first program with this name.
+//   request PROGRAMS CURSOR COUNT
+//       The input of `float_trials predict` for the next COUNT programs.
+//   scalar PROGRAMS CURSOR COUNT REPLY [DIR]
+//   vector PROFILE PAGE plain|lanes [DIR]
+//       Take the predicted states apart. The first line is [cursor,count],
+//       with cursor 0 after the last program. One record for each program
+//       follows. With DIR the input and states of trial n go to
+//       DIR/n.in and DIR/n.want, and its lane to DIR/n.lane.
+//   difference INPUT WANT GOT
+//       Name the first state and the first four slots that differ.
+//   failure TEXT STATUS LIMIT ERRORS
+//       Describe the end of a trial process.
+//   controls PLAN INPUT WANT
+//       Change one slot of the last state at a time. Each must be found.
+//   receipt PLAN FORMS RECORDS
+//       Check the totals of the scalar trials. The first line has the
+//       length of the programs, the counts and the index. The programs
+//       and the binary16 answers follow.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+// One state has 111 words of 64 bits. An answer has a register and the
+// low byte of FPSR.
+const STATE: usize = 888;
+const ANSWER: usize = 9;
+
+// Report a failed comparison. The empty reply marks it as reported.
+fn refuse(reason: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    Some(vec_new())
+}
+
+struct Program {
+    first: usize,
+    raw: usize,
+    end: usize,
+    words: usize,
+}
+
+// A program is a one-byte name length, the name, a word count and the words.
+fn program(data: &[u8], at: usize) -> Option<Program>
+    ensures match result {
+        Some(p) => at < p.first && p.first <= p.raw && p.raw < p.end && p.end <= data.len() && p.words <= 512,
+        None => true,
+    }
+{
+    if at >= data.len() { return None; }
+    let n = data[at] as usize;
+    if n > data.len()-at-1 { return None; }
+    let first = at+1;
+    let raw = first+n;
+    if data.len()-raw < 4 { return None; }
+    let words = load32(&data,raw) as usize;
+    if words == 0 || words > 512 || 4*words > data.len()-raw-4 { return None; }
+    Some(Program { first: first, raw: raw, end: raw+4+4*words, words: words })
+}
+
+fn find(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut at = 0usize;
+    while at < data.len()
+        decreases data.len()-at
+    {
+        let p = match program(&data,at) {
+            Some(p) => p,
+            None => { return refuse(b"bad conversion program"); },
+        };
+        if equal(&data[p.first..p.raw],&name) {
+            let mut out = writer();
+            number(&mut out,at as u64);
+            put(&mut out,b"\n");
+            return finish(out);
+        }
+        if p.end <= at { return None; }
+        at = p.end;
+    }
+    None
+}
+
+fn request(data: &[u8], start: usize, count: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut at = start;
+    for i in 0usize..count {
+        if at >= data.len() { break; }
+        let p = match program(&data,at) {
+            Some(p) => p,
+            None => { return refuse(b"bad conversion program"); },
+        };
+        if equal(&data[p.first..p.raw],b"binary16") { put(&mut out,b"\x01\0\0\0"); }
+        else { put(&mut out,b"\0\0\0\0"); }
+        put(&mut out,&data[p.raw..p.end]);
+        at = p.end;
+    }
+    finish(out)
+}
+
+fn path(dir: &[u8], n: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&dir);
+    put(&mut out,b"/");
+    let digits = std::decimal::digits(n as u64)?;
+    let zeros = b"000000";
+    if digits.len() < 6 { put(&mut out,&zeros[digits.len()..6]); }
+    put(&mut out,&digits);
+    put(&mut out,&suffix);
+    finish(out)
+}
+
+fn save(dir: &[u8], n: usize, suffix: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,n,&suffix)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn headed(next: usize, count: usize, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,next as u64);
+    put(&mut out,b",");
+    number(&mut out,count as u64);
+    put(&mut out,b"]\n");
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn length(out: &mut Writer, n: usize) -> Option<()> uses alloc {
+    if n > 4294967295 { return None; }
+    let mut bytes = [0u8;4];
+    let ok = std::little_endian::store32(&mut bytes,0,n as u32);
+    if !ok { return None; }
+    put(&mut out,&bytes);
+    Some(())
+}
+
+// Each reply has the lengths of the counts, the states and the answers.
+fn scalar(data: &[u8], start: usize, count: usize, reply: &[u8], dir: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs,io
+{
+    let mut body = writer();
+    let mut at = start;
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    for i in 0usize..count
+        invariant pos <= reply.len()
+    {
+        if at >= data.len() { break; }
+        let p = match program(&data,at) {
+            Some(p) => p,
+            None => { return refuse(b"bad conversion program"); },
+        };
+        if pos > reply.len() || reply.len()-pos < 24 { return refuse(b"bad conversion observations"); }
+        let meta = load64(&reply,pos);
+        let states = load64(&reply,pos+8);
+        let answers = load64(&reply,pos+16);
+        let first = pos+24;
+        let room = (reply.len()-first) as u64;
+        if states != (STATE*(p.words+1)) as u64 || answers % 9 != 0 || meta > room ||
+           states > room-meta || answers > room-meta-states {
+            return refuse(b"bad conversion observations");
+        }
+        let begin = first+meta as usize;
+        let end = begin+states as usize;
+        let last = end+answers as usize;
+        if begin > end || end > last || last > reply.len() || first > begin { return None; }
+        if p.raw-p.first > 255 { return None; }
+        let size = [(p.raw-p.first) as u8];
+        put(&mut body,&size);
+        put(&mut body,&data[p.first..p.end]);
+        let pin = std::sha256::hex(&reply[begin..end]);
+        put(&mut body,&pin);
+        length(&mut body,begin-first)?;
+        put(&mut body,&reply[first..begin]);
+        length(&mut body,last-end)?;
+        put(&mut body,&reply[end..last]);
+        if total >= 1048576 { return None; }
+        total += 1;
+        if dir.len() > 0 {
+            save(&dir,total,b".in",&data[p.raw..p.end])?;
+            save(&dir,total,b".want",&reply[begin..end])?;
+        }
+        pos = last;
+        at = p.end;
+    }
+    if pos != reply.len() { return refuse(b"extra conversion observations"); }
+    let done = finish(body)?;
+    headed(if at < data.len() { at } else { 0 },total,&done)
+}
+
+// A page has a cursor and trials of a kind, a lane, a word count, the words
+// and one state before and after each instruction.
+fn vector(profile: &[u8], page: &[u8], lanes: bool, dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let table = index(&profile,0)?;
+    let at = get(&table,b"kinds")?;
+    let kinds = array_offsets(&profile,at)?;
+    if page.len() < 4 { return refuse(b"malformed vector trial"); }
+    let next = load32(&page,0) as usize;
+    let mut body = writer();
+    let mut pos = 4usize;
+    let mut total = 0usize;
+    while pos < page.len()
+        decreases page.len()-pos
+    {
+        if page.len()-pos < 6 { return refuse(b"malformed vector trial"); }
+        let kind = page[pos] as usize;
+        let lane = page[pos+1];
+        let words = load32(&page,pos+2) as usize;
+        let raw = pos+2;
+        let first = pos+6;
+        if words > 512 || kind >= kinds.len() || 4*words+STATE*(words+1) > page.len()-first {
+            return refuse(b"malformed vector trial");
+        }
+        let split = first+4*words;
+        let end = split+STATE*(words+1);
+        put(&mut body,&page[pos..pos+(if lanes { 2 } else { 1 })]);
+        let pin = std::sha256::hex(&page[split..end]);
+        put(&mut body,&pin);
+        put(&mut body,&page[raw..split]);
+        if total >= 1048576 { return None; }
+        total += 1;
+        if dir.len() > 0 {
+            save(&dir,total,b".in",&page[raw..split])?;
+            save(&dir,total,b".want",&page[split..end])?;
+            if lanes {
+                let name = string(&profile,kinds[kind])?;
+                let mut label = writer();
+                put(&mut label,&name);
+                put(&mut label,b" lane=");
+                if lane == 255 { put(&mut label,b"None"); } else { number(&mut label,lane as u64); }
+                put(&mut label,b" word=");
+                if words > 0 { std::byte_writer::hexadecimal(&mut label,load32(&page,split-4) as u64,8); }
+                put(&mut label,b" ");
+                let text = finish(label)?;
+                save(&dir,total,b".lane",&text)?;
+            }
+        }
+        pos = end;
+    }
+    let done = finish(body)?;
+    headed(next,total,&done)
+}
+
+// The reason why two observations differ, or nothing if they agree. INPUT
+// has the word count in front of the instructions.
+fn different(input: &[u8], want: &[u8], got: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&want,&got) { return Some(vec_new()); }
+    if want.len() != got.len() { return std::bytes::copy(b"different state trace length"); }
+    let states = want.len()/STATE;
+    for j in 0usize..states {
+        if want.len() < STATE || STATE*j > want.len()-STATE || got.len() != want.len() { return None; }
+        let from = STATE*j;
+        if equal(&want[from..from+STATE],&got[from..from+STATE]) { continue; }
+        let mut out = writer();
+        put(&mut out,b"FP step ");
+        number(&mut out,j as u64);
+        put(&mut out,b" ");
+        if j == 0 { put(&mut out,b"reset"); }
+        else {
+            if 4*j+4 > input.len() { return None; }
+            put(&mut out,b"0x");
+            std::byte_writer::hexadecimal(&mut out,load32(&input,4*j) as u64,0);
+        }
+        put(&mut out,b" state slots (index, expected, observed) [");
+        let mut n = 0usize;
+        for i in 0usize..111 {
+            let a = load64(&want,from+8*i);
+            let b = load64(&got,from+8*i);
+            if a == b || n >= 4 { continue; }
+            if n > 0 { put(&mut out,b", "); }
+            put(&mut out,b"(");
+            number(&mut out,i as u64);
+            put(&mut out,b", '0x");
+            std::byte_writer::hexadecimal(&mut out,a,0);
+            put(&mut out,b"', '0x");
+            std::byte_writer::hexadecimal(&mut out,b,0);
+            put(&mut out,b"')");
+            n += 1;
+        }
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    std::bytes::copy(b"unaccounted snapshot bytes")
+}
+
+// The first bytes of a diagnostic in the notation of the earlier host.
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    let mut single = false;
+    let mut double = false;
+    for i in 0usize..text.len() {
+        if text[i] == 39 { single = true; }
+        if text[i] == 34 { double = true; }
+    }
+    let mark = if single && !double { b"\"" } else { b"'" };
+    put(&mut out,b"b");
+    put(&mut out,&mark);
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c == 92 { put(&mut out,b"\\\\"); }
+        else if c == mark[0] { put(&mut out,b"\\'"); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c == 10 { put(&mut out,b"\\n"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else if c < 32 || c > 126 {
+            put(&mut out,b"\\x");
+            std::byte_writer::hexadecimal(&mut out,c as u64,2);
+        }
+        else {
+            let one = [c];
+            put(&mut out,&one);
+        }
+    }
+    put(&mut out,&mark);
+}
+
+fn failure(text: &[u8], status: &[u8], limit: usize, errors: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&text);
+    put(&mut out,b" ");
+    put(&mut out,&status);
+    put(&mut out,b" ");
+    let end = if errors.len() < limit { errors.len() } else { limit };
+    if end > errors.len() { return None; }
+    quoted(&mut out,&errors[0..end]);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn controls(plan: &[u8], input: &[u8], want: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&plan,0)?;
+    let at = get(&table,b"slots")?;
+    let slots = array_offsets(&plan,at)?;
+    if want.len() < STATE || slots.len() == 0 { return None; }
+    let last = want.len()-STATE;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let slot = unsigned(&plan,slots[i])?;
+        if slot >= 111 { return None; }
+        let mut bad = std::bytes::copy(&want)?;
+        let edit = last+8*slot as usize;
+        if edit >= bad.len() { return None; }
+        bad[edit] = bad[edit]^4;
+        let reason = different(&input,&want,&bad)?;
+        let mut label = writer();
+        put(&mut label,b"(");
+        number(&mut label,slot);
+        put(&mut label,b", ");
+        let part = finish(label)?;
+        if reason.len() == 0 {
+            eprint_bytes(b"accepted corrupted slot ");
+            let digits = std::decimal::digits(slot)?;
+            return refuse(&digits);
+        }
+        if std::bytes::find(&reason,&part,0) >= reason.len() { return refuse(b"wrong snapshot rejection"); }
+    }
+    std::json_value::encoded(&plan,at)
+}
+
+// Named totals. A name that occurs keeps its place when its count is zero.
+struct Tally {
+    values: Vec<u64>,
+    names: Pool,
+}
+
+fn counter() -> Tally uses alloc {
+    Tally { values: vec_new(), names: pool() }
+}
+
+fn count(c: &mut Tally, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let id = intern(&mut c.names,&name)?;
+    if id >= c.values.len() {
+        let room = vec_try_reserve(&mut c.values,1);
+        if !room { return None; }
+        vec_push(&mut c.values,0);
+    }
+    if id >= c.values.len() || n > u64::MAX-c.values[id] { return None; }
+    c.values[id] = c.values[id]+n;
+    Some(())
+}
+
+fn total(c: &Tally, name: &[u8]) -> u64 {
+    match locate(&c.names,&name) {
+        Some(id) => if id < c.values.len() { c.values[id] } else { 0 },
+        None => 0,
+    }
+}
+
+fn both(a: &Tally, b: &Tally, name: &[u8]) -> Option<u64> {
+    let x = total(&a,&name);
+    let y = total(&b,&name);
+    if x > u64::MAX-y { return None; }
+    Some(x+y)
+}
+
+fn object(out: &mut Writer, c: &Tally) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..c.values.len() {
+        if i >= c.values.len() { return None; }
+        let name = entry(&c.names,i)?;
+        let quoted = std::json_string::encode_ascii(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+        put(&mut out,b":");
+        number(&mut out,c.values[i]);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn members(c: &mut Tally, doc: &[u8]) -> Option<()> uses alloc {
+    let rows = std::json_value::member_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let n = unsigned(&doc,rows[i].value)?;
+        count(&mut c,&name,n)?;
+    }
+    Some(())
+}
+
+fn legal(plan: &[u8], at: usize, forms: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&forms,0)?;
+    let mut ops = counter();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let form = index(&forms,rows[i])?;
+        let given = get(&form,b"valid")?;
+        let valid = std::json_value::boolean(&forms,given)?;
+        if valid {
+            let name = get(&form,b"op")?;
+            let op = string(&forms,name)?;
+            count(&mut ops,&op,1)?;
+        }
+    }
+    let mut out = writer();
+    object(&mut out,&ops)?;
+    let text = finish(out)?;
+    let found = sorted_ascii(&text)?;
+    let raw = std::json_value::encoded(&plan,at)?;
+    let expected = sorted_ascii(&raw)?;
+    if !equal(&found,&expected) { return refuse(b"legal forms"); }
+    Some(found)
+}
+
+fn receipt(plan: &[u8], forms: &[u8], records: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&plan,0)?;
+    let mut boundary = counter();
+    let mut half = counter();
+    let mut inputs = writer();
+    let mut answers = writer();
+    let mut rows = writer();
+    let mut sent = 0u64;
+    let mut got = 0u64;
+    let mut at = 0usize;
+    put(&mut rows,b"[");
+    while at < records.len()
+        decreases records.len()-at
+    {
+        let p = program(&records,at)?;
+        if records.len()-p.end < 68 { return None; }
+        let digest = p.end;
+        let meta = load32(&records,digest+64) as usize;
+        let first = digest+68;
+        if meta > records.len()-first || records.len()-first-meta < 4 { return None; }
+        let split = first+meta;
+        let long = load32(&records,split) as usize;
+        let last = split+4;
+        if long > records.len()-last { return None; }
+        let end = last+long;
+        let sweep = equal(&records[p.first..p.raw],b"binary16");
+        let doc = checked(&records[first..split])?;
+        if sweep {
+            count(&mut half,b"programs",1)?;
+            count(&mut half,b"snapshots",p.words as u64+1)?;
+            members(&mut half,&doc)?;
+        } else {
+            count(&mut boundary,b"programs",1)?;
+            count(&mut boundary,b"snapshots",p.words as u64+1)?;
+            members(&mut boundary,&doc)?;
+        }
+        let name = std::json_string::encode_ascii(&records[p.first..p.raw])?;
+        if at > 0 { put(&mut rows,b","); }
+        put(&mut rows,b"[");
+        put(&mut rows,&name);
+        put(&mut rows,b",");
+        number(&mut rows,sent);
+        put(&mut rows,b",");
+        number(&mut rows,(p.end-p.raw) as u64);
+        put(&mut rows,b",");
+        number(&mut rows,got);
+        put(&mut rows,b",");
+        number(&mut rows,long as u64);
+        put(&mut rows,b",\"");
+        put(&mut rows,&records[digest..digest+64]);
+        put(&mut rows,b"\"]");
+        put(&mut inputs,&records[p.raw..p.end]);
+        put(&mut answers,&records[last..end]);
+        let width = (p.end-p.raw) as u64;
+        if width > 4096 || sent > 1099511627776 || got > 1099511627776 { return None; }
+        sent += width;
+        got += long as u64;
+        if end <= at { return None; }
+        at = end;
+    }
+    put(&mut rows,b"]");
+    let sweep_at = get(&table,b"sweep")?;
+    let sweep = unsigned(&plan,sweep_at)?;
+    if sweep > 1099511627776 { return None; }
+    if got != 9*sweep { return refuse(b"wrong binary16 sweep"); }
+    if total(&half,b"to_int") != sweep { return refuse(b"missing half conversions"); }
+    let legal_at = get(&table,b"legal")?;
+    let accepted = legal(&plan,legal_at,&forms)?;
+    if accepted.len() == 0 { return Some(accepted); }
+    let traps_at = get(&table,b"traps")?;
+    let traps = std::json_value::member_offsets(&plan,traps_at)?;
+    for i in 0usize..traps.len() {
+        if i >= traps.len() { return None; }
+        let name = string(&plan,traps[i].key)?;
+        let n = unsigned(&plan,traps[i].value)?;
+        let sum = both(&boundary,&half,&name)?;
+        if sum != n { return refuse(b"trap count"); }
+    }
+    let runs = both(&boundary,&half,b"programs")?;
+    let steps = both(&boundary,&half,b"steps")?;
+    let snapshots = both(&boundary,&half,b"snapshots")?;
+    let index_rows = finish(rows)?;
+    let programs = finish(inputs)?;
+    let observed = finish(answers)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,programs.len() as u64);
+    put(&mut out,b",{\"binary16\":");
+    object(&mut out,&half)?;
+    put(&mut out,b",\"boundary\":");
+    object(&mut out,&boundary)?;
+    put(&mut out,b"},");
+    put(&mut out,&accepted);
+    put(&mut out,b",");
+    put(&mut out,&index_rows);
+    put(&mut out,b",\"Float ");
+    number(&mut out,runs);
+    put(&mut out,b" programs ");
+    number(&mut out,steps);
+    put(&mut out,b" steps ");
+    number(&mut out,snapshots);
+    put(&mut out,b" snapshots per build\"]\n");
+    put(&mut out,&programs);
+    put(&mut out,&observed);
+    finish(out)
+}
+
+fn texts(plan: &[u8], at: usize, out: &mut Pool) -> Option<()> uses alloc {
+    let rows = array_offsets(&plan,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = string(&plan,rows[i])?;
+        if text.len() == 0 { return None; }
+        intern(&mut out,&text)?;
+    }
+    Some(())
+}
+
+// Mark every wanted text that fills whole lines of the model.
+fn declared(model: &[u8], wanted: &Pool, found: &mut [u8]) -> Option<()> uses alloc {
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    let mut heads = [false;256];
+    for i in 0usize..size(&wanted) {
+        let text = entry(&wanted,i)?;
+        let line = std::bytes::concat(&text,b"\n")?;
+        if line.len() == 0 { return None; }
+        heads[line[0] as usize] = true;
+        let room = vec_try_reserve(&mut lines,1);
+        if !room { return None; }
+        vec_push(&mut lines,line);
+    }
+    let mut i = 0usize;
+    while i < model.len()
+        decreases model.len()-i
+    {
+        if model[i] == 10 && i+1 < model.len() && heads[model[i+1] as usize] {
+            for k in 0usize..lines.len() {
+                if k < found.len() && k < lines.len() && i+1 <= model.len() {
+                    if starts_with(&model[i+1..model.len()],&lines[k]) { found[k] = 1; }
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+fn driver(plan: &[u8], model: &[u8], abi: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let table = index(&plan,0)?;
+    let mut wanted = pool();
+    let registers_at = get(&table,b"registers")?;
+    texts(&plan,registers_at,&mut wanted)?;
+    let registers = size(&wanted);
+    let layouts_at = get(&table,b"layouts")?;
+    texts(&plan,layouts_at,&mut wanted)?;
+    let mut found: Vec<u8> = vec_new();
+    for i in 0usize..size(&wanted) {
+        let room = vec_try_reserve(&mut found,1);
+        if !room { return None; }
+        vec_push(&mut found,0);
+    }
+    declared(&model,&wanted,&mut found)?;
+    let mut layouts = writer();
+    let mut external = writer();
+    for i in 0usize..size(&wanted) {
+        if i >= found.len() { return None; }
+        let text = entry(&wanted,i)?;
+        if found[i] == 0 {
+            eprint_bytes(b"conversion observation ABI ");
+            return refuse(&text);
+        }
+        if i < registers {
+            put(&mut external,b"extern ");
+            put(&mut external,&text);
+            put(&mut external,b"\n");
+        } else {
+            put(&mut layouts,&text);
+            put(&mut layouts,b"\n");
+        }
+    }
+    let order_at = get(&table,b"order")?;
+    let order = string(&plan,order_at)?;
+    if std::bytes::find(&model,&order,0) >= model.len() { return refuse(b"vector slot order"); }
+    let a = finish(layouts)?;
+    let b = finish(external)?;
+    let one = std::source_text::replace_unique(&template,b"@ABI@\n",&abi)?;
+    let two = std::source_text::replace_unique(&one,b"@LAYOUTS@\n",&a)?;
+    std::source_text::replace_unique(&two,b"@REGISTERS@\n",&b)
+}
+
+// An absent last argument leaves the folder empty.
+fn folder(k: usize) -> Option<Vec<u8>> uses alloc,env {
+    let mut buffer = [0u8;4096];
+    let given = os_arg(k,&mut buffer);
+    if given == -2 { return Some(vec_new()); }
+    path_argument(k)
+}
+
+fn document(k: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(k,limit)?;
+    checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"driver") {
+        let plan = document(2,65536)?;
+        let model = read_argument(3,536870912)?;
+        let abi = read_argument(4,1048576)?;
+        let template = read_argument(5,65536)?;
+        return driver(&plan,&model,&abi,&template);
+    }
+    if equal(&mode,b"find") {
+        let data = read_argument(2,268435456)?;
+        let name = path_argument(3)?;
+        return find(&data,&name);
+    }
+    if equal(&mode,b"request") {
+        let data = read_argument(2,268435456)?;
+        let at = std::decimal::argument(3,268435456)?;
+        let n = std::decimal::argument(4,4096)?;
+        return request(&data,at as usize,n as usize);
+    }
+    if equal(&mode,b"scalar") {
+        let data = read_argument(2,268435456)?;
+        let at = std::decimal::argument(3,268435456)?;
+        let n = std::decimal::argument(4,4096)?;
+        let reply = read_argument(5,536870912)?;
+        let dir = folder(6)?;
+        return scalar(&data,at as usize,n as usize,&reply,&dir);
+    }
+    if equal(&mode,b"vector") {
+        let profile = document(2,1048576)?;
+        let page = read_argument(3,536870912)?;
+        let form = path_argument(4)?;
+        let lanes = equal(&form,b"lanes");
+        if !lanes && !equal(&form,b"plain") { return None; }
+        let dir = folder(5)?;
+        return vector(&profile,&page,lanes,&dir);
+    }
+    if equal(&mode,b"difference") {
+        let input = read_argument(2,1048576)?;
+        let want = read_argument(3,67108864)?;
+        let got = read_argument(4,67108864)?;
+        let reason = different(&input,&want,&got)?;
+        if reason.len() == 0 { return None; }
+        return std::bytes::concat(&reason,b"\n");
+    }
+    if equal(&mode,b"failure") {
+        let text = path_argument(2)?;
+        let status = path_argument(3)?;
+        let limit = std::decimal::argument(4,65536)?;
+        let errors = read_argument(5,16777216)?;
+        return failure(&text,&status,limit as usize,&errors);
+    }
+    if equal(&mode,b"controls") {
+        let plan = document(2,65536)?;
+        let input = read_argument(3,1048576)?;
+        let want = read_argument(4,67108864)?;
+        return controls(&plan,&input,&want);
+    }
+    if equal(&mode,b"receipt") {
+        let plan = document(2,65536)?;
+        let forms = document(3,1048576)?;
+        let records = read_argument(4,268435456)?;
+        return receipt(&plan,&forms,&records);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            if data.len() == 0 { 1 } else { 0 }
+        },
+        None => { eprint_bytes(b"invalid trial traces\n"); 1 },
+    }
+}

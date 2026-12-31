@@ -25,7 +25,7 @@ The [receipt reader](src/receipt.mkt) selects rules from the ordered
 Sail records for both archives and hashes the exact patch and rules file.
 It checks the [profile](profile.json), proof plan, enum positions and ALU
 identity, then feeds the same tables into the archive and Lean renderer.
-The [joint build host](../integrated_build.py) authenticates the inputs,
+The [joint build host](../integrated_build.sh) authenticates the inputs,
 calls the separate enum, fallback, C return and kernel readers and handles
 Clang and archive I/O. Use its `--run-policy` mode for the second build.
 
@@ -48,11 +48,11 @@ For the sealed archive, set the paths from the [integrated
 instructions](../integrated.md) and run
 
 ```sh
-python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --archive "$archive/policy"
-python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --archive "$archive/constraints"
-python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --lean-bin "$leanbin" --out "$work/constraints"
 ```
 

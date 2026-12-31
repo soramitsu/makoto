@@ -8,7 +8,7 @@ in each prior evidence group. The fixture hash for `definitions.json` comes
 from the original comparison driver.
 
 For a release use [the integrated replay](../integrated.md). The
-[`--joint` host](../effect_graph.py) supplies the pinned input files,
+[`--joint` host](../effect_graph.sh) supplies the pinned input files,
 independently generated effect rows and the old observations. The Makoto
 `catalog` command reads the three C listings, checks the policy digest
 and compares selected definitions byte for byte at their own offsets.

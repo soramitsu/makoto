@@ -6,7 +6,7 @@ The [Lean proof](SemanticsChoices.lean) changes just this key in the provisional
 
 ## Reset experiment
 
-The [Makoto reader](overlap_choices/src/main.mkt) and [process host](integrated_proof.py) use the complete provisional object and a second compilation differing only in the single `LDPOVERLAP` switch value. Each process runs `model_init` and `__InitSystem`, installs one little-endian instruction at reset PC zero and invokes `step_model` once. The driver checks every general register, PC, instruction, SEE, EL, SP selector, nRW, ESR_EL3, ELR_EL3, SPSR_EL3 and FAR_EL3 before and after each step. It requires the wrapper to return with no pending exception.
+The [Makoto reader](overlap_choices/src/main.mkt) and [process host](integrated_proof.sh) use the complete provisional object and a second compilation differing only in the single `LDPOVERLAP` switch value. Each process runs `model_init` and `__InitSystem`, installs one little-endian instruction at reset PC zero and invokes `step_model` once. The driver checks every general register, PC, instruction, SEE, EL, SP selector, nRW, ESR_EL3, ELR_EL3, SPSR_EL3 and FAR_EL3 before and after each step. It requires the wrapper to return with no pending exception.
 
 | Word | Instruction fields | SEE | Provisional PC | Alternate PC |
 | --- | --- | ---: | ---: | ---: |
@@ -37,7 +37,7 @@ With the qualified inputs present, run
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/integrated_proof.py" --run-memory \
+sh "$d/integrated_proof.sh" --run-memory \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --choices "$e/qualification-integrated-20261222" \
@@ -52,7 +52,7 @@ provisional build and GMP.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_proof.py" --run-memory \
+sh "$d/integrated_proof.sh" --run-memory \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --choices "$e/qualification-integrated-20261222" \

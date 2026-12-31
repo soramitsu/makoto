@@ -61,7 +61,7 @@ comparison.
    instances gives 33,743 nodes including 22,799 visible actions and
    8,268 decisions. The C reader follows labels, jumps and back edges.
    It checks the exit of a pending path and the terminal flag update
-   for an explicit throw. The [graph builder](effect_graph.py)
+   for an explicit throw. The [graph builder](effect_graph.sh)
    records 179 operation names with a pending test, rejects inconsistent
    test placement and uses these names as a protocol on the source
    side. The table of helper names and 48 observed store destinations,
@@ -223,7 +223,7 @@ raw trace, normalized trace, cast records, mask records, narrowing terms,
 guard assumptions and visit coverage. The last field counts physical
 narrowings and distinct visited sites, then reports whether those sets
 coincide. The [range reader](effect_bounds/src/main.mkt) checks each normalized
-body against its stored target. The [host](effect_graph.py) separately
+body against its stored target. The [host](effect_graph.sh) separately
 walks the C syntax and checks object identity before serialization. The
 [native reader](effect_bounds/src/receipt.mkt) compares these counts with
 both projections of coverage. These checks cover symbolic computation. They rely on the representation conditions above.
@@ -244,7 +244,7 @@ operation counts, cast histogram and masked expressions. Both modes
 reject a missing producer even in an unreachable arm. They require
 a reachable producer to dominate its uses on every live path.
 
-The [graph host](effect_graph.py) accepts `--run-values` as the first
+The [graph host](effect_graph.sh) accepts `--run-values` as the first
 argument to run the projection, scope, mutation and Lean checks with the
 original value report and coverage gates. The integrated correspondence
 check uses the same native comparison for its reprojected bodies.
@@ -260,7 +260,7 @@ Changes to a size helper must preserve the output pointer and the exact
 temporary that receives the zero. The reader uses ASCII for generated
 identifiers and source offsets.
 
-The [graph host](effect_graph.py) supplies pinned source files and
+The [graph host](effect_graph.sh) supplies pinned source files and
 runs the Lean and archive checks. Pass `--run-runtime` first to obtain
 the mask inventory and check each named conversion with a unique
 source width, including a changed width. Use `--run-widths` to check
@@ -292,15 +292,15 @@ run_proof() {
   python3.12 -OBS "$d/effect_$name.py" "$@" --lean-bin "$leanbin" --out "$out/$name"
 }
 run_proof graph "${inputs[@]}"
-python3.12 -OBS "$d/effect_graph.py" --run-values "${inputs[@]}" \
+sh "$d/effect_graph.sh" --run-values "${inputs[@]}" \
   --graph "$out/graph" --lean-bin "$leanbin" --out "$out/values"
 sh "$d/operand_proofs.sh" --run-bindings --arm "$arm" --values "$out/values" \
   --lean-bin "$leanbin" --out "$out/bindings"
-python3.12 -OBS "$d/effect_graph.py" --run-runtime "${inputs[@]}" \
+sh "$d/effect_graph.sh" --run-runtime "${inputs[@]}" \
   --values "$out/values" --lean-bin "$leanbin" --out "$out/runtime"
-python3.12 -OBS "$d/effect_graph.py" --run-widths "${inputs[@]}" \
+sh "$d/effect_graph.sh" --run-widths "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/widths"
-python3.12 -OBS "$d/effect_graph.py" --run-ranges "${inputs[@]}" \
+sh "$d/effect_graph.sh" --run-ranges "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/ranges"
 sh "$d/operand_proofs.sh" --run-execution --out "$out/execution" --lean-bin "$leanbin" \
   --inner "$inner" --values "$out/values" --jobs 4
@@ -313,7 +313,7 @@ For the [memory-loop driver](effect-mops.md), `object` is the repaired
 Arm object and `gmp` is the LP64 GMP prefix.
 
 ```bash
-python3.12 -OBS "$d/integrated_build.py" --run-mops "${inputs[@]}" \
+sh "$d/integrated_build.sh" --run-mops "${inputs[@]}" \
   --values "$out/values" --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --out "$out/mops"
 ```
 
