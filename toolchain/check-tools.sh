@@ -10,7 +10,7 @@
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
-    release recipe cgen harness lint sources wasm lean table speed"
+    release recipe cgen harness lint sources wasm lean table speed contract_model"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 case $compiler in /*) ;; *) compiler=$PWD/$compiler ;; esac
