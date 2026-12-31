@@ -220,11 +220,22 @@ individual() {
     ask_checker "$effects" effects "$family" "$dir/states" "$@" >"$dir/effects"
     replay "$report" "$steps" steps "$dir/program" "$dir/effects"
 }
-# assertion REPORT IMAGE COUNT ; the refused call in a new emulator.
+# assertion REPORT IMAGE COUNT ; the refused call in a new emulator. It must
+# end within 90 seconds after the first byte of its reply.
 assertion() {
     ask_checker "$host" request "$2" "$3" >"$dir/request"
+    : >"$dir/reply"
+    "$machine" <"$dir/request" >"$dir/reply" &
+    sail=$!
+    (left=${SAIL_SHUTDOWN_SECONDS:-90}
+        while [ "$left" -gt 0 ]; do sleep 1; [ ! -s "$dir/reply" ] || left=$((left-1)); done
+        kill -9 "$sail") >/dev/null 2>&1 &
+    watch=$!
     code=0
-    "$machine" <"$dir/request" >"$dir/reply" || code=$?
+    wait "$sail" || code=$?
+    sail=''
+    { kill "$watch" && wait "$watch"; } 2>/dev/null || true
+    watch=''
     ask_checker "$host" check "$2" "$3" "$dir/reply" >"$1"
     [ "$code" = 0 ] || fail 'Sail shutdown'
 }

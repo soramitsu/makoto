@@ -29,7 +29,8 @@ gzip -dc "$dir/armv9.c.gz" >"$dir/generated"
 "$source" model "$dir/generated" "$out" || fail 'wrong Arm model'
 rm "$dir/generated" "$dir/armv9.c.gz"
 "$source" runtime "$runtime" "$out"
-{ [ -f "$here/vector_sail.c" ] && [ ! -L "$here/vector_sail.c" ]; } || fail 'invalid Sail adapter'
+{ [ -f "$here/vector_sail.c" ] && [ ! -L "$here/vector_sail.c" ] &&
+    [ "$(wc -c <"$here/vector_sail.c")" -le 1048576 ]; } || fail 'invalid Sail adapter'
 cp "$here/vector_sail.c" "$out/"
 set --
 if [ -n "$observe" ]; then

@@ -17,6 +17,7 @@ else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
 fixtures=$here/fixtures
+shell=${BASH:-sh}
 cd "$dir"
 gzip -dc "$fixtures/chain.gz" >chain
 # Both links hold the same batch apart from the call at word 411.
@@ -96,7 +97,7 @@ refused '' bodies commit chain selected
 if test -n "${Z3:-}" && test -n "${VECTOR_PATHS:-}"; then
     export VECTOR_PROOF="$bin"
     for suite in step entry; do
-        sh "$here/run.sh" "$suite" --controls >rows
+        "$shell" "$here/run.sh" "$suite" --controls >rows
         printf '%s\n' "$(cat "$here/../vector_paths/fixtures/$suite.json")" | cmp - rows
     done
 fi
@@ -120,7 +121,7 @@ _between: ret
 _mk_fn7: ret
 S
     clang -arch arm64 -Wl,-no_fixup_chains -Wl,-export_dynamic link.s -o linked 2>/dev/null
-    run() { sh "$here/run.sh" "$@" --kind chain; }
+    run() { "$shell" "$here/run.sh" "$@" --kind chain; }
     run step --image linked >report
     test "$(jq -c '[.kind,.entry,.words,.iterations,.accumulators,.rejected]' report)" = '["chain",4295248336,208,32,11,{}]'
     test "$(jq -r .image_sha256 report)" = "$(digest linked)"
@@ -152,7 +153,7 @@ S
         status=0
         MACHO_IMAGE="$IMAGE_TOOL" VECTOR_TRIALS=false TIMED_CLOSURE=false VECTOR_CHECKS=false IMAGE_FIELDS=false \
             RETAIL_LINK=false LINKED_CALLER=false UNICORN_SDK=none \
-            sh "$tree/grouped_observe.sh" chain tree/evidence tree/out sail proofs >out 2>err || status=$?
+            "$shell" "$tree/grouped_observe.sh" chain tree/evidence tree/out sail proofs >out 2>err || status=$?
         test "$status" = 1
         test "$(tail -n 1 err)" = "$reason"
         test -z "$(ls tree/out)"

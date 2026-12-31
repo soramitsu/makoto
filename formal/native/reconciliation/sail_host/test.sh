@@ -135,5 +135,39 @@ if [ -n "${UNICORN_SDK:-}" ]; then
     test "$("$bin" values request banks)" = '[1,2,3]'
     test "$("$bin" reached request banks | xxd -p)" = 00100000000000001010000000000000
 fi
-echo 'Matched five requests, 73 replies, the frame relay and the packet controls.'
+# The driver accepts a reply only from an emulator that also ends. The stubs
+# send the recorded reply. One ends, one stays, one fails and one is cut.
+{ echo 'set -eu'
+    echo '[ -z "${BASH_VERSION:-}" ] || set -o posix'
+    echo 'fail() { echo "$1" >&2; exit 1; }'
+    echo '. "$here/../ask_checker.sh"'
+    sed -n '/^assertion() {/,/^}/p' "$here/../vector_sail.sh"
+    echo 'assertion "$dir/verdict" "$dir/image" 0'
+    echo 'echo passed'
+} >driver
+printf '#!/bin/sh\ncat resolver\n' >ends
+printf '#!/bin/sh\ncat resolver\nexec sleep 60\n' >stays
+printf '#!/bin/sh\ncat resolver\nexit 3\n' >fails
+printf '#!/bin/sh\nhead -c 100 resolver\n' >cut
+chmod +x ends stays fails cut
+while read -r stub want; do
+    code=0
+    env here="$here" dir="$dir" ask_dir="$dir" host="$bin" machine="$dir/$stub" SAIL_SHUTDOWN_SECONDS=2 \
+        "${BASH:-sh}" driver >found 2>errors </dev/null || code=$?
+    if [ "$stub" = ends ]; then
+        test "$code" = 0
+        test "$(cat found)" = passed
+        test "$(jq -c '[.initial,.final,.steps]' verdict)" = '[0,1,6116]'
+    else
+        test "$code" = 1
+        test ! -s found
+        test "$(tail -n 1 errors)" = "$want"
+    fi
+done <<EOF
+ends
+stays Sail shutdown
+fails Sail shutdown
+cut $(sed -n 's/^resolver 24 cut //p' "$here/fixtures/changes")
+EOF
+echo 'Matched five requests, 73 replies, the frame relay, the packet controls and the end of the emulator.'
 finished=yes

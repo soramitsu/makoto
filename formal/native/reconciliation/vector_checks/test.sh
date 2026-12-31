@@ -4,7 +4,8 @@ set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
@@ -210,3 +211,4 @@ for kind in chain slices; do
     reject 'Rust location fixups' compare "$kind" before "$fixtures/before.json" "$kind" missing
 done
 echo 'Checked 479 instruction edits, 146 accesses, 36 observations and both Rust layouts.'
+finished=yes
