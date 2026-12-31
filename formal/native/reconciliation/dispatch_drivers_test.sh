@@ -246,21 +246,104 @@ operation 1 'cannot read the files of grep' <<'END'
 if dispatch_found one "$work/absent"; then exit 4; fi
 dispatch_done
 END
-# Only a reader can refuse an edit. A failure of the shell is an error.
-operation 0 '' <<'END'
-refuse() { proof_die 'changed value'; }
-if dispatch_trial "$work/reason" refuse; then exit 4; fi
-[ "$(cat "$work/reason")" = 'changed value' ]
-dispatch_trial "$work/reason" true
+# Only the answer 1 of a reader refuses an edit. A reader that is missing,
+# was stopped or lost its reply, and a step of the shell that failed, are
+# errors of the run. Stand-in readers give each answer.
+mkdir -p readers
+stand() { { echo '#!/bin/sh'; cat; } >"readers/$1"; chmod +x "readers/$1"; }
+stand accepts <<'END'
+echo '["reply"]'
+END
+stand refuses <<'END'
+echo 'changed value' >&2
+exit 1
+END
+stand mute <<'END'
+exit 1
+END
+stand unwritten <<'END'
+echo 'invalid request or input' >&2
+exit 1
+END
+stand empty <<'END'
+exit 0
+END
+stand usage <<'END'
+echo 'usage' >&2
+exit 2
+END
+stand killed <<'END'
+echo '["part'
+echo 'changed value' >&2
+kill -9 $$
+END
+stand loops <<'END'
+ulimit -t 1
+while :; do :; done
+END
+stand slow <<'END'
+awk 'BEGIN { while (i < 300000000) i++ }'
+END
+stand long <<'END'
+printf '%05000d' 0
+END
+cat >stands <<END
+PROOF_READERS='$test_work/readers' KAMOTSU='$test_work/readers/usage' MAKOTO_DRIVER=
+echo text >"\$work/input"
+END
+controlled() { # STATUS TEXT: the same with the stand-in readers
+    { cat prelude stands; cat; } >case.sh
+    expect "$1" "$2" "$shell" case.sh
+}
+controlled 0 '' <<'END'
+if dispatch_trial "$work/refusal" dispatch_call "$work/reply" refuses "$work/input"; then exit 4; fi
+[ "$(cat "$work/refusal")" = 'changed value' ]
+if dispatch_trial "$work/refusal" dispatch_call "$work/reply" mute "$work/input"; then exit 4; fi
+[ "$(cat "$work/refusal")" = 'invalid Core inputs' ]
+dispatch_trial "$work/refusal" dispatch_call "$work/reply" accepts "$work/input"
+[ "$(cat "$work/reply")" = '["reply"]' ]
+dispatch_trial "$work/refusal" dispatch_output "$work/reply" empty "$work/input"
+dispatch_trial "$work/refusal" true
 dispatch_done
 END
-operation 1 'cannot test an edit' <<'END'
-if dispatch_trial "$work/reason" false; then exit 4; fi
+# Outside a trial a refusal ends the driver with its own reason.
+controlled 1 'changed value' <<'END'
+dispatch_call "$work/reply" refuses "$work/input"
 dispatch_done
 END
-operation 1 'cannot test an edit' <<'END'
-broken() { jq . "$work/absent" || exit 3; }
-if dispatch_trial "$work/reason" broken; then exit 4; fi
+controlled 0 '' <<'END'
+dispatch_call "$work/reply" accepts "$work/input"
+dispatch_done
+END
+for step in 'dispatch_call "$work/reply" absent "$work/input"' \
+    'dispatch_call "$work/reply" refuses "$work/absent"' \
+    'dispatch_call "$work/reply" unwritten "$work/input"' \
+    'dispatch_call "$work/reply" empty "$work/input"' \
+    'dispatch_call "$work/reply" usage "$work/input"' \
+    'dispatch_call "$work/reply" killed "$work/input"' \
+    'dispatch_call "$work/reply" loops "$work/input"' \
+    'dispatch_call "$work/absent/reply" refuses "$work/input"' \
+    'copied' 'false' 'proof_die "changed value"' 'jq . "$work/absent"' 'jq -e .absent "$work/object"'; do
+    { cat <<'END'; echo "if dispatch_trial \"\$work/refusal\" $step; then exit 4; fi"; echo dispatch_done; } >body
+echo '{}' >"$work/object"
+copied() { cp "$work/absent" "$work/copy" || exit 1; dispatch_call "$work/reply" refuses "$work/copy"; }
+END
+    controlled 1 'cannot test an edit' <body
+done
+# A reply that does not fit was not written. A file size limit without its
+# signal stands for the full disk.
+controlled 1 'cannot test an edit' <<'END'
+trap '' XFSZ
+short() { ulimit -f 1; dispatch_call "$work/reply" long "$work/input"; }
+if dispatch_trial "$work/refusal" short; then exit 4; fi
+dispatch_done
+END
+# A program that takes too long ends at its limit with a status above 128.
+controlled 0 '' <<'END'
+code=0
+(dispatch_timed 1 "$PROOF_READERS/slow") 2>"$work/tmp/stderr" || code=$?
+[ "$code" = 152 ]
+[ "$(dispatch_timed 5 "$PROOF_READERS/accepts")" = '["reply"]' ]
 dispatch_done
 END
 # A failed step inside a command substitution ends the run.
@@ -280,6 +363,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 160 ] || fail "ran $total cases"
+[ "$total" = 190 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes

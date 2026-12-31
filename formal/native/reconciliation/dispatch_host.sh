@@ -43,19 +43,61 @@ dispatch_answer() {
 
 # dispatch_trial OUTPUT COMMAND... runs a negative control with its refusal
 # in OUTPUT and returns 0 when the edit was accepted and 1 when a reader
-# refused it. The shell does not stop at a failed step here, so each step of
-# COMMAND returns its failure: status 1 from a reader, another from the shell.
+# refused it. Only dispatch_output reports a refusal, with status 4. Every
+# other failure is an error of the run and ends the driver: a reader that is
+# missing or was stopped, a failed copy, a reply that was not written. The
+# shell does not stop at a failed step here, so each step of COMMAND must.
 dispatch_trial() {
     dispatch_reason=$1
     shift
     dispatch_code=0
-    ("$@") 2>"$dispatch_reason" || dispatch_code=$?
+    (dispatch_refusal=4; "$@") 2>"$dispatch_reason" || dispatch_code=$?
     case $dispatch_code in
         0) return 0 ;;
-        1) [ ! -s "$dispatch_reason" ] || return 1 ;;
+        4) [ ! -s "$dispatch_reason" ] || return 1 ;;
     esac
     cat "$dispatch_reason" >&2
     proof_die 'cannot test an edit'
+}
+
+# dispatch_output OUTPUT PACKAGE ARGUMENT... runs a reader for a control, and
+# for the same step on the unedited input. A refusal ends the shell with
+# status 1, in a trial with status 4. A reader also answers 1 for a missing
+# input, so the inputs are looked up before. Some builds of the readers end
+# with status 0 after a failed write. The reply therefore goes through cat.
+dispatch_output() {
+    dispatch_reply=$1
+    dispatch_package=$2
+    proof_reader "$2"
+    shift 2
+    for dispatch_word do
+        case $dispatch_word in
+            "$work"/*|"$here"/*) [ -r "$dispatch_word" ] || proof_die "missing input ${dispatch_word##*/}" ;;
+        esac
+    done
+    : >"$work/tmp/ended"
+    {
+        dispatch_code=0
+        dispatch_why=$("$reader" "$@" 2>&1 >&3 3>&-) || dispatch_code=$?
+        printf '%s\n' "${dispatch_why:-invalid Core inputs}" >"$work/tmp/why" &&
+            echo "$dispatch_code" >"$work/tmp/ended"
+    } 3>&1 | cat >"$dispatch_reply" || proof_die "cannot keep the reply of $dispatch_package"
+    dispatch_code=$(cat "$work/tmp/ended")
+    dispatch_why=$(cat "$work/tmp/why")
+    case $dispatch_code in
+        0) ;;
+        1)
+            cat "$work/tmp/why" >&2
+            # The step reader has no reason for a file that it cannot write.
+            [ "$dispatch_why" != 'invalid request or input' ] || exit 1
+            exit "${dispatch_refusal:-1}" ;;
+        *) cat "$work/tmp/why" >&2; proof_die "$dispatch_package ended with status ${dispatch_code:-unknown}" ;;
+    esac
+}
+# dispatch_call is dispatch_output for a reader that never ends silently.
+dispatch_call() {
+    dispatch_output "$@"
+    [ -s "$1" ] || proof_die "empty reply of $2"
 }
 
 # dispatch_json FILTER FILE... prints compact JSON.
@@ -307,6 +349,15 @@ dispatch_added() {
     jq -en --slurpfile logs "$1" --slurpfile prior "$2" --slurpfile modules "$3" \
         '($logs[0] | keys) == ($prior[0] + $modules[0] | keys)' >/dev/null || proof_die 'different parent reports'
     jq -c --slurpfile prior "$2" 'with_entries(select(.key as $name | $prior[0] | has($name) | not))' "$1" >"$4"
+}
+
+# dispatch_timed SECONDS COMMAND... replaces a subshell by a program that ends
+# after so much processor time. Its status is then 152, which is an error of
+# the run and never an observation.
+dispatch_timed() {
+    ulimit -t "$1" || exit 1
+    shift
+    exec "$@"
 }
 
 # dispatch_signal STATUS prints the exit code as the reports record it. A

@@ -140,25 +140,29 @@ resets() {
 # takes the folder with the selected procedures and a prefix for its files.
 gate_setup() {
     mkdir "$2.setup" || exit 3
-    step_control setup "$1" "$2.setup" || exit 1
-    proof_call "$2.lean" thumb_predicates setup "$2.setup/programs.json"
+    dispatch_output "$2.log" step_control setup "$1" "$2.setup"
+    dispatch_call "$2.lean" thumb_predicates setup "$2.setup/programs.json"
 }
 gate_dispatch() {
-    proof_call "$2.clauses" dispatch_clauses group T16 src/instrs32.sail "$1/instrs32.sail"
-    proof_call "$2.unit" dispatch_decode unit T16 "$1/__DecodeT16"
-    proof_json "$2.unit" /0 >"$2.rows" || exit 3
-    proof_archive array "$2.clauses" "$2.rows" >"$2.pair" || exit 3
-    proof_call "$2.dispatch" thumb_predicates dispatch "$2.pair"
+    dispatch_call "$2.clauses" dispatch_clauses group T16 src/instrs32.sail "$1/instrs32.sail"
+    dispatch_call "$2.unit" dispatch_decode unit T16 "$1/__DecodeT16"
+    # A refusal of the archive reader is not a refusal of the edit.
+    (
+        dispatch_refusal=1
+        dispatch_call "$2.rows" proof_archive get "$2.unit" /0
+        dispatch_call "$2.pair" proof_archive array "$2.clauses" "$2.rows"
+    ) || exit 1
+    dispatch_call "$2.dispatch" thumb_predicates dispatch "$2.pair"
 }
-gate_definitions() { step_control definitions "$1" >"$2.sail" || exit 1; }
+gate_definitions() { dispatch_call "$2.sail" step_control definitions "$1"; }
 gate_values() {
     gate_definitions "$1" "$2"
-    step_control procedures "$1" >"$2.c" || exit 1
-    proof_call "$2.values" thumb_predicates values "$2.sail" "$2.c"
+    dispatch_call "$2.c" step_control procedures "$1"
+    dispatch_call "$2.values" thumb_predicates values "$2.sail" "$2.c"
 }
 gate_sail() {
     gate_definitions "$1" "$2"
-    proof_call "$1.matrix" thumb_predicates sail "$2.sail"
+    dispatch_call "$1.matrix" thumb_predicates sail "$2.sail"
 }
 # Each edit must be refused or change the statement tree.
 gate_controls() {
@@ -253,10 +257,10 @@ variant_inputs() { # ARCHIVE DIRECTORY
 }
 classify() { # sail|c SIZE BODY OUTPUT
     if [ "$1" = sail ]; then
-        proof_call "$4" exception_classes sail "$2" "$data/tags0" "$3"
+        dispatch_call "$4" exception_classes sail "$2" "$data/tags0" "$3"
     else
-        step_control classifier "zAArch$2_ExceptionClass" "$3" >"$data/class" || exit 1
-        proof_call "$4" exception_classes c "$2" "$data/tags1" "$data/class"
+        dispatch_call "$data/class" step_control classifier "zAArch$2_ExceptionClass" "$3"
+        dispatch_call "$4" exception_classes c "$2" "$data/tags1" "$data/class"
     fi
 }
 # Every edited classifier must be refused or read as different control.
@@ -269,7 +273,7 @@ class_controls() {
     while [ "$i" -lt "$total" ]; do
         title=$(proof_value "$data/class-edits" "/$i/0")
         name=$(proof_value "$data/class-edits" "/$i/1")
-        proof_value "$data/class-edits" "/$i/2" >"$data/changed.c"
+        dispatch_call "$data/changed.c" proof_archive text "$data/class-edits" "/$i/2"
         size=${name#zAArch}
         size=${size%%_*}
         if dispatch_trial "$data/reason" classify c "$size" "$data/changed.c" "$data/verdict"; then

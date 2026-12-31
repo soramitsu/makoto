@@ -455,7 +455,9 @@ terminal_runs() { # DIRECTORY EXAMPLES.json OUTPUT.json
             code=0
             # The mode and word are decimal numbers.
             # shellcheck disable=SC2086
-            (cd "$1" && ./machine ${row% *} "$flags") </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
+            (cd "$1" && dispatch_timed 60 ./machine ${row% *} "$flags") </dev/null \
+                >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
+            [ "$code" != 152 ] || proof_die "time limit in $name"
             [ "$code" = 0 ] || code=$(dispatch_signal "$code")
             printf '%s\036%s\036' "$name" "$code" >"$work/tmp/head"
             cat "$work/tmp/head" "$work/tmp/stderr" "$work/separator" "$work/tmp/stdout" "$work/separator" \
@@ -606,8 +608,8 @@ barriers() {
         lean_modules "$work/parent.json" "$work/prior.json" "$work/barrier.json" "$work/logs.json" 'changed parent '
         jq -ej .BarrierEdits "$work/all.json" >"$work/proof/BarrierEdits.lean"
         code=0
-        (cd "$work/proof" && LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 "$lean/lean" -j1 -s131072 BarrierEdits.lean) \
-            >"$work/edits.log" 2>"$work/tmp/stderr" </dev/null || code=$?
+        (cd "$work/proof" && dispatch_timed 240 env LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 \
+            "$lean/lean" -j1 -s131072 BarrierEdits.lean) >"$work/edits.log" 2>"$work/tmp/stderr" </dev/null || code=$?
         [ "$code" = 1 ] && [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected Lean result for barrier controls'
     fi
     for kind in fixed no-fold; do
@@ -702,7 +704,8 @@ flag_trials() {
         : >"$work/streams"
         state=0
         while [ "$state" -lt 16 ]; do
-            (cd "$work/trial" && ./flags "$word" "$state") </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
+            (cd "$work/trial" && dispatch_timed 120 ./flags "$word" "$state") </dev/null \
+                >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
                 proof_die 'flag trial failed'
             [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected diagnostic'
             dispatch_utf8 "$work/tmp/stdout"
@@ -792,7 +795,7 @@ feature_trials() {
         mkdir "$work/trial"
         cp "$work/features.c" "$work/trial/"
         dispatch_machine "$work/trial" features "$work/trial/features" "$object" "$clang" "$gmp" -Wl,-reproducible
-        (cd "$work/trial" && ./features) <"$work/inputs.bin" >"$work/observed.bin" 2>"$work/tmp/stderr" ||
+        (cd "$work/trial" && dispatch_timed 120 ./features) <"$work/inputs.bin" >"$work/observed.bin" 2>"$work/tmp/stderr" ||
             proof_die 'feature trial failed'
         [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected native diagnostics'
         program=$(sha "$work/trial/features")
@@ -900,7 +903,8 @@ register_trial() {
     dispatch_machine "$folder" fields fields "$given" "$clang" "$gmp"
     object_digest "$given" "$pin" 'register object changed during the link'
     proof_call "$work/inputs" register_fields inputs "$work/$kind.layout"
-    (cd "$folder" && ./fields) <"$work/inputs" >"$work/observed" 2>"$work/tmp/stderr" || proof_die 'register trial failed'
+    (cd "$folder" && dispatch_timed 120 ./fields) <"$work/inputs" >"$work/observed" 2>"$work/tmp/stderr" ||
+        proof_die 'register trial failed'
     [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected register diagnostics'
     jq -cn --arg object "$pin" --arg program "$(sha "$folder/fields")" '{object: $object, program: $program}' \
         >"$work/meta.json"
@@ -1016,7 +1020,7 @@ observe() {
     while [ "$condition_code" -lt 14 ]; do
         state=0
         while [ "$state" -lt 16 ]; do
-            (cd "$work/trial" && ./observe "$state" "$((0xd001 + 256 * condition_code))") \
+            (cd "$work/trial" && dispatch_timed 60 ./observe "$state" "$((0xd001 + 256 * condition_code))") \
                 </dev/null >>"$out/observations.txt" 2>"$work/tmp/stderr" || proof_die 'reset failed'
             [ ! -s "$work/tmp/stderr" ] || proof_die 'reset failed'
             state=$((state + 1))

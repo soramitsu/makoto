@@ -131,35 +131,29 @@ readers() {
 }
 
 # Every edit of a decoder must be refused by a reader or the comparison.
+# The report keeps the labels of the edits and not the reasons.
 negative_controls() {
     proof_call "$work/controls.json" dispatch_tables controls
     step=0
     jq -r '.[] | .[0] + " " + .[1]' "$work/controls.json" >"$work/controls"
     while read -r name label; do
         if [ "$name" = source ]; then data=$work/arm/src/instrs64.sail; else data=$work/c/regions/$name; fi
-        proof_call "$work/tmp/changed" dispatch_tables mutate "$step" "$data"
+        dispatch_call "$work/tmp/changed" dispatch_tables mutate "$step" "$data"
         accepted=
         if [ "$name" = source ]; then
-            proof_reader dispatch_clauses
-            if refused "$reader" clause instrs64.sail "$work/tmp/changed"; then :; else accepted=1; fi
-        else
-            proof_reader dispatch_decode
-            if refused "$reader" unit "$name" "$work/tmp/changed"; then :; else
-                jq -c --arg name "$name" --slurpfile unit "$work/tmp/reply" '
-                    if .[0] | has($name) then .[0][$name] = $unit[0][0] | .[1][$name] = $unit[0][1]
-                    else .[2][$name] = $unit[0][0] end' "$work/c/model.json" >"$work/tmp/altered"
-                proof_reader dispatch_tables
-                if refused "$reader" compare "$work/source.json" "$work/tmp/altered"; then :; else accepted=1; fi
-            fi
+            if dispatch_trial "$work/refusal" dispatch_call "$work/tmp/reply" dispatch_clauses clause \
+                instrs64.sail "$work/tmp/changed"; then accepted=1; fi
+        elif dispatch_trial "$work/refusal" dispatch_call "$work/tmp/reply" dispatch_decode unit \
+            "$name" "$work/tmp/changed"; then
+            jq -c --arg name "$name" --slurpfile unit "$work/tmp/reply" '
+                if .[0] | has($name) then .[0][$name] = $unit[0][0] | .[1][$name] = $unit[0][1]
+                else .[2][$name] = $unit[0][0] end' "$work/c/model.json" >"$work/tmp/altered"
+            if dispatch_trial "$work/refusal" dispatch_call "$work/tmp/reply" dispatch_tables compare \
+                "$work/source.json" "$work/tmp/altered"; then accepted=1; fi
         fi
         [ -z "$accepted" ] || proof_die "accepted control $label"
         step=$((step + 1))
     done <"$work/controls"
-}
-refused() { # COMMAND: whether a reader refuses, which is status 1
-    code=0
-    "$@" >"$work/tmp/reply" 2>/dev/null || code=$?
-    case $code in 0) return 1 ;; 1) return 0 ;; *) proof_die "unexpected exit of ${1##*/}" ;; esac
 }
 
 # The two wrapper modules, the corrected model and its patch.
@@ -306,23 +300,23 @@ END
 # independent token reader finds the name of its copy.
 dimension() {
     jq -c '[.[1], .[2]]' "$1" >"$work/tmp/sizes" || exit 3
-    proof_call "$work/tmp/expected" execution_abi fragment "$work/tmp/sizes" "$here/execution_abi/Dimension.c.in"
+    dispatch_call "$work/tmp/expected" execution_abi fragment "$work/tmp/sizes" "$here/execution_abi/Dimension.c.in"
     jq -j '.[0]' "$1" >"$work/tmp/raw" || exit 3
-    proof_call "$work/tmp/mapping" compiler_views mapping "$work/tmp/expected" "$work/tmp/raw"
+    dispatch_call "$work/tmp/mapping" compiler_views mapping "$work/tmp/expected" "$work/tmp/raw"
     jq -c --slurpfile names "$work/tmp/mapping" '[[.[0], .[3], .[4], ($names[0].zgaz34 // "zgaz34")]]' "$1" \
         >"$work/tmp/fragment" || exit 3
-    proof_call "$work/tmp/reply" execution_abi dimension "$work/tmp/fragment"
+    dispatch_call "$work/tmp/reply" execution_abi dimension "$work/tmp/fragment"
 }
 edited() { # MODE ARGUMENTS: apply a reader to one changed case
     case $1 in
         enum)
             jq -c '[.[0]]' "$2" >"$work/tmp/names" || exit 3
             jq -j '.[1]' "$2" >"$work/tmp/enums" || exit 3
-            proof_call "$work/tmp/reply" execution_abi enums "$work/tmp/names" "$work/base" "$work/tmp/enums" ;;
+            dispatch_call "$work/tmp/reply" execution_abi enums "$work/tmp/names" "$work/base" "$work/tmp/enums" ;;
         dimension) dimension "$2" ;;
         *)
             jq -c '[.]' "$2" >"$work/tmp/case" || exit 3
-            proof_call "$work/tmp/reply" execution_abi "$1" "$work/tmp/case" ;;
+            dispatch_call "$work/tmp/reply" execution_abi "$1" "$work/tmp/case" ;;
     esac
 }
 execution() {
@@ -574,7 +568,7 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
         code=0
         # The arguments are decimal numbers.
         # shellcheck disable=SC2086
-        (cd "$folder" && ./machine $words) </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
+        (cd "$folder" && dispatch_timed 60 ./machine $words) </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
         [ ! -s "$work/tmp/stderr" ] && [ "$code" = "$status" ] || proof_die "wrong exception status $name"
         dispatch_utf8 "$work/tmp/stdout"
         [ -z "$launch" ] || echo "$name $code b'$(tail -n 1 "$work/tmp/stdout" | tail -c 101)'"
