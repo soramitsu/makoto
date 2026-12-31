@@ -30,7 +30,7 @@ fi
 # A new qualified revision may still accept a patch at a shifted line.
 # Review and check the resulting compiler before using it even for layout.
 frame > "$out/compiler.input"
-if [ "$(sha256 "$out/compiler.input")" != ed85057165e059f8d3db9b31573cf40aefbdb4b1c8fcc3efb59173104831c0b6 ]; then
+if [ "$(sha256 "$out/compiler.input")" != 1198a1c33d995d7601ef86f575e4319ce16527158287f44237c41efbb1d3ae44 ]; then
     echo 'Unexpected development compiler source after patching.' >&2
     exit 1
 fi

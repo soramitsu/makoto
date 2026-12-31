@@ -318,8 +318,10 @@ the 224 shared multiple-exception rows, replays the historical miss from
 512 additional teachers, tests argument refusals and checks the
 [four multiple-exception reports](learn/induction/multiple.txt).
 The default check includes five of the [archived sweeps](learn/induction/archive.txt).
-Append `--archive` after the seed path to run all 71 sweeps and compare
-both policy rows for each of 111 replays with the original panels.
+Append `--archive` after the seed path to run all 80 sweeps, compare
+both policy rows for each of 123 replays with the original panels and
+check the [combined results](../docs/learn-adaptive.md#query-costs-across-70528-panels)
+across 70,528 distinct panels.
 Use the `counterexamples` build option for the [standalone commands](../docs/learn-adaptive.md#reproduce).
 
 Run `sh toolchain/learn/memory/check.sh target/toolchain/makoto-seed`
@@ -1917,7 +1919,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-112,843 statements, including rules for byte offsets, nested writes,
+112,873 statements, including rules for byte offsets, nested writes,
 integer vectors and linked lemmas. The [standard library survey](../docs/native-proof-tasks.md#independent-library-and-release-replay-on-2026-12-30)
 matched 3,252 ordered statements across 23 of 118 imports. The other
 95 imports still need translation or proof support. The

@@ -145,5 +145,21 @@ if [ "${2:-}" = --archive ]; then
             if (n != 246 || m != 139776) exit 1
             for (row in replays) if (replays[row]!=1 || original[row]!=1) exit 1
         }' "$tmp"/archive/*.csv
+    # Compare the combined row in docs/learn-adaptive.md against the
+    # original panels only. The --two controls use all eleven modes.
+    awk -F, '
+        FNR==1 { focused=0; next }
+        archive && $4=="off" && ($3 < 8001 || $3 > 8032) { focused=1 }
+        !focused && ($4=="feedback" || $4=="bit") {
+            k=$4; panels[k]++; checks[k]+=$6; misses[k]+=$7
+            exact[k]+=($5=="exact"); calls[k]+=$8; orders[k]+=$29
+        }
+        END {
+            for (k in panels)
+                if (panels[k]!=70528 || checks[k]!=364033184) exit 1
+            if (exact["bit"]!=70521 || misses["bit"]!=16 || calls["bit"]!=103326208) exit 1
+            if (exact["feedback"]!=70528 || misses["feedback"]!=0 ||
+                calls["feedback"]!=80362333 || orders["feedback"]!=238488006) exit 1
+        }' "$tmp/wide-bit.csv" "$tmp/multiple-bit.csv" "$tmp/fresh.csv" archive=1 "$tmp"/archive/*.csv
 fi
 cat "$tmp/report"

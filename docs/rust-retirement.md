@@ -91,11 +91,11 @@ independent reference before deleting the implementation that supplied it.
 | Learn example `generalize.rs` | [Generalization study](../toolchain/learn/function/generalize.mkt), [expression search](../toolchain/learn/function/expressions.mkt) and [independent formulas](../toolchain/learn/function/holdouts.mkt) | [Checks](../toolchain/learn/function/generalize-check.sh) passed all 15 workloads. Models trained on even inputs matched all 128 odd graph values and 16,384 odd tree pairs. The symbolic search refused a rule requiring a 16-key table. |
 | Learn example `tree_budget.rs` | [Shallow tree survey](../toolchain/learn/trees/survey.mkt), [greedy](../toolchain/learn/trees/greedy.mkt) and [bounded](../toolchain/learn/trees/bounded.mkt) fitters and [automatic comparison](../toolchain/learn/trees/ranking.mkt) | The [check](../toolchain/learn/trees/check.sh) passed 29 tests and matched every [published count](learn-algorithms.md#comparison-with-the-greedy-fitter) across 66,027 datasets. An independent partition search confirmed all 62,464 feasible eight-point tables. Normal, sanitized and rebuilt-seed runs gave identical CSV bytes. |
 | Learn example `boosted.rs` | [Sensor grids](../toolchain/learn/boosted/sensors.mkt), [ensemble](../toolchain/learn/boosted/ensemble.mkt) and [size ranking](../toolchain/learn/boosted/trials.mkt) | The [check](../toolchain/learn/boosted/check.sh) passed 40 tests. All 80 rows matched across normal, sanitized and rebuilt-seed runs, including the [published held-out results](learn-boosted.md#held-out-combinations). A [separate learner](../toolchain/learn/boosted/reference.mkt) matched 2,304 biases and 36,864 raw predictions. |
-| Learn `boosted/tests.rs`, `tree/bounded/tests.rs` and their registrations | [Wide-integer study](../toolchain/learn/general/study.mkt) and [boosted snapshots](../toolchain/learn/general/boosted.mkt) | The five boosted cases cover half steps, interactions, joint refitting, wide corrections and contradictory labels. Six bounded-tree cases include independent enumeration of 3,072 partition problems, a full 4,097-row refit and the exact emitted split on all 256 byte inputs. Both builds matched the published 360-search checksum. The [package check](../toolchain/learn/general/check.sh) stopped before package replay. The example reader required compiler input `5aa1ef36…` while `seed.qualification` named `d8d5b499…`. Keep both checks enabled. |
+| Learn `boosted/tests.rs`, `tree/bounded/tests.rs` and their registrations | [Wide-integer study](../toolchain/learn/general/study.mkt) and [boosted snapshots](../toolchain/learn/general/boosted.mkt) | The five boosted cases cover half steps, interactions, joint refitting, wide corrections and contradictory labels. Six bounded-tree cases include independent enumeration of 3,072 partition problems, a full 4,097-row refit and the exact emitted split on all 256 byte inputs. Both builds matched the published 360-search checksum. The [general check](../toolchain/learn/general/check.sh) and [package check](../toolchain/learn/general/package-check.sh) passed. The example reader and `seed.qualification` both require compiler input `d91738fb…`. Keep both checks enabled. |
 | Learn example `induction_ranking.rs` | [Ranking study](../toolchain/learn/induction/study.mkt), [operator corpus](../toolchain/learn/induction/corpus.mkt), [search](../toolchain/learn/induction/search.mkt) and [scheduler](../toolchain/learn/induction/schedule.mkt) | The [check](../toolchain/learn/induction/check.sh) passed 31 tests. All 126 rows matched on deterministic fields with and without sanitizers and with the rebuilt seed. The 109 fits and 17 work-limit refusals reproduced all ten [original](learn-ranking.md#equal-budget-search) and [expanded](learn-adaptive.md#search-at-equal-budgets) summary rows for the current policies and 24 individual work totals. |
 | Learn example `counterexamples/labels.rs` and its audit dispatch | [Paired teachers](../toolchain/learn/induction/pairs.mkt), [query cache](../toolchain/learn/induction/queries.mkt), [point repair](../toolchain/learn/induction/opaque.mkt) and [transcript comparison](../toolchain/learn/induction/labels.mkt) | The [check](../toolchain/learn/induction/labels-check.sh) passed 58 tests. All 64 rows matched with and without sanitizers and with the rebuilt seed. Both budgets reproduced the [published query totals, 72 hidden errors and eight positive controls](learn-adaptive.md#what-the-24-label-only-failures-reveal). |
 | Learn example `counterexamples.rs` modes `--multiple`, `--multiple --bit`, `--fresh` and `--parity-case` | [Study](../toolchain/learn/induction/multiple.mkt), [refit](../toolchain/learn/induction/refit.mkt), [checked teachers](../toolchain/learn/induction/comparisons.mkt), [full orderings](../toolchain/learn/induction/feedback.mkt) and [bit search](../toolchain/learn/induction/bit.mkt) | The [check](../toolchain/learn/induction/multiple-check.sh) passed 81 tests and six argument refusals. All 1,611 report rows matched across ordinary, sanitized and rebuilt-seed runs. |
-| Learn example `counterexamples.rs` sweeps from `--paired` through `--twenty-two-validation` | [Fixture streams](../toolchain/learn/induction/sweeps.mkt), [archived coordinates and filters](../toolchain/learn/induction/archive.mkt) and [reports](../toolchain/learn/induction/archive.txt) | The archive covers 80 options, 139,776 original rows and 123 focused replays. The [current results](learn-adaptive.md#replaying-the-archived-panels-in-makoto) include seven parity misses in the twenty-second sets. |
+| Learn example `counterexamples.rs` sweeps from `--paired` through `--twenty-two-validation` | [Fixture streams](../toolchain/learn/induction/sweeps.mkt), [archived coordinates and filters](../toolchain/learn/induction/archive.mkt) and [reports](../toolchain/learn/induction/archive.txt) | The [80 sweeps](learn-adaptive.md#replaying-the-archived-panels-in-makoto) cover 141,705 rows, of which 139,776 are original and the rest belong to 123 focused replays. Seven teachers in the twenty-second sets still have parity misses. |
 | Learn example `counterexamples.rs`, default and `--bit` | [Wide fixtures](../toolchain/learn/induction/wide.mkt), [interval and shift repairs](../toolchain/learn/induction/guards.mkt) and [reports](../toolchain/learn/induction/wide.txt) | All 960 shared rows matched. Full feedback and parity each passed all 539,072 checks on 96 panels. The [check](../toolchain/learn/induction/multiple-check.sh) passed with the pinned seed, sanitizers and a two-stage rebuilt seed. This removes the last Rust example in the crate. |
 | Learn integration target `tests/memory.rs` | [Public client](../toolchain/learn/memory/study.mkt), [fitter](../toolchain/learn/memory/memory.mkt), [predictor](../toolchain/learn/memory/model.mkt) and [refusals](../toolchain/learn/memory/refusals.mkt) | The [check](../toolchain/learn/memory/check.sh) reproduced all 4,096 arbitrary labels on twelve inputs, rejected conflicting labels and invalid teacher answers, and passed with the pinned seed, sanitizers and a two-stage rebuilt seed. |
 | Learn `memory/tests.rs` and its registration | [Memory tests](../toolchain/learn/memory/study.mkt) and [input streams](../toolchain/learn/memory/fixtures.mkt) | All four cases passed in the seed and sanitized builds. They check the exact split at 1,000,003, a complete 256-entry table, a hidden exception at 197 and both operand orders of a guarded mask with 1,024 fresh rows each. The history of teacher calls and predictions matched the stored checksums. |
@@ -1186,6 +1186,18 @@ shift relations or a full refit.
 Run `SANITIZE=1 sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed`
 to check the [two wide](../toolchain/learn/induction/wide.txt) and
 [four multiple-exception reports](../toolchain/learn/induction/multiple.txt).
+
+The [quarter-split regression](../toolchain/learn/induction/bit_sweep.mkt)
+checks 48 points across 16-, 32- and 64-bit domains. It reflects the
+lane before multiplying by the step so a 64-bit endpoint fits in a word.
+The [paired probe](../toolchain/learn/induction/bit.mkt) checks the first
+field's query order at widths 32 and 64. It rejects width 16, so the
+smaller case exercises the sweep stages with a 32-bit carrier. The
+single-field callback in the Rust induction library remains separate.
+The ordinary and checked builds passed all 100 module tests. Moving a
+reflected quarter by one input in each width separately caused each
+checked build to reject the change.
+
 The wide study compares the checked teacher graph, a typed function and
 an independent reference for every training, probe and panel label.
 All 960 original rows matched in the 1,056-row parity run. Two automatic
@@ -1202,6 +1214,12 @@ automatic refits exhausted the work budget and returned no model.
 All 224 common rows matched when the bit controls were enabled.
 Full feedback and parity each passed all 2,643,456 checks on the 512
 additional teachers. The focused seed-2049 replay matched both rows.
+The [revised sweep](learn-adaptive.md#six-hidden-pairs-and-a-shorter-sweep)
+used 509,112 calls and 148,828 parity bits on those 512 teachers.
+The ordinary and checked builds produced identical `--fresh` reports.
+On `--twenty-one-six`, the checked build reproduced all six published
+parity results with 38,734 calls and 37,897 bits, and all six full
+feedback results with 8,807 calls and 36,779 orderings.
 
 Validating each fitted instruction graph once per panel and reusing the
 evaluation workspace reduced median user CPU time for `--fresh` from
@@ -1210,15 +1228,24 @@ macOS at `-O2`. All six CSV reports matched byte for byte.
 
 Run `sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed --archive`
 to compare every archive report with the saved counts and checksums.
-The default check runs the module tests, argument refusals and five
-representative sweeps. The archive covers 69,888 distinct teachers.
-Each of the 123 focused replays reproduced both comparison rows from
-the unfiltered sweep.
+The rebuilt seed passed the full check and the sanitized default run.
+Both passed all 100 module tests and 12 argument refusals.
+The 80 sweeps cover 69,888 distinct teachers. Including the wide,
+multiple and fresh controls brings the total to 70,528. Full feedback
+passed every panel in 80,362,333 calls. Parity used 103,326,208 calls
+and missed 16 of 364,033,184 predictions across seven panels. The
+check excludes the 123 focused replays from these totals and compares
+each replay with its two original policy rows.
+
+At `7c7a4a633`, the two-stage rebuilt seed passed the full check.
+The default check passed 97 module tests, 12 argument refusals and
+five representative sweeps with and without address and undefined-behavior
+sanitizers. That archive covered 61,440 distinct teachers. Each of the
+111 focused replays reproduced both comparison rows from the unfiltered sweep.
 An independent roster from [the CLI study](../examples/learn-general/adaptive.py)
 matched the teacher families, seeds, widths and order. Through the
 eighteenth validation the 58,624 panels reproduced the published
 66,810,031 full-feedback calls after excluding the separate controls.
-The new Makoto checksums record the current parity schedule.
 
 The [Kamotsu command](../crates/kamotsu/src/commands/learn/bit_tree.rs)
 still needs the Rust [induction library](../crates/makoto-learn/src/induction.rs)
@@ -1526,21 +1553,21 @@ done | awk -F/ '
 
 ## Snapshot and general toolchain ports
 
-**The clean snapshot bootstrap fails.** `sh toolchain/bootstrap.sh --snapshot`
-stops where it compares the C from the [packed seed](../toolchain/seed.c.gz)
-with the C from the current [compiler sources](../toolchain/src). Those
-sources have changed since `428ffe0e2`, and the seed and its
-[qualification](../toolchain/seed.qualification) have not. The
-qualification covers input `d8d5b499…`. The current input is `5aa1ef36…`.
+**The packed seed matches the current compiler sources.** The
+[qualification](../toolchain/seed.qualification) covers their input,
+`d91738fb…`. On macOS the [packed seed](../toolchain/seed.c.gz)
+regenerated its own C from the [compiler sources](../toolchain/src), and
+two further generations had identical C and executable bytes.
 
-- A refresh needs a new seed from `--seed PATH` and proofs for the
-  current compiler input. `--qualify` and `--from-kamotsu` get those
+- This covers `sh toolchain/bootstrap.sh --snapshot` up to its generation
+  comparison. No run of the complete bootstrap or the standalone kit is
+  recorded for these sources yet.
+- The patched compilers under [`maintainer`](../toolchain/maintainer/README.md)
+  start from the same input.
+- Changing the compiler sources again needs a new seed from `--seed PATH`
+  and proofs for the new input. `--qualify` and `--from-kamotsu` get those
   proofs from the Rust `kamotsu`, so they need the Makoto proof search
   and verifier first. Don't edit either pin to get past the comparison.
-- Until then these cannot pass: the clean snapshot bootstrap, the
-  standalone kit, and the patched compilers under
-  [`maintainer`](../toolchain/maintainer/README.md) that name `5aa1ef36…`
-  as their baseline.
 
 These parts of the general toolchain are being ported. **None of them has
 retired a Rust file yet**, because `kamotsu` and `makotoc` still link the

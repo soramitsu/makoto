@@ -913,11 +913,14 @@ search.
 | Full orderings | 512/512 | 1,664/1,664 | 584,046 |
 | Guided | 512/512 | 1,664/1,664 | 483,968 |
 
-The [current results](../toolchain/learn/induction/multiple.txt) include
-the later refinements to the [one-bit sweep](../toolchain/learn/induction/bit_sweep.mkt).
-On the same 512 teachers it used 509,112 calls and 148,828 bits. Full
-feedback reproduced the 584,046 calls above. Both policies passed all
-2,643,456 checks. The current parity replay of seed 2049 used 1,173 calls
+At `7c7a4a633`, the [one-bit sweep](../toolchain/learn/induction/bit_sweep.mkt)
+used 509,485 calls and 149,201 bits on the same 512 teachers. The
+[revised schedule](#six-hidden-pairs-and-a-shorter-sweep) used
+[509,112 calls and 148,828 bits](../toolchain/learn/induction/multiple.txt).
+Only three parity rows changed. The 32-bit seeds 2004 and 2017 saved
+62 and 207 calls respectively. The 64-bit seed 2029 saved 104 calls.
+Full feedback reproduced the 584,046 calls above. Both policies passed
+all 2,643,456 checks. The parity replay of seed 2049 used 1,173 calls
 and 1,036 bits. The earlier tables retain their original build results.
 
 #### Compiled preview for the missed teacher
@@ -4508,6 +4511,36 @@ measure agreement on the tested inputs.
 
 ### Recovering eleven hidden pairs
 
+#### Earlier Makoto replay at `7c7a4a633`
+
+The [Makoto study](../toolchain/learn/induction/multiple.mkt) advanced each
+coordinate stream across both widths before selecting a focused panel.
+The eleven teachers missed by build `8081edca` passed in both modes.
+The `--eighteen-eleven` replay used 71,562 calls and 66,193 bits for
+parity and 12,587 calls and 37,890 orderings for full feedback.
+
+| Panels | Checks per policy | Parity exact | Parity calls | Full feedback exact | Full feedback calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paired and held through the eighteenth validation | 302,553,984 | 58,624/58,624 | 87,929,280 | 58,624/58,624 | 66,810,031 |
+| Nineteenth holdout and validation | 14,532,864 | 2,813/2,816 | 4,227,670 | 2,816/2,816 | 3,207,901 |
+
+Each of the three parity misses in `--nineteen-holdout` left two
+incorrect predictions. They occurred at 64-bit seeds 130023 and
+131079 and 32-bit seed 131024. All three used four isolated guards.
+The historical report retains these failures. Read it with
+`git show 7c7a4a633:selfhost/learn/induction/archive.txt`.
+These checks measure agreement on the panels. They do not qualify
+source proofs or releases.
+
+The table counts each panel once. It excludes the 111 focused replays
+and the separate wide, multiple and fresh controls. Adding back the
+99,283, 36,505 and 584,046 full-feedback calls for those controls
+recovers the [earlier 67,529,865-call total](#query-costs-across-59264-panels)
+through the eighteenth validation. Later schedules changed parity costs
+and recovered the three misses.
+
+#### How the probes recovered the eleven teachers
+
 The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
 recovered all eleven teachers missed by build `8081edca`. On each
 teacher, two comparisons changed between adjacent probes, so the
@@ -5743,10 +5776,12 @@ sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed > labe
 sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed
 ```
 
-The last check includes five representative sweeps. To check all 80
-sweeps and compare the 123 focused replays with their parent panels,
-append `--archive` after the seed path. The full check runs four
-independent processes. See the [expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
+The last check includes five representative sweeps. Append `--archive`
+after the seed path to run all 80 sweeps in four processes. The full
+check compares both rows of each of 123 focused replays with their
+parent panels. It excludes these replays when checking the
+[combined results](#query-costs-across-70528-panels). See the
+[expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
 
 For individual reports, choose an unused output path for the executable.
 
