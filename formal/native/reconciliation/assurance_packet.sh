@@ -107,7 +107,7 @@ packet_record "$rows" restored "$before" "$tree"
 driver=formal/native/reconciliation/semantics_packet
 kind=py
 shell_driver=$(jq --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.json")
-[ "$shell_driver" != true ] || kind=sh
+case $shell_driver in true) kind=sh ;; false) ;; *) packet_die 'cannot find the parent verifier' ;; esac
 (
     cd "$tree" || exit 1
     set -- PATH="${PATH:-}" TMPDIR="$work"
@@ -120,4 +120,4 @@ shell_driver=$(jq --arg name "$driver.sh" '.source_files | has($name)' "$before/
     fi
 ) || packet_die 'the parent packet no longer verifies'
 echo 'Verified the refinement, body, runtime and Core proofs, the validator repair and the previous packet. Assurance S0.'
-finished=yes
+packet_done

@@ -212,7 +212,54 @@ reseal "$packet"
 refuse 1 'changed source src/x5' $assurance "$packet"
 back "$packet/superseded/src/x5"
 cp "$work/sums" "$packet/SHA256SUMS"
+
+# A jq that ends with status 0 and prints nothing must not make a check
+# disappear. Silence the first call of each kind, one per run. A kind that
+# an earlier driver showed is not repeated.
+mkdir "$work/quiet"
+: >"$work/quiet/sh"
+: >"$work/quiet/bash"
+cat >"$work/quiet/jq" <<END
+#!/bin/sh
+key=
+for arg do
+    case \$arg in /*|[0-9]*) ;; *) key="\$key \$arg" ;; esac
+done
+printf '%s' "\$key" | cksum >>"$work/quiet/calls"
+[ "\$(wc -l <"$work/quiet/calls")" -ne "\$(cat "$work/quiet/silent")" ] || exit 0
+exec "$(command -v jq)" "\$@"
+END
+chmod +x "$work/quiet/jq"
+quieted=0
+silent_jq() { # DRIVER ARGUMENTS
+    driver=$1
+    shift
+    for shell in sh bash; do
+        : >"$work/quiet/calls"
+        echo 0 >"$work/quiet/silent"
+        PATH="$work/quiet:$PATH" "$shell" "$native/$driver" "$@" >/dev/null
+        [ -s "$work/quiet/calls" ] || { echo "no call of jq in $driver $*" >&2; exit 1; }
+        awk -v known="$work/quiet/$shell" 'BEGIN { while ((getline line <known) > 0) seen[line] = 1 }
+            !seen[$0]++ { print NR }' "$work/quiet/calls" >"$work/kinds"
+        cat "$work/quiet/calls" >>"$work/quiet/$shell"
+        while read -r call; do
+            : >"$work/quiet/calls"
+            echo "$call" >"$work/quiet/silent"
+            if PATH="$work/quiet:$PATH" "$shell" "$native/$driver" "$@" >"$work/out" 2>"$work/err" </dev/null; then
+                echo "accepted a run of $shell $driver $* without the answer $call of jq" >&2
+                exit 1
+            fi
+            [ "$(wc -l <"$work/quiet/calls")" -ge "$call" ] || { echo "no call $call of jq in $driver $*" >&2; exit 1; }
+            quieted=$((quieted + 1))
+        done <"$work/kinds"
+    done
+}
+silent_jq $semantics --stage retry "$(at retry)" --jobs 1
+silent_jq $semantics --stage effects "$own"
+silent_jq $semantics "$(at semantics)" --jobs 1
+silent_jq $assurance "$packet" --jobs 1
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'a silent jq left temporary files' >&2; exit 1; }
 diff "$here/calls.txt" "$work/calls.txt" >&2
 diff "$here/output.txt" "$work/output.txt" >&2
-echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes, $replaced of them with a silent reader."
+echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes, $replaced of them with a silent reader. Refused $quieted runs with a silent jq."
 finished=yes

@@ -3,10 +3,19 @@
 s1=$root/formal/lean/audit/S1
 proofs=$root/formal/lean/audit/NativeProof
 unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
+# shellcheck source=formal/native/reconciliation/json_host.sh
+. "$here/json_host.sh"
 
 packet_broken=': line [0-9]+: .*(unbound variable|parameter null or not set|syntax error|unexpected EOF|bad substitution)'
 
 packet_die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# packet_done ends a complete run. An earlier step may have failed where the
+# shell ignores it.
+packet_done() {
+    [ ! -e "$work/broken" ] || packet_die 'an earlier step failed'
+    finished=yes
+}
 
 # packet_reader PACKAGE: print the path of a native reader. A variable with
 # the name of the package in upper case selects an executable. Otherwise
@@ -140,11 +149,11 @@ packet_jobs() {
     packet_max=$2
     packet_call=$3
     packet_phase=0
-    packet_phases=$(jq length "$packet_plan")
-    case $packet_phases in '' | *[!0-9]*) packet_die 'missing schedule' ;; esac
+    packet_phases=$(json_number length "$packet_plan") || packet_die 'missing schedule'
     packet_state=$(mktemp -d "$work/jobs.XXXXXXXX")
     while [ "$packet_phase" -lt "$packet_phases" ]; do
-        packet_groups=$(jq --argjson p "$packet_phase" '.[$p] | length' "$packet_plan")
+        packet_groups=$(json_number --argjson p "$packet_phase" '.[$p] | length' "$packet_plan") ||
+            packet_die 'missing schedule'
         packet_pids=
         packet_job=0
         while [ "$packet_job" -lt "$packet_max" ] && [ "$packet_job" -lt "$packet_groups" ]; do
@@ -169,10 +178,11 @@ packet_worker() {
         [ ! -e "$packet_state/failed" ] || exit 1
         if mkdir "$packet_state/$packet_phase.$packet_group" 2>/dev/null; then
             packet_step=0
-            packet_steps=$(jq --argjson p "$packet_phase" --argjson g "$packet_group" '.[$p][$g] | length' "$packet_plan")
+            packet_steps=$(json_number --argjson p "$packet_phase" --argjson g "$packet_group" \
+                '.[$p][$g] | length' "$packet_plan") || exit 1
             while [ "$packet_step" -lt "$packet_steps" ]; do
                 packet_list=$(jq -r --argjson p "$packet_phase" --argjson g "$packet_group" \
-                    --argjson s "$packet_step" '.[$p][$g][$s] | @sh' "$packet_plan")
+                    --argjson s "$packet_step" '.[$p][$g][$s] | @sh' "$packet_plan") || exit 1
                 eval "set -- $packet_list"
                 "$packet_call" "$@"
                 packet_step=$((packet_step + 1))

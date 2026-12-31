@@ -23,7 +23,7 @@ sha() { sums "$1" | cut -d' ' -f1; }
 native=repo/formal/native/reconciliation
 lean=repo/formal/lean/audit
 mkdir -p $native/packets $native/packet_records $lean/NativeProof repo/docs repo/formal/ledger repo/calls
-cp "$from/packet_host.sh" "$from/semantics_packet.sh" "$from/assurance_packet.sh" $native/
+cp "$from/packet_host.sh" "$from/json_host.sh" "$from/semantics_packet.sh" "$from/assurance_packet.sh" $native/
 cp "$from"/packets/*.json $native/packets/
 cp commands.json $native/packet_records/
 for reader in packets packet_records sail_archive effect_index; do

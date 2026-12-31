@@ -29,6 +29,7 @@ dispatch() { "$shell" "$here/dispatch_audit.sh" "$@"; }
 terminal() { "$shell" "$here/terminal_boot.sh" "$@"; }
 archive() { "$shell" "$here/dispatch_archive.sh" "$@"; }
 
+jq_path=$(command -v jq)
 mkdir empty
 for shell in sh bash; do
 refuse_dispatch() { text=$1; shift; expect 2 "dispatch_audit.sh: $text" dispatch "$@"; }
@@ -73,6 +74,16 @@ refuse_terminal 'supply --objects FIXED NO_FOLD and add STOCK for --registers' -
     --arm empty --objects one two --out new
 refuse_terminal '--jobs takes a number from 1 to 5' --calls --packet empty --arm empty --jobs 6 --out new
 refuse_terminal 'unexpected build inputs' --flags --packet empty --arm empty --lean-bin empty --archive empty
+# Only the flags and the feature bank may trust a completed build. All other
+# modes build their parents again.
+for mode in --calls --retry --barriers --edges --registers --feature-trials --matrix; do
+    refuse_terminal '--checked belongs to --flags and --feature-bank' "$mode" --packet empty --arm empty \
+        --checked empty --out new
+done
+refuse_terminal '--checked belongs to --flags and --feature-bank' --packet empty --arm empty --checked empty --out new
+refuse_terminal 'supply --lean-bin --object --gmp' --flags --packet empty --arm empty --checked empty --out new
+refuse_terminal 'unexpected build inputs' --feature-bank --packet empty --arm empty --flag-archive empty \
+    --dimensions empty --checked empty --archive empty
 refuse_archive 'supply the packet'
 refuse_archive 'supply the packet' --condition empty
 refuse_archive 'unexpected argument other' empty other
@@ -206,6 +217,82 @@ echo '{"A":"one"}' >"$work/logs"
 echo '{"A":"one"}' >"$work/prior"
 echo '{"New":"text"}' >"$work/new"
 dispatch_added "$work/logs" "$work/prior" "$work/new" "$work/added" 'changed parent '
+dispatch_done
+END
+# A jq that ends with status 0 and prints nothing must not make a check
+# disappear. Silence each call in turn. The case ends with status 1 each time.
+mkdir -p quiet
+cat >quiet/jq <<END
+#!/bin/sh
+echo call >>'$test_work/calls'
+[ "\$(wc -l <'$test_work/calls')" -ne "\$JQ_SILENT" ] || exit 0
+exec '$jq_path' "\$@"
+END
+chmod +x quiet/jq
+silent_jq() { # CALLS: the case is on the standard input
+    { cat prelude; cat; } >case.sh
+    : >calls
+    expect 0 '' env PATH="$test_work/quiet:$PATH" JQ_SILENT=0 "$shell" case.sh
+    calls=$(wc -l <calls)
+    [ "$calls" -eq "$1" ] || fail "jq ran $calls times instead of $1"
+    while [ "$calls" -gt 0 ]; do
+        : >calls
+        expect 1 '' env PATH="$test_work/quiet:$PATH" JQ_SILENT="$calls" "$shell" case.sh
+        [ "$(wc -l <calls)" -ge "$calls" ] || fail "jq call $calls did not run"
+        calls=$((calls - 1))
+    done
+}
+silent_jq 10 <<'END'
+root=$work
+. "$here/packet_host.sh"
+echo '[[[["a","1"],["b","2"]],[["c","3"]]],[[["d","4"]]]]' >"$work/plan"
+each() { printf '%s\n' "$*" >>"$work/ran"; }
+packet_jobs "$work/plan" 1 each
+[ "$(cat "$work/ran")" = "$(printf 'a 1\nb 2\nc 3\nd 4')" ] || proof_die 'missing check'
+packet_done
+END
+silent_jq 6 <<'END'
+echo '{"B":"two","A":"one","New":"x"}' >"$work/logs"
+echo '{"A":"one","B":"two"}' >"$work/prior"
+echo '{"New":"text"}' >"$work/new"
+dispatch_added "$work/logs" "$work/prior" "$work/new" "$work/added" 'changed parent '
+mkdir "$work/modules"
+dispatch_modules "$work/prior" "$work/modules"
+dispatch_done
+END
+# An argument or a here document hides the status. The end of the run still
+# refuses it, and no output is published.
+silent_jq 2 <<'END'
+out=unpublished
+dispatch_stage
+echo '["a","b"]' >"$work/list"
+while read -r name; do echo "$name" >>"$work/names"; done <<LIST
+$(jq -r '.[]' "$work/list")
+LIST
+echo "$(jq length "$work/list") names" >"$work/out/report"
+dispatch_publish 'report ready'
+rm -r "$out"
+dispatch_done
+END
+[ ! -e unpublished ] || fail 'published a run with a silent jq'
+operation 1 'no count from jq' <<'END'
+echo '{"a":"x"}' >"$work/value"
+count=$(json_number .a "$work/value")
+dispatch_done
+END
+operation 1 'no answer from jq' <<'END'
+echo '[]' >"$work/value"
+jq -r '.[]' "$work/value" >"$work/list"
+dispatch_done
+END
+# The negative answer of jq -e is no failure of the run. An error is one.
+operation 0 '' <<'END'
+if jq -en false >"$work/answer"; then exit 4; fi
+[ "$(cat "$work/answer")" = false ]
+dispatch_done
+END
+operation 1 'an earlier step failed' <<'END'
+if jq . "$work/absent" 2>/dev/null; then exit 4; fi
 dispatch_done
 END
 # The last line of a check is printed. The counter prints its summary, and
@@ -494,6 +581,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 228 ] || fail "ran $total cases"
+[ "$total" = 298 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes

@@ -34,7 +34,8 @@ usage: terminal_boot.sh [MODE] --packet DIR (--archive DIR | --out DIR) [OPTION]
   A new run takes, as its mode needs them: --lean-bin DIR --gmp PREFIX
   --clang FILE --jobs 1..5 --object FILE, or --objects FIXED NO_FOLD
   [STOCK] in the place of --object.
-  --checked DIR trusts the local parent objects of a completed build.
+  --flags and --feature-bank also take --checked DIR. It trusts the local
+  parent objects of a completed build. All other modes build every parent.
 END
 }
 bad() { usage >&2; printf 'terminal_boot.sh: %s\n' "$*" >&2; exit 2; }
@@ -87,6 +88,10 @@ done
 [ -n "$packet" ] || bad 'supply --packet'
 if [ -n "$out" ] && [ -n "$archive" ]; then bad 'use one of --out and --archive'; fi
 [ -n "$out$archive" ] || bad 'supply --out or --archive'
+case $mode in
+    flags|feature-bank) ;;
+    *) [ -z "$checked" ] || bad '--checked belongs to --flags and --feature-bank' ;;
+esac
 need() { # NAMES VALUE...
     names=$1
     shift
@@ -228,12 +233,13 @@ queries() { # queries|unconditional: write queries.json
 }
 
 # lean_modules PARENT.json PRIOR.json MODULES.json OUTPUT.json REASON
-# Check the new modules after their parents, and the parent logs again.
+# Check the new modules after their parents, and the parent logs again. The
+# parents may be none.json.
 lean_modules() {
     if [ -n "$checked" ]; then checked_modules "$1" "$3" "$4"; return; fi
     proof_lean "$lean_bin"
     mkdir "$work/modules"
-    dispatch_modules "$1" "$work/modules"
+    [ "$1" = "$work/none.json" ] || dispatch_modules "$1" "$work/modules"
     dispatch_modules "$3" "$work/modules"
     proof_replay "$work/modules" "$work/proof" "$jobs"
     dispatch_logs "$work/proof" >"$work/built.json"
@@ -382,7 +388,7 @@ retry_inputs() {
 verified_retry() {
     retry_inputs
     dispatch_read "$work/retry.json" "$arm/compiler/retry/report.json" 1048576 "$(dispatch_pin retry)"
-    jq -ej .log "$work/retry.json" >"$work/log" || proof_die 'changed parent theorem'
+    proof_value "$work/retry.json" /log >"$work/log" || proof_die 'changed parent theorem'
     proof_call "$work/tmp/reply" terminal_group retry-claims "$work/body" "$work/log"
     jq -c --rawfile log "$work/log" '.log = $log' "$work/meta.json" >"$work/tmp/meta"
     dispatch_same "$work/tmp/meta" "$work/retry.json" 'changed parent theorem'
@@ -408,7 +414,7 @@ proofs() {
         proof_call "$work/tmp/reply" terminal_group call-claims "$work/extra.json"
         jq -c --slurpfile logs "$work/extra.json" '.results = $logs[0]' "$work/meta.json" >"$work/result.json"
     else
-        jq -ej .RetryCases "$work/extra.json" >"$work/log"
+        proof_value "$work/extra.json" /RetryCases >"$work/log" || exit 1
         proof_call "$work/tmp/reply" terminal_group retry-claims "$work/body" "$work/log"
         jq -c --rawfile log "$work/log" '.log = $log' "$work/meta.json" >"$work/result.json"
     fi
@@ -500,7 +506,7 @@ boot() {
     proof_call "$work/body" terminal_group boot "$work/source.json" "$work/examples.json"
     if [ -n "$archive" ]; then
         dispatch_read "$work/stored" "$archive/report.json" 1048576 "$(dispatch_pin boot)"
-        jq -ej .log "$work/stored" >"$work/log" || proof_die 'changed terminal boot audit'
+        proof_value "$work/stored" /log >"$work/log" || proof_die 'changed terminal boot audit'
         dispatch_json .build "$work/stored" >"$work/build.json"
         dispatch_read "$work/observed" "$archive/observed.json" 2097152
         member TerminalBoot.lean 1048576 "$work/body" 'wrong boot cases'
@@ -513,7 +519,7 @@ boot() {
         dispatch_pretty "$work/observed.json" "$work/observed"
         jq -Rsc '{TerminalBoot: .}' "$work/body" >"$work/new.json"
         lean_modules "$work/parent.json" "$work/prior.json" "$work/new.json" "$work/extra.json" 'different parent results'
-        jq -ej .TerminalBoot "$work/extra.json" >"$work/log"
+        proof_value "$work/extra.json" /TerminalBoot >"$work/log" || exit 1
     fi
     step_control abi "$work/model.c" >"$work/header" || exit 1
     proof_call "$work/driver" terminal_group driver "$here/thumb_machine.c"
@@ -868,7 +874,6 @@ registers() {
     done
     if [ -n "$out" ]; then
         echo '{}' >"$work/none.json"
-        checked=
         lean_modules "$work/none.json" "$work/none.json" "$work/new.json" "$work/logs.json" 'different parent reports'
     fi
     checks=$(dispatch_verified "$work/new.json" "$work/logs.json")
@@ -990,8 +995,12 @@ trees() {
     done
     jq -cs . "$work/requests" >"$work/requests.json"
     step_control batch "$work/requests.json" >"$work/answers.json" || exit 1
-    jq -r 'map(select(.[0] | not) | .[1])[0] // empty' "$work/answers.json" >"$work/tmp/refusal"
-    if [ -s "$work/tmp/refusal" ]; then proof_told "$work/tmp/refusal"; exit 1; fi
+    jq -c 'map(select(.[0] | not) | .[1])' "$work/answers.json" >"$work/tmp/refused"
+    if [ "$(cat "$work/tmp/refused")" != '[]' ]; then
+        jq -r '.[0]' "$work/tmp/refused" >"$work/tmp/refusal"
+        proof_told "$work/tmp/refusal"
+        exit 1
+    fi
     # shellcheck disable=SC2086
     step_list $wrappers >"$work/tmp/names"
     jq -c --slurpfile names "$work/tmp/names" 'map(.[1][0]) as $trees |

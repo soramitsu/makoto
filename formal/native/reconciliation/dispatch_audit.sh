@@ -475,7 +475,7 @@ retail() {
     if [ -n "$out" ]; then
         proof_lean "$lean_bin"
         if [ -n "$prior" ]; then
-            trusted=$(jq length "$work/parents.json")
+            trusted=$(json_number length "$work/parents.json")
             warm
         else
             branch_replay "$work/all.json" "$work/lean" "$jobs" "$work/replayed.json" >"$work/tmp/progress"

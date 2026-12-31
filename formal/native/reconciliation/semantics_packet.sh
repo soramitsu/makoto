@@ -99,11 +99,12 @@ done <"$work/chain"
 effect_inventory() {
     effects=$(packet_reader effect_index)
     set --
-    count=$(jq '.effects | length' "$pins")
+    count=$(json_number '.effects | length' "$pins")
     n=0
     while [ "$n" -lt "$count" ]; do
-        eval "$(jq -r --argjson n "$n" '.effects[$n] | "e_stage=\(.[0] | @sh) e_path=\(.[1] | @sh)
-            e_pin=\(.[2] | @sh) e_first=\(.[3] | @sh) e_second=\(.[4] | @sh)"' "$pins")"
+        row=$(jq -r --argjson n "$n" '.effects[$n] | "e_stage=\(.[0] | @sh) e_path=\(.[1] | @sh)
+            e_pin=\(.[2] | @sh) e_first=\(.[3] | @sh) e_second=\(.[4] | @sh)"' "$pins")
+        eval "$row"
         dir=$(at "$e_stage")/$e_path
         packet_checked "$rows" folder "$dir" "$e_pin" 16777216
         set -- "$@" "$dir/$e_first.json" "$dir/$e_second.json"
@@ -161,4 +162,4 @@ for now in $stages; do
     packet_jobs "$work/plan" "$jobs" step
 done
 jq -r --arg s "$stage" '.[$s].summary' "$manifest"
-finished=yes
+packet_done

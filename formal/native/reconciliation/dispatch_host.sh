@@ -3,6 +3,8 @@
 # own every parsed source, comparison and report byte. These functions
 # authenticate the inputs, pass them on in their recorded order and start
 # Clang. The digests are in dispatch_pins.json.
+# shellcheck source=formal/native/reconciliation/json_host.sh
+. "$here/json_host.sh"
 
 # dispatch_start creates the private folder of proof_start. A run counts as
 # success only after dispatch_done: macOS /bin/sh ends with status 0 after an
@@ -31,7 +33,7 @@ dispatch_hex() {
 }
 dispatch_sound() {
     [ ! -e "$work/unread" ] || proof_die 'missing digest'
-    # The mark of proof_fail.
+    # The mark of proof_fail and jq.
     [ ! -e "$work/broken" ] || proof_die 'an earlier step failed'
 }
 
@@ -385,9 +387,10 @@ dispatch_compiler() {
 # a space gets the name of the first changed parent.
 dispatch_added() {
     dispatch_changed=$(jq -nr --slurpfile logs "$1" --slurpfile prior "$2" \
-        '[$prior[0] | to_entries[] | select($logs[0][.key] != .value) | .key][0] // empty')
-    if [ -n "$dispatch_changed" ]; then
-        case $5 in *' ') proof_die "$5$dispatch_changed" ;; *) proof_die "$5" ;; esac
+        '[$prior[0] | to_entries[] | select($logs[0][.key] != .value) | .key] |
+            if length == 0 then "none" else "first \(.[0])" end') || exit 1
+    if [ "$dispatch_changed" != none ]; then
+        case $5 in *' ') proof_die "$5${dispatch_changed#first }" ;; *) proof_die "$5" ;; esac
     fi
     jq -en --slurpfile logs "$1" --slurpfile prior "$2" --slurpfile modules "$3" \
         '($logs[0] | keys) == ($prior[0] + $modules[0] | keys)' >/dev/null || proof_die 'different parent reports'
