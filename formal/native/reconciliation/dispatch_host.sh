@@ -1,5 +1,5 @@
 # Shell operations shared by the dispatch and terminal drivers. Source this
-# file after proof_host.sh and call proof_start first. The Makoto readers
+# file after proof_host.sh and step_host.sh and call proof_start first. The Makoto readers
 # own every parsed source, comparison and report byte. These functions
 # authenticate the inputs, pass them on in their recorded order and start
 # Clang. The digests are in dispatch_pins.json.
@@ -45,8 +45,9 @@ dispatch_answer() {
 # in OUTPUT and returns 0 when the edit was accepted and 1 when a reader
 # refused it. Only dispatch_output reports a refusal, with status 4. Every
 # other failure is an error of the run and ends the driver: a reader that is
-# missing or was stopped, a failed copy, a reply that was not written. The
-# shell does not stop at a failed step here, so each step of COMMAND must.
+# missing, was stopped or ran out of room, a failed copy, a reply that was
+# not written. The shell does not stop at a failed step here, so each step
+# of COMMAND must.
 dispatch_trial() {
     dispatch_reason=$1
     shift
@@ -54,7 +55,7 @@ dispatch_trial() {
     (dispatch_refusal=4; "$@") 2>"$dispatch_reason" || dispatch_code=$?
     case $dispatch_code in
         0) return 0 ;;
-        4) [ ! -s "$dispatch_reason" ] || return 1 ;;
+        4) if (step_judged "$dispatch_reason"); then return 1; fi ;;
     esac
     cat "$dispatch_reason" >&2
     proof_die 'cannot test an edit'
@@ -83,14 +84,9 @@ dispatch_output() {
             echo "$dispatch_code" >"$work/tmp/ended"
     } 3>&1 | cat >"$dispatch_reply" || proof_die "cannot keep the reply of $dispatch_package"
     dispatch_code=$(cat "$work/tmp/ended")
-    dispatch_why=$(cat "$work/tmp/why")
     case $dispatch_code in
         0) ;;
-        1)
-            cat "$work/tmp/why" >&2
-            # The step reader has no reason for a file that it cannot write.
-            [ "$dispatch_why" != 'invalid request or input' ] || exit 1
-            exit "${dispatch_refusal:-1}" ;;
+        1) cat "$work/tmp/why" >&2; exit "${dispatch_refusal:-1}" ;;
         *) cat "$work/tmp/why" >&2; proof_die "$dispatch_package ended with status ${dispatch_code:-unknown}" ;;
     esac
 }
@@ -335,6 +331,7 @@ dispatch_machine() {
             sail.c sail_failure.c sail_config.c cJSON.c "$dispatch_object" -L "$dispatch_gmp/lib" -lgmp -lz \
             -o "$dispatch_program"
     ) || proof_die 'cannot link the reset machine'
+    [ -x "$work/enter" ] || step_timer
 }
 
 # dispatch_added LOGS PRIOR MODULES OUTPUT REASON writes the logs of the new
@@ -351,14 +348,10 @@ dispatch_added() {
     jq -c --slurpfile prior "$2" 'with_entries(select(.key as $name | $prior[0] | has($name) | not))' "$1" >"$4"
 }
 
-# dispatch_timed SECONDS COMMAND... replaces a subshell by a program that ends
-# after so much processor time. Its status is then 152, which is an error of
-# the run and never an observation.
-dispatch_timed() {
-    ulimit -t "$1" || exit 1
-    shift
-    exec "$@"
-}
+# dispatch_timed SECONDS PROGRAM ARGUMENT... replaces a subshell by a program
+# that ends after so many seconds. Its status is then 142, which is an error
+# of the run and never an observation. dispatch_machine builds the launcher.
+dispatch_timed() { exec "$work/enter" --seconds "$@"; }
 
 # dispatch_signal STATUS prints the exit code as the reports record it. A
 # signal is a negative number.

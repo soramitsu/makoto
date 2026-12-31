@@ -457,7 +457,7 @@ terminal_runs() { # DIRECTORY EXAMPLES.json OUTPUT.json
             # shellcheck disable=SC2086
             (cd "$1" && dispatch_timed 60 ./machine ${row% *} "$flags") </dev/null \
                 >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
-            [ "$code" != 152 ] || proof_die "time limit in $name"
+            [ "$code" != 142 ] || proof_die "time limit in $name"
             [ "$code" = 0 ] || code=$(dispatch_signal "$code")
             printf '%s\036%s\036' "$name" "$code" >"$work/tmp/head"
             cat "$work/tmp/head" "$work/tmp/stderr" "$work/separator" "$work/tmp/stdout" "$work/separator" \
@@ -608,7 +608,7 @@ barriers() {
         lean_modules "$work/parent.json" "$work/prior.json" "$work/barrier.json" "$work/logs.json" 'changed parent '
         jq -ej .BarrierEdits "$work/all.json" >"$work/proof/BarrierEdits.lean"
         code=0
-        (cd "$work/proof" && dispatch_timed 240 env LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 \
+        (cd "$work/proof" && dispatch_timed 240 /usr/bin/env LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 \
             "$lean/lean" -j1 -s131072 BarrierEdits.lean) >"$work/edits.log" 2>"$work/tmp/stderr" </dev/null || code=$?
         [ "$code" = 1 ] && [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected Lean result for barrier controls'
     fi

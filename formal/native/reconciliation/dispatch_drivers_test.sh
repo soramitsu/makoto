@@ -107,6 +107,7 @@ set -eu
 [ -z "\${BASH_VERSION:-}" ] || set -o posix
 here='$here'
 . "\$here/proof_host.sh"
+. "\$here/step_host.sh"
 . "\$here/dispatch_host.sh"
 dispatch_start
 END
@@ -265,6 +266,10 @@ stand unwritten <<'END'
 echo 'invalid request or input' >&2
 exit 1
 END
+stand full <<'END'
+echo 'reader storage' >&2
+exit 1
+END
 stand empty <<'END'
 exit 0
 END
@@ -282,7 +287,7 @@ ulimit -t 1
 while :; do :; done
 END
 stand slow <<'END'
-awk 'BEGIN { while (i < 300000000) i++ }'
+exec awk 'BEGIN { while (i < 300000000) i++ }'
 END
 stand long <<'END'
 printf '%05000d' 0
@@ -298,8 +303,6 @@ controlled() { # STATUS TEXT: the same with the stand-in readers
 controlled 0 '' <<'END'
 if dispatch_trial "$work/refusal" dispatch_call "$work/reply" refuses "$work/input"; then exit 4; fi
 [ "$(cat "$work/refusal")" = 'changed value' ]
-if dispatch_trial "$work/refusal" dispatch_call "$work/reply" mute "$work/input"; then exit 4; fi
-[ "$(cat "$work/refusal")" = 'invalid Core inputs' ]
 dispatch_trial "$work/refusal" dispatch_call "$work/reply" accepts "$work/input"
 [ "$(cat "$work/reply")" = '["reply"]' ]
 dispatch_trial "$work/refusal" dispatch_output "$work/reply" empty "$work/input"
@@ -307,6 +310,10 @@ dispatch_trial "$work/refusal" true
 dispatch_done
 END
 # Outside a trial a refusal ends the driver with its own reason.
+controlled 1 'invalid Core inputs' <<'END'
+dispatch_call "$work/reply" mute "$work/input"
+dispatch_done
+END
 controlled 1 'changed value' <<'END'
 dispatch_call "$work/reply" refuses "$work/input"
 dispatch_done
@@ -318,6 +325,8 @@ END
 for step in 'dispatch_call "$work/reply" absent "$work/input"' \
     'dispatch_call "$work/reply" refuses "$work/absent"' \
     'dispatch_call "$work/reply" unwritten "$work/input"' \
+    'dispatch_call "$work/reply" mute "$work/input"' \
+    'dispatch_call "$work/reply" full "$work/input"' \
     'dispatch_call "$work/reply" empty "$work/input"' \
     'dispatch_call "$work/reply" usage "$work/input"' \
     'dispatch_call "$work/reply" killed "$work/input"' \
@@ -340,9 +349,11 @@ dispatch_done
 END
 # A program that takes too long ends at its limit with a status above 128.
 controlled 0 '' <<'END'
+clang=cc
+step_timer
 code=0
 (dispatch_timed 1 "$PROOF_READERS/slow") 2>"$work/tmp/stderr" || code=$?
-[ "$code" = 152 ]
+[ "$code" = 142 ]
 [ "$(dispatch_timed 5 "$PROOF_READERS/accepts")" = '["reply"]' ]
 dispatch_done
 END
@@ -363,6 +374,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 190 ] || fail "ran $total cases"
+[ "$total" = 196 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes
