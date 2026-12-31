@@ -78,13 +78,64 @@ if [ -n "$manifest" ]; then
     cmp "$manifest" "$work/manifest"
 else
     cp "$here/progress_index/schedule.json" "$work/schedule"
-    "$checker" plan "$work" > "$work/plan"
     stage=$tmp/proofs-${tmp##*-}
     printf '%s' "${stage##*/}" > "$work/generation"
     mkdir "$stage"
-    set -- "$work" "$stage"
-    if [ -n "$scalars" ]; then set -- "$@" "$scalars"; fi
-    "${PYTHON:-python3}" -IB "$here/acyclic_progress.py" --progress-observations "$@"
+    printf '%s' "$stage" > "$work/stage"
+    if [ -n "$scalars" ]; then
+        scalars=$(CDPATH='' cd "$scalars" && pwd -P)
+        native=$here/..
+        # shellcheck source=formal/native/release/literal_tools.sh
+        . "$here/literal_tools.sh"
+        MAKOTO_SLOT_CLAIMS=${MAKOTO_SLOT_CLAIMS:-$(literal_build release/slot_claims)}
+        export MAKOTO_SLOT_CLAIMS
+        "$MAKOTO_SLOT_CLAIMS" --catalog >"$work/catalog"
+    fi
+    printf '%s' "$scalars" >"$work/replay"
+    "$checker" prepare "$work" >"$work/plan"
+    "$checker" canonical "$work/core" >"$work/program"
+    export MAKOTO_IMAGE_READER=$reader
+
+    # The native planner supplies one NUL-separated argv per job. Each
+    # command checks its own evidence before returning to the schedule.
+    run_job() {
+        local file=$work/job-$1-$2 arg driver
+        local -a args
+        args=()
+        "$checker" "$1" "$work" "$2" >"$file" || return 1
+        while IFS= read -r -d '' arg; do args+=("$arg"); done <"$file"
+        set -- "${args[@]}"
+        driver=$1
+        shift
+        case $driver in
+            closed_calls) bash "$here/composition.sh" --closed "$@" ;;
+            acyclic_progress) bash "$here/acyclic_progress.sh" "$@" ;;
+            containers) sh "$here/containers.sh" "$@" >"$work/containers" ;;
+            sha_tests) sh "$here/../sha_wrappers/check.sh" "$@" >"$work/sha_tests" ;;
+            *) sh "$here/$driver.sh" "$@" ;;
+        esac
+    }
+    # The first thirteen jobs have no cross-dependencies. Drain both
+    # children on a failure before removing their shared private tree.
+    pids=()
+    drain() {
+        local pid status=0
+        for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+        pids=()
+        return "$status"
+    }
+    jq -er '.parallel | keys[]' "$work/plan" >"$work/parallel"
+    jq -er '.serial | keys[]' "$work/plan" >"$work/serial"
+    while IFS= read -r index; do
+        run_job parallel "$index" </dev/null >&2 &
+        pids+=("$!")
+        if [ "${#pids[@]}" = 2 ]; then drain; fi
+    done <"$work/parallel"
+    if [ "${#pids[@]}" != 0 ]; then drain; fi
+    while IFS= read -r index; do
+        run_job serial "$index" </dev/null >&2
+    done <"$work/serial"
+    "$checker" collect "$work" >"$work/checked"
     "$checker" fresh "$work" > "$tmp/progress.json"
 fi
 cmp "$image" "$work/image"

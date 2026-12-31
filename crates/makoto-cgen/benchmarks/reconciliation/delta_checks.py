@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Check deferred publication using the original Rust loop and exact Python totals.
+"""Check archived deferred publication against exact Python totals.
 
-Use --out for a new run, --replay for a data-only comparison of every call.
+Replay compares every retained call. `measure publication original` from
+driver/build.sh writes the same snapshots for a new kernel.
 """
 import argparse
 from collections import Counter
 import json
 from pathlib import Path
 import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 
 import mixes
@@ -88,13 +88,11 @@ def expected():
 
 
 def inputs(base):
-    table = "".join(f"    ({seed}, {pattern}, {n}, {code}),\n"
-                    for seed, pattern, n, code in cases())
+    """Identify the archived driver, its case table and the primary inputs."""
     return {
-        "main.rs": Path(__file__).with_suffix(".rs.in").read_bytes(),
-        "cases.rs": ("&[\n" + table + "]\n").encode("ascii"),
-        **{name: (base / name).read_bytes() for name in
-           ("selfcheck.rs", "oracles.rs", "timing.rs", "kernel.o")},
+        "main.rs": "836f5d8947825d7bc3091cd9285cdf33a1565dfa8c2e16d916b3394b967b978b",
+        "cases.rs": "e1ba79571e265c923374ed2bf492ccb0cd67fd69418f2ed9f77faa72ef0f8079",
+        **{name: digest(base / name) for name in ("selfcheck.rs", "oracles.rs", "timing.rs", "kernel.o")},
     }
 
 
@@ -107,12 +105,12 @@ def manifest(base, fixture, out):
         p = out / name
         require(p.is_file() and not p.is_symlink(), "missing or indirect " + name)
         if name in sources:
-            require(p.read_bytes() == sources[name], "changed input " + name)
+            require(digest(p) == sources[name], "changed input " + name)
         files[name] = digest(p)
     require(mixes.arm.linked(out / "measure") == body, "changed linked batch")
     return {
         "format": 1, "primary": digest(base / "manifest.json"), "linked_sha256": fixture.body,
-        "command": mixes.compile_commands(True)[1], "files": files,
+        "command": mixes.archived_commands("thread")[1], "files": files,
         "rustc": json.loads((base / "manifest.json").read_bytes())["versions"]["rustc"],
     }
 
@@ -144,28 +142,6 @@ def replay(base, fixture, out):
         "by_code": [codes[k] for k in range(8)], "manifest_sha256": digest(path),
         "snapshots_sha256": index["files"]["snapshots.csv"],
     }
-
-
-def run(base, fixture, out):
-    """Link the frozen object to a fresh driver. Retain a replayable transcript."""
-    require(fixture.reference == mixes.SOURCES["selfcheck.rs"], "need original Rust loop")
-    body = mixes.check_inputs(base, fixture)
-    rust = mixes.compile_commands(True)[1]
-    version = subprocess.check_output([rust[0], "--version"], text=True).strip()
-    require(version == json.loads((base / "manifest.json").read_bytes())["versions"]["rustc"],
-            "different Rust compiler")
-    out.mkdir(exist_ok=True)
-    require(not any(out.iterdir()), "output must be empty")
-    for name, data in inputs(base).items():
-        (out / name).write_bytes(data)
-    subprocess.run(rust, check=True, cwd=out)
-    require(mixes.arm.linked(out / "measure") == body, "different linked batch")
-    binary = digest(out / "measure")
-    with (out / "snapshots.csv").open("xb") as log:
-        subprocess.run(["./measure"], cwd=out, check=True, stdout=log)
-    require(digest(out / "measure") == binary, "executable changed during checks")
-    mixes.write(out / "manifest.json", manifest(base, fixture, out))
-    return replay(base, fixture, out)
 
 
 def controls(base, fixture, out):
@@ -213,15 +189,12 @@ if __name__ == "__main__":
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", type=Path, help="primary delta benchmark")
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--out", type=Path)
-    mode.add_argument("--replay", type=Path)
+    p.add_argument("--replay", type=Path, required=True)
     p.add_argument("--controls", action="store_true", help="test altered copies without running them")
     args = p.parse_args()
-    action = run if args.out else replay
     fixture = delta.fixture(args.base)
-    folder = args.out or args.replay
-    report = action(args.base, fixture, folder)
+    folder = args.replay
+    report = replay(args.base, fixture, folder)
     if args.controls:
         report["rejected"] = controls(args.base, fixture, folder)
     print(json.dumps(report, indent=2, sort_keys=True))

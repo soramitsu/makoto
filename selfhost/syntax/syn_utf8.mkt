@@ -1,0 +1,71 @@
+// UTF-8 at the edge: every other module takes well-formed text.
+use diag::Diagnostics;
+use syn_codes::put;
+
+// Where text stops being well formed, and how many bytes are at fault there:
+// the longest prefix of a scalar that is cut off by the next byte, at least
+// one. `cut` says that the text ends inside a scalar.
+#[derive(Copy)]
+pub struct Fault { pub at: usize, pub size: usize, pub cut: bool }
+
+fn between(c: u8, lo: u8, hi: u8) -> bool {
+    c >= lo && c <= hi
+}
+
+// The bytes of the scalar at `at`: its size if it is well formed. Otherwise 8
+// plus the bytes at fault, or 16 if the text ends too early.
+fn step(text: &[u8], at: usize) -> usize {
+    let a = text[at];
+    if a < 128 { return 1; }
+    if a < 194 || a > 244 { return 9; }
+    let size = if a < 224 { 2usize } else if a < 240 { 3usize } else { 4usize };
+    let left = text.len() - at;
+    if left < 2 { return 16; }
+    // The second byte excludes overlong forms, surrogates and what is above
+    // U+10FFFF.
+    let lo = if a == 224 { 160u8 } else if a == 240 { 144u8 } else { 128u8 };
+    let hi = if a == 237 { 159u8 } else if a == 244 { 143u8 } else { 191u8 };
+    if !between(text[at + 1], lo, hi) { return 9; }
+    let mut i = 2usize;
+    while i < size {
+        if i >= left { return 16; }
+        if !between(text[at + i], 128, 191) { return 8 + i; }
+        i += 1;
+    }
+    size
+}
+
+fn fault(text: &[u8], from: usize) -> Fault {
+    let mut at = from;
+    while at < text.len() {
+        let n = step(&text, at);
+        if n == 16 { return Fault { at: at, size: text.len() - at, cut: true }; }
+        if n > 8 { return Fault { at: at, size: n - 8, cut: false }; }
+        at += n;
+    }
+    Fault { at: at, size: 0, cut: false }
+}
+
+// Whether the text of a file is well formed. If not, report the first byte at
+// fault (E0001).
+pub fn check(list: &mut Diagnostics, text: &[u8], file: usize) -> bool uses alloc {
+    let f = fault(&text, 0);
+    if f.size == 0 { return true; }
+    let size = if f.cut { 1usize } else { f.size };
+    let place = diag::span(file, f.at, f.at + size);
+    syn_codes::report(&mut list, syn_codes::INVALID_UTF8, place, b"source file is not well-formed UTF-8");
+    false
+}
+
+// The text with U+FFFD for each fault, to show with a diagnostic.
+pub fn lossy(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    while from < text.len() {
+        let f = fault(&text, from);
+        put(&mut out, &text[from..f.at]);
+        if f.size > 0 { put(&mut out, b"\xef\xbf\xbd"); }
+        from = f.at + f.size;
+    }
+    out
+}

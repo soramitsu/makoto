@@ -1,0 +1,256 @@
+// The level-by-level search of corona.mkt for shapes of up to 200 cells. It
+// shares only the list of orientations with wide.mkt. It tests a placement
+// by looking at its cells and finishes each corona before the next.
+const TILES: usize = 1600;
+const FRONT: usize = 65536;
+const POCKET: usize = 1024;
+
+pub struct Level {
+    n: usize,
+    reach: usize,
+    places: usize,
+    // Cells of every placement that covers a given cell, relative to it.
+    rel: Vec<usize>,
+    grid: Vec<usize>,
+    mark: Vec<usize>,
+    stamp: usize,
+    tiles: Vec<usize>,
+    count: usize,
+    first: [usize; 12],
+    front: Vec<usize>,
+    hint: Vec<usize>,
+    top: usize,
+    pocket: Vec<usize>,
+    target: usize,
+    cap: usize,
+    limit: usize,
+    used: usize,
+    // As in corona.mkt: a strict search wants disks. The other one allows
+    // holes, and can refute a tiling.
+    pub strict: bool,
+    pub nodes: usize,
+    pub deep: usize,
+    pub patch: Vec<usize>,
+    pub kept: usize,
+}
+
+fn zeros(n: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, 0usize); }
+    v
+}
+
+pub fn new(shape: &[usize], cap: usize, limit: usize, strict: bool) -> Level uses alloc {
+    let n = shape.len()/2;
+    assert n > 0 && n <= wide::MOST && cap > 0 && cap < 10;
+    let off = wide::offsets(&shape, wide::SIDE);
+    let kinds = off.len()/n;
+    let mut rel: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rel, kinds*n*n);
+    for o in 0usize..kinds {
+        for j in 0usize..n {
+            for i in 0usize..n { vec_push(&mut rel, off[o*n+i] -% off[o*n+j]); }
+        }
+    }
+    let far = wide::reach(&shape);
+    let grid = zeros(wide::SIDE*wide::SIDE);
+    let mark = zeros(wide::SIDE*wide::SIDE);
+    let tiles = zeros(TILES*n);
+    let front = zeros(FRONT);
+    let hint = zeros(FRONT);
+    let pocket = zeros(POCKET);
+    let patch = zeros(TILES*n);
+    Level { n: n, reach: far, places: kinds*n, rel: rel, grid: grid, mark: mark, stamp: 0,
+            tiles: tiles, count: 0, first: [0usize; 12], front: front, hint: hint, top: 0,
+            pocket: pocket, target: 0, cap: cap, limit: limit, used: 0, strict: strict,
+            nodes: 0, deep: 0, patch: patch, kept: 0 }
+}
+
+fn fits(s: &Level, place: usize, x: usize) -> bool {
+    let base = place*s.n;
+    for i in 0usize..s.n {
+        if s.grid[x +% s.rel[base+i]] != 0 { return false; }
+    }
+    true
+}
+
+fn options(s: &Level, x: usize, bound: usize) -> usize {
+    let mut found = 0usize;
+    for p in 0usize..s.places {
+        if fits(&s, p, x) {
+            found += 1;
+            if found >= bound { return found; }
+        }
+    }
+    found
+}
+
+fn coverable(s: &mut Level, entry: usize) -> bool {
+    let x = s.front[entry];
+    if s.grid[x] != 0 { return true; }
+    let last = s.hint[entry];
+    if last < s.places && fits(&s, last, x) { return true; }
+    for p in 0usize..s.places {
+        if fits(&s, p, x) { s.hint[entry] = p; return true; }
+    }
+    false
+}
+
+fn put(s: &mut Level, place: usize, x: usize) -> i64 {
+    let base = place*s.n;
+    let to = s.count*s.n;
+    assert s.count < TILES && s.top + 6*s.n <= FRONT;
+    let mut change = 0i64;
+    for i in 0usize..s.n {
+        let y = x +% s.rel[base+i];
+        assert s.grid[y] == 0;
+        let mut runs = 0i64;
+        let mut last = s.grid[y +% wide::near(5)] != 0;
+        for k in 0usize..6 {
+            let now = s.grid[y +% wide::near(k)] != 0;
+            if now && !last { runs += 1; }
+            last = now;
+        }
+        change += 1 - runs;
+        s.grid[y] = s.count+1;
+        s.tiles[to+i] = y;
+    }
+    s.stamp += 1;
+    for i in 0usize..s.n {
+        for k in 0usize..6 {
+            let y = s.tiles[to+i] +% wide::near(k);
+            if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+            s.mark[y] = s.stamp;
+            let mut fresh = true;
+            for e in 0usize..6 {
+                let owner = s.grid[y +% wide::near(e)];
+                if owner != 0 && owner <= s.count { fresh = false; break; }
+            }
+            if fresh {
+                s.front[s.top] = y;
+                s.hint[s.top] = 0;
+                s.top += 1;
+            }
+        }
+    }
+    s.count += 1;
+    change
+}
+
+fn lift(s: &mut Level, top: usize) {
+    s.count -= 1;
+    s.top = top;
+    let from = s.count*s.n;
+    for i in 0usize..s.n { s.grid[s.tiles[from+i]] = 0; }
+}
+
+// Closed gaps need room for whole tiles, and a disk needs them filled now.
+fn pockets(s: &mut Level, level: usize) -> bool {
+    let from = (s.count-1)*s.n;
+    s.stamp += 1;
+    for i in from..from+s.n {
+        for k in 0usize..6 {
+            let start = s.tiles[i] +% wide::near(k);
+            if s.grid[start] != 0 || s.mark[start] == s.stamp { continue; }
+            s.mark[start] = s.stamp;
+            s.pocket[0] = start;
+            let mut head = 0usize;
+            let mut tail = 1usize;
+            let mut open = false;
+            let mut due = false;
+            while head < tail && !open {
+                let x = s.pocket[head];
+                head += 1;
+                for e in 0usize..6 {
+                    let y = x +% wide::near(e);
+                    let owner = s.grid[y];
+                    if owner != 0 {
+                        if owner <= s.first[level] { due = true; }
+                        continue;
+                    }
+                    if s.mark[y] == s.stamp { continue; }
+                    if tail == POCKET { open = true; break; }
+                    s.mark[y] = s.stamp;
+                    s.pocket[tail] = y;
+                    tail += 1;
+                }
+            }
+            if open { return true; }
+            if tail % s.n != 0 || (s.strict && !due) { return false; }
+        }
+    }
+    true
+}
+
+fn extend(s: &mut Level, level: usize, start: usize, end: usize, euler: i64) -> usize {
+    if s.used >= s.limit { return corona::LIMIT; }
+    s.used += 1;
+    if level < s.target {
+        for i in end..s.top { if !coverable(&mut s, i) { return corona::EXHAUSTED; } }
+    }
+    for i in start..end { if !coverable(&mut s, i) { return corona::EXHAUSTED; } }
+    let mut pick = 0usize;
+    let mut fewest = usize::MAX;
+    for i in start..end {
+        let x = s.front[i];
+        if s.grid[x] != 0 { continue; }
+        let count = options(&s, x, fewest);
+        if count < fewest { fewest = count; pick = x; }
+        if fewest == 1 { break; }
+    }
+    if fewest == usize::MAX {
+        if s.strict && euler != 1 { return corona::EXHAUSTED; }
+        if level == s.target {
+            s.deep = level;
+            s.kept = s.count*s.n;
+            for i in 0usize..s.kept { s.patch[i] = s.tiles[i]; }
+            return corona::REACHED;
+        }
+        s.first[level+1] = s.count;
+        let next = s.top;
+        return extend(&mut s, level+1, end, next, euler);
+    }
+    for p in 0usize..s.places {
+        if fits(&s, p, pick) {
+            if s.count >= TILES || s.top + 6*s.n > FRONT { return corona::LIMIT; }
+            let top = s.top;
+            let now = euler + put(&mut s, p, pick);
+            let mut outcome = corona::EXHAUSTED;
+            if now == 1 || pockets(&mut s, level) {
+                outcome = extend(&mut s, level, start, end, now);
+            }
+            lift(&mut s, top);
+            if outcome != corona::EXHAUSTED { return outcome; }
+        }
+    }
+    corona::EXHAUSTED
+}
+
+// The promises of corona::run, with a fresh step limit at each depth.
+pub fn run(s: &mut Level) -> usize {
+    let centre = (wide::SIDE/2)*wide::SIDE + wide::SIDE/2;
+    s.nodes = 0;
+    s.deep = 0;
+    for target in 1usize..s.cap+1 {
+        if (target+3)*(s.reach+1) >= wide::SIDE/2 { return corona::LIMIT; }
+        s.target = target;
+        s.used = 0;
+        s.count = 0;
+        s.top = 0;
+        s.first[0] = 0;
+        s.first[1] = 1;
+        let euler = put(&mut s, 0, centre);
+        if target == 1 {
+            s.kept = s.n;
+            for i in 0usize..s.n { s.patch[i] = s.tiles[i]; }
+        }
+        let end = s.top;
+        let outcome = if euler == 1 { extend(&mut s, 1, 0, end, euler) } else { corona::EXHAUSTED };
+        lift(&mut s, 0);
+        assert s.count == 0;
+        s.nodes += s.used;
+        if outcome != corona::REACHED { return outcome; }
+    }
+    corona::REACHED
+}

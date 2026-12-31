@@ -1,0 +1,90 @@
+// Run the cases of a file and print those that differ. wasm_case.mkt
+// describes the file.
+//   makoto-wasm-cases FILE
+use wasm_vec::put_bytes;
+use wasm_case::bar;
+use wasm_case::trimmed;
+
+fn starts(s: &[u8], part: &[u8]) -> bool { s.len() >= part.len() && std::bytes::equal(&s[0..part.len()],&part) }
+
+fn number(s: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] < 48 || s[i] > 57 { return wasm_module::NONE; }
+        n = n*10+(s[i]-48) as usize;
+    }
+    n
+}
+
+// One definition or case. The result is 0 when it is as it should be.
+fn line(known: &mut wasm_case::Names, s: &[u8]) -> u8 uses alloc,io {
+    if s.len() == 0 || s[0] == 35 { return 0; }
+    let mut out: Vec<u8> = vec_new();
+    if starts(&s,b"let ") {
+        for i in 4usize..s.len() {
+            if s[i] != 61 { continue; }
+            let name = trimmed(&s[4..i]);
+            wasm_case::define(&mut known,&name,&s[i+1..s.len()]);
+            return 0;
+        }
+    }
+    let a = bar(&s,0);
+    let b = if a < s.len() { bar(&s,a+1) } else { a };
+    if starts(&s,b"case ") && b < s.len() {
+        let c = bar(&s,b+1);
+        let title = trimmed(&s[5..a]);
+        let outcome = trimmed(&s[a+1..b]);
+        let mut size = wasm_module::NONE;
+        if c < s.len() { let last = trimmed(&s[c+1..s.len()]); size = number(&last); }
+        let got = wasm_case::check(&known,&outcome,&s[b+1..c],size);
+        if got.len() == 0 { return 0; }
+        put_bytes(&mut out,&title);
+        put_bytes(&mut out,b": expected ");
+        put_bytes(&mut out,&outcome);
+        put_bytes(&mut out,b", but ");
+        put_bytes(&mut out,&got);
+        put_bytes(&mut out,b"\n");
+        print_bytes(&out);
+        return 1;
+    }
+    put_bytes(&mut out,b"cannot read: ");
+    put_bytes(&mut out,&s);
+    put_bytes(&mut out,b"\n");
+    print_bytes(&out);
+    1
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let path = match std::file_args::path_argument(1) {
+        Some(p) => p,
+        None => { eprint_bytes(b"usage: makoto-wasm-cases FILE\n"); return 2; },
+    };
+    let s = match std::file_snapshot::read(&path,16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => { eprint_bytes(b"makoto-wasm-cases: cannot read the file\n"); return 2; },
+    };
+    let mut known = wasm_case::names();
+    let mut status = 0u8;
+    let mut count = 0u64;
+    let mut whole: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..s.len()+1 {
+        if i < s.len() && s[i] != 10 { continue; }
+        // A line that starts with a space belongs to the one before.
+        if start < i && s[start] != 32 {
+            if starts(&whole,b"case ") { count += 1; }
+            if line(&mut known,&whole) != 0 { status = 1; }
+            wasm_vec::clear8(&mut whole);
+        }
+        put_bytes(&mut whole,&s[start..i]);
+        start = i+1;
+    }
+    if starts(&whole,b"case ") { count += 1; }
+    if line(&mut known,&whole) != 0 { status = 1; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = std::bytes::append_decimal(&mut out,count);
+    assert ok;
+    put_bytes(&mut out,b" cases\n");
+    print_bytes(&out);
+    status
+}

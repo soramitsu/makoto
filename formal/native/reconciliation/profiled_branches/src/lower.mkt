@@ -1,0 +1,574 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::has_tag;
+use std::json_pool::encoded;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn text(t: &Table, id: usize) -> Option<Vec<u8>> uses alloc {
+    let value = encoded(&t,id)?;
+    std::json_value::string(&value,0)
+}
+
+fn is(t: &Table, id: usize, value: &[u8]) -> bool uses alloc {
+    match text(&t,id) { Some(name) => equal(&name,&value), None => false, }
+}
+
+fn natural(t: &Table, id: usize) -> Option<usize> uses alloc {
+    let value = encoded(&t,id)?;
+    let n = std::decimal::parse_u64(&value)?;
+    if n > usize::MAX as u64 { return None; }
+    Some(n as usize)
+}
+
+fn call(t: &Table, id: usize, name: &[u8]) -> bool uses alloc {
+    if !has_tag(&t,id,b"call") { return false; }
+    match get(&t,id,1) { Some(key) => is(&t,key,&name), None => false, }
+}
+
+struct Frame {
+    owner: usize,
+    c: bool,
+    vars: Vec<Vec<u8>>,
+}
+
+fn short(name: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    if c && name.len() > 0 && name[0] == 122 { return copy(&name[1..name.len()]); }
+    copy(&name)
+}
+
+fn lookup(f: &Frame, key: &[u8]) -> Option<usize> {
+    for j in 0usize..f.vars.len() {
+        if j >= f.vars.len() { return None; }
+        let i = f.vars.len()-1-j;
+        if i >= f.vars.len() { return None; }
+        if equal(&f.vars[i],&key) { return Some(i); }
+    }
+    None
+}
+
+fn define(f: &mut Frame, name: &[u8]) -> Option<usize> uses alloc {
+    if name.len() == 0 { return None; }
+    match lookup(&f,&name) {
+        Some(_) => { if f.c || f.owner >= 3 || !equal(&name,b"collect_prev_br") { return None; } },
+        None => {},
+    };
+    let slot = f.vars.len();
+    let key = copy(&name)?;
+    let ok = vec_try_reserve(&mut f.vars,1);
+    if !ok { return None; }
+    vec_push(&mut f.vars,key);
+    Some(slot)
+}
+
+fn lit(key: &[u8], guard: bool) -> Option<Vec<u8>> uses alloc {
+    if guard {
+        if equal(&key,b"BRBFCR_EL1") { return copy(b".fcr"); }
+        if equal(&key,b"EL3") { return copy(b"(.bits 3)"); }
+        if equal(&key,b"MDCR_EL3") { return copy(b".mdcr"); }
+        if equal(&key,b"PMBLIMITR_EL1") { return copy(b".limit"); }
+        if equal(&key,b"PMBSR_EL1") { return copy(b".status"); }
+        if equal(&key,b"PSTATE.EL") { return copy(b"(.bits 0)"); }
+        if equal(&key,b"PSTATE.zEL") { return copy(b"(.bits 0)"); }
+        if equal(&key,b"SCR_EL3") { return copy(b".scr"); }
+        if equal(&key,b"SS_NonSecure") { return copy(b"(.security 1)"); }
+        if equal(&key,b"SS_Realm") { return copy(b"(.security 2)"); }
+        if equal(&key,b"SS_Secure") { return copy(b"(.security 0)"); }
+        if equal(&key,b"UNIT") { return copy(b".unit"); }
+        if equal(&key,b"false") { return copy(b"(.bit false)"); }
+        if equal(&key,b"true") { return copy(b"(.bit true)"); }
+        if equal(&key,b"undefined") { return copy(b".unset"); }
+    } else {
+        if equal(&key,b"BranchType_ERET") { return copy(b".eret"); }
+        if equal(&key,b"BranchType_EXCEPTION") { return copy(b".exception"); }
+        if equal(&key,b"PMSIDR_EL1") { return copy(b".pms"); }
+        if equal(&key,b"PSTATE.EL") { return copy(b".el"); }
+        if equal(&key,b"PSTATE.zEL") { return copy(b".el"); }
+        if equal(&key,b"UNIT") { return copy(b".unit"); }
+        if equal(&key,b"false") { return copy(b"(.bit false)"); }
+        if equal(&key,b"true") { return copy(b"(.bit true)"); }
+        if equal(&key,b"undefined") { return copy(b".unknown"); }
+    }
+    None
+}
+
+fn op(key: &[u8], guard: bool) -> Option<Vec<u8>> uses alloc {
+    if guard {
+        if equal(&key,b"CurrentSecurityState") { return copy(b"blocked"); }
+        if equal(&key,b"ELUsingAArch32") { return copy(b"level32"); }
+        if equal(&key,b"EffectiveSCR_EL3_NS") { return copy(b"effective"); }
+        if equal(&key,b"HaveBRBEv1p1") { return copy(b"blocked"); }
+        if equal(&key,b"HaveEL") { return copy(b"haveEL"); }
+        if equal(&key,b"HaveRME") { return copy(b"rme"); }
+        if equal(&key,b"HaveStatisticalProfiling") { return copy(b"present"); }
+        if equal(&key,b"ProfilingBufferEnabled") { return copy(b"buffer"); }
+        if equal(&key,b"ProfilingBufferOwner") { return copy(b"owner"); }
+        if equal(&key,b"StatisticalProfilingEnabled__1") { return copy(b"query"); }
+        if equal(&key,b"UsingAArch32") { return copy(b"using32"); }
+        if equal(&key,b"not") { return copy(b"neg"); }
+        if equal(&key,b"not_bool") { return copy(b"neg"); }
+        if equal(&key,b"undefined_SecurityState") { return copy(b"uninit"); }
+    } else {
+        if equal(&key,b"BranchRecordAllowed") { return copy(b"allowed"); }
+        if equal(&key,b"CONVERT_OF:lbits:fbits") { return copy(b"convert"); }
+        if equal(&key,b"FilterBranchRecord") { return copy(b"filter"); }
+        if equal(&key,b"IsZero") { return copy(b"isZero"); }
+        if equal(&key,b"RECREATE:lbits") { return copy(b"recreate"); }
+        if equal(&key,b"SPEBranch__1") { return copy(b"next"); }
+        if equal(&key,b"StatisticalProfilingEnabled") { return copy(b"enabled"); }
+        if equal(&key,b"_get_PMSIDR_EL1_Type_PBT") { return copy(b"pbt"); }
+        if equal(&key,b"not") { return copy(b"neg"); }
+        if equal(&key,b"not_bool") { return copy(b"neg"); }
+    }
+    None
+}
+
+fn accessor(reg: &[u8], field: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&reg,b"BRBFCR_EL1") && equal(&field,b"PAUSED") { return copy(b"paused"); }
+    if equal(&reg,b"MDCR_EL3") && equal(&field,b"SBRBE") { return copy(b"sbrbe"); }
+    if equal(&reg,b"MDCR_EL3") && equal(&field,b"E3BREC") { return copy(b"blocked"); }
+    if equal(&reg,b"MDCR_EL3") && equal(&field,b"E3BREW") { return copy(b"blocked"); }
+    if equal(&reg,b"SCR_EL3") && equal(&field,b"NSE") { return copy(b"high"); }
+    if equal(&reg,b"SCR_EL3") && equal(&field,b"NS") { return copy(b"low"); }
+    if equal(&reg,b"PMBLIMITR_EL1") && equal(&field,b"E") { return copy(b"limitEnabled"); }
+    if equal(&reg,b"PMBSR_EL1") && equal(&field,b"S") { return copy(b"blocked"); }
+    None
+}
+
+fn parameters(f: &mut Frame, arg: &[u8]) -> Option<()> uses alloc {
+    if f.owner >= 3 { define(&mut f,&arg)?; return Some(()); }
+    if f.owner == 0 {
+        if f.c {
+            define(&mut f,b"zbr_type")?;
+            define(&mut f,b"zcond")?;
+            define(&mut f,b"ztarget_address")?;
+        } else {
+            define(&mut f,b"br_type")?;
+            define(&mut f,b"cond")?;
+            define(&mut f,b"target_address")?;
+        }
+    }
+    if f.owner == 1 {
+        if f.c {
+            define(&mut f,b"ztarget")?;
+            define(&mut f,b"zbranch_type")?;
+            define(&mut f,b"zconditional")?;
+            define(&mut f,b"ztaken_flag")?;
+        } else {
+            define(&mut f,b"target")?;
+            define(&mut f,b"branch_type")?;
+            define(&mut f,b"conditional")?;
+            define(&mut f,b"taken_flag")?;
+        }
+    }
+    if f.owner == 2 {
+        if f.c {
+            define(&mut f,b"ztarget")?;
+            define(&mut f,b"zbranch_type")?;
+            define(&mut f,b"zconditional")?;
+            define(&mut f,b"ztaken_flag")?;
+            define(&mut f,b"zis_isb")?;
+        } else {
+            define(&mut f,b"target")?;
+            define(&mut f,b"branch_type")?;
+            define(&mut f,b"conditional")?;
+            define(&mut f,b"taken_flag")?;
+            define(&mut f,b"is_isb")?;
+        }
+    }
+    Some(())
+}
+
+fn variable(f: &Frame, name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    match lookup(&f,&name) {
+        Some(i) => {
+            put(&mut out,b".get ");
+            number(&mut out,i as u64);
+            return Some(());
+        },
+        None => {},
+    };
+    let key = short(&name,f.c)?;
+    match lit(&key,f.owner >= 3) {
+        Some(value) => {
+            put(&mut out,b".lit ");
+            put(&mut out,&value);
+            return Some(());
+        },
+        None => {},
+    };
+    if f.owner < 3 || !f.c { return None; }
+    let dot = std::bytes::find(&name,b".",0);
+    if dot >= name.len() { return None; }
+    let slot = lookup(&f,&name[0..dot])?;
+    if equal(&name[dot..name.len()],b".ztup0") { put(&mut out,b".op .first [.get "); }
+    else if equal(&name[dot..name.len()],b".ztup1") { put(&mut out,b".op .second [.get "); }
+    else { return None; }
+    number(&mut out,slot as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn field_op(t: &Table, args: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let index = std::bytes::find(&name,b"_Type_",5);
+    if index <= 5 || index >= name.len() || name.len()-index <= 6 || length(&t,args)? != 1 { return None; }
+    let reg = copy(&name[5..index])?;
+    let key = std::bytes::concat(b"z",&reg)?;
+    let v = get(&t,args,0)?;
+    if !has_tag(&t,v,b"var") || !is(&t,get(&t,v,1)?,&key) { return None; }
+    accessor(&reg,&name[index+6..name.len()])
+}
+
+fn expression(t: &Table, id: usize, f: &mut Frame, out: &mut Writer, depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let tag = text(&t,get(&t,id,0)?)?;
+    let a = get(&t,id,1)?;
+    let guard = f.owner >= 3;
+    let count = length(&t,id)?;
+    if equal(&tag,b"var") && count == 2 {
+        let name = text(&t,a)?;
+        return variable(&f,&name,&mut out);
+    }
+    if !guard && f.c && equal(&tag,b"ref") && count == 2 {
+        let name = text(&t,a)?;
+        let span = std::byte_fields::prefixed_digits(&name,0,b"zghz3")?;
+        if span.start != 0 || span.end != name.len() { return None; }
+        let slot = match lookup(&f,&name) { Some(i) => i, None => define(&mut f,&name)?, };
+        put(&mut out,b".lit (.ref ");
+        number(&mut out,slot as u64);
+        put(&mut out,b")");
+        return Some(());
+    }
+    if guard && equal(&tag,b"lit") && count == 2 {
+        let key = text(&t,a)?;
+        if equal(&key,b"0b0") || equal(&key,b"0b00") { put(&mut out,b".lit (.bits 0)"); }
+        else if equal(&key,b"0b1") || equal(&key,b"0b01") { put(&mut out,b".lit (.bits 1)"); }
+        else if equal(&key,b"0b11") { put(&mut out,b".lit (.bits 3)"); }
+        else { return None; }
+        return Some(());
+    }
+    let b = get(&t,id,2)?;
+    if equal(&tag,b"slice") {
+        if f.c || count != 4 || !has_tag(&t,a,b"var") || !has_tag(&t,b,b"var") || b != get(&t,id,3)? { return None; }
+        let reg = text(&t,get(&t,a,1)?)?;
+        let field = text(&t,get(&t,b,1)?)?;
+        if !guard {
+            if !equal(&reg,b"PMSIDR_EL1") || !equal(&field,b"PBT") { return None; }
+            put(&mut out,b".op .pbt [.lit .pms]");
+            return Some(());
+        }
+        let label = accessor(&reg,&field)?;
+        put(&mut out,b".op .");
+        put(&mut out,&label);
+        put(&mut out,b" [");
+        expression(&t,a,&mut f,&mut out,depth-1)?;
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if count != 3 { return None; }
+    if equal(&tag,b"call") {
+        let name = text(&t,a)?;
+        let key = short(&name,f.c)?;
+        let n = length(&t,b)?;
+        if equal(&name,b"UINT64_C") {
+            if n != 1 { return None; }
+            let width = get(&t,b,0)?;
+            if guard { return expression(&t,width,&mut f,&mut out,depth-1); }
+            if !has_tag(&t,width,b"lit") || !is(&t,get(&t,width,1)?,b"1") { return None; }
+            put(&mut out,b".lit .one");
+            return Some(());
+        }
+        if !guard && equal(&name,b"__IMPDEF_boolean") {
+            if f.c || n != 1 || !has_tag(&t,get(&t,b,0)?,b"string") { return None; }
+            put(&mut out,b".lit .unknown");
+            return Some(());
+        }
+        let label = if guard && equal(&name,b"eq_zSecurityState") { copy(b"eq")? }
+            else if guard && std::bytes::starts_with(&key,b"_get_") { field_op(&t,b,&key)? }
+            else { op(&key,guard)? };
+        put(&mut out,b".op .");
+        put(&mut out,&label);
+        put(&mut out,b" [");
+        for i in 0usize..n {
+            if i > 0 { put(&mut out,b","); }
+            expression(&t,get(&t,b,i)?,&mut f,&mut out,depth-1)?;
+        }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    let mut left = a;
+    if guard && f.c && equal(&tag,b"|") {
+        let one = get(&t,a,2)?;
+        if !has_tag(&t,a,b"<<") || !has_tag(&t,one,b"lit") || !is(&t,get(&t,one,1)?,b"1") { return None; }
+        left = get(&t,a,1)?;
+        put(&mut out,b".op .concat [");
+    } else if equal(&tag,b"&") || equal(&tag,b"|") {
+        if equal(&tag,b"&") { put(&mut out,b".both ("); } else { put(&mut out,b".either ("); }
+        expression(&t,a,&mut f,&mut out,depth-1)?;
+        put(&mut out,b") (");
+        expression(&t,b,&mut f,&mut out,depth-1)?;
+        put(&mut out,b")");
+        return Some(());
+    } else if equal(&tag,b"==") { put(&mut out,b".op .eq ["); }
+    else if equal(&tag,b"!=") { put(&mut out,b".op .ne ["); }
+    else if guard && equal(&tag,b"@") { put(&mut out,b".op .concat ["); }
+    else { return None; }
+    expression(&t,left,&mut f,&mut out,depth-1)?;
+    put(&mut out,b",");
+    expression(&t,b,&mut f,&mut out,depth-1)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn destination(f: &mut Frame, key: &[u8], fresh: bool, undefined: bool, out: &mut Writer) -> Option<()> uses alloc {
+    let slot = lookup(&f,&key);
+    if f.owner < 3 {
+        let k = short(&key,f.c)?;
+        let previous = equal(&k,b"SPESamplePreviousBranchAddressValid");
+        if previous || equal(&k,b"__last_branch_valid") {
+            if fresh || slot != None { return None; }
+            if previous { put(&mut out,b".previous"); } else { put(&mut out,b".last"); }
+            return Some(());
+        }
+        let i = if !f.c && (fresh || slot == None) { define(&mut f,&key)? } else { slot? };
+        put(&mut out,b"(.slot ");
+        number(&mut out,i as u64);
+        put(&mut out,b")");
+    } else {
+        let i = if !f.c && slot == None && undefined { define(&mut f,&key)? } else { slot? };
+        number(&mut out,i as u64);
+    }
+    Some(())
+}
+
+fn emit(t: &Table, row: usize, f: &mut Frame, pc: usize, mapping: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let guard = f.owner >= 3;
+    let tag = text(&t,get(&t,row,0)?)?;
+    let x = get(&t,row,1)?;
+    let size = length(&t,row)?;
+    if equal(&tag,b"declare") && size == 3 {
+        let ty = text(&t,get(&t,row,2)?)?;
+        let extra = guard && (equal(&ty,b"enum:zSecurityState") ||
+            equal(&ty,b"struct:ztuple_z8z5enumz0zzSecurityStatezCz0z5bv2z9"));
+        if !extra && !equal(&ty,b"bool") && !equal(&ty,b"unit") && !equal(&ty,b"uint64_t") { return None; }
+        let name = text(&t,x)?;
+        let slot = define(&mut f,&name)?;
+        put(&mut out,b".decl ");
+        number(&mut out,slot as u64);
+    } else if equal(&tag,b"assign") && size == 4 {
+        let rhs = get(&t,row,2)?;
+        let mut buf = writer();
+        expression(&t,rhs,&mut f,&mut buf,128)?;
+        let value = finish(buf)?;
+        let fresh = encoded(&t,get(&t,row,3)?)?;
+        if !equal(&fresh,b"true") && !equal(&fresh,b"false") { return None; }
+        let name = text(&t,x)?;
+        let undefined = has_tag(&t,rhs,b"var") && is(&t,get(&t,rhs,1)?,b"undefined");
+        put(&mut out,b".put ");
+        destination(&mut f,&name,equal(&fresh,b"true"),undefined,&mut out)?;
+        put(&mut out,b" (");
+        put(&mut out,&value);
+        put(&mut out,b")");
+    } else if guard && equal(&tag,b"tuple") && size == 4 {
+        if length(&t,x)? != 2 || length(&t,get(&t,row,3)?)? != 0 { return None; }
+        put(&mut out,b".bindPair ");
+        for i in 0usize..2 {
+            let key = text(&t,get(&t,x,i)?)?;
+            number(&mut out,lookup(&f,&key)? as u64);
+            put(&mut out,b" ");
+        }
+        put(&mut out,b"(");
+        expression(&t,get(&t,row,2)?,&mut f,&mut out,128)?;
+        put(&mut out,b")");
+    } else if equal(&tag,b"test") && size == 3 {
+        let target = natural(&t,get(&t,row,2)?)?;
+        let skip = std::forward_edges::displacement(&mapping,pc,target)?;
+        put(&mut out,b".test (");
+        expression(&t,x,&mut f,&mut out,128)?;
+        put(&mut out,b") ");
+        number(&mut out,skip as u64);
+    } else if equal(&tag,b"jump") && size == 2 {
+        let skip = std::forward_edges::displacement(&mapping,pc,natural(&t,x)?)?;
+        put(&mut out,b".jump ");
+        number(&mut out,skip as u64);
+    } else if equal(&tag,b"return") && size == 2 {
+        put(&mut out,b".done (");
+        expression(&t,x,&mut f,&mut out,128)?;
+        put(&mut out,b")");
+    } else if equal(&tag,b"eval") && size == 2 {
+        if call(&t,x,b"sail_match_failure") || (guard && (call(&t,x,b"stop_guard_path") ||
+            (has_tag(&t,x,b"lit") && is(&t,get(&t,x,1)?,b"0")))) { return copy(b".stop"); }
+        if call(&t,x,b"return") {
+            let args = get(&t,x,2)?;
+            if !guard && length(&t,args)? == 0 { return copy(b".done (.lit .unit)"); }
+            if !guard || length(&t,args)? != 1 { return None; }
+            put(&mut out,b".done (");
+            expression(&t,get(&t,args,0)?,&mut f,&mut out,128)?;
+        } else {
+            if guard { return None; }
+            if f.owner == 1 && !f.c { put(&mut out,b".done ("); }
+            else { put(&mut out,b".put .discard ("); }
+            expression(&t,x,&mut f,&mut out,128)?;
+        }
+        put(&mut out,b")");
+    } else { return None; }
+    finish(out)
+}
+
+// A structured true arm ends in the jump just before its false successor.
+// Identify arms enclosing a selected effect without relying on local names.
+fn enclosing(t: &Table, code: usize, index: usize, expected: usize) -> Option<[usize;2]> uses alloc {
+    let limit = length(&t,code)?;
+    let mut selected = [0usize,0];
+    let mut seen = 0usize;
+    for i in 0usize..index {
+        let row = get(&t,code,i)?;
+        if !has_tag(&t,row,b"test") { continue; }
+        let end = natural(&t,get(&t,row,2)?)?;
+        if end == 0 || end > limit { return None; }
+        if index >= end-1 || !has_tag(&t,get(&t,code,end-1)?,b"jump") { continue; }
+        if seen == 0 { selected = [i+1,end]; }
+        if seen >= expected { return None; }
+        seen += 1;
+    }
+    if seen != expected { return None; }
+    Some(selected)
+}
+
+fn epilogue(t: &Table, code: usize) -> Option<usize> uses alloc {
+    let n = length(&t,code)?;
+    if n < 2 { return None; }
+    for i in 0usize..n {
+        if has_tag(&t,get(&t,code,i)?,b"return") != (i >= n-2) { return None; }
+    }
+    Some(n-2)
+}
+
+fn disabled(t: &Table, code: usize, owner: usize, c: bool) -> Option<Vec<[usize;2]>> uses alloc {
+    let mut selected: Vec<[usize;2]> = vec_new();
+    let size = length(&t,code)?;
+    if owner == 0 {
+        let name = if c { copy(b"zUpdateBranchRecordBuffer")? } else { copy(b"UpdateBranchRecordBuffer")? };
+        let mut invoke = size;
+        for i in 0usize..size {
+            let row = get(&t,code,i)?;
+            let assign = has_tag(&t,row,b"assign");
+            if !assign && !has_tag(&t,row,b"eval") { continue; }
+            let value = get(&t,row,if assign { 2 } else { 1 })?;
+            if call(&t,value,&name) {
+                if invoke != size { return None; }
+                invoke = i;
+            }
+        }
+        if invoke == size { return None; }
+        let cut = enclosing(&t,code,invoke,1)?;
+        let ok = vec_try_reserve(&mut selected,1);
+        if !ok { return None; }
+        vec_push(&mut selected,cut);
+    } else if owner == 2 {
+        let field = if c { copy(b"zSPESamplePreviousBranchAddressValid")? }
+            else { copy(b"SPESamplePreviousBranchAddressValid")? };
+        let mut first = size;
+        let mut second = size;
+        for i in 0usize..size {
+            let row = get(&t,code,i)?;
+            if has_tag(&t,row,b"assign") && is(&t,get(&t,row,1)?,&field) {
+                if first == size { first = i; }
+                else if second == size { second = i; }
+                else { return None; }
+            }
+        }
+        if first >= second || second >= size { return None; }
+        let cut = enclosing(&t,code,first,1)?;
+        let group = enclosing(&t,code,second,2)?;
+        let end = if c { epilogue(&t,code)? } else { size };
+        if cut[1] > second || group[1] <= second || group[1] >= end { return None; }
+        let ok = vec_try_reserve(&mut selected,1);
+        if !ok { return None; }
+        vec_push(&mut selected,cut);
+        let more = vec_try_reserve(&mut selected,1);
+        if !more { return None; }
+        vec_push(&mut selected,[group[1],end]);
+    } else if c && (owner == 3 || owner == 5) {
+        let getter = if owner == 3 { copy(b"z_get_MDCR_EL3_Type_SBRBE")? }
+            else { copy(b"zProfilingBufferEnabled")? };
+        let end = epilogue(&t,code)?;
+        let exit = get(&t,get(&t,code,end)?,1)?;
+        if !has_tag(&t,exit,b"var") { return None; }
+        let slot = get(&t,exit,1)?;
+        let mut after = size;
+        for i in 0usize..size {
+            let row = get(&t,code,i)?;
+            if has_tag(&t,row,b"assign") && call(&t,get(&t,row,2)?,&getter) { after = i+1; }
+        }
+        if after >= end { return None; }
+        let mut found = end;
+        for i in after..end {
+            let row = get(&t,code,i)?;
+            if has_tag(&t,row,b"assign") && get(&t,row,1)? == slot { found = i; break; }
+        }
+        if found == end { return None; }
+        let group = enclosing(&t,code,found,1)?;
+        if group[1] >= end { return None; }
+        let ok = vec_try_reserve(&mut selected,1);
+        if !ok { return None; }
+        vec_push(&mut selected,[group[1],end]);
+    }
+    Some(selected)
+}
+
+pub fn lower(raw: &[u8], owner: usize, c: bool, arg: &[u8]) -> Option<Vec<u8>> {
+    if owner >= 7 || raw.len() == 0 { return None; }
+    let mut t = std::json_pool::table();
+    let code = std::json_pool::load(&mut t,&raw)?;
+    let count = length(&t,code)?;
+    if count == 0 { return None; }
+    let cuts = disabled(&t,code,owner,c)?;
+    let mapping = std::forward_edges::collapse(count,&cuts)?;
+    let mut f = Frame { owner:owner,c:c,vars:vec_new() };
+    parameters(&mut f,&arg)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        if i >= mapping.len() { return None; }
+        if mapping[i] < pos { continue; }
+        if mapping[i] != pos || pos >= count { return None; }
+        let mut stop = false;
+        for j in 0usize..cuts.len() {
+            if j >= cuts.len() { return None; }
+            if cuts[j][0] == i { stop = true; }
+        }
+        if pos > 0 { put(&mut out,b","); }
+        if stop { put(&mut out,b"\".stop\""); }
+        else {
+            let line = emit(&t,get(&t,code,i)?,&mut f,i,&mapping)?;
+            let value = std::json_string::encode(&line)?;
+            put(&mut out,&value);
+        }
+        pos += 1;
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..cuts.len() {
+        if i >= cuts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,cuts[i][0] as u64);
+        put(&mut out,b",");
+        number(&mut out,cuts[i][1] as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],");
+    number(&mut out,count as u64);
+    put(&mut out,b"]");
+    finish(out)
+}

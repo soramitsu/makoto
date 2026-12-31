@@ -229,6 +229,33 @@ fn walk(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
+// scheduler.c returns both file and directory results in one exit code.
+// Rebuild the complete plan so the host cannot omit a path or reorder a
+// failure and its successful control.
+fn walk_results(d: &[u8]) -> Option<()> uses alloc {
+    let mut plan = writer();
+    walk(&mut plan, &d)?;
+    let expected = finish(plan)?;
+    let rows = array_offsets(&expected, 0)?;
+    let actual = array_offsets(&d, field(&d, 0, b"observed"))?;
+    if rows.len() != 22 || actual.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= actual.len() { return None; }
+        let row = rows[i];
+        let wanted = string(&expected, item(&expected, row, 0))?;
+        let file = std::json_value::signed(&expected, item(&expected, row, 1))?;
+        let directory = std::json_value::signed(&expected, item(&expected, row, 2))?;
+        let pair = array_offsets(&d, actual[i])?;
+        if pair.len() != 2 { return None; }
+        let path = string(&d, pair[0])?;
+        let status = unsigned(&d, pair[1])?;
+        if !equal(&path, &wanted) || status < 100000 || status >= 165536 { return None; }
+        let code = status - 100000;
+        if (code/256) as i64 - 125 != file || (code%256) as i64 - 125 != directory { return None; }
+    }
+    Some(())
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let request = read_argument(1, 1048576)?;
     let d = compact(&request)?;
@@ -250,6 +277,9 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
         put(&mut out, b"]");
     } else if equal(&mode, b"publication") {
         publication(&d)?;
+        put(&mut out, b"true");
+    } else if equal(&mode, b"walk-results") {
+        walk_results(&d)?;
         put(&mut out, b"true");
     } else if equal(&mode, b"walk") { walk(&mut out, &d)?; }
     else { return None; }

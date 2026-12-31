@@ -111,9 +111,8 @@ graph too-many-roots '1,1,513\n'
 zeros=$(awk 'BEGIN {for(i=1;i<65;i++)printf ",0,0,0"}')
 graph widest '65,1,1\n0,1\n0,0\n' "65,1,1,0$zeros\n"
 
-# Full-width graphs with only one reached negative row. The row for
-# the last atom must be derived from its value. No space remains for
-# a negation with 335 stored rows. Refuse that input without output.
+# Full-width graphs with only one reached negative row. Unreached
+# atoms are validated but do not take up space in the row arena.
 wide() {
     awk -v n="$1" -v z="$zeros" 'BEGIN {
         print "65," n ",1"
@@ -122,12 +121,58 @@ wide() {
     }'
 }
 graph wide-negative "$(wide 334)\n" "65,1,334,0$zeros\n"
-graph exhausted-negative "$(wide 335)\n"
-graph exhausted-positive "$(wide 336)\n"
+graph lazy-negative "$(wide 335)\n" "65,1,335,0$zeros\n"
+graph lazy-positive "$(wide 336)\n" "65,1,336,0$zeros\n"
+graph lazy-malformed "$(wide 336 | sed '2s/1,0,0,0/1,1,0,0/')\n"
 
-# These 336 rows do fit because every first-column row ends in
-# exactly the 63 zero coefficients preceding its last-column neighbor.
-# Revisit row zero after storing the final row and deriving its negation.
+# Reach three groups of full-width rows on separate branches. Each
+# split stores both polarities of its atom. The shared arena contains
+# the reserved contradiction row, four split rows and all three groups.
+# 336 rows fit in 65,534 words. A 337th must fail without partial output.
+arena() {
+    awk -v n="$1" -v z="$zeros" '
+        function group(size, i, top) {
+            for (i=0;i<size;i++) {
+                print "1,0,1,0" z
+                if (i==0) top=nextid++
+                else {
+                    print "3," top "," nextid
+                    top=nextid+1
+                    nextid+=2
+                }
+            }
+            return top
+        }
+        BEGIN {
+            print "65," (2*n+6) ",2"
+            print "1,0,2,0" z
+            print "1,0,3,0" z
+            print "2,0"
+            print "2,1"
+            nextid=4
+            a=group(110)
+            b=group(110)
+            c=group(n-220)
+            print "4,3," b
+            print "4,1," c
+            print "3," nextid "," (nextid+1)
+            print "4,2," a
+            print "4,0," (nextid+2)
+            print (nextid+3) ",1"
+            print (nextid+4) ",1"
+        }'
+}
+arena_rows=$(awk -v z="$zeros" 'BEGIN {
+    for (i=0;i<110;i++) rows=rows ",0,1,0" z
+    print "65,0,2,0" z rows
+    print "65,1,3,0" z ",0,3,0" z rows
+    print "65,1,3,0" z ",1,4,0" z rows ",0,1,0" z
+}')
+graph full-arena "$(arena 331)\n" "$arena_rows\n"
+graph exhausted-arena "$(arena 332)\n"
+
+# Reach the first and last atoms, whose adjacent rows can share the
+# 63 zero coefficients. Check the first after negating the last.
 gap=$(awk 'BEGIN {for (i=1;i<64;i++) printf ",0,0,0"}')
 first="0,0,0,0,3,1$gap"
 last="0,0,0$gap,1,9,0"

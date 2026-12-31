@@ -1,0 +1,803 @@
+// Lexical dependence is calculated independently for the two decoder texts.
+// Interned paths are immutable. A child frame never alters its parent's prefix.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::copy;
+use std::bytes::find;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::text_line;
+use std::byte_pattern::full_match;
+use std::byte_pattern::replace_all;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::get;
+use std::json_pool::array;
+use std::json_pool::text;
+use std::json_pool::load;
+use std::json_pool::encoded;
+use std::json_pool::length;
+use std::json_string::encode;
+
+fn push(v: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,id);
+    Some(())
+}
+
+// Remove exactly the comments in the generated subset, including empty ones.
+// Leave a comment with an interior '*' visible to later transfer checks.
+fn comments(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let a = find(&s,b"/*",i);
+        if a < i || a > s.len() { return None; }
+        put(&mut out,&s[i..a]);
+        if a == s.len() { break; }
+        if s.len()-a < 2 { return None; }
+        let b = find(&s,b"*",a+2);
+        if b < a+2 || b > s.len() { return None; }
+        if s.len()-b >= 2 && s[b+1] == 47 {
+            i = b+2;
+        } else {
+            put(&mut out,b"/*");
+            i = a+2;
+        }
+    }
+    finish(out)
+}
+
+fn statement(out: &mut Writer, s: &[u8], prior: bool) -> Option<bool> uses alloc {
+    let k = trim_ascii(&s);
+    if k.start >= k.end { return Some(prior); }
+    if prior { put(&mut out,b"\n"); }
+    put(&mut out,&s[k.start..k.end]);
+    Some(true)
+}
+
+fn split_statements(out: &mut Writer, s: &[u8], previous: bool) -> Option<bool> uses alloc {
+    let mut prior = previous;
+    let mut start = 0usize;
+    for i in 0usize..s.len() {
+        if i >= s.len() { return None; }
+        let c = s[i];
+        if c == 123 || c == 125 || c == 59 {
+            if start > i { return None; }
+            prior = statement(&mut out,&s[start..i+1],prior)?;
+            start = i+1;
+        }
+    }
+    if start < s.len() { prior = statement(&mut out,&s[start..s.len()],prior)?; }
+    Some(prior)
+}
+
+fn expand(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = comments(&raw)?;
+    let mut out = writer();
+    let mut prior = false;
+    let mut pos = 0usize;
+    while pos < s.len()
+        decreases s.len()-pos
+    {
+        let row = text_line(&s,pos)?;
+        prior = split_statements(&mut out,&s[row.start..row.end],prior)?;
+        pos = row.next;
+    }
+    finish(out)
+}
+
+fn prepare(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_all(&raw,b"if (!(z@w@)) {  goto case_@d@;  }",b"@@unless z@1@ case_@2@")?;
+    let b = replace_all(&a,b"if ((z@w@ != z@w@)) goto case_@d@;",b"@@unless z@2@=z@1@ case_@3@")?;
+    expand(&b)
+}
+
+fn after(s: &[u8], pos: usize, token: &[u8]) -> Option<usize> {
+    if pos > s.len() || s.len()-pos < token.len() || !starts_with(&s[pos..s.len()],&token) { return None; }
+    Some(pos+token.len())
+}
+
+fn separated(s: &[u8], p: usize) -> Option<usize> {
+    let i = skip(&s,p);
+    if i <= p || i >= s.len() { return None; }
+    Some(i)
+}
+
+fn pattern(s: &[u8], open: usize) -> Option<(usize,usize,usize)> {
+    let a = separated(&s,open)?;
+    if a >= s.len() || s[a] != 91 { return None; }
+    let b = find(&s,b"]",a+1);
+    if b <= a+1 || b >= s.len() { return None; }
+    let comma = after(&s,b+1,b" => true,")?;
+    let other = separated(&s,comma)?;
+    let done = after(&s,other,b"_ => false")?;
+    let pos = separated(&s,done)?;
+    let next = after(&s,pos,b"}) : bool")?;
+    Some((a,b+1,next))
+}
+
+// A Sail list pattern may have a compound scrutinee, e.g. L @ imm6.
+fn patterns(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let pos = find(&s,b"(match ",i);
+        if pos < i || pos > s.len() { return None; }
+        if pos == s.len() { break; }
+        if s.len()-pos < 7 { return None; }
+        i = pos+7;
+        let brace = find(&s,b"{",i);
+        if brace <= i || brace >= s.len() || brace-i <= 1 || s[brace-1] != 32 { continue; }
+        if find(&s,b"}",i) < brace { continue; }
+        if let Some(p) = pattern(&s,brace+1) {
+            if start > pos || p.0 <= brace || p.0 >= p.1 || p.1 >= p.2 || p.2 > s.len() { return None; }
+            put(&mut out,&s[start..pos]);
+            put(&mut out,b"pattern(");
+            put(&mut out,&s[i..brace-1]);
+            put(&mut out,b", ");
+            put(&mut out,&s[p.0..p.1]);
+            put(&mut out,b")");
+            i = p.2;
+            start = i;
+        }
+    }
+    if start > s.len() { return None; }
+    put(&mut out,&s[start..s.len()]);
+    finish(out)
+}
+
+fn boundary(s: &[u8], at: usize) -> bool {
+    if at >= s.len() { return true; }
+    let c = s[at];
+    !(c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))
+}
+
+fn tuple_end(s: &[u8], a: usize) -> Option<(usize,usize)> {
+    let row = std::byte_fields::line(&s,a)?;
+    let mut b = row.end;
+    while b > a
+        decreases b-a
+    {
+        if b > s.len() { return None; }
+        let tail = skip(&s,b);
+        if tail > b && tail <= s.len() && s.len()-tail >= 2 && equal(&s[tail..tail+2],b"in")
+            && boundary(&s,tail+2) { return Some((b,tail+2)); }
+        b -= 1;
+    }
+    None
+}
+
+fn tuples(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let m = std::byte_pattern::search(&s,b"let (__tup_0@*@=",i)?;
+        if m.start == m.end { break; }
+        if m.start < i || m.end <= m.start || m.end > s.len() { return None; }
+        i = m.end;
+        if m.start > 0 && !boundary(&s,m.start-1) { continue; }
+        let a = skip(&s,i);
+        if a <= i || a >= s.len() { continue; }
+        if let Some(pair) = tuple_end(&s,a) {
+            if start > i || i >= a || a >= pair.0 || pair.0 >= pair.1 || pair.1 > s.len() { return None; }
+            put(&mut out,&s[start..i]);
+            put(&mut out,b" ");
+            put(&mut out,&s[a..pair.0]);
+            put(&mut out,b" in");
+            start = pair.1;
+            i = start;
+        }
+    }
+    if start > s.len() { return None; }
+    put(&mut out,&s[start..s.len()]);
+    finish(out)
+}
+
+fn spaced_else(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let p = find(&s,b" else\n ",i);
+        if p < i || p > s.len() { return None; }
+        if p == s.len() { break; }
+        if s.len()-p < 7 || start > p { return None; }
+        let mut j = p;
+        while j > start && j <= s.len() && s[j-1] == 32
+            decreases j
+        { j -= 1; }
+        let a = if j > start && j <= s.len() && s[j-1] == 10 { j-1 } else { p };
+        if a < start || a > s.len() { return None; }
+        put(&mut out,&s[start..a]);
+        put(&mut out,b" else ");
+        i = p+7;
+        while i < s.len() && s[i] == 32
+            decreases s.len()-i
+        { i += 1; }
+        if i <= p { return None; }
+        start = i;
+    }
+    if start > s.len() { return None; }
+    put(&mut out,&s[start..s.len()]);
+    finish(out)
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+fn skip(s: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    while i < s.len() && space(s[i])
+        decreases s.len()-i
+    { i += 1; }
+    i
+}
+
+// Only these three FP helpers have the size assertion the source
+// projection can absorb. Preserve unfamiliar forms for the branch reader.
+fn scalar_arm(s: &[u8], offset: usize, then_arm: bool) -> Option<(usize,usize,usize)> uses alloc {
+    let i = skip(&s,offset);
+    if i <= offset || i >= s.len() { return None; }
+    if then_arm {
+        if let Some(d) = std::byte_fields::digit_run(&s,i,10) {
+            let e = skip(&s,d.end);
+            if e <= d.end || e > s.len() || s.len()-e <= 4 || !starts_with(&s[e..s.len()],b"else") { return None; }
+            let end = skip(&s,e+4);
+            if end <= e+4 { return None; }
+            return Some((i,d.end,end));
+        }
+    }
+    if s[i] != 123 { return None; }
+    let p = skip(&s,i+1);
+    let claim = b"assert(constraint('esize in {16, 32, 64}));";
+    if p > s.len() || claim.len() >= s.len()-p || !starts_with(&s[p..s.len()],&claim) { return None; }
+    let a = skip(&s,p+claim.len());
+    if a <= p+claim.len() || a >= s.len() { return None; }
+    let b = find(&s,b")",a);
+    if b < a || b >= s.len() { return None; }
+    if !equal(&s[a..b+1],b"FPPointFive(0b0, esize)") && !equal(&s[a..b+1],b"FPOne(0b0, esize)")
+        && !equal(&s[a..b+1],b"FPTwo(0b0, esize)") { return None; }
+    let end = skip(&s,b+1);
+    if end <= b+1 || end >= s.len() || s[end] != 125 { return None; }
+    Some((a,b+1,end+1))
+}
+
+fn arms(s: &[u8], numeric: bool) -> Option<Vec<u8>> uses alloc {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut out = writer();
+    while i < s.len()
+        decreases s.len()-i
+    {
+        if let Some(k) = std::byte_fields::identifier(&s,i) {
+            i = k.end;
+            let is_then = equal(&s[k.start..k.end],b"then");
+            if !is_then && (numeric || !equal(&s[k.start..k.end],b"else")) { continue; }
+            if let Some(m) = scalar_arm(&s,k.end,numeric) {
+                if m.0 < k.end || m.0 >= m.1 || m.1 >= m.2 || m.2 > s.len() || start > k.end { return None; }
+                if numeric != (s[m.0] >= 48 && s[m.0] <= 57) { continue; }
+                put(&mut out,&s[start..k.end]);
+                put(&mut out,b" ");
+                put(&mut out,&s[m.0..m.1]);
+                if numeric { put(&mut out,b" else "); }
+                i = m.2;
+                start = i;
+            }
+        } else { break; }
+    }
+    if start > s.len() { return None; }
+    put(&mut out,&s[start..s.len()]);
+    finish(out)
+}
+
+fn normalize(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_all(&s,b"regs : {'regs, 'regs == 1. int('regs)} = 1;",b"regs : int = 1;")?;
+    let b = patterns(&a)?;
+    let c = arms(&b,true)?;
+    let d = tuples(&c)?;
+    let e = arms(&d,false)?;
+    spaced_else(&e)
+}
+
+fn lines(s: &[u8], sail: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut rows: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        let row = text_line(&s,i)?;
+        let part = copy(&s[row.start..row.end])?;
+        let a = trim_ascii(&part);
+        let end = if sail && a.start < a.end && part[a.end-1] == 59 { a.end-1 } else { a.end };
+        if end < a.start || end > part.len() { return None; }
+        let raw = copy(&part[a.start..end])?;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,raw);
+        i = row.next;
+    }
+    Some(rows)
+}
+
+fn append_items(t: &Table, items: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let n = length(&t,id)?;
+    for i in 0usize..n {
+        let arg = get(&t,id,i)?;
+        push(&mut items,arg)?;
+    }
+    Some(())
+}
+
+// Zero denotes the interned empty array, never a guard.
+fn extend(t: &mut Table, path: usize, skips: usize, test: usize) -> Option<usize> uses alloc {
+    if skips == 0 && test == 0 { return Some(path); }
+    let mut ids: Vec<usize> = vec_new();
+    append_items(&t,&mut ids,path)?;
+    append_items(&t,&mut ids,skips)?;
+    if test != 0 { push(&mut ids,test)?; }
+    array(&mut t,&ids)
+}
+
+fn index_id(t: &mut Table, n: usize) -> Option<usize> uses alloc {
+    let raw = std::decimal::digits(n as u64)?;
+    load(&mut t,&raw)
+}
+
+fn guard(t: &mut Table, name: usize, n: usize, positive: bool) -> Option<usize> uses alloc {
+    let site = index_id(&mut t,n)?;
+    let side = if positive { load(&mut t,b"true")? } else { load(&mut t,b"false")? };
+    let args = [name,site,side];
+    array(&mut t,&args)
+}
+
+#[derive(Copy)]
+struct Chain {
+    current: usize,
+    end: usize,
+    closed: bool,
+}
+
+// At declaration time label IDs are contiguous in source order. Each
+// match consumes one label at each closing jump and all of them at exit.
+fn declarations(rows: &[Vec<u8>], labels: &mut Pool, finishes: &mut Pool)
+    -> Option<Vec<Chain>> uses alloc
+{
+    let mut groups: Vec<Chain> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !starts_with(&rows[i],b"__label__ case_") { continue; }
+        let a = std::byte_pattern::all(&rows[i],b"case_@d@")?;
+        let b = std::byte_pattern::all(&rows[i],b"finish_match_@d@")?;
+        if a.len() == 0 || b.len() != 1 || b[0].captures.len() != 1 { return None; }
+        let finish = intern(&mut finishes,&b[0].captures[0])?;
+        if finish != groups.len() { return None; }
+        let first = std::byte_pool::size(&labels);
+        for j in 0usize..a.len() {
+            if j >= a.len() { return None; }
+            if a[j].captures.len() != 1 { return None; }
+            let next = std::byte_pool::size(&labels);
+            let label = intern(&mut labels,&a[j].captures[0])?;
+            if label != next { return None; }
+        }
+        let last = std::byte_pool::size(&labels);
+        let room = vec_try_reserve(&mut groups,1);
+        if !room { return None; }
+        vec_push(&mut groups,Chain { current:first, end:last, closed:false });
+    }
+    Some(groups)
+}
+
+#[derive(Copy)]
+struct Block {
+    parent: usize,
+    outer: usize,
+    skips: usize,
+    alternate: usize,
+    failed: usize,
+    dest: usize,
+    done: bool,
+    group: usize,
+}
+
+fn condition(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let f = full_match(&s,b"if (@w@) {")?;
+    if f.len() != 1 { return None; }
+    if !equal(&f[0],b"have_exception") && !(f[0].len() >= 2 && starts_with(&f[0],b"z")) { return None; }
+    copy(&f[0])
+}
+
+fn close_case(groups: &mut Vec<Chain>, labels: &Pool, frame: Block, next: &[u8])
+    -> Option<()> uses alloc
+{
+    let k = frame.group;
+    if k >= groups.len() { return None; }
+    let mut chain = groups[k];
+    if chain.closed || chain.current >= chain.end { return None; }
+    let expected = entry(&labels,chain.current)?;
+    let actual = full_match(&next,b"case_@d@: ;")?;
+    if actual.len() != 1 || !equal(&actual[0],&expected) { return None; }
+    if frame.failed != 0 && chain.current != frame.dest { return None; }
+    chain.current += 1;
+    groups[k] = chain;
+    Some(())
+}
+
+fn c_paths(rows: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut labels = pool();
+    let mut finishes = pool();
+    let mut groups = declarations(&rows,&mut labels,&mut finishes)?;
+    let mut frames: Vec<Block> = vec_new();
+    let mut top = 0usize;
+    let mut path = 0usize;
+    let mut skipped = 0usize;
+    let mut previous = 0usize;
+    let mut t = table();
+    let empty = load(&mut t,b"[]")?;
+    if empty != 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if ends_with(&rows[i],b"{") {
+            let mut branch = 0usize;
+            let mut alternate = 0usize;
+            if equal(&rows[i],b"else {") {
+                if previous == 0 { return None; }
+                branch = previous;
+            } else if !equal(&rows[i],b"{") {
+                let expr = condition(&rows[i])?;
+                let name = text(&mut t,&expr)?;
+                branch = guard(&mut t,name,i,true)?;
+                alternate = guard(&mut t,name,i,false)?;
+            }
+            let frame = Block { parent:top, outer:path, skips:skipped, alternate:alternate,
+                                failed:0, dest:0, done:false, group:0 };
+            let room = vec_try_reserve(&mut frames,1);
+            if !room { return None; }
+            vec_push(&mut frames,frame);
+            top = frames.len();
+            path = extend(&mut t,path,skipped,branch)?;
+            skipped = 0;
+        } else if equal(&rows[i],b"}") {
+            if top == 0 || top > frames.len() { return None; }
+            let frame = frames[top-1];
+            top = frame.parent;
+            previous = frame.alternate;
+            path = frame.outer;
+            skipped = frame.skips;
+            if frame.done {
+                if i+1 >= rows.len() { return None; }
+                close_case(&mut groups,&labels,frame,&rows[i+1])?;
+            } else if frame.failed != 0 { return None; }
+            skipped = extend(&mut t,skipped,0,frame.failed)?;
+        } else if starts_with(&rows[i],b"@unless ") {
+            if top == 0 || top > frames.len() { return None; }
+            let mut frame = frames[top-1];
+            if frame.failed != 0 { return None; }
+            let at = std::source_text::find_last(&rows[i],b" case_");
+            if at <= 8 || at >= rows[i].len() { return None; }
+            let f = full_match(&rows[i][at..rows[i].len()],b" case_@d@")?;
+            if f.len() != 1 { return None; }
+            let dest = std::byte_pool::locate(&labels,&f[0])?;
+            let name = text(&mut t,&rows[i][8..at])?;
+            let yes = guard(&mut t,name,i,true)?;
+            let no = guard(&mut t,name,i,false)?;
+            frame.dest = dest;
+            frame.failed = no;
+            frames[top-1] = frame;
+            path = extend(&mut t,path,0,yes)?;
+        } else if starts_with(&rows[i],b"goto finish_match_") {
+            if top == 0 || top > frames.len() || i+1 >= rows.len() { return None; }
+            let mut frame = frames[top-1];
+            if frame.done || !equal(&rows[i+1],b"}") { return None; }
+            let f = full_match(&rows[i],b"goto finish_match_@d@;")?;
+            if f.len() != 1 { return None; }
+            let k = std::byte_pool::locate(&finishes,&f[0])?;
+            frame.group = k;
+            frame.done = true;
+            frames[top-1] = frame;
+        } else if starts_with(&rows[i],b"finish_match_") {
+            let f = full_match(&rows[i],b"finish_match_@d@: ;")?;
+            if f.len() != 1 { return None; }
+            let k = std::byte_pool::locate(&finishes,&f[0])?;
+            if k >= groups.len() { return None; }
+            let mut chain = groups[k];
+            if chain.closed || chain.current != chain.end { return None; }
+            chain.closed = true;
+            groups[k] = chain;
+            skipped = 0;
+        } else if find(&rows[i],b"goto ",0) < rows[i].len() {
+            full_match(&rows[i],b"goto end_block_exception_@d@;")?;
+        }
+        if i > 0 { put(&mut out,b","); }
+        let raw = encoded(&t,path)?;
+        put(&mut out,&raw);
+    }
+    if top != 0 { return None; }
+    for k in 0usize..groups.len() {
+        if k >= groups.len() || !groups[k].closed { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Source {
+    terms: Table,
+    names: Pool,
+    uses_by_name: Vec<usize>,
+}
+
+fn save(s: &mut Source, key: &[u8], value: &[u8], path: usize, site: usize) -> Option<()> uses alloc {
+    let id = intern(&mut s.names,&key)?;
+    if id == s.uses_by_name.len() { push(&mut s.uses_by_name,0)?; }
+    if id >= s.uses_by_name.len() { return None; }
+    let n = index_id(&mut s.terms,site)?;
+    let rhs = text(&mut s.terms,&value)?;
+    let row = [path,n,rhs];
+    let record = array(&mut s.terms,&row)?;
+    let prior = s.uses_by_name[id];
+    let history = extend(&mut s.terms,prior,0,record)?;
+    s.uses_by_name[id] = history;
+    Some(())
+}
+
+// Conditional initializers introduce two lexical writes at one source site.
+// Record the positive alternative first, including in a nested initializer.
+fn assign(s: &mut Source, key: &[u8], rhs: &[u8], path: usize, n: usize, depth: usize)
+    -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if starts_with(&rhs,b"if ") {
+        let a = find(&rhs,b" then ",4);
+        if a > 3 && a <= rhs.len() && rhs.len()-a > 6 {
+            let b = find(&rhs,b" else ",a+7);
+            if b > a+6 && b <= rhs.len() && rhs.len()-b > 6 {
+                let test = text(&mut s.terms,&rhs[3..a])?;
+                let yes = guard(&mut s.terms,test,n,true)?;
+                let no = guard(&mut s.terms,test,n,false)?;
+                let left = extend(&mut s.terms,path,0,yes)?;
+                let right = extend(&mut s.terms,path,0,no)?;
+                assign(&mut s,&key,&rhs[a+6..b],left,n,depth-1)?;
+                return assign(&mut s,&key,&rhs[b+6..rhs.len()],right,n,depth-1);
+            }
+        }
+    }
+    save(&mut s,&key,&rhs,path,n)
+}
+
+fn binding(s: &mut Source, raw: &[u8], path: usize, n: usize) -> Option<bool> uses alloc {
+    if let Some(pair) = full_match(&raw,b"(@w@, @w@) = @l@") {
+        if pair.len() != 3 { return None; }
+        assign(&mut s,&pair[0],&pair[2],path,n,128)?;
+        assign(&mut s,&pair[1],&pair[2],path,n,128)?;
+        return Some(true);
+    }
+    let declared = starts_with(&raw,b"let ");
+    let begin = if starts_with(&raw,b"let '") { 5usize } else if declared { 4usize } else { 0usize };
+    if let Some(k) = std::byte_fields::word(&raw,begin) {
+        if k.start != begin { return Some(false); }
+        if let None = full_match(&raw[k.start..k.end],b"@w@") { return Some(false); }
+        let at = find(&raw,b" = ",k.end);
+        if at < k.end || at > raw.len() || raw.len()-at <= 3 { return Some(false); }
+        if at != k.end {
+            if at-k.end <= 3 || !starts_with(&raw[k.end..at],b" : ") { return Some(false); }
+            if find(&raw,b"=",k.end) != at+1 { return Some(false); }
+        }
+        if !declared || !equal(&raw[k.start..k.end],&raw[at+3..raw.len()]) {
+            assign(&mut s,&raw[k.start..k.end],&raw[at+3..raw.len()],path,n,128)?;
+        }
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn records(s: &Source) -> Option<Vec<u8>> uses alloc {
+    let keys = std::byte_pool::ordered(&s.names)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let k = keys[i];
+        if k >= s.uses_by_name.len() { return None; }
+        let name = entry(&s.names,k)?;
+        let quoted = encode(&name)?;
+        let raw = encoded(&s.terms,s.uses_by_name[k])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+        put(&mut out,b":");
+        put(&mut out,&raw);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+#[derive(Copy)]
+struct Frame {
+    parent: usize,
+    outer: usize,
+    conditional: bool,
+    matching: bool,
+    subject: usize,
+    site: usize,
+    misses: usize,
+}
+
+fn enter(frames: &mut Vec<Frame>, parent: usize, outer: usize, conditional: bool,
+         matching: bool, subject: usize, site: usize) -> Option<usize> uses alloc {
+    let f = Frame { parent:parent, outer:outer, conditional:conditional, matching:matching,
+                    subject:subject, site:site, misses:outer };
+    let room = vec_try_reserve(&mut frames,1);
+    if !room { return None; }
+    vec_push(&mut frames,f);
+    Some(frames.len())
+}
+
+fn source_paths(rows: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut frames: Vec<Frame> = vec_new();
+    let mut path = 0usize;
+    let mut top = 0usize;
+    let mut s = Source { terms:table(), names:pool(), uses_by_name:vec_new() };
+    let empty = load(&mut s.terms,b"[]")?;
+    if empty != 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let raw = copy(&rows[i])?;
+        let n = raw.len();
+        let alternate = starts_with(&raw,b"} else if ");
+        if starts_with(&raw,b"if ") || alternate {
+            let a = if alternate { 10usize } else { 3usize };
+            if n <= a || n-a <= 7 || !ends_with(&raw,b" then {") { return None; }
+            let name = text(&mut s.terms,&raw[a..n-7])?;
+            if alternate {
+                if top == 0 || top > frames.len() { return None; }
+                let f = frames[top-1];
+                if !f.conditional { return None; }
+                path = f.misses;
+            } else {
+                top = enter(&mut frames,top,path,true,false,name,i)?;
+            }
+            if top == 0 || top > frames.len() { return None; }
+            let mut f = frames[top-1];
+            let yes = guard(&mut s.terms,name,i,true)?;
+            let no = guard(&mut s.terms,name,i,false)?;
+            let misses = extend(&mut s.terms,path,0,no)?;
+            f.misses = misses;
+            frames[top-1] = f;
+            path = extend(&mut s.terms,path,0,yes)?;
+        } else if equal(&raw,b"} else {") {
+            if top == 0 || top > frames.len() { return None; }
+            let f = frames[top-1];
+            if !f.conditional { return None; }
+            path = f.misses;
+        } else if equal(&raw,b"}") || equal(&raw,b"},") || equal(&raw,b"} else ()") {
+            if top == 0 || top > frames.len() { return None; }
+            let f = frames[top-1];
+            top = f.parent;
+            path = f.outer;
+        } else if n > 8 && starts_with(&raw,b"match ") && ends_with(&raw,b" {") {
+            let name = text(&mut s.terms,&raw[6..n-2])?;
+            top = enter(&mut frames,top,path,false,true,name,i)?;
+        } else if ends_with(&raw,b" => {") || ends_with(&raw,b" => ()") {
+            let block = ends_with(&raw,b" => {");
+            let width = if block { 5usize } else { 6usize };
+            if n <= width || top == 0 || top > frames.len() { return None; }
+            let mut f = frames[top-1];
+            if !f.matching { return None; }
+            let pat = text(&mut s.terms,&raw[0..n-width])?;
+            let args = [f.subject,pat];
+            let test = array(&mut s.terms,&args)?;
+            let prior = f.misses;
+            let no = guard(&mut s.terms,test,f.site,false)?;
+            let missed = extend(&mut s.terms,prior,0,no)?;
+            f.misses = missed;
+            frames[top-1] = f;
+            if block {
+                top = enter(&mut frames,top,f.outer,false,false,0,0)?;
+                path = prior;
+                if !equal(&raw[0..n-width],b"_") {
+                    let yes = guard(&mut s.terms,test,f.site,true)?;
+                    path = extend(&mut s.terms,path,0,yes)?;
+                }
+            }
+        } else if equal(&raw,b"{") {
+            top = enter(&mut frames,top,path,false,false,0,0)?;
+        } else {
+            let bound = binding(&mut s,&raw,path,i)?;
+            if bound { continue; }
+            if starts_with(&raw,b"execute_") {
+                save(&mut s,b"#calls",&raw,path,i)?;
+            } else if ends_with(&raw,b"{") || find(&raw,b"=>",0) < n {
+                return None;
+            }
+        }
+    }
+    if top != 0 { return None; }
+    records(&s)
+}
+
+fn row(raw: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = std::json_string::decode(&raw)?;
+    if equal(&mode,b"expand") {
+        let a = expand(&s)?;
+        return encode(&a);
+    }
+    if equal(&mode,b"prepare") {
+        let c = prepare(&s)?;
+        return encode(&c);
+    }
+    if equal(&mode,b"normal") {
+        let v = normalize(&s)?;
+        return encode(&v);
+    }
+    if equal(&mode,b"sail") {
+        let v = normalize(&s)?;
+        let rows = lines(&v,true)?;
+        let paths = source_paths(&rows)?;
+        return pair(&v,&paths);
+    }
+    if equal(&mode,b"c") {
+        let c = prepare(&s)?;
+        let rows = lines(&c,false)?;
+        let paths = c_paths(&rows)?;
+        return pair(&c,&paths);
+    }
+    None
+}
+
+fn pair(s: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let quoted = encode(&s)?;
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    put(&mut out,&raw);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = std::file_args::path_argument(1)?;
+    let raw = std::file_args::read_argument(2,128*1024*1024)?;
+    if raw.len() == 0 { return None; }
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < raw.len()
+        decreases raw.len()-i
+    {
+        let at = std::byte_fields::line(&raw,i)?;
+        let answer = row(&raw[at.start..at.end],&mode)?;
+        put(&mut out,&answer);
+        put(&mut out,b"\n");
+        i = at.next;
+    }
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid decoder syntax\n"); 1 },
+    }
+}

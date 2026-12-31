@@ -1,0 +1,124 @@
+// Translate the two successful marker scans to a simultaneous fold.
+// A, B and C are the reachable states with count 0, 1 and 2. The
+// count guard rules out a third write. Project away uninitialized
+// slots: each of the two live slots is overwritten exactly once.
+// Capacity and allocation failures cannot add successful runs.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+struct Site { small: bool, start: usize }
+fn locate(s: &[u8]) -> Option<Site> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut site = Site { small: false, start: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        let small = depth == 0 && matches(&s,&mut p,b"fn run");
+        if small || (depth == 0 && matches(&s,&mut p,b"pub fn append")) {
+            if site.start != 0 { return None; }
+            site.start = p.at;
+            site.small = small;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || site.start == 0 { return None; }
+    Some(site)
+}
+struct ScanCode { small: bool, zero: bool, equal: bool, index: bool, offset: bool }
+fn parse(s: &[u8]) -> Option<ScanCode> {
+    let site = locate(&s)?;
+    let mut p = Scan { at: site.start };
+    if site.small {
+        if !matches(&s,&mut p,b"(s:&[u8],cert:bool)->u8 uses io,alloc{let mut stops=[0usize;3];")
+            || !matches(&s,&mut p,b"for j in 0usize..3{stops[j]=s.len();}let mut markers=0usize;")
+            || !matches(&s,&mut p,b"for i in 0usize..s.len(){if s[i]") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"(g:&mut Graph,l:&mut Levels)->Option<usize> uses alloc,io{")
+            || !matches(&s,&mut p,b"let mut buf:Vec<u8>=vec_new();let mut stops=[0usize;3];let mut n=0usize;")
+            || !matches(&s,&mut p,b"while true{match read_byte(){Some(c)=>{")
+            || !matches(&s,&mut p,b"if buf.len()>=33554432||!vec_try_reserve(&mut buf,1){return None;}if c") {
+            return None;
+        }
+    }
+    let equal = matches(&s,&mut p,b"==");
+    if !equal && !matches(&s,&mut p,b"!=") { return None; }
+    let zero = matches(&s,&mut p,b"0");
+    if !zero && !matches(&s,&mut p,b"1") { return None; }
+    if site.small {
+        if !matches(&s,&mut p,b"{if !cert||markers>=2{return 1;}stops[markers]=") { return None; }
+    } else if !matches(&s,&mut p,b"{if n>=2{return None;}stops[n]=") { return None; }
+    let index = if site.small { matches(&s,&mut p,b"i") } else { matches(&s,&mut p,b"buf.len()") };
+    if !index {
+        if site.small {
+            if !matches(&s,&mut p,b"markers") { return None; }
+        } else if !matches(&s,&mut p,b"n") { return None; }
+    }
+    let offset = matches(&s,&mut p,b"+1");
+    if site.small {
+        if !matches(&s,&mut p,b";markers+=1;}}if cert&&markers!=2{return 1;}") { return None; }
+    } else {
+        if !matches(&s,&mut p,b";n+=1;}vec_push(&mut buf,c);},None=>{break;},}}")
+            || !matches(&s,&mut p,b"if n!=2{return None;}stops[2]=buf.len();") { return None; }
+    }
+    Some(ScanCode { small: site.small, zero: zero, equal: equal, index: index, offset: offset })
+}
+fn guard(c: &ScanCode, hit: bool) uses io {
+    if c.equal == hit { print_str("(BiEq (s i) "); } else { print_str("(BiNe (s i) "); }
+    if c.zero { print_str("BiZ) "); } else { print_str("(BiS BiZ)) "); }
+}
+fn stop(c: &ScanCode, second: bool) uses io {
+    if c.offset { print_str("(BiS "); }
+    if c.index { print_str("i"); }
+    else if second { print_str("(BiS BiZ)"); }
+    else { print_str("BiZ"); }
+    if c.offset { print_str(")"); }
+}
+fn emit(c: &ScanCode) uses io {
+    if c.small { print_str("(def BfSmall "); } else { print_str("(def BfJoint "); }
+    print_str("(-> ByteStream BiI BiI BiI Prop)\n  (fn s ByteStream len BiI l BiI r BiI\n");
+    print_str("    (Pi A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop) (->\n");
+    print_str("      (A BiZ)\n      (Pi i BiI (-> (A i) "); guard(&c,false);
+    print_str("(A (BiS i))))\n      (Pi i BiI (-> (A i) "); guard(&c,true);
+    print_str("(B (BiS i) "); stop(&c,false);
+    print_str(")))\n      (Pi i BiI x BiI (-> (B i x) "); guard(&c,false);
+    print_str("(B (BiS i) x)))\n      (Pi i BiI x BiI (-> (B i x) "); guard(&c,true);
+    print_str("(C (BiS i) x "); stop(&c,true);
+    print_str(")))\n      (Pi i BiI x BiI y BiI (-> (C i x y) "); guard(&c,false);
+    print_str("(C (BiS i) x y)))\n      (C len l r)))))\n");
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(c) => { emit(&c); 0 },
+    }
+}
+#[test]
+fn unique_scan() {
+    assert locate(b"fn run(){} pub fn append(){}") == None;
+    assert locate(b"fn run(){") == None;
+    assert locate(b"fn x(){fn run(){}}") == None;
+    match locate(b"// fn run(){}\npub fn append(){}") {
+        Some(site) => { assert !site.small; },
+        None => { assert false; },
+    }
+}

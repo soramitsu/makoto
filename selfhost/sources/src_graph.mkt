@@ -1,0 +1,1229 @@
+// The packages that a root reaches, with the sources and declarations each
+// was read with. Names select one directory each. A refusal shows the route
+// from the root with the place of every declaration on it.
+//
+// A graph is a document:
+//   nodes  {name: {name, at, directory, manifest, edges, paths, missing,
+//           parent, via, active}} in order of discovery
+//   order  the names, dependencies before their consumers
+// `at` is the directory the package was found by and `directory` the one that
+// messages show. An edge is {package, path} or {package, registry, version}
+// with `line` and `column` in the manifest that declares it. `parent` and
+// `via` are the first way a package was reached. `paths` are its compiler
+// inputs, and `missing` the outputs its generator has not written yet.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+use diag::Sources;
+use std::byte_index::compare;
+
+pub struct Graph {
+    pub d: Doc, pub nodes: usize, pub order: usize,
+    // Every captured file, named PACKAGE/PATH: the paths of a node, what its
+    // generator reads and its Kamotsu.lock.
+    pub files: src_object::Object
+}
+
+// Where packages come from.
+pub const CATALOG: usize = 0;
+pub const SELECTED: usize = 1;
+pub const LOCKED: usize = 2;
+// Directories that path declarations lead to.
+pub const LOCAL: usize = 3;
+// The same for a root with registry declarations, which are left open.
+pub const EDITABLE: usize = 4;
+// The editable packages in `known`, and the pinned sources of their lock.
+pub const MIXED: usize = 5;
+
+pub struct Source {
+    pub kind: usize,
+    // {name: pin} and the registry selection or NONE
+    pub d: Doc, pub pins: usize, pub registry: usize,
+    pub store: Vec<u8>, pub folder: Vec<u8>, pub online: bool,
+    // The canonical directory of a LOCAL or EDITABLE root.
+    pub control: Vec<u8>,
+    // The source lock that editable packages must agree with, or NONE.
+    pub lock: usize,
+    // Whether the root may lack the outputs of its generator.
+    pub generate: bool,
+    // Packages that were captured before.
+    pub known: Graph
+}
+
+// A source of one kind, whose selection is still empty.
+pub fn source(kind: usize, store: &[u8], folder: &[u8]) -> Source uses alloc {
+    let objects = cert_text::copy(&store);
+    let checkouts = cert_text::copy(&folder);
+    let nowhere = cert_text::copy(b"");
+    let d = cert_value::new();
+    let none = graph();
+    Source { kind: kind, d: d, pins: NONE, registry: NONE, store: objects, folder: checkouts, online: false,
+        control: nowhere, lock: NONE, generate: false, known: none }
+}
+
+// Answers of the operating system.
+const MISSING: i64 = -2;
+const EXISTS: i64 = -17;
+
+const FAILED: [u8; 5] = b"K0003";
+const NO_ROOT: [u8; 5] = b"E0302";
+const NO_LIBRARY: [u8; 5] = b"E0800";
+// The longest chain of packages that is followed.
+const LONGEST: usize = 4096;
+
+pub fn store(control: &[u8]) -> Vec<u8> uses alloc { src_object::below(&control,b"objects") }
+
+fn cannot(problem: &mut Vec<u8>, what: &[u8], path: &[u8], code: i64) uses alloc,env {
+    let why = host::message(code);
+    let words = fill(b"cannot {} {}: {}",&what,&path,&why);
+    put(&mut problem,&words);
+}
+
+// Whether the object store is an ordinary directory. One that is not there
+// is refused only when it is required.
+pub fn inspect_store(path: &[u8], required: bool, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    match host::look(&path,false) {
+        Ok(f) => {
+            if f.kind == host::DIRECTORY { return true; }
+            let words = fill(b"expected an ordinary object store directory at {}",&path,b"",b"");
+            put(&mut problem,&words);
+            false
+        },
+        Err(code) => {
+            if code == MISSING && !required { return true; }
+            cannot(&mut problem,b"inspect",&path,code);
+            false
+        },
+    }
+}
+
+pub fn ensure_store(path: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    match std::fs::create_dir_new(&path) {
+        Ok(_) => true,
+        Err(code) => {
+            if code == EXISTS { return inspect_store(&path,true,&mut problem); }
+            cannot(&mut problem,b"create",&path,code);
+            false
+        },
+    }
+}
+
+// The module that a source path belongs to, or nothing.
+pub fn source_module(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut start = 0usize;
+    let mut end = 47u8;
+    if path.len() >= 4 && std::bytes::equal(&path[0..4],b"src/") { start = 4; end = 46; }
+    else if path.len() >= 7 && std::bytes::equal(&path[0..7],b"proofs/") { start = 7; }
+    else { return cert_text::copy(b""); }
+    let mut i = start;
+    while i < path.len() && path[i] != end decreases path.len()-i { i += 1; }
+    cert_text::copy(&path[start..i])
+}
+
+// The end of the part of a path that starts here.
+fn part_end(path: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < path.len() && path[i] != 47 decreases path.len()-i { i += 1; }
+    i
+}
+
+// Pins and registry candidates lie side by side in one imagined directory.
+// What is wrong with a path request from `directory`, or nothing when it
+// selects the sibling `package`.
+pub fn sibling_problem(directory: &[u8], package: &[u8], requested: &[u8]) -> Vec<u8> uses alloc {
+    let outside = cert_text::copy(b"path leaves the source catalog");
+    if requested.len() > 0 && requested[0] == 47 { return outside; }
+    // The parts of the request that stay, as pairs of start and end.
+    let mut parts: Vec<usize> = vec_new();
+    let mut kept = 0usize;
+    let mut inside = true;
+    let mut start = 0usize;
+    while start < requested.len() decreases requested.len()-start {
+        let end = part_end(&requested,start);
+        let size = end-start;
+        if size == 2 && requested[start] == 46 && requested[start+1] == 46 {
+            if kept > 0 { kept -= 1; } else if inside { inside = false; } else { return outside; }
+        } else if size > 0 && !(size == 1 && requested[start] == 46) {
+            if kept*2 < parts.len() { set(&mut parts,kept*2,start); set(&mut parts,kept*2+1,end); }
+            else { cert_text::cell(&mut parts,start); cert_text::cell(&mut parts,end); }
+            kept += 1;
+        }
+        start = end+1;
+    }
+    let mut reached: Vec<u8> = vec_new();
+    if inside { put(&mut reached,&directory); }
+    let mut i = 0usize;
+    while i < kept decreases kept-i {
+        if reached.len() > 0 { byte(&mut reached,47); }
+        put(&mut reached,&requested[parts[i*2]..parts[i*2+1]]);
+        i += 1;
+    }
+    if compare(&reached,&package) == 0 { return cert_text::copy(b""); }
+    fill(b"path selects `{}`, expected sibling `{}`",&reached,&package,b"")
+}
+
+fn set(cells: &mut [usize], at: usize, value: usize) { cells[at] = value; }
+
+pub fn graph() -> Graph uses alloc {
+    let mut d = cert_value::new();
+    let nodes = cert_value::table(&mut d);
+    let order = cert_value::array(&mut d);
+    let files = src_object::empty();
+    Graph { d: d, nodes: nodes, order: order, files: files }
+}
+
+pub fn node(g: &Graph, name: &[u8]) -> usize { find(&g.d,g.nodes,&name) }
+
+fn member(g: &Graph, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&g.d,find(&g.d,n,&name)) }
+
+pub fn is_library(g: &Graph, n: usize) -> bool {
+    cert_value::kind(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"library")) != cert_value::NULL
+}
+
+fn has_path(g: &Graph, n: usize, path: &[u8]) -> bool {
+    cert_value::has_text(&g.d,find(&g.d,n,b"paths"),&path) || cert_value::has_text(&g.d,find(&g.d,n,b"missing"),&path)
+}
+
+pub fn refuse(list: &mut Diagnostics, words: &[u8]) uses alloc {
+    let nowhere = diag::generated();
+    diag::error(&mut list,&FAILED,nowhere,&words);
+}
+
+// What an edge asks for: a path, or a range of a registry.
+fn requested(g: &Graph, e: usize) -> Vec<u8> uses alloc {
+    let path = find(&g.d,e,b"path");
+    if path != NONE { return text(&g.d,path); }
+    let version = member(&g,e,b"version");
+    let registry = member(&g,e,b"registry");
+    fill(b"{} from registry `{}`",&version,&registry,b"")
+}
+
+// The route from the root to a node, and on over one of its edges.
+fn route(g: &Graph, n: usize, last: usize) -> Vec<u8> uses alloc {
+    // Pairs of a declaring node and its edge, from the end.
+    let mut hops: Vec<usize> = vec_new();
+    if last != NONE { cert_text::cell(&mut hops,n); cert_text::cell(&mut hops,last); }
+    let mut at = n;
+    while find(&g.d,at,b"parent") != NONE {
+        let via = cert_value::value(&g.d,find(&g.d,at,b"via")) as usize;
+        let name = member(&g,at,b"parent");
+        at = node(&g,&name);
+        cert_text::cell(&mut hops,at);
+        cert_text::cell(&mut hops,via);
+    }
+    let mut chain = member(&g,at,b"name");
+    if hops.len() == 0 {
+        let directory = member(&g,at,b"directory");
+        let file = src_object::below(&directory,b"Kamotsu.toml");
+        return fill(b"{} ({})",&chain,&file,b"");
+    }
+    let mut places: Vec<u8> = vec_new();
+    let mut i = hops.len();
+    while i > 0 decreases i {
+        i -= 2;
+        let e = hops[i+1];
+        let package = member(&g,e,b"package");
+        let directory = member(&g,hops[i],b"directory");
+        let file = src_object::below(&directory,b"Kamotsu.toml");
+        let what = requested(&g,e);
+        put(&mut chain,b" -> ");
+        put(&mut chain,&package);
+        if places.len() > 0 { put(&mut places,b", "); }
+        put(&mut places,&file);
+        byte(&mut places,58);
+        cert_text::signed(&mut places,cert_value::value(&g.d,find(&g.d,e,b"line")));
+        byte(&mut places,58);
+        cert_text::signed(&mut places,cert_value::value(&g.d,find(&g.d,e,b"column")));
+        let shown = fill(b" ({})",&what,b"",b"");
+        put(&mut places,&shown);
+    }
+    fill(b"{} [{}]",&chain,&places,b"")
+}
+
+fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b+32 } else { b } }
+
+fn same_letters(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() decreases a.len()-i {
+        if lower(a[i]) != lower(b[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn ends(name: &[u8], end: &[u8]) -> bool {
+    name.len() >= end.len() && same_letters(&name[name.len()-end.len()..name.len()],&end)
+}
+
+const INPUT: usize = 1;
+const PROOF_LOCK: usize = 2;
+
+// Whether a tracked path is a compiler input, the proof lock or neither.
+// Names that only differ from an input by letter case are refused.
+fn role(path: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let shown = src_object::quote(&path);
+    let a = part_end(&path,0);
+    let leaf = a == path.len();
+    let mut listed = 0usize;
+    if std::bytes::equal(&path[0..a],b"src") { listed = 2; }
+    if std::bytes::equal(&path[0..a],b"proofs") { listed = 3; }
+    let mut start = 0usize;
+    while listed > 0 && start <= path.len() decreases listed {
+        let end = part_end(&path,start);
+        if !std::utf8::valid(&path[start..end]) {
+            let words = fill(b"source directory entry {} is not UTF-8",&shown,b"",b"");
+            put(&mut problem,&words);
+            return 0;
+        }
+        start = end+1;
+        listed -= 1;
+    }
+    let mut i = 0usize;
+    while i < 5 decreases 5-i {
+        let want = cert_text::word(b"Kamotsu.toml Kotowari.toml Kamotsu.lock src proofs",i);
+        if same_letters(&want,&path[0..a]) {
+            if compare(&want,&path[0..a]) != 0 || (i >= 3) == leaf {
+                let words = fill(b"invalid package input {}",&shown,b"",b"");
+                put(&mut problem,&words);
+                return 0;
+            }
+            if i == 2 { return PROOF_LOCK; }
+            if i < 2 { return INPUT; }
+            let b = part_end(&path,a+1);
+            if i == 3 {
+                if !ends(&path[a+1..b],b".mkt") { return 0; }
+                if b < path.len() {
+                    let words = fill(b"expected a regular module file at {}",&shown,b"",b"");
+                    put(&mut problem,&words);
+                    return 0;
+                }
+                return INPUT;
+            }
+            if b == path.len() { return if ends(&path[a+1..b],b".proof") { INPUT } else { 0usize }; }
+            let c = part_end(&path,b+1);
+            if !ends(&path[b+1..c],b".proof") { return 0; }
+            if c < path.len() {
+                let words = fill(b"expected a regular proof script at {}",&shown,b"",b"");
+                put(&mut problem,&words);
+                return 0;
+            }
+            return INPUT;
+        }
+        i += 1;
+    }
+    0
+}
+
+// Capture a package from the files of an object whose digest was checked.
+// NONE with the reason in `problem`.
+fn from_object(g: &mut Graph, name: &[u8], o: &src_object::Object, problem: &mut Vec<u8>) -> usize uses alloc {
+    let n = cert_value::table(&mut g.d);
+    let paths = cert_value::put_array(&mut g.d,n,b"paths");
+    let count = src_object::files(&o);
+    cert_value::put_array(&mut g.d,n,b"missing");
+    let mut snapshot = cert_sources::snapshot();
+    let mut sources = false;
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let path = src_object::name(&o,i);
+        if path.len() >= 4 && std::bytes::equal(&path[0..4],b"src/") { sources = true; }
+        let part = role(&path,&mut problem);
+        if problem.len() > 0 { return NONE; }
+        if part == INPUT {
+            let data = src_object::contents(&o,i);
+            cert_sources::add(&mut snapshot,&path,&data);
+            cert_value::push_text(&mut g.d,paths,&path);
+            capture(&mut g.files,&name,&path,&o,i);
+        }
+        i += 1;
+    }
+    if !sources { put(&mut problem,b"pinned package has no tracked src directory"); return NONE; }
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let sealed = cert_sources::seal(&mut snapshot,&mut list);
+    if !sealed { diag::render_all(&mut problem,&list,&files); return NONE; }
+    let source = file(&g,&name,b"Kamotsu.toml");
+    let good = metadata(&mut g,n,&source,&mut list,&mut files);
+    if !good { diag::render_all(&mut problem,&list,&files); return NONE; }
+    let generator = find(&g.d,find(&g.d,n,b"manifest"),b"generator");
+    if cert_value::kind(&g.d,generator) == cert_value::NULL { return n; }
+    let tool = text(&g.d,find(&g.d,generator,b"tool"));
+    let mut why = cert_text::copy(b"");
+    input(&mut g,&name,&tool,&o,&mut why);
+    let mut p = first(&g.d,find(&g.d,generator,b"inputs"));
+    let mut left = 33554432usize;
+    while p != NONE && why.len() == 0 {
+        let path = text(&g.d,p);
+        let size = input(&mut g,&name,&path,&o,&mut why);
+        if why.len() == 0 && size > left { put(&mut why,b"generator inputs exceed 32 MiB"); }
+        else { left -= size; }
+        p = next(&g.d,p);
+    }
+    if why.len() == 0 { return n; }
+    let words = fill(b"cannot capture generator for {}: {}",&name,&why,b"");
+    refuse(&mut list,&words);
+    let nowhere = diag::sources();
+    diag::render_all(&mut problem,&list,&nowhere);
+    NONE
+}
+
+fn capture(files: &mut src_object::Object, package: &[u8], path: &[u8], o: &src_object::Object, row: usize) uses alloc {
+    let whole = src_object::below(&package,&path);
+    let data = src_object::contents(&o,row);
+    let run = src_object::executable(&o,row);
+    src_object::add(&mut files,&whole,&data,run);
+}
+
+// Capture a file that a generator reads. Its size.
+fn input(g: &mut Graph, name: &[u8], path: &[u8], o: &src_object::Object, why: &mut Vec<u8>) -> usize uses alloc {
+    let row = match src_object::find(&o,&path) {
+        Some(i) => i,
+        None => {
+            let words = fill(b"pinned package `{}` lacks declared generator file `{}`",&name,&path,b"");
+            put(&mut why,&words);
+            return 0;
+        },
+    };
+    let whole = src_object::below(&name,&path);
+    let known = match src_object::find(&g.files,&whole) { Some(_) => true, None => false, };
+    if !known { capture(&mut g.files,&name,&path,&o,row); }
+    let data = src_object::contents(&o,row);
+    data.len()
+}
+
+fn file(g: &Graph, name: &[u8], path: &[u8]) -> Vec<u8> uses alloc {
+    let whole = src_object::below(&name,&path);
+    match src_object::find(&g.files,&whole) {
+        Some(row) => src_object::contents(&g.files,row),
+        None => cert_text::copy(b""),
+    }
+}
+
+// Read the manifest and list what it declares, with the place of each.
+fn metadata(g: &mut Graph, n: usize, source: &[u8], list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc {
+    if !std::utf8::valid(&source) {
+        let bad = cert_text::fault(&source,0);
+        let mut words = cert_text::copy(b"`Kamotsu.toml` is not UTF-8 (invalid byte at offset ");
+        cert_text::number(&mut words,bad.at as u64);
+        byte(&mut words,41);
+        refuse(&mut list,&words);
+        return false;
+    }
+    let id = diag::add_source(&mut files,b"Kamotsu.toml",&source);
+    let m = cert_manifest::read(&source,id,&mut list,&mut g.d);
+    if m == NONE { return false; }
+    let runs = cert_manifest::check_toolchain(&g.d,m,id,b"0.1.0",&mut list);
+    if !runs { return false; }
+    cert_value::member(&mut g.d,n,b"manifest",m);
+    let edges = cert_value::put_array(&mut g.d,n,b"edges");
+    let mut p = first(&g.d,find(&g.d,m,b"dependencies"));
+    while p != NONE {
+        let e = cert_value::table(&mut g.d);
+        cert_value::push(&mut g.d,edges,e);
+        let package = cert_value::key(&g.d,p);
+        cert_value::put_text(&mut g.d,e,b"package",&package);
+        let mut c = first(&g.d,p);
+        while c != NONE {
+            let what = cert_value::key(&g.d,c);
+            let words = text(&g.d,c);
+            cert_value::put_text(&mut g.d,e,&what,&words);
+            c = next(&g.d,c);
+        }
+        let place = diag::position(&files,id,cert_value::get(&g.d,p,cert_value::LO));
+        cert_value::put_integer(&mut g.d,e,b"line",place.line as i64);
+        cert_value::put_integer(&mut g.d,e,b"column",place.column as i64);
+        p = next(&g.d,p);
+    }
+    true
+}
+
+// The real path of something that an editable package names. The files that
+// hold the pinned sources are reserved.
+pub fn editable_path(control: &[u8], path: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let nothing = cert_text::copy(b"");
+    let root = match host::canonical(&control) {
+        Ok(p) => p,
+        Err(code) => { cannot(&mut why,b"open",&control,code); return nothing; },
+    };
+    let real = match host::canonical(&path) {
+        Ok(p) => p,
+        Err(code) => { cannot(&mut why,b"resolve",&path,code); return nothing; },
+    };
+    let file = src_object::below(&root,&src_lock::FILE);
+    let objects = store(&root);
+    let inside = real.len() > objects.len() && real[objects.len()] == 47 && std::bytes::equal(&real[0..objects.len()],&objects);
+    if compare(&real,&file) == 0 || compare(&real,&objects) == 0 || inside {
+        let words = fill(b"{} selects reserved source control path {}",&path,&real,b"");
+        put(&mut why,&words);
+    }
+    real
+}
+
+const GENERATOR_LIMIT: usize = 33554432;
+
+// A file that a generator reads, without following a link on the way.
+fn generator_file(directory: &[u8], path: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let mut reason: Vec<u8> = vec_new();
+    let mut whole = cert_text::copy(&directory);
+    let mut at = 0usize;
+    while at <= path.len() && reason.len() == 0 decreases path.len()+1-at {
+        let end = part_end(&path,at);
+        let leaf = end == path.len();
+        if end == at || std::bytes::equal(&path[at..end],b".") || std::bytes::equal(&path[at..end],b"..") {
+            put(&mut reason,b"expected a relative generator path");
+            break;
+        }
+        byte(&mut whole,47);
+        put(&mut whole,&path[at..end]);
+        match host::look(&whole,false) {
+            Ok(f) => {
+                if leaf && f.kind != host::REGULAR { put(&mut reason,b"expected a regular file"); }
+                if !leaf && f.kind != host::DIRECTORY {
+                    let words = host::message(-20);
+                    put(&mut reason,&words);
+                }
+            },
+            Err(code) => { let words = host::message(code); put(&mut reason,&words); },
+        }
+        at = end+1;
+    }
+    if reason.len() == 0 {
+        match std::file_snapshot::read(&whole,GENERATOR_LIMIT+1) {
+            Ok(data) => { if data.len() <= GENERATOR_LIMIT { return data; } put(&mut reason,b"generator file exceeds 32 MiB"); },
+            Err(code) => {
+                if code == -27 { put(&mut reason,b"generator file exceeds 32 MiB"); }
+                else { let words = host::message(code); put(&mut reason,&words); }
+            },
+        }
+    }
+    let words = fill(b"cannot read generator file {}: {}",&path,&reason,b"");
+    put(&mut why,&words);
+    cert_text::copy(b"")
+}
+
+// Capture a generator file of a directory. Its size.
+fn local_input(g: &mut Graph, s: &Source, name: &[u8], dir: &[u8], path: &[u8], why: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    if s.kind == EDITABLE {
+        let full = src_object::below(&dir,&path);
+        let real = editable_path(&s.control,&full,&mut why);
+        if why.len() > 0 { return real.len(); }
+    }
+    let data = generator_file(&dir,&path,&mut why);
+    if why.len() > 0 { return 0; }
+    let whole = src_object::below(&name,&path);
+    match src_object::find(&g.files,&whole) {
+        Some(row) => {
+            let was = src_object::contents(&g.files,row);
+            if compare(&was,&data) != 0 {
+                let words = fill(b"generator file `{}` changed while taking the compiler snapshot",&path,b"",b"");
+                put(&mut why,&words);
+            }
+        },
+        None => { src_object::add(&mut g.files,&whole,&data,false); },
+    }
+    data.len()
+}
+
+// What the generator of a directory reads, and the outputs that are missing.
+fn generator_files(g: &mut Graph, s: &Source, n: usize, name: &[u8], dir: &[u8], allow: bool, why: &mut Vec<u8>) uses alloc,env,fs {
+    let generator = find(&g.d,find(&g.d,n,b"manifest"),b"generator");
+    if cert_value::kind(&g.d,generator) == cert_value::NULL { return; }
+    let tool = text(&g.d,find(&g.d,generator,b"tool"));
+    let known = local_input(&mut g,&s,&name,&dir,&tool,&mut why);
+    let mut left = GENERATOR_LIMIT;
+    let mut p = first(&g.d,find(&g.d,generator,b"inputs"));
+    while p != NONE && why.len() == 0 {
+        let path = text(&g.d,p);
+        let size = local_input(&mut g,&s,&name,&dir,&path,&mut why);
+        if why.len() == 0 {
+            if size > left { put(&mut why,b"generator inputs exceed 32 MiB"); } else { left -= size; }
+        }
+        p = next(&g.d,p);
+    }
+    if !allow { return; }
+    let missing = find(&g.d,n,b"missing");
+    p = first(&g.d,find(&g.d,generator,b"outputs"));
+    while p != NONE {
+        let path = text(&g.d,p);
+        if !has_path(&g,n,&path) { cert_value::push_text(&mut g.d,missing,&path); }
+        p = next(&g.d,p);
+    }
+}
+
+// A source request as a message shows it.
+fn put_request(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc {
+    if n == NONE { put(&mut out,b"absent"); return; }
+    if cert_value::kind(&d,n) == cert_value::STRING {
+        let path = text(&d,n);
+        put(&mut out,b"path = ");
+        src_object::quoted(&mut out,&path);
+        return;
+    }
+    let registry = text(&d,find(&d,n,b"registry"));
+    let version = text(&d,find(&d,n,b"version"));
+    put(&mut out,b"registry = ");
+    src_object::quoted(&mut out,&registry);
+    put(&mut out,b", version = ");
+    src_object::quoted(&mut out,&version);
+}
+
+// Whether an editable package asks for exactly what the lock recorded.
+fn agrees(g: &Graph, s: &Source, n: usize, name: &[u8], dir: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let file = src_object::below(&dir,b"Kamotsu.toml");
+    let locked = find(&s.d,find(&s.d,s.lock,b"edges"),&name);
+    if locked == NONE || !cert_value::has_text(&s.d,find(&s.d,s.lock,b"editable"),&name) {
+        let head = fill(b"{} declares editable package `{}` absent from {}; ",&file,&name,&src_lock::FILE);
+        let tail = fill(b"run `kamotsu update --index FILE --preview` in {}",&s.control,b"",b"");
+        put(&mut problem,&head);
+        put(&mut problem,&tail);
+        return false;
+    }
+    let mut w = cert_value::new();
+    let now = cert_value::table(&mut w);
+    put_requests(&g,n,&mut w,now);
+    if cert_value::same(&s.d,locked,&w,now) { return true; }
+    let words = fill(b"{} source requests differ from {}:",&file,&src_lock::FILE,b"");
+    put(&mut problem,&words);
+    let left = cert_value::members(&s.d,locked);
+    let right = cert_value::members(&w,now);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() || j < right.len() decreases left.len()-i+(right.len()-j) {
+        let mut order = 0i32;
+        if i == left.len() { order = 1; }
+        else if j == right.len() { order = -1; }
+        else { order = cert_value::compare_keys(&s.d,left[i],&w,right[j]); }
+        let mut a = NONE;
+        let mut b = NONE;
+        if order <= 0 { a = left[i]; i += 1; }
+        if order >= 0 { b = right[j]; j += 1; }
+        if a != NONE && b != NONE && cert_value::same(&s.d,a,&w,b) { continue; }
+        let mut change: Vec<u8> = vec_new();
+        if a == NONE { put(&mut change,b"added"); }
+        else if b == NONE { put(&mut change,b"removed"); }
+        else { put(&mut change,b"changed"); }
+        put(&mut change,b" dependencies.");
+        if a != NONE { let target = cert_value::key(&s.d,a); put(&mut change,&target); }
+        else { let target = cert_value::key(&w,b); put(&mut change,&target); }
+        put(&mut change,b": locked ");
+        put_request(&mut change,&s.d,a);
+        put(&mut change,b", manifest ");
+        put_request(&mut change,&w,b);
+        byte(&mut problem,10);
+        put(&mut problem,&change);
+    }
+    let last = fill(b"\nrun `kamotsu update --index FILE --preview` in {}",&s.control,b"",b"");
+    put(&mut problem,&last);
+    false
+}
+
+// Read the package in a directory. NONE with the reasons in `list`.
+fn local(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &mut Sources) -> usize uses alloc,env,fs {
+    let mut found = diag::diagnostics();
+    let mut snapshot = cert_sources::snapshot();
+    let whole = cert_sources::scan(&dir,&mut snapshot,&mut found);
+    let allow = s.generate && compare(&dir,&s.control) == 0;
+    // A generator can create the first src directory of its package.
+    let mut started = whole;
+    if !whole && allow && diag::count(&found) == 1 {
+        let code = cert_report::code(&found,0);
+        let sources = src_object::below(&dir,b"src");
+        let has_manifest = match cert_sources::find(&snapshot,b"Kamotsu.toml") { Some(_) => true, None => false, };
+        started = has_manifest && std::bytes::equal(&code,&cert_codes::MISSING_SOURCE) && !host::present(&sources);
+    }
+    if !started { diag::extend(&mut list,&found); return NONE; }
+    let n = cert_value::table(&mut g.d);
+    let row = match cert_sources::find(&snapshot,b"Kamotsu.toml") { Some(i) => i, None => { return NONE; }, };
+    let source = cert_sources::contents(&snapshot,row);
+    let good = metadata(&mut g,n,&source,&mut list,&mut files);
+    if !good { return NONE; }
+    let name = text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"name"));
+    let paths = cert_value::put_array(&mut g.d,n,b"paths");
+    cert_value::put_array(&mut g.d,n,b"missing");
+    cert_value::put_text(&mut g.d,n,b"at",&dir);
+    cert_value::put_text(&mut g.d,n,b"directory",&dir);
+    // Another directory may hold a package of the same name. That is refused
+    // later, so its files must stay apart from these.
+    let taken = node(&g,&name) != NONE;
+    let count = cert_sources::count(&snapshot);
+    let mut i = 0usize;
+    while i < count && !taken decreases count-i {
+        let path = cert_sources::path(&snapshot,i);
+        let data = cert_sources::contents(&snapshot,i);
+        let full = src_object::below(&name,&path);
+        cert_value::push_text(&mut g.d,paths,&path);
+        src_object::add(&mut g.files,&full,&data,false);
+        i += 1;
+    }
+    if taken { return n; }
+    if whole && cert_sources::has_lock(&snapshot) {
+        let data = cert_sources::lock(&snapshot);
+        keep_lock(&mut g,&name,&data);
+    }
+    let mut why: Vec<u8> = vec_new();
+    generator_files(&mut g,&s,n,&name,&dir,allow,&mut why);
+    if why.len() > 0 {
+        let words = fill(b"cannot capture generator for {}: {}",&name,&why,b"");
+        refuse(&mut list,&words);
+        return NONE;
+    }
+    if s.lock == NONE { return n; }
+    let mut problem: Vec<u8> = vec_new();
+    let root = text(&s.d,find(&s.d,s.lock,b"root"));
+    if compare(&dir,&s.control) == 0 && compare(&name,&root) != 0 {
+        let file = src_object::below(&dir,b"Kamotsu.toml");
+        let head = fill(b"{} declares package `{}` but {} ",&file,&name,&src_lock::FILE);
+        let tail = fill(b"selects root `{}`",&root,b"",b"");
+        put(&mut problem,&head);
+        put(&mut problem,&tail);
+    } else {
+        let same = agrees(&g,&s,n,&name,&dir,&mut problem);
+        if same { return n; }
+    }
+    refuse(&mut list,&problem);
+    NONE
+}
+
+// Remember the proof lock of a package.
+pub fn keep_lock(g: &mut Graph, name: &[u8], data: &[u8]) uses alloc {
+    let full = src_object::below(&name,b"Kamotsu.lock");
+    src_object::add(&mut g.files,&full,&data,false);
+}
+
+// Take over a package that an earlier graph captured, with all its files.
+fn adopt(g: &mut Graph, from: &Graph, m: usize, at: &[u8]) -> usize uses alloc {
+    let name = text(&from.d,find(&from.d,m,b"name"));
+    let n = cert_value::table(&mut g.d);
+    let mut i = 0usize;
+    while i < 5 decreases 5-i {
+        let part = cert_text::word(b"directory manifest edges paths missing",i);
+        let made = cert_value::graft(&mut g.d,&from.d,find(&from.d,m,&part));
+        cert_value::member(&mut g.d,n,&part,made);
+        i += 1;
+    }
+    cert_value::put_text(&mut g.d,n,b"at",&at);
+    let prefix = src_object::below(&name,b"");
+    let count = src_object::files(&from.files);
+    i = 0;
+    while i < count decreases count-i {
+        let path = src_object::name(&from.files,i);
+        if path.len() > prefix.len() && std::bytes::equal(&path[0..prefix.len()],&prefix) {
+            let data = src_object::contents(&from.files,i);
+            let run = src_object::executable(&from.files,i);
+            src_object::add(&mut g.files,&path,&data,run);
+        }
+        i += 1;
+    }
+    n
+}
+
+// The edges of a pinned package are those its lock recorded.
+fn as_locked(g: &Graph, s: &Source, n: usize, name: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut w = cert_value::new();
+    let now = cert_value::table(&mut w);
+    put_requests(&g,n,&mut w,now);
+    if cert_value::same(&s.d,find(&s.d,find(&s.d,s.lock,b"edges"),&name),&w,now) { return true; }
+    let words = fill(b"{} edges for `{}` differ from its pinned Kamotsu.toml",&src_lock::FILE,&name,b"");
+    put(&mut problem,&words);
+    false
+}
+
+// Read one package by its name in the catalog or lock.
+fn pinned(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let entry = find(&s.d,s.pins,&name);
+    if entry == NONE {
+        let words = fill(b"Kamotsu.sources.lock has no pin for `{}`",&name,b"",b"");
+        if s.kind == CATALOG {
+            let other = fill(b"catalog lacks required package `{}`",&name,b"",b"");
+            put(&mut problem,&other);
+        } else if s.kind == SELECTED {
+            let other = fill(b"no selected version of `{}`",&name,b"",b"");
+            put(&mut problem,&other);
+        } else { put(&mut problem,&words); }
+        return NONE;
+    }
+    let pin = src_lock::pin(&s.d,entry);
+    let mut n = NONE;
+    if s.kind == CATALOG {
+        let checkout = src_object::below(&s.folder,&name);
+        let o = src_git::fetch_new(&s.store,&name,&pin,&checkout,s.online,&mut problem);
+        if !o.good { return NONE; }
+        n = from_object(&mut g,&name,&o,&mut problem);
+    } else {
+        let o = src_object::load(&s.store,&name,&pin,&mut problem);
+        if !o.good { return NONE; }
+        n = from_object(&mut g,&name,&o,&mut problem);
+    }
+    if n == NONE { return NONE; }
+    let known = src_object::valid_pin(&name,&pin,&mut problem);
+    if !known { return NONE; }
+    cert_value::put_text(&mut g.d,n,b"at",&name);
+    if s.kind == LOCKED || s.kind == MIXED {
+        let shown = src_object::below(&s.store,&pin.sha256);
+        cert_value::put_text(&mut g.d,n,b"directory",&shown);
+    } else { cert_value::put_text(&mut g.d,n,b"directory",&name); }
+    if s.registry == NONE { return n; }
+    let versions = find(&s.d,s.registry,b"versions");
+    let expected = find(&s.d,versions,&name);
+    if expected == NONE {
+        let words = fill(b"registry selection has no version for `{}`",&name,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    let version = text(&s.d,expected);
+    let declared = text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"version"));
+    if compare(&version,&declared) == 0 { return n; }
+    let words = fill(b"registry selected {} {} but its pinned Kamotsu.toml declares {}",&name,&version,&declared);
+    put(&mut problem,&words);
+    NONE
+}
+
+fn at_directory(g: &Graph, dir: &[u8]) -> usize {
+    let mut n = first(&g.d,g.nodes);
+    while n != NONE {
+        if cert_value::text_is(&g.d,find(&g.d,n,b"at"),&dir) { return n; }
+        n = next(&g.d,n);
+    }
+    NONE
+}
+
+fn is_active(g: &Graph, n: usize) -> bool { cert_value::value(&g.d,find(&g.d,n,b"active")) == 1 }
+
+fn set_active(g: &mut Graph, n: usize, value: i64) uses alloc {
+    let flag = cert_value::integer(&mut g.d,value);
+    cert_value::set(&mut g.d,n,b"active",flag);
+}
+
+fn is_02(g: &Graph, n: usize) -> bool {
+    cert_value::text_is(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"language"),b"0.2.0")
+}
+
+fn language(g: &Graph, n: usize) -> Vec<u8> uses alloc {
+    text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"language"))
+}
+
+// The same for a declaration in a directory. Nothing without a reason stands
+// for a declaration that is left open.
+fn local_target(g: &Graph, s: &Source, dir: &[u8], e: usize, why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let nothing = cert_text::copy(b"");
+    let path = find(&g.d,e,b"path");
+    if path == NONE {
+        if s.kind == EDITABLE { return nothing; }
+        let file = src_object::below(&dir,b"Kamotsu.toml");
+        let words = fill(b"{} requires a registry selection; run `kamotsu fetch --index FILE --expect-index DIGEST` in {}",&file,&s.control,b"");
+        put(&mut why,&words);
+        return nothing;
+    }
+    let words = text(&g.d,path);
+    let full = src_object::below(&dir,&words);
+    if s.kind == EDITABLE { return editable_path(&s.control,&full,&mut why); }
+    match host::canonical(&full) {
+        Ok(p) => p,
+        Err(code) => { let shown = host::message(code); put(&mut why,&shown); nothing },
+    }
+}
+
+// The directory that an edge selects, or nothing with the reason.
+fn target(g: &Graph, s: &Source, dir: &[u8], e: usize, why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    if s.kind == LOCAL || s.kind == EDITABLE { return local_target(&g,&s,&dir,e,&mut why); }
+    let package = member(&g,e,b"package");
+    // An editable package of a mixed graph was resolved when it was captured.
+    if s.kind == MIXED && find(&s.d,s.pins,&dir) == NONE { return package; }
+    let path = find(&g.d,e,b"path");
+    if path == NONE {
+        if s.registry != NONE { return package; }
+        let registry = member(&g,e,b"registry");
+        let words = fill(b"registry `{}` requires a resolved source lock; use `kamotsu fetch --index <file> --root <package>` in a separate directory for the indexed root",&registry,b"",b"");
+        put(&mut why,&words);
+        return package;
+    }
+    let words = text(&g.d,path);
+    let problem = sibling_problem(&dir,&package,&words);
+    put(&mut why,&problem);
+    package
+}
+
+fn with_route(g: &Graph, words: &[u8], n: usize, e: usize) -> Vec<u8> uses alloc {
+    let path = route(&g,n,e);
+    fill(b"{}\n{}",&words,&path,b"")
+}
+
+// A package that was reached before, over another edge.
+fn again(g: &Graph, n: usize, dir: &[u8], parent: usize, e: usize, list: &mut Diagnostics) -> bool uses alloc {
+    if parent == NONE { return true; }
+    let mut words: Vec<u8> = vec_new();
+    let package = member(&g,e,b"package");
+    let name = member(&g,n,b"name");
+    let directory = member(&g,n,b"directory");
+    if is_active(&g,n) {
+        let line = fill(b"local dependency cycle at {}",&dir,b"",b"");
+        put(&mut words,&line);
+    } else if compare(&package,&name) != 0 {
+        let line = fill(b"dependency key `{}` does not match package `{}` at {}",&package,&name,&dir);
+        put(&mut words,&line);
+    } else { return true; }
+    let whole = with_route(&g,&words,parent,e);
+    refuse(&mut list,&whole);
+    false
+}
+
+// Whether the package at n may be used over an edge of its parent.
+fn is_usable(g: &Graph, n: usize, name: &[u8], dir: &[u8], parent: usize, e: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let package = member(&g,e,b"package");
+    if compare(&package,&name) != 0 || !is_library(&g,n) {
+        let line = fill(b"dependency `{}` requires a [library] package with that name at {}",&package,&dir,b"");
+        let whole = with_route(&g,&line,parent,e);
+        refuse(&mut list,&whole);
+        return false;
+    }
+    if !is_02(&g,parent) && is_02(&g,n) {
+        let consumer = member(&g,parent,b"name");
+        let newer = language(&g,n);
+        let older = language(&g,parent);
+        let head = fill(b"dependency `{}` is written in Makoto {}, but `{}` is written in Makoto ",&name,&newer,&consumer);
+        let line = fill(b"{}{}; a 0.1.0 package depends only on 0.1.0 libraries",&head,&older,b"");
+        let whole = with_route(&g,&line,parent,e);
+        refuse(&mut list,&whole);
+        return false;
+    }
+    let previous = node(&g,&name);
+    if previous == NONE { return true; }
+    let a = route(&g,previous,NONE);
+    let was = member(&g,previous,b"directory");
+    let b = route(&g,parent,e);
+    let head = fill(b"dependency `{}` resolved to two different directories\n{} selects {}\n",&name,&a,&was);
+    let line = fill(b"{}{} selects {}",&head,&b,&dir);
+    refuse(&mut list,&line);
+    false
+}
+
+// Read the package at `dir`. NONE with the reasons in `list`.
+fn read(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &mut Sources) -> usize uses alloc,env,fs,time {
+    if s.kind == LOCAL || s.kind == EDITABLE { return local(&mut g,&s,&dir,&mut list,&mut files); }
+    if s.kind == MIXED {
+        let m = node(&s.known,&dir);
+        if m != NONE { return adopt(&mut g,&s.known,m,&dir); }
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let mut n = pinned(&mut g,&s,&dir,&mut problem);
+    if n != NONE && s.kind == MIXED {
+        let same = as_locked(&g,&s,n,&dir,&mut problem);
+        if !same { n = NONE; }
+    }
+    if n == NONE { refuse(&mut list,&problem); }
+    n
+}
+
+// Read the package at `dir` and everything it reaches. The node, or NONE.
+fn visit(g: &mut Graph, s: &Source, dir: &[u8], parent: usize, e: usize, list: &mut Diagnostics, files: &mut Sources, fuel: usize) -> usize
+    uses alloc,env,fs,time decreases fuel
+{
+    assert fuel > 0;
+    let known = at_directory(&g,&dir);
+    if known != NONE {
+        let fine = again(&g,known,&dir,parent,e,&mut list);
+        return if fine { known } else { NONE };
+    }
+    let mut found = diag::diagnostics();
+    let n = read(&mut g,&s,&dir,&mut found,&mut files);
+    if n == NONE {
+        if parent == NONE { diag::extend(&mut list,&found); return NONE; }
+        let path = route(&g,parent,e);
+        let words = fill(b"while reading {}\n{}",&dir,&path,b"");
+        let count = diag::count(&found);
+        let mut i = 0usize;
+        while i < count decreases count-i {
+            diag::copy_record(&mut list,&found,i);
+            diag::note(&mut list,&words);
+            i += 1;
+        }
+        return NONE;
+    }
+    let name = text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"name"));
+    if parent != NONE {
+        let fine = is_usable(&g,n,&name,&dir,parent,e,&mut list);
+        if !fine { return NONE; }
+        let from = member(&g,parent,b"name");
+        cert_value::put_text(&mut g.d,n,b"parent",&from);
+        cert_value::put_integer(&mut g.d,n,b"via",e as i64);
+    }
+    cert_value::put_text(&mut g.d,n,b"name",&name);
+    set_active(&mut g,n,1);
+    let nodes = g.nodes;
+    cert_value::member(&mut g.d,nodes,&name,n);
+    let mut c = first(&g.d,find(&g.d,n,b"edges"));
+    while c != NONE {
+        let mut why: Vec<u8> = vec_new();
+        let path = target(&g,&s,&dir,c,&mut why);
+        if why.len() > 0 {
+            let package = member(&g,c,b"package");
+            let what = requested(&g,c);
+            let line = fill(b"cannot resolve dependency `{}` at {}: {}",&package,&what,&why);
+            let whole = with_route(&g,&line,n,c);
+            refuse(&mut list,&whole);
+            return NONE;
+        }
+        if path.len() > 0 {
+            let reached = visit(&mut g,&s,&path,n,c,&mut list,&mut files,fuel-1);
+            if reached == NONE { return NONE; }
+        }
+        c = next(&g.d,c);
+    }
+    set_active(&mut g,n,0);
+    let order = g.order;
+    cert_value::push_text(&mut g.d,order,&name);
+    n
+}
+
+// Every library module has one owner and its file.
+fn owners(g: &Graph, all: &[usize], owned: &mut Doc, table: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let n = all[i];
+        let name = member(&g,n,b"name");
+        let mut m = if is_library(&g,n) { first(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"library")) } else { NONE };
+        while m != NONE {
+            let module = text(&g.d,m);
+            let previous = find(&owned,table,&module);
+            if previous != NONE {
+                let other = text(&owned,previous);
+                let head = fill(b"module `{}` is owned by both `{}` and `{}`",&module,&name,&other);
+                let a = route(&g,node(&g,&other),NONE);
+                let b = route(&g,n,NONE);
+                let line = fill(b"{}\n{}\n{}",&head,&a,&b);
+                refuse(&mut list,&line);
+                return false;
+            }
+            cert_value::put_text(&mut owned,table,&module,&name);
+            let path = fill(b"src/{}.mkt",&module,b"",b"");
+            if !has_path(&g,n,&path) {
+                let line = fill(b"source library `{}` is missing {}",&name,&path,b"");
+                let whole = with_route(&g,&line,n,NONE);
+                refuse(&mut list,&whole);
+                return false;
+            }
+            m = next(&g.d,m);
+        }
+        i += 1;
+    }
+    true
+}
+
+// No file shadows another package's module, and no two differ only by case.
+fn linked(g: &Graph, all: &[usize], owned: &Doc, table: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut seen = cert_value::new();
+    let taken = cert_value::table(&mut seen);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let n = all[i];
+        let name = member(&g,n,b"name");
+        let mut p = first(&g.d,find(&g.d,n,b"paths"));
+        let mut rest = first(&g.d,find(&g.d,n,b"missing"));
+        while p != NONE || rest != NONE {
+            if p == NONE { p = rest; rest = NONE; }
+            let path = text(&g.d,p);
+            let module = source_module(&path);
+            p = next(&g.d,p);
+            if module.len() == 0 { continue; }
+            let owner = find(&owned,table,&module);
+            if owner != NONE && !cert_value::text_is(&owned,owner,&name) {
+                let other = text(&owned,owner);
+                let a = route(&g,n,NONE);
+                let b = route(&g,node(&g,&other),NONE);
+                let head = fill(b"local `{}` shadows module `{}` owned by dependency `{}`",&path,&module,&other);
+                let line = fill(b"{}\n{}\n{}",&head,&a,&b);
+                refuse(&mut list,&line);
+                return false;
+            }
+            if owner == NONE && is_library(&g,n) {
+                let line = fill(b"source library `{}` does not declare module `{}` from `{}`",&name,&module,&path);
+                let whole = with_route(&g,&line,n,NONE);
+                refuse(&mut list,&whole);
+                return false;
+            }
+            let low = cert_manifest::lowered(&path);
+            let entry = find(&seen,taken,&low);
+            if entry != NONE {
+                let was = text(&seen,first(&seen,entry));
+                if compare(&was,&path) != 0 {
+                    let other = text(&seen,next(&seen,first(&seen,entry)));
+                    let a = route(&g,node(&g,&other),NONE);
+                    let b = route(&g,n,NONE);
+                    let head = fill(b"paths collide under case folding: `{}`, `{}`",&was,&path,b"");
+                    let line = fill(b"{}\n{}\n{}",&head,&a,&b);
+                    let nowhere = diag::generated();
+                    diag::error(&mut list,&cert_codes::CASE_COLLISION,nowhere,&line);
+                    return false;
+                }
+            } else {
+                let pair = cert_value::put_array(&mut seen,taken,&low);
+                cert_value::push_text(&mut seen,pair,&path);
+                cert_value::push_text(&mut seen,pair,&name);
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+// Follow a root's declarations. False with the reasons in `list`.
+// Diagnostics about a manifest in a directory name a file of `files`.
+pub fn discover(g: &mut Graph, s: &Source, root: &[u8], list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let n = visit(&mut g,&s,&root,NONE,NONE,&mut list,&mut files,LONGEST);
+    if n == NONE { return false; }
+    let all = cert_value::members(&g.d,g.nodes);
+    let mut owned = cert_value::new();
+    let table = cert_value::table(&mut owned);
+    let single = owners(&g,&all,&mut owned,table,&mut list);
+    if !single { return false; }
+    let clean = linked(&g,&all,&owned,table,&mut list);
+    if !clean { return false; }
+    if is_library(&g,n) || has_path(&g,n,b"src/main.mkt") { return true; }
+    let nowhere = diag::generated();
+    if has_path(&g,n,b"src/lib.mkt") {
+        diag::error(&mut list,&NO_LIBRARY,nowhere,b"a source library must declare its modules in [library]; src/lib.mkt alone does not select a library");
+    }
+    let name = member(&g,n,b"name");
+    let words = fill(b"binary package `{}` has no root module `src/main.mkt` at {}",&name,&root,b"");
+    diag::error(&mut list,&NO_ROOT,nowhere,&words);
+    false
+}
+
+// Names as a message lists them.
+fn put_names(out: &mut Vec<u8>, d: &Doc, nodes: &[usize], keys: bool) uses alloc {
+    byte(&mut out,91);
+    let mut i = 0usize;
+    while i < nodes.len() decreases nodes.len()-i {
+        if i > 0 { put(&mut out,b", "); }
+        if keys { let name = cert_value::key(&d,nodes[i]); src_object::quoted(&mut out,&name); }
+        else { let name = text(&d,nodes[i]); src_object::quoted(&mut out,&name); }
+        i += 1;
+    }
+    byte(&mut out,93);
+}
+
+// Read every editable package once. Those of a lock must still agree with it.
+pub fn capture_editable(g: &mut Graph, s: &Source, list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let objects = store(&s.control);
+    let clean = inspect_store(&objects,false,&mut problem);
+    if !clean { refuse(&mut list,&problem); return false; }
+    let whole = discover(&mut g,&s,&s.control,&mut list,&mut files);
+    if !whole { return false; }
+    if s.lock == NONE { return true; }
+    let expected = cert_value::children(&s.d,find(&s.d,s.lock,b"editable"));
+    let reached = cert_value::members(&g.d,g.nodes);
+    let mut same = expected.len() == reached.len();
+    let mut i = 0usize;
+    while i < reached.len() && same decreases reached.len()-i {
+        let name = cert_value::key(&g.d,reached[i]);
+        same = cert_value::text_is(&s.d,expected[i],&name);
+        i += 1;
+    }
+    if same { return true; }
+    let root = root_name(&g);
+    put(&mut problem,&src_lock::FILE);
+    put(&mut problem,b" editable packages ");
+    put_names(&mut problem,&s.d,&expected,false);
+    let words = fill(b" differ from those reachable from `{}`: ",&root,b"",b"");
+    put(&mut problem,&words);
+    put_names(&mut problem,&g.d,&reached,true);
+    refuse(&mut list,&problem);
+    false
+}
+
+// The package that a graph starts from.
+pub fn root_name(g: &Graph) -> Vec<u8> uses alloc { text(&g.d,cert_value::last(&g.d,g.order)) }
+
+// Check a complete graph against the lock that selected it.
+pub fn confirm(g: &Graph, s: &Source, list: &mut Diagnostics) -> bool uses alloc {
+    let edges = find(&s.d,s.lock,b"edges");
+    let mut problem: Vec<u8> = vec_new();
+    if cert_value::size(&s.d,edges) != cert_value::size(&g.d,g.nodes) {
+        let root = text(&s.d,find(&s.d,s.lock,b"root"));
+        let words = fill(b"{} contains packages unreachable from `{}`",&src_lock::FILE,&root,b"");
+        refuse(&mut list,&words);
+        return false;
+    }
+    let all = cert_value::members(&s.d,edges);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = cert_value::key(&s.d,all[i]);
+        let n = node(&g,&name);
+        let mut same = false;
+        if n != NONE { same = as_locked(&g,&s,n,&name,&mut problem); }
+        if !same { refuse(&mut list,&problem); return false; }
+        i += 1;
+    }
+    true
+}
+
+// The modules that a package claims, as an array in `d`.
+pub fn put_modules(g: &Graph, n: usize, d: &mut Doc, list: usize) uses alloc {
+    let library = is_library(&g,n);
+    let mut m = if library { first(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"library")) } else { first(&g.d,find(&g.d,n,b"paths")) };
+    let mut rest = if library { NONE } else { first(&g.d,find(&g.d,n,b"missing")) };
+    while m != NONE || rest != NONE {
+        if m == NONE { m = rest; rest = NONE; }
+        let words = text(&g.d,m);
+        if library { cert_value::push_text(&mut d,list,&words); }
+        else {
+            let module = source_module(&words);
+            if module.len() > 0 { cert_value::push_text(&mut d,list,&module); }
+        }
+        m = next(&g.d,m);
+    }
+}
+
+// The edges of a node as a lock records them.
+pub fn put_requests(g: &Graph, n: usize, d: &mut Doc, table: usize) uses alloc {
+    let mut e = first(&g.d,find(&g.d,n,b"edges"));
+    while e != NONE {
+        let package = member(&g,e,b"package");
+        let path = find(&g.d,e,b"path");
+        if path != NONE {
+            let words = text(&g.d,path);
+            cert_value::put_text(&mut d,table,&package,&words);
+        } else {
+            let registry = member(&g,e,b"registry");
+            let version = member(&g,e,b"version");
+            let r = cert_value::put_table(&mut d,table,&package);
+            cert_value::put_text(&mut d,r,b"registry",&registry);
+            cert_value::put_text(&mut d,r,b"version",&version);
+        }
+        e = next(&g.d,e);
+    }
+}
+
+// The lock of a pinned graph as a new table in `d`, or NONE.
+pub fn lock(g: &Graph, s: &Source, root: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,made,b"format",if s.registry == NONE { 1i64 } else { 2i64 });
+    cert_value::put_text(&mut d,made,b"root",&root);
+    let packages = cert_value::put_table(&mut d,made,b"packages");
+    let edges = cert_value::put_table(&mut d,made,b"edges");
+    let all = cert_value::members(&g.d,g.nodes);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = member(&g,all[i],b"name");
+        let pin = cert_value::graft(&mut d,&s.d,find(&s.d,s.pins,&name));
+        cert_value::member(&mut d,packages,&name,pin);
+        let table = cert_value::put_table(&mut d,edges,&name);
+        put_requests(&g,all[i],&mut d,table);
+        i += 1;
+    }
+    if s.registry != NONE {
+        let selection = cert_value::graft(&mut d,&s.d,s.registry);
+        cert_value::member(&mut d,made,b"registry",selection);
+    }
+    let good = src_lock::valid(&d,made,&mut problem);
+    if good { made } else { NONE }
+}

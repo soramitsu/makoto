@@ -1,0 +1,263 @@
+// The rules about a whole package that follow the lowering of its bodies: the
+// main function and the tests, calls that form a cycle and modules that do.
+use diag::Span;
+use fr_core::at;
+use fr_core::item;
+use fr_core::place_of;
+use fr_core::size;
+use fr_flow::Graph;
+use fr_state::Env;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::h_span;
+use fr_state::say;
+use fr_state::say_core;
+
+// ---- The main function and the tests ---------------------------------------
+
+fn has_requires(e: &Env, f: usize) -> bool {
+    let clauses = syn_ast::get(&e.tree, f, syn_ast::FN_CLAUSES);
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, clauses) {
+        if syn_ast::kind(&e.tree, syn_ast::item(&e.tree, clauses, i)) == syn_ast::REQUIRES { return true; }
+        i += 1;
+    }
+    false
+}
+fn no_params(e: &Env, sig: usize) -> bool { fr_state::len(&e, h(&e, sig, fr_state::SIG_PARAMS)) == 0 }
+
+// The Core number of `main` in the root module plus one, or 0 with an error.
+// Also check the shape of each test.
+pub fn entry(e: &mut Env) -> u64 uses alloc {
+    let unit = fr_state::ty0(&mut e, core_ids::TY_UNIT);
+    let mut i = 0usize;
+    while i < e.fns.len() {
+        let f = i;
+        i += 1;
+        let sig = match fr_sema::force_fn_sig(&mut e, f) { Some(s) => s, None => { continue; }, };
+        if h(&e, sig, fr_state::SIG_TEST) == 0 { continue; }
+        let n = h(&e, fr_state::head(&e, f), fr_state::SRC_ITEM);
+        if !no_params(&e, sig) || h(&e, sig, fr_state::SIG_RET) as u64 != unit || has_requires(&e, n) {
+            let place = syn_ast::span(&e.tree, n);
+            err(&mut e, fr_codes::BAD_TEST, place, b"a `#[test]` function takes no parameters, returns `()` and has no `requires`");
+        }
+    }
+    let word = fr_state::text(&mut e, b"main");
+    let found = fr_state::find(&e, fr_state::MAP_NAME, 0, word, 0);
+    if found == 0 || h(&e, found - 1, fr_state::NAME_IMPORTED) != 0 {
+        let file = fr_state::module_file(&e, 0, syn_ast::ROLE_IMPL);
+        let place = if file == 0 { diag::generated() } else { diag::span(file - 1, 0, 0) };
+        err(&mut e, fr_codes::BAD_MAIN, place, b"the root module must define `fn main()` (0.1 builds binary packages)");
+        return 0;
+    }
+    let d = h(&e, found - 1, fr_state::NAME_DEF);
+    if fr_state::def_kind(d) != fr_state::DEF_FN {
+        let place = h_span(&e, found - 1, fr_state::NAME_SPAN);
+        err(&mut e, fr_codes::BAD_MAIN, place, b"`main` in the root module must be a function");
+        return 0;
+    }
+    let f = fr_state::def_index(d);
+    let sig = match fr_sema::force_fn_sig(&mut e, f) { Some(s) => s, None => { return 0; }, };
+    let n = h(&e, fr_state::head(&e, f), fr_state::SRC_ITEM);
+    let byte = fr_state::ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let ret = h(&e, sig, fr_state::SIG_RET) as u64;
+    if !no_params(&e, sig) || has_requires(&e, n) || (ret != unit && ret != byte) || h(&e, sig, fr_state::SIG_TEST) != 0 {
+        let place = syn_ast::span(&e.tree, n);
+        err(&mut e, fr_codes::BAD_MAIN, place, b"`main` takes no parameters, has no `requires`, returns `()` or `u8`, and is not a test (ch. 01 \xc2\xa76.5)");
+        return 0;
+    }
+    fr_state::fn_id(f) + 1
+}
+
+// ---- Modules ---------------------------------------------------------------
+
+pub fn modules(e: &mut Env) uses alloc {
+    let n = e.mods.len();
+    let mut g = fr_flow::graph();
+    let mut a = 0usize;
+    while a < n {
+        fr_flow::begin(&mut g);
+        let mut b = 0usize;
+        while b < n {
+            if fr_state::find(&e, fr_state::MAP_EDGE, a, b, 0) != 0 { fr_flow::edge(&mut g, b); }
+            b += 1;
+        }
+        a += 1;
+    }
+    let found = fr_flow::cycles(&g);
+    let mut i = 0usize;
+    while i < found.len() {
+        let last = i + found[i];
+        say(&mut e, b"the module dependency graph has a cycle through ");
+        let mut j = i + 1;
+        while j <= last {
+            if j > i + 1 { say(&mut e, b", "); }
+            fr_state::say_module(&mut e, found[j]);
+            j += 1;
+        }
+        let place = first_use(&e, &found[i + 1..last + 1]);
+        fail(&mut e, fr_codes::MODULE_CYCLE, place);
+        i = last + 1;
+    }
+}
+// The first edge inside a cycle, by its ends.
+fn first_use(e: &Env, members: &[usize]) -> Span {
+    let mut i = 0usize;
+    while i < members.len() {
+        let mut j = 0usize;
+        while j < members.len() {
+            let s = fr_state::find(&e, fr_state::MAP_EDGE, members[i], members[j], 0);
+            if s != 0 { return h_span(&e, s - 1, 0); }
+            j += 1;
+        }
+        i += 1;
+    }
+    diag::generated()
+}
+
+// ---- Calls -----------------------------------------------------------------
+
+fn say_name(e: &mut Env, record: u64, name: usize) uses alloc {
+    let q = at(&e, record, name);
+    let module = at(&e, q, core_ids::QNAME_MODULE);
+    let word = at(&e, q, core_ids::QNAME_NAME);
+    say_core(&mut e, module);
+    say(&mut e, b"::");
+    say_core(&mut e, word);
+}
+// Report the cycles of a graph over the records of `list`, whose names and
+// spans are the given fields.
+fn no_cycles(e: &mut Env, g: &Graph, list: u64, name: usize, span: usize, what: &[u8]) uses alloc {
+    let found = fr_flow::cycles(&g);
+    let mut i = 0usize;
+    while i < found.len() {
+        let last = i + found[i];
+        say(&mut e, b"not supported in 0.1: mutual recursion (");
+        say(&mut e, &what);
+        say(&mut e, b" call cycle through ");
+        let mut j = i + 1;
+        while j <= last {
+            if j > i + 1 { say(&mut e, b", "); }
+            let member = item(&e, list, found[j]);
+            say_name(&mut e, member, name);
+            j += 1;
+        }
+        say(&mut e, b")");
+        let place = place_of(&e, at(&e, item(&e, list, found[i + 1]), span));
+        fail(&mut e, fr_codes::UNSUPPORTED_MUTUAL_RECURSION, place);
+        i = last + 1;
+    }
+}
+fn has(set: &[usize], value: usize) -> bool {
+    let mut i = 0usize;
+    while i < set.len() {
+        if set[i] == value { return true; }
+        i += 1;
+    }
+    false
+}
+fn function_at(e: &Env, fns: u64, id: u64) -> u64 {
+    if id < fr_state::FIRST_USER_FN || id - fr_state::FIRST_USER_FN >= size(&e, fns) as u64 { return 0; }
+    item(&e, fns, (id - fr_state::FIRST_USER_FN) as usize)
+}
+
+// A total function may not call a partial one. Report each such call.
+fn partial_calls(e: &mut Env, fns: u64, caller: u64, block: u64) uses alloc {
+    let mut calls: Vec<u64> = vec_new(); // callee, span
+    fr_calls::sites(&e, block, &mut calls);
+    let mut i = 0usize;
+    while i < calls.len() {
+        let g = function_at(&e, fns, calls[i]);
+        if g != 0 && at(&e, g, core_ids::FUNC_PARTIAL) != 0 {
+            say(&mut e, b"total function `");
+            say_name(&mut e, caller, core_ids::FUNC_NAME);
+            say(&mut e, b"` calls partial function `");
+            say_name(&mut e, g, core_ids::FUNC_NAME);
+            say(&mut e, b"`");
+            let place = place_of(&e, calls[i + 1]);
+            fail(&mut e, fr_codes::PARTIAL_CALL_IN_TOTAL, place);
+        }
+        i += 2;
+    }
+}
+
+// A call through a function value that forms a cycle has an error of its own,
+// FN_VALUE_CYCLE. Function values are refused so far.
+//
+// Check the call graphs of the lowered functions, specification functions and
+// lemmas, lists of the image. `fns` has the functions of the package only,
+// the first with number FIRST_USER_FN.
+pub fn calls(e: &mut Env, fns: u64, specs: u64, lemmas: u64) uses alloc {
+    let mut g = fr_flow::graph();
+    let mut i = 0usize;
+    while i < size(&e, fns) {
+        fr_flow::begin(&mut g);
+        let f = item(&e, fns, i);
+        let mut set: Vec<usize> = vec_new();
+        let block = at(&e, f, core_ids::FUNC_BODY);
+        if block != 0 { fr_calls::functions(&e, block - 1, &mut set); }
+        let mut k = 0usize;
+        while k < set.len() {
+            if set[k] >= fr_state::FIRST_USER_FN as usize { fr_flow::edge(&mut g, set[k] - fr_state::FIRST_USER_FN as usize); }
+            k += 1;
+        }
+        let recursive = has(&set, i + fr_state::FIRST_USER_FN as usize);
+        let place = place_of(&e, at(&e, f, core_ids::FUNC_SPAN));
+        let unbounded = at(&e, f, core_ids::FUNC_PARTIAL) != 0;
+        let measured = size(&e, at(&e, f, core_ids::FUNC_DECREASES)) != 0;
+        if recursive && at(&e, f, core_ids::FUNC_INLINE_ALWAYS) != 0 {
+            say(&mut e, b"`#[inline(always)]` requires a nonrecursive function, but `");
+            say_name(&mut e, f, core_ids::FUNC_NAME);
+            say(&mut e, b"` calls itself");
+            fail(&mut e, fr_codes::RECURSIVE_INLINE, place);
+        }
+        if !unbounded && block != 0 { partial_calls(&mut e, fns, f, block - 1); }
+        if recursive && !unbounded && !measured {
+            say(&mut e, b"`");
+            say_name(&mut e, f, core_ids::FUNC_NAME);
+            say(&mut e, b"` calls itself and needs a `decreases` measure");
+            fail(&mut e, fr_codes::RECURSION_WITHOUT_DECREASES, place);
+        }
+        if !recursive && measured {
+            say(&mut e, b"`decreases` on `");
+            say_name(&mut e, f, core_ids::FUNC_NAME);
+            say(&mut e, b"`, which does not call itself");
+            fail(&mut e, fr_codes::DECREASES_WITHOUT_RECURSION, place);
+        }
+        i += 1;
+    }
+    no_cycles(&mut e, &g, fns, core_ids::FUNC_NAME, core_ids::FUNC_SPAN, b"function");
+
+    let mut g = fr_flow::graph();
+    i = 0;
+    while i < size(&e, lemmas) {
+        fr_flow::begin(&mut g);
+        let mut set: Vec<usize> = vec_new();
+        let steps = at(&e, item(&e, lemmas, i), core_ids::LEMMA_BODY);
+        if steps != 0 { fr_calls::lemmas(&e, steps - 1, &mut set); }
+        let mut k = 0usize;
+        while k < set.len() { fr_flow::edge(&mut g, set[k]); k += 1; }
+        i += 1;
+    }
+    no_cycles(&mut e, &g, lemmas, core_ids::LEMMA_NAME, core_ids::LEMMA_SPAN, b"lemma");
+
+    let mut g = fr_flow::graph();
+    i = 0;
+    while i < size(&e, specs) {
+        fr_flow::begin(&mut g);
+        let s = item(&e, specs, i);
+        let mut set: Vec<usize> = vec_new();
+        let clauses = at(&e, s, core_ids::SPECFN_REQUIRES);
+        let mut k = 0usize;
+        while k < size(&e, clauses) { fr_calls::specs(&e, at(&e, item(&e, clauses, k), core_ids::CLAUSE_PROP), &mut set); k += 1; }
+        let measures = at(&e, s, core_ids::SPECFN_DECREASES);
+        k = 0;
+        while k < size(&e, measures) { fr_calls::specs(&e, item(&e, measures, k), &mut set); k += 1; }
+        fr_calls::specs(&e, at(&e, s, core_ids::SPECFN_BODY), &mut set);
+        k = 0;
+        while k < set.len() { fr_flow::edge(&mut g, set[k]); k += 1; }
+        i += 1;
+    }
+    no_cycles(&mut e, &g, specs, core_ids::SPECFN_NAME, core_ids::SPECFN_SPAN, b"spec function");
+}

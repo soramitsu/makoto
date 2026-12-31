@@ -35,7 +35,7 @@ changed instructions available for refutation by Lean. Run the eight
 full controls with the same image and Core.
 
 ```sh
-python3 -B formal/native/saniwa/verify.py --controls padding "$image" "$core" "$out/controls"
+sh formal/native/saniwa/verify.sh --controls padding "$image" "$core" "$out/controls"
 ```
 
 The small fixture contains the four Core bodies in local ID order and

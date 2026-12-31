@@ -46,7 +46,30 @@ theorem sourcePost (xs ys : List Byte) (l : T_Layout) (s : Nat) (n : BitVec 64)
       if_pos (show 6 ≤ 6+j ∧ 6+j < 22 by omega),Nat.add_sub_cancel_left]
   have lens (vs : List Byte) : Makoto.Seq.len (asSource vs) = (vs.length : Int) := by simp [Makoto.Seq.len,asSource]
   have gen := atByte_source a
-  GENERATED_READS
+  have c0 : Makoto.Seq.get (asSource a) 0 = 78 := by
+    have q : Makoto.Seq.get (asSource a) 0 = _ := gen 0
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c1 : Makoto.Seq.get (asSource a) 1 = 82 := by
+    have q : Makoto.Seq.get (asSource a) 1 = _ := gen 1
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c2 : Makoto.Seq.get (asSource a) 2 = 84 := by
+    have q : Makoto.Seq.get (asSource a) 2 = _ := gen 2
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c3 : Makoto.Seq.get (asSource a) 3 = 48 := by
+    have q : Makoto.Seq.get (asSource a) 3 = _ := gen 3
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c4 : Makoto.Seq.get (asSource a) 4 = 0 := by
+    have q : Makoto.Seq.get (asSource a) 4 = _ := gen 4
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c5 : Makoto.Seq.get (asSource a) 5 = (if tag l = 2 then 1 else 0) := by
+    have q : Makoto.Seq.get (asSource a) 5 = _ := gen 5
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c22 : Makoto.Seq.get (asSource a) 22 = 0 := by
+    have q : Makoto.Seq.get (asSource a) 22 = _ := gen 22
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
+  have c39 : Makoto.Seq.get (asSource a) 39 = (if tag l = 1 then 2 else 0) := by
+    have q : Makoto.Seq.get (asSource a) 39 = _ := gen 39
+    rw [q,read _ (by omega)]; cases l <;> simp [wire,tag]
   have schema : ∀ i : Int, 0 ≤ i ∧ i < 16 → Makoto.Seq.get (asSource a) (6+i) = Makoto.Seq.get (asSource ys) i := by
     intro i ⟨lo,hi⟩; rw [← Int.toNat_of_nonneg lo, show (6 : Int) + i.toNat = ((6+i.toNat : Nat) : Int) by omega,
       atByte_source,atByte_source,atS _ (by omega)]

@@ -1,0 +1,47 @@
+import ExecutionHelpers
+namespace NiuePay.ExecutionHelpers
+set_option maxRecDepth 65536
+set_option maxHeartbeats 16000000
+@BANKS@@RULES@structure Position where
+  decoder : String
+  call : Nat
+  argument : Nat
+  rule : Rule
+def sites : List Position := [
+@SITES@]
+
+theorem paired : fromC = fromSail := by rfl
+theorem size : sites.length = 372 ∧
+    (sites.filter (fun p => deterministic p.rule)).length = 270 := by decide
+theorem valid_sites : sites.all (fun p => valid fromSail p.rule) = true := by decide
+
+theorem every_site (p : Position) (atSite : p ∈ sites) (s : State) (u : Choices) :
+    run true fromC s u p.rule = run false fromSail s emittedChoice p.rule ∧
+    run true fromC s u p.rule ≠ .missing := by
+  have eq := selected_eq _ _ paired s p.rule u
+  refine ⟨eq,?_⟩
+  rw [eq]
+  exact complete _ _ _ _ (List.all_eq_true.mp valid_sites p atSite)
+
+theorem fixed_value (p : Position) (atSite : p ∈ sites) (s : State) (u v : Choices)
+    (det : deterministic p.rule) :
+    run true fromC s u p.rule = run false fromSail s v p.rule :=
+  (every_site p atSite s u).1.trans (independent _ _ _ _ _ det)
+
+theorem allowed_value (p : Position) (atSite : p ∈ sites) (s : State) :
+    ∃ choice, ∀ u, run true fromC s u p.rule = run false fromSail s choice p.rule :=
+  ⟨emittedChoice,fun u => (every_site p atSite s u).1⟩
+
+example : (fromC.simd true true)[31]? = some (some []) := by rfl
+example : (fromC.simd false false)[31]? = some none := by rfl
+example : (fromC.simd false true)[31]? ≠ some (some []) := by decide
+example : (fromC.tags .regExtend)[0]? = some 4 := by rfl
+example : (fromC.tags .rm)[0]? ≠ (fromC.tags .rounding)[0]? := by decide
+
+#print axioms paired
+#print axioms size
+#print axioms valid_sites
+#print axioms every_site
+#print axioms fixed_value
+#print axioms allowed_value
+end NiuePay.ExecutionHelpers

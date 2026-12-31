@@ -38,7 +38,12 @@ allows **at most nine** core neighbors per outside vertex and this
 is attained. For vertices with at least seven core neighbors the
 [degree and adjacency classification](bipyramid/CAPACITY.md) has
 six extremal constructions. These local results need no cut assumption.
-The next case to test is two sides of order 19.
+At order 19 the [side A reduction](NINETEEN-A.md) leaves critical
+subgraphs of orders 11,16 and 17 after deleting a prescribed nonedge.
+On side B, removal of any absent required vertex would have to
+leave [at least four independent triples](FOUR-TRIPLES.md), with
+[two sharing a pair](MORE-TRIPLES.md). This uses the [zero-triple enumeration](RUNS19.md)
+and [one-triple argument](ONE-TRIPLE.md). The 38-vertex case remains open.
 
 **Disconnected layers.** For sides of order at least three with
 deficits five and at most four, [both sides splitting](BOTH.md)

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Compare valid-first with the same selection and validation rules in safe Rust.
+"""Replay valid-first against the same selection and validation rules in safe Rust.
 
-Use --measure NEW --base VALID_FIRST_ARCHIVE on the matching Apple ARM64 host.
-Use --replay NEW to check the retained files without running any stored program.
-Only the Rust capacity block changes. Both loops keep the original fallback,
-the accepted-prefix checks and the same seven accumulator fields.
+--replay STUDY checks the retained files without running any stored program.
+Only the capacity block of the archived control changes. Both loops keep the
+original fallback, the accepted-prefix checks and the same seven accumulator
+fields. driver/study.sh --references valid-first makes a fresh comparison.
 """
 import argparse
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import subprocess
 
 import valid_first_checks as valid
 from valid_first_checks import (adaptive_checks, delta_checks, grouped_runs, mixes,
@@ -29,19 +27,6 @@ TEXT = {
     "edge": "bdcc1d41ef01d552ed7533951be9a9b81738a190407d6fec409b7beef8da4823",
     "threshold": "1e93c70a4654189b91d6e2330a88946cbd85cde883696fa8089a5018b378b789",
 }
-
-
-def reference(source):
-    """Replace only the room-available loop, preserving the Rust bounds and publication."""
-    require(sha256(source).hexdigest() == valid.local_ref.DELTA, "different deferred control")
-    delta = (mixes.HERE / "delta.rs.in").read_bytes()
-    require(source.count(delta) == 1, "missing deferred block")
-    start = delta.index(b"        for i in 0..len {")
-    end = delta.index(b"        t.0 +=", start)
-    replacement = Path(__file__).with_suffix(".rs.in").read_bytes()
-    matched = source.replace(delta, delta[:start] + replacement + delta[end:])
-    require(sha256(matched).hexdigest() == MATCHED, "changed valid-first control")
-    return matched
 
 
 @dataclass(frozen=True)
@@ -79,69 +64,6 @@ def image(folder, build=ORIGINAL):
         model = json.dumps(room_chain.harness(exe), sort_keys=True).encode()
         require(sha256(model).hexdigest() == valid.HARNESS, "different timed call sites")
     return room_chain.files(folder, ["measure"])["measure"]
-
-
-def trial(folder, exe, binary, *, chain, samples=valid.SAMPLES):
-    folder.mkdir()
-    command = [exe.absolute(), str(samples)]
-    if chain:
-        command.append("trials.csv")
-    before = os.getloadavg()
-    result = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE)
-    after = os.getloadavg()
-    require(result.returncode in ((0, 2) if chain else (0,)), "benchmark failed")
-    require(mixes.digest(exe) == binary, "timing executable changed")
-    (folder / "measurement.log").write_bytes(result.stdout)
-    info = dict(format=1, samples=samples, thread_cpu=True, image=binary,
-                files=room_chain.files(folder, ("trials.csv", "measurement.log")),
-                exit=result.returncode, load_before=before, load_after=after)
-    mixes.write(folder / "manifest.json", info)
-    report = check_timing(folder, info) if chain else mixes.summarize(folder, samples)
-    mixes.write(folder / "report.json", report)
-
-
-def collect(root, build=ORIGINAL, *, samples=valid.SAMPLES):
-    binaries = {name: image(root / name, build) for name in RUST}
-    for run in room_chain.RUNS:
-        out = root / run
-        out.mkdir()
-        trial(out / "slices", root / "slices/measure", binaries["slices"], chain=False, samples=samples)
-        for label in room_chain.RUNS:
-            trial(out / ("chain_" + label), root / "chain/measure", binaries["chain"], chain=True, samples=samples)
-
-
-def measure(root, base, build=ORIGINAL, kernel=None, *, samples=valid.SAMPLES):
-    """Link the measured Makoto object with fresh Rust drivers. Keep the prior study intact."""
-    root.mkdir()
-    matched = reference((base / "first/slices/selfcheck.rs").read_bytes())
-    for name in TEXT:
-        archive = (base / "first" if name in RUST else base) / name
-        valid.image(archive)
-        folder = root / name
-        folder.mkdir()
-        expected = inputs(name, build)
-        for file, digest in expected.items():
-            if kernel is not None and file == "kernel.o":
-                continue
-            if kernel is not None and file == "kernel.c":
-                data = kernel.read_bytes()
-            else:
-                data = matched if file == "selfcheck.rs" else (archive / file).read_bytes()
-            require(sha256(data).hexdigest() == digest, "different input " + file)
-            (folder / file).write_bytes(data)
-        if kernel is not None:
-            subprocess.run(mixes.compile_commands(True)[0], cwd=folder, check=True)
-            require(mixes.digest(folder / "kernel.o") == build.obj, "wrong compiled batch")
-        subprocess.run(mixes.compile_commands(True)[1], cwd=folder, check=True)
-        binary = image(folder, build)
-        if name not in RUST:
-            transcript = subprocess.check_output(["./measure"], cwd=folder)
-            require(mixes.digest(folder / "measure") == binary, "boundary executable changed")
-            path = "checks.log" if name == "edge" else "snapshots.csv"
-            require(transcript == (archive / path).read_bytes(), "different boundary results")
-            (folder / path).write_bytes(transcript)
-    boundaries(root, build)
-    collect(root, build, samples=samples)
 
 
 def boundaries(root, build=ORIGINAL):
@@ -206,21 +128,9 @@ def replay(root, build=ORIGINAL, *, seen=None, samples=valid.SAMPLES, blocks=Non
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--replay", type=Path)
-    action.add_argument("--measure", type=Path)
-    parser.add_argument("--base", type=Path, help="valid-first archive with the deferred Rust control")
+    parser.add_argument("--replay", type=Path, required=True)
     args = parser.parse_args()
-    if args.measure:
-        if not args.base:
-            parser.error("--measure requires --base")
-        measure(args.measure, args.base)
-    elif args.base:
-        parser.error("replay reads only the matched archive")
-    result = replay(args.replay or args.measure)
-    print(json.dumps(result, indent=2))
-    if args.measure and result["wall_passes"] != result["unique_blocks"]:
-        raise SystemExit(2)
+    print(json.dumps(replay(args.replay), indent=2))
 
 
 if __name__ == "__main__":

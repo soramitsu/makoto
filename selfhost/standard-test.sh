@@ -51,10 +51,10 @@ cmp "$tmp/pin" "$tmp/again"
 "$driver" build-locked "$dir" "$tmp/pin" > "$tmp/again.c"
 cmp "$tmp/again.c" "$tmp/app.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-# bytes (59), bench (9) and mt19937 (34), including seed_words.
+# bytes (77), bench (9) and mt19937 (34), including seed_words.
 examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
-if [ "$examples" != 102 ]; then
-    echo "Standard imports emitted $examples of 102 expected examples." >&2
+if [ "$examples" != 120 ]; then
+    echo "Standard imports emitted $examples of 120 expected examples." >&2
     exit 1
 fi
 for mode in app checked; do

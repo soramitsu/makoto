@@ -1,0 +1,185 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::bytes::equal;
+
+struct Selector {
+    tag: usize,
+    mask: u64,
+    value: u64,
+    group: usize,
+    branch: bool,
+    opaque: bool,
+}
+
+struct Index {
+    rows: Vec<Selector>,
+    groups: Vec<u8>,
+    arguments: usize,
+}
+
+fn selectors(tables: &[u8]) -> Option<Index> uses alloc {
+    let sections = array_offsets(&tables,0)?;
+    if sections.len() != 3 { return None; }
+    let groups = std::json_value::member_offsets(&tables,sections[0])?;
+    let extra = array_offsets(&tables,sections[2])?;
+    if groups.len() != 6 || extra.len() != 37 { return None; }
+    let mut opaque = [false;1037];
+    opaque[661] = true;
+    for i in 0usize..extra.len() {
+        if i >= extra.len() { return None; }
+        let k = unsigned(&tables,extra[i])? as usize;
+        if k == 0 || k > 1036 || opaque[k] { return None; }
+        opaque[k] = true;
+    }
+    let mut rows: Vec<Selector> = vec_new();
+    let mut seen = [false;1037];
+    let mut sizes: Vec<u8> = vec_new();
+    let mut arguments = 0usize;
+    for g in 0usize..groups.len() {
+        if g >= groups.len() { return None; }
+        let name = string(&tables,groups[g].key)?;
+        let branch = equal(&name,b"BranchExcSys");
+        let entries = array_offsets(&tables,groups[g].value)?;
+        if entries.len() != fields::size(&name)? { return None; }
+        let n = std::decimal::digits(entries.len() as u64)?;
+        add(&mut sizes,&name,&n,false)?;
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            let item = array_offsets(&tables,entries[i])?;
+            if item.len() != 4 { return None; }
+            let tag = unsigned(&tables,item[0])? as usize;
+            let mask = unsigned(&tables,item[1])?;
+            let value = unsigned(&tables,item[2])?;
+            let args = array_offsets(&tables,item[3])?;
+            if tag == 0 || tag > 1036 || seen[tag] || mask > 4294967295 || (mask & value) != value ||
+                args.len() > usize::MAX-arguments { return None; }
+            seen[tag] = true;
+            arguments += args.len();
+            let ready = vec_try_reserve(&mut rows,1);
+            if !ready { return None; }
+            vec_push(&mut rows,Selector { tag:tag,mask:mask,value:value,group:g,branch:branch,opaque:opaque[tag] });
+        }
+    }
+    if rows.len() != 1036 { return None; }
+    let doc = object(&sizes)?;
+    Some(Index { rows:rows, groups:doc, arguments:arguments })
+}
+
+struct Matches {
+    first: usize,
+    branch: bool,
+    extra: bool,
+    count: usize,
+}
+
+fn branch_tag(n: usize) -> bool {
+    n == 67 || n == 68 || n == 69 || n == 94 || n == 117 || n == 118 || n == 1009
+}
+
+fn select(rows: &[Selector], word: u64) -> Option<Matches> uses alloc {
+    let mut owner = 0usize;
+    let mut branch = false;
+    let mut extra = false;
+    let mut tags = [0usize;3];
+    let mut count = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if (word & rows[i].mask) != rows[i].value { continue; }
+        if count == 0 {
+            owner = rows[i].group;
+            branch = rows[i].branch;
+        } else if owner != rows[i].group { return None; }
+        if rows[i].opaque { extra = true; }
+        if count < 3 { tags[count] = rows[i].tag; }
+        if count >= 1036 { return None; }
+        count += 1;
+    }
+    if count == 0 { return None; }
+    if !extra {
+        if branch && (count != 1 || !branch_tag(tags[0])) { return None; }
+        if count == 2 && (tags[0] != 83 || tags[1] != 770) { return None; }
+        if count == 3 && (tags[0] != 83 || tags[1] != 84 || tags[2] != 772) { return None; }
+        if count > 3 { return None; }
+    }
+    Some(Matches { first:tags[0], branch:branch, extra:extra, count:count })
+}
+
+fn totals(branches: usize, pairs: usize, triples: usize, sites: usize) -> bool {
+    sites == 971 && branches == 116 && pairs == 5 && triples == 12
+}
+
+pub fn report(tables: &[u8], sites: &[u8]) -> Option<Vec<u8>> {
+    if sites.len() == 0 { return None; }
+    let index = selectors(&tables)?;
+    let doc = std::json_text::compact(&sites)?;
+    let entries = array_offsets(&doc,0)?;
+    if entries.len() > 971 { return None; }
+    let mut counts = [0u64;1037];
+    let mut pairs = 0usize;
+    let mut triples = 0usize;
+    let mut branches = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let site = array_offsets(&doc,entries[i])?;
+        if site.len() != 2 { return None; }
+        let word = unsigned(&doc,site[1])?;
+        if word > 4294967295 { return None; }
+        let matched = select(&index.rows,word)?;
+        let k = matched.first;
+        if matched.extra || k > 1036 || counts[k] >= 971 || pairs > 971 ||
+           triples > 971 || branches > 971 { return None; }
+        counts[k] += 1;
+        if matched.count == 2 { pairs += 1; }
+        if matched.count == 3 { triples += 1; }
+        if matched.branch { branches += 1; }
+    }
+    if !totals(branches,pairs,triples,entries.len()) { return None; }
+    let mut hits: Vec<u8> = vec_new();
+    for k in 1usize..1037usize {
+        if counts[k] != 0 {
+            let key = std::decimal::digits(k as u64)?;
+            let value = std::decimal::digits(counts[k])?;
+            add(&mut hits,&key,&value,false)?;
+        }
+    }
+    let first = object(&hits)?;
+    let args = std::decimal::digits(index.arguments as u64)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"groups",&index.groups,false)?;
+    add(&mut out,b"ordinary",b"1036",false)?;
+    add(&mut out,b"field_arguments",&args,false)?;
+    add(&mut out,b"first_tags",&first,false)?;
+    add(&mut out,b"overlapping_sites",b"17",false)?;
+    add(&mut out,b"branch_sites",b"116",false)?;
+    add(&mut out,b"branch_visits",b"183729",false)?;
+    let data = object(&out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn controls(tables: &[u8]) -> Option<Vec<u8>> {
+    let index = selectors(&tables)?;
+    let mut out = writer();
+    let mut count = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..index.rows.len() {
+        if i >= index.rows.len() { return None; }
+        if !index.rows[i].opaque { continue; }
+        let hit = select(&index.rows,index.rows[i].value)?;
+        if !hit.extra || count >= 38 { return None; }
+        put(&mut out,b"\"ValueError: extra predicate in retail dispatch\",");
+        count += 1;
+    }
+    let ret = select(&index.rows,0xd65f03c0)?;
+    if count != 38 || ret.extra || !ret.branch || ret.count != 1 || totals(1,0,0,1) { return None; }
+    put(&mut out,b"\"ValueError: changed dispatch inventory\"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

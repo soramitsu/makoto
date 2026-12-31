@@ -1,0 +1,389 @@
+// From the source files of a package to its trees and modules (kotowari/01,
+// 7 and kotowari/02, 10.1). The caller gives every file with its path in the
+// package. Nothing is read here, so what is checked is what was hashed.
+//
+// Files are numbered by the byte order of their paths. The root module is
+// `src/main.mkt`. Its `mod` items declare the others, each with a file
+// `src/name.mkt` and optionally `src/name.spec.mkt` and `src/name.proof.mkt`.
+use diag::Sources;
+use diag::Span;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::is;
+use fr_state::put;
+use fr_state::say;
+use fr_state::say_text;
+use fr_state::set;
+use fr_state::text;
+use syn_ast::Ast;
+use syn_ast::ast;
+use syn_parse::Parser;
+
+// Names of modules, each followed by a newline.
+pub struct Names { pub linked: Vec<u8>, pub std: Vec<u8>, pub legacy: Vec<u8> }
+
+fn before(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+fn ends(path: &[u8], tail: &[u8]) -> bool {
+    if path.len() < tail.len() { return false; }
+    let from = path.len() - tail.len();
+    let mut i = 0usize;
+    while i < tail.len() {
+        if path[from + i] != tail[i] { return false; }
+        i += 1;
+    }
+    true
+}
+fn begins(path: &[u8], head: &[u8]) -> bool {
+    if path.len() < head.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() {
+        if path[i] != head[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The indexes of the `.mkt` inputs by path. Of two files with one path the
+// last counts, and `twice` gets the others.
+fn ordered(input: &Sources, twice: &mut Vec<usize>) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < diag::source_count(&input) {
+        if ends(&input.paths[i], b".mkt") {
+            // Most inputs come in order, so look from the end.
+            let mut at = out.len();
+            while at > 0 && before(&input.paths[i], &input.paths[out[at - 1]]) { at -= 1; }
+            let known = at > 0 && !before(&input.paths[out[at - 1]], &input.paths[i]);
+            if known { cell(&mut twice, i); out[at - 1] = i; } else {
+                cell(&mut out, i);
+                let mut j = out.len() - 1;
+                while j > at { out[j] = out[j - 1]; j -= 1; }
+                out[at] = i;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+// The length of the valid UTF-8 sequence at i, or 256 plus the number of
+// bytes that a decoder replaces together, or 512 plus that number when the
+// file ends inside the sequence.
+fn sequence(t: &[u8], i: usize) -> usize {
+    let c = t[i];
+    if c < 128 { return 1; }
+    if c < 194 || c > 244 { return 257; }
+    let n = if c < 224 { 2usize } else if c < 240 { 3usize } else { 4usize };
+    let mut lo = 128u8;
+    let mut hi = 191u8;
+    if c == 224 { lo = 160; }
+    if c == 237 { hi = 159; }
+    if c == 240 { lo = 144; }
+    if c == 244 { hi = 143; }
+    let mut k = 1usize;
+    while k < n {
+        if i + k >= t.len() { return 512 + k; }
+        if t[i + k] < lo || t[i + k] > hi { return 256 + k; }
+        lo = 128;
+        hi = 191;
+        k += 1;
+    }
+    n
+}
+
+// The position of the first byte that is not UTF-8 plus one, or 0.
+fn broken(t: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < t.len() {
+        let n = sequence(&t, i);
+        if n > 255 { return i + 1; }
+        i += n;
+    }
+    0
+}
+fn lossy(t: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < t.len() {
+        let n = sequence(&t, i);
+        if n > 255 { put(&mut out, b"\xef\xbf\xbd"); i += n % 256; } else { put(&mut out, &t[i..i + n]); i += n; }
+    }
+    out
+}
+
+fn is_name(t: &[u8]) -> bool {
+    if t.len() == 0 || (t[0] >= 48 && t[0] <= 57) { return false; }
+    let mut i = 0usize;
+    while i < t.len() {
+        let c = t[i];
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn say_bytes(e: &mut Env, words: &[u8]) uses alloc { put(&mut e.text, &words); }
+fn whole(f: usize) -> Span { diag::span(f, 0, 0) }
+
+const MAP_FILES: usize = 103; // module name -> its three files, then declared
+
+// The row of a module name: file + 1 by role, whether it is declared, name.
+fn files_of(e: &mut Env, rows: &mut Vec<usize>, name: usize) -> usize uses alloc {
+    let known = fr_state::find(&e, MAP_FILES, name, 0, 0);
+    if known != 0 { return known - 1; }
+    let at = fr_state::record(&mut e, 5);
+    set(&mut e, at, 4, name);
+    fr_state::enter(&mut e, MAP_FILES, name, 0, 0, at);
+    cell(&mut rows, at);
+    at
+}
+
+// Where a file belongs, or a report that it is misplaced: the role plus one,
+// and the module name in `module`.
+fn placed(e: &mut Env, f: usize, path: &[u8], module: &mut Vec<u8>) -> usize uses alloc {
+    if !begins(&path, b"src/") {
+        say(&mut e, b"source file `");
+        say_bytes(&mut e, &path);
+        say(&mut e, b"` is outside `src/`; a 0.1 package keeps its modules directly in `src/`");
+        fail(&mut e, fr_codes::MISPLACED_SOURCE, whole(f));
+        return 0;
+    }
+    let mut i = 4usize;
+    while i < path.len() && path[i] != 47 { i += 1; }
+    if i < path.len() {
+        say(&mut e, b"not supported in 0.1: nested modules (source file `");
+        say_bytes(&mut e, &path);
+        say(&mut e, b"` is in a subdirectory of `src/`)");
+        fail(&mut e, fr_codes::MISPLACED_SOURCE, whole(f));
+        return 0;
+    }
+    let mut role = syn_ast::ROLE_IMPL;
+    let mut tail = 4usize;
+    if ends(&path[4..path.len()], b".spec.mkt") { role = syn_ast::ROLE_SPEC; tail = 9; }
+    if ends(&path[4..path.len()], b".proof.mkt") { role = syn_ast::ROLE_PROOF; tail = 10; }
+    if path.len() == 4 + tail {
+        say(&mut e, b"`");
+        say_bytes(&mut e, &path);
+        say(&mut e, b"` does not name a module file");
+        fail(&mut e, fr_codes::BAD_MODULE_NAME, whole(f));
+        return 0;
+    }
+    put(&mut module, &path[4..path.len() - tail]);
+    let name = text(&mut e, &module);
+    // The tree numbers the reserved words first.
+    if !is_name(&module) || name <= syn_ast::WORDS {
+        say(&mut e, b"`");
+        say_bytes(&mut e, &module);
+        say(&mut e, b"` (from `");
+        say_bytes(&mut e, &path);
+        say(&mut e, b"`) is not a valid module name");
+        fail(&mut e, fr_codes::BAD_MODULE_NAME, whole(f));
+        return 0;
+    }
+    role + 1
+}
+
+// Add an input to the sources, lossily when it is not UTF-8. Whether it is.
+fn keep(e: &mut Env, input: &Sources, i: usize) -> bool uses alloc { keep_text(&mut e, &input.paths[i], &input.texts[i]) }
+fn keep_text(e: &mut Env, path: &[u8], t: &[u8]) -> bool uses alloc {
+    let bad = broken(&t);
+    if bad == 0 { let f = diag::add_source(&mut e.src, &path, &t); return true; }
+    let shown = lossy(&t);
+    let f = diag::add_source(&mut e.src, &path, &shown);
+    let wrong = sequence(&t, bad - 1);
+    let count = if wrong > 511 { 1 } else { wrong - 256 };
+    let place = diag::span(f, bad - 1, bad - 1 + count);
+    err(&mut e, syn_codes::INVALID_UTF8, place, b"source file is not well-formed UTF-8");
+    false
+}
+
+fn parse(p: &mut Parser, input: &Sources, i: usize, f: usize, role: usize) -> usize uses alloc { syn_parse::parse(&mut p, &input.texts[i], f, role) }
+
+fn take(tree: &mut Ast) -> Ast uses alloc { let all = mem_replace(&mut tree, ast()); all }
+
+// Parse one file into the tree of the state. Whether it can be checked.
+fn read(e: &mut Env, p: &mut Parser, input: &Sources, i: usize, f: usize, role: usize) -> bool uses alloc {
+    p.tree = take(&mut e.tree);
+    let root = parse(&mut p, &input, i, f, role);
+    e.tree = take(&mut p.tree);
+    let mut good = diag::error_count(&p.diags) == 0;
+    if good {
+        if e.v02 { fr_derives::expand(&mut e.tree, root); }
+        let beyond = if e.v02 { fr_gate::unchecked(&e.tree, root) } else { syn_profile::beyond_0_1(&e.tree, root) };
+        if diag::count(&beyond) > 0 { good = false; diag::extend(&mut e.diags, &beyond); }
+    }
+    diag::extend(&mut e.diags, &p.diags);
+    e.files[f] = root;
+    good
+}
+
+fn declare(e: &mut Env, row: usize, place: Span) -> bool uses alloc {
+    if h(&e, row, 3) != 0 { return false; }
+    set(&mut e, row, 3, 1);
+    let name = h(&e, row, 4);
+    let m = fr_state::add_module(&mut e, name);
+    let at = e.mods[m];
+    let mut role = 0usize;
+    while role < 3 { let f = h(&e, row, role); set(&mut e, at, fr_state::MOD_FILES + role, f); role += 1; }
+    fr_state::set_span(&mut e, at, fr_state::MOD_DECL, place);
+    true
+}
+
+// Declare the modules that the `mod` items of the root name, in their order.
+fn declared(e: &mut Env, rows: &mut Vec<usize>, root: usize) uses alloc {
+    let mut f = 0usize;
+    while f < e.files.len() {
+        let items = if e.files[f] == 0 { 0 } else { syn_ast::get(&e.tree, e.files[f], syn_ast::FILE_ITEMS) };
+        let mut i = 0usize;
+        while i < syn_ast::len(&e.tree, items) {
+            let n = syn_ast::item(&e.tree, items, i);
+            i += 1;
+            if syn_ast::kind(&e.tree, n) != syn_ast::MOD_ITEM { continue; }
+            let place = syn_ast::span(&e.tree, n);
+            if f != root {
+                err(&mut e, fr_codes::MOD_OUTSIDE_ROOT, place, b"`mod` declarations are allowed only in the root module `src/main.mkt` (not supported in 0.1: nested modules)");
+                continue;
+            }
+            let name = syn_ast::name(&e.tree, syn_ast::get(&e.tree, n, syn_ast::ITEM_NAME));
+            let row = files_of(&mut e, &mut rows, name);
+            if declare(&mut e, row, place) { continue; }
+            say(&mut e, b"module `");
+            say_text(&mut e, name);
+            say(&mut e, b"` is declared twice");
+            fail(&mut e, fr_codes::DUPLICATE_MODULE, place);
+        }
+        f += 1;
+    }
+}
+
+// The end of the name that begins at i in a list of names.
+fn name_end(names: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while j < names.len() && names[j] != 10 { j += 1; }
+    j
+}
+fn mark(e: &mut Env, names: &[u8], field: usize) uses alloc {
+    let mut i = 0usize;
+    while i < names.len() {
+        let j = name_end(&names, i);
+        let name = text(&mut e, &names[i..j]);
+        let m = fr_state::find(&e, fr_state::MAP_MODULE, name, 0, 0);
+        if m != 0 { let at = e.mods[m - 1]; set(&mut e, at, field, 1); }
+        i = j + 1;
+    }
+}
+
+fn check_modules(e: &mut Env, rows: &[usize]) uses alloc {
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        if fr_state::module_file(&e, m, syn_ast::ROLE_IMPL) == 0 {
+            let name = fr_state::module_name(&e, m);
+            let place = fr_state::h_span(&e, e.mods[m], fr_state::MOD_DECL);
+            say(&mut e, b"module `");
+            say_text(&mut e, name);
+            say(&mut e, b"` has no source file `src/");
+            say_text(&mut e, name);
+            say(&mut e, b".mkt`");
+            fail(&mut e, fr_codes::MISSING_MODULE_FILE, place);
+        }
+        m += 1;
+    }
+    let mut i = 0usize;
+    while i < rows.len() {
+        let row = rows[i];
+        i += 1;
+        if h(&e, row, 3) != 0 { continue; }
+        let name = h(&e, row, 4);
+        let mut role = 0usize;
+        while role < 3 {
+            let f = h(&e, row, role);
+            let library = role == syn_ast::ROLE_IMPL && is(&e, name, b"lib");
+            role += 1;
+            if f == 0 || library { continue; }
+            say(&mut e, b"source file `");
+            put_path(&mut e.text, &e.src, f - 1);
+            say(&mut e, b"` belongs to no declared module (declare it with `mod ");
+            say_text(&mut e, name);
+            say(&mut e, b";` in `src/main.mkt`)");
+            fail(&mut e, fr_codes::ORPHAN_FILE, whole(f - 1));
+        }
+    }
+}
+fn put_path(out: &mut Vec<u8>, src: &Sources, f: usize) uses alloc { put(&mut out, &src.paths[f]); }
+
+// Read a package into a new state. Whether names can be resolved. Errors that
+// do not prevent it are reported too.
+pub fn load(e: &mut Env, input: &Sources, names: &Names) -> bool uses alloc {
+    let mut twice: Vec<usize> = vec_new();
+    let order = ordered(&input, &mut twice);
+    let mut i = 0usize;
+    while i < twice.len() {
+        say(&mut e, b"the source file `");
+        put_path(&mut e.text, &input, twice[i]);
+        say(&mut e, b"` is given twice");
+        fail(&mut e, fr_codes::DUPLICATE_FILE, diag::generated());
+        i += 1;
+    }
+    let mut p = syn_parse::parser();
+    let mut rows: Vec<usize> = vec_new();
+    let mut failed = false;
+    let mut f = 0usize;
+    while f < order.len() {
+        let from = order[f];
+        cell(&mut e.files, 0);
+        let valid = keep(&mut e, &input, from);
+        if !valid { failed = true; }
+        let mut module: Vec<u8> = vec_new();
+        let role = place_input(&mut e, f, &input, from, &mut module);
+        if role != 0 && valid {
+            if !read(&mut e, &mut p, &input, from, f, role - 1) { failed = true; }
+            let name = text(&mut e, &module);
+            let row = files_of(&mut e, &mut rows, name);
+            set(&mut e, row, role - 1, f + 1);
+        }
+        f += 1;
+    }
+    let library = text(&mut e, b"lib");
+    let of_library = files_of(&mut e, &mut rows, library);
+    let library_file = h(&e, of_library, syn_ast::ROLE_IMPL);
+    if library_file != 0 {
+        err(&mut e, fr_codes::UNSUPPORTED_LIBRARY, whole(library_file - 1), b"not supported in 0.1: library packages (`src/lib.mkt`); 0.1 builds binary packages with root `src/main.mkt`");
+    }
+    let main = text(&mut e, b"main");
+    let of_main = files_of(&mut e, &mut rows, main);
+    let root = h(&e, of_main, syn_ast::ROLE_IMPL);
+    if root == 0 {
+        err(&mut e, fr_codes::NO_ROOT_MODULE, diag::generated(), b"the package has no root module `src/main.mkt` (0.1 builds binary packages only)");
+        return false;
+    }
+    if failed { return false; }
+    let first = declare(&mut e, of_main, diag::generated());
+    assert first;
+    declared(&mut e, &mut rows, root - 1);
+    link(&mut e, &mut rows, &names.linked);
+    check_modules(&mut e, &rows);
+    mark(&mut e, &names.std, fr_state::MOD_STD);
+    mark(&mut e, &names.legacy, fr_state::MOD_LEGACY);
+    true
+}
+fn place_input(e: &mut Env, f: usize, input: &Sources, i: usize, module: &mut Vec<u8>) -> usize uses alloc { placed(&mut e, f, &input.paths[i], &mut module) }
+fn link(e: &mut Env, rows: &mut Vec<usize>, names: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while i < names.len() {
+        let j = name_end(&names, i);
+        let name = text(&mut e, &names[i..j]);
+        let row = files_of(&mut e, &mut rows, name);
+        let fresh = declare(&mut e, row, diag::generated());
+        i = j + 1;
+    }
+}

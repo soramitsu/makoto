@@ -1,3 +1,4 @@
+mod generation;
 use std::byte_fields::column;
 use std::byte_fields::line;
 use std::byte_writer::finish;
@@ -53,7 +54,10 @@ fn checkpoints(pin: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mut data: Vec<u8> = vec_new();
     for i in 0usize..33 {
         let size = checkpoint_size(i);
-        let raw = read_argument(3+i,3819294)?;
+        let path = path_argument(3+i)?;
+        let raw = match std::file_snapshot::read(&path,size) {
+            Ok(data) => data, Err(_) => { return fail(b"bad checkpoint"); },
+        };
         if raw.len() != size || raw.len() < 4992 { return fail(b"wrong checkpoint length"); }
         let valid = update(&mut state,&raw);
         if !valid { return None; }
@@ -216,8 +220,206 @@ fn rejection(code: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     }
     copy(b"Lean rejected the changed specialization in the kernel.\n")
 }
+// This is the only entry point for external trajectory sources. No
+// JSON processing, planning or publication precedes the complete hash.
+fn identity(raw: &[u8]) -> bool uses alloc {
+    let hash = hex(&raw);
+    equal(&hash,b"53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b")
+}
+
+fn bundle(file: &[u8], publish: bool) -> Option<Vec<u8>> uses env,alloc,io,fs {
+    let raw = match std::file_snapshot::read(&file,201326592) {
+        Ok(bytes) => bytes,
+        Err(_) => { return fail(b"bad trajectory bundle"); },
+    };
+    if !identity(&raw) { return fail(b"unrecognized trajectory sources"); }
+    if publish {
+        let dest = path_argument(3)?;
+        return match std::fs::write_new(&dest,&raw) {
+            Ok(_) => copy(b"published\n"), Err(_) => fail(b"cannot publish trajectory bundle"),
+        };
+    }
+    Some(raw)
+}
+
+fn handler_names() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"SailAddition\",\"SailAddSites\",\"SailMemoryRead\",\"SailMemorySites\",\"SailMemory\",\"SailMemoryAccess\",\"SailScalar\",\"SailScalarSites\",\"SailVectorLane\",\"SailVector\",\"SailVectorSites\",\"SailDirect\"]")
+}
+
+fn verify(logs: &[u8], handlers: bool) -> Option<Vec<u8>> uses alloc,io {
+    let raw = std::json_text::compact(&logs)?;
+    let names = handler_names()?;
+    let mut rest = raw;
+    if handlers {
+        let extra = match std::json_members::select_fields(&rest,0,&names) {
+            Some(data) => data, None => { return fail(b"changed handler proof reports"); },
+        };
+        let canonical = std::bytes::concat(&extra,b"\n")?;
+        let checked = reports(true,&canonical,b"e9d96995a8c84d60f45129f0398b791a1b37d57e03970ec3f330ae1d6866acb3")?;
+        rest = std::json_members::omit_fields(&rest,0,&names)?;
+    }
+    let data = std::json_order::sorted_ascii(&rest)?;
+    let canonical = std::bytes::concat(&data,b"\n")?;
+    reports(false,&canonical,b"4218c87e683ea20a8fd7130aec3d0ee17d4316a9e41d1a90b5193615418344d5")
+}
+
+fn identities(extra: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = handler_names()?;
+    // The source reader canonicalizes object keys. Recover the declared
+    // order, checking membership and the original ordered-list identity.
+    let order = hex(&names);
+    if !equal(&order,b"3c01a81996d2a04b59a73c6bf5da4a2f6a8edeb11e3e4ff4f520bee517adbd24") { return None; }
+    let table = index(&extra,0)?;
+    let members = array_offsets(&names,0)?;
+    if table.keys.len() != members.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&names,members[i])?;
+        let pos = get(&table,&name)?;
+        if pos >= extra.len() || extra[pos] != 34 { return None; }
+        let key = std::json_string::encode(&name)?;
+        put(&mut out,&key);
+    }
+    put(&mut out,b"],");
+    put(&mut out,&names);
+    put(&mut out,b",[");
+    if data.len() % 4976 != 0 { return None; }
+    for i in 0usize..data.len()/4976 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,4976);
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn archive(raw: &[u8], reachable: &[u8], extended: &[u8], local: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !identity(&raw) { return fail(b"unrecognized trajectory sources"); }
+    let files = std::json_text::compact(&raw)?;
+    let sorted = std::json_order::sorted_ascii(&files)?;
+    let canonical = std::bytes::concat(&sorted,b"\n")?;
+    let selected = std::json_members::select_fields(&files,0,&reachable)?;
+    let names = std::json_members::sorted_keys(&local)?;
+    let observed = std::json_members::select_fields(&files,0,&names)?;
+    if !equal(&canonical,&raw) || !equal(&selected,&sorted) || !equal(&observed,&local) {
+        return fail(b"different trajectory closure");
+    }
+    let modules = std::json_value::member_offsets(&extended,0)?;
+    let keys = std::json_members::sorted_keys(&files)?;
+    let mut out = writer();
+    put(&mut out,b"[true,");
+    number(&mut out,modules.len() as u64);
+    put(&mut out,b",true,true,");
+    put(&mut out,&keys);
+    put(&mut out,b"]");
+    let status = finish(out)?;
+    let table = index(&files,0)?;
+    let retail = string(&files,get(&table,b"RetailTrajectory")?)?;
+    let root = string(&files,get(&table,b"TrajectoryLoaded")?)?;
+    closed(&raw,&status,&retail,&root)
+}
+
+fn mutate(data: Vec<u8>, offset: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut raw = data;
+    let pos = std::decimal::parse_u64(&offset)? as usize;
+    if pos >= raw.len() { return None; }
+    raw[pos] = 88;
+    Some(raw)
+}
+
+fn control_plan() -> Option<Vec<u8>> uses alloc {
+    let plan = stimuli()?;
+    let mut out = writer();
+    let kinds = std::json::item(&plan,0,1);
+    let pair = std::json::item(&plan,0,2);
+    let selected = unsigned(&plan,std::json::item(&plan,pair,0))?;
+    let edits = std::json::item(&plan,pair,1);
+    let modes = std::json::item(&plan,0,3);
+    let inputs = array_offsets(&plan,std::json::item(&plan,0,0))?;
+    for i in 0usize..inputs.len() {
+        put(&mut out,b"input ");
+        number(&mut out,i as u64);
+        put(&mut out,b"\n");
+    }
+    let types = std::json_array::join_strings(&plan,kinds,b"\n")?;
+    put(&mut out,&types);
+    put(&mut out,b"\n");
+    let changes = array_offsets(&plan,edits)?;
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        put(&mut out,b"checkpoint ");
+        number(&mut out,selected);
+        put(&mut out,b" ");
+        let pos = changes[i];
+        if pos >= plan.len() { return None; }
+        if plan[pos] == 34 {
+            let text = string(&plan,pos)?;
+            put(&mut out,&text);
+        } else {
+            number(&mut out,unsigned(&plan,pos)?);
+        }
+        put(&mut out,b"\n");
+    }
+    let generators = std::json_array::join_strings(&plan,modes,b"\n")?;
+    put(&mut out,&generators);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"bundle") || equal(&mode,b"publish") {
+        let file = path_argument(2)?;
+        return bundle(&file,equal(&mode,b"publish"));
+    }
+    if equal(&mode,b"extend") {
+        let source = read_argument(2,201326592)?;
+        let handlers = read_argument(3,12582912)?;
+        return match std::json_edit::disjoint_union(&source,&handlers) {
+            Some(data) => Some(data), None => fail(b"overlapping handler sources"),
+        };
+    }
+    if equal(&mode,b"verify") {
+        let kind = path_argument(2)?;
+        if !equal(&kind,b"direct") && !equal(&kind,b"base") { return None; }
+        let logs = read_argument(3,67108864)?;
+        return verify(&logs,equal(&kind,b"direct"));
+    }
+    if equal(&mode,b"plan") { return control_plan(); }
+    if equal(&mode,b"input") {
+        let arg = path_argument(2)?;
+        let i = std::decimal::parse_u64(&arg)? as usize;
+        let doc = stimuli()?;
+        let inputs = std::json::item(&doc,0,0);
+        return string(&doc,std::json::item(&doc,inputs,i));
+    }
+    if equal(&mode,b"observed") {
+        let lines = read_argument(2,65536)?;
+        let extra = read_argument(3,12582912)?;
+        let records = read_argument(4,1048576)?;
+        let responses = std::json_lines::strings(&lines)?;
+        let expected = identities(&extra,&records)?;
+        return verify_controls(&responses,&expected,&records);
+    }
+    if equal(&mode,b"archive") {
+        let raw = read_argument(2,201326592)?;
+        let names = read_argument(3,1048576)?;
+        let extra = read_argument(4,268435456)?;
+        let local = read_argument(5,201326592)?;
+        return archive(&raw,&names,&extra,&local);
+    }
+    if equal(&mode,b"mutate") {
+        let file = read_argument(2,201326592)?;
+        let offset = path_argument(3)?;
+        return mutate(file,&offset);
+    }
+    if equal(&mode,b"markers") {
+        let lines = read_argument(2,65536)?;
+        let replies = std::json_lines::strings(&lines)?;
+        return archive_errors(&replies);
+    }
     if equal(&mode,b"sizes") { return sizes(); }
     if equal(&mode,b"checkpoints") {
         let pin = path_argument(2)?;
@@ -255,7 +457,7 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         let log = read_argument(3,1048576)?;
         return rejection(&code,&log);
     }
-    None
+    generation::run(&mode)
 }
 
 fn main() -> u8 uses alloc,env,fs,io {

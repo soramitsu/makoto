@@ -1,0 +1,165 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::template::render_two;
+use std::template::render_three;
+use translate::record;
+
+fn word(words: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let span = std::byte_fields::column(&words,index,32)?;
+    if span.start >= span.end || span.end > words.len() { return None; }
+    copy(&words[span.start..span.end])
+}
+
+fn changed(doc: &[u8], site: u64, path: &[u8], value: &[u8], grouped: bool, room: bool) -> Option<Vec<u8>> uses alloc {
+    let body = field(&doc,0,b"body");
+    let index = std::core_sites::scan(&doc,body)?;
+    let stmt = std::core_sites::find(&index,site)?;
+    let edited = std::json_edit::replace_at(&doc,field(&doc,stmt,b"kind"),&path,&value)?;
+    // Reject vacuous edits under the same executable comparison as the
+    // typed grammar, with spans and proof-only instructions removed.
+    if std::core_body::same(&doc,body,&edited,field(&edited,0,b"body"))? { return None; }
+    record(&edited,grouped,room)
+}
+
+fn label(names: &mut Writer, name: &[u8], first: bool) -> Option<()> uses alloc {
+    if !first { put(&mut names,b","); }
+    let quoted = std::json_string::encode(&name)?;
+    put(&mut names,&quoted);
+    Some(())
+}
+
+fn payment_examples(names: &mut Writer, doc: &[u8], original: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sites = [18u64,32,69,72,76,80,100,128,132];
+    let words = b"maintenanceOverflow maintenanceCount paymentWaiver waiverOverflow waiverPriority paymentAmount assessment unknownOverflow unknownPriority";
+    let mut out = writer();
+    for i in 0usize..9 {
+        if i >= sites.len() { return None; }
+        let name = word(&words,i)?;
+        label(&mut names,&name,i == 0)?;
+        let row = changed(&doc,sites[i],b"/Let/rv/Binary/op",b"\"Eq\"",false,false)?;
+        let expr = replace_all(&row,b"coreAdd ",b"payAdd ")?;
+        if equal(&expr,&original) { return None; }
+        let args = if i == 0 { copy(b"0, 0, top, 1, 0, 0, 0, 4")? }
+            else if i == 1 { copy(b"0, 2, 1, 1, 0, 0, 0, 4")? }
+            else if i == 2 { copy(b"1, 2, 2, 0, 1, 1, 2, 11")? }
+            else if i == 3 { copy(b"1, 0, top, 1, 1, 1, top, 11")? }
+            else if i == 4 { copy(b"1, 2, 1, 1, 1, 1, 1, 11")? }
+            else if i == 5 { copy(b"1, 2, 1, 0, 1, 1, 1, 11")? }
+            else if i == 6 { copy(b"1, 2, 2, 0, 1, 1, 3, 11")? }
+            else if i == 7 { copy(b"2, 0, top, 1, 0, 0, 0, 0")? }
+            else { copy(b"2, 1, 0, 0, 0, 0, 0, 0")? };
+        let test = render_three(b"\nprivate def @0@ (t : Totals) (r : Row) : Option (Totals × Nat) :=\n  @1@\nexample : (@0@ emptyTotals ⟨@2@⟩).map Prod.snd ≠\n    (payRecord emptyTotals ⟨@2@⟩).map Prod.snd := by decide +kernel\n",&name,&expr,&args)?;
+        if i != 0 { put(&mut out,b"\n"); }
+        put(&mut out,&test);
+    }
+    finish(out)
+}
+
+fn grouped_examples(names: &mut Writer, doc: &[u8], original: &[u8], room: bool) -> Option<Vec<u8>> uses alloc {
+    let sites = if room { [17u64,20,21,38,41,44] } else { [17u64,20,21,42,45,48] };
+    let def = if room { copy(b"groupedRoomRecord")? } else { copy(b"groupedRecord")? };
+    let mut out = writer();
+    for i in 0usize..6 {
+        if i >= sites.len() { return None; }
+        let suffix = word(b"Borrow Difference Conservation Schedule Collection Waiver",i)?;
+        let name = std::bytes::concat(&def,&suffix)?;
+        label(&mut names,&name,i == 0 && !room)?;
+        let row = if i < 3 {
+            let op = if i == 0 { copy(b"\"Lt\"")? } else if i == 1 { copy(b"\"Add\"")? } else { copy(b"\"Eq\"")? };
+            changed(&doc,sites[i],b"/Let/rv/Binary/op",&op,true,room)?
+        } else {
+            let local = if i == 4 { b"4" } else { b"3" };
+            changed(&doc,sites[i],b"/Call/args/1/Value/Copy",&local,true,room)?
+        };
+        if equal(&row,&original) { return None; }
+        let test = if room {
+            render_two(b"\nset_option linter.unusedVariables false in\nprivate def @0@ (t : Totals) (r : Row) (remaining : Word) : Option (Totals × Nat) :=\n  @1@\nexample : observed (@0@ emptyTotals exampleRow 1) ≠ observed (groupedRoomRecord emptyTotals exampleRow 1) := by decide +kernel\n",&name,&row)?
+        } else {
+            render_two(b"\nset_option linter.unusedVariables false in\nprivate def @0@ (t : Totals) (r : Row) : Option (Totals × Nat) :=\n  @1@\nexample : observed (@0@ emptyTotals exampleRow) ≠ observed (groupedRecord emptyTotals exampleRow) := by decide +kernel\n",&name,&row)?
+        };
+        put(&mut out,&test);
+    }
+    finish(out)
+}
+
+fn term(doc: &[u8], p: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let value = string(&doc,field(&doc,p,&key))?;
+    if value.len() == 0 { return None; }
+    Some(value)
+}
+
+pub fn generate(doc: &[u8], parts: &[u8], template: &[u8], grouped: bool, controls: bool) -> Option<Vec<u8>> {
+    let roots = array_offsets(&parts,0)?;
+    if roots.len() != 2 { return None; }
+    let baseline = roots[0];
+    let current = roots[1];
+    let shared = if grouped { copy(b"ADD HAS ROOM_ADD ENTRY FAST SLOW")? } else { copy(b"ENTRY ITERATION")? };
+    let count = if grouped { 6usize } else { 2usize };
+    for i in 0usize..count {
+        let key = word(&shared,i)?;
+        let prior = term(&parts,baseline,&key)?;
+        let candidate = term(&parts,current,&key)?;
+        if !equal(&prior,&candidate) { return None; }
+    }
+    let fns = field(&doc,0,b"fns");
+    let one = encoded(&doc,item(&doc,fns,6))?;
+    let raw = record(&one,grouped,false)?;
+    let projected = term(&parts,current,b"ROW")?;
+    if !equal(&raw,&projected) { return None; }
+    let entry = term(&parts,current,b"ENTRY")?;
+    let first = replace_unique(&template,b"@ENTRY@",&entry)?;
+    let mut names = writer();
+    let mut cases = writer();
+    let body = if grouped {
+        let room = encoded(&doc,item(&doc,fns,17))?;
+        let second = record(&room,true,true)?;
+        let observed = term(&parts,current,b"ROOM_RECORD")?;
+        if !equal(&observed,&second) { return None; }
+        if controls {
+            let checked = grouped_examples(&mut names,&one,&raw,false)?;
+            let fast = grouped_examples(&mut names,&room,&second,true)?;
+            put(&mut cases,&checked);
+            put(&mut cases,&fast);
+        }
+        let slow = term(&parts,current,b"SLOW")?;
+        let fast = term(&parts,current,b"FAST")?;
+        let fallback = replace_all(&slow,b"coreRecord ",b"groupedRecord ")?;
+        let direct = replace_all(&fast,b"roomCoreRecord ",b"groupedRoomRecord ")?;
+        let a = replace_unique(&first,b"@ROW@",&raw)?;
+        let b = replace_unique(&a,b"@ROOM_RECORD@",&second)?;
+        let c = replace_unique(&b,b"@SLOW@",&fallback)?;
+        replace_unique(&c,b"@FAST@",&direct)?
+    } else {
+        let row = replace_all(&raw,b"coreAdd ",b"payAdd ")?;
+        if controls {
+            let tests = payment_examples(&mut names,&one,&row)?;
+            put(&mut cases,&tests);
+        }
+        let add = translate::expression(&doc,item(&doc,fns,13),false,false)?;
+        let observed = term(&parts,current,b"ADD")?;
+        if !equal(&observed,&add) { return None; }
+        let iteration = term(&parts,current,b"ITERATION")?;
+        let step = replace_all(&iteration,b"coreRecord ",b"payRecord ")?;
+        let a = replace_unique(&first,b"@ADD@",&add)?;
+        let b = replace_unique(&a,b"@ROW@",&row)?;
+        replace_unique(&b,b"@ITERATION@",&step)?
+    };
+    let tests = finish(cases)?;
+    let labels = finish(names)?;
+    let text = replace_unique(&body,b"@CONTROLS@",&tests)?;
+    let code = std::json_string::encode(&text)?;
+    let out = render_two(b"[@0@,[@1@]]",&code,&labels)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

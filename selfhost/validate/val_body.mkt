@@ -1,9 +1,13 @@
 // The body of a function and the proof steps of a lemma: typing, flow of
 // initialization, loans, drops, loops and effects (ch. 03 sections 3 and
 // 6.3, codes E0902 to E0911, E0916, E0918 and E0920 to E0927).
+use core_types::append;
+use core_types::append_byte;
+use core_types::append_index;
 use core_types::canonical_decimal;
 use core_types::effect_bit;
 use core_types::effect_set;
+use core_types::ghost_kinds;
 use core_types::int_contains;
 use core_types::int_signed;
 use core_types::is_int;
@@ -12,6 +16,7 @@ use core_types::put;
 use core_types::put_word;
 use core_types::same_type;
 use core_types::spec_children;
+use core_types::statements;
 use val_diag::Check;
 use val_diag::close;
 use val_diag::contains;
@@ -87,6 +92,7 @@ use val_flow::same_state;
 use val_flow::save;
 use val_flow::set_local;
 use val_flow::whole;
+use val_profile::beyond_01;
 use image::Image;
 use image::get;
 use image::item;
@@ -355,8 +361,8 @@ const BY_ASSIGN: u64 = 6;
 pub fn new_body(p: &Image, v: &Check, func: u64, me: u64, params: usize) -> Body uses alloc {
     let store = new_store();
     let mut b = Body { func: func, me: me, params: params, recursive: false, first: vec_new(), inits: vec_new(), frames: vec_new(), loops: 0, back: 0, store: store, cap: 0 };
-    for i in 0usize..len(&p,v.locals) { vec_push(&mut b.first,0usize); }
-    for i in 0usize..4 { vec_push(&mut b.inits,0u64); }
+    for i in 0usize..len(&p,v.locals) { append_index(&mut b.first,0usize); }
+    for i in 0usize..4 { append(&mut b.inits,0u64); }
     b
 }
 
@@ -412,12 +418,12 @@ fn usize_form() -> Form { wrap(TY_INT,INTTY_USIZE) }
 
 fn note(b: &mut Body, l: u64, kind: u64, at: u64) uses alloc {
     if l >= b.first.len() as u64 { return; }
-    let old = b.first[l as usize];
+    let prior = b.first[l as usize];
     let here = b.inits.len();
-    vec_push(&mut b.inits,old as u64);
-    vec_push(&mut b.inits,kind);
-    vec_push(&mut b.inits,at);
-    vec_push(&mut b.inits,0u64);
+    append(&mut b.inits,prior as u64);
+    append(&mut b.inits,kind);
+    append(&mut b.inits,at);
+    append(&mut b.inits,0u64);
     b.first[l as usize] = here;
 }
 
@@ -521,7 +527,7 @@ fn checked(p: &Image, b: &Body, l: u64, q: Path, kind: u64, lo: u64, hi: u64) ->
 fn flow_cx(v: &mut Check, b: &Body, st: &State) -> Cx uses alloc {
     for i in 0usize..st.whole.len() {
         let one = if full(&st,i as u64) { 1u8 } else { 0u8 };
-        if i < v.init.len() { v.init[i] = one; } else { vec_push(&mut v.init,one); }
+        if i < v.init.len() { v.init[i] = one; } else { append_byte(&mut v.init,one); }
     }
     let mut cx = over(INIT,b.params);
     cx.old_ok = if b.func == 0 { 0 } else { 1 };
@@ -839,8 +845,8 @@ fn operands(p: &Image, v: &mut Check, b: &Body, s: u64, list: u64, st: &mut Stat
     let mut out: Vec<u64> = vec_new();
     for i in 0usize..len(&p,list) {
         let t = operand(&p,&mut v,&b,s,item(&p,list,i),&mut st);
-        vec_push(&mut out,t.kind);
-        vec_push(&mut out,t.at);
+        append(&mut out,t.kind);
+        append(&mut out,t.at);
     }
     out
 }
@@ -1264,7 +1270,7 @@ fn func_at(p: &Image, f: u64) -> u64 {
 // Locals that an expression mentions outside `old`.
 fn mentioned(p: &Image, e: u64, u: &mut Uses) uses alloc {
     let mut stack: Vec<u64> = vec_new();
-    vec_push(&mut stack,e);
+    append(&mut stack,e);
     let mut depth = 1usize;
     while depth > 0 {
         depth -= 1;
@@ -1277,7 +1283,7 @@ fn mentioned(p: &Image, e: u64, u: &mut Uses) uses alloc {
         let mut left = kids.len();
         while left > 0 {
             left -= 1;
-            if depth == stack.len() { vec_push(&mut stack,kids[left]); } else { stack[depth] = kids[left]; }
+            if depth == stack.len() { append(&mut stack,kids[left]); } else { stack[depth] = kids[left]; }
             depth += 1;
         }
     }
@@ -1388,7 +1394,7 @@ fn spawn_call(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State
     set_local(&p,&mut st,dst,true);
 }
 
-fn with_lock(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+fn lock_call(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
     let f = get(&p,d,STMTWITHLOCK_CALLEE);
     let args = get(&p,d,STMTWITHLOCK_ARGS);
     let mutex = path(&p,get(&p,d,STMTWITHLOCK_MUTEX));
@@ -1688,10 +1694,10 @@ fn simple(p: &Image, v: &mut Check, b: &mut Body, s: u64, k: u64, d: u64, st: &m
     if k == STMTKIND_VARIANTCHECK { variant_check(&p,&mut v,&b,s,d,&mut st); }
     if k == STMTKIND_DROP { drop_stmt(&p,&mut v,&b,s,get(&p,d,STMTDROP_PLACE),&mut st); }
     if k == STMTKIND_SPAWN { spawn_call(&p,&mut v,&b,s,d,&mut st); }
-    if k == STMTKIND_WITHLOCK { with_lock(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_WITHLOCK { lock_call(&p,&mut v,&b,s,d,&mut st); }
     if k == STMTKIND_GHOST {
         loud_span(&p,&mut v,get(&p,s,STMT_SPAN));
-        ghost(&p,&mut v,&mut b,GHOST,d,get(&p,s,STMT_SPAN),&mut st,2048);
+        proof_steps(&p,&mut v,&mut b,GHOST,d,get(&p,s,STMT_SPAN),&mut st,2048);
     }
 }
 
@@ -1777,7 +1783,7 @@ fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut S
             let measure = get(&p,d,STMTWHILE_DECREASES);
             if measure == 0 && (b.func == 0 || get(&p,b.func,FUNC_PARTIAL) == 0) { serr(&p,&mut v,918,s,b"a loop without `decreases`",0,0,0); }
             let mark = b.store.top;
-            if b.loops*3 == b.frames.len() { for n in 0usize..3 { vec_push(&mut b.frames,0usize); } }
+            if b.loops*3 == b.frames.len() { for n in 0usize..3 { append_index(&mut b.frames,0usize); } }
             b.loops += 1;
             // Bring the state at the head to its fixpoint in silence.
             let quiet = v.quiet;
@@ -1818,12 +1824,12 @@ const STEPS: usize = 0;
 const GHOST: usize = 1;
 
 pub fn steps(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc {
-    ghost(&p,&mut v,&mut b,STEPS,list,0,&mut st,2048);
+    proof_steps(&p,&mut v,&mut b,STEPS,list,0,&mut st,2048);
 }
 
 // STEPS runs a list of proof steps and GHOST one of them. Bound variables
 // in scope are those below v.depth.
-fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64, st: &mut State, fuel: usize) uses alloc
+fn proof_steps(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64, st: &mut State, fuel: usize) uses alloc
     decreases fuel
 {
     assert fuel > 0;
@@ -1832,7 +1838,7 @@ fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64
             let g = item(&p,at,i);
             let here = get(&p,g,GHOSTSTMT_SPAN);
             loud_span(&p,&mut v,here);
-            ghost(&p,&mut v,&mut b,GHOST,get(&p,g,GHOSTSTMT_KIND),here,&mut st,fuel-1);
+            proof_steps(&p,&mut v,&mut b,GHOST,get(&p,g,GHOSTSTMT_KIND),here,&mut st,fuel-1);
         }
         return;
     }
@@ -1852,7 +1858,7 @@ fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64
     if k == GHOSTKIND_ASSERTBY {
         prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTBY_PROP),b"assertion");
         let mut inner = copy_state(&st);
-        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTBY_STEPS),0,&mut inner,fuel-1);
+        proof_steps(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTBY_STEPS),0,&mut inner,fuel-1);
         return;
     }
     if k == GHOSTKIND_ASSERTFORALL {
@@ -1867,7 +1873,7 @@ fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64
         if guard != 0 { prop_at(&p,&mut v,&b,&st,guard-1,b"guard"); }
         prop_at(&p,&mut v,&b,&st,prop,b"assertion");
         let mut inner = copy_state(&st);
-        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTFORALL_STEPS),0,&mut inner,fuel-1);
+        proof_steps(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTFORALL_STEPS),0,&mut inner,fuel-1);
         v.depth = depth;
         return;
     }
@@ -1909,8 +1915,8 @@ fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64
     if k == GHOSTKIND_IF {
         prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTIF_COND),b"condition");
         let mut other = copy_state(&st);
-        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_THEN_STEPS),0,&mut st,fuel-1);
-        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_ELSE_STEPS),0,&mut other,fuel-1);
+        proof_steps(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_THEN_STEPS),0,&mut st,fuel-1);
+        proof_steps(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_ELSE_STEPS),0,&mut other,fuel-1);
         join(&p,&mut st,&other);
         return;
     }
@@ -1928,7 +1934,7 @@ fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64
             spec_pattern(&p,&mut v,cx,e,get(&p,a,GHOSTARM_PATTERN),e);
         }
         let mut arm = copy_state(&st);
-        ghost(&p,&mut v,&mut b,STEPS,get(&p,a,GHOSTARM_STEPS),0,&mut arm,fuel-1);
+        proof_steps(&p,&mut v,&mut b,STEPS,get(&p,a,GHOSTARM_STEPS),0,&mut arm,fuel-1);
         v.depth = depth;
         join(&p,&mut out,&arm);
     }

@@ -3992,7 +3992,7 @@ returns 2. Otherwise every maximal run reaches a resource limit.
 [The probe](HostCellRaceProbe.lean) exercises the counter, short
 incomplete lines, a full buffer, a complete line and both fork answers.
 
-[The erased-block check](data_erased.py) compares ordered goals for
+[The erased-block check](data_erased.sh) compares ordered goals for
 nested assertion blocks and lemma calls. [The semantic rule](DataErasedGoal.lean)
 retains the branch guard and requires the instantiated lemma law.
 [The control replay](DataErasedControl.lean) accounts for ghost
@@ -4104,13 +4104,13 @@ uses verified equality and binder checks.
 
 [The release rule](DataErasedReceipts.lean) binds each file to the
 profile, supplied base and goal digest and the regenerated function,
-site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
+site, class and ordinal. The `--releases` run of [the driver](data_erased.sh)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
 54 direct receipts from seven programs and rejected 98 edits to the
 evidence tables and their inputs.
 The theorem assumes the release metadata supplied to it. The external
-Ofuda checks used unreviewed Linux releases under WSL.
+Ofuda checks used unreviewed local releases on Linux under WSL and on macOS.
 
 [The declared lemma route](DataErasedSourceProof.lean) proves existence
 of an interpretation and checks package correctness under all models
@@ -5716,6 +5716,1380 @@ frame runs the sender on the tape after the receive.
 recovers the live buffer and guard state on an incomplete frame.
 [The service proof](HostMixedShutdownWorkerDecisionRound.lean)
 still requires subsequent rounds and post-send writeback.
+
+[The paired reader](HostMixedShutdownWindowsPair.lean) checks each
+architecture's ordered Ofuda witnesses against one decoded source.
+[The conclusion](HostMixedShutdownWindowsChecked.lean) includes
+the generated goals, a following model and either certification for
+every driver or a single checked service at task 10. The latter
+uses the reference budget and still requires the receive and
+writeback rules.
+
+[The receive induction](HostMixedShutdownWorkerRoundContinue.lean)
+uses the remaining receive count. It checks the next call, deposits
+the returned bytes after the retained prefix and accounts for the
+reply and both limits. [The lock rule](HostMixedShutdownWorkerRoundExit.lean)
+reuses a charged host state at any admissible clock. Positive
+reads still require a proof that the worker drains complete lines.
+
+[The recursive reservation proof](HostHeapBorrowSafety.lean)
+allows whole-vector loans and moves across a checked set of
+direct calls. It tracks backing names through argument transfer,
+return and restoration in the caller. Its conclusion is bounded
+safety for admissible arguments, supported strides and checked
+operations. Termination and projected loans remain separate.
+
+[The writeback proof](HostMixedShutdownWritebackAfter.lean)
+returns from a real sender receipt. A short send follows the
+worker to the recording lock. A full send calls the shift loop,
+which preserves the unconsumed suffix. [The sample bound](HostMixedShutdownShiftSamples.lean)
+accounts for the running loop and [the return rule](HostMixedShutdownWritebackSearch.lean)
+recovers the caller state and the clock before the next scan.
+
+[The uniform read rule](HostMixedShutdownWorkerRoundUniform.lean)
+derives both the initial and all later scans from one frame rule.
+It carries the unread prefix, the current world, the available
+tape and the remaining clock through a recording lock. The
+frame rule must take each positive read through every complete
+line to that lock.
+
+[The frame induction](HostMixedShutdownDrainReach.lean) decreases
+the unread suffix after a complete send. The parser handles each
+suffix and the recording lock handles short sends and incomplete
+lines. [The sender proof](HostMixedShutdownSenderCharges.lean)
+tracks the actual primitive and preserves a charged world and
+tape across the call. [The source theorem](HostMixedShutdownWorkerReady.lean)
+checks the worker, parser, sender and shift against the same
+decoded program. No separate hypothesis about repeated reads,
+frame drainage or writeback remains for the reference service.
+
+[The paired qualification](HostMixedShutdownWindowsQualified.lean)
+combines both target headers, the common generated goals and the
+worker checks. An empty task list establishes certification for
+every driver. At slot 10 the reference driver is certified for all
+policies and floors. [The source implication](HostMixedShutdownWindowsSource.lean)
+derives certification from the generated goals without a witness
+reader. Its companion theorem derives both premises from the
+paired result. This only covers programs accepted by the source
+checks and the indicated scheduler family.
+
+[The aggregate loan proof](HostHeapFieldSafety.lean) extends the
+recursive reservation check to statically indexed nested loans.
+It follows backing names through construction, extraction,
+projected replacement and drop. The helper still reserves on
+a whole vector. Direct projected reservations and dynamically
+chosen indices remain open.
+
+[The budget theorem](HostMixedShutdownWorkerRoundRange.lean)
+replaces the reference clock with any worker budget covering
+the decoded cost and 28 steps at depth four or more. The
+listener needs at least 19 ticks. [The request theorem](HostMixedShutdownWorkerRoundAdaptive.lean)
+permits those budgets, the policy and the floor to vary per
+active input and observation. For every successful admitted
+selector replay, [session progress](HostMixedShutdownWorkerRoundSessions.lean)
+excludes live dispatch faults and lock errors and gives an
+exit or a permitted next step. The scheduler is the modeled
+one. No production scheduler equivalence follows.
+
+[The decoder budget](DataFuelDecode.lean) is complete relative to
+any successful invocation of the variable-fuel decoder. It tracks
+the remaining input through the actual lexers, array elements and
+object fields. Every budget at least the input length gives the
+same result, including refusal. [Call entry](DataFuelCalls.lean)
+inherits that stability. The 256-unit decoder only follows from
+this bound when the input has at most 256 bytes. No claim about
+parsing every abstract representation is needed.
+
+[The terminal selector proof](HostMixedShutdownWorkerRoundTrace.lean)
+includes decisions reporting failed lock callbacks, normal exits
+and ordinary dispatch faults. Every admitted replay from the
+checked pool avoids faults. At any running prefix there is a
+finite continuation to normal exit or one consistent infinite
+sequence with every finite prefix replayable. [The paired result](HostMixedShutdownWorkerRoundMaximal.lean)
+uses the actual handoff for the reference service and also
+applies to the funded request family. It does not assume or
+establish fairness or a bound on the time to exit.
+
+[The independent heap audit](HostFlowDynamicHeapSource.lean)
+derives the package implication for checked acyclic calls with
+box allocation. [The questions](HostFlowDynamicHeapQuestions.lean)
+retain the requires clauses and require the postconditions for
+every typed result. [The table](HostFlowDynamicHeapTable.lean)
+also keeps declaration and example claims. The audit refuses
+mutable parameters, unsupported effects and uncovered calls.
+These stronger questions have their own audit type. Agreement
+with the published Ukehi packet remains open.
+
+[Streamed entry](DataFuelStream.lean) uses the same program as
+a successful package check at any decoder budget. It preserves
+the input oracle and all execution budgets. [The Windows Octet
+reader](DataFuelOctet.lean) instantiates the rule at slot six.
+For every stream the call returns a live byte or reaches a limit.
+Adequate stack, instruction and driver budgets guarantee success.
+This statement concerns completed input events.
+
+[The vector audit](HostFlowDynamicVecSource.lean) generates source
+questions for straight-line fresh vector creation, moves, reservations
+and return, together with scalar helpers. [The contracts](HostFlowDynamicVecContracts.lean)
+connect the logical length to the returned vector across every
+allocation response. Reservation preserves the empty sequence.
+The audit refuses internal call laws and unsupported effects.
+Equivalence with production Ukehi is open.
+
+[The exact Octet result](DataFuelExact.lean) follows by symbolic
+execution of slot six with 32 steps, depth two and 128 driver units.
+EOF yields 77, 255 wraps to zero and each smaller byte increments.
+Exactly one completed input event is consumed, including EOF.
+[Repeated calls](DataFuelBatch.lean) transfer the unused oracle
+to the next fresh launch for any finite number of calls.
+
+[The cooperative task registry](HostRegistrySource.lean) checks
+that the chosen entry and every spawn target have bodies, including
+targets inside loop heads, branches and switch arms. At every live
+cut from that entry, every unfinished task has a saved stack.
+Task numbers are positive, distinct and below the next allocation.
+[The switch proof](HostRegistrySwitch.lean) permits a worker result
+to outlive its stack. [The control proof](HostRegistryStep.lean)
+preserves the scan through jumps, calls and returns for both cursors.
+Any seed and answer stream are allowed. The statement is about
+live cuts. A deadlock, fault or invalid data operation can still stop
+the system. Agreement with the Echo driver remains open.
+
+[The additional admission rule](ValidatorBridgeAdmission.lean)
+checks measure presence for total loops and fresh Let destinations
+at joins and back edges. It preserves single-frame progress. Measure
+descent and agreement with production validation are separate.
+[Value depth](ValidatorBridgeAdmissionDepth.lean) proves that each
+typed value has a finite unfolding bound. [The chain example](ValidatorBridgeAdmissionChain.lean)
+requires three levels per link and two for the base case. At the
+runtime limit of 64 the move and return succeeds for 20 links,
+while the 21-link value is well typed but rejected at entry.
+
+[The Pair reader](DataFuelPairExact.lean) consumes exactly two
+completed events for every stream. Missing replies default to 23
+and 7 respectively. The returned byte is the difference modulo 256.
+[The table proof](DataFuelPairComplete.lean) checks the declarations,
+both examples and all twelve goals against the same decoded program.
+It establishes the package, host and allocator conclusions for every
+initial cursor under the stated meaning.
+
+[The push audit](HostFlowDynamicPushSource.lean) enumerates
+the supported finite inputs and reservation outcomes. It checks
+ordered vector contents and length clauses on the original program.
+[The policy](HostFlowDynamicPushPolicy.lean) requires canonical
+records for VecNew, VecTryReserve and VecPush and refuses unsupported
+calls even in an untaken branch. This semantic check is independent
+of production goal generation.
+
+[The stream bridge](DataFuelTraceEntry.lean) transfers a verified
+ordinary entry to the host and allocation interpreter, including
+the state, input position and exact limit site. It requires the
+body and allocator declaration checks and legal arguments.
+[Octet and Pair](DataFuelTraceExact.lean) instantiate the bridge
+for their original bytes and all completed input streams, with
+arbitrary host replies and allocation choices.
+
+[The converse](HostRegistryExact.lean) rules out abandoned stacks.
+At any live prefix the stack map contains an index if and only if
+the task is still unfinished. A completed worker awaiting a join
+has no stack. The proof holds for arbitrary cursors, seeds, budgets
+and answers, including failed allocation, parked callers, detached
+workers and workers that finish before the join.
+
+[Success is monotone](DataFuelMore.lean) when call depth, ticks
+and driver fuel are increased. Two successful executions agree
+on the live history, value, unused input and choices even when
+their budgets are incomparable. [Both Windows readers](DataFuelBudgets.lean)
+return the exact specified answers on both interpreters at every
+successful budget. Depth two, 32 ticks and 128 driver units suffice
+for every stream. The bounds need not be minimal.
+
+[The nested Shared rule](HostHeapRelayEntry.lean) checks private
+by-value recipients that clone, move and drop aliases and return
+one live alias to a vacant caller destination. A consumed argument
+can be that destination. [Reached calls](HostHeapRelayTrace.lean)
+preserve the suspended caller slots and identify defined functions
+or canonical allocation and clone operations. The rule uses the
+original control interpreter with its own ownership engine. It
+covers a single cell and a unit-returning root. External escapes
+and recursive cycles remain outside the check.
+
+[The quantified ghost rule](DataErasedQuantifiedPackage.lean)
+supports exhaustive Boolean matches inside AssertForall proofs.
+[The first matching source arm](DataErasedQuantifiedRoute.lean)
+retains its obligations and establishes its facts under the selected
+guard. Both arms contribute duties. The projection preserves the
+original package conclusion. This rule is independent of front-end
+support for the corresponding source syntax.
+
+[The control simulation](HostScheduleSource.lean) relates live
+cooperative executions to one fixed Tasks machine for each program,
+cursor and budget. Each tick takes two steps. The first gets the
+tick count, data-dependent decisions and return value. The second
+dispatches the original Core, including the actual spawn target.
+[The selector proof](HostScheduleReplay.lean) also preserves program
+returns and Core faults. It keeps the live stacks and allocation
+cursor. It hides cell data, waiting metadata and result reclamation
+in the abstract table. Deadlock and invalid scheduler operations
+remain separate. No production interpreter simulation follows.
+
+[The Windows entry check](HostScheduleWindows.lean) binds both
+receipt sets, the source rules and the task simulation to the same
+decoded program. The root comes from the entry index. Scanning all
+bodies checks the possible spawn targets before any schedule is
+selected. The reference service and the cooperative interpreter
+remain distinct execution models.
+
+[The lock invariant](HostLockExecution.lean) holds for every
+cooperative run, including rejected operations. Each busy cell
+appears once on the lock stack. Fresh identifiers cannot overwrite
+a live cell. [At a terminal tick](HostLockTerminal.lean) on a
+checked program, the selector replay covers the entire live prefix
+and identifies the last instruction. Deadlock means a lock request
+for an already held cell, or an empty lock stack with no ready or
+timed candidate. This result does not guarantee progress.
+
+[The straight-line reader checker](DataStreamScan.lean) reads
+the selected entry directly from Core. It accepts a positive
+sequence of read_byte calls into distinct optional-byte slots
+and a copy of any selected response. [Both interpreters](DataStreamReserve.lean)
+agree on every slot, the remaining input and the limit locations.
+For N calls, depth one, N+1 steps and N+1 driver turns are necessary
+and sufficient. EOF yields an empty option. The result is about
+completed oracle reads.
+
+[The Shared export rule](HostHeapExportEntry.lean) accepts
+straight-line public bodies allocating optional Shared values.
+The return may select one of arbitrarily many pending options,
+with other slots dropped in any order. [The inventory proof](HostHeapExportCaller.lean)
+separates exported owners, retired payloads and unused stock.
+[A fresh caller](HostHeapExportResume.lean) can import and
+drop the returned value once. The engine uses an optional cell
+as its return type. General consuming callers remain open.
+
+[The compound call checker](DataErasedCompoundCheck.lean)
+supports capture-free substitutions of Boolean and conditional
+terms and selected aggregate and slice expressions. The checker
+requires a carrier, the preconditions and the exact specialized
+law. [The inference pass](DataErasedCompoundInfer.lean) only
+proposes substitutions. Successful verification recovers the
+original program, the declaration and function duties and
+Ranked.Correct. Unrestricted lemma instantiation remains open.
+
+[The rejection test](HostLockDetector.lean) predicts an
+invalid operation from the input queue, cell state, lock stack and
+Core event. [Its source proof](HostLockSource.lean) is an equivalence
+at the selected instruction. [The paired theorem](HostLockWindows.lean)
+accounts for every finite cooperative trace on the checked program.
+A deadlock or rejected operation comes with a selector replay of
+the live prefix and a separate final tick. It is not a Core fault.
+Cells and wakeups are still hidden in the task projection.
+
+[The file-backed compound rule](DataErasedCompoundEvidence.lean)
+checks counts, regenerated keys, IDs, supplied digests and arithmetic
+witnesses at the original positions. Successful inference proves
+the generated questions and Ranked.Correct. The fixture supplies
+test digests. Authenticating an Ofuda requires a separate check.
+
+[The reader source proof](DataStreamGoals.lean) derives
+the ordinary and allocating package conclusions and all-driver
+certification from regenerated claims for accepted straight-line
+readers. [The result proof](DataStreamPromises.lean) recovers
+every original postcondition for any byte or EOF. The executable
+[branch checker](DataStreamBranches.lean) accepts a sufficient
+subset of the generated formulas. [Closed examples](DataStreamContracts.lean)
+include a false postcondition contradicted by EOF.
+
+[The Shared consumer proof](HostHeapConsumePackage.lean)
+carries a checked producer result across a Core call and return.
+The caller forwards its arguments by move in parameter order.
+The populated arm may clone, move and drop handles. It must retire
+every alias before returning unit. The final history includes the
+producer's retirements. This rule excludes unrelated retained
+caller values and arbitrary continuations.
+
+[The callback frame bound](HostLockHeld.lean) counts every
+unlock marker in a stack, including suspended calls. A live
+cooperative run has no such markers on an inactive task and at
+most one for each held cell on the active task. [A switching
+return](HostLockRestores.lean) restores a held payload before the
+next scheduling attempt. The scheduler rejects this attempt exactly
+when another lock remains. A bodyless callee creates no callback
+frame, so the general bound is one-sided.
+
+The [registry scan](HostRegistryScan.lean) requires actual
+bodies for both spawn and lock targets. In particular a
+[lock call](HostLockTargets.lean) cannot silently fall through
+as an external primitive. [The exact stack theorem](HostLockTotal.lean)
+counts outstanding callback frames on every live trace of a
+checked entry. Each held cell accounts for one frame of the
+current task. All other tasks have zero unlock markers. The
+one-sided bound below still applies without the scan.
+
+[The control rule](DataStreamControl.lean) specializes
+conditional integers using facts from the regenerated branch
+or constructor path. It accepts a regular package when every
+question passes. For a checked finite optional-byte entry the
+[return proof](DataStreamReturn.lean) relates both executions
+and establishes eventual success on every stream.
+[Removing the EOF fallback](DataStreamCounterexample.lean)
+refutes the generated goals and the original package conclusion.
+
+[The Shared contract generator](HostFlowDynamicSharedSource.lean)
+derives the original promises and ownership partition from
+the generated goals for a checked public export. It retains
+the original preconditions and emits both branches of the match
+on the optional result. The logical image projects the payload.
+The ownership theorem tracks physical owners. This rule does
+not establish the identity of a production certificate.
+
+[The scalar receipt theorem](DataErasedCompoundRelease.lean)
+relates the original Core, prelude, Ofuda and ordered certificate
+bytes to the regenerated goals and Ranked.Correct. It checks
+each generated ID, class and statement digest. The recorded
+toolchain label remains an input. This checks neither a signature
+nor a rebuild. The scalar rule excludes examples, user types,
+constants, spec functions and unsupported operators.
+
+[The cooperative budget theorem](HostFuelBound.lean) applies to
+every initial program, cursor, seed and finite answer list.
+After `8 * steps + 3` answers the system has stopped. Every
+extension preserves the entire state. A live prefix of length
+`k` satisfies `k + savedWork ≤ 8 * spent + 2` at every
+finite task cutoff, with `spent ≤ steps` and
+`next ≤ spent + 2`. The work counts continuations and lock
+waits across the live and suspended frames. The proof permits
+faults, rejected operations and deadlock. It makes no progress
+claim for an unlimited budget or the Windows runtime.
+
+[The paired termination theorem](HostFuelWindows.lean)
+takes the scheduled result for the two Windows releases and
+any answer list of length at least `8 * steps + 3`. It locates
+the first terminal answer and preserves the whole state for
+every continuation. The live prefix has exactly two selectors
+per answer. The last answer gives either a diagnosed refusal,
+a deadlock with a cause, or two final selectors for the exit
+or Core fault. It needs no selector input or fairness guarantee.
+
+[The range proof](DataStreamRangePacket.lean) derives
+integer bounds from guards, aliases and literal arithmetic after
+a finite sequence of byte reads. It checks all regenerated
+obligations for the admitted control fragment. [Paired execution](DataStreamRangeReturn.lean)
+gives a result in the claimed interval or matching resource
+cutoffs. [A counterexample](DataStreamRangeCounter.lean)
+refutes the whole packet at every search budget. Failure of
+a single search pass alone leaves the question open.
+
+[The cross-call Shared rule](HostFlowDynamicTransferSource.lean)
+checks a contracted producer and its consumers together. Each
+consumer moves the inputs in order, calls the producer, binds
+the optional result and returns unit. The successful arm may
+clone, move and drop the aliases. The packet includes the actual
+call requirements and both postconditions. [Failed contracts](HostFlowDynamicTransferRefusal.lean)
+refute the generated goals even when allocation succeeds.
+This audit does not require published certificates.
+
+[The return proof](HostLockReturn.lean) uses the bottom
+frame of every task. That frame never requests a callback
+unlock, including after a spawn, call, wait or resume. For
+a registry-checked program, a normal outer return has an empty
+lock stack and no busy cell. The return preserves all cells,
+clears only that task's stack and cannot be rejected by the
+scheduler. A fault inside a lock callback can leave a cell busy.
+
+[Typed cooperative execution](HostTypedExecute.lean)
+starts with a decoded function, arguments, a byte oracle and
+resource limits. The single-task driver reads each data effect
+from the current store before taking the next scheduler step.
+It accepts exactly the successful Calls executions. Its result
+includes the typed value, tick count, memory, complete store
+history and scheduler replies. A forged final answer can change
+a bare control replay. The typed driver computes the answer
+and checks the return against the original signature.
+
+[The package theorem](HostTypedContractsRegular.lean) derives
+the postcondition and execution for every admitted regular
+package with valid public goals. For admissible inputs satisfying
+the precondition, a run either completes or hits a resource
+limit. [For total bodies](HostTypedContractsStable.lean),
+one threshold suffices for depth, steps and fuel. Above it
+the trace and return stay fixed. The stores record the extra
+stack capacity. This covers reached ordinary effects, including
+nested calls. It leaves spawned tasks, lock callbacks and
+general host effects open.
+
+[The typed worker theorem](HostTypedWorker.lean)
+starts at a fresh function entry in a live, unlocked pool.
+A successful ordinary body charges its ticks on top of the
+pool's existing expenditure, leaves the peer stacks unchanged
+and hands the typed result to the scheduler. [Clock translation](HostTypedShift.lean)
+also preserves the site and reason of a rejection.
+[The contract](HostTypedWorkerContracts.lean) gives a local
+resource threshold for total functions under the regular
+package rule. [For one waiting parent](HostTypedWorkerJoin.lean)
+the reply contains the exact value in the typed postcondition.
+The caller supplies the worker arguments. This does not yet
+prove their transfer at an arbitrary spawn or execution across
+blocking effects within a body.
+
+[The allocating engine](HostTypedReserve.lean) includes
+the host tape, world, allocation decisions and remaining stock.
+[An exact check](HostTypedHost.lean) decides whether the
+scheduler can recognize a clock instruction among the accepted
+host operations. When it cannot, [paired Windows receipts](HostTypedMixedPaired.lean)
+give the result of each total body on both cursors at sufficient
+budgets. The result satisfies the decoded postcondition.
+A separate [safety rule](HostTypedMixedRuns.lean) covers resource
+refusal and smaller budgets outside the discovered task list.
+The one possible service handoff is a potentially diverging
+entry. Its guarantee still uses the reference service drivers.
+
+[The fork transfer](HostTypedForkTransfer.lean) starts
+at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
+A lone parent may perform any finite sequence of local steps
+before joining its new child. The checker charges those steps
+and the join against the same global budget as the worker.
+An independent worker run suffices at every larger budget.
+[Ownership at return](HostTypedSpawnJoin.lean) includes the
+residual parent at transfer, child retirements and the value
+that wakes the parent. Handles reside in scheduler state.
+The result covers ordinary arguments. It does not justify
+the caller's intervening store updates or arbitrary blocking
+operations.
+
+[Clock playback](HostTypedClockRun.lean) removes the
+timer scan as a prerequisite for predicting a single task.
+A signed steady reading remains in the result log even when
+it falls below the current clock. A sleep must agree with
+the scheduler's wake code and have a finite deadline.
+[The paired theorem](HostTypedClockWindows.lean) gives the
+postcondition of the host result for every total body at
+sufficient budgets. On either cursor the scheduler reproduces
+the predicted result or [identifies a conflicting sleep](HostTypedClockRefusal.lean).
+This does not model a peer waking or cancelling the sleeper.
+
+[Refused spawns](HostTypedSpawnDenied.lean) move the
+arguments' owners to the retired list. No task identity is
+issued. The checked caller must declare both thread and
+allocation effects, as well as every effect of the callee.
+
+[Timed prefixes](HostTypedClockPrefixEntry.lean) distinguish
+an exhausted driver, insufficient call depth and exhausted
+step budget. A prefix ends at a precise site and tick count.
+Both cursors replay the compatible initial segment, including
+clock updates and completed host effects. A conflicting sleep
+has a first position. [Windows safety](HostTypedClockPrefixWindows.lean)
+also keeps the service handoff distinct from an ordinary refusal.
+
+[Byte-level join replay](HostTypedForkVerify.lean) starts
+at the decoded entry and returns the actual worker and parent
+results. The hints supply only segment lengths and fuel.
+[Protected segments](HostTypedFloorFrame.lean) keep the handle
+in its activation across nested calls. On join, [the installed
+value](HostTypedRejoinInstall.lean) and the worker's retired
+owners come from the same execution. The worker uses the next
+input after the parent and [the parent resumes](HostTypedForkResume.lean)
+with the remaining input and global budget. Both cursors replay
+the return and the handle log. [The refusal checker](HostTypedDeclinedCheck.lean)
+covers the alternative arm from an active spawn site, including
+the task limit. This is a direct, single handle match and join
+with ordinary code before and after it. Echo takes a separate
+path through a result wrapper and detaches its worker.
+
+[The Echo launch](HostTypedDetachBytes.lean) uses the decoded
+parent and registered mutex and counter after two successful
+allocations. [The replay](HostTypedDetachRun.lean) follows the
+two clones, worker argument moves and spawn. It reaches the same
+live cut at tick 64 on both scheduler cursors. At the original
+bound the next step faults. Starting again from the live cut with
+two more ticks, the parent either detaches worker 2 and returns
+to the loop or reaches the socket close with no worker. The
+[permissions](HostTypedDetachOwnership.lean) allow both shared
+cells to be used and neither to be destroyed. This covers the first
+checked reply and the parent running through these instructions.
+
+[The continuous replay](HostTypedDetachWhole.lean) takes one
+budget for that whole window. At the setup depth or above, every
+step limit below 66 gives a step fault. At 66 and above it reaches
+the same live continuation. [Budget extension](HostTypedDetachBudget.lean)
+also preserves arbitrary cooperative runs that avoided both
+resource traps. [The constructor proof](HostTypedDetachOpening.lean)
+starts at the statistics constructor and supplies the launch state
+or an early exit on either allocation denial. [The paired rule](HostTypedDetachWindows.lean)
+uses unique decoding to connect that proof with the residual
+entry in the two-target check. The additional launch check is only
+needed for a nonempty residual. It covers this first reply and the
+specified scheduling choices, leaving later worker turns separate.
+
+[A joined entry](HostTypedForkEnd.lean) preserves shared views,
+checks mutable arguments, restores the call stack and conserves
+the original ownership inventory without duplicates. [The postcondition
+check](HostTypedForkPost.lean) also reads the nonempty list of
+ensures clauses from the decoded function. It checks supported
+scalar expressions against the original inputs, final store and
+actual return. The result holds for the checked invocation under
+every interpretation. Unsupported expressions or exhausted
+evaluation bounds refuse this stronger check.
+
+[The file check](HostTypedBindingsPair.lean) recomputes each Core
+digest, ordered base and certificate address. It checks the build
+record of the kernel against the toolchain, compares definition
+and prelude labels and excludes duplicate IDs and addresses.
+[The position theorem](HostTypedBindingsPosition.lean) starts from
+any published claim and recovers the actual two canonical witnesses
+at that index. The existing source replay supplies the proof of the
+claim. Definition, prelude and goal labels come from the packet.
+This check does not authenticate a compiler or an operator.
+
+[The statement pass](HostTypedGoalCheck.lean) regenerates
+the public question and its exact statement before comparing
+the digest on both targets. It uses the [binder names](HostTypedGoalNames.lean)
+from the decoded program and refuses an unresolved ambiguity.
+[The printer](HostTypedGoalStatement.lean) uses no observer
+text. This check still takes the definition and prelude hashes
+from the ledger.
+
+[The source implication](HostTypedClockSource.lean) takes
+generated goals and service proofs only for the residual rows.
+[The table](HostTypedClockTable.lean) requires every total
+function to deliver its own contracted value above the established
+bounds. On each invocation [the safety predicate](HostTypedClockPackage.lean)
+matches the decoded dispatch result. An ordinary failure must
+name a real resource limit. A handoff requires membership in
+the residual set and the service proof. [The Windows rule](HostTypedClockBound.lean)
+discharges these conditions for the empty set under any driver
+and for the single Echo entry under the reference policies.
+The result quantifies over admitted calls and supported programs.
+It does not cover arbitrary rules v2 Core or the entire runtime.
+
+[The combined release rule](HostTypedRelease.lean) checks the
+supplied prelude bytes and [regenerates the definitions](HostTypedDefsBinding.lean)
+from the same decoded Core used to prove the packet. At each public
+position [the source statement](HostTypedGoalWindows.lean), goal
+digest and addressed proof bytes agree on the claim. Certificate
+addresses are computed separately on the two targets.
+
+[The entry consequence](HostTypedReleaseMain.lean) instantiates
+the package proof at the decoded main function, checking its body,
+empty parameter list and empty preconditions. For every input stream,
+allocator and budget it derives [ordinary store safety](HostTypedMainStores.lean)
+up to return, limit or service handoff. The service judgment excludes
+refused and stuck non-exit states and task faults. It does not prove
+preservation of every worker's local store after handoff. For a total
+entry the result additionally gives return above sufficient bounds.
+These are conditions of this checked fragment. General rules v2
+coverage and correspondence with production validation remain open.
+
+[The executable check](HostTypedExecutable.lean) works from Core alone.
+It reads the entry and regenerates the logical packet and residual
+tasks. Two successful searches on the same bytes agree on all three,
+even with different search limits. [The source theorem](HostTypedExecutableSource.lean)
+needs validity of the regenerated public claims. It derives entry and
+function correctness for every driver on ordinary programs. It derives
+the service result for every reference policy and floor and for
+[every slice of at least 19 steps](HostTypedSlice.lean). This threshold
+belongs to the service checks. It is distinct from the initial launch
+budget. A paired release can discharge the source theorem even when
+its search used other bounds. Arbitrary service implementations and
+Core operations outside the checker remain open.
+
+[The worker invariant](HostTypedFollow.lean) follows the handoff
+through every finite schedule of the checked Echo reference service.
+[Live workers](HostTypedFollowLedger.lean) have typed current and
+saved frames and the designated mutex and atomic handles. Their
+ordinary ownership and retirement lists are empty. Completed workers
+return unit. This result does not describe the parent store after
+handoff or the lifetime of the shared cells.
+
+[The specification interpretation](HostTypedMeaningWindows.lean)
+checks the definitions on the same Core as both release packets.
+Every model satisfying the decoded equations agrees on the checked
+argument domains. This restriction matters. On an empty byte list
+at index zero [the Workspace equations](HostTypedMeaningTotal.lean)
+give one and the guarded recurrence gives zero. The public
+[visit precondition](HostTypedMeaningVisit.lean) requires an index
+strictly below the byte count. It excludes that input. The result
+for calls alone leaves expressions in inactive branches separate.
+
+[The exact scheduler clock](HostTypedChargeExact.lean) works for
+any Core program, entry index, seed, fixed depth and finite stream
+of answers. Running with one step per answer cannot exhaust the
+step budget. The final charged count of that run is the minimum
+step allowance, on either cursor. Paying it preserves the entire
+result, including other faults. [A smaller budget](HostTypedChargeCut.lean)
+reaches a common state on the same prefix and fails on the next
+charged instruction. Lock waits and unpaid control transitions
+remain in the prefix. This result gives no fairness guarantee.
+
+[The Workspace transfer](HostTypedMeaningRestored.lean) checks
+every public claim for calls to the guarded recurrence. It uses
+[the active path](HostTypedMeaningPaths.lean) for conditionals and
+implications. It proves the original claims under the guarded
+interpretation without requiring that interpretation to satisfy
+the unrestricted equation on an empty list at zero. It requires
+an empty internal list and checks every published position.
+
+[The frame check](HostTypedFramedSource.lean) adds two conditions
+to the executable search. The [carrier scan](HostTypedCarrierPacket.lean)
+constructs an environment over the original variable names, using
+slice carriers for logical sequences. The [listener check](HostTypedParentWrite.lean)
+verifies the two atomic destinations on the service branch.
+For all reference policies, floors and supported slices the
+[main task](HostTypedParentMain.lean) stays live in each reachable
+running pool. It retains a typed store, unused allocation stock and
+the same ordinary owners up to permutation. The proof includes the
+worker invariant and the type of each atomic cell. It does not
+require termination or scheduling fairness.
+
+[The false-claim control](HostTypedCarrierControl.lean) distinguishes
+the two binder interpretations. The original unrestricted Fit
+judgment has no constructor for a sequence. In a context with one
+such binder it accepts even a false proposition without premises.
+The corrected carrier check admits every list of element images of
+the required type and rules out that false claim. This is a control
+on the Lean transcript judgment. The call laws have separate proofs.
+An inhabited binder environment alone says nothing about whether
+all hypotheses can hold together.
+
+[The source implication](HostTypedProgram.lean) reads only Core and
+search limits. Its conclusion combines entry and frame safety with
+the [ordered interpretation](HostTypedMeaningPacket.lean) of the
+regenerated claims. The [paired reader](HostTypedProgramRelease.lean)
+gets the same premise and all public goals from the two original
+releases. [Each statement](HostTypedMeaningPublished.lean) has a
+position in both ledgers, the corresponding two addresses and a
+meaning on the original declared names.
+
+[Scope independence](HostTypedCarrierClosed.lean) holds for every
+interpretation. Two valuations that agree on the declarations agree
+on every premise and conclusion. Quantifiers use the unmodified
+domain check. A payload declaration only binds the selected arm.
+[The transfer](HostTypedMeaningQuestions.lean) checks the bounds
+required by the interpretation or proves the sequence questions
+directly with list values. It does not infer those questions from
+the empty sequence domain. The interpretation covers the supported
+definitions and their guards. It is not a semantics for arbitrary
+recursive specifications or a proof of every source postcondition.
+
+[The checked execution rule](HostTypedRunning.lean) uses one
+interpretation for the regenerated questions and for calls in the
+contracts of all executable functions. The [scan](HostTypedMeaningContracts.lean)
+checks the guards on the four clauses that need them. It uses
+[returned loan slots](HostTypedMeaningLoans.lean) for Ledger,
+[both parser results](HostTypedMeaningPortPost.lean) for Echo and
+[the traversal domain](HostTypedMeaningVisitPost.lean) for Workspace.
+Its [package conclusion](HostTypedMeaningScheduled.lean) includes calls
+outside the entry point and uses the same scheduling hypotheses as
+the frame proof. Five Echo field comparisons pass through a conversion
+represented by a unit value in the current specification model. This
+theorem alone does not establish the intended field comparisons.
+
+[Shared frames](HostTypedSharedMain.lean) link the worker's two
+handles to the published cells. Every reachable running pool with
+a live worker retains the mutex and the atomic cell. Neither identity
+can be removed or reassigned in later running states, even if that
+worker has retired. The sent and received counts stay bounded with
+sent at most received. Both grow monotonically. The separate atomic
+counter is a residue of a nondecreasing natural count and can wrap.
+The proof does not describe reclamation after final exit.
+
+[The strict rule](HostTypedStrict.lean) applies an extra check to
+the actual field comparisons in the two Echo preconditions and three
+postconditions. [The callback](HostTypedStatsEntry.lean) returns the
+saturated and clamped values on every successful execution, including
+on an unordered pair. [The contract table](HostTypedStatsTable.lean)
+requires the comparison on entry and proves the corresponding
+postconditions on ordinary returns and task exits. A conversion
+outside the recognized cases makes this check fail. This stronger
+rule covers the gap in the original interpretation described below.
+
+[The oracle result](HostTypedStreamLimit.lean) considers any answer
+stream at fixed depth, independently of the contracts. At each step
+budget `k` the [result](HostTypedStreamResult.lean) depends on at most
+`8*k+3` replies. If every prefix stays live with sufficient steps, the
+amount spent at prefix length `n` satisfies `n ≤ 8*spent+2`. Every
+finite clock then fails on its first unpaid instruction. Otherwise
+there is a unique terminal state and an exact minimum step budget
+for it. [Both cursors](HostTypedStreamCursors.lean) agree up to
+erasure. Terminal states include faults, rejected operations and
+deadlocks. The control result alone neither classifies the actual
+Windows process nor equates this interpreter with the host service.
+
+[The lifetime rule](HostTypedLifetime.lean) extends the strict rule
+with the lengths of the mutable slices at each successful return.
+[The slice proof](HostTypedSpans.lean) first checks a closed set of
+call targets and excludes the two allocation intrinsics that could
+change the projected run. It transfers the actual result to the
+host machine and applies its saved length invariant. The same rule
+covers the two loans in Pair and the recursive call in Workspace.
+
+[The exit proof](HostTypedExitMain.lean) recovers the two Core drops
+on the listener's successful zero exit. [The heap calculation](HostTypedExitSettle.lean)
+uses the remaining references in the task rows, including auxiliary
+slots. A live worker prevents erasure of either published cell.
+An unreferenced cell can be erased once. The scheduler exposes only
+the exit value. These statements concern the projected heap and
+do not observe native deallocation or cleanup on a fault.
+
+[The joint budget proof](HostTypedHeightBoth.lean) determines the
+least depth and the least step allowance for each finite answer
+stream. The [event check](HostTypedHeightStep.lean) counts an extra
+frame only for a push. It covers calls, lock callbacks, waits and
+scheduling across stacks. With either limit too low the result is
+a depth or step fault. With both met the entire state agrees with
+the reference run. The [stream theorem](HostTypedHeightOracle.lean)
+removes the need to fix a depth in advance. Either every invocation
+exhausts a resource, or one terminal state has a least budget pair.
+A terminal state may itself be a different fault.
+
+[The contract result](HostTypedSpecReturn.lean) starts with the
+decoded program, the accepted checks, valid goals and admissible
+arguments meeting the preconditions. A successful call then yields
+the typed input and output clauses, together with the slice lengths.
+[The expression proof](HostTypedSpecVerified.lean) checks regular
+clauses, and the five recognized refinements still read the actual
+fields. Sequence lookup has the documented default in the model.
+A type proof alone does not show that every index is in range.
+
+[The cursor transfer](HostTypedHeightTransfer.lean) preserves the
+least pair of limits and the terminal result after erasing the
+cursor. The two interpreters can use any common stream of answers.
+
+[The refusal proof](HostTypedRefusalDisposed.lean) follows the
+captured Shared clone into the destructor on a refused spawn.
+It keeps the two parent cells, the task registry and the next
+identifier unchanged even with other live or completed workers.
+[The source result](HostTypedEnforced.lean) applies the check for
+all the admitted drivers and slices.
+
+[The read proof](HostTypedIndexed.lean) uses the successful call
+to recover the return conditions. For each guarded index directly
+in an executable clause, [the path proof](HostTypedIndexPath.lean)
+supplies the actual child. The check follows implications, ordered
+conjunctions, option cases and bounded universal quantifiers. This
+uses admissible inputs satisfying the preconditions. Indexing inside
+the bodies of called definitions requires a separate argument.
+
+[The guarded evaluation](HostTypedReadRelation.lean) uses a
+successful list lookup at each reached sequence index in a clause.
+It evaluates call arguments first. A read-free subtree keeps its
+ordinary meaning, including the interpretation of any call inside.
+[The soundness proof](HostTypedReadSound.lean) establishes uniqueness
+and excludes any result for a negative or out-of-range index.
+
+[The ordered check](HostTypedReadCases.lean) establishes the next
+evaluation using only earlier read-free premises. Input checking
+does not require the input contract to hold. Output checking uses
+valid inputs and the actual successful call. With all the generated
+goals, each ordinary clause of that call evaluates uniquely to true.
+The five field refinements keep the separate record interpretation.
+
+[The definition check](HostTypedDemandPackage.lean) tests the
+original guards in the specification table. It checks each reached
+read, update and subrange in the supported bodies, including the
+recursive arguments. Division and remainder require a nonzero
+divisor. [The combined rule](HostTypedReadProgram.lean) checks this
+on the same program as the clause proof. A permitted domain witness
+supplies arity and explicit guards. This does not yet give a typed
+witness for every recursive use or termination of general recursion.
+
+[The single-target check](HostTypedSingleSource.lean) takes one
+Windows target, the original Core, prelude, one Ofuda and its
+ordered certificates. It regenerates the goals and definitions and
+checks the original labels. [The position proof](HostTypedSinglePosition.lean)
+recovers the canonical bytes, statement and meaning at every
+published position. The same file cannot pass for both targets.
+[The pair proof](HostTypedSinglePair.lean) shows that the paired
+run entails both individual results. Matching production inputs
+and signatures still require the release comparison.
+
+[The recursion check](HostTypedSingleRecursive.lean) uses the same
+input bytes and table. Each declaration has a permitted argument
+list with all the declared carriers. On admissible inputs meeting
+the preconditions, [the first calls](HostTypedDemandRoots.lean)
+start from the actual arguments of the clauses. After return they
+use the successfully restored store. In each supported recursive
+body an active edge preserves the input types and decreases a
+natural measure. [The chain](HostTypedDemandClosure.lean)
+ends within the original measure, for both snapshots and all
+binder valuations. These are specification calls, separate from
+termination of the service itself.
+
+[The field proof](HostTypedExposedFields.lean) recovers the two
+actual children of the record from successful concrete reads.
+[The comparison](HostTypedExposedOrder.lean) gives both true and
+false results. It removes the outward coercion only on the checked
+field operands. Ordinary expressions stay unchanged. The original
+bytes, labels and counterexamples stay unchanged too.
+
+[The uniform clause proof](HostTypedExposedSource.lean) now gives
+each requirement and guarantee the same guarded evaluation with a
+unique true answer, for admissible calls that meet their precondition
+and return successfully. It uses the incoming value for a requirement,
+the final exclusive slot for a mutable argument and the actual result
+for the constructor.
+
+[The call proof](HostTypedExposedPaths.lean) starts from the clauses
+in both views, for every binder assignment. A selected site supplies
+the argument list and the result type of its declaration. The domain
+is preserved along every path. [The descent proof](HostTypedStrictNestedPath.lean)
+orders different declarations by index and recursive calls by the
+measure of the arguments. It includes only active recursive edges
+and conservatively includes both branches for other calls. These
+checks concern the supported specification shapes and do not prove
+that the executable service terminates.
+
+[The entry proof](HostTypedEntryEquivalence.lean) reads requirements
+from left to right before starting the function. For an admissible
+input within the declared slice bounds it either finds every clause
+true or produces [one first failing position and value](HostTypedEntryDecision.lean).
+No prior precondition proof, receipt or returning run is needed
+for this decision. In [Pair](HostTypedEntryPair.lean), a mismatch
+with the required lengths of four and three fails at the first clause. Only when
+both lengths match does the second clause compare the first bytes.
+[The contract](HostTypedEntrySource.lean) now uses the same evaluation
+relation at both ends of a successful call.
+
+[The exit proof](HostTypedExitWindows.lean) follows Echo after a
+zero exit is enabled. Every further running prefix retains the
+parent and accounts for both drops against the current worker
+values. [Reclamation](HostTypedExitCriterion.lean) requires no live
+worker and no other listener alias. Both checked shutdown frames
+satisfy the alias condition, including the empty record in slot 38.
+This does not require the scheduler to run every worker to completion.
+
+[General lexicographic recursion](HostTypedLexSource.lean) accepts
+a finite list of local integer or sequence length measures.
+A recursive edge decreases a selected component and preserves
+earlier ones. Later arguments can reset without a global bound.
+Calls to an earlier declaration also remain possible inside arguments.
+[The interpretation proof](HostTypedLexMeaning.lean) constructs a model
+of the equations and proves uniqueness. The checker retains the original
+generated goals and any outstanding driver obligations.
+
+[The example](HostTypedLexCases.lean) decodes a 3,000-byte program.
+Its postcondition depends on a nested call that resets the second
+argument. Three decrease claims and the postcondition hold. Changing
+the expected answer preserves decoding and generation but falsifies
+the goals. [The inconsistent example](HostTypedLexEmpty.lean) has no
+model. Quantifying only over models would then make every packet
+valid. The explicit interpretation check refuses it at any depth.
+
+[After the final worker](HostTypedExitLast.lean), an enabled exit
+of the listener is the only remaining step in the reference model.
+The proof permits completed tasks to remain in the table. It does
+not assume eventual worker retirement or prove physical reclamation.
+
+[Mutual recursion](HostTypedGroupSource.lean) permits a call to
+another declaration in the same group. The measures may occupy
+different argument positions. Within one group a call must decrease
+the tuple, or preserve it and decrease a finite phase. Calls outside
+the group lower the group level. The equation solution is independent
+of the accepted hints. [The stronger check](HostTypedGroupAudit.lean)
+requires a witness for each binder list and confines references to
+declared slots. Here a proof in the constructed model suffices for
+all solutions. A witness for a binder list does not make every
+branch premise satisfiable.
+
+[The two-function example](HostTypedGroupCases.lean) uses different
+arities and reordered arguments. A change in the postcondition
+leaves a model and changes the verdict. No single coordinate with
+a phase proves this example. [A different cycle](HostTypedGroupCycle.lean)
+has no model and is rejected.
+
+[After an enabled return](HostTypedExitSchedule.lean) on the Windows
+reference machine, the only way to exceed a proposed step bound is
+to take that many worker steps without ending the run. A decreasing
+allowance on reachable worker actions suffices for a finite bound.
+[When all live frames are returning](HostTypedExitDrivers.lean),
+the exact worst case is one step per live frame. Some schedules retire
+all workers before the listener exits. Other schedules may exit earlier.
+This is a bound on that suffix, with no fairness premise.
+
+[Deadlines](HostTypedDurationSource.lean) now start at the original
+task handoff. The scheduler has a finite list of observable
+successors. [The answer table](HostTypedDurationReplies.lean) includes
+both wake and cancellation, as well as checked lock replies. Local
+choice transports across observations and allocation offsets, even
+when a renaming identifies states. At every reached state either
+a single infinite execution exists or an actual path to a legal
+exit attains the least uniform bound. The entry proof establishes
+progress and return contracts in every model of the equations.
+No fairness assumption or worker allowance is needed. This result
+allows infinite runs. It does not put a finite bound on arbitrary
+listener requests.
+
+[Projected reservations](HostProjectedAll.lean) extend the host
+interpreter at direct mutable places. A checked straight-line body
+can read dynamic subscripts, build structural values and invoke
+vector reservation through an array or vector projection.
+[Existing successes](HostProjectedDrive.lean) carry over. For
+a named input the static check excludes invalid operations.
+A rejected bound identifies the actual subscript at a reached
+check. The stronger entry check follows both allocation choices
+up to the last subscript check. With sufficient resources it
+proves a typed return, exact ticks, distinct ownership and grant
+accounting for every allocation oracle. It does not check
+arbitrary control flow or borrowed dynamic projections.
+
+[Payload accounting](HostPayloadTrace.lean) sums handles on
+stacks, in completed tasks and inside published cells. The local
+balance premise counts only the participants in a transition.
+[The last drop](HostPayloadRelease.lean) cannot retire an allocation
+while a task and a cell both own it. In [the exchange](HostPayloadCost.lean),
+a failed launch makes the parent perform the swap. Either way it
+gets both lists in order. Seven transitions suffice and there is
+a path of length seven. This example supplies its own machine and
+lock relation. Other programs still need local balance proofs.
+
+[Affine summaries](HostTypedSymbolicSource.lean) cover groups of
+mutually recursive integer functions with a nonnegative leading
+argument, arbitrary signed remaining arguments and no declared
+preconditions. Induction uses the checked rank. Review depth
+bounds the syntax. [The addition example](HostTypedSymbolicExecution.lean)
+covers every pair of unsigned 64-bit inputs whose sum fits and
+includes a call at the upper boundary. A changed return cannot
+pass with any hints under the checked interpretation.
+
+[Direct projected calls](HostProjectedCallsEntry.lean) carry the
+borrowed path into the callee and restore the caller on return.
+[The ownership proof](HostProjectedCallsInventory.lean) covers
+every reached prefix even when recursion continues forever.
+[The return guarantee](HostProjectedCallsAll.lean) requires
+a checked call table and coverage over allocation responses.
+
+[Recursive preconditions](HostTypedGuardedSource.lean) now come
+from the original declarations. For each function the checker
+requires a concrete argument list satisfying those clauses. It
+then proves domain preservation for every admitted call. The
+[changed recursive edge](HostTypedGuardedNegative.lean) decreases
+the rank but violates a callee precondition at inputs (1, 1).
+The check handles affine comparisons with a nonnegative first
+argument. Each arithmetic implication uses up to two premise
+rows and a nonnegative constant.
+
+[A control bound](HostProjectedRankBytes.lean) uses the decoded
+program to track one false flag and follow the possible branches.
+A bound r suffices for the fuel and step limits at any depth
+strictly above r. With proved literal indices in fixed-size rows,
+[the stronger check](HostProjectedRankAll.lean) establishes return,
+ownership and correctness for every allocation policy without
+enumerating its outcomes. Other indices may still go out of bounds.
+
+[Slot accounting](HostPayloadCorrect.lean) checks the initial heap,
+the references in each reachable pool and the references in its
+result. A result check alone can miss [an abandoned worker or
+published cell](HostPayloadAbandoned.lean) even when that slot
+holds no references. The new rule requires both to be gone at
+return. The supplied handle interpretation, initial heap and
+response coverage are still premises. The Echo constructor
+retains cells on denial. A [separate drop proof](HostPayloadRetire.lean)
+shows that cleanup clears them while preserving the cell counter.
+
+[Weighted certificates](HostTypedWeightedSource.lean) allow linear
+combinations of premise rows and integer cuts when the divisor
+divides every variable coefficient. Replay checks the order of
+claims and branches. The [comparison](HostTypedWeightedGains.lean)
+keeps every success of the guarded checker at the same budget and
+checks two more claims in a mutual definition. Increasing the
+joint bound preserves descent but makes claim 4
+[false](HostTypedWeightedNegative.lean).
+
+[Checked indices](HostProjectedRangeAll.lean) can come from strict
+upper bounds on `usize` inputs in the decoded contract. The proof
+tracks copies, tickets and direct calls for fixed-length rows.
+[The entry check](HostProjectedRangeAdmit.lean) tests the supplied
+values and resource limits. The universal result ranges over
+allocation choices and all named inputs that meet the preconditions.
+The checker forgets bounds at returns.
+
+[The ownership rule](HostPayloadSettled.lean) starts at the task
+pool reached by the decoded entry. Each edge can now request a
+sequence of allocations, binds, clones, moves and drops. The
+checker executes those requests with the original allocation
+oracle and compares the new reference counts with the next pool.
+[Every path](HostPayloadHistory.lean) has a corresponding heap
+history. At return the rule requires a single remaining task,
+a handle-free result and permission to release each occupied
+cell. [Any order](HostPayloadSwept.lean) containing each root once
+retires the same owners. This is a projection at return. The
+policy relating scheduler steps to heap operations and the initial
+heap are inputs to the proof.
+
+[Bounded search](HostTypedSearchSource.lean) proposes recursive
+equations using the origin and unit vectors. A shared first
+coordinate supplies the decreasing rank. The proof checker
+[reads the proposal](HostTypedSearchTransport.lean) independently,
+reconstructs the claims and checks every cut. Matching the samples
+is insufficient. A nonlinear edit multiplies two inputs and
+changes the result at (1, 1, 0) while agreeing on all samples.
+
+[Dynamic lengths](HostProjectedLengthAll.lean) extend the index
+check to strict comparisons against the length of a whole array,
+vector or slice. Moves and loans carry those facts along with
+the owner. A [general transfer rule](HostProjectedLengthTracker.lean)
+separates progress of the projected machine from the particular
+bound analysis. Facts about subranges and nested dynamic rows
+still require separate proofs.
+
+[Scheduler handoff](HostSettlementContinue.lean) puts the projected
+heap check at the reached Core control point. A bounded task
+proof supplies the dispatch deadline from the actual prelude and
+the remaining ticks. [Package replay](HostSettlementRows.lean)
+can use this rule for any residual body. It retains the safety
+checks at small budgets and the common depth and step thresholds
+for total functions.
+
+[Echo replay](HostSettlementReleased.lean) checks the original
+packet and all bodies other than entry 10. For that entry it
+proves the submitted request and, separately, the original setup
+request for every allocation oracle denying either wrapper. The
+[forced path](HostSettlementForced.lean) ends with status 2 after
+exactly three scheduler steps on the first denial or six on the
+second. When both wrappers succeed the continuation depends on
+the driver. [The renewable reference service](HostMixedShutdownWorkerReady.lean)
+has a separate proof. The per-request result alone cannot supply
+the required quantifiers over all environments.
+
+[Multiple helper calls](HostTypedBridgeSource.lean) can use
+different argument counts, contracts and branch lengths. For
+each covered call the proof recovers the original body and the
+callee from ordered declarations. The [five-claim example](HostTypedBridgeReplay.lean)
+uses the Files clock declaration. Omitting either helper leaves
+the caller pending. The [false return](HostTypedBridgeFalse.lean)
+disagrees with the computed value by one. The new rule covers
+by-value calls in finite branching code.
+
+[Projected execution](HostProjectedClockPackage.lean) preserves
+the two scheduler cursors and owner inventory for certified total
+entries. [The Windows rule](HostProjectedClockWindows.lean)
+uses a separate check that the original program has no projected
+reservation intrinsic. It preserves ordinary returns, exact
+resource refusals and the original service obligations on handoff.
+All fifteen Windows inputs satisfy the absence check. A wrapper
+around Files exercises an actual reservation separately.
+
+[The parent inventory](HostParentTransfer.lean) counts live and
+retired ordinary owners in the active frame and every suspended
+caller. With empty arguments this count is exactly the number of
+allocation grants since entry. A refusal advances the draw cursor
+without creating a name. [The paired rule](HostParentRelease.lean)
+applies at every ordinary prefix reaching handoff and retains the
+worker theorem for subsequent schedules.
+
+For a reached shutdown poll, [the continuation proof](HostParentReached.lean)
+recovers worker credits from the replay. Every successful continuation
+has a bounded number of turns and preserves the listener descriptor,
+capacity and accepted count. [The executable check](HostParentCheck.lean)
+is equivalent to the full account, including the two handles in the
+auxiliary frame and the corresponding empty ordinary slots. This
+permits retired identities, while the live ordinary owner list and
+loan list must be empty. A shutdown poll with its layout, counter and
+budget premises is required. This leaves the earlier listener loop
+between handoff and shutdown to be connected.
+
+[Grant accounting](HostGrantedRelease.lean) checks the two successful
+setup draws for the original Echo request. The reference service
+retains its existing correctness result. Separately, the shared heap
+projection opens two wrappers, clones their references for each worker
+and retires the worker references. [Transport](HostGrantedReach.lean)
+allows every allocation oracle that grants both setup draws. The
+ownership check covers every permitted selection through the specified
+depth. It tracks identities and reference counts, leaving payload
+values to the source semantics. The concrete check uses twelve
+dispatches and space for two workers.
+
+[Projected return obligations](HostProjectedGoalQuestions.lean)
+pair every symbolic return route with every original postcondition.
+A route names the parameter whose logical image is returned. Moves
+can change its slot. Reserving space at a projected address preserves
+that image even when the physical vector and retired names change.
+[The source implication](HostProjectedGoalCorrect.lean) applies the
+corresponding claim to the reached return under the given input
+conditions and budgets. The [table check](HostProjectedGoalTable.lean)
+does this for every executable declaration. The checker can compare
+fields, lengths and typed sequence reads under conjunction and
+universal quantification. It forgets an origin if the operation has
+no transfer rule. It assumes the modeled term interpretation and
+does not check general clause formation or production agreement.
+
+[The nested length check](HostProjectedRowsChain.lean) reads a strict
+upper bound on an index from the length of a selected sequence.
+It follows arbitrarily many index projections, matching the copied
+indices and the moved container to their original parameters.
+[The path theorem](HostProjectedRowsResolve.lean) follows the real
+tickets at the resolved offsets and proves that each logical read
+selects that same child. [Input admission](HostProjectedRowsInput.lean)
+rejects a missing element even if the logical default would make
+the final comparison true. [The execution rule](HostProjectedRowsAdmission.lean)
+retains the earlier literal and whole-row checks, the control price
+and exact allocation accounting. The extra rule concerns copied
+subscripts on index paths. Slices with computed endpoints and other
+projections still need their own bounds.
+
+[Worker lifetimes](HostGrantedFamilySource.lean) also admit a
+path proof without a fixed schedule depth. After the six setup
+dispatches, the frame condition requires a live listener, the issued
+worker roster, two references per live frame, cursor two and no
+pending atomic option. [The lift](HostGrantedFamilyLift.lean)
+accounts for each new worker and retirement in the actual task table.
+The required workspace depends on the number of issued workers,
+including retired workers. It is independent of the number of turns.
+
+For a checked trajectory the scanner supplies the frame condition at
+each step. For all finite schedules the theorem assumes the condition
+at every reachable running state after setup. At each such endpoint,
+[the account](HostGrantedFamilyTrail.lean) records both setup draws,
+the live reference counts and the balance after releasing all roots
+in any order. This last operation is a projected cleanup. The rule
+does not prove that arbitrary service inputs reach cleanup or that
+the native runtime performs that operation.
+
+[The issued worker proof](HostIssuedPairSource.lean) checks both shared
+wrappers across all 48 auxiliary slots at birth and follows the
+worker through suspension and retirement. It supplies the worker
+premise of [the frame argument](HostGrantedPreserveTransport.lean)
+for a paired release. [The setup rule](HostGrantedSeedRelease.lean)
+forces the six pre-fork turns for every oracle granting the first
+two allocations. Together these proofs cover the running prefixes
+from handoff, including the interval between publications, if subsequent listener
+actions preserve the frame at task 1. This last condition is separate
+from worker preservation.
+
+[The direct call rule](HostProjectedCalleeCorrect.lean) tracks the
+origin of a reserved length across a move, a shared loan and whole
+exclusive writeback. It forgets the affected root on interior
+writeback. [The package theorem](HostProjectedCalleeTable.lean)
+checks every executable body in the decoded table. For an
+[admitted input](HostProjectedCalleeAdmission.lean), the row
+conditions and resource checks yield a scheduled return satisfying
+the postcondition for every oracle and interpretation. This covers
+the supported projections and calls. A general derivation of each
+callee precondition and agreement with the released Ukehi goals
+remain open.
+
+[The uncapped listener](HostGrantedBirthListener.lean) discharges
+the slot-one condition above. Its proof reads the limit from the
+decoded handoff and tracks the two live shared wrappers through the
+accept loop, successful forks and charged refusals. It aligns the
+scheduler's six forced steps with the source publication chain.
+[The resulting theorem](HostGrantedBirthRelease.lean) combines a
+paired Windows release and a successful uncapped setup check. For the
+original Echo request and every oracle that grants both allocations,
+it covers every finite running prefix from handoff, with workspace
+chosen by the issued worker count at that cut. It imposes no bound on
+scheduler depth.
+
+[No exit is reachable](HostGrantedBirthEnd.lean) from this specific
+handoff on two grants. In particular there is no finite termination
+bound. The absence of an exit alone cannot rule out blocking or
+establish fairness.
+
+[All four answer pairs](HostGrantedRefusalComplete.lean) now use
+the same heap policy on the original uncapped Echo input. The
+[combined reader](HostGrantedRefusalTimeBound.lean) consumes both
+Windows archives, the shared Core and the checked prelude. Every
+running cut balances for every allocation oracle. A task exit is
+reachable exactly when either allocation fails. On the first refusal
+every schedule returns byte 2 in three steps. On the second it takes
+six. All cleanup orders release every wrapper. Neither path issues a
+worker. These deadlines refer to scheduler steps from handoff.
+
+[Call-site preconditions](HostProjectedEdgeTable.lean) are generated
+at each covered direct call in the projected fragment. The checker
+constructs typed binders and closed precondition obligations, using
+slice carriers for vector arguments. [The execution proof](HostProjectedEdgeCorrect.lean)
+recovers the arguments actually lent at a reached call and establishes
+the callee requirements from validity of the generated obligations.
+This covers the tracked argument origins and supported control paths.
+The complete Ukehi transcript and general contract definedness still
+need independent proofs.
+
+[Metered handoffs](HostGrantedGeneralRelease.lean) can start with
+a nonzero allocation cursor, a different observation and a separate
+caller budget. The six checked publication steps establish the
+starting account. The projection rebases the allocation tape and
+records the two granted allocations at their original offsets.
+[Progress](HostGrantedStreamHandoff.lean) for decoded Echo handoffs
+with no arguments and positive starting depth does not require grants.
+
+[The scheduler construction](TaskFairSchedule.lean) starts at any
+reachable running cut of a machine that can always step and cannot
+terminate or fault. It requests every task ID arbitrarily late.
+Every continuously enabled task therefore runs again. A
+[counterexample](TaskFairStarvation.lean) shows why this is an existence
+result. Always selecting the first of two runnable tasks is legal.
+[The application to Echo](HostGrantedStreamAll.lean) supplies such a
+continuation in the original semantics for every accepted uncapped
+handoff with both grants. Every projected cut on that same schedule
+balances. This establishes neither a response deadline nor fairness of
+the Windows runtime.
+
+[The concrete account](HostGrantedTrackRelease.lean) follows the
+original Echo driver from the checked handoff. It reads all 48 owner
+slots, charges on the relative cursor and uses the number of issued
+worker IDs as the workspace allowance. It covers every reachable
+running table even after workers retire out of order.
+
+[The precondition checker](HostProjectedDutyLive.lean) also establishes
+definedness on the actual argument lists of reached direct callees.
+For the admitted syntax, [the generator](HostProjectedDutySame.lean)
+agrees with the ordinary premise and demand rules when both succeed.
+[The observer](HostProjectedDutyPair.lean) matches the ordered rows
+against Core and Ukehi bytes. Selected reads must be safe under the
+preceding facts for any typed, length-admissible arguments. This does
+not assume the truth of the preconditions, nor does the comparison
+authenticate the observer digests.
+
+[The compound checker](DataCompoundSemantics.lean) now admits
+quantified ghost branches, checked lemma substitutions and recursive
+specification equations in one program. It infers phases for supplied
+levels, measured arguments and scan depth. Every accepted interpretation
+agrees on the values and truth of the declared specifications. The
+regenerated goals do not depend on which successful plan was chosen.
+Under those goals, the original decoded package meets the ordinary
+call theorem at every entry.
+
+[Closed predicates](DataCompoundClosed.lean) can be computed in either
+polarity from literal integer and Boolean arguments. The computation
+follows the selected conditional branch and rebinds every argument on
+each call. [The proof](DataCompoundEquation.lean) is relative to the
+original defining equations. It leaves unsupported forms and exhausted
+bounds open. The [ordered file route](DataCompoundFiles.lean) replays
+the existing arithmetic evidence on identical rows when both routes
+succeed. Its goal and base digests are inputs. The test files do not
+establish the identities of a release.
+
+[Automatic publication](HostGrantedPublishRelease.lean) derives the
+six startup observations from an accepted Echo handoff. Entry shape,
+depth, frame types, the two grant answers and the cap field suffice.
+[The scheduler result](HostGrantedPublishFair.lean) carries the direct
+account on the same original tables as the fair continuation, without
+a supplied startup trace.
+
+[Postcondition reads](HostProjectedEnsurePackage.lean) now use the
+entry arguments, the result and the returned versions of exclusive
+arguments. The ordinary checker connects the generated declaration
+rows to reached returns and resource limits. For the admitted
+clause grammar and nonslice results a successful call satisfies the
+postconditions, with sufficient budget thresholds for total bodies.
+For Echo's parent the [observer result](HostProjectedEnsureObserver.lean)
+establishes declaration correspondence separately.
+
+[Symbolic specification calls](DataEquationApply.lean) expand using
+the original parameter slots and actual arguments. Agreements between
+values and between predicates use separate renderings. The
+[checker](DataEquationPackage.lean) accepts a common expansion on
+either side of an equation, or a hypothesis yielding the same formula.
+[The host generator](DataEquationGenerated.lean) proves that the
+remaining positions suffice exactly for all its public claims. It
+retains every scheduler duty. [Receipt replay](DataEquationEvidence.lean)
+still binds the original bytes and statement at each position, also
+when the source check succeeds independently.
+
+[The Windows checker](DataCarrierWindows.lean) takes just the original
+Core bytes. It decodes the program, reconstructs its entry, regenerates
+the packet and checks its definitions, frames, and call domains.
+[A route hint](DataCarrierRoutes.lean) can only suggest a library
+proof to rerun on the same bytes. If it fails or there is no hint, the
+checker must prove every row directly. It needs no Ukehi output, Ofuda,
+receipt file, or supplied digest. The array rules include the checked
+recipes, and the octet rule compares the input to its proved instance.
+The result does not authenticate a binary or a release.
+
+[The arithmetic method](DataArithmeticMethod.lean) preserves the 79
+equation proofs and closes 592 of 847 public positions on its own,
+including all 28 transfer positions. The other 255 are open to this
+method. With the library proofs the [entry theorem](DataCarrierDecision.lean)
+applies to all fifteen inputs, including the 233 public Echo claims
+and the separate service entry at slot 10. The supported Echo drivers
+still require a slice of at least 19 and the modeled worker budget.
+
+[The typed interpretation](DataCarrierModels.lean) covers all 852 rows,
+including the five internal obligations. Every context has a valuation.
+The 13 contexts containing sequences allow arbitrary simultaneous lists
+of typed elements while retaining other variable bindings. A method
+may [weaken the solver context](DataCarrierRelax.lean) by discarding a
+sequence typing premise. The actual claim and its hypotheses must
+still hold at every original typed valuation. These checks concern the
+accepted program class. The rules for arbitrary v2 Core remain open.
+
+[Echo on the source bytes](HostGrantedCoreAll.lean) now obtains
+positive depth from the actual handoff. At every reachable running
+pool the checked service has a next step. An exit is reachable or
+there is a weakly fair continuation. This includes refusal and does
+not require a funding assumption. With both grants, sufficient depth
+and no cap, [the stronger result](HostGrantedCoreFair.lean) excludes
+exit and supplies such a continuation with both heap accounts at every
+cut. The proofs quantify over supported slices from 19 upwards, the
+renewal minimum, policy and input tape.
+
+[Postcondition calls](HostProjectedAppliedPackage.lean) use the
+arguments and returned store. Generated duties supply the guards.
+The interpreted definition must have a defined body and the call must
+respect the recursive domain and rank. Six further ordinary functions
+qualify. The remaining three use Option matches in Divrem and Search.
+
+[Guarded arithmetic](DataArithmeticGuarded.lean) proves the remaining
+ten direct positions in Files, Crypto, Pair and Octet, including reads
+outside updated regions. The four checks use the regenerated packet
+and compare the previous open positions before solving them.
+
+[The cooperative result proof](HostScheduleResultWindows.lean)
+strengthens the two-decision replay of each live prefix. Every slot
+still in the concrete pool has the same live continuation or returned
+payload in the replay table. An immediate join delivers that payload.
+Detach discards it. Both remove the concrete slot. The table can keep
+a completed entry after its concrete slot disappears. Neither the
+cell store nor the runtime scheduler is identified by this proof.
+
+[Option matches](HostProjectedOptionPackage.lean) cover both Divrem
+bodies and binary search. The postcondition checks for ordinary
+packages now reach all 23 bodies with nonempty postconditions and
+all 52 clauses. The parent route checks the matching branches in
+Echo's port parser. [The field rules](HostProjectedFieldsPackage.lean)
+also use the actual projections in the sender, callback, constructor
+and recorder. Each comparison still checks the observed rows.
+
+[Arithmetic branch selection](DataArithmeticBranching.lean) extends
+the direct method. Guarded substitution and reads brought its total to
+604 public positions, and branch reasoning added 38. The remaining
+205 refer to this general method alone. The combined Windows checker
+continues to use the separate library proofs.
+
+[The general scheduler rule](HostTypedQuotaTable.lean) retains
+the original quantifiers for every function in the checked table.
+At a handoff, a bound on the complete Core path bounds the tasks
+after that handoff. With [renewable segments](HostTypedQuotaBound.lean),
+each reached cut starts another nonempty segment. Its next-step
+answers are finite, so the same deadline criterion holds even
+without a bound. The caller still needs all generated claims and
+any [remaining task rows](HostTypedQuotaSource.lean).
+[The negative control](HostTypedQuotaCounter.lean) allows a host
+to choose any natural number and then counts down. Every execution
+returns zero, but no finite deadline works for all responses.
+
+[Recursive expression replay](HostTypedDriverSource.lean) checks
+the original bytes and regenerated claims with an explicit bound
+on evaluating integer calls. It handles selected branches, equalities
+from the premises, arithmetic and checked decreases. A
+[decoded example](HostTypedDriverExecution.lean) returns the
+specified byte for each Boolean input and each read stream given
+sufficient resources. Changing the true return preserves the
+termination measure and the interpretation, but falsifies an
+obligation. [The task-aware reader](HostTypedQuotaAudit.lean)
+retains any required scheduler rows even when every expression
+check passes. Empty residuals suffice for all drivers.
+
+[Projected control flow](HostProjectedFlowEntry.lean) checks
+both arms and loop back-edges using an inferred static invariant.
+Arms and loop bodies complete normally, with a return at the
+root. [The stronger input check](HostProjectedFlowAll.lean) follows
+both allocation outcomes within the supplied fuel. An infinite
+loop may pass the safety scan, but cannot pass this check. Success
+establishes the typed return and exact ownership across allocation
+oracles. General calls, early jumps and source-level loop contracts
+are outside this result.
 
 [The shared worker](HostWorkerSharedProgram.lean) uses the checked
 closure and shared arguments at slots 14 and 7. With a positive I64

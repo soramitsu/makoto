@@ -22,11 +22,20 @@ The source controls here use Core fragments with locations and types elided.
 The three files in fixtures/ are pre-rendered signed clauses after those
 edits. The archive check below uses full Core and regenerates those clauses.
 
+The fixture also packs the words into an image with explicit byte ranges,
+then checks the same Lean and mutation output through `linked-spans` and
+`linked-lengths`. Both commands recover the target and instruction words
+from the linked ranges and hash each retained body for the receipt.
+`change-spans`, `change-length` and `change-count` verify the selected
+Core names before changing their clauses. The `prefix` command requires
+the same image digest and checks that the number of reached and excluded
+words agrees with the imported prefix receipt.
+
 For the complete proof use the verified UTF-8 and span-writer receipts
 from [the release instructions](../../README.md).
 
-    python3 -B formal/native/release/string_results.py --readers "$validator" "$span" "$out"
-    python3 -B formal/native/release/string_results.py --lengths "$validator" "$span" "$out"
+    bash formal/native/release/string_results.sh --readers "$validator" "$span" "$out"
+    bash formal/native/release/string_results.sh --lengths "$validator" "$span" "$out"
 
 Both commands replay the prefix dependency, bind to the archived image,
 use the signed clause renderer, and compile the dependent Lean modules.

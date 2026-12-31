@@ -1,0 +1,449 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_object::checked;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::sha256::hex;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn named(reason: &[u8], key: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&reason);
+    fail(&key)
+}
+
+fn yes() -> Option<Vec<u8>> uses alloc {
+    copy(b"ok")
+}
+
+fn source_hash() -> Option<Vec<u8>> uses alloc {
+    copy(b"440b20f390b2361430108fbf4fee2e49cbf466a568364633a7dc2c4eeb2c3dd0")
+}
+
+fn report_hash() -> Option<Vec<u8>> uses alloc {
+    copy(b"ef952a27a2dfd14b3c09f354a7df732fffc07e90be96fe6001d8bbeea85c4611")
+}
+
+fn parent_hash() -> Option<Vec<u8>> uses alloc {
+    copy(b"036f49aa0b9d49d53930406a70b496b978c84c6548786d63b75fa657354be253")
+}
+
+fn observation_hash() -> Option<Vec<u8>> uses alloc {
+    copy(b"e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de")
+}
+
+fn name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"BranchOperands"); }
+    if i == 1 { return copy(b"BranchOperandsObserved"); }
+    if i == 2 { return copy(b"BranchOperandsBound"); }
+    if i == 3 { return copy(b"BranchOperandsRun"); }
+    if i == 4 { return copy(b"BranchOperandsControls"); }
+    if i == 5 { return copy(b"BranchHalt"); }
+    if i == 6 { return copy(b"BranchPrefixes"); }
+    if i == 7 { return copy(b"BranchArbitrary"); }
+    if i == 8 { return copy(b"BranchTransfer"); }
+    None
+}
+
+fn has(data: &[u8], key: &[u8]) -> bool {
+    field(&data,0,&key) < data.len()
+}
+
+fn line(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    concat(&data,b"\n")
+}
+
+fn no_closure() -> Option<Vec<u8>> uses io {
+    fail(b"wrong operand closure")
+}
+
+fn options() -> Option<Vec<u8>> uses alloc,env,io {
+    let parsed = std::command_options::read(2,64,
+        b"bundle out lean-bin extension sail snapshot trusted-objects memory-objects branch-objects jobs",
+        b"halt prefixes arbitrary controls")?;
+    if has(&parsed,b"controls") {
+        if std::json::count(&parsed,0)? != 1 { return None; }
+        return Some(parsed);
+    }
+    if !has(&parsed,b"bundle") || !has(&parsed,b"out") || !has(&parsed,b"lean-bin") { return None; }
+    if has(&parsed,b"sail") == has(&parsed,b"extension") || has(&parsed,b"sail") != has(&parsed,b"snapshot") {
+        return fail(b"use --extension or both --sail and --snapshot");
+    }
+    if !has(&parsed,b"trusted-objects") && (has(&parsed,b"memory-objects") || has(&parsed,b"branch-objects")) {
+        return fail(b"separate caches require --trusted-objects");
+    }
+    if has(&parsed,b"jobs") {
+        let text = string(&parsed,field(&parsed,0,b"jobs"))?;
+        let n = std::decimal::parse_u64(&text)?;
+        if n == 0 || n > 20 { return fail(b"expected --jobs in 1..20"); }
+    }
+    if has(&parsed,b"arbitrary") {
+        return std::json_members::overlay(&parsed,b"{\"prefixes\":true,\"halt\":true}");
+    }
+    if has(&parsed,b"prefixes") {
+        return std::json_members::overlay(&parsed,b"{\"halt\":true}");
+    }
+    Some(parsed)
+}
+
+fn size(options: &[u8]) -> usize
+    ensures 5 <= result && result <= 9
+{
+    if has(&options,b"arbitrary") { return 9; }
+    if has(&options,b"prefixes") { return 7; }
+    if has(&options,b"halt") { return 6; }
+    5
+}
+
+fn schedule(n: usize, extra: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if n > 9 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let key = name(i)?;
+        add(&mut fields,&key,b"null",false)?;
+    }
+    let keys = array_offsets(&extra,0)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&extra,keys[i])?;
+        add(&mut fields,&key,b"null",false)?;
+    }
+    ordered_object(&fields)
+}
+
+fn source(root: &[u8], generated: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let doc = checked(&generated)?;
+    if std::json::count(&doc,0)? != 2 || !has(&doc,b"BranchOperandsObserved") ||
+       !has(&doc,b"BranchOperandsControls") { return None; }
+    let plan = schedule(5,b"[]")?;
+    let joined = std::lean_project::collect(&root,&plan,&doc,1048576)?;
+    let sorted = sorted_ascii(&joined)?;
+    line(&sorted)
+}
+
+fn extension(root: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let digest = hex(&raw);
+    let pin = source_hash()?;
+    if !equal(&digest,&pin) { return fail(b"different operand extension"); }
+    let doc = checked(&raw)?;
+    if std::json::count(&doc,0)? != 5 { return fail(b"incomplete operand extension"); }
+    for i in 0usize..5 {
+        let key = name(i)?;
+        let pos = field(&doc,0,&key);
+        if pos >= doc.len() { return fail(b"incomplete operand extension"); }
+        let value = string(&doc,pos)?;
+        if i == 1 || i == 4 { continue; }
+        let file = concat(&key,b".lean")?;
+        let path = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+        let local = match std::file_snapshot::read(&path,1048576) {
+            Ok(v) => v, Err(_) => { return named(b"missing proof ",&key); },
+        };
+        if !equal(&value,&local) { return named(b"changed local proof ",&key); }
+    }
+    copy(&raw)
+}
+
+// The memory control module is a negative proof outside the operand DAG.
+// All other dependencies must be reached by BranchOperandsControls.
+fn closure(all: &[u8], reachable: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let files = std::json_array::sorted_strings(&all,0,true)?;
+    if std::json::count(&files,0)? != 832 { return no_closure(); }
+    let including_controls = std::json_array::concat(&reachable,b"[\"MemoryCallsControls\"]")?;
+    let total = match std::json_array::sorted_strings(&including_controls,0,true) {
+        Some(v) => v, None => { return no_closure(); },
+    };
+    if !equal(&total,&files) { return no_closure(); }
+    yes()
+}
+
+fn verify(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if std::json::count(&doc,0)? != 5 { return fail(b"missing operand reports"); }
+    for i in 0usize..5 {
+        let key = name(i)?;
+        if !has(&doc,&key) { return fail(b"missing operand reports"); }
+    }
+    let data = sorted_ascii(&doc)?;
+    let raw = line(&data)?;
+    let digest = hex(&raw);
+    let pin = report_hash()?;
+    if !equal(&digest,&pin) { return fail(b"changed operand replay"); }
+    Some(raw)
+}
+
+fn metadata(input: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = checked(&input)?;
+    let counts = field(&data,0,b"per_side");
+    if !is_value(&data,field(&data,counts,b"sites"),b"116") ||
+       !is_value(&data,field(&data,counts,b"requests"),b"111") ||
+       !is_value(&data,field(&data,counts,b"paths"),b"196") ||
+       !is_value(&data,field(&data,counts,b"gcs_queries"),b"20") ||
+       std::json::count(&data,field(&data,0,b"coordinated_edits"))? != 4 ||
+       std::json::count(&data,field(&data,0,b"projection_rejections"))? != 4 ||
+       std::json::count(&data,field(&data,0,b"execution"))? != 5 { return None; }
+    let branch = parent_hash()?;
+    let observations = observation_hash()?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"branches_sha256",&branch,true)?;
+    add(&mut fields,b"observations_sha256",&observations,true)?;
+    let pins = object(&fields)?;
+    let combined = std::json_edit::disjoint_union(&data,&pins)?;
+    let out = sorted_ascii(&combined)?;
+    line(&out)
+}
+
+// Exercise each member of the source and report pins independently.
+fn edited(table: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let value = string(&table,field(&table,0,&key))?;
+    let changed = concat(&value,b" ")?;
+    let encoded = encode(&changed)?;
+    let item = std::json_edit::set_member(&table,0,&key,&encoded)?;
+    let data = sorted_ascii(&item)?;
+    let raw = line(&data)?;
+    encode(&raw)
+}
+
+fn probes(sources: &[u8], reports: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let files = checked(&sources)?;
+    let logs = checked(&reports)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..5 {
+        if i != 0 { put(&mut out,b","); }
+        let key = name(i)?;
+        let left = edited(&files,&key)?;
+        let right = edited(&logs,&key)?;
+        put(&mut out,b"[");
+        put(&mut out,&left);
+        put(&mut out,b",");
+        put(&mut out,&right);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn stage(root: &[u8], sources: &[u8], extra: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let files = checked(&sources)?;
+    let extensions = std::json_text::compact(&extra)?;
+    let mut n = 5usize;
+    for i in 5usize..9 {
+        let key = name(i)?;
+        if has(&files,&key) {
+            if i != n { return fail(b"incorrect warm replay order"); }
+            n = i + 1;
+        }
+    }
+    let plan = schedule(n,&extensions)?;
+    let actual = std::json_members::sorted_keys(&files)?;
+    let required = std::json_members::sorted_keys(&plan)?;
+    if !equal(&actual,&required) { return fail(b"incorrect warm replay order"); }
+    let ordered = std::lean_project::collect(&root,&plan,&files,16777216)?;
+    std::lean_project::stage(&root,&ordered)
+}
+
+fn publish(root: &[u8], file: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn record(options: &[u8], files: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let source = source_hash()?;
+    let report = report_hash()?;
+    let parent = parent_hash()?;
+    add(&mut out,b"sources",&source,true)?;
+    add(&mut out,b"reports",&report,true)?;
+    add(&mut out,b"branches",&parent,true)?;
+    let warm = has(&options,b"trusted-objects");
+    add_unsigned(&mut out,b"prior",827)?;
+    add_unsigned(&mut out,b"trusted",if warm { 827 } else { 0 })?;
+    let n = size(&options);
+    if n < 5 || n > 9 { return None; }
+    add_unsigned(&mut out,b"replayed",if warm { n as u64 } else { 827 + n as u64 })?;
+    let conclusions = if n == 9 { 33u64 } else if n == 7 { 25u64 } else if n == 6 { 21u64 } else { 16u64 };
+    add_unsigned(&mut out,b"conclusions",conclusions)?;
+    if has(&options,b"sail") { add(&mut out,b"fresh",b"true",false)?; }
+    else { add(&mut out,b"fresh",b"false",false)?; }
+    add_unsigned(&mut out,b"steps",20069979)?;
+    add_unsigned(&mut out,b"sites",116)?;
+    add_unsigned(&mut out,b"requests",111)?;
+    add_unsigned(&mut out,b"paths_per_side",196)?;
+    let mut general: Vec<u8> = vec_new();
+    for i in 5usize..n {
+        let key = name(i)?;
+        let text = string(&files,field(&files,0,&key))?;
+        let digest = hex(&text);
+        if i == 5 { add(&mut out,b"halt_sha256",&digest,true)?; }
+        else if i == 6 { add(&mut out,b"prefixes_sha256",&digest,true)?; }
+        else { add(&mut general,&key,&digest,true)?; }
+    }
+    if n == 9 {
+        let proofs = object(&general)?;
+        add(&mut out,b"general",&proofs,false)?;
+    }
+    let data = object(&out)?;
+    line(&data)
+}
+
+// Only the five operand reports have the fixed digest. The extra proofs
+// have distinct theorem lists, checked by the existing operand reader
+// before the launcher copies anything from this private directory.
+fn split(root: &[u8], options: &[u8], sources: &[u8], reports: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let files = checked(&sources)?;
+    let logs = checked(&reports)?;
+    let n = size(&options);
+    let plan = schedule(n,b"[]")?;
+    let required = std::json_members::sorted_keys(&plan)?;
+    let inputs = std::json_members::sorted_keys(&files)?;
+    let observed = std::json_members::sorted_keys(&logs)?;
+    if !equal(&inputs,&required) || !equal(&observed,&required) { return fail(b"missing operand reports"); }
+    let five = schedule(5,b"[]")?;
+    let keys = std::json_members::sorted_keys(&five)?;
+    let subset = std::json_members::select_fields(&logs,0,&keys)?;
+    let raw = verify(&subset)?;
+    publish(&root,b"operand-reports.json",&raw)?;
+    let mut out = writer();
+    if n >= 6 {
+        let halt = string(&logs,field(&logs,0,b"BranchHalt"))?;
+        publish(&root,b"halt.log",&halt)?;
+        put(&mut out,b"Checked five terminal conclusions. The archived kind is DIRCALL and the newer kind is RET.\n");
+    }
+    if n >= 7 {
+        let prefixes = string(&logs,field(&logs,0,b"BranchPrefixes"))?;
+        publish(&root,b"prefixes.log",&prefixes)?;
+        put(&mut out,b"Both projected branch-helper pairs agree internally at all 20,069,980 cuts.\n");
+    }
+    if n == 9 {
+        let general = std::json_members::select_fields(&logs,0,b"[\"BranchArbitrary\",\"BranchTransfer\"]")?;
+        let doc = line(&general)?;
+        publish(&root,b"general.json",&doc)?;
+        put(&mut out,b"Checked arbitrary flat inputs through the supported prefix for matched helper models.\n");
+    }
+    let receipt = record(&options,&files)?;
+    publish(&root,b"summary.json",&receipt)?;
+    put(&mut out,b"Checked 16 conclusions, including the projected retail run and four paired edits.\n");
+    finish(out)
+}
+
+fn notice(options: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"Authenticated 827 prior modules and reports.\n");
+    if has(&options,b"sail") {
+        put(&mut out,b"Projected Sail and generated C at 116 sites, 111 requests and 196 paths per side.\n");
+        put(&mut out,b"Compared both inactive GCS profiles. Checked four reader rejections. ");
+        put(&mut out,b"Generated four paired challenges for Lean.\n");
+    }
+    if has(&options,b"trusted-objects") {
+        put(&mut out,b"Trusting the 827 cached objects. Rechecking the five operand modules.\n");
+        if has(&options,b"halt") { put(&mut out,b"Checking terminal branch state as well.\n"); }
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"notice") {
+        let raw = read_argument(2,1048576)?;
+        let args = checked(&raw)?;
+        return notice(&args);
+    }
+    if equal(&mode,b"version") {
+        let version = path_argument(2)?;
+        if !starts_with(&version,b"Lean (version 4.30.0,") { return fail(b"requires Lean 4.30.0"); }
+        return yes();
+    }
+    if equal(&mode,b"observations") {
+        let raw = read_argument(2,1048576)?;
+        let digest = hex(&raw);
+        let expected = observation_hash()?;
+        if !equal(&digest,&expected) { return fail(b"different instruction observations"); }
+        return Some(raw);
+    }
+    if equal(&mode,b"metadata") {
+        let observed = read_argument(2,1048576)?;
+        return metadata(&observed);
+    }
+    if equal(&mode,b"source") {
+        let root = path_argument(2)?;
+        let generated = read_argument(3,1048576)?;
+        return source(&root,&generated);
+    }
+    if equal(&mode,b"extension") {
+        let root = path_argument(2)?;
+        let raw = read_argument(3,1048576)?;
+        return extension(&root,&raw);
+    }
+    if equal(&mode,b"modules") {
+        let root = path_argument(2)?;
+        let raw = read_argument(3,1048576)?;
+        let args = checked(&raw)?;
+        let data = read_argument(4,1048576)?;
+        let files = extension(&root,&data)?;
+        let plan = schedule(size(&args),b"[]")?;
+        return std::lean_project::collect(&root,&plan,&files,1048576);
+    }
+    if equal(&mode,b"closure") {
+        let keys = read_argument(2,1048576)?;
+        let reached = read_argument(3,1048576)?;
+        let all = std::json_text::compact(&keys)?;
+        let reachable = std::json_text::compact(&reached)?;
+        return closure(&all,&reachable);
+    }
+    if equal(&mode,b"probes") {
+        let sources = read_argument(2,1048576)?;
+        let reports = read_argument(3,1048576)?;
+        return probes(&sources,&reports);
+    }
+    if equal(&mode,b"verify") {
+        let raw = read_argument(2,1048576)?;
+        let doc = checked(&raw)?;
+        return verify(&doc);
+    }
+    if equal(&mode,b"stage") {
+        let root = path_argument(2)?;
+        let files = read_argument(3,33554432)?;
+        let extra = read_argument(4,1048576)?;
+        return stage(&root,&files,&extra);
+    }
+    if equal(&mode,b"logs") {
+        let root = path_argument(2)?;
+        let files = read_argument(3,33554432)?;
+        let complete = read_argument(4,1048576)?;
+        return std::lean_sources::reports(&root,&files,&complete,1048576);
+    }
+    if equal(&mode,b"split") {
+        let root = path_argument(2)?;
+        let raw = read_argument(3,1048576)?;
+        let args = checked(&raw)?;
+        let files = read_argument(4,10485760)?;
+        let reports = read_argument(5,10485760)?;
+        return split(&root,&args,&files,&reports);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

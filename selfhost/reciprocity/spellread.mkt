@@ -1,0 +1,153 @@
+// Reflect the declaration spellings and the successful equality scan.
+// The two absolute cursors advance in lockstep, consuming the entire
+// slice on each side. This encodes the length test without subtraction.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::space;
+use prooflex::token;
+
+// Only unambiguous top-level functions in a lexically complete file.
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut found = 0usize;
+    let mut depth = 0usize;
+    while p.at < s.len() {
+        if depth == 0 && matches(&s,&mut p,&header) {
+            if found != 0 { return None; }
+            found = p.at;
+        }
+        let begin = p.at;
+        match token(&s,&mut p) {
+            Some(i) => {
+                if s[i] == 123 { depth += 1; }
+                if s[i] == 125 {
+                    if depth == 0 { return None; }
+                    depth -= 1;
+                }
+            },
+            None => {
+                for j in begin..s.len() { if !space(s[j]) { return None; } }
+            },
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+struct Literal { lo: usize, hi: usize }
+fn literal(s: &[u8], p: &mut Scan) -> Option<Literal> {
+    if !matches(&s,&mut p,b"same(&s[pos..p.cursor],b") { return None; }
+    let start = p.at;
+    let open = token(&s,&mut p)?;
+    if open != start || s[open] != 34 || p.at <= open+2 || p.at > open+14 { return None; }
+    let end = p.at-1;
+    for i in open+1..end {
+        if s[i] < 97 || s[i] > 122 { return None; }
+    }
+    if !matches(&s,&mut p,b")") { return None; }
+    Some(Literal { lo: open+1, hi: end })
+}
+fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"x[i]") { return Some(true); }
+    if matches(&s,&mut p,b"y[i]") { return Some(false); }
+    None
+}
+struct SpellCode { small: bool, x: bool, y: bool, thm: usize, check: usize, defn: usize }
+fn parse(s: &[u8]) -> Option<SpellCode> {
+    let comparison = locate(&s,b"fn same")?;
+    let mut p = Scan { at: comparison };
+    if !matches(&s,&mut p,b"(x:&[u8],y:&[u8])->bool{if x.len()!=y.len(){return false;}")
+        || !matches(&s,&mut p,b"for i in 0usize..x.len(){if") { return None; }
+    let x = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b"!=") { return None; }
+    let y = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return false;}}true}") { return None; }
+    let declaration = locate(&s,b"fn declaration")?;
+    p.at = declaration;
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,") { return None; }
+    let small = matches(&s,&mut p,b"a:&mut Arena)");
+    if !small && !matches(&s,&mut p,b"g:&mut Graph,checks:bool)") { return None; }
+    if !matches(&s,&mut p,b"->Option<()> uses alloc{if !accept(&s,&mut p,40){return None;}")
+        || !matches(&s,&mut p,b"let pos=word(&s,&mut p)?;let sealed=") { return None; }
+    let thm = literal(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let check=") { return None; }
+    let check = literal(&s,&mut p)?;
+    if !matches(&s,&mut p,b";if") { return None; }
+    if !small && !matches(&s,&mut p,b"check!=checks||(") { return None; }
+    if !matches(&s,&mut p,b"!check&&!sealed&&!") { return None; }
+    let defn = literal(&s,&mut p)?;
+    if !small && !matches(&s,&mut p,b")") { return None; }
+    if !matches(&s,&mut p,b"{return None;}let start=word(&s,&mut p)?;") { return None; }
+    Some(SpellCode { small: small, x: x, y: y, thm: thm.lo, check: check.lo, defn: defn.lo })
+}
+fn prefix(small: bool) uses io {
+    if small { print_str("BnSmall"); } else { print_str("BnJoint"); }
+}
+fn emit_name(s: &[u8], small: bool, start: usize, kind: usize) uses io {
+    let mut end = start;
+    while end < s.len() && s[end] != 34 { end += 1; }
+    print_str("(def "); prefix(small);
+    if kind == 0 { print_str("Thm"); }
+    else if kind == 1 { print_str("Check"); }
+    else { print_str("Def"); }
+    print_str(" (-> BiK MdName) (fn k BiK\n  ");
+    for i in start..end { print_str("(BiFork k BiStay "); }
+    print_str("(BiB BiZ)");
+    for i in start..end {
+        let c = s[i] as usize;
+        print_str("\n    (BiB ");
+        for j in 0usize..c/10 { print_str("("); prefix(small); print_str("Ten "); }
+        for j in 0usize..c%10 { print_str("(BiS "); }
+        print_str("BiZ");
+        for j in 0usize..(c/10+c%10) { print_str(")"); }
+        print_str("))");
+    }
+    print_str("))\n");
+}
+fn arg(first: bool) uses io {
+    if first { print_str("(x a)"); } else { print_str("(y b)"); }
+}
+fn emit(s: &[u8], c: &SpellCode) uses io {
+    print_str("(def "); prefix(c.small); print_str("Ten (-> BiI BiI) (fn i BiI ");
+    for j in 0usize..10 { print_str("(BiS "); }
+    print_str("i");
+    for j in 0usize..10 { print_str(")"); }
+    print_str("))\n");
+    emit_name(&s,c.small,c.thm,0);
+    emit_name(&s,c.small,c.check,1);
+    emit_name(&s,c.small,c.defn,2);
+    print_str("(def "); prefix(c.small);
+    print_str("Same (-> ByteStream BiI BiI ByteStream BiI BiI Prop)\n");
+    print_str("  (fn x ByteStream i BiI j BiI y ByteStream k BiI l BiI\n");
+    print_str("    (Pi R (-> BiI BiI Prop) (-> (R i k)\n      (Pi a BiI b BiI (-> (R a b) (BiEq ");
+    arg(c.x); print_str(" "); arg(c.y);
+    print_str(") (R (BiS a) (BiS b))))\n      (R j l)))))\n");
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(c) => { emit(&s,&c); 0 },
+    }
+}
+#[test]
+fn literal_scan() {
+    let mut p = Scan { at: 0 };
+    match literal(b"same(&s[pos..p.cursor],b\"foo\")",&mut p) {
+        Some(lit) => { assert lit.hi == lit.lo+3; },
+        None => { assert false; },
+    }
+    p.at = 0;
+    assert literal(b"same(&s[start..p.cursor],b\"foo\")",&mut p) == None;
+    p.at = 0;
+    assert literal(b"same(&s[pos..p.cursor],b\"f\\no\")",&mut p) == None;
+}

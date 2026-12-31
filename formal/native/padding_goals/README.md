@@ -5,7 +5,7 @@ on the executable path. Supply the linked image and its matching Core file.
 
 ```sh
 sh formal/native/padding_effects/check.sh --emit "$IMAGE" "$CORE"
-python3 -B formal/native/saniwa/verify.py --controls padding "$IMAGE" "$CORE" "$OUT"
+sh formal/native/saniwa/verify.sh --controls padding "$IMAGE" "$CORE" "$OUT"
 ```
 
 The [observation host](../padding_effects/check.sh) obtains the unique

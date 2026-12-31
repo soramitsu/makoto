@@ -1,0 +1,174 @@
+mod fields;
+mod dispatch;
+mod storage;
+mod guards;
+mod generated;
+mod inventory;
+mod controls;
+mod packets;
+mod indexing;
+mod shape;
+mod offsets;
+mod source;
+
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json::item;
+
+// Preserve the physical order from both readers. Lean compares these
+// two tables, so never take a C selector or operand from the Sail side.
+fn pair(key: &[u8], tables: &[u8], packet: &[u8], values: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = fields::size(&key)?;
+    let masks = array_offsets(&values,0)?;
+    let args = array_offsets(&packet,item(&packet,0,0))?;
+    let tests = array_offsets(&packet,item(&packet,0,1))?;
+    let source = std::json::field(&tables,item(&tables,0,0),&key);
+    let rows = array_offsets(&tables,source)?;
+    if args.len() != n || tests.len() != n || masks.len() != n || rows.len() != n { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&tables,source)?;
+    put(&mut out,b",[");
+    for i in 0usize..n {
+        if i >= masks.len() || i >= args.len() || i >= tests.len() { return None; }
+        let row = array_offsets(&packet,args[i])?;
+        let bits = array_offsets(&values,masks[i])?;
+        if row.len() != 2 || bits.len() != 2 ||
+           !std::json_value::same(&packet,row[0],item(&packet,tests[i],0)) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&packet,row[0])?;
+        put(&mut out,b",");
+        put_json(&mut out,&values,bits[0])?;
+        put(&mut out,b",");
+        put_json(&mut out,&values,bits[1])?;
+        put(&mut out,b",");
+        put_json(&mut out,&packet,row[1])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"groups") { return fields::groups(); }
+    if equal(&mode,b"source") {
+        let text = read_argument(2,3145728)?;
+        let masks = read_argument(3,1048576)?;
+        return source::tables(&text,&masks);
+    }
+    if equal(&mode,b"offset") {
+        let text = read_argument(2,1048576)?;
+        let code = read_argument(3,1048576)?;
+        let tag = std::decimal::argument(4,1036)?;
+        let current = std::decimal::argument(5,1)?;
+        offsets::check(&text,&code,tag,current == 1)?;
+        return std::bytes::copy(b"ok\n");
+    }
+    if equal(&mode,b"cases") {
+        let text = read_argument(2,16777216)?;
+        let group = path_argument(3)?;
+        let current = std::decimal::argument(4,1)?;
+        let flow = dispatch::cases(&text,&group,current == 1)?;
+        return std::decimal::digits(flow.rows.len() as u64);
+    }
+    if equal(&mode,b"guard") {
+        let text = read_argument(2,1048576)?;
+        let tag = std::decimal::argument(3,1036)?;
+        let successor = path_argument(4)?;
+        let decision = guards::read(&text,tag,&successor)?;
+        return std::bytes::copy(&decision.packet);
+    }
+    if equal(&mode,b"group") {
+        let text = read_argument(2,16777216)?;
+        let group = path_argument(3)?;
+        let tables = read_argument(4,1048576)?;
+        let current = std::decimal::argument(5,1)?;
+        return generated::group(&text,&group,&tables,current == 1);
+    }
+    if equal(&mode,b"select") {
+        let model = read_argument(2,536870912)?;
+        let text = read_argument(3,3145728)?;
+        let tables = read_argument(4,1048576)?;
+        let dest = path_argument(5)?;
+        let current = std::decimal::argument(6,1)?;
+        indexing::select(&model,&text,&tables,&dest,current == 1)?;
+        return std::bytes::copy(b"");
+    }
+    if equal(&mode,b"tests") {
+        let packet = read_argument(2,16777216)?;
+        return std::json_value::encoded(&packet,std::json::item(&packet,0,1));
+    }
+    if equal(&mode,b"pair") {
+        let key = path_argument(2)?;
+        let tables = read_argument(3,1048576)?;
+        let packet = read_argument(4,16777216)?;
+        let values = read_argument(5,1048576)?;
+        return pair(&key,&tables,&packet,&values);
+    }
+    if equal(&mode,b"inventory") {
+        let tables = read_argument(2,1048576)?;
+        let sites = read_argument(3,1048576)?;
+        return inventory::report(&tables,&sites);
+    }
+    if equal(&mode,b"exclusions") {
+        let tables = read_argument(2,1048576)?;
+        return inventory::controls(&tables);
+    }
+    if equal(&mode,b"context") {
+        let code = read_argument(2,16777216)?;
+        return controls::context(&code);
+    }
+    if equal(&mode,b"observe") {
+        let dir = path_argument(2)?;
+        let plan = read_argument(3,1048576)?;
+        return controls::observe(&dir,&plan);
+    }
+    if equal(&mode,b"slots") {
+        let current = std::decimal::argument(2,1)?;
+        let model = read_argument(3,536870912)?;
+        let tables = read_argument(4,1048576)?;
+        return storage::slots(&model,&tables,current == 1);
+    }
+    if equal(&mode,b"layout") {
+        let key = path_argument(2)?;
+        let current = std::decimal::argument(3,1)?;
+        let text = read_argument(4,16777216)?;
+        return packets::layout(&text,&key,current == 1);
+    }
+    if equal(&mode,b"projected") {
+        let dir = path_argument(2)?;
+        return packets::projected(&dir);
+    }
+    if equal(&mode,b"proof") || equal(&mode,b"inputs") {
+        let root = path_argument(2)?;
+        let dir = path_argument(3)?;
+        let sites = read_argument(4,1048576)?;
+        return packets::inputs(&root,&dir,&sites,equal(&mode,b"proof"));
+    }
+    if equal(&mode,b"decoder") || equal(&mode,b"base") {
+        let file = path_argument(2)?;
+        if equal(&mode,b"base") {
+            return std::file_snapshot::read_verified(&file,2097152,
+                b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7");
+        }
+        return std::file_snapshot::read_verified(&file,3145728,
+            b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8");
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Sail decoder arguments or control flow\n"); 1 },
+    }
+}

@@ -2,11 +2,21 @@
 
 Run `sh formal/native/reconciliation/sail_packets/test.sh` with a Kamotsu
 built from this checkout. The [packet reader](src/main.mkt) consumes
-little-endian words. The [host](../vector_continuous.py) supplies three
+little-endian words. The [host](../vector_segmented.py) in `--continuous` mode supplies three
 caller span descriptors and the lengths of eight columns. Both the
 command and the independently expected opening include a 97-word
 register bank. The reader supplies the stack and poisoned result.
-The host appends the same caller bytes and columns to both headers.
+The reader checks the supplied lengths and emits the shared body once.
+On replay it reads the bounded opening, control and offset files, hashes
+the actual request, and attaches the checked observations to 33 ordered
+segments. Only the boot request was sent. Each segment retains its
+response digest.
+
+The register summary hashes the exact support file. The reader binds
+its image and PC identities to the schedule before collecting seven Lean
+modules in [declaration order](continuous.json). The separate
+[register checker](../hidden_sources/README.md) authenticates the two
+generated modules.
 
 The offline replay checks the original fixture's 6,016 prefix bytes,
 the 20,069,980-sample profile, the specific error for each of 89 changed

@@ -1,5 +1,4 @@
-// Exercise the bounded caller against whole columns, count its allocations
-// and time it against the caller that materializes every column first.
+// Exercise the bounded caller against whole columns and time it against the caller that materializes every column first.
 use corpus::Columns;
 use corpus::Receipt;
 use corpus::Rng;
@@ -213,81 +212,6 @@ pub fn columns() uses alloc, io {
     retail(mix::ROWS, &mut rows);
     let want = corpus::prefix(&rows, mix::ROWS);
     assert corpus::same(&got, &want);
-}
-
-fn field(line: &[u8], at: &mut [usize; 1]) -> usize {
-    let mut n = 0usize;
-    let mut i = at[0];
-    let start = i;
-    while i < line.len() && line[i] >= 48 && line[i] <= 57 decreases line.len() - i {
-        assert n <= 1844674407370955160;
-        n = 10 * n + ((line[i] - 48) as usize);
-        i += 1;
-    }
-    assert i != start;
-    if i < line.len() {
-        assert line[i] == 32 || line[i] == 10;
-        i += 1;
-    }
-    at[0] = i;
-    n
-}
-
-// Each line gives a length, a width, the row to corrupt and the allocation
-// to refuse. Host counters see every request and release of the call.
-pub fn allocations(input: &[u8]) uses alloc, io {
-    let mut at = [0usize; 1];
-    while at[0] < input.len() decreases input.len() - at[0] {
-        let len = field(&input, &mut at);
-        let width = field(&input, &mut at);
-        let defect = field(&input, &mut at);
-        let refuse = field(&input, &mut at);
-        assert input[at[0] - 1] == 10;
-        let m = corpus::MAX64 as u128;
-        let mut t = Sums { maintenance: 1, scheduled: m, collected: 2 * m, waived: 3 * m, payments: 4,
-                           qualifying: 5 * m, fees: 6 * m };
-        let mut from = caller::source(caller::ALTERNATE, 1);
-        from.defect = defect;
-        let none = [corpus::payment(1, 1)];
-        native::watch(refuse as u64);
-        let got = caller::record(caller::KERNEL, &mut t, &mut from, &none, len, width);
-        let requests = native::unwatch();
-        let mut out = std::byte_writer::writer();
-        if got.reserved {
-            number(&mut out, got.accepted as u64);
-            put(&mut out, b" ");
-            number(&mut out, got.code as u64);
-        } else { put(&mut out, b"err err"); }
-        put(&mut out, b" ");
-        number(&mut out, from.reads as u64);
-        put(&mut out, b" ");
-        amounts(&mut out, &t);
-        put(&mut out, b" ");
-        number(&mut out, native::releases());
-        for i in 0u64..requests {
-            put(&mut out, b" ");
-            number(&mut out, native::request(i));
-        }
-        put(&mut out, b"\n");
-        let shown = mix::show(&mut out);
-        assert shown;
-    }
-}
-
-fn amounts(out: &mut Writer, t: &Sums) uses alloc {
-    number(&mut out, t.maintenance);
-    put(&mut out, b" ");
-    std::byte_writer::number128(&mut out, t.scheduled);
-    put(&mut out, b" ");
-    std::byte_writer::number128(&mut out, t.collected);
-    put(&mut out, b" ");
-    std::byte_writer::number128(&mut out, t.waived);
-    put(&mut out, b" ");
-    number(&mut out, t.payments);
-    put(&mut out, b" ");
-    std::byte_writer::number128(&mut out, t.qualifying);
-    put(&mut out, b" ");
-    std::byte_writer::number128(&mut out, t.fees);
 }
 
 // Nine payments in batches of four. The sixth is invalid. The four numbers

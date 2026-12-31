@@ -1,0 +1,118 @@
+// The catalog of exact upstream pins (libraries/sources.toml). Its other
+// tables describe patches that libraries/checkout.py applies to exports.
+// They are checked, so that a misspelled entry is refused, and not used.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use std::byte_index::compare;
+
+const SCHEMA: [u8; 146] = b"Catalog libraries:{Pin release?{Overlay services?{Overlay linked_services?{s\nPin url:s revision:s sha256:s\nOverlay patch:s patch_sha256:s sha256:s";
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let words = fill(&template,&a,&b,b"");
+    put(&mut problem,&words);
+}
+
+// A file name with letters, digits, hyphens and underscores before .patch.
+fn is_patch(name: &[u8]) -> bool {
+    if name.len() < 7 { return false; }
+    let stem = name.len()-6;
+    if compare(&name[stem..name.len()],b".patch") != 0 { return false; }
+    let mut i = 0usize;
+    while i < stem decreases stem-i {
+        let b = name[i];
+        if !cert_text::is_letter(b) && !cert_text::is_digit(b) && b != 45 && b != 95 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn is_pinned(d: &Doc, libraries: usize, table: &[u8], name: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if find(&d,libraries,&name) != NONE { return true; }
+    let shown = src_object::quote(&name);
+    say(&mut problem,b"{} entry {} has no [libraries] pin",&table,&shown);
+    false
+}
+
+fn overlays(d: &Doc, root: usize, table: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let entries = find(&d,root,&table);
+    if entries == NONE { return true; }
+    let libraries = find(&d,root,b"libraries");
+    let mut o = first(&d,entries);
+    while o != NONE {
+        let name = key(&d,o);
+        let known = is_pinned(&d,libraries,&table,&name,&mut problem);
+        if !known { return false; }
+        let patch = text(&d,find(&d,o,b"patch"));
+        let before = text(&d,find(&d,o,b"patch_sha256"));
+        let after = text(&d,find(&d,o,b"sha256"));
+        if !is_patch(&patch) || !src_object::hex_id(&before,64) || !src_object::hex_id(&after,64) {
+            say(&mut problem,b"[{}.{}] needs a .patch file name, its SHA-256 and the SHA-256 of the patched tree",&table,&name);
+            return false;
+        }
+        o = next(&d,o);
+    }
+    true
+}
+
+fn has_entry(d: &Doc, root: usize, table: &[u8], name: &[u8]) -> bool {
+    let entries = find(&d,root,&table);
+    entries != NONE && find(&d,entries,&name) != NONE
+}
+
+fn services(d: &Doc, root: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let entries = find(&d,root,b"linked_services");
+    if entries == NONE { return true; }
+    let libraries = find(&d,root,b"libraries");
+    let mut e = first(&d,entries);
+    while e != NONE {
+        let name = key(&d,e);
+        let known = is_pinned(&d,libraries,b"linked_services",&name,&mut problem);
+        if !known { return false; }
+        if has_entry(&d,root,b"release",&name) || has_entry(&d,root,b"services",&name) {
+            say(&mut problem,b"linked_services entry {} also has a release or services patch",&name,b"");
+            return false;
+        }
+        let digest = text(&d,e);
+        if !src_object::hex_id(&digest,64) {
+            say(&mut problem,b"linked_services entry {} needs a SHA-256",&name,b"");
+            return false;
+        }
+        e = next(&d,e);
+    }
+    true
+}
+
+// The table {name: pin} of a catalog, or NONE with the reason.
+pub fn read(path: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let mut source: Vec<u8> = vec_new();
+    let mode = src_object::regular(&path,&mut source,&mut problem);
+    if mode < 0 { return NONE; }
+    if !std::utf8::valid(&source) { src_toml::put_invalid(&mut problem,&source); return NONE; }
+    let mut why: Vec<u8> = vec_new();
+    let root = src_strict::read(&source,&SCHEMA,&mut d,&mut why);
+    if root == NONE { say(&mut problem,b"{}: {}",&path,&why); return NONE; }
+    let libraries = find(&d,root,b"libraries");
+    if first(&d,libraries) == NONE { put(&mut problem,b"source catalog has no packages"); return NONE; }
+    let mut p = first(&d,libraries);
+    while p != NONE {
+        let name = key(&d,p);
+        let pin = src_lock::pin(&d,p);
+        let good = src_object::valid_pin(&name,&pin,&mut problem);
+        if !good { return NONE; }
+        p = next(&d,p);
+    }
+    let released = overlays(&d,root,b"release",&mut problem);
+    if !released { return NONE; }
+    let served = overlays(&d,root,b"services",&mut problem);
+    if !served { return NONE; }
+    let linked = services(&d,root,&mut problem);
+    if linked { libraries } else { NONE }
+}

@@ -1,3 +1,22 @@
+/// Find the first literal marker at or after start in a source buffer.
+/// Empty or absent markers return text.len(). A partial match at the
+/// end of the buffer does not count. The search splits the candidate
+/// positions, so a marker may span a split.
+pub fn find_marker(text: &[u8], marker: &[u8], start: usize) -> usize
+    ensures result <= text.len()
+    ensures result < text.len()
+        ==> start <= result && marker.len() > 0 && result + marker.len() <= text.len()
+    ensures result < text.len() ==> forall |k in 0..marker.len()| text[result+k] == marker[k]
+    ensures marker.len() > 0 ==> forall |p in start..result|
+        p + marker.len() <= text.len() ==> text@.subrange(p, p + marker.len()) != marker@;
+
+example find_marker(b"aaab",b"aab",0) == 1;
+example find_marker(b"ababa",b"aba",1) == 2;
+example find_marker(b"ababa",b"aba",0) != 2;
+example find_marker(b"abc\n}",b"\n}\n",3) == 5;
+example find_marker(b"abc",b"",0) == 3;
+example find_marker(b"abc",b"a",6) == 3;
+
 /// Remove ASCII whitespace and // comments through the next newline or EOF.
 /// This is a textual projection, including inside quotes. Use a language
 /// lexer when whitespace in literals or token boundaries must be retained.
@@ -284,3 +303,31 @@ example unique_declaration(b"f{\r\n}",b"f",true) admits None;
 example unique_declaration(b"f{\n }",b"f",true) admits None;
 example unique_declaration(b"f{\n}",b"",true) admits None;
 example unique_declaration(b"f{\n}",b"f",true) forbids Some([]);
+
+/// Prefix an ASCII identifier with a letter or underscore and double
+/// every occurrence of that marker in its body. Identifiers start with
+/// a letter or underscore and may also contain decimal digits.
+pub fn escape_identifier(name: &[u8], marker: u8) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => name.len() > 0 && out.len() > name.len(), None => true, };
+
+example escape_identifier(b"size",122) admits Some([122,115,105,122,122,101]);
+example escape_identifier(b"z",122) admits Some([122,122,122]);
+example escape_identifier(b"_1",95) admits Some([95,95,95,49]);
+example escape_identifier(b"x",48) admits None;
+example escape_identifier(b"7x",122) admits None;
+example escape_identifier(b"x.y",122) admits None;
+example escape_identifier(b"",122) forbids Some([122]);
+
+/// Invert escape_identifier, rejecting a missing prefix, empty body,
+/// invalid identifier or any incomplete pair of escape bytes.
+pub fn unescape_identifier(text: &[u8], marker: u8) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() > 0 && out.len() < text.len(), None => true, };
+
+example unescape_identifier(b"zsizze",122) admits Some([115,105,122,101]);
+example unescape_identifier(b"zzzzz",122) admits Some([122,122]);
+example unescape_identifier(b"zazzzb",122) admits None;
+example unescape_identifier(b"z1",122) admits None;
+example unescape_identifier(b"ax",122) admits None;
+example unescape_identifier(b"z",122) forbids Some([]);

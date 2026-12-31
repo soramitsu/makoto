@@ -1,6 +1,9 @@
 // These are candidate Lean sources. The external proof runner always checks
 // them against the actual release and replays the resulting objects.
 mod graph;
+mod linked;
+mod projects;
+mod residual;
 mod controls;
 use std::file_args::path_argument;
 mod image;
@@ -531,7 +534,27 @@ fn mutations(flow: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>> uses allo
 fn run(cmd: &[u8]) -> Option<Vec<u8>>
     uses alloc, env, fs, io
 {
-    let data = read_arg(2)?;
+    if std::bytes::starts_with(&cmd,b"proof-") && !equal(&cmd,b"proof-stage") && !equal(&cmd,b"proof-check") {
+        return residual::command(&cmd);
+    }
+    let data = if equal(&cmd,b"proof-stage") || equal(&cmd,b"proof-check") {
+        std::file_args::read_argument(2,536870912)?
+    } else { read_arg(2)? };
+    if equal(&cmd,b"image-source") {
+        if data.len() < 533048 { return None; }
+        let pages = image(&data,&data[0x449d0..0x449d0+3956])?;
+        let at = find(&pages,b"\n",0);
+        if at >= pages.len() { return None; }
+        return std::bytes::copy(&pages[at+1..pages.len()]);
+    }
+    if equal(&cmd,b"proof-stage") || equal(&cmd,b"proof-check") {
+        let directory = path_argument(if equal(&cmd,b"proof-stage") { 3usize } else { 4usize })?;
+        if equal(&cmd,b"proof-stage") { return std::lean_project::stage(&directory,&data); }
+        let sources = std::json_object::checked(&data)?;
+        let spec_bytes = read_arg(3)?;
+        let plan = std::json_object::checked(&spec_bytes)?;
+        return projects::observe(&directory,&sources,&plan);
+    }
     if equal(&cmd, b"selector") {
         return selector(&data);
     }
@@ -539,7 +562,30 @@ fn run(cmd: &[u8]) -> Option<Vec<u8>>
         if !sample(&data) { return None; }
         return graph(&data, equal(&cmd, b"flow"));
     }
+    if equal(&cmd,b"linked-packet") { return linked::caller(&data); }
+    if equal(&cmd,b"linked-log") {
+        let ns = path_argument(3)?;
+        let names = read_arg(4)?;
+        return linked::theorems(&data,&ns,&names);
+    }
     let table = read_arg(3)?;
+    let prepare = equal(&cmd,b"linked-stage");
+    if prepare || equal(&cmd,b"linked-report") {
+        let raw = controls::batch(&data)?;
+        if !sealed(&raw) { return None; }
+        let reader = read_arg(4)?;
+        let root = path_argument(5)?;
+        let output = path_argument(6)?;
+        let version = read_arg(7)?;
+        let blocks = linked::load(&root,b"projection/blocks.json")?;
+        let rules = linked::load(&root,b"projection/stores.json")?;
+        let spans = compact(&blocks)?;
+        let stores = compact(&rules)?;
+        let inputs = linked::definitions(&root)?;
+        let generated = combined(&raw,&spans,&stores,&inputs)?;
+        let pages = image(&table,&raw)?;
+        return linked::replay(&root,&output,&raw,&generated,&pages,&reader,&version,prepare);
+    }
     if equal(&cmd, b"image") { return image(&table, &data); }
     let d = compact(&table)?;
     let stage = equal(&cmd,b"control-plan");

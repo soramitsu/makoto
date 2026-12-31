@@ -1,0 +1,304 @@
+use std::byte_map::Map;
+use std::byte_map::empty;
+use std::byte_map::get;
+use std::byte_map::insert;
+use std::byte_map::size;
+use std::byte_map::key_at;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::index;
+use std::source_text::escape_identifier;
+use std::template::render_one;
+use std::template::render_three;
+
+struct Scope {
+    source: Index,
+    writes: Index,
+    terms: Index,
+    fields: Index,
+    constants: Index,
+    initial: usize,
+    bindings: usize,
+    calls: usize,
+}
+
+struct Records { definitions: Map, locals: Map, positions: Writer }
+
+fn require(ok: bool, why: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn remember(m: &mut Map, key: &[u8], value: &[u8], why: &[u8]) -> Option<()> uses alloc,io {
+    if let Some(other) = get(&m,&key) { return require(equal(&other,&value),&why); }
+    insert(&mut m,&key,&value)
+}
+
+fn object(m: &Map) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..size(&m) {
+        let key = key_at(&m,i)?;
+        let label = encode(&key)?;
+        let value = get(&m,&key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        put(&mut out,b":");
+        put(&mut out,&value);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn get_at(table: &Index, name: &[u8]) -> Option<usize> {
+    std::json_object::get(&table,&name)
+}
+
+fn scale(d: &[u8], scope: &Scope) -> Option<Vec<u8>> uses alloc {
+    let mut found = false;
+    let mut name: Vec<u8> = vec_new();
+    for i in 0usize..scope.writes.keys.len() {
+        if i >= scope.writes.keys.len() { return None; }
+        let rows = scope.writes.keys[i].value;
+        if count(&d,rows)? != 3 || !is_value(&d,item(&d,item(&d,rows,0),2),b"\"zinit_scale\"") {
+            continue;
+        }
+        if found { return None; }
+        let a = scope.writes.keys[i].start;
+        let b = scope.writes.keys[i].end;
+        if a >= b || b > scope.writes.names.len() { return None; }
+        name = copy(&scope.writes.names[a..b])?;
+        found = true;
+    }
+    if !found { return None; }
+    Some(name)
+}
+
+struct Local { tree: usize, first: u64 }
+
+fn before(d: &[u8], scope: &Scope, alias: &[u8], limit: u64) -> Option<Local> uses alloc,io {
+    let rows = array_offsets(&d,get_at(&scope.writes,&alias)?)?;
+    if rows.len() == 0 { return None; }
+    let first = unsigned(&d,item(&d,rows[0],0))?;
+    let last = unsigned(&d,item(&d,rows[rows.len()-1],0))?;
+    let why = concat(b"unordered or missing writes ",&alias)?;
+    require(last < limit,&why)?;
+    let tree = get_at(&scope.terms,&alias)?;
+    if is_value(&d,tree,b"null") { return None; }
+    Some(Local { tree:tree,first:first })
+}
+
+fn identifier(out: &mut Records, d: &[u8], scope: &Scope, name: &[u8], body: usize,
+              target: usize, limit: u64) -> Option<Local> uses alloc,io {
+    if is_value(&d,body,b"null") { return None; }
+    let raw = encoded(&d,body)?;
+    remember(&mut out.definitions,&name,&raw,b"different scalar definition")?;
+    let mut alias = escape_identifier(&name,122)?;
+    let expected = render_one(b"[\"id\",\"@0@\"]",&alias)?;
+    let bound = is_value(&d,target,&expected);
+    let actual = if bound { before(&d,&scope,&alias,limit)? }
+                 else { Local { tree:target,first:limit } };
+    if is_value(&d,item(&d,body,0),b"\"writes\"") {
+        // The inline scale initializer is the only unnamed local with
+        // multiple writes. Bind it to the unique scratch sequence.
+        if !bound {
+            require(equal(&name,b"scale"),b"unidentified inline assignment")?;
+            alias = scale(&d,&scope)?;
+            let seen = before(&d,&scope,&alias,limit)?;
+            require(same(&d,seen.tree,target),b"scale scratch")?;
+        }
+        let label = encode(&alias)?;
+        let value = encoded(&d,actual.tree)?;
+        let record = render_three(b"[@0@,@1@,@2@]",&label,&raw,&value)?;
+        remember(&mut out.locals,&name,&record,b"different use of local")?;
+    }
+    Some(actual)
+}
+
+fn walk(out: &mut Records, d: &[u8], scope: &Scope, a: usize, b: usize, limit: u64,
+        trail: &[u8], fuel: usize) -> Option<()> uses alloc,io decreases fuel
+{
+    if a >= d.len() || b >= d.len() || fuel == 0 { return None; }
+    let op = item(&d,a,0);
+    if is_value(&d,op,b"\"id\"") {
+        let name = string(&d,item(&d,a,1))?;
+        if get_at(&scope.fields,&name) != None || get_at(&scope.constants,&name) != None {
+            let id = escape_identifier(&name,122)?;
+            let expected = render_one(b"[\"id\",\"@0@\"]",&id)?;
+            let reason = concat(b"wrong leaf ",&name)?;
+            return require(is_value(&d,b,&expected),&reason);
+        }
+        let marker = render_one(b"|@0@|",&name)?;
+        require(find(&trail,&marker,0) == trail.len(),b"recursive local")?;
+        let next = concat(&trail,&marker)?;
+        let body = get_at(&scope.source,&name)?;
+        let local = identifier(&mut out,&d,&scope,&name,body,b,limit)?;
+        return walk(&mut out,&d,&scope,body,local.tree,local.first,&next,fuel-1);
+    }
+    if is_value(&d,op,b"\"undefined_enum\"") {
+        return require(same(&d,a,b),b"enum initializer");
+    }
+    let xs = array_offsets(&d,a)?;
+    let ys = array_offsets(&d,b)?;
+    require(xs.len() == ys.len() && same(&d,op,item(&d,b,0)),b"operation mismatch")?;
+    if xs.len() == 0 { return None; }
+    for i in 1usize..xs.len() {
+        if i >= xs.len() || i >= ys.len() { return None; }
+        let x = xs[i];
+        let y = ys[i];
+        if x >= d.len() || y >= d.len() { return None; }
+        if d[x] == 91 { walk(&mut out,&d,&scope,x,y,limit,&trail,fuel-1)?; }
+        else { require(same(&d,x,y),b"different scalar")?; }
+    }
+    Some(())
+}
+
+fn position(out: &mut Records, d: &[u8], scope: &Scope, row: usize, args: usize,
+            checked: usize, trace: usize) -> Option<()> uses alloc,io
+{
+    if count(&d,row)? != 7 || count(&d,checked)? != 2 || count(&d,trace)? != 2 { return None; }
+    require(same(&d,item(&d,checked,0),item(&d,row,5)) &&
+            same(&d,item(&d,checked,1),item(&d,row,6)),b"altered producer")?;
+    let i = unsigned(&d,item(&d,row,0))? as usize;
+    let j = unsigned(&d,item(&d,row,1))? as usize;
+    let n = unsigned(&d,item(&d,scope.calls,i))?;
+    let name = string(&d,item(&d,row,2))?;
+    let marker = render_one(b"|@0@|",&name)?;
+    walk(&mut out,&d,&scope,item(&d,trace,0),item(&d,trace,1),n,&marker,128)?;
+    let param = item(&d,args,j);
+    if count(&d,param)? != 4 { return None; }
+    put(&mut out.positions,b"[");
+    for k in 0usize..4 {
+        put_json(&mut out.positions,&d,item(&d,row,k))?;
+        put(&mut out.positions,b",");
+    }
+    put_json(&mut out.positions,&d,item(&d,row,5))?;
+    put(&mut out.positions,b",");
+    put_json(&mut out.positions,&d,item(&d,param,2))?;
+    put(&mut out.positions,b",");
+    put_json(&mut out.positions,&d,item(&d,param,3))?;
+    if is_value(&d,field(&d,scope.bindings,&name),b"[\"undefined\"]") ||
+       field(&d,scope.initial,&name) < d.len() {
+        put(&mut out.positions,b",true]");
+    } else { put(&mut out.positions,b",false]"); }
+    Some(())
+}
+
+fn local_byte(d: &[u8], target: usize, fields: usize) -> Option<()> uses io {
+    let declarations = field(&d,item(&d,target,2),b"zimm8");
+    let ty = item(&d,item(&d,declarations,0),1);
+    require(field(&d,fields,b"imm8") == d.len() && is_value(&d,ty,b"\"uint64_t\""),b"local byte")
+}
+
+pub fn collect(d: &[u8], p: usize, constants: &[u8]) -> Option<Vec<u8>> {
+    if p >= d.len() || count(&d,p)? != 6 { return None; }
+    let form = item(&d,p,0);
+    let sail = item(&d,p,1);
+    let first = item(&d,p,2);
+    let checked = array_offsets(&d,item(&d,p,3))?;
+    let fields = item(&d,form,2);
+    let byte = std::json_value::boolean(&d,item(&d,form,6))?;
+    let generated = if byte {
+        local_byte(&d,first,fields)?;
+        item(&d,p,4)
+    } else {
+        if !is_value(&d,item(&d,p,4),b"null") || !is_value(&d,item(&d,p,5),b"null") { return None; }
+        first
+    };
+    let traces = array_offsets(&d,item(&d,p,if byte { 5usize } else { 3usize }))?;
+    let scope = Scope { source:index(&d,item(&d,sail,6))?,writes:index(&d,item(&d,generated,0))?,
+        terms:index(&d,item(&d,generated,4))?,fields:index(&d,fields)?,constants:index(&constants,0)?,
+        initial:item(&d,sail,1),bindings:item(&d,sail,2),calls:item(&d,generated,3) };
+    let refs = array_offsets(&d,item(&d,form,1))?;
+    if refs.len() == 0 || refs.len() != checked.len() || refs.len() != traces.len() { return None; }
+    let args = item(&d,form,5);
+    let mut rows = Records { definitions:empty(),locals:empty(),positions:writer() };
+    put(&mut rows.positions,b"[");
+    for i in 0usize..refs.len() {
+        if i >= refs.len() || i >= checked.len() || i >= traces.len() { return None; }
+        if i > 0 { put(&mut rows.positions,b","); }
+        position(&mut rows,&d,&scope,refs[i],args,checked[i],traces[i])?;
+    }
+    put(&mut rows.positions,b"]");
+    let definitions = object(&rows.definitions)?;
+    let locals = object(&rows.locals)?;
+    let expressions = std::byte_writer::take(&mut rows.positions)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&d,item(&d,form,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,fields)?;
+    put(&mut out,b",");
+    put(&mut out,&definitions);
+    put(&mut out,b",");
+    put(&mut out,&locals);
+    put(&mut out,b",");
+    put(&mut out,&expressions);
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}
+
+pub fn guarded(d: &[u8], full: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let records = array_offsets(&d,0)?;
+    let mut n = 0usize;
+    let mut out = writer();
+    let mut previous: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let row = records[i];
+        let key = item(&d,row,0);
+        let decoder = string(&d,key)?;
+        if std::byte_index::compare(&previous,&decoder) >= 0 { return None; }
+        previous = decoder;
+        let choices = member_offsets(&d,item(&d,row,3))?;
+        let mut prior: Vec<u8> = vec_new();
+        for j in 0usize..choices.len() {
+            if j >= choices.len() { return None; }
+            let name = string(&d,choices[j].key)?;
+            if std::byte_index::compare(&prior,&name) >= 0 { return None; }
+            prior = name;
+            let value = choices[j].value;
+            if count(&d,value)? != 3 { return None; }
+            if n > 0 { put(&mut out,b","); }
+            if n == usize::MAX { return None; }
+            n += 1;
+            put(&mut out,b"[");
+            put_json(&mut out,&d,key)?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,choices[j].key)?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,value,0))?;
+            put(&mut out,b"]");
+        }
+    }
+    if full { require(records.len() == 1261 && n == 576,b"guarded inventory")?; }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

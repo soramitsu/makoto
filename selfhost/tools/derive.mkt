@@ -51,8 +51,48 @@ mod scan;
 mod modules;
 
 use payload::closed_payload;
+use payload::closed_product;
+use payload::closed_implication;
+use payload::option_claim;
+use payload::byte_range;
+use payload::difference_range;
+use payload::matched_value;
+use payload::closed_vectors;
+use payload::closed_frame;
+use payload::sequence_law;
+use payload::closed_terminator;
+use payload::nonempty_index;
+use payload::guarded_terminator;
+use payload::record_progress;
+use payload::append_path;
+use payload::scalar_order;
+use payload::fill_path;
+use payload::tracked_length;
+use payload::append_suffix;
+use payload::search_path;
+use payload::closed_rows;
+use payload::row_length;
+use payload::closed_index_vector;
+use payload::closed_u32_vector;
+use payload::second_element;
+use payload::boolean_none;
+use payload::record_forward;
+use payload::integer_domains;
+use payload::integer_matches;
+use payload::integer_steps;
+use payload::integer_nonnegative;
+use payload::integer_ranges;
+use payload::natural_literals;
+use payload::integer_relations;
+use payload::read_offsets;
+use payload::read_projection_goal;
+use payload::length_consequences;
+use payload::closed_stores;
+use payload::known_some_arm;
+use payload::vector_invariant;
 use payload::nullary_return;
 use payload::weaken_words;
+use payload::weaken_remainders;
 use resolver::resolve_pinned;
 use stream_proof::stream_start;
 use stream_proof::stream_group;
@@ -117,6 +157,14 @@ use manifest::manifest_02;
 use manifest::manifest_module;
 use manifest::manifest_dep_count;
 use receipts::replay_receipts;
+use declarations::der_bound;
+use declarations::der_variable;
+use declarations::der_hypothesis;
+use declarations::der_prefix;
+use declarations::der_split_expr;
+use examples::ex_kind;
+use examples::ex_max;
+use examples::ex_int;
 use declarations::der_definitions;
 use declarations::model_definitions;
 use declarations::model_specs;
@@ -1139,6 +1187,17 @@ fn slice_mode(s: &[u8], profile: u64, require_all: bool) -> u64 {
                 let first = next(&s, next(&s, q));
                 range_separator = next(&s, first);
             }
+            // A quantified interval in an invariant also has a separator.
+            // Exempt only a simple lower endpoint so that any actual
+            // subslice in a bound or the body still selects the wide domain.
+            if at(&s, p, b"forall") && at(&s, q, b"|") {
+                let name = next(&s, q);
+                let keyword = next(&s, name);
+                let low = next(&s, keyword);
+                if ident(&s, name) && at(&s, keyword, b"in") && at(&s, next(&s, low), b"..") {
+                    range_separator = next(&s, low);
+                }
+            }
             // Byte strings initializing a table are values. A byte
             // string passed as an argument creates a constant loan.
             if (s[p] == 98 && ch(&s, p + 1) == 34 && !at(&s, previous, b"="))
@@ -1208,6 +1267,539 @@ fn standalone_definitions(s: &[u8], marks: &[u8], dir: &[u8], root: &[u8], catal
     if !append_bytes(&mut source, &catalog) || !append_bytes(&mut source, &model) { return false; }
     let owner = next(&source, skip(&source, 0));
     return model_specs(&source, owner, false, &mut dst, &mut ignored) != 0;
+}
+
+
+// A closed instance of a static order on an unsigned machine word.
+// Capture the actual method and law names, enum constructors, both
+// comparisons and every source predicate. No unseen declarations or
+// defaults may remain after the examples.
+fn order_slot(pattern: &[u8], i: usize) -> usize {
+    if at(&pattern,i,b"Owner") { return 1; }
+    if at(&pattern,i,b"Word") { return 2; }
+    if at(&pattern,i,b"Parent") { return 3; }
+    if at(&pattern,i,b"CopyTrait") { return 4; }
+    if at(&pattern,i,b"OrderTrait") { return 5; }
+    if at(&pattern,i,b"Tag") { return 6; }
+    if at(&pattern,i,b"Low") { return 7; }
+    if at(&pattern,i,b"Same") { return 8; }
+    if at(&pattern,i,b"High") { return 9; }
+    if at(&pattern,i,b"Relation") { return 10; }
+    if at(&pattern,i,b"Compare") { return 11; }
+    if at(&pattern,i,b"CopyMethod") { return 12; }
+    if at(&pattern,i,b"Refl") { return 13; }
+    if at(&pattern,i,b"Anti") { return 14; }
+    if at(&pattern,i,b"Trans") { return 15; }
+    if at(&pattern,i,b"Total") { return 16; }
+    if at(&pattern,i,b"Sign") { return 17; }
+    if at(&pattern,i,b"FirstGuard") { return 18; }
+    if at(&pattern,i,b"SecondGuard") { return 19; }
+    if at(&pattern,i,b"Yes") { return 20; }
+    if at(&pattern,i,b"More") { return 21; }
+    if at(&pattern,i,b"No") { return 22; }
+    if at(&pattern,i,b"CopyPost") { return 23; }
+    if at(&pattern,i,b"FirstPost") { return 24; }
+    if at(&pattern,i,b"SecondPost") { return 25; }
+    if at(&pattern,i,b"ReflPost") { return 26; }
+    if at(&pattern,i,b"AntiPre") { return 27; }
+    if at(&pattern,i,b"AntiPost") { return 28; }
+    if at(&pattern,i,b"TransPre") { return 29; }
+    if at(&pattern,i,b"TransPost") { return 30; }
+    if at(&pattern,i,b"TotalPost") { return 31; }
+    return 0;
+}
+
+fn order_stop(s: &[u8], first: usize) -> usize {
+    let mut p = first;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s,p,b";") || at(&s,p,b"{") || at(&s,p,b"ensures") || at(&s,p,b"requires") { return p; }
+        let q = next(&s,p);
+        if q <= p { return s.len(); }
+        p = q;
+    }
+    return s.len();
+}
+
+fn order_comparison(s: &[u8], p: usize) -> bool {
+    return at(&s,p,b"<") || at(&s,p,b">") || at(&s,p,b"<=") || at(&s,p,b">=")
+        || at(&s,p,b"==") || at(&s,p,b"!=");
+}
+
+// An identifier slot binds at its first occurrence and must match at
+// every use. Operators, result tags and predicates have separate slots.
+fn order_match(s: &[u8], first: usize, pattern: &[u8], names: &mut [u64; 32]) -> usize {
+    let mut p = first;
+    let mut i = skip(&pattern,0);
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        let slot = order_slot(&pattern,i);
+        let last = end(&pattern,i);
+        if slot >= 32 || p >= s.len() || last <= i || last > pattern.len() { return 0; }
+        let mut after = next(&s,p);
+        if slot == 0 {
+            if !at(&s,p,&pattern[i..last]) { return 0; }
+        } else if names[slot] != 0 {
+            if !same_token(&s,p,names[slot] as usize) { return 0; }
+        } else {
+            if slot >= 23 { after = order_stop(&s,p); }
+            else if slot >= 17 && slot <= 19 {
+                if !order_comparison(&s,p) { return 0; }
+            } else if slot != 2 && (!ident(&s,p) || at(&s,p,b"_")) { return 0; }
+            if p == 0 { return 0; }
+            names[slot] = p as u64;
+        }
+        let step = next(&pattern,i);
+        if step <= i || after <= p || after > s.len() { return 0; }
+        i = step;
+        p = after;
+    }
+    return p;
+}
+
+fn order_tag(s: &[u8], names: &[u64; 32], p: usize) -> bool {
+    return same_token(&s,p,names[7] as usize) || same_token(&s,p,names[8] as usize) || same_token(&s,p,names[9] as usize);
+}
+
+fn order_frame(s: &[u8], names: &mut [u64; 32]) -> usize {
+    let mut p = order_match(&s,skip(&s,0),b"mod Owner;",&mut names);
+    if p == 0 { return 0; }
+    if at(&s,p,b"use") {
+        p = order_match(&s,p,b"use Owner::Tag;",&mut names);
+        if p == 0 { return 0; }
+    }
+    p = order_match(&s,p,b"fn main() {} #file Owner impl Parent for Word {} impl CopyTrait for Word {} impl OrderTrait for Word {",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"spec fn Relation(a: Word,b: Word) -> bool { a Sign b } fn Compare(&self,other: &Word) -> Tag {",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"if self FirstGuard other { Tag::Yes } else if self SecondGuard other { Tag::More } else { Tag::No } }",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"lemma Refl(a: Word) {} lemma Anti(a: Word,b: Word) {} lemma Trans(a: Word,b: Word,c: Word) {} lemma Total(a: Word,b: Word) {} }",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"#spec Owner pub enum Tag { Low,Same,High } pub trait Parent {} pub trait CopyTrait { fn CopyMethod(&self) -> Self ensures CopyPost { self } }",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"pub trait OrderTrait: Parent { spec fn Relation(a: Self,b: Self) -> bool; fn Compare(&self,other: &Self) -> Tag ensures FirstPost ensures SecondPost;",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"lemma Refl(a: Self) ensures ReflPost; lemma Anti(a: Self,b: Self) requires AntiPre ensures AntiPost;",&mut names);
+    if p == 0 { return 0; }
+    p = order_match(&s,p,b"lemma Trans(a: Self,b: Self,c: Self) requires TransPre ensures TransPost; lemma Total(a: Self,b: Self) ensures TotalPost; }",&mut names);
+    if p == 0 { return 0; }
+    let mut i = 1usize;
+    while i < 17
+        decreases 17 - i
+    {
+        let mut j = 1usize;
+        while j < i && j < 17
+            decreases 17 - j
+        {
+            if same_token(&s,names[i] as usize,names[j] as usize) { return 0; }
+            j += 1;
+        }
+        i += 1;
+    }
+    let word = ex_kind(&s,names[2] as usize);
+    if word < 3 || word > 5 || !order_tag(&s,&names,names[20] as usize)
+        || !order_tag(&s,&names,names[21] as usize) || !order_tag(&s,&names,names[22] as usize) { return 0; }
+    return p;
+}
+
+fn order_token(s: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let stop = end(&s,p);
+    return p < stop && stop <= s.len() && append_bytes(&mut dst,&s[p..stop]);
+}
+
+fn order_id(s: &[u8], names: &[u64; 32], pos: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if pos < 10 || pos > 16 { return false; }
+    let mut owner = 5usize;
+    if pos == 12 { owner = 4; }
+    return out_byte(&mut dst,60) && order_token(&s,names[2] as usize,&mut dst) && append_bytes(&mut dst,b" as ")
+        && order_token(&s,names[1] as usize,&mut dst) && append_bytes(&mut dst,b"::")
+        && order_token(&s,names[owner] as usize,&mut dst) && append_bytes(&mut dst,b">::")
+        && order_token(&s,names[pos] as usize,&mut dst);
+}
+
+fn order_operator(s: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if at(&s,p,b"<=") { return out_text(&mut dst,b" $ "); }
+    if at(&s,p,b">=") { return out_text(&mut dst,b" # "); }
+    if at(&s,p,b"==") { return append_bytes(&mut dst,b" = "); }
+    if at(&s,p,b"!=") { return out_text(&mut dst,b" ? "); }
+    return (at(&s,p,b"<") || at(&s,p,b">")) && out_byte(&mut dst,32) && order_token(&s,p,&mut dst) && out_byte(&mut dst,32);
+}
+
+fn order_hex(value: u8) -> u8 {
+    if value < 10 { return 48 + value; }
+    if value > 15 { return 0; }
+    return 87 + value;
+}
+
+fn order_defs(s: &[u8], names: &[u64; 32], tag: &mut Vec<u8>, relation: &mut Vec<u8>, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut module: Vec<u8> = vec_new();
+    let mut id: Vec<u8> = vec_new();
+    if !append_bytes(&mut module,b"m_") || !order_token(&s,names[1] as usize,&mut module)
+        || !append_bytes(&mut module,b".") || !order_id(&s,&names,10,&mut id) { return false; }
+    let mut ty: Vec<u8> = vec_new();
+    if !append_bytes(&mut ty,&module) || !append_bytes(&mut ty,b"T_") || !order_token(&s,names[6] as usize,&mut ty)
+        || !append_bytes(&mut tag,b"MakotoPkg.") || !append_bytes(&mut tag,&ty)
+        || !append_bytes(&mut dst,b"inductive ") || !append_bytes(&mut dst,&ty) || !append_bytes(&mut dst,b" where\n ") { return false; }
+    let mut i = 7usize;
+    while i <= 9
+        decreases 10 - i
+    {
+        if !append_bytes(&mut dst,b" | v_") || !order_token(&s,names[i] as usize,&mut dst) { return false; }
+        i += 1;
+    }
+    if !append_bytes(&mut dst,b"\nderiving DecidableEq\ninstance : Inhabited ") || !append_bytes(&mut dst,&tag)
+        || !append_bytes(&mut dst,b" := ") || !out_byte(&mut dst,226) || !out_byte(&mut dst,159) || !out_byte(&mut dst,168)
+        || !append_bytes(&mut dst,&tag) || !append_bytes(&mut dst,b".v_") || !order_token(&s,names[7] as usize,&mut dst)
+        || !out_byte(&mut dst,226) || !out_byte(&mut dst,159) || !out_byte(&mut dst,169)
+        || !append_bytes(&mut dst,b"\n\ndef ") || !append_bytes(&mut module,b"sf_0") { return false; }
+    let mut j = 0usize;
+    while j < id.len()
+        decreases id.len() - j
+    {
+        if !out_byte(&mut module,order_hex(id[j] / 16)) || !out_byte(&mut module,order_hex(id[j] % 16)) { return false; }
+        j += 1;
+    }
+    return append_bytes(&mut relation,b"MakotoPkg.") && append_bytes(&mut relation,&module)
+        && append_bytes(&mut dst,&module) && append_bytes(&mut dst,b" (x0_a : Int) (x0_b : Int) : Prop :=\n  x0_a")
+        && order_operator(&s,names[17] as usize,&mut dst) && append_bytes(&mut dst,b"x0_b\n\nend\nend MakotoPkg\n")
+        && out_byte(&mut dst,0);
+}
+
+fn order_variant(s: &[u8], names: &[u64; 32], p: usize, tag: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return order_tag(&s,&names,p) && append_bytes(&mut dst,&tag) && append_bytes(&mut dst,b".v_")
+        && order_token(&s,p,&mut dst);
+}
+
+// The expression printer returns 1 for a word, 2 for the comparison
+// enum and 3 for a proposition. Keep propositional equivalence distinct
+// from equality of values. A missing binder never denotes a value.
+fn order_atom(s: &[u8], p: usize, arity: usize, left: &[u8], right: &[u8], value: &[u8], dst: &mut Vec<u8>) -> usize uses alloc {
+    if value.len() == 0 {
+        if at(&s,p,b"a") && append_bytes(&mut dst,&left) { return 1; }
+        if arity >= 2 && at(&s,p,b"b") && append_bytes(&mut dst,&right) { return 1; }
+        if arity == 3 && at(&s,p,b"c") && append_bytes(&mut dst,b"x0_c") { return 1; }
+    } else {
+        if at(&s,p,b"self") && append_bytes(&mut dst,&left) { return 1; }
+        if arity == 2 && at(&s,p,b"other") && append_bytes(&mut dst,&right) { return 1; }
+        if at(&s,p,b"result") && append_bytes(&mut dst,&value) { return arity; }
+    }
+    return 0;
+}
+
+fn order_expr(s: &[u8], names: &[u64; 32], first: usize, stop: usize, tag: &[u8], relation: &[u8],
+    arity: usize, left: &[u8], right: &[u8], value: &[u8], dst: &mut Vec<u8>, fuel: usize) -> usize uses alloc
+    decreases fuel
+{
+    if fuel == 0 || first >= stop || stop > s.len() { return 0; }
+    let q = next(&s,first);
+    if q == stop { return order_atom(&s,first,arity,&left,&right,&value,&mut dst); }
+    if at(&s,first,b"(") && next(&s,closing(&s,first)) == stop {
+        return order_expr(&s,&names,q,closing(&s,first),&tag,&relation,arity,&left,&right,&value,&mut dst,fuel-1);
+    }
+    let op = der_split_expr(&s,first,stop);
+    if op < stop {
+        let mut a: Vec<u8> = vec_new();
+        let mut b: Vec<u8> = vec_new();
+        let k = order_expr(&s,&names,first,op,&tag,&relation,arity,&left,&right,&value,&mut a,fuel-1);
+        if k == 0 || order_expr(&s,&names,next(&s,op),stop,&tag,&relation,arity,&left,&right,&value,&mut b,fuel-1) != k { return 0; }
+        if k == 3 {
+            if !out_byte(&mut dst,40) || !append_bytes(&mut dst,&a) { return 0; }
+            if at(&s,op,b"&&") { if !out_text(&mut dst,b") & (") { return 0; } }
+            else if at(&s,op,b"||") { if !out_text(&mut dst,b") | (") { return 0; } }
+            else if at(&s,op,b"==") { if !out_text(&mut dst,b") @ (") { return 0; } }
+            else { return 0; }
+            if !append_bytes(&mut dst,&b) || !out_byte(&mut dst,41) { return 0; }
+        } else {
+            if k == 2 && !at(&s,op,b"==") && !at(&s,op,b"!=") { return 0; }
+            if !append_bytes(&mut dst,&a) || !order_operator(&s,op,&mut dst) || !append_bytes(&mut dst,&b) { return 0; }
+        }
+        return 3;
+    }
+    if !at(&s,q,b"::") { return 0; }
+    let member = next(&s,q);
+    let open = next(&s,member);
+    if same_token(&s,first,names[6] as usize) && open == stop && order_variant(&s,&names,member,&tag,&mut dst) { return 2; }
+    let x = next(&s,open);
+    let comma = next(&s,x);
+    let y = next(&s,comma);
+    let close = next(&s,y);
+    if !at(&s,first,b"Self") || !same_token(&s,member,names[10] as usize) || !at(&s,open,b"(")
+        || !at(&s,comma,b",") || !at(&s,close,b")") || next(&s,close) != stop { return 0; }
+    if !append_bytes(&mut dst,&relation) || !out_byte(&mut dst,32)
+        || order_atom(&s,x,arity,&left,&right,&value,&mut dst) != 1 || !out_byte(&mut dst,32)
+        || order_atom(&s,y,arity,&left,&right,&value,&mut dst) != 1 { return 0; }
+    return 3;
+}
+
+fn order_prop(s: &[u8], names: &[u64; 32], slot: usize, tag: &[u8], relation: &[u8], arity: usize,
+    left: &[u8], right: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if slot < 23 || slot >= 32 { return false; }
+    let p = names[slot] as usize;
+    return order_expr(&s,&names,p,order_stop(&s,p),&tag,&relation,arity,&left,&right,&value,&mut dst,32) == 3;
+}
+
+fn order_bind(word: u64, variable: &[u8], n: usize, vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
+    let mut bound: Vec<u8> = vec_new();
+    return der_variable(word,&variable,&mut vars) && der_bound(word,&variable,&mut bound)
+        && der_hypothesis(&mut facts,n,&bound);
+}
+
+fn order_key(s: &[u8], names: &[u64; 32], method: usize, key: &mut Vec<u8>) -> bool uses alloc {
+    return order_token(&s,names[1] as usize,&mut key) && append_bytes(&mut key,b"::")
+        && order_id(&s,&names,method,&mut key);
+}
+
+fn order_law(s: &[u8], names: &[u64; 32], word: u64, tag: &[u8], relation: &[u8], method: usize,
+    arity: usize, post: usize, premise: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let mut vars: Vec<u8> = vec_new();
+    let mut facts: Vec<u8> = vec_new();
+    if !order_key(&s,&names,method,&mut key) || !append_bytes(&mut key,b"#d.lemma.")
+        || !order_bind(word,b"x0_a",1,&mut vars,&mut facts) { return false; }
+    if arity >= 2 && !order_bind(word,b"x0_b",2,&mut vars,&mut facts) { return false; }
+    if arity == 3 && !order_bind(word,b"x0_c",3,&mut vars,&mut facts) { return false; }
+    if premise {
+        let mut req: Vec<u8> = vec_new();
+        if post == 0 || arity > 3 || !order_prop(&s,&names,post-1,&tag,&relation,arity,b"x0_a",b"x0_b",b"",&mut req)
+            || !der_hypothesis(&mut facts,arity+1,&req) { return false; }
+    }
+    return der_prefix(&mut dst,&key,1,&vars,&facts)
+        && order_prop(&s,&names,post,&tag,&relation,arity,b"x0_a",b"x0_b",b"",&mut dst) && out_byte(&mut dst,0);
+}
+
+fn order_clone(s: &[u8], names: &[u64; 32], word: u64, tag: &[u8], relation: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let mut vars: Vec<u8> = vec_new();
+    let mut facts: Vec<u8> = vec_new();
+    return order_key(&s,&names,12,&mut key) && append_bytes(&mut key,b"#s0.postcondition.")
+        && order_bind(word,b"x0_self",1,&mut vars,&mut facts) && der_prefix(&mut dst,&key,1,&vars,&facts)
+        && order_prop(&s,&names,23,&tag,&relation,1,b"x0_self",b"",b"x0_self",&mut dst) && out_byte(&mut dst,0);
+}
+
+// The two nested conditional expressions produce guards and SSA joins.
+// A path fact belongs only to the branch which evaluated its expression.
+fn order_variable(tag: &[u8], name: &[u8], vars: &mut Vec<u8>) -> bool uses alloc {
+    return append_bytes(&mut vars,b" (") && append_bytes(&mut vars,&name)
+        && append_bytes(&mut vars,b" : ") && append_bytes(&mut vars,&tag) && out_byte(&mut vars,41);
+}
+
+fn order_guarded(facts: &mut Vec<u8>, index: usize, outer: &[u8], inner: &[u8], expr: &[u8]) -> bool uses alloc {
+    if outer.len() == 0 {
+        return inner.len() == 0 && der_hypothesis(&mut facts,index,&expr);
+    }
+    let mut fact: Vec<u8> = vec_new();
+    if !out_byte(&mut fact,40) || !append_bytes(&mut fact,&outer) || !out_text(&mut fact,b") ; (") { return false; }
+    if inner.len() > 0 && (!out_byte(&mut fact,40) || !append_bytes(&mut fact,&inner)
+        || !out_text(&mut fact,b") ; (")) { return false; }
+    if !append_bytes(&mut fact,&expr) || !out_byte(&mut fact,41) { return false; }
+    if inner.len() > 0 && !out_byte(&mut fact,41) { return false; }
+    return der_hypothesis(&mut facts,index,&fact);
+}
+
+fn order_decide(s: &[u8], op: usize, name: &[u8], index: usize, outer: &[u8], facts: &mut Vec<u8>) -> bool uses alloc {
+    let mut test: Vec<u8> = vec_new();
+    let mut cases: Vec<u8> = vec_new();
+    return index < 14 && append_bytes(&mut test,&name) && append_bytes(&mut test,b" = (decide (x0_self")
+        && order_operator(&s,op,&mut test) && append_bytes(&mut test,b"x0_other))")
+        && order_guarded(&mut facts,index,&outer,b"",&test)
+        && out_byte(&mut cases,40) && append_bytes(&mut cases,&name) && out_text(&mut cases,b" = true) | (")
+        && append_bytes(&mut cases,&name) && append_bytes(&mut cases,b" = false)")
+        && order_guarded(&mut facts,index+1,&outer,b"",&cases);
+}
+
+fn order_assign(facts: &mut Vec<u8>, index: usize, outer: &[u8], inner: &[u8], dest: &[u8], value: &[u8]) -> bool uses alloc {
+    let mut expr: Vec<u8> = vec_new();
+    return append_bytes(&mut expr,&dest) && append_bytes(&mut expr,b" = ") && append_bytes(&mut expr,&value)
+        && order_guarded(&mut facts,index,&outer,&inner,&expr);
+}
+
+fn order_body(s: &[u8], names: &[u64; 32], tag: &[u8], vars: &mut Vec<u8>, facts: &mut Vec<u8>) -> bool uses alloc {
+    let mut first: Vec<u8> = vec_new();
+    let mut second: Vec<u8> = vec_new();
+    let mut otherwise: Vec<u8> = vec_new();
+    if !order_variant(&s,&names,names[20] as usize,&tag,&mut first)
+        || !order_variant(&s,&names,names[21] as usize,&tag,&mut second)
+        || !order_variant(&s,&names,names[22] as usize,&tag,&mut otherwise) { return false; }
+    if !der_variable(2,b"t0_0",&mut vars) || !order_variable(&tag,b"t1_0",&mut vars)
+        || !order_decide(&s,names[18] as usize,b"t0_0",3,b"",&mut facts)
+        || !order_assign(&mut facts,5,b"t0_0 = true",b"",b"t1_0",&first) { return false; }
+    let outer = b"t0_0 = false";
+    if !der_variable(2,b"t2_0",&mut vars) || !order_variable(&tag,b"t3_0",&mut vars)
+        || !order_variable(&tag,b"t3_1",&mut vars) || !order_variable(&tag,b"t3_2",&mut vars)
+        || !order_decide(&s,names[19] as usize,b"t2_0",6,&outer,&mut facts)
+        || !order_assign(&mut facts,8,&outer,b"t2_0 = true",b"t3_0",&second)
+        || !order_assign(&mut facts,9,&outer,b"t2_0 = false",b"t3_1",&otherwise)
+        || !order_assign(&mut facts,10,&outer,b"t2_0 = true",b"t3_2",b"t3_0")
+        || !order_assign(&mut facts,11,&outer,b"t2_0 = false",b"t3_2",b"t3_1") { return false; }
+    return order_variable(&tag,b"t1_1",&mut vars) && order_variable(&tag,b"t1_2",&mut vars)
+        && order_assign(&mut facts,12,&outer,b"",b"t1_1",b"t3_2")
+        && order_assign(&mut facts,13,b"t0_0 = true",b"",b"t1_2",b"t1_0")
+        && order_assign(&mut facts,14,&outer,b"",b"t1_2",b"t1_1");
+}
+
+fn order_compare(s: &[u8], names: &[u64; 32], word: u64, tag: &[u8], relation: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let mut vars: Vec<u8> = vec_new();
+    let mut facts: Vec<u8> = vec_new();
+    if !order_key(&s,&names,11,&mut key) || !append_bytes(&mut key,b"#s8.postcondition.")
+        || !order_bind(word,b"x0_self",1,&mut vars,&mut facts) || !order_bind(word,b"x0_other",2,&mut vars,&mut facts)
+        || !order_body(&s,&names,&tag,&mut vars,&mut facts) { return false; }
+    let mut i = 1usize;
+    while i <= 2
+        decreases 3 - i
+    {
+        if !der_prefix(&mut dst,&key,i,&vars,&facts)
+            || !order_prop(&s,&names,i+23,&tag,&relation,2,b"x0_self",b"x0_other",b"t1_2",&mut dst)
+            || !out_byte(&mut dst,0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Consume a single decimal digit after proving the next value fits.
+// The quotient and remainder of u64::MAX by 10 bound the prefix.
+fn order_digit(acc: &mut [u64; 1], digit: u8) -> bool {
+    if digit < 48 || digit > 57 { return false; }
+    let d = (digit - 48) as u64;
+    let n = acc[0];
+    if n > 1844674407370955161 || (n == 1844674407370955161 && d > 5) { return false; }
+    acc[0] = n *% 10 +% d;
+    return true;
+}
+
+fn order_literal(s: &[u8], first: usize, word: u64, dst: &mut Vec<u8>) -> bool uses alloc {
+    let stop = end(&s,first);
+    if stop <= first || stop > s.len() || stop-first > 20 || (stop-first > 1 && s[first] == 48) { return false; }
+    let mut n: [u64; 1] = [0; 1];
+    let mut i = first;
+    while i < stop
+        decreases stop - i
+    {
+        if i >= s.len() || !order_digit(&mut n, s[i]) { return false; }
+        i += 1;
+    }
+    return n[0] <= ex_max(word) && ex_int(&mut dst,n[0]);
+}
+
+// Proposals state an input domain and the instantiated postconditions.
+// The output of a word-valued proposal is itself domain checked.
+fn order_example(s: &[u8], names: &[u64; 32], word: u64, tag: &[u8], relation: &[u8],
+    start: usize, ordinal: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+    let ty = next(&s,start);
+    let sep = next(&s,ty);
+    let call = next(&s,sep);
+    let open = next(&s,call);
+    let first = next(&s,open);
+    let close = closing(&s,open);
+    let op = next(&s,close);
+    let proposed = next(&s,op);
+    if !at(&s,start,b"example") || !same_token(&s,ty,names[2] as usize) || !at(&s,sep,b"::") || !at(&s,open,b"(")
+        || !at(&s,close,b")") || (!at(&s,op,b"==") && !at(&s,op,b"!=")) { return 0; }
+    let mut a: Vec<u8> = vec_new();
+    let mut b: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let mut semi = next(&s,proposed);
+    if !order_literal(&s,first,word,&mut a) { return 0; }
+    let compare = same_token(&s,call,names[11] as usize);
+    if compare {
+        let comma = next(&s,first);
+        let second = next(&s,comma);
+        let member = next(&s,semi);
+        if !at(&s,comma,b",") || next(&s,second) != close || !order_literal(&s,second,word,&mut b)
+            || !same_token(&s,proposed,names[6] as usize) || !at(&s,semi,b"::")
+            || !order_variant(&s,&names,member,&tag,&mut value) { return 0; }
+        semi = next(&s,member);
+    } else if !same_token(&s,call,names[12] as usize) || next(&s,first) != close
+        || !order_literal(&s,proposed,word,&mut value) || !append_bytes(&mut b,&value) { return 0; }
+    if !at(&s,semi,b";") { return 0; }
+    let mut key: Vec<u8> = vec_new();
+    if !order_token(&s,names[1] as usize,&mut key) || !append_bytes(&mut key,b"::@example")
+        || !put_decimal(&mut key,ordinal as u64) || !append_bytes(&mut key,b"#d.example.")
+        || !der_prefix(&mut dst,&key,1,b"",b"") || !out_byte(&mut dst,40) || !der_bound(word,&a,&mut dst)
+        || !out_text(&mut dst,b") & (") || !der_bound(word,&b,&mut dst) || !out_byte(&mut dst,41)
+        || !out_byte(&mut dst,0) || !der_prefix(&mut dst,&key,2,b"",b"") { return 0; }
+    let negative = at(&s,op,b"!=");
+    if negative && !out_text(&mut dst,b"~(") { return 0; }
+    if compare {
+        if !out_byte(&mut dst,40) || !order_prop(&s,&names,24,&tag,&relation,2,&a,&b,&value,&mut dst)
+            || !out_text(&mut dst,b") & (") || !order_prop(&s,&names,25,&tag,&relation,2,&a,&b,&value,&mut dst)
+            || !out_byte(&mut dst,41) { return 0; }
+    } else if !order_prop(&s,&names,23,&tag,&relation,1,&a,b"",&value,&mut dst) { return 0; }
+    if (negative && !out_byte(&mut dst,41)) || !out_byte(&mut dst,0) { return 0; }
+    return next(&s,semi);
+}
+
+fn order_program(s: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3]) -> bool uses alloc {
+    let mut names: [u64; 32] = [0;32];
+    let mut p = order_frame(&s,&mut names);
+    if p == 0 || counts[0] != 0 || counts[1] != 0 || counts[2] != 0 { return false; }
+    let word = ex_kind(&s,names[2] as usize);
+    let mut tag: Vec<u8> = vec_new();
+    let mut relation: Vec<u8> = vec_new();
+    if !order_defs(&s,&names,&mut tag,&mut relation,&mut dst)
+        || !order_law(&s,&names,word,&tag,&relation,13,1,26,false,&mut dst)
+        || !order_law(&s,&names,word,&tag,&relation,14,2,28,true,&mut dst)
+        || !order_law(&s,&names,word,&tag,&relation,15,3,30,true,&mut dst)
+        || !order_law(&s,&names,word,&tag,&relation,16,2,31,false,&mut dst)
+        || !order_compare(&s,&names,word,&tag,&relation,&mut dst)
+        || !order_clone(&s,&names,word,&tag,&relation,&mut dst) { return false; }
+    counts[0] = 4;
+    counts[1] = 3;
+    let mut n = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if n >= 65536 { return false; }
+        n += 1;
+        let after = order_example(&s,&names,word,&tag,&relation,p,n,&mut dst);
+        if after <= p || after > s.len() { return false; }
+        p = after;
+    }
+    if n > 65536 || p != s.len() { return false; }
+    counts[2] = n as u64 * 2;
+    return true;
+}
+
+
+fn sorted_definitions(root: &[u8], catalog: &[u8], definitions: &mut Vec<u8>) -> bool uses alloc {
+    // Keep source visibility in resolver order. Sort only the
+    // declaration stream used to order the definitions and lemmas.
+    let mut modules: Vec<u8> = vec_new();
+    if !module_order(&root, &mut modules) { return false; }
+    let mut i: usize = skip(&modules, 0);
+    let modules_end = modules.len();
+    while i < modules_end
+        decreases modules_end - i
+    {
+        let word: usize = next(&modules, i);
+        let mut j: usize = skip(&catalog, 0);
+        let mut found: bool = false;
+        while j < catalog.len() && !found
+            decreases catalog.len() - j
+        {
+            let owner: usize = next(&catalog, j);
+            let finish: usize = closing(&catalog, next(&catalog, owner));
+            let word_end = end(&modules, word);
+            let owner_end = end(&catalog, owner);
+            if word_end < word || word_end > modules.len() || owner_end < owner || owner_end > catalog.len() { return false; }
+            if finish < j || finish >= catalog.len() { return false; }
+            if bytes_equal(&modules[word..word_end], &catalog[owner..owner_end]) {
+                if !append_bytes(&mut definitions, &catalog[j..finish + 1]) || !append_bytes(&mut definitions, b"\n") { return false; }
+                found = true;
+            }
+            let advance = next(&catalog, finish);
+            if advance <= j { return false; }
+            j = advance;
+        }
+        if !found { return false; }
+        let advance = next(&modules, next(&modules, word));
+        if advance <= i { return false; }
+        i = advance;
+    }
+    return true;
 }
 
 fn assemble(s: &[u8], dir: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3], strict: bool, profile: u64, through: &[u8], imports: bool, require_all: bool, stream: bool, hashes: &mut Vec<u8>, fd: i64, base: &[u8], seen: &mut [u64; 1]) -> bool uses io, fs, alloc {
@@ -1292,44 +1884,18 @@ fn assemble(s: &[u8], dir: &[u8], dst: &mut Vec<u8>, counts: &mut [u64; 3], stri
         if advance <= p { return false; }
         p = advance;
     }
+    // A static order carries declarations in the implementation and
+    // defaults in its trait companion. Re-read the entire checked frame,
+    // including the root, before emitting the specialized declaration order.
+    if profile == 2 && strict && require_all && !stream && !imports && through.len() == 0 && dir.len() == 0
+        && model.len() != 0 && at(&model,skip(&model,0),b"impl") {
+        return order_program(&s,&mut dst,&mut counts);
+    }
     let mut spec_claims: Vec<u8> = vec_new();
     if profile >= 9 {
         let mut definitions: Vec<u8> = vec_new();
         if profile >= 12 {
-            // Keep source visibility in resolver order. Sort only the
-            // declaration stream used to order the definitions and lemmas.
-            let mut modules: Vec<u8> = vec_new();
-            if !module_order(&root, &mut modules) { return false; }
-            let mut i: usize = skip(&modules, 0);
-            let modules_end = modules.len();
-            while i < modules_end
-                decreases modules_end - i
-            {
-                let word: usize = next(&modules, i);
-                let mut j: usize = skip(&catalog, 0);
-                let mut found: bool = false;
-                while j < catalog.len() && !found
-                    decreases catalog.len() - j
-                {
-                    let owner: usize = next(&catalog, j);
-                    let finish: usize = closing(&catalog, next(&catalog, owner));
-                    let word_end = end(&modules, word);
-                    let owner_end = end(&catalog, owner);
-                    if word_end < word || word_end > modules.len() || owner_end < owner || owner_end > catalog.len() { return false; }
-                    if finish < j || finish >= catalog.len() { return false; }
-                    if bytes_equal(&modules[word..word_end], &catalog[owner..owner_end]) {
-                        if !append_bytes(&mut definitions, &catalog[j..finish + 1]) || !append_bytes(&mut definitions, b"\n") { return false; }
-                        found = true;
-                    }
-                    let advance = next(&catalog, finish);
-                    if advance <= j { return false; }
-                    j = advance;
-                }
-                if !found { return false; }
-                let advance = next(&modules, next(&modules, word));
-                if advance <= i { return false; }
-                i = advance;
-            }
+            if !sorted_definitions(&root, &catalog, &mut definitions) { return false; }
         } else if !append_bytes(&mut definitions, &catalog) { return false; }
         let more: usize = ordered_models(&definitions, profile, &mut dst, &mut spec_claims);
         if more == 0 { return false; }
@@ -1507,16 +2073,22 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         print_uint(totals[1]);
         print_str(" congruence witnesses replayed. ");
         print_uint(totals[2]);
-        print_str(" bounds witnesses replayed. ");
+        if level >= 73 { print_str(" bounds witnesses replayed with makoto-fixed-reads/1. "); }
+        else { print_str(" bounds witnesses replayed. "); }
         print_uint(totals[3]);
-        if level >= 30 { print_str(" integer relations and makoto-ordered-affine/1 witnesses replayed. "); }
+        if level >= 73 { print_str(" integer relations, makoto-ordered-affine/1, makoto-integer-difference/2 and makoto-guarded-products/1 witnesses replayed. "); }
+        else if level >= 69 { print_str(" integer relations, makoto-ordered-affine/1, makoto-integer-difference/1 and makoto-guarded-products/1 witnesses replayed. "); }
+        else if level >= 68 { print_str(" integer relations, makoto-ordered-affine/1 and makoto-integer-difference/1 witnesses replayed. "); }
+        else if level >= 30 { print_str(" integer relations and makoto-ordered-affine/1 witnesses replayed. "); }
         else { print_str(" integer relations witnesses replayed. "); }
         print_uint(totals[4]);
-        if level >= 45 { print_str(" closed contextual witnesses replayed with makoto-closed-context/3. "); }
+        if level >= 72 { print_str(" closed contextual witnesses replayed with makoto-closed-context/4. "); }
+        else if level >= 45 { print_str(" closed contextual witnesses replayed with makoto-closed-context/3. "); }
         else if level >= 43 { print_str(" closed contextual witnesses replayed with makoto-closed-context/2. "); }
         else { print_str(" closed contextual witnesses replayed. "); }
         print_uint(totals[5]);
-        print_str(" sliced witnesses replayed. ");
+        if level >= 73 { print_str(" sliced witnesses replayed with makoto-sliced-order/1. "); }
+        else { print_str(" sliced witnesses replayed. "); }
         print_uint(totals[6]);
         print_str(" focused countdown witnesses replayed. ");
         if level >= 1 {
@@ -1529,7 +2101,8 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 3 {
             print_uint(totals[9]);
-            if level >= 55 { print_str(" tree witnesses replayed with makoto-tree-intro/7. "); }
+            if level >= 72 { print_str(" tree witnesses replayed with makoto-tree-intro/8. "); }
+            else if level >= 55 { print_str(" tree witnesses replayed with makoto-tree-intro/7. "); }
             else if level >= 42 { print_str(" tree witnesses replayed with makoto-tree-intro/6. "); }
             else if level >= 40 { print_str(" tree witnesses replayed with makoto-tree-intro/5. "); }
             else if level >= 24 { print_str(" tree witnesses replayed with makoto-tree-intro/4. "); }
@@ -1546,7 +2119,8 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 5 {
             print_uint(totals[11]);
-            if level >= 63 { print_str(" focused matrix witnesses replayed with makoto-focused-data/3 and makoto-computed-data/2. "); }
+            if level >= 66 { print_str(" focused matrix witnesses replayed with makoto-focused-data/3 and makoto-computed-data/3. "); }
+            else if level >= 63 { print_str(" focused matrix witnesses replayed with makoto-focused-data/3 and makoto-computed-data/2. "); }
             else if level >= 60 { print_str(" focused matrix witnesses replayed with makoto-focused-data/2 and makoto-computed-data/2. "); }
             else if level >= 45 { print_str(" focused matrix witnesses replayed with makoto-focused-data/1 and makoto-computed-data/2. "); }
             else if level >= 32 { print_str(" focused matrix witnesses replayed with makoto-focused-data/1 and makoto-computed-data/1. "); }
@@ -1556,7 +2130,9 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
             print_uint(totals[12]);
             print_str(" contextual and ");
             print_uint(totals[13]);
-            if level >= 63 { print_str(" focused singleton witnesses replayed with makoto-context-data/2, makoto-focused-slices/1 and makoto-focused-data/3. "); }
+            if level >= 72 { print_str(" focused singleton witnesses replayed with makoto-context-data/4, makoto-focused-slices/1 and makoto-focused-data/3. "); }
+            else if level >= 64 { print_str(" focused singleton witnesses replayed with makoto-context-data/3, makoto-focused-slices/1 and makoto-focused-data/3. "); }
+            else if level >= 63 { print_str(" focused singleton witnesses replayed with makoto-context-data/2, makoto-focused-slices/1 and makoto-focused-data/3. "); }
             else if level >= 60 { print_str(" focused singleton witnesses replayed with makoto-context-data/2, makoto-focused-slices/1 and makoto-focused-data/2. "); }
             else if level >= 29 { print_str(" focused singleton witnesses replayed with makoto-context-data/2 and makoto-focused-slices/1. "); }
             else if level >= 27 { print_str(" focused singleton witnesses replayed with makoto-context-data/1 and makoto-focused-slices/1. "); }
@@ -1568,7 +2144,9 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 8 {
             print_uint(totals[15]);
-            if level >= 50 { print_str(" cases witnesses replayed with makoto-boolean-cases/11. "); }
+            if level >= 73 { print_str(" cases witnesses replayed with makoto-boolean-cases/12 and makoto-scaled-cases/1. "); }
+            else if level >= 71 { print_str(" cases witnesses replayed with makoto-boolean-cases/11 and makoto-scaled-cases/1. "); }
+            else if level >= 50 { print_str(" cases witnesses replayed with makoto-boolean-cases/11. "); }
             else if level >= 49 { print_str(" cases witnesses replayed with makoto-boolean-cases/10. "); }
             else if level >= 48 { print_str(" cases witnesses replayed with makoto-boolean-cases/9. "); }
             else if level >= 47 { print_str(" cases witnesses replayed with makoto-boolean-cases/8. "); }
@@ -1582,7 +2160,8 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 9 {
             print_uint(totals[16]);
-            if level >= 51 { print_str(" frame witnesses replayed with makoto-scalar-frames/7. "); }
+            if level >= 73 { print_str(" frame witnesses replayed with makoto-scalar-frames/8. "); }
+            else if level >= 51 { print_str(" frame witnesses replayed with makoto-scalar-frames/7. "); }
             else if level >= 48 { print_str(" frame witnesses replayed with makoto-scalar-frames/6. "); }
             else if level >= 47 { print_str(" frame witnesses replayed with makoto-scalar-frames/5. "); }
             else if level >= 46 { print_str(" frame witnesses replayed with makoto-scalar-frames/4. "); }
@@ -1612,14 +2191,19 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 14 {
             print_uint(totals[20]);
-            if level >= 57 { print_str(" control witnesses replayed with makoto-control-components/3. "); }
+            if level >= 73 { print_str(" control witnesses replayed with makoto-control-components/4 and makoto-control-products/1. "); }
+            else if level >= 70 { print_str(" control witnesses replayed with makoto-control-components/3 and makoto-control-products/1. "); }
+            else if level >= 57 { print_str(" control witnesses replayed with makoto-control-components/3. "); }
             else if level >= 56 { print_str(" control witnesses replayed with makoto-control-components/2. "); }
             else if level >= 39 { print_str(" control witnesses replayed with makoto-control-components/1. "); }
             else { print_str(" control witnesses replayed with makoto-control-congruence/1. "); }
         }
         if level >= 15 {
             print_uint(totals[21]);
-            if level >= 43 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/4. "); }
+            if level >= 73 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/7. "); }
+            else if level >= 68 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/6. "); }
+            else if level >= 67 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/5. "); }
+            else if level >= 43 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/4. "); }
             else if level >= 37 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/3. "); }
             else if level >= 21 { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/2. "); }
             else { print_str(" additional sliced witnesses replayed with makoto-sliced-infix/1. "); }
@@ -1647,7 +2231,8 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 34 {
             print_uint(totals[27]);
-            print_str(" sparse witnesses replayed with makoto-sparse-data/1. ");
+            if level >= 65 { print_str(" sparse and thin witnesses replayed with makoto-sparse-data/2. "); }
+            else { print_str(" sparse witnesses replayed with makoto-sparse-data/1. "); }
         }
         print_uint(decoded);
         print_str(" other envelopes decoded only.\n");
@@ -1924,6 +2509,56 @@ fn qualified_input(path: &[u8], evidence_path: &[u8], export_profile: u64, depen
 // Measure statements against a known archive identity. This mode
 // checks formulas, not the derivation of their syntax or the producer's
 // evidence selectors. An open obligation has its own nonzero status.
+// The archive delimiter grammar does not generally allow whitespace.
+// A specialized static method has an exact separator, repeated owner
+// and unsigned carrier. Consume fixed bytes without skipping trivia.
+fn archive_exact(s: &[u8], start: usize, text: &[u8]) -> usize {
+    if start > s.len() || text.len() > s.len() - start { return 0; }
+    let stop = start + text.len();
+    if bytes_equal(&s[start..stop], &text) { return stop; }
+    return 0;
+}
+
+fn archive_ordinal(s: &[u8], start: usize, zero: bool) -> usize {
+    if start == 0 || start >= s.len() { return 0; }
+    if s[start] == 48 {
+        if zero { return start + 1; }
+        return 0;
+    }
+    let mut i = start;
+    let mut n: [u64; 1] = [0; 1];
+    while i < s.len() && s[i] >= 48 && s[i] <= 57
+        decreases s.len() - i
+    {
+        if !order_digit(&mut n, s[i]) { return 0; }
+        i += 1;
+    }
+    if i == start { return 0; }
+    return i;
+}
+
+fn archive_method_id(s: &[u8]) -> bool {
+    if !ident(&s, 0) { return false; }
+    let word = archive_exact(&s, end(&s, 0), b"::<");
+    if word == 0 || !(at(&s, word, b"u8") || at(&s, word, b"u32")
+        || at(&s, word, b"u64") || at(&s, word, b"usize")) { return false; }
+    let owner = archive_exact(&s, end(&s, word), b" as ");
+    if owner == 0 || !same_token(&s, 0, owner) { return false; }
+    let trait_name = archive_exact(&s, end(&s, owner), b"::");
+    if trait_name == 0 || !ident(&s, trait_name) { return false; }
+    let member = archive_exact(&s, end(&s, trait_name), b">::");
+    if member == 0 || !ident(&s, member) { return false; }
+    let hash = end(&s, member);
+    let mut ordinal = archive_exact(&s, hash, b"#d.lemma.");
+    if ordinal == 0 {
+        let step = archive_exact(&s, hash, b"#s");
+        let stop = archive_ordinal(&s, step, true);
+        if stop == 0 { return false; }
+        ordinal = archive_exact(&s, stop, b".postcondition.");
+    }
+    return ordinal > 0 && archive_ordinal(&s, ordinal, false) == s.len();
+}
+
 fn archive_id(s: &[u8]) -> bool {
     if s.len() < 3 || s.len() > 1024 { return false; }
     let mut i: usize = 0;
@@ -1932,6 +2567,7 @@ fn archive_id(s: &[u8]) -> bool {
         decreases s.len() - i
     {
         let c: u8 = s[i];
+        if c == 60 { return archive_method_id(&s); }
         if c == 35 {
             if hash || i == 0 || i + 1 == s.len() { return false; }
             hash = true;
@@ -18433,6 +19069,14 @@ fn evidence_lock(mode: &[u8], pin: &[u8]) -> u8 uses io {
         if start > pin.len() || pinned_count(&pin, &pin[0..start], false) == 0 { return 1; }
     } else if bytes_equal(&mode, b"binary") {
         if binary_count(&pin) == 0 { return 1; }
+    } else if bytes_equal(&mode, b"payload") {
+        let header = b"makoto-source-payload/1 sha256:";
+        if pinned_count(&pin, &header, true) == 0 { return 1; }
+        start = header.len();
+    } else if bytes_equal(&mode, b"payload-v2") {
+        let header = b"makoto-source-payload/2 sha256:";
+        if pinned_count(&pin, &header, true) == 0 { return 1; }
+        start = header.len();
     } else { return 2; }
     if start > pin.len() || pin.len()-start < 64 { return 1; }
     print_str("makoto-seed/1 sha256:");
@@ -19524,11 +20168,15 @@ fn selection_base(s: &[u8], defs: &[u8], method: usize) -> usize uses alloc {
     return 0;
 }
 
-fn selection_emit(base: &[u8], goal: &[u8], id: &[u8], method: usize, suffix: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
-    return method != 0 && append_bytes(&mut out, b"{\"base\":\"") && append_bytes(&mut out, &base)
+fn selection_prefix(base: &[u8], goal: &[u8], id: &[u8], suffix: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    return append_bytes(&mut out, b"{\"base\":\"") && append_bytes(&mut out, &base)
         && append_bytes(&mut out, b"\",\"goal\":\"") && append_bytes(&mut out, &goal)
         && append_bytes(&mut out, b"\",\"id\":\"") && append_bytes(&mut out, &id)
-        && append_bytes(&mut out, b"\",") && append_bytes(&mut out, &suffix)
+        && append_bytes(&mut out, b"\",") && append_bytes(&mut out, &suffix);
+}
+
+fn selection_emit(base: &[u8], goal: &[u8], id: &[u8], method: usize, suffix: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    return method != 0 && selection_prefix(&base, &goal, &id, &suffix, &mut out)
         && put_decimal(&mut out, method as u64) && append_bytes(&mut out, b"}\n");
 }
 
@@ -19788,8 +20436,9 @@ fn replay_level(mode: &[u8]) -> usize {
 
 // Source-only selections. This profile reads the ordinary, regenerated
 // statements. It never accepts a caller-supplied archive or adds facts.
-// Keep the three reductions outside every published method table.
-fn payload_selected(s: &[u8], d: &[u8], method: usize) -> bool uses alloc {
+// Both the decoder and the checker gate every new method on the
+// selected revision. No historical profile admits a v2 reduction.
+fn payload_selected(s: &[u8], d: &[u8], method: usize, second: bool) -> bool uses alloc {
     if method == 1224 {
         let mut reduced: Vec<u8> = vec_new();
         return closed_payload(&s, &d, &mut reduced) && establish_statement(&reduced);
@@ -19799,34 +20448,285 @@ fn payload_selected(s: &[u8], d: &[u8], method: usize) -> bool uses alloc {
         let mut reduced: Vec<u8> = vec_new();
         return weaken_words(&s, &mut reduced) && projected_claim(&reduced);
     }
+    if second && method == 1227 { return closed_product(&s); }
+    if second && method == 1228 { return closed_implication(&s); }
+    if second && method == 1229 {
+        let mut reduced: Vec<u8> = vec_new();
+        return option_claim(&s, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1230 {
+        let mut reduced: Vec<u8> = vec_new();
+        return byte_range(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1231 {
+        let mut reduced: Vec<u8> = vec_new();
+        return closed_payload(&s, &d, &mut reduced) && model_truth(&reduced, &d);
+    }
+    if second && method == 1232 {
+        let mut reduced: Vec<u8> = vec_new();
+        return difference_range(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1233 {
+        let mut reduced: Vec<u8> = vec_new();
+        return weaken_words(&s, &mut reduced) && eliminate_options(&reduced, &d);
+    }
+    if second && method == 1234 {
+        let mut reduced: Vec<u8> = vec_new();
+        return matched_value(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1235 { return closed_vectors(&s, 0); }
+    if second && method == 1236 { return closed_vectors(&s, 1); }
+    if second && method == 1237 { return closed_vectors(&s, 2); }
+    if second && method == 1238 { return closed_vectors(&s, 3); }
+    if second && method == 1239 {
+        let mut reduced: Vec<u8> = vec_new();
+        return closed_index_vector(&s, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1240 { return known_some_arm(&s); }
+    if second && method == 1241 {
+        let mut reduced: Vec<u8> = vec_new();
+        return vector_invariant(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1242 { return sequence_law(&s, 0); }
+    if second && method == 1243 { return sequence_law(&s, 1); }
+    if second && method == 1244 { return sequence_law(&s, 2); }
+    if second && method == 1245 { return sequence_law(&s, 3); }
+    if second && method == 1246 { return sequence_law(&s, 4); }
+    if second && method == 1247 { return sequence_law(&s, 5); }
+    if second && method == 1248 { return closed_terminator(&s); }
+    if second && method == 1249 { return nonempty_index(&s); }
+    if second && method == 1250 {
+        let mut reduced: Vec<u8> = vec_new();
+        return guarded_terminator(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1251 {
+        let mut reduced: Vec<u8> = vec_new();
+        return record_progress(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1253 { return append_path(&s, 0); }
+    if second && method == 1254 { return append_path(&s, 1); }
+    if second && method == 1255 { return append_path(&s, 2); }
+    if second && method == 1256 {
+        let mut reduced: Vec<u8> = vec_new();
+        return scalar_order(&s, &d, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1259 { return fill_path(&s, 0); }
+    if second && method == 1260 { return fill_path(&s, 1); }
+    if second && method == 1261 { return fill_path(&s, 2); }
+    if second && method == 1266 {
+        let mut reduced: Vec<u8> = vec_new();
+        return tracked_length(&s, 0, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1267 {
+        let mut reduced: Vec<u8> = vec_new();
+        return tracked_length(&s, 1, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1268 {
+        let mut reduced: Vec<u8> = vec_new();
+        return append_suffix(&s, false, &mut reduced);
+    }
+    if second && method == 1269 {
+        let mut reduced: Vec<u8> = vec_new();
+        return append_suffix(&s, true, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1270 {
+        let mut reduced: Vec<u8> = vec_new();
+        return search_path(&s, 0, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1271 {
+        let mut reduced: Vec<u8> = vec_new();
+        return search_path(&s, 1, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1272 {
+        let mut reduced: Vec<u8> = vec_new();
+        return search_path(&s, 2, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1273 {
+        let mut reduced: Vec<u8> = vec_new();
+        return search_path(&s, 3, &mut reduced);
+    }
+    if second && method == 1274 {
+        let mut reduced: Vec<u8> = vec_new();
+        return search_path(&s, 4, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1280 {
+        let mut reduced: Vec<u8> = vec_new();
+        return closed_u32_vector(&s, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1281 {
+        let mut reduced: Vec<u8> = vec_new();
+        return second_element(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1282 {
+        let mut reduced: Vec<u8> = vec_new();
+        return boolean_none(&s, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1283 { return record_forward(&s); }
+    if second && method == 1284 { return integer_domains(&s); }
+    if second && method == 1285 { return integer_matches(&s); }
+    if second && method >= 1286 && method <= 1289 { return integer_steps(&s, method - 1286); }
+    if second && method == 1275 { return closed_rows(&s, 0); }
+    if second && method == 1276 { return closed_rows(&s, 1); }
+    if second && method == 1277 { return closed_rows(&s, 2); }
+    if second && method == 1278 {
+        let mut reduced: Vec<u8> = vec_new();
+        return row_length(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1292 {
+        let mut reduced: Vec<u8> = vec_new();
+        return read_offsets(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1293 {
+        let mut reduced: Vec<u8> = vec_new();
+        return length_consequences(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1294 {
+        let mut reduced: Vec<u8> = vec_new();
+        return closed_stores(&s, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1300 {
+        let mut reduced: Vec<u8> = vec_new();
+        return read_projection_goal(&s, &d, true, &mut reduced) && projected_claim(&reduced);
+    }
+    if second && method == 1301 {
+        let mut reduced: Vec<u8> = vec_new();
+        return read_projection_goal(&s, &d, false, &mut reduced) && establish_statement(&reduced);
+    }
+    if second && method == 1302 {
+        let mut reduced: Vec<u8> = vec_new();
+        return read_projection_goal(&s, &d, false, &mut reduced) && model_truth(&reduced, &d);
+    }
+    if second && method >= 1303 && method <= 1305 { return closed_frame(&s, method - 1303); }
+    if second && method == 1306 { return integer_nonnegative(&s); }
+    if second && method >= 1307 && method <= 1311 { return integer_ranges(&s, method - 1307); }
+    if second && method >= 1312 && method <= 1315 { return natural_literals(&s, method - 1312); }
+    if second && method >= 1317 && method <= 1325 { return integer_relations(&s, method - 1317); }
+    if second && method == 1326 {
+        let mut reduced: Vec<u8> = vec_new();
+        return weaken_remainders(&s, &mut reduced) && projected_claim(&reduced);
+    }
     return method != 0 && method <= 1223 && selected_profile(&s, &d, method, 360);
 }
 
-fn payload_propose(s: &[u8], d: &[u8]) -> usize uses alloc {
+fn payload_propose(s: &[u8], d: &[u8], second: bool) -> usize uses alloc {
     let prior_code = selection_proposal(&s, &d, 360);
     if prior_code != 0 { return prior_code; }
-    if payload_selected(&s, &d, 1224) { return 1224; }
-    if payload_selected(&s, &d, 1225) { return 1225; }
-    if payload_selected(&s, &d, 1226) { return 1226; }
+    if payload_selected(&s, &d, 1224, second) { return 1224; }
+    if payload_selected(&s, &d, 1225, second) { return 1225; }
+    if payload_selected(&s, &d, 1226, second) { return 1226; }
+    if second && payload_selected(&s, &d, 1227, second) { return 1227; }
+    if second && payload_selected(&s, &d, 1228, second) { return 1228; }
+    if second && payload_selected(&s, &d, 1229, second) { return 1229; }
+    if second && payload_selected(&s, &d, 1230, second) { return 1230; }
+    if second && payload_selected(&s, &d, 1231, second) { return 1231; }
+    if second && payload_selected(&s, &d, 1232, second) { return 1232; }
+    if second && payload_selected(&s, &d, 1233, second) { return 1233; }
+    if second && payload_selected(&s, &d, 1234, second) { return 1234; }
+    if second && payload_selected(&s, &d, 1235, second) { return 1235; }
+    if second && payload_selected(&s, &d, 1236, second) { return 1236; }
+    if second && payload_selected(&s, &d, 1237, second) { return 1237; }
+    if second && payload_selected(&s, &d, 1238, second) { return 1238; }
+    if second && payload_selected(&s, &d, 1239, second) { return 1239; }
+    if second && payload_selected(&s, &d, 1240, second) { return 1240; }
+    if second && payload_selected(&s, &d, 1241, second) { return 1241; }
+    if second && payload_selected(&s, &d, 1242, second) { return 1242; }
+    if second && payload_selected(&s, &d, 1243, second) { return 1243; }
+    if second && payload_selected(&s, &d, 1244, second) { return 1244; }
+    if second && payload_selected(&s, &d, 1245, second) { return 1245; }
+    if second && payload_selected(&s, &d, 1246, second) { return 1246; }
+    if second && payload_selected(&s, &d, 1247, second) { return 1247; }
+    if second && payload_selected(&s, &d, 1248, second) { return 1248; }
+    if second && payload_selected(&s, &d, 1249, second) { return 1249; }
+    if second && payload_selected(&s, &d, 1250, second) { return 1250; }
+    if second && payload_selected(&s, &d, 1251, second) { return 1251; }
+    if second && payload_selected(&s, &d, 1253, second) { return 1253; }
+    if second && payload_selected(&s, &d, 1254, second) { return 1254; }
+    if second && payload_selected(&s, &d, 1255, second) { return 1255; }
+    if second && payload_selected(&s, &d, 1256, second) { return 1256; }
+    if second && payload_selected(&s, &d, 1259, second) { return 1259; }
+    if second && payload_selected(&s, &d, 1260, second) { return 1260; }
+    if second && payload_selected(&s, &d, 1261, second) { return 1261; }
+    if second && payload_selected(&s, &d, 1266, second) { return 1266; }
+    if second && payload_selected(&s, &d, 1267, second) { return 1267; }
+    if second && payload_selected(&s, &d, 1268, second) { return 1268; }
+    if second && payload_selected(&s, &d, 1269, second) { return 1269; }
+    if second && payload_selected(&s, &d, 1270, second) { return 1270; }
+    if second && payload_selected(&s, &d, 1271, second) { return 1271; }
+    if second && payload_selected(&s, &d, 1272, second) { return 1272; }
+    if second && payload_selected(&s, &d, 1273, second) { return 1273; }
+    if second && payload_selected(&s, &d, 1274, second) { return 1274; }
+    if second && payload_selected(&s, &d, 1280, second) { return 1280; }
+    if second && payload_selected(&s, &d, 1281, second) { return 1281; }
+    if second && payload_selected(&s, &d, 1282, second) { return 1282; }
+    if second && payload_selected(&s, &d, 1283, second) { return 1283; }
+    if second && payload_selected(&s, &d, 1284, second) { return 1284; }
+    if second && payload_selected(&s, &d, 1285, second) { return 1285; }
+    if second && payload_selected(&s, &d, 1286, second) { return 1286; }
+    if second && payload_selected(&s, &d, 1287, second) { return 1287; }
+    if second && payload_selected(&s, &d, 1288, second) { return 1288; }
+    if second && payload_selected(&s, &d, 1289, second) { return 1289; }
+    if second && payload_selected(&s, &d, 1275, second) { return 1275; }
+    if second && payload_selected(&s, &d, 1276, second) { return 1276; }
+    if second && payload_selected(&s, &d, 1277, second) { return 1277; }
+    if second && payload_selected(&s, &d, 1278, second) { return 1278; }
+    if second && payload_selected(&s, &d, 1292, second) { return 1292; }
+    if second && payload_selected(&s, &d, 1293, second) { return 1293; }
+    if second && payload_selected(&s, &d, 1294, second) { return 1294; }
+    if second && payload_selected(&s, &d, 1300, second) { return 1300; }
+    if second && payload_selected(&s, &d, 1301, second) { return 1301; }
+    if second && payload_selected(&s, &d, 1302, second) { return 1302; }
+    if second && payload_selected(&s, &d, 1303, second) { return 1303; }
+    if second && payload_selected(&s, &d, 1304, second) { return 1304; }
+    if second && payload_selected(&s, &d, 1305, second) { return 1305; }
+    if second && payload_selected(&s, &d, 1306, second) { return 1306; }
+    if second && payload_selected(&s, &d, 1307, second) { return 1307; }
+    if second && payload_selected(&s, &d, 1308, second) { return 1308; }
+    if second && payload_selected(&s, &d, 1309, second) { return 1309; }
+    if second && payload_selected(&s, &d, 1310, second) { return 1310; }
+    if second && payload_selected(&s, &d, 1311, second) { return 1311; }
+    if second && payload_selected(&s, &d, 1312, second) { return 1312; }
+    if second && payload_selected(&s, &d, 1313, second) { return 1313; }
+    if second && payload_selected(&s, &d, 1314, second) { return 1314; }
+    if second && payload_selected(&s, &d, 1315, second) { return 1315; }
+    if second && payload_selected(&s, &d, 1317, second) { return 1317; }
+    if second && payload_selected(&s, &d, 1318, second) { return 1318; }
+    if second && payload_selected(&s, &d, 1319, second) { return 1319; }
+    if second && payload_selected(&s, &d, 1320, second) { return 1320; }
+    if second && payload_selected(&s, &d, 1321, second) { return 1321; }
+    if second && payload_selected(&s, &d, 1322, second) { return 1322; }
+    if second && payload_selected(&s, &d, 1323, second) { return 1323; }
+    if second && payload_selected(&s, &d, 1324, second) { return 1324; }
+    if second && payload_selected(&s, &d, 1325, second) { return 1325; }
+    if second && payload_selected(&s, &d, 1326, second) { return 1326; }
     return 0;
 }
 
 // Each line, including its final newline, must equal the canonical
 // encoding of the independently reconstructed binding and method.
-fn payload_method(line: &[u8], base: &[u8], goal: &[u8], id: &[u8], suffix: &[u8]) -> usize uses alloc {
+fn payload_method(line: &[u8], base: &[u8], goal: &[u8], id: &[u8], suffix: &[u8], second: bool) -> usize uses alloc {
     if line.len() < 3 || line.len() > 2048 { return 0; }
     let prefix = witness_binding(&line, &base, &goal, &id);
-    let first = witness_text(&line, prefix, &suffix);
+    let mut first = witness_text(&line, prefix, &suffix);
+    // A qualified trait method has spaces around "as". The direct
+    // witness reader forbids spaces. Only payload v2 admits this
+    // grammar, with the exact prefix rebuilt from the source archive.
+    if second && prefix == line.len() && archive_method_id(&id) {
+        let mut header: Vec<u8> = vec_new();
+        if !selection_prefix(&base, &goal, &id, &suffix, &mut header) { return 0; }
+        first = witness_text(&line, 0, &header);
+    }
     let mut n: [u64; 1] = [0; 1];
     let end = witness_unsigned(&line, first, &mut n);
-    if end != line.len()-2 || n[0] == 0 || n[0] > 1226 || (n[0] > 438 && n[0] < 500) { return 0; }
+    let mut maximum = 1226u64;
+    if second { maximum = 1326; }
+    if end != line.len()-2 || n[0] == 0 || n[0] > maximum || (n[0] > 438 && n[0] < 500) { return 0; }
     let mut expected: Vec<u8> = vec_new();
     if !selection_emit(&base, &goal, &id, n[0] as usize, &suffix, &mut expected)
         || !bytes_equal(&line, &expected) { return 0; }
     return n[0] as usize;
 }
 
-fn payload_issue(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], out: &mut Vec<u8>) -> bool uses alloc, io {
+fn payload_issue(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], second: bool, out: &mut Vec<u8>) -> bool uses alloc, io {
     if first >= s.len() || out.len() != 0 { return false; }
     let mut i = first + 1;
     while i < s.len()
@@ -19838,7 +20738,7 @@ fn payload_issue(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8]
         if end <= name+1 || end >= s.len() { return false; }
         let mut goal: Vec<u8> = vec_new();
         if !archive_goal(&defs, &s[name+1..end], &mut goal) { return false; }
-        let method = payload_propose(&s[name+1..end], &s[0..first]);
+        let method = payload_propose(&s[name+1..end], &s[0..first], second);
         if !selection_emit(&base, &goal, &s[i..name], method, &suffix, &mut out) || out.len() > 16777216 {
             eprint_bytes(b"Cannot establish ");
             eprint_bytes(&s[i..name]);
@@ -19850,7 +20750,7 @@ fn payload_issue(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8]
     return out.len() > 0;
 }
 
-fn payload_replay(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], wire: &[u8]) -> bool uses alloc, io {
+fn payload_replay(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], second: bool, wire: &[u8]) -> bool uses alloc, io {
     if first >= s.len() || wire.len() == 0 || wire.len() > 16777216 { return false; }
     let mut i = first + 1;
     let mut pos: usize = 0;
@@ -19868,8 +20768,8 @@ fn payload_replay(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8
         if next <= pos || next >= wire.len() { return false; }
         let mut goal: Vec<u8> = vec_new();
         if !archive_goal(&defs, &s[name+1..end], &mut goal) { return false; }
-        let method = payload_method(&wire[pos..next+1], &base, &goal, &s[i..name], &suffix);
-        if method == 0 || !payload_selected(&s[name+1..end], &s[0..first], method) {
+        let method = payload_method(&wire[pos..next+1], &base, &goal, &s[i..name], &suffix, second);
+        if method == 0 || !payload_selected(&s[name+1..end], &s[0..first], method, second) {
             eprint_bytes(b"Cannot replay ");
             eprint_bytes(&s[i..name]);
             eprint_bytes(b"\n");
@@ -19881,7 +20781,7 @@ fn payload_replay(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8
     return pos == wire.len();
 }
 
-fn payload_source(root: &[u8], pin: &[u8], wire: &[u8], candidate: bool, issue: bool) -> u8 uses io, fs, alloc {
+fn payload_source(root: &[u8], pin: &[u8], wire: &[u8], action: &[u8], candidate: bool, issue: bool, second: bool) -> u8 uses io, fs, alloc {
     let mut log: Vec<u8> = vec_new();
     let mut input: Vec<u8> = vec_new();
     let mut claims: Vec<u8> = vec_new();
@@ -19889,8 +20789,10 @@ fn payload_source(root: &[u8], pin: &[u8], wire: &[u8], candidate: bool, issue: 
     let count = binary_claims(&input, &mut claims);
     if count == 0 { return 1; }
     let mut record: Vec<u8> = vec_new();
-    if !append_bytes(&mut record, b"makoto-source-payload/1 sha256:")
-        || !digest_append(&log, &mut record) || !append_bytes(&mut record, b" sha256:")
+    if second {
+        if !append_bytes(&mut record, b"makoto-source-payload/2 sha256:") { return 1; }
+    } else if !append_bytes(&mut record, b"makoto-source-payload/1 sha256:") { return 1; }
+    if !digest_append(&log, &mut record) || !append_bytes(&mut record, b" sha256:")
         || !digest_append(&input, &mut record) || !append_bytes(&mut record, b" sha256:")
         || !digest_append(&claims, &mut record) || !append_bytes(&mut record, b" ")
         || !put_decimal(&mut record, count) || !append_bytes(&mut record, b"\n") { return 1; }
@@ -19899,17 +20801,25 @@ fn payload_source(root: &[u8], pin: &[u8], wire: &[u8], candidate: bool, issue: 
     if first == 0 || first >= claims.len() { return 1; }
     let mut defs: Vec<u8> = vec_new();
     let mut base: Vec<u8> = vec_new();
-    let suffix = b"\"profile\":\"makoto-payload-selection/1\",\"method\":";
-    if !archive_digest(b"makoto.definitions.v1", &claims[0..first], &mut defs)
+    let mut suffix: Vec<u8> = vec_new();
+    if !archive_digest(b"makoto.definitions.v1", &claims[0..first], &mut defs) { return 1; }
+    if second {
+        if !append_bytes(&mut suffix, b"\"profile\":\"makoto-payload-selection/2\",\"method\":")
+            || !archive_digest(b"makoto.payload-selection.v2", &record, &mut base) { return 1; }
+    } else if !append_bytes(&mut suffix, b"\"profile\":\"makoto-payload-selection/1\",\"method\":")
         || !archive_digest(b"makoto.payload-selection.v1", &record, &mut base) { return 1; }
     if candidate || issue {
         let mut out: Vec<u8> = vec_new();
-        if wire.len() != 0 || !payload_issue(&claims, &base, first, &defs, &suffix, &mut out)
-            || !payload_replay(&claims, &base, first, &defs, &suffix, &out) { return 3; }
+        if wire.len() != 0 || !payload_issue(&claims, &base, first, &defs, &suffix, second, &mut out)
+            || !payload_replay(&claims, &base, first, &defs, &suffix, second, &out) { return 3; }
         if candidate { print_bytes(&record); } else { print_bytes(&out); }
         return 0;
     }
-    if !payload_replay(&claims, &base, first, &defs, &suffix, &wire) { return 1; }
+    if !payload_replay(&claims, &base, first, &defs, &suffix, second, &wire) { return 1; }
+    // Use the same input that produced the checked claims. Only a
+    // complete, ordered replay can release a translation.
+    if bytes_equal(&action, b"--build") { return compile(&input); }
+    if bytes_equal(&action, b"--build-checked") { return compile_checked(&input); }
     print_uint(count);
     print_str(" declared source payload proofs independently replayed.\n");
     return 0;
@@ -19923,10 +20833,13 @@ fn main() -> u8 uses io, env, fs, alloc {
     let mut package: Vec<u8> = vec_new();
     let mut mode: Vec<u8> = vec_new();
     if !argument(1, &mut mode) { return 2; }
-    let trial_payload = bytes_equal(&mode, b"source-payload-candidate-v1");
-    let issue_payload = bytes_equal(&mode, b"issue-payload-v1");
-    if trial_payload || issue_payload || bytes_equal(&mode, b"source-payload-v1") {
+    let second = bytes_equal(&mode, b"source-payload-candidate-v2") || bytes_equal(&mode, b"issue-payload-v2")
+        || bytes_equal(&mode, b"source-payload-v2");
+    let trial_payload = bytes_equal(&mode, b"source-payload-candidate-v1") || bytes_equal(&mode, b"source-payload-candidate-v2");
+    let issue_payload = bytes_equal(&mode, b"issue-payload-v1") || bytes_equal(&mode, b"issue-payload-v2");
+    if second || trial_payload || issue_payload || bytes_equal(&mode, b"source-payload-v1") {
         let mut wire: Vec<u8> = vec_new();
+        let mut action: Vec<u8> = vec_new();
         if !argument(2, &mut package) { return 2; }
         if trial_payload {
             if !argument_absent(3) { return 2; }
@@ -19936,11 +20849,15 @@ fn main() -> u8 uses io, env, fs, alloc {
             if issue_payload {
                 if !argument_absent(4) { return 2; }
             } else {
-                if !argument(4, &mut evidence) || !argument_absent(5) { return 2; }
+                if !argument(4, &mut evidence) { return 2; }
+                if !argument_absent(5) {
+                    if !argument(5, &mut action) || !argument_absent(6)
+                        || (!bytes_equal(&action, b"--build") && !bytes_equal(&action, b"--build-checked")) { return 2; }
+                }
                 if !read_file(&evidence, &mut wire) || wire.len() == 0 { return 1; }
             }
         }
-        return payload_source(&package, &pin, &wire, trial_payload, issue_payload);
+        return payload_source(&package, &pin, &wire, &action, trial_payload, issue_payload, second);
     }
     if bytes_equal(&mode, b"evidence-lock-v1") {
         if !argument(2, &mut package) || !argument(3, &mut path) || !argument_absent(4) { return 2; }
@@ -20222,65 +21139,19 @@ fn main() -> u8 uses io, env, fs, alloc {
         return 0;
     }
     let mut level = replay_level(&mode);
-    let selections = bytes_equal(&mode, b"replay-complete-v26");
-    let masks = bytes_equal(&mode, b"replay-complete-v25");
-    let measures = bytes_equal(&mode, b"replay-complete-v24");
-    let quotients = bytes_equal(&mode, b"replay-complete-v23");
-    let expanded = bytes_equal(&mode, b"replay-complete-v22");
-    let array_views = bytes_equal(&mode, b"replay-complete-v21");
-    let encodings = bytes_equal(&mode, b"replay-complete-v20");
-    let comparisons = bytes_equal(&mode, b"replay-complete-v19");
-    let roots = bytes_equal(&mode, b"replay-complete-v18");
-    let components = bytes_equal(&mode, b"replay-complete-v17");
-    let paired = bytes_equal(&mode, b"replay-complete-v16");
-    let classes = bytes_equal(&mode, b"replay-complete-v15");
-    let indices = bytes_equal(&mode, b"replay-complete-v14");
-    let products = bytes_equal(&mode, b"replay-complete-v13");
-    let lengths = bytes_equal(&mode, b"replay-complete-v12");
-    let decisions = bytes_equal(&mode, b"replay-complete-v11");
-    let forced = bytes_equal(&mode, b"replay-complete-v10");
-    let wide = bytes_equal(&mode, b"replay-complete-v9");
-    let repetitions = bytes_equal(&mode, b"replay-complete-v8");
-    let splits = bytes_equal(&mode, b"replay-complete-v7");
-    let scalars = bytes_equal(&mode, b"replay-complete-v6");
-    let implication = bytes_equal(&mode, b"replay-complete-v5");
-    let bytes = bytes_equal(&mode, b"replay-complete-v4");
-    let nested = bytes_equal(&mode, b"replay-complete-v3");
-    let sparse = bytes_equal(&mode, b"replay-complete-v2");
-    let complete = selections || masks || measures || quotients || expanded || array_views || encodings || comparisons || roots || components || paired || classes || indices || products || lengths || decisions || forced || wide || repetitions || splits || scalars || implication || bytes || nested || sparse || bytes_equal(&mode, b"replay-complete-v1");
-    if selections { level = 63; }
-    else if masks { level = 62; }
-    else if measures { level = 61; }
-    else if quotients { level = 60; }
-    else if expanded { level = 59; }
-    else if array_views { level = 58; }
-    else if encodings { level = 57; }
-    else if comparisons { level = 56; }
-    else if roots { level = 55; }
-    else if components { level = 54; }
-    else if paired { level = 53; }
-    else if classes { level = 52; }
-    else if indices { level = 51; }
-    else if products { level = 50; }
-    else if lengths { level = 49; }
-    else if decisions { level = 48; }
-    else if forced { level = 47; }
-    else if wide { level = 46; }
-    else if repetitions { level = 45; }
-    else if splits { level = 44; }
-    else if scalars { level = 43; }
-    else if implication { level = 42; }
-    else if bytes { level = 41; }
-    else if nested { level = 40; }
-    else if sparse { level = 34; }
-    else if complete { level = 33; }
+    let revision = profile_number(&mode, b"replay-complete-v", 36);
+    let complete = revision != 0;
+    // Levels 35 through 39 belong to other replay modes.
+    if revision == 1 { level = 33; }
+    if revision == 2 { level = 34; }
+    if revision >= 3 && revision <= 36 { level = revision + 37; }
     let replay: bool = level > 0 || bytes_equal(&mode, b"replay");
     let strict: bool = replay || bytes_equal(&mode, b"strict");
     let mut first: usize = 1;
     if strict { first = 2; }
     if !argument(first, &mut path) || !argument(first + 1, &mut pin) || !argument(first + 2, &mut binary)
         || !argument(first + 3, &mut evidence) || !argument(first + 4, &mut package) || !argument_absent(first + 5) {
-        eprint_bytes(b"usage: makoto-derive [strict|replay|replay-sliced|replay-countdown|replay-tree|replay-abstract|replay-focused|replay-context|replay-grounded|replay-cases|replay-frames|replay-classes|replay-splits|replay-range-frames|replay-class-components|replay-control|replay-infix|replay-quotient|replay-cuts|replay-observed-bytes|replay-implication-frames|replay-intro-leaves|replay-grounded-slices|replay-mixed-cases|replay-intro-classes|replay-premise-splits|replay-relational|replay-mixed-components|replay-slice-lengths|replay-observed-masks|replay-context-slices|replay-ordered-affine|replay-prepared-classes|replay-computed|replay-pruned|replay-grounded-cases|replay-bounded-components|replay-sliced-sums|replay-direct-cases|replay-control-components|replay-nested-premises|replay-complete-v1|replay-complete-v2|replay-complete-v3|replay-complete-v4|replay-complete-v5|replay-complete-v6|replay-complete-v7|replay-complete-v8|replay-complete-v9|replay-complete-v10|replay-complete-v11|replay-complete-v12|replay-complete-v13|replay-complete-v14|replay-complete-v15|replay-complete-v16|replay-complete-v17|replay-complete-v18|replay-complete-v19|replay-complete-v20|replay-complete-v21|replay-complete-v22|replay-complete-v23|replay-complete-v24|replay-complete-v25|replay-complete-v26] OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
+        eprint_bytes(b"usage: makoto-derive [strict|replay|replay-sliced|replay-countdown|replay-tree|replay-abstract|replay-focused|replay-context|replay-grounded|replay-cases|replay-frames|replay-classes|replay-splits|replay-range-frames|replay-class-components|replay-control|replay-infix|replay-quotient|replay-cuts|replay-observed-bytes|replay-implication-frames|replay-intro-leaves|replay-grounded-slices|replay-mixed-cases|replay-intro-classes|replay-premise-splits|replay-relational|replay-mixed-components|replay-slice-lengths|replay-observed-masks|replay-context-slices|replay-ordered-affine|replay-prepared-classes|replay-computed|replay-pruned|replay-grounded-cases|replay-bounded-components|replay-sliced-sums|replay-direct-cases|replay-control-components|replay-nested-premises|replay-complete-v1|replay-complete-v2|replay-complete-v3|replay-complete-v4|replay-complete-v5|replay-complete-v6|replay-complete-v7|replay-complete-v8|replay-complete-v9|replay-complete-v10|replay-complete-v11|replay-complete-v12|replay-complete-v13|replay-complete-v14|replay-complete-v15|replay-complete-v16|replay-complete-v17|replay-complete-v18|replay-complete-v19|replay-complete-v20|replay-complete-v21|replay-complete-v22|replay-complete-v23|replay-complete-v24|replay-complete-v25|replay-complete-v26|replay-complete-v27|replay-complete-v28|replay-complete-v29|replay-complete-v30|replay-complete-v31|replay-complete-v32|replay-complete-v33|replay-complete-v34|replay-complete-v35|replay-complete-v36] OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
         return 2;
     }
     let mut s: Vec<u8> = vec_new();

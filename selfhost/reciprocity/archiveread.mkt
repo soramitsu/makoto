@@ -1,0 +1,289 @@
+// Reflect the successful control flow of terms.mkt::run, declaration
+// and sort_level. Reject unsupported changes before emitting any HOL.
+// Call observations abstract reset, environment and arena operations,
+// optional fast-path qualification, and the implementations of callees.
+// The table passed to call is a ghost prefix reconstructed from rows.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+
+struct Sites { declaration: usize, run: usize, sort_level: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { declaration: 0, run: 0, sort_level: 0 };
+    if !matches(&s,&mut p,b"mod universe;mod levelread;mod graph;mod indcheck;mod boundary;mod joint;")
+        || !matches(&s,&mut p,b"use graph::Graph;use graph::Term;use graph::Decl;use universe::Levels;")
+        || !matches(&s,&mut p,b"const SORT:usize=1;const VAR:usize=2;const CST:usize=3;") {
+        return None;
+    }
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"declaration") {
+                if a.declaration != 0 { return None; }
+                a.declaration = p.at;
+            } else if same(&s[i..p.at],b"run") {
+                if a.run != 0 { return None; }
+                a.run = p.at;
+            } else if same(&s[i..p.at],b"sort_level") {
+                if a.sort_level != 0 { return None; }
+                a.sort_level = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.declaration == 0 || a.run == 0 || a.sort_level == 0 { return None; }
+    Some(a)
+}
+
+struct Program {
+    seal: usize, first: usize, second: usize, third: usize,
+    left: bool, right: bool, blocks: usize, start: usize, shift: bool,
+}
+fn tag(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at != i+1 || s[i] < 48 || s[i] > 57 { return None; }
+    Some((s[i]-48) as usize)
+}
+fn begin(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"0usize") { return Some(0usize); }
+    if matches(&s,&mut p,b"1usize") { return Some(1usize); }
+    if matches(&s,&mut p,b"2usize") { return Some(2usize); }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"ty") { return Some(true); }
+    if matches(&s,&mut p,b"value") { return Some(false); }
+    None
+}
+fn load(s: &[u8]) -> Option<Program> {
+    let pos = locate(&s)?;
+    let mut p = Scan { at: pos.sort_level };
+    if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"let ty = infer(&g,&mut l,&mut w,t,depth+1)?;") { return None; }
+    if !matches(&s,&mut p,b"let norm = head(&g,&mut l,&mut w,ty,depth+1)?;") { return None; }
+    if !matches(&s,&mut p,b"if kind(&w,norm) != SORT { w.site = t; w.got = norm; return None; }") { return None; }
+    if !matches(&s,&mut p,b"Some(first(&w,norm))") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = pos.declaration;
+    if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels, w: &mut Work, i: usize) -> Option<()> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"reset(&mut w,i);") { return None; }
+    if !matches(&s,&mut p,b"let d = graph::decl(&g,i);") { return None; }
+    if !matches(&s,&mut p,b"let env = symbol(&g,&mut l,&mut w,i)?;") { return None; }
+    if !matches(&s,&mut p,b"let ty = signature(&g,&mut l,&mut w,env)?;") { return None; }
+    if !matches(&s,&mut p,b"let s = sort_level(&g,&mut l,&mut w,ty,0)?;") { return None; }
+    if !matches(&s,&mut p,b"if d.tag ==") { return None; }
+    let seal = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    if !matches(&s,&mut p,b"let proposition = universe::equal(&l,s,0)?;") { return None; }
+    if !matches(&s,&mut p,b"if !proposition { return None; }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"if d.tag ==") { return None; }
+    let first = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"|| d.tag ==") { return None; }
+    let second = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"|| d.tag ==") { return None; }
+    let third = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    if !matches(&s,&mut p,b"let value = instantiate(&g,&mut l,&mut w,env,d.value,0)?;") { return None; }
+    if !matches(&s,&mut p,b"check(&g,&mut l,&mut w,") { return None; }
+    let left = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let right = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b",0)?;") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"Some(())") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = pos.run;
+    if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels) -> u8 uses alloc, io {") { return None; }
+    if !matches(&s,&mut p,b"let mut w = Work { data: vec_new(), slots: vec_new(), next: STRIDE, serial: 0,") { return None; }
+    if !matches(&s,&mut p,b"current: 0, fresh: 0, budget: 0, site: 0, want: 0, got: 0,") { return None; }
+    if !matches(&s,&mut p,b"naturals: 0, zero: 0, succ: 0, strings: 0, ops: [0usize;8], fast: [false;6], error: 0 };") { return None; }
+    if !matches(&s,&mut p,b"if initialize(&g,&mut w) == None { return 1; }") { return None; }
+    if !matches(&s,&mut p,b"if !boundary::validate(&g,&mut l) {") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"Unsupported primitive declaration\\n\");") { return None; }
+    if !matches(&s,&mut p,b"return 1;") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"let mut bodies = 0usize;") { return None; }
+    if !matches(&s,&mut p,b"let mark = universe::checkpoint(&l);") { return None; }
+    if !matches(&s,&mut p,b"for id in") { return None; }
+    let blocks = begin(&s,&mut p)?;
+    if !matches(&s,&mut p,b"..graph::blocks(&g){") { return None; }
+    if !matches(&s,&mut p,b"if universe::rewind(&mut l,mark) == None { return 1; }") { return None; }
+    if !matches(&s,&mut p,b"let code = indcheck::validate(&g,&mut l,id);") { return None; }
+    if !matches(&s,&mut p,b"let b = graph::block(&g,id);") { return None; }
+    if !matches(&s,&mut p,b"let family = b.first+b.nctors+b.nrecs;") { return None; }
+    if !matches(&s,&mut p,b"if (code != 0 && code != 9) || validate_block(&g,&mut l,&mut w,family,code == 9) == None {") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"Open inductive family \");") { return None; }
+    if !matches(&s,&mut p,b"print_name(&g,graph::decl(&g,family).name,32);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" shape \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(code as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" field check \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(w.error as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"\\n\");") { return None; }
+    if !matches(&s,&mut p,b"return 1;") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"for i in") { return None; }
+    let start = begin(&s,&mut p)?;
+    if !matches(&s,&mut p,b"..graph::decls(&g){") { return None; }
+    if !matches(&s,&mut p,b"if universe::rewind(&mut l,mark) == None { return 1; }") { return None; }
+    if !matches(&s,&mut p,b"let d = graph::decl(&g,i);") { return None; }
+    if !matches(&s,&mut p,b"if declaration(&g,&mut l,&mut w,i") { return None; }
+    let shift = matches(&s,&mut p,b"+1");
+    if !matches(&s,&mut p,b")==None{") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"Open term at declaration \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(i as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" \");") { return None; }
+    if !matches(&s,&mut p,b"print_name(&g,d.name,32);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" after \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(bodies as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" bodies. Nodes \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint((w.next/STRIDE) as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" reason \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(w.error as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" levels \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(universe::checkpoint(&l) as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"\\n\");") { return None; }
+    if !matches(&s,&mut p,b"if w.site != 0 { print_str(\"term \"); describe(&g,&w,w.site,8); print_str(\"\\n\"); }") { return None; }
+    if !matches(&s,&mut p,b"if w.want != 0 { print_str(\"expected \"); describe(&g,&w,w.want,9); print_str(\"\\n\"); }") { return None; }
+    if !matches(&s,&mut p,b"if w.got != 0 { print_str(\"inferred \"); describe(&g,&w,w.got,9); print_str(\"\\n\"); }") { return None; }
+    if !matches(&s,&mut p,b"return 1;") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"if d.tag >= 3 && d.tag <= 5 { bodies += 1; }") { return None; }
+    if !matches(&s,&mut p,b"if i%10000 == 0 {") { return None; }
+    if !matches(&s,&mut p,b"let mut total = [48u8;7];") { return None; }
+    if !matches(&s,&mut p,b"let mut n = i;") { return None; }
+    if !matches(&s,&mut p,b"let mut k = total.len();") { return None; }
+    if !matches(&s,&mut p,b"while n != 0 {") { return None; }
+    if !matches(&s,&mut p,b"k -= 1;") { return None; }
+    if !matches(&s,&mut p,b"total[k] = 48u8+((n%10) as u8);") { return None; }
+    if !matches(&s,&mut p,b"n /= 10;") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"eprint_bytes(&total[k..7]);") { return None; }
+    if !matches(&s,&mut p,b"eprint_bytes(b\" declarations checked\\n\");") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"for k in 0usize..6 {") { return None; }
+    if !matches(&s,&mut p,b"if i == w.ops[k] && d.tag == 3 && d.count == 0 && i+1 < graph::decls(&g) {") { return None; }
+    if !matches(&s,&mut p,b"reset(&mut w,i+1);") { return None; }
+    if !matches(&s,&mut p,b"let test = qualify(&g,&mut l,&mut w,k);") { return None; }
+    if !matches(&s,&mut p,b"w.fast[k] = test == Some(true);") { return None; }
+    if !matches(&s,&mut p,b"if !w.fast[k] { print_str(\"Generic reduction for \"); print_name(&g,d.name,32); print_str(\"\\n\"); }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    if !matches(&s,&mut p,b"print_str(\"Checked primitive signatures, \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint((graph::blocks(&g)-1) as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" inductive blocks and \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint(bodies as u64);") { return None; }
+    if !matches(&s,&mut p,b"print_str(\" declaration bodies. Scope and statement checks required.\\n\");") { return None; }
+    if !matches(&s,&mut p,b"0") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    Some(Program { seal: seal, first: first, second: second, third: third,
+        left: left, right: right, blocks: blocks, start: start, shift: shift })
+}
+
+fn number(n: usize) uses io {
+    for i in 0usize..n { print_str("(BiS "); }
+    print_str("BiZ");
+    for i in 0usize..n { print_str(")"); }
+}
+fn term(ty: bool) uses io {
+    if ty { print_str(" a"); } else { print_str(" x"); }
+}
+fn emit(p: &Program) uses io {
+    print_str("(def MaSeal (-> BiI Prop) (fn k BiI (BiEq k ");
+    number(p.seal);
+    print_str(")))\n(def MaBody (-> BiI Prop) (fn k BiI (Or (BiEq k ");
+    number(p.first);
+    print_str(") (Or (BiEq k ");
+    number(p.second);
+    print_str(") (BiEq k ");
+    number(p.third);
+    print_str(")))))\n");
+    print_str("(def MaCheck (-> KSig MsDecode MsWord MsWord MsAct)\n");
+    print_str("  (fn D KSig read MsDecode x MsWord a MsWord (MmCheck MsArchive D KNil read");
+    term(p.left);
+    term(p.right);
+    print_str(")))\n");
+    print_str("(def MaBlocks (-> (-> BiI Prop) BiI Prop) (fn ok (-> BiI Prop) n BiI\n");
+    print_str("  (Pi P (-> BiI Prop) (-> (P ");
+    number(p.blocks);
+    print_str(") (Pi i BiI (-> (P i) (ok i) (P (BiS i)))) (P n)))))\n");
+    print_str("(def MaWalk (-> (-> BiI KsTable Prop) (-> BiI KsTable KsTable Prop) KsTable BiI KsTable Prop)\n");
+    print_str("  (fn call (-> BiI KsTable Prop) update (-> BiI KsTable KsTable Prop) initial KsTable n BiI final KsTable\n");
+    print_str("    (Pi P (-> BiI KsTable Prop) (-> (P ");
+    number(p.start);
+    print_str(" initial)\n      (Pi i BiI T KsTable U KsTable (-> (P i T) (call ");
+    if p.shift { print_str("(BiS i)"); } else { print_str("i"); }
+    print_str(" T) (update i T U) (P (BiS i) U))) (P n final)))))\n");
+    print_str("(def MaEqual (-> UvExpr UvVec Prop)\n");
+    print_str("  (fn e UvExpr v UvVec\n");
+    print_str("    (Or (UgSame UvEZero e)\n");
+    print_str("      (Pi G Prop (-> (Pi lt UvOrder test UvSet\n");
+    print_str("        (-> UvFree (UvCases lt) (UvTransitive lt)\n");
+    print_str("            (UvRun lt test e UvEZero) (UvRun lt test UvEZero e) (UvAssignment v) G)) G)))))\n");
+    print_str("(def MaAction (-> BiI KT KT KsTable Prop)\n");
+    print_str("  (fn k BiI value KT ty KT T KsTable\n");
+    print_str("    (let D (KsLookup T)\n");
+    print_str("      (Pi G Prop (-> (Pi read MsDecode a MsWord x MsWord s MsState b MsWord u MsState\n");
+    print_str("          z MsWord v MsState e UvExpr env UvVec w MsState t MsState\n");
+    print_str("          (-> (MmReach D KNil read s)\n");
+    print_str("              (MmInfer D KNil read a s b u) (MmHead D KNil read b u z v)\n");
+    print_str("              (McSame (read v z) (KSort (e env)))\n");
+    print_str("              (-> (MaSeal k) (MaEqual e env))\n");
+    print_str("              (MmPath D KNil read v w) (McSame (read w a) ty)\n");
+    print_str("              (-> (MaBody k) (And (McSame (read w x) value) (MaCheck D read x a w t))) G)) G)))))\n");
+    print_str("(def MaBlock (-> (-> BiI Prop) (-> BiI Prop) (-> BiI Prop) (-> BiI Prop) BiI Prop)\n");
+    print_str("  (fn zero (-> BiI Prop) nine (-> BiI Prop) ordinary (-> BiI Prop) special (-> BiI Prop) i BiI\n");
+    print_str("    (Or (And (zero i) (ordinary i)) (And (nine i) (special i)))))\n");
+    print_str("(def MaRun (-> Prop Prop (-> BiI Prop) (-> BiI Prop) (-> BiI Prop) (-> BiI Prop) BiI\n");
+    print_str("      (-> BiI KsTable Prop) (-> BiI KsTable KsTable Prop) KsTable BiI KsTable Prop)\n");
+    print_str("  (fn init Prop boundary Prop zero (-> BiI Prop) nine (-> BiI Prop)\n");
+    print_str("      ordinary (-> BiI Prop) special (-> BiI Prop) blocks BiI\n");
+    print_str("      call (-> BiI KsTable Prop) update (-> BiI KsTable KsTable Prop)\n");
+    print_str("      base KsTable n BiI final KsTable\n");
+    print_str("    (And init (And boundary (And (MaBlocks (MaBlock zero nine ordinary special) blocks)\n");
+    print_str("                                (MaWalk call update base n final))))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match load(&s) {
+        Some(p) => { emit(&p); 0 },
+        None => { 1 },
+    }
+}
+
+#[test]
+fn exact_operands_and_tags() {
+    let mut p = Scan { at: 0 };
+    let s = b"1usize ty value 5 50";
+    assert begin(&s,&mut p) == Some(1usize);
+    assert operand(&s,&mut p) == Some(true);
+    assert operand(&s,&mut p) == Some(false);
+    assert tag(&s,&mut p) == Some(5usize);
+    assert tag(&s,&mut p) == None;
+    assert load(b"fn declaration(){} fn run(){}") == None;
+}

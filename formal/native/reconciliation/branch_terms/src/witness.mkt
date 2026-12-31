@@ -1,0 +1,275 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_array::array;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::bytes::equal;
+use std::bytes::find;
+use agenda::Request;
+use reader::Projection;
+
+fn observed(o: &[u8], d: &[u8], pos: &[usize], rows: &[Request]) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text,b"import BranchOperands\n\nnamespace NiuePay.BranchOperands.Observed\n");
+    put(&mut text,b"def rows : Nat → List (List Nat × Program × Program)\n");
+    let mut current = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= pos.len() { return None; }
+        let projected = reader::pair(&d,pos[i])?;
+        if projected.reason.len() != 0 { return None; }
+        if current != rows[i].tag {
+            if current != 0 { put(&mut text,b"]\n"); }
+            current = rows[i].tag;
+            put(&mut text,b"  | ");
+            number(&mut text,current);
+            put(&mut text,b" => [\n    ");
+        } else { put(&mut text,b",\n    "); }
+        let raw = std::json_value::encoded(&o,rows[i].args)?;
+        let args = std::json_text::spaced(&raw)?;
+        put(&mut text,b"(");
+        put(&mut text,&args);
+        put(&mut text,b",");
+        put(&mut text,&projected.sail);
+        put(&mut text,b",");
+        put(&mut text,&projected.generated);
+        put(&mut text,b")");
+    }
+    put(&mut text,b"]\n  | _ => []\nend NiuePay.BranchOperands.Observed\n");
+    finish(text)
+}
+
+fn controls() -> Writer uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import BranchOperandsRun\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"namespace NiuePay.BranchOperands.Controls\n");
+    put(&mut out,b"open Trajectory.Dispatch (Origin)\n");
+    put(&mut out,b"set_option maxRecDepth 65536\n");
+    put(&mut out,b"set_option maxHeartbeats 100000000\n");
+    put(&mut out,b"private def run (o : Origin) (pc : Nat) (u : Program) := do\n");
+    put(&mut out,b"  let es ← eval o (fun i => if i = 17 then 1 else 0) pc u\n");
+    put(&mut out,b"  BranchCalls.retire pc es\n");
+    put(&mut out,b"private def differs (req : SailFields.Call) (pc : Nat) (pair : Program × Program) : Bool :=\n");
+    put(&mut out,b"  [Origin.sail, Origin.generated].all fun o =>\n");
+    put(&mut out,b"    let bad := select o pair\n");
+    put(&mut out,b"    match lookup o req with\n");
+    put(&mut out,b"    | none => false\n");
+    put(&mut out,b"    | some good =>\n");
+    put(&mut out,b"      match run o pc good, run o pc bad with\n");
+    put(&mut out,b"      | some a, some b => decide (a ≠ b ∧ plan pc bad ≠ Body.branches pc req)\n");
+    put(&mut out,b"      | _, _ => false\n");
+    out
+}
+
+fn theorem(out: &mut Writer, o: &[u8], name: &[u8], row: &Request, pair: &Projection) -> Option<()> uses alloc {
+    let raw = std::json_value::encoded(&o,row.args)?;
+    let args = std::json_text::spaced(&raw)?;
+    put(&mut out,b"private def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Program × Program := (");
+    put(&mut out,&pair.sail);
+    put(&mut out,b",");
+    put(&mut out,&pair.generated);
+    put(&mut out,b")\ntheorem reject_");
+    put(&mut out,&name);
+    put(&mut out,b" :\n    (0x");
+    hexadecimal(&mut out,row.pc,0);
+    put(&mut out,b",0x");
+    hexadecimal(&mut out,row.word,0);
+    put(&mut out,b") ∈ HiddenRegisters.sites ∧\n");
+    for side in 0usize..2 {
+        put(&mut out,b"    Body.request .");
+        if side == 0 { put(&mut out,b"sail"); }
+        else { put(&mut out,b"generated"); }
+        put(&mut out,b" 0x");
+        hexadecimal(&mut out,row.word,0);
+        put(&mut out,b" = some (");
+        number(&mut out,row.tag);
+        put(&mut out,b",");
+        put(&mut out,&args);
+        put(&mut out,b") ∧\n");
+    }
+    put(&mut out,b"    differs (");
+    number(&mut out,row.tag);
+    put(&mut out,b",");
+    put(&mut out,&args);
+    put(&mut out,b") 0x");
+    hexadecimal(&mut out,row.pc,0);
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    put(&mut out,b" = true := by decide +kernel\n#print axioms reject_");
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn detail(o: &[u8], row: &Request, pair: &Projection, edit: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let mut programs: Vec<u8> = vec_new();
+    std::json_array::add(&mut programs,&pair.sail,true)?;
+    std::json_array::add(&mut programs,&pair.generated,true)?;
+    let changed = array(&programs)?;
+    let args = std::json_value::encoded(&o,row.args)?;
+    let request = agenda::key(row.tag,&args)?;
+    let edits = std::json_array::subarray(&edit,0,3,5)?;
+    add(&mut fields,b"changed",&changed,false)?;
+    add(&mut fields,b"edits",&edits,false)?;
+    add_unsigned(&mut fields,b"pc",row.pc)?;
+    add(&mut fields,b"request",&request,false)?;
+    add_unsigned(&mut fields,b"word",row.word)?;
+    object(&fields)
+}
+
+fn lookup(o: &[u8], rows: &[Request], edit: &[u8]) -> Option<usize> {
+    let tag = unsigned(&edit,item(&edit,0,1))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].tag == tag && same_encoded(&edit,item(&edit,0,2),&o,rows[i].args) { return Some(i); }
+    }
+    None
+}
+
+fn unchanged(d: &[u8], original: usize, revised: usize, a: &Projection, b: &Projection) -> bool {
+    let left = item(&d,original,0);
+    let right = item(&d,revised,0);
+    // The path counts, event histograms and independently produced
+    // templates must agree before an altered operand can be a witness.
+    std::json_value::same(&d,item(&d,left,1),item(&d,right,1)) &&
+    equal(&a.template,&b.template)
+}
+
+fn live(o: &[u8], d: &[u8], pos: &[usize], rows: &[Request]) -> Option<Vec<u8>> uses alloc {
+    let mut results: Vec<u8> = vec_new();
+    for i in 0usize..27 {
+        let edit = edits::mutation(i)?;
+        let slot = lookup(&o,&rows,&edit)?;
+        let id = 111+i;
+        if slot >= pos.len() { return None; }
+        let prior = reader::pair(&d,pos[slot])?;
+        if slot >= rows.len() || slot >= pos.len() || id >= pos.len() {
+            return None;
+        }
+        let changed = reader::pair(&d,pos[id])?;
+        if changed.reason.len() != 0 || !unchanged(&d,pos[slot],pos[id],&prior,&changed) ||
+           !equal(&changed.sail,&prior.sail) ||
+           !equal(&changed.generated,&prior.generated) { return None; }
+        let reason = string(&edit,item(&edit,0,5))?;
+        let args = std::json_value::encoded(&o,rows[slot].args)?;
+        let response = reader::features(&d,pos[id],rows[slot].tag,&args,&prior);
+        if response.accepted || !equal(&reason,&response.data) { return None; }
+        let name = string(&edit,item(&edit,0,0))?;
+        let side = edits::side(i)?;
+        let mut row: Vec<u8> = vec_new();
+        std::json_array::add(&mut row,&name,true)?;
+        std::json_array::add(&mut row,&side,true)?;
+        let result_pair = array(&row)?;
+        std::json_array::add(&mut results,&result_pair,false)?;
+    }
+    let cases = array(&results)?;
+    std::template::render_one(b"[20,@0@]",&cases)
+}
+
+fn definitions(o: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = field(&o,field(&o,0,b"definitions"),b"execution");
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 1usize..6 {
+        let key = std::decimal::digits(i as u64)?;
+        let name = agenda::routine(i as u64)?;
+        std::json_members::add_value(&mut hashes,&name,&o,field(&o,source,&key))?;
+    }
+    object(&hashes)
+}
+
+fn metadata(o: &[u8], version: &[u8], counts: &[u8], details: &[u8], refused: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut fields: Vec<u8> = vec_new();
+    let hashes = definitions(&o)?;
+    add(&mut fields,b"instrs64_sha256",b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8",true)?;
+    add(&mut fields,b"snapshot_sha256",b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e",true)?;
+    add(&mut fields,b"armv9_c_sha256",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",true)?;
+    add(&mut fields,b"z3",&version,true)?;
+    add(&mut fields,b"per_side",&counts,false)?;
+    add(&mut fields,b"execution",&hashes,false)?;
+    add(&mut fields,b"coordinated_edits",&details,false)?;
+    add(&mut fields,b"projection_rejections",&refused,false)?;
+    object(&fields)
+}
+
+pub fn render(o: &[u8], d: &[u8], changes: usize) -> Option<Vec<u8>> {
+    if changes != 0 && changes != 27 && changes != 35 { return None; }
+    if count(&d,0)? != 2 { return None; }
+    let version = string(&d,item(&d,0,0))?;
+    let pos = array_offsets(&d,item(&d,0,1))?;
+    if pos.len() != 111+changes { return None; }
+    let batch = agenda::reached(&o)?;
+    let totals = reader::baseline(&o,&batch,&d,&pos)?;
+    render_body(&o,&d,changes,&version,&pos,&batch,&totals)
+}
+
+fn render_body(o: &[u8], d: &[u8], changes: usize, version: &[u8],
+               pos: &[usize], rows: &[Request], totals: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if changes > 0 {
+        let verified = live(&o,&d,&pos,&rows)?;
+        if changes == 27 { return Some(verified); }
+    }
+    let lean = observed(&o,&d,&pos,&rows)?;
+    if changes == 0 {
+        let mut pair: Vec<u8> = vec_new();
+        std::json_array::add(&mut pair,&lean,true)?;
+        std::json_array::add(&mut pair,&totals,false)?;
+        return array(&pair);
+    }
+    let mut lines = controls();
+    let mut differences: Vec<u8> = vec_new();
+    let mut rejected: Vec<u8> = vec_new();
+    for i in 27usize..35 {
+        let edit = edits::mutation(i)?;
+        let slot = lookup(&o,&rows,&edit)?;
+        let id = 111+i;
+        if slot >= pos.len() { return None; }
+        let prior = reader::pair(&d,pos[slot])?;
+        if slot >= rows.len() || slot >= pos.len() || id >= pos.len() {
+            return None;
+        }
+        let wrong = reader::pair(&d,pos[id])?;
+        let name = string(&edit,item(&edit,0,0))?;
+        if i >= 31 {
+            let reason = string(&edit,item(&edit,0,5))?;
+            if wrong.reason.len() == 0 || find(&wrong.reason,&reason,0) >= wrong.reason.len() { return None; }
+            add(&mut rejected,&name,&wrong.reason,true)?;
+        } else {
+            if wrong.reason.len() != 0 || !unchanged(&d,pos[slot],pos[id],&prior,&wrong) ||
+               equal(&wrong.sail,&prior.sail) || equal(&wrong.generated,&prior.generated) ||
+               !is_value(&d,item(&d,pos[id],1),b"[]") { return None; }
+            theorem(&mut lines,&o,&name,&rows[slot],&wrong)?;
+            let record = detail(&o,&rows[slot],&wrong,&edit)?;
+            add(&mut differences,&name,&record,false)?;
+        }
+    }
+    put(&mut lines,b"end NiuePay.BranchOperands.Controls\n");
+    let theorems = finish(lines)?;
+    let changed = object(&differences)?;
+    let refused = object(&rejected)?;
+    let info = metadata(&o,&version,&totals,&changed,&refused)?;
+    let mut modules: Vec<u8> = vec_new();
+    add(&mut modules,b"BranchOperandsObserved",&lean,true)?;
+    add(&mut modules,b"BranchOperandsControls",&theorems,true)?;
+    let generated = object(&modules)?;
+    std::template::render_two(b"[@0@,@1@]",&generated,&info)
+}

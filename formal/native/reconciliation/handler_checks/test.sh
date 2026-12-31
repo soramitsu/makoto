@@ -6,9 +6,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/handler_checks
+    bin="$dir/handler_checks"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -59,10 +58,10 @@ site 0x45ff4 0xb50001c4 conditional 0x4602c
 site 0x45ffc 0xd0fffe69 page 0x13000
 site 0x46028 0x14000012 branch 0x46070
 site 0x46094 0x52800028 next 0x46098
-"$bin" rows image >rows
-test "$(digest rows)" = 8d802a39e6ab74e56961b92da7385bd8283156e912d6056234c41446eb7c6e0f
+"$bin" rows image >rows.out
+test "$(digest rows.out)" = 8d802a39e6ab74e56961b92da7385bd8283156e912d6056234c41446eb7c6e0f
 printf 'def sites : List Site := [\n  ' >header
-cat header rows >source
+cat header rows.out >source
 printf '#eval 0\n' >>source
 reject 'handler table module' table image source
 sed '2s/0x3084/0x3080/' source >repeated
@@ -97,10 +96,10 @@ changed_source HandlerMemory original edited original
 changed_source HandlerClosed original original edited
 
 # Compare both control sets to the live interpreter's recorded answers.
-"$bin" requests audit >audit
-"$bin" requests stack >stack
-test "$(digest audit)" = 8a3de5dde0b9749806f6187bbfbffc5c0d5f620523dc3d01e3f61abbb946ea33
-test "$(digest stack)" = d5977ddd491d014697855942db5e23b30965c2ed0e0b2a7f8ae3cac63687a57a
+"$bin" requests audit >audit.out
+"$bin" requests stack >stack.out
+test "$(digest audit.out)" = 8a3de5dde0b9749806f6187bbfbffc5c0d5f620523dc3d01e3f61abbb946ea33
+test "$(digest stack.out)" = d5977ddd491d014697855942db5e23b30965c2ed0e0b2a7f8ae3cac63687a57a
 printf '%s' '["handler coverage","handler edge","handler address","handler transfer count","handler register x18","handler register x10"]' >faults
 printf '%s' '["handler transfer type","handler transfer value","handler byte or lane"]' >spills
 "$bin" check audit faults >actual
@@ -109,4 +108,34 @@ cmp actual faults
 cmp actual spills
 reject 'unexpected handler rejection' check audit spills
 reject 'unexpected handler rejection' check stack faults
+# The steps include the seven cumulative stack depths, tagged register
+# operands and all 91 original successor PCs. Keep both mutation suites
+# distinct, even when the report itself is not requested by a caller.
+"$bin" steps >steps.json
+test "$(digest steps.json)" = 17b008412670bfcc79f7eef99fda9c7287a39e5e07c4cc881af92935bda12b4a
+"$bin" expected >expected.out
+test "$(digest expected.out)" = e2d2ba398d9e9ff5c696989c634f3fff409cc4723894841eb7a9823a0f829618
+jq -c .transfers steps.json >selected
+jq -c . plan |cmp - selected
+jq -n --slurpfile a faults --slurpfile b spills '[[8,53,608,418],$a[0],$b[0]]' >answers
+"$bin" report image "$here/observed.json" answers >report.out
+test "$(digest report.out)" = e601c7b849d65787084a317fbf8b524ec5211ba0769b05dde95f6dfdaec9d4a2
+for n in 1 2 3; do
+    jq --argjson n "$n" '.[:$n]' answers >partial
+    "$bin" report image "$here/observed.json" partial >report.out
+    jq -e --argjson n "$n" --slurpfile ref expected.out '
+        (del(.rejected,.stack_controls)==$ref[0]) and
+        ((.rejected|length)==(if $n>=2 then 6 else 0 end)) and
+        ((.stack_controls|length)==(if $n==3 then 3 else 0 end))' report.out >/dev/null
+done
+for n in 0 1 2 3; do
+    jq --argjson n "$n" '.[0][$n]+=1' answers >partial
+    reject 'handler inventory' report image "$here/observed.json" partial
+done
+for change in 'del(.[1][2])' '.[1][3]=null' '.[2]|=reverse' '.[2]=.[1]'; do
+    jq "$change" answers >partial
+    reject 'unexpected handler rejection' report image "$here/observed.json" partial
+done
+printf '[136392,[]]' >absent-ops
+reject 'handler coverage' report image absent-ops answers
 echo 'Checked 91 fetches, 1,468 sites, eight imports and nine handler controls.'

@@ -51,6 +51,12 @@ modules=$(sed -n 's/^mod \([a-z_]*\);$/\1/p' "$tmp/main.mkt")
 for name in $modules; do
     case $study:$name in
         writers:lex) cp "$root/selfhost/src/lex.mkt" "$tmp/"; continue ;;
+        writers:fold_plan|writers:fold_math|writers:fold_writer|writers:fold_cases)
+            cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
+        writers:counts|writers:subtrees|writers:length_record|writers:count_cases|writers:postorder|writers:direct)
+            cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
+        writers:threshold|writers:rollout|writers:affine|writers:blocks|writers:stamped|writers:materialize|writers:loops|writers:loop_cases)
+            cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
         writers:bindings|writers:record|writers:source|writers:lookup|writers:plan|writers:writer_tests|writers:probes)
             cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
         action:action|action:selection|action:support) cp "$here/action/$name.mkt" "$tmp/"; continue ;;

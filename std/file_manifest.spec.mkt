@@ -58,3 +58,46 @@ example verify(b".",b"{\"a/b\":\"\"}",true,4) admits false;
 example verify(b".",b"{\"../a\":\"x\"}",false,4) admits false;
 example verify(b".",b"{\"a\":\"x\",\"a\":\"y\"}",false,4) admits false;
 example verify(b".",b"{\"x\":0}",false,4) admits false;
+
+/// Parse SHA256SUMS lines with a lowercase digest, two spaces and an
+/// unescaped UTF-8 relative filename. Preserve spaces in names. Accept
+/// LF, CRLF or CR, including a final unterminated line. Reject duplicate
+/// paths, non-normal paths, blank lines and malformed digests. Return
+/// the same sorted JSON path map as tree without accessing the filesystem.
+pub fn sha256sums(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(doc) => doc.len() >= 2 && (text.len() == 0 || doc.len() > 2),
+        None => true,
+    };
+
+example sha256sums(b"") admits Some([123,125]);
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a b\r\n") admits Some([
+    123, 34, 97, 32, 98, 34, 58, 34, 101, 51, 98, 48, 99, 52, 52,
+    50, 57, 56, 102, 99, 49, 99, 49, 52, 57, 97, 102, 98, 102, 52,
+    99, 56, 57, 57, 54, 102, 98, 57, 50, 52, 50, 55, 97, 101, 52,
+    49, 101, 52, 54, 52, 57, 98, 57, 51, 52, 99, 97, 52, 57, 53,
+    57, 57, 49, 98, 55, 56, 53, 50, 98, 56, 53, 53, 34, 125
+]);
+example sha256sums(b"00  a\n") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *a") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ../a") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a") admits None;
+example sha256sums(b"\n") forbids Some([123,125]);
+
+/// Return a JSON array of [relative path, lowercase hex] pairs sorted by
+/// the UTF-8 bytes of each path. Preserve all content bytes, including
+/// line endings and empty files. Reject duplicate or non-normal names,
+/// non-regular files and reads exceeding the per-file byte limit.
+/// Keep the directory tree private while reading. file_snapshot rejects
+/// links in the final component and checks each file independently.
+pub fn hex_rows(root: &[u8], paths: &Vec<Vec<u8>>, limit: usize) -> Option<Vec<u8>>
+    uses alloc,fs
+    ensures match result { Some(rows) => root.len() > 0 && rows.len() >= 2, None => true, };
+
+example hex_rows(b".", [], 0) admits Some([91,93]);
+example hex_rows(b"", [], 0) admits None;
+example hex_rows(b".", [[97],[97]], 7) admits None;
+example hex_rows(b".", [[46,46,47,97]], 7) admits None;
+example hex_rows(b".", [[47,120]], 7) admits None;
+example hex_rows(b"", [], 7) forbids Some([91,93]);

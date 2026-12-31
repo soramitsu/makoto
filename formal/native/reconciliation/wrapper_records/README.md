@@ -13,6 +13,11 @@ both T16 compiler profiles, and changes to the archived and fresh runs.
 The [variant instructions](../top-variant.md) and [condition instructions](../thumb-condition.md)
 identify the external packets and the commands for replaying their reports.
 
+To check the [classifier](../exception_classes/README.md) inputs against
+an unpacked historical variant receipt, append `--class-archive "$receipt"`.
+This verifies the archived script and the current package and input
+adapter, then checks six changed files, manifest entries or source names.
+
 The [Makoto reader](src/main.mkt) verifies the archive file hashes and
 regenerates the binding tables from the recovered C and Sail bodies. It checks
 the two predicate tables, statement trees, instrumentation, helper arithmetic
@@ -22,7 +27,12 @@ object, setup links and observations, and reproduces the complete report.
 It checks the saved ABI in archive mode.
 
 The [reader list](readers.json) separates archived scripts from the current
-ones. Its SHA-256 is pinned in the reader. A changed file or an extra source
+ones. The dispatch list retains the issued Python reader hashes and
+checks the current Sail, [C](../dispatch_decode/README.md) and
+[predicate](../thumb_predicates/README.md) packages separately. The reset
+audit retains the original reader hashes and verifies the [new width
+reader](../thumb_width/README.md) and its host. The SHA-256 of the
+list is pinned in the reader. A changed file or an extra source
 in any listed package fails replay. The [depth check](../wrapper_depth/src/main.mkt)
 also reconstructs the specific edit that replaced the historical depth script.
 All packet directories must be private during the check.

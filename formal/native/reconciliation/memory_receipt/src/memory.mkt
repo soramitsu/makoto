@@ -1,0 +1,237 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+
+struct Part {
+    start: usize,
+    end: usize,
+}
+
+struct Trial {
+    input: Part,
+    states: Part,
+    events: Part,
+    common: bool,
+}
+
+struct Run {
+    input: Part,
+    states: Part,
+    events: Part,
+    data: Vec<u8>,
+    trials: Vec<Trial>,
+}
+
+fn stream(packet: &[u8], index: usize, start: usize) -> Option<Part> {
+    if index > 2 || start > packet.len() { return None; }
+    let n = load64(&packet,index*8);
+    if n == 0 || n > (packet.len()-start) as u64 { return None; }
+    if n as usize > packet.len()-start { return None; }
+    Some(Part { start:start, end:start+(n as usize) })
+}
+
+fn segment(doc: &[u8], fields: usize, key: &[u8], pos: usize, part: &Part, width: usize) -> Option<Part> uses alloc {
+    let pair = array_offsets(&doc,field(&doc,fields,&key))?;
+    if pair.len() != 2 || pos < part.start || pos > part.end || width == 0 { return None; }
+    let offset = unsigned(&doc,pair[0])?;
+    let n = unsigned(&doc,pair[1])?;
+    if offset != (pos-part.start) as u64 || n == 0 || n > (part.end-pos) as u64 { return None; }
+    let size = n as usize;
+    if size > part.end-pos || size%width != 0 { return None; }
+    Some(Part { start:pos,end:pos+size })
+}
+
+// The packet identity covers the independent trial generator's output,
+// including all Lean expressions. Check it before using these as source.
+// The two observers are compared separately and never enter this packet.
+fn parse(packet: &[u8]) -> Option<Run> uses alloc {
+    if packet.len() < 24 { return None; }
+    let input = stream(&packet,0,24)?;
+    let states = stream(&packet,1,input.end)?;
+    let events = stream(&packet,2,states.end)?;
+    if events.end >= packet.len() { return None; }
+    let pin = std::sha256::hex(&packet);
+    if !equal(&pin,b"cedc572477f60abe625269a40cb1ae89e5efc4746ad54b003d00d12425080979") { return None; }
+    let doc = std::json_text::compact(&packet[events.end..packet.len()])?;
+    let samples = array_offsets(&doc,field(&doc,0,b"samples"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"trials"))?;
+    if rows.len() != 3648 || samples.len() != 264 { return None; }
+    let mut trials: Vec<Trial> = vec_new();
+    let mut a = input.start;
+    let mut b = states.start;
+    let mut c = events.start;
+    for i in 0usize..3648 {
+        if i >= rows.len() { return None; }
+        let common = i < 1536;
+        let suite = field(&doc,rows[i],b"suite");
+        if common {
+            if !is_value(&doc,suite,b"\"common\"") { return None; }
+        } else if !is_value(&doc,suite,b"\"policy_only\"") { return None; }
+        let sample = field(&doc,rows[i],b"setup");
+        if !is_value(&doc,sample,b"null") {
+            if !common || unsigned(&doc,sample)? >= 264 { return None; }
+        }
+        let at = field(&doc,rows[i],b"offsets");
+        let req = segment(&doc,at,b"inputs.bin",a,&input,1)?;
+        let state = segment(&doc,at,b"states.bin",b,&states,650)?;
+        let access = segment(&doc,at,b"events.bin",c,&events,32)?;
+        a = req.end;
+        b = state.end;
+        c = access.end;
+        let ready = vec_try_reserve(&mut trials,1);
+        if !ready { return None; }
+        vec_push(&mut trials,Trial { input:req,states:state,events:access,common:common });
+    }
+    if a != input.end || b != states.end || c != events.end { return None; }
+    Some(Run { input:input,states:states,events:events,data:doc,trials:trials })
+}
+
+fn range(out: &mut Writer, part: &Part) uses alloc {
+    number(&mut out,part.start as u64);
+    put(&mut out,b",");
+    number(&mut out,part.end as u64);
+    put(&mut out,b"]");
+}
+
+fn report(out: &mut Writer, plan: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    // The matching mops_trials packet covers exactly 40 selectors with
+    // five argument positions and 12 (stage,size) pairs per selector.
+    put(&mut out,b",{\"calls\":40,\"positions\":200,\"opcodes\":480,\"samples\":264,\"combined\":");
+    put_json(&mut out,&plan,field(&plan,0,b"combined"))?;
+    put(&mut out,b",\"policy\":");
+    put_json(&mut out,&plan,field(&plan,0,b"policy"))?;
+    put(&mut out,b",\"previous\":");
+    put_json(&mut out,&plan,field(&plan,0,b"previous"))?;
+    put(&mut out,b",\"objects\":");
+    put_json(&mut out,&plan,field(&plan,0,b"objects"))?;
+    put(&mut out,b",\"links\":");
+    put_json(&mut out,&plan,field(&plan,0,b"links"))?;
+    put(&mut out,b",\"counts\":");
+    put_json(&mut out,&data,field(&data,0,b"counts"))?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn observed(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,field(&data,0,b"samples"))?;
+    if rows.len() != 264 { return None; }
+    put(&mut out,b"import IntegratedMemoryExtracted\nnamespace NiuePay.IntegratedMemory\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxHeartbeats 2000000\n");
+    put(&mut out,b"def observed (i : Input) (o : Option Writeback) := decide (generated i = o)\n");
+    for i in 0usize..264 {
+        if i >= rows.len() { return None; }
+        if i%16 == 0 {
+            put(&mut out,b"theorem batch");
+            number(&mut out,(i/16) as u64);
+            put(&mut out,b" :\n    (");
+        } else { put(&mut out,b" &&\n     "); }
+        let term = string(&data,rows[i])?;
+        put(&mut out,&term);
+        if i%16 == 15 || i == 263 {
+            put(&mut out,b") = true := by decide +kernel\n#print axioms batch");
+            number(&mut out,(i/16) as u64);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"end NiuePay.IntegratedMemory\n");
+    Some(())
+}
+
+pub fn prepare(profile: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 24 { return None; }
+    let run = parse(&packet)?;
+    let mut out = writer();
+    put(&mut out,b"[{\"inputs.bin\":[");
+    range(&mut out,&run.input);
+    put(&mut out,b",\"states.bin\":[");
+    range(&mut out,&run.states);
+    put(&mut out,b",\"events.bin\":[");
+    range(&mut out,&run.events);
+    put(&mut out,b"},");
+    put(&mut out,&run.data);
+    report(&mut out,&profile,&run.data)?;
+    put(&mut out,b",[");
+    for i in 0usize..run.trials.len() {
+        if i >= run.trials.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if run.trials[i].common {
+            put(&mut out,b"[\"combined\",");
+            range(&mut out,&run.trials[i].input);
+            put(&mut out,b",");
+        }
+        put(&mut out,b"[\"policy\",");
+        range(&mut out,&run.trials[i].input);
+    }
+    put(&mut out,b"]]\n");
+    observed(&mut out,&run.data)?;
+    finish(out)
+}
+
+fn sample(out: &mut Writer, data: &[u8], offset: usize) -> Option<()> uses alloc {
+    if offset > data.len() { return None; }
+    let stop = if data.len()-offset < 16 { data.len() } else { offset+16 };
+    if stop > data.len() || stop < offset { return None; }
+    hex_bytes(&mut out,&data[offset..stop],false);
+    Some(())
+}
+
+fn difference(out: &mut Writer, i: usize, policy: bool, k: usize, expected: &[u8], actual: &[u8]) -> Option<bool> uses alloc {
+    let at = match std::binary_diff::first_mismatch(&expected,&actual) {
+        None => { return Some(false); },
+        Some(pos) => pos,
+    };
+    if policy { put(&mut out,b"policy "); } else { put(&mut out,b"combined "); }
+    if k == 0 { put(&mut out,b"clean state"); }
+    else if k == 1 { put(&mut out,b"monitored state"); }
+    else { put(&mut out,b"access"); }
+    let width = if k == 2 { 32usize } else { 650usize };
+    if width == 0 { return None; }
+    put(&mut out,b" trial ");
+    number(&mut out,i as u64);
+    put(&mut out,b" record ");
+    number(&mut out,(at/width) as u64);
+    put(&mut out,b" offset ");
+    number(&mut out,(at%width) as u64);
+    put(&mut out,b" expected ");
+    sample(&mut out,&expected,at)?;
+    put(&mut out,b" got ");
+    sample(&mut out,&actual,at)?;
+    put(&mut out,b"\n");
+    Some(true)
+}
+
+pub fn compare(packet: &[u8], replies: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 24 { return None; }
+    let run = parse(&packet)?;
+    let mut out = writer();
+    let mut pos = 0usize;
+    for i in 0usize..run.trials.len() {
+        for j in 0usize..2 {
+            if i >= run.trials.len() { return None; }
+            if j == 0 && !run.trials[i].common { continue; }
+            for k in 0usize..3 {
+                if i >= run.trials.len() { return None; }
+                let reply = std::binary_frames::read(&replies,pos,8)?;
+                let a = if k == 2 { run.trials[i].events.start } else { run.trials[i].states.start };
+                let b = if k == 2 { run.trials[i].events.end } else { run.trials[i].states.end };
+                if b < a || b > packet.len() || reply.start > reply.end || reply.end > replies.len() { return None; }
+                let changed = difference(&mut out,i,j == 1,k,&packet[a..b],&replies[reply.start..reply.end])?;
+                if changed { return finish(out); }
+                pos = reply.end;
+            }
+        }
+    }
+    if pos != replies.len() { return None; }
+    finish(out)
+}

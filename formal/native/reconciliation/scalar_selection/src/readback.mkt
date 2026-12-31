@@ -1,0 +1,80 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json_object::index;
+use std::json_value::same;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_string::encode_ascii;
+use std::bytes::equal;
+use std::sha256::hex;
+
+// Input rows are [parameters, source text, generated text, Sail projection,
+// C projection, previous projection]. The two projections are read anew.
+pub fn join(doc: &[u8]) -> Option<Vec<u8>> {
+    let targets = index(&doc,item(&doc,0,0))?;
+    let inputs = index(&doc,item(&doc,0,1))?;
+    if targets.keys.len() != 127 || inputs.keys.len() != 127 { return None; }
+    let mut wire = writer();
+    let mut identity = writer();
+    put(&mut wire,b"[");
+    put(&mut identity,b"{");
+    for i in 0usize..127 {
+        if i >= targets.keys.len() || i >= inputs.keys.len() { return None; }
+        let start = targets.keys[i].start;
+        let end = targets.keys[i].end;
+        let a = inputs.keys[i].start;
+        let b = inputs.keys[i].end;
+        if start >= end || end > targets.names.len() || a >= b || b > inputs.names.len() ||
+           !equal(&targets.names[start..end],&inputs.names[a..b]) { return None; }
+        let label = encode_ascii(&targets.names[start..end])?;
+        let row = inputs.keys[i].value;
+        let params = item(&doc,row,0);
+        let terms = item(&doc,row,3);
+        if count(&doc,row)? != 6 || !same(&doc,terms,item(&doc,row,4)) ||
+           !same(&doc,terms,item(&doc,row,5)) { return None; }
+        let sail = string(&doc,item(&doc,row,1))?;
+        let c = string(&doc,item(&doc,row,2))?;
+        let trace = encoded(&doc,terms)?;
+        let line = std::bytes::concat(&trace,b"\n")?;
+        let hs = hex(&sail);
+        let hc = hex(&c);
+        let hp = hex(&line);
+        if i > 0 {
+            put(&mut identity,b",");
+            put(&mut wire,b",");
+        }
+        put(&mut identity,&label);
+        put(&mut identity,b":{\"ordinal\":");
+        number(&mut identity,i as u64);
+        put(&mut identity,b",\"row\":");
+        put_json(&mut identity,&doc,targets.keys[i].value)?;
+        put(&mut identity,b",\"sail\":\"");
+        put(&mut identity,&hs);
+        put(&mut identity,b"\",\"c\":\"");
+        put(&mut identity,&hc);
+        put(&mut identity,b"\",\"params\":");
+        put_json(&mut identity,&doc,params)?;
+        put(&mut identity,b",\"projection\":\"");
+        put(&mut identity,&hp);
+        put(&mut identity,b"\"}");
+        put(&mut wire,b"[");
+        put(&mut wire,&label);
+        put(&mut wire,b",");
+        put_json(&mut wire,&doc,params)?;
+        put(&mut wire,b",");
+        put(&mut wire,&trace);
+        put(&mut wire,b"]");
+    }
+    put(&mut wire,b"]\n");
+    put(&mut identity,b"}\n");
+    let rows = finish(wire)?;
+    put(&mut identity,&rows);
+    let raw = finish(identity)?;
+    if raw.len() <= 5 { return None; }
+    Some(raw)
+}

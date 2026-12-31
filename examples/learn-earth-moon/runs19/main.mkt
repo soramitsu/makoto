@@ -1,0 +1,424 @@
+// Triangle-free D on 18 vertices with independence number at most eight.
+// Choose a vertex v of degree eight. Its neighborhood I is independent.
+// H consists of the other nine vertices. Store the rows of the I-H cut
+// in order of decreasing size. Each is an independent set of H.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(m:usize)->usize {
+    let mut x=m;
+    let mut c=0usize;
+    while x!=0 {x=x&(x-1);c+=1;}
+    c
+}
+fn free(h:&[usize],s:usize)->bool {
+    for i in 0usize..9 {
+        if (s&bit(i))!=0 && (h[i]&s)!=0 {return false;}
+    }
+    true
+}
+fn pos(b:usize)->usize {
+    let mut i=0usize;
+    while bit(i)!=b {i+=1;}
+    i
+}
+fn independent(d:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    let mut t=s;
+    while size(t)>=k {
+        let a=t^(t&(t-1)); t=t^a;
+        if independent(&d,t&(262143^d[pos(a)]),k-1) {return true;}
+    }
+    false
+}
+fn avoid(d:&[usize],live:usize,rest:usize,need:usize,all:usize)->bool {
+    // Try an independent set of the complement after completing any
+    // proper subset of the five special vertices into a clique.
+    let left=size(live);
+    if left>need || (left==need && (live&all)!=all) {return true;}
+    if need==0 {return false;}
+    let mut t=rest;
+    while left+size(t)>=need && t!=0 {
+        let v=t^(t&(t-1));t=t^v;
+        let mask=262143^d[pos(v)];
+        if avoid(&d,live&mask,t&mask,need-1,all) {return true;}
+    }
+    false
+}
+fn matching(d:&[usize],s:usize)->bool {
+    if s==0 {return true;}
+    let mut x=s;
+    let mut a=0usize;
+    let mut opts=0usize;
+    let mut low=19usize;
+    while x!=0 {
+        let v=x^(x&(x-1));x=x^v;
+        let w=d[pos(v)]&s;
+        if w==0 {return false;}
+        if size(w)<low {low=size(w);a=v;opts=w;}
+    }
+    while opts!=0 {
+        let b=opts^(opts&(opts-1));opts=opts^b;
+        if matching(&d,s^a^b) {return true;}
+    }
+    false
+}
+// Missing w must be paired to h in every matching that uses
+// any one of bc, ae or ag. Seek a witness against each choice.
+fn forced(d:&[usize],y:usize,a:usize,b:usize,c:usize,e:usize,g:usize)->bool {
+    let mut choices=262143^y;
+    while choices!=0 {
+        let w=choices^(choices&(choices-1));choices=choices^w;
+        let mut options=d[pos(w)]&(262143^(a|b|c|e|g));
+        while options!=0 {
+            let h=options^(options&(options-1));options=options^h;
+            if (d[pos(h)]&(b|e|g))!=0 {continue;}
+            let mut pairs=[0usize;3];pairs[0]=b|c;pairs[1]=a|e;pairs[2]=a|g;
+            let mut ok=true;
+            for i in 0usize..3 {
+                let rest=262143^(pairs[i]|w);
+                let mut alt=d[pos(w)]&(rest^h);
+                while alt!=0 {
+                    let t=alt^(alt&(alt-1));alt=alt^t;
+                    if matching(&d,rest^t) {ok=false;break;}
+                }
+                if !ok {break;}
+            }
+            if ok {return true;}
+        }
+    }
+    false
+}
+// Only assign the first unassigned copy of identical open neighborhoods.
+fn twin(d:&[usize],i:usize,assigned:usize)->bool {
+    for j in 0usize..i {if (bit(j)&assigned)==0 && d[j]==d[i] {return true;}}
+    false
+}
+// Vertex a is a leaf and b has degree two in the first layer.
+// The marked walk is h b a b h e c g. Edges of this walk
+// cannot be used in the second plane triangulation.
+// With one exceptional neighbor the whole rest of the sphere lies
+// inside the triangle formed by it and two consecutive common neighbors.
+fn path(next:&[usize],s:usize,at:usize,end:usize)->bool {
+    if s==0 {return (next[at]&end)!=0;}
+    let mut t=next[at]&s;
+    while t!=0 {
+        let a=t^(t&(t-1)); t=t^a;
+        if path(&next,s^a,pos(a),end) {return true;}
+    }
+    false
+}
+fn add(red:&mut [usize],a:usize,b:usize) {
+    red[pos(a)]=red[pos(a)]|b;red[pos(b)]=red[pos(b)]|a;
+}
+// Seek a forced red K3,3 or a missing link around an interior vertex.
+// next contains possible red edges, including all forced red edges
+// among non-poles. Only those edges can occur in the links we test.
+fn viable(red:&[usize],next:&[usize],inside:usize)->bool {
+    for v in 0usize..19 {
+        let x=red[v];
+        if size(x)<3 {continue;}
+        for w in 0usize..v {
+            let y=x&red[w];
+            if size(y)<3 {continue;}
+            for j in 0usize..w {if size(red[j]&y)>=3 {return false;}}
+        }
+        if (bit(v)&inside)==0 {continue;}
+        for j in 0usize..19 {
+            if (x&bit(j))!=0 && size(x&next[j])<2 {return false;}
+        }
+        let root=x^(x&(x-1));
+        if !path(&next,x^root,pos(root),root) {return false;}
+    }
+    true
+}
+// Make a path from endpoints i to j through all the other
+// common neighbors, completing the blue cycle with the edge ij.
+fn cycle(g:&[usize],common:usize,i:usize,j:usize,tags:&[usize],
+         left:usize,prev:usize,order:&mut [usize],k:usize)->bool {
+    if left!=0 {
+        let mut avail=left&g[pos(prev)];
+        while avail!=0 {
+            let a=avail^(avail&(avail-1));avail=avail^a;
+            order[k]=a;
+            if cycle(&g,common,i,j,&tags,left^a,a,&mut order,k+1) {return true;}
+        }
+        return false;
+    }
+    if (g[pos(prev)]&j)==0 {return false;}
+    order[k]=j;
+    // tags holds h, both poles, e, g, c and the exclusive neighbor.
+    // The common neighbors except i and j have blue degree exactly four.
+    let mut red=[0usize;19];
+    let mut available=[0usize;19];
+    let mut used=[0usize;19];
+    for t in 0usize..k {add(&mut used,order[t],order[t+1]);}
+    add(&mut used,i,j);
+    let u=common^(i|j);
+    for v in 0usize..19 {
+        let mut known=used[v];
+        if bit(v)==i || bit(v)==j {known=known|tags[5];}
+        if bit(v)==tags[5] {known=known|i|j;}
+        available[v]=g[v]&(524287^(known|tags[1]));
+        red[v]=if (bit(v)&u)!=0 {available[v]} else {available[v]&u};
+    }
+    add(&mut red,tags[0],tags[2]);add(&mut red,tags[0],tags[3]);
+    add(&mut red,tags[4],tags[2]);add(&mut red,tags[4],tags[3]);
+    viable(&red,&available,u)
+}
+fn sector(d:&[usize],y:usize,a:usize,b:usize,h:usize,c:usize,e:usize,g:usize,
+          common:usize,single:usize)->bool {
+    let k=size(common);
+    if k<3 || size(single)>1 {return true;}
+    if single==0 {return false;}
+    let mut graph=[0usize;19];
+    for i in 0usize..18 {
+        graph[i]=262143^(d[i]|bit(i));
+        if (y&bit(i))==0 {graph[i]=graph[i]|bit(18);}
+    }
+    graph[18]=262143^y;
+    let mut allowed=[0usize;19];
+    for i in 0usize..19 {
+        let mut z=graph[i];
+        if (bit(i)&(h|c))!=0 {z=z&(524287^(e|g));}
+        if (bit(i)&(e|g))!=0 {z=z&(524287^(h|c));}
+        allowed[i]=z;
+    }
+    let x=pos(single);
+    let mut f=common&allowed[x];
+    while f!=0 {
+        let i=f^(f&(f-1));f=f^i;
+        let mut t=f&allowed[pos(i)];
+        while t!=0 {
+            let j=t^(t&(t-1));t=t^j;
+            let u=common^(i|j);
+            let mut order=[0usize;18];order[0]=i;
+            let mut tags=[0usize;6];tags[5]=single;tags[0]=h;tags[1]=a|b;
+            tags[2]=e;tags[3]=g;tags[4]=c;
+            if cycle(&graph,common,i,j,&tags,u,i,&mut order,1) {return true;}
+        }
+    }
+    false
+}
+fn layer(d:&[usize],y:usize,a:usize,b:usize,c:usize,e:usize,g:usize)->bool {
+    let mut choices=262143^y;
+    while choices!=0 {
+        let h=choices^(choices&(choices-1));choices=choices^h;
+        if twin(&d,pos(h),y) || (d[pos(h)]&(b|e|g))!=0 || (d[pos(h)]|y|h)==262143 {continue;}
+        let left=262143^(d[pos(a)]|a|b);
+        let right=262143^(d[pos(b)]|a|b|h);
+        let common=left&right;
+        if !sector(&d,y,a,b,h,c,e,g,common,left^right) {continue;}
+        return true;
+    }
+    false
+}
+// a,b,c,e,g are inside Y. The only possible missing edges on the
+// marked five go from {a,b} to {c,e,g}. Require bc,ae,ag missing.
+fn rings(d:&[usize],live:usize,z:usize,check:bool)->bool {
+    let mut origins=live;
+    while origins!=0 {
+        let a=origins^(origins&(origins-1));origins=origins^a;
+        if twin(&d,pos(a),z) {continue;}
+        let u=d[pos(a)]&live;
+        if size(u)<2 {continue;}
+        let mut others=live^(u|a);
+        while others!=0 {
+            let b=others^(others&(others-1));others=others^b;
+            if twin(&d,pos(b),z|a) {continue;}
+            let v=d[pos(b)]&live;
+            if v==0 || size(u|v)<3 {continue;}
+            let mut m=v;
+            while m!=0 {
+                let c=m^(m&(m-1));m=m^c;
+                if twin(&d,pos(c),z|a|b) {continue;}
+                let mut t=u&(262143^(d[pos(c)]|c));
+                while size(t)>=2 {
+                    let e=t^(t&(t-1)); t=t^e;
+                    if twin(&d,pos(e),z|a|b|c) {continue;}
+                    let mut f=t;
+                    while f!=0 {
+                        let g=f^(f&(f-1)); f=f^g;
+                        if twin(&d,pos(g),z|a|b|c|e) {continue;}
+                        let y=z|a|b|c|e|g;
+                        if !independent(&d,262143^y,8) && !avoid(&d,y,262143^y,9,y^z) {
+                            if !check || forced(&d,y,a,b,c,e,g) || layer(&d,y,a,b,c,e,g) {return true;}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+// z holds the extra vertices of Y, isolated in D[Y].
+fn extras(d:&[usize],live:usize,options:usize,z:usize,k:usize,check:bool)->bool {
+    if k==0 {return rings(&d,live,z,check);}
+    if size(live)<5+k {return false;}
+    let mut t=options;
+    while size(t)>=k {
+        let a=t^(t&(t-1));t=t^a;
+        if twin(&d,pos(a),z) {continue;}
+        let rest=live&(262143^(d[pos(a)]|a));
+        if extras(&d,rest,t&rest,z|a,k-1,check) {return true;}
+    }
+    false
+}
+fn look(h:&[usize],rows:&[usize],e:usize,out:&mut [usize]) {
+    let mut d=[0usize;18];
+    for i in 0usize..9 {d[i]=h[i];}
+    for i in 0usize..8 {
+        d[9+i]=rows[i]|bit(17);
+        d[17]=d[17]|bit(9+i);
+        for j in 0usize..9 {if (rows[i]&bit(j))!=0 {d[j]=d[j]|bit(9+i);}}
+    }
+    assert e<=69;
+    if extras(&d,262143,262143,0,69-e,false) {
+        out[e+10]+=1;
+        if extras(&d,262143,262143,0,69-e,true) {out[e+20]+=1;}
+    }
+}
+fn rowsearch(h:&[usize],sets:&[usize],used:&mut [usize],rows:&mut [usize],
+             pos:usize,start:usize,remain:usize,out:&mut [usize]) {
+    if pos==8 {
+        // Alpha test for an independent subset of H plus vertices of I.
+        for i in 0usize..sets.len() {
+            let m=sets[i];
+            let needed=size(m);
+            let mut adjacent=0usize;
+            for j in 0usize..8 {if (m&rows[j])!=0 {adjacent+=1;}}
+            if adjacent<needed {return;}
+        }
+        let mut e=0usize;
+        for i in 0usize..9 {e+=size(h[i]);}
+        e=e/2+8;
+        for j in 0usize..8 {e+=size(rows[j]);}
+        out[e]+=1;look(&h,&rows,e,&mut out);
+        return;
+    }
+    let mut cap=0usize;
+    for i in 0usize..9 {
+        let left=8-size(h[i])-used[i];
+        cap+=if left<8-pos {left} else {8-pos};
+    }
+    if cap<remain {return;}
+    for j in start..sets.len() {
+        let s=sets[j];
+        let count=size(s);
+        if count*(8-pos)<remain {break;}
+        let mut ok=true;
+        for i in 0usize..9 {
+            if (s&bit(i))!=0 && used[i]+size(h[i])>=8 {ok=false;break;}
+        }
+        if !ok {continue;}
+        rows[pos]=s;
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]+=1;}}
+        rowsearch(&h,&sets,&mut used,&mut rows,pos+1,j,if remain<count {0usize} else {remain-count},&mut out);
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]-=1;}}
+    }
+}
+fn complete(h:&[usize],e:usize,bound:usize,out:&mut [usize]) {
+    out[0]+=1;
+    let mut sets=[0usize;512];
+    let mut n=0usize;
+    for i in 0usize..512 {
+        if free(&h,i) {
+            if size(i)>7 {return;}
+            let mut j=n;
+            while j>0 && size(sets[j-1])<size(i) {sets[j]=sets[j-1];j-=1;}
+            sets[j]=i;n+=1;
+        }
+    }
+    if 8+e+8*size(sets[0])<bound {return;}
+    out[1]+=1;
+    let mut used=[0usize;9];
+    let mut rows=[0usize;8];
+    rowsearch(&h,&sets[0..n],&mut used,&mut rows,0,0,bound-8-e,&mut out);
+}
+// Earlier rows partition future vertices by their previous adjacency
+// vectors. Within each cell place neighbors of the new vertex first.
+// At each step choose a vertex of maximum degree in the first cell.
+fn enumerate(h:&mut [usize],i:usize,e:usize,bound:usize,out:&mut [usize]) {
+    if i==9 {complete(&h,e,bound,&mut out);return;}
+    let mut cap=8usize;
+    for j in 0usize..i {
+        if (h[i]&(bit(j)-1))==(h[j]&(bit(j)-1)) && size(h[j])<cap {cap=size(h[j]);}
+    }
+    for mask in 0usize..bit(8-i) {
+        let add=mask*bit(i+1);
+        let extra=size(mask);
+        if extra+size(h[i])>cap || e+extra>80-bound {continue;}
+        let mut ok=true;
+        for j in i+1..9 {
+            if (add&bit(j))==0 {continue;}
+            if (h[i]&h[j])!=0 || (j>i+1 && h[j]==h[j-1] && (add&bit(j-1))==0) {ok=false;break;}
+        }
+        if !ok {continue;}
+        h[i]=h[i]|add;
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]|bit(i);}}
+        enumerate(&mut h,i+1,e+extra,bound,&mut out);
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]^bit(i);}}
+        h[i]=h[i]^add;
+    }
+}
+fn main()->u8 uses io {
+    let mut h=[0usize;9];
+    let mut counts=[0usize;100];
+    enumerate(&mut h,0,0,65,&mut counts);
+    let total=[25718usize,2660,198,9,0];
+    let placed=[59usize,198,196,9,0];
+    assert counts[0]==6698 && counts[1]==805;
+    print_str("# H ");print_uint(counts[0] as u64);print_str(" ");
+    print_uint(counts[1] as u64);println();
+    print_str("# edges representations placed survivors");println();
+    for i in 65usize..70 {
+        assert counts[i]==total[i-65] && counts[i+10]==placed[i-65];
+        print_uint(i as u64);print_str(" ");print_uint(counts[i] as u64);
+        print_str(" ");print_uint(counts[i+10] as u64);
+        print_str(" ");print_uint(counts[i+20] as u64);println();
+        assert counts[i+20]==0;
+    }
+    0
+}
+#[test]
+fn matching_controls() {
+    let mut d=[0usize;19];
+    add(&mut d,1,2);add(&mut d,2,4);add(&mut d,2,8);
+    assert !matching(&d,15) && matching(&d,6);
+    assert twin(&d,2,0) && !twin(&d,2,1);
+    add(&mut d,4,8);
+    assert matching(&d,15) && !twin(&d,2,0);
+    assert independent(&d,15,2) && !independent(&d,15,3);
+    assert !avoid(&d,31,0,5,31) && avoid(&d,31,0,4,31);
+    assert avoid(&d,31,32,5,31) && !avoid(&d,31,32,6,31);
+}
+#[test]
+fn layer_controls() {
+    let mut red=[0usize;19];
+    add(&mut red,1,2);add(&mut red,1,4);add(&mut red,1,8);
+    add(&mut red,2,4);add(&mut red,4,8);
+    assert !viable(&red,&red,1);
+    add(&mut red,2,8);
+    assert viable(&red,&red,1);
+    for i in 1usize..4 {
+        add(&mut red,16,bit(i));add(&mut red,32,bit(i));
+    }
+    assert !viable(&red,&red,0);
+}
+#[test]
+fn dense_control() {
+    // Blow up a five-cycle by (6,4,2,2,4).
+    let mut d=[0usize;18];
+    let ends=[0usize,6,10,12,14,18];
+    let mut edges=0usize;
+    for i in 0usize..5 {
+        let j=(i+1)%5;
+        for a in ends[i]..ends[i+1] {
+            for b in ends[j]..ends[j+1] {
+                add(&mut d,bit(a),bit(b));edges+=1;
+            }
+        }
+    }
+    assert edges==68 && matching(&d,262143);
+    assert independent(&d,262143,8) && !independent(&d,262143,9);
+    assert extras(&d,262143,262143,0,1,false);
+    assert !extras(&d,262143,262143,0,1,true);
+}

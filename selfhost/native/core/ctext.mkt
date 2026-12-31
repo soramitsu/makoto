@@ -18,6 +18,49 @@ fn scalar(ty: usize) uses io {
     else { print_str("m_u64 "); }
 }
 
+// The number that names a struct, an enum or an option of either in C.
+pub fn code(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION { return 40000000 + code(&c, core::element(&c, ty)); }
+    let name = core::def_name_first(&c, core::definition(&c, ty));
+    if what == core::ENUM { return 20000100 + name; }
+    return 100 + name;
+}
+
+// Whether a type has such a number.
+fn named(c: &Core, ty: usize) -> bool {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION {
+        let part = core::shape(&c, core::element(&c, ty));
+        return part == core::STRUCT || part == core::ENUM;
+    }
+    return what == core::STRUCT || what == core::ENUM;
+}
+
+// How deep structs are nested in a type, also in options and vectors.
+pub fn levels(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION || what == core::VEC { return levels(&c, core::element(&c, ty)); }
+    if what != core::STRUCT { return 0; }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut most: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = levels(&c, core::field_type(&c, d, i));
+        if part > most { most = part; }
+        i += 1;
+    }
+    return most + 1;
+}
+
+// The number of elements of an array. C has no arrays without elements.
+pub fn extent(c: &Core, ty: usize) uses io {
+    if core::array_length(&c, ty) == 0 { print_str("1"); } else { print_uint(core::array_length(&c, ty) as u64); }
+}
+
 // Whether C holds elements of this type in 64-bit words.
 pub fn word(ty: usize) -> bool { return ty == core::U64 || ty == core::USIZE; }
 
@@ -28,7 +71,12 @@ pub fn type_name(c: &Core, ty: usize) uses io {
         scalar(ty);
         return;
     }
-    if what == core::STRUCT || what == core::ENUM { return; }
+    if named(&c, ty) {
+        print_str("m_record_");
+        print_uint(code(&c, ty) as u64);
+        print_str(" ");
+        return;
+    }
     let e = core::element(&c, ty);
     if what == core::ARRAY {
         if e == core::U8 { print_str("m_slice "); }
@@ -39,7 +87,12 @@ pub fn type_name(c: &Core, ty: usize) uses io {
         else { print_str("m_mut "); }
     } else if what == core::SLICE { print_str("m_slice "); }
     else if what == core::VEC {
-        if e == core::U8 { print_str("m_vec "); } else { print_str("m_slots "); }
+        if e == core::U8 { print_str("m_vec "); }
+        else if core::composite(e) {
+            print_str("m_items_");
+            print_uint(code(&c, e) as u64);
+            print_str(" ");
+        } else { print_str("m_slots "); }
     } else if core::shape(&c, e) == core::VEC { print_str("m_vec_outcome "); }
     else if e == core::UNIT { print_str("m_opt_unit "); }
     else if e == core::BOOL { print_str("m_opt_bool "); }

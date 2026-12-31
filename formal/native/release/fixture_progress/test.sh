@@ -221,3 +221,63 @@ for input in arguments/ParseArguments.lean arguments/problem.cnf arguments/refut
     mv missing "$input"
 done
 echo 'Matched the formatter and parser handoffs and rejected changed calls and missing proof inputs.'
+
+# Reconstruct both closed fixture ranges from a small Core and linked table.
+# These bytes exercise the reader only. The full check runs the independent
+# interpreter, Lean and leanchecker on the release image.
+mkdir linked
+cd linked
+cat >core <<'JSON'
+{"fns":[{"name":{"module":"payload","name":"byte_and_string_payloads"}},
+ {"name":{"module":"text","name":"owns_validated_bytes_and_preserves_failures"}},
+ {"name":{"module":"simdutf8","name":"valid_utf8"}},
+ {"name":{"module":"text","name":"write"}}]}
+JSON
+echo '[[0,16,0,4],[1,20,4,180],[2,200,184,4],[3,204,188,4]]' >ranges
+echo '{"functions":[[16,0,4],[20,4,180],[200,184,4],[204,188,4]],"text":0,"sections":[[0,0,16,192,0]]}' >index
+echo '{"imports":[[300,"_exit"],[304,"_memcpy"],[308,"___stack_chk_fail"]],"probes":[16]}' >links
+printf '%0192d' 0 >image
+"$tool" --views core ranges image index links >views
+jq -e '.address=={offset:0,addr:16} and .base==16 and .copy==304 and .call==808464432 and
+    .flow.start==16 and .edges.stops==[300,308] and .progress.start==20 and
+    .progress.utf==200 and .progress.write==204 and .progress.imports==[300,304,308]' views >/dev/null
+"$tool" --layout index links >layout
+jq -e '.starts==[16,20,200,204] and .exits==[300,308] and .probes==[16]' layout >/dev/null
+"$tool" --short core ranges image >short
+"$tool" --body core ranges image >body
+test "$(wc -c <short)" -eq 4
+test "$(wc -c <body)" -eq 180
+echo '{"word":1,"offset":0}' >patch
+"$tool" --change patch short >edited
+test "$(xxd -p edited)" = 01000000
+echo '[{"whole_instruction_bound":1365059061454506828216},"proof"]' >pair
+"$tool" --record pair >record
+test "$("$tool" --bound record)" = 1365059061454506828216
+"$tool" --object record edited >receipt
+test "$("$tool" --bound receipt)" = 1365059061454506828216
+test "$(jq -r .olean_sha256 receipt)" = "$(digest edited)"
+"$tool" --closed record short image >receipt
+test "$(jq -r .source_sha256 receipt)" = "$(digest short)"
+test "$(jq -r .image_sha256 receipt)" = "$(digest image)"
+denied() {
+    if "$tool" "$@" >partial 2>error || test -s partial; then
+        echo "Accepted or emitted partial results from $1" >&2
+        exit 1
+    fi
+}
+echo '{"word":1,"offset":1}' >patch
+denied --change patch short
+echo '{"word":4294967296,"offset":0}' >patch
+denied --change patch short
+jq '.[1][3]=176' ranges >changed
+denied --views core changed image index links
+jq '.[2]=.[1]' ranges >changed
+denied --body core changed image
+jq '.imports+=[[312,"_memcpy"]]' links >changed
+denied --views core ranges image index changed
+denied --record record
+denied --bound pair
+: >empty
+denied --object record empty
+denied --closed record short empty
+echo 'Checked linked fixture ranges, mutation bytes and exact instruction counts.'

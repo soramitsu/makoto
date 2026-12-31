@@ -5,6 +5,7 @@ grammars. No compiler-generated name, expression or statement becomes
 executable Lean source.
 """
 import json
+from functools import lru_cache
 import os
 import subprocess
 import tempfile
@@ -13,22 +14,22 @@ import re
 import sys
 
 if __package__:
-    from .path_evidence import check, digest, read_regular
-    from . import branch_project
+    from . import decode_syntax as syntax
 else:
-    from path_evidence import check, digest, read_regular
-    import branch_project
+    import decode_syntax as syntax
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import checker_path, encoded, run_checker
+from core_binding import check, digest, read_regular, checker_path, encoded, run_checker
 sys.path.pop(0)
 
 CHECKER = "reconciliation/branch_readback"
 RECORDER = "reconciliation/recorder_checks"
+EMULATOR = "reconciliation/emulator_readback"
 
 
 EMISSIONS = "reconciliation/compiler_views"
+ARGUMENTS = "reconciliation/sail_arguments"
 
 # The scope and translation readers still match individual token spellings.
 LABEL = rb"(?:case|cleanup|end_cleanup|end_function|end_block_exception|finish_match|for_start|for_end|loop_start|loop_end)_"
@@ -148,6 +149,10 @@ def lex(raw):
     return iter(data.split(b"\n")[1:-1])
 
 
+def compare(left, right):
+    return json.loads(run_checker(EMISSIONS, ["category"], [left, right]))
+
+
 def correspond(left, right):
     mapping = json.loads(run_checker(EMISSIONS, ["mapping"], [left,right]))
     return {k.encode():v.encode() for k,v in mapping.items()}
@@ -160,14 +165,19 @@ def rename(raw, mapping):
     return run_checker(EMISSIONS, ["rename"], [encoded(names),raw])
 
 
+def group_sizes():
+    return json.loads(run_checker(ARGUMENTS, ["groups"], []))
+
+
+def decoder_cases(code, group, current):
+    return json.loads(run_checker(ARGUMENTS, ["layout", group, str(int(current))], [code]))
+
+
 def groups(code, reached):
-    if __package__:
-        from . import sail_correspondence as tables
-    else:
-        import sail_correspondence as tables
-    _,calls,_ = tables.source_tables(code.decode())
-    inputs = dict(calls=calls,reached=reached,groups=list(tables.GROUPS),
-                  profiles=list(branch_project.SIGNATURES),helpers=BASE_HELPERS)
+    masks = run_checker("reconciliation/sail_masks", ["table"], [code])
+    tables, calls, _ = json.loads(run_checker(ARGUMENTS, ["source"], [code, masks]))
+    inputs = dict(calls=calls,reached=reached,groups=list(tables),
+                  profiles=list(branch_signatures()),helpers=BASE_HELPERS)
     return json.loads(run_checker(EMISSIONS, ["targets"], [encoded(inputs)]))
 
 
@@ -182,6 +192,21 @@ def callback(mode, *inputs, paths=()):
 
 def protocol(sources):
     return callback("checked", (HERE/"step_stream.h").read_bytes(), encoded(sources))
+
+
+def emulator_projection(lib, root, model):
+    src = root if root.name == "src" else root/"src"
+    pins = dict(arm_info(src,"new")["inputs"])
+    library = lib/"concurrency_interface"
+    common = read(library/"common.sail", 1<<20, "3abd5b1214933b7011623df54bea79f0f04441df384e4d909cd1b81fe0a671f8")
+    outcomes = read(library/"translation.sail", 1<<20, "39bb6ac26b99466406dfb26186fcd53d389aebb7fe72b3f702ef6e003e7ff658")
+    interface = read(src/"interface.sail", 1<<20, pins["src/interface.sail"])
+    return json.loads(run_checker(EMULATOR, ["project"], [common,outcomes,interface,model]))
+
+
+def emulator_witness(data):
+    template = HERE/"emulator_readback/EmulatorReadback.lean.in"
+    return run_checker(EMULATOR, ["witness"], [encoded(data)], trailing=[template]).decode()
 
 
 def recorder_witness(data):
@@ -205,7 +230,7 @@ def one(pattern, text, label):
 
 
 def sail_tokens(directory, version):
-    _, stubs, fetch = branch_project.inputs(directory, version)
+    _, stubs, fetch = branch_inputs(directory, version)
     hint = one(r"^function Hint_Branch\b.*?^}", stubs, "hint")
     reset = one(r"if Branchtypetaken == BranchType_RESET then \{.*?__InstructionExecute\(\)",
                 fetch, "reset")
@@ -267,9 +292,68 @@ def report(mode, facts, bits, *extra):
     print(run_checker(CHECKER, [mode], [encoded(facts), bytes(bits), *extra]).decode(), end="")
 
 
+# Keep the shared C and Sail grammars independent of branch execution.
+def branch_routes(mode, *inputs, args=()):
+    return run_checker("reconciliation/branch_routes", [mode, *args],
+                       (value.encode() if isinstance(value, str) else encoded(value) for value in inputs))
+
+
+@lru_cache(maxsize=1)
+def branch_manifest():
+    return json.loads(branch_routes("manifest"))
+
+
+def branch_pins(revision):
+    return branch_manifest()[0][revision]
+
+
+def branch_signatures():
+    return branch_manifest()[1]
+
+
+def branch_inputs(directory, revision):
+    files = [directory/(name+".sail") for name in ("v8_base", "stubs", "fetch")]
+    return json.loads(branch_routes(revision, args=files))
+
+
+def branch_profile(text, c):
+    return branch_routes("profile", text, args=["c" if c else "sail"]).decode()
+
+
+def branch_extract(files, c):
+    return json.loads(branch_routes("extract", *files, args=["c" if c else "sail"]))
+
+
+def branch_parse(key, text, c):
+    body = branch_routes("body", text, args=["c" if c else "sail", key]).decode()
+    reader = syntax.Reader(body, c)
+    reader.execution = False
+    block = reader.block()
+    check(reader.peek() == "<end>", "trailing statements")
+    args = branch_signatures()[key][0]
+    params = args.strip("()").split(", ") if args != "()" else []
+    return params, syntax.flatten(block)
+
+
+def branch_result(procs, dest, mode):
+    rows = [[name, *proc] for name, proc in procs.items()]
+    answer = json.loads(branch_routes(mode, rows, args=[dest]))
+    answer["table"] = [tuple(row) for row in answer["table"]]
+    return answer
+
+
+def branch_project(parts, c):
+    procs = {key: branch_parse(key, parts[key], c) for key in branch_signatures()}
+    return branch_result(procs, parts["reset"], "generated" if c else "sail")
+
+
+def branch_text(mode, trees):
+    return run_checker("reconciliation/branch_programs", [mode], [encoded(trees)]).decode()
+
+
 def portable(proj):
     """Observe the host APIs on inputs supplied by the Makoto reader."""
-    p, scan = proj.program, proj.census
+    scan = proj.census
     inputs, bits = probes(), bytearray()
     header = (HERE/"regenerated_run.h").read_bytes()
     row = dict(old=["a"], current=["b"], **callback("record",header))
@@ -292,7 +376,7 @@ def portable(proj):
     for text in (*bad, b):
         verdict(bits, scan.inventory, a, text, subset)
 
-    expected = proj.bp.SIGNATURES["AddrTop"][1]+"\n{\n  foo(zcbz3776);\n}"
+    expected = branch_signatures()["AddrTop"][1]+"\n{\n  foo(zcbz3776);\n}"
     other = expected.replace("zcbz3776", "zcbz3801")
     facts.append(proj.normalized("AddrTop", other) == expected)
     for pair in inputs["signatures"]:
@@ -300,7 +384,7 @@ def portable(proj):
 
     def program(body):
         head = "function BranchNotTaken (branchtype, branch_conditional) = {"
-        return list(p.program("BranchNotTaken", head+body+" }", False))
+        return json.loads(branch_text("fall", branch_parse("BranchNotTaken", head+body+" }", False)))
 
     facts.extend([program(inputs["bodies"][0]), suffix("cleanup_0", "cleanup_")])
     for body in inputs["bodies"][1:]:
@@ -309,32 +393,32 @@ def portable(proj):
         verdict(bits, suffix, label, "cleanup_")
     for text in inputs["unsafe"]:
         verdict(bits, string_list, [text])
-        verdict(bits, p.render, [[text], [".done (.lit .unit)"]])
+        verdict(bits, branch_text, "render", [[text], [".done (.lit .unit)"]])
     for row in inputs["routes"]:
         verdict(bits, routes, [row]*64)
     verdict(bits, declarations, "old", ([], []), ([], []), [True]*10, True)
     report("controls", facts, bits)
 
 
-def emission(proj, path):
-    if __package__:
-        from . import regenerated_handlers as reader
-    else:
-        import regenerated_handlers as reader
+def dispatch_slots(model, tables, current):
+    return json.loads(run_checker(ARGUMENTS, ["slots", str(int(current))], [model, encoded(tables)]))
 
-    sc, bits, sizes, reports = reader.sc, bytearray(), [], []
+
+def emission(proj, path):
+    bits, sizes, reports = bytearray(), [], []
+    groups = group_sizes()
     raw = proj.pin.read(path, 512 << 20, proj.MODEL)
     index = proj.census.index(raw)
     spans = {name.encode(): (part.start, part.stop) for name, part in index.items()}
-    tables = {key: [(tag,) for tag in range(n)] for key, n in sc.GROUPS.items()}
+    tables = {key: [(tag,) for tag in range(n)] for key, n in groups.items()}
     first, last = spans[b"z__DecodeA64_Reserved"]
-    entries = reader.rb.SLOT.findall(raw[first:last])
+    entries = re.findall(rb"zghz3\d+", raw[first:last])
     a, b = entries[0], entries[2]
     check(len(a) == len(b), "different dispatch storage widths")
 
     def observe(code):
         try:
-            reader.dispatch_slots(code, spans, tables, True)
+            dispatch_slots(code, tables, True)
         except ValueError as err:
             return str(err)
         return ""
@@ -346,20 +430,21 @@ def emission(proj, path):
     reports.append(observe(raw+b"\nvoid unexpected(void) { KILL(sail_int)(&"+a+b"); }\n"))
 
     def guard(code, group):
-        entries = list(sc.generated_cases(code, group, sail019=True))
+        entries = decoder_cases(code.encode(), group, True)
         row, skip, *_ = entries[0]
         clause = re.search(r"&zSEE, INT64_C\((\d+)\)", row)
         if clause is None:
             raise RuntimeError("missing first dispatch clause")
         head = row.split("CONVERT_OF(sail_int, mach_int)(&zSEE,")[0]
-        sc.generated_guard(head, int(clause[1]), skip)
+        packet = run_checker(ARGUMENTS, ["guard"], [head.encode()], trailing=[clause[1], skip])
+        run_checker("reconciliation/hidden_graph", ["guards"], [b"["+packet+b"]"])
 
     changes = probes()["guard"]
-    for group in sc.GROUPS:
+    for group in groups:
         original = raw[index["z__DecodeA64_"+group]].decode()
-        rows = list(sc.generated_cases(original, group, sail019=True))
+        rows = decoder_cases(original.encode(), group, True)
         sizes.append(len(rows))
-        verdict(bits, lambda: list(sc.generated_cases(original, group)))
+        verdict(bits, decoder_cases, original.encode(), group, False)
         for pair in changes:
             before, after = [s.replace("#", rows[0][1]).replace("@", rows[0][2]) for s in pair]
             changed = original.replace(before, after, 1)
@@ -368,21 +453,34 @@ def emission(proj, path):
     report("emission", [sizes, reports], bits)
 
 
-def retained(proj, replay, root):
+def ledger(mode, *inputs, paths=()):
+    return run_checker("reconciliation/operand_checks", ["replay-"+mode,HERE,*paths], inputs)
+
+
+@lru_cache(maxsize=1)
+def replay_plan():
+    return json.loads(ledger("plan"))
+
+
+def verify_reports(reports):
+    return int(ledger("count",encoded(reports)))
+
+
+def retained(proj, root):
     from copy import deepcopy
 
     inputs, bits = probes(), bytearray()
     obs = json.loads(proj.pin.read(root/"observations.json", 2 << 20, proj.REPORT))
     reports = json.loads((root/"reports.json").read_bytes())
-    count = replay.verify(reports)
+    count = verify_reports(reports)
     declared = json.loads((root/"summary.json").read_bytes())["conclusions"]
     for key, text in reports.items():
-        verdict(bits, replay.verify, {**reports, key: text+"unexpected axiom\n"})
+        verdict(bits, verify_reports, {**reports, key: text+"unexpected axiom\n"})
     address, context = obs["address"], obs["context"]
     actual = [
-        proj.program.witness(*obs["programs"]),
+        branch_text("witness", obs["programs"]),
         witness(obs["old"], obs["fresh"], obs["sail"], obs["generated"]),
-        replay.translation_flow.witness(address),
+        proj.translation_flow.witness(address),
         proj.translation_context.witness(context),
     ]
     names = ("BranchCode", "BranchObservations", "AddressInstances", "ContextTables")
@@ -396,7 +494,7 @@ def retained(proj, replay, root):
     for op in inputs["ops"]:
         changed = deepcopy(address)
         changed["current"][0][0] = op
-        verdict(bits, replay.translation_flow.witness, changed)
+        verdict(bits, proj.translation_flow.witness, changed)
     changed = deepcopy(context)
     changed["generated"]["contexts"][0][0] = "changed.axiom"
     verdict(bits, proj.translation_context.witness, changed)
@@ -410,16 +508,15 @@ def retained(proj, replay, root):
 def observe():
     import os
     if __package__:
-        from . import regenerated_projection as proj, regenerated_replay as replay
+        from . import regenerated_projection as proj
     else:
         import regenerated_projection as proj
-        import regenerated_replay as replay
 
     portable(proj)
     if code := os.getenv("MAKOTO_TEST_SAIL_C"):
         emission(proj, Path(code))
     if data := os.getenv("MAKOTO_TEST_REGENERATED"):
-        retained(proj, replay, Path(data))
+        retained(proj, Path(data))
 
 
 if __name__ == "__main__":

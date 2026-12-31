@@ -1,0 +1,142 @@
+mod delivery;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn expected(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"octet") || equal(&name,b"pair") || equal(&name,b"escape") { return Some(2); }
+    if equal(&name,b"mask") { return Some(3); }
+    if equal(&name,b"ledger") { return Some(5); }
+    if equal(&name,b"transfer") || equal(&name,b"fill") || equal(&name,b"workspace") { return Some(6); }
+    if equal(&name,b"search") || equal(&name,b"codec") { return Some(8); }
+    if equal(&name,b"divrem") { return Some(9); }
+    None
+}
+
+// A successful command may have skipped individual examples. Match
+// interpreted and native case pairs in order, with typed pass flags.
+fn suite(name: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let count = expected(&name)?;
+    let lines = std::json_text::from_lines(&log)?;
+    let d = std::json_order::sorted_ascii(&lines)?;
+    let rows = array_offsets(&d,0)?;
+    let mut observed = writer();
+    let mut reference = writer();
+    let mut completed = false;
+    let mut cases = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        let kind = field(&d,at,b"kind");
+        let tag = string(&d,kind)?;
+        if equal(&tag,b"test") || equal(&tag,b"example") {
+            if !is_value(&d,field(&d,at,b"passed"),b"true") { return None; }
+            let pos = field(&d,at,b"name");
+            string(&d,pos)?;
+            let mode = field(&d,at,b"mode");
+            if is_value(&d,mode,b"\"interpreter\"") {
+                if cases >= count { return None; }
+                cases = cases + 1;
+                put_json(&mut reference,&d,kind)?;
+                put_json(&mut reference,&d,pos)?;
+            } else {
+                if !is_value(&d,mode,b"\"native\"") || !is_value(&d,field(&d,at,b"skipped"),b"false") {
+                    return None;
+                }
+                put_json(&mut observed,&d,kind)?;
+                put_json(&mut observed,&d,pos)?;
+            }
+        } else if equal(&tag,b"status") && is_value(&d,field(&d,at,b"component"),b"\"Native\"") {
+            completed = true;
+        }
+    }
+    let before = finish(reference)?;
+    let after = finish(observed)?;
+    if !completed || cases != count || !equal(&before,&after) { return None; }
+    std::decimal::digits(cases as u64)
+}
+
+// PairSweep.lean observes the two-byte prefixes in unsigned lexical order,
+// then each one-byte prefix and finally EOF. A separate digest binds the
+// complete ordered observation tape after the process workers finish.
+fn prefixes() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for hi in 0u64..257u64 {
+        if hi > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for lo in 0u64..256u64 {
+            if lo > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            if hi < 256 { hexadecimal(&mut out,hi,2); }
+            hexadecimal(&mut out,lo,2);
+            put(&mut out,b"\"");
+        }
+        if hi == 256 { put(&mut out,b",\"\""); }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn block(first: u64, statuses: &[u8], stdout: &[u8], stderr: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if first > 256 || stdout.len() != 0 || stderr.len() != 0 { return None; }
+    let n = if first == 256 { 257usize } else { 256usize };
+    if statuses.len() != n { return None; }
+    for i in 0usize..n {
+        if i >= statuses.len() || i > 256 { return None; }
+        let a = if first < 256 { first } else if i == 256 { 23u64 } else { i as u64 };
+        let b = if first < 256 { i as u64 } else { 7u64 };
+        if a > 255 || b > 255 || ((a+256-b)%256) != (statuses[i] as u64) { return None; }
+    }
+    std::bytes::copy(&statuses)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"prefixes") { return prefixes(); }
+    let name = path_argument(2)?;
+    if equal(&mode,b"compare") {
+        let generation = path_argument(3)?;
+        let names = read_argument(4,67108864)?;
+        return delivery::compare(&name,&generation,&names);
+    }
+    if equal(&mode,b"operator") {
+        let policies = read_argument(3,16777216)?;
+        let groups = read_argument(4,67108864)?;
+        return delivery::operator(&name,&policies,&groups);
+    }
+    if equal(&mode,b"unpack") {
+        let records = read_argument(3,16777216)?;
+        return delivery::unpack(&name,&records);
+    }
+    if equal(&mode,b"suite") {
+        let log = read_argument(3,67108864)?;
+        return suite(&name,&log);
+    }
+    if equal(&mode,b"block") {
+        let first = std::decimal::parse_u64(&name)?;
+        let statuses = read_argument(3,257)?;
+        let stdout = read_argument(4,4096)?;
+        let stderr = read_argument(5,4096)?;
+        return block(first,&statuses,&stdout,&stderr);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows release input\n"); 1 },
+    }
+}

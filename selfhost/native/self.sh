@@ -1,7 +1,7 @@
 #!/bin/sh
 # Test 1 of the contract: the existing compiler, built natively, is the
 # same compiler. JOBS limits the parallel jobs and WORK keeps the files.
-#   sh self.sh snapshot NATIVE               it writes the pinned C
+#   sh self.sh snapshot NATIVE [SEED]        it writes the pinned C
 #   sh self.sh suites SEED NATIVE TOOLS [PATTERN]
 # SEED is the C build of selfhost/src and NATIVE the native one.
 #
@@ -12,11 +12,13 @@
 # makoto-package and the others. `tools` builds them with NATIVE. PATTERN
 # is a regular expression for the names of the suites, such as '^wide'.
 #   sh self.sh tools SEED NATIVE TOOLS
+# SELFHOST names another copy of the directory selfhost to test, such as
+# one of a revision.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
-self=$(CDPATH='' cd "$here/.." && pwd -P)
+self=$(CDPATH='' cd "${SELFHOST:-$here/..}" && pwd -P)
 jobs=${JOBS:-4}
-usage() { sed -n '2,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,17s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 [ "$#" -ge 2 ] || usage
 if [ -n "${WORK:-}" ]; then work=$WORK; mkdir -p "$work"
 else
@@ -66,13 +68,19 @@ report() {
 
 case $1 in
     snapshot)
-        [ "$#" = 2 ] || usage
+        [ "$#" = 2 ] || [ "$#" = 3 ] || usage
+        gzip -dc "$self/seed.c.gz" > "$work/pinned.c"
+        [ "$(digest < "$work/pinned.c")" = "$(cat "$self/seed.sha256")" ] || { echo 'seed.c.gz is not the pinned snapshot' >&2; exit 1; }
         sh "$self/input.sh" "$self/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/input"
-        "$2" < "$work/input" > "$work/seed.c"
-        [ "$(digest < "$work/seed.c")" = "$(cat "$self/seed.sha256")" ] || {
-            echo 'the native compiler does not write the pinned snapshot' >&2
+        status=0
+        "$2" < "$work/input" > "$work/seed.c" 2> "$work/error" || status=$?
+        if [ "$status" -ne 0 ] || ! cmp -s "$work/seed.c" "$work/pinned.c"; then
+            echo "the native compiler does not write the pinned snapshot: status $status, $(head -c 200 "$work/error") $(cmp "$work/seed.c" "$work/pinned.c" 2>&1 | sed 's,/[^ ]*/,,g')" >&2
+            if [ "$#" = 3 ] && "$3" < "$work/input" 2> /dev/null | cmp -s - "$work/seed.c"; then
+                echo 'the C build writes the same, so the snapshot is not that of this source' >&2
+            fi
             exit 1
-        }
+        fi
         echo "the native compiler writes the pinned snapshot, $(wc -c < "$work/seed.c" | tr -d ' ') bytes" ;;
     tools)
         [ "$#" = 4 ] || usage

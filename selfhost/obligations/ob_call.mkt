@@ -1,0 +1,935 @@
+// Calls: argument checks, the summary of a contract and the write-back of
+// exclusive loans.
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SCRATCH;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CLAUSEORIGIN_REFINEMENT;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::CONSTDEF_NAME;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::GHOSTCALL_ARGS;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::HEAPOP_ENVLOOKUP;
+use core_ids::HOSTOP_WIPE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_U8;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_DECREASES;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_COPY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::SPAN_FILE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STMT_KIND;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_MUTEX;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_host::LAYOUT_ARGS;
+use ob_host::LAYOUT_COUNT;
+use ob_host::LAYOUT_CRYPTO;
+use ob_host::LAYOUT_KINDS;
+use ob_host::LAYOUT_WINDOWS;
+use ob_host::crypto_symbol;
+use ob_place::last_range;
+use ob_place::loan_read;
+use ob_place::local_value;
+use ob_place::moved;
+use ob_place::operand;
+use ob_place::place;
+use ob_place::project;
+use ob_place::rebuild;
+use ob_place::root_value;
+use ob_place::same_proj;
+use ob_render::Env;
+use ob_render::FUEL;
+use ob_render::NAT_PRED;
+use ob_render::carrier_of;
+use ob_render::datum;
+use ob_render::elements;
+use ob_render::missing_preds;
+use ob_render::pred_chain;
+use ob_render::pred_claim;
+use ob_render::proposition;
+use ob_render::quant_guarded;
+use ob_state::DISJOINT;
+use ob_state::Exec;
+use ob_state::PRECONDITION;
+use ob_state::REFINEMENT;
+use ob_state::State;
+use ob_state::TERMINATION;
+use ob_state::THIS_FN;
+use ob_state::THIS_LEMMA;
+use ob_state::alloc_next;
+use ob_state::descent_claim;
+use ob_state::env_of;
+use ob_state::fact;
+use ob_state::is_partial;
+use ob_state::local_ty;
+use ob_state::open_binder;
+use ob_state::put_local_source;
+use ob_state::raise;
+use ob_state::say1;
+use ob_state::say2;
+use ob_state::say3;
+use ob_state::shaped;
+use ob_state::text_of;
+use ob_state::wf_fact;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::NE;
+use ob_term::UPDATE;
+use ob_term::app;
+use ob_term::binder;
+use ob_term::cat;
+use ob_term::conj_keep;
+use ob_term::copy;
+use ob_term::disj;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::natural;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::t3;
+use ob_term::t4;
+use ob_term::var;
+use ob_wd::wd_top;
+use ob_world::World;
+use ob_world::copy_table;
+use ob_world::field_name;
+use ob_world::shape;
+use ob_world::table;
+
+fn missing_slot(w: &mut World, span: u64) uses alloc { shape(&mut w,span,b"callee parameter out of range"); }
+
+// The entry of a callee local in a table, or an error.
+fn slot(w: &mut World, snap: usize, size: usize, l: u64, span: u64) -> Option<usize> uses alloc {
+    if l < size as u64 { return Some(snap+(l as usize)); }
+    missing_slot(&mut w,span);
+    None
+}
+
+// The measure of a recursive call descends from the one on entry.
+fn descent(w: &mut World, x: &Exec, st: &mut State, cenv: &mut Env, measure: u64, key: u64, span: u64, callee: u64) -> Option<()> uses alloc {
+    let mut now: Vec<u64> = vec_new();
+    let mut before: Vec<u64> = vec_new();
+    let mut entry = ob_render::scope(x.entry,x.entry,x.size);
+    for i in 0usize..len(&w.p,measure) {
+        let m = item(&w.p,measure,i);
+        wd_top(&mut w,&x,&mut st,&mut cenv,m,key)?;
+        let a = datum(&mut w,&mut cenv,m)?;
+        push(&mut now,a);
+        let b = datum(&mut w,&mut entry,m)?;
+        push(&mut before,b);
+    }
+    let what = say1(&mut w,&x,b"the measure of `%q` decreases at this recursive call",callee);
+    let claim = descent_claim(&mut w,&now,&before);
+    raise(&mut w,&x,&st,key,TERMINATION,span,what,claim);
+    Some(())
+}
+
+// The requires clauses of a callee. `form` describes one of them.
+fn requirements(w: &mut World, x: &Exec, st: &State, cenv: &mut Env, list: u64, key: u64, dummy: u64, form: &[u8], callee: u64) -> Option<()> uses alloc {
+    for j in 0usize..len(&w.p,list) {
+        let c = item(&w.p,list,j);
+        let prop = get(&w.p,c,CLAUSE_PROP);
+        let claim = proposition(&mut w,&mut cenv,prop)?;
+        let class = if get(&w.p,c,CLAUSE_ORIGIN) == CLAUSEORIGIN_REFINEMENT { REFINEMENT } else { PRECONDITION };
+        let mut at = get(&w.p,c,CLAUSE_SPAN);
+        if dummy != 0 && get(&w.p,at,SPAN_FILE) == 4294967295 { at = dummy; }
+        let what = say2(&mut w,&x,&form,(j+1) as u64,callee);
+        raise(&mut w,&x,&st,key,class,at,what,claim);
+    }
+    Some(())
+}
+
+// Loans that may overlap at one call are disjoint. `loans` holds whether a
+// loan is exclusive and its place, two cells each.
+fn disjoint(w: &mut World, x: &Exec, st: &State, loans: &[u64], key: u64, span: u64) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < loans.len() {
+        let mut j = i+2;
+        while j < loans.len() {
+            let pa = loans[i+1];
+            let pb = loans[j+1];
+            if get(&w.p,pa,PLACE_LOCAL) == get(&w.p,pb,PLACE_LOCAL) && (loans[i] == 1 || loans[j] == 1) {
+                pair_disjoint(&mut w,&x,&st,pa,pb,key,span)?;
+            }
+            j += 2;
+        }
+        i += 2;
+    }
+    Some(())
+}
+
+fn pair_disjoint(w: &mut World, x: &Exec, st: &State, pa: u64, pb: u64, key: u64, span: u64) -> Option<()> uses alloc {
+    let xs = get(&w.p,pa,PLACE_PROJ);
+    let ys = get(&w.p,pb,PLACE_PROJ);
+    let mut n = len(&w.p,xs);
+    if len(&w.p,ys) < n { n = len(&w.p,ys); }
+    let mut d = 0usize;
+    while d < n && same_proj(&w.p,item(&w.p,xs,d),item(&w.p,ys,d)) { d += 1; }
+    if d == n {
+        let args = [get(&w.p,pa,PLACE_LOCAL)];
+        shaped(&mut w,&x,span,b"overlapping loans of `%l` at one call",&args);
+        return None;
+    }
+    let mut a = item(&w.p,xs,d);
+    let mut b = item(&w.p,ys,d);
+    if tag(&w.p,a) == PROJ_RANGE && tag(&w.p,b) == PROJ_INDEX { let c = a; a = b; b = c; }
+    let ka = tag(&w.p,a);
+    let kb = tag(&w.p,b);
+    let va = payload(&w.p,a);
+    let vb = payload(&w.p,b);
+    let mut claim = 0u64;
+    if ka == PROJ_INDEX && kb == PROJ_INDEX {
+        let i = local_value(&mut w,&x,&st,va,span)?;
+        let j = local_value(&mut w,&x,&st,vb,span)?;
+        claim = infix(NE,i,j,&mut w.t);
+    } else if ka == PROJ_INDEX && kb == PROJ_RANGE {
+        let i = local_value(&mut w,&x,&st,va,span)?;
+        let lo_local = get(&w.p,vb,PROJRANGE_0);
+        let hi_local = get(&w.p,vb,PROJRANGE_1);
+        let lo = local_value(&mut w,&x,&st,lo_local,span)?;
+        let hi = local_value(&mut w,&x,&st,hi_local,span)?;
+        claim = t3(b"(| (< $0 $1) (<= $2 $0))",i,lo,hi,&mut w.t);
+    } else if ka == PROJ_RANGE && kb == PROJ_RANGE {
+        let l1_local = get(&w.p,va,PROJRANGE_0);
+        let h1_local = get(&w.p,va,PROJRANGE_1);
+        let l2_local = get(&w.p,vb,PROJRANGE_0);
+        let h2_local = get(&w.p,vb,PROJRANGE_1);
+        let l1 = local_value(&mut w,&x,&st,l1_local,span)?;
+        let h1 = local_value(&mut w,&x,&st,h1_local,span)?;
+        let l2 = local_value(&mut w,&x,&st,l2_local,span)?;
+        let h2 = local_value(&mut w,&x,&st,h2_local,span)?;
+        let parts = [eq(l1,h1,&mut w.t), eq(l2,h2,&mut w.t), le(h1,l2,&mut w.t), le(h2,l1,&mut w.t)];
+        claim = disj(&parts,&mut w.t);
+    } else { return Some(()); }
+    let what = say2(&mut w,&x,b"the loans of `%p` and `%p` are disjoint",pa,pb);
+    raise(&mut w,&x,&st,key,DISJOINT,span,what,claim);
+    Some(())
+}
+
+// Every refined value above a changed part keeps its refinements, deepest
+// first. A path is a list of projections.
+pub fn refined_prefixes(w: &mut World, x: &Exec, st: &State, v: u64, ty: u64, paths: &[u64], key: u64, span: u64, root: u64, at: &[u8]) -> Option<()> uses alloc {
+    let mut lists: Vec<u64> = vec_new();
+    let mut sizes: Vec<usize> = vec_new();
+    let mut most = 0usize;
+    for i in 0usize..paths.len() {
+        let mut k = len(&w.p,paths[i]);
+        if k > most { most = k; }
+        while k > 0 {
+            k -= 1;
+            if k > 0 && tag(&w.p,item(&w.p,paths[i],k-1)) == PROJ_VARIANT { continue; }
+            let mut known = false;
+            for j in 0usize..lists.len() {
+                if sizes[j] != k { continue; }
+                let mut equal = true;
+                for n in 0usize..k { if equal && !same_proj(&w.p,item(&w.p,lists[j],n),item(&w.p,paths[i],n)) { equal = false; } }
+                if equal { known = true; }
+            }
+            if known { continue; }
+            push(&mut lists,paths[i]);
+            let ok = vec_try_reserve(&mut sizes,1usize);
+            assert ok;
+            vec_push(&mut sizes,k);
+        }
+    }
+    let mut k = most;
+    while k > 0 {
+        k -= 1;
+        for j in 0usize..lists.len() {
+            if sizes[j] != k { continue; }
+            let part = project(&mut w,&x,&st,v,ty,lists[j],k,span)?;
+            let chain = pred_chain(&mut w,part.b,span)?;
+            for n in 0usize..chain.len() {
+                let q = chain[n];
+                if q == NAT_PRED { continue; }
+                let claim = pred_claim(&mut w,q,part.a,span,FUEL)?;
+                let mut text = copy(&at);
+                cat(&mut text,b" keeps `");
+                val_print::put_path(&w.p,x.locals,root,lists[j],k,&mut text);
+                cat(&mut text,b"` of type `");
+                core_types::put_name(&w.p,core_types::type_name(&w.p,q),&mut text);
+                cat(&mut text,b"`");
+                let what = name(&text,&mut w.t);
+                raise(&mut w,&x,&st,key,REFINEMENT,span,what,claim);
+            }
+        }
+    }
+    Some(())
+}
+
+// The status of a lookup in the process environment, or 0.
+fn lookup_status(w: &mut World, f: u64, snap: usize) -> u64 uses alloc {
+    let params = get(&w.p,f,FUNC_PARAMS);
+    if len(&w.p,params) != 3 || !core_types::is_int(&w.p,get(&w.p,f,FUNC_RET),INTTY_I64) { return 0; }
+    let data = item(&w.p,params,0);
+    let key = item(&w.p,params,1);
+    let out = item(&w.p,params,2);
+    if get(&w.p,data,PARAM_MODE) != PARAMMODE_REF || get(&w.p,key,PARAM_MODE) != PARAMMODE_REF || get(&w.p,out,PARAM_MODE) != PARAMMODE_REFMUT { return 0; }
+    let data_local = get(&w.p,data,PARAM_LOCAL);
+    let mut table_value = w.heap[snap+(data_local as usize)];
+    let wanted = w.heap[snap+(get(&w.p,key,PARAM_LOCAL) as usize)];
+    if table_value == 0 || wanted == 0 { return 0; }
+    if !is_lookup(&w.p,f) {
+        let body = get(&w.p,f,FUNC_BODY);
+        if body == 0 || len(&w.p,body-1) != 2 { return 0; }
+        let first = item(&w.p,body-1,0);
+        let last = get(&w.p,item(&w.p,body-1,1),STMT_KIND);
+        if tag(&w.p,get(&w.p,first,STMT_KIND)) != STMTKIND_CALL || tag(&w.p,last) != STMTKIND_RETURN { return 0; }
+        let c = payload(&w.p,get(&w.p,first,STMT_KIND));
+        let dst = get(&w.p,c,STMTCALL_DST);
+        let args = get(&w.p,c,STMTCALL_ARGS);
+        if dst == 0 || len(&w.p,args) != 3 || len(&w.p,get(&w.p,c,STMTCALL_GHOST_ARGS)) != 0 { return 0; }
+        let callee = payload(&w.p,get(&w.p,c,STMTCALL_CALLEE)) as usize;
+        let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+        if callee >= len(&w.p,fns) || !is_lookup(&w.p,item(&w.p,fns,callee)) { return 0; }
+        let back = get(&w.p,payload(&w.p,last),STMTRETURN_VALUE);
+        if back == 0 || tag(&w.p,back-1) != OPERAND_COPY || payload(&w.p,back-1) != dst-1 { return 0; }
+        let a = item(&w.p,args,0);
+        let b = item(&w.p,args,1);
+        let d = item(&w.p,args,2);
+        if tag(&w.p,a) != ARG_SHARED || tag(&w.p,b) != ARG_SHARED || tag(&w.p,d) != ARG_MUT { return 0; }
+        let lent = payload(&w.p,a);
+        let path = get(&w.p,lent,PLACE_PROJ);
+        if len(&w.p,path) != 1 || tag(&w.p,item(&w.p,path,0)) != PROJ_FIELD { return 0; }
+        if get(&w.p,lent,PLACE_LOCAL) != data_local || !whole_local(&w.p,payload(&w.p,b),get(&w.p,key,PARAM_LOCAL))
+            || !whole_local(&w.p,payload(&w.p,d),get(&w.p,out,PARAM_LOCAL)) { return 0; }
+        let ty = get(&w.p,item(&w.p,get(&w.p,f,FUNC_LOCALS),data_local as usize),LOCALDECL_TY);
+        if tag(&w.p,ty) != TY_STRUCT { return 0; }
+        let id = payload(&w.p,ty);
+        let i = payload(&w.p,item(&w.p,path,0)) as usize;
+        let fields = get(&w.p,payload(&w.p,core_types::type_def(&w.p,id)),STRUCTDEF_FIELDS);
+        if i >= len(&w.p,fields) { return 0; }
+        let fty = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
+        if tag(&w.p,fty) != TY_VEC || !core_types::is_int(&w.p,payload(&w.p,fty),INTTY_U8) { return 0; }
+        let mut label = 0u64;
+        match field_name(&mut w,id,i,0) { Some(n) => { label = n; }, None => { return 0; }, }
+        let part = ob_term::proj(table_value,label,&mut w.t);
+        table_value = elements(&mut w,fty,part);
+    }
+    t2(b"(Makoto.V2.Env.lookup $0 $1)",table_value,wanted,&mut w.t)
+}
+fn is_lookup(p: &Image, f: u64) -> bool {
+    let i = get(&p,f,FUNC_INTRINSIC);
+    i != 0 && tag(&p,i-1) == INTRINSIC_HEAP && payload(&p,i-1) == HEAPOP_ENVLOOKUP
+}
+fn whole_local(p: &Image, pl: u64, l: u64) -> bool { get(&p,pl,PLACE_LOCAL) == l && len(&p,get(&p,pl,PLACE_PROJ)) == 0 }
+
+// The bytes outside the window keep their value.
+fn window_facts(w: &mut World, st: &mut State, post: &mut Env, snap: usize, at: usize, fresh: u64, status: u64, why: u64, span: u64) -> Option<()> uses alloc {
+    let buffer = w.heap[at] as usize;
+    let lo = w.heap[at+1];
+    let hi = w.heap[at+2];
+    let before = w.heap[snap+buffer];
+    let after = w.heap[post.cur+buffer];
+    if before == 0 || after == 0 { shape(&mut w,span,b"a window over an unbound buffer"); return None; }
+    let a = datum(&mut w,&mut post,lo)?;
+    let b = datum(&mut w,&mut post,hi)?;
+    if status == 0 { shape(&mut w,span,b"a host record without a result"); return None; }
+    let parts = [t1(b"(<= 0 $0)",a,&mut w.t), le(a,b,&mut w.t), t2(b"(<= $0 (Makoto.Seq.len $1))",b,before,&mut w.t)];
+    let guard = conj_keep(&parts,&mut w.t);
+    let byte = core_types::ty_int(&mut w.p,INTTY_U8);
+    let byte_list = core_types::ty_one(&mut w.p,TY_SEQ,byte);
+    wf_fact(&mut w,&mut st,byte_list,fresh,why,span)?;
+    let size = t4(b"(-> $0 (= (Makoto.Seq.len $1) (- $2 $3)))",guard,fresh,b,a,&mut w.t);
+    fact(&mut w,&mut st,size,why);
+    let spliced = t4(b"(Makoto.V2.list_splice $0 $1 $2 $3)",before,a,b,fresh,&mut w.t);
+    let changed = t3(b"(-> $0 (= $1 $2))",guard,after,spliced,&mut w.t);
+    fact(&mut w,&mut st,changed,why);
+    let kept = t4(b"(-> (! $0) (& (= $1 $2) (< $3 0)))",guard,after,before,status,&mut w.t);
+    fact(&mut w,&mut st,kept,why);
+    Some(())
+}
+
+// Loan roots and the destination of a call, four cells each and ascending:
+// the local, its value before the call, its new version and the number of
+// write-backs still to come.
+const ROOT: usize = 4;
+
+fn root_at(roots: &[u64], l: u64) -> usize {
+    let mut i = 0usize;
+    while i < roots.len() && roots[i] != l { i += ROOT; }
+    i
+}
+
+fn add_root(roots: &Vec<u64>, l: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut done = false;
+    let mut i = 0usize;
+    while i < roots.len() {
+        if !done && roots[i] >= l {
+            if roots[i] > l { push(&mut out,l); for k in 1usize..ROOT { push(&mut out,0); } }
+            done = true;
+        }
+        for k in 0usize..ROOT { push(&mut out,roots[i+k]); }
+        i += ROOT;
+    }
+    if !done { push(&mut out,l); for k in 1usize..ROOT { push(&mut out,0); } }
+    out
+}
+
+fn constant(w: &mut World, n: u64, span: u64) -> Option<u64> uses alloc {
+    let list = get(&w.p,w.p.root,PROGRAM_CONSTS);
+    if n < len(&w.p,list) as u64 { return Some(item(&w.p,list,n as usize)); }
+    shape(&mut w,span,b"missing loaned constant");
+    None
+}
+
+pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    let id = payload(&w.p,get(&w.p,v,STMTCALL_CALLEE));
+    let dst = get(&w.p,v,STMTCALL_DST);
+    let args = get(&w.p,v,STMTCALL_ARGS);
+    let ghosts = get(&w.p,v,STMTCALL_GHOST_ARGS);
+    let f = ob_world::func(&mut w,id,span)?;
+    let callee = get(&w.p,f,FUNC_NAME);
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    let size = len(&w.p,locals);
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let ret = get(&w.p,f,FUNC_RET);
+    let intrinsic = get(&w.p,f,FUNC_INTRINSIC);
+    let prints = intrinsic != 0 && tag(&w.p,intrinsic-1) == INTRINSIC_PRINTSTR;
+    let snap = table(&mut w,size);
+    // The formal and the place of each exclusive argument. A scratch
+    // buffer has place 0.
+    let mut formals: Vec<u64> = vec_new();
+    let mut places: Vec<u64> = vec_new();
+    // The vector behind each exclusive argument lent as a slice, or 0.
+    let mut vectors: Vec<u64> = vec_new();
+    let mut taken: Vec<u64> = vec_new();
+    let mut loans: Vec<u64> = vec_new();
+    let mut ai = 0usize;
+    let mut gi = 0usize;
+    if !prints {
+        for i in 0usize..len(&w.p,params) {
+            let prm = item(&w.p,params,i);
+            let mode = get(&w.p,prm,PARAM_MODE);
+            let l = get(&w.p,prm,PARAM_LOCAL);
+            let to = slot(&mut w,snap,size,l,span)?;
+            if mode == PARAMMODE_GHOST {
+                if gi >= len(&w.p,ghosts) { shape(&mut w,span,b"missing ghost argument"); return None; }
+                let g = item(&w.p,ghosts,gi);
+                gi += 1;
+                let mut env = env_of(&w,&x,&st);
+                wd_top(&mut w,&x,&mut st,&mut env,g,key)?;
+                let t = datum(&mut w,&mut env,g)?;
+                w.heap[to] = t;
+                continue;
+            }
+            if ai >= len(&w.p,args) { shape(&mut w,span,b"missing argument"); return None; }
+            let a = item(&w.p,args,ai);
+            ai += 1;
+            let ak = tag(&w.p,a);
+            let av = payload(&w.p,a);
+            if mode == PARAMMODE_VALUE && ak == ARG_VALUE {
+                push(&mut taken,av);
+                let t = operand(&mut w,&x,&st,av,span)?;
+                w.heap[to] = t;
+                continue;
+            }
+            if (mode == PARAMMODE_REF && ak == ARG_SHARED) || (mode == PARAMMODE_REFMUT && ak == ARG_MUT) {
+                let exclusive = mode == PARAMMODE_REFMUT;
+                push(&mut loans,if exclusive { 1 } else { 0 });
+                push(&mut loans,av);
+                let whole = loan_read(&mut w,&x,&st,av,span)?;
+                let formal_ty = get(&w.p,item(&w.p,locals,l as usize),LOCALDECL_TY);
+                let mut t = whole.a;
+                let mut vector = 0u64;
+                if core_types::base_tag(&w.p,formal_ty) == TY_SLICE && core_types::base_tag(&w.p,whole.b) == TY_VEC {
+                    vector = whole.a;
+                    t = elements(&mut w,whole.b,whole.a);
+                }
+                if exclusive { push(&mut formals,l); push(&mut places,av); push(&mut vectors,vector); }
+                w.heap[to] = t;
+                continue;
+            }
+            if mode == PARAMMODE_REF && ak == ARG_CONST {
+                let c = constant(&mut w,av,span)?;
+                let value = get(&w.p,c,CONSTDEF_VALUE);
+                let mut env = ob_render::new_env();
+                let t = datum(&mut w,&mut env,value)?;
+                w.heap[to] = t;
+                continue;
+            }
+            if mode == PARAMMODE_REFMUT && ak == ARG_SCRATCH {
+                push(&mut formals,l);
+                push(&mut places,0);
+                push(&mut vectors,0);
+                let n = natural(av,&mut w.t);
+                let t = t1(b"(List.replicate $0 0)",n,&mut w.t);
+                w.heap[to] = t;
+                continue;
+            }
+            shape(&mut w,span,b"argument mode does not match the parameter");
+            return None;
+        }
+    }
+    disjoint(&mut w,&x,&st,&loans,key,span)?;
+    if !prints {
+        ai = 0;
+        for i in 0usize..len(&w.p,params) {
+            let prm = item(&w.p,params,i);
+            if get(&w.p,prm,PARAM_MODE) == PARAMMODE_GHOST { continue; }
+            let a = item(&w.p,args,ai);
+            ai += 1;
+            let ak = tag(&w.p,a);
+            let av = payload(&w.p,a);
+            let mut from = 0u64;
+            let mut source = 0u64;
+            if ak == ARG_SHARED || ak == ARG_MUT {
+                let whole = loan_read(&mut w,&x,&st,av,span)?;
+                from = whole.b;
+                source = say1(&mut w,&x,b"%p",av);
+            } else if ak == ARG_CONST {
+                let c = constant(&mut w,av,span)?;
+                from = get(&w.p,c,CONSTDEF_TY);
+                let label = get(&w.p,c,CONSTDEF_NAME);
+                source = say1(&mut w,&x,b"%q",label);
+            } else { continue; }
+            let l = get(&w.p,prm,PARAM_LOCAL) as usize;
+            let formal_ty = get(&w.p,item(&w.p,locals,l),LOCALDECL_TY);
+            let missing = missing_preds(&mut w,from,formal_ty,span)?;
+            if missing.len() == 0 { continue; }
+            if ak == ARG_MUT { shape(&mut w,span,b"an exclusive loan at a formal with a refinement its place lacks (D-39)"); return None; }
+            for n in 0usize..missing.len() {
+                let value = w.heap[snap+l];
+                let claim = pred_claim(&mut w,missing[n],value,span,FUEL)?;
+                let what = say2(&mut w,&x,b"the loan of `%n` has type `%t`",source,formal_ty);
+                raise(&mut w,&x,&st,key,REFINEMENT,span,what,claim);
+            }
+        }
+    }
+    let mut cenv = ob_render::scope(snap,snap,size);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    requirements(&mut w,&x,&st,&mut cenv,needs,key,if intrinsic != 0 { span } else { 0 },b"requires clause %d of `%q`",callee)?;
+    let open_ended = is_partial(&w,&x);
+    if get(&w.p,f,FUNC_PARTIAL) == 1 && !open_ended {
+        let xs = [callee];
+        shaped(&mut w,&x,span,b"a total item calls the partial function `%q`",&xs);
+        return None;
+    }
+    if x.this == THIS_FN && x.id == id && !open_ended {
+        let measure = get(&w.p,f,FUNC_DECREASES);
+        descent(&mut w,&x,&mut st,&mut cenv,measure,key,span,callee)?;
+    }
+    let mut answer = 0u64;
+    if tag(&w.p,ret) != TY_UNIT {
+        let label = say1(&mut w,&x,b"cr%d",site);
+        let c = carrier_of(&mut w,ret,span)?;
+        let source = say2(&mut w,&x,b"result of the call of `%q` at s%d",callee,site);
+        let b = open_binder(&mut w,&mut st,label,c,source);
+        answer = var(b,&mut w.t);
+    }
+    let mut finals: Vec<u64> = vec_new();
+    for j in 0usize..formals.len() {
+        let ty = get(&w.p,item(&w.p,locals,formals[j] as usize),LOCALDECL_TY);
+        let label = say2(&mut w,&x,b"cw%d_%d",site,j as u64);
+        let c = carrier_of(&mut w,ty,span)?;
+        let source = say3(&mut w,&x,b"final referent %d of the call of `%q` at s%d",j as u64,callee,site);
+        let b = open_binder(&mut w,&mut st,label,c,source);
+        push(&mut finals,var(b,&mut w.t));
+    }
+    let mut host = 0usize;
+    let mut op = 0u64;
+    if intrinsic != 0 && tag(&w.p,intrinsic-1) == INTRINSIC_HOST && payload(&w.p,intrinsic-1) != HOSTOP_WIPE {
+        op = payload(&w.p,intrinsic-1);
+        let shape_at = ob_host::layout(&mut w,f,op)?; host = shape_at as usize;
+    }
+    let mut windows: Vec<u64> = vec_new();
+    if host != 0 {
+        let count = w.heap[host+LAYOUT_COUNT] as usize;
+        let list = w.heap[host+LAYOUT_WINDOWS] as usize;
+        for j in 0usize..count {
+            let mut label = 0u64;
+            if count == 1 { label = say1(&mut w,&x,b"w%d",site); } else { label = say2(&mut w,&x,b"w%d_%d",site,j as u64); }
+            let mut text: Vec<u8> = vec_new();
+            cat(&mut text,b"the bytes written into the window of `");
+            put_local_source(&w,locals,w.heap[list+3*j],&mut text);
+            let xs = [callee, site];
+            let rest = text_of(&w,x.locals,b"` by the call of `%q` at s%d",&xs);
+            cat(&mut text,&rest);
+            let source = name(&text,&mut w.t);
+            let ints = leaf(INT_C,&mut w.t);
+            let c = mk1(LIST_C,ints,&mut w.t);
+            let b = open_binder(&mut w,&mut st,label,c,source);
+            push(&mut windows,var(b,&mut w.t));
+        }
+    }
+    let mut roots: Vec<u64> = vec_new();
+    for j in 0usize..places.len() {
+        if places[j] == 0 { continue; }
+        let l = get(&w.p,places[j],PLACE_LOCAL);
+        let before = root_value(&mut w,&x,&st,l,span)?;
+        let next = add_root(&roots,l);
+        roots = next;
+        let at = root_at(&roots,l);
+        roots[at+1] = before;
+        roots[at+3] += 1;
+    }
+    for j in 0usize..taken.len() { moved(&mut w,&x,&st,taken[j]); }
+    if dst != 0 { let next = add_root(&roots,dst-1); roots = next; }
+    let mut r = 0usize;
+    while r < roots.len() {
+        let mut why = 0u64;
+        if dst != 0 && roots[r] == dst-1 { why = say1(&mut w,&x,b"result of the call at s%d",site); }
+        else { why = say1(&mut w,&x,b"written back by the call at s%d",site); }
+        let d = alloc_next(&mut w,&mut x,&mut st,roots[r],why,span)?;
+        roots[r+2] = d;
+        r += ROOT;
+    }
+    let origin = say2(&mut w,&x,b"s%d: summary of `%q`",site,callee);
+    if answer != 0 { wf_fact(&mut w,&mut st,ret,answer,origin,span)?; }
+    let after = copy_table(&mut w,snap,size);
+    let mut post = ob_render::scope(after,snap,size);
+    for j in 0usize..formals.len() {
+        let l = formals[j] as usize;
+        let ty = get(&w.p,item(&w.p,locals,l),LOCALDECL_TY);
+        wf_fact(&mut w,&mut st,ty,finals[j],origin,span)?;
+        let bk = core_types::base_tag(&w.p,ty);
+        if bk == TY_ARRAY || bk == TY_SLICE {
+            let before = w.heap[snap+l];
+            let kept = t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",finals[j],before,&mut w.t);
+            fact(&mut w,&mut st,kept,origin);
+        }
+        w.heap[after+l] = finals[j];
+    }
+    for j in 0usize..places.len() {
+        if places[j] == 0 { continue; }
+        let limits = last_range(&w.p,places[j]);
+        if limits == 0 { continue; }
+        let lo = get(&w.p,limits,PROJRANGE_0);
+        let hi = get(&w.p,limits,PROJRANGE_1);
+        let a = local_value(&mut w,&x,&st,lo,span)?;
+        let b = local_value(&mut w,&x,&st,hi,span)?;
+        let count = t3(b"(= (Makoto.Seq.len $0) (- $1 $2))",finals[j],b,a,&mut w.t);
+        fact(&mut w,&mut st,count,origin);
+    }
+    if intrinsic != 0 && tag(&w.p,intrinsic-1) == INTRINSIC_HOST && payload(&w.p,intrinsic-1) == HOSTOP_WIPE {
+        if finals.len() != 1 || answer == 0 { shape(&mut w,span,b"invalid byte wipe signature"); return None; }
+        let k = binder(b"wipe_index",&mut w.t);
+        let i = var(k,&mut w.t);
+        let guards = [t1(b"(<= 0 $0)",i,&mut w.t), t2(b"(< $0 (Makoto.Seq.len $1))",i,finals[0],&mut w.t)];
+        let byte = seq_get(finals[0],i,&mut w.t);
+        let cleared = t1(b"(= $0 0)",byte,&mut w.t);
+        let ints = leaf(INT_C,&mut w.t);
+        let all = quant_guarded(&mut w,k,ints,&guards,cleared);
+        fact(&mut w,&mut st,all,origin);
+        let zero = t1(b"(= $0 0)",answer,&mut w.t);
+        fact(&mut w,&mut st,zero,origin);
+    }
+    post.answer = answer;
+    if answer != 0 {
+        let status = lookup_status(&mut w,f,snap);
+        if status != 0 { let found = eq(answer,status,&mut w.t); fact(&mut w,&mut st,found,origin); }
+    }
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    for j in 0usize..len(&w.p,gives) {
+        let why = say2(&mut w,&x,b"%n, ensures clause %d",origin,(j+1) as u64);
+        let mut kind = ob_host::RANGE_CLAUSE;
+        if host != 0 { kind = w.heap[(w.heap[host+LAYOUT_KINDS] as usize)+j]; }
+        if kind >= ob_host::WINDOW_CLAUSE {
+            let i = (kind-ob_host::WINDOW_CLAUSE) as usize;
+            let at = (w.heap[host+LAYOUT_WINDOWS] as usize)+3*i;
+            window_facts(&mut w,&mut st,&mut post,snap,at,windows[i],answer,why,span)?;
+            continue;
+        }
+        if kind == ob_host::CRYPTO_CLAUSE {
+            let buffer = w.heap[host+LAYOUT_CRYPTO]-1;
+            let list = w.heap[host+LAYOUT_ARGS];
+            let mut i = 0usize;
+            while w.heap[(w.heap[host+LAYOUT_WINDOWS] as usize)+3*i] != buffer { i += 1; }
+            let symbol = crypto_symbol(op,&mut w);
+            let mut xs: Vec<u64> = vec_new();
+            for n in 0usize..len(&w.p,list) {
+                let e = item(&w.p,list,n);
+                let t = datum(&mut w,&mut post,e)?;
+                push(&mut xs,t);
+            }
+            if answer == 0 { shape(&mut w,span,b"a host record without a result"); return None; }
+            let output = app(symbol,&xs,&mut w.t);
+            let t = t3(b"(-> (<= 0 $0) (= $1 $2))",answer,windows[i],output,&mut w.t);
+            fact(&mut w,&mut st,t,why);
+            continue;
+        }
+        let prop = get(&w.p,item(&w.p,gives,j),CLAUSE_PROP);
+        let t = proposition(&mut w,&mut post,prop)?;
+        fact(&mut w,&mut st,t,why);
+    }
+    let written = say1(&mut w,&x,b"%n: write-back",origin);
+    for j in 0usize..places.len() {
+        if places[j] == 0 { continue; }
+        let l = get(&w.p,places[j],PLACE_LOCAL);
+        let path = get(&w.p,places[j],PLACE_PROJ);
+        let at = root_at(&roots,l);
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let mut part = finals[j];
+        if vectors[j] != 0 {
+            let label = name(b"elems",&mut w.t);
+            part = mk3(UPDATE,vectors[j],label,finals[j],&mut w.t);
+        }
+        let changed = rebuild(&mut w,&x,&st,roots[at+1],ty,path,0,part,span,true,256)?;
+        roots[at+1] = changed;
+        roots[at+3] -= 1;
+        if roots[at+3] == 0 {
+            let t = eq(roots[at+2],changed,&mut w.t);
+            fact(&mut w,&mut st,t,written);
+        }
+    }
+    let mut seen: Vec<u64> = vec_new();
+    for j in 0usize..places.len() {
+        if places[j] == 0 || len(&w.p,get(&w.p,places[j],PLACE_PROJ)) == 0 { continue; }
+        let l = get(&w.p,places[j],PLACE_LOCAL);
+        let mut known = false;
+        for i in 0usize..seen.len() { if seen[i] == l { known = true; } }
+        if known { continue; }
+        push(&mut seen,l);
+        let mut paths: Vec<u64> = vec_new();
+        for i in 0usize..places.len() {
+            if places[i] != 0 && get(&w.p,places[i],PLACE_LOCAL) == l { push(&mut paths,get(&w.p,places[i],PLACE_PROJ)); }
+        }
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let now = roots[root_at(&roots,l)+2];
+        refined_prefixes(&mut w,&x,&st,now,ty,&paths,key,span,l,b"the write-back of this call")?;
+        if tag(&w.p,ty) == TY_REFINED { wf_fact(&mut w,&mut st,ty,now,written,span)?; }
+    }
+    if dst != 0 && answer != 0 {
+        let now = roots[root_at(&roots,dst-1)+2];
+        let t = eq(now,answer,&mut w.t);
+        let text = say1(&mut w,&x,b"%n: destination",origin);
+        fact(&mut w,&mut st,t,text);
+    }
+    Some(())
+}
+
+pub fn spawn_call(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    let id = get(&w.p,v,STMTSPAWN_CALLEE);
+    let args = get(&w.p,v,STMTSPAWN_ARGS);
+    let dst = get(&w.p,v,STMTSPAWN_DST);
+    let f = ob_world::func(&mut w,id,span)?;
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let size = len(&w.p,get(&w.p,f,FUNC_LOCALS));
+    let mut by_value = len(&w.p,params) == len(&w.p,args);
+    for i in 0usize..len(&w.p,params) { if get(&w.p,item(&w.p,params,i),PARAM_MODE) != PARAMMODE_VALUE { by_value = false; } }
+    if !by_value { shape(&mut w,span,b"a spawned function takes its arguments by value only"); return None; }
+    let snap = table(&mut w,size);
+    for i in 0usize..len(&w.p,args) {
+        let l = get(&w.p,item(&w.p,params,i),PARAM_LOCAL);
+        let to = slot(&mut w,snap,size,l,span)?;
+        let o = item(&w.p,args,i);
+        let t = operand(&mut w,&x,&st,o,span)?;
+        w.heap[to] = t;
+    }
+    let mut cenv = ob_render::scope(snap,snap,size);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    let callee = get(&w.p,f,FUNC_NAME);
+    requirements(&mut w,&x,&st,&mut cenv,needs,key,0,b"requires clause %d of `%q`, spawned",callee)?;
+    for i in 0usize..len(&w.p,args) { let o = item(&w.p,args,i); moved(&mut w,&x,&st,o); }
+    let why = say1(&mut w,&x,b"task handle of the spawn at s%d",site);
+    let d = alloc_next(&mut w,&mut x,&mut st,dst,why,span)?;
+    let ty = local_ty(&mut w,&x,dst,span)?;
+    let origin = say1(&mut w,&x,b"s%d: spawn",site);
+    wf_fact(&mut w,&mut st,ty,d,origin,span)
+}
+
+pub fn locked_call(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    let id = get(&w.p,v,STMTWITHLOCK_CALLEE);
+    let args = get(&w.p,v,STMTWITHLOCK_ARGS);
+    let dst = get(&w.p,v,STMTWITHLOCK_DST);
+    let mutex = get(&w.p,v,STMTWITHLOCK_MUTEX);
+    let f = ob_world::func(&mut w,id,span)?;
+    if get(&w.p,f,FUNC_PARTIAL) == 1 { shape(&mut w,span,b"`with_lock` of a partial function"); return None; }
+    let whole = place(&mut w,&x,&st,mutex,span)?;
+    let own = core_types::base(&w.p,whole.b);
+    if tag(&w.p,own) != TY_MUTEX { shape(&mut w,span,b"`with_lock` of a place that is not a Mutex"); return None; }
+    let content = payload(&w.p,own);
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let size = len(&w.p,get(&w.p,f,FUNC_LOCALS));
+    let callee = get(&w.p,f,FUNC_NAME);
+    let ret = get(&w.p,f,FUNC_RET);
+    if len(&w.p,params) == 0 { shape(&mut w,span,b"a `with_lock` callee without its content parameter"); return None; }
+    if get(&w.p,item(&w.p,params,0),PARAM_MODE) != PARAMMODE_REFMUT || len(&w.p,params) != len(&w.p,args)+1 {
+        shape(&mut w,span,b"a `with_lock` callee takes `&mut T` and then the arguments");
+        return None;
+    }
+    let mut answer = 0u64;
+    if tag(&w.p,ret) != TY_UNIT {
+        let label = say1(&mut w,&x,b"cr%d",site);
+        let c = carrier_of(&mut w,ret,span)?;
+        let source = say2(&mut w,&x,b"result of the locked call of `%q` at s%d",callee,site);
+        let b = open_binder(&mut w,&mut st,label,c,source);
+        answer = var(b,&mut w.t);
+    }
+    let c = carrier_of(&mut w,content,span)?;
+    let in_label = say1(&mut w,&x,b"lk%d_in",site);
+    let in_source = say2(&mut w,&x,b"the content of `%p` when locked at s%d",mutex,site);
+    let in_binder = open_binder(&mut w,&mut st,in_label,c,in_source);
+    let locked = var(in_binder,&mut w.t);
+    let origin = say2(&mut w,&x,b"s%d: lock of `%p`",site,mutex);
+    wf_fact(&mut w,&mut st,content,locked,origin,span)?;
+    let snap = table(&mut w,size);
+    let first = get(&w.p,item(&w.p,params,0),PARAM_LOCAL);
+    let content_slot = slot(&mut w,snap,size,first,span)?;
+    w.heap[content_slot] = locked;
+    let mut taken: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,args) {
+        let prm = item(&w.p,params,i+1);
+        let mode = get(&w.p,prm,PARAM_MODE);
+        let a = item(&w.p,args,i);
+        let av = payload(&w.p,a);
+        let l = get(&w.p,prm,PARAM_LOCAL);
+        let to = slot(&mut w,snap,size,l,span)?;
+        let mut t = 0u64;
+        if mode == PARAMMODE_VALUE && tag(&w.p,a) == ARG_VALUE { push(&mut taken,av); t = operand(&mut w,&x,&st,av,span)?; }
+        else if mode == PARAMMODE_REF && tag(&w.p,a) == ARG_SHARED { let part = loan_read(&mut w,&x,&st,av,span)?; t = part.a; }
+        else { shape(&mut w,span,b"a `with_lock` argument that is not a value or a shared loan"); return None; }
+        w.heap[to] = t;
+    }
+    let mut cenv = ob_render::scope(snap,snap,size);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    requirements(&mut w,&x,&st,&mut cenv,needs,key,0,b"requires clause %d of `%q` under the lock",callee)?;
+    let out_label = say1(&mut w,&x,b"lk%d_out",site);
+    let out_source = say2(&mut w,&x,b"the content of `%p` when released at s%d",mutex,site);
+    let out_binder = open_binder(&mut w,&mut st,out_label,c,out_source);
+    let released = var(out_binder,&mut w.t);
+    for j in 0usize..taken.len() { moved(&mut w,&x,&st,taken[j]); }
+    let mut d = 0u64;
+    if dst != 0 {
+        let why = say1(&mut w,&x,b"result of the locked call at s%d",site);
+        d = alloc_next(&mut w,&mut x,&mut st,dst-1,why,span)?;
+    }
+    let summary = say2(&mut w,&x,b"s%d: summary of `%q` under the lock",site,callee);
+    if answer != 0 { wf_fact(&mut w,&mut st,ret,answer,summary,span)?; }
+    wf_fact(&mut w,&mut st,content,released,summary,span)?;
+    let after = copy_table(&mut w,snap,size);
+    w.heap[after+(first as usize)] = released;
+    let mut post = ob_render::scope(after,snap,size);
+    post.answer = answer;
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    for j in 0usize..len(&w.p,gives) {
+        let prop = get(&w.p,item(&w.p,gives,j),CLAUSE_PROP);
+        let t = proposition(&mut w,&mut post,prop)?;
+        let why = say2(&mut w,&x,b"%n, ensures clause %d",summary,(j+1) as u64);
+        fact(&mut w,&mut st,t,why);
+    }
+    if d != 0 {
+        if answer == 0 { shape(&mut w,span,b"a `with_lock` destination for a unit callee"); return None; }
+        let t = eq(d,answer,&mut w.t);
+        let text = say1(&mut w,&x,b"%n: destination",summary);
+        fact(&mut w,&mut st,t,text);
+    }
+    Some(())
+}
+
+pub fn lemma_call(w: &mut World, x: &Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    let id = get(&w.p,v,GHOSTCALL_LEMMA);
+    let args = get(&w.p,v,GHOSTCALL_ARGS);
+    let l = ob_world::lemma_def(&mut w,id,span)?;
+    let params = get(&w.p,l,LEMMA_PARAMS);
+    let size = len(&w.p,get(&w.p,l,LEMMA_LOCALS));
+    let callee = get(&w.p,l,LEMMA_NAME);
+    if len(&w.p,params) != len(&w.p,args) { shape(&mut w,span,b"lemma call with the wrong number of arguments"); return None; }
+    let snap = table(&mut w,size);
+    for i in 0usize..len(&w.p,args) {
+        let a = item(&w.p,args,i);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,a,key)?;
+        let prm = item(&w.p,params,i);
+        if prm >= size as u64 { shape(&mut w,span,b"lemma parameter out of range"); return None; }
+        let t = datum(&mut w,&mut env,a)?;
+        w.heap[snap+(prm as usize)] = t;
+    }
+    let mut cenv = ob_render::scope(snap,snap,size);
+    let needs = get(&w.p,l,LEMMA_REQUIRES);
+    requirements(&mut w,&x,&st,&mut cenv,needs,key,0,b"requires clause %d of `%q`",callee)?;
+    if x.this == THIS_LEMMA && x.id == id {
+        let measure = get(&w.p,l,LEMMA_DECREASES);
+        descent(&mut w,&x,&mut st,&mut cenv,measure,key,span,callee)?;
+    }
+    let gives = get(&w.p,l,LEMMA_ENSURES);
+    let assumed = get(&w.p,l,LEMMA_BODY) == 0;
+    for j in 0usize..len(&w.p,gives) {
+        let prop = get(&w.p,item(&w.p,gives,j),CLAUSE_PROP);
+        let t = proposition(&mut w,&mut cenv,prop)?;
+        let mut why = 0u64;
+        if assumed { why = say3(&mut w,&x,b"s%d: axiom `%q`, ensures clause %d",site,callee,(j+1) as u64); }
+        else { why = say3(&mut w,&x,b"s%d: lemma `%q`, ensures clause %d",site,callee,(j+1) as u64); }
+        fact(&mut w,&mut st,t,why);
+    }
+    Some(())
+}

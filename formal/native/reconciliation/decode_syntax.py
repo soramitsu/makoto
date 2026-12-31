@@ -26,8 +26,9 @@ MACROS = {"CONVERT_OF", "CREATE", "RECREATE", "COPY", "KILL", "UNDEFINED"}
 
 
 class Reader:
-    def __init__(self, text, c):
+    def __init__(self, text, c, *, indexed_targets=False):
         self.c = c
+        self.indexed_targets = indexed_targets
         self.tokens = []
         self.pos = 0
         i = 0
@@ -171,6 +172,13 @@ class Reader:
             return ("flags", self.expr())
         if self.peek() != "if" and self.peek(1) == "[":
             target = self.expr()
+            # Active recording blocks can write through nested subscripts.
+            # Parse the complete target before the projection cuts that path.
+            while self.indexed_targets and self.eat("["):
+                hi = self.expr()
+                lo = self.expr() if self.eat("..") else hi
+                self.take("]")
+                target = ("slice", target, hi, lo)
             self.take("=")
             return ("replace", target, self.expr())
 

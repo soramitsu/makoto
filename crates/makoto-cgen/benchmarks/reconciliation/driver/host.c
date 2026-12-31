@@ -3,7 +3,6 @@
 #if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#define RECONCILIATION_HOST
 #include "host.h"
 #include <stdlib.h>
 #include <string.h>
@@ -143,67 +142,23 @@ uint64_t host_time(uint64_t cpu) {
     return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
 }
 
-#ifdef OBSERVE_ALLOCATIONS
-/* One watched call makes at most eight requests and releases each block once.
- * Any other traffic stops the program. */
-static struct { uint64_t size; void *live; } slot[8];
-static uint64_t requests, freed, refused;
-static int watching;
-
-static void *request(size_t size) {
-    need(requests < 8 && freed == 0 && size != 0);
-    slot[requests].size = size;
-    slot[requests].live = NULL;
-    if (++requests == refused) return NULL;
-    void *p = malloc(size);
-    need(p != NULL); /* Distinguish a host failure from the injected one. */
-    slot[requests - 1].live = p;
-    return p;
-}
-
-void *host_malloc(size_t size) { return watching ? request(size) : malloc(size); }
-
-void *host_calloc(size_t count, size_t size) { need(!watching); return calloc(count, size); }
-
-void *host_realloc(void *p, size_t size) {
-    if (!watching) return realloc(p, size);
-    need(p == NULL);
-    return request(size);
-}
-
-void host_free(void *p) {
-    if (watching && p) {
-        size_t i = 0;
-        while (i < requests && slot[i].live != p) i++;
-        need(i < requests);
-        slot[i].live = NULL;
-        freed++;
-    }
-    free(p);
-}
-
-uint64_t host_watch(uint64_t refuse) {
-    need(!watching);
-    memset(slot, 0, sizeof slot);
-    requests = freed = 0;
-    refused = refuse;
-    watching = 1;
-    return 0;
-}
-
-uint64_t host_unwatch(void) {
-    need(watching);
-    watching = 0;
-    for (size_t i = 0; i < 8; i++) need(slot[i].live == NULL);
-    return requests;
-}
-
-uint64_t host_request(uint64_t index) { need(index < requests); return slot[index].size; }
-
-uint64_t host_releases(void) { return freed; }
-#else
+#ifndef OBSERVE
+/* observer.c defines these ten in an observing build. */
 uint64_t host_watch(uint64_t refuse) { (void)refuse; abort(); }
 uint64_t host_unwatch(void) { abort(); }
-uint64_t host_request(uint64_t index) { (void)index; abort(); }
-uint64_t host_releases(void) { abort(); }
+uint64_t host_request(uint64_t index, uint64_t word) { (void)index; (void)word; abort(); }
+uint64_t host_released(void) { abort(); }
+uint64_t host_events(const uint64_t *expected, size_t n, const uint64_t *events, size_t m) {
+    (void)expected; (void)n; (void)events; (void)m;
+    abort();
+}
+uint64_t host_arm(const uint64_t *expected, size_t n) { (void)expected; (void)n; abort(); }
+uint64_t host_disarm(void) { abort(); }
+uint64_t host_place(const uint8_t *data, size_t n) { (void)data; (void)n; abort(); }
+uint64_t host_place_words(const uint64_t *data, size_t n) { (void)data; (void)n; abort(); }
+uint64_t host_frame(const uint64_t *frame, size_t words, const uint64_t *registers, size_t ten,
+                    uint64_t lo, uint64_t hi, uint64_t *trace, size_t count) {
+    (void)frame; (void)words; (void)registers; (void)ten; (void)lo; (void)hi; (void)trace; (void)count;
+    abort();
+}
 #endif

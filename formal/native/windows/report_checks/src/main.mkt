@@ -6,6 +6,7 @@ mod archive;
 mod module_set;
 use std::byte_writer::writer;
 use std::byte_writer::number;
+use std::byte_writer::put;
 use std::byte_writer::finish;
 use std::bytes::concat;
 use std::bytes::equal;
@@ -189,9 +190,12 @@ fn writer_row(d: &[u8], p: usize, name: &[u8], row: usize, entries: usize) -> Op
     for i in 0usize..chunks.len() {
         if i >= chunks.len() || i >= lengths.len() { return None; }
         let chunk = array_offsets(&d, chunks[i])?;
-        if chunk.len() as u64 != unsigned(&d, lengths[i])? { return None; }
+        let size = unsigned(&d, lengths[i])?;
+        if chunk.len() as u64 != size { return None; }
         for j in 0usize..chunk.len() {
-            if j >= chunk.len() || pos >= data.len() || unsigned(&d, chunk[j])? != data[pos] as u64 { return None; }
+            if j >= chunk.len() || pos >= data.len() { return None; }
+            let byte = unsigned(&d, chunk[j])?;
+            if byte != data[pos] as u64 { return None; }
             pos += 1;
         }
     }
@@ -282,19 +286,110 @@ fn statuses(raw: &[u8]) -> Option<()> uses alloc, io {
     Some(())
 }
 
+
+// The producer identity is checked against attestation separately. Strip
+// only those fields that are verified independently for each architecture.
+fn observations(out:&mut Vec<u8>, d:&[u8], name:&[u8]) -> Option<()> uses alloc {
+    let at = field(&d,0,&name);
+    let mut claims:Vec<u8> = vec_new();
+    let members = std::json_value::member_offsets(&d,at)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&d,members[i].key)?;
+        if !equal(&key,b"source_sha256") && !equal(&key,b"provenance") {
+            std::json_members::add_value(&mut claims,&key,&d,members[i].value)?;
+        }
+    }
+    let body = std::json_members::object(&claims)?;
+    let ok = std::json_members::add(&mut out,&name,&body,false);
+    ok
+}
+
+fn check_proofs(d:&[u8], root:&[u8], core:&[u8]) -> Option<()> uses fs,alloc,io {
+    let kind = string(&d,field(&d,0,b"kind"))?;
+    let mut fields:Vec<u8> = vec_new();
+    if equal(&kind,b"entries") {
+        observations(&mut fields,&d,b"left")?;
+        observations(&mut fields,&d,b"right")?;
+        std::json_members::add_value(&mut fields,b"fixtures",&d,field(&d,0,b"fixtures"))?;
+        std::json_members::add_value(&mut fields,b"inputs",&d,field(&d,0,b"inputs"))?;
+        let request = std::json_members::object(&fields)?;
+        pair(&request)?;
+        module_set::verify(&d,b"left",&root,&core)?;
+        module_set::verify(&d,b"right",&root,&core)?;
+    } else {
+        let writes = equal(&kind,b"writes");
+        if !writes && !equal(&kind,b"diagnostics") { return None; }
+        observations(&mut fields,&d,b"parent")?;
+        observations(&mut fields,&d,b"report")?;
+        let plan = field(&d,0,b"plan");
+        let projection = field(&d,0,b"core");
+        std::json_members::add_value(&mut fields,b"cases",&d,field(&d,plan,b"cases"))?;
+        std::json_members::add_value(&mut fields,b"targets",&d,field(&d,projection,b"names"))?;
+        std::json_members::add_value(&mut fields,b"digest",&d,field(&d,0,b"digest"))?;
+        let request = std::json_members::object(&fields)?;
+        schedules(&request,writes)?;
+        module_set::verify(&d,b"report",&root,&core)?;
+    }
+    Some(())
+}
+
+// Recover each literal once, in the order fixed by the generator plan.
+// Response counts and regenerated modules are checked independently.
+fn table(d: &[u8], root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let module = string(&d,field(&d,0,b"module"))?;
+    let ident = std::byte_fields::identifier(&module,0)?;
+    if ident.start != 0 || ident.end != module.len() { return None; }
+    let size = unsigned(&d,field(&d,0,b"size"))?;
+    let width = unsigned(&d,field(&d,0,b"width"))?;
+    if size == 0 || width == 0 { return None; }
+    let name = concat(&module,b"Data")?;
+    let data = archive::source(&root,&name)?;
+    let image = literals::program(&d,&data)?;
+    let frames = literals::frames(&data,size)?;
+    let mut out = writer();
+    put(&mut out,b"{\"binary\":\"");
+    std::byte_writer::hex_bytes(&mut out,&image,false);
+    put(&mut out,b"\",\"frames\":");
+    put(&mut out,&frames);
+    put(&mut out,b",\"links\":[");
+    let mut start = 0u64;
+    while start < size
+        invariant start <= size
+        decreases size-start
+    {
+        let suffix = std::decimal::digits(start)?;
+        let part = std::template::render_two(b"@0@Part@1@",&module,&suffix)?;
+        let source = archive::source(&root,&part)?;
+        let rows = literals::responses(&source,size,start,width)?;
+        if rows.len() < 3 { return None; }
+        if start > 0 { put(&mut out,b","); }
+        put(&mut out,&rows[1..rows.len()-1]);
+        if width >= size-start { start = size; }
+        else { start += width; }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
 fn check() -> Option<Vec<u8>> uses env, fs, alloc, io {
     let request = read_argument(1, 67108864)?;
     let d = std::json_object::checked(&request)?;
     let mode = field(&d, 0, b"mode");
+    if is_value(&d, mode, b"\"table\"") {
+        let root = std::file_args::path_argument(2)?;
+        return table(&d,&root);
+    }
     if is_value(&d, mode, b"\"archive\"") {
         let pin = read_argument(2,16384)?;
         let root = std::file_args::path_argument(3)?;
         return archive::load(&root,&pin);
     }
-    if is_value(&d, mode, b"\"modules\"") {
+    if is_value(&d,mode,b"\"modules\"") || is_value(&d,mode,b"\"proofs\"") {
         let root = std::file_args::path_argument(2)?;
         let core = std::file_args::path_argument(3)?;
-        module_set::check(&d,&root,&core)?;
+        if is_value(&d,mode,b"\"proofs\"") { check_proofs(&d,&root,&core)?; }
+        else { module_set::check(&d,&root,&core)?; }
         return std::bytes::copy(b"ok");
     }
     if is_value(&d, mode, b"\"statuses\"") {

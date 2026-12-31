@@ -1,15 +1,91 @@
+mod selector;
 mod rust;
+mod binding;
 mod cases;
 mod relocation;
 mod caller;
+mod caller_isa;
 mod layout;
 use std::decimal::argument;
 use std::file_args::read_argument;
 use std::file_args::path_argument;
 use std::bytes::equal;
 
+// The comparison and all edit checks use fresh projections of the same
+// pair of snapshots. Every diagnosis must correspond to its own mutation.
+fn mutation(original: Vec<u8>, plan: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut data = original;
+    let row = std::json::item(&plan,0,n);
+    let offset = std::json_value::unsigned(&plan,std::json::item(&plan,row,0))?;
+    let bit = std::json_value::unsigned(&plan,std::json::item(&plan,row,1))?;
+    if bit >= 32 || offset >= data.len() as u64 || data.len() > 1048576 { return None; }
+    let pos = offset as usize+(bit/8) as usize;
+    if pos >= data.len() { return None; }
+    let mask = 1u8 << (bit%8) as u32;
+    data[pos] = data[pos] ^ mask;
+    Some(data)
+}
+
+fn observed(report: &[u8], plan: &[u8], errors: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = std::json_value::array_offsets(&plan,0)?;
+    let replies = std::json_lines::strings(&errors)?;
+    let results = std::json_value::array_offsets(&replies,0)?;
+    if rows.len() != 11 || results.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= results.len() { return None; }
+        let expected = std::json_value::string(&plan,std::json::item(&plan,rows[i],2))?;
+        let actual = std::json_value::string(&replies,results[i])?;
+        if !equal(&actual,&expected) {
+            eprint_bytes(b"unexpected Rust control rejection: ");
+            eprint_bytes(&actual);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"{\"report\":");
+    std::byte_writer::put(&mut out,&report);
+    std::byte_writer::put(&mut out,b",\"rejected\":");
+    std::byte_writer::put(&mut out,&replies);
+    std::byte_writer::put(&mut out,b"}");
+    let doc = std::byte_writer::finish(out)?;
+    let text = std::json_text::indented(&doc,2)?;
+    std::bytes::concat(&text,b"\n")
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"selector") { return selector::replay(std::binary_io::read_le(8)?); }
+    if equal(&mode,b"selector-plan") {
+        let raw = read_argument(3,6108)?;
+        return selector::plan(&raw,argument(2,1)? != 0);
+    }
+    if equal(&mode,b"selector-report") {
+        let doc = read_argument(3,65536)?;
+        let image = read_argument(4,1048576)?;
+        let batch = read_argument(5,1688)?;
+        let raw = read_argument(6,6108)?;
+        return selector::report(&doc,&image,&batch,&raw,argument(2,1)? != 0);
+    }
+    if equal(&mode,b"link-layout") || equal(&mode,b"link-bodies") {
+        let image = read_argument(2,0x84000)?;
+        let rows = read_argument(3,4194304)?;
+        if equal(&mode,b"link-bodies") { return binding::bodies(&image,&rows); }
+        binding::layout(&image,&rows)?;
+        return std::bytes::copy(b"ok\n");
+    }
+    if equal(&mode,b"mutate") {
+        let image = read_argument(2,1048576)?;
+        let plan = read_argument(3,65536)?;
+        let n = argument(4,10)? as usize;
+        return mutation(image,&plan,n);
+    }
+    if equal(&mode,b"observed") {
+        let report = read_argument(2,1048576)?;
+        let plan = read_argument(3,65536)?;
+        let errors = read_argument(4,65536)?;
+        return observed(&report,&plan,&errors);
+    }
     if equal(&mode,b"compare") {
         let kind = path_argument(2)?;
         let slices = equal(&kind,b"slices");
@@ -38,6 +114,18 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         return Some(cases);
     }
     let data = read_argument(2,1048576)?;
+    if equal(&mode,b"caller-plan") { return caller_isa::plan(&data); }
+    if equal(&mode,b"caller-fetch") {
+        let observations = read_argument(3,1048576)?;
+        let spellings = read_argument(4,65536)?;
+        return caller_isa::fetched(&data,&observations,&spellings);
+    }
+    if equal(&mode,b"caller-masks") { return caller_isa::masks(&data); }
+    if equal(&mode,b"caller-report") {
+        let batch = read_argument(3,1048576)?;
+        let observations = read_argument(4,1048576)?;
+        return caller_isa::report(&data,&batch,&observations);
+    }
     if equal(&mode,b"layout") { return layout::check(&data,argument(3,u64::MAX)?); }
     if equal(&mode,b"canonical") {
         match caller::canonical(&data) {

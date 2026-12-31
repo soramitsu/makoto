@@ -364,6 +364,15 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
     if n <= 0 || count <= 0 {
         return None;
     }
+    if equal(&cmd[0..count as usize],b"digest") {
+        let mut tail = [0u8;1];
+        let last = os_arg(3,&mut tail);
+        if last != -2 { return None; }
+        let src = input(2)?;
+        let hash = hex(&src);
+        put(&mut out,&hash);
+        return Some(true);
+    }
     let plan = equal(&cmd[0..count as usize],b"plan");
     let complete = equal(&cmd[0..count as usize],b"complete");
     let identity = equal(&cmd[0..count as usize],b"identity");
@@ -421,6 +430,31 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
         if !equal(&source,&projection) { return None; }
         let template = input(5)?;
         replacement(&mut out,header,&source,&template)?;
+        return Some(true);
+    }
+    if equal(&cmd[0..count as usize],b"routine") {
+        // Use the image reader's file range as the origin for the patch.
+        // The archived PC remains the virtual address of the first word.
+        let mut tail = [0u8;1];
+        let last = os_arg(6,&mut tail);
+        if last != -2 { return None; }
+        let image = input(3)?;
+        let raw = input(4)?;
+        let core = compact(&raw)?;
+        let ranges = input(5)?;
+        let id = std::core_ranges::function_id(&core,b"frame",b"write_word")?;
+        let body = std::core_ranges::find(&ranges,id,image.len())?;
+        if body.start >= body.end || body.end > image.len() || (body.end-body.start)%4 != 0 {
+            return None;
+        }
+        put(&mut out,b"[");
+        number(&mut out,body.pc);
+        put(&mut out,b",");
+        number(&mut out,body.start as u64);
+        put(&mut out,b",");
+        number(&mut out,body.pc);
+        put(&mut out,b"]\n");
+        put(&mut out,&image[body.start..body.end]);
         return Some(true);
     }
     let gate = equal(&cmd[0..count as usize], b"bind");

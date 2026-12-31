@@ -53,7 +53,7 @@ moon_check() (
     "${CC:-cc}" "$@" "$label.c" -o "$label.study"
     "./$label.study" > "$label.txt"
     rm "$label.c" "$label.tests" "$label.study"
-    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ]; then
+    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ]; then
         cmp "$src/expected.txt" "$label.txt"
     elif [ "$label" = twelve ]; then
         grep -q ' survivors=0$' "$label.txt"
@@ -112,6 +112,86 @@ bipyramid_check() (
     rm bipyramid-capacity.study bipyramid-capcheck.study
     rm bipyramid-extend.study bipyramid-check.study
 )
+elf_blind() (
+    set -eu
+    label=blind
+    src=$root/examples/learn-elf-calculator/validation/blind.mkt
+    "$MAKOTO_SEED" < "$src" > "$label.c"
+    set -- -std=c11 -O1 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST "$label.c" -o "$label.tests"
+    "./$label.tests"
+    "${CC:-cc}" "$@" "$label.c" -o "$label.gen"
+    "./$label.gen" > "$label-input.csv"
+    rm "$label.c" "$label.tests" "$label.gen"
+    # Recompute Mix and charge it inside each serial pair's allowance.
+    for arm in stride scatter relay; do
+        set -- sh -ec '
+            arm=$1
+            ./study --example-mix blind-input.csv "blind-$arm-base.csv" > "blind-$arm-base.txt"
+            ./study "--example-$arm" blind-input.csv "blind-$arm.csv" > "blind-$arm.txt"
+            ./choose.study blind-input.csv "blind-$arm.csv" "blind-$arm-base.csv" "blind-$arm-pair.csv" > "blind-$arm-pair.txt"
+        ' sh "$arm"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        "$@"
+        for tag in "$arm" "$arm-base" "$arm-pair"; do
+            ./study --check-example blind-input.csv "blind-$tag.csv" > "blind-$tag-replay.txt"
+            cmp "blind-$tag.txt" "blind-$tag-replay.txt"
+        done
+        cmp blind-stride-base.csv "blind-$arm-base.csv"
+    done
+    sed '$d' blind-stride.csv > blind-short.csv
+    if ./choose.study blind-input.csv blind-short.csv blind-stride-base.csv blind-invalid.csv > blind-refused.log 2>&1; then exit 1; fi
+    test ! -e blind-invalid.csv
+    grep -q 'invalid inputs' blind-refused.log
+    if ./study --check-example blind-input.csv blind-short.csv > blind-reject.log 2>&1; then exit 1; fi
+    grep -q 'invalid batch' blind-reject.log
+)
+elf_rivals() (
+    set -eu
+    src=$root/examples/learn-elf-calculator/validation/rivals.mkt
+    "$MAKOTO_SEED" < "$src" > rivals.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST rivals.c -o rivals.tests
+    ./rivals.tests
+    "${CC:-cc}" "$@" rivals.c -o rivals.gen
+    ./rivals.gen > rivals-input.csv
+    rm rivals.c rivals.tests rivals.gen
+    for arm in span forest bridge mix stride scatter; do
+        set -- ./study "--example-$arm" rivals-input.csv "rivals-$arm.csv"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" > "rivals-$arm.txt" 2> "rivals-$arm.time"
+        ./study --check-example rivals-input.csv "rivals-$arm.csv" > "rivals-$arm-replay.txt"
+        cmp "rivals-$arm.txt" "rivals-$arm-replay.txt"
+    done
+    for arm in forest span bridge; do
+        set -- sh -ec '
+            arm=$1
+            ./study --example-mix rivals-input.csv "rivals-$arm-base.csv" > "rivals-$arm-base.txt"
+            ./study "--example-$arm" rivals-input.csv "rivals-$arm-again.csv" > "rivals-$arm-again.txt"
+            ./choose.study rivals-input.csv "rivals-$arm-again.csv" "rivals-$arm-base.csv" "rivals-$arm-pair.csv" > "rivals-$arm-pair.txt"
+        ' sh "$arm"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" 2> "rivals-$arm-pair.time"
+        ./study --check-example rivals-input.csv "rivals-$arm-pair.csv" > "rivals-$arm-pair-replay.txt"
+        cmp "rivals-$arm-pair.txt" "rivals-$arm-pair-replay.txt"
+        cmp "rivals-$arm.csv" "rivals-$arm-again.csv"
+        cmp "rivals-$arm-base.csv" rivals-mix.csv
+    done
+    sed '$d' rivals-forest.csv > rivals-short.csv
+    if ./study --check-example rivals-input.csv rivals-short.csv > rivals-refused.log 2>&1; then exit 1; fi
+    grep -q 'invalid batch' rivals-refused.log
+    if ./choose.study rivals-input.csv rivals-short.csv rivals-mix.csv rivals-invalid.csv > rivals-choose-refused.log 2>&1; then exit 1; fi
+    grep -q 'invalid inputs' rivals-choose-refused.log
+    test ! -e rivals-invalid.csv
+)
 elf_choose() (
     set -eu
     src=$root/examples/learn-elf-calculator
@@ -135,6 +215,8 @@ elf_choose() (
         test ! -e "$s-invalid.csv"
         grep -q 'invalid inputs' "$s-choose-refused.log"
     done
+    elf_blind
+    elf_rivals
     rm choose.c choose.tests choose.study
     rm -r selector
 )
@@ -144,6 +226,7 @@ elf_validation() (
     dir=$root/examples/learn-elf-calculator/validation
     src=$dir/main.mkt
     if [ "$label" = holdout ]; then src=$dir/holdout.mkt; fi
+    if [ "$label" = gaps ]; then src=$dir/gaps.mkt; fi
     "$MAKOTO_SEED" < "$src" > "$label.c"
     set -- -std=c11 -O1 -fwrapv -fno-strict-aliasing -Werror=return-type
     if [ "${SANITIZE:-0}" = 1 ]; then
@@ -155,7 +238,9 @@ elf_validation() (
     "./$label.gen" > "$label-input.csv"
     rm "$label.c" "$label.tests" "$label.gen"
     # One fixed batch and a common wall-clock limit on hosts with timeout.
-    for arm in stride mix scatter stream relay; do
+    set -- stride mix scatter stream relay
+    if [ "$label" = gaps ]; then set -- stride span bridge forest; fi
+    for arm do
         set -- "$d/study" "--example-$arm" "$label-input.csv" "$label-$arm.csv"
         if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
         "$@" > "$label-$arm.txt"
@@ -213,6 +298,8 @@ study() (
                 moon_check middle18
                 moon_check core12
                 moon_check core11pair
+                moon_check nineteen-a
+                moon_check runs19
                 moon_check bipyramid
                 bipyramid_check
                 for mutation in 's/^fixed 0/fixed 9/' 's/^face 0 /face 37 /' 's/^edge 0 /edge 0 0 /' '$d'; do
@@ -265,6 +352,11 @@ study() (
                 sed '$d' cascade-input.csv > cascade-short.csv
                 if "$d/study" --cascade < cascade-short.csv > cascade-refused.log 2>&1; then exit 1; fi
                 grep -qx 'invalid frontier rows' cascade-refused.log
+                grep -E '^(beyond|trial),' cascade.txt > fans-input.csv
+                "$d/study" --fans < fans-input.csv > fans.txt
+                sed '$d' fans-input.csv > fans-short.csv
+                if "$d/study" --fans < fans-short.csv > fans-short.log 2>&1; then exit 1; fi
+                grep -qx 'invalid cascade rows' fans-short.log
                 "$d/study" --secants > secants.txt
                 if "$d/study" --secants extra > secants-refused.log 2>&1; then exit 1; fi
                 grep -q 'usage:' secants-refused.log
@@ -429,6 +521,7 @@ study() (
                 grep -q 'invalid batch' mix-refused.log
                 elf_validation validation
                 elf_validation holdout
+                elf_validation gaps
                 elf_choose
                 "$d/study" --basis-input > fixtures.csv
                 "$d/study" --example-indexed fixtures.csv control.csv > control.txt

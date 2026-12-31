@@ -1,4 +1,4 @@
-// Write learned stopping rules as Makoto source and learn.json records.
+// Write sequence readouts as Makoto source and learn.json records.
 mod lex;
 mod data;
 mod network;
@@ -6,9 +6,11 @@ mod forest;
 mod encoder;
 mod heads;
 mod decoder;
+mod handoff;
 mod fit;
 mod sequence;
 mod count;
+mod stream;
 mod rows;
 mod emissions;
 mod terminal;
@@ -25,12 +27,36 @@ mod record;
 mod source;
 mod plan;
 mod lookup;
+mod threshold;
+mod rollout;
+mod affine;
+mod blocks;
+mod stamped;
+mod materialize;
+mod loops;
+mod subtrees;
+mod counts;
+mod fold_plan;
+mod fold_math;
+mod postorder;
+mod fold_writer;
+mod fold_cases;
+mod direct;
+mod length_record;
+mod count_cases;
+mod loop_cases;
 mod probes;
 mod writer_tests;
 
 fn usage() -> u8 uses io {
-    eprint_bytes(b"usage: writers --source|--records\n");
+    eprint_bytes(b"usage: writers --source|--records|--loops|--arrays|--counts\n");
     2
+}
+
+fn write_rules(records: bool) -> Option<()> uses alloc, io {
+    probes::run(records)?;
+    if records { count_cases::records()?; }
+    Some(())
 }
 
 fn main() -> u8 uses env, alloc, io {
@@ -39,8 +65,21 @@ fn main() -> u8 uses env, alloc, io {
     let n = os_arg(1,&mut arg);
     if n <= 0 || n > arg.len() as i64 || os_arg(2,&mut extra) != -2 { return usage(); }
     let records = std::bytes::equal(&arg[0..(n as usize)],b"--records");
+    if std::bytes::equal(&arg[0..(n as usize)],b"--counts") {
+        match count_cases::run() {
+            Some(_) => { return 0; },
+            None => { eprint_bytes(b"could not write stream count\n"); return 1; },
+        }
+    }
+    let arrays = std::bytes::equal(&arg[0..(n as usize)],b"--arrays");
+    if arrays || std::bytes::equal(&arg[0..(n as usize)],b"--loops") {
+        match loop_cases::run(arrays) {
+            Some(_) => { return 0; },
+            None => { eprint_bytes(b"could not write sequence loop\n"); return 1; },
+        }
+    }
     if !records && !std::bytes::equal(&arg[0..(n as usize)],b"--source") { return usage(); }
-    match probes::run(records) {
+    match write_rules(records) {
         Some(_) => { return 0; },
         None => { eprint_bytes(b"could not write stopping rule\n"); return 1; },
     }

@@ -1,0 +1,240 @@
+// Which executable statements a set of runs reached, by source span
+// (kotowari/05-toolchain.md section 8). Tests, nested blocks and functions
+// never called are all included.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::FUNC_BODY;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::SWITCHARM_BODY;
+use core_types::put;
+use int_report::Sources;
+use int_state::Exec;
+
+// Record from now on.
+pub fn start(x: &mut Exec, p: &Image) uses alloc {
+    x.covering = true;
+    int_heap::widen(&mut x.covered,p.cells.len()/64+1);
+}
+
+fn is_hit(x: &Exec, s: u64) -> bool { (x.covered[(s >> 6) as usize] >> ((s & 63) as u32)) & 1 == 1 }
+
+// The span of a statement that counts, or 0. Ghost statements do not run.
+// The front end gives the return of a body that ends without one the byte of
+// the closing brace.
+fn span_of(p: &Image, s: u64) -> u64 {
+    let span = get(&p,s,STMT_SPAN);
+    let kind = get(&p,s,STMT_KIND);
+    let k = tag(&p,kind);
+    let lo = get(&p,span,SPAN_LO);
+    let hi = get(&p,span,SPAN_HI);
+    if get(&p,span,SPAN_FILE) == 4294967295 || lo >= hi || k == STMTKIND_GHOST { return 0; }
+    if k == STMTKIND_RETURN && get(&p,payload(&p,kind),STMTRETURN_VALUE) == 0 && hi-lo == 1 { return 0; }
+    span
+}
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+// Rows of file, first byte, end and hit, in no order.
+fn collect(x: &Exec, p: &Image, body: u64, out: &mut Vec<u64>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,body) {
+        let s = item(&p,body,i);
+        let span = span_of(&p,s);
+        if span != 0 {
+            add(&mut out,get(&p,span,SPAN_FILE));
+            add(&mut out,get(&p,span,SPAN_LO));
+            add(&mut out,get(&p,span,SPAN_HI));
+            add(&mut out,if is_hit(&x,s) { 1u64 } else { 0u64 });
+        }
+        let kind = get(&p,s,STMT_KIND);
+        let k = tag(&p,kind);
+        let a = payload(&p,kind);
+        if k == STMTKIND_IF {
+            collect(&x,&p,get(&p,a,STMTIF_THEN_BLOCK),&mut out,fuel-1);
+            collect(&x,&p,get(&p,a,STMTIF_ELSE_BLOCK),&mut out,fuel-1);
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = get(&p,a,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) { collect(&x,&p,get(&p,item(&p,arms,j),SWITCHARM_BODY),&mut out,fuel-1); }
+        }
+        if k == STMTKIND_WHILE {
+            collect(&x,&p,get(&p,a,STMTWHILE_HEAD),&mut out,fuel-1);
+            collect(&x,&p,get(&p,a,STMTWHILE_BODY),&mut out,fuel-1);
+        }
+    }
+}
+
+fn below(rows: &Vec<u64>, a: usize, b: usize) -> bool {
+    for k in 0usize..3 { if rows[4*a+k] != rows[4*b+k] { return rows[4*a+k] < rows[4*b+k]; } }
+    false
+}
+
+// Every eligible span once in source order: file, first byte, end, and
+// whether an execution reached a statement with this span.
+pub fn spans(x: &Exec, p: &Image) -> Vec<u64> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let body = get(&p,item(&p,fns,i),FUNC_BODY);
+        if body != 0 { collect(&x,&p,body-1,&mut rows,4096); }
+    }
+    let n = rows.len()/4;
+    // Merge ever longer sorted runs.
+    let mut size = 1usize;
+    while size < n {
+        let mut next: Vec<u64> = vec_new();
+        let mut at = 0usize;
+        while at < n {
+            let middle = if at+size < n { at+size } else { n };
+            let end = if at+2*size < n { at+2*size } else { n };
+            let mut i = at;
+            let mut j = middle;
+            while i < middle || j < end {
+                let left = j == end || i < middle && !below(&rows,j,i);
+                let k = if left { i } else { j };
+                for m in 0usize..4 { add(&mut next,rows[4*k+m]); }
+                if left { i += 1; } else { j += 1; }
+            }
+            at = end;
+        }
+        rows = next;
+        size = 2*size;
+    }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        if i > 0 && !below(&rows,i-1,i) {
+            if rows[4*i+3] == 1 { let last = out.len()-1; out[last] = 1; }
+            continue;
+        }
+        for m in 0usize..4 { add(&mut out,rows[4*i+m]); }
+    }
+    out
+}
+
+pub struct Lines { pub text: Vec<u8>, pub covered: u64, pub total: u64 }
+
+fn line(out: &mut Vec<u8>, before: &[u8], n: u64, after: &[u8]) uses alloc {
+    put(&mut out,&before);
+    int_heap::put_word(&mut out,n);
+    put(&mut out,&after);
+}
+
+fn mark(out: &mut Vec<u8>, row: u64, hit: bool) uses alloc {
+    line(&mut out,b"DA:",row,b",");
+    if hit { put(&mut out,b"1\n"); } else { put(&mut out,b"0\n"); }
+}
+
+// An LCOV report of the lines of the package's own files, in the order of
+// their paths. A line is covered when any statement that starts on it is.
+pub fn lcov(p: &Image, s: &Sources, rows: &Vec<u64>, prefix: &[u8]) -> Lines uses alloc {
+    let mut r = Lines { text: vec_new(), covered: 0, total: 0 };
+    let n = s.files.len()/int_report::FILE;
+    let mut done: Vec<u8> = vec_new();
+    for f in 0usize..n { put(&mut done,b"0"); }
+    for round in 0usize..n {
+        let mut file = n;
+        let mut path: Vec<u8> = vec_new();
+        for f in 0usize..n {
+            if done[f] != 48 || s.files[int_report::FILE*f+int_report::OWNED] == 0 { continue; }
+            let mut other: Vec<u8> = vec_new();
+            int_report::put_file(&p,f,&mut other);
+            if file == n || std::byte_index::compare(&other,&path) < 0 { file = f; path = other; }
+        }
+        if file == n { break; }
+        done[file] = 49;
+        let a = s.files[int_report::FILE*file+int_report::START] as usize;
+        let b = s.files[int_report::FILE*file+int_report::STOP] as usize;
+        let mut at = 0usize;
+        let mut row = 1u64;
+        let mut open = 0u64;
+        let mut hit = false;
+        let mut lines = 0u64;
+        let mut hits = 0u64;
+        for i in 0usize..rows.len()/4 {
+            if rows[4*i] != file as u64 { continue; }
+            let lo = rows[4*i+1] as usize;
+            while at < lo && a+at < b { if s.text[a+at] == 10 { row += 1; } at += 1; }
+            if open != row {
+                if open != 0 {
+                    mark(&mut r.text,open,hit);
+                    lines += 1;
+                    if hit { hits += 1; }
+                } else {
+                    put(&mut r.text,b"SF:");
+                    put(&mut r.text,&prefix);
+                    put(&mut r.text,&path);
+                    put(&mut r.text,b"\n");
+                }
+                open = row;
+                hit = false;
+            }
+            if rows[4*i+3] == 1 { hit = true; }
+        }
+        if open == 0 { continue; }
+        mark(&mut r.text,open,hit);
+        lines += 1;
+        if hit { hits += 1; }
+        line(&mut r.text,b"LF:",lines,b"\n");
+        line(&mut r.text,b"LH:",hits,b"\nend_of_record\n");
+        r.total += lines;
+        r.covered += hits;
+    }
+    r
+}
+
+// Whether the binary64 quotient n/t, whose exact value lies in the middle of
+// two numbers of two decimal digits, rounds to the upper one. `low` is the
+// lower one in hundredths.
+fn above_tie(n: u64, t: u64, low: u64) -> bool {
+    let a = n as u128;
+    let b = t as u128;
+    let mut s = 0u32;
+    while (a << s)/b < 4503599627370496 { s += 1; }
+    let mut m = (a << s)/b;
+    let left = (a << s)%b;
+    if 2*left > b || 2*left == b && m%2 == 1 { m += 1; }
+    let tie = ((2*low+1) as u128) << s;
+    200*m > tie || 200*m == tie && low%2 == 1
+}
+
+// `covered/total executable lines (12.34%)`. The percentage is the binary64
+// quotient, rounded to two digits with ties to even.
+pub fn put_summary(r: &Lines, out: &mut Vec<u8>) uses alloc {
+    if r.total == 0 { put(&mut out,b"no executable source lines"); return; }
+    line(&mut out,b"",r.covered,b"/");
+    line(&mut out,b"",r.total,b" executable lines (");
+    let scaled = r.covered*10000;
+    let mut whole = scaled/r.total;
+    let left = scaled%r.total;
+    if 2*left > r.total { whole += 1; }
+    if 2*left == r.total && above_tie(r.covered*100,r.total,whole) { whole += 1; }
+    line(&mut out,b"",whole/100,b".");
+    if whole%100 < 10 { put(&mut out,b"0"); }
+    line(&mut out,b"",whole%100,b"%)");
+}

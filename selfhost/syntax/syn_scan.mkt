@@ -1,0 +1,434 @@
+// The Makoto sources of a package directory (kotowari/05-toolchain.md, 6.3).
+//
+// `scan` follows the rules of the source inventory. It looks at Kamotsu.toml,
+// Kotowari.toml, Kamotsu.lock, every `*.mkt` directly in src/ and every
+// `*.proof` directly in a directory of proofs/, and refuses links, special
+// files, bad names, misplaced scripts and names that differ only by case. It
+// keeps the texts of the `.mkt` files.
+//
+// Names are compared with the directory listing, never by opening a path that
+// was put together, so a file system that ignores case cannot offer `Foo.mkt`
+// as `foo.mkt`.
+use diag::Diagnostics;
+use std::byte_index::compare;
+use syn_codes::put;
+
+// The most entries of one directory and the most bytes of one file.
+const ENTRIES: usize = 1048576;
+const LARGEST: usize = 1073741824;
+
+pub struct Files {
+    // Relative to the package, in ascending order, and their bytes.
+    paths: Vec<Vec<u8>>,
+    texts: Vec<Vec<u8>>,
+    // Every candidate, to find names that differ only by case.
+    seen: Vec<Vec<u8>>,
+}
+
+pub fn files() -> Files uses alloc {
+    Files { paths: vec_new(), texts: vec_new(), seen: vec_new() }
+}
+
+// A copy of file i: its path, and its text.
+pub fn path_of(found: &Files, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &found.paths[i]);
+    out
+}
+
+pub fn text_of(found: &Files, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &found.texts[i]);
+    out
+}
+
+pub fn count(found: &Files) -> usize {
+    found.paths.len()
+}
+
+fn keep(out: &mut Vec<Vec<u8>>, text: &[u8]) uses alloc {
+    let mut copy: Vec<u8> = vec_new();
+    put(&mut copy, &text);
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, copy);
+}
+
+fn refuse(list: &mut Diagnostics, code: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    let mut message: Vec<u8> = vec_new();
+    put(&mut message, &a);
+    put(&mut message, &b);
+    put(&mut message, &c);
+    diag::error(&mut list, &code, diag::generated(), &message);
+}
+
+// "cannot VERB `path`: why"
+fn cannot(list: &mut Diagnostics, act: &[u8], path: &[u8], code: i64) uses alloc, env {
+    let mut why: Vec<u8> = vec_new();
+    put(&mut why, b"`: ");
+    let words = host::message(code);
+    put(&mut why, &words);
+    refuse(&mut list, b"O0401", &act, &path, &why);
+}
+
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &a);
+    put(&mut out, b"/");
+    put(&mut out, &b);
+    out
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn folded(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, text.len());
+    assert room;
+    for i in 0usize..text.len() { vec_push(&mut out, lower(text[i])); }
+    out
+}
+
+fn same_but_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if lower(a[i]) != lower(b[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn ends(text: &[u8], tail: &[u8]) -> bool {
+    if text.len() < tail.len() { return false; }
+    compare(&text[text.len() - tail.len()..text.len()], &tail) == 0
+}
+
+fn ends_folded(text: &[u8], tail: &[u8]) -> bool {
+    if text.len() < tail.len() { return false; }
+    same_but_case(&text[text.len() - tail.len()..text.len()], &tail)
+}
+
+fn push(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+// The order of these names, for a stable merge sort by bytes.
+fn sorted(all: &Vec<Vec<u8>>) -> Vec<usize> uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let total = all.len();
+    for i in 0usize..total { push(&mut order, i); }
+    let mut run = 1usize;
+    while run < total {
+        let mut next: Vec<usize> = vec_new();
+        let mut start = 0usize;
+        while start < total {
+            let mid = if total - start > run { start + run } else { total };
+            let end = if total - mid > run { mid + run } else { total };
+            let mut i = start;
+            let mut j = mid;
+            while i < mid || j < end {
+                let mut second = i == mid;
+                if i < mid && j < end { second = compare(&all[order[i]], &all[order[j]]) > 0; }
+                if second { push(&mut next, order[j]); j += 1; } else { push(&mut next, order[i]); i += 1; }
+            }
+            start = end;
+        }
+        order = next;
+        run *= 2;
+    }
+    order
+}
+
+// Add the sorted names in a directory. `strict` reports names that are not UTF-8,
+// else they are left out.
+fn names(out: &mut Vec<Vec<u8>>, list: &mut Diagnostics, path: &[u8], shown: &[u8], strict: bool) uses alloc, env, fs {
+    let raw = match std::directory::names(&path, ENTRIES) {
+        Ok(found) => found,
+        Err(code) => { cannot(&mut list, b"cannot list `", &shown, code); return; },
+    };
+    let order = sorted(&raw);
+    for i in 0usize..order.len() {
+        let k = order[i];
+        let shown_name = syn_utf8::lossy(&raw[k]);
+        if compare(&shown_name, &raw[k]) == 0 {
+            keep(&mut out, &shown_name);
+        } else if strict {
+            let whole = joined(&shown, &shown_name);
+            refuse(&mut list, b"O0410", b"`", &whole, b"` is not a UTF-8 file name");
+        }
+    }
+}
+
+const MISSING: usize = 0;
+const REGULAR: usize = 1;
+const DIRECTORY: usize = 2;
+const LINK: usize = 3;
+const SPECIAL: usize = 4;
+
+fn kind_of(path: &[u8]) -> usize uses fs {
+    match host::look(&path, false) {
+        Ok(f) => {
+            if f.kind == host::REGULAR { return REGULAR; }
+            if f.kind == host::DIRECTORY { return DIRECTORY; }
+            if f.kind == host::LINK { LINK } else { SPECIAL }
+        },
+        Err(_) => MISSING,
+    }
+}
+
+// Read a candidate, which must be a regular file. A Makoto source is kept.
+fn candidate(found: &mut Files, list: &mut Diagnostics, path: &[u8], shown: &[u8]) uses alloc, env, fs {
+    let kind = kind_of(&path);
+    if kind == LINK {
+        refuse(&mut list, b"O0403", b"`", &shown, b"` is a symbolic link; sources must be regular files inside the package");
+        return;
+    }
+    if kind != REGULAR && kind != MISSING {
+        refuse(&mut list, b"O0404", b"`", &shown, b"` is not a regular file");
+        return;
+    }
+    let text = match std::fs::read(&path, LARGEST) {
+        Ok(data) => data,
+        Err(code) => { cannot(&mut list, b"cannot read `", &shown, code); return; },
+    };
+    keep(&mut found.seen, &shown);
+    if !ends(&shown, b".mkt") { return; }
+    keep(&mut found.paths, &shown);
+    let room = vec_try_reserve(&mut found.texts, 1);
+    assert room;
+    vec_push(&mut found.texts, text);
+}
+
+fn is_ascii(text: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i] > 127 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn is_identifier(text: &[u8]) -> bool {
+    if text.len() == 0 || text[0] >= 48 && text[0] <= 57 { return false; }
+    if text.len() == 1 && text[0] == 95 { return false; }
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = lower(text[i]);
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// `@example` and a decimal numeral from 1 that fits in 64 bits.
+fn is_example(text: &[u8]) -> bool {
+    if text.len() < 9 || compare(&text[0..8], b"@example") != 0 || text[8] == 48 { return false; }
+    let mut value = 0u64;
+    let mut i = 8usize;
+    while i < text.len() {
+        if text[i] < 48 || text[i] > 57 { return false; }
+        let d = (text[i] - 48) as u64;
+        if value > (18446744073709551615 - d) / 10 { return false; }
+        value = value * 10 + d;
+        i += 1;
+    }
+    true
+}
+
+// The files of src/.
+fn sources(found: &mut Files, list: &mut Diagnostics, root: &[u8]) uses alloc, env, fs {
+    let dir = joined(&root, b"src");
+    let mut all: Vec<Vec<u8>> = vec_new();
+    names(&mut all, &mut list, &dir, b"src", true);
+    for i in 0usize..all.len() {
+        let mut name: Vec<u8> = vec_new();
+        put(&mut name, &all[i]);
+        if ends_folded(&name, b".mkt") {
+            let shown = joined(b"src", &name);
+            let mut stem = name.len() - 4;
+            if ends(&name[0..stem], b".spec") { stem -= 5; } else if ends(&name[0..stem], b".proof") { stem -= 6; }
+            if !is_ascii(&shown) {
+                refuse(&mut list, b"O0410", b"`", &shown, b"` is not an ASCII path; source names derive from ASCII identifiers");
+            } else if !ends(&name, b".mkt") {
+                refuse(&mut list, b"O0410", b"`", &shown, b"` is not a source path");
+            } else if !is_identifier(&name[0..stem]) {
+                refuse(&mut list, b"O0410", b"`", &shown, b"` does not name a module file (`src/<module>.mkt`, `.spec.mkt` or `.proof.mkt`)");
+            } else {
+                let path = joined(&root, &shown);
+                candidate(&mut found, &mut list, &path, &shown);
+            }
+        }
+    }
+}
+
+// The scripts of proofs/<module>/.
+fn module_scripts(found: &mut Files, list: &mut Diagnostics, root: &[u8], module: &[u8]) uses alloc, env, fs {
+    let shown_dir = joined(b"proofs", &module);
+    let dir = joined(&root, &shown_dir);
+    let mut all: Vec<Vec<u8>> = vec_new();
+    names(&mut all, &mut list, &dir, &shown_dir, true);
+    for i in 0usize..all.len() {
+        let mut name: Vec<u8> = vec_new();
+        put(&mut name, &all[i]);
+        if ends_folded(&name, b".proof") {
+            let shown = joined(&shown_dir, &name);
+            let mut tail: Vec<u8> = vec_new();
+            put(&mut tail, b"`: `");
+            let stem = name.len() - 6;
+            if !is_ascii(&shown) {
+                refuse(&mut list, b"O0410", b"`", &shown, b"` is not an ASCII path; source names derive from ASCII identifiers");
+            } else if !ends(&name, b".proof") {
+                refuse(&mut list, b"O0410", b"`", &shown, b"` is not a source path");
+            } else if !is_identifier(&module) {
+                put(&mut tail, &module);
+                put(&mut tail, b"` is not a module name");
+                refuse(&mut list, b"O0410", b"`", &shown, &tail);
+            } else if !is_identifier(&name[0..stem]) && !is_example(&name[0..stem]) {
+                put(&mut tail, &name[0..stem]);
+                put(&mut tail, b"` is not an item name");
+                refuse(&mut list, b"O0410", b"`", &shown, &tail);
+            } else {
+                let path = joined(&root, &shown);
+                candidate(&mut found, &mut list, &path, &shown);
+            }
+        }
+    }
+}
+
+fn scripts(found: &mut Files, list: &mut Diagnostics, root: &[u8]) uses alloc, env, fs {
+    let dir = joined(&root, b"proofs");
+    let mut all: Vec<Vec<u8>> = vec_new();
+    names(&mut all, &mut list, &dir, b"proofs", true);
+    for i in 0usize..all.len() {
+        let mut name: Vec<u8> = vec_new();
+        put(&mut name, &all[i]);
+        let shown = joined(b"proofs", &name);
+        let path = joined(&root, &shown);
+        let kind = kind_of(&path);
+        if kind == LINK {
+            refuse(&mut list, b"O0403", b"`", &shown, b"` is a symbolic link");
+        } else if kind == DIRECTORY {
+            module_scripts(&mut found, &mut list, &root, &name);
+        } else if ends_folded(&name, b".proof") {
+            refuse(&mut list, b"O0408", b"`", &shown, b"`: proof scripts are `proofs/<module>/<item>.proof`");
+        }
+    }
+}
+
+fn same_text(all: &Vec<Vec<u8>>, a: usize, b: usize) -> bool {
+    compare(&all[a], &all[b]) == 0
+}
+
+fn collisions(found: &Files, list: &mut Diagnostics) uses alloc {
+    // The candidates come in path order except for the root files, so sort
+    // them first. The second sort then keeps equal keys in path order.
+    let first = sorted(&found.seen);
+    let mut keys: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..first.len() {
+        let key = folded(&found.seen[first[i]]);
+        keep(&mut keys, &key);
+    }
+    let order = sorted(&keys);
+    let mut i = 0usize;
+    while i < order.len() {
+        let mut j = i + 1;
+        let mut together: Vec<u8> = vec_new();
+        put(&mut together, b"`");
+        put(&mut together, &found.seen[first[order[i]]]);
+        put(&mut together, b"`");
+        while j < order.len() && same_text(&keys, order[i], order[j]) {
+            put(&mut together, b", `");
+            put(&mut together, &found.seen[first[order[j]]]);
+            put(&mut together, b"`");
+            j += 1;
+        }
+        if j > i + 1 { refuse(&mut list, b"O0409", b"paths collide under case folding: ", &together, b""); }
+        i = j;
+    }
+}
+
+// One entry of the package root. True if it is there with that exact name.
+fn listed(list: &mut Diagnostics, top: &Vec<Vec<u8>>, want: &[u8], required: bool) -> bool uses alloc {
+    let mut there = false;
+    for i in 0usize..top.len() {
+        if compare(&top[i], &want) == 0 {
+            there = true;
+        } else if same_but_case(&top[i], &want) {
+            let mut tail: Vec<u8> = vec_new();
+            put(&mut tail, b"` differs from `");
+            put(&mut tail, &want);
+            put(&mut tail, b"` only by case");
+            refuse(&mut list, b"O0409", b"`", &top[i], &tail);
+        }
+    }
+    if !there && required { refuse(&mut list, b"O0402", b"`", &want, b"` is missing"); }
+    there
+}
+
+fn root_file(found: &mut Files, list: &mut Diagnostics, root: &[u8], top: &Vec<Vec<u8>>, want: &[u8], required: bool) uses alloc, env, fs {
+    if !listed(&mut list, &top, &want, required) { return; }
+    let path = joined(&root, &want);
+    candidate(&mut found, &mut list, &path, &want);
+}
+
+fn root_directory(list: &mut Diagnostics, root: &[u8], top: &Vec<Vec<u8>>, want: &[u8], required: bool) -> bool uses alloc, fs {
+    if !listed(&mut list, &top, &want, required) { return false; }
+    let path = joined(&root, &want);
+    let kind = kind_of(&path);
+    if kind == LINK { refuse(&mut list, b"O0403", b"`", &want, b"/` is a symbolic link"); }
+    else if kind != DIRECTORY { refuse(&mut list, b"O0404", b"`", &want, b"` is not a directory"); }
+    kind == DIRECTORY
+}
+
+// By code, then message.
+fn arrange(list: &Diagnostics) -> Diagnostics uses alloc {
+    let mut keys: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..diag::count(&list) {
+        let mut key: Vec<u8> = vec_new();
+        diag::put_code(&mut key, &list, i);
+        diag::put_message(&mut key, &list, i);
+        keep(&mut keys, &key);
+    }
+    let order = sorted(&keys);
+    let mut out = diag::diagnostics();
+    for i in 0usize..order.len() { diag::copy_record(&mut out, &list, order[i]); }
+    out
+}
+
+// Fill `found`. If the result has errors, `found` is incomplete.
+pub fn scan(found: &mut Files, root: &[u8]) -> Diagnostics uses alloc, env, fs {
+    let mut list = diag::diagnostics();
+    gather(&mut found, &mut list, &root);
+    arrange(&list)
+}
+
+fn gather(found: &mut Files, list: &mut Diagnostics, root: &[u8]) uses alloc, env, fs {
+    match host::look(&root, true) {
+        Ok(f) => {
+            if f.kind != host::DIRECTORY {
+                refuse(&mut list, b"O0404", b"the package root is not a directory", b"", b"");
+                return;
+            }
+        },
+        Err(code) => {
+            let why = host::message(code);
+            refuse(&mut list, b"O0401", b"cannot open the package root: ", &why, b"");
+            return;
+        },
+    }
+    let mut top: Vec<Vec<u8>> = vec_new();
+    names(&mut top, &mut list, &root, b".", false);
+    root_file(&mut found, &mut list, &root, &top, b"Kamotsu.toml", true);
+    root_file(&mut found, &mut list, &root, &top, b"Kotowari.toml", false);
+    root_file(&mut found, &mut list, &root, &top, b"Kamotsu.lock", false);
+    let src = root_directory(&mut list, &root, &top, b"src", true);
+    let proofs = root_directory(&mut list, &root, &top, b"proofs", false);
+    if src { sources(&mut found, &mut list, &root); }
+    if proofs { scripts(&mut found, &mut list, &root); }
+    collisions(&found, &mut list);
+}

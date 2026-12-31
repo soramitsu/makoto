@@ -71,6 +71,7 @@ fn immediates(text: &mut Vec<u8>) uses alloc {
     put(&mut text, immediate(encode::ADD_IMMEDIATE, 9, 31, 16));
     put(&mut text, immediate(encode::ADD_IMMEDIATE, 30, 1, 4095));
     put(&mut text, immediate(encode::ADD_IMMEDIATE | encode::SCALED, 9, 31, 4095));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE | encode::SCALED, 9, 10, 1));
     put(&mut text, immediate(encode::SUB_IMMEDIATE, 31, 31, 16));
     put(&mut text, immediate(encode::SUB_IMMEDIATE | encode::SCALED, 31, 31, 4));
     put(&mut text, immediate(encode::SUB_IMMEDIATE, 9, 10, 1));
@@ -106,24 +107,36 @@ fn extensions(text: &mut Vec<u8>) uses alloc {
     put(&mut text, encode::shift_left(0, 30, 63));
 }
 
+// No offset, the first and last scaled one, the first and last one with any
+// alignment, and a register.
+fn offsets(text: &mut Vec<u8>, form: u32, x: u32, n: u32, size: u32) uses alloc {
+    put(&mut text, memory(form, x, n, 0, size));
+    put(&mut text, memory(form, x, n, size, size));
+    put(&mut text, memory(form, x, n, 4095 * size, size));
+    if size > 1 {
+        put(&mut text, memory(form, x, n, 1, size));
+        put(&mut text, memory(form, x, n, 255, size));
+    }
+    put(&mut text, memory_at(form, x, n, 17, size));
+}
+
 fn loads(text: &mut Vec<u8>) uses alloc {
     let sizes = [1u32, 2, 4, 8];
     for k in 0usize..3 {
         let form = if k == 0 { encode::STORE } else if k == 1 { encode::LOAD } else { encode::LOAD_SIGNED };
         for i in 0usize..4 {
-            if k < 2 || i < 3 {
-                // The last scaled offset, the first and last one with any
-                // alignment, and a register.
-                put(&mut text, memory(form, 11, 9, 0, sizes[i]));
-                put(&mut text, memory(form, 30, 31, 4095 * sizes[i], sizes[i]));
-                if i > 0 { put(&mut text, memory(form, 0, 30, 1, sizes[i])); }
-                if i > 0 { put(&mut text, memory(form, 11, 9, 255, sizes[i])); }
-                put(&mut text, memory_at(form, 11, 31, 17, sizes[i]));
-                put(&mut text, memory_at(form, 0, 30, 1, sizes[i]));
+            for r in 0usize..4 {
+                // A register or zero, at a register or SP. Only stores
+                // take zero, and eight bytes have no sign to extend.
+                let x = if r < 2 { 11u32 } else { 31u32 };
+                let n = if r % 2 == 0 { 9u32 } else { 31u32 };
+                if (r < 2 || k == 0) && (k < 2 || i < 3) { offsets(&mut text, form, x, n, sizes[i]); }
             }
         }
     }
-    put(&mut text, memory(encode::STORE, 31, 31, 0, 8));
+    put(&mut text, memory(encode::LOAD, 0, 30, 8, 8));
+    put(&mut text, memory(encode::STORE, 30, 0, 8, 8));
+    put(&mut text, memory_at(encode::LOAD, 0, 30, 1, 8));
     let pairs = [0xa9000000u32, 0xa9400000, 0xad000000, 0xad400000];
     assert pairs[0] == encode::STORE_X && pairs[1] == encode::LOAD_X;
     assert pairs[2] == encode::STORE_Q && pairs[3] == encode::LOAD_Q;
@@ -134,6 +147,7 @@ fn loads(text: &mut Vec<u8>) uses alloc {
         put(&mut text, pair(pairs[k], 30, 0, 10, 63 * bytes));
     }
     put(&mut text, pair(encode::STORE_X, 31, 31, 9, 240));
+    put(&mut text, pair(encode::STORE_X, 31, 31, 9, 0));
     put(&mut text, encode::push_record());
     put(&mut text, encode::pop_record());
 }

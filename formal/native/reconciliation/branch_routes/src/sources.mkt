@@ -1,0 +1,318 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Order matters for the declaration pin and the replayed branch programs.
+fn manifest() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[{\"old\":");
+    put(&mut out,b"[\"a15d6bc3a15c68d0b01ad6672d6253167bee55249dc643932b23d780a852aeb9\",\"38075544764aad72cee5644e00f9b1e03d38d022ec469c7a602baf79b505ebd0\",\"76a2a1a8288f84582d978f18684331776d2057350646ff5553f9db0c6b20e344\"]");
+    put(&mut out,b",\"new\":");
+    put(&mut out,b"[\"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7\",\"8398ea2afc1a73d3b30c6a4106475986c65482eaa2b362c41027b2ae936cc494\",\"04a7da0f6e7dcd9ab7a8da81a60389867ceaccba58c6c31264445fec3ef940f9\"]");
+    put(&mut out,b"},{");
+    put(&mut out,b"\"BranchTo\":[\"(target, branch_type, branch_conditional)\",\"unit zBranchTo(lbits ztarget, enum zBranchType zbranch_type, bool zbranch_conditional)\"]");
+    put(&mut out,b",\"BranchNotTaken\":[\"(branchtype, branch_conditional)\",\"unit zBranchNotTaken(enum zBranchType zbranchtype, bool zbranch_conditional)\"]");
+    put(&mut out,b",\"AArch64_BranchAddr\":[\"(vaddress, el)\",\"uint64_t zAArch64_BranchAddr(uint64_t zvaddress, uint64_t zel)\"]");
+    put(&mut out,b",\"AddrTop\":[\"(address, IsInstr, el)\",\"void zAddrTop(sail_int *zcbz3776, uint64_t zaddress, bool zIsInstr, uint64_t zel)\"]");
+    put(&mut out,b",\"UsingAArch32\":[\"()\",\"bool zUsingAArch32(unit zgsz31141)\"]");
+    put(&mut out,b",\"HaveBRBExt\":[\"()\",\"bool zHaveBRBExt(unit zgsz31827)\"]");
+    put(&mut out,b",\"HaveStatisticalProfiling\":[\"()\",\"bool zHaveStatisticalProfiling(unit zgsz31828)\"]");
+    put(&mut out,b",\"Hint_Branch\":[\"hint\",\"unit zHint_Branch(enum zBranchType zhint)\"]");
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+fn inputs(revision: &[u8], base: &[u8], stubs: &[u8], fetch: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let data = manifest()?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 2 { return None; }
+    let pins = array_offsets(&data,field(&data,rows[0],&revision))?;
+    if pins.len() != 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..3 {
+        if i >= pins.len() { return None; }
+        let pin = string(&data,pins[i])?;
+        let digest = if i == 0 { std::sha256::hex(&base) }
+            else if i == 1 { std::sha256::hex(&stubs) } else { std::sha256::hex(&fetch) };
+        if !equal(&pin,&digest) {
+            eprint_bytes(b"wrong ");
+            eprint_bytes(&revision);
+            if i == 0 { return fail(b" v8_base"); }
+            if i == 1 { return fail(b" stubs"); }
+            return fail(b" fetch");
+        }
+        let text = if i == 0 { encode(&base)? } else if i == 1 { encode(&stubs)? } else { encode(&fetch)? };
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn head(data: &[u8], table: usize, key: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let row = array_offsets(&data,field(&data,table,&key))?;
+    if row.len() != 2 { return None; }
+    if c {
+        let name = string(&data,row[1])?;
+        return concat(&name,b"\n");
+    }
+    let arguments = string(&data,row[0])?;
+    let mut out = writer();
+    put(&mut out,b"function ");
+    put(&mut out,&key);
+    put(&mut out,b" ");
+    put(&mut out,&arguments);
+    put(&mut out,b" = ");
+    finish(out)
+}
+
+fn procedure(key: &[u8], text: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io {
+    let data = manifest()?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 2 { return None; }
+    let prefix = head(&data,rows[1],&key,c)?;
+    if !std::bytes::starts_with(&text,&prefix) || prefix.len() > text.len() {
+        eprint_bytes(b"wrong function ");
+        return fail(&key);
+    }
+    if c && equal(&key,b"AddrTop") {
+        let cleaned = match std::source_text::replace_exact(&text[prefix.len()..text.len()],b"(*(&zcbz3776))",b"&zcbz3776",3) {
+            Some(v) => v, None => { return fail(b"unexpected output alias"); },
+        };
+        return Some(cleaned);
+    }
+    copy(&text[prefix.len()..text.len()])
+}
+
+fn expected(i: usize, c: bool) -> Option<Vec<u8>> uses alloc {
+    if c {
+        if i == 0 { return copy(b"// register Branchtypetaken"); }
+        if i == 1 { return copy(b"enum zBranchType zBranchtypetaken;"); }
+        if i == 2 { return copy(b"zgaz3311500 = eq_zBranchType(zBranchtypetaken, zBranchType_RESET);"); }
+        if i == 3 { return copy(b"zBranchtypetaken = zundefined_BranchType(UNIT);"); }
+        if i == 4 { return copy(b"zBranchtypetaken = zhint;"); }
+        if i == 5 { return copy(b"zBranchtypetaken = zBranchType_UNKNOWN;"); }
+    } else {
+        if i == 0 { return copy(b"register Branchtypetaken : BranchType"); }
+        if i == 1 { return copy(b"if Branchtypetaken == BranchType_RESET then {"); }
+        if i == 2 { return copy(b"Branchtypetaken = hint;"); }
+        if i == 3 { return copy(b"Branchtypetaken = BranchType_UNKNOWN"); }
+    }
+    None
+}
+
+fn occurrences(text: &[u8], c: bool, count: usize, found: &mut [u8;6]) -> Option<()> uses alloc {
+    let lines = std::source_lines::containing(&text,b"Branchtypetaken")?;
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let start = lines[i].start;
+        let end = lines[i].end;
+        if start >= end || end > text.len() { return None; }
+        let edge = std::byte_fields::trim_ascii(&text[start..end]);
+        if edge.start >= edge.end || edge.end > end-start { return None; }
+        let first = start+edge.start;
+        let last = start+edge.end;
+        if first >= last || last > text.len() { return None; }
+        let mut known = false;
+        for j in 0usize..count {
+            if j >= 6 { return None; }
+            let line = expected(j,c)?;
+            if found[j] == 0 && equal(&text[first..last],&line) {
+                found[j] = 1;
+                known = true;
+                break;
+            }
+        }
+        if !known { return None; }
+    }
+    Some(())
+}
+
+fn word(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+// In the generated code the exceptional exit sits between the catch
+// query and the assignment. Search only the normal continuation.
+fn assignment(data: &[u8], start: usize) -> Option<bool> {
+    if start >= data.len() { return None; }
+    let mut pos = start;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let at = find(&data,b"zBranch",pos);
+        if at >= data.len() || at < pos || at < start || at-start > 700 { return None; }
+        pos = at+1;
+        if at > 0 && word(data[at-1]) { continue; }
+        if std::bytes::starts_with(&data[at..data.len()],b"zBranchTaken = zBranchType_UNKNOWN;") { return Some(false); }
+        if std::bytes::starts_with(&data[at..data.len()],b"zBranchtypetaken = zBranchType_UNKNOWN;") { return Some(true); }
+    }
+    None
+}
+
+fn reset_target(captures: &[Vec<u8>]) -> Option<bool> {
+    if captures.len() != 1 { return None; }
+    if equal(&captures[0],b"Branchtypetaken") { return Some(true); }
+    if equal(&captures[0],b"BranchTaken") { return Some(false); }
+    None
+}
+
+fn reset(data: &[u8], c: bool) -> Option<bool> uses alloc {
+    let guard = if c { copy(b"eq_zBranchType(zBranchtypetaken, zBranchType_RESET)")? }
+        else { copy(b"if Branchtypetaken == BranchType_RESET then {")? };
+    if !std::source_text::unique(&data,&guard) { return None; }
+    let start = find(&data,&guard,0);
+    if start >= data.len() { return None; }
+    let stop = if data.len()-start > 1500 { start+1500 } else { data.len() };
+    if stop <= start || stop > data.len() { return None; }
+    let region = copy(&data[start..stop])?;
+    if c {
+        if !std::source_text::unique(&data,b"enum zBranchType zBranchTaken;") { return None; }
+        let calls = std::byte_pattern::all(&region,b"zCheckResetCatch(UNIT);")?;
+        if calls.len() != 1 { return None; }
+        return assignment(&region,calls[0].end);
+    }
+    let pattern = b"CheckResetCatch();@s@@w@ = BranchType_UNKNOWN";
+    let hit = std::byte_pattern::search(&region,&pattern,0)?;
+    if hit.start >= hit.end { return None; }
+    let next = std::byte_pattern::search(&region,&pattern,hit.end)?;
+    if next.start != region.len() { return None; }
+    reset_target(&hit.captures)
+}
+
+fn validate(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool, global: bool) -> Option<()> uses alloc {
+    let mut seen = [0u8;6];
+    let mut count = if c { 4usize } else { 2usize };
+    if global { count += 2; }
+    occurrences(&base,c,count,&mut seen)?;
+    if !c {
+        occurrences(&stubs,false,count,&mut seen)?;
+        occurrences(&fetch,false,count,&mut seen)?;
+    }
+    for i in 0usize..count { if i >= 6 || seen[i] == 0 { return None; } }
+    Some(())
+}
+
+fn definition(base: &[u8], stubs: &[u8], prefix: &[u8], stub: bool) -> Option<std::byte_fields::Span> {
+    if stub { return std::source_lines::definition(&stubs,&prefix,false); }
+    std::source_lines::definition(&base,&prefix,false)
+}
+
+fn extract(base: &[u8], stubs: &[u8], fetch: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io {
+    let data = manifest()?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 2 { return None; }
+    let signatures = rows[1];
+    let keys = member_offsets(&data,signatures)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&data,keys[i].key)?;
+        let header = head(&data,signatures,&key,c)?;
+        let prefix = concat(&header,b"{")?;
+        let stub = !c && equal(&key,b"Hint_Branch");
+        let span = match definition(&base,&stubs,&prefix,stub) {
+            Some(v) => v, None => { eprint_bytes(b"missing or duplicated "); return fail(&key); },
+        };
+        if span.start == 0 || span.start >= span.end { return None; }
+        if stub {
+            if span.end > stubs.len() { return None; }
+            add(&mut out,&key,&stubs[span.start..span.end],true)?;
+        } else {
+            if span.end > base.len() { return None; }
+            add(&mut out,&key,&base[span.start..span.end],true)?;
+        }
+    }
+    let found = if c { reset(&base,true) } else { reset(&fetch,false) };
+    let global = match found {
+        Some(v) => v, None => { return fail(b"missing reset guard"); },
+    };
+    match validate(&base,&stubs,&fetch,c,global) {
+        Some(_) => {}, None => { return fail(b"changed branch-type readers or writers"); },
+    };
+    if global { add(&mut out,b"reset",b"Branchtypetaken",true)?; }
+    else { add(&mut out,b"reset",b"BranchTaken",true)?; }
+    object(&out)
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    find(&text,&part,0) < text.len()
+}
+
+fn recording(data: &[u8], name: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let prefix = if c { concat(b"unit z",&name)? } else { concat(b"function ",&name)? };
+    let label = if c { concat(&prefix,b"(")? } else { concat(&prefix,b" (")? };
+    let span = std::source_lines::definition(&data,&label,true)?;
+    if span.start == 0 || span.start >= span.end || span.end > data.len() { return None; }
+    copy(&data[span.start..span.end])
+}
+
+fn profile(data: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io {
+    let record = recording(&data,b"BRBEBranch",c)?;
+    let wrapper = recording(&data,b"SPEBranch",c)?;
+    let sample = recording(&data,b"SPEBranch__1",c)?;
+    let mut out = writer();
+    put(&mut out,&record);
+    put(&mut out,b"\n");
+    put(&mut out,&wrapper);
+    put(&mut out,b"\n");
+    put(&mut out,&sample);
+    let combined = finish(out)?;
+    let digest = std::sha256::hex(&combined);
+    let pin = if c { copy(b"ce8399dbdc6adb85e4df2b611af7b87b1d47066ed9067a74420af10d7f93b802")? }
+        else { copy(b"0bcef248adc9b1daf7756e856cb67db60ce5f0a137efd4608c65691a41712474")? };
+    if !equal(&digest,&pin) { return fail(b"different recording or profiling helpers"); }
+    if c {
+        if !contains(&record,b"zbranch_valid = zBranchRecordAllowed(zgaz31697);") ||
+           !contains(&record,b"z__last_branch_valid = zbranch_valid;") ||
+           !contains(&wrapper,b"zis_isb = false;") ||
+           !contains(&wrapper,b"zSPEBranch__1(ztarget, zbranch_type, zconditional, ztaken_flag, zis_isb)") ||
+           !contains(&sample,b"zgaz31786 = zStatisticalProfilingEnabled(UNIT);") ||
+           !contains(&sample,b"if (ztaken_flag) {\n          zSPESamplePreviousBranchAddressValid = false;") {
+            return fail(b"changed generated recording path");
+        }
+        let sites = std::byte_pattern::all(&data,b", zBranchType_RESET, zbranch_conditional);")?;
+        if sites.len() != 2 { return fail(b"missing C reset"); }
+    } else {
+        if !contains(&record,b"branch_valid : bool = BranchRecordAllowed(PSTATE.EL)") ||
+           !contains(&record,b"__last_branch_valid = branch_valid;") ||
+           !contains(&wrapper,b"is_isb : bool = false;") ||
+           !contains(&wrapper,b"SPEBranch__1(target, branch_type, conditional, taken_flag, is_isb)") ||
+           !contains(&sample,b"if not_bool(StatisticalProfilingEnabled()) then {\n        if taken_flag then {\n            SPESamplePreviousBranchAddressValid = false") {
+            return fail(b"changed Sail recording path");
+        }
+        let sites = std::byte_pattern::all(&data,b"BranchTo(rv, BranchType_RESET, branch_conditional)")?;
+        if sites.len() != 2 { return fail(b"missing Sail reset"); }
+    }
+    copy(&digest)
+}
+
+pub fn source(mode: &[u8], first: &[u8], second: &[u8], third: &[u8], c: bool) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"manifest") { return manifest(); }
+    if equal(&mode,b"old") || equal(&mode,b"new") { return inputs(&mode,&first,&second,&third); }
+    if equal(&mode,b"body") { return procedure(&first,&second,c); }
+    if equal(&mode,b"profile") { return profile(&first,c); }
+    if equal(&mode,b"extract") { return extract(&first,&second,&third,c); }
+    None
+}

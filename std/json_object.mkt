@@ -11,10 +11,10 @@ pub fn checked(data: &[u8]) -> Option<Vec<u8>> {
     Some(doc)
 }
 
-pub fn index(doc: &[u8], pos: usize) -> Option<Index> {
+fn collect(doc: &[u8], pos: usize, names: &mut Vec<u8>, keys: &mut Vec<Key>)
+    -> Option<()> uses alloc
+{
     if pos >= doc.len() || doc[pos] != 123 { return None; }
-    let mut keys: Vec<Key> = vec_new();
-    let mut names: Vec<u8> = vec_new();
     let mut at = pos + 1;
     while at < doc.len()
         decreases doc.len() - at
@@ -22,7 +22,7 @@ pub fn index(doc: &[u8], pos: usize) -> Option<Index> {
         if doc[at] == 125 {
             let ok = sort_unique(&names, &mut keys);
             if !ok || keys.len() >= doc.len() { return None; }
-            return Some(Index { names: names, keys: keys });
+            return Some(());
         }
         let m = member(&doc, at)?;
         let key = string(&doc, m.key)?;
@@ -37,8 +37,50 @@ pub fn index(doc: &[u8], pos: usize) -> Option<Index> {
     None
 }
 
+pub fn index(doc: &[u8], pos: usize) -> Option<Index> {
+    let mut keys: Vec<Key> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    collect(&doc,pos,&mut names,&mut keys)?;
+    if keys.len() >= doc.len() || pos >= doc.len() { return None; }
+    Some(Index { names:names, keys:keys })
+}
+
 pub fn get(table: &Index, name: &[u8]) -> Option<usize> {
     lookup(&table.names, &table.keys, &name)
+}
+
+pub fn cursor(doc: &[u8], pos: usize) -> Option<Cursor> {
+    let mut spans: Vec<Key> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    collect(&doc,pos,&mut names,&mut spans)?;
+    let mut keys: Vec<usize> = vec_new();
+    for i in 0usize..spans.len() {
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,i);
+    }
+    if keys.len() != spans.len() || keys.len() >= doc.len() { return None; }
+    Some(Cursor { names:names, spans:spans, keys:keys })
+}
+
+pub fn take(cursor: &mut Cursor, name: &[u8]) -> Option<usize> {
+    let count = cursor.keys.len();
+    for i in 0usize..count {
+        if i >= cursor.keys.len() { return None; }
+        let k = cursor.keys[i];
+        if k >= cursor.spans.len() { return None; }
+        let a = cursor.spans[k].start;
+        let b = cursor.spans[k].end;
+        if a > b || b > cursor.names.len() { return None; }
+        let order = std::byte_index::compare(&cursor.names[a..b],&name);
+        if order > 0 { return None; }
+        if order == 0 {
+            let removed = vec_remove(&mut cursor.keys,i);
+            if cursor.keys.len() != count-1 || removed != k { return None; }
+            return Some(cursor.spans[k].value);
+        }
+    }
+    None
 }
 
 pub fn unique_names(doc: &[u8]) -> bool {

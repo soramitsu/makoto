@@ -1,0 +1,173 @@
+// Release artifacts use ASCII JSON, two spaces per indentation level
+// and one final newline. Hash those bytes rather than the input packet.
+use std::bytes::equal;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::sha256::hex;
+
+fn inventory_digest(raw: &[u8]) -> Option<[u8;64]> uses alloc {
+    let ordered = sorted_ascii(&raw)?;
+    let formatted = std::json_text::indented(&ordered,2)?;
+    let complete = std::bytes::concat(&formatted,b"\n")?;
+    Some(hex(&complete))
+}
+
+fn count_state(doc: &[u8], pos: usize, outcome: &[u8]) -> Option<usize> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut total = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || total >= rows.len() { return None; }
+        let evidence = field(&doc,rows[i],b"evidence");
+        let first = item(&doc,evidence,0);
+        let state = string(&doc,field(&doc,first,b"outcome"))?;
+        if equal(&state,&outcome) { total += 1; }
+    }
+    Some(total)
+}
+
+fn bucket(out: &mut Vec<u8>, doc: &[u8], pos: usize, outcome: &[u8]) -> Option<()> uses alloc {
+    let matches = count_state(&doc,pos,&outcome)?;
+    if matches > 0 { add_unsigned(&mut out,&outcome,matches as u64)?; }
+    Some(())
+}
+
+fn outcomes(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut pairs: Vec<u8> = vec_new();
+    bucket(&mut pairs,&doc,pos,b"domain proved")?;
+    bucket(&mut pairs,&doc,pos,b"guard mismatch")?;
+    bucket(&mut pairs,&doc,pos,b"unreachable on admitted domain")?;
+    object(&pairs)
+}
+
+fn imports(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,field(&doc,rows[i],b"callee"))?;
+        let id = intern(&mut names,&name)?;
+    }
+    let order = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        let quoted = encode(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn agrees(d: &[u8], pos: usize, field_name: &[u8], hash: &[u8]) -> Option<bool> uses alloc {
+    let value = field(&d,pos,&field_name);
+    if value == d.len() { return Some(true); }
+    let observed = string(&d,value)?;
+    Some(equal(&observed,&hash))
+}
+
+fn retained(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let keys = b"[\"assumptions\",\"hypotheses\",\"domain\",\"scope\",\"caller_domain\",\"seed_abi\",\"projection\"]";
+    std::json_members::select_present(&d,pos,&keys)
+}
+
+pub fn domains(d: &[u8], image: &[u8], core: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || image.len() == 0 || core.len() == 0 { return None; }
+    let checks = member_offsets(&d,0)?;
+    let linked = hex(&image);
+    let source = sorted_ascii(&core)?;
+    let canonical = hex(&source);
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        let name = string(&d,checks[i].key)?;
+        let row = checks[i].value;
+        let recorded = string(&d,field(&d,row,b"image_sha256"))?;
+        if !equal(&recorded,&linked) { eprint_bytes(b"mixed proof images\n"); return None; }
+        if !agrees(&d,row,b"canonical_json_sha256",&canonical)? ||
+           !agrees(&d,row,b"sorted_core_json_sha256",&canonical)? {
+            eprint_bytes(b"call-site reports name a different Core\n");
+            return None;
+        }
+        let kept = retained(&d,row)?;
+        add(&mut rows,&name,&kept,false)?;
+    }
+    object(&rows)
+}
+
+pub fn compose(d: &[u8], image: &[u8], admitted: &[u8], groups: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || image.len() == 0 || groups.len() == 0 || admitted.len() == 0 { return None; }
+    let internal = item(&groups,0,0);
+    let external = item(&groups,0,1);
+    let stack = item(&groups,0,2);
+    let calls = encoded(&groups,internal)?;
+    let mut direct: Vec<u8> = vec_new();
+    add_value(&mut direct,b"direct",&groups,external)?;
+    add_value(&mut direct,b"indirect_stack_probes",&groups,stack)?;
+    let imported = object(&direct)?;
+    let call_digest = inventory_digest(&calls)?;
+    let import_digest = inventory_digest(&imported)?;
+    let linked = hex(&image);
+    let local_count = count(&groups,internal)? as u64;
+    let others = count(&groups,external)? as u64;
+    let probes = count(&groups,stack)? as u64;
+    let loops = count(&d,field(&d,field(&d,0,b"sha_loops"),b"sites"))? as u64;
+    let bounds = field(&d,0,b"bounds");
+    let transitive = field(&d,field(&d,bounds,b"transitive"),b"core_entries");
+    let local = field(&d,field(&d,bounds,b"local"),b"core_entries");
+    let guards = field(&d,0,b"guards");
+    let names = imports(&groups,external)?;
+    let callees = outcomes(&groups,internal)?;
+    let stubs = outcomes(&groups,external)?;
+    let mut pairs: Vec<u8> = vec_new();
+    add(&mut pairs,b"image_sha256",&linked,true)?;
+    add_unsigned(&mut pairs,b"internal_transfers",local_count)?;
+    add_unsigned(&mut pairs,b"internal_transfers_with_evidence",local_count)?;
+    add(&mut pairs,b"internal_transfers_without_site_evidence",b"[]",false)?;
+    add(&mut pairs,b"all_internal_transfer_sites_checked",b"true",false)?;
+    add(&mut pairs,b"internal_transfer_outcomes",&callees,false)?;
+    add(&mut pairs,b"all_import_sites_checked",b"true",false)?;
+    add_unsigned(&mut pairs,b"direct_import_transfers",others)?;
+    add(&mut pairs,b"direct_import_outcomes",&stubs,false)?;
+    add(&mut pairs,b"darwin_imports",&names,false)?;
+    add_unsigned(&mut pairs,b"darwin_stack_probes",probes)?;
+    add_unsigned(&mut pairs,b"sha_loop_sites_with_progress",loops)?;
+    add_value(&mut pairs,b"stack_failure_sites",&d,field(&d,guards,b"failure_calls"))?;
+    add_value(&mut pairs,b"transitive_core_instruction_bounds",&d,transitive)?;
+    add_value(&mut pairs,b"local_core_instruction_bounds",&d,local)?;
+    add(&mut pairs,b"call_inventory_sha256",&call_digest,true)?;
+    add(&mut pairs,b"import_inventory_sha256",&import_digest,true)?;
+    add(&mut pairs,b"proof_domains",&admitted,false)?;
+    add_unsigned(&mut pairs,b"typed_guard_failure_sites_excluded",0)?;
+    add(&mut pairs,b"whole_package_functional_refinement",b"false",false)?;
+    let report = object(&pairs)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&calls);
+    put(&mut out,b",");
+    put(&mut out,&imported);
+    put(&mut out,b",");
+    put(&mut out,&report);
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -1,0 +1,637 @@
+// The 0.1 profile gate: consumers written for 0.1 Core refuse every node,
+// type and shape that the 0.2 rules added or relaxed (ch. 03 section 6,
+// code E0928). It checks the profile only, not well-formedness.
+use core_types::def_name;
+use core_types::int_wide;
+use core_types::intrinsic_02;
+use core_types::is_plain_record;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_number;
+use core_types::rvalue_02;
+use core_types::spec_02;
+use core_types::spec_nodes;
+use core_types::stmt_02;
+use core_types::ty_child;
+use core_types::type_def;
+use val_diag::Check;
+use val_diag::clean;
+use val_diag::close;
+use val_diag::open;
+use val_diag::say;
+use val_diag::title;
+use val_types::is_copy;
+use val_types::is_plain_scalar;
+use val_types::start;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINDER_RANGE;
+use core_ids::BINDER_TY;
+use core_ids::CLAUSEORIGIN_INTRINSIC;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::CONSTDEF_NAME;
+use core_ids::CONSTDEF_SPAN;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTVAL_BIGINT;
+use core_ids::CONSTVAL_BYTES;
+use core_ids::CONSTVAL_INT;
+use core_ids::EFFECT_IO;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_SPAN;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TRAIT_CONTRACT;
+use core_ids::GHOSTARM_PATTERN;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTCALL_ARGS;
+use core_ids::GHOSTFORALL_BINDERS;
+use core_ids::GHOSTFORALL_GUARD;
+use core_ids::GHOSTFORALL_PROP;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTIF_COND;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTLET_VALUE;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTMATCH_SCRUTINEE;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_DECREASES;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LOCALDECL_SPAN;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_CONST;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::QUANTIFIER_0;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_PRED;
+use core_ids::REFINEDEF_SPAN;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::SPECARM_PATTERN;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECLET_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SPAN;
+use core_ids::SPEC_TY;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::STRUCTDEF_SPAN;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOX;
+use core_ids::TY_INT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHSET;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_SEQ;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_VEC;
+
+fn refuse(p: &Image, v: &mut Check, span: u64, text: &[u8], a: u64, b: u64) uses alloc {
+    open(&mut v,928,span);
+    say(&p,&mut v,b"%i: ",0,0,0);
+    say(&p,&mut v,&text,a,b,0);
+    say(&p,&mut v,b": not supported in 0.1",0,0,0);
+    close(&mut v);
+}
+
+// Whether a program lies outside the 0.1 profile.
+pub fn beyond_01(p: &Image) -> bool uses alloc {
+    let mut v = start(&p);
+    profile_01(&p,&mut v);
+    !clean(&v)
+}
+
+fn name_item(p: &Image, v: &mut Check, kind: &[u8], name: u64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&kind);
+    put_name(&p,name,&mut text);
+    title(&mut v,&text);
+}
+
+pub fn profile_01(p: &Image, v: &mut Check) uses alloc {
+    let types = get(&p,p.root,PROGRAM_TYPES);
+    for i in 0usize..len(&p,types) { type_01(&p,&mut v,i as u64); }
+    let consts = get(&p,p.root,PROGRAM_CONSTS);
+    for i in 0usize..len(&p,consts) {
+        let c = item(&p,consts,i);
+        name_item(&p,&mut v,b"const ",get(&p,c,CONSTDEF_NAME));
+        ty_01(&p,&mut v,get(&p,c,CONSTDEF_TY),get(&p,c,CONSTDEF_SPAN),1024);
+        spec_01(&p,&mut v,get(&p,c,CONSTDEF_VALUE),1024);
+    }
+    let specs = get(&p,p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p,specs) {
+        let f = item(&p,specs,i);
+        name_item(&p,&mut v,b"spec fn ",get(&p,f,SPECFN_NAME));
+        locals_01(&p,&mut v,get(&p,f,SPECFN_LOCALS));
+        ty_01(&p,&mut v,get(&p,f,SPECFN_RET),get(&p,f,SPECFN_SPAN),1024);
+        clauses_01(&p,&mut v,get(&p,f,SPECFN_REQUIRES));
+        list_01(&p,&mut v,get(&p,f,SPECFN_DECREASES));
+        spec_01(&p,&mut v,get(&p,f,SPECFN_BODY),1024);
+    }
+    let lemmas = get(&p,p.root,PROGRAM_LEMMAS);
+    for i in 0usize..len(&p,lemmas) {
+        let l = item(&p,lemmas,i);
+        name_item(&p,&mut v,b"lemma ",get(&p,l,LEMMA_NAME));
+        locals_01(&p,&mut v,get(&p,l,LEMMA_LOCALS));
+        clauses_01(&p,&mut v,get(&p,l,LEMMA_REQUIRES));
+        clauses_01(&p,&mut v,get(&p,l,LEMMA_ENSURES));
+        list_01(&p,&mut v,get(&p,l,LEMMA_DECREASES));
+        let body = get(&p,l,LEMMA_BODY);
+        if body != 0 { ghost_01(&p,&mut v,STEPS,body-1,1024); }
+    }
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        name_item(&p,&mut v,b"",get(&p,f,FUNC_NAME));
+        func_01(&p,&mut v,f);
+    }
+    let examples = get(&p,p.root,PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p,examples) {
+        let e = item(&p,examples,i);
+        name_item(&p,&mut v,b"example ",get(&p,e,EXAMPLE_NAME));
+        let args = get(&p,e,EXAMPLE_ARGS);
+        for j in 0usize..len(&p,args) {
+            let a = item(&p,args,j);
+            spec_01(&p,&mut v,get(&p,a,EXAMPLEARG_BEFORE),1024);
+            if get(&p,a,EXAMPLEARG_AFTER) != 0 { spec_01(&p,&mut v,get(&p,a,EXAMPLEARG_AFTER)-1,1024); }
+        }
+        if get(&p,e,EXAMPLE_OUTCOME) != 0 { spec_01(&p,&mut v,get(&p,e,EXAMPLE_OUTCOME)-1,1024); }
+    }
+}
+
+fn type_01(p: &Image, v: &mut Check, id: u64) uses alloc {
+    let def = type_def(&p,id);
+    let d = payload(&p,def);
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"type #");
+    put_number(id,&mut text);
+    put(&mut text,b" ");
+    put_name(&p,def_name(&p,def),&mut text);
+    title(&mut v,&text);
+    if tag(&p,def) == TYPEDEF_STRUCT {
+        let span = get(&p,d,STRUCTDEF_SPAN);
+        if get(&p,d,STRUCTDEF_LINEAR) == 1 || get(&p,d,STRUCTDEF_ORIGIN) != 0 { refuse(&p,&mut v,span,b"linear and synthetic structs",0,0); }
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) {
+            let f = item(&p,fields,i);
+            let ty = get(&p,f,FIELDDEF_TY);
+            ty_01(&p,&mut v,ty,span,1024);
+            if is_plain_scalar(&p,ty) || tag(&p,ty) == TY_ARRAY || tag(&p,ty) == TY_STRUCT { continue; }
+            refuse(&p,&mut v,span,b"field `%s` of type `%t` (fields are scalars, arrays and structs)",get(&p,f,FIELDDEF_NAME),ty);
+        }
+        return;
+    }
+    if tag(&p,def) == TYPEDEF_ENUM {
+        if get(&p,d,ENUMDEF_PAYLOADS) != 0 || get(&p,d,ENUMDEF_ORIGIN) != 0 { refuse(&p,&mut v,get(&p,d,ENUMDEF_SPAN),b"payload and synthetic enums",0,0); }
+        return;
+    }
+    let base = get(&p,d,REFINEDEF_BASE);
+    let span = get(&p,d,REFINEDEF_SPAN);
+    ty_01(&p,&mut v,base,span,1024);
+    if !is_plain_scalar(&p,base) { refuse(&p,&mut v,span,b"a refinement of the non-scalar type `%t`",base,0); }
+    let term = refinement_02(&p,d);
+    if term != 0 {
+        let call = tag(&p,get(&p,term,SPEC_KIND)) == SPECKIND_CALL;
+        if call { refuse(&p,&mut v,get(&p,term,SPEC_SPAN),b"a spec function call in a refinement predicate",0,0); }
+        else { refuse(&p,&mut v,get(&p,term,SPEC_SPAN),b"a quantifier in a refinement predicate",0,0); }
+    }
+    spec_01(&p,&mut v,get(&p,d,REFINEDEF_PRED),1024);
+}
+
+// The first call or quantifier in the predicate of a refinement, or zero.
+// They are ordinary 0.1 terms everywhere else (ch. 02 section 11.4).
+pub fn refinement_02(p: &Image, def: u64) -> u64 uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,get(&p,def,REFINEDEF_PRED),&mut nodes);
+    for i in 0usize..nodes.len() {
+        let k = tag(&p,get(&p,nodes[i],SPEC_KIND));
+        if k == SPECKIND_CALL || k == SPECKIND_FORALL || k == SPECKIND_EXISTS { return nodes[i]; }
+    }
+    0
+}
+
+fn func_01(p: &Image, v: &mut Check, f: u64) uses alloc {
+    let span = get(&p,f,FUNC_SPAN);
+    if get(&p,f,FUNC_TRAIT_CONTRACT) != 0 { refuse(&p,&mut v,span,b"trait method contract",0,0); }
+    if get(&p,f,FUNC_PARTIAL) == 1 { refuse(&p,&mut v,span,b"`partial`",0,0); }
+    let effects = get(&p,f,FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) {
+        if item(&p,effects,i) != EFFECT_IO { refuse(&p,&mut v,span,b"effect `%E`",item(&p,effects,i),0); }
+    }
+    let op = get(&p,f,FUNC_INTRINSIC);
+    if op != 0 && intrinsic_02(&p,op-1) { refuse(&p,&mut v,span,b"intrinsic %b",op-1,0); }
+    else if op != 0 && !is_plain_record(&p,f) { refuse(&p,&mut v,span,b"a record of intrinsic %b other than its 0.1 record",op-1,0); }
+    locals_01(&p,&mut v,get(&p,f,FUNC_LOCALS));
+    ty_01(&p,&mut v,get(&p,f,FUNC_RET),span,1024);
+    clauses_01(&p,&mut v,get(&p,f,FUNC_REQUIRES));
+    clauses_01(&p,&mut v,get(&p,f,FUNC_ENSURES));
+    list_01(&p,&mut v,get(&p,f,FUNC_DECREASES));
+    if get(&p,f,FUNC_BODY) != 0 { block_01(&p,&mut v,get(&p,f,FUNC_BODY)-1,4096); }
+}
+
+fn locals_01(p: &Image, v: &mut Check, locals: u64) uses alloc {
+    for i in 0usize..len(&p,locals) {
+        let d = item(&p,locals,i);
+        ty_01(&p,&mut v,get(&p,d,LOCALDECL_TY),get(&p,d,LOCALDECL_SPAN),1024);
+    }
+}
+
+fn clauses_01(p: &Image, v: &mut Check, clauses: u64) uses alloc {
+    for i in 0usize..len(&p,clauses) {
+        let c = item(&p,clauses,i);
+        if get(&p,c,CLAUSE_ORIGIN) == CLAUSEORIGIN_INTRINSIC { refuse(&p,&mut v,get(&p,c,CLAUSE_SPAN),b"an `Intrinsic`-origin clause",0,0); }
+        spec_01(&p,&mut v,get(&p,c,CLAUSE_PROP),1024);
+    }
+}
+
+fn list_01(p: &Image, v: &mut Check, list: u64) uses alloc {
+    for i in 0usize..len(&p,list) { spec_01(&p,&mut v,item(&p,list,i),1024); }
+}
+
+// A type expression: no 0.2 constructor, scalar elements, Copy options.
+// Named types are checked at their definitions.
+fn ty_01(p: &Image, v: &mut Check, ty: u64, span: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = tag(&p,ty);
+    if k == TY_BIGINT || k == TY_BIGUINT { refuse(&p,&mut v,span,b"arbitrary-precision integers",0,0); return; }
+    if k == TY_INT {
+        if int_wide(payload(&p,ty)) { refuse(&p,&mut v,span,b"128-bit integers",0,0); }
+        return;
+    }
+    if k == TY_BOX || k == TY_VEC || k == TY_SHARED || k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK {
+        refuse(&p,&mut v,span,b"heap, lock, atomic and task types",0,0);
+        return;
+    }
+    if k == TY_MATHMAP || k == TY_MATHSET { refuse(&p,&mut v,span,b"`Map` and `Set`",0,0); return; }
+    if k != TY_ARRAY && k != TY_SLICE && k != TY_OPTION && k != TY_SEQ { return; }
+    let e = ty_child(&p,ty);
+    ty_01(&p,&mut v,e,span,fuel-1);
+    if (k == TY_ARRAY || k == TY_SLICE) && !is_plain_scalar(&p,e) { refuse(&p,&mut v,span,b"array and slice elements of the non-scalar type `%t`",e,0); }
+    if k == TY_OPTION && !is_copy(&p,&v,e) { refuse(&p,&mut v,span,b"an `Option` payload of the non-Copy type `%t`",e,0); }
+}
+
+fn block_01(p: &Image, v: &mut Check, list: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        let span = get(&p,s,STMT_SPAN);
+        let k = tag(&p,get(&p,s,STMT_KIND));
+        let d = payload(&p,get(&p,s,STMT_KIND));
+        if stmt_02(k) { refuse(&p,&mut v,span,b"`%K`",k,0); continue; }
+        if k == STMTKIND_LET { rvalue_01(&p,&mut v,get(&p,d,STMTLET_RV),span); }
+        if k == STMTKIND_BOUNDSCHECK {
+            operand_01(&p,&mut v,get(&p,d,STMTBOUNDSCHECK_INDEX),span,false);
+            place_01(&p,&mut v,get(&p,d,STMTBOUNDSCHECK_PLACE),span);
+        }
+        if k == STMTKIND_ASSIGN {
+            place_01(&p,&mut v,get(&p,d,STMTASSIGN_PLACE),span);
+            operand_01(&p,&mut v,get(&p,d,STMTASSIGN_SRC),span,false);
+        }
+        if k == STMTKIND_CALL { call_01(&p,&mut v,d,span); }
+        if k == STMTKIND_IF {
+            operand_01(&p,&mut v,get(&p,d,STMTIF_COND),span,false);
+            block_01(&p,&mut v,get(&p,d,STMTIF_THEN_BLOCK),fuel-1);
+            block_01(&p,&mut v,get(&p,d,STMTIF_ELSE_BLOCK),fuel-1);
+        }
+        if k == STMTKIND_SWITCH {
+            operand_01(&p,&mut v,get(&p,d,STMTSWITCH_SCRUTINEE),span,false);
+            let arms = get(&p,d,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                let pattern = get(&p,item(&p,arms,j),SWITCHARM_PATTERN);
+                if tag(&p,pattern) == PATTERN_BIND { refuse(&p,&mut v,span,b"a binding pattern on variant %n",get(&p,payload(&p,pattern),PATTERNBIND_VARIANT),0); }
+                block_01(&p,&mut v,get(&p,item(&p,arms,j),SWITCHARM_BODY),fuel-1);
+            }
+        }
+        if k == STMTKIND_WHILE {
+            block_01(&p,&mut v,get(&p,d,STMTWHILE_HEAD),fuel-1);
+            operand_01(&p,&mut v,get(&p,d,STMTWHILE_COND),span,false);
+            clauses_01(&p,&mut v,get(&p,d,STMTWHILE_INVARIANTS));
+            list_01(&p,&mut v,get(&p,d,STMTWHILE_DECREASES));
+            block_01(&p,&mut v,get(&p,d,STMTWHILE_BODY),fuel-1);
+        }
+        if k == STMTKIND_RETURN && get(&p,d,STMTRETURN_VALUE) != 0 { operand_01(&p,&mut v,get(&p,d,STMTRETURN_VALUE)-1,span,false); }
+        if k == STMTKIND_GHOST { ghost_01(&p,&mut v,GHOST,d,1024); }
+    }
+}
+
+fn call_01(p: &Image, v: &mut Check, d: u64, span: u64) uses alloc {
+    let f = payload(&p,get(&p,d,STMTCALL_CALLEE));
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let op = if f < len(&p,fns) as u64 { get(&p,item(&p,fns,f as usize),FUNC_INTRINSIC) } else { 0 };
+    let print_str = op != 0 && tag(&p,op-1) == INTRINSIC_PRINTSTR;
+    let args = get(&p,d,STMTCALL_ARGS);
+    for i in 0usize..len(&p,args) {
+        let a = item(&p,args,i);
+        let k = tag(&p,a);
+        let x = payload(&p,a);
+        if k == ARG_VALUE { operand_01(&p,&mut v,x,span,print_str && i == 0); }
+        if k == ARG_SHARED || k == ARG_MUT {
+            place_01(&p,&mut v,x,span);
+            let proj = get(&p,x,PLACE_PROJ);
+            let mut indexed = false;
+            for j in 0usize..len(&p,proj) { if tag(&p,item(&p,proj,j)) == PROJ_INDEX { indexed = true; } }
+            if indexed { refuse(&p,&mut v,span,b"argument %n: a loan of an array element",i as u64,0); }
+        }
+        if k == ARG_CONST { refuse(&p,&mut v,span,b"argument %n: a loan of a constant",i as u64,0); }
+    }
+    list_01(&p,&mut v,get(&p,d,STMTCALL_GHOST_ARGS));
+}
+
+fn rvalue_01(p: &Image, v: &mut Check, rv: u64, span: u64) uses alloc {
+    let k = tag(&p,rv);
+    let d = payload(&p,rv);
+    if rvalue_02(&p,rv) {
+        if k == RVALUE_TAG { refuse(&p,&mut v,span,b"`Tag`",0,0); }
+        if k == RVALUE_UNBOX { refuse(&p,&mut v,span,b"`Unbox`",0,0); }
+        if k == RVALUE_UNPACK { refuse(&p,&mut v,span,b"`Unpack`",0,0); }
+        if k == RVALUE_VARIANT { refuse(&p,&mut v,span,b"a variant with payload fields",0,0); }
+        return;
+    }
+    if k == RVALUE_USE || k == RVALUE_COERCE || k == RVALUE_SOME { operand_01(&p,&mut v,d,span,false); }
+    if k == RVALUE_UNARY { operand_01(&p,&mut v,get(&p,d,RVUNARY_ARG),span,false); }
+    if k == RVALUE_BINARY {
+        operand_01(&p,&mut v,get(&p,d,RVBINARY_LHS),span,false);
+        operand_01(&p,&mut v,get(&p,d,RVBINARY_RHS),span,false);
+    }
+    if k == RVALUE_CAST {
+        operand_01(&p,&mut v,get(&p,d,RVCAST_ARG),span,false);
+        if int_wide(get(&p,d,RVCAST_TO)) { refuse(&p,&mut v,span,b"cast to %y: 128-bit integers",get(&p,d,RVCAST_TO),0); }
+    }
+    if k == RVALUE_LOAD || k == RVALUE_LEN { place_01(&p,&mut v,d,span); }
+    if k == RVALUE_STRUCT || k == RVALUE_ARRAY {
+        let list = if k == RVALUE_ARRAY { d } else { get(&p,d,RVSTRUCT_FIELDS) };
+        for i in 0usize..len(&p,list) { operand_01(&p,&mut v,item(&p,list,i),span,false); }
+    }
+    if k == RVALUE_REPEAT { operand_01(&p,&mut v,get(&p,d,RVREPEAT_ELEM),span,false); }
+}
+
+// `bytes`: the operand is the argument of print_str.
+fn operand_01(p: &Image, v: &mut Check, o: u64, span: u64, bytes: bool) uses alloc {
+    if tag(&p,o) != OPERAND_CONST { return; }
+    let c = payload(&p,o);
+    let k = tag(&p,c);
+    if k == CONSTVAL_BIGINT { refuse(&p,&mut v,span,b"arbitrary-precision integer constant",0,0); }
+    if k == CONSTVAL_INT {
+        let ty = get(&p,payload(&p,c),CONSTINT_TY);
+        if int_wide(ty) { refuse(&p,&mut v,span,b"%y constant: 128-bit integers",ty,0); }
+    }
+    if k == CONSTVAL_BYTES && !bytes { refuse(&p,&mut v,span,b"a byte-string constant outside the argument of print_str",0,0); }
+}
+
+fn place_01(p: &Image, v: &mut Check, place: u64, span: u64) uses alloc {
+    let proj = get(&p,place,PLACE_PROJ);
+    for i in 0usize..len(&p,proj) {
+        let k = tag(&p,item(&p,proj,i));
+        if k == PROJ_DEREF { refuse(&p,&mut v,span,b"a `Deref` projection",0,0); }
+        if k == PROJ_VARIANT { refuse(&p,&mut v,span,b"a `Variant` projection",0,0); }
+        if k == PROJ_RANGE { refuse(&p,&mut v,span,b"a `Range` projection",0,0); }
+    }
+}
+
+const STEPS: usize = 0;
+const GHOST: usize = 1;
+
+// A list of proof steps, or one ghost kind.
+fn ghost_01(p: &Image, v: &mut Check, form: usize, at: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if form == STEPS {
+        for i in 0usize..len(&p,at) { ghost_01(&p,&mut v,GHOST,get(&p,item(&p,at,i),GHOSTSTMT_KIND),fuel-1); }
+        return;
+    }
+    let k = tag(&p,at);
+    let d = payload(&p,at);
+    if k == GHOSTKIND_ASSERT { spec_01(&p,&mut v,get(&p,d,GHOSTASSERT_PROP),1024); }
+    if k == GHOSTKIND_ASSUME { spec_01(&p,&mut v,get(&p,d,GHOSTASSUME_PROP),1024); }
+    if k == GHOSTKIND_ASSERTBY {
+        spec_01(&p,&mut v,get(&p,d,GHOSTBY_PROP),1024);
+        ghost_01(&p,&mut v,STEPS,get(&p,d,GHOSTBY_STEPS),fuel-1);
+    }
+    if k == GHOSTKIND_ASSERTFORALL {
+        let binders = get(&p,d,GHOSTFORALL_BINDERS);
+        for i in 0usize..len(&p,binders) { binder_01(&p,&mut v,item(&p,binders,i)); }
+        if get(&p,d,GHOSTFORALL_GUARD) != 0 { spec_01(&p,&mut v,get(&p,d,GHOSTFORALL_GUARD)-1,1024); }
+        spec_01(&p,&mut v,get(&p,d,GHOSTFORALL_PROP),1024);
+        ghost_01(&p,&mut v,STEPS,get(&p,d,GHOSTFORALL_STEPS),fuel-1);
+    }
+    if k == GHOSTKIND_LET { spec_01(&p,&mut v,get(&p,d,GHOSTLET_VALUE),1024); }
+    if k == GHOSTKIND_LEMMACALL { list_01(&p,&mut v,get(&p,d,GHOSTCALL_ARGS)); }
+    if k == GHOSTKIND_IF {
+        spec_01(&p,&mut v,get(&p,d,GHOSTIF_COND),1024);
+        ghost_01(&p,&mut v,STEPS,get(&p,d,GHOSTIF_THEN_STEPS),fuel-1);
+        ghost_01(&p,&mut v,STEPS,get(&p,d,GHOSTIF_ELSE_STEPS),fuel-1);
+    }
+    if k == GHOSTKIND_MATCH {
+        let e = get(&p,d,GHOSTMATCH_SCRUTINEE);
+        spec_01(&p,&mut v,e,1024);
+        let arms = get(&p,d,GHOSTMATCH_ARMS);
+        for i in 0usize..len(&p,arms) {
+            let a = item(&p,arms,i);
+            let pattern = get(&p,a,GHOSTARM_PATTERN);
+            if tag(&p,pattern) == SPECPATTERN_BIND { refuse(&p,&mut v,get(&p,e,SPEC_SPAN),b"a binding pattern on variant %n",get(&p,payload(&p,pattern),SPECBIND_VARIANT),0); }
+            if tag(&p,pattern) == SPECPATTERN_SOME && payload(&p,pattern) != 0 { binder_01(&p,&mut v,payload(&p,pattern)-1); }
+            ghost_01(&p,&mut v,STEPS,get(&p,a,GHOSTARM_STEPS),fuel-1);
+        }
+    }
+}
+
+fn binder_01(p: &Image, v: &mut Check, b: u64) uses alloc {
+    ty_01(&p,&mut v,get(&p,b,BINDER_TY),0,1024);
+    let range = get(&p,b,BINDER_RANGE);
+    if range == 0 { return; }
+    spec_01(&p,&mut v,get(&p,range-1,SPECPAIR_0),1024);
+    spec_01(&p,&mut v,get(&p,range-1,SPECPAIR_1),1024);
+}
+
+// Every node of an expression: its type, 0.2 terms and wide machine types,
+// and the types of its binders. The range of a pattern binder is no child
+// of the node, so it is checked by recursion.
+fn spec_01(p: &Image, v: &mut Check, e: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,e,&mut nodes);
+    for i in 0usize..nodes.len() {
+        let n = nodes[i];
+        let span = get(&p,n,SPEC_SPAN);
+        let kind = get(&p,n,SPEC_KIND);
+        let k = tag(&p,kind);
+        let d = payload(&p,kind);
+        ty_01(&p,&mut v,get(&p,n,SPEC_TY),span,1024);
+        if spec_02(&p,kind) {
+            if k == SPECKIND_VARIANT { refuse(&p,&mut v,span,b"a variant with a payload",0,0); }
+            else if k == SPECKIND_BIGBITS { refuse(&p,&mut v,span,b"arbitrary-precision bitwise terms",0,0); }
+            else { refuse(&p,&mut v,span,b"`Map`, `Set`, tag and capacity terms",0,0); }
+            continue;
+        }
+        if (k == SPECKIND_INTMIN || k == SPECKIND_INTMAX) && int_wide(d) { refuse(&p,&mut v,span,b"%y: 128-bit integers",d,0); }
+        if k == SPECKIND_MACHINE && int_wide(get(&p,d,SPECMACHINE_1)) { refuse(&p,&mut v,span,b"%y: 128-bit integers",get(&p,d,SPECMACHINE_1),0); }
+        if k == SPECKIND_LET { ty_01(&p,&mut v,get(&p,get(&p,d,SPECLET_0),BINDER_TY),span,1024); }
+        if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+            let binders = get(&p,d,QUANTIFIER_0);
+            for j in 0usize..len(&p,binders) { ty_01(&p,&mut v,get(&p,item(&p,binders,j),BINDER_TY),span,1024); }
+        }
+        if k != SPECKIND_MATCH { continue; }
+        let arms = get(&p,d,SPECMATCH_1);
+        for j in 0usize..len(&p,arms) {
+            let pattern = get(&p,item(&p,arms,j),SPECARM_PATTERN);
+            if tag(&p,pattern) == SPECPATTERN_BIND { refuse(&p,&mut v,span,b"a binding pattern on variant %n",get(&p,payload(&p,pattern),SPECBIND_VARIANT),0); }
+            if tag(&p,pattern) != SPECPATTERN_SOME || payload(&p,pattern) == 0 { continue; }
+            let b = payload(&p,pattern)-1;
+            ty_01(&p,&mut v,get(&p,b,BINDER_TY),0,1024);
+            let range = get(&p,b,BINDER_RANGE);
+            if range == 0 { continue; }
+            spec_01(&p,&mut v,get(&p,range-1,SPECPAIR_0),fuel-1);
+            spec_01(&p,&mut v,get(&p,range-1,SPECPAIR_1),fuel-1);
+        }
+    }
+}

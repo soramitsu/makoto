@@ -1,0 +1,115 @@
+
+use std::bytes::equal;
+use std::bytes::find;
+use std::source_text::unique;
+use std::source_text::compact;
+use std::source_text::unique_declaration;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn contains(text: &[u8], key: &[u8]) -> bool {
+    find(&text,&key,0) < text.len()
+}
+
+fn claim(text: &[u8], name: &[u8], pattern: &[u8], spaces: bool) -> Option<()> uses alloc {
+    let label = std::bytes::concat(b"function ",&name)?;
+    let body = unique_declaration(&text,&label,true)?;
+    if spaces {
+        let flat = std::source_text::words(&body)?;
+        if !contains(&flat,&pattern) { return None; }
+    } else if !contains(&body,&pattern) { return None; }
+    Some(())
+}
+
+pub fn sail(fetch: &[u8], base: &[u8], instr: &[u8]) -> Option<()> {
+    if fetch.len() == 0 || base.len() == 0 || instr.len() == 0 { return None; }
+    claim(&fetch,b"ThisInstrLength",b"return(if __ThisInstrEnc == __T16 then 16 else 32)",false)?;
+    claim(&fetch,b"__InstructionExecute",b"_PC = (_PC + DIV(ThisInstrLength(), 8))[63 .. 0]",false)?;
+    claim(&fetch,b"NextInstrAddr",b"return((_PC + DIV(ThisInstrLength(), 8))[N - 1 .. 0])",false)?;
+    let il = b"if il_is_valid then { il = if ThisInstrLength() == 32 then 0b1 else 0b0 } else { il = 0b1 }";
+    claim(&base,b"AArch64_ExceptionClass",&il,true)?;
+    claim(&base,b"AArch32_ExceptionClass",&il,true)?;
+    claim(&base,b"AArch64_CallSupervisor",b"preferred_exception_return : bits(64) = NextInstrAddr(64)",false)?;
+    claim(&instr,b"decode_aarch32_instrs_B_T1enc_A_txt",b"if ConditionPassed() then {",false)?;
+    claim(&base,b"ConditionPassed",b"return(ConditionHolds(AArch32_CurrentCond()))",false)?;
+    claim(&fetch,b"AArch32_CurrentCond",b"return(__currentCond)",false)?;
+    claim(&fetch,b"__DefaultCond",b"PSTATE.IT[3 .. 0] == Zeros(4) then",false)?;
+    Some(())
+}
+
+// The same offset must occur in the declaration, each conversion and
+// the final addition. Extract both constants from the reached branches.
+fn increment(text: &[u8], x: &[u8], offset: &[u8], dst: &[u8]) -> Option<[u64;2]> uses alloc {
+    let body = compact(&text)?;
+    let before = std::template::render_two(
+        b"CONVERT_OF(lbits,fbits)(&@0@,z_PC,UINT64_C(64),true);RECREATE(sail_int)(&@1@);",
+        &x,&offset)?;
+    let after = std::template::render_three(
+        b"RECREATE(lbits)(&@0@);add_bits_int(&@0@,@1@,@2@);",&dst,&x,&offset)?;
+    if !unique(&body,&before) || !unique(&body,&after) { return None; }
+    let block = std::source_text::section(&body,&before,&after)?;
+    if block.len() <= before.len() { return None; }
+    let core = std::bytes::copy(&block[before.len()..block.len()])?;
+    let literal = std::template::render_one(b"CONVERT_OF(sail_int,mach_int)(&@0@,INT64_C(@@d@@));",&offset)?;
+    if let Some(parts) = std::byte_pattern::full_match(&core,&literal) {
+        if parts.len() != 1 { return None; }
+        let width = std::decimal::parse_u64(&parts[0])?;
+        return Some([width,width]);
+    }
+    let choice = std::template::render_one(b"if(z__ThisInstrEnc==z__T16){@0@}else{@0@}",&literal)?;
+    let parts = std::byte_pattern::full_match(&core,&choice)?;
+    if parts.len() != 2 { return None; }
+    Some([std::decimal::parse_u64(&parts[0])?,std::decimal::parse_u64(&parts[1])?])
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+fn syndrome(text: &[u8]) -> Option<[u64;2]> uses alloc {
+    let body = compact(&text)?;
+    if !unique(&body,b"if(zil_is_valid)") { return None; }
+    let test = std::byte_pattern::search(&body,
+        b"if(zil_is_valid){bool@w@;@w@=@*@;if(@w@){zil=UINT64_C(0b1);}else{zil=UINT64_C(0b0);}@w@=UNIT;}else{zil=UINT64_C(0b1);@w@=UNIT;}",0)?;
+    if test.captures.len() != 6 || !equal(&test.captures[0],&test.captures[1]) ||
+       !equal(&test.captures[0],&test.captures[3]) || !equal(&test.captures[4],&test.captures[5]) {
+        return None;
+    }
+    let tail = std::bytes::copy(&body[test.end..body.len()])?;
+    if !unique(&tail,b".ztup1=zil;") { return None; }
+    let mut pos = 0usize;
+    while pos < tail.len() decreases tail.len()-pos {
+        let i = find(&tail,b"zil=",pos);
+        if i == tail.len() { break; }
+        if i < pos || i >= tail.len() || tail.len()-i < 4 { return None; }
+        if (i == 0 || !word(tail[i-1])) && (i+4 == tail.len() || tail[i+4] != 61) { return None; }
+        pos = i+4;
+    }
+    if test.captures.len() != 6 { return None; }
+    if equal(&test.captures[2],b"(INT64_C(32)==INT64_C(32))") { return Some([1,1]); }
+    if equal(&test.captures[2],b"(z__ThisInstrEnc!=z__T16)") { return Some([0,1]); }
+    None
+}
+
+pub fn choices(code: &[u8], a32: &[u8], a64: &[u8], pc: &[u8]) -> Option<Vec<u8>> {
+    if !contains(&code,b"enum z__InstrEnc { z__A64, z__A32, z__T16, z__T32 };") { return None; }
+    let instruction = std::source_text::section(&code,b"\nunit z__InstructionExecute(unit ",b"\n}\n")?;
+    let step = increment(&instruction,b"zghz3262546",b"zghz3262547",b"zghz3262548")?;
+    let next = increment(&pc,b"zghz3262524",b"zghz3262525",b"zghz3262526")?;
+    let rows = [step,next,syndrome(&a64)?,syndrome(&a32)?];
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[");
+    for i in 0usize..4 {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let entry = rows[i];
+        number(&mut out,entry[0]);
+        put(&mut out,b",");
+        number(&mut out,entry[1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let bytes = std::byte_writer::finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

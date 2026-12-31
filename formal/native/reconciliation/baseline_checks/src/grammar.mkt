@@ -1,0 +1,120 @@
+// The grammar is a fixed, independently constructed description of the
+// three reachable functions. Never recover expected operands from the
+// candidate release or from the symbolic translator's output.
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+
+fn same(doc: &[u8], p: usize, pattern: &[u8], q: usize, key: &[u8]) -> bool {
+    same_encoded(&doc,field(&doc,p,&key),&pattern,field(&pattern,q,&key))
+}
+
+fn structure(doc: &[u8], pattern: &[u8], index: usize, name: &[u8]) -> bool {
+    let entry = item(&doc,field(&doc,0,b"types"),index);
+    let actual = field(&doc,entry,b"Struct");
+    let expected = field(&pattern,field(&pattern,0,b"types"),&name);
+    same(&doc,actual,&pattern,expected,b"name") && same(&doc,actual,&pattern,expected,b"copy")
+        && same(&doc,actual,&pattern,expected,b"fields")
+}
+
+fn function(doc: &[u8], pattern: &[u8], index: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let functions = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    if index >= functions.len() { return None; }
+    let f = functions[index];
+    let p = field(&pattern,field(&pattern,0,b"functions"),&name);
+    for j in 0usize..functions.len() {
+        if j >= functions.len() { return None; }
+        if same(&doc,functions[j],&pattern,p,b"name") != (j == index) {
+            return concat(&name,b" index");
+        }
+    }
+    if !same(&doc,f,&pattern,p,b"public") || !same(&doc,f,&pattern,p,b"test")
+        || !same(&doc,f,&pattern,p,b"intrinsic") { return concat(&name,b" identity"); }
+    if !same(&doc,f,&pattern,p,b"requires") || !same(&doc,f,&pattern,p,b"effects")
+        || !same(&doc,f,&pattern,p,b"decreases") { return concat(&name,b" conditions"); }
+    if !same(&doc,f,&pattern,p,b"ret") { return concat(&name,b" result"); }
+    if !same(&doc,f,&pattern,p,b"params") { return concat(&name,b" parameters"); }
+    let params = array_offsets(&pattern,field(&pattern,p,b"params"))?;
+    let locals = array_offsets(&doc,field(&doc,f,b"locals"))?;
+    let expected = array_offsets(&pattern,field(&pattern,p,b"locals"))?;
+    for i in 0usize..params.len() {
+        if i >= locals.len() || i >= expected.len() || !same(&doc,locals[i],&pattern,expected[i],b"origin") {
+            return concat(&name,b" arguments");
+        }
+    }
+    if !std::core_body::same_locals(&doc,f,&pattern,p,0)? { return concat(&name,b" locals"); }
+    let body = std::core_body::executable(&doc,field(&doc,f,b"body"))?;
+    if !is_value(&pattern,field(&pattern,p,b"body"),&body) { return concat(&name,b" executable Core"); }
+    copy(b"")
+}
+
+fn mismatch(doc: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !same(&doc,0,&pattern,0,b"package") { return copy(b"package"); }
+    if !structure(&doc,&pattern,0,b"Wide") { return copy(b"Wide"); }
+    if !structure(&doc,&pattern,1,b"Totals") { return copy(b"Totals"); }
+    if !structure(&doc,&pattern,3,b"Outcome") { return copy(b"Outcome"); }
+    let add = function(&doc,&pattern,13,b"add_wide")?;
+    if add.len() != 0 { return Some(add); }
+    let one = function(&doc,&pattern,6,b"record_one")?;
+    if one.len() != 0 { return Some(one); }
+    function(&doc,&pattern,7,b"record_batch")
+}
+
+pub fn check(doc: &[u8], pattern: &[u8]) -> Option<()> {
+    if doc.len() == 0 || pattern.len() == 0 { return None; }
+    let problem = mismatch(&doc,&pattern)?;
+    if problem.len() > 0 {
+        eprint_bytes(b"reconciliation ");
+        eprint_bytes(&problem);
+        eprint_bytes(b" changed\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn controls(doc: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
+    let initial = mismatch(&doc,&pattern)?;
+    if initial.len() != 0 { return None; }
+    let plan = projection::plan(&doc)?;
+    let edits = array_offsets(&plan,field(&plan,0,b"edits"))?;
+    let counts = field(&plan,0,b"deleted_statements");
+    if edits.len() != 255 || unsigned(&plan,field(&plan,counts,b"add_wide"))? != 20
+        || unsigned(&plan,field(&plan,counts,b"record_one"))? != 113
+        || unsigned(&plan,field(&plan,counts,b"record_batch"))? != 101 { return None; }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let row = array_offsets(&plan,edits[i])?;
+        if row.len() != 5 { return None; }
+        let reason = string(&plan,row[1])?;
+        let start = unsigned(&plan,row[2])?;
+        let stop = unsigned(&plan,row[3])?;
+        if start >= stop || stop > doc.len() as u64 || reason.len() == 0 { return None; }
+        let replacement = string(&plan,row[4])?;
+        if (replacement.len() == 0) != (i < 234) { return None; }
+        let mut patch = writer();
+        put(&mut patch,&doc[0..start as usize]);
+        put(&mut patch,&replacement);
+        put(&mut patch,&doc[stop as usize..doc.len()]);
+        let changed = finish(patch)?;
+        let problem = mismatch(&changed,&pattern)?;
+        if std::bytes::find(&problem,&reason,0) >= problem.len() { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"changed_operands_or_declarations\":21,\"deleted_statements\":");
+    put_json(&mut out,&plan,counts)?;
+    put(&mut out,b"}");
+    let report = finish(out)?;
+    if report.len() == 0 { return None; }
+    Some(report)
+}

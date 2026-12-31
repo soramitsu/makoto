@@ -1,0 +1,668 @@
+// Bulk versions of independent loops with one store for each element. The
+// body holds one destination, contiguous inputs, total elementwise steps and
+// the step of the cursor. Everything else stays scalar. A guard checks the
+// bounds, the offsets and the shift counts of the whole range before the
+// first store. The original loop runs the last head, or every iteration
+// when a guard fails.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::has;
+use cg_text::Text;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::f5;
+use cg_text::f6;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_USIZE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_LET;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use core_ids::UNOP_BITNOT;
+
+pub const FILL: u64 = 0;
+pub const COPY: u64 = 1;
+pub const BACK_COPY: u64 = 2;
+pub const MAP: u64 = 3;
+
+// Cells of a stream: element type, base, length, offset or 0, and the slots
+// of the container and of its checked subscript.
+const ELEMENT: usize = 0;
+const BASE: usize = 1;
+const LENGTH: usize = 2;
+const OFFSET: usize = 3;
+const PLACE: usize = 4;
+const SUBSCRIPT: usize = 5;
+const STREAM: usize = 6;
+
+// Kinds of a term: an element, an earlier step or a loop invariant.
+const INPUT: u64 = 0;
+const STEP: u64 = 1;
+const INVARIANT: u64 = 2;
+// Cells of a step: its operator or 0 for a signed shift, and two terms.
+const STEP_SIZE: usize = 5;
+
+pub struct Plan {
+    pub ok: bool,
+    pub index: u64,
+    pub descending: bool,
+    pub limit: u64,
+    pub guard: u64,
+    pub action: u64,
+    pub dest: Vec<u64>,
+    pub sources: Vec<u64>,
+    steps: Vec<u64>,
+    args: Vec<u64>,
+}
+
+fn no_plan() -> Plan uses alloc {
+    Plan { ok: false, index: 0, descending: false, limit: 0, guard: 0, action: FILL, dest: vec_new(), sources: vec_new(), steps: vec_new(), args: vec_new() }
+}
+
+// ---- Streams ---------------------------------------------------------------
+
+// A value of this type that the loop does not change, or 0.
+fn scalar(p: &Image, u: &mut Unit, defined: &[u64], o: u64, ty: u64) -> u64 uses alloc {
+    if cg_core::is_int(&p,o) {
+        if cg_core::int_type(&p,o) != ty { return 0; }
+        match cg_int::literal(&mut u.t,&p,ty,cg_core::int_text(&p,o)) { Some(text) => { return text; }, None => { return 0; }, }
+    }
+    if !cg_core::is_copy(&p,o) || has(&defined,payload(&p,o)) { return 0; }
+    let id = payload(&p,o);
+    let slot = cg_core::local_type(&p,u.cur.f,id);
+    let mode = cg_core::mode_of(&p,u.cur.f,id);
+    if tag(&p,slot) != TY_INT || payload(&p,slot) != ty || (mode != cg_core::NOT_PARAM && mode != PARAMMODE_VALUE) { return 0; }
+    named(&mut u.t,b"v",id)
+}
+
+struct Container { base: u64, size: u64, element: u64 }
+
+// A whole slice or nonempty array of integers. A zero base is none.
+fn container(p: &Image, u: &mut Unit, place: u64) -> Container uses alloc {
+    let mut c = Container { base: 0, size: 0, element: 0 };
+    if !cg_core::is_whole(&p,place) { return c; }
+    let id = cg_core::place_local(&p,place);
+    let f = u.cur.f;
+    let ty = cg_core::local_type(&p,f,id);
+    let k = tag(&p,ty);
+    if k != TY_SLICE && k != TY_ARRAY { return c; }
+    let e = if k == TY_SLICE { payload(&p,ty) } else { get(&p,payload(&p,ty),ARRAYTY_0) };
+    let n = if k == TY_SLICE { 0 } else { get(&p,payload(&p,ty),ARRAYTY_1) };
+    if tag(&p,e) != TY_INT || (k == TY_ARRAY && n == 0) { return c; }
+    let mode = cg_core::mode_of(&p,f,id);
+    let table = u.cur.tables[id as usize];
+    let digits = num(&mut u.t,id);
+    c.base = if table != 0 { named(&mut u.t,b"mk_table",table-1) }
+        else { if mode == PARAMMODE_REF || mode == PARAMMODE_REFMUT { f1(&mut u.t,b"(*v#)",digits) } else { f1(&mut u.t,b"v#",digits) } };
+    let count = num(&mut u.t,n);
+    c.size = if k == TY_SLICE { f1(&mut u.t,b"#.len",c.base) } else { f1(&mut u.t,b"UINT64_C(#)",count) };
+    c.element = payload(&p,e);
+    c
+}
+
+fn is_zero(p: &Image, o: u64) -> bool { cg_core::is_value(&p,o,0,INTTY_USIZE) }
+
+// Append the checked stream that starts at statement i and return the
+// position after it, or 0. The guard proves the sum of offset and cursor.
+fn stream(p: &Image, u: &mut Unit, defined: &[u64], list: u64, i: usize, to: usize, index: u64, out: &mut Vec<u64>) -> usize uses alloc {
+    let mut at = i;
+    let mut subscript = index;
+    let mut offset = 0u64;
+    if at >= to { return 0; }
+    let first = item(&p,list,at);
+    if cg_core::is_binary(&p,first,BINOP_ADD) {
+        let a = cg_core::lhs(&p,first);
+        let b = cg_core::rhs(&p,first);
+        let other = if cg_core::copies(&p,a,index) { b } else { if cg_core::copies(&p,b,index) { a } else { 0 } };
+        if other == 0 { return 0; }
+        if !is_zero(&p,other) {
+            offset = scalar(&p,&mut u,&defined,other,INTTY_USIZE);
+            if offset == 0 { return 0; }
+        }
+        subscript = cg_core::dst(&p,first);
+        at += 1;
+    }
+    if at >= to || cg_core::kind(&p,item(&p,list,at)) != STMTKIND_BOUNDSCHECK { return 0; }
+    let r = cg_core::part(&p,item(&p,list,at));
+    if !cg_core::copies(&p,get(&p,r,STMTBOUNDSCHECK_INDEX),subscript) { return 0; }
+    let place = get(&p,r,STMTBOUNDSCHECK_PLACE);
+    let c = container(&p,&mut u,place);
+    if c.base == 0 { return 0; }
+    push(&mut out,c.element);
+    push(&mut out,c.base);
+    push(&mut out,c.size);
+    push(&mut out,offset);
+    push(&mut out,cg_core::place_local(&p,place));
+    push(&mut out,get(&p,r,STMTBOUNDSCHECK_DST));
+    at+1
+}
+
+fn copy_stream(list: &[u64], from: usize, out: &mut Vec<u64>) uses alloc { for j in 0usize..STREAM { push(&mut out,list[from+j]); } }
+
+// The start plus one of the first stream that checked this element, or 0.
+fn find_stream(p: &Image, list: &[u64], place: u64) -> usize {
+    let mut i = 0usize;
+    while i < list.len() {
+        if list[i+PLACE] == cg_core::place_local(&p,place) && cg_core::is_element(&p,place,list[i+SUBSCRIPT]) { return i+1; }
+        i += STREAM;
+    }
+    0
+}
+
+// The address of element `index` of a stream.
+pub fn pointer(u: &mut Unit, s: &[u64], from: usize, index: u64) -> u64 uses alloc {
+    if s[from+OFFSET] == 0 { return f2(&mut u.t,b"(#.data + #)",s[from+BASE],index); }
+    f3(&mut u.t,b"(#.data + (# + #))",s[from+BASE],s[from+OFFSET],index)
+}
+
+// ---- Maps ------------------------------------------------------------------
+
+fn infix(u: &mut Unit, op: u64) -> u64 uses alloc {
+    if op == BINOP_ADDWRAP || (u.release && op == BINOP_ADD) { return lit(&mut u.t,b"+"); }
+    if op == BINOP_SUBWRAP || (u.release && op == BINOP_SUB) { return lit(&mut u.t,b"-"); }
+    if op == BINOP_MULWRAP || (u.release && op == BINOP_MUL) { return lit(&mut u.t,b"*"); }
+    if op == BINOP_BITXOR { return lit(&mut u.t,b"^"); }
+    if op == BINOP_BITAND { return lit(&mut u.t,b"&"); }
+    if op == BINOP_BITOR { return lit(&mut u.t,b"|"); }
+    if op == BINOP_SHR { return lit(&mut u.t,b">>"); }
+    if op == BINOP_SHLWRAP || (u.release && op == BINOP_SHL) { return lit(&mut u.t,b"<<"); }
+    0
+}
+
+struct Term { kind: u64, value: u64 }
+
+// An operand of a step. Terms are quadruples of a slot, a kind, a value and
+// whether something reads them. Captured invariants enter `args` once.
+fn operand(p: &Image, u: &mut Unit, defined: &[u64], terms: &mut Vec<u64>, args: &mut Vec<u64>, o: u64, ty: u64) -> Option<Term> uses alloc {
+    if cg_core::is_copy(&p,o) {
+        let mut i = 0usize;
+        while i < terms.len() {
+            if terms[i] == payload(&p,o) { terms[i+3] = 1; return Some(Term { kind: terms[i+1], value: terms[i+2] }); }
+            i += 4;
+        }
+    }
+    let text = scalar(&p,&mut u,&defined,o,ty);
+    if text == 0 { return None; }
+    if cg_core::is_const(&p,o) { return Some(Term { kind: INVARIANT, value: text }); }
+    let mut which = 0usize;
+    while which < args.len() && !cg_text::same(&u.t,args[which],text) { which += 1; }
+    if which == args.len() { push(&mut args,text); }
+    let name = named(&mut u.t,b"a",which as u64);
+    Some(Term { kind: INVARIANT, value: name })
+}
+
+// The operations in `ops` have to be total, and each has to reach the store.
+fn map(p: &Image, u: &mut Unit, plan: &mut Plan, defined: &[u64], ops: &[u64], output: u64, ty: u64) -> Option<()> uses alloc {
+    if ops.len() == 1 {
+        if !cg_core::is_let(&p,ops[0],RVALUE_LOAD) || !cg_core::copies(&p,output,cg_core::dst(&p,ops[0])) { return None; }
+        plan.action = COPY;
+        return Some(());
+    }
+    let mut terms: Vec<u64> = vec_new();
+    let mut counts: Vec<u64> = vec_new();
+    let mut input = 0u64;
+    for i in 0usize..ops.len() {
+        let s = ops[i];
+        let dst = cg_core::dst(&p,s);
+        if cg_core::is_let(&p,s,RVALUE_LOAD) {
+            push(&mut terms,dst);
+            push(&mut terms,INPUT);
+            push(&mut terms,input);
+            push(&mut terms,0);
+            input += 1;
+            continue;
+        }
+        let bits = cg_types::bits(ty);
+        let unary = cg_core::is_let(&p,s,RVALUE_UNARY);
+        if unary && bits == 128 { return None; }
+        let op = if unary { BINOP_BITXOR } else { cg_core::binop(&p,s) };
+        let left = if unary { get(&p,cg_core::rv(&p,s),RVUNARY_ARG) } else { cg_core::lhs(&p,s) };
+        let shift = cg_int::is_shift(op);
+        if shift && cg_core::is_const(&p,cg_core::rhs(&p,s)) {
+            let right = cg_core::rhs(&p,s);
+            if !cg_core::is_int(&p,right) || cg_core::int_type(&p,right) != INTTY_U32 { return None; }
+            let n = cg_core::int_value(&p,right)?;
+            if n < 0 || n >= bits as i128 { return None; }
+        }
+        let a = operand(&p,&mut u,&defined,&mut terms,&mut plan.args,left,ty)?;
+        let mut kind = INVARIANT;
+        let mut other = 0u64;
+        if unary {
+            // A complement is an exclusive or with all bits set.
+            let ones = (1u128 << (bits as u32))-1;
+            other = cg_int::constant(&mut u.t,ty,ones);
+        } else {
+            let right = cg_core::rhs(&p,s);
+            let want = if shift { INTTY_U32 } else { ty };
+            let b = operand(&p,&mut u,&defined,&mut terms,&mut plan.args,right,want)?;
+            kind = b.kind;
+            other = b.value;
+            if shift && cg_core::is_copy(&p,right) {
+                if kind != INVARIANT { return None; }
+                let id = payload(&p,right);
+                let width = num(&mut u.t,bits);
+                // A foreign caller can break the proved bound of a count. A
+                // checked build then keeps the order of the faults.
+                if !u.release && !has(&counts,id) {
+                    push(&mut counts,id);
+                    let n = num(&mut u.t,id);
+                    plan.guard = f3(&mut u.t,b"# && v# < #U",plan.guard,n,width);
+                }
+                let mask = num(&mut u.t,bits-1);
+                other = f2(&mut u.t,b"(# & #U)",other,mask);
+            }
+        }
+        let symbol = infix(&mut u,op);
+        if symbol == 0 || (a.kind == INVARIANT && kind == INVARIANT) { return None; }
+        let step = (plan.steps.len()/STEP_SIZE) as u64;
+        push(&mut plan.steps,if op == BINOP_SHR && cg_types::signed(ty) { 0 } else { symbol });
+        push(&mut plan.steps,a.kind);
+        push(&mut plan.steps,a.value);
+        push(&mut plan.steps,kind);
+        push(&mut plan.steps,other);
+        push(&mut terms,dst);
+        push(&mut terms,STEP);
+        push(&mut terms,step);
+        push(&mut terms,0);
+    }
+    if !cg_core::is_copy(&p,output) || plan.steps.len() == 0 { return None; }
+    let last = (plan.steps.len()/STEP_SIZE-1) as u64;
+    let mut ends = false;
+    let mut i = 0usize;
+    while i < terms.len() {
+        if terms[i] == payload(&p,output) { terms[i+3] = 1; ends = terms[i+1] == STEP && terms[i+2] == last; }
+        if terms[i+3] == 0 { return None; }
+        i += 4;
+    }
+    if !ends { return None; }
+    plan.action = MAP;
+    Some(())
+}
+
+// ---- Loops -----------------------------------------------------------------
+
+// Fill `plan` for the loop statement s. None leaves the loop scalar.
+fn build(p: &Image, u: &mut Unit, s: u64, plan: &mut Plan) -> Option<()> uses alloc {
+    let f = u.cur.f;
+    let head = cg_core::head(&p,s);
+    let body = cg_core::loop_body(&p,s);
+    if len(&p,head) == 0 || len(&p,head) > 2 { return None; }
+    let test = item(&p,head,len(&p,head)-1);
+    let up = cg_core::is_binary(&p,test,BINOP_LT);
+    if (!up && !cg_core::is_binary(&p,test,BINOP_GT)) || !cg_core::is_copy(&p,cg_core::lhs(&p,test))
+        || !cg_core::copies(&p,cg_core::cond(&p,s),cg_core::dst(&p,test)) { return None; }
+    let index = payload(&p,cg_core::lhs(&p,test));
+    let ty = cg_core::local_type(&p,f,index);
+    if tag(&p,ty) != TY_INT || payload(&p,ty) != INTTY_USIZE || cg_core::is_param(&p,f,index) { return None; }
+    // Only owned scalar scratch slots may disappear.
+    let mut defined: Vec<u64> = vec_new();
+    push(&mut defined,index);
+    for part in 0usize..2 {
+        let list = if part == 0 { head } else { body };
+        for i in 0usize..len(&p,list) {
+            let r = item(&p,list,i);
+            let k = cg_core::kind(&p,r);
+            if k != STMTKIND_LET && k != STMTKIND_BOUNDSCHECK { continue; }
+            let id = if k == STMTKIND_LET { cg_core::dst(&p,r) } else { get(&p,cg_core::part(&p,r),STMTBOUNDSCHECK_DST) };
+            let kind = tag(&p,cg_core::local_type(&p,f,id));
+            if cg_core::is_mutable(&p,f,id) || (kind != TY_INT && kind != TY_BOOL) || cg_core::is_param(&p,f,id) || has(&defined,id) { return None; }
+            push(&mut defined,id);
+        }
+    }
+    let end = cg_core::rhs(&p,test);
+    if len(&p,head) == 1 { plan.limit = scalar(&p,&mut u,&defined,end,INTTY_USIZE); }
+    else {
+        let size = item(&p,head,0);
+        if !cg_core::is_let(&p,size,RVALUE_LEN) || !cg_core::copies(&p,end,cg_core::dst(&p,size)) { return None; }
+        let c = container(&p,&mut u,cg_core::rv(&p,size));
+        plan.limit = c.size;
+    }
+    if plan.limit == 0 { return None; }
+    let mut from = 0usize;
+    let mut to = len(&p,body);
+    if up {
+        let stop = cg_range::before_step(&p,body,0,to,index,0,BINOP_ADD);
+        if stop == 0 { return None; }
+        to = stop-1;
+    } else {
+        from = cg_range::decrement_size(&p,body,index);
+        if from == 0 { return None; }
+    }
+    if from >= to || cg_core::kind(&p,item(&p,body,to-1)) != STMTKIND_ASSIGN { return None; }
+    let r = cg_core::part(&p,item(&p,body,to-1));
+    // The check of the destination can come before the expression or after
+    // bindings of its parts.
+    let mut checked: Vec<u64> = vec_new();
+    let mut ops: Vec<u64> = vec_new();
+    let mut i = from;
+    while i < to-1 {
+        let next = stream(&p,&mut u,&defined,body,i,to-1,index,&mut checked);
+        if next != 0 { i = next; continue; }
+        let o = item(&p,body,i);
+        if cg_core::is_let(&p,o,RVALUE_LOAD) {
+            let at = find_stream(&p,&checked,cg_core::rv(&p,o));
+            if at == 0 { return None; }
+            copy_stream(&checked,at-1,&mut plan.sources);
+        } else {
+            let complement = cg_core::is_let(&p,o,RVALUE_UNARY) && get(&p,cg_core::rv(&p,o),RVUNARY_OP) == UNOP_BITNOT;
+            if plan.sources.len() == 0 || (!complement && !cg_core::is_let(&p,o,RVALUE_BINARY)) { return None; }
+        }
+        push(&mut ops,o);
+        i += 1;
+    }
+    let at = find_stream(&p,&checked,get(&p,r,STMTASSIGN_PLACE));
+    if at == 0 { return None; }
+    copy_stream(&checked,at-1,&mut plan.dest);
+    let cursor = named(&mut u.t,b"v",index);
+    let low = if up { cursor } else { plan.limit };
+    let high = if up { plan.limit } else { cursor };
+    plan.guard = f2(&mut u.t,b"# < #",low,high);
+    // Guard a check even when the body drops its value. Its fault comes
+    // after the stores of the iterations before it.
+    let mut k = 0usize;
+    while k < checked.len() {
+        let size = checked[k+LENGTH];
+        let offset = checked[k+OFFSET];
+        if offset != 0 {
+            let bound = f5(&mut u.t,b"# <= # && # <= # - #",offset,size,high,size,offset);
+            plan.guard = f2(&mut u.t,b"# && #",plan.guard,bound);
+        } else if !cg_text::same(&u.t,high,size) { plan.guard = f3(&mut u.t,b"# && # <= #",plan.guard,high,size); }
+        k += STREAM;
+    }
+    let element = plan.dest[ELEMENT];
+    k = 0;
+    while k < plan.sources.len() { if plan.sources[k+ELEMENT] != element { return None; } k += STREAM; }
+    let value = get(&p,r,STMTASSIGN_SRC);
+    if plan.sources.len() == 0 {
+        let v = scalar(&p,&mut u,&defined,value,element);
+        if v == 0 { return None; }
+        push(&mut plan.args,v);
+        plan.action = FILL;
+    } else { map(&p,&mut u,&mut plan,&defined,&ops,value,element)?; }
+    if !up && plan.action == COPY { plan.action = BACK_COPY; }
+    plan.index = index;
+    plan.descending = !up;
+    plan.ok = true;
+    Some(())
+}
+
+pub fn analyze(p: &Image, u: &mut Unit, s: u64) -> Plan uses alloc {
+    let mut plan = no_plan();
+    match build(&p,&mut u,s,&mut plan) { Some(_) => {}, None => { plan.ok = false; }, }
+    plan
+}
+
+// ---- Kernels ---------------------------------------------------------------
+
+// 64-bit multiplication is fast and scalar on AArch64. A long dependency
+// path gains from independent chains, within a bound on the code size.
+fn interleaves(t: &Text, bits: u64, steps: &[u64]) -> bool uses alloc {
+    let count = steps.len()/STEP_SIZE;
+    if bits != 64 || count > 64 { return false; }
+    let mut depths: Vec<u64> = vec_new();
+    for n in 0usize..count {
+        let at = n*STEP_SIZE;
+        let a = if steps[at+1] == STEP { depths[steps[at+2] as usize] } else { 0 };
+        let b = if steps[at+3] == STEP { depths[steps[at+4] as usize] } else { 0 };
+        let mut depth = if a > b { a } else { b };
+        if steps[at] != 0 && cg_text::is(&t,steps[at],b"*") { depth += 1; }
+        if depth >= 4 { return true; }
+        push(&mut depths,depth);
+    }
+    false
+}
+
+// The elements for one worker, or 0. Copies, fills and light maps saturate
+// the memory pipeline of one core.
+fn grain(steps: &[u64]) -> u64 {
+    let count = (steps.len()/STEP_SIZE) as u64;
+    if count < 16 { return 0; }
+    let n = (131072+count-1)/count;
+    if n < 1024 { 1024 } else { n }
+}
+
+fn term_text(t: &mut Text, kind: u64, value: u64, lane: u64) -> u64 uses alloc {
+    if kind == INVARIANT { return value; }
+    let n = num(&mut t,value);
+    let k = num(&mut t,lane);
+    if kind == INPUT { return f2(&mut t,b"x#_#",n,k); }
+    f2(&mut t,b"t#_#",n,k)
+}
+
+// Every input is disjoint or in place. The whole group is read before its
+// first store, and each step runs across the group.
+fn lanes(t: &mut Text, bits: u64, inputs: u64, steps: &[u64], width: u64, out: &mut Vec<u8>) uses alloc {
+    let w = num(&mut t,bits);
+    for n in 0u64..inputs {
+        for lane in 0u64..width {
+            let a = num(&mut t,n);
+            let b = num(&mut t,lane);
+            let s = f4(&mut t,b"        uint64_t x#_# = src#[i + #];\n",a,b,a,b);
+            cg_text::puts(&mut out,&t,s);
+        }
+    }
+    let count = steps.len()/STEP_SIZE;
+    for n in 0usize..count {
+        let at = n*STEP_SIZE;
+        for lane in 0u64..width {
+            let a = term_text(&mut t,steps[at+1],steps[at+2],lane);
+            let b = term_text(&mut t,steps[at+3],steps[at+4],lane);
+            let value = if steps[at] == 0 { f3(&mut t,b"mk_i_shr(#, #, #, 1)",a,b,w) } else { f3(&mut t,b"# # #",a,steps[at],b) };
+            let i = num(&mut t,n as u64);
+            let k = num(&mut t,lane);
+            let s = f4(&mut t,b"        uint64_t t#_# = (uint#_t)(#);\n",i,k,w,value);
+            cg_text::puts(&mut out,&t,s);
+        }
+    }
+    let last = num(&mut t,(count-1) as u64);
+    for lane in 0u64..width {
+        let k = num(&mut t,lane);
+        let s = f4(&mut t,b"        dst[i + #] = (uint#_t)t#_#;\n",k,w,last,k);
+        cg_text::puts(&mut out,&t,s);
+    }
+}
+
+fn add(out: &mut Vec<u8>, t: &Text, s: u64) uses alloc { cg_text::puts(&mut out,&t,s); }
+
+fn kernel(t: &mut Text, name: u64, bits: u64, inputs: u64, action: u64, steps: &[u64], captures: u64, out: &mut Vec<u8>) uses alloc {
+    let w = num(&mut t,bits);
+    let ty = f1(&mut t,b"uint#_t",w);
+    let input = if inputs > 1 { f1(&mut t,b"const # *const *",ty) } else { f1(&mut t,b"const # *",ty) };
+    let head = f1(&mut t,b"static void #_chunk(void *out, const void *in, size_t first, size_t count, const uint64_t *args) {\n",name);
+    add(&mut out,&t,head);
+    if action == COPY || action == BACK_COPY {
+        let s = f3(&mut t,b"    (void)args; __builtin_memcpy((# *)out + first, (const # *)in + first, count * sizeof(#));\n",ty,ty,ty);
+        add(&mut out,&t,s);
+    } else if action == FILL && bits == 8 {
+        cg_text::put(&mut out,b"    (void)in; __builtin_memset((uint8_t *)out + first, (uint8_t)args[0], count);\n");
+    } else if action == FILL {
+        let s = f4(&mut t,b"    (void)in; # *dst = (# *)out + first; # value = (#)args[0];\n",ty,ty,ty,ty);
+        add(&mut out,&t,s);
+        // A word of equal bytes is the same in either byte order. A small
+        // fill stays in the typed loop.
+        let test = f1(&mut t,b"    if (count >= 512 / sizeof(*dst) && value == (UINT#_MAX / UINT8_MAX) * (uint8_t)value) {\n",w);
+        add(&mut out,&t,test);
+        cg_text::put(&mut out,b"        __builtin_memset(dst, (uint8_t)value, count * sizeof(*dst));\n        return;\n    }\n");
+        cg_text::put(&mut out,b"    for (size_t i = 0; i < count; i++) dst[i] = value;\n");
+    } else {
+        let dst = f2(&mut t,b"    # *dst = (# *)out + first;\n",ty,ty);
+        add(&mut out,&t,dst);
+        for n in 0u64..inputs {
+            let k = num(&mut t,n);
+            let from = if inputs == 1 { f1(&mut t,b"(#)in",input) } else { f2(&mut t,b"((#)in)[#]",input,k) };
+            let s = f3(&mut t,b"    const # *src# = # + first;\n",ty,k,from);
+            add(&mut out,&t,s);
+        }
+        cg_text::put(&mut out,b"    (void)args;\n");
+        for n in 0u64..captures {
+            let k = num(&mut t,n);
+            let s = f2(&mut t,b"    const uint64_t a# = args[#];\n",k,k);
+            add(&mut out,&t,s);
+        }
+        cg_text::put(&mut out,b"    size_t i = 0;\n");
+        let grouped = interleaves(&t,bits,&steps);
+        if grouped {
+            cg_text::put(&mut out,b"    if (mk_interleave64) for (; count - i >= 8; i += 8) {\n");
+            lanes(&mut t,bits,inputs,&steps,8,&mut out);
+            cg_text::put(&mut out,b"    }\n");
+        }
+        cg_text::put(&mut out,b"    for (; i < count; ++i) {\n");
+        lanes(&mut t,bits,inputs,&steps,1,&mut out);
+        cg_text::put(&mut out,b"    }\n");
+    }
+    let entry = f3(&mut t,b"}\nstatic inline int #(# *out, #in, size_t count, const uint64_t *args) {\n",name,ty,input);
+    add(&mut out,&t,entry);
+    let limit = f1(&mut t,b"    if (count > SIZE_MAX / sizeof(#)) return 0;\n",ty);
+    add(&mut out,&t,limit);
+    if action != FILL {
+        // Equal pointers are an independent map in place. A displaced
+        // overlap can carry a value from one iteration to another.
+        cg_text::put(&mut out,b"    uintptr_t d = (uintptr_t)out;\n");
+        if action != MAP {
+            cg_text::put(&mut out,b"    uintptr_t s = (uintptr_t)in;\n    if (d == s) return 1;\n");
+            let near = f1(&mut t,b"    if ((d > s ? d - s : s - d) < count * sizeof(#)) {\n",ty);
+            add(&mut out,&t,near);
+            if action == COPY { cg_text::put(&mut out,b"        if (d > s) return 0;\n"); }
+            else { cg_text::put(&mut out,b"        if (d < s) return 0;\n"); }
+            let move_bytes = f1(&mut t,b"        __builtin_memmove(out, in, count * sizeof(#));\n        return 1;\n    }\n",ty);
+            add(&mut out,&t,move_bytes);
+        } else {
+            for n in 0u64..inputs {
+                let k = num(&mut t,n);
+                let from = if inputs == 1 { lit(&mut t,b"in") } else { f1(&mut t,b"in[#]",k) };
+                let s = f2(&mut t,b"    uintptr_t s# = (uintptr_t)#;\n",k,from);
+                add(&mut out,&t,s);
+                let test = f5(&mut t,b"    if (d != s# && (d > s# ? d - s# : s# - d) < count * sizeof(#)) return 0;\n",k,k,k,k,ty);
+                add(&mut out,&t,test);
+            }
+        }
+    }
+    let share = if action == MAP { grain(&steps) } else { 0 };
+    if share != 0 {
+        let n = num(&mut t,share);
+        let s = f2(&mut t,b"    mk_parallel_apply(out, in, count, #, args, #_chunk);\n",n,name);
+        add(&mut out,&t,s);
+    } else {
+        let s = f1(&mut t,b"    #_chunk(out, in, 0, count, args);\n",name);
+        add(&mut out,&t,s);
+    }
+    cg_text::put(&mut out,b"    return 1;\n}\n");
+}
+
+fn kernel_text(t: &mut Text, name: u64, bits: u64, plan: &Plan) -> u64 uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let inputs = (plan.sources.len()/STREAM) as u64;
+    kernel(&mut t,name,bits,inputs,plan.action,&plan.steps,plan.args.len() as u64,&mut out);
+    lit(&mut t,&out)
+}
+
+// The name of the kernel for a plan. Kernels are equal when their text is,
+// apart from the name, and are numbered in the order of first use.
+fn register(u: &mut Unit, plan: &Plan) -> u64 uses alloc {
+    let bits = cg_types::bits(plan.dest[ELEMENT]);
+    let blank = lit(&mut u.t,b"@");
+    let key = kernel_text(&mut u.t,blank,bits,&plan);
+    let mut at = 0usize;
+    while at < u.kernels.len() {
+        if cg_text::same(&u.t,u.kernels[at],key) { return u.kernels[at+1]; }
+        at += 3;
+    }
+    let w = num(&mut u.t,bits);
+    let k = num(&mut u.t,(at/3) as u64);
+    let name = if plan.action == COPY { f1(&mut u.t,b"mk_bulk_copy#",w) }
+        else { if plan.action == BACK_COPY { f1(&mut u.t,b"mk_bulk_backcopy#",w) }
+        else { if plan.action == FILL { f1(&mut u.t,b"mk_bulk_fill#",w) } else { f2(&mut u.t,b"mk_bulk_map#_#",w,k) } } };
+    let body = kernel_text(&mut u.t,name,bits,&plan);
+    push(&mut u.kernels,key);
+    push(&mut u.kernels,name);
+    push(&mut u.kernels,body);
+    if plan.action == MAP {
+        if interleaves(&u.t,bits,&plan.steps) { u.kernel_groups = true; }
+        if grain(&plan.steps) != 0 { u.kernel_workers = true; }
+        let mut i = 0usize;
+        while i < plan.steps.len() { if plan.steps[i] == 0 { u.kernel_shifts = true; } i += STEP_SIZE; }
+    }
+    name
+}
+
+// The statement that runs the bulk version and moves the cursor.
+pub fn bulk(u: &mut Unit, plan: &Plan) -> u64 uses alloc {
+    let cursor = named(&mut u.t,b"v",plan.index);
+    let low = if plan.descending { plan.limit } else { cursor };
+    let high = if plan.descending { cursor } else { plan.limit };
+    let mut source = lit(&mut u.t,b"NULL");
+    if plan.sources.len() == STREAM { source = pointer(&mut u,&plan.sources,0,low); }
+    else if plan.sources.len() != 0 {
+        // The compound literal lives until the workers have joined.
+        let mut list = 0u64;
+        let mut i = 0usize;
+        while i < plan.sources.len() {
+            let one = pointer(&mut u,&plan.sources,i,low);
+            list = if list == 0 { one } else { f2(&mut u.t,b"#, #",list,one) };
+            i += STREAM;
+        }
+        let w = num(&mut u.t,cg_types::bits(plan.dest[ELEMENT]));
+        source = f2(&mut u.t,b"(const uint#_t *[]){#}",w,list);
+    }
+    let name = register(&mut u,&plan);
+    let mut captures = 0u64;
+    for i in 0usize..plan.args.len() { captures = if captures == 0 { plan.args[i] } else { f2(&mut u.t,b"#, #",captures,plan.args[i]) }; }
+    captures = if captures == 0 { lit(&mut u.t,b"NULL") } else { f1(&mut u.t,b"(const uint64_t[]){#}",captures) };
+    let to = pointer(&mut u,&plan.dest,0,low);
+    let call = f6(&mut u.t,b"#(#, #, # - #, #)",name,to,source,high,low,captures);
+    f4(&mut u.t,b"if (# && #) # = #;",plan.guard,call,cursor,plan.limit)
+}
+
+// The kernels of the unit, after the target text that the build recipe
+// expects first.
+pub fn prelude(u: &Unit, out: &mut Vec<u8>) uses alloc {
+    if u.kernel_groups { cg_files::add(&mut out,b"interleave_target"); }
+    if u.kernel_workers { cg_files::add(&mut out,b"parallel.c"); }
+    if u.kernel_shifts { cg_text::put(&mut out,b"static inline uint64_t mk_i_shr(uint64_t, uint64_t, unsigned, int);\n"); }
+    let mut at = 0usize;
+    while at < u.kernels.len() { cg_text::puts(&mut out,&u.t,u.kernels[at+2]); at += 3; }
+}

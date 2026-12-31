@@ -15,10 +15,11 @@ use number::number_type;
 pub const OPEN: usize = 13;
 
 pub struct Scope {
-    // Six words for each visible name: its offset, its local, whether the
-    // declaration has a type, the offset of the enclosing brace, the number
-    // of declarations without a type that its own type rests on, and
-    // whether its value has been moved away.
+    // Seven words for each visible name: its offset, its local, whether the
+    // declaration has a type or is that of a range, the offset of the
+    // enclosing brace, the number of declarations without a type that its
+    // own type rests on, whether its value has been moved away, and whether
+    // it already had been when the innermost loop began.
     pub names: Vec<u64>,
     pub visible: usize,
     // The offset of every token, in order, and the number of the token that
@@ -55,6 +56,8 @@ pub struct Scope {
     // names outside the innermost one.
     pub loops: usize,
     pub outside: usize,
+    // The local that counts for the innermost loop, or NONE.
+    pub counter: usize,
     pub at: usize,
     pub why: usize,
 }
@@ -65,7 +68,7 @@ pub fn open_scope(s: &[u8]) -> Scope uses alloc {
         known: vec_new(), effects: vec_new(), owner: 0, name: 0, home: 0,
         block: NONE, place: 0,
         value: NONE, literal: NONE, loose: 0, path: NONE, part: 0, answered: false,
-        loops: 0, outside: 0, at: NONE, why: 0,
+        loops: 0, outside: 0, counter: NONE, at: NONE, why: 0,
     };
     let mut p: usize = skip(&s, 0);
     while p < s.len()
@@ -183,7 +186,7 @@ pub fn literal_type(s: &[u8], p: usize) -> usize {
     return 0;
 }
 
-const NAME: usize = 6;
+const NAME: usize = 7;
 
 pub fn visible(b: &Scope) -> usize { b.visible }
 pub fn name_token(b: &Scope, i: usize) -> usize { b.names[i * NAME] as usize }
@@ -191,6 +194,30 @@ pub fn name_local(b: &Scope, i: usize) -> usize { b.names[i * NAME + 1] as usize
 pub fn name_typed(b: &Scope, i: usize) -> bool { b.names[i * NAME + 2] == 1 }
 pub fn name_brace(b: &Scope, i: usize) -> usize { b.names[i * NAME + 3] as usize }
 pub fn name_depth(b: &Scope, i: usize) -> usize { b.names[i * NAME + 4] as usize }
+
+// Whether l is the local of a range, which the source cannot change.
+pub fn counts(b: &Scope, l: usize) -> bool {
+    let mut i = visible(&b);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if name_local(&b, i) == l { return b.names[i * NAME + 2] == 2; }
+    }
+    return false;
+}
+
+// Mark the name entered last as that of a range.
+pub fn set_counts(b: &mut Scope) {
+    let row = (b.visible - 1) * NAME + 2;
+    b.names[row] = 2;
+}
+
+pub fn name_held(b: &Scope, i: usize) -> bool { b.names[i * NAME + 6] == 1 }
+pub fn set_held(b: &mut Scope, i: usize, held: bool) {
+    let row = i * NAME + 6;
+    b.names[row] = if held { 1 } else { 0 };
+}
 
 pub fn name_gone(b: &Scope, i: usize) -> bool { b.names[i * NAME + 5] == 1 }
 pub fn set_gone(b: &mut Scope, i: usize, gone: bool) {
@@ -206,6 +233,7 @@ pub fn enter_name(b: &mut Scope, token: usize, local: usize, typed: bool, brace:
     core::put(&mut b.names, row + 3, brace);
     core::put(&mut b.names, row + 4, depth);
     core::put(&mut b.names, row + 5, 0);
+    core::put(&mut b.names, row + 6, 0);
     b.visible += 1;
 }
 

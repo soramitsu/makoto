@@ -9,6 +9,8 @@ use std::json_value::array_offsets;
 use std::json_value::unsigned;
 use std::json_value::string;
 use std::json_value::boolean;
+use std::byte_writer::Writer;
+use std::byte_writer::number;
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::finish;
@@ -21,23 +23,90 @@ fn reject(reason: &[u8]) uses io {
 // The lifted effect and its decoded target both come from Capstone.
 // Direct jumps may reach a nonadjacent block. A call to PC+4 still
 // writes LR, and even a not-taken conditional must have its exact target.
-fn edge(offset: usize, mnemonic: &[u8], target: Option<u64>) -> bool {
-    let next = if offset == 0x45b98 { 0x4457cu64 }
-        else if offset == 0x4458c { 0x45fd0u64 }
-        else if offset == 0x45ff4 { 0x4602cu64 }
-        else if offset == 0x46028 { 0x46070u64 }
-        else if offset == 0x46078 { 0x4607cu64 }
-        else if offset == 0x460a0 { 0x40ddcu64 }
-        else if offset == 0x40df8 { 0x408a8u64 }
-        else if offset == 0x408b0 { 0x408b4u64 }
-        else if offset == 0x408cc { 0x408fcu64 }
-        else if offset == 0x408f4 { 0x21494u64 }
-        else { return true; };
-    if next > 0x460a4 || target != Some(0x100000000+next) { return false; }
-    if offset == 0x45ff4 { return equal(&mnemonic,b"cbnz"); }
-    if offset == 0x408cc { return equal(&mnemonic,b"tbnz"); }
-    if offset == 0x4458c || offset == 0x46028 { return equal(&mnemonic,b"b"); }
-    equal(&mnemonic,b"bl")
+fn target(offset: usize) -> u64
+    ensures result <= 0x460a4
+{
+    if offset == 0x45b98 { 0x4457cu64 }
+    else if offset == 0x4458c { 0x45fd0u64 }
+    else if offset == 0x45ff4 { 0x4602cu64 }
+    else if offset == 0x46028 { 0x46070u64 }
+    else if offset == 0x46078 { 0x4607cu64 }
+    else if offset == 0x460a0 { 0x40ddcu64 }
+    else if offset == 0x40df8 { 0x408a8u64 }
+    else if offset == 0x408b0 { 0x408b4u64 }
+    else if offset == 0x408cc { 0x408fcu64 }
+    else if offset == 0x408f4 { 0x21494u64 }
+    else { 0u64 }
+}
+
+fn branch(offset: usize) -> Option<Vec<u8>> uses alloc {
+    if offset == 0x45ff4 { return copy(b"cbnz"); }
+    if offset == 0x408cc { return copy(b"tbnz"); }
+    if offset == 0x4458c || offset == 0x46028 { return copy(b"b"); }
+    copy(b"bl")
+}
+
+fn edge(offset: usize, mnemonic: &[u8], observed: Option<u64>) -> bool uses alloc {
+    let next = target(offset);
+    if next == 0 {
+        return !std::byte_fields::contains_word(b"bl b cbnz tbnz",&mnemonic);
+    }
+    if observed != Some(0x100000000+next) { return false; }
+    match branch(offset) {
+        Some(name) => equal(&mnemonic,&name),
+        None => false,
+    }
+}
+
+fn depth(offset: usize, previous: u64) -> u64 {
+    if offset == 0x45b78 { 32u64 }
+    else if offset == 0x45fd0 { 176u64 }
+    else if offset == 0x4607c { 240u64 }
+    else if offset == 0x40ddc { 288u64 }
+    else if offset == 0x408a8 { 304u64 }
+    else if offset == 0x408b4 { 368u64 }
+    else if offset == 0x21494 { 608u64 }
+    else { previous }
+}
+
+pub fn steps(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{\"steps\":[");
+    let mut sp = 0u64;
+    for i in 0usize..91usize {
+        let offset = pc(i)?;
+        let after = if i == 90 { 0x214c8usize } else { pc(i+1)? };
+        sp = depth(offset,sp);
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,offset as u64);
+        put(&mut out,b",");
+        number(&mut out,after as u64);
+        put(&mut out,b",-");
+        number(&mut out,sp);
+        let dest = target(offset);
+        if dest != 0 {
+            let name = branch(offset)?;
+            put(&mut out,b",\"");
+            put(&mut out,&name);
+            put(&mut out,b"\",");
+            number(&mut out,dest);
+        }
+        put(&mut out,b"]");
+    }
+    // Operand tags have the same meaning as in transfers::plan. The
+    // independent state machine supplies the untouched saved registers.
+    put(&mut out,b"],\"entry\":{\"sp\":[1,0],\"x0\":[1,96],\"x1\":[1,112],\"x30\":[2,13540]},");
+    put(&mut out,b"\"handoff\":{\"sp\":[1,-608],\"x0\":[1,-368],\"x1\":[2,382320],");
+    put(&mut out,b"\"x2\":[2,377384],\"x3\":[0,1],\"x4\":[0,0],\"x6\":[2,377384],");
+    put(&mut out,b"\"x8\":[1,-216],\"x9\":[2,396496],\"x10\":[0,1],");
+    put(&mut out,b"\"x29\":[1,-384],\"x30\":[2,264440]},\"transfers\":");
+    let ops = transfers::plan(4096)?;
+    put(&mut out,&ops);
+    put(&mut out,b"}");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 || bytes.len() > limit { return None; }
+    Some(bytes)
 }
 
 pub fn bind(image: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
@@ -78,7 +147,8 @@ pub fn bind(image: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
     }
     let words = finish(body)?;
     let hash = hex(&words);
-    if !equal(&hash,b"7aa5f546de07ca4d8a2a86604b6aa3ff5cf4105959d5f448038960408d10ba92") {
+    let expected = identity()?;
+    if !equal(&hash,&expected) {
         reject(b"handler digest"); return None;
     }
     if boundary != Some(0x214c8) || image.len() < 0x214cc || load32(&image,0x214c8) != 0xf82a0129 {
@@ -86,4 +156,68 @@ pub fn bind(image: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
     }
     if image.len() < 0x460a4 || hash.len() != 64 { return None; }
     copy(&hash)
+}
+
+// A caller that checks an archived report uses the same expected
+// inventory as the live observer. The word digest also gates bind().
+fn identity() -> Option<Vec<u8>> uses alloc {
+    copy(b"7aa5f546de07ca4d8a2a86604b6aa3ff5cf4105959d5f448038960408d10ba92")
+}
+
+fn fields(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"{\"words\":91,\"blocks\":7,\"calls\":6,\"branches\":2,\"conditional\":2,");
+    put(&mut out,b"\"loads\":8,\"stores\":53,\"stack_bytes\":608,\"initialized_bytes\":418,");
+    put(&mut out,b"\"sha256\":\"");
+    let hash = identity()?;
+    put(&mut out,&hash);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+pub fn inventory(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    fields(&mut out)?;
+    put(&mut out,b"}");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 || bytes.len() > limit { return None; }
+    Some(bytes)
+}
+
+fn faults(out: &mut Writer, doc: &[u8], at: usize, extra: bool) -> Option<()> uses alloc,io {
+    let expected = controls::cases(false,extra)?;
+    if !std::json::is_value(&doc,at,&expected) {
+        reject(b"unexpected handler rejection");
+        return None;
+    }
+    let entries = array_offsets(&doc,at)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&doc,entries[i])?;
+        put(&mut out,b":true");
+    }
+    Some(())
+}
+
+pub fn report(image: &[u8], observations: &[u8], results: &[u8]) -> Option<Vec<u8>> {
+    let digest = bind(&image,&observations)?;
+    if digest.len() != 64 || image.len() < 0x460a4 { return None; }
+    let d = compact(&results)?;
+    let parts = array_offsets(&d,0)?;
+    if parts.len() == 0 || parts.len() > 3 { return None; }
+    // Loads, stores, maximum frame depth, live initialized byte count.
+    if !std::json::is_value(&d,parts[0],b"[8,53,608,418]") {
+        reject(b"handler inventory");
+        return None;
+    }
+    let mut out = writer();
+    fields(&mut out)?;
+    put(&mut out,b",\"rejected\":{");
+    if parts.len() >= 2 { faults(&mut out,&d,parts[1],false)?; }
+    if parts.len() == 3 {
+        put(&mut out,b"},\"stack_controls\":{");
+        faults(&mut out,&d,parts[2],true)?;
+    }
+    put(&mut out,b"}}");
+    finish(out)
 }

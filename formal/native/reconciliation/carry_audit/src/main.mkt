@@ -1,0 +1,161 @@
+// AddWithCarry source assembly. The standalone dependencies and the
+// trajectory closure both enter the same kernel replay and axiom checks.
+mod summary;
+
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_edit::disjoint_union;
+use std::json_value::member_offsets;
+use std::json_members::select_fields;
+use std::json_order::sorted_ascii;
+use std::lean_sources::selected;
+
+fn canonical(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = sorted_ascii(&raw)?;
+    concat(&data,b"\n")
+}
+
+// Authenticate both inputs independently. Only text and the existing
+// dependency traversal may contribute to a replay with caller sites.
+fn bundle(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let source = match std::file_snapshot::read_verified(&file,201326592,
+        b"53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b") {
+        Some(bytes) => bytes,
+        None => { eprint_bytes(b"unrecognized trajectory sources\n"); return None; },
+    };
+    let files = handlers(&root)?;
+    disjoint_union(&source,&files)
+}
+
+fn handlers(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let names = b"[\"SailAddition\",\"SailAddSites\",\"SailMemoryRead\",\"SailMemorySites\",\"SailMemory\",\"SailMemoryAccess\",\"SailScalar\",\"SailScalarSites\",\"SailVectorLane\",\"SailVector\",\"SailVectorSites\",\"SailDirect\"]";
+    let files = selected(&root,&names,1048576)?;
+    let data = canonical(&files)?;
+    let hash = std::sha256::hex(&data);
+    if !equal(&hash,b"3f4129273d6f5b931a43ed3116a10109eb9d770be325fc93d3abe749be0b2d62") {
+        eprint_bytes(b"changed handler sources\n");
+        return None;
+    }
+    Some(files)
+}
+
+fn closure(all: &[u8], reachable: &[u8], needed: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let files = std::json_text::compact(&all)?;
+    let imported = select_fields(&files,0,&reachable)?;
+    let n = member_offsets(&files,0)?;
+    let m = member_offsets(&imported,0)?;
+    if m.len() != n.len() {
+        eprint_bytes(b"unused proof source\n");
+        return None;
+    }
+    select_fields(&files,0,&needed)
+}
+
+fn modules(root: &[u8], dir: &[u8], sites: bool, controls: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let names = b"[\"CarryBody\",\"CarryBodyProof\",\"CarryBodySail\",\"CarryBodyCells\",\"CarryBodyC\",\"CarryBodyChecked\"]";
+    let mut fixed = selected(&root,&names,1048576)?;
+    if sites {
+        let other = selected(&root,b"[\"CarryBodySites\"]",1048576)?;
+        fixed = disjoint_union(&fixed,&other)?;
+    }
+    let mut extra = selected(&dir,b"[\"CarryBodyObserved\"]",1048576)?;
+    if controls {
+        let changes = selected(&dir,b"[\"CarryBodyControls\"]",33554432)?;
+        extra = disjoint_union(&extra,&changes)?;
+    }
+    disjoint_union(&fixed,&extra)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,io,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"version") {
+        let dir = path_argument(2)?;
+        return summary::version(&dir);
+    }
+    if equal(&mode,b"spec") {
+        let path = path_argument(2)?;
+        let data = match std::file_snapshot::read(&path,1048576) {
+            Ok(bytes) => bytes, Err(_) => { return None; },
+        };
+        return Some(data);
+    }
+    if equal(&mode,b"handlers") {
+        let root = path_argument(2)?;
+        return handlers(&root);
+    }
+    if equal(&mode,b"bundle") {
+        let root = path_argument(2)?;
+        let file = path_argument(3)?;
+        return bundle(&root,&file);
+    }
+    if equal(&mode,b"closure") {
+        let all = read_argument(2,268435456)?;
+        let reachable = read_argument(3,1048576)?;
+        let needed = read_argument(4,1048576)?;
+        return closure(&all,&reachable,&needed);
+    }
+    if equal(&mode,b"local") {
+        let root = path_argument(2)?;
+        let dir = path_argument(3)?;
+        let local = selected(&root,b"[\"RetailDecode\",\"SailControl\",\"SailAddition\",\"SailFields\"]",1048576)?;
+        let projected = selected(&dir,b"[\"SailBranchExcSys\"]",1048576)?;
+        return disjoint_union(&local,&projected);
+    }
+    if equal(&mode,b"modules") {
+        let root = path_argument(2)?;
+        let dir = path_argument(3)?;
+        let sites = flag(4)?;
+        let controls = flag(5)?;
+        return modules(&root,&dir,sites,controls);
+    }
+    if equal(&mode,b"join") {
+        let deps = read_argument(2,268435456)?;
+        let local = read_argument(3,33554432)?;
+        let files = disjoint_union(&deps,&local)?;
+        return canonical(&files);
+    }
+    if equal(&mode,b"count") {
+        let input = read_argument(2,268435456)?;
+        let doc = std::json_text::compact(&input)?;
+        let n = member_offsets(&doc,0)?;
+        return summary::decimal(n.len());
+    }
+    if equal(&mode,b"labels") {
+        let edits = read_argument(2,1048576)?;
+        return summary::labels(&edits);
+    }
+    if equal(&mode,b"reports") {
+        let dir = path_argument(2)?;
+        let sources = read_argument(3,268435456)?;
+        let completed = read_argument(4,1048576)?;
+        return std::lean_sources::reports(&dir,&sources,&completed,1048576);
+    }
+    if equal(&mode,b"axioms") {
+        let reports = read_argument(2,33554432)?;
+        let name = path_argument(3)?;
+        let edits = read_argument(4,1048576)?;
+        return summary::axioms(&reports,&name,&edits);
+    }
+    if equal(&mode,b"report") {
+        let dir = path_argument(2)?;
+        let controls = flag(3)?;
+        return summary::report(&dir,controls);
+    }
+    None
+}
+
+fn flag(i: usize) -> Option<bool> uses env,alloc {
+    let value = path_argument(i)?;
+    if equal(&value,b"yes") { return Some(true); }
+    if equal(&value,b"no") { return Some(false); }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid AddWithCarry audit input\n"); 1 },
+    }
+}

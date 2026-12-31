@@ -35,7 +35,8 @@ arm_check() {
   python3.12 -OBS "$d/integrated_$script.py" --packet "$packet" --arm "$arm" "$@"
 }
 arm_check build --gmp "$gmp" --build "$work/joint" --out "$work/build"
-arm_check policy --gmp "$gmp" --build "$work/selected" --out "$work/policy"
+python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+  --gmp "$gmp" --build "$work/selected" --out "$work/policy"
 python3.12 -OBS "$d/integrated_build.py" --trials --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --build "$work/joint" --effects "$effects" \
   --inner "$inner" --out "$work/trials"
@@ -47,7 +48,7 @@ python3.12 -OBS "$d/integrated_build.py" --policy-trials --packet "$packet" --ar
 [The joint build](integrated_build.py) checks the complete source inventory,
 all 15,387 indexed C definitions, the intervening bytes, the two changed
 functions and their callers. The runtime patch changes `lib/sail.c`. The
-[policy build](integrated_policy.py) adds a switch in just one generated
+[policy build](constraint_guards/README.md) adds a switch in just one generated
 function. The build receipts contain the three review patches. Apply
 `build/choices.patch` and `build/arith-shiftr.patch` first against
 `armv9.c` and `lib/sail.c`, then `policy/constraints.patch` for the
@@ -80,7 +81,7 @@ evidence and recipes and does not require executing stored programs.
   are checked. System and Hyp add 28 direct helper calls each. Only EL0
   supports AArch32 on this model, so the latter tests start inside
   `ALUExceptionReturn`.
-* The [constraint reader](integrated_constraints.py) resolves the two
+* The [constraint reader](constraint_guards/README.md) resolves the two
   enums, checks the switch, equality helper, fallbacks and every
   short-circuit test, including the operand and the source location of
   `sail_assert`. [Lean](IntegratedPolicy.lean) checks equivalence of
@@ -93,7 +94,7 @@ evidence and recipes and does not require executing stored programs.
   branches themselves return undefined results. The ALU restore branch
   denotes a request to start with `SPSR_read(32)`. Reading SPSR,
   completing a privileged return and exception entry remain separate.
-* The [FP decoder check](integrated_float.py) reads all 14 clause masks,
+* The [FP decoder check](conversion_decoder/README.md) reads all 14 clause masks,
   checks first-match routing with ten free register bits, compares the
   generated FPSIMD group and checks all 56 sites. A separate probe replaces
   only the execution body with an argument recorder. From
@@ -143,26 +144,30 @@ all nondeterministic behaviors.
 ```sh
 python3.12 -OBS "$d/effect_graph.py" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
-arm_check constraints --lean-bin "$leanbin" --out "$work/constraints"
+python3.12 -OBS "$d/integrated_build.py" --run-policy --packet "$packet" --arm "$arm" \
+  --constraints --lean-bin "$leanbin" --out "$work/constraints"
 python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"
-arm_check memory --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" \
+python3.12 -OBS "$d/integrated_proof.py" --run-memory --packet "$packet" --arm "$arm" \
+  --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" \
   --build "$work/joint" --policy-build "$work/selected" --out "$work/memory"
-arm_check float --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" --out "$work/float"
+python3.12 -OBS "$d/integrated_float_trials.py" --run-decoder --packet "$packet" --arm "$arm" \
+  --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" --out "$work/float"
 arm_check float_trials --lean-bin "$leanbin" --gmp "$gmp" --build "$work/joint" \
   --policy-build "$work/selected" --out "$work/float-trials"
 ```
 
 ## Uninterrupted retail execution
 
-Use Kamotsu built from this checkout. The [Makoto checker](retail_views/README.md)
+Use jq and Kamotsu built from this checkout. The [Makoto checker](retail_views/README.md)
 rebuilds the two manifests and reports, checks the stream inventory and
 hashes, and verifies the counters from the independent runner. Run its
 portable fixture with `sh "$d/retail_views/test.sh"`.
 
 Use the earlier retail evidence tree at `$q/niuepay-machine` and set `py`
-to the interpreter with the retail dependencies. Each invocation checks
+to the interpreter with the retail dependencies. Only `--retail` calls
+the existing Unicorn and trace observer in [regenerated_run.py](regenerated_run.py). Each invocation checks
 the source ledger, boot image and prior run. The continuous recorder
 links the stated object with instrumented runtime callbacks. No reference
 instruction packets steer execution. After the child exits the replay
@@ -170,11 +175,11 @@ compares each packet, the 33 checkpoint responses, PC traces, memory
 events, branch samples, control bytes, initial register bank and result.
 
 ```sh
-"$py" -OB "$d/integrated_runner.py" --retail --evidence "$q" --build "$work/joint" \
+PYTHON="$py" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/joint" \
   --gmp "$gmp" --out "$work/retail"
-"$py" -OB "$d/integrated_runner.py" --retail --evidence "$q" --build "$work/selected" \
+PYTHON="$py" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/selected" \
   --policy --gmp "$gmp" --out "$work/policy-retail"
-python3.12 -OBS "$d/integrated_runner.py" --observations --packet "$packet" \
+sh "$d/integrated_runner.sh" --observations --packet "$packet" \
   --records "$work" --out "$work/observations"
 ```
 
@@ -187,7 +192,7 @@ earlier retail tree and Python environment. To check the archived
 observation manifests alone, run
 
 ```sh
-python3.12 -OBS "$d/integrated_runner.py" --observations --packet "$packet" \
+sh "$d/integrated_runner.sh" --observations --packet "$packet" \
   --archive "$archive/retail"
 ```
 
@@ -195,7 +200,7 @@ Add `--records "$records"` to compare both private recording directories.
 
 ## Independent instruction replay
 
-The [runner audit](integrated_runner.py) uses the checked boot request
+The [runner audit](integrated_runner.sh) uses the checked boot request
 and the two unpacked recordings. Set `records` to the directory containing
 `retail` and `policy-retail`. The executable is built from the five Lean
 sources in the restored tree. The command runs Lean and `leanchecker`
@@ -207,7 +212,7 @@ checkpoint without installing the recorded snapshot as its next state.
 
 ```sh
 records="$q/qualification-integrated-20261222-recordings"
-"$py" -OB "$d/integrated_runner.py" --packet "$packet" --records "$records" \
+sh "$d/integrated_runner.sh" --packet "$packet" --records "$records" \
   --request "$archive/runner/request" --lean-bin "$leanbin" --out "$work/runner"
 ```
 

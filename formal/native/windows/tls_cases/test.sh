@@ -136,9 +136,11 @@ for arch in aarch64 x86_64; do
     refuse report "$arch" lock "$@" bad
     tail -c 47615 traces >bad
     refuse report "$arch" lock "$@" bad
-    sed "s/$pin/sha256:$(digest extra)/" lock >second
+    second_pin=sha256:$(digest extra)
+    test "$second_pin" != "$pin"
+    sed "s/$pin/$second_pin/" lock >second
     "$bin" report "$arch" second "$@" traces >report.json
-    if cmp -s report reference; then exit 1; fi
+    sed "s/$pin/$second_pin/;s/$(digest lock)/$(digest second)/" reference | cmp - report.json
 done
 
 cp "$root/formal/lean/lean-toolchain" .

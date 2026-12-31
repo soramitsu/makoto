@@ -60,8 +60,7 @@ def run(pair, root, kernel, busybox):
             image = inputs["files"][case + "/measure"]
             require(p4_native.digest(work / "measure") == image and
                     p4_native.digest(work / "kernel") == KERNEL, "changed staged files")
-            with patch.object(linux, "INIT", init(case, image)):
-                linux.initramfs(work, busybox, ["measure"])
+            linux.initramfs(work, busybox, ["measure"], init(case, image))
 
         def boot(case):
             with (root / (case + ".log")).open("xb") as f:

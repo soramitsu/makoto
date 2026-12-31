@@ -1,0 +1,97 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::byte_writer::words64_le;
+use std::binary_frames::read;
+use std::little_endian::load64;
+
+// The first four groups share a selector sequence. The three later
+// pairs carry arithmetic and conversion requests on exact BF16 frames.
+fn ranges(out: &mut Writer, raw: &[u8], start: usize, ordinary: &[u8]) -> Option<()> uses alloc {
+    let mut pos = start;
+    put(&mut out,b",[");
+    for i in 0usize..10 {
+        let frame = read(&raw,pos,8)?;
+        let a = frame.start;
+        let b = frame.end;
+        let size = if i < 4 { 2317usize } else if i%2 == 0 { 21usize } else { 3usize };
+        if a > b || b > raw.len() || size > 2317 || b-a != 120+136*size { return None; }
+        if i < 4 {
+            if ordinary.len() != 16*2317 { return None; }
+            for j in 0usize..2317 {
+                if j >= 2317 || a > usize::MAX-315232 { return None; }
+                let at = a+120+136*j;
+                if load64(&raw,at) != load64(&ordinary,16*j) ||
+                   load64(&raw,at+8) != load64(&ordinary,16*j+8) { return None; }
+            }
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,a as u64);
+        put(&mut out,b","); number(&mut out,b as u64); put(&mut out,b"]");
+        pos = b;
+    }
+    if pos != raw.len() { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Keep the aliases in issue order. The trap generator consumes all
+// illegal encodings, then the first accepted selector of each tag.
+pub fn prepare(rows: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let frame = read(&raw,0,8)?;
+    if frame.start > frame.end || frame.end > raw.len() { return None; }
+    let doc = std::json_text::compact(&raw[frame.start..frame.end])?;
+    let choices = array_offsets(&doc,0)?;
+    let words = array_offsets(&rows,0)?;
+    if choices.len() != 3420 || words.len() != choices.len() { return None; }
+    let mut out = writer();
+    let mut illegal = writer();
+    let mut legal = writer();
+    let mut ordinary = writer();
+    let mut n = 0usize;
+    put(&mut out,b"["); put(&mut out,&doc); put(&mut out,b",[");
+    for i in 0usize..choices.len() {
+        if i >= choices.len() || i >= words.len() { return None; }
+        let row = choices[i];
+        if count(&doc,row)? != 4 { return None; }
+        let word = unsigned(&doc,item(&doc,row,0))?;
+        let tag = unsigned(&doc,item(&doc,row,1))?;
+        if word != unsigned(&rows,item(&rows,words[i],0))? ||
+           tag != unsigned(&rows,item(&rows,words[i],1))? || word > 0xffffffff || tag >= 2048 { return None; }
+        let pair = [word,tag];
+        if boolean(&doc,item(&doc,row,2))? {
+            if n >= 2341 { return None; }
+            if n > 0 { put(&mut out,b","); }
+            put(&mut out,b"["); number(&mut out,word);
+            put(&mut out,b","); number(&mut out,tag); put(&mut out,b"]");
+            words64_le(&mut legal,&pair);
+            if !std::json::is_value(&doc,item(&doc,row,3),b"\"bf16\"") {
+                words64_le(&mut ordinary,&pair);
+            }
+            n += 1;
+        } else {
+            words64_le(&mut illegal,&pair);
+        }
+    }
+    if n != 2341 { return None; }
+    put(&mut out,b"]");
+    let sequence = finish(ordinary)?;
+    ranges(&mut out,&raw,frame.end,&sequence)?;
+    put(&mut out,b"]\n");
+    let rejected = [1079u64];
+    words64_le(&mut out,&rejected);
+    let first = finish(illegal)?;
+    let second = finish(legal)?;
+    put(&mut out,&first);
+    put(&mut out,&second);
+    let result_bytes = finish(out)?;
+    if result_bytes.len() <= 54728 { return None; }
+    Some(result_bytes)
+}

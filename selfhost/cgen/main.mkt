@@ -4,10 +4,10 @@
 use std::file_args::path_argument;
 use std::bytes::equal;
 
-struct Options { release: bool, mode: u64, runtime: cg_program::Runtime }
+struct Options { release: bool, mode: u64 }
 
 fn options() -> Option<Options> uses env,alloc {
-    let mut o = Options { release: false, mode: 0, runtime: cg_program::Runtime { workers: 0, stack: 256, handles: 65536 } };
+    let mut o = Options { release: false, mode: 0 };
     let mut i = 2usize;
     let mut byte = [0u8;1];
     while i < 64 && os_arg(i,&mut byte) != -2 {
@@ -39,14 +39,18 @@ fn run() -> Option<u8> uses alloc,env,fs,io {
     let o = options()?;
     let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
     let s = image::schema()?;
-    let p = image::decode(&s,wire::named(&s,b"Program")?,&input)?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&input)?;
+    // The defaults of the manifest's [runtime] table.
+    let runtime = cg_program::Runtime { workers: 0, stack: 256, handles: 65536 };
+    let known = cg_known::recognize(&mut p,&s);
     let mut u = cg_unit::unit(&p,o.release,false);
-    match cg_program::emit(&p,&mut u,&o.runtime) {
-        Some(out) => { print_bytes(&out); return Some(0); },
-        None => {},
-    }
-    refuse(&p,&u);
-    Some(1)
+    u.known = known;
+    let mut out: Vec<u8> = vec_new();
+    let done = cg_program::translate(&p,&mut u,&runtime,&mut out);
+    if !done { refuse(&p,&u); return Some(1); }
+    print_bytes(&out);
+    Some(0)
 }
 
 fn main() -> u8 uses alloc,env,fs,io {

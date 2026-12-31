@@ -1,0 +1,231 @@
+; Successful cursor traces, without a judgement about the resulting
+; syntax, name resolution or allocation. The source reader supplies
+; each arm. A tag in the keyword arm ranges over the possible tags.
+; The application arm tries the head word starting at its first byte.
+; The named arm parses its body from the saved cursor regardless of
+; how many bytes were inspected to choose its next mode.
+(def BpBranch (-> ByteStream BiI BpSub BiI BiI BiI Prop)
+  (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI
+    (Pi p Prop (-> (BpAtom s z R m k j p) (BpKey s z R m k j p)
+      (BpApply s z R m k j p) (BpFinal s z R m k j p)
+      (BpMore s z R m k j p) (BpNamed s z R m k j p) p))))
+(def BpRules (-> ByteStream BiI BpRec Prop)
+  (fn s ByteStream z BiI R BpRec (Pi d BiI m BiI i BiI k BiI j BiI
+    (-> (BiLe d BpCap) (BlSkip s z i k) (BiLt k z)
+      (BpBranch s z (R (BiS d)) m k j) (R d m i j)))))
+(def BpCall (-> ByteStream BiI BpRec)
+  (fn s ByteStream z BiI d BiI m BiI i BiI j BiI
+    (Pi R BpRec (-> (BpRules s z R) (R d m i j)))))
+(def BpParse (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI (BpCall s z BiZ BiZ)))
+
+(def BpProgress (-> BiI BiI BiI Prop)
+  (fn z BiI i BiI j BiI (And (BiLt i j) (BiLe j z))))
+(def BpSafe (-> BiI BpSub Prop)
+  (fn z BiI R BpSub (Pi m BiI i BiI j BiI (-> (R m i j) (BpProgress z i j)))))
+(thm BpPrefix
+  (Pi z BiI i BiI k BiI j BiI
+    (-> (BiLe i k) (BpProgress z k j) (BpProgress z i j)))
+  (fn z BiI i BiI k BiI j BiI le (BiLe i k) good (BpProgress z k j)
+    (pair (BiLt i j) (BiLe j z)
+      (BiEarlier i k j le (left (BiLt k j) (BiLe j z) good))
+      (right (BiLt k j) (BiLe j z) good))))
+(thm BpWeaken
+  (Pi z BiI i BiI j BiI (-> (BpProgress z i j) (BiLe i j)))
+  (fn z BiI i BiI j BiI ok (BpProgress z i j)
+    (BlBefore i j (left (BiLt i j) (BiLe j z) ok))))
+(thm BpSkipLe
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BlSkip s z i j) (BiLe i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI skip (BlSkip s z i j)
+    (left (BiLe i j) (BiLe j z) (BlSkipBounds inj sep s z i j skip))))
+(thm BpRejectLe
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI t BiI j BiI
+    (-> (BlReject s z i t j) (BiLe i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI t BiI j BiI miss (BlReject s z i t j)
+    (BpSkipLe inj sep s z i j
+      (left (BlSkip s z i j) (BpMiss s z j t) miss))))
+(thm BpWord
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI a BiI j BiI
+    (-> (BlWord s z i a j) (BpProgress z i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI a BiI j BiI word (BlWord s z i a j)
+    (BlWordBounds inj sep s z i a j word (BpProgress z i j) (BpPrefix z i a j))))
+(thm BpHeadLe
+  (-> BiInj BiSep (Pi s ByteStream z BiI v BiI first BiI
+    (-> (BpHead s z v first) (BiLe v first))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI v BiI first BiI h (BpHead s z v first)
+    (h (BiLe v first)
+      (fn same (And (BiEq (s v) BlOpen) (BiEq v first))
+        (right (BiEq (s v) BlOpen) (BiEq v first) same (BiLe v) (BiSelf v)))
+      (fn look (Pi p Prop (-> (Pi end BiI (-> (BiNe (s v) BlOpen) (BlWord s z v first end) p)) p))
+        (look (BiLe v first)
+          (fn end BiI ne (BiNe (s v) BlOpen) word (BlWord s z v first end)
+            (left (BiLe v first) (BpProgress z first end)
+              (BlWordBounds inj sep s z v first end word))))))))
+; The peek may end well past the next input. Its scanned extent
+; remains in bounds. Both outcomes return the original saved cursor.
+(def BpPeekSafe (-> BiI BiI BiI Prop)
+  (fn m BiI saved BiI next BiI (Or (BiEq next BiZ) (BiEq next m))))
+(thm BpModes
+  (Pi s ByteStream z BiI m BiI saved BiI next BiI
+    (-> (BpNext s z m saved next) (BpPeekSafe m saved next)))
+  (fn s ByteStream z BiI m BiI saved BiI next BiI choice (BpNext s z m saved next)
+    (let A (BiEq next BiZ) (let B (BiEq next m) (let yes (inl A B) (let no (inr A B)
+      (choice (Or A B)
+        (fn last (And (Or (BiEq m BpLet) (BiEq (s saved) BlOpen)) A)
+          (yes (right (Or (BiEq m BpLet) (BiEq (s saved) BlOpen)) A last)))
+        (fn peek (Pi p Prop (-> (Pi a BiI b BiI k BiI
+            (-> (BiNe m BpLet) (BiNe (s saved) BlOpen) (BlWord s z saved a b) (BlSkip s z b k)
+              (Or (And (BpHit s z k BlClose) A) (And (BpMiss s z k BlClose) B)) p)) p))
+          (peek (Or A B)
+            (fn a BiI b BiI k BiI ne (BiNe m BpLet) atom (BiNe (s saved) BlOpen)
+                word (BlWord s z saved a b) skip (BlSkip s z b k)
+                last (Or (And (BpHit s z k BlClose) A) (And (BpMiss s z k BlClose) B))
+              (last (Or A B)
+                (fn h (And (BpHit s z k BlClose) A) (yes (right (BpHit s z k BlClose) A h)))
+                (fn h (And (BpMiss s z k BlClose) B) (no (right (BpMiss s z k BlClose) B h))))))))))))))
+(thm BpArgsBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BpSub i BiI j BiI
+    (-> (BpSafe z R) (BpArgs s z R i j) (BpProgress z i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BpSub i BiI j BiI
+      rec (BpSafe z R) loop (BpArgs s z R i j)
+    (loop (fn n BiI k BiI (BpProgress z k j))
+      (fn n BiI k BiI close (BlAccept s z k BlClose j) nonempty (BiNe n BiZ)
+        (BlAcceptBounds inj sep s z k BlClose j close))
+      (fn n BiI k BiI u BiI v BiI miss (BlReject s z k BlClose u) cap (BiLt n BpCap)
+          arg (R BiZ u v) more (BpProgress z v j)
+        (BpPrefix z k u j (BpRejectLe inj sep s z k BlClose u miss)
+          (BpPrefix z u v j (BpWeaken z u v (rec BiZ u v arg)) more))))))
+
+; Every branch starts after the entry trivia scan. The arrows distinguish
+; the final domain at mode 98 from the mandatory tail at mode 99.
+(thm BpBranchBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BpSub m BiI k BiI j BiI
+    (-> (BpSafe z R) (BpBranch s z R m k j) (BpProgress z k j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BpSub m BiI k BiI j BiI
+      rec (BpSafe z R) branch (BpBranch s z R m k j)
+    (let before (BpWeaken z) (let prefix (BpPrefix z)
+    (let skip (BpSkipLe inj sep s z) (let accept (BlAcceptBounds inj sep s z)
+    (let word (BpWord inj sep s z)
+      (branch (BpProgress z k j)
+        (fn u BiI a BiI ordinary (BiEq m BiZ) miss (BlReject s z k BlOpen u) name (BlWord s z u a j)
+          (prefix k u j (BpRejectLe inj sep s z k BlOpen u miss) (word u a j name)))
+        (fn u BiI v BiI a BiI b BiI tag BiI w BiI ordinary (BiEq m BiZ)
+            open (BlAccept s z k BlOpen u) spaces (BlSkip s z u v) live (BiLt v z)
+            diff (BiNe (s v) BlOpen) name (BlWord s z v a b) key (BpTag tag)
+            term (R tag b w) close (BlAccept s z w BlClose j)
+          (prefix k u j (before k u (accept k BlOpen u open))
+            (prefix u v j (skip u v spaces)
+              (prefix v b j (before v b (word v a b name))
+                (prefix b w j (before b w (rec tag b w term))
+                  (accept w BlClose j close))))))
+        (fn u BiI v BiI first BiI w BiI ordinary (BiEq m BiZ)
+            open (BlAccept s z k BlOpen u) spaces (BlSkip s z u v) live (BiLt v z)
+            look (BpHead s z v first) head (R BiZ first w) args (BpArgs s z R w j)
+          (prefix k u j (before k u (accept k BlOpen u open))
+            (prefix u v j (skip u v spaces)
+              (prefix v first j (BpHeadLe inj sep s z v first look)
+                (prefix first w j (before first w (rec BiZ first w head))
+                  (BpArgsBounds inj sep s z R w j rec args))))))
+        (fn u BiI tail (BiEq m BpTail) domain (R BiZ k u)
+            spaces (BlSkip s z u j) end (BpHit s z j BlClose)
+          (let scan (BlSkipBounds inj sep s z u j spaces)
+            (pair (BiLt k j) (BiLe j z)
+              (BiTrans (BiS k) u j (left (BiLt k u) (BiLe u z) (rec BiZ k u domain))
+                (left (BiLe u j) (BiLe j z) scan))
+              (right (BiLe u j) (BiLe j z) scan))))
+        (fn u BiI v BiI domain (R BiZ k u) spaces (BlSkip s z u v)
+            mode (Or (BiEq m BpArrow) (And (BiEq m BpTail) (BpMiss s z v BlClose)))
+            codomain (R BpTail v j)
+          (prefix k u j (before k u (rec BiZ k u domain))
+            (prefix u v j (skip u v spaces) (rec BpTail v j codomain))))
+        (fn a BiI b BiI u BiI saved BiI next BiI bind (BpBind m)
+            name (BlWord s z k a b) ty (R BiZ b u) spaces (BlSkip s z u saved)
+            live (BiLt saved z) look (BpNext s z m saved next) body (R next saved j)
+          (prefix k b j (before k b (word k a b name))
+            (prefix b u j (before b u (rec BiZ b u ty))
+              (prefix u saved j (skip u saved spaces) (rec next saved j body)))))))))))))
+(def BpInvariant (-> BiI BpRec)
+  (fn z BiI d BiI m BiI (BpProgress z)))
+(thm BpStep
+  (-> BiInj BiSep (Pi s ByteStream z BiI (BpRules s z (BpInvariant z))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d BiI m BiI i BiI k BiI j BiI
+      cap (BiLe d BpCap) scan (BlSkip s z i k) live (BiLt k z)
+      branch (BpBranch s z (BpInvariant z (BiS d)) m k j)
+    (BpPrefix z i k j (BpSkipLe inj sep s z i k scan)
+      (BpBranchBounds inj sep s z (BpInvariant z (BiS d)) m k j
+        (fn tag BiI u BiI v BiI ok (BpProgress z u v) ok) branch))))
+(thm BpCallBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI d BiI m BiI i BiI j BiI
+    (-> (BpCall s z d m i j) (BpProgress z i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d BiI m BiI i BiI j BiI run (BpCall s z d m i j)
+    (run (BpInvariant z) (BpStep inj sep s z))))
+(thm BpBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BpParse s z i j) (And (BiLt i j) (BiLe j z)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI (BpCallBounds inj sep s z BiZ BiZ)))
+
+; Even the abandoned lookahead is bounded. The final cursor k is the
+; position inspected for ')'. BpNamed passes saved to the body call.
+(def BpDecision (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI m BiI next BiI k BiI
+    (Or (And (BpHit s z k BlClose) (BiEq next BiZ))
+        (And (BpMiss s z k BlClose) (BiEq next m)))))
+(def BpPeek (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI m BiI saved BiI next BiI
+    (Pi p Prop (-> (Pi a BiI b BiI k BiI
+      (-> (BiNe m BpLet) (BiNe (s saved) BlOpen)
+          (BlWord s z saved a b) (BlSkip s z b k) (BpDecision s z m next k) p)) p))))
+(def BpDirect (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream m BiI saved BiI next BiI
+    (And (Or (BiEq m BpLet) (BiEq (s saved) BlOpen)) (BiEq next BiZ))))
+(def BpObserved (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI m BiI saved BiI next BiI
+    (Pi p Prop (-> (Pi a BiI b BiI k BiI
+      (-> (BiLe saved a) (BiLt a b) (BiLe b k) (BiLe k z) (BpDecision s z m next k) p)) p))))
+(thm BpLookahead
+  (-> BiInj BiSep (Pi s ByteStream z BiI m BiI saved BiI next BiI
+    (-> (BpNext s z m saved next)
+      (Or (BpDirect s m saved next) (BpObserved s z m saved next)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI m BiI saved BiI next BiI h (BpNext s z m saved next)
+    (let A (BpDirect s m saved next) (let B (BpObserved s z m saved next)
+      (h (Or A B) (inl A B)
+        (fn peek (BpPeek s z m saved next)
+          (inr A B
+            (fn p Prop use (Pi a BiI b BiI k BiI
+                (-> (BiLe saved a) (BiLt a b) (BiLe b k) (BiLe k z) (BpDecision s z m next k) p))
+              (peek p (fn a BiI b BiI k BiI ne (BiNe m BpLet) atom (BiNe (s saved) BlOpen)
+                  word (BlWord s z saved a b) skip (BlSkip s z b k) decision (BpDecision s z m next k)
+                (BlWordBounds inj sep s z saved a b word p
+                  (fn lo (BiLe saved a) token (BpProgress z a b)
+                    (BlSkipBounds inj sep s z b k skip p
+                      (fn mid (BiLe b k) hi (BiLe k z)
+                        (use a b k lo (left (BiLt a b) (BiLe b z) token) mid hi decision)))))))))))))))
+; A loop that exits before its first argument has count zero and
+; cannot be a successful application. Expose the first subcall and
+; show that it leaves room for the eventual closing parenthesis.
+(def BpArgument (-> BiI BpSub BiI BiI Prop)
+  (fn z BiI R BpSub i BiI j BiI (Pi p Prop (-> (Pi u BiI v BiI
+    (-> (BiLe i u) (R BiZ u v) (BiLt u v) (BiLt v j) (BiLe j z) p)) p))))
+(thm BpNonempty
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BpSub i BiI j BiI
+    (-> (BpSafe z R) (BpArgs s z R i j) (BpArgument z R i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BpSub i BiI j BiI
+      rec (BpSafe z R) loop (BpArgs s z R i j)
+    (let first (fn n BiI k BiI (-> (BiEq n BiZ) (BpArgument z R k j)))
+    (let ok (fn k BiI (BpProgress z k j))
+      (right (ok i) (first BiZ i)
+        (loop (fn n BiI k BiI (And (ok k) (first n k)))
+          (fn n BiI k BiI close (BlAccept s z k BlClose j) ne (BiNe n BiZ)
+            (pair (ok k) (first n k) (BlAcceptBounds inj sep s z k BlClose j close)
+              (fn zero (BiEq n BiZ) (ne zero (BpArgument z R k j)))))
+          (fn n BiI k BiI u BiI v BiI miss (BlReject s z k BlClose u) cap (BiLt n BpCap)
+              arg (R BiZ u v) more (And (ok v) (first (BiS n) v))
+            (let before (BpRejectLe inj sep s z k BlClose u miss)
+            (let later (left (ok v) (first (BiS n) v) more)
+              (pair (ok k) (first n k)
+                (BpPrefix z k u j before (BpPrefix z u v j (BpWeaken z u v (rec BiZ u v arg)) later))
+                (fn zero (BiEq n BiZ) p Prop use (Pi x BiI y BiI
+                    (-> (BiLe k x) (R BiZ x y) (BiLt x y) (BiLt y j) (BiLe j z) p))
+                  (later p (use u v before arg (left (BiLt u v) (BiLe v z) (rec BiZ u v arg))))))))))
+        (BiRefl BiZ))))))

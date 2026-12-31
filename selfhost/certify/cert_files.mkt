@@ -1,0 +1,137 @@
+// Directories and files whose names a reader has not chosen itself.
+//
+// Interface
+//   open(path, follow) -> Listing      list a directory. follow admits a
+//                                      symbolic link as the directory itself
+//   problem(listing)                   0, or a negated error number
+//   count(listing), name(listing, i)   entries in the order of their names
+//   unchanged(path, listing)           whether the path still leads to the
+//                                      directory that was listed
+//   kind(path)                         FILE, DIRECTORY, SYMLINK, OTHER, or a
+//                                      negated error number
+//   put_error(out, e)                  an error as messages show it
+//   join(dir, name)
+//
+// No entry is reached through a symbolic link, for the host refuses one in
+// the last component. It opens files by path and not relative to a directory.
+// Readers therefore call unchanged after their last read, and refuse a
+// directory that was replaced in the meantime.
+
+use cert_text::List;
+use cert_text::copy;
+use cert_text::put;
+
+pub const FILE: i64 = 0;
+pub const DIRECTORY: i64 = 1;
+pub const SYMLINK: i64 = 2;
+pub const OTHER: i64 = 3;
+// Too many links has one number on macOS and another on Linux. Neither is
+// returned with its other meaning by the calls here.
+const LOOP_MACOS: i64 = -62;
+const LOOP_LINUX: i64 = -40;
+
+// identity holds the device and the inode.
+pub struct Listing { error: i64, names: List, identity: Vec<u8> }
+
+pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&dir);
+    if dir.len() > 0 && dir[dir.len()-1] != 47 { cert_text::byte(&mut out,47); }
+    put(&mut out,&name);
+    out
+}
+
+fn identify(h: i64, out: &mut Vec<u8>) -> i64 uses fs, alloc {
+    // Eight little-endian words: mode, owner, group, two of the process,
+    // device, inode and links.
+    let mut record = [0u8; 64];
+    let n = os_file_stat(h,&mut record);
+    if n < 0 { return n; }
+    put(&mut out,&record[40..56]);
+    0
+}
+
+fn read_names(h: i64, names: &mut List) -> i64 uses fs, alloc {
+    let mut name = [0u8; 4096];
+    let mut n = os_dir_next(h,&mut name);
+    while n > 0 {
+        cert_text::push(&mut names,&name[0..n as usize]);
+        n = os_dir_next(h,&mut name);
+    }
+    n
+}
+
+fn failed(error: i64) -> Listing uses alloc {
+    let names = cert_text::list();
+    Listing { error: error, names: names, identity: vec_new() }
+}
+
+pub fn open(path: &[u8], follow: bool) -> Listing uses fs, alloc {
+    if path.len() == 0 { return failed(-2); }
+    let mut full = copy(&path);
+    // The host follows a link that is not the last component.
+    if follow { put(&mut full,b"/."); }
+    let h = os_open(&full,full.len(),2);
+    if h < 0 { return failed(h); }
+    let mut identity: Vec<u8> = vec_new();
+    let known = identify(h,&mut identity);
+    let mut found = cert_text::list();
+    let read = read_names(h,&mut found);
+    let closed = os_close(h);
+    if known < 0 { return failed(known); }
+    if read < 0 { return failed(read); }
+    if closed < 0 { return failed(closed); }
+    let names = cert_text::sorted(&found);
+    Listing { error: 0, names: names, identity: identity }
+}
+
+pub fn problem(l: &Listing) -> i64 { l.error }
+pub fn count(l: &Listing) -> usize { cert_text::entries(&l.names) }
+pub fn name(l: &Listing, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&l.names,i) }
+
+pub fn unchanged(path: &[u8], l: &Listing) -> bool uses fs, alloc {
+    let h = os_open(&path,path.len(),2);
+    if h < 0 { return false; }
+    let mut now: Vec<u8> = vec_new();
+    let known = identify(h,&mut now);
+    let closed = os_close(h);
+    known == 0 && closed == 0 && std::bytes::equal(&now,&l.identity)
+}
+
+pub fn kind(path: &[u8]) -> i64 uses fs {
+    let d = os_open(&path,path.len(),2);
+    if d >= 0 {
+        let closed = os_close(d);
+        return if closed < 0 { closed } else { DIRECTORY };
+    }
+    let h = os_open(&path,path.len(),0);
+    if h >= 0 {
+        let closed = os_close(h);
+        return if closed < 0 { closed } else { FILE };
+    }
+    if h == LOOP_MACOS || h == LOOP_LINUX { return SYMLINK; }
+    // A pipe or a device is opened and then refused. A socket is not opened.
+    if h == -22 || h == -6 || h == -102 { return OTHER; }
+    h
+}
+
+pub fn put_error(out: &mut Vec<u8>, e: i64) uses alloc {
+    let n = 0-e;
+    if n == 1 { put(&mut out,b"Operation not permitted"); }
+    else if n == 2 { put(&mut out,b"No such file or directory"); }
+    else if n == 5 { put(&mut out,b"Input/output error"); }
+    else if n == 12 { put(&mut out,b"Cannot allocate memory"); }
+    else if n == 13 { put(&mut out,b"Permission denied"); }
+    else if n == 17 { put(&mut out,b"File exists"); }
+    else if n == 20 { put(&mut out,b"Not a directory"); }
+    else if n == 21 { put(&mut out,b"Is a directory"); }
+    else if n == 22 { put(&mut out,b"Invalid argument"); }
+    else if n == 24 { put(&mut out,b"Too many open files"); }
+    else if n == 27 { put(&mut out,b"File too large"); }
+    else if n == 28 { put(&mut out,b"No space left on device"); }
+    else if n == 30 { put(&mut out,b"Read-only file system"); }
+    else if e == LOOP_MACOS || e == LOOP_LINUX { put(&mut out,b"Too many levels of symbolic links"); }
+    else { put(&mut out,b"Unknown error"); }
+    put(&mut out,b" (os error ");
+    cert_text::signed(&mut out,n);
+    put(&mut out,b")");
+}

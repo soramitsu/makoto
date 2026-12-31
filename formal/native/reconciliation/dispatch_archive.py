@@ -10,17 +10,15 @@ from zipfile import ZipFile
 import compiler_execution as compiler
 import dispatch_audit
 import regenerated_tokens as gen
-from path_evidence import digest
-import nofold_helpers
-import top_correction
-import regenerated_archive as base
+import decode_bodies
+import top_control
 import security_replay
-import thumb_audit as thumb
 import thumb_reset
 
 HERE = Path(__file__).resolve().parent
 S1 = HERE.parents[1]/"lean/audit/S1"
-check, read = gen.check, gen.read
+check, read, digest = gen.check, gen.read, gen.digest
+S1_BASE = "92f958a03450a49cef492174f7e48eed487fd7d5a93d2eabdceb7096c4b4bbac"
 SAIL = "762d64d21860df94961850fda0515c41a1e7704bb0f27509974b1bda4d5f01b7"
 RETAIL = "e8c7e9551496f833c9121cdc7a0d30ef3a5d5ac1016d29338392240a8414c7a7"
 CONTINUOUS = "771ef90c7629a6b54a26033dba8d4ce6f1bb594495ab6cbbabd3a080c065e7e6"
@@ -30,6 +28,11 @@ COLLECTION = "6c6492edc3a21eafdd037d73134f2582644f3d0f7493f79a18620f27ccbcb519"
 OBSERVED = "5de341ed7d0b1c60182850bf8fc113464d4e7fafcd02011284409150fe252fa4"
 CLAIMS = "bb6dd15191ae12f1cdcca026d2c22ddf70926c412fa5d855c639d64f7fea7ca4"
 COUNTER = "de0fb101e883e341f746fd3a2d1afeb6ba9f2058c274cce6e0a79fc9c8399394"
+
+
+def verify_files(root):
+    report = gen._reader("sail_archive", "files", root, HERE.parents[2])
+    print(report.decode(), end="", flush=True)
 
 
 def unpack(path, sha, folder):
@@ -106,12 +109,12 @@ def condition(packet, archive):
     fetch, base, instr = (audit.checked(arm/name, pin).decode() for name, pin in sources.items())
     model = audit.checked(packet/"toolchain/arm-v9.4-a/armv9.c", audit.MODEL)
     c = {name: model[span].decode() for symbol, span in audit.c_index(model).items()
-         if (name := symbol[1:]) in audit.gate.C_NAMES}
+         if (name := symbol[1:]) in audit.C_NAMES}
     abi = audit.abi(model)
     del model
-    setup, links = audit.gate.setup(fetch, c)
-    tables = audit.gate.values(fetch, base, instr, c)
-    fields = audit.gate.dispatch(instr, c["__DecodeT16"])
+    setup, links = audit.setup(fetch, c)
+    tables = audit.values(fetch, base, instr, c)
+    fields = audit.dispatch(instr, c["__DecodeT16"])
     rows = audit.checked(archive/"observations.txt", audit.OBSERVED)
     record("condition", archive, saved, dict(
         abi=abi, c=c, setup=setup, observed=audit.certificate(tables, rows), claims=audit.THEOREMS,
@@ -134,26 +137,29 @@ def variant(packet, archive, model):
         v.prepare(archive, root)
         depth_readers(archive, root, "variant-archive")
         record("prepared", archive, extra=(root,))
+        v.copy_classes(root)
+        record("class-readers", archive, json.loads(saved)["files"],
+               extra=(root, HERE/"wrapper_records/readers.json"))
         runtime = root/"lib"
         gen.stage_library(packet/"inputs/releases/sail-0.19.tbz", runtime)
-        for file, pin in v.top_native.NEW_RUNTIME.items():
+        for file, pin in v.original.NEW_RUNTIME.items():
             v.checked(runtime/file, pin)
         s, helpers, prelude = v.source_inputs(arm, runtime)
         c, more, signatures = v.c_inputs(code, index, prelude)
         arithmetic, trees, stats = v.recover(s, c, more)
         base = v.checked(arm/"src/v8_base.sail", v.original.SOURCES["v8_base.sail"]).decode()
-        tags = v.top_classes.declarations(base, code, code[index["zUnreachable"]].decode())
-        classes = v.top_classes.recover(helpers, more, tags)
+        tags = v.class_tags(base, code, code[index["zUnreachable"]].decode())
+        classes = v.classifiers(helpers, more, tags)
         storage = v.scratch(code, c, more)
         edits, bad = v.controls(c, more, arithmetic, trees, classes, tags)
         instrumented = root/"top_model.c"
-        patches = v.top_native.render(code, index, signatures, instrumented, repaired=True)
+        patches = v.original.render_probe(code, index, signatures, instrumented, repaired=True)
         patches["header"] = v.replace_one((v.HERE/"top_probe.h").read_text(), r"int main\(void\)",
                                           "static int wrapper_probe(void)") + '\n#include "top_variant_probe.h"\n'
-        native = dict(runtime=v.top_native.NEW_RUNTIME, instrumented=gen.file_sha(instrumented))
-    probe, events = v.top_native.witnesses(v.checked(archive/"native.txt", v.TRACE).decode(), repaired=True)
+        native = dict(runtime=v.original.NEW_RUNTIME, instrumented=gen.file_sha(instrumented))
+    probe, events = v.original.probe_witnesses(v.checked(archive/"native.txt", v.TRACE).decode(), repaired=True)
     probe = probe.replace("import TopDepth", "import TopVariant").replace("inspect corrected ", "inspect patched ")
-    bad["BadPayload"] = v.top_native.wrong_payload(probe)
+    bad["BadPayload"] = v.original.wrong_payload(probe)
     witness, cases = v.witnesses(v.checked(archive/"live.txt", v.WIDTH_TRACE).decode())
     record("variant", archive, saved, dict(
         provenance=dict(model=v.FIXED, compiler_patch=v.PATCH, definitions_indexed=len(index)),
@@ -170,18 +176,17 @@ def resets(packet, root):
     audit=root/"audit"
     artifact(collection,COLLECTION,"collection.json")
     report=artifact(audit,OBSERVED)
-    check(report["collection"]==COLLECTION and report["trace"]==thumb.TRACE_PINS,"reset inputs")
+    check(report["collection"]==COLLECTION and report["trace"]==thumb_reset.TRACE_PINS,"reset inputs")
     depth_readers(audit, HERE, "control-archive")
     reader_files("audit", audit, report["files"])
-    raw=thumb.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb.MODEL)
-    models,first,second,sites=thumb.versions(raw)
+    raw=thumb_reset.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb_reset.MODEL)
+    models,first,second,sites=thumb_reset.versions(raw)
     check((collection/"wrapper.patch").read_text()==first and (collection/"width.patch").read_text()==second
           and json.loads((collection/"sites.json").read_bytes())==sites,"changed patches")
-    check({name:thumb.read_plan(v) for name,v in models.items()}==thumb.EXPECT,"width consumers")
-    traces={k:json.loads(thumb.checked(collection/(k+".json"),v)) for k,v in thumb.TRACE_PINS.items()}
-    check((audit/"ThumbCases.lean").read_text()==thumb.proof(traces,thumb.EXPECT)[0],"reset goals")
-    check(json.loads((audit/"differences.json").read_bytes()) ==
-          json.loads(json.dumps(thumb.comparison(traces))),"different reset observations")
+    _,inputs=thumb_reset.width_proof(models,collection)
+    check((audit/"ThumbCases.lean").read_text()==inputs["cases"],"reset goals")
+    check(json.loads((audit/"differences.json").read_bytes())==inputs["differences"],
+          "different reset observations")
     print("Matched all reset observations and proof inputs.",flush=True)
 
 
@@ -235,8 +240,8 @@ def qualify(packet, root, profile):
           "unexpected reset results")
     raw=code.read_bytes()
     if profile=="no-fold":
-        with nofold_helpers.control(packet,raw):
-            check(nofold_helpers.enabled(),"inactive control")
+        with decode_bodies.nofold_control(packet,raw):
+            check(decode_bodies.nofold_active(),"inactive control")
     select(packet,root,raw,profile)
     exports=json.loads((packet/"arm64/handler-new.json").read_bytes())["exports"]
     handlers=json.loads((folder/"handlers.json").read_bytes())
@@ -315,13 +320,13 @@ def main():
         return condition(root, args.condition)
     if args.variant:
         return variant(root, args.variant, args.model)
-    base.verify_files(root)
+    verify_files(root)
     a=root/"arm64"
     with TemporaryDirectory(prefix="dispatch-audit-") as tmp:
         work=Path(tmp)
         old=unpack(root/"base.zip",SAIL,work)
-        earlier=unpack(old/"base.zip",base.BASE,work)
-        base.generation(old/"toolchain")
+        earlier=unpack(old/"base.zip",S1_BASE,work)
+        gen._reader("sail_archive", "generation", old/"toolchain")
         wrappers(a/"wrappers",work)
         resets(old,a/"thumb")
         condition(old, a/"thumb/condition")
@@ -331,7 +336,7 @@ def main():
         read(a/"retail/report.json",1<<20,RETAIL)
         run(HERE/"dispatch_audit.py","--retail","--bundle",earlier,"--packet",old,
             "--dispatch",a/"dispatch","--archive",a/"retail")
-        observations(old,a/"corrected","corrected",top_correction.DERIVED)
+        observations(old,a/"corrected","corrected",top_control.DERIVED)
         read(a/"continuous.json",1<<20,CONTINUOUS)
         if args.recordings:
             run(HERE/"recording_identity.sh","--recordings",args.recordings,"--verify",a/"continuous.json")
@@ -350,7 +355,8 @@ def main():
             "--formals",c/"formals/formals.json","--archive",c/"bindings")
         run(HERE/"terminal_boot.py","--edges","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--formals",c/"formals/formals.json","--archive",c/"edges")
-        run(HERE/"execution_formals.py","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
+        run(HERE/"operand_proofs.py","--run-formals","--packet",old,
+            "--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--archive",c/"execution-formals")
         run(HERE/"terminal_boot.py","--calls","--packet",old,"--arm",a,"--archive",c/"terminal")
         run(HERE/"terminal_boot.py","--packet",old,"--arm",a,"--archive",c/"terminal-boot")

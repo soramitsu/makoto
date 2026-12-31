@@ -1,0 +1,241 @@
+// Read raw, unsimplified Z3 expressions. A numeral retains its width,
+// an input its name and sort. In particular a host Boolean isn't an integer.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::bytes::equal;
+
+fn need(ok: bool, reason: &mut Writer, message: &[u8]) -> Option<()> uses alloc {
+    if !ok { put(&mut reason,&message); return None; }
+    Some(())
+}
+
+fn tagged(d: &[u8], p: usize, name: &[u8], size: usize) -> bool {
+    count(&d,p) == Some(size) && is_value(&d,item(&d,p,0),&name)
+}
+
+fn truth(out: &mut Writer, b: bool) uses alloc {
+    if b { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn literal(d: &[u8], p: usize, w: u64, reason: &mut Writer) -> Option<u64> uses alloc {
+    let valid = tagged(&d,p,b"\"bv\"",3) && unsigned(&d,item(&d,p,1)) == Some(w);
+    need(valid,&mut reason,b"not a literal of the expected width")?;
+    let n = unsigned(&d,item(&d,p,2))?;
+    if w < 64 && n >= (1u64 << (w as u32)) { return None; }
+    Some(n)
+}
+
+fn addition(d: &[u8], p: usize, reason: &mut Writer) -> Option<u64> uses alloc {
+    need(tagged(&d,p,b"\"bvadd\"",3) && is_value(&d,item(&d,p,1),b"[\"var\",64,\"pc\"]"),
+         &mut reason,b"expected addition to PC")?;
+    literal(&d,item(&d,p,2),64,&mut reason)
+}
+
+fn relative(d: &[u8], target: usize, c: bool, reason: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut p = target;
+    if c {
+        need(tagged(&d,p,b"\"bvand\"",3),&mut reason,b"invalid relative address mask")?;
+        let mask = literal(&d,item(&d,p,2),64,&mut reason)?;
+        need(mask == u64::MAX,
+             &mut reason,b"invalid relative address mask")?;
+        p = item(&d,p,1);
+    }
+    let n = addition(&d,p,&mut reason)?;
+    let mut out = writer();
+    put(&mut out,b" ⟨");
+    number(&mut out,n);
+    put(&mut out,b", ");
+    truth(&mut out,c);
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn register(d: &[u8], e: usize, write: bool, reason: &mut Writer) -> Option<u64> uses alloc {
+    let i = unsigned(&d,item(&d,e,1))?;
+    let w = unsigned(&d,item(&d,e,2))?;
+    let valid = i < 32 && (w == 32 || w == 64);
+    if write {
+        need(valid && tagged(&d,e,b"\"X_set\"",4),&mut reason,b"invalid link register write")?;
+    } else {
+        need(valid && tagged(&d,e,b"\"X_read\"",3),&mut reason,b"invalid register read")?;
+    }
+    Some(w)
+}
+
+fn fields(out: &mut Writer, d: &[u8], e: usize) -> Option<()> uses alloc {
+    put(&mut out,b" ");
+    let reg = unsigned(&d,item(&d,e,1))?;
+    number(&mut out,reg);
+    put(&mut out,b" ");
+    let width = unsigned(&d,item(&d,e,2))?;
+    number(&mut out,width);
+    Some(())
+}
+
+fn reply(d: &[u8], p: usize, w: u64) -> bool {
+    tagged(&d,p,b"\"var\"",3) && unsigned(&d,item(&d,p,1)) == Some(w) &&
+        is_value(&d,item(&d,p,2),b"\"reply_0\"")
+}
+
+fn guarded(d: &[u8], e: usize, test: usize, address: &[u8], reason: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    if tagged(&d,e,b"\"ConditionHolds\"",2) {
+        need(is_value(&d,test,b"[\"bool\",\"test_0\"]"),&mut reason,b"different condition reply")?;
+        let value = literal(&d,item(&d,e,1),4,&mut reason)?;
+        put(&mut out,b".flags");
+        put(&mut out,&address);
+        put(&mut out,b" ");
+        number(&mut out,value);
+        return finish(out);
+    }
+    let w = register(&d,e,false,&mut reason)?;
+    let negated = tagged(&d,test,b"\"not\"",2);
+    let eq = if negated { item(&d,test,1) } else { test };
+    need(tagged(&d,eq,b"\"=\"",3),&mut reason,b"unknown guard")?;
+    let lhs = item(&d,eq,1);
+    let rhs = item(&d,eq,2);
+    if reply(&d,lhs,w) && tagged(&d,rhs,b"\"bv\"",3) &&
+       unsigned(&d,item(&d,rhs,1)) == Some(w) && unsigned(&d,item(&d,rhs,2)) == Some(0) {
+        put(&mut out,b".compare");
+        put(&mut out,&address);
+        fields(&mut out,&d,e)?;
+        put(&mut out,b" ");
+        truth(&mut out,!negated);
+        return finish(out);
+    }
+    need(!negated,&mut reason,b"unknown guard")?;
+    need(tagged(&d,lhs,b"\"extract\"",3) && reply(&d,item(&d,lhs,2),w),
+         &mut reason,b"different bit source")?;
+    let bounds = item(&d,lhs,1);
+    let lo = unsigned(&d,item(&d,bounds,1))?;
+    need(count(&d,bounds) == Some(2) && unsigned(&d,item(&d,bounds,0)) == Some(lo) && lo < w,
+         &mut reason,b"invalid tested bit")?;
+    let want = literal(&d,rhs,1,&mut reason)?;
+    put(&mut out,b".test");
+    put(&mut out,&address);
+    fields(&mut out,&d,e)?;
+    put(&mut out,b" ");
+    number(&mut out,lo);
+    put(&mut out,b" ");
+    truth(&mut out,want != 0);
+    finish(out)
+}
+
+fn direct(d: &[u8], path: usize, c: bool, reason: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    need(is_value(&d,item(&d,path,2),b"[]"),&mut reason,b"unexpected decision")?;
+    let events = item(&d,path,1);
+    let n = count(&d,events)?;
+    if n == 0 { return None; }
+    let e = item(&d,events,0);
+    let last = item(&d,events,n-1);
+    let target = item(&d,last,1);
+    let kind = unsigned(&d,item(&d,last,2))?;
+    need(tagged(&d,last,b"\"BranchTo\"",4) && is_value(&d,item(&d,last,3),b"false"),
+         &mut reason,b"invalid unconditional branch")?;
+    let mut out = writer();
+    if kind == 128 {
+        need(n == 1,&mut reason,b"unexpected direct branch effects")?;
+        let address = relative(&d,target,c,&mut reason)?;
+        put(&mut out,b".jump");
+        put(&mut out,&address);
+    } else if kind == 129 {
+        need(n == 2,&mut reason,b"unexpected call effects")?;
+        let w = register(&d,e,true,&mut reason)?;
+        let address = relative(&d,target,c,&mut reason)?;
+        let link = addition(&d,item(&d,e,3),&mut reason)?;
+        put(&mut out,b".call");
+        put(&mut out,&address);
+        fields(&mut out,&d,e)?;
+        put(&mut out,b" ");
+        number(&mut out,link);
+    } else {
+        need(kind == 130 && n == 3,&mut reason,b"unexpected return effects")?;
+        let w = register(&d,e,false,&mut reason)?;
+        need(reply(&d,target,w),&mut reason,b"return does not use X_read")?;
+        let reset = item(&d,events,1);
+        need(tagged(&d,reset,b"\"BTypeNext\"",2),&mut reason,b"missing branch type reset")?;
+        let mut bits = item(&d,reset,1);
+        if !c {
+            need(tagged(&d,bits,b"\"zero_extend\"",3) && is_value(&d,item(&d,bits,1),b"[62]"),
+                 &mut reason,b"bad type extension")?;
+            bits = item(&d,bits,2);
+        }
+        let value = literal(&d,bits,if c { 64 } else { 2 },&mut reason)?;
+        put(&mut out,b".ret");
+        fields(&mut out,&d,e)?;
+        put(&mut out,b" ");
+        number(&mut out,value);
+    }
+    finish(out)
+}
+
+fn project(d: &[u8], paths: usize, c: bool, reason: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let n = count(&d,paths)?;
+    let mut yes = d.len();
+    let mut no = d.len();
+    for i in 0usize..n {
+        let path = item(&d,paths,i);
+        if count(&d,path)? != 3 { return None; }
+        let bits = item(&d,path,0);
+        if is_value(&d,bits,b"[]") {
+            need(n == 1,&mut reason,b"unexpected decision")?;
+            return direct(&d,path,c,&mut reason);
+        }
+        if is_value(&d,bits,b"[true]") { yes = path; }
+        if is_value(&d,bits,b"[false]") { no = path; }
+    }
+    need(n == 2 && yes < d.len() && no < d.len(),&mut reason,b"unexpected conditional paths")?;
+    let events = item(&d,yes,1);
+    let other = item(&d,no,1);
+    let guards = item(&d,yes,2);
+    let tests = item(&d,no,2);
+    let taken_count = count(&d,events)?;
+    let fallthrough_count = count(&d,other)?;
+    let conditions = count(&d,guards)?;
+    let test_count = count(&d,tests)?;
+    need(taken_count == 2 && fallthrough_count == 2 && conditions == 1 && test_count == 1,
+         &mut reason,b"unexpected conditional effects")?;
+    let taken = item(&d,events,1);
+    let address = relative(&d,item(&d,taken,1),c,&mut reason)?;
+    let a = guarded(&d,item(&d,events,0),item(&d,guards,0),&address,&mut reason)?;
+    let b = guarded(&d,item(&d,other,0),item(&d,tests,0),&address,&mut reason)?;
+    need(equal(&a,&b),&mut reason,b"different test on opposite arm")?;
+    need(tagged(&d,taken,b"\"BranchTo\"",4) && is_value(&d,item(&d,taken,2),b"128") &&
+         is_value(&d,item(&d,taken,3),b"true"),&mut reason,b"different taken event")?;
+    need(is_value(&d,item(&d,other,1),b"[\"BranchNotTaken\",128,true]"),&mut reason,b"different fallthrough event")?;
+    Some(a)
+}
+
+fn reading(ok: bool, raw: &[u8]) -> Reading uses alloc {
+    let bytes = match std::bytes::copy(&raw) {
+        Some(b) => b,
+        None => { return Reading { accepted:false, data:vec_new() }; },
+    };
+    Reading { accepted:ok, data:bytes }
+}
+
+pub fn read(d: &[u8], paths: usize, c: bool) -> Reading {
+    let mut note = writer();
+    if paths < d.len() {
+        let projected = project(&d,paths,c,&mut note);
+        match projected {
+            Some(text) => { if text.len() > 0 { return reading(true,&text); } },
+            None => {},
+        };
+    }
+    let failure = finish(note);
+    match failure {
+        Some(message) => { return reading(false,&message); },
+        None => {},
+    };
+    Reading { accepted:false, data:vec_new() }
+}

@@ -1,0 +1,114 @@
+// Watch the ordinary release of eight columns. The host compares every
+// free with the block registered here, in order. The driver frees nothing
+// else between arm and finish.
+use corpus::Columns;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+// Five words for each owned column: its lane, capacity, live length, size
+// in bytes and alignment. Addresses stay out of the report.
+pub struct Trace { pub fields: [u64; 40], pub count: usize, pub edits: u64 }
+
+pub fn trace() -> Trace { Trace { fields: [0u64; 40], count: 0, edits: 0 } }
+
+fn byte_room(v: &mut Vec<u8>) -> u64 { let n = vec_capacity(&v); n as u64 }
+
+fn word_room(v: &mut Vec<u64>) -> u64 { let n = vec_capacity(&v); n as u64 }
+
+pub fn capacities(c: &mut Columns) -> [u64; 8] {
+    [byte_room(&mut c.kind), word_room(&mut c.scheduled), word_room(&mut c.collected), word_room(&mut c.waived),
+     word_room(&mut c.count), word_room(&mut c.assessed_count), word_room(&mut c.assessed_fee), byte_room(&mut c.flags)]
+}
+
+pub fn addresses(c: &mut Columns) -> [u64; 8] {
+    [native::place(&mut c.kind), native::place_words(&mut c.scheduled), native::place_words(&mut c.collected),
+     native::place_words(&mut c.waived), native::place_words(&mut c.count), native::place_words(&mut c.assessed_count),
+     native::place_words(&mut c.assessed_fee), native::place(&mut c.flags)]
+}
+
+fn refused(expected: &[u64], events: &[u64]) -> u64 {
+    assert !native::events(&expected, &events);
+    1
+}
+
+// Pass edited event lists to the observer that later sees the real ones.
+// Every edit must be refused while the columns still own their storage.
+fn controls(expected: &[u64], n: usize) -> u64 {
+    assert native::events(&expected, &expected);
+    let mut trial = [0u64; 27];
+    for i in 0usize..3 * n { trial[i] = expected[i]; }
+    let mut edits = 0u64;
+    for i in 0usize..n {
+        let at = 3 * i;
+        // Another live block of the right shape, or none at all.
+        trial[at] = if n > 1 { expected[3 * ((i + 1) % n)] } else { 0u64 };
+        edits += refused(&expected, &trial[0..3 * n]);
+        trial[at] = expected[at];
+        trial[at + 1] = expected[at + 1] + expected[at + 2];
+        edits += refused(&expected, &trial[0..3 * n]);
+        trial[at + 1] = expected[at + 1];
+        trial[at + 2] = 2 * expected[at + 2];
+        edits += refused(&expected, &trial[0..3 * n]);
+        trial[at + 2] = expected[at + 2];
+        // Omit this release.
+        let mut short = [0u64; 27];
+        for j in 0usize..3 * n {
+            if j < at { short[j] = expected[j]; }
+            if j >= at + 3 { short[j - 3] = expected[j]; }
+        }
+        edits += refused(&expected, &short[0..3 * n - 3]);
+        if i + 1 < n {
+            for j in 0usize..3 {
+                trial[at + j] = expected[at + 3 + j];
+                trial[at + 3 + j] = expected[at + j];
+            }
+            edits += refused(&expected, &trial[0..3 * n]);
+            for j in 0usize..6 { trial[at + j] = expected[at + j]; }
+        }
+    }
+    // One release too many.
+    for j in 0usize..3 { trial[3 * n + j] = if n == 0 { 1u64 } else { expected[j] }; }
+    edits + refused(&expected, &trial[0..3 * n + 3])
+}
+
+pub fn arm(t: &mut Trace, c: &mut Columns, live: &[u64; 8]) {
+    let room = capacities(&mut c);
+    let place = addresses(&mut c);
+    let mut expected = [0u64; 24];
+    let mut n = 0usize;
+    for lane in 0usize..8 {
+        let width = if lane == 0 || lane == 7 { 1u64 } else { 8u64 };
+        assert live[lane] <= room[lane];
+        if room[lane] != 0 {
+            assert place[lane] != 0 && place[lane] % width == 0;
+            for i in 0usize..n { assert expected[3 * i] != place[lane]; }
+            expected[3 * n] = place[lane];
+            expected[3 * n + 1] = width * room[lane];
+            expected[3 * n + 2] = width;
+            t.fields[5 * n] = lane as u64;
+            t.fields[5 * n + 1] = room[lane];
+            t.fields[5 * n + 2] = live[lane];
+            t.fields[5 * n + 3] = width * room[lane];
+            t.fields[5 * n + 4] = width;
+            n += 1;
+        }
+    }
+    t.count = n;
+    t.edits = controls(&expected[0..3 * n], n);
+    native::arm(&expected[0..3 * n]);
+}
+
+pub fn finish(out: &mut Writer, id: u64, t: &Trace) uses alloc {
+    let complete = native::disarm();
+    assert complete;
+    number(&mut out, id);
+    put(&mut out, b" ");
+    number(&mut out, t.edits);
+    put(&mut out, b" ");
+    number(&mut out, t.count as u64);
+    for i in 0usize..5 * t.count {
+        put(&mut out, b" ");
+        number(&mut out, t.fields[i]);
+    }
+}

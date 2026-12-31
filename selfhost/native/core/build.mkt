@@ -215,6 +215,9 @@ pub fn statements(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], open: u
         } else if at(&s, p, b"while") {
             p = repeat(&mut c, &mut y, &mut b, &s, p, limit, depth, mode);
             if p == 0 { return 0; }
+        } else if at(&s, p, b"for") {
+            p = range_loop(&mut c, &mut y, &mut b, &s, p, limit, depth, mode);
+            if p == 0 { return 0; }
         } else if at(&s, p, b"match") {
             let brace = boundary(&s, next(&s, p), limit);
             let after = next(&s, shut(&b, &s, brace));
@@ -483,6 +486,7 @@ fn simple(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, stop:
         let _ = add(&mut c, &mut y, &mut b, &s, core::RETURN, p, next(&s, stop));
         return LEAVES;
     }
+    if at(&s, p, b"break") || at(&s, p, b"continue") { return transfer(&mut c, &mut y, &mut b, &s, p, stop); }
     if at(&s, p, b"let") { return binding(&mut c, &mut y, &mut b, &s, p, stop, depth, brace); }
     if at(&s, p, b"assert") { return claim(&mut c, &mut y, &mut b, &s, p, stop); }
     if at(&s, p, b"ghost") || at(&s, p, b"proof") { return refuse(&mut b, p, scope::CLAUSE); }
@@ -587,7 +591,7 @@ fn assignment(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, s
     let mut place = NONE;
     let mut mutable = core::local_mutable(&c, b.owner, l);
     if l < core::param_count(&c, b.owner) { mutable = core::param_mode(&c, b.owner, l) == core::REF_MUT; }
-    if !mutable { return refuse(&mut b, p, scope::FIXED); }
+    if !mutable || scope::counts(&b, l) { return refuse(&mut b, p, scope::FIXED); }
     if next(&s, p) != op {
         ty = value::locate(&mut c, &mut y, &mut b, &s, p, op, false, DEEP);
         if ty == 0 { return 0; }
@@ -681,21 +685,169 @@ fn repeat(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, limit
     core::set_blocks(&mut c, x, head, body);
     let block = b.block;
     let place = b.place;
-    let prior = gone(&b);
     enter(&mut b, head);
     if expr(&mut c, &mut y, &mut b, &s, cond, stop, core::BOOL, DEEP) == 0 { return 0; }
     let test = copy(&mut c, b.value);
     core::set_lhs(&mut c, x, test);
     enter(&mut b, body);
+    if !round(&mut c, &mut y, &mut b, &s, brace, close, depth, mode, NONE) { return 0; }
+    leave(&mut b, block, place);
+    return next(&s, close);
+}
+
+// The body of a loop, in the braces at brace and close. The local counter
+// takes the next value of a range after each round.
+fn round(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], brace: usize, close: usize, depth: usize, mode: usize, counter: usize) -> bool uses alloc {
+    let prior = gone(&b);
+    let held = enter_loop(&mut b, counter);
     let mut inner = AS_STATEMENT;
     if mode == AS_CALL { inner = AS_CALL; }
     let status = statements(&mut c, &mut y, &mut b, &s, brace, close, depth, inner, NONE);
-    if status == 0 { return 0; }
+    if status == 0 { return false; }
     if status == LEAVES { restore(&mut b, &prior); }
-    // A value moved in one round would be missing in the next.
-    else if !agrees(&b, &prior) { return refuse(&mut b, p, scope::OWNED); }
+    else {
+        // A value moved in one round would be missing in the next.
+        if !agrees(&b, &prior) { return refuse(&mut b, brace, scope::OWNED) != 0; }
+        advance(&mut c, &mut y, &mut b, &s, close, next(&s, close));
+    }
+    leave_loop(&mut b, &held);
+    return true;
+}
+
+// Begin a loop. The result is what the scope held about the outer one.
+fn enter_loop(b: &mut Scope, counter: usize) -> Vec<u64> uses alloc {
+    let mut held: Vec<u64> = vec_new();
+    core::push(&mut held, b.outside);
+    core::push(&mut held, b.counter);
+    let total = scope::visible(&b);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        let was: usize = if scope::name_held(&b, i) { 1 } else { 0 };
+        core::push(&mut held, was);
+        let now = scope::name_gone(&b, i);
+        scope::set_held(&mut b, i, now);
+        i += 1;
+    }
+    b.loops += 1;
+    b.outside = total;
+    b.counter = counter;
+    return held;
+}
+
+fn leave_loop(b: &mut Scope, held: &[u64]) {
+    b.loops -= 1;
+    b.outside = held[0] as usize;
+    b.counter = held[1] as usize;
+    let mut i: usize = 2;
+    while i < held.len()
+        decreases held.len() - i
+    {
+        scope::set_held(&mut b, i - 2, held[i] == 1);
+        i += 1;
+    }
+}
+
+// Leave the innermost loop or begin its next round.
+fn transfer(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, stop: usize) -> usize uses alloc {
+    if b.loops == 0 { return refuse(&mut b, p, scope::LOOP); }
+    if next(&s, p) != stop { return refuse(&mut b, p, scope::SYNTAX); }
+    let mut i: usize = 0;
+    let outer = b.outside;
+    while i < outer
+        decreases outer - i
+    {
+        if scope::name_gone(&b, i) != scope::name_held(&b, i) { return refuse(&mut b, p, scope::OWNED); }
+        i += 1;
+    }
+    let after = next(&s, stop);
+    let again = at(&s, p, b"continue");
+    release(&mut c, &mut y, &mut b, &s, outer, p, after);
+    if again { advance(&mut c, &mut y, &mut b, &s, p, after); }
+    let what = if again { core::CONTINUE } else { core::BREAK };
+    let x = add(&mut c, &mut y, &mut b, &s, what, p, after);
+    core::set_depth(&mut c, x, 0);
+    return LEAVES;
+}
+
+// Add one to the local of a range. C does so in the head of its loop.
+fn advance(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) uses alloc {
+    let l = b.counter;
+    if l == NONE { return; }
+    let ty = core::local_type(&c, b.owner, l);
+    let one = core::add_operand(&mut c, core::CONST_INT, 1, ty);
+    let step = temporary(&mut c, &mut y, &b, &s, ty, first, limit);
+    let x = value::bind(&mut c, &mut y, &mut b, &s, step, one, first, limit);
+    layout::set_form(&mut y, x, layout::HIDDEN);
+    let sum = value::combine(&mut c, &mut y, &mut b, &s, core::ADD_WRAP, ty, l, step, first, limit);
+    layout::set_form(&mut y, sum, layout::HIDDEN);
+    let last = store(&mut c, &mut y, &mut b, &s, l, NONE, first, limit);
+    layout::set_form(&mut y, last, layout::HIDDEN);
+}
+
+// A loop over a range. Core counts in the source local itself, which the
+// source cannot change. The bounds are evaluated once.
+fn range_loop(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, limit: usize, depth: usize, mode: usize) -> usize uses alloc {
+    let name = next(&s, p);
+    let keyword = next(&s, name);
+    if !ident(&s, name) { return refuse(&mut b, name, scope::RESERVED); }
+    if scope::find_name(&b, &s, name) != NONE { return refuse(&mut b, name, scope::SHADOW); }
+    if !at(&s, keyword, b"in") { return refuse(&mut b, keyword, scope::SYNTAX); }
+    let low = next(&s, keyword);
+    let dots = boundary(&s, low, limit);
+    let high = next(&s, dots);
+    let stop = boundary(&s, high, limit);
+    if !at(&s, dots, b"..") || stop >= limit { return refuse(&mut b, p, scope::SYNTAX); }
+    let mut brace = stop;
+    while brace < limit && at(&s, brace, b"invariant")
+        decreases limit - brace
+    {
+        let after = loop_boundary(&s, next(&s, brace), limit, false);
+        if after <= brace { return refuse(&mut b, brace, scope::CLAUSE); }
+        brace = after;
+    }
+    if brace >= limit || !at(&s, brace, b"{") { return refuse(&mut b, brace, scope::CLAUSE); }
+    let close = shut(&b, &s, brace);
+    if close >= limit { return refuse(&mut b, p, scope::SYNTAX); }
+    // Only the suffix of a single number changes the type.
+    let mut ty = core::USIZE;
+    if next(&s, low) == dots && digit(lex::ch(&s, low)) && scope::literal_type(&s, low) != scope::OPEN { ty = scope::literal_type(&s, low); }
+    if !unsigned(ty) { return refuse(&mut b, low, scope::TYPE); }
+    let names = scope::visible(&b);
+    let end = next(&s, close);
+    mark(&mut y, &b, layout::OPENS, NONE);
+    if expr(&mut c, &mut y, &mut b, &s, low, dots, ty, DEEP) == 0 { return 0; }
+    let from = b.value;
+    if expr(&mut c, &mut y, &mut b, &s, high, stop, ty, DEEP) == 0 { return 0; }
+    let to = b.value;
+    let earlier = value::shadows(&c, &b, &s, name);
+    let l = value::source_local(&mut c, &mut y, &b, &s, name, ty, true, earlier);
+    let start = copy(&mut c, from);
+    let first = value::bind(&mut c, &mut y, &mut b, &s, l, start, p, end);
+    layout::set_form(&mut y, first, layout::HIDDEN);
+    scope::enter_name(&mut b, name, l, true, brace, 0);
+    scope::set_counts(&mut b);
+    let x = add(&mut c, &mut y, &mut b, &s, core::WHILE, p, end);
+    layout::set_form(&mut y, x, layout::COUNTS);
+    layout::set_result(&mut y, x, first);
+    if !loop_clauses(&mut c, &mut y, &mut b, &s, x, stop, brace) { return 0; }
+    let head = core::add_block(&mut c);
+    let body = core::add_block(&mut c);
+    core::set_blocks(&mut c, x, head, body);
+    let block = b.block;
+    let place = b.place;
+    enter(&mut b, head);
+    let less = value::combine(&mut c, &mut y, &mut b, &s, core::LT, core::BOOL, l, to, name, stop);
+    layout::set_form(&mut y, less, layout::HIDDEN);
+    let test = copy(&mut c, b.value);
+    core::set_lhs(&mut c, x, test);
+    enter(&mut b, body);
+    if !round(&mut c, &mut y, &mut b, &s, brace, close, depth, mode, l) { return 0; }
     leave(&mut b, block, place);
-    return next(&s, close);
+    mark(&mut y, &b, layout::CLOSES, NONE);
+    scope::forget(&mut b, names);
+    return end;
 }
 
 // The invariants and the measure of the loop x, in [first, limit).
@@ -988,6 +1140,7 @@ fn body(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, start: 
     b.name = name;
     b.loops = 0;
     b.outside = 0;
+    b.counter = NONE;
     scope::forget(&mut b, 0);
     let count = core::param_count(&c, f);
     let mut i: usize = 0;
@@ -1054,7 +1207,7 @@ fn checks_start(b: &Scope, s: &[u8]) -> usize {
 
 // Read the items of the root and of every module in order. The first pass
 // adds the functions and the second their bodies.
-fn read_items(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], bodies: bool, checks: usize) -> bool uses alloc {
+fn read_items(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], bodies: bool, checks: usize) -> bool uses io, alloc {
     let mut pending = skip(&s, 0);
     let mut p = modules::imports(&b.table, &s, modules::root_items(&s));
     let mut f = core::INTRINSICS;
@@ -1107,8 +1260,9 @@ fn read_items(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], bodies: boo
     return true;
 }
 
-// Check the constant declared at p. Only scalar ones are supported.
-fn constant(b: &mut Scope, s: &[u8], p: usize) -> bool {
+// Check the constant declared at p. Only scalar ones are supported. The
+// seed's checker can also print tables. It prints nothing here.
+fn constant(b: &mut Scope, s: &[u8], p: usize) -> bool uses io {
     let form = next(&s, next(&s, next(&s, p)));
     if at(&s, form, b"[") || scope::type_at(&s, form) == 0 { return refuse(&mut b, p, scope::CONSTANT) != 0; }
     let stop = modules::private_constant(&b.table, &s, p, false);
@@ -1117,7 +1271,7 @@ fn constant(b: &mut Scope, s: &[u8], p: usize) -> bool {
 }
 
 // Build a whole source. On failure b.at and b.why say where and why.
-pub fn program(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8]) -> bool uses alloc {
+pub fn program(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8]) -> bool uses io, alloc {
     if s.len() > 16777216 || !lex::valid_source(&s) { return refuse(&mut b, 0, scope::TOKEN) != 0; }
     let wrong = numbers(&b, &s);
     if wrong != NONE { return refuse(&mut b, wrong, scope::TOKEN) != 0; }

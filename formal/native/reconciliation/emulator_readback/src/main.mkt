@@ -1,0 +1,246 @@
+// Separate the source projection from replay. The Lean checker independently
+// recognizes all four routines, both outcomes and the target list.
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn end_token(text: &[u8], at: usize) -> Option<usize> {
+    if at >= text.len() { return None; }
+    let c = text[at];
+    if c == 45 && at+1 < text.len() && text[at+1] == 62 { return Some(at+2); }
+    if find(b"=(){};,:",&text[at..at+1],0) < 8 { return Some(at+1); }
+    let begin = if c == 36 || c == 39 { at+1 } else { at };
+    let id = std::source_tokens::identifier_at(&text,begin)?;
+    Some(id.end)
+}
+
+fn quoted(out: &mut Writer, token: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&token);
+    put(&mut out,b"\"");
+}
+
+fn tokens(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    let mut comma = false;
+    while pos < text.len() decreases text.len()-pos {
+        let c = text[pos];
+        if c == 32 || (c >= 9 && c <= 13) { pos += 1; continue; }
+        let end = end_token(&text,pos)?;
+        if end <= pos || end > text.len() { return None; }
+        if comma { put(&mut out,b","); }
+        quoted(&mut out,&text[pos..end]);
+        comma = true;
+        pos = end;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Start at column zero. Outcome bodies close at the first column-zero
+// brace. Instantiations end with the entire corresponding wrapper line.
+fn sail(source: &[u8], head: &[u8], tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut start = source.len();
+    let mut stop = source.len();
+    let mut done = false;
+    while pos < source.len() decreases source.len()-pos {
+        let row = line(&source,pos)?;
+        if starts_with(&source[row.start..row.end],&head) {
+            if start != source.len() { return None; }
+            start = row.start;
+            if tail.len() == 0 {
+                if row.end-row.start <= head.len() { return None; }
+                stop = row.end;
+                done = true;
+            } else if !equal(&tail,b"}") && row.end-row.start != head.len() { return None; }
+        } else if !done && start < source.len() && starts_with(&source[row.start..row.end],&tail) {
+            if equal(&tail,b"}") { stop = row.start+1; }
+            else {
+                if row.end-row.start <= tail.len() { return None; }
+                stop = row.end;
+            }
+            done = true;
+        }
+        pos = row.next;
+    }
+    if !done || start >= stop || stop > source.len() { return None; }
+    tokens(&source[start..stop])
+}
+
+fn routine(code: &[u8], spans: &[[usize;4]], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut result_bytes: Vec<u8> = vec_new();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let row = spans[i];
+        if row[0] >= row[1] || row[1] > code.len() { return None; }
+        if equal(&code[row[0]..row[1]],&name) {
+            if result_bytes.len() != 0 || row[2] >= row[3] || row[3] > code.len() { return None; }
+            result_bytes = tokens(&code[row[2]..row[3]])?;
+        }
+    }
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+fn local_id(data: &[u8], offset: usize, prefix: &[u8]) -> Option<u64> uses alloc {
+    let name = string(&data,offset)?;
+    if !starts_with(&name,&prefix) || prefix.len() >= name.len() || name.len()-prefix.len() > 10 { return None; }
+    std::decimal::canonical_u64(&name[prefix.len()..name.len()])
+}
+
+fn labels(out: &mut Writer, data: &[u8], stub: bool) -> Option<()> uses alloc {
+    let t = array_offsets(&data,0)?;
+    if t.len() <= 20 { return None; }
+    if stub {
+        let arg = local_id(&data,t[5],b"zgsz3")?;
+        number(&mut out,arg);
+        put(&mut out,b",");
+    }
+    let binding = local_id(&data,t[14],b"zcbz3")?;
+    let done = local_id(&data,t[9],b"end_function_")?;
+    let escape = local_id(&data,t[11],b"end_block_exception_")?;
+    put(&mut out,b"[");
+    number(&mut out,binding);
+    put(&mut out,b",");
+    number(&mut out,done);
+    put(&mut out,b",");
+    number(&mut out,escape);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn observed(out: &mut Writer, src: &[u8], interface: &[u8], model: &[u8],
+    spans: &[[usize;4]], first: bool) -> Option<()> uses alloc {
+    let head = if first { copy(b"outcome sail_translation_start : ")? } else { copy(b"outcome sail_translation_end : ")? };
+    let inst = if first { copy(b"instantiation sail_translation_start with")? } else { copy(b"instantiation sail_translation_end with")? };
+    let wrapper = if first { copy(b"function start_translation(")? } else { copy(b"function end_translation(")? };
+    let stub = if first { copy(b"zsail_translation_start")? } else { copy(b"zsail_translation_end")? };
+    let name = if first { copy(b"zstart_translation")? } else { copy(b"zend_translation")? };
+    let outcome = sail(&src,&head,b"}")?;
+    let entry = sail(&interface,&inst,&wrapper)?;
+    let body = routine(&model,&spans,&stub)?;
+    let caller = routine(&model,&spans,&name)?;
+    put(&mut out,b"[");
+    labels(&mut out,&body,true)?;
+    put(&mut out,b",");
+    labels(&mut out,&caller,false)?;
+    put(&mut out,b",");
+    put(&mut out,&outcome);
+    put(&mut out,b",");
+    put(&mut out,&entry);
+    put(&mut out,b",");
+    put(&mut out,&body);
+    put(&mut out,b",");
+    put(&mut out,&caller);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn project(common: &[u8], src: &[u8], interface: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let targets = sail(&common,b"$target_set emulator ",b"")?;
+    let spans = std::c_tokens::definition_spans(&model,b"z")?;
+    let mut out = writer();
+    put(&mut out,b"{\"end\":");
+    observed(&mut out,&src,&interface,&model,&spans,false)?;
+    put(&mut out,b",\"start\":");
+    observed(&mut out,&src,&interface,&model,&spans,true)?;
+    put(&mut out,b",\"targets\":");
+    put(&mut out,&targets);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Reparse each token before it goes into a Lean string literal. Embedded
+// quotes, escapes, whitespace and joined tokens have no spelling here.
+fn token_list(out: &mut Writer, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    let values = array_offsets(&data,pos)?;
+    if values.len() > 64 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let token = string(&data,values[i])?;
+        if end_token(&token,0)? != token.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&token);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn label_number(out: &mut Writer, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    let n = std::json_value::unsigned(&data,pos)?;
+    if n >= 10000000000 { return None; }
+    number(&mut out,n);
+    Some(())
+}
+
+fn port(out: &mut Writer, data: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let parts = array_offsets(&data,field(&data,0,&name))?;
+    if parts.len() != 7 { return None; }
+    put(&mut out,b"⟨");
+    label_number(&mut out,&data,parts[0])?;
+    for i in 1usize..3 {
+        if i >= parts.len() { return None; }
+        let locals = array_offsets(&data,parts[i])?;
+        if locals.len() != 3 { return None; }
+        put(&mut out,b",\n  ⟨");
+        for j in 0usize..3 {
+            if j >= locals.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            label_number(&mut out,&data,locals[j])?;
+        }
+        put(&mut out,b"⟩");
+    }
+    for i in 3usize..7 {
+        if i >= parts.len() { return None; }
+        put(&mut out,b",\n  ");
+        token_list(&mut out,&data,parts[i])?;
+    }
+    put(&mut out,b"⟩,\n  ");
+    Some(())
+}
+
+fn witness(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = std::json_object::checked(&raw)?;
+    let mut out = writer();
+    port(&mut out,&data,b"start")?;
+    port(&mut out,&data,b"end")?;
+    token_list(&mut out,&data,field(&data,0,b"targets"))?;
+    let pair = finish(out)?;
+    std::template::render_one(&template,&pair)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let first = read_argument(2,1048576)?;
+    let second = read_argument(3,1048576)?;
+    if equal(&mode,b"witness") { return witness(&first,&second); }
+    if equal(&mode,b"project") {
+        let interface = read_argument(4,1048576)?;
+        let model = read_argument(5,536870912)?;
+        return project(&first,&second,&interface,&model);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid emulator callback source or observation\n"); 1 },
+    }
+}

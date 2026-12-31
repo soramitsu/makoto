@@ -1,5 +1,7 @@
 """Project the execution effects of every target reached from the inner decoders."""
+import argparse
 from collections import Counter
+from pathlib import Path
 from typing import NamedTuple
 import json
 import re
@@ -7,8 +9,7 @@ import sys
 
 from dispatch_audit import DecoderSignatures
 import operand_proofs as proof
-import execution_dimensions as dims
-from execution_dimensions import abi, check, read
+from operand_proofs import abi, check, read
 
 encode = DecoderSignatures.encode
 REPORT = "40cd78e10f0ab03c3768a409df5501ba06f633701a408e3940c8f0fba0800316"
@@ -33,9 +34,9 @@ range vector Elem_set Elem_read Bit Zeros FPZero __UNKNOWN_bits
 
 
 def sources(a):
-    _, doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _, doc = proof.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sigs = json.loads(doc["signatures.json"])
-    prior, labels = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
+    prior, labels = proof.pinned(a.inner/"join",proof.JOIN_REPORT)
     check(prior["signatures"]==abi.REPORT,"unrelated sites")
     sites = json.loads(labels["labels.json"])
     check(len(sites)==11235 and len(sigs)==2573 and
@@ -104,9 +105,13 @@ class Projection(NamedTuple):
     coverage: tuple
 
 
-def projections(names,writes,rows,c):
+def project_terms(names,writes,rows,c):
     packet = proof.serialized([sorted(names),sorted(writes),rows])
-    results = json.loads(flow("terms-c" if c else "terms-s",packet))
+    return flow("terms-c" if c else "terms-s",packet)
+
+
+def projections(names,writes,rows,c):
+    results = json.loads(project_terms(names,writes,rows,c))
     check(len(results)==len(rows),"missing value projection")
     for row in results:
         trace,normalized,casts,wraps,narrow,guards,coverage = proof.freeze(row)
@@ -241,12 +246,11 @@ def programs(pairs):
 
 
 def run_values():
-    import inner_effects
     a = proof.options("Compare the normalized execution computations.",
                       ["packet","arm","inner","graph"])
     sigs,sites,texts,bodies = inputs(a)
-    _,g = dims.pinned(a.graph,REPORT)
-    _,old = dims.pinned(a.inner/"effects",inner_effects.REPORT)
+    _,g = proof.pinned(a.graph,REPORT)
+    _,old = proof.pinned(a.inner/"effects",proof.COUNT_REPORT)
     prior = set(json.loads(old["targets.json"]))
     graphs,index = (json.loads(g[f+".json"]) for f in ("graphs","targets"))
     check(set(index)==set(sigs) and prior<=sigs.keys() and len(prior)==64,"prior coverage")
@@ -259,7 +263,7 @@ def run_values():
     source,symbols,actions,n,terms = programs(pairs)
     files = dict(EffectProgram=(proof.HERE/"EffectProgram.lean").read_text(),EffectValueRows=source)
     report = dict(model=abi.dec.MODEL,signatures=abi.REPORT,join=proof.JOIN_REPORT,
-                  graph=REPORT,prior=inner_effects.REPORT,calls=len(matched),programs=n,
+                  graph=REPORT,prior=proof.COUNT_REPORT,calls=len(matched),programs=n,
                   terms=terms,counts=stats,targets=len(pairs),sources=family,casts=sum(casts.values()),
                   masked=len(widths),changes=len(negative))
     tables = dict(targets={k:x for k,(x,_) in pairs.items()},indices=matched,symbols=symbols,
@@ -288,9 +292,9 @@ def run_words(mode):
     runtime = mode == "runtime"
     paths = ["packet","arm","inner","values"] + ([] if runtime else ["runtime"])
     a = proof.options("Check fixed-width "+mode+" evidence.",paths)
-    _,val = dims.pinned(a.values,VALUE_REPORT)
+    _,val = proof.pinned(a.values,VALUE_REPORT)
     if not runtime:
-        _,run = dims.pinned(a.runtime,RUNTIME_REPORT)
+        _,run = proof.pinned(a.runtime,RUNTIME_REPORT)
     sigs,_,texts,bodies = inputs(a)
     targets = json.loads(val["targets.json"])
     rows = [[k,sigs[k],texts[k],bodies[k]] for k in sorted(targets)]
@@ -320,6 +324,108 @@ def run_words(mode):
     proof.seal(a,plan["report"],files,tables,report,plan["imports"],plan["negative"])
 
 
+RANGE_PROOF = json.loads((proof.HERE/"effect_bounds/proof.json").read_bytes())
+RANGE_REPORT = RANGE_PROOF["report"]
+CONVERSIONS = proof.HERE/"conversion_trials"
+CONVERSION_REPORT = RANGE_PROOF["conversion"]
+
+
+def conversion(mode,patterns,*extra):
+    return proof.run_checker("reconciliation/conversion_trials",[mode],[patterns,*extra])
+
+
+def range_module(patterns):
+    return conversion("lean",proof.serialized(patterns),
+                      (CONVERSIONS/"Prelude.lean.in").read_bytes(),
+                      (CONVERSIONS/"Converted.lean.in").read_bytes()).decode()
+
+
+def conversion_trials(patterns,library=None):
+    if library is None:
+        raw = conversion("trials",patterns)
+    else:
+        raw = conversion("check",patterns,library["sail.c"],library["sail.h"],
+                         (CONVERSIONS/"convert.c.in").read_bytes())
+    header,body = raw.split(b"\n",1)
+    split,ends,inside,outside = json.loads(header)
+    check(0<split<len(body),"conversion trial framing")
+    return body[:split],body[split:],ends,inside,outside
+
+
+def conversions(argv):
+    """Link the LP64 conversion observer or check its pinned archive."""
+    import terminal_boot as runtime
+    p = argparse.ArgumentParser(description=conversions.__doc__)
+    for k in ("packet","ranges","object","gmp"):
+        p.add_argument("--"+k,type=Path,required=k in ("packet","ranges"))
+    p.add_argument("--clang",type=Path,default=Path("/usr/bin/clang"))
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--archive",type=Path)
+    group.add_argument("--out",type=Path)
+    a = p.parse_args(argv)
+    _,rows = proof.pinned(a.ranges,RANGE_REPORT)
+    library = runtime.library(a.packet)
+    runtime.shift_runtime("patch",library["sail.c"])
+    patterns = rows["patterns.json"]
+    driver = (CONVERSIONS/"trial.c.in").read_bytes()
+    raw,answers,endpoints,normal,outside = conversion_trials(patterns,library)
+    if a.out:
+        check(a.object and a.gmp,"supply --object and --gmp")
+        got,exe = runtime.link(library,a.object,a.gmp.resolve(),a.clang.resolve(),driver,raw)
+        check(got==answers,"native conversion mismatch")
+    else:
+        exe = json.loads(read(a.archive/"report.json",1<<16,CONVERSION_REPORT))["exe"]
+    ids = proof.serialized([runtime.OBJECT,exe,runtime.SHIFT_BASE,RANGE_REPORT])
+    meta = conversion("report",patterns,ids,driver)
+    print("LP64",proof.digest(meta),endpoints,"endpoints",normal,"round trips",outside,"outside")
+    if a.out:
+        check(a.out.parent.is_dir(),"missing conversion output directory")
+    proof.publish(a,CONVERSION_REPORT,{"trial.c":driver,"inputs.txt":raw,
+                                      "results.txt":answers,"report.json":meta})
+
+
+def range_tables(total,sigs,targets,c,names,writes,labels,sites):
+    keys = sorted(targets)
+    declarations = []
+    for k in keys:
+        # Object identity is lost when serializing. Count distinct parsed
+        # nodes independently of the symbolic visitor in effect_flow.
+        nodes = [id(q[2]) for q in walk(c[k])
+                 if q[:2]==("call","CONVERT_OF:mach_int:sail_int")]
+        check(len(nodes)==len(set(nodes)),"unvisited cast "+k)
+        declarations.append([k,sigs[k],targets[k],len(nodes)])
+    traces = project_terms(names,writes,[(sigs[k],c[k]) for k in keys],True)
+    packet = proof.serialized([total,declarations,labels,sites])
+    result = proof.run_checker("reconciliation/effect_bounds",["audit"],[packet,traces])
+    header,guards,tables = result.split(b"\n",2)
+    return json.loads(header),guards+b"\n",json.loads(tables)
+
+
+def run_ranges():
+    """Propagate bounds to machine integer narrowing visits in the effect projection."""
+    a = proof.options(run_ranges.__doc__,["packet","arm","inner","values","runtime"])
+    _,r = proof.pinned(a.runtime,RUNTIME_REPORT)
+    _,v = proof.pinned(a.values,VALUE_REPORT)
+    _,join = proof.pinned(a.inner/"join",proof.JOIN_REPORT)
+    targets = json.loads(v["targets.json"])
+    sigs,labels,texts,bodies = inputs(a)
+    tree = a.packet/"inputs/new/arm-v9.4-a"
+    pins = abi.source.pin.arm(tree,"new")[0]["inputs"]
+    sail = [read(tree/name,12<<20,pin).decode() for name,pin in pins]
+    raw = proof.serialized([sail,[bodies[k] for k in targets]])
+    total = json.loads(proof.run_checker("reconciliation/effect_bounds",["inventory"],[raw]))
+    _,c,names,writes,_ = parse(sigs,texts,bodies)
+    facts,guards,tables = range_tables(total,sigs,targets,c,names,writes,labels,
+                                       json.loads(join["sites.json"]))
+    report = dict(values=VALUE_REPORT,runtime=RUNTIME_REPORT,join=proof.JOIN_REPORT,**facts)
+    print(report,flush=True)
+    files = {k:r[k+".lean"].decode() for k in ("EffectProgram","EffectRuntime")}
+    files["EffectRanges"] = (proof.HERE/"EffectRanges.lean").read_text()
+    files["EffectRangeRows"] = range_module(tables["patterns"])
+    proof.seal(a,RANGE_REPORT,files,tables,report,RANGE_PROOF["imports"],RANGE_PROOF["negative"],
+               blobs={"guards.json":guards})
+
+
 JOINT_REPORT = "61f3927dbf9a2d17caf7ef0df65e390cd7f748b5f8d2a7908a0a52aefcf4f066"
 JOINT = "reconciliation/joint_projection"
 
@@ -327,8 +433,7 @@ JOINT = "reconciliation/joint_projection"
 def joint_projection(a):
     """Supply independently regenerated syntax and effect observations to Makoto."""
     import integrated_build as build
-    import integrated_policy as policy
-    import inner_effects as count
+    from integrated_build import Policy as policy
     sigs,calls,labels,decls = sources(a)
     text = {k:decls[k].body for k in sigs}
     model,_,_ = build.inputs(a.packet,a.arm)
@@ -342,14 +447,14 @@ def joint_projection(a):
     print("Identical C definitions",len(json.loads(definitions)),flush=True)
     left,right,ops,writes,omitted = parse(sigs,text,bodies)
     rows,index,folds,checked = evidence(sigs,left,right,ops,writes)
-    earlier = [count.target(k,decls[k],bodies[k],sigs[k]) for k in prior]
+    earlier = [proof.count_target(k,decls[k],bodies[k],sigs[k]) for k in prior]
     pairs,_,_,_,_,matched = compare_values(sigs,keys,ops,writes,left,right,rows,index,calls)
     module,symbols,actions,n,terms = programs(pairs)
-    _,graph = dims.pinned(a.effects/"graph",REPORT)
-    _,old = dims.pinned(a.inner/"effects",count.REPORT)
-    _,values = dims.pinned(a.effects/"values",VALUE_REPORT)
+    _,graph = proof.pinned(a.effects/"graph",REPORT)
+    _,old = proof.pinned(a.inner/"effects",proof.COUNT_REPORT)
+    _,values = proof.pinned(a.effects/"values",VALUE_REPORT)
     parents = dict(build=build.REPORT,policy=policy.REPORT,signatures=abi.REPORT,
-                   labels=proof.JOIN_REPORT,graph=REPORT,values=VALUE_REPORT,counts=count.REPORT)
+                   labels=proof.JOIN_REPORT,graph=REPORT,values=VALUE_REPORT,counts=proof.COUNT_REPORT)
     report = proof.run_checker(JOINT,["report"],[
         proof.serialized(parents),definitions,labels["labels.json"],
         proof.serialized([rows,index,folds,checked,omitted,sorted(writes),earlier]),
@@ -365,6 +470,11 @@ if __name__=="__main__":
     if sys.argv[1:2]==["--run-values"]:
         del sys.argv[1]
         run_values()
+    elif sys.argv[1:2]==["--run-ranges"]:
+        del sys.argv[1]
+        run_ranges()
+    elif sys.argv[1:2]==["--conversion"]:
+        conversions(sys.argv[2:])
     elif sys.argv[1:2]==["--joint"]:
         del sys.argv[1]
         a = proof.options("Compare execution projections across both builds.",["packet","arm","effects","inner"])

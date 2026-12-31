@@ -6,9 +6,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/isa_checks
+    bin="$dir/isa_checks"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -19,17 +18,17 @@ digest() {
 }
 
 cd "$dir"
-"$bin" changes >changes
-test "$(digest changes)" = 928114b506db9a16ad23b4b22f57d59bfb8a1a2b9b1154ee2433da6f5800face
+"$bin" changes >changes.json
+test "$(digest changes.json)" = 928114b506db9a16ad23b4b22f57d59bfb8a1a2b9b1154ee2433da6f5800face
 
 check() {
     suite=$1
     if [ "$suite" = relocated ]; then
-        "$bin" requests "$suite" "$here/summary.json" >requests
+        "$bin" requests "$suite" "$here/summary.json" >requests.json
     else
-        "$bin" requests "$suite" >requests
+        "$bin" requests "$suite" >requests.json
     fi
-    test "$(digest requests)" = "$3"
+    test "$(digest requests.json)" = "$3"
     "$bin" check "$suite" "$here/$suite.json" >out
     test "$(cat out)" = "{\"suite\":\"$suite\",\"observations\":$2}"
     sed "$4" "$here/$suite.json" | tr -d '\n' >altered
@@ -52,3 +51,48 @@ printf '[]' >short
 if "$bin" requests relocated short >out 2>error; then exit 1; fi
 test ! -s out
 echo 'Checked 210 ARM64 observations and 13 instruction edits.'
+
+# Parse the real SMT-LIB in the live safety comparison. The offline
+# fixture also exercises failed, missing, vacuous and unknown verdicts.
+refuse() {
+    status=0
+    "$bin" "$@" >partial 2>err || status=$?
+    test "$status" = 1
+    test ! -s partial
+}
+"$bin" span-queries >spans
+test "$(digest spans)" = f6e38bf4cea05c884014f3fac3a0bfb67e62770f96639ba90980746e3baa0895
+observations=$here/fixtures/access.json
+jq '.[2]' "$observations" >verdicts
+"$bin" span-result verdicts >names
+jq -c . names >formatted
+jq -c '.[-1]' "$here/safety.json" | cmp - formatted
+for edit in 'del(.[1])' '.[4][0]="unsat"' '.[0][0]="unknown"' '.[6][1]="sat"' '.[7][1]="unknown"'; do
+    jq "$edit" verdicts >bad
+    refuse span-result bad
+done
+
+gzip -dc "$here/fixtures/bodies.gz" >combined
+head -c 3956 combined >"batch"
+tail -c 1432 combined | head -c 308 >adapter
+tail -c 1124 combined >closure
+"$bin" access-edits batch adapter closure >changes.json
+test "$(digest changes.json)" = 35f181a8a3abf141fc95d3d769e81a9658a1c2bb6ff9a8d4e366225f5027a059
+jq -r '.[] | "\(.[0]) \(.[1])"' changes.json >sites
+while read -r body pc; do
+    cp "$body" save
+    printf '\000\000\000\000' | dd of="$body" bs=1 seek=$((pc*4)) conv=notrunc 2>/dev/null
+    refuse access-edits batch adapter closure
+    mv save "$body"
+done <sites
+"$bin" access-report batch "$observations" >observed
+test "$(digest observed)" = f62badbcd472b7f9514cf7afb31bb897e33ab7ad3469a6af3e12e8dcf3ef3ac4
+jq '.[0:5]' "$observations" >plain
+"$bin" access-report batch plain >observed
+test "$(digest observed)" = 23584a7aeb434563adaeeaa5a34afbc7a38e274e948454b4179b46b819c3952d
+for edit in '.[5][0]=null' '.[5][14]="other"' '.[5][4]+=" unknown"' 'del(.[5][1])' \
+            '.[3].words=988' '.[4].words=357' '.[2][5][1]="sat"'; do
+    jq "$edit" "$observations" >bad
+    refuse access-report batch bad
+done
+echo 'Checked eight span verdicts, seventeen edit sites and both access report modes.'

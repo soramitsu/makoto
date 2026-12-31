@@ -1,0 +1,199 @@
+use std::byte_pattern::search;
+use std::byte_pattern::full_match;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+
+fn symbol(names: &mut Pool, name: &[u8]) -> Option<u64> uses alloc {
+    if name.len() < 2 || name[0] != 122 { return None; }
+    let id = intern(&mut names,&name)?;
+    Some(id as u64)
+}
+
+fn literal(s: &[u8]) -> Option<u64> {
+    if s.len() > 2 && starts_with(&s,b"0x") { return std::hex::parse_u64(&s[2..s.len()]); }
+    if s.len() > 2 && starts_with(&s,b"0b") { return std::bit_text::parse_u64(&s[2..s.len()]); }
+    canonical_u64(&s)
+}
+
+fn parse(names: &mut Pool, line: &[u8]) -> Option<[u64;5]> uses alloc {
+    if line.len() == 0 || equal(&line,b"{") || equal(&line,b"}") ||
+       starts_with(&line,b"bool ") || starts_with(&line,b"uint64_t ") ||
+       starts_with(&line,b"RECREATE(") || starts_with(&line,b"CONVERT_OF(") {
+        return Some([0u64;5]);
+    }
+    if starts_with(&line,b"__label__ ") { return Some([8u64,0,0,0,0]); }
+    if starts_with(&line,b"if (") || starts_with(&line,b"} else {") {
+        let test = starts_with(&line,b"if (");
+        let final_test = starts_with(&line,b"if (!(");
+        let args = if final_test { full_match(&line,b"if (!(@w@)) {")? }
+                   else if test { full_match(&line,b"if (@w@) {")? }
+                   else { full_match(&line,b"} else {  @w@ = false;  }")? };
+        if args.len() != 1 { return None; }
+        let key = symbol(&mut names,&args[0])?;
+        let kind = if final_test { 7u64 } else if test { 3u64 } else { 4u64 };
+        return Some([kind,key,0,0,0]);
+    }
+    let m = std::byte_pattern::match_at(&line,b"@w@ = ",0)?;
+    if m.captures.len() != 1 || m.end >= line.len() { return None; }
+    let rhs = std::bytes::copy(&line[m.end..line.len()])?;
+    let lhs = symbol(&mut names,&m.captures[0])?;
+    if starts_with(&rhs,b"(safe_rshift(") {
+        let a = full_match(&rhs,b"(safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)));")?;
+        if a.len() != 3 { return None; }
+        let src = symbol(&mut names,&a[1])?;
+        return Some([1u64,lhs,src,canonical_u64(&a[0])?,canonical_u64(&a[2])?]);
+    }
+    if starts_with(&rhs,b"(") {
+        let a = full_match(&rhs,b"(@w@ == UINT64_C(@w@));")?;
+        if a.len() != 2 { return None; }
+        let src = symbol(&mut names,&a[0])?;
+        return Some([2u64,lhs,src,literal(&a[1])?,0]);
+    }
+    if starts_with(&rhs,b"lt(") {
+        full_match(&rhs,b"lt(zSEE, z@w@);")?;
+        return Some([6u64,lhs,0,0,0]);
+    }
+    let a = full_match(&rhs,b"@w@;")?;
+    if a.len() != 1 { return None; }
+    let src = symbol(&mut names,&a[0])?;
+    Some([5u64,lhs,src,0,0])
+}
+
+pub fn guard(body: &[u8], tag: u64) -> Option<Vec<u8>> {
+    let start = search(&body,b"z@w@ = zmergez3var.ztup1;",0)?;
+    let mut names = pool();
+    if start.start < start.end {
+        let word = std::byte_fields::identifier(&body,start.start)?;
+        if word.start != start.start { return None; }
+        symbol(&mut names,&body[word.start..word.end])?;
+    }
+    let mut pos = start.end;
+    let mut ops = writer();
+    let mut first = true;
+    while pos < body.len()
+        decreases body.len()-pos
+    {
+        let item = std::byte_fields::text_line(&body,pos)?;
+        pos = item.next;
+        let line = std::bytes::copy(&body[item.start..item.end])?;
+        let span = std::byte_fields::trim_ascii(&line);
+        let text = std::bytes::copy(&line[span.start..span.end])?;
+        let parsed = parse(&mut names,&text);
+        let op = match parsed {
+            Some(o) => o,
+            None => {
+                let quoted = std::json_string::encode(&text)?;
+                if !first { put(&mut ops,b","); }
+                put(&mut ops,b"[9,"); put(&mut ops,&quoted); put(&mut ops,b"]");
+                break;
+            },
+        };
+        if op[0] == 0 { continue; }
+        if !first { put(&mut ops,b","); }
+        first = false;
+        put(&mut ops,b"[");
+        for j in 0usize..5 {
+            if j > 0 { put(&mut ops,b","); }
+            number(&mut ops,op[j]);
+        }
+        put(&mut ops,b"]");
+        if op[0] == 7 || op[0] == 8 { break; }
+    }
+    let data = finish(ops)?;
+    let mut out = writer();
+    put(&mut out,b"["); number(&mut out,tag);
+    put(&mut out,b","); number(&mut out,size(&names) as u64);
+    put(&mut out,b",["); put(&mut out,&data); put(&mut out,b"]]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}
+
+struct Tables {
+    names: Pool,
+    labels: Writer,
+    tests: Writer,
+}
+
+fn group(t: &mut Tables, body: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    let mut leaves = pool();
+    while pos < body.len()
+        decreases body.len()-pos
+    {
+        let cut = search(&body,b"\ncase_@d@: ;\n",pos)?;
+        if cut.end <= pos || cut.start < pos || cut.start > body.len() { return None; }
+        let clause = std::bytes::copy(&body[pos..cut.start])?;
+        pos = cut.end;
+        let call = search(&clause,b"= zdecode_@w@(",0)?;
+        if call.start == call.end { continue; }
+        if call.end <= call.start || call.end-call.start < 4 || call.end > clause.len() { return None; }
+        let rest = search(&clause,b"= zdecode_@w@(",call.end)?;
+        if rest.start != rest.end { return None; }
+        let name = std::bytes::copy(&clause[call.start+2..call.end-1])?;
+        let n = size(&t.names);
+        let id = intern(&mut t.names,&name)?;
+        if n != id { return None; }
+        intern(&mut leaves,&name)?;
+        let see = search(&clause,b"&zSEE, INT64_C(@d@)",0)?;
+        if see.captures.len() != 1 || see.start > clause.len() ||
+           find(&clause,b"goto case_",0) >= see.start { return None; }
+        let tag = canonical_u64(&see.captures[0])?;
+        let packet = guard(&clause[0..see.start],tag)?;
+        if n != 0 { put(&mut t.labels,b","); put(&mut t.tests,b","); }
+        put(&mut t.labels,b"[\""); put(&mut t.labels,&name);
+        put(&mut t.labels,b"\","); number(&mut t.labels,tag); put(&mut t.labels,b"]");
+        put(&mut t.tests,&packet);
+    }
+    let mut i = 0usize;
+    while i < body.len()
+        decreases body.len()-i
+    {
+        let id = match std::byte_fields::prefixed_identifier(&body,i,b"zdecode_") {
+            Some(s) => s, None => { break; },
+        };
+        if id.start >= id.end || id.end > body.len() || id.end <= i { return None; }
+        locate(&leaves,&body[id.start..id.end])?;
+        i = id.end;
+    }
+    Some(())
+}
+
+pub fn project(model: &[u8], whole: bool) -> Option<Vec<u8>> {
+    let mut tables = Tables { names:pool(), labels:writer(), tests:writer() };
+    if whole {
+        let spans = catalog::functions(&model)?;
+        for i in 0usize..spans.len() {
+            if i >= spans.len() { return None; }
+            let row = spans[i];
+            if row[0] >= row[1] || row[1] > model.len() { return None; }
+            if !starts_with(&model[row[0]..row[1]],b"z__DecodeA64_") { continue; }
+            if row[2] >= row[3] || row[3] > model.len() { return None; }
+            group(&mut tables,&model[row[2]..row[3]])?;
+        }
+        if size(&tables.names) != 2812 { return None; }
+    } else {
+        group(&mut tables,&model)?;
+        if size(&tables.names) == 0 { return None; }
+    }
+    let labels = std::byte_writer::take(&mut tables.labels)?;
+    let tests = std::byte_writer::take(&mut tables.tests)?;
+    let mut out = writer();
+    put(&mut out,b"[["); put(&mut out,&labels); put(&mut out,b"],[");
+    put(&mut out,&tests); put(&mut out,b"]]");
+    let value = finish(out)?;
+    if value.len() == 0 { return None; }
+    Some(value)
+}

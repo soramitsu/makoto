@@ -46,7 +46,7 @@ reader checks that admission is consistent across all four seeds.
 To reproduce the archived hardware digest from a local capture, the
 comparison fixture substituted the recorded CPU's SIGILL behavior for
 96 BF16 and 84 I8MM observations that succeeded on the local CPU. The
-[driver](../concrete_vector.py) retains the original digest check
+[driver](../integrated_float_trials.py) retains the original digest check
 and rejected the unaltered local capture. Both implementations agreed
 on 2,341 admitted selectors, 1,079 rejections, all 1,363,440 bytes of
 decisions and requests, and another 2,000 varied extension cases. They

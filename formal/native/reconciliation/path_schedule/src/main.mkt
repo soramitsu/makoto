@@ -1,0 +1,284 @@
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+fn pair(doc: &[u8], at: usize) -> Option<usize> uses alloc {
+    let vars = array_offsets(&doc,at)?;
+    if vars.len() != 2 { return None; }
+    let x = unsigned(&doc,vars[0])?;
+    let y = unsigned(&doc,vars[1])?;
+    if x > 256 || y > 256 { return None; }
+    if y == x+1 { return Some(x as usize); }
+    if x == y+1 { return Some(y as usize); }
+    None
+}
+
+// The solver supplies the free variables of each simplified term.
+// Return each expected comparison's index in the same order so that
+// Z3 can check the value of the term against that exact comparison.
+fn pairs(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let terms = array_offsets(&doc,0)?;
+    let mut seen = [false;256];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let index = match pair(&doc,terms[i]) { Some(k) => k, None => 256usize, };
+        if index >= 256 || seen[index] {
+            eprint_bytes(b"unexpected or duplicate selector term\n");
+            return None;
+        }
+        seen[index] = true;
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,index as u64);
+    }
+    if terms.len() != 256 { eprint_bytes(b"missing selector term\n"); return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Destinations are byte displacements from the batch entry in the
+// original, unslid address space. At a fork, follow fallthrough first.
+fn successors(doc: &[u8]) -> Option<Vec<[usize;2]>> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 989 { return None; }
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for pc in 0usize..989usize {
+        if pc >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[pc])?;
+        if row.len() > 2 { return None; }
+        for i in 0usize..row.len() {
+            if i >= row.len() { return None; }
+            let offset = signed(&doc,row[row.len()-1-i])?;
+            if offset < 0 || offset >= 3956 || offset%4 != 0 { return None; }
+            let dst = (offset as usize)/4;
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[pc,dst]);
+        }
+    }
+    Some(edges)
+}
+
+#[derive(Copy)]
+struct Path {
+    root: usize,
+    end: i64,
+    ordinal: usize,
+    offset: usize,
+    stop: usize,
+}
+
+fn name(root: usize, ordinal: usize, end: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,root as u64);
+    put(&mut out,b"-");
+    number(&mut out,ordinal as u64);
+    put(&mut out,b"-");
+    if end == -1 { put(&mut out,b"return"); }
+    else { integer(&mut out,end); }
+    finish(out)
+}
+
+fn push(steps: &mut Vec<usize>, pc: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut steps,1);
+    if !room { return None; }
+    vec_push(&mut steps,pc);
+    Some(())
+}
+
+fn resume(a: &[usize], b: &[usize]) -> Option<usize> {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return None; }
+        if a[i] != b[i] { return Some(i+1); }
+    }
+    None
+}
+
+// A deferred branch already has the state after executing the fork.
+// Only send the suffix after that fork to the symbolic evaluator.
+fn route(edges: &[[usize;2]], paths: &std::graph::EdgePaths, root: usize,
+         ordinal: usize, steps: &mut Vec<usize>) -> Option<Path> uses alloc
+{
+    if ordinal >= paths.ends.len() { return None; }
+    let lo = if ordinal == 0 { 0usize } else { paths.ends[ordinal-1] };
+    let hi = paths.ends[ordinal];
+    if lo > hi || hi > paths.indices.len() { return None; }
+    let offset = steps.len();
+    let mut pc = root;
+    let mut begin = lo;
+    if ordinal > 0 {
+        let prior = if ordinal == 1 { 0usize } else { paths.ends[ordinal-2] };
+        if prior > lo { return None; }
+        let shared = resume(&paths.indices[prior..lo],&paths.indices[lo..hi])?;
+        if shared > hi-lo { return None; }
+        begin = lo+shared;
+    }
+    for i in lo..hi {
+        if i >= paths.indices.len() { return None; }
+        let index = paths.indices[i];
+        if index >= edges.len() { return None; }
+        let edge = edges[index];
+        if edge[0] != pc { return None; }
+        if i >= begin { push(&mut steps,pc)?; }
+        pc = edge[1];
+    }
+    let mut end = -1i64;
+    if lo != hi && (pc == 84 || pc == 761 || pc == 805) {
+        end = pc as i64;
+    } else {
+        push(&mut steps,pc)?;
+    }
+    Some(Path { root:root, end:end, ordinal:ordinal, offset:offset, stop:steps.len() })
+}
+
+fn schedule(edges: &[[usize;2]], steps: &mut Vec<usize>) -> Option<Vec<Path>> uses alloc,io {
+    let mut all: Vec<Path> = vec_new();
+    let mut seen = [false;989];
+    let roots = [0usize,84,761,805];
+    for k in 0usize..4usize {
+        let root = roots[k];
+        let paths = std::graph::edge_paths(989,&edges,root,&roots[1..4],60)?;
+        for i in 0usize..paths.ends.len() {
+            let path = route(&edges,&paths,root,i,&mut steps)?;
+            for j in path.offset..path.stop {
+                if j >= steps.len() { return None; }
+                let pc = steps[j];
+                if pc >= 989 { return None; }
+                seen[pc] = true;
+            }
+            if all.len() >= 60 { return None; }
+            let room = vec_try_reserve(&mut all,1);
+            if !room { return None; }
+            vec_push(&mut all,path);
+        }
+    }
+    if all.len() != 60 { return None; }
+    for pc in 0usize..989usize {
+        if !seen[pc] { return None; }
+    }
+    Some(all)
+}
+
+fn plan(paths: &[Path], steps: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,paths[i].root as u64);
+        put(&mut out,b",");
+        integer(&mut out,paths[i].end);
+        put(&mut out,b",\"");
+        let key = name(paths[i].root,paths[i].ordinal,paths[i].end)?;
+        put(&mut out,&key);
+        put(&mut out,b"\",[");
+        let start = paths[i].offset;
+        for j in start..paths[i].stop {
+            if j >= steps.len() { return None; }
+            if j > start { put(&mut out,b","); }
+            number(&mut out,steps[j] as u64);
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Emit each ordered cut pair at its first occurrence, as in the
+// verification transcript. Count parallel continuations separately.
+fn counts(paths: &[Path]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let root = paths[i].root;
+        let end = paths[i].end;
+        let mut count = 0u64;
+        let mut first = true;
+        for j in 0usize..paths.len() {
+            if j >= paths.len() { return None; }
+            if paths[j].root == root && paths[j].end == end {
+                if j < i { first = false; break; }
+                if count == u64::MAX { return None; }
+                count += 1;
+            }
+        }
+        if first {
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            number(&mut out,root as u64);
+            put(&mut out,b"->");
+            integer(&mut out,end);
+            put(&mut out,b"\":");
+            number(&mut out,count);
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn digest(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&doc,pos)?;
+    if text.len() != 64 || !std::hex::is_lowercase(&text) { return None; }
+    Some(text)
+}
+
+fn report(paths: &[Path], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 60 || paths.len() != 60 { return None; }
+    let total = counts(&paths)?;
+    let mut out = writer();
+    put(&mut out,b"{\"words\":989,\"paths\":");
+    put(&mut out,&total);
+    put(&mut out,b",\"certificates\":{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= paths.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let key = string(&doc,row[0])?;
+        let expected = name(paths[i].root,paths[i].ordinal,paths[i].end)?;
+        if !equal(&key,&expected) { return None; }
+        let problem = digest(&doc,row[1])?;
+        let evidence = digest(&doc,row[2])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":[\"");
+        put(&mut out,&problem);
+        put(&mut out,b"\",\"");
+        put(&mut out,&evidence);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"},\"rup\":60,\"selector_pairs\":256}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let raw = std::file_args::read_argument(2,1048576)?;
+    let doc = std::json_text::compact(&raw)?;
+    if equal(&mode,b"pairs") { return pairs(&doc); }
+    let edges = successors(&doc)?;
+    let mut steps: Vec<usize> = vec_new();
+    let paths = schedule(&edges,&mut steps)?;
+    if equal(&mode,b"plan") { return plan(&paths,&steps); }
+    if equal(&mode,b"report") {
+        let evidence = std::file_args::read_argument(3,1048576)?;
+        let receipts = std::json_text::compact(&evidence)?;
+        return report(&paths,&receipts);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

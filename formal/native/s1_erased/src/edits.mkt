@@ -1,0 +1,63 @@
+// Every control starts with a fresh parse of the unmodified Core. The
+// observer receives only the sorted JSON, never the edit number.
+use std::json_pointer::resolve;
+use std::json_edit::replace_at;
+use std::json_value::encoded;
+use std::template::render_one;
+
+fn arms(doc: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let f = resolve(&doc,0,b"/fns/5")?;
+    let body = resolve(&doc,f,b"/body")?;
+    if std::json::count(&doc,body)? != 3 { return None; }
+    let branch = resolve(&doc,body,b"/0/kind/Ghost/If")?;
+    let assertion = resolve(&doc,body,b"/1/kind/Ghost/AssertBy")?;
+    if n == 0 { return replace_at(&doc,body,b"/2/kind/Return/value/Const/Bool",b"false"); }
+    if n == 1 { return replace_at(&doc,f,b"/ensures",b"[]"); }
+    if n == 2 {
+        let cond = encoded(&doc,resolve(&doc,branch,b"/cond")?)?;
+        let first = encoded(&doc,resolve(&doc,f,b"/ensures/0")?)?;
+        let goal = std::json_edit::set_member(&first,0,b"prop",&cond)?;
+        let pre = render_one(b"[@0@]",&goal)?;
+        return replace_at(&doc,f,b"/requires",&pre);
+    }
+    if n == 3 { return replace_at(&doc,f,b"/params/0/mode",b"\"Ref\""); }
+    if n == 4 { return replace_at(&doc,f,b"/locals/0/ghost",b"true"); }
+    if n == 5 { return replace_at(&doc,f,b"/ret",b"{\"Int\":\"U32\"}"); }
+    if n == 6 { return std::json_edit::remove_item(&doc,body,2); }
+    if n == 7 {
+        let a = resolve(&doc,body,b"/1")?;
+        let b = resolve(&doc,body,b"/2")?;
+        return std::json_edit::swap_values(&doc,a,b);
+    }
+    if n == 8 { return replace_at(&doc,branch,b"/cond/kind/Binary/0",b"\"Lt\""); }
+    if n == 9 { return replace_at(&doc,assertion,b"/prop/kind/Binary/0",b"\"And\""); }
+    if n == 10 { return replace_at(&doc,0,b"/lemmas/0/requires/0/prop/kind/Binary/2/kind/Int",b"\"2\""); }
+    if n == 11 { return replace_at(&doc,0,b"/lemmas/0/ensures/0/prop/kind/Binary/0",b"\"Lt\""); }
+    if n == 12 { return replace_at(&doc,branch,b"/then_steps/0/kind/LemmaCall/lemma",b"1"); }
+    let other = encoded(&doc,resolve(&doc,branch,b"/else_steps/0")?)?;
+    let steps = render_one(b"[@0@]",&other)?;
+    replace_at(&doc,assertion,b"/steps/0/kind/If/else_steps",&steps)
+}
+
+fn interleaved(doc: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let body = resolve(&doc,0,b"/fns/5/body")?;
+    let branch = resolve(&doc,body,b"/1/kind/Ghost/If")?;
+    let assertion = resolve(&doc,body,b"/3/kind/Ghost/AssertBy")?;
+    if n == 0 { return replace_at(&doc,branch,b"/cond/kind/Binary/0",b"\"Lt\""); }
+    if n == 1 { return replace_at(&doc,branch,b"/then_steps/0/kind/LemmaCall/lemma",b"9"); }
+    if n == 2 { return replace_at(&doc,assertion,b"/prop/kind/Binary/0",b"\"And\""); }
+    if n == 3 {
+        return replace_at(&doc,body,b"/2/kind/If/then_block/0/kind/Ghost/Assert/prop/kind",b"{\"Bool\":false}");
+    }
+    if n == 4 { return replace_at(&doc,0,b"/lemmas/0/ensures/0/prop/kind/Binary/0",b"\"Lt\""); }
+    if n == 5 { return replace_at(&doc,0,b"/fns/5/ensures",b"[]"); }
+    if n == 6 { return replace_at(&doc,body,b"/6/kind/Return/value/Const/Bool",b"false"); }
+    replace_at(&doc,body,b"/5/kind/If/then_block/0/kind/Return/value/Const/Bool",b"false")
+}
+
+pub fn change(raw: &[u8], mixed: bool, n: usize) -> Option<Vec<u8>> {
+    if n >= 14 || (mixed && n >= 8) { return None; }
+    let doc = std::json_object::checked(&raw)?;
+    let edited = if mixed { interleaved(&doc,n)? } else { arms(&doc,n)? };
+    std::json_order::sorted_ascii(&edited)
+}

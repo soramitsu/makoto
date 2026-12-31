@@ -1,0 +1,241 @@
+// Bind each transitive frame dependency before the host opens the Lean files.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::encoded;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::select_fields;
+use std::json_members::omit_fields;
+use std::json_members::overlay;
+
+fn matches(d: &[u8], a: usize, b: usize, name: &[u8]) -> bool {
+    same(&d,field(&d,a,&name),field(&d,b,&name))
+}
+
+fn check_receipt(d: &[u8], ids: usize, report: usize, hashes: usize, key: &[u8]) -> Option<()> {
+    let entry = field(&d,0,&key);
+    let table = field(&d,report,b"receipts");
+    if !matches(&d,hashes,table,&key) || !matches(&d,ids,entry,b"image_sha256")
+        || (field(&d,entry,b"core") < d.len() && !matches(&d,ids,entry,b"core"))
+        || (field(&d,entry,b"ofuda") < d.len() && !matches(&d,ids,entry,b"ofuda")) { return None; }
+    Some(())
+}
+
+fn caller(d: &[u8], outer: usize, hashes: usize) -> Option<()> uses alloc {
+    let receipts = field(&d,outer,b"receipts");
+    let anchors = select_fields(&d,outer,b"[\"core\",\"image_sha256\",\"ofuda\"]")?;
+    let selected = select_fields(&d,receipts,b"[\"headers\",\"primitives\",\"writers\",\"word\",\"success\"]")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"receipts",&selected,false)?;
+    let patch = object(&fields)?;
+    let expected = overlay(&anchors,&patch)?;
+    let actual = encoded(&d,field(&d,0,b"caller"))?;
+    let native = field(&d,0,b"native_frame");
+    if !equal(&expected,&actual) || !matches(&d,field(&d,native,b"entries"),field(&d,outer,b"entries"),b"frame::seal_frame") {
+        return None;
+    }
+    let mut entries: Vec<u8> = vec_new();
+    add_value(&mut entries,b"frame",&d,field(&d,hashes,b"caller"))?;
+    add_value(&mut entries,b"public_writers",&d,field(&d,receipts,b"success"))?;
+    add_value(&mut entries,b"native_crc",&d,field(&d,receipts,b"native_crc"))?;
+    let links = object(&entries)?;
+    let dependencies = encoded(&d,field(&d,native,b"dependencies"))?;
+    if !equal(&links,&dependencies) { return None; }
+    Some(())
+}
+
+pub fn inputs(d: &[u8]) -> Option<()> {
+    if d.len() == 0 { return None; }
+    let outer = field(&d,0,b"outer");
+    let expected = omit_fields(&d,outer,b"[\"proof_directory\"]")?;
+    let inner = encoded(&d,field(&d,0,b"inner"))?;
+    let ids = field(&d,0,b"ids");
+    let prepared = field(&d,0,b"prepared");
+    let signed = field(&d,0,b"signed");
+    if !equal(&inner,&expected) || !same(&d,signed,field(&d,outer,b"source"))
+        || !same(&d,signed,field(&d,prepared,b"signed"))
+        || !matches(&d,ids,outer,b"image_sha256") || !matches(&d,ids,prepared,b"image_sha256")
+        || !matches(&d,ids,outer,b"core") || !matches(&d,ids,outer,b"ofuda") || !matches(&d,ids,outer,b"definitions")
+        || !is_value(&d,field(&d,field(&d,outer,b"entries"),b"frame::seal_frame"),b"\"Norito.Release.FrameSuccess.sealNative\"")
+        || !is_value(&d,field(&d,prepared,b"theorem"),b"\"Norito.Release.PreparedSeal.encodePrepared\"")
+        || !is_value(&d,field(&d,prepared,b"library_theorem"),b"\"Norito.Release.PreparedSeal.encode\"") {
+        return None;
+    }
+    let hashes = field(&d,0,b"hashes");
+    check_receipt(&d,ids,outer,hashes,b"native_frame")?;
+    check_receipt(&d,ids,outer,hashes,b"native_crc")?;
+    check_receipt(&d,ids,outer,hashes,b"writers")?;
+    check_receipt(&d,ids,outer,hashes,b"headers")?;
+    check_receipt(&d,ids,outer,hashes,b"word")?;
+    check_receipt(&d,ids,outer,hashes,b"primitives")?;
+    check_receipt(&d,ids,outer,hashes,b"success")?;
+    if !same(&d,field(&d,hashes,b"physical"),field(&d,field(&d,0,b"writers"),b"physical_receipt_sha256")) {
+        return None;
+    }
+    caller(&d,outer,hashes)
+}
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&folder,&name) {
+        Ok(p) => Some(p),
+        Err(_) => None,
+    }
+}
+
+fn hash(root: &[u8], sub: &[u8], name: &[u8]) -> Option<[u8;64]> uses fs,alloc {
+    let dir = path(&root,&sub)?;
+    let file = path(&dir,&name)?;
+    match std::file_snapshot::digest(&file,0x1fffffffffffffff) {
+        Ok(d) => Some(d.hash),
+        Err(_) => None,
+    }
+}
+
+// A writer can share a name with a downstream module. Check the hidden
+// source before accepting the replacement in the native frame receipt.
+fn shadowed(root: &[u8], d: &[u8], layer: usize, native: usize, folder: &[u8]) -> Option<()> uses fs,alloc {
+    let modules = member_offsets(&d,layer)?;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&d,modules[i].key)?;
+        if field(&d,native,&name) < d.len() {
+            let rel = std::lean_tokens::module_path(&name)?;
+            let digest = hash(&root,&folder,&rel)?;
+            let expected = string(&d,field(&d,modules[i].value,b"source"))?;
+            if !equal(&digest,&expected) { return None; }
+        }
+    }
+    Some(())
+}
+
+struct Sources {
+    native: usize,
+    objects: usize,
+    crc: usize,
+    crc_objects: usize,
+    crc_image: usize,
+    success: usize,
+    writers: usize,
+    native_word: usize,
+    word: usize,
+    primitive: usize,
+    header: usize,
+    plain: usize,
+    padded: usize,
+}
+
+fn sources(d: &[u8]) -> Sources {
+    let native = field(&d,0,b"native_frame");
+    let crc = field(&d,0,b"native_crc");
+    let word = field(&d,0,b"word");
+    let paths = field(&d,field(&d,0,b"physical"),b"paths");
+    Sources {
+        native:field(&d,native,b"modules"), objects:field(&d,native,b"module_sha256"),
+        crc:field(&d,crc,b"modules"), crc_objects:field(&d,crc,b"module_sha256"), crc_image:field(&d,crc,b"machine_sha256"),
+        success:field(&d,field(&d,0,b"success"),b"modules"), writers:field(&d,field(&d,0,b"writers"),b"modules"),
+        word:field(&d,word,b"proof"), native_word:field(&d,word,b"native"),
+        primitive:field(&d,0,b"primitives"), header:field(&d,0,b"headers"),
+        plain:field(&d,paths,b"Plain"), padded:field(&d,paths,b"Padded"),
+    }
+}
+
+fn generated(name: &[u8]) -> bool {
+    starts_with(&name,b"Makoto.") || starts_with(&name,b"audit.")
+    || std::byte_fields::contains_word(b"FramePrimitiveProjection Flow GuardModel LinkRegister LinkSlotMemory CrcCopySlotModel CrcCopyVector HeaderWire FrameSuccessParts MakotoPkg.Defs",&name)
+    || std::byte_fields::contains_word(b"FrameSuccessCrc FrameSuccessCalls FrameSuccessPhysical FrameSuccessLink FrameSealActions FrameCopyActions FrameSealAdmission FrameCopyAdmission",&name)
+}
+
+fn assertion(out: &mut Vec<u8>, name: &[u8], d: &[u8], cnf: usize, lrat: usize) -> Option<()> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"cnf",&d,cnf)?;
+    add_value(&mut fields,b"lrat",&d,lrat)?;
+    let pair = object(&fields)?;
+    add(&mut out,&name,&pair,false)
+}
+
+fn check(d: &[u8], sources: &Sources, work: &[u8], name: &[u8], identity: usize, sat: &mut Vec<u8>) -> Option<()> uses fs,alloc {
+    let mut obj = field(&d,sources.objects,&name);
+    if field(&d,sources.crc_objects,&name) < d.len() { obj = field(&d,sources.crc_objects,&name); }
+    if equal(&name,b"Crc64Image") { obj = sources.crc_image; }
+    if obj < d.len() && !same(&d,obj,field(&d,identity,b"object_sha256")) { return None; }
+    let observed = field(&d,identity,b"source_sha256");
+    let mut source = field(&d,sources.crc,&name);
+    let mut entry = field(&d,sources.success,&name);
+    if field(&d,sources.writers,&name) < d.len() { entry = field(&d,sources.writers,&name); }
+    if equal(&name,b"FrameWordRange") { entry = sources.native_word; }
+    if entry < d.len() {
+        source = field(&d,entry,b"source");
+        let cnf = field(&d,entry,b"cnf");
+        if cnf < d.len() { assertion(&mut sat,&name,&d,cnf,field(&d,entry,b"lrat"))?; }
+    }
+    if field(&d,sources.native,&name) < d.len() { source = field(&d,sources.native,&name); }
+    if equal(&name,b"FrameWordSource") { source = sources.word; }
+    if equal(&name,b"FramePrimitiveSource") { source = field(&d,sources.primitive,b"source_join_sha256"); }
+    if equal(&name,b"HeaderSource") { source = field(&d,sources.header,b"source_equivalence_sha256"); }
+    if equal(&name,b"NativeCrc") || equal(&name,b"NativeOffset") {
+        let checks = field(&d,sources.primitive,b"checks");
+        let test = if equal(&name,b"NativeCrc") { field(&d,checks,b"crc") } else { field(&d,checks,b"offset") };
+        source = field(&d,test,b"theorem_sha256");
+        assertion(&mut sat,&name,&d,field(&d,test,b"cnf_sha256"),field(&d,test,b"lrat_sha256"))?;
+    }
+    let plain = string(&d,field(&d,sources.plain,b"module"))?;
+    let padded = string(&d,field(&d,sources.padded,b"module"))?;
+    if equal(&name,&plain) || equal(&name,&padded) {
+        let row = if equal(&name,&plain) { sources.plain } else { sources.padded };
+        source = field(&d,row,b"proof_source_sha256");
+        // The physical receipt predates the CNF digest. Bind the exact
+        // archived problem here and insist on its regeneration during replay.
+        let cnf = hash(&work,b"physical-cnf",&name)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"cnf",&cnf,true)?;
+        add_value(&mut fields,b"lrat",&d,field(&d,row,b"replayed_lrat_sha256"))?;
+        let pair = object(&fields)?;
+        add(&mut sat,&name,&pair,false)?;
+    }
+    if generated(&name) {
+        let rel = std::lean_tokens::module_path(&name)?;
+        let actual = hash(&work,b"generated",&rel)?;
+        let expected = string(&d,observed)?;
+        if !equal(&actual,&expected) { return None; }
+    } else if source < d.len() {
+        if !same(&d,source,observed) { return None; }
+    } else if obj >= d.len() { return None; }
+    Some(())
+}
+
+pub fn assertions(d: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    inputs(&d)?;
+    let claims = sources(&d);
+    shadowed(&work,&d,claims.success,claims.native,b"success-sources")?;
+    shadowed(&work,&d,claims.writers,claims.native,b"writer-sources")?;
+    let compiled = field(&d,0,b"compiled");
+    let entries = member_offsets(&d,compiled)?;
+    let shared = encoded(&d,field(&d,0,b"shared"))?;
+    let names = std::json_value::array_offsets(&shared,0)?;
+    let mut defs = false;
+    let mut primitive = false;
+    let mut refusal = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let value = string(&shared,names[i])?;
+        if equal(&value,b"MakotoPkg.Defs") { defs = true; }
+        if equal(&value,b"FramePrimitiveProjection") { primitive = true; }
+        if equal(&value,b"SealWriterRefusal") { refusal = true; }
+    }
+    if !defs || !primitive || !refusal || entries.len() == 0 { return None; }
+    let mut sat: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&d,entries[i].key)?;
+        std::lean_tokens::module_path(&name)?;
+        check(&d,&claims,&work,&name,entries[i].value,&mut sat)?;
+    }
+    object(&sat)
+}

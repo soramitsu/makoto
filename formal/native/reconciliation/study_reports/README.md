@@ -29,7 +29,7 @@ python3.12 -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$w
 
 The separate `--relink` mode authenticates the C and four Rust sources
 in a private directory before compilation, then rechecks them together
-with the Mach object before linking. The [image inspector](../verify.py)
+with the Mach object before linking. The [image inspector](../../image/src/main.mkt)
 compares the sections, mapping, fixups and resolved batch call of each
 retained image with the fresh build. Makoto checks that each comparison
 names the correct original, new image and batch function. This mode runs

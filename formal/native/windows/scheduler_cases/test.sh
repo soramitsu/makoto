@@ -12,10 +12,17 @@ build() {
         printf '%s\n' "$SCHEDULER_BIN_DIR/$1"
         return
     fi
-    mkdir "$work/$1"
-    cp -R "$windows/$1/src" "$windows/$1/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
-    printf '%s\n' "$work/$1/target/debug/$1"
+    # Git Bash on a native Windows producer has no POSIX bootstrap runtime.
+    if [ "${OS:-}" = Windows_NT ]; then
+        mkdir "$work/$1" || return 1
+        cp -R "$windows/$1/src" "$windows/$1/Kamotsu.toml" "$work/$1/" || return 1
+        "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2 || return 1
+        printf '%s\n' "$work/$1/target/debug/$1.exe"
+        return
+    fi
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$windows/$1" "$work/$1" >&2 || return 1
+    printf '%s\n' "$work/$1"
 }
 if [ "$#" = 0 ]; then
     driver=$(build scheduler_cases)
@@ -49,6 +56,14 @@ for wire in invalid*; do refuse "$io" check "$wire"; done
 printf '%s' '{"mode":"walk","base":"C:/Users/tests/一/walk","native":"C:\\Users\\tests\\一\\walk\\real\\雪"}' >request
 "$io" request >walk
 "$driver" walk walk
+jq --slurpfile rows walk '.mode="walk-results" |
+    .observed=($rows[0]|map([.[0],100000+((.[1]+125)*256)+.[2]+125]))' request >actual
+test "$("$io" actual)" = true
+for edit in '.observed[0][1]+=1' '.observed[-1][1]-=256' '.observed|=reverse' \
+            '.observed[2][1]=false' '.observed[0][1]=99999' 'del(.observed[-1])'; do
+    jq "$edit" actual >changed
+    refuse "$io" changed
+done
 printf '%s\n' 'Matched 59 histories, rejected 924 edits and checked 22 Windows paths.'
 
 # The test host has to measure actual file identity. Reading identical

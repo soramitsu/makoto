@@ -976,36 +976,55 @@ held checks per export with contracts enabled throughout.
 
 ## BLAKE3 stream checks
 
-Regenerate the 48 [retained outputs](blake3_vectors.txt) from the
-repository root with a [bootstrapped seed](../../../../selfhost/README.md#start-without-rust).
-The independent [Makoto reference](blake3_reference.mkt) processes whole
-levels of the tree. It imports no code from the streaming library under
-test. The [runner](blake3-reference.sh) checks the module tests and
-compares every byte with the outputs recorded from BLAKE3 1.8.7 before
-printing the vectors. Set `SANITIZE=1` to run both binaries with address
-and undefined-behavior sanitizers.
+Regenerate the 48 [original BLAKE3 1.8.7 outputs](blake3_vectors.txt)
+from the repository root with either [bootstrapped compiler](../../../../selfhost/README.md#start-without-rust).
+These commands need no library checkout.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
 sh "$study/blake3-reference.sh" target/selfhost/makoto-seed > reference.txt
+sh "$study/blake3-reference.sh" target/selfhost/makoto-checked > reference.txt
 ```
 
-Run the [BLAKE3 probe](blake3.py) from the pinned Git revision or supply
-a client or peer export as a positional argument. The probe copies the
-complete patched library into a Makoto 0.2 consumer and checks the tree
-digest before executing it. This separate probe still uses the Rust
-interpreter driver.
+The independent [Makoto reference](blake3_reference.mkt) processes whole
+levels of the tree. It imports no code from the streaming library under
+test. The [runner](blake3-reference.sh) checks the module tests and
+compares all 18,867 bytes in order before printing the vectors. They
+cover three modes, 16 input lengths and 193 bytes per output. Set
+`SANITIZE=1` to run both binaries with address and undefined-behavior
+sanitizers.
+
+To test the [streaming consumer](blake3_runtime.mkt), set `BLAKE3_PACKAGE`
+to the `libraries/blake3` directory of the
+[standalone source kit](../../../standalone/README.md) or the patched
+`blake3` directory of the host trial.
 
 ```sh
-study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/blake3.py" --controls --kamotsu target/release/kamotsu
-python3 -B "$study/blake3.py" "$work/iroha" --seed target/selfhost/makoto-seed
+export PATH=/usr/bin:/bin
+export BIN=$PWD/target/selfhost
+sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
 ```
 
-The first probe uses the bundled vectors. The second regenerates them
-with the seed. Use `--vectors DIR` to read a saved `reference.txt` instead.
-Both alternatives must match the bundled bytes exactly. The probe also
-checks the bundled SHA-256.
+The runner identifies the exact package by its source lock. It runs
+both original tests and all 12 checked examples before adding the
+[counter checks](blake3_counters.mkt) to a disposable copy. The
+consumer compares 48 prefixes and 480 extended outputs in each compiler
+mode, checks the state after 12,291 byte updates and checks the bytes
+outside every destination slice. The synthetic states exercise 54 carry
+lengths, the final byte and seven refusals without changes to the
+stream. The runner also requires rejection of a missing record, a
+duplicate and a change to byte 193. Set `SANITIZE=1` for address and
+undefined behavior checks.
+
+The historical [interpreter study](blake3.py) uses the complete patched
+library in a Makoto 0.2 consumer and checks its tree digest and the
+SHA-256 of the bundled vectors. Pass the matching prebuilt `--driver PATH`
+and an optional client or peer export. Use `--seed PATH` to regenerate
+the vectors or `--vectors DIR` to read a saved `reference.txt`. Both
+must match the bundled bytes exactly. Proof controls also require
+`--controls` and `--kamotsu PATH`. The remaining CI job runs `--controls`
+without a driver and still builds the original interpreter. The runtime
+check does not count interpreter steps or establish the source proofs.
 
 The [driver](blake3.rs) matched 48 digest prefixes and 480 extended
 outputs for unkeyed streams and key derivation with empty and UTF-8

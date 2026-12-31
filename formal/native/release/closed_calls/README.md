@@ -8,10 +8,10 @@ Lean toolchain on PATH.
 Run the producer and both independent literal loan controls against a
 matching linked library and Core.
 
-    python3 -B formal/native/release/composition.py --closed \
+    bash formal/native/release/composition.sh --closed \
         --image "$image" --core "$core" --out "$out"
 
-[The host](../composition.py) captures closed-test execution from the
+[The observer](../../package_closed.py) captures closed-test execution from the
 independent symbolic evaluator. The checker receives the selected names,
 entry points, concatenated linked code, and one trace per selected fixture.
 Each trace gives the caller, base address, cumulative code length, Core
@@ -23,8 +23,9 @@ the conjunction of its argument conditions.
 Makoto checks selection, closed signatures and complete path coverage.
 It joins observations to BL instructions, reports unvisited internal calls
 separately, and slices the symbolic definitions backwards from each claim.
-Only the live binders and definitions enter the Lean source. The host
-compiles that module, runs leanchecker and records source and image hashes.
+Only the live binders and definitions enter the Lean source. The [driver](../fixture_progress/check.sh)
+compiles the module and runs leanchecker. The linked reader records the
+source and image hashes.
 
 The fixture uses the linked 2,810-obligation Norito source built with
 Makoto revision 3c40b9a8. It omits unrelated targets and dead variables.

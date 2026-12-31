@@ -22,8 +22,14 @@ The branch-taken result therefore agrees with the fetched default in both source
 
 Use a Kamotsu built from this checkout. The [Makoto clause reader](dispatch_clauses/README.md)
 recovers all 85 T16 rows from the original source before checking the
-3,584 branch encodings against the C reader. Newly generated evidence
-includes the clause reader, the [reset reader](thumb_trials/src/main.mkt)
+3,584 branch encodings against [the native C reader](dispatch_decode/README.md).
+The [predicate interpreter](thumb_predicates/README.md) compares the
+Sail and C tables, runs all 7,168 branch paths, and checks the wrapper
+links used by the generated setup theorem. To exercise it separately,
+run `sh formal/native/reconciliation/thumb_predicates/test.sh` from
+the repository root with `jq`, `gzip` and `shasum`.
+
+New evidence includes these readers, the [reset reader](thumb_trials/src/main.mkt)
 and the launcher. The [archive check](wrapper_records/README.md)
 authenticates the original readers in the historical packet and checks
 the revised readers and native packages against separate hashes.
@@ -75,4 +81,4 @@ Across 14 encoded conditions and all 16 NZCV values, all 224 branches were taken
 
 The static readers compare the two 85-arm dispatchers over every word 0xd000 through 0xddff with initial SEE -1. They evaluate the two predicate definitions for 256 pairs of flag and condition values. For each of the 3,584 in-range words the C gate reader follows both outcomes of ConditionPassed with IT clear, checking the resulting call arguments. Actual reset execution uses imm8 equal to 1.
 
-Lean checks the extracted setup procedures, their flag-independent default outside IT, both predicate tables, the BEQ and BNE formulas for all eight-bit immediates, all recorded rows and the disagreement count. The audit also requires seven source or C edits to change the result or be rejected, and three false Lean claims to fail. The Python readers, model compiler, runtime and recording remain trusted. The setup theorem concerns the setter and default pair. Using its result later assumes intervening calls preserve the stored condition. The native runs observe that outcome for the listed states. This comparison does not establish the behavior of every intervening call or assert a separate architectural specification.
+Lean checks the extracted setup procedures, their flag-independent default outside IT, both predicate tables, the BEQ and BNE formulas for all eight-bit immediates, all recorded rows and the disagreement count. The audit also requires seven source or C edits to change the result or be rejected, and three false Lean claims to fail. The source and tree readers, observation harness, model compiler and runtime remain trusted. The setup theorem concerns the setter and default pair. Using its result later assumes intervening calls preserve the stored condition. The native runs observe that outcome for the listed states. This comparison does not establish the behavior of every intervening call or assert a separate architectural specification.

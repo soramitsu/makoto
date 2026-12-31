@@ -5,6 +5,8 @@ returns with the ABI restored or re-establishes every live location at that
 load. Memory is modelled by separate, aligned objects, not numerical addresses.
 Lean checks these candidate expressions by interpreting the actual words.
 """
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import json
 import struct
@@ -14,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macho import Image, require
-from core_binding import run_checker
+from core_binding import checker_path, encoded, run_checker
 
 SYMBOL = "_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"
 WRAPPER = "_4main6corpus3ffi12record_batch"
@@ -25,6 +27,59 @@ NAMES = "kind scheduled collected waived count assessedCount assessedFee flags".
 FIELDS = "m sh sl ch cl wh wl p qh ql ph pl".split()
 COLUMNS = "k s c w n ac af f".split()
 WALK = "reconciliation/batch_walk"
+
+
+# The emulator keeps a typed view so it can test changed instruction
+# regions independently. The image and caller readers consume the bytes.
+@dataclass(frozen=True)
+class Caller:
+    first: int
+    adapter: int
+    batch: int
+    panic: int
+    closure: bytes
+    bridge: bytes
+
+    def packet(self):
+        return [self.first, self.adapter, self.batch, self.panic,
+                self.closure.hex(), self.bridge.hex()]
+
+
+CALLER_DIR = Path(__file__).resolve().parent
+CALLER_PINS = CALLER_DIR / "timed_closure/caller-links.json"
+_pin_bytes = CALLER_PINS.read_bytes()
+require(sha256(_pin_bytes).hexdigest() == "13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7",
+        "changed adaptive caller pins")
+CALLER_LINKS = json.loads(_pin_bytes)
+CALLER_BODIES = CALLER_LINKS["bodies"]
+CALLER_SITES = tuple(CALLER_LINKS["sites"])
+BEFORE, AFTER = (row[0] for row in CALLER_LINKS["fixtures"][3:5])
+
+
+def extract_caller(path, fixture):
+    data = run_checker(TIMED, ["caller-file", path], ())
+    index = run_checker("image", ["index"], [data])
+    selectors = run_checker(TIMED, ["caller-select"], [data, index])
+    code = run_checker("image", ["code"], [data, selectors])
+    row = encoded(["caller", *fixture])
+    reply = json.loads(run_checker(TIMED, ["caller-extract"], [data, code, row]))
+    return Caller(*reply[:4], bytes.fromhex(reply[4]), bytes.fromhex(reply[5]))
+
+
+def caller_source(*callers):
+    return run_checker(TIMED, ["caller-source"], [encoded([c.packet() for c in callers])],
+                       trailing=[CALLER_DIR])
+
+
+def replay_caller(source, tools):
+    with tempfile.TemporaryDirectory(prefix="caller-replay-") as tmp:
+        path = Path(tmp) / "AdaptiveCaller.lean"
+        path.write_bytes(source)
+        command = ["sh", CALLER_DIR / "timed_closure/replay.sh", path, tools.resolve(),
+                   checker_path(TIMED), "0"]
+        result = subprocess.run(command, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode())
+    return json.loads(result.stdout)
 
 
 def unique(image, suffix):
@@ -59,6 +114,24 @@ def timing_lift(path, controls=False):
     report = result["report"]
     report["calls"] = list(map(tuple, report["calls"]))
     return result["source"], report
+
+
+def compare_images(archived, rebuilt):
+    selectors = encoded(["*" + WRAPPER, SYMBOL])
+    return json.loads(run_checker("image", ["relink", archived, rebuilt], [selectors]))
+
+
+def prove_projection(sources, out, lean_bin, *, prints):
+    """Preserve import order while handing off fresh sources to the native reader."""
+    with tempfile.TemporaryDirectory(prefix="projection-") as tmp:
+        work = Path(tmp).resolve()
+        modules = {name: text.decode() for name, text in sources.items()}
+        (work / "sources").write_bytes(json.dumps(modules, separators=(",", ":"), ensure_ascii=False).encode())
+        (work / "prints").write_bytes(encoded(prints))
+        tool = ["sh", CALLER_DIR / "projection/compile.sh", work, out.resolve(), lean_bin.resolve(),
+                checker_path("reconciliation/projection"), checker_path("reconciliation/lean_schedule")]
+        checked = subprocess.check_output(tool)
+        return (work / "version").read_text().strip(), json.loads(checked)
 
 
 def adapter_bytes(data):
@@ -116,17 +189,6 @@ def disassemble(objdump, data, base, raw, log, *, count, parse):
     log.write_text(listing.replace(str(path) + ":\tfile format", "image:\tfile format", 1),
                    encoding="utf-8")
     return llvm_listing(listing, base, raw, count, parse)
-
-
-def entry(family, image, out, objdump=None):
-    command = ["sh", Path(__file__).with_name("entry.sh"), family, "--emit",
-               "--image", image, "--output", out]
-    if objdump:
-        command.extend(["--objdump", objdump])
-    report = json.loads(subprocess.check_output(command))
-    # Keep numeric sorting when the enclosing audit serializes its report.
-    report["destinations"] = {int(k): v for k, v in report["destinations"].items()}
-    return report
 
 
 def entry_axioms(family, log):

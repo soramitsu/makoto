@@ -1,6 +1,6 @@
 # AArch32 data processing and arithmetic shifts
 
-The [reader and replay](effect_a32.py) inspect 471 surviving execution
+The [reader](a32_bindings/README.md) and [packet replay](integrated_proof.py) inspect 471 surviving execution
 functions from `src/instrs32.sail` in the Armv9.4-A packet. Both the
 source and the repaired generated C have 69 direct PSTATE.N writers.
 VMRS needs floating-point access, traps and system registers. The
@@ -37,7 +37,7 @@ The same evaluator follows all eight zero,
 carry and overflow branches of `AddWithCarry` and compares the value
 and four flag positions with a separately constructed arithmetic tree.
 For each of the five shift kinds and every byte amount, the
-[shift reader](effect_a32_helpers.py) evaluates both bodies with distinct
+[Makoto shift evaluator](reply_tables/README.md) evaluates both bodies with distinct
 symbols for the 32 input bits and carry. The 1,025 defined wirings
 include zero shifts and register shifts past 32. RRX requires an
 amount of one. Both projections reject the other 255 amounts.
@@ -162,6 +162,12 @@ patch and six negative controls. It does not run the downloaded code.
 The [link driver](terminal_boot.py) stages the authenticated files
 when the object is supplied for a full run.
 
+Run `sh helper_syntax/test.sh` and `sh reply_tables/test.sh` to check
+the Sail and C helper trees, wrapper results, carry bits and RRX assertions.
+The [A32 reader](a32_reader/src/main.mkt) extracts the shift and addition
+definitions from the two source files and the prelude. Use
+`sh a32_reader/test.sh` for its declaration and expression checks.
+
 With Kamotsu from this checkout, run `sh a32_trials/test.sh` from this
 directory. Six synthetic projections exercise both runtime variants and
 all five shift kinds. The recorded fixture digests cover each request,
@@ -169,6 +175,13 @@ expected reply and byte offset. This focused test does not require the
 Arm object. The linked trial counts above refer to the full packet run.
 
 ## Reproduction
+
+Run `sh formal/native/reconciliation/a32_bindings/test.sh` from the
+repository root for a portable selection, transfer and boundary check.
+The [port comparison](a32_bindings/README.md#port-verification) reproduced
+both native streams using a reconstructed model and replayed the eight
+`EffectA32Words` declarations. The matching generated join and site
+modules are required for the remaining 334 declarations.
 
 Set `object` to the repaired `armv9.o` with SHA-256
 `4d9c8abf10047b6a29c4700923148894e3dee86cac7553cfd4782e8a5d600e23`,
@@ -184,10 +197,10 @@ arm="$e/qualification-dispatch-20261221/arm64"
 root="$e/qualification-retry-20261221"
 operands="$e/qualification-operands-20261221"
 inner="$e/qualification-inner-20261221"
-python3.12 -OBS "$d/effect_a32.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-a32 --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" \
   --lean-bin "$leanbin" --object "$object" --gmp /opt/homebrew/opt/gmp --out "$out"
-python3.12 -OBS "$d/effect_a32.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/integrated_proof.py" --run-a32 --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --archive "$out"
 ```
 

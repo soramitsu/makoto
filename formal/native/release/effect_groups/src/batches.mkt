@@ -1,0 +1,194 @@
+// Bind independently replayed observations to one candidate, preserving
+// the full integer precision and declaration order of each input array.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_object::checked;
+use std::sha256::hex;
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let p = path(&dir,&file)?;
+    match std::file_snapshot::read(&p,134217728) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn pretty(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let formatted = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&formatted,b"\n")
+}
+
+fn manifest(dir: &[u8], name: &[u8], rows: &[u8], core: &[u8], image: &[u8]) -> Option<()> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"checker",&name,true)?;
+    add(&mut fields,b"entries",&rows,false)?;
+    add(&mut fields,b"core_sha256",&core,true)?;
+    add(&mut fields,b"image_sha256",&image,true)?;
+    let doc = object(&fields)?;
+    let formatted = pretty(&doc)?;
+    let label = std::bytes::concat(&name,b".json")?;
+    let p = path(&dir,&label)?;
+    match std::fs::write_new(&p,&formatted) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn gather(dir: &[u8], phase: &[u8], corroborate: bool) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let initial = equal(&phase,b"leaf-names");
+    let all = equal(&phase,b"groups");
+    if !initial && !all && !equal(&phase,b"unit-names") { return None; }
+    let labels = b"core encoder saniwa-a2 crc64 crc16 text sha frames literals fields containers closed";
+    let keys = std::byte_fields::split_ranges(&labels,b" ")?;
+    let raw = read(&dir,b"core")?;
+    let linked = read(&dir,b"image")?;
+    let core = hex(&raw);
+    let image = hex(&linked);
+    let mut available = std::byte_pool::pool();
+    let mut fields: Vec<u8> = vec_new();
+    let folder = path(&dir,b"rows")?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let first = keys[i].start;
+        let last = keys[i].end;
+        if first >= last || last > labels.len() { return None; }
+        let label = std::bytes::copy(&labels[first..last])?;
+        if !corroborate && equal(&label,b"saniwa-a2") { continue; }
+        if initial && equal(&label,b"containers") { break; }
+        if !all && equal(&label,b"closed") { break; }
+        let file = read(&folder,&label)?;
+        let rows = checked(&file)?;
+        let parts = array_offsets(&rows,0)?;
+        if all {
+            add(&mut fields,&label,&rows,false)?;
+            if !corroborate { manifest(&folder,&label,&rows,&core,&image)?; }
+        } else {
+            for j in 0usize..parts.len() {
+                if j >= parts.len() { return None; }
+                let name = string(&rows,field(&rows,parts[j],b"name"))?;
+                let slot = std::byte_pool::intern(&mut available,&name)?;
+            }
+        }
+    }
+    if all { return object(&fields); }
+    let order = std::byte_pool::ordered(&available)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = std::byte_pool::entry(&available,order[i])?;
+        let quoted = std::json_string::encode(&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn test_names(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let core = checked(&raw)?;
+    let names = std::core_ranges::function_names(&core)?;
+    let ids = array_offsets(&names,0)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    if ids.len() != fns.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() || i >= ids.len() { return None; }
+        let selected = std::json_value::boolean(&core,field(&core,fns[i],b"test"))?;
+        if !selected { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put_json(&mut out,&names,ids[i])?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn literal_request(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = checked(&raw)?;
+    let operations = array_offsets(&doc,field(&doc,0,b"public"))?;
+    let observed = field(&doc,0,b"observed");
+    let rows = array_offsets(&doc,field(&doc,observed,b"closed"))?;
+    if operations.len() != 2 || rows.len() != 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"operations\":[");
+    for i in 0usize..operations.len() {
+        if i >= operations.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,field(&doc,operations[i],b"name"))?;
+    }
+    put(&mut out,b"],\"controls\":");
+    put_json(&mut out,&doc,field(&doc,observed,b"controls"))?;
+    put(&mut out,b",\"fixtures\":");
+    put_json(&mut out,&doc,field(&doc,0,b"fixtures"))?;
+    put(&mut out,b",\"closed\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,field(&doc,row,b"name"))?;
+        let skipped = array_offsets(&doc,field(&doc,row,b"excluded_paths"))?;
+        if skipped.len() != 0 { return None; }
+        put(&mut out,b",false]");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+pub fn literals(raw: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || changes.len() == 0 { return None; }
+    let doc = checked(&raw)?;
+    let public = encoded(&doc,field(&doc,0,b"public"))?;
+    let observed = field(&doc,0,b"observed");
+    let tests = encoded(&doc,field(&doc,observed,b"closed"))?;
+    let all = std::json_array::concat(&public,&tests)?;
+    let rows = array_offsets(&all,0)?;
+    let patch = array_offsets(&changes,0)?;
+    if rows.len() != patch.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= patch.len() { return None; }
+        let original = encoded(&all,rows[i])?;
+        let delta = encoded(&changes,patch[i])?;
+        let changed = overlay(&original,&delta)?;
+        let cached = is_value(&delta,field(&delta,0,b"cache_helper_total"),b"true");
+        let mut fields: Vec<u8> = vec_new();
+        if cached { add_value(&mut fields,b"cache_helper",&doc,field(&doc,0,b"helper"))?; }
+        let updates = object(&fields)?;
+        let result_data = overlay(&changed,&updates)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&result_data);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn publish(raw: &[u8], leaf: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || leaf.len() <= 7 || !std::bytes::starts_with(&leaf,b"proofs-") { return None; }
+    let proposed = std::path::file_name(&leaf)?;
+    if !equal(&proposed,&leaf) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"proof_directory",&leaf,true)?;
+    let addition = object(&fields)?;
+    let report = overlay(&raw,&addition)?;
+    pretty(&report)
+}

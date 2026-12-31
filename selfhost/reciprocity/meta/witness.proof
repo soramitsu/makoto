@@ -1,0 +1,136 @@
+; One completed inference returns the very handle of the requested type.
+; Equality succeeds reflexively. The state and decoding stay unchanged.
+; These witnesses are built before using either reflected check rule.
+(type MwRead (-> MsWord KT))
+(def MwDecode (-> MwRead MsDecode) (fn d MwRead s MsState x MsWord (d x)))
+(def MwInfer (-> MsWord MsInfer)
+  (fn a MsWord x MsWord s MsState y MsWord u MsState (McWordEq a y)))
+(def MwEqual MsEqual
+  (fn x MsWord y MsWord s MsState b Prop u MsState (And (McWordEq x y) b)))
+(def MwYes Prop (Pi p Prop (-> p p)))
+(thm MwTrue MwYes (fn p Prop h p h))
+(thm MwSame (Pi a MsWord (McWordEq a a))
+  (fn a MsWord P (-> MsWord Prop) h (P a) h))
+(thm MwPass (Pi s MsState (MsIf MwYes MsReturn MsFail s s))
+  (fn s MsState
+    (inl (And MwYes (MsReturn s s)) (And (Not MwYes) (MsFail s s))
+      (pair MwYes (MsReturn s s) MwTrue (fn P (-> MsState Prop) h (P s) h)))))
+(thm MwTest
+  (Pi a MsWord s MsState (MsTest (MwEqual a a) (fn b Prop (MsIf b MsReturn MsFail)) s s))
+  (fn a MsWord s MsState G Prop k (Pi b Prop r MsState
+      (-> (MwEqual a a s b r) (MsIf b MsReturn MsFail r s) G))
+    (k MwYes s (pair (McWordEq a a) MwYes (MwSame a) MwTrue) (MwPass s))))
+(thm MwSmall
+  (Pi x MsWord a MsWord s MsState (MsSmall (MwInfer a) MwEqual x a s s))
+  (fn x MsWord a MsWord s MsState G Prop k (Pi v MsWord u MsState
+      (-> (MwInfer a x s v u) (MsTest (MwEqual a v) (fn b Prop (MsIf b MsReturn MsFail)) u s) G))
+    (k a s (MwSame a) (MwTest a s))))
+(thm MwArchive
+  (Pi x MsWord a MsWord s MsState (MsArchive (MwInfer a) MwEqual x a s s))
+  (fn x MsWord a MsWord s MsState G Prop k (Pi v MsWord u MsState
+      (-> (MwInfer a x s v u) (MsTest (MwEqual v a) (fn b Prop (MsIf b MsReturn MsFail)) u s) G))
+    (k a s (MwSame a) (MwTest a s))))
+(thm MwTrace
+  (Pi I KRel C KRel g KG d MwRead x MsWord a MsWord s MsState
+    (-> (I g (d x) (d a)) (KRefl C)
+        (MrTrace I C g (MwDecode d) (MwInfer a) MwEqual x a s)))
+  (fn I KRel C KRel g KG d MwRead x MsWord a MsWord s MsState
+      typed (I g (d x) (d a)) refl (KRefl C)
+    (pair
+      (Pi v MsWord u MsState (-> (MwInfer a x s v u)
+        (And (I g (d x) (d v)) (MsUnchanged (MwDecode d) a s u))))
+      (Pi y MsWord z MsWord u MsState b Prop t MsState
+        (-> (MwEqual y z u b t) b (C g (d y) (d z))))
+      (fn v MsWord u MsState e (MwInfer a x s v u)
+        (pair (I g (d x) (d v)) (MsUnchanged (MwDecode d) a s u)
+          (e (fn j MsWord (I g (d x) (d j))) typed)
+          (fn P (-> KT Prop) h (P (d a)) h)))
+      (fn y MsWord z MsWord u MsState b Prop t MsState e (MwEqual y z u b t) ok b
+        (left (McWordEq y z) b e (fn w MsWord (C g (d y) (d w))) (refl g (d y)))))))
+; The carrier MsWord is abstract. Supply only the code and type at two
+; handles, with no hypothesis about the outcome of any recursive call.
+(def MwHandles (-> KT KT Prop)
+  (fn term KT ty KT (Pi G Prop (-> (Pi d MwRead x MsWord a MsWord s MsState
+    (-> (McSame (d x) term) (McSame (d a) ty) G)) G))))
+(def MwSuccess (-> MsProgram Prop)
+  (fn p MsProgram (Pi x MsWord a MsWord s MsState (p (MwInfer a) MwEqual x a s s))))
+(thm MwCheck
+  (Pi p MsProgram I KRel C KRel Q KRel g KG term KT ty KT
+    (-> (MwSuccess p) (MrGuard p I C Q) (MwHandles term ty)
+        (I g term ty) (KRefl C) (Q g term ty)))
+  (fn p MsProgram I KRel C KRel Q KRel g KG term KT ty KT
+      ok (MwSuccess p) guard (MrGuard p I C Q) handles (MwHandles term ty)
+      typed (I g term ty) refl (KRefl C)
+    (handles (Q g term ty) (fn d MwRead x MsWord a MsWord s MsState
+        dx (McSame (d x) term) da (McSame (d a) ty)
+      (let ih (McReverse (d x) term dx (fn i KT (I g i (d a)))
+                (McReverse (d a) ty da (I g term) typed))
+        (dx (fn i KT (Q g i ty))
+          (da (Q g (d x))
+            (guard g (MwDecode d) (MwInfer a) MwEqual x a s s
+              (MwTrace I C g d x a s ih refl) (ok x a s)))))))))
+
+; The closed term λ (P : Prop) (p : P), p. Under p, its type P
+; is the variable one binder out, whereas the body is index zero.
+(def MwProp KT (KSort UvZero))
+(def MwIdentity KT (KLam MwProp (KLam KTop KTop)))
+(def MwType KT (KPi MwProp (KPi KTop (KUp KTop))))
+(thm MwDerive
+  (Pi D KSig I KRel W KRel C KRel
+    (-> (MeRules D I W C) (MwSortHead W)
+        (And (I KNil MwIdentity MwType) (KRefl C))))
+  (fn D KSig I KRel W KRel C KRel core (MeRules D I W C) sort (MwSortHead W)
+    (let J (I KNil MwIdentity MwType)
+      (core (And J (KRefl C))
+        (fn use (KUse D I) var (KLookup I) up (KShift I) ascend (KAscend I)
+            pi (MePi I W) lam (MeLam I W) app (MeApp I W C) local (KLocal I)
+            head (KRefl W) beta (MeBeta I W) zeta (MeLet W) neutral (MeNeutral W)
+            refl (KRefl C) sym (KSym C) level (KLevelEq C) pc (KCong KPi C)
+            lc (KCong KLam C) ac (KApplyCong C) through (MeThroughHead W C)
+            proofs (MeProofs I W C) eta (MeEta I W C)
+          (let g (KBind KNil MwProp) (let one (UvSucc UvZero)
+            (pair J (KRefl C)
+              (lam KNil MwProp (KSort one) (KLam KTop KTop) (KPi KTop (KUp KTop)) one
+                (ascend KNil UvZero UvFiniteZero) (head KNil (KSort one))
+                (lam g KTop (KUp MwProp) KTop (KUp KTop) UvZero
+                  (var KNil MwProp) (sort KNil MwProp UvZero) (var g KTop)))
+              refl))))))))
+(thm MwInference
+  (Pi D KSig (MrInf D KNil MwIdentity MwType))
+  (fn D KSig I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+    (let J (I KNil MwIdentity MwType)
+      (rules J
+        (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q) archive (MrGuard MsArchive I C Q)
+            app (MrApp MfSmallApp I W C) app2 (MrApp MfArchiveApp I W Q)
+            z (MrLet I) local (MrLocal I Q) binders (MlBinders I W) sort (MwSortHead W)
+          (left J (KRefl C) (MwDerive D I W C core sort)))))))
+; Keep the two inputs separate, so each required conclusion uses just
+; the named check guard. In particular neither path uses KUse.
+(def MwBy (-> MsProgram KSig Prop)
+  (fn p MsProgram D KSig (Pi I KRel W KRel C KRel Q KRel
+    (-> (MeRules D I W C) (MwSortHead W) (MrGuard p I C Q) (Q KNil MwIdentity MwType)))))
+(thm MwIdentityBy
+  (Pi p MsProgram D KSig
+    (-> (MwSuccess p) (MwHandles MwIdentity MwType) (MwBy p D)))
+  (fn p MsProgram D KSig ok (MwSuccess p) handles (MwHandles MwIdentity MwType)
+      I KRel W KRel C KRel Q KRel core (MeRules D I W C) sort (MwSortHead W) guard (MrGuard p I C Q)
+    (MwDerive D I W C core sort (Q KNil MwIdentity MwType)
+      (MwCheck p I C Q KNil MwIdentity MwType ok guard handles))))
+(thm MwIdentitySmall
+  (Pi D KSig (-> (MwHandles MwIdentity MwType) (MrRun D KNil MwIdentity MwType)))
+  (fn D KSig handles (MwHandles MwIdentity MwType)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+    (rules (Q KNil MwIdentity MwType)
+      (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q) archive (MrGuard MsArchive I C Q)
+          app (MrApp MfSmallApp I W C) app2 (MrApp MfArchiveApp I W Q)
+          z (MrLet I) local (MrLocal I Q) binders (MlBinders I W) sort (MwSortHead W)
+        (MwIdentityBy MsSmall D MwSmall handles I W C Q core sort small)))))
+(thm MwIdentityArchive
+  (Pi D KSig (-> (MwHandles MwIdentity MwType) (MrRun D KNil MwIdentity MwType)))
+  (fn D KSig handles (MwHandles MwIdentity MwType)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+    (rules (Q KNil MwIdentity MwType)
+      (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q) archive (MrGuard MsArchive I C Q)
+          app (MrApp MfSmallApp I W C) app2 (MrApp MfArchiveApp I W Q)
+          z (MrLet I) local (MrLocal I Q) binders (MlBinders I W) sort (MwSortHead W)
+        (MwIdentityBy MsArchive D MwArchive handles I W C Q core sort archive)))))

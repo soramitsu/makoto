@@ -1,0 +1,124 @@
+// Bit i denotes hidden channel i. The packed representation adds 255
+// to every coefficient, so either sign can introduce a dependency.
+fn bit(i: usize) -> usize { 1usize << (i as u32) }
+
+fn inputs(model: &[u64], start: usize, width: usize) -> usize {
+    let mut mask = 0usize;
+    for j in 0usize..width {
+        if model[start+j] != 255 { mask |= bit(j); }
+    }
+    mask
+}
+
+// Scan each newly reached channel once. Each nonempty round accounts
+// for at least one distinct channel, even when the children form cycles.
+fn follow(model: &[u64], roots: usize) -> usize {
+    let width = model[142] as usize;
+    let mut needed = roots;
+    let mut pending = roots;
+    for depth in 0usize..width {
+        if pending == 0 { break; }
+        let before = needed;
+        for i in 0usize..width {
+            if (pending & bit(i)) == 0 { continue; }
+            for link in 0usize..(model[141] as usize) {
+                needed |= inputs(&model,64+16*link+4*i,width);
+            }
+        }
+        pending = needed ^ before;
+    }
+    needed
+}
+
+// An identity projection can use a narrower mask supplied by the decoder.
+pub fn required(model: &[u64], roots: usize) -> Option<usize> {
+    if !forest::valid(&model) || roots >= bit(model[142] as usize) { return None; }
+    Some(follow(&model,roots))
+}
+
+pub fn live(model: &[u64]) -> Option<usize> {
+    if !forest::valid(&model) { return None; }
+    let mut roots = 0usize;
+    for h in 0usize..(model[143] as usize) {
+        roots |= inputs(&model,100+5*h,model[142] as usize);
+    }
+    Some(follow(&model,roots))
+}
+
+#[test]
+fn hidden_liveness_follows_cross_channel_paths() {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 2; m[142] = 4; m[143] = 2;
+    for c in 0usize..4 { m[16*c] = 256; }
+    m[100] = 256;
+    m[64+4+2] = 256;
+    m[80+1] = 254;
+    m[80+12+3] = 256;
+    // The right child supplies 1 to 0, then the left supplies 2 to 1.
+    // A self-cycle in channel 3 cannot reach the first readout.
+    assert live(&m) == Some(7usize);
+    m[105+3] = 256;
+    assert live(&m) == Some(15usize);
+    assert required(&m,1) == Some(7usize);
+    assert required(&m,2) == Some(6usize);
+    assert required(&m,8) == Some(8usize);
+    assert required(&m,0) == Some(0usize);
+}
+
+#[test]
+fn respect_active_dimensions_and_reject_invalid_masks() {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 2; m[143] = 8;
+    m[104] = 510;
+    m[102] = 256;
+    m[81] = 256;
+    assert live(&m) == Some(0usize);
+    m[135] = 253;
+    assert live(&m) == Some(1usize);
+    assert required(&m,4) == None && required(&m,usize::MAX) == None;
+    assert live(&m[0..143]) == None && required(&m[0..0],0) == None;
+    m[139] = 511;
+    assert live(&m) == None && required(&m,0) == None;
+    m[139] = 255;
+    m[69] = 258;
+    assert live(&m) == None && required(&m,1) == None;
+    m[69] = 255;
+    m[142] = u64::MAX;
+    assert live(&m) == None && required(&m,0) == None;
+}
+
+// Independently intersect every closed superset of the requested bits.
+fn smallest(edges: usize, roots: usize) -> usize {
+    let mut common = 7usize;
+    for mask in 0usize..8 {
+        if (mask & roots) != roots { continue; }
+        let mut closed = true;
+        for i in 0usize..3 {
+            let row = (edges >> ((3*i) as u32)) & 7;
+            if (mask & bit(i)) != 0 && (mask & row) != row { closed = false; }
+        }
+        if closed { common = common & mask; }
+    }
+    common
+}
+
+#[test]
+fn all_three_channel_dependencies_and_root_sets() {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 2; m[142] = 3; m[143] = 1;
+    for edges in 0usize..512 {
+        for j in 0usize..9 {
+            let at = 64+16*(j%2)+4*(j/3)+j%3;
+            let weight = if j%2 == 0 { 257u64 } else { 253u64 };
+            m[at] = if (edges & bit(j)) == 0 { 255u64 } else { weight };
+        }
+        for roots in 0usize..8 {
+            for c in 0usize..3 {
+                m[100+c] = if (roots & bit(c)) == 0 { 255u64 } else { 254u64 };
+            }
+            let expected = smallest(edges,roots);
+            assert required(&m,roots) == Some(expected);
+            assert live(&m) == Some(expected);
+        }
+    }
+}

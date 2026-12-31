@@ -109,6 +109,9 @@ pub fn option_value(kind: usize) -> usize {
     if kind == 89 { return 15; }
     if kind == 82 || kind == 83 { return kind - 2; }
     if kind >= 3000000000000000 && kind < 4600000000000000 { return kind - 2000000000000000; }
+    // Reserve one complete width band below the signed array options.
+    // The two element types use the same runtime cells but cannot mix.
+    if kind >= 79803392 && kind < 79868928 { return 16777406; }
     if kind >= 79868928 && kind < 79934464 { return 84; }
     if kind >= 79934464 && kind < 80000000 { return 35; }
     if kind >= 80000000 && kind <= 80065535 { return 8; }
@@ -841,6 +844,36 @@ pub fn byte_rows_record(s: &[u8], key: usize) -> bool {
 
 // Only one owned vector is permitted in this consuming form.
 // The return type must match that field's element width.
+// A row with several independently owned byte buffers. Operations that
+// extract a single buffer must still use byte_record.
+pub fn byte_fields(s: &[u8], key: usize) -> bool {
+    if key < 100 || key > 16777316 { return false; }
+    let open = next(&s, key - 100);
+    if !at(&s, open, b"{") { return false; }
+    let mut p = next(&s, open);
+    let mut first = true;
+    let mut several = false;
+    while p < s.len() && !at(&s, p, b"}")
+        decreases s.len() - p
+    {
+        let before = p;
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let ann = param_annotation(&s, p);
+        let left = next(&s, ann);
+        let byte = next(&s, left);
+        let right = next(&s, byte);
+        if !ident(&s, p) || !at(&s, next(&s, p), b":") || !at(&s, ann, b"Vec")
+            || !at(&s, left, b"<") || !at(&s, byte, b"u8") || !at(&s, right, b">") { return false; }
+        p = next(&s, right);
+        if at(&s, p, b",") { p = next(&s, p); }
+        else if !at(&s, p, b"}") { return false; }
+        if p <= before { return false; }
+        several = !first;
+        first = false;
+    }
+    return several && at(&s, p, b"}") && !at(&s, next(&s, p), b"invariant");
+}
+
 pub fn vector_record(s: &[u8], key: usize, kind: usize) -> bool {
     if kind != 15 && kind != 56 { return false; }
     if key < 100 || key > 16777316 { return false; }
@@ -1298,16 +1331,19 @@ fn option_code(catalog: &[u64], s: &[u8], q: usize) -> usize {
         if inline_vector_end(&s, payload, true, 4) < s.len() { return 2860000038; }
         let open = next(&s, payload);
         let item = next(&s, open);
-        let close = next(&s, item);
+        let close = element_end(&s, item);
         if !at(&s, open, b"<") { return 0; }
         if at(&s, close, b">>") || (at(&s, close, b">") && at(&s, next(&s, close), b">")) {
-            if at(&s, item, b"u8") { return 89; }
-            if at(&s, item, b"i64") { return 95; }
-            if at(&s, item, b"u64") { return 96; }
-            if at(&s, item, b"u32") { return 65; }
-            if at(&s, item, b"usize") { return 97; }
-            if at(&s, item, b"BigInt") { return 2860000080; }
-            if at(&s, item, b"u128") { return 2860000039; }
+            // A qualified element must resolve to its public declaration.
+            if close == next(&s, item) {
+                if at(&s, item, b"u8") { return 89; }
+                if at(&s, item, b"i64") { return 95; }
+                if at(&s, item, b"u64") { return 96; }
+                if at(&s, item, b"u32") { return 65; }
+                if at(&s, item, b"usize") { return 97; }
+                if at(&s, item, b"BigInt") { return 2860000080; }
+                if at(&s, item, b"u128") { return 2860000039; }
+            }
             let record = record_code(&catalog, &s, item);
             if record >= 100 && record <= 16777316 && !linear_in(&catalog, &s, record) {
                 if !owned_record_in(&catalog, &s, record) { return 2860000000 + record; }
@@ -1339,6 +1375,7 @@ fn option_code(catalog: &[u64], s: &[u8], q: usize) -> usize {
         if payload == form {
             if !at(&s, next(&s, close), b">") { return 0; }
         } else if !at(&s, next(&s, payload), b">") { return 0; }
+        if at(&s, item, b"BigUint") { return 79803392 + (n as usize); }
         if at(&s, item, b"BigInt") { return 79868928 + (n as usize); }
         if at(&s, item, b"usize") { return 79934464 + (n as usize); }
         if at(&s, item, b"u8") { return 80000000 + (n as usize); }
@@ -1390,6 +1427,7 @@ pub fn type_code(s: &[u8], p: usize) -> usize {
 pub fn sequence_item(t: usize) -> usize {
     if t == 78 || t == 16777500 || t == 16777501 { return 39; }
     if t >= 16777400 && t <= 16777403 { return 80; }
+    if t == 16777407 || t == 16777408 { return 81; }
     if t < 136777317 || t > 203886184 { return 0; }
     let item: usize = (t - 136777317) % 16777217 + 100;
     if item < 100 || item > 16777316 { return 0; }
@@ -1447,6 +1485,10 @@ fn dynamic_record(catalog: &[u64], s: &[u8], p: usize) -> usize {
     }
     if open != p && at(&s, open, b"[") && at(&s, element_end(&s, left), b"]") {
         let plain = at(&s, next(&s, left), b"]");
+        if plain && at(&s, left, b"BigUint") {
+            if shared { return 16777407; }
+            return 16777408;
+        }
         if plain && at(&s, left, b"BigInt") {
             if shared { return 16777400; }
             return 16777401;
@@ -2033,11 +2075,13 @@ pub fn type_code_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if p >= s.len() || s[p] != 86 { return 0; }
         return 16777402;
     }
-    if collection >= 16777400 && collection <= 16777403 {
+    if collection >= 16777400 && collection <= 16777408 {
         if p >= s.len() || s[p] != 38 { return 0; }
         if collection == 16777400 { return 16777400; }
         if collection == 16777401 { return 16777401; }
         if collection == 16777403 { return 16777403; }
+        if collection == 16777407 { return 16777407; }
+        if collection == 16777408 { return 16777408; }
         return 0;
     }
     if at(&s, p, b"i8") { return 60; }
@@ -2152,24 +2196,29 @@ pub fn type_code_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         let angle: usize = next(&s, open);
         let byte: usize = next(&s, angle);
         if at(&s, angle, b"<") && at(&s, next(&s, byte), b">") {
-            if open != q && at(&s, byte, b"i64") { return 98; }
-            if at(&s, byte, b"u64") {
-                if open == q { return 90; }
-                return 57;
-            }
-            if open == q {
-                let shared = pair_collection(&catalog, &s, p);
-                if shared >= 80262144 && shared <= 97039360 { return shared; }
-                return 0;
-            }
-            if at(&s, byte, b"u8") { return 16; }
-            if at(&s, byte, b"usize") { return 55; }
-            let exclusive = pair_collection(&catalog, &s, p);
-            if exclusive >= 220663402 && exclusive <= 237440618 { return exclusive; }
-            return 0;
+            return borrowed_vector_item(&catalog, &s, p, open, q, byte);
         }
     }
     return array_annotation(&catalog, &s, p);
+}
+
+// Decode the element after the loan prefix and vector delimiters.
+fn borrowed_vector_item(catalog: &[u64], s: &[u8], p: usize, open: usize, q: usize, byte: usize) -> usize {
+    if open != q && at(&s, byte, b"i64") { return 98; }
+    if at(&s, byte, b"u64") {
+        if open == q { return 90; }
+        return 57;
+    }
+    if open == q {
+        let shared = pair_collection(&catalog, &s, p);
+        if shared >= 80262144 && shared <= 97039360 { return shared; }
+        return 0;
+    }
+    if at(&s, byte, b"u8") { return 16; }
+    if at(&s, byte, b"usize") { return 55; }
+    let exclusive = pair_collection(&catalog, &s, p);
+    if exclusive >= 220663402 && exclusive <= 237440618 { return exclusive; }
+    return 0;
 }
 
 // Decode the fixed shape or slice only after named records, loans
@@ -2203,7 +2252,7 @@ fn array_annotation(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if at(&s, item, b"bool") { return 62; }
         if at(&s, item, b"i64") { return 69; }
     }
-    let local: bool = at(&s, item, b"bool") || at(&s, item, b"i64") || at(&s, item, b"BigInt");
+    let local: bool = at(&s, item, b"BigUint") || at(&s, item, b"bool") || at(&s, item, b"i64") || at(&s, item, b"BigInt");
     if local && form != p { return 0; }
     if !local && !half && !narrow && !bytes && !index && !at(&s, item, b"u64") { return 0; }
     let sep: usize = next(&s, item);
@@ -2244,6 +2293,7 @@ fn array_annotation(catalog: &[u64], s: &[u8], p: usize) -> usize {
     if at(&s, item, b"bool") { return 50; }
     if at(&s, item, b"i64") { return 51; }
     if at(&s, item, b"BigInt") { return 84; }
+    if at(&s, item, b"BigUint") { return 16777406; }
     if half {
         if open == p {
             if p >= s.len() { return 0; }
@@ -2265,12 +2315,14 @@ fn array_annotation(catalog: &[u64], s: &[u8], p: usize) -> usize {
         return 21;
     }
     if bytes && open == p { return 8; }
+    // Owned word arrays keep their logical extent in the value. A
+    // zero-width list or repeat still has one addressable backing slot.
+    if open == p { return 12; }
     if size == 0 { return 0; }
     if bytes {
         if open == q { return 32; }
         return 31;
     }
-    if open == p { return 12; }
     if open == q { return 13; }
     return 14;
 }
@@ -2291,6 +2343,7 @@ pub fn fixed_element(kind: usize) -> usize {
     if kind == 51 { return 18; }
     if kind == 16777405 { return 39; }
     if kind == 84 { return 80; }
+    if kind == 16777406 { return 81; }
     return 0;
 }
 
@@ -2403,6 +2456,7 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if at(&s, tail, b"::") { return next(&s, next(&s, tail)); }
         return tail;
     }
+    if t == 16777406 { return next(&s, closing(&s, p)); }
     if t == 16777404 { return next(&s, next(&s, next(&s, q))); }
     if t == 86 { return next(&s, q); }
     if owned_element(t) != 0 {
@@ -2423,7 +2477,7 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
     if t == 2860000038 { return next(&s, inline_vector_end(&s, next(&s, q), true, 4)); }
     if t == 93 || t == 94 { return next(&s, queue_close(&s, array_start(&s, p))); }
     if t == 89 || slot_option(t) {
-        let close = next(&s, next(&s, next(&s, next(&s, q))));
+        let close = element_end(&s, next(&s, next(&s, next(&s, q))));
         if at(&s, close, b">>") { return next(&s, close); }
         return next(&s, next(&s, close));
     }
@@ -2467,7 +2521,7 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if series_kind(t) < 3 { return next(&s, closing(&s, base)); }
         return next(&s, element_end(&s, next(&s, next(&s, base))));
     }
-    if t >= 79868928 {
+    if t >= 79803392 {
         let payload: usize = next(&s, q);
         if !at(&s, payload, b"[") { return next(&s, next(&s, payload)); }
         return next(&s, next(&s, closing(&s, payload)));
@@ -2849,7 +2903,10 @@ fn paired_arrays(catalog: &[u64], s: &[u8], open: usize) -> usize {
     if !at(&s, comma, b",") || type_code_in(&catalog, &s, second) != ty { return 0; }
     if !at(&s, after_type_in(&catalog, &s, second), b")")
         || array_len_in(&catalog, &s, first) != array_len_in(&catalog, &s, second) { return 0; }
-    return 1917000000 + ty;
+    if ty == 8 { return 1917000008; }
+    if ty == 12 { return 1917000012; }
+    if ty == 19 { return 1917000019; }
+    return 1917000047;
 }
 
 fn plain_component(t: usize) -> bool {
@@ -2919,11 +2976,12 @@ pub fn result_type_in(catalog: &[u64], s: &[u8], fn_name: usize) -> usize {
         if t >= 67 && t <= 68 { return t; }
         if t >= 79 && t <= 83 { return t; }
         if t >= 89 && t <= 98 { return t; }
+        if t == 16777406 { return t; }
         if t >= 100 && t <= 16777316 { return t; }
         if t >= 20000100 && t <= 36777316 { return t; }
         if t >= 40000100 && t <= 56777316 { return t; }
         if t >= 60000100 && t <= 76777316 { return t; }
-        if t >= 79868928 && t <= 97039360 { return t; }
+        if t >= 79803392 && t <= 97039360 { return t; }
         if t >= 240000000 && t <= 671092876777316 { return t; }
         if t >= 1000000000000000 && t < 2600000000000000 { return t; }
         if t >= 3000000000000000 && t < 4600000000000000 { return t; }
@@ -3182,13 +3240,20 @@ pub fn local_end(s: &[u8], p: usize) -> usize {
     q
 }
 
-// A linear owner may expose a two-field payload in one step. Only
-// the requested binding enters lookup, preserving source-order scope.
+// One let may bind several names from a record or a pair. Only the
+// requested binding enters lookup, preserving source-order scope.
 fn pattern_name(s: &[u8], decl: usize, name: usize) -> usize {
     let first = next(&s, next(&s, decl));
-    let comma = next(&s, first);
-    let second = next(&s, comma);
-    if at(&s, comma, b",") && same_token(&s, second, name) { return second; }
+    let mut p = first;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if same_token(&s, p, name) { return p; }
+        let comma = next(&s, p);
+        let item = next(&s, comma);
+        if !at(&s, comma, b",") || item <= p { return first; }
+        p = item;
+    }
     return first;
 }
 
@@ -3339,7 +3404,7 @@ pub fn host_name(s: &[u8], p: usize) -> bool {
 // Return a fixed array in an owning aggregate so the caller never borrows
 // storage in the callee frame. Boolean and signed arrays remain local.
 pub fn returned_array(kind: usize) -> bool {
-    return kind == 8 || kind == 12 || kind == 19 || kind == 35 || kind == 47;
+    return kind == 16777406 || kind == 8 || kind == 12 || kind == 19 || kind == 35 || kind == 47;
 }
 
 pub fn byte_width(catalog: &[u64], s: &[u8], name: usize) -> u64 {
@@ -3370,6 +3435,7 @@ pub fn emit_return(catalog: &[u64], s: &[u8], name: usize, proto: bool) {
         else if t == 19 { print_str(" { m_u32 data["); }
         else if t == 12 { print_str(" { m_u64 data["); }
         else if t == 35 { print_str(" { m_usize data["); }
+        else if t == 16777406 { print_str(" { m_z data["); }
         else { print_str(" { m_u8 data["); }
         if size == 0 { print_str("1"); } else { print_uint(size); }
         print_str("]; m_usize len; }");

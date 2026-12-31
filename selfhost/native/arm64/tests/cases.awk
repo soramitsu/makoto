@@ -125,7 +125,7 @@ function calls(    n, i, k, r, t, types, count, list, order) {
         line("const " n " 7\nconst " n + 1 " 31")
         if (k > 0) line("call " n + 2 " " hash " " n + 3 " " n + 2)
         if (k > 1) for (i = 0; i < n; i++) line("not " i " " i)
-        if (k > 1) line("call " n + 2 " " hash " " n + 3 " " n + 2)
+        if (k > 1) line("const " n + 2 " 9\ncall " n + 2 " " hash " " n + 3 " " n + 2)
         for (i = n - 1; i >= 0; i--) line("castw " n + 2 " " i "\nmulw " n " " n " " n + 1 "\naddw " n " " n " " n + 2)
         line("ret " n)
         if (k > 0) sub(/const [0-9]+ 7\n/, "&const " n + 2 " 5\naddr " n + 3 " data 0 0\n", body)

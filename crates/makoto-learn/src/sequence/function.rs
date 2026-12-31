@@ -375,9 +375,6 @@ impl Iterator for Rows<'_> {
         self.index += 1;
         self.inner.next()
     }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(if self.done { 0 } else { self.inner.len() }))
-    }
 }
 impl std::iter::FusedIterator for Rows<'_> {}
 /// A graph encoder with clipped-sum pooling and a learned stop test.

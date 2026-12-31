@@ -15,7 +15,8 @@ fn aligned(model: &[u8]) -> Option<Vec<u8>> uses alloc {
 }
 
 fn enumeration(model: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let rows = std::byte_pattern::all(&model,b"enum zBranchType { @*@};")?;
+    let pattern = b"enum zBranchType { @*@};";
+    let rows = std::byte_pattern::all(&model,&pattern)?;
     let mut out = std::byte_writer::writer();
     let mut found = false;
     for i in 0usize..rows.len() {
@@ -24,9 +25,12 @@ fn enumeration(model: &[u8]) -> Option<Vec<u8>> uses alloc {
         let end = rows[i].end;
         if start >= end || end > model.len() || rows[i].captures.len() != 1 { return None; }
         if start > 0 && model[start-1] != 10 { continue; }
-        let n = rows[i].captures[0].len();
-        if n < 2 || rows[i].captures[0][n-1] != 32 { continue; }
-        if std::bytes::find(&rows[i].captures[0],b"{",0) < n { continue; }
+        let fields = std::byte_pattern::full_match(&model[start..end],&pattern)?;
+        if fields.len() != 1 { return None; }
+        let field = std::bytes::copy(&fields[0])?;
+        let n = field.len();
+        if n < 2 || field[n-1] != 32 { continue; }
+        if std::bytes::find(&field,b"{",0) < n { continue; }
         if found { return None; }
         found = true;
         std::byte_writer::put(&mut out,&model[start..end]);
@@ -127,7 +131,8 @@ fn report(inputs: &[u8], raw: &[u8], current: bool) -> Option<Vec<u8>> uses allo
     let local_object = std::json_value::boolean(&doc,std::json_object::get(&table,b"trusted_object")?)?;
     let object = std::json_value::string(&doc,std::json_object::get(&table,b"object")?)?;
     if object.len() != 64 || !std::hex::is_lowercase(&object) { return None; }
-    profile(&doc,std::json_object::get(&table,b"observed")?,current)?;
+    let observed = std::json_object::get(&table,b"observed")?;
+    profile(&doc,observed,current)?;
     std::bytes::copy(b"ok")
 }
 

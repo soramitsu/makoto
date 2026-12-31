@@ -61,3 +61,62 @@
                 (ih x y computed I W C Q rules
                   (fn k McTag a MsWord b MsWord cached (McHit s k a b)
                     (MmHit D g read s k a b start cached I W C Q rules))))))))))))))
+
+; A successful state test after probing a bucket. These two proofs
+; discharge the full ordered-key requirement in MgRefine. The fresh
+; allocation case also transports the result to the caller's old
+; handles, using the one-step path obtained from the physical writes.
+(thm MgCheckedSlot
+  (Pi D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+    (-> (MmReach D g read s) (McLive s x) (MgRecursive D g read s call)
+        (McMatch s j x y) (MgInspect (McStateOf s j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      start (MmReach D g read s) lx (McLive s x) ih (MgRecursive D g read s call)
+      match (McMatch s j x y) pass (MgInspect (McStateOf s j) (call McPending x y))
+    (let A (McMatch s j x y) (let B (MgInspect (McStateOf s j) (call McPending x y))
+      (MgRefine D g read s call j x y start lx ih
+        (inr (McWordEq x y) (And A B) (pair A B match pass)))))))
+(thm MgFromHit
+  (Pi D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord first MsWord
+    (-> (MmReach D g read s) (McLive s x) (MgRecursive D g read s call)
+        (RwEquiv key tag) (RwView m (RwArchive key) s) (RwLinks m Rw8 s) (RwPointer s first)
+        (RwSeek (m s) Rw8 (RwGateAt RwAGate tag x y McZero) first j)
+        (MgInspect (McStateOf s j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord first MsWord
+      start (MmReach D g read s) lx (McLive s x) ih (MgRecursive D g read s call)
+      eq (RwEquiv key tag) view (RwView m (RwArchive key) s)
+      links (RwLinks m Rw8 s) ptr (RwPointer s first)
+      seek (RwSeek (m s) Rw8 (RwGateAt RwAGate tag x y McZero) first j)
+    (MgCheckedSlot D g read s call j x y start lx ih
+      (RwEquivHit m key s tag x y first j eq view links ptr seek))))
+(thm MgFreshPath
+  (Pi D KSig g KG read MsDecode m RwMemory s MsState t MsState j MsWord k McKey
+    (-> (RwAllocated m Rw8 s t j k) (McDecode read t) (MmPath D g read s t)))
+  (fn D KSig g KG read MsDecode m RwMemory s MsState t MsState j MsWord k McKey
+      allocated (RwAllocated m Rw8 s t j k) dec (McDecode read t)
+      P McInv old (P s) next (MxInductive (MmBasis D) g read P)
+    (next s t old (RwStep (MmBasis D) g read m Rw8 s t j k allocated dec))))
+(thm MgFromNew
+  (Pi D KSig g KG read MsDecode s MsState t MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord
+    (-> (MmReach D g read s) (McLive s x) (McLive s y) (MgRecursive D g read t call)
+        (RwEquiv key tag) (RwAllocated m Rw8 s t j (key tag x y McZero)) (McDecode read t)
+        (MgInspect (McStateOf t j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState t MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord
+      start (MmReach D g read s) lx (McLive s x) ly (McLive s y) ih (MgRecursive D g read t call)
+      eq (RwEquiv key tag) new (RwAllocated m Rw8 s t j (key tag x y McZero)) dec (McDecode read t)
+      pass (MgInspect (McStateOf t j) (call McPending x y))
+    (let path (MgFreshPath D g read m s t j (key tag x y McZero) new dec)
+    (let live (McKeep s t (MxPrefixPath (MmBasis D) g read s t path) x lx)
+    (let stable (MmUnchanged D g read s t start path)
+    (let hit (left (McMatch t j x y) (McFlagEq (McStateOf t j) McEmpty)
+        (RwEquivNew m key s t tag x y j eq new))
+      (stable x lx (fn v KT (MrCompare D g v (read s y)))
+        (stable y ly (MrCompare D g (read t x))
+          (MgCheckedSlot D g read t call j x y (MmAfter D g read s t start path) live ih hit pass)))))))))

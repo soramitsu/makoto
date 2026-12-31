@@ -173,15 +173,47 @@ pub fn digest(o: &Object) -> Option<[u8;64]> {
     std::sha256::finalize(&hash)
 }
 
-// The caller also checks the package name in the object's manifest.
+// The model of the object's Kamotsu.toml in `m`, or cert_value::NONE.
+pub fn manifest(o: &Object, name: &[u8], m: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let row = match find(&o,b"Kamotsu.toml") {
+        Some(i) => i,
+        None => { say(&mut problem,b"{} has no Kamotsu.toml",&name,b"",b""); return cert_value::NONE; },
+    };
+    let source = contents(&o,row);
+    if !std::utf8::valid(&source) {
+        let mut why: Vec<u8> = vec_new();
+        src_toml::put_invalid(&mut why,&source);
+        say(&mut problem,b"{}/Kamotsu.toml: {}",&name,&why,b"");
+        return cert_value::NONE;
+    }
+    let mut list = diag::diagnostics();
+    let root = cert_manifest::read(&source,0,&mut list,&mut m);
+    if root == cert_value::NONE {
+        // The original reports these without a file, so without a location.
+        let files = diag::sources();
+        let mut words: Vec<u8> = vec_new();
+        diag::render_all(&mut words,&list,&files);
+        say(&mut problem,b"{}/Kamotsu.toml: {}",&name,&words,b"");
+    }
+    root
+}
+
 pub fn verify(o: &Object, name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> bool uses alloc {
     let actual = match digest(&o) {
         Some(d) => d,
         None => { say(&mut problem,b"{} has too many tracked bytes",&name,b"",b""); return false; },
     };
-    if compare(&actual,&p.sha256) == 0 { return true; }
-    let head = fill(b"tracked-file SHA-256 mismatch for {} at {}: ",&name,&p.revision,b"");
-    say(&mut problem,b"{}expected {}, found {}",&head,&p.sha256,&actual);
+    if compare(&actual,&p.sha256) != 0 {
+        let head = fill(b"tracked-file SHA-256 mismatch for {} at {}: ",&name,&p.revision,b"");
+        say(&mut problem,b"{}expected {}, found {}",&head,&p.sha256,&actual);
+        return false;
+    }
+    let mut m = cert_value::new();
+    let root = manifest(&o,&name,&mut m,&mut problem);
+    if root == cert_value::NONE { return false; }
+    let found = cert_value::text(&m,cert_value::find(&m,root,b"name"));
+    if compare(&found,&name) == 0 { return true; }
+    say(&mut problem,b"expected package {}, found {}",&name,&found,b"");
     false
 }
 
@@ -317,14 +349,19 @@ fn read_files(root: &[u8], found: &[u8], problem: &mut Vec<u8>) -> Object uses a
     o
 }
 
-// Every file below `root`, checked against the pin's digest.
-pub fn read_directory(root: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
-    let good = valid_pin(&name,&p,&mut problem);
-    if !good { return refused(); }
+// Every file below `root`.
+pub fn read_tree(root: &[u8], problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
     let mut found: Vec<u8> = vec_new();
     let read = scan(&root,b"",DEPTH,&mut found,&mut problem);
     if !read { return refused(); }
-    let o = read_files(&root,&found,&mut problem);
+    read_files(&root,&found,&mut problem)
+}
+
+// The same, checked against the pin's digest.
+pub fn read_directory(root: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let good = valid_pin(&name,&p,&mut problem);
+    if !good { return refused(); }
+    let o = read_tree(&root,&mut problem);
     if !o.good { return o; }
     let same = verify(&o,&name,&p,&mut problem);
     if same { o } else { refused() }

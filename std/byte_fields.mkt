@@ -107,6 +107,25 @@ pub fn word(text: &[u8], offset: usize) -> Option<Span> {
     Some(Span { start: a, end: b, next: b })
 }
 
+pub fn split_words(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        let part = match word(&text,i) { Some(s) => s, None => { break; }, };
+        if part.start < i || part.start >= part.end || part.end > text.len() { return None; }
+        let value = std::bytes::copy(&text[part.start..part.end])?;
+        let room = vec_try_reserve(&mut parts,1);
+        if !room { return None; }
+        vec_push(&mut parts,value);
+        i = part.end;
+    }
+    if parts.len() > text.len() { return None; }
+    Some(parts)
+}
+
 pub fn contains_line(text: &[u8], key: &[u8]) -> bool {
     if text.len() == 0 || key.len() > text.len() { return false; }
     let mut i = 0usize;
@@ -192,6 +211,51 @@ pub fn identifier(text: &[u8], offset: usize) -> Option<Span> {
         b += 1;
     }
     Some(Span { start: a, end: b, next: b })
+}
+
+pub fn prefixed_digits(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span> {
+    if prefix.len() == 0 || offset >= text.len() { return None; }
+    let mut pos = offset;
+    while pos < text.len()
+        invariant offset <= pos && pos <= text.len()
+        decreases text.len()-pos
+    {
+        let a = std::bytes::find(&text,&prefix,pos);
+        if a < pos || a >= text.len() || prefix.len() >= text.len()-a { return None; }
+        match digit_run(&text,a+prefix.len(),10) {
+            Some(s) => {
+                if s.end <= a || s.end > text.len() { return None; }
+                return Some(Span { start:a, end:s.end, next:s.end });
+            },
+            None => { pos = a+1; },
+        }
+    }
+    None
+}
+
+pub fn prefixed_identifier(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span> {
+    if prefix.len() == 0 || offset >= text.len() { return None; }
+    let mut pos = offset;
+    while pos < text.len()
+        invariant offset <= pos && pos <= text.len()
+        decreases text.len()-pos
+    {
+        let a = std::bytes::find(&text,&prefix,pos);
+        if a < pos || a >= text.len() || prefix.len() >= text.len()-a { return None; }
+        let start = a+prefix.len();
+        if identifier_byte(text[start]) {
+            let mut end = start+1;
+            while end < text.len() && identifier_byte(text[end])
+                invariant a < end && end <= text.len()
+                decreases text.len()-end
+            {
+                end += 1;
+            }
+            return Some(Span { start:a, end:end, next:end });
+        }
+        pos = a+1;
+    }
+    None
 }
 
 pub fn contains_identifier(text: &[u8], key: &[u8]) -> bool {
@@ -303,6 +367,51 @@ pub fn split_ranges(text: &[u8], delimiter: &[u8]) -> Option<Vec<Span>> {
     let room = vec_try_reserve(&mut fields,1);
     if !room { return None; }
     vec_push(&mut fields,Span { start:p, end:text.len(), next:text.len() });
+    if fields.len() == 0 { return None; }
+    Some(fields)
+}
+
+pub fn split_top_level(text: &[u8], delimiter: &[u8]) -> Option<Vec<Span>> {
+    if delimiter.len() == 0 { return None; }
+    for i in 0usize..delimiter.len() {
+        let c = delimiter[i];
+        if c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 { return None; }
+    }
+    let mut fields: Vec<Span> = vec_new();
+    let mut stack: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant start <= i && i <= text.len()
+        decreases text.len()-i
+    {
+        let c = text[i];
+        if c == 40 || c == 91 || c == 123 {
+            let room = vec_try_reserve(&mut stack,1);
+            if !room { return None; }
+            let close = if c == 40 { 41u8 } else if c == 91 { 93u8 } else { 125u8 };
+            vec_push(&mut stack,close);
+        } else if c == 41 || c == 93 || c == 125 {
+            if stack.len() == 0 { return None; }
+            let last = stack.len()-1;
+            let want = vec_remove(&mut stack,last);
+            if want != c { return None; }
+        } else if stack.len() == 0 && delimiter.len() <= text.len()-i
+            && equal(&text[i..i+delimiter.len()],&delimiter) {
+            let next = i+delimiter.len();
+            let room = vec_try_reserve(&mut fields,1);
+            if !room { return None; }
+            vec_push(&mut fields,Span { start:start, end:i, next:next });
+            start = next;
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    if stack.len() != 0 { return None; }
+    let room = vec_try_reserve(&mut fields,1);
+    if !room { return None; }
+    vec_push(&mut fields,Span { start:start, end:text.len(), next:text.len() });
     if fields.len() == 0 { return None; }
     Some(fields)
 }

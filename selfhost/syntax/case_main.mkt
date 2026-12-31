@@ -1,0 +1,629 @@
+// Runs the test cases of selfhost/syntax/cases and shows trees.
+//
+//   cases FILE ...     run case files, status 1 if a case fails
+//   sources FILE ...   sources that parse without a diagnostic, keep their
+//                      tree through the formatter, and stay inside 0.1
+//   canonical FILE ... sources that are their own canonical form
+//   show FILE ...      the diagnostics as JSON and the tree of each file
+//
+// A case file has groups. `%% KIND` starts one. Each case of the group is a
+// source and then the expected text on lines that start with `=`:
+//
+//   %% expr
+//   a + b * c
+//   = (+ a (* b c))
+//
+// The source is its lines without the last line end. Text before the first
+// group is a comment. The kinds, where ROLE is impl, spec, proof or any:
+//
+//   tree ROLE     no diagnostics, and this tree on one line. The formatted
+//                 text has the same tree and is its own canonical form.
+//                 An empty expected line leaves out the first check.
+//   part ROLE     the same, but each expected line is a part of the tree
+//   expr, spec-expr, stmt, block
+//                 the same for a part of a function
+//   kept ROLE     the tree in spite of diagnostics
+//   codes ROLE    the codes of all diagnostics in order
+//   stmt-codes, spec-codes
+//                 the same for a part of a function
+//   has ROLE      this code is among them
+//   refused ROLE  at least one, whatever is expected
+//   said ROLE     each diagnostic on a line as `CODE LO..HI MESSAGE`
+//   at ROLE       the source marks a range «so». The first diagnostic has
+//                 this code and this range.
+//   only ROLE     the same, and there is no other
+//   beyond ROLE   the codes of what 0.1 does not have
+//   beyond-said ROLE
+//                 the same with messages
+//   gate ROLE     the same as beyond. The formatted text has the same
+//                 refusals of the same constructs.
+//   format        the canonical form, whose lines all have a line end
+//   format-codes  the codes of the formatter
+//   same          the source, with a last line end, is its canonical form
+//   tokens        the tokens of the lexer, separated by spaces
+//   lex-codes     the codes of the lexer
+//   utf8          `ok`, or the range of the first bytes at fault
+//
+// `escaped` at the end of a header says that `\n`, `\r`, `\t`, `\\` and `\xHH`
+// in the sources of the group stand for those bytes.
+use diag::Diagnostics;
+use std::byte_index::compare;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use syn_codes::put;
+
+const LARGEST: usize = 1073741824;
+
+struct Run { total: u64, failed: u64 }
+
+fn number(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut unit = 1u64;
+    while value / unit > 9 { unit *= 10; }
+    while unit > 0 {
+        let digit = [48u8 + (value / unit % 10) as u8];
+        put(&mut out, &digit);
+        unit /= 10;
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    compare(&a, &b) == 0
+}
+
+fn starts(text: &[u8], at: usize, head: &[u8]) -> bool {
+    if text.len() - at < head.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() {
+        if text[at + i] != head[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn holds(text: &[u8], part: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at + part.len() <= text.len() {
+        if starts(&text, at, &part) { return true; }
+        at += 1;
+    }
+    false
+}
+
+// The end of the line that starts at `at`, without its line end.
+fn line_end(text: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < text.len() && text[i] != 10 { i += 1; }
+    i
+}
+
+// ---- One text --------------------------------------------------------------
+
+fn put_codes(out: &mut Vec<u8>, list: &Diagnostics) uses alloc {
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut out, b" "); }
+        diag::put_code(&mut out, &list, i);
+    }
+}
+
+fn put_said(out: &mut Vec<u8>, list: &Diagnostics, spans: bool) uses alloc {
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut out, b"\n"); }
+        diag::put_code(&mut out, &list, i);
+        put(&mut out, b" ");
+        if spans {
+            let place = diag::place(&list, i);
+            number(&mut out, place.lo as u64);
+            put(&mut out, b"..");
+            number(&mut out, place.hi as u64);
+            put(&mut out, b" ");
+        }
+        diag::put_message(&mut out, &list, i);
+    }
+}
+
+// The tree of a text on one line, or its diagnostics.
+fn put_tree(out: &mut Vec<u8>, source: &[u8], role: usize) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    let n = syn_parse::parse(&mut p, &source, 0, role);
+    if diag::count(&p.diags) > 0 {
+        put_said(&mut out, &p.diags, true);
+        return false;
+    }
+    syn_debug::print_file_line(&mut out, &p.tree, &source, n, false);
+    true
+}
+
+// Format a text into `out`. If it cannot be formatted, `out` says why.
+fn put_formatted(out: &mut Vec<u8>, source: &[u8], codes_only: bool) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    if syn_format::format(&mut p, &mut out, &source, 0) { return true; }
+    if codes_only { put_codes(&mut out, &p.diags); } else { put_said(&mut out, &p.diags, true); }
+    false
+}
+
+// The tree, and a remark if the formatter changes it or its own output.
+fn put_accepted(out: &mut Vec<u8>, source: &[u8], role: usize) uses alloc {
+    let start = out.len();
+    if !put_tree(&mut out, &source, role) { return; }
+    let mut text: Vec<u8> = vec_new();
+    if !put_formatted(&mut text, &source, false) {
+        put(&mut out, b"\nnot formatted: ");
+        put(&mut out, &text);
+        return;
+    }
+    let mut again: Vec<u8> = vec_new();
+    let parsed = put_tree(&mut again, &text, role);
+    if !parsed || !same(&again, &out[start..out.len()]) {
+        put(&mut out, b"\nthe formatted text has another tree: ");
+        put(&mut out, &again);
+    }
+    let mut twice: Vec<u8> = vec_new();
+    let formatted = put_formatted(&mut twice, &text, false);
+    if !formatted || !same(&twice, &text) {
+        put(&mut out, b"\nnot its own canonical form: ");
+        put(&mut out, &text);
+    }
+}
+
+// Child n of the list that starts at `at` in a printed tree, packed.
+fn child(tree: &[u8], at: usize, n: usize) -> usize {
+    let mut i = at + 1;
+    let mut left = n;
+    let mut start = i;
+    let mut depth = 0usize;
+    while i < tree.len() {
+        let c = tree[i];
+        if c == 34 {
+            i += 1;
+            while tree[i] != 34 {
+                if tree[i] == 92 { i += 1; }
+                i += 1;
+            }
+        }
+        if c == 40 { depth += 1; }
+        if depth == 0 && (c == 32 || c == 41) {
+            if left == 0 { return start | i << 32; }
+            left -= 1;
+            start = i + 1;
+        }
+        if c == 41 && depth > 0 { depth -= 1; }
+        i += 1;
+    }
+    0
+}
+
+// Print the part of an accepted function that a kind is about, which `path`
+// finds from the file: one digit for each step, the last step first.
+fn put_part(out: &mut Vec<u8>, before: &[u8], source: &[u8], after: &[u8], role: usize, path: usize) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &before);
+    put(&mut text, &source);
+    put(&mut text, &after);
+    let mut tree: Vec<u8> = vec_new();
+    put_accepted(&mut tree, &text, role);
+    let end = line_end(&tree, 0);
+    if end < tree.len() || tree.len() == 0 || tree[0] != 40 { put(&mut out, &tree); return; }
+    let mut at = tree.len() << 32;
+    let mut left = path;
+    while left > 0 {
+        at = child(&tree, at & 4294967295, left % 10);
+        left /= 10;
+    }
+    put(&mut out, &tree[(at & 4294967295)..(at >> 32)]);
+}
+
+fn put_parsed(out: &mut Vec<u8>, source: &[u8], role: usize, what: usize) uses alloc {
+    let mut p = syn_parse::parser();
+    let n = syn_parse::parse(&mut p, &source, 0, role);
+    if what == 0 { put_codes(&mut out, &p.diags); }
+    if what == 1 { put_said(&mut out, &p.diags, true); }
+    if what == 2 { syn_debug::print_file_line(&mut out, &p.tree, &source, n, false); }
+}
+
+fn wrapped_codes(out: &mut Vec<u8>, before: &[u8], source: &[u8], role: usize) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &before);
+    put(&mut text, &source);
+    put(&mut text, b" }");
+    put_parsed(&mut out, &text, role, 0);
+}
+
+fn mark(text: &[u8], last: u8) -> usize {
+    let mut i = 0usize;
+    while i + 1 < text.len() && (text[i] != 194 || text[i + 1] != last) { i += 1; }
+    i
+}
+
+// The codes of the diagnostics, and a remark if the first one is not over the
+// marked range.
+fn put_marked(out: &mut Vec<u8>, source: &[u8], role: usize, all: bool) uses alloc {
+    let a = mark(&source, 171);
+    let b = mark(&source, 187);
+    if b + 2 > source.len() || a > b { put(&mut out, b"the source marks no range"); return; }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &source[0..a]);
+    put(&mut text, &source[a + 2..b]);
+    put(&mut text, &source[b + 2..source.len()]);
+    let mut p = syn_parse::parser();
+    let _ = syn_parse::parse(&mut p, &text, 23, role);
+    let count = diag::count(&p.diags);
+    if count == 0 { put(&mut out, b"no diagnostic"); return; }
+    diag::put_code(&mut out, &p.diags, 0);
+    let place = diag::place(&p.diags, 0);
+    if place.lo != a || place.hi != b - 2 || place.file != 23 || all && count > 1 {
+        put(&mut out, b"\n");
+        put_said(&mut out, &p.diags, true);
+    }
+}
+
+fn put_beyond(out: &mut Vec<u8>, source: &[u8], role: usize, said: bool) uses alloc {
+    let mut p = syn_parse::parser();
+    let n = syn_parse::parse(&mut p, &source, 0, role);
+    if diag::count(&p.diags) > 0 { put_said(&mut out, &p.diags, true); return; }
+    let list = syn_profile::beyond_0_1(&p.tree, n);
+    if said { put_said(&mut out, &list, false); } else { put_codes(&mut out, &list); }
+}
+
+// Each refusal of the 0.1 check with the text it is about, without spaces.
+fn put_constructs(out: &mut Vec<u8>, source: &[u8], role: usize) uses alloc {
+    let mut p = syn_parse::parser();
+    let n = syn_parse::parse(&mut p, &source, 0, role);
+    let list = syn_profile::beyond_0_1(&p.tree, n);
+    for i in 0usize..diag::count(&list) {
+        diag::put_message(&mut out, &list, i);
+        put(&mut out, b"|");
+        let place = diag::place(&list, i);
+        let from = out.len();
+        for k in place.lo..place.hi {
+            if source[k] > 32 { put(&mut out, &source[k..k + 1]); }
+        }
+        if out.len() == from { put(&mut out, b"(nothing)"); }
+        put(&mut out, b"\n");
+    }
+}
+
+fn put_gate(out: &mut Vec<u8>, source: &[u8], role: usize) uses alloc {
+    put_beyond(&mut out, &source, role, false);
+    let mut text: Vec<u8> = vec_new();
+    let formatted = put_formatted(&mut text, &source, false);
+    let mut one: Vec<u8> = vec_new();
+    put_constructs(&mut one, &source, role);
+    let mut two: Vec<u8> = vec_new();
+    if formatted { put_constructs(&mut two, &text, role); }
+    if holds(&one, b"(nothing)") || !same(&one, &two) {
+        put(&mut out, b"\nthe refusals before and after formatting:\n");
+        put(&mut out, &one);
+        put(&mut out, &two);
+    }
+}
+
+fn put_quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    put(&mut out, b"\"");
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            put(&mut out, &text[i..i + 1]);
+        } else {
+            let high = c / 16;
+            let low = c % 16;
+            let a = if high < 10 { 48 + high } else { 87 + high };
+            let b = if low < 10 { 48 + low } else { 87 + low };
+            let code = [92u8, 120, a, b];
+            put(&mut out, &code);
+        }
+    }
+    put(&mut out, b"\"");
+}
+
+fn put_tokens(out: &mut Vec<u8>, source: &[u8], codes_only: bool) uses alloc {
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &source, 0);
+    if codes_only { put_codes(&mut out, &list); return; }
+    for i in 0usize..syn_lex::count(&t) {
+        let k = syn_lex::kind(&t, i);
+        if i > 0 { put(&mut out, b" "); }
+        let word = syn_codes::text_of(&tree, if k < syn_lex::KEYWORD { syn_lex::text(&t, i) } else { 0usize });
+        if k == syn_lex::EOF { put(&mut out, b"end"); }
+        else if k == syn_lex::ERROR { put(&mut out, b"error"); }
+        else if k == syn_lex::NAME || k == syn_lex::NUMBER { put(&mut out, &word); }
+        else if k == syn_lex::LABEL { put(&mut out, b"'"); put(&mut out, &word); }
+        else if k == syn_lex::TEXT { put_quoted(&mut out, &word); }
+        else if k == syn_lex::BYTES { put(&mut out, b"b"); put_quoted(&mut out, &word); }
+        else if syn_lex::is_keyword(k) {
+            let reserved = syn_codes::text_of(&tree, k - syn_lex::KEYWORD);
+            put(&mut out, &reserved);
+        }
+        else { syn_lex::spell(&mut out, k); }
+        if k == syn_lex::NUMBER && syn_lex::suffix(&t, i) > 0 {
+            let s = syn_lex::suffix(&t, i);
+            if s == syn_ast::BIG_INT { put(&mut out, b"BigInt"); }
+            else if s == syn_ast::BIG_UINT { put(&mut out, b"BigUint"); }
+            else {
+                let suffix = syn_codes::text_of(&tree, syn_lex::int_keyword(s) - syn_lex::KEYWORD);
+                put(&mut out, &suffix);
+            }
+        }
+    }
+}
+
+fn put_utf8(out: &mut Vec<u8>, source: &[u8]) uses alloc {
+    let mut list = diag::diagnostics();
+    if syn_utf8::check(&mut list, &source, 37) { put(&mut out, b"ok"); return; }
+    let place = diag::place(&list, 0);
+    if place.file != 37 || !diag::has_code(&list, 0, b"E0001") { put(&mut out, b"another diagnostic"); return; }
+    number(&mut out, place.lo as u64);
+    put(&mut out, b"..");
+    number(&mut out, place.hi as u64);
+}
+
+// ---- Case files ------------------------------------------------------------
+
+fn hexadecimal(c: u8) -> u8 {
+    if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }
+}
+
+fn unescape(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut one = [text[i]];
+        if text[i] == 92 && i + 1 < text.len() {
+            i += 1;
+            let c = text[i];
+            one[0] = c;
+            if c == 110 { one[0] = 10; }
+            if c == 114 { one[0] = 13; }
+            if c == 116 { one[0] = 9; }
+            if c == 120 && i + 2 < text.len() {
+                one[0] = hexadecimal(text[i + 1]) * 16 + hexadecimal(text[i + 2]);
+                i += 2;
+            }
+        }
+        put(&mut out, &one);
+        i += 1;
+    }
+    out
+}
+
+// Word n of a header.
+fn header_word(text: &[u8], lo: usize, hi: usize, n: usize) -> usize {
+    let mut at = lo;
+    let mut left = n;
+    while left > 0 {
+        while at < hi && text[at] != 32 { at += 1; }
+        if at < hi { at += 1; }
+        left -= 1;
+    }
+    let mut end = at;
+    while end < hi && text[end] != 32 { end += 1; }
+    at | end << 32
+}
+
+fn role_of(word: &[u8]) -> usize {
+    if same(&word, b"impl") { return syn_ast::ROLE_IMPL; }
+    if same(&word, b"spec") { return syn_ast::ROLE_SPEC; }
+    if same(&word, b"proof") { return syn_ast::ROLE_PROOF; }
+    syn_parse::ANY_ROLE
+}
+
+// What the case gives. True if it is a known kind.
+fn outcome(got: &mut Vec<u8>, kind: &[u8], role: usize, source: &[u8]) -> bool uses alloc {
+    if same(&kind, b"tree") || same(&kind, b"part") { put_accepted(&mut got, &source, role); return true; }
+    if same(&kind, b"expr") { put_part(&mut got, b"fn t() { let v = ", &source, b"; }", syn_ast::ROLE_IMPL, 211312); return true; }
+    if same(&kind, b"stmt") { put_part(&mut got, b"fn t() { ", &source, b" }", syn_ast::ROLE_IMPL, 11312); return true; }
+    if same(&kind, b"block") { put_part(&mut got, b"fn t() -> u8 ", &source, b"", syn_ast::ROLE_IMPL, 1412); return true; }
+    if same(&kind, b"spec-expr") { put_part(&mut got, b"spec fn t() -> bool { ", &source, b" }", syn_ast::ROLE_SPEC, 111412); return true; }
+    if same(&kind, b"kept") { put_parsed(&mut got, &source, role, 2); return true; }
+    if same(&kind, b"codes") || same(&kind, b"has") || same(&kind, b"refused") { put_parsed(&mut got, &source, role, 0); return true; }
+    if same(&kind, b"stmt-codes") { wrapped_codes(&mut got, b"fn t() { ", &source, syn_ast::ROLE_IMPL); return true; }
+    if same(&kind, b"spec-codes") { wrapped_codes(&mut got, b"spec fn t() -> bool { ", &source, syn_ast::ROLE_SPEC); return true; }
+    if same(&kind, b"said") { put_parsed(&mut got, &source, role, 1); return true; }
+    if same(&kind, b"at") { put_marked(&mut got, &source, role, false); return true; }
+    if same(&kind, b"only") { put_marked(&mut got, &source, role, true); return true; }
+    if same(&kind, b"beyond") { put_beyond(&mut got, &source, role, false); return true; }
+    if same(&kind, b"beyond-said") { put_beyond(&mut got, &source, role, true); return true; }
+    if same(&kind, b"gate") { put_gate(&mut got, &source, role); return true; }
+    if same(&kind, b"tokens") { put_tokens(&mut got, &source, false); return true; }
+    if same(&kind, b"lex-codes") { put_tokens(&mut got, &source, true); return true; }
+    if same(&kind, b"utf8") { put_utf8(&mut got, &source); return true; }
+    if same(&kind, b"format-codes") {
+        if put_formatted(&mut got, &source, true) { put(&mut got, b"\nformatted"); }
+        return true;
+    }
+    if same(&kind, b"format") || same(&kind, b"same") {
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text, &source);
+        if same(&kind, b"same") { put(&mut text, b"\n"); }
+        if put_formatted(&mut got, &text, false) {
+            let mut twice: Vec<u8> = vec_new();
+            let again = put_formatted(&mut twice, &got, false);
+            if !again || !same(&twice, &got) {
+                put(&mut got, b"not its own canonical form:\n");
+                put(&mut got, &twice);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+// Whether every line of `parts` is in the first line of `text`, which is the
+// only one.
+fn has_parts(text: &[u8], parts: &[u8]) -> bool {
+    if line_end(&text, 0) < text.len() { return false; }
+    let mut at = 0usize;
+    while at < parts.len() {
+        let end = line_end(&parts, at);
+        if !holds(&text, &parts[at..end]) { return false; }
+        at = end + 1;
+    }
+    true
+}
+
+fn one_case(run: &mut Run, place: &[u8], kind: &[u8], role: usize, source: &[u8], wanted: &[u8]) uses alloc, io {
+    run.total += 1;
+    let mut got: Vec<u8> = vec_new();
+    let known = outcome(&mut got, &kind, role, &source);
+    let mut want: Vec<u8> = vec_new();
+    if same(&kind, b"same") { put(&mut want, &source); } else { put(&mut want, &wanted); }
+    if same(&kind, b"same") || same(&kind, b"format") { put(&mut want, b"\n"); }
+    let mut good = same(&got, &want);
+    if same(&kind, b"tree") && wanted.len() == 0 { good = got.len() > 0 && got[0] == 40 && line_end(&got, 0) == got.len(); }
+    if same(&kind, b"part") || same(&kind, b"has") { good = has_parts(&got, &wanted); }
+    if same(&kind, b"refused") { good = got.len() > 0; }
+    if known && good { return; }
+    run.failed += 1;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &place);
+    if known { put(&mut out, b": failed\n--- source\n"); } else { put(&mut out, b": unknown kind of case\n--- source\n"); }
+    put(&mut out, &source);
+    put(&mut out, b"\n--- expected\n");
+    put(&mut out, &want);
+    put(&mut out, b"\n--- got\n");
+    put(&mut out, &got);
+    put(&mut out, b"\n");
+    print_bytes(&out);
+}
+
+fn case_file(run: &mut Run, path: &[u8], text: &[u8]) uses alloc, io {
+    let mut at = 0usize;
+    let mut line = 1u64;
+    // The current header, packed. Nothing runs before the first one.
+    let mut header = 0usize;
+    while at < text.len() {
+        let end = line_end(&text, at);
+        if starts(&text, at, b"%% ") {
+            header = at + 3 | end << 32;
+            at = end + 1;
+            line += 1;
+        } else if header == 0 {
+            at = end + 1;
+            line += 1;
+        } else {
+            let mut place: Vec<u8> = vec_new();
+            put(&mut place, &path);
+            put(&mut place, b":");
+            number(&mut place, line);
+            let from = at;
+            while at < text.len() && text[at] != 61 {
+                at = line_end(&text, at) + 1;
+                line += 1;
+            }
+            let to = if at > from { at - 1 } else { at };
+            let mut wanted: Vec<u8> = vec_new();
+            let mut any = false;
+            while at < text.len() && text[at] == 61 {
+                let stop = line_end(&text, at);
+                if any { put(&mut wanted, b"\n"); }
+                any = true;
+                if stop > at + 2 { put(&mut wanted, &text[at + 2..stop]); }
+                at = stop + 1;
+                line += 1;
+            }
+            let lo = header & 4294967295;
+            let hi = header >> 32;
+            let kind = header_word(&text, lo, hi, 0);
+            let second = header_word(&text, lo, hi, 1);
+            let role = role_of(&text[(second & 4294967295)..(second >> 32)]);
+            let mut source: Vec<u8> = vec_new();
+            if starts(&text, hi - 7, b"escaped") {
+                let plain = unescape(&text[from..to]);
+                put(&mut source, &plain);
+            } else {
+                put(&mut source, &text[from..to]);
+            }
+            one_case(&mut run, &place, &text[(kind & 4294967295)..(kind >> 32)], role, &source, &wanted);
+        }
+    }
+}
+
+// ---- Whole files -----------------------------------------------------------
+
+fn ends(text: &[u8], tail: &[u8]) -> bool {
+    text.len() >= tail.len() && starts(&text, text.len() - tail.len(), &tail)
+}
+
+fn role_from_path(path: &[u8]) -> usize {
+    if ends(&path, b".spec.mkt") { return syn_ast::ROLE_SPEC; }
+    if ends(&path, b".proof.mkt") { return syn_ast::ROLE_PROOF; }
+    syn_ast::ROLE_IMPL
+}
+
+fn whole_file(run: &mut Run, path: &[u8], text: &[u8], canonical: bool) uses alloc, io {
+    run.total += 1;
+    let mut problem: Vec<u8> = vec_new();
+    if canonical {
+        let mut out: Vec<u8> = vec_new();
+        let formatted = put_formatted(&mut out, &text, false);
+        if !formatted || !same(&out, &text) { put(&mut problem, &out); }
+    } else {
+        let role = role_from_path(&path);
+        let mut tree: Vec<u8> = vec_new();
+        put_accepted(&mut tree, &text, role);
+        let first = line_end(&tree, 0);
+        if tree.len() == 0 || tree[0] != 40 { put(&mut problem, &tree); }
+        if first < tree.len() { put(&mut problem, &tree[first..tree.len()]); }
+        put_beyond(&mut problem, &text, role, true);
+    }
+    if problem.len() == 0 { return; }
+    run.failed += 1;
+    print_bytes(&path);
+    print_bytes(b": failed\n");
+    print_bytes(&problem);
+    print_bytes(b"\n");
+}
+
+fn show(path: &[u8], text: &[u8]) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    let mut p = syn_parse::parser();
+    let mut files = diag::sources();
+    let _ = diag::add_source(&mut files, &path, &text);
+    let n = syn_parse::parse(&mut p, &text, 0, role_from_path(&path));
+    for i in 0usize..diag::count(&p.diags) {
+        diag::write_json(&mut out, &p.diags, i, &files, b"");
+        put(&mut out, b"\n");
+    }
+    syn_debug::print_file(&mut out, &p.tree, &text, n, false);
+    print_bytes(&out);
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let none: Vec<u8> = vec_new();
+    let word = match path_argument(i) { Some(w) => w, None => { return none; }, };
+    word
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut run = Run { total: 0, failed: 0 };
+    let mode = argument(1);
+    let mut i = 2usize;
+    let mut more = true;
+    while more {
+        let path = argument(i);
+        let text = match read_argument(i, LARGEST) {
+            Some(data) => data,
+            None => {
+                eprint_bytes(b"cannot read ");
+                eprint_bytes(&path);
+                eprint_bytes(b"\n");
+                return 2;
+            },
+        };
+        if same(&mode, b"cases") { case_file(&mut run, &path, &text); }
+        else if same(&mode, b"sources") { whole_file(&mut run, &path, &text, false); }
+        else if same(&mode, b"canonical") { whole_file(&mut run, &path, &text, true); }
+        else { show(&path, &text); }
+        i += 1;
+        let next = argument(i);
+        more = next.len() > 0;
+    }
+    if same(&mode, b"show") { return 0; }
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out, run.total);
+    put(&mut out, b" cases, ");
+    number(&mut out, run.failed);
+    put(&mut out, b" failed\n");
+    print_bytes(&out);
+    if run.failed > 0 || run.total == 0 { 1 } else { 0 }
+}

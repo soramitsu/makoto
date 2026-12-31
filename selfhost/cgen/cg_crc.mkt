@@ -1,0 +1,257 @@
+// The nibble-table CRC-64/XZ reduction. One iteration is checked as a
+// transfer from any CRC and position, so compiler temporaries, names and
+// contracts do not matter. Another polynomial, reflection or table entry
+// keeps the original loop.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::push;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_SHR;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use core_ids::UNOP_BITNOT;
+
+pub struct Range { pub ok: bool, pub data: u64, pub start: u64, pub end: u64 }
+
+fn none() -> Range { Range { ok: false, data: 0, start: 0, end: 0 } }
+
+// Terms with a nibble step n: kind*4+n. Zero is an unknown value.
+const UNKNOWN: u64 = 0;
+const CRC: u64 = 4;
+const POSITION: u64 = 8;
+const BYTE_INDEX: u64 = 12;
+const BYTE: u64 = 16;
+// The state after the byte and then zero, one or two nibble steps.
+const FOLD: u64 = 20;
+const SHIFTED: u64 = 24;
+const LOW_NIBBLE: u64 = 28;
+const TABLE_INDEX: u64 = 32;
+const REMAINDER: u64 = 36;
+const NEXT: u64 = 40;
+const FOUR: u64 = 44;
+const FIFTEEN: u64 = 48;
+const ONE: u64 = 52;
+const OTHER: u64 = 56;
+
+struct Slots { table: u64, crc: u64, index: u64, data: u64, end: u64 }
+
+fn xz_table(p: &Image, words: u64) -> bool {
+    if len(&p,words) != 16 { return false; }
+    for i in 0usize..16 {
+        let mut v = i as u64;
+        for _step in 0usize..4 {
+            let low = v & 1;
+            v = v >> 1;
+            if low == 1 { v = v ^ 14514072000185962306; }
+        }
+        let o = item(&p,words,i);
+        if !cg_core::is_const(&p,o) || !cg_core::is_value(&p,o,v as i128,INTTY_U64) { return false; }
+    }
+    true
+}
+
+fn operand(p: &Image, terms: &[u64], o: u64) -> u64 {
+    if cg_core::is_copy(&p,o) { return terms[payload(&p,o) as usize]; }
+    if !cg_core::is_int(&p,o) { return UNKNOWN; }
+    if cg_core::is_value(&p,o,4,INTTY_U32) { return FOUR; }
+    if cg_core::is_value(&p,o,15,INTTY_U64) { return FIFTEEN; }
+    if cg_core::is_value(&p,o,1,INTTY_USIZE) { return ONE; }
+    OTHER
+}
+
+fn binary(op: u64, a: u64, b: u64) -> u64 {
+    if op == BINOP_BITXOR {
+        if (a == CRC && b == BYTE) || (a == BYTE && b == CRC) { return FOLD; }
+        if a/4*4 == SHIFTED && b/4*4 == REMAINDER && a%4 == b%4 { return FOLD+a%4+1; }
+        if b/4*4 == SHIFTED && a/4*4 == REMAINDER && a%4 == b%4 { return FOLD+a%4+1; }
+        return UNKNOWN;
+    }
+    if op == BINOP_SHR && a/4*4 == FOLD && a%4 < 2 && b == FOUR { return SHIFTED+a%4; }
+    if op == BINOP_BITAND {
+        if a/4*4 == FOLD && a%4 < 2 && b == FIFTEEN { return LOW_NIBBLE+a%4; }
+        if b/4*4 == FOLD && b%4 < 2 && a == FIFTEEN { return LOW_NIBBLE+b%4; }
+    }
+    // The test of the loop shows that the next position exists.
+    if (op == BINOP_ADD || op == BINOP_ADDWRAP) && a == POSITION && b == ONE { return NEXT; }
+    UNKNOWN
+}
+
+fn value(p: &Image, terms: &[u64], v: &Slots, s: u64) -> u64 {
+    let r = cg_core::rv(&p,s);
+    if cg_core::is_let(&p,s,RVALUE_USE) { return operand(&p,&terms,r); }
+    if cg_core::is_let(&p,s,RVALUE_LOAD) {
+        let id = cg_core::place_local(&p,r);
+        if cg_core::is_whole(&p,r) { return terms[id as usize]; }
+        let projs = cg_core::projections(&p,r);
+        if len(&p,projs) != 1 || tag(&p,item(&p,projs,0)) != PROJ_INDEX { return UNKNOWN; }
+        let at = terms[payload(&p,item(&p,projs,0)) as usize];
+        if at == BYTE_INDEX && id == v.data { return BYTE; }
+        if at/4*4 == TABLE_INDEX && id == v.table { return REMAINDER+at%4; }
+        return UNKNOWN;
+    }
+    // Both conversions keep every value that can occur.
+    if cg_core::is_let(&p,s,RVALUE_CAST) {
+        let from = operand(&p,&terms,get(&p,r,RVCAST_ARG));
+        let to = get(&p,r,RVCAST_TO);
+        if from == BYTE && to == INTTY_U64 { return BYTE; }
+        if from/4*4 == LOW_NIBBLE && to == INTTY_USIZE { return from; }
+        return UNKNOWN;
+    }
+    if cg_core::is_let(&p,s,RVALUE_BINARY) {
+        return binary(cg_core::binop(&p,s),operand(&p,&terms,cg_core::lhs(&p,s)),operand(&p,&terms,cg_core::rhs(&p,s)));
+    }
+    UNKNOWN
+}
+
+fn iteration(p: &Image, terms: &mut Vec<u64>, v: &Slots, body: u64) -> bool {
+    for i in 0usize..len(&p,body) {
+        let s = item(&p,body,i);
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_GHOST { continue; }
+        let mut to = 0u64;
+        let mut term = UNKNOWN;
+        if k == STMTKIND_LET { to = cg_core::dst(&p,s); term = value(&p,&terms,&v,s); }
+        else if k == STMTKIND_BOUNDSCHECK {
+            let r = cg_core::part(&p,s);
+            let at = get(&p,r,STMTBOUNDSCHECK_PLACE);
+            if !cg_core::is_whole(&p,at) { return false; }
+            to = get(&p,r,STMTBOUNDSCHECK_DST);
+            let index = operand(&p,&terms,get(&p,r,STMTBOUNDSCHECK_INDEX));
+            if index == POSITION && cg_core::place_local(&p,at) == v.data { term = BYTE_INDEX; }
+            else if index/4*4 == LOW_NIBBLE && cg_core::place_local(&p,at) == v.table { term = TABLE_INDEX+index%4; }
+        } else if k == STMTKIND_ASSIGN {
+            let r = cg_core::part(&p,s);
+            let at = get(&p,r,STMTASSIGN_PLACE);
+            to = cg_core::place_local(&p,at);
+            if !cg_core::is_whole(&p,at) || (to != v.crc && to != v.index) { return false; }
+            term = operand(&p,&terms,get(&p,r,STMTASSIGN_SRC));
+        } else { return false; }
+        if term == UNKNOWN || to == v.data || to == v.end || to == v.table { return false; }
+        terms[to as usize] = term;
+    }
+    terms[v.crc as usize] == FOLD+2 && terms[v.index as usize] == NEXT
+}
+
+// The first statement from i that is not ghost, or the length of the list.
+fn next(p: &Image, list: u64, from: usize) -> usize {
+    let mut i = from;
+    while i < len(&p,list) && cg_core::kind(&p,item(&p,list,i)) == STMTKIND_GHOST { i += 1; }
+    i
+}
+
+fn usize_value(p: &Image, f: u64, id: u64) -> bool {
+    let ty = cg_core::local_type(&p,f,id);
+    cg_core::mode_of(&p,f,id) == PARAMMODE_VALUE && tag(&p,ty) == TY_INT && payload(&p,ty) == INTTY_USIZE
+}
+
+// The emitted fast path checks the range against the slice. Outside it the
+// unchanged loop keeps its exact fault.
+pub fn recognize(p: &Image, f: u64) -> Range uses alloc {
+    let params = get(&p,f,FUNC_PARAMS);
+    let ret = get(&p,f,FUNC_RET);
+    if len(&p,params) != 3 || tag(&p,ret) != TY_INT || payload(&p,ret) != INTTY_U64
+        || len(&p,get(&p,f,FUNC_EFFECTS)) != 0 || !cg_core::has_body(&p,f) { return none(); }
+    let mut data = 0u64;
+    for i in 0usize..3 {
+        let id = get(&p,item(&p,params,i),PARAM_LOCAL);
+        let ty = cg_core::local_type(&p,f,id);
+        if data == 0 && cg_core::mode_of(&p,f,id) == PARAMMODE_REF && tag(&p,ty) == TY_SLICE
+            && tag(&p,payload(&p,ty)) == TY_INT && payload(&p,payload(&p,ty)) == INTTY_U8 { data = id+1; }
+    }
+    if data == 0 { return none(); }
+    let body = cg_core::body(&p,f);
+    let mut at = next(&p,body,0);
+    // Slots plus one.
+    let mut table = 0u64;
+    let mut crc = 0u64;
+    let mut index = 0u64;
+    let mut start = 0u64;
+    for _part in 0usize..3 {
+        if at == len(&p,body) { return none(); }
+        let s = item(&p,body,at);
+        if cg_core::kind(&p,s) != STMTKIND_LET { return none(); }
+        let to = cg_core::dst(&p,s)+1;
+        let r = cg_core::rv(&p,s);
+        if cg_core::is_let(&p,s,RVALUE_ARRAY) && xz_table(&p,r) { table = to; }
+        else if cg_core::is_let(&p,s,RVALUE_USE) && cg_core::is_const(&p,r) {
+            if !cg_core::is_value(&p,r,18446744073709551615,INTTY_U64) { return none(); }
+            crc = to;
+        }
+        else if cg_core::is_let(&p,s,RVALUE_USE) && cg_core::is_copy(&p,r) { index = to; start = payload(&p,r)+1; }
+        else if cg_core::is_let(&p,s,RVALUE_LOAD) && cg_core::is_whole(&p,r) { index = to; start = cg_core::place_local(&p,r)+1; }
+        else { return none(); }
+        at = next(&p,body,at+1);
+    }
+    if table == 0 || crc == 0 || index == 0 || at == len(&p,body) { return none(); }
+    let repeat = item(&p,body,at);
+    if cg_core::kind(&p,repeat) != STMTKIND_WHILE { return none(); }
+    let head = cg_core::head(&p,repeat);
+    let first = next(&p,head,0);
+    if first == len(&p,head) || next(&p,head,first+1) != len(&p,head) { return none(); }
+    let test = item(&p,head,first);
+    if !cg_core::is_binary(&p,test,BINOP_LT) || !cg_core::is_copy(&p,cg_core::rhs(&p,test))
+        || !cg_core::copies(&p,cg_core::cond(&p,repeat),cg_core::dst(&p,test))
+        || !cg_core::copies(&p,cg_core::lhs(&p,test),index-1) { return none(); }
+    let end = payload(&p,cg_core::rhs(&p,test));
+    if start-1 == end || !usize_value(&p,f,start-1) || !usize_value(&p,f,end) { return none(); }
+    let mut terms: Vec<u64> = vec_new();
+    for _i in 0usize..len(&p,get(&p,f,FUNC_LOCALS)) { push(&mut terms,UNKNOWN); }
+    terms[(crc-1) as usize] = CRC;
+    terms[(index-1) as usize] = POSITION;
+    let v = Slots { table: table-1, crc: crc-1, index: index-1, data: data-1, end: end };
+    if !iteration(&p,&mut terms,&v,cg_core::loop_body(&p,repeat)) { return none(); }
+    at = next(&p,body,at+1);
+    if at == len(&p,body) { return none(); }
+    let flip = item(&p,body,at);
+    if !cg_core::is_let(&p,flip,RVALUE_UNARY) || get(&p,cg_core::rv(&p,flip),RVUNARY_OP) != UNOP_BITNOT
+        || !cg_core::copies(&p,get(&p,cg_core::rv(&p,flip),RVUNARY_ARG),crc-1) { return none(); }
+    at = next(&p,body,at+1);
+    if at == len(&p,body) || next(&p,body,at+1) != len(&p,body) { return none(); }
+    let leave = item(&p,body,at);
+    if cg_core::kind(&p,leave) != STMTKIND_RETURN { return none(); }
+    let answer = get(&p,cg_core::part(&p,leave),STMTRETURN_VALUE);
+    if answer == 0 || !cg_core::copies(&p,answer-1,cg_core::dst(&p,flip)) { return none(); }
+    Range { ok: true, data: data-1, start: start-1, end: end }
+}

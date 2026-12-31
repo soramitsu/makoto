@@ -89,6 +89,15 @@ cat > consumer <<'JSON'
   {"name":{"module":"encoder","name":"write_text"}},
   {"name":{"module":"encoder","name":"seal"}}]}
 JSON
+# A typed benchmark may have wide literals and escaped field names.
+# Reject duplicates in nested objects before the independent observer.
+printf '{"core":[{"wide":18446744073709551615}]}' > unique
+"$binder" checked unique | cmp unique -
+"$binder" pretty unique | grep -q '18446744073709551615'
+printf '%s' '{"core":[{"name":"x","\u006eame":"y"}]}' > repeated
+for mode in checked pretty; do
+    if "$binder" "$mode" repeated >partial 2>error || [ -s partial ]; then exit 1; fi
+done
 for file in program library prior.library; do
     echo 'test proposition' > "$file.goal"
     echo '{"entry":4096}' > "$file.info"
@@ -139,6 +148,14 @@ jq -n '
    medium:path(true;false;2;14), "medium-padded":path(true;true;2;15),
    large:path(true;false;2;16), "large-padded":path(true;true;2;17),
    "bad-alignment":path(false;false;0;20), "short-or-oversize":path(false;false;0;22)}' > traces
+jq 'to_entries|map([.key,.value.nonempty,.value.padded,.value.caller_instructions,
+                        .value.crc_calls,.value.zero_calls])' traces > rows
+"$binder" traces rows > observed
+jq -e --slurpfile t traces '.==$t[0]' observed >/dev/null
+for change in '.[1][0]=.[0][0]' '.[1][0]="other"' 'del(.[1])' 'del(.[2][5])'; do
+    jq "$change" rows > changed
+    if "$binder" traces changed >partial 2>error || [ -s partial ]; then exit 1; fi
+done
 jq --slurpfile t traces '.partitions = ($t[0] | map_values(.caller_instructions)) |
     .property = "test contract" | .domain = "test domain"' crc > frame
 contracts > contract

@@ -109,3 +109,100 @@ sed '2d' seeds >short
 refuse --trials short 'incomplete or repeated clocks'
 sed 's/4_0$/4__0/' seeds >malformed
 refuse --trials malformed 'invalid trial data'
+
+# Exercise overlapping summaries on a compact model of the 218 comparison
+# blocks. The primary contributes one block, even when a study has no seeds.
+# Keep missed-case labels distinct from the interval diagnostic.
+jq -cnS '
+    def gate($size):
+      {wall:{missed:["case-5"],passed:($size-1),interval_above_one:$size},
+       cpu:{missed:[],passed:$size,interval_above_one:0},over_twice_cpu:$size,cases:$size,pairs:($size*120)};
+    def record($size): {cpu:"test",streams:{},controls:{delta:gate($size), difference:gate($size)}};
+    def blocks($size):
+      [range(2) | range($size) as $i | ["case-\($i)",[],
+       {over_twice_cpu:1,wall:{passed:($i!=5)},cpu:{passed:true}}]];
+    {history:{primary_manifest:"test","arm/validation":record(31),"arm/retest":record(31),chains:record(16)},
+     streams:[{},{},{},{}],cases:(blocks(31)+blocks(31)+blocks(16)+blocks(31))}' > model
+jq -c '{full:.history["arm/retest"],estimates:[.cases[] |
+        [.[0],{wall:{order_adjusted:1.2,interval95:[1.1,1.3]},cpu:{order_adjusted:1,interval95:[0.8,1.2]}}]]}' \
+    model > diagnostic
+"$bin" --timing model diagnostic > output
+jq -e '.blocks==219 and .pairs==26280 and .comparison_pairs==26160 and .new_pairs==7440 and
+       .common.delta.wall=={missed_at_least_once:["case-5"],passed_every_time:15} and
+       .full.difference.wall.passed_every_time==30 and (.full.delta.studies|length)==3 and
+       (.cases.difference["case-17"]|length)==3 and (.cases.delta["case-5"]|length)==4' output >/dev/null
+for edit in '.full.cpu="changed"' '.full.streams={x:"new"}' '.full.controls.delta.cpu.passed=0' \
+            '.estimates[1][0]="different"' '.estimates[0][1].wall.interval95=[1,1]' \
+            'del(.estimates[-1])'; do
+    jq "$edit" diagnostic > invalid
+    if "$bin" --timing model invalid >output 2>errors || [ -s output ]; then exit 1; fi
+done
+mkdir -p full/study full/hold-delta full/hold-difference
+for k in study hold-delta hold-difference; do
+    : >"full/$k.md"
+    : >"full/$k.json"
+done
+: >full/host-before.log
+: >full/host-after.log
+"$bin" --inventory full >/dev/null
+: >full/extra
+refuse --inventory full 'unexpected full study inventory'
+mv full/extra full/study/samples
+ln -s ../study/samples full/hold-delta/trials.csv
+refuse --inventory full 'indirect timing input'
+echo 'Checked the four-study comparison and rejected six changed observations and two inventory edits.'
+
+
+# The benchmark rounds each observation before finding the median.
+# The independent reader deliberately compares the exact quotient.
+awk 'BEGIN {
+    printf "["
+    for (i=0; i<120; i++) {
+        if (i) printf ","
+        printf "[9007199254740992,9007199254740993,1,1]"
+    }
+    print "]"
+}' >block
+"$bin" --summary block >exact
+"$bin" --rounded-summary block >rounded
+jq -e '.wall.passed and .wall.wins==120 and .wall.rust_over_makoto==1' exact >/dev/null
+jq -e '(.wall.passed|not) and .wall.wins==120 and .wall.rust_over_makoto==1' rounded >/dev/null
+refuse --rounded-summary trials 'invalid trial data'
+
+# Prefixes admit only named files and their parent directories.
+mkdir -p prefix/study/first
+printf '{}\n' >prefix/scope.json
+printf '{}\n' >prefix/study/first/manifest.json
+printf '{"files":["scope.json","study/first/manifest.json"],"declaration":"{}\\n"}' >plan
+"$bin" --study-prefix prefix plan >/dev/null
+refuse_prefix() {
+    rc=0
+    "$bin" --study-prefix prefix plan >output 2>errors || rc=$?
+    test "$rc" = 1
+    test ! -s output
+    grep -Fq "$1" errors
+}
+mkdir prefix/empty
+refuse_prefix 'timing files disagree'
+rmdir prefix/empty
+ln -s study prefix/link
+refuse_prefix 'indirect timing input'
+rm prefix/link
+printf ' ' >>prefix/study/first/manifest.json
+refuse_prefix 'noncanonical timing manifest'
+printf ' ' >>prefix/scope.json
+refuse_prefix 'changed timing declaration'
+
+for control in delta difference; do
+    mkdir -p "pair/hold-$control"
+    folder=pair/study/comparisons/$control
+    for path in "pair/study/edges/$control" "$folder/first" "$folder/repeat" "$folder/chain" \
+        "$folder/chain/first" "$folder/chain/repeat"; do
+        mkdir -p "$path"
+        printf '{\n  "files": {}\n}\n' >"$path/manifest.json"
+    done
+done
+"$bin" --study-inventory pair >/dev/null
+: >pair/study/extra
+refuse --study-inventory pair 'missing or extra study files'
+echo 'Checked the original rounding order, both timing inventories and six changed inputs.'

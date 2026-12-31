@@ -14,18 +14,18 @@ branch-choice, segment-entry or checkpoint hypotheses.
 
 ## Reproduction
 
-Use Python 3.12, Kamotsu built from this checkout and the Lean 4.30.0
+Use Kamotsu built from this checkout and the Lean 4.30.0
 binary directory. Extract the source JSON from the accompanying
 qualification archive. From the repository root, set `bundle` to the directory containing the two source files.
 
 ```sh
 export KAMOTSU="$PWD/target/release/kamotsu"
 d=formal/native/reconciliation
-python3.12 -B "$d/trajectory.py" --bundle "$bundle/trajectory.json" \
+sh "$d/trajectory.sh" --bundle "$bundle/trajectory.json" \
   --lean-bin "$LEAN_BIN" --jobs 3 --handlers
 sh "$d/trajectory_checks/test.sh"
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_TRAJECTORY="$bundle/trajectory.json" \
-  python3.12 -OB "$d/trajectory.py" --controls
+  sh "$d/trajectory.sh" --controls
 ```
 
 The [Makoto checks](trajectory_checks/README.md) authenticate the
@@ -33,7 +33,7 @@ complete checkpoint stream before extracting any register state.
 They also check the pinned report digests, seven theorem names and
 axiom lists and the ordered results of the archive controls.
 
-The [reader](trajectory.py) accepts the pinned 141,285,442-byte source
+The [reader](trajectory_checks/src/main.mkt) accepts the pinned 141,285,442-byte source
 bundle with SHA-256
 `53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b`.
 It checks the digest before parsing JSON or starting Lean. The
@@ -60,8 +60,7 @@ The base and extended conclusions depend only on `propext`,
 `Classical.choice` and `Quot.sound`.
 
 To reconstruct the archive from the [guarded capture](grouped-arm64.md#guarded-instruction-replay),
-use its Python environment, a compiler built with this checkout's standard
-library, the earlier source bundle and a new output
+use this checkout’s compiler, the earlier source bundle and a new output
 path. The final flag limits this command to regenerating and comparing
 the input bytes. Omit it and supply `--lean-bin` to run the proofs too.
 
@@ -71,7 +70,7 @@ export KAMOTSU="$PWD/target/release/kamotsu"
 sh "$d/trajectory_blocks/test.sh"
 sh "$d/trajectory_pages/test.sh"
 sh "$d/trajectory_sources/test.sh"
-"$py" -OB "$d/trajectory.py" --base "$bundle/retail-kernel.json" \
+sh "$d/trajectory.sh" --base "$bundle/retail-kernel.json" \
   --measure "$e/niuepay-vector/chain/measure" \
   --run "$e/niuepay-machine/retail-steps/run" \
   --bundle "$work/regenerated.json" --sources-only
@@ -134,7 +133,7 @@ steps with the actual instruction index.
 
 ## How the input reaches both programs
 
-The [host](trajectory.py) checks the identities of the 50,542,768-byte
+The [exporter](trajectory_checks/src/generation.mkt) checks the identities of the 50,542,768-byte
 boot request and the step capture, all 33 closing snapshot lengths and
 the digest of the complete ordered snapshot bytes. The
 [extractor](trajectory_pages/src/main.mkt) reads all eight little-endian

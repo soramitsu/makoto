@@ -1,0 +1,148 @@
+// Simple pre-emission comparisons use guard's four-word representation.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn symbol(out: &mut Vec<u8>, op: u64) -> bool uses alloc {
+    if op == 0 { return append(&mut out,b"<="); }
+    append(&mut out,b">=")
+}
+
+pub fn record(rule: &[u64], width: usize, channels: usize, steps: bool)
+              -> Option<Vec<u8>> uses alloc {
+    if !guard::valid(&rule,width,channels) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"{\"before_emit\":true,\"channel\":") || !append_decimal(&mut out,rule[0])
+        || !append(&mut out,b",\"limit\":") { return None; }
+    if steps {
+        if !append(&mut out,b"\"steps\"") { return None; }
+    } else if !append_decimal(&mut out,sequence::DEFAULT_LIMIT as u64) { return None; }
+    if !append(&mut out,b",\"op\":\"") || !symbol(&mut out,rule[1])
+        || !append(&mut out,b"\",\"rhs\":{") { return None; }
+    if rule[2] == 0 {
+        if !append(&mut out,b"\"constant\":") { return None; }
+    } else if rule[2] == 1 {
+        if !append(&mut out,b"\"channel\":") { return None; }
+    } else if !append(&mut out,b"\"context\":") { return None; }
+    if !append_decimal(&mut out,rule[3]) || !append(&mut out,b"}}") { return None; }
+    Some(out)
+}
+
+fn operand(out: &mut Vec<u8>, rule: &[u64], channels: usize, names: &[Vec<u8>],
+           right: bool) -> bool uses alloc {
+    if !right { return append(&mut out,&names[rule[0] as usize]); }
+    if rule[2] == 0 { return append_decimal(&mut out,rule[3]) && append(&mut out,b"u8"); }
+    let start = if rule[2] == 1 { 0usize } else { channels };
+    append(&mut out,&names[start+(rule[3] as usize)])
+}
+
+fn comparison(out: &mut Vec<u8>, rule: &[u64], channels: usize, names: &[Vec<u8>]) -> bool uses alloc {
+    operand(&mut out,&rule,channels,&names,false) && append(&mut out,b" ")
+        && symbol(&mut out,rule[1]) && append(&mut out,b" ")
+        && operand(&mut out,&rule,channels,&names,true)
+}
+
+pub fn expression(rule: &[u64], width: usize, channels: usize, names: &[Vec<u8>])
+                  -> Option<Vec<u8>> uses alloc {
+    if !guard::valid(&rule,width,channels) || names.len() != channels+width { return None; }
+    for i in 0usize..names.len() {
+        if !source::name(&names[i]) { return None; }
+    }
+    let mut out: Vec<u8> = vec_new();
+    if !comparison(&mut out,&rule,channels,&names) { return None; }
+    Some(out)
+}
+
+// The stride check establishes that the operands approach each other by
+// one or two units per step. Test before subtracting, and widen the gap
+// before rounding so a gap of 255 can produce a count of 128.
+pub fn count(rule: &[u64], model: &[u64], names: &[Vec<u8>], limit: &[u8])
+             -> Option<Vec<u8>> uses alloc {
+    let stride = guard::stride(&model,&rule)?;
+    let channels = model[1] as usize;
+    if !source::names(&names,&limit,channels+(model[0] as usize)) { return None; }
+    let prefix = bindings::fresh(&names,&limit)?;
+    let mut until = std::bytes::copy(&prefix)?;
+    if !append(&mut until,b"until") { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let reverse = rule[1] == 1;
+    if !append(&mut out,b"if ") || !comparison(&mut out,&rule,channels,&names)
+        || !append(&mut out,b" { return 0usize; }\nlet ") || !append(&mut out,&until)
+        || !append(&mut out,b" = ") { return None; }
+    if stride == 2 && !append(&mut out,b"((") { return None; }
+    if !append(&mut out,b"(") || !operand(&mut out,&rule,channels,&names,reverse)
+        || !append(&mut out,b" - ") || !operand(&mut out,&rule,channels,&names,!reverse)
+        || !append(&mut out,b") as usize") { return None; }
+    if stride == 2 && !append(&mut out,b") + 1) / 2") { return None; }
+    if !append(&mut out,b";\n") || !bindings::begin(&mut out,&prefix)
+        || !append(&mut out,b"if ") || !append(&mut out,&until)
+        || !append(&mut out,b" > ") || !append(&mut out,&limit)
+        || !append(&mut out,b" { ") || !append(&mut out,&limit)
+        || !append(&mut out,b" } else { ") || !append(&mut out,&until)
+        || !append(&mut out,b" }") || !bindings::end(&mut out,&prefix) { return None; }
+    Some(out)
+}
+
+fn examples() -> Option<()> uses alloc {
+    let names = probes::fields(true)?;
+    let literal = [0u64,0,0,255];
+    let pair = [1u64,1,1,0];
+    let context = [1u64,1,2,0];
+    let a = record(&literal,1,2,false)?;
+    let b = record(&pair,1,2,true)?;
+    let c = record(&context,1,2,false)?;
+    assert std::bytes::equal(&a,b"{\"before_emit\":true,\"channel\":0,\"limit\":4096,\"op\":\"<=\",\"rhs\":{\"constant\":255}}");
+    assert std::bytes::equal(&b,b"{\"before_emit\":true,\"channel\":1,\"limit\":\"steps\",\"op\":\">=\",\"rhs\":{\"channel\":0}}");
+    assert std::bytes::equal(&c,b"{\"before_emit\":true,\"channel\":1,\"limit\":4096,\"op\":\">=\",\"rhs\":{\"context\":0}}");
+    let x = expression(&literal,1,2,&names)?;
+    let y = expression(&pair,1,2,&names)?;
+    let z = expression(&context,1,2,&names)?;
+    assert std::bytes::equal(&x,b"a <= 255u8");
+    assert std::bytes::equal(&y,b"b >= a");
+    assert std::bytes::equal(&z,b"b >= seed");
+    let mut model = [255u64;240];
+    model[0] = 1;
+    model[1] = 2;
+    model[129] = 256;
+    model[144] = 256;
+    model[141] = 254;
+    model[155] = 256;
+    let both = count(&pair,&model,&names,b"limit")?;
+    assert std::bytes::equal(&both,b"if b >= a { return 0usize; }\nlet mr0_until = (((a - b) as usize) + 1) / 2;\nlet mr0_ = if mr0_until > limit { limit } else { mr0_until }; mr0_");
+    let one = count(&context,&model,&names,b"mr0_until")?;
+    assert std::bytes::equal(&one,b"if b >= seed { return 0usize; }\nlet mr1_until = (seed - b) as usize;\nlet mr1_ = if mr1_until > mr0_until { mr0_until } else { mr1_until }; mr1_");
+    Some(())
+}
+
+#[test]
+fn thresholds_share_operands_and_round_after_widening() uses alloc {
+    assert examples() == Some(());
+}
+
+fn refusals() -> Option<()> uses alloc {
+    let names = probes::fields(false)?;
+    let rule = [0u64,0,0,3];
+    let mut model = [255u64;240];
+    model[0] = 1;
+    model[1] = 1;
+    model[129] = 256;
+    let stuck = count(&rule,&model,&names,b"cap");
+    match stuck { Some(_) => { return None; }, None => {}, }
+    model[141] = 254;
+    let alias = count(&rule,&model,&names,b"a");
+    match alias { Some(_) => { return None; }, None => {}, }
+    let bad = count(&rule,&model,&names,b"n + 1");
+    match bad { Some(_) => { return None; }, None => {}, }
+    let truncated = record(&rule[0..3],1,1,true);
+    match truncated { Some(_) => { return None; }, None => {}, }
+    let invalid = [0u64,0,2,1];
+    let missing = expression(&invalid,1,1,&names);
+    match missing { Some(_) => { return None; }, None => {}, }
+    let short = expression(&rule,2,1,&names);
+    match short { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn thresholds_reject_bad_operands_and_unsupported_counts() uses alloc {
+    assert refusals() == Some(());
+}

@@ -1,0 +1,347 @@
+mod fields;
+mod observed;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::sha256::hex;
+
+const MODEL: [u8;64] = b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8";
+const COMMIT: [u8;40] = b"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8";
+// Indices in the concatenated batch and scalar regions. Flip one field
+// bit in each operation. The twentieth request rebases BL by one word.
+const EDITS: [usize;20] = [0,72,83,114,118,141,255,269,277,290,292,311,411,422,474,515,529,774,1943,411];
+const BITS: [u32;19] = [10,5,0,16,15,30,5,5,0,20,12,19,0,15,22,12,0,11,15];
+const KEYS: [u8;275] = b"[\"frame\",\"byte_constant\",\"vector_destination\",\"index\",\"pair_offset\",\"high_half\",\"source_register\",\"back_edge\",\"branch_condition\",\"lane\",\"inverted_condition\",\"bit_number\",\"call\",\"pre_index\",\"immediate_shift\",\"index_scale\",\"nzcv\",\"extract_start\",\"post_index\",\"scalar_interior\"]";
+
+fn original(i: usize) -> Option<usize>
+    ensures match result { Some(k) => k < 1949, None => true, }
+{
+    if i < 1949 { return Some(i); }
+    if i >= 1969 { return None; }
+    let k = EDITS[i-1949];
+    if k >= 1949 { return None; }
+    Some(k)
+}
+
+fn encoding(image: &[u8], i: usize) -> Option<u32> {
+    let k = original(i)?;
+    let offset = if k < 422 { 8usize } else { 16usize };
+    let word = load32(&image,offset+4*k);
+    if i < 1949 { return Some(word); }
+    if i == 1968 {
+        if word == u32::MAX { return None; }
+        return Some(word+1);
+    }
+    if i >= 1968 { return None; }
+    Some(word ^ (1u32 <<% BITS[i-1949]))
+}
+
+fn address(image: &[u8], k: usize) -> Option<u64> {
+    let base = load64(&image,if k < 422 { 0 } else { 1696 });
+    if k >= 1949 || base < 0x100000000 || base > 0x100100000 || base%4 != 0 { return None; }
+    let i = if k < 422 { k } else { k-422 };
+    Some(base+4*(i as u64))
+}
+
+fn plan(image: &[u8], changes: bool) -> Option<Vec<u8>> uses alloc {
+    if image.len() != 7812 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"regions\":[[");
+    number(&mut out,address(&image,0)?);
+    put(&mut out,b",\"");
+    hex_bytes(&mut out,&image[8..1696],false);
+    put(&mut out,b"\"],[");
+    number(&mut out,address(&image,422)?);
+    put(&mut out,b",\"");
+    hex_bytes(&mut out,&image[1704..7812],false);
+    put(&mut out,b"\"]");
+    if changes {
+        put(&mut out,b",[");
+        number(&mut out,address(&image,411)?);
+        put(&mut out,b",\"");
+        let mut bytes = [0u8;4];
+        let changed_word = encoding(&image,1968)?;
+        let ok = std::little_endian::store32(&mut bytes,0,changed_word);
+        if !ok { return None; }
+        hex_bytes(&mut out,&bytes,false);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"],\"words\":[");
+    let total = if changes { 1969usize } else { 1949usize };
+    for i in 0usize..total {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let word = encoding(&image,i)?;
+        number(&mut out,word as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}\n");
+    finish(out)
+}
+
+fn direct(tag: u64) -> bool {
+    tag == 67 || tag == 68 || tag == 69 || tag == 117 || tag == 118 || tag == 1009 || tag == 1010
+}
+
+fn target(image: &[u8], i: usize, tag: u64, record: &[u8]) -> Option<bool> uses io {
+    if !direct(tag) { return Some(true); }
+    let args = item(&record,0,1);
+    let n = count(&record,args)?;
+    if n == 0 { return None; }
+    let last = item(&record,args,n-1);
+    let dest = unsigned(&record,item(&record,last,1))?;
+    if tag == 68 { return Some(i == 411 && dest == load64(&image,1696)); }
+    let base = address(&image,if i < 422 { 0 } else { 422 })?;
+    let size = if i < 422 { 1688u64 } else { 6108u64 };
+    if base > 0x100100000 || dest < base || dest >= base+size || dest%4 != 0 {
+        eprint_bytes(b"nonlocal branch\n");
+        return None;
+    }
+    Some(true)
+}
+
+struct Coverage {
+    masks: [u64;1037],
+    counts: [u64;13],
+    order: [usize;13],
+    next: usize,
+}
+
+fn bump(c: &mut Coverage, key: usize, n: u64) -> Option<()> {
+    if key >= 13 || c.counts[key] > 1000000 || n > 1000 { return None; }
+    if c.counts[key] == 0 && key >= 8 {
+        if c.next >= 13 { return None; }
+        c.order[c.next] = key;
+        c.next += 1;
+    }
+    c.counts[key] += n;
+    Some(())
+}
+
+fn add_record(c: &mut Coverage, tag: u64, n: usize, record: &[u8]) -> Option<()> uses alloc {
+    if tag == 0 || tag > 1036 || c.masks[tag as usize] >= 1949 { return None; }
+    c.masks[tag as usize] += 1;
+    let args = array_offsets(&record,item(&record,0,1))?;
+    let mode = unsigned(&record,item(&record,0,2))?;
+    let cc = unsigned(&record,item(&record,0,3))?;
+    bump(&mut c,0,1)?;
+    bump(&mut c,1,n as u64)?;
+    bump(&mut c,2,args.len() as u64)?;
+    if direct(tag) { bump(&mut c,3,1)?; }
+    if cc != 0 { bump(&mut c,4,1)?; }
+    if mode&1 != 0 { bump(&mut c,5,1)?; }
+    if mode&2 != 0 { bump(&mut c,6,1)?; }
+    if mode&4 != 0 { bump(&mut c,7,1)?; }
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let at = args[i];
+        if at >= record.len() { return None; }
+        if record[at] == 34 { bump(&mut c,8,1)?; }
+        else {
+            let kind = item(&record,at,0);
+            if is_value(&record,kind,b"\"mem\"") { bump(&mut c,9,1)?; }
+            else if is_value(&record,kind,b"\"imm\"") { bump(&mut c,10,1)?; }
+            else if is_value(&record,kind,b"\"vec\"") {
+                bump(&mut c,11,1)?;
+                if !is_value(&record,item(&record,at,4),b"-1") { bump(&mut c,12,1)?; }
+            } else { return None; }
+        }
+    }
+    Some(())
+}
+
+fn coverage(c: &Coverage) -> Option<Vec<u8>> uses alloc {
+    if c.next < 8 || c.next > 13 || c.counts[0] != 1949 || c.masks[68] != 1 { return None; }
+    let mut total = 0u64;
+    for i in 8usize..12usize {
+        if total > 4000000 || c.counts[i] > 1000000 { return None; }
+        total += c.counts[i];
+    }
+    if total != c.counts[2] { return None; }
+    let names = b"[\"words\",\"fields\",\"operands\",\"direct\",\"conditions\",\"writes_flags\",\"writeback\",\"post_index\",\"reg\",\"mem\",\"imm\",\"vec\",\"indexed_lanes\"]";
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..c.next {
+        if i >= 13 { return None; }
+        let k = c.order[i];
+        if k >= 13 { return None; }
+        let key = string(&names,item(&names,0,k))?;
+        add_unsigned(&mut out,&key,c.counts[k])?;
+    }
+    ordered_object(&out)
+}
+
+fn report(c: &Coverage, image: &[u8], code: &[u8], kind: &[u8], rejected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 7812 { return None; }
+    let mut names: Vec<u8> = vec_new();
+    for i in 1usize..1037usize {
+        let total = c.masks[i];
+        if total != 0 {
+            let key = std::decimal::digits(i as u64)?;
+            add_unsigned(&mut names,&key,total)?;
+        }
+    }
+    let masks = ordered_object(&names)?;
+    let summary = coverage(&c)?;
+    let digest = hex(&image);
+    let batch = hex(&code[8..1696]);
+    let scalar = hex(&code[1704..7812]);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"kind",&kind,true)?;
+    add(&mut out,b"image_sha256",&digest,true)?;
+    add_unsigned(&mut out,b"words",1949)?;
+    add(&mut out,b"batch_sha256",&batch,true)?;
+    add(&mut out,b"scalar_sha256",&scalar,true)?;
+    add(&mut out,b"sail_commit",&COMMIT,true)?;
+    add(&mut out,b"sail_sha256",&MODEL,true)?;
+    add_unsigned(&mut out,b"clauses",1036)?;
+    add(&mut out,b"coverage",&summary,false)?;
+    add(&mut out,b"masks",&masks,false)?;
+    add(&mut out,b"rejected",&rejected,false)?;
+    let compact = ordered_object(&out)?;
+    let pretty = std::json_text::indented(&compact,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
+fn changed(rejected: &mut Vec<u8>, i: usize, k: usize) -> Option<()> uses alloc {
+    let key = string(&KEYS,item(&KEYS,0,i))?;
+    if i == 19 {
+        add(&mut rejected,&key,b"wrong scalar call destination",true)?;
+    } else {
+        let mut position = writer();
+        if k < 422 {
+            put(&mut position,b"batch[");
+            number(&mut position,k as u64);
+        } else {
+            put(&mut position,b"scalar[");
+            number(&mut position,(k-422) as u64);
+        }
+        put(&mut position,b"]");
+        let text = finish(position)?;
+        add(&mut rejected,&key,&text,true)?;
+    }
+    Some(())
+}
+
+fn mismatch(pc: u64) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"operand mismatch at 0x");
+    std::byte_writer::hexadecimal(&mut out,pc,0);
+    put(&mut out,b"\n");
+    let bytes = finish(out)?;
+    eprint_bytes(&bytes);
+    None
+}
+
+fn family(data: &[u8], pos: usize) -> Option<u64> {
+    unsigned(&data,item(&data,item(&data,pos,0),0))
+}
+
+// The first 1,949 rows use the exact loaded bytes. In mutation mode the
+// next 19 Sail rows compare against the unchanged observed operand.
+// For the last BL both decoders see the edit, so only the target rejects it.
+fn audit(code: &[u8], image: &[u8], kind: &[u8], changes: bool, o: &[u8], d: &[u8])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if code.len() != 7812 || image.len() == 0 { return None; }
+    if equal(&kind,b"chain") {
+        if address(&code,0)? != 0x1000449d0 { return None; }
+    } else if !equal(&kind,b"slices") || address(&code,0)? != 0x1000355b0 { return None; }
+    let total = if changes { 1969usize } else { 1949usize };
+    let loaded = if changes { 1950usize } else { 1949usize };
+    let words = array_offsets(&o,field(&o,0,b"words"))?;
+    let rows = array_offsets(&o,field(&o,0,b"observations"))?;
+    let lsl = unsigned(&o,field(&o,0,b"lsl"))?;
+    let clauses = array_offsets(&d,0)?;
+    if clauses.len() != total || words.len() != total || rows.len() != loaded ||
+       !is_value(&o,field(&o,0,b"scope"),b"\"vector\"") { return None; }
+    let mut c = Coverage { masks: [0;1037], counts: [0;13], order: [0,1,2,3,4,5,6,7,0,0,0,0,0], next: 8 };
+    let mut rejected: Vec<u8> = vec_new();
+    for i in 0usize..total {
+        if i >= words.len() || i >= clauses.len() { return None; }
+        let k = original(i)?;
+        let word = encoding(&code,i)?;
+        if count(&o,words[i])? != 1 || unsigned(&o,item(&o,words[i],0))? != word as u64 { return None; }
+        let pc = address(&code,k)?;
+        let clause = clauses[i];
+        let tag = family(&d,clause)?;
+        let pos = item(&d,clause,1);
+        let expected = fields::reconstruct(&d,pos,tag,pc)?;
+        let index = if i == 1968 { 1949usize } else { k };
+        if index >= rows.len() { return None; }
+        let observed_word = if i == 1968 { word } else { encoding(&code,k)? };
+        let actual = observed::instruction(&o,rows[index],pc,observed_word,lsl)?;
+        let same = equal(&expected,&actual);
+        if i >= 1949 && i < 1968 {
+            if k >= clauses.len() || tag != family(&d,clauses[k])? {
+                eprint_bytes(b"changed Sail family\n");
+                return None;
+            }
+            if same { eprint_bytes(b"accepted operand mutation\n"); return None; }
+        } else {
+            if !same { return mismatch(pc); }
+            let good = target(&code,k,tag,&actual)?;
+            if i == 1968 {
+                if tag != 68 || good { eprint_bytes(b"accepted interior scalar call\n"); return None; }
+            } else {
+                if !good { eprint_bytes(b"wrong scalar call destination\n"); return None; }
+                let field_count = count(&d,pos)?;
+                add_record(&mut c,tag,field_count,&actual)?;
+            }
+        }
+        if i >= 1949 { changed(&mut rejected,i-1949,k)?; }
+    }
+    let edits = ordered_object(&rejected)?;
+    report(&c,&image,&code,&kind,&edits)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"snapshot") {
+        let file = path_argument(2)?;
+        let source = match std::file_snapshot::read(&file,3145728) {
+            Ok(raw) => raw,
+            Err(_) => { eprint_bytes(b"invalid Sail decoder\n"); return None; },
+        };
+        let digest = hex(&source);
+        if !equal(&digest,&MODEL) { eprint_bytes(b"wrong Sail revision\n"); return None; }
+        return Some(source);
+    }
+    let code = read_argument(2,7812)?;
+    let flag = std::decimal::argument(3,1)?;
+    let changes = flag == 1;
+    if equal(&mode,b"plan") { return plan(&code,changes); }
+    if equal(&mode,b"audit") {
+        let kind = path_argument(4)?;
+        let image = read_argument(5,1048576)?;
+        let host = read_argument(6,1048576)?;
+        let sail = read_argument(7,1048576)?;
+        let observations = std::json_text::compact(&host)?;
+        let selections = std::json_text::compact(&sail)?;
+        return audit(&code,&image,&kind,changes,&observations,&selections);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(report) => { print_bytes(&report); 0 },
+        None => 1,
+    }
+}

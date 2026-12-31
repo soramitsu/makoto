@@ -1019,6 +1019,22 @@ fn input_byte(p: &Image, u: &mut Unit, f: u64, target: u64) -> Option<()> uses a
 }
 
 // A call. `dst` is the destination slot plus one, or 0.
+// Append the memos that a call hands on. False when it hands on none.
+fn forwarded(u: &mut Unit, row: usize, list: &mut u64) -> bool uses alloc {
+    if row == 0 { return false; }
+    let from = cg_memo::forward_start(&u.reuse,row);
+    let count = cg_memo::forward_count(&u.reuse,row);
+    let mut any = false;
+    for i in from..from+count { if u.reuse.forward[i] != 0 { any = true; } }
+    if !any { return false; }
+    for i in from..from+count {
+        let k = u.reuse.forward[i];
+        let memo = if k != 0 { named(&mut u.t,b"cache",k-1) } else { lit(&mut u.t,b"&(mk_predicate_cache){0}") };
+        list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
+    }
+    true
+}
+
 pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) -> Option<()> uses alloc {
     if id as usize >= cg_core::fn_count(&p) { bad(&mut u,b"unknown callee"); return None; }
     let f = cg_core::func(&p,id);
@@ -1040,12 +1056,27 @@ pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) ->
     for i in 0usize..len(&p,args) { if tag(&p,item(&p,args,i)) == ARG_SCRATCH { lent = true; } }
     if lent { begin_text(&mut u,b""); }
     let mut scratch: Vec<u64> = vec_new();
-    let list = actuals(&p,&mut u,f,args,0,&mut scratch)?;
+    let mut list = actuals(&p,&mut u,f,args,0,&mut scratch)?;
+    let row = cg_memo::call(&u.reuse,u.cur.index,site);
+    let memo = if row == 0 { 0 } else { cg_memo::cached(&u.reuse,row) };
+    let shared = forwarded(&mut u,row,&mut list);
     let n = num(&mut u.t,id);
-    let value = f2(&mut u.t,b"mk_fn#(#)",n,list);
+    let value = if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) };
     let target = if target_id == 0 { 0 } else { text_of(&p,&mut u,target_id-1)? };
-    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
-    cg_expr::deliver(&p,&mut u,target,ret,value)?;
+    if memo != 0 {
+        let i = num(&mut u.t,memo-1);
+        let head = f1(&mut u.t,b"if (!cache#->ready)",i);
+        begin(&mut u,head);
+        let set = f2(&mut u.t,b"cache#->value = #;",i,value);
+        line(&mut u,set);
+        let ready = f1(&mut u.t,b"cache#->ready = 1;",i);
+        line(&mut u,ready);
+        end(&mut u);
+        if target != 0 { let read = f2(&mut u.t,b"# = cache#->value;",target,i); line(&mut u,read); }
+    } else {
+        let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+        cg_expr::deliver(&p,&mut u,target,ret,value)?;
+    }
     if lent {
         for i in 0usize..scratch.len() { one(&mut u,b"free(scratch#);",scratch[i]); }
         end(&mut u);

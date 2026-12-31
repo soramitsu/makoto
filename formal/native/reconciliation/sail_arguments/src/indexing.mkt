@@ -1,0 +1,77 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::bytes::concat;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn save(dest: &[u8], key: &[u8], suffix: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = concat(&key,&suffix)?;
+    let path = match std::path::join(&dest,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn branch(text: &[u8], code: &[u8], name: &[u8], tag: u64,
+          current: bool, dest: &[u8]) -> Option<()> uses alloc,fs {
+    if name.len() <= 1 || name[0] != 122 { return None; }
+    let plain = std::source_text::replace_all(&name[1..name.len()],b"zz",b"z")?;
+    let label = std::template::render_one(b"\nfunction @0@ (",&plain)?;
+    let sail = std::source_text::section(&text,&label,b"\n}")?;
+    offsets::check(&sail,&code,tag,current)?;
+    let number = std::decimal::digits(tag)?;
+    let key = concat(b"offset-",&number)?;
+    save(&dest,&key,b".sail",&sail)?;
+    save(&dest,&key,b".c",&code)?;
+    Some(())
+}
+
+pub fn select(model: &[u8], text: &[u8], tables: &[u8], dest: &[u8], current: bool) -> Option<()> {
+    if dest.len() == 0 || model.len() == 0 { return None; }
+    let spans = std::c_tokens::definition_spans(&model,b"z")?;
+    if !current && spans.len() != 14632 { return None; }
+    let mut names = pool();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > model.len() { return None; }
+        let id = intern(&mut names,&model[a..b])?;
+        if id != i { return None; }
+    }
+    locate(&names,b"zstep_model")?;
+    let groups = std::json_value::member_offsets(&tables,std::json::item(&tables,0,0))?;
+    if groups.len() != 6 { return None; }
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let group = string(&tables,groups[i].key)?;
+        fields::size(&group)?;
+        let name = concat(b"z__DecodeA64_",&group)?;
+        let id = locate(&names,&name)?;
+        if id >= spans.len() { return None; }
+        let a = spans[id][2];
+        let b = spans[id][3];
+        if a >= b || b > model.len() { return None; }
+        save(&dest,&group,b".c",&model[a..b])?;
+    }
+    let calls = std::json_value::member_offsets(&tables,std::json::item(&tables,0,1))?;
+    let mut found = pool();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let info = array_offsets(&tables,calls[i].value)?;
+        if info.len() != 2 { return None; }
+        let tag = unsigned(&tables,info[1])?;
+        if tag != 67 && tag != 68 && tag != 69 && tag != 117 && tag != 118 && tag != 1009 { continue; }
+        let key = std::decimal::digits(tag)?;
+        intern(&mut found,&key)?;
+        let name = string(&tables,calls[i].key)?;
+        let id = locate(&names,&name)?;
+        if id >= spans.len() { return None; }
+        let a = spans[id][2];
+        let b = spans[id][3];
+        if a >= b || b > model.len() { return None; }
+        branch(&text,&model[a..b],&name,tag,current,&dest)?;
+    }
+    if std::byte_pool::size(&found) != 6 { return None; }
+    Some(())
+}

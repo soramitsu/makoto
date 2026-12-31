@@ -42,6 +42,8 @@ fn fields(s: &[u8], start: usize, count: usize, out: &mut [u64; 195]) -> usize {
 }
 
 // Validate each input row, including atoms never visited by expansion.
+// Offset zero is reserved for the contradiction row. Passing zero
+// requests validation without storing any coefficients.
 fn graph_atom(data: &mut [u64; 65535], offset: usize, row: &[u64], width: usize) -> bool {
     if width > row.len() || width > 195 || offset > 65534 - width { return false; }
     let mut i: usize = 0;
@@ -57,9 +59,11 @@ fn graph_atom(data: &mut [u64; 65535], offset: usize, row: &[u64], width: usize)
             && (hi != 9223372036854775808u64 || sign != 1 || lo != 0) {
             return false;
         }
-        data[offset + i] = sign;
-        data[offset + i + 1] = lo;
-        data[offset + i + 2] = hi;
+        if offset != 0 {
+            data[offset + i] = sign;
+            data[offset + i + 1] = lo;
+            data[offset + i + 2] = hi;
+        }
         i += 3;
     }
     return true;
@@ -107,7 +111,7 @@ fn negative_row(data: &mut [u64; 65535], row: usize, width: usize) -> usize {
 // A positive row can share a suffix of zero coefficients in the
 // preceding row with its own zero prefix. All three words must agree,
 // so writing the next row preserves every earlier coefficient. Keep
-// the reserved contradiction row and all negated rows separate.
+// the reserved contradiction row separate.
 fn atom_start(data: &[u64], used: usize, row: &[u64], width: usize) -> usize {
     if data.len() != 65535 || row.len() != 195 || used > 65534 || width > 195 { return used; }
     let mut start = used;
@@ -144,7 +148,8 @@ fn assign(state: &mut [u64; 3204], id: usize, value: u64) -> bool {
 }
 
 // Graph words hold columns and node count, then triples (tag, left, right).
-// Atom operands point to the positive and negative rows respectively.
+// An atom starts with (0, byte offset of its fields in the immutable
+// graph). Once reached, it holds (positive row, negative row or zero).
 // Return 0 on malformed input, 1 on success, 2 on inconsistent assignments.
 fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     state: &mut [u64; 3204]) -> usize {
@@ -162,10 +167,9 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     // Reserve the first row for the propositionally impossible case.
     data[0] = 1;
     data[1] = 1;
-    let mut used: usize = width;
+    data[65534] = width as u64;
     let mut id: usize = 0;
     while id < count
-        invariant used <= 65535
         decreases count - id
     {
         if pos >= s.len() || s.len() - pos < 2 || s[pos] < 48 || s[pos] > 53 || s[pos + 1] != 44 {
@@ -176,7 +180,8 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
         nodes[index] = tag;
         let mut n: usize = 1;
         if tag == 1 { n = width; } else if tag >= 3 { n = 2; }
-        pos = fields(&s, pos + 2, n, &mut record);
+        let first = pos + 2;
+        pos = fields(&s, first, n, &mut record);
         if pos == 0 { return 0; }
         if tag == 0 {
             let bit: u64 = record[0];
@@ -184,13 +189,10 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
             let initial: bool = assign(&mut state, id, bit + 1);
             if !initial { return 0; }
         } else if tag == 1 {
-            let start = atom_start(&data, used, &record, width);
-            if start > used || start + width > 65534 { return 0; }
-            let stored: bool = graph_atom(&mut data, start, &record, width);
-            if !stored { return 0; }
-            nodes[index + 1] = start as u64;
-            nodes[index + 2] = 0;
-            used = start + width;
+            let valid = graph_atom(&mut data, 0, &record, width);
+            if !valid { return 0; }
+            nodes[index + 1] = 0;
+            nodes[index + 2] = first as u64;
         } else {
             if record[0] >= id as u64 { return 0; }
             nodes[index + 1] = record[0];
@@ -201,7 +203,6 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
         }
         id = id + 1;
     }
-    data[65534] = used as u64;
     let mut status: usize = 1;
     let mut j: usize = 0;
     while j < roots
@@ -415,9 +416,25 @@ fn cycle(data: &[u64], width: usize, state: &[u64], budget: &mut [u64; 3]) -> bo
     return true;
 }
 
+// Materialize a reached atom only once, regardless of which polarity
+// is used first. Read the same width from the original validated offset.
+fn positive_row(graph: &[u8], first: usize, data: &mut [u64; 65535], width: usize) -> usize {
+    let used = data[65534] as usize;
+    if first >= graph.len() || width < 3 || width > 195 || used < width || used > 65534 { return 0; }
+    let mut record: [u64; 195] = [0; 195];
+    let end = fields(&graph, first, width, &mut record);
+    if end == 0 { return 0; }
+    let start = atom_start(&data, used, &record, width);
+    if start < width || start > used || start > 65534 - width { return 0; }
+    let stored = graph_atom(&mut data, start, &record, width);
+    if !stored { return 0; }
+    data[65534] = (start + width) as u64;
+    return start;
+}
+
 // Return 0 on exhausted resources, 1 on Boolean inconsistency, 2 on
 // arithmetic prefix, 3 at the fixed point. Visit parents in node order.
-fn settle(nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 3204], budget: &mut [u64; 3]) -> usize {
+fn settle(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 3204], budget: &mut [u64; 3]) -> usize {
     if nodes.len() != 3074 { return 0; }
     let columns: usize = nodes[0] as usize;
     let count: usize = nodes[1] as usize;
@@ -439,6 +456,12 @@ fn settle(nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 32
             let rows: usize = state[3] as usize;
             if rows >= 128 { return 0; }
             let mut row: usize = nodes[base + 1] as usize;
+            if row == 0 {
+                row = positive_row(&graph, nodes[base + 2] as usize, &mut data, width);
+                if row == 0 { return 0; }
+                nodes[base + 1] = row as u64;
+                nodes[base + 2] = 0;
+            }
             if state[4 + id] == 1 {
                 if nodes[base + 2] == 0 {
                     let negated: usize = negative_row(&mut data, row, width);
@@ -483,7 +506,7 @@ fn settle(nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 32
 // Split only when both inputs are still unknown. The first child is false
 // first for conjunction, true first for disjunction and equivalence. Clone
 // the small case state at each split, keeping the coefficient table shared.
-fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
+fn expand(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
     output: &mut [u64; 16512], cuts: &mut [u64; 257], depth: usize) -> bool {
     if initial.len() != 3204 || nodes.len() != 3074 { return false; }
     let columns: usize = nodes[0] as usize;
@@ -496,7 +519,7 @@ fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], bud
         state[i] = initial[i];
         i = i + 1;
     }
-    let status: usize = settle(&mut nodes, &mut data, &mut state, &mut budget);
+    let status: usize = settle(&graph, &mut nodes, &mut data, &mut state, &mut budget);
     if status == 0 { return false; }
     if status == 1 { return true; }
     let mut done: bool = status == 2;
@@ -530,10 +553,10 @@ fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], bud
                 if nodes[slot] == 3 { first = 1; }
                 let assigned: bool = assign(&mut state, a, first);
                 if !assigned { return false; }
-                let explored: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
+                let explored: bool = expand(&graph, &mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
                 if !explored { return false; }
                 state[4 + a] = 3u64 - first;
-                return expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
+                return expand(&graph, &mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
             }
         }
     }
@@ -573,7 +596,7 @@ fn derive_plan(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     budget[0] = 65536;
     budget[1] = 262144;
     if status == 1 {
-        let complete: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, 128);
+        let complete: bool = expand(&graph, &mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, 128);
         if !complete { return 0; }
     }
     if cuts[1] != cuts[0] { return 0; }

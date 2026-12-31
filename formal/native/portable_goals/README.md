@@ -6,13 +6,13 @@ JSON, or a complete Lean module for the concrete span bridge. A rejected
 input leaves stdout empty. The [Saniwa example](../../../crates/saniwa/examples/norito_native.rs)
 uses this path for production and independent replay.
 
-The [host adapter](../saniwa/verify.py) binds observations to the actual
-Mach-O entries and canonical Core. Keep its symbolic interpreters independent
-of Lean. The emitter trusts their observations. Passing a hand-written JSON
-file checks generation alone.
+The [entry reader](../saniwa/native_entries/README.md) binds observations
+to the Mach-O entries and canonical Core. The independent symbolic
+interpreters supply only the requested scalar, width or CRC terms.
+Passing a hand-written JSON file checks generation alone.
 
 - The [entry profile](../saniwa/entries.json) lists mandatory Unit leaves,
-  scalar entries in addition to the Core kernel, optional rotate widths,
+  the Core kernel and additional scalar entries, optional rotate widths,
   prefix widths and the CRC step. For Unit entries the emitter checks the
   two-word shape and the observed closed signature. It checks the export
   address and the body of main. The scalar schema counts the extra memory
@@ -37,11 +37,11 @@ export KAMOTSU="$PWD/target/release/kamotsu"
 formal/native/portable_goals/test.sh
 work=$(mktemp -d)
 for family in scalar guards widths crc-step spans span-transfer padding; do
-    python3 -IB formal/native/saniwa/verify.py --emit "$family" "$IMAGE" "$CORE" > "$work/$family.json"
+    sh formal/native/saniwa/verify.sh --emit "$family" "$IMAGE" "$CORE" > "$work/$family.json"
 done
 sh formal/native/saniwa/length_loop.sh "$IMAGE" "$CORE" > "$work/loops.json"
 sh formal/native/saniwa/tail_goals.sh "$IMAGE" "$CORE" > "$work/tails.json"
-python3 -IB formal/native/saniwa/verify.py --controls guards "$IMAGE" "$CORE" "$work/guard-controls"
+sh formal/native/saniwa/verify.sh --controls guards "$IMAGE" "$CORE" "$work/guard-controls"
 ```
 
 Use [the native evidence procedure](../README.md#replay-native-evidence-in-saniwa)

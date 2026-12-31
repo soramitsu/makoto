@@ -1,0 +1,118 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::byte_writer::length;
+use std::little_endian::load32;
+
+struct Replay {
+    pos: usize,
+    index: Writer,
+    inputs: Writer,
+    programs: [u64;5],
+    steps: [u64;5],
+}
+
+fn consume(t: &mut Replay, plan: &[u8], raw: &[u8], event: usize, lane: u8, op: u64)
+    -> Option<()> uses alloc {
+    let pos = t.pos;
+    if event >= 5 || pos > raw.len() || raw.len()-pos < 70 { return None; }
+    if raw[pos] != (5+event) as u8 || raw[pos+1] != lane ||
+       !std::hex::is_lowercase(&raw[pos+2..pos+66]) { return None; }
+    let start = pos+66;
+    let n = load32(&raw,start) as usize;
+    if n == 0 || n > 512 { return None; }
+    let size = (n+1)*4;
+    if start > raw.len() || size > raw.len()-start { return None; }
+    let end = start+size;
+    if event > 0 && (end < 4 || load32(&raw,end-4) as u64 != op) { return None; }
+    if t.programs[event] >= 1174 || t.steps[event] > 155132 { return None; }
+    t.programs[event] += 1;
+    t.steps[event] += n as u64;
+    let offset = length(&t.inputs)?;
+    if offset > 0 { put(&mut t.index,b","); }
+    put(&mut t.index,b"[");
+    put_json(&mut t.index,&plan,item(&plan,field(&plan,0,b"kinds"),5+event))?;
+    put(&mut t.index,b","); number(&mut t.index,offset as u64);
+    put(&mut t.index,b","); number(&mut t.index,size as u64);
+    put(&mut t.index,b",\""); put(&mut t.index,&raw[pos+2..pos+66]); put(&mut t.index,b"\",");
+    if event == 0 { put(&mut t.index,b"null"); }
+    else { number(&mut t.index,lane as u64); }
+    put(&mut t.index,b"]");
+    put(&mut t.inputs,&raw[start..end]);
+    t.pos = end;
+    Some(())
+}
+
+// The controls cover three frames at each of 64 settings. The generator
+// divides each frame into two programs. Every enabled trap ends with
+// the chosen conversion word at the requested lane.
+fn replay(plan: &[u8], raw: &[u8], forms: &[u8]) -> Option<Replay> uses alloc {
+    let mut t = Replay { pos:0, index:writer(), inputs:writer(), programs:[0u64;5], steps:[0u64;5] };
+    let rows = array_offsets(&forms,0)?;
+    if rows.len()!=80 { return None; }
+    for i in 0usize..384 { consume(&mut t,&plan,&raw,0,255,0)?; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let width = unsigned(&forms,field(&forms,rows[i],b"width"))?;
+        let lanes = unsigned(&forms,field(&forms,rows[i],b"count"))?;
+        let word = unsigned(&forms,field(&forms,rows[i],b"word"))?;
+        if (width!=16 && width!=32 && width!=64) || lanes==0 || lanes>8 { return None; }
+        let events = if width==16 { 4usize } else { 5usize };
+        for j in 0u64..lanes {
+            if j >= 8 { return None; }
+            for k in 1usize..events {
+                consume(&mut t,&plan,&raw,k,j as u8,word)?;
+            }
+        }
+    }
+    if t.pos != raw.len() { return None; }
+    Some(t)
+}
+
+fn write(out: &mut Writer, n: u64, steps: u64) -> Option<()> uses alloc {
+    if n > 1174 || steps > 155132 { return None; }
+    put(&mut out,b"{\"programs\":"); number(&mut out,n);
+    put(&mut out,b",\"steps\":"); number(&mut out,steps);
+    put(&mut out,b",\"snapshots\":"); number(&mut out,n+steps);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn traces(plan: &[u8], raw: &[u8], forms: &[u8]) -> Option<Vec<u8>> {
+    let mut t = replay(&plan,&raw,&forms)?;
+    let mut out = writer();
+    let mut programs = 0u64;
+    let mut steps = 0u64;
+    put(&mut out,b"[{");
+    for i in 0usize..5 {
+        let pos = item(&plan,field(&plan,0,b"kinds"),i+5);
+        let name = string(&plan,pos)?;
+        let row = field(&plan,field(&plan,0,b"counts"),&name);
+        if t.programs[i] != unsigned(&plan,item(&plan,row,0))? ||
+           t.steps[i] != unsigned(&plan,item(&plan,row,1))? { return None; }
+        if programs > 1174 || t.programs[i] > 1174 || steps > 155132 || t.steps[i] > 155132 { return None; }
+        programs += t.programs[i];
+        steps += t.steps[i];
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&plan,pos)?; put(&mut out,b":");
+        write(&mut out,t.programs[i],t.steps[i])?;
+    }
+    if programs != 1174 || steps != 155132 { return None; }
+    let index = std::byte_writer::take(&mut t.index)?;
+    let code = std::byte_writer::take(&mut t.inputs)?;
+    put(&mut out,b"},["); put(&mut out,&index); put(&mut out,b"],");
+    write(&mut out,programs,steps)?;
+    put(&mut out,b"]\n");
+    put(&mut out,&code);
+    let bytes = finish(out)?;
+    if bytes.len() <= 625224 { return None; }
+    Some(bytes)
+}

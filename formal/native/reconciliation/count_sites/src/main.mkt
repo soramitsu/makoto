@@ -1,0 +1,487 @@
+// Match the pattern-count execution bodies, signatures and operand sites.
+// The two body readers run independently before their results enter this
+// checker. Neither result selects the other's control flow.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::Index;
+use std::json_string::encode;
+use std::file_args::read_argument;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let quoted = encode(&text)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+fn catalog(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 2573 { return None; }
+    let mut all = pool();
+    let mut selected = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let key = string(&d,item(&d,row,0))?;
+        let id = intern(&mut all,&key)?;
+        if id != i { return None; }
+        let src = string(&d,item(&d,row,1))?;
+        let gen = string(&d,item(&d,row,2))?;
+        let source = find(&src,b"DecodePredCount(",0) < src.len();
+        let emitted = find(&gen,b"zDecodePredCount(",0) < gen.len();
+        if source != emitted { return None; }
+        if source {
+            let rank = intern(&mut selected,&key)?;
+        }
+    }
+    let order = ordered(&selected)?;
+    if order.len() != 64 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&selected,order[i])?;
+        if i > 0 { put(&mut out,b","); }
+        quote(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+#[derive(Copy)]
+struct Mode {
+    counting: bool,
+    pred: bool,
+    vector: bool,
+    saturated: bool,
+    add: bool,
+}
+
+fn mode(name: &[u8]) -> Option<Mode> {
+    let counting = equal(&name,b"count");
+    let pred = equal(&name,b"pred");
+    let vector = equal(&name,b"zadd") || equal(&name,b"zsub") ||
+                 equal(&name,b"zqadd") || equal(&name,b"zqsub");
+    let saturated = equal(&name,b"qadd") || equal(&name,b"qsub") ||
+                    equal(&name,b"zqadd") || equal(&name,b"zqsub");
+    let add = equal(&name,b"add") || equal(&name,b"zadd");
+    if !counting && !pred && !vector && !saturated && !add && !equal(&name,b"sub") { return None; }
+    Some(Mode { counting:counting, pred:pred, vector:vector, saturated:saturated, add:add })
+}
+
+fn has_vl(op: Mode) -> bool {
+    !op.counting && (op.vector || !op.saturated)
+}
+
+fn arity(op: Mode) -> usize {
+    if op.counting { return 4; }
+    if op.saturated { return 6; }
+    5
+}
+
+fn parameter(op: Mode, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 && has_vl(op) { return copy(b"VL"); }
+    if op.pred && i == 3 { return copy(b"pat"); }
+    if op.pred && i == 4 { return copy(b"setflags"); }
+    if op.saturated && i == 5 { return copy(b"is_unsigned"); }
+    if op.saturated && !op.vector && i == 4 { return copy(b"ssize"); }
+    let offset = if has_vl(op) { 1usize } else { 0usize };
+    if i < offset { return None; }
+    let pos = i-offset;
+    if pos == 0 {
+        if op.counting || op.pred { return copy(b"d"); }
+        return copy(b"dn");
+    }
+    if pos == 1 { return copy(b"esize"); }
+    if pos == 2 { return copy(b"imm"); }
+    if pos == 3 { return copy(b"pat"); }
+    None
+}
+
+fn dimensions(d: &[u8], finite: usize, op: Mode) -> Option<u64> uses alloc {
+    let esize = field(&d,finite,b"esize");
+    if op.pred {
+        if !is_value(&d,esize,b"[8,16,32,64]") { return None; }
+    } else {
+        if count(&d,esize)? != 1 { return None; }
+        let w = unsigned(&d,item(&d,esize,0))?;
+        if (w != 8 || op.vector) && w != 16 && w != 32 && w != 64 { return None; }
+    }
+    let mut width = 64u64;
+    let mut expected = 0usize;
+    for i in 0usize..arity(op) {
+        let k = parameter(op,i)?;
+        if equal(&k,b"pat") || equal(&k,b"is_unsigned") || equal(&k,b"setflags") { continue; }
+        if expected >= 6 { return None; }
+        expected += 1;
+        let values = field(&d,finite,&k);
+        if equal(&k,b"esize") { continue; }
+        if equal(&k,b"VL") {
+            if !is_value(&d,values,b"[128,256,512,1024,2048]") { return None; }
+        } else if equal(&k,b"ssize") {
+            if count(&d,values)? != 1 { return None; }
+            width = unsigned(&d,item(&d,values,0))?;
+            if width != 32 && width != 64 { return None; }
+        } else {
+            let imm = equal(&k,b"imm");
+            let n = if imm || op.pred { 16usize } else { 32usize };
+            if count(&d,values)? != n { return None; }
+            for j in 0usize..n {
+                if j >= 32 { return None; }
+                let v = if imm { j+1 } else { j };
+                if unsigned(&d,item(&d,values,j))? != v as u64 { return None; }
+            }
+        }
+    }
+    let fields = member_offsets(&d,finite)?;
+    if fields.len() != expected { return None; }
+    Some(width)
+}
+
+fn target(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d,0)? != 8 { return None; }
+    let pattern = string(&d,item(&d,0,1))?;
+    let source = string(&d,item(&d,0,2))?;
+    let emitted = string(&d,item(&d,0,3))?;
+    let args = item(&d,0,4);
+    let finite = item(&d,0,5);
+    let kind = item(&d,0,6);
+    let rhs = item(&d,0,7);
+    let name = string(&d,kind)?;
+    let op = mode(&name)?;
+    if !std::json_value::same(&d,kind,item(&d,rhs,0)) || count(&d,args)? != arity(op) ||
+       count(&d,rhs)? != 3 { return None; }
+    let mut signature = writer();
+    put(&mut signature,b"(");
+    for i in 0usize..arity(op) {
+        let expected = parameter(op,i)?;
+        let actual = string(&d,item(&d,item(&d,args,i),0))?;
+        if !equal(&expected,&actual) { return None; }
+        if i != 0 { put(&mut signature,b", "); }
+        put(&mut signature,&expected);
+    }
+    put(&mut signature,b")");
+    let text = finish(signature)?;
+    if !equal(&pattern,&text) { return None; }
+    let width = dimensions(&d,finite,op)?;
+    let mut out = writer();
+    put(&mut out,b"{\"target\":");
+    put_json(&mut out,&d,item(&d,0,0))?;
+    put(&mut out,b",\"source\":");
+    put_json(&mut out,&d,kind)?;
+    put(&mut out,b",\"emitted\":");
+    put_json(&mut out,&d,item(&d,rhs,0))?;
+    put(&mut out,b",\"parameters\":");
+    put_json(&mut out,&d,args)?;
+    put(&mut out,b",\"sizes\":");
+    put_json(&mut out,&d,field(&d,finite,b"esize"))?;
+    put(&mut out,b",\"width\":");
+    number(&mut out,width);
+    put(&mut out,b",\"statements\":");
+    number(&mut out,unsigned(&d,item(&d,rhs,1))?);
+    put(&mut out,b",\"visits\":");
+    number(&mut out,unsigned(&d,item(&d,rhs,2))?);
+    let sail_hash = std::sha256::hex(&source);
+    let c_hash = std::sha256::hex(&emitted);
+    put(&mut out,b",\"sailBody\":");
+    quote(&mut out,&sail_hash)?;
+    put(&mut out,b",\"cBody\":");
+    quote(&mut out,&c_hash)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+
+fn specialization(out: &mut Writer, d: &[u8], row: usize, args: usize, call: usize)
+    -> Option<()> uses alloc {
+    let src = field(&d,row,b"source");
+    let gen = field(&d,row,b"emitted");
+    let name = string(&d,src)?;
+    let op = mode(&name)?;
+    let width = unsigned(&d,field(&d,row,b"width"))?;
+    let n = count(&d,args)?;
+    if n != arity(op) || n != count(&d,field(&d,row,b"parameters"))? ||
+       !std::json_value::same(&d,src,gen) { return None; }
+    let mut vl = 0u64;
+    let mut size = 0u64;
+    let mut control = false;
+    for i in 0usize..n {
+        let key = parameter(op,i)?;
+        let pair = item(&d,args,i);
+        let value = item(&d,pair,1);
+        if equal(&key,b"VL") {
+            let lengths = [128u64,256,512,1024,2048];
+            vl = unsigned(&d,value)?;
+            if call >= 5 || vl != lengths[call] { return None; }
+        } else if equal(&key,b"esize") && !op.pred {
+            size = unsigned(&d,value)?;
+            let values = field(&d,row,b"sizes");
+            if count(&d,values)? != 1 || unsigned(&d,item(&d,values,0))? != size { return None; }
+        } else if equal(&key,b"ssize") {
+            if count(&d,pair)? != 2 || !is_value(&d,item(&d,pair,0),b"\"local_literal\"") ||
+               unsigned(&d,value)? != width { return None; }
+        } else if equal(&key,b"setflags") || equal(&key,b"is_unsigned") {
+            control = is_value(&d,value,b"\"true\"");
+            if !control && !is_value(&d,value,b"\"false\"") { return None; }
+        }
+    }
+    put(&mut out,b",");
+    put_json(&mut out,&d,src)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,gen)?;
+    put(&mut out,b",");
+    number(&mut out,vl);
+    put(&mut out,b",");
+    number(&mut out,size);
+    put(&mut out,b",");
+    number(&mut out,width);
+    if control { put(&mut out,b",\"true\"]"); }
+    else { put(&mut out,b",\"false\"]"); }
+    Some(())
+}
+
+struct Parents {
+    calls: Index,
+    sources: Index,
+    rows: Vec<usize>,
+    complete: Vec<usize>,
+}
+
+struct Seen {
+    labels: Pool,
+    decoders: Pool,
+    targets: Pool,
+    programs: Pool,
+    positions: Pool,
+}
+
+fn bind(out: &mut Writer, seen: &mut Seen, d: &[u8], p: &Parents, ordinal: usize,
+        label: usize, site: usize, row: usize) -> Option<()> uses alloc {
+    let decoder = string(&d,item(&d,label,0))?;
+    let call = unsigned(&d,item(&d,label,1))? as usize;
+    let key = item(&d,label,2);
+    let target = string(&d,key)?;
+    let source = get(&p.sources,&decoder)?;
+    if !std::json_value::same(&d,key,field(&d,source,b"target")) ||
+       call >= count(&d,field(&d,source,b"calls"))? ||
+       boolean(&d,item(&d,site,0))? { return None; }
+    let decoder_calls = get(&p.calls,&decoder)?;
+    let position = item(&d,decoder_calls,call);
+    let idx = unsigned(&d,position)? as usize;
+    if idx >= p.complete.len() || idx >= p.rows.len() || !boolean(&d,p.complete[idx])? { return None; }
+    let program = item(&d,site,1);
+    let id = unsigned(&d,program)?;
+    // A decoded decoder name and call number identify one source call.
+    // A different JSON spelling must not cover the same call twice.
+    let mut identity = writer();
+    quote(&mut identity,&decoder)?;
+    number(&mut identity,call as u64);
+    let descriptor = finish(identity)?;
+    let a = intern(&mut seen.decoders,&decoder)?;
+    let b = intern(&mut seen.targets,&target)?;
+    let number_of_label = size(&seen.labels);
+    let c = intern(&mut seen.labels,&descriptor)?;
+    if c != number_of_label { return None; }
+    let ticket = std::decimal::digits(id)?;
+    let index_key = std::decimal::digits(idx as u64)?;
+    let e = intern(&mut seen.programs,&ticket)?;
+    let f = intern(&mut seen.positions,&index_key)?;
+    if c != 0 { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,ordinal as u64);
+    for i in 0usize..3 {
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,label,i))?;
+    }
+    put(&mut out,b",");
+    number(&mut out,id);
+    put(&mut out,b",");
+    number(&mut out,idx as u64);
+    specialization(&mut out,&d,row,p.rows[idx],call)
+}
+
+fn bindings(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let records = item(&d,0,0);
+    let rows = array_offsets(&d,records)?;
+    if rows.len() != 64 { return None; }
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&d,field(&d,rows[i],b"target"))?;
+        let id = intern(&mut names,&key)?;
+        if id != i { return None; }
+    }
+    let positions = item(&d,0,1);
+    let info = item(&d,0,2);
+    let p = Parents {
+        calls:index(&d,field(&d,positions,b"calls"))?,
+        sources:index(&d,info)?,
+        rows:array_offsets(&d,field(&d,positions,b"rows"))?,
+        complete:array_offsets(&d,field(&d,positions,b"complete"))?,
+    };
+    let labels = array_offsets(&d,item(&d,0,3))?;
+    let sites = array_offsets(&d,item(&d,0,4))?;
+    if labels.len() != 11235 || sites.len() != labels.len() { return None; }
+
+    // Every included label must resolve to a distinct valid call. Count
+    // all matching source calls independently so none can be omitted.
+    let decoders = member_offsets(&d,info)?;
+    let mut expected = 0usize;
+    for i in 0usize..decoders.len() {
+        if i >= decoders.len() { return None; }
+        let row = decoders[i].value;
+        let key = string(&d,field(&d,row,b"target"))?;
+        if locate(&names,&key) != None {
+            let n = count(&d,field(&d,row,b"calls"))?;
+            if expected > 176 || n > 176-expected { return None; }
+            expected += n;
+        }
+    }
+    if expected != 176 { return None; }
+    let mut seen = Seen { labels:pool(), decoders:pool(), targets:pool(), programs:pool(), positions:pool() };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || i >= sites.len() { return None; }
+        let label = labels[i];
+        if count(&d,label)? != 3 || count(&d,sites[i])? != 2 { return None; }
+        let name = string(&d,item(&d,label,2))?;
+        match locate(&names,&name) {
+            Some(id) => {
+                if id >= rows.len() { return None; }
+                bind(&mut out,&mut seen,&d,&p,i,label,sites[i],rows[id])?;
+            },
+            None => {},
+        }
+    }
+    if size(&seen.labels) != expected || size(&seen.targets) != 64 || size(&seen.decoders) != 64 ||
+       size(&seen.programs) != 80 || size(&seen.positions) != 80 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+
+fn mutation(out: &mut Writer, row: usize, source: bool, label: &[u8], text: &[u8],
+            before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let changed = std::source_text::replace_first(&text,&before,&after)?;
+    if equal(&text,&changed) { return None; }
+    if row != 0 || !source { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,row as u64);
+    if source { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    quote(&mut out,&label)?;
+    put(&mut out,b",");
+    quote(&mut out,&changed)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn mutations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 64 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d,item(&d,row,0))?;
+        let op = mode(&name)?;
+        let s = string(&d,item(&d,row,1))?;
+        let c = string(&d,item(&d,row,2))?;
+        mutation(&mut out,i,true,b"source argument order",&s,b"DecodePredCount(pat, esize)",b"DecodePredCount(esize, pat)")?;
+        mutation(&mut out,i,false,b"exception gate",&c,b"if (have_exception)",b"if (true)")?;
+        if op.pred {
+            mutation(&mut out,i,false,b"flags",&c,b"zPSTATE.zC",b"zPSTATE.zV")?;
+            mutation(&mut out,i,false,b"predicate sense",&c,b" = lt(",b" = gt(")?;
+        } else {
+            mutation(&mut out,i,false,b"scale",&c,b"mult_int(",b"add_int(")?;
+            if op.saturated {
+                mutation(&mut out,i,false,b"signedness",&c,b", zis_unsigned);",b", true);")?;
+            } else if op.add {
+                mutation(&mut out,i,false,b"wrapping direction",&c,b"add_bits_int(",b"sub_bits_int(")?;
+            } else if !op.counting {
+                mutation(&mut out,i,false,b"wrapping direction",&c,b"sub_bits_int(",b"add_bits_int(")?;
+            }
+        }
+        if op.pred || op.vector {
+            mutation(&mut out,i,false,b"iteration bound",&c,b"(ze > ",b"(ze < ")?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn groups(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,item(&d,0,0))?;
+    let counts = array_offsets(&d,item(&d,0,1))?;
+    if names.len() != 64 || counts.len() != names.len() { return None; }
+    let mut keys = pool();
+    let mut sizes = [0u64;10];
+    let mut total = 0u64;
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= counts.len() { return None; }
+        let name = string(&d,names[i])?;
+        let op = mode(&name)?;
+        let id = intern(&mut keys,&name)?;
+        let n = unsigned(&d,counts[i])?;
+        if id >= 10 || n > 89600 || total > 89600 || sizes[id] > 89600 { return None; }
+        sizes[id] += n;
+        total += n;
+    }
+    if total != 89600 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..size(&keys) {
+        if i >= 10 { return None; }
+        let name = entry(&keys,i)?;
+        if i != 0 { put(&mut out,b","); }
+        quote(&mut out,&name)?;
+        put(&mut out,b":");
+        number(&mut out,sizes[i]);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let task = std::file_args::path_argument(1)?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = std::json_text::compact(&raw)?;
+    if equal(&task,b"catalog") { return catalog(&d); }
+    if equal(&task,b"target") { return target(&d); }
+    if equal(&task,b"bindings") { return bindings(&d); }
+    if equal(&task,b"mutations") { return mutations(&d); }
+    if equal(&task,b"groups") { return groups(&d); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid SVE count sites\n"); 1 },
+    }
+}

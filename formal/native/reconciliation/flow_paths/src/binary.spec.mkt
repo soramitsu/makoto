@@ -1,0 +1,51 @@
+/// The complete summary in the header paired with the exact byte range
+/// of its body, including the block count. An external has no blocks.
+pub struct Proc {
+    pub rank: u32,
+    pub cells: u32,
+    pub risk: u8,
+    pub cleanup: u8,
+    pub decoder: u8,
+    pub start: usize,
+    pub end: usize,
+    pub blocks: usize,
+}
+
+/// Offsets in one block. The reset mask is big-endian. Successors and
+/// operations are sequences of four-byte little-endian words.
+pub struct Block {
+    pub distance: u32,
+    pub kind: u8,
+    pub mask: usize,
+    pub edges: usize,
+    pub ops: usize,
+    pub end: usize,
+}
+
+pub fn block(raw: &[u8], pos: usize) -> Option<Block>
+    ensures match result {
+        Some(b) => b.mask == pos + 17 && b.mask <= b.edges && b.edges <= b.ops &&
+                   b.ops <= b.end && b.end <= raw.len(),
+        None => true,
+    };
+
+example block([0u8;17],0) admits Some(Block {
+    distance:0, kind:0, mask:17, edges:17, ops:17, end:17 });
+example block([0u8;17],1) admits None;
+example block([0u8;17],1) forbids Some(Block {
+    distance:0, kind:0, mask:17, edges:17, ops:17, end:17 });
+example block([2,0,0,0,3,1,0,0,0,1,0,0,0,0,0,0,0,255,0,0,0,0],0) admits Some(Block {
+    distance:2, kind:3, mask:17, edges:18, ops:22, end:22 });
+
+/// Verify the full symbol-ordered header against the independently
+/// reconstructed LLVM summaries. Scan every body, including unused entries.
+pub fn index(raw: &[u8], summaries: &[u8]) -> Option<Vec<Proc>> uses alloc
+    ensures match result { Some(rows) => raw.len() >= 4 && rows.len() < 65532, None => true, };
+
+example index([0u8;5],b"[]") admits None;
+example index([1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0],b"[[0,0,0,0,1]]")
+    admits Some([Proc { rank:0,cells:0,risk:0,cleanup:0,decoder:1,start:15,end:19,blocks:0 }]);
+example index([1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0],b"[[0,0,1,0,1]]") admits None;
+
+example index([0,0,0],b"[]")
+    forbids Some([Proc { rank:0,cells:0,risk:0,cleanup:0,decoder:1,start:15,end:19,blocks:0 }]);

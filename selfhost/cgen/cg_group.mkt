@@ -1,0 +1,734 @@
+// Loops over integers that run in bounded groups before their scalar tail:
+// sums, counts of a predicate, comparisons of two streams and scans. The
+// last scalar iteration refreshes every slot that Core can still read.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::has;
+use cg_unit::line;
+use cg_unit::text;
+use cg_unit::begin;
+use cg_unit::end;
+use cg_expr::text_of;
+use cg_expr::operand_text;
+use cg_expr::place;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::f5;
+use cg_text::f6;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_NE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::INTTY_U16;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::PROJ_FIELD;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_USE;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+
+// ---- Shared checks ---------------------------------------------------------
+
+struct Head { ok: bool, index: u64, end: u64, test: u64 }
+
+// A head whose last statement is `index < end` and sets the condition.
+fn ascending(p: &Image, f: u64, s: u64) -> Head {
+    let no = Head { ok: false, index: 0, end: 0, test: 0 };
+    let head = cg_core::head(&p,s);
+    if len(&p,head) == 0 { return no; }
+    let test = item(&p,head,len(&p,head)-1);
+    if !cg_core::is_binary(&p,test,BINOP_LT) || !cg_core::is_copy(&p,cg_core::lhs(&p,test))
+        || !cg_core::copies(&p,cg_core::cond(&p,s),cg_core::dst(&p,test)) { return no; }
+    let index = payload(&p,cg_core::lhs(&p,test));
+    let ty = cg_core::local_type(&p,f,index);
+    if tag(&p,ty) != TY_INT || payload(&p,ty) != INTTY_USIZE || cg_core::is_param(&p,f,index) { return no; }
+    Head { ok: true, index: index, end: cg_core::rhs(&p,test), test: test }
+}
+
+// Append the scalar temporaries of a block. False when one is mutable, a
+// parameter or written twice.
+fn temporaries(p: &Image, f: u64, list: u64, writes: &mut Vec<u64>) -> bool uses alloc {
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        let k = cg_core::kind(&p,s);
+        if k != STMTKIND_LET && k != STMTKIND_BOUNDSCHECK { continue; }
+        let id = if k == STMTKIND_LET { cg_core::dst(&p,s) } else { get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST) };
+        if cg_core::is_mutable(&p,f,id) || cg_core::is_param(&p,f,id) || has(&writes,id) { return false; }
+        push(&mut writes,id);
+    }
+    true
+}
+
+fn stable(p: &Image, o: u64, writes: &[u64]) -> bool {
+    cg_core::is_const(&p,o) || (cg_core::is_copy(&p,o) && !has(&writes,payload(&p,o)))
+}
+
+// The limit of a loop: 0 when it is unsuitable, 1 for the operand of the
+// test and otherwise the place, plus two, whose length it is.
+fn extent(p: &Image, s: u64, h: &Head, writes: &[u64]) -> u64 {
+    let head = cg_core::head(&p,s);
+    if len(&p,head) == 1 { if stable(&p,h.end,&writes) { return 1; } return 0; }
+    if len(&p,head) != 2 { return 0; }
+    let size = item(&p,head,0);
+    if !cg_core::is_let(&p,size,RVALUE_LEN) || !cg_core::copies(&p,h.end,cg_core::dst(&p,size)) { return 0; }
+    let at = cg_core::rv(&p,size);
+    if !cg_core::is_whole(&p,at) || has(&writes,cg_core::place_local(&p,at)) { return 0; }
+    at+2
+}
+
+fn limit_text(p: &Image, u: &mut Unit, h: &Head, form: u64) -> Option<u64> uses alloc {
+    if form == 1 { return operand_text(&p,&mut u,h.end); }
+    let n = cg_expr::length(&p,&mut u,form-2)?;
+    Some(n.text)
+}
+
+// The integer type plus one of the elements of a slice or a nonempty array.
+fn element(p: &Image, f: u64, id: u64) -> u64 {
+    let ty = cg_core::local_type(&p,f,id);
+    let mut e = 0u64;
+    if tag(&p,ty) == TY_SLICE { e = payload(&p,ty); }
+    else if tag(&p,ty) == TY_ARRAY && get(&p,payload(&p,ty),ARRAYTY_1) != 0 { e = get(&p,payload(&p,ty),ARRAYTY_0); }
+    if e == 0 || tag(&p,e) != TY_INT { return 0; }
+    payload(&p,e)+1
+}
+
+fn one(u: &mut Unit, form: &[u8], a: u64) uses alloc { let s = f1(&mut u.t,&form,a); line(&mut u,s); }
+fn two(u: &mut Unit, form: &[u8], a: u64, b: u64) uses alloc { let s = f2(&mut u.t,&form,a,b); line(&mut u,s); }
+
+// ---- Sums ------------------------------------------------------------------
+
+struct Sum { ok: bool, total: u64, data: u64, form: u64, input: u64, checked: bool }
+
+fn sum_plan(p: &Image, u: &Unit, s: u64, h: &Head) -> Sum uses alloc {
+    let no = Sum { ok: false, total: 0, data: 0, form: 0, input: 0, checked: false };
+    let f = u.cur.f;
+    let body = cg_core::loop_body(&p,s);
+    let stop = cg_range::before_step(&p,body,0,len(&p,body),h.index,0,BINOP_ADD);
+    if stop < 3 { return no; }
+    let work = stop-1;
+    let add = item(&p,body,work-2);
+    let store = item(&p,body,work-1);
+    if cg_core::kind(&p,store) != STMTKIND_ASSIGN || !cg_core::is_let(&p,add,RVALUE_BINARY) { return no; }
+    let op = cg_core::binop(&p,add);
+    let to = get(&p,cg_core::part(&p,store),STMTASSIGN_PLACE);
+    let total = cg_core::place_local(&p,to);
+    let ty = cg_core::local_type(&p,f,total);
+    if (op != BINOP_ADD && op != BINOP_ADDWRAP) || tag(&p,ty) != TY_INT || !cg_core::is_whole(&p,to)
+        || !cg_core::copies(&p,get(&p,cg_core::part(&p,store),STMTASSIGN_SRC),cg_core::dst(&p,add))
+        || !cg_core::is_copy(&p,cg_core::lhs(&p,add)) || !cg_core::is_copy(&p,cg_core::rhs(&p,add))
+        || total == h.index || cg_core::is_param(&p,f,total) { return no; }
+    let target = payload(&p,ty);
+    if target != INTTY_USIZE && target != INTTY_U64 { return no; }
+    // Slots plus one, or 0 before the statement that sets them.
+    let mut data = 0u64;
+    let mut subscript = 0u64;
+    let mut value = 0u64;
+    let mut widened = 0u64;
+    let mut before = total;
+    for i in 0usize..work-2 {
+        let r = item(&p,body,i);
+        if cg_core::kind(&p,r) == STMTKIND_BOUNDSCHECK {
+            let b = cg_core::part(&p,r);
+            let at = get(&p,b,STMTBOUNDSCHECK_PLACE);
+            if data != 0 || !cg_core::copies(&p,get(&p,b,STMTBOUNDSCHECK_INDEX),h.index) || !cg_core::is_whole(&p,at)
+                || !cg_unit::ranged(&u,cg_core::site(&p,r)) { return no; }
+            data = at;
+            subscript = get(&p,b,STMTBOUNDSCHECK_DST)+1;
+        } else if cg_core::is_let(&p,r,RVALUE_LOAD) {
+            let at = cg_core::rv(&p,r);
+            if cg_core::is_root(&p,at,total) && before == total { before = cg_core::dst(&p,r); }
+            else if data != 0 && cg_core::place_local(&p,at) == cg_core::place_local(&p,data) && value == 0
+                && cg_core::is_element(&p,at,subscript-1) { value = cg_core::dst(&p,r)+1; }
+            else { return no; }
+        } else if cg_core::is_let(&p,r,RVALUE_CAST) {
+            let c = cg_core::rv(&p,r);
+            let arg = get(&p,c,RVCAST_ARG);
+            if !cg_core::is_copy(&p,arg) || payload(&p,arg)+1 != value || get(&p,c,RVCAST_TO) != target || widened != 0 { return no; }
+            widened = cg_core::dst(&p,r)+1;
+        } else if cg_core::is_let(&p,r,RVALUE_USE) {
+            let v = cg_core::rv(&p,r);
+            if !cg_core::is_copy(&p,v) { return no; }
+            if payload(&p,v)+1 == value { value = cg_core::dst(&p,r)+1; }
+            else if payload(&p,v)+1 == widened { widened = cg_core::dst(&p,r)+1; }
+            else { return no; }
+        } else { return no; }
+    }
+    if data == 0 || widened == 0 { return no; }
+    let a = payload(&p,cg_core::lhs(&p,add));
+    let b = payload(&p,cg_core::rhs(&p,add));
+    if !((a == before && b == widened-1) || (b == before && a == widened-1)) { return no; }
+    let input = element(&p,f,cg_core::place_local(&p,data));
+    if input != INTTY_U8+1 && input != INTTY_U16+1 && input != INTTY_U32+1 { return no; }
+    let mut writes: Vec<u64> = vec_new();
+    push(&mut writes,total);
+    push(&mut writes,h.index);
+    let front = temporaries(&p,f,cg_core::head(&p,s),&mut writes);
+    let back = temporaries(&p,f,body,&mut writes);
+    if !front || !back || has(&writes,cg_core::place_local(&p,data)) { return no; }
+    let form = extent(&p,s,&h,&writes);
+    if form == 0 { return no; }
+    Sum { ok: true, total: total, data: data, form: form, input: input-1, checked: op == BINOP_ADD }
+}
+
+// The groups enter only a loop version whose bounds a guard has proved. An
+// invalid input still takes the scalar path.
+pub fn sum(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    if u.cur.range_to == u.cur.range_from { return Some(()); }
+    let h = ascending(&p,u.cur.f,s);
+    if !h.ok { return Some(()); }
+    let plan = sum_plan(&p,&u,s,&h);
+    if !plan.ok { return Some(()); }
+    let check = plan.checked && !u.release;
+    if plan.input == INTTY_U32 && !check { return Some(()); }
+    let i = text_of(&p,&mut u,h.index)?;
+    let total = text_of(&p,&mut u,plan.total)?;
+    let data = place(&p,&mut u,plan.data)?;
+    let limit = limit_text(&p,&mut u,&h,plan.form)?;
+    // 128 elements fit in a sum of twice their width.
+    let bits = num(&mut u.t,cg_types::bits(plan.input)*2);
+    let head = f2(&mut u.t,b"if (# < #)",i,limit);
+    begin(&mut u,head);
+    let mut width = if plan.input == INTTY_U32 { 32u64 } else { 128u64 };
+    loop_groups(&mut u,i,total,data.text,limit,bits,width,check);
+    if check && width == 128 { width = 16; loop_groups(&mut u,i,total,data.text,limit,bits,width,check); }
+    end(&mut u);
+    Some(())
+}
+
+fn loop_groups(u: &mut Unit, i: u64, total: u64, data: u64, limit: u64, bits: u64, width: u64, check: bool) uses alloc {
+    let n = num(&mut u.t,width);
+    let head = f3(&mut u.t,b"while (# - # > #)",limit,i,n);
+    begin(&mut u,head);
+    one(&mut u,b"uint#_t partial_sum = 0;",bits);
+    let add = f3(&mut u.t,b"for (unsigned k = 0; k < #; ++k) partial_sum += #.data[# + k];",n,data,i);
+    line(&mut u,add);
+    // Overflow is monotone. A group that overflows runs again from its first
+    // element, so the fault keeps its order.
+    if check { one(&mut u,b"if (partial_sum > UINT64_MAX - #) break;",total); }
+    one(&mut u,b"# += partial_sum;",total);
+    two(&mut u,b"# += #;",i,n);
+    end(&mut u);
+}
+
+// ---- Counts ----------------------------------------------------------------
+
+struct Count {
+    ok: bool,
+    form: u64,
+    data: u64,
+    op: u64,
+    element: u64,
+    element_first: bool,
+    needle: u64,
+    counter: u64,
+    // The slot of the old count plus one, or 0.
+    before: u64,
+    after: u64,
+    width: u64,
+}
+
+fn count_plan(p: &Image, f: u64, s: u64, h: &Head) -> Count uses alloc {
+    let mut c = Count { ok: false, form: 0, data: 0, op: 0, element: 0, element_first: false, needle: 0, counter: 0, before: 0, after: 0, width: 0 };
+    let body = cg_core::loop_body(&p,s);
+    if cg_range::before_step(&p,body,0,len(&p,body),h.index,0,BINOP_ADD) != 5 { return c; }
+    let bound = item(&p,body,0);
+    let load = item(&p,body,1);
+    let compare = item(&p,body,2);
+    let branch = item(&p,body,3);
+    if cg_core::kind(&p,bound) != STMTKIND_BOUNDSCHECK || !cg_core::is_let(&p,load,RVALUE_LOAD)
+        || !cg_core::is_let(&p,compare,RVALUE_BINARY) || cg_core::kind(&p,branch) != STMTKIND_IF { return c; }
+    let br = cg_core::part(&p,bound);
+    let ir = cg_core::part(&p,branch);
+    let at = get(&p,br,STMTBOUNDSCHECK_PLACE);
+    let data = cg_core::place_local(&p,at);
+    let value = cg_core::rv(&p,load);
+    let op = cg_core::binop(&p,compare);
+    if !cg_core::copies(&p,get(&p,br,STMTBOUNDSCHECK_INDEX),h.index) || !cg_core::is_whole(&p,at)
+        || cg_core::place_local(&p,value) != data || !cg_core::is_element(&p,value,get(&p,br,STMTBOUNDSCHECK_DST))
+        || !cg_int::is_comparison(op) || !cg_core::copies(&p,get(&p,ir,STMTIF_COND),cg_core::dst(&p,compare))
+        || len(&p,get(&p,ir,STMTIF_ELSE_BLOCK)) != 0 { return c; }
+    let e = element(&p,f,data);
+    if e == 0 { return c; }
+    let loaded = cg_core::dst(&p,load);
+    let first = cg_core::copies(&p,cg_core::lhs(&p,compare),loaded);
+    if !first && !cg_core::copies(&p,cg_core::rhs(&p,compare),loaded) { return c; }
+    let needle = if first { cg_core::rhs(&p,compare) } else { cg_core::lhs(&p,compare) };
+    // The branch only adds one to an integer slot.
+    let arm = get(&p,ir,STMTIF_THEN_BLOCK);
+    let size = len(&p,arm);
+    if size != 2 && size != 3 { return c; }
+    let add = item(&p,arm,size-2);
+    let store = item(&p,arm,size-1);
+    if cg_core::kind(&p,store) != STMTKIND_ASSIGN || !cg_core::is_let(&p,add,RVALUE_BINARY) { return c; }
+    let step = cg_core::binop(&p,add);
+    if step != BINOP_ADD && step != BINOP_ADDWRAP { return c; }
+    let to = get(&p,cg_core::part(&p,store),STMTASSIGN_PLACE);
+    let counter = cg_core::place_local(&p,to);
+    let ty = cg_core::local_type(&p,f,counter);
+    let from = cg_core::lhs(&p,add);
+    if tag(&p,ty) != TY_INT || !cg_core::is_whole(&p,to) || !cg_core::is_copy(&p,from)
+        || !cg_core::copies(&p,get(&p,cg_core::part(&p,store),STMTASSIGN_SRC),cg_core::dst(&p,add))
+        || !cg_core::is_value(&p,cg_core::rhs(&p,add),1,payload(&p,ty))
+        || !cg_core::is_mutable(&p,f,counter) || cg_core::is_param(&p,f,counter) || counter == h.index { return c; }
+    if size == 2 { if payload(&p,from) != counter { return c; } }
+    else {
+        let prior = item(&p,arm,0);
+        if !cg_core::is_let(&p,prior,RVALUE_LOAD) || !cg_core::is_root(&p,cg_core::rv(&p,prior),counter)
+            || cg_core::dst(&p,prior) != payload(&p,from) { return c; }
+        c.before = payload(&p,from)+1;
+    }
+    let mut writes: Vec<u64> = vec_new();
+    push(&mut writes,h.index);
+    push(&mut writes,counter);
+    let front = temporaries(&p,f,cg_core::head(&p,s),&mut writes);
+    let middle = temporaries(&p,f,body,&mut writes);
+    let back = temporaries(&p,f,arm,&mut writes);
+    if !front || !middle || !back || has(&writes,data) || !stable(&p,needle,&writes) { return c; }
+    let form = extent(&p,s,&h,&writes);
+    if form == 0 { return c; }
+    c.ok = true;
+    c.form = form;
+    c.data = at;
+    c.op = op;
+    c.element = e-1;
+    c.element_first = first;
+    c.needle = needle;
+    c.counter = counter;
+    c.after = cg_core::dst(&p,add);
+    c.width = payload(&p,ty);
+    c
+}
+
+pub fn is_count(p: &Image, f: u64, s: u64) -> bool uses alloc {
+    let h = ascending(&p,f,s);
+    if !h.ok { return false; }
+    let c = count_plan(&p,f,s,&h);
+    c.ok
+}
+
+fn add_matches(u: &mut Unit, count: u64, before: u64, next: u64) uses alloc {
+    let head = lit(&mut u.t,b"if (matches)");
+    begin(&mut u,head);
+    if before != 0 { two(&mut u,b"# = # + matches - 1;",before,count); }
+    two(&mut u,b"# = # + matches;",next,count);
+    end(&mut u);
+    one(&mut u,b"# += matches;",count);
+}
+
+// Emit the counted groups. True when the caller still has to emit the
+// statements of the last iteration, without its branch, and the end.
+pub fn count(p: &Image, u: &mut Unit, s: u64) -> Option<bool> uses alloc {
+    let h = ascending(&p,u.cur.f,s);
+    if !h.ok { return Some(false); }
+    let c = count_plan(&p,u.cur.f,s,&h);
+    if !c.ok { return Some(false); }
+    let i = text_of(&p,&mut u,h.index)?;
+    let limit = limit_text(&p,&mut u,&h,c.form)?;
+    let size = cg_expr::length(&p,&mut u,c.data)?;
+    let sequence = place(&p,&mut u,c.data)?;
+    let total = text_of(&p,&mut u,c.counter)?;
+    let needle = operand_text(&p,&mut u,c.needle)?;
+    let value = f2(&mut u.t,b"#.data[# + k]",sequence.text,i);
+    let a = if c.element_first { value } else { needle };
+    let b = if c.element_first { needle } else { value };
+    let test = cg_int::binary(&mut u.t,c.op,c.element,a,b);
+    let before = if c.before == 0 { 0 } else { text_of(&p,&mut u,c.before-1)? };
+    let next = text_of(&p,&mut u,c.after)?;
+    let inside = if cg_text::same(&u.t,limit,size.text) { lit(&mut u.t,b"") } else { f2(&mut u.t,b"# <= # && ",limit,size.text) };
+    // The unsigned carrier of max - count is the exact room for increments,
+    // also when a signed count starts below zero.
+    let bits = num(&mut u.t,cg_types::bits(c.width));
+    let most = cg_text::num128(&mut u.t,cg_types::max(c.width));
+    let room = f3(&mut u.t,b"(uint#_t)(UINT64_C(#) - #)",bits,most,total);
+    let fits = f4(&mut u.t,b"## - # <= #",inside,limit,i,room);
+    if cg_types::bits(c.element) == 8 {
+        let head = f5(&mut u.t,b"if (# < # && # - # > 16 && #)",i,limit,limit,i,fits);
+        begin(&mut u,head);
+        for round in 0usize..2 {
+            let n = if round == 0 { lit(&mut u.t,b"64") } else { lit(&mut u.t,b"16") };
+            let again = f3(&mut u.t,b"while (# - # > #)",limit,i,n);
+            begin(&mut u,again);
+            text(&mut u,b"uint8_t matches = 0;");
+            two(&mut u,b"for (unsigned k = 0; k < #; ++k) matches += #;",n,test.value);
+            add_matches(&mut u,total,before,next);
+            two(&mut u,b"# += #;",i,n);
+            end(&mut u);
+        }
+        end(&mut u);
+        return Some(false);
+    }
+    // At most one match for each element, so a lane of the width of the
+    // element counts a chunk without widening.
+    let lane = if cg_types::bits(c.element) < 32 { cg_types::bits(c.element) } else { 32 };
+    let part = num(&mut u.t,lane);
+    let head = f3(&mut u.t,b"if (# < # && #)",i,limit,fits);
+    begin(&mut u,head);
+    let again = f2(&mut u.t,b"while (# < #)",i,limit);
+    begin(&mut u,again);
+    two(&mut u,b"uint64_t remaining = # - #;",limit,i);
+    two(&mut u,b"uint32_t width = remaining > UINT#_MAX ? UINT#_MAX : (uint32_t)remaining;",part,part);
+    one(&mut u,b"uint#_t matches = 0;",part);
+    one(&mut u,b"for (uint32_t k = 0; k < width; ++k) matches += #;",test.value);
+    add_matches(&mut u,total,before,next);
+    one(&mut u,b"# += width;",i);
+    end(&mut u);
+    two(&mut u,b"# = # - 1;",i,limit);
+    Some(true)
+}
+
+// ---- Comparisons -----------------------------------------------------------
+
+// One stream: its place, its element type and where the offset comes from:
+// 0 none, 1 an operand and 2 a field.
+struct Access { ok: bool, next: usize, value: u64, element: u64, data: u64, form: u64, offset: u64 }
+
+fn stream(p: &Image, f: u64, list: u64, from: usize, to: usize, index: u64, writes: &[u64]) -> Access {
+    let mut a = no_access();
+    let mut i = from;
+    let mut subscript = index;
+    let mut field = 0u64;
+    // A field can hold the start of the stream, as in packet.start + i.
+    if i < to && cg_core::is_let(&p,item(&p,list,i),RVALUE_LOAD) {
+        let at = cg_core::rv(&p,item(&p,list,i));
+        let projs = cg_core::projections(&p,at);
+        if len(&p,projs) == 0 || has(&writes,cg_core::place_local(&p,at)) || cg_core::place_local(&p,at) == index { return a; }
+        for k in 0usize..len(&p,projs) { if tag(&p,item(&p,projs,k)) != PROJ_FIELD { return a; } }
+        field = at;
+        i += 1;
+    }
+    if i < to && cg_core::is_binary(&p,item(&p,list,i),BINOP_ADD) {
+        let s = item(&p,list,i);
+        let origin = if cg_core::copies(&p,cg_core::lhs(&p,s),index) { cg_core::rhs(&p,s) }
+            else { if cg_core::copies(&p,cg_core::rhs(&p,s),index) { cg_core::lhs(&p,s) } else { 0 } };
+        if origin == 0 { return a; }
+        if field != 0 {
+            if !cg_core::copies(&p,origin,cg_core::dst(&p,item(&p,list,from))) { return a; }
+            a.form = 2;
+            a.offset = field;
+        } else {
+            if !stable(&p,origin,&writes) || cg_core::copies(&p,origin,index) { return a; }
+            a.form = 1;
+            a.offset = origin;
+        }
+        subscript = cg_core::dst(&p,s);
+        i += 1;
+    } else if field != 0 { return a; }
+    if i+2 > to { return a; }
+    let bound = item(&p,list,i);
+    let load = item(&p,list,i+1);
+    if cg_core::kind(&p,bound) != STMTKIND_BOUNDSCHECK || !cg_core::is_let(&p,load,RVALUE_LOAD) { return a; }
+    let r = cg_core::part(&p,bound);
+    let at = get(&p,r,STMTBOUNDSCHECK_PLACE);
+    let value = cg_core::rv(&p,load);
+    let e = element(&p,f,cg_core::place_local(&p,at));
+    if e == 0 || !cg_core::copies(&p,get(&p,r,STMTBOUNDSCHECK_INDEX),subscript) || !cg_core::is_whole(&p,at)
+        || has(&writes,cg_core::place_local(&p,at)) || cg_core::place_local(&p,value) != cg_core::place_local(&p,at)
+        || !cg_core::is_element(&p,value,get(&p,r,STMTBOUNDSCHECK_DST)) { return a; }
+    a.ok = true;
+    a.next = i+2;
+    a.value = cg_core::dst(&p,load);
+    a.element = e-1;
+    a.data = at;
+    a
+}
+
+// `mismatch` is the returned constant, or 0 when the loop returns the index
+// of the first difference.
+struct Comparison { ok: bool, form: u64, mismatch: u64, a: Access, b: Access }
+
+fn no_access() -> Access { Access { ok: false, next: 0, value: 0, element: 0, data: 0, form: 0, offset: 0 } }
+fn no_comparison() -> Comparison {
+    let a = no_access();
+    let b = no_access();
+    Comparison { ok: false, form: 0, mismatch: 0, a: a, b: b }
+}
+
+fn comparison_plan(p: &Image, f: u64, s: u64, h: &Head) -> Comparison uses alloc {
+    let mut mismatch = 0u64;
+    let body = cg_core::loop_body(&p,s);
+    let stop = cg_range::before_step(&p,body,0,len(&p,body),h.index,0,BINOP_ADD);
+    if stop == 0 { return no_comparison(); }
+    let to = stop-1;
+    // No slot of the loop can overwrite an offset or the limit.
+    let mut writes: Vec<u64> = vec_new();
+    let front = temporaries(&p,f,cg_core::head(&p,s),&mut writes);
+    let back = temporaries(&p,f,body,&mut writes);
+    if !front || !back || has(&writes,h.index) || cg_core::copies(&p,h.end,h.index) { return no_comparison(); }
+    let form = extent(&p,s,&h,&writes);
+    if form == 0 { return no_comparison(); }
+    let a = stream(&p,f,body,0,to,h.index,&writes);
+    if !a.ok { return no_comparison(); }
+    let b = stream(&p,f,body,a.next,to,h.index,&writes);
+    if !b.ok || a.element != b.element || b.next+2 != to { return no_comparison(); }
+    let test = item(&p,body,b.next);
+    let branch = item(&p,body,b.next+1);
+    if !cg_core::is_binary(&p,test,BINOP_NE) || cg_core::kind(&p,branch) != STMTKIND_IF { return no_comparison(); }
+    let r = cg_core::part(&p,branch);
+    let arm = get(&p,r,STMTIF_THEN_BLOCK);
+    let x = cg_core::lhs(&p,test);
+    let y = cg_core::rhs(&p,test);
+    if !cg_core::copies(&p,get(&p,r,STMTIF_COND),cg_core::dst(&p,test)) || len(&p,get(&p,r,STMTIF_ELSE_BLOCK)) != 0
+        || !((cg_core::copies(&p,x,a.value) && cg_core::copies(&p,y,b.value))
+            || (cg_core::copies(&p,x,b.value) && cg_core::copies(&p,y,a.value)))
+        || len(&p,arm) != 1 || cg_core::kind(&p,item(&p,arm,0)) != STMTKIND_RETURN { return no_comparison(); }
+    let value = get(&p,cg_core::part(&p,item(&p,arm,0)),STMTRETURN_VALUE);
+    if value == 0 { return no_comparison(); }
+    if cg_core::is_const(&p,value-1) {
+        let k = tag(&p,payload(&p,value-1));
+        if k != CONSTVAL_BOOL && k != CONSTVAL_INT { return no_comparison(); }
+        mismatch = value;
+    } else if !cg_core::copies(&p,value-1,h.index) { return no_comparison(); }
+    Comparison { ok: true, form: form, mismatch: mismatch, a: a, b: b }
+}
+
+pub fn is_comparison(p: &Image, f: u64, s: u64) -> bool uses alloc {
+    let h = ascending(&p,f,s);
+    if !h.ok { return false; }
+    let c = comparison_plan(&p,f,s,&h);
+    c.ok
+}
+
+fn compare_words(u: &mut Unit, words: u64, advance: u64, i: u64, a: u64, b: u64, leave: u64) uses alloc {
+    let n = num(&mut u.t,words);
+    two(&mut u,b"uint64_t left[#], right[#];",n,n);
+    two(&mut u,b"__builtin_memcpy(left, # + #, sizeof left);",a,i);
+    two(&mut u,b"__builtin_memcpy(right, # + #, sizeof right);",b,i);
+    text(&mut u,b"uint64_t different = 0;");
+    one(&mut u,b"for (unsigned k = 0; k < #; ++k) different |= left[k] ^ right[k];",n);
+    if leave != 0 { one(&mut u,b"if (different) #",leave); } else { text(&mut u,b"if (different) break;"); }
+    let step = num(&mut u.t,advance);
+    two(&mut u,b"# += #;",i,step);
+}
+
+pub const NO_COMPARISON: u64 = 0;
+pub const COMPARED: u64 = 1;
+pub const FIRST_ROUND: u64 = 2;
+
+// Emit the compared groups. FIRST_ROUND means that the caller emits the loop
+// body once, for the order of its faults, and then calls compare_rest.
+pub fn compare(p: &Image, u: &mut Unit, s: u64) -> Option<u64> uses alloc {
+    let h = ascending(&p,u.cur.f,s);
+    if !h.ok { return Some(NO_COMPARISON); }
+    let c = comparison_plan(&p,u.cur.f,s,&h);
+    if !c.ok { return Some(NO_COMPARISON); }
+    if c.a.element == INTTY_U8 && c.mismatch != 0 { compare_rest(&p,&mut u,s)?; return Some(COMPARED); }
+    let i = text_of(&p,&mut u,h.index)?;
+    let limit = limit_text(&p,&mut u,&h,c.form)?;
+    if c.mismatch != 0 { operand_text(&p,&mut u,c.mismatch-1)?; }
+    let head = f2(&mut u.t,b"if (# < #)",i,limit);
+    begin(&mut u,head);
+    Some(FIRST_ROUND)
+}
+
+fn guarded(p: &Image, u: &mut Unit, a: &Access, limit: u64, guard: &mut u64) -> Option<u64> uses alloc {
+    let size = cg_expr::length(&p,&mut u,a.data)?;
+    let at = place(&p,&mut u,a.data)?;
+    let mut base = f1(&mut u.t,b"#.data",at.text);
+    let mut test = 0u64;
+    if a.form != 0 {
+        let offset = if a.form == 1 { operand_text(&p,&mut u,a.offset)? } else { field_text(&p,&mut u,a.offset)? };
+        test = f5(&mut u.t,b"# <= # && # <= # - #",offset,size.text,limit,size.text,offset);
+        base = f2(&mut u.t,b"# + #",base,offset);
+    } else if !cg_text::same(&u.t,size.text,limit) { test = f2(&mut u.t,b"# <= #",limit,size.text); }
+    if test != 0 { guard = if guard == 0 { test } else { f2(&mut u.t,b"# && #",guard,test) }; }
+    Some(base)
+}
+fn field_text(p: &Image, u: &mut Unit, at: u64) -> Option<u64> uses alloc {
+    let v = place(&p,&mut u,at)?;
+    Some(v.text)
+}
+
+// An invalid span leaves every check, fault and early return to the loop. A
+// valid span leaves at least one iteration to it.
+pub fn compare_rest(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let h = ascending(&p,u.cur.f,s);
+    let c = comparison_plan(&p,u.cur.f,s,&h);
+    assert c.ok;
+    let i = text_of(&p,&mut u,h.index)?;
+    let limit = limit_text(&p,&mut u,&h,c.form)?;
+    let mut leave = 0u64;
+    if c.mismatch != 0 {
+        // The exit of a function that owns slots releases them.
+        let value = operand_text(&p,&mut u,c.mismatch-1)?;
+        leave = if u.cur.owned.len() == 0 { f1(&mut u.t,b"return #;",value) } else { f1(&mut u.t,b"{ mk_result = #; goto mk_exit; }",value) };
+    }
+    let bytes = c.a.element == INTTY_U8 && c.mismatch != 0;
+    let mut guard = 0u64;
+    if bytes { guard = f4(&mut u.t,b"# < # && # - # >= 8",i,limit,limit,i); }
+    let a = guarded(&p,&mut u,&c.a,limit,&mut guard)?;
+    let b = guarded(&p,&mut u,&c.b,limit,&mut guard)?;
+    if guard != 0 { let head = f1(&mut u.t,b"if (#)",guard); begin(&mut u,head); }
+    if bytes {
+        compare_words(&mut u,1,7,i,a,b,leave);
+        for round in 0usize..2 {
+            let words = if round == 0 { 4u64 } else { 1u64 };
+            let n = num(&mut u.t,words*8);
+            let again = f3(&mut u.t,b"while (# - # > #)",limit,i,n);
+            begin(&mut u,again);
+            compare_words(&mut u,words,words*8,i,a,b,leave);
+            end(&mut u);
+        }
+    } else {
+        let lanes = 512/cg_types::bits(c.a.element);
+        let n = num(&mut u.t,lanes);
+        let again = f3(&mut u.t,b"while (# - # > #)",limit,i,n);
+        begin(&mut u,again);
+        compare_words(&mut u,8,lanes,i,a,b,leave);
+        end(&mut u);
+    }
+    if guard != 0 { end(&mut u); }
+    if !bytes { end(&mut u); }
+    Some(())
+}
+
+// ---- Scans -----------------------------------------------------------------
+
+// Nonzero if one of these words has a byte that takes the branch.
+fn affected(u: &mut Unit, c: &cg_range::Scan, test: u64, words: u64) -> u64 uses alloc {
+    let mut list = 0u64;
+    for k in 0u64..words {
+        let n = num(&mut u.t,k);
+        let word = f1(&mut u.t,b"words[#]",n);
+        let mut term = word;
+        // The words hold the exclusive or with the repeated delimiter. The
+        // borrow of a zero byte can flag its neighbor, so this only tells
+        // whether the group has one.
+        if test == cg_range::EQUAL { term = f2(&mut u.t,b"((# - UINT64_C(0x0101010101010101)) & ~#)",word,word); }
+        else if test == cg_range::NOT_EQUAL {
+            let repeat = num(&mut u.t,c.value*72340172838076673);
+            term = f2(&mut u.t,b"(# ^ UINT64_C(#))",word,repeat);
+        }
+        if list == 0 { list = term; }
+        else if test == cg_range::HIGH_CLEAR { list = f2(&mut u.t,b"# & #",list,term); }
+        else { list = f2(&mut u.t,b"# | #",list,term); }
+    }
+    if test == cg_range::EQUAL || test == cg_range::HIGH_SET { return f1(&mut u.t,b"(#) & UINT64_C(0x8080808080808080)",list); }
+    if test == cg_range::HIGH_CLEAR { return f1(&mut u.t,b"~(#) & UINT64_C(0x8080808080808080)",list); }
+    list
+}
+
+fn skip_words(u: &mut Unit, c: &cg_range::Scan, test: u64, count: u64) uses alloc {
+    let n = num(&mut u.t,count);
+    let data = num(&mut u.t,c.data);
+    let i = num(&mut u.t,c.index);
+    one(&mut u,b"uint64_t words[#];",n);
+    two(&mut u,b"__builtin_memcpy(words, v#->data + v#, sizeof words);",data,i);
+    if test == cg_range::EQUAL || test == cg_range::FIRST_MISMATCH { one(&mut u,b"for (unsigned j = 0; j < #; ++j) words[j] ^= delimiter;",n); }
+    let hit = affected(&mut u,&c,test,count);
+    one(&mut u,b"if (#) break;",hit);
+    let step = num(&mut u.t,count*8);
+    two(&mut u,b"v# += #;",i,step);
+}
+
+// At least one iteration of the loop is left to set all its slots.
+pub fn skip_bytes(u: &mut Unit, c: &cg_range::Scan, test: u64) uses alloc {
+    let i = num(&mut u.t,c.index);
+    let small = f2(&mut u.t,b"while (# - v# > 16)",c.limit,i);
+    begin(&mut u,small);
+    skip_words(&mut u,&c,test,2);
+    let large = f2(&mut u.t,b"while (# - v# > 64)",c.limit,i);
+    begin(&mut u,large);
+    skip_words(&mut u,&c,test,8);
+    end(&mut u);
+    end(&mut u);
+}
+
+// A group with any hit stays with the loop, which keeps its first return
+// and the meaning of the cursor.
+fn skip_elements(u: &mut Unit, c: &cg_range::Scan) uses alloc {
+    let i = num(&mut u.t,c.index);
+    let data = num(&mut u.t,c.data);
+    let lanes = num(&mut u.t,512/cg_types::bits(c.element));
+    let head = f3(&mut u.t,b"while (# - v# > #)",c.limit,i,lanes);
+    begin(&mut u,head);
+    text(&mut u,b"uint8_t word_hit = 0;");
+    let value = f2(&mut u.t,b"v#->data[v# + k]",data,i);
+    let test = if c.test == BINOP_EQ { f2(&mut u.t,b"# == #",value,c.value) }
+        else { if c.test == BINOP_NE { f2(&mut u.t,b"# != #",value,c.value) } else { ordered(&mut u,&c,value) } };
+    two(&mut u,b"for (unsigned k = 0; k < #; ++k) word_hit |= #;",lanes,test);
+    text(&mut u,b"if (word_hit) break;");
+    two(&mut u,b"v# += #;",i,lanes);
+    end(&mut u);
+}
+fn ordered(u: &mut Unit, c: &cg_range::Scan, value: u64) -> u64 uses alloc {
+    let r = cg_int::binary(&mut u.t,c.test,c.element,value,c.value);
+    r.value
+}
+
+fn is_length(u: &mut Unit, c: &cg_range::Scan) -> bool uses alloc {
+    let n = num(&mut u.t,c.data);
+    let size = f1(&mut u.t,b"v#->len",n);
+    cg_text::same(&u.t,size,c.limit)
+}
+
+// Emit what comes before a first-hit loop. True when the caller emits the
+// first iteration, whose bindings a hit can return, and then calls
+// first_hit_rest.
+pub fn first_hit(u: &mut Unit, c: &cg_range::Scan) -> bool uses alloc {
+    let i = num(&mut u.t,c.index);
+    let data = num(&mut u.t,c.data);
+    if cg_types::bits(c.element) != 8 || c.test != BINOP_EQ {
+        let head = f2(&mut u.t,b"if (v# < #)",i,c.limit);
+        begin(&mut u,head);
+        return true;
+    }
+    let whole = is_length(&mut u,&c);
+    let bound = if whole { lit(&mut u.t,b"") } else { f2(&mut u.t,b"# <= v#->len && ",c.limit,data) };
+    let range = f4(&mut u.t,b"v# < # && ## - ",i,c.limit,bound,c.limit);
+    let head = f5(&mut u.t,b"if (#v# > 32 && v#->data[v#] != #)",range,i,data,i,c.value);
+    begin(&mut u,head);
+    one(&mut u,b"uint64_t delimiter = UINT64_C(0x0101010101010101) * #;",c.value);
+    skip_bytes(&mut u,&c,cg_range::EQUAL);
+    end(&mut u);
+    false
+}
+
+pub fn first_hit_rest(u: &mut Unit, c: &cg_range::Scan) uses alloc {
+    let data = num(&mut u.t,c.data);
+    let whole = is_length(&mut u,&c);
+    if !whole { let head = f2(&mut u.t,b"if (# <= v#->len)",c.limit,data); begin(&mut u,head); }
+    if cg_types::bits(c.element) == 8 && c.test == BINOP_NE {
+        one(&mut u,b"uint64_t delimiter = UINT64_C(0x0101010101010101) * #;",c.value);
+        skip_bytes(&mut u,&c,cg_range::FIRST_MISMATCH);
+    } else { skip_elements(&mut u,&c); }
+    if !whole { end(&mut u); }
+    end(&mut u);
+}

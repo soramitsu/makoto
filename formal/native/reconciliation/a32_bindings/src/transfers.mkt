@@ -1,0 +1,142 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::same;
+
+fn ticket(doc: &[u8], decoder: usize, target: usize, ordinal: u64) -> Option<Vec<u8>> uses alloc {
+    let mut key = writer();
+    put_json(&mut key,&doc,decoder)?;
+    put_json(&mut key,&doc,target)?;
+    number(&mut key,ordinal);
+    finish(key)
+}
+
+// Parent headers use global offsets even for a decoder with one call.
+fn singles(doc: &[u8], at: usize) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    if rows.len() != 3909 { return None; }
+    let mut allowed = pool();
+    for i in 0usize..3909 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&doc,row)? != 6 { return None; }
+        if is_value(&doc,item(&doc,row,3),b"1") && is_value(&doc,item(&doc,row,4),b"true") &&
+           is_value(&doc,item(&doc,row,5),b"null") {
+            let ordinal = unsigned(&doc,item(&doc,row,2))?;
+            let key = ticket(&doc,item(&doc,row,0),item(&doc,row,1),ordinal)?;
+            let id = intern(&mut allowed,&key)?;
+        }
+    }
+    Some(allowed)
+}
+
+pub fn bind(doc: &[u8]) -> Option<Vec<u8>> {
+    let targets = array_offsets(&doc,item(&doc,0,0))?;
+    let allowed = singles(&doc,item(&doc,0,1))?;
+    let labels = array_offsets(&doc,item(&doc,0,2))?;
+    let programs = array_offsets(&doc,item(&doc,0,3))?;
+    let pos = item(&doc,0,4);
+    let offsets = index(&doc,field(&doc,pos,b"calls"))?;
+    let rows = array_offsets(&doc,field(&doc,pos,b"rows"))?;
+    let records = index(&doc,item(&doc,0,5))?;
+    if targets.len() != 68 || labels.len() != 11235 || programs.len() != labels.len() { return None; }
+    let mut names = pool();
+    for i in 0usize..68 {
+        if i >= targets.len() { return None; }
+        let name = string(&doc,field(&doc,targets[i],b"target"))?;
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+    }
+    // Derive coverage independently from the complete ABI. Each selected
+    // label below must identify a distinct one of these calls.
+    let mut expected = 0usize;
+    for i in 0usize..records.keys.len() {
+        if i >= records.keys.len() { return None; }
+        let row = records.keys[i].value;
+        let name = string(&doc,field(&doc,row,b"target"))?;
+        match locate(&names,&name) { None => { continue; }, Some(_) => {}, }
+        let n = count(&doc,field(&doc,row,b"calls"))?;
+        if expected > 146 || n > 146-expected { return None; }
+        expected += n;
+    }
+    if expected != 146 { return None; }
+    let mut seen = pool();
+    let mut used = pool();
+    let mut distinct = pool();
+    let mut sites = 0usize;
+    let mut total = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..11235 {
+        if i >= labels.len() || i >= programs.len() { return None; }
+        let label = labels[i];
+        let site = programs[i];
+        if count(&doc,label)? != 3 || count(&doc,site)? != 2 { return None; }
+        let target = item(&doc,label,2);
+        let name = string(&doc,target)?;
+        let which = match locate(&names,&name) { None => 68usize, Some(j) => j, };
+        if which == 68 { continue; }
+        if which >= targets.len() || sites >= 146 { return None; }
+        let n = count(&doc,field(&doc,targets[which],b"parameters"))?;
+        let dec = item(&doc,label,0);
+        let decoder = string(&doc,dec)?;
+        let key = ticket(&doc,dec,target,i as u64)?;
+        let header = locate(&allowed,&key)?;
+        let order = intern(&mut seen,&decoder)?;
+        if !is_value(&doc,item(&doc,label,1),b"0") || !is_value(&doc,item(&doc,site,0),b"true") ||
+           order != sites { return None; }
+        let rec = get(&records,&decoder)?;
+        let calls = field(&doc,rec,b"calls");
+        let args = item(&doc,calls,0);
+        let idx = unsigned(&doc,item(&doc,get(&offsets,&decoder)?,0))?;
+        let at = idx as usize;
+        if !same(&doc,target,field(&doc,rec,b"target")) || count(&doc,calls)? != 1 ||
+           at >= rows.len() || count(&doc,rows[at])? != n { return None; }
+        let sides = array_offsets(&doc,args)?;
+        if sides.len() == 0 || total > 675 || n > 675-total { return None; }
+        for j in 0usize..sides.len() {
+            if j >= sides.len() || count(&doc,sides[j])? != n { return None; }
+        }
+        let program = item(&doc,site,1);
+        let token = std::json_value::encoded(&doc,program)?;
+        let a = intern(&mut used,&name)?;
+        let b = intern(&mut distinct,&token)?;
+        total += n;
+        if sites > 0 { put(&mut out,b","); }
+        sites += 1;
+        put(&mut out,b"[");
+        number(&mut out,i as u64);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,dec)?;
+        put(&mut out,b",0,");
+        put_json(&mut out,&doc,target)?;
+        put(&mut out,b",");
+        put(&mut out,&token);
+        put(&mut out,b",");
+        number(&mut out,idx);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,args)?;
+        put(&mut out,b"]");
+    }
+    if sites != expected || size(&used) != 68 || size(&distinct) != 57 || total != 675 { return None; }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

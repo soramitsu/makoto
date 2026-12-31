@@ -1095,38 +1095,61 @@ If both changes appear on the initial 128-way sweep, the learner
 samples near the quarters in each interval. Number the intervals
 in each block of sixteen from 0 to 15. Intervals 1, 7 and 9 shift
 the first quarter to 9/32. Their reflections in 14, 8 and 6 shift
-the last quarter to 23/32. Each block has 98 more ordinary probes.
-In units of 1/512, interval 2 uses 348 to cover the former cuts at
-336 and 352. Interval 6 uses 180 in place of 176 and 192. The
-shifted quarter in interval 7 lets the learner omit a probe at 160.
-The second half of the block mirrors the first. The optional
-allowance covers 44 more probes per block, including 3/64 in the
-first interval, and up to 160 splits across the eight blocks.
+the last quarter to 23/32. Intervals 2 and 4 omit the probe at
+3/4 because the nearest planned probes on either side are at
+most 1/8 apart. Intervals 13 and 11 omit its reflection at 1/4.
+
+The next pass adds 608 ordinary probes. Each group of eight
+intervals has 28 fixed probes, for 448 across the grid. Another
+160 vary with the group's position. Every 64 intervals, the
+groups use columns 0, 1, 2, 3, 3, 2, 1 and 0 of the
+[staggered probe table](../crates/makoto-learn/src/induction/bit.rs).
+The second half of each block of sixteen reflects the offsets.
+
+For example, interval 3 uses 13/16 in the outer two blocks of
+four and 7/8 in the middle two. Interval 12 reflects these at
+3/16 and 1/8. In the middle blocks interval 5 keeps a 31/32 probe
+and interval 10 keeps its reflection at 1/32. Column 2 adds a
+15/32 probe in interval 4. Its optional probes at 7/8 in interval
+0 and 1/8 in interval 4 replace 57/64 and 1/16 respectively.
+The optional allowance covers 44 probes per block of sixteen
+and up to 160 splits across all eight blocks.
 
 The learner puts a gap with matching endpoint bits into a priority
 queue when it exceeds the local spacing limit. In each group of
 eight intervals the limits are 1/8, 5/32, 1/8 and 9/64 of an
 interval, then the same four in reverse order. The learner splits
 the widest eligible gap first. Within a block of sixteen, interval
-2 splits gaps wider than 5/32 at roughly 7/16 of the gap. Intervals
-3 and 4 split at a third and a quarter respectively. The other
-intervals in the first half use the midpoint. The second half
-reflects the split positions. If the proposed cut has a
+2 splits gaps wider than 5/32 at roughly 7/16 of the gap. For
+smaller eligible gaps it alternates between two rules. In each group
+of four blocks the first and last use a quarter split and the middle
+two use the midpoint. Interval 3 splits at a third. Interval 4
+splits one quarter of the way from the low end in columns 0 and
+2 and from the high end in columns 1 and 3. The learner rounds
+the quarter down before reflecting the integer position. The
+other intervals in the first half use the midpoint. The second
+half reflects the split positions. If the proposed cut has a
 cached label alone, the learner tries the two neighbors in turn,
 charging each attempt. A matching bit splits the
 gap into two smaller candidates. An opposite bit ends the search for
 a pair. Bisection can reuse all the sampled bits, including those that
-agreed. For example, probes at 410/512 and 476/512 lead to a split
-at 443/512. If the second probe lacks a bit and the next usable one
-is at 488/512, the split moves to 449/512.
+agreed. For example, in interval 82 of 128 the midpoint between
+410/512 and 476/512 is 443/512. If the second probe lacks a bit
+and the next usable one is at 488/512, the split moves to 449/512.
+In interval 114 the same two gaps split at 853/1024 and 859/1024
+respectively, rounding the offset down to a whole input.
 
 If a pair first appears during a retry, the learner can spend up to
 15 finer probes per interval of the 2,048-way grid. On the first
 retry it tests 11/64 and 53/64 in the middle two intervals of each
-four-interval block. It also tests 5/32 in the fifth interval of
-each group of eight and 27/32 in the fourth. The last two passes
-inspect the gaps around
-the thirds. In the two middle intervals the learner splits a gap
+four-interval block. In the second interval it moves a probe from
+1/16 to 3/40, with a reflected probe at 37/40 in the third. The
+two lower positions round to the same input at width 16. It also
+tests 5/32 in the fifth interval of each group of eight and 27/32
+in the fourth. The fourth interval retains a cut at 1/32 and the
+eighth uses 3/112. The first interval gets its reflection at
+109/112. The last two passes inspect gaps around the thirds.
+In the two middle intervals the learner splits a gap
 with matching endpoints three eighths of the way in from the side
 nearer the interval boundary. The other two intervals keep the
 rounded thirds.
@@ -1136,9 +1159,16 @@ On the second retry the cuts near the lower endpoint are 5/64,
 approaches the upper endpoint. The third interval of each block
 gets a probe at 31/64, between 11/25 and the midpoint. Its reflection
 gets 33/64. With 16-bit inputs each interval has only 32 values, so
-these probes use the two neighbors of the midpoint. On the third
-retry the last interval in each group of four gets a probe at 3/16,
-halfway between 1/8 and 1/4. The first gets its reflection at 13/16.
+these probes use the two neighbors of the midpoint. At larger
+widths, in the second of every eight intervals the search probes
+91/256, halfway between 43/128 and 3/8. The seventh interval uses
+165/256. At width 16 the lower position would round to a previous
+probe, so the original 3/16 and 13/16 remain.
+
+On the third retry the last interval in each group of four gets
+a probe at 3/16, halfway between 1/8 and 1/4. The first gets its
+reflection at 13/16. The second interval of eight probes at 2/5.
+Its reflection at 3/5 complements the 2/5 cut in the seventh.
 When the first pair appears on the second through fourth binary
 retries, the learner uses at most 14 finer passes. The final pass
 alternates 2/7 and 5/7 between adjacent intervals.
@@ -1173,9 +1203,9 @@ and 25/32. The last interval reflects these positions. The middle
 two intervals include cuts at 51/256 and 205/256 respectively.
 They also probe opposite sides of the midpoint at 13/24 and 11/24.
 Across a block of sixteen intervals the two end intervals probe
-the midpoint. The two central intervals probe 53/64 and 13/18 on
-the left and their reflections on the right. The neighboring
-intervals probe 1/3 and 2/3.
+the midpoint. The left of the two central intervals probes 53/64,
+13/18 and 47/60. The right interval reflects these positions at
+11/64, 5/18 and 13/60. Their neighbors probe 1/3 and 2/3.
 The seventh checks
 1/16 and 31/64. The second checks their reflections, 15/16 and
 33/64. The third and sixth intervals include both quarters and
@@ -2382,6 +2412,13 @@ emission and `predict` for contiguous bytes in the same order.
 The [study](../selfhost/learn/length/study.mkt) shows the packed inputs
 and training calls.
 
+Run `sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed`
+to exercise the graph and tree length tests with the other hidden-state
+studies. The [graph tests](../selfhost/learn/length/graph_tests.mkt)
+check that a vertex can send a message even when it emits no rows.
+The [gate tests](../selfhost/learn/length/gate.mkt) compare admissible
+splits against an independent enumeration of 169 target length pairs.
+
 ## Generate a sequence
 
 Use `--output-length sequence` to train on complete output sequences
@@ -2527,8 +2564,12 @@ take a slice of training horizons. Pass an empty slice to fit a count
 from the inputs alone. For a graph or a single postorder tree,
 `stream::open(&input,&model,horizon,&mut state)` returns the exact
 row count and initializes a buffer of `rows::STATE` words. Use
-[`rows::next`, `rows::nth` or `rows::rest`](../selfhost/learn/stream/rows.mkt)
-to read, skip or collect the remaining rows. The [alternating leaf
+[`rows::next`, `rows::nth`, `rows::last` or `rows::rest`](../selfhost/learn/stream/rows.mkt)
+to read, skip, take the last row or collect the remaining rows.
+`rows::remaining` returns the exact count for these streams.
+`rows::last(&mut state,&mut row)` consumes the remaining rows on success.
+It returns false on an empty stream or a short output buffer and leaves
+the state unchanged in either case. The [alternating leaf
 example](../selfhost/learn/stream/stream_tests.mkt) reads row 256
 of 70,000 and collects the remaining 69,743 rows. Skips are relative
 to the current position. The reader keeps constant space after encoding.
@@ -2719,7 +2760,8 @@ words to `predicate::open(&input,&model,limit,&mut ctx,&mut state)`.
 It returns the context width. Keep `&ctx[0..width]` and the decision
 tree `&model[end..model.len()]` unchanged for [`decision::next` and
 `decision::rest`](../selfhost/learn/predicate/decision.mkt), with
-`end` from `trials::boundary(&model,4)`.
+`end` from `trials::boundary(&model,4)`. Use `decision::remaining(&state)`
+for an upper bound on the remaining rows. A predicate can stop earlier.
 
 The functions `fit_graph_until` and `fit_tree_until` select a
 [supplied function](../selfhost/learn/predicate/feedback.mkt) by ID.
@@ -2818,6 +2860,7 @@ width for `&ctx[0..width]` and take the guard suffix starting at
 `trials::boundary(&model,3)`. Pass both unchanged to the
 [iterator](../selfhost/learn/function/program.mkt). Use `program::next`
 for individual rows and `program::rest` to collect the remaining bytes.
+`program::remaining(&state)` gives an upper bound until the first stop.
 
 For a graph or one postorder tree, call
 `function::predict(&input,&model,limit,true,0)` for contiguous bytes
@@ -2848,6 +2891,36 @@ entire position.
   and a limit name. Its function body returns the earliest hit capped
   by the limit. Use the ordinary row loop for a valid rule without a
   plan. A writer returning `None` produced no usable source or record.
+- [`threshold`](../selfhost/learn/writers/threshold.mkt) handles a
+  four-word comparison from the simple stop learner. Its count writer
+  accepts converging operands and rounds an odd gap up when both move.
+
+### Generate a sequence function
+
+Pass a validated decoder and a local function name to
+[`loops::counted` or `loops::stopped`](../selfhost/learn/writers/loops.mkt).
+The emitted function takes the context bytes in order. For `counted`,
+set `byte` to predict the length from those bytes. Otherwise the caller
+supplies one more argument for the row count. When one channel adds
+the position and the other channels swap or stay fixed, the byte
+decoder can write pairs directly from the initial row. The
+[planner](../selfhost/learn/sequence/handoff.mkt) checks both phases
+and rules out feedback from the stamped channel.
+
+A stopping function takes a limit when `steps` is true and otherwise
+tests at most 4,096 rows.
+Use `SIMPLE`, `PREDICATE` or `LEARNED` with the corresponding rule
+and an empty path. For `CALLBACK`, supply an empty rule and a local or
+module-qualified name. The package caller must check the callback's
+signature, purity and contracts before using it.
+
+With optimization enabled, a known first hit allows one reservation.
+An indexable callback probes up to 1,024 rows. If the probe reaches
+that boundary with budget remaining, the function starts again and
+reserves one row at a time after each negative test. Use `array = true`
+for `Vec<[u8; K]>` or false for contiguous bytes in row order. Setting
+`fallible` wraps the vector in `Result` and reports allocation failure
+as `Err(AllocError)`. The plain vector returns empty on failure.
 
 Run `sh selfhost/learn/writers/check.sh target/selfhost/makoto-seed`
 to compile and replay the generated functions. To inspect the samples,
@@ -2858,7 +2931,13 @@ out=$(mktemp -d)
 sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed writers "$out/write"
 "$out/write" --records
 "$out/write" --source > "$out/rules.mkt"
+"$out/write" --loops > "$out/loops.mkt"
+"$out/write" --arrays > "$out/arrays.mkt"
 ```
+
+The seed executes the flat byte form, including the fallible cases.
+The syntax parser checks fixed-width rows from one through eight
+channels. The seed cannot yet execute `Vec<[u8; K]>` returns.
 
 These checks exercise the Makoto writers directly. A package using
 `--prove-equivalent` still goes through Kamotsu's sequence emitter and

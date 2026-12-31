@@ -1009,27 +1009,25 @@ fn spawn(x: &mut Exec, p: &Image, s: u64) -> bool uses alloc {
     true
 }
 
+fn refuse_cell(x: &mut Exec, kind: u64, a: &[u8], id: u64, b: &[u8]) -> bool uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&a);
+    int_heap::put_word(&mut text,id);
+    put(&mut text,&b);
+    int_state::halt(&mut x,kind,&text)
+}
+
 // Lock the cell, call with an exclusive loan of its content, unlock at the
 // return. Nothing inside the body can switch, so it is one atomic step.
-fn with_lock(x: &mut Exec, p: &Image, s: u64) -> bool uses alloc {
+fn run_locked(x: &mut Exec, p: &Image, s: u64) -> bool uses alloc {
     let a = payload(&p,get(&p,s,STMT_KIND));
     let handle = int_state::borrow_place(&mut x,&p,get(&p,a,STMTWITHLOCK_MUTEX));
     if handle.t == 0 { return false; }
     if x.window || handle.t & 31 != int_heap::MUTEX { return int_state::internal(&mut x,b"a WithLock place that is not a Mutex"); }
     let k = int_sched::cell(&x.s,handle.d);
-    let mut text: Vec<u8> = vec_new();
-    if k == int_sched::MISSING {
-        put(&mut text,b"no cell ");
-        int_heap::put_word(&mut text,handle.d);
-        return int_state::internal(&mut x,&text);
-    }
+    if k == int_sched::MISSING { return refuse_cell(&mut x,int_state::INTERNAL,b"no cell ",handle.d,b""); }
     let held = int_sched::content(&x.s,k);
-    if held.t == 0 {
-        put(&mut text,b"deadlock: mutex cell ");
-        int_heap::put_word(&mut text,handle.d);
-        put(&mut text,b" is already locked");
-        return int_state::halt(&mut x,int_state::INCONCLUSIVE,&text);
-    }
+    if held.t == 0 { return refuse_cell(&mut x,int_state::INCONCLUSIVE,b"deadlock: mutex cell ",handle.d,b" is already locked"); }
     int_sched::put_content(&mut x.s,k,NOTHING);
     let fid = get(&p,a,STMTWITHLOCK_CALLEE);
     let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
@@ -1062,12 +1060,7 @@ fn judge(x: &mut Exec, p: &Image, expr: u64) -> V uses alloc {
 }
 
 fn push_binder(x: &mut Exec, id: u64, v: V) uses alloc {
-    let k = 3*x.e.outer_len;
-    int_heap::grow(&mut x.e.outer,k+3);
-    x.e.outer[k] = id;
-    x.e.outer[k+1] = v.t;
-    x.e.outer[k+2] = v.d;
-    x.e.outer_len += 1;
+    int_eval::push_outer(&mut x.e,id,v);
 }
 
 fn pop_binders(x: &mut Exec, n: usize) uses alloc {
@@ -1089,7 +1082,7 @@ fn bind_pattern(x: &mut Exec, p: &Image, pattern: u64, value: V) -> bool uses al
     if k == SPECPATTERN_NONE { return t == int_heap::NONE; }
     if k == SPECPATTERN_BOOL { return t == int_heap::BOOL && v.d == a; }
     if k == SPECPATTERN_INT {
-        let n = int_code::number(&mut x.e.c,&mut x.h,&p,a);
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,a);
         return n.t != 0 && int_heap::is_int(v) && int_heap::compare_int(&x.h,v,n) == 0;
     }
     if k == SPECPATTERN_VARIANT { return (t == int_heap::ENUM || t == int_heap::VARIANT) && int_eval::tag_of(&x.h,v) == a; }
@@ -1115,7 +1108,7 @@ fn ghost_steps(x: &mut Exec, p: &Image, list: u64, fuel: usize) uses alloc
     assert fuel > 0;
     for i in 0usize..len(&p,list) {
         let g = item(&p,list,i);
-        ghost(&mut x,&p,get(&p,g,GHOSTSTMT_SITE),get(&p,g,GHOSTSTMT_SPAN),get(&p,g,GHOSTSTMT_KIND),fuel-1);
+        ghost_step(&mut x,&p,get(&p,g,GHOSTSTMT_SITE),get(&p,g,GHOSTSTMT_SPAN),get(&p,g,GHOSTSTMT_KIND),fuel-1);
     }
 }
 
@@ -1125,7 +1118,7 @@ fn unexplored(x: &mut Exec, name: u64, site: u64, r: V) uses alloc {
     int_heap::release(&mut x.h,r);
 }
 
-fn ghost(x: &mut Exec, p: &Image, site: u64, span: u64, kind: u64, fuel: usize) uses alloc
+fn ghost_step(x: &mut Exec, p: &Image, site: u64, span: u64, kind: u64, fuel: usize) uses alloc
     decreases fuel
 {
     assert fuel > 0;
@@ -1294,7 +1287,7 @@ fn switch_matches(x: &mut Exec, p: &Image, pattern: u64, v: V) -> bool uses allo
     else if k == PATTERN_BOOL { if t != int_heap::BOOL || v.d != a { return false; } }
     else if k == PATTERN_INT {
         if !int_heap::is_int(v) { return false; }
-        let n = int_code::number(&mut x.e.c,&mut x.h,&p,a);
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,a);
         if n.t == 0 || int_heap::compare_int(&x.h,v,n) != 0 { return false; }
     }
     else if k == PATTERN_VARIANT { if t != int_heap::ENUM && t != int_heap::VARIANT || tag_of(&x,v) != a { return false; } }
@@ -1476,7 +1469,7 @@ fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
             x.pc = target as usize;
         }
         else if k == STMTKIND_GHOST {
-            if x.check { ghost(&mut x,&p,get(&p,s,STMT_SITE),get(&p,s,STMT_SPAN),a,1024); }
+            if x.check { ghost_step(&mut x,&p,get(&p,s,STMT_SITE),get(&p,s,STMT_SPAN),a,1024); }
             else if x.reduce != 0 { if !reduce(&mut x,&p,s,a) { return ABORTED; } }
         }
         else if k == STMTKIND_VARIANTCHECK {
@@ -1494,7 +1487,7 @@ fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
         }
         else if k == STMTKIND_UNREACHABLE { int_state::fault(&mut x,int_heap::UNREACHABLE,s); return ABORTED; }
         else if k == STMTKIND_SPAWN { if !spawn(&mut x,&p,s) { return ABORTED; } }
-        else if !with_lock(&mut x,&p,s) { return ABORTED; }
+        else if !run_locked(&mut x,&p,s) { return ABORTED; }
     }
     ABORTED
 }

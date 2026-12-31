@@ -51,6 +51,22 @@ class Timings(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.parse(bad)
 
+    def test_native_headers_use_the_same_schedules(self):
+        chain = [f"{i},{order},1000000," + ",".join(["10", "20", "30"] * 2)
+                 for i, order in enumerate(stats.CHAIN * 2, 1)]
+        old, fresh = (self.parse([header, *chain], 12) for header in (stats.CHAIN_HEADER, stats.NATIVE_CHAIN))
+        self.assertEqual(old, fresh)
+        self.assertAlmostEqual(fresh["chain"]["wall"]["balanced"], 2)
+        def seeds(*names):
+            return [f"{name},{i},{order},{j + 10},{j + 20},10,20" for j, name in enumerate(names)
+                    for i, order in enumerate(stats.SLICE, 1)]
+        rows = seeds("retail,7", "carry,7", "retail,8")
+        self.assertEqual(list(self.parse([stats.NATIVE_SEED, *rows], 4)), ["retail/7", "carry/7", "retail/8"])
+        for bad in [rows[:-1], rows + rows[:4], seeds("other,7"), seeds("retail,x"), [],
+                    [rows[1], rows[0], *rows[2:]]]:
+            with self.assertRaises(ValueError):
+                self.parse([stats.NATIVE_SEED, *bad], 4)
+
     def test_chain_medians_use_the_six_actual_execution_orders(self):
         pairs = [(i, 8) for i in range(1, 13)]
         report = adaptive_checks.chain_stats(pairs)
@@ -121,14 +137,17 @@ class TrialEvidence(unittest.TestCase):
             lines.append(f"{i},{order},1000000,{t},{2 * t},{third},{3 * t},{4 * t},{third}")
         return ("\n".join(lines) + "\n").encode("ascii")
 
-    def test_measure_checks_the_primary_before_creating_a_run(self):
-        out = self.root / "other"
-        with patch.object(mixes.platform, "system", return_value="Darwin"), \
-             patch.object(mixes.platform, "machine", return_value="arm64"), \
-             patch.object(mixes, "check_inputs", return_value=b"expected"), \
-             self.assertRaisesRegex(ValueError, "wrong primary batch"):
-            mixes.measure(self.root, out, self.samples, b"other")
-        self.assertFalse(out.exists())
+    def test_only_the_archived_controls_are_known(self):
+        original = self.root / "selfcheck.rs"
+        original.write_bytes(b"archived")
+        with self.assertRaisesRegex(ValueError, "different Rust reference"):
+            mixes.known_reference(self.root)
+        with patch.dict(mixes.SOURCES, {"selfcheck.rs": mixes.digest(original)}):
+            for reference in (mixes.MATCHED, mixes.HEADROOM, *delta_runs.REFERENCES.values()):
+                mixes.known_reference(self.root, reference)
+            for reference in ("", mixes.digest(original), mixes.MIX_DRIVER):
+                with self.assertRaisesRegex(ValueError, "changed Rust comparison"):
+                    mixes.known_reference(self.root, reference)
 
     def test_matched_rejects_a_different_rust_loop(self):
         self.trials.write_bytes(self.chain(100, 70))

@@ -112,7 +112,8 @@ pub fn integer_literal(e: &mut Env, lit: usize, negative: bool, hint: u64, place
     if !fits {
         say(&mut e, b"literal `");
         if negative { say(&mut e, b"-"); }
-        fr_state::say_source(&mut e, syn_ast::span(&e.tree, lit));
+        let written = syn_ast::span(&e.tree, lit);
+        fr_state::say_source(&mut e, written);
         say(&mut e, b"` is out of the range of `");
         say_ty(&mut e, ty);
         say(&mut e, b"`");
@@ -126,7 +127,8 @@ fn in_width(tree: &syn_ast::Ast, width: u64, value: usize) -> bool { core_types:
 // ---- Resolution of types ---------------------------------------------------
 
 fn wrap(e: &mut Env, cx: Ctx, t: usize, outer: u64) -> Option<u64> uses alloc {
-    let inner = resolve_type(&mut e, cx, node(&e, t, syn_ast::TY_ELEMENT))?;
+    let element = node(&e, t, syn_ast::TY_ELEMENT);
+    let inner = resolve_type(&mut e, cx, element)?;
     Some(ty1(&mut e, outer, inner))
 }
 
@@ -144,8 +146,10 @@ pub fn resolve_type(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
     if k == syn_ast::TY_SEQ { return wrap(&mut e, cx, t, core_ids::TY_SEQ); }
     if k == syn_ast::TY_OPTION { return wrap(&mut e, cx, t, core_ids::TY_OPTION); }
     if k == syn_ast::TY_ARRAY {
-        let element = resolve_type(&mut e, cx, node(&e, t, syn_ast::TY_ELEMENT))?;
-        let length = eval_array_len(&mut e, cx, node(&e, t, syn_ast::TY_ARRAY_LEN))?;
+        let written = node(&e, t, syn_ast::TY_ELEMENT);
+        let element = resolve_type(&mut e, cx, written)?;
+        let size = node(&e, t, syn_ast::TY_ARRAY_LEN);
+        let length = eval_array_len(&mut e, cx, size)?;
         return Some(fr_state::ty_array(&mut e, element, length));
     }
     if k == syn_ast::TY_REF || k == syn_ast::TY_SLICE {
@@ -157,7 +161,8 @@ pub fn resolve_type(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
         let mut out: Vec<usize> = vec_new();
         let mut i = 0usize;
         while i < count(&e, elements) {
-            let x = resolve_type(&mut e, cx, child(&e, elements, i))?;
+            let one = child(&e, elements, i);
+            let x = resolve_type(&mut e, cx, one)?;
             cell(&mut out, x as usize);
             i += 1;
         }
@@ -241,13 +246,16 @@ fn resolve_instance(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
     if is(&e, word, b"Result") {
         if types != 2 || count(&e, given) != 2 {
             say(&mut e, b"`Result` takes 2 type arguments, ");
-            say_num(&mut e, count(&e, given));
+            let size = count(&e, given);
+            say_num(&mut e, size);
             say(&mut e, b" given");
             fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
             return None;
         }
-        let ok = resolve_type(&mut e, cx, child(&e, given, 0))?;
-        let error = resolve_type(&mut e, cx, child(&e, given, 1))?;
+        let one = child(&e, given, 0);
+        let ok = resolve_type(&mut e, cx, one)?;
+        let one = child(&e, given, 1);
+        let error = resolve_type(&mut e, cx, one)?;
         return Some(fr_state::result_ty(&mut e, ok, error));
     }
     let owner = owner_tag(&e, word);
@@ -259,7 +267,8 @@ fn resolve_instance(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
         fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
         return None;
     }
-    let inner = resolve_type(&mut e, cx, child(&e, given, 0))?;
+    let one = child(&e, given, 0);
+    let inner = resolve_type(&mut e, cx, one)?;
     if owner == core_ids::TY_ATOMIC && machine_int(&mut e, inner) == 0 {
         if waiting(&e) { return None; }
         err(&mut e, fr_codes::NON_INTEGER_ATOMIC, place, b"the type inside Atomic must be a machine integer or a refinement of one");
@@ -299,9 +308,11 @@ pub fn collection_type(e: &mut Env, cx: Ctx, word: usize, args: usize) -> Option
         fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
         return None;
     }
-    let first = resolve_type(&mut e, cx, child(&e, given, 0))?;
+    let one = child(&e, given, 0);
+    let first = resolve_type(&mut e, cx, one)?;
     if !map { return Some(ty1(&mut e, core_ids::TY_MATHSET, first)); }
-    let second = resolve_type(&mut e, cx, child(&e, given, 1))?;
+    let one = child(&e, given, 1);
+    let second = resolve_type(&mut e, cx, one)?;
     Some(fr_state::ty_map(&mut e, first, second))
 }
 
@@ -334,7 +345,8 @@ pub fn force_type(e: &mut Env, t: usize, place: Span) -> bool uses alloc {
     if state == fr_state::BUSY {
         let defined = span(&e, type_item(&e, t));
         say(&mut e, b"the definition of type `");
-        say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+        let called = h(&e, at, fr_state::TYPE_NAME);
+        say_text(&mut e, called);
         say(&mut e, b"` depends on itself");
         fail(&mut e, fr_codes::TYPE_CYCLE, place);
         fr_state::label(&mut e, defined, b"defined here");
@@ -425,7 +437,8 @@ fn struct_body(e: &mut Env, cx: Ctx, s: usize) -> Option<Resolved> uses alloc {
             continue;
         }
         cell(&mut seen, word);
-        let info = one_field(&mut e, cx, word, place, node(&e, f, syn_ast::FIELD_DECL_TYPE), public);
+        let written_ty = node(&e, f, syn_ast::FIELD_DECL_TYPE);
+        let info = one_field(&mut e, cx, word, place, written_ty, public);
         if info == 0 { ok = false; } else { cell(&mut out, info); }
     }
     if !ok { return None; }
@@ -445,7 +458,8 @@ fn named_payload(e: &mut Env, cx: Ctx, fields: usize, public: bool) -> Option<us
         let place = span(&e, f);
         if listed(&seen, 1, word) { duplicate(&mut e, b"field", word, place); ok = false; continue; }
         cell(&mut seen, word);
-        let info = one_field(&mut e, cx, word, place, node(&e, f, syn_ast::FIELD_DECL_TYPE), public);
+        let written_ty = node(&e, f, syn_ast::FIELD_DECL_TYPE);
+        let info = one_field(&mut e, cx, word, place, written_ty, public);
         if info == 0 { ok = false; } else { cell(&mut out, info); }
     }
     if !ok { return None; }
@@ -494,7 +508,8 @@ fn define_type(e: &mut Env, t: usize) -> Option<Resolved> uses alloc {
     let at = e.types[t];
     let form = h(&e, at, fr_state::TYPE_FORM);
     if form == fr_state::FORM_INVARIANT {
-        let base = ty1(&mut e, core_ids::TY_STRUCT, h_core(&e, at, fr_state::TYPE_BASE));
+        let id = h_core(&e, at, fr_state::TYPE_BASE);
+        let base = ty1(&mut e, core_ids::TY_STRUCT, id);
         return Some(Resolved { kind: fr_state::RES_BASE, body: base as usize });
     }
     let src = h(&e, at, fr_state::TYPE_SRC);
@@ -535,7 +550,7 @@ pub fn struct_fields(e: &mut Env, id: u64) -> usize uses alloc {
         let types = h(&e, s, fr_state::SYNTH_TYPES);
         let mut out: Vec<usize> = vec_new();
         let mut i = 0usize;
-        while i < len(&e, types) { let f = synth_field(&mut e, i, item(&e, types, i)); cell(&mut out, f); i += 1; }
+        while i < len(&e, types) { let ty = item(&e, types, i); let f = synth_field(&mut e, i, ty); cell(&mut out, f); i += 1; }
         let info = list(&mut e, &out);
         set(&mut e, s, fr_state::SYNTH_INFO, info);
         return info;
@@ -550,8 +565,10 @@ pub fn enum_variants(e: &mut Env, id: u64) -> usize uses alloc {
         if h(&e, s, fr_state::SYNTH_KIND) != fr_state::SYNTH_RESULT { return 0; }
         if h(&e, s, fr_state::SYNTH_INFO) != 0 { return h(&e, s, fr_state::SYNTH_INFO); }
         let types = h(&e, s, fr_state::SYNTH_TYPES);
-        let good = [synth_field(&mut e, 0, item(&e, types, 0))];
-        let bad = [synth_field(&mut e, 0, item(&e, types, 1))];
+        let one = item(&e, types, 0);
+        let good = [synth_field(&mut e, 0, one)];
+        let one = item(&e, types, 1);
+        let bad = [synth_field(&mut e, 0, one)];
         let good_fields = list(&mut e, &good);
         let bad_fields = list(&mut e, &bad);
         let ok_word = text(&mut e, b"Ok");
@@ -661,7 +678,8 @@ pub fn strip(e: &mut Env, ty: u64) -> u64 uses alloc {
     let mut current = ty;
     let mut fuel = e.types.len() + 1;
     while tag(&e, current) == core_ids::TY_REFINED && fuel > 0 {
-        let b = refine_base(&mut e, part(&e, current));
+        let inner = part(&e, current);
+        let b = refine_base(&mut e, inner);
         if b == 0 { return ty0(&mut e, core_ids::TY_BOOL); }
         current = b;
         fuel -= 1;
@@ -680,7 +698,8 @@ pub fn refinement_chain(e: &mut Env, ty: u64) -> Vec<u64> uses alloc {
     let mut current = ty;
     let mut fuel = e.types.len() + 1;
     while tag(&e, current) == core_ids::TY_REFINED && fuel > 0 {
-        current = refine_base(&mut e, part(&e, current));
+        let inner = part(&e, current);
+        current = refine_base(&mut e, inner);
         if current == 0 { return out; }
         fr_state::word(&mut out, current);
         fuel -= 1;
@@ -845,7 +864,8 @@ pub fn check_struct_recursion(e: &mut Env) uses alloc {
         if checked && contains_itself(&mut e, core - 1) {
             let place = span(&e, type_item(&e, t));
             if is_enum { say(&mut e, b"enum `"); } else { say(&mut e, b"struct `"); }
-            say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+            let called = h(&e, at, fr_state::TYPE_NAME);
+            say_text(&mut e, called);
             if e.v02 {
                 say(&mut e, b"` contains itself by value (recursion must go through `Box` or `Vec`)");
                 fail(&mut e, fr_codes::UNBOXED_RECURSIVE_TYPE, place);
@@ -922,9 +942,11 @@ pub fn check_derive_copy(e: &mut Env) uses alloc {
             i += 1;
             if is_copy(&e, ty) { continue; }
             say(&mut e, b"struct `");
-            say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+            let called = h(&e, at, fr_state::TYPE_NAME);
+            say_text(&mut e, called);
             say(&mut e, b"` derives Copy, but field `");
-            say_text(&mut e, h(&e, f, fr_state::FI_NAME));
+            let called = h(&e, f, fr_state::FI_NAME);
+            say_text(&mut e, called);
             let where_field = fr_state::h_span(&e, f, fr_state::FI_SPAN);
             not_copy(&mut e, b"` has the non-Copy type `", ty, where_field);
         }
@@ -943,12 +965,1619 @@ fn check_enum_copy(e: &mut Env, t: usize, id: u64) uses alloc {
             j += 1;
             if is_copy(&e, ty) { continue; }
             say(&mut e, b"enum `");
-            say_text(&mut e, h(&e, e.types[t], fr_state::TYPE_NAME));
+            let called = h(&e, e.types[t], fr_state::TYPE_NAME);
+            say_text(&mut e, called);
             say(&mut e, b"` derives Copy, but variant `");
-            say_text(&mut e, h(&e, v, fr_state::VI_NAME));
+            let called = h(&e, v, fr_state::VI_NAME);
+            say_text(&mut e, called);
             let where_field = fr_state::h_span(&e, f, fr_state::FI_SPAN);
             not_copy(&mut e, b"` has a payload of the non-Copy type `", ty, where_field);
         }
         i += 1;
     }
+}
+
+// ---- Generic parameters and their arguments --------------------------------
+
+// An instantiation chain longer than this is refused.
+const MAX_DEPTH: usize = 64;
+
+fn param_name(e: &Env, p: usize) -> usize { name(&e, node(&e, p, syn_ast::TYPE_PARAM_NAME)) }
+fn is_length(e: &Env, p: usize) -> bool { kind(&e, p) == syn_ast::CONST_PARAM }
+fn copy_bound(e: &Env, b: usize) -> bool {
+    kind(&e, b) == syn_ast::TRAIT_REF && node(&e, b, syn_ast::TRAIT_REF_ARGS) == 0
+        && is(&e, word_of(&e, node(&e, b, syn_ast::TRAIT_REF_PATH)), b"Copy")
+}
+fn needs_copy(e: &Env, p: usize) -> bool {
+    if is_length(&e, p) { return false; }
+    let bounds = node(&e, p, syn_ast::TYPE_PARAM_BOUNDS);
+    let mut i = 0usize;
+    while i < count(&e, bounds) {
+        if copy_bound(&e, child(&e, bounds, i)) { return true; }
+        i += 1;
+    }
+    false
+}
+fn generic_params(e: &Env, g: usize) -> usize { if g == 0 { 0 } else { node(&e, g, syn_ast::GENERICS_PARAMS) } }
+
+// The BINDING record that replaces a one-word path at `cx`, or 0.
+fn substitution(e: &Env, cx: Ctx, path: usize) -> usize {
+    let word = word_of(&e, path);
+    if word == 0 { return 0; }
+    let mut bindings = 0usize;
+    if cx.record != 0 {
+        let at = e.types[cx.record - 1];
+        if h(&e, at, fr_state::TYPE_ARGS_STATE) != fr_state::DONE { return 0; }
+        bindings = h(&e, at, fr_state::TYPE_ARGS);
+    } else if cx.instance != 0 {
+        bindings = if cx.instance > e.instances.len() { e.probe } else { h(&e, e.instances[cx.instance - 1], fr_state::INST_ARGS) };
+    }
+    let mut i = 0usize;
+    while i < len(&e, bindings) {
+        let b = item(&e, bindings, i);
+        if h(&e, b, fr_state::BIND_NAME) == word { return b; }
+        i += 1;
+    }
+    0
+}
+fn argument_type(e: &mut Env, b: usize, place: Span) -> Option<u64> uses alloc {
+    if h(&e, b, fr_state::BIND_LENGTH) == 0 { return Some(h_core(&e, b, fr_state::BIND_VALUE)); }
+    err(&mut e, fr_codes::NOT_A_TYPE, place, b"an array length is not a type");
+    None
+}
+// The length that a path denotes as a generic parameter plus one, or 0.
+pub fn length_argument(e: &Env, cx: Ctx, path: usize) -> usize {
+    let b = substitution(&e, cx, path);
+    if b == 0 || h(&e, b, fr_state::BIND_LENGTH) == 0 { 0 } else { h(&e, b, fr_state::BIND_VALUE) + 1 }
+}
+
+fn binding(e: &mut Env, word: usize, length: bool, value: usize) -> usize uses alloc {
+    let b = fr_state::record(&mut e, fr_state::BIND_CELLS);
+    set(&mut e, b, fr_state::BIND_NAME, word);
+    if length { set(&mut e, b, fr_state::BIND_LENGTH, 1); }
+    set(&mut e, b, fr_state::BIND_VALUE, value);
+    b
+}
+fn same_bindings(e: &Env, a: usize, b: usize) -> bool {
+    if len(&e, a) != len(&e, b) { return false; }
+    let mut i = 0usize;
+    while i < len(&e, a) {
+        let x = item(&e, a, i);
+        let y = item(&e, b, i);
+        let mut k = 0usize;
+        while k < fr_state::BIND_CELLS {
+            if h(&e, x, k) != h(&e, y, k) { return false; }
+            k += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The written arguments `args` for the parameters `g`: a BINDING list.
+fn bind_explicit(e: &mut Env, cx: Ctx, g: usize, args: usize) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let params = generic_params(&e, g);
+    let given = node(&e, args, syn_ast::GENERIC_ARGS_LIST);
+    let place = span(&e, args);
+    if count(&e, given) != count(&e, params) {
+        say(&mut e, b"expected ");
+        let size = count(&e, params);
+        say_num(&mut e, size);
+        say(&mut e, b" generic arguments, got ");
+        let size = count(&e, given);
+        say_num(&mut e, size);
+        fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
+        return None;
+    }
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        let a = child(&e, given, i);
+        i += 1;
+        let length = is_length(&e, p);
+        let word = param_name(&e, p);
+        let k = kind(&e, a);
+        // A bare name is read as a type even where a length is meant.
+        let fits = if length { k == syn_ast::PATH || !syn_ast::is_type(k) } else { syn_ast::is_type(k) };
+        if !fits {
+            say(&mut e, b"wrong kind of generic argument for `");
+            say_text(&mut e, word);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::TYPE_MISMATCH, place);
+            return None;
+        }
+        let found = if length { eval_array_len(&mut e, cx, a) } else { resolve_type(&mut e, cx, a) };
+        let value = found? as usize;
+        let b = binding(&mut e, word, length, value);
+        cell(&mut out, b);
+    }
+    Some(list(&mut e, &out))
+}
+
+fn check_bindings(e: &mut Env, source: usize, g: usize, bindings: usize, place: Span) -> bool uses alloc {
+    let pos = if def_kind(source) == fr_state::DEF_FN { POS_EXEC } else { POS_SPEC };
+    let params = generic_params(&e, g);
+    let bounds = find(&e, fr_state::MAP_BOUNDS, source, 0, 0);
+    let mut j = 0usize;
+    while j < len(&e, bindings) {
+        let b = item(&e, bindings, j);
+        let p = child(&e, params, j);
+        let position = j;
+        j += 1;
+        if h(&e, b, fr_state::BIND_LENGTH) != 0 { continue; }
+        let ty = h_core(&e, b, fr_state::BIND_VALUE);
+        if !check_formation(&mut e, ty, pos, place) { return false; }
+        let traits = if bounds == 0 { 0 } else { item(&e, bounds - 1, position) };
+        let mut i = 0usize;
+        while i < len(&e, traits) {
+            let t = item(&e, traits, i);
+            i += 1;
+            if implements(&e, ty, t) { continue; }
+            say(&mut e, b"`");
+            say_ty(&mut e, ty);
+            say(&mut e, b"` does not implement `");
+            let of_name = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, t));
+            say_text(&mut e, of_name);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::UNSATISFIED_BOUND, place);
+            return false;
+        }
+        if needs_copy(&e, p) && !is_copy(&e, ty) {
+            say(&mut e, b"`");
+            say_ty(&mut e, ty);
+            say(&mut e, b"` is not Copy");
+            fail(&mut e, fr_codes::UNSATISFIED_BOUND, place);
+            return false;
+        }
+    }
+    true
+}
+
+// The traits that each parameter is bound by, except Copy: a list of lists.
+fn resolve_bounds(e: &mut Env, cx: Ctx, g: usize) -> usize uses alloc {
+    let params = generic_params(&e, g);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        i += 1;
+        let mut ids: Vec<usize> = vec_new();
+        let bounds = if is_length(&e, p) { 0 } else { node(&e, p, syn_ast::TYPE_PARAM_BOUNDS) };
+        let mut j = 0usize;
+        while j < count(&e, bounds) {
+            let b = child(&e, bounds, j);
+            j += 1;
+            if copy_bound(&e, b) || kind(&e, b) != syn_ast::TRAIT_REF { continue; }
+            match resolve_trait(&mut e, cx, b) { Some(t) => { cell(&mut ids, t); }, None => {}, }
+        }
+        let traits = list(&mut e, &ids);
+        cell(&mut out, traits);
+    }
+    list(&mut e, &out)
+}
+
+fn check_parameters(e: &mut Env, cx: Ctx, g: usize) uses alloc {
+    let params = generic_params(&e, g);
+    let mut seen: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        let word = param_name(&e, p);
+        if listed(&seen, 1, word) || fr_env::lookup(&e, cx.module, word) != 0 || fr_env::module_of(&e, word) != 0 {
+            let place = span(&e, p);
+            say(&mut e, b"generic parameter `");
+            say_text(&mut e, word);
+            say(&mut e, b"` conflicts with another name");
+            fail(&mut e, fr_codes::DUPLICATE_MEMBER, place);
+        }
+        cell(&mut seen, word);
+        i += 1;
+    }
+}
+
+fn same_params(e: &Env, g: usize, k: usize) -> bool {
+    let a = generic_params(&e, g);
+    let b = generic_params(&e, k);
+    if count(&e, a) != count(&e, b) { return false; }
+    let mut i = 0usize;
+    while i < count(&e, a) {
+        let x = child(&e, a, i);
+        let y = child(&e, b, i);
+        if param_name(&e, x) != param_name(&e, y) || is_length(&e, x) != is_length(&e, y) || needs_copy(&e, x) != needs_copy(&e, y) { return false; }
+        i += 1;
+    }
+    true
+}
+fn same_bounds(e: &Env, a: usize, b: usize) -> bool {
+    if len(&e, a) != len(&e, b) { return false; }
+    let mut i = 0usize;
+    while i < len(&e, a) {
+        if !fr_state::same_list(&e, item(&e, a, i), item(&e, b, i)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Register the templates and check their parameters, also of templates that
+// are never used. After the methods are collected.
+pub fn collect_generics(e: &mut Env) uses alloc {
+    e.fn_count = e.fns.len();
+    e.spec_count = e.specs.len();
+    e.lemma_count = e.lemmas.len();
+    if !e.v02 { return; }
+    let mut i = 0usize;
+    while i < e.fn_count { collect_template(&mut e, i); i += 1; }
+    i = 0;
+    while i < e.spec_count {
+        let s = h(&e, e.specs[i], fr_state::LOGIC_SRC);
+        if collect_logic(&mut e, def(fr_state::DEF_SPEC, i), s) { cell(&mut e.spec_templates, i); }
+        i += 1;
+    }
+    i = 0;
+    while i < e.lemma_count {
+        let s = h(&e, e.lemmas[i], fr_state::LOGIC_SRC);
+        let assumed = kind(&e, h(&e, s, fr_state::SRC_ITEM)) == syn_ast::AXIOM_ITEM;
+        if !assumed && collect_logic(&mut e, def(fr_state::DEF_LEMMA, i), s) { cell(&mut e.lemma_templates, i); }
+        i += 1;
+    }
+}
+
+fn collect_logic(e: &mut Env, source: usize, src: usize) -> bool uses alloc {
+    let g = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::ITEM_GENERICS);
+    if g == 0 { return false; }
+    let cx = fr_state::src_ctx(&e, src);
+    let place = span(&e, g);
+    if cx.imp != 0 { err(&mut e, fr_codes::GENERICS, place, b"generic trait members are not supported yet"); }
+    e.generic = true;
+    let bounds = resolve_bounds(&mut e, cx, g);
+    enter(&mut e, fr_state::MAP_BOUNDS, source, 0, 0, bounds);
+    check_parameters(&mut e, cx, g);
+    true
+}
+
+fn collect_template(e: &mut Env, f: usize) uses alloc {
+    let row = e.fns[f];
+    let src = fr_state::head(&e, f);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let cx = fr_state::src_ctx(&e, src);
+    let g = node(&e, n, syn_ast::ITEM_GENERICS);
+    let bounds = resolve_bounds(&mut e, cx, g);
+    let decl = h(&e, row, fr_state::FN_DECL);
+    let imp = h(&e, row, fr_state::FN_IMPL);
+    if decl != 0 && imp != 0 {
+        let b = h(&e, imp, fr_state::SRC_ITEM);
+        let given = node(&e, b, syn_ast::ITEM_GENERICS);
+        let mut same = same_params(&e, g, given);
+        if same {
+            let home_cx = fr_state::src_ctx(&e, imp);
+            let body_bounds = resolve_bounds(&mut e, home_cx, given);
+            same = same_bounds(&e, bounds, body_bounds);
+        }
+        if !same {
+            let place = name_place(&e, b);
+            err(&mut e, fr_codes::DECL_MISMATCH, place, b"generic parameters and bounds must match the contract declaration");
+        }
+    }
+    if g == 0 { return; }
+    let place = span(&e, g);
+    e.generic = true;
+    enter(&mut e, fr_state::MAP_BOUNDS, def(fr_state::DEF_FN, f), 0, 0, bounds);
+    if cx.imp != 0 || node(&e, n, syn_ast::FN_SELF) != 0 { err(&mut e, fr_codes::GENERICS, place, b"generic methods are not supported yet"); }
+    if cx.module == 0 && is(&e, item_name(&e, n), b"main") { err(&mut e, fr_codes::BAD_MAIN, place, b"the entry point cannot be generic"); }
+    if is_test(&e, f) { err(&mut e, fr_codes::BAD_TEST, place, b"a test must be monomorphic"); }
+    if imp == 0 {
+        let at = name_place(&e, n);
+        err(&mut e, fr_codes::DECL_WITHOUT_BODY, at, b"generic function declaration without an implementation");
+    }
+    check_parameters(&mut e, cx, g);
+}
+
+fn marked_test(e: &Env, src: usize) -> bool { src != 0 && fr_state::has_attr(&e, h(&e, src, fr_state::SRC_ITEM), b"test") }
+pub fn is_test(e: &Env, f: usize) -> bool {
+    marked_test(&e, h(&e, e.fns[f], fr_state::FN_DECL)) || marked_test(&e, h(&e, e.fns[f], fr_state::FN_IMPL))
+}
+
+// ---- Inference -------------------------------------------------------------
+
+// `known` has rows of name, whether it is a length, and value. The first
+// value of a name counts.
+fn learn(known: &mut Vec<usize>, word: usize, length: usize, value: usize) uses alloc {
+    if listed(&known, 3, word) { return; }
+    cell(&mut known, word);
+    cell(&mut known, length);
+    cell(&mut known, value);
+}
+
+// Match a written type with an actual one, only where their shapes agree. The
+// typed call checks every argument afterwards, so this allows nothing.
+fn infer(e: &Env, formal: usize, actual: u64, known: &mut Vec<usize>) uses alloc {
+    let k = kind(&e, formal);
+    let t = tag(&e, actual);
+    if k == syn_ast::PATH {
+        let word = word_of(&e, formal);
+        if word != 0 { learn(&mut known, word, 0, actual as usize); }
+        return;
+    }
+    if k == syn_ast::TY_REF { infer(&e, node(&e, formal, syn_ast::TY_ELEMENT), actual, &mut known); return; }
+    let run = t == core_ids::TY_SLICE || t == core_ids::TY_ARRAY || t == core_ids::TY_SEQ;
+    if (k == syn_ast::TY_SLICE && (run || t == core_ids::TY_VEC)) || (k == syn_ast::TY_OPTION && t == core_ids::TY_OPTION) || (k == syn_ast::TY_SEQ && run) {
+        infer(&e, node(&e, formal, syn_ast::TY_ELEMENT), part(&e, actual), &mut known);
+        return;
+    }
+    if k == syn_ast::TY_ARRAY && t == core_ids::TY_ARRAY {
+        infer(&e, node(&e, formal, syn_ast::TY_ELEMENT), part(&e, actual), &mut known);
+        let length = node(&e, formal, syn_ast::TY_ARRAY_LEN);
+        if kind(&e, length) == syn_ast::PATH && word_of(&e, length) != 0 { learn(&mut known, word_of(&e, length), 1, part2(&e, actual) as usize); }
+        return;
+    }
+    if k == syn_ast::TY_TUPLE {
+        let types = fr_state::tuple_parts(&e, actual);
+        let elements = node(&e, formal, syn_ast::TY_TUPLE_ELEMENTS);
+        let mut i = 0usize;
+        while i < len(&e, types) && i < count(&e, elements) { infer(&e, child(&e, elements, i), item(&e, types, i) as u64, &mut known); i += 1; }
+        return;
+    }
+    if k != syn_ast::TY_INSTANCE { return; }
+    let word = word_of(&e, node(&e, formal, syn_ast::TY_INSTANCE_PATH));
+    let given = node(&e, node(&e, formal, syn_ast::TY_INSTANCE_ARGS), syn_ast::GENERIC_ARGS_LIST);
+    if is(&e, word, b"Result") {
+        let types = fr_state::result_parts(&e, actual);
+        let mut i = 0usize;
+        while i < len(&e, types) && i < count(&e, given) { infer_argument(&e, child(&e, given, i), item(&e, types, i) as u64, &mut known); i += 1; }
+        return;
+    }
+    let owner = owner_tag(&e, word);
+    if owner != 0 && owner == t && count(&e, given) > 0 { infer_argument(&e, child(&e, given, 0), part(&e, actual), &mut known); }
+}
+fn infer_argument(e: &Env, formal: usize, actual: u64, known: &mut Vec<usize>) uses alloc {
+    if syn_ast::is_type(kind(&e, formal)) { infer(&e, formal, actual, &mut known); }
+}
+
+// The generic arguments of a use of template `source`: the written ones when
+// `args` is a GENERIC_ARGS node, else from the types of the arguments, 0 when
+// unknown, and the type `hint` that the context wants, or 0.
+pub fn bind_call(e: &mut Env, cx: Ctx, source: usize, args: usize, actual: &[u64], hint: u64, place: Span) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let n = h(&e, fr_state::def_src(&e, source), fr_state::SRC_ITEM);
+    let g = node(&e, n, syn_ast::ITEM_GENERICS);
+    let mut bindings = 0usize;
+    if args != 0 {
+        bindings = bind_explicit(&mut e, cx, g, args)?;
+    } else {
+        let mut known: Vec<usize> = vec_new();
+        let params = node(&e, n, syn_ast::FN_PARAMS);
+        let mut i = 0usize;
+        while i < count(&e, params) && i < actual.len() {
+            if actual[i] != 0 { infer(&e, node(&e, child(&e, params, i), syn_ast::PARAM_TYPE), actual[i], &mut known); }
+            i += 1;
+        }
+        let ret = if def_kind(source) == fr_state::DEF_LEMMA { 0 } else { node(&e, n, syn_ast::FN_RET) };
+        if ret != 0 && hint != 0 { infer(&e, ret, hint, &mut known); }
+        let word = item_name(&e, n);
+        bindings = bind_known(&mut e, word, g, &known, place)?;
+    }
+    if check_bindings(&mut e, source, g, bindings, place) { Some(bindings) } else { None }
+}
+
+fn bind_known(e: &mut Env, of: usize, g: usize, known: &[usize], place: Span) -> Option<usize> uses alloc {
+    let params = generic_params(&e, g);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        i += 1;
+        let word = param_name(&e, p);
+        let length = is_length(&e, p);
+        let mut r = 0usize;
+        while r < known.len() && known[r] != word { r += 3; }
+        if r >= known.len() || (known[r + 1] != 0) != length {
+            say(&mut e, b"cannot infer `");
+            say_text(&mut e, word);
+            say(&mut e, b"` of `");
+            say_text(&mut e, of);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::CANNOT_INFER_TYPE_ARGUMENTS, place);
+            return None;
+        }
+        let b = binding(&mut e, word, length, known[r + 2]);
+        cell(&mut out, b);
+    }
+    Some(list(&mut e, &out))
+}
+
+// The result type of a template with these arguments, without an instance: a
+// probe must not choose one before the wanted type is known. 0 when unknown.
+// Call it with `quiet` set, like `bind_call` before it.
+pub fn probe_result(e: &mut Env, source: usize, bindings: usize) -> u64 uses alloc {
+    let src = fr_state::def_src(&e, source);
+    let ret = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::FN_RET);
+    if ret == 0 { return ty0(&mut e, core_ids::TY_UNIT); }
+    let cx = fr_state::with_instance(fr_state::src_ctx(&e, src), e.instances.len() + 1);
+    let outer = e.probe;
+    e.probe = bindings;
+    let r = resolve_type(&mut e, cx, ret);
+    e.probe = outer;
+    match r { Some(ty) => ty, None => 0, }
+}
+
+// ---- Demands ---------------------------------------------------------------
+
+fn hash_bindings(e: &Env, bindings: usize) -> usize {
+    let mut x = 7u64;
+    let mut i = 0usize;
+    while i < len(&e, bindings) {
+        let b = item(&e, bindings, i);
+        x = (x ^ h_core(&e, b, fr_state::BIND_VALUE)) *% 1099511628211 +% h_core(&e, b, fr_state::BIND_LENGTH);
+        i += 1;
+    }
+    x as usize
+}
+fn instance_source(e: &Env, i: usize) -> usize { h(&e, e.instances[i], fr_state::INST_SOURCE) }
+
+fn specialize(e: &mut Env, src: usize, instance: usize) -> usize uses alloc {
+    if src == 0 { return 0; }
+    let cx = fr_state::with_instance(fr_state::src_ctx(&e, src), instance + 1);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    source(&mut e, n, cx)
+}
+fn source(e: &mut Env, n: usize, cx: Ctx) -> usize uses alloc { fr_state::source(&mut e, n, cx) }
+
+// The table row of a new instance.
+fn instance_row(e: &mut Env, template: usize, i: usize) -> usize uses alloc {
+    let of = def_index(template);
+    if def_kind(template) == fr_state::DEF_FN {
+        let row = e.fns[of];
+        let from_decl = h(&e, row, fr_state::FN_DECL);
+        let decl = specialize(&mut e, from_decl, i);
+        let from_impl = h(&e, row, fr_state::FN_IMPL);
+        let imp = specialize(&mut e, from_impl, i);
+        let home = h(&e, row, fr_state::FN_MODULE);
+        let called = h(&e, row, fr_state::FN_NAME);
+        return fr_state::add_fn(&mut e, home, called, decl, imp);
+    }
+    let spec_fn = def_kind(template) == fr_state::DEF_SPEC;
+    let row = if spec_fn { e.specs[of] } else { e.lemmas[of] };
+    let from = h(&e, row, fr_state::LOGIC_SRC);
+    let src = specialize(&mut e, from, i);
+    let word = h(&e, row, fr_state::LOGIC_NAME);
+    if spec_fn { fr_state::add_spec(&mut e, src, word) } else { fr_state::add_lemma(&mut e, src, word) }
+}
+
+fn too_deep(e: &mut Env, place: Span) uses alloc {
+    err(&mut e, fr_codes::INSTANTIATION_LIMIT, place, b"polymorphic recursion or an instantiation chain deeper than 64");
+}
+
+// The table row of a template with these arguments, for a use that stays in
+// the program. `parent` is the instance of the context, or 0. A probe must
+// not call this. `items` lowers the new rows.
+pub fn demand(e: &mut Env, template: usize, bindings: usize, parent: usize, place: Span) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    // Refuse before a row is added, so that a rejected call adds no work.
+    if parent != 0 {
+        let caller = e.instances[parent - 1];
+        if h(&e, caller, fr_state::INST_SOURCE) == template && same_bindings(&e, h(&e, caller, fr_state::INST_ARGS), bindings) {
+            return Some(h(&e, caller, fr_state::INST_RECORD));
+        }
+        if fr_state::has(&e, h(&e, caller, fr_state::INST_ANCESTORS), template) || h(&e, caller, fr_state::INST_DEPTH) == MAX_DEPTH {
+            too_deep(&mut e, place);
+            return None;
+        }
+    }
+    let hash = hash_bindings(&e, bindings);
+    let first = find(&e, fr_state::MAP_INSTANCE, template, hash, 0);
+    let mut i = first;
+    while i != 0 && !same_bindings(&e, h(&e, e.instances[i - 1], fr_state::INST_ARGS), bindings) { i = h(&e, e.instances[i - 1], fr_state::INST_NEXT); }
+    if i == 0 {
+        let index = e.instances.len();
+        let row = instance_row(&mut e, template, index);
+        let at = fr_state::record(&mut e, fr_state::INST_CELLS);
+        let alone = [template];
+        let ancestors = list(&mut e, &alone);
+        set(&mut e, at, fr_state::INST_SOURCE, template);
+        set(&mut e, at, fr_state::INST_RECORD, row);
+        set(&mut e, at, fr_state::INST_ARGS, bindings);
+        set(&mut e, at, fr_state::INST_ANCESTORS, ancestors);
+        set(&mut e, at, fr_state::INST_DEPTH, 1);
+        set(&mut e, at, fr_state::INST_NEXT, first);
+        cell(&mut e.instances, at);
+        enter(&mut e, fr_state::MAP_INSTANCE, template, hash, 0, index);
+        i = index + 1;
+    }
+    let at = e.instances[i - 1];
+    if parent != 0 && parent != i {
+        let caller = e.instances[parent - 1];
+        let calls = h(&e, caller, fr_state::INST_CALLS);
+        if !fr_state::has(&e, calls, i - 1) {
+            let more = fr_state::insert(&mut e, calls, i - 1);
+            set(&mut e, caller, fr_state::INST_CALLS, more);
+            if !propagate(&mut e, parent - 1, i - 1) { too_deep(&mut e, place); return None; }
+        }
+    }
+    Some(h(&e, at, fr_state::INST_RECORD))
+}
+
+// Carry the templates and the depth of a caller to everything it reaches,
+// also when the target exists already. Sharing must not hide a recursion.
+fn propagate(e: &mut Env, first: usize, second: usize) -> bool uses alloc {
+    let mut edges: Vec<usize> = vec_new();
+    cell(&mut edges, first);
+    cell(&mut edges, second);
+    while edges.len() > 0 {
+        let top = edges.len() - 2;
+        let from = e.instances[edges[top]];
+        let to = edges[top + 1];
+        fr_state::cut(&mut edges, top);
+        let target = e.instances[to];
+        let depth = h(&e, from, fr_state::INST_DEPTH) + 1;
+        let above = h(&e, from, fr_state::INST_ANCESTORS);
+        if depth > MAX_DEPTH || fr_state::has(&e, above, h(&e, target, fr_state::INST_SOURCE)) { return false; }
+        let known = h(&e, target, fr_state::INST_ANCESTORS);
+        let mut all = known;
+        let mut i = 0usize;
+        while i < len(&e, above) { let t = item(&e, above, i); all = fr_state::insert(&mut e, all, t); i += 1; }
+        let deeper = h(&e, target, fr_state::INST_DEPTH) < depth;
+        if !deeper && all == known { continue; }
+        set(&mut e, target, fr_state::INST_ANCESTORS, all);
+        if deeper { set(&mut e, target, fr_state::INST_DEPTH, depth); }
+        let calls = h(&e, target, fr_state::INST_CALLS);
+        i = 0;
+        while i < len(&e, calls) { cell(&mut edges, to); cell(&mut edges, item(&e, calls, i)); i += 1; }
+    }
+    true
+}
+
+// ---- Generic records -------------------------------------------------------
+
+// A generic record has one instance, which an inherent impl of its module
+// names. Every other use must agree. May be repeated after a want.
+pub fn collect_records(e: &mut Env) uses alloc {
+    if !e.v02 { return; }
+    let mut t = 0usize;
+    while t < e.types.len() && !waiting(&e) {
+        let g = generic_record(&e, t);
+        if g != 0 { ensure_record(&mut e, t, g); }
+        t += 1;
+    }
+}
+
+fn ensure_record(e: &mut Env, t: usize, g: usize) -> bool uses alloc {
+    if waiting(&e) { return false; }
+    let at = e.types[t];
+    let state = h(&e, at, fr_state::TYPE_ARGS_STATE);
+    let place = span(&e, g);
+    if state == fr_state::DONE { return true; }
+    if state == fr_state::FAILED { return false; }
+    if state == fr_state::BUSY { err(&mut e, fr_codes::TYPE_CYCLE, place, b"cyclic record specialization"); return false; }
+    if e.active_records == MAX_DEPTH {
+        err(&mut e, fr_codes::INSTANTIATION_LIMIT, place, b"a record instantiation chain exceeds 64");
+        return false;
+    }
+    set(&mut e, at, fr_state::TYPE_ARGS_STATE, fr_state::BUSY);
+    e.active_records += 1;
+    let r = record_bindings(&mut e, t, g);
+    e.active_records -= 1;
+    let mut bindings = 0usize;
+    let mut ok = match r { Some(b) => { bindings = b; true }, None => false, };
+    let mut depth = 1usize;
+    if ok {
+        // Earlier instances and aliases are not on the active stack.
+        let mut i = 0usize;
+        while i < len(&e, bindings) {
+            let b = item(&e, bindings, i);
+            if h(&e, b, fr_state::BIND_LENGTH) == 0 {
+                let d = record_depth(&e, h_core(&e, b, fr_state::BIND_VALUE)) + 1;
+                if d > depth { depth = d; }
+            }
+            i += 1;
+        }
+        if depth > MAX_DEPTH {
+            err(&mut e, fr_codes::INSTANTIATION_LIMIT, place, b"a record instantiation chain exceeds 64");
+            ok = false;
+        }
+    }
+    fr_state::settle_firm(&mut e, at, fr_state::TYPE_ARGS_STATE, ok);
+    if !ok { return false; }
+    set(&mut e, at, fr_state::TYPE_ARGS, bindings);
+    set(&mut e, at, fr_state::TYPE_DEPTH, depth);
+    let synths = e.synth.len();
+    cell(&mut e.record_order, t);
+    cell(&mut e.record_order, synths);
+    true
+}
+
+fn record_depth(e: &Env, ty: u64) -> usize {
+    let t = tag(&e, ty);
+    let p = part(&e, ty);
+    if t == core_ids::TY_STRUCT || t == core_ids::TY_ENUM {
+        let u = user_type(&e, p);
+        if u != 0 { return if h(&e, e.types[u - 1], fr_state::TYPE_ARGS_STATE) == fr_state::DONE { h(&e, e.types[u - 1], fr_state::TYPE_DEPTH) } else { 0 }; }
+        let s = fr_state::synth_of(&e, p);
+        let types = if s == 0 { 0 } else { h(&e, s, fr_state::SYNTH_TYPES) };
+        let mut most = 0usize;
+        let mut i = 0usize;
+        while i < len(&e, types) {
+            let d = record_depth(&e, item(&e, types, i) as u64);
+            if d > most { most = d; }
+            i += 1;
+        }
+        return most;
+    }
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_OPTION || (t >= core_ids::TY_BOX && t <= core_ids::TY_TASK) { return record_depth(&e, p); }
+    0
+}
+
+fn record_bindings(e: &mut Env, t: usize, g: usize) -> Option<usize> uses alloc {
+    let at = e.types[t];
+    let src = h(&e, at, fr_state::TYPE_SRC);
+    let cx = fr_state::src_ctx(&e, src);
+    check_parameters(&mut e, cx, g);
+    let mut args = 0usize;
+    let mut role = 0usize;
+    let mut k = 0usize;
+    while k < e.impls.len() && args == 0 {
+        let s = h(&e, e.impls[k], fr_state::IMPL_SRC);
+        k += 1;
+        let block = h(&e, s, fr_state::SRC_ITEM);
+        let ty = node(&e, block, syn_ast::IMPL_TYPE);
+        if kind(&e, ty) != syn_ast::TY_INSTANCE || node(&e, block, syn_ast::IMPL_TRAIT) != 0 { continue; }
+        if h(&e, s, fr_state::SRC_MODULE) != cx.module || word_of(&e, node(&e, ty, syn_ast::TY_INSTANCE_PATH)) != h(&e, at, fr_state::TYPE_NAME) { continue; }
+        role = h(&e, s, fr_state::SRC_ROLE);
+        if cx.role == syn_ast::ROLE_SPEC && role != syn_ast::ROLE_SPEC { continue; }
+        args = node(&e, ty, syn_ast::TY_INSTANCE_ARGS);
+    }
+    if args == 0 {
+        let place = span(&e, g);
+        err(&mut e, fr_codes::GENERICS, place, b"not yet supported by this 0.2 front end: a generic record without a concrete inherent impl in its declaring interface");
+        return None;
+    }
+    let bindings = bind_explicit(&mut e, fr_state::with_role(cx, role), g, args)?;
+    let place = span(&e, args);
+    let mut i = 0usize;
+    while i < len(&e, bindings) {
+        let b = item(&e, bindings, i);
+        i += 1;
+        if h(&e, b, fr_state::BIND_LENGTH) != 0 { continue; }
+        let ty = h_core(&e, b, fr_state::BIND_VALUE);
+        if !check_formation(&mut e, ty, POS_FIELD, place) { return None; }
+    }
+    Some(bindings)
+}
+
+fn record_instance(e: &mut Env, cx: Ctx, path: usize, args: usize) -> Option<u64> uses alloc {
+    let d = fr_env::resolve(&mut e, cx, path)?;
+    let place = span(&e, path);
+    if def_kind(d) != fr_state::DEF_TYPE { err(&mut e, fr_codes::NOT_A_TYPE, place, b"expected a parameterized record type"); return None; }
+    let t = def_index(d);
+    let g = generic_record(&e, t);
+    let given = span(&e, args);
+    if g == 0 { err(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, given, b"this type takes no generic arguments"); return None; }
+    if !ensure_record(&mut e, t, g) { return None; }
+    let bindings = bind_explicit(&mut e, cx, g, args)?;
+    if !same_bindings(&e, h(&e, e.types[t], fr_state::TYPE_ARGS), bindings) {
+        err(&mut e, fr_codes::TYPE_MISMATCH, given, b"the arguments must match the record's concrete specialization in its defining module");
+        return None;
+    }
+    type_of(&mut e, t, place)
+}
+
+// ---- Impl blocks -----------------------------------------------------------
+
+// What a method is called on, as one number: a nominal type or an integer
+// type. 0 is none.
+pub fn receiver(e: &Env, ty: u64) -> usize {
+    let t = tag(&e, ty);
+    let p = part(&e, ty) as usize;
+    if t == core_ids::TY_STRUCT || t == core_ids::TY_ENUM { return p * 2 + 2; }
+    if t == core_ids::TY_INT { return p * 2 + 1; }
+    if t != core_ids::TY_REFINED { return 0; }
+    let b = fr_state::invariant_base(&e, part(&e, ty));
+    if b == 0 { 0 } else { b * 2 }
+}
+
+// The type that a block implements, resolved once, or 0.
+fn impl_type(e: &mut Env, k: usize) -> u64 uses alloc {
+    let row = e.impls[k];
+    let state = h(&e, row, fr_state::IMPL_STATE);
+    if state == fr_state::DONE { return h_core(&e, row, fr_state::IMPL_SELF); }
+    if state != fr_state::TODO || waiting(&e) { return 0; }
+    set(&mut e, row, fr_state::IMPL_STATE, fr_state::BUSY);
+    let src = h(&e, row, fr_state::IMPL_SRC);
+    let cx = fr_state::src_ctx(&e, src);
+    let written = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::IMPL_TYPE);
+    let form = kind(&e, written);
+    let mut ty = 0u64;
+    if form == syn_ast::TY_INSTANCE {
+        let path = node(&e, written, syn_ast::TY_INSTANCE_PATH);
+        let args = node(&e, written, syn_ast::TY_INSTANCE_ARGS);
+        let r = record_instance(&mut e, cx, path, args);
+        ty = match r { Some(t) => t, None => 0, };
+    }
+    if form == syn_ast::PATH {
+        let d = match fr_env::resolve(&mut e, cx, written) { Some(d) => d, None => 0, };
+        if def_kind(d) == fr_state::DEF_TYPE && generic_record(&e, def_index(d)) == 0 {
+            let at = e.types[def_index(d)];
+            let id = h_core(&e, at, fr_state::TYPE_CORE);
+            let shape = h(&e, at, fr_state::TYPE_FORM);
+            if id != 0 && shape == fr_state::FORM_STRUCT { ty = ty1(&mut e, core_ids::TY_STRUCT, id - 1); }
+            if id != 0 && shape == fr_state::FORM_ENUM { ty = ty1(&mut e, core_ids::TY_ENUM, id - 1); }
+            if id != 0 && shape == fr_state::FORM_INVARIANT { ty = ty1(&mut e, core_ids::TY_REFINED, id - 1); }
+        }
+    }
+    if ty != 0 && receiver(&e, ty) == 0 { ty = 0; }
+    if ty == 0 {
+        let place = span(&e, written);
+        err(&mut e, fr_codes::ORPHAN_IMPL, place, b"an inherent `impl` block is for a struct or enum defined in this package (ch. 01 \xc2\xa78.5)");
+    } else {
+        set(&mut e, row, fr_state::IMPL_SELF, ty as usize);
+    }
+    fr_state::settle_firm(&mut e, row, fr_state::IMPL_STATE, ty != 0);
+    ty
+}
+
+// The `Self` type inside an impl block, or 0.
+pub fn impl_self_ty(e: &mut Env, cx: Ctx) -> u64 uses alloc { if cx.imp == 0 { 0 } else { impl_type(&mut e, cx.imp - 1) } }
+
+// Enter the methods and views of the impl blocks from `first` on. Returns the
+// number of blocks that are done. It is smaller than the number of blocks
+// only after a want, and the call is repeated from there.
+pub fn collect_methods(e: &mut Env, first: usize) -> usize uses alloc {
+    let mut k = first;
+    while k < e.impls.len() {
+        let src = h(&e, e.impls[k], fr_state::IMPL_SRC);
+        let block = h(&e, src, fr_state::SRC_ITEM);
+        let of_trait = node(&e, block, syn_ast::IMPL_TRAIT) != 0;
+        let written = node(&e, block, syn_ast::IMPL_TYPE);
+        let mut ty = 0u64;
+        if of_trait && kind(&e, written) == syn_ast::TY_INT {
+            let width = int_width(node(&e, written, syn_ast::TY_INT_TYPE));
+            ty = int_ty(&mut e, width);
+            let row = e.impls[k];
+            set(&mut e, row, fr_state::IMPL_SELF, ty as usize);
+            set(&mut e, row, fr_state::IMPL_STATE, fr_state::DONE);
+        } else {
+            ty = impl_type(&mut e, k);
+            if waiting(&e) { return k; }
+        }
+        if ty != 0 {
+            let r = receiver(&e, ty);
+            if of_trait { collect_trait_impl(&mut e, k, r); } else { collect_inherent(&mut e, k, (r / 2 - 1)); }
+        }
+        k += 1;
+    }
+    k
+}
+
+// The functions written in block k. Trait defaults are not entered yet when
+// a block is processed.
+fn block_functions(e: &Env, k: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut f = 0usize;
+    while f < e.fns.len() {
+        if h(&e, e.fns[f], fr_state::FN_BLOCK) == k + 1 { cell(&mut out, f); }
+        f += 1;
+    }
+    out
+}
+
+fn head_name_place(e: &Env, f: usize) -> Span { name_place(&e, fr_state::head_item(&e, f)) }
+
+fn collect_inherent(e: &mut Env, k: usize, id: usize) uses alloc {
+    let src = h(&e, e.impls[k], fr_state::IMPL_SRC);
+    let members = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::IMPL_ITEMS);
+    let view = text(&mut e, b"view");
+    let mut i = 0usize;
+    while i < count(&e, members) {
+        let n = child(&e, members, i);
+        i += 1;
+        if kind(&e, n) != syn_ast::SPEC_FN_ITEM || item_name(&e, n) != view { continue; }
+        let own = node(&e, n, syn_ast::FN_SELF);
+        let plain = own != 0 && node(&e, own, syn_ast::SELF_PARAM_MODE) == syn_ast::SELF_BY_REF;
+        if node(&e, n, syn_ast::ITEM_GENERICS) != 0 || node(&e, n, syn_ast::FN_PARAMS) != 0 || !plain {
+            let place = span(&e, n);
+            err(&mut e, fr_codes::BAD_ARGUMENTS, place, b"a view must have the signature `spec fn view(&self) -> V`");
+            continue;
+        }
+        if find(&e, fr_state::MAP_VIEW, id, 0, 0) != 0 || find(&e, fr_state::MAP_METHOD, id, view, 0) != 0 {
+            let place = name_place(&e, n);
+            err(&mut e, fr_codes::DUPLICATE_DEFINITION, place, b"duplicate method `view` for this type");
+            continue;
+        }
+        let inner_cx = fr_state::with_impl(fr_state::src_ctx(&e, src), k + 1);
+        let member = source(&mut e, n, inner_cx);
+        let s = fr_state::add_spec(&mut e, member, view);
+        enter(&mut e, fr_state::MAP_VIEW, id, 0, 0, s);
+    }
+    let fns = block_functions(&e, k);
+    i = 0;
+    while i < fns.len() {
+        let f = fns[i];
+        i += 1;
+        let word = h(&e, e.fns[f], fr_state::FN_NAME);
+        let place = head_name_place(&e, f);
+        if word == view && find(&e, fr_state::MAP_VIEW, id, 0, 0) != 0 {
+            err(&mut e, fr_codes::DUPLICATE_DEFINITION, place, b"duplicate method `view` for this type");
+            continue;
+        }
+        let known = find(&e, fr_state::MAP_METHOD, id, word, 0);
+        if known != 0 && known - 1 != f {
+            let before = head_name_place(&e, known - 1);
+            say(&mut e, b"method `");
+            say_text(&mut e, word);
+            say(&mut e, b"` is defined twice for this type");
+            fail(&mut e, fr_codes::DUPLICATE_DEFINITION, place);
+            fr_state::label(&mut e, before, b"first defined here");
+            continue;
+        }
+        enter(&mut e, fr_state::MAP_METHOD, id, word, 0, f);
+    }
+}
+
+// ---- Traits ----------------------------------------------------------------
+
+fn trait_item(e: &Env, t: usize) -> usize { h(&e, h(&e, e.traits[t], fr_state::TRAIT_SRC), fr_state::SRC_ITEM) }
+fn trait_ctx(e: &Env, t: usize) -> Ctx { fr_state::src_ctx(&e, h(&e, e.traits[t], fr_state::TRAIT_SRC)) }
+
+// The trait that a TRAIT_REF names.
+pub fn resolve_trait(e: &mut Env, cx: Ctx, r: usize) -> Option<usize> uses alloc {
+    let path = node(&e, r, syn_ast::TRAIT_REF_PATH);
+    let d = fr_env::resolve(&mut e, cx, path)?;
+    if def_kind(d) == fr_state::DEF_TRAIT { return Some(def_index(d)); }
+    let place = span(&e, r);
+    err(&mut e, fr_codes::WRONG_KIND, place, b"expected a trait");
+    None
+}
+
+fn has_clause(e: &Env, f: usize, which: usize) -> bool {
+    let clauses = node(&e, f, syn_ast::FN_CLAUSES);
+    let mut i = 0usize;
+    while i < count(&e, clauses) {
+        if kind(&e, child(&e, clauses, i)) == which { return true; }
+        i += 1;
+    }
+    false
+}
+
+// The declarations alone, once, before the methods are collected.
+pub fn check_traits(e: &mut Env) uses alloc {
+    let mut t = 0usize;
+    while t < e.traits.len() { check_trait(&mut e, t); t += 1; }
+}
+
+fn check_trait(e: &mut Env, t: usize) uses alloc {
+    let n = trait_item(&e, t);
+    let cx = trait_ctx(&e, t);
+    let row = e.traits[t];
+    if is(&e, item_name(&e, n), b"Copy") { let place = name_place(&e, n); err(&mut e, fr_codes::DUPLICATE_DEFINITION, place, b"Copy is a built-in bound"); }
+    let bounds = node(&e, n, syn_ast::TRAIT_BOUNDS);
+    let mut parents = 0usize;
+    let mut i = 0usize;
+    while i < count(&e, bounds) {
+        let b = child(&e, bounds, i);
+        i += 1;
+        if copy_bound(&e, b) { set(&mut e, row, fr_state::TRAIT_COPY, 1); continue; }
+        if kind(&e, b) != syn_ast::TRAIT_REF { continue; }
+        match resolve_trait(&mut e, cx, b) {
+            Some(parent) => {
+                let place = span(&e, b);
+                if parent == t { err(&mut e, fr_codes::UNSATISFIED_BOUND, place, b"a trait cannot extend itself"); }
+                parents = fr_state::insert(&mut e, parents, parent);
+            },
+            None => {},
+        }
+    }
+    set(&mut e, row, fr_state::TRAIT_PARENTS, parents);
+    let members = node(&e, n, syn_ast::TRAIT_ITEMS);
+    let mut seen: Vec<usize> = vec_new();
+    i = 0;
+    while i < count(&e, members) {
+        let m = child(&e, members, i);
+        i += 1;
+        if node(&e, m, syn_ast::ITEM_NAME) == 0 { continue; }
+        let place = name_place(&e, m);
+        let word = item_name(&e, m);
+        if listed(&seen, 1, word) { err(&mut e, fr_codes::DUPLICATE_MEMBER, place, b"duplicate trait member"); }
+        cell(&mut seen, word);
+        if kind(&e, m) == syn_ast::LEMMA_ITEM && has_clause(&e, m, syn_ast::DECREASES) {
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, place, b"only a law's proof can declare a measure");
+        }
+        if kind(&e, m) != syn_ast::FN_ITEM { continue; }
+        if has_clause(&e, m, syn_ast::DECREASES) || has_clause(&e, m, syn_ast::WRITES) || has_clause(&e, m, syn_ast::INVARIANT) {
+            let whole = span(&e, m);
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, whole, b"a required method declares only effects, requirements and guarantees");
+        }
+    }
+}
+
+// After every impl is collected, so their order does not matter.
+pub fn check_supertraits(e: &mut Env) uses alloc {
+    let mut g = fr_flow::graph();
+    let mut t = 0usize;
+    while t < e.traits.len() {
+        fr_flow::begin(&mut g);
+        let parents = h(&e, e.traits[t], fr_state::TRAIT_PARENTS);
+        let mut i = 0usize;
+        while i < len(&e, parents) { fr_flow::edge(&mut g, item(&e, parents, i)); i += 1; }
+        t += 1;
+    }
+    let cycles = fr_flow::cycles(&g);
+    let mut at = 0usize;
+    while at < cycles.len() {
+        let place = name_place(&e, trait_item(&e, cycles[at + 1]));
+        err(&mut e, fr_codes::UNSATISFIED_BOUND, place, b"cycle in trait bounds");
+        at += 1 + cycles[at];
+    }
+    let mut entry = fr_state::next(&e, fr_state::MAP_IMPL, 0);
+    while entry != 0 {
+        let r = fr_state::key(&e, entry, 0);
+        let of = fr_state::key(&e, entry, 1);
+        let row = e.impls[fr_state::value(&e, entry)];
+        entry = fr_state::next(&e, fr_state::MAP_IMPL, entry);
+        let ty = h_core(&e, row, fr_state::IMPL_SELF);
+        let place = span(&e, node(&e, h(&e, h(&e, row, fr_state::IMPL_SRC), fr_state::SRC_ITEM), syn_ast::IMPL_TYPE));
+        if h(&e, e.traits[of], fr_state::TRAIT_COPY) != 0 && !is_copy(&e, ty) { err(&mut e, fr_codes::UNSATISFIED_BOUND, place, b"the trait requires Copy"); }
+        let parents = h(&e, e.traits[of], fr_state::TRAIT_PARENTS);
+        let mut i = 0usize;
+        while i < len(&e, parents) {
+            let parent = item(&e, parents, i);
+            i += 1;
+            if find(&e, fr_state::MAP_IMPL, r, parent, 0) != 0 { continue; }
+            say(&mut e, b"the type must also implement `");
+            let of_name = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, parent));
+            say_text(&mut e, of_name);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::UNSATISFIED_BOUND, place);
+        }
+    }
+}
+
+// Whether a trait is another one or has it among its bounds.
+pub fn extends(e: &Env, descendant: usize, parent: usize) -> bool uses alloc {
+    let mut stack: Vec<usize> = vec_new();
+    cell(&mut stack, descendant);
+    let mut done = 0usize;
+    while done < stack.len() {
+        let t = stack[done];
+        if t == parent { return true; }
+        done += 1;
+        let parents = h(&e, e.traits[t], fr_state::TRAIT_PARENTS);
+        let mut i = 0usize;
+        while i < len(&e, parents) {
+            if !listed(&stack, 1, item(&e, parents, i)) { cell(&mut stack, item(&e, parents, i)); }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn member(e: &mut Env, t: usize, cx: Ctx, decl: usize) -> usize uses alloc {
+    let c = fr_state::keep_ctx(&mut e, cx);
+    let at = fr_state::record(&mut e, fr_state::MEMBER_CELLS);
+    set(&mut e, at, fr_state::MEMBER_TRAIT, t);
+    set(&mut e, at, fr_state::MEMBER_CTX, c);
+    set(&mut e, at, fr_state::MEMBER_DECL, decl);
+    at
+}
+// Add to the list of a map entry.
+fn attach(e: &mut Env, space: usize, r: usize, word: usize, value: usize) uses alloc {
+    let known = find(&e, space, r, word, 0);
+    let more = fr_state::append(&mut e, if known == 0 { 0 } else { known - 1 }, value);
+    enter(&mut e, space, r, word, 0, more);
+}
+fn provide(e: &mut Env, r: usize, word: usize, f: usize, m: usize) uses alloc {
+    let row = e.fns[f];
+    set(&mut e, row, fr_state::FN_MEMBER, m);
+    attach(&mut e, fr_state::MAP_DISPATCH, r, word, f);
+}
+
+// The member of a trait with this name, or 0. Of two the last counts. Rust
+// keeps them in a map.
+fn declared(e: &Env, members: usize, word: usize, functions: bool) -> usize {
+    let mut found = 0usize;
+    let mut i = 0usize;
+    while i < count(&e, members) {
+        let m = child(&e, members, i);
+        if (kind(&e, m) == syn_ast::FN_ITEM) == functions && node(&e, m, syn_ast::ITEM_NAME) != 0 && item_name(&e, m) == word { found = m; }
+        i += 1;
+    }
+    found
+}
+
+fn collect_trait_impl(e: &mut Env, k: usize, r: usize) uses alloc {
+    let row = e.impls[k];
+    let src = h(&e, row, fr_state::IMPL_SRC);
+    let block = h(&e, src, fr_state::SRC_ITEM);
+    let cx = fr_state::with_impl(fr_state::src_ctx(&e, src), k + 1);
+    let named = node(&e, block, syn_ast::IMPL_TRAIT);
+    let place = span(&e, named);
+    let t = match resolve_trait(&mut e, cx, named) { Some(t) => t, None => { return; }, };
+    let home = trait_ctx(&e, t);
+    // An integer has no module of its own. Only the module of the trait can
+    // implement it for one.
+    if r % 2 == 1 && home.module != cx.module {
+        err(&mut e, fr_codes::ORPHAN_IMPL, place, b"an integer implementation must belong to the trait's module");
+        return;
+    }
+    let taken = find(&e, fr_state::MAP_IMPL, r, t, 0) != 0;
+    enter(&mut e, fr_state::MAP_IMPL, r, t, 0, k);
+    if taken { err(&mut e, fr_codes::CONFLICTING_IMPLS, place, b"this trait is already implemented for this type"); return; }
+    set(&mut e, row, fr_state::IMPL_OF, t + 1);
+    // Names of a declaration mean what they mean in the module of the trait.
+    // Only `Self` comes from the implementation.
+    let decl_cx = fr_state::with_impl(home, k + 1);
+    collect_trait_logic(&mut e, k, r, t, decl_cx);
+    let members = node(&e, trait_item(&e, t), syn_ast::TRAIT_ITEMS);
+    let fns = block_functions(&e, k);
+    let mut given: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < fns.len() {
+        let f = fns[i];
+        i += 1;
+        let n = fr_state::head_item(&e, f);
+        let word = item_name(&e, n);
+        let at = name_place(&e, n);
+        let decl = if listed(&given, 1, word) { 0 } else { declared(&e, members, word, true) };
+        if decl == 0 { err(&mut e, fr_codes::UNKNOWN_TRAIT_METHOD, at, b"duplicate method or method outside this trait"); continue; }
+        cell(&mut given, word);
+        if node(&e, n, syn_ast::FN_BODY) == 0 || fr_state::item_pub(&e, n) || fr_state::has_attr(&e, n, b"test") {
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, at, b"a trait implementation supplies a body and inherits the trait's visibility");
+            continue;
+        }
+        let m = member(&mut e, t, decl_cx, decl);
+        provide(&mut e, r, word, f, m);
+    }
+    // A default is a body of its own for each type that uses it.
+    i = 0;
+    while i < count(&e, members) {
+        let n = child(&e, members, i);
+        i += 1;
+        if kind(&e, n) != syn_ast::FN_ITEM { continue; }
+        let word = item_name(&e, n);
+        if listed(&given, 1, word) { continue; }
+        if node(&e, n, syn_ast::FN_BODY) == 0 {
+            say(&mut e, b"missing implementation of `");
+            say_text(&mut e, word);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::MISSING_TRAIT_METHOD, place);
+            continue;
+        }
+        let method = source(&mut e, n, decl_cx);
+        let f = fr_state::add_fn(&mut e, cx.module, word, 0, method);
+        let added = e.fns[f];
+        set(&mut e, added, fr_state::FN_BLOCK, k + 1);
+        let m = member(&mut e, t, decl_cx, n);
+        provide(&mut e, r, word, f, m);
+    }
+}
+
+fn collect_trait_logic(e: &mut Env, k: usize, r: usize, t: usize, decl_cx: Ctx) uses alloc {
+    let src = h(&e, e.impls[k], fr_state::IMPL_SRC);
+    let block = h(&e, src, fr_state::SRC_ITEM);
+    let cx = fr_state::with_impl(fr_state::src_ctx(&e, src), k + 1);
+    let members = node(&e, trait_item(&e, t), syn_ast::TRAIT_ITEMS);
+    let items = node(&e, block, syn_ast::IMPL_ITEMS);
+    let mut given: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, items) {
+        let n = child(&e, items, i);
+        i += 1;
+        let form = kind(&e, n);
+        if form == syn_ast::FN_ITEM { continue; }
+        let whole = span(&e, n);
+        if node(&e, n, syn_ast::ITEM_NAME) == 0 { err(&mut e, fr_codes::WRONG_KIND, whole, b"expected a trait member"); continue; }
+        if fr_state::item_pub(&e, n) || node(&e, n, syn_ast::ITEM_ATTRS) != 0 {
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, whole, b"a trait law or definition inherits its declaration's visibility");
+        }
+        let word = item_name(&e, n);
+        let decl = if listed(&given, 1, word) { 0 } else { declared(&e, members, word, false) };
+        cell(&mut given, word);
+        let of = if decl == 0 { 0 } else { kind(&e, decl) };
+        let mut d = 0usize;
+        if of == form && form == syn_ast::SPEC_FN_ITEM && node(&e, n, syn_ast::FN_BODY) != 0 && node(&e, n, syn_ast::FN_SELF) == 0 && !has_clause(&e, n, syn_ast::REQUIRES) {
+            let own = source(&mut e, n, cx);
+            let m = member(&mut e, t, decl_cx, decl);
+            let s = fr_state::add_spec(&mut e, own, word);
+            let row = e.specs[s];
+            set(&mut e, row, fr_state::LOGIC_MEMBER, m);
+            d = def(fr_state::DEF_SPEC, s);
+        }
+        if of == form && form == syn_ast::LEMMA_ITEM && node(&e, n, syn_ast::FN_SELF) == 0 {
+            if node(&e, n, syn_ast::FN_BODY) == 0 {
+                let place = name_place(&e, n);
+                err(&mut e, fr_codes::MISSING_TRAIT_LEMMA_PROOF, place, b"a trait law must have a proof body");
+                continue;
+            }
+            let own = source(&mut e, n, cx);
+            let m = member(&mut e, t, decl_cx, decl);
+            let l = fr_state::add_lemma(&mut e, own, word);
+            let row = e.lemmas[l];
+            set(&mut e, row, fr_state::LOGIC_MEMBER, m);
+            d = def(fr_state::DEF_LEMMA, l);
+        }
+        if d == 0 { err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, whole, b"unmatched or unsupported trait definition"); continue; }
+        attach(&mut e, fr_state::MAP_LOGIC, r, word, t);
+        attach(&mut e, fr_state::MAP_LOGIC, r, word, d);
+    }
+    let place = span(&e, node(&e, block, syn_ast::IMPL_TYPE));
+    missing_logic(&mut e, members, &given, place);
+}
+
+// In the order of their names, as Rust reports them.
+fn missing_logic(e: &mut Env, members: usize, given: &[usize], place: Span) uses alloc {
+    let mut missing: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count(&e, members) {
+        let n = child(&e, members, i);
+        i += 1;
+        if kind(&e, n) == syn_ast::FN_ITEM || node(&e, n, syn_ast::ITEM_NAME) == 0 { continue; }
+        let word = item_name(&e, n);
+        if listed(&given, 1, word) || declared(&e, members, word, false) != n { continue; }
+        cell(&mut missing, n);
+        let mut j = missing.len() - 1;
+        while j > 0 && earlier(&e.tree, word, item_name(&e, missing[j - 1])) { missing[j] = missing[j - 1]; j -= 1; }
+        missing[j] = n;
+    }
+    i = 0;
+    while i < missing.len() {
+        let n = missing[i];
+        i += 1;
+        say(&mut e, b"missing implementation of `");
+        let word = item_name(&e, n);
+        say_text(&mut e, word);
+        say(&mut e, b"`");
+        let code = if kind(&e, n) == syn_ast::LEMMA_ITEM { fr_codes::MISSING_TRAIT_LEMMA_PROOF } else { fr_codes::MISSING_TRAIT_SPEC_FN };
+        fail(&mut e, code, place);
+    }
+}
+// Whether one name comes before another in byte order.
+fn earlier(tree: &syn_ast::Ast, a: usize, b: usize) -> bool { less(&tree.texts[a], &tree.texts[b]) }
+fn less(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+// ---- Uses of trait members -------------------------------------------------
+
+pub fn implements(e: &Env, ty: u64, t: usize) -> bool {
+    let r = receiver(&e, ty);
+    if r == 0 { return false; }
+    let k = find(&e, fr_state::MAP_IMPL, r, t, 0);
+    k != 0 && h(&e, e.impls[k - 1], fr_state::IMPL_STATE) == fr_state::DONE && h_core(&e, e.impls[k - 1], fr_state::IMPL_SELF) == ty
+}
+
+// Whether the instance of `cx` has a type argument with this receiver whose
+// parameter is bound by the trait.
+fn instance_bound(e: &Env, cx: Ctx, r: usize, t: usize) -> bool uses alloc {
+    if cx.instance == 0 || cx.instance > e.instances.len() { return false; }
+    let at = e.instances[cx.instance - 1];
+    let args = h(&e, at, fr_state::INST_ARGS);
+    let known = find(&e, fr_state::MAP_BOUNDS, h(&e, at, fr_state::INST_SOURCE), 0, 0);
+    if known == 0 { return false; }
+    let mut i = 0usize;
+    while i < len(&e, args) {
+        let b = item(&e, args, i);
+        let traits = item(&e, known - 1, i);
+        i += 1;
+        if h(&e, b, fr_state::BIND_LENGTH) != 0 || receiver(&e, h_core(&e, b, fr_state::BIND_VALUE)) != r { continue; }
+        let mut j = 0usize;
+        while j < len(&e, traits) {
+            if extends(&e, item(&e, traits, j), t) { return true; }
+            j += 1;
+        }
+    }
+    false
+}
+
+// Whether a trait is in scope: named in the module, or from the prelude.
+fn in_scope(e: &Env, m: usize, t: usize) -> bool uses alloc {
+    let traits = h(&e, e.mods[m], fr_state::MOD_TRAITS);
+    let mut i = 0usize;
+    while i < len(&e, traits) {
+        if extends(&e, item(&e, traits, i), t) { return true; }
+        i += 1;
+    }
+    let word = item_name(&e, trait_item(&e, t));
+    fr_env::is_std_cmp(&e, trait_ctx(&e, t).module) && (is(&e, word, b"Eq") || is(&e, word, b"Ord") || is(&e, word, b"Clone"))
+}
+
+fn own_impl(e: &Env, cx: Ctx, r: usize, t: usize) -> bool { cx.imp != 0 && find(&e, fr_state::MAP_IMPL, r, t, 0) == cx.imp }
+
+// A use through a bound, also of `Self` in a default, names the interface of
+// the trait. The implementation is chosen for each instance, so the module of
+// the user does not depend on it.
+fn via_bound(e: &Env, cx: Ctx, r: usize, t: usize) -> bool uses alloc {
+    if instance_bound(&e, cx, r, t) { return true; }
+    if cx.imp == 0 { return false; }
+    let of = h(&e, e.impls[cx.imp - 1], fr_state::IMPL_OF);
+    of != 0 && own_impl(&e, cx, r, of - 1) && extends(&e, of - 1, t)
+}
+
+// The spec function or lemma `T::name` of a trait implemented for the
+// receiver: a definition, or 0 when there is none.
+pub fn resolve_logic(e: &mut Env, cx: Ctx, r: usize, ident: usize) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let word = name(&e, ident);
+    let place = span(&e, ident);
+    let known = find(&e, fr_state::MAP_LOGIC, r, word, 0);
+    if known == 0 { return Some(0); }
+    let mut of = 0usize;
+    let mut d = 0usize;
+    let mut i = 0usize;
+    while i < len(&e, known - 1) {
+        let t = item(&e, known - 1, i);
+        let candidate = item(&e, known - 1, i + 1);
+        i += 2;
+        if !in_scope(&e, cx.module, t) && !instance_bound(&e, cx, r, t) && !own_impl(&e, cx, r, t) { continue; }
+        if d != 0 {
+            say(&mut e, b"ambiguous trait member `");
+            say_text(&mut e, word);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::UNKNOWN_TRAIT_METHOD, place);
+            return None;
+        }
+        of = t;
+        d = candidate;
+    }
+    if d == 0 { return Some(0); }
+    if !via_bound(&e, cx, r, of) && !fr_env::check_access(&mut e, cx, d, place) { return None; }
+    Some(d)
+}
+
+// The function that a method name means on the receiver plus one, or 0 when
+// there is none.
+pub fn resolve_method(e: &mut Env, cx: Ctx, r: usize, ident: usize) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let word = name(&e, ident);
+    let place = span(&e, ident);
+    if r != 0 && r % 2 == 0 {
+        let f = find(&e, fr_state::MAP_METHOD, r / 2 - 1, word, 0);
+        // A visible type does not make its method visible.
+        if f != 0 { return if fr_env::check_access(&mut e, cx, def(fr_state::DEF_FN, f - 1), place) { Some(f) } else { None }; }
+    }
+    let known = find(&e, fr_state::MAP_DISPATCH, r, word, 0);
+    if known == 0 { return Some(0); }
+    let mut of = 0usize;
+    let mut f = 0usize;
+    let mut i = 0usize;
+    while i < len(&e, known - 1) {
+        let candidate = item(&e, known - 1, i);
+        i += 1;
+        let t = h(&e, h(&e, e.fns[candidate], fr_state::FN_MEMBER), fr_state::MEMBER_TRAIT);
+        if !in_scope(&e, cx.module, t) && !instance_bound(&e, cx, r, t) { continue; }
+        if f != 0 {
+            say(&mut e, b"more than one trait supplies `");
+            say_text(&mut e, word);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::UNKNOWN_TRAIT_METHOD, place);
+            return None;
+        }
+        of = t;
+        f = candidate + 1;
+    }
+    if f != 0 && !via_bound(&e, cx, r, of) && !fr_env::check_access(&mut e, cx, def(fr_state::DEF_FN, f - 1), place) { return None; }
+    Some(f)
+}
+
+// The name of a function in the program: `Type::method`, `<Type as m::Trait>`
+// with the method, or its own name.
+pub fn member_name(e: &mut Env, imp: usize, word: usize) -> usize uses alloc {
+    if imp == 0 { return word; }
+    let row = e.impls[imp - 1];
+    if h(&e, row, fr_state::IMPL_STATE) != fr_state::DONE { return word; }
+    let ty = h_core(&e, row, fr_state::IMPL_SELF);
+    let mut of: Vec<u8> = vec_new();
+    if tag(&e, ty) == core_ids::TY_INT { core_types::int_name(part(&e, ty), &mut of); } else { fr_state::put_type_name(&e, &mut of, part(&e, ty)); }
+    let mut method: Vec<u8> = vec_new();
+    fr_state::put_text(&mut method, &e.tree, word);
+    let mut out: Vec<u8> = vec_new();
+    let t = h(&e, row, fr_state::IMPL_OF);
+    if t == 0 { core_types::inherent_method_name(&of, &method, &mut out); return text(&mut e, &out); }
+    let mut path: Vec<u8> = vec_new();
+    fr_state::put_text(&mut path, &e.tree, fr_state::module_name(&e, trait_ctx(&e, t - 1).module));
+    fr_state::put(&mut path, b"::");
+    fr_state::put_text(&mut path, &e.tree, item_name(&e, trait_item(&e, t - 1)));
+    core_types::impl_method_name(&of, &path, &method, &mut out);
+    text(&mut e, &out)
+}
+
+// ---- Signatures ------------------------------------------------------------
+
+fn signature(e: &mut Env, params: usize, ret: u64) -> usize uses alloc {
+    let s = fr_state::record(&mut e, fr_state::SIG_CELLS);
+    set(&mut e, s, fr_state::SIG_PARAMS, params);
+    set(&mut e, s, fr_state::SIG_RET, ret as usize);
+    s
+}
+fn self_word(e: &mut Env) -> usize uses alloc { text(&mut e, b"self") }
+
+// The type of an executable parameter and its mode.
+#[derive(Copy)]
+struct Taken { ty: u64, mode: u64 }
+
+fn well_formed(e: &mut Env, cx: Ctx, t: usize, pos: usize) -> Option<u64> uses alloc {
+    let ty = resolve_type(&mut e, cx, t)?;
+    let place = span(&e, t);
+    if check_formation(&mut e, ty, pos, place) { Some(ty) } else { None }
+}
+
+fn taken(e: &mut Env, cx: Ctx, p: usize) -> Option<Taken> uses alloc {
+    let t = node(&e, p, syn_ast::PARAM_TYPE);
+    if node(&e, p, syn_ast::PARAM_GHOST) != 0 {
+        let ty = well_formed(&mut e, cx, t, POS_SPEC)?;
+        return Some(Taken { ty: ty, mode: core_ids::PARAMMODE_GHOST });
+    }
+    let k = kind(&e, t);
+    if k != syn_ast::TY_REF && k != syn_ast::TY_SLICE {
+        let ty = well_formed(&mut e, cx, t, POS_EXEC)?;
+        return Some(Taken { ty: ty, mode: core_ids::PARAMMODE_VALUE });
+    }
+    let mutable = node(&e, t, syn_ast::TY_MUTABLE) != 0;
+    let mode = if mutable { core_ids::PARAMMODE_REFMUT } else { core_ids::PARAMMODE_REF };
+    let inner = node(&e, t, syn_ast::TY_ELEMENT);
+    if k == syn_ast::TY_REF && e.v02 && kind(&e, inner) == syn_ast::TY_STR {
+        if mutable { let place = span(&e, t); err(&mut e, fr_codes::BAD_TYPE_POSITION, place, b"a str loan is immutable"); return None; }
+        let byte = int_ty(&mut e, core_ids::INTTY_U8);
+        return Some(Taken { ty: ty1(&mut e, core_ids::TY_SLICE, byte), mode: mode });
+    }
+    let ty = well_formed(&mut e, cx, inner, POS_EXEC)?;
+    if k == syn_ast::TY_REF { return Some(Taken { ty: ty, mode: mode }); }
+    if !is_scalar(&e, ty) && (!e.v02 || tag(&e, ty) == core_ids::TY_SLICE) {
+        let place = span(&e, inner);
+        say(&mut e, b"slice elements must be scalars, not `");
+        say_ty(&mut e, ty);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::BAD_TYPE_POSITION, place);
+        return None;
+    }
+    Some(Taken { ty: ty1(&mut e, core_ids::TY_SLICE, ty), mode: mode })
+}
+
+fn is_str_loan(e: &Env, t: usize) -> bool { kind(&e, t) == syn_ast::TY_REF && kind(&e, node(&e, t, syn_ast::TY_ELEMENT)) == syn_ast::TY_STR }
+
+fn fn_head(e: &mut Env, cx: Ctx, f: usize) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    let mut ok = true;
+    let own = node(&e, f, syn_ast::FN_SELF);
+    if own != 0 {
+        let place = span(&e, own);
+        let ty = impl_self_ty(&mut e, cx);
+        if ty == 0 {
+            err(&mut e, fr_codes::WRONG_KIND, place, b"a receiver `self` is allowed only on a method of an `impl` block");
+            ok = false;
+        } else {
+            let how = node(&e, own, syn_ast::SELF_PARAM_MODE);
+            let mut mode = core_ids::PARAMMODE_VALUE;
+            if how == syn_ast::SELF_BY_REF { mode = core_ids::PARAMMODE_REF; }
+            if how == syn_ast::SELF_BY_MUT { mode = core_ids::PARAMMODE_REFMUT; }
+            let word = self_word(&mut e);
+            cell(&mut seen, word);
+            let p = fr_state::param(&mut e, word, place, ty, mode, false);
+            cell(&mut out, p);
+        }
+    }
+    let params = node(&e, f, syn_ast::FN_PARAMS);
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        i += 1;
+        if !fresh_param(&mut e, &mut seen, p) { ok = false; continue; }
+        match taken(&mut e, cx, p) {
+            Some(t) => {
+                let place = span(&e, p);
+                let utf8 = is_str_loan(&e, node(&e, p, syn_ast::PARAM_TYPE));
+                let called = name(&e, node(&e, p, syn_ast::PARAM_NAME));
+                let info = fr_state::param(&mut e, called, place, t.ty, t.mode, utf8);
+                cell(&mut out, info);
+            },
+            None => { ok = false; },
+        }
+    }
+    let ret = node(&e, f, syn_ast::FN_RET);
+    let mut ty = ty0(&mut e, core_ids::TY_UNIT);
+    if ret != 0 { match well_formed(&mut e, cx, ret, POS_EXEC) { Some(t) => { ty = t; }, None => { ok = false; }, } }
+    let mut effects = 0usize;
+    let clauses = node(&e, f, syn_ast::FN_CLAUSES);
+    i = 0;
+    while i < count(&e, clauses) {
+        let c = child(&e, clauses, i);
+        i += 1;
+        if kind(&e, c) != syn_ast::USES { continue; }
+        let names = node(&e, c, syn_ast::CLAUSE_LIST);
+        let mut j = 0usize;
+        while j < count(&e, names) {
+            let ident = child(&e, names, j);
+            j += 1;
+            let bit = fr_state::effect_bit(&e.tree, name(&e, ident));
+            if bit == 0 || (bit != 1 && !e.v02) {
+                let place = span(&e, ident);
+                say(&mut e, b"unknown effect `");
+                let word = name(&e, ident);
+                say_text(&mut e, word);
+                say(&mut e, b"`");
+                fail(&mut e, fr_codes::EFFECT_NOT_DECLARED, place);
+                ok = false;
+                continue;
+            }
+            effects = effects | bit;
+        }
+    }
+    if !ok { return None; }
+    let list_of = list(&mut e, &out);
+    let s = signature(&mut e, list_of, ty);
+    set(&mut e, s, fr_state::SIG_EFFECTS, effects);
+    Some(s)
+}
+
+// Whether a parameter name is new. Reports a second one.
+fn fresh_param(e: &mut Env, seen: &mut Vec<usize>, p: usize) -> bool uses alloc {
+    let ident = node(&e, p, syn_ast::PARAM_NAME);
+    let word = name(&e, ident);
+    if !listed(&seen, 1, word) { cell(&mut seen, word); return true; }
+    let place = span(&e, ident);
+    duplicate(&mut e, b"parameter", word, place);
+    false
+}
+
+// Begin or skip the computation of a signature. 1 when it must be computed,
+// 2 when it is there, 0 when it failed or needs itself.
+fn begin_sig(e: &mut Env, row: usize, field: usize) -> usize {
+    let state = h(&e, row, field);
+    if state == fr_state::DONE { return 2; }
+    if state != fr_state::TODO || waiting(&e) { return 0; }
+    set(&mut e, row, field, fr_state::BUSY);
+    1
+}
+fn end_sig(e: &mut Env, row: usize, field: usize, r: Option<usize>) -> Option<usize> uses alloc {
+    let s = match r { Some(s) => s, None => 0, };
+    if s != 0 { set(&mut e, row, field + 1, s); }
+    fr_state::settle(&mut e, row, field, s != 0);
+    if s == 0 { None } else { Some(s) }
+}
+
+// The SIG record of a function. A template has none of its own.
+pub fn force_fn_sig(e: &mut Env, f: usize) -> Option<usize> uses alloc {
+    if fr_state::fn_template(&e, f) { return None; }
+    let row = e.fns[f];
+    let state = begin_sig(&mut e, row, fr_state::FN_STATE);
+    if state == 2 { return Some(h(&e, row, fr_state::FN_SIG)); }
+    if state == 0 { return None; }
+    let src = fr_state::head(&e, f);
+    let home_cx = fr_state::src_ctx(&e, src);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let r = fn_head(&mut e, home_cx, n);
+    let s = end_sig(&mut e, row, fr_state::FN_STATE, r)?;
+    if fr_state::def_public(&e, def(fr_state::DEF_FN, f)) { set(&mut e, s, fr_state::SIG_PUBLIC, 1); }
+    if is_test(&e, f) { set(&mut e, s, fr_state::SIG_TEST, 1); }
+    Some(s)
+}
+
+// Parameters of a spec function or lemma, after those already in `out`.
+fn logic_params(e: &mut Env, cx: Ctx, params: usize, what: &[u8], out: &mut Vec<usize>) -> bool uses alloc {
+    let mut seen: Vec<usize> = vec_new();
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        i += 1;
+        let mark = node(&e, p, syn_ast::PARAM_GHOST);
+        if mark != 0 {
+            let place = span(&e, mark);
+            say(&mut e, b"`ghost` has no meaning on a parameter of a ");
+            say(&mut e, &what);
+            say(&mut e, b": its parameters are specification values already");
+            fail(&mut e, fr_codes::BAD_TYPE_POSITION, place);
+            ok = false;
+        }
+        if !fresh_param(&mut e, &mut seen, p) { ok = false; continue; }
+        let written = node(&e, p, syn_ast::PARAM_TYPE);
+        match well_formed(&mut e, cx, written, POS_SPEC) {
+            Some(ty) => {
+                let place = span(&e, p);
+                let called = name(&e, node(&e, p, syn_ast::PARAM_NAME));
+                let info = fr_state::param(&mut e, called, place, ty, core_ids::PARAMMODE_VALUE, false);
+                cell(&mut out, info);
+            },
+            None => { ok = false; },
+        }
+    }
+    ok
+}
+
+pub fn force_spec_sig(e: &mut Env, i: usize) -> Option<usize> uses alloc {
+    let row = e.specs[i];
+    let state = begin_sig(&mut e, row, fr_state::LOGIC_STATE);
+    if state == 2 { return Some(h(&e, row, fr_state::LOGIC_SIG)); }
+    if state == 0 { return None; }
+    let src = h(&e, row, fr_state::LOGIC_SRC);
+    let home_cx = fr_state::src_ctx(&e, src);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let r = spec_head(&mut e, home_cx, n);
+    end_sig(&mut e, row, fr_state::LOGIC_STATE, r)
+}
+fn spec_head(e: &mut Env, cx: Ctx, f: usize) -> Option<usize> uses alloc {
+    let mut params: Vec<usize> = vec_new();
+    let written = node(&e, f, syn_ast::FN_PARAMS);
+    let mut ok = logic_params(&mut e, cx, written, b"spec function", &mut params);
+    let own = node(&e, f, syn_ast::FN_SELF);
+    let mut out: Vec<usize> = vec_new();
+    if ok && own != 0 {
+        let place = span(&e, own);
+        let ty = impl_self_ty(&mut e, cx);
+        if ty == 0 { err(&mut e, fr_codes::BAD_ARGUMENTS, place, b"a specification receiver must be part of an inherent view"); ok = false; }
+        else { let word = self_word(&mut e); let p = fr_state::param(&mut e, word, place, ty, core_ids::PARAMMODE_VALUE, false); cell(&mut out, p); }
+    }
+    let mut i = 0usize;
+    while i < params.len() { cell(&mut out, params[i]); i += 1; }
+    let written_ret = node(&e, f, syn_ast::FN_RET);
+    let ret = well_formed(&mut e, cx, written_ret, POS_SPEC)?;
+    if !ok { return None; }
+    let all = list(&mut e, &out);
+    Some(signature(&mut e, all, ret))
+}
+
+pub fn force_lemma_sig(e: &mut Env, i: usize) -> Option<usize> uses alloc {
+    let row = e.lemmas[i];
+    let state = begin_sig(&mut e, row, fr_state::LOGIC_STATE);
+    if state == 2 { return Some(h(&e, row, fr_state::LOGIC_SIG)); }
+    if state == 0 { return None; }
+    let src = h(&e, row, fr_state::LOGIC_SRC);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let mut params: Vec<usize> = vec_new();
+    let cx = fr_state::src_ctx(&e, src);
+    let written = node(&e, n, syn_ast::FN_PARAMS);
+    let ok = if kind(&e, n) == syn_ast::AXIOM_ITEM { logic_params(&mut e, cx, written, b"axiom", &mut params) }
+        else { logic_params(&mut e, cx, written, b"lemma", &mut params) };
+    let mut r: Option<usize> = None;
+    if ok { let all = list(&mut e, &params); r = Some(signature(&mut e, all, 0)); }
+    end_sig(&mut e, row, fr_state::LOGIC_STATE, r)
+}
+
+// ---- Constants -------------------------------------------------------------
+
+// An array length, 0 to 65535. Constant evaluation is not ported yet: only a
+// literal and a generic length are accepted, and everything else is refused.
+pub fn eval_array_len(e: &mut Env, cx: Ctx, x: usize) -> Option<u64> uses alloc {
+    if waiting(&e) { return None; }
+    let place = span(&e, x);
+    if kind(&e, x) == syn_ast::PATH {
+        let n = length_argument(&e, cx, x);
+        if n != 0 { return Some((n - 1) as u64); }
+    }
+    if kind(&e, x) != syn_ast::INT {
+        err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: constant evaluation is not ported yet");
+        return None;
+    }
+    let hint = int_ty(&mut e, core_ids::INTTY_USIZE);
+    let lit = integer_literal(&mut e, x, false, hint, place, false)?;
+    if lit.ty != hint {
+        err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: constant evaluation is not ported yet");
+        return None;
+    }
+    let n = small(&e.tree, lit.value);
+    if n > 65535 {
+        say(&mut e, b"array length ");
+        say_text(&mut e, lit.value);
+        say(&mut e, b" exceeds 65535");
+        fail(&mut e, fr_codes::BAD_ARRAY_LENGTH, place);
+        return None;
+    }
+    Some(n)
+}
+// The value of a canonical decimal, 65536 when it is larger.
+fn small(tree: &syn_ast::Ast, id: usize) -> u64 { small_text(&tree.texts[id]) }
+fn small_text(t: &[u8]) -> u64 {
+    let mut n = 0u64;
+    let mut i = 0usize;
+    while i < t.len() {
+        n = n * 10 + (t[i] - 48) as u64;
+        if n > 65535 { return 65536; }
+        i += 1;
+    }
+    n
 }

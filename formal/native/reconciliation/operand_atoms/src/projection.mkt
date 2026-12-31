@@ -1,0 +1,266 @@
+// Intern fields lazily while rendering slots. A joined expression can
+// introduce several fields, in its own left-to-right traversal order.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+struct Fields {
+    names: Pool,
+    definitions: Writer,
+}
+
+struct Slots {
+    fields: Fields,
+    values: Pool,
+    definitions: Writer,
+}
+
+fn label(prefix: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let serial = digits(index as u64)?;
+    concat(&prefix,&serial)
+}
+
+fn truth(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn arg(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn field(fields: &mut Fields, d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let low = arg(&d,p,1)?;
+    let width = arg(&d,p,2)?;
+    if low >= 32 || width == 0 || width > 32-low { return None; }
+    let start = digits(low)?;
+    let span = digits(width)?;
+    let key = render_two(b"@0@,@1@",&start,&span)?;
+    let before = size(&fields.names);
+    let id = intern(&mut fields.names,&key)?;
+    let name = label(b"field",id)?;
+    if id == before {
+        put(&mut fields.definitions,b"def ");
+        put(&mut fields.definitions,&name);
+        put(&mut fields.definitions,b" : Field := \xe2\x9f\xa8");
+        put(&mut fields.definitions,&key);
+        put(&mut fields.definitions,b",by decide,by decide\xe2\x9f\xa9\n");
+    }
+    Some(name)
+}
+
+fn tree(out: &mut Writer, fields: &mut Fields, d: &[u8], p: usize, depth: usize)
+    -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 || count(&d,p)? != 3 { return None; }
+    let tag = string(&d,item(&d,p,0))?;
+    if equal(&tag,b"field") {
+        let name = field(&mut fields,&d,p)?;
+        put(&mut out,b"(.field ");
+        put(&mut out,&name);
+    } else if equal(&tag,b"literal") {
+        put(&mut out,b"(.literal ");
+        number(&mut out,arg(&d,p,1)?);
+        put(&mut out,b" ");
+        number(&mut out,arg(&d,p,2)?);
+        put(&mut out,b" (by decide)");
+    } else if equal(&tag,b"join") {
+        put(&mut out,b"(.join ");
+        tree(&mut out,&mut fields,&d,item(&d,p,1),depth-1)?;
+        put(&mut out,b" ");
+        tree(&mut out,&mut fields,&d,item(&d,p,2),depth-1)?;
+    } else { return None; }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn location(out: &mut Writer, d: &[u8], p: usize, tag: &[u8], f: &[u8])
+    -> Option<()> uses alloc {
+    let n = count(&d,p)?;
+    if equal(&tag,b"bits") && n == 3 {
+        put(&mut out,b".bits ");
+        put(&mut out,&f);
+    } else if (equal(&tag,b"unsigned") || equal(&tag,b"signed")) && n == 3 {
+        put(&mut out,b".integer ");
+        truth(&mut out,equal(&tag,b"signed"));
+        put(&mut out,b" ");
+        put(&mut out,&f);
+    } else if (equal(&tag,b"eq") || equal(&tag,b"ne")) && n == 4 {
+        put(&mut out,b".test ");
+        truth(&mut out,equal(&tag,b"eq"));
+        put(&mut out,b" ");
+        put(&mut out,&f);
+        put(&mut out,b" ");
+        number(&mut out,arg(&d,p,3)?);
+    } else if equal(&tag,b"shift") && n == 4 {
+        put(&mut out,b".shift ");
+        number(&mut out,arg(&d,p,3)?);
+        put(&mut out,b" ");
+        put(&mut out,&f);
+        put(&mut out,b" (by decide) (by decide)");
+    } else if equal(&tag,b"increment") && n == 4 {
+        put(&mut out,b".increment ");
+        put(&mut out,&f);
+        put(&mut out,b" ");
+        number(&mut out,arg(&d,p,3)?);
+        put(&mut out,b" (by decide)");
+    } else if equal(&tag,b"branch") && n == 7 {
+        put(&mut out,b".branch ");
+        truth(&mut out,boolean(&d,item(&d,p,3))?);
+        put(&mut out,b" ");
+        put(&mut out,&f);
+        for i in 4usize..7usize {
+            put(&mut out,b" ");
+            number(&mut out,arg(&d,p,i)?);
+        }
+        put(&mut out,b" (by decide) (by decide)");
+    } else if (equal(&tag,b"partVal") && n == 5) || (equal(&tag,b"partTest") && n == 7) {
+        if n == 5 { put(&mut out,b".partVal "); }
+        else {
+            put(&mut out,b".partTest ");
+            truth(&mut out,boolean(&d,item(&d,p,5))?);
+            put(&mut out,b" ");
+        }
+        put(&mut out,b"\xe2\x9f\xa8");
+        put(&mut out,&f);
+        put(&mut out,b",");
+        number(&mut out,arg(&d,p,3)?);
+        put(&mut out,b",");
+        number(&mut out,arg(&d,p,4)?);
+        put(&mut out,b",by decide,by decide\xe2\x9f\xa9");
+        if n == 7 {
+            put(&mut out,b" ");
+            number(&mut out,arg(&d,p,6)?);
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn atom(out: &mut Writer, fields: &mut Fields, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let tag = string(&d,item(&d,p,0))?;
+    let n = count(&d,p)?;
+    if equal(&tag,b"joined_signed") || equal(&tag,b"joined_unsigned") {
+        if n != 2 { return None; }
+        put(&mut out,b".joined ");
+        truth(&mut out,equal(&tag,b"joined_signed"));
+        put(&mut out,b" ");
+        tree(&mut out,&mut fields,&d,item(&d,p,1),64)?;
+        put(&mut out,b" (by decide)");
+    } else if equal(&tag,b"enumVal") && n == 3 {
+        let name = item(&d,p,1);
+        let _value = string(&d,name)?;
+        put(&mut out,b".enumVal ");
+        put_json(&mut out,&d,name)?;
+        put(&mut out,b" ");
+        number(&mut out,arg(&d,p,2)?);
+    } else if (equal(&tag,b"integer_literal") || equal(&tag,b"local_literal")) && n == 2 {
+        put(&mut out,b".constant ");
+        number(&mut out,arg(&d,p,1)?);
+        put(&mut out,b" (by decide)");
+    } else if equal(&tag,b"boolVal") && n == 2 {
+        let value = string(&d,item(&d,p,1))?;
+        if !equal(&value,b"true") && !equal(&value,b"false") { return None; }
+        put(&mut out,b".boolVal ");
+        put(&mut out,&value);
+    } else if (equal(&tag,b"other") || equal(&tag,b"unit")) && n == 1 {
+        put(&mut out,b".");
+        put(&mut out,&tag);
+    } else {
+        let name = field(&mut fields,&d,p)?;
+        location(&mut out,&d,p,&tag,&name)?;
+    }
+    Some(())
+}
+
+fn shape(slots: &mut Slots, out: &mut Writer, d: &[u8], p: usize) -> Option<bool> uses alloc {
+    let items = array_offsets(&d,p)?;
+    if items.len() == 0 { return None; }
+    let mut complete = true;
+    put(&mut out,b"  [");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let term = items[i];
+        if is_value(&d,term,b"[\"other\"]") { complete = false; }
+        let key = encoded(&d,term)?;
+        let before = size(&slots.values);
+        let id = intern(&mut slots.values,&key)?;
+        let name = label(b"a",id)?;
+        if id == before {
+            put(&mut slots.definitions,b"def ");
+            put(&mut slots.definitions,&name);
+            put(&mut slots.definitions,b" : Slot := ");
+            atom(&mut slots.definitions,&mut slots.fields,&d,term)?;
+            put(&mut slots.definitions,b"\n");
+        }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+    }
+    put(&mut out,b"]");
+    Some(complete)
+}
+
+pub fn render(d: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || template.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 4651 { return None; }
+    let fields = Fields {names:pool(),definitions:writer()};
+    let mut slots = Slots {fields:fields,values:pool(),definitions:writer()};
+    let mut groups = writer();
+    let mut index = writer();
+    for batch in 0usize..73usize {
+        let name = label(b"group",batch)?;
+        if batch != 0 { put(&mut index,b","); }
+        put(&mut index,&name);
+        put(&mut groups,b"def ");
+        put(&mut groups,&name);
+        put(&mut groups,b" : List (List Slot) := [\n");
+        let mut flags = writer();
+        for j in 0usize..64usize {
+            let i = batch*64 + j;
+            if i < rows.len() {
+                if j != 0 { put(&mut groups,b",\n"); put(&mut flags,b","); }
+                let complete = shape(&mut slots,&mut groups,&d,rows[i])?;
+                truth(&mut flags,complete);
+            }
+        }
+        let checks = finish(flags)?;
+        put(&mut groups,b"]\ntheorem ");
+        put(&mut groups,&name);
+        put(&mut groups,b"_closed : ");
+        put(&mut groups,&name);
+        put(&mut groups,b".map noOther = [\n  ");
+        put(&mut groups,&checks);
+        put(&mut groups,b"] := by decide\n#print axioms ");
+        put(&mut groups,&name);
+        put(&mut groups,b"_closed\n");
+    }
+    let fs = take(&mut slots.fields.definitions)?;
+    let values = take(&mut slots.definitions)?;
+    let body = finish(groups)?;
+    let parts = finish(index)?;
+    let a = replace_unique(&template,b"@FIELDS@",&fs)?;
+    let b = replace_unique(&a,b"@SLOTS@",&values)?;
+    let c = replace_unique(&b,b"@GROUPS@",&body)?;
+    replace_unique(&c,b"@INDEX@",&parts)
+}

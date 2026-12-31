@@ -8,6 +8,7 @@
 // ends inconclusive.
 use image::Image;
 use image::get;
+use image::len;
 use image::item;
 use image::tag;
 use image::payload;
@@ -258,7 +259,8 @@ fn layout(p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
             if size_of(arm) > size { size = size_of(arm); }
             if align_of(arm) > align { align = align_of(arm); }
         }
-        let whole = close(&Record { size: size, align: align, fine: true });
+        let united = Record { size: size, align: align, fine: true };
+        let whole = close(&united);
         if whole == 0 { return 0; }
         return after(scalar(4),whole);
     }
@@ -336,18 +338,18 @@ fn environment_copy(x: &mut Exec, c: usize) -> u64 uses alloc {
     let v = vector(&mut x,c,0);
     if v.t == 0 { return STOPPED; }
     let mut n = 0u64;
-    let rows = x.w.env.len()/3;
+    let rows = int_world::variables(&x.w);
     let mut data: Vec<u8> = vec_new();
     for i in 0usize..rows {
-        let a = x.w.env[3*i] as usize;
-        let b = x.w.env[3*i+1] as usize;
-        let e = x.w.env[3*i+2] as usize;
-        let mut bad = a == b;
-        for k in a..e { if x.w.bytes[k] == 0 || k < b && x.w.bytes[k] == 61 { bad = true; } }
+        let name = int_world::text(&x.w,x.w.env[3*i],x.w.env[3*i+1]);
+        let value = int_world::text(&x.w,x.w.env[3*i+1],x.w.env[3*i+2]);
+        let mut bad = name.len() == 0;
+        for k in 0usize..name.len() { if name[k] == 0 || name[k] == 61 { bad = true; } }
+        for k in 0usize..value.len() { if value[k] == 0 { bad = true; } }
         if bad { return finish(&mut x,failure(EINVAL)); }
-        put(&mut data,&x.w.bytes[a..b]);
+        put(&mut data,&name);
         put(&mut data,b"=");
-        put(&mut data,&x.w.bytes[b..e]);
+        put(&mut data,&value);
         put(&mut data,b"\0");
         n = data.len() as u64;
     }
@@ -719,9 +721,9 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
     if op == HOSTOP_ARG {
         let i = word(&mut x,c,0);
         if x.stop != RUNNING { return STOPPED; }
-        if i >= (x.w.args.len()/2) as u64 { return errno(&mut x,ty,ENOENT); }
-        let data = part(&x.w.bytes,x.w.args[2*(i as usize)],x.w.args[2*(i as usize)+1]);
-        return answer(&mut x,c,ty,data,true);
+        if i >= int_world::arguments(&x.w) as u64 { return errno(&mut x,ty,ENOENT); }
+        let data = int_world::text(&x.w,x.w.args[2*(i as usize)],x.w.args[2*(i as usize)+1]);
+        return answer(&mut x,c,ty,&data,true);
     }
     if op == HOSTOP_ENVGET {
         let name = bytes_of(&mut x,c,0);
@@ -730,15 +732,13 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
         for i in 0usize..name.len() { if name[i] == 61 || name[i] == 0 { bad = true; } }
         if bad { return errno(&mut x,ty,EINVAL); }
         let row = int_world::variable(&x.w,&name);
-        if row == x.w.env.len()/3 { return errno(&mut x,ty,ENOENT); }
-        let data = part(&x.w.bytes,x.w.env[3*row+1],x.w.env[3*row+2]);
-        return answer(&mut x,c,ty,data,false);
+        if row == int_world::variables(&x.w) { return errno(&mut x,ty,ENOENT); }
+        let data = int_world::text(&x.w,x.w.env[3*row+1],x.w.env[3*row+2]);
+        return answer(&mut x,c,ty,&data,false);
     }
     if op == HOSTOP_STEADYMS || op == HOSTOP_STEADYNS {
-        let i = x.w.steady_next;
-        if i == x.w.steady.len() { return exhausted(&mut x,b"steady_ms` sequence is"); }
-        x.w.steady_next = i+1;
-        let v = x.w.steady[i];
+        let v = int_world::next_steady(&mut x.w);
+        if v == int_world::EMPTY { return exhausted(&mut x,b"steady_ms` sequence is"); }
         if v > x.s.clock { x.s.clock = v; }
         if op == HOSTOP_STEADYMS { return signed(&mut x,ty,v); }
         if v > 9223372036854 { return errno(&mut x,ty,34); }
@@ -746,7 +746,7 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
     }
     if op == HOSTOP_UNIXMS || op == HOSTOP_UNIXSECONDS {
         let i = x.w.unix_next;
-        if i == x.w.unix.len() { return exhausted(&mut x,b"unix_ms` sequence is"); }
+        if !int_world::unix_left(&x.w) { return exhausted(&mut x,b"unix_ms` sequence is"); }
         x.w.unix_next = i+1;
         let v = x.w.unix[i];
         if op == HOSTOP_UNIXMS { return signed(&mut x,ty,v); }
@@ -771,10 +771,8 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
         if x.stop != RUNNING { return STOPPED; }
         let room: usize = if v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,v.d) } else { 0 };
         if n > room as u64 { return errno(&mut x,ty,EINVAL); }
-        let start = x.w.random_next;
-        if n > (x.w.random.len()-start) as u64 { return exhausted(&mut x,b"random_hex` bytes are"); }
-        x.w.random_next = start+(n as usize);
-        let data = part(&x.w.random,start as u64,start as u64+n);
+        if n > int_world::random_left(&x.w) as u64 { return exhausted(&mut x,b"random_hex` bytes are"); }
+        let data = int_world::take_random(&mut x.w,n as usize);
         if !fill(&mut x,c,0,&data) { return STOPPED; }
         return finish(&mut x,int_heap::number(ty,0));
     }
@@ -785,15 +783,9 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
     STOPPED
 }
 
-fn part(bytes: &[u8], a: u64, b: u64) -> Vec<u8> uses alloc {
-    let mut out: Vec<u8> = vec_new();
-    put(&mut out,&bytes[(a as usize)..(b as usize)]);
-    out
-}
-
 // Copy bytes to the buffer parameter and return their full length. `whole`
 // refuses a buffer that is too short.
-fn answer(x: &mut Exec, c: usize, ty: u64, data: Vec<u8>, whole: bool) -> u64 uses alloc {
+fn answer(x: &mut Exec, c: usize, ty: u64, data: &[u8], whole: bool) -> u64 uses alloc {
     let v = value(&mut x,c,1);
     if v.t == 0 { return STOPPED; }
     let room: usize = if v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,v.d) } else { 0 };

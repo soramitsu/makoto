@@ -1,0 +1,258 @@
+use std::byte_fields::split_ranges;
+use std::byte_pattern::search;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::decimal::canonical_u64;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::words;
+use std::byte_writer::Writer;
+use std::json_members::add;
+use std::json_members::ordered_object;
+
+struct Row {
+    group: Vec<u8>,
+    name: Vec<u8>,
+    data: Vec<u8>,
+    exceptional: bool,
+}
+
+pub fn predicate(raw: &[u8]) -> bool {
+    if raw.len() == 0 { return false; }
+    let mut at = 0usize;
+    for i in 0usize..raw.len() {
+        if at >= raw.len() { return true; }
+        let c = raw[at];
+        if c == 40 || c == 41 || c == 32 || c == 124 { at += 1; }
+        else {
+            let m = match std::byte_pattern::match_at(&raw,b"[__opcode[@d@]] != 0b",at) {
+                Some(m) => m, None => { return false; },
+            };
+            if m.end >= raw.len() || (raw[m.end] != 48 && raw[m.end] != 49) { return false; }
+            at = m.end+1;
+        }
+    }
+    at == raw.len()
+}
+
+fn bindings(out: &mut Writer, doc: &[u8], pos: usize, actual: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut names = pool();
+    let mut params: Vec<[u64;2]> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let info = array_offsets(&doc,rows[i])?;
+        if info.len() != 3 { return None; }
+        let name = string(&doc,info[0])?;
+        let lo = string(&doc,info[1])?;
+        let width = string(&doc,info[2])?;
+        let order = intern(&mut names,&name)?;
+        if order != i { return None; }
+        let pair = [canonical_u64(&lo)?,canonical_u64(&width)?];
+        let ok = vec_try_reserve(&mut params,1);
+        if !ok { return None; }
+        vec_push(&mut params,pair);
+        put(&mut out,b"let ");
+        put(&mut out,&name);
+        put(&mut out,b" = Slice(__opcode, ");
+        put(&mut out,&lo);
+        put(&mut out,b", ");
+        put(&mut out,&width);
+        put(&mut out,b"); ");
+    }
+    fields::arguments(&names,&params,&actual)
+}
+
+// Rebuild the whole clause. Even a harmless-looking rebinding or an
+// additional action between the last Slice and the call must be rejected.
+fn clause(note: &mut Writer, text: &[u8], doc: &[u8], pos: usize, tag: u64) -> Option<Row> uses alloc {
+    let parts = array_offsets(&doc,pos)?;
+    if parts.len() != 5 || unsigned(&doc,parts[2])? != tag { return None; }
+    let targets = array_offsets(&doc,parts[4])?;
+    if targets.len() != 1 { return None; }
+    let target = string(&doc,targets[0])?;
+    let g = std::byte_fields::word(&text,0)?;
+    let group = copy(&text[g.start..g.end])?;
+    fields::size(&group)?;
+    let gate = search(&text,b"SEE < @d@) = {",g.end)?;
+    if gate.captures.len() != 1 || canonical_u64(&gate.captures[0])? != tag { return None; }
+    let stop = find(&text,b"\n}",gate.end);
+    if stop >= text.len() || stop <= gate.end { return None; }
+    let body = copy(&text[gate.end..stop])?;
+    let call = search(&body,b"\n@s@decode_@w@(",0)?;
+    if call.captures.len() != 1 || !equal(&call.captures[0],&target) { return None; }
+    let end = find(&body,b")",call.end);
+    if end >= body.len() || end < call.end || (end+1 < body.len() && body[end+1] != 10) { return None; }
+    let actual = copy(&body[call.end..end])?;
+    let mut expected = writer();
+    put(&mut expected,b"SEE = ");
+    number(&mut expected,tag);
+    put(&mut expected,b"; ");
+    let parsed = bindings(&mut expected,&doc,parts[3],&actual);
+    let args = match parsed {
+        Some(args) => args,
+        None => { put(&mut note,b"unused or duplicate Sail fields"); return None; },
+    };
+    let exceptional = find(&body,b"throw(",0) < body.len();
+    if exceptional {
+        let guard = search(&body,b"\n@s@if @l@",0)?;
+        if guard.captures.len() != 1 { return None; }
+        let line = copy(&guard.captures[0])?;
+        let n = line.len();
+        if n <= 7 || !std::bytes::ends_with(&line,b" then {") || !predicate(&line[0..n-7]) {
+            put(&mut note,b"unknown Sail exception predicate");
+            return None;
+        }
+        put(&mut expected,b"if ");
+        put(&mut expected,&line);
+        put(&mut expected,b" throw(Error_ConstrainedUnpredictable()) } else { ");
+    }
+    put(&mut expected,b"decode_");
+    put(&mut expected,&target);
+    put(&mut expected,b"(");
+    put(&mut expected,&actual);
+    put(&mut expected,b")");
+    if exceptional { put(&mut expected,b" }"); }
+    let full = finish(expected)?;
+    let normalized = words(&body)?;
+    if !equal(&normalized,&full) {
+        put(&mut note,b"different Sail clause body ");
+        number(&mut note,tag);
+        return None;
+    }
+    let escaped = std::source_text::replace_all(&target,b"z",b"zz")?;
+    let name = std::bytes::concat(b"zdecode_",&escaped)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,tag);
+    put(&mut out,b",");
+    number(&mut out,unsigned(&doc,parts[0])?);
+    put(&mut out,b",");
+    number(&mut out,unsigned(&doc,parts[1])?);
+    put(&mut out,b",");
+    put(&mut out,&args);
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    Some(Row { group:group, name:name, data:data, exceptional:exceptional })
+}
+
+fn group(rows: &[Row], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut count = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if equal(&rows[i].group,&key) {
+            if count > 0 { put(&mut out,b","); }
+            put(&mut out,&rows[i].data);
+            if count >= 575 { return None; }
+            count += 1;
+        }
+    }
+    if count != fields::size(&key)? { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn render(rows: &[Row]) -> Option<Vec<u8>> uses alloc {
+    let mut tables: Vec<u8> = vec_new();
+    let keys = fields::groups()?;
+    let groups = std::json_value::member_offsets(&keys,0)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let key = string(&keys,groups[i].key)?;
+        let data = group(&rows,&key)?;
+        add(&mut tables,&key,&data,false)?;
+    }
+    let table = ordered_object(&tables)?;
+    let mut calls = writer();
+    let mut extra = writer();
+    let mut n = 0usize;
+    put(&mut calls,b"[");
+    put(&mut calls,&table);
+    put(&mut calls,b",{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut calls,b","); }
+        put(&mut calls,b"\"");
+        put(&mut calls,&rows[i].name);
+        put(&mut calls,b"\":[\"");
+        put(&mut calls,&rows[i].group);
+        put(&mut calls,b"\",");
+        number(&mut calls,(i+1) as u64);
+        put(&mut calls,b"]");
+        if rows[i].exceptional {
+            if n >= 37 { return None; }
+            if n > 0 { put(&mut extra,b","); }
+            number(&mut extra,(i+1) as u64);
+            n += 1;
+        }
+    }
+    if n != 37 { return None; }
+    let exceptions = finish(extra)?;
+    put(&mut calls,b"},[");
+    put(&mut calls,&exceptions);
+    put(&mut calls,b"]]");
+    let data = finish(calls)?;
+    std::json_order::compact_ascii(&data)
+}
+
+fn build(note: &mut Writer, text: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(d) => text.len() > 0 && d.len() > 0, None => true, }
+{
+    if text.len() == 0 { return None; }
+    let pieces = split_ranges(&text,b"function clause __DecodeA64_")?;
+    let doc = std::json_text::compact(&raw)?;
+    let table = array_offsets(&doc,0)?;
+    if pieces.len() != 1037 || table.len() != 1036 { return None; }
+    let mut rows: Vec<Row> = vec_new();
+    let mut names = pool();
+    for i in 0usize..table.len() {
+        if i >= table.len() || i+1 >= pieces.len() { return None; }
+        let a = pieces[i+1].start;
+        let b = pieces[i+1].end;
+        if a >= b || b > text.len() { return None; }
+        let row = clause(&mut note,&text[a..b],&doc,table[i],(i+1) as u64)?;
+        let order = intern(&mut names,&row.name)?;
+        if order != i { return None; }
+        let ok = vec_try_reserve(&mut rows,1);
+        if !ok { return None; }
+        vec_push(&mut rows,row);
+    }
+    let data = render(&rows)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn tables(text: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let mut note = writer();
+    let data = build(&mut note,&text,&raw);
+    data
+}
+
+pub fn probe(text: &[u8], masks: &[u8], original: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    // Exercise the body grammar even when the selector reader would
+    // already refuse an inserted let. Only the body is under mutation.
+    let mut note = writer();
+    let read = build(&mut note,&text,&masks);
+    match read {
+        Some(d) => {
+            if equal(&d,&original) { return None; }
+            copy(b"accepted different row")
+        },
+        None => {
+            let reason = finish(note)?;
+            if reason.len() == 0 { return None; }
+            std::bytes::concat(b"ValueError: ",&reason)
+        },
+    }
+}

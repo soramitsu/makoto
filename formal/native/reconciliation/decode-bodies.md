@@ -56,7 +56,7 @@ without claiming that any proof has run.
 | Input | Modules | SHA-256 |
 | --- | ---: | --- |
 | `trajectory.json` | 754 | `53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b` |
-| [Direct handlers](trajectory.py) | 12 | `3f4129273d6f5b931a43ed3116a10109eb9d770be325fc93d3abe749be0b2d62` |
+| [Direct handlers](trajectory.sh) | 12 | `3f4129273d6f5b931a43ed3116a10109eb9d770be325fc93d3abe749be0b2d62` |
 | `bodies.json` | 21 | `03a122631f4273a3f264a54cc119448675d3a88a915f05695dab22e4e3425be8` |
 | `effects.json` | 22 | `701ab39c8482027a906ba924a10b802cd64479387a1b6b704928a9b05d53648f` |
 
@@ -102,7 +102,7 @@ masks, nine unsorted definitions and all arithmetic operators. The
 [enumeration order](decode_programs/enums.json) preserves the 29 private
 codes described in `BodyPlan`. The path fixtures include two primitives
 tested in isolation for a separate no-fold model. Production enables
-them only after the [no-fold checks](nofold_helpers.py) authenticate
+them only after the [no-fold checks](reader_checks/README.md) authenticate
 the model and verify the helper bodies and runtime. The local test rejects
 35 exporter edits, 12 mutation schedule edits and 19 path edits.
 
@@ -164,7 +164,7 @@ also checks the event inventory against the solver run and requires all
 ## What the readers actually compare
 
 The input words come from the authenticated trajectory. The
-[original clause audit](sail_correspondence.py) compares generated and
+[original clause audit](sail_arguments/README.md) compares generated and
 source dispatch tables, fields, priorities and extra guards. Seventeen
 words match multiple ordinary masks. Their first match determines
 the selected handler. No reached word uses a reserved-group clause

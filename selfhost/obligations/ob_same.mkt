@@ -1,0 +1,128 @@
+// Equality of specification expressions apart from their spans.
+use core_ids::BINDER_ID;
+use core_ids::BINDER_NAME;
+use core_ids::BINDER_RANGE;
+use core_ids::BINDER_TY;
+use core_ids::QUANTIFIER_0;
+use core_ids::SPECARM_PATTERN;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECBITS_0;
+use core_ids::SPECCALL_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECLET_0;
+use core_ids::SPECMACHINE_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_WILDCARD;
+use core_ids::SPECREPEAT_1;
+use core_ids::SPECSTRUCT_0;
+use core_ids::SPECVARIANT_0;
+use core_ids::SPECVARIANT_1;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+fn same_binder(p: &Image, a: u64, b: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || get(&p,a,BINDER_ID) != get(&p,b,BINDER_ID) || get(&p,a,BINDER_NAME) != get(&p,b,BINDER_NAME) { return false; }
+    if !core_types::same_type(&p,get(&p,a,BINDER_TY),get(&p,b,BINDER_TY)) { return false; }
+    let x = get(&p,a,BINDER_RANGE);
+    let y = get(&p,b,BINDER_RANGE);
+    if x == 0 || y == 0 { return x == y; }
+    same_spec(&p,get(&p,x-1,SPECPAIR_0),get(&p,y-1,SPECPAIR_0),fuel-1)
+        && same_spec(&p,get(&p,x-1,SPECPAIR_1),get(&p,y-1,SPECPAIR_1),fuel-1)
+}
+
+fn same_slot(p: &Image, a: u64, b: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    if a == 0 || b == 0 { return a == b; }
+    same_binder(&p,a-1,b-1,fuel-1)
+}
+
+fn same_pattern(p: &Image, a: u64, b: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = tag(&p,a);
+    if k != tag(&p,b) { return false; }
+    let x = payload(&p,a);
+    let y = payload(&p,b);
+    if k == SPECPATTERN_SOME { return same_slot(&p,x,y,fuel-1); }
+    if k == SPECPATTERN_NONE || k == SPECPATTERN_WILDCARD { return true; }
+    if k != SPECPATTERN_BIND { return x == y; }
+    if get(&p,x,SPECBIND_VARIANT) != get(&p,y,SPECBIND_VARIANT) { return false; }
+    let xs = get(&p,x,SPECBIND_BINDERS);
+    let ys = get(&p,y,SPECBIND_BINDERS);
+    if len(&p,xs) != len(&p,ys) { return false; }
+    for i in 0usize..len(&p,xs) { if !same_slot(&p,item(&p,xs,i),item(&p,ys,i),fuel-1) { return false; } }
+    true
+}
+
+pub fn same_spec(p: &Image, a: u64, b: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if a == b { return true; }
+    if fuel == 0 || !core_types::same_type(&p,get(&p,a,SPEC_TY),get(&p,b,SPEC_TY)) { return false; }
+    let k = tag(&p,get(&p,a,SPEC_KIND));
+    if k != tag(&p,get(&p,b,SPEC_KIND)) { return false; }
+    let x = payload(&p,get(&p,a,SPEC_KIND));
+    let y = payload(&p,get(&p,b,SPEC_KIND));
+    if (k == SPECKIND_LOCAL || k == SPECKIND_BOUND || k == SPECKIND_INT || k == SPECKIND_BOOL || k == SPECKIND_INTMIN || k == SPECKIND_INTMAX) && x != y { return false; }
+    if k == SPECKIND_FIELD && get(&p,x,SPECFIELD_1) != get(&p,y,SPECFIELD_1) { return false; }
+    if k == SPECKIND_REPEAT && get(&p,x,SPECREPEAT_1) != get(&p,y,SPECREPEAT_1) { return false; }
+    if k == SPECKIND_BINARY && get(&p,x,SPECBINARY_0) != get(&p,y,SPECBINARY_0) { return false; }
+    if k == SPECKIND_BIGBITS && get(&p,x,SPECBITS_0) != get(&p,y,SPECBITS_0) { return false; }
+    if k == SPECKIND_CALL && get(&p,x,SPECCALL_0) != get(&p,y,SPECCALL_0) { return false; }
+    if k == SPECKIND_STRUCT && get(&p,x,SPECSTRUCT_0) != get(&p,y,SPECSTRUCT_0) { return false; }
+    if k == SPECKIND_MACHINE && (get(&p,x,SPECMACHINE_0) != get(&p,y,SPECMACHINE_0) || get(&p,x,SPECMACHINE_1) != get(&p,y,SPECMACHINE_1)) { return false; }
+    if k == SPECKIND_VARIANT && (get(&p,x,SPECVARIANT_0) != get(&p,y,SPECVARIANT_0) || get(&p,x,SPECVARIANT_1) != get(&p,y,SPECVARIANT_1)) { return false; }
+    if k == SPECKIND_LET && !same_binder(&p,get(&p,x,SPECLET_0),get(&p,y,SPECLET_0),fuel-1) { return false; }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        let xs = get(&p,x,QUANTIFIER_0);
+        let ys = get(&p,y,QUANTIFIER_0);
+        if len(&p,xs) != len(&p,ys) { return false; }
+        for i in 0usize..len(&p,xs) { if !same_binder(&p,item(&p,xs,i),item(&p,ys,i),fuel-1) { return false; } }
+    }
+    if k == SPECKIND_MATCH {
+        let xs = get(&p,x,SPECMATCH_1);
+        let ys = get(&p,y,SPECMATCH_1);
+        if len(&p,xs) != len(&p,ys) { return false; }
+        for i in 0usize..len(&p,xs) {
+            if !same_pattern(&p,get(&p,item(&p,xs,i),SPECARM_PATTERN),get(&p,item(&p,ys,i),SPECARM_PATTERN),fuel-1) { return false; }
+        }
+    }
+    let mut l: Vec<u64> = vec_new();
+    let mut r: Vec<u64> = vec_new();
+    core_types::spec_children(&p,a,&mut l);
+    core_types::spec_children(&p,b,&mut r);
+    if l.len() != r.len() { return false; }
+    for i in 0usize..l.len() { if !same_spec(&p,l[i],r[i],fuel-1) { return false; } }
+    true
+}
+
+pub fn same(p: &Image, a: u64, b: u64) -> bool uses alloc { same_spec(&p,a,b,4096) }

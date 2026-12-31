@@ -1,0 +1,96 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+
+struct Claims {
+    names: Vec<u8>,
+    modules: Writer,
+}
+
+fn claim(c: &mut Claims, name: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    if c.names.len() > 0 { put(&mut c.modules,b","); }
+    std::json_members::add(&mut c.names,&name,&value,true)?;
+    let rule = if equal(&name,b"order") { copy(b"rfl")? } else { copy(b"decide")? };
+    let module = std::template::render_two(
+        b"import ExecutionOperands\nopen NiuePay.ExecutionOperands\nexample : @0@ := by @1@\n",
+        &value,&rule)?;
+    let quoted = encode(&module)?;
+    put(&mut c.modules,&quoted);
+    Some(())
+}
+
+pub fn false_claims() -> Option<Vec<u8>> {
+    let mut c = Claims {names:vec_new(),modules:writer()};
+    claim(&mut c,b"sign",b"signRead 8 255 = 255")?;
+    claim(&mut c,b"width",b"pack 4 31 = 31")?;
+    claim(&mut c,b"overflow",b"getSigned (2^63) = some (2^63)")?;
+    claim(&mut c,b"slice",b"(slice ⟨5,5,by decide,by decide⟩ 32).toNat = 0")?;
+    claim(&mut c,b"shift",b"scaleAmount ⟨0,2,by decide,by decide⟩ 2 8 = some 16")?;
+    claim(&mut c,b"join",b"(Pieces.join (.literal 1 1 (by decide)) (.literal 2 0 (by decide))).run 0 = some 1")?;
+    claim(&mut c,b"coverage",b"noOther [.other] = true")?;
+    claim(&mut c,b"order",b"cCall 0 (fun _ => ()) 0 [.constant 1 (by decide),.constant 2 (by decide)] = some [.number 2,.number 1]")?;
+    let modules = std::byte_writer::take(&mut c.modules)?;
+    let data = std::template::render_two(b"[{@0@},[@1@]]",&c.names,&modules)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn diagnostics(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() < 32 { return None; }
+    let outputs = array_offsets(&doc,0)?;
+    if outputs.len() != 8 { return None; }
+    for i in 0usize..outputs.len() {
+        if i >= outputs.len() { return None; }
+        let p = outputs[i];
+        if count(&doc,p)? != 2 || !std::json::is_value(&doc,item(&doc,p,0),b"1") { return None; }
+        let log = string(&doc,item(&doc,p,1))?;
+        if find(&log,b"evaluated that the proposition",0) == log.len() &&
+           find(&log,b"is false",0) == log.len() &&
+           find(&log,b"not definitionally equal",0) == log.len() { return None; }
+    }
+    copy(b"8")
+}
+
+fn validate(files: &[u8], logs: &[u8], name: &[u8], namespace: &[u8], n: usize) -> Option<()> uses alloc {
+    let src = string(&files,field(&files,0,&name))?;
+    let log = string(&logs,field(&logs,0,&name))?;
+    let mut names = writer();
+    let mut pos = 0usize;
+    while pos < src.len() decreases src.len()-pos {
+        let line = std::byte_fields::text_line(&src,pos)?;
+        pos = line.next;
+        if line.end-line.start <= 14 || !starts_with(&src[line.start..line.end],b"#print axioms ") {
+            continue;
+        }
+        let first = line.start+14;
+        let id = std::byte_fields::identifier(&src,first)?;
+        if id.end != line.end { return None; }
+        put(&mut names,&namespace);
+        put(&mut names,&src[first..line.end]);
+        put(&mut names,b"\n");
+    }
+    let claims = finish(names)?;
+    let allowed = b"propext, Classical.choice, Quot.sound\npropext, Quot.sound\npropext";
+    let reports = std::lean_reports::ordered_axioms(&log,&claims,&allowed,false)?;
+    if reports.len() != n { return None; }
+    Some(())
+}
+
+pub fn verify(files: &[u8], logs: &[u8]) -> Option<Vec<u8>> {
+    if files.len() <= 2 || logs.len() <= 2 { return None; }
+    if count(&files,0)? != 2 || count(&logs,0)? != 2 { return None; }
+    validate(&files,&logs,b"ExecutionOperands",b"NiuePay.ExecutionOperands.",21)?;
+    validate(&files,&logs,b"ExecutionRows",b"NiuePay.ExecutionOperands.Fixed.",75)?;
+    copy(b"96")
+}

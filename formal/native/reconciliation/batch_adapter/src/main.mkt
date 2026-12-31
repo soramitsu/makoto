@@ -176,13 +176,6 @@ fn spans() -> Option<Vec<u8>> uses alloc,io,env,fs {
 // The standalone grouped proof requires all ten dependencies in order.
 // Subsequent count-first and paging proofs also admit the no-axioms
 // message and exactly the wrapped dependency list printed by Lean 4.30.
-fn accepted(line: &[u8], declaration: &[u8], standalone: bool) -> bool uses alloc {
-    std::lean_reports::matches_axioms(&line,&declaration,b"propext") ||
-    std::lean_reports::matches_axioms(&line,&declaration,b"propext, Quot.sound") ||
-    std::lean_reports::matches_axioms(&line,&declaration,b"propext, Classical.choice, Quot.sound") ||
-    (!standalone && std::lean_reports::matches_axioms(&line,&declaration,b""))
-}
-
 fn audit(standalone: bool) -> Option<Vec<u8>> uses alloc,env,fs {
     let names = read_argument(2,1048576)?;
     let plan = std::json_object::checked(&names)?;
@@ -194,23 +187,28 @@ fn audit(standalone: bool) -> Option<Vec<u8>> uses alloc,env,fs {
             b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
             b"depends on axioms: [propext, Classical.choice, Quot.sound]")?
     };
-    let mut at = 0usize;
-    let mut out = writer();
-    put(&mut out,b"[");
+    let mut planner = writer();
     for i in 0usize..targets.len() {
         if i >= targets.len() { return None; }
-        let row = std::byte_fields::text_line(&log,at)?;
-        let a = row.start;
-        let b = row.end;
-        if a >= b || b > log.len() || row.next <= at { return None; }
-        let declaration = std::json_value::string(&plan,targets[i])?;
-        if !accepted(&log[a..b],&declaration,standalone) { return None; }
-        let encoded = std::json_string::encode(&log[a..b])?;
+        let name = std::json_value::string(&plan,targets[i])?;
+        if !std::lean_tokens::identifier(&name,true) { return None; }
+        put(&mut planner,&name);
+        put(&mut planner,b"\n");
+    }
+    let declarations = finish(planner)?;
+    let allowed = b"propext\npropext, Quot.sound\npropext, Classical.choice, Quot.sound";
+    let rows = std::lean_reports::ordered_axioms(&log,&declarations,&allowed,!standalone)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let start = rows[i].start;
+        let stop = rows[i].end;
+        if start >= stop || stop > log.len() { return None; }
+        let encoded = std::json_string::encode(&log[start..stop])?;
         if i > 0 { put(&mut out,b","); }
         put(&mut out,&encoded);
-        at = row.next;
     }
-    if at != log.len() { return None; }
     put(&mut out,b"]");
     finish(out)
 }

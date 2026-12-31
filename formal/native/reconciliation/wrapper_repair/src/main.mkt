@@ -1,0 +1,340 @@
+use std::bytes::equal;
+use std::byte_fields::contains_word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_order::compact_ascii;
+use std::source_text::replace_unique;
+use std::sha256::hex;
+use std::template::render_one;
+use std::template::render_two;
+
+// Each control leaves one repair out. A complete repair must be
+// reversible before it can be placed back in the original model.
+fn change(plan: &[u8], raw: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..raw.len() {
+        if raw[i] > 127 { return None; }
+    }
+    let edits = field(&plan,0,b"edits");
+    let propagation = item(&plan,edits,0);
+    let width = item(&plan,edits,1);
+    let restore = string(&plan,item(&plan,propagation,0))?;
+    let exit = string(&plan,item(&plan,propagation,1))?;
+    let four = string(&plan,item(&plan,width,0))?;
+    let by_encoding = string(&plan,item(&plan,width,1))?;
+    if equal(&mode,b"width") { return replace_unique(&raw,&four,&by_encoding); }
+    let first_edit = replace_unique(&raw,&restore,&exit)?;
+    if equal(&mode,b"rethrow") { return Some(first_edit); }
+    if !equal(&mode,b"both") { return None; }
+    let changed = replace_unique(&first_edit,&four,&by_encoding)?;
+    let previous = replace_unique(&changed,&by_encoding,&four)?;
+    let restored = replace_unique(&previous,&exit,&restore)?;
+    if !equal(&restored,&raw) { return None; }
+    Some(changed)
+}
+
+fn emission(plan: &[u8], model: &[u8], start: usize, stop: usize) -> Option<Vec<u8>> uses alloc {
+    if start >= stop || stop > model.len() { return None; }
+    let body = change(&plan,&model[start..stop],b"both")?;
+    let generated = std::source_text::replace_span(&model,start,stop,&body)?;
+    let expected = string(&plan,field(&plan,0,b"model"))?;
+    let hash = hex(&generated);
+    if !equal(&hash,&expected) { return None; }
+    let lines = std::bytes::occurrences(&model[0..start],b"\n");
+    let diff = std::line_diff::unified_hunks(&model[start..stop],&body,3,lines,lines)?;
+    let mut out = writer();
+    put(&mut out,b"--- a/armv9.c\n+++ b/armv9.c\n");
+    put(&mut out,&diff);
+    put(&mut out,b"\x00");
+    put(&mut out,&generated);
+    finish(out)
+}
+
+// A node's key contains its exact fields and the structural IDs of its
+// children. Reuse the pool across both graphs, without requiring either
+// graph to use the other's numbering or expanding a shared continuation.
+fn intern_exposed(nodes: &mut Pool, tail: usize) -> Option<usize> uses alloc {
+    let next = std::decimal::digits(tail as u64)?;
+    let plus_two = render_one(b"[\"write\",\"pc\",[\"add64\",[\"reg\",\"pc\"],[\"lit\",2]],@0@]",&next)?;
+    let normal = render_one(b"[\"advance\",true,@0@]",&next)?;
+    let left = intern(&mut nodes,&plus_two)?;
+    let right = intern(&mut nodes,&normal)?;
+    let a = std::decimal::digits(left as u64)?;
+    let b = std::decimal::digits(right as u64)?;
+    let test = render_two(b"[\"test\",[\"eq\",[\"reg\",\"enc\"],[\"lit\",2]],@0@,@1@]",&a,&b)?;
+    intern(&mut nodes,&test)
+}
+
+fn reference(doc: &[u8], pos: usize, ids: &[usize]) -> Option<usize> uses alloc {
+    let key = unsigned(&doc,pos)?;
+    if key >= ids.len() as u64 || key as usize >= ids.len() { return None; }
+    Some(ids[key as usize])
+}
+
+fn intern_row(nodes: &mut Pool, doc: &[u8], pos: usize, ids: &[usize], expose: bool)
+    -> Option<usize> uses alloc
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() == 0 { return None; }
+    let tag = string(&doc,row[0])?;
+    if expose && equal(&tag,b"unmatched") {
+        if row.len() != 2 { return None; }
+        return reference(&doc,row[1],&ids);
+    }
+    if expose && equal(&tag,b"advance") {
+        if row.len() != 3 { return None; }
+        if is_value(&doc,row[1],b"false") {
+            let tail = reference(&doc,row[2],&ids)?;
+            return intern_exposed(&mut nodes,tail);
+        }
+    }
+    let edges = if contains_word(b"test call",&tag) { 2usize }
+                else if contains_word(b"reset advance write unmatched discard",&tag) { 1usize }
+                else if contains_word(b"ret stop raise outside",&tag) { 0usize }
+                else { return None; };
+    let count = row.len();
+    if edges >= count { return None; }
+    let fields = count - edges;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        if i < fields { put_json(&mut out,&doc,row[i])?; }
+        else {
+            let child = reference(&doc,row[i],&ids)?;
+            number(&mut out,child as u64);
+        }
+    }
+    put(&mut out,b"]");
+    let key = finish(out)?;
+    intern(&mut nodes,&key)
+}
+
+fn indexed(nodes: &mut Pool, doc: &[u8], expose: bool) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"nodes"))?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = intern_row(&mut nodes,&doc,rows[i],&ids,expose)?;
+        let room = vec_try_reserve(&mut ids,1);
+        if !room { return None; }
+        vec_push(&mut ids,id);
+    }
+    Some(ids)
+}
+
+fn compare(plan: &[u8], source: &[u8], fixed: &[u8], rollback: bool) -> Option<()> uses alloc {
+    let procs = member_offsets(&plan,field(&plan,0,b"procedures"))?;
+    let first = field(&source,0,b"roots");
+    let second = field(&fixed,0,b"roots");
+    let a = member_offsets(&source,first)?;
+    let b = member_offsets(&fixed,second)?;
+    if a.len() != procs.len() || b.len() != procs.len() { return None; }
+    let mut nodes = std::byte_pool::pool();
+    let left = indexed(&mut nodes,&source,true)?;
+    let right = indexed(&mut nodes,&fixed,false)?;
+    let target = string(&plan,field(&plan,0,b"name"))?;
+    for i in 0usize..procs.len() {
+        if i >= procs.len() { return None; }
+        let key = string(&plan,procs[i].key)?;
+        let x = reference(&source,field(&source,first,&key),&left)?;
+        let y = reference(&fixed,field(&fixed,second,&key),&right)?;
+        if (x != y) != (rollback && equal(&key,&target)) { return None; }
+    }
+    Some(())
+}
+
+fn identifier(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let name = string(&d,pos)?;
+    let span = std::byte_fields::identifier(&name,0)?;
+    if span.start != 0 || span.end != name.len() { return None; }
+    Some(name)
+}
+
+fn term(out: &mut Writer, d: &[u8], pos: usize, depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 || pos >= d.len() { return None; }
+    if d[pos] != 91 {
+        number(&mut out,unsigned(&d,pos)?);
+        return Some(());
+    }
+    let row = array_offsets(&d,pos)?;
+    if row.len() == 0 { return None; }
+    let name = string(&d,row[0])?;
+    if contains_word(b"tag payload",&name) {
+        if row.len() != 1 { return None; }
+        put(&mut out,b".");
+        put(&mut out,&name);
+        return Some(());
+    }
+    put(&mut out,b"(.");
+    if equal(&name,b"reg") {
+        if row.len() != 2 { return None; }
+        let reg = identifier(&d,row[1])?;
+        put(&mut out,b"reg .");
+        put(&mut out,&reg);
+    } else {
+        if !contains_word(b"lit arg answer slice pipe cat add32 add64 eq lt",&name) { return None; }
+        put(&mut out,&name);
+        for i in 1usize..row.len() {
+            if i >= row.len() { return None; }
+            put(&mut out,b" ");
+            term(&mut out,&d,row[i],depth-1)?;
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn call(out: &mut Writer, plan: &[u8], d: &[u8], symbol: usize, args: usize) -> Option<()> uses alloc {
+    let name = identifier(&d,symbol)?;
+    let k = field(&plan,field(&plan,0,b"procedures"),&name);
+    if k < plan.len() {
+        let proc = identifier(&plan,k)?;
+        put(&mut out,b".call (.inner .");
+        put(&mut out,&proc);
+    } else {
+        put(&mut out,b".call (.outer \"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b") [");
+    let values = array_offsets(&d,args)?;
+    for j in 0usize..values.len() {
+        if j >= values.len() { return None; }
+        if j != 0 { put(&mut out,b", "); }
+        term(&mut out,&d,values[j],64)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn row(out: &mut Writer, plan: &[u8], d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let r = array_offsets(&d,pos)?;
+    if r.len() == 0 { return None; }
+    let tag = string(&d,r[0])?;
+    if equal(&tag,b"ret") {
+        if r.len() != 3 { return None; }
+        put(&mut out,b".ret ");
+        term(&mut out,&d,r[1],64)?;
+        put(&mut out,b" ");
+        return term(&mut out,&d,r[2],64);
+    }
+    if r.len() == 1 && equal(&tag,b"stop") { put(&mut out,b".stop"); return Some(()); }
+    if r.len() == 1 && equal(&tag,b"raise") { put(&mut out,b".propagate"); return Some(()); }
+    if r.len() == 2 && equal(&tag,b"outside") {
+        let key = identifier(&d,r[1])?;
+        put(&mut out,b".outside .");
+        put(&mut out,&key);
+        return Some(());
+    }
+    if r.len() == 5 && equal(&tag,b"call") {
+        call(&mut out,&plan,&d,r[1],r[2])?;
+    } else if r.len() == 4 && equal(&tag,b"test") {
+        put(&mut out,b".test ");
+        term(&mut out,&d,r[1],64)?;
+    } else if r.len() == 4 && equal(&tag,b"write") {
+        let reg = identifier(&d,r[1])?;
+        put(&mut out,b".write .");
+        put(&mut out,&reg);
+        put(&mut out,b" ");
+        term(&mut out,&d,r[2],64)?;
+    } else if r.len() == 3 && equal(&tag,b"advance") {
+        if std::json_value::boolean(&d,r[1])? { put(&mut out,b".advance true"); }
+        else { put(&mut out,b".advance false"); }
+    } else if r.len() == 2 && contains_word(b"reset unmatched discard",&tag) {
+        put(&mut out,b".");
+        put(&mut out,&tag);
+    } else { return None; }
+    if r.len() < 2 { return None; }
+    if contains_word(b"test call",&tag) {
+        put(&mut out,b" n");
+        number(&mut out,unsigned(&d,r[r.len()-2])?);
+    }
+    put(&mut out,b" n");
+    number(&mut out,unsigned(&d,r[r.len()-1])?);
+    Some(())
+}
+
+fn corrected(plan: &[u8], d: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import TopRepair\n\nnamespace NiuePay.TopControl\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxHeartbeats 4000000\n\nnamespace Edited\n");
+    let nodes = array_offsets(&d,field(&d,0,b"nodes"))?;
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        put(&mut out,b"def n");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Tree := ");
+        row(&mut out,&plan,&d,nodes[i])?;
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"end Edited\n\ndef corrected : Program\n");
+    let procs = member_offsets(&plan,field(&plan,0,b"procedures"))?;
+    let roots = field(&d,0,b"roots");
+    for i in 0usize..procs.len() {
+        if i >= procs.len() { return None; }
+        let name = string(&plan,procs[i].key)?;
+        let key = string(&plan,procs[i].value)?;
+        put(&mut out,b"  | .");
+        put(&mut out,&key);
+        put(&mut out,b" => Edited.n");
+        number(&mut out,unsigned(&d,field(&d,roots,&name))?);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"\n");
+    put(&mut out,&suffix);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,65536)?;
+    let pin = hex(&raw);
+    if !equal(&pin,b"14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33") { return None; }
+    let plan = compact_ascii(&raw)?;
+    if contains_word(b"both width rethrow",&mode) {
+        let body = read_argument(3,1048576)?;
+        return change(&plan,&body,&mode);
+    }
+    if equal(&mode,b"emission") {
+        let model = read_argument(3,536870912)?;
+        let first = std::decimal::argument(4,536870912)?;
+        let last = std::decimal::argument(5,536870912)?;
+        return emission(&plan,&model,first as usize,last as usize);
+    }
+    let rollback = equal(&mode,b"rollback");
+    if !rollback && !equal(&mode,b"corrected") { return None; }
+    let initial = read_argument(3,4194304)?;
+    let updated = read_argument(4,4194304)?;
+    let suffix = read_argument(5,65536)?;
+    let identity = hex(&suffix);
+    if !equal(&identity,b"75341ce9ee66fa7952be7dc02402151973938d8f191908cf7c155ded2b526cc5") { return None; }
+    let source = compact_ascii(&initial)?;
+    let fixed = compact_ascii(&updated)?;
+    compare(&plan,&source,&fixed,rollback)?;
+    corrected(&plan,&fixed,&suffix)
+}
+
+fn main() -> u8 uses alloc,fs,io,env {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid wrapper correction\n"); 1 },
+    }
+}

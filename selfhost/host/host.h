@@ -3,6 +3,7 @@
 // program needs the ordinary single-threaded entry point.
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -223,6 +224,28 @@ m_i64 HOST_MKDIR(m_slice path, m_u32 mode) {
     char name[4096];
     int rc = tool_path(name, path);
     return rc ? rc : mkdir(name, (mode_t)(mode & 0777)) ? -errno : 0;
+}
+
+m_i64 HOST_LOCK(m_slice path, m_bool wait) {
+    char name[4096];
+    int rc = tool_path(name, path);
+    if (rc) return rc;
+    int i = reserve_handle();
+    if (!i) return -EMFILE;
+    int fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int bad = fd < 0;
+    while (!bad && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)))
+        if (errno != EINTR) bad = 1;
+    FILE *file = bad ? NULL : fdopen(fd, "rb");
+    if (!file) {
+        int error = errno;
+        if (fd >= 0) close(fd);
+        slot_state[i] = SLOT_FREE;
+        return -error;
+    }
+    streams[i] = file;
+    stream_mode[i] = 0;
+    return publish_handle(i);
 }
 
 m_i64 HOST_CREATE(m_slice path, m_u32 mode) {

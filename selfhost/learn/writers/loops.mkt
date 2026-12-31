@@ -1,0 +1,191 @@
+// Enclose a fitted readout in a standalone Makoto function. Its arguments
+// are the decoded context bytes, followed by an optional machine-sized cap.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+
+pub const SIMPLE: usize = 0;
+pub const PREDICATE: usize = 1;
+pub const LEARNED: usize = 2;
+pub const CALLBACK: usize = 3;
+
+// Reserve the entry point and operations used by the generated module.
+// The package linker still checks other declarations and imports.
+pub fn item(label: &[u8]) -> bool {
+    source::name(&label) && !equal(&label,b"main") && !equal(&label,b"scratch_bytes")
+        && !equal(&label,b"capacity") && !equal(&label,b"vec_capacity")
+        && !equal(&label,b"vec_try_reserve") && !equal(&label,b"vec_new")
+        && !equal(&label,b"vec_push") && !equal(&label,b"vec_extend_from_slice")
+}
+
+pub fn valid(label: &[u8], model: &[u64]) -> bool {
+    item(&label) && model.len() == decoder::WORDS && model[0] <= 4
+        && decoder::valid_readouts(&model,model[0] as usize)
+}
+
+// The caller supplies a checked, pure function. Accept only a local name
+// or a qualified item, never an arbitrary expression or argument list.
+fn callback(path: &[u8], label: &[u8], probe: bool) -> bool {
+    if !lex::ident(&path,0) { return false; }
+    let end = lex::end(&path,0);
+    if end == path.len() {
+        if !item(&path) || equal(&path,&label) { return false; }
+        if !probe || !std::bytes::starts_with(&path,&label) { return true; }
+        return !equal(&path[label.len()..path.len()],b"_until")
+            && !equal(&path[label.len()..path.len()],b"_rows");
+    }
+    end+2 < path.len() && path[end] == 58 && path[end+1] == 58
+        && item(&path[end+2..path.len()])
+}
+
+fn fields(width: usize, channels: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,width+channels) { return None; }
+    for i in 0usize..(channels+width) {
+        let mut name: Vec<u8> = vec_new();
+        if i < channels {
+            if !append(&mut name,b"r") || !append_decimal(&mut name,i as u64) { return None; }
+        } else if !append(&mut name,b"x") || !append_decimal(&mut name,(i-channels) as u64) {
+            return None;
+        }
+        vec_push(&mut names,name);
+    }
+    Some(names)
+}
+
+// Use one ordering for declarations and calls. Seed values occupy the
+// row slots when entering a helper, before the first transition.
+fn args(out: &mut Vec<u8>, names: &[Vec<u8>], start: usize, seeds: usize,
+        types: bool) -> bool uses alloc {
+    for i in start..names.len() {
+        if i > start && !append(&mut out,b", ") { return false; }
+        if i < seeds {
+            if !append(&mut out,b"s") || !append_decimal(&mut out,i as u64) { return false; }
+        } else if !append(&mut out,&names[i]) { return false; }
+        if types && !append(&mut out,b": u8") { return false; }
+    }
+    true
+}
+
+fn header(out: &mut Vec<u8>, label: &[u8], suffix: &[u8]) -> bool uses alloc {
+    append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,&suffix)
+        && append(&mut out,b"(")
+}
+
+// Counted loops need only context arguments, without a table of row
+// bindings for a guard. Write their names directly into the buffer.
+pub fn context(out: &mut Vec<u8>, width: usize) -> bool uses alloc {
+    if width == 0 || width > 4 { return false; }
+    for i in 0usize..width {
+        if (i > 0 && !append(&mut out,b", ")) || !append(&mut out,b"x")
+            || !append_decimal(&mut out,i as u64) || !append(&mut out,b": u8") { return false; }
+    }
+    true
+}
+
+// A byte decoder predicts the length itself. A stream receives its
+// length from the graph or tree, so its length head can be unused.
+pub fn counted(label: &[u8], model: &[u64], byte: bool, array: bool, fallible: bool, optimize: bool)
+               -> Option<Vec<u8>> uses alloc {
+    if !valid(&label,&model) || (byte && !decoder::valid(&model,model[0] as usize)) { return None; }
+    let channels = model[1] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if !header(&mut out,&label,b"") || !context(&mut out,model[0] as usize)
+        || (!byte && !append(&mut out,b", count: usize"))
+        || !materialize::signature(&mut out,channels,array,fallible)
+        || (byte && !affine::length(&mut out,&model))
+        || !affine::initial(&mut out,&model)
+        || !materialize::known(&mut out,&model,array,fallible,optimize,byte) { return None; }
+    Some(out)
+}
+
+fn expression(kind: usize, rule: &[u64], path: &[u8], model: &[u64], names: &[Vec<u8>])
+              -> Option<Vec<u8>> uses alloc {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    if kind == SIMPLE { return threshold::expression(&rule,width,channels,&names); }
+    if kind != CALLBACK {
+        return source::expression(&rule,width,channels,kind == LEARNED,&names,b"k");
+    }
+    let mut call = std::bytes::copy(&path)?;
+    if !append(&mut call,b"(") || !args(&mut call,&names,0,0,false)
+        || !append(&mut call,b", k)") { return None; }
+    Some(call)
+}
+
+fn analytic(kind: usize, rule: &[u64], model: &[u64]) -> bool {
+    if kind == SIMPLE { return guard::stride(&model,&rule) != None; }
+    kind != CALLBACK && plan::indexed(&rule,&model,kind == LEARNED)
+}
+
+fn until(kind: usize, rule: &[u64], model: &[u64], names: &[Vec<u8>])
+         -> Option<Vec<u8>> uses alloc {
+    if kind == SIMPLE { return threshold::count(&rule,&model,&names,b"limit"); }
+    source::count(&rule,&model,kind == LEARNED,&names,b"limit")
+}
+
+// A pure callback can be replayed. If a 1024-row scan is inconclusive,
+// restart with incremental allocation even for a machine-sized budget.
+fn scan(out: &mut Vec<u8>, model: &[u64], test: &[u8]) -> bool uses alloc {
+    materialize::current(&mut out,model[1] as usize)
+        && append(&mut out,b"let mut k = 0usize;\nwhile k < limit && k < 1024\ninvariant k <= limit\ndecreases limit - k {\nif ")
+        && append(&mut out,&test) && append(&mut out,b" { break; }\n")
+        && materialize::advance(&mut out,&model) && append(&mut out,b"k += 1;\n}\nk\n")
+}
+
+pub fn stopped(label: &[u8], model: &[u64], kind: usize, rule: &[u64], path: &[u8],
+               steps: bool, array: bool, fallible: bool, optimize: bool)
+               -> Option<Vec<u8>> uses alloc {
+    if !valid(&label,&model) || kind > CALLBACK { return None; }
+    let probe = optimize && kind == CALLBACK && decoder::indexable(&model);
+    if kind == CALLBACK {
+        if rule.len() != 0 || !callback(&path,&label,probe) { return None; }
+    } else if path.len() != 0 { return None; }
+    let channels = model[1] as usize;
+    let names = fields(model[0] as usize,channels)?;
+    let exact = optimize && analytic(kind,&rule,&model);
+    let mut out: Vec<u8> = vec_new();
+    if exact || probe {
+        let seeds = if probe { channels } else { 0usize };
+        if !header(&mut out,&label,b"_until") || !args(&mut out,&names,0,seeds,true)
+            || !append(&mut out,b", limit: usize) -> usize {\n") { return None; }
+        if exact {
+            let body = until(kind,&rule,&model,&names)?;
+            if !append(&mut out,&body) { return None; }
+        } else {
+            let call = expression(kind,&rule,&path,&model,&names)?;
+            if !scan(&mut out,&model,&call) { return None; }
+        }
+        if !append(&mut out,b"\n}\n") { return None; }
+    }
+    if probe {
+        if !header(&mut out,&label,b"_rows") || !args(&mut out,&names,0,channels,true)
+            || !append(&mut out,b", count: usize")
+            || !materialize::signature(&mut out,channels,array,fallible)
+            || !materialize::known(&mut out,&model,array,fallible,true,false) { return None; }
+    }
+    if !header(&mut out,&label,b"") || !args(&mut out,&names,channels,0,true)
+        || (steps && !append(&mut out,b", limit: usize"))
+        || !materialize::signature(&mut out,channels,array,fallible) { return None; }
+    if !steps && (!append(&mut out,b"let limit = ")
+        || !append_decimal(&mut out,sequence::DEFAULT_LIMIT as u64)
+        || !append(&mut out,b"usize;\n")) { return None; }
+    if !affine::initial(&mut out,&model) { return None; }
+    if exact || probe {
+        if !append(&mut out,b"let count = ") || !append(&mut out,&label)
+            || !append(&mut out,b"_until(") || !args(&mut out,&names,0,channels,false)
+            || !append(&mut out,b", limit);\n") { return None; }
+    }
+    if probe && (!append(&mut out,b"if count < 1024 || count == limit { return ")
+        || !append(&mut out,&label) || !append(&mut out,b"_rows(")
+        || !args(&mut out,&names,0,channels,false) || !append(&mut out,b", count); }\n")) {
+        return None;
+    }
+    if exact {
+        if !materialize::known(&mut out,&model,array,fallible,true,false) { return None; }
+    } else {
+        let test = expression(kind,&rule,&path,&model,&names)?;
+        if !materialize::incremental(&mut out,&model,&test,array,fallible) { return None; }
+    }
+    Some(out)
+}

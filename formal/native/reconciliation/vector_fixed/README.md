@@ -6,7 +6,7 @@ frozen executable. The script uses short excerpts which reproduce
 the required statements, field names and control flow. They are
 inputs to a reader. They are never compiled, linked or executed.
 
-The [trial driver](../closure_vector.py) loads the pinned Sail tree,
+The [trial driver](../fixed_closure/README.md) loads the pinned Sail tree,
 runtime and two model variants. It asks `functions` for the names of
 the 17 required C definitions, reads those definitions from each model,
 then calls the native reader.

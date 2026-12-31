@@ -55,11 +55,16 @@ pub struct Current {
     // Managed slots released at the exit.
     pub owned: Vec<u64>,
     // Sites whose bounds the enclosing loop guard has checked.
+    // Only in_range[range_from..range_to] applies to the current loop.
     pub in_range: Vec<u64>,
+    pub range_from: usize,
+    pub range_to: usize,
     // Enclosing loops with goto targets: site, breaks, continues.
     pub loops: Vec<u64>,
     // Pending actions of the statement emitter.
     pub todo: Vec<u64>,
+    // How often each slot is read, in release builds only.
+    pub reads: Vec<u64>,
     // Statement site plus one of the one inferred unrolled loop.
     pub inferred: u64,
     // The function has only 0.1 shapes.
@@ -71,9 +76,19 @@ pub struct Current {
     pub fold: bool,
 }
 
+// Instruction scheduling, apart from the ABI of a platform.
+pub const PORTABLE: u64 = 0;
+pub const ARM64: u64 = 1;
+pub const METAL: u64 = 2;
+
+// The masks seen in the current block, see cg_mask. `ty` is a type plus one.
+pub struct Masks { pub ty: u64, pub inputs: Vec<u64>, pub values: Vec<u64>, pub list: u64, pub next: usize }
+
 pub struct Unit {
     pub t: Text,
     pub ty: Types,
+    pub tune: u64,
+    pub mask: Masks,
     pub release: bool,
     pub library: bool,
     pub profile_02: bool,
@@ -88,6 +103,20 @@ pub struct Unit {
     // function, a slot and its table plus one.
     pub tables: Vec<u64>,
     pub bound: Vec<u64>,
+    pub reuse: cg_memo::Reuse,
+    // The known algorithm of each function, see cg_known, and which fixed
+    // implementations the program uses.
+    pub known: Vec<u64>,
+    pub utf8: bool,
+    pub crc64: bool,
+    pub crc16: bool,
+    pub sha256: bool,
+    // Bulk loop kernels: a key, a name and a text each. Then whether one of
+    // them runs in groups, on workers or with signed shifts.
+    pub kernels: Vec<u64>,
+    pub kernel_groups: bool,
+    pub kernel_workers: bool,
+    pub kernel_shifts: bool,
     pub layout: Layout,
     pub extra: Extra,
     pub cur: Current,
@@ -105,9 +134,12 @@ pub struct Unit {
 
 pub fn unit(p: &image::Image, release: bool, library: bool) -> Unit uses alloc {
     Unit {
-        t: cg_text::text(), ty: cg_types::types(&p), release: release, library: library, profile_02: false,
+        t: cg_text::text(), ty: cg_types::types(&p), tune: PORTABLE,
+        mask: Masks { ty: 0, inputs: vec_new(), values: vec_new(), list: 0, next: 0 },
+        release: release, library: library, profile_02: false,
         code: vec_new(), depth: 0, declarations: vec_new(),
         definitions: vec_new(), helpers: vec_new(), integer_text: vec_new(), tables: vec_new(), bound: vec_new(),
+        reuse: cg_memo::none(), known: vec_new(), utf8: false, crc64: false, crc16: false, sha256: false, kernels: vec_new(), kernel_groups: false, kernel_workers: false, kernel_shifts: false,
         layout: Layout {
             names: vec_new(), active: vec_new(), defined: vec_new(), equalities: vec_new(), tagged: vec_new(),
             wide: false, big: false, atomics: false, restrict: false,
@@ -120,7 +152,7 @@ pub fn unit(p: &image::Image, release: bool, library: bool) -> Unit uses alloc {
         },
         cur: Current {
             f: 0, index: 0, fixed: vec_new(), bounded: vec_new(), tables: vec_new(), targets: vec_new(),
-            owned: vec_new(), in_range: vec_new(), loops: vec_new(), todo: vec_new(), inferred: 0, plain: true,
+            owned: vec_new(), in_range: vec_new(), range_from: 0, range_to: 0, loops: vec_new(), todo: vec_new(), reads: vec_new(), inferred: 0, plain: true,
             route: 0, route_dst: 0, route_src: 0, fold: false,
         },
         standalone: false, owned_stdin: false, decimal_plain: false, decimal_byte: false,
@@ -147,8 +179,17 @@ pub fn push(list: &mut Vec<u64>, v: u64) uses alloc {
     assert ok;
     vec_push(&mut list,v);
 }
+pub fn pop(list: &mut Vec<u64>) {
+    let last = list.len()-1;
+    let gone = vec_remove(&mut list,last);
+}
 pub fn has(list: &[u64], v: u64) -> bool {
     for i in 0usize..list.len() { if list[i] == v { return true; } }
+    false
+}
+// Whether a guard on entry to the current loop proves a site.
+pub fn ranged(u: &Unit, site: u64) -> bool {
+    for i in u.cur.range_from..u.cur.range_to { if u.cur.in_range[i] == site { return true; } }
     false
 }
 // Make `list` a table of n zeros.

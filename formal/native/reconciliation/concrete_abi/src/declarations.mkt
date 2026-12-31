@@ -1,0 +1,223 @@
+// Declaration syntax follows the generated C preamble and the original
+// Sail inputs in compiler order. No filenames or cached types are trusted.
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_fields::split_ranges;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_pool::Pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+
+struct Tables {
+    enums: Vec<u8>,
+    structs: Vec<u8>,
+    globals: Vec<u8>,
+    registers: Vec<u8>,
+    fields: Vec<u8>,
+    signatures: Vec<u8>,
+    seen: Pool,
+    widths: Vec<u8>,
+}
+
+fn skip(text: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < text.len() && (text[i] == 32 || (text[i] >= 9 && text[i] <= 13))
+        decreases text.len()-i
+    { i += 1; }
+    i
+}
+
+fn enumerators(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let parts = split_ranges(&text,b", ")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if parts[i].start >= parts[i].end || parts[i].end > text.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = std::json_string::encode(&text[parts[i].start..parts[i].end])?;
+        put(&mut out,&name);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn global(t: &mut Tables, row: &[u8]) -> Option<()> uses alloc {
+    if row.len() < 5 || row[row.len()-1] != 59 || row[0] == 32 || row[0] == 9 { return Some(()); }
+    let mut offset = 0usize;
+    for i in 0usize..3usize {
+        let tok = match identifier(&row,offset) { Some(part) => part, None => { return Some(()); }, };
+        if tok.start != offset || tok.end >= row.len() { return Some(()); }
+        if i > 0 && offset > 0 && offset < tok.end && tok.end-offset >= 2 &&
+           row[offset] == 122 && tok.end == row.len()-1 {
+            let ok = add(&mut t.globals,&row[offset..tok.end],&row[0..offset-1],true);
+            return ok;
+        }
+        if row[tok.end] != 32 { break; }
+        offset = tok.end+1;
+    }
+    Some(())
+}
+
+fn c_row(t: &mut Tables, data: &[u8], end: usize) -> Option<()> uses alloc {
+    if end > data.len() { return None; }
+    global(&mut t,&data[0..end])?;
+    let tag = starts_with(&data,b"enum z");
+    if !tag && !starts_with(&data,b"struct z") { return Some(()); }
+    let a = if tag { 5usize } else { 7usize };
+    let key = identifier(&data,a)?;
+    let b = key.end;
+    if a >= b || b > end || end-b < 2 || !starts_with(&data[b..end],b" {") { return Some(()); }
+    let stop = find(&data,b"}",b+2);
+    if stop <= b+2 || stop >= data.len() || data.len()-stop < 2 || data[stop+1] != 59 { return Some(()); }
+    if tag {
+        if stop-b <= 4 || data[b+2] != 32 || data[stop-1] != 32 { return Some(()); }
+        let names = enumerators(&data[b+3..stop-1])?;
+        add(&mut t.enums,&data[a..b],&names,false)?;
+    } else {
+        add(&mut t.structs,&data[a..b],&data[b+2..stop],true)?;
+    }
+    Some(())
+}
+
+fn field_end(text: &[u8], start: usize) -> usize {
+    let mut b = start;
+    while b < text.len() && text[b] != 44 && text[b] > 32
+        decreases text.len()-b
+    { b += 1; }
+    b
+}
+
+fn fields(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let key = match identifier(&text,i) { Some(part) => part, None => { break; }, };
+        if key.start < i || key.start >= key.end || key.end > text.len() { return None; }
+        i = key.end;
+        let colon = skip(&text,i);
+        if colon >= text.len() || text[colon] != 58 { continue; }
+        let a = skip(&text,colon+1);
+        let b = field_end(&text,a);
+        if b > i && b > a && b <= text.len() {
+            add(&mut out,&text[key.start..key.end],&text[a..b],true)?;
+            i = b;
+        }
+    }
+    object(&out)
+}
+
+fn signature(t: &mut Tables, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let colon = skip(&data,0);
+    if colon >= data.len() || data[colon] != 58 { return Some(()); }
+    let a = skip(&data,colon+1);
+    if a > data.len() { return None; }
+    let mut b = find(&data,b"\n",a);
+    while b < data.len() && data.len()-b >= 3 && (data[b+1] == 32 || data[b+1] == 9) && data[b+2] != 10
+        decreases data.len()-b
+    {
+        let next = find(&data,b"\n",b+1);
+        if next <= b { return None; }
+        b = next;
+    }
+    if b < a || b > data.len() { return None; }
+    let text = std::source_text::words(&data[a..b])?;
+    // Identical declarations can occur in multiple files. Keep one and
+    // let object() reject different declarations of the same name.
+    let entry = std::template::render_two(b"@0@ @1@",&key,&text)?;
+    let n = size(&t.seen);
+    let id = intern(&mut t.seen,&entry)?;
+    if id == n { add(&mut t.signatures,&key,&text,true)?; }
+    Some(())
+}
+
+fn sail_row(t: &mut Tables, data: &[u8], end: usize, bank: bool) -> Option<()> uses alloc {
+    if end > data.len() { return None; }
+    let a = if starts_with(&data,b"register ") { 9usize }
+        else if starts_with(&data,b"bitfield ") { 9usize }
+        else if starts_with(&data,b"type ") { 5usize }
+        else if starts_with(&data,b"struct ") { 7usize }
+        else if !bank && starts_with(&data,b"val ") { 4usize }
+        else { return Some(()); };
+    let name = match identifier(&data,a) { Some(part) => part, None => { return Some(()); }, };
+    let b = name.end;
+    if name.start != a || a >= b || b > end { return Some(()); }
+    if a == 4 { return signature(&mut t,&data[a..b],&data[b..data.len()]); }
+    if a == 7 {
+        if !starts_with(&data[b..end],b" = {") || end-b < 4 { return Some(()); }
+        let stop = find(&data,b"}",b+4);
+        if stop > b+4 && stop < data.len() {
+            let info = fields(&data[b+4..stop])?;
+            add(&mut t.fields,&data[a..b],&info,false)?;
+        }
+    } else if data[0] == 114 {
+        if end-b > 3 && starts_with(&data[b..end],b" : ") {
+            add(&mut t.registers,&data[a..b],&data[b+3..end],true)?;
+        }
+    } else if end-b > 9 && (starts_with(&data[b..end],b" : bits(") || starts_with(&data[b..end],b" = bits(")) {
+        let stop = find(&data,b")",b+8);
+        if stop > b+8 && stop < end {
+            match std::decimal::parse_u64(&data[b+8..stop]) {
+                Some(width) => { std::json_members::add_unsigned(&mut t.widths,&data[a..b],width)?; },
+                None => {},
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn extract(c: &[u8], sail: &[u8], bank: bool) -> Option<Vec<u8>> {
+    let mut t = Tables { enums:vec_new(),structs:vec_new(),globals:vec_new(),registers:vec_new(),
+        fields:vec_new(),signatures:vec_new(),seen:std::byte_pool::pool(),widths:vec_new() };
+    let mut i = 0usize;
+    while i < c.len()
+        decreases c.len()-i
+    {
+        let part = line(&c,i)?;
+        if part.end < i || part.end > c.len() || part.next <= i { return None; }
+        c_row(&mut t,&c[i..c.len()],part.end-i)?;
+        i = part.next;
+    }
+    i = 0;
+    while i < sail.len()
+        decreases sail.len()-i
+    {
+        let part = line(&sail,i)?;
+        if part.end < i || part.end > sail.len() || part.next <= i { return None; }
+        sail_row(&mut t,&sail[i..sail.len()],part.end-i,bank)?;
+        i = part.next;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let enums = object(&t.enums)?;
+    let structs = object(&t.structs)?;
+    let globals = object(&t.globals)?;
+    let registers = object(&t.registers)?;
+    let widths = object(&t.widths)?;
+    let structures = object(&t.fields)?;
+    add(&mut out,b"enums",&enums,false)?;
+    if !bank { add(&mut out,b"fields",&structures,false)?; }
+    add(&mut out,b"globals",&globals,false)?;
+    add(&mut out,b"registers",&registers,false)?;
+    add(&mut out,b"structs",&structs,false)?;
+    if bank {
+        let names = std::json_object::index(&structures,0)?;
+        let pos = std::json_object::get(&names,b"TMState")?;
+        std::json_members::add_value(&mut out,b"transaction",&structures,pos)?;
+    } else {
+        let vals = object(&t.signatures)?;
+        add(&mut out,b"vals",&vals,false)?;
+    }
+    add(&mut out,b"widths",&widths,false)?;
+    let data = std::template::render_one(b"{@0@}\n",&out)?;
+    if data.len() < 3 { return None; }
+    Some(data)
+}

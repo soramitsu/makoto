@@ -33,6 +33,13 @@ supports the following operations.
   `0.cert`, `1.cert`, ... in question order.
 * `verify-ordered` takes the same arguments and compares the entire
   export byte for byte. Both commands print the target and build.
+* `stage-core NAME CORE ZIP DIR` exports the same ordered files from the
+  archive without a question observer. It checks the Core identity,
+  package, Windows profile, rule version, summary, unique IDs and
+  witness bindings. The order comes from the Ofuda. Lean checks that
+  order against the goals it regenerates from the source.
+* `verify-core` takes the same arguments and compares every exported
+  file with the archive. Both modes print the target and build tag.
 * `suite FILE` consumes ordered JSON rows of the form
   `[name,[target,build],bodyCount]`. It requires all 15 programs from one
   target and build and emits the expected verdict for each and the body
@@ -76,3 +83,145 @@ about sequence lengths. Exhausted searches, other selectors and missing
 interval evidence remain open on this path. Rules v1 additionally retain
 internal call laws. The audit does not replace the matching release
 verifier or establish the remaining scheduler obligations.
+
+## Paired Windows builds
+
+The Windows comparison job runs the following staging command on the
+reviewed and provider directories from the same workflow attempt. Each
+directory contains `x86_64` and `aarch64` subdirectories. Use the matching
+release executables for `KAMOTSU` and `MAKOTOC`.
+
+```sh
+audit=formal/lean/audit/S1
+sh "$audit/windows_receipts.sh" --stage-pair --work /tmp/windows-stage \
+  --reviewed "$reviewed" --provider "$provider"
+```
+
+Staging emits the Core of all 15 programs once, checks each archive and
+compares the build tags within each architecture. It verifies the exported
+files against the archives a second time. This step does not run Lean.
+
+For the proof, supply the trusted `task-levels` tree from the same sources,
+including the generated Echo rows and package definitions. The replay
+rebuilds the dependency list with the Makoto layer planner and compares
+the source files before using the corresponding checked Lean objects.
+
+```sh
+sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair \
+  --inputs /tmp/windows-stage/inputs --checked "$levels" \
+  --reviewed "$reviewed" --provider "$provider"
+```
+
+To test the contracts independently of the archives, use the same
+trusted tree and only the staged Core JSON files. This mode rebuilds
+the import list for the [source theorem](../../lean/audit/S1/DataCarrierWindows.lean).
+The checker reuses verified Lean objects only after comparing their
+sources with the current tree. The check requires no archive reader,
+prelude file, printed Ukehi goals or certificates.
+
+```sh
+sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core \
+  --inputs /tmp/windows-stage/inputs --checked "$levels"
+```
+
+The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
+lists the public and typed counts for each package. Typed counts include
+the five internal rows. The probe rejects a false transfer result that
+still generates the same number of claims. It also checks wrong proof
+routes, trailing input and a truncated file. Run the paired check for
+release provenance.
+
+[The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
+requires both target headers and the same regenerated claims.
+[The source theorem](../../lean/audit/S1/HostMixedShutdownWindowsSource.lean)
+states the implication from those goals to certification. The expected
+report fixes the package order and all 847 claim pairs. Empty task lists
+admit all drivers. Echo's entry at slot 10 uses the verified reference
+service. The theorem is restricted to accepted programs and drivers.
+[The joint theorem](../../lean/audit/S1/HostFuelWindows.lean)
+uses the same entry, spawn targets and lock callbacks to replay
+cooperative task controls. For a step budget of `B` it locates
+the first terminal answer within `8 * B + 3` answers, preserving
+the whole state under any further answers. The cases include
+deadlock and rejected operations. This is a model of task control.
+It does not establish that Windows follows the model. The probe
+uses a scan depth of 64. It rejects a missing Echo entry, a missing
+worker body and zero scan depth.
+
+[Timed replay](../../lean/audit/S1/HostTypedClockPrefixWindows.lean)
+imports the same paired checker. It covers completed host calls,
+resource refusal with a live execution prefix and the distinct
+service handoff. A scheduler conflict at a sleep is explicit.
+Use [the Files probe](../../lean/audit/S1/HostTypedClockPrefixProbe.lean)
+to check the fuel, step and depth boundaries.
+
+The paired replay also checks the [Core, ordered base and certificate
+digests](../../lean/audit/S1/HostTypedBindingsPair.lean), compares the
+two build labels across the suite and runs the [constructor and launch
+check](../../lean/audit/S1/HostTypedDetachWindows.lean) at the residual
+entry. [The entry theorem](../../lean/audit/S1/HostTypedReleaseMain.lean)
+uses the entry selected by Core. For both targets the reader compares
+the prelude to `formal/lean/Makoto/Prelude.lean` and checks the rendered
+definitions and goal statements against their release labels.
+
+[The paired rule](../../lean/audit/S1/HostTypedProgramRelease.lean)
+checks the [source rule](../../lean/audit/S1/HostTypedProgram.lean)
+on those bytes. It checks frame preservation, variable scope and
+the interpretation of the claims, including the 13 Ledger questions
+with logical sequences. Run the transfer and scope tests in the
+staged directory with the checked modules on `LEAN_PATH`.
+[The execution check](../../lean/audit/S1/HostTypedMeaningProgram.lean)
+uses the same definitions for calls in executable contracts. The
+[shared-state proof](../../lean/audit/S1/HostTypedSharedMain.lean)
+keeps the two worker handles connected to the published cells.
+[The strict check](../../lean/audit/S1/HostTypedStrict.lean) also
+requires the actual field comparisons in the five Echo clauses.
+[The index check](../../lean/audit/S1/HostTypedIndexed.lean)
+uses call arguments and the returned store. It checks the bounded
+reads in each executable clause and preserves the lengths of the
+exclusive slices. The [definition check](../../lean/audit/S1/HostTypedReadProgram.lean)
+also checks guards on the active paths, including nonzero divisors,
+and bounds on updates and subranges. [The separate reader](../../lean/audit/S1/HostTypedSingleSource.lean)
+checks one archive at a time. Its probe takes the staging directory
+itself. Run these tests on the same inputs.
+
+```sh
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedMeaningPacketProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedCarrierScopeProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedMeaningExecutionProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedStatsProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedStreamProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSpansProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedHeightProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSpecProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedIndexProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandClosureProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedDemandRootProbe.lean" inputs
+lean -j1 -M6800 -s524288 -DwarningAsError=true --run \
+  "$audit/HostTypedSingleProbe.lean" .
+```
+For file, order, definition and entry controls, run the following in the staged
+directory with the same Lean environment.
+
+```sh
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedBindingsProbe.lean" inputs x86_64 aarch64
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedDefsProbe.lean" inputs x86_64 aarch64 Prelude.lean
+lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostTypedMainProbe.lean" inputs
+```
+Archive provenance and operator approval remain separate checks.

@@ -1,0 +1,171 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::bytes::equal;
+use std::json::is_value;
+use std::byte_fields::identifier;
+use std::byte_fields::split_ranges;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::json_value::member_offsets;
+use std::sha256::hex;
+
+fn mask(bits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = split_ranges(&bits,b", ")?;
+    if fields.len() != 32 { return None; }
+    let mut out = writer();
+    for i in 0usize..32 {
+        if i >= fields.len() { return None; }
+        let a = fields[i].start;
+        let b = fields[i].end;
+        if a >= b || b > bits.len() { return None; }
+        if equal(&bits[a..b],b"_") { put(&mut out,b"."); }
+        else if i >= 22 { return None; }
+        else if equal(&bits[a..b],b"bitzero") { put(&mut out,b"0"); }
+        else if equal(&bits[a..b],b"bitone") { put(&mut out,b"1"); }
+        else { return None; }
+    }
+    finish(out)
+}
+
+fn calls(doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let entries = array_offsets(&doc,field(&doc,pos,b"calls"))?;
+    if entries.len() != 4 { return None; }
+    for i in 0usize..4 {
+        if i >= entries.len() { return None; }
+        let pair = array_offsets(&doc,entries[i])?;
+        if pair.len() != 3 { return None; }
+        let size = digits(16u64 <<% (i as u32))?;
+        let terms = render_one(b"[\"d\",\"@0@\",\"intsize\",\"n\",\"op\",\"part\",\"rounding\",\"is_unsigned\"]",&size)?;
+        let c = render_one(b"\"INT64_C(@0@)\"",&size)?;
+        if !is_value(&doc,pair[0],&terms) || count(&doc,pair[1])? != 8 ||
+           !is_value(&doc,item(&doc,pair[1],1),&c) { return None; }
+    }
+    Some(())
+}
+
+fn locations(out: &mut Writer, text: &[u8], start: usize, end: usize) -> Option<()> uses alloc {
+    if start >= end || end > text.len() { return None; }
+    let token = b"throw(Error_Undefined())";
+    let mut pos = start;
+    for i in 0usize..6 {
+        if end > text.len() || pos >= end { return None; }
+        let at = find(&text[0..end],&token,pos);
+        if at >= end || at >= text.len() { return None; }
+        let line = occurrences(&text[0..at],b"\n");
+        if line >= 65535 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,line as u64 + 1);
+        pos = at+1;
+    }
+    if end > text.len() || find(&text[0..end],&token,pos) != end { return None; }
+    Some(())
+}
+
+fn clause(out: &mut Writer, src: &[u8], after_name: usize, key: &[u8],
+          tag: u64, body: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let sig = b" (Rd, Rn, opcode, rmode, ftype, sf) = {";
+    let header = b"\n\nfunction clause __DecodeA64_DataProcFPSIMD ((pc, ([";
+    if after_name >= src.len() || sig.len() > src.len()-after_name ||
+       !starts_with(&src[after_name..src.len()],&sig) { return None; }
+    let start = after_name+sig.len();
+    let brace = find(&src,b"\n}",start);
+    if start >= brace || brace >= src.len() || src.len()-brace < 2 { return None; }
+    let end = brace+2;
+    let digest = hex(&src[start..end]);
+    if !equal(&digest,&body) || header.len() > src.len()-end || !starts_with(&src[end..src.len()],&header) {
+        return None;
+    }
+    let left = end+header.len();
+    let right = find(&src,b"]",left);
+    if left >= right || right >= src.len() { return None; }
+    let bits = mask(&src[left..right])?;
+    let n = digits(tag)?;
+    let tail = render_two(&template,&n,&key)?;
+    if !starts_with(&src[right..src.len()],&tail) { return None; }
+    put(&mut out,b"[");
+    put(&mut out,&n);
+    put(&mut out,b",\"");
+    put(&mut out,&key);
+    put(&mut out,b"\",\"");
+    put(&mut out,&bits);
+    put(&mut out,b"\",[");
+    locations(&mut out,&src,start,end)?;
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn inventory(doc: &[u8], target: &[u8]) -> Option<std::json_object::Index> uses alloc {
+    let slots = member_offsets(&doc,0)?;
+    let mut n = 0usize;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let dst = string(&doc,field(&doc,slots[i].value,b"target"))?;
+        let key = string(&doc,slots[i].key)?;
+        let conversion = starts_with(&key,b"zdecode_") && ends_with(&key,b"_aarch64_instrs_float_convert_int");
+        if conversion != equal(&dst,&target) { return None; }
+        if conversion {
+            if n >= 14 { return None; }
+            n += 1;
+        }
+    }
+    if n != 14 { return None; }
+    std::json_object::index(&doc,0)
+}
+
+pub fn read(plan: &[u8], sites: &[u8], source: &[u8], sail: &[u8], tail: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 || tail.len() == 0 || tail[tail.len()-1] != 10 ||
+       find(&sail,b"function HaveFP16Ext() = true\n",0) == sail.len() { return None; }
+    let target = string(&plan,field(&plan,0,b"target"))?;
+    let body = string(&plan,field(&plan,0,b"body"))?;
+    let table = inventory(&sites,&target)?;
+    let mut names = std::byte_pool::pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let at = find(&source,b"function decode_",pos);
+        if at < pos || at >= source.len() { break; }
+        if source.len()-at <= 9 { return None; }
+        pos = at+9;
+        if at > 0 && source[at-1] != 10 { continue; }
+        let name = identifier(&source,pos)?;
+        if name.start != pos || name.end <= pos || name.end > source.len() { return None; }
+        if !ends_with(&source[pos..name.end],b"_aarch64_instrs_float_convert_int") { continue; }
+        let key = copy(&source[pos..name.end])?;
+        let id = std::byte_pool::intern(&mut names,&key)?;
+        if id != n || n >= 14 { return None; }
+        let encoded = std::source_text::replace_all(&key,b"z",b"zz")?;
+        let symbol = concat(b"z",&encoded)?;
+        let site = std::json_object::get(&table,&symbol)?;
+        let actual = string(&sites,field(&sites,site,b"target"))?;
+        if !equal(&actual,&target) { return None; }
+        calls(&sites,site)?;
+        if n > 0 { put(&mut out,b","); }
+        if tail.len() == 0 { return None; }
+        clause(&mut out,&source,name.end,&key,284+n as u64,&body,&tail[0..tail.len()-1])?;
+        n += 1;
+    }
+    if n != 14 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}

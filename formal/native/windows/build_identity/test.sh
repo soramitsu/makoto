@@ -5,9 +5,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
-    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
-    bin=$work/target/debug/build_identity
+    bin=$work/build_identity
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$bin" >&2
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -21,6 +21,22 @@ refuse() {
 }
 # Fixed bytes and argument order captured from the previous independent
 # manifest implementation. The host integration separately exercises gh.
+printf '%s' '{"inputs":false,"unsigned":false,"run_id":null,"attempt":null,"commit":null}' >flags
+test "$("$bin" arguments flags)" = ok
+jq '.inputs=true|.unsigned=true' flags >local
+test "$("$bin" arguments local)" = ok
+jq '.inputs=true|.run_id="123"|.attempt="2"|.commit="abc"' flags >remote
+test "$("$bin" arguments remote)" = ok
+for change in '.unsigned=true' '.attempt=""' '.commit="abc"'; do
+    jq "$change" flags >bad
+    refuse arguments bad
+    grep -q 'requires --inputs' log
+done
+for change in '.unsigned=true' '.run_id=null' '.attempt=""' '.commit=null'; do
+    jq "$change" remote >bad
+    refuse arguments bad
+    grep -q -- '--unsigned alone' log
+done
 ref=$here/reference.json
 jq '.manifest | del(.schema,.sha256)' "$ref" > build
 jq -cjS . build > expected-id

@@ -332,6 +332,8 @@ struct Spot {
     at: usize,
     ty: usize,
     length: usize,
+    // A scalar that is stored as a word, in a vector of narrow scalars.
+    wide: bool,
 }
 
 fn home(o: &Lower, l: usize) -> usize { o.homes[l * 2] as usize }
@@ -355,7 +357,7 @@ fn spot(o: &mut Lower, ty: usize, l: usize) -> Spot {
     let what = home(&o, l);
     let at = home_at(&o, l);
     if what != PAIR && what != POINTED && what != SLOT { let _ = stop(&mut o, BROKEN); }
-    return Spot { slot: what == SLOT, base: at, at: 0, ty: ty, length: if what == PAIR { at + 1 } else { NONE } };
+    return Spot { slot: what == SLOT, base: at, at: 0, ty: ty, length: if what == PAIR { at + 1 } else { NONE }, wide: false };
 }
 
 // The register with the address of a spot.
@@ -379,12 +381,12 @@ fn address(o: &mut Lower, x: Spot) -> usize uses alloc {
 fn direct(o: &mut Lower, x: Spot) -> Spot uses alloc {
     if !x.slot && x.at < LIMIT { return x; }
     let r = address(&mut o, x);
-    return Spot { slot: false, base: r, at: 0, ty: x.ty, length: x.length };
+    return Spot { slot: false, base: r, at: 0, ty: x.ty, length: x.length, wide: x.wide };
 }
 
 // Part of a spot, at bytes from its start.
 fn part(x: Spot, at: usize, ty: usize) -> Spot {
-    return Spot { slot: x.slot, base: x.base, at: x.at + at, ty: ty, length: NONE };
+    return Spot { slot: x.slot, base: x.base, at: x.at + at, ty: ty, length: NONE, wide: false };
 }
 
 // Read a scalar into d.
@@ -402,7 +404,9 @@ fn load(o: &mut Lower, ty: usize, x: Spot) -> usize uses alloc {
 
 fn store(o: &mut Lower, x: Spot, r: usize) uses alloc {
     let y = direct(&mut o, x);
-    emit(&mut o, b"store", y.base, y.at, r);
+    let mut whole = r;
+    if y.wide { whole = compute(&mut o, b"castw", core::U64, r, NONE); }
+    emit(&mut o, b"store", y.base, y.at, whole);
 }
 
 // Copy a value that is not a scalar.
@@ -436,13 +440,14 @@ fn length_of(o: &mut Lower, c: &Core, x: Spot) -> usize uses alloc {
     return load(&mut o, core::U64, at);
 }
 
-// Element i of the elements at the address in a register.
-fn element(o: &mut Lower, c: &Core, first: usize, i: usize, ty: usize) -> Spot uses alloc {
+// Element i of a value of type of, whose elements start at the address in
+// a register.
+fn element(o: &mut Lower, c: &Core, first: usize, i: usize, of: usize) -> Spot uses alloc {
     let r = fresh(&mut o, ADDRESS);
-    let size = extent::size(&c, ty);
+    let size = extent::stride(&c, of);
     if size >= LIMIT { let _ = stop(&mut o, LARGE); }
     emit_long(&mut o, b"index", r, first, i, size);
-    return Spot { slot: false, base: r, at: 0, ty: ty, length: NONE };
+    return Spot { slot: false, base: r, at: 0, ty: core::element(&c, of), length: NONE, wide: extent::wide(&c, of) };
 }
 
 // The storage that a place names, or the slice that it lends.
@@ -463,10 +468,11 @@ fn locate(o: &mut Lower, c: &Core, f: usize, p: usize) -> Spot uses alloc {
             x = part(x, at, core::field_type(&c, d, a));
         } else {
             let first = elements(&mut o, &c, x);
-            let ty = core::element(&c, x.ty);
             let lo = scalar(&mut o, a);
-            x = element(&mut o, &c, first, lo, ty);
+            x = element(&mut o, &c, first, lo, x.ty);
             if what == core::RANGE {
+                // The elements of a slice are next to each other.
+                if x.wide { let _ = stop(&mut o, BROKEN); }
                 let hi = scalar(&mut o, core::step_b(&c, p, i));
                 x.length = compute(&mut o, b"subw", core::U64, hi, lo);
             }
@@ -713,7 +719,6 @@ fn is_zero(o: &Lower, c: &Core, a: usize) -> bool {
 
 fn repeat_element(o: &mut Lower, c: &Core, f: usize, x: usize, to: Spot) uses alloc {
     let count = core::array_length(&c, to.ty);
-    let ty = core::element(&c, to.ty);
     let value = core::lhs(&c, x);
     if count == 0 { return; }
     if is_zero(&o, &c, value) { clear(&mut o, to, extent::size(&c, to.ty)); return; }
@@ -725,7 +730,7 @@ fn repeat_element(o: &mut Lower, c: &Core, f: usize, x: usize, to: Spot) uses al
     let first = address(&mut o, to);
     jump(&mut o, head);
     start(&mut o, head);
-    let item = element(&mut o, &c, first, i, ty);
+    let item = element(&mut o, &c, first, i, to.ty);
     write(&mut o, &c, f, item, value);
     emit(&mut o, b"addw", i, i, one);
     let on = compute(&mut o, b"lt", core::BOOL, i, end);
@@ -744,7 +749,7 @@ fn release(o: &mut Lower, c: &Core, x: Spot) uses alloc {
         let first = load(&mut o, ADDRESS, y);
         if core::owned(&c, inner) {
             let count = length_of(&mut o, &c, y);
-            release_each(&mut o, &c, first, count, inner);
+            release_each(&mut o, &c, first, count, ty);
         }
         runtime(&mut o, NONE, b"free");
         field(&mut o, first);
@@ -777,9 +782,10 @@ fn release(o: &mut Lower, c: &Core, x: Spot) uses alloc {
     }
     let first = address(&mut o, x);
     let count = known(&mut o, core::U64, core::array_length(&c, ty));
-    release_each(&mut o, &c, first, count, core::element(&c, ty));
+    release_each(&mut o, &c, first, count, ty);
 }
 
+// Release the elements of a value of type ty.
 fn release_each(o: &mut Lower, c: &Core, first: usize, count: usize, ty: usize) uses alloc {
     let head = label(&mut o);
     let body = label(&mut o);
@@ -854,6 +860,8 @@ fn lend(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, i: usize, sliced:
     let y = locate(&mut o, &c, f, a);
     if o.why != 0 { return Loan { first: 0, length: NONE }; }
     if !sliced { return Loan { first: address(&mut o, y), length: NONE }; }
+    // The elements of a slice are next to each other.
+    if extent::wide(&c, y.ty) { let _ = stop(&mut o, BROKEN); }
     let first = elements(&mut o, &c, y);
     return Loan { first: first, length: length_of(&mut o, &c, y) };
 }
@@ -867,7 +875,7 @@ fn pass(o: &mut Lower, c: &Core, f: usize, a: usize) -> usize uses alloc {
     if simple(&c, ty) { return register(&mut o, &c, f, a); }
     let x = spot(&mut o, ty, l);
     if core::operand_kind(&c, a) == core::MOVE || !core::local_mutable(&c, f, l) { return address(&mut o, x); }
-    let copied = Spot { slot: true, base: add_slot(&mut o, extent::size(&c, ty)), at: 0, ty: ty, length: NONE };
+    let copied = Spot { slot: true, base: add_slot(&mut o, extent::size(&c, ty)), at: 0, ty: ty, length: NONE, wide: false };
     transfer(&mut o, &c, copied, x);
     return address(&mut o, copied);
 }
@@ -997,8 +1005,9 @@ fn helper(o: &mut Lower, size: usize) -> usize uses alloc {
 
 fn vector(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, g: usize) uses alloc {
     let p = core::arg(&c, x, 0);
-    let ty = core::element(&c, core::place_type(&c, f, p));
-    let size = extent::size(&c, ty);
+    let of = core::place_type(&c, f, p);
+    let ty = core::element(&c, of);
+    let size = extent::stride(&c, of);
     let there = locate(&mut o, &c, f, p);
     if o.why != 0 { return; }
     let l = core::dst(&c, x);
@@ -1018,7 +1027,7 @@ fn vector(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, g: usize) uses 
         state(&mut o);
         emit(&mut o, b"bounds", i, count, NONE);
         let first = load(&mut o, ADDRESS, v);
-        let item = element(&mut o, &c, first, i, ty);
+        let item = element(&mut o, &c, first, i, of);
         let d = home_at(&o, l);
         if home(&o, l) == HELD { load_to(&mut o, d, item); }
         else {
@@ -1046,7 +1055,7 @@ fn vector(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, g: usize) uses 
         state(&mut o);
         emit(&mut o, b"bounds", count, room, NONE);
         let first = load(&mut o, ADDRESS, v);
-        let item = element(&mut o, &c, first, count, ty);
+        let item = element(&mut o, &c, first, count, of);
         write(&mut o, &c, f, item, core::arg(&c, x, 1));
         let one = known(&mut o, core::U64, 1);
         let more = compute(&mut o, b"addw", core::U64, count, one);
@@ -1060,7 +1069,7 @@ fn vector(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, g: usize) uses 
     let fits = compute(&mut o, b"le", core::BOOL, loan.length, left);
     check(&mut o, fits, IN_BOUNDS);
     let first = load(&mut o, ADDRESS, v);
-    let end = element(&mut o, &c, first, count, ty);
+    let end = element(&mut o, &c, first, count, of);
     let unit = known(&mut o, core::U64, size);
     let bytes = compute(&mut o, b"mulw", core::U64, loan.length, unit);
     runtime(&mut o, NONE, b"memcpy");
@@ -1221,6 +1230,8 @@ fn correct(o: &mut Lower, first: usize, words: usize, k: usize, sign: usize, y: 
 }
 
 fn product(o: &mut Lower, x: &Number, y: &Number, bits: usize) -> Number uses alloc {
+    // The shifts below need a position, though they cannot fault.
+    state(&mut o);
     let words = (bits + 63) / 64;
     let first = fresh_words(&mut o, words);
     let mut i: usize = 0;
@@ -1305,10 +1316,10 @@ fn lift(o: &mut Lower, ty: usize, r: usize) -> Number uses alloc {
 fn whole(o: &mut Lower, c: &Core, f: usize, e: usize) -> Spot uses alloc {
     let what = core::spec_kind(&c, e);
     let ty = core::spec_type(&c, e);
-    let none = Spot { slot: false, base: 0, at: 0, ty: ty, length: NONE };
+    let none = Spot { slot: false, base: 0, at: 0, ty: ty, length: NONE, wide: false };
     if what == core::SPEC_LOCAL { return spot(&mut o, ty, core::spec_a(&c, e)); }
     if what == core::SPEC_RESULT && o.hidden != NONE {
-        return Spot { slot: false, base: o.hidden, at: 0, ty: ty, length: NONE };
+        return Spot { slot: false, base: o.hidden, at: 0, ty: ty, length: NONE, wide: false };
     }
     if what == core::SPEC_FIELD {
         let a = core::spec_a(&c, e);
@@ -1330,7 +1341,7 @@ fn item_of(o: &mut Lower, c: &Core, f: usize, e: usize) -> Spot uses alloc {
     state(&mut o);
     emit(&mut o, b"bounds", at, count, NONE);
     let first = elements(&mut o, &c, x);
-    return element(&mut o, &c, first, at, core::spec_type(&c, e));
+    return element(&mut o, &c, first, at, x.ty);
 }
 
 // The one word of a number. Fault if it needs more or is negative.
@@ -1788,7 +1799,7 @@ fn select(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize) uses alloc {
     let join = label(&mut o);
     let mut value: usize = 0;
     let mut tag = ty;
-    let mut from = Spot { slot: false, base: 0, at: 0, ty: ty, length: NONE };
+    let mut from = Spot { slot: false, base: 0, at: 0, ty: ty, length: NONE, wide: false };
     if simple(&c, ty) { value = register(&mut o, &c, f, a); }
     else if what == core::OPTION || what == core::ENUM {
         let there = spot(&mut o, ty, l);
@@ -1868,7 +1879,7 @@ fn leave(o: &mut Lower, c: &Core, f: usize, x: usize) uses alloc {
     let mut r = NONE;
     if a != NONE {
         if o.hidden != NONE {
-            let to = Spot { slot: false, base: o.hidden, at: 0, ty: core::func_ret(&c, f), length: NONE };
+            let to = Spot { slot: false, base: o.hidden, at: 0, ty: core::func_ret(&c, f), length: NONE, wide: false };
             write(&mut o, &c, f, to, a);
         } else { r = register(&mut o, &c, f, a); }
     }

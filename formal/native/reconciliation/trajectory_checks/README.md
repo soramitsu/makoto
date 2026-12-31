@@ -5,7 +5,7 @@ Use Kamotsu built from this checkout. From the repository root, run
 ```sh
 d=formal/native/reconciliation
 sh "$d/trajectory_checks/test.sh"
-python3 -OB "$d/trajectory.py" --controls
+sh "$d/trajectory.sh" --controls
 ```
 
 The portable test supplies synthetic files for the 33 checkpoints and
@@ -25,7 +25,15 @@ file. It checks the hashes of the two sets of dependency reports and
 requires the seven complete theorem names and axiom lists. It also
 selects the control inputs and checks each observed verdict in order.
 
-The [observer](../trajectory.py) handles the bounded regular file reads,
-supplies the expected hashes, runs Lean and collects results. Tests use
-synthetic checkpoints and reports with separate hashes. Running the
-control checks alone does not authenticate a retained archive.
+[Source assembly](src/generation.mkt) consumes the authenticated retail
+base, the local Lean modules and three streams of proposed sources.
+`std::lean_sources::proposals` checks the record boundaries, names and
+UTF-8. Assembly rejects overlapping modules and requires every new module
+in the import closure. The published file contains only the base trajectory.
+The separately pinned direct handlers are optional replay inputs.
+
+The [driver](../trajectory.sh) invokes the native readers, then launches
+Lean and leanchecker in a private directory. It never stages a supplied
+object file. The native report reader matches each completion to exactly
+one source. Replaying the synthetic checkpoints and report fixtures alone
+does not authenticate a retained archive.

@@ -10,7 +10,7 @@ proof_init() {
 }
 
 proof_compile() {
-    local stage=$1 out=$2 src=$3 layers=$4
+    local stage=$1 out=$2 src=$3 layers=$4 ordinary=${5-}
     local name pid failed
     local -a pids wave
     S1_PACKAGE=${S1_PACKAGE:-$(build_reader s1_package)}
@@ -22,8 +22,14 @@ proof_compile() {
                 export LEAN_PATH=$out PATH=$lean_bin:$PATH
                 echo "Checking $name"
                 cd "$out"
+                # Only the original deferred batch uses Lean's default options.
+                if [[ $ordinary ]] && grep -Fxq "$name" "$ordinary"; then
+                    set --
+                else
+                    set -- -DautoImplicit=false -DwarningAsError=true
+                fi
                 {
-                    "$lean_bin/lean" -j1 -s65536 -DautoImplicit=false -DwarningAsError=true \
+                    "$lean_bin/lean" -j1 -s65536 "$@" \
                         -o "$name.olean" "$name.lean"
                     "$lean_bin/leanchecker" "$name"
                 } >"$name.log" 2>&1

@@ -1,0 +1,386 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_fields::column;
+use std::json::field;
+use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_text::indented;
+
+fn word(names: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let span = column(&names,i,32)?;
+    if span.start >= span.end || span.end > names.len() { return None; }
+    copy(&names[span.start..span.end])
+}
+
+pub fn inventory(root: &[u8]) -> Option<()> {
+    if root.len() == 0 { return None; }
+    let text = b"study study.json study.md hold-delta hold-delta.json hold-delta.md hold-difference hold-difference.json hold-difference.md host-before.log host-after.log";
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..11usize {
+        let name = word(&text,i)?;
+        let room = vec_try_reserve(&mut names,1);
+        if !room { return None; }
+        vec_push(&mut names,name);
+    }
+    if !std::file_tree::exact_names(&root,&names) {
+        eprint_bytes(b"unexpected full study inventory\n");
+        return None;
+    }
+    let files = match std::file_tree::files(&root,65536,48) {
+        Some(paths) => paths,
+        None => { eprint_bytes(b"indirect timing input\n"); return None; },
+    };
+    let mut before = false;
+    let mut after = false;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if equal(&files[i],b"host-before.log") { before = true; }
+        if equal(&files[i],b"host-after.log") { after = true; }
+    }
+    if !before || !after { eprint_bytes(b"missing host log\n"); return None; }
+    Some(())
+}
+
+fn pinned(root: &[u8], name: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let data = match std::file_snapshot::read_verified(&path,16777216,&pin) {
+        Some(raw) => raw,
+        None => { eprint_bytes(b"changed timing evidence\n"); return None; },
+    };
+    sorted_ascii(&data)
+}
+
+pub fn history(root: &[u8], clock_digest: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || clock_digest.len() != 64 { return None; }
+    let arm = pinned(&root,b"arm/comparison.json",
+        b"a22e9c974ddf4d2d635b73d3ed9b866c43c434b800a91c06c02d8055a691b334")?;
+    let third = pinned(&root,b"comparison.json",
+        b"efa87a117b75a556be37597fd7648963670791d14f33f25422e2ae845ea0ca7a")?;
+    let primary = b"e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d";
+    let manifest = pinned(&root,b"arm/validation/delta-run/manifest.json",&primary)?;
+    let a = string(&arm,field(&arm,0,b"primary_manifest"))?;
+    let b = string(&third,field(&third,0,b"primary_manifest"))?;
+    if !equal(&a,&primary) || !equal(&b,&primary) { return None; }
+    let expected = string(&manifest,field(&manifest,field(&manifest,0,b"files"),b"trials.csv"))?;
+    if !equal(&expected,&clock_digest) { eprint_bytes(b"changed primary clocks\n"); return None; }
+    let report = std::json_members::select_fields(&third,0,b"[\"cpu\",\"controls\",\"streams\",\"load_range\",\"loads\"]")?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"primary_manifest",&primary,true)?;
+    add_value(&mut data,b"arm/validation",&arm,field(&arm,0,b"previous"))?;
+    add_value(&mut data,b"arm/retest",&arm,field(&arm,0,b"campaign"))?;
+    add(&mut data,b"chains",&report,false)?;
+    object(&data)
+}
+
+pub fn labels(edits: &[u8], errors: &[u8]) -> Option<Vec<u8>> {
+    if edits.len() == 0 || errors.len() == 0 { return None; }
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 12 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..14usize {
+        let file = std::decimal::digits(i as u64)?;
+        let path = match std::path::join(&errors,&file) { Ok(p) => p, Err(_) => { return None; }, };
+        let raw = match std::file_snapshot::read(&path,65536) { Ok(v) => v, Err(_) => { return None; }, };
+        if i > 0 { put(&mut out,b","); }
+        if i >= 12 {
+            if i == 12 {
+                if std::bytes::find(&raw,b"unexpected full study inventory",0) >= raw.len() { return None; }
+                put(&mut out,b"\"undeclared\"");
+            } else {
+                if std::bytes::find(&raw,b"indirect timing input",0) >= raw.len() { return None; }
+                put(&mut out,b"\"indirect\"");
+            }
+        } else {
+            if i >= rows.len() { return None; }
+            let expected = string(&edits,item(&edits,rows[i],2))?;
+            if expected.len() == 0 || std::bytes::find(&raw,&expected,0) >= raw.len() { return None; }
+            std::byte_writer::put_json(&mut out,&edits,item(&edits,rows[i],1))?;
+        }
+    }
+    put(&mut out,b"]");
+    let names = finish(out)?;
+    indented(&names,2)
+}
+
+
+// Pair the benchmark's position diagnostics with the native exact votes.
+// Never infer a gate from a rounded ratio or an interval endpoint.
+struct Case {
+    name: Vec<u8>,
+    data: Vec<u8>,
+    delayed: u64,
+    passed: [bool;2],
+    above: [bool;2],
+}
+
+fn ratio(doc: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let raw = encoded(&doc,pos)?;
+    let n = std::float_parse::parse(&raw)?;
+    if n == 0 || n >= 0x7ff0000000000000 { return None; }
+    Some(n)
+}
+
+fn workload(rows: &[u8], row: usize, host: &[u8], obs: usize) -> Option<Case> uses alloc {
+    let name = string(&rows,item(&rows,row,0))?;
+    let actual = string(&host,item(&host,obs,0))?;
+    if !equal(&name,&actual) { return None; }
+    let stats = item(&rows,row,2);
+    let estimate = item(&host,obs,1);
+    let delayed_at = field(&rows,stats,b"over_twice_cpu");
+    let delayed = std::json_value::unsigned(&rows,delayed_at)?;
+    if delayed > 120 { return None; }
+    let mut passed = [false;2];
+    let mut above = [false;2];
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"over_twice_cpu",&rows,delayed_at)?;
+    for k in 0usize..2usize {
+        let clock = word(b"wall cpu",k)?;
+        let computed = field(&rows,stats,&clock);
+        let record = encoded(&rows,computed)?;
+        passed[k] = std::json_value::boolean(&rows,field(&rows,computed,b"passed"))?;
+        let extra = field(&host,estimate,&clock);
+        let interval = field(&host,extra,b"interval95");
+        let limits = array_offsets(&host,interval)?;
+        if limits.len() != 2 { return None; }
+        let low = ratio(&host,limits[0])?;
+        let high = ratio(&host,limits[1])?;
+        let adjusted = ratio(&host,field(&host,extra,b"order_adjusted"))?;
+        if low > high || adjusted == 0 { return None; }
+        above[k] = low > 0x3ff0000000000000;
+        let diagnostics = std::json_members::select_fields(&host,extra,b"[\"order_adjusted\",\"interval95\"]")?;
+        let merged = std::json_members::overlay(&record,&diagnostics)?;
+        add(&mut fields,&clock,&merged,false)?;
+    }
+    let data = object(&fields)?;
+    Some(Case { name:name, data:data, delayed:delayed, passed:passed, above:above })
+}
+
+fn study(i: usize) -> Option<Vec<u8>> uses alloc {
+    word(b"arm/validation arm/retest chains full",i)
+}
+
+fn control(i: usize) -> Option<Vec<u8>> uses alloc {
+    word(b"delta difference",i)
+}
+
+// The chains study is the one partial campaign. It has no seed rounds.
+fn offset(study: usize, key: usize, case: usize) -> Option<usize> {
+    if study >= 4 || key > 1 || case >= 31 { return None; }
+    if study == 2 {
+        if case >= 16 { return None; }
+        return Some(124 + key*16 + case);
+    }
+    let start = if study == 3 { 156usize } else { study*62 };
+    Some(start + key*31 + case)
+}
+
+fn count(fields: &mut Vec<u8>, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let text = std::decimal::digits(n)?;
+    add(&mut fields,&name,&text,false)
+}
+
+// For one study include the number above the interval threshold. For
+// a cross-study comparison, take the union of missed names instead.
+fn gate(cases: &[Case], key: usize, size: usize, stage: usize, clock: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if clock >= 2 || (size != 16 && size != 31) || stage > 4 { return None; }
+    let mut above = 0u64;
+    let mut missed = 0usize;
+    let mut names: Vec<u8> = vec_new();
+    for n in 0usize..size {
+        let mut failed = false;
+        for s in 0usize..4usize {
+            if stage != 4 && stage != s || size == 31 && s == 2 { continue; }
+            let index = offset(s,key,n)?;
+            if index >= cases.len() { return None; }
+            if !cases[index].passed[clock] { failed = true; }
+            if cases[index].above[clock] {
+                if above >= 124 { return None; }
+                above += 1;
+            }
+        }
+        if failed {
+            let name = offset(0,key,n)?;
+            if name >= cases.len() || missed >= size { return None; }
+            add(&mut names,&cases[name].name,b"true",false)?;
+            missed += 1;
+        }
+    }
+    if missed > size { return None; }
+    let dict = object(&names)?;
+    let labels = std::json_members::sorted_keys(&dict)?;
+    let mut fields: Vec<u8> = vec_new();
+    if stage == 4 {
+        add(&mut fields,b"missed_at_least_once",&labels,false)?;
+        count(&mut fields,b"passed_every_time",(size-missed) as u64)?;
+    } else {
+        add(&mut fields,b"missed",&labels,false)?;
+        count(&mut fields,b"passed",(size-missed) as u64)?;
+        count(&mut fields,b"interval_above_one",above)?;
+    }
+    object(&fields)
+}
+
+fn summary(cases: &[Case], key: usize, size: usize, stage: usize) -> Option<Vec<u8>> uses alloc {
+    if size != 16 && size != 31 { return None; }
+    let mut delayed = 0u64;
+    for n in 0usize..size {
+        let i = offset(stage,key,n)?;
+        if i >= cases.len() || cases[i].delayed > 120 || delayed > 3720 { return None; }
+        delayed += cases[i].delayed;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    count(&mut fields,b"cases",size as u64)?;
+    count(&mut fields,b"pairs",120*(size as u64))?;
+    count(&mut fields,b"over_twice_cpu",delayed)?;
+    let wall = gate(&cases,key,size,stage,0)?;
+    let cpu = gate(&cases,key,size,stage,1)?;
+    add(&mut fields,b"wall",&wall,false)?;
+    add(&mut fields,b"cpu",&cpu,false)?;
+    std::json_members::object(&fields)
+}
+
+fn comparison(cases: &[Case], key: usize, size: usize) -> Option<Vec<u8>> uses alloc {
+    if size != 16 && size != 31 { return None; }
+    let mut studies: Vec<u8> = vec_new();
+    for s in 0usize..4usize {
+        if size == 31 && s == 2 { continue; }
+        let name = study(s)?;
+        let record = summary(&cases,key,size,s)?;
+        add(&mut studies,&name,&record,false)?;
+    }
+    let reports = object(&studies)?;
+    let mut fields: Vec<u8> = vec_new();
+    let batches = if size == 31 { 3u64 } else { 4u64 };
+    count(&mut fields,b"cases",size as u64)?;
+    count(&mut fields,b"pairs",120*batches*(size as u64))?;
+    add(&mut fields,b"studies",&reports,false)?;
+    let wall = gate(&cases,key,size,4,0)?;
+    let cpu = gate(&cases,key,size,4,1)?;
+    add(&mut fields,b"wall",&wall,false)?;
+    add(&mut fields,b"cpu",&cpu,false)?;
+    object(&fields)
+}
+
+fn case_table(cases: &[Case], key: usize) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    for n in 0usize..31usize {
+        let first = offset(0,key,n)?;
+        if first >= cases.len() { return None; }
+        let mut labels: Vec<u8> = vec_new();
+        for s in 0usize..4usize {
+            if s == 2 && n >= 16 { continue; }
+            let idx = offset(s,key,n)?;
+            if idx >= cases.len() || !equal(&cases[first].name,&cases[idx].name) { return None; }
+            let name = study(s)?;
+            add(&mut labels,&name,&cases[idx].data,false)?;
+        }
+        let by_study = object(&labels)?;
+        add(&mut rows,&cases[first].name,&by_study,false)?;
+    }
+    object(&rows)
+}
+
+fn validate(cases: &[Case], report: &[u8], streams: &[u8], s: usize)
+    -> Option<()> uses alloc,io
+{
+    let actual = encoded(&report,field(&report,0,b"streams"))?;
+    if !equal(&actual,&streams) { eprint_bytes(b"changed clock files\n"); return None; }
+    let size = if s == 2 { 16usize } else { 31usize };
+    for i in 0usize..2usize {
+        let key = control(i)?;
+        let expected = encoded(&report,field(&report,field(&report,0,b"controls"),&key))?;
+        let computed = summary(&cases,i,size,s)?;
+        if !equal(&expected,&computed) {
+            eprint_bytes(b"inconsistent ");
+            eprint_bytes(&key);
+            eprint_bytes(b" timing summary\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn totals(fields: &mut Vec<u8>, blocks: u64) -> Option<()> uses alloc {
+    if blocks != 218 { return None; }
+    count(&mut fields,b"shared_primary_pairs",120)?;
+    count(&mut fields,b"comparison_pairs",120*blocks)?;
+    count(&mut fields,b"new_pairs",120*2*31)?;
+    count(&mut fields,b"pairs",120*(blocks+1))?;
+    count(&mut fields,b"streams",39)?;
+    count(&mut fields,b"blocks",blocks+1)?;
+    Some(())
+}
+
+pub fn report(rows: &[u8], host: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if rows.len() == 0 || host.len() == 0 { return None; }
+    let offsets = array_offsets(&rows,field(&rows,0,b"cases"))?;
+    let estimates = array_offsets(&host,field(&host,0,b"estimates"))?;
+    if offsets.len() != 218 || estimates.len() != 218 { return None; }
+    let mut cases: Vec<Case> = vec_new();
+    for i in 0usize..218usize {
+        if i >= offsets.len() || i >= estimates.len() { return None; }
+        let observed = workload(&rows,offsets[i],&host,estimates[i])?;
+        let room = vec_try_reserve(&mut cases,1);
+        if !room { return None; }
+        vec_push(&mut cases,observed);
+    }
+    let history = field(&rows,0,b"history");
+    let streams = field(&rows,0,b"streams");
+    let mut studies: Vec<u8> = vec_new();
+    let mut cpu: Vec<u8> = vec_new();
+    for s in 0usize..4usize {
+        if controls && s == 3 { break; }
+        let stage = study(s)?;
+        let data = if s == 3 { encoded(&host,field(&host,0,b"full"))? }
+            else { encoded(&rows,field(&rows,history,&stage))? };
+        let hashes = encoded(&rows,item(&rows,streams,s))?;
+        validate(&cases,&data,&hashes,s)?;
+        let processor = encoded(&data,field(&data,0,b"cpu"))?;
+        if s == 0 { cpu = processor; }
+        else if !controls && !equal(&processor,&cpu) {
+            eprint_bytes(b"different processors\n");
+            return None;
+        }
+        add(&mut studies,&stage,&data,false)?;
+    }
+    if controls { return copy(b"ok"); }
+    let mut details: Vec<u8> = vec_new();
+    let mut common: Vec<u8> = vec_new();
+    let mut complete: Vec<u8> = vec_new();
+    for k in 0usize..2usize {
+        let key = control(k)?;
+        let table = case_table(&cases,k)?;
+        let short = comparison(&cases,k,16)?;
+        let full = comparison(&cases,k,31)?;
+        add(&mut details,&key,&table,false)?;
+        add(&mut common,&key,&short,false)?;
+        add(&mut complete,&key,&full,false)?;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"primary_manifest",&rows,field(&rows,history,b"primary_manifest"))?;
+    add(&mut fields,b"cpu",&cpu,false)?;
+    let reports = object(&studies)?;
+    let tables = object(&details)?;
+    let aligned = object(&common)?;
+    let complete_tables = object(&complete)?;
+    add(&mut fields,b"studies",&reports,false)?;
+    add(&mut fields,b"cases",&tables,false)?;
+    add(&mut fields,b"common",&aligned,false)?;
+    add(&mut fields,b"full",&complete_tables,false)?;
+    totals(&mut fields,offsets.len() as u64)?;
+    let computed = std::json_members::object(&fields)?;
+    indented(&computed,2)
+}

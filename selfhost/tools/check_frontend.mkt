@@ -1,0 +1,105 @@
+mod lex;
+mod files;
+use lex::at;
+use lex::ch;
+use lex::end;
+use lex::skip;
+use lex::next;
+use lex::valid_source;
+use files::append_bytes;
+use files::bytes_equal;
+use files::argument;
+use files::argument_absent;
+use files::read_file;
+
+// Build a validation entry point from the compiler used to emit C. The
+// verifier must never interleave generated C with a pin or proof stream.
+// Share the lexer, token and number readers. All other imports must
+// resolve to their corresponding validation modules.
+fn shared(s: &[u8], p: usize) -> bool {
+    return at(&s,p,b"lex") || at(&s,p,b"tokens") || at(&s,p,b"number");
+}
+
+// Print the empty string for a literal, preserving block structure. Other output
+// arguments must still be evaluated, including slices and integer casts.
+fn literal_statement(s: &[u8], p: usize) -> usize {
+    let open = next(&s,p);
+    let text = next(&s,open);
+    let close = next(&s,text);
+    let semi = next(&s,close);
+    if !at(&s,open,b"(") || ch(&s,text) != 34 || !at(&s,close,b")") || !at(&s,semi,b";") { return 0; }
+    return next(&s,semi);
+}
+
+fn project(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if !valid_source(&s) { return false; }
+    let mut p = skip(&s,0);
+    let mut prior = s.len();
+    let mut words = false;
+    let mut slices = false;
+    while p < s.len()
+        invariant p <= s.len()
+        decreases s.len()-p
+    {
+        let stop = end(&s,p);
+        if stop <= p || stop > s.len() { return false; }
+        let mut following = skip(&s,stop);
+        let mut ok = false;
+        if at(&s,p,b"print_str") {
+            following = literal_statement(&s,p);
+            ok = append_bytes(&mut dst,b"print_str(\"\");\n");
+        } else {
+            if at(&s,p,b"compile_checked") {
+                ok = append_bytes(&mut dst,b"validate_input");
+            } else if at(&s,p,b"print_uint") {
+                words = true;
+                ok = append_bytes(&mut dst,b"check_word");
+            } else if at(&s,p,b"print_bytes") {
+                slices = true;
+                ok = append_bytes(&mut dst,b"check_slice");
+            } else {
+                // Reject new output primitives until there is a silent equivalent.
+                if at(&s, p, b"println") || (stop - p >= 6 && bytes_equal(&s[p..p + 6], b"print_")) {
+                    return false;
+                }
+                if at(&s,prior,b"use") && !shared(&s,p) {
+                    let added = append_bytes(&mut dst,b"check_");
+                    if !added { return false; }
+                }
+                ok = append_bytes(&mut dst,&s[p..stop]);
+            }
+            if ok && following > stop {
+                if at(&s,p,b";") || at(&s,p,b"{") || at(&s,p,b"}") {
+                    ok = append_bytes(&mut dst,b"\n");
+                } else { ok = append_bytes(&mut dst,b" "); }
+            }
+        }
+        if !ok || following <= p || following > s.len() { return false; }
+        prior = p;
+        p = following;
+    }
+    if words {
+        let added = append_bytes(&mut dst,b"\nfn check_word(value: u64) {}\n");
+        if !added { return false; }
+    }
+    if slices {
+        let added = append_bytes(&mut dst,b"\nfn check_slice(value: &[u8]) {}\n");
+        if !added { return false; }
+    }
+    let done = append_bytes(&mut dst,b"\n");
+    return done;
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut path: Vec<u8> = vec_new();
+    let mut s: Vec<u8> = vec_new();
+    let mut dst: Vec<u8> = vec_new();
+    let supplied = argument(1,&mut path);
+    if !supplied || !argument_absent(2) { return 1; }
+    let loaded = read_file(&path,&mut s);
+    if !loaded { return 1; }
+    let valid = project(&s,&mut dst);
+    if !valid { return 1; }
+    print_bytes(&dst);
+    return 0;
+}

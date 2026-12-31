@@ -315,12 +315,96 @@ fn qualify(src: &[u8], cert: &[u8], log: &[u8], original: &[u8], snapshots: &[u8
     finish(out)
 }
 
+// Send only complete, validated commit names to Git. The NUL framing keeps
+// spaces, tabs and newlines in a repository path out of the shell syntax.
+fn jobs(receipt: &[u8], manifest: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = field(&manifest,0,b"source");
+    let reference = field(&manifest,source,b"revision_receipt");
+    let at = field(&manifest,reference,b"repositories");
+    let repositories = std::json_value::encoded(&manifest,at)?;
+    let pins = plan(&receipt,&repositories)?;
+    let repos = index(&repositories,0)?;
+    let keys = index(&pins,0)?;
+    let mut out = writer();
+    for i in 0usize..keys.keys.len() {
+        if i >= keys.keys.len() { return None; }
+        let a = keys.keys[i].start;
+        let b = keys.keys[i].end;
+        if a >= b || b > keys.names.len() { return None; }
+        let path = string(&repositories,get(&repos,&keys.names[a..b])?)?;
+        if path.len() == 0 || find(&path,b"\0",0) < path.len() { return None; }
+        if path[0] == 47 { put(&mut out,&path); }
+        else {
+            let absolute = match std::path::join(&root,&path) { Ok(p) => p, Err(_) => { return None; }, };
+            put(&mut out,&absolute);
+        }
+        put(&mut out,b"\0");
+        let pin = keys.keys[i].value;
+        let revision = string(&pins,field(&pins,pin,b"revision"))?;
+        put(&mut out,&revision);
+        put(&mut out,b"\0");
+        put_json(&mut out,&pins,pin)?;
+        put(&mut out,b"\0");
+    }
+    finish(out)
+}
+
+// Zip each observation with its original repository name in the same
+// sorted receipt order used by jobs. Missing or extra observations fail.
+fn observations(pins: &[u8], raw: &[u8], flags: bool) -> Option<Vec<u8>> uses alloc {
+    let keys = index(&pins,0)?;
+    let rows = from_lines(&raw)?;
+    let offsets = array_offsets(&rows,0)?;
+    if keys.keys.len() != offsets.len() { return None; }
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..keys.keys.len() {
+        if i >= keys.keys.len() || i >= offsets.len() { return None; }
+        let a = keys.keys[i].start;
+        let b = keys.keys[i].end;
+        if a >= b || b > keys.names.len() { return None; }
+        if flags && !is_value(&rows,offsets[i],b"true") && !is_value(&rows,offsets[i],b"false") {
+            return None;
+        }
+        std::json_members::add_value(&mut members,&keys.names[a..b],&rows,offsets[i])?;
+    }
+    std::json_members::object(&members)
+}
+
+fn join(src: &[u8], cert: &[u8], log: &[u8], original: &[u8], files: &[u8], flags: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let receipt = sorted_utf8(&original)?;
+    let pins = std::json_value::encoded(&receipt,field(&receipt,0,b"pins"))?;
+    let snapshots = observations(&pins,&files,false)?;
+    let signatures = observations(&pins,&flags,true)?;
+    let report = qualify(&src,&cert,&log,&original,&snapshots,&signatures)?;
+    let mut members: Vec<u8> = vec_new();
+    std::json_members::add(&mut members,b"revision_qualification",&report,false)?;
+    let extra = std::json_members::object(&members)?;
+    std::json_members::overlay(&src,&extra)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs, env, alloc, io {
     if equal(&mode, b"binding") {
         let identity = json(2)?;
         let linked = json(3)?;
         let transfer = json(4)?;
         return binding(&identity, &linked, &transfer);
+    }
+    if equal(&mode, b"jobs") {
+        let receipt = json(2)?;
+        let manifest = json(3)?;
+        let root = path_argument(4)?;
+        return jobs(&receipt,&manifest,&root);
+    }
+    if equal(&mode, b"join") {
+        let src = json(2)?;
+        let cert = json(3)?;
+        let log = raw(4)?;
+        let receipt = raw(5)?;
+        let snapshots = raw(6)?;
+        let signatures = raw(7)?;
+        return join(&src,&cert,&log,&receipt,&snapshots,&signatures);
     }
     if equal(&mode, b"qualify") {
         let src = json(2)?;

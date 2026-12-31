@@ -1,0 +1,179 @@
+// Certificate commands for tests and scripts. Each one prints a canonical
+// form or a result, or its diagnostics on standard error.
+//   manifest FILE                the model of a Kamotsu.toml
+//   lock FILE                    a Kamotsu.lock
+//   ofuda FILE                   a certificate
+//   digest KIND FILE             the digest of the bytes
+//   sources DIRECTORY            the candidate sources and their roles
+//   inventory DIRECTORY [MODULE ...]
+//                                the inventory for these `mod` declarations
+//   compare FIRST SECOND [PARTS] differences of two certificates
+// `--json` in front gives diagnostics as JSON objects, one on each line.
+use cert_text::byte;
+use cert_text::put;
+use cert_value::NONE;
+use std::bytes::equal;
+
+const LIMIT: usize = 268435456;
+
+struct Report { list: diag::Diagnostics, files: diag::Sources, json: bool, first: usize }
+
+fn main() uses alloc, env, fs, io {
+    let list = diag::diagnostics();
+    let files = diag::sources();
+    let mut r = Report { list: list, files: files, json: false, first: 1 };
+    let mode = word(1);
+    if equal(&mode,b"--json") { r.json = true; r.first = 2; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = run(&mut r,&mut out);
+    print_bytes(&out);
+    if diag::count(&r.list) > 0 { show(&r); }
+    assert ok;
+}
+
+fn show(r: &Report) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    if r.json {
+        for i in 0usize..diag::count(&r.list) {
+            diag::write_json(&mut out,&r.list,i,&r.files,b"makoto.kamotsu.message.v0");
+            byte(&mut out,10);
+        }
+    } else { diag::render_all(&mut out,&r.list,&r.files); }
+    eprint_bytes(&out);
+}
+
+// A missing argument is empty. No command accepts an empty path.
+fn word(i: usize) -> Vec<u8> uses alloc, env {
+    let text = match std::file_args::path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    text
+}
+
+fn unreadable(path: &[u8], e: i64) uses alloc, io {
+    let mut out = cert_text::copy(b"cannot read `");
+    put(&mut out,&path);
+    put(&mut out,b"`: ");
+    cert_files::put_error(&mut out,e);
+    byte(&mut out,10);
+    eprint_bytes(&out);
+    assert false;
+}
+
+fn input(r: &Report, k: usize) -> Vec<u8> uses alloc, env, fs, io {
+    let path = word(r.first+k);
+    let bytes = match std::file_snapshot::read(&path,LIMIT) {
+        Ok(v) => v,
+        Err(e) => { unreadable(&path,e); return vec_new(); },
+    };
+    bytes
+}
+
+fn run(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let command = word(r.first);
+    if equal(&command,b"manifest") { return manifest(&mut r,&mut out); }
+    if equal(&command,b"lock") { return lock(&mut r,&mut out); }
+    if equal(&command,b"ofuda") { return ofuda(&mut r,&mut out); }
+    if equal(&command,b"digest") { return digest(&r,&mut out); }
+    if equal(&command,b"sources") { return sources(&mut r,&mut out); }
+    if equal(&command,b"inventory") { return inventory(&mut r,&mut out); }
+    if equal(&command,b"compare") { return compare(&mut r,&mut out); }
+    eprint_bytes(b"usage: manifest FILE | lock FILE | ofuda FILE | digest KIND FILE | sources DIRECTORY | inventory DIRECTORY [MODULE ...] | compare FIRST SECOND [PARTS]\n");
+    false
+}
+
+fn manifest(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let bytes = input(&r,1);
+    let file = diag::add_source(&mut r.files,b"Kamotsu.toml",&bytes);
+    let mut d = cert_value::new();
+    let root = cert_manifest::read(&bytes,file,&mut r.list,&mut d);
+    if root == NONE { return false; }
+    cert_value::put_canonical(&mut out,&d,root);
+    byte(&mut out,10);
+    true
+}
+
+fn lock(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let bytes = input(&r,1);
+    let file = diag::add_source(&mut r.files,b"Kamotsu.lock",&bytes);
+    let mut d = cert_value::new();
+    let root = cert_lock::read(&bytes,file,&mut r.list,&mut d);
+    if root == NONE { return false; }
+    cert_lock::write(&mut out,&d,root);
+    true
+}
+
+fn ofuda(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let bytes = input(&r,1);
+    let mut d = cert_value::new();
+    let root = cert_ofuda::read(&bytes,&mut r.list,&mut d);
+    if root == NONE { return false; }
+    cert_ofuda::write(&d,root,&mut r.list,&mut out)
+}
+
+fn digest(r: &Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let kind = word(r.first+1);
+    let bytes = input(&r,2);
+    let text = cert_digest::of(&kind,&bytes);
+    put(&mut out,&text);
+    byte(&mut out,10);
+    true
+}
+
+fn sources(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let root = word(r.first+1);
+    let mut s = cert_sources::snapshot();
+    if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
+    for i in 0usize..cert_sources::count(&s) {
+        let path = cert_sources::path(&s,i);
+        let c = cert_sources::classify(&path,&mut r.list);
+        let role = cert_text::word(&cert_sources::ROLES,c.role);
+        let bytes = cert_sources::contents(&s,i);
+        put(&mut out,&role);
+        byte(&mut out,32);
+        cert_text::number(&mut out,bytes.len() as u64);
+        byte(&mut out,32);
+        put(&mut out,&path);
+        byte(&mut out,10);
+    }
+    if cert_sources::has_lock(&s) { put(&mut out,b"lock\n"); }
+    true
+}
+
+fn inventory(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let root = word(r.first+1);
+    let mut s = cert_sources::snapshot();
+    if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
+    let mut d = cert_value::new();
+    let declared = cert_value::table(&mut d);
+    let modules = cert_value::put_array(&mut d,declared,b"modules");
+    for k in r.first+2..257 {
+        let name = word(k);
+        if name.len() == 0 { break; }
+        cert_value::push_text(&mut d,modules,&name);
+    }
+    let mut files = cert_value::new();
+    let records = cert_inventory::inventory(&s,&d,declared,&mut r.list,&mut files);
+    if records == NONE { return false; }
+    let tree = cert_inventory::tree_digest(&files,records);
+    cert_value::put_canonical(&mut out,&files,records);
+    byte(&mut out,10);
+    put(&mut out,&tree);
+    byte(&mut out,10);
+    true
+}
+
+// The regenerated certificate comes first. No difference is a success.
+fn compare(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let a = input(&r,1);
+    let b = input(&r,2);
+    let mut parts = word(r.first+3);
+    if parts.len() == 0 { put(&mut parts,&cert_compare::ALL); }
+    let mut x = cert_value::new();
+    let i = cert_ofuda::read(&a,&mut r.list,&mut x);
+    if i == NONE { return false; }
+    let mut y = cert_value::new();
+    let j = cert_ofuda::read(&b,&mut r.list,&mut y);
+    if j == NONE { return false; }
+    let found = cert_compare::compare(&x,i,&y,j,&parts);
+    for k in 0usize..cert_compare::count(&found) { cert_compare::report(&found,k,&mut r.list); }
+    cert_compare::count(&found) == 0
+}

@@ -1,3 +1,4 @@
+mod linked;
 mod lengths;
 use lengths::lengths;
 mod mutate;
@@ -113,8 +114,46 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let mut mode = [0u8;32];
     let n = os_arg(1, &mut mode);
     let mut extra = [0u8;1];
+    if n <= 0 { return None; }
+    let command = std::bytes::copy(&mode[0..n as usize])?;
+    if equal(&command,b"prefix") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let doc = read_argument(2,4194304)?;
+        let image = read_argument(3,67108864)?;
+        linked::prefix(&doc,&image)?;
+        return std::bytes::copy(b"true");
+    }
+    if equal(&command,b"change-spans") || equal(&command,b"change-length") || equal(&command,b"change-count") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let ids = read_argument(3,1048576)?;
+        let kind = if equal(&command,b"change-spans") { 0usize } else if equal(&command,b"change-length") { 1usize } else { 2usize };
+        return linked::variant(&raw,&ids,kind);
+    }
+    if equal(&command,b"linked-lengths") || equal(&command,b"linked-spans") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let ids = read_argument(2,1048576)?;
+        let table = read_argument(3,1048576)?;
+        let image = read_argument(4,67108864)?;
+        let sources = read_argument(5,4194304)?;
+        let small = equal(&command,b"linked-lengths");
+        let packet = linked::projection(&ids,&table,&image,small)?;
+        let request = std::json_value::encoded(&packet,field(&packet,0,b"request"))?;
+        let data = std::json_members::overlay(&sources,&request)?;
+        let compiled = if small { lengths(&data)? } else { readers(&data)? };
+        let mut out = writer();
+        put(&mut out,b"[");
+        put(&mut out,&compiled);
+        put(&mut out,b",");
+        std::byte_writer::put_json(&mut out,&packet,field(&packet,0,b"entries"))?;
+        put(&mut out,b"]");
+        return finish(out);
+    }
     let more = os_arg(3, &mut extra);
-    if n <= 0 || more != -2 { return None; }
+    if more != -2 { return None; }
     let raw = read_argument(2, 4*1024*1024)?;
     let d = compact(&raw)?;
     if equal(&mode[0..n as usize], b"polarity") { return alternate(&d, false); }

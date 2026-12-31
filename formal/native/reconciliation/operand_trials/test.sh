@@ -96,3 +96,20 @@ if [ "${TRIAL_CHECK_LEAN:-0}" = 1 ]; then
     test "$(cat ./*.log | wc -l | tr -d ' ')" = 61
     echo 'Checked 61 declarations across five modules.'
 fi
+
+# t-major table order differs from the interleaved model output.
+jq -cn '[range(2) as $t | range(2) as $ci | [$t,$ci,[range(32) as $i |
+    [([range(2;9)] + [($i%2),$t] + [range(23)|0]),[$ci]] as $cell |
+    [$cell,$cell]]]]' > carry
+"$checker" carry carry > observed
+match observed 3bafbce3d4cb2d1bb8b6af9d44c89e4f099a7e3ee079398a2997390ceaa909b8
+for edit in '.[1][1]=0' '.[0][2]|=.[1:]' '.[3][2][31][1][0][3]=0' \
+            '.[2][2][8][][0][0]=9' '.[0][2][9][][1]=[0,0]' '.[0][2][1][][0][0]=-2'; do
+    jq -c "$edit" carry > changed
+    if "$checker" carry changed > out 2> reason || [ -s out ]; then
+        echo "accepted carry $edit" >&2
+        exit 1
+    fi
+    grep -qx 'invalid operand trial' reason
+done
+echo 'Matched 16,384 word and carry pairs and rejected six invalid tables.'

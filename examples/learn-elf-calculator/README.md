@@ -1536,8 +1536,8 @@ Combining Stride and Mix used **7,180 instructions** on the 16
 development puzzles and **9,745** on the other 20. The latter saved
 238 by choosing Mix on rows 6, 14 and 16. This uses both searches
 and was chosen after inspection, so it is an exploratory result.
-The next comparison should freeze the selector on a new batch and
-budget the two searches together.
+The [fresh comparison](#charging-both-searches-to-one-budget)
+below charges both searches to the same budget.
 
 The runner builds the selector and checks the outputs after the five
 individual strategies. To reuse the files from the preceding example
@@ -1554,6 +1554,100 @@ cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/choose.c" -o "$work/choose"
 "$work/choose" "$work/holdout-input.csv" "$work/stride.csv" "$work/mix.csv" "$work/combined.csv"
 "$work/elf" --check-example "$work/holdout-input.csv" "$work/combined.csv"
 ```
+
+### Charging both searches to one budget
+
+A separate [generator](validation/blind.mkt) supplied 24 fresh synthetic
+puzzles after the two-file selector and solvers were frozen. Each of six
+families contributes 312 targets over four sizes, 32, 64, 96 and 120.
+Each also sees banks of 1, 6, 17 and 48 values and four limit profiles.
+No complete target list repeated one in the earlier comparison files.
+The CSV digest is
+`09acc6781f095127455bce652d776f311ae0fa85bea3499e538504ca6eb9270c`.
+
+| Family | Example numbers in variant order |
+| --- | --- |
+| Independent | 19,6,2,16 |
+| Progressions | 8,24,23,14 |
+| Products | 5,10,17,1 |
+| Uneven sequences | 13,7,21,11 |
+| Digits and scales | 3,20,12,18 |
+| Mixtures | 4,15,9,22 |
+
+Each row below charges the whole 24-puzzle batch to one 900-second
+wall-clock allowance. Run Mix from scratch, run the other strategy
+serially, then check both programs and select the shorter by puzzle.
+Mix used 12,724 instructions and produced identical files every time.
+Times are single measurements on a shared machine. No run reached
+the cap. Separate verification after selection is outside the timer.
+
+| Partner | Partner alone | With Mix | User CPU seconds | Elapsed seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Stride | 12,449 | **12,448** | 18.45 | 25.06 |
+| Scatter | 12,576 | 12,576 | 18.79 | 23.62 |
+| Relay | 12,576 | 12,576 | 18.51 | 24.02 |
+
+All 128 instructions of the difference between the paired strategies
+came from example 24, seven interleaved progressions. Its count fell
+from 333 to 205. Mix saved one instruction over Stride on example 8.
+On example 15, Mix alone cost 871 against 723 for all three partners.
+The other 21 rows tied across all four solvers. An older interpreter
+replayed the nine answer files and supplied the per-puzzle scores.
+The selector and current interpreter rejected a shortened answer.
+This is a local comparison with little evidence for gains away from
+progressions. There is no official score.
+
+Run `sh examples/learn-prizes/check.sh elf-calculator` to reproduce
+the CSV, the three serial pairs and the refusal checks. The runner
+uses `timeout` if installed. The recorded run used it.
+
+### Finding every step that covers half the targets
+
+The [Span option](src/stride.mkt) widens the nomination range from
+eight preceding targets to ⌊n/2⌋. For n distinct sorted targets,
+suppose k pairs have the same positive difference. The k source
+ranks are distinct and so are the k destination ranks. Their total
+rank increase is bounded by the sum of the largest k ranks minus
+the sum of the smallest k, or k(n−k). At least one pair thus has rank
+increase at most n−k. For k ≥ n/2 this is at most ⌊n/2⌋. Consequently
+Span nominates every step that can pass the cutoff, including ties.
+The proof applies to detection within the same 16–128 target and
+minimum-value limits. It gives no optimality guarantee on program
+length. In the worst case Span counts more candidate differences.
+Both versions keep the same dictionary budget and fallback.
+
+The [diagnostic generator](validation/gaps.mkt) uses 48 targets,
+the same six starting values and limit 10¹⁸. A step of
+951,874,327,109,683 advances one period of the interleaved sequences.
+A direct count of all 1,128 pairs per row checks the intended
+multiplicities. Width 24 has exactly enough pairs. Width 25 just
+misses the cutoff. The last control has no repeated difference.
+
+| Width | Pairs at step | Stride | Span |
+| ---: | ---: | ---: | ---: |
+| 7 | 41 | 149 | 149 |
+| 8 | 40 | 159 | 159 |
+| 9 | 39 | 209 | 167 |
+| 12 | 36 | 220 | 193 |
+| 16 | 32 | 245 | 225 |
+| 24 | 24 | 406 | 291 |
+| 25 | 23 | 420 | 420 |
+| Control | 0 | 435 | 435 |
+| **Total** | | **2,243** | **2,039** |
+
+The [runner](../learn-prizes/check.sh) compares `--example-stride`
+and `--example-span` on the same generated file. The older interpreter
+checked every row. The original solver also reproduced the Stride file.
+The input SHA-256 is
+`f884cb1d8343b8df519fd0b2787318dbf15fd2f8345d5ec1f877559fe77703e0`.
+These examples deliberately isolate the rank threshold after inspecting
+the earlier results. They do not estimate gains on competition data.
+On the earlier 20 and 24 puzzles, Span reproduced the Stride files
+byte for byte at 9,983 and 12,449 instructions respectively.
+The same option is available as `--practice-span` and `--solve-span`
+for authorized files. Next test mixtures with missing targets and
+several competing differences. A less frequent step might cost
+fewer instructions to construct.
 
 ## How it works
 

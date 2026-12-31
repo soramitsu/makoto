@@ -12,7 +12,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core_binding import linked_entries, run_checker
+from core_binding import core_check, digest as sha, encoded, linked_entries, run_checker
 from macho import Image, linkage
 
 
@@ -68,9 +68,7 @@ RELEASE = Path(__file__).resolve().parent / "release"
 
 def observe_text(image, core, out, entries):
     """Observe the linked calls with the separate Core, copy and SIMD interpreters."""
-    from core_binding import encoded
-    from macho import annotate, words
-    from native_suite import copy_proof, text_object
+    from macho import annotate, checked_worker, words
 
     imports, probes = linkage(image)
     routines = []
@@ -91,14 +89,13 @@ def observe_text(image, core, out, entries):
     header, source = raw.split(b"\n", 1)
     copies = out / "copy"
     copies.mkdir(exist_ok=True)
-    copy_result = copy_proof(image, core, copies)
-    obj = text_object(image, core, out / "object", release=True)
+    copy_result = checked_worker("copy_proof", image, core, copies)
+    obj = checked_worker("optimized", image, core, out / "object")
     semantics = {**obj, **run(image, core, release=True), "text::copy": copy_result}
     return encoded([source.decode(), json.loads(header)]), semantics
 
 
 def observed_progress(phase, image, core, out, public, vector, scalar):
-    from core_binding import encoded
     from macho import words
 
     def proof(label, data, *models):
@@ -151,9 +148,7 @@ def observed_progress(phase, image, core, out, public, vector, scalar):
 
 def release_proof(image, core, out, *, mode="complete", utf8=None, vector=None, scalar=None, checked_inputs=False):
     """Compile the native plan in dependency order and publish only after rechecking each module."""
-    from norito import write_json
-    from release.acyclic_progress import compile_module
-    from core_binding import compile_guard_module
+    from core_binding import compile_module, compile_guard_module
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -230,7 +225,6 @@ def path_checker(mode, *inputs, models=()):
 
 def observe_block(core):
     """Run the independent Core interpreter before introducing lane predicates."""
-    from core_binding import encoded
     from core_expr import Terms
     from core_source import Core, inputs
 
@@ -292,7 +286,6 @@ def source_cli(argv):
 
 
 def evidence(mode, facts, image, core, *parts):
-    from core_binding import encoded
     payloads = [part.read_bytes() if isinstance(part, Path) else part for part in parts]
     return json.loads(path_checker("receipt", encoded(dict(facts, mode=mode)), image.data, core, *payloads))
 
@@ -304,7 +297,6 @@ def validator_modules(image, core):
 
 
 def public_contracts(core):
-    from core_binding import encoded
     functions = [{k: fn[k] for k in ('name', 'ret', 'public', 'ensures')}
                  for fn in core['fns'] if fn['name']['name'] == 'valid_utf8'
                  and fn['name']['module'] in ('payload', 'simdutf8')]
@@ -323,12 +315,27 @@ def replay_definition(directory, source, name, paths, *args):
     subprocess.run(["leanchecker", name], env=env, cwd=PIN, check=True)
 
 
+def bind_source(image, checked, canonical, ofuda, replay):
+    identity = core_check("source", checked, canonical, ofuda, replay)
+    transfer = core_check("compare", json.loads(checked), json.loads(canonical))
+    linked = run_checker("image", ["linked"], [image.data, checked, image.data, canonical])
+    return json.loads(run_checker("release/revision", ["binding"], [identity, linked, transfer]))
+
+
+def write_json(path, data):
+    import tempfile
+    report = run_checker("checked_replay", ["pretty"], [encoded(data)])
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        output = Path(scratch) / "report"
+        output.write_bytes(report)
+        output.replace(path)
+
+
 def verify_blocks(inputs, out):
     """Replay the signed packed predicate and its independent lane proof."""
     from core_binding import verify_frame
     from macho import PIN
-    from norito import bind_source, write_json
-    from release.acyclic_progress import compile_module
+    from core_binding import compile_module
 
     inputs, out = inputs.resolve(), out.resolve()
     image = Image(inputs / "image")
@@ -365,10 +372,7 @@ def public_result(inputs, stage):
     import subprocess
     from core_binding import module_identity_sources, objects, stale_archive_control
     from macho import PIN
-    from norito import bind_source, sha
-    from release.acyclic_progress import compile_module
-    from core_binding import utf8_controls
-    from release.header_writer import sat_module
+    from core_binding import compile_module, utf8_controls
 
     files = [Path(__file__), RELEASE / "utf8_result.sh", RELEASE / "utf8_block_source.sh",
              RELEASE.parent / "core_axioms.lean.inc", RELEASE.parent / "core_binding.py",
@@ -404,7 +408,7 @@ def public_result(inputs, stage):
     modules = {"MakotoPkg.Defs": sha(original["definitions"]), "audit.Norito.Utf8Machine": sha(machine.read_bytes())}
     for name, source in validator_modules(image, core):
         if name == "Utf8FullWord":
-            full_report = sat_module(full, name, source, paths)
+            full_report = compile_module(full, name, source, paths, sat=True)
             modules[name] = full_report["source"]
         else:
             modules[name] = compile_module(stage, name, source, paths)
@@ -426,15 +430,14 @@ def public_result(inputs, stage):
 
 def dependent_result(mode, public_file, stage):
     """Check either consumer against the exact archived proof selected by its receipt."""
-    from core_binding import check_archive, encoded, objects, stale_archive_control
+    from core_binding import check_archive, objects, stale_archive_control
     from macho import PIN
-    from norito import bind_source, sha, signed_clauses
-    from release.acyclic_progress import compile_module
-    from release.normal_effects import proof_directory
+    from core_binding import compile_module
 
     report = public_file.read_bytes()
     public = json.loads(report)
-    archive = proof_directory(public_file, public)
+    leaf = run_checker("release/string_evidence", ["directory"], [report]).decode()
+    archive = public_file.resolve().parent / leaf
     require(json.loads((archive / "utf8-result.json").read_bytes()) == public, "changed public UTF-8 receipt")
     paths = [stage, archive, archive / "full-word", archive / "block", archive / "block/words", PIN / ".lake/build/lib/lean"]
     inputs = archive / "inputs"
@@ -478,17 +481,21 @@ def dependent_result(mode, public_file, stage):
         return evidence(mode, facts, image, raw, archive / "utf8-result.json", body, stage / "Utf8WordsResult.lean",
                         stage / "Utf8WordsResult.olean", Path(__file__))
 
-    from native_suite import bind_text, text_assignment
     signed = bind_source(image, raw, (inputs / "artifact").read_bytes(), (inputs / "ofuda").read_bytes(),
                          (inputs / "source-replay.jsonl").read_bytes())
-    bind_text(core)
+    plan = (RELEASE.parent / "text_object/core.json").read_bytes()
+    selected = run_checker("core_tables", ["select"], [encoded(core), plan])
+    int(run_checker("text_object", ["bind"], [selected]))
     fid = fids["text", "assign"]
     start, code = entries[fid]
     callee = entries[validator][0]
-    assignment = text_assignment(Routine(start, code), callee, imports=imports)
+    packet = dict(base=start, code=Routine(start, code).words, validator=callee, copy=None,
+                  imports=sorted(imports.items()))
+    assignment = json.loads(run_checker("text_object", ["release"], [encoded(packet)]))
     words, observed = assignment["count"], assignment["observed"]
-    post = signed_clauses(core, "assign", fid)
-    doc = dict(observed, words=words, signed=post, altered=signed_clauses(core, "assign-control", fid))
+    post, changed = (run_checker("release/signed", [mode], [encoded(core)], trailing=[str(fid)]).decode()
+                     for mode in ("assign", "assign-control"))
+    doc = dict(observed, words=words, signed=post, altered=changed)
     source, control, edits = json.loads(path_checker("assign", encoded(doc), code,
         (RELEASE / "text_assign_result.lean.inc").read_bytes(), (RELEASE / "text_assign_control.lean.inc").read_bytes()))
     controls = []
@@ -514,7 +521,6 @@ def dependent_result(mode, public_file, stage):
 
 def result_cli(argv):
     import tempfile
-    from norito import write_json
 
     parser = argparse.ArgumentParser(prog="utf8_result.sh", description="Replay signed UTF-8 and Text assignment proofs.")
     modes = parser.add_mutually_exclusive_group()

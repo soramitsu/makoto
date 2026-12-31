@@ -1194,7 +1194,7 @@ class TrialReport(unittest.TestCase):
     def test_blake3_rejects_partial_generator_output_before_export(self):
         seed = self.root / "private seed"
         with (
-            patch("sys.argv", ["blake3.py", "--seed", str(seed)]),
+            patch("sys.argv", ["blake3.py", "--seed", str(seed), "--driver", "unused"]),
             patch("subprocess.check_output", return_value=b"") as generate,
             patch.object(blake3.checkout, "load_export_sources") as load,
             self.assertRaisesRegex(RuntimeError, "outputs differ"),
@@ -1202,6 +1202,18 @@ class TrialReport(unittest.TestCase):
             blake3.main()
         generate.assert_called_once_with(["sh", blake3.HERE / "blake3-reference.sh", seed.resolve()])
         load.assert_not_called()
+
+    def test_blake3_requires_a_driver_unless_checking_controls(self):
+        for options in ([], ["--seed", "seed"], ["--seed", "seed", "--controls"]):
+            with (
+                self.subTest(options=options),
+                patch("sys.argv", ["blake3.py", *options]),
+                patch("subprocess.check_output") as generate,
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                blake3.main()
+            generate.assert_not_called()
 
     def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
         keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]

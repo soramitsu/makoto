@@ -28,6 +28,13 @@ use std::little_endian::load32;
 use std::little_endian::store32;
 use std::sha256::hex;
 
+use std::bytes::concat;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::encoded;
+
 struct Entry {
     pc: u64,
     start: usize,
@@ -421,9 +428,289 @@ fn transfer_receipt(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
     finish(out)
 }
 
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn write(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn doc(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&path)?;
+    compact(&raw)
+}
+
+fn file_hash(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&path,67108864) { Ok(d) => copy(&d.hash), Err(_) => None, }
+}
+
+fn pretty(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ordered = std::json_order::sorted_ascii(&d)?;
+    let text = std::json_text::indented(&ordered,2)?;
+    concat(&text,b"\n")
+}
+
+fn domain() -> Option<Vec<u8>> uses alloc {
+    copy(b"Separate typed writer and slice loans, valid layouts, private stack and an abstract returning put_span. Each decoded caller forwards its original descriptors and cursor, preserves the callee-save state, and returns the signed mode, cursor/failure/marker effects and unit result.")
+}
+
+fn numbered(i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,i as u64);
+    put(&mut out,&suffix);
+    finish(out)
+}
+
+fn routine(ids: &[u8], ranges: &[u8], name: &[u8], n: usize) -> Option<std::core_ranges::Entry> uses alloc {
+    let id = unsigned(&ids,field(&ids,0,&name))?;
+    std::core_ranges::find(&ranges,id,n)
+}
+
+fn interval(metadata: &mut Vec<u8>, ids: &[u8], ranges: &[u8], name: &[u8], n: usize, encoder: bool) -> Option<()> uses alloc {
+    let mut key = concat(b"payload::",&name)?;
+    if encoder { key = concat(b"encoder::",&name)?; }
+    let r = routine(&ids,&ranges,&key,n)?;
+    if r.start >= r.end || r.end > n { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,r.pc);
+    put(&mut out,b",");
+    number(&mut out,r.start as u64);
+    put(&mut out,b",");
+    number(&mut out,(r.end-r.start) as u64);
+    put(&mut out,b"]");
+    let row = finish(out)?;
+    add(&mut metadata,&name,&row,false)
+}
+
+// Use the selected signed Core IDs for all image edits, including the
+// alternate callee. Each packet carries its own mutation and original entry.
+fn edits(transfers: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let ids = doc(b"ids")?;
+    let ranges = doc(b"ranges")?;
+    let image = read(b"image")?;
+    let n = image.len();
+    let mut fields: Vec<u8> = vec_new();
+    interval(&mut fields,&ids,&ranges,b"write_field",n,true)?;
+    interval(&mut fields,&ids,&ranges,b"write_bytes",n,true)?;
+    interval(&mut fields,&ids,&ranges,b"put_span",n,false)?;
+    interval(&mut fields,&ids,&ranges,b"put_prefix",n,false)?;
+    let input = object(&fields)?;
+    if !transfers {
+        let core = doc(b"core")?;
+        let id = unsigned(&ids,field(&ids,0,b"encoder::advance"))?;
+        let changed = source(&core,id as usize)?;
+        write(b"changed.core",&changed)?;
+    }
+    let total = if transfers { 3usize } else { 2usize };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..total {
+        let packet = if transfers { transfer(&input,&image,i)? } else { caller(&input,&image,i)? };
+        let split = std::byte_fields::separated(&packet,0,10)?;
+        if split.end >= split.next || split.next > packet.len() || packet.len()-split.next != n { return None; }
+        let path = numbered(i,b".dylib")?;
+        write(&path,&packet[split.next..packet.len()])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&packet[0..split.end]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn counterexamples() -> Option<Vec<u8>> uses alloc,fs {
+    let edits = doc(b"edits")?;
+    if count(&edits,0)? != 2 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let file = numbered(i,b".goal")?;
+        let actual = doc(&file)?;
+        let name = string(&edits,field(&edits,item(&edits,0,i),b"name"))?;
+        let key = concat(b"encoder::",&name)?;
+        let row = field(&actual,0,&key);
+        add_value(&mut fields,&name,&actual,field(&actual,row,b"proposition"))?;
+    }
+    let claims = object(&fields)?;
+    render(&claims)
+}
+
+fn rejected(path: &[u8], diagnostic: &[u8]) -> Option<()> uses alloc,fs,io {
+    let output = read(&path)?;
+    if diagnostic.len() == 0 || std::bytes::find(&output,&diagnostic,0) == output.len() {
+        eprint_bytes(&output);
+        return None;
+    }
+    Some(())
+}
+
+fn substitutions() -> Option<()> uses alloc,fs,io {
+    rejected(b"swapped.err",b"W0103")?;
+    rejected(b"swapped.err",b"evidence goal differs")
+}
+
+fn transfers() -> Option<Vec<u8>> uses alloc,fs,io {
+    let edits = doc(b"edits")?;
+    if count(&edits,0)? != 3 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        let row = item(&edits,0,i);
+        let key = string(&edits,field(&edits,row,b"label"))?;
+        let change = field(&edits,row,b"change");
+        let diagnostic = string(&edits,field(&edits,change,b"diagnostic"))?;
+        let path = numbered(i,b".reason")?;
+        rejected(&path,&diagnostic)?;
+        add_value(&mut fields,&key,&edits,change)?;
+    }
+    substitutions()?;
+    object(&fields)
+}
+
+fn observations() -> Option<Vec<u8>> uses alloc,fs,io {
+    let edits = doc(b"edits")?;
+    let replay = doc(b"replay")?;
+    if count(&edits,0)? != 2 { return None; }
+    let mut entries: Vec<u8> = vec_new();
+    let mut changes: Vec<u8> = vec_new();
+    for i in 0usize..2 {
+        let r = item(&edits,0,i);
+        let name = string(&edits,field(&edits,r,b"name"))?;
+        let key = concat(b"encoder::",&name)?;
+        add_value(&mut entries,&key,&edits,field(&edits,r,b"entry"))?;
+        add_value(&mut changes,&key,&edits,field(&edits,r,b"change"))?;
+    }
+    let table = object(&entries)?;
+    let mutations = object(&changes)?;
+    let expected = std::json_members::sorted_keys(&table)?;
+    let list = field(&replay,0,b"entries");
+    let actual = std::json_array::sorted_strings(&replay,list,false)?;
+    if !equal(&expected,&actual) {
+        eprint_bytes(b"different replayed caller objects\n");
+        return None;
+    }
+    rejected(b"source.err",b"different signed cursor/failure/length update")?;
+    substitutions()?;
+    let field_result = doc(b"field.result")?;
+    let bytes_result = doc(b"bytes.result")?;
+    let a = encoded(&field_result,field(&field_result,0,b"rows"))?;
+    let b = encoded(&bytes_result,field(&bytes_result,0,b"rows"))?;
+    let observed = std::json_array::concat(&a,&b)?;
+    let module_hash = file_hash(b"SpanCounterexamples.lean")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"entries",&table,false)?;
+    add(&mut fields,b"observed_rows",&observed,false)?;
+    add(&mut fields,b"changed_native",&mutations,false)?;
+    add(&mut fields,b"counterexamples_sha256",&module_hash,true)?;
+    add(&mut fields,b"changed_source",b"encoder::advance failed flag store",true)?;
+    add(&mut fields,b"swapped_object_control",b"W0103",true)?;
+    let value = object(&fields)?;
+    pretty(&value)
+}
+
+// Input checks and receipt checks share one ordered JSON representation.
+// Only the bytes handed to Saniwa and Lean are used for the file digests.
+fn include(fields: &mut Vec<u8>, key: &[u8], path: &[u8]) -> Option<()> uses alloc,fs {
+    let input = doc(&path)?;
+    add(&mut fields,&key,&input,false)
+}
+
+fn caller_inputs(phase: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut fields: Vec<u8> = vec_new();
+    include(&mut fields,b"signed",b"signed")?;
+    include(&mut fields,b"writer",b"writer")?;
+    if equal(&phase,b"bind") {
+        include(&mut fields,b"public",b"public")?;
+    } else {
+        include(&mut fields,b"replay",b"replay")?;
+        if equal(&phase,b"receipt") {
+            let folder = std::file_args::path_argument(3)?;
+            let scope = domain()?;
+            add(&mut fields,b"domain",&scope,true)?;
+            add(&mut fields,b"proof_directory",&folder,true)?;
+            include(&mut fields,b"controls",b"controls")?;
+        }
+    }
+    let value = object(&fields)?;
+    std::json_order::sorted_ascii(&value)
+}
+
+fn transfer_inputs(phase: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let ids = doc(b"ids")?;
+    let ranges = doc(b"ranges")?;
+    let image = read(b"image")?;
+    let r = routine(&ids,&ranges,b"payload::put_span",image.len())?;
+    if r.start >= r.end || r.end > image.len() { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    include(&mut fields,b"public",b"public")?;
+    include(&mut fields,b"callee",b"callee")?;
+    add_unsigned(&mut fields,b"start",r.pc)?;
+    if equal(&phase,b"callee") {
+        write(b"callee.code",&image[r.start..r.end])?;
+    } else {
+        include(&mut fields,b"replay",b"replay")?;
+        if equal(&phase,b"summary") {
+            let folder = std::file_args::path_argument(3)?;
+            let checksum = file_hash(b"SpanTransfer.lean")?;
+            let controls = transfers()?;
+            add(&mut fields,b"proof_directory",&folder,true)?;
+            include(&mut fields,b"compiled_modules",b"compiled")?;
+            add(&mut fields,b"bridge_sha256",&checksum,true)?;
+            add(&mut fields,b"changed_image",&controls,false)?;
+            add(&mut fields,b"swapped_objects",b"W0103",true)?;
+        }
+    }
+    let value = object(&fields)?;
+    std::json_order::sorted_ascii(&value)
+}
+
+fn options() -> Option<Vec<u8>> uses alloc,env {
+    let args = std::cli::arguments(2,10)?;
+    let keys = b"package kamotsu evidence policy reviews";
+    let d = std::cli_options::object(&args,&keys,b"")?;
+    if (field(&d,0,b"policy") < d.len()) != (field(&d,0,b"reviews") < d.len()) { return None; }
+    let mut out = writer();
+    for i in 0usize..5 {
+        let key = std::byte_fields::column(&keys,i,32)?;
+        if key.start >= key.end || key.end > keys.len() { return None; }
+        let at = field(&d,0,&keys[key.start..key.end]);
+        if i < 2 || at < d.len() {
+            let path = string(&d,at)?;
+            put(&mut out,&path);
+        }
+        put(&mut out,b"\0");
+    }
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, fs, env, io {
+    if equal(&mode,b"options") { return options(); }
+    if equal(&mode,b"packet") {
+        let phase = std::file_args::path_argument(2)?;
+        if equal(&phase,b"bind") || equal(&phase,b"replay") || equal(&phase,b"receipt") {
+            return caller_inputs(&phase);
+        }
+        if equal(&phase,b"callee") || equal(&phase,b"objects") || equal(&phase,b"summary") {
+            return transfer_inputs(&phase);
+        }
+        return None;
+    }
+    if equal(&mode,b"caller-edits") { return edits(false); }
+    if equal(&mode,b"transfer-edits") { return edits(true); }
+    if equal(&mode,b"counterexamples") { return counterexamples(); }
+    if equal(&mode,b"observations") { return observations(); }
+    if equal(&mode,b"domain") {
+        let text = domain()?;
+        let value = std::json_string::encode(&text)?;
+        return pretty(&value);
+    }
     let raw = read_argument(2,67108864)?;
     let d = compact(&raw)?;
+    if equal(&mode,b"pretty") { return pretty(&d); }
+    if equal(&mode,b"message") {
+        let list = encoded(&d,field(&d,0,b"entries"))?;
+        let message = std::json_display::diagnostic(&list)?;
+        return concat(&message,b"\n");
+    }
     if equal(&mode,b"callee") { return callee_binding(&d); }
     if equal(&mode,b"objects") { return transfer_binding(&d); }
     if equal(&mode,b"summary") { return transfer_receipt(&d); }

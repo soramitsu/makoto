@@ -6,19 +6,21 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/path_controls
+    bin="$dir/path_controls"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
 
-compiler=$(command -v "${KAMOTSU:-kamotsu}")
-REAL_KAMOTSU=$(CDPATH='' cd -- "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
-HOST=$here/../path_evidence.py
+compiler=$(command -v "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}")
+REAL_DRIVER=$(CDPATH='' cd -- "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
+HOST=$here/../path_evidence.sh
+export PATH_CONTROLS="$bin"
 ARCHIVE=$dir/retained
-export REAL_KAMOTSU ARCHIVE
+export REAL_DRIVER ARCHIVE
 mkdir "$ARCHIVE"
+# The replacement must occur at RUP build time.
+unset MAKOTO_RUP_CHECK
 cd "$dir"
 "$bin" formula >problem
 "$bin" proof >valid
@@ -34,10 +36,10 @@ cat >replace <<'SH'
 set -eu
 printf '%s' 'not the regenerated formula' >"$ARCHIVE/problem.cnf"
 printf '%s' 'not the accepted proof' >"$ARCHIVE/refutation.lrat"
-exec "$REAL_KAMOTSU" "$@"
+exec "$REAL_DRIVER" "$@"
 SH
 chmod +x replace
-KAMOTSU="$dir/replace" python3 -B "$HOST" --problem problem --replay "$ARCHIVE" >actual
+MAKOTO_DRIVER="$dir/replace" sh "$HOST" --problem problem --replay "$ARCHIVE" >actual
 cmp expected actual
 test "$(cat "$ARCHIVE/problem.cnf")" = 'not the regenerated formula'
 test "$(cat "$ARCHIVE/refutation.lrat")" = 'not the accepted proof'
@@ -45,7 +47,7 @@ test "$(cat "$ARCHIVE/refutation.lrat")" = 'not the accepted proof'
 reject() {
     reason=$1
     shift
-    if KAMOTSU="$REAL_KAMOTSU" python3 -B "$HOST" --problem problem "$@" >out 2>error; then
+    if MAKOTO_DRIVER="$REAL_DRIVER" sh "$HOST" --problem problem "$@" >out 2>error; then
         echo "accepted changed proof input ($reason)" >&2
         exit 1
     fi
@@ -67,6 +69,12 @@ reject 'invalid proof' --replay "$ARCHIVE"
 cp valid "$cert"
 ln -s "$ARCHIVE" link
 reject 'invalid proof directory' --replay link
+"$bin" inventory "$ARCHIVE" problem.cnf refutation.lrat >/dev/null
+if "$bin" inventory "$ARCHIVE" problem.cnf problem.cnf >/dev/null 2>&1; then exit 1; fi
+mkdir "$ARCHIVE/nested"
+"$bin" inventory "$ARCHIVE" nested problem.cnf refutation.lrat >/dev/null
+reject 'unexpected proof data' --replay "$ARCHIVE"
+rmdir "$ARCHIVE/nested"
 touch "$ARCHIVE/extra"
 reject 'unexpected proof data' --replay "$ARCHIVE"
 rm "$ARCHIVE/extra"
@@ -84,9 +92,23 @@ chmod +x solver
 reject 'no empty clause' --produce rejected --cadical "$dir/solver"
 test ! -e rejected
 
+cat >solve <<'SH'
+#!/bin/sh
+set -eu
+cp valid "$5"
+exit 20
+SH
+chmod +x solve
+sh "$HOST" --problem problem --produce generated --cadical "$dir/solve" >actual
+cmp actual expected
+cmp problem generated/problem.cnf
+cmp valid generated/refutation.lrat
+reject 'cannot create proof directory' --produce generated --cadical "$dir/solve"
+cmp valid generated/refutation.lrat
+
 # A prefix before the final row distinguishes truncation from emptiness.
 printf '3 1 -1 0 0\n4 0 1 2 0\n' >"$cert"
-KAMOTSU="$REAL_KAMOTSU" python3 -B "$HOST" --problem problem --replay "$ARCHIVE" --mutations >result
+MAKOTO_DRIVER="$REAL_DRIVER" sh "$HOST" --problem problem --replay "$ARCHIVE" --mutations >result
 test "$(cat result)" = '["changed formula","empty proof","truncated proof","missing hints","missing hints (native)"]'
 printf '3 1 -1 0 0\n' >unfinished
 if "$bin" mutations problem unfinished >out 2>error; then exit 1; fi

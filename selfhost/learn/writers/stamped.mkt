@@ -1,0 +1,80 @@
+// Two alternating projections of the initial row. The stamped byte
+// alone needs arithmetic, and it is never read by a later transition.
+use handoff::Plan;
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn row(out: &mut Vec<u8>, order: &[usize], stamp: usize, odd: bool,
+       array: bool, fallible: bool) -> bool uses alloc {
+    if array {
+        if !append(&mut out,b"if out.len() >= size") { return false; }
+    } else if !append(&mut out,b"if out.len() > size || size - out.len() < ")
+        || !append_decimal(&mut out,order.len() as u64) || !append(&mut out,b"usize") { return false; }
+    if !blocks::failure(&mut out,fallible) { return false; }
+
+    // A byte plus a position in 0..254 fits in u16 before clipping.
+    let offset = if odd { 1u64 } else { 0u64 };
+    if !append(&mut out,b"let sum") || !append_decimal(&mut out,offset)
+        || !append(&mut out,b" = (s") || !append_decimal(&mut out,order[stamp] as u64)
+        || !append(&mut out,b" as u16) + (k as u16)") { return false; }
+    if odd {
+        if !append(&mut out,b" + 1u16;\nlet stamp1 = if sum1 > 255 { 255u8 } else { sum1 as u8 };\n") { return false; }
+    } else if !append(&mut out,b";\nlet stamp0 = if sum0 > 255 { 255u8 } else { sum0 as u8 };\n") { return false; }
+
+    if array {
+        if !append(&mut out,b"vec_push(&mut out, [") { return false; }
+    } else if !append(&mut out,b"let row") || !append_decimal(&mut out,offset)
+        || !append(&mut out,b" = [") { return false; }
+    for c in 0usize..order.len() {
+        if c > 0 && !append(&mut out,b", ") { return false; }
+        if c == stamp {
+            if !append(&mut out,b"stamp") || !append_decimal(&mut out,offset) { return false; }
+        } else if !append(&mut out,b"s") || !append_decimal(&mut out,order[c] as u64) { return false; }
+    }
+    if array { return append(&mut out,b"]);\n"); }
+    append(&mut out,b"];\nvec_extend_from_slice(&mut out, &row") && append_decimal(&mut out,offset)
+        && append(&mut out,b");\n")
+}
+
+pub fn fill(out: &mut Vec<u8>, plan: &Plan, array: bool, fallible: bool) -> bool uses alloc {
+    let n = plan.channels;
+    if n > 8 || plan.stamp >= n { return false; }
+    for c in 0usize..n {
+        let src = plan.odd[c];
+        if src >= n || src == plan.stamp || plan.even[c] != plan.odd[src]
+            || (c != plan.stamp && plan.even[c] != c) { return false; }
+    }
+    append(&mut out,b"if count > 255") && blocks::failure(&mut out,fallible)
+        && append(&mut out,b"let mut k = 0usize;\nwhile k + 1 < count\n")
+        && append(&mut out,b"invariant k <= count\ninvariant count <= 255\ninvariant size <= capacity(out)\n")
+        && append(&mut out,b"decreases count - k {\n")
+        && row(&mut out,&plan.even[0..n],plan.stamp,false,array,fallible)
+        && row(&mut out,&plan.odd[0..n],plan.stamp,true,array,fallible)
+        && append(&mut out,b"k += 2;\n}\nif k < count {\n")
+        && row(&mut out,&plan.even[0..n],plan.stamp,false,array,fallible)
+        && append(&mut out,b"}\n")
+}
+
+#[test]
+fn paired_projections_and_final_even_row() uses alloc {
+    let mut p = Plan { channels: 3, stamp: 1, even: [0usize,2,2,0,0,0,0,0],
+                       odd: [2usize,0,0,0,0,0,0,0] };
+    let mut arrays: Vec<u8> = vec_new();
+    assert fill(&mut arrays,&p,true,true);
+    assert std::bytes::occurrences(&arrays,b"if out.len() >= size { return Err(AllocError); }") == 3;
+    assert std::bytes::occurrences(&arrays,b"vec_push(&mut out, [s0, stamp0, s2]);") == 2;
+    assert std::bytes::occurrences(&arrays,b"vec_push(&mut out, [s2, stamp1, s0]);") == 1;
+    let mut flat: Vec<u8> = vec_new();
+    assert fill(&mut flat,&p,false,false);
+    assert std::bytes::occurrences(&flat,b"size - out.len() < 3usize { return vec_new(); }") == 3;
+    assert std::bytes::occurrences(&flat,b"let sum0 = (s2 as u16) + (k as u16);") == 2;
+    assert std::bytes::occurrences(&flat,b"let sum1 = (s0 as u16) + (k as u16) + 1u16;") == 1;
+    assert std::bytes::occurrences(&flat,b"vec_extend_from_slice(&mut out, &row") == 3;
+    let mut bad: Vec<u8> = vec_new();
+    p.odd[0] = 3;
+    assert !fill(&mut bad,&p,false,false);
+    p.odd[0] = 1;
+    assert !fill(&mut bad,&p,true,true);
+    p.channels = 9;
+    assert !fill(&mut bad,&p,true,true) && bad.len() == 0;
+}

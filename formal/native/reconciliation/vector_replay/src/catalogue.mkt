@@ -1,0 +1,129 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::json_value::encoded;
+use std::little_endian::store32;
+
+// Build all four tables in first-issue order. Use the original binding
+// records in the published table, including the three shadowed tags.
+pub fn select(doc: &[u8]) -> Option<Vec<u8>> {
+    if count(&doc,0)? != 2 { return None; }
+    let words = array_offsets(&doc,item(&doc,0,0))?;
+    let bindings = array_offsets(&doc,item(&doc,0,1))?;
+    if words.len() != 3420 || bindings.len() != 561 { return None; }
+    let mut slots = [0usize;2048];
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let pos = bindings[i];
+        let tag = unsigned(&doc,field(&doc,pos,b"tag"))?;
+        if pos == 0 || tag >= 2048 || slots[tag as usize] != 0 { return None; }
+        slots[tag as usize] = pos;
+    }
+    let mut out = writer();
+    let mut forms = writer();
+    let mut codes = std::bytes::repeat(0,13680)?;
+    let mut seen = pool();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,item(&doc,0,1))?;
+    put(&mut out,b",{");
+    put(&mut forms,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() || i >= 3420 { return None; }
+        let word = item(&doc,words[i],0);
+        let op = unsigned(&doc,word)?;
+        let tag = unsigned(&doc,item(&doc,words[i],1))?;
+        if op > 0xffffffff || tag >= 2048 || count(&doc,words[i])? != 2 { return None; }
+        let row = slots[tag as usize];
+        let key = encoded(&doc,word)?;
+        let id = intern(&mut seen,&key)?;
+        if row == 0 || id != i { return None; }
+        let saved = store32(&mut codes,4*i,op as u32);
+        if !saved { return None; }
+        if i > 0 { put(&mut out,b","); put(&mut forms,b","); }
+        put(&mut out,b"\""); number(&mut out,op);
+        put(&mut out,b"\":"); number(&mut out,tag);
+        put(&mut forms,b"["); number(&mut forms,op);
+        put(&mut forms,b","); number(&mut forms,tag);
+        put(&mut forms,b","); put_json(&mut forms,&doc,field(&doc,row,b"k"))?;
+        put(&mut forms,b","); put_json(&mut forms,&doc,field(&doc,row,b"inner"))?;
+        put(&mut forms,b","); put_json(&mut forms,&doc,field(&doc,row,b"execute"))?;
+        put(&mut forms,b"]");
+    }
+    let choices = finish(forms)?;
+    put(&mut out,b"},");
+    put(&mut out,&choices);
+    put(&mut out,b"]]\n");
+    put(&mut out,&codes);
+    let result_bytes = finish(out)?;
+    if result_bytes.len() <= 3420 { return None; }
+    Some(result_bytes)
+}
+
+pub fn classify(rows: &[u8], choices: &[u8]) -> Option<Vec<u8>> {
+    let words = array_offsets(&rows,0)?;
+    let yes = array_offsets(&choices,item(&choices,0,0))?;
+    let no = array_offsets(&choices,item(&choices,0,1))?;
+    if words.len() != 3420 || yes.len() != 96 || no.len() != 12 || count(&choices,0)? != 2 { return None; }
+    let mut kinds = pool();
+    for i in 0usize..yes.len() {
+        if i >= yes.len() { return None; }
+        let word = encoded(&choices,field(&choices,yes[i],b"word"))?;
+        let id = intern(&mut kinds,&word)?;
+        if id != i { return None; }
+    }
+    for i in 0usize..no.len() {
+        if i >= no.len() || i >= 12 { return None; }
+        let word = encoded(&choices,no[i])?;
+        let id = intern(&mut kinds,&word)?;
+        if id != 96+i { return None; }
+    }
+    let mut admitted = 0usize;
+    let mut rejected = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let pos = words[i];
+        let word = encoded(&rows,item(&rows,pos,0))?;
+        let tag = unsigned(&rows,item(&rows,pos,1))?;
+        let execute = string(&rows,item(&rows,pos,4))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&word); put(&mut out,b","); number(&mut out,tag);
+        put(&mut out,b","); put_json(&mut out,&rows,item(&rows,pos,2))?;
+        if std::bytes::find(&execute,b"_element_",0) < execute.len() {
+            put(&mut out,b",1,");
+        } else { put(&mut out,b",0,"); }
+        match locate(&kinds,&word) {
+            Some(j) => {
+                if j < 96 {
+                    if j != admitted || j >= yes.len() || tag != unsigned(&choices,field(&choices,yes[j],b"tag"))? { return None; }
+                    admitted += 1;
+                    put(&mut out,b"1");
+                } else {
+                    if rejected >= 12 || j != 96+rejected { return None; }
+                    rejected += 1;
+                    put(&mut out,b"2");
+                }
+            },
+            None => { put(&mut out,b"0"); },
+        }
+        put(&mut out,b"]");
+    }
+    if admitted != 96 || rejected != 12 { return None; }
+    put(&mut out,b"]");
+    let result_bytes = finish(out)?;
+    if result_bytes.len() <= 3420 { return None; }
+    Some(result_bytes)
+}

@@ -1,0 +1,316 @@
+
+// Write the constant tables of libraries/h2/src/huffman.mkt and hpack.mkt.
+// Read one of those sources on standard input and write it back with the
+// region between the markers replaced. Bad input produces no output.
+//
+// The Huffman code of RFC 7541 Appendix B is canonical, so its 257 code
+// lengths determine every other table. The static table is Appendix A.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+const LIMIT: usize = 262144;
+const SYMBOLS: usize = 257;
+const LONGEST: usize = 30;
+const ENTRIES: usize = 61;
+
+// Code length in bits of symbols 0 through 255, then the end of string.
+const LENGTHS: [u32; 257] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+    30,
+];
+
+fn heading(out: &mut Writer, name: &[u8], ty: &[u8], len: usize) uses alloc {
+    put(&mut out, b"const ");
+    put(&mut out, &name);
+    put(&mut out, b": [");
+    put(&mut out, &ty);
+    put(&mut out, b"; ");
+    number(&mut out, len as u64);
+    put(&mut out, b"] = ");
+}
+
+fn array(out: &mut Writer, name: &[u8], ty: &[u8], values: &[u32], width: usize) -> bool uses alloc {
+    if width == 0 { return false; }
+    heading(&mut out, &name, &ty, values.len());
+    put(&mut out, b"[\n");
+    for i in 0usize..values.len() {
+        if i % width == 0 { put(&mut out, b"    "); } else { put(&mut out, b" "); }
+        number(&mut out, values[i] as u64);
+        put(&mut out, b",");
+        if i % width == width - 1 || i == values.len() - 1 { put(&mut out, b"\n"); }
+    }
+    put(&mut out, b"];\n");
+    true
+}
+
+// ---- Huffman tables ----
+
+fn huffman(out: &mut Writer) -> bool uses alloc {
+    let mut codes = [0u32; 257];
+    let mut first = [0u32; 31];
+    let mut count = [0u32; 31];
+    let mut base = [0u32; 31];
+    let mut order = [0u32; 257];
+    let mut placed: usize = 0;
+    let mut code: u64 = 0;
+    // Codes of one length are consecutive. A longer code extends the next
+    // free one with zeroes.
+    for length in 1usize..LONGEST + 1 {
+        code = 2 * code;
+        for symbol in 0usize..SYMBOLS {
+            if LENGTHS[symbol] as usize == length {
+                if placed >= SYMBOLS || code > 0xffffffff { return false; }
+                if count[length] == 0 {
+                    first[length] = code as u32;
+                    base[length] = placed as u32;
+                }
+                codes[symbol] = code as u32;
+                count[length] += 1;
+                order[placed] = symbol as u32;
+                placed += 1;
+                code += 1;
+            }
+        }
+    }
+    // A complete code leaves no free word at the greatest length.
+    if placed != SYMBOLS || code != 1073741824 { return false; }
+    put(&mut out, b"/// Code length of each symbol (RFC 7541 Appendix B), EOS last.\n");
+    let lengths = array(&mut out, b"LEN", b"u8", &LENGTHS, 16);
+    put(&mut out, b"/// Canonical code of each symbol.\n");
+    let words = array(&mut out, b"CODE", b"u32", &codes, 8);
+    put(&mut out, b"/// First code of each length, the number of codes of that length, and where they\n");
+    put(&mut out, b"/// start in SYMS.\n");
+    let firsts = array(&mut out, b"FIRST", b"u32", &first, 8);
+    let counts = array(&mut out, b"COUNT", b"u16", &count, 16);
+    let bases = array(&mut out, b"BASE", b"u16", &base, 16);
+    put(&mut out, b"/// Symbols ordered by code length, then by value.\n");
+    let symbols = array(&mut out, b"SYMS", b"u16", &order, 16);
+    lengths && words && firsts && counts && bases && symbols
+}
+
+// ---- Static table ----
+
+struct Table {
+    names: Vec<u8>,
+    values: Vec<u8>,
+    name_end: [u32; 62],
+    value_end: [u32; 62],
+    entries: usize,
+    ok: bool,
+}
+
+// Field text goes into a byte string without escapes.
+fn plain(text: &[u8]) -> bool {
+    for i in 0usize..text.len() {
+        if text[i] < 32 || text[i] > 126 || text[i] == 34 || text[i] == 92 { return false; }
+    }
+    true
+}
+
+fn row(t: &mut Table, name: &[u8], value: &[u8]) uses alloc {
+    if !t.ok { return; }
+    t.ok = false;
+    if t.entries >= ENTRIES || name.len() == 0 || !plain(&name) || !plain(&value) { return; }
+    let names = vec_try_reserve(&mut t.names, name.len());
+    let values = vec_try_reserve(&mut t.values, value.len());
+    if !names || !values { return; }
+    vec_extend_from_slice(&mut t.names, &name);
+    vec_extend_from_slice(&mut t.values, &value);
+    if t.names.len() > 65535 || t.values.len() > 65535 { return; }
+    t.entries += 1;
+    t.name_end[t.entries] = t.names.len() as u32;
+    t.value_end[t.entries] = t.values.len() as u32;
+    t.ok = true;
+}
+
+fn entries(t: &mut Table) uses alloc {
+    row(&mut t, b":authority", b"");
+    row(&mut t, b":method", b"GET");
+    row(&mut t, b":method", b"POST");
+    row(&mut t, b":path", b"/");
+    row(&mut t, b":path", b"/index.html");
+    row(&mut t, b":scheme", b"http");
+    row(&mut t, b":scheme", b"https");
+    row(&mut t, b":status", b"200");
+    row(&mut t, b":status", b"204");
+    row(&mut t, b":status", b"206");
+    row(&mut t, b":status", b"304");
+    row(&mut t, b":status", b"400");
+    row(&mut t, b":status", b"404");
+    row(&mut t, b":status", b"500");
+    row(&mut t, b"accept-charset", b"");
+    row(&mut t, b"accept-encoding", b"gzip, deflate");
+    row(&mut t, b"accept-language", b"");
+    row(&mut t, b"accept-ranges", b"");
+    row(&mut t, b"accept", b"");
+    row(&mut t, b"access-control-allow-origin", b"");
+    row(&mut t, b"age", b"");
+    row(&mut t, b"allow", b"");
+    row(&mut t, b"authorization", b"");
+    row(&mut t, b"cache-control", b"");
+    row(&mut t, b"content-disposition", b"");
+    row(&mut t, b"content-encoding", b"");
+    row(&mut t, b"content-language", b"");
+    row(&mut t, b"content-length", b"");
+    row(&mut t, b"content-location", b"");
+    row(&mut t, b"content-range", b"");
+    row(&mut t, b"content-type", b"");
+    row(&mut t, b"cookie", b"");
+    row(&mut t, b"date", b"");
+    row(&mut t, b"etag", b"");
+    row(&mut t, b"expect", b"");
+    row(&mut t, b"expires", b"");
+    row(&mut t, b"from", b"");
+    row(&mut t, b"host", b"");
+    row(&mut t, b"if-match", b"");
+    row(&mut t, b"if-modified-since", b"");
+    row(&mut t, b"if-none-match", b"");
+    row(&mut t, b"if-range", b"");
+    row(&mut t, b"if-unmodified-since", b"");
+    row(&mut t, b"last-modified", b"");
+    row(&mut t, b"link", b"");
+    row(&mut t, b"location", b"");
+    row(&mut t, b"max-forwards", b"");
+    row(&mut t, b"proxy-authenticate", b"");
+    row(&mut t, b"proxy-authorization", b"");
+    row(&mut t, b"range", b"");
+    row(&mut t, b"referer", b"");
+    row(&mut t, b"refresh", b"");
+    row(&mut t, b"retry-after", b"");
+    row(&mut t, b"server", b"");
+    row(&mut t, b"set-cookie", b"");
+    row(&mut t, b"strict-transport-security", b"");
+    row(&mut t, b"transfer-encoding", b"");
+    row(&mut t, b"user-agent", b"");
+    row(&mut t, b"vary", b"");
+    row(&mut t, b"via", b"");
+    row(&mut t, b"www-authenticate", b"");
+}
+
+fn text(out: &mut Writer, name: &[u8], bytes: &[u8]) uses alloc {
+    heading(&mut out, &name, b"u8", bytes.len());
+    put(&mut out, b"b\"");
+    put(&mut out, &bytes);
+    put(&mut out, b"\";\n");
+}
+
+fn fields(out: &mut Writer) -> bool uses alloc {
+    let mut t = Table {
+        names: vec_new(), values: vec_new(),
+        name_end: [0u32; 62], value_end: [0u32; 62],
+        entries: 0, ok: true,
+    };
+    entries(&mut t);
+    if !t.ok || t.entries != ENTRIES { return false; }
+    put(&mut out, b"/// The static table (RFC 7541 Appendix A): entry i spans NAME_OFF[i-1]..NAME_OFF[i] of\n");
+    put(&mut out, b"/// NAMES and VALUE_OFF[i-1]..VALUE_OFF[i] of VALUES.\n");
+    text(&mut out, b"NAMES", &t.names);
+    text(&mut out, b"VALUES", &t.values);
+    let names = array(&mut out, b"NAME_OFF", b"u16", &t.name_end, 16);
+    let values = array(&mut out, b"VALUE_OFF", b"u16", &t.value_end, 16);
+    names && values
+}
+
+// ---- Splicing ----
+
+fn matches_at(source: &[u8], at: usize, want: &[u8]) -> bool {
+    if at > source.len() || want.len() > source.len() - at { return false; }
+    if at > 0 && source[at - 1] != 10 { return false; }
+    for i in 0usize..want.len() {
+        if source[at + i] != want[i] { return false; }
+    }
+    true
+}
+
+// The only line equal to want.
+fn only_line(source: &[u8], want: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for at in 0usize..source.len() {
+        if matches_at(&source, at, &want) {
+            if found != None { return None; }
+            found = Some(at);
+        }
+    }
+    found
+}
+
+fn rewrite(source: &[u8], static_table: bool) -> Option<Vec<u8>> uses alloc {
+    let begin = b"// BEGIN GENERATED TABLES (generators/h2)\n";
+    let head = only_line(&source, &begin)?;
+    let start = head + begin.len();
+    let end = only_line(&source, b"// END GENERATED TABLES\n")?;
+    if end < start { return None; }
+    let mut out = writer();
+    put(&mut out, &source[0..start]);
+    let written = if static_table { fields(&mut out) } else { huffman(&mut out) };
+    if !written { return None; }
+    put(&mut out, &source[end..source.len()]);
+    finish(out)
+}
+
+fn read_source(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut remaining: usize = LIMIT + 1;
+    while remaining > 0
+        decreases remaining
+    {
+        match read_byte() {
+            Some(c) => {
+                if source.len() >= LIMIT { return false; }
+                let room = vec_try_reserve(&mut source, 1);
+                if !room { return false; }
+                vec_push(&mut source, c);
+            }
+            None => { return true; }
+        }
+        remaining -= 1;
+    }
+    false
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut which = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut which);
+    let more = os_arg(2, &mut extra);
+    let static_table = n == 6 && equal(&which[0..6], b"static");
+    if more != -2 || !(static_table || (n == 7 && equal(&which[0..7], b"huffman"))) {
+        eprint_bytes(b"usage: h2_tables huffman|static < SOURCE\n");
+        return 2;
+    }
+    let mut source: Vec<u8> = vec_new();
+    let complete = read_source(&mut source);
+    if !complete {
+        eprint_bytes(b"Expected at most 262144 bytes of source.\n");
+        return 1;
+    }
+    let output = rewrite(&source, static_table);
+    match output {
+        Some(bytes) => {
+            print_bytes(&bytes);
+            0
+        },
+        None => {
+            eprint_bytes(b"Expected one generated region between its markers.\n");
+            1
+        },
+    }
+}

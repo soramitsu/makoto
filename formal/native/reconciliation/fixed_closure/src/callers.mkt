@@ -1,0 +1,153 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::bytes::equal;
+use std::json_object::checked;
+use std::json_value::boolean;
+use std::json_value::same;
+
+struct Sources {
+    loops: Vec<u8>,
+    decode: Vec<u8>,
+    forms: Vec<u8>,
+}
+
+// The decoder packet carries all three proof modules. Check its two
+// inherited modules against their originals before reading any tables.
+fn sources(plan: &[u8], doc: &[u8]) -> Option<Sources> uses alloc {
+    if count(&doc,0)? != 2 { return None; }
+    let parents = item(&doc,0,0);
+    let local = item(&doc,0,1);
+    let native = field(&doc,parents,b"vector");
+    let packed = field(&doc,parents,b"vector-bits");
+    let decoder = field(&doc,parents,b"vector-decode");
+    let modules = field(&plan,0,b"modules");
+    for i in 0usize..3 {
+        let name = string(&plan,item(&plan,modules,i))?;
+        let key = std::bytes::concat(&name,b".lean")?;
+        let inherited = field(&doc,decoder,&key);
+        if !same(&doc,inherited,field(&doc,local,&name)) { return None; }
+        if i == 0 && !same(&doc,inherited,field(&doc,native,&key)) { return None; }
+        if i == 1 && !same(&doc,inherited,field(&doc,packed,&key)) { return None; }
+    }
+    let loops = string(&doc,field(&doc,native,b"arithmetic.json"))?;
+    let forms = string(&doc,field(&doc,native,b"forms.json"))?;
+    let decode = string(&doc,field(&doc,decoder,b"decoders.json"))?;
+    Some(Sources { loops:checked(&loops)?, forms:checked(&forms)?, decode:checked(&decode)? })
+}
+
+fn member(plan: &[u8], table: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let pos = field(&plan,0,&table);
+    for i in 0usize..2 {
+        let key = string(&plan,item(&plan,pos,i))?;
+        if equal(&name,&key) { return Some(i); }
+    }
+    Some(2)
+}
+
+fn body(doc: &[u8], row: usize, code: &[u8], name: &[u8], caller: bool) -> Option<()> uses alloc {
+    let label = string(&doc,field(&doc,row,b"generated"))?;
+    let source = string(&code,field(&code,0,&name))?;
+    let digest = std::sha256::hex(&source);
+    if !equal(&label,&digest) { return None; }
+    if caller && std::bytes::occurrences(&source,b"zFPToFixed(") != 1 { return None; }
+    Some(())
+}
+
+fn loops(plan: &[u8], doc: &[u8], code: &[u8], names: &mut Writer) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut seen = [false;2];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = field(&doc,rows[i],b"target");
+        let name = string(&doc,pos)?;
+        let n = member(&plan,b"targets",&name)?;
+        if n == 2 { continue; }
+        if n >= 2 || seen[n] { return None; }
+        if code.len() > 0 { body(&doc,rows[i],&code,&name,true)?; }
+        if seen[0] || seen[1] { put(&mut names,b","); }
+        put_json(&mut names,&doc,pos)?;
+        seen[n] = true;
+    }
+    if !seen[0] || !seen[1] { return None; }
+    Some(())
+}
+
+fn decoders(plan: &[u8], doc: &[u8], code: &[u8], names: &mut Writer, index: &mut Writer)
+    -> Option<[u8;2048]> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut tags = [0u8;2048];
+    let mut n = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let family = string(&doc,field(&doc,row,b"family"))?;
+        if member(&plan,b"families",&family)? == 2 { continue; }
+        let tag = unsigned(&doc,field(&doc,row,b"tag"))?;
+        if tag >= 2048 || tags[tag as usize] != 0 || n >= 40 { return None; }
+        let pos = field(&doc,row,b"inner");
+        let name = string(&doc,pos)?;
+        if code.len() > 0 { body(&doc,row,&code,&name,false)?; }
+        tags[tag as usize] = 1;
+        put(&mut names,b","); put_json(&mut names,&doc,pos)?;
+        if n > 0 { put(&mut index,b","); }
+        put(&mut index,b"\""); number(&mut index,tag); put(&mut index,b"\":");
+        put_json(&mut index,&doc,pos)?;
+        n += 1;
+    }
+    if n != 40 { return None; }
+    Some(tags)
+}
+
+fn forms(doc: &[u8], tags: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut seen = [false;2048];
+    let mut n = 0usize;
+    let mut used = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if boolean(&doc,field(&doc,row,b"to_float"))? { continue; }
+        let tag = unsigned(&doc,field(&doc,row,b"tag"))?;
+        if tag >= 2048 || tag as usize >= tags.len() || tags[tag as usize] == 0 || n >= 80 { return None; }
+        if !seen[tag as usize] {
+            if used >= 40 { return None; }
+            used += 1;
+            seen[tag as usize] = true;
+        }
+        if n > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,row)?;
+        n += 1;
+    }
+    if used != 40 || n != 80 { return None; }
+    Some(())
+}
+
+pub fn join(plan: &[u8], doc: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let tables = sources(&plan,&doc)?;
+    let mut names = writer();
+    let mut index = writer();
+    put(&mut names,b"[");
+    loops(&plan,&tables.loops,&code,&mut names)?;
+    let tags = decoders(&plan,&tables.decode,&code,&mut names,&mut index)?;
+    put(&mut names,b"]");
+    let mut out = writer();
+    put(&mut out,b"[[");
+    forms(&tables.forms,&tags,&mut out)?;
+    let mapping = finish(index)?;
+    put(&mut out,b"],{");
+    put(&mut out,&mapping);
+    put(&mut out,b"}]");
+    let result_bytes = if code.len()==0 { finish(names)? } else { finish(out)? };
+    if result_bytes.len() < 42 { return None; }
+    Some(result_bytes)
+}

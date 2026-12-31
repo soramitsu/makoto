@@ -1,7 +1,8 @@
 # Give each unbound host function the call of the same name in host.c.
-# A slice becomes its pointer and length. Refuse any other shape.
+# A slice or vector becomes its pointer and length. Refuse other shapes.
 BEGIN {
-    wanted = "batch second one report close lifetime payment_window maintenance_window time watch unwatch request releases"
+    wanted = "batch second one report close lifetime payment_window maintenance_window time " \
+        "watch unwatch request released events arm disarm place place_words frame"
     total = split(wanted, name, " ")
     for (i = 1; i <= total; i++) expected["host_" name[i]] = 1
 }
@@ -18,6 +19,8 @@ BEGIN {
         if (split(part[i], word, " ") != 2) fail("unexpected parameter in " hook)
         if (word[1] == "m_mut" || word[1] == "m_words" || word[1] == "m_slice")
             value = word[2] ".data, " word[2] ".len"
+        else if ((word[1] == "m_vec" || word[1] == "m_slots") && sub(/^\*/, "", word[2]))
+            value = word[2] "->data, " word[2] "->len"
         else if (word[1] == "m_u64" || word[1] == "m_u8") value = word[2]
         else fail("unexpected type in " hook)
         call = call (i > 1 ? ", " : "") value

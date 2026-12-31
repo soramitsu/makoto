@@ -4,7 +4,7 @@
 
 ## What is checked
 
-The [reader](semantics_link.py) reconstructs the LLVM symbol order from the pinned `armv9.ll`, checks the symbol digest, and compares every `Proc` record to the header of `flow.bin`. The file `index.json` records each selected symbol's original ordinal, byte range, body digest and size. The reader decodes the exact blocks in that range, with the original successor ordering, reset masks, operations, calls and exception tests. It follows call indices transitively before replacing references by the summaries used in [SemanticsCheck](SemanticsCheck.lean).
+The [host](semantics_link.py) reconstructs the LLVM symbol order from the pinned `armv9.ll` and checks the symbol digest. The [Makoto reader](flow_paths/src/main.mkt) compares every `Proc` record to the header of `flow.bin`. The file `index.json` records each selected symbol's original ordinal, byte range, body digest and size. The reader decodes the exact blocks in that range, with the original successor ordering, reset masks, operations, calls and exception tests. It follows call indices transitively before replacing references by the summaries used in [SemanticsCheck](SemanticsCheck.lean).
 
 | Population | Checked quantity |
 | --- | ---: |
@@ -29,6 +29,32 @@ The [frames theorem](SemanticsFrames.lean) applies to this checked environment. 
 The `trace` field of `Laws` asks for a path starting clear and returning with the actual observed post-call bit for each selected unchecked execution target and input. The bit may be either Boolean value in the premise. Its equality to the clear starting bit follows from the validated program. Proving path existence from arbitrary concrete C or machine-code execution remains open. Calls with a checked return can still raise exceptions.
 
 `Prefix` uses nondeterministic data branches, admits callees with the same summary inside the selected environment and treats rank-zero external calls as preserving the bit. The LLVM reader and projection are trusted. The theorem retains state loading, clear entry, actual call membership, body refinement and cleanup laws. It does not establish that any particular runtime realizes those laws or that every invocation terminates.
+
+## Port comparison
+
+Run the generated fixture from the repository root with Kamotsu built
+from this checkout. It exercises the complete table sizes, a 129-bit
+incoming mask, nested calls and damaged inputs.
+
+```sh
+sh formal/native/reconciliation/flow_paths/test.sh
+```
+
+Both readers rejected the local LLVM extraction, which reached 858
+roots and 90 external functions. A separate controlled input added 14
+synthetic roots and redirected calls to one external symbol in three
+bodies to a symbol with the same summary. This reached the issued
+population sizes. Both readers agreed on 16 valid inputs and 45
+refusals. All 1,309,787 bytes of the 35 generated modules matched.
+Makoto also rejected two damaged templates.
+
+Lean and `leanchecker` replayed 41 modules, including a reduced
+`ExitIndex` fixture. The proof log audit checked 56 declarations in
+the other 40 modules, including 37 from the generated modules.
+Lean rejected twelve false claims and a changed operation in the
+first block. The host comparison matched 39 files and 14 refusals
+using stand-in parent records and logs. The complete 290-module
+replay requires the qualified inputs below.
 
 ## Reproduction
 

@@ -1,3 +1,4 @@
+mod linked;
 use std::bit_fields::relative;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -343,7 +344,72 @@ fn redirect(pc: u64, dest: u64) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+
+fn options() -> Option<Vec<u8>> uses env,alloc,io {
+    let args = std::cli::arguments(2,25)?;
+    let keys = b"image core out control bulk acyclic utf8 vector scalar normal reload unit";
+    let d = std::cli_options::object(&args,&keys,b"writers")?;
+    if !std::json::is_value(&d,field(&d,0,b"writers"),b"true") { return None; }
+    let names = std::byte_fields::split_ranges(&keys,b" ")?;
+    let mut out = writer();
+    let mut count = 0usize;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > keys.len() { return None; }
+        let pos = field(&d,0,&keys[a..b]);
+        if pos >= d.len() {
+            if i < 9 {
+                eprint_bytes(b"--writers requires --image, --core, --out, --control, --bulk, --acyclic, --utf8, --vector and --scalar\n");
+                return None;
+            }
+            continue;
+        }
+        let value = std::json_value::string(&d,pos)?;
+        put(&mut out,&value);
+        put(&mut out,b"\0");
+        if count >= 12 { return None; }
+        count = count + 1;
+    }
+    if count != 9 && count != 12 {
+        eprint_bytes(b"guarded writers require --normal, --reload and --unit\n");
+        return None;
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    if std::bytes::equal(&mode,b"--options") { return options(); }
+    if std::bytes::equal(&mode,b"--branches") {
+        let mut extra = [0u8;1];
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let dir = std::file_args::path_argument(2)?;
+        return linked::branches(&dir);
+    }
+    if std::bytes::equal(&mode,b"--publish") {
+        let dir = std::file_args::path_argument(2)?;
+        let out = std::file_args::path_argument(3)?;
+        let mut extra = [0u8;1];
+        let more = os_arg(4,&mut extra);
+        if more == -2 { return linked::publish(&dir,&out,b""); }
+        let template = read_argument(4,4194304)?;
+        let last = os_arg(5,&mut extra);
+        if last != -2 || template.len() == 0 { return None; }
+        return linked::publish(&dir,&out,&template);
+    }
+    if std::bytes::equal(&mode,b"--prepare") {
+        let dir = std::file_args::path_argument(2)?;
+        let mut extra = [0u8;1];
+        let more = os_arg(3,&mut extra);
+        if more == -2 { return linked::prepare(&dir,b""); }
+        let normal = std::file_args::path_argument(3)?;
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        return linked::prepare(&dir,&normal);
+    }
     let raw = read_argument(1,1048576)?;
     let d = compact(&raw)?;
     let code = read_argument(2,67108864)?;

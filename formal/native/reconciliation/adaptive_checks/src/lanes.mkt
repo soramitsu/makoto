@@ -1,0 +1,179 @@
+// The symbolic CPU supplies a topologically ordered graph. Each row
+// contains an operation tag, bit width and three parameter slots.
+// Preserve every complete 64-bit add and each adjacent-byte comparison.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+#[derive(Copy)]
+struct Node {
+    tag: usize,
+    width: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+}
+
+struct Slice {
+    id: usize,
+    offset: usize,
+}
+
+fn valid(nodes: &[Node], op: &Node) -> bool {
+    let n = op.width;
+    let x = op.x;
+    let y = op.y;
+    let z = op.z;
+    if n == 0 || n > 65536 || op.tag > 10 || (op.tag != 9 && z != 0) { return false; }
+    if op.tag == 0 { return n == 8 && x < 257 && y == 0; }
+    if op.tag == 1 { return y == 0 && ((n == 8 && (x == 0 || x == 255)) || (n == 64 && x == 1)); }
+    if x >= nodes.len() { return false; }
+    let left = nodes[x].width;
+    // Extract records the lower bit index. Zero extension and bitwise
+    // complement are unary. Other parameters are child node indices.
+    if op.tag == 2 { return left >= n && y <= left - n; }
+    if op.tag == 7 { return n >= left && y == 0; }
+    if op.tag == 8 { return n == left && y == 0; }
+    if y >= nodes.len() { return false; }
+    let right = nodes[y].width;
+    if op.tag == 3 { return n >= left && right == n-left; }
+    if op.tag == 9 { return left == 1 && right == n && z < nodes.len() && nodes[z].width == n; }
+    if op.tag == 10 { return n == 1 && left == right; }
+    left == n && right == n
+}
+
+fn parse(doc: &[u8]) -> Option<Vec<Node>> uses alloc {
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut nodes: Vec<Node> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = std::json_matrix::unsigned_row(&doc,rows[i],5)?;
+        if cells.len() != 5 { return None; }
+        let op = Node { tag:cells[0] as usize, width:cells[1] as usize,
+                        x:cells[2] as usize, y:cells[3] as usize, z:cells[4] as usize };
+        if !valid(&nodes,&op) { return None; }
+        let ok = vec_try_reserve(&mut nodes,1);
+        if !ok { return None; }
+        vec_push(&mut nodes,op);
+    }
+    Some(nodes)
+}
+
+// Follow a lane only through wiring operations and idempotent OR.
+fn peel(nodes: &[Node], root: usize, start: usize, bits: usize) -> Option<Slice> {
+    let mut id = root;
+    let mut offset = start;
+    for i in 0usize..nodes.len() {
+        if id >= nodes.len() { return None; }
+        let n = nodes[id].width;
+        if n < bits || offset > n-bits { return None; }
+        let tag = nodes[id].tag;
+        let x = nodes[id].x;
+        let y = nodes[id].y;
+        if tag == 2 {
+            if offset > usize::MAX-y { return None; }
+            offset += y;
+            id = x;
+        } else if tag == 3 {
+            if y >= nodes.len() { return None; }
+            let right = nodes[y].width;
+            if offset >= right {
+                offset -= right;
+                id = x;
+            } else {
+                if bits > right-offset { return None; }
+                id = y;
+            }
+        } else if tag == 4 && x == y { id = x; }
+        else { return Some(Slice { id:id, offset:offset }); }
+    }
+    None
+}
+
+fn widen(nodes: &[Node], id: usize, bits: usize) -> Option<Slice> {
+    if id >= nodes.len() || nodes[id].tag != 7 || nodes[id].width != bits { return None; }
+    let src = nodes[id].x;
+    if src >= nodes.len() || nodes[src].width != bits/2 { return None; }
+    peel(&nodes,src,0,bits/2)
+}
+
+fn byte(nodes: &[Node], id: usize) -> Option<usize> {
+    if id >= nodes.len() || nodes[id].width != 8 { return None; }
+    let value = peel(&nodes,id,0,8)?;
+    if value.offset != 0 || value.id >= nodes.len() || nodes[value.id].tag != 0 { return None; }
+    Some(nodes[value.id].x)
+}
+
+fn constant(nodes: &[Node], id: usize, value: usize) -> bool {
+    id < nodes.len() && nodes[id].tag == 1 && nodes[id].x == value
+}
+
+fn leaf(nodes: &[Node], id: usize, offset: usize) -> Option<usize> {
+    if id >= nodes.len() || nodes[id].tag != 6 { return None; }
+    let a = peel(&nodes,nodes[id].x,offset,64)?;
+    let b = peel(&nodes,nodes[id].y,offset,64)?;
+    if a.offset != 0 || b.offset != 0 { return None; }
+    let lane = if constant(&nodes,a.id,1) { b.id }
+        else if constant(&nodes,b.id,1) { a.id } else { return None; };
+    let half = widen(&nodes,lane,64)?;
+    if half.offset != 0 { return None; }
+    let quarter = widen(&nodes,half.id,32)?;
+    if quarter.offset != 0 { return None; }
+    let low = widen(&nodes,quarter.id,16)?;
+    // The inversion acts on a packed register. Preserve the byte
+    // position until reaching the individual 8-bit comparison.
+    if low.id >= nodes.len() || nodes[low.id].tag != 8 { return None; }
+    let flag = peel(&nodes,nodes[low.id].x,low.offset,8)?;
+    let ite = flag.id;
+    if flag.offset != 0 || ite >= nodes.len() || nodes[ite].tag != 9
+        || !constant(&nodes,nodes[ite].y,255) || !constant(&nodes,nodes[ite].z,0) { return None; }
+    let cond = nodes[ite].x;
+    if cond >= nodes.len() || nodes[cond].tag != 10 { return None; }
+    let left = byte(&nodes,nodes[cond].x)?;
+    let right = byte(&nodes,nodes[cond].y)?;
+    if left < right && right-left == 1 { return Some(left); }
+    if right < left && left-right == 1 { return Some(right); }
+    None
+}
+
+fn visit(out: &mut Writer, seen: &mut [u8;256], nodes: &[Node], root: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let position = peel(&nodes,root,0,64)?;
+    let id = position.id;
+    if id >= nodes.len() { return None; }
+    if nodes[id].tag == 5 {
+        if nodes[id].width != 64 { return None; }
+        put(&mut out,b"(.add ");
+        visit(&mut out,&mut seen,&nodes,nodes[id].x,fuel-1)?;
+        put(&mut out,b" ");
+        visit(&mut out,&mut seen,&nodes,nodes[id].y,fuel-1)?;
+    } else {
+        let i = leaf(&nodes,id,position.offset)?;
+        if i >= 256 || seen[i] != 0 { return None; }
+        seen[i] = 1;
+        put(&mut out,b"(.leaf ");
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+pub fn reduction(doc: &[u8]) -> Option<Vec<u8>> {
+    let nodes = parse(&doc)?;
+    if nodes.len() == 0 { return None; }
+    let root = nodes.len()-1;
+    if root >= nodes.len() || nodes[root].width != 64 { return None; }
+    let mut seen = [0u8;256];
+    let mut out = writer();
+    visit(&mut out,&mut seen,&nodes,root,256)?;
+    for i in 0usize..256 {
+        if seen[i] == 0 { return None; }
+    }
+    let term = finish(out)?;
+    if term.len() == 0 { return None; }
+    Some(term)
+}

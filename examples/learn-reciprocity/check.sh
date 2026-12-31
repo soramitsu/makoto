@@ -42,7 +42,7 @@ build_program() {
         set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
     fi
     "${CC:-cc}" "$@" "$tmp/$name.c" -o "$tmp/$name"
-    if { [ "$mode" = test ] || [ "$mode" = rebuild ] || [ "$mode" = dependent ]; } && [ "$name" != produce ]; then
+    if { [ "$mode" = test ] || [ "$mode" = rebuild ] || [ "$mode" = dependent ] || [ "$mode" = metatheory ]; } && [ "$name" != produce ]; then
         "${CC:-cc}" "$@" -DMAKOTO_TEST "$tmp/$name.c" -o "$tmp/$name-tests"
         "$tmp/$name-tests"
     fi
@@ -61,7 +61,8 @@ case "$mode" in
         mkdir "$tmp/meta-src"
         build_program meta "$tmp/meta-src" "$kernel/meta.mkt"
         cp "$kernel/prooflex.mkt" "$tmp/meta-src/"
-        for reader in reflect telescopes recursor evaluate jointread reductions rows; do
+        for reader in reflect telescopes recursor evaluate jointread reductions rows \
+            frameread lexread spellread parseread archiveread graphread; do
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex
         done
         sh "$here/meta-test.sh" "$tmp" "$kernel/meta"

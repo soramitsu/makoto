@@ -119,6 +119,96 @@ for change in '.obligations[1].depends_on=["extra"]' '.obligations[2].axioms=["e
     reject stage-ordered transfer core observer rejected.zip empty
     test -z "$(ls -A empty)"
 done
+# Exercise both Windows profiles without a question table. Use only the
+# locally generated input bytes and independent digests, even on CI.
+for name in transfer gate; do
+    (
+        mkdir "direct-$name"
+        cd "direct-$name"
+        mkdir "$name.evidence" output empty
+        case "$name" in
+            transfer) rules=1; profile=makoto-linear/3;;
+            gate) rules=2; profile=makoto-linear/4;;
+        esac
+        jq --arg name "$name" '.package=$name' ../core >core
+        digest=$({ printf 'makoto.core.v1\0'; cat core; } | shasum -a 256 | cut -d' ' -f1)
+        jq --arg name "$name" --arg core "sha256:$digest" --argjson rules "$rules" --arg profile "$profile" '
+            .package.name=$name | .core=$core | .toolchain.ukehi_rules=$rules |
+            .toolchain.saniwa_profile=$profile | .summary={total:3,proved:3,assumed:0,open:0}
+        ' ../original >release
+        for i in 0 1 2; do
+            jq --arg profile "$profile" '.profile=$profile' "../$i.data" >"$i.data"
+            key=$({ printf 'makoto.evidence.v1\0'; cat "$i.data"; } | shasum -a 256 | cut -d' ' -f1)
+            cp "$i.data" "$name.evidence/$key"
+            jq --argjson i "$i" --arg hash "sha256:$key" '.obligations[$i].evidence=$hash' release >next
+            mv next release
+        done
+        cp release "$name.ofuda"
+        zip -Xq all.zip "$name.ofuda" "$name.evidence/"*
+        "$bin" stage-core "$name" core all.zip output >tag
+        test "$(cat tag)" = '["x64","build"]'
+        cmp release output/ofuda
+        for i in 0 1 2; do cmp "$i.data" "output/$i.cert"; done
+        "$bin" verify-core "$name" core all.zip output >verified
+        cmp tag verified
+        reject stage-core "$name" core all.zip output
+        reject stage-core "$name" core all.zip
+        reject stage-core "$name" core all.zip empty extra
+        cp core stale
+        printf '\n' >>stale
+        reject stage-core "$name" stale all.zip empty
+        reject verify-core "$name" stale all.zip output
+        for f in ofuda 0.cert 1.cert 2.cert; do
+            mv "output/$f" saved
+            reject verify-core "$name" core all.zip output
+            cat saved saved >"output/$f"
+            reject verify-core "$name" core all.zip output
+            mv saved "output/$f"
+        done
+        for change in '.obligations|=reverse' '.toolchain.build="other"' '.codegen.target="arm"'; do
+            jq "$change" release >"$name.ofuda"
+            zip -Xq other.zip "$name.ofuda" "$name.evidence/"*
+            reject verify-core "$name" core other.zip output
+        done
+        touch output/extra
+        reject verify-core "$name" core all.zip output
+        # The Core must describe the package even if the digest is correct.
+        jq '.package="other"' core >other-core
+        digest=$({ printf 'makoto.core.v1\0'; cat other-core; } | shasum -a 256 | cut -d' ' -f1)
+        jq --arg hash "sha256:$digest" '.core=$hash' release >"$name.ofuda"
+        zip -Xq other-core.zip "$name.ofuda" "$name.evidence/"*
+        reject stage-core "$name" other-core other-core.zip empty
+        for change in '.package.name="other"' '.core="stale"' '.toolchain.ukehi_rules=0' \
+                      '.toolchain.saniwa_profile="other"' '.summary.total=2' '.summary.proved=2' \
+                      '.summary.assumed=1' '.summary.open=1' 'del(.obligations[0])' \
+                      '.obligations=[]|.summary.total=0|.summary.proved=0' '.base="other"' \
+                      '.obligations[0].goal="other"' '.obligations[1].id="other"' \
+                      '.obligations[0].status="open"' '.obligations[1].depends_on=["extra"]' \
+                      '.obligations[2].axioms=["extra"]' '.obligations[0].evidence=.obligations[1].evidence'; do
+            jq "$change" release >"$name.ofuda"
+            zip -Xq bad.zip "$name.ofuda" "$name.evidence/"*
+            reject stage-core "$name" core bad.zip empty
+            test -z "$(ls -A empty)"
+        done
+        cp release "$name.ofuda"
+        key=$(jq -r '.obligations[1].evidence[7:]' release)
+        mv "$name.evidence/$key" saved
+        zip -Xq missing.zip "$name.ofuda" "$name.evidence/"*
+        reject stage-core "$name" core missing.zip empty
+        printf x >"$name.evidence/$key"
+        zip -Xq changed.zip "$name.ofuda" "$name.evidence/"*
+        reject stage-core "$name" core changed.zip empty
+        mv "$name.evidence/$key" changed
+        # Give one receipt the wrong profile but a valid new address.
+        jq '.profile="other"' 1.data >wrong
+        key=$({ printf 'makoto.evidence.v1\0'; cat wrong; } | shasum -a 256 | cut -d' ' -f1)
+        cp wrong "$name.evidence/$key"
+        jq --arg hash "sha256:$key" '.obligations[1].evidence=$hash' release >"$name.ofuda"
+        zip -Xq wrong.zip "$name.ofuda" "$name.evidence/"*
+        reject stage-core "$name" core wrong.zip empty
+        test -z "$(ls -A empty)"
+    )
+done
 # The service identity reader uses the complete ordered inventory.
 cp -R transfer.evidence gate.evidence
 jq '.package={name:"gate",kind:"bin"}' packet >gate.ofuda

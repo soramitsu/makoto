@@ -1,0 +1,156 @@
+// The independent emulator supplies the bank and memory at each call.
+// Nothing in this computation assumes that a handler returned.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_bytes;
+use std::little_endian::load64;
+use std::bytes::equal;
+use std::sha256::hex;
+
+const SP: u64 = 0x30ffff5b0;
+const LEDGER: u64 = 0x30ffff4e0;
+const BASE: u64 = 0x100174000;
+
+fn entry(observation: &[u8], prefix: &[u8], lo: u64, hi: u64) -> Option<()> uses io {
+    if observation.len() != 1008 || lo > hi || hi > 1000000 { return None; }
+    if load64(&observation,8) != LEDGER || !equal(&observation[784..880],&prefix) {
+        eprint_bytes(b"different incoming ledger\n");
+        return None;
+    }
+    if load64(&observation,256) != SP-368 {
+        eprint_bytes(b"wrong batch frame\n");
+        return None;
+    }
+    for j in 0usize..8usize {
+        let p = state::origin(j)?;
+        let width = state::stride(j);
+        if width > 8 || p > 0x210000000 { return None; }
+        if load64(&observation,880+16*j) != p+width*lo || load64(&observation,888+16*j) != hi-lo {
+            eprint_bytes(b"different range\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn refusal(last: &[u8], prefix: &[u8], high: bool, calls: usize) -> Option<()> uses io {
+    let poison = [0xa5u8;96];
+    if last.len() != 1009 { return None; }
+    if !equal(&last[792..888],&poison) || calls != 1 || !equal(&last[888..984],&prefix) {
+        eprint_bytes(b"publication on refusal\n");
+        return None;
+    }
+    let link = if high { BASE+0x21934 } else { BASE+0x214ec };
+    if load64(&last,256) != SP-816 || load64(&last,248) != link {
+        eprint_bytes(b"wrong handler frame or link\n");
+        return None;
+    }
+    if load64(&last,984) != 0 || last[992] != 6 || load64(&last,1000) != 65535 || last[1008] != 0 {
+        eprint_bytes(b"wrong refusal\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn check(reply: &[u8], data: &[u8], trial: usize, stop: u64, initial: u64) -> Option<Vec<u8>> {
+    if reply.len() < 1009 || data.len() != 50001632 || trial > 2 { return None; }
+    let pos = reply.len()-1009;
+    if pos%1008 != 0 || pos/1008 > 16 { return None; }
+    let count = pos/1008;
+    let mut out = writer();
+    if trial == 0 { put(&mut out,b"\"return\":"); }
+    else if trial == 1 { put(&mut out,b",\"resolver\":"); }
+    else { put(&mut out,b",\"diagnostic\":"); }
+    put(&mut out,b"{\"calls\":[");
+    for i in 0usize..count {
+        if i >= 16 { return None; }
+        let at = 50000000+96*i;
+        let lo = (i as u64)*65535;
+        let hi = if i == 15 { 1000000u64 } else { lo+65535 };
+        if 1008*i+1008 > pos || at+96 > data.len() { return None; }
+        entry(&reply[1008*i..1008*i+1008],&data[at..at+96],lo,hi)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,lo);
+        put(&mut out,b",");
+        number(&mut out,hi);
+        put(&mut out,b"]");
+    }
+    if pos > 16128 || pos+1009 != reply.len() { return None; }
+    if load64(&reply,pos) != stop || load64(&reply,pos+152) != 0x12345678 {
+        eprint_bytes(b"wrong return target or x18\n");
+        return None;
+    }
+    let final = if trial == 0 { initial } else { initial +% 1u64 };
+    if load64(&reply,pos+784) != final {
+        eprint_bytes(b"wrong shared increment\n");
+        return None;
+    }
+    if trial > 0 {
+        refusal(&reply[pos..pos+1009],&data[50000000..50000096],trial == 2,count)?;
+    } else {
+        if count != 16 || load64(&reply,pos+256) != SP {
+            eprint_bytes(b"incomplete retail chain\n");
+            return None;
+        }
+        let want = state::publication(&data[50001536..50001632])?;
+        if !equal(&reply[pos+792..pos+888],&want) {
+            eprint_bytes(b"different retail tuple\n");
+            return None;
+        }
+    }
+    put(&mut out,b"],\"stop\":\"0x");
+    hexadecimal(&mut out,stop,0);
+    put(&mut out,b"\",\"initial\":");
+    number(&mut out,initial);
+    put(&mut out,b",\"final\":");
+    number(&mut out,final);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn report(code: &[u8], data: &[u8], version: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || data.len() != 50001632 || version.len() == 0 || version.len() > 128 { return None; }
+    for i in 0usize..version.len() {
+        if i >= version.len() { return None; }
+        let b = version[i];
+        if b < 32 || b > 126 || b == 34 || b == 92 { return None; }
+    }
+    let mut out = writer();
+    let image = hex(&code);
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&image);
+    put(&mut out,b"\",\"kind\":\"chain\",\"slide\":\"0x174000\",\"unicorn\":\"");
+    put(&mut out,&version);
+    put(&mut out,b"\",\"seed\":\"0x123456789abcdef\",\"totals\":[199782,83800600,79651843,4148757,800218,1599865,10690050],\"runs\":{");
+    put(&mut out,&cases);
+    put(&mut out,b"},\"columns\":[");
+    let mut pos = 0usize;
+    for j in 0usize..8usize {
+        let width = state::stride(j);
+        if width > 8 || pos > 50000000 { return None; }
+        let end = pos+1000000*(width as usize);
+        if end > data.len() { return None; }
+        let digest = hex(&data[pos..end]);
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+        pos = end;
+    }
+    if pos != 50000000 { return None; }
+    put(&mut out,b"],\"prefixes\":[");
+    for k in 0usize..17usize {
+        let at = 50000000+96*k;
+        if at+96 > data.len() { return None; }
+        if k > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        hex_bytes(&mut out,&data[at..at+96],false);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}

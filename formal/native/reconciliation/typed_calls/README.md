@@ -13,7 +13,7 @@ calls and six single-line variants with independent byte digests. Its
 diagnostic checks use synthetic Sail output, including a wrong filename
 and line. The test also accepts the path of a prebuilt checker.
 
-For the [full qualification](../concrete.md), `concrete_replay.py
+For the [full qualification](../concrete.md), `concrete_replay.sh
 --run-arguments` checks the pinned replay and signatures. A fresh run
 calls Sail on the original source and each variant. An archive replay
 regenerates the inputs and compares the files and recorded rejection

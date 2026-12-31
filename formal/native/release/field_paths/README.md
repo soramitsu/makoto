@@ -67,6 +67,6 @@ same image and Core throughout.
 
 ```sh
 release=formal/native/release
-python3 -B "$release/link_slot_memory.py" "$IMAGE" "$DIRECT"
-python3 -B "$release/link_slot_memory.py" --prefix-slots "$CORE" "$DIRECT" "$IMAGE" "$PREFIXES"
+sh "$release/link_slot_memory.sh" "$IMAGE" "$DIRECT"
+sh "$release/prefix_slots.sh" "$IMAGE" "$CORE" "$DIRECT" "$PREFIXES"
 ```

@@ -1,0 +1,359 @@
+// The candidate sources of a package, read once (kotowari/05-toolchain.md
+// section 6.3 step 2). cert_inventory then checks them against the modules
+// that src/main.mkt declares.
+//
+// Interface
+//   classify(path, list) -> Source     role, and the ranges of the module and
+//                                      the item in the path. A refused path
+//                                      has role NONE and one diagnostic
+//   ROLES                              names for cert_text::word
+//   snapshot()                         no files yet
+//   scan(root, s, list) -> bool        read a package from disk
+//   add(s, path, bytes)                or give the files in memory,
+//   seal(s, list) -> bool              then check them by the same rules
+//   count, path, contents, find        the files in the order of paths
+//   has_lock, lock, set_lock           Kamotsu.lock, which is no source
+//
+// The sources of a package are exactly these paths:
+//   Kamotsu.toml                            manifest, required
+//   Kotowari.toml                           policy
+//   src/main.mkt, src/<m>.mkt               module, for every `mod m;`
+//   src/<m>.spec.mkt, src/<m>.proof.mkt     spec, proof
+//   proofs/<module>/<item>.proof            script
+//
+// Nothing else is read. A verifier finds sources by these rules and never by
+// the file list of a certificate. The bytes that are parsed are the bytes that
+// are hashed. Names are compared with directory entries, so a file system that
+// ignores case cannot put Foo.mkt in the place of foo.mkt. Names are ASCII, so
+// no Unicode normalization makes two of them equal.
+
+use cert_files::Listing;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use diag::Diagnostics;
+
+pub const NONE: usize = 18446744073709551615;
+pub const ROLES: [u8; 40] = b"manifest policy module spec proof script";
+pub const MANIFEST: usize = 0;
+pub const POLICY: usize = 1;
+pub const MODULE: usize = 2;
+pub const SPEC: usize = 3;
+pub const PROOF: usize = 4;
+pub const SCRIPT: usize = 5;
+
+// chosen holds the indices of the accepted files in the order of their paths.
+pub struct Snapshot { paths: List, bytes: List, chosen: Vec<usize>, lock_bytes: Vec<u8>, locked: bool }
+
+pub fn snapshot() -> Snapshot uses alloc {
+    let paths = cert_text::list();
+    let bytes = cert_text::list();
+    Snapshot { paths: paths, bytes: bytes, chosen: vec_new(), lock_bytes: vec_new(), locked: false }
+}
+
+pub fn count(s: &Snapshot) -> usize { s.chosen.len() }
+pub fn path(s: &Snapshot, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&s.paths,s.chosen[i]) }
+pub fn contents(s: &Snapshot, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&s.bytes,s.chosen[i]) }
+pub fn has_lock(s: &Snapshot) -> bool { s.locked }
+pub fn lock(s: &Snapshot) -> Vec<u8> uses alloc { copy(&s.lock_bytes) }
+
+pub fn set_lock(s: &mut Snapshot, bytes: &[u8]) uses alloc {
+    let fresh = copy(&bytes);
+    let was = mem_replace(&mut s.lock_bytes,fresh);
+    s.locked = true;
+}
+
+/// The index of a path.
+pub fn find(s: &Snapshot, name: &[u8]) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = s.chosen.len();
+    while lo < hi decreases hi-lo {
+        let mid = lo+(hi-lo)/2;
+        if cert_text::compare_entry(&s.paths,s.chosen[mid],&name) < 0 { lo = mid+1; } else { hi = mid; }
+    }
+    if lo < s.chosen.len() && cert_text::compare_entry(&s.paths,s.chosen[lo],&name) == 0 { return Some(lo); }
+    None
+}
+
+pub fn add(s: &mut Snapshot, name: &[u8], bytes: &[u8]) uses alloc {
+    cert_text::push(&mut s.paths,&name);
+    cert_text::push(&mut s.bytes,&bytes);
+}
+
+fn say(list: &mut Diagnostics, code: &[u8], template: &[u8], a: &[u8], b: &[u8]) uses alloc {
+    let words = fill(&template,&a,&b,b"");
+    diag::error(&mut list,&code,diag::generated(),&words);
+}
+
+fn failed(list: &mut Diagnostics, template: &[u8], shown: &[u8], e: i64) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    cert_files::put_error(&mut why,e);
+    say(&mut list,&cert_codes::INVENTORY_IO,&template,&shown,&why);
+}
+
+fn ends(s: &[u8], tail: &[u8]) -> bool {
+    s.len() >= tail.len() && std::bytes::equal(&s[s.len()-tail.len()..s.len()],&tail)
+}
+
+/// ASCII letters in lower case.
+pub fn lower(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..s.len() {
+        let b = s[i];
+        cert_text::byte(&mut out,if b >= 65 && b <= 90 { b+32 } else { b });
+    }
+    out
+}
+
+#[derive(Copy)]
+pub struct Source { pub role: usize, pub module: usize, pub module_end: usize, pub item: usize, pub item_end: usize }
+
+fn source(role: usize, a: usize, b: usize, c: usize, d: usize) -> Source {
+    Source { role: role, module: a, module_end: b, item: c, item_end: d }
+}
+
+fn refused(list: &mut Diagnostics, code: &[u8], template: &[u8], path: &[u8], part: &[u8]) -> Source uses alloc {
+    say(&mut list,&code,&template,&path,&part);
+    source(NONE,0,0,0,0)
+}
+
+// The next `/` from an offset, or the length of the path.
+fn slash(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 47 { i += 1; }
+    i
+}
+
+const NO_MODULE: [u8; 82] = b"`{}` does not name a module file (`src/<module>.mkt`, `.spec.mkt` or `.proof.mkt`)";
+const NOT_ASCII: [u8; 69] = b"`{}` is not an ASCII path; source names derive from ASCII identifiers";
+const MISPLACED: [u8; 54] = b"`{}`: proof scripts are `proofs/<module>/<item>.proof`";
+
+/// What a path is, by its shape alone.
+pub fn classify(s: &[u8], list: &mut Diagnostics) -> Source uses alloc {
+    for i in 0usize..s.len() {
+        if s[i] >= 128 { return refused(&mut list,&cert_codes::INVALID_NAME,&NOT_ASCII,&s,b""); }
+    }
+    if s == b"Kamotsu.toml" { return source(MANIFEST,0,0,0,0); }
+    if s == b"Kotowari.toml" { return source(POLICY,0,0,0,0); }
+    let a = slash(&s,0);
+    let b = if a < s.len() { slash(&s,a+1) } else { a };
+    let c = if b < s.len() { slash(&s,b+1) } else { b };
+    if a < b && b == s.len() && std::bytes::equal(&s[0..a],b"src") && ends(&s[a+1..b],b".mkt") {
+        let mut role = MODULE;
+        let mut end = b-4;
+        if ends(&s[a+1..end],b".spec") { role = SPEC; end -= 5; }
+        else if ends(&s[a+1..end],b".proof") { role = PROOF; end -= 6; }
+        if !cert_names::is_identifier(&s[a+1..end]) { return refused(&mut list,&cert_codes::INVALID_NAME,&NO_MODULE,&s,b""); }
+        return source(role,a+1,end,0,0);
+    }
+    if !std::bytes::equal(&s[0..a],b"proofs") || !ends(&s,b".proof") {
+        return refused(&mut list,&cert_codes::INVALID_NAME,b"`{}` is not a source path",&s,b"");
+    }
+    // A name that is only an extension has an empty item.
+    if b == s.len() || c < s.len() { return refused(&mut list,&cert_codes::MISPLACED_SCRIPT,&MISPLACED,&s,b""); }
+    if !cert_names::is_identifier(&s[a+1..b]) { return refused(&mut list,&cert_codes::INVALID_NAME,b"`{}`: `{}` is not a module name",&s,&s[a+1..b]); }
+    let end = s.len()-6;
+    if !cert_names::is_item_name(&s[b+1..end]) { return refused(&mut list,&cert_codes::INVALID_NAME,b"`{}`: `{}` is not an item name",&s,&s[b+1..end]); }
+    source(SCRIPT,a+1,b,b+1,end)
+}
+
+/// Whether src/ holds a module, a spec or a proof companion by this path.
+pub fn is_module_source(s: &[u8]) -> bool uses alloc {
+    let mut ignored = diag::diagnostics();
+    let c = classify(&s,&mut ignored);
+    c.role == MODULE || c.role == SPEC || c.role == PROOF
+}
+
+// Paths that are equal without regard to case.
+fn collisions(paths: &List, list: &mut Diagnostics) uses alloc {
+    let mut folded = cert_text::list();
+    for i in 0usize..cert_text::entries(&paths) {
+        let name = cert_text::entry(&paths,i);
+        let small = lower(&name);
+        cert_text::push(&mut folded,&small);
+    }
+    let order = cert_text::order(&folded);
+    let mut i = 0usize;
+    while i < order.len() decreases order.len()-i {
+        let key = cert_text::entry(&folded,order[i]);
+        let mut end = i+1;
+        while end < order.len() && cert_text::compare_entry(&folded,order[end],&key) == 0 { end += 1; }
+        if end-i > 1 {
+            let mut names: Vec<u8> = vec_new();
+            for k in i..end {
+                if k > i { put(&mut names,b", "); }
+                let name = cert_text::entry(&paths,order[k]);
+                put(&mut names,b"`");
+                put(&mut names,&name);
+                put(&mut names,b"`");
+            }
+            say(&mut list,&cert_codes::CASE_COLLISION,b"paths collide under case folding: {}",&names,b"");
+        }
+        i = end;
+    }
+}
+
+/// Check the files that add has collected and put them in order: each path is
+/// a normalized ASCII path of a source, given once, and no two paths differ
+/// only by case.
+pub fn seal(s: &mut Snapshot, list: &mut Diagnostics) -> bool uses alloc {
+    let mut found = diag::diagnostics();
+    let ok = settle(&mut s,&mut found);
+    cert_report::finish(&mut list,&found);
+    ok
+}
+
+fn settle(s: &mut Snapshot, found: &mut Diagnostics) -> bool uses alloc {
+    let order = cert_text::order(&s.paths);
+    let mut good = cert_text::list();
+    let mut chosen: Vec<usize> = vec_new();
+    for k in 0usize..order.len() {
+        let name = cert_text::entry(&s.paths,order[k]);
+        let why = cert_names::path_problem(&name);
+        if why.len() > 0 { say(&mut found,&cert_codes::PATH_ESCAPE,b"not a package path: {}",&why,b""); continue; }
+        let c = classify(&name,&mut found);
+        if c.role == NONE { continue; }
+        let n = chosen.len();
+        if n > 0 && cert_text::compare_entry(&good,n-1,&name) == 0 {
+            say(&mut found,&cert_codes::INVALID_NAME,b"`{}` is given twice",&name,b"");
+            continue;
+        }
+        cert_text::push(&mut good,&name);
+        cert_text::cell(&mut chosen,order[k]);
+    }
+    collisions(&good,&mut found);
+    let was = mem_replace(&mut s.chosen,chosen);
+    diag::count(&found) == 0
+}
+
+// Large enough for any file. A read is limited by the size that is measured.
+const UNLIMITED: usize = 9223372036854775807;
+
+// Read a candidate, which must be a regular file. shown is its path in the
+// package.
+fn take(s: &mut Snapshot, full: &[u8], shown: &[u8], list: &mut Diagnostics) uses fs, alloc {
+    let kind = cert_files::kind(&full);
+    if kind == cert_files::SYMLINK {
+        say(&mut list,&cert_codes::SYMLINK,b"`{}` is a symbolic link; sources must be regular files inside the package",&shown,b"");
+        return;
+    }
+    if kind == cert_files::DIRECTORY || kind == cert_files::OTHER {
+        say(&mut list,&cert_codes::NOT_REGULAR,b"`{}` is not a regular file",&shown,b"");
+        return;
+    }
+    let read = std::file_snapshot::read(&full,UNLIMITED);
+    match read {
+        Ok(bytes) => { if shown == b"Kamotsu.lock" { set_lock(&mut s,&bytes); } else { add(&mut s,&shown,&bytes); } },
+        Err(e) => { failed(&mut list,b"cannot read `{}`: {}",&shown,e); },
+    }
+}
+
+fn listed(l: &Listing, shown: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    if cert_files::problem(&l) == 0 { return true; }
+    failed(&mut list,b"cannot list `{}`: {}",&shown,cert_files::problem(&l));
+    false
+}
+
+// Entries that are not UTF-8 are never sources. They are reported in src and
+// proofs, where every name counts.
+fn readable(name: &[u8], shown: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let bad = cert_text::fault(&name,0);
+    if bad.size == 0 { return true; }
+    let words = cert_text::lossy(&name);
+    say(&mut list,&cert_codes::INVALID_NAME,b"`{}/{}` is not a UTF-8 file name",&shown,&words);
+    false
+}
+
+fn closed(dir: &[u8], l: &Listing, shown: &[u8], list: &mut Diagnostics) uses fs, alloc {
+    if !cert_files::unchanged(&dir,&l) {
+        say(&mut list,&cert_codes::INVENTORY_IO,b"cannot list `{}`: the directory was replaced while it was read",&shown,b"");
+    }
+}
+
+// Read the files of one directory that have the extension in any case.
+fn take_all(s: &mut Snapshot, dir: &[u8], shown: &[u8], extension: &[u8], list: &mut Diagnostics) uses fs, alloc {
+    let l = cert_files::open(&dir,false);
+    if !listed(&l,&shown,&mut list) { return; }
+    for i in 0usize..cert_files::count(&l) {
+        let name = cert_files::name(&l,i);
+        if !readable(&name,&shown,&mut list) { continue; }
+        let small = lower(&name);
+        if !ends(&small,&extension) { continue; }
+        let full = cert_files::join(&shown,&name);
+        let c = classify(&full,&mut list);
+        if c.role == NONE { continue; }
+        let at = cert_files::join(&dir,&name);
+        take(&mut s,&at,&full,&mut list);
+    }
+    closed(&dir,&l,&shown,&mut list);
+}
+
+fn take_scripts(s: &mut Snapshot, dir: &[u8], list: &mut Diagnostics) uses fs, alloc {
+    let l = cert_files::open(&dir,false);
+    if !listed(&l,b"proofs",&mut list) { return; }
+    for i in 0usize..cert_files::count(&l) {
+        let name = cert_files::name(&l,i);
+        if !readable(&name,b"proofs",&mut list) { continue; }
+        let shown = cert_files::join(b"proofs",&name);
+        let at = cert_files::join(&dir,&name);
+        let kind = cert_files::kind(&at);
+        let small = lower(&name);
+        if kind == cert_files::SYMLINK { say(&mut list,&cert_codes::SYMLINK,b"`{}` is a symbolic link",&shown,b""); }
+        else if kind == cert_files::DIRECTORY { take_all(&mut s,&at,&shown,b".proof",&mut list); }
+        else if ends(&small,b".proof") { say(&mut list,&cert_codes::MISPLACED_SCRIPT,&MISPLACED,&shown,b""); }
+        // It may be a directory with scripts.
+        else if kind < 0 { failed(&mut list,b"cannot open `{}`: {}",&shown,kind); }
+    }
+    closed(&dir,&l,b"proofs",&mut list);
+}
+
+// The entries of a package that matter, and those that are directories.
+const TOP: [u8; 50] = b"Kamotsu.toml Kotowari.toml Kamotsu.lock src proofs";
+const FIRST_DIRECTORY: usize = 3;
+
+fn top_entry(s: &mut Snapshot, root: &[u8], l: &Listing, k: usize, list: &mut Diagnostics) uses fs, alloc {
+    let want = cert_text::word(&TOP,k);
+    let folded = lower(&want);
+    let mut found = false;
+    for i in 0usize..cert_files::count(&l) {
+        let name = cert_files::name(&l,i);
+        let small = lower(&name);
+        if std::bytes::equal(&name,&want) { found = true; }
+        else if std::bytes::equal(&small,&folded) { say(&mut list,&cert_codes::CASE_COLLISION,b"`{}` differs from `{}` only by case",&name,&want); }
+    }
+    if !found {
+        // The manifest and src are required.
+        if k == 0 || k == FIRST_DIRECTORY { say(&mut list,&cert_codes::MISSING_SOURCE,b"`{}` is missing",&want,b""); }
+        return;
+    }
+    let at = cert_files::join(&root,&want);
+    if k < FIRST_DIRECTORY { take(&mut s,&at,&want,&mut list); return; }
+    let kind = cert_files::kind(&at);
+    if kind == cert_files::SYMLINK { say(&mut list,&cert_codes::SYMLINK,b"`{}/` is a symbolic link",&want,b""); }
+    else if kind == cert_files::FILE || kind == cert_files::OTHER { say(&mut list,&cert_codes::NOT_REGULAR,b"`{}` is not a directory",&want,b""); }
+    else if kind < 0 { failed(&mut list,b"cannot open `{}`: {}",&want,kind); }
+    else if k == FIRST_DIRECTORY { take_all(&mut s,&at,b"src",b".mkt",&mut list); }
+    else { take_scripts(&mut s,&at,&mut list); }
+}
+
+/// Read the candidate sources of the package at root, which may itself be
+/// named through a symbolic link.
+pub fn scan(root: &[u8], s: &mut Snapshot, list: &mut Diagnostics) -> bool uses fs, alloc {
+    let mut found = diag::diagnostics();
+    let l = cert_files::open(&root,true);
+    let e = cert_files::problem(&l);
+    if e != 0 {
+        if e == -20 && cert_files::kind(&root) >= 0 {
+            say(&mut found,&cert_codes::NOT_REGULAR,b"the package root is not a directory",b"",b"");
+        } else { failed(&mut found,b"cannot open the package root{}: {}",b"",e); }
+        cert_report::finish(&mut list,&found);
+        return false;
+    }
+    for k in 0usize..5 { top_entry(&mut s,&root,&l,k,&mut found); }
+    let same = cert_files::join(&root,b".");
+    closed(&same,&l,b".",&mut found);
+    let ok = settle(&mut s,&mut found);
+    cert_report::finish(&mut list,&found);
+    ok
+}

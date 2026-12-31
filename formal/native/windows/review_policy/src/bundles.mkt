@@ -1,0 +1,257 @@
+// The ZIP codec supplies names and uncompressed bytes in central-directory
+// order. Index them without extracting any archive-specified path.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::makoto_digest::v1;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Files {
+    names: Pool,
+    used: Pool,
+}
+
+fn files(d: &[u8], names: &mut Pool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"files"))?;
+    if rows.len() == 0 || rows.len() > 512 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i])?;
+        if !std::path::is_normal_relative(&name) { return None; }
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+    }
+    Some(())
+}
+
+fn read(a: &mut Files, name: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let id = locate(&a.names,&name)?;
+    if id >= 512 { return None; }
+    intern(&mut a.used,&name)?;
+    read_argument(3+id,usize::MAX)
+}
+
+fn counts() -> Option<Vec<u8>> uses alloc {
+    std::bytes::copy(b"{\"codec\":52,\"divrem\":42,\"echo\":233,\"files\":16,\"fill\":54,\"gate\":8,\"ledger\":77,\"mask\":11,\"octet\":11,\"pair\":20,\"search\":53,\"transfer\":28,\"workspace\":80}")
+}
+
+fn providers() -> Option<Vec<u8>> uses alloc {
+    std::bytes::copy(b"{\"crypto\":43,\"tls\":119}")
+}
+
+fn code(name: &[u8]) -> u8 {
+    if equal(&name,b"crypto") || equal(&name,b"tls") { return 3; }
+    if equal(&name,b"echo") || equal(&name,b"files") || equal(&name,b"gate") { return 2; }
+    1
+}
+
+fn verified(raw: &[u8], doc: &[u8], verdict: &[u8], image: &[u8]) -> Option<()> uses alloc {
+    let v = sorted_ascii(&verdict)?;
+    if !is_value(&v,field(&v,0,b"outcome"),b"\"accepted\"") || !is_value(&v,field(&v,0,b"reviewed"),b"true") ||
+       !is_value(&v,field(&v,0,b"kind"),b"\"verify\"") ||
+       !is_value(&v,field(&v,0,b"schema"),b"\"makoto.kamotsu.message.v0\"") { return None; }
+    let wrapper = v1(b"ofuda",&raw)?;
+    let image_id = v1(b"artifact",&image)?;
+    let ofuda = string(&v,field(&v,0,b"ofuda"))?;
+    let artifact = string(&v,field(&v,0,b"artifact"))?;
+    let bin = field(&doc,0,b"artifact");
+    let released = string(&doc,field(&doc,bin,b"digest"))?;
+    if !equal(&wrapper,&ofuda) || !equal(&image_id,&artifact) || !equal(&image_id,&released)
+        || unsigned(&doc,field(&doc,bin,b"size"))? != image.len() as u64 { return None; }
+    Some(())
+}
+
+fn target(doc: &[u8], arch: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let pkg = field(&doc,0,b"package");
+    let released = string(&doc,field(&doc,pkg,b"name"))?;
+    if !equal(&released,&name) || !is_value(&doc,field(&doc,pkg,b"kind"),b"\"bin\"")
+        || !is_value(&doc,field(&doc,0,b"stage"),b"\"S0\"")
+        || !is_value(&doc,field(&doc,0,b"entry_points"),b"[\"main::main\"]")
+        || !is_value(&doc,field(&doc,0,b"assumptions"),b"[]") { return None; }
+    let p = field(&doc,0,b"package_policy");
+    let c = field(&doc,0,b"codegen");
+    if !is_value(&doc,field(&doc,p,b"verdict"),b"\"pass\"")
+        || !is_value(&doc,field(&doc,c,b"evidence_kind"),b"\"trusted-native-rebuild\"")
+        || !is_value(&doc,field(&doc,c,b"reproducible"),b"true") { return None; }
+    if !equal(&arch,b"x86_64") && !equal(&arch,b"aarch64") { return None; }
+    let base = if equal(&arch,b"x86_64") { std::bytes::copy(b"cc-windows-x86_64/")? }
+               else { std::bytes::copy(b"cc-windows-arm64/")? };
+    let suffix = std::decimal::digits(code(&name) as u64)?;
+    let recipe = concat(&base,&suffix)?;
+    let expected = concat(&arch,b"-pc-windows-msvc")?;
+    let actual = string(&doc,field(&doc,c,b"target"))?;
+    let id = string(&doc,field(&doc,field(&doc,c,b"recipe"),b"id"))?;
+    if !equal(&actual,&expected) || !equal(&id,&recipe) { return None; }
+    Some(())
+}
+
+fn covered(doc: &[u8], name: &[u8], rows: &[usize]) -> Option<()> uses alloc {
+    let programs = if code(&name) == 3 { providers()? } else { counts()? };
+    let n = unsigned(&programs,field(&programs,0,&name))?;
+    let summary = field(&doc,0,b"summary");
+    let entries = member_offsets(&doc,summary)?;
+    if rows.len() as u64 != n || entries.len() != 4
+        || unsigned(&doc,field(&doc,summary,b"total"))? != n
+        || unsigned(&doc,field(&doc,summary,b"proved"))? != n
+        || !is_value(&doc,field(&doc,summary,b"assumed"),b"0")
+        || !is_value(&doc,field(&doc,summary,b"open"),b"0") { return None; }
+    Some(())
+}
+
+fn witness(a: &mut Files, doc: &[u8], at: usize, name: &[u8]) -> Option<()> uses env,fs,alloc {
+    let pin = string(&doc,field(&doc,at,b"evidence"))?;
+    let key = std::makoto_digest::key(&pin)?;
+    if !is_value(&doc,field(&doc,at,b"status"),b"\"proved\"") ||
+       !is_value(&doc,field(&doc,at,b"axioms"),b"[]") { return None; }
+    let file = render_two(b"@0@.evidence/@1@",&name,&key)?;
+    let data = read(&mut a,&file)?;
+    let hash = v1(b"evidence",&data)?;
+    if !equal(&hash,&pin) { return None; }
+    Some(())
+}
+
+// Byte correspondence is only one requirement. The host must verify
+// the signature independently under the specified policy as well.
+fn review(a: &mut Files, d: &[u8], doc: &[u8], name: &[u8]) -> Option<()> uses env,fs,alloc {
+    let fixture = field(&d,0,b"fixture");
+    let record = field(&d,field(&d,fixture,b"approvals"),&name);
+    let key = string(&d,field(&d,fixture,b"reviewer"))?;
+    if key.len() != 64 || !std::hex::is_lowercase(&key) { return None; }
+    let file = render_one(b"reviews/@0@.sig",&key)?;
+    let signature = read(&mut a,&file)?;
+    let hex = string(&d,field(&d,record,b"signature"))?;
+    if hex.len() != 128 || !std::hex::is_lowercase(&hex) { return None; }
+    let expected = std::hex::decode(&hex)?;
+    if !equal(&signature,&expected) { return None; }
+    let subject = read(&mut a,b"subject.json")?;
+    let id = v1(b"review",&subject)?;
+    let digest = std::makoto_digest::key(&id)?;
+    let pin = string(&d,field(&d,record,b"digest"))?;
+    if !equal(&digest,&pin) { return None; }
+    let r = sorted_ascii(&subject)?;
+    let pkg = string(&r,field(&r,0,b"package"))?;
+    if !equal(&pkg,&name) || !is_value(&r,field(&r,0,b"kind"),b"\"bin\"")
+        || !is_value(&r,field(&r,0,b"schema"),b"\"makoto.specification-review.v1\"") { return None; }
+    let policy = field(&doc,0,b"package_policy");
+    let env = field(&doc,0,b"capabilities");
+    let chain = field(&doc,0,b"toolchain");
+    if !same_encoded(&r,field(&r,0,b"interfaces"),&doc,field(&doc,0,b"interfaces"))
+        || !same_encoded(&r,field(&r,0,b"policy"),&doc,field(&doc,policy,b"digest"))
+        || !same_encoded(&r,field(&r,0,b"language"),&doc,field(&doc,chain,b"makoto"))
+        || !same_encoded(&r,field(&r,0,b"edition"),&doc,field(&doc,0,b"edition"))
+        || !same_encoded(&r,field(&r,0,b"grants"),&doc,field(&doc,env,b"granted")) { return None; }
+    Some(())
+}
+
+fn provider(a: &mut Files, doc: &[u8]) -> Option<()> uses env,fs,alloc {
+    let bytes = read(&mut a,b"provider.lock")?;
+    let hash = v1(b"tool",&bytes)?;
+    let runtime = field(&doc,0,b"runtime");
+    let list = array_offsets(&doc,field(&doc,runtime,b"components"))?;
+    if list.len() == 0 { return None; }
+    let component = list[list.len()-1];
+    let fields = member_offsets(&doc,component)?;
+    let pin = string(&doc,field(&doc,component,b"digest"))?;
+    if fields.len() != 2 || !equal(&pin,&hash)
+        || !is_value(&doc,field(&doc,component,b"id"),b"\"windows-static-crypto/1\"") { return None; }
+    Some(())
+}
+
+fn require(value: Option<()>, message: &[u8]) -> Option<()> uses io {
+    match value {
+        Some(_) => Some(()),
+        None => { eprint_bytes(&message); None },
+    }
+}
+
+pub fn check(d: &[u8]) -> Option<Vec<u8>> {
+    let name = string(&d,field(&d,0,b"name"))?;
+    let arch = string(&d,field(&d,0,b"arch"))?;
+    let mut a = Files { names:pool(), used:pool() };
+    match files(&d,&mut a.names) {
+        Some(_) => {},
+        None => { eprint_bytes(b"unexpected or duplicated archive entries\n"); return None; },
+    }
+    let exe = concat(&name,b".exe")?;
+    let ofuda = concat(&name,b".ofuda")?;
+    let image = read(&mut a,&exe)?;
+    let raw = read(&mut a,&ofuda)?;
+    let doc = sorted_ascii(&raw)?;
+    let verdict = read(&mut a,b"verify.json")?;
+    require(verified(&raw,&doc,&verdict,&image),b"verification record differs from release\n")?;
+    require(target(&doc,&arch,&name),b"unexpected release or policy\n")?;
+    let goals = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    require(covered(&doc,&name,&goals),b"incomplete proof coverage\n")?;
+    let lock = read(&mut a,b"Kamotsu.lock")?;
+    require(locked::validate(&lock,&doc),b"locked obligations or toolchain differ from release\n")?;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let ok = witness(&mut a,&doc,goals[i],&name);
+        require(ok,b"unproved obligation or changed evidence\n")?;
+    }
+    let exact = review(&mut a,&d,&doc,&name);
+    require(exact,b"changed CI approval\n")?;
+    if code(&name) == 3 {
+        let bound = provider(&mut a,&doc);
+        require(bound,b"changed provider inventory\n")?;
+    }
+    if size(&a.names) != size(&a.used) {
+        eprint_bytes(b"unexpected or duplicated archive entries\n");
+        return None;
+    }
+    let n = std::decimal::digits(goals.len() as u64)?;
+    if n.len() == 0 { return None; }
+    Some(n)
+}
+
+fn insert(items: &mut Vec<Vec<u8>>, key: &[u8]) -> Option<()> uses alloc {
+    let name = std::bytes::copy(&key)?;
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,name);
+    Some(())
+}
+
+pub fn inventory(d: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let group = field(&d,0,b"group");
+    let provider_group = is_value(&d,group,b"\"provider\"");
+    if !provider_group && !is_value(&d,group,b"\"reviewed\"") { return None; }
+    let signed = std::json_value::boolean(&d,field(&d,0,b"signed"))?;
+    let operator = std::json_value::boolean(&d,field(&d,0,b"operator"))?;
+    if operator && !signed {
+        eprint_bytes(b"operator approval requires attested archives\n");
+        return None;
+    }
+    let programs = if provider_group { providers()? } else { counts()? };
+    let rows = member_offsets(&programs,0)?;
+    let mut expected:Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&programs,rows[i].key)?;
+        let file = concat(&name,b".zip")?;
+        insert(&mut expected,&file)?;
+    }
+    if signed { insert(&mut expected,b"provenance.json")?; }
+    if operator { insert(&mut expected,b"operator.json")?; }
+    if provider_group { insert(&mut expected,b"tls-trace.json")?; }
+    if !std::file_tree::exact(&root,&expected) {
+        eprint_bytes(b"wrong release inventory\n");
+        return None;
+    }
+    std::json_members::sorted_keys(&programs)
+}

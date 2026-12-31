@@ -1,3 +1,4 @@
+mod callers;
 mod mutate;
 mod paths;
 use mutate::alternate;
@@ -271,8 +272,60 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let mut mode = [0u8;32];
     let n = os_arg(1, &mut mode);
     let mut extra = [0u8;1];
+    if n <= 0 { return None; }
+    if equal(&mode[0..n as usize],b"change-tagged") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let program = read_argument(2,67108864)?;
+        return callers::changed(&program);
+    }
+    if equal(&mode[0..n as usize],b"linked-tagged") {
+        let last = os_arg(8,&mut extra);
+        if last != -2 { return None; }
+        let ids = read_argument(2,1048576)?;
+        let ranges = read_argument(3,1048576)?;
+        let image = read_argument(4,67108864)?;
+        let template = read_argument(5,1048576)?;
+        let control = read_argument(6,1048576)?;
+        let alternate = read_argument(7,1048576)?;
+        let request = callers::tagged(&ids,&ranges,&image,&template,&control,&alternate)?;
+        return lift(&request,false);
+    }
+    if equal(&mode[0..n as usize],b"caller-dir") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let public = read_argument(2,4194304)?;
+        return callers::directory(&public);
+    }
+    let checked = equal(&mode[0..n as usize],b"caller-source");
+    if checked || equal(&mode[0..n as usize],b"linked-utf8") || equal(&mode[0..n as usize],b"caller-result") {
+        let final = equal(&mode[0..n as usize],b"caller-result");
+        let last = os_arg(if final { 14 } else if checked { 10 } else { 7 },&mut extra);
+        if last != -2 { return None; }
+        let ids = read_argument(2,1048576)?;
+        let ranges = read_argument(3,1048576)?;
+        let image = read_argument(4,67108864)?;
+        let template = read_argument(5,1048576)?;
+        let edits = read_argument(6,1048576)?;
+        let request = callers::request(&ids,&ranges,&image,&template,&edits)?;
+        let packet = utf8_callers(&request,false)?;
+        if !final && !checked { return Some(packet); }
+        let public = read_argument(7,4194304)?;
+        let archived = read_argument(8,4194304)?;
+        let core = read_argument(9,67108864)?;
+        if checked {
+            callers::directory(&public)?;
+            callers::inputs(&public,&archived,&image,&core)?;
+            return Some(packet);
+        }
+        let source = read_argument(10,1048576)?;
+        let compiled = read_argument(11,67108864)?;
+        let archive = std::file_args::path_argument(12)?;
+        let stage = std::file_args::path_argument(13)?;
+        return callers::receipt(&public,&archived,&image,&core,&packet,&source,&compiled,&archive,&stage);
+    }
     let more = os_arg(3, &mut extra);
-    if n <= 0 || more != -2 { return None; }
+    if more != -2 { return None; }
     let raw = read_argument(2, 4*1024*1024)?;
     let d = compact(&raw)?;
     if equal(&mode[0..n as usize], b"reader") { return alternate(&d, true); }

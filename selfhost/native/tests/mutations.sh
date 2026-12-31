@@ -32,11 +32,12 @@ mutant() {
     if [ "$5" = layout ]; then
         sh "$here/layout.sh" "$seed" "$dir/tools/layout" "$work/cases/run/$6" 2>&1 | sed "s/^/FAIL layout $6 /" > "$dir/log" || :
     elif [ "$5" = self ]; then
-        self=$here/../..
+        self=${SELFHOST:-$here/../..}
         sh "$self/input.sh" "$self/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$dir/compiler"
         if "$dir/tools/flow" < "$dir/compiler" > "$dir/flow" 2> "$dir/error" && "$dir/tools/arm64" < "$dir/flow" > "$dir/compiler.o" 2>> "$dir/error"; then
             sh "$here/../runtime/link.sh" "$dir/compiler.o" "$dir/tools/runtime.o" "$dir/native"
-            WORK=$dir/self sh "$here/../self.sh" snapshot "$dir/native" > "$dir/error" 2>&1 || :
+            # A wrong compiler may not stop by itself.
+            (ulimit -t 120; WORK=$dir/self sh "$here/../self.sh" snapshot "$dir/native") > "$dir/error" 2>&1 || :
         fi
         sed "s/^/FAIL self $6 /" "$dir/error" > "$dir/log"
     elif [ "$5" = sweep ]; then

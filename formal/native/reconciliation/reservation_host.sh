@@ -21,15 +21,18 @@ build_reader() {
     local package=$1 src=$here/$1
     case $package in
         capture_rows|measured_code) receipt_reader "$package"; return ;;
-        image|s1_package) src=$here/../$package ;;
-        projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
+        image|s1_package|batch_controls) src=$here/../$package ;;
+        baseline_checks|adaptive_release|payment_links|batch_release|column_controls|replay|projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
+        lean_schedule|goal_transitions|count_projection|closure_checks|archive_mutations|caller_consistency|stack_checks|deferred_checks|caller_checks|delta_rows|batch_adapter|batch_walk|llvm_batch) ;;
         boundary_bindings|acquire_words|reservation_words|proof_series|lifetime_words|bounded_words|timed_closure) ;;
         *) return 2 ;;
     esac
     mkdir "$work/$package"
     cp -R "$src/src" "$src/Kamotsu.toml" "$work/$package/"
     "${KAMOTSU:-kamotsu}" --package "$work/$package" build >&2
-    echo "$work/$package/target/debug/$package"
+    local executable=$package
+    if [[ $package == replay ]]; then executable=timing_replay; fi
+    echo "$work/$package/target/debug/$executable"
 }
 
 load_reservation() {

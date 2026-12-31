@@ -109,3 +109,71 @@ jq -e 'length==12 and
     (.[2][3]|split("\n")[1])=="1,MCR,1000000,1001,1002,33,1003,1004,44" and
     (.[3][3]|split("\n")[1])=="1,MCR,1000000,2001,2002,33,2003,2004,44" and
     (.[11][3]|split("\n")[1])=="retail,1,MR,2,4,6,8"' "$dir/csv" >/dev/null
+
+# The six substitutions and eleven local modules must reproduce the
+# independent source bytes above. Keep replay plans distinct on merge.
+"$bin" proof-sources "$audit" >"$dir/projected"
+jq -e --slurpfile expected "$dir/modules" '.==$expected[0] and length==17' "$dir/projected" >/dev/null
+mkdir -p "$dir"/deferred "$dir"/caller
+catalog=$audit/proof_series/derivations.json
+for stage in deferred caller; do
+    jq -c --arg stage "$stage" '[.[$stage] | map_values(""),{}]' "$catalog" >"$dir/$stage/result"
+done
+"$bin" proof-graph "$audit" "$dir" >"$dir/graph"
+jq -e 'length==64 and has("DeferredCode") and has("SpillMemory")' "$dir/graph" >/dev/null
+test "$(wc -l <"$dir/ordinary" | tr -d ' ')" = 17
+cmp "$dir/projected" "$dir/stack"
+
+# Exercise the retained data reader separately from Lean. The object
+# files below are opaque fixtures, never loaded as compiled modules.
+mkdir -p "$dir/model/stack_checks" "$dir/model/proof_series" "$dir/prior-tree" "$dir/out-tree"
+cp "$here/modules.json" "$dir/model/stack_checks/"
+jq --arg hash "$(digest "$dir/words")" '.body=$hash' "$catalog" >"$dir/model/proof_series/derivations.json"
+printf '{}\n' >"$dir/prior-tree/caller-report.json"
+cp "$dir/prior-tree/caller-report.json" "$dir/out-tree/"
+jq -r 'keys[]' "$here/modules.json" >"$dir/names"
+while read -r name; do
+    jq -jr --arg n "$name" '.[$n]' "$dir/stack" >"$dir/out-tree/$name.lean"
+    printf 'fixture\n' >"$dir/out-tree/$name.olean"
+    jq -r --arg n "$name" '.[$n] as [$ns,$names] | $names | split(" ")[] |
+        "\u0027NiuePay."+$ns+"."+.+ "\u0027 does not depend on any axioms"' \
+        "$here/modules.json" >"$dir/out-tree/$name.log"
+done <"$dir/names"
+set -- "$dir/prior-tree" "$dir/out-tree" "$dir/stack" "$dir/words" "$dir/ops"
+"$bin" proof-report "$dir/model" "$@" >"$dir/linked"
+"$bin" proof-summary "$dir/linked" >"$dir/counts"
+printf 'Additional modules 17\nAdditional dependency reports 43\n' >"$dir/expected"
+cmp "$dir/counts" "$dir/expected"
+# The archive contains one extra, canonical report. Bind it separately
+# from the regenerated fields, and check the entire fresh proof tree.
+jq -S . "$dir/linked" >"$dir/out-tree/stack-report.json"
+"$bin" archive-proof "$dir/prior-tree" "$dir/out-tree" "$dir/linked" >"$dir/count"
+jq -e '.modules==17 and .reports==43 and .sites==35 and .changed_bits==1120' "$dir/count" >/dev/null
+cp -R "$dir/out-tree" "$dir/rebuilt"
+test "$("$bin" archive-rebuild "$dir/out-tree" "$dir/rebuilt")" = 53
+printf 'x' >>"$dir/rebuilt/stack-report.json"
+reject 'different proof rebuild stack-report.json' archive-rebuild "$dir/out-tree" "$dir/rebuilt"
+reject 'changed data in stack-report.json' archive-proof "$dir/prior-tree" "$dir/rebuilt" "$dir/linked"
+: >"$dir/rebuilt/unexpected"
+reject 'different proof rebuild inventory' archive-rebuild "$dir/out-tree" "$dir/rebuilt"
+reject 'stack proof inventory' archive-proof "$dir/prior-tree" "$dir/rebuilt" "$dir/linked"
+test "$("$bin" archive-edit "$dir/edits" "$dir/changed" 11)" = SpillImage.log
+grep -Fxq 'sorryAx' "$dir/changed"
+mkdir "$dir/archive"
+printf 'expected' >"$dir/archive/a file"
+printf '%s  a file\n' "$(digest "$dir/archive/a file")" >"$dir/archive/SHA256SUMS"
+reject 'different retained stack qualification' archive-check "$dir/archive"
+reject 'different retained caller qualification' archive-caller "$dir/archive"
+reject 'different retained deferred qualification' archive-deferred "$dir/archive"
+"$bin" archive-identity "$dir/archive" >"$dir/identity"
+jq -e '.files==1 and .fingerprint=="e9f3c9b082f7e7b98fc6d51a39a07ef9a750f6659ce0c117ca1709e8a851b2b3"' "$dir/identity" >/dev/null
+printf 'changed' >"$dir/archive/a file"
+reject 'archive inventory or digest mismatch' archive-check "$dir/archive"
+
+reject 'different deferred batch' proof-report "$audit" "$@"
+printf 'x' >>"$dir/out-tree/SpillImage.log"
+reject 'unexpected dependencies' proof-report "$dir/model" "$@"
+printf 'x' >>"$dir/out-tree/SpillMemory.lean"
+reject 'changed stack source' proof-report "$dir/model" "$@"
+printf 'x' >>"$dir/out-tree/caller-report.json"
+reject 'changed caller proof' proof-report "$dir/model" "$@"

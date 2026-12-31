@@ -1,0 +1,51 @@
+mod field_rows;
+mod bindings;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs,env,io,alloc {
+    let raw = read_argument(2,33554432)?;
+    let doc = checked(&raw)?;
+    if equal(&mode,b"select") || equal(&mode,b"sample") {
+        return field_rows::select(&doc,equal(&mode,b"select"));
+    }
+    if equal(&mode,b"guarded") || equal(&mode,b"choices") {
+        return bindings::guarded(&doc,equal(&mode,b"guarded"));
+    }
+    let constants = if equal(&mode,b"collect") {
+        let text = read_argument(3,65536)?;
+        checked(&text)?
+    } else { std::bytes::copy(b"{}")? };
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let result_text = if equal(&mode,b"prepare") {
+            field_rows::prepare(&doc,rows[i])?
+        } else if equal(&mode,b"collect") {
+            bindings::collect(&doc,rows[i],&constants)?
+        } else { return None; };
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&result_text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses fs,env,io,alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => 1,
+    }
+}

@@ -1,0 +1,456 @@
+// Bind the actual retained pointer table to the writer names and read
+// proofs before ranking any paths. The signed and guarded groups share
+// the same bulk callees and UTF entry.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::read(&p,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn write(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn json(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&file)?;
+    checked(&raw)
+}
+
+fn report(dir: &[u8], file: &[u8], digest: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let doc = json(&dir,&file)?;
+    let owner = string(&doc,field(&doc,0,b"image_sha256"))?;
+    if !equal(&owner,&digest) {
+        eprint_bytes(&file);
+        eprint_bytes(b" checked a different linked candidate\n");
+        return None;
+    }
+    Some(doc)
+}
+
+fn selected(guards: bool) -> Option<Vec<u8>> uses alloc {
+    if guards {
+        return std::bytes::copy(b"[\"payload::backpatch_nested_derived_fields\",\"payload::byte_and_string_payloads\",\"payload::option_result_and_field_boundaries\",\"simdutf8::utf8_cross_word_and_bounded_tail\"]");
+    }
+    std::bytes::copy(b"[\"encoder::write_bytes\",\"encoder::write_field\",\"encoder::write_option\",\"encoder::write_result\",\"encoder::write_string\",\"encoder::write_text\",\"payload::put_tagged\",\"payload::write_bytes\",\"payload::write_field\",\"payload::write_option\",\"payload::write_result\",\"payload::write_string\"]")
+}
+
+fn routines(names: &[u8], ranges: &[u8], image_size: usize) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&ranges,0)?;
+    let fns = array_offsets(&names,0)?;
+    let mut table: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pos = entries[i];
+        let id = unsigned(&ranges,item(&ranges,pos,0))?;
+        if id >= fns.len() as u64 || id as usize >= fns.len() { return None; }
+        let name = string(&names,fns[id as usize])?;
+        let pc = unsigned(&ranges,item(&ranges,pos,1))?;
+        let a = unsigned(&ranges,item(&ranges,pos,2))?;
+        let n = unsigned(&ranges,item(&ranges,pos,3))?;
+        if a >= image_size as u64 || n == 0 || n > (image_size as u64)-a { return None; }
+        let mut row: Vec<u8> = vec_new();
+        add_unsigned(&mut row,b"pc",pc)?;
+        add_unsigned(&mut row,b"offset",a)?;
+        add_unsigned(&mut row,b"size",n)?;
+        let bytes = object(&row)?;
+        add(&mut table,&name,&bytes,false)?;
+    }
+    let raw = object(&table)?;
+    checked(&raw)
+}
+
+fn append_body(body: &mut Writer, image: &[u8], table: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let a = unsigned(&table,field(&table,pos,b"offset"))? as usize;
+    let n = unsigned(&table,field(&table,pos,b"size"))? as usize;
+    if a >= image.len() || n == 0 || n > image.len()-a { return None; }
+    put(&mut body,&image[a..a+n]);
+    Some(n as u64)
+}
+
+fn addresses(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&d,field(&d,0,&key))?;
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pc = unsigned(&d,item(&d,offsets[i],0))?;
+        let ok = vec_try_reserve(&mut values,1);
+        if !ok { return None; }
+        vec_push(&mut values,pc);
+    }
+    sorted(&mut values)
+}
+
+fn sorted(values: &mut [u64]) -> Option<Vec<u8>> uses alloc {
+    std::statistics::sort_u64(&mut values);
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,values[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn bulk(d: &[u8], table: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let limits = index(&d,field(&d,0,b"entries"))?;
+    let all = index(&table,0)?;
+    let keys = b"[\"payload::put_span\",\"text::write\"]";
+    if limits.keys.len() != 2 {
+        eprint_bytes(b"unexpected bulk theorem inventory\n");
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2 {
+        let key = string(&keys,item(&keys,0,i))?;
+        let source = get(&all,&key)?;
+        let bound = get(&limits,&key)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&table,field(&table,source,b"pc"))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,field(&d,bound,b"pc"))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,field(&d,bound,b"instruction_bound_including_ret"))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn inputs(fields: &mut Vec<u8>, dir: &[u8], table: &[u8], image: &[u8], keys: &[u8])
+    -> Option<()> uses alloc,fs
+{
+    let names = array_offsets(&keys,0)?;
+    let all = index(&table,0)?;
+    let mut pcs: Vec<u64> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&keys,names[i])?;
+        let row = get(&all,&key)?;
+        let pc = unsigned(&table,field(&table,row,b"pc"))?;
+        let ok = vec_try_reserve(&mut pcs,1);
+        if !ok { return None; }
+        vec_push(&mut pcs,pc);
+    }
+    std::statistics::sort_u64(&mut pcs);
+    let mut entries = writer();
+    let mut body = writer();
+    let mut order = writer();
+    put(&mut entries,b"[");
+    put(&mut order,b"[");
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() || i >= names.len() { return None; }
+        if i != 0 { put(&mut order,b","); put(&mut entries,b","); }
+        let key = string(&keys,names[i])?;
+        let row = get(&all,&key)?;
+        let ranked = unsigned(&table,field(&table,row,b"pc"))?;
+        let address = pcs[i];
+        let mut found = false;
+        let mut ordinal = pcs.len();
+        for j in 0usize..names.len() {
+            if j >= names.len() || j >= pcs.len() { return None; }
+            let key = string(&keys,names[j])?;
+            let row = get(&all,&key)?;
+            let pc = unsigned(&table,field(&table,row,b"pc"))?;
+            if pc == address {
+                if found { return None; }
+                found = true;
+                let size = append_body(&mut body,&image,&table,row)?;
+                put(&mut entries,b"[");
+                number(&mut entries,pc);
+                put(&mut entries,b",");
+                number(&mut entries,size);
+                put(&mut entries,b",");
+                put_json(&mut entries,&keys,names[j])?;
+                put(&mut entries,b"]");
+            }
+            if ranked == pcs[j] { ordinal = j; }
+        }
+        if !found || ordinal == pcs.len() { return None; }
+        number(&mut order,ordinal as u64);
+    }
+    put(&mut order,b"]");
+    put(&mut entries,b"]");
+    let selected = finish(entries)?;
+    let indices = finish(order)?;
+    let code = finish(body)?;
+    write(&dir,b"code",&code)?;
+    add(&mut fields,b"entries",&selected,false)?;
+    add(&mut fields,b"order",&indices,false)
+}
+
+fn trap(links: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&links,field(&links,0,b"imports"))?;
+    let mut failure = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&links,item(&links,rows[i],1))?;
+        if equal(&name,b"___stack_chk_fail") {
+            if failure > 0 { return None; }
+            failure = unsigned(&links,item(&links,rows[i],0))?;
+        }
+    }
+    if failure == 0 { return None; }
+    Some(failure)
+}
+
+fn guards(dir: &[u8], normal: &[u8], keys: &[u8], table: &[u8], image: &[u8], links: &[u8],
+          digest: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io
+{
+    let d = report(&normal,b"normal-guards.json",&digest)?;
+    let all = index(&table,0)?;
+    let names = array_offsets(&keys,0)?;
+    let mut wanted = std::byte_pool::pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&keys,names[i])?;
+        std::byte_pool::intern(&mut wanted,&name)?;
+    }
+    let rows = array_offsets(&d,field(&d,0,b"entries"))?;
+    let mut pcs: Vec<u64> = vec_new();
+    let mut seen = std::byte_pool::pool();
+    let mut body = writer();
+    let mut observed = writer();
+    put(&mut observed,b"{\"trap\":");
+    number(&mut observed,trap(&links)?);
+    put(&mut observed,b",\"guards\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d,field(&d,row,b"name"))?;
+        if std::byte_pool::locate(&wanted,&name) == None { continue; }
+        let index = std::byte_pool::intern(&mut seen,&name)?;
+        if index != pcs.len() {
+            eprint_bytes(b"missing guarded entry\n");
+            return None;
+        }
+        let next = unsigned(&d,field(&d,row,b"next_pc"))?;
+        if next < 4 { return None; }
+        let base = get(&all,&name)?;
+        let start = unsigned(&table,field(&table,base,b"pc"))?;
+        let size = append_body(&mut body,&image,&table,base)?;
+        let model = string(&d,field(&d,row,b"model"))?;
+        let valid = match std::byte_fields::identifier(&model,0) {
+            Some(id) => id.start == 0 && id.end == model.len(),
+            None => false,
+        };
+        if !valid {
+            eprint_bytes(b"invalid guard model name\n");
+            return None;
+        }
+        let filename = std::bytes::concat(&model,b".lean")?;
+        let source = read(&normal,&filename)?;
+        let mut fields: Vec<u8> = vec_new();
+        add_unsigned(&mut fields,b"base",start)?;
+        add_unsigned(&mut fields,b"size",size)?;
+        add(&mut fields,b"source",&source,true)?;
+        let updates = object(&fields)?;
+        let current = encoded(&d,row)?;
+        let bound = std::json_members::overlay(&current,&updates)?;
+        if pcs.len() > 0 { put(&mut observed,b","); }
+        put(&mut observed,&bound);
+        let ok = vec_try_reserve(&mut pcs,1);
+        if !ok { return None; }
+        vec_push(&mut pcs,next-4);
+    }
+    if pcs.len() != names.len() {
+        eprint_bytes(b"missing guarded entry\n");
+        return None;
+    }
+    put(&mut observed,b"]}");
+    let packet = finish(observed)?;
+    let raw = finish(body)?;
+    write(&dir,b"guard-data",&packet)?;
+    write(&dir,b"guard-bodies",&raw)?;
+    sorted(&mut pcs)
+}
+
+pub fn prepare(dir: &[u8], normal: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let image = read(&dir,b"image")?;
+    let core = read(&dir,b"core")?;
+    let names = std::core_ranges::function_names(&core)?;
+    let ranges = json(&dir,b"ranges")?;
+    let table = routines(&names,&ranges,image.len())?;
+    let digest = hex(&image);
+    let limits = report(&dir,b"bulk-progress.json",&digest)?;
+    let utf = report(&dir,b"utf8-complete.json",&digest)?;
+    report(&dir,b"acyclic-progress.json",&digest)?;
+    let targets = bulk(&limits,&table)?;
+    let validator = b"simdutf8::valid_utf8";
+    let all = index(&table,0)?;
+    let validator_row = get(&all,&validator)?;
+    let start = unsigned(&table,field(&table,validator_row,b"pc"))?;
+    let name = string(&utf,field(&utf,0,b"name"))?;
+    if !equal(&name,&validator) || unsigned(&utf,field(&utf,0,b"start"))? != start {
+        eprint_bytes(b"different UTF validator\n");
+        return None;
+    }
+    let index_doc = json(&dir,b"index")?;
+    let links = json(&dir,b"links")?;
+    let starts = addresses(&index_doc,b"functions")?;
+    let imports = addresses(&links,b"imports")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"starts",&starts,false)?;
+    add(&mut fields,b"imports",&imports,false)?;
+    add_value(&mut fields,b"probes",&links,field(&links,0,b"probes"))?;
+    add_unsigned(&mut fields,b"utf",start)?;
+    add(&mut fields,b"bulk",&targets,false)?;
+    let keys = selected(normal.len() > 0)?;
+    if normal.len() > 0 {
+        let checks = guards(&dir,&normal,&keys,&table,&image,&links,&digest)?;
+        add(&mut fields,b"guards",&checks,false)?;
+        write(&dir,b"extra",b"-- guard theorems")?;
+    } else {
+        add(&mut fields,b"guards",b"[]",false)?;
+        write(&dir,b"extra",b"")?;
+    }
+    inputs(&mut fields,&dir,&table,&image,&keys)?;
+    object(&fields)
+}
+
+// Require both the declared name order and the actual entry starts in
+// the generated report before passing budget terms to the guard checker.
+fn verify(request: &[u8], ranked: &[u8], guarded: bool) -> Option<()> uses alloc {
+    let expected = selected(guarded)?;
+    let names = array_offsets(&expected,0)?;
+    let rows = array_offsets(&ranked,item(&ranked,0,1))?;
+    let entries = array_offsets(&request,field(&request,0,b"entries"))?;
+    let order = array_offsets(&request,field(&request,0,b"order"))?;
+    if names.len() != rows.len() || order.len() != rows.len() || entries.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= names.len() || i >= order.len() { return None; }
+        let wanted = string(&expected,names[i])?;
+        let name = string(&ranked,field(&ranked,rows[i],b"name"))?;
+        let pc = unsigned(&ranked,field(&ranked,rows[i],b"start"))?;
+        let ordinal = unsigned(&request,order[i])?;
+        if ordinal >= entries.len() as u64 || ordinal as usize >= entries.len() { return None; }
+        let selected = entries[ordinal as usize];
+        let original = string(&request,item(&request,selected,2))?;
+        if !equal(&wanted,&name) || !equal(&original,&name)
+            || pc != unsigned(&request,item(&request,selected,0))? { return None; }
+    }
+    Some(())
+}
+
+pub fn branches(dir: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let request = json(&dir,b"request")?;
+    let rank = json(&dir,b"rank")?;
+    verify(&request,&rank,true)?;
+    let data = json(&dir,b"guard-data")?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"entries",&rank,item(&rank,0,1))?;
+    let entries = object(&fields)?;
+    std::json_members::overlay(&data,&entries)
+}
+
+fn checked_entries(rank: &[u8], joins: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&rank,item(&rank,0,1))?;
+    let names = array_offsets(&joins,item(&joins,0,4))?;
+    if rows.len() != names.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let pc = unsigned(&rank,field(&rank,pos,b"start"))?;
+        let mut found = joins.len();
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            let row = names[j];
+            if pc == unsigned(&joins,item(&joins,row,0))? {
+                if found != joins.len() { return None; }
+                found = item(&joins,row,1);
+            }
+        }
+        let theorem = string(&joins,found)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"theorem",&theorem,true)?;
+        let updates = object(&fields)?;
+        let original = encoded(&rank,pos)?;
+        let merged = std::json_members::overlay(&original,&updates)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&merged);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn source_hash(out: &[u8], file: &[u8], expected: &[u8]) -> Option<[u8;64]> uses fs,alloc {
+    let actual = read(&out,&file)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(hex(&actual))
+}
+
+pub fn publish(dir: &[u8], out: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || out.len() == 0 { return None; }
+    let image = read(&dir,b"image")?;
+    let rank = json(&dir,b"rank")?;
+    let request = json(&dir,b"request")?;
+    let guarded = template.len() == 0;
+    verify(&request,&rank,guarded)?;
+    let digest = hex(&image);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&digest,true)?;
+    add_value(&mut fields,b"handoffs",&rank,item(&rank,0,2))?;
+    if guarded {
+        let joins = json(&dir,b"joins")?;
+        let image_source = string(&joins,item(&joins,0,0))?;
+        let ranked_source = string(&joins,item(&joins,0,1))?;
+        let kernel = string(&joins,item(&joins,0,2))?;
+        source_hash(&out,b"WriterFixtureImage.lean",&image_source)?;
+        source_hash(&out,b"WriterFixtureRank.lean",&ranked_source)?;
+        let proof_id = source_hash(&out,b"WriterFixtures.lean",&kernel)?;
+        let entries = checked_entries(&rank,&joins)?;
+        add(&mut fields,b"entries",&entries,false)?;
+        add(&mut fields,b"proof_sha256",&proof_id,true)?;
+        add_value(&mut fields,b"guards",&joins,item(&joins,0,3))?;
+        add_value(&mut fields,b"words",&rank,item(&rank,0,3))?;
+        add(&mut fields,b"domain",b"normal handler return under each native guard theorem's stack layout, stable Darwin cookie, and concrete private-write trace; all other caller branches are arbitrary",true)?;
+    } else {
+        let source = string(&rank,item(&rank,0,0))?;
+        let image_id = source_hash(&out,b"WriterImage.lean",&source)?;
+        let kernel_id = source_hash(&out,b"WriterComplete.lean",&template)?;
+        add_value(&mut fields,b"entries",&rank,item(&rank,0,1))?;
+        add_value(&mut fields,b"concrete_caller_words",&rank,item(&rank,0,3))?;
+        add(&mut fields,b"image_module_sha256",&image_id,true)?;
+        add(&mut fields,b"source_sha256",&kernel_id,true)?;
+        add(&mut fields,b"theorem",b"Norito.Release.WriterProgress.allWritersReturn",true)?;
+        add(&mut fields,b"domain",b"ordinary ARM64 and returning Darwin ABI on admitted caller and private memory; all register values and branch outcomes within the bulk progress contract",true)?;
+        add(&mut fields,b"units",b"linked instructions including callees and RET; bulk callee costs charge their certified upper bounds, while Darwin internals are outside the count",true)?;
+    }
+    let result_data = object(&fields)?;
+    let sorted = std::json_order::sorted_ascii(&result_data)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}

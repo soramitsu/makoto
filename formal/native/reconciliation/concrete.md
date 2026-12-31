@@ -1,11 +1,11 @@
 # Armv9.4-A execution from typed Sail and the repaired C object
 
 The [previous inventory](integrated.md) left 2,090 targets with general
-projection evidence. The [new comparison](concrete_replay.py) uses the
+projection evidence. The [new comparison](concrete_replay.sh) uses the
 Sail 0.19 AST interpreter on the original Arm sources. A
-[supplement](concrete_supplement.py) runs the same independent endpoint
+[supplement](concrete_supplement.sh) runs the same independent endpoint
 comparison on the other 483 targets. All 2,573 have two direct entry
-trials each. The C build is the [joint policy candidate](integrated_policy.py)
+trials each. The C build is the [joint policy candidate](constraint_guards/README.md)
 with both runtime repairs and its explicit choices for constrained behavior.
 
 ## Measured executions
@@ -45,7 +45,7 @@ same arguments. The validity of a direct call does not imply that a
 particular instruction encoding can reach it.
 
 The [native driver](concrete_trace.c) uses a fork per invocation from
-a single initialized parent. An [independent link](concrete_trace.py)
+a single initialized parent. An [independent link](concrete_abi/src/display.mkt)
 calls each original symbol twice in the pinned object. Any failed process,
 assertion, non-unit normal return, inconsistent duplicate or changed
 observation fails qualification. The [initial register reader](initial_bank/README.md)
@@ -80,7 +80,7 @@ recorded events, including their order.
 
 ### Intermediate comparisons
 
-For the 2,090 targets the [C generator](concrete_trace.py) appends copies
+For the 2,090 targets the [C generator](concrete_abi/src/display.mkt) appends copies
 of the original bodies to the complete policy model. It redirects
 direct helper calls to wrappers. They record each request, invoke the
 original implementation and record its result or fault. It compares
@@ -125,11 +125,24 @@ to a Kamotsu built from this checkout. Run the offline fixtures for the
 [RAM recorder](ram_trials/README.md) and [initial state](initial_bank/README.md)
 without the large packet.
 
+The [event reader](concrete_events/README.md) checks the direct and
+instrumented traces and builds the control stream. It reconstructs the
+main and typed-argument reports for both live and recorded data. The
+[host](concrete_replay.py) still invokes the C, Sail and Lean producers.
+
+The [supplemental checker](concrete_runs/README.md) selects the 483
+remaining targets, checks each pair of terminal observations and compares
+966 Sail verdicts with the C log. The host supplies the generated drivers,
+typed calls, bank requests and independent executions. The same Makoto
+checker reconstructs the inventory and report in both modes.
+
 ```sh
 q=target/services-02
 root="$q/qualification-concrete-20261222"
 d=formal/native/reconciliation
 sh "$d/initial_bank/test.sh"
+sh "$d/concrete_runs/test.sh"
+sh "$d/concrete_events/test.sh"
 python3.12 -OBS "$d/semantics_packet.py" --stage concrete "$root" --jobs 3
 ```
 
@@ -151,13 +164,13 @@ work=$(mktemp -d)
 set -- --packet "$packet" --arm "$arm" --effects "$effects" --joint "$joint" \
   --build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --switch "$switch" --z3 "$z3" --memo "$root/z3_problems"
-python3.12 -OBS "$d/concrete_replay.py" "$@" --out "$work/replay"
-python3.12 -OBS "$d/concrete_supplement.py" "$@" \
+PYTHON=python3.12 sh "$d/concrete_replay.sh" "$@" --out "$work/replay"
+PYTHON=python3.12 sh "$d/concrete_supplement.sh" "$@" \
   --replay "$work/replay" --out "$work/supplement"
-python3.12 -OBS "$d/concrete_replay.py" --run-arguments --packet "$packet" --arm "$arm" \
+PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-arguments --packet "$packet" --arm "$arm" \
   --switch "$switch" --z3 "$z3" --replay "$work/replay" --out "$work/arguments"
 python3.12 -OBS "$d/operand_proofs.py" --interaction --lean-bin "$leanbin" --out "$work/interaction"
-python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$work/replay/c-memory.txt" \
+PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$work/replay/c-memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 
@@ -173,4 +186,3 @@ failures, device behavior, loader transitions and transient state remain
 outside this endpoint. The raw source readers, interpreter target,
 toolchains, native ABI and log comparison are trusted for the trials.
 No installed compiler, runtime or release profile changes.
-

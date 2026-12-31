@@ -1,0 +1,385 @@
+// Triangle-free D on 18 vertices with independence number at most eight.
+// Choose a vertex v of degree eight. Its neighborhood I is independent.
+// H consists of the other nine vertices. Store the rows of the I-H cut
+// in order of decreasing size. Each is an independent set of H.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(m:usize)->usize {
+    let mut x=m;
+    let mut c=0usize;
+    while x!=0 {x=x&(x-1);c+=1;}
+    c
+}
+fn free(h:&[usize],s:usize)->bool {
+    for i in 0usize..9 {
+        if (s&bit(i))!=0 && (h[i]&s)!=0 {return false;}
+    }
+    true
+}
+// Test only size-18 vertex masks. Vertex bits start at zero.
+fn pos(b:usize)->usize {
+    let mut t=b;let mut j=0usize;
+    if t>=65536 {t=t>>16u32;j=16;}
+    if t>=256 {t=t>>8u32;j+=8;}
+    if t>=16 {t=t>>4u32;j+=4;}
+    if t>=4 {t=t>>2u32;j+=2;}
+    if t>=2 {j+=1;}
+    j
+}
+fn independent(d:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    let mut t=s;
+    while size(t)>=k {
+        let a=t^(t&(t-1)); t=t^a;
+        if independent(&d,t&(262143^d[pos(a)]),k-1) {return true;}
+    }
+    false
+}
+// Pair the least remaining vertex. Cache hits require the entire
+// mask to agree, including the bits discarded from the table index.
+fn perfect(d:&[usize],s:usize,cache:&mut [usize])->bool {
+    if s==0 {return true;}
+    let id=(s^(s>>7u32))&16383;
+    let entry=cache[id];
+    if entry/2==s {return entry%2==1;}
+    let t=s&(s-1);
+    let mut choices=d[pos(t^s)]&t;
+    while choices!=0 {
+        let v=choices^(choices&(choices-1));choices=choices^v;
+        if perfect(&d,t^v,&mut cache) {cache[id]=s*2+1;return true;}
+    }
+    cache[id]=s*2;
+    false
+}
+// Does a perfect matching containing the prescribed edge f use
+// at least one Y pair? Only called for f disjoint from all Y pairs.
+fn supported(d:&[usize],y:usize,f:usize,cache:&mut [usize])->bool {
+    let mut t=y;
+    while t!=0 {
+        let a=t^(t&(t-1));t=t^a;
+        let mut u=d[pos(a)]&t;
+        while u!=0 {
+            let b=u^(u&(u-1));u=u^b;
+            if perfect(&d,262143^(a|b|f),&mut cache) {return true;}
+        }
+    }
+    false
+}
+// Try to complete S minus p, given f and Y.
+fn finish(d:&[usize],y:usize,f:usize,cache:&mut [usize],out:&mut [usize],e:usize) {
+    let x=262143^y;
+    let mut marked=0usize;
+    for i in 0usize..18 {if (y&bit(i))!=0 && (y&d[i])!=0 {marked=marked|bit(i);}}
+    if marked==0 || marked==y || independent(&d,x,8) {return;}
+    out[10+e]+=1;
+    assert (marked&f)==0;
+    let mut live=262143^(marked|f);
+    let mut a=f;
+    while a!=0 {
+        let v=a^(a&(a-1));a=a^v;
+        let mut edges=d[pos(v)]&live;
+        while edges!=0 {
+            let b=edges^(edges&(edges-1));edges=edges^b;
+            if supported(&d,marked,v|b,&mut cache) {live=live^b;}
+        }
+    }
+    if size(live)>out[30+e] {out[30+e]=size(live);}
+    if size(live)>=5 {out[20+e]+=1;}
+}
+// The vertices of Y must be independent in blocked. Require a D edge
+// among them. In the degree-nine case start with a fixed endpoint of f.
+fn sets_y(d:&[usize],blocked:&[usize],f:usize,y:usize,options:usize,left:usize,
+          found:bool,cache:&mut [usize],out:&mut [usize],e:usize) {
+    if left==0 {
+        if found {finish(&d,y,f,&mut cache,&mut out,e);}
+        return;
+    }
+    let mut t=options;
+    while size(t)>=left {
+        let v=t^(t&(t-1));t=t^v;
+        let i=pos(v);
+        sets_y(&d,&blocked,f,y|v,t&(262143^blocked[i]),left-1,
+               found || (d[i]&y)!=0,&mut cache,&mut out,e);
+    }
+}
+// Mark an alleged edge of D on S minus p. Forbid the endpoints of
+// any other edge which can occur together with f in a perfect matching.
+fn mark(d:&[usize],e:usize,i:usize,j:usize,cache:&mut [usize],out:&mut [usize]){
+    let f=bit(i)|bit(j);
+    let mut blocked=[0usize;18];
+    let mut gap=false;
+    for r in 0usize..18 {
+        let a=bit(r);
+        if e==65 && (a&d[i])!=0 {continue;}
+        for s in r+1..18 {
+            let b=bit(s);
+            if (b&d[r])==0 || (e==65 && (b&d[i])!=0) {continue;}
+            if ((a|b)&f)!=0 || perfect(&d,262143^(a|b|f),&mut cache) {
+                blocked[r]=blocked[r]|b;blocked[s]=blocked[s]|a;
+            } else {gap=true;}
+        }
+    }
+    // No unblocked edge would mean D[Y] is empty.
+    if !gap {return;}
+    out[e+40]+=1;
+    if e==65 {
+        // i belongs to Y and must be isolated inside it.
+        sets_y(&d,&blocked,f,bit(i),262143^(bit(i)|d[i]),8,false,&mut cache,&mut out,e);
+    } else {
+        sets_y(&d,&blocked,f,0,262143,74-e,false,&mut cache,&mut out,e);
+    }
+}
+// Once S minus p is independent, write Q for its intersection with Y.
+// Try R = Y minus Q among the nonneighbors of Q, retaining space for
+// the 7-|Q| other members of S, all of which must also miss Q in D.
+fn possible(d:&[usize],q:usize,pool:usize,r:usize,options:usize,left:usize)->bool {
+    if left==0 {
+        let mut taken=r;
+        while taken!=0 {
+            let b=taken^(taken&(taken-1));taken=taken^b;
+            if (d[pos(b)]&r)!=0 {
+                return independent(&d,pool^r,7-size(q)) && !independent(&d,262143^(q|r),8);
+            }
+        }
+        return false;
+    }
+    let mut p=options;
+    while size(p)>=left {
+        let v=p^(p&(p-1));p=p^v;
+        if possible(&d,q,pool,r|v,p,left-1) {return true;}
+    }
+    false
+}
+fn stars(d:&[usize],degree:usize,q:usize,n:usize,options:usize,out:&mut [usize]){
+    let k=size(q);
+    let t=size(n);
+    // At least two of Y are outside Q, so t <= degree + k - 7 <= 9.
+    if t>9 {return;}
+    if k>0 && t+7<=degree+k {
+        let id=100*(degree-7)+10*k+t;
+        if out[id]==0 {
+            let pool=262143^(q|n);
+            if possible(&d,q,pool,0,pool,18-degree-k) {out[id]=1;}
+        }
+    }
+    if k+degree==16 {return;}
+    let mut p=options;
+    while p!=0 {
+        let v=p^(p&(p-1));p=p^v;
+        let adj=d[pos(v)];
+        stars(&d,degree,q|v,n|adj,p&(262143^adj),&mut out);
+    }
+}
+fn study(d:&[usize],e:usize,out:&mut [usize]){
+    let mut cache=[0usize;16384];
+    for i in 0usize..18 {
+        for j in 0usize..18 {
+            if (d[i]&bit(j))==0 || (e>65 && j<=i) {continue;}
+            mark(&d,e,i,j,&mut cache,&mut out);
+        }
+    }
+}
+// Use the degree-eight generator from runs19. Assign low bits to I
+// so that pairing always tries the smaller side first.
+fn look(h:&[usize],rows:&[usize],e:usize,out:&mut [usize]) {
+    let mut d=[0usize;18];
+    for i in 0usize..9 {d[i+8]=h[i]*256;}
+    for i in 0usize..8 {
+        d[i]=rows[7-i]*256|bit(17);
+        d[17]=d[17]|bit(i);
+        for j in 0usize..9 {if (rows[7-i]&bit(j))!=0 {d[j+8]=d[j+8]|bit(i);}}
+    }
+    assert e<=68;
+    study(&d,e,&mut out);
+    stars(&d,e-56,0,0,262143,&mut out);
+}
+fn rowsearch(h:&[usize],sets:&[usize],used:&mut [usize],rows:&mut [usize],
+             pos:usize,start:usize,remain:usize,out:&mut [usize]) {
+    if pos==8 {
+        // Alpha test for an independent subset of H plus vertices of I.
+        for i in 0usize..sets.len() {
+            let m=sets[i];
+            let needed=size(m);
+            let mut adjacent=0usize;
+            for j in 0usize..8 {if (m&rows[j])!=0 {adjacent+=1;}}
+            if adjacent<needed {return;}
+        }
+        let mut e=0usize;
+        for i in 0usize..9 {e+=size(h[i]);}
+        e=e/2+8;
+        for j in 0usize..8 {e+=size(rows[j]);}
+        out[e]+=1;look(&h,&rows,e,&mut out);
+        return;
+    }
+    let mut cap=0usize;
+    for i in 0usize..9 {
+        let left=8-size(h[i])-used[i];
+        cap+=if left<8-pos {left} else {8-pos};
+    }
+    if cap<remain {return;}
+    for j in start..sets.len() {
+        let s=sets[j];
+        let count=size(s);
+        if count*(8-pos)<remain {break;}
+        let mut ok=true;
+        for i in 0usize..9 {
+            if (s&bit(i))!=0 && used[i]+size(h[i])>=8 {ok=false;break;}
+        }
+        if !ok {continue;}
+        rows[pos]=s;
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]+=1;}}
+        rowsearch(&h,&sets,&mut used,&mut rows,pos+1,j,if remain<count {0usize} else {remain-count},&mut out);
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]-=1;}}
+    }
+}
+fn complete(h:&[usize],e:usize,bound:usize,out:&mut [usize]) {
+    out[0]+=1;
+    let mut sets=[0usize;512];
+    let mut n=0usize;
+    for i in 0usize..512 {
+        if free(&h,i) {
+            if size(i)>7 {return;}
+            let mut j=n;
+            while j>0 && size(sets[j-1])<size(i) {sets[j]=sets[j-1];j-=1;}
+            sets[j]=i;n+=1;
+        }
+    }
+    if 8+e+8*size(sets[0])<bound {return;}
+    out[1]+=1;
+    let mut used=[0usize;9];
+    let mut rows=[0usize;8];
+    rowsearch(&h,&sets[0..n],&mut used,&mut rows,0,0,bound-8-e,&mut out);
+}
+// Earlier rows partition future vertices by their previous adjacency
+// vectors. Within each cell place neighbors of the new vertex first.
+// At each step choose a vertex of maximum degree in the first cell.
+fn enumerate(h:&mut [usize],i:usize,e:usize,bound:usize,out:&mut [usize]) {
+    if i==9 {complete(&h,e,bound,&mut out);return;}
+    let mut cap=8usize;
+    for j in 0usize..i {
+        if (h[i]&(bit(j)-1))==(h[j]&(bit(j)-1)) && size(h[j])<cap {cap=size(h[j]);}
+    }
+    for mask in 0usize..bit(8-i) {
+        let add=mask*bit(i+1);
+        let extra=size(mask);
+        if extra+size(h[i])>cap || e+extra>80-bound {continue;}
+        let mut ok=true;
+        for j in i+1..9 {
+            if (add&bit(j))==0 {continue;}
+            if (h[i]&h[j])!=0 || (j>i+1 && h[j]==h[j-1] && (add&bit(j-1))==0) {ok=false;break;}
+        }
+        if !ok {continue;}
+        h[i]=h[i]|add;
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]|bit(i);}}
+        enumerate(&mut h,i+1,e+extra,bound,&mut out);
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]^bit(i);}}
+        h[i]=h[i]^add;
+    }
+}
+fn main()->u8 uses io {
+    let mut h=[0usize;9];
+    let mut counts=[0usize;600];
+    enumerate(&mut h,0,0,65,&mut counts);
+    assert counts[0]==6698 && counts[1]==805;
+    let total=[25718usize,2660,198,9,0];
+    let placements=[64usize,177,102,0,0];
+    print_str("# H ");print_uint(counts[0] as u64);print_str(" ");
+    print_uint(counts[1] as u64);println();
+    print_str("# E generated marked placements max_extra survivors");println();
+    for i in 65usize..70 {
+        assert counts[i]==total[i-65] && counts[i+10]==placements[i-65];
+        assert counts[i+30]<=2 && counts[i+20]==0;
+        print_uint(i as u64);print_str(" ");print_uint(counts[i] as u64);
+        print_str(" ");print_uint(counts[i+40] as u64);
+        print_str(" ");print_uint(counts[i+10] as u64);
+        print_str(" ");print_uint(counts[i+30] as u64);
+        print_str(" ");print_uint(counts[i+20] as u64);println();
+    }
+    print_str("# degree k neighborhood_sizes");println();
+    for degree in 9usize..13 {
+        for k in 1usize..8 {
+            let base=100*(degree-7)+10*k;
+            let mut any=false;
+            for t in 0usize..10 {
+                if counts[base+t]==0 {continue;}
+                assert t>=2 && t+7<=degree+k && degree+k<=14;
+                if !any {
+                    print_uint(degree as u64);print_str(" ");print_uint(k as u64);any=true;
+                }
+                print_str(" ");print_uint(t as u64);
+            }
+            if any {println();}
+        }
+    }
+    0
+}
+
+fn link(d:&mut [usize],i:usize,j:usize) {
+    d[i]=d[i]|bit(j);d[j]=d[j]|bit(i);
+}
+#[test]
+fn matching_controls(){
+    for i in 0usize..18 {assert pos(bit(i))==i;}
+    let mut d=[0usize;18];
+    for i in 0usize..6 {link(&mut d,i,(i+1)%6);}
+    for i in 3usize..9 {link(&mut d,2*i,2*i+1);}
+    let mut cache=[0usize;16384];
+    assert perfect(&d,0,&mut cache) && perfect(&d,262143,&mut cache);
+    assert !perfect(&d,bit(2)|bit(5),&mut cache);
+    assert !perfect(&d,bit(4),&mut cache);
+    // A six-cycle has two perfect matchings. Fixing 01 allows
+    // the pair 23 but not 34, even though both are edges.
+    assert supported(&d,bit(2)|bit(3),3,&mut cache);
+    assert !supported(&d,bit(3)|bit(4),3,&mut cache);
+    assert !supported(&d,bit(2)|bit(4),3,&mut cache);
+    assert independent(&d,63,3) && !independent(&d,63,4);
+}
+#[test]
+fn placement_controls(){
+    // This sparse graph is outside the edge bounds. Use the degree-nine
+    // branch with Y of size nine to test that it can return a candidate.
+    let mut d=[0usize;18];
+    for i in 0usize..6 {link(&mut d,i,(i+1)%6);}
+    let mut y=1usize|bit(3)|bit(4);
+    for i in 3usize..9 {link(&mut d,2*i,2*i+1);y=y|bit(2*i);}
+    assert size(y)==9 && independent(&d,262143^y,8);
+    let mut empty=[0usize;16384];
+    let mut out=[0usize;110];
+    finish(&d,y,3,&mut empty,&mut out,65);
+    assert out[75]==0;
+    link(&mut d,7,9);
+    let mut cache=[0usize;16384];
+    assert !independent(&d,262143^y,8);
+    finish(&d,y,3,&mut cache,&mut out,65);
+    assert out[75]==1 && out[85]==1;
+    let mut run=[0usize;110];
+    mark(&d,65,0,1,&mut cache,&mut run);
+    assert run[105]==1 && run[75]>0 && run[85]>0;
+}
+#[test]
+fn dense_control(){
+    // Actual triangle-free example on 18 vertices at E=68.
+    let mut d=[0usize;18];
+    let parts=[0usize,6,10,12,14,18];
+    let mut edges=0usize;
+    for i in 0usize..5 {
+        let j=(i+1)%5;
+        for a in parts[i]..parts[i+1] {
+            for b in parts[j]..parts[j+1] {link(&mut d,a,b);edges+=1;}
+        }
+    }
+    assert edges==68 && independent(&d,262143,8) && !independent(&d,262143,9);
+    let mut out=[0usize;110];
+    study(&d,edges,&mut out);
+    assert out[108]>0 && out[78]==0 && out[88]==0;
+
+    // The same graph admits stars with one and two leaves. For q=10,
+    // R={0,14,15,16,17} contains edges, but replacing 0 by 11 loses all.
+    let q=bit(10);
+    let pool=262143^(q|d[10]);
+    let end=bit(14)|bit(15)|bit(16)|bit(17);
+    assert possible(&d,q,pool,end|bit(0),0,0);
+    assert !possible(&d,q,pool,end|bit(11),0,0);
+    let mut check=[0usize;600];
+    stars(&d,12,0,0,262143,&mut check);
+    assert check[516]==1 && check[526]==1 && check[536]==0;
+}

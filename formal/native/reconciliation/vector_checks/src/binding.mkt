@@ -1,0 +1,167 @@
+// Image supplies a checked Mach-O index and two function extractions
+// made on a single snapshot. Bind the caller offsets to that index.
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_text::compact;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const BASE: u64 = 0x100000000;
+const ADDR: [u64;5] = [0x3080,0x1098c,0x449d0,0x46a78,0x3628];
+const LENGTH: [u64;5] = [1124,308,1688,36,40];
+
+fn col(doc: &[u8], p: usize, n: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,p,n))
+}
+
+fn mapping(raw: &[u8], doc: &[u8], row: usize, name: &[u8], addr: u64, size: u64, flags: u64)
+    -> Option<bool>
+{
+    let at = col(&doc,row,0)?;
+    if at > 0x84000 || name.len() >= 16 { return None; }
+    let pos = at as usize;
+    let end = pos+name.len();
+    if end >= raw.len() || raw[end] != 0 || !equal(&raw[pos..end],&name) { return Some(false); }
+    Some(col(&doc,row,1)? == addr && col(&doc,row,2)? == size &&
+         col(&doc,row,5)? == flags && col(&doc,row,6)? == flags)
+}
+
+fn name(i: usize, key: &[u8]) -> bool {
+    if i == 0 { return equal(&key,b"__RNCNvNtCshXqY3UYjyfD_4main6corpus3runs_0B5_"); }
+    if i == 1 { return equal(&key,b"__RNvNtNtCshXqY3UYjyfD_4main6corpus3ffi12record_batch"); }
+    if i == 2 { return equal(&key,b"_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"); }
+    if i == 3 {
+        return equal(&key,b"__RINvNtCsgtPOCBgevO_4core9panicking13assert_failedTyhEBL_ECshXqY3UYjyfD_4main");
+    }
+    false
+}
+
+fn symbols(raw: &[u8], doc: &[u8], text: u64) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"symbols"))?;
+    let mut found = [false;5];
+    let mut key_start = 0usize;
+    let mut key_end = 0usize;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let row = rows[j];
+        let a = col(&doc,row,0)? as usize;
+        let b = col(&doc,row,1)? as usize;
+        let pc = col(&doc,row,2)?;
+        let section = col(&doc,row,3)?;
+        if a >= b || b > raw.len() { return None; }
+        for i in 0usize..5usize {
+            if i >= 5 || ADDR[i] > 0x84000 { return None; }
+            let here = section == text && pc == BASE+ADDR[i];
+            if i < 4 && name(i,&raw[a..b]) != here { return None; }
+            if here {
+                if found[i] { return None; }
+                found[i] = true;
+                if i == 4 { key_start = a; key_end = b; }
+            }
+        }
+    }
+    for i in 0usize..5usize { if !found[i] { return None; } }
+    if key_start >= key_end || key_end > raw.len() { return None; }
+    let mut seen = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let a = col(&doc,rows[i],0)? as usize;
+        let b = col(&doc,rows[i],1)? as usize;
+        if a >= b || b > raw.len() { return None; }
+        if equal(&raw[a..b],&raw[key_start..key_end]) {
+            if seen { return None; }
+            seen = true;
+        }
+    }
+    Some(())
+}
+
+fn extents(doc: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"functions"))?;
+    let mut found = [false;5];
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let row = rows[j];
+        let pc = col(&doc,row,0)?;
+        for i in 0usize..5usize {
+            if i >= 5 || ADDR[i] > 0x84000 { return None; }
+            if pc == BASE+ADDR[i] {
+                if found[i] || col(&doc,row,1)? != ADDR[i] || col(&doc,row,2)? != LENGTH[i] { return None; }
+                found[i] = true;
+            }
+        }
+    }
+    for i in 0usize..5usize { if !found[i] { return None; } }
+    Some(())
+}
+
+pub fn layout(raw: &[u8], index: &[u8]) -> Option<()> {
+    if raw.len() < 0x4a820+2104 || raw.len() > 0x84000 || index.len() == 0 { return None; }
+    let doc = compact(&index)?;
+    let text = unsigned(&doc,field(&doc,0,b"text"))?;
+    let sec = item(&doc,field(&doc,0,b"sections"),text as usize);
+    if col(&doc,sec,2)? != BASE+2104 || col(&doc,sec,3)? != 0x4a820 || col(&doc,sec,4)? != 2104 {
+        eprint_bytes(b"unexpected grouped text\n");
+        return None;
+    }
+    let rows = array_offsets(&doc,field(&doc,0,b"segments"))?;
+    if rows.len() != 5 ||
+       !mapping(&raw,&doc,rows[1],b"__TEXT",BASE,0x5c000,5)? ||
+       !mapping(&raw,&doc,rows[2],b"__DATA_CONST",BASE+0x5c000,0x4000,3)? ||
+       !mapping(&raw,&doc,rows[3],b"__DATA",BASE+0x60000,0x4000,3)? ||
+       !mapping(&raw,&doc,rows[4],b"__LINKEDIT",BASE+0x64000,0x20000,1)? {
+        eprint_bytes(b"chain mappings\n");
+        return None;
+    }
+    symbols(&raw,&doc,text)?;
+    extents(&doc)?;
+    let ranges = array_offsets(&doc,field(&doc,0,b"data_in_code"))?;
+    for i in 0usize..ranges.len() {
+        if i >= ranges.len() { return None; }
+        let start = col(&doc,ranges[i],0)?;
+        let end = col(&doc,ranges[i],1)?;
+        if !caller::clear(start,end) {
+            eprint_bytes(b"outside instruction section\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Emit the arguments for timed_closure grouped-frame. The two functions
+// and their virtual addresses have already been resolved by image code.
+pub fn bodies(raw: &[u8], selected: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 0x45068 || selected.len() == 0 { return None; }
+    let doc = compact(&selected)?;
+    let names = array_offsets(&doc,0)?;
+    if names.len() != 2 { return None; }
+    let entry = col(&doc,names[0],0)?;
+    let target = col(&doc,names[1],0)?;
+    let a = string(&doc,item(&doc,names[0],1))?;
+    let b = string(&doc,item(&doc,names[1],1))?;
+    let batch = std::hex::decode(&a)?;
+    let scalar = std::hex::decode(&b)?;
+    let digest = std::sha256::hex(&batch);
+    if entry != BASE+0x449d0 || !equal(&batch,&raw[0x449d0..0x45068]) ||
+        !equal(&digest,b"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d") {
+        eprint_bytes(b"wrong grouped callee\n");
+        return None;
+    }
+    if scalar.len() != 6108 || target < BASE || target > BASE+0x84000 { return None; }
+    let pos = (target-BASE) as usize;
+    if pos > 0x84000 || pos+6108 > raw.len() || !equal(&scalar,&raw[pos..pos+6108]) { return None; }
+    let mut out = writer();
+    number(&mut out,entry);
+    put(&mut out,b" ");
+    number(&mut out,target);
+    put(&mut out,b"\n");
+    put(&mut out,&batch);
+    put(&mut out,&scalar);
+    finish(out)
+}

@@ -27,7 +27,7 @@ SAIL_RUNTIME="$build/lib" sh "$d/register_paths/test.sh"
 "$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --complete --out "$work/projection"
-python3.12 -OBS "$d/regenerated_replay.py" --bundle "$bundle" \
+sh "$d/regenerated_replay.sh" --bundle "$bundle" \
   --lean-bin "$leanbin" --jobs 1 --observations "$work/projection/observations.json" \
   --out "$work/replay"
 ```

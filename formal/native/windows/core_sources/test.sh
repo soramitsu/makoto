@@ -6,12 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    pkg=$tmp/windows/core_sources
-    mkdir -p "$tmp/core_tree" "$pkg"
-    cp -R "$here/../../core_tree/src" "$here/../../core_tree/Kamotsu.toml" "$tmp/core_tree/"
-    cp -R "$here/src" "$here/Kamotsu.toml" "$pkg/"
-    "${KAMOTSU:-kamotsu}" --package "$pkg" build >&2
-    bin=$pkg/target/debug/core_sources
+    bin=$tmp/core_sources
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$bin" >&2
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -35,6 +32,11 @@ echo '{"mode":"spec","files":[["src/b.spec.mkt","780d0a0a"],["src/a.spec.mkt","c
 printf '%s' '[("src/a.spec.mkt", [[207, 128]]), ("src/b.spec.mkt", [[120, 13], [], []])]' >expected
 "$bin" spec >actual
 cmp expected actual
+for changed in 780a0a 780d0a 780d0a0a20 780d0a0a0a; do
+    sed "s/780d0a0a/$changed/" spec >edited
+    "$bin" edited >actual
+    if cmp -s expected actual; then exit 1; fi
+done
 sed 's@src/b@src/a@' spec >bad
 reject bad
 echo '{"mode":"tree"}' >tree
@@ -69,7 +71,7 @@ for name in mask codec ledger fill search divrem transfer octet pair workspace; 
             reject bad
         done
     done
-    for edit in '.log=[]' '.log+=.log' '.log[0]="wrong"'; do
+    for edit in '.log=[]' '.log+=.log' '.log[0]="wrong"' '.log[0]|=sub("Quot.sound";"sorryAx")'; do
         jq -c "$edit" single >bad
         reject bad
     done
@@ -80,7 +82,7 @@ for equation in projectCore 'read files'; do
        stdout:("error: (kernel) declaration type mismatch, "+$e)}' >log
     accept log
     for edit in '.status=0' '.status=2' '.stderr="warning"' '.stdout="error: unknown import"' \
-        '.stdout+=" error: timeout"' '.stdout|=split(", ")[0]' '.expected=""'; do
+        '.stdout+=" error: timeout"' '.stdout|=split(", ")[0]' '.expected=(if .expected=="projectCore" then "read files" else "projectCore" end)' '.expected=""'; do
         jq -c "$edit" log >bad
         reject bad
     done

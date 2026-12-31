@@ -1,0 +1,558 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pattern::full_match;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::c_match::at;
+use std::c_match::prefix;
+use std::c_tokens::next;
+
+struct Cursor {
+    pos: usize,
+    width: u64,
+    names: Pool,
+    cells: Pool,
+}
+
+struct Block {
+    cases: Pool,
+    join: Vec<u8>,
+    end: Vec<u8>,
+    exception: Vec<u8>,
+    ret: Vec<u8>,
+    tuple: Vec<u8>,
+}
+
+fn eat(r: &mut Cursor, text: &[u8], words: &[u8]) -> Option<()> {
+    r.pos = prefix(&text,r.pos,&words)?;
+    Some(())
+}
+
+fn one(r: &mut Cursor, text: &[u8], format: &[u8], a: &[u8]) -> Option<()> uses alloc {
+    let part = render_one(&format,&a)?;
+    eat(&mut r,&text,&part)
+}
+
+fn two(r: &mut Cursor, text: &[u8], format: &[u8], a: &[u8], b: &[u8]) -> Option<()> uses alloc {
+    let part = render_two(&format,&a,&b)?;
+    eat(&mut r,&text,&part)
+}
+
+fn three(r: &mut Cursor, text: &[u8], format: &[u8], a: &[u8], b: &[u8], c: &[u8])
+    -> Option<()> uses alloc
+{
+    let part = render_three(&format,&a,&b,&c)?;
+    eat(&mut r,&text,&part)
+}
+
+fn pop(r: &mut Cursor, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = next(&text,r.pos)?;
+    if s.start >= s.end { return None; }
+    r.pos = s.end;
+    copy(&text[s.start..s.end])
+}
+
+fn take(r: &mut Cursor, text: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let word = pop(&mut r,&text)?;
+    let _parts = full_match(&word,&pattern)?;
+    Some(word)
+}
+
+fn fresh(r: &mut Cursor, text: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let word = take(&mut r,&text,&pattern)?;
+    if equal(&word,b"zSEE") || equal(&word,b"zmergez3var") { return None; }
+    if let Some(_parts) = full_match(&word,b"zghz3@d@") { return None; }
+    let expected = size(&r.names);
+    let i = intern(&mut r.names,&word)?;
+    if i != expected { return None; }
+    Some(word)
+}
+
+fn decl(r: &mut Cursor, text: &[u8], ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    eat(&mut r,&text,&ty)?;
+    let name = fresh(&mut r,&text,b"z@w@")?;
+    eat(&mut r,&text,b";")?;
+    Some(name)
+}
+
+fn scratch(r: &mut Cursor, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    eat(&mut r,&text,b"RECREATE(sail_int)(&")?;
+    let cell = take(&mut r,&text,b"zghz3@d@")?;
+    let expected = size(&r.cells);
+    let i = intern(&mut r.cells,&cell)?;
+    if i != expected { return None; }
+    eat(&mut r,&text,b");")?;
+    Some(cell)
+}
+
+fn literal(token: &[u8]) -> Option<u64> {
+    if token.len() > 2 && starts_with(&token,b"0x") {
+        for i in 2usize..token.len() {
+            if i >= token.len() || token[i] >= 97 { return None; }
+        }
+        return std::hex::parse_u64(&token[2..token.len()]);
+    }
+    if token.len() > 2 && starts_with(&token,b"0b") {
+        let mut value = 0u64;
+        for i in 2usize..token.len() {
+            if i >= token.len() || value > 9223372036854775807u64 { return None; }
+            if token[i] != 48 && token[i] != 49 { return None; }
+            value = (value << 1) | (token[i] as u64 & 1u64);
+        }
+        return Some(value);
+    }
+    std::decimal::canonical_u64(&token)
+}
+
+fn natural(r: &mut Cursor, text: &[u8]) -> Option<u64> uses alloc {
+    let word = pop(&mut r,&text)?;
+    literal(&word)
+}
+
+fn labels(r: &mut Cursor, text: &[u8], root: bool) -> Option<Block> uses alloc {
+    eat(&mut r,&text,b"__label__")?;
+    let mut cases = pool();
+    let mut fuel = text.len();
+    while fuel > 0 decreases fuel {
+        fuel -= 1;
+        let item = next(&text,r.pos)?;
+        if !starts_with(&text[item.start..item.end],b"case_") { break; }
+        let name = fresh(&mut r,&text,b"case_@d@")?;
+        intern(&mut cases,&name)?;
+        eat(&mut r,&text,b",")?;
+    }
+    let mut join: Vec<u8> = vec_new();
+    let mut tuple: Vec<u8> = vec_new();
+    if size(&cases) > 0 {
+        join = fresh(&mut r,&text,b"finish_match_@d@")?;
+        eat(&mut r,&text,b",")?;
+        if !root {
+            tuple = if r.width == 16 { copy(b"ztuple_z8z5izCz0z5bv16z9")? }
+                    else { copy(b"ztuple_z8z5izCz0z5bv32z9")? };
+        }
+    }
+    let end = fresh(&mut r,&text,b"end_function_@d@")?;
+    eat(&mut r,&text,b",")?;
+    let exception = fresh(&mut r,&text,b"end_block_exception_@d@")?;
+    eat(&mut r,&text,b";")?;
+    let ret = decl(&mut r,&text,b"unit")?;
+    Some(Block { cases:cases,join:join,end:end,exception:exception,ret:ret,tuple:tuple })
+}
+
+// The emitted width is the amount subtracted from 64. Preserve the
+// right shift of UINT64_MAX in the C observation. The table checker
+// independently recovers the field width and compares it with Sail.
+struct Field { name: Vec<u8>, mask: u64, shift: u64 }
+
+fn extract(r: &mut Cursor, text: &[u8], opcode: &[u8]) -> Option<Field> uses alloc {
+    let name = decl(&mut r,&text,b"uint64_t")?;
+    one(&mut r,&text,b"@0@=(safe_rshift(UINT64_MAX,64-",&name)?;
+    let width = natural(&mut r,&text)?;
+    one(&mut r,&text,b")&(@0@>>INT64_C(",&opcode)?;
+    let shift = natural(&mut r,&text)?;
+    eat(&mut r,&text,b")));")?;
+    if width == 0 || width > 64 || shift > r.width || width > r.width-shift { return None; }
+    Some(Field { name:name,mask:64-width,shift:shift })
+}
+
+fn nested(r: &mut Cursor, text: &[u8], word: &[u8], dst: &[u8]) -> Option<()> uses alloc {
+    eat(&mut r,&text,b"__label__")?;
+    let a = fresh(&mut r,&text,b"case_@d@")?;
+    eat(&mut r,&text,b",")?;
+    let b = fresh(&mut r,&text,b"case_@d@")?;
+    eat(&mut r,&text,b",")?;
+    let end = fresh(&mut r,&text,b"finish_match_@d@")?;
+    eat(&mut r,&text,b";")?;
+    let lo = extract(&mut r,&text,&word)?;
+    eat(&mut r,&text,b"{")?;
+    let tmp = decl(&mut r,&text,b"uint64_t")?;
+    two(&mut r,&text,b"@0@=@1@;",&tmp,&lo.name)?;
+    let hi = extract(&mut r,&text,&tmp)?;
+    if lo.mask != 59 || lo.shift != 0 || hi.mask != 62 || hi.shift != 3 { return None; }
+    let test = decl(&mut r,&text,b"bool")?;
+    three(&mut r,&text,b"@0@=(@1@==UINT64_C(0b11));if(!(@0@)){goto @2@;}",&test,&hi.name,&a)?;
+    three(&mut r,&text,b"@0@=true;goto @1@;} @2@:;{ @0@=false;goto @1@;}",&dst,&end,&a)?;
+    two(&mut r,&text,b"@0@:;@1@:;",&b,&end)
+}
+
+// The final signed SEE comparison commits the tag. A leading equality,
+// further equalities, inequalities and one negated nested match can
+// precede it. After the store only the disjunction of invalid bits fits.
+struct Guards {
+    need: Writer,
+    avoid: Writer,
+    invalid: Writer,
+    positive: bool,
+    negative: bool,
+    nested: bool,
+    bits: bool,
+    see: u64,
+    test: Vec<u8>,
+}
+
+fn guards() -> Guards uses alloc {
+    Guards { need:writer(),avoid:writer(),invalid:writer(),positive:false,negative:false,
+             nested:false,bits:false,see:0,test:vec_new() }
+}
+
+fn triple(out: &mut Writer, comma: bool, a: u64, b: u64, c: u64) uses alloc {
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,a);
+    put(&mut out,b",");
+    number(&mut out,b);
+    put(&mut out,b",");
+    number(&mut out,c);
+    put(&mut out,b"]");
+}
+
+fn fits(width: u64, value: u64) -> bool {
+    if width >= 64 { return false; }
+    value < (1u64 <<% (width as u32))
+}
+
+fn compare(r: &mut Cursor, g: &mut Guards, text: &[u8], dst: &[u8], name: &[u8],
+           mask: u64, shift: u64) -> Option<()> uses alloc
+{
+    if g.see != 0 || g.nested || mask >= 64 || r.width >= 64 { return None; }
+    two(&mut r,&text,b"@0@=(@1@",&dst,&name)?;
+    let op = pop(&mut r,&text)?;
+    eat(&mut r,&text,b"UINT64_C(")?;
+    let value = natural(&mut r,&text)?;
+    eat(&mut r,&text,b"));")?;
+    let width = if mask > 0 { 64u64-mask } else { r.width };
+    if !fits(width,value) { return None; }
+    if equal(&op,b"==") && !g.negative {
+        let comma = g.positive;
+        triple(&mut g.need,comma,mask,shift,value);
+        g.positive = true;
+    } else if equal(&op,b"!=") && g.positive {
+        let comma = g.negative;
+        triple(&mut g.avoid,comma,mask,shift,value);
+        g.negative = true;
+    } else { return None; }
+    Some(())
+}
+
+fn tag_guard(r: &mut Cursor, g: &mut Guards, text: &[u8], dst: &[u8]) -> Option<()> uses alloc {
+    if g.see != 0 || !g.positive || dst.len() == 0 { return None; }
+    eat(&mut r,&text,b"{")?;
+    let cell = scratch(&mut r,&text)?;
+    one(&mut r,&text,b"CONVERT_OF(sail_int,mach_int)(&@0@,INT64_C(",&cell)?;
+    let tag = natural(&mut r,&text)?;
+    if tag == 0 || tag > 3939 { return None; }
+    two(&mut r,&text,b")); @0@=lt(zSEE,@1@);}",&dst,&cell)?;
+    g.see = tag;
+    Some(())
+}
+
+fn bit_guard(r: &mut Cursor, g: &mut Guards, text: &[u8], word: &[u8], dst: &[u8])
+    -> Option<()> uses alloc
+{
+    let bits = decl(&mut r,&text,b"uint64_t")?;
+    eat(&mut r,&text,b"{")?;
+    let bit = decl(&mut r,&text,b"fbits")?;
+    two(&mut r,&text,b"@0@=(UINT64_C(1)&(@1@>>INT64_C(",&bit,&word)?;
+    let i = natural(&mut r,&text)?;
+    two(&mut r,&text,b"))); @0@=UINT64_C(0b0); @0@=update_fbits(@0@,INT64_C(0),@1@);}",&bits,&bit)?;
+    two(&mut r,&text,b"@0@=(@1@!=UINT64_C(",&dst,&bits)?;
+    let value = natural(&mut r,&text)?;
+    eat(&mut r,&text,b"));")?;
+    if i >= r.width || value > 1 { return None; }
+    if g.bits { put(&mut g.invalid,b","); }
+    put(&mut g.invalid,b"[");
+    number(&mut g.invalid,i);
+    put(&mut g.invalid,b",");
+    number(&mut g.invalid,value);
+    put(&mut g.invalid,b"]");
+    g.bits = true;
+    Some(())
+}
+
+// A bare nested match must be consumed immediately by its negation.
+// No other prefix is accepted as the source of a not operation.
+fn condition(r: &mut Cursor, g: &mut Guards, text: &[u8], word: &[u8], dst: &[u8],
+             post: bool, fuel: usize) -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    if at(&text,r.pos,b"{") {
+        if post { return None; }
+        return tag_guard(&mut r,&mut g,&text,&dst);
+    }
+    if at(&text,r.pos,b"uint64_t") {
+        if dst.len() == 0 { return None; }
+        if post { return bit_guard(&mut r,&mut g,&text,&word,&dst); }
+        let field = extract(&mut r,&text,&word)?;
+        return compare(&mut r,&mut g,&text,&dst,&field.name,field.mask,field.shift);
+    }
+    let left = decl(&mut r,&text,b"bool")?;
+    if at(&text,r.pos,b"{") {
+        eat(&mut r,&text,b"{")?;
+        if at(&text,r.pos,b"__label__") {
+            if post || dst.len() == 0 || !g.positive || g.nested || g.see != 0 { return None; }
+            nested(&mut r,&text,&word,&left)?;
+            two(&mut r,&text,b"} @0@=not(@1@);",&dst,&left)?;
+            g.nested = true;
+            return Some(());
+        }
+        condition(&mut r,&mut g,&text,&word,&left,post,fuel-1)?;
+        eat(&mut r,&text,b"}")?;
+    } else {
+        if post { return None; }
+        compare(&mut r,&mut g,&text,&left,&word,0,0)?;
+    }
+    let out = decl(&mut r,&text,b"bool")?;
+    one(&mut r,&text,b"if(@0@){",&left)?;
+    if post { one(&mut r,&text,b"@0@=true;}else{",&out)?; }
+    condition(&mut r,&mut g,&text,&word,&out,post,fuel-1)?;
+    if post { eat(&mut r,&text,b"}")?; }
+    else { one(&mut r,&text,b"}else{@0@=false;}",&out)?; }
+    if dst.len() == 0 {
+        g.test = decl(&mut r,&text,b"bool")?;
+        two(&mut r,&text,b"@0@=@1@;",&g.test,&out)?;
+    } else {
+        two(&mut r,&text,b"@0@=@1@;",&dst,&out)?;
+    }
+    Some(())
+}
+
+fn cleanup(r: &mut Cursor, text: &[u8], b: &Block) -> Option<()> uses alloc {
+    if b.tuple.len() == 0 { return Some(()); }
+    one(&mut r,&text,b"KILL(@0@)(&zmergez3var);",&b.tuple)
+}
+
+fn propagate(r: &mut Cursor, text: &[u8], b: &Block) -> Option<()> uses alloc {
+    eat(&mut r,&text,b"if(have_exception){")?;
+    cleanup(&mut r,&text,&b)?;
+    one(&mut r,&text,b"goto @0@;}}",&b.exception)
+}
+
+fn failure(r: &mut Cursor, text: &[u8], b: &Block, kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let exc = decl(&mut r,&text,b"struct zexception")?;
+    two(&mut r,&text,b"CREATE(zexception)(&@0@); zError_@1@(&@0@,UNIT);",&exc,&kind)?;
+    one(&mut r,&text,b"COPY(zexception)(current_exception,@0@);have_exception=true;",&exc)?;
+    eat(&mut r,&text,b"COPY(sail_string)(throw_location,")?;
+    let location = take(&mut r,&text,b"\"src/@w@.sail:@d@.@d@-@d@.@d@\"")?;
+    eat(&mut r,&text,b");")?;
+    cleanup(&mut r,&text,&b)?;
+    two(&mut r,&text,b"KILL(zexception)(&@0@);goto @1@;KILL(zexception)(&@0@);",&exc,&b.exception)?;
+    Some(location)
+}
+
+fn skip(r: &mut Cursor, text: &[u8], test: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    if test.len() == 0 { return None; }
+    two(&mut r,&text,b"if(!(@0@)){goto @1@;}",&test,&label)
+}
+
+fn route(r: &mut Cursor, text: &[u8], b: &Block, label: &[u8], group: &[u8],
+         out: &mut Writer) -> Option<()> uses alloc
+{
+    eat(&mut r,&text,b"{")?;
+    let word = decl(&mut r,&text,b"uint64_t")?;
+    one(&mut r,&text,b"@0@=zopcode;",&word)?;
+    let mut g = guards();
+    if at(&text,r.pos,b"uint64_t") {
+        let field = extract(&mut r,&text,&word)?;
+        let test = decl(&mut r,&text,b"bool")?;
+        compare(&mut r,&mut g,&text,&test,&field.name,field.mask,field.shift)?;
+        g.test = test;
+    } else if at(&text,r.pos,b"bool") {
+        condition(&mut r,&mut g,&text,&word,b"",false,128)?;
+    }
+    if g.negative || g.nested || g.see != 0 { return None; }
+    if g.positive { skip(&mut r,&text,&g.test,&label)?; }
+    one(&mut r,&text,b"{ @0@=",&b.ret)?;
+    let prefix_text = render_one(b"z__Decode@0@_",&group)?;
+    let callee = take(&mut r,&text,b"z__Decode@w@")?;
+    if callee.len() <= 9 || callee.len() <= prefix_text.len() ||
+       !starts_with(&callee,&prefix_text) { return None; }
+    eat(&mut r,&text,b"(zpc,zopcode);")?;
+    propagate(&mut r,&text,&b)?;
+    two(&mut r,&text,b"goto @0@;} @1@:;",&b.join,&label)?;
+    let tests = std::byte_writer::take(&mut g.need)?;
+    put(&mut out,b"[[");
+    put(&mut out,&tests);
+    put(&mut out,b"],\"");
+    put(&mut out,&callee[9..callee.len()]);
+    put(&mut out,b"\"]");
+    Some(())
+}
+
+fn fields(r: &mut Cursor, text: &[u8], word: &[u8]) -> Option<std::byte_map::Map> uses alloc {
+    let mut fields = std::byte_map::empty();
+    let mut fuel = text.len();
+    while fuel > 0 && at(&text,r.pos,b"uint64_t") decreases fuel {
+        fuel -= 1;
+        let field = extract(&mut r,&text,&word)?;
+        let mut pair = writer();
+        put(&mut pair,b"[");
+        number(&mut pair,field.mask);
+        put(&mut pair,b",");
+        number(&mut pair,field.shift);
+        put(&mut pair,b"]");
+        let raw = finish(pair)?;
+        std::byte_map::insert(&mut fields,&field.name,&raw)?;
+    }
+    Some(fields)
+}
+
+fn arguments(r: &mut Cursor, text: &[u8], fields: &mut std::byte_map::Map, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    eat(&mut r,&text,b"(")?;
+    let count = std::byte_map::size(&fields);
+    if count == 0 { eat(&mut r,&text,b"UNIT")?; }
+    for i in 0usize..count {
+        if i > 0 { eat(&mut r,&text,b",")?; put(&mut out,b","); }
+        let name = take(&mut r,&text,b"z@w@")?;
+        let field = std::byte_map::get(&fields,&name)?;
+        let removed = std::byte_map::remove(&mut fields,&name);
+        if !removed { return None; }
+        put(&mut out,&field);
+    }
+    eat(&mut r,&text,b");")
+}
+
+struct Table { rows: Writer, checked: Writer, marked: bool }
+
+fn row(r: &mut Cursor, text: &[u8], b: &Block, label: &[u8], table: &mut Table) -> Option<()> uses alloc {
+    eat(&mut r,&text,b"{")?;
+    let pc = scratch(&mut r,&text)?;
+    one(&mut r,&text,b"COPY(sail_int)(&@0@,zmergez3var.ztup0);",&pc)?;
+    let word = decl(&mut r,&text,b"uint64_t")?;
+    one(&mut r,&text,b"@0@=zmergez3var.ztup1;",&word)?;
+    let mut g = guards();
+    condition(&mut r,&mut g,&text,&word,b"",false,128)?;
+    skip(&mut r,&text,&g.test,&label)?;
+    eat(&mut r,&text,b"{CONVERT_OF(sail_int,mach_int)(&zSEE,INT64_C(")?;
+    let tag = natural(&mut r,&text)?;
+    if !g.positive || tag == 0 || tag != g.see { return None; }
+    eat(&mut r,&text,b"));")?;
+    let unit = decl(&mut r,&text,b"unit")?;
+    one(&mut r,&text,b"@0@=UNIT;}",&unit)?;
+    let mut args = fields(&mut r,&text,&word)?;
+    let mut location = copy(b"\"\"")?;
+    if at(&text,r.pos,b"bool") {
+        let pred = decl(&mut r,&text,b"bool")?;
+        eat(&mut r,&text,b"{")?;
+        condition(&mut r,&mut g,&text,&word,&pred,true,128)?;
+        if !g.bits { return None; }
+        one(&mut r,&text,b"}if(@0@){",&pred)?;
+        location = failure(&mut r,&text,&b,b"ConstrainedUnpredictable")?;
+        eat(&mut r,&text,b"}else{")?;
+    }
+    let checked = at(&text,r.pos,b"{");
+    if checked {
+        if table.marked { put(&mut table.checked,b","); }
+        number(&mut table.checked,tag);
+        table.marked = true;
+        eat(&mut r,&text,b"{")?;
+    }
+    one(&mut r,&text,b"@0@=",&b.ret)?;
+    let target = take(&mut r,&text,b"zdecode_@w@")?;
+    put(&mut table.rows,b"{\"tag\":");
+    number(&mut table.rows,tag);
+    let need = std::byte_writer::take(&mut g.need)?;
+    let avoid = std::byte_writer::take(&mut g.avoid)?;
+    let invalid = std::byte_writer::take(&mut g.invalid)?;
+    put(&mut table.rows,b",\"need\":[");
+    put(&mut table.rows,&need);
+    put(&mut table.rows,b"],\"avoid\":[");
+    put(&mut table.rows,&avoid);
+    put(&mut table.rows,b"],\"nested\":");
+    if g.nested { put(&mut table.rows,b"true"); } else { put(&mut table.rows,b"false"); }
+    put(&mut table.rows,b",\"invalid\":[");
+    put(&mut table.rows,&invalid);
+    put(&mut table.rows,b"],\"target\":\"");
+    put(&mut table.rows,&target);
+    put(&mut table.rows,b"\",\"fields\":[");
+    arguments(&mut r,&text,&mut args,&mut table.rows)?;
+    put(&mut table.rows,b"],\"location\":");
+    put(&mut table.rows,&location);
+    put(&mut table.rows,b"}");
+    if checked { propagate(&mut r,&text,&b)?; }
+    if g.bits { eat(&mut r,&text,b"}")?; }
+    two(&mut r,&text,b"goto @0@;} @1@:;",&b.join,&label)
+}
+
+fn body(r: &mut Cursor, text: &[u8], group: &[u8], table: &mut Table) -> Option<Vec<u8>> uses alloc {
+    let root = equal(&group,b"A64") || equal(&group,b"A32");
+    one(&mut r,&text,b"unit z__Decode@0@(sail_int",&group)?;
+    let pc = if root { fresh(&mut r,&text,b"zpc")? } else { fresh(&mut r,&text,b"zgsz3@d@")? };
+    eat(&mut r,&text,b",uint64_t")?;
+    let word = if root { fresh(&mut r,&text,b"zopcode")? } else { fresh(&mut r,&text,b"zgsz3@d@")? };
+    eat(&mut r,&text,b"){")?;
+    let b = labels(&mut r,&text,root)?;
+    let mut miss = copy(b"null")?;
+    let count = size(&b.cases);
+    if root {
+        for i in 0usize..count {
+            let label = entry(&b.cases,i)?;
+            if i > 0 { put(&mut table.rows,b","); }
+            route(&mut r,&text,&b,&label,&group,&mut table.rows)?;
+        }
+    } else if count > 0 {
+        one(&mut r,&text,b"struct @0@ zmergez3var;CREATE(@0@)(&zmergez3var);",&b.tuple)?;
+        two(&mut r,&text,b"COPY(sail_int)(&((&zmergez3var)->ztup0),@0@);zmergez3var.ztup1=@1@;",&pc,&word)?;
+        let last = count-1;
+        for i in 0usize..last {
+            let label = entry(&b.cases,i)?;
+            if i > 0 { put(&mut table.rows,b","); }
+            row(&mut r,&text,&b,&label,&mut table)?;
+        }
+        let label = entry(&b.cases,last)?;
+        eat(&mut r,&text,b"{")?;
+        miss = failure(&mut r,&text,&b,b"Undefined")?;
+        two(&mut r,&text,b"goto @0@;} @1@:;",&b.join,&label)?;
+    } else { miss = failure(&mut r,&text,&b,b"Undefined")?; }
+    if count > 0 {
+        one(&mut r,&text,b"@0@:;",&b.join)?;
+        cleanup(&mut r,&text,&b)?;
+    }
+    three(&mut r,&text,b"@0@:;return @1@; @2@:;return UNIT;}",&b.end,&b.ret,&b.exception)?;
+    let tail = next(&text,r.pos)?;
+    if tail.start != tail.end { return None; }
+    Some(miss)
+}
+
+pub fn parse(text: &[u8], group: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 || group.len() == 0 { return None; }
+    let _fields = full_match(&group,b"@w@")?;
+    let width = if equal(&group,b"T16") { 16u64 } else { 32u64 };
+    let mut r = Cursor { pos:0,width:width,names:pool(),cells:pool() };
+    let mut table = Table { rows:writer(),checked:writer(),marked:false };
+    let miss = body(&mut r,&text,&group,&mut table)?;
+    let rows = std::byte_writer::take(&mut table.rows)?;
+    let checked = std::byte_writer::take(&mut table.checked)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    put(&mut out,&rows);
+    put(&mut out,b"],");
+    put(&mut out,&miss);
+    put(&mut out,b",[");
+    put(&mut out,&checked);
+    put(&mut out,b"],[");
+    for i in 0usize..size(&r.cells) {
+        let slot = entry(&r.cells,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&slot);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]]");
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

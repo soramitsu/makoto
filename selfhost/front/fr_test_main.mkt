@@ -1,1 +1,104 @@
-fn main() {}
+// Run the stored cases of the front end: fr_test_main FILE [print]
+//
+// A case is a line `# NAME 0.1` or `# NAME 0.2`, its source files, each
+// after a line `== PATH`, and after a line `--` the diagnostics that are
+// expected, one JSON object on each line. `print` writes what this front end
+// reports instead of comparing it.
+use fr_state::Env;
+use diag::Diagnostics;
+use std::file_args::path_argument;
+
+fn line_end(t: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while j < t.len() && t[j] != 10 { j += 1; }
+    j
+}
+fn begins(t: &[u8], i: usize, head: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < head.len() {
+        if i + k >= t.len() || t[i + k] != head[k] { return false; }
+        k += 1;
+    }
+    true
+}
+fn next_mark(t: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < t.len() {
+        if begins(&t, i, b"== ") || begins(&t, i, b"--\n") || begins(&t, i, b"# ") { return i; }
+        i = line_end(&t, i) + 1;
+    }
+    t.len()
+}
+
+fn report(e: &Env, out: &mut Vec<u8>) uses alloc {
+    let list = fr_declare::sorted(&e.diags);
+    let mut i = 0usize;
+    while i < diag::count(&list) {
+        diag::write_json(&mut out, &list, i, &e.src, b"makoto.kamotsu.message.v0");
+        fr_state::put(&mut out, b"\n");
+        i += 1;
+    }
+}
+
+fn check(input: &diag::Sources, v02: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut e = fr_state::env(v02)?;
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if fr_load::load(&mut e, &input, &names) {
+        fr_declare::names(&mut e);
+        fr_declare::types(&mut e);
+        fr_declare::signatures(&mut e);
+        let entry = fr_checks::entry(&mut e);
+        if diag::error_count(&e.diags) == 0 { fr_checks::modules(&mut e); }
+    }
+    report(&e, &mut out);
+    Some(())
+}
+
+fn run() -> Option<bool> uses alloc, env, fs, io {
+    let path = path_argument(1)?;
+    let mut mode = [0u8; 1];
+    let printing = os_arg(2, &mut mode) != -2;
+    let t = match std::file_snapshot::read(&path, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut i = 0usize;
+    let mut good = true;
+    let mut cases = 0i64;
+    while i < t.len() {
+        if !begins(&t, i, b"# ") { return None; }
+        let title = line_end(&t, i);
+        let v02 = t[title - 1] == 50;
+        let mut input = diag::sources();
+        let head = i;
+        i = next_mark(&t, title + 1);
+        while begins(&t, i, b"== ") {
+            let end = line_end(&t, i);
+            let next = next_mark(&t, end + 1);
+            let f = diag::add_source(&mut input, &t[i + 3..end], &t[end + 1..next]);
+            i = next;
+        }
+        if !begins(&t, i, b"--\n") { return None; }
+        let next = next_mark(&t, i + 3);
+        let mut said: Vec<u8> = vec_new();
+        check(&input, v02, &mut said)?;
+        cases += 1;
+        let same = std::byte_index::compare(&said, &t[i + 3..next]) == 0;
+        if printing { print_bytes(&t[head..i + 3]); print_bytes(&said); }
+        else if !same {
+            good = false;
+            print_bytes(&t[head..title]);
+            print_bytes(b": expected\n");
+            print_bytes(&t[i + 3..next]);
+            print_bytes(b"but found\n");
+            print_bytes(&said);
+        }
+        i = next;
+    }
+    if !printing { print_int(cases); print_bytes(b" cases\n"); }
+    Some(good)
+}
+
+fn main() uses alloc, env, fs, io {
+    match run() {
+        Some(good) => { assert good; },
+        None => { eprint_bytes(b"fr_test_main: the case file cannot be read\n"); assert false; },
+    }
+}

@@ -1,0 +1,181 @@
+// Additional validation in the retained count-first qualification.
+use files::read;
+use files::doc;
+use files::path;
+use files::digest;
+use files::check;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::overlay;
+
+fn bound(root: &[u8], pins: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs,io {
+    let actual = digest(&root,&file)?;
+    let expected = string(&pins,field(&pins,field(&pins,0,b"archives"),&key))?;
+    if !equal(&expected,&actual) {
+        eprint_bytes(b"changed archived data "); eprint_bytes(&file); eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn inventory(root: &[u8], pins: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let info = doc(&work,b"identity")?;
+    let files = std::json_value::unsigned(&info,field(&info,0,b"files"))?;
+    bound(&root,&pins,b"validation",b"validation/SHA256SUMS")?;
+    let mut out = writer();
+    number(&mut out,files);
+    put(&mut out,b" files agree with the inventory\n");
+    finish(out)
+}
+
+fn stream(root: &[u8], name: &[u8], observed: &mut std::byte_pool::Pool) -> Option<()> uses fs,alloc {
+    let file = concat(&name,b"/trials.csv")?;
+    let hash = digest(&root,&file)?;
+    let id = std::byte_pool::intern(&mut observed,&hash)?;
+    Some(())
+}
+
+fn timing(root: &[u8], pins: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    bound(&root,&pins,b"local",b"local.json")?;
+    let report = doc(&work,b"local")?;
+    check(&root,b"local.json",&report)?;
+    let table = read(&root,b"local.md")?;
+    let text = std::byte_fields::normalize_newlines(&table)?;
+    let md = read(&work,b"table")?;
+    if !equal(&text,&md) { eprint_bytes(b"different local table\n"); return None; }
+    let mut unique = std::byte_pool::pool();
+    stream(&root,b"validation/count-run",&mut unique)?;
+    stream(&root,b"validation/paired/count-first",&mut unique)?;
+    stream(&root,b"validation/paired/grouped-first",&mut unique)?;
+    for i in 0usize..3usize {
+        let base = if i == 0 { copy(b"validation")? }
+            else if i == 1 { copy(b"validation/recheck")? } else { copy(b"local")? };
+        let group = concat(&base,b"/comparisons/difference")?;
+        let folder = path(&root,&group)?;
+        stream(&folder,b"first",&mut unique)?;
+        stream(&folder,b"repeat",&mut unique)?;
+        stream(&folder,b"chain/first",&mut unique)?;
+        stream(&folder,b"chain/repeat",&mut unique)?;
+    }
+    if std::byte_pool::size(&unique) != 15 { eprint_bytes(b"repeated trial stream\n"); return None; }
+    let missed = array_offsets(&report,field(&report,0,b"missed"))?;
+    let mut out = writer();
+    put(&mut out,b"15 distinct trial files including 1,920 additional comparisons against matched Rust\n");
+    put(&mut out,b"Missed elapsed gates in the additional runs ");
+    for i in 0usize..missed.len() {
+        if i >= missed.len() { return None; }
+        let label = string(&report,missed[i])?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&label);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn guests(root: &[u8], pins: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let controls = doc(&work,b"kit")?;
+    check(&root,b"p4-tests.json",&controls)?;
+    bound(&root,&pins,b"smoke",b"smoke.json")?;
+    let smoke = doc(&work,b"smoke")?;
+    check(&root,b"smoke.json",&smoke)?;
+    let rows = member_offsets(&smoke,0)?;
+    let bad = array_offsets(&controls,field(&controls,0,b"rejected"))?;
+    let mut total = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let list = array_offsets(&smoke,field(&smoke,rows[i].value,b"rejected"))?;
+        if list.len() > 65536 || total > 65536 { return None; }
+        total += list.len();
+    }
+    let mut out = writer();
+    number(&mut out,bad.len() as u64);
+    put(&mut out,b" kit controls and ");
+    number(&mut out,total as u64);
+    put(&mut out,b" console controls rejected\n");
+    put(&mut out,b"Both x86-64 guest harnesses passed the self-checks and matched all seven totals\n");
+    finish(out)
+}
+
+// Only the two historical LLVM headings contain temporary directories.
+// Return the unmodified remainder, including every address and mnemonic.
+pub fn listing(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() <= 3 || raw[0] != 10 || raw[1] != 47 { return None; }
+    let end = std::bytes::find(&raw,b"\n",2);
+    if end >= raw.len() || end <= 3 { return None; }
+    let marker = b"/image:\tfile format mach-o arm64";
+    if end-3 < marker.len() || !std::bytes::ends_with(&raw[2..end],&marker) { return None; }
+    copy(&raw[end+1..raw.len()])
+}
+
+fn replaced(doc: &[u8], key: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let edit = std::json_string::encode(&value)?;
+    std::json_edit::replace_at(&doc,0,&key,&edit)
+}
+
+fn rebuilt(root: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut previous: Vec<u8> = vec_new();
+    let mut total = 0usize;
+    for i in 0usize..3usize {
+        let key = if i == 0 { copy(b"grouped-proof")? }
+            else if i == 1 { copy(b"count-proof")? } else { copy(b"closure-proof")? };
+        let saved = if i == 2 { path(&root,&key)? } else {
+            let prefix = path(&root,b"validation")?;
+            path(&prefix,&key)?
+        };
+        let fresh = path(&build,&key)?;
+        let expected = std::file_manifest::tree(&saved,1024,32,1073741824)?;
+        let actual = std::file_manifest::tree(&fresh,1024,32,1073741824)?;
+        let mut report = doc(&saved,b"report.json")?;
+        let mut changed: Vec<u8> = vec_new();
+        if i == 0 {
+            for j in 0usize..2usize {
+                let file = if j == 0 { copy(b"room-changed.txt")? } else { copy(b"room-llvm.txt")? };
+                let earlier = read(&saved,&file)?;
+                let new = read(&fresh,&file)?;
+                let a = listing(&earlier)?;
+                let b = listing(&new)?;
+                if !equal(&a,&b) { eprint_bytes(b"changed disassembly\n"); return None; }
+                let h = string(&actual,field(&actual,0,&file))?;
+                add(&mut changed,&file,&h,true)?;
+                let pointer = concat(b"/source/",&file)?;
+                report = replaced(&report,&pointer,&h)?;
+            }
+        } else if i == 1 { report = replaced(&report,b"/prior_sha256",&previous)?; }
+        else { report = replaced(&report,b"/count_sha256",&previous)?; }
+        check(&fresh,b"report.json",&report)?;
+        previous = string(&actual,field(&actual,0,b"report.json"))?;
+        add(&mut changed,b"report.json",&previous,true)?;
+        let updates = object(&changed)?;
+        let adjusted = overlay(&expected,&updates)?;
+        if !equal(&adjusted,&actual) { eprint_bytes(b"changed proof files\n"); return None; }
+        let modules = member_offsets(&report,field(&report,0,b"modules"))?;
+        if modules.len() > 1024 || total > 2048 { return None; }
+        total += modules.len();
+    }
+    let mut out = writer();
+    number(&mut out,total as u64);
+    put(&mut out,b" rebuilt Lean sources, objects and dependency logs agree byte for byte\n");
+    finish(out)
+}
+
+pub fn command(mode: &[u8], root: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"rebuilt") { return rebuilt(&root,&second); }
+    let local = std::file_args::path_argument(4)?;
+    let pins = doc(&local,b"closure_checks/plan.json")?;
+    if equal(&mode,b"inventory") { return inventory(&root,&pins,&second); }
+    if equal(&mode,b"timing") { return timing(&root,&pins,&second); }
+    if equal(&mode,b"guests") { return guests(&root,&pins,&second); }
+    None
+}

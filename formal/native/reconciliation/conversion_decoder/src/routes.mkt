@@ -1,0 +1,108 @@
+use std::bit_fields::match_field;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+
+struct Guard {
+    mask: u64,
+    value: u64,
+    tag: u64,
+    plain: bool,
+    target: Vec<u8>,
+}
+
+fn tests(doc: &[u8], pos: usize) -> Option<[u64;2]> uses alloc {
+    let fields = array_offsets(&doc,pos)?;
+    let mut mask = 0u64;
+    let mut value = 0u64;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let triple = array_offsets(&doc,fields[i])?;
+        if triple.len() != 3 { return None; }
+        let low = unsigned(&doc,triple[0])?;
+        let n = unsigned(&doc,triple[1])?;
+        let bits = unsigned(&doc,triple[2])?;
+        let width = if n == 0 { 32u64 } else { n };
+        if low >= 32 || width > 32-low { return None; }
+        let pair = match_field(low as u32,width as u32,bits)?;
+        if (value ^ pair[1]) & mask & pair[0] != 0 { return None; }
+        mask = mask | pair[0];
+        value = value | pair[1];
+    }
+    Some([mask,value])
+}
+
+fn parse(doc: &[u8], root: bool) -> Option<Vec<Guard>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut guards: Vec<Guard> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let target = if root { item(&doc,p,1) } else { field(&doc,p,b"target") };
+        let pred = if root { item(&doc,p,0) } else { field(&doc,p,b"need") };
+        let tag = if root { 1u64 } else { unsigned(&doc,field(&doc,p,b"tag"))? };
+        if tag == 0 { continue; }
+        let plain = root || (is_value(&doc,field(&doc,p,b"avoid"),b"[]") &&
+            is_value(&doc,field(&doc,p,b"invalid"),b"[]") &&
+            is_value(&doc,field(&doc,p,b"nested"),b"false"));
+        let pair = tests(&doc,pred)?;
+        let name = string(&doc,target)?;
+        let room = vec_try_reserve(&mut guards,1);
+        if !room { return None; }
+        vec_push(&mut guards,Guard { mask:pair[0], value:pair[1], target:name, tag:tag, plain:plain });
+    }
+    Some(guards)
+}
+
+fn first(seed: u64, guards: &[Guard], tag: u64, target: &[u8]) -> bool {
+    if seed & 1023 != 0 { return false; }
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return false; }
+        let mask = guards[i].mask;
+        if (seed ^ guards[i].value) & mask & 0xfffffc00 != 0 { continue; }
+        // Even a partial match here could shadow a later unconditional
+        // clause for some register pair.
+        return mask & 1023 == 0 && guards[i].tag == tag && guards[i].plain &&
+               equal(&guards[i].target,&target);
+    }
+    false
+}
+
+fn shadowed(rows: &[u8], addition: &[u8], root: bool) -> Option<Vec<Guard>> uses alloc {
+    if rows.len() <= 2 || rows[0] != 91 { return None; }
+    let changed = concat(&addition,&rows[1..rows.len()])?;
+    parse(&changed,root)
+}
+
+pub fn verify(plan: &[u8], routes: &[u8], masks: &[u8], requests: &[u8]) -> Option<()> {
+    if requests.len() != 16512 { return None; }
+    let group = string(&plan,field(&plan,0,b"group"))?;
+    let roots = encoded(&routes,item(&routes,0,0))?;
+    let clauses = encoded(&routes,item(&routes,0,1))?;
+    let top = parse(&roots,true)?;
+    let inner = parse(&clauses,false)?;
+    for i in 0usize..129 {
+        let seed = load32(&requests,128*i) as u64;
+        let tag = load32(&requests,128*i+4) as u64;
+        if tag < 284 || tag >= 298 { return None; }
+        let key = string(&masks,item(&masks,item(&masks,0,(tag-284) as usize),1))?;
+        let encoded_key = std::source_text::replace_all(&key,b"z",b"zz")?;
+        let target = concat(b"z",&encoded_key)?;
+        if !first(seed,&top,1,&group) || !first(seed,&inner,tag,&target) { return None; }
+        if i == 0 {
+            let before = shadowed(&roots,b"[[[],\"A64_LoadStore\"],",true)?;
+            let rd = shadowed(&roots,b"[[[[0,5,0]],\"A64_DataProcFPSIMD\"],",true)?;
+            let earlier = shadowed(&clauses,b"[{\"tag\":1,\"target\":\"earlier\",\"need\":[],\"avoid\":[],\"invalid\":[],\"nested\":false},",false)?;
+            if first(seed,&before,1,&group) || first(seed,&rd,1,&group) ||
+               first(seed,&earlier,tag,&target) { return None; }
+        }
+    }
+    Some(())
+}

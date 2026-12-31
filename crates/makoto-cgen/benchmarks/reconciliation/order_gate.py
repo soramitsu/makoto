@@ -91,23 +91,11 @@ def main():
     parser.add_argument("first", type=Path)
     parser.add_argument("repeat", type=Path)
     parser.add_argument("--samples", type=int, choices=(STANDARD, LONG), default=STANDARD)
-    parser.add_argument("--measure", action="store_true", help="build in two new directories")
-    parser.add_argument("--base", type=Path)
-    parser.add_argument("--kernel", type=Path)
     parser.add_argument("--require-faster", action="store_true")
     args = parser.parse_args()
-    if args.measure:
-        if not args.base or not args.kernel:
-            parser.error("measurement needs --base and --kernel")
-        if args.first.resolve() == args.repeat.resolve() or args.first.exists() or args.repeat.exists():
-            parser.error("use distinct new directories")
-        for root in (args.first, args.repeat):
-            matched.measure(root, args.base, collected.BUILD, args.kernel, samples=args.samples)
-    elif args.base or args.kernel:
-        parser.error("replay reads only the two study directories")
     result = replay(args.first, args.repeat, args.samples)
     print(json.dumps(result, allow_nan=False, indent=2))
-    if (args.measure or args.require_faster) and result["joint"] != 36:
+    if args.require_faster and result["joint"] != 36:
         raise SystemExit(2)
 
 

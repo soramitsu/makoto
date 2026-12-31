@@ -40,7 +40,7 @@ sh formal/native/release/guard_windows/test.sh
 sh formal/native/release/failure_flow.sh --mode final "$image" "$core" "$work/final"
 sh formal/native/release/failure_flow.sh --mode digest "$image" "$core" "$work/digest"
 (cd formal/lean && lake build Makoto.Utf8 Makoto.NativeLoops)
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/text" --mode text
+sh formal/native/release/guard_package.sh "$image" "$core" "$work/text" --mode text
 ```
 
 The commands write `FinalGuard.lean` with `final-guards.json`,

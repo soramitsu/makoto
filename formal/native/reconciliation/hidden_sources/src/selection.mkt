@@ -1,0 +1,208 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::bytes::repeat;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn names(d: &[u8], pos: usize) -> Option<Pool> {
+    if pos >= d.len() { return None; }
+    let rows = array_offsets(&d,pos)?;
+    let mut p = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&d,rows[i])?;
+        let span = std::byte_fields::identifier(&key,0)?;
+        if span.start != 0 || span.end != key.len() { return None; }
+        let id = intern(&mut p,&key)?;
+        if id != i { return None; }
+    }
+    if pos >= d.len() { return None; }
+    Some(p)
+}
+
+pub fn flags(d: &[u8], pos: usize, count: usize) -> Option<Vec<u8>> {
+    let rows = array_offsets(&d,pos)?;
+    let mut bits = repeat(0,count)?;
+    let mut next = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = unsigned(&d,rows[i])?;
+        if id >= bits.len() as u64 || id < next as u64 { return None; }
+        let j = id as usize;
+        if j >= bits.len() { return None; }
+        bits[j] = 1;
+        next = j+1;
+    }
+    if bits.len() != count { return None; }
+    Some(bits)
+}
+
+pub fn masks(labels: &[u8], answers: &[u8]) -> Option<Masks> {
+    let rows = array_offsets(&labels,0)?;
+    let results = array_offsets(&answers,0)?;
+    if rows.len() != 2812 || rows.len() != results.len() { return None; }
+    let mut calls = pool();
+    let mut bits: Vec<[u64;3]> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= results.len() { return None; }
+        let label = array_offsets(&labels,rows[i])?;
+        let pair = array_offsets(&answers,results[i])?;
+        if label.len() != 2 || pair.len() != 2 { return None; }
+        let name = string(&labels,label[0])?;
+        if !std::bytes::starts_with(&name,b"zdecode_") { return None; }
+        let index = intern(&mut calls,&name)?;
+        if index != i { return None; }
+        let mask = unsigned(&answers,pair[0])?;
+        let value = unsigned(&answers,pair[1])?;
+        let tag = unsigned(&labels,label[1])?;
+        if mask > 0xffffffff || (value & mask) != value { return None; }
+        let ok = vec_try_reserve(&mut bits,1);
+        if !ok { return None; }
+        vec_push(&mut bits,[mask,value,tag]);
+    }
+    if bits.len() != 2812 { return None; }
+    Some(Masks { calls:calls, bits:bits })
+}
+
+fn ordinary(m: &Masks, sail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&sail,0)?;
+    if entries.len() != 1036 { return None; }
+    let mut flags = repeat(0,m.bits.len())?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let fields = array_offsets(&sail,entries[i])?;
+        if fields.len() != 5 { return None; }
+        let calls = array_offsets(&sail,fields[4])?;
+        if calls.len() != 1 { return None; }
+        let name = string(&sail,calls[0])?;
+        let quoted = std::source_text::replace_all(&name,b"z",b"zz")?;
+        let c = std::bytes::concat(b"zdecode_",&quoted)?;
+        let id = locate(&m.calls,&c)?;
+        if id >= flags.len() || flags[id] != 0 || id >= m.bits.len() { return None; }
+        for k in 0usize..3 {
+            if k >= fields.len() || id >= m.bits.len() { return None; }
+            if m.bits[id][k] != unsigned(&sail,fields[k])? { return None; }
+        }
+        if id >= flags.len() { return None; }
+        flags[id] = 1;
+    }
+    Some(flags)
+}
+
+fn retained(m: &Masks, allowed: &[u8], sites: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&sites,0)?;
+    if rows.len() != 971 { return None; }
+    let mut keep = repeat(0,m.bits.len())?;
+    let mut prev = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&sites,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let pc = unsigned(&sites,pair[0])?;
+        let word = unsigned(&sites,pair[1])?;
+        if pc%4 != 0 || (i != 0 && pc <= prev) || word > 0xffffffff { return None; }
+        prev = pc;
+        let mut found = false;
+        for j in 0usize..m.bits.len() {
+            if j >= m.bits.len() { return None; }
+            if (word & m.bits[j][0]) == m.bits[j][1] {
+                if j >= allowed.len() || j >= keep.len() || allowed[j] == 0 { return None; }
+                keep[j] = 1;
+                found = true;
+            }
+        }
+        if !found { return None; }
+    }
+    Some(keep)
+}
+
+fn dispatch(out: &mut Writer, funcs: &Pool, m: &Masks, keep: &[u8]) -> Option<()> uses alloc {
+    let mut selected = repeat(0,size(&funcs))?;
+    for i in 0usize..keep.len() {
+        if i >= keep.len() { return None; }
+        let key = entry(&m.calls,i)?;
+        let id = locate(&funcs,&key)?;
+        if id >= selected.len() { return None; }
+        selected[id] = keep[i];
+    }
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..selected.len() {
+        if selected[i] != 0 {
+            if comma { put(&mut out,b","); }
+            comma = true;
+            number(&mut out,i as u64);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn gates(data: &[u8], pos: usize, funcs: &Pool) -> Option<()> uses alloc {
+    let parent = locate(&funcs,b"z__TryDecodeExecute")? as u64;
+    let a = locate(&funcs,b"zExecuteA32")? as u64;
+    let b = locate(&funcs,b"zExecuteT16")? as u64;
+    let c = locate(&funcs,b"zExecuteT32__1")? as u64;
+    let d = locate(&funcs,b"zExecuteA64")? as u64;
+    let calls = array_offsets(&data,pos)?;
+    let mut seen = 0u8;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        if unsigned(&data,item(&data,calls[i],0))? != parent { continue; }
+        let key = unsigned(&data,item(&data,calls[i],1))?;
+        if key == a { seen = seen | 1; }
+        if key == b { seen = seen | 2; }
+        if key == c { seen = seen | 4; }
+        if key == d { seen = seen | 8; }
+    }
+    if seen != 15 { return None; }
+    Some(())
+}
+
+pub fn closure(refs: &[u8], labels: &[u8], answers: &[u8], sail: &[u8], sites: &[u8]) -> Option<Vec<u8>> {
+    let m = masks(&labels,&answers)?;
+    // The separate dispatch audit derives the same masks directly from C.
+    let permitted = if sail.len() == 0 { repeat(1,m.bits.len())? } else { ordinary(&m,&sail)? };
+    let keep = retained(&m,&permitted,&sites)?;
+    let cols = array_offsets(&refs,0)?;
+    if cols.len() != 6 { return None; }
+    let funcs = names(&refs,cols[0])?;
+    let regs = names(&refs,cols[1])?;
+    if size(&funcs) != 14632 || size(&regs) != 1391 { return None; }
+    gates(&refs,cols[2],&funcs)?;
+    let root = locate(&funcs,b"zstep_model")?;
+    let escape = flags(&refs,cols[4],1391)?;
+    let helper = flags(&refs,cols[5],1391)?;
+    let mut out = writer();
+    put(&mut out,b"["); put_json(&mut out,&refs,cols[0])?;
+    put(&mut out,b",1391,"); put_json(&mut out,&refs,cols[2])?;
+    put(&mut out,b","); put_json(&mut out,&refs,cols[3])?;
+    put(&mut out,b",["); number(&mut out,root as u64); put(&mut out,b"],");
+    dispatch(&mut out,&funcs,&m,&keep)?;
+    put(&mut out,b",[");
+    let mut comma = false;
+    for i in 0usize..1391 {
+        if i >= helper.len() || i >= escape.len() { return None; }
+        if helper[i] == 1 || escape[i] == 1 {
+            if comma { put(&mut out,b","); }
+            comma = true;
+            number(&mut out,i as u64);
+        }
+    }
+    put(&mut out,b"],[],[]]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

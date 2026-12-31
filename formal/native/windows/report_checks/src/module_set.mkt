@@ -41,6 +41,11 @@ fn need(seen: &mut Pool, hashes: &Index, name: &[u8]) -> Option<usize> uses allo
     }
 }
 
+fn module_path(root: &[u8], core: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&file,b"CoreJson.lean") { return std::bytes::copy(&core); }
+    match std::path::join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
 // The caller supplies the checkout root and the path of the shared
 // CoreJson source. Only identifier names from the model plan are joined.
 fn shared(seen: &mut Pool, hashes: &Index, doc: &[u8], root: &[u8], core: &[u8]) -> Option<()> uses fs, alloc, io {
@@ -54,12 +59,14 @@ fn shared(seen: &mut Pool, hashes: &Index, doc: &[u8], root: &[u8], core: &[u8])
         let pos = need(&mut seen,&hashes,&name)?;
         let pin = string(&doc,pos)?;
         let file = concat(&name,b".lean")?;
-        let path = if equal(&name,b"CoreJson") { std::bytes::copy(&core)? }
-                   else { match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, } };
-        let actual = match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
-            Ok(d) => d, Err(_) => { issue(b"missing module ",&file); return None; },
-        };
-        if !equal(&pin,&actual.hash) { issue(b"changed proof module ",&file); return None; }
+        let path = module_path(&root,&core,&file)?;
+        let captured = std::file_snapshot::digest(&path,0x1fffffffffffffff);
+        match captured {
+            Ok(actual) => {
+                if !equal(&pin,&actual.hash) { issue(b"changed proof module ",&file); return None; }
+            },
+            Err(_) => { issue(b"missing module ",&file); return None; },
+        }
     }
     Some(())
 }
@@ -175,4 +182,96 @@ pub fn check(doc: &[u8], root: &[u8], core: &[u8]) -> Option<()> {
         return None;
     }
     Some(())
+}
+
+
+// Build the full module inventory from the trusted schedule and Core
+// plans. Archived reports supply hashes and frame counts only.
+fn model(d:&[u8], cfg:usize, key:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = field(&d,cfg,&key);
+    let rows = array_offsets(&d,at)?;
+    if rows.len() == 0 { return None; }
+    std::json_value::encoded(&d,at)
+}
+
+fn static_modules(d:&[u8], cfg:usize, projection:usize, writes:bool) -> Option<Vec<u8>> uses alloc {
+    let models = model(&d,cfg,b"model")?;
+    let before = model(&d,cfg,b"before")?;
+    let mut names = std::json_array::concat(&models,&before)?;
+    if writes {
+        let after = model(&d,cfg,b"after")?;
+        names = std::json_array::concat(&names,&after)?;
+    } else {
+        let read = model(&d,cfg,b"read")?;
+        let normal = model(&d,cfg,b"normal")?;
+        let patch = model(&d,cfg,b"patch")?;
+        names = std::json_array::concat(&names,b"[\"ControlRun\"]")?;
+        names = std::json_array::concat(&names,&read)?;
+        names = std::json_array::concat(&names,b"[\"OctetNonfatal\"]")?;
+        names = std::json_array::concat(&names,&normal)?;
+        names = std::json_array::concat(&names,&patch)?;
+        names = std::json_array::concat(&names,b"[\"PairCoverage\"]")?;
+    }
+    let core_module = std::json_value::encoded(&d,field(&d,cfg,b"core"))?;
+    let core_list = std::template::render_one(b"[@0@]",&core_module)?;
+    names = std::json_array::concat(&names,&core_list)?;
+    if !writes {
+        let sources = array_offsets(&d,field(&d,projection,b"names"))?;
+        for i in 0usize..sources.len() {
+            if i >= sources.len() { return None; }
+            let id = string(&d,sources[i])?;
+            let base = title(&id)?;
+            let module = concat(&base,b"Source")?;
+            let escaped = std::json_string::encode(&module)?;
+            let row = std::template::render_one(b"[@0@]",&escaped)?;
+            names = std::json_array::concat(&names,&row)?;
+        }
+    }
+    let tail = model(&d,projection,b"modules")?;
+    std::json_array::concat(&names,&tail)
+}
+
+fn frame_counts(d:&[u8], report:usize) -> Option<Vec<u8>> uses alloc {
+    let entries = member_offsets(&d,field(&d,report,b"entries"))?;
+    let mut fields:Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&d,entries[i].key)?;
+        let n = field(&d,entries[i].value,b"frames");
+        std::json_members::add_value(&mut fields,&name,&d,n)?;
+    }
+    std::json_members::object(&fields)
+}
+
+pub fn verify(d:&[u8], label:&[u8], root:&[u8], core:&[u8]) -> Option<()> {
+    if root.len() == 0 || core.len() == 0 { return None; }
+    let report = field(&d,0,&label);
+    let kind = string(&d,field(&d,0,b"kind"))?;
+    let mut fields:Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"kind",&kind,true)?;
+    std::json_members::add_value(&mut fields,b"hashes",&d,field(&d,report,b"source_sha256"))?;
+    if equal(&kind,b"entries") {
+        let top = model(&d,0,b"model")?;
+        let read = model(&d,0,b"read_model")?;
+        let cases = model(&d,0,b"read_cases")?;
+        let prefix = std::json_array::concat(&top,&read)?;
+        let modules = std::json_array::concat(&prefix,&cases)?;
+        let contracts = b"[\"PairExecution\",\"PairReads\",\"PairContract\",\"OctetContract\"]";
+        let shared = std::json_array::concat(&modules,&contracts)?;
+        let targets = std::json_array::column(&d,field(&d,0,b"fixtures"),0)?;
+        std::json_members::add(&mut fields,b"shared",&shared,false)?;
+        std::json_members::add(&mut fields,b"targets",&targets,false)?;
+        std::json_members::add_value(&mut fields,b"block",&d,field(&d,0,b"block"))?;
+    } else {
+        let cfg = field(&d,0,b"plan");
+        let projection = field(&d,0,b"core");
+        let shared = static_modules(&d,cfg,projection,equal(&kind,b"writes"))?;
+        let counts = frame_counts(&d,report)?;
+        std::json_members::add(&mut fields,b"shared",&shared,false)?;
+        std::json_members::add(&mut fields,b"cases",&counts,false)?;
+        std::json_members::add_value(&mut fields,b"targets",&d,field(&d,projection,b"names"))?;
+        std::json_members::add_value(&mut fields,b"part",&d,field(&d,cfg,b"part"))?;
+    }
+    let request = std::json_members::object(&fields)?;
+    check(&request,&root,&core)
 }

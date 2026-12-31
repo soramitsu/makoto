@@ -1,0 +1,380 @@
+// The Unicorn bridge reports the complete return bank, post-call ledger
+// and ordered store spans. It has no access to the expected outcomes.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+const PC: u64 = 0x10000;
+const END: u64 = 0x14000;
+const SP: u64 = 0x24000;
+const LEDGER: u64 = 0x28000;
+const DESCS: u64 = 0x30000;
+
+// PC and flags are supplied separately. Feed the full vector bank,
+// with independent low and high limbs in getrandbits(128) order.
+pub fn registers(count: usize) -> Option<Vec<u8>> {
+    if count > 635 { return None; }
+    let mut state = [0u32;624];
+    std::mt19937::seed(&mut state,1925721);
+    let mut cursor = [0usize;1];
+    let mut out = writer();
+    let mut bank = [0u64;97];
+    bank[0] = LEDGER;
+    for i in 0usize..7usize { bank[i+1] = DESCS+16*(i as u64); }
+    bank[30] = END;
+    bank[31] = SP;
+    for row in 0usize..count {
+        for i in 8usize..30usize {
+            let next = std::mt19937::next64(&mut state,&mut cursor)?;
+            bank[i] = next;
+        }
+        for i in 33usize..97usize {
+            let next = std::mt19937::next64(&mut state,&mut cursor)?;
+            bank[i] = next;
+        }
+        words64_le(&mut out,&bank);
+    }
+    let data = finish(out)?;
+    if data.len() != count*776 { return None; }
+    Some(data)
+}
+
+struct Input {
+    spans: Writer,
+    bytes: Writer,
+}
+
+fn write(input: &mut Input, address: u64, bytes: &[u8]) uses alloc {
+    let span = [address,bytes.len() as u64];
+    words64_le(&mut input.spans,&span);
+    put(&mut input.bytes,&bytes);
+}
+
+fn setup(msg: &mut Writer, input: &mut Input, code: &[u8]) -> Option<()> uses alloc {
+    // Each column ends immediately before an unmapped page. The caller
+    // argument at the old SP is read-only, separate from the stack.
+    if code.len() == 0 || code.len() > 4096 { return None; }
+    let table = [4u64,13,PC,4096,5,SP-4096,4096,3,SP,4096,1,LEDGER,4096,3,DESCS,4096,1];
+    words64_le(&mut msg,&table);
+    for i in 1usize..9usize {
+        let map = [0x100000u64*(i as u64)-524288,524288,1];
+        words64_le(&mut msg,&map);
+    }
+    write(&mut input,PC,&code);
+    let slot = [DESCS+112];
+    let mut bytes = writer();
+    words64_le(&mut bytes,&slot);
+    let data = finish(bytes)?;
+    write(&mut input,SP,&data);
+    Some(())
+}
+
+fn inputs(input: &mut Input, rows: &[u8], tag: u32) -> Option<()> uses alloc {
+    if rows.len()%50 != 0 || rows.len() > 3276750 || tag > 11 { return None; }
+    let n = rows.len()/50;
+    if n > 65535 { return None; }
+    let mut table = writer();
+    for j in 0usize..8usize {
+        let width = if j == 0 || j == 7 { 1usize } else { 8usize };
+        let offsets = [0usize,1,9,17,25,33,41,49];
+        let length = if tag == 9 { 65536usize } else if (tag as usize) == j { 0usize } else { n };
+        if length > 65536 || width > 8 { return None; }
+        let base = 0x100000u64*((j as u64)+1)-(length*width) as u64;
+        let descriptor = [base,length as u64];
+        words64_le(&mut table,&descriptor);
+        if n > 0 && length > 0 {
+            if n != length { return None; }
+            let mut column = writer();
+            let offset = offsets[j];
+            if offset > 49 || offset+width > 50 || n*50 != rows.len() { return None; }
+            for i in 0usize..n {
+                if i >= 65535 || i >= n { return None; }
+                let start = i*50+offset;
+                put(&mut column,&rows[start..start+width]);
+            }
+            let bytes = finish(column)?;
+            write(&mut input,base,&bytes);
+        }
+    }
+    let descriptors = finish(table)?;
+    write(&mut input,DESCS,&descriptors);
+    Some(())
+}
+
+fn request(code: &[u8], data: &[u8], bank: &[u8], fresh: bool) -> Option<Vec<u8>> uses alloc {
+    if data.len() < 208 || bank.len() != 776 { return None; }
+    let n = load32(&data,0);
+    let tag = load32(&data,4);
+    if n > 65535 || data.len() != 208+50*(n as usize) { return None; }
+    let mut msg = writer();
+    let mut input = Input { spans:writer(), bytes:writer() };
+    if fresh {
+        setup(&mut msg,&mut input,&code)?;
+    } else {
+        let continued = [4u64,0];
+        words64_le(&mut msg,&continued);
+    }
+    if tag < 10 { write(&mut input,LEDGER,&data[8..104]); }
+    inputs(&mut input,&data[104..data.len()-104],tag)?;
+    let spans = std::byte_writer::take(&mut input.spans)?;
+    let bytes = std::byte_writer::take(&mut input.bytes)?;
+    let header = [PC,END,5000+100*(n as u64),(spans.len()/16) as u64,1];
+    words64_le(&mut msg,&header);
+    put(&mut msg,&bank);
+    // Reinitialize x0..30, SP, Q0..31 only. NZCV remains live.
+    let mask = [0xfffffffdfffffffeu64,3];
+    words64_le(&mut msg,&mask);
+    put(&mut msg,&spans);
+    let read = [LEDGER,96];
+    words64_le(&mut msg,&read);
+    put(&mut msg,&bytes);
+    finish(msg)
+}
+
+fn stores(records: &[u8], frame: u64, trace: bool, rejected: bool) -> Option<u8> {
+    if records.len()%16 != 0 || records.len() > 67108864 || frame > 4096 { return None; }
+    let mut next = LEDGER;
+    for i in 0usize..records.len()/16 {
+        if i >= 4194304 || i*16+16 > records.len() { return None; }
+        let address = load64(&records,i*16);
+        let width = load64(&records,i*16+8);
+        if width == 0 || width > 96 { return None; }
+        if address >= LEDGER && address <= LEDGER+96-width {
+            if trace {
+                if next != address || next > LEDGER+96-width { return Some(6); }
+                next += width;
+            }
+        } else if address < SP-frame || address > SP-width {
+            if address == LEDGER+96 && width == 8 { return Some(5); }
+            return None;
+        }
+    }
+    let end = if rejected { LEDGER } else { LEDGER+96 };
+    if trace && next != end { return Some(6); }
+    Some(0)
+}
+
+fn check(data: &[u8], bank: &[u8], reply: &[u8], spans: &[u8], frame: u64, trace: bool) -> Option<u8> {
+    if data.len() < 208 || bank.len() != 776 || reply.len() != 880 { return None; }
+    let at = data.len()-104;
+    let expected = load32(&data,at) as u64;
+    let status = load32(&data,at+4) as u64;
+    let observed = stores(&spans,frame,trace,status == 7)?;
+    if observed == 5 { return Some(5); }
+    if load64(&reply,0) != END || load64(&reply,256) != SP { return None; }
+    for i in 18usize..31usize {
+        if load64(&reply,8+8*i) != load64(&bank,8*i) {
+            if i == 19 { return Some(4); }
+            return None;
+        }
+    }
+    for i in 8usize..16usize {
+        if load64(&reply,272+16*i) != load64(&bank,264+16*i) { return None; }
+    }
+    if load64(&reply,8) != expected { return Some(3); }
+    if load64(&reply,16)&255 != status { return Some(1); }
+    if !equal(&reply[784..880],&data[at+8..data.len()]) { return Some(2); }
+    Some(observed)
+}
+
+fn run(code: &[u8], data: &[u8], bank: &[u8], fresh: bool, frame: u64, trace: bool) -> Option<u8> uses alloc,io {
+    let message = request(&code,&data,&bank,fresh)?;
+    std::binary_io::write_frame(&message)?;
+    let reply = std::binary_io::read_exact(880)?;
+    let count = std::binary_io::read_le(8)?;
+    if count > 4194304 { return None; }
+    let spans = std::binary_io::read_exact(16*(count as usize))?;
+    check(&data,&bank,&reply,&spans,frame,trace)
+}
+
+fn changed(raw: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= 6 || raw.len() < 60 || raw.len() > 4096 { return None; }
+    let offsets = [12usize,raw.len()-60,raw.len()-8,raw.len()-8,raw.len()-8,0];
+    let before = [0x528000e1u32,0xa904b80a,0xaa0803e0,0xaa0803e0,0xaa0803e0,0xaa0103e9];
+    let after = [0x52800001u32,0xa904b81f,0xd2800000,0xd2800013,0xf9003008,0xf900001f];
+    let pc = offsets[i];
+    if pc > raw.len()-4 || load32(&raw,pc) != before[i] { return None; }
+    let mut edited = copy(&raw)?;
+    let saved = store32(&mut edited,pc,after[i]);
+    if !saved { return None; }
+    Some(edited)
+}
+
+fn controls(raw: &[u8], frame: u64, trace: bool) -> Option<Vec<u8>> uses alloc,io {
+    let bank = registers(1)?;
+    let count = if trace { 6usize } else { 5usize };
+    let reasons = b"[\"wrong status\",\"wrong totals\",\"wrong cursor\",\"x19 changed\",\"write outside frame or ledger at 0x28060\",\"wrong ledger write trace\"]";
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if i >= 6 { return None; }
+        let data = scalar_cases::mutation_inputs(i)?;
+        let rc = run(&raw,&data,&bank,true,frame,trace)?;
+        if rc != 0 { return None; }
+        let edit = changed(&raw,i)?;
+        let observed = run(&edit,&data,&bank,true,frame,trace)?;
+        if (observed as usize) != i+1 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&reasons,item(&reasons,0,i))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn trials(fields: &mut Vec<u8>, raw: &[u8], frame: u64, trace: bool) -> Option<()> uses alloc,io {
+    let count = if trace { 635usize } else { 622usize };
+    let cases = scalar_cases::cases(count)?;
+    let banks = registers(count)?;
+    let mut cursor = 0usize;
+    let mut statuses = [0u64;8];
+    let mut chains = writer();
+    let mut closed = 0usize;
+    let mut accepted = 0u64;
+    put(&mut chains,b"[");
+    for i in 0usize..count {
+        if i >= 635 || 776*i+776 > banks.len() || cursor > cases.len() || cases.len()-cursor < 208 { return None; }
+        let start = cursor;
+        let rows = load32(&cases,start) as usize;
+        let tag = load32(&cases,start+4);
+        if rows > 65535 || 50*rows > cases.len()-start-208 { return None; }
+        cursor = start+208+50*rows;
+        if cursor < 104 || cursor > cases.len() || start > cursor { return None; }
+        let end = cursor-104;
+        let code = load32(&cases,end+4) as usize;
+        let consumed = load32(&cases,end) as u64;
+        if code >= 8 || consumed > 65535 { return None; }
+        // For continuation records, compare the next opening ledger
+        // with the exact checked output of the preceding invocation.
+        if tag >= 10 {
+            if start < 96 || start+104 > cases.len() ||
+               !equal(&cases[start-96..start],&cases[start+8..start+104]) { return None; }
+        }
+        let rc = run(&raw,&cases[start..cursor],&banks[776*i..776*i+776],i == 0,frame,trace)?;
+        if rc != 0 {
+            let id = std::decimal::digits(i as u64)?;
+            eprint_bytes(b"different scalar observation in case ");
+            eprint_bytes(&id);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        if i < 622 {
+            if statuses[code] >= 622 { return None; }
+            statuses[code] += 1;
+        } else {
+            if tag == 8 { accepted = 0; }
+            if accepted > 65535 { return None; }
+            accepted += consumed;
+            if tag == 11 {
+                if closed > 0 { put(&mut chains,b","); }
+                if closed >= 4 { return None; }
+                put(&mut chains,b"{\"accepted\":");
+                number(&mut chains,accepted);
+                put(&mut chains,b",\"status\":");
+                number(&mut chains,code as u64);
+                put(&mut chains,b"}");
+                closed += 1;
+            }
+        }
+    }
+    if cursor != cases.len() { return None; }
+    put(&mut chains,b"]");
+    if trace {
+        if closed != 4 { return None; }
+        let reports = finish(chains)?;
+        add(&mut fields,b"chains",&reports,false)?;
+    }
+    let mut stats: Vec<u8> = vec_new();
+    for i in 0usize..8usize {
+        if statuses[i] == 0 { return None; }
+        let key = std::decimal::digits(i as u64)?;
+        add_unsigned(&mut stats,&key,statuses[i])?;
+    }
+    let counts = object(&stats)?;
+    add(&mut fields,b"statuses",&counts,false)?;
+    add_unsigned(&mut fields,b"cases",622)?;
+    Some(())
+}
+
+fn pin(catalog: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&catalog,field(&catalog,0,b"builds"),&name);
+    string(&catalog,field(&catalog,p,b"body"))
+}
+
+pub fn execute(selected: &[u8], pins: &[u8], name: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
+    if selected.len() == 0 || pins.len() == 0 || name.len() == 0 { return None; }
+    let catalog = std::json_object::checked(&pins)?;
+    let expected = pin(&catalog,&name)?;
+    let doc = std::json_object::checked(&selected)?;
+    let record = item(&doc,0,0);
+    let address = unsigned(&doc,item(&doc,record,0))?;
+    let code = string(&doc,item(&doc,record,1))?;
+    let raw = std::hex::decode(&code)?;
+    let hash = hex(&raw);
+    if address%4 != 0 || !equal(&hash,&expected) {
+        eprint_bytes(b"different linked batch instructions\n");
+        return None;
+    }
+    let adaptive = equal(&name,b"adaptive");
+    let first = equal(&name,b"valid-first");
+    let trace = equal(&name,b"residual") || equal(&name,b"leading") || equal(&name,b"collected");
+    if !adaptive && !first && !trace && !equal(&name,b"payment-first") { return None; }
+    let size = if adaptive { 4004usize } else if first { 4032usize } else { 3956usize };
+    let frame = if adaptive { 560u64 } else { 544u64 };
+    if raw.len() != size || (!equal(&changes,b"0") && !equal(&changes,b"1")) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"body",&hash,true)?;
+    trials(&mut fields,&raw,frame,trace)?;
+    if equal(&changes,b"1") {
+        let rejected = controls(&raw,frame,trace)?;
+        add(&mut fields,b"rejected",&rejected,false)?;
+    }
+    let details = object(&fields)?;
+    print_bytes(b"0\n");
+    concat(&details,b"\n")
+}
+
+pub fn report(folder: &[u8], pins: &[u8], version: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || version.len() == 0 || version.len() > 64 { return None; }
+    for i in 0usize..version.len() {
+        if i >= version.len() || (version[i] != 46 && (version[i] < 48 || version[i] > 57)) { return None; }
+    }
+    let catalog = std::json_object::checked(&pins)?;
+    let labels = b"[\"adaptive\",\"valid-first\",\"payment-first\",\"collected\",\"leading\",\"residual\"]";
+    let mut reports: Vec<u8> = vec_new();
+    for i in 0usize..6usize {
+        let name = string(&labels,item(&labels,0,i))?;
+        let file = match std::path::join(&folder,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let raw = match std::file_snapshot::read(&file,65536) { Ok(d) => d, Err(_) => { return None; }, };
+        let data = std::json_object::checked(&raw)?;
+        let digest = string(&data,field(&data,0,b"body"))?;
+        let expected = pin(&catalog,&name)?;
+        let n = unsigned(&data,field(&data,0,b"cases"))?;
+        if !equal(&digest,&expected) || n != 622 { return None; }
+        add(&mut reports,&name,&data,false)?;
+    }
+    let builds = object(&reports)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"builds",&builds,false)?;
+    add_unsigned(&mut fields,b"seed",1925721)?;
+    add(&mut fields,b"unicorn",&version,true)?;
+    let data = object(&fields)?;
+    let formatted = std::json_text::indented(&data,2)?;
+    concat(&formatted,b"\n")
+}

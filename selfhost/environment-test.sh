@@ -77,9 +77,9 @@ EOF
 "$checked" < "$tmp/input" > "$tmp/checked.c"
 "$driver" build-checked-locked "$tmp" "$tmp/pin" > "$tmp/driver.c"
 cmp "$tmp/driver.c" "$tmp/checked.c"
-# Ten snapshot examples and 59 declarations from std::bytes.
+# Ten snapshot examples and 77 declarations from std::bytes.
 [ "$(grep -c '^example Snapshot::value(' "$tmp/input")" = 6 ]
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 69 ]
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 87 ]
 compile() {
     if [ "${SANITIZE:-0}" = 1 ]; then
         set -- -fsanitize=address,undefined -fno-sanitize-recover=all "$@"

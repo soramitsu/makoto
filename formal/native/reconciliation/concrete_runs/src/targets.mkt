@@ -1,0 +1,42 @@
+// Only count-family functions have no effect program. Their flags are
+// already in the unconditional bank image, so they need no extra probes.
+use std::bytes::equal;
+use std::csv_record::record;
+use std::csv_record::position;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_members::add;
+use std::json_members::sorted_keys;
+use std::json_members::ordered_object;
+
+pub fn complement(csv: &[u8], programs: &[u8]) -> Option<Vec<u8>> {
+    if csv.len() == 0 { return None; }
+    let header = record(&csv,0)?;
+    let target = position(&header,b"generated_c_function")?;
+    let family = position(&header,b"family_packet")?;
+    let raw = std::json_text::compact(&programs)?;
+    let table = index(&raw,0)?;
+    let mut cursor = header.next;
+    let mut count = 0usize;
+    let mut n = 0usize;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..csv.len() {
+        if cursor == csv.len() { break; }
+        let row = record(&csv,cursor)?;
+        cursor = row.next;
+        if row.fields.len() == 1 && row.fields[0].len() == 0 { continue; }
+        if family >= row.fields.len() || target >= row.fields.len() { return None; }
+        if equal(&row.fields[family],b"projection only") { continue; }
+        let missing = get(&table,&row.fields[target]) == None;
+        if missing != equal(&row.fields[family],b"count") { return None; }
+        if n >= 483 || count > n { return None; }
+        if missing { count += 1; }
+        add(&mut entries,&row.fields[target],b"true",false)?;
+        n += 1;
+    }
+    if cursor != csv.len() || n != 483 || count != 64 { return None; }
+    let doc = ordered_object(&entries)?;
+    let names = index(&doc,0)?;
+    if names.keys.len() != 483 { return None; }
+    sorted_keys(&doc)
+}

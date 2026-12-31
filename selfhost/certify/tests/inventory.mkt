@@ -1,0 +1,462 @@
+// Tests of cert_sources, cert_inventory and cert_files. The cases and
+// expected results are those of crates/ofuda/src/inventory.rs. check.sh runs
+// the ones that need directories and links.
+
+use cert_expect::codes;
+use cert_expect::text;
+use cert_expect::that;
+use cert_sources::Snapshot;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+
+fn main() { }
+
+// Files as `path=contents`, one on each line.
+fn files(lines: &[u8]) -> Snapshot uses alloc {
+    let mut s = cert_sources::snapshot();
+    let mut start = 0usize;
+    for i in 0usize..lines.len()+1 {
+        if i < lines.len() && lines[i] != 10 { continue; }
+        if i > start {
+            let mut mark = start;
+            while mark < i && lines[mark] != 61 { mark += 1; }
+            let from = if mark < i { mark+1 } else { i };
+            cert_sources::add(&mut s,&lines[start..mark],&lines[from..i]);
+        }
+        start = i+1;
+    }
+    s
+}
+
+fn list_messages(list: &diag::Diagnostics) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { cert_text::byte(&mut out,10); }
+        diag::put_code(&mut out,&list,i);
+        cert_text::byte(&mut out,32);
+        diag::put_message(&mut out,&list,i);
+    }
+    out
+}
+
+fn refuses(lines: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut s = files(&lines);
+    let mut list = diag::diagnostics();
+    let ok = cert_sources::seal(&mut s,&mut list);
+    that(!ok);
+    let got = list_messages(&list);
+    text(&got,&wanted);
+}
+
+fn sealed(lines: &[u8]) -> Snapshot uses alloc, io {
+    let mut s = files(&lines);
+    let mut list = diag::diagnostics();
+    let ok = cert_sources::seal(&mut s,&mut list);
+    let got = codes(&list);
+    text(&got,b"");
+    that(ok);
+    s
+}
+
+fn words(d: &mut Doc, parent: usize, name: &[u8], names: &[u8]) uses alloc {
+    let list = cert_value::put_array(&mut d,parent,&name);
+    if names.len() == 0 { return; }
+    let mut n = 1usize;
+    for i in 0usize..names.len() { if names[i] == 32 { n += 1; } }
+    for i in 0usize..n {
+        let one = cert_text::word(&names,i);
+        cert_value::push_text(&mut d,list,&one);
+    }
+}
+
+// Modules separated by spaces. main and codec have items in known.
+fn declared(d: &mut Doc, modules: &[u8], known: bool) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    words(&mut d,root,b"modules",&modules);
+    if known {
+        let items = cert_value::put_table(&mut d,root,b"items");
+        words(&mut d,items,b"main",b"main");
+        words(&mut d,items,b"codec",b"encode @example1");
+    }
+    root
+}
+
+// The problems of an inventory, or its tree digest.
+fn answer(s: &Snapshot, modules: &[u8], known: bool) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let root = declared(&mut d,&modules,known);
+    let mut list = diag::diagnostics();
+    let mut out = cert_value::new();
+    let records = cert_inventory::inventory(&s,&d,root,&mut list,&mut out);
+    if records == NONE { return list_messages(&list); }
+    cert_inventory::tree_digest(&out,records)
+}
+
+fn undeclared(lines: &[u8], modules: &[u8], wanted: &[u8]) uses alloc, io {
+    let s = sealed(&lines);
+    let got = answer(&s,&modules,true);
+    text(&got,&wanted);
+}
+
+const PACKAGE: [u8; 281] = b"src/main.spec.mkt=// spec\nKamotsu.toml=[package]\nKotowari.toml=[policy]\nsrc/main.mkt=mod codec; fn main() {}\nsrc/codec.mkt=pub fn encode() {}\nsrc/codec.spec.mkt=pub fn encode();\nsrc/codec.proof.mkt=lemma l() {}\nproofs/codec/encode.proof=-- @goal codec::encode#s0.bounds.1 sha256:00";
+
+#[test]
+fn inventories_a_package() uses alloc, io {
+    let mut s = sealed(&PACKAGE);
+    cert_sources::set_lock(&mut s,b"lock\n");
+    let mut d = cert_value::new();
+    let root = declared(&mut d,b"codec",true);
+    let mut list = diag::diagnostics();
+    let mut out = cert_value::new();
+    let records = cert_inventory::inventory(&s,&d,root,&mut list,&mut out);
+    that(records != NONE);
+    let mut got: Vec<u8> = vec_new();
+    let mut r = cert_value::first(&out,records);
+    let first = cert_value::text(&out,find(&out,r,b"digest"));
+    let digest = cert_digest::of(b"source",b"[package]");
+    text(&first,&digest);
+    while r != NONE {
+        let path = cert_value::text(&out,find(&out,r,b"path"));
+        let role = cert_value::text(&out,find(&out,r,b"role"));
+        cert_text::put(&mut got,&path);
+        cert_text::byte(&mut got,32);
+        cert_text::put(&mut got,&role);
+        cert_text::byte(&mut got,10);
+        r = cert_value::next(&out,r);
+    }
+    text(&got,b"Kamotsu.toml manifest\nKotowari.toml policy\nproofs/codec/encode.proof script\nsrc/codec.mkt module\nsrc/codec.proof.mkt proof\nsrc/codec.spec.mkt spec\nsrc/main.mkt module\nsrc/main.spec.mkt spec\n");
+    // Without item lists a script is checked against its module only.
+    let tree = cert_inventory::tree_digest(&out,records);
+    let loose = answer(&s,b"codec",false);
+    text(&loose,&tree);
+    match cert_sources::find(&s,b"src/main.mkt") {
+        Some(i) => {
+            let bytes = cert_sources::contents(&s,i);
+            text(&bytes,b"mod codec; fn main() {}");
+        },
+        None => { that(false); },
+    }
+    match cert_sources::find(&s,b"Kamotsu.lock") { Some(_) => { that(false); }, None => {}, }
+}
+
+fn with(line: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&PACKAGE);
+    cert_text::byte(&mut out,10);
+    cert_text::put(&mut out,&line);
+    out
+}
+
+#[test]
+fn undeclared_companions_and_scripts() uses alloc, io {
+    let extra = with(b"src/extra.spec.mkt=x");
+    undeclared(&extra,b"codec",b"O0405 `src/extra.spec.mkt` belongs to no declared module (no `mod extra;` in src/main.mkt)");
+    let module = with(b"src/extra.mkt=x");
+    undeclared(&module,b"codec",b"O0405 `src/extra.mkt` belongs to no declared module (no `mod extra;` in src/main.mkt)");
+    let scripts = with(b"proofs/other/f.proof=x\nproofs/codec/decode.proof=x");
+    undeclared(&scripts,b"codec",b"O0406 proof script `proofs/other/f.proof` belongs to no declared module\nO0407 proof script `proofs/codec/decode.proof`: module `codec` has no item `decode`");
+    undeclared(&PACKAGE,b"codec gone",b"O0402 `src/gone.mkt` is missing");
+    undeclared(b"proofs/main/main.proof=x",b"",b"O0402 `Kamotsu.toml` is missing\nO0402 `src/main.mkt` is missing");
+    let more = with(b"proofs/codec/@example1.proof=x\nproofs/main/main.proof=x");
+    let s = sealed(&more);
+    let tree = answer(&s,b"codec",true);
+    that(cert_digest::is_digest(&tree));
+}
+
+#[test]
+fn case_differences() uses alloc, io {
+    undeclared(b"Kamotsu.toml=x\nsrc/main.mkt=x\nsrc/Codec.mkt=x\nproofs/CODEC/encode.proof=x",b"codec",b"O0402 `src/codec.mkt` is missing\nO0409 `src/Codec.mkt` belongs to no declared module (no `mod Codec;` in src/main.mkt)\nO0409 proof script `proofs/CODEC/encode.proof` belongs to no declared module");
+    refuses(b"Kamotsu.toml=x\nsrc/main.mkt=x\nsrc/codec.mkt=x\nsrc/Codec.mkt=x",b"O0409 paths collide under case folding: `src/Codec.mkt`, `src/codec.mkt`");
+    undeclared(b"Kamotsu.toml=\nsrc/main.mkt=\nsrc/Codec.mkt=\nproofs/main/main.proof=",b"Codec codec",b"O0402 `src/codec.mkt` is missing\nO0412 modules `Codec` and `codec` collide under case folding");
+    undeclared(b"Kamotsu.toml=\nsrc/main.mkt=",b"Main",b"O0402 `src/Main.mkt` is missing\nO0412 modules `main` and `Main` collide under case folding");
+}
+
+#[test]
+fn paths_that_escape() uses alloc, io {
+    let bad = b"src/../x.mkt ../src/main.mkt /src/main.mkt src//main.mkt src\\main.mkt ./Kamotsu.toml";
+    for i in 0usize..6 {
+        let path = cert_text::word(&bad,i);
+        let mut s = files(&path);
+        let mut list = diag::diagnostics();
+        let ok = cert_sources::seal(&mut s,&mut list);
+        that(!ok);
+        let got = codes(&list);
+        text(&got,b"O0411");
+    }
+    refuses(b"../x=",b"O0411 not a package path: `../x` has a `..` component");
+    let modules = b".. ../x a/b main  1x";
+    let shown = b"`mod ..` does not name a module (an ASCII identifier)|`mod ../x` does not name a module (an ASCII identifier)|`mod a/b` does not name a module (an ASCII identifier)|`main` is the root module and cannot be declared with `mod`|`mod ` does not name a module (an ASCII identifier)|`mod 1x` does not name a module (an ASCII identifier)|";
+    let s = sealed(b"Kamotsu.toml=\nsrc/main.mkt=");
+    let mut start = 0usize;
+    for i in 0usize..6 {
+        let mut d = cert_value::new();
+        let root = cert_value::table(&mut d);
+        let list = cert_value::put_array(&mut d,root,b"modules");
+        let name = cert_text::word(&modules,i);
+        cert_value::push_text(&mut d,list,&name);
+        let mut found = diag::diagnostics();
+        let mut out = cert_value::new();
+        that(cert_inventory::inventory(&s,&d,root,&mut found,&mut out) == NONE);
+        let got = cert_report::message(&found,0);
+        let mut end = start;
+        while shown[end] != 124 { end += 1; }
+        text(&got,&shown[start..end]);
+        that(diag::count(&found) == 1);
+        start = end+1;
+    }
+    undeclared(b"Kamotsu.toml=\nsrc/main.mkt=\nsrc/a.mkt=",b"a a",b"O0412 module `a` is declared twice");
+}
+
+#[test]
+fn names_that_are_no_sources() uses alloc, io {
+    refuses(b"README.md=x",b"O0410 `README.md` is not a source path");
+    refuses(b"src/my-mod.mkt=x\nsrc/other.MKT=x\nsrc/a/b.mkt=x\nsrc/.mkt=x\nsrc=x",b"O0410 `src/.mkt` does not name a module file (`src/<module>.mkt`, `.spec.mkt` or `.proof.mkt`)\nO0410 `src/a/b.mkt` is not a source path\nO0410 `src/my-mod.mkt` does not name a module file (`src/<module>.mkt`, `.spec.mkt` or `.proof.mkt`)\nO0410 `src/other.MKT` is not a source path\nO0410 `src` is not a source path");
+    refuses(b"src/caf\xc3\xa9.mkt=x",b"O0410 `src/caf\xc3\xa9.mkt` is not an ASCII path; source names derive from ASCII identifiers");
+    refuses(b"src/main.mkt=x\nsrc/main.mkt=y",b"O0410 `src/main.mkt` is given twice");
+    refuses(b"proofs/bad-module/f.proof=\nproofs/main/bad-item.proof=\nproofs/main/.proof=\nproofs/f.proof=\nproofs/a/b/c.proof=\nproofs/a/b.PROOF=",b"O0408 `proofs/a/b/c.proof`: proof scripts are `proofs/<module>/<item>.proof`\nO0408 `proofs/f.proof`: proof scripts are `proofs/<module>/<item>.proof`\nO0410 `proofs/a/b.PROOF` is not a source path\nO0410 `proofs/bad-module/f.proof`: `bad-module` is not a module name\nO0410 `proofs/main/.proof`: `` is not an item name\nO0410 `proofs/main/bad-item.proof`: `bad-item` is not an item name");
+}
+
+#[test]
+fn the_lock_is_apart_from_the_sources() uses alloc, io {
+    let mut s = sealed(b"Kamotsu.toml=pkg\nsrc/main.mkt=first");
+    that(!cert_sources::has_lock(&s));
+    let tree = answer(&s,b"",true);
+    cert_sources::set_lock(&mut s,b"old");
+    cert_sources::set_lock(&mut s,b"new");
+    let lock = cert_sources::lock(&s);
+    text(&lock,b"new");
+    let again = answer(&s,b"",true);
+    text(&again,&tree);
+    // Files added to a checked snapshot are checked with the others.
+    for i in 0usize..3 {
+        let path = cert_text::word(b"src/MAIN.mkt src/main.mkt ../escape",i);
+        let mut more = sealed(b"Kamotsu.toml=pkg\nsrc/main.mkt=first");
+        cert_sources::add(&mut more,&path,b"x");
+        let mut list = diag::diagnostics();
+        that(!cert_sources::seal(&mut more,&mut list));
+        let got = codes(&list);
+        let wanted = cert_text::word(b"O0409 O0410 O0411",i);
+        text(&got,&wanted);
+    }
+}
+
+#[test]
+fn the_tree_digest_covers_the_canonical_array() uses alloc, io {
+    let mut d = cert_value::new();
+    let list = cert_value::array(&mut d);
+    let mut wanted = cert_text::copy(b"[");
+    let order = b"\x01\x02\x03\0";
+    for i in 0usize..4 {
+        let r = cert_value::table(&mut d);
+        let one = [i as u8];
+        let digest = cert_digest::of(b"source",&one);
+        cert_value::put_text(&mut d,r,b"digest",&digest);
+        let path = if i == 0 { 0usize } else if i == 3 { 2usize } else { 1usize };
+        let shown = cert_text::word(b"z a x\n\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",path);
+        cert_value::put_text(&mut d,r,b"path",&shown);
+        cert_value::put_text(&mut d,r,b"role",b"module");
+        cert_value::push(&mut d,list,r);
+        let sorted = [order[i]];
+        let other = cert_digest::of(b"source",&sorted);
+        if i > 0 { cert_text::byte(&mut wanted,44); }
+        cert_text::put(&mut wanted,b"{\"digest\":\"");
+        cert_text::put(&mut wanted,&other);
+        let ending = cert_text::word(b"\",\"path\":\"a\",\"role\":\"module\"} \",\"path\":\"a\",\"role\":\"module\"} \",\"path\":\"x\\n\\\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\",\"role\":\"module\"} \",\"path\":\"z\",\"role\":\"module\"}",i);
+        cert_text::put(&mut wanted,&ending);
+    }
+    cert_text::byte(&mut wanted,93);
+    let got = cert_inventory::tree_digest(&d,list);
+    let expected = cert_digest::of(b"source-tree",&wanted);
+    text(&got,&expected);
+    let none = cert_value::array(&mut d);
+    let empty = cert_inventory::tree_digest(&d,none);
+    let expected_empty = cert_digest::of(b"source-tree",b"[]");
+    text(&empty,&expected_empty);
+}
+
+fn tree(lines: &[u8]) -> Vec<u8> uses alloc, io {
+    let s = sealed(&lines);
+    let got = answer(&s,b"",true);
+    that(cert_digest::is_digest(&got));
+    got
+}
+
+#[test]
+fn the_tree_digest_changes_with_every_source() uses alloc, io {
+    let base = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() {}\nsrc/main.spec.mkt=s");
+    let moved = tree(b"src/main.spec.mkt=s\nsrc/main.mkt=fn main() {}\nKamotsu.toml=m");
+    text(&moved,&base);
+    let edited = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() { }\nsrc/main.spec.mkt=s");
+    let companion = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() {}\nsrc/main.spec.mkt=s\nsrc/main.proof.mkt=");
+    let policy = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() {}\nsrc/main.spec.mkt=s\nKotowari.toml=");
+    let role = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() {}\nsrc/main.proof.mkt=s");
+    let fewer = tree(b"Kamotsu.toml=m\nsrc/main.mkt=fn main() {}");
+    that(!std::bytes::equal(&edited,&base));
+    that(!std::bytes::equal(&companion,&base));
+    that(!std::bytes::equal(&policy,&base));
+    that(!std::bytes::equal(&role,&base));
+    that(!std::bytes::equal(&fewer,&base));
+}
+
+// Modules as `name|spec|uses`, one on each line.
+fn interfaces(d: &mut Doc, lines: &[u8]) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    if lines.len() == 0 { return list; }
+    let mut n = 1usize;
+    for i in 0usize..lines.len() { if lines[i] == 10 { n += 1; } }
+    for i in 0usize..n {
+        let line = cert_text::line(&lines,i);
+        let mut a = 0usize;
+        while line[a] != 124 { a += 1; }
+        let mut b = a+1;
+        while line[b] != 124 { b += 1; }
+        let r = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,r,b"module",&line[0..a]);
+        cert_value::put_text(&mut d,r,b"spec",&line[a+1..b]);
+        words(&mut d,r,b"uses",&line[b+1..line.len()]);
+        cert_value::push(&mut d,list,r);
+    }
+    list
+}
+
+// The digests as `module digest` lines, or the problem.
+fn digests(edition: &[u8], lines: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let inputs = interfaces(&mut d,&lines);
+    let mut list = diag::diagnostics();
+    let mut out = cert_value::new();
+    let records = cert_inventory::interface_digests(&edition,&d,inputs,&mut list,&mut out);
+    if records == NONE { return list_messages(&list); }
+    let mut got: Vec<u8> = vec_new();
+    let mut r = cert_value::first(&out,records);
+    while r != NONE {
+        let name = cert_value::text(&out,find(&out,r,b"module"));
+        let digest = cert_value::text(&out,find(&out,r,b"digest"));
+        if got.len() > 0 { cert_text::byte(&mut got,10); }
+        cert_text::put(&mut got,&name);
+        cert_text::byte(&mut got,32);
+        cert_text::put(&mut got,&digest);
+        r = cert_value::next(&out,r);
+    }
+    got
+}
+
+const GRAPH: [u8; 192] = b"main|use search::sorted;|search\nsearch|pub fn binary_search(..) requires sorted(data);|sorting search\nsorting|pub spec fn sorted(a: Seq<u32>) -> bool|\nutil|pub spec fn id(x: int) -> int { x }|";
+
+// Which of the four modules have another digest after an edit.
+fn changed(from: &[u8], to: &[u8], wanted: &[u8]) uses alloc, io {
+    let before = digests(b"2027",&GRAPH);
+    let edited = cert_expect::replaced(&GRAPH,&from,&to);
+    let after = digests(b"2027",&edited);
+    let mut got: Vec<u8> = vec_new();
+    for i in 0usize..4 {
+        let a = cert_text::line(&before,i);
+        let b = cert_text::line(&after,i);
+        if !std::bytes::equal(&a,&b) {
+            let name = cert_text::word(&a,0);
+            if got.len() > 0 { cert_text::byte(&mut got,32); }
+            cert_text::put(&mut got,&name);
+        }
+    }
+    text(&got,&wanted);
+}
+
+#[test]
+fn interface_digests_change_with_what_they_use() uses alloc, io {
+    changed(b"-> bool",b"-> bool { true }",b"main search sorting");
+    changed(b"(data);",b"(data); ",b"main search");
+    changed(b"sorted;|search",b"sorted;|",b"main");
+    changed(b"sorting search",b"search sorting sorting",b"");
+    let all = digests(b"2027",&GRAPH);
+    let turned = digests(b"2027",b"util|pub spec fn id(x: int) -> int { x }|\nsorting|pub spec fn sorted(a: Seq<u32>) -> bool|\nsearch|pub fn binary_search(..) requires sorted(data);|sorting search\nmain|use search::sorted;|search");
+    text(&turned,&all);
+    // The digest of a leaf, from the definition of the specification.
+    let source = cert_digest::of(b"source",b"pub spec fn id(x: int) -> int { x }");
+    let record = cert_text::fill(b"{\"edition\":\"2027\",\"spec\":\"{}\",\"uses\":[]}",&source,b"",b"");
+    let wanted = cert_digest::of(b"interface",&record);
+    let line = cert_text::line(&all,3);
+    text(&line[5..line.len()],&wanted);
+    let sorting = cert_text::line(&all,2);
+    let body = cert_digest::of(b"source",b"pub fn binary_search(..) requires sorted(data);");
+    let user = cert_text::fill(b"{\"edition\":\"2027\",\"spec\":\"{}\",\"uses\":[{\"interface\":\"{}\",\"module\":\"sorting\"}]}",&body,&sorting[8..sorting.len()],b"");
+    let wanted_user = cert_digest::of(b"interface",&user);
+    let search = cert_text::line(&all,1);
+    text(&search[7..search.len()],&wanted_user);
+}
+
+#[test]
+fn interface_problems() uses alloc, io {
+    let cycle = digests(b"2027",b"d||b\nc||c d\nb||c d\na||b");
+    text(&cycle,b"O0502 spec files use each other in a cycle: b -> c -> d -> b");
+    let two = digests(b"2027",b"a||b\nb||a");
+    text(&two,b"O0502 spec files use each other in a cycle: a -> b -> a");
+    let three = digests(b"2027",b"a||b\nb||c\nc||a");
+    text(&three,b"O0502 spec files use each other in a cycle: a -> b -> c -> a");
+    let unknown = digests(b"2027",b"a||nospec");
+    text(&unknown,b"O0501 the spec file of `a` uses module `nospec`, which has no spec file");
+    let twice = digests(b"2027",b"a||\na||");
+    text(&twice,b"O0503 module `a` is given twice");
+    let name = digests(b"2027",b"../a||");
+    text(&name,b"O0504 `../a` is not a module name");
+    let edition = digests(b"2026",b"");
+    text(&edition,b"O0504 unknown edition \"2026\"");
+    let none = digests(b"2027",b"");
+    text(&none,b"");
+}
+
+const CHAIN: usize = 4096;
+
+#[test]
+fn interface_digests_follow_a_long_chain() uses alloc, io {
+    let mut d = cert_value::new();
+    let inputs = cert_value::array(&mut d);
+    let last = cert_value::array(&mut d);
+    for i in 0usize..CHAIN {
+        let mut name = cert_text::copy(b"m");
+        cert_text::number(&mut name,(10000+i) as u64);
+        let r = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,r,b"module",&name);
+        cert_value::put_text(&mut d,r,b"spec",b"");
+        let links = cert_value::put_array(&mut d,r,b"uses");
+        if i+1 < CHAIN {
+            let mut used = cert_text::copy(b"m");
+            cert_text::number(&mut used,(10001+i) as u64);
+            cert_value::push_text(&mut d,links,&used);
+        } else {
+            let copied = cert_value::new();
+            let one = cert_value::table(&mut d);
+            cert_value::put_text(&mut d,one,b"module",&name);
+            cert_value::put_text(&mut d,one,b"spec",b"");
+            let none = cert_value::put_array(&mut d,one,b"uses");
+            cert_value::push(&mut d,last,one);
+        }
+        cert_value::push(&mut d,inputs,r);
+    }
+    let mut list = diag::diagnostics();
+    let mut out = cert_value::new();
+    let records = cert_inventory::interface_digests(b"2027",&d,inputs,&mut list,&mut out);
+    let single = cert_inventory::interface_digests(b"2027",&d,last,&mut list,&mut out);
+    that(diag::count(&list) == 0);
+    that(cert_value::size(&out,records) == CHAIN);
+    that(cert_value::same(&out,cert_value::last(&out,records),&out,cert_value::first(&out,single)));
+    let first = cert_value::text(&out,find(&out,cert_value::first(&out,records),b"digest"));
+    let end = cert_value::text(&out,find(&out,cert_value::last(&out,records),b"digest"));
+    that(!std::bytes::equal(&first,&end));
+}
+
+#[test]
+fn names_that_are_not_text() uses alloc, io {
+    let whole = cert_text::lossy(b"a\xc3\xa9\xe6\x97\xa5");
+    text(&whole,b"a\xc3\xa9\xe6\x97\xa5");
+    let broken = cert_text::lossy(b"\xff\xe6\x97x\xf0\x9f\x98\xed\xa0\x80");
+    text(&broken,b"\xef\xbf\xbd\xef\xbf\xbdx\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd");
+}
+
+#[test]
+fn errors_are_shown_with_their_number() uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    cert_files::put_error(&mut out,-2);
+    cert_text::byte(&mut out,10);
+    cert_files::put_error(&mut out,-13);
+    text(&out,b"No such file or directory (os error 2)\nPermission denied (os error 13)");
+}

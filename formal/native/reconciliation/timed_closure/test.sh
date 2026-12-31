@@ -137,3 +137,89 @@ dd if=/dev/zero of="$dir/frame" bs=4 count=1083 2>/dev/null
 reject 'unrecognized batch stack frame' frame "$dir/frame"
 reject 'different grouped fallback' grouped-frame "$dir/frame" "$dir/frame" 4096 8192
 echo 'Checked six fixed batch frames and refusal of unpinned split and fallback inputs.'
+
+# The arithmetic and instruction readers check the modeled six-link
+# observations against reports obtained from the independent host.
+pins=$here/caller-links.json
+gzip -dc "$here/fixtures/adaptive.json.gz" >"$dir/candidate"
+jq -c '.[0:5]' "$dir/candidate" >"$dir/baseline"
+check_family() {
+    family=$1
+    jq -c 'map(.[0:2])' "$dir/$family" >"$dir/simple"
+    "$bin" caller-report "$dir/simple" "$pins" 0 >"$dir/report"
+    "$bin" caller-print "$dir/report" 0 >"$dir/pretty"
+    test "$(digest "$dir/pretty")" = "$2"
+    "$bin" caller-report "$dir/$family" "$pins" 1 >"$dir/report"
+    "$bin" caller-print "$dir/report" 0 >"$dir/pretty"
+    test "$(digest "$dir/pretty")" = "$3"
+    "$bin" caller-group "$dir/$family" >"$dir/group"
+    "$bin" caller-source "$dir/group" "$audit" >"$dir/$family.lean"
+    test "$(digest "$dir/$family.lean")" = "$4"
+}
+check_family baseline \
+    e5d631d7d127e42a0868d6b08db68a138024d7d4abd8efe01d6834127a1e6c61 \
+    8e3a3c7bdb76617b480faf37c041bce39959989dcf27518788c643b651e20e1b \
+    8d94cfa48a437418bef33a07f677da225f4c873a414e0c7f79ccdedbcc65bc6c
+check_family candidate \
+    0853fb28439d1e9aa6243521be1923125207f5ff801c1f52adbb9bac37033072 \
+    6296934580cd11b527269ce91674288350ced3492d70d92f90b90744ecf6a301 \
+    74b9c17266ad5677cb505bcea28782c73a7dec15a859323fd28ae299a951df6e
+jq -c '.[0:1]' "$dir/group" >"$dir/one"
+"$bin" caller-bind "$dir/one" >"$dir/ok"
+"$bin" caller-source "$dir/one" "$audit" >"$dir/reader.lean"
+test "$(digest "$dir/reader.lean")" = 0f0aebb8a80a2a5f3719521bea87bf9715215c1c816044f404271cf6bcd5373d
+jq -c '.[0]' "$dir/one" >"$dir/current"
+"$bin" caller-bridge "$dir/current" >"$dir/adapter"
+test "$(wc -c <"$dir/adapter")" -eq 308
+test "$("$bin" caller-addresses "$dir/current")" = '4295053312 4295053620'
+jq -c '.[5][0][3]+=4' "$dir/candidate" >"$dir/changed"
+reject 'wrong BL target at 280' caller-report "$dir/changed" "$pins" 1
+jq -c '.[3][0][5]|="00"+.[2:]' "$dir/candidate" >"$dir/changed"
+reject 'noncanonical adapter' caller-report "$dir/changed" "$pins" 1
+jq -c '.[5]=.[4]' "$dir/candidate" >"$dir/changed"
+reject 'unexpected adaptive relocation' caller-report "$dir/changed" "$pins" 1
+reject 'changed adaptive caller pins' caller-report "$dir/candidate" "$dir/changed" 1
+for change in '.[0][1].frame_bytes=0' '.[4][2].wrapper_bit_mutations=2463' \
+    '.[0][1].target="0x1234"' '.[0:4]'; do
+    jq -c "$change" "$dir/candidate" >"$dir/changed"
+    if "$bin" caller-report "$dir/changed" "$pins" 1 >"$dir/out" 2>"$dir/error"; then exit 1; fi
+    test ! -s "$dir/out"
+done
+
+# The code selector and batch-frame verifier have separate suites. Exercise
+# their adapters with synthetic symbols and a fixed 182-word stack frame.
+printf '%s' 'x4core9panicking13assert_failedTyhE' >"$dir/name"
+printf '{"symbols":[[0,%d,4,0]]}' "$(wc -c <"$dir/name")" >"$dir/symbols"
+"$bin" caller-select "$dir/name" "$dir/symbols" >"$dir/keys"
+jq -e '.[3]=="*x4core9panicking13assert_failedTyhE" and length==4' "$dir/keys" >/dev/null
+jq '.symbols+=.symbols' "$dir/symbols" >"$dir/changed"
+reject 'ambiguous or absent assertion handler' caller-select "$dir/name" "$dir/changed"
+jq -c '.[0] | [[.[0],.[4]],[.[1],.[5]],[.[2],"ffc301d1"+("00"*724)],[.[3],"01020304"]]' \
+    "$dir/one" >"$dir/code"
+jq -r '.[2][1]' "$dir/code" | xxd -r -p >"$dir/kernel"
+printf '["modeled","%s","%s",112]' "$(digest "$dir/name")" "$(digest "$dir/kernel")" >"$dir/entry"
+"$bin" caller-extract "$dir/name" "$dir/code" "$dir/entry" >"$dir/packet"
+jq -e --slurpfile original "$dir/current" '.==$original[0]' "$dir/packet" >/dev/null
+"$bin" caller-fixture "$pins" 4 >"$dir/guarded"
+reject 'different measured executable' caller-extract "$dir/name" "$dir/code" "$dir/guarded"
+jq '.[3]+=16' "$dir/entry" >"$dir/changed"
+reject 'changed batch or stack' caller-extract "$dir/name" "$dir/code" "$dir/changed"
+
+log=$here/fixtures/candidate.log.txt
+"$bin" caller-replay "$dir/candidate.lean" "$log" 1 >"$dir/stats"
+jq -e '.axiom_reports==24 and .leanchecker' "$dir/stats" >/dev/null
+sed '1s/NiuePay/Other/' "$log" >"$dir/changed"
+reject 'unexpected axioms' caller-replay "$dir/candidate.lean" "$dir/changed" 1
+sed 's/propext/sorryAx/' "$log" >"$dir/changed"
+reject 'unexpected axioms' caller-replay "$dir/candidate.lean" "$dir/changed" 1
+reject 'unexpected Lean reports' caller-replay "$dir/baseline.lean" "$log" 0
+if test -n "${ADAPTIVE_LEAN_BIN:-}"; then
+    for mode in baseline candidate; do
+        optional=0
+        if test "$mode" = candidate; then optional=1; fi
+        sh "$here/replay.sh" "$dir/$mode.lean" "$ADAPTIVE_LEAN_BIN" "$bin" "$optional" >"$dir/replay"
+        jq -e --arg hash "$(digest "$dir/$mode.lean")" '.source_sha256==$hash and .leanchecker' \
+            "$dir/replay" >/dev/null
+    done
+fi
+echo 'Checked five and six modeled timing images, both mutation reports and three Lean projections.'

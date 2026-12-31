@@ -1,0 +1,57 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::sha256::hex;
+use std::source_text::unique_declaration;
+use std::source_text::unique;
+use std::json_members::add;
+use std::json_members::object;
+
+fn function(out: &mut Vec<u8>, text: &[u8], name: &[u8], block: bool) -> Option<()> uses alloc {
+    let label = concat(b"function ",&name)?;
+    let body = unique_declaration(&text,&label,block)?;
+    add(&mut out,&name,&body,true)
+}
+
+// The two projections use different Sail overloads. Include the digests
+// in the response so the eventual archive uses these same verified values.
+pub fn extract(base: &[u8], builtins: &[u8], prelude: &[u8]) -> Option<Vec<u8>> {
+    if base.len() == 0 { return None; }
+    let base_id = hex(&base);
+    if !equal(&base_id,b"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7") {
+        eprint_bytes(b"changed base helpers\n");
+        return None;
+    }
+    let built = hex(&builtins);
+    if !equal(&built,b"ab4473cdfcb885e3abe8013cfe9f557e62e6c22d903af16263c5b6af06c6bf8f") {
+        eprint_bytes(b"changed builtins\n");
+        return None;
+    }
+    let pre = hex(&prelude);
+    if !equal(&pre,b"933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2") {
+        eprint_bytes(b"changed prelude\n");
+        return None;
+    }
+    if !unique(&prelude,b"overload Align = {Align_bits, Align_int}") ||
+       !unique(&prelude,b"overload Slice = {slice, Slice_int}") ||
+       !unique(&prelude,b"overload DIV = {ediv_nat, fdiv_int}") { return None; }
+    let mut offsets: Vec<u8> = vec_new();
+    function(&mut offsets,&base,b"DecodeRegExtend",true)?;
+    function(&mut offsets,&base,b"ExtendReg",true)?;
+    function(&mut offsets,&builtins,b"Extend",true)?;
+    let mut align: Vec<u8> = vec_new();
+    function(&mut align,&base,b"IsAligned__1",true)?;
+    function(&mut align,&base,b"AllInAlignedQuantity",true)?;
+    function(&mut align,&prelude,b"Align_bits",false)?;
+    function(&mut align,&prelude,b"Align_int",false)?;
+    function(&mut align,&prelude,b"Slice_int",false)?;
+    function(&mut align,&prelude,b"Zeros",false)?;
+    add(&mut align,b"fdiv_int",b"null",false)?;
+    let mut out: Vec<u8> = vec_new();
+    let a = object(&offsets)?;
+    let b = object(&align)?;
+    add(&mut out,b"offsets",&a,false)?;
+    add(&mut out,b"alignment",&b,false)?;
+    add(&mut out,b"builtins_sha256",&built,true)?;
+    add(&mut out,b"prelude_sha256",&pre,true)?;
+    object(&out)
+}

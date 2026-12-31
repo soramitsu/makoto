@@ -19,11 +19,12 @@ from capstone import arm64 as a
 import z3 as z
 
 if __package__:
-    from . import arm, path_evidence, vector_step
+    from . import arm, vector_step
 else:
     import arm
-    import path_evidence
     import vector_step
+
+import core_binding
 
 require = arm.require
 N = 1 << 64
@@ -335,7 +336,7 @@ def controls(raw, base, target):
 
 
 def audit(image, kind, *, mutations=False):
-    data = path_evidence.read_regular(image, 0x100000, "grouped image")
+    data = core_binding.read_regular(image, 0x100000, "grouped image")
     with TemporaryDirectory() as tmp:
         p = Path(tmp) / "measure"
         p.write_bytes(data)

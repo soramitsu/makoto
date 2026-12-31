@@ -1,6 +1,46 @@
 use std::bytes::append;
 use std::bytes::find;
 
+// Search candidate positions in [lo, hi). Split the range so a checked
+// execution only rechecks each skipped prefix once per level.
+fn marker_range(text: &[u8], marker: &[u8], lo: usize, hi: usize) -> usize
+    requires marker.len() > 0 && lo < hi && hi <= text.len()
+    ensures lo <= result && result <= hi
+    ensures result < hi ==> result + marker.len() <= text.len()
+    ensures result < hi ==> forall |k in 0..marker.len()| text[result+k] == marker[k]
+    ensures forall |p in lo..result|
+        p + marker.len() <= text.len() ==> text@.subrange(p, p + marker.len()) != marker@
+    decreases hi - lo
+{
+    if hi - lo == 1 {
+        if marker.len() > text.len() - lo { return hi; }
+        let mut j = 0usize;
+        while j < marker.len()
+            invariant j <= marker.len()
+            invariant forall |k in 0..j| text[lo+k] == marker[k]
+            decreases marker.len() - j
+        {
+            if text[lo+j] != marker[j] {
+                proof {
+                    mismatch(text@, marker@, lo as int, j as int);
+                }
+                return hi;
+            }
+            j += 1;
+        }
+        return lo;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let first = marker_range(&text,&marker,lo,mid);
+    if first < mid { return first; }
+    marker_range(&text,&marker,mid,hi)
+}
+
+pub fn find_marker(text: &[u8], marker: &[u8], start: usize) -> usize {
+    if marker.len() == 0 || start >= text.len() { return text.len(); }
+    marker_range(&text,&marker,start,text.len())
+}
+
 fn space(c: u8) -> bool {
     c == 32 || (c >= 9 && c <= 13)
 }
@@ -61,11 +101,11 @@ pub fn words(text: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn unique(text: &[u8], part: &[u8]) -> bool {
-    let start = find(&text, &part, 0);
+    let start = find_marker(&text, &part, 0);
     if start >= text.len() || part.len() == 0 || part.len() > text.len() - start {
         return false;
     }
-    find(&text, &part, start + part.len()) == text.len()
+    find_marker(&text, &part, start + part.len()) == text.len()
 }
 
 pub fn replace_unique(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
@@ -77,7 +117,7 @@ pub fn replace_unique(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8
 
 pub fn replace_first(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
     if before.len() == 0 { return None; }
-    let i = find(&text, &before, 0);
+    let i = find_marker(&text, &before, 0);
     if i >= text.len() || before.len() > text.len() - i {
         return None;
     }
@@ -419,6 +459,35 @@ pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<V
 fn word_byte(c: u8) -> bool {
     (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
     (c >= 97 && c <= 122) || c == 95
+}
+
+fn initial(c: u8) -> bool {
+    word_byte(c) && !(c >= 48 && c <= 57)
+}
+
+pub fn escape_identifier(name: &[u8], marker: u8) -> Option<Vec<u8>> {
+    if name.len() == 0 || !initial(name[0]) || !initial(marker) { return None; }
+    for i in 0usize..name.len() {
+        if !word_byte(name[i]) { return None; }
+    }
+    let single = [marker];
+    let pair = [marker,marker];
+    let body = replace_all(&name,&single,&pair)?;
+    let out = std::bytes::concat(&single,&body)?;
+    if out.len() <= name.len() { return None; }
+    Some(out)
+}
+
+pub fn unescape_identifier(text: &[u8], marker: u8) -> Option<Vec<u8>> {
+    if text.len() < 2 || text[0] != marker { return None; }
+    let single = [marker];
+    let pair = [marker,marker];
+    let name = replace_all(&text[1..text.len()],&pair,&single)?;
+    if name.len() == 0 || name.len() >= text.len() { return None; }
+    // Re-encoding also detects an unpaired marker anywhere in a run.
+    let spelling = escape_identifier(&name,marker)?;
+    if !std::bytes::equal(&text,&spelling) { return None; }
+    Some(name)
 }
 
 pub fn unique_declaration(text: &[u8], label: &[u8], block: bool) -> Option<Vec<u8>> {

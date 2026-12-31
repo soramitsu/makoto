@@ -2,6 +2,12 @@
 # Run actual unit tests and the selected checked example proposals from
 # immutable source closures. A proposal count is not proof coverage.
 set -eu
+export LC_ALL=C
+case $# in
+    1|2) all=0 ;;
+    3) [ "$3" = --all-examples ] || exit 2; all=1 ;;
+    *) echo "usage: $0 ROOT [current|--ports [--all-examples]]" >&2; exit 2 ;;
+esac
 bin=${BIN:-target/selfhost}
 regular=$bin/makoto-seed
 checked=$bin/makoto-checked
@@ -14,10 +20,17 @@ trap 'exit 1' HUP INT TERM
 ulimit -c 0
 fail() { echo "$name failed $1" >&2; exit 1; }
 case "$mode" in current|--ports) ;; *) exit 2 ;; esac
+if [ "$all" = 1 ]; then
+    here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
+    sh "$here/maintainer/build-closure-reader.sh" "$bin" "$tmp"
+fi
 while read -r group name pin tests proposals; do
     [ "$group" = "$mode" ] || continue
     lock=$root/locks/$name
     dir=$root/makoto/libraries/$name
+    if [ "$name" = x25519_dalek ] && [ -f "$root/original-x25519.toml" ]; then
+        pin=a7d38319529e59306117b240a508e7f3a4df21fcc9c9740bd067020fa745d0b0
+    fi
     [ "$(cat "$lock")" = "makoto-seed/1 sha256:$pin" ] || fail lock
     "$pkg" locked "$dir" "$lock" > "$tmp/source"
     "$pkg" build-locked "$dir" "$lock" > "$tmp/built.c"
@@ -34,6 +47,11 @@ while read -r group name pin tests proposals; do
             [ "$accepted" -ge "$proposals" ] || fail "only $accepted checked proposals"
         fi
         set -- -std=c11 -DMAKOTO_TEST -Werror=return-type -Werror=incompatible-pointer-types -pthread
+        if [ "$all" = 1 ] && [ "$tool" = "$checked" ]; then
+            declared=$("$tmp/check" count "$tmp/source")
+            [ "$accepted" = "$declared" ] || fail "$accepted of $declared declared examples"
+            set -- "$@" -DMAKOTO_REQUIRE_ALL_EXAMPLES
+        fi
         if [ "${SANITIZE:-0}" = 1 ]; then
             set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
         fi

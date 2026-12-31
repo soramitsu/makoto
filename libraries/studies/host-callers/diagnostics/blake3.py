@@ -1,7 +1,8 @@
-"""Exercise both original BLAKE3 tests, all stream examples and pinned XOF prefixes.
+"""Compare BLAKE3 streams with the archived XOF prefixes in the interpreter.
 
-The default uses the pinned Git library and the retained Rust outputs.
-Supply a client or peer export to check its module in the same wide consumer.
+Supply a prebuilt driver and an optional client or peer export. To check the
+independent reference or the compiled runtime, run blake3-reference.sh or
+selfhost/maintainer/vectors.sh --blake3-stream instead.
 """
 import argparse
 import hashlib
@@ -98,6 +99,9 @@ def main():
     parser.add_argument("--controls", action="store_true", help="also check proof coverage and reject altered streams")
     parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
     args = parser.parse_args()
+    # Only the proof controls still build the interpreter driver here.
+    if not args.driver and (args.seed or not args.controls):
+        parser.error("the historical interpreter study requires --driver PATH")
     external = None
     if args.seed:
         external = subprocess.check_output(["sh", HERE / "blake3-reference.sh", args.seed.resolve()])

@@ -1,11 +1,32 @@
 ; Derive an inhabitant of the syntax translation for every valid row.
 ; This is a relation so the construction requires no description or
 ; choice principle on the metalogic's uninterpreted row carrier.
-(type BqAtoms (-> BiA V))
+(type BqAtoms (-> BiA KT))
 (type BqEnv (-> BiI V))
 (type BqRel (-> BiT KT Prop))
 (def BqConst (-> V KT)
   (fn x V h KSortOp t KV w KUnary s KBinary p KBinary l KBinary a KBinary z KBinary r V x))
+; An atom dictionary is fixed across a traversal. Only these two
+; syntactic shapes can enter the leaf rule, even for a partial
+; dictionary. A sort keeps its cut and the KSort constructor.
+(def BqLeaf (-> KT Prop)
+  (fn t KT (Pi P (-> KT Prop)
+    (-> (Pi v V (P (BqConst v))) (Pi i UvCut (P (KSort i))) (P t)))))
+(thm BqValueLeaf (Pi v V (BqLeaf (BqConst v)))
+  (fn v V P (-> KT Prop) val (Pi w V (P (BqConst w))) sort (Pi i UvCut (P (KSort i))) (val v)))
+(thm BqSortLeaf (Pi i UvCut (BqLeaf (KSort i)))
+  (fn i UvCut P (-> KT Prop) val (Pi v V (P (BqConst v))) sort (Pi j UvCut (P (KSort j))) (sort i)))
+(def BqValues (-> (-> BiA V) BqAtoms)
+  (fn a (-> BiA V) c BiA (BqConst (a c))))
+(def BqSorts (-> (-> BiA UvCut) BqAtoms)
+  (fn a (-> BiA UvCut) c BiA (KSort (a c))))
+(def BqLeaves (-> BqAtoms BqRel Prop)
+  (fn a BqAtoms R BqRel (Pi c BiA (-> (BqLeaf (a c)) (R (BiAtom c) (a c))))))
+(thm BqLeafStable
+  (Pi h KH t KT (-> (BqLeaf t) (Pi r V s V (VEq (KDen h t r) (KDen h t s)))))
+  (fn h KH t KT leaf (BqLeaf t) r V s V
+    (leaf (fn x KT (VEq (KDen h x r) (KDen h x s)))
+      (fn v V (VRefl v)) (fn i UvCut (VRefl (h i))))))
 (def BqIndex (-> BiI KT Prop)
   (fn i BiI t KT (Pi P (-> BiI KT Prop)
     (-> (P BiZ KTop) (Pi n BiI u KT (-> (P n u) (P (BiS n) (KUp u)))) (P i t)))))
@@ -53,7 +74,7 @@
 (def BqQuote (-> BsNames BqAtoms BqEnv BqRel)
   (fn p BsNames a BqAtoms g BqEnv t BiT u KT
     (Pi R BqRel
-      (-> (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+      (-> (BqLeaves a R)
           (Pi i BiI (R (BiV i) (BqConst (g i))))
           (Pi i BiI x KT (-> (BqIndex i x) (R (BiB i) x)))
           (BqJoin p R) (R t u)))))
@@ -61,35 +82,39 @@
   (Pi p BsNames a BqAtoms g BqEnv (BqJoin p (BqQuote p a g)))
   (fn p BsNames a BqAtoms g BqEnv k BiK b BsShift x BiT y BiT u KT v KT z KT
       h (BqQuote p a g x u) j (BqQuote p a g y v) shift (BsOfShift b) link (BqCombine p k b u v z)
-      R BqRel atom (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+      R BqRel atom (BqLeaves a R)
       var (Pi i BiI (R (BiV i) (BqConst (g i))))
       idx (Pi i BiI t KT (-> (BqIndex i t) (R (BiB i) t))) fork (BqJoin p R)
     (fork k b x y u v z (h R atom var idx fork) (j R atom var idx fork) shift link)))
 (def BqSome (-> BqRel BiT Prop)
   (fn Q BqRel t BiT (Pi G Prop (-> (Pi u KT (-> (Q t u) G)) G))))
-(thm BqConstruct
+(thm BqAtomIn
+  (Pi p BsNames a BqAtoms g BqEnv (BqLeaves a (BqQuote p a g)))
+  (fn p BsNames a BqAtoms g BqEnv c BiA leaf (BqLeaf (a c))
+      R BqRel atom (BqLeaves a R)
+      var (Pi i BiI (R (BiV i) (BqConst (g i))))
+      idx (Pi i BiI t KT (-> (BqIndex i t) (R (BiB i) t))) fork (BqJoin p R)
+    (atom c leaf)))
+(thm BqConstructMixed
   (-> BiSep
-    (Pi p BsNames a BqAtoms g BqEnv t BiT l BiI f BiI
-      (-> (BiRow t l f) (BqSome (BqQuote p a g) t))))
-  (fn sep BiSep p BsNames a BqAtoms g BqEnv t BiT l BiI f BiI row (BiRow t l f)
+    (Pi p BsNames a BqAtoms (-> (Pi c BiA (BqLeaf (a c)))
+      (Pi g BqEnv t BiT l BiI f BiI (-> (BiRow t l f) (BqSome (BqQuote p a g) t))))))
+  (fn sep BiSep p BsNames a BqAtoms valid (Pi c BiA (BqLeaf (a c)))
+      g BqEnv t BiT l BiI f BiI row (BiRow t l f)
     (let Q (BqQuote p a g)
       (row (fn x BiT n BiI m BiI (BqSome Q x))
         (fn c BiA G Prop use (Pi u KT (-> (Q (BiAtom c) u) G))
-          (use (BqConst (a c))
-            (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
-                var (Pi i BiI (R (BiV i) (BqConst (g i))))
-                idx (Pi i BiI s KT (-> (BqIndex i s) (R (BiB i) s))) fork (BqJoin p R)
-              (atom c))))
+          (use (a c) (BqAtomIn p a g c (valid c))))
         (fn i BiI hi (BiNat i) G Prop use (Pi u KT (-> (Q (BiV i) u) G))
           (use (BqConst (g i))
-            (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
+            (fn R BqRel atom (BqLeaves a R)
                 var (Pi j BiI (R (BiV j) (BqConst (g j))))
                 idx (Pi j BiI s KT (-> (BqIndex j s) (R (BiB j) s))) fork (BqJoin p R)
               (var i))))
         (fn i BiI hi (BiNat i) G Prop use (Pi u KT (-> (Q (BiB i) u) G))
           (BqFindIndex i hi G (fn u KT h (BqIndex i u)
             (use u
-              (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
+              (fn R BqRel atom (BqLeaves a R)
                   var (Pi j BiI (R (BiV j) (BqConst (g j))))
                   idx (Pi j BiI s KT (-> (BqIndex j s) (R (BiB j) s))) fork (BqJoin p R)
                 (idx i u h))))))
@@ -110,13 +135,26 @@
                     (BqCtor p a g k BiS x y u z (p k u z) xu yz BsEnter
                       (BqBind sep p k u z))))))))))))))
 
+; The original all-literal result needs no premise about the
+; dictionary. The same holds for every assignment of sort levels.
+(thm BqConstruct
+  (-> BiSep (Pi p BsNames a (-> BiA V) g BqEnv t BiT l BiI f BiI
+    (-> (BiRow t l f) (BqSome (BqQuote p (BqValues a) g) t))))
+  (fn sep BiSep p BsNames a (-> BiA V)
+    (BqConstructMixed sep p (BqValues a) (fn c BiA (BqValueLeaf (a c))))))
+(thm BqConstructSorts
+  (-> BiSep (Pi p BsNames a (-> BiA UvCut) g BqEnv t BiT l BiI f BiI
+    (-> (BiRow t l f) (BqSome (BqQuote p (BqSorts a) g) t))))
+  (fn sep BiSep p BsNames a (-> BiA UvCut)
+    (BqConstructMixed sep p (BqSorts a) (fn c BiA (BqSortLeaf (a c))))))
+
 ; Inverting a translation exposes the actual children and operations.
 (def BqChildren (-> BsNames BqRel KT BiK BsShift BiT BiT Prop)
   (fn p BsNames Q BqRel z KT k BiK b BsShift x BiT y BiT
     (Pi G Prop (-> (Pi u KT v KT
       (-> (Q x u) (Q y v) (BsOfShift b) (BqCombine p k b u v z) G)) G))))
 (def BqA (-> BqAtoms KT BiA Prop)
-  (fn a BqAtoms z KT c BiA (BsEq (BqConst (a c)) z)))
+  (fn a BqAtoms z KT c BiA (And (BqLeaf (a c)) (BsEq (a c) z))))
 (def BqV (-> BqEnv KT BiI Prop)
   (fn g BqEnv z KT i BiI (BsEq (BqConst (g i)) z)))
 (def BqB (-> KT BiI Prop) (fn z KT i BiI (BqIndex i z)))
@@ -136,11 +174,14 @@
   (Pi p BsNames a BqAtoms g BqEnv x BiT z KT
     (-> (BqObs p a g x z) (BqQuote p a g x z)))
   (fn p BsNames a BqAtoms g BqEnv x BiT z KT h (BqObs p a g x z)
-      R BqRel atom (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+      R BqRel atom (BqLeaves a R)
       var (Pi i BiI (R (BiV i) (BqConst (g i))))
       idx (Pi i BiI t KT (-> (BqIndex i t) (R (BiB i) t))) fork (BqJoin p R)
     (h (fn t BiT (R t z))
-      (fn c BiA eq (BqA a z c) (eq (R (BiAtom c)) (atom c)))
+      (fn c BiA info (BqA a z c)
+        (info (R (BiAtom c) z)
+          (fn leaf (BqLeaf (a c)) eq (BsEq (a c) z)
+            (eq (R (BiAtom c)) (atom c leaf)))))
       (fn i BiI eq (BqV g z i) (eq (R (BiV i)) (var i)))
       (fn i BiI b (BqB z i) (idx i z b))
       (fn k BiK b BsShift t BiT y BiT c (BqChildren p (BqQuote p a g) z k b t y)
@@ -154,10 +195,10 @@
   (fn p BsNames a BqAtoms g BqEnv x BiT z KT h (BqQuote p a g x z)
     (let Q (BqQuote p a g)
       (h (BqObs p a g)
-        (fn c BiA D (-> BiT Prop)
-            atom (BqAIn a (BqConst (a c)) D) var (BqVIn g (BqConst (a c)) D)
-            idx (BqBIn (BqConst (a c)) D) fork (BqFIn p Q (BqConst (a c)) D)
-          (atom c (BqRefl (BqConst (a c)))))
+        (fn c BiA leaf (BqLeaf (a c)) D (-> BiT Prop)
+            atom (BqAIn a (a c) D) var (BqVIn g (a c) D)
+            idx (BqBIn (a c) D) fork (BqFIn p Q (a c) D)
+          (atom c (pair (BqLeaf (a c)) (BsEq (a c) (a c)) leaf (BqRefl (a c)))))
         (fn i BiI D (-> BiT Prop)
             atom (BqAIn a (BqConst (g i)) D) var (BqVIn g (BqConst (g i)) D)
             idx (BqBIn (BqConst (g i)) D) fork (BqFIn p Q (BqConst (g i)) D)
@@ -373,8 +414,13 @@
   (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel d BiI c BiA
       x KT y KT ix (BqQuote p a g (BiAtom c) x) iy (BqQuote p a j (BiAtom c) y)
       r V s V rel (R d r s)
-    (BqAtomOut keys p a g c x ix (fn z KT (VEq (KDen h z r) (KDen h y s)))
-      (BqAtomOut keys p a j c y iy (fn z KT (VEq (a c) (KDen h z s))) (VRefl (a c))))))
+    (let t (a c)
+      (BqAtomOut keys p a g c x ix (VEq (KDen h x r) (KDen h y s))
+        (fn leaf (BqLeaf t) tx (BsEq t x)
+          (tx (fn z KT (VEq (KDen h z r) (KDen h y s)))
+            (right (BqLeaf t) (BsEq t y) (BqAtomOut keys p a j c y iy)
+              (fn z KT (VEq (KDen h t r) (KDen h z s)))
+              (BqLeafStable h t leaf r s))))))))
 
 (def BqIndexRule (-> BqProof BsShift BsLeaf Prop)
   (fn D BqProof c BsShift B BsLeaf
@@ -580,3 +626,17 @@
         t BiZ b BiZ u row (BiSelf BiZ) (BiCloseRefines inj sep z BiZ t u run)
         x w ix iw r s (pair (BqWindow h BiZ r s) (BqCut h (g z) BiZ s)
           (BqEmpty sep h r s) (BqTopValue th sep h r (g z))))))))))
+
+; The cut supplied by a sort row is recovered even when the dictionary
+; contains other leaves that are ordinary set-valued constants.
+(thm BqSortExact
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv c BiA i UvCut x KT r V
+    (-> (BsEq (a c) (KSort i)) (BqQuote p a g (BiAtom c) x)
+      (And (BsEq (KSort i) x) (VEq (KDen h x r) (h i))))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv c BiA i UvCut x KT r V
+      sort (BsEq (a c) (KSort i)) q (BqQuote p a g (BiAtom c) x)
+    ((BqAtomOut keys p a g c x q) (And (BsEq (KSort i) x) (VEq (KDen h x r) (h i)))
+      (fn leaf (BqLeaf (a c)) eq (BsEq (a c) x)
+        (let exact (sort (fn y KT (BsEq y x)) eq)
+          (pair (BsEq (KSort i) x) (VEq (KDen h x r) (h i)) exact
+            (exact (fn y KT (VEq (KDen h y r) (h i))) (VRefl (h i)))))))))

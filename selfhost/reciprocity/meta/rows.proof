@@ -386,3 +386,152 @@
     (RwClear Rw6 Rw7 (RwAStore k x y z l f p a b c)))
   (fn k MsWord x MsWord y MsWord z MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
     (pair (McWordEq McZero McZero) (McWordEq McZero McZero) (RwId McZero) (RwId McZero))))
+
+; An append retains all old raw links. Its one new link is either
+; the former bucket head or the zero sentinel for a fresh generation.
+(thm RwLinkStep
+  (Pi m RwMemory link RwSlot s MsState t MsState a MsWord r RwRow
+    (-> (RwGrew s t a) (RwWrite m s t a r) (RwLinks m link s)
+        (RwPointer s (r link)) (RwLinks m link t)))
+  (fn m RwMemory link RwSlot s MsState t MsState a MsWord r RwRow
+      grow (RwGrew s t a) write (RwWrite m s t a r)
+      links (RwLinks m link s) ptr (RwPointer s (r link))
+    (grow (RwLinks m link t)
+      (fn keep (Pi j MsWord (-> (McLive s j) (McLive t j))) fresh (Not (McLive s a))
+          live (McLive t a) range (Pi j MsWord (-> (McLive t j) (Or (McLive s j) (McWordEq a j))))
+          j MsWord l (McLive t j) nz (Not (McWordEq j McZero))
+        (let P (fn v RwRow (RwPointer s (v link)))
+          (let before (range j l (P (m t j))
+            (fn old (McLive s j)
+              (RwPreserved m s t a r write j old (fn v RwRow (-> (P v) (P (m t j))))
+                (fn h (P (m t j)) h) (links j old nz)))
+            (fn eq (McWordEq a j)
+              (eq (fn x MsWord (P (m t x)))
+                (RwWritten m s t a r write (fn v RwRow (-> (P v) (P (m t a))))
+                  (fn h (P (m t a)) h) ptr))))
+            (fn nonzero (Not (McWordEq (m t j link) McZero))
+              (keep (m t j link) (before nonzero)))))))))
+(def RwAllocated (-> RwMemory RwSlot MsState MsState MsWord McKey Prop)
+  (fn m RwMemory link RwSlot s MsState t MsState a MsWord k McKey (Pi p Prop
+    (-> (-> (McFresh s t a) (RwHit t a k) (RwBlank t a)
+            (McEdit s t McNone) (RwLinks m link t) (RwPointer t a) p) p))))
+(thm RwAppend
+  (Pi m RwMemory key RwRecord H RwSlot T RwSlot link RwSlot flag RwFlag
+      s MsState t MsState a MsWord r RwRow
+    (-> (RwGrew s t a) (RwView m key s) (RwView m key t)
+        (RwMemos m H T flag s) (RwMemos m H T flag t) (RwZero flag)
+        (RwLinks m link s) (RwPointer s (r link))
+        (RwWrite m s t a r) (McOlder s (key r)) (RwClear H T r)
+        (RwAllocated m link s t a (key r))))
+  (fn m RwMemory key RwRecord H RwSlot T RwSlot link RwSlot flag RwFlag
+      s MsState t MsState a MsWord r RwRow
+      grow (RwGrew s t a) pre (RwView m key s) post (RwView m key t)
+      before (RwMemos m H T flag s) after (RwMemos m H T flag t) zero (RwZero flag)
+      links (RwLinks m link s) ptr (RwPointer s (r link))
+      write (RwWrite m s t a r) old (McOlder s (key r)) clear (RwClear H T r)
+      p Prop finish (-> (McFresh s t a) (RwHit t a (key r)) (RwBlank t a)
+        (McEdit s t McNone) (RwLinks m link t) (RwPointer t a) p)
+    (let fresh (RwNew m key s t a r grow pre post write old)
+    (let row (RwWritten m s t a r write)
+      (grow p (fn keep (Pi j MsWord (-> (McLive s j) (McLive t j))) unused (Not (McLive s a))
+          live (McLive t a) range (Pi j MsWord (-> (McLive t j) (Or (McLive s j) (McWordEq a j))))
+        (let blank (RwReset H T flag t a r zero clear (RwMemoAt m H T flag t a r after live row))
+          (finish fresh
+            (pair (McLive t a) (RwEqual (McRow t a) (key r)) live (RwKeyStore m key t a r post live row))
+            blank
+            (McNewRow s t a fresh
+              (left (McBlank t a) (McFlagEq (McStateOf t a) McEmpty) blank)
+              (fn j MsWord l (McLive s j)
+                (RwKeep H T flag s t j (m s j) (before j l)
+                  (RwMemoAt m H T flag t j (m s j) after (keep j l) (RwPreserved m s t a r write j l)))))
+            (RwLinkStep m link s t a r grow write links ptr)
+            (fn nz (Not (McWordEq a McZero)) live)))))))))
+(thm RwNodeNew
+  (-> BiInj BiSep (Pi m RwMemory key RwKey flag RwFlag s MsState t MsState addr RwAddr n BiI
+      k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+    (-> (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout t addr (BiS n))
+        (RwView m (RwCompact key) s) (RwView m (RwCompact key) t)
+        (RwMemos m Rw5 Rw6 flag s) (RwMemos m Rw5 Rw6 flag t) (RwZero flag)
+        (RwLinks m Rw7 s) (RwPointer s p)
+        (RwWrite m s t (addr n) (RwSStore k x y McZero l f p a b c)) (McOlder s (key k x y McZero))
+        (RwAllocated m Rw7 s t (addr n) (key k x y McZero)))))
+  (fn inj BiInj sep BiSep m RwMemory key RwKey flag RwFlag s MsState t MsState addr RwAddr n BiI
+      k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+      size (BiNat n) safe (RwNoWrap addr n) old (RwLayout s addr n) new (RwLayout t addr (BiS n))
+      pre (RwView m (RwCompact key) s) post (RwView m (RwCompact key) t)
+      before (RwMemos m Rw5 Rw6 flag s) after (RwMemos m Rw5 Rw6 flag t) zero (RwZero flag)
+      edges (RwLinks m Rw7 s) ptr (RwPointer s p)
+      write (RwWrite m s t (addr n) (RwSStore k x y McZero l f p a b c)) kids (McOlder s (key k x y McZero))
+    (RwAppend m (RwCompact key) Rw5 Rw6 Rw7 flag s t (addr n)
+      (RwSStore k x y McZero l f p a b c)
+      (RwLength inj sep s t addr n size safe old new) pre post before after zero edges ptr
+      write kids (RwCompactClear k x y l f p a b c))))
+(thm RwInternNew
+  (-> BiInj BiSep (Pi m RwMemory key RwKey flag RwFlag s MsState t MsState addr RwAddr n BiI
+      k MsWord x MsWord y MsWord z MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+    (-> (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout t addr (BiS n))
+        (RwView m (RwArchive key) s) (RwView m (RwArchive key) t)
+        (RwMemos m Rw6 Rw7 flag s) (RwMemos m Rw6 Rw7 flag t) (RwZero flag)
+        (RwLinks m Rw8 s) (RwPointer s p)
+        (RwWrite m s t (addr n) (RwAStore k x y z l f p a b c)) (McOlder s (key k x y z))
+        (RwAllocated m Rw8 s t (addr n) (key k x y z)))))
+  (fn inj BiInj sep BiSep m RwMemory key RwKey flag RwFlag s MsState t MsState addr RwAddr n BiI
+      k MsWord x MsWord y MsWord z MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+      size (BiNat n) safe (RwNoWrap addr n) old (RwLayout s addr n) new (RwLayout t addr (BiS n))
+      pre (RwView m (RwArchive key) s) post (RwView m (RwArchive key) t)
+      before (RwMemos m Rw6 Rw7 flag s) after (RwMemos m Rw6 Rw7 flag t) zero (RwZero flag)
+      edges (RwLinks m Rw8 s) ptr (RwPointer s p)
+      write (RwWrite m s t (addr n) (RwAStore k x y z l f p a b c)) kids (McOlder s (key k x y z))
+    (RwAppend m (RwArchive key) Rw6 Rw7 Rw8 flag s t (addr n)
+      (RwAStore k x y z l f p a b c)
+      (RwLength inj sep s t addr n size safe old new) pre post before after zero edges ptr
+      write kids (RwArchiveClear k x y z l f p a b c))))
+(thm RwEquivNew
+  (Pi m RwMemory key RwKey s MsState t MsState tag MsWord x MsWord y MsWord j MsWord
+    (-> (RwEquiv key tag) (RwAllocated m Rw8 s t j (key tag x y McZero))
+      (And (McMatch t j x y) (McFlagEq (McStateOf t j) McEmpty))))
+  (fn m RwMemory key RwKey s MsState t MsState tag MsWord x MsWord y MsWord j MsWord
+      fields (RwEquiv key tag) new (RwAllocated m Rw8 s t j (key tag x y McZero))
+    (let A (McMatch t j x y) (let B (McFlagEq (McStateOf t j) McEmpty)
+      (new (And A B)
+        (fn fresh (McFresh s t j) hit (RwHit t j (key tag x y McZero)) blank (RwBlank t j)
+            edit (McEdit s t McNone) links (RwLinks m Rw8 t) ptr (RwPointer t j)
+          (pair A B (hit A (RwMatch key tag t j x y fields)) (right (McBlank t j) B blank))))))))
+(thm RwStep
+  (Pi D MxBasis g KG read MsDecode m RwMemory link RwSlot s MsState t MsState a MsWord k McKey
+    (-> (RwAllocated m link s t a k) (McDecode read t) (MxStep D g read s t)))
+  (fn D MxBasis g KG read MsDecode m RwMemory link RwSlot s MsState t MsState a MsWord k McKey
+      new (RwAllocated m link s t a k) dec (McDecode read t)
+    (new (MxStep D g read s t)
+      (fn fresh (McFresh s t a) hit (RwHit t a k) blank (RwBlank t a) edit (McEdit s t McNone)
+          links (RwLinks m link t) ptr (RwPointer t a)
+        (MxClear D g read s t dec edit)))))
+
+; Both directions matter. An exact raw match suffices for this branch
+; even without injectivity of the abstract key constructor. The fourth
+; word of a compact row is its loose bound, not part of its key.
+(thm RwSmallIff
+  (Pi k MsWord x MsWord y MsWord z MsWord a MsWord b MsWord c MsWord d MsWord
+    (Iff (RwSGate k x y z a b c d)
+         (And (McWordEq a k) (And (McWordEq b x) (McWordEq c y)))))
+  (fn k MsWord x MsWord y MsWord z MsWord a MsWord b MsWord c MsWord d MsWord
+    (let P (RwSGate k x y z a b c d)
+      (pair (-> P P) (-> P P) (fn h P h) (fn h P h)))))
+(thm RwArchiveIff
+  (Pi k MsWord x MsWord y MsWord z MsWord a MsWord b MsWord c MsWord d MsWord
+    (Iff (RwAGate k x y z a b c d)
+         (And (McWordEq a k) (And (McWordEq b x) (And (McWordEq c y) (McWordEq d z))))))
+  (fn k MsWord x MsWord y MsWord z MsWord a MsWord b MsWord c MsWord d MsWord
+    (let P (RwAGate k x y z a b c d)
+      (pair (-> P P) (-> P P) (fn h P h) (fn h P h)))))
+; Base cases for the link invariant. Only the sentinel is live at the
+; beginning of a generation, so even uninitialized old links are inert.
+(thm RwInitialLinks
+  (Pi m RwMemory link RwSlot s MsState
+    (-> (Pi j MsWord (-> (McLive s j) (McWordEq McZero j))) (RwLinks m link s)))
+  (fn m RwMemory link RwSlot s MsState only (Pi j MsWord (-> (McLive s j) (McWordEq McZero j)))
+      j MsWord live (McLive s j) nz (Not (McWordEq j McZero))
+    (nz (McBack McZero j (only j live)) (RwPointer s (m s j link)))))
+(thm RwEmptyBucket
+  (Pi s MsState (RwPointer s McZero))
+  (fn s MsState nz (Not (McWordEq McZero McZero)) (nz (RwId McZero) (McLive s McZero))))

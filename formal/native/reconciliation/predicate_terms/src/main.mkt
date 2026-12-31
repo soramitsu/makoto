@@ -1,0 +1,2313 @@
+// Reconstruct inner decoder predicates separately from the two lexical
+// projections. Terms are interned per decoder. Equal IDs imply equal bytes.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::byte_fields::identifier;
+use std::byte_fields::contains_word;
+use std::byte_fields::split_top_level;
+use std::byte_fields::split_ranges;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::encoded;
+use std::json_pool::load;
+use std::json_pool::text;
+use std::json_pool::tagged;
+use std::json_pool::array;
+use std::json_pool::has_tag;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+
+fn push(v: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,id);
+    Some(())
+}
+
+fn plain(t: &Table, id: usize) -> Option<Vec<u8>> uses alloc {
+    let raw = encoded(&t,id)?;
+    string(&raw,0)
+}
+
+fn numeric(t: &Table, id: usize) -> Option<u64> uses alloc {
+    let raw = encoded(&t,id)?;
+    parse_u64(&raw)
+}
+
+fn integer_id(t: &mut Table, n: u64) -> Option<usize> uses alloc {
+    let raw = digits(n)?;
+    load(&mut t,&raw)
+}
+
+fn atom(t: &mut Table, k: &[u8]) -> Option<usize> uses alloc {
+    let args: Vec<usize> = vec_new();
+    tagged(&mut t,&k,&args)
+}
+
+fn one(t: &mut Table, k: &[u8], a: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    tagged(&mut t,&k,&args)
+}
+
+fn two(t: &mut Table, k: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    tagged(&mut t,&k,&args)
+}
+
+fn three(t: &mut Table, k: &[u8], a: usize, b: usize, c: usize) -> Option<usize> uses alloc {
+    let args = [a,b,c];
+    tagged(&mut t,&k,&args)
+}
+
+fn named(t: &mut Table, k: &[u8], s: &[u8]) -> Option<usize> uses alloc {
+    let arg = text(&mut t,&s)?;
+    one(&mut t,&k,arg)
+}
+
+fn amount(t: &mut Table, k: &[u8], n: u64) -> Option<usize> uses alloc {
+    let arg = integer_id(&mut t,n)?;
+    one(&mut t,&k,arg)
+}
+
+fn lit(t: &mut Table, n: u64) -> Option<usize> uses alloc {
+    let s = digits(n)?;
+    named(&mut t,b"lit",&s)
+}
+
+fn symbol(s: &[u8]) -> bool {
+    if s.len() == 0 || (48 <= s[0] && s[0] <= 57) { return false; }
+    match identifier(&s,0) {
+        Some(span) => span.start == 0 && span.end == s.len(),
+        None => false,
+    }
+}
+
+fn external(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !symbol(&s) { return None; }
+    let name = std::source_text::replace_all(&s,b"z",b"zz")?;
+    concat(b"z",&name)
+}
+
+fn source_name(t: &mut Table, k: &[u8], s: &[u8]) -> Option<usize> uses alloc {
+    let name = external(&s)?;
+    named(&mut t,&k,&name)
+}
+
+fn slices(t: &mut Table, base: usize, high: u64, low: u64) -> Option<usize> uses alloc {
+    let hi = lit(&mut t,high)?;
+    let lo = lit(&mut t,low)?;
+    three(&mut t,b"slice",base,hi,lo)
+}
+
+fn bits(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if starts_with(&s,b"0b") && s.len() > 2 {
+        let n = std::bit_text::parse_u64(&s[2..s.len()])?;
+        return copy(&s[2..s.len()]);
+    }
+    if s.len() < 3 || s[0] != 91 || s[s.len()-1] != 93 { return None; }
+    let parts = split_ranges(&s[1..s.len()-1],b", ")?;
+    let mut out = writer();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b >= s.len() { return None; }
+        if equal(&s[a+1..b+1],b"bitone") { put(&mut out,b"1"); }
+        else if equal(&s[a+1..b+1],b"bitzero") { put(&mut out,b"0"); }
+        else if equal(&s[a+1..b+1],b"_") { put(&mut out,b"."); }
+        else { return None; }
+    }
+    finish(out)
+}
+
+fn literal_bits(t: &mut Table, raw: &[u8]) -> Option<usize> uses alloc {
+    if raw.len() == 0 || raw.len() > 64 { return None; }
+    let n = std::bit_text::parse_u64(&raw)?;
+    if n == 0 && raw.len()%4 == 0 { return amount(&mut t,b"bits_zero",raw.len() as u64); }
+    let v = concat(b"0b",&raw)?;
+    named(&mut t,b"lit",&v)
+}
+
+fn pattern(t: &mut Table, base: usize, raw: &[u8]) -> Option<usize> uses alloc {
+    let parts = std::bit_text::masked_runs(&raw)?;
+    let mut id = 0usize;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let low = parts[i][0] as usize;
+        let width = parts[i][1] as usize;
+        if low >= raw.len() || width == 0 || width > raw.len()-low { return None; }
+        let slice = slices(&mut t,base,(low+width-1) as u64,low as u64)?;
+        let expected = literal_bits(&mut t,&raw[raw.len()-low-width..raw.len()-low])?;
+        let test = two(&mut t,b"eq",slice,expected)?;
+        if i == 0 { id = test; }
+        else { id = two(&mut t,b"and",id,test)?; }
+    }
+    if parts.len() == 0 { return None; }
+    Some(id)
+}
+
+fn vmrs(t: &mut Table) -> Option<usize> uses alloc {
+    let base = named(&mut t,b"id",b"zreg")?;
+    let a = pattern(&mut t,base,b"000.")?;
+    let b = named(&mut t,b"lit",b"0b0101")?;
+    let c = pattern(&mut t,base,b"011.")?;
+    let d = named(&mut t,b"lit",b"0b1000")?;
+    let x = two(&mut t,b"eq",base,b)?;
+    let y = two(&mut t,b"eq",base,d)?;
+    let z = two(&mut t,b"or",c,y)?;
+    let tail = two(&mut t,b"or",x,z)?;
+    two(&mut t,b"or",a,tail)
+}
+
+fn sail_call(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&s,b"UInt") { return copy(b"unsigned"); }
+    if equal(&s,b"SInt") { return copy(b"signed"); }
+    if equal(&s,b"MOD") { return copy(b"mod"); }
+    if equal(&s,b"DIV") { return copy(b"div"); }
+    if equal(&s,b"LowestSetBit") { return copy(b"lowest"); }
+    if equal(&s,b"HighestSetBit") { return copy(b"highest"); }
+    if equal(&s,b"Replicate") { return copy(b"repeat"); }
+    if equal(&s,b"asl_Int") { return copy(b"asl"); }
+    if equal(&s,b"DecodeImmShift") { return copy(b"shift_tuple"); }
+    if equal(&s,b"SignExtend") { return copy(b"sign_extend"); }
+    if equal(&s,b"ZeroExtend") { return copy(b"zero_extend"); }
+    if equal(&s,b"not_bool") { return copy(b"not"); }
+    if equal(&s,b"FPDecodeRounding") { return copy(b"rounding"); }
+    if equal(&s,b"FPRoundingMode") { return copy(b"round_mode"); }
+    if equal(&s,b"DecodeRegShift") { return copy(b"reg_shift"); }
+    if equal(&s,b"DecodeRegExtend") { return copy(b"reg_extend"); }
+    if equal(&s,b"A32ExpandImm") { return copy(b"a32_imm"); }
+    if equal(&s,b"T32ExpandImm") { return copy(b"t32_imm"); }
+    if equal(&s,b"DecodeShift") { return copy(b"decode_shift"); }
+    if equal(&s,b"AdvSIMDExpandImm") { return copy(b"simd_imm"); }
+    if equal(&s,b"LSL") { return copy(b"lsl"); }
+    if equal(&s,b"A32ExpandImm_C") { return copy(b"a32_carry"); }
+    if equal(&s,b"T32ExpandImm_C") { return copy(b"t32_carry"); }
+    if equal(&s,b"FPDecodeRM") { return copy(b"fp_rm"); }
+    if equal(&s,b"not_vec") { return copy(b"not_vec"); }
+    if equal(&s,b"VFPExpandImm") { return copy(b"vfp_imm"); }
+    if equal(&s,b"EOR") { return copy(b"xor"); }
+    if equal(&s,b"DecodeBitMasks") { return copy(b"bitmasks"); }
+    if equal(&s,b"FPPointFive") { return copy(b"half"); }
+    if equal(&s,b"FPOne") { return copy(b"one"); }
+    if equal(&s,b"FPTwo") { return copy(b"two"); }
+    if equal(&s,b"Zeros") { return copy(b"zeros"); }
+    None
+}
+
+fn operator(i: usize, name: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return if name { copy(b"or") } else { copy(b" | ") }; }
+    if i == 1 { return if name { copy(b"and") } else { copy(b" & ") }; }
+    if i == 2 { return if name { copy(b"eq") } else { copy(b" == ") }; }
+    if i == 3 { return if name { copy(b"ne") } else { copy(b" != ") }; }
+    if i == 4 { return if name { copy(b"ge") } else { copy(b" >= ") }; }
+    if i == 5 { return if name { copy(b"gt") } else { copy(b" > ") }; }
+    if i == 6 { return if name { copy(b"le") } else { copy(b" <= ") }; }
+    if i == 7 { return if name { copy(b"lt") } else { copy(b" < ") }; }
+    if i == 8 { return if name { copy(b"add") } else { copy(b" + ") }; }
+    if i == 9 { return if name { copy(b"sub") } else { copy(b" - ") }; }
+    if i == 10 { return if name { copy(b"add") } else { copy(b" + ") }; }
+    if i == 11 { return if name { copy(b"mul") } else { copy(b" * ") }; }
+    if i == 12 { return if name { copy(b"shl") } else { copy(b" << ") }; }
+    if i == 13 { return if name { copy(b"concat") } else { copy(b" @ ") }; }
+    None
+}
+
+fn feature(s: &[u8]) -> bool {
+    contains_word(b"LastInITBlock CurrentInstrSet CurrentSecurityState IsInHost EL2Enabled Halted HaltingAllowed",&s)
+        || (s.len() > 4 && starts_with(&s,b"Have") && symbol(&s))
+}
+
+fn decimal(s: &[u8]) -> bool {
+    match std::byte_fields::digit_run(&s,0,10) {
+        Some(span) => span.end == s.len(),
+        None => false,
+    }
+}
+
+fn term_list(t: &mut Table, args: &[usize], op: &[u8], right: bool) -> Option<usize> uses alloc {
+    if args.len() == 0 { return None; }
+    let mut id = if right { args[args.len()-1] } else { args[0] };
+    for i in 1usize..args.len() {
+        if i >= args.len() { return None; }
+        if right {
+            id = two(&mut t,&op,args[args.len()-1-i],id)?;
+        } else {
+            id = two(&mut t,&op,id,args[i])?;
+        }
+    }
+    Some(id)
+}
+
+// A predicate uses the additional comparison, state and feature grammar.
+// Plain operand expressions retain the ordering of the execution reader.
+fn source(t: &mut Table, s: &[u8], predicate: bool, depth: usize)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    let n = s.len();
+    if depth == 0 || n == 0 || n > 8192 { return None; }
+    if predicate {
+        if equal(&s,b"ConditionPassed()") { return atom(&mut t,b"condition"); }
+        if equal(&s,b"HaveFP16Ext()") { return named(&mut t,b"bool",b"true"); }
+        if equal(&s,b"vmrs(reg)") { return vmrs(&mut t); }
+        if equal(&s,b"PSTATE.EL") { return named(&mut t,b"state",b"EL"); }
+        if equal(&s,b"HCR_EL2[TGE]") || equal(&s,b"SCTLR_EL1[UMA]") { return named(&mut t,b"state",&s); }
+        if equal(&s,b"UInt(PSTATE.EL)") {
+            let value = named(&mut t,b"state",b"EL")?;
+            return one(&mut t,b"unsigned",value);
+        }
+        if starts_with(&s,b"pattern(") && n > 10 && s[n-1] == 41 && find(&s,b"]",8) == n-2 {
+            let mid = find(&s,b", [",8);
+            if mid <= 8 || mid >= n-3 { return None; }
+            let base = source(&mut t,&s[8..mid],false,depth-1)?;
+            let raw = bits(&s[mid+2..n-1])?;
+            return pattern(&mut t,base,&raw);
+        }
+        if n > 2 && ends_with(&s,b"()") && feature(&s[0..n-2]) {
+            return source_name(&mut t,b"state",&s[0..n-2]);
+        }
+        if let Some(pair) = full_match(&s,b"@w@()[@w@]") {
+            if pair.len() != 2 { return None; }
+            let k = external(&pair[0])?;
+            let name = text(&mut t,&k)?;
+            let field = text(&mut t,&pair[1])?;
+            return two(&mut t,b"get",name,field);
+        }
+    }
+    if equal(&s,b"undefined") || equal(&s,b"__UNKNOWN_integer()") { return atom(&mut t,b"undefined"); }
+    if equal(&s,b"negate(1)") { return named(&mut t,b"lit",b"-1"); }
+    if equal(&s,b"PSTATE.C") { return atom(&mut t,b"carry"); }
+    if equal(&s,b"'t") { return named(&mut t,b"id",b"zt"); }
+    if equal(&s,b"[registers[n]]") {
+        let a = named(&mut t,b"id",b"zregisters")?;
+        let b = named(&mut t,b"id",b"zn")?;
+        return two(&mut t,b"dynamic_bit",a,b);
+    }
+    if equal(&s,b"(8 << 3)") && !predicate { return lit(&mut t,64); }
+    if equal(&s,b"Rt + 1") && !predicate {
+        let a = named(&mut t,b"id",b"zRt")?;
+        let b = lit(&mut t,1)?;
+        return two(&mut t,b"add_bits",a,b);
+    }
+    if equal(&s,b"true") || equal(&s,b"false") { return named(&mut t,b"bool",&s); }
+    if equal(&s,b"InITBlock()") { return atom(&mut t,b"in_it"); }
+    if equal(&s,b"FPCR_read()") { return atom(&mut t,b"fpcr"); }
+    if equal(&s,b"FPSCR_read()") { return atom(&mut t,b"fpscr"); }
+    if starts_with(&s,b"first ") || starts_with(&s,b"second ") {
+        let i = find(&s,b" ",0);
+        if i >= n { return None; }
+        let term = source(&mut t,&s[i+1..n],false,depth-1)?;
+        return one(&mut t,&s[0..i],term);
+    }
+    if starts_with(&s,b"if ") {
+        let yes = find(&s,b" then ",0);
+        if yes <= 3 || yes >= n || n-yes <= 6 { return None; }
+        let no = find(&s,b" else ",yes+6);
+        if no <= yes+6 || no >= n || n-no <= 6 { return None; }
+        let a = source(&mut t,&s[yes+6..no],false,depth-1)?;
+        let b = source(&mut t,&s[no+6..n],false,depth-1)?;
+        return two(&mut t,b"writes",a,b);
+    }
+    if symbol(&s) { return source_name(&mut t,b"id",&s); }
+    if decimal(&s) || (n > 1 && s[0] == 45 && decimal(&s[1..n])) { return named(&mut t,b"lit",&s); }
+    if n > 2 && starts_with(&s,b"0b") && decimal(&s[2..n]) { return literal_bits(&mut t,&s[2..n]); }
+    for i in 0usize..14 {
+        if !predicate && i >= 4 && i <= 8 { continue; }
+        let token = operator(i,false)?;
+        if find(&s,&token,0) == n { continue; }
+        let chunks = split_top_level(&s,&token)?;
+        if chunks.len() < 2 { continue; }
+        let nested = predicate && i <= 8;
+        if !nested && chunks.len() != 2 { return None; }
+        let op = operator(i,true)?;
+        let mut ids: Vec<usize> = vec_new();
+        for j in 0usize..chunks.len() {
+            if j >= chunks.len() { return None; }
+            let a = chunks[j].start;
+            let b = chunks[j].end;
+            if a >= b || b > s.len() { return None; }
+            let id = source(&mut t,&s[a..b],nested,depth-1)?;
+            push(&mut ids,id)?;
+        }
+        return term_list(&mut t,&ids,&op,i < 2);
+    }
+    if n < 3 { return None; }
+    if s[0] == 40 && s[n-1] == 41 { return source(&mut t,&s[1..n-1],predicate,depth-1); }
+    if s[n-1] == 93 {
+        if let Some(pair) = full_match(&s,b"[@w@[@d@]]") {
+            if pair.len() != 2 { return None; }
+            let name = source_name(&mut t,b"id",&pair[0])?;
+            let index = integer_id(&mut t,parse_u64(&pair[1])?)?;
+            return two(&mut t,b"bit",name,index);
+        }
+        let p = find(&s,b"[",0);
+        let q = find(&s,b" .. ",0);
+        if p >= q || q >= n || n-q <= 5 { return None; }
+        let name = source_name(&mut t,b"id",&s[0..p])?;
+        let high = source(&mut t,&s[p+1..q],false,depth-1)?;
+        let low = source(&mut t,&s[q+4..n-1],false,depth-1)?;
+        return three(&mut t,b"slice",name,high,low);
+    }
+    let open = find(&s,b"(",0);
+    if open >= n-1 || s[n-1] != 41 { return None; }
+    if predicate && contains_word(b"not_bool BitCount IsZero IsFeatureImplemented HaveEL",&s[0..open]) {
+        let arg = source(&mut t,&s[open+1..n-1],true,depth-1)?;
+        if equal(&s[0..open],b"not_bool") { return one(&mut t,b"not",arg); }
+        if equal(&s[0..open],b"BitCount") { return one(&mut t,b"pop",arg); }
+        if equal(&s[0..open],b"IsZero") { return one(&mut t,b"iszero",arg); }
+        if equal(&s[0..open],b"HaveEL") { return one(&mut t,b"el",arg); }
+        return one(&mut t,b"feature",arg);
+    }
+    if let Some(nums) = full_match(&s,b"DIV(@d@, @d@)") {
+        if nums.len() != 2 { return None; }
+        let a = parse_u64(&nums[0])?;
+        let b = parse_u64(&nums[1])?;
+        if b == 0 { return None; }
+        return lit(&mut t,a/b);
+    }
+    if let Some(num) = full_match(&s,b"Zeros(@d@)") {
+        if num.len() != 1 { return None; }
+        return amount(&mut t,b"bits_zero",parse_u64(&num[0])?);
+    }
+    let key = sail_call(&s[0..open])?;
+    let args = split_top_level(&s[open+1..n-1],b", ")?;
+    let mut ids: Vec<usize> = vec_new();
+    for j in 0usize..args.len() {
+        if j >= args.len() { return None; }
+        let a = args[j].start;
+        let b = args[j].end;
+        if a >= b || b > n-1-open { return None; }
+        let id = source(&mut t,&s[open+1+a..open+1+b],false,depth-1)?;
+        push(&mut ids,id)?;
+    }
+    tagged(&mut t,&key,&ids)
+}
+
+fn equality(t: &mut Table, left: &[u8], right: &[u8]) -> Option<usize> uses alloc {
+    let base = source(&mut t,&left,false,64)?;
+    if starts_with(&right,b"[") {
+        let raw = bits(&right)?;
+        if find(&raw,b".",0) < raw.len() { return pattern(&mut t,base,&raw); }
+        return None;
+    }
+    let expected = source(&mut t,&right,false,64)?;
+    two(&mut t,b"eq",base,expected)
+}
+
+fn clause(t: &mut Table, s: &[u8]) -> Option<usize> uses alloc {
+    if let Some(parts) = full_match(&s,b"@w@ in {@*@}") {
+        if parts.len() != 2 { return None; }
+        let key = source_name(&mut t,b"id",&parts[0])?;
+        let items = split_ranges(&parts[1],b", ")?;
+        let mut tests: Vec<usize> = vec_new();
+        for i in 0usize..items.len() {
+            if i >= items.len() || parts.len() != 2 { return None; }
+            let a = items[i].start;
+            let b = items[i].end;
+            if a >= b || b > parts[1].len() || !decimal(&parts[1][a..b]) { return None; }
+            let n = named(&mut t,b"lit",&parts[1][a..b])?;
+            let id = two(&mut t,b"eq",key,n)?;
+            push(&mut tests,id)?;
+        }
+        return term_list(&mut t,&tests,b"or",false);
+    }
+    if let Some(parts) = full_match(&s,b"is_VL(@d@)") {
+        if parts.len() != 1 || !contains_word(b"128 256 512 1024 2048",&parts[0]) { return None; }
+        return named(&mut t,b"bool",b"true");
+    }
+    source(&mut t,&s,true,64)
+}
+
+fn constraint(t: &mut Table, s: &[u8]) -> Option<usize> uses alloc {
+    let n = s.len();
+    if n < 13 || !starts_with(&s,b"constraint(") || s[n-1] != 41 { return None; }
+    let extra = s[11] == 40 && s[n-2] == 41;
+    let left = if extra { 12usize } else { 11usize };
+    let right = if extra { n-2 } else { n-1 };
+    if left >= right || right > n { return None; }
+    let body = std::source_text::replace_all(&s[left..right],b"'",b"")?;
+    let parts = split_top_level(&body,b" & ")?;
+    let mut tests: Vec<usize> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > body.len() { return None; }
+        let v = clause(&mut t,&body[a..b])?;
+        push(&mut tests,v)?;
+    }
+    term_list(&mut t,&tests,b"and",true)
+}
+
+fn predicate(t: &mut Table, d: &[u8], pos: usize) -> Option<usize> uses alloc {
+    if pos >= d.len() { return None; }
+    if d[pos] == 91 {
+        let x = string(&d,item(&d,pos,0))?;
+        let y = string(&d,item(&d,pos,1))?;
+        return equality(&mut t,&x,&y);
+    }
+    let s = string(&d,pos)?;
+    if starts_with(&s,b"constraint(") { return constraint(&mut t,&s); }
+    source(&mut t,&s,true,64)
+}
+
+fn terms(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let mut t = table();
+        let term = predicate(&mut t,&d,offsets[i])?;
+        let value = encoded(&t,term)?;
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Flow {
+    doc: Vec<u8>,
+    widths: usize,
+    writes: usize,
+    paths: Vec<usize>,
+    lines: Vec<usize>,
+}
+
+fn flow(doc: Vec<u8>) -> Option<Flow> uses alloc {
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 4 { return None; }
+    let widths = parts[0];
+    let writes = parts[1];
+    let paths = array_offsets(&doc,parts[2])?;
+    let lines = array_offsets(&doc,parts[3])?;
+    if paths.len() != lines.len() { return None; }
+    Some(Flow { doc:doc, widths:widths, writes:writes, paths:paths, lines:lines })
+}
+
+fn field(p: &Flow, key: &[u8]) -> usize {
+    std::json::field(&p.doc,p.writes,&key)
+}
+
+fn code(p: &Flow, point: usize) -> Option<Vec<u8>> uses alloc {
+    if point >= p.lines.len() { return None; }
+    string(&p.doc,p.lines[point])
+}
+
+fn name_at(p: &Flow, pos: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&p.doc,item(&p.doc,pos,i))
+}
+
+fn line_at(p: &Flow, pos: usize) -> Option<usize> {
+    let k = unsigned(&p.doc,item(&p.doc,pos,0))?;
+    if k >= p.lines.len() as u64 { return None; }
+    Some(k as usize)
+}
+
+fn before(p: &Flow, key: &[u8], line: usize) -> Option<Vec<usize>> uses alloc {
+    let pos = field(&p,&key);
+    let rows = array_offsets(&p.doc,item(&p.doc,pos,0))?;
+    if rows.len() == 0 || line_at(&p,rows[rows.len()-1])? >= line { return None; }
+    if starts_with(&key,b"zghz3") && find(&key,b".",0) == key.len() {
+        let refresh = array_offsets(&p.doc,item(&p.doc,pos,1))?;
+        let decl = array_offsets(&p.doc,item(&p.doc,pos,2))?;
+        let first = line_at(&p,rows[0])?;
+        if decl.len() == 1 && first > 0 && line_at(&p,decl[0])? == first-1 {
+            let ty = name_at(&p,decl[0],1)?;
+            if equal(&ty,b"struct zFPCRType") {
+                let v = name_at(&p,rows[0],2)?;
+                if refresh.len() != 0 || rows.len() != 1
+                    || (!equal(&v,b"zFPCR_read(UNIT)") && !equal(&v,b"zFPSCR_read(UNIT)")) { return None; }
+                return Some(rows);
+            }
+        }
+        if refresh.len() != 1 || line_at(&p,refresh[0])? >= first { return None; }
+    }
+    Some(rows)
+}
+
+fn single(p: &Flow, key: &[u8], point: usize, expected: &[u8]) -> Option<usize> uses alloc {
+    let rows = before(&p,&key,point)?;
+    if rows.len() != 1 { return None; }
+    let op = name_at(&p,rows[0],1)?;
+    if !equal(&op,&expected) { return None; }
+    Some(rows[0])
+}
+
+fn paired(p: &Flow, left: usize, right: usize) -> Option<usize> uses alloc {
+    if left >= p.paths.len() || right >= p.paths.len() { return None; }
+    let a = array_offsets(&p.doc,p.paths[left])?;
+    let b = array_offsets(&p.doc,p.paths[right])?;
+    if a.len() != b.len() || a.len() == 0 { return None; }
+    let last = a.len()-1;
+    for i in 0usize..last {
+        if i >= a.len() || i >= b.len() || !std::json_value::same(&p.doc,a[i],b[i]) { return None; }
+    }
+    if last >= a.len() || last >= b.len() { return None; }
+    let x = a[last];
+    let y = b[last];
+    for i in 0usize..2 {
+        if !std::json_value::same(&p.doc,item(&p.doc,x,i),item(&p.doc,y,i)) { return None; }
+    }
+    if !std::json_value::boolean(&p.doc,item(&p.doc,x,2))?
+        || std::json_value::boolean(&p.doc,item(&p.doc,y,2))? { return None; }
+    Some(x)
+}
+
+fn control_point(p: &Flow, test: usize) -> Option<usize> {
+    let n = unsigned(&p.doc,item(&p.doc,test,1))?;
+    if n >= p.lines.len() as u64 { return None; }
+    Some(n as usize)
+}
+
+fn literal_number(t: &Table, id: usize) -> Option<u64> uses alloc {
+    if !has_tag(&t,id,b"lit") { return None; }
+    let s = plain(&t,get(&t,id,1)?)?;
+    parse_u64(&s)
+}
+
+fn width(p: &Flow, t: &Table, id: usize, depth: usize) -> Option<u64> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = plain(&t,get(&t,id,0)?)?;
+    let x = get(&t,id,1)?;
+    if equal(&op,b"id") {
+        let name = plain(&t,x)?;
+        return unsigned(&p.doc,std::json::field(&p.doc,p.widths,&name));
+    }
+    if equal(&op,b"state") {
+        let key = plain(&t,x)?;
+        if equal(&key,b"EL") { return Some(2); }
+        return None;
+    }
+    if equal(&op,b"bit") || equal(&op,b"not_vec") { return Some(1); }
+    if equal(&op,b"bits_zero") { return numeric(&t,x); }
+    if equal(&op,b"lit") {
+        let raw = plain(&t,x)?;
+        if raw.len() <= 2 || !starts_with(&raw,b"0b") { return None; }
+        return Some((raw.len()-2) as u64);
+    }
+    if equal(&op,b"concat") {
+        let a = width(&p,&t,x,depth-1)?;
+        let b = width(&p,&t,get(&t,id,2)?,depth-1)?;
+        if a > 64 || b > 64-a { return None; }
+        return Some(a+b);
+    }
+    if equal(&op,b"slice") {
+        let hi = literal_number(&t,get(&t,id,2)?)?;
+        let lo = literal_number(&t,get(&t,id,3)?)?;
+        if hi < lo || hi >= 64 { return None; }
+        return Some(hi-lo+1);
+    }
+    if equal(&op,b"xor") || equal(&op,b"add_bits") { return width(&p,&t,x,depth-1); }
+    if equal(&op,b"sign_extend") || equal(&op,b"zero_extend") { return literal_number(&t,get(&t,id,2)?); }
+    None
+}
+
+fn temporary(s: &[u8]) -> bool {
+    if equal(&s,b"ztup__0") || equal(&s,b"ztup__1") { return true; }
+    if s.len() <= 5 { return false; }
+    if starts_with(&s,b"zgaz3") || starts_with(&s,b"zgsz3") || starts_with(&s,b"zghz3") {
+        return decimal(&s[5..s.len()]);
+    }
+    false
+}
+
+fn internal(s: &[u8]) -> bool uses alloc {
+    if let Some(_) = full_match(&s,b"zp@d@z3shadowz3@d@") { return true; }
+    if let Some(_) = full_match(&s,b"zp@d@z3") { return true; }
+    if let Some(_) = full_match(&s,b"zb__@d@") { return true; }
+    if let Some(_) = full_match(&s,b"zuz3@d@") { return true; }
+    false
+}
+
+fn binder(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !symbol(&s) || !starts_with(&s,b"z") { return None; }
+    let k = std::source_text::find_last(&s,b"shadowz3");
+    if k > 1 && k < s.len() && s.len()-k > 8 && decimal(&s[k+8..s.len()]) {
+        return copy(&s[0..k]);
+    }
+    copy(&s)
+}
+
+fn constant(t: &mut Table, s: &[u8]) -> Option<usize> uses alloc {
+    if s.len() > 2 && starts_with(&s,b"0x") {
+        let n = std::hex::parse_u64(&s[2..s.len()])?;
+        if s.len() > 18 { return None; }
+        let count = 4*(s.len()-2);
+        if n == 0 { return amount(&mut t,b"bits_zero",count as u64); }
+        let mut out = writer();
+        put(&mut out,b"0b");
+        for i in 0usize..count {
+            if i >= count || count > 64 { return None; }
+            if ((n >> ((count-i-1) as u32))&1) == 0 { put(&mut out,b"0"); }
+            else { put(&mut out,b"1"); }
+        }
+        let raw = finish(out)?;
+        return named(&mut t,b"lit",&raw);
+    }
+    if equal(&s,b"0b00000") { return amount(&mut t,b"bits_zero",5); }
+    if s.len() > 2 && starts_with(&s,b"0b") { return literal_bits(&mut t,&s[2..s.len()]); }
+    if decimal(&s) || (s.len() > 1 && s[0] == 45 && decimal(&s[1..s.len()])) {
+        return named(&mut t,b"lit",&s);
+    }
+    None
+}
+
+fn scratch_path(p: &Flow, row: usize, index: usize, seen: &[usize]) -> Option<usize> uses alloc {
+    let line = line_at(&p,row)?;
+    if line >= p.paths.len() { return None; }
+    let tests = array_offsets(&p.doc,p.paths[line])?;
+    let mut misses = 0usize;
+    let mut selected = 0usize;
+    for j in 0usize..tests.len() {
+        if j >= tests.len() { return None; }
+        let id = tests[j];
+        let pc = control_point(&p,id)?;
+        let raw = code(&p,pc)?;
+        if !starts_with(&raw,b"@unless ") { continue; }
+        if std::json_value::boolean(&p.doc,item(&p.doc,id,2))? {
+            if selected != 0 { return None; }
+            selected = id;
+        } else {
+            if misses >= seen.len() { return None; }
+            let a = item(&p.doc,id,0);
+            let b = item(&p.doc,seen[misses],0);
+            if !std::json_value::same(&p.doc,a,b) { return None; }
+            misses += 1;
+        }
+    }
+    if misses != index || (index < 4) != (selected != 0) { return None; }
+    Some(selected)
+}
+
+fn boolean_cases(p: &Flow, rows: &[usize]) -> Option<bool> uses alloc {
+    if rows.len() != 5 { return Some(false); }
+    for i in 0usize..5 {
+        if i >= rows.len() { return None; }
+        let s = name_at(&p,rows[i],2)?;
+        if (i < 4 && !equal(&s,b"true")) || (i == 4 && !equal(&s,b"false")) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn alternative(p: &Flow, rows: &[usize]) -> Option<Vec<usize>> uses alloc {
+    if rows.len() != 5 { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..5 {
+        if i >= rows.len() { return None; }
+        let edge = scratch_path(&p,rows[i],i,&seen)?;
+        if i < 4 { push(&mut seen,edge)?; }
+    }
+    Some(seen)
+}
+
+fn restriction(p: &Flow, key: &[u8], point: usize) -> Option<usize> uses alloc {
+    let records = field(&p,&key);
+    let rows = array_offsets(&p.doc,item(&p.doc,records,0))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = rows[rows.len()-i-1];
+        if line_at(&p,id)? >= point { continue; }
+        let op = name_at(&p,id,1)?;
+        if !equal(&op,b"=") { return None; }
+        return Some(id);
+    }
+    None
+}
+
+fn packed(t: &mut Table, terms: &[usize]) -> Option<usize> uses alloc {
+    if terms.len() == 1 { return Some(terms[0]); }
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let id = terms[i];
+        if has_tag(&t,id,b"writes") {
+            let count = length(&t,id)?;
+            if count < 2 { return None; }
+            for j in 1usize..count {
+                let child = get(&t,id,j)?;
+                push(&mut ids,child)?;
+            }
+        } else { push(&mut ids,id)?; }
+    }
+    if ids.len() == 0 { return None; }
+    tagged(&mut t,b"writes",&ids)
+}
+
+fn register(t: &mut Table, p: &Flow, s: &[u8], line: usize) -> Option<usize> uses alloc {
+    if equal(&s,b"z_get_HCR_EL2_Type_TGE(zHCR_EL2)") { return named(&mut t,b"state",b"HCR_EL2[TGE]"); }
+    if equal(&s,b"z_get_HCR_EL2_Type_E2H(zHCR_EL2)") { return named(&mut t,b"state",b"HCR_EL2[E2H]"); }
+    if equal(&s,b"z_get_HCRX_EL2_Type_MSCEn(zHCRX_EL2)") { return named(&mut t,b"state",b"HCRX_EL2[MSCEn]"); }
+    if equal(&s,b"z_get_SCTLR_EL1_Type_MSCEn(zSCTLR_EL1)") { return named(&mut t,b"state",b"SCTLR_EL1[MSCEn]"); }
+    if equal(&s,b"z_get_SCTLR_EL2_Type_MSCEn(zSCTLR_EL2)") { return named(&mut t,b"state",b"SCTLR_EL2[MSCEn]"); }
+    if equal(&s,b"z_get_SCTLR_EL1_Type_UMA(zSCTLR_EL1)") { return named(&mut t,b"state",b"SCTLR_EL1[UMA]"); }
+    let fp = starts_with(&s,b"z_get_FPSCR_Type_");
+    if !fp && !starts_with(&s,b"z_get_EDSCR_Type_") { return None; }
+    if s.len() < 18 { return None; }
+    let pair = full_match(&s[17..s.len()],b"@w@(@w@)")?;
+    if pair.len() != 2 { return None; }
+    let rows = array_offsets(&p.doc,item(&p.doc,field(&p,&pair[1]),0))?;
+    if rows.len() != 1 || line_at(&p,rows[0])? >= line { return None; }
+    let op = name_at(&p,rows[0],1)?;
+    if !equal(&op,b"=") { return None; }
+    let raw = name_at(&p,rows[0],2)?;
+    let name = if fp { copy(b"zFPSCR_read__1")? } else { copy(b"zEDSCR_read")? };
+    let expected = concat(&name,b"(UNIT)")?;
+    if !equal(&raw,&expected) { return None; }
+    let key = text(&mut t,&name)?;
+    let attr = text(&mut t,&pair[0])?;
+    two(&mut t,b"get",key,attr)
+}
+
+fn is_scale(p: &Flow, s: &[u8], line: usize) -> bool uses alloc {
+    let row = match single(&p,&s,line,b"COPY(sail_int)") { Some(i) => i, None => { return false; }, };
+    let key = match name_at(&p,row,2) { Some(x) => x, None => { return false; }, };
+    let pos = field(&p,&key);
+    let rows = match array_offsets(&p.doc,item(&p.doc,pos,0)) { Some(x) => x, None => { return false; }, };
+    if rows.len() != 3 { return false; }
+    let raw = match name_at(&p,rows[0],2) { Some(x) => x, None => { return false; }, };
+    let a = match line_at(&p,rows[0]) { Some(i) => i, None => { return false; }, };
+    let b = match line_at(&p,row) { Some(i) => i, None => { return false; }, };
+    a < b && equal(&raw,b"zinit_scale")
+}
+
+fn binary_op(token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&token,b"==") || equal(&token,b"eq_int") || starts_with(&token,b"eq_z") { return copy(b"eq"); }
+    if equal(&token,b"!=") || contains_word(b"zneq_int zneq_anyzIEInstrSetz5zK zneq_anyzIESecurityStatez5zK zneq_anyzIEMemOpz5zK",&token) {
+        return copy(b"ne");
+    }
+    if equal(&token,b"<") || equal(&token,b"lt") { return copy(b"lt"); }
+    if equal(&token,b"<=") || equal(&token,b"lteq") { return copy(b"le"); }
+    if equal(&token,b">") || equal(&token,b"gt") { return copy(b"gt"); }
+    if equal(&token,b">=") || equal(&token,b"gteq") { return copy(b"ge"); }
+    if equal(&token,b"+") { return copy(b"add"); }
+    if equal(&token,b"^") { return copy(b"xor"); }
+    if equal(&token,b"shl_mach_int") { return copy(b"shl"); }
+    None
+}
+
+fn write_op(k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&k,b"zDecodeImmShift") { return copy(b"shift_tuple"); }
+    if equal(&k,b"zDecodeBitMasks") { return copy(b"bitmasks"); }
+    if equal(&k,b"UNDEFINED(lbits)") { return copy(b"undefined_bits"); }
+    if equal(&k,b"zZeros") { return copy(b"zeros"); }
+    if equal(&k,b"add_int") { return copy(b"add"); }
+    if equal(&k,b"sub_int") { return copy(b"sub"); }
+    if equal(&k,b"mult_int") { return copy(b"mul"); }
+    if equal(&k,b"ediv_int") || equal(&k,b"zfdiv_int") { return copy(b"div"); }
+    if equal(&k,b"sail_unsigned") { return copy(b"unsigned"); }
+    if equal(&k,b"sail_signed") { return copy(b"signed"); }
+    if equal(&k,b"zHighestSetBit") { return copy(b"highest"); }
+    if equal(&k,b"zLowestSetBit") { return copy(b"lowest"); }
+    if equal(&k,b"zBitCount") { return copy(b"pop"); }
+    if equal(&k,b"z_shl_int_general") || equal(&k,b"shl_int") { return copy(b"shl"); }
+    if equal(&k,b"vector_subrange_lbits") { return copy(b"slice"); }
+    if equal(&k,b"sign_extend") || equal(&k,b"zero_extend") { return copy(&k); }
+    None
+}
+
+fn short_circuit(p: &Flow, rows: &[usize], key: &[u8]) -> Option<(usize,bool)> uses alloc {
+    if rows.len() != 2 || (!starts_with(&key,b"zgsz3") && !starts_with(&key,b"zgaz3")) { return None; }
+    let a = line_at(&p,rows[0])?;
+    let b = line_at(&p,rows[1])?;
+    let guard = paired(&p,a,b)?;
+    let temp = name_at(&p,guard,0)?;
+    let first = name_at(&p,rows[0],2)?;
+    let second = name_at(&p,rows[1],2)?;
+    if starts_with(&temp,b"zgsz3") {
+        if equal(&first,b"true") && equal(&second,b"false") { return Some((guard,true)); }
+        return None;
+    }
+    if equal(&first,b"true") { return Some((guard,true)); }
+    if equal(&second,b"false") { return Some((guard,false)); }
+    None
+}
+
+// Follow a temporary only through writes earlier than the read site.
+// Named locals stop expansion until their source definition is matched.
+fn resolve(t: &mut Table, p: &Flow, op: &[u8], s: &[u8], point: usize, owner: &[u8], depth: usize)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    let n = s.len();
+    if depth == 0 || n == 0 || point > p.lines.len() { return None; }
+    if equal(&op,b"test") {
+        if let Some(pair) = full_match(&s,b"@w@=@w@") {
+            if pair.len() != 2 { return None; }
+            let left = named(&mut t,b"id",&pair[0])?;
+            let right = named(&mut t,b"id",&pair[1])?;
+            return two(&mut t,b"eq",left,right);
+        }
+    } else if equal(&op,b"constraint") {
+        let row = restriction(&p,&s,point)?;
+        let raw = name_at(&p,row,2)?;
+        let line = line_at(&p,row)?;
+        let v = resolve(&mut t,&p,b"=",&raw,line,b"guard",depth-1)?;
+        if !has_tag(&t,v,b"constraint") { return None; }
+        return Some(v);
+    } else if equal(&op,b"CONVERT_OF(lbits, fbits)") {
+        let xs = full_match(&s,b"@w@, UINT64_C(@d@) , true")?;
+        if xs.len() != 2 { return None; }
+        let v = resolve(&mut t,&p,b"=",&xs[0],point,&owner,depth-1)?;
+        if width(&p,&t,v,64)? != parse_u64(&xs[1])? { return None; }
+        return Some(v);
+    } else if !equal(&op,b"=") && !equal(&op,b"CONVERT_OF(sail_int, mach_int)")
+        && !equal(&op,b"COPY(sail_int)") && !equal(&op,b"z__id") && !equal(&op,b"tree") {
+        let tag = write_op(&op)?;
+        let parts = split_top_level(&s,b", ")?;
+        let mut ids: Vec<usize> = vec_new();
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let a = parts[i].start;
+            let b = parts[i].end;
+            if a >= b || b > s.len() { return None; }
+            let v = resolve(&mut t,&p,b"=",&s[a..b],point,&owner,depth-1)?;
+            push(&mut ids,v)?;
+        }
+        return tagged(&mut t,&tag,&ids);
+    }
+    if equal(&s,&owner) { return atom(&mut t,b"self"); }
+    if equal(&op,b"tree") || temporary(&s) || (internal(&s) && field(&p,&s) < p.doc.len()) {
+        let rows = before(&p,&s,point)?;
+        if boolean_cases(&p,&rows)? {
+            let guards = alternative(&p,&rows)?;
+            let mut ids: Vec<usize> = vec_new();
+            for i in 0usize..guards.len() {
+                if i >= guards.len() { return None; }
+                let name = name_at(&p,guards[i],0)?;
+                let line = control_point(&p,guards[i])?;
+                let v = resolve(&mut t,&p,b"test",&name,line,b"guard",depth-1)?;
+                push(&mut ids,v)?;
+            }
+            return term_list(&mut t,&ids,b"or",true);
+        }
+        if let Some(pair) = short_circuit(&p,&rows,&s) {
+            let name = name_at(&p,pair.0,0)?;
+            let at = control_point(&p,pair.0)?;
+            let a = resolve(&mut t,&p,b"=",&name,at,&s,depth-1)?;
+            if starts_with(&name,b"zgsz3") { return Some(a); }
+            let choice = if pair.1 { 1usize } else { 0usize };
+            if choice >= rows.len() { return None; }
+            let row = rows[choice];
+            let code = name_at(&p,row,1)?;
+            let raw = name_at(&p,row,2)?;
+            let b = resolve(&mut t,&p,&code,&raw,line_at(&p,row)?,&s,depth-1)?;
+            if pair.1 { return two(&mut t,b"or",a,b); }
+            return two(&mut t,b"and",a,b);
+        }
+        if rows.len() == 2 {
+            let a = name_at(&p,rows[0],2)?;
+            let b = name_at(&p,rows[1],2)?;
+            if equal(&a,b"UINT64_C(0b0)") && starts_with(&b,b"update_fbits(") {
+                let pair = full_match(&b,b"update_fbits(@w@, INT64_C(0), @w@)")?;
+                if pair.len() != 2 || !equal(&s,&pair[0]) { return None; }
+                return resolve(&mut t,&p,b"=",&pair[1],line_at(&p,rows[1])?,&s,depth-1);
+            }
+        }
+        let mut ids: Vec<usize> = vec_new();
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let row = rows[i];
+            let code = name_at(&p,row,1)?;
+            let raw = name_at(&p,row,2)?;
+            let id = resolve(&mut t,&p,&code,&raw,line_at(&p,row)?,&s,depth-1)?;
+            push(&mut ids,id)?;
+        }
+        return packed(&mut t,&ids);
+    }
+    if equal(&s,b"zPSTATE.zC") { return atom(&mut t,b"carry"); }
+    if equal(&s,b"zFPCR_read(UNIT)") { return atom(&mut t,b"fpcr"); }
+    if equal(&s,b"zFPSCR_read(UNIT)") { return atom(&mut t,b"fpscr"); }
+    if starts_with(&s,b"CONVERT_OF(fbits, lbits)(") || starts_with(&s,b"CONVERT_OF(fbits, sbits)(")
+        || starts_with(&s,b"CONVERT_OF(sbits, lbits)(") {
+        let begin = find(&s,b")(",0);
+        if begin >= n || n-begin <= 9 || !ends_with(&s,b", true)") { return None; }
+        return resolve(&mut t,&p,b"=",&s[begin+2..n-7],point,&owner,depth-1);
+    }
+    if n > 6 && (ends_with(&s,b".ztup0") || ends_with(&s,b".ztup1")) {
+        let first = s[n-1] == 48;
+        if field(&p,&s) < p.doc.len() {
+            if !first {
+                let base = concat(&s[0..n-6],b".ztup0")?;
+                let rows = array_offsets(&p.doc,item(&p.doc,field(&p,&base),0))?;
+                if rows.len() != 1 { return None; }
+            }
+            return resolve(&mut t,&p,b"tree",&s,point,b"",depth-1);
+        }
+        let term = resolve(&mut t,&p,b"tree",&s[0..n-6],point,b"",depth-1)?;
+        if first { return one(&mut t,b"first",term); }
+        return one(&mut t,b"second",term);
+    }
+    if equal(&s,b"zPSTATE.zEL") { return named(&mut t,b"state",b"EL"); }
+    if equal(&s,b"zConditionPassed(UNIT)") { return atom(&mut t,b"condition"); }
+    if equal(&s,b"zInITBlock(UNIT)") { return atom(&mut t,b"in_it"); }
+    if equal(&s,b"zIsHCRXEL2Enabled(UNIT)") { return named(&mut t,b"state",b"zIsHCRXEL2Enabled"); }
+    if equal(&s,b"true") || equal(&s,b"false") { return named(&mut t,b"bool",&s); }
+    if symbol(&s) {
+        let name = binder(&s)?;
+        return named(&mut t,b"id",&name);
+    }
+    if starts_with(&s,b"z_get_") { return register(&mut t,&p,&s,point); }
+    if let Some(args) = full_match(&s,b"CONVERT_OF(mach_int, sail_int)(@w@)") {
+        if args.len() != 1 { return None; }
+        return resolve(&mut t,&p,b"=",&args[0],point,&owner,depth-1);
+    }
+    if let Some(parts) = full_match(&s,b"(safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)))") {
+        if parts.len() != 3 { return None; }
+        let a = resolve(&mut t,&p,b"=",&parts[1],point,&owner,depth-1)?;
+        let count = parse_u64(&parts[0])?;
+        let low = parse_u64(&parts[2])?;
+        if count == 0 || count > 64 || low > 64-count || low+count > width(&p,&t,a,64)? { return None; }
+        return slices(&mut t,a,low+count-1,low);
+    }
+    if let Some(parts) = full_match(&s,b"(UINT64_C(1) & (@w@ >> INT64_C(@d@)))") {
+        if parts.len() != 2 { return None; }
+        let base = resolve(&mut t,&p,b"=",&parts[0],point,&owner,depth-1)?;
+        let n = parse_u64(&parts[1])?;
+        if n >= width(&p,&t,base,64)? { return None; }
+        let k = integer_id(&mut t,n)?;
+        return two(&mut t,b"bit",base,k);
+    }
+    if let Some(parts) = full_match(&s,b"(UINT64_C(1) & (@w@ >> @w@))") {
+        if parts.len() != 2 { return None; }
+        let a = resolve(&mut t,&p,b"=",&parts[0],point,&owner,depth-1)?;
+        let b = resolve(&mut t,&p,b"=",&parts[1],point,&owner,depth-1)?;
+        return two(&mut t,b"dynamic_bit",a,b);
+    }
+    if let Some(parts) = full_match(&s,b"(@*@ << @d@) | @l@") {
+        if parts.len() != 3 { return None; }
+        let a = resolve(&mut t,&p,b"=",&parts[0],point,&owner,depth-1)?;
+        let b = resolve(&mut t,&p,b"=",&parts[2],point,&owner,depth-1)?;
+        if width(&p,&t,b,64)? != parse_u64(&parts[1])? { return None; }
+        return two(&mut t,b"concat",a,b);
+    }
+    if n < 3 || s[n-1] != 41 { return None; }
+    if s[0] == 40 {
+        let operands = split_top_level(&s[1..n-1],b" ")?;
+        if operands.len() != 3 { return None; }
+        let first = operands[0].end;
+        let last = operands[2].start;
+        if first >= last || last >= n-1 || last-first <= 2 { return None; }
+        let key = binary_op(&s[first+2..last])?;
+        let a = resolve(&mut t,&p,b"=",&s[1..first+1],point,&owner,depth-1)?;
+        let b = resolve(&mut t,&p,b"=",&s[last+1..n-1],point,&owner,depth-1)?;
+        return two(&mut t,&key,a,b);
+    }
+    let open = find(&s,b"(",0);
+    if open >= n-1 { return None; }
+    let name = copy(&s[0..open])?;
+    let raw = copy(&s[open+1..n-1])?;
+    if equal(&name,b"UINT64_C") || equal(&name,b"INT64_C") { return constant(&mut t,&raw); }
+    if equal(&raw,b"UNIT") && name.len() > 1 && name[0] == 122 {
+        if feature(&name[1..name.len()]) { return named(&mut t,b"state",&name); }
+        if starts_with(&name,b"zundefined_") { return named(&mut t,b"undefined_enum",&name); }
+    }
+    if equal(&name,b"zConstrainUnpredictable") && symbol(&raw) {
+        return named(&mut t,b"constraint",&raw);
+    }
+    if contains_word(b"not zHaveEL zIsZero zIsFeatureImplemented",&name) {
+        let v = resolve(&mut t,&p,b"=",&raw,point,&owner,depth-1)?;
+        if equal(&name,b"not") { return one(&mut t,b"not",v); }
+        if equal(&name,b"zHaveEL") { return one(&mut t,b"el",v); }
+        if equal(&name,b"zIsZero") { return one(&mut t,b"iszero",v); }
+        return one(&mut t,b"feature",v);
+    }
+    if contains_word(b"zVFPExpandImm zFPPointFive zFPOne zFPTwo zA32ExpandImm_C zT32ExpandImm_C zFPRoundingMode zFPDecodeRounding",&name) {
+        if name.len() <= 1 { return None; }
+        let tag = sail_call(&name[1..name.len()])?;
+        let parts = split_top_level(&raw,b", ")?;
+        let mut ids: Vec<usize> = vec_new();
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let a = parts[i].start;
+            let b = parts[i].end;
+            if a >= b || b > raw.len() { return None; }
+            let arg = resolve(&mut t,&p,b"=",&raw[a..b],point,&owner,depth-1)?;
+            push(&mut ids,arg)?;
+        }
+        return tagged(&mut t,&tag,&ids);
+    }
+    let key = binary_op(&name)?;
+    let pair = split_top_level(&raw,b", ")?;
+    if pair.len() != 2 || pair[0].end >= raw.len() || pair[1].start >= raw.len() { return None; }
+    let left = copy(&raw[0..pair[0].end])?;
+    let right = copy(&raw[pair[1].start..raw.len()])?;
+    let mut a = 0usize;
+    if equal(&name,b"eq_int") && is_scale(&p,&left,point) {
+        a = named(&mut t,b"id",b"zscale")?;
+    } else {
+        let method = if equal(&name,b"eq_zConstraint") { copy(b"constraint")? } else { copy(b"=")? };
+        a = resolve(&mut t,&p,&method,&left,point,&owner,depth-1)?;
+    }
+    let b = resolve(&mut t,&p,b"=",&right,point,&owner,depth-1)?;
+    two(&mut t,&key,a,b)
+}
+
+fn generated(d: &[u8], tree: bool) -> Option<Vec<u8>> uses alloc {
+    let xs = array_offsets(&d,0)?;
+    if xs.len() != 3 { return None; }
+    let raw = std::json_value::encoded(&d,xs[1])?;
+    let p = flow(raw)?;
+    let checks = array_offsets(&d,xs[2])?;
+    let mut t = table();
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        let name = string(&d,item(&d,checks[i],0))?;
+        let line = unsigned(&d,item(&d,checks[i],1))?;
+        if line >= p.lines.len() as u64 { return None; }
+        let term = if tree {
+            resolve(&mut t,&p,b"tree",&name,line as usize,b"",128)?
+        } else {
+            resolve(&mut t,&p,b"test",&name,line as usize,b"guard",128)?
+        };
+        push(&mut ids,term)?;
+    }
+    let id = array(&mut t,&ids)?;
+    encoded(&t,id)
+}
+
+fn batch(d: &[u8], mode: &[u8], tags: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut out = writer();
+    while pos < d.len()
+        decreases d.len()-pos
+    {
+        let row = std::byte_fields::line(&d,pos)?;
+        let answer = if equal(&mode,b"aligned") {
+            aligned(&d[row.start..row.end])?
+        } else if equal(&mode,b"compiled") || equal(&mode,b"trees") {
+            generated(&d[row.start..row.end],equal(&mode,b"trees"))?
+        } else {
+            project(&d[row.start..row.end],&tags,&mode)?
+        };
+        put(&mut out,&answer);
+        put(&mut out,b"\n");
+        pos = row.next;
+    }
+    finish(out)
+}
+
+struct Inputs {
+    c: Flow,
+    write_mode: bool,
+    doc: Vec<u8>,
+    fields: usize,
+    names: usize,
+    initial: usize,
+    paths: usize,
+}
+
+fn inputs(doc: Vec<u8>, write_mode: bool) -> Option<Inputs> uses alloc {
+    let columns = array_offsets(&doc,0)?;
+    if columns.len() != 6 { return None; }
+    let raw = std::json_value::encoded(&doc,columns[0])?;
+    let c = flow(raw)?;
+    Some(Inputs { c:c, write_mode:write_mode, doc:doc, fields:columns[1], names:columns[2], initial:columns[3], paths:columns[4] })
+}
+
+fn original(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() <= 1 || name[0] != 122 { return None; }
+    let s = std::source_text::replace_all(&name[1..name.len()],b"zz",b"z")?;
+    let check = external(&s)?;
+    if !equal(&check,&name) { return None; }
+    Some(s)
+}
+
+fn unset(t: &mut Table, x: &Inputs, key: &[u8]) -> Option<usize> uses alloc {
+    let pos = std::json::field(&x.doc,x.initial,&key);
+    if pos >= x.doc.len() { return atom(&mut t,b"undefined"); }
+    let ty = string(&x.doc,pos)?;
+    if equal(&ty,b"int") { return atom(&mut t,b"undefined"); }
+    if equal(&ty,b"bool") { return named(&mut t,b"bool",b"false"); }
+    if let Some(width) = full_match(&ty,b"bits(@d@)") {
+        if width.len() != 1 { return None; }
+        let n = parse_u64(&width[0])?;
+        if n > 1 { return amount(&mut t,b"bits_zero",n); }
+        return named(&mut t,b"lit",b"0b0");
+    }
+    if let Some(width) = full_match(&ty,b"bits('@w@)") {
+        if width.len() != 1 { return None; }
+        let id = source_name(&mut t,b"id",&width[0])?;
+        return one(&mut t,b"undefined_bits",id);
+    }
+    let name = concat(b"undefined_",&ty)?;
+    source_name(&mut t,b"undefined_enum",&name)
+}
+
+fn binding(t: &mut Table, x: &Inputs, key: &[u8]) -> Option<usize> uses alloc {
+    let pos = std::json::field(&x.doc,x.names,&key);
+    let defs = array_offsets(&x.doc,pos)?;
+    let mut terms: Vec<usize> = vec_new();
+    for i in 0usize..defs.len() {
+        if i >= defs.len() { return None; }
+        let mut raw = string(&x.doc,defs[i])?;
+        let component = equal(&raw,b"__tup_0");
+        if component || equal(&raw,b"__tup_1") {
+            let choices = array_offsets(&x.doc,std::json::field(&x.doc,x.names,&raw))?;
+            if choices.len() != 1 { return None; }
+            raw = string(&x.doc,choices[0])?;
+        }
+        let id = source(&mut t,&raw,false,64)?;
+        let mut v = id;
+        if component { v = one(&mut t,b"first",id)?; }
+        if has_tag(&t,id,b"undefined") { v = unset(&mut t,&x,&key)?; }
+        if has_tag(&t,id,b"shift_tuple") { v = one(&mut t,b"second",id)?; }
+        push(&mut terms,v)?;
+    }
+    packed(&mut t,&terms)
+}
+
+fn source_constraint(t: &mut Table, x: &Inputs, point: usize) -> Option<usize> uses alloc {
+    let loc = std::json::field(&x.doc,x.paths,b"c");
+    let entries = array_offsets(&x.doc,loc)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[entries.len()-i-1];
+        let n = unsigned(&x.doc,item(&x.doc,row,1))?;
+        if n >= point as u64 { continue; }
+        let raw = string(&x.doc,item(&x.doc,row,2))?;
+        let arg = full_match(&raw,b"ConstrainUnpredictable(@w@)")?;
+        if arg.len() != 1 { return None; }
+        return source_name(&mut t,b"constraint",&arg[0]);
+    }
+    None
+}
+
+fn normalize(t: &mut Table, root: usize, replace: usize, replacement: usize, mode: &[u8], depth: usize)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if root == replace { return Some(replacement); }
+    let n = match length(&t,root) { Some(i) => i, None => { return Some(root); }, };
+    if equal(&mode,b"archive") && has_tag(&t,root,b"id") {
+        let symbol = plain(&t,get(&t,root,1)?)?;
+        let name = original(&symbol)?;
+        return named(&mut t,b"id",&name);
+    }
+    if equal(&mode,b"bits") && has_tag(&t,root,b"bits_zero") {
+        let count = numeric(&t,get(&t,root,1)?)?;
+        if count > 64 { return None; }
+        let zeros = std::bytes::repeat(48,count as usize)?;
+        let raw = concat(b"0b",&zeros)?;
+        return named(&mut t,b"lit",&raw);
+    }
+    let mut changed = false;
+    let mut items: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let child = get(&t,root,i)?;
+        let id = normalize(&mut t,child,replace,replacement,&mode,depth-1)?;
+        if id != child { changed = true; }
+        push(&mut items,id)?;
+    }
+    if changed { return array(&mut t,&items); }
+    Some(root)
+}
+
+fn normalized(t: &mut Table, root: usize) -> Option<usize> uses alloc {
+    let absent = std::json_pool::size(&t);
+    normalize(&mut t,root,absent,absent,b"bits",64)
+}
+
+fn same_flag(t: &Table, root: usize, flag: &[u8]) -> bool uses alloc {
+    if !has_tag(&t,root,b"bool") { return false; }
+    let k = match get(&t,root,1) { Some(i) => i, None => { return false; }, };
+    match plain(&t,k) { Some(s) => equal(&s,&flag), None => false, }
+}
+
+// Preserve a named Sail read when C inlines its checked definition.
+// Both of the wrappers for the known vector length simplify away.
+fn align(t: &mut Table, x: &Inputs, a: usize, b: usize, sl: usize, cl: usize,
+         expand: bool, depth: usize) -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if a == b { return Some(a); }
+    if !expand && has_tag(&t,a,b"and") && has_tag(&t,b,b"or")
+        && same_flag(&t,get(&t,a,2)?,b"true") && same_flag(&t,get(&t,b,2)?,b"false") {
+        let lhs = get(&t,a,1)?;
+        let rhs = get(&t,b,1)?;
+        return align(&mut t,&x,lhs,rhs,sl,cl,false,depth-1);
+    }
+    if has_tag(&t,a,b"id") {
+        let name = plain(&t,get(&t,a,1)?)?;
+        if !expand && equal(&name,b"zc") && has_tag(&t,b,b"id") {
+            let target = plain(&t,get(&t,b,1)?)?;
+            if starts_with(&target,b"zc") {
+                let left = source_constraint(&mut t,&x,sl)?;
+                let right = resolve(&mut t,&x.c,b"constraint",&target,cl,b"guard",64)?;
+                if left != right { return None; }
+                return Some(left);
+            }
+        }
+        let key = original(&name)?;
+        let body = binding(&mut t,&x,&key)?;
+        let checked = align(&mut t,&x,body,b,sl,cl,true,depth-1)?;
+        return Some(a);
+    }
+    if expand && has_tag(&t,a,b"undefined") {
+        let zero = lit(&mut t,0)?;
+        if b == zero { return Some(a); }
+        return None;
+    }
+    let count = length(&t,a)?;
+    if length(&t,b)? != count || count == 0 || get(&t,a,0)? != get(&t,b,0)? { return None; }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let left = get(&t,a,i)?;
+        let right = get(&t,b,i)?;
+        let id = align(&mut t,&x,left,right,sl,cl,expand,depth-1)?;
+        push(&mut out,id)?;
+    }
+    array(&mut t,&out)
+}
+
+fn compare(t: &mut Table, x: &Inputs, s: usize, sl: usize, raw: &[u8], cl: usize) -> Option<usize> uses alloc {
+    let mut a = predicate(&mut t,&x.doc,s)?;
+    let mut b = resolve(&mut t,&x.c,b"test",&raw,cl,b"guard",128)?;
+    if s >= x.doc.len() { return None; }
+    let tuple = x.doc[s] == 91;
+    let src = if tuple { string(&x.doc,item(&x.doc,s,0))? } else { string(&x.doc,s)? };
+    let restrict = tuple && equal(&src,b"c");
+    if restrict {
+        let left = get(&t,b,1)?;
+        if !has_tag(&t,left,b"id") { return None; }
+        let key = plain(&t,get(&t,left,1)?)?;
+        let c = resolve(&mut t,&x.c,b"constraint",&key,cl,b"guard",64)?;
+        let rhs = get(&t,b,2)?;
+        b = two(&mut t,b"eq",c,rhs)?;
+    }
+    if restrict || (!tuple && starts_with(&src,b"c == ")) {
+        let name = named(&mut t,b"id",b"zc")?;
+        let replacement = source_constraint(&mut t,&x,sl)?;
+        a = normalize(&mut t,a,name,replacement,b"bits",64)?;
+    } else {
+        a = normalized(&mut t,a)?;
+    }
+    b = normalized(&mut t,b)?;
+    if x.write_mode && a != b { return None; }
+    align(&mut t,&x,a,b,sl,cl,false,64)
+}
+
+#[derive(Copy)]
+struct Guard {
+    term: usize,
+    truth: bool,
+    sl: usize,
+    cl: usize,
+}
+
+struct Trail {
+    guards: Vec<Guard>,
+    erased: usize,
+}
+
+fn choice(t: &mut Table, x: &Inputs, left: usize, d: &[u8], right: usize) -> Option<Guard> uses alloc {
+    let truth = std::json_value::boolean(&x.doc,item(&x.doc,left,2))?;
+    if truth != std::json_value::boolean(&d,item(&d,right,2))? { return None; }
+    let src = item(&x.doc,left,0);
+    let raw = string(&d,item(&d,right,0))?;
+    let sl = unsigned(&x.doc,item(&x.doc,left,1))? as usize;
+    let cl = unsigned(&d,item(&d,right,1))? as usize;
+    let id = compare(&mut t,&x,src,sl,&raw,cl)?;
+    Some(Guard { term:id, truth:truth, sl:sl, cl:cl })
+}
+
+fn earlier(x: &Inputs, pending: &[usize], index: usize) -> Option<Vec<usize>> uses alloc {
+    let test = item(&x.doc,index,0);
+    let site = item(&x.doc,index,1);
+    let left = item(&x.doc,test,0);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..pending.len() {
+        let row = pending[i];
+        let operand = item(&x.doc,row,0);
+        if operand >= x.doc.len() || x.doc[operand] != 91 { continue; }
+        if std::json_value::same(&x.doc,site,item(&x.doc,row,1))
+            && std::json_value::same(&x.doc,left,item(&x.doc,operand,0))
+            && !std::json_value::boolean(&x.doc,item(&x.doc,row,2))? {
+            push(&mut out,item(&x.doc,operand,1))?;
+        }
+    }
+    if out.len() > 0 { push(&mut out,item(&x.doc,test,1))?; }
+    Some(out)
+}
+
+// Only emit a default arm after every possible value is accounted for.
+fn residue(t: &mut Table, x: &Inputs, subject: usize, patterns: &[usize]) -> Option<usize> uses alloc {
+    let raw = string(&x.doc,item(&x.doc,subject,0))?;
+    let expr = source(&mut t,&raw,false,64)?;
+    let n = width(&x.c,&t,expr,64)?;
+    coverage(&mut t,&x.doc,&patterns,n)
+}
+
+fn coverage(t: &mut Table, d: &[u8], patterns: &[usize], n: u64) -> Option<usize> uses alloc {
+    if n == 0 || n > 8 { return None; }
+    let limit = 1u64 <<% (n as u32);
+    let mut covered = [false;256];
+    let mut terms: Vec<usize> = vec_new();
+    for i in 0usize..patterns.len() {
+        let pat = string(&d,patterns[i])?;
+        let raw_bits = bits(&pat)?;
+        if raw_bits.len() as u64 != n { return None; }
+        let pair = std::bit_text::masked_value(&raw_bits)?;
+        let a = integer_id(&mut t,pair[0])?;
+        let b = integer_id(&mut t,pair[1])?;
+        let operands = [a,b];
+        let row = array(&mut t,&operands)?;
+        push(&mut terms,row)?;
+        for k in 0usize..256 {
+            if ((k as u64)&pair[0]) == pair[1] { covered[k] = true; }
+        }
+    }
+    if limit == 0 || limit > 256 { return None; }
+    for i in 0usize..256 {
+        if (i as u64) < limit && !covered[i] { return None; }
+    }
+    let choices = array(&mut t,&terms)?;
+    let size = integer_id(&mut t,n)?;
+    two(&mut t,b"final",size,choices)
+}
+
+fn path(t: &mut Table, x: &Inputs, left: usize, d: &[u8], right: usize) -> Option<Trail> uses alloc {
+    let a = array_offsets(&x.doc,left)?;
+    let b = array_offsets(&d,right)?;
+    let mut active: Vec<usize> = vec_new();
+    let mut erased: Vec<usize> = vec_new();
+    let mut guards: Vec<Guard> = vec_new();
+    for i in 0usize..a.len() {
+        if i >= a.len() { return None; }
+        let row = a[i];
+        let value = item(&x.doc,row,0);
+        if value >= x.doc.len() { return None; }
+        let yes = std::json_value::boolean(&x.doc,item(&x.doc,row,2))?;
+        if yes && x.doc[value] == 34 {
+            let name = string(&x.doc,value)?;
+            if equal(&name,b"HaveFP16Ext()") {
+                let fp = atom(&mut t,b"fp16")?;
+                push(&mut erased,fp)?;
+                continue;
+            }
+        }
+        let j = active.len();
+        if yes && x.doc[value] == 91 && erased.len() <= a.len() && a.len()-erased.len() > b.len() {
+            let prior = earlier(&x,&active,row)?;
+            if prior.len() > 0 {
+                let mut keep = false;
+                if j < b.len() {
+                    let candidate = choice(&mut t,&x,row,&d,b[j]);
+                    if let Some(_) = candidate { keep = true; }
+                }
+                if !keep {
+                    let evidence = residue(&mut t,&x,value,&prior)?;
+                    push(&mut erased,evidence)?;
+                    continue;
+                }
+            }
+        }
+        if j >= b.len() { return None; }
+        let test = choice(&mut t,&x,row,&d,b[j])?;
+        let room = vec_try_reserve(&mut guards,1);
+        if !room { return None; }
+        vec_push(&mut guards,test);
+        push(&mut active,row)?;
+    }
+    if guards.len() != b.len() { return None; }
+    let omitted = array(&mut t,&erased)?;
+    Some(Trail { guards:guards, erased:omitted })
+}
+
+fn assertion(t: &mut Table, x: &Inputs, a: usize, b: usize) -> Option<usize> uses alloc {
+    let val = item(&x.doc,item(&x.doc,a,0),1);
+    let raw = string(&x.doc,item(&x.doc,item(&x.doc,b,0),1))?;
+    let sl = unsigned(&x.doc,item(&x.doc,a,2))? as usize;
+    let cl = unsigned(&x.doc,item(&x.doc,b,2))? as usize;
+    compare(&mut t,&x,val,sl,&raw,cl)
+}
+
+fn history(t: &mut Table, trail: &Trail) -> Option<usize> uses alloc {
+    let mut tests: Vec<usize> = vec_new();
+    for i in 0usize..trail.guards.len() {
+        if i >= trail.guards.len() { return None; }
+        let g = trail.guards[i];
+        let sl = integer_id(&mut t,g.sl as u64)?;
+        let cl = integer_id(&mut t,g.cl as u64)?;
+        let yes = if g.truth { load(&mut t,b"true")? } else { load(&mut t,b"false")? };
+        let args = [g.term,yes,sl,cl];
+        let id = array(&mut t,&args)?;
+        push(&mut tests,id)?;
+    }
+    array(&mut t,&tests)
+}
+
+fn aligned(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = copy(&d)?;
+    let x = inputs(data,false)?;
+    let pairs = array_offsets(&x.doc,item(&x.doc,0,5))?;
+    let mut t = table();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let a = item(&x.doc,pairs[i],0);
+        let b = item(&x.doc,pairs[i],1);
+        let kind = string(&x.doc,item(&x.doc,item(&x.doc,a,0),0))?;
+        if equal(&kind,b"call") { continue; }
+        let trail = path(&mut t,&x,item(&x.doc,a,1),&x.doc,item(&x.doc,b,1))?;
+        let tests = history(&mut t,&trail)?;
+        let extra = if equal(&kind,b"assert") {
+            assertion(&mut t,&x,a,b)?
+        } else { load(&mut t,b"null")? };
+        let args = [tests,trail.erased,extra];
+        let row = array(&mut t,&args)?;
+        push(&mut rows,row)?;
+    }
+    let index = array(&mut t,&rows)?;
+    encoded(&t,index)
+}
+
+// Flatten a history only through a single referenced temporary carrying
+// precisely the same alternatives. Retain the original writer positions.
+fn writers(t: &mut Table, p: &Flow, name: &[u8], cl: usize, depth: usize)
+    -> Option<Vec<usize>> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let rows = before(&p,&name,cl)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let line = line_at(&p,row)?;
+        let op = name_at(&p,row,1)?;
+        let s = name_at(&p,row,2)?;
+        let term = resolve(&mut t,&p,&op,&s,line,&name,64)?;
+        if !has_tag(&t,term,b"writes") { push(&mut out,row)?; continue; }
+        let mut alias: Vec<u8> = vec_new();
+        let mut pos = 0usize;
+        while pos < s.len()
+            decreases s.len()-pos
+        {
+            let span = match identifier(&s,pos) { Some(v) => v, None => { break; }, };
+            if s[span.start] == 122 && field(&p,&s[span.start..span.end]) < p.doc.len() {
+                let body = resolve(&mut t,&p,b"tree",&s[span.start..span.end],line,b"",64);
+                if let Some(v) = body {
+                    if v == term {
+                        if alias.len() != 0 { return None; }
+                        alias = copy(&s[span.start..span.end])?;
+                    }
+                }
+            }
+            pos = span.next;
+        }
+        if alias.len() == 0 { return None; }
+        let more = writers(&mut t,&p,&alias,line,depth-1)?;
+        for j in 0usize..more.len() {
+            if j >= more.len() { return None; }
+            push(&mut out,more[j])?;
+        }
+    }
+    Some(out)
+}
+
+fn identical(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if i >= b.len() || a[i] != b[i] { return false; }
+    }
+    true
+}
+
+fn inlined(t: &mut Table, x: &Inputs, expected: usize, sl: usize, cl: usize) -> Option<Vec<usize>> uses alloc {
+    let entries = std::json_value::member_offsets(&x.c.doc,x.c.writes)?;
+    let mut matched: Vec<usize> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pos = entries[i].value;
+        let rows = array_offsets(&x.c.doc,item(&x.c.doc,pos,0))?;
+        if rows.len() < 2 || line_at(&x.c,rows[rows.len()-1])? >= cl { continue; }
+        let name = string(&x.c.doc,entries[i].key)?;
+        if !temporary(&name) && !internal(&name) { continue; }
+        let candidate = resolve(&mut t,&x.c,b"tree",&name,cl,b"",64);
+        if let Some(value) = candidate {
+            let ok = align(&mut t,&x,expected,value,sl,cl,true,64);
+            if let Some(_) = ok {
+                let pieces = writers(&mut t,&x.c,&name,cl,64)?;
+                if matched.len() > 0 && !identical(&matched,&pieces) { return None; }
+                matched = pieces;
+            }
+        }
+    }
+    if matched.len() == 0 { return None; }
+    Some(matched)
+}
+
+fn scale_name(p: &Flow) -> Option<Vec<u8>> uses alloc {
+    let entries = std::json_value::member_offsets(&p.doc,p.writes)?;
+    let mut matched: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pos = entries[i].value;
+        let rows = array_offsets(&p.doc,item(&p.doc,pos,0))?;
+        if rows.len() != 3 { continue; }
+        let raw = name_at(&p,rows[0],2)?;
+        if equal(&raw,b"zinit_scale") {
+            if matched.len() > 0 { return None; }
+            matched = string(&p.doc,entries[i].key)?;
+        }
+    }
+    if matched.len() == 0 { return None; }
+    Some(matched)
+}
+
+fn read_vl(t: &mut Table, x: &Inputs, point: usize) -> Option<usize> uses alloc {
+    let pos = std::json::field(&x.doc,x.names,b"VL");
+    let bindings = array_offsets(&x.doc,pos)?;
+    if bindings.len() != 1 { return None; }
+    let src = string(&x.doc,bindings[0])?;
+    if !equal(&src,b"CurrentVL_read()") { return None; }
+    let v = single(&x.c,b"zVL",point,b"=")?;
+    let key = name_at(&x.c,v,2)?;
+    let read = single(&x.c,&key,line_at(&x.c,v)?,b"=")?;
+    let raw = name_at(&x.c,read,2)?;
+    if !equal(&raw,b"zCurrentVL_read(UNIT)") { return None; }
+    named(&mut t,b"reply",b"VL")
+}
+
+fn call_limit(p: &Flow) -> Option<usize> uses alloc {
+    for i in 0usize..p.lines.len() {
+        let v = code(&p,i)?;
+        if find(&v,b"zexecute_",0) < v.len() { return Some(i); }
+    }
+    None
+}
+
+fn exclusive(p: &Flow, a: usize, b: usize) -> Option<()> uses alloc {
+    if a >= p.paths.len() || b >= p.paths.len() { return None; }
+    let left = array_offsets(&p.doc,p.paths[a])?;
+    let right = array_offsets(&p.doc,p.paths[b])?;
+    for i in 0usize..left.len() {
+        if i >= left.len() { return None; }
+        let x = left[i];
+        for j in 0usize..right.len() {
+            if j >= right.len() { return None; }
+            let y = right[j];
+            if std::json_value::same(&p.doc,item(&p.doc,x,0),item(&p.doc,y,0))
+                && std::json_value::same(&p.doc,item(&p.doc,x,1),item(&p.doc,y,1))
+                && !std::json_value::same(&p.doc,item(&p.doc,x,2),item(&p.doc,y,2)) { return Some(()); }
+        }
+    }
+    None
+}
+
+struct Assignment {
+    trail: Trail,
+    sl: usize,
+    cl: usize,
+    value: usize,
+}
+
+// A local halfword in the VMOV immediate arm shadows the unused outer
+// declaration. Both its assignment and its use must be in that arm.
+fn halfword(t: &mut Table, x: &Inputs, term: usize, src: usize, sl: usize, cl: usize)
+    -> Option<Assignment> uses alloc
+{
+    let entries = std::json_value::member_offsets(&x.c.doc,x.c.writes)?;
+    let mut found: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&x.c.doc,entries[i].key)?;
+        if starts_with(&key,b"zimm16shadowz3") {
+            if found.len() != 0 { return None; }
+            found = key;
+        }
+    }
+    let use_line = code(&x.c,cl)?;
+    let infix = concat(b" | ",&found)?;
+    let suffix = concat(&infix,b";")?;
+    if found.len() == 0 || !ends_with(&use_line,&suffix) { return None; }
+    let row = single(&x.c,&found,cl,b"=")?;
+    let b = line_at(&x.c,row)?;
+    let a = unsigned(&x.doc,item(&x.doc,src,1))? as usize;
+    if a >= sl || b >= x.c.paths.len() || cl >= x.c.paths.len()
+        || !std::json_value::same(&x.c.doc,x.c.paths[b],x.c.paths[cl]) { return None; }
+    let actual = resolve(&mut t,&x.c,b"tree",&found,cl,b"",64)?;
+    let checked = align(&mut t,&x,term,actual,sl,cl,true,64)?;
+    let trail = path(&mut t,&x,item(&x.doc,src,0),&x.c.doc,x.c.paths[b])?;
+    Some(Assignment { trail:Trail { guards:vec_new(), erased:trail.erased }, sl:a, cl:b, value:term })
+}
+
+fn assignments(t: &mut Table, x: &Inputs, id: &[u8], sl: usize, cl: usize)
+    -> Option<Vec<Assignment>> uses alloc
+{
+    let key = original(&id)?;
+    let expected = binding(&mut t,&x,&key)?;
+    let source_writes = array_offsets(&x.doc,std::json::field(&x.doc,x.paths,&key))?;
+    if source_writes.len() == 0 { return None; }
+    let head = source_writes[0];
+    let first = item(&x.doc,head,0);
+    let unconditional = std::json::count(&x.doc,first)? == 0;
+    let scale = equal(&id,b"zscale");
+    let missing = field(&x.c,&id) == x.c.doc.len();
+    let name = if missing && scale { scale_name(&x.c)? }
+        else if missing && equal(&id,b"zimm") { immediate_name(&x.c)? }
+        else { copy(&id)? };
+    let present = field(&x.c,&name) < x.c.doc.len();
+    let mut out: Vec<Assignment> = vec_new();
+    if x.write_mode && !present { return None; }
+    if equal(&name,b"zimm16") && has_tag(&t,expected,b"writes") {
+        if source_writes.len() != 2 || length(&t,expected)? != 3 { return None; }
+        let expr = get(&t,expected,2)?;
+        let value = halfword(&mut t,&x,expr,source_writes[1],sl,cl)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,value);
+        return Some(out);
+    }
+    if !has_tag(&t,expected,b"writes") {
+        let line = unsigned(&x.doc,item(&x.doc,head,1))? as usize;
+        if line >= sl || source_writes.len() != 1 { return None; }
+        let mut point = cl;
+        if present {
+            let actual = resolve(&mut t,&x.c,b"tree",&name,cl,b"",64)?;
+            let same = align(&mut t,&x,expected,actual,sl,cl,true,64)?;
+            let rows = before(&x.c,&name,cl)?;
+            if rows.len() != 1 { return None; }
+            point = line_at(&x.c,rows[0])?;
+            if point >= x.c.paths.len() { return None; }
+            let checks = path(&mut t,&x,first,&x.c.doc,x.c.paths[point])?;
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Assignment { trail:Trail { guards:vec_new(), erased:0 }, sl:line, cl:point, value:expected });
+        return Some(out);
+    }
+    let minimum = equal(&name,b"zmin_EL");
+    let prefix = present && (unconditional || x.write_mode) && !minimum;
+    let pieces = if present {
+        let limit = if prefix { call_limit(&x.c)? } else { cl };
+        let actual = resolve(&mut t,&x.c,b"tree",&name,limit,b"",64)?;
+        if minimum {
+            let a = normalized(&mut t,expected)?;
+            let b = normalized(&mut t,actual)?;
+            if a != b { return None; }
+        } else {
+            let same = assignment_match(&mut t,&x,&key,expected,actual,sl,cl)?;
+        }
+        writers(&mut t,&x.c,&name,limit,64)?
+    } else {
+        inlined(&mut t,&x,expected,sl,cl)?
+    };
+    let count = length(&t,expected)?;
+    if count < 2 || count-1 != source_writes.len() || pieces.len() != source_writes.len() { return None; }
+    for i in 0usize..pieces.len() {
+        if i >= pieces.len() || i >= source_writes.len() { return None; }
+        let source_pos = source_writes[i];
+        let left = item(&x.doc,source_pos,0);
+        let a = unsigned(&x.doc,item(&x.doc,source_pos,1))? as usize;
+        let b = line_at(&x.c,pieces[i])?;
+        if b >= x.c.paths.len() { return None; }
+        let right = x.c.paths[b];
+        let mut trail = path(&mut t,&x,left,&x.c.doc,right)?;
+        if prefix && scale && a >= sl && b < cl {
+            exclusive(&x.c,b,cl)?;
+            continue;
+        }
+        if prefix && a >= sl && b >= cl { continue; }
+        if a >= sl || b >= cl { return None; }
+        if trail.guards.len() > 0 {
+            let cond = item(&x.doc,item(&x.doc,left,0),0);
+            if std::json::is_value(&x.doc,cond,b"\"ConditionPassed()\"") {
+                if cl >= x.c.paths.len() || !trail.guards[0].truth
+                    || !std::json_value::same(&x.c.doc,item(&x.c.doc,right,0),item(&x.c.doc,x.c.paths[cl],0)) {
+                    return None;
+                }
+                let removed = vec_remove(&mut trail.guards,0);
+            }
+        }
+        let value = get(&t,expected,i+1)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Assignment { trail:trail, sl:a, cl:b, value:value });
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn projected_width(t: &Table, id: usize, depth: usize) -> Option<u64> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = plain(&t,get(&t,id,0)?)?;
+    if equal(&op,b"field") || equal(&op,b"slice") { return numeric(&t,get(&t,id,2)?); }
+    if equal(&op,b"bits") { return numeric(&t,get(&t,id,1)?); }
+    if equal(&op,b"reply") {
+        let name = plain(&t,get(&t,id,1)?)?;
+        if equal(&name,b"vfp_imm") { return numeric(&t,get(&t,get(&t,id,3)?,1)?); }
+    }
+    if equal(&op,b"join") {
+        let a = numeric(&t,get(&t,id,1)?)?;
+        let b = projected_width(&t,get(&t,id,2)?,depth-1)?;
+        if a > 64 || b > 64-a { return None; }
+        return Some(a+b);
+    }
+    if equal(&op,b"if") {
+        let a = projected_width(&t,get(&t,id,2)?,depth-1)?;
+        let b = projected_width(&t,get(&t,id,3)?,depth-1)?;
+        if a != b { return None; }
+        return Some(a);
+    }
+    None
+}
+
+fn observed(t: &mut Table, id: usize) -> Option<usize> uses alloc {
+    let count = length(&t,id)?;
+    let mut out = writer();
+    for i in 0usize..count {
+        let part = plain(&t,get(&t,id,i)?)?;
+        if i > 0 { put(&mut out,b"."); }
+        put(&mut out,&part);
+    }
+    let name = finish(out)?;
+    named(&mut t,b"reply",&name)
+}
+
+fn bits_literal(t: &mut Table, s: &[u8]) -> Option<usize> uses alloc {
+    if s.len() > 2 && starts_with(&s,b"0b") {
+        let n = std::bit_text::parse_u64(&s[2..s.len()])?;
+        let width = integer_id(&mut t,(s.len()-2) as u64)?;
+        let value = integer_id(&mut t,n)?;
+        return two(&mut t,b"bits",width,value);
+    }
+    let n = load(&mut t,&s)?;
+    one(&mut t,b"num",n)
+}
+
+fn direct(t: &mut Table, x: &Inputs, tags: &[u8], name: &[u8], cl: usize) -> Option<usize> uses alloc {
+    if equal(&name,b"zVL") { return read_vl(&mut t,&x,cl); }
+    if contains_word(b"zEL0 zEL1 zEL2 zEL3",&name) { return named(&mut t,b"reply",&name); }
+    let pos = std::json::field(&x.doc,x.fields,&name);
+    if pos < x.doc.len() {
+        if field(&x.c,&name) < x.c.doc.len() { return None; }
+        let start = integer_id(&mut t,unsigned(&x.doc,item(&x.doc,pos,0))?)?;
+        let count = integer_id(&mut t,unsigned(&x.doc,item(&x.doc,pos,1))?)?;
+        return two(&mut t,b"field",start,count);
+    }
+    let key = std::json::field(&tags,0,&name);
+    let ty = string(&tags,item(&tags,key,0))?;
+    let kind = text(&mut t,&ty)?;
+    let value = integer_id(&mut t,unsigned(&tags,item(&tags,key,1))?)?;
+    two(&mut t,b"tag",kind,value)
+}
+
+fn projected_op(t: &mut Table, op: &[u8], parts: &[usize]) -> Option<usize> uses alloc {
+    if contains_word(b"in_it pop el lowest highest feature condition carry fpcr fpscr half one two round_mode rounding vfp_imm",&op) {
+        let mut args: Vec<usize> = vec_new();
+        let label = text(&mut t,&op)?;
+        push(&mut args,label)?;
+        for i in 0usize..parts.len() { push(&mut args,parts[i])?; }
+        return tagged(&mut t,b"reply",&args);
+    }
+    if parts.len() == 1 {
+        if equal(&op,b"unsigned") { return Some(parts[0]); }
+        if equal(&op,b"signed") {
+            let n = projected_width(&t,parts[0],64)?;
+            let width = integer_id(&mut t,n)?;
+            return two(&mut t,b"signed",width,parts[0]);
+        }
+        if equal(&op,b"not") || equal(&op,b"iszero") {
+            let zero = amount(&mut t,b"num",0)?;
+            return two(&mut t,b"eq",parts[0],zero);
+        }
+    }
+    if parts.len() != 2 { return None; }
+    let a = parts[0];
+    let b = parts[1];
+    if equal(&op,b"concat") {
+        let left = projected_width(&t,a,64)?;
+        let right = projected_width(&t,b,64)?;
+        if left > 64 || right > 64-left { return None; }
+        let size = integer_id(&mut t,right)?;
+        return three(&mut t,b"join",size,a,b);
+    }
+    if equal(&op,b"sign_extend") {
+        let bits = projected_width(&t,a,64)?;
+        let n = integer_id(&mut t,bits)?;
+        return three(&mut t,b"extend",n,a,b);
+    }
+    if equal(&op,b"dynamic_bit") {
+        let one_bit = amount(&mut t,b"num",1)?;
+        let shift = two(&mut t,b"shl",one_bit,b)?;
+        let base = two(&mut t,b"div",a,shift)?;
+        let low = integer_id(&mut t,0)?;
+        let width = integer_id(&mut t,1)?;
+        return three(&mut t,b"slice",low,width,base);
+    }
+    if equal(&op,b"gt") { return two(&mut t,b"lt",b,a); }
+    if equal(&op,b"le") || equal(&op,b"ge") {
+        let test = if equal(&op,b"ge") { two(&mut t,b"lt",a,b)? } else { two(&mut t,b"lt",b,a)? };
+        let zero = amount(&mut t,b"num",0)?;
+        return two(&mut t,b"eq",test,zero);
+    }
+    if !contains_word(b"eq ne and or lt shl add mul sub div zero_extend",&op) { return None; }
+    two(&mut t,&op,a,b)
+}
+
+fn evaluate(t: &mut Table, x: &Inputs, tags: &[u8], id: usize, sl: usize, cl: usize, depth: usize)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let count = length(&t,id)?;
+    let op = plain(&t,get(&t,id,0)?)?;
+    if equal(&op,b"id") {
+        let name = plain(&t,get(&t,id,1)?)?;
+        if equal(&name,b"zVL") || contains_word(b"zEL0 zEL1 zEL2 zEL3",&name)
+            || std::json::field(&x.doc,x.fields,&name) < x.doc.len()
+            || std::json::field(&tags,0,&name) < tags.len() {
+            return direct(&mut t,&x,&tags,&name,cl);
+        }
+        let writes = assignments(&mut t,&x,&name,sl,cl)?;
+        if writes.len() == 0 { return None; }
+        let zero = amount(&mut t,b"num",0)?;
+        let yes = amount(&mut t,b"num",1)?;
+        let mut prior = zero;
+        let mut first = yes;
+        for i in 0usize..writes.len() {
+            if i >= writes.len() { return None; }
+            let mut active = yes;
+            let n = writes[i].trail.guards.len();
+            for j in 0usize..n {
+                if i >= writes.len() || j >= n || n > writes[i].trail.guards.len() { return None; }
+                let branch = writes[i].trail.guards[n-1-j];
+                let mut test = evaluate(&mut t,&x,&tags,branch.term,branch.sl,branch.cl,depth-1)?;
+                if !branch.truth { test = two(&mut t,b"eq",test,zero)?; }
+                if active == yes { active = test; }
+                else { active = two(&mut t,b"and",test,active)?; }
+            }
+            if i >= writes.len() { return None; }
+            let value = evaluate(&mut t,&x,&tags,writes[i].value,writes[i].sl,writes[i].cl,depth-1)?;
+            if i == 0 {
+                if active != yes && writes.len() != 2 { return None; }
+                first = active;
+                prior = value;
+            } else {
+                if first != yes {
+                    let opposite = two(&mut t,b"eq",first,zero)?;
+                    if active != opposite { return None; }
+                }
+                prior = three(&mut t,b"if",active,value,prior)?;
+            }
+        }
+        return Some(prior);
+    }
+    if equal(&op,b"lit") {
+        let number = plain(&t,get(&t,id,1)?)?;
+        return bits_literal(&mut t,&number);
+    }
+    if equal(&op,b"bool") {
+        let name = plain(&t,get(&t,id,1)?)?;
+        if equal(&name,b"true") { return amount(&mut t,b"num",1); }
+        if equal(&name,b"false") { return amount(&mut t,b"num",0); }
+        return None;
+    }
+    if equal(&op,b"state") || equal(&op,b"get") { return observed(&mut t,id); }
+    if equal(&op,b"constraint") {
+        let c = get(&t,id,1)?;
+        return one(&mut t,b"reply",c);
+    }
+    if equal(&op,b"bits_zero") {
+        let n = get(&t,id,1)?;
+        let zero = integer_id(&mut t,0)?;
+        return two(&mut t,b"bits",n,zero);
+    }
+    if equal(&op,b"undefined_enum") {
+        let name = plain(&t,get(&t,id,1)?)?;
+        if name.len() <= 11 || !starts_with(&name,b"zundefined_") { return None; }
+        let ty = std::source_text::replace_all(&name[11..name.len()],b"zz",b"z")?;
+        let key = text(&mut t,&ty)?;
+        let zero = integer_id(&mut t,0)?;
+        return two(&mut t,b"tag",key,zero);
+    }
+    if contains_word(b"undefined undefined_bits zeros",&op) { return amount(&mut t,b"num",0); }
+    if equal(&op,b"slice") || equal(&op,b"bit") {
+        let target = get(&t,id,1)?;
+        let base = evaluate(&mut t,&x,&tags,target,sl,cl,depth-1)?;
+        let mut high = 0u64;
+        let mut low = 0u64;
+        let index = get(&t,id,2)?;
+        if equal(&op,b"bit") {
+            high = numeric(&t,index)?;
+            low = high;
+        } else {
+            high = literal_number(&t,index)?;
+            low = literal_number(&t,get(&t,id,3)?)?;
+        }
+        if low > high || high >= 64 || high >= projected_width(&t,base,64)? { return None; }
+        let offset = integer_id(&mut t,low)?;
+        let size = integer_id(&mut t,high-low+1)?;
+        return three(&mut t,b"slice",offset,size,base);
+    }
+    if equal(&op,b"first") || equal(&op,b"second") {
+        if count != 2 { return None; }
+        let body = get(&t,id,1)?;
+        let key = plain(&t,get(&t,body,0)?)?;
+        if !contains_word(b"bitmasks shift_tuple a32_carry t32_carry",&key) { return None; }
+        let prefix = concat(&op,b"_")?;
+        let name = concat(&prefix,&key)?;
+        let mut fields: Vec<usize> = vec_new();
+        let label = text(&mut t,&name)?;
+        push(&mut fields,label)?;
+        let n = length(&t,body)?;
+        if n < 1 { return None; }
+        for j in 1usize..n {
+            let term = get(&t,body,j)?;
+            let answer = evaluate(&mut t,&x,&tags,term,sl,cl,depth-1)?;
+            push(&mut fields,answer)?;
+        }
+        return tagged(&mut t,b"reply",&fields);
+    }
+    if count < 1 { return None; }
+    let mut args: Vec<usize> = vec_new();
+    for i in 1usize..count {
+        let node = get(&t,id,i)?;
+        let v = evaluate(&mut t,&x,&tags,node,sl,cl,depth-1)?;
+        push(&mut args,v)?;
+    }
+    projected_op(&mut t,&op,&args)
+}
+
+fn active(t: &mut Table, x: &Inputs, tags: &[u8], trail: &Trail) -> Option<usize> uses alloc {
+    let yes = amount(&mut t,b"num",1)?;
+    let zero = amount(&mut t,b"num",0)?;
+    let mut id = yes;
+    for i in 0usize..trail.guards.len() {
+        if i >= trail.guards.len() { return None; }
+        let g = trail.guards[trail.guards.len()-1-i];
+        let mut term = evaluate(&mut t,&x,&tags,g.term,g.sl,g.cl,64)?;
+        if !g.truth { term = two(&mut t,b"eq",term,zero)?; }
+        if id == yes { id = term; }
+        else { id = two(&mut t,b"and",term,id)?; }
+    }
+    Some(id)
+}
+
+fn setter(t: &mut Table, x: &Inputs, tags: &[u8], call: &[u8], sl: usize, cl: usize)
+    -> Option<usize> uses alloc
+{
+    let hits = std::byte_pattern::all(&call,b"zSetBTypeCompatible(@w@);")?;
+    if hits.len() != 1 || hits[0].captures.len() != 1 { return None; }
+    let raw = text(&mut t,&hits[0].captures[0])?;
+    let mut value = load(&mut t,b"null")?;
+    let mut term = value;
+    if !equal(&hits[0].captures[0],b"true") {
+        let write = single(&x.c,&hits[0].captures[0],cl,b"=")?;
+        let s = name_at(&x.c,write,2)?;
+        term = text(&mut t,&s)?;
+        if let Some(args) = full_match(&s,b"zBTypeCompatible_BTI(@w@)") {
+            if args.len() != 1 { return None; }
+            let line = line_at(&x.c,write)?;
+            let expected = source(&mut t,b"op2[2 .. 1]",true,64)?;
+            let actual = resolve(&mut t,&x.c,b"test",&args[0],line,b"guard",64)?;
+            if expected != actual { return None; }
+            value = evaluate(&mut t,&x,&tags,expected,sl,line,64)?;
+        }
+    }
+    let args = [raw,term,value];
+    array(&mut t,&args)
+}
+
+fn event(t: &mut Table, x: &Inputs, tags: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let a = item(&x.doc,pos,0);
+    let b = item(&x.doc,pos,1);
+    let kind = string(&x.doc,item(&x.doc,item(&x.doc,a,0),0))?;
+    let left = item(&x.doc,a,1);
+    let right = item(&x.doc,b,1);
+    let empty = load(&mut t,b"null")?;
+    if equal(&kind,b"call") {
+        let gate = item(&x.doc,item(&x.doc,left,0),0);
+        if !std::json::is_value(&x.doc,gate,b"\"ConditionPassed()\"") || std::json::count(&x.doc,right)? == 0 {
+            return Some(empty);
+        }
+        let first = item(&x.doc,right,0);
+        let key = string(&x.doc,item(&x.doc,first,0))?;
+        let point = unsigned(&x.doc,item(&x.doc,first,1))? as usize;
+        return resolve(&mut t,&x.c,b"test",&key,point,b"guard",128);
+    }
+    let trail = path(&mut t,&x,left,&x.doc,right)?;
+    let test = active(&mut t,&x,&tags,&trail)?;
+    let sl = unsigned(&x.doc,item(&x.doc,a,2))? as usize;
+    let cl = unsigned(&x.doc,item(&x.doc,b,2))? as usize;
+    let mut extra = empty;
+    if equal(&kind,b"assert") {
+        let term = assertion(&mut t,&x,a,b)?;
+        let value = evaluate(&mut t,&x,&tags,term,sl,cl,64)?;
+        let raw = code(&x.c,cl)?;
+        let line = text(&mut t,&raw)?;
+        let pair = [value,line];
+        extra = array(&mut t,&pair)?;
+    } else if equal(&kind,b"SetBTypeCompatible") {
+        let call = string(&x.doc,item(&x.doc,item(&x.doc,b,0),1))?;
+        extra = setter(&mut t,&x,&tags,&call,sl,cl)?;
+    }
+    let args = [test,trail.erased,extra];
+    array(&mut t,&args)
+}
+
+fn arguments(t: &mut Table, x: &Inputs, tags: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let source_args = array_offsets(&x.doc,item(&x.doc,pos,0))?;
+    let c_args = array_offsets(&x.doc,item(&x.doc,pos,1))?;
+    let sl = unsigned(&x.doc,item(&x.doc,pos,2))? as usize;
+    let cl = unsigned(&x.doc,item(&x.doc,pos,3))? as usize;
+    if source_args.len() != c_args.len() { return None; }
+    let mut args: Vec<usize> = vec_new();
+    for i in 0usize..source_args.len() {
+        if i >= source_args.len() || i >= c_args.len() { return None; }
+        let a = string(&x.doc,source_args[i])?;
+        let b = string(&x.doc,c_args[i])?;
+        let term = source(&mut t,&a,false,64)?;
+        let actual = resolve(&mut t,&x.c,b"test",&b,cl,b"guard",128)?;
+        let check = align(&mut t,&x,term,actual,sl,cl,true,64)?;
+        let value = evaluate(&mut t,&x,&tags,term,sl,cl,64)?;
+        push(&mut args,value)?;
+    }
+    array(&mut t,&args)
+}
+
+fn project(d: &[u8], tags: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = copy(&d)?;
+    let histories = equal(&mode,b"histories");
+    let writes = equal(&mode,b"writes") || histories;
+    let x = inputs(data,writes)?;
+    let mut t = table();
+    let pos = item(&x.doc,0,5);
+    if equal(&mode,b"arguments") {
+        let args = arguments(&mut t,&x,&tags,pos)?;
+        return encoded(&t,args);
+    }
+    let pairs = array_offsets(&x.doc,pos)?;
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let id = if writes {
+            write_trace(&mut t,&x,&tags,pairs[i],histories)?
+        } else { event(&mut t,&x,&tags,pairs[i])? };
+        push(&mut rows,id)?;
+    }
+    let index = array(&mut t,&rows)?;
+    encoded(&t,index)
+}
+
+fn immediate_name(p: &Flow) -> Option<Vec<u8>> uses alloc {
+    let entries = std::json_value::member_offsets(&p.doc,p.writes)?;
+    let mut answer: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let rows = array_offsets(&p.doc,item(&p.doc,entries[i].value,0))?;
+        if rows.len() != 2 { continue; }
+        let op = name_at(&p,rows[1],1)?;
+        if !equal(&op,b"shl_int") { continue; }
+        let name = string(&p.doc,entries[i].key)?;
+        let prefix = concat(&name,b", ")?;
+        let rhs = name_at(&p,rows[1],2)?;
+        if starts_with(&rhs,&prefix) {
+            if answer.len() != 0 { return None; }
+            answer = name;
+        }
+    }
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}
+
+// Strip only the copies and carrier conversions that feed this argument.
+// The next write must precede the copy, not merely precede the call.
+fn argument_writer(p: &Flow, arg: &[u8], line: usize) -> Option<(Vec<u8>,usize)> uses alloc {
+    let mut name = copy(&arg)?;
+    let mut limit = line;
+    for i in 0usize..64 {
+        let key = binder(&name)?;
+        if equal(&key,&name) { break; }
+        let row = single(&p,&name,limit,b"=")?;
+        limit = line_at(&p,row)?;
+        name = name_at(&p,row,2)?;
+        if i == 63 { return None; }
+    }
+    if starts_with(&name,b"zghz3") {
+        let rows = before(&p,&name,limit)?;
+        if rows.len() == 1 {
+            let op = name_at(&p,rows[0],1)?;
+            let raw = name_at(&p,rows[0],2)?;
+            if equal(&op,b"CONVERT_OF(sail_int, mach_int)") && symbol(&raw) {
+                name = raw;
+                limit = line_at(&p,rows[0])?;
+            }
+        }
+    }
+    let key = binder(&name)?;
+    if !equal(&key,&name) {
+        let rows = before(&p,&name,limit)?;
+        if rows.len() == 0 { return None; }
+        limit = line_at(&p,rows[0])?;
+    }
+    Some((key,limit))
+}
+
+
+// Decode the source parameter and its ABI carrier. Local selectors have
+// no execution signature. A dynamic bit width is read at the call site.
+fn carrier(t: &mut Table, x: &Inputs, tags: &[u8], key: &[u8], pos: usize, sl: usize, cl: usize)
+    -> Option<usize> uses alloc
+{
+    if std::json::is_value(&x.doc,pos,b"null") {
+        if equal(&key,b"Rmhi") {
+            let width = amount(&mut t,b"num",1)?;
+            return one(&mut t,b"bits",width);
+        }
+        if equal(&key,b"wback") { return atom(&mut t,b"boolean"); }
+        if equal(&key,b"memop") { return named(&mut t,b"enum",b"MemOp"); }
+        if contains_word(b"datasize esize scale inc_name container_size size destsize",&key) {
+            return atom(&mut t,b"integer");
+        }
+        return None;
+    }
+    let args = array_offsets(&x.doc,pos)?;
+    if args.len() != 4 { return None; }
+    let sail = string(&x.doc,args[2])?;
+    let c = string(&x.doc,args[3])?;
+    if equal(&c,b"sail_int") || equal(&c,b"int64_t") { return atom(&mut t,b"integer"); }
+    if equal(&c,b"bool") { return atom(&mut t,b"boolean"); }
+    if starts_with(&c,b"enum ") {
+        let name = external(&sail)?;
+        let expected = concat(b"enum ",&name)?;
+        if !equal(&c,&expected) { return None; }
+        return named(&mut t,b"enum",&sail);
+    }
+    if !equal(&c,b"uint64_t") && !equal(&c,b"sbits") { return None; }
+    if let Some(pair) = full_match(&sail,b"bits(@d@)") {
+        if pair.len() != 1 { return None; }
+        let n = parse_u64(&pair[0])?;
+        let width = amount(&mut t,b"num",n)?;
+        return one(&mut t,b"bits",width);
+    }
+    let words = full_match(&sail,b"bits('@w@)")?;
+    if words.len() != 1 || !contains_word(b"esize datasize",&words[0]) { return None; }
+    let id = source_name(&mut t,b"id",&words[0])?;
+    let width = evaluate(&mut t,&x,&tags,id,sl,cl,64)?;
+    one(&mut t,b"bits",width)
+}
+
+fn write_trace(t: &mut Table, x: &Inputs, tags: &[u8], pos: usize, histories: bool) -> Option<usize> uses alloc {
+    let row = array_offsets(&x.doc,pos)?;
+    if row.len() != 5 { return None; }
+    let key = string(&x.doc,row[0])?;
+    let target = string(&x.doc,row[1])?;
+    let sl = unsigned(&x.doc,row[2])? as usize;
+    let cl = unsigned(&x.doc,row[3])? as usize;
+    if cl >= x.c.lines.len() { return None; }
+    let call = code(&x.c,cl)?;
+    if find(&call,b"zexecute_",0) == call.len() { return None; }
+    let kind = carrier(&mut t,&x,&tags,&key,row[4],sl,cl)?;
+    let owner = argument_writer(&x.c,&target,cl)?;
+    let expected = binding(&mut t,&x,&key)?;
+    if !has_tag(&t,expected,b"writes") { return None; }
+    let actual = resolve(&mut t,&x.c,b"tree",&owner.0,owner.1,b"",128)?;
+    let checked = assignment_match(&mut t,&x,&key,expected,actual,sl,cl)?;
+    let pieces = writers(&mut t,&x.c,&owner.0,owner.1,64)?;
+    let entries = array_offsets(&x.doc,std::json::field(&x.doc,x.paths,&key))?;
+    let count = length(&t,expected)?;
+    if count < 3 || entries.len() != count-1 || pieces.len() != entries.len() { return None; }
+    let mut out: Vec<usize> = vec_new();
+    let mut values: Vec<usize> = vec_new();
+    for i in 0usize..pieces.len() {
+        if i >= entries.len() || i >= pieces.len() { return None; }
+        let a = entries[i];
+        let b = line_at(&x.c,pieces[i])?;
+        let n = unsigned(&x.doc,item(&x.doc,a,1))? as usize;
+        if b >= cl || n >= sl || b >= x.c.paths.len() { return None; }
+        let trail = path(&mut t,&x,item(&x.doc,a,0),&x.c.doc,x.c.paths[b])?;
+        let guard = active(&mut t,&x,&tags,&trail)?;
+        let expr = get(&t,expected,i+1)?;
+        let value = evaluate(&mut t,&x,&tags,expr,n,b,64)?;
+        let tests = history(&mut t,&trail)?;
+        let source_line = integer_id(&mut t,n as u64)?;
+        let target_line = integer_id(&mut t,b as u64)?;
+        let args = [tests,source_line,target_line,expr,trail.erased];
+        let record = array(&mut t,&args)?;
+        let pair = [guard,value];
+        let projection = array(&mut t,&pair)?;
+        push(&mut out,record)?;
+        push(&mut values,projection)?;
+    }
+    let details = array(&mut t,&out)?;
+    let terms = array(&mut t,&values)?;
+    // The operand archive pins both expression histories before normalization.
+    if histories {
+        // Only source identifiers lose the C encoder's prefix and doubled z.
+        let absent = std::json_pool::size(&t);
+        let sail = normalize(&mut t,expected,absent,absent,b"archive",128)?;
+        let pair = [sail,actual];
+        let raw = array(&mut t,&pair)?;
+        let record = [details,terms,kind,raw];
+        return array(&mut t,&record);
+    }
+    let answer = [details,terms,kind];
+    array(&mut t,&answer)
+}
+
+fn assignment_match(t: &mut Table, x: &Inputs, key: &[u8], a: usize, b: usize, sl: usize, cl: usize)
+    -> Option<usize> uses alloc
+{
+    let left = source_name(&mut t,b"id",&key)?;
+    let marker = atom(&mut t,b"self")?;
+    let actual = normalize(&mut t,b,marker,left,b"self",64)?;
+    align(&mut t,&x,a,actual,sl,cl,true,64)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = std::file_args::path_argument(1)?;
+    let raw = read_argument(2,128*1024*1024)?;
+    if equal(&mode,b"terms") { return terms(&raw); }
+    if equal(&mode,b"coverage") {
+        let patterns = array_offsets(&raw,0)?;
+        if patterns.len() == 0 { return None; }
+        let pat = string(&raw,patterns[patterns.len()-1])?;
+        let value = bits(&pat)?;
+        let mut t = table();
+        let term = coverage(&mut t,&raw,&patterns,value.len() as u64)?;
+        return encoded(&t,term);
+    }
+    if equal(&mode,b"compiled") || equal(&mode,b"aligned") || equal(&mode,b"trees") {
+        return batch(&raw,&mode,b"{}");
+    }
+    if equal(&mode,b"projection") || equal(&mode,b"arguments") || equal(&mode,b"writes") || equal(&mode,b"histories") {
+        let tags = read_argument(3,4194304)?;
+        return batch(&raw,&mode,&tags);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid decoder predicates\n"); 1 },
+    }
+}

@@ -114,19 +114,49 @@ fn qualify(d: &[u8], publish: bool) -> Option<Vec<u8>> uses alloc,fs,io,env {
     Some(report)
 }
 
+// The independently reviewed console inventory must agree with the
+// fixtures whose machine proofs will be presented. Bind the input side
+// to the exact producer before reading its linked image or proof rows.
+fn inputs(d:&[u8]) -> Option<Vec<u8>> uses alloc,fs,io,env {
+    let names = encoded(&d,field(&d,0,b"console"))?;
+    let counts = field(&d,0,b"counts");
+    let selected = std::json_members::select_fields(&d,counts,&names)?;
+    let expected = encoded(&d,field(&d,0,b"fixtures"))?;
+    if !equal(&selected,&expected) {
+        eprint_bytes(b"Windows proof inventory differs from the reviewed console releases\n");
+        return None;
+    }
+    let raw = read_argument(3,usize::MAX)?;
+    let report = sorted_ascii(&raw)?;
+    let arch = string(&d,field(&d,0,b"arch"))?;
+    let observed = string(&report,field(&report,0,b"architecture"))?;
+    let producer = encoded(&d,field(&d,0,b"origin"))?;
+    let origin = encoded(&report,field(&report,0,b"provenance"))?;
+    if !equal(&observed,&arch) || !equal(&producer,&origin) {
+        eprint_bytes(b"wrong Windows proof producer for ");
+        eprint_bytes(&arch);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    encoded(b"true",0)
+}
+
 fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"source") { return source(); }
     let request = read_argument(2,usize::MAX)?;
     let d = sorted_ascii(&request)?;
+    if equal(&mode,b"inputs") { return inputs(&d); }
     if equal(&mode,b"proofs") { return proofs::inventory(&d); }
     if equal(&mode,b"reader") {
         let left = read_argument(3,usize::MAX)?;
         let right = read_argument(4,usize::MAX)?;
-        match proofs::regression(&d,&left,&right) {
-            Some(report) => { return Some(report); },
+        let regression = proofs::regression(&d,&left,&right);
+        let result_text = match regression {
+            Some(report) => report,
             None => { eprint_bytes(b"reader Core or ordered goals differ across targets\n"); return None; },
-        }
+        };
+        return Some(result_text);
     }
     if equal(&mode,b"report") || equal(&mode,b"publish") {
         return qualify(&d,equal(&mode,b"publish"));

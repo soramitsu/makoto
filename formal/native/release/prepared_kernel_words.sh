@@ -14,7 +14,7 @@ if [ "${1-}" = --word ]; then
         header|frame) [ "$#" = 6 ] || bad ;;
         *) bad ;;
     esac
-    exec "${PYTHON:-python3}" -IB "$here/encoder/engines.py" check-word "$@"
+    exec bash "$here/kernel_words/project.sh" "$@"
 fi
 image='' proof='' out=''
 while [ "$#" -gt 0 ]; do
@@ -32,4 +32,4 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 [ -n "$image" ] && [ -n "$proof" ] && [ -n "$out" ] || bad
-exec "${PYTHON:-python3}" -IB "$here/encoder/engines.py" rebuild-words "$image" "$proof" "$out"
+exec bash "$here/kernel_words/replay.sh" "$image" "$proof" "$out"

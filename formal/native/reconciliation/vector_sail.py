@@ -2,7 +2,6 @@
 """Run linked A64 trials on the upstream Armv9.4-A Sail-generated C machine."""
 import argparse
 from contextlib import contextmanager
-import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -12,16 +11,15 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import vector_isa, qualify_collected, vector_sail_steps, vector_sail_batch, vector_retail
+    from . import vector_isa, qualify_collected, vector_segments
 else:
     import vector_isa
     import qualify_collected
-    import vector_sail_steps
-    import vector_sail_batch
-    import vector_retail
+    import vector_segments
+
+from core_binding import read_regular as read
 
 check = vector_isa.check
-read = vector_isa.path_evidence.read_regular
 HERE = Path(__file__).resolve().parent
 SNAPSHOT = "44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e"
 MODEL = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
@@ -43,38 +41,44 @@ REGS = set(SCALAR+Q+["pc"])
 
 
 def header(src):
-    """Use the generated types themselves across the two translation units."""
-    def definition(name):
-        first = src.index(b"\nstruct "+name.encode()+b" {")+1
-        return src[first:src.index(b"};", first)+2].decode()
+    """Keep this adapter usable by the isolated runtime replay."""
+    from core_binding import run_checker
+    return run_checker("reconciliation/sail_snapshot", ["header"], [src]).decode()
 
-    lines = ["extern void model_init(void), model_fini(void);",
-             "extern unit z__InitSystem(unit), zstep_model(unit);",
-             "extern bool have_exception;", definition("zProcState"),
-             "extern struct zProcState zPSTATE;", definition("zz5vecz8z5bvz9"),
-             "extern struct zz5vecz8z5bvz9 z_Z;"]
-    for name in ("SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 TCR_EL1 _TTBR0_EL1 "
-                 "SCTLR_EL1 ID_AA64MMFR0_EL1 ESR_EL1 ESR_EL2 ESR_EL3").split():
-        tag = "z"+name.lstrip("_")+"_Type"
-        lines += [definition(tag), f"extern struct {tag} z{name};"]
-    names = [f"zR{i}" for i in range(31)]
-    lines.append("extern uint64_t z_PC, zSP_EL0, zFAR_EL1, zFAR_EL2, zFAR_EL3, "+", ".join(names)+";")
-    lines.append("static uint64_t *const gprs[] = {"+", ".join("&"+r for r in names)+"};")
-    return "\n".join(lines)+"\n"
+
+def _stage(mode, source, target, error=None):
+    from core_binding import checker_path
+    tool = checker_path("reconciliation/sail_snapshot")
+    process = subprocess.run([tool, mode, source, target], capture_output=True)
+    check(process.returncode == 0, error or process.stderr.decode().strip() or "bad Sail input")
+
+
+def _unpack(snapshot, work):
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        _stage("snapshot", snapshot, folder, "wrong Arm emulator snapshot")
+        with (folder/"model").open("xb") as stream:
+            subprocess.run(["gzip", "-dc", folder/"armv9.c.gz"], stdout=stream, check=True)
+        _stage("model", folder/"model", work, "wrong Arm model")
+
+
+def model(snapshot):
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        _unpack(snapshot, folder)
+        return (folder/"armv9.c").read_bytes()
+
+
+def boundaries(src):
+    from core_binding import run_checker
+    rows = run_checker("reconciliation/hidden_sources", ["index"], [src])
+    return {name.encode(): (start, end) for name, start, end in json.loads(rows)}
 
 
 def prepare(snapshot, runtime, work):
-    data = read(snapshot, 19_000_000, "invalid Arm emulator snapshot")
-    check(sha256(data).hexdigest() == SNAPSHOT, "wrong Arm emulator snapshot")
-    model = gzip.decompress(data)
-    check(sha256(model).hexdigest() == MODEL, "wrong Arm model")
-    (work/"armv9.c").write_bytes(model)
-    (work/"arm_snapshot.h").write_text(header(model))
-    for name, pin in LIB.items():
-        data = read(runtime/name, 1 << 20, "invalid Sail runtime input")
-        check(sha256(data).hexdigest() == pin, "wrong Sail runtime "+name)
-        (work/name).write_bytes(data)
-    (work/"vector_sail.c").write_bytes((HERE/"vector_sail.c").read_bytes())
+    _unpack(snapshot, work)
+    _stage("runtime", runtime, work)
+    (work/"vector_sail.c").write_bytes(read(HERE/"vector_sail.c", 1 << 20, "invalid Sail adapter"))
 
 
 def build(work, gmp, *, trace=False, continuous=False):
@@ -152,13 +156,13 @@ def inputs(evidence, kind):
     if kind == "chain":
         # Compare every extra caller word and PC, including the failure edges.
         if __package__:
-            from . import vector_caller_isa
+            from . import vector_caller
         else:
-            import vector_caller_isa
+            import vector_caller
 
         def calls(raw):
             return {k: [(e.ins.address, bytes(e.ins.bytes)) for e in ops]
-                    for k, ops in vector_caller_isa.decode(raw).items()}
+                    for k, ops in vector_caller.instruction_regions(raw).items()}
 
         check(calls(versions[0][2]) == calls(versions[1][2]), "different caller on rebuild")
     return [x[0] for x in versions], versions[0][1], versions[0][2]
@@ -171,16 +175,16 @@ def refusal(machine, data, old):
     amounts. Only the first group and selector sample are needed. Put the
     relocated __DATA at the start of the writable block at 5 GiB.
     """
-    ce, caller = vector_retail.ce, vector_retail.caller
+    ce, caller = vector_segments, vector_segments.caller
     base = (5 << 30)-0x60000
     slot, counter = base+0x60c00, base+0x60cd0
-    sp, ledger = vector_retail.SP, vector_retail.LEDGER
+    sp, ledger = vector_segments.SP, vector_segments.LEDGER
     high = old >> 63
-    stop = base+0x445c0 if high else vector_retail.TLS
+    stop = base+0x445c0 if high else vector_segments.TLS
     frame = dict(x0=ce.CAPTURE, x8=ce.RESULT, x30=ce.RETURN, sp=sp, x18=0x12345678)
     image = bytearray(data)
     struct.pack_into("<Q", image, counter-base, old)
-    struct.pack_into("<Q", image, slot-base, vector_retail.TLS)
+    struct.pack_into("<Q", image, slot-base, vector_segments.TLS)
     desc = b"".join(pack(ce.ROWS, p, ce.ROWS) for p in ce.BASES)
     memory = [(base, bytes(image)), (sp-1456, bytes([0xa5])*1456),
               (ce.RESULT, ce.POISON), (ce.CAPTURE, pack(ce.HEADER)), (ce.HEADER, desc)]
@@ -202,18 +206,96 @@ def refusal(machine, data, old):
     return dict(initial=old, final=final, steps=steps, base=hex(base), stop=hex(stop))
 
 
+def relay(machine, command):
+    """Relay framed requests. The checker reads directly from the emulator pipe."""
+    with subprocess.Popen(["stdbuf", "-o0", *command], stdin=machine.p.stdout, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as driver:
+        try:
+            while True:
+                line = driver.stdout.readline(16)
+                if not line:
+                    raise ValueError(driver.stderr.read().decode().strip() or "incomplete Sail replay")
+                n = int(line)
+                if n == 0:
+                    break
+                check(0 < n <= 1 << 22, "invalid Sail message size")
+                request = driver.stdout.read(n)
+                check(len(request) == n and driver.stdout.read(1) == b"\n", "short Sail message")
+                machine.p.stdin.write(request)
+                machine.p.stdin.flush()
+            report = driver.stdout.read()
+            check(driver.wait() == 0 and not driver.stderr.read(), "failed Sail replay")
+            return json.loads(report)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+
+
+def individual(machine, effects, extended, probe=None):
+    from core_binding import checker_path
+    binary = checker_path("reconciliation/instruction_trials")
+    with TemporaryDirectory() as tmp:
+        meta, oracle = Path(tmp)/"program", Path(tmp)/"effects"
+
+        def plan(data):
+            meta.write_bytes(data)
+            result = subprocess.run([binary, "plan", meta], capture_output=True)
+            check(result.returncode == 0, result.stderr.decode().strip() or "invalid instruction plan")
+            return result.stdout
+
+        family = 2 if probe else int(extended)
+        records = vector_isa.sail_effects(effects, family, plan)
+        oracle.write_bytes(records)
+        command = [binary, "steps", meta, oracle]
+        if probe is None:
+            return relay(machine, command)
+        key, bit = probe
+        expected = bytearray(subprocess.check_output([binary, "probe", meta, oracle]))
+        offset = 272 + 16*Q.index(key)
+        low = not any(expected[offset+8:offset+16])
+        expected[offset + bit//8] |= 1 << (bit % 8)
+        result = subprocess.run(command, input=pack(0x5341494c, 1) + expected, capture_output=True)
+        check(result.returncode == 1, "accepted changed vector register")
+        return [low, result.stderr.decode().strip()]
+
+
+def batches(machine, bodies, extended):
+    """Forward length-delimited requests and let the checker read Sail's stdout directly."""
+    from core_binding import checker_path
+    check(set(bodies) == {"batch", "scalar"}, "missing grouped code")
+    code = bytearray()
+    for key, words in (("batch", 422), ("scalar", 1527)):
+        pc, raw = bodies[key]
+        check(len(raw) == 4*words, f"unexpected {key} extent")
+        code.extend(pack(pc) + raw)
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "code"
+        path.write_bytes(code)
+        mode = "all-batches" if extended else "batches"
+        command = [checker_path("reconciliation/vector_trials"), mode, path]
+        return relay(machine, command)
+
+
 def run_link(prog, evidence, kind, *, extended_steps=False, extended_batches=False):
     digests, bodies, data = inputs(evidence, kind)
     report = dict(images=digests)
     with running(prog) as machine:
-        report["individual"] = vector_sail_steps.audit(machine, bodies, extended=extended_steps)
+        effects = vector_isa.decode(bodies)
+        check({name: len(ops) for name, ops in effects.items()} == dict(batch=422, scalar=1527),
+              "incomplete grouped code")
+        report["individual"] = individual(machine, effects, extended_steps)
         if kind == "chain":
-            caller = vector_sail_steps.audit_caller(machine, data, extended=extended_steps)
+            if __package__:
+                from . import vector_caller
+            else:
+                import vector_caller
+            vector_caller._canonical(data)
+            caller = individual(machine, vector_caller.instruction_regions(data), extended_steps)
             check(caller["words"] == 479, "missing linked caller")
             report["caller"] = caller
     # A clean emulator for the full executions, including freshly seeded data.
     with running(prog) as machine:
-        report["batches"] = vector_sail_batch.audit(machine, bodies, extended=extended_batches)
+        report["batches"] = batches(machine, bodies, extended_batches)
     if kind == "chain":
         for name, old in (("resolver", 0), ("diagnostic", (1 << 64)-1)):
             with running(prog) as machine:
@@ -234,10 +316,7 @@ def observe(action, *args):
     """Exercise the independent stream transport and local instruction models."""
     from io import BytesIO
     from types import SimpleNamespace
-    if __package__:
-        from . import vector_sail_retail as retail
-    else:
-        import vector_sail_retail as retail
+    from core_binding import run_checker
 
     if action == "snapshot":
         with TemporaryDirectory() as tmp:
@@ -262,42 +341,38 @@ def observe(action, *args):
         return Machine(None).run(4, 0, 1, args[0], [], [])
     if action == "upper":
         code, key, bit = args
-        steps = vector_sail_steps
-        effect, = vector_isa.decode({"case": (1 << 32, bytes.fromhex(code))})["case"]
-        trial = next(steps.cross.trials(steps.cross.SEED))
-        _, expected, _, _, data, _, _ = steps._prepare(effect, 0, trial)
-        low = expected[key] < 1 << 64
-        expected[key] |= 1 << bit
-        wrong = SimpleNamespace(run=lambda *args: (1, expected, data))
-        try:
-            steps._step(wrong, effect, 0, trial, "BSL")
-        except steps.cross.Difference as error:
-            return [low, str(error)]
+        effects = vector_isa.decode({"BSL": (1 << 32, bytes.fromhex(code))})
+        return individual(None, effects, False, (key, bit))
     if action == "cases":
-        trials = list(vector_sail_batch.cases(False))
-        reference = vector_sail_batch.execution.reference
-        return [len(trials), {name: reference(values, opening,
-                              [len(values)+int(i == bad) for i in range(8)])[:2]
-                              for name, values, opening, bad in trials}]
+        return json.loads(vector_isa.arm.run_checker("reconciliation/vector_trials", ["labels"], []))
     if action == "stops":
-        cpu = retail.uc.Uc(retail.uc.UC_ARCH_ARM64, retail.uc.UC_MODE_ARM)
+        uc, regs = vector_segments.uc, vector_segments.regs
+        cpu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
         cpu.mem_map(0x1000, 4096)
         cpu.mem_write(0x1000, bytes.fromhex("00040091 ffffff17"))
+
+        def step(start, stop, limit):
+            cpu.ctl_flush_tb()
+            cpu.emu_start(start, stop, count=limit)
+            run_checker("reconciliation/retail_link", ["stop"], [pack(cpu.reg_read(regs["pc"]), stop)])
+
         values = []
         for _ in range(args[0]):
-            retail.run_until(cpu, 0x1000, 0x1004, 8)
-            values.append(cpu.reg_read(retail.regs["x0"]))
-            retail.run_until(cpu, 0x1004, 0x1000, 8)
+            step(0x1000, 0x1004, 8)
+            values.append(cpu.reg_read(regs["x0"]))
+            step(0x1004, 0x1000, 8)
         try:
-            retail.run_until(cpu, 0x1000, args[1], args[2])
+            step(0x1000, args[1], args[2])
         except ValueError as error:
             return [values, str(error)]
     if action == "boundary":
         key, = args
-        state = dict.fromkeys(retail.regs, 0)
-        if key is None or key == "memory":
-            return retail.boundary(state, state, [b"abc"], [b"abd" if key else b"abc"])
-        return retail.boundary(state, dict(state, **{key: 1}), [], [])
+        state = dict.fromkeys(vector_segments.regs, 0)
+        other = state if key in (None, "memory") else dict(state, **{key: 1})
+        run_checker("reconciliation/retail_link", ["boundary"],
+                    [vector_segments.bank(state), vector_segments.bank(other),
+                     b"abc", b"abd" if key == "memory" else b"abc"])
+        return None
     raise ValueError("unknown Sail observation")
 
 
@@ -313,13 +388,11 @@ def exercise():
 
 
 def retail_run(prog, evidence):
-    if __package__:
-        from . import vector_sail_retail as driver
-    else:
-        import vector_sail_retail as driver
     digests, _, data = inputs(evidence, "chain")
-    with running(prog) as machine:
-        result = driver.audit(machine, data)
+    with TemporaryDirectory() as tmp:
+        image = Path(tmp) / "chain"
+        image.write_bytes(data)
+        result = vector_segments.replay(image, prog)
     check(result["image_sha256"] == digests[0] and result["batch_calls"] == 16 and
           len(result["boundaries"]) == 17 and result["column_bytes"] == 50_000_000,
           "incomplete retail boundary checks")

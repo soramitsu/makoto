@@ -1,0 +1,201 @@
+use std::bytes::find;
+use std::csv::field;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::write_new;
+
+// Pack an earthquake catalogue into the point cloud on the home page of
+// makoto-lang.org. Input is a CSV with the columns id, time, latitude,
+// longitude, depth in km, magnitude and place. Each event becomes three
+// little-endian 16-bit words, in catalogue order:
+//   longitude, with 0 at 180 degrees west and 65535 at 180 degrees east
+//   latitude, with 0 at the south pole and 65535 at the north pole
+//   depth in whole km (low 10 bits) and tenths of magnitude above 4.8
+
+// A signed decimal field in thousandths, rounded to the nearest one. Digits
+// after the fourth decimal cannot change the packed value.
+fn thousandths(text: &[u8]) -> Option<i64> {
+    let n = text.len();
+    let mut i: usize = 0;
+    let mut negative = false;
+    if n > 0 && text[0] == 45 {
+        negative = true;
+        i = 1;
+    }
+    let mut value: i64 = 0;
+    let mut digits: usize = 0;
+    let mut places: usize = 0;
+    let mut point = false;
+    while i < n
+        invariant i <= n
+        invariant 0 <= value && value <= 9999999
+        invariant places <= 4
+        decreases n - i
+    {
+        let c = text[i];
+        if c == 46 {
+            if point {
+                return None;
+            }
+            point = true;
+        } else {
+            if c < 48 || c > 57 {
+                return None;
+            }
+            if !point || places < 4 {
+                if value > 999998 {
+                    return None;
+                }
+                value = value * 10 + ((c - 48) as i64);
+                if point {
+                    places += 1;
+                }
+            }
+            if digits < 64 {
+                digits += 1;
+            }
+        }
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    // Four decimal places at most were read. Scale to exactly four, then round.
+    while places < 4
+        invariant places <= 4
+        invariant 0 <= value && value <= 99990000000
+        decreases 4 - places
+    {
+        if value > 9999000000 {
+            return None;
+        }
+        value = value * 10;
+        places += 1;
+    }
+    let rounded = (value + 5) / 10;
+    if negative {
+        return Some(0 - rounded);
+    }
+    Some(rounded)
+}
+
+fn word(out: &mut Vec<u8>, value: i64) -> bool
+    uses alloc
+{
+    if value < 0 || value > 65535 {
+        return false;
+    }
+    let pair = [(value % 256) as u8, (value / 256) as u8];
+    let ready = vec_try_reserve(&mut out, 2);
+    if !ready {
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &pair);
+    true
+}
+
+fn event(out: &mut Vec<u8>, lat: i64, lon: i64, depth: i64, mag: i64) -> bool
+    uses alloc
+{
+    if lat < -90000 || lat > 90000 || lon < -180000 || lon > 180000 {
+        return false;
+    }
+    // Some shallow events are reported above sea level.
+    let below = if depth < 0 { 0 } else { depth };
+    if below > 1000000 || mag < 4800 || mag > 11000 {
+        return false;
+    }
+    let km = (below + 500) / 1000;
+    let tenths = (mag - 4800 + 50) / 100;
+    let x = ((lon + 180000) * 65535 + 180000) / 360000;
+    let y = ((lat + 90000) * 65535 + 90000) / 180000;
+    word(&mut out, x) && word(&mut out, y) && word(&mut out, tenths * 1024 + km)
+}
+
+fn pack(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let header = 43usize;
+    if data.len() < header
+        || find(&data[0..header], b"id,time,latitude,longitude,depth,mag,place\n", 0) != 0
+    {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut pos: usize = header;
+    while pos < data.len()
+        invariant pos <= data.len()
+        decreases data.len() - pos
+    {
+        let row = pos;
+        let mut values = [0i64; 7];
+        let mut column: usize = 0;
+        let mut open = true;
+        while open
+            invariant pos <= data.len()
+            invariant column <= 7
+            decreases 8 - column
+        {
+            if column >= 7 {
+                return None;
+            }
+            let cell = field(&data, pos)?;
+            if column >= 2 && column <= 5 {
+                values[column] = thousandths(&data[cell.start..cell.end])?;
+            }
+            pos = cell.next;
+            column += 1;
+            open = !cell.last;
+        }
+        if column != 7 || pos <= row {
+            return None;
+        }
+        if !event(&mut out, values[2], values[3], values[4], values[5]) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut extra = [0u8; 1];
+    let more = os_arg(3, &mut extra);
+    let target = path_argument(2);
+    let path = match target {
+        Some(p) => p,
+        None => {
+            eprint_bytes(b"usage: quake_points CATALOG.csv NEW_FILE\n");
+            return 2;
+        }
+    };
+    if more != -2 {
+        eprint_bytes(b"usage: quake_points CATALOG.csv NEW_FILE\n");
+        return 2;
+    }
+    let source = read_argument(1, 67108864);
+    let data = match source {
+        Some(d) => d,
+        None => {
+            eprint_bytes(b"quake_points: cannot read the catalogue\n");
+            return 1;
+        }
+    };
+    let packed = pack(&data);
+    let points = match packed {
+        Some(p) => p,
+        None => {
+            eprint_bytes(b"quake_points: the catalogue has a header or row this tool does not read\n");
+            return 1;
+        }
+    };
+    let saved = write_new(&path, &points);
+    match saved {
+        Ok(_) => 0,
+        Err(_) => {
+            eprint_bytes(b"quake_points: cannot create the new file\n");
+            1
+        }
+    }
+}

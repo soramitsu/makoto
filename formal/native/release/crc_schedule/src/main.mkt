@@ -546,6 +546,17 @@ fn model(out: &mut Buffer, root: &[u8], name: &[u8], path: &[u8]) -> Option<()> 
     module_source(&mut out,b"wide",&name,&source)
 }
 
+// The receipt commits to the 2,048 linked bytes. The symbol address
+// and the observer's hexadecimal wire representation are separate data.
+fn linked_table(symbols: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = item(&symbols,0,0);
+    num(&symbols,item(&symbols,row,0))?;
+    let raw = text(&symbols,item(&symbols,row,1))?;
+    let table = std::hex::decode(&raw)?;
+    if table.len() != 2048 || item(&symbols,0,1) < symbols.len() { return None; }
+    Some(table)
+}
+
 // Inputs from the linked machine observer retain the trace JSON on the
 // first line and the original binary register forms after the newline.
 fn linked_projection() -> Option<Vec<u8>> uses alloc,env,fs {
@@ -564,9 +575,7 @@ fn linked_projection() -> Option<Vec<u8>> uses alloc,env,fs {
     let meta = compact(&raw)?;
     let symbols = compact(&constants)?;
     let row = item(&symbols,0,0);
-    let hex_table = text(&symbols,item(&symbols,row,1))?;
-    let table = std::hex::decode(&hex_table)?;
-    if table.len() != 2048 || item(&symbols,0,1) < symbols.len() { return None; }
+    let table = linked_table(&symbols)?;
     let mut pair = buffer();
     put(&mut pair,b"[");
     number(&mut pair,num(&meta,field(&meta,0,b"start"))?);
@@ -700,6 +709,24 @@ fn run() -> Option<Vec<u8>>
         return None;
     }
     let mut extra = [0u8; 1];
+    if equal(&cmd[0..n as usize],b"table-digest") {
+        let more = os_arg(3,&mut extra);
+        if more != -2 { return None; }
+        let raw = input(2)?;
+        let doc = compact(&raw)?;
+        let table = linked_table(&doc)?;
+        let hash = hex(&table);
+        return std::bytes::copy(&hash);
+    }
+    if equal(&cmd[0..n as usize],b"digest") {
+        let more = os_arg(3,&mut extra);
+        if more != -2 { return None; }
+        let path = std::file_args::path_argument(2)?;
+        return match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+            Ok(d) => std::bytes::copy(&d.hash),
+            Err(_) => None,
+        };
+    }
     if equal(&cmd[0..n as usize],b"linked") { return linked_projection(); }
     if equal(&cmd[0..n as usize],b"changed") { return changed(); }
     if equal(&cmd[0..n as usize],b"projections") { return projections(); }

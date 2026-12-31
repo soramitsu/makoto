@@ -1,0 +1,173 @@
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+fn complete(out: Writer) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(d) => d.len() > 0, None => true, }
+{
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn inventory(net: &[u8], narrow: &[u8], broad: &[u8]) -> Option<Vec<u8>> {
+    let cols = array_offsets(&net,0)?;
+    if cols.len() != 9 || count(&narrow,0)? != 2 || count(&broad,0)? != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..7 {
+        if i >= cols.len() { return None; }
+        put_json(&mut out,&net,cols[i])?;
+        put(&mut out,b",");
+    }
+    put_json(&mut out,&narrow,item(&narrow,0,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&broad,item(&broad,0,0))?;
+    put(&mut out,b"]");
+    complete(out)
+}
+
+fn alias(out: &mut Writer, d: &[u8], keys: &[usize], values: &[u8], pos: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&values,pos)?;
+    if keys.len() != rows.len() { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= keys.len() || i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,keys[i])?;
+        put(&mut out,b":");
+        number(&mut out,unsigned(&values,rows[i])?);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn network(out: &mut Writer, refs: &[u8], fs: &[usize], graph: &[u8]) -> Option<()> uses alloc {
+    let fields = member_offsets(&graph,0)?;
+    if fields.len() != 9 { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&graph,fields[i].key)?;
+        put_json(&mut out,&graph,fields[i].key)?;
+        put(&mut out,b":");
+        if equal(&name,b"functions") { alias(&mut out,&refs,&fs,&graph,fields[i].value)?; }
+        else { put_json(&mut out,&graph,fields[i].value)?; }
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn subset(out: &mut Writer, data: &[u8], labels: &[usize], flags: &[u8]) -> Option<()> uses alloc {
+    if flags.len() != labels.len() { return None; }
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..flags.len() {
+        if flags[i] == 0 { continue; }
+        if i >= labels.len() { return None; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put_json(&mut out,&data,labels[i])?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn partition(out: &mut Writer, retained: &[u8], used: &[u8], include: bool) -> Option<()> uses alloc {
+    if retained.len() != used.len() { return None; }
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..used.len() {
+        if i >= retained.len() { return None; }
+        if (used[i] != 0 || retained[i] != 0) != include { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn validate(refs: &[u8], fs: &[usize], keep: &[u8], narrow: &[u8], broad: &[u8]) -> Option<()> uses alloc {
+    let short = selection::flags(&narrow,item(&narrow,0,0),fs.len())?;
+    let long = selection::flags(&broad,item(&broad,0,0),fs.len())?;
+    for i in 0usize..fs.len() {
+        if i >= fs.len() || i >= short.len() || i >= long.len() || i >= keep.len() { return None; }
+        if short[i] > long[i] { return None; }
+        let name = string(&refs,fs[i])?;
+        let leaf = starts_with(&name,b"zdecode_");
+        if (leaf && short[i] != 0) != (keep[i] != 0) { return None; }
+    }
+    Some(())
+}
+
+pub fn report(refs: &[u8], net: &[u8], narrow: &[u8], broad: &[u8], graph: &[u8], sites: &[u8]) -> Option<Vec<u8>> {
+    let cols = array_offsets(&refs,0)?;
+    if cols.len() != 6 || count(&net,0)? != 9 || count(&sites,0)? != 971 { return None; }
+    let fs = array_offsets(&refs,cols[0])?;
+    let regs = array_offsets(&refs,cols[1])?;
+    if fs.len() != 14632 || regs.len() != 1391 { return None; }
+    let keep = selection::flags(&net,item(&net,0,5),fs.len())?;
+    validate(&refs,&fs,&keep,&narrow,&broad)?;
+    let retained = selection::flags(&net,item(&net,0,6),regs.len())?;
+    let escape = selection::flags(&refs,cols[4],regs.len())?;
+    let helper = selection::flags(&refs,cols[5],regs.len())?;
+    let restricted = selection::flags(&narrow,item(&narrow,0,1),regs.len())?;
+    let all = selection::flags(&broad,item(&broad,0,1),regs.len())?;
+    for i in 0usize..restricted.len() {
+        if i >= restricted.len() || i >= all.len() || restricted[i] > all[i] { return None; }
+    }
+    if cols.len() != 6 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"registers\":"); put_json(&mut out,&refs,cols[1])?;
+    put(&mut out,b",\"sites\":"); put_json(&mut out,&sites,0)?;
+    put(&mut out,b",\"function_count\":"); number(&mut out,fs.len() as u64);
+    put(&mut out,b",\"graph\":");
+    network(&mut out,&refs,&fs,&graph)?;
+    put(&mut out,b",\"unrestricted_functions\":"); number(&mut out,count(&broad,item(&broad,0,0))? as u64);
+    put(&mut out,b",\"restricted_functions\":"); number(&mut out,count(&narrow,item(&narrow,0,0))? as u64);
+    put(&mut out,b",\"escaped\":"); subset(&mut out,&refs,&regs,&escape)?;
+    put(&mut out,b",\"helper_mentions\":"); subset(&mut out,&refs,&regs,&helper)?;
+    put(&mut out,b",\"c_clauses\":2812,\"ordinary_clauses\":1036,\"decoders\":");
+    subset(&mut out,&refs,&fs,&keep)?;
+    put(&mut out,b",\"support\":"); partition(&mut out,&retained,&restricted,true)?;
+    put(&mut out,b",\"excluded\":"); partition(&mut out,&retained,&restricted,false)?;
+    put(&mut out,b",\"support_all\":"); partition(&mut out,&retained,&all,true)?;
+    put(&mut out,b",\"excluded_all\":"); partition(&mut out,&retained,&all,false)?;
+    put(&mut out,b"}");
+    complete(out)
+}
+
+pub fn columns(data: &[u8], graph: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    if graph {
+        let root = field(&data,0,b"graph");
+        put_json(&mut out,&data,field(&data,root,b"root"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,root,b"ordinary"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,root,b"gated"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,root,b"refs"))?;
+    } else {
+        put_json(&mut out,&data,field(&data,0,b"registers"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,0,b"sites"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,0,b"support"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,0,b"excluded"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,0,b"support_all"))?;
+        put(&mut out,b","); put_json(&mut out,&data,field(&data,0,b"excluded_all"))?;
+    }
+    put(&mut out,b"]");
+    complete(out)
+}

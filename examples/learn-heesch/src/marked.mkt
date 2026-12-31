@@ -11,9 +11,13 @@ pub const LEFT: usize = 2;
 pub const RIGHT: usize = 3;
 // An edge between two cells of the same tile.
 pub const INNER: usize = 4;
-// Marks from here on are private. Two of them meet unless they are equal, so
-// an edge with a number of its own can still become a bump or a dent.
+// A bump keeps both halves of its edge, a dent neither, and a left or right
+// edge one of them. Where two edges meet, the left half of one faces the
+// right half of the other, and exactly one side may keep it. Marks from here
+// on name the two halves by numbers below HALF. Halves with equal numbers
+// have equal states, and other halves may still differ.
 pub const OWN: usize = 8;
+pub const HALF: usize = 128;
 // Cells per tile. Two bits for each of 6*10 edges fit one u128.
 pub const MOST: usize = 10;
 
@@ -55,6 +59,8 @@ pub struct Field {
     log: Vec<usize>,
     logged: usize,
     queue: Vec<usize>,
+    // Whether an orientation is a mirror image.
+    turned: [bool; 12],
     pocket: [usize; 64],
     target: usize,
     limit: usize,
@@ -68,12 +74,17 @@ pub struct Field {
     pub kept: usize,
 }
 
+pub fn halves(left: usize, right: usize) -> usize { OWN + left + HALF*right }
+
 pub fn mirrored(m: usize) -> usize {
-    if m == LEFT { RIGHT } else if m == RIGHT { LEFT } else { m }
+    if m >= OWN { halves((m-OWN)/HALF, (m-OWN)%HALF) }
+    else if m == LEFT { RIGHT } else if m == RIGHT { LEFT } else { m }
 }
 
 pub fn mates(a: usize, b: usize) -> bool {
-    if a >= OWN && b >= OWN { return a != b; }
+    if a >= OWN && b >= OWN {
+        return (a-OWN)%HALF != (b-OWN)/HALF && (a-OWN)/HALF != (b-OWN)%HALF;
+    }
     (a == BUMP && b == DENT) || (a == DENT && b == BUMP) || (a == b && (a == LEFT || a == RIGHT))
 }
 
@@ -133,22 +144,22 @@ pub fn orient(key: u128, n: usize, marks: &[usize], t: usize, cells: &mut [usize
 }
 
 // The marks as one number. Equal codes on one shape are equal markings.
-fn code(paint: &[usize], n: usize, swap: bool, flat: bool) -> u128 {
+fn code(paint: &[usize], n: usize, swap: usize) -> u128 {
     let mut out = 0u128;
     for i in 0usize..6*n {
         let mut m = paint[i];
         if m == INNER { continue; }
-        if swap && m <= DENT { m = 1-m; }
-        if flat && m == RIGHT { m = LEFT; }
+        if swap % 2 == 1 && m <= DENT { m = 1-m; }
+        if swap / 2 == 1 { m = mirrored(m); }
         out = out | ((m as u128) << ((2*i) as u32));
     }
     out
 }
 
-// The same number for markings that differ by a symmetry of the shape or by
-// exchanging all bumps and dents. Neither changes any corona number. When
-// only rotations are allowed, a mirrored tile is equivalent as a whole.
-pub fn canonical(key: u128, n: usize, marks: &[usize], turns: usize) -> u128 {
+// The same number for markings that differ by a symmetry of the shape, by
+// exchanging all bumps and dents, or by exchanging all left and right edges.
+// None of these changes a corona number, with or without mirror images.
+pub fn canonical(key: u128, n: usize, marks: &[usize]) -> u128 {
     assert n > 0 && n <= MOST;
     let mut best = u128::MAX;
     let mut cells = [0usize; 16];
@@ -158,8 +169,8 @@ pub fn canonical(key: u128, n: usize, marks: &[usize], turns: usize) -> u128 {
         let mut same = true;
         for i in 0usize..n { if cells[i] != hex::cell(key, i) { same = false; } }
         if !same { continue; }
-        for swap in 0usize..2 {
-            let value = code(&paint, n, swap == 1, turns == 6);
+        for swap in 0usize..4 {
+            let value = code(&paint, n, swap);
             if value < best { best = value; }
         }
     }
@@ -196,7 +207,7 @@ pub fn new() -> Field uses alloc {
     Field { n: 0, kinds: 0, reach: 0, off: off, paint: paint, from: from, clash: clash,
             ids: ids, box_mark: box_mark, box_stamp: 0, grid: grid, mark: mark, stamp: 0, blocked: blocked,
             lost: lost, tiles: tiles, level: level, count: 0, front: front, top: 0, log: log,
-            logged: 0, queue: queue, pocket: [0usize; 64], target: 0, limit: 0, steps: 0,
+            logged: 0, queue: queue, turned: [false; 12], pocket: [0usize; 64], target: 0, limit: 0, steps: 0,
             most: 0, loose: false, place: place, patch: patch, kept: 0 }
 }
 
@@ -213,7 +224,7 @@ pub fn load(s: &mut Field, key: u128, n: usize, marks: &[usize], turns: usize) {
     let mut paint = [0usize; 96];
     let mut own = [0usize; 96];
     let mut names = [0usize; 96];
-    for i in 0usize..6*n { own[i] = OWN+i; }
+    for i in 0usize..6*n { own[i] = halves(i, i); }
     for t in 0usize..turns {
         orient(key, n, &own, t, &mut cells, &mut names);
         orient(key, n, &marks, t, &mut cells, &mut paint);
@@ -232,7 +243,8 @@ pub fn load(s: &mut Field, key: u128, n: usize, marks: &[usize], turns: usize) {
         for i in 0usize..n {
             s.off[o*n+i] = (cells[i] & 15) + SIDE*(cells[i] >> 4) -% ((cells[0] & 15) + SIDE*(cells[0] >> 4));
         }
-        for i in 0usize..6*n { s.paint[6*o*n+i] = paint[i]; s.ids[6*o*n+i] = names[i]-OWN; }
+        for i in 0usize..6*n { s.paint[6*o*n+i] = paint[i]; s.ids[6*o*n+i] = if names[i] < OWN { 0 } else { (names[i]-OWN)%HALF }; }
+        s.turned[o] = t >= 6;
         s.kinds += 1;
     }
     let mut end = 0usize;
@@ -536,8 +548,9 @@ pub fn repeated(s: &Field, place: &[usize]) -> Vec<usize> uses alloc {
     out
 }
 
-// Pairs of tile edges that meet in the patch last reached, each once, as
-// a*6n+b with a <= b. Pairs near the centre come first.
+// Pairs of edge halves that face each other in the patch last reached, each
+// once, as a*12n+b with a <= b. Half 2e is the left one of edge e in the tile
+// itself, and 2e+1 the right one. Pairs near the centre come first.
 pub fn contacts(s: &mut Field, out: &mut Vec<usize>) uses alloc {
     let count = s.kept/2;
     for t in 0usize..count {
@@ -546,16 +559,18 @@ pub fn contacts(s: &mut Field, out: &mut Vec<usize>) uses alloc {
             s.grid[x] = t*s.n+i+1;
         }
     }
-    let mut seen = [0usize; 3600];
+    let mut seen = filled(144*s.n*s.n, 0);
     for t in 0usize..count {
+        let o = s.patch[2*t];
         for i in 0usize..s.n {
-            let x = s.patch[2*t+1] +% s.off[s.patch[2*t]*s.n+i];
+            let x = s.patch[2*t+1] +% s.off[o*s.n+i];
             for k in 0usize..6 {
                 let c = s.grid[x +% near(k)];
                 if c == 0 || (c-1)/s.n == t { continue; }
-                let e = s.ids[6*(s.patch[2*t]*s.n+i)+k];
-                let g = s.ids[6*(s.patch[2*((c-1)/s.n)]*s.n+(c-1)%s.n)+(k+3)%6];
-                meet(&mut seen, 6*s.n, e, g, &mut out);
+                let p = s.patch[2*((c-1)/s.n)];
+                let e = s.ids[6*(o*s.n+i)+k];
+                let g = s.ids[6*(p*s.n+(c-1)%s.n)+(k+3)%6];
+                meet(&mut seen, 12*s.n, e, s.turned[o], g, s.turned[p], &mut out);
             }
         }
     }
@@ -567,13 +582,19 @@ pub fn contacts(s: &mut Field, out: &mut Vec<usize>) uses alloc {
     }
 }
 
-fn meet(seen: &mut [usize], wide: usize, a: usize, b: usize, out: &mut Vec<usize>) uses alloc {
-    let low = if a < b { a } else { b };
-    let high = if a < b { b } else { a };
-    if seen[low*wide+high] != 0 { return; }
-    seen[low*wide+high] = 1;
-    assert vec_try_reserve(&mut out, 1);
-    vec_push(&mut out, low*wide+high);
+// Edges e and g face each other. In a mirror image left and right change.
+fn meet(seen: &mut [usize], wide: usize, e: usize, back: bool, g: usize, away: bool,
+        out: &mut Vec<usize>) uses alloc {
+    for side in 0usize..2 {
+        let a = 2*e + if back { 1-side } else { side };
+        let b = 2*g + if away { side } else { 1-side };
+        let low = if a < b { a } else { b };
+        let high = if a < b { b } else { a };
+        if seen[low*wide+high] != 0 { continue; }
+        seen[low*wide+high] = 1;
+        assert vec_try_reserve(&mut out, 1);
+        vec_push(&mut out, low*wide+high);
+    }
 }
 
 // The same for a periodic tiling found by the period search.
@@ -581,9 +602,11 @@ pub fn repeated_contacts(s: &Field, c: &cycle::Cycle, out: &mut Vec<usize>) uses
     let place = cycle::tiles(&c);
     let cells = repeated(&s, &place);
     let count = cells.len()/8;
-    let mut seen = [0usize; 3600];
+    let mut seen = filled(144*s.n*s.n, 0);
     for x in 0usize..count {
         for k in 0usize..6 {
+            // An edge inside the tile meets its own other side.
+            if cells[8*x+2+k] == INNER { continue; }
             let q = cells[8*x] as i64 + hex::step_q(k);
             let r = cells[8*x+1] as i64 + hex::step_r(k);
             for y in 0usize..count {
@@ -591,11 +614,11 @@ pub fn repeated_contacts(s: &Field, c: &cycle::Cycle, out: &mut Vec<usize>) uses
                 if dr % (c.d as i64) != 0 { continue; }
                 let dq = q - cells[8*y] as i64 - (c.b as i64)*(dr/(c.d as i64));
                 if dq % (c.a as i64) != 0 { continue; }
-                let e = s.ids[6*(place[3*(x/s.n)]*s.n + x%s.n)+k];
-                let g = s.ids[6*(place[3*(y/s.n)]*s.n + y%s.n)+(k+3)%6];
-                // An edge inside the tile meets its own other side.
-                if cells[8*x+2+k] == INNER { break; }
-                meet(&mut seen, 6*s.n, e, g, &mut out);
+                let o = place[3*(x/s.n)];
+                let p = place[3*(y/s.n)];
+                let e = s.ids[6*(o*s.n + x%s.n)+k];
+                let g = s.ids[6*(p*s.n + y%s.n)+(k+3)%6];
+                meet(&mut seen, 12*s.n, e, s.turned[o], g, s.turned[p], &mut out);
                 break;
             }
         }

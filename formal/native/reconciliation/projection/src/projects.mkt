@@ -1,0 +1,66 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::lean_tokens::identifier;
+
+// The original proof host requires these exact declarations before
+// applying the general ordered axiom check. A different dependency from
+// the usual allowlist still changes this particular proof.
+fn headroom(log: &[u8]) -> bool {
+    std::byte_fields::contains_line(&log,b"'NiuePay.Batch.hasRoom_iff' depends on axioms: [propext, Classical.choice, Quot.sound]") &&
+    std::byte_fields::contains_line(&log,b"'NiuePay.Batch.roomStepEq' depends on axioms: [propext, Classical.choice, Quot.sound]") &&
+    std::byte_fields::contains_line(&log,b"'NiuePay.Batch.roomRemaining' depends on axioms: [propext, Quot.sound]") &&
+    std::byte_fields::contains_line(&log,b"'NiuePay.Batch.roomFast' depends on axioms: [propext, Classical.choice, Quot.sound]") &&
+    std::byte_fields::contains_line(&log,b"'NiuePay.Batch.headroomBatch' depends on axioms: [propext, Classical.choice, Quot.sound]")
+}
+
+pub fn observe(output: &[u8], sources: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if output.len() == 0 || sources.len() == 0 { return None; }
+    let modules = member_offsets(&sources,0)?;
+    if modules.len() == 0 { return None; }
+    let mut reports: Vec<u8> = vec_new();
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&sources,modules[i].key)?;
+        if !identifier(&name,false) { return None; }
+        let text = string(&sources,modules[i].value)?;
+        let file = concat(&name,b".lean")?;
+        let observed = linked::load(&output,&file)?;
+        if !equal(&observed,&text) { eprint_bytes(b"proof source changed\n"); return None; }
+        let row = field(&plan,0,&name);
+        let ns = string(&plan,item(&plan,row,0))?;
+        let targets = string(&plan,item(&plan,row,1))?;
+        let log_name = concat(&name,b".log")?;
+        let log = linked::load(&output,&log_name)?;
+        if equal(&name,b"Headroom") && !headroom(&log) {
+            eprint_bytes(b"unexpected proof dependencies in Headroom\n");
+            return None;
+        }
+        let lines = match linked::theorems(&log,&ns,&targets) {
+            Some(proofs) => proofs,
+            None => { eprint_bytes(b"unexpected dependencies\n"); return None; },
+        };
+        let digest = std::sha256::hex(&text);
+        let mut data: Vec<u8> = vec_new();
+        add(&mut data,b"sha256",&digest,true)?;
+        add(&mut data,b"theorems",&lines,false)?;
+        let report = ordered_object(&data)?;
+        add(&mut reports,&name,&report,false)?;
+    }
+    ordered_object(&reports)
+}
+
+pub fn core(raw: &[u8], digest: &[u8], selector: bool) -> Option<Vec<u8>> {
+    if digest.len() != 71 { return None; }
+    let hash = if selector { std::makoto_digest::v1(b"artifact",&raw)? }
+        else { std::makoto_digest::v1(b"core",&raw)? };
+    if !equal(&hash,&digest) { eprint_bytes(b"release bound to different Core\n"); return None; }
+    let doc = std::json_order::sorted_utf8(&raw)?;
+    if !selector { return Some(doc); }
+    std::json_value::encoded(&doc,item(&doc,field(&doc,0,b"fns"),22))
+}

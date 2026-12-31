@@ -1,0 +1,84 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::sha256::hex;
+
+fn hashes(out: &mut Writer, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let entries = member_offsets(&doc,at)?;
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let body = string(&doc,entries[i].value)?;
+        let digest = hex(&body);
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,entries[i].key)?;
+        put(&mut out,b":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn number_of(doc: &[u8], at: usize) -> Option<u64> uses alloc
+    ensures match result { Some(n) => n <= 16777216, None => true, }
+{
+    let n = unsigned(&doc,at)?;
+    if n > 16777216 { return None; }
+    Some(n)
+}
+
+pub fn report(doc: &[u8]) -> Option<Vec<u8>> {
+    let inventory = item(&doc,0,0);
+    let targets = array_offsets(&doc,item(&doc,inventory,0))?;
+    let rows = array_offsets(&doc,item(&doc,0,1))?;
+    let bodies = item(&doc,0,2);
+    if targets.len() != 68 || rows.len() != 68 { return None; }
+    let mut source = 0u64;
+    let mut compiled = 0u64;
+    let mut conversions = 0u64;
+    for i in 0usize..68 {
+        if i >= targets.len() || i >= rows.len() { return None; }
+        let row = rows[i];
+        let key = targets[i];
+        if !same(&doc,item(&doc,key,0),field(&doc,row,b"target")) ||
+           !same(&doc,item(&doc,key,1),field(&doc,row,b"sailBody")) ||
+           !same(&doc,item(&doc,key,2),field(&doc,row,b"cBody")) { return None; }
+        let s = number_of(&doc,field(&doc,row,b"source_steps"))?;
+        let c = number_of(&doc,field(&doc,row,b"c_steps"))?;
+        let n = count(&doc,field(&doc,row,b"conversions"))?;
+        if source > 4294967295 || compiled > 4294967295 || conversions > 4294967295 ||
+           n > 16777216 { return None; }
+        source += s;
+        compiled += c;
+        conversions += n as u64;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"source_steps\":");
+    number(&mut out,source);
+    put(&mut out,b",\"c_steps\":");
+    number(&mut out,compiled);
+    put(&mut out,b",\"machine_conversions\":");
+    number(&mut out,conversions);
+    put(&mut out,b",\"methods\":");
+    put_json(&mut out,&doc,item(&doc,inventory,1))?;
+    put(&mut out,b",\"helpers\":[");
+    hashes(&mut out,&doc,item(&doc,bodies,0))?;
+    put(&mut out,b",");
+    hashes(&mut out,&doc,item(&doc,bodies,1))?;
+    put(&mut out,b"]}");
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

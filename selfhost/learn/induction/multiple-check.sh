@@ -27,9 +27,9 @@ refuse --parity-case ''
 refuse --multiple-with-truncated-suffix
 refuse --paired --bit
 refuse --held ''
-refuse --nineteen-validation-extra
+refuse --twenty-two-validation-extra
 refuse --seventeen-validation-superfluous-argument
-refuse --nineteen-validation --bit
+refuse --twenty-two-validation --bit
 refuse --cancellations --paired
 
 # The wide study runs with no flags. Enabling parity adds a row per
@@ -107,7 +107,7 @@ mkdir "$tmp/archive"
 case ${2:-} in
     --archive)
         tail -n +2 "$here/archive.txt" > "$tmp/expected"
-        test "$(wc -l < "$tmp/expected")" -eq 71
+        test "$(wc -l < "$tmp/expected")" -eq 80
         workers=4
         ;;
     '')
@@ -142,7 +142,7 @@ if [ "${2:-}" = --archive ]; then
             else { original[$0]++; m++ }
         }
         END {
-            if (n != 222 || m != 122880) exit 1
+            if (n != 246 || m != 139776) exit 1
             for (row in replays) if (replays[row]!=1 || original[row]!=1) exit 1
         }' "$tmp"/archive/*.csv
 fi

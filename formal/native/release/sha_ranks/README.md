@@ -2,15 +2,18 @@
 
 These checks concern the number of instructions executed by the linked
 routines. They use the library image, its matching Core, and the Lean
-toolchain pinned by `formal/lean`. The [host](../sha_stream_bounds.py)
+toolchain pinned by `formal/lean`. The [driver](../sha_ranks.sh)
 reads the image, runs the independent ABI and loan observers, and checks
-each generated Lean module with Lean and leanchecker. Makoto computes the
-candidate bounds and generates the statements, negative controls and
-reports.
+each generated module with Lean and `leanchecker`. The Makoto observers
+bind the linked bytes and imported proof hashes to every projection.
+The driver publishes reports only after replay. The [loan driver](../sha_loans.sh)
+handles `loans` and `domains`.
 
 | Mode | Checked component |
 | --- | --- |
 | `rounds` | Backedges and exact instruction counts through RET for both compressors |
+| `sha2`, `sha512` | Each compressor separately for independent replay |
+| `compose` | A single stream bound from two independent compressor proofs and a byte-loop proof |
 | `loans` | [Private stack arguments](../sha_loans/README.md) at every linked compressor call |
 | `loops` | All production byte loops and the eight fixed-limit fixture loops |
 | `stream` | The rounds and loops checks and the caller bound including linked compressor calls |
@@ -65,29 +68,37 @@ to the `sha-fixture-writes` directory produced by the library progress
 run on the same image.
 
 ```sh
-host=formal/native/release/sha_stream_bounds.py
+host=formal/native/release/sha_ranks.sh
 loans="$work/domains"
-python3 -B "$host" "$image" "$core" "$work/rounds" --mode rounds
-python3 -B "$host" "$image" "$core" "$work/compressor-loans" --mode loans
-python3 -B "$host" "$image" "$core" "$loans" --mode domains
-python3 -B "$host" "$image" "$core" "$work/loops" --mode loops
-python3 -B "$host" "$image" "$core" "$work/stream"
-python3 -B "$host" "$image" "$core" "$work/finalize" --mode finalize
-python3 -B "$host" "$image" "$core" "$work/wide" --mode wide --compressor "$work/stream"
-python3 -B "$host" "$image" "$core" "$work/entries" --mode entries \
-    --streams "$work/stream" --finalizer "$work/finalize"
-python3 -B "$host" "$image" "$core" "$work/digest" --mode digest \
-    --streams "$work/stream" --entries "$work/entries" --finalizer "$work/wide" --loans "$loans"
-python3 -B "$host" "$image" "$core" "$work/fixtures" --mode fixtures \
-    --digests "$work/entries" --loans "$loans"
-python3 -B "$host" "$image" "$core" "$work/closed" --mode closed \
-    --streams "$work/stream" --entries "$work/entries" --small "$work/finalize" \
-    --finalizer "$work/wide" --digests "$work/digest" --loans "$loans" --fixtures "$writes"
-# To reuse the earlier proof on another image, supply its matching Core.
-python3 -B "$host" "$new_image" "$new_core" "$work/rebound" --mode rebind \
-    --previous "$work/wide" --compressor "$work/stream"
+sh "$host" rounds "$image" "$core" "$work/rounds"
+sh formal/native/release/sha_loans.sh loans "$image" "$core" "$work/compressor-loans"
+sh formal/native/release/sha_loans.sh domains "$image" "$core" "$loans"
+sh "$host" loops "$image" "$core" "$work/loops"
+sh "$host" stream "$image" "$core" "$work/stream"
+sh "$host" finalize "$image" "$core" "$work/finalize"
+sh "$host" wide "$image" "$core" "$work/wide" "$work/stream"
+sh "$host" entries "$image" "$core" "$work/entries" "$work/stream" "$work/finalize"
+sh "$host" digest "$image" "$core" "$work/digest" \
+    "$work/stream" "$work/entries" "$work/wide" "$loans"
+sh "$host" fixtures "$image" "$core" "$work/fixtures" "$work/entries" "$loans"
+sh "$host" closed "$image" "$core" "$work/closed" \
+    "$work/stream" "$work/entries" "$work/wide" "$work/digest" "$loans" "$writes" "$work/finalize"
+# To transport the previous proof to a new image, supply its matching Core.
+sh "$host" rebind "$new_image" "$new_core" "$work/rebound" "$work/stream" "$work/wide"
 ```
 
-The small test checks generated source and reports, including exact
-decimal costs above the 64-bit range. The full runs additionally compile
-and replay the proof modules.
+To combine independent compressor runs, reuse the loop directory above.
+The driver requires both proofs to name the same library and model and
+checks both the source and linked bytes. It also compares identically
+named modules before copying them into the output directory.
+
+```sh
+sh "$host" sha2 "$image" "$core" "$work/sha2"
+sh "$host" sha512 "$image" "$core" "$work/sha512"
+sh "$host" compose "$image" "$work/composed" "$work/sha2" "$work/sha512" "$work/loops"
+```
+
+The package tests exercise the ten projection modes and 57 refusals,
+including inconsistent compressor proofs, changed images and malformed
+caller records. They check the exact decimal costs above the 64-bit
+range. The full runs additionally compile and replay the proof modules.

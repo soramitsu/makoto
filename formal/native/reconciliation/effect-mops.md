@@ -51,11 +51,17 @@ unknown Sail choices open.
 
 ## Replay
 
+Run `sh formal/native/reconciliation/choice_trials/test.sh` from the
+repository root for the [portable Makoto checks](choice_trials/README.md).
+The fixtures include independent C observations from a reconstructed
+model. Fresh production replay still requires the sealed model and
+object. Both readers rejected the reconstructed packet under those pins.
+
 Use the same inputs as the execution value packet. To generate fresh
 evidence on the qualified Apple Silicon toolchain, run from this directory
 
 ```sh
-python3.12 -OBS effect_mops.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS integrated_build.py --run-mops --packet "$packet" --arm "$arm" \
   --inner "$inner" --values "$work/values" --object "$obj" \
   --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$work/mops"
 ```

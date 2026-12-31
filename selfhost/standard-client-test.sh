@@ -85,8 +85,8 @@ fn main() uses alloc {
     }
 }
 EOF
-# byte_writer (75), bytes (59), hex (49), json (38) and little_endian (42).
-run 5 263
+# byte_writer (75), bytes (77), hex (58), json (38) and little_endian (42).
+run 5 290
 cat > "$tmp/src/main.mkt" <<'EOF'
 use std::byte_fields::Span;
 use std::byte_fields::line;
@@ -115,6 +115,6 @@ fn main() {
     assert output[3] == 2;
 }
 EOF
-# byte_fields (142), source_text (109), bytes (59) and little_endian (42).
-run 4 352
+# byte_fields (163), source_text (120), bytes (77) and little_endian (42).
+run 4 402
 echo "Locked comparison, writer, field, source text and endian clients passed with $total checked examples."

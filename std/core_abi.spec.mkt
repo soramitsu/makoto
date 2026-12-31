@@ -1,0 +1,29 @@
+/// Return [size, alignment] in bytes for a closed Core type on the
+/// 64-bit C backend. Supply a compact Core document, the offsets of
+/// its type definitions in declaration order and the type token's offset.
+/// Unit, Bool, integers through 64 bits, Usize, enums, arrays, structs
+/// and options are supported. Empty arrays and structs occupy one byte.
+/// Return None for unsupported layouts, missing definitions, overflow,
+/// allocation failure or nesting beyond 64 levels. This measures storage.
+/// It does not check the validity of a stored value or place arguments
+/// in registers.
+pub fn layout64(doc: &[u8], types: &[usize], ty: usize) -> Option<[u64;2]>
+    uses alloc
+    ensures match result {
+        Some(pair) => ty < doc.len() && pair[0] >= pair[1] && pair[1] > 0 && pair[1] <= 8,
+        None => true,
+    };
+
+example layout64(b"\"Unit\"",[],0) admits Some([1,1]);
+example layout64(b"{\"Int\":\"I16\"}",[],0) admits Some([2,2]);
+example layout64(b"{\"Int\":\"Usize\"}",[],0) admits Some([8,8]);
+example layout64(b"{\"Array\":[{\"Int\":\"U32\"},3]}",[],0) admits Some([12,4]);
+example layout64(b"{\"Array\":[{\"Int\":\"U64\"},0]}",[],0) admits Some([1,1]);
+example layout64(b"{\"Option\":{\"Int\":\"U64\"}}",[],0) admits Some([16,8]);
+example layout64(b"[{\"Enum\":0},{\"Enum\":{\"variants\":[{}]}}]",[12],1) admits Some([4,4]);
+example layout64(b"[{\"Struct\":0},{\"Struct\":{\"fields\":[]}}]",[14],1) admits Some([1,1]);
+example layout64(b"[{\"Struct\":0},{\"Struct\":{\"fields\":[{\"ty\":\"Bool\"},{\"ty\":{\"Int\":\"U32\"}},{\"ty\":\"Bool\"}]}}]",[14],1) admits Some([12,4]);
+example layout64(b"{\"Array\":[{\"Int\":\"U64\"},18446744073709551615]}",[],0) admits None;
+example layout64(b"{\"Struct\":0}",[],0) admits None;
+example layout64(b"{\"Slice\":\"Bool\"}",[],0) admits None;
+example layout64(b"\"Bool\"",[],6) forbids Some([1,1]);

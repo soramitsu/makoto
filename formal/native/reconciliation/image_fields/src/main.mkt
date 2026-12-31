@@ -32,15 +32,137 @@ fn checked(report: Result<Vec<u8>,Failure>) -> Option<Vec<u8>> uses alloc,io {
     match report { Ok(data) => Some(data), Err(reason) => reject(reason), }
 }
 
-fn read(index: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
-    match read_argument(index,limit) {
-        Some(data) => {
+fn snapshot(file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    match std::file_snapshot::read(&file,limit) {
+        Ok(data) => {
             if data.len() > 0 { return Some(data); }
         },
-        None => {},
+        Err(_) => {},
     }
     eprint_bytes(b"file size or type\n");
     None
+}
+
+fn read(i: usize, limit: usize) -> Option<Vec<u8>> uses alloc,fs,io,env {
+    let file = path_argument(i)?;
+    snapshot(&file,limit)
+}
+
+fn pin_table(pins: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if pins.len() != 1040 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8 {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"chain\":\"");
+        put(&mut out,&pins[65*i..65*i+64]);
+        put(&mut out,b"\",\"slices\":\"");
+        put(&mut out,&pins[520+65*i..520+65*i+64]);
+        put(&mut out,b"\"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Check the reference before decoding a timing image. The caller uses
+// exactly the returned bytes for both the image index and the comparison.
+fn baseline(pins: &[u8], kind: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let start = if equal(&kind,b"chain") { 0usize } else { 8usize };
+    if start == 8 && !equal(&kind,b"slices") { return None; }
+    if pins.len() != 1040 { return None; }
+    let image = snapshot(&file,1048576)?;
+    let hash = hex(&image);
+    for j in 0usize..8 {
+        if start > 8 || j >= 8 { return None; }
+        let at = 65*(start+j);
+        if equal(&pins[at..at+64],&hash) { return Some(image); }
+    }
+    eprint_bytes(b"wrong Rust baseline\n");
+    None
+}
+
+fn signature_range(data: &[u8], executable: u64, caller: bool) -> Option<Vec<u8>> uses alloc,io {
+    let limit = std::little_endian::load32(&data,2048) as usize;
+    let size = std::little_endian::load32(&data,2052) as usize;
+    if data.len() < 2056 || std::little_endian::load32(&data,2040) != 29 ||
+       std::little_endian::load32(&data,2044) != 16 ||
+       limit > data.len() || data.len()-limit != size {
+        if caller { eprint_bytes(b"signature extent\n"); }
+        else { eprint_bytes(b"unexpected signature range\n"); }
+        return None;
+    }
+    checked(reports::signed_pages(&data,limit,executable))
+}
+
+struct Inputs {
+    image: Vec<u8>,
+    repeat: Vec<u8>,
+    folder: Vec<u8>,
+    replicas: Vec<Vec<u8>>,
+    mutate: bool,
+}
+
+fn options(args: &[Vec<u8>]) -> Option<Inputs> uses alloc {
+    let mut parsed = Inputs { image:vec_new(), repeat:vec_new(), folder:vec_new(),
+                              replicas:vec_new(), mutate:false };
+    let mut at = 0usize;
+    while at < args.len() decreases args.len()-at {
+        if equal(&args[at],b"--mutations") {
+            parsed.mutate = true;
+            at += 1;
+            continue;
+        }
+        if let Some(arg) = std::cli::value(&args,at,b"--image") {
+            parsed.image = std::bytes::copy(&arg.bytes)?;
+            at = arg.next;
+        } else if let Some(arg) = std::cli::value(&args,at,b"--repeat") {
+            parsed.repeat = std::bytes::copy(&arg.bytes)?;
+            at = arg.next;
+        } else if let Some(arg) = std::cli::value(&args,at,b"--proof") {
+            parsed.folder = std::bytes::copy(&arg.bytes)?;
+            at = arg.next;
+        } else {
+            let arg = std::cli::value(&args,at,b"--replica")?;
+            if parsed.replicas.len() < 7 {
+                let file = std::bytes::copy(&arg.bytes)?;
+                let room = vec_try_reserve(&mut parsed.replicas,1);
+                if !room { return None; }
+                vec_push(&mut parsed.replicas,file);
+            }
+            at = arg.next;
+        }
+    }
+    if parsed.image.len() == 0 || parsed.repeat.len() == 0 || parsed.folder.len() == 0 { return None; }
+    Some(parsed)
+}
+
+fn push_copy(copies: &mut Vec<Vec<u8>>, file: &[u8]) -> Option<()> uses fs,alloc,io {
+    let data = snapshot(&file,0x84000)?;
+    let room = vec_try_reserve(&mut copies,1);
+    if !room { return None; }
+    vec_push(&mut copies,data);
+    Some(())
+}
+
+fn command(pins: &[u8], paths: &Inputs) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = match std::path::join(&paths.folder,b"LinkedMachImage.lean") {
+        Ok(name) => name, Err(_) => { return None; },
+    };
+    let source = snapshot(&path,1200000)?;
+    let image = snapshot(&paths.image,0x84000)?;
+    // Reject an excess replica count after checking the primary image.
+    // In that case even the repeat path must remain unopened.
+    let mut copies: Vec<Vec<u8>> = vec_new();
+    if paths.replicas.len() <= 6 {
+        push_copy(&mut copies,&paths.repeat)?;
+        for i in 0usize..paths.replicas.len() {
+            if i >= paths.replicas.len() { return None; }
+            push_copy(&mut copies,&paths.replicas[i])?;
+        }
+    }
+    let doc = audit(&pins,&source,&image,&copies,paths.replicas.len(),paths.mutate)?;
+    let text = std::json_text::indented(&doc,2)?;
+    std::bytes::concat(&text,b"\n")
 }
 
 // The first eight lines name the chain links, the last eight the
@@ -87,9 +209,8 @@ fn region_hashes(out: &mut Writer, image: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
-fn audit(pins: &[u8], replicas: usize, mutate: bool) -> Option<Vec<u8>> uses alloc,env,fs,io {
-    let source = read(5,1200000)?;
-    let image = read(6,0x84000)?;
+fn audit(pins: &[u8], source: &[u8], image: &[u8], copies: &[Vec<u8>],
+         replicas: usize, mutate: bool) -> Option<Vec<u8>> uses alloc,io {
     let report = checked(reports::chain_image(&image))?;
     if !matches_link(&pins,0,&image) { return reject(Failure::Primary); }
     let pages = match chain::module_pages(&source,&image) {
@@ -97,6 +218,7 @@ fn audit(pins: &[u8], replicas: usize, mutate: bool) -> Option<Vec<u8>> uses all
         Err(reason) => { return reject(reason); },
     };
     if replicas > 6 { return reject(Failure::Replica); }
+    if copies.len() != replicas+1 { return None; }
     let hash = hex(&image);
     let mut out = writer();
     put(&mut out,b"{\"image_sha256\":\"");
@@ -104,11 +226,11 @@ fn audit(pins: &[u8], replicas: usize, mutate: bool) -> Option<Vec<u8>> uses all
     put(&mut out,b"\",\"images\":[");
     put(&mut out,&report);
     for i in 1usize..replicas+2 {
-        let other = read(6+i,0x84000)?;
-        let checks = checked(reports::chain_image(&other))?;
-        if !matches_link(&pins,i,&other) { return reject(Failure::Repeat); }
+        if i == 0 || i > copies.len() { return None; }
+        let checks = checked(reports::chain_image(&copies[i-1]))?;
+        if !matches_link(&pins,i,&copies[i-1]) { return reject(Failure::Repeat); }
         // This byte range includes every byte of all four named regions.
-        if !same_runtime(&image,&other) {
+        if !same_runtime(&image,&copies[i-1]) {
             return reject(Failure::Runtime);
         }
         put(&mut out,b",");
@@ -172,15 +294,40 @@ fn terminals(bytes: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     finish(out)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
-    let mode = path_argument(1)?;
-    if equal(&mode,b"audit") || equal(&mode,b"slices") {
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"caller") || equal(&mode,b"grouped") {
+        let size = argument(2,u64::MAX)?;
+        let image = read_argument(3,16777216)?;
+        return signature_range(&image,size,equal(&mode,b"caller"));
+    }
+    if equal(&mode,b"timing") {
+        let file = path_argument(2)?;
+        return snapshot(&file,1048576);
+    }
+    if equal(&mode,b"audit") || equal(&mode,b"slices") ||
+       equal(&mode,b"pins") || equal(&mode,b"baseline") {
         let pins = read(2,1040)?;
         if !reports::authentic(&pins) { eprint_bytes(b"wrong link pins\n"); return None; }
         if equal(&mode,b"slices") { return slices(&pins); }
+        if equal(&mode,b"pins") { return pin_table(&pins); }
+        if equal(&mode,b"baseline") {
+            let kind = path_argument(3)?;
+            let file = path_argument(4)?;
+            return baseline(&pins,&kind,&file);
+        }
         let count = argument(3,7)?;
         let mutations = argument(4,1)?;
-        return audit(&pins,count as usize,mutations == 1);
+        let source = read(5,1200000)?;
+        let image = read(6,0x84000)?;
+        let mut copies: Vec<Vec<u8>> = vec_new();
+        if count <= 6 {
+            for i in 0usize..count as usize+1 {
+                if i > 6 { return None; }
+                let file = path_argument(7+i)?;
+                push_copy(&mut copies,&file)?;
+            }
+        }
+        return audit(&pins,&source,&image,&copies,count as usize,mutations == 1);
     }
     if equal(&mode,b"verify") {
         let data = read_argument(2,0x84000)?;
@@ -221,5 +368,26 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
 }
 
 fn main() -> u8 uses alloc,env,fs,io {
-    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+    let mode = match path_argument(1) { Some(data) => data, None => { return 2; }, };
+    if equal(&mode,b"command") {
+        let usage = b"usage: image_integrity.sh --image FILE --repeat FILE --proof DIR [--replica FILE ...] [--mutations]\n";
+        let args = match std::cli::arguments(3,4096) { Some(a) => a, None => { return 2; }, };
+        for i in 0usize..args.len() {
+            if i >= args.len() { return 2; }
+            if equal(&args[i],b"--help") || equal(&args[i],b"-h") {
+                print_bytes(&usage);
+                return 0;
+            }
+        }
+        let paths = match options(&args) {
+            Some(request) => request,
+            None => { eprint_bytes(&usage); return 2; },
+        };
+        let pins = match read(2,1040) { Some(p) => p, None => { return 1; }, };
+        if !reports::authentic(&pins) { eprint_bytes(b"wrong link pins\n"); return 1; }
+        return match command(&pins,&paths) {
+            Some(output) => { print_bytes(&output); 0 }, None => 1,
+        };
+    }
+    match run(&mode) { Some(output) => { print_bytes(&output); 0 }, None => 1, }
 }

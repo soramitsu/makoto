@@ -1,0 +1,138 @@
+use std::byte_fields::line;
+use std::byte_fields::digit_run;
+use std::byte_pattern::all;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::source_text::find_last;
+use std::source_text::replace_unique;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn references(names: &mut Pool, source: &[u8]) -> Option<()> uses alloc {
+    let hits = all(&source,b"zghz3@d@")?;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let a = hits[i].start;
+        let b = hits[i].end;
+        if a >= b || b > source.len() { return None; }
+        if a > 0 {
+            let c = source[a-1];
+            if c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+                continue;
+            }
+        }
+        let idx = intern(&mut names,&source[a..b])?;
+    }
+    Some(())
+}
+
+fn required(names: &Pool, row: &[u8]) -> bool {
+    let offset = if starts_with(&row,b"sail_int zghz3") { 9usize }
+                 else if starts_with(&row,b"lbits zghz3") { 6usize } else { return false; };
+    if offset+5 >= row.len() { return false; }
+    let n = match digit_run(&row,offset+5,10) { Some(span) => span.end, None => { return false; }, };
+    if n >= row.len() || n+1 != row.len() || row[n] != 59 || n < offset { return false; }
+    match locate(&names,&row[offset..n]) { Some(_) => true, None => false, }
+}
+
+fn prototype(out: &mut Writer, model: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let pos = find(&model,&key,0);
+    if pos >= model.len() { return None; }
+    let before = find_last(&model[0..pos],b"\n");
+    let after = find(&model,b"\n",pos);
+    let begin = if before < pos { before+1 } else { 0usize };
+    if begin >= after || after >= model.len() { return None; }
+    put(&mut out,&model[begin..after]);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn declarations(out: &mut Writer, model: &[u8], names: &Pool) -> Option<()> uses alloc {
+    let start = find(&model,b"enum zMOPSStage {",0);
+    let end = find(&model,b"};",start);
+    if start >= end || end >= model.len() || model.len()-end < 2 { return None; }
+    put(&mut out,&model[start..end+2]);
+    put(&mut out,b"\n");
+    let mut cursor = 0usize;
+    while cursor < model.len() decreases model.len()-cursor {
+        let row = line(&model,cursor)?;
+        if required(&names,&model[row.start..row.end]) {
+            put(&mut out,b"extern ");
+            put(&mut out,&model[row.start..row.end]);
+            put(&mut out,b"\n");
+        }
+        cursor = row.next;
+    }
+    prototype(&mut out,&model,b" zneq_int(")?;
+    prototype(&mut out,&model,b" z__id(")?;
+    prototype(&mut out,&model,b" zneq_anyzIEMOPSStagez5zK(")?;
+    prototype(&mut out,&model,b" zinteger_subrange(")?;
+    prototype(&mut out,&model,b" zAArch64_AllocationTagFromAddress(")?;
+    prototype(&mut out,&model,b" zfdiv_int(")?;
+    prototype(&mut out,&model,b" zCPYSizzeChoice(")?;
+    prototype(&mut out,&model,b" zSETSizzeChoice(")?;
+    prototype(&mut out,&model,b" zIsAligned__1(")?;
+    Some(())
+}
+
+fn switches(template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..8 {
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"case ");
+        number(&mut out,i as u64);
+        put(&mut out,b":run");
+        number(&mut out,i as u64);
+        put(&mut out,b"(f);break;");
+    }
+    let cases = finish(out)?;
+    replace_unique(&template,b"CASES",&cases)
+}
+
+pub fn harness(doc: &[u8], model: &[u8], prelude: &[u8], observer: &[u8],
+               wrapper: &[u8], entry: &[u8]) -> Option<Vec<u8>> {
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 2 { return None; }
+    let candidates = array_offsets(&doc,parts[0])?;
+    let original = array_offsets(&doc,parts[1])?;
+    if candidates.len() != 2 || original.len() != 4 { return None; }
+    let copy = string(&doc,candidates[0])?;
+    let store = string(&doc,candidates[1])?;
+    let mut names = pool();
+    references(&mut names,&copy)?;
+    references(&mut names,&store)?;
+    let mut blocks = writer();
+    for i in 0usize..4 {
+        if i >= original.len() { return None; }
+        let code = string(&doc,original[i])?;
+        let fragment = fragments::pair(&code,i,&wrapper)?;
+        references(&mut names,&fragment)?;
+        put(&mut blocks,&fragment);
+    }
+    let functions = finish(blocks)?;
+    let dispatch = switches(&entry)?;
+    let mut out = writer();
+    put(&mut out,&prelude);
+    put(&mut out,b"\n");
+    declarations(&mut out,&model,&names)?;
+    put(&mut out,&copy);
+    put(&mut out,b"\n");
+    put(&mut out,&store);
+    put(&mut out,b"\n");
+    put(&mut out,&observer);
+    put(&mut out,b"\n");
+    put(&mut out,&functions);
+    put(&mut out,&dispatch);
+    let raw = finish(out)?;
+    if raw.len() <= 2 { return None; }
+    Some(raw)
+}

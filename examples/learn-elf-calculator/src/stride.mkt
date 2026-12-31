@@ -1,7 +1,7 @@
 // Search for many exact directed edges x -> x+d before constructing
 // the dictionary. Count all edges for each nominated step, including
 // nonconsecutive vertices and interleaved chains.
-fn edges(xs: &[u64], d: u64) -> usize {
+pub fn edges(xs: &[u64], d: u64) -> usize {
     let mut i = 0usize;
     let mut n = 0usize;
     for j in 0usize..xs.len() {
@@ -11,12 +11,15 @@ fn edges(xs: &[u64], d: u64) -> usize {
     n
 }
 
-fn detect(xs: &[u64]) -> u64 {
+// For k pairs at step d the sources and destinations each have
+// distinct ranks. Their summed rank distance is at most k*(n-k).
+// If 2*k >= n, some pair has rank distance <= floor(n/2).
+fn select_step(xs: &[u64], width: usize) -> u64 {
     if xs.len() < 16 || xs.len() > 128 || xs[0] <= 4096 { return 0; }
     let mut best = 0u64;
     let mut hits = 0usize;
     for j in 1usize..xs.len() {
-        let mut i = if j > 8 { j-8 } else { 0usize };
+        let mut i = if j > width { j-width } else { 0usize };
         while i < j {
             let d = xs[j]-xs[i];
             if d != best {
@@ -28,6 +31,8 @@ fn detect(xs: &[u64]) -> u64 {
     }
     if 2*hits >= xs.len() { best } else { 0u64 }
 }
+
+fn detect(xs: &[u64]) -> u64 { select_step(&xs,8) }
 
 fn insert(xs: &mut [u64], n: usize, x: u64) -> usize {
     if chain::has_value(&xs[0..n],x) { return n; }
@@ -95,10 +100,10 @@ fn sweep(start: &[u64], goals: &[u64], limit: u64, d: u64,
     Some(score)
 }
 
-pub fn solve(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8])
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, span: bool, out: &mut [u8])
         -> Option<usize> uses alloc {
     if !replay::valid(&start,&goals,limit) || out.len() < 16384 { return None; }
-    let d = detect(&goals);
+    let d = if span { select_step(&goals,goals.len()/2) } else { detect(&goals) };
     if d != 0 {
         match sweep(&start,&goals,limit,d,&mut out) {
             Some(n) => { return Some(n); },
@@ -120,16 +125,32 @@ fn strides_and_rejections() uses alloc {
     assert !chain::has_value(&goals,100001) && chain::has_value(&goals,100100);
     let mut code = [0u8;16384];
     let full = [1u64;48];
-    match solve(&full,&goals,goals[17],&mut code) {
+    match solve(&full,&goals,goals[17],false,&mut code) {
         None => { assert false; },
         Some(cost) => { assert replay::score(&full,&goals,goals[17],&code[0..4*cost]) == Some(cost); }
     }
-    assert solve(&full,&goals,goals[17]-1,&mut code) == None;
-    assert solve(&full,&goals,goals[17],&mut code[0..4]) == None;
+    assert solve(&full,&goals,goals[17]-1,false,&mut code) == None;
+    assert solve(&full,&goals,goals[17],false,&mut code[0..4]) == None;
     for i in 0usize..18 { goals[i] = 5000+((1u64) << (i as u32)); }
     assert detect(&goals) == 0;
     let mut xs = [0u64;4];
     xs[0] = 3; xs[1] = 7;
     xs[2] = 11;
     assert insert(&mut xs,3,3) == 3 && xs[1] == 7 && xs[2] == 11;
+}
+
+#[test]
+fn rank_bound_and_ties() {
+    let mut xs = [0u64;18];
+    for i in 0usize..9 {
+        xs[i] = 5000+(1u64 << (i as u32));
+        xs[i+9] = xs[i]+10000;
+    }
+    assert detect(&xs) == 0;
+    assert select_step(&xs,9) == 10000;
+    assert select_step(&xs[0..17],8) == 0;
+    // On a four-by-four lattice both generating steps occur twelve times.
+    for i in 0usize..16 { xs[i] = 5000+((i%4) as u64)*11+((i/4) as u64)*301; }
+    assert select_step(&xs[0..16],8) == 11;
+    assert select_step(&xs[0..15],8) == 0;
 }

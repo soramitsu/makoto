@@ -1,0 +1,158 @@
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn push(rows: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,name);
+    Some(())
+}
+
+fn inventory(root: &[u8], signed: bool) -> Option<()> uses alloc,fs {
+    let names = b"[\"transfer\",\"search\",\"divrem\",\"mask\",\"codec\",\"fill\",\"ledger\",\"pair\",\"octet\",\"workspace\"]";
+    let items = array_offsets(&names,0)?;
+    let mut files:Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&names,items[i])?;
+        let exe = concat(&name,b".exe")?;
+        push(&mut files,exe)?;
+        let ofuda = concat(&name,b".ofuda")?;
+        push(&mut files,ofuda)?;
+        let json = concat(&name,b".json")?;
+        push(&mut files,json)?;
+    }
+    if signed {
+        let provenance = std::bytes::copy(b"provenance.json")?;
+        push(&mut files,provenance)?;
+    }
+    if !std::file_tree::exact(&root,&files) { return None; }
+    Some(())
+}
+
+fn model(d: &[u8], root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let names = b"[\"Windows\",\"Arm64\",\"X86\",\"Raw\",\"PE\",\"Prefix\",\"Entries\"]";
+    let items = array_offsets(&names,0)?;
+    let hashes = field(&d,0,b"source_sha256");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let stem = string(&names,items[i])?;
+        let name = concat(&stem,b".lean")?;
+        let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let raw = match std::file_snapshot::read(&path,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+        let actual = std::sha256::hex(&raw);
+        let expected = string(&d,field(&d,hashes,&name));
+        let ok = match expected { Some(pin) => equal(&pin,&actual), None => false, };
+        if !ok {
+            eprint_bytes(&name);
+            eprint_bytes(b" differs from the refinement report\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn bind(d: &[u8], arch: &[u8], name: &[u8], image: &[u8], writer: bool) -> Option<()> uses alloc,io {
+    let target = string(&d,field(&d,0,b"architecture"))?;
+    if !equal(&arch,&target) {
+        eprint_bytes(b"wrong Windows architecture, executable differs from the refinement report\n");
+        return None;
+    }
+    let row = field(&d,field(&d,0,b"entries"),&name);
+    let expected = string(&d,field(&d,row,b"artifact"))?;
+    let hash = std::makoto_digest::v1(b"artifact",&image)?;
+    if !equal(&hash,&expected) || (writer && !std::json::is_value(&d,field(&d,row,b"exit_status"),b"0")) {
+        eprint_bytes(&name);
+        eprint_bytes(b" executable differs from the release report\n");
+        return None;
+    }
+    Some(())
+}
+
+// Require the entire ordered declaration log. A successful Lean process
+// may still have printed an incomplete or differently justified result.
+fn transcript(d: &[u8]) -> Option<()> uses alloc {
+    let declarations = array_offsets(&d,field(&d,0,b"names"))?;
+    let lines = array_offsets(&d,field(&d,0,b"log"))?;
+    if declarations.len() != lines.len() { return None; }
+    for i in 0usize..lines.len() {
+        if i >= declarations.len() || i >= lines.len() { return None; }
+        let name = string(&d,declarations[i])?;
+        let line = string(&d,lines[i])?;
+        if !std::lean_reports::matches_axioms(&line,&name,b"propext, Classical.choice, Quot.sound") { return None; }
+    }
+    Some(())
+}
+
+fn runtime(script: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    let prefix = b"#print axioms ";
+    let mut at = 0usize;
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while at < script.len() decreases script.len()-at {
+        let row = std::byte_fields::text_line(&script,at)?;
+        if std::bytes::starts_with(&script[row.start..row.end],&prefix) {
+            if row.end-row.start <= prefix.len() || n >= 25 { return None; }
+            let name = std::bytes::copy(&script[row.start+prefix.len()..row.end])?;
+            let entry = std::byte_fields::text_line(&log,pos)?;
+            let text = std::bytes::copy(&log[entry.start..entry.end])?;
+            let ok = if n < 11 {
+                std::lean_reports::matches_axioms(&text,&name,b"propext, Quot.sound")
+            } else {
+                std::lean_reports::matches_axioms(&text,&name,b"propext, Classical.choice, Quot.sound")
+            };
+            if !ok { return None; }
+            pos = entry.next;
+            n = n + 1;
+        }
+        at = row.next;
+    }
+    if n != 25 || pos != log.len() { return None; }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,alloc,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"local") || equal(&mode,b"signed") {
+        let root = path_argument(2)?;
+        return match inventory(&root,equal(&mode,b"signed")) {
+            Some(_) => Some(()),
+            None => {
+                eprint_bytes(b"unexpected Windows input inventory for the selected provenance mode\n");
+                None
+            },
+        };
+    }
+    if equal(&mode,b"writer") || equal(&mode,b"entry") {
+        let arch = path_argument(2)?;
+        let name = path_argument(3)?;
+        let raw = read_argument(4,67108864)?;
+        let doc = std::json_order::sorted_ascii(&raw)?;
+        let bin = read_argument(5,usize::MAX)?;
+        return bind(&doc,&arch,&name,&bin,equal(&mode,b"writer"));
+    }
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"runtime") {
+        let log = read_argument(3,16777216)?;
+        return runtime(&raw,&log);
+    }
+    let doc = std::json_order::sorted_ascii(&raw)?;
+    if equal(&mode,b"transcript") { return transcript(&doc); }
+    if equal(&mode,b"model") {
+        let root = path_argument(3)?;
+        return model(&doc,&root);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(_) => { print_bytes(b"true"); 0 },
+        None => { eprint_bytes(b"invalid Windows refinement input\n"); 1 },
+    }
+}

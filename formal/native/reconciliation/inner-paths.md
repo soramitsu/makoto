@@ -25,7 +25,7 @@ matter before comparing the arguments.
 
 [The reader](inner_events/README.md) checks the field order and widths, ordered
 source calls, C targets and argument names against the earlier packet.
-[Predicate reconstruction](inner_predicates.py) follows a C temporary
+[Predicate reconstruction](predicate_terms/README.md) follows a C temporary
 back to the write at the point of the test. It compares the Sail
 operators and operands, including constraint replies from distinct
 shadowing assignments. It expands conditional writes, bit extractions,
@@ -272,7 +272,7 @@ check_inner() {
   local runner=("$d/inner_$name.py")
   case "$name" in
     replies) runner=("$d/operand_proofs.py" --run-availability) ;;
-    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|enable|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|system|effects|enable|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
   esac
   python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }

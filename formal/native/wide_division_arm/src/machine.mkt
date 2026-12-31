@@ -1,0 +1,501 @@
+// Registers hold opaque ABI tags (1..31), input and quotient halves
+// (32..37), a zero-extended immediate plus 64, or a reference into terms.
+// Zero is uninitialized. Never emit a term with an opaque operand.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+struct Term { op:Vec<u8>, args:[u64;3] }
+struct State {
+    x:[u64;32], stack:[u64;8], frame:bool, call:bool, out:[u64;2],
+    cond:[u64;3], terms:Vec<Term>, tests:[u64;4], count:usize, error:u8,
+}
+
+fn initial() -> State {
+    let mut x = [0u64;32];
+    for i in 18usize..31 { x[i] = i as u64; }
+    x[31] = 64;
+    State { x:x, stack:[0u64;8], frame:false, call:false, out:[0u64;2],
+            cond:[0u64;3], terms:vec_new(), tests:[0u64;4], count:0, error:0 }
+}
+
+fn node(s:&mut State, op:&[u8], a:u64, b:u64, c:u64) -> Option<u64> uses alloc {
+    if s.terms.len() >= 512 { return None; }
+    let id = 0x200000000u64+s.terms.len() as u64;
+    let name = std::bytes::copy(&op)?;
+    let ok = vec_try_reserve(&mut s.terms,1);
+    if !ok { return None; }
+    vec_push(&mut s.terms,Term { op:name, args:[a,b,c] });
+    Some(id)
+}
+
+fn unary(s:&mut State, op:&[u8], a:u64) -> Option<u64> uses alloc {
+    if a < 32 { return None; }
+    node(&mut s,&op,a,0,0)
+}
+
+fn binary(s:&mut State, op:&[u8], a:u64, b:u64) -> Option<u64> uses alloc {
+    if a < 32 || b < 32 { return None; }
+    node(&mut s,&op,a,b,0)
+}
+
+fn ternary(s:&mut State, op:&[u8], a:u64, b:u64, c:u64) -> Option<u64> uses alloc {
+    if a < 32 || b < 32 || c < 32 { return None; }
+    node(&mut s,&op,a,b,c)
+}
+
+fn pair(s:&mut State, code:u32, rd:usize, rn:usize, ra:usize, units:usize) -> Option<()> uses alloc {
+    if rd >= 32 || rn >= 32 || ra >= 32 { return None; }
+    // STP pre-index -64 and LDP post-index +64 are the only SP updates.
+    let mut at = units;
+    if code == 0xa9800000 {
+        if rn != 31 || s.frame || units != 120 { s.error = 4; return None; }
+        s.stack = [0u64;8];
+        s.frame = true;
+        at = 0;
+    }
+    if code == 0xa8c00000 {
+        if rn != 31 || !s.frame || units != 8 { return None; }
+        at = 0;
+    }
+    let load = code == 0xa9400000 || code == 0xa8c00000;
+    if rn == 31 {
+        if !s.frame || at > 6 { return None; }
+        if load {
+            if rd == ra || rd == 31 || ra == 31 || s.stack[at] == 0 || s.stack[at+1] == 0 { return None; }
+            s.x[rd] = s.stack[at];
+            s.x[ra] = s.stack[at+1];
+        } else {
+            if s.x[rd] == 0 || s.x[ra] == 0 { return None; }
+            s.stack[at] = s.x[rd];
+            s.stack[at+1] = s.x[ra];
+        }
+    } else {
+        if load || s.x[rn] != 1 || (at != 0 && at != 2) { s.error = 5; return None; }
+        let slot = if at == 0 { 0usize } else { 1usize };
+        if s.out[slot] != 0 { s.error = 5; return None; }
+        let low = s.x[rd];
+        let high = s.x[ra];
+        let value = binary(&mut s,b"join",low,high)?;
+        s.out[slot] = value;
+    }
+    if code == 0xa8c00000 { s.frame = false; }
+    Some(())
+}
+
+fn writeback(s:&mut State, rd:usize, value:u64) -> Option<()> {
+    if rd >= 32 { return None; }
+    if rd != 31 { s.x[rd] = value; }
+    Some(())
+}
+
+// Accepted masks omit only fields decoded here.
+fn step(s:&mut State, w:u32) -> Option<()> uses alloc {
+    let rd = (w&31) as usize;
+    let rn = ((w>>5)&31) as usize;
+    let ra = ((w>>10)&31) as usize;
+    let rm = ((w>>16)&31) as usize;
+    if rd >= 32 || rn >= 32 || ra >= 32 || rm >= 32 { return None; }
+    let a = s.x[rn];
+    let b = s.x[rm];
+    let c = s.x[ra];
+    let dst = s.x[rd];
+    let carry = s.cond[2];
+    let high = w&0xffc00000;
+    if high == 0xa9000000 || high == 0xa9400000 || high == 0xa9800000 || high == 0xa8c00000 {
+        return pair(&mut s,high,rd,rn,ra,((w>>15)&127) as usize);
+    }
+    if w == 0x9100c3fd {
+        if !s.frame { return None; }
+        s.x[29] = 2;
+        return Some(());
+    }
+    let op = w&0xffe0fc00;
+    let op2 = w&0xfffffc00;
+    let op3 = w&0xffe08000;
+    let mov = w&0xffe00000;
+    let value = if mov == 0x12800000 || mov == 0x52800000 || mov == 0xd2800000 {
+        let imm = ((w>>5)&65535) as u64;
+        if mov == 0x12800000 { 0x10000003fu64-imm } else { 64+imm }
+    } else if op == 0xaa000000 && rn == 31 {
+        if b == 0 { return None; }
+        b
+    } else if (w&0xffffffe0) == 0x1a9f37e0 {
+        unary(&mut s,b"bit",carry)?
+    } else if op == 0x9a800000 || op == 0x9a801000 || op == 0x1a800000 || op == 0x1a801000 {
+        let f = if (w&4096) == 0 { s.cond[0] } else { s.cond[1] };
+        if (w>>31) == 1 { ternary(&mut s,b"pick",f,a,b)? }
+        else { ternary(&mut s,b"pick32",f,a,b)? }
+    } else if op2 == 0xf1000000 && rd == 31 && rn != 31 {
+        let z = unary(&mut s,b"zero",a)?;
+        let nz = unary(&mut s,b"nonzero",a)?;
+        s.cond = [z,nz,0];
+        return Some(());
+    } else if op2 == 0xf27a0000 && rd == 31 {
+        let t = unary(&mut s,b"test64",a)?;
+        s.cond = [0,t,0];
+        return Some(());
+    } else if op == 0x6b000000 && rd == 31 {
+        let t = binary(&mut s,b"eq32",a,b)?;
+        s.cond = [t,0,0];
+        return Some(());
+    } else if op == 0xeb000000 || op == 0xfa000000 || op == 0xab000000 {
+        let v = if op == 0xeb000000 { binary(&mut s,b"sub",a,b)? }
+            else if op == 0xfa000000 { ternary(&mut s,b"sbc",a,b,carry)? }
+            else { binary(&mut s,b"add",a,b)? };
+        let f = if op == 0xeb000000 { binary(&mut s,b"ge",a,b)? }
+            else if op == 0xfa000000 { ternary(&mut s,b"sge",a,b,carry)? }
+            else { binary(&mut s,b"carry",a,b)? };
+        s.cond = [0,0,f];
+        v
+    } else if op == 0x9a000000 { ternary(&mut s,b"adc",a,b,carry)? }
+    else if op == 0xda000000 { ternary(&mut s,b"sbc",a,b,carry)? }
+    else if op3 == 0x9b000000 { ternary(&mut s,b"madd",a,b,c)? }
+    else if op3 == 0x9b008000 { ternary(&mut s,b"msub",a,b,c)? }
+    else if op3 == 0x1b008000 { ternary(&mut s,b"msub32",a,b,c)? }
+    else if op == 0x0b000000 { binary(&mut s,b"add32",a,b)? }
+    else if op == 0x4b000000 { binary(&mut s,b"sub32",a,b)? }
+    else if op == 0x8b000000 { binary(&mut s,b"add",a,b)? }
+    else if op == 0xcb000000 { binary(&mut s,b"sub",a,b)? }
+    else if op == 0x8a000000 { binary(&mut s,b"band",a,b)? }
+    else if op == 0xca000000 { binary(&mut s,b"bxor",a,b)? }
+    else if op == 0xaa000000 { binary(&mut s,b"bor",a,b)? }
+    else if op == 0x9ac00800 { binary(&mut s,b"quot",a,b)? }
+    else if op == 0x9bc07c00 { binary(&mut s,b"mulhi",a,b)? }
+    else if op == 0x9ac02000 { binary(&mut s,b"shl",a,b)? }
+    else if op == 0x9ac02400 { binary(&mut s,b"shr",a,b)? }
+    else if op == 0x93c00400 { binary(&mut s,b"extr1",a,b)? }
+    else if op == 0x93c08000 { binary(&mut s,b"extr32",a,b)? }
+    else if op == 0x8b80fc00 { binary(&mut s,b"addMask",a,b)? }
+    else if op == 0xaa008000 { binary(&mut s,b"orLeft",a,b)? }
+    else if op == 0xaa408000 { binary(&mut s,b"orRight",a,b)? }
+    else if op2 == 0x51008000 { unary(&mut s,b"subImm",a)? }
+    else if op2 == 0x52000000 { unary(&mut s,b"flip",a)? }
+    else if op2 == 0x927b0000 { unary(&mut s,b"and32",a)? }
+    else if op2 == 0x937ffc00 { unary(&mut s,b"mask",a)? }
+    else if op2 == 0xd37ff800 { unary(&mut s,b"twice",a)? }
+    else if op == 0x2a200000 && rn == 31 { unary(&mut s,b"inv32",b)? }
+    else if op2 == 0xb3607c00 { binary(&mut s,b"insert32",dst,a)? }
+    else if (w&0xffc0fc00) == 0xd340fc00 {
+        binary(&mut s,b"shr",a,64+((w>>16)&63) as u64)?
+    } else { s.error = 1; return None; };
+    writeback(&mut s,rd,value)
+}
+
+fn restored(s:&State) -> bool {
+    if s.frame { return false; }
+    for i in 18usize..31 { if s.x[i] != i as u64 { return false; } }
+    true
+}
+
+fn call(s:&mut State, pc:usize, distance:usize, stop:usize) -> Option<()> {
+    if !s.frame || s.call || pc >= stop || distance != stop-pc {
+        s.error = 2;
+        return None;
+    }
+    for i in 0usize..4 {
+        if s.x[i] != 32+i as u64 { s.error = 2; return None; }
+    }
+    // Kill caller-saved registers and flags. The separately checked leaf
+    // must return its quotient in x0:x1.
+    for i in 0usize..18 { s.x[i] = 0; }
+    s.x[0] = 36;
+    s.x[1] = 37;
+    s.x[30] = 5;
+    s.cond = [0u64;3];
+    s.call = true;
+    Some(())
+}
+
+// Each path is a binary numeral with a leading 1 and one bit per branch.
+// The two sets below are complete prefix codes. Replaying a path must
+// consume exactly its bits, so every branch has both successors checked.
+fn pattern(row:usize) -> usize {
+    let codes = [3usize,4,5,2,6,15,29,28];
+    if row >= 8 { return 0; }
+    codes[row]
+}
+
+fn first_bit(bits:usize) -> usize {
+    if bits >= 16 { return 8; }
+    if bits >= 8 { return 4; }
+    if bits >= 4 { return 2; }
+    1
+}
+
+fn instruction(code:&[u32], pc:usize, edit:u8) -> Option<u32> {
+    if pc >= code.len() { return None; }
+    let w = code[pc];
+    if edit == 1 && pc == 8 { return Some(w^32); }
+    if edit == 2 && pc == 23 { return Some(w^1); }
+    if edit == 3 && pc == 1 { return Some(w&0xff00001f); }
+    if edit == 4 && pc == 13 { return Some(w^0x8000); }
+    if edit == 5 && pc == 7 { return Some(w^0x10000); }
+    if edit == 6 && pc == 4 { return Some(w^32); }
+    if edit == 7 && code.len() == 202 && pc == 41 { return Some(w^0x20000); }
+    if edit == 7 && code.len() == 218 && pc == 210 { return Some(w^64); }
+    Some(w)
+}
+
+fn path(s:&mut State, code:&[u32], row:usize, edit:u8, reached:&mut [bool;218]) -> Option<()> uses alloc {
+    let wrapper = row < 3;
+    let join = !wrapper && code.len() == 218;
+    let stop = if wrapper { 38usize } else if join { 210usize } else { 202usize };
+    let mut pc = if wrapper { 0usize } else if join { 48usize } else { 38usize };
+    let bits = pattern(row);
+    let mut bit = first_bit(bits);
+    if join {
+        // The two sign input halves are opaque until the common epilogue.
+        s.x[1] = 3; s.x[3] = 4;
+        s.x[9] = 32; s.x[11] = 33; s.x[8] = 34; s.x[10] = 35;
+    } else {
+        for i in 0usize..4 { s.x[i] = 32 + i as u64; }
+        if wrapper { s.x[8] = 1; }
+    }
+    let mut returned = false;
+    while pc < stop
+        decreases stop-pc
+    {
+        if pc >= 218 { return None; }
+        reached[pc] = true;
+        let w = instruction(&code,pc,edit)?;
+        if w == 0xd65f03c0 {
+            if join { return None; }
+            returned = true;
+            break;
+        }
+        if (w>>26) == 0x25 {
+            if !wrapper { return None; }
+            call(&mut s,pc,(w&0x03ffffff) as usize,stop)?;
+        } else if (w>>26) == 5 {
+            let off = (w&0x03ffffff) as usize;
+            if off == 0 || off > stop-pc { return None; }
+            pc += off;
+            continue;
+        } else if (w>>24) == 0xb4 || (w>>24) == 0xb5 || (w&0xff00001f) == 0x54000002 {
+            let off = ((w>>5)&0x7ffff) as usize;
+            if off == 0 || off >= 0x40000 { s.error = 3; return None; }
+            if bit == 0 || s.count >= 4 { return None; }
+            let rd = (w&31) as usize;
+            if rd >= 32 { return None; }
+            let x = s.x[rd];
+            let test = if (w>>24) == 0x54 { s.cond[2] }
+                else if (w>>24) == 0xb4 { unary(&mut s,b"zero",x)? }
+                else { unary(&mut s,b"nonzero",x)? };
+            if test < 32 { return None; }
+            let index = s.count;
+            if index >= 4 { return None; }
+            s.tests[index] = test;
+            s.count += 1;
+            let take = (bits&bit) != 0;
+            bit = bit/2;
+            if take {
+                if off > stop-pc { return None; }
+                pc += off;
+                continue;
+            }
+        } else {
+            step(&mut s,w)?;
+        }
+        pc += 1;
+    }
+    if bit != 0 || !restored(&s) || s.call != (row == 2) { return None; }
+    if (s.out[0] != 0) != wrapper || (s.out[1] != 0) != wrapper { return None; }
+    if join {
+        if pc != stop || s.x[1] != 3 || s.x[3] != 4 { return None; }
+        s.x[0] = s.x[8];
+        s.x[1] = s.x[12];
+    } else if !returned { return None; }
+    Some(())
+}
+
+fn sign_block(s:&mut State, code:&[u32], magnitude:bool, edit:u8, reached:&mut [bool;218]) -> Option<()> uses alloc {
+    if code.len() != 218 { return None; }
+    if magnitude {
+        for i in 0usize..4 { s.x[i] = 32 + i as u64; }
+        for pc in 38usize..48 {
+            step(&mut s,code[pc])?;
+            reached[pc] = true;
+        }
+        if s.x[1] != 33 || s.x[3] != 35 { return None; }
+    } else {
+        s.x[1] = 33; s.x[3] = 35;
+        s.x[8] = 36; s.x[12] = 37;
+        for pc in 210usize..217 {
+            let w = instruction(&code,pc,edit)?;
+            step(&mut s,w)?;
+            reached[pc] = true;
+        }
+        if code[217] != 0xd65f03c0 { return None; }
+        reached[217] = true;
+    }
+    if !restored(&s) || s.out[0] != 0 || s.out[1] != 0 { return None; }
+    Some(())
+}
+
+fn mark(used:&mut [bool;512], x:u64) -> Option<()> {
+    if x >= 0x200000000u64 {
+        let index = (x-0x200000000u64) as usize;
+        if index >= 512 { return None; }
+        used[index] = true;
+    } else if x < 32 { return None; }
+    Some(())
+}
+
+fn value(out:&mut Writer, x:u64, pair:bool) -> Option<()> uses alloc {
+    if x >= 0x200000000u64 { put(&mut out,b"v"); number(&mut out,x-0x200000000u64); }
+    else if x >= 64 { number(&mut out,x-64); }
+    else if x == 36 { put(&mut out,b"q.1"); }
+    else if x == 37 { put(&mut out,b"q.2"); }
+    else if x < 32 || x > 35 { return None; }
+    else if pair {
+        if x == 32 { put(&mut out,b"n.1"); }
+        if x == 33 { put(&mut out,b"n.2"); }
+        if x == 34 { put(&mut out,b"d.1"); }
+        if x == 35 { put(&mut out,b"d.2"); }
+    } else {
+        if x == 32 { put(&mut out,b"(lo n)"); }
+        if x == 33 { put(&mut out,b"(hi n)"); }
+        if x == 34 { put(&mut out,b"(lo d)"); }
+        if x == 35 { put(&mut out,b"(hi d)"); }
+    }
+    Some(())
+}
+
+fn two(out:&mut Writer, used:&mut [bool;512], a:u64, b:u64, args:bool) -> Option<()> uses alloc {
+    mark(&mut used,a)?;
+    mark(&mut used,b)?;
+    put(&mut out,b"(");
+    value(&mut out,a,args)?;
+    put(&mut out,b", ");
+    value(&mut out,b,args)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+// Keep all the branch tests, including the flags which determine them.
+// Unused flag calculations are omitted without changing temporary names.
+fn equation(s:&State, row:usize) -> Option<Vec<u8>> uses alloc {
+    let mut used = [false;512];
+    let mut tail = writer();
+    if row == 8 {
+        put(&mut tail,b"(");
+        two(&mut tail,&mut used,s.x[9],s.x[11],true)?;
+        put(&mut tail,b", ");
+        two(&mut tail,&mut used,s.x[8],s.x[10],true)?;
+        put(&mut tail,b")");
+    } else if row == 9 {
+        two(&mut tail,&mut used,s.x[0],s.x[1],true)?;
+    } else {
+        put(&mut tail,b"([");
+        if s.count > 4 { return None; }
+        for i in 0usize..s.count {
+            if i > 0 { put(&mut tail,b", "); }
+            mark(&mut used,s.tests[i])?;
+            value(&mut tail,s.tests[i],row >= 3)?;
+        }
+        put(&mut tail,b"], ");
+        if row < 3 { two(&mut tail,&mut used,s.out[0],s.out[1],false)?; }
+        else { two(&mut tail,&mut used,s.x[0],s.x[1],true)?; }
+        put(&mut tail,b")");
+    }
+    let last = finish(tail)?;
+    let mut at = s.terms.len();
+    while at > 0
+        decreases at
+    {
+        at -= 1;
+        if at >= 512 || at >= s.terms.len() { return None; }
+        if !used[at] { continue; }
+        for i in 0usize..3 {
+            let x = s.terms[at].args[i];
+            if x != 0 { mark(&mut used,x)?; }
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"(");
+    for i in 0usize..s.terms.len() {
+        if i >= 512 { return None; }
+        if !used[i] { continue; }
+        put(&mut out,b"\n  let v");
+        number(&mut out,i as u64);
+        put(&mut out,b" := ");
+        put(&mut out,&s.terms[i].op);
+        for j in 0usize..3 {
+            let x = s.terms[i].args[j];
+            if x == 0 { break; }
+            put(&mut out,b" ");
+            value(&mut out,x,row >= 3)?;
+        }
+    }
+    put(&mut out,b"\n  ");
+    put(&mut out,&last);
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn refusals(code:&[u32]) -> Option<()> uses alloc {
+    // Select a path through the changed instruction. Each must fail for
+    // the specific decoder, ABI, control-flow or store check under test.
+    let paths = [1usize,2,0,2,1];
+    for i in 0usize..5 {
+        let mut s = initial();
+        let mut reached = [false;218];
+        let edit = (i+1) as u8;
+        let observed = path(&mut s,&code,paths[i],edit,&mut reached);
+        match observed {
+            Some(_) => { return None; },
+            None => { if s.error != edit { return None; } },
+        }
+    }
+    Some(())
+}
+
+pub fn lift(text:&[u8], edit:u8) -> Option<Vec<Vec<u8>>> {
+    if (text.len() != 808 && text.len() != 872) || (edit != 0 && edit != 6 && edit != 7) {
+        return None;
+    }
+    let n = text.len()/4;
+    let mut code = [0u32;218];
+    for i in 0usize..n {
+        if i >= 218 || i*4+4 > text.len() { return None; }
+        code[i] = load32(&text,i*4);
+    }
+    if n > 218 { return None; }
+    if edit == 6 { refusals(&code[0..n])?; }
+    let mut reached = [false;218];
+    let mut result_rows:Vec<Vec<u8>> = vec_new();
+    let count = if n == 218 { 10usize } else { 8usize };
+    for i in 0usize..count {
+        let mut s = initial();
+        if i < 8 { path(&mut s,&code[0..n],i,edit,&mut reached)?; }
+        else { sign_block(&mut s,&code[0..n],i == 8,edit,&mut reached)?; }
+        let body = equation(&s,i)?;
+        let ok = vec_try_reserve(&mut result_rows,1);
+        if !ok { return None; }
+        vec_push(&mut result_rows,body);
+    }
+    for i in 0usize..n { if !reached[i] { return None; } }
+    Some(result_rows)
+}
+
+pub fn directions(row:usize) -> Option<Vec<u8>> {
+    if row >= 8 { return None; }
+    let bits = pattern(row);
+    let mut bit = first_bit(bits);
+    let mut out = writer();
+    put(&mut out,b"[");
+    while bit > 0
+        decreases bit
+    {
+        if (bits&bit) == 0 { put(&mut out,b"false"); }
+        else { put(&mut out,b"true"); }
+        bit = bit/2;
+        if bit > 0 { put(&mut out,b", "); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

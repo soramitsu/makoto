@@ -10,9 +10,9 @@ the separate status of the Millennium Prize Problems.
 
 | Goal | Evidence so far | Next experiment or dependency |
 | --- | --- | --- |
-| [Elf Calculator](../learn-elf-calculator/README.md#reusing-a-repeated-step) • minimize valid program length | On 20 unseen synthetic puzzles Stride used **9,983** instructions, Mix and Stream 10,350, Scatter 10,587 and Relay 10,692. The batch favors progressions. Mix won both product controls. | The [combined answers](../learn-elf-calculator/README.md#choosing-between-two-finished-programs) used 9,745 after both searches. Check equal total time on fresh cases. Account eligibility and access to the 1,000 scored IDs remain unconfirmed. |
-| [Rational septuple](../learn-diophantine/README.md#from-401-outside-occurrences-to-a-second-hit) • satisfy all 21 pairs | No completion of 1,506 more triples with four additions all of reduced height ≤ 100,000. Two known near-matches. The regular-five test modulo 251 followed by shuffle found at least two hits in 1,440 of 1,498 pools, versus 1,417 with Learn breaking ties. | Expand from the 601 outside occurrences. Target compatible triangles and four-cliques, including pairs the polynomial misses. [Replay](../learn-diophantine/README.md#replaying-integer-witnesses) each candidate. |
-| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | Proposed minimum **38 vertices** for both the [four separate-edge patterns](../learn-earth-moon/MIDDLE18.md) and [seven connected patterns](../learn-earth-moon/PENDANTS.md). The [eleven-vertex core](../learn-earth-moon/bipyramid/CAPACITY.md) has six extremal degree patterns with verified decompositions. Best graph requires nine colors. | Investigate equal sides of size 19 and the three runs in B. Review the hand proofs and check prior work before making any novelty claim. External review needs permission. |
+| [Elf Calculator](../learn-elf-calculator/README.md#charging-both-searches-to-one-budget) • minimize valid program length | Stride with Mix used **12,448** instructions on 24 fresh synthetic puzzles, against 12,576 with either other partner. All 128 saved instructions came from one row. On eight targeted cases, [Span](../learn-elf-calculator/README.md#finding-every-step-that-covers-half-the-targets) improved 2,243 to 2,039. | Test rival steps with missing values and noise. Account eligibility and access to all 1,000 scored IDs remain unconfirmed. |
+| [Rational septuple](../learn-diophantine/README.md#testing-three-compatible-additions) • satisfy all 21 pairs | No completion of 2,316 more triples with four additions all of reduced height ≤ 100,000. No seventh of height ≤ 10⁹ for the 14 signed sixes. Regular ranking found two incident pairs in 942 of 1,056 possible pools, versus 667 with Learn breaking ties. | Follow the 972 outside occurrences. Test extensions of the 1,759 wedges. [Replay](../learn-diophantine/README.md#replaying-integer-witnesses) each candidate. |
+| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | At order 19 the [A reduction](../learn-earth-moon/NINETEEN-A.md) leaves critical orders 11, 16 and 17. [B](../learn-earth-moon/FOUR-TRIPLES.md) needs at least four independent triples after deleting any absent required vertex, two sharing a pair. The proposed minimum of 38 for these seven connected patterns is unchanged. Best graph requires nine colors. | Classify arrangements of four triples and test eight-colorings. Review the hand proofs and check prior work before making any novelty claim. External review needs permission. |
 
 ## Other active studies
 
@@ -46,11 +46,12 @@ default studies. The extended run checks the additional sextuple families,
 paired sixths, residue graphs, quartic families, two-point searches,
 compositions of two square conditions, three- and four-anchor graphs,
 new triples from the fifths and fourths, joins and extensions of five-cliques,
-second-hit rankings,
+second-hit rankings, three compatible additions and
 compatible regular fifths,
 bounded searches for arbitrary extensions of the regular and quartic families,
 reverse candidates, graph audits, seven- and eight-position walks, separate edges,
-the order-11 and order-12 coloring tests, the pentagonal bipyramid,
+the order-11 and order-12 coloring tests, both order-19 restrictions,
+the pentagonal bipyramid,
 six degree patterns, small critical graphs and clique partitions, flips,
 lifts, attachments, coupled cores, joint Ramsey reattachments and
 extensions across graph classes, fresh symmetry searches, both extension certificates, the
@@ -59,7 +60,8 @@ row-pair and alternating-trace experiments, and equal-work Collatz runs.
 It also compares the Elf dictionary, joint search, reuse, indexed,
 basis, linked, adaptive, routed, shared-intermediate, register reuse,
 rewrite, eight-setting solvers, nested scheduling, products with
-varying offsets, repeated steps and the two-file selector. It replays fifteen synthetic sets and the Elf example.
+varying offsets, repeated steps, the rank bound and the two-file selector.
+It replays the synthetic sets and the Elf example.
 It exports and scores rectangular and tilted packings and runs the
 angle, wide-patch and boundary searches. It tests rejection of a partial Elf input in
 scored mode and of a truncated packing. It never fetches or submits data.
@@ -107,12 +109,13 @@ Desktop sessions with Opus 5.6 at extra-high effort worked on Ramsey
 no-three-in-line, Heesch (including the larger polyhex search),
 Rule 30 and Collatz. An additional Claude review
 of the three priorities and a follow-up on Collatz were unavailable.
-Later attempts to open the desktop application for another review timed
-out. The latest attempt also timed out. No additional Claude review is
-attributed to the new studies. Local agents generated the two Elf
-batches, developed the latest septuple search, reviewed the cut proofs
-and wrote independent surface checkers. Codex built Stride, the two
-constructions and the combined tests.
+The desktop application appeared in the running app list. Access to
+its controls timed out by name and by application identifier. No additional Claude review is
+attributed to the new studies. Local agents generated the Elf
+comparison batches, developed the latest septuple search, wrote the
+order-19 A reduction, reviewed the cut proofs and wrote independent
+surface checkers. Codex built Stride, Span, the order-19 B search,
+the two constructions and the combined tests.
 Independent local work covered those reviews and comparisons, the Rule 30
 alternation study, the Ramsey reattachment check and the extra grid trials.
 The edition 17 Heesch and Ramsey additions were present in the

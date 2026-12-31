@@ -1,0 +1,120 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::byte_writer::length;
+use std::little_endian::load32;
+
+fn totals(out: &mut Writer, programs: u64, instructions: u64) -> Option<()> uses alloc {
+    if programs > 7825 || instructions > 2530890 { return None; }
+    put(&mut out,b"{\"programs\":"); number(&mut out,programs);
+    put(&mut out,b",\"instructions\":"); number(&mut out,instructions);
+    put(&mut out,b",\"observations\":"); number(&mut out,programs+instructions);
+    put(&mut out,b"}");
+    Some(())
+}
+
+// One descriptor precedes each already-compared program. A 64-byte
+// lowercase digest covers its reset state and all step observations.
+fn batch(index: &mut Writer, inputs: &mut Writer, name: &[u8], kind: u8, raw: &[u8],
+         start: usize, programs: u64, instructions: u64) -> Option<usize> uses alloc {
+    if programs == 0 || programs > 7825 { return None; }
+    let mut at = start;
+    let mut total = 0u64;
+    for i in 0u64..programs {
+        if at >= raw.len() || raw.len()-at < 69 || raw[at] != kind { return None; }
+        if !std::hex::is_lowercase(&raw[at+1..at+65]) { return None; }
+        let pos = at+65;
+        let n = load32(&raw,pos) as usize;
+        if n == 0 || n > 512 || total > 2530890 { return None; }
+        total += n as u64;
+        let size = (n+1)*4;
+        if pos > raw.len() || size > raw.len()-pos { return None; }
+        let offset = length(&inputs)?;
+        if offset > 0 { put(&mut index,b","); }
+        put(&mut index,b"["); put(&mut index,&name);
+        put(&mut index,b","); number(&mut index,offset as u64);
+        put(&mut index,b","); number(&mut index,size as u64);
+        put(&mut index,b",\""); put(&mut index,&raw[at+1..at+65]); put(&mut index,b"\"]");
+        put(&mut inputs,&raw[pos..pos+size]);
+        at = pos+size;
+    }
+    if total != instructions { return None; }
+    Some(at)
+}
+
+fn provenance(out: &mut Writer, plan: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let oracles = array_offsets(&plan,field(&plan,0,b"oracles"))?;
+    let saved = item(&doc,0,1);
+    put(&mut out,b"\"oracles\":{");
+    for i in 0usize..oracles.len() {
+        if i >= oracles.len() { return None; }
+        let key = string(&plan,oracles[i])?;
+        let row = field(&doc,saved,&key);
+        let pin = string(&doc,row)?;
+        if pin.len() != 64 || !std::hex::is_lowercase(&pin) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&plan,oracles[i])?;
+        put(&mut out,b":"); put_json(&mut out,&doc,row)?;
+    }
+    put(&mut out,b"},\"hardware\":");
+    put_json(&mut out,&plan,field(&plan,0,b"host"))?;
+    let root = item(&doc,0,0);
+    for k in 0usize..7 {
+        let key = match k {
+            0 => std::bytes::copy(b"combined")?, 1 => std::bytes::copy(b"policy")?,
+            2 => std::bytes::copy(b"formals")?, 3 => std::bytes::copy(b"observer")?,
+            4 => std::bytes::copy(b"objects")?, 5 => std::bytes::copy(b"links")?,
+            _ => std::bytes::copy(b"coverage")?,
+        };
+        put(&mut out,b",\""); put(&mut out,&key); put(&mut out,b"\":");
+        put_json(&mut out,&doc,field(&doc,root,&key))?;
+    }
+    Some(())
+}
+
+pub fn receipt(plan: &[u8], raw: &[u8], parents: &[u8]) -> Option<Vec<u8>> {
+    let counts = array_offsets(&plan,field(&plan,0,b"counts"))?;
+    let kinds = field(&plan,0,b"kinds");
+    let mut out = writer();
+    let mut doc = writer();
+    let mut inputs = writer();
+    put(&mut out,b"[{");
+    provenance(&mut out,&plan,&parents)?;
+    put(&mut out,b",\"counts\":{");
+    let mut programs = 0u64;
+    let mut instructions = 0u64;
+    let mut pos = 0usize;
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        let kind = unsigned(&plan,item(&plan,counts[i],0))?;
+        let n = unsigned(&plan,item(&plan,counts[i],1))?;
+        let m = unsigned(&plan,item(&plan,counts[i],2))?;
+        if kind >= 12 || n > 7825 || m > 2530890 ||
+           programs > 7825 || instructions > 2530890 { return None; }
+        let name = std::json_value::encoded(&plan,item(&plan,kinds,kind as usize))?;
+        pos = batch(&mut doc,&mut inputs,&name,kind as u8,&raw,pos,n,m)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&name); put(&mut out,b":");
+        totals(&mut out,n,m)?;
+        programs += n;
+        instructions += m;
+    }
+    if programs != 7825 || instructions != 2530890 || pos != raw.len() { return None; }
+    put(&mut out,b"},\"total\":");
+    totals(&mut out,programs,instructions)?;
+    let index = finish(doc)?;
+    let code = finish(inputs)?;
+    put(&mut out,b"},["); put(&mut out,&index); put(&mut out,b"]]\n");
+    put(&mut out,&code);
+    let bytes = finish(out)?;
+    if bytes.len() <= 10154860 { return None; }
+    Some(bytes)
+}

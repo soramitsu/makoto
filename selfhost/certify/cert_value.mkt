@@ -17,6 +17,7 @@
 //   compare_text, compare_keys                    order by bytes
 //   members, last_members, children, refill       lists of nodes
 //   text_order, repeated, has_text, sort_texts    lists of strings
+//   repeated_key                                  a table that is no record
 //   canonical, put_canonical                      canonical JSON (section 6.1)
 //   graft                                         deep copy between arenas
 //   get, put                                      one cell of a node
@@ -28,7 +29,6 @@
 use cert_text::byte;
 use cert_text::cell;
 use std::byte_index::compare;
-use std::byte_index::Key;
 
 pub const NONE: usize = 18446744073709551615;
 pub const NULL: usize = 0;
@@ -252,23 +252,13 @@ pub fn text_order(d: &Doc, nodes: &[usize]) -> Vec<usize> uses alloc { ranked(&d
 
 // Order nodes by the text, or by the key, that starts at this cell.
 fn ranked(d: &Doc, nodes: &[usize], start: usize) -> Vec<usize> uses alloc {
-    let mut pool: Vec<u8> = vec_new();
-    let mut keys: Vec<Key> = vec_new();
-    let room = vec_try_reserve(&mut keys,nodes.len());
-    assert room;
+    let mut starts: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
     for i in 0usize..nodes.len() {
-        let from = pool.len();
-        cert_text::put(&mut pool,&d.pool[get(&d,nodes[i],start)..get(&d,nodes[i],start+1)]);
-        byte(&mut pool,0);
-        cert_text::fixed(&mut pool,i);
-        let end = pool.len();
-        vec_push(&mut keys,Key { start: from, end: end, value: i });
+        cell(&mut starts,get(&d,nodes[i],start));
+        cell(&mut ends,get(&d,nodes[i],start+1));
     }
-    let done = std::byte_index::sort(&pool,&mut keys);
-    assert done;
-    let mut out: Vec<usize> = vec_new();
-    for i in 0usize..keys.len() { cell(&mut out,keys[i].value); }
-    out
+    cert_text::ranks(&d.pool,&starts,&ends)
 }
 
 /// The indices of the strings that repeat an earlier one, in text order.
@@ -282,6 +272,17 @@ pub fn repeated(d: &Doc, nodes: &[usize]) -> Vec<usize> uses alloc {
         if compare_text(&d,nodes[order[i-1]],&d,nodes[order[i]]) == 0 { cell(&mut out,order[i]); }
     }
     out
+}
+
+/// The member of a table that repeats the key of an earlier one, or NONE.
+pub fn repeated_key(d: &Doc, n: usize) -> usize uses alloc {
+    let nodes = children(&d,n);
+    let order = ranked(&d,&nodes,KEY);
+    let mut found = NONE;
+    for i in 1usize..order.len() {
+        if compare_keys(&d,nodes[order[i-1]],&d,nodes[order[i]]) == 0 && nodes[order[i]] < found { found = nodes[order[i]]; }
+    }
+    found
 }
 
 /// Put the string elements of an array in ascending order.
@@ -353,9 +354,11 @@ pub fn members(d: &Doc, n: usize) -> Vec<usize> uses alloc {
 }
 
 /// The same for a table that may repeat keys: the last member of each name.
+/// The elements of an array stay in their order.
 pub fn last_members(d: &Doc, n: usize) -> Vec<usize> uses alloc {
     let nodes = children(&d,n);
     let mut ascending = true;
+    if n == NONE || kind(&d,n) != TABLE { return nodes; }
     for i in 1usize..nodes.len() { if compare_keys(&d,nodes[i-1],&d,nodes[i]) >= 0 { ascending = false; } }
     if ascending { return nodes; }
     let order = ranked(&d,&nodes,KEY);

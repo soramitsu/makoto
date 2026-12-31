@@ -65,6 +65,9 @@ fn load() -> Option<Vec<[usize;4]>> uses alloc {
 }
 fn fourth() -> Option<usize> uses alloc {
     let values = load()?;
+    let mut saved = values[0];
+    saved[3] = 13;
+    assert values[0][3] == 456 && saved[3] == 13;
     let n = visit(&values,0);
     Some(n)
 }
@@ -74,6 +77,10 @@ fn main() uses alloc {
     if !vec_try_reserve(&mut table,2) { assert false; }
     vec_push(&mut table,[10usize, 20usize, 4usize, 700usize]);
     vec_push(&mut table,[22usize, 30usize, 5usize, 600usize]);
+    let snapshot: [usize;4] = table[1];
+    table[1][2] = 99;
+    assert snapshot[2] == 5 && snapshot[3] == 600;
+    table[1][2] = 5;
     assert independent(&table);
     assert total(&table) == 1309;
     assert read(&table,1,3) == 600;
@@ -97,6 +104,12 @@ for tool in "$seed" "$checked"; do
     reject 's/independent(\&table)/independent(table)/'
     reject 's/visit(\&table,1)/visit(\&table,table.len())/'
     reject 's/let n = visit/let alias = values; let n = visit/'
+    reject 's/let mut saved = values\[0\]/let mut saved = values[false]/'
+    reject 's/let mut saved = values\[0\]/let mut saved: [usize;2] = values[0]/'
+    reject 's/snapshot: \[usize;4\]/snapshot: [u64;4]/'
+    reject 's/snapshot: \[usize;4\]/snapshot: [usize;3]/'
+    trap_bad 's/let mut saved = values\[0\]/let mut saved = values[1]/'
+    trap_bad 's/let snapshot: \[usize;4\] = table\[1\]/let snapshot: [usize;4] = table[2]/'
     reject 's/let n = visit/let alias: \&[[usize;4]] = \&values; let n = visit/'
     trap_bad 's/read(\&table,1,3)/read(\&table,2,0)/'
     trap_bad 's/read(\&table,1,3)/read(\&table,1,4)/'
@@ -132,4 +145,4 @@ mutate 's/forbids Some(301)/admits Some(301)/'
 rc=0
 "$tmp/out" > "$tmp/log" 2>&1 || rc=$?
 [ "$rc" = 101 ] && grep -q 'Makoto runtime check failed' "$tmp/log" || fail 'false proposal'
-echo 'Shared four-word rows passed copies, bounds, 18 refusals and inverted example checks.'
+echo 'Owned and borrowed four-word rows passed copies, bounds, 22 refusals and inverted example checks.'

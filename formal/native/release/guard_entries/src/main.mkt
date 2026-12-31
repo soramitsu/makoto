@@ -357,6 +357,10 @@ fn observations(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     sorted_ascii(&record)
 }
 fn control(packet: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"text") {
+        if count(&packet,0)? != 2 { return None; }
+        return copy(b"null");
+    }
     let pos = item(&packet,0,2);
     let raw = encoded(&packet,pos)?;
     if equal(&raw,b"null") || !fixture(&kind) { return Some(raw); }
@@ -395,6 +399,13 @@ fn include(out: &mut Writer, file: &[u8]) -> Option<()> uses alloc,fs {
 }
 
 fn header(out: &mut Writer, kind: &[u8]) -> Option<()> uses alloc,fs {
+    if equal(&kind,b"text") {
+        put(&mut out,b"import TextObjectCandidate\nimport TextFixtureDomains\nset_option linter.unusedVariables false\n");
+        include(&mut out,b"release/guard_indirect_final.lean.inc")?;
+        include(&mut out,b"release/guard_indirect_text.lean.inc")?;
+        put(&mut out,b"open Norito.Release.TextGuard Norito.Release.FinalGuard\n");
+        return Some(());
+    }
     put(&mut out,b"import Lean\n");
     if equal(&kind,b"sha") {
         put(&mut out,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 0\n");
@@ -493,7 +504,7 @@ fn gather(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
             put(&mut entries,&row);
         }
     }
-    if mutation.len() == 0 || (fixture(&kind) && tail.len() == 0) { return None; }
+    if (!equal(&kind,b"text") && mutation.len() == 0) || (fixture(&kind) && tail.len() == 0) { return None; }
     put(&mut source,&tail);
     put(&mut entries,b"]");
     let declarations = finish(source)?;
@@ -501,11 +512,12 @@ fn gather(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"source",&declarations,true)?;
     add(&mut fields,b"entries",&records,false)?;
-    if !equal(&kind,b"digest") { add(&mut fields,b"mutation",&mutation,false)?; }
+    if !equal(&kind,b"digest") && !equal(&kind,b"text") { add(&mut fields,b"mutation",&mutation,false)?; }
     object(&fields)
 }
 
 fn assumptions(kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"text") { return copy(b"[\"Darwin writable private stack and valid disjoint hidden Text result; bound memcpy, validator and writer footprints\"]"); }
     if equal(&kind,b"frame") { return copy(b"[\"valid private stack, stable process guard, returning Darwin ABI\",\"above incoming SP, certified frame callees confine writes to their exclusive buffer or hidden result; CRC with null output is read-only\"]"); }
     if equal(&kind,b"init") { return copy(b"[\"declared hidden result storage is valid and disjoint from the private stack\"]"); }
     if equal(&kind,b"final") { return copy(b"[\"Darwin private stack and declared result are disjoint and valid\",\"Darwin bzero writes within its argument range; certified compressors write state and private stack\"]"); }
@@ -514,6 +526,11 @@ fn assumptions(kind: &[u8]) -> Option<Vec<u8>> uses alloc {
 }
 
 fn receipt(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&kind,b"text") {
+        let requests = read(b"requests")?;
+        let jobs = text_jobs()?;
+        if !equal(&jobs,&requests) { return None; }
+    }
     let packet = json(b"complete")?;
     let original = text(&packet,0,b"source")?;
     let actual = read(b"compiled")?;
@@ -531,7 +548,7 @@ fn receipt(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     add(&mut fields,b"image_sha256",&hash,true)?;
     add(&mut fields,b"assumptions",&assumptions_list,false)?;
     if equal(&kind,b"sha") { add(&mut fields,b"lean_sha256",&checksum,true)?; }
-    else if equal(&kind,b"digest") { add(&mut fields,b"source_sha256",&checksum,true)?; }
+    else if equal(&kind,b"digest") || equal(&kind,b"text") { add(&mut fields,b"source_sha256",&checksum,true)?; }
     else { add(&mut fields,b"proposal_sha256",&checksum,true)?; }
     if fixture(&kind) || equal(&kind,b"final") { add_value(&mut fields,b"mutation",&packet,field(&packet,0,b"mutation"))?; }
     let record = object(&fields)?;
@@ -543,14 +560,572 @@ fn receipt(kind: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     if equal(&kind,b"init") { put(&mut out,b" constructors protected\n"); }
     else if equal(&kind,b"frame") { put(&mut out,b" closed frame fixtures\n"); }
     else if equal(&kind,b"sha") { put(&mut out,b" guarded SHA fixtures\n"); }
+    else if equal(&kind,b"text") { put(&mut out,b" guarded Text entries\n"); }
     else { put(&mut out,b" guarded routines\n"); }
     put(&mut out,&pretty);
     put(&mut out,b"\n");
     finish(out)
 }
+// Recover the caller boundaries independently of the compressor scans.
+// The incoming-call proof supplies ordered sites. The guard scan supplies
+// the linked ranges and the exact canary save, reload and branch.
+fn update_kind(name: &[u8]) -> u64 {
+    if equal(&name,b"sha2::update") { return 1; }
+    if equal(&name,b"sha512::update") { return 2; }
+    if equal(&name,b"sha512::update_prefix") { return 4; }
+    0
+}
+
+fn update_jobs() -> Option<Vec<u8>> uses alloc,fs {
+    let input = json(b"input")?;
+    let rows = array_offsets(&input,field(&input,0,b"rows"))?;
+    let observed = json(b"observed")?;
+    let base = num(&observed,0,b"start")?;
+    let loans = json(b"loans")?;
+    let sites = array_offsets(&loans,field(&loans,0,b"sites"))?;
+    let image = read(b"image")?;
+    let program = json(b"core")?;
+    let canonical = sorted_ascii(&program)?;
+    let expected = text(&loans,0,b"image_sha256")?;
+    let actual = std::sha256::hex(&image);
+    let required = text(&loans,0,b"sorted_core_json_sha256")?;
+    let digest = std::sha256::hex(&canonical);
+    if !equal(&expected,&actual) || !equal(&required,&digest) || sites.len() == 0 { return None; }
+    let mut jobs = writer();
+    let mut cursor = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let name = text(&input,r,b"name")?;
+        let guard = field(&input,r,b"site");
+        let pc = num(&input,guard,b"start")?;
+        let size = selected_size(&observed,pc)?;
+        if pc < base || (pc-base)%4 != 0 || size == 0 || size%4 != 0 { return None; }
+        let mut calls = writer();
+        put(&mut calls,b"[");
+        let start = cursor;
+        while cursor < sites.len() decreases sites.len()-cursor {
+            if cursor >= sites.len() { return None; }
+            let entry = sites[cursor];
+            let owner = text(&loans,entry,b"caller")?;
+            if !equal(&name,&owner) { break; }
+            let call = num(&loans,entry,b"pc")?;
+            if call < pc || call-pc >= size || (call-pc)%4 != 0 || call <= previous { return None; }
+            previous = call;
+            if cursor != start { put(&mut calls,b","); }
+            put_json(&mut calls,&loans,entry)?;
+            cursor = cursor+1;
+        }
+        if cursor == start {
+            if update_kind(&name) != 0 { return None; }
+            continue;
+        }
+        put(&mut calls,b"]");
+        let list = finish(calls)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"rows",&list,false)?;
+        add_value(&mut fields,b"site",&input,guard)?;
+        let data = object(&fields)?;
+        number(&mut jobs,pc);
+        put(&mut jobs,b" ");
+        number(&mut jobs,(pc-base)/4);
+        put(&mut jobs,b" ");
+        number(&mut jobs,size/4);
+        put(&mut jobs,b" ");
+        put(&mut jobs,&data);
+        put(&mut jobs,b"\n");
+    }
+    if cursor != sites.len() { return None; }
+    finish(jobs)
+}
+
+fn update_receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = read(b"before")?;
+    let current = read(b"after")?;
+    if !equal(&inputs,&current) { return None; }
+    let plan = update_jobs()?;
+    let requests = read(b"requests")?;
+    if !equal(&plan,&requests) { return None; }
+    let sites = json(b"input")?;
+    let ids = task_entries()?;
+    let entries = array_offsets(&ids,0)?;
+    let mut calls = writer();
+    let mut updates = writer();
+    put(&mut calls,b"[");
+    put(&mut updates,b"[");
+    let mut overlap: Vec<u8> = vec_new();
+    let mut mask = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pc = unsigned(&ids,entries[i])?;
+        let suffix = digits(pc)?;
+        let packet = concat(b"packet-",&suffix)?;
+        let data = json(&packet)?;
+        let prefix = concat(b"out/GuardShaAt",&suffix)?;
+        let file = concat(&prefix,b".lean")?;
+        let source = string(&data,item(&data,0,0))?;
+        let checked = read(&file)?;
+        if !equal(&source,&checked) { return None; }
+        let r = guarded(&sites,pc)?;
+        let name = text(&sites,r,b"name")?;
+        let records = array_offsets(&data,item(&data,0,1))?;
+        if records.len() == 0 { return None; }
+        for j in 0usize..records.len() {
+            if j >= records.len() { return None; }
+            let owner = text(&data,records[j],b"caller")?;
+            if !equal(&owner,&name) { return None; }
+            if i != 0 || j != 0 { put(&mut calls,b","); }
+            put_json(&mut calls,&data,records[j])?;
+        }
+        let record = item(&data,0,2);
+        let kind = update_kind(&name);
+        let update = encoded(&data,record)?;
+        if kind == 0 {
+            if !equal(&update,b"null") { return None; }
+        } else {
+            let routine = text(&data,record,b"routine")?;
+            if !equal(&name,&routine) || (mask&kind) != 0 { return None; }
+            if mask != 0 { put(&mut updates,b","); }
+            put(&mut updates,&update);
+            mask = mask|kind;
+        }
+        let control = encoded(&data,item(&data,0,3))?;
+        if !equal(&control,b"null") {
+            if overlap.len() > 0 { return None; }
+            overlap = control;
+        }
+    }
+    if (mask&3) != 3 || overlap.len() == 0 { return None; }
+    put(&mut calls,b"]");
+    put(&mut updates,b"]");
+    let all = finish(calls)?;
+    let routines = finish(updates)?;
+    let prefix = concat(b"[",&overlap)?;
+    let controls = concat(&prefix,b"]")?;
+    let loans = json(b"loans")?;
+    let n = count(&all,0)?;
+    if n != count(&loans,field(&loans,0,b"sites"))? { return None; }
+    let compression = json(b"compressors")?;
+    let traces = json(b"updates")?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"image_sha256",&loans,field(&loans,0,b"image_sha256"))?;
+    add(&mut fields,b"sites",&all,false)?;
+    add(&mut fields,b"updates",&routines,false)?;
+    add(&mut fields,b"compressor_footprint_traces",&compression,false)?;
+    add(&mut fields,b"update_traces",&traces,false)?;
+    add_value(&mut fields,b"linked_words_scanned",&loans,field(&loans,0,b"linked_instructions_checked_for_incoming_calls"))?;
+    add(&mut fields,b"overlap_controls",&controls,false)?;
+    add(&mut fields,b"input_hashes",&inputs,false)?;
+    add(&mut fields,b"assumptions",b"[\"valid aligned private Darwin stacks, writable context disjoint from that stack\",\"AArch64 instruction models, SHA symbolic memory lifter and Darwin call ABI\"]",false)?;
+    add(&mut fields,b"property",b"Every compressor's caller-visible mutable state and private stack preserve its caller's eight saved guard bytes. Every indexed block store and context write in either guarded update preserves the guard.",true)?;
+    let record = object(&fields)?;
+    let pretty = std::json_text::indented(&record,2)?;
+    let mut out = writer();
+    put(&mut out,b"Checked ");
+    number(&mut out,n as u64);
+    put(&mut out,b" guarded compressor calls and ");
+    number(&mut out,count(&routines,0)? as u64);
+    put(&mut out,b" updates\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+
+// Select closed Unit fixtures from the recorded guard scan and bind their
+// names and signatures to Core before asking the independent evaluator.
+fn unit_jobs() -> Option<Vec<u8>> uses alloc,fs {
+    let sites = json(b"input")?;
+    let rows = array_offsets(&sites,field(&sites,0,b"rows"))?;
+    let core = json(b"core")?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut jobs = writer();
+    put(&mut jobs,b"[");
+    let mut found = false;
+    let mut prior = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let index = num(&sites,r,b"fid")?;
+        if index >= fns.len() as u64 { return None; }
+        let fid = index as usize;
+        if fid >= fns.len() { return None; }
+        let f = fns[fid];
+        let module_name = text(&core,field(&core,f,b"name"),b"module")?;
+        if !equal(&module_name,b"literal") && !equal(&module_name,b"payload") && !equal(&module_name,b"simdutf8") { continue; }
+        if !std::json_value::boolean(&core,field(&core,f,b"test"))? { continue; }
+        let label = full_name(&core,f)?;
+        let name = text(&sites,r,b"name")?;
+        let ret = text(&core,f,b"ret")?;
+        if !equal(&label,&name) || !equal(&ret,b"Unit") || count(&core,field(&core,f,b"effects"))? != 0 ||
+            count(&core,field(&core,f,b"params"))? != 0 || count(&core,field(&core,f,b"requires"))? != 0 { return None; }
+        let start = num(&sites,field(&sites,r,b"site"),b"start")?;
+        if prior >= start { return None; }
+        if found { put(&mut jobs,b","); }
+        put(&mut jobs,b"[");
+        number(&mut jobs,index);
+        put(&mut jobs,b",");
+        number(&mut jobs,start);
+        put(&mut jobs,b"]");
+        prior = start;
+        found = true;
+    }
+    if !found { return None; }
+    put(&mut jobs,b"]");
+    finish(jobs)
+}
+
+// Pick the first observed indirect return. Redirect X8 into the guard and
+// submit the edited instruction stream to the same concrete stack model.
+fn indirect_return(d: &[u8], calls: usize) -> Option<usize> uses alloc {
+    let entries = array_offsets(&d,calls)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let call = entries[i];
+        let loans = array_offsets(&d,item(&d,call,4))?;
+        for j in 0usize..loans.len() {
+            if j >= loans.len() { return None; }
+            let label = string(&d,item(&d,loans[j],0))?;
+            if equal(&label,b"X8 indirect result") { return Some(call); }
+        }
+    }
+    None
+}
+
+fn redirected(out: &mut Writer, raw: &[u8], start: u64, fp: u64, doc: &[u8], calls: usize, emit: bool)
+    -> Option<()> uses alloc,fs {
+    let entry = indirect_return(&doc,calls)?;
+    let pc = col(&doc,entry,0)?;
+    let dest = col(&doc,entry,1)?;
+    if pc <= start || (pc-start)%4 != 0 || pc-start >= raw.len() as u64 || fp > 4095 { return None; }
+    let mut offset = (pc-start) as usize;
+    while offset >= 4 decreases offset {
+        offset = offset-4;
+        let word = load32(&raw,offset);
+        if (word&0xffc003ff) != 0xd10003a8 { continue; }
+        let replacement = (word&0xffc003ff)|((fp as u32)<<10);
+        if word == replacement { return None; }
+        let mut code = copy(&raw)?;
+        let changed = std::little_endian::store32(&mut code,offset,replacement);
+        if !changed { return None; }
+        let mut metadata = writer();
+        put(&mut metadata,b"[");
+        number(&mut metadata,start);
+        put(&mut metadata,b",");
+        number(&mut metadata,pc);
+        put(&mut metadata,b"]\n");
+        let header = finish(metadata)?;
+        let proposal = concat(&header,&code)?;
+        if emit {
+            put(&mut out,&proposal);
+        } else {
+            let submitted = read(b"edit")?;
+            if !equal(&proposal,&submitted) { return None; }
+            let stopped = json(b"changed-slot")?;
+            if count(&stopped,0)? != 2 { return None; }
+            put(&mut out,b"[");
+            number(&mut out,(offset/4) as u64);
+            put(&mut out,b",");
+            number(&mut out,replacement as u64);
+            put(&mut out,b",");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            number(&mut out,dest);
+            put(&mut out,b",");
+            put_json(&mut out,&stopped,item(&stopped,0,0))?;
+            put(&mut out,b",");
+            put_json(&mut out,&stopped,item(&stopped,0,1))?;
+            put(&mut out,b"]");
+        }
+        return Some(());
+    }
+    None
+}
+
+fn unit_stream(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let jobs = unit_jobs()?;
+    let submitted = json(b"requests")?;
+    if !equal(&jobs,&submitted) { return None; }
+    let ids = array_offsets(&jobs,0)?;
+    let sites = json(b"input")?;
+    let observed = json(b"observed")?;
+    let base = num(&observed,0,b"start")?;
+    let code = read(b"code")?;
+    let traces = json(b"traces")?;
+    let steps = array_offsets(&traces,0)?;
+    if steps.len() != ids.len() { return None; }
+    let rows = equal(&mode,b"unit-rows");
+    let edit = equal(&mode,b"unit-edit");
+    let mut out = writer();
+    let mut total = 0usize;
+    let mut mutated = false;
+    if rows { put(&mut out,b"["); }
+    for i in 0usize..ids.len() {
+        if i >= ids.len() || i >= steps.len() { return None; }
+        let id = ids[i];
+        let pc = col(&jobs,id,1)?;
+        let fid = col(&jobs,id,0)?;
+        let trace = steps[i];
+        if col(&traces,trace,0)? != pc || count(&traces,trace)? != 4 { return None; }
+        let row = guarded(&sites,pc)?;
+        let size = selected_size(&observed,pc)?;
+        if pc < base || (pc-base)%4 != 0 || pc-base > 67108864 || size > 67108864 || size%4 != 0 { return None; }
+        let start = (pc-base) as usize;
+        let stop = start+(size as usize);
+        if start >= stop || stop > code.len() { return None; }
+        if total > 67108864 || size > 67108864 { return None; }
+        total = total+(size as usize);
+        if total > code.len() { return None; }
+        if !rows && !edit { put(&mut out,&code[start..stop]); }
+        let name = text(&sites,row,b"name")?;
+        let guard = field(&sites,row,b"site");
+        let frame = num(&sites,guard,b"frameDepth")?;
+        let fp = std::json_value::signed(&sites,field(&sites,guard,b"fp_offset"))?;
+        if fp >= 0 || fp < -4095 { return None; }
+        let delta = (0i64-fp) as u64;
+        let calls = item(&traces,trace,2);
+        let target = equal(&name,b"literal::literal_spelling_and_invalid_text");
+        if target {
+            if mutated { return None; }
+            mutated = true;
+            if edit { redirected(&mut out,&code[start..stop],pc,delta,&traces,calls,true)?; }
+        }
+        if !rows { continue; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&sites,field(&sites,row,b"name"))?;
+        put(&mut out,b",");
+        number(&mut out,fid);
+        put(&mut out,b",");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,total as u64);
+        put(&mut out,b",");
+        number(&mut out,num(&sites,row,b"depth")?);
+        put(&mut out,b",");
+        number(&mut out,frame);
+        put(&mut out,b",");
+        if frame > 67108864 || delta > 4095 { return None; }
+        number(&mut out,frame+delta);
+        put(&mut out,b",");
+        number(&mut out,num(&sites,guard,b"save")?);
+        put(&mut out,b",");
+        number(&mut out,num(&sites,guard,b"branch")?);
+        put(&mut out,b",");
+        number(&mut out,num(&sites,guard,b"failure")?);
+        put(&mut out,b",");
+        put_json(&mut out,&traces,item(&traces,trace,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&traces,calls)?;
+        put(&mut out,b",");
+        put_json(&mut out,&traces,item(&traces,trace,3))?;
+        put(&mut out,b",");
+        if target { redirected(&mut out,&code[start..stop],pc,delta,&traces,calls,false)?; }
+        else { put(&mut out,b"null"); }
+        put(&mut out,b"]");
+    }
+    if !mutated { return None; }
+    if rows { put(&mut out,b"]"); }
+    finish(out)
+}
+
+fn unit_receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let packet = json(b"generated")?;
+    let source = string(&packet,item(&packet,0,1))?;
+    let compiled = read(b"compiled")?;
+    if !equal(&compiled,&source) { return None; }
+    let image = read(b"image")?;
+    let digest = std::sha256::hex(&image);
+    let hash = std::sha256::hex(&compiled);
+    let base = encoded(&packet,item(&packet,0,0))?;
+    let n = count(&base,field(&base,0,b"entries"))?;
+    let jobs = unit_jobs()?;
+    if n != count(&jobs,0)? { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&digest,true)?;
+    add(&mut fields,b"lean_sha256",&hash,true)?;
+    let data = object(&fields)?;
+    let report = overlay(&base,&data)?;
+    let pretty = std::json_text::indented(&report,2)?;
+    let mut out = writer();
+    put(&mut out,b"Checked ");
+    number(&mut out,n as u64);
+    put(&mut out,b" closed guard fixtures\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn memcpy_sites() -> Option<Vec<u8>> uses alloc,fs {
+    let env = json(b"environment")?;
+    let entries = array_offsets(&env,field(&env,0,b"imports"))?;
+    let mut sites = writer();
+    put(&mut sites,b"[");
+    let mut found = false;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = entries[i];
+        let name = string(&env,item(&env,p,1))?;
+        if !equal(&name,b"_memcpy") { continue; }
+        if found { put(&mut sites,b","); }
+        number(&mut sites,col(&env,p,0)?);
+        found = true;
+    }
+    if !found { return None; }
+    put(&mut sites,b"]");
+    finish(sites)
+}
+
+fn text_jobs() -> Option<Vec<u8>> uses alloc,fs {
+    let domain = json(b"out/domains/domains.json")?;
+    let image = read(b"image")?;
+    let digest = std::sha256::hex(&image);
+    let actual = text(&domain,0,b"image_sha256")?;
+    if !equal(&digest,&actual) { return None; }
+    let input = json(b"input")?;
+    let rows = array_offsets(&input,field(&input,0,b"rows"))?;
+    let observed = json(b"observed")?;
+    let base = num(&observed,0,b"start")?;
+    let stack = read(b"depths")?;
+    let copies = memcpy_sites()?;
+    let mut jobs = writer();
+    for index in 0usize..2usize {
+        let mut found = false;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let r = rows[i];
+            let name = text(&input,r,b"name")?;
+            if index == 0 {
+                if !equal(&name,b"text::empty") { continue; }
+            } else if !equal(&name,b"text::owns_validated_bytes_and_preserves_failures") { continue; }
+            if found { return None; }
+            let site = field(&input,r,b"site");
+            let pc = num(&input,site,b"start")?;
+            let size = selected_size(&observed,pc)?;
+            if pc < base || (pc-base)%4 != 0 || pc-base > 67108864 || size > 67108864 || size%4 != 0 { return None; }
+            let start = (pc-base) as usize;
+            let stop = start+(size as usize);
+            if stop <= start || stop > stack.len() { return None; }
+            let mut depths = writer();
+            std::byte_writer::decimal_words_le(&mut depths,&stack[start..stop],false);
+            let trace = finish(depths)?;
+            let mut fields: Vec<u8> = vec_new();
+            add(&mut fields,b"name",&name,true)?;
+            add(&mut fields,b"depths",&trace,false)?;
+            add_value(&mut fields,b"site",&input,site)?;
+            add(&mut fields,b"memcpy",&copies,false)?;
+            add_value(&mut fields,b"sites",&domain,field(&domain,0,b"sites"))?;
+            add_value(&mut fields,b"memory_sites",&domain,field(&domain,0,b"memory_sites"))?;
+            let data = object(&fields)?;
+            number(&mut jobs,pc);
+            put(&mut jobs,b" ");
+            number(&mut jobs,(pc-base)/4);
+            put(&mut jobs,b" ");
+            number(&mut jobs,size/4);
+            put(&mut jobs,b" ");
+            put(&mut jobs,&data);
+            put(&mut jobs,b"\n");
+            found = true;
+        }
+        if !found { return None; }
+    }
+    finish(jobs)
+}
+
+// Keep the eight body directories in lockstep with the proof inventory.
+// The package adapter can launch these jobs in parallel. No path from
+// the evidence is used as a command or a destination.
+fn package_jobs() -> Option<Vec<u8>> uses alloc,fs {
+    let groups = json(b"release/guard_bodies/groups.json")?;
+    let families = b"[\"frame\",\"init\",\"final\",\"digest\",\"text\",\"update\",\"sha_fixtures\",\"units\"]";
+    let expected = array_offsets(&families,0)?;
+    let rows = array_offsets(&groups,0)?;
+    if rows.len() != expected.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..expected.len() {
+        if i >= expected.len() { return None; }
+        let name = string(&families,expected[i])?;
+        let mut found = false;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let key = string(&groups,item(&groups,rows[j],0))?;
+            if equal(&name,&key) { found = true; }
+        }
+        if !found { return None; }
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        if equal(&name,b"init") { put(&mut out,b"initial"); }
+        else if equal(&name,b"sha_fixtures") { put(&mut out,b"sha-fixtures"); }
+        else if equal(&name,b"update") { put(&mut out,b"updates"); }
+        else { put(&mut out,&name); }
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"reload reload\n");
+    finish(out)
+}
+
+fn package_receipt() -> Option<Vec<u8>> uses alloc,fs {
+    let plan = package_jobs()?;
+    let scheduled = read(b"plan")?;
+    if !equal(&plan,&scheduled) { return None; }
+    let image = read(b"image")?;
+    let digest = std::sha256::hex(&image);
+    let bodies = json(b"proofs/bodies/package-guards.json")?;
+    let normal = json(b"proofs/normal/normal-guards.json")?;
+    let left = text(&bodies,0,b"image_sha256")?;
+    let right = text(&normal,0,b"image_sha256")?;
+    if !equal(&left,&digest) || !equal(&right,&digest) { return None; }
+    let routines = field(&bodies,0,b"entries");
+    let branches = field(&normal,0,b"entries");
+    let entries = array_offsets(&bodies,routines)?;
+    if entries.len() == 0 || entries.len() != count(&normal,branches)? { return None; }
+    let mut variants = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let r = entries[i];
+        let name = text(&bodies,r,b"name")?;
+        if unique_by_string(&bodies,routines,b"name",&name)? != r { return None; }
+        let branch = unique_by_string(&normal,branches,b"name",&name)?;
+        if num(&bodies,r,b"check")? != num(&normal,branch,b"check")? { return None; }
+        let n = count(&normal,field(&normal,branch,b"theorems"))?;
+        if n == 0 || n > 67108864 || variants > 67108864 { return None; }
+        variants = variants+n;
+    }
+    let archive = read(b"archive")?;
+    let name = std::path::file_name(&archive)?;
+    if !equal(&archive,&name) || !starts_with(&archive,b"proofs-") || archive.len() <= 7 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"proof_directory",&archive,true)?;
+    add(&mut fields,b"image_sha256",&digest,true)?;
+    attr(&mut fields,b"guarded_routines",entries.len() as u64)?;
+    attr(&mut fields,b"linked_instructions",num(&bodies,0,b"linked_words")?)?;
+    attr(&mut fields,b"body_claims",num(&bodies,0,b"body_claims")?)?;
+    attr(&mut fields,b"inventory_claims",num(&bodies,0,b"inventory_claims")?)?;
+    attr(&mut fields,b"normal_branch_variants",variants as u64)?;
+    add_value(&mut fields,b"assumptions",&normal,field(&normal,0,b"assumptions"))?;
+    let record = object(&fields)?;
+    let pretty = std::json_text::indented(&record,2)?;
+    let mut out = writer();
+    put(&mut out,b"Proved the normal guard exit of all ");
+    number(&mut out,entries.len() as u64);
+    put(&mut out,b" guarded routines\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"unit-jobs") { return unit_jobs(); }
+    if equal(&mode,b"unit-rows") || equal(&mode,b"unit-body") || equal(&mode,b"unit-edit") { return unit_stream(&mode); }
+    if equal(&mode,b"unit-result") { return unit_receipt(); }
+    if equal(&mode,b"package-jobs") { return package_jobs(); }
+    if equal(&mode,b"package-result") { return package_receipt(); }
+    if equal(&mode,b"update-jobs") { return update_jobs(); }
+    if equal(&mode,b"update-result") { return update_receipt(); }
     let kind = read(b"kind")?;
-    if !fixture(&kind) && !equal(&kind,b"init") && !equal(&kind,b"final") && !equal(&kind,b"digest") { return None; }
+    if !fixture(&kind) && !equal(&kind,b"init") && !equal(&kind,b"final") && !equal(&kind,b"digest") && !equal(&kind,b"text") { return None; }
+    if equal(&mode,b"jobs") && equal(&kind,b"text") { return text_jobs(); }
     if equal(&mode,b"gather") { return gather(&kind); }
     if equal(&mode,b"result") { return receipt(&kind); }
     if equal(&mode,b"init") || equal(&mode,b"raw") { return initial(equal(&mode,b"raw")); }

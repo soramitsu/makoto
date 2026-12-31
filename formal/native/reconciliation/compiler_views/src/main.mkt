@@ -28,8 +28,10 @@ fn field(doc: &[u8], key: &[u8]) -> Option<usize> uses alloc {
 // The original report also contains unrelated linked modules. Only
 // include the regenerated dispatch inputs in this variant's report.
 fn modules(prior: &[u8], stats: &[u8], files: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if !same_encoded(&prior,field(&prior,b"dispatch")?,&stats,0) { return None; }
-    let expected = index(&prior,field(&prior,b"modules")?)?;
+    let prior_dispatch_at = field(&prior,b"dispatch")?;
+    if !same_encoded(&prior,prior_dispatch_at,&stats,0) { return None; }
+    let prior_modules_at = field(&prior,b"modules")?;
+    let expected = index(&prior,prior_modules_at)?;
     let entries = member_offsets(&files,0)?;
     if entries.len() != 67 { return None; }
     let mut out: Vec<u8> = vec_new();
@@ -50,8 +52,10 @@ fn dispatch(prior: &[u8], stats: &[u8], files: &[u8], probe: &[u8], model: &[u8]
     -> Option<Vec<u8>> uses alloc
 {
     let hashes = modules(&prior,&stats,&files)?;
-    let expected = encoded(&prior,field(&prior,b"probe")?)?;
-    let harness = encoded(&probe,field(&probe,b"harness")?)?;
+    let prior_probe_at = field(&prior,b"probe")?;
+    let expected = encoded(&prior,prior_probe_at)?;
+    let probe_harness_at = field(&probe,b"harness")?;
+    let harness = encoded(&probe,probe_harness_at)?;
     let adjusted = std::json_edit::set_member(&expected,0,b"harness",&harness)?;
     let sorted = sorted_ascii(&adjusted)?;
     if !equal(&sorted,&probe) { return None; }
@@ -79,12 +83,15 @@ fn profile(name: &[u8], identity: &[u8]) -> Option<Vec<u8>> uses alloc {
 // Check inputs before compiling even a local candidate. The observer,
 // adapter, header and runtime inputs must all remain byte-identical.
 fn prepared(previous: &[u8], files: &[u8], metadata: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let expected = encoded(&previous,field(&previous,b"inputs")?)?;
-    let model = encoded(&metadata,field(&metadata,b"model_sha256")?)?;
+    let previous_inputs_at = field(&previous,b"inputs")?;
+    let expected = encoded(&previous,previous_inputs_at)?;
+    let metadata_model_sha256_at = field(&metadata,b"model_sha256")?;
+    let model = encoded(&metadata,metadata_model_sha256_at)?;
     let table = index(&metadata,0)?;
     match get(&table,b"parent_sha256") {
         Some(i) => {
-            if !same_encoded(&metadata,i,&expected,field(&expected,b"armv9.c")?) { return None; }
+            let expected_armv9c_at = field(&expected,b"armv9.c")?;
+            if !same_encoded(&metadata,i,&expected,expected_armv9c_at) { return None; }
         },
         None => {},
     }
@@ -96,7 +103,9 @@ fn prepared(previous: &[u8], files: &[u8], metadata: &[u8]) -> Option<Vec<u8>> u
 
 fn observed(expected: &[u8], metadata: &[u8], corrected: bool) -> Option<Vec<u8>> uses alloc {
     if corrected {
-        if !same_encoded(&expected,field(&expected,b"model_sha256")?,&metadata,field(&metadata,b"parent_sha256")?) { return None; }
+        let expected_model_sha256_at = field(&expected,b"model_sha256")?;
+        let metadata_parent_sha256_at = field(&metadata,b"parent_sha256")?;
+        if !same_encoded(&expected,expected_model_sha256_at,&metadata,metadata_parent_sha256_at) { return None; }
         let report = std::json_edit::overlay(&expected,&metadata)?;
         return sorted_ascii(&report);
     }
@@ -130,23 +139,28 @@ fn manifest(table: &[u8], actual: &[u8], raw: &[u8], expected: &[u8], current: b
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
-    if equal(&mode,b"tokens") || equal(&mode,b"index") || equal(&mode,b"mapping") {
+    if equal(&mode,b"tokens") || equal(&mode,b"index") || equal(&mode,b"mapping") ||
+       equal(&mode,b"category") {
         let data = read_argument(2,536870912)?;
         if equal(&mode,b"tokens") { return inventory::tokens(&data); }
         if equal(&mode,b"index") { return inventory::index(&data); }
         let other = read_argument(3,536870912)?;
-        match inventory::mapping(&data,&other) {
-            Some(dict) => { return Some(dict); },
+        if equal(&mode,b"category") { return inventory::describe(&data,&other); }
+        let dict = match inventory::mapping(&data,&other) {
+            Some(value) => value,
             None => {
-                match inventory::conflict(&data,&other) {
-                    Some(1) => { eprint_bytes(b"different generated name family: "); },
-                    Some(2) => { eprint_bytes(b"captured name: "); },
-                    Some(3) => { eprint_bytes(b"inconsistent name: "); },
-                    _ => { eprint_bytes(b"different tokens: "); },
-                }
+                let code = match inventory::conflict(&data,&other) {
+                    Some(reason) => reason,
+                    None => 0,
+                };
+                if code == 1 { eprint_bytes(b"different generated name family: "); }
+                else if code == 2 { eprint_bytes(b"captured name: "); }
+                else if code == 3 { eprint_bytes(b"inconsistent name: "); }
+                else { eprint_bytes(b"different tokens: "); }
                 return None;
             },
-        }
+        };
+        return Some(dict);
     }
     let observation = equal(&mode,b"observed") || equal(&mode,b"replay");
     let variant = observation || equal(&mode,b"prepare") || equal(&mode,b"saved");
@@ -165,8 +179,10 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         // The pinned transition table names both source sets. Check the
         // current readers before reconstructing the issued manifest.
         let actual = input(3)?;
-        if !same_encoded(&prior,field(&prior,b"current")?,&actual,0) { return None; }
-        return encoded(&prior,field(&prior,b"issued")?);
+        let prior_current_at = field(&prior,b"current")?;
+        if !same_encoded(&prior,prior_current_at,&actual,0) { return None; }
+        let prior_issued_at = field(&prior,b"issued")?;
+        return encoded(&prior,prior_issued_at);
     }
     if equal(&mode,b"targets") { return inventory::targets(&prior); }
     if equal(&mode,b"inventory") || equal(&mode,b"selected") || equal(&mode,b"complete") {
@@ -176,7 +192,9 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     }
     if equal(&mode,b"exports") {
         let report = input(3)?;
-        if !same_encoded(&prior,field(&prior,b"exports")?,&report,field(&report,b"exports")?) { return None; }
+        let prior_exports_at = field(&prior,b"exports")?;
+        let report_exports_at = field(&report,b"exports")?;
+        if !same_encoded(&prior,prior_exports_at,&report,report_exports_at) { return None; }
         return Some(report);
     }
     if equal(&mode,b"modules") || equal(&mode,b"dispatch") || equal(&mode,b"archived") {

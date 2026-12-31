@@ -1,0 +1,265 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::column;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+use std::template::render_one;
+use std::template::render_two;
+
+// Edits operate on the original text. The independent parser sees the
+// complete mutated source, not the extracted expressions used to edit it.
+struct Edits {
+    output: Writer,
+    size: usize,
+}
+
+fn add(out: &mut Edits, kind: &[u8], key: &[u8], name: &[u8], raw: &[u8], changed: &[u8])
+    -> Option<()> uses alloc
+{
+    if equal(&raw,&changed) || out.size >= 30 { return None; }
+    let a = encode(&kind)?;
+    let b = encode(&key)?;
+    let c = encode(&name)?;
+    let d = encode(&changed)?;
+    if out.size > 0 { put(&mut out.output,b","); }
+    put(&mut out.output,b"[");
+    put(&mut out.output,&a);
+    put(&mut out.output,b",");
+    put(&mut out.output,&b);
+    put(&mut out.output,b",");
+    put(&mut out.output,&c);
+    put(&mut out.output,b",");
+    put(&mut out.output,&d);
+    put(&mut out.output,b"]");
+    out.size += 1;
+    Some(())
+}
+
+fn exchange(text: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let temp = b"__OPERAND_TEST__";
+    if find(&text,&temp,0) != text.len() || equal(&a,&b) { return None; }
+    let one = replace_first(&text,&a,&temp)?;
+    let two = replace_first(&one,&b,&a)?;
+    replace_first(&two,&temp,&b)
+}
+
+fn capture(text: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hit = search(&text,&pattern,0)?;
+    if hit.captures.len() != 1 { return None; }
+    copy(&hit.captures[0])
+}
+
+fn origin(code: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let marker = render_one(b"COPY(sail_int)(&@0@, @@w@@);",&name)?;
+    capture(&code,&marker)
+}
+
+fn ldrbt(out: &mut Edits, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let src = string(&d,item(&d,p,0))?;
+    let c = string(&d,item(&d,p,1))?;
+    let args = item(&d,item(&d,p,3),1);
+    let m = string(&d,item(&d,args,2))?;
+    let n = string(&d,item(&d,args,6))?;
+    let a = origin(&c,&m)?;
+    let b = origin(&c,&n)?;
+    let decl = exchange(&src,b"m : int = undefined;",b"shift_n : int = undefined;")?;
+    add(&mut out,b"source",b"LDRBT",b"swapped source declarations",&src,&decl)?;
+    let copied = exchange(&src,b"let m = m;",b"let shift_n = shift_n;")?;
+    add(&mut out,b"source",b"LDRBT",b"swapped source copies",&src,&copied)?;
+    let stmt = b"COPY(sail_int)(&@0@, @1@);";
+    let first = render_two(&stmt,&m,&a)?;
+    let second = render_two(&stmt,&n,&b)?;
+    let alias = render_two(&stmt,&m,&b)?;
+    let same = replace_first(&c,&first,&alias)?;
+    add(&mut out,b"origin",b"LDRBT",b"aliased copies",&c,&same)?;
+    let block = b"RECREATE(sail_int)(&@0@);\n          @1@";
+    let left = render_two(&block,&m,&first)?;
+    let right = render_two(&block,&n,&second)?;
+    let reverse = exchange(&c,&left,&right)?;
+    add(&mut out,b"origin",b"LDRBT",b"swapped C copy order",&c,&reverse)?;
+    let zero = render_one(b"&@0@, INT64_C(0)",&a)?;
+    let one = render_one(b"&@0@, INT64_C(1)",&a)?;
+    let initialized = replace_first(&c,&zero,&one)?;
+    add(&mut out,b"origin",b"LDRBT",b"different undefined initializer",&c,&initialized)?;
+    let init = render_one(b"RECREATE(sail_int)(&@0@);",&a)?;
+    let missing = replace_first(&c,&init,b"")?;
+    add(&mut out,b"origin",b"LDRBT",b"uninitialized scratch",&c,&missing)?;
+    let outside = replace_first(&c,b"zConditionPassed(UNIT)",b"zInITBlock(UNIT)")?;
+    add(&mut out,b"allow",b"LDRBT",b"guard boundary",&c,&outside)?;
+    Some(())
+}
+
+fn literal(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"UINT64_C(");
+    std::byte_writer::number(&mut out,n);
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn line(code: &[u8], index: u64) -> Option<Vec<u8>> uses alloc {
+    if index >= code.len() as u64 { return None; }
+    let part = column(&code,index as usize,10)?;
+    copy(&code[part.start..part.end])
+}
+
+fn numeric(out: &mut Edits, d: &[u8], code: &[u8], op: &[u8], p: usize) -> Option<()> uses alloc {
+    let sign = string(&d,item(&d,p,1))?;
+    let name = string(&d,item(&d,p,2))?;
+    let width = unsigned(&d,item(&d,p,3))?;
+    let point = unsigned(&d,item(&d,p,4))?;
+    if width >= 64 { return None; }
+    let target = line(&code,point)?;
+    let actual = literal(width)?;
+    let different = literal(width+1)?;
+    let wrong = replace_first(&target,&actual,&different)?;
+    let size = replace_first(&code,&target,&wrong)?;
+    let width_label = concat(b"wrong width ",&op)?;
+    add(&mut out,b"slot",&op,&width_label,&code,&size)?;
+    let other = if equal(&sign,b"unsigned") { copy(b"signed")? } else { copy(b"unsigned")? };
+    let bits = capture(&target,b"(&@w@,")?;
+    let pattern = render_two(b"sail_@0@(&@@w@@, @1@);",&sign,&bits)?;
+    let write = capture(&code,&pattern)?;
+    let call = b"sail_@0@(&@1@, @2@);";
+    let before = std::template::render_three(&call,&sign,&write,&bits)?;
+    let after = std::template::render_three(&call,&other,&write,&bits)?;
+    let opposite = replace_first(&code,&before,&after)?;
+    let sign_label = concat(b"wrong sign ",&op)?;
+    add(&mut out,b"slot",&op,&sign_label,&code,&opposite)?;
+    if equal(&op,b"signed") || equal(&op,b"unsigned") {
+        let field = render_one(b", @0@,",&name)?;
+        let replaced = replace_first(&target,&field,b", zother,")?;
+        let input = replace_first(&code,&target,&replaced)?;
+        let label = concat(b"different input ",&op)?;
+        add(&mut out,b"slot",&op,&label,&code,&input)?;
+    }
+    Some(())
+}
+
+fn first(d: &[u8], locals: usize, name: &[u8]) -> usize {
+    item(&d,item(&d,field(&d,locals,&name),2),0)
+}
+
+fn branch(out: &mut Edits, d: &[u8], code: &[u8], locals: usize, producer: usize) -> Option<()> uses alloc {
+    let row = line(&code,unsigned(&d,item(&d,producer,0))?)?;
+    let values = std::byte_pattern::all(&row,b"INT64_C(@d@)")?;
+    if values.len() != 2 { return None; }
+    let a = values[0].start;
+    let b = values[0].end;
+    let c = values[1].start;
+    let e = values[1].end;
+    if a >= b || b >= c || c >= e || e > row.len() { return None; }
+    let swapped = exchange(&row,&row[a..b],&row[c..e])?;
+    let reversed = replace_first(&code,&row,&swapped)?;
+    add(&mut out,b"slot",b"branch",b"reversed alternatives",&code,&reversed)?;
+    let guard = capture(&row,b"if (@w@)")?;
+    let stmt = first(&d,locals,&guard);
+    let condition = line(&code,unsigned(&d,item(&d,stmt,0))?)?;
+    let inverse = if find(&condition,b" == ",0) != condition.len() {
+        replace_all(&condition,b" == ",b" != ")?
+    } else {
+        replace_all(&condition,b" != ",b" == ")?
+    };
+    let edited = replace_first(&code,&condition,&inverse)?;
+    add(&mut out,b"slot",b"branch",b"reversed guard",&code,&edited)?;
+    Some(())
+}
+
+fn slot(out: &mut Edits, d: &[u8], row: usize) -> Option<()> uses alloc {
+    let op = string(&d,item(&d,row,0))?;
+    let code = string(&d,item(&d,row,1))?;
+    if equal(&op,b"signed") || equal(&op,b"unsigned") ||
+       equal(&op,b"joined_signed") || equal(&op,b"joined_unsigned") {
+        numeric(&mut out,&d,&code,&op,item(&d,row,3))?;
+        return Some(());
+    }
+    if equal(&op,b"increment") {
+        let edited = replace_all(&code,b"add_int(",b"sub_int(")?;
+        add(&mut out,b"slot",&op,b"different increment",&code,&edited)?;
+        return Some(());
+    }
+    let context = item(&d,row,2);
+    let locals = item(&d,context,1);
+    let call = item(&d,item(&d,context,3),0);
+    let arg = item(&d,item(&d,call,1),0);
+    let name = string(&d,item(&d,arg,1))?;
+    let stmt = first(&d,locals,&name);
+    if equal(&op,b"eq") || equal(&op,b"ne") || equal(&op,b"boolVal") ||
+       equal(&op,b"local_literal") || equal(&op,b"enumVal") {
+        let value = string(&d,item(&d,stmt,2))?;
+        let original = line(&code,unsigned(&d,item(&d,stmt,0))?)?;
+        let constructor = equal(&op,b"enumVal");
+        let other = if constructor { copy(b"zNoSuchEnum")? } else { copy(b"zother")? };
+        let label = if constructor { copy(b"different enum initializer")? } else { concat(b"changed ",&op)? };
+        let diff = replace_all(&original,&value,&other)?;
+        let text = replace_first(&code,&original,&diff)?;
+        add(&mut out,b"slot",&op,&label,&code,&text)?;
+    } else if equal(&op,b"branch") || equal(&op,b"shift") {
+        let source = string(&d,item(&d,stmt,2))?;
+        let producer = first(&d,locals,&source);
+        if equal(&op,b"branch") {
+            branch(&mut out,&d,&code,locals,producer)?;
+        } else {
+            let before = string(&d,item(&d,producer,2))?;
+            let after = replace_all(&before,b"shl_mach_int",b"shr_mach_int")?;
+            let changed = replace_first(&code,&before,&after)?;
+            add(&mut out,b"slot",&op,b"wrong scaling",&code,&changed)?;
+        }
+    }
+    Some(())
+}
+
+fn arithmetic(out: &mut Edits, d: &[u8], row: usize) -> Option<()> uses alloc {
+    let root = string(&d,item(&d,row,0))?;
+    let text = string(&d,item(&d,row,1))?;
+    let changed = if equal(&root,b"sub") {
+        replace_all(&text,b"sub_int(",b"add_int(")?
+    } else if equal(&root,b"mod") {
+        replace_all(&text,b"emod_int(",b"ediv_int(")?
+    } else if equal(&root,b"repeat") {
+        replace_all(&text,b"replicate_bits(",b"append(")?
+    } else {
+        if !equal(&root,b"asl") { return None; }
+        replace_all(&text,b"zasl_Int(",b"sail_signed(")?
+    };
+    let label = concat(b"different ",&root)?;
+    add(&mut out,b"trace",&root,&label,&text,&changed)?;
+    Some(())
+}
+
+pub fn mutations(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut results = Edits {output:writer(),size:0};
+    put(&mut results.output,b"[");
+    ldrbt(&mut results,&d,field(&d,0,b"boundary"))?;
+    let slots = array_offsets(&d,field(&d,0,b"slots"))?;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        slot(&mut results,&d,slots[i])?;
+    }
+    let ops = array_offsets(&d,field(&d,0,b"arithmetic"))?;
+    if ops.len() != 4 { return None; }
+    for i in 0usize..ops.len() {
+        if i >= ops.len() { return None; }
+        arithmetic(&mut results,&d,ops[i])?;
+    }
+    if results.size != 30 { return None; }
+    put(&mut results.output,b"]");
+    let data = std::byte_writer::take(&mut results.output)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

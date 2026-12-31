@@ -1,6 +1,7 @@
 use std::bytes::copy;
 
-fn valid(pattern: &[u8]) -> bool {
+fn pattern_fields(pattern: &[u8]) -> Option<usize> {
+    let mut n = 0usize;
     let mut consumes = false;
     let mut i = 0usize;
     while i < pattern.len()
@@ -11,22 +12,29 @@ fn valid(pattern: &[u8]) -> bool {
             i += 1;
             continue;
         }
-        if pattern.len()-i < 2 { return false; }
+        if pattern.len()-i < 2 { return None; }
         let code = pattern[i+1];
         if code == 64 {
             consumes = true;
             i += 2;
             continue;
         }
-        if pattern.len()-i < 3 || pattern[i+2] != 64 { return false; }
+        if pattern.len()-i < 3 || pattern[i+2] != 64 { return None; }
         i += 3;
         if code == 115 || code == 87 { continue; }
+        if n >= pattern.len() { return None; }
+        n += 1;
         if code == 42 {
-            if i >= pattern.len() || pattern[i] == 64 { return false; }
-        } else if code != 119 && code != 100 && code != 108 { return false; }
+            if i >= pattern.len() || pattern[i] == 64 { return None; }
+        } else if code != 119 && code != 100 && code != 108 { return None; }
         consumes = true;
     }
-    consumes
+    if !consumes { return None; }
+    Some(n)
+}
+
+fn valid(pattern: &[u8]) -> bool {
+    match pattern_fields(&pattern) { Some(_) => true, None => false, }
 }
 
 fn member(c: u8, code: u8, delimiter: u8) -> bool {
@@ -115,6 +123,14 @@ pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
     Some(Hit { start:text.len(), end:text.len(), captures:fields })
 }
 
+pub fn match_at(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
+    if offset >= text.len() || !valid(&pattern) { return None; }
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let end = attempt(&text,&pattern,offset,true,&mut fields)?;
+    if end <= offset || end > text.len() { return None; }
+    Some(Hit { start:offset, end:end, captures:fields })
+}
+
 pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> {
     if !valid(&pattern) { return None; }
     let mut found: Vec<Hit> = vec_new();
@@ -141,4 +157,71 @@ pub fn full_match(text: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     let end = attempt(&text,&pattern,0,true,&mut fields)?;
     if end != text.len() || fields.len() > end { return None; }
     Some(fields)
+}
+
+fn emit(out: &mut Vec<u8>, part: &[u8]) -> Option<()> uses alloc {
+    let ok = std::bytes::append(&mut out,&part);
+    if !ok { return None; }
+    Some(())
+}
+
+// Validate references even when the search has no hits. In that case
+// the empty terminal range has no capture data to append.
+fn expand(out: &mut Vec<u8>, template: &[u8], text: &[u8], hit: &Hit, count: usize)
+    -> Option<()> uses alloc
+{
+    let mut i = 0usize;
+    while i < template.len()
+        decreases template.len()-i
+    {
+        let pos = std::bytes::find(&template,b"@",i);
+        if pos < i || pos > template.len() { return None; }
+        if hit.start < hit.end { emit(&mut out,&template[i..pos])?; }
+        if pos == template.len() { break; }
+        if template.len()-pos < 2 { return None; }
+        if template[pos+1] == 64 {
+            if hit.start < hit.end { emit(&mut out,b"@")?; }
+            i = pos+2;
+            continue;
+        }
+        let stop = std::bytes::find(&template,b"@",pos+1);
+        if stop <= pos+1 || stop >= template.len() { return None; }
+        let key = std::decimal::parse_u64(&template[pos+1..stop])?;
+        if key > count as u64 { return None; }
+        if hit.start < hit.end {
+            if key == 0 {
+                if hit.end > text.len() { return None; }
+                emit(&mut out,&text[hit.start..hit.end])?;
+            } else {
+                let k = key as usize;
+                if k == 0 || k > hit.captures.len() { return None; }
+                emit(&mut out,&hit.captures[k-1])?;
+            }
+        }
+        i = stop+1;
+    }
+    Some(())
+}
+
+pub fn replace_all(text: &[u8], pattern: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if pattern.len() == 0 { return None; }
+    let count = pattern_fields(&pattern)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i <= text.len()
+        decreases text.len()-i
+    {
+        let hit = search(&text,&pattern,i)?;
+        if hit.start < i || hit.start > hit.end || hit.end > text.len() { return None; }
+        emit(&mut out,&text[i..hit.start])?;
+        if hit.start == hit.end {
+            if i == 0 {
+                expand(&mut out,&template,&text,&hit,count)?;
+            }
+            break;
+        }
+        expand(&mut out,&template,&text,&hit,count)?;
+        i = hit.end;
+    }
+    Some(out)
 }

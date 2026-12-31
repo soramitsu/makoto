@@ -1,10 +1,13 @@
-"""Regenerate the expected trace and check that measurement failures are detected."""
+"""Regenerate the expected trace and check that changed measurements are detected.
+
+The oracle with known errors and the 9,437,184 validation decisions are Makoto
+programs. driver/test.sh builds and runs both against one emitted kernel.
+"""
 
 import argparse
 from dataclasses import replace
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 
 import mixes
@@ -43,43 +46,6 @@ def check_tables(out, tmp, samples):
     must_reject("unexpected accepted prefix", mixes.summarize, tmp, samples)
 
 
-def check_oracle(out, tmp, body):
-    # Use the fixture's own deliberately incorrect crediting of maintenance waivers.
-    for name in (*mixes.SOURCES, "kernel.o", "main.rs"):
-        shutil.copyfile(out / name, tmp / name)
-    _, cmd = mixes.compile_commands(True)
-    subprocess.run([*cmd, "--cfg", "broken_oracle"], check=True, cwd=tmp)
-    mixes.require(mixes.arm.linked(tmp / "measure") == body, "different control instructions")
-    run = subprocess.run(["./measure", "4"], cwd=tmp, capture_output=True, text=True)
-    mixes.require(run.returncode != 0 and "prefix mismatch for retail" in run.stderr,
-                  "expected the wrong credit to fail on retail preflight")
-    print("rejected broken_oracle on retail preflight, exit", run.returncode)
-
-
-def check_reference(base, tmp, body, fixture):
-    # Verify the changed reference independently, before relying on timings.
-    before = (base / "selfcheck.rs").read_text()
-    start = before.index("fn ref_code(")
-    end = before.index("\n}\n", start) + 2
-    original = before[start:end].replace("fn ref_code(", "fn original_code(")
-    template = (mixes.HERE / "matched_checks.rs.in").read_text()
-    (tmp / "main.rs").write_text(template.replace("@ORIGINAL@", original))
-    (tmp / "selfcheck.rs").write_bytes(mixes.matching_reference(base, fixture.reference))
-    for name in ("kernel.c", "timing.rs", "oracles.rs"):
-        shutil.copyfile(base / name, tmp / name)
-    for cmd in mixes.compile_commands(True):
-        subprocess.run(cmd, cwd=tmp, check=True)
-    mixes.require(mixes.digest(tmp / "kernel.o") == fixture.obj and
-                  mixes.arm.linked(tmp / "measure") == body, "different batch implementation")
-    actual = subprocess.check_output(["./measure"], cwd=tmp, text=True)
-    mixes.require(actual.splitlines()[:-1] == (base / "measurement.log").read_text().splitlines()[:10],
-                  "changed functional check result")
-    mixes.require(actual.splitlines()[-1] ==
-                  "9437184 matched validation decisions against the original Rust function",
-                  "changed decision count")
-    print(actual, end="")
-
-
 def check_gate():
     report = {k: {"wall": {"paired_median": 0.9, "wins": 3}} for k in mixes.MIXES}
     mixes.require(mixes.slower_profiles(report, 4) == [], "rejected clear wins")
@@ -109,11 +75,6 @@ def main():
     mixes.require(independent_bytes() == (args.out / "prefixes.csv").read_bytes(),
                   "Python prefix oracle disagrees")
     print("independent Python sums match all 112 states")
-    with tempfile.TemporaryDirectory() as d:
-        check_oracle(args.out, Path(d), body)
-    if fixture.reference != mixes.SOURCES["selfcheck.rs"]:
-        with tempfile.TemporaryDirectory() as d:
-            check_reference(args.baseline, Path(d), body, fixture)
 
 
 if __name__ == "__main__":

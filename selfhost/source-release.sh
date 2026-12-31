@@ -3,7 +3,7 @@
 # pin separately. Only compile translations regenerated from source.
 set -eu
 usage() {
-    echo 'usage: sh selfhost/source-release.sh (build|verify) PACKAGE PIN BUNDLE [--library [--selections] | --groups SOURCE_LOCK [--trace-first] [--identity [EXPECTED_ID]]] [--checked] [--link-name NAME]' >&2
+    echo 'usage: sh selfhost/source-release.sh (build|verify) PACKAGE PIN BUNDLE [--payload | --payload-v2 | --library [--selections] | --groups SOURCE_LOCK [--trace-first] [--identity [EXPECTED_ID]]] [--checked] [--link-name NAME]' >&2
     exit 2
 }
 [ "$#" -ge 4 ] || usage
@@ -39,6 +39,13 @@ if [ "${1:-}" = --groups ]; then
             shift
         fi
     fi
+elif [ "${1:-}" = --payload ] || [ "${1:-}" = --payload-v2 ]; then
+    if [ "$1" = --payload ]; then
+        profile=source-payload-v1
+    else
+        profile=source-payload-v2
+    fi
+    shift
 elif [ "${1:-}" = --library ]; then
     artifact=library.c
     profile=source-library-evidence-v1
@@ -119,6 +126,8 @@ elif [ "$selections" = true ]; then
 else
     kind=binary
     if [ "$artifact" = library.c ]; then kind=library; fi
+    if [ "$profile" = source-payload-v1 ]; then kind=payload; fi
+    if [ "$profile" = source-payload-v2 ]; then kind=payload-v2; fi
     "$derive" evidence-lock-v1 "$kind" "$pin" > "$work/source.lock"
 fi
 if [ "$operation" = build ]; then
@@ -131,6 +140,8 @@ if [ "$operation" = build ]; then
         "$bin/makoto-reissue" issue-groups-v1 "$work/source.lock" "$pin" "$work/claims" "$@" > "$proof"
     elif [ "$selections" = true ]; then
         "$derive" issue-selected-v1 "$pkg" "$pin" > "$proof"
+    elif [ "$profile" = source-payload-v1 ] || [ "$profile" = source-payload-v2 ]; then
+        "$derive" "issue-${profile#source-}" "$pkg" "$pin" > "$proof"
     elif [ "$artifact" = library.c ]; then
         "$derive" library-inventory-v1 "$pkg" "$pin" > "$work/claims"
         "$bin/makoto-reissue" issue-library-v1 "$pin" "$work/claims" > "$proof"

@@ -1,0 +1,75 @@
+// Which functions compute an algorithm with a faster fixed implementation.
+// The identities come from the reviewed sources in the original compiler.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use wire::Layout;
+use cg_unit::push;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U16;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_USE;
+use core_ids::STMTKIND_GHOST;
+use core_ids::TY_BOOL;
+
+// The scalar sequence decoder, the eight-byte walker with its lane and
+// equality functions, and the decoder that hands long suffixes to it.
+fn is_utf8(img: &mut Image, s: &Layout, id: u64) -> Option<bool> uses alloc {
+    let f = cg_core::func(&img,id);
+    if len(&img,get(&img,f,FUNC_PARAMS)) != 3 || tag(&img,get(&img,f,FUNC_RET)) != TY_BOOL
+        || !cg_identity::is_bytes(&img,cg_identity::param(&img,f,0,PARAMMODE_REF)) || !cg_identity::is_usize(&img,cg_identity::param(&img,f,1,PARAMMODE_VALUE))
+        || !cg_identity::is_usize(&img,cg_identity::param(&img,f,2,PARAMMODE_VALUE)) || !cg_core::has_body(&img,f) { return Some(false); }
+    // Other predicates of a slice leave early. These functions start with a
+    // range check or with their second parameter.
+    let body = cg_core::body(&img,f);
+    let mut i = 0usize;
+    while i < len(&img,body) && cg_core::kind(&img,item(&img,body,i)) == STMTKIND_GHOST { i += 1; }
+    if i == len(&img,body) { return Some(false); }
+    let first = item(&img,body,i);
+    let params = get(&img,f,FUNC_PARAMS);
+    let data = get(&img,item(&img,params,0),PARAM_LOCAL);
+    let at = get(&img,item(&img,params,1),PARAM_LOCAL);
+    let range = cg_core::is_let(&img,first,RVALUE_LEN) && cg_core::is_root(&img,cg_core::rv(&img,first),data);
+    let start = cg_core::is_let(&img,first,RVALUE_USE) && cg_core::copies(&img,cg_core::rv(&img,first),at);
+    if !range && !start { return Some(false); }
+    let g = cg_identity::graph(&mut img,id)?;
+    let n = g.fns.len();
+    if n == 1 { return cg_identity::is_digest(&mut img,&s,&g,b"df0c7642196cdd2cab27d6290cddab7f6edc2c5d8271a72338675cbe6bbfb5e9"); }
+    if n == 3 { return cg_identity::is_digest(&mut img,&s,&g,b"84aba9793be142cedc61a024a2d82566eb23e7e159306f3d58a35d0b7401dab0"); }
+    if n == 4 { return cg_identity::is_digest(&mut img,&s,&g,b"f073ad77a562404b0dcc31f185b4491906e77fe0910551611e58457f274a0c15"); }
+    Some(false)
+}
+
+// CRC-16/IBM-3740, the complete recurrence of eight steps from the high bit.
+fn is_crc16(img: &mut Image, s: &Layout, id: u64) -> Option<bool> uses alloc {
+    let f = cg_core::func(&img,id);
+    if len(&img,get(&img,f,FUNC_PARAMS)) != 2 || !cg_core::is_int_type(&img,get(&img,f,FUNC_RET),INTTY_U16)
+        || !cg_identity::is_bytes(&img,cg_identity::param(&img,f,0,PARAMMODE_REF)) || !cg_identity::is_usize(&img,cg_identity::param(&img,f,1,PARAMMODE_VALUE)) { return Some(false); }
+    let g = cg_identity::graph(&mut img,id)?;
+    if g.fns.len() != 1 { return Some(false); }
+    cg_identity::is_digest(&mut img,&s,&g,b"3f54f26322b6ac2cb0a8e4206bf508dc77587de40431859e447e25ff9fb1f262")
+}
+
+// Which fixed implementation, if any, computes the same as each function.
+// The working copies are dropped again.
+pub fn recognize(img: &mut Image, s: &Layout) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let count = cg_core::fn_count(&img);
+    let mark = img.cells.len();
+    for i in 0usize..count {
+        let id = i as u64;
+        let mut known = cg_identity::NONE;
+        match is_utf8(&mut img,&s,id) { Some(yes) => { if yes { known = cg_identity::UTF8; } }, None => {}, }
+        if known == cg_identity::NONE { match is_crc16(&mut img,&s,id) { Some(yes) => { if yes { known = cg_identity::CRC16; } }, None => {}, } }
+        if known == cg_identity::NONE { known = cg_sha::kind(&mut img,&s,id); }
+        cg_text::cut(&mut img.cells,mark);
+        push(&mut out,known);
+    }
+    out
+}

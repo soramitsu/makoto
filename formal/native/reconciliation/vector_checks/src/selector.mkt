@@ -1,0 +1,243 @@
+// The symbolic host names expressions by positive integers. It performs
+// substitutions and reports offsets relative to the frame and column.
+// Keep the register and spill environments here. A zero handle denotes
+// an uninitialized cell and can never be sent back as a load.
+use std::binary_io::read_le;
+use std::binary_io::write_frame;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+const FIRST: usize = 350;
+const STOP: usize = 927;
+const SAMPLE: u64 = 257;
+
+fn respond(values: &[u64]) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    words64_le(&mut out,&values);
+    let data = finish(out)?;
+    write_frame(&data)
+}
+
+fn transfer(stack: &mut [u64;30]) -> Option<()> uses alloc,io {
+    let write = read_le(8)?;
+    let size = read_le(8)?;
+    let origin = read_le(8)?;
+    let at = read_le(8)?;
+    let handle = read_le(8)?;
+    if write > 1 || (write == 1) != (handle != 0) { return None; }
+    if origin == 0 {
+        if size != 16 || at > 464 || at%16 != 0 {
+            eprint_bytes(b"selector spill\n");
+            return None;
+        }
+        let slot = (at/16) as usize;
+        if slot >= 30 { return None; }
+        if write != 0 { stack[slot] = handle; }
+        else {
+            if stack[slot] == 0 { eprint_bytes(b"uninitialized selector spill\n"); return None; }
+            let reply = [stack[slot],0,0];
+            respond(&reply)?;
+        }
+    } else {
+        if origin != 1 || write != 0 || size == 0 || size > SAMPLE || at > SAMPLE-size {
+            eprint_bytes(b"selector read\n");
+            return None;
+        }
+        let reply = [0u64,at,size];
+        respond(&reply)?;
+    }
+    Some(())
+}
+
+pub fn replay(first_pc: u64) -> Option<Vec<u8>> {
+    if first_pc != FIRST as u64 { return None; }
+    // x8 and x9 start at the kind array. sp names the private frame.
+    let mut regs = [0u64;128];
+    regs[0] = 1;
+    regs[1] = 2;
+    regs[2] = 2;
+    let mut stack = [0u64;30];
+    for pc in FIRST..STOP {
+        let address = if pc == FIRST { first_pc } else { read_le(8)? };
+        if address != pc as u64 || read_le(8)? != 4 {
+            eprint_bytes(b"selector branch\n");
+            return None;
+        }
+        let n = read_le(8)?;
+        if n > 128 { return None; }
+        let mut inputs = [0u64;129];
+        inputs[0] = pc as u64;
+        for i in 0usize..n as usize {
+            let reg = read_le(8)?;
+            if i >= 128 || reg >= 128 || regs[reg as usize] == 0 {
+                eprint_bytes(b"uninitialized selector register\n");
+                return None;
+            }
+            inputs[1+i] = regs[reg as usize];
+        }
+        if n > 128 { return None; }
+        respond(&inputs[0..1+n as usize])?;
+        let accesses = read_le(8)?;
+        if accesses > 128 { return None; }
+        for i in 0usize..accesses as usize { transfer(&mut stack)?; }
+        let writes = read_le(8)?;
+        if writes > 128 { return None; }
+        let mut changed = [false;128];
+        for i in 0usize..writes as usize {
+            let reg = read_le(8)?;
+            let value = read_le(8)?;
+            if reg >= 128 || changed[reg as usize] || value == 0 { return None; }
+            changed[reg as usize] = true;
+            regs[reg as usize] = value;
+        }
+    }
+    if regs[1] <= 2 { eprint_bytes(b"missing selector output\n"); return None; }
+    // The independent solver checks the value of x8 against every
+    // adjacent pair. Its observation is required by the report reader.
+    let answer = [regs[1]];
+    respond(&answer)?;
+    std::bytes::copy(b"0\n")
+}
+
+const SITES: [usize;3] = [64,924,927];
+const ORIGINAL: [u32;3] = [0xf11002df,0x4ee08420,0xf101811f];
+const REPLACEMENT: [u32;3] = [0xf10ffedf,0x4ee08400,0xf1017d1f];
+
+pub fn plan(raw: &[u8], edits: bool) -> Option<Vec<u8>> {
+    if raw.len() != 6108 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,FIRST as u64);
+    put(&mut out,b",");
+    number(&mut out,STOP as u64);
+    put(&mut out,b",");
+    number(&mut out,SAMPLE);
+    put(&mut out,b",1024,957,1012,[");
+    if edits {
+        for i in 0usize..3usize {
+            let pc = SITES[i];
+            if pc >= 1527 { return None; }
+            if std::little_endian::load32(&raw,4*pc) != ORIGINAL[i] {
+                eprint_bytes(b"stale selector mutation\n");
+                return None;
+            }
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,pc as u64);
+            put(&mut out,b",");
+            number(&mut out,REPLACEMENT[i] as u64);
+            if i == 1 { put(&mut out,b",true]"); } else { put(&mut out,b",false]"); }
+        }
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn responses(out: &mut std::byte_writer::Writer, data: &[u8], row: usize) -> Option<()> uses alloc,io {
+    let items = array_offsets(&data,row)?;
+    if items.len() != 3 { return None; }
+    put(&mut out,b",\"mutations\":{");
+    for i in 0usize..3usize {
+        if i >= items.len() { return None; }
+        let observed = array_offsets(&data,items[i])?;
+        if observed.len() != 2 || unsigned(&data,observed[0])? != SITES[i] as u64 { return None; }
+        let reason = string(&data,observed[1])?;
+        let expected = if i == 0 { std::bytes::copy(b"sample entry")? }
+            else if i == 1 { std::bytes::copy(b"unexpected or duplicate selector term")? }
+            else { std::bytes::copy(b"wrong scalar selector choice")? };
+        if std::bytes::find(&reason,&expected,0) >= reason.len() ||
+           std::bytes::find(&reason,b"unknown",0) < reason.len() {
+            eprint_bytes(b"unexpected selector failure\n");
+            return None;
+        }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        number(&mut out,SITES[i] as u64);
+        put(&mut out,b"\":");
+        put_json(&mut out,&data,observed[1])?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn entry_paths(data: &[u8], totals: usize, feasible_counts: usize) -> Option<u64> uses alloc,io {
+    let counts = array_offsets(&data,totals)?;
+    let reachable = array_offsets(&data,feasible_counts)?;
+    if counts.len() != 4 || reachable.len() != 3 { return None; }
+    let mut paths = 0u64;
+    let mut missing = false;
+    for i in 0usize..4usize {
+        if i >= counts.len() { return None; }
+        let total = unsigned(&data,counts[i])?;
+        if total > u64::MAX-paths { return None; }
+        paths += total;
+        if i < 3 {
+            if i >= reachable.len() { return None; }
+            let feasible = unsigned(&data,reachable[i])?;
+            if feasible == 0 || feasible > total { missing = true; }
+        }
+    }
+    if missing {
+        eprint_bytes(b"unreachable scalar header\n");
+        return None;
+    }
+    Some(paths)
+}
+
+pub fn report(data: &[u8], image: &[u8], batch: &[u8], raw: &[u8], edits: bool) -> Option<Vec<u8>> {
+    if raw.len() != 6108 || batch.len() != 1688 { return None; }
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 8 { return None; }
+    let kind = string(&data,rows[0])?;
+    if !equal(&kind,b"chain") && !equal(&kind,b"slices") { return None; }
+    let start = unsigned(&data,rows[1])?;
+    let base = unsigned(&data,rows[2])?;
+    let paths = entry_paths(&data,rows[3],rows[4])?;
+    if !std::json_value::boolean(&data,rows[5])? { return None; }
+    let solver = string(&data,rows[6])?;
+    if solver.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":");
+    put_json(&mut out,&data,rows[0])?;
+    put(&mut out,b",\"entry\":");
+    number(&mut out,start);
+    put(&mut out,b",\"image_sha256\":\"");
+    let a = std::sha256::hex(&image);
+    let b = std::sha256::hex(&batch);
+    let c = std::sha256::hex(&raw);
+    put(&mut out,&a);
+    put(&mut out,b"\",\"batch_sha256\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\",\"scalar_sha256\":\"");
+    put(&mut out,&c);
+    put(&mut out,b"\",\"scalar_entry\":");
+    number(&mut out,base);
+    put(&mut out,b",\"sample_bytes\":");
+    number(&mut out,SAMPLE);
+    put(&mut out,b",\"comparisons\":");
+    number(&mut out,SAMPLE-1);
+    put(&mut out,b",\"sample_at\":1024,\"mixed_at\":96,\"sample_words\":");
+    number(&mut out,(STOP-FIRST) as u64);
+    put(&mut out,b",\"entry_paths\":");
+    number(&mut out,paths);
+    put(&mut out,b",\"solver\":");
+    put_json(&mut out,&data,rows[6])?;
+    if edits {
+        plan(&raw,true)?;
+        responses(&mut out,&data,rows[7])?;
+    } else {
+        let observations = array_offsets(&data,rows[7])?;
+        if observations.len() != 0 { return None; }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

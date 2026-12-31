@@ -32,7 +32,11 @@ directory. Pass the archive's frame directory as a final argument to
 reuse old LRAT files after comparing the regenerated DIMACS formulas.
 
 ```sh
-python3 -IB formal/native/release/encoder/engines.py frame "$benchmark" \
+encoder=formal/native/release/encoder
+mkdir -p "$work/binder"
+cp -R "$encoder/Kamotsu.toml" "$encoder/src" "$work/binder/"
+kamotsu --package "$work/binder" build
+sh "$encoder/observe.sh" "$work/binder/target/debug/encoder_binding" frame "$benchmark" \
   "$work/report.json" "$work/frame" "$work/observations.json"
 python3 -B formal/native/prepared_frame.py --mutations --release "$benchmark"
 ```

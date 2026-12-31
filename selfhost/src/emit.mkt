@@ -86,6 +86,8 @@ pub fn vector_element(t: usize) -> usize {
 // uses four separate codes with the same access and lifetime checks.
 pub fn series_kind(t: usize) -> usize {
     if t == 78 { return 1; }
+    if t == 16777407 { return 1; }
+    if t == 16777408 { return 2; }
     if t == 16777500 { return 3; }
     if t == 16777501 { return 4; }
     if t >= 16777400 && t <= 16777403 { return t - 16777399; }
@@ -242,7 +244,7 @@ fn emit_numeric_type(t: usize) uses io {
     else if t == 69 { print_str("m_i64s "); }
     else if t == 51 || t == 16777508 { print_str("m_i64buf "); }
     else if t == 16777405 { print_str("m_u128buf "); }
-    else if t == 84 { print_str("m_bigarray "); }
+    else if t == 84 || t == 16777406 { print_str("m_bigarray "); }
     else if t == 48 { print_str("m_u16s "); }
     else if t == 47 || t == 49 { print_str("m_u16buf "); }
     else if t == 20 { print_str("m_u32s "); }
@@ -368,6 +370,8 @@ fn emit_compound(t: usize) uses io {
         print_uint(vector_pair(t) as u64);
         if t >= 203886185 && t <= 220663401 { print_str(" "); } else { print_str(" *"); }
     }
+    else if t == 16777407 { print_str("m_view_81 "); }
+    else if t == 16777408 { print_str("m_rows_81 "); }
     else if t == 16777400 { print_str("m_view_80 "); }
     else if t == 16777401 { print_str("m_rows_80 "); }
     else if t == 16777402 { print_str("m_items_80 "); }
@@ -491,6 +495,7 @@ pub fn runtime(network: bool, legacy: bool, secure: bool) {
     signed_runtime();
     integer_runtime();
     print_str("RECORD_SERIES(m_z,80)\n");
+    print_str("RECORD_SERIES(m_z,81)\n");
     u16_runtime();
     print_str("typedef struct { m_z *data; m_usize len; } m_bigarray;\n");
     print_str("#ifdef MAKOTO_MODEL_INTEGER\n");
@@ -545,7 +550,7 @@ pub fn gate_runtime() {
     print_str("static void gate_lock(m_gate *g){while(atomic_exchange_explicit(&g->held,1,memory_order_acquire)){} }\n");
     print_str("static void gate_unlock(m_gate *g){atomic_store_explicit(&g->held,0,memory_order_release);}\n");
     print_str("static void gate_clone(m_gate *g){m_usize n=atomic_load_explicit(&g->count,memory_order_relaxed);do{check(n&&n<UINT64_MAX);}while(!atomic_compare_exchange_weak_explicit(&g->count,&n,n+1,memory_order_relaxed,memory_order_relaxed));}\n");
-    print_str("static void gate_drop(m_gate *g){m_usize n=atomic_fetch_sub_explicit(&g->count,1,memory_order_acq_rel);check(n);if(n==1){if(g->destroy)g->destroy(g);free(g);}}\n");
+    print_str("static void gate_drop(m_gate *g){m_usize n=atomic_fetch_sub_explicit(&g->count,1,memory_order_seq_cst);check(n);if(n==1){if(g->destroy)g->destroy(g);free(g);}}\n");
 }
 
 fn word_runtime() uses io {
@@ -722,6 +727,12 @@ fn vector_owners() uses io {
     print_str("static void f_quads_vec_push(m_items_38 *v,m_mut a){check(a.len==4);\n");
     print_str(" f_rows_38_vec_push(v,(m_word_quad){{a.data[0],a.data[1],a.data[2],a.data[3]}});}\n");
     print_str("static m_bool f_quads_vec_try_reserve(m_items_38 *v,m_usize n){return f_rows_38_vec_try_reserve(v,n);}\n");
+    print_str("static void storage_items_38(m_items_38 *v,m_bool capture){\n");
+    print_str(" if(!capture){free(v->data);*v=(m_items_38){0};return;}\n");
+    print_str(" m_items_38 copy={0};check(f_rows_38_vec_try_reserve(&copy,v->len));\n");
+    print_str(" for(m_usize i=0;i<v->len;i++)f_rows_38_vec_push(&copy,v->data[i]);*v=copy;}\n");
+    print_str("static m_bool same_items_38(m_items_38 a,m_items_38 b){if(a.len!=b.len)return 0;\n");
+    print_str(" for(m_usize i=0;i<a.len;i++)for(m_usize j=0;j<4;j++)if(a.data[i].word[j]!=b.data[i].word[j])return 0;return 1;}\n");
     print_str("typedef struct{m_usize word[2];} m_word_pair;\n");
     print_str("RECORD_SERIES(m_word_pair,35)\n");
     print_str("static m_word_pair make_pair(m_mut a){check(a.len==2);return (m_word_pair){{a.data[0],a.data[1]}};}\n");

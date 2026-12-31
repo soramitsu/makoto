@@ -1,0 +1,128 @@
+// The bridge places PC before x0..x30, SP, NZCV and 32 vectors.
+// Compare in the original observer order, hash in lexical name order.
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+use std::bytes::equal;
+use std::sha256::hex;
+
+const STACK: u64 = 0x30ffff000;
+const SP: u64 = 0x30ffff5b0;
+const RESUME: u64 = 0x100184aac;
+const LEDGER: u64 = 0x30ffff4e0;
+const ORDER: [usize;66] = [64,65,31,32,41,42,43,44,45,46,47,48,49,50,33,51,52,53,54,55,56,57,58,59,60,
+    34,61,62,35,36,37,38,39,40,63,0,1,10,11,12,13,14,15,16,17,18,19,2,20,21,22,23,24,25,26,27,28,29,
+    3,30,4,5,6,7,8,9];
+
+pub fn stride(j: usize) -> u64 {
+    if j == 0 || j == 7 { 1 } else { 8 }
+}
+
+pub fn origin(j: usize) -> Option<u64> {
+    if j >= 8 { return None; }
+    Some(0x202000000+0x1000000*(j as u64)-1000000*stride(j))
+}
+
+fn position(i: usize) -> Option<usize> {
+    if i < 31 { return Some(8+8*i); }
+    if i < 63 { return Some(272+16*(i-31)); }
+    if i == 63 { return Some(256); }
+    if i == 64 { return Some(264); }
+    if i == 65 { return Some(0); }
+    None
+}
+
+pub fn digest(bank: &[u8]) -> Option<[u8;64]> {
+    if bank.len() != 784 { return None; }
+    let mut bytes = writer();
+    for k in 0usize..66usize {
+        let i = ORDER[k];
+        let pos = position(i)?;
+        if pos > 768 { return None; }
+        if i >= 31 && i < 63 { put(&mut bytes,&bank[pos..pos+16]); }
+        else {
+            let pair = [load64(&bank,pos),0u64];
+            words64_le(&mut bytes,&pair);
+        }
+    }
+    let data = finish(bytes)?;
+    Some(hex(&data))
+}
+
+pub fn registers(a: &[u8], b: &[u8]) -> Option<()> {
+    if a.len() != 784 || b.len() != 784 {
+        eprint_bytes(b"missing caller register\n");
+        return None;
+    }
+    if equal(&a,&b) { return Some(()); }
+    for i in 0usize..66usize {
+        let pos = position(i)?;
+        let size = if i >= 31 && i < 63 { 16usize } else { 8usize };
+        if pos > 768 || size > 16 { return None; }
+        if !equal(&a[pos..pos+size],&b[pos..pos+size]) {
+            let mut msg = writer();
+            put(&mut msg,b"different retail caller ");
+            if i < 31 { put(&mut msg,b"x"); number(&mut msg,i as u64); }
+            else if i < 63 { put(&mut msg,b"q"); number(&mut msg,(i-31) as u64); }
+            else if i == 63 { put(&mut msg,b"sp"); }
+            else if i == 64 { put(&mut msg,b"nzcv"); }
+            else { put(&mut msg,b"pc"); }
+            put(&mut msg,b"\n");
+            let message = finish(msg)?;
+            eprint_bytes(&message);
+            return None;
+        }
+    }
+    None
+}
+
+pub fn object(i: usize, a: &[u8], b: &[u8]) -> Option<()> {
+    if equal(&a,&b) { return Some(()); }
+    let mut msg = writer();
+    put(&mut msg,b"different retail bytes at object ");
+    number(&mut msg,i as u64);
+    put(&mut msg,b"\n");
+    let message = finish(msg)?;
+    eprint_bytes(&message);
+    None
+}
+
+pub fn incoming(bank: &[u8], stack: &[u8], lo: u64, hi: u64, prefix: &[u8]) -> Option<()> {
+    if bank.len() != 784 || stack.len() != 4096 || lo > hi || hi > 1000000 { return None; }
+    if load64(&bank,256) != SP-368 || load64(&bank,248) != RESUME || load64(&bank,8) != LEDGER ||
+        !equal(&stack[1248..1344],&prefix) {
+        eprint_bytes(b"wrong incoming batch state\n");
+        return None;
+    }
+    for j in 0usize..8usize {
+        let p = if j < 7 { load64(&bank,16+8*j) } else { load64(&stack,1088) };
+        if p < STACK || p > STACK+4080 {
+            eprint_bytes(b"descriptor outside stack\n");
+            return None;
+        }
+        let offset = (p-STACK) as usize;
+        let base = origin(j)?;
+        let width = stride(j);
+        if offset > 4080 || width > 8 || base > 0x210000000 { return None; }
+        if load64(&stack,offset) != base+lo*width || load64(&stack,offset+8) != hi-lo {
+            eprint_bytes(b"wrong retail descriptor\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn publication(prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() != 96 { return None; }
+    let order = [2usize,1,4,3,6,5,9,8,0,7,11,10];
+    let mut out = writer();
+    for j in 0usize..12usize {
+        let i = order[j];
+        if i > 11 { return None; }
+        put(&mut out,&prefix[8*i..8*i+8]);
+    }
+    finish(out)
+}

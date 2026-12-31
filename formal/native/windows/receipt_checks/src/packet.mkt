@@ -1,6 +1,6 @@
 // The paths in an offline review come only from local package names and
 // the sealed source files. Never use archive member names as host paths.
-use seals::Specification;
+use seals::Specifications;
 use std::bytes::equal;
 use std::bytes::copy;
 use std::bytes::concat;
@@ -25,44 +25,50 @@ fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     match std::file_snapshot::read(&path,16777216) { Ok(bytes) => Some(bytes), Err(_) => None, }
 }
 
-fn insert(files: &mut Vec<Specification>, path: Vec<u8>, data: Vec<u8>) -> Option<()> uses alloc {
-    let room = vec_try_reserve(&mut files,1);
-    if !room { return None; }
-    vec_push(&mut files,Specification {path:path,data:data});
+fn insert(files: &mut Specifications, path: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let key = copy(&path)?;
+    let text = copy(&data)?;
+    let a = vec_try_reserve(&mut files.paths,1);
+    let b = vec_try_reserve(&mut files.data,1);
+    if !a || !b { return None; }
+    vec_push(&mut files.paths,key);
+    vec_push(&mut files.data,text);
     Some(())
 }
 
-fn collect(files: &mut Vec<Specification>, directory: &[u8]) -> Option<()> uses alloc,fs {
+fn collect(files: &mut Specifications, directory: &[u8]) -> Option<()> uses alloc,fs {
     let entries = match std::directory::names(&directory,4096) {
         Ok(list) => list, Err(_) => { return None; },
     };
-    let before = files.len();
+    let before = files.paths.len();
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         if !std::bytes::ends_with(&entries[i],b".spec.mkt") { continue; }
         let path = join(&directory,&entries[i])?;
         let key = join(b"src",&entries[i])?;
         let data = read(&path)?;
-        insert(&mut files,key,data)?;
+        insert(&mut files,&key,&data)?;
     }
-    if before == files.len() { return None; }
+    if before == files.paths.len() { return None; }
     Some(())
 }
 
-fn specifications(root: &[u8], name: &[u8]) -> Option<Vec<Specification>> uses alloc,fs {
-    let mut files: Vec<Specification> = vec_new();
+fn specifications(root: &[u8], name: &[u8]) -> Option<Specifications> uses alloc,fs {
+    let mut files = Specifications { paths:vec_new(), data:vec_new() };
     if equal(&name,b"files") {
         // The service gate copies these exact bytes into its generated package.
         let source = join(&root,b"scripts/windows-reviews/files.spec.mkt")?;
         let data = read(&source)?;
-        insert(&mut files,copy(b"src/main.spec.mkt")?,data)?;
+        insert(&mut files,b"src/main.spec.mkt",&data)?;
         return Some(files);
+    }
+    if equal(&name,b"echo") {
+        let lines = join(&root,b"examples/0.2/net/src")?;
+        collect(&mut files,&lines)?;
     }
     let parent = if equal(&name,b"gate") {
         join(&root,b"crates/kamotsu/tests/fixtures/services_gate")?
     } else if equal(&name,b"echo") {
-        let lines = join(&root,b"examples/0.2/net/src")?;
-        collect(&mut files,&lines)?;
         join(&root,b"examples/0.2")?
     } else if equal(&name,b"tls") || equal(&name,b"crypto") {
         join(&root,b"scripts/windows-crypto")?
@@ -77,7 +83,7 @@ fn specifications(root: &[u8], name: &[u8]) -> Option<Vec<Specification>> uses a
     Some(files)
 }
 
-fn entry(name: &[u8], subject: &[u8], ofuda: &[u8], files: &[Specification]) -> Option<Vec<u8>> uses alloc {
+fn entry(name: &[u8], subject: &[u8], ofuda: &[u8], files: &Specifications) -> Option<Vec<u8>> uses alloc {
     let doc = sorted_ascii(&ofuda)?;
     let review = sorted_ascii(&subject)?;
     let records = seals::records(&files)?;
@@ -106,7 +112,7 @@ fn entry(name: &[u8], subject: &[u8], ofuda: &[u8], files: &[Specification]) -> 
     object(&fields)
 }
 
-fn package(request: &[u8], refs: usize, root: &[u8], name: &[u8], packet: &mut Vec<Specification>, entries: &mut Vec<u8>)
+fn package(request: &[u8], refs: usize, root: &[u8], name: &[u8], packet: &mut Specifications, entries: &mut Vec<u8>)
     -> Option<()> uses alloc,env,fs,io {
     let pair = unsigned(&request,field(&request,refs,&name))? as usize;
     if pair >= 15 { return None; }
@@ -124,49 +130,51 @@ fn package(request: &[u8], refs: usize, root: &[u8], name: &[u8], packet: &mut V
     };
     add(&mut entries,&name,&row,false)?;
     let path = join(&name,b"subject.json")?;
-    insert(&mut packet,path,subject)?;
-    for k in 0usize..files.len() {
-        if k >= files.len() { return None; }
-        let file = join(&name,&files[k].path)?;
-        let bytes = copy(&files[k].data)?;
-        insert(&mut packet,file,bytes)?;
+    insert(&mut packet,&path,&subject)?;
+    for k in 0usize..files.paths.len() {
+        if k >= files.paths.len() { return None; }
+        let file = join(&name,&files.paths[k])?;
+        if k >= files.data.len() { return None; }
+        insert(&mut packet,&file,&files.data[k])?;
     }
     Some(())
 }
 
-fn export(root: &[u8], files: &[Specification]) -> Option<()> uses alloc,fs,io {
+fn export(root: &[u8], files: &Specifications) -> Option<()> uses alloc,fs,io {
     match std::fs::create_dir_new(&root) {
         Ok(_) => {},
         Err(_) => { eprint_bytes(b"a new review packet directory is required\n"); return None; },
     }
-    for i in 0usize..files.len() {
-        if i >= files.len() { return None; }
-        let path = join(&root,&files[i].path)?;
-        if std::bytes::ends_with(&files[i].path,b"/subject.json") {
-            let n = std::bytes::find(&files[i].path,b"/",0);
-            if n == 0 || n >= files[i].path.len() { return None; }
-            let parent = join(&root,&files[i].path[0..n])?;
+    for i in 0usize..files.paths.len() {
+        if i >= files.paths.len() || i >= files.data.len() { return None; }
+        let path = join(&root,&files.paths[i])?;
+        if std::bytes::ends_with(&files.paths[i],b"/subject.json") {
+            let n = std::bytes::find(&files.paths[i],b"/",0);
+            if n == 0 || n >= files.paths[i].len() { return None; }
+            let key = copy(&files.paths[i])?;
+            if n >= key.len() { return None; }
+            let parent = join(&root,&key[0..n])?;
             let src = join(&parent,b"src")?;
             match std::fs::create_dir_new(&src) { Ok(_) => {}, Err(_) => { return None; }, }
         }
-        match std::fs::write_new(&path,&files[i].data) { Ok(_) => {}, Err(_) => { return None; }, }
+        match std::fs::write_new(&path,&files.data[i]) { Ok(_) => {}, Err(_) => { return None; }, }
     }
     Some(())
 }
 
-fn compare(root: &[u8], files: &[Specification]) -> Option<()> uses alloc,fs,io {
+fn compare(root: &[u8], files: &Specifications) -> Option<()> uses alloc,fs,io {
     // Each subject has exactly two directories, the package and its src.
     // The entry budget includes directories, even if they contain no files.
-    if files.len() > 65536 { return None; }
-    let actual = std::file_tree::files(&root,files.len()+30,2)?;
-    if actual.len() != files.len() { return None; }
-    for i in 0usize..files.len() {
-        if i >= files.len() { return None; }
-        let path = join(&root,&files[i].path)?;
+    if files.paths.len() > 65536 { return None; }
+    let actual = std::file_tree::files(&root,files.paths.len()+30,2)?;
+    if actual.len() != files.paths.len() { return None; }
+    for i in 0usize..files.paths.len() {
+        if i >= files.paths.len() || i >= files.data.len() { return None; }
+        let path = join(&root,&files.paths[i])?;
         let bytes = read(&path)?;
-        if !equal(&bytes,&files[i].data) {
+        if !equal(&bytes,&files.data[i]) {
             eprint_bytes(b"review packet differs at ");
-            eprint_bytes(&files[i].path);
+            eprint_bytes(&files.paths[i]);
             eprint_bytes(b"\n");
             return None;
         }
@@ -180,8 +188,9 @@ pub fn prepare(request: &[u8]) -> Option<Vec<u8>> {
     let root = string(&request,field(&request,0,b"root"))?;
     let target = string(&request,field(&request,0,b"directory"))?;
     let refs = field(&request,0,b"archives");
-    if member_offsets(&request,refs)?.len() != 15 { return None; }
-    let mut packet: Vec<Specification> = vec_new();
+    let archives = member_offsets(&request,refs)?;
+    if archives.len() != 15 { return None; }
+    let mut packet = Specifications { paths:vec_new(), data:vec_new() };
     let mut entries: Vec<u8> = vec_new();
     let mut pos = 0usize;
     while pos < names.len() decreases names.len()-pos {
@@ -196,7 +205,7 @@ pub fn prepare(request: &[u8]) -> Option<Vec<u8>> {
     let index = object(&fields)?;
     let text = std::json_text::indented(&index,2)?;
     let body = concat(&text,b"\n")?;
-    insert(&mut packet,copy(b"index.json")?,body)?;
+    insert(&mut packet,b"index.json",&body)?;
     let action = string(&request,field(&request,0,b"action"))?;
     if equal(&action,b"export") { export(&target,&packet)?; }
     else if equal(&action,b"check") {

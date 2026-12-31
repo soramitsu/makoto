@@ -17,6 +17,7 @@ use scan::affine_binding;
 use symbols::linear_buffer;
 use symbols::scalar_record;
 use symbols::byte_record;
+use symbols::byte_fields;
 use symbols::byte_rows_record;
 use symbols::vector_record;
 use symbols::vector_outcome;
@@ -670,6 +671,7 @@ fn call_site(catalog: &[u64], s: &[u8], start: usize, name: usize, first: usize,
         if t == 47 { print_str("(m_u16buf){fixed_"); }
         else if t == 19 { print_str("(m_u32buf){fixed_"); }
         else if t == 12 || t == 35 { print_str("(m_mut){fixed_"); }
+        else if t == 16777406 { print_str("(m_bigarray){fixed_"); }
         else { print_str("(m_slice){fixed_"); }
         temp(start, limit);
         print_str(".data,fixed_");
@@ -779,6 +781,7 @@ pub fn binding_type(catalog: &[u64], s: &[u8], owner: usize, key: usize, pure: b
     if pure && at(&s, next(&s, key), b":") { return inferred; }
     if pure {
         if inferred == 30 { return 30; }
+        if inferred == 69 && signed_range(&s, next(&s, next(&s, key))) < s.len() { return 69; }
         if inferred == 7 || inferred == 2180000000 || inferred == 2180000001 || inferred == 34 || array_element(inferred) != 0 || (inferred >= 100 && inferred <= 16777316) { return inferred; }
         let start: usize = next(&s, next(&s, key));
         let stop: usize = boundary(&s, start, s.len());
@@ -1183,6 +1186,12 @@ fn atom(catalog: &[u64], s: &[u8], owner: usize, p: usize, limit: usize, want: u
         print_str(";\n");
         return 15;
     }
+    if pure && t == 69 && signed_sequence(&catalog, &s, owner, p) {
+        define(69, p, limit);
+        variable(&s, p);
+        print_str(";\n");
+        return unify(69, want);
+    }
     if pure && t == 36 {
         let origin: usize = lookup_in(&catalog, &s, owner, p, p);
         if !at(&s, param_annotation(&s, origin), b"Seq") { return 0; }
@@ -1579,16 +1588,18 @@ fn indexed_element(s: &[u8], first: usize, limit: usize, name: usize, source: us
     return unify(3, want);
 }
 
-fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize, want: usize,
-    start: usize, sep: usize, high: usize, bracket: usize, subloan: bool,
-    flags: bool, half: bool, narrow: bool, words: bool, positions: bool) -> usize uses io {
+// An omitted start is zero. It has an empty span, which no written
+// operand can share, so its temporary needs no other name.
+fn range_start(start: usize, sep: usize) uses io {
+    if start < sep { return; }
+    define(6, start, sep);
+    print_str("0;\n");
+}
+
+// Print the live storage behind a borrowed range. An omitted end is the
+// length of this same view, so the range check covers both spellings.
+fn range_view(s: &[u8], name: usize, source: usize, subloan: bool, flags: bool, half: bool, narrow: bool, words: bool) uses io {
     if subloan {
-        define(want, first, limit);
-        if want == 49 { print_str("mut16("); }
-        else if want == 21 { print_str("mut32("); }
-        else if want == 17 { print_str("mut_bytes("); }
-        else if want == 16777508 { print_str("mut_i64s("); }
-        else { print_str("mut_words("); }
         if source == 8 {
             print_str("(m_bytes){buf_");
             token(&s, name);
@@ -1601,33 +1612,55 @@ fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize,
             variable(&s, name);
             print_str(")");
         } else { variable(&s, name); }
+        return;
+    }
+    if source == 51 || source == 69 || source == 16777508 { print_str("I64S("); }
+    else if flags { print_str("FLAGS("); }
+    else if half { print_str("U16S("); }
+    else if narrow { print_str("U32S("); }
+    else if words { print_str("WORDS("); }
+    else {
+        byte_view(&s, name, source);
+        return;
+    }
+    variable(&s, name);
+    print_str(")");
+}
+
+fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize, want: usize,
+    start: usize, sep: usize, high: usize, bracket: usize, subloan: bool,
+    flags: bool, half: bool, narrow: bool, words: bool, positions: bool) -> usize uses io {
+    if high == bracket {
+        define(6, high, bracket);
+        range_view(&s, name, source, subloan, flags, half, narrow, words);
+        print_str(".len;\n");
+    }
+    if subloan {
+        define(want, first, limit);
+        if want == 49 { print_str("mut16("); }
+        else if want == 21 { print_str("mut32("); }
+        else if want == 17 { print_str("mut_bytes("); }
+        else if want == 16777508 { print_str("mut_i64s("); }
+        else { print_str("mut_words("); }
     } else if source == 51 || source == 69 || source == 16777508 {
         define(69, first, limit);
-        print_str("i64_range(I64S(");
-        variable(&s, name);
-        print_str(")");
+        print_str("i64_range(");
     } else if flags {
         define(62, first, limit);
-        print_str("flag_range(FLAGS(");
-        variable(&s, name);
-        print_str(")");
+        print_str("flag_range(");
     } else if half || narrow {
         if (half && want != 48) || (narrow && want != 20) { return 0; }
         define(want, first, limit);
-        if half { print_str("range16(U16S("); } else { print_str("range32(U32S("); }
-        variable(&s, name);
-        print_str(")");
+        if half { print_str("range16("); } else { print_str("range32("); }
     } else if words {
         if (positions && want != 36) || (!positions && want != 11) { return 0; }
         define(want, first, limit);
-        print_str("words_range(WORDS(");
-        variable(&s, name);
-        print_str(")");
+        print_str("words_range(");
     } else {
         define(7, first, limit);
         print_str("range(");
-        byte_view(&s, name, source);
     }
+    range_view(&s, name, source, subloan, flags, half, narrow, words);
     print_str(",");
     temp(start, sep);
     print_str(",");
@@ -2580,13 +2613,13 @@ fn lower_predicate(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
                 else if outcome && payload == 18 { print_str(" = bits64(m_result.value);\n"); }
                 else if outcome && payload == 28 { print_str(" = bits32(m_result.value);\n"); }
                 else if outcome && payload == 52 { print_str(" = bits128(m_result.value);\n"); }
-                else if !outcome && kind >= 79868928 && kind <= 80262143 {
+                else if !outcome && kind >= 79803392 && kind <= 80262143 {
                     print_str(" = (");
                     emit_type(payload);
                     print_str("){");
                     selector_value(&s, selector);
                     print_str(".data,");
-                    print_uint(((kind - 79868928) % 65536) as u64);
+                    print_uint(((kind - 79803392) % 65536) as u64);
                     print_str("};\n");
                 } else {
                     print_str(" = ");
@@ -2897,6 +2930,12 @@ fn field_range(catalog: &[u64], s: &[u8], first: usize, limit: usize, name: usiz
         // lend the live elements, never the length or spare capacity.
         let access = next(&s, first);
         if !at(&s, first, b"&") { return 0; }
+        if next(&s, sep) == close {
+            define(6, close, close);
+            variable(&s, name);
+            emit_projection(&s, field, loan_target(source) != 0);
+            print_str(".len;\n");
+        }
         if at(&s, access, b"mut") {
             if next(&s, access) != name || kind != 15 || want != 17 { return 0; }
             define(want, first, limit);
@@ -2915,6 +2954,11 @@ fn field_range(catalog: &[u64], s: &[u8], first: usize, limit: usize, name: usiz
         temp(next(&s, sep), close);
         print_str(");\n");
         return want;
+    }
+    if next(&s, sep) == close {
+        define(6, close, close);
+        print_uint(array_len_in(&catalog, &s, ann));
+        print_str(";\n");
     }
     define(want, first, limit);
     if at(&s, next(&s, first), b"mut") {
@@ -2972,7 +3016,7 @@ fn array_field(catalog: &[u64], s: &[u8], first: usize, limit: usize, name: usiz
         return unify(6, want);
     } else if at(&s, first, b"&") {
         let exclusive: bool = at(&s, next(&s, first), b"mut");
-        if ty == 51 || (ty == 50 && (exclusive || want != 62)) || (ty == 84 && (exclusive || want != 16777400)) { return 0; }
+        if ty == 16777406 || ty == 51 || (ty == 50 && (exclusive || want != 62)) || (ty == 84 && (exclusive || want != 16777400)) { return 0; }
         if exclusive {
             if ty == 35 && want != 37 { return 0; }
             if ty == 12 && want != 14 && want != 33 { return 0; }
@@ -3188,6 +3232,11 @@ fn cast_value(s: &[u8], first: usize, op: usize, limit: usize, target: usize, so
 }
 
 fn comparison(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, left: usize, right: usize, want: usize, binder: usize) -> usize uses io {
+    if left == 69 && right == 69 && binder < s.len() {
+        if !at(&s, op, b"==") && !at(&s, op, b"!=") { return 0; }
+        compare_records(&s, first, op, rhs, limit, left);
+        return unify(2, want);
+    }
     if left == 7 && right == 7 && binder < s.len() {
         if !at(&s, op, b"==") && !at(&s, op, b"!=") { return 0; }
         define(2, first, limit);
@@ -3295,6 +3344,19 @@ fn comparison(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, left:
     if left >= 47 && left <= 51 { return 0; }
     if option_value(left) != 0 {
         if !at(&s, op, b"==") && !at(&s, op, b"!=") { return 0; }
+        // Both operands have already been evaluated. A comparison with
+        // None depends only on the discriminants. Never compare a vector
+        // payload with C's scalar equality operator.
+        if left == 89 || slot_option(left) {
+            if right != left || !((at(&s, rhs, b"None") && next(&s, rhs) == limit)
+                || (at(&s, first, b"None") && next(&s, first) == op)) { return 0; }
+            define(2, first, limit);
+            temp(first, op);
+            if at(&s, op, b"==") { print_str(".some == "); } else { print_str(".some != "); }
+            temp(rhs, limit);
+            print_str(".some;\n");
+            return unify(2, want);
+        }
         define(2, first, limit);
         if at(&s, op, b"!=") { print_str("!"); }
         print_str("(");
@@ -3322,6 +3384,7 @@ fn comparison(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, left:
 
 fn array_element(kind: usize) -> usize {
     if kind == 84 { return 80; }
+    if kind == 16777406 { return 81; }
     if kind == 35 { return 6; }
     if kind == 8 { return 3; }
     if kind == 47 { return 27; }
@@ -3659,8 +3722,13 @@ fn argument_length(catalog: &[u64], s: &[u8], owner: usize, arg: usize, stop: us
     }
     if decl >= s.len() && need == 35 {
         let width: u64 = if slots == 38 { 4 } else { 2 };
-        return (slots == 35 || slots == 38) && count == 1 && binder >= s.len() && at(&s, arg, b"[") && next(&s, closing(&s, arg)) == stop
-            && fixed_count(&catalog, &s, owner, arg, 35) == width;
+        if (slots != 35 && slots != 38) || count != 1 || binder < s.len() { return false; }
+        // Both constructors copy the fixed row. An arbitrary slice does
+        // not carry the length required by make_pair or make_quad.
+        if ident(&s, arg) && next(&s, arg) == stop && local_type(&catalog, &s, owner, arg) == 35 {
+            return fixed_count(&catalog, &s, owner, arg, 35) == width;
+        }
+        return at(&s, arg, b"[") && next(&s, closing(&s, arg)) == stop && fixed_count(&catalog, &s, owner, arg, 35) == width;
     }
     if (series_kind(need) == 1 || series_kind(need) == 2) && fixed_words(&catalog, &s, decl, count) {
         return row_argument(&catalog, &s, owner, arg, stop, sequence_item(need), param_length(&catalog, &s, decl, count));
@@ -3670,8 +3738,8 @@ fn argument_length(catalog: &[u64], s: &[u8], owner: usize, arg: usize, stop: us
     if binder < s.len() && array_element(need) != 0 && at(&s, next(&s, binder), b")")
         && next(&s, arg) == stop && same_token(&s, arg, binder) {
         let kind: usize = contract_container(&catalog, &s, owner, binder);
-        if kind < 79868928 || kind > 80262143 || option_value(kind) != need { return false; }
-        return ((kind - 79868928) % 65536) as u64 == param_length(&catalog, &s, decl, count);
+        if kind < 79803392 || kind > 80262143 || option_value(kind) != need { return false; }
+        return ((kind - 79803392) % 65536) as u64 == param_length(&catalog, &s, decl, count);
     }
     // For a fixed array projected from a matched record, use its
     // declared field type. The arm-local receiver has no lexical
@@ -3684,7 +3752,7 @@ fn argument_length(catalog: &[u64], s: &[u8], owner: usize, arg: usize, stop: us
                 && width == param_length(&catalog, &s, decl, count);
         }
     }
-    if (need == 35 || need == 84) && fixed_count(&catalog, &s, owner, arg, need) != param_length(&catalog, &s, decl, count) { return false; }
+    if (need == 35 || need == 84 || need == 16777406) && fixed_count(&catalog, &s, owner, arg, need) != param_length(&catalog, &s, decl, count) { return false; }
     if need == 12 && wide_count(&catalog, &s, owner, arg) != param_length(&catalog, &s, decl, count) { return false; }
     if need == 47 && half_count(&catalog, &s, owner, arg) != param_length(&catalog, &s, decl, count) { return false; }
     else if need == 19 && word_count(&catalog, &s, owner, arg) != param_length(&catalog, &s, decl, count) { return false; }
@@ -3773,7 +3841,7 @@ fn bound_operand(s: &[u8], first: usize, stop: usize, binder: usize) -> bool {
 fn compared_kind(catalog: &[u64], s: &[u8], owner: usize, first: usize, stop: usize, binder: usize) -> usize {
     if bound_operand(&s, first, stop, binder) {
         let selector = contract_container(&catalog, &s, owner, binder);
-        if selector >= 79868928 && selector <= 80262143 { return option_value(selector); }
+        if selector >= 79803392 && selector <= 80262143 { return option_value(selector); }
         return 0;
     }
     let kind = word_operand(&catalog, &s, owner, first, stop);
@@ -3788,8 +3856,8 @@ fn compared_width(catalog: &[u64], s: &[u8], owner: usize, first: usize, stop: u
     // fixes both the element type and width before entering the arm.
     if bound_operand(&s, first, stop, binder) {
         let container = contract_container(&catalog, &s, owner, binder);
-        if container < 79868928 || container > 80262143 || option_value(container) != kind { return 65536; }
-        return ((container - 79868928) % 65536) as u64;
+        if container < 79803392 || container > 80262143 || option_value(container) != kind { return 65536; }
+        return ((container - 79803392) % 65536) as u64;
     }
     let ann = matched_annotation(&catalog, &s, owner, first, stop, binder);
     if ann >= s.len() { return fixed_count(&catalog, &s, owner, first, kind); }
@@ -3822,7 +3890,7 @@ fn fixed_byte_rhs(catalog: &[u64], s: &[u8], owner: usize, rhs: usize, limit: us
 
 fn compare_arrays(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, kind: usize, width: u64) uses io {
     define(2, first, limit);
-    if kind == 84 {
+    if kind == 84 || kind == 16777406 {
         if at(&s, op, b"!=") { print_str("!"); }
         print_str("same_bigarray(");
         temp(first, op);
@@ -4020,15 +4088,29 @@ fn conditional_type(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit
     return scalar_arm(&catalog, &s, owner, next(&s, other), closing(&s, other));
 }
 
-fn optional_result(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, ty: usize, arg: usize, close: usize) -> usize uses io {
+// A completed call produces one fresh, inline scalar record. Transfer
+// that temporary directly to the surrounding return. A named local,
+// borrowed field, model or payload with owned storage cannot take this path.
+fn fresh_optional_record(catalog: &[u64], s: &[u8], owner: usize, arg: usize, close: usize, ty: usize) -> bool {
+    let open = model_open(&s, arg);
+    if !ident(&s, arg) || !at(&s, open, b"(") || next(&s, closing(&s, open)) != close
+        || !scalar_record(&s, ty) || linear_in(&catalog, &s, ty) || atomic_state(&s, ty) { return false; }
+    let callee = find_fn(&catalog, &s, arg);
+    return callee < s.len() && result_type_in(&catalog, &s, callee) == ty
+        && retained_record(&catalog, &s, owner, ty, arg, close);
+}
+
+fn optional_result(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, ty: usize, arg: usize, close: usize, binder: usize) -> usize uses io {
     if owned_pair(ty) { return 0; }
     if owned_record_in(&catalog, &s, ty) {
-        if option_value(want) != ty || result_type_in(&catalog, &s, owner) != want
-            || type_code_in(&catalog, &s, arg) != ty || !at(&s, after_type_in(&catalog, &s, arg), b"{") { return 0; }
+        if option_value(want) != ty || result_type_in(&catalog, &s, owner) != want { return 0; }
+        if type_code_in(&catalog, &s, arg) != ty || !at(&s, after_type_in(&catalog, &s, arg), b"{") {
+            if binder < s.len() || !fresh_optional_record(&catalog, &s, owner, arg, close, ty) { return 0; }
+        }
     }
-    if want >= 79868928 && want <= 80262143 && array_element(ty) != 0 {
+    if want >= 79803392 && want <= 80262143 && array_element(ty) != 0 {
         let count: u64 = fixed_count(&catalog, &s, owner, arg, ty);
-        if option_value(want) != ty || count > 65535 || count != ((want - 79868928) % 65536) as u64 { return 0; }
+        if option_value(want) != ty || count > 65535 || count != ((want - 79803392) % 65536) as u64 { return 0; }
         define(want, first, limit);
         print_str("{1,{0}};\n");
         if count > 0 {
@@ -4467,14 +4549,16 @@ fn copy_boundary(catalog: &[u64], s: &[u8], owner: usize, record: usize, first: 
     let body = body_start_in(&catalog, &s, owner);
     let end = closing(&s, body);
     let returned = result_type_in(&catalog, &s, owner);
-    if !has_alloc(&catalog, &s, owner) || !owned_option(&catalog, &s, returned) || !fallible_record(&catalog, &s, record) { return s.len(); }
+    let unit = returned == 41 && byte_fields(&s, record);
+    if !has_alloc(&catalog, &s, owner) || (!unit && !owned_option(&catalog, &s, returned))
+        || !fallible_record(&catalog, &s, record) { return s.len(); }
     if first <= body || limit >= end { return s.len(); }
     let mut n: usize = 0;
     while n < 64 && param_type_in(&catalog, &s, owner, n) != 0
         decreases 64 - n
     {
         let formal = param_type_in(&catalog, &s, owner, n);
-        if formal != 2 && formal != 7 && !numeric(formal) { return s.len(); }
+        if formal != 2 && formal != 7 && !numeric(formal) && (!unit || loan_target(formal) == 0) { return s.len(); }
         n = n + 1;
     }
     if n >= 64 { return s.len(); }
@@ -4486,12 +4570,18 @@ fn copy_boundary(catalog: &[u64], s: &[u8], owner: usize, record: usize, first: 
         if at(&s, p, b"let") {
             let mut name = next(&s, p);
             if at(&s, name, b"mut") { name = next(&s, name); }
-            let ann = param_annotation(&s, name);
-            if !at(&s, next(&s, name), b":") { return s.len(); }
-            let kind = type_code_in(&catalog, &s, ann);
-            if linear_in(&catalog, &s, kind) || optional_resource(kind) != 0 || gate_key(kind) != 0 { return s.len(); }
-            let eq = after_type_in(&catalog, &s, ann);
-            if at(&s, limit, b";") && at(&s, eq, b"=") && next(&s, eq) == first && kind == record { return p; }
+            if unit && at(&s, next(&s, name), b"=") {
+                let init = next(&s, next(&s, name));
+                if init == first && at(&s, limit, b";") && type_code_in(&catalog, &s, init) == record { return p; }
+                if !numeric(infer(&catalog, &s, owner, name, 128)) || init <= p { return s.len(); }
+            } else {
+                let ann = param_annotation(&s, name);
+                if !at(&s, next(&s, name), b":") { return s.len(); }
+                let kind = type_code_in(&catalog, &s, ann);
+                if linear_in(&catalog, &s, kind) || optional_resource(kind) != 0 || gate_key(kind) != 0 { return s.len(); }
+                let eq = after_type_in(&catalog, &s, ann);
+                if at(&s, limit, b";") && at(&s, eq, b"=") && next(&s, eq) == first && kind == record { return p; }
+            }
         }
         if at(&s, p, b"match") && at(&s, limit, b")") && option_value(returned) == record {
             let subject = next(&s, p);
@@ -4835,9 +4925,11 @@ fn vector_result_field(catalog: &[u64], s: &[u8], owner: usize, record: usize, k
     let returning = ((owned_outcome(&catalog, &s, result_kind) && result_payload(result_kind, true) == record)
             || (owned_option(&catalog, &s, result_kind) && option_value(result_kind) == record))
         && at(&s, limit, b")") && at(&s, next(&s, limit), b";") && lookup_in(&catalog, &s, owner, begin, begin) > body_start_in(&catalog, &s, owner);
-    if (vector_record(&s, record, kind) || ((kind == 15 || kind == 54 || kind == 56 || kind == 91) && (at(&s, limit, b";") || returning))) && next(&s, begin) == stop
-        && (retained_record(&catalog, &s, owner, record, first, limit)
-            || (kind == 15 && byte_record(&s, record) && pushed_row(&catalog, &s, owner, first, limit))) {
+    let pushed = kind == 15 && (byte_record(&s, record) || byte_fields(&s, record))
+        && pushed_row(&catalog, &s, owner, first, limit);
+    if (vector_record(&s, record, kind) || pushed
+        || ((kind == 15 || kind == 54 || kind == 56 || kind == 91) && (at(&s, limit, b";") || returning))) && next(&s, begin) == stop
+        && (retained_record(&catalog, &s, owner, record, first, limit) || pushed) {
         if at(&s, limit, b")") { after = next(&s, limit); }
         if !byte_donor(&catalog, &s, owner, begin, first, after, kind) {
             if kind != 15 || result_kind != record { return false; }
@@ -5346,6 +5438,15 @@ fn emit_atomic_call(s: &[u8], first: usize, limit: usize, arg: usize, sep: usize
 }
 
 fn swap_slice(catalog: &[u64], s: &[u8], owner: usize, arg: usize) -> usize {
+    let root = array_start(&s, arg);
+    let dot = next(&s, root);
+    if at(&s, dot, b".") {
+        let record = loan_target(local_type(&catalog, &s, owner, root));
+        let field = record_field_in(&catalog, &s, record, next(&s, dot));
+        if field >= s.len() { return 0; }
+        let item = owned_element(type_code_in(&catalog, &s, param_annotation(&s, field)));
+        if byte_fields(&s, item) { return 153554434 + item; }
+    }
     let ty: usize = local_type(&catalog, &s, owner, array_start(&s, arg));
     if ty == 8 || ty == 15 || ty == 16 || ty == 17 || ty == 31 { return 17; }
     if ty == 19 || ty == 21 { return 21; }
@@ -5469,10 +5570,12 @@ fn slot_vector(catalog: &[u64], s: &[u8], owner: usize, call_open: usize) -> usi
         if item == 54 { return 6; }
         if item == 70 { return 2; }
         if item == 75 { return 35; }
+        if item == 16777504 { return 38; }
         if item == 56 { return 5; }
         if item == 91 { return 18; }
         if item == 73 { return 54; }
         if item == 93 { return 15; }
+        if owned_element(item) != 0 { return owned_element(item); }
         let key = row_key(item);
         if key >= 100 && key <= 16777316 { return vector_pair(203886085 + key); }
     }
@@ -5533,10 +5636,11 @@ fn constructor_site(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit
     return true;
 }
 
-// An empty word-vector field owns no allocation. This is the direct
+// An empty vector field owns no allocation. This is the direct
 // zero-argument constructor only. Reserving or pushing still needs alloc.
 fn empty_word_field(s: &[u8], begin: usize, stop: usize, kind: usize) -> bool uses io {
-    if kind != 54 && kind != 56 && kind != 91 && kind != 70 && kind != 73 && kind != 75 && kind != 93 { return false; }
+    if kind != 54 && kind != 56 && kind != 91 && kind != 70 && kind != 73 && kind != 75 && kind != 16777504 && kind != 93
+        && (owned_element(kind) == 0 || (!scalar_record(&s, owned_element(kind)) && !byte_fields(&s, owned_element(kind)))) { return false; }
     if !at(&s, begin, b"vec_new") { return false; }
     let left = next(&s, begin);
     let right = next(&s, left);
@@ -6073,7 +6177,7 @@ fn owned_projection(catalog: &[u64], s: &[u8], base: usize, member: usize, sourc
 }
 
 fn vector_member(s: &[u8], first: usize, limit: usize, base: usize, member: usize, source: usize, want: usize, index: usize, close: usize, model: bool) -> usize uses io {
-    let post: usize = next(&s, member);
+    let post: usize = next(&s, field_tail(&s, member));
     let borrowed: bool = loan_target(source) != 0;
     let mut output: usize = 0;
     if first != base {
@@ -6392,9 +6496,9 @@ fn prior_member(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: us
     let kind = type_code_in(&catalog, &s, param_annotation(&s, decl));
     let mut output = kind;
     let indexed = suffix < limit && at(&s, suffix, b"[");
-    if kind == 15 || kind == 93 {
+    if kind == 15 || kind == 93 || owned_element(kind) != 0 {
         if suffix >= limit { return 0; }
-        if kind == 93 && indexed { return 0; }
+        if kind != 15 && indexed { return 0; }
         if indexed { output = 3; }
         else {
             let name = next(&s, suffix);
@@ -6412,7 +6516,7 @@ fn prior_member(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: us
     print_str("prior_");
     variable(&s, base);
     emit_projection(&s, field, false);
-    if kind == 15 || kind == 93 {
+    if kind == 15 || kind == 93 || owned_element(kind) != 0 {
         if indexed {
             print_str("),");
             temp(next(&s, suffix), closing(&s, suffix));
@@ -6568,6 +6672,11 @@ fn record_access(s: &[u8], first: usize, limit: usize, name: usize, post: usize,
     }
     if sequence_item(want) != element || series_kind(want) >= 3 { return 0; }
     if exclusive != (series_kind(want) == 2) || (exclusive && series_kind(source) == 1) { return 0; }
+    if post < limit && high == end {
+        define(6, high, end);
+        collection(&s, name, source);
+        print_str("len;\n");
+    }
     if post < limit {
         print_str("check(");
         temp(start, sep);
@@ -6630,6 +6739,13 @@ fn slot_access(s: &[u8], first: usize, limit: usize, name: usize, post: usize, s
         if element == 5 {
             if (exclusive && want != 33) || (!exclusive && want != 11) { return 0; }
         } else if (exclusive && want != 37) || (!exclusive && want != 36) { return 0; }
+        if post < limit && high == end {
+            define(6, high, end);
+            print_str("slot_view(");
+            if source == 98 || source == 55 || source == 57 || source == 90 { print_str("*"); }
+            variable(&s, name);
+            print_str(").len;\n");
+        }
         define(want, first, limit);
         if post < limit {
             if exclusive { print_str("mut_words("); } else { print_str("words_range("); }
@@ -6708,7 +6824,7 @@ fn model_pattern(catalog: &[u64], s: &[u8], owner: usize, key: usize, brace: usi
             // The enclosing postcondition supplies the only binding.
             let shape = contract_selector(&catalog, &s, owner, key);
             if binder != 0 || contract_container(&catalog, &s, owner, key) != 0
-                || shape < 79868928 || shape > 80262143 || option_value(shape) != payload { return s.len(); }
+                || shape < 79803392 || shape > 80262143 || option_value(shape) != payload { return s.len(); }
         } else {
             // Only an ordinary record parameter can be projected.
             if binder != 0 || payload < 100 || payload > 16777316 || contract_container(&catalog, &s, owner, key) != 0
@@ -6736,13 +6852,13 @@ fn model_pattern(catalog: &[u64], s: &[u8], owner: usize, key: usize, brace: usi
         if nested && bound_name(&s, binder, name) { return s.len(); }
         if array_element(payload) != 0 {
             let shape = contract_selector(&catalog, &s, owner, key);
-            if binder != 0 || shape < 79868928 || shape > 80262143 || option_value(shape) != payload { return s.len(); }
+            if binder != 0 || shape < 79803392 || shape > 80262143 || option_value(shape) != payload { return s.len(); }
             emit_type(payload);
             variable(&s, name);
             print_str(" = {");
             temp(key, brace);
             print_str(".data,");
-            print_uint(((shape - 79868928) % 65536) as u64);
+            print_uint(((shape - 79803392) % 65536) as u64);
             print_str("};\n");
         } else if payload == 15 {
             print_str("m_slice ");
@@ -8024,7 +8140,7 @@ fn exclusive_row_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, 
 // before taking the address. Neither a writable view nor an owner
 // can be produced by this operation.
 fn slice_element_argument(catalog: &[u64], s: &[u8], owner: usize,
-    arg: usize, stop: usize, need: usize) -> usize uses io {
+    arg: usize, need: usize) -> usize {
     let name = next(&s, arg);
     let open = next(&s, name);
     if !ident(&s, name) || !at(&s, open, b"[") { return 4; }
@@ -8033,26 +8149,10 @@ fn slice_element_argument(catalog: &[u64], s: &[u8], owner: usize,
     let item = sequence_item(source);
     if item < 100 || loan_target(need) != item || !scalar_record(&s, item)
         || linear_in(&catalog, &s, item) || atomic_state(&s, item) { return 0; }
-    let index = next(&s, open);
-    let end = next(&s, index);
-    if !at(&s, end, b"]") || next(&s, end) != stop { return 0; }
-    define(6, index, end);
-    if ident(&s, index) {
-        if local_type(&catalog, &s, owner, index) != 6 { return 0; }
-        variable(&s, index);
-    } else if scalar_literal(&s, index, 6) != end { return 0; }
-    print_str(";\ncheck(");
-    temp(index, end);
-    print_str("<");
-    variable(&s, name);
-    print_str(".len);\n");
-    define(need, arg, stop);
-    print_str("&");
-    variable(&s, name);
-    print_str(".data[");
-    temp(index, end);
-    print_str("];\n");
-    return 1;
+    // Continue through type_expression and record_reference. They
+    // validate the whole index, evaluate it exactly once as usize, and
+    // bounds-check before taking a shared address for this argument.
+    return 3;
 }
 
 // An exclusive receiver is a local or a single field of a mutable
@@ -8172,11 +8272,56 @@ fn table_rows(catalog: &[u64], s: &[u8], owner: usize, name: usize, item: usize,
     return 7;
 }
 
+// A call may borrow one byte buffer from an indexed row in an owned
+// field. Read the checked index once and keep the root shared for the
+// entire call, including evaluation of the remaining arguments.
+fn borrow_row_buffer(catalog: &[u64], s: &[u8], owner: usize, call: usize, arg: usize, stop: usize, end: usize) -> usize uses io {
+    let base = next(&s, arg);
+    let field = next(&s, next(&s, base));
+    let left = next(&s, field);
+    if !at(&s, left, b"[") { return 4; }
+    let index = next(&s, left);
+    let right = next(&s, index);
+    let dot = next(&s, right);
+    let member = next(&s, dot);
+    if !at(&s, right, b"]") || !at(&s, dot, b".") || !ident(&s, member) || next(&s, member) != stop { return 4; }
+    let parent = loan_target(local_type(&catalog, &s, owner, base));
+    if !owned_record_in(&catalog, &s, parent) || linear_in(&catalog, &s, parent) || atomic_state(&s, parent) { return 4; }
+    let decl = record_field_in(&catalog, &s, parent, field);
+    if decl >= s.len() { return 0; }
+    let item = owned_element(type_code_in(&catalog, &s, param_annotation(&s, decl)));
+    if !byte_fields(&s, item) { return 4; }
+    let buffer = record_field_in(&catalog, &s, item, member);
+    if buffer >= s.len() || type_code_in(&catalog, &s, param_annotation(&s, buffer)) != 15
+        || linear_in(&catalog, &s, item) || atomic_state(&s, item)
+        || !ident(&s, index) || local_type(&catalog, &s, owner, index) != 6
+        || !shared_call(&s, model_open(&s, call), end) { return 0; }
+    print_str("check(");
+    variable(&s, index);
+    print_str("<");
+    variable(&s, base);
+    emit_projection(&s, field, true);
+    print_str(".len);\n");
+    define(7, arg, stop);
+    print_str("view(");
+    variable(&s, base);
+    emit_projection(&s, field, true);
+    print_str(".data[");
+    variable(&s, index);
+    print_str("]");
+    emit_projection(&s, member, false);
+    print_str(");\n");
+    return 1;
+}
+
 // A shared slice may lend its indexed byte field for one call.
 // Keep the normal call loan checks and require an already evaluated index.
 fn row_bytes(catalog: &[u64], s: &[u8], owner: usize, call: usize, arg: usize, stop: usize, end: usize) -> usize uses io {
     let name = next(&s, arg);
     let open = next(&s, name);
+    if ident(&s, name) && at(&s, open, b".") {
+        return borrow_row_buffer(&catalog, &s, owner, call, arg, stop, end);
+    }
     if !ident(&s, name) || !at(&s, open, b"[") { return 4; }
     let source = local_type(&catalog, &s, owner, name);
     if owned_element(source) != 0 && byte_rows_record(&s, owned_element(source)) {
@@ -8209,11 +8354,75 @@ fn row_bytes(catalog: &[u64], s: &[u8], owner: usize, call: usize, arg: usize, s
     return 1;
 }
 
+// Lend the selected buffer for a single call. Every step must be a
+// visible field of a plain owner. A mutable loan cannot bypass a
+// containing record's invariant, even through a mutable parameter.
+fn record_vector_field(catalog: &[u64], s: &[u8], owner: usize, arg: usize, stop: usize, need: usize, intrinsic: bool) -> usize uses io {
+    let mode = next(&s, arg);
+    let exclusive = at(&s, mode, b"mut");
+    let mut name = mode;
+    if exclusive { name = next(&s, mode); }
+    let dot = next(&s, name);
+    if !ident(&s, name) || !at(&s, dot, b".") { return 4; }
+    let member = next(&s, dot);
+    let last = field_tail(&s, member);
+    if last >= stop || next(&s, last) != stop { return 4; }
+    let source = local_type(&catalog, &s, owner, name);
+    let indirect = loan_target(source) != 0;
+    let mut record = source;
+    if indirect { record = loan_target(source); }
+    let mut p = member;
+    while p < s.len() && p <= last
+        decreases s.len() - p
+    {
+        if record < 100 || record > 16777316 || !owned_record_in(&catalog, &s, record)
+            || linear_in(&catalog, &s, record) || atomic_state(&s, record) { return 0; }
+        if exclusive && at(&s, next(&s, closing(&s, next(&s, record - 100))), b"invariant") { return 0; }
+        let field = record_field_in(&catalog, &s, record, p);
+        if field >= s.len() { return 0; }
+        record = type_code_in(&catalog, &s, param_annotation(&s, field));
+        if p == last { p = s.len(); }
+        else {
+            let child = next(&s, next(&s, p));
+            if child <= p || child > last { return 0; }
+            p = child;
+        }
+    }
+    let element = owned_element(record);
+    if element == 0 { return 4; }
+    // Keep direct shared loans of single-buffer rows on the existing
+    // owned_slice_argument path, including its checks for owner reuse.
+    if !intrinsic && !exclusive && member == last && series_kind(need) == 1
+        && element == sequence_item(need) && byte_record(&s, element) { return 4; }
+    if element != sequence_item(need) || (!scalar_record(&s, element) && !(intrinsic && byte_fields(&s, element)))
+        || linear_in(&catalog, &s, element) || atomic_state(&s, element)
+        || exclusive != (series_kind(need) != 1)
+        || (exclusive && ((indirect && source < 120000100) || !mutable_in(&catalog, &s, owner, name, name))) { return 0; }
+    define(need, arg, stop);
+    if series_kind(need) == 4 { print_str("&"); } else { print_str("{"); }
+    variable(&s, name);
+    emit_projection(&s, member, indirect);
+    if series_kind(need) == 4 { print_str(";\n"); return 1; }
+    print_str(".data,");
+    variable(&s, name);
+    emit_projection(&s, member, indirect);
+    print_str(".len};\n");
+    return 1;
+}
+
 fn early_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, decl: usize, model: usize, binder: usize,
     need: usize, count: usize, arg: usize, stop: usize, close: usize) -> usize uses io {
+    if binder >= s.len() && model >= s.len() && at(&s, arg, b"&") && sequence_item(need) >= 100
+        && ((series_kind(need) == 4 && count == 0 && decl >= s.len()
+            && (at(&s, call, b"vec_try_reserve") || at(&s, call, b"vec_push")))
+            || (series_kind(need) == 2 && count == 0 && decl >= s.len() && at(&s, call, b"slice_swap"))
+            || (decl < s.len() && (series_kind(need) == 1 || series_kind(need) == 2))) {
+        let loan = record_vector_field(&catalog, &s, owner, arg, stop, need, decl >= s.len());
+        if loan != 4 { return loan; }
+    }
     if need >= 100000100 && need <= 116777316 && at(&s, arg, b"&")
         && binder >= s.len() && model >= s.len() && decl < s.len() {
-        let element = slice_element_argument(&catalog, &s, owner, arg, stop, need);
+        let element = slice_element_argument(&catalog, &s, owner, arg, need);
         if element != 4 { return element; }
     }
     if need == 7 && at(&s, arg, b"&") && binder >= s.len() && model >= s.len() && decl < s.len() {
@@ -8226,7 +8435,8 @@ fn early_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, decl: us
     // entire vector may reserve and append but never duplicate its owner.
     if need >= 187108968 && need <= 203886184 && sequence_item(need) != 0
         && owned_record_in(&catalog, &s, sequence_item(need))
-        && (scalar_record(&s, sequence_item(need)) || byte_record(&s, sequence_item(need))) {
+        && (scalar_record(&s, sequence_item(need)) || byte_record(&s, sequence_item(need))
+            || (decl >= s.len() && byte_fields(&s, sequence_item(need)))) {
         let mode = next(&s, arg);
         let name = next(&s, mode);
         if binder < s.len() || model < s.len() || !at(&s, arg, b"&") || !at(&s, mode, b"mut")
@@ -8300,7 +8510,7 @@ fn early_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, decl: us
                 // invariant are still checked by the constructor.
                 let mut brace = paren;
                 if at(&s, paren, b"::") { brace = next(&s, next(&s, paren)); }
-                if at(&s, brace, b"{") && (scalar_record(&s, slots) || (byte_record(&s, slots) && !atomic_state(&s, slots)))
+                if at(&s, brace, b"{") && (scalar_record(&s, slots) || ((byte_record(&s, slots) || byte_fields(&s, slots)) && !atomic_state(&s, slots)))
                     && type_code_in(&catalog, &s, arg) == slots && next(&s, closing(&s, brace)) == stop { return 2; }
                 if paren == stop {
                     if lookup_in(&catalog, &s, owner, arg, arg) <= body_start_in(&catalog, &s, owner) { return 0; }
@@ -8332,7 +8542,9 @@ fn early_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, decl: us
         return inline_vector_receiver(&catalog, &s, owner, need, arg, stop);
     }
     if (need == 35 || need == 12) && decl >= s.len() {
-        if !at(&s, call, b"vec_push") || count != 1 || stop != close || !at(&s, arg, b"[") { return 0; }
+        if !at(&s, call, b"vec_push") || count != 1 || stop != close { return 0; }
+        // argument_length also checks the exact width for a named row.
+        if !at(&s, arg, b"[") && !(need == 35 && ident(&s, arg) && next(&s, arg) == stop) { return 0; }
         return 3;
     }
     if need == 74 || need == 94 {
@@ -8911,6 +9123,9 @@ fn special_argument(catalog: &[u64], s: &[u8], owner: usize, call: usize, decl: 
         return 3;
     } else if model < s.len() && need == 36 && !at(&s, arg, b"old") && (at(&s, arg, b"Seq") || at(&s, next(&s, arg), b"(") || sequence_method(&s, arg, stop) < stop) {
         return 3;
+    } else if model < s.len() && need == 69 && binder < s.len() && signed_range(&s, arg) < stop {
+        if !sequence_parameter(&catalog, &s, model, count) { return 0; }
+        return 3;
     } else if model < s.len() && binder < s.len() && series_kind(need) == 1 && sequence_item(need) >= 100
         && at(&s, next(&s, arg), b".") && at(&s, next(&s, next(&s, arg)), b"update") {
         return 3;
@@ -9171,7 +9386,9 @@ fn index_change_end(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest:
     let op = next(&s, rest);
     if !at(&s, op, b"push") && !at(&s, op, b"update") { return s.len(); }
     let open: usize = next(&s, next(&s, rest));
-    if !at(&s, open, b"(") || local_type(&catalog, &s, owner, first) != 36 { return s.len(); }
+    if !at(&s, open, b"(") { return s.len(); }
+    let kind = local_type(&catalog, &s, owner, first);
+    if kind != 36 && kind != 87 { return s.len(); }
     let stop: usize = closing(&s, open);
     if stop >= limit { return s.len(); }
     return stop;
@@ -9504,7 +9721,7 @@ fn simple_field(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest: usi
     if record < 100 || item >= s.len() { return 0; }
     let field_type: usize = type_code_in(&catalog, &s, param_annotation(&s, item));
     if choice_item(field_type, true) != 0 || gate_key(field_type) != 0 || owned_option(&catalog, &s, field_type) { return 0; }
-    if field_type == 0 || vector_element(field_type) != 0 || field_type == 70 || field_type == 73 || field_type == 75 || field_type == 93 || field_type == 91 || field_type == 54 || field_type == 56 || (binder >= s.len() && owned_record_in(&catalog, &s, field_type)) { return 0; }
+    if field_type == 0 || vector_element(field_type) != 0 || field_type == 70 || field_type == 73 || field_type == 75 || field_type == 16777504 || field_type == 93 || field_type == 91 || field_type == 54 || field_type == 56 || (binder >= s.len() && owned_record_in(&catalog, &s, field_type)) { return 0; }
     define(field_type, first, limit);
     if at(&s, first, b"result") { print_str("m_result"); }
     else { variable(&s, first); }
@@ -9549,7 +9766,20 @@ fn buffer_operation(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest:
     let flags: bool = source == 50 || source == 62;
     // A local u128 array has no borrowed slice representation.
     if source == 16777405 && borrow { return 0; }
-    let local: bool = flags || source == 51 || source == 69 || source == 16777508 || source == 84 || source == 16777405;
+    let local: bool = flags || source == 51 || source == 69 || source == 16777508 || source == 84 || source == 16777406 || source == 16777405;
+    // Lend a complete fixed array only to a slice with the same element
+    // type. A shared borrow cannot acquire a writable representation.
+    if source == 16777406 && borrow {
+        let exclusive = at(&s, rest, b"mut");
+        if post != limit || (!exclusive && want != 16777407) || (exclusive && (want != 16777408 || !mutable_in(&catalog, &s, owner, name, name))) { return 0; }
+        define(want, first, limit);
+        print_str("{");
+        variable(&s, name);
+        print_str(".data,");
+        variable(&s, name);
+        print_str(".len};\n");
+        return want;
+    }
     if source == 84 && borrow {
         if post != limit || want != 16777400 || at(&s, rest, b"mut") { return 0; }
         define(want, first, limit);
@@ -9615,7 +9845,8 @@ fn collection_term(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest: 
         if source >= 120000100 && loan_target(source) != 0 && want == 2180000000 { return true; }
     }
     if entry_anchor(&catalog, &s, owner, first, rest, limit) != 0 && entry_suffix(&s, rest, limit) < limit { return true; }
-    if map_method(&s, first, limit) < limit || at(&s, first, b"Map") { return true; }
+    // A nominal record named Map uses the ordinary constructor.
+    if map_method(&s, first, limit) < limit || (at(&s, first, b"Map") && !at(&s, rest, b"{")) { return true; }
     return want == 2180000001 && at(&s, first, b"Some");
 }
 
@@ -9698,6 +9929,27 @@ fn choice_return(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: u
 // A one result selects normal expression checking. Atomic loans
 // and disallowed carriers finish here, before any coercion or copy.
 fn direct_operand(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, binder: usize) -> usize uses io {
+    if binder < s.len() {
+        if (want == 0 || want == 36) && index_view(&catalog, &s, owner, first, limit, binder) {
+            define(36, first, limit);
+            if !slot_projection(&catalog, &s, owner, first, limit) { return 0; }
+            print_str(";\n");
+            return 36;
+        }
+        let rest = next(&s, first);
+        if at(&s, rest, b".") && at(&s, next(&s, rest), b"len") {
+            let open = next(&s, next(&s, rest));
+            let close = next(&s, open);
+            if next(&s, close) == limit && local_type(&catalog, &s, owner, first) == 87 {
+                if !at(&s, open, b"(") || !at(&s, close, b")") { return 0; }
+                if atom(&catalog, &s, owner, first, rest, 36, true) != 36 { return 0; }
+                define(6, first, limit);
+                temp(first, rest);
+                print_str(".len;\n");
+                return unify(6, want);
+            }
+        }
+    }
     if choice_item(want, true) != 0 || choice_loan(want) != 0 { return 0; }
     if optional_resource(want) != 0 { return choice_return(&catalog, &s, owner, first, limit, want, binder); }
     if atomic_item(want) != 0 {
@@ -9891,7 +10143,7 @@ fn prior_operand(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest: us
         let ty: usize = type_code_in(&catalog, &s, declared);
         // The record snapshot deep-copies its byte buffers. Projecting
         // from that copy has the same lifetime as old(record.field).
-        if (ty == 15 || ty == 93) && open < limit {
+        if (ty == 15 || ty == 93 || owned_element(ty) != 0) && open < limit {
             if at(&s, open, b"[") {
                 let end = closing(&s, open);
                 if end >= limit || next(&s, end) != limit || open != bracket { return 0; }
@@ -10216,7 +10468,12 @@ fn propagation_site(s: &[u8], body: usize, first: usize, local: bool) -> usize {
         decreases s.len() - p
     {
         let mut after = next(&s, p);
-        if at(&s, p, b"(") || at(&s, p, b"[") {
+        // A parenthesized boolean operand shares the statement guard's
+        // cleanup boundary. Skip argument lists and subscripts in full.
+        let group = !local && site < first && at(&s, p, b"(")
+            && (prev == site || at(&s, prev, b"&&") || at(&s, prev, b"||"))
+            && closing(&s, p) > first && closing(&s, p) < s.len();
+        if !group && (at(&s, p, b"(") || at(&s, p, b"[")) {
             after = next(&s, closing(&s, p));
         } else if !local && p == site && at(&s, p, b"if") {
             // Follow only a chain rooted at a statement guard. A prior
@@ -10238,7 +10495,8 @@ fn propagation_site(s: &[u8], body: usize, first: usize, local: bool) -> usize {
             if local && at(&s, after, b"let") { site = after; }
         }
         if after <= p { return s.len(); }
-        if !local && at(&s, p, b"!") && after == first {
+        if group { prev = site; }
+        else if !local && at(&s, p, b"!") && after == first {
             if prev != site && !at(&s, prev, b"&&") && !at(&s, prev, b"||") { return s.len(); }
         } else { prev = p; }
         p = after;
@@ -10660,13 +10918,61 @@ fn model_on_left(s: &[u8], first: usize, rhs: usize, limit: usize, rank: usize, 
         && ident(&s, rhs) && (next(&s, rhs) == limit || at(&s, next(&s, rhs), b"."));
 }
 
+// The index vector projection and its ghost copy both denote Seq<usize>.
+// Match the complete projection before selecting a byte comparison.
+fn index_view(catalog: &[u64], s: &[u8], owner: usize, first: usize, end: usize, binder: usize) -> bool {
+    if binder >= s.len() || !projection(&s, first) { return false; }
+    let mut name = first;
+    let mut mark = next(&s, first);
+    if at(&s, first, b"old") {
+        name = next(&s, mark);
+        mark = next(&s, closing(&s, mark));
+    }
+    if next(&s, mark) != end || !ident(&s, name) { return false; }
+    let kind = local_type(&catalog, &s, owner, name);
+    if kind != 54 && kind != 55 { return false; }
+    return !(binder > 0 && bound_name(&s, binder, name)) && !enclosing_hint(&s, owner, binder, name);
+}
+
 fn compared_bytes(catalog: &[u64], s: &[u8], owner: usize, first: usize, op: usize, rank: usize, binder: usize, array_value: bool) -> bool {
+    if rank == 6 && index_view(&catalog, &s, owner, first, op, binder) { return false; }
+    if rank == 6 && signed_receiver(&catalog, &s, owner, first, next(&s, first), op, binder) { return false; }
     return rank == 6 && ((!array_value && byte_operand(&catalog, &s, owner, first, op, binder < s.len()))
         || (binder < s.len() && byte_part(&catalog, &s, owner, first, op)));
 }
 
+// Both views are of the same mutable formal. Compare numeric values,
+// including limbs stored outside the inline representation. Only the
+// postcondition has an entry copy to use on the right.
+fn compared_big_snapshot(catalog: &[u64], s: &[u8], owner: usize, first: usize, op: usize,
+    rhs: usize, limit: usize, binder: usize) -> bool uses io {
+    if binder >= s.len() || first >= body_start_in(&catalog, &s, owner)
+        || (binder != 0 && same_token(&s, first, binder))
+        || (!at(&s, op, b"==") && !at(&s, op, b"!=")) { return false; }
+    let name = original_binding(&catalog, &s, owner, rhs, next(&s, rhs), limit);
+    if name >= limit || !same_token(&s, name, first) { return false; }
+    let mark = next(&s, next(&s, name));
+    if !at(&s, mark, b"@") || next(&s, mark) != limit { return false; }
+    define(2, first, limit);
+    if at(&s, op, b"!=") { print_str("!"); }
+    print_str("(");
+    variable(&s, first);
+    print_str(".len==prior_");
+    variable(&s, first);
+    print_str(".len && same_bigarray(");
+    variable(&s, first);
+    print_str(".data,prior_");
+    variable(&s, first);
+    print_str(".data,");
+    variable(&s, first);
+    print_str(".len));\n");
+    return true;
+}
+
 fn compared_projection(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest: usize, op: usize, rank: usize, binder: usize) -> bool {
     return rank == 6 && (projection(&s, first) || (binder == 0 && rest == op && ident(&s, first) && local_type(&catalog, &s, owner, first) == 53))
+        && !signed_receiver(&catalog, &s, owner, first, rest, op, binder)
+        && !index_view(&catalog, &s, owner, first, op, binder)
         && structured_view(&catalog, &s, owner, first, rest, op) == 0 && map_method(&s, first, op) == op
         && vector_mark(&catalog, &s, owner, first) == s.len() && !projected_length(&s, first) && !at(&s, next(&s, rest), b"[");
 }
@@ -10686,6 +10992,10 @@ fn field_action(catalog: &[u64], s: &[u8], owner: usize, code: usize, first: usi
         if !vector_result_field(&catalog, &s, owner, code, kind, first, limit, begin, stop) { return 0; }
     } else if binder == 0 && (vector_element(kind) != 0 || kind == 73 || kind == 93) {
         return 2;
+    } else if kind == 16777504 {
+        if binder != 0 || !at(&s, begin, b"[") || !at(&s, next(&s, begin), b"]") || next(&s, next(&s, begin)) != stop { return 0; }
+        define(kind, begin, stop);
+        print_str("{0};\n");
     } else if kind == 70 || kind == 73 || kind == 75 { return 0; }
     else if kind == 93 || vector_element(kind) != 0 {
         if !item_vector_field(&catalog, &s, owner, code, first, limit, begin, stop, kind, binder) { return 0; }
@@ -10875,8 +11185,8 @@ fn compare_entry_update(s: &[u8], first: usize, op: usize, limit: usize, item: u
     }
 }
 
-// Lengths must agree before indexing either side. Compare fields with
-// the normal record comparator so padding and pointer identity are inert.
+// Lengths must agree before indexing either side. Compare signed words
+// by value and records by fields, ignoring padding and pointer identity.
 fn compare_records(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, kind: usize) uses io {
     define(2, first, limit);
     temp(first, op);
@@ -10888,19 +11198,54 @@ fn compare_records(s: &[u8], first: usize, op: usize, rhs: usize, limit: usize, 
     temp(first, op);
     print_str(".len;++row)");
     temp(first, limit);
-    print_str("=same_");
-    print_uint(sequence_item(kind) as u64);
-    print_str("(");
-    temp(first, op);
-    print_str(".data[row],");
-    temp(rhs, limit);
-    print_str(".data[row]);\n");
+    if kind == 69 {
+        print_str("=");
+        temp(first, op);
+        print_str(".data[row]==");
+        temp(rhs, limit);
+        print_str(".data[row];\n");
+    } else {
+        print_str("=same_");
+        print_uint(sequence_item(kind) as u64);
+        print_str("(");
+        temp(first, op);
+        print_str(".data[row],");
+        temp(rhs, limit);
+        print_str(".data[row]);\n");
+    }
     if at(&s, op, b"!=") {
         temp(first, limit);
         print_str("=!");
         temp(first, limit);
         print_str(";\n");
     }
+}
+
+// A formal sequence or an immutable proof local initialized by a
+// subrange already has model type. A borrowed slice needs explicit @.
+fn signed_sequence(catalog: &[u64], s: &[u8], owner: usize, first: usize) -> bool {
+    let key = lookup_in(&catalog, &s, owner, first, first);
+    if key >= first { return false; }
+    if key < clauses_start_in(&catalog, &s, owner) { return at(&s, param_annotation(&s, key), b"Seq"); }
+    return at(&s, next(&s, key), b"=") && signed_range(&s, next(&s, next(&s, key))) < s.len();
+}
+
+fn signed_range(s: &[u8], first: usize) -> usize {
+    let mut dot = next(&s, first);
+    if at(&s, dot, b"@") { dot = next(&s, dot); }
+    if !at(&s, dot, b".") || !at(&s, next(&s, dot), b"subrange") { return s.len(); }
+    return next(&s, next(&s, dot));
+}
+
+fn signed_receiver(catalog: &[u64], s: &[u8], owner: usize, first: usize, rest: usize, limit: usize, binder: usize) -> bool {
+    if binder >= s.len() || !ident(&s, first) { return false; }
+    let view = at(&s, rest, b"@");
+    if !(view && next(&s, rest) == limit) && signed_range(&s, first) >= limit { return false; }
+    let ty = local_type(&catalog, &s, owner, first);
+    if ty != 51 && ty != 69 && ty != 16777508 { return false; }
+    if binder > 0 && bound_name(&s, binder, first) || enclosing_hint(&s, owner, binder, first) { return false; }
+    if ty != 69 { return view; }
+    return view != signed_sequence(&catalog, &s, owner, first);
 }
 
 fn updated_item(source: usize) -> usize {
@@ -10943,6 +11288,38 @@ fn updated_length(s: &[u8], first: usize, dot: usize, limit: usize, want: usize)
     variable(&s, first);
     print_str(".len;\n");
     return unify(6, want);
+}
+
+// Resolve an executable-free model call before selecting its array
+// field. The consuming expression still checks every call argument.
+fn projected_model_record(catalog: &[u64], s: &[u8], owner: usize, first: usize) -> usize {
+    let mut model = spec_target(&catalog, &s, owner, first);
+    if at(&s, next(&s, first), b"::") { model = qualified_value(&catalog, &s, owner, first, true); }
+    if model >= s.len() { return 0; }
+    return result_type_in(&catalog, &s, model);
+}
+
+fn projected_model_array(catalog: &[u64], s: &[u8], ann: usize) -> usize {
+    let shape = type_code_in(&catalog, &s, ann);
+    if array_element(shape) == 0 { return 0; }
+    return shape;
+}
+
+// The enclosing expression has checked the declared return type,
+// the postcondition context and the single evaluated index.
+fn indexed_result(kind: usize, first: usize, limit: usize, field: usize, finish: usize, want: usize) -> usize uses io {
+    let mut element = fixed_element(kind);
+    if kind == 56 { element = 5; }
+    if kind == 54 { element = 6; }
+    if element == 0 { return 0; }
+    print_str("check(");
+    temp(field, finish);
+    print_str("<m_result.len);\n");
+    define(element, first, limit);
+    print_str("m_result.data[");
+    temp(field, finish);
+    print_str("];\n");
+    return unify(element, want);
 }
 
 fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, fuel: usize, binder: usize) -> usize {
@@ -11328,14 +11705,12 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             let suffix = next(&s, closing(&s, model_open(&s, rhs)));
             if kind == 0 && ident(&s, rhs) && suffix < limit && at(&s, suffix, b".") {
                 let field = next(&s, suffix);
-                let mut item = spec_target(&catalog, &s, owner, rhs);
-                if at(&s, next(&s, rhs), b"::") { item = qualified_value(&catalog, &s, owner, rhs, true); }
-                let record = result_type_in(&catalog, &s, item);
+                let record = projected_model_record(&catalog, &s, owner, rhs);
                 let member = projection_field_in(&catalog, &s, record, field);
-                if item < s.len() && member < s.len() && next(&s, field_tail(&s, field)) == limit {
+                if record != 0 && member < s.len() && next(&s, field_tail(&s, field)) == limit {
                     let ann = param_annotation(&s, member);
-                    let shape = type_code_in(&catalog, &s, ann);
-                    if array_element(shape) != 0 {
+                    let shape = projected_model_array(&catalog, &s, ann);
+                    if shape != 0 {
                         if !at(&s, op, b"==") && !at(&s, op, b"!=") { return 0; }
                         let length = array_len_in(&catalog, &s, ann);
                         if length > 65535 || fixed_count(&catalog, &s, owner, first, shape) != length { return 0; }
@@ -11432,6 +11807,11 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             print_str(",{0}},(m_parts){");
             temp(rhs, limit);
             print_str(",{0}});\n");
+            return unify(2, want);
+        }
+        if rank == 6 && at(&s, rest, b"@") && next(&s, rest) == op && ident(&s, first)
+            && local_type(&catalog, &s, owner, first) == 16777408 {
+            if !compared_big_snapshot(&catalog, &s, owner, first, op, rhs, limit, binder) { return 0; }
             return unify(2, want);
         }
         if compared_projection(&catalog, &s, owner, first, rest, op, rank, binder) {
@@ -11589,6 +11969,61 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             return comparison(&s, first, op, rhs, limit, left, right, want, binder);
         }
         return binary_result(&s, op, first, rhs, limit, rank, left, right, want);
+    }
+    if signed_receiver(&catalog, &s, owner, first, rest, limit, binder) {
+        if at(&s, rest, b"@") && next(&s, rest) == limit {
+            define(69, first, limit);
+            print_str("I64S(");
+            variable(&s, first);
+            print_str(");\n");
+            return unify(69, want);
+        }
+        let open = signed_range(&s, first);
+        if !at(&s, open, b"(") { return 0; }
+        let close = closing(&s, open);
+        let lo = next(&s, open);
+        let comma = boundary(&s, lo, close);
+        let hi = next(&s, comma);
+        if close >= limit || !at(&s, comma, b",") || hi >= close { return 0; }
+        if type_expression(&catalog, &s, owner, lo, comma, 6, depth, binder) != 6 { return 0; }
+        if type_expression(&catalog, &s, owner, hi, close, 6, depth, binder) != 6 { return 0; }
+        // Evaluate each bound exactly once. i64_range checks ordering
+        // and extent before advancing the immutable data pointer.
+        let suffix = next(&s, close);
+        define(69, first, suffix);
+        print_str("i64_range(I64S(");
+        variable(&s, first);
+        print_str("),");
+        temp(lo, comma);
+        print_str(",");
+        temp(hi, close);
+        print_str(");\n");
+        if suffix == limit { return unify(69, want); }
+        if at(&s, suffix, b".") {
+            let member = next(&s, suffix);
+            let start = next(&s, member);
+            let end = next(&s, start);
+            if !at(&s, member, b"len") || !at(&s, start, b"(") || !at(&s, end, b")") || next(&s, end) != limit { return 0; }
+            define(6, first, limit);
+            temp(first, suffix);
+            print_str(".len;\n");
+            return unify(6, want);
+        }
+        if !at(&s, suffix, b"[") { return 0; }
+        let index = next(&s, suffix);
+        let end = closing(&s, suffix);
+        if end >= limit || next(&s, end) != limit || type_expression(&catalog, &s, owner, index, end, 6, depth, binder) != 6 { return 0; }
+        print_str("check(");
+        temp(index, end);
+        print_str("<");
+        temp(first, suffix);
+        print_str(".len);\n");
+        define(18, first, limit);
+        temp(first, suffix);
+        print_str(".data[");
+        temp(index, end);
+        print_str("];\n");
+        return unify(18, want);
     }
     let updated = model_update_source(&catalog, &s, owner, first, rest, binder);
     if updated != 0 {
@@ -11837,7 +12272,7 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
                 let mut row_kind = vector_element(kind);
                 if kind == 73 { row_kind = 35; }
                 else if kind == 93 { row_kind = 8; }
-                else if !scalar_record(&s, row_kind) || linear_in(&catalog, &s, row_kind)
+                else if (!scalar_record(&s, row_kind) && !byte_fields(&s, row_kind)) || linear_in(&catalog, &s, row_kind)
                     || atomic_state(&s, row_kind) { return 0; }
                 if !at(&s, begin, b"[") { return 0; }
                 let rows_end = closing(&s, begin);
@@ -11934,13 +12369,13 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
         let field: usize = projection_field_in(&catalog, &s, target, member);
         let declared: usize = param_annotation(&s, field);
         let kind: usize = type_code_in(&catalog, &s, declared);
-        if field < s.len() && (kind == 93 || kind == 73 || kind == 75) {
+        if field < s.len() && (kind == 93 || kind == 73 || kind == 75 || kind == 16777504) {
             let rows_open = next(&s, member);
             if first == base && !at(&s, rows_open, b"[") { return nested_length(&s, first, member, limit, source_type, want); }
             // Only a shared loan may produce a general read-only slice.
             // A local can expose its row length here. Its temporary row
             // borrow is checked separately at the direct call site.
-            if source_type < 100000100 || source_type > 116777316 {
+            if (source_type < 100000100 || source_type > 116777316) && !(kind == 16777504 && loan_target(source_type) != 0) {
                 if kind != 93 || first != base || binder < s.len() { return 0; }
                 return local_byte_row(&catalog, &s, owner, base, member, source_type, first, limit, want);
             }
@@ -11959,18 +12394,20 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
                 end = closing(&s, suffix);
                 if column >= end || next(&s, end) != limit || type_expression(&catalog, &s, owner, column, end, 6, depth, binder) != 6 { return 0; }
             }
-            if kind == 75 {
+            if kind == 75 || kind == 16777504 {
+                if kind == 16777504 { check_row(&s, base, member, row_index, row_end); }
                 if column == end { return 0; }
-                return inline_word(&s, first, member, row_index, row_end, column, end, first, limit, want, 75);
+                return inline_word(&s, first, member, row_index, row_end, column, end, first, limit, want, kind);
             }
             return row_scalar(&s, first, limit, member, row_index, row_end, column, end, kind, want);
         }
         if field < s.len() && vector_element(kind) != 0 {
-            if first != base || at(&s, base, b"result") { return 0; }
+            if first != base { return 0; }
             let open = next(&s, member);
             if at(&s, open, b".") {
-                return vector_member(&s, first, limit, base, member, source_type, want, 0, 0, false);
+                return vector_member(&s, first, limit, base, member, source_type, want, 0, 0, binder < s.len());
             }
+            if at(&s, base, b"result") { return 0; }
             let index = next(&s, open);
             let close = closing(&s, open);
             if !at(&s, open, b"[") || index >= close || close >= limit { return 0; }
@@ -12012,8 +12449,7 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
         }
         let layout = collection_field(&s, first, base, member, kind);
         if field < s.len() && layout == 2 {
-            let mut suffix = next(&s, member);
-            if kind != 15 { suffix = next(&s, field_tail(&s, member)); }
+            let suffix = next(&s, field_tail(&s, member));
             let mut index = s.len();
             let mut close = s.len();
             if at(&s, suffix, b"[") {
@@ -12039,8 +12475,9 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
                     let start: usize = next(&s, post);
                     let sep: usize = boundary(&s, start, close);
                     if sep >= close || !at(&s, sep, b"..") { return 0; }
-                    if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
-                    if type_expression(&catalog, &s, owner, next(&s, sep), close, 6, depth, binder) != 6 { return 0; }
+                    range_start(start, sep);
+                    if start < sep && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
+                    if next(&s, sep) < close && type_expression(&catalog, &s, owner, next(&s, sep), close, 6, depth, binder) != 6 { return 0; }
                     return field_range(&catalog, &s, first, limit, base, member, declared, source_type, want, post, sep, close);
                 }
             } else if at(&s, post, b"[") {
@@ -12236,7 +12673,7 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
         }
         let ty: usize = type_expression(&catalog, &s, owner, arg, close, hint, depth, binder);
         if ty == 1 { return 0; }
-        return optional_result(&catalog, &s, owner, first, limit, want, ty, arg, close);
+        return optional_result(&catalog, &s, owner, first, limit, want, ty, arg, close, binder);
     }
     if at(&s, first, b"-") {
         let kind = negative_kind(&s, rest, want, binder);
@@ -12358,19 +12795,7 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             let finish: usize = closing(&s, rest);
             if finish >= limit || next(&s, finish) != limit { return 0; }
             if type_expression(&catalog, &s, owner, field, finish, 6, depth, binder) != 6 { return 0; }
-            print_str("check(");
-            temp(field, finish);
-            print_str("<m_result.len);\n");
-            let mut element: usize = 3;
-            if result_kind == 47 { element = 27; }
-            else if result_kind == 19 { element = 4; }
-            if result_kind == 12 || result_kind == 56 { element = 5; }
-            if result_kind == 54 || result_kind == 35 { element = 6; }
-            define(element, first, limit);
-            print_str("m_result.data[");
-            temp(field, finish);
-            print_str("];\n");
-            return unify(element, want);
+            return indexed_result(result_kind, first, limit, field, finish, want);
         }
         if !at(&s, rest, b".") || !at(&s, field, b"len") || !at(&s, open, b"(") || !at(&s, last, b")") || next(&s, last) != limit { return 0; }
         define(6, first, limit);
@@ -12469,15 +12894,12 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             let read = subscript < limit && at(&s, subscript, b"[");
             if suffix < limit && at(&s, suffix, b".") && ident(&s, field)
                 && (read || (subscript == limit && array_element(want) != 0)) {
-                let mut model = spec_target(&catalog, &s, owner, first);
-                if open != rest { model = qualified_value(&catalog, &s, owner, first, true); }
-                if model >= s.len() { return 0; }
-                let record = result_type_in(&catalog, &s, model);
+                let record = projected_model_record(&catalog, &s, owner, first);
                 if record < 100 || record > 16777316 || linear_in(&catalog, &s, record) || atomic_state(&s, record) { return 0; }
                 if owned_record_in(&catalog, &s, record) && !model_record_value(&catalog, &s, record) { return 0; }
                 let member = projection_field_in(&catalog, &s, record, field);
                 let ann = param_annotation(&s, member);
-                let shape = type_code_in(&catalog, &s, ann);
+                let shape = projected_model_array(&catalog, &s, ann);
                 let element = array_element(shape);
                 if member >= s.len() || element == 0 || (!read && shape != want) { return 0; }
                 let length = array_len_in(&catalog, &s, ann);
@@ -13011,12 +13433,14 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             if dot != limit && (borrow || dot >= limit || !at(&s, dot, b".") || sequence_item(source) == 0) { return 0; }
             start = next(&s, post);
             sep = boundary(&s, start, end);
-            if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
+            let from_zero: bool = borrow && start == sep && at(&s, sep, b"..");
+            if from_zero { range_start(start, sep); }
+            if !from_zero && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
             if borrow {
                 if sep == end { return record_reference(&s, first, limit, name, start, end, source, want, exclusive); }
                 if sep >= end || !at(&s, sep, b"..") { return 0; }
                 high = next(&s, sep);
-                if type_expression(&catalog, &s, owner, high, end, 6, depth, binder) != 6 { return 0; }
+                if high < end && type_expression(&catalog, &s, owner, high, end, 6, depth, binder) != 6 { return 0; }
             } else if sep != end { return 0; }
             if dot != limit {
                 let field = next(&s, dot);
@@ -13074,11 +13498,13 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
         if bracket >= limit || next(&s, bracket) != limit { return 0; }
         let start = next(&s, post);
         let sep = boundary(&s, start, bracket);
-        if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) == 0 { return 0; }
+        let from_zero: bool = borrow && start == sep && at(&s, sep, b"..");
+        if from_zero { range_start(start, sep); }
+        if !from_zero && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) == 0 { return 0; }
         if borrow {
             if !at(&s, sep, b"..") { return 0; }
             let high = next(&s, sep);
-            if type_expression(&catalog, &s, owner, high, bracket, 6, depth, binder) == 0 { return 0; }
+            if high < bracket && type_expression(&catalog, &s, owner, high, bracket, 6, depth, binder) == 0 { return 0; }
         }
     }
     return buffer_operation(&catalog, &s, owner, first, rest, limit, binder, want, borrow, name, source, post);

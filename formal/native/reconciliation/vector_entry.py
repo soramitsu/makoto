@@ -24,14 +24,14 @@ from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import arm, image_integrity as integrity, isa_memory as mem, path_evidence
+    from . import arm, isa_memory as mem
     from .vector_step import entry72, path_cases, path_edits
 else:
     import arm
-    import image_integrity as integrity
     import isa_memory as mem
-    import path_evidence
     from vector_step import entry72, path_cases, path_edits
+
+import core_binding
 
 check, const = mem.check, mem.const
 PINS = {
@@ -311,7 +311,7 @@ class EntryObserver:
 def load_image(image: Path, kind: str):
     """Bind the entry and scalar checks to the same bounded image format and pins."""
     check(kind in PINS, "unknown driver")
-    data = path_evidence.read_regular(image, 0x100000, "grouped image")
+    data = core_binding.read_regular(image, 0x100000, "grouped image")
     with TemporaryDirectory(prefix="entry-") as tmp:
         path = Path(tmp) / "measure"
         path.write_bytes(data)
@@ -321,9 +321,7 @@ def load_image(image: Path, kind: str):
     check((base, digest) == PINS[kind] and not any(base-8 < p < base+len(raw)
                                                   for p in linked.patches), "wrong grouped batch")
     depth = arm.grouped_frame(linked, raw)
-    op, size, at, length = integrity.words(data, 2040, 4)
-    check((op, size) == (29, 16) and at+length == len(data), "unexpected signature range")
-    integrity.check_signature(data, at, executable_size=linked.text.size)
+    arm.run_checker("reconciliation/image_fields", ["grouped", str(linked.text.size)], [data])
     return linked, base, raw, depth
 
 

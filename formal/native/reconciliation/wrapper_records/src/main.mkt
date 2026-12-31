@@ -32,7 +32,8 @@ fn at(doc: &[u8], name: &[u8]) -> Option<usize> uses alloc {
 }
 
 fn field(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
-    encoded(&doc,at(&doc,&name)?)
+    let pos = at(&doc,&name)?;
+    encoded(&doc,pos)
 }
 
 fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
@@ -70,7 +71,8 @@ fn check_fields(record: &[u8], expected: &[u8]) -> Option<()> uses alloc {
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let name = string(&expected,rows[i].key)?;
-        if !same_encoded(&record,get(&fields,&name)?,&expected,rows[i].value) { return None; }
+        let fields_name_at = get(&fields,&name)?;
+        if !same_encoded(&record,fields_name_at,&expected,rows[i].value) { return None; }
     }
     Some(())
 }
@@ -88,7 +90,8 @@ fn readers(archive: &[u8], local: &[u8], files: &[u8], plan: &[u8], kind: &[u8])
         return None;
     }
     let allowed = index(&current,0)?;
-    let dirs = array_offsets(&group,at(&group,b"folders")?)?;
+    let group_folders_at = at(&group,b"folders")?;
+    let dirs = array_offsets(&group,group_folders_at)?;
     for i in 0usize..dirs.len() {
         if i >= dirs.len() { return None; }
         let dir = string(&group,dirs[i])?;
@@ -131,7 +134,8 @@ fn unchanged(local: &[u8], files: &[u8], plan: &[u8], scripts: &[u8], audit: boo
                      equal(&name,b"ThumbWidth.lean");
         if reader && !equal(&name,b"top_control.py") && !contains(&original,&name) &&
            !contains(&replaced,&name) && !contains(&current,&name) {
-            let pin = string(&files,get(&known,&name)?)?;
+            let known_name_at = get(&known,&name)?;
+            let pin = string(&files,known_name_at)?;
             add(&mut pins,&name,&pin,true)?;
         }
     }
@@ -144,12 +148,15 @@ fn identities(mode: &[u8], archive: &[u8]) -> Option<()> uses alloc,fs,env {
     let local = path_argument(3)?;
     let raw = read_argument(4,65536)?;
     let sha = hex(&raw);
-    if !equal(&sha,b"20378c73ed2daef9e0bae9eb9d10ca86a56c55ceceb9deeff4d6bfa236eebd34") {
+    if !equal(&sha,b"34fdd6c93effe099d0213719be8210dab421052b177eeeedde564d7f52c10af2") {
         return None;
     }
     let plan = sorted_ascii(&raw)?;
     let saved = read_argument(5,2097152)?;
     let files = sorted_ascii(&saved)?;
+    if equal(&mode,b"class-readers") {
+        return readers(&archive,&local,&files,&plan,b"classifiers");
+    }
     if equal(&mode,b"dispatch") {
         return readers(&archive,&local,&files,&plan,b"dispatch");
     }
@@ -172,8 +179,13 @@ fn prepared(archive: &[u8], local: &[u8]) -> Option<()> uses alloc,fs {
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         let name = copy(&entries[i])?;
+        // wrapper_depth authenticates the staged drivers, both
+        // native readers and their archived predecessors.
         if !equal(&name,b"top_control.py") && !equal(&name,b"top_depth.json") &&
-           !equal(&name,b"top_variant.py") {
+           !equal(&name,b"top_variant.py") && !equal(&name,b"top_probes.mkt") &&
+           !equal(&name,b"top_probes.toml") && !equal(&name,b"top_probes.json") &&
+           !equal(&name,b"wrapper_repair.mkt") && !equal(&name,b"wrapper_repair.toml") &&
+           !equal(&name,b"wrapper_repair.json") && !equal(&name,b"wrapper_repair.lean.in") {
             let original = read(&local,&name)?;
             require_file(&archive,&name,&original)?;
         }
@@ -184,7 +196,8 @@ fn prepared(archive: &[u8], local: &[u8]) -> Option<()> uses alloc,fs {
 // The wrapper receipt binds fully qualified names in the printed order.
 // The historical condition receipt compares only the final component.
 fn theorems(archive: &[u8], ledger: &[u8], actual: &[u8], short: bool) -> Option<()> uses alloc,fs {
-    let keys = member_offsets(&ledger,at(&ledger,b"axioms")?)?;
+    let ledger_axioms_at = at(&ledger,b"axioms")?;
+    let keys = member_offsets(&ledger,ledger_axioms_at)?;
     let mut expected = pool();
     for i in 0usize..keys.len() {
         if i >= keys.len() { return None; }
@@ -199,7 +212,8 @@ fn theorems(archive: &[u8], ledger: &[u8], actual: &[u8], short: bool) -> Option
         if start >= name.len() { return None; }
         let id = intern(&mut expected,&name[start..name.len()])?;
     }
-    let rows = array_offsets(&actual,at(&actual,b"claims")?)?;
+    let actual_claims_at = at(&actual,b"claims")?;
+    let rows = array_offsets(&actual,actual_claims_at)?;
     let mut seen = pool();
     let mut out = writer();
     put(&mut out,b"import VariantProbe\nimport LiveProbe\n");
@@ -224,7 +238,8 @@ fn theorems(archive: &[u8], ledger: &[u8], actual: &[u8], short: bool) -> Option
 }
 
 fn same_text(archive: &[u8], actual: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
-    let text = string(&actual,at(&actual,&key)?)?;
+    let actual_key_at = at(&actual,&key)?;
+    let text = string(&actual,actual_key_at)?;
     require_file(&archive,&file,&text)
 }
 
@@ -262,8 +277,11 @@ fn condition(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses al
     let native = field(&report,b"native")?;
     let expected = field(&actual,b"native")?;
     check_fields(&native,&expected)?;
-    let cached = std::json_value::boolean(&native,at(&native,b"trusted_cached_object")?)?;
-    if cached || !same_encoded(&report,at(&report,b"mutations")?,&actual,at(&actual,b"mutations")?) {
+    let native_trusted_cached_object_at = at(&native,b"trusted_cached_object")?;
+    let cached = std::json_value::boolean(&native,native_trusted_cached_object_at)?;
+    let report_mutations_at = at(&report,b"mutations")?;
+    let actual_mutations_at = at(&actual,b"mutations")?;
+    if cached || !same_encoded(&report,report_mutations_at,&actual,actual_mutations_at) {
         return None;
     }
     same_text(&archive,&actual,b"abi",b"thumb_abi.h")?;
@@ -278,9 +296,11 @@ fn condition(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses al
 
 fn negative(archive: &[u8], ledger: &[u8], actual: &[u8]) -> Option<()> uses alloc,fs {
     let order = at(&actual,b"negative")?;
-    if !same_encoded(&ledger,at(&ledger,b"negative")?,&actual,order) { return None; }
+    let ledger_negative_at = at(&ledger,b"negative")?;
+    if !same_encoded(&ledger,ledger_negative_at,&actual,order) { return None; }
     let ids = array_offsets(&actual,order)?;
-    let modules = index(&actual,at(&actual,b"modules")?)?;
+    let actual_modules_at = at(&actual,b"modules")?;
+    let modules = index(&actual,actual_modules_at)?;
     if modules.keys.len() != ids.len() { return None; }
     let mut names = pool();
     for i in 0usize..ids.len() {
@@ -288,7 +308,8 @@ fn negative(archive: &[u8], ledger: &[u8], actual: &[u8]) -> Option<()> uses all
         let name = string(&actual,ids[i])?;
         let id = intern(&mut names,&name)?;
         if id != i { return None; }
-        let claim = string(&actual,get(&modules,&name)?)?;
+        let modules_name_at = get(&modules,&name)?;
+        let claim = string(&actual,modules_name_at)?;
         let file = concat(&name,b".lean")?;
         require_file(&archive,&file,&claim)?;
     }
@@ -329,7 +350,8 @@ fn variant(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses allo
     require_json(&archive,b"classes.json",&classes)?;
     require_json(&archive,b"controls.json",&edits)?;
     let entries = member_offsets(&edits,0)?;
-    let count = std::json_value::unsigned(&report,at(&report,b"control_edits")?)?;
+    let report_control_edits_at = at(&report,b"control_edits")?;
+    let count = std::json_value::unsigned(&report,report_control_edits_at)?;
     if entries.len() as u64 != count { return None; }
     instrumentation(&archive,&actual)?;
     same_text(&archive,&actual,b"emission",b"RuntimeEmission.lean")?;
@@ -345,23 +367,29 @@ fn variant(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses allo
 // condition receipt. Prefixes, object names and model bytes are supplied
 // by the local host. The prior file and manifest are checked separately.
 fn matrix_inputs(prior: &[u8], bindings: &[u8], rows: &[u8], actual: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
-    let observations = string(&prior,at(&prior,b"observations")?)?;
+    let prior_observations_at = at(&prior,b"observations")?;
+    let observations = string(&prior,prior_observations_at)?;
     let hash = hex(&rows);
     let lines = std::bytes::occurrences(&rows,b"\n");
     let count = if ends_with(&rows,b"\n") { lines } else {
         if lines >= rows.len() { return None; }
         lines + 1
     };
-    if !equal(&hash,&observations) || count != 224 ||
-       std::json_value::unsigned(&prior,at(&prior,b"disagreements")?)? != 112 { return None; }
+    let prior_disagreements_at = at(&prior,b"disagreements")?;
+    if !equal(&hash,&observations) || count != 224 || std::json_value::unsigned(&prior,prior_disagreements_at)? != 112 { return None; }
     let selected = field(&actual,b"selection")?;
     check_fields(&bindings,&selected)?;
     let links = field(&bindings,b"fetch_links")?;
-    if !same_encoded(&links,at(&links,b"fromC")?,&actual,at(&actual,b"links")?) ||
-       !same_encoded(&actual,at(&actual,b"source")?,&actual,at(&actual,b"emitted")?) { return None; }
+    let links_fromc_at = at(&links,b"fromC")?;
+    let actual_links_at = at(&actual,b"links")?;
+    let actual_source_at = at(&actual,b"source")?;
+    let actual_emitted_at = at(&actual,b"emitted")?;
+    if !same_encoded(&links,links_fromc_at,&actual,actual_links_at) || !same_encoded(&actual,actual_source_at,&actual,actual_emitted_at) { return None; }
     let files = field(&prior,b"files")?;
-    let claim = string(&files,at(&files,b"ConditionObserved.lean")?)?;
-    let text = string(&actual,at(&actual,b"certificate")?)?;
+    let files_conditionobservedlean_at = at(&files,b"ConditionObserved.lean")?;
+    let claim = string(&files,files_conditionobservedlean_at)?;
+    let actual_certificate_at = at(&actual,b"certificate")?;
+    let text = string(&actual,actual_certificate_at)?;
     let digest = hex(&text);
     if !equal(&digest,&claim) { return None; }
     let c = field(&actual,b"c")?;
@@ -397,10 +425,12 @@ fn matrix() -> Option<Vec<u8>> uses alloc,fs,env {
     if std::bytes::find(&model,&branch,0) >= model.len() ||
        std::bytes::find(&model,&enc,0) >= model.len() { return None; }
     let sources = field(&build,b"inputs")?;
-    let identity = string(&sources,at(&sources,b"armv9.c")?)?;
+    let sources_armv9c_at = at(&sources,b"armv9.c")?;
+    let identity = string(&sources,sources_armv9c_at)?;
     let code = hex(&model);
     if !equal(&identity,&code) { return None; }
-    let obj = string(&build,at(&build,b"object_sha256")?)?;
+    let build_object_sha256_at = at(&build,b"object_sha256")?;
+    let obj = string(&build,build_object_sha256_at)?;
     let data = matrix_inputs(&prior,&bindings,&rows,&actual)?;
     let mut result_fields: Vec<u8> = vec_new();
     add(&mut result_fields,b"profile",&profile,true)?;
@@ -423,11 +453,14 @@ fn matrix() -> Option<Vec<u8>> uses alloc,fs,env {
     let saved = sorted_ascii(&replica)?;
     if equal(&saved,b"null") {
         let runtime = field(&actual,b"runtime")?;
-        let runtime_object = string(&runtime,at(&runtime,b"object")?)?;
-        let runtime_model = string(&runtime,at(&runtime,b"model")?)?;
+        let runtime_object_at = at(&runtime,b"object")?;
+        let runtime_object = string(&runtime,runtime_object_at)?;
+        let runtime_model_at = at(&runtime,b"model")?;
+        let runtime_model = string(&runtime,runtime_model_at)?;
         if !equal(&runtime_object,&obj) || !equal(&runtime_model,&code) { return None; }
     } else {
-        let expected = string(&actual,at(&actual,b"abi")?)?;
+        let actual_abi_at = at(&actual,b"abi")?;
+        let expected = string(&actual,actual_abi_at)?;
         if abi.len() == 0 || !equal(&abi,&expected) || !equal(&result_doc,&saved) { return None; }
     }
     Some(result_doc)
@@ -441,7 +474,8 @@ fn run() -> Option<()> uses alloc,env,fs {
         let local = path_argument(3)?;
         return prepared(&archive,&local);
     }
-    if equal(&mode,b"dispatch") || equal(&mode,b"audit") || equal(&mode,b"readers") {
+    if equal(&mode,b"dispatch") || equal(&mode,b"audit") ||
+       equal(&mode,b"readers") || equal(&mode,b"class-readers") {
         return identities(&mode,&archive);
     }
     let saved = read_argument(3,4194304)?;

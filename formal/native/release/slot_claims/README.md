@@ -104,19 +104,29 @@ controls reject substituted archives without requiring the signed files.
 
 ## Scalar writers
 
-The [scalar renderer](src/scalar.mkt) consumes the independent Core
-and instruction traces collected in [the host](../link_slot_memory.py).
-It requires a finite return, one capacity variable across the observed
+The [entry selector](../slot_stack/src/scalar.mkt) checks the requested
+names against the retained Core ranges and proposes indirect store PCs
+from the linked instructions. The [symbolic interpreter](../../core_verify.py)
+supplies independent visits, guards and writes. The [scalar renderer](src/scalar.mkt)
+requires a finite return, one capacity variable across the observed
 stores and a matching static indirect store for each recorded site.
 It orders events by instruction address, guard, offset and width. The
 same [dependency pass](../term_bindings/src/term_bindings.mkt) retains the assignments needed by
 the domain, return coverage and event declarations.
 
+The [driver](replay.sh) uses the [same entry selection](observe.sh) for
+fresh proofs and archive transfer. The remaining Python dependency is the
+independent Core interpreter. Its `--observe-scalars` callback returns
+symbolic terms for the selected entries, including the changed Boolean
+write. The Makoto reader selects the instruction to change and checks
+the two resulting traces. The driver checks the generated Lean objects
+and replays the SAT refutations before publishing the receipt.
+
 Run the direct stack stage once before checking the physical store proof.
 
 ```sh
 release=formal/native/release
-python3 "$release/link_slot_memory.py" "$IMAGE" "$work/direct"
+sh "$release/link_slot_memory.sh" "$IMAGE" "$work/direct"
 sh "$release/scalar_progress.sh" --slots "$IMAGE" "$CORE" "$work/writers" \
     --physical "$work/direct"
 ```

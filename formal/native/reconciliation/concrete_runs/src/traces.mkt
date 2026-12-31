@@ -1,0 +1,142 @@
+// Pair the two C observations and the independent Sail verdict for each
+// instruction in each of the two initial banks.
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::object;
+use std::json_members::add_unsigned;
+use std::decimal::parse_u64;
+
+struct Trace {
+    steps: u64,
+    calls: u64,
+    reads: u64,
+    writes: u64,
+}
+
+fn outcome(tag: &[u8]) -> Option<usize> {
+    if equal(&tag,b"-1") { return Some(0); }
+    if equal(&tag,b"1") { return Some(1); }
+    if equal(&tag,b"6") { return Some(2); }
+    if equal(&tag,b"7") { return Some(3); }
+    None
+}
+
+fn label(code: usize) -> Option<Vec<u8>> uses alloc {
+    if code == 0 { return std::bytes::copy(b"ok"); }
+    if code == 1 { return std::bytes::copy(b"Error_ExceptionTaken"); }
+    if code == 2 { return std::bytes::copy(b"Error_Undefined"); }
+    if code == 3 { return std::bytes::copy(b"Error_Unpredictable"); }
+    None
+}
+
+fn pair(target: &[u8], ordinal: usize, first: &[u8], second: &[u8]) -> Option<usize> uses alloc {
+    if target.len() < 2 || target[0] != 122 { return None; }
+    let name = std::source_text::replace_all(&target[1..target.len()],b"zz",b"z")?;
+    let mut start = writer();
+    number(&mut start,ordinal as u64);
+    put(&mut start,b" 0 ");
+    put(&mut start,&name);
+    put(&mut start,b" ");
+    let prefix = finish(start)?;
+    if !starts_with(&first,&prefix) || !ends_with(&first,b" status 0") { return None; }
+    // The second call must have the same entire bank, including the footer.
+    let split = find(&first,b" 0 execute_",0);
+    if split == first.len() || split+2 > first.len() || second.len() != first.len() { return None; }
+    if second[split+1] != 49 || !equal(&first[0..split+1],&second[0..split+1])
+        || !equal(&first[split+2..first.len()],&second[split+2..second.len()]) { return None; }
+    let marker = find(&first,b" end ",0);
+    if marker == first.len() || marker+5 > first.len() { return None; }
+    let tag = word(&first,marker+5)?;
+    outcome(&first[tag.start..tag.end])
+}
+
+fn verdict(row: &[u8], ordinal: usize, result_name: &[u8]) -> Option<Trace> {
+    let n = word(&row,0)?;
+    let steps = word(&row,n.next)?;
+    let calls = word(&row,steps.next)?;
+    let reads = word(&row,calls.next)?;
+    let writes = word(&row,reads.next)?;
+    let tag = word(&row,writes.next)?;
+    if parse_u64(&row[n.start..n.end])? != ordinal as u64
+        || !equal(&row[tag.start..tag.end],&result_name) { return None; }
+    match word(&row,tag.next) { Some(_) => { return None; }, None => {}, }
+    let cost = parse_u64(&row[steps.start..steps.end])?;
+    if cost == 0 { return None; }
+    Some(Trace {
+        steps:cost,
+        calls:parse_u64(&row[calls.start..calls.end])?,
+        reads:parse_u64(&row[reads.start..reads.end])?,
+        writes:parse_u64(&row[writes.start..writes.end])?,
+    })
+}
+
+fn sum(left: u64, right: u64) -> Option<u64> {
+    if left > u64::MAX - right { return None; }
+    Some(left+right)
+}
+
+pub fn replay(keys: &[u8], direct: &[u8], verdicts: &[u8]) -> Option<Run> {
+    let list = array_offsets(&keys,0)?;
+    if list.len() != 483 { return None; }
+    let mut pos = 0usize;
+    let mut at = 0usize;
+    let mut totals = Trace { steps:0, calls:0, reads:0, writes:0 };
+    let mut hits = [0u64;4];
+    let mut log = writer();
+    put(&mut log,b"[");
+    for i in 0usize..966 {
+        let id = i%483;
+        if id >= list.len() { return None; }
+        let target = string(&keys,list[id])?;
+        let first = text_line(&direct,pos)?;
+        let second = text_line(&direct,first.next)?;
+        let result_line = text_line(&verdicts,at)?;
+        let code = pair(&target,id,&direct[first.start..first.end],&direct[second.start..second.end])?;
+        let result_name = label(code)?;
+        let row = verdict(&verdicts[result_line.start..result_line.end],i,&result_name)?;
+        pos = second.next;
+        at = result_line.next;
+        if code >= 4 || hits[code] >= 966 { return None; }
+        hits[code] += 1;
+        totals.steps = sum(totals.steps,row.steps)?;
+        totals.calls = sum(totals.calls,row.calls)?;
+        totals.reads = sum(totals.reads,row.reads)?;
+        totals.writes = sum(totals.writes,row.writes)?;
+        if i != 0 { put(&mut log,b","); }
+        put(&mut log,b"[");
+        let quoted = std::json_string::encode(&target)?;
+        put(&mut log,&quoted);
+        put(&mut log,b","); number(&mut log,(i/483) as u64);
+        put(&mut log,b","); number(&mut log,row.steps);
+        put(&mut log,b","); number(&mut log,row.calls);
+        put(&mut log,b","); number(&mut log,row.reads);
+        put(&mut log,b","); number(&mut log,row.writes);
+        put(&mut log,b",\""); put(&mut log,&result_name); put(&mut log,b"\"]");
+    }
+    if pos != direct.len() || at != verdicts.len() { return None; }
+    put(&mut log,b"]\n");
+    let mut counts: Vec<u8> = vec_new();
+    add_unsigned(&mut counts,b"steps",totals.steps)?;
+    add_unsigned(&mut counts,b"calls",totals.calls)?;
+    add_unsigned(&mut counts,b"reads",totals.reads)?;
+    add_unsigned(&mut counts,b"writes",totals.writes)?;
+    let mut outcomes: Vec<u8> = vec_new();
+    for k in 0usize..4 {
+        if k >= 4 { return None; }
+        if hits[k] != 0 {
+            let name = label(k)?;
+            add_unsigned(&mut outcomes,&name,hits[k])?;
+        }
+    }
+    Some(Run { inventory:finish(log)?, counts:object(&counts)?, outcomes:object(&outcomes)? })
+}

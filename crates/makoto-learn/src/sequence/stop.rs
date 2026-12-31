@@ -222,9 +222,6 @@ impl Iterator for Rows<'_> {
         self.index = self.index.wrapping_add(1);
         self.inner.next()
     }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(if self.done { 0 } else { self.inner.len() }))
-    }
 }
 
 impl std::iter::FusedIterator for Rows<'_> {}

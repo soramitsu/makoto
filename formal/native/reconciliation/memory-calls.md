@@ -51,7 +51,7 @@ The endianness guard comes after the joint read or before the joint store.
   programs against the plans, row by row, with keys equal to those of
   the previous effect tables. [UXTX.reached](MemoryCallsUXTX.lean)
   connects the register offsets to [DecodeRegExtend, ExtendReg and
-  Extend](memory_offset.py). The 128 extracted programs cover all 32
+  Extend](memory_helpers/src/machine.mkt). The 128 extracted programs cover all 32
   register identifiers, shifts zero and three, and both projections.
   Lean proves the low-slice and zero-suffix result equals the plan's
   64-bit displacement for every register file.
@@ -78,7 +78,7 @@ The endianness guard comes after the joint read or before the joint store.
   `AArch64_UnalignedAccessFaults`, `AlignmentEnforced` and
   `TranslationRegime` on the EL0 profile. It checks the Sail bitfield
   and compares the generated C accessor with bit one for a symbolic
-  64-bit word. The [retail controls](vector_continuous.py) set
+  64-bit word. The [retail controls](regenerated_run.py) set
   `SCTLR_EL1 = 0x30d00805`, with `A` clear. The ordinary descriptors
   have all seven exceptional access flags clear. The reader checks
   the ordered field reads and the resulting Boolean on both sides.
@@ -88,7 +88,7 @@ The endianness guard comes after the joint read or before the joint store.
   A token follows the original descriptor through by-value calls and
   distinguishes it from its class alone. These additional checks run
   in Python. The Lean input contains the same normal partitions as before.
-* The [alignment check](memory_alignment.py) follows `IsAligned__1`,
+* The [alignment check](memory_helpers/README.md) follows `IsAligned__1`,
   `AllInAlignedQuantity`, their alignment and slice helpers and the
   generated integer division path. Its 288 cases comprise 96 Sail
   cases and 192 C cases, including both outcomes of the unsigned
@@ -124,12 +124,14 @@ containing this extension's `memory-calls.json`.
 ```sh
 d=formal/native/reconciliation
 work=$(mktemp -d)
-python3.12 -OB "$d/memory_calls.py" --archive "$bundle" \
+sh "$d/memory_calls.sh" --archive "$bundle" \
   --extension "$memory/memory-calls.json" --lean-bin "$LEAN_BIN" \
   --out "$work/cold" --jobs 3
 ```
 
-The default replay authenticates the prior 809 sources and 14 new
+The [native archive reader](memory_archive/README.md) uses jq and a
+Python observer for the prior source and Lean workers. The default
+replay authenticates the prior 809 sources and 14 new
 modules before checking the 823-module closure from source in a fresh
 directory. It verifies the prior reports separately. The extension
 contains ten local proofs and four generated modules for observed routes,
@@ -148,11 +150,11 @@ changed-input checks. This command compares the resulting source bundle
 with the bytes used in the first replay.
 
 ```sh
-"$py" -OB "$d/memory_calls.py" --archive "$bundle" \
+PYTHON="$py" sh "$d/memory_calls.sh" --archive "$bundle" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot" \
   --out "$work/generated" --sources-only
 cmp "$memory/memory-calls.json" "$work/generated/memory-calls.json"
-"$py" -OB "$d/memory_controls.py" --guards --archive "$bundle" \
+PYTHON="$py" sh "$d/memory_controls.sh" --guards --archive "$bundle" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot"
 ```
 
@@ -166,7 +168,10 @@ from the presence of matching source files. The recorded extension run
 used this mode with one worker and ran Lean and leanchecker afresh on
 all 14 new modules.
 
-The [report checker](memory_reports/README.md) and
+The [archive reader](memory_archive/README.md),
+[mutation checker](memory_challenges/README.md),
+[helper interpreter](memory_helpers/README.md),
+[report checker](memory_reports/README.md) and
 [alignment controls](memory_guards/README.md) have portable fixtures.
 Use the Kamotsu built from this checkout. The final command reads the
 archived extension and reports without invoking Lean. It exercises 12
@@ -174,14 +179,17 @@ failures involving altered programs, dependencies, cache entries and
 theorem reports.
 
 ```sh
+sh "$d/memory_archive/test.sh"
 sh "$d/memory_reports/test.sh"
+sh "$d/memory_helpers/test.sh"
+sh "$d/memory_challenges/test.sh"
 sh "$d/memory_guards/test.sh"
-python3.12 -OB "$d/memory_calls.py" --controls --archive "$bundle" --memory "$memory"
+sh "$d/memory_calls.sh" --controls --archive "$bundle" --memory "$memory"
 ```
 
 ## Changed inputs and limits
 
-[Six coordinated edits](memory_controls.py) change both instruction
+[Six coordinated edits](memory_challenges/src/main.mkt) change both instruction
 bodies together. They retain the normal event census and pass the
 pairwise comparison. Lean checks that each disagrees with the reference
 plan and gives a different successful trace on a concrete input on

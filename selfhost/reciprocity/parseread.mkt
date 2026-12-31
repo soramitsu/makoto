@@ -1,0 +1,175 @@
+// Cursor projection of successful parse calls. Extract each delimiter
+// independently. Accept only the displayed control flow, recursive
+// modes, restoration sites, depth and application limits. Allocation,
+// name rejection and node values are erased from this projection.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::token;
+use prooflex::skip;
+
+struct Code { open: [usize;7] }
+
+fn delimiter(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"40") { return Some(40usize); }
+    if matches(&s,&mut p,b"41") { return Some(41usize); }
+    None
+}
+fn parse_source(s: &[u8], p: &mut Scan, c: &mut Code) -> Option<()> {
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,a:&mut Arena,mode:usize,depth:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"if depth>1024{return None;}skip(&s,&mut p);if p.cursor>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"if mode!=0{let mut start=0usize;let mut end=0usize;if mode==99||mode==98{")
+        || !matches(&s,&mut p,b"let domain=parse(&s,&mut p,&mut a,0,depth+1)?;skip(&s,&mut p);")
+        || !matches(&s,&mut p,b"if mode==98&&p.cursor<s.len()&&s[p.cursor]==") { return None; }
+    let tail = delimiter(&s,&mut p)?; c.open[0] = tail;
+    if !matches(&s,&mut p,b"{return Some(domain);}add_name(&mut p,0,0,0,false)?;")
+        || !matches(&s,&mut p,b"let codomain=parse(&s,&mut p,&mut a,98,depth+1)?;p.used-=1;return node(&mut a,PI,domain,codomain);")
+        || !matches(&s,&mut p,b"}else{let v=word(&s,&mut p)?;start=v;end=p.cursor;if builtin(&s[start..end]){return None;}}")
+        || !matches(&s,&mut p,b"let ty=parse(&s,&mut p,&mut a,0,depth+1)?;add_name(&mut p,start,end,0,false)?;")
+        || !matches(&s,&mut p,b"skip(&s,&mut p);let saved=p.cursor;if saved>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"let mut last=mode==LET;if s[saved]==") { return None; }
+    let head = delimiter(&s,&mut p)?; c.open[1] = head;
+    if !matches(&s,&mut p,b"{last=true;}if !last{let check=word(&s,&mut p)?;skip(&s,&mut p);")
+        || !matches(&s,&mut p,b"last=p.cursor<s.len()&&s[p.cursor]==") { return None; }
+    let last = delimiter(&s,&mut p)?; c.open[2] = last;
+    if !matches(&s,&mut p,b";p.cursor=saved;}let next=if last{0usize}else{mode};")
+        || !matches(&s,&mut p,b"let body=parse(&s,&mut p,&mut a,next,depth+1)?;p.used-=1;return node(&mut a,mode,ty,body);}")
+        || !matches(&s,&mut p,b"if !accept(&s,&mut p,") { return None; }
+    let first = delimiter(&s,&mut p)?; c.open[3] = first;
+    if !matches(&s,&mut p,b"){let start=word(&s,&mut p)?;return atom(&s,&p,&mut a,&s[start..p.cursor]);}")
+        || !matches(&s,&mut p,b"skip(&s,&mut p);if p.cursor>=s.len(){return None;}if s[p.cursor]!=") { return None; }
+    let second = delimiter(&s,&mut p)?; c.open[4] = second;
+    if !matches(&s,&mut p,b"{let start=word(&s,&mut p)?;let k=keyword(&s[start..p.cursor]);if k!=0{")
+        || !matches(&s,&mut p,b"let term=parse(&s,&mut p,&mut a,k,depth+1)?;if !accept(&s,&mut p,") { return None; }
+    let end = delimiter(&s,&mut p)?; c.open[5] = end;
+    if !matches(&s,&mut p,b"){return None;}return Some(term);}p.cursor=start;}")
+        || !matches(&s,&mut p,b"let mut t=parse(&s,&mut p,&mut a,0,depth+1)?;let mut n=0usize;while !accept(&s,&mut p,") { return None; }
+    let finish = delimiter(&s,&mut p)?; c.open[6] = finish;
+    if !matches(&s,&mut p,b"){if n>=1024{return None;}let arg=parse(&s,&mut p,&mut a,0,depth+1)?;")
+        || !matches(&s,&mut p,b"let applied=node(&mut a,APP,t,arg)?;t=applied;n+=1;}if n==0{return None;}Some(t)}") { return None; }
+    Some(())
+}
+fn locate(s: &[u8], c: &mut Code) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = false;
+    let mut keyword = false;
+    let mut pi = false;
+    let mut lam = false;
+    let mut local = false;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"parse") {
+                if found { return None; }
+                parse_source(&s,&mut p,&mut c)?;
+                found = true;
+            } else if same(&s[i..p.at],b"keyword") {
+                if keyword || !matches(&s,&mut p,b"(x:&[u8])->usize{if same(&x,b\"Pi\"){return PI;}if same(&x,b\"fn\"){return LAM;}")
+                    || !matches(&s,&mut p,b"if same(&x,b\"let\"){return LET;}if same(&x,b\"->\"){return 99;}0}") { return None; }
+                keyword = true;
+            }
+        } else if depth == 0 && matches(&s,&mut p,b"const") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"PI") {
+                if pi || !matches(&s,&mut p,b":usize=8;") { return None; }
+                pi = true;
+            } else if same(&s[i..p.at],b"LAM") {
+                if lam || !matches(&s,&mut p,b":usize=9;") { return None; }
+                lam = true;
+            } else if same(&s[i..p.at],b"LET") {
+                if local || !matches(&s,&mut p,b":usize=11;") { return None; }
+                local = true;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || !found || !keyword || !pi || !lam || !local { return None; }
+    Some(())
+}
+fn paren(n: usize) uses io {
+    if n == 40 { print_str("BlOpen"); } else { print_str("BlClose"); }
+}
+fn emit(c: &Code) uses io {
+    print_str("(type BpSub (-> BiI BiI BiI Prop))\n(type BpRec (-> BiI BpSub))\n");
+    print_str("(def BpCap BiI ");
+    for i in 0usize..16 { print_str("(BlP64 "); }
+    print_str("BiZ");
+    for i in 0usize..16 { print_str(")"); }
+    print_str(")\n(def BpPi BiI (BlP8 BiZ))\n(def BpLam BiI (BiS BpPi))\n(def BpLet BiI (BiS (BiS BpLam)))\n");
+    print_str("(def BpTail BiI (BiS (BiS (BlP64 BlSpace))))\n(def BpArrow BiI (BiS BpTail))\n");
+    print_str("(def BpBind (-> BiI Prop) (fn m BiI (Or (BiEq m BpPi) (Or (BiEq m BpLam) (BiEq m BpLet)))))\n");
+    print_str("(def BpTag (-> BiI Prop) (fn m BiI (Or (BpBind m) (BiEq m BpArrow))))\n");
+    print_str("(def BpHit (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI t BiI (And (BiLt i z) (BiEq (s i) t))))\n");
+    print_str("(def BpMiss (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI t BiI (BlEnd s z i (fn v BiI (BiNe v t)))))\n");
+    print_str("(def BpNext (-> ByteStream BiI BiI BiI BiI Prop) (fn s ByteStream z BiI m BiI saved BiI next BiI\n");
+    print_str(" (Or (And (Or (BiEq m BpLet) (BiEq (s saved) "); paren(c.open[1]);
+    print_str(")) (BiEq next BiZ)) (Pi p Prop (-> (Pi a BiI b BiI k BiI\n");
+    print_str(" (-> (BiNe m BpLet) (BiNe (s saved) "); paren(c.open[1]);
+    print_str(") (BlWord s z saved a b) (BlSkip s z b k)\n");
+    print_str(" (Or (And (BpHit s z k "); paren(c.open[2]);
+    print_str(") (BiEq next BiZ)) (And (BpMiss s z k "); paren(c.open[2]);
+    print_str(") (BiEq next m))) p)) p)))))\n");
+    print_str("(def BpHead (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI k BiI first BiI\n");
+    print_str(" (Or (And (BiEq (s k) "); paren(c.open[4]); print_str(") (BiEq k first))\n");
+    print_str(" (Pi p Prop (-> (Pi end BiI (-> (BiNe (s k) "); paren(c.open[4]);
+    print_str(") (BlWord s z k first end) p)) p)))))\n");
+    print_str("(def BpArgs (-> ByteStream BiI BpSub BiI BiI Prop) (fn s ByteStream z BiI R BpSub i BiI j BiI\n");
+    print_str(" (Pi P (-> BiI BiI Prop) (-> (Pi n BiI k BiI (-> (BlAccept s z k "); paren(c.open[6]);
+    print_str(" j) (BiNe n BiZ) (P n k)))\n");
+    print_str(" (Pi n BiI k BiI u BiI v BiI (-> (BlReject s z k "); paren(c.open[6]);
+    print_str(" u) (BiLt n BpCap) (R BiZ u v) (P (BiS n) v) (P n k))) (P BiZ i)))))\n");
+    print_str("(type BpArm (-> ByteStream BiI BpSub BiI BiI BiI Prop Prop))\n");
+    print_str("(def BpAtom BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi u BiI a BiI (-> (BiEq m BiZ) (BlReject s z k "); paren(c.open[3]); print_str(" u) (BlWord s z u a j) p))))\n");
+    print_str("(def BpKey BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi u BiI v BiI a BiI b BiI tag BiI w BiI (-> (BiEq m BiZ) (BlAccept s z k "); paren(c.open[3]);
+    print_str(" u) (BlSkip s z u v) (BiLt v z) (BiNe (s v) "); paren(c.open[4]); print_str(")\n");
+    print_str(" (BlWord s z v a b) (BpTag tag) (R tag b w) (BlAccept s z w "); paren(c.open[5]); print_str(" j) p))))\n");
+    print_str("(def BpApply BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi u BiI v BiI first BiI w BiI (-> (BiEq m BiZ) (BlAccept s z k "); paren(c.open[3]);
+    print_str(" u) (BlSkip s z u v) (BiLt v z) (BpHead s z v first) (R BiZ first w) (BpArgs s z R w j) p))))\n");
+    print_str("(def BpFinal BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi u BiI (-> (BiEq m BpTail) (R BiZ k u) (BlSkip s z u j) (BpHit s z j "); paren(c.open[0]); print_str(") p))))\n");
+    print_str("(def BpMore BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi u BiI v BiI (-> (R BiZ k u) (BlSkip s z u v) (Or (BiEq m BpArrow) (And (BiEq m BpTail) (BpMiss s z v ");
+    paren(c.open[0]); print_str("))) (R BpTail v j) p))))\n");
+    print_str("(def BpNamed BpArm (fn s ByteStream z BiI R BpSub m BiI k BiI j BiI p Prop\n");
+    print_str(" (Pi a BiI b BiI u BiI saved BiI next BiI (-> (BpBind m) (BlWord s z k a b) (R BiZ b u) (BlSkip s z u saved)\n");
+    print_str(" (BiLt saved z) (BpNext s z m saved next) (R next saved j) p))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(v) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,v);
+            },
+        }
+    }
+    let mut c = Code { open: [0usize;7] };
+    if locate(&s,&mut c) == None { return 1; }
+    emit(&c);
+    0
+}
+
+#[test]
+fn paren_guards() {
+    let mut p = Scan { at: 0 };
+    assert delimiter(b"40",&mut p) == Some(40usize);
+    p.at = 0;
+    assert delimiter(b"41",&mut p) == Some(41usize);
+    p.at = 0;
+    assert delimiter(b"410",&mut p) == None;
+}

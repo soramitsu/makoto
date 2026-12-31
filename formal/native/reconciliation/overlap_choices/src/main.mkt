@@ -1,0 +1,289 @@
+// Two allowed resolutions of the same constrained choice. Retain the
+// complete state before and after each reset, including the control word.
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::line_diff::unified_hunks;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+
+fn match_name(doc: &[u8], pos: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let value = string(&doc, pos)?;
+    if !equal(&value, &expected) { return None; }
+    Some(())
+}
+
+fn edit(model: &[u8], rules: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match_name(&rules, field(&rules,0,b"Unpredictable_LDPOVERLAP"), b"Constraint_UNDEF")?;
+    let before = b"    case zUnpredictable_LDPOVERLAP: zcbz35791 = zConstraint_UNDEF; break;";
+    let after = b"    case zUnpredictable_LDPOVERLAP: zcbz35791 = zConstraint_NOP; break;";
+    let pos = find(&model, &before, 0);
+    if pos >= model.len() || find(&model, &after, 0) < model.len() { return None; }
+    let changed = replace_unique(&model, &before, &after)?;
+    if !unique(&changed, &after) { return None; }
+    let offset = occurrences(&model[0..pos], b"\n");
+    let a = concat(&before,b"\n")?;
+    let b = concat(&after,b"\n")?;
+    let hunk = unified_hunks(&a, &b, 0, offset, offset)?;
+    let patch = concat(b"--- a/armv9.c\n+++ b/armv9.c\n", &hunk)?;
+    let head = encode(&patch)?;
+    let mut out = writer();
+    put(&mut out, &head);
+    put(&mut out, b"\n");
+    put(&mut out, &changed);
+    finish(out)
+}
+
+fn snapshot(out: &mut Writer, word: u64, after: bool, alternate: bool) uses alloc {
+    let overlap = (word & 31) == ((word >> 10) & 31);
+    let trap = overlap && !alternate;
+    let mut state = [0u64;41];
+    state[3] = 3;
+    state[4] = 1;
+    if after {
+        state[0] = if trap { 0x200 } else { 4 };
+        state[1] = word;
+        state[2] = if (word >> 15) & 1 != 0 { 579 } else { 580 };
+        if trap {
+            state[6] = 0x2000000;
+            state[8] = 0x3cd;
+        }
+        // Distinct destinations load a pair from address zero. The first
+        // doubleword contains the instruction followed by four zero bytes.
+        if !overlap { state[11] = word; }
+    }
+    put(&mut out,b"[");
+    for i in 0usize..41 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,state[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn samples() -> Option<Vec<u8>> uses alloc {
+    let words = [0x887f0441u64,0x887f8441,0xc87f0441,0xc87f8441,0xc87f0c41];
+    let mut out = writer();
+    for k in 0usize..2 {
+        if k == 0 { put(&mut out,b"{\"policy\":{"); }
+        else { put(&mut out,b",\"alternate\":{"); }
+        for i in 0usize..5 {
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            hexadecimal(&mut out,words[i],8);
+            put(&mut out,b"\":[");
+            snapshot(&mut out,words[i],false,k == 1);
+            put(&mut out,b",");
+            snapshot(&mut out,words[i],true,k == 1);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+// Format the two decimal rows independently of the C observer.
+fn trials(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = member_offsets(&doc,0)?;
+    if cases.len() != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let pair = array_offsets(&doc,cases[i].value)?;
+        if pair.len() != 2 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,cases[i].key)?;
+        put(&mut out,b":\"");
+        for j in 0usize..2 {
+            if j >= pair.len() { return None; }
+            let fields = array_offsets(&doc,pair[j])?;
+            if fields.len() != 41 { return None; }
+            for k in 0usize..41 {
+                if k >= fields.len() { return None; }
+                if k > 0 { put(&mut out,b" "); }
+                let value = unsigned(&doc,fields[k])?;
+                number(&mut out,value);
+            }
+            put(&mut out,b"\\n");
+        }
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+struct Site {
+    name: Vec<u8>,
+    ordinal: usize,
+    source: u64,
+    tag: u64,
+}
+
+fn records(doc: &[u8], rows: usize, a: &Site, b: &Site) -> Option<Vec<u8>> uses alloc {
+    let guards = array_offsets(&doc,rows)?;
+    let mut out = writer();
+    let mut count = 0usize;
+    let mut first = false;
+    let mut second = false;
+    put(&mut out,b"[");
+    let allowed = b"[\"Constraint_UNKNOWN\",\"Constraint_UNDEF\",\"Constraint_NOP\"]";
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        let row = array_offsets(&doc,guards[i])?;
+        if row.len() != 6 { return None; }
+        if !is_value(&doc,row[3],b"\"Unpredictable_LDPOVERLAP\"") { continue; }
+        if count >= 37 || !is_value(&doc,row[4],&allowed) || !is_value(&doc,row[5],&allowed) {
+            return None;
+        }
+        let path = string(&doc,row[0])?;
+        let pos = unsigned(&doc,row[1])?;
+        let name = string(&doc,row[2])?;
+        if equal(&path,b"src/instrs64.sail") {
+            if pos == a.source && equal(&name,&a.name) { first = true; }
+            if pos == b.source && equal(&name,&b.name) { second = true; }
+        }
+        if count > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,row[0])?;
+        put(&mut out,b",");
+        number(&mut out,pos);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,row[2])?;
+        put(&mut out,b"]");
+        count += 1;
+    }
+    if !first || !second || count != 37 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn dispatch(doc: &[u8], rows: &[usize], site: &Site) -> Option<()> uses alloc {
+    let mut hit = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,field(&doc,rows[i],b"target"))?;
+        if equal(&name,&site.name) {
+            if hit || unsigned(&doc,field(&doc,rows[i],b"tag"))? != site.tag { return None; }
+            hit = true;
+        }
+    }
+    if !hit { return None; }
+    Some(())
+}
+
+fn ordinal(join: &[u8], site: &Site) -> Option<()> {
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < join.len()
+        decreases join.len() - at
+    {
+        let pos = find(&join,b"\xe2\x9f\xa8\"zdecode_",at);
+        if pos < at || pos >= join.len() || join.len() - pos < 12 { return None; }
+        at = pos + 4;
+        let token = identifier(&join,at)?;
+        let stop = token.end;
+        if stop <= at || stop > join.len() { return None; }
+        if stop - at > 8 && starts_with(&join[stop..join.len()], b"\",\"zexecute_") {
+            if n == site.ordinal {
+                if !equal(&join[at..stop],&site.name) { return None; }
+                return Some(());
+            }
+            if n >= site.ordinal { return None; }
+            n += 1;
+        }
+        at = stop;
+    }
+    None
+}
+
+fn location(paths: &[u8], site: &Site) -> Option<()> uses alloc {
+    if site.ordinal >= 3909 { return None; }
+    let mut out = writer();
+    put(&mut out,b"def chunk");
+    number(&mut out,((site.ordinal / 32)*32) as u64);
+    put(&mut out,b" : List Code := [");
+    let header = finish(out)?;
+    if !unique(&paths,&header) { return None; }
+    let mut pos = find(&paths,&header,0);
+    for i in 0usize..1+site.ordinal%32 {
+        let row = line(&paths,pos)?;
+        pos = row.next;
+    }
+    let row = line(&paths,pos)?;
+    if pos > row.end || row.end > paths.len() { return None; }
+    let mut marker = writer();
+    put(&mut marker,b"src/instrs64.sail:");
+    number(&mut marker,site.source);
+    put(&mut marker,b".");
+    let needle = finish(marker)?;
+    if find(&paths[0..row.end],&needle,pos) >= row.end { return None; }
+    Some(())
+}
+
+fn bind(doc: &[u8], join: &[u8], paths: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return None; }
+    match_name(&doc,item(&doc,fields[0],3),b"Unpredictable_LDPOVERLAP")?;
+    match_name(&doc,item(&doc,fields[1],1),b"Constraint_UNKNOWN")?;
+    match_name(&doc,item(&doc,fields[1],2),b"Constraint_UNDEF")?;
+    match_name(&doc,item(&doc,fields[1],4),b"Constraint_NOP")?;
+    let suffix = b"_aarch64_instrs_memory_exclusive_pair";
+    let a = Site { name:concat(b"zdecode_ldaxp",&suffix)?,ordinal:3359,source:29042,tag:579 };
+    let b = Site { name:concat(b"zdecode_ldxp",&suffix)?,ordinal:3448,source:29128,tag:580 };
+    let loads = array_offsets(&doc,fields[3])?;
+    dispatch(&doc,&loads,&a)?;
+    dispatch(&doc,&loads,&b)?;
+    ordinal(&join,&a)?;
+    ordinal(&join,&b)?;
+    location(&paths,&a)?;
+    location(&paths,&b)?;
+    records(&doc,fields[2],&a,&b)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"samples") { return samples(); }
+    let raw = read_argument(2,16*1024*1024)?;
+    let doc = compact(&raw)?;
+    if equal(&mode,b"trials") { return trials(&doc); }
+    if equal(&mode,b"edit") {
+        let model = read_argument(3,512*1024*1024)?;
+        return edit(&model,&doc);
+    }
+    if equal(&mode,b"bind") {
+        let join = read_argument(3,16*1024*1024)?;
+        let paths = read_argument(4,16*1024*1024)?;
+        return bind(&doc,&join,&paths);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid overlap choice or reset observation\n"); 1 },
+    }
+}

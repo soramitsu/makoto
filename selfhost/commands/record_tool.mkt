@@ -1,0 +1,38 @@
+// Look at plan records from the command line.
+//   digest FILE         the source plan digest and the approval digest
+//   changes OLD NEW     the inputs that differ, as one JSON list
+use cert_value::Doc;
+use cert_value::NONE;
+use std::file_args::path_argument;
+
+fn open(at: usize, d: &mut Doc) -> usize uses alloc,env,fs,io {
+    let name = match path_argument(at) { Some(p) => p, None => { return NONE; }, };
+    let data = match std::fs::read(&name,16777216) { Ok(b) => b, Err(_) => { return NONE; }, };
+    let mut problem: Vec<u8> = vec_new();
+    let r = cmd_record::parse(&data,&mut d,&mut problem);
+    if r == NONE { print_bytes(b"refused: "); print_bytes(&problem); println(); }
+    r
+}
+
+fn main() uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(m) => m, None => { return; }, };
+    let mut a = cert_value::new();
+    let prior = open(2,&mut a);
+    if prior == NONE { return; }
+    if std::byte_index::compare(&mode,b"digest") == 0 {
+        let plan = cmd_record::plan_digest(&a,prior);
+        let approval = cmd_record::approval_digest(&a,prior);
+        print_bytes(&plan);
+        println();
+        print_bytes(&approval);
+        println();
+        return;
+    }
+    let mut b = cert_value::new();
+    let new = open(3,&mut b);
+    if new == NONE { return; }
+    let list = cmd_record::changes(&a,prior,&b,new);
+    let words = cert_value::canonical(&list,0);
+    print_bytes(&words);
+    println();
+}

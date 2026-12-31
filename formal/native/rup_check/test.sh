@@ -7,9 +7,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/Kamotsu.toml" "$here/src" "$work/"
-    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
-    bin="$work/target/debug/rup_check"
+    bin="$work/rup_check"
+    sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi

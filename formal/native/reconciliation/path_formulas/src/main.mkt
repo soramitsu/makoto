@@ -1,0 +1,404 @@
+// Translate unsimplified Z3 syntax in postorder. Width zero denotes a
+// Boolean. Keep a one-bit bitvector distinct from a Boolean at every edge.
+use std::cnf_builder::Circuit;
+use std::cnf_builder::gate;
+use std::cnf_builder::mux;
+use std::cnf_builder::fresh;
+use std::cnf_builder::circuit;
+use std::cnf_builder::dimacs;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_text::compact;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+struct Word {
+    bits: Vec<i64>,
+    boolean: bool,
+    literal: bool,
+}
+
+fn push(bits: &mut Vec<i64>, x: i64) -> Option<()> uses alloc {
+    if x == i64::MIN || x == 0 { return None; }
+    let room = vec_try_reserve(&mut bits,1);
+    if !room { return None; }
+    vec_push(&mut bits,x);
+    Some(())
+}
+
+fn flag(x: &Word) -> Option<i64> {
+    if !x.boolean || x.bits.len() != 1 { return None; }
+    let b = x.bits[0];
+    if b == 0 || b == i64::MIN { return None; }
+    Some(b)
+}
+
+fn conjunction(c: &mut Circuit, nodes: &[Word], doc: &[u8], args: &[usize], invert: bool)
+    -> Option<i64> uses alloc
+{
+    let mut acc = 1i64;
+    for i in 0usize..args.len() {
+        let id = unsigned(&doc,args[i])? as usize;
+        if id >= nodes.len() { return None; }
+        let b = flag(&nodes[id])?;
+        if b == i64::MIN { return None; }
+        acc = gate(&mut c,acc,if invert { -b } else { b },false)?;
+    }
+    if acc == i64::MIN { return None; }
+    Some(if invert { -acc } else { acc })
+}
+
+fn copy_bits(out: &mut Vec<i64>, src: &[i64]) -> Option<()> uses alloc {
+    for i in 0usize..src.len() { push(&mut out,src[i])?; }
+    Some(())
+}
+
+fn unary(out: &mut Vec<i64>, name: &[u8], x: &Word, doc: &[u8], args: &[usize])
+    -> Option<()> uses alloc
+{
+    let size = x.bits.len();
+    if equal(&name,b"not") || equal(&name,b"bvnot") {
+        if x.boolean != equal(&name,b"not") || args.len() != 0 { return None; }
+        for i in 0usize..size {
+            if i >= x.bits.len() || x.bits[i] == i64::MIN { return None; }
+            push(&mut out,-x.bits[i])?;
+        }
+    } else if equal(&name,b"zero_extend") {
+        if x.boolean || args.len() != 1 { return None; }
+        let count = unsigned(&doc,args[0])? as usize;
+        if count > 4096 { return None; }
+        copy_bits(&mut out,&x.bits)?;
+        for i in 0usize..count { push(&mut out,-1)?; }
+    } else if equal(&name,b"extract") {
+        if x.boolean || args.len() != 2 { return None; }
+        let hi = unsigned(&doc,args[0])? as usize;
+        let lo = unsigned(&doc,args[1])? as usize;
+        if hi >= size || lo > hi || hi >= x.bits.len() { return None; }
+        copy_bits(&mut out,&x.bits[lo..hi+1])?;
+    } else { return None; }
+    Some(())
+}
+
+// Only a syntactic constant may specify a shift. Decode its actual
+// little-endian bits, saturating at the operand width before overflow.
+fn shift(x: &Word) -> Option<usize> {
+    let width = x.bits.len();
+    if x.boolean || !x.literal || width == 0 || width > 4096 { return None; }
+    let mut n = 0usize;
+    for i in 0usize..width {
+        if i >= width || width-1-i >= x.bits.len() || n > 4096 { return None; }
+        let b = x.bits[width-1-i];
+        if b != 1 && b != -1 { return None; }
+        n = 2*n + (if b == 1 { 1usize } else { 0usize });
+        if n >= width { return Some(width); }
+    }
+    Some(n)
+}
+
+// Visit bits least significant first. Equality adds the next XOR and
+// immediately conjoins it. Delaying that conjunction changes clause IDs.
+fn binary(out: &mut Vec<i64>, c: &mut Circuit, name: &[u8], x: &Word, y: &Word)
+    -> Option<bool> uses alloc
+{
+    if equal(&name,b"concat") {
+        if x.boolean || y.boolean { return None; }
+        copy_bits(&mut out,&y.bits)?;
+        copy_bits(&mut out,&x.bits)?;
+        return Some(false);
+    }
+    let width = x.bits.len();
+    if width == 0 || x.boolean != y.boolean || y.bits.len() != width { return None; }
+    if equal(&name,b"bvlshr") {
+        let n = shift(&y)?;
+        if n > x.bits.len() { return None; }
+        copy_bits(&mut out,&x.bits[n..x.bits.len()])?;
+        for i in 0usize..n { push(&mut out,-1)?; }
+        return Some(false);
+    }
+    if equal(&name,b"=>") {
+        let a = flag(&x)?;
+        let b = flag(&y)?;
+        if b == i64::MIN { return None; }
+        let bad = gate(&mut c,a,-b,false)?;
+        push(&mut out,-bad)?;
+        return Some(true);
+    }
+    let distinct = equal(&name,b"distinct");
+    let equality = distinct || equal(&name,b"=");
+    if !equality && x.boolean { return None; }
+    let upper = equal(&name,b"bvuge") || equal(&name,b"bvugt");
+    let compare = upper || equal(&name,b"bvule") || equal(&name,b"bvult");
+    let minus = equal(&name,b"bvsub");
+    let sum = minus || equal(&name,b"bvadd");
+    let both = equal(&name,b"bvand");
+    let either = equal(&name,b"bvor");
+    let mut acc = if equality || minus || equal(&name,b"bvule") || equal(&name,b"bvuge")
+                  { 1i64 } else { -1i64 };
+    for i in 0usize..width {
+        if i >= x.bits.len() || i >= y.bits.len() { return None; }
+        let a = x.bits[i];
+        let b = y.bits[i];
+        if a == i64::MIN || b == i64::MIN { return None; }
+        if equality {
+            let diff = gate(&mut c,a,b,true)?;
+            acc = gate(&mut c,acc,-diff,false)?;
+        } else if compare {
+            // The most significant difference encountered so far wins.
+            let diff = gate(&mut c,a,b,true)?;
+            acc = mux(&mut c,diff,if upper { a } else { b },acc)?;
+        } else if sum {
+            let parity = gate(&mut c,a,if minus { -b } else { b },true)?;
+            let bit = gate(&mut c,parity,acc,true)?;
+            push(&mut out,bit)?;
+            acc = mux(&mut c,parity,acc,a)?;
+        } else if both {
+            let bit = gate(&mut c,a,b,false)?;
+            push(&mut out,bit)?;
+        } else if either {
+            let bit = gate(&mut c,-a,-b,false)?;
+            push(&mut out,-bit)?;
+        } else { return None; }
+    }
+    if equality || compare {
+        if acc == i64::MIN { return None; }
+        push(&mut out,if distinct { -acc } else { acc })?;
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn translate(c: &mut Circuit, nodes: &[Word], doc: &[u8], record: usize)
+    -> Option<Word> uses alloc
+{
+    let row = array_offsets(&doc,record)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    let width = unsigned(&doc,row[1])? as usize;
+    if width > 4096 { return None; }
+    let size = if width == 0 { 1usize } else { width };
+    let mut bits: Vec<i64> = vec_new();
+    let mut boolean = false;
+    let constant = equal(&op,b"literal");
+    if constant {
+        if row.len() != 3 { return None; }
+        let text = string(&doc,row[2])?;
+        if text.len() != size { return None; }
+        for i in 0usize..text.len() {
+            if i >= text.len() { return None; }
+            let ch = text[i];
+            if ch != 48 && ch != 49 { return None; }
+            push(&mut bits,if ch == 49 { 1i64 } else { -1i64 })?;
+        }
+        boolean = width == 0;
+    } else if equal(&op,b"input") {
+        if row.len() != 2 { return None; }
+        boolean = width == 0;
+        for i in 0usize..size {
+            let bit = fresh(&mut c)?;
+            push(&mut bits,bit)?;
+        }
+    } else if equal(&op,b"and") || equal(&op,b"or") {
+        let bit = conjunction(&mut c,&nodes,&doc,&row[2..row.len()],equal(&op,b"or"))?;
+        push(&mut bits,bit)?;
+        boolean = true;
+    } else {
+        if row.len() < 3 { return None; }
+        let x = unsigned(&doc,row[2])? as usize;
+        if x >= nodes.len() { return None; }
+        if equal(&op,b"ite") {
+            if row.len() != 5 { return None; }
+            let test = flag(&nodes[x])?;
+            let y = unsigned(&doc,row[3])? as usize;
+            let z = unsigned(&doc,row[4])? as usize;
+            if y >= nodes.len() || z >= nodes.len() { return None; }
+            boolean = nodes[y].boolean;
+            if nodes[z].boolean != boolean || nodes[y].bits.len() != size
+                || nodes[z].bits.len() != size { return None; }
+            for i in 0usize..size {
+                if i >= nodes[y].bits.len() || i >= nodes[z].bits.len() { return None; }
+                let bit = mux(&mut c,test,nodes[y].bits[i],nodes[z].bits[i])?;
+                push(&mut bits,bit)?;
+            }
+        } else if equal(&op,b"bvnot") || equal(&op,b"not") ||
+                  equal(&op,b"extract") || equal(&op,b"zero_extend") {
+            unary(&mut bits,&op,&nodes[x],&doc,&row[3..row.len()])?;
+            boolean = nodes[x].boolean;
+        } else {
+            if row.len() != 4 { return None; }
+            let y = unsigned(&doc,row[3])? as usize;
+            if y >= nodes.len() { return None; }
+            boolean = binary(&mut bits,&mut c,&op,&nodes[x],&nodes[y])?;
+        }
+    }
+    if bits.len() != size || (width == 0) != boolean { return None; }
+    Some(Word { bits:bits, boolean:boolean, literal:constant })
+}
+
+fn compile(doc: &[u8], path: bool) -> Option<Vec<u8>> uses alloc {
+    let root = array_offsets(&doc,0)?;
+    if root.len() != (if path { 3usize } else { 1usize }) || root.len() == 0 { return None; }
+    let program = array_offsets(&doc,root[0])?;
+    let mut nodes: Vec<Word> = vec_new();
+    let mut c = circuit();
+    for i in 0usize..program.len() {
+        if i >= program.len() { return None; }
+        let word = translate(&mut c,&nodes,&doc,program[i])?;
+        let room = vec_try_reserve(&mut nodes,1);
+        if !room { return None; }
+        vec_push(&mut nodes,word);
+    }
+    if nodes.len() == 0 { return None; }
+    if !path {
+        let bad = flag(&nodes[nodes.len()-1])?;
+        return dimacs(&c,bad);
+    }
+    // The unsplit path is feasible when all guards hold and at least
+    // one safety or preservation claim fails. Compile the claims first,
+    // as they form the last child of the outer conjunction.
+    if root.len() != 3 { return None; }
+    let conditions = array_offsets(&doc,root[1])?;
+    let claims = array_offsets(&doc,root[2])?;
+    if claims.len() == 0 { return None; }
+    let holds = conjunction(&mut c,&nodes,&doc,&claims,false)?;
+    let guard = conjunction(&mut c,&nodes,&doc,&conditions,false)?;
+    if holds == i64::MIN { return None; }
+    let bad = gate(&mut c,guard,-holds,false)?;
+    dimacs(&c,bad)
+}
+
+fn heads(words: usize) -> Option<[usize;3]> {
+    if words == 989 { return Some([84,761,805]); }
+    if words == 1001 { return Some([90,767,822]); }
+    if words == 1008 { return Some([85,768,819]); }
+    None
+}
+
+fn cut(words: usize, pc: usize) -> Option<usize> {
+    let sites = heads(words)?;
+    if pc == 0 { return Some(0); }
+    for i in 0usize..3usize {
+        if sites[i] == pc { return Some(i+1); }
+    }
+    None
+}
+
+// Bind each path to a legal cut in this body. Entry may go to any
+// loop head. A loop can only return or reach its own next iteration.
+fn label(words: usize, start: usize, ordinal: usize, end: i64) -> Option<Vec<u8>> uses alloc {
+    cut(words,start)?;
+    let mut out = writer();
+    number(&mut out,start as u64);
+    put(&mut out,b"-");
+    number(&mut out,ordinal as u64);
+    put(&mut out,b"-");
+    if end == -1 {
+        put(&mut out,b"return");
+    } else {
+        if end <= 0 { return None; }
+        let pc = end as usize;
+        cut(words,pc)?;
+        if start != 0 && start != pc { return None; }
+        number(&mut out,pc as u64);
+    }
+    finish(out)
+}
+
+fn digest(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let hex = string(&doc,pos)?;
+    if hex.len() != 64 { return None; }
+    for i in 0usize..64usize {
+        if i >= hex.len() { return None; }
+        let b = hex[i];
+        if !(48 <= b && b <= 57) && !(97 <= b && b <= 102) { return None; }
+    }
+    Some(hex)
+}
+
+// The instruction inventory and the two digests for every path come
+// from the symbolic CPU and independent RUP replay, respectively.
+fn inventory(body: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if body.len() % 4 != 0 { return None; }
+    let words = body.len()/4;
+    heads(words)?;
+    let root = array_offsets(&doc,0)?;
+    if root.len() != 2 { return None; }
+    let seen = array_offsets(&doc,root[0])?;
+    let records = array_offsets(&doc,root[1])?;
+    if seen.len() != words {
+        eprint_bytes(b"incomplete instruction coverage\n");
+        return None;
+    }
+    for i in 0usize..words {
+        if i >= seen.len() || unsigned(&doc,seen[i])? != i as u64 {
+            eprint_bytes(b"incomplete instruction coverage\n");
+            return None;
+        }
+    }
+    let hash = std::sha256::hex(&body);
+    let mut out = writer();
+    put(&mut out,b"{\"body\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"paths\":");
+    number(&mut out,records.len() as u64);
+    put(&mut out,b",\"certificates\":{");
+    let mut next = [0usize;4];
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let row = array_offsets(&doc,records[i])?;
+        if row.len() != 5 { return None; }
+        let head = unsigned(&doc,row[0])? as usize;
+        let ordinal = unsigned(&doc,row[1])? as usize;
+        let end = std::json_value::signed(&doc,row[2])?;
+        let index = cut(words,head)?;
+        if index >= 4 || next[index] != ordinal || ordinal == usize::MAX { return None; }
+        next[index] = ordinal+1;
+        let key = label(words,head,ordinal,end)?;
+        let formula = digest(&doc,row[3])?;
+        let evidence = digest(&doc,row[4])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":[\"");
+        put(&mut out,&formula);
+        put(&mut out,b"\",\"");
+        put(&mut out,&evidence);
+        put(&mut out,b"\"]");
+    }
+    for i in 0usize..4usize {
+        if next[i] == 0 { return None; }
+    }
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"inventory") {
+        let end = os_arg(4,&mut extra);
+        if end != -2 { return None; }
+        let body = read_argument(2,4032)?;
+        let raw = read_argument(3,1048576)?;
+        let doc = compact(&raw)?;
+        return inventory(&body,&doc);
+    }
+    let end = os_arg(3,&mut extra);
+    if end != -2 { return None; }
+    let raw = read_argument(2,33554432)?;
+    let doc = compact(&raw)?;
+    if !equal(&mode,b"expression") && !equal(&mode,b"path") { return None; }
+    compile(&doc,equal(&mode,b"path"))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid path formula\n"); 1 },
+    }
+}

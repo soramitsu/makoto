@@ -1,0 +1,90 @@
+use std::byte_fields::column;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+use std::template::render_one;
+
+// Return the entire definition, preserving internal spaces and comments.
+fn definition(source: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let token = render_one(b" @0@(",&name)?;
+    let mut pos = 0usize;
+    let mut start = source.len();
+    let mut stop = source.len();
+    while pos < source.len() decreases source.len()-pos {
+        let offset = find(&source,&token,pos);
+        if offset < pos || offset >= source.len() { break; }
+        pos = offset+1;
+        let first = match std::byte_fields::identifier_before(&source,offset) {
+            Some(id) => id, None => { continue; },
+        };
+        if first.start > 0 && source[first.start-1] != 10 { continue; }
+        let end = find(&source,b"\n",offset);
+        if first.start >= end || end >= source.len() || source.len()-end < 3 ||
+           !ends_with(&source[first.start..end],b")") ||
+           !equal(&source[end..end+3],b"\n{\n") { continue; }
+        if start != source.len() { return None; }
+        let last = find(&source,b"\n}",end+2);
+        if last >= source.len() || source.len()-last < 2 { return None; }
+        start = first.start;
+        stop = last+2;
+    }
+    if start >= stop || stop > source.len() { return None; }
+    copy(&source[start..stop])
+}
+
+fn external(source: &[u8], name: &[u8], c: &[u8], lean: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = render_one(b"val @0@0 = pure {\n",&name)?;
+    let overload = render_one(b"overload @0@ = {@0@0, @0@1}",&name)?;
+    if !std::source_text::unique(&source,&start) || find(&source,&overload,0) == source.len() {
+        return None;
+    }
+    let a = find(&source,&start,0);
+    let b = find(&source,b"\n} : ",a);
+    if a >= b || b >= source.len() || (a > 0 && source[a-1] != 10) { return None; }
+    let end = find(&source,b"\n",b+1);
+    if end <= b || end > source.len() { return None; }
+    let block = copy(&source[a..end])?;
+    let target = render_one(b"c: \"@0@\"",&c)?;
+    let formal = render_one(b"lean: \"BitVec.@0@\"",&lean)?;
+    if find(&block,&target,0) == block.len() || find(&block,&formal,0) == block.len() { return None; }
+    Some(block)
+}
+
+pub fn report(source: &[u8], header: &[u8], prelude: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    let runtime = hex(&source);
+    let decls = hex(&header);
+    let sail = hex(&prelude);
+    if !equal(&runtime,b"d5770a018f6fe7b4dae2eea68c1bbd807b1f3176009d91df33adc9f442bacb52") ||
+       !equal(&decls,b"59fe021abb80ec89b166001569e13f00fee5d5db0619f028ce946b5520144b46") ||
+       !equal(&sail,b"933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2") { return None; }
+    if find(&header,b"typedef int64_t mach_int;",0) == header.len() ||
+       find(&header,b"typedef mpz_t sail_int;",0) == header.len() ||
+       find(&header,b"typedef uint64_t fbits;",0) == header.len() { return None; }
+
+    let names = b"safe_rshift|CONVERT_OF(lbits, fbits)|sail_unsigned|sail_signed|CONVERT_OF(mach_int, sail_int)|CONVERT_OF(sail_int, mach_int)|shl_int|shl_mach_int|add_int";
+    let mut helpers: Vec<u8> = vec_new();
+    for i in 0usize..9 {
+        let part = column(&names,i,124)?;
+        let key = copy(&names[part.start..part.end])?;
+        let text = definition(&source,&key)?;
+        add(&mut helpers,&key,&text,true)?;
+    }
+    let signed = external(&prelude,b"SInt",b"sail_signed",b"toInt")?;
+    let unsigned = external(&prelude,b"UInt",b"sail_unsigned",b"toNat")?;
+    add(&mut helpers,b"SInt",&signed,true)?;
+    add(&mut helpers,b"UInt",&unsigned,true)?;
+    let functions = object(&helpers)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"source",&runtime,true)?;
+    add(&mut members,b"header",&decls,true)?;
+    add(&mut members,b"prelude",&sail,true)?;
+    add(&mut members,b"functions",&functions,false)?;
+    let data = object(&members)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

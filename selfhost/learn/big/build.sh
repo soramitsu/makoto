@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile the trial worker, planner, inspector, live search or tests.
+# Compile the trial worker, planner, inspectors, live search or tests.
 set -eu
 if [ "${3:-}" = search-locked ]; then
     [ "$#" -eq 6 ] || [ "$#" -eq 7 ] || exit 2
@@ -25,6 +25,12 @@ case $mode in
         standard="$json" ;;
     inspect)
         entry=$learn/big/inspect.mkt
+        standard="$json fs" ;;
+    checked-tests)
+        entry=$learn/big/checked_candidate_tests.mkt
+        standard='bytes utf8 decimal json json_string json_value json_text signed_decimal big_bits' ;;
+    trace|trace-tests)
+        entry=$learn/inspect/main.mkt
         standard="$json fs" ;;
     layout)
         entry=$learn/big/layout.mkt
@@ -78,12 +84,16 @@ elif [ "$mode" = search-locked ]; then
 else
     cp "$entry" "$tmp/main.mkt"
 fi
+if [ "$mode" = trace-tests ]; then
+    cat "$learn/inspect/tests.mkt" >> "$tmp/main.mkt"
+fi
 modules=$(sed -n 's/^mod \([a-z_][a-z_0-9]*\);$/\1/p' "$tmp/main.mkt")
 for name in $modules; do
     case $mode:$name in
         layout*:lex|layout*:tokens|layout*:number|layout*:emit|layout*:modules|layout*:symbols)
             file=$sources/$name.mkt
             cp "$sources/$name.spec.mkt" "$tmp/" ;;
+        trace*:observations) file=$learn/inspect/observations.mkt ;;
         search*:journal) file=$learn/big/journal.mkt ;;
         *:journal) file=$learn/big/count.mkt ;;
         search*:score) file=$learn/big/lesson.mkt ;;
@@ -221,6 +231,14 @@ case $mode in
             cat "$fixture/checks.mkt" >> "$tmp/score.mkt"
         fi ;;
 esac
+# signed_decimal imports the packaged std::bigint and its companions.
+if [ "$mode" = checked-tests ]; then
+    for suffix in .mkt .spec.mkt .proof.mkt; do
+        cp "$root/std/bigint/src/bigint$suffix" "$tmp/__std_bigint$suffix"
+    done
+    { echo 'mod __std_bigint;'; cat "$entry"; } > "$tmp/main.mkt"
+    modules="__std_bigint $modules"
+fi
 # shellcheck disable=SC2086
 sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" \
     $standard -- $modules > "$tmp/input"

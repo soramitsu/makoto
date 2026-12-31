@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from subprocess import check_output as emit_core, run as check_mutation
+from subprocess import run as check_mutation
 import sys
 import tempfile
 
@@ -95,12 +95,22 @@ def module_path(module):
     return HERE / f"{module}.lean"
 
 
+REFINEMENT = "windows/refinement"
+
+
 def check_model(report):
-    for module in MODEL:
-        name = f"{module}.lean"
-        digest = hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-        if report.get("source_sha256", {}).get(name) != digest:
-            raise ValueError(f"{name} differs from the refinement report")
+    run_checker(REFINEMENT, ["model"], [encoded(report)], trailing=[HERE])
+
+
+def check_image(report, arch, name, binary, *, writer=False):
+    run_checker(REFINEMENT, ["writer" if writer else "entry", arch, name], [encoded(report), binary])
+
+
+def check_dependencies(label, log, *names):
+    try:
+        run_checker(REFINEMENT, ["transcript"], [encoded(dict(names=names, log=log))])
+    except ValueError as error:
+        raise ValueError(f"unexpected proof dependencies for {label}") from error
 
 
 def prepare_toolchain(directory):
@@ -177,9 +187,8 @@ def read_inputs(directory, jobs):
     def check(module):
         source = (HERE / f"{module}.lean").read_text(encoding="utf-8")
         log = compile_module(directory, module, source)
-        expected = [axioms(results[module])] if module in results else []
-        if log != expected:
-            raise ValueError(f"unexpected symbolic proof dependencies or output for {module}: {log}")
+        expected = [results[module]] if module in results else []
+        check_dependencies(module, log, *expected)
 
     for module in (*READ_MODEL, "PairExecution"):
         check(module)
@@ -212,25 +221,11 @@ def reference(kamotsu, name, core):
 
 
 def export_core(makotoc, directory, entries):
-    root = directory / "core"
-    root.mkdir()
-    env = dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off")
-    for writers, parent in ((False, HERE / "fixtures"), (True, ROOT / "examples")):
-        for name in receipt.core_plan(writers)["names"]:
-            package = parent / name
-            emitted = emit_core([makotoc.resolve(), "emit-core", package], cwd=package,
-                                env=env, stdin=subprocess.DEVNULL)
-            raw = run_checker(receipt.PROJECTION, ["--emitted", name], [encoded(entries), emitted])
-            (root / f"{name}.json").write_bytes(raw)
+    receipt.core_links("export", directory, entries, compiler=makotoc)
 
 
 def check_inventory(inputs, unsigned):
-    expected = {f"{name}.{suffix}" for name in FIXTURES for suffix in ("exe", "ofuda", "json")}
-    if not unsigned:
-        expected.add(receipt.MANIFEST)
-    files = list(inputs.iterdir())
-    if {p.name for p in files} != expected or any(p.is_symlink() or not p.is_file() for p in files):
-        raise ValueError("unexpected Windows input inventory for the selected provenance mode")
+    run_checker(REFINEMENT, ["local" if unsigned else "signed"], [], trailing=[inputs])
 
 
 def check_producer(args, inputs, arch):
@@ -332,8 +327,9 @@ def pair_sweep(argv):
     reference = None
     if args.report is not None:
         report = json.loads(args.report.read_bytes())
-        if report["architecture"] != args.arch or report["entries"]["pair"]["artifact"] != artifact:
-            raise ValueError("pair executable differs from the refinement report")
+        check_image(report, args.arch, "pair", binary)
+        if report["entries"]["pair"]["artifact"] != artifact:
+            raise ValueError("pair projection differs from the refinement report")
         check_model(report)
         if args.core_runner:
             reference = subprocess.check_output([args.core_runner.resolve(), "--suite", args.report.resolve()],
@@ -484,12 +480,6 @@ def check_reader_archive(directory, inputs, arch, origin, toolchain):
     return raw, entry["goals"], digest.decode()
 
 
-def reader_proofs(paths, bound):
-    request = encoded(dict(paths=paths, bound=bound))
-    modules = json.loads(run_checker(READER, ["plan"], [request]))
-    return modules["parts"], modules["proof"]
-
-
 def replay_reader(directory, arch, image, raw, bound, jobs, controls=False):
     code = reader_input(arch, image, raw, bound)
     prepare_toolchain(directory)
@@ -557,7 +547,142 @@ def reader(argv):
             reader_archive(Path(tmp), args.arch, image, raw, entry, origin, output=args.output)
 
 
+# Makoto supplies ordered batches of source modules and expected Lean
+# declarations. Only this host invokes the pinned process tools.
+SCHEDULES = "windows/write_sources"
+
+
+def schedule(mode, **fields):
+    data = json.dumps(dict(mode=mode, **fields), separators=(",", ":")).encode()
+    return json.loads(run_checker(SCHEDULES, [], [data]))
+
+
+def schedule_controls(arch, inputs, graphs):
+    run_checker("windows/comparison", ["graphs"], [encoded(graphs)])
+    proposals = {n: parsed_image(arch, receipt.parse_image(inputs[n], arch)) for n in ("octet", "pair")}
+    requests = schedule("requests", arch=arch, parsed=proposals, graphs=graphs)
+    sources = {}
+    for name, request in requests.items():
+        if "kind" in request:
+            template = (HERE / "comparison" / (request["kind"] + ".lean.in")).read_bytes()
+            source = template if request["kind"] == "Octet" else run_checker(
+                "windows/comparison", ["render"], [encoded(request), template])
+            sources[name] = source.decode()
+        else:
+            source = run_checker("windows/pair_sources", [], [encoded(request)])
+            sources[name] = source.decode() if request["task"] == "coverage" else json.loads(source)
+    return schedule("waves", sources=sources)
+
+
+def compile_enumerator(directory, plan, main):
+    env = dict(os.environ, LEAN_PATH=str(directory))
+    files = []
+    entry = plan["generator"]
+    for name in (*plan["model"], entry):
+        text = main if name == entry else module_path(name).read_text(encoding="utf-8")
+        write_module(directory, name, text)
+        files.append(f"{name}.c")
+        subprocess.run(["lean", "-j", "2", "-c", files[-1], "-o", f"{name}.olean", f"{name}.lean"],
+                       cwd=directory, env=env, check=True)
+        if name not in (entry, "WriteGenerator", "DiagnosticGenerator"):
+            subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
+    return compile_c_tool(directory, env, files, "writer")
+
+
+def schedule_replay(args, kind, directory):
+    raw = args.report.read_bytes()
+    report = json.loads(raw)
+    writers = kind == "writes"
+    plan = schedule("plan", kind=kind)
+    check_model(report)
+    inputs = {}
+    for name in plan["inputs"]:
+        binary = (args.inputs / f"{name}.exe").read_bytes()
+        check_image(report, args.arch, name, binary, writer=writers)
+        receipt.parse_image(binary, args.arch)
+        inputs[name] = binary
+    parent = report["entries"]
+    programs = receipt.core_programs(args.report.parent, parent, writers=writers)
+    prepared = schedule("prepare", arch=args.arch, kind=kind, entries=parent,
+                        images={n: data.hex() for n, data in inputs.items()})
+    prepare_toolchain(directory)
+    tool = compile_enumerator(directory, plan, prepared["main"])
+
+    def compile_job(job):
+        module, source, expected = job
+        if source is None:
+            source = module_path(module).read_text(encoding="utf-8")
+        log = compile_module(directory, module, source)
+        if isinstance(expected, dict):
+            receipt.check_proof_log(expected["stage"], expected["name"], log)
+        elif log or expected:
+            check_dependencies(module, log, *expected)
+
+    entries, graphs = {}, {}
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        def replay(waves):
+            for wave in waves:
+                list(pool.map(compile_job, wave))
+
+        for name in plan["before"]:
+            compile_job((name, None, []))
+        for case, table in prepared["tables"].items():
+            lines = subprocess.check_output([tool, case, *plan["argv"]], cwd=directory, encoding="utf-8")
+            frames, links = schedule("parse", lines=lines.splitlines())
+            checked = schedule("table", **table, frames=frames, links=links)
+            entry = checked["entry"]
+            print(f"{args.arch} {case}: {entry['frames']} frames, {entry['responses']} responses", flush=True)
+            replay(checked["waves"])
+            entries[case] = entry
+            if not writers:
+                graphs[case] = frames, links
+            print(f"{args.arch} {case} replayed in kernel", flush=True)
+        if writers:
+            for name in plan["after"]:
+                compile_job((name, None, []))
+            for job in prepared["outputs"]:
+                compile_job(job)
+            replay([prepared["mixed"]])
+        else:
+            replay(schedule_controls(args.arch, inputs, graphs))
+    core = receipt.core_plan(writers)
+    releases = {name: receipt.proof_source("release", name, receipt.read_core(args.report.parent, parent, name))
+                for name in core["release"]}
+    for job in schedule("proofs", kind=kind, core=core, programs=programs, releases=releases):
+        compile_job(job)
+    contract_controls(directory, args.report.parent, parent, writers=writers)
+    request = dict(mode="report", kind=kind, arch=args.arch, entries=entries, core=core,
+                   directory=directory.as_posix())
+    return run_checker(SCHEDULES, [], [json.dumps(request, separators=(",", ":")).encode(), raw])
+
+
+def run_schedules(args, kind):
+    with tempfile.TemporaryDirectory(prefix="windows-writers-") as tmp:
+        directory = Path(tmp)
+        results = schedule_replay(args, kind, directory)
+        args.output.mkdir(parents=True)
+        shutil.copyfile(directory / "lean-toolchain", args.output / "lean-toolchain")
+        for path in directory.glob("*.lean"):
+            shutil.copyfile(path, args.output / path.name)
+        (args.output / "results.json").write_bytes(results)
+
+
+def schedules(kind, argv):
+    parser = argparse.ArgumentParser(description="Check linked Windows write schedules against Lean.")
+    parser.add_argument("arch", choices=receipt.MACHINES)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args(argv)
+    if args.jobs < 1 or args.output.exists():
+        parser.error("use a positive --jobs and a new output directory")
+    run_schedules(args, kind)
+
+
 def main():
+    if sys.argv[1:2] in (["writes"], ["diagnostics"]):
+        return schedules(sys.argv[1], sys.argv[2:])
     if sys.argv[1:2] == ["reader"]:
         return reader(sys.argv[2:])
     if sys.argv[1:2] == ["contracts"]:

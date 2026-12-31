@@ -8,7 +8,6 @@ usage() {
     exit "$1"
 }
 kamotsu=${KAMOTSU:-kamotsu}
-python=${PYTHON:-python3}
 prior='' digest='' image='' core='' program='' standard='' short='' build='' out='' checkout='' rlib='' strict=0
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -86,7 +85,7 @@ done
 for input in prior.library library program; do
     binary=candidate
     if [ "$input" = prior.library ]; then binary=original; fi
-    "$python" -IB "$here/encoder/engines.py" obligation "$tmp/$binary" \
+    sh "$here/encoder/observe.sh" "$binder" obligation "$tmp/$binary" \
         "$tmp/$input.info" "$tmp/$input" "$tmp/$input.goal"
 done
 {

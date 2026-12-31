@@ -1,0 +1,172 @@
+// A single mask represents each conjunction. Keep a separate flag
+// for a contradiction on fixed bits and for a test on free bits.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Predicate {
+    mask: u64,
+    value: u64,
+    impossible: bool,
+    tag: u64,
+    extra: bool,
+}
+
+fn registers() -> u64 {
+    (31u64 << 16) | (31u64 << 5) | 31u64
+}
+
+fn predicate(doc: &[u8], pos: usize, tag: u64, extra: bool) -> Option<Predicate> uses alloc {
+    let tests = array_offsets(&doc,pos)?;
+    let mut mask = 0u64;
+    let mut value = 0u64;
+    let mut impossible = false;
+    let fixed = 4294967295u64 ^ registers();
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let test = array_offsets(&doc,tests[i])?;
+        if test.len() != 3 { return None; }
+        let lo = unsigned(&doc,test[0])?;
+        let w = unsigned(&doc,test[1])?;
+        let val = unsigned(&doc,test[2])?;
+        let width = if w == 0 { 32u64 } else { w };
+        if lo > 31 || width > 32 || width+lo > 32 { return None; }
+        let max = (1u64 <<% (width as u32)) -% 1;
+        if val > max { return None; }
+        let part = max <<% (lo as u32);
+        let bits = val <<% (lo as u32);
+        if ((value ^ bits) & mask & part & fixed) != 0 { impossible = true; }
+        mask = mask | part;
+        value = value | bits;
+    }
+    Some(Predicate { mask:mask,value:value,impossible:impossible,tag:tag,extra:extra })
+}
+
+fn parse(doc: &[u8], pos: usize, root: bool) -> Option<Predicate> uses alloc {
+    if root {
+        let parts = array_offsets(&doc,pos)?;
+        if parts.len() != 2 { return None; }
+        let name = string(&doc,parts[1])?;
+        return predicate(&doc,parts[0],1,!equal(&name,b"A64_LoadStore"));
+    }
+    let row = index(&doc,pos)?;
+    let nested = boolean(&doc,get(&row,b"nested")?)?;
+    let avoid = array_offsets(&doc,get(&row,b"avoid")?)?;
+    let invalid = array_offsets(&doc,get(&row,b"invalid")?)?;
+    let tag = unsigned(&doc,get(&row,b"tag")?)?;
+    predicate(&doc,get(&row,b"need")?,tag,nested || avoid.len() != 0 || invalid.len() != 0)
+}
+
+fn table(doc: &[u8], root: bool) -> Option<Vec<Predicate>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out: Vec<Predicate> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pred = parse(&doc,rows[i],root)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,pred);
+    }
+    Some(out)
+}
+
+// An earlier predicate with an undecided register bit may change the
+// first match. Fail even if a later unconditional row has the right tag.
+fn first(rows: &[Predicate], word: u64, see: u64) -> Option<u64> {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let mask = rows[i].mask;
+        let fixed = mask & (4294967295u64 ^ registers());
+        if rows[i].tag > see && !rows[i].impossible && ((word ^ rows[i].value) & fixed) == 0 {
+            if rows[i].extra || (mask & registers()) != 0 { return None; }
+            return Some(rows[i].tag);
+        }
+    }
+    None
+}
+
+fn tags(doc: &[u8]) -> Option<[u64;64]> uses alloc {
+    let selectors = array_offsets(&doc,0)?;
+    if selectors.len() != 40 { return None; }
+    let mut out = [0u64;64];
+    for i in 0usize..40 {
+        if i >= selectors.len() { return None; }
+        let row = array_offsets(&doc,selectors[i])?;
+        if row.len() != 3 { return None; }
+        let k = unsigned(&doc,row[0])?;
+        let o = unsigned(&doc,row[1])?;
+        let tag = unsigned(&doc,row[2])?;
+        if k > 3 || o > 15 || (k > 1 && o > 3) || tag == 0 { return None; }
+        let id = (k*16+o) as usize;
+        if id >= 64 || out[id] != 0 { return None; }
+        out[id] = tag;
+    }
+    Some(out)
+}
+
+fn comma(out: &mut Writer, x: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,x);
+}
+
+pub fn paths(root: &[u8], rows: &[u8], selectors: &[u8], opcodes: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || rows.len() == 0 || opcodes.len() == 0 { return None; }
+    let routes = table(&root,true)?;
+    let loads = table(&rows,false)?;
+    let ids = tags(&selectors)?;
+    let ops = array_offsets(&opcodes,0)?;
+    if ops.len() != 480 { return None; }
+    let mut seen = [0u64;480];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..480 {
+        if i >= ops.len() { return None; }
+        let op = array_offsets(&opcodes,ops[i])?;
+        if op.len() != 5 { return None; }
+        let k = unsigned(&opcodes,op[0])?;
+        let o = unsigned(&opcodes,op[1])?;
+        let stage = unsigned(&opcodes,op[2])?;
+        let width = unsigned(&opcodes,op[3])?;
+        let word = unsigned(&opcodes,op[4])?;
+        if k > 3 || o > 15 || (k > 1 && o > 3) || stage > 2 || width > 3 ||
+           word > 4294967295 || (word & registers()) != 0 { return None; }
+        for j in 0usize..i {
+            if j >= 480 || seen[j] == word { return None; }
+        }
+        seen[i] = word;
+        if first(&routes,word,0)? != 1 { return None; }
+        let tag = first(&loads,word,0)?;
+        let id = (k*16+o) as usize;
+        if id >= 64 { return None; }
+        let expected = ids[id];
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,k);
+        comma(&mut out,o);
+        comma(&mut out,stage);
+        comma(&mut out,width);
+        comma(&mut out,word);
+        put(&mut out,b",[");
+        number(&mut out,tag);
+        if k >= 2 {
+            let retry = ((3-k)*16+stage*4+o) as usize;
+            if retry >= 64 || ((word >> 22) & 3) != 3 || tag != ids[retry] { return None; }
+            if width == 0 {
+                if first(&loads,word,tag)? != expected { return None; }
+                comma(&mut out,expected);
+            }
+        } else if tag != expected { return None; }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

@@ -1,0 +1,97 @@
+// Interpret the lock independently of the verifier's Ofuda reader.
+// Format 1 pins compiler 0.1.0 even for a 0.2.0 language release.
+use tomlv1_tree::Node;
+use tomlv1_read::get;
+use tomlv1_read::first;
+use tomlv1_read::next;
+use tomlv1_read::string_is;
+use tomlv1_read::ABSENT;
+use tomlv1_scan::RULES_08;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn exact_table(nodes: &[Node], table: usize, count: usize) -> bool {
+    if !tomlv1_read::is_table(&nodes,table) { return false; }
+    let mut at = first(&nodes,table);
+    for i in 0usize..count {
+        if at == ABSENT { return false; }
+        at = next(&nodes,at);
+    }
+    at == ABSENT
+}
+
+fn text_fields(lock: &[u8], nodes: &[Node], table: usize,
+               doc: &[u8], object: usize, keys: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&keys,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&keys,rows[i])?;
+        let value = string(&doc,field(&doc,object,&key))?;
+        let node = get(&lock,&nodes,table,&key);
+        if !string_is(&lock,&nodes,node,&value) { return None; }
+    }
+    Some(())
+}
+
+fn chain(lock: &[u8], nodes: &[Node], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = get(&lock,&nodes,0,b"toolchain");
+    let compiler = get(&lock,&nodes,table,b"makoto");
+    if !exact_table(&nodes,table,8) || !string_is(&lock,&nodes,compiler,b"0.1.0") { return None; }
+    let tool = field(&doc,0,b"toolchain");
+    let keys = b"[\"build\",\"prelude\",\"proof_library\",\"portfolio\",\"saniwa_profile\"]";
+    text_fields(&lock,&nodes,table,&doc,tool,&keys)?;
+
+    // Rules are integers in both formats. A quoted number is a different value.
+    let rules = tomlv1_read::integer(&lock,&nodes,get(&lock,&nodes,table,b"ukehi_rules"))?;
+    let version = std::json_value::signed(&doc,field(&doc,tool,b"ukehi_rules"))?;
+    if (rules != 1 && rules != 2) || rules != version { return None; }
+
+    // Compare the complete nested identity, including the kernel's own build.
+    let kernel = get(&lock,&nodes,table,b"kernel");
+    let identity = field(&doc,tool,b"kernel");
+    let fields = std::json_value::member_offsets(&doc,identity)?;
+    if !exact_table(&nodes,kernel,3) || fields.len() != 3 { return None; }
+    text_fields(&lock,&nodes,kernel,&doc,identity,b"[\"name\",\"version\",\"build\"]")?;
+    let portfolio = string(&doc,field(&doc,tool,b"portfolio"))?;
+    std::bytes::concat(b"portfolio/",&portfolio)
+}
+
+pub fn validate(lock: &[u8], doc: &[u8]) -> Option<()> {
+    if lock.len() == 0 || doc.len() == 0 { return None; }
+    let mut nodes:Vec<Node> = vec_new();
+    let report = tomlv1_doc::parse_vec(&lock,RULES_08,&mut nodes);
+    if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() { return None; }
+    let version = get(&lock,&nodes,0,b"lock");
+    if tomlv1_read::integer(&lock,&nodes,version)? != 1 { return None; }
+    let portfolio = chain(&lock,&nodes,&doc)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let mut ids = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,field(&doc,rows[i],b"id"))?;
+        let id = std::byte_pool::intern(&mut ids,&key)?;
+        if id != i { return None; }
+    }
+    let table = get(&lock,&nodes,0,b"obligation");
+    if !tomlv1_read::is_array(&nodes,table) { return None; }
+    let mut current = first(&nodes,table);
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if current == ABSENT || !tomlv1_read::is_table(&nodes,current) { return None; }
+        let name = get(&lock,&nodes,current,b"id");
+        let mut key:Vec<u8> = vec_new();
+        let ok = tomlv1_read::string_vec(&lock,&nodes,name,RULES_08,&mut key);
+        if !ok { return None; }
+        let pos = std::byte_pool::locate(&ids,&key)?;
+        let index = std::byte_pool::intern(&mut seen,&key)?;
+        if index != i || pos >= rows.len() { return None; }
+        let goal = string(&doc,field(&doc,rows[pos],b"goal"))?;
+        let value = get(&lock,&nodes,current,b"goal");
+        let method = get(&lock,&nodes,current,b"proof");
+        if !string_is(&lock,&nodes,value,&goal) || !string_is(&lock,&nodes,method,&portfolio) { return None; }
+        current = next(&nodes,current);
+    }
+    if current != ABSENT { return None; }
+    Some(())
+}

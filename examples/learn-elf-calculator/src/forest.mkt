@@ -1,0 +1,189 @@
+fn empty() -> chain::Forest {
+    chain::Forest { step: [0u64;4], count: 0,
+        left: [0usize;128], right: [0usize;128], channel: [0usize;128],
+        hops: [0usize;128], links: 0, group: [0usize;128], cap: 0, value: 0 }
+}
+
+// Look at all pairs. Visiting just the first pair with a given difference
+// would require a separate table. The short list itself is deduplicated.
+fn shortlist(xs: &[u64], steps: &mut [u64]) -> usize {
+    let mut hits = [0usize;32];
+    let mut used = 0usize;
+    for j in 1usize..xs.len() {
+        for i in 0usize..j {
+            let d = xs[j]-xs[i];
+            let mut seen = false;
+            for h in 0usize..used { if steps[h] == d { seen = true; break; } }
+            if seen { continue; }
+            let n = stride::edges(&xs,d);
+            if n < 3 { continue; }
+            let mut k = 0usize;
+            while k < used && (hits[k] > n || (hits[k] == n && steps[k] < d)) { k += 1; }
+            if k == 32 { continue; }
+            if used < 32 { used += 1; }
+            let mut r = used-1;
+            while r > k {
+                hits[r] = hits[r-1]; steps[r] = steps[r-1]; r -= 1;
+            }
+            hits[k] = n; steps[k] = d;
+        }
+    }
+    used
+}
+
+// Kruskal in hop order. Each merge saves one estimated ten-instruction
+// start at the cost of its hops. No target is charged twice in a cycle.
+fn connect(xs: &[u64], steps: &[u64]) -> chain::Forest {
+    let mut s = empty();
+    let mut degree = [0usize;128];
+    for i in 0usize..xs.len() { s.group[i] = i; }
+    s.count = steps.len();
+    for i in 0usize..s.count { s.step[i] = steps[i]; }
+    for hops in 1usize..5 {
+        for k in 0usize..s.count {
+            let delta = steps[k]*(hops as u64);
+            let mut i = 0usize;
+            for j in 1usize..xs.len() {
+                while i < j && xs[i]+delta < xs[j] { i += 1; }
+                if i == j || xs[i]+delta != xs[j] || s.group[i] == s.group[j] { continue; }
+                let u = s.group[i];
+                let v = s.group[j];
+                for m in 0usize..xs.len() { if s.group[m] == v { s.group[m] = u; } }
+                s.left[s.links] = i; s.right[s.links] = j;
+                s.channel[s.links] = k; s.hops[s.links] = hops;
+                degree[i] += 1; degree[j] += 1;
+                s.links += 1;
+                s.value += 10-hops;
+            }
+        }
+    }
+    // Keep the largest subtree for last. Each outstanding parent marks
+    // a descent into a subtree smaller than half the preceding one.
+    let mut peak = 0usize;
+    let mut length = xs.len();
+    while length > 1 { peak += 1; length = length/2; }
+    let mut branches = 1usize;
+    for i in 0usize..xs.len() { if degree[i] >= 3 { branches += 1; } }
+    if branches < peak { peak = branches; }
+    s.cap = 47-s.count-peak;
+    if s.cap > 43 { s.cap = 43; }
+    s
+}
+
+fn plan(xs: &[u64], budget: usize) -> chain::Forest {
+    let mut s = empty();
+    if xs.len() < 16 || xs.len() > 128 || xs[0] <= 4096 || budget == 0 || budget > 4 {
+        return s;
+    }
+    let mut steps = [0u64;32];
+    let n = shortlist(&xs,&mut steps);
+    let mut active = [0u64;4];
+    for k in 0usize..budget {
+        let mut pick = 0u64;
+        let mut best = s.value;
+        for i in 0usize..n {
+            if steps[i] == 0 { continue; }
+            active[k] = steps[i];
+            let alt = connect(&xs,&active[0..k+1]);
+            if alt.value > best { pick = steps[i]; best = alt.value; }
+        }
+        if pick == 0 || best < s.value+16 { break; }
+        active[k] = pick;
+        s = connect(&xs,&active[0..k+1]);
+        for i in 0usize..n { if steps[i] == pick { steps[i] = 0; } }
+    }
+    if s.links < 5 || s.links*6 < xs.len() { return empty(); }
+    s
+}
+
+fn sweep(start: &[u64], goals: &[u64], limit: u64, s: &chain::Forest,
+         out: &mut [u8]) -> Option<usize> uses alloc {
+    let hits = coverage::factors(&goals);
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut rows,32) || !vec_try_reserve(&mut costs,8) { return None; }
+    for i in 0usize..32 { vec_push(&mut rows,sprint::feature(i) as u128); }
+    let mut learner = pool::new(&rows,4);
+    let mut best = 4097usize;
+    let mut least = 0usize;
+    let mut high = 0usize;
+    let mut code = [0u8;16384];
+    for i in 0usize..8 {
+        let p = pool::next(&mut learner,&rows,&costs,least,high as u128)?;
+        let mut cost = 4097usize;
+        match chain::branched(&start,&goals,limit,p,&hits,&s,&mut code) {
+            None => {},
+            Some(bytes) => {
+                cost = links::checked(&start,&goals,limit,best,&mut code[0..bytes])?;
+                if cost < best {
+                    for j in 0usize..4*cost { out[j] = code[j]; }
+                    best = cost; least = i;
+                }
+            }
+        }
+        if cost > high { high = cost; }
+        vec_push(&mut costs,cost as u128);
+    }
+    if best == 4097 { return None; }
+    let score = rewrite::polish(&start,&goals,limit,&mut out[0..4*best])?;
+    if replay::score(&start,&goals,limit,&out[0..4*score]) != Some(score) { return None; }
+    Some(score)
+}
+
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, budget: usize, out: &mut [u8])
+        -> Option<usize> uses alloc {
+    if out.len() < 16384 || !replay::valid(&start,&goals,limit) || (budget != 1 && budget != 4) {
+        return None;
+    }
+    let s = plan(&goals,budget);
+    if s.count > 0 {
+        match sweep(&start,&goals,limit,&s,&mut out) {
+            Some(n) => { return Some(n); },
+            None => {}
+        }
+    }
+    let reply = scatter::solve(&start,&goals,limit,3,&mut out)?;
+    Some(reply[0])
+}
+
+#[test]
+fn components_and_bridges() {
+    let mut xs = [0u64;20];
+    for i in 0usize..20 { xs[i] = 10000+(i as u64)*29; }
+    let single = plan(&xs,1);
+    assert single.count == 1 && single.step[0] == 29;
+    assert single.links == 19 && single.value == 171;
+    let gapped = [5000u64,5017,5051,5119,5204];
+    let ds = [17u64];
+    let p = connect(&gapped,&ds);
+    assert p.links == 3 && p.value == 23;
+    assert p.group[0] == p.group[3] && p.group[0] != p.group[4];
+    for i in 0usize..20 { xs[i] = 7001+(1u64 << (i as u32)); }
+    assert plan(&xs,4).count == 0;
+    assert plan(&xs[0..15],1).count == 0;
+    assert plan(&xs,5).count == 0;
+}
+
+#[test]
+fn square_and_negative_controls() uses alloc {
+    let mut goals = [0u64;25];
+    for i in 0usize..25 {
+        goals[i] = 70001+((i%5) as u64)*37+((i/5) as u64)*1013;
+    }
+    let one = plan(&goals,1);
+    let multi = plan(&goals,4);
+    assert one.links == 20 && multi.links == 24 && multi.count == 2;
+    assert multi.value == 216 && multi.step[0] == 37 && multi.step[1] == 1013;
+    let mut code = [0u8;16384];
+    let full = [1u64;48];
+    let limit = goals[24];
+    let hits = coverage::factors(&goals);
+    assert chain::branched(&full,&goals,limit,8,&hits,&multi,&mut code) == None;
+    assert chain::branched(&full,&goals,limit-1,0,&hits,&multi,&mut code) == None;
+    assert solve(&full,&goals,limit,0,&mut code) == None;
+    assert solve(&full,&goals,limit,4,&mut code[0..4]) == None;
+    match sweep(&full,&goals,limit,&multi,&mut code) {
+        None => { assert false; },
+        Some(n) => { assert replay::score(&full,&goals,limit,&code[0..4*n]) == Some(n); }
+    }
+}

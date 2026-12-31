@@ -28,6 +28,8 @@ else:
 
 HEADER = "pair,case,order,arm,ns,rows,m,scheduled,collected,waived,p,qualifying,fees"
 ARMS = ("old-makoto", "old-rust", "stream-makoto", "stream-rust")
+# The Makoto driver keeps the schedule and compares its own reference.
+NATIVE = tuple(arm.replace("rust", "reference") for arm in ARMS)
 # Every arm occupies each position once. Each distinct directed adjacency
 # occurs exactly once within the four scheduled blocks.
 ORDERS = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
@@ -57,11 +59,13 @@ def _read(path, pairs):
     if lines[0] != HEADER or lines[-1] != "" or len(lines) != 4 * pairs + 2:
         raise ValueError("expected exact timing header, block count and final LF")
     suffix = list(map(str, (ROWS, *SUMS)))
-    clocks = {arm: [] for arm in ARMS}
-    positions = {arm: [[] for _ in ARMS] for arm in ARMS}
+    # The second scheduled arm names the control. Every row must agree.
+    arms = NATIVE if ",old-reference," in lines[2] else ARMS
+    clocks = {arm: [] for arm in arms}
+    positions = {arm: [[] for _ in arms] for arm in arms}
     for index, line in enumerate(lines[1:-1]):
         pair, order = divmod(index, 4)
-        arm = ARMS[ORDERS[pair % 4][order]]
+        arm = arms[ORDERS[pair % 4][order]]
         cells = line.split(",")
         if len(cells) != 13 or cells[:4] != [str(pair), "retail", str(order), arm]:
             raise ValueError(f"wrong timing schedule at block {pair}, position {order}")
@@ -101,6 +105,14 @@ def _comparison(clocks, baseline, candidate):
     }
 
 
+def _comparisons(clocks):
+    if "old-rust" in clocks:
+        return {name: _comparison(clocks, *duo) for name, duo in COMPARISONS.items()}
+    return {name.replace("rust", "reference"):
+            _comparison(clocks, *(arm.replace("rust", "reference") for arm in duo))
+            for name, duo in COMPARISONS.items()}
+
+
 def analyze(path, pairs):
     """Validate the entire schedule and each answer before reporting timings."""
     digest, clocks, positions = _read(path, pairs)
@@ -116,7 +128,7 @@ def analyze(path, pairs):
     return {
         "case": "retail", "rows": ROWS, "pairs": pairs, "sums": list(SUMS),
         "sha256": digest, "arms": arms,
-        "comparisons": {name: _comparison(clocks, *duo) for name, duo in COMPARISONS.items()},
+        "comparisons": _comparisons(clocks),
     }
 
 

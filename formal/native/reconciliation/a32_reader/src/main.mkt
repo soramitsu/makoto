@@ -987,8 +987,45 @@ fn arithmetic(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// The nine block definitions occur in builtins.sail and v8_base.sail.
+// Bit and IsZero are single lines in the prelude. A declaration in a
+// different file, a duplicate or an ambiguous name cannot fill a slot.
+fn sources(base: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let keys = [copy(b"Shift")?,copy(b"Shift_C")?,copy(b"LSL_C")?,copy(b"LSR_C")?,
+                copy(b"ASR_C")?,copy(b"ROR_C")?,copy(b"RRX_C")?,copy(b"AddWithCarry")?,
+                copy(b"IsZeroBit")?,copy(b"Bit")?,copy(b"IsZero")?];
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..11 {
+        let label = std::bytes::concat(b"function ",&keys[i])?;
+        let body = if i < 9 {
+            std::source_text::unique_declaration(&base,&label,true)?
+        } else {
+            std::source_text::unique_declaration(&prelude,&label,false)?
+        };
+        if label.len() >= body.len() { return None; }
+        if i < 9 {
+            let eq = find(&body,b"=",0);
+            if body[label.len()] != 32 || eq <= label.len()+1 || eq >= body.len() ||
+               !starts_with(&body[eq-1..body.len()],b" = {") { return None; }
+        } else if body[label.len()] != 40 { return None; }
+        let name = encode_ascii(&keys[i])?;
+        let value = encode_ascii(&body)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        put(&mut out,b":");
+        put(&mut out,&value);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
     let raw = read_argument(2,16777216)?;
+    if equal(&mode,b"sources") {
+        let prelude = read_argument(3,1048576)?;
+        return sources(&raw,&prelude);
+    }
     if equal(&mode,b"prepare") { return prepare(&raw); }
     let doc = compact(&raw)?;
     if !unique_names(&doc) { return None; }

@@ -14,6 +14,8 @@ struct Pen {
     mark: usize,
     // Whether a form in the layout did not fit its statement.
     misfit: bool,
+    // The local that counts for the innermost loop, or NONE.
+    counter: usize,
 }
 
 fn top(ty: usize) uses io {
@@ -660,7 +662,7 @@ fn begin_list(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
     print_str("list_");
     ctext::target(&s, &c, &y, f, l);
     print_str("[");
-    extent(&c, ty);
+    ctext::extent(&c, ty);
     print_str("] = {0};\n");
     type_name(&c, ty);
     ctext::target(&s, &c, &y, f, l);
@@ -669,11 +671,6 @@ fn begin_list(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
     print_str(",");
     print_uint(core::array_length(&c, ty) as u64);
     print_str("};\n");
-}
-
-// C has no arrays without elements.
-fn extent(c: &Core, ty: usize) uses io {
-    if core::array_length(&c, ty) == 0 { print_str("1"); } else { print_uint(core::array_length(&c, ty) as u64); }
 }
 
 fn fill(s: &[u8], c: &Core, y: &Layout, f: usize, k: usize) uses io {
@@ -716,7 +713,7 @@ fn array(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses
         type_name(&c, e);
         buffer(&s, &c, f, l);
         print_str("[");
-        extent(&c, ty);
+        ctext::extent(&c, ty);
         print_str("];\nmemcpy(");
         buffer(&s, &c, f, l);
         print_str(",");
@@ -748,7 +745,7 @@ fn array(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses
         return;
     }
     print_str("[");
-    extent(&c, ty);
+    ctext::extent(&c, ty);
     print_str("] = {0};\n");
     // A literal element is written in place of its temporary.
     let source = layout::result_of(&y, x);
@@ -842,6 +839,9 @@ fn block(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, b: usize) uses
             print_str(";\n");
             x = store;
             at += 1;
+        } else if layout::form(&y, x) == layout::HIDDEN {
+            let k = pen.counter;
+            if !counting(&c, &y, k, x) { pen.misfit = true; }
         } else { statement(&s, &c, &y, &mut pen, f, x); }
         x = core::next(&c, x);
         at += 1;
@@ -907,6 +907,12 @@ fn call(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
     let target = core::callee(&c, x);
     let l = core::dst(&c, x);
     let count = core::arg_count(&c, x);
+    if target == core::VEC_NEW && !core::is_temp(&c, f, l) {
+        type_name(&c, core::local_type(&c, f, l));
+        ctext::variable(&s, &c, f, l);
+        print_str(" = {0};\n");
+        return;
+    }
     if l != NONE {
         define(&s, &c, &y, f, l);
         print_str(" = ");
@@ -999,6 +1005,65 @@ fn select(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) use
     print_str("}\n");
 }
 
+// The local that an operand copies, or NONE.
+fn copied(c: &Core, o: usize) -> usize {
+    if o == NONE || core::operand_kind(&c, o) != core::COPY { return NONE; }
+    return core::operand_local(&c, o);
+}
+
+// Whether a hidden statement has a part in counting: it starts the loop
+// after it, or it adds one to the local that counts.
+fn counting(c: &Core, y: &Layout, k: usize, x: usize) -> bool {
+    let after = core::next(&c, x);
+    if core::kind(&c, x) == core::ASSIGN { return core::dst(&c, x) == k && core::place(&c, x) == NONE; }
+    if core::kind(&c, x) != core::LET || after == NONE { return false; }
+    if core::rvalue(&c, x) == core::BINARY {
+        return core::op(&c, x) == core::ADD_WRAP && copied(&c, core::lhs(&c, x)) == k
+            && core::kind(&c, after) == core::ASSIGN && copied(&c, core::src(&c, after)) == core::dst(&c, x)
+            && layout::form(&y, after) == layout::HIDDEN;
+    }
+    if core::rvalue(&c, x) != core::USE { return false; }
+    if copied(&c, core::lhs(&c, x)) != NONE { return core::kind(&c, after) == core::WHILE && layout::result_of(&y, after) == x; }
+    return core::operand_value(&c, core::lhs(&c, x)) == 1 && core::kind(&c, after) == core::LET
+        && core::rvalue(&c, after) == core::BINARY && copied(&c, core::rhs(&c, after)) == core::dst(&c, x)
+        && layout::form(&y, after) == layout::HIDDEN;
+}
+
+// A loop over a range. Its test is the only statement of the head.
+fn count(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let start = layout::result_of(&y, x);
+    let test = core::block_first(&c, core::head(&c, x));
+    if start >= x || test == NONE || core::next(&c, test) != NONE || core::kind(&c, start) != core::LET || core::kind(&c, test) != core::LET {
+        pen.misfit = true;
+        return;
+    }
+    let k = core::dst(&c, start);
+    if core::rvalue(&c, test) != core::BINARY || core::op(&c, test) != core::LT || copied(&c, core::lhs(&c, test)) != k
+        || copied(&c, core::cond(&c, x)) != core::dst(&c, test) || core::measure(&c, x) != NONE {
+        pen.misfit = true;
+        return;
+    }
+    print_str("for(");
+    type_name(&c, core::local_type(&c, f, k));
+    ctext::variable(&s, &c, f, k);
+    print_str("=");
+    operand(&s, &c, &y, f, core::lhs(&c, start));
+    print_str(";;");
+    ctext::variable(&s, &c, f, k);
+    print_str("++){\n");
+    clauses(&s, &c, &y, f, core::invariants_first(&c, x), core::invariants_count(&c, x));
+    print_str("if(");
+    ctext::variable(&s, &c, f, k);
+    print_str(">=");
+    operand(&s, &c, &y, f, core::rhs(&c, test));
+    print_str(")break;\n");
+    let outer = pen.counter;
+    pen.counter = k;
+    block(&s, &c, &y, &mut pen, f, core::body(&c, x));
+    pen.counter = outer;
+    print_str("}\n");
+}
+
 fn repeat(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
     print_str("{ m_bool entered = 0; m_z previous = {0};\nfor (;;) {\n");
     clauses(&s, &c, &y, f, core::invariants_first(&c, x), core::invariants_count(&c, x));
@@ -1014,7 +1079,10 @@ fn repeat(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) use
     print_str("if (!");
     operand(&s, &c, &y, f, core::cond(&c, x));
     print_str(") break;\n");
+    let outer = pen.counter;
+    pen.counter = NONE;
     block(&s, &c, &y, &mut pen, f, core::body(&c, x));
+    pen.counter = outer;
     print_str("}\n}\n");
 }
 
@@ -1029,7 +1097,12 @@ fn statement(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) 
     }
     else if what == core::CALL { call(&s, &c, &y, f, x); }
     else if what == core::IF { branch(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::WHILE && layout::form(&y, x) == layout::COUNTS { count(&s, &c, &y, &mut pen, f, x); }
     else if what == core::WHILE { repeat(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::BREAK || what == core::CONTINUE {
+        if core::depth(&c, x) != 0 { pen.misfit = true; }
+        if what == core::BREAK { print_str("break;\n"); } else { print_str("continue;\n"); }
+    }
     else if what == core::BOUNDS || what == core::RANGE_CHECK { checks(&s, &c, &y, &mut pen, f, x); }
     else if what == core::SWITCH { select(&s, &c, &y, &mut pen, f, x); }
     else if what == core::DROP { free(&s, &c, f, core::root(&c, core::place(&c, x))); }
@@ -1196,7 +1269,7 @@ pub fn program(s: &[u8], c: &Core, y: &Layout) -> bool uses io {
         print_str(";\n");
         f += 1;
     }
-    let mut pen = Pen { mark: 0, misfit: false };
+    let mut pen = Pen { mark: 0, misfit: false, counter: NONE };
     f = core::INTRINSICS;
     while f < count
         decreases count - f

@@ -1,4 +1,4 @@
-use std::cnf::satisfied;
+use std::cnf::satisfied_words;
 use std::json::field;
 use std::json_value::array_offsets;
 use std::json_value::boolean;
@@ -7,7 +7,7 @@ use std::json_value::unsigned;
 use std::json_text::compact;
 use std::json_object::unique_names;
 
-fn literals(doc: &[u8], pos: usize, out: &mut Vec<i64>) -> Option<()> uses alloc {
+fn literals(doc: &[u8], pos: usize, out: &mut Vec<u64>) -> Option<()> uses alloc {
     let terms = array_offsets(&doc,pos)?;
     for i in 0usize..terms.len() {
         if i >= terms.len() { return None; }
@@ -15,14 +15,14 @@ fn literals(doc: &[u8], pos: usize, out: &mut Vec<i64>) -> Option<()> uses alloc
         if lit == 0 { return None; }
         let ok = vec_try_reserve(&mut out,1);
         if !ok { return None; }
-        vec_push(&mut out,lit);
+        vec_push(&mut out,lit as% u64);
     }
     Some(())
 }
 
-fn formula(doc: &[u8], pos: usize) -> Option<Vec<i64>> uses alloc {
+fn formula(doc: &[u8], pos: usize) -> Option<Vec<u64>> uses alloc {
     let clauses = array_offsets(&doc,pos)?;
-    let mut out: Vec<i64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
     for i in 0usize..clauses.len() {
         if i >= clauses.len() { return None; }
         literals(&doc,clauses[i],&mut out)?;
@@ -47,8 +47,7 @@ fn relations(doc: &[u8]) -> Option<()> uses alloc {
         let b = signed(&doc,row[1])?;
         let xor = boolean(&doc,row[2])?;
         if (a != -2 && a != 2) || (b != -3 && b != 3) || signed(&doc,row[3])? != 4 { return None; }
-        let key = (if xor { 4usize } else { 0usize }) + (if a > 0 { 2usize } else { 0usize })
-            + (if b > 0 { 1usize } else { 0usize });
+        let key = 4*flag(xor) + 2*flag(a > 0) + flag(b > 0);
         if key >= 8 || seen[key] { return None; }
         seen[key] = true;
         let clauses = formula(&doc,row[4])?;
@@ -58,34 +57,36 @@ fn relations(doc: &[u8]) -> Option<()> uses alloc {
             let w = (j & 4) != 0;
             let expected = if xor { u != v } else { u && v };
             let facts = [true,u == (a > 0),v == (b > 0),w];
-            if satisfied(&facts,&clauses)? != (expected == w) { return None; }
+            if satisfied_words(&facts,&clauses)? != (expected == w) { return None; }
         }
     }
     Some(())
 }
 
+#[derive(Copy)]
 struct Gate {
     a: i64,
     b: i64,
     xor: bool,
 }
 
-struct Signal {
-    bits: Vec<i64>,
+struct Signals {
+    bits: Vec<u64>,
+    ends: Vec<usize>,
 }
 
-fn signals(doc: &[u8], name: &[u8]) -> Option<Vec<Signal>> uses alloc {
+fn signals(doc: &[u8], name: &[u8]) -> Option<Signals> uses alloc {
     let rows = array_offsets(&doc,field(&doc,0,&name))?;
-    let mut words: Vec<Signal> = vec_new();
+    let mut bits: Vec<u64> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        let mut bits: Vec<i64> = vec_new();
         literals(&doc,rows[i],&mut bits)?;
-        let ok = vec_try_reserve(&mut words,1);
+        let ok = vec_try_reserve(&mut ends,1);
         if !ok { return None; }
-        vec_push(&mut words,Signal { bits:bits });
+        vec_push(&mut ends,bits.len());
     }
-    Some(words)
+    Some(Signals { bits:bits, ends:ends })
 }
 
 fn network(doc: &[u8]) -> Option<Vec<Gate>> uses alloc {
@@ -119,13 +120,18 @@ fn bit(values: &[bool], lit: i64) -> Option<bool> {
     Some(values[index] == (lit > 0))
 }
 
-fn read(values: &[bool], word: &[i64]) -> Option<usize> {
-    if word.len() == 0 || word.len() > 6 { return None; }
+fn read(values: &[bool], words: &Signals, k: usize) -> Option<usize> {
+    if k >= words.ends.len() { return None; }
+    let start = if k == 0 { 0usize } else { words.ends[k-1] };
+    let end = words.ends[k];
+    if end <= start || end > words.bits.len() || end-start > 6 { return None; }
     let mut n = 0usize;
     let weights = [1usize,2,4,8,16,32];
-    for i in 0usize..word.len() {
-        if i >= 6 { return None; }
-        if bit(&values,word[i])? { n = n | weights[i]; }
+    for i in 0usize..end-start {
+        if i >= 6 || i >= end-start { return None; }
+        let literal = words.bits[start+i] as% i64;
+        let set = bit(&values,literal)?;
+        if set { n = n | weights[i]; }
     }
     Some(n)
 }
@@ -134,9 +140,9 @@ fn flag(value: bool) -> usize {
     if value { 1usize } else { 0usize }
 }
 
-fn check(x: usize, y: usize, gates: &[Gate], clauses: &[i64], inputs: &[Signal], outputs: &[Signal])
+fn check(x: usize, y: usize, gates: &[Gate], clauses: &[u64], inputs: &Signals, outputs: &Signals)
     -> Option<()> {
-    if x >= 16 || y >= 16 || gates.len() > 503 || inputs.len() != 2 || outputs.len() != 20 { return None; }
+    if x >= 16 || y >= 16 || gates.len() > 503 || inputs.ends.len() != 2 || outputs.ends.len() != 20 { return None; }
     let n = gates.len()+9;
     let mut values = [false;512];
     values[0] = true;
@@ -144,20 +150,38 @@ fn check(x: usize, y: usize, gates: &[Gate], clauses: &[i64], inputs: &[Signal],
         values[1+i] = (x & (1usize << (i as u32))) != 0;
         values[5+i] = (y & (1usize << (i as u32))) != 0;
     }
-    if read(&values[0..9],&inputs[0].bits)? != x || read(&values[0..9],&inputs[1].bits)? != y { return None; }
+    if read(&values[0..9],&inputs,0)? != x || read(&values[0..9],&inputs,1)? != y { return None; }
     for i in 0usize..gates.len() {
         if i >= 503 { return None; }
         let a = bit(&values[0..i+9],gates[i].a)?;
         let b = bit(&values[0..i+9],gates[i].b)?;
         values[i+9] = if gates[i].xor { a != b } else { a && b };
     }
-    if !satisfied(&values[0..n],&clauses)? { return None; }
+    if !satisfied_words(&values[0..n],&clauses)? { return None; }
     let maximum = if x < y { y } else { x };
-    let expected = [(x+y)&15,(x+16-y)&15,x&y,x|y,15-x,x>>3,0,x,((16*x+y)>>2)&15,
-                    flag(x==y),flag(x!=y),flag(x<y),flag(x<=y),flag(x>y),flag(x>=y),maximum,
-                    flag(x==0 && y==0),flag(x==0 || y==0),flag(x!=0 || y==0),flag(x!=0)];
+    let mut expected = [0usize;20];
+    expected[0] = (x+y)&15;
+    expected[1] = (x+16-y)&15;
+    expected[2] = x&y;
+    expected[3] = x|y;
+    expected[4] = 15-x;
+    expected[5] = x>>3;
+    expected[6] = 0;
+    expected[7] = x;
+    expected[8] = ((16*x+y)>>2)&15;
+    expected[9] = flag(x==y);
+    expected[10] = flag(x!=y);
+    expected[11] = flag(x<y);
+    expected[12] = flag(x<=y);
+    expected[13] = flag(x>y);
+    expected[14] = flag(x>=y);
+    expected[15] = maximum;
+    expected[16] = flag(x==0 && y==0);
+    expected[17] = flag(x==0 || y==0);
+    expected[18] = flag(x!=0 || y==0);
+    expected[19] = flag(x!=0);
     for i in 0usize..20usize {
-        if i >= outputs.len() || read(&values[0..n],&outputs[i].bits)? != expected[i] { return None; }
+        if i >= outputs.ends.len() || read(&values[0..n],&outputs,i)? != expected[i] { return None; }
     }
     Some(())
 }

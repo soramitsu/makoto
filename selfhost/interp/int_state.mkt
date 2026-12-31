@@ -200,9 +200,9 @@ pub struct Exec {
 
 pub const NOTHING: V = V { t: 0, d: 0 };
 
-pub fn exec(p: &Image, w: World) -> Exec uses alloc {
+pub fn exec(p: &Image) -> Exec uses alloc {
     let mut x = Exec {
-        h: int_heap::heap(), e: int_eval::eval(2000000,1000), b: int_body::body(&p), s: int_sched::sched(), w: w,
+        h: int_heap::heap(), e: int_eval::eval(2000000,1000), b: int_body::body(&p), s: int_sched::sched(), w: int_world::world(),
         max_steps: 10000000, max_call_depth: 2000, max_output: 67108864, max_workspace: 2097152, max_records: 1000,
         explicit_depth: false, check: true, live: false, sched_seed: 0, alloc_mode: 0, alloc_number: 0,
         alloc_positions: vec_new(), alloc_random: 0, covering: false, covered: vec_new(), comparing: false, orders: vec_new(),
@@ -223,7 +223,7 @@ fn clear_records(h: &mut Heap, list: &mut Vec<u64>) uses alloc {
         int_heap::release(&mut h,V { t: int_heap::TEXT, d: list[k+R_REASON] });
         k += RECORD;
     }
-    list = vec_new();
+    int_heap::drain(&mut list);
 }
 
 // Forget the previous run. Constants, code and coverage stay.
@@ -245,11 +245,11 @@ pub fn reset(x: &mut Exec) uses alloc {
     x.workspace = 0;
     x.allocations = 0;
     x.written = 0;
-    x.out = vec_new();
-    x.err = vec_new();
-    x.orders = vec_new();
+    let output = mem_replace(&mut x.out,vec_new());
+    let errors = mem_replace(&mut x.err,vec_new());
+    int_heap::drain(&mut x.orders);
     x.stop = RUNNING;
-    x.stop_text = vec_new();
+    let reason = mem_replace(&mut x.stop_text,vec_new());
     x.dropped = 0;
     x.held = 0;
     x.failed = 0;
@@ -300,15 +300,15 @@ pub fn no_value(x: &mut Exec, p: &Image, l: u64) -> bool uses alloc {
 
 // ---- Records of checks ---------------------------------------------------------------------
 
-fn keep(h: &mut Heap, list: &mut Vec<u64>, max: u64, dropped: &mut u64, row: &[u64; 8]) uses alloc {
+fn keep(h: &mut Heap, list: &mut Vec<u64>, max: u64, row: &[u64; 8]) -> u64 uses alloc {
     if (list.len()/RECORD) as u64 >= max {
-        dropped = dropped+1;
         int_heap::release(&mut h,V { t: int_heap::TEXT, d: row[R_REASON] });
-        return;
+        return 1;
     }
     let ok = vec_try_reserve(&mut list,RECORD);
     assert ok;
     for i in 0usize..RECORD { vec_push(&mut list,row[i]); }
+    0
 }
 
 // Record the result of a check whose claim is `expect`. The value passes to
@@ -319,19 +319,22 @@ pub fn record(x: &mut Exec, name: u64, place: u64, site: u64, class: u64, ordina
     if r.t & 31 == int_heap::BOOL {
         if (r.d == 1) == expect { x.held += 1; return HOLDS; }
         x.failed += 1;
-        keep(&mut x.h,&mut x.violations,max,&mut x.dropped,&row);
+        let lost = keep(&mut x.h,&mut x.violations,max,&row);
+        x.dropped += lost;
         return FAILS;
     }
     row[R_REASON] = r.d;
     if int_eval::is_unknown(r) {
         x.unknown += 1;
-        keep(&mut x.h,&mut x.undecided,max,&mut x.dropped,&row);
+        let lost = keep(&mut x.h,&mut x.undecided,max,&row);
+        x.dropped += lost;
         return UNDECIDED;
     }
     assert int_eval::is_failure(r);
     x.ill_defined += 1;
     row[R_SPAN] = x.h.cells[(r.d as usize)+int_heap::EXTRA];
-    keep(&mut x.h,&mut x.domain,max,&mut x.dropped,&row);
+    let lost = keep(&mut x.h,&mut x.domain,max,&row);
+    x.dropped += lost;
     ILL_DEFINED
 }
 
@@ -341,14 +344,16 @@ pub fn record_domain(x: &mut Exec, name: u64, site: u64, r: V) uses alloc {
     x.ill_defined += 1;
     int_heap::retain(&mut x.h,r);
     let row = [name,AT_SITE,site,0u64,0u64,x.h.cells[(r.d as usize)+int_heap::EXTRA],r.d,0u64];
-    keep(&mut x.h,&mut x.domain,max,&mut x.dropped,&row);
+    let lost = keep(&mut x.h,&mut x.domain,max,&row);
+    x.dropped += lost;
 }
 
 pub fn record_conformance(x: &mut Exec, p: &Image, s: u64, reason: &[u8]) uses alloc {
     let max = x.max_records;
     let text = int_heap::text(&mut x.h,int_heap::TEXT,&reason);
     let row = [get(&p,x.func,FUNC_NAME),AT_SITE,get(&p,s,STMT_SITE),0u64,0u64,get(&p,s,STMT_SPAN),text.d,0u64];
-    keep(&mut x.h,&mut x.conformance,max,&mut x.dropped,&row);
+    let lost = keep(&mut x.h,&mut x.conformance,max,&row);
+    x.dropped += lost;
 }
 
 // ---- Output and resources ---------------------------------------------------------------------
@@ -375,7 +380,9 @@ pub fn allocate(x: &mut Exec) -> bool {
     if x.alloc_mode == NEVER_FAILS { return true; }
     if x.alloc_mode == FAILS_AT { return index != x.alloc_number; }
     if x.alloc_mode == FAILS_BY_SEED {
-        let draw = int_sched::mix(&mut x.alloc_random);
+        let mut state = x.alloc_random;
+        let draw = int_sched::mix(&mut state);
+        x.alloc_random = state;
         return draw%4 != 0;
     }
     for i in 0usize..x.alloc_positions.len() { if x.alloc_positions[i] == index { return false; } }
@@ -468,7 +475,7 @@ pub fn operand(x: &mut Exec, p: &Image, o: u64) -> V uses alloc {
     let c = tag(&p,a);
     let v = payload(&p,a);
     if c == CONSTVAL_INT {
-        let n = int_code::number(&mut x.e.c,&mut x.h,&p,get(&p,v,CONSTINT_VALUE));
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,get(&p,v,CONSTINT_VALUE));
         let ty = get(&p,v,CONSTINT_TY);
         if n.t == 0 || !int_heap::contains(&x.h,ty,n) { return broken(&mut x,b"bad integer constant"); }
         int_heap::retain(&mut x.h,n);
@@ -477,7 +484,7 @@ pub fn operand(x: &mut Exec, p: &Image, o: u64) -> V uses alloc {
     if c == CONSTVAL_BOOL { return int_heap::boolean(v == 1); }
     if c == CONSTVAL_UNIT { return int_heap::plain(int_heap::UNIT); }
     if c == CONSTVAL_BIGINT {
-        let n = int_code::number(&mut x.e.c,&mut x.h,&p,get(&p,v,CONSTBIGINT_VALUE));
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,get(&p,v,CONSTBIGINT_VALUE));
         let unsigned = get(&p,v,CONSTBIGINT_UNSIGNED) == 1;
         if n.t == 0 || unsigned && int_heap::is_negative(n) { return broken(&mut x,b"invalid arbitrary-precision integer"); }
         int_heap::retain(&mut x.h,n);

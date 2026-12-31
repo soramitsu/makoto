@@ -54,14 +54,15 @@ esac
 sources() (
     cd "$release"
     {
-        printf '%s\n' acyclic_progress.py control_bounds.sh ControlBounds.lean.inc \
+        printf '%s\n' acyclic_progress.sh library_progress.sh control_bounds.sh ControlBounds.lean.inc \
             ../Flow.lean ../flow.sh ../macho.py ../core_binding.py ../image/Kamotsu.toml
         find ../image/src -type f -name '*.mkt'
     } > "$work/inputs"
     "$audit" basenames "$work/inputs" > "$work/base"
     {
         printf '%s\n' progress_goals/Kamotsu.toml progress_audit/Kamotsu.toml progress_goals/Bounds.lean.inc
-        find progress_goals/src progress_audit/src -type f -name '*.mkt'
+        printf '%s\n' progress_index/Kamotsu.toml progress_index/schedule.json progress_index/rules.json
+        find progress_goals/src progress_audit/src progress_index/src -type f -name '*.mkt'
     } > "$work/packages"
     "$audit" hashes "$work/packages" > "$work/progress"
     cd "$native"

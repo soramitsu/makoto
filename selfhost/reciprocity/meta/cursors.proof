@@ -1,0 +1,190 @@
+; Successful iterations of the cert loop, before erasing cursor and
+; counter comparisons. D, S and A will be instantiated by the two
+; complete declaration forms and the one-argument request form. Their
+; indices are before skip, after ')', spelling, type and value handle.
+; A request obtains its value through lookup, not from a second term.
+(type BcOp (-> BiI BiI MdName MsWord MsWord Prop))
+(type BcTest (-> MdName MsWord Prop))
+(type BcState (-> BiI MtInv))
+(def BcMoves (-> BcOp Prop)
+  (fn C BcOp (Pi u BiI v BiI n MdName a MsWord x MsWord
+    (-> (C u v n a x) (BiLt u v)))))
+(def BcKeep (-> MjSlot BiI BcOp BcTest Prop)
+  (fn k MjSlot low BiI A BcOp H BcTest (-> (MtGate k MdTrue)
+    (Pi u BiI v BiI n MdName a MsWord x MsWord (-> (BiLe low u) (A u v n a x) (H n a))))))
+(def BcAll (-> BcTest MtLog Prop)
+  (fn H BcTest Q MtLog (Pi i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (Q i n r d x a w t) (H n a)))))
+(thm BcAppend
+  (Pi H BcTest Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (BcAll H Q) (H n a) (BcAll H (MtAdd Q i n r d x a w t))))
+  (fn H BcTest Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      old (BcAll H Q) new (H n a) j BiI m MdName h Prop e MsDecode y MsWord b MsWord v MsState z MsState
+      row (MtAdd Q i n r d x a w t j m h e y b v z)
+    (row (H m b) (old j m h e y b v z)
+      (fn eq (Pi P MtLog (-> (P i n r d x a w t) (P j m h e y b v z)))
+        (eq (fn l BiI q MdName f Prop c MsDecode o MsWord g MsWord s MsState p MsState
+          (H q g)) new)))))
+
+(def BcDef (-> MjSlot BcOp BcState Prop)
+  (fn k MjSlot D BcOp P BcState
+    (Pi u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode x MsWord a MsWord
+        s MsState t MsState
+      (-> (P u T N p i Q) (D u v n a x) (MnFree N n) (MdCall (KsLookup T) d x a s t)
+        (MtGate k (BiLt i i))
+        (P v (KsInsert T (d s x) (d s a)) (MdNew N n x False) p i Q)))))
+(def BcSeal (-> MjSlot BcOp BcState Prop)
+  (fn k MjSlot S BcOp P BcState
+    (Pi u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode x MsWord a MsWord
+        seal MsWord s MsState w MsState t MsState ty KT
+      (-> (P u T N p i Q) (S u v n a x) (MnFree N n) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t) (MtGate k (BiLt i i))
+        (P v (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n seal MdTrue) MdTrue i Q)))))
+(def BcAsk (-> MjSlot BcOp BcState Prop)
+  (fn k MjSlot A BcOp P BcState
+    (Pi u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName r Prop d MsDecode x MsWord
+        a MsWord w MsState t MsState bit Prop s MsState ty KT
+      (-> (P u T N p i Q) (A u v n a x) (MnScan N n x r bit MdTrue) (MdSelect bit)
+        (MmProp (KsLookup T) d a s w ty) (MdCall (KsLookup T) d x a w t)
+        (MtGate k (BiLt i (BiS i)))
+        (P v T N p (BiS i) (MtAdd Q i n r d x a w t))))))
+(def BcLoop (-> MjSlot BiI BcOp BcOp BcOp (-> BiI Prop) MtInv MtInv)
+  (fn k MjSlot low BiI D BcOp S BcOp A BcOp end (-> BiI Prop) start MtInv
+      T KsTable N MdNames p Prop i BiI Q MtLog
+    (Pi P BcState (-> (MtImplies start (P low)) (BcDef k D P) (BcSeal k S P) (BcAsk k A P)
+      (Pi goal Prop (-> (Pi last BiI (-> (P last T N p i Q) (end last) goal)) goal))))))
+
+; Strengthen an arbitrary induction predicate with both numeric
+; invariants and a fact about every logged request.
+(def BcAcc (-> BcTest MtInv MtInv)
+  (fn H BcTest R MtInv T KsTable N MdNames p Prop i BiI Q MtLog
+    (Pi g Prop (-> (-> (BiNat i) (BcAll H Q) (R T N p i Q) g) g))))
+(def BcAt (-> BiI BcTest MtInv BcState)
+  (fn low BiI H BcTest R MtInv cur BiI T KsTable N MdNames p Prop i BiI Q MtLog
+    (And (BiLe low cur) (BcAcc H R T N p i Q))))
+(thm BcAdvance
+  (Pi low BiI C BcOp u BiI v BiI n MdName a MsWord x MsWord
+    (-> (BcMoves C) (BiLe low u) (C u v n a x) (BiLe low v)))
+  (fn low BiI C BcOp u BiI v BiI n MdName a MsWord x MsWord
+      moves (BcMoves C) le (BiLe low u) cmd (C u v n a x)
+    (BbWeak low v (BiEarlier low u v le (moves u v n a x cmd)))))
+(thm BcDefinitions
+  (-> BiInj BiSep (Pi k MjSlot low BiI D BcOp H BcTest R MtInv
+    (-> (BcMoves D) (-> (MtGate k False) (MtDef R)) (BcDef k D (BcAt low H R)))))
+  (fn inj BiInj sep BiSep k MjSlot low BiI D BcOp H BcTest R MtInv
+      moves (BcMoves D) def (-> (MtGate k False) (MtDef R))
+      u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode x MsWord a MsWord
+      s MsState t MsState prior (BcAt low H R u T N p i Q) cmd (D u v n a x) free (MnFree N n)
+      body (MdCall (KsLookup T) d x a s t) gate (MtGate k (BiLt i i))
+    (let V (KsInsert T (d s x) (d s a)) (let M (MdNew N n x False)
+      (prior (BcAt low H R v V M p i Q)
+        (fn le (BiLe low u) acc (BcAcc H R T N p i Q)
+          (pair (BiLe low v) (BcAcc H R V M p i Q) (BcAdvance low D u v n a x moves le cmd)
+            (fn g Prop give (-> (BiNat i) (BcAll H Q) (R V M p i Q) g)
+              (acc g (fn nat (BiNat i) seen (BcAll H Q) prev (R T N p i Q)
+                (give nat seen
+                  (def (BbStill inj sep k i nat gate) p i Q T N n d x a s t prev free body))))))))))))
+(thm BcTheorems
+  (-> BiInj BiSep (Pi k MjSlot low BiI S BcOp H BcTest R MtInv
+    (-> (BcMoves S) (-> (MtGate k False) (MtSeal R)) (BcSeal k S (BcAt low H R)))))
+  (fn inj BiInj sep BiSep k MjSlot low BiI S BcOp H BcTest R MtInv
+      moves (BcMoves S) seal (-> (MtGate k False) (MtSeal R))
+      u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode x MsWord a MsWord
+      z MsWord s MsState w MsState t MsState ty KT prior (BcAt low H R u T N p i Q)
+      cmd (S u v n a x) free (MnFree N n) prop (MmProp (KsLookup T) d a s w ty)
+      body (MdCall (KsLookup T) d x a w t) gate (MtGate k (BiLt i i))
+    (let V (KsInsert T (KsLiteral VEmpty) (d w a)) (let M (MdNew N n z MdTrue)
+      (prior (BcAt low H R v V M MdTrue i Q)
+        (fn le (BiLe low u) acc (BcAcc H R T N p i Q)
+          (pair (BiLe low v) (BcAcc H R V M MdTrue i Q) (BcAdvance low S u v n a x moves le cmd)
+            (fn g Prop give (-> (BiNat i) (BcAll H Q) (R V M MdTrue i Q) g)
+              (acc g (fn nat (BiNat i) seen (BcAll H Q) prev (R T N p i Q)
+                (give nat seen (seal (BbStill inj sep k i nat gate)
+                  T N p i Q n d x a z s w t ty prev free prop body))))))))))))
+(thm BcRequests
+  (Pi k MjSlot low BiI A BcOp H BcTest R MtInv
+    (-> (BcMoves A) (BcKeep k low A H) (-> (MtGate k MdTrue) (MtAsk R))
+        (BcAsk k A (BcAt low H R))))
+  (fn k MjSlot low BiI A BcOp H BcTest R MtInv moves (BcMoves A)
+      keep (BcKeep k low A H) ask (-> (MtGate k MdTrue) (MtAsk R))
+      u BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName r Prop d MsDecode x MsWord
+      a MsWord w MsState t MsState bit Prop s MsState ty KT prior (BcAt low H R u T N p i Q)
+      cmd (A u v n a x) hit (MnScan N n x r bit MdTrue) flag (MdSelect bit)
+      prop (MmProp (KsLookup T) d a s w ty) body (MdCall (KsLookup T) d x a w t)
+      gate (MtGate k (BiLt i (BiS i)))
+    (let L (MtAdd Q i n r d x a w t) (let grew (BbGrew k i gate)
+      (prior (BcAt low H R v T N p (BiS i) L)
+        (fn le (BiLe low u) acc (BcAcc H R T N p i Q)
+          (pair (BiLe low v) (BcAcc H R T N p (BiS i) L) (BcAdvance low A u v n a x moves le cmd)
+            (fn g Prop give (-> (BiNat (BiS i)) (BcAll H L) (R T N p (BiS i) L) g)
+              (acc g (fn nat (BiNat i) seen (BcAll H Q) prev (R T N p i Q)
+                (give (BiNext BiZ i nat)
+                  (BcAppend H Q i n r d x a w t seen (keep grew u v n a x le cmd))
+                  (ask grew T N p i Q n r d x a w t bit s ty prev hit flag prop body))))))))))))
+
+; The introductions for the erased stage follow from the eliminator
+; in phases.proof. No reachability or closure rule is assumed here.
+(thm BcStart
+  (Pi k MjSlot B MtInv (MtImplies B (MtStage k B)))
+  (fn k MjSlot B MtInv T KsTable N MdNames p Prop i BiI Q MtLog old (B T N p i Q)
+      P MtInv init (MtImplies B P) def (-> (MtGate k False) (MtDef P))
+      seal (-> (MtGate k False) (MtSeal P)) ask (-> (MtGate k MdTrue) (MtAsk P))
+    (init T N p i Q old)))
+(thm BcPush
+  (Pi k MjSlot B MtInv (-> (MtGate k False) (MtDef (MtStage k B))))
+  (fn k MjSlot B MtInv gate (MtGate k False) p Prop i BiI Q MtLog T KsTable N MdNames
+      n MdName d MsDecode x MsWord a MsWord s MsState t MsState prior (MtStage k B T N p i Q)
+      free (MnFree N n) body (MdCall (KsLookup T) d x a s t)
+      P MtInv init (MtImplies B P) def (-> (MtGate k False) (MtDef P))
+      seal (-> (MtGate k False) (MtSeal P)) ask (-> (MtGate k MdTrue) (MtAsk P))
+    (def gate p i Q T N n d x a s t (prior P init def seal ask) free body)))
+(thm BcOpaque
+  (Pi k MjSlot B MtInv (-> (MtGate k False) (MtSeal (MtStage k B))))
+  (fn k MjSlot B MtInv gate (MtGate k False) T KsTable N MdNames p Prop i BiI Q MtLog
+      n MdName d MsDecode x MsWord a MsWord z MsWord s MsState w MsState t MsState ty KT
+      prior (MtStage k B T N p i Q) free (MnFree N n) prop (MmProp (KsLookup T) d a s w ty)
+      body (MdCall (KsLookup T) d x a w t)
+      P MtInv init (MtImplies B P) def (-> (MtGate k False) (MtDef P))
+      seal (-> (MtGate k False) (MtSeal P)) ask (-> (MtGate k MdTrue) (MtAsk P))
+    (seal gate T N p i Q n d x a z s w t ty (prior P init def seal ask) free prop body)))
+(thm BcLog
+  (Pi k MjSlot B MtInv (-> (MtGate k MdTrue) (MtAsk (MtStage k B))))
+  (fn k MjSlot B MtInv gate (MtGate k MdTrue) T KsTable N MdNames p Prop i BiI Q MtLog
+      n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState bit Prop s MsState ty KT
+      prior (MtStage k B T N p i Q) hit (MnScan N n x r bit MdTrue) flag (MdSelect bit)
+      prop (MmProp (KsLookup T) d a s w ty) body (MdCall (KsLookup T) d x a w t)
+      P MtInv init (MtImplies B P) def (-> (MtGate k False) (MtDef P))
+      seal (-> (MtGate k False) (MtSeal P)) ask (-> (MtGate k MdTrue) (MtAsk P))
+    (ask gate T N p i Q n r d x a w t bit s ty (prior P init def seal ask) hit flag prop body)))
+
+(thm BcBegin
+  (Pi H BcTest base KsTable (MtImplies (MtInitial base) (BcAcc H (MtInitial base))))
+  (fn H BcTest base KsTable T KsTable N MdNames p Prop i BiI Q MtLog old (MtInitial base T N p i Q)
+    (old (BcAcc H (MtInitial base))
+      (fn g Prop give (-> (BiNat BiZ) (BcAll H MtNil) (MtInitial base base MdEmpty False BiZ MtNil) g)
+        (give (BiSelf BiZ)
+          (fn j BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState e False
+            (e (H n a)))
+          (fn P MtInv one (P base MdEmpty False BiZ MtNil) one))))))
+(thm BcStage
+  (-> BiInj BiSep (Pi k MjSlot low BiI D BcOp S BcOp A BcOp end (-> BiI Prop)
+      start MtInv B MtInv H BcTest
+    (-> (BcMoves D) (BcMoves S) (BcMoves A) (BcKeep k low A H) (MtImplies start (BcAcc H B))
+        (MtImplies (BcLoop k low D S A end start) (BcAcc H (MtStage k B))))))
+  (fn inj BiInj sep BiSep k MjSlot low BiI D BcOp S BcOp A BcOp end (-> BiI Prop)
+      start MtInv B MtInv H BcTest moveD (BcMoves D) moveS (BcMoves S) moveA (BcMoves A)
+      keep (BcKeep k low A H) project (MtImplies start (BcAcc H B))
+      T KsTable N MdNames p Prop i BiI Q MtLog run (BcLoop k low D S A end start T N p i Q)
+    (let R (MtStage k B) (let G (BcAcc H R T N p i Q)
+      (run (BcAt low H R)
+        (fn V KsTable M MdNames q Prop j BiI L MtLog prev (start V M q j L)
+          (pair (BiLe low low) (BcAcc H R V M q j L) (BiSelf low)
+            (fn g Prop give (-> (BiNat j) (BcAll H L) (R V M q j L) g)
+              (project V M q j L prev g
+                (fn nat (BiNat j) seen (BcAll H L) old (B V M q j L)
+                  (give nat seen (BcStart k B V M q j L old)))))))
+        (BcDefinitions inj sep k low D H R moveD (BcPush k B))
+        (BcTheorems inj sep k low S H R moveS (BcOpaque k B))
+        (BcRequests k low A H R moveA keep (BcLog k B))
+        G (fn last BiI done (BcAt low H R last T N p i Q) stop (end last)
+          (right (BiLe low last) G done)))))))

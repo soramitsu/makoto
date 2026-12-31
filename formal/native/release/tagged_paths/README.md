@@ -24,7 +24,7 @@ the signed renderer output for the changed clauses in fixtures/.
 To replay with full signed Core and verified archives, follow the
 [release instructions](../../README.md) and run
 
-    python3 -B formal/native/release/string_results.py --tagged "$strings" "$validator" "$span" "$out"
+    bash formal/native/release/string_results.sh --tagged "$strings" "$validator" "$span" "$out"
 
 The host authenticates all three dependency receipts, regenerates
 the signed clauses and compiles the dependent Lean proofs. Standalone
@@ -39,10 +39,14 @@ layout, span success and validation. The fixture compares all rows,
 the generated module and 11 machine controls, then flips one bit at
 each of the 76 instruction locations.
 
-The standalone caller command takes a directory containing utf8-result.json
-and its proof archive. It publishes utf8-callers.json and checks the source
-and object of the caller module. The full string command also checks
-the prefix and span dependencies.
+The [standalone caller command](../utf8_callers.sh) takes a directory
+containing `utf8-result.json` and its proof archive. The [linked reader](src/callers.mkt)
+compares the two receipts and checks the recorded image and Core digests.
+It uses the checked span ordinals and the linked ABI table to locate the
+two callers and all three targets. After Lean and `leanchecker` succeed,
+it regenerates the source, compares it with the compiled file and records
+the object digest in `utf8-callers.json`. The full string command uses
+the same reader and checks the prefix and span dependencies.
 
-    python3 -B formal/native/release/string_results.py --utf8-callers "$validator_dir" "$out"
-    python3 -B formal/native/release/string_results.py "$validator" "$span" "$out"
+    sh formal/native/release/utf8_callers.sh "$validator_dir" "$out"
+    bash formal/native/release/string_results.sh "$validator" "$span" "$out"

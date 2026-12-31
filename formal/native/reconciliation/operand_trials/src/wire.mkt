@@ -20,9 +20,12 @@ struct Wires {
 // Each mask records all destinations that change for one input bit.
 fn decode(d: &[u8], pair: usize, width: usize) -> Option<Wires> uses alloc {
     if count(&d,pair)? != 2 { return None; }
+    decode_row(&d,item(&d,pair,0),width,false)
+}
+
+fn decode_row(d: &[u8], p: usize, width: usize, carry: bool) -> Option<Wires> uses alloc {
     let mut bits = Wires { initial:0, toggle:[0u64;8] };
-    let p = item(&d,pair,0);
-    if is_value(&d,p,b"\"reserved\"") { return Some(bits); }
+    if !carry && is_value(&d,p,b"\"reserved\"") { return Some(bits); }
     let row = array_offsets(&d,p)?;
     if row.len() != width || width > 64 { return None; }
     for i in 0usize..row.len() {
@@ -30,6 +33,7 @@ fn decode(d: &[u8], pair: usize, width: usize) -> Option<Wires> uses alloc {
         let x = signed(&d,row[i])?;
         let mask = 1u64 <<% (i as u32);
         if x < -9 || x > 9 || x == -1 { return None; }
+        if carry && (x < 0 || x > 8) { return None; }
         if x < 0 || x == 1 { bits.initial = bits.initial | mask; }
         if x < 0 || x >= 2 {
             let n = if x < 0 { -x } else { x };
@@ -143,5 +147,54 @@ pub fn expected(d: &[u8]) -> Option<Vec<u8>> {
     }
     let bytes = finish(out)?;
     if bytes.len() != 274824 { return None; }
+    Some(bytes)
+}
+
+// A carry table has one row per high five bits. The two helpers are
+// interleaved for every immediate, with an adjacent word and flag.
+struct Pair {
+    word: Wires,
+    flag: Wires,
+}
+
+fn pair(d: &[u8], row: usize) -> Option<Pair> uses alloc {
+    if count(&d,row)? != 2 { return None; }
+    let source = item(&d,row,0);
+    let compiled = item(&d,row,1);
+    let a = std::json_value::encoded(&d,source)?;
+    let b = std::json_value::encoded(&d,compiled)?;
+    if !std::bytes::equal(&a,&b) || count(&d,source)? != 2 { return None; }
+    let word = decode_row(&d,item(&d,source,0),32,true)?;
+    let flag = decode_row(&d,item(&d,source,1),1,true)?;
+    Some(Pair { word:word, flag:flag })
+}
+
+fn carry_bank(d: &[u8], t: usize, ci: usize) -> Option<Vec<usize>> uses alloc {
+    if t > 1 || ci > 1 { return None; }
+    let bank = item(&d,0,t*2+ci);
+    if count(&d,bank)? != 3 || signed(&d,item(&d,bank,0))? != t as i64 ||
+       signed(&d,item(&d,bank,1))? != ci as i64 { return None; }
+    array_offsets(&d,item(&d,bank,2))
+}
+
+pub fn carry(d: &[u8]) -> Option<Vec<u8>> {
+    if count(&d,0)? != 4 { return None; }
+    let mut out = writer();
+    for ci in 0usize..2 {
+        let arm = carry_bank(&d,0,ci)?;
+        let thumb = carry_bank(&d,1,ci)?;
+        if arm.len() != 32 || thumb.len() != 32 { return None; }
+        for i in 0usize..32 {
+            if i >= arm.len() || i >= thumb.len() { return None; }
+            let a = pair(&d,arm[i])?;
+            let t = pair(&d,thumb[i])?;
+            for low in 0usize..128 {
+                let values = [apply(&a.word,low),apply(&a.flag,low),apply(&t.word,low),apply(&t.flag,low)];
+                words64_le(&mut out,&values);
+            }
+        }
+    }
+    let bytes = finish(out)?;
+    if bytes.len() != 262144 { return None; }
     Some(bytes)
 }

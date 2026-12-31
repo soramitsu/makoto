@@ -162,6 +162,9 @@ s/(data: &\[u8\])/(data: \&mut [u8])/
 s/data\.len()/data.len(1)/
 s/data\.len()/other.len()/
 s/data\.len()/data.other()/
+s/(data: \[u8; 256\])/(data: \&[u16])/
+s/(data: \[u8; 256\])/(data: \&[u8], extra: u8)/
+s/(data: \[u8; 256\])/(data: \&mut [u8])/
 s/(data: \[u8; 256\])/(data: \&u8)/
 s/pub fn last(data: \[u8; 256\]) -> u8/pub fn last(data: [u8; 256]) -> bool/
 s/pub fn last/pub partial fn last/

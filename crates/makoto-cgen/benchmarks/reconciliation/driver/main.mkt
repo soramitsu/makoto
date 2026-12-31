@@ -8,7 +8,9 @@
 //   mixes|seeds SAMPLES REFERENCE PREFIXES TRIALS
 //   projection REFERENCE                     the bounded caller's cases
 //   columns | fault                          its live columns, one refusal
-//   allocations INPUT                        needs build.sh --allocations
+//   requests allocations|releases|calls      the request streams
+//   allocations|releases|calls REQUESTS      need build.sh --observe
+//   capture MODEL                            compare with the capture model
 //   projected PAIRS REFERENCE ELAPSED CPU    both callers and both kernels
 //
 // A failed comparison stops the program with a nonzero status.
@@ -21,8 +23,12 @@ mod check;
 mod mix;
 mod trials;
 mod cases;
+mod release;
 mod caller;
 mod bounded;
+mod schedule;
+mod observe;
+mod capture;
 
 fn usage() -> u8 uses io {
     eprint_bytes(b"usage: measure MODE ...; see driver/main.mkt\n");
@@ -74,10 +80,31 @@ fn main() -> u8 uses alloc, env, fs, io {
         if n == 7 { bounded::columns(); } else { bounded::fault(); }
         return 0;
     }
-    if is(&text[0..n], b"allocations") {
+    if is(&text[0..n], b"requests") {
+        let mut kind = [0u8; 32];
+        let k = word(2, &mut kind);
         if !arguments(2) { return usage(); }
-        let input = match std::file_args::read_argument(2, 65536) { Some(data) => data, None => { return usage(); }, };
-        bounded::allocations(&input);
+        let mut out = std::byte_writer::writer();
+        if is(&kind[0..k], b"allocations") { schedule::allocations(&mut out); }
+        else if is(&kind[0..k], b"releases") { schedule::releases(&mut out); }
+        else if is(&kind[0..k], b"calls") { schedule::calls(&mut out); }
+        else { return usage(); }
+        let shown = mix::show(&mut out);
+        if !shown { return 1; }
+        return 0;
+    }
+    if is(&text[0..n], b"allocations") || is(&text[0..n], b"releases") || is(&text[0..n], b"calls") {
+        if !arguments(2) { return usage(); }
+        let input = match std::file_args::read_argument(2, 1048576) { Some(data) => data, None => { return usage(); }, };
+        if n == 11 { observe::allocations(&input); }
+        if n == 8 { observe::releases(&input); }
+        if n == 5 { observe::calls(&input); }
+        return 0;
+    }
+    if is(&text[0..n], b"capture") {
+        if !arguments(2) { return usage(); }
+        let model = match std::file_args::read_argument(2, 67108864) { Some(data) => data, None => { return usage(); }, };
+        capture::compare(&model);
         return 0;
     }
     let timed = is(&text[0..n], b"chain") || is(&text[0..n], b"mixes") || is(&text[0..n], b"seeds")

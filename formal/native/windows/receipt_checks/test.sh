@@ -5,9 +5,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
-    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
-    bin=$work/target/debug/receipt_checks
+    bin=$work/receipt_checks
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here" "$bin" >&2
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -113,5 +113,52 @@ for edit in '.[0:1]' '.[1:2]' '.+[.[0]]' '.+[.[1]]' '.+[{kind:"diagnostic"}]' \
     refuse reference run bad
 done
 echo 'Checked Windows seal order, exact verdict, release inputs, proof counts and interpreter transcript.'
+
+# Bind a complete set of independently resealed x86_64 receipts. Mutate
+# each environment at the signed boundary while preserving all other fields.
+reseal() {
+    hash=$({ printf 'makoto.ofuda.v1\0'; cat "$1"; } | shasum -a 256 | cut -d' ' -f1)
+    jq --arg pin "sha256:$hash" '.verdict.ofuda=$pin' request-fixture >updated
+}
+for row in transfer:28 search:53 divrem:42 mask:11 codec:52 fill:54 ledger:77 octet:11 workspace:80 pair:20; do
+    name=${row%:*}
+    case "$name" in
+        octet|pair|workspace) set -- "$here"/../fixtures/"$name"/src/*.spec.mkt ;;
+        *) set -- "$here"/../../../../examples/"$name"/src/*.spec.mkt ;;
+    esac
+    for file do printf 'src/%s\n' "${file##*/}"; done |
+        jq -Rn '[inputs]|to_entries|map({key:.value,value:.key})|from_entries' >paths
+    jq --arg name "$name" --argjson count "${row#*:}" --slurpfile paths paths \
+        '.name=$name|.count=$count|.arch="x86_64"|.paths=$paths[0]' request >request-fixture
+    "$bin" records request-fixture "$@" >metadata
+    jq -cj --slurpfile r metadata --arg name "$name" --argjson count "${row#*:}" '
+        .package.name=$name|.environment+=({octet:["E-INPUT"],workspace:["E-WORKSPACE"],
+          pair:["E-INPUT","E-WORKSPACE"]}[$name] // [])|
+        .summary.total=$count|.summary.proved=$count|
+        .obligations=[range($count)|{status:"proved",axioms:[]}]|
+        .interfaces=$r[0].interfaces|.sources.files=$r[0].sources|
+        .codegen.target="x86_64-pc-windows-msvc"|.codegen.recipe.id="cc-windows-x86_64/1"' doc >fixture
+    reseal fixture
+    "$bin" bind updated fixture image "$@" >actual
+    cmp actual result
+    for edit in 'del(.verdict.reviewed)' '.verdict.reviewed=true' '.verdict.reviewed=0'; do
+        jq "$edit" updated >bad
+        refuse bind bad fixture image "$@"
+        grep -Fq 'verification record' log
+    done
+    for extra in '[]' '["E-INPUT"]' '["E-WORKSPACE"]' '["E-INPUT","E-WORKSPACE"]' \
+                 '["E-WORKSPACE","E-INPUT"]' 'missing' 'duplicate'; do
+        case "$extra" in
+            missing) jq -cj 'del(.environment[0])' fixture >bad ;;
+            duplicate) jq -cj '.environment+=[.environment[-1]]' fixture >bad ;;
+            *) jq -cj --argjson extra "$extra" '.environment=.environment[:5]+$extra' fixture >bad ;;
+        esac
+        if cmp -s fixture bad; then continue; fi
+        reseal bad
+        refuse bind updated bad image "$@"
+        grep -Fq environment log
+    done
+done
+echo 'Bound the environment and review status of all ten Windows entries.'
 
 sh "$here/packets.sh" "$bin"

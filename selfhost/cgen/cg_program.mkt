@@ -45,6 +45,7 @@ use core_ids::PROGRAM_ENTRY;
 use core_ids::PROGRAM_FILES;
 use core_ids::QNAME_MODULE;
 use core_ids::QNAME_NAME;
+use core_ids::STMTKIND_WHILE;
 use core_ids::TY_SLICE;
 use core_ids::TY_UNIT;
 
@@ -83,13 +84,17 @@ fn parameters(p: &Image, u: &mut Unit, f: u64, public: bool) -> Option<u64> uses
     Some(list)
 }
 
-fn signature(p: &Image, u: &mut Unit, f: u64, name: u64, inline: bool) -> Option<u64> uses alloc {
+fn signature(p: &Image, u: &mut Unit, f: u64, name: u64, memos: usize, inline: bool, clears: bool) -> Option<u64> uses alloc {
     let answer = result_type(&p,&mut u,f)?;
-    let list = parameters(&p,&mut u,f,false)?;
+    let mut list = parameters(&p,&mut u,f,false)?;
+    for i in 0usize..memos {
+        let memo = named(&mut u.t,b"mk_predicate_cache *cache",i as u64);
+        list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
+    }
     let params = if list == 0 { lit(&mut u.t,b"void") } else { list };
     // A function that clears registers keeps its own returns: it is never
     // inlined and makes no tail call.
-    let storage = if get(&p,f,FUNC_CLEAR_REGISTERS) == 1 {
+    let storage = if clears {
         lit(&mut u.t,b"static __attribute__((noinline, disable_tail_calls, zero_call_used_regs(\"all\"))) ")
     } else { if inline { lit(&mut u.t,b"static inline __attribute__((always_inline)) ") } else { lit(&mut u.t,b"static ") } };
     Some(f4(&mut u.t,b"## #(#)",storage,answer,name,params))
@@ -215,6 +220,67 @@ fn constants(p: &Image, u: &mut Unit, flat: &cg_walk::Flat) uses alloc {
     if !u.profile_02 { cg_const::results(&p,&mut u,&flat); }
 }
 
+fn param_text(p: &Image, u: &mut Unit, i: usize) -> u64 uses alloc {
+    let id = cg_core::param_local(&p,u.cur.f,i);
+    num(&mut u.t,id)
+}
+
+// Enter the fixed implementation of a known algorithm. A call outside its
+// domain keeps the whole original body with its faults and their sites.
+fn known(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
+    let k = u.known[u.cur.index as usize];
+    if k == cg_identity::UTF8 {
+        u.utf8 = true;
+        let data = param_text(&p,&mut u,0);
+        let at = param_text(&p,&mut u,1);
+        let end = param_text(&p,&mut u,2);
+        // An empty span needs no data pointer.
+        let test = f4(&mut u.t,b"if (mk_utf8_vector_available && v# <= v# && v# <= v#->len)",at,end,end,data);
+        line(&mut u,test);
+        let span = f4(&mut u.t,b"mk_utf8_valid(v#->data + v#, v# - v#)",data,at,end,at);
+        let leave = f3(&mut u.t,b"    return v# == v# || #;",at,end,span);
+        line(&mut u,leave);
+    } else if k == cg_identity::CRC16 {
+        u.crc16 = true;
+        let data = param_text(&p,&mut u,0);
+        let end = param_text(&p,&mut u,1);
+        let s = f4(&mut u.t,b"if (mk_ccitt_available && v# <= v#->len) return mk_crc16_ccitt(v#->data, v#);",end,data,data,end);
+        line(&mut u,s);
+    } else if u.release && (k == cg_identity::SHA_BYTES || k == cg_identity::SHA_WORDS) {
+        u.sha256 = true;
+        begin_text(&mut u,b"if (mk_sha256_available)");
+        if k == cg_identity::SHA_BYTES {
+            let state = param_text(&p,&mut u,0);
+            let block = param_text(&p,&mut u,1);
+            let s = f2(&mut u.t,b"mk_sha256_block(v#->data, v#->data);",state,block);
+            line(&mut u,s);
+        } else { text(&mut u,b"mk_sha256_compress_words(v0->data, v1->data);"); }
+        text(&mut u,b"return (mk_unit){0};");
+        end(&mut u);
+    } else if u.release && k == cg_identity::SHA_PREFIX {
+        u.sha256 = true;
+        let f = u.cur.f;
+        let c = result_type(&p,&mut u,f)?;
+        let slot = f1(&mut u.t,b"# mk_prefix = {0};",c);
+        line(&mut u,slot);
+        begin_text(&mut u,b"if (mk_sha256_available && mk_sha256_try_prefix(v0->data, v1->data, v2, mk_prefix.data))");
+        text(&mut u,b"return mk_prefix;");
+        end(&mut u);
+    }
+    let r = cg_crc::recognize(&p,u.cur.f);
+    if !r.ok { return Some(()); }
+    u.crc64 = true;
+    let data = num(&mut u.t,r.data);
+    let start = num(&mut u.t,r.start);
+    let stop = num(&mut u.t,r.end);
+    let none = f2(&mut u.t,b"if (v# >= v#) return UINT64_C(0);",start,stop);
+    line(&mut u,none);
+    let span = f4(&mut u.t,b"v#->data + v#, v# - v#",data,start,stop,start);
+    let fast = f3(&mut u.t,b"if (v# <= v#->len) return mk_crc64_xz(#);",stop,data,span);
+    line(&mut u,fast);
+    Some(())
+}
+
 fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     let f = cg_core::func(&p,index);
     let count = cg_core::local_count(&p,f);
@@ -226,14 +292,37 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     cg_unit::zeros(&mut u.cur.targets,count);
     cg_text::cut(&mut u.cur.bounded,0);
     cg_text::cut(&mut u.cur.in_range,0);
+    u.cur.range_from = 0;
+    u.cur.range_to = 0;
     cg_text::cut(&mut u.cur.owned,0);
     let services = u.profile_02 && cg_profile::func_02(&p,&mut u.ty,f);
     u.cur.plain = !services;
     let inline = u.release && get(&p,f,FUNC_CLEAR_REGISTERS) != 1 && get(&p,f,FUNC_INLINE_ALWAYS) == 1;
     let name = named(&mut u.t,b"mk_fn",index);
-    let head = signature(&p,&mut u,f,name,inline)?;
+    let clears = get(&p,f,FUNC_CLEAR_REGISTERS) == 1;
+    let head = signature(&p,&mut u,f,name,0,inline,clears)?;
     declare(&mut u,head);
     begin(&mut u,head);
+    let memos = cg_memo::count(&u.reuse,index);
+    if memos != 0 {
+        // The ordinary entry starts with empty memos.
+        let mut list = 0u64;
+        for i in 0usize..cg_core::real_params(&p,f) {
+            let v = named(&mut u.t,b"v",cg_core::param_local(&p,f,cg_core::real_param(&p,f,i)));
+            list = if list == 0 { v } else { f2(&mut u.t,b"#, #",list,v) };
+        }
+        for i in 0usize..memos {
+            let memo = lit(&mut u.t,b"&(mk_predicate_cache){0}");
+            list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
+        }
+        let inner = named(&mut u.t,b"mk_reuse_fn",index);
+        let body_head = signature(&p,&mut u,f,inner,memos,inline,false)?;
+        declare(&mut u,body_head);
+        let forward = f2(&mut u.t,b"return #(#);",inner,list);
+        line(&mut u,forward);
+        end(&mut u);
+        begin(&mut u,body_head);
+    }
     // A slice loan never rebinds its pointer or length. Its own descriptor
     // keeps a byte store from appearing to change them.
     for i in 0usize..cg_core::param_count(&p,f) {
@@ -254,7 +343,16 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     let body = cg_core::body(&p,f);
     let flat = cg_walk::flatten(&p,body);
     if u.cur.plain { constants(&p,&mut u,&flat); }
+    if u.release {
+        cg_unit::zeros(&mut u.cur.reads,count);
+        let mut slots: Vec<u64> = vec_new();
+        for i in 0usize..flat.stmt.len() {
+            cg_walk::inputs(&p,flat.stmt[i],&mut slots);
+            for j in 0usize..slots.len() { u.cur.reads[(slots[j]/2) as usize] += 1; }
+        }
+    }
     let grouped = declare_locals(&p,&mut u)?;
+    if !u.profile_02 { known(&p,&mut u)?; }
     enter(&p,&mut u,body)?;
     cg_emit::body(&p,&mut u,body)?;
     leave(&p,&mut u)?;
@@ -474,7 +572,7 @@ fn uses_operation(p: &Image, k: u64, op: u64) -> bool {
 
 const HOST_COUNT: usize = 52;
 
-pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses alloc {
+fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> Option<()> uses alloc {
     if !package_files(&p) { bad(&mut u,b"expected package-relative Core file paths"); return None; }
     u.profile_02 = cg_profile::uses_02(&p,&mut u.ty);
     u.layout.restrict = u.profile_02;
@@ -482,6 +580,7 @@ pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses 
         let services = u.profile_02 && cg_profile::func_02(&p,&mut u.ty,cg_core::func(&p,i as u64));
         if !services { cg_const::bind_tables(&p,&mut u,i as u64); }
     }
+    if !u.profile_02 { copies(&p,&mut u)?; }
     // Host operations in the order of their ordinals.
     let mut wanted = [0u8;HOST_COUNT];
     let env_copy = uses_operation(&p,INTRINSIC_HEAP,HEAPOP_VECENVCOPY);
@@ -504,6 +603,10 @@ pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses 
         if !hosted { put(&mut u.declarations,b"extern void mk_os_init(int, char **);\n"); }
         for op in 0usize..HOST_COUNT { if wanted[op] == 1 { cg_call::host_declaration(op as u64,&mut u.declarations); } }
     }
+    if !u.profile_02 {
+        u.reuse = cg_reuse::analyze(&p);
+        if u.reuse.slots.len() != 0 { put(&mut u.declarations,b"typedef struct { uint8_t ready, value; } mk_predicate_cache;\n"); }
+    }
     // Library callers and host operations may share stdin.
     u.standalone = !u.library && !host && !hosted;
     let mut grouped = false;
@@ -516,6 +619,14 @@ pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses 
     if hosted { runtime_main(&p,&mut u,threads,&runtime)?; } else { plain_main(&p,&mut u,host)?; }
 
     let mut fixed: Vec<u8> = vec_new();
+    if u.utf8 { cg_files::add(&mut fixed,b"utf8.c"); put(&mut fixed,b"\n"); }
+    if u.crc64 { cg_files::add(&mut fixed,b"crc64.c"); }
+    if u.crc16 { cg_files::add(&mut fixed,b"crc16.c"); }
+    if u.sha256 {
+        cg_files::add(&mut fixed,b"sha256.c");
+        if contains(&u.code,b"mk_sha256_pair_bytes(") { cg_files::add(&mut fixed,b"sha256/byte_pair.c"); }
+    }
+    if u.unroll { cg_files::add(&mut fixed,b"unroll.h"); }
     if contains(&u.code,b"mk_i_mul_fails(") { cg_files::add(&mut fixed,b"checked_product.h"); }
     if contains(&u.code,b"mk_i_signed_sum_fails(") { cg_files::add(&mut fixed,b"checked_sum.h"); }
     if u.owned_stdin { cg_files::add(&mut fixed,b"owned_stdin"); }
@@ -551,10 +662,11 @@ pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses 
     put(&mut first,&u.integer_text);
     for i in 0usize..u.extra.consts.len() { puts(&mut first,&u.t,u.extra.const_text[i]); }
 
-    let mut out: Vec<u8> = vec_new();
     cg_files::add(&mut out,b"header");
     section(&mut out,&fixed);
-    section(&mut out,b"");
+    let mut kernels: Vec<u8> = vec_new();
+    cg_plan::prelude(&u,&mut kernels);
+    section(&mut out,&kernels);
     section(&mut out,&u.definitions);
     section(&mut out,&first);
     put(&mut out,&tables);
@@ -567,5 +679,39 @@ pub fn emit(p: &Image, u: &mut Unit, runtime: &Runtime) -> Option<Vec<u8>> uses 
     decimal_text(&u,&mut out);
     if prototypes.len() != 0 { section(&mut out,&prototypes); }
     section(&mut out,&u.code);
-    Some(out)
+    Some(())
+}
+
+// A checksum can finish a byte copy that another function starts. That pass
+// is not translated yet, so refuse a program that has both.
+fn copies(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
+    let mut sums = false;
+    for i in 0usize..cg_core::fn_count(&p) {
+        let r = cg_crc::recognize(&p,cg_core::func(&p,i as u64));
+        if r.ok { sums = true; }
+    }
+    if !sums { return Some(()); }
+    for i in 0usize..cg_core::fn_count(&p) {
+        let f = cg_core::func(&p,i as u64);
+        if !cg_core::has_body(&p,f) { continue; }
+        u.cur.f = f;
+        cg_unit::zeros(&mut u.cur.tables,cg_core::local_count(&p,f));
+        let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+        for k in 0usize..flat.stmt.len() {
+            let s = flat.stmt[k];
+            if cg_core::kind(&p,s) != STMTKIND_WHILE { continue; }
+            let plan = cg_plan::analyze(&p,&mut u,s);
+            if plan.ok && plan.action == cg_plan::COPY && plan.dest[0] == INTTY_U8 {
+                u.span = cg_core::span(&p,s);
+                unsupported(&mut u,b"a byte copy in a program with a CRC-64 checksum");
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+// Append the C text of a program. False leaves the failure in the unit.
+pub fn translate(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> bool uses alloc {
+    match unit_text(&p,&mut u,&runtime,&mut out) { Some(_) => true, None => false, }
 }

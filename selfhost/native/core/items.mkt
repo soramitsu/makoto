@@ -420,6 +420,9 @@ fn defined(c: &Core, name: usize) -> usize {
     return 0;
 }
 
+// Enough steps for the deepest type that the seed accepts.
+const FUEL: usize = 40;
+
 // The type written at p, or zero.
 fn written(c: &mut Core, b: &Scope, s: &[u8], p: usize, fuel: usize) -> usize uses alloc {
     if fuel == 0 { return 0; }
@@ -445,14 +448,166 @@ fn written(c: &mut Core, b: &Scope, s: &[u8], p: usize, fuel: usize) -> usize us
     }
     if !ident(&s, p) { return 0; }
     let known = symbols::type_code_in(&b.table, &s, p);
-    if known >= 100 && known <= 16777316 { return defined(&c, known - 100); }
-    if known >= 20000100 && known <= 36777316 { return defined(&c, known - 20000100); }
+    if known >= 100 && known <= 16777316 { return define(&mut c, &b, &s, known - 100, fuel - 1); }
+    if known >= 20000100 && known <= 36777316 { return define(&mut c, &b, &s, known - 20000100, fuel - 1); }
     return 0;
+}
+
+// The seed's limits on the nesting and the size of structs.
+const LEVELS: usize = 8;
+const CELLS: usize = 65536;
+
+// The struct or enum whose name is at name, or zero. The first use of a
+// type adds it to Core, after the types of its fields.
+pub fn define(c: &mut Core, b: &Scope, s: &[u8], name: usize, fuel: usize) -> usize uses alloc {
+    let done = defined(&c, name);
+    if done != 0 { return done; }
+    let i = scope::token_at(&b, name);
+    if fuel == 0 || i == 0 { return 0; }
+    let mut lead = i - 1;
+    let keyword = b.tokens[lead] as usize;
+    let public = lead > 0 && at(&s, b.tokens[lead - 1] as usize, b"pub");
+    if public { lead -= 1; }
+    // The only attribute of a type is the one that makes it Copy.
+    let marked = lead > 0 && at(&s, b.tokens[lead - 1] as usize, b"]");
+    if at(&s, keyword, b"enum") { return define_enum(&mut c, &s, name, marked); }
+    if !at(&s, keyword, b"struct") { return 0; }
+    return define_struct(&mut c, &b, &s, name, public, marked, fuel - 1);
+}
+
+fn define_enum(c: &mut Core, s: &[u8], name: usize, marked: bool) -> usize uses alloc {
+    let open = next(&s, name);
+    if symbols::variant(&s, 20000100 + name, s.len()) == 0 { return 0; }
+    let _ = core::add_def(&mut c, core::ENUM, name, lex::end(&s, name), true);
+    let mut p = next(&s, open);
+    while p < s.len() && !at(&s, p, b"}")
+        decreases s.len() - p
+    {
+        let prior = p;
+        core::add_variant(&mut c, p, lex::end(&s, p));
+        // The seed keeps the first of two variants with one name.
+        if symbols::variant(&s, 20000100 + name, p) != core::member_count(&c, core::def_count(&c) - 1) { return 0; }
+        p = next(&s, p);
+        if at(&s, p, b"(") {
+            if !marked { return 0; }
+            p = next(&s, p);
+            while p < s.len() && !at(&s, p, b")")
+                decreases s.len() - p
+            {
+                let ty = type_at(&s, p);
+                if ty == 0 || ty == core::I8 || ty == core::I16 { return 0; }
+                core::add_payload(&mut c, ty);
+                p = next(&s, p);
+                if at(&s, p, b",") { p = next(&s, p); }
+            }
+            p = next(&s, p);
+        }
+        if at(&s, p, b",") { p = next(&s, p); }
+        if p <= prior { return 0; }
+    }
+    let d = core::def_count(&c) - 1;
+    return core::intern(&mut c, core::ENUM, d, NONE);
+}
+
+fn define_struct(c: &mut Core, b: &Scope, s: &[u8], name: usize, public: bool, marked: bool, fuel: usize) -> usize uses alloc {
+    let open = next(&s, name);
+    let close = shut(&b, &s, open);
+    let start = next(&s, open);
+    if start >= close || symbols::record_tail(&s, name) != close { return 0; }
+    let mut fields: Vec<u64> = vec_new();
+    let mut p = start;
+    while p < close
+        decreases close - p
+    {
+        let prior = p;
+        if at(&s, p, b"pub") {
+            if !public { return 0; }
+            p = next(&s, p);
+        }
+        let form = next(&s, next(&s, p));
+        if !ident(&s, p) || !at(&s, next(&s, p), b":") { return 0; }
+        let mut i: usize = 0;
+        while i < fields.len()
+            decreases fields.len() - i
+        {
+            if same_token(&s, fields[i] as usize, p) { return 0; }
+            i += 2;
+        }
+        let ty = written(&mut c, &b, &s, form, fuel);
+        if ty == 0 || !holds(&c, ty, marked) || code(&c, ty, core::VALUE) != symbols::type_code_in(&b.table, &s, form) { return 0; }
+        push(&mut fields, p);
+        push(&mut fields, ty);
+        p = symbols::after_type_in(&b.table, &s, form);
+        if at(&s, p, b",") { p = next(&s, p); }
+        else if p != close { return 0; }
+        if p <= prior { return 0; }
+    }
+    let d = core::add_def(&mut c, core::STRUCT, name, lex::end(&s, name), marked);
+    let mut i: usize = 0;
+    while i < fields.len()
+        decreases fields.len() - i
+    {
+        let field = fields[i] as usize;
+        core::add_field(&mut c, field, lex::end(&s, field), fields[i + 1] as usize);
+        i += 2;
+    }
+    let ty = core::intern(&mut c, core::STRUCT, d, NONE);
+    if ctext::levels(&c, ty) > LEVELS || cells(&c, ty) > CELLS { return 0; }
+    return ty;
+}
+
+// Whether a struct can have a field of this type.
+fn holds(c: &Core, ty: usize, marked: bool) -> bool {
+    let what = core::shape(&c, ty);
+    if marked && !copied(&c, ty) { return false; }
+    if ty == core::UNIT { return false; }
+    if what == 0 || what == core::ENUM || what == core::STRUCT { return true; }
+    let e = core::element(&c, ty);
+    if what == core::ARRAY { return !core::composite(e); }
+    if what == core::OPTION { return !core::owned(&c, ty) && copied(&c, e); }
+    if core::composite(e) { return core::shape(&c, e) == core::STRUCT && (!copied(&c, e) || plain(&c, e)); }
+    return e != core::U32;
+}
+
+// Whether every field of a struct is a scalar.
+pub fn plain(c: &Core, ty: usize) -> bool {
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if core::composite(core::field_type(&c, d, i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// The number of fields and array elements that a struct holds, with those
+// of the structs in it. The seed counts them when it bounds the size.
+fn cells(c: &Core, ty: usize) -> usize {
+    if core::shape(&c, ty) != core::STRUCT { return 0; }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut total: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let field = core::field_type(&c, d, i);
+        total += 1;
+        if core::shape(&c, field) == core::ARRAY { total += core::array_length(&c, field); }
+        else if core::shape(&c, field) == core::STRUCT { total += cells(&c, field); }
+        else if core::composite(field) && core::shape(&c, field) != core::ENUM { total += cells(&c, core::element(&c, field)); }
+        if total > CELLS { return total; }
+        i += 1;
+    }
+    return total;
 }
 
 // The type written at p for a value, or zero if it is not supported.
 pub fn value_type(c: &mut Core, b: &Scope, s: &[u8], p: usize) -> usize uses alloc {
-    let ty = written(&mut c, &b, &s, p, 4);
+    let ty = written(&mut c, &b, &s, p, FUEL);
     if ty == 0 || code(&c, ty, core::VALUE) != symbols::type_code_in(&b.table, &s, p) { return 0; }
     return ty;
 }
@@ -470,7 +625,7 @@ pub fn param_type(c: &mut Core, b: &Scope, s: &[u8], p: usize) -> usize uses all
     let mut form = p;
     if mode != core::VALUE { form = next(&s, p); }
     if mode == core::REF_MUT { form = next(&s, form); }
-    let ty = written(&mut c, &b, &s, form, 4);
+    let ty = written(&mut c, &b, &s, form, FUEL);
     if ty == 0 || code(&c, ty, mode) == 0 || code(&c, ty, mode) != symbols::type_code_in(&b.table, &s, p) { return 0; }
     return ty;
 }

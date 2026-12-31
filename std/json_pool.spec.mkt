@@ -67,6 +67,21 @@ pub fn array(t: &mut Table, items: &[usize]) -> Option<usize> uses alloc
 pub fn tagged(t: &mut Table, name: &[u8], args: &[usize]) -> Option<usize> uses alloc
     ensures match result { Some(i) => i < t.values.len(), None => true, };
 
+/// Follow zero-based array indices from root. An empty path selects
+/// root itself. A missing child or invalid root returns None.
+pub fn at_path(t: &Table, root: usize, path: &[usize]) -> Option<usize>
+    ensures match result {
+        Some(i) => i <= root && i < t.values.len() && root < t.values.len(),
+        None => true,
+    };
+
+/// Replace one occurrence in a nested array. Intern the rebuilt ancestors
+/// and return the new root ID. Existing IDs keep their original values.
+/// An empty path returns replacement when both IDs exist.
+pub fn replace_path(t: &mut Table, root: usize, path: &[usize], replacement: usize)
+    -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
 example table() admits Table { values: [], children: [], order: [] };
 example table() forbids Table { values: [], children: [], order: [0] };
 example size(Table { values: [[49]], children: [[]], order: [0] }) == 1;
@@ -122,3 +137,22 @@ example tagged(Table { values: [[49]], children: [[]], order: [0] }
     => Table { values: [[49],[34,120,34],[91,34,120,34,44,49,93]], children: [[],[],[1,0]], order: [1,0,2] }, b"x", [0]) admits Some(2);
 example tagged(Table { values: [], children: [], order: [] }
     => Table { values: [], children: [], order: [] }, b"x", []) forbids Some(0);
+example at_path(Table { values:[[49],[91,49,93]], children:[[],[0]], order:[0,1] },1,[0]) admits Some(0);
+example at_path(Table { values:[[49]], children:[[]], order:[0] },0,[]) admits Some(0);
+example at_path(Table { values:[[49]], children:[[]], order:[0] },0,[0]) admits None;
+example at_path(Table { values:[], children:[], order:[] },0,[]) forbids Some(0);
+example replace_path(Table {
+    values:[[49],[50],[91,49,93],[91,91,49,93,93]], children:[[],[],[0],[2]], order:[0,1,2,3]
+} => Table {
+    values:[[49],[50],[91,49,93],[91,91,49,93,93],[91,50,93],[91,91,50,93,93]],
+    children:[[],[],[0],[2],[1],[4]], order:[0,1,2,4,3,5]
+},3,[0,0],1) admits Some(5);
+example replace_path(Table { values:[[49],[50],[91,49,44,49,93]], children:[[],[],[0,0]], order:[0,1,2] }
+    => Table { values:[[49],[50],[91,49,44,49,93],[91,50,44,49,93]], children:[[],[],[0,0],[1,0]], order:[0,1,2,3] },
+    2,[0],1) admits Some(3);
+example replace_path(Table { values:[[49],[50]], children:[[],[]], order:[0,1] }
+    => Table { values:[[49],[50]], children:[[],[]], order:[0,1] },0,[],1) admits Some(1);
+example replace_path(Table { values:[[49]], children:[[]], order:[0] }
+    => Table { values:[[49]], children:[[]], order:[0] },0,[0],0) admits None;
+example replace_path(Table { values:[], children:[], order:[] }
+    => Table { values:[], children:[], order:[] },0,[],0) forbids Some(0);

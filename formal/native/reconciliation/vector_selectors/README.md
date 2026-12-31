@@ -29,7 +29,7 @@ four words. The binding fixture numbers its scratch variables afresh.
 The regression hashes come from the previous independent implementation.
 Fixture bodies are data and are never executed.
 
-The [packet reader](../concrete_vector.py) authenticates the Arm
+The [packet reader](../integrated_float_trials.py) authenticates the Arm
 tree and execution-formals archive before passing observations to Makoto.
 The independent Sail and C readers still supply the dispatch clauses.
 The standalone regression exercises the comparisons and their failure

@@ -12,30 +12,23 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import nofold_helpers
-else:
-    import nofold_helpers
-
-if __package__:
     from . import decode_bodies, decode_syntax, execute_bodies
-    from . import hidden_dispatch, trajectory, vector_hidden
-    from .path_evidence import check, digest, read_regular
+    from . import vector_sail
 else:
     import decode_bodies
     import decode_syntax
     import execute_bodies
-    import hidden_dispatch
-    import trajectory
-    import vector_hidden
-    from path_evidence import check, digest, read_regular
+    import vector_sail
+
+from core_binding import check, digest, read_regular
 
 
 def layout(model, functions, spans=None):
     if spans is None:
-        spans = vector_hidden.boundaries(model)
+        spans = vector_sail.boundaries(model)
     rows = [[name, text, *spans[name.encode()]] for name, text in functions.items()]
-    data = (model, trajectory.canonical(rows))
-    return json.loads(trajectory.run_checker("reconciliation/scratch_layout", [], data))
+    data = (model, decode_bodies.canonical(rows))
+    return json.loads(decode_bodies.run_checker("reconciliation/scratch_layout", [], data))
 
 
 def parse(text):
@@ -55,18 +48,18 @@ class Body:
 
 
 def programs(rows, meta, targets):
-    mode = "nofold" if nofold_helpers.enabled() else "bodies"
+    mode = "nofold" if decode_bodies.nofold_active() else "bodies"
     helpers = Path(__file__).with_name("scratch_programs") / "signatures.json"
-    data = (trajectory.canonical(rows), trajectory.canonical(meta), helpers.read_bytes(),
-            trajectory.canonical(targets))
-    result = json.loads(trajectory.run_checker("reconciliation/scratch_programs", [mode], data))
+    data = (decode_bodies.canonical(rows), decode_bodies.canonical(meta), helpers.read_bytes(),
+            decode_bodies.canonical(targets))
+    result = json.loads(decode_bodies.run_checker("reconciliation/scratch_programs", [mode], data))
     return [Body(row, projection, targets) for row, projection in zip(rows, result, strict=True)]
 
 
 def histories(mode, bodies, *groups):
     programs = [[b.name, b.borrow, b.local, b.slots, b.ops] for b in bodies]
-    documents = [trajectory.canonical(value) for value in (programs, *groups)]
-    return json.loads(trajectory.run_checker("reconciliation/scratch_paths", [mode], documents))
+    documents = [decode_bodies.canonical(value) for value in (programs, *groups)]
+    return json.loads(decode_bodies.run_checker("reconciliation/scratch_paths", [mode], documents))
 
 
 class Fetch:
@@ -247,7 +240,7 @@ def check_controls(dec, routines, meta, examples, reached):
 
 def audit(snapshot, bodies, routines, tables, requests, *, controls=False, execution=None):
     """Use pinned inputs from decode_bodies.observe. Optionally compare each branch count."""
-    return check_model(hidden_dispatch.model(snapshot), bodies, routines, tables, requests,
+    return check_model(vector_sail.model(snapshot), bodies, routines, tables, requests,
                        controls=controls, execution=execution)
 
 
@@ -261,10 +254,7 @@ def check_model(model, bodies, routines, tables, requests, *, spans=None, contro
         check(expected == observed, "different execution branch coverage")
     cells = Counter(t for slots, _ in meta.values() for t in slots.values())
     decoded, executed = histories("coverage", [*dec.values(), *ex.values()], sites, calls)
-    expected_cells = {"I": 1194, "B": 489}
-    if nofold_helpers.enabled():
-        check(digest(model) == nofold_helpers.MODEL, "wrong scratch control")
-        expected_cells = {"I": 1214, "B": 509}
+    expected_cells = decode_bodies.scratch_cells(model)
     check(cells == expected_cells, "different managed cell counts")
     report = {
         "model_sha256": digest(model),
@@ -288,15 +278,14 @@ def main():
     p.add_argument("--out", type=Path, required=True, help="new JSON output file")
     p.add_argument("--controls", action="store_true")
     args = p.parse_args()
-    base = trajectory.with_handlers(trajectory.checked(
-        read_regular(args.bundle, trajectory.MAX_SOURCE, "invalid trajectory bundle")))
+    base = decode_bodies.direct_sources(args.bundle)
     raw, evidence, inputs = decode_bodies.observe(base, args.sail, args.snapshot)
     check(digest(raw) == decode_bodies.SOURCES, "changed body sources")
     check(digest(evidence) == decode_bodies.OBSERVATIONS, "changed execution observations")
     report = audit(args.snapshot, *inputs, controls=args.controls, execution=json.loads(evidence)["execution"])
     report["observations_sha256"] = digest(evidence)
     with args.out.open("xb") as f:
-        f.write(trajectory.canonical(report))
+        f.write(decode_bodies.canonical(report))
     print(f"Checked 97 C functions and {report['execute']['counts']['paths']} execution paths.")
     if args.controls:
         print(f"Rejected {len(report['controls'])} altered cell histories.")

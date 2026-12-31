@@ -1,0 +1,176 @@
+use std::byte_pattern::full_match;
+use std::byte_pattern::match_at;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::decimal::canonical_u64;
+
+struct Names {
+    symbols: Pool,
+    declared: Pool,
+    assigned: Pool,
+    wide: Pool,
+}
+
+fn literal(data: &[u8]) -> Option<u64> {
+    let n = data.len();
+    if n > 2 && starts_with(&data,b"0x") { return std::hex::parse_u64(&data[2..n]); }
+    if n > 2 && starts_with(&data,b"0b") { return std::bit_text::parse_u64(&data[2..n]); }
+    canonical_u64(&data)
+}
+
+fn declare(names: &mut Names, key: &[u8], wide: bool) -> Option<()> uses alloc {
+    if !starts_with(&key,b"z") || key.len() < 2 { return None; }
+    let n = size(&names.declared);
+    let id = intern(&mut names.declared,&key)?;
+    if id != n { return None; }
+    if wide { intern(&mut names.wide,&key)?; }
+    Some(())
+}
+
+fn assign(names: &mut Names, key: &[u8], wide: bool) -> Option<u64> uses alloc {
+    locate(&names.declared,&key)?;
+    if (locate(&names.wide,&key) != None) != wide { return None; }
+    let n = size(&names.assigned);
+    let id = intern(&mut names.assigned,&key)?;
+    if id != n { return None; }
+    let symbol = intern(&mut names.symbols,&key)?;
+    Some(symbol as u64)
+}
+
+fn token(names: &mut Names, line: &[u8]) -> Option<[u64;5]> uses alloc {
+    if line.len() == 0 || equal(&line,b"{") || equal(&line,b"}") ||
+       starts_with(&line,b"RECREATE(") || starts_with(&line,b"CONVERT_OF(") {
+        return Some([0u64;5]);
+    }
+    if starts_with(&line,b"__label__ ") { return Some([8u64,0,0,0,0]); }
+    if starts_with(&line,b"bool ") || starts_with(&line,b"uint64_t ") {
+        let args = full_match(&line,b"@w@ @w@;")?;
+        if args.len() != 2 { return None; }
+        declare(&mut names,&args[1],equal(&args[0],b"uint64_t"))?;
+        return Some([0u64;5]);
+    }
+    if starts_with(&line,b"if (!(") {
+        let args = match_at(&line,b"if (!(@w@)) {",0)?;
+        if args.captures.len() != 1 { return None; }
+        let id = intern(&mut names.symbols,&args.captures[0])?;
+        return Some([7u64,id as u64,0,0,0]);
+    }
+    if starts_with(&line,b"if (") || starts_with(&line,b"} else {") {
+        let test = starts_with(&line,b"if (");
+        let arg = if test { full_match(&line,b"if (@w@) {")? }
+                  else { full_match(&line,b"} else {  @w@ = false;  }")? };
+        if arg.len() != 1 { return None; }
+        let id = intern(&mut names.symbols,&arg[0])?;
+        let kind = if test { 3u64 } else { 4u64 };
+        return Some([kind,id as u64,0,0,0]);
+    }
+    let lhs = match_at(&line,b"@w@ = ",0)?;
+    if lhs.captures.len() != 1 { return None; }
+    let rhs = copy(&line[lhs.end..line.len()])?;
+    let slice = starts_with(&rhs,b"(safe_rshift(");
+    let dest = assign(&mut names,&lhs.captures[0],slice)?;
+    if slice {
+        let m = full_match(&rhs,b"(safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)));")?;
+        if m.len() != 3 { return None; }
+        let src = intern(&mut names.symbols,&m[1])?;
+        return Some([1u64,dest,src as u64,canonical_u64(&m[0])?,canonical_u64(&m[2])?]);
+    }
+    if starts_with(&rhs,b"(") {
+        let m = full_match(&rhs,b"(@w@ == UINT64_C(@w@));")?;
+        if m.len() != 2 { return None; }
+        let src = intern(&mut names.symbols,&m[0])?;
+        return Some([2u64,dest,src as u64,literal(&m[1])?,0]);
+    }
+    if starts_with(&rhs,b"lt(") {
+        full_match(&rhs,b"lt(zSEE, z@w@);")?;
+        return Some([6u64,dest,0,0,0]);
+    }
+    let m = full_match(&rhs,b"@w@;")?;
+    if m.len() != 1 { return None; }
+    let src = intern(&mut names.symbols,&m[0])?;
+    Some([5u64,dest,src as u64,0,0])
+}
+
+fn program(text: &[u8], opcode: &[u8], tag: u64) -> Option<Vec<u8>> uses alloc {
+    let mut names = Names { symbols:pool(), declared:pool(), assigned:pool(), wide:pool() };
+    declare(&mut names,&opcode,true)?;
+    assign(&mut names,&opcode,true)?;
+    let mut at = 0usize;
+    let mut ops = writer();
+    let mut first = true;
+    let mut stop = 0u64;
+    while at < text.len() decreases text.len()-at {
+        let row = std::byte_fields::text_line(&text,at)?;
+        at = row.next;
+        let raw = copy(&text[row.start..row.end])?;
+        let span = std::byte_fields::trim_ascii(&raw);
+        let op = token(&mut names,&raw[span.start..span.end])?;
+        if op[0] == 0 { continue; }
+        if !first { put(&mut ops,b","); }
+        first = false;
+        put(&mut ops,b"[");
+        for j in 0usize..5usize {
+            if j > 0 { put(&mut ops,b","); }
+            number(&mut ops,op[j]);
+        }
+        put(&mut ops,b"]");
+        if op[0] == 7 || op[0] == 8 { stop = op[0]; break; }
+    }
+    if tag == 661 {
+        if stop != 8 { return None; }
+    } else if stop != 7 || size(&names.declared) != size(&names.assigned) { return None; }
+    let body = finish(ops)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,tag);
+    put(&mut out,b",");
+    number(&mut out,size(&names.symbols) as u64);
+    put(&mut out,b",[");
+    put(&mut out,&body);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn comparison(head: &[u8], tag: u64, successor: &[u8]) -> Option<()> uses alloc {
+    if occurrences(&head,b"zSEE") != 1 || occurrences(&head,b"CONVERT_OF(") != 1 ||
+       occurrences(&head,b"RECREATE(") != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"RECREATE(sail_int)(&@h_limit@); CONVERT_OF(sail_int, mach_int)(&@h_limit@, INT64_C(");
+    number(&mut out,tag);
+    put(&mut out,b")); @s_see@ = lt(zSEE, @h_limit@); } } else { @s_see@ = false; } ");
+    if tag == 661 {
+        put(&mut out,b"@s_outer@ = @s_see@; } else { @s_outer@ = false; } bool @s_test@; @s_test@ = @s_outer@; ");
+    } else {
+        if occurrences(&head,b"goto ") != 1 || occurrences(&head,b"if (!(") != 1 { return None; }
+        put(&mut out,b"bool @s_test@; @s_test@ = @s_see@; ");
+    }
+    put(&mut out,b"if (!(@s_test@)) { goto ");
+    put(&mut out,&successor);
+    put(&mut out,b"; } {");
+    let expected = finish(out)?;
+    let start = std::source_text::find_last(&head,b"RECREATE(");
+    shape::capture(&head[start..head.len()],&expected)?;
+    Some(())
+}
+
+pub fn read(head: &[u8], tag: u64, successor: &[u8]) -> Option<Guard> {
+    comparison(&head,tag,&successor)?;
+    let start = std::byte_pattern::search(&head,b" = zmergez3var.ztup1;",0)?;
+    let prefix = std::source_text::words(&head[0..start.end])?;
+    let m = full_match(&prefix,b"{ RECREATE(sail_int)(&zghz@d@); COPY(sail_int)(&zghz@d@, zmergez3var.ztup0); uint64_t @w@; @w@ = zmergez3var.ztup1;")?;
+    if m.len() != 4 || !equal(&m[0],&m[1]) || !equal(&m[2],&m[3]) || m[2].len() == 0 { return None; }
+    let packet = program(&head[start.end..head.len()],&m[2],tag)?;
+    if packet.len() == 0 { return None; }
+    Some(Guard { opcode:copy(&m[2])?, packet:packet })
+}

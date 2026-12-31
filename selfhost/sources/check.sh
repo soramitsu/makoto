@@ -164,8 +164,9 @@ settle
 rm -rf "$repo"
 "$sources" write "$tmp/store" sample "$url" "$rev" "$sha" "$tmp/copy" > "$tmp/three"
 cmp "$tmp/exact" "$tmp/three"
-"$sources" read sam-ple_2 "$url" "$rev" "$sha" "$tmp/copy" > "$tmp/four"
+"$sources" read sample "$url" "$rev" "$sha" "$tmp/copy" > "$tmp/four"
 cmp "$tmp/exact" "$tmp/four"
+refuse 'expected package sam-ple_2, found sample' read sam-ple_2 "$url" "$rev" "$sha" "$tmp/copy"
 refuse 'File exists (os error 17)' write "$tmp/store" sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
 chmod 644 "$tmp/copy/tools/run"

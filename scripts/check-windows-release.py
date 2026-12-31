@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -23,8 +24,7 @@ EXTRA = {"octet": 11, "workspace": 80, "pair": 20}
 FIXTURES = {"transfer": 28, "search": 53, "divrem": 42, "mask": 11,
             "codec": 52, "fill": 54, "ledger": 77, **EXTRA}
 TARGETS = {"x86_64": 0x8664, "aarch64": 0xAA64}
-SUITE_COUNTS = {"transfer": 6, "search": 8, "divrem": 9, "mask": 3, "codec": 8, "fill": 6, "ledger": 5,
-                "octet": 2, "workspace": 6, "pair": 2, "escape": 2}
+GATE = "windows/release_gate"
 PAIR_SHA256 = "3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e"
 
 
@@ -73,23 +73,29 @@ def compare_execution(kamotsu, package, binary, core, name):
             name, data, status, output, reference)
 
 
+@lru_cache(maxsize=1)
+def pair_prefixes():
+    return json.loads(audit.run_checker(GATE, ["prefixes"], []))
+
+
 def pair_block(binary, package, first):
-    # Match PairSweep.lean: 256 blocks of two-byte inputs, then single bytes and EOF.
-    if first < 256:
-        inputs = (bytes([first, second]) for second in range(256))
-    else:
-        inputs = [bytes([byte]) for byte in range(256)] + [b""]
     statuses = bytearray()
-    for data in inputs:
-        output = subprocess.run([binary], cwd=package, input=data, capture_output=True, timeout=30)
-        if output.returncode != pair_status(data) or output.stdout or output.stderr:
-            raise ValueError(f"pair.exe input {data.hex() or 'EOF'}: {output!r}")
+    stdout = stderr = b""
+    for prefix in pair_prefixes()[first]:
+        output = subprocess.run([binary], cwd=package, input=bytes.fromhex(prefix),
+                                capture_output=True, timeout=30)
+        if not 0 <= output.returncode <= 255:
+            raise ValueError(f"pair.exe input {prefix or 'EOF'}: {output!r}")
         statuses.append(output.returncode)
-    return statuses
+        stdout, stderr = output.stdout, output.stderr
+        if stdout or stderr:
+            break
+    return audit.run_checker(GATE, ["block", str(first)], [statuses, stdout, stderr])
 
 
 def sweep_pair(binary, package, path):
     statuses = bytearray()
+    pair_prefixes()
     with ThreadPoolExecutor(max_workers=8) as workers:
         blocks = workers.map(lambda first: pair_block(binary, package, first), range(257))
         for block in blocks:
@@ -105,18 +111,8 @@ def sweep_pair(binary, package, path):
 
 
 def check_suite(name, raw):
-    # A native test command can succeed while explicitly skipping individual cases.
-    records = list(map(json.loads, raw.splitlines()))
-    expected = SUITE_COUNTS[name]
-    cases = [r for r in records if r["kind"] in ("test", "example")]
-    interpreted = [(r["kind"], r["name"]) for r in cases if r["mode"] == "interpreter"]
-    native = [(r["kind"], r["name"]) for r in cases if r["mode"] == "native"]
-    if (len(interpreted) != expected or native != interpreted
-            or not any(r["kind"] == "status" and r["component"] == "Native" for r in records)
-            or any(r["passed"] is not True or (r["mode"] == "native" and r["skipped"] is not False)
-                   for r in cases)):
-        raise ValueError(f"{name}: expected {expected} matching native cases, got {cases}")
-    return len(native)
+    data = raw if isinstance(raw, bytes) else raw.encode()
+    return int(audit.run_checker(GATE, ["suite", name], [data]))
 
 
 def qualify(kamotsu, arch, directory, name, count, proof_inputs=None, pair_statuses=None):

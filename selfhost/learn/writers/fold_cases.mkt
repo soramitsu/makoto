@@ -1,0 +1,117 @@
+// This rectangular head observes only h0, but h0 reads h1 from the
+// right child and h1 in turn reads h2 from the left. h3 is a dead cycle.
+fn model(net: &mut [u64]) {
+    net[140] = 2;
+    net[141] = 2;
+    net[142] = 4;
+    net[143] = 2;
+    net[0] = 256;
+    net[81] = 254;
+    net[96] = 268;
+    net[17] = 257;
+    net[70] = 256;
+    net[32] = 254;
+    net[90] = 256;
+    net[98] = 510;
+    net[48] = 256;
+    net[95] = 256;
+    net[100] = 256;
+    net[105] = 253;
+    net[109] = 500;
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    let mut net = [255u64;144];
+    model(&mut net);
+    let fast = fold_writer::project(b"folded",&net,true,true)?;
+    let full = fold_writer::project(b"folded_full",&net,true,false)?;
+    print_bytes(&fast);
+    print_bytes(&full);
+    let nil = u64::MAX;
+    let unary = [9u64,2,nil, 3,4,0, 6,5,1];
+    let tree = [0u64,27,nil,nil, 220,0,nil,nil, 181,0,nil,1,
+                0,(-9i64) as% u64,2,nil, 131,0,0,3];
+    counted(b"unary_stream",&unary,false)?;
+    counted(b"branch_stream",&tree,true)?;
+    Some(())
+}
+
+fn masks() -> Option<()> uses alloc {
+    let mut net = [255u64;144];
+    model(&mut net);
+    let fast = fold_writer::project(b"pruned",&net,true,true)?;
+    let full = fold_writer::project(b"whole",&net,true,false)?;
+    assert std::bytes::occurrences(&fast,b"let h3 = ") == 0;
+    assert std::bytes::occurrences(&full,b"let h3 = ") == 2;
+    assert std::bytes::occurrences(&fast,b"let h2 = ") == 2;
+    net[100] = 255;
+    net[105] = 255;
+    let constant = fold_writer::project(b"constant",&net,false,true)?;
+    assert std::bytes::occurrences(&constant,b"saved") == 0;
+    assert std::bytes::occurrences(&constant,b"pending") > 0;
+    Some(())
+}
+
+#[test]
+fn omit_dead_channels_but_validate_even_constant_folds() uses alloc {
+    assert masks() == Some(());
+}
+
+// With one child, accumulate payloads in nonadjacent channels.
+// With two, use the cross-channel model above. The decoder reads
+// channel 0 initially and only channel 2 on later rows.
+fn counted(label: &[u8], input: &[u64], binary: bool) -> Option<()> uses alloc, io {
+    let mut m = [255u64;387];
+    m[0] = count::NODES;
+    m[1] = 1;
+    m[2] = 0;
+    let start = sequence::COUNT+sequence::TREE;
+    if binary {
+        model(&mut m[3..start]);
+        m[3+105] = 255;
+        m[3+109] = 255;
+    } else {
+        m[3+140] = 2;
+        m[3+141] = 1;
+        m[3+142] = 4;
+        m[3] = 256;
+        m[3+64] = 256;
+        m[3+33] = 256;
+        m[3+74] = 256;
+    }
+    m[3+143] = 4;
+    for j in 0usize..4 { m[3+100+6*j] = 256; }
+    m[start] = 4;
+    m[start+1] = 1;
+    m[start+16] = 256;
+    m[start+128+2] = 256;
+    m[start+128+5] = 256;
+    let body = direct::postorder_tree(&label,&m,false,false)?;
+    if std::bytes::occurrences(&body,b"let h3 = ") != 0
+        || (!binary && (std::bytes::occurrences(&body,b"let h1 = ") != 0
+            || std::bytes::occurrences(&body,b"pending") != 0)) { return None; }
+    let expected = stream::predict(&input,&m,None,false)?;
+    print_bytes(&body);
+    print_str("#[test]\nfn compare_");
+    print_bytes(&label);
+    print_str("() uses alloc {\nlet input = [");
+    for j in 0usize..input.len() {
+        if j != 0 { print_str(","); }
+        print_uint(input[j]);
+        if j == 0 { print_str("u64"); }
+    }
+    print_str("];\nlet row = ");
+    print_bytes(&label);
+    print_str("(&input,None);\nassert row.len() == ");
+    print_uint(expected.len() as u64);
+    print_str(";\n");
+    for j in 0usize..expected.len() {
+        print_str("assert row[");
+        print_uint(j as u64);
+        print_str("] == ");
+        print_uint(expected[j] as u64);
+        print_str(";\n");
+    }
+    print_str("}\n");
+    Some(())
+}

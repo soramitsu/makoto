@@ -1,0 +1,39 @@
+pub fn base(word: u32) -> Option<u32> {
+    let group = (word >> 25) & 15;
+    if group != 4 && group != 6 && group != 12 && group != 14 { return None; }
+    if word & 0x3a000000 == 0x28000000 {
+        if word & 0x00400000 != 0 { return None; }
+    } else {
+        let single = word & 0x3b000000;
+        if single != 0x39000000 && single != 0x38000000 { return None; }
+        // The vector register width uses the high opcode bit for Q stores.
+        let mask = if word & 0x04000000 != 0 { 1u32 } else { 3u32 };
+        if ((word >> 22) & mask) != 0 { return None; }
+    }
+    let reg = (word >> 5) & 31;
+    if reg >= 32 { return None; }
+    Some(reg)
+}
+
+pub fn non_frame_offsets(code: &[u8]) -> Option<Vec<u64>> {
+    if code.len()%4 != 0 { return None; }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < code.len() decreases code.len()-i {
+        if code.len()-i < 4 { return None; }
+        let op = std::little_endian::load32(&code,i);
+        match base(op) {
+            Some(reg) => {
+                if reg != 29 && reg != 31 {
+                    let room = vec_try_reserve(&mut out,1);
+                    if !room { return None; }
+                    vec_push(&mut out,i as u64);
+                }
+            },
+            None => {},
+        }
+        i += 4;
+    }
+    if out.len() > code.len()/4 { return None; }
+    Some(out)
+}

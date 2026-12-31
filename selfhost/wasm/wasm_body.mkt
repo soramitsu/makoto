@@ -245,9 +245,19 @@ fn three(b: &mut Body, value: u8) -> Result<(),Fault> {
     pop(&mut b,wasm_module::I32)
 }
 
+// Integers from floating point. Such an instruction is valid where it is
+// never reached, because nothing else there can have that type.
+fn conversion(b: &mut Body, into: u8) -> Result<(),Fault> uses alloc {
+    let from = pop_any(&mut b)?;
+    if from != UNKNOWN { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
+    push(&mut b,into);
+    Ok(())
+}
+
 fn bulk(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
     let sub = unsigned(&d,&mut c)?;
-    if sub < 8 { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
+    if sub < 4 { return conversion(&mut b,wasm_module::I32); }
+    if sub < 8 { return conversion(&mut b,wasm_module::I64); }
     if sub > 0x11 { return Err(Fault { code: wasm_fault::OPCODE, at: b.at }); }
     let first = unsigned(&d,&mut c)?;
     let mut second = 0usize;
@@ -561,6 +571,8 @@ fn instruction(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module) -> Result<(),
         return Ok(());
     }
     if wasm_num::is_unary(op as u64) || wasm_num::is_binary(op as u64) { return integer(&mut b,op); }
+    if (op >= 0xa8 && op <= 0xab) || op == 0xbc { return conversion(&mut b,wasm_module::I32); }
+    if (op >= 0xae && op <= 0xb1) || op == 0xbd { return conversion(&mut b,wasm_module::I64); }
     if op == 0x43 || op == 0x44 || (op >= 0x5b && op <= 0xbf) { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
     if op == 0xd0 {
         let kind = wasm_module::null_type(&d,&mut c)?;

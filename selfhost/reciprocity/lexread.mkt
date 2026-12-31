@@ -1,0 +1,164 @@
+// Project the three reader loops from one complete Makoto source.
+// Reject any unsupported control flow. The twelve guard operands
+// become data in the HOL definitions, never names or proofs.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+struct Lex { n: [usize;12], seen: [usize;3] }
+
+fn number(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at-i > 3 || (s[i] == 48 && p.at-i != 1) { return None; }
+    let mut v = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        v = v*10+(s[j] as usize)-48;
+    }
+    if v > 255 { return None; }
+    Some(v)
+}
+fn scan_skip(s: &[u8], p: &mut Scan, l: &mut Lex) -> Option<()> {
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader){while p.cursor<s.len(){let v=s[p.cursor];if v==") { return None; }
+    let val0 = number(&s,&mut p)?; l.n[0] = val0;
+    if !matches(&s,&mut p,b"{while p.cursor<s.len()&&s[p.cursor]!=") { return None; }
+    let val1 = number(&s,&mut p)?; l.n[1] = val1;
+    if !matches(&s,&mut p,b"{p.cursor+=1;}}else if v==") { return None; }
+    let val2 = number(&s,&mut p)?; l.n[2] = val2;
+    for i in 3usize..6 {
+        if !matches(&s,&mut p,b"||v==") { return None; }
+        let vali = number(&s,&mut p)?; l.n[i] = vali;
+    }
+    if !matches(&s,&mut p,b"{p.cursor+=1;}else{break;}}}") { return None; }
+    Some(())
+}
+fn scan_word(s: &[u8], p: &mut Scan, l: &mut Lex) -> Option<()> {
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader)->Option<usize>{skip(&s,&mut p);let start=p.cursor;")
+        || !matches(&s,&mut p,b"while p.cursor<s.len(){let v=s[p.cursor];if v<=") { return None; }
+    let val6 = number(&s,&mut p)?; l.n[6] = val6;
+    for i in 7usize..10 {
+        if !matches(&s,&mut p,b"||v==") { return None; }
+        let vali = number(&s,&mut p)?; l.n[i] = vali;
+    }
+    if !matches(&s,&mut p,b"{break;}if v>") { return None; }
+    let val10 = number(&s,&mut p)?; l.n[10] = val10;
+    if !matches(&s,&mut p,b"||p.cursor-start>=") { return None; }
+    let val11 = number(&s,&mut p)?; l.n[11] = val11;
+    if !matches(&s,&mut p,b"{return None;}p.cursor+=1;}if p.cursor==start{return None;}Some(start)}") { return None; }
+    Some(())
+}
+fn scan_accept(s: &[u8], p: &mut Scan) -> bool {
+    matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,token:u8)->bool{skip(&s,&mut p);")
+        && matches(&s,&mut p,b"if p.cursor>=s.len()||s[p.cursor]!=token{return false;}p.cursor+=1;true}")
+}
+fn collect(s: &[u8], l: &mut Lex) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"skip") {
+                if l.seen[0] != 0 { return None; }
+                scan_skip(&s,&mut p,&mut l)?;
+                l.seen[0] = 1;
+            } else if same(&s[i..p.at],b"accept") {
+                if l.seen[1] != 0 || !scan_accept(&s,&mut p) { return None; }
+                l.seen[1] = 1;
+            } else if same(&s[i..p.at],b"word") {
+                if l.seen[2] != 0 { return None; }
+                scan_word(&s,&mut p,&mut l)?;
+                l.seen[2] = 1;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || l.seen[0] == 0 || l.seen[1] == 0 || l.seen[2] == 0 { return None; }
+    Some(())
+}
+fn numeral(n: usize) uses io {
+    let mut k = n;
+    let mut count = 0usize;
+    while k > 0 {
+        if k >= 64 { print_str("(BlP64 "); k -= 64; }
+        else if k >= 8 { print_str("(BlP8 "); k -= 8; }
+        else { print_str("(BiS "); k -= 1; }
+        count += 1;
+    }
+    print_str("BiZ");
+    for i in 0usize..count { print_str(")"); }
+}
+fn emit(l: &Lex) uses io {
+    print_str("(def BlP8 (-> BiI BiI) (fn n BiI (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS n))))))))))\n");
+    print_str("(def BlP64 (-> BiI BiI) (fn n BiI (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 n))))))))))\n");
+    print_str("(def BlSemi BiI "); numeral(l.n[0]); print_str(")\n(def BlLF BiI "); numeral(l.n[1]); print_str(")\n");
+    print_str("(def BlWhite (-> BiI Prop) (fn v BiI ");
+    for i in 2usize..6 {
+        if i < 5 { print_str("(Or "); }
+        print_str("(BiEq v "); numeral(l.n[i]); print_str(") ");
+    }
+    print_str(")))))\n(def BlBreak (-> BiI Prop) (fn v BiI (Or (BiLe v "); numeral(l.n[6]);
+    print_str(") (Or (BiEq v "); numeral(l.n[7]); print_str(") (Or (BiEq v "); numeral(l.n[8]);
+    print_str(") (BiEq v "); numeral(l.n[9]); print_str("))))))\n");
+    print_str("(def BlTake (-> BiI BiI Prop) (fn v BiI n BiI (And (Not (BlBreak v)) (And (BiLe v ");
+    numeral(l.n[10]); print_str(") (BiLt n "); numeral(l.n[11]); print_str(")))))\n");
+    print_str("(def BlEnd (-> ByteStream BiI BiI (-> BiI Prop) Prop) (fn s ByteStream z BiI i BiI test (-> BiI Prop)\n");
+    print_str(" (Or (BiEq i z) (And (BiLt i z) (test (s i))))))\n");
+    print_str("(def BlComment (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI j BiI\n");
+    print_str(" (And (BiLe i z) (Pi R (-> BiI Prop) (-> (-> (BlEnd s z j (fn v BiI (BiEq v BlLF))) (R j))\n");
+    print_str(" (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlLF) (R (BiS k)) (R k))) (R i))))))\n");
+    print_str("(def BlHalt (-> BiI Prop) (fn v BiI (And (BiNe v BlSemi) (Not (BlWhite v)))))\n");
+    print_str("(def BlSkip (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI j BiI\n");
+    print_str(" (And (BiLe i z) (Pi R (-> BiI Prop) (-> (-> (BlEnd s z j BlHalt) (R j))\n");
+    print_str(" (Pi k BiI m BiI (-> (BiLt k z) (BiEq (s k) BlSemi) (BlComment s z k m) (R m) (R k)))\n");
+    print_str(" (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlSemi) (BlWhite (s k)) (R (BiS k)) (R k))) (R i))))))\n");
+    print_str("(def BlAccept (-> ByteStream BiI BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI t BiI j BiI\n");
+    print_str(" (Pi p Prop (-> (Pi k BiI (-> (BlSkip s z i k) (BiLt k z) (BiEq (s k) t) (BiEq (BiS k) j) p)) p))))\n");
+    print_str("(def BlReject (-> ByteStream BiI BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI t BiI j BiI\n");
+    print_str(" (And (BlSkip s z i j) (BlEnd s z j (fn v BiI (BiNe v t))))))\n");
+    print_str("(def BlBody (-> ByteStream BiI BiI BiI Prop) (fn s ByteStream z BiI start BiI j BiI\n");
+    print_str(" (Pi R (-> BiI BiI Prop) (-> (Pi n BiI (-> (BlEnd s z j BlBreak) (R j n)))\n");
+    print_str(" (Pi k BiI n BiI (-> (BiLt k z) (BlTake (s k) n) (R (BiS k) (BiS n)) (R k n))) (R start BiZ)))))\n");
+    print_str("(def BlWord (-> ByteStream BiI BiI BiI BiI Prop) (fn s ByteStream z BiI i BiI start BiI j BiI\n");
+    print_str(" (And (BlSkip s z i start) (And (BlBody s z start j) (BiNe j start)))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut l = Lex { n: [0usize;12], seen: [0usize;3] };
+    if collect(&s,&mut l) == None { return 1; }
+    emit(&l);
+    0
+}
+
+#[test]
+fn exact_guards() {
+    let mut p = Scan { at: 0 };
+    assert number(b"255",&mut p) == Some(255usize);
+    p.at = 0;
+    assert number(b"003",&mut p) == None;
+    p.at = 0;
+    assert number(b"256",&mut p) == None;
+    p.at = 0;
+    assert scan_accept(b"(s:&[u8],p:&mut Reader,token:u8)->bool{skip(&s,&mut p);if p.cursor>=s.len()||s[p.cursor]!=token{return false;}p.cursor+=1;true}",&mut p);
+    p.at = 0;
+    assert !scan_accept(b"(s:&[u8],p:&mut Reader,token:u8)->bool{skip(&s,&mut p);if p.cursor>=s.len()||s[p.cursor]!=token{return false;}p.cursor+=2;true}",&mut p);
+}

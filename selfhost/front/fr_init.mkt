@@ -1,0 +1,546 @@
+// Definite initialization and moves over the Core of one function
+// (kotowari/01, 3.1), through branches, joins and loops, including the locals
+// that specifications in the body and the clauses of loops mention
+// (kotowari/02, 3.1).
+//
+// Core writes every move and every assignment of a whole local down in the
+// order of evaluation, so this analysis is exact on it. Errors name locals of
+// the source and point at the statement. A temporary is initialized where it
+// is made.
+use diag::Span;
+use fr_core::at;
+use fr_core::content;
+use fr_core::item;
+use fr_core::place_of;
+use fr_core::size;
+use fr_core::variant;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::word;
+
+// The direct parts of a specification, with the ends of binder ranges.
+pub fn children(e: &Env, t: u64, out: &mut Vec<u64>) uses alloc {
+    let k = fr_core::term_kind(&e, t);
+    let x = fr_core::term_body(&e, t);
+    if k == core_ids::SPECKIND_COERCE || k == core_ids::SPECKIND_OLD || k == core_ids::SPECKIND_LIFT || k == core_ids::SPECKIND_NOT
+        || k == core_ids::SPECKIND_NEG || k == core_ids::SPECKIND_VIEW || k == core_ids::SPECKIND_SEQLEN || k == core_ids::SPECKIND_SOME
+        || k == core_ids::SPECKIND_MAPDOM || k == core_ids::SPECKIND_SETLEN || k == core_ids::SPECKIND_TAG || k == core_ids::SPECKIND_CAPACITY {
+        word(&mut out, x);
+        return;
+    }
+    if k == core_ids::SPECKIND_FIELD || k == core_ids::SPECKIND_REPEAT { word(&mut out, at(&e, x, 0)); return; }
+    if k == core_ids::SPECKIND_SEQCONCAT || k == core_ids::SPECKIND_SEQINDEX || k == core_ids::SPECKIND_SEQPUSH
+        || k == core_ids::SPECKIND_MAPREMOVE || k == core_ids::SPECKIND_MAPGET || k == core_ids::SPECKIND_SETINSERT
+        || k == core_ids::SPECKIND_SETREMOVE || k == core_ids::SPECKIND_SETCONTAINS {
+        word(&mut out, at(&e, x, 0));
+        word(&mut out, at(&e, x, 1));
+        return;
+    }
+    if k == core_ids::SPECKIND_BINARY || k == core_ids::SPECKIND_LET {
+        word(&mut out, at(&e, x, 1));
+        word(&mut out, at(&e, x, 2));
+        return;
+    }
+    if k == core_ids::SPECKIND_SEQUPDATE || k == core_ids::SPECKIND_SEQSUBRANGE || k == core_ids::SPECKIND_IF || k == core_ids::SPECKIND_MAPINSERT {
+        word(&mut out, at(&e, x, 0));
+        word(&mut out, at(&e, x, 1));
+        word(&mut out, at(&e, x, 2));
+        return;
+    }
+    if k == core_ids::SPECKIND_SEQLIT || k == core_ids::SPECKIND_ARRAY { terms(&e, x, &mut out); return; }
+    if k == core_ids::SPECKIND_BIGBITS || k == core_ids::SPECKIND_CALL || k == core_ids::SPECKIND_STRUCT { terms(&e, at(&e, x, 1), &mut out); return; }
+    if k == core_ids::SPECKIND_MACHINE || k == core_ids::SPECKIND_VARIANT { terms(&e, at(&e, x, 2), &mut out); return; }
+    if k == core_ids::SPECKIND_MATCH {
+        word(&mut out, at(&e, x, core_ids::SPECMATCH_0));
+        let arms = at(&e, x, core_ids::SPECMATCH_1);
+        let mut i = 0usize;
+        while i < size(&e, arms) { word(&mut out, at(&e, item(&e, arms, i), core_ids::SPECARM_BODY)); i += 1; }
+        return;
+    }
+    if k == core_ids::SPECKIND_FORALL || k == core_ids::SPECKIND_EXISTS {
+        ranges(&e, at(&e, x, core_ids::QUANTIFIER_0), &mut out);
+        word(&mut out, at(&e, x, core_ids::QUANTIFIER_1));
+        return;
+    }
+    // The rest has no parts. A new kind must be added above.
+    assert k == core_ids::SPECKIND_LOCAL || k == core_ids::SPECKIND_BOUND || k == core_ids::SPECKIND_SELFVALUE || k == core_ids::SPECKIND_RESULT
+        || k == core_ids::SPECKIND_INT || k == core_ids::SPECKIND_BOOL || k == core_ids::SPECKIND_UNIT || k == core_ids::SPECKIND_INTMIN
+        || k == core_ids::SPECKIND_INTMAX || k == core_ids::SPECKIND_SEQEMPTY || k == core_ids::SPECKIND_NONE
+        || k == core_ids::SPECKIND_MAPEMPTY || k == core_ids::SPECKIND_SETEMPTY;
+}
+fn terms(e: &Env, list: u64, out: &mut Vec<u64>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, list) { word(&mut out, item(&e, list, i)); i += 1; }
+}
+fn ranges(e: &Env, binders: u64, out: &mut Vec<u64>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, binders) {
+        let range = at(&e, item(&e, binders, i), core_ids::BINDER_RANGE);
+        if range != 0 { word(&mut out, at(&e, range - 1, 0)); word(&mut out, at(&e, range - 1, 1)); }
+        i += 1;
+    }
+}
+
+// The locals that a specification mentions outside `old`. Inside it only
+// parameters occur, read as they were at the entry.
+fn mentioned(e: &Env, t: u64, out: &mut Vec<u64>) uses alloc {
+    let k = fr_core::term_kind(&e, t);
+    if k == core_ids::SPECKIND_OLD { return; }
+    if k == core_ids::SPECKIND_LOCAL { word(&mut out, fr_core::term_body(&e, t)); return; }
+    let mut parts: Vec<u64> = vec_new();
+    children(&e, t, &mut parts);
+    let mut i = 0usize;
+    while i < parts.len() { mentioned(&e, parts[i], &mut out); i += 1; }
+}
+
+// A state is a byte that is 0 when no path leads here, then a byte for each
+// local that is 1 when it holds a value on every path.
+struct Checker {
+    locals: u64,
+    width: usize,
+    quiet: usize,
+    // For each loop around, innermost last, the states that leave it by
+    // `break` and that reach its head by `continue`.
+    frames: Vec<u8>,
+    // local, span of the errors so far
+    reported: Vec<usize>,
+}
+
+fn byte(out: &mut Vec<u8>, value: u8) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+fn copy(st: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, &st);
+    out
+}
+fn unreached(width: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    while out.len() < width { byte(&mut out, 0); }
+    out
+}
+// The seed assigns elements of a slice of bytes but not of a vector.
+fn put_at(st: &mut [u8], i: usize, value: u8) { st[i] = value; }
+// Another path with state `other` leads to the state at `from`.
+fn join(into: &mut [u8], from: usize, other: &[u8]) {
+    if other[0] == 0 { return; }
+    let first = into[from] == 0;
+    let mut i = 0usize;
+    while i < other.len() {
+        if first || other[i] == 0 { into[from + i] = other[i]; }
+        i += 1;
+    }
+}
+fn put_state(into: &mut [u8], other: &[u8]) {
+    let mut i = 0usize;
+    while i < other.len() { into[i] = other[i]; i += 1; }
+}
+fn holds(st: &[u8], l: u64) -> bool {
+    let i = l as usize + 1;
+    i >= st.len() || st[i] != 0
+}
+fn mark(st: &mut [u8], l: u64, value: u8) {
+    let i = l as usize + 1;
+    if i < st.len() { st[i] = value; }
+}
+fn push_frame(c: &mut Checker) uses alloc {
+    let end = c.frames.len() + 2 * c.width;
+    while c.frames.len() < end { byte(&mut c.frames, 0); }
+}
+fn pop_frame(c: &mut Checker) -> Vec<u8> uses alloc {
+    let from = c.frames.len() - 2 * c.width;
+    let out = copy(&c.frames[from..c.frames.len()]);
+    fr_state::cut_text(&mut c.frames, from);
+    out
+}
+
+const USED: usize = 0;
+const SPECIFIED: usize = 1;
+const CLAUSE: usize = 2;
+
+// The local has no value here. Say so once for each place.
+fn report(e: &mut Env, c: &mut Checker, l: u64, place: Span, what: usize) uses alloc {
+    if c.quiet > 0 || l as usize >= size(&e, c.locals) { return; }
+    let origin = at(&e, item(&e, c.locals, l as usize), core_ids::LOCALDECL_ORIGIN);
+    if variant(&e, origin) != core_ids::LOCALORIGIN_SOURCE { return; }
+    let mut i = 0usize;
+    while i < c.reported.len() {
+        if c.reported[i] == l as usize && c.reported[i + 1] == place.file && c.reported[i + 2] == place.lo && c.reported[i + 3] == place.hi { return; }
+        i += 4;
+    }
+    cell(&mut c.reported, l as usize);
+    cell(&mut c.reported, place.file);
+    cell(&mut c.reported, place.lo);
+    cell(&mut c.reported, place.hi);
+    if what == USED { fr_state::say(&mut e, b"use of `"); }
+    if what == SPECIFIED { fr_state::say(&mut e, b"this specification mentions `"); }
+    if what == CLAUSE { fr_state::say(&mut e, b"this loop clause mentions `"); }
+    let name = at(&e, content(&e, origin), core_ids::SOURCEORIGIN_NAME);
+    fr_state::say_core(&mut e, name);
+    if what == USED { fr_state::say(&mut e, b"`, which was moved on some path to here and not assigned again"); }
+    if what == SPECIFIED { fr_state::say(&mut e, b"`, which was moved on some path to here"); }
+    if what == CLAUSE { fr_state::say(&mut e, b"`, which is not definitely initialized before the loop head"); }
+    let code = if what == CLAUSE { fr_codes::CLAUSE_UNINIT } else { fr_codes::USE_AFTER_MOVE };
+    fr_state::fail(&mut e, code, place);
+}
+
+fn use_local(e: &mut Env, c: &mut Checker, l: u64, st: &[u8], place: Span) uses alloc {
+    if !holds(&st, l) { report(&mut e, &mut c, l, place, USED); }
+}
+fn operand(e: &mut Env, c: &mut Checker, o: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let k = variant(&e, o);
+    if k == core_ids::OPERAND_CONST { return; }
+    let l = content(&e, o);
+    use_local(&mut e, &mut c, l, &st, place);
+    if k == core_ids::OPERAND_MOVE { mark(&mut st, l, 0); }
+}
+fn operands(e: &mut Env, c: &mut Checker, list: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, list) { let o = item(&e, list, i); operand(&mut e, &mut c, o, &mut st, place); i += 1; }
+}
+fn read(e: &mut Env, c: &mut Checker, p: u64, st: &[u8], place: Span) uses alloc {
+    let l = fr_core::root(&e, p);
+    use_local(&mut e, &mut c, l, &st, place);
+}
+fn claim(e: &mut Env, c: &mut Checker, t: u64, st: &[u8], place: Span, what: usize) uses alloc {
+    let mut found: Vec<u64> = vec_new();
+    mentioned(&e, t, &mut found);
+    let mut i = 0usize;
+    while i < found.len() {
+        if !holds(&st, found[i]) { report(&mut e, &mut c, found[i], place, what); }
+        i += 1;
+    }
+}
+// Arguments are evaluated in order. The loans and the ghost arguments are
+// taken before any of them moves.
+fn arguments(e: &mut Env, c: &mut Checker, args: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let before = copy(&st);
+    let mut i = 0usize;
+    while i < size(&e, args) {
+        let a = item(&e, args, i);
+        i += 1;
+        let k = variant(&e, a);
+        let x = content(&e, a);
+        if k == core_ids::ARG_VALUE { operand(&mut e, &mut c, x, &mut st, place); }
+        if k == core_ids::ARG_SHARED || k == core_ids::ARG_MUT { read(&mut e, &mut c, x, &before, place); }
+    }
+}
+
+fn rvalue(e: &mut Env, c: &mut Checker, rv: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let k = variant(&e, rv);
+    let x = content(&e, rv);
+    if k == core_ids::RVALUE_USE || k == core_ids::RVALUE_COERCE || k == core_ids::RVALUE_SOME || k == core_ids::RVALUE_UNBOX || k == core_ids::RVALUE_UNPACK {
+        operand(&mut e, &mut c, x, &mut st, place);
+        return;
+    }
+    if k == core_ids::RVALUE_LOAD || k == core_ids::RVALUE_LEN || k == core_ids::RVALUE_TAG { read(&mut e, &mut c, x, &st, place); return; }
+    if k == core_ids::RVALUE_ARRAY { operands(&mut e, &mut c, x, &mut st, place); return; }
+    if k == core_ids::RVALUE_STRUCT { let fields = at(&e, x, core_ids::RVSTRUCT_FIELDS); operands(&mut e, &mut c, fields, &mut st, place); return; }
+    if k == core_ids::RVALUE_VARIANT { let fields = at(&e, x, core_ids::RVVARIANT_FIELDS); operands(&mut e, &mut c, fields, &mut st, place); return; }
+    if k == core_ids::RVALUE_UNARY { let o = at(&e, x, core_ids::RVUNARY_ARG); operand(&mut e, &mut c, o, &mut st, place); return; }
+    if k == core_ids::RVALUE_CAST { let o = at(&e, x, core_ids::RVCAST_ARG); operand(&mut e, &mut c, o, &mut st, place); return; }
+    if k == core_ids::RVALUE_REPEAT { let o = at(&e, x, core_ids::RVREPEAT_ELEM); operand(&mut e, &mut c, o, &mut st, place); return; }
+    if k == core_ids::RVALUE_BINARY {
+        let o = at(&e, x, core_ids::RVBINARY_LHS);
+        operand(&mut e, &mut c, o, &mut st, place);
+        let o = at(&e, x, core_ids::RVBINARY_RHS);
+        operand(&mut e, &mut c, o, &mut st, place);
+        return;
+    }
+    assert k == core_ids::RVALUE_NONE;
+}
+
+fn steps(e: &mut Env, c: &mut Checker, list: u64, st: &mut Vec<u8>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, list) {
+        let g = item(&e, list, i);
+        let kind = at(&e, g, core_ids::GHOSTSTMT_KIND);
+        let place = place_of(&e, at(&e, g, core_ids::GHOSTSTMT_SPAN));
+        ghost_step(&mut e, &mut c, kind, &mut st, place);
+        i += 1;
+    }
+}
+fn ghost_step(e: &mut Env, c: &mut Checker, kind: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let k = variant(&e, kind);
+    let x = content(&e, kind);
+    if k == core_ids::GHOSTKIND_ASSERT { let t = at(&e, x, core_ids::GHOSTASSERT_PROP); claim(&mut e, &mut c, t, &st, place, SPECIFIED); return; }
+    if k == core_ids::GHOSTKIND_ASSUME { let t = at(&e, x, core_ids::GHOSTASSUME_PROP); claim(&mut e, &mut c, t, &st, place, SPECIFIED); return; }
+    if k == core_ids::GHOSTKIND_ASSERTBY {
+        let t = at(&e, x, core_ids::GHOSTBY_PROP);
+        claim(&mut e, &mut c, t, &st, place, SPECIFIED);
+        let mut inner = copy(&st);
+        let list = at(&e, x, core_ids::GHOSTBY_STEPS);
+        steps(&mut e, &mut c, list, &mut inner);
+        return;
+    }
+    if k == core_ids::GHOSTKIND_ASSERTFORALL {
+        let mut parts: Vec<u64> = vec_new();
+        ranges(&e, at(&e, x, core_ids::GHOSTFORALL_BINDERS), &mut parts);
+        let guard = at(&e, x, core_ids::GHOSTFORALL_GUARD);
+        if guard != 0 { word(&mut parts, guard - 1); }
+        word(&mut parts, at(&e, x, core_ids::GHOSTFORALL_PROP));
+        let mut i = 0usize;
+        while i < parts.len() { claim(&mut e, &mut c, parts[i], &st, place, SPECIFIED); i += 1; }
+        let mut inner = copy(&st);
+        let list = at(&e, x, core_ids::GHOSTFORALL_STEPS);
+        steps(&mut e, &mut c, list, &mut inner);
+        return;
+    }
+    if k == core_ids::GHOSTKIND_LET {
+        let t = at(&e, x, core_ids::GHOSTLET_VALUE);
+        claim(&mut e, &mut c, t, &st, place, SPECIFIED);
+        mark(&mut st, at(&e, x, core_ids::GHOSTLET_DST), 1);
+        return;
+    }
+    if k == core_ids::GHOSTKIND_LEMMACALL {
+        let args = at(&e, x, core_ids::GHOSTCALL_ARGS);
+        let mut i = 0usize;
+        while i < size(&e, args) { let t = item(&e, args, i); claim(&mut e, &mut c, t, &st, place, SPECIFIED); i += 1; }
+        return;
+    }
+    if k == core_ids::GHOSTKIND_IF {
+        let t = at(&e, x, core_ids::GHOSTIF_COND);
+        claim(&mut e, &mut c, t, &st, place, SPECIFIED);
+        let mut other = copy(&st);
+        let list = at(&e, x, core_ids::GHOSTIF_THEN_STEPS);
+        steps(&mut e, &mut c, list, &mut st);
+        let list = at(&e, x, core_ids::GHOSTIF_ELSE_STEPS);
+        steps(&mut e, &mut c, list, &mut other);
+        join(&mut st, 0, &other);
+        return;
+    }
+    assert k == core_ids::GHOSTKIND_MATCH;
+    let t = at(&e, x, core_ids::GHOSTMATCH_SCRUTINEE);
+    claim(&mut e, &mut c, t, &st, place, SPECIFIED);
+    let arms = at(&e, x, core_ids::GHOSTMATCH_ARMS);
+    let mut after = unreached(c.width);
+    let mut i = 0usize;
+    while i < size(&e, arms) {
+        let mut arm = copy(&st);
+        let list = at(&e, item(&e, arms, i), core_ids::GHOSTARM_STEPS);
+        steps(&mut e, &mut c, list, &mut arm);
+        join(&mut after, 0, &arm);
+        i += 1;
+    }
+    if after[0] != 0 { put_state(&mut st, &after); }
+}
+
+fn block(e: &mut Env, c: &mut Checker, list: u64, st: &mut Vec<u8>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, list) && st[0] != 0 {
+        let s = item(&e, list, i);
+        let kind = at(&e, s, core_ids::STMT_KIND);
+        let place = place_of(&e, at(&e, s, core_ids::STMT_SPAN));
+        statement(&mut e, &mut c, kind, &mut st, place);
+        i += 1;
+    }
+}
+fn bind_pattern(e: &Env, pattern: u64, st: &mut Vec<u8>) {
+    let k = variant(&e, pattern);
+    let x = content(&e, pattern);
+    if k == core_ids::PATTERN_SOME && x != 0 { mark(&mut st, x - 1, 1); }
+    if k == core_ids::PATTERN_BIND {
+        let binds = at(&e, x, core_ids::PATTERNBIND_BINDS);
+        let mut i = 0usize;
+        while i < size(&e, binds) {
+            let l = item(&e, binds, i);
+            if l != 0 { mark(&mut st, l - 1, 1); }
+            i += 1;
+        }
+    }
+}
+
+// The head and, when the condition holds, the body of a loop. `st` becomes
+// the state at the end of the body, and the result is the state in which the
+// condition was evaluated.
+fn round(e: &mut Env, c: &mut Checker, x: u64, st: &mut Vec<u8>, place: Span) -> Vec<u8> uses alloc {
+    let head = at(&e, x, core_ids::STMTWHILE_HEAD);
+    block(&mut e, &mut c, head, &mut st);
+    if st[0] == 0 { return copy(&st); }
+    let cond = at(&e, x, core_ids::STMTWHILE_COND);
+    operand(&mut e, &mut c, cond, &mut st, place);
+    let out = copy(&st);
+    let body = at(&e, x, core_ids::STMTWHILE_BODY);
+    block(&mut e, &mut c, body, &mut st);
+    out
+}
+fn loop_statement(e: &mut Env, c: &mut Checker, x: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    // Look for the state that holds at every arrival at the head. Each round
+    // but the last takes a local away.
+    c.quiet += 1;
+    let width = c.width;
+    let mut changed = true;
+    while changed {
+        push_frame(&mut c);
+        let mut end = copy(&st);
+        let test = round(&mut e, &mut c, x, &mut end, place);
+        let frame = pop_frame(&mut c);
+        join(&mut end, 0, &frame[width..2 * width]);
+        changed = false;
+        if end[0] != 0 {
+            let mut i = 1usize;
+            while i < width {
+                if st[i] != 0 && end[i] == 0 { put_at(&mut st, i, 0); changed = true; }
+                i += 1;
+            }
+        }
+    }
+    c.quiet -= 1;
+    let clauses = at(&e, x, core_ids::STMTWHILE_INVARIANTS);
+    let mut i = 0usize;
+    while i < size(&e, clauses) {
+        let clause = item(&e, clauses, i);
+        let there = place_of(&e, at(&e, clause, core_ids::CLAUSE_SPAN));
+        let t = at(&e, clause, core_ids::CLAUSE_PROP);
+        claim(&mut e, &mut c, t, &st, there, CLAUSE);
+        i += 1;
+    }
+    let measures = at(&e, x, core_ids::STMTWHILE_DECREASES);
+    i = 0;
+    while i < size(&e, measures) {
+        let t = item(&e, measures, i);
+        let there = fr_core::term_place(&e, t);
+        claim(&mut e, &mut c, t, &st, there, CLAUSE);
+        i += 1;
+    }
+    push_frame(&mut c);
+    let mut end = copy(&st);
+    let exit = round(&mut e, &mut c, x, &mut end, place);
+    let frame = pop_frame(&mut c);
+    put_state(&mut st, &exit);
+    join(&mut st, 0, &frame[0..width]);
+}
+
+fn statement(e: &mut Env, c: &mut Checker, kind: u64, st: &mut Vec<u8>, place: Span) uses alloc {
+    let k = variant(&e, kind);
+    let x = content(&e, kind);
+    if k == core_ids::STMTKIND_LET {
+        let rv = at(&e, x, core_ids::STMTLET_RV);
+        rvalue(&mut e, &mut c, rv, &mut st, place);
+        mark(&mut st, at(&e, x, core_ids::STMTLET_DST), 1);
+        return;
+    }
+    if k == core_ids::STMTKIND_BOUNDSCHECK {
+        let o = at(&e, x, core_ids::STMTBOUNDSCHECK_INDEX);
+        operand(&mut e, &mut c, o, &mut st, place);
+        let p = at(&e, x, core_ids::STMTBOUNDSCHECK_PLACE);
+        read(&mut e, &mut c, p, &st, place);
+        mark(&mut st, at(&e, x, core_ids::STMTBOUNDSCHECK_DST), 1);
+        return;
+    }
+    if k == core_ids::STMTKIND_ASSIGN {
+        let o = at(&e, x, core_ids::STMTASSIGN_SRC);
+        operand(&mut e, &mut c, o, &mut st, place);
+        let p = at(&e, x, core_ids::STMTASSIGN_PLACE);
+        if size(&e, fr_core::projections(&e, p)) == 0 { mark(&mut st, fr_core::root(&e, p), 1); } else { read(&mut e, &mut c, p, &st, place); }
+        return;
+    }
+    if k == core_ids::STMTKIND_CALL {
+        let ghosts = at(&e, x, core_ids::STMTCALL_GHOST_ARGS);
+        let mut i = 0usize;
+        while i < size(&e, ghosts) { let t = item(&e, ghosts, i); claim(&mut e, &mut c, t, &st, place, SPECIFIED); i += 1; }
+        let args = at(&e, x, core_ids::STMTCALL_ARGS);
+        arguments(&mut e, &mut c, args, &mut st, place);
+        let dst = at(&e, x, core_ids::STMTCALL_DST);
+        if dst != 0 { mark(&mut st, dst - 1, 1); }
+        return;
+    }
+    if k == core_ids::STMTKIND_IF {
+        let o = at(&e, x, core_ids::STMTIF_COND);
+        operand(&mut e, &mut c, o, &mut st, place);
+        let mut other = copy(&st);
+        let inner = at(&e, x, core_ids::STMTIF_THEN_BLOCK);
+        block(&mut e, &mut c, inner, &mut st);
+        let inner = at(&e, x, core_ids::STMTIF_ELSE_BLOCK);
+        block(&mut e, &mut c, inner, &mut other);
+        join(&mut st, 0, &other);
+        return;
+    }
+    if k == core_ids::STMTKIND_SWITCH {
+        let o = at(&e, x, core_ids::STMTSWITCH_SCRUTINEE);
+        operand(&mut e, &mut c, o, &mut st, place);
+        let arms = at(&e, x, core_ids::STMTSWITCH_ARMS);
+        let mut after = unreached(c.width);
+        let mut i = 0usize;
+        while i < size(&e, arms) {
+            let arm = item(&e, arms, i);
+            let mut taken = copy(&st);
+            bind_pattern(&e, at(&e, arm, core_ids::SWITCHARM_PATTERN), &mut taken);
+            let inner = at(&e, arm, core_ids::SWITCHARM_BODY);
+            block(&mut e, &mut c, inner, &mut taken);
+            join(&mut after, 0, &taken);
+            i += 1;
+        }
+        put_state(&mut st, &after);
+        return;
+    }
+    if k == core_ids::STMTKIND_WHILE { loop_statement(&mut e, &mut c, x, &mut st, place); return; }
+    if k == core_ids::STMTKIND_RETURN {
+        let value = at(&e, x, core_ids::STMTRETURN_VALUE);
+        if value != 0 { operand(&mut e, &mut c, value - 1, &mut st, place); }
+        put_at(&mut st, 0, 0);
+        return;
+    }
+    if k == core_ids::STMTKIND_UNREACHABLE { put_at(&mut st, 0, 0); return; }
+    if k == core_ids::STMTKIND_GHOST { ghost_step(&mut e, &mut c, x, &mut st, place); return; }
+    if k == core_ids::STMTKIND_BREAK || k == core_ids::STMTKIND_CONTINUE {
+        let depth = at(&e, x, core_ids::LOOPJUMP_DEPTH) as usize;
+        let loops = c.frames.len() / (2 * c.width);
+        if depth < loops {
+            let mut from = (loops - 1 - depth) * 2 * c.width;
+            if k == core_ids::STMTKIND_CONTINUE { from += c.width; }
+            join(&mut c.frames, from, &st);
+        } else {
+            if k == core_ids::STMTKIND_BREAK { fr_state::say(&mut e, b"`Break`"); } else { fr_state::say(&mut e, b"`Continue`"); }
+            fr_state::say(&mut e, b" outside a loop of this depth");
+            fr_state::fail(&mut e, fr_codes::INTERNAL, place);
+        }
+        put_at(&mut st, 0, 0);
+        return;
+    }
+    if k == core_ids::STMTKIND_VARIANTCHECK { let p = at(&e, x, core_ids::STMTVARIANTCHECK_PLACE); read(&mut e, &mut c, p, &st, place); return; }
+    if k == core_ids::STMTKIND_RANGECHECK {
+        let lo = at(&e, x, core_ids::STMTRANGECHECK_LO);
+        operand(&mut e, &mut c, lo, &mut st, place);
+        let hi = at(&e, x, core_ids::STMTRANGECHECK_HI);
+        operand(&mut e, &mut c, hi, &mut st, place);
+        let p = at(&e, x, core_ids::STMTRANGECHECK_PLACE);
+        read(&mut e, &mut c, p, &st, place);
+        mark(&mut st, at(&e, x, core_ids::STMTRANGECHECK_LO_DST), 1);
+        mark(&mut st, at(&e, x, core_ids::STMTRANGECHECK_HI_DST), 1);
+        return;
+    }
+    // A drop of a whole local marks the end of its scope here. Later it
+    // disappears on the paths where the value already moved.
+    if k == core_ids::STMTKIND_DROP {
+        let p = at(&e, x, core_ids::STMTDROP_PLACE);
+        if size(&e, fr_core::projections(&e, p)) == 0 { mark(&mut st, fr_core::root(&e, p), 0); } else { read(&mut e, &mut c, p, &st, place); }
+        return;
+    }
+    if k == core_ids::STMTKIND_SPAWN {
+        let args = at(&e, x, core_ids::STMTSPAWN_ARGS);
+        operands(&mut e, &mut c, args, &mut st, place);
+        mark(&mut st, at(&e, x, core_ids::STMTSPAWN_DST), 1);
+        return;
+    }
+    assert k == core_ids::STMTKIND_WITHLOCK;
+    let p = at(&e, x, core_ids::STMTWITHLOCK_MUTEX);
+    read(&mut e, &mut c, p, &st, place);
+    let args = at(&e, x, core_ids::STMTWITHLOCK_ARGS);
+    arguments(&mut e, &mut c, args, &mut st, place);
+    let dst = at(&e, x, core_ids::STMTWITHLOCK_DST);
+    if dst != 0 { mark(&mut st, dst - 1, 1); }
+}
+
+// Check the body of a function, given its locals and the number of its
+// parameters.
+pub fn check(e: &mut Env, locals: u64, params: usize, body: u64) uses alloc {
+    let width = size(&e, locals) + 1;
+    let mut c = Checker { locals: locals, width: width, quiet: 0, frames: vec_new(), reported: vec_new() };
+    let mut st = unreached(width);
+    let mut i = 0usize;
+    while i <= params { put_at(&mut st, i, 1); i += 1; }
+    block(&mut e, &mut c, body, &mut st);
+}

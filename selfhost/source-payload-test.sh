@@ -13,6 +13,12 @@ esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 standard=$(CDPATH='' cd "${2:-$here/../std}" && pwd -P)
 fixtures=$here/maintainer/source-payload
+driver=
+if test "$#" = 3; then
+    driver=$(CDPATH='' cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+    test -x "$driver"
+fi
+test "$#" -le 3
 tmp=$(CDPATH='' cd "${TMPDIR:-/tmp}" && pwd -P)
 work=$(mktemp -d "$tmp/makoto-payload.XXXXXXXX")
 trap 'rm -r "$work"' EXIT
@@ -61,7 +67,8 @@ rand = true
 thread = true
 TOML
 printf '%s\n' 'mod symbolic_bytes;' 'use symbolic_bytes::Word;' 'fn main() {}' '' > pkg/src/main.mkt
-cp "$standard/symbolic_bytes.mkt" "$standard/symbolic_bytes.spec.mkt" pkg/src/
+cat "$standard/symbolic_bytes.mkt" > pkg/src/symbolic_bytes.mkt
+cat "$standard/symbolic_bytes.spec.mkt" > pkg/src/symbolic_bytes.spec.mkt
 cp -R pkg changes/exact
 printf '\n' >> pkg/src/symbolic_bytes.mkt
 {
@@ -267,3 +274,50 @@ grep -F 'Cannot establish symbolic_bytes::load#s18.postcondition.1' diagnostic >
 reject unchanged_inventory 1 inventory-full input
 grep -F 'Cannot establish symbolic_bytes::load#s18.postcondition.1' diagnostic > /dev/null
 echo 'Replayed 276 payload obligations on five packages and rejected 32 source changes, 12 rebound witnesses and 44 malformed or incompatible requests.'
+
+# The optional third argument enables release checks. Only these two
+# tools are installed in the isolated directory. The package pin and
+# evidence above are independently pinned by the fixture.
+if test -n "$driver"; then
+    export BIN=$work/bin
+    mkdir "$BIN"
+    ln -s "$driver" "$BIN/makoto-package"
+    ln -s "$derive" "$BIN/makoto-derive"
+    "$derive" evidence-lock-v1 payload candidate > extracted
+    cmp lock extracted
+    "$driver" lock pkg > direct.lock
+    cmp lock direct.lock
+    reject crossed 1 evidence-lock-v1 binary candidate
+    reject wrong_schema 1 evidence-lock-v1 payload lock
+    reject missing_digest 1 evidence-lock-v1 payload rejected/empty
+    sed 's/ 276$/ 0276/' candidate > rejected/padded_count
+    reject padded_count 1 evidence-lock-v1 payload rejected/padded_count
+    reject extra_action 2 source-payload-v1 pkg candidate evidence --build --build
+    reject empty_action 2 source-payload-v1 pkg candidate evidence ''
+    for action in build build-checked; do
+        "$derive" source-payload-v1 pkg candidate evidence "--$action" > verified.c
+        "$driver" "$action-locked" pkg lock > direct.c
+        test -s verified.c
+        cmp direct.c verified.c
+        reject truncated 1 source-payload-v1 pkg candidate rejected/last_missing "--$action"
+        reject trailing 1 source-payload-v1 pkg candidate rejected/trailing "--$action"
+        reject stale 1 source-payload-v1 changes/annotated candidate evidence "--$action"
+        reject invalid_method 1 source-payload-v1 pkg candidate rejected/incorrect_reduction "--$action"
+        set -- --payload
+        if test "$action" = build-checked; then set -- "$@" --checked; fi
+        dest=bundle-$action
+        sh "$here/source-release.sh" build pkg candidate "$dest" "$@"
+        cmp evidence "$dest/source.proof"
+        sh "$here/source-release.sh" verify pkg candidate "$dest" "$@"
+        cp rejected/last_missing "$dest/source.proof"
+        if sh "$here/source-release.sh" verify pkg candidate "$dest" "$@" > out 2> diagnostic; then exit 1; fi
+        test ! -s out
+        cp evidence "$dest/source.proof"
+        printf x >> "$dest/program"
+        if sh "$here/source-release.sh" verify pkg candidate "$dest" "$@" > out 2> diagnostic; then exit 1; fi
+        grep -F 'Rebuilt executable differs' diagnostic > /dev/null
+    done
+    if sh "$here/source-release.sh" build changes/annotated candidate refused --payload > out 2> diagnostic; then exit 1; fi
+    test ! -s out && test ! -e refused || exit 1
+    echo 'Verified both payload translations and executable bundles and rejected stale inputs, altered receipts and changed programs.'
+fi

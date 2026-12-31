@@ -1,0 +1,55 @@
+/// A validated, compact JSON header and the half-open range of the
+/// associated bytes in the input. Resume reading at end.
+pub struct Record {
+    pub header: Vec<u8>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Read a JSON array terminated by LF and then its binary payload.
+/// The array's last item must be an unsigned decimal byte count.
+/// The preceding items are application metadata. Payloads may contain
+/// any bytes, including LF. Return None on EOF or an incomplete record.
+pub fn read(data: &[u8], pos: usize) -> Option<Record> uses alloc
+    ensures match result {
+        Some(r) => pos < r.start && r.start <= r.end && r.end <= data.len(),
+        None => true,
+    };
+
+example read(b"[3]\n\xff\n\x00[0]\n",0) admits Some(Record { header:[91,51,93], start:4, end:7 });
+example read(b"[3]\n\xff\n\x00[0]\n",7) admits Some(Record { header:[91,48,93], start:11, end:11 });
+example read(b"[ \"a\", 1 ]\r\nx",0) admits
+    Some(Record { header:[91,34,97,34,44,49,93], start:12, end:13 });
+example read(b"[]\n",0) admits None;
+example read(b"[1]\n",0) admits None;
+example read(b"[1]",0) admits None;
+example read(b"[\"1\"]\nx",0) admits None;
+example read(b"[18446744073709551615]\nx",0) admits None;
+example read(b"[0]\n",4) admits None;
+example read(b"[\n0]\n",0) admits None;
+example read(b"[1]\n",0) forbids Some(Record { header:[], start:4, end:5 });
+
+/// Stage exactly count nonempty binary payloads under a caller-supplied
+/// basename prefix and zero-based decimal ordinals. The header must have
+/// exactly columns nonempty UTF-8 strings before its size field. Reject
+/// ASCII control characters (including tab and LF) and DEL.
+/// Return a TSV line for each record with the basename and the decoded
+/// strings, preserving input order. Input fields never determine a path.
+/// Use a private directory. Creation is exclusive and a failure may leave
+/// earlier files behind. Discard the directory on failure.
+pub fn stage(data: &[u8], folder: &[u8], prefix: &[u8], count: usize, columns: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+    ensures match result {
+        Some(_) => data.len() > 0 && folder.len() > 0 && count > 0 && columns > 0,
+        None => true,
+    };
+
+example stage(b"[\"x\",1]\nz",b".",b"../p",1,1) admits None;
+example stage(b"[\"x\",1]\nz",b".",b"p/q",1,1) admits None;
+example stage(b"[\"x\",0]\n",b".",b"p",1,1) admits None;
+example stage(b"[\"x\",1]\nz",b".",b"p",1,2) admits None;
+example stage(b"[\"x\\t\",1]\nz",b".",b"p",1,1) admits None;
+example stage(b"[\"bad\\u007f\",1]\nz",b".",b"p",1,1) admits None;
+example stage(b"[\"x\",1]\nz",b".",b"\xff",1,1) admits None;
+example stage(b"[null,1]\nz",b".",b"p",1,1) admits None;
+example stage([],[],[],0,1) forbids Some([]);

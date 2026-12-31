@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sys
 from tempfile import TemporaryDirectory
 
 import valid_first
@@ -74,31 +75,50 @@ def main(prepare_package=prepare, build=BUILD, description=__doc__):
     p = argparse.ArgumentParser(description=description)
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", type=Path, help="fresh package directory")
-    action.add_argument("--measure", type=Path, help="fresh measurement directory")
     action.add_argument("--replay", type=Path, help="existing matched study")
-    p.add_argument("--base", type=Path, help="delta archive for prepare, valid-first for measure")
-    p.add_argument("--kernel", type=Path, help="C file emitted from the selected release")
+    p.add_argument("--base", type=Path, help="delta archive for prepare")
     p.add_argument("--repeat-archive", type=Path, help="second study for joint replay")
     p.add_argument("--require-faster", action="store_true",
                    help="exit 2 if any elapsed block misses, including the repeat archive")
     args = p.parse_args()
     if args.prepare and args.require_faster:
-        p.error("--require-faster needs a measurement or replay")
-    if bool(args.base) != bool(args.prepare or args.measure) or bool(args.kernel) != bool(args.measure):
-        p.error("use --prepare with --base, --measure with --base and --kernel, or --replay alone")
+        p.error("--require-faster needs a replay")
+    if bool(args.base) != bool(args.prepare):
+        p.error("use --prepare with --base, or --replay alone")
     if args.repeat_archive and not args.replay:
         p.error("--repeat-archive requires --replay")
     if args.prepare:
         prepare_package(args.base, args.prepare)
         return
-    if args.measure:
-        matched.measure(args.measure, args.base, build, args.kernel)
     result = (compare(args.replay, args.repeat_archive, build) if args.repeat_archive
-              else matched.replay(args.measure or args.replay, build))
+              else matched.replay(args.replay, build))
     print(json.dumps(result, indent=2))
-    if (args.measure or args.require_faster) and result["wall_passes"] != result["unique_blocks"]:
+    if args.require_faster and result["wall_passes"] != result["unique_blocks"]:
         raise SystemExit(2)
 
 
+def observations(args):
+    """Expose the reference clocks or one matched image to the native study."""
+    import collected
+    import leading
+    import residual
+
+    action, name, path, *options = args
+    build = {"valid-first": matched.ORIGINAL, "payment-first": BUILD,
+             "residual": residual.BUILD, "leading": leading.BUILD, "collected": collected.BUILD}[name]
+    root = Path(path)
+    if action == "image":
+        return dict(image=matched.image(root, build), text=build.text[root.name], rust=BUILD.rust[root.name])
+    blocks = json.loads(Path(options[0]).read_bytes())["clocks"] if options else []
+    if action == "paired":
+        return compare(root, Path(options[1]), build, exclude=blocks)
+    seen = {tuple(map(tuple, block)) for block in blocks}
+    report = matched.replay(root, build, seen=seen)
+    return dict(report=report, clocks=sorted(seen))
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--observations"]:
+        print(json.dumps(observations(sys.argv[2:]), allow_nan=False))
+    else:
+        main()

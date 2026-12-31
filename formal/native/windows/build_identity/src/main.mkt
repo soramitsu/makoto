@@ -168,10 +168,13 @@ fn runner(env: &std::env::Snapshot, fields: &mut Vec<u8>, name: &[u8]) -> Option
 }
 
 fn hosted(arch: &[u8]) -> Option<Vec<u8>> uses alloc, env {
-    let env = match std::env::snapshot() {
-        Ok(data) => data,
+    match std::env::snapshot() {
+        Ok(env) => { return hosted_with(&arch,&env); },
         Err(_) => { return None; },
-    };
+    }
+}
+
+fn hosted_with(arch: &[u8], env: &std::env::Snapshot) -> Option<Vec<u8>> uses alloc {
     let mut fields: Vec<u8> = vec_new();
     runner(&env,&mut fields,b"GITHUB_WORKFLOW_REF")?;
     runner(&env,&mut fields,b"GITHUB_EVENT_NAME")?;
@@ -226,6 +229,35 @@ fn directory(request: &[u8], root: &[u8], create: bool) -> Option<Vec<u8>> uses 
     Some(body)
 }
 
+// The host parses option spellings. Keep the decision to allow a local
+// unsigned producer here, independently of attested identity checking.
+fn arguments(d: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let inputs = std::json_value::boolean(&d,field(&d,0,b"inputs"))?;
+    let local = std::json_value::boolean(&d,field(&d,0,b"unsigned"))?;
+    let fields: [usize;3] = [field(&d,0,b"run_id"),field(&d,0,b"attempt"),field(&d,0,b"commit")];
+    let mut supplied = false;
+    let mut complete = true;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        if is_value(&d,fields[i],b"null") { complete = false; }
+        else {
+            supplied = true;
+            let value = string(&d,fields[i])?;
+            if value.len() == 0 { complete = false; }
+        }
+    }
+    if !inputs {
+        if local || supplied {
+            eprint_bytes(b"checking producer identity requires --inputs\n");
+            return None;
+        }
+    } else if (local && supplied) || (!local && !complete) {
+        eprint_bytes(b"supply --run-id, --attempt and --commit together, or use --unsigned alone\n");
+        return None;
+    }
+    copy(b"ok")
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
     if equal(&mode,b"create") {
         let arch = std::file_args::path_argument(2)?;
@@ -238,6 +270,7 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
     }
     let metadata = read_argument(2,16777216)?;
     let d = sorted_ascii(&metadata)?;
+    if equal(&mode,b"arguments") { return arguments(&d); }
     if equal(&mode,b"identity") || equal(&mode,b"producer") {
         let mut out = writer();
         build(&mut out,&d,0,equal(&mode,b"producer"))?;

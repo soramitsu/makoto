@@ -1,0 +1,183 @@
+// Check the campaign's directory and report bytes independently of
+// benchmark replay. Manifest paths are data. Only local harness names
+// can select which files will be read.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_object::checked;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn data(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let name = path(&root,&file)?;
+    match std::file_snapshot::read(&name,67108864) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], text: &[u8]) -> Option<()> uses fs,alloc {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&text) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn manifest(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let raw = data(&root,&file)?;
+    let doc = std::json_order::compact_ascii(&raw)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let expected = concat(&pretty,b"\n")?;
+    if !equal(&raw,&expected) { eprint_bytes(b"noncanonical timing manifest\n"); return None; }
+    Some(doc)
+}
+
+fn fixed(list: &mut Pool, root: &[u8], stage: &[u8]) -> Option<()> uses alloc,fs,io {
+    let file = concat(&stage,b"manifest.json")?;
+    let doc = manifest(&root,&file)?;
+    let names = std::json_value::member_offsets(&doc,field(&doc,0,b"files"))?;
+    let id = intern(&mut list,&file)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&doc,names[i].key)?;
+        let filename = concat(&stage,&key)?;
+        let used = intern(&mut list,&filename)?;
+    }
+    Some(())
+}
+
+fn full(root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let study = path(&root,b"study")?;
+    let files = std::file_tree::files(&study,65536,48)?;
+    let mut wanted = pool();
+    for i in 0usize..2usize {
+        let key = if i == 0 { copy(b"delta")? } else { copy(b"difference")? };
+        let hold = concat(b"hold-",&key)?;
+        let folder = path(&root,&hold)?;
+        let checked_files = std::file_tree::files(&folder,65536,48)?;
+        let control = concat(&key,b"/")?;
+        let edge = concat(b"edges/",&control)?;
+        fixed(&mut wanted,&study,&edge)?;
+        let prefix = concat(b"comparisons/",&control)?;
+        let dirs = b"[\"first/\",\"repeat/\",\"chain/\",\"chain/first/\",\"chain/repeat/\"]";
+        for j in 0usize..5usize {
+            let suffix = string(&dirs,item(&dirs,0,j))?;
+            let file = concat(&prefix,&suffix)?;
+            fixed(&mut wanted,&study,&file)?;
+        }
+    }
+    if files.len() != size(&wanted) { eprint_bytes(b"missing or extra study files\n"); return None; }
+    for i in 0usize..files.len() {
+        if i >= files.len() || locate(&wanted,&files[i]) == None {
+            eprint_bytes(b"missing or extra study files\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+// A declared prefix permits only the listed files and their parent
+// directories. In particular, reject extra empty directories.
+fn prefix(root: &[u8], plan: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut wanted = pool();
+    let rows = array_offsets(&plan,field(&plan,0,b"files"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let file = string(&plan,rows[i])?;
+        let id = intern(&mut wanted,&file)?;
+        for j in 0usize..file.len() {
+            if j >= file.len() { return None; }
+            if file[j] == 47 {
+                let directory = intern(&mut wanted,&file[0..j+1])?;
+            }
+        }
+    }
+    let observed = match std::file_tree::entries(&root,65536,48) {
+        Some(files) => files,
+        None => { eprint_bytes(b"indirect timing input\n"); return None; },
+    };
+    if observed.len() != size(&wanted) {
+        eprint_bytes(b"timing files disagree with declared scope\n");
+        return None;
+    }
+    for i in 0usize..observed.len() {
+        if i >= observed.len() || locate(&wanted,&observed[i]) == None {
+            eprint_bytes(b"timing files disagree with declared scope\n");
+            return None;
+        }
+    }
+    let actual = data(&root,b"scope.json")?;
+    let expected = string(&plan,field(&plan,0,b"declaration"))?;
+    if !equal(&actual,&expected) { eprint_bytes(b"changed timing declaration\n"); return None; }
+    for i in 0usize..observed.len() {
+        if i >= observed.len() { return None; }
+        if ends_with(&observed[i],b"/manifest.json") {
+            let doc = manifest(&root,&observed[i])?;
+        }
+    }
+    Some(())
+}
+
+pub fn table(root: &[u8], host: &[u8], name: &[u8]) -> Option<usize> {
+    if root.len() == 0 || name.len() == 0 { return None; }
+    let pos = field(&host,0,&name);
+    let start = item(&host,pos,0);
+    let report = encoded(&host,start)?;
+    let sorted = std::json_order::sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let text = concat(&pretty,b"\n")?;
+    let md = string(&host,item(&host,pos,1))?;
+    let json = concat(&name,b".json")?;
+    let markdown = concat(&name,b".md")?;
+    let actual = data(&root,&json)?;
+    let description = data(&root,&markdown)?;
+    if !equal(&text,&actual) || !equal(&md,&description) {
+        eprint_bytes(b"changed timing table\n");
+        return None;
+    }
+    Some(start)
+}
+
+pub fn run(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"--study-labels") {
+        let raw = read_argument(2,1048576)?;
+        let items = std::json_text::from_lines(&raw)?;
+        let names = array_offsets(&items,0)?;
+        if names.len() != 9 { return None; }
+        return std::json_text::indented(&items,2);
+    }
+    let root = path_argument(2)?;
+    if equal(&mode,b"--study-inventory") {
+        full(&root)?;
+        return copy(b"ok");
+    }
+    let raw = read_argument(3,1048576)?;
+    let plan = checked(&raw)?;
+    if equal(&mode,b"--study-prefix") {
+        prefix(&root,&plan)?;
+        return copy(b"ok");
+    }
+    if equal(&mode,b"--study-edits") {
+        let declaration = string(&plan,field(&plan,0,b"declaration"))?;
+        let raw_edits = read_argument(4,1048576)?;
+        let edits = checked(&raw_edits)?;
+        let changed = string(&edits,item(&edits,0,0))?;
+        let short = string(&edits,item(&edits,0,1))?;
+        save(&root,b"scope",&declaration)?;
+        save(&root,b"changed",&changed)?;
+        save(&root,b"short",&short)?;
+        return copy(b"ok");
+    }
+    None
+}

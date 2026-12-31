@@ -1,0 +1,61 @@
+mod primitives;
+mod machine;
+mod sources;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+fn read_argument(i: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(i)?;
+    match std::file_snapshot::read(&path,limit) {
+        Ok(data) => Some(data), Err(_) => None,
+    }
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"manifest") {
+        return sources::source(&mode,b"",b"",b"",false);
+    }
+    if equal(&mode,b"old") || equal(&mode,b"new") {
+        let base = read_argument(2,2097152)?;
+        let stubs = read_argument(3,2097152)?;
+        let fetch = read_argument(4,2097152)?;
+        return sources::source(&mode,&base,&stubs,&fetch,false);
+    }
+    if equal(&mode,b"body") || equal(&mode,b"extract") || equal(&mode,b"profile") {
+        let kind = path_argument(2)?;
+        let c = equal(&kind,b"c");
+        if !c && !equal(&kind,b"sail") { return None; }
+        if equal(&mode,b"body") {
+            let key = path_argument(3)?;
+            let text = read_argument(4,1048576)?;
+            return sources::source(&mode,&key,&text,b"",c);
+        }
+        let data = read_argument(3,201326592)?;
+        if !c && equal(&mode,b"extract") {
+            let stubs = read_argument(4,2097152)?;
+            let fetch = read_argument(5,2097152)?;
+            return sources::source(&mode,&data,&stubs,&fetch,false);
+        }
+        return sources::source(&mode,&data,b"",b"",c);
+    }
+    if equal(&mode,b"hint") {
+        let data = read_argument(2,1048576)?;
+        return machine::hint(&data);
+    }
+    if equal(&mode,b"tops") {
+        let data = read_argument(2,1048576)?;
+        return machine::tops(&data);
+    }
+    if equal(&mode,b"sail") || equal(&mode,b"generated") || equal(&mode,b"rebound") {
+        let dest = path_argument(2)?;
+        let trees = read_argument(3,1048576)?;
+        return machine::project(&trees,&dest,!equal(&mode,b"sail"),equal(&mode,b"generated"));
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

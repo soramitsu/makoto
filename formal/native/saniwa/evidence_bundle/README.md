@@ -32,5 +32,6 @@ The [low-level command](../native_evidence.sh) is for callers that already
 verified the matching source. It takes `FAMILY IMAGE CORE OFUDA NEW_WORK`
 and optionally a previous bundle for replay. It writes the merged verifier
 log and the exact bundle to the fresh directory. A failed verifier
-produces no summary. The symbolic interpreters and the remaining archive
-and mutation adapters are still called through [verify.py](../verify.py).
+produces no summary. The [launcher](../verify.sh) selects the
+[goal readers](../native_entries/README.md), [mutation checks](../counterexamples/README.md)
+and [span replay](../span_checks/README.md).

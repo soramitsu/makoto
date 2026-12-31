@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Build or verify both Linux x86-64 P4 programs without executing either.
+"""Verify both archived Linux x86-64 P4 programs without executing either.
 
 Both use the object from the selected Linux guest and the same paired trial
-driver. Only the Rust columns implementation in selfcheck.rs differs. The
-default selects grouped. Use --count to select count-first explicitly.
+driver. Only the compiled control in selfcheck.rs differs. The default
+selects grouped. Use --count to select count-first explicitly.
 
 Run check_bundle on the Linux host from trusted copies of this module and
-linux_elf.py. The full check also reconstructs the inputs from the archive.
+linux_elf.py. The full check also reads the inputs from the archive.
 """
 import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
 import struct
-import subprocess
 
 import linux_elf
 
@@ -24,13 +23,6 @@ COUNT_MANIFEST = "8afeeb2e2a732b6e71ee21cefdb9cac7481e7f33c5731ad0116154331fdc48
 TARGET = "x86_64-unknown-linux-musl"
 CASES = ("original", "difference")
 RUST = ("main.rs", "selfcheck.rs", "oracles.rs", "timing.rs")
-COMMAND = [
-    "rustc", "--edition=2021", "--target", TARGET,
-    "-C", "linker=rust-lld", "-C", "link-self-contained=yes",
-    "--cfg", "inline_port", "--cfg", "thread_cpu",
-    "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "lto=fat",
-    "-C", "link-arg=../kernel.o", "main.rs", "-o", "measure",
-]
 
 
 def require(ok, reason):
@@ -47,7 +39,7 @@ def pin(*, count=False):
 
 
 def inputs(archive, *, count=False):
-    """Regenerate the stronger control, using only trusted checkout code."""
+    """Identify every staged input from the archive and the pinned controls."""
     import grouped_runs
     import mixes
     import room_linux
@@ -70,12 +62,13 @@ def inputs(archive, *, count=False):
     original = {name: (run / name).read_bytes() for name in RUST}
     for name, data in original.items():
         require(digest(data) == meta["files"][name], "changed Rust input " + name)
-    require(original["main.rs"] == (HERE / "main.rs").read_bytes(), "changed trial driver")
-    matched = mixes.matching_reference(run, grouped_runs.REFERENCES["difference"])
+    require(digest(original["main.rs"]) == mixes.CHAIN_DRIVER, "changed trial driver")
+    mixes.known_reference(run, grouped_runs.REFERENCES["difference"])
+    files = {name: digest(data) for name, data in files.items()}
     for case in CASES:
-        files.update({case + "/" + name: data for name, data in original.items()})
-    files["difference/selfcheck.rs"] = matched
-    info = dict(format=1, target=TARGET, command=COMMAND, thread_cpu=True,
+        files.update({case + "/" + name: digest(data) for name, data in original.items()})
+    files["difference/selfcheck.rs"] = grouped_runs.REFERENCES["difference"]
+    info = dict(format=1, target=TARGET, command=mixes.archived_commands("p4"), thread_cpu=True,
                 release=release["manifest"], linux_build=linux["build_sha256"],
                 rustc=meta["versions"]["rustc"], exports=linux["exports"])
     return info, files
@@ -145,28 +138,9 @@ def check(archive, out, *, count=False):
     info = check_bundle(out, count=count)
     expected, files = inputs(archive, count=count)
     require(all(info[key] == value for key, value in expected.items()), "different build metadata")
-    for name, data in files.items():
-        require(digest(data) == info["files"][name], "different staged input " + name)
+    for name, value in files.items():
+        require(value == info["files"][name], "different staged input " + name)
     return info
-
-
-def build(archive, out, *, count=False):
-    info, files = inputs(archive, count=count)
-    version = subprocess.check_output(["rustc", "--version"], text=True).strip()
-    require(version == info["rustc"], "different rustc version")
-    out.mkdir()
-    for case in CASES:
-        (out / case).mkdir()
-    for name, data in files.items():
-        (out / name).write_bytes(data)
-    for case in CASES:
-        subprocess.run(COMMAND, cwd=out / case, check=True)
-    info["files"], exports = inventory(out)
-    require(exports == info["exports"], "different Linux functions")
-    raw = (json.dumps(info, sort_keys=True, indent=2) + "\n").encode()
-    require(digest(raw) == pin(count=count), "P4 rebuild differs from the pinned pair")
-    (out / "manifest.json").write_bytes(raw)
-    return check_bundle(out, count=count)
 
 
 def main():
@@ -174,10 +148,8 @@ def main():
     parser.add_argument("--archive", required=True, type=Path, help="selected release directory")
     parser.add_argument("--count", action="store_true", help="select count-first (default grouped)")
     parser.add_argument("--out", type=Path, help="bundle directory (default ARCHIVE/p4)")
-    parser.add_argument("--check", action="store_true", help="verify only, without building")
     args = parser.parse_args()
-    run = check if args.check else build
-    report = run(args.archive, args.out or args.archive / "p4", count=args.count)
+    report = check(args.archive, args.out or args.archive / "p4", count=args.count)
     print(json.dumps(report, sort_keys=True, indent=2))
 
 

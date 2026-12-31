@@ -1,0 +1,135 @@
+// The files of a framed source. Canonical Core numbers them by the order
+// of their paths and counts the bytes of a span from the start of the file.
+use core::NONE;
+use core::push;
+use lex::at;
+use lex::end;
+use lex::next;
+use scope::Scope;
+
+// Four words for each file: its first byte in the framed source, the offset
+// of its module's name, the kind and the number of its path among them all.
+const ROW: usize = 4;
+pub const SOURCE: usize = 0;
+pub const SPEC: usize = 1;
+pub const PROOF: usize = 2;
+
+pub fn count(rows: &[u64]) -> usize { rows.len() / ROW }
+pub fn start(rows: &[u64], i: usize) -> usize { rows[i * ROW] as usize }
+// NONE for the root.
+pub fn name(rows: &[u64], i: usize) -> usize { rows[i * ROW + 1] as usize }
+pub fn kind(rows: &[u64], i: usize) -> usize { rows[i * ROW + 2] as usize }
+pub fn number(rows: &[u64], i: usize) -> usize { rows[i * ROW + 3] as usize }
+
+fn add(rows: &mut Vec<u64>, first: usize, name: usize, kind: usize) uses alloc {
+    push(&mut rows, first);
+    push(&mut rows, name);
+    push(&mut rows, kind);
+    push(&mut rows, 0);
+}
+
+// Find the files. A marker is a number sign and a word, and an attribute a
+// number sign and a bracket. The builder has checked the order of markers.
+pub fn find(rows: &mut Vec<u64>, b: &Scope, s: &[u8]) uses alloc {
+    add(&mut rows, 0, NONE, SOURCE);
+    let total = b.tokens.len();
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        let p = b.tokens[i] as usize;
+        let word = next(&s, p);
+        if at(&s, p, b"#") && !at(&s, word, b"[") {
+            let title = next(&s, word);
+            let mut what = SOURCE;
+            if at(&s, word, b"spec") { what = SPEC; }
+            if at(&s, word, b"proof") { what = PROOF; }
+            // The text begins on the next line.
+            add(&mut rows, end(&s, title) + 1, title, what);
+        }
+        i += 1;
+    }
+    order(&mut rows, &s);
+}
+
+pub fn append(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, text.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &text);
+}
+
+// Append the path of file i in a package.
+pub fn append_path(out: &mut Vec<u8>, rows: &[u64], s: &[u8], i: usize) uses alloc {
+    append(&mut out, b"src/");
+    append_module(&mut out, &rows, &s, i);
+    let what = kind(&rows, i);
+    if what == SPEC { append(&mut out, b".spec"); }
+    if what == PROOF { append(&mut out, b".proof"); }
+    append(&mut out, b".mkt");
+}
+
+pub fn append_module(out: &mut Vec<u8>, rows: &[u64], s: &[u8], i: usize) uses alloc {
+    let title = name(&rows, i);
+    if title == NONE { append(&mut out, b"main"); }
+    else { append(&mut out, &s[title..end(&s, title)]); }
+}
+
+// Whether the path one comes before the path two in the order of bytes.
+fn earlier(one: &[u8], two: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < one.len() && i < two.len()
+        decreases one.len() - i
+    {
+        if one[i] != two[i] { return one[i] < two[i]; }
+        i += 1;
+    }
+    return one.len() < two.len();
+}
+
+fn order(rows: &mut Vec<u64>, s: &[u8]) uses alloc {
+    let total = count(&rows);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        let mut own: Vec<u8> = vec_new();
+        append_path(&mut own, &rows, &s, i);
+        let mut before: usize = 0;
+        let mut k: usize = 0;
+        while k < total
+            decreases total - k
+        {
+            let mut other: Vec<u8> = vec_new();
+            append_path(&mut other, &rows, &s, k);
+            if earlier(&other, &own) { before += 1; }
+            k += 1;
+        }
+        rows[i * ROW + 3] = before as u64;
+        i += 1;
+    }
+}
+
+// The first companion, or NONE.
+pub fn companion(rows: &[u64]) -> usize {
+    let total = count(&rows);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        if kind(&rows, i) != SOURCE { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+// The row of the file that holds the byte p.
+pub fn holds(rows: &[u64], p: usize) -> usize {
+    let mut i = count(&rows);
+    while i > 1
+        decreases i
+    {
+        i -= 1;
+        if start(&rows, i) <= p { return i; }
+    }
+    return 0;
+}

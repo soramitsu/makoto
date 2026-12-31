@@ -1,0 +1,197 @@
+use std::byte_pool::intern;
+use std::little_endian::store64;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+
+pub fn start() -> Network {
+    Network { last:1, keys:std::byte_pool::pool(), records:vec_new(), clauses:1 }
+}
+
+pub fn input(c: &mut Network) -> Option<i64> {
+    if c.last < 1 || c.last == i64::MAX { return None; }
+    c.last += 1;
+    Some(c.last)
+}
+
+fn valid(n: i64, last: i64) -> bool {
+    last >= 1 && n != 0 && n >= -last && n <= last
+}
+
+// The reference encoder interns pairs of signed literals in order
+// of increasing variable number. Keep the signs in their original
+// two's-complement bits, including for complementary inputs.
+fn combine(c: &mut Network, left: i64, right: i64, parity: bool) -> Option<i64> uses alloc {
+    if !valid(left,c.last) || !valid(right,c.last) ||
+       left == i64::MIN || right == i64::MIN { return None; }
+    if left == right { return Some(if parity { -1i64 } else { left }); }
+    if left == -right { return Some(if parity { 1i64 } else { -1i64 }); }
+    let m = if left < 0 { -left } else { left };
+    let n = if right < 0 { -right } else { right };
+    let a = if m > n { right } else { left };
+    let b = if m > n { left } else { right };
+    if b == i64::MIN { return None; }
+    if a == 1 { return Some(if parity { -b } else { b }); }
+    if a == -1 { return Some(if parity { b } else { -1i64 }); }
+    let mut id = [0u8;17];
+    id[0] = if parity { 1u8 } else { 0u8 };
+    let first = store64(&mut id,1,a as% u64);
+    let second = store64(&mut id,9,b as% u64);
+    if !first || !second { return None; }
+    let j = intern(&mut c.keys,&id)?;
+    if j < c.records.len() {
+        let r = c.records[j];
+        return Some(r[3] as% i64);
+    }
+    if j != c.records.len() || c.clauses > u64::MAX-4 { return None; }
+    let result_id = input(&mut c)?;
+    let ok = vec_try_reserve(&mut c.records,1);
+    if !ok || c.clauses > u64::MAX-4 { return None; }
+    c.clauses += if parity { 4u64 } else { 3u64 };
+    let encoded = [a as% usize,b as% usize,if parity { 1usize } else { 0usize },result_id as% usize];
+    vec_push(&mut c.records,encoded);
+    Some(result_id)
+}
+
+pub fn gate(c: &mut Network, x: i64, y: i64, parity: bool) -> Option<i64> {
+    if x == 0 || y == 0 { return None; }
+    let v = combine(&mut c,x,y,parity)?;
+    if v == 0 || v == i64::MIN { return None; }
+    Some(v)
+}
+
+pub fn select_bit(c: &mut Network, cond: i64, yes: i64, no: i64) -> Option<i64> {
+    if !valid(cond,c.last) || !valid(yes,c.last) || !valid(no,c.last) ||
+       cond == i64::MIN || cond == 0 || yes == 0 || yes == i64::MIN { return None; }
+    if yes == no { return Some(yes); }
+    let on = gate(&mut c,cond,yes,false)?;
+    let off = gate(&mut c,-cond,no,false)?;
+    let inv = gate(&mut c,-on,-off,false)?;
+    Some(-inv)
+}
+
+fn clause(out: &mut Writer, values: &[i64], json: bool) uses alloc {
+    if json { put(&mut out,b",["); }
+    for j in 0usize..values.len() {
+        if j > 0 {
+            if json { put(&mut out,b","); }
+            else { put(&mut out,b" "); }
+        }
+        integer(&mut out,values[j]);
+    }
+    if json { put(&mut out,b"]"); }
+    else { put(&mut out,b" 0\n"); }
+}
+
+// Tseitin clauses in the historical discovery order. The independent
+// truth-table reader checks the same clauses that are written to DIMACS.
+fn clauses(out: &mut Writer, c: &Network, json: bool) -> Option<()> uses alloc {
+    if json { put(&mut out,b"[[1]"); }
+    else { put(&mut out,b"1 0\n"); }
+    // A checked append compares the entire prefix. Build a small group
+    // of gates separately so each literal only checks a bounded prefix.
+    let mut batch = writer();
+    for i in 0usize..c.records.len() {
+        let r = c.records[i];
+        let a = r[0] as% i64;
+        let b = r[1] as% i64;
+        let v = r[3] as% i64;
+        if a == i64::MIN || b == i64::MIN || v <= 1 { return None; }
+        let na = -a;
+        let nb = -b;
+        let nv = -v;
+        if r[2] == 0 {
+            let first = [a,nv];
+            let second = [b,nv];
+            let last = [na,nb,v];
+            clause(&mut batch,&first,json);
+            clause(&mut batch,&second,json);
+            clause(&mut batch,&last,json);
+        } else {
+            let low = [a,b,nv];
+            let high = [na,nb,nv];
+            let left = [a,nb,v];
+            let right = [na,b,v];
+            clause(&mut batch,&low,json);
+            clause(&mut batch,&high,json);
+            clause(&mut batch,&left,json);
+            clause(&mut batch,&right,json);
+        }
+        if i%32 == 31 || i+1 == c.records.len() {
+            let chunk = std::byte_writer::take(&mut batch)?;
+            put(&mut out,&chunk);
+        }
+    }
+    if json { put(&mut out,b"]"); }
+    Some(())
+}
+
+pub fn dimacs(c: &Network, root: i64) -> Option<Vec<u8>> {
+    if root == 0 || !valid(root,c.last) || c.clauses == u64::MAX { return None; }
+    let mut out = writer();
+    put(&mut out,b"p cnf ");
+    integer(&mut out,c.last);
+    put(&mut out,b" ");
+    number(&mut out,c.clauses+1);
+    put(&mut out,b"\n");
+    clauses(&mut out,&c,false)?;
+    let assertion = [root];
+    clause(&mut out,&assertion,false);
+    finish(out)
+}
+
+pub fn trace(c: &Network, limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{\"count\":");
+    integer(&mut out,c.last);
+    put(&mut out,b",\"gates\":[");
+    for i in 0usize..c.records.len() {
+        let r = c.records[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        integer(&mut out,r[0] as% i64);
+        put(&mut out,b",");
+        integer(&mut out,r[1] as% i64);
+        if r[2] == 0 { put(&mut out,b",false,"); }
+        else { put(&mut out,b",true,"); }
+        integer(&mut out,r[3] as% i64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"clauses\":");
+    clauses(&mut out,&c,true)?;
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    if doc.len() > limit || doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+pub fn truth_tables(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8usize {
+        let mut c = start();
+        let first = input(&mut c)?;
+        let second = input(&mut c)?;
+        let a = if i%4 < 2 { -first } else { first };
+        let b = if i%2 == 0 { -second } else { second };
+        let v = gate(&mut c,a,b,i >= 4)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        integer(&mut out,a);
+        put(&mut out,b",");
+        integer(&mut out,b);
+        if i >= 4 { put(&mut out,b",true,"); }
+        else { put(&mut out,b",false,"); }
+        integer(&mut out,v);
+        put(&mut out,b",");
+        clauses(&mut out,&c,true)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() > limit || doc.len() == 0 { return None; }
+    Some(doc)
+}

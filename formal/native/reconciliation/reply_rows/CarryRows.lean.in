@@ -1,0 +1,50 @@
+import ExecutionCarry
+namespace NiuePay.ExecutionCarry
+open ExecutionWrites
+set_option maxRecDepth 65536
+set_option maxHeartbeats 8000000
+def sail : Bank where
+  rows := fun t ci =>
+    if t then (if ci then @BANK011@ else @BANK010@)
+    else (if ci then @BANK001@ else @BANK000@)
+  size := by intro t ci; cases t <;> cases ci <;> rfl
+def emitted : Bank where
+  rows := fun t ci =>
+    if t then (if ci then @BANK111@ else @BANK110@)
+    else (if ci then @BANK101@ else @BANK100@)
+  size := by intro t ci; cases t <;> cases ci <;> rfl
+structure Site where
+  decoder : String
+  call : Nat
+  imm : Nat
+  carry : Nat
+  thumb : Bool
+def sites : List Site := [
+@SITES@]
+
+theorem paired : emitted = sail := by rfl
+theorem checked : sites.length = 17 ∧ (sites.filter (·.thumb)).length = 9 ∧
+    sites.all (fun p => p.call == 0 && p.carry == 0 && p.imm > 0) = true := by decide
+
+theorem every_site (p : Site) (mem : p ∈ sites) (second ci passed : Bool) (word : Nat)
+    (init : Expr) :
+    (p.call == 0 && p.carry == 0 && p.imm > 0) = true ∧
+    observe ⟨word,passed,reply (pair true emitted) ci⟩ true (trace p.thumb second) =
+      supplied (pair false sail) p.thumb second ci passed word ∧
+    observe ⟨word,passed,reply (pair false sail) ci⟩ false
+      { trace p.thumb second with start := .plain init } =
+      supplied (pair false sail) p.thumb second ci passed word :=
+  ⟨List.all_eq_true.mp checked.2.2 p mem,(entry _ _ paired _ _ _ _ _).1,
+    overridden _ _ _ _ _ _ _⟩
+
+example : pair false sail false true 0 = (0,1) := by decide
+example : pair false sail true true 0 = (0,1) := by decide
+example : pair true emitted false false 258 = (2147483648,1) := by decide
+example : pair true emitted true false 1024 = (2147483648,1) := by decide
+example : pair true emitted false true 256 ≠ (0,1) := by decide
+example : pair true emitted true true 1152 ≠ (1073741824,1) := by decide
+
+#print axioms paired
+#print axioms checked
+#print axioms every_site
+end NiuePay.ExecutionCarry

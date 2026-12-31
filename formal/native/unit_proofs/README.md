@@ -2,7 +2,7 @@
 
 Run `formal/native/unit_proofs/test.sh` to exercise the two encodings,
 Core shape checks and frame prerequisites with Kamotsu and jq. The
-[native suite](../native_suite.py) supplies the retained function table,
+[native suite](../checked_workers/replay.sh) supplies the retained function table,
 the checked Core fields and the original image bytes after source replay.
 
 * `adapter` checks that the exported address matches the symbol and the

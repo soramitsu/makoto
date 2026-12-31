@@ -9,7 +9,7 @@ pair. It adds no positions to the inventory.
 
 ## Source and generated C
 
-[The reader](execution_carry.py) checks both histories for a transfer
+[The Makoto reader](reply_rows/src/main.mkt) checks both histories for a transfer
 on the same Sail line at the same execution call. It compares the
 Sail tuple order with the actual C tuple construction, copies and
 assignment order. It checks the input fields, carry read and the four
@@ -17,7 +17,7 @@ normalized write traces against the original source, the repaired C
 and the pinned parent packet. Trace 27 returns A32 carry and 28 the
 A32 immediate. Trace 29 returns Thumb carry and 30 the Thumb immediate.
 
-The [helper evaluator](execution_helpers_paths.py) follows the Sail and C
+The [Makoto evaluator](reply_tables/README.md) in `carry` mode follows the Sail and C
 definitions of `A32ExpandImm_C`, `T32ExpandImm_C`, `Shift_C` and `ROR_C`.
 Each language yields 128 patterns across the two expansions, both values
 of the input carry and 32 values of the high five bits. The low seven
@@ -40,7 +40,7 @@ PSTATE.C at the read, successful storage operations and mathematical
 runtime primitives remain. The value result applies at corresponding
 transfers. Other decoder checks can still block the call. This proof
 does not establish that both decoders get there on every input. The
-Python projections and site binding are trusted.
+Makoto projections and host site binding are trusted.
 
 ## Evidence and reproduction
 
@@ -53,6 +53,14 @@ input it records A32 then Thumb. Each of the 16,384 pairs consists of
 two little-endian 64-bit values, immediate first. The driver rejects a
 pending exception or a high bit outside the declared width.
 
+The [native renderer](operand_trials/src/wire.mkt) checks the paired
+tables and expands them into 262,144 expected bytes. With Kamotsu from
+this checkout, run `sh reply_rows/test.sh`, `sh reply_tables/test.sh` and
+`sh operand_trials/test.sh` from this directory to test the bindings,
+proof source, wire tables and observation buffers on synthetic inputs.
+The [packet host](operand_proofs.py) authenticates the parent inputs,
+calls the generated-token checker and runs the selected replay.
+
 From `formal/native/reconciliation`, use the extracted Sail packet,
 dispatch `arm64` directory, retry qualification root, original write
 packet, rebuilt repaired `armv9.o`, Lean 4.30.0 tools and a new output
@@ -60,10 +68,10 @@ directory. Native replay requires the qualified Darwin arm64 toolchain.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS execution_carry.py --packet "$packet" --arm "$arm" --root "$root" \
+python3.12 -OBS operand_proofs.py --run-carry --packet "$packet" --arm "$arm" --root "$root" \
     --writes "$writes" --object "$object" --gmp /opt/homebrew/opt/gmp \
     --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS execution_carry.py --packet "$packet" --arm "$arm" --root "$root" \
+python3.12 -OBS operand_proofs.py --run-carry --packet "$packet" --arm "$arm" --root "$root" \
     --writes "$writes" --archive "$out"
 ```
 

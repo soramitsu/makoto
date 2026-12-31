@@ -123,6 +123,10 @@ refuse reached "$plan" logs data "$proof"
 for mode in flags threaded; do
     jq ".$mode.current" "$plan" > current
     jq ".$mode.issued" "$plan" > issued
+    for driver in $(jq -r 'keys[]' current); do
+        actual=$(shasum -a 256 "$here/../$driver" | cut -d' ' -f1)
+        test "$actual" = "$(jq -r --arg k "$driver" '.[$k]' current)"
+    done
     for bundle in current issued; do
         "$reader" "$mode" "$plan" current "$bundle" | jq -e --slurpfile doc "$bundle" '.==$doc[0]' >/dev/null
         jq '.extra="unapproved"' "$bundle" > wrong

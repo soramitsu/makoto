@@ -1,0 +1,157 @@
+use decode::Link;
+use decode::Schedule;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::arm64_encoding::branch;
+
+pub fn parse(doc: &[u8], pos: usize) -> Option<Caller> {
+    if pos >= doc.len() { return None; }
+    let a = array_offsets(&doc,pos)?;
+    if a.len() != 6 { return None; }
+    let bytes = string(&doc,a[4])?;
+    let data = string(&doc,a[5])?;
+    let closure = std::hex::decode(&bytes)?;
+    let bridge = std::hex::decode(&data)?;
+    if closure.len() != 1124 || bridge.len() != 308 { return None; }
+    Some(Caller { first:unsigned(&doc,a[0])?, adapter:unsigned(&doc,a[1])?,
+                  batch:unsigned(&doc,a[2])?, panic:unsigned(&doc,a[3])?, closure:closure, bridge:bridge })
+}
+
+fn site(i: usize) -> usize
+    ensures result <= 251
+{
+    let sites = [19usize,33,47,62,77,93,109,124,139,155,171,187,203,219,235,251];
+    if i >= 16 { return 0; }
+    let k = sites[i];
+    if k > 251 { return 0; }
+    k
+}
+
+fn partition(s: &Schedule) -> bool {
+    for i in 0usize..16 {
+        let hi = if i == 15 { 1000000u32 } else { (i as u32+1)*65535 };
+        if s.calls[i].site != site(i) || s.calls[i].lo != i as u32*65535 || s.calls[i].hi != hi {
+            return false;
+        }
+    }
+    true
+}
+
+fn relocate(reference: &Caller, link: &Link, target: u64) -> Option<Caller> uses alloc {
+    if link.base > u64::MAX-1120 || link.adapter > u64::MAX-284 { return None; }
+    let mut body = copy(&reference.closure)?;
+    let mut bridge = copy(&reference.bridge)?;
+    for i in 0usize..16 {
+        let pos = 4*site(i);
+        let word = branch(link.base+pos as u64,link.adapter,true)?;
+        let ok = store32(&mut body,pos,word);
+        if !ok { return None; }
+    }
+    let tail = branch(link.base+1120,link.panic,true)?;
+    let ok = store32(&mut body,1120,tail);
+    if !ok { return None; }
+    let call = branch(link.adapter+284,target,true)?;
+    let ok = store32(&mut bridge,284,call);
+    if !ok { return None; }
+    Some(Caller { first:link.base, adapter:link.adapter, batch:target, panic:link.panic,
+                  closure:body, bridge:bridge })
+}
+
+fn rejected(data: &[u8], expected: &[u8]) -> Option<usize> uses alloc {
+    if data.len() > 1124 || !equal(&data,&expected) { return None; }
+    let mut bytes = copy(&data)?;
+    for i in 0usize..data.len() {
+        for bit in 0u32..8 {
+            if i >= data.len() || i >= bytes.len() { return None; }
+            bytes[i] = data[i] ^ (1u8 <<% bit);
+            if equal(&bytes,&expected) { return None; }
+        }
+        if i >= data.len() || i >= bytes.len() { return None; }
+        bytes[i] = data[i];
+    }
+    Some(8*data.len())
+}
+
+// Move one endpoint, then re-encode all calls from their own addresses.
+// The adapter reader separately checks the changed batch target.
+fn shifted(c: &Caller, reference: &Caller, code: &[u32]) -> Option<()> uses alloc,io {
+    if c.first > u64::MAX-4 || c.adapter > u64::MAX-4 ||
+       c.batch > u64::MAX-4 || c.panic > u64::MAX-4 { return None; }
+    for i in 0usize..4 {
+        let first = if i == 0 { c.first+4 } else { c.first };
+        let adapter = if i == 1 { c.adapter+4 } else { c.adapter };
+        let target = if i == 2 { c.batch+4 } else { c.batch };
+        let panic = if i == 3 { c.panic+4 } else { c.panic };
+        let link = Link { base:first, adapter:adapter, panic:panic };
+        let other = relocate(&reference,&link,target)?;
+        if equal(&other.closure,&c.closure) && equal(&other.bridge,&c.bridge) { return None; }
+        if i != 2 {
+            match decode::read(&code,&link,true) {
+                Some(_) => { return None; }, None => {},
+            }
+        }
+    }
+    Some(())
+}
+
+fn mutations(c: &Caller, reference: &Caller, expected: &Caller, link: &Link, code: &[u32],
+             doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,io {
+    let n = rejected(&c.closure,&expected.closure)?;
+    let m = rejected(&c.bridge,&expected.bridge)?;
+    if n != 8992 || m != 2464 || unsigned(&doc,field(&doc,pos,b"wrapper_bit_mutations"))? != m as u64 ||
+        unsigned(&doc,field(&doc,pos,b"wrapper_binding_mutations"))? != 3 { return None; }
+    let changes = controls::classify(&code,&link)?;
+    let combined = decode::read(&changes.alternate,&link,true)?;
+    if !partition(&combined) { return None; }
+    let gap = controls::changed(&code,&link)?;
+    if partition(&gap.schedule) { return None; }
+    shifted(&c,&reference,&code)?;
+    let count = unsigned(&changes.summary,field(&changes.summary,0,b"rejected"))?;
+    if count != 8950 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"canonical_bit_rejections\":");
+    number(&mut out,(n+m) as u64);
+    put(&mut out,b",\"adapter_bit_rejections\":");
+    number(&mut out,m as u64);
+    put(&mut out,b",\"closure_bit_rejections\":");
+    number(&mut out,count);
+    put(&mut out,b",\"equivalent_movz_width_sites\":");
+    put_json(&mut out,&changes.summary,field(&changes.summary,0,b"movz_widths"))?;
+    put(&mut out,b",\"wrong_addresses\":4,\"consistent_gap\":1}");
+    finish(out)
+}
+
+pub fn check(mode: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let items = array_offsets(&doc,0)?;
+    if items.len() == 0 { return None; }
+    let c = parse(&doc,items[0])?;
+    let link = Link { base:c.first, adapter:c.adapter, panic:c.panic };
+    let mut words = [0u32;281];
+    for i in 0usize..281 { words[i] = load32(&c.closure,4*i); }
+    let schedule = decode::read(&words,&link,false)?;
+    if !partition(&schedule) {
+        eprint_bytes(b"different million-row partition\n");
+        return None;
+    }
+    if equal(&mode,b"caller-bind") && items.len() == 1 { return copy(b"ok"); }
+    if items.len() < 2 { return None; }
+    let reference = parse(&doc,items[1])?;
+    let expected = relocate(&reference,&link,c.batch)?;
+    if !equal(&c.closure,&expected.closure) { eprint_bytes(b"noncanonical timing closure\n"); return None; }
+    if !equal(&c.bridge,&expected.bridge) { eprint_bytes(b"noncanonical adapter\n"); return None; }
+    if equal(&mode,b"caller-compare") && items.len() == 2 { return copy(b"ok"); }
+    if !equal(&mode,b"caller-controls") || items.len() != 3 { return None; }
+    mutations(&c,&reference,&expected,&link,&words,&doc,items[2])
+}

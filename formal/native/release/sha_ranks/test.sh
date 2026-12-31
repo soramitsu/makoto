@@ -314,3 +314,85 @@ done
 reject wide wide wide-spec wide.code Wide large
 reject wide rebind wide-spec body Rebound widths
 echo 'Checked all ten SHA proof modes, 516 finalizer paths and 45 refusals.'
+
+# Exercise the host across a full unnamed function and two named ranges.
+# Use the two independently prepared reports as inputs to the join.
+mkdir -p host/out
+cd host
+printf '\037\040\003\325' >stub
+cat stub ../machine >code
+cp code image
+printf '%s\n' '{"fns":[{"name":{"module":"sha2","name":"compress"}},{"name":{"module":"sha512","name":"compress"}}]}' >core
+printf '%s\n' '[[0,64,4,16],[1,80,20,20]]' >ranges
+printf '%s\n' '{"base":60,"functions":[[60,4],[64,16],[80,20]]}' >layout
+"$bin" linked names >names
+jq -e '.==[[64,16,"sha2::compress"],[80,20,"sha512::compress"]]' names >/dev/null
+jq '{names:.,targets:[[64,32],[80,64]]}' names >bindings
+"$bin" linked loops >request
+head -n 1 request >metadata
+jq -e '.targets==[64,80] and .units[0].name=="" and .units[1].pc==64 and .units[2].size==20' metadata >/dev/null
+tail -n +2 request >raw
+cmp raw code
+cp "$here/../FixedRounds.lean.inc" out/FixedRounds.lean
+for action in sha2 sha512 rounds; do
+    "$bin" linked "$action" >request
+    head -n 1 request >metadata
+    tail -n +2 request >raw
+    rounds metadata raw >proposal
+    "$bin" linked report >receipt
+    case "$action" in
+        sha2) cmp raw ../small; cp receipt small ;;
+        sha512) cmp raw ../large; cp receipt large ;;
+        rounds) cmp raw ../machine; cp receipt out/fixed-rounds.json ;;
+    esac
+done
+"$bin" linked join >combined
+cmp combined out/fixed-rounds.json
+jq -erj '.[0][0][1]' proposal >out/CompressorSha2.lean
+jq -erj '.[0][1][1]' proposal >out/CompressorSha512.lean
+cp large saved
+jq '.domain="other"' saved >large
+reject "$bin" linked join
+jq '.entries["other"]=.entries["sha512::compress"]' saved >large
+reject "$bin" linked join
+cp saved large
+printf 'changed' >>out/FixedRounds.lean
+reject "$bin" linked join
+cp "$here/../FixedRounds.lean.inc" out/FixedRounds.lean
+printf 'changed' >>image
+reject "$bin" linked join
+cp code image
+echo '[[0,64,4,12],[1,80,20,20]]' >ranges
+"$bin" linked names >names
+reject "$bin" linked rounds
+echo '[[0,64,4,16],[1,64,4,16]]' >ranges
+reject "$bin" linked names
+reject "$bin" linked unknown
+reject "$bin" linked report extra
+# A closed caller without compressor calls carries no frame. The graph
+# and stack interpreter receive different representations of imports.
+echo '{"name":"test","start":64,"fid":0,"site":null,"depth":0}' >job
+echo '{"imports":[[140,"_exit"]],"starts":[60,64,80],"probes":[]}' >environment
+echo '{"base":60,"functions":[[60,4],[64,16],[80,20]],"imports":[140],"fatal":[140],"probes":[]}' >layout
+cp bindings compressors
+echo '[["return",[]]]' >graph
+"$bin" linked-closed frame >observed
+test "$(cat observed)" = null
+"$bin" linked-closed writes >observed
+jq -e '.=={fid:0,start:64,site:null,depth:0}' observed >/dev/null
+"$bin" linked-closed stack >observed
+jq -e '.start==64 and .imports==[[140,"_exit"]]' observed >/dev/null
+"$bin" linked-closed edges >request
+head -n 1 request >metadata
+jq -e '.start==64 and .imports==[140] and .stops==[140]' metadata >/dev/null
+echo '[["call",[]]]' >graph
+reject "$bin" linked-closed frame
+reject "$bin" linked-closed jobs
+# The width table cannot be read until a full SHA-512 finalizer is linked.
+echo '[[64,16,"sha512::finalize"],[80,20,"sha512::compress"]]' >names
+reject "$bin" linked-wide widths
+reject "$bin" linked-wide dependencies
+echo '[null,{"entries":{"t":1151556445545392469180866}}]' >proposal
+"$bin" linked display >observed
+test "$(cat observed)" = "{'t': 1151556445545392469180866}"
+echo 'Checked separate compressor reports, joined proof hashes, linked caller inputs and 12 host refusals.'

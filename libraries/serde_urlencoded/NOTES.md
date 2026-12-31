@@ -43,8 +43,8 @@ Last results (frozen compiler `target/head-d5d61bd/kamotsu`):
   debug_str 31,738, trim 35,298), 0 mismatches; the reference agrees with every Rust
   test-suite answer listed below; Python 3.12 (Unicode 15.0.0) `str.lower()` second opinion:
   0 of 20,000 random texts differ.
-- `tools/gen_unicode.py --check`: tables up to date; every decoded std table equals
-  test_data.rs over every code point.
+- The retired Python generator's `--check`: tables up to date; every decoded std table
+  equalled test_data.rs over every code point.
 - A scratch probe package with no `[capabilities]` at all, calling `ue_text::debug_str` and
   `ue_text::lower_fixed`, checks (2,878 obligations accepted).
 
@@ -59,7 +59,7 @@ From `/Users/takemiyamakoto/soramitsudev/makoto/libraries/serde_urlencoded`, wit
 - build the conformance harness: `$K --package conformance build`
 - query/form/Accept-Language conformance: `/opt/homebrew/bin/python3.12 -I -B conformance/compare.py` (`--quick` for a tenth)
 - text conformance: `/opt/homebrew/bin/python3.12 -I -B conformance/compare_text.py` (`--quick` for a smaller corpus)
-- regenerate / verify the Unicode tables: `/opt/homebrew/bin/python3.12 -I -B tools/gen_unicode.py` (`--check` to verify only)
+- regenerate / verify the Unicode tables: see [generators/unicode](../generators/unicode/README.md)
 
 `target/run.sh <log> <kamotsu args>` runs a kamotsu command detached and prints the PID; the
 log is `target/logs/<log>.log`. A check takes two to three minutes on this Mac.
@@ -268,25 +268,27 @@ Text rules (Rust 1.99.1, Unicode 17.0.0):
 
 The tables are those of the Rust standard library the services are built with, not of a
 crate: Rust 1.99.1 from `rust-toolchain.toml`, whose `core::char::UNICODE_VERSION` is
-(17, 0, 0). `tools/gen_unicode.py` reads the locally installed rust-src component
-(`~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/src/rust/library`):
+(17, 0, 0). The [Makoto generator](../generators/unicode/README.md) builds them from four
+files of the Unicode 17.0.0 Character Database and accepts no other version:
 
-- `core/src/unicode/unicode_data.rs`, the compressed tables std runs. The generator decodes
-  them with transcriptions of std's own `skip_search` (lines 93-145), `bitset_search`
-  (20-62), `white_space::lookup` (906-930) and `conversions::lookup` (998-1037), and
-  evaluates the `char` predicates of `methods.rs` on them;
-- `coretests/tests/unicode/test_data.rs`, the same properties as explicit ranges, which
-  std's tests assert equal to the lookups. The generator checks every decoded property
-  against it over every code point from U+0080 (as std's `test_boolean_property` does) and
-  against the code-point and range counts in unicode_data.rs's header; `to_lower` against
-  `TO_LOWER` over planes 0 and 1 and sampled higher planes; it asserts that the only
-  multi-char lowercase is U+0130 → U+0069 U+0307 and that White_Space is the 19 code points
-  `ue_text` spells out.
+- `UnicodeData.txt`: assigned code points, the control, format and private-use categories,
+  and the simple lowercase mappings;
+- `DerivedCoreProperties.txt`: `Grapheme_Extend`, `Default_Ignorable_Code_Point`,
+  `Case_Ignorable` and `Cased`;
+- `PropList.txt`: `White_Space`, which must be the list that `ue_text` spells out;
+- `SpecialCasing.txt`: U+0130 → U+0069 U+0307 must be the only longer lowercase mapping
+  that applies in every context.
+
+Its tables are byte for byte those of the retired Python generator. That one read the
+rust-src component instead: it decoded `core/src/unicode/unicode_data.rs` with
+transcriptions of std's lookups and compared every property with
+`coretests/tests/unicode/test_data.rs`. The Makoto generator does not read the Rust sources,
+so check a later Rust version's `UNICODE_VERSION` before regenerating.
 
 Output: `src/ue_tables.mkt` (`PROPS`: 2,326 run starts with 3 flag bits; `LOWER` /
-`LOWER_DELTA`: the 184 `LOWERCASE_LUT` ranges of planes 0 and 1) and its spec. The text
-conformance reference reads test_data.rs, not unicode_data.rs, so a decoding fault in the
-generator would show up as a mismatch. Python's `unicodedata` (Unicode 15.0.0) and
+`LOWER_DELTA`: the 184 `LOWERCASE_LUT` ranges of planes 0 and 1). The text conformance
+reference reads test_data.rs, so a table that differs from std's would show up as a
+mismatch. Python's `unicodedata` (Unicode 15.0.0) and
 `str.isprintable` are not used for the tables; `str.lower()` is only a second opinion.
 
 ## Conformance

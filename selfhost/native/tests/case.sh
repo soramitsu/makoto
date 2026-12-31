@@ -20,6 +20,8 @@ trap 'exit 1' HUP INT TERM
 # limited PROGRAM NAME FAIL. Ten seconds of processor time and 8 MiB of
 # output are enough for every case. A signal ends a program that needs more.
 limited() {
+    # A program that never allocates leaves this empty.
+    : > "$work/$2.heap"
     (ulimit -t 10; ulimit -f 16384; ulimit -c 0; HEAP_LOG=$work/$2.heap HEAP_FAIL=$3 exec "$1") > "$work/$2" 2> "$work/$2.err" < "$input"
 }
 

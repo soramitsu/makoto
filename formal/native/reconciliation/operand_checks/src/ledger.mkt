@@ -1,0 +1,255 @@
+// Replay the regenerated extension. The two tables retain insertion order
+// because the trusted-object path builds these modules sequentially.
+use std::byte_fields::word;
+use std::byte_fields::text_line;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::sha256::hex;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+pub fn read(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let p = join(&root,&name)?;
+    match std::file_snapshot::read(&p,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+pub fn plan(root: &[u8]) -> Option<Vec<u8>> {
+    let callbacks = join(&root,b"recorder_checks/proofs.json")?;
+    let inventory = join(&root,b"operand_checks/extensions.json")?;
+    let cb = std::file_snapshot::read_verified(&callbacks,65536,
+        b"85d9654e8b91a189f563ac0172d8c4fa5db14c4d33b8c3f63955e44f18fd6b88")?;
+    let raw = std::file_snapshot::read_verified(&inventory,65536,
+        b"5675023c731107e99b53d3104a84f667833e5c7fb134f6c64496dca856a484d5")?;
+    let left = checked(&cb)?;
+    let table = checked(&raw)?;
+    let right = encoded(&table,field(&table,0,b"extra"))?;
+    let generated = encoded(&table,field(&table,0,b"generated"))?;
+    if left.len() <= 2 || right.len() <= 2 { return None; }
+    let output = std::template::render_three(b"{\"extra\":@0@,@1@,\"generated\":@2@}",
+        &left[0..left.len()-1],&right[1..right.len()],&generated)?;
+    let data = checked(&output)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+pub fn options() -> Option<Vec<u8>> {
+    let opts = std::command_options::read(2,24,
+        b"bundle lean-bin out observations jobs trusted-objects memory-objects branch-objects",b"")?;
+    let keys = index(&opts,0)?;
+    let bundle = get(&keys,b"bundle")?;
+    let lean = get(&keys,b"lean-bin")?;
+    let out = get(&keys,b"out")?;
+    let obs = get(&keys,b"observations")?;
+    if get(&keys,b"trusted-objects") == None &&
+        (get(&keys,b"branch-objects") != None || get(&keys,b"memory-objects") != None) { return None; }
+    match get(&keys,b"jobs") {
+        Some(pos) => {
+            let raw = string(&opts,pos)?;
+            let jobs = std::decimal::parse_u64(&raw)?;
+            if jobs == 0 || jobs > 20 { return None; }
+        },
+        None => {},
+    }
+    if opts.len() <= 2 { return None; }
+    Some(opts)
+}
+
+fn check_extra(log: &[u8], ns: &[u8], names: &[u8], levels: &[u8]) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..levels.len() {
+        if i >= levels.len() || p >= names.len() || at >= log.len() { return None; }
+        let token = word(&names,p)?;
+        let decl = std::template::render_two(b"NiuePay.@0@.@1@",&ns,&names[token.start..token.end])?;
+        let row = text_line(&log,at)?;
+        let dependencies = match levels[i] {
+            48 => copy(b"")?,
+            49 => copy(b"propext")?,
+            50 => copy(b"propext, Quot.sound")?,
+            51 => copy(b"propext, Classical.choice, Quot.sound")?,
+            _ => { return None; },
+        };
+        if !std::lean_reports::matches_axioms(&log[row.start..row.end],&decl,&dependencies) { return None; }
+        p = token.next;
+        at = row.next;
+    }
+    if p != names.len() || at != log.len() { return None; }
+    Some(())
+}
+
+// The preceding five operands, halt, prefixes and two general modules
+// have separate checks shared with the standalone operand replay.
+pub fn extensions(profile: &[u8], reports: &[u8]) -> Option<u64> {
+    let extra = field(&profile,0,b"extra");
+    let modules = member_offsets(&profile,extra)?;
+    let logs = index(&reports,0)?;
+    if modules.len() != 47 || logs.keys.len() != 56 { return None; }
+    let mut total = 33u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let key = string(&profile,modules[i].key)?;
+        let parts = array_offsets(&profile,modules[i].value)?;
+        if parts.len() != 2 { return None; }
+        let names = string(&profile,parts[0])?;
+        let levels = string(&profile,parts[1])?;
+        let log = string(&reports,get(&logs,&key)?)?;
+        check_extra(&log,&key,&names,&levels)?;
+        if levels.len() > 1024 || total > 65535 { return None; }
+        total += levels.len() as u64;
+    }
+    if total != 426 { return None; }
+    Some(total)
+}
+
+pub fn sources(root: &[u8], profile: &[u8], projected: &[u8], prior: &[u8]) -> Option<Vec<u8>> {
+    let inputs = checked(&projected)?;
+    let parents = checked(&prior)?;
+    let earlier = index(&parents,0)?;
+    if earlier.keys.len() != 827 { return None; }
+    let imported = index(&inputs,0)?;
+    let names = member_offsets(&profile,field(&profile,0,b"extra"))?;
+    if imported.keys.len() != 16 { return None; }
+    let operands = std::json_members::select_fields(&inputs,0,
+        b"[\"BranchOperands\",\"BranchOperandsObserved\",\"BranchOperandsBound\",\"BranchOperandsRun\",\"BranchOperandsControls\"]")?;
+    if inputs.len() < 2 { return None; }
+    let mut entries = copy(&inputs[1..inputs.len()-1])?;
+    let base = b"[\"BranchHalt\",\"BranchPrefixes\",\"BranchArbitrary\",\"BranchTransfer\"]";
+    let list = array_offsets(&base,0)?;
+    if list.len() != 4 || names.len() != 47 { return None; }
+    for i in 0usize..51 {
+        if (i < 4 && i >= list.len()) || (i >= 4 && i-4 >= names.len()) { return None; }
+        let key = if i < 4 { string(&base,list[i])? } else { string(&profile,names[i-4].key)? };
+        if get(&earlier,&key) != None { return None; }
+        if get(&imported,&key) == None {
+            let name = concat(&key,b".lean")?;
+            let body = read(&root,&name,1048576)?;
+            add(&mut entries,&key,&body,true)?;
+        }
+    }
+    let result_doc = object(&entries)?;
+    let all = index(&result_doc,0)?;
+    if all.keys.len() != 56 { return None; }
+    let supplied = member_offsets(&inputs,0)?;
+    for i in 0usize..supplied.len() {
+        if i >= supplied.len() { return None; }
+        let name = string(&inputs,supplied[i].key)?;
+        if get(&earlier,&name) != None { return None; }
+    }
+    let generated = encoded(&profile,field(&profile,0,b"generated"))?;
+    let required = std::json_members::select_fields(&inputs,0,&generated)?;
+    if result_doc.len() < 2 { return None; }
+    Some(result_doc)
+}
+
+fn line(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = std::json_order::sorted_ascii(&doc)?;
+    concat(&data,b"\n")
+}
+
+fn store(dir: &[u8], name: &[u8], data: &[u8], archived: bool) -> Option<()> uses alloc,fs {
+    if archived {
+        let saved = read(&dir,&name,1048576)?;
+        if !equal(&data,&saved) { return None; }
+    } else {
+        let file = join(&dir,&name)?;
+        match std::fs::write_new(&file,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    Some(())
+}
+
+fn source_hashes(src: &[u8], logs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let files = member_offsets(&src,0)?;
+    let modules = index(&logs,0)?;
+    if files.len() != modules.keys.len() { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let key = string(&src,files[i].key)?;
+        let known = get(&modules,&key)?;
+        let body = string(&src,files[i].value)?;
+        let hash = hex(&body);
+        add(&mut hashes,&key,&hash,true)?;
+    }
+    object(&hashes)
+}
+
+fn summary(src: &[u8], reports: &[u8], obs: &[u8], total: u64, reused: u64) -> Option<Vec<u8>> uses alloc {
+    if reused != 0 && reused != 827 { return None; }
+    let hashes = source_hashes(&src,&reports)?;
+    let logs_hash = hex(&reports);
+    let input_hash = hex(&obs);
+    let mut items: Vec<u8> = vec_new();
+    add_unsigned(&mut items,b"prior",827)?;
+    add_unsigned(&mut items,b"trusted",reused)?;
+    add_unsigned(&mut items,b"extension",56)?;
+    add_unsigned(&mut items,b"conclusions",total)?;
+    add(&mut items,b"reports_sha256",&logs_hash,true)?;
+    add(&mut items,b"sources",&hashes,false)?;
+    add(&mut items,b"observations_sha256",&input_hash,true)?;
+    let doc = object(&items)?;
+    concat(&doc,b"\n")
+}
+
+fn write_summary(dir: &[u8], src: &[u8], logs: &[u8], obs: &[u8], total: u64, archived: bool)
+    -> Option<Vec<u8>> uses alloc,env,fs
+{
+    if archived {
+        let saved = read(&dir,b"summary.json",1048576)?;
+        let doc = checked(&saved)?;
+        let reused = std::json_value::unsigned(&doc,field(&doc,0,b"trusted"))?;
+        let expected = summary(&src,&logs,&obs,total,reused)?;
+        let actual = line(&doc)?;
+        if !equal(&actual,&expected) { return None; }
+        return Some(expected);
+    } else {
+        let tag = path_argument(7)?;
+        let reused = std::decimal::canonical_u64(&tag)?;
+        let actual = summary(&src,&logs,&obs,total,reused)?;
+        match std::fs::create_dir_new(&dir) { Ok(_) => {}, Err(_) => { return None; }, }
+        store(&dir,b"observations.json",&obs,false)?;
+        store(&dir,b"reports.json",&logs,false)?;
+        store(&dir,b"summary.json",&actual,false)?;
+        Some(actual)
+    }
+}
+
+pub fn record(profile: &[u8], reports: &[u8], total: u64, archived: bool)
+    -> Option<Vec<u8>>
+{
+    if total != 426 || profile.len() == 0 || reports.len() == 0 { return None; }
+    let dir = path_argument(3)?;
+    let obs = read_argument(4,2097152)?;
+    let raw = read_argument(5,67108864)?;
+    let src = checked(&raw)?;
+    let digest = hex(&obs);
+    if !equal(&digest,b"b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f481e4096") { return None; }
+    let logs = line(&reports)?;
+    let generated = array_offsets(&profile,field(&profile,0,b"generated"))?;
+    let table = index(&src,0)?;
+    if generated.len() != 11 { return None; }
+    let result_doc = write_summary(&dir,&src,&logs,&obs,total,archived)?;
+    for i in 0usize..generated.len() {
+        if i >= generated.len() { return None; }
+        let key = string(&profile,generated[i])?;
+        let file = concat(&key,b".lean")?;
+        let body = string(&src,get(&table,&key)?)?;
+        store(&dir,&file,&body,archived)?;
+    }
+    Some(result_doc)
+}

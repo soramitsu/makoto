@@ -552,6 +552,53 @@ fn prepared_program(full: bool) -> bool uses alloc, io, env, fs {
     }
 }
 
+// The interpreter returns a row only after the path has replayed. Keep the
+// path labels until the object builder rejects duplicates, even across branches.
+fn frame_rows(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = std::json_value::array_offsets(&data,0)?;
+    if rows.len() != 10 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if std::json::count(&data,row)? != 6 { return None; }
+        let name = std::json_value::string(&data,item(&data,row,0))?;
+        let mut detail: Vec<u8> = vec_new();
+        std::json_members::add_value(&mut detail,b"nonempty",&data,item(&data,row,1))?;
+        std::json_members::add_value(&mut detail,b"padded",&data,item(&data,row,2))?;
+        std::json_members::add_value(&mut detail,b"caller_instructions",&data,item(&data,row,3))?;
+        std::json_members::add_value(&mut detail,b"crc_calls",&data,item(&data,row,4))?;
+        std::json_members::add_value(&mut detail,b"zero_calls",&data,item(&data,row,5))?;
+        let trace = std::json_members::object(&detail)?;
+        std::json_members::add(&mut fields,&name,&trace,false)?;
+    }
+    let observations = std::json_members::object(&fields)?;
+    for i in 0usize..10 {
+        let mut label: Vec<u8> = vec_new();
+        let ok = key(i,&mut label);
+        if !ok || field(&observations,0,&label) >= observations.len() { return None; }
+    }
+    std::json_order::sorted_ascii(&observations)
+}
+
+fn observe(mode: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut tail = [0u8;1];
+    let extra = os_arg(3,&mut tail);
+    if extra != -2 { return None; }
+    let data = input(2);
+    if same(&mode,b"checked") {
+        let doc = std::json_object::checked(&data)?;
+        std::json_object::index(&doc,0)?;
+        return Some(doc);
+    }
+    let doc = if same(&mode,b"traces") {
+        let rows = compact(&data)?;
+        frame_rows(&rows)?
+    } else { std::json_order::sorted_ascii(&data)? };
+    let pretty = std::json_text::indented(&doc,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
 fn main() -> u8
     uses env, fs, alloc, io
 {
@@ -560,7 +607,16 @@ fn main() -> u8
     if n <= 0 {
         return 2;
     }
-    let ok = if same(&command[0..n as usize], b"alter") {
+    let ok = if same(&command[0..n as usize], b"traces") || same(&command[0..n as usize], b"checked")
+        || same(&command[0..n as usize], b"pretty") {
+        match observe(&command[0..n as usize]) {
+            Some(data) => { print_bytes(&data); true },
+            None => {
+                eprint_bytes(b"invalid emitted Core or frame observations\n");
+                false
+            },
+        }
+    } else if same(&command[0..n as usize], b"alter") {
         let data = document(2);
         let target = entry(&data,field(&data,0,b"fns"));
         match std::file_args::path_argument(3) {
@@ -584,6 +640,7 @@ fn main() -> u8
     } else if same(&command[0..n as usize], b"encoder") {
         program(false)
     } else if same(&command[0..n as usize], b"start-ids") || same(&command[0..n as usize], b"seal-ids")
+        || same(&command[0..n as usize], b"child-view") || same(&command[0..n as usize], b"changed")
         || same(&command[0..n as usize], b"start-code") || same(&command[0..n as usize], b"child-code")
         || same(&command[0..n as usize], b"start") || same(&command[0..n as usize], b"seal") {
         match witness(&command[0..n as usize]) {

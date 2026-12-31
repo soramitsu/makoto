@@ -1,0 +1,392 @@
+// Reconstruct the capacity, grouped and count-first releases and linked
+// rebuilds. Only count-first pins the exact hash of the temporary relinks.
+use files::read;
+use files::path;
+use files::digest;
+use files::check;
+use files::doc;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::sha256::hex;
+
+
+fn member(out: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    add_value(&mut out,&key,&data,field(&data,0,&key))
+}
+
+fn matches(data: &[u8], key: &[u8], expected: &[u8]) -> Option<()> uses alloc,io {
+    let actual = encoded(&data,field(&data,0,&key))?;
+    let a = std::json_order::sorted_utf8(&actual)?;
+    let b = std::json_order::sorted_utf8(&expected)?;
+    if !equal(&a,&b) { eprint_bytes(b"different "); eprint_bytes(&key); eprint_bytes(b"\n"); return None; }
+    Some(())
+}
+
+fn releases(root: &[u8], archive: &[u8], family: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let at = field(&plan,0,b"manifests");
+    let manifests = member_offsets(&plan,at)?;
+    if manifests.len() != 6 { return None; }
+    for i in 0usize..manifests.len() {
+        if i >= manifests.len() { return None; }
+        let name = string(&plan,manifests[i].key)?;
+        if !equal(&family,b"count") && equal(&name,b"count-run") { continue; }
+        if equal(&family,b"room") && equal(&name,b"grouped-run") { continue; }
+        let pin = string(&plan,manifests[i].value)?;
+        let folder = path(&archive,&name)?;
+        let observed = digest(&folder,b"manifest.json")?;
+        if !equal(&pin,&observed) { eprint_bytes(b"different release manifest\n"); return None; }
+    }
+    std::bytes::copy(b"")
+}
+
+fn parts(work: &[u8], count: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let code = doc(&work,b"code")?;
+    let rows = array_offsets(&code,0)?;
+    if rows.len() != 2 { return None; }
+    let mut out = writer();
+    for i in 0usize..2usize {
+        let entry = item(&code,0,i);
+        let pc = unsigned(&code,item(&code,entry,0))?;
+        let bytes = string(&code,item(&code,entry,1))?;
+        let raw = std::hex::decode(&bytes)?;
+        if i == 1 && count && raw.len() != 1196 { return None; }
+        let file = if i == 0 { path(&work,b"bridge")? } else { path(&work,b"body")? };
+        match std::fs::write_new(&file,&raw) { Ok(_) => {}, Err(_) => { return None; }, }
+        if i == 1 { put(&mut out,b" "); }
+        number(&mut out,pc);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn rebuild(work: &[u8], host: &[u8], count: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&work,b"body")?;
+    let code = doc(&work,b"code")?;
+    let address = unsigned(&code,item(&code,item(&code,0,1),0))?;
+    let mut pc = writer();
+    put(&mut pc,b"0x");
+    hexadecimal(&mut pc,address,1);
+    let entry = finish(pc)?;
+    let digest = hex(&raw);
+    let adapter = doc(&work,b"adapter")?;
+    let index = doc(&work,b"index")?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    let text = unsigned(&index,field(&index,0,b"text"))?;
+    if text >= sections.len() as u64 { return None; }
+    let i = text as usize;
+    if i >= sections.len() { return None; }
+    let size = unsigned(&index,item(&index,sections[i],3))?;
+    let relink = b"963d75ea6d2c130aaac774134fbd0cfc77b8d73f68238a250e9d24d99b4f8a67";
+    let image = string(&host,field(&host,0,b"image_sha256"))?;
+    let measured = read(&work,b"measure")?;
+    let checked = hex(&measured);
+    if !equal(&image,&checked) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    member(&mut out,b"object_sha256",&host)?;
+    add(&mut out,b"function_sha256",&digest,true)?;
+    add(&mut out,b"image_sha256",&image,true)?;
+    add(&mut out,b"entry",&entry,true)?;
+    add_value(&mut out,b"wrapper_call",&adapter,field(&adapter,0,b"call"))?;
+    add_unsigned(&mut out,b"sections",sections.len() as u64)?;
+    add_unsigned(&mut out,b"text_bytes",size)?;
+    if !count { return object(&out); }
+    add(&mut out,b"rebuild_sha256",&relink,true)?;
+    if equal(&image,&relink) { add(&mut out,b"whole_file_identical",b"true",false)?; }
+    else { add(&mut out,b"whole_file_identical",b"false",false)?; }
+    object(&out)
+}
+
+fn links(archive: &[u8], work: &[u8], record: &[u8], link: &[u8], room: bool)
+    -> Option<Vec<u8>> uses alloc,fs,io
+{
+    let comparison = doc(&work,b"comparison")?;
+    let times = encoded(&comparison,field(&comparison,0,b"primary"))?;
+    matches(&record,b"timing",&times)?;
+    let base = field(&record,0,b"rebuild");
+    let saved = encoded(&record,base)?;
+    let keys = member_offsets(&link,0)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&link,keys[i].key)?;
+        let observed = encoded(&link,keys[i].value)?;
+        matches(&saved,&name,&observed)?;
+    }
+    let image = string(&link,field(&link,0,b"image_sha256"))?;
+    let relink = string(&saved,field(&saved,0,b"rebuild_sha256"))?;
+    let same = std::json_value::boolean(&saved,field(&saved,0,b"whole_file_identical"))?;
+    if same != equal(&image,&relink) || (room && same) { return None; }
+    if room {
+        let second = doc(&archive,b"checks/replay3.json")?;
+        let repeated = field(&second,0,b"rebuild");
+        let digest = string(&second,field(&second,repeated,b"rebuild_sha256"))?;
+        if equal(&image,&digest) { return None; }
+        let hash = std::json_string::encode(&digest)?;
+        let expected = std::json_edit::replace_at(&record,0,b"/rebuild/rebuild_sha256",&hash)?;
+        check(&archive,b"checks/replay3.json",&expected)?;
+        return std::bytes::copy(b"Matched the 1,635-goal replay report and the results for 4,674 boundary batches\n");
+    }
+    std::bytes::copy(b"Matched 1,633 goals, the locked rebuild and three sets of 4,674 boundary cases\n")
+}
+
+fn source(root: &[u8], archive: &[u8], work: &[u8], family: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let generated = path(&work,b"package")?;
+    let saved = path(&archive,b"package")?;
+    let files = std::file_manifest::tree(&generated,128,16,16777216)?;
+    let keys = member_offsets(&files,0)?;
+    let retained = std::file_manifest::tree(&saved,128,16,16777216)?;
+    if keys.len() != 8 || !equal(&files,&retained) {
+        eprint_bytes(b"changed package or source controls\n"); return None;
+    }
+    let count_first = equal(&family,b"count");
+    let room = equal(&family,b"room");
+    let current = concat(&family,b"-run")?;
+    let folder = path(&archive,&current)?;
+    let release = path(&folder,b"package/target/release")?;
+    let catalog = doc(&root,b"goal_transitions/releases.json")?;
+    let total = unsigned(&catalog,field(&catalog,field(&catalog,0,&family),b"total"))?;
+    let target = std::file_tree::files(&release,65536,32)?;
+    if total > 65536 || target.len() > 65536 || target.len() as u64 != total+2 { return None; }
+    let host = doc(&work,b"observed")?;
+    let observations = doc(&work,b"projection")?;
+    let mut extra: Vec<u8> = vec_new();
+    member(&mut extra,b"c_sha256",&host)?;
+    add_unsigned(&mut extra,b"locked_files",total+3)?;
+    let more = object(&extra)?;
+    let original = std::json_members::overlay(&observations,&more)?;
+    let link = rebuild(&work,&host,count_first)?;
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let pins = field(&plan,0,b"manifests");
+    let record = doc(&archive,b"replay.json")?;
+    let baseline = encoded(&plan,field(&plan,pins,b"run"))?;
+    let pin = encoded(&plan,field(&plan,pins,&current))?;
+    matches(&record,b"baseline_manifest_sha256",&baseline)?;
+    matches(&record,b"manifest_sha256",&pin)?;
+    matches(&record,b"source",&original)?;
+    if !count_first {
+        if room {
+            let payment = encoded(&plan,field(&plan,pins,b"pay-run"))?;
+            matches(&record,b"payment_manifest_sha256",&payment)?;
+        } else {
+            let capacity = encoded(&plan,field(&plan,pins,b"room-run"))?;
+            matches(&record,b"capacity_manifest_sha256",&capacity)?;
+        }
+        return links(&archive,&work,&record,&link,room);
+    }
+    let grouped = encoded(&plan,field(&plan,pins,b"grouped-run"))?;
+    matches(&record,b"grouped_manifest_sha256",&grouped)?;
+    matches(&record,b"rebuild",&link)?;
+    // Only the recorded hash of each temporary relink survives.
+    let second = b"\"fad87385d413b3591d822602ec32ad4898da96e5f552e94f06921b8f554981b6\"";
+    let replay = std::json_edit::replace_at(&record,0,b"/rebuild/rebuild_sha256",&second)?;
+    check(&archive,b"checks/replay.json",&replay)?;
+    std::bytes::copy(b"Six native releases and the eight-file count-first package agree\nMatched 1,633 native goals, both locked rebuilds and the linked batch\n")
+}
+
+fn proofs(root: &[u8], archive: &[u8], work: &[u8], fresh: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let prev = path(&archive,b"grouped-proof")?;
+    let out = path(&archive,b"count-proof")?;
+    let prior = doc(&prev,b"report.json")?;
+    let earlier = field(&prior,0,b"modules");
+    let version = string(&prior,field(&prior,field(&prior,earlier,b"GroupedEntry"),b"lean"))?;
+    if fresh {
+        let compiler = read(&work,b"compiler")?;
+        let lean = std::unicode::trim(&compiler)?;
+        if !equal(&version,&lean) { eprint_bytes(b"changed Lean version\n"); return None; }
+    }
+    let old_rows = member_offsets(&prior,earlier)?;
+    let mut total = 0usize;
+    if old_rows.len() != 54 { return None; }
+    for i in 0usize..old_rows.len() {
+        if i >= old_rows.len() { return None; }
+        let names = array_offsets(&prior,field(&prior,old_rows[i].value,b"theorems"))?;
+        if names.len() > 166 || total > 166 { return None; }
+        total += names.len();
+    }
+    if total != 166 { return None; }
+    let plan = doc(&root,b"closure_checks/count.json")?;
+    let names = member_offsets(&plan,0)?;
+    if names.len() != 8 { return None; }
+    let saved = std::file_manifest::tree(&out,26,0,1073741824)?;
+    let files = member_offsets(&saved,0)?;
+    let meta = doc(&work,b"generated")?;
+    let hashes = field(&meta,0,b"source");
+    let sources = member_offsets(&meta,hashes)?;
+    let expected_size = if fresh { 25usize } else { 26usize };
+    if files.len() != expected_size || sources.len() != 9 { return None; }
+    let listing = string(&meta,field(&meta,hashes,b"count-llvm.txt"))?;
+    let actual = string(&saved,field(&saved,0,b"count-llvm.txt"))?;
+    if !equal(&listing,&actual) { return None; }
+    let mut derived: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i].key)?;
+        let lean = concat(&name,b".lean")?;
+        let olean = concat(&name,b".olean")?;
+        let log = concat(&name,b".log")?;
+        let pin = string(&meta,field(&meta,hashes,&lean))?;
+        let digest = string(&saved,field(&saved,0,&lean))?;
+        if !equal(&pin,&digest) || field(&saved,0,&olean) >= saved.len() ||
+           field(&saved,0,&log) >= saved.len() { return None; }
+        let file = concat(&name,b".checked")?;
+        let lines = doc(&work,&file)?;
+        let count = array_offsets(&lines,0)?;
+        if total > 216 || count.len() > 50 { return None; }
+        total += count.len();
+        let mut row: Vec<u8> = vec_new();
+        add(&mut row,b"lean",&version,true)?;
+        add(&mut row,b"theorems",&lines,false)?;
+        let record = object(&row)?;
+        add(&mut derived,&name,&record,false)?;
+    }
+    if total != 216 { return None; }
+    let modules = object(&derived)?;
+    let previous = digest(&prev,b"report.json")?;
+    let projection = doc(&work,b"projection")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"modules",&modules,false)?;
+    add(&mut fields,b"prior_sha256",&previous,true)?;
+    add(&mut fields,b"projection",&projection,false)?;
+    let extra = object(&fields)?;
+    let expected = std::json_members::overlay(&meta,&extra)?;
+    if fresh { return files::pretty(&expected); }
+    check(&out,b"report.json",&expected)?;
+    std::bytes::copy(b"62 Lean modules with 216 dependency checks and 299 batch words\n")
+}
+
+fn bound(root: &[u8], name: &[u8], pin: &[u8]) -> Option<()> uses alloc,fs,io {
+    let actual = digest(&root,&name)?;
+    if !equal(&actual,&pin) {
+        eprint_bytes(b"changed archive "); eprint_bytes(&name); eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn later(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let controls = doc(&work,b"inputs")?;
+    check(&archive,b"checks/inputs.json",&controls)?;
+    let rejected = unsigned(&controls,field(&controls,0,b"rejected"))?;
+    let held = doc(&work,b"seeds")?;
+    let manifest = string(&held,field(&held,0,b"manifest_sha256"))?;
+    if !equal(&manifest,b"19f2734d39b9b897f19b8da864ec5713de721d8e34f07a21da8f8b6537b32b2d") {
+        eprint_bytes(b"changed additional ledger manifest\n"); return None;
+    }
+    let independent = std::json_members::overlay(&held,b"{\"independent\":true}")?;
+    check(&archive,b"checks/independent-check.json",&independent)?;
+    let prior = read(&archive,b"checks/trace-tests.log")?;
+    let current = read(&work,b"transcript")?;
+    let saved = std::json_lines::strings(&prior)?;
+    let generated = std::json_lines::strings(&current)?;
+    if !equal(&saved,&generated) { eprint_bytes(b"different trace rejections\n"); return None; }
+    bound(&archive,b"checks/references.log",b"c644806b43bf4ee4394b63fc7733534995bd6518381e9630753fde67042743df")?;
+    let guests = doc(&work,b"linux")?;
+    let changes = doc(&work,b"linux-controls")?;
+    check(&archive,b"checks/linux.json",&guests)?;
+    check(&archive,b"checks/linux-controls.json",&changes)?;
+    let mut out = writer();
+    number(&mut out,rejected);
+    put(&mut out,b" input changes rejected\n");
+    number(&mut out,unsigned(&held,field(&held,0,b"rows"))?);
+    put(&mut out,b" additional rows and ");
+    number(&mut out,unsigned(&held,field(&held,0,b"snapshots"))?);
+    put(&mut out,b" record snapshots\nBoth Linux guests agree on all 35 result lines and the offline reader rejects 14 changes\n");
+    finish(out)
+}
+
+fn campaigns(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut streams = std::byte_pool::pool();
+    let first = digest(&archive,b"count-run/trials.csv")?;
+    let first_id = std::byte_pool::intern(&mut streams,&first)?;
+    let replay = doc(&archive,b"replay.json")?;
+    let primary = encoded(&replay,field(&replay,0,b"timing"))?;
+    let mut out = writer();
+    put(&mut out,b"Recomputed 3,960 Rust comparisons and 1,680 comparisons with the grouped release\n");
+    for i in 0usize..2usize {
+        let folder = if i == 0 { std::bytes::copy(&archive)? } else { path(&archive,b"recheck")? };
+        let pin = if i == 0 { b"3dab64edce1102f5cb0ec6cddb2e9c1245243654b39a8722a99dd229ddeebee2" }
+            else { b"4ebe31ed9ffcf00895dd4909ea24fe38552e1c1077767a842de154f5da4e0e52" };
+        bound(&folder,b"comparison.json",&pin)?;
+        let report = if i == 0 { doc(&work,b"primary")? } else { doc(&work,b"repeat")? };
+        check(&folder,b"comparison.json",&report)?;
+        matches(&report,b"primary",&primary)?;
+        let md = if i == 0 { read(&work,b"primary.md")? } else { read(&work,b"repeat.md")? };
+        let saved = read(&folder,b"comparison.md")?;
+        let text = std::byte_fields::normalize_newlines(&saved)?;
+        if !equal(&text,&md) { eprint_bytes(b"different comparison table\n"); return None; }
+        let base = path(&folder,b"comparisons/difference")?;
+        for j in 0usize..4usize {
+            let file = match j {
+                0 => digest(&base,b"first/trials.csv")?,
+                1 => digest(&base,b"repeat/trials.csv")?,
+                2 => digest(&base,b"chain/first/trials.csv")?,
+                _ => digest(&base,b"chain/repeat/trials.csv")?,
+            };
+            let id = std::byte_pool::intern(&mut streams,&file)?;
+        }
+        let missed = array_offsets(&report,field(&report,0,b"missed"))?;
+        put(&mut out,b"Missed elapsed gates against Rust in ");
+        if i == 0 { put(&mut out,b"original trials "); } else { put(&mut out,b"recheck "); }
+        for j in 0usize..missed.len() {
+            if j >= missed.len() { return None; }
+            let label = string(&report,missed[j])?;
+            if j > 0 { put(&mut out,b", "); }
+            put(&mut out,&label);
+        }
+        put(&mut out,b"\n");
+    }
+    bound(&archive,b"paired/report.json",b"edbd4dfaca9efb2b4c929aa675a767fd4b206698963bb3b2dda1a91049e967b8")?;
+    let paired = doc(&work,b"paired")?;
+    let runs = member_offsets(&paired,field(&paired,0,b"runs"))?;
+    if runs.len() != 2 { return None; }
+    for i in 0usize..runs.len() {
+        if i >= runs.len() { return None; }
+        let stream = string(&paired,field(&paired,runs[i].value,b"trials"))?;
+        let key = std::byte_pool::intern(&mut streams,&stream)?;
+    }
+    if std::byte_pool::size(&streams) != 11 { eprint_bytes(b"repeated trial stream\n"); return None; }
+    finish(out)
+}
+
+fn identity(work: &[u8], room: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let info = doc(&work,b"identity")?;
+    let files = unsigned(&info,field(&info,0,b"files"))?;
+    let digits = std::decimal::digits(files)?;
+    if room { return concat(&digits,b" archive file digests agree\n"); }
+    concat(&digits,b" files agree with the inventory\n")
+}
+
+pub fn command(mode: &[u8], root: &[u8], archive: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"count-identity") { return identity(&work,false); }
+    if equal(&mode,b"count-results") { return later(&archive,&work); }
+    if equal(&mode,b"count-timing") { return campaigns(&archive,&work); }
+    if equal(&mode,b"count-releases") { return releases(&root,&archive,b"count"); }
+    if equal(&mode,b"grouped-releases") { return releases(&root,&archive,b"grouped"); }
+    if equal(&mode,b"room-releases") { return releases(&root,&archive,b"room"); }
+    if equal(&mode,b"room-identity") { return identity(&work,true); }
+    if equal(&mode,b"count-parts") { return parts(&work,true); }
+    if equal(&mode,b"select-parts") { return parts(&work,false); }
+    if equal(&mode,b"count-replay") { return source(&root,&archive,&work,b"count"); }
+    if equal(&mode,b"grouped-replay") { return source(&root,&archive,&work,b"grouped"); }
+    if equal(&mode,b"room-replay") { return source(&root,&archive,&work,b"room"); }
+    if equal(&mode,b"count-report") { return proofs(&root,&archive,&work,true); }
+    if equal(&mode,b"count-proofs") { return proofs(&root,&archive,&work,false); }
+    None
+}

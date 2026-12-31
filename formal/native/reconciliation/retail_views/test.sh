@@ -26,9 +26,44 @@ digest() {
     else shasum -a 256 "$1" | cut -c1-64
     fi
 }
-profiles=$f/profiles.json
+profiles=$here/profiles.json
 reference=$f/reference.json
 build=$f/build.json
+"$bin" profiles "$profiles" >verified
+cmp "$profiles" verified
+printf ' ' >>verified
+reject profiles verified
+"$bin" options --packet 'a b' --archive=old --observations >args
+test "$(cat args)" = '{"archive":"old","observations":true,"packet":"a b"}'
+"$bin" options --retail --policy --evidence e --out d --build b --gmp g >args
+test "$(cat args)" = '{"build":"b","evidence":"e","gmp":"g","out":"d","policy":true,"retail":true}'
+reject options --out d --archive a --packet p
+reject options --observations --packet p --request r --archive d
+reject options --packet p --archive a --policy
+reject options --retail --observations --evidence e --archive a
+reject options --packet p --archive a --unknown
+reject options --packet p --packet p --archive a
+reject options --packet 'p
+' --archive a
+mkdir -p packet/native/continuous
+cp "$reference" packet/native/continuous/report.json
+cp "$build" packet/native/continuous/build.json
+reject issued packet "$profiles"
+reject stage integrated "$profiles" packet .
+reject manifest constraint-policy "$profiles" packet
+for profile in integrated constraint-policy; do
+    reject check-build "$profile" "$build"
+done
+RETAIL_VIEWS=$bin
+export RETAIL_VIEWS
+sh "$here/../integrated_runner.sh" --help >usage
+grep -q -- '--observations' usage
+for mode in --packet --retail; do
+    rc=0
+    sh "$here/../integrated_runner.sh" "$mode" packet --archive archive >out 2>err || rc=$?
+    if [ "$mode" = --packet ]; then test "$rc" = 1; else test "$rc" = 2; fi
+    test ! -s out
+done
 "$bin" expected "$profiles" "$reference" "$build" >bundle
 test "$(digest bundle)" = f5461eaf07cee3330363d25ad5a58e1cb24e4eb5cba15e2aac4ff0e663b2a22d
 for edit in '.full_schedule = false' '.uninterrupted = false' '.matched_packets[11].offset += 1' \
@@ -44,6 +79,42 @@ for k in integrated-build integrated-report constraint-policy-build constraint-p
     jq -j --arg file "$k.json" '.[$file]' bundle >"archive/$k.json"
 done
 "$bin" archive bundle archive >accepted
+test "$("$bin" identity bundle)" = 737dce51751ba723f89d048fa3f61ce1125559135499e3bf70b4ffc3b1aba335
+mkdir published
+"$bin" publish bundle published >accepted
+diff -r archive published
+reject publish bundle published
+mkdir scratch
+"$bin" request bundle "$f/request" scratch >boot
+cmp "$f/request" boot
+jq -j .result "$reference" >expected
+cmp expected scratch/expected
+mkdir scratch/bad
+reject request bundle "$build" scratch/bad
+test ! -e scratch/bad/expected
+"$bin" sources "$here/.." >scratch/sources
+test "$(jq -r 'length' scratch/sources)" = 5
+for name in RetailDecode RetailDelta RetailBytes RetailBackend RetailRunner; do
+    jq -j --arg name "$name" '.[$name]' scratch/sources >source
+    cmp "$here/../$name.lean" source
+    : >"scratch/$name.log"
+done
+"$bin" logs scratch scratch/sources scratch >reports
+test "$(jq -r 'length' reports)" = 5
+test "$(jq -r 'length' scratch/prints)" = 5
+reject logs scratch scratch/sources scratch
+cp bundle scratch/bundle
+cp boot scratch/request
+for label in retail policy-retail; do
+    mkdir "scratch/$label"
+    for part in execution controls; do
+        jq -c --arg label "$label" --arg part "$part" '.[$label][$part]' "$f/runs.json" >"scratch/$label/$part"
+    done
+done
+reject fresh scratch unpublished
+test ! -e unpublished
+reject compare scratch archive
+
 printf x >archive/extra
 reject archive bundle archive
 rm archive/extra
@@ -67,6 +138,12 @@ for k in integrated constraint-policy; do
     cp "archive/$k-report.json" root/report.json
     "$bin" observed "$k" "$profiles" root/build.json versions observed >measured
     cmp "archive/$k-report.json" measured
+    mkdir "saved-$k"
+    "$bin" measured "saved-$k" measured >message
+    "$bin" saved "saved-$k" measured >repeat
+    cmp message repeat
+    reject measured "saved-$k" measured
+    reject saved "saved-$k" "$build"
     jq '.inputs["armv9.o"] = "other"' root/build.json >changed
     reject observed "$k" "$profiles" changed versions observed
     test "$("$bin" recording "$k" recording root)" = 105
@@ -109,8 +186,9 @@ if test -n "${MAKOTO_TEST_RETAIL_HISTORY:-}"; then
     done
     { zeros 8; printf '\133\106\015\000\000\000\000\000'; zeros 4976; } >root/run/32/out
     zeros 3479916 >root/run/32/pc.bin
-    "$bin" schedule root/run >schedule
-    test "$(digest schedule)" = 67a15a020c2217927ac48d153d643c081ef43ff8385272cd15ea0ad4b16a2cde
+    "$bin" schedule root/run >history.bin
+    test "$(digest history.bin)" = 67a15a020c2217927ac48d153d643c081ef43ff8385272cd15ea0ad4b16a2cde
+    reject history root/run
     cp pc root/run/32/pc.bin
     reject schedule root/run
 fi

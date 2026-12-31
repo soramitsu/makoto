@@ -324,7 +324,7 @@ def main():
     p.add_argument("--jobs", type=int, choices=(1, 2, 3, 4), default=1)
     a = p.parse_args()
     root = a.folder.resolve()
-    dispatch.base.verify_files(root)
+    dispatch.verify_files(root)
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         evidence = tmp/"evidence"

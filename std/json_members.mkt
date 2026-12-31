@@ -81,19 +81,35 @@ pub fn add_value(out: &mut Vec<u8>, name: &[u8], doc: &[u8], pos: usize) -> Opti
     ok
 }
 
-pub fn select_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
-    if pos >= doc.len() { return None; }
+fn selection(doc: &[u8], pos: usize, names: &[u8], required: bool) -> Option<Vec<u8>> uses alloc {
     let table = std::json_object::index(&doc,pos)?;
     let fields = compact(&names)?;
     let entries = std::json_value::array_offsets(&fields,0)?;
+    let mut selected = std::byte_pool::pool();
     let mut out: Vec<u8> = vec_new();
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         let name = std::json_value::string(&fields,entries[i])?;
-        let source = std::json_object::get(&table,&name)?;
-        add_value(&mut out,&name,&doc,source)?;
+        let id = std::byte_pool::intern(&mut selected,&name)?;
+        if id != i { return None; }
+        match std::json_object::get(&table,&name) {
+            Some(source) => { add_value(&mut out,&name,&doc,source)?; },
+            None => { if required { return None; } },
+        }
     }
-    object(&out)
+    Some(out)
+}
+
+pub fn select_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let members = selection(&doc,pos,&names,true)?;
+    object(&members)
+}
+
+pub fn select_present(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let members = selection(&doc,pos,&names,false)?;
+    object(&members)
 }
 
 pub fn omit_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
@@ -146,4 +162,23 @@ pub fn overlay(base: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
         if !appended { return None; }
     }
     object(&out)
+}
+
+pub fn add_unsigned(out: &mut Vec<u8>, name: &[u8], value: u64) -> Option<()> {
+    let text = std::decimal::digits(value)?;
+    add(&mut out,&name,&text,false)
+}
+
+pub fn sort_outer(members: &[u8]) -> Option<Vec<u8>> {
+    let doc = ordered_object(&members)?;
+    let table = std::json_object::index(&doc,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let start = table.keys[i].start;
+        let stop = table.keys[i].end;
+        if start > stop || stop > table.names.len() { return None; }
+        add_value(&mut fields,&table.names[start..stop],&doc,table.keys[i].value)?;
+    }
+    ordered_object(&fields)
 }

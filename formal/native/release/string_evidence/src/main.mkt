@@ -1,0 +1,847 @@
+mod archive;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn join(root: &[u8], filename: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&filename) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn read(root: &[u8], filename: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = join(&root,&filename)?;
+    match std::file_snapshot::read(&path,67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn load(root: &[u8], filename: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let bytes = read(&root,&filename)?;
+    sorted_ascii(&bytes)
+}
+
+fn digest(root: &[u8], filename: &[u8]) -> Option<[u8;64]> uses fs, alloc {
+    let path = join(&root,&filename)?;
+    match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+        Ok(d) => Some(d.hash),
+        Err(_) => None,
+    }
+}
+
+fn checksum(out: &mut Vec<u8>, key: &[u8], root: &[u8], filename: &[u8]) -> Option<()> uses fs, alloc {
+    let hash = digest(&root,&filename)?;
+    add(&mut out,&key,&hash,true)
+}
+
+fn expect(doc: &[u8], key: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let actual = string(&doc,field(&doc,0,&key))?;
+    if !equal(&actual,&value) { return None; }
+    Some(())
+}
+
+fn member(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,field(&doc,0,&key))
+}
+
+fn check_file(doc: &[u8], key: &[u8], root: &[u8], filename: &[u8]) -> Option<()> uses fs, alloc {
+    let hash = digest(&root,&filename)?;
+    expect(&doc,&key,&hash)
+}
+
+fn module_at(base: &[u8], filename: &[u8], expected: &[u8]) -> Option<usize> uses fs, alloc {
+    let path = join(&base,&filename)?;
+    match std::file_snapshot::digest(&path,67108864) {
+        Ok(d) => { if !equal(&d.hash,&expected) { return None; } Some(1) },
+        Err(code) => { if code != -2 { return None; } Some(0) },
+    }
+}
+
+// The validator publishes qualified module names split across four
+// roots. A second matching source is ambiguous even if its hash agrees.
+fn sources(report: &[u8], root: &[u8], validator: bool) -> Option<()> uses fs, alloc {
+    let modules = member(&report,b"modules")?;
+    let entries = std::json_value::member_offsets(&modules,0)?;
+    if entries.len() == 0 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&modules,entries[i].key)?;
+        let hash = string(&modules,entries[i].value)?;
+        let path = archive::filename(&name,validator)?;
+        let n = module_at(&root,&path,&hash)?;
+        if validator {
+            let word = join(&root,b"full-word")?;
+            let block = join(&root,b"block")?;
+            let small = join(&root,b"block/words")?;
+            let a = module_at(&word,&path,&hash)?;
+            let b = module_at(&block,&path,&hash)?;
+            let c = module_at(&small,&path,&hash)?;
+            if n > 1 || a > 1 || b > 1 || c > 1 || n+a+b+c != 1 { return None; }
+        } else if n != 1 { return None; }
+    }
+    Some(())
+}
+
+fn definitions(work: &[u8], validator: &[u8]) -> Option<()> uses fs, alloc {
+    let certificate = load(&work,b"ofuda")?;
+    let decls = read(&work,b"definitions")?;
+    let archived = read(&validator,b"block/MakotoPkg/Defs.lean")?;
+    if !equal(&decls,&archived) { return None; }
+    let bytes = concat(b"makoto.definitions.v1\x00",&decls)?;
+    let hash = hex(&bytes);
+    let identifier = concat(b"sha256:",&hash)?;
+    expect(&certificate,b"definitions",&identifier)
+}
+
+fn verify_assertions(work: &[u8], public: &[u8], validator: &[u8]) -> Option<()> uses fs, alloc {
+    let word = member(&public,b"evidence")?;
+    let wide = member(&word,b"eight_byte_assembly")?;
+    let small = load(&validator,b"block/utf8-block-source.json")?;
+    let actual = member(&small,b"source")?;
+    let source = load(&work,b"source")?;
+    if !equal(&source,&actual) { return None; }
+    check_file(&wide,b"cnf",&validator,b"full-word/problem.cnf")?;
+    check_file(&wide,b"lrat",&validator,b"full-word/refutation.lrat")?;
+    check_file(&small,b"cnf_sha256",&validator,b"block/words/problem.cnf")?;
+    check_file(&small,b"lrat_sha256",&validator,b"block/words/refutation.lrat")
+}
+
+fn callee(keys: &[u8], ranges: &[u8], image: &[u8], label: &[u8], row: &[u8], address: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let id = unsigned(&keys,field(&keys,0,&label))?;
+    let e = std::core_ranges::find(&ranges,id,image.len())?;
+    if e.start >= e.end || e.end > image.len() || e.start%4 != 0 || e.end%4 != 0 || e.pc%4 != 0 {
+        return None;
+    }
+    if row.len() > 0 {
+        let declared = unsigned(&row,field(&row,0,&address))?;
+        if declared != e.pc { return None; }
+        let hash = hex(&image[e.start..e.end]);
+        expect(&row,b"machine_sha256",&hash)?;
+    }
+    copy(&image[e.start..e.end])
+}
+
+fn validate(work: &[u8], validator: &[u8], writer_root: &[u8], reader: &[u8])
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let public = load(&work,b"public")?;
+    let span = load(&work,b"span")?;
+    let source = load(&work,b"source")?;
+    let image = read(&work,b"image")?;
+    let hash = hex(&image);
+    let keys = load(&work,b"ids")?;
+    let ranges = load(&work,b"ranges")?;
+    archive::identity(&public,&source,&hash)?;
+    archive::identity(&span,&source,&hash)?;
+    check_file(&span,b"byte_model_receipt_sha256",&work,b"public")?;
+    expect(&span,b"theorem",b"Norito.Release.SpanWriter.verified")?;
+    expect(&public,b"theorem",b"Norito.Release.Utf8Complete.validator")?;
+    definitions(&work,&validator)?;
+    sources(&span,&writer_root,false)?;
+    callee(&keys,&ranges,&image,b"payload::put_span",&span,b"start")?;
+    if reader.len() == 0 {
+        sources(&public,&validator,true)?;
+        verify_assertions(&work,&public,&validator)?;
+        return callee(&keys,&ranges,&image,b"payload::get_prefix",b"",b"address");
+    }
+    let strings = load(&work,b"strings")?;
+    archive::identity(&strings,&source,&hash)?;
+    check_file(&strings,b"validator_receipt_sha256",&work,b"public")?;
+    check_file(&strings,b"span_writer_receipt_sha256",&work,b"span")?;
+    sources(&strings,&reader,false)?;
+    let fixed = member(&strings,b"fixed_width_proof")?;
+    check_file(&fixed,b"source",&reader,b"fixed/PrefixImage.lean")?;
+    check_file(&fixed,b"cnf",&reader,b"fixed/problem.cnf")?;
+    check_file(&fixed,b"lrat",&reader,b"fixed/refutation.lrat")?;
+    let entries = member(&strings,b"entries")?;
+    let row = member(&entries,b"get_prefix")?;
+    callee(&keys,&ranges,&image,b"payload::get_prefix",&row,b"address")
+}
+
+fn modules(stage: &[u8], names: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let selected = std::json_value::array_offsets(&names,0)?;
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..selected.len() {
+        if i >= selected.len() { return None; }
+        let name = string(&names,selected[i])?;
+        let source = archive::filename(&name,false)?;
+        checksum(&mut rows,&name,&stage,&source)?;
+    }
+    object(&rows)
+}
+
+fn receipt(out: &mut Vec<u8>, work: &[u8], stage: &[u8], identity: &[u8], stale: bool)
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let leaf = std::path::file_name(&stage)?;
+    let evidence = load(&work,b"objects")?;
+    let signed = load(&work,b"source")?;
+    add(&mut out,&identity,&signed,false)?;
+    add(&mut out,b"proof_directory",&leaf,true)?;
+    add(&mut out,b"compiled_modules",&evidence,false)?;
+    checksum(&mut out,b"image_sha256",&work,b"image")?;
+    if stale {
+        let name = read(&work,b"stale")?;
+        if field(&evidence,0,&name) == evidence.len() { return None; }
+        add(&mut out,b"stale_module_control",&name,true)?;
+    }
+    let sorted = object(&out)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn publish(out: &mut Vec<u8>, work: &[u8], stage: &[u8], names: &[u8], stale: bool)
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let sources = modules(&stage,&names)?;
+    add(&mut out,b"modules",&sources,false)?;
+    receipt(&mut out,&work,&stage,b"signed",stale)
+}
+
+fn prefix(work: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let callers = load(&work,b"callers")?;
+    let details = encoded(&callers,item(&callers,0,1))?;
+    let entries = member(&details,b"entries")?;
+    let targets = member(&details,b"targets")?;
+    let address = member(&targets,b"get")?;
+    let put_pc = unsigned(&targets,field(&targets,0,b"put"))?;
+    let span = load(&work,b"span")?;
+    let span_pc = unsigned(&span,field(&span,0,b"start"))?;
+    let ids = load(&work,b"ids")?;
+    let id = unsigned(&ids,field(&ids,0,b"payload::get_prefix"))?;
+    let ranges = load(&work,b"ranges")?;
+    let image = read(&work,b"image")?;
+    let site = std::core_ranges::find(&ranges,id,image.len())?;
+    let body = read(&work,b"prefix")?;
+    if put_pc != span_pc || unsigned(&address,0)? != site.pc || site.start >= site.end ||
+       site.end > image.len() || !equal(&body,&image[site.start..site.end]) { return None; }
+    let retained = load(&work,b"offsets")?;
+    let seen = std::json::count(&retained,0)?;
+    let words = std::decimal::digits((body.len()/4) as u64)?;
+    let count = std::decimal::digits(seen as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"address",&address,false)?;
+    add(&mut fields,b"function_words",&words,false)?;
+    add(&mut fields,b"instructions",&count,false)?;
+    checksum(&mut fields,b"machine_sha256",&work,b"prefix")?;
+    let summary = object(&fields)?;
+    let mut observed: Vec<u8> = vec_new();
+    add(&mut observed,b"get_prefix",&summary,false)?;
+    let extra = object(&observed)?;
+    let linked = std::json_members::overlay(&entries,&extra)?;
+    let flow = load(&work,b"flow")?;
+    let coverage = encoded(&flow,item(&flow,0,1))?;
+    let edits = load(&work,b"controls")?;
+    let others = member(&details,b"rejected_mutations")?;
+    let changed = std::json_array::concat(&edits,&others)?;
+    let mut fixed_inputs: Vec<u8> = vec_new();
+    checksum(&mut fixed_inputs,b"source",&stage,b"fixed/PrefixImage.lean")?;
+    checksum(&mut fixed_inputs,b"cnf",&stage,b"fixed/problem.cnf")?;
+    checksum(&mut fixed_inputs,b"lrat",&stage,b"fixed/refutation.lrat")?;
+    let fixed = object(&fixed_inputs)?;
+    let mut out: Vec<u8> = vec_new();
+    checksum(&mut out,b"validator_receipt_sha256",&work,b"public")?;
+    checksum(&mut out,b"span_writer_receipt_sha256",&work,b"span")?;
+    add(&mut out,b"entries",&linked,false)?;
+    add(&mut out,b"prefix_control_flow",&coverage,false)?;
+    add(&mut out,b"fixed_width_proof",&fixed,false)?;
+    add(&mut out,b"native_mutations",&changed,false)?;
+    add(&mut out,b"source_theorems",b"{\"payload::get_prefix\":[\"PrefixString.privateSigned\",\"PrefixPhysical.returned\",\"PrefixFlow.coverage\"],\"payload::read_string\":[\"StringResults.readString\",\"StringResults.readBytes\"],\"payload::write_string\":[\"StringResults.writeString\"]}",false)?;
+    add(&mut out,b"domain",b"All layouts and 64-bit cursors on mapped, separate typed slices, private stack and indirect result storage. The span writer requires representable slice ends and a returning Darwin memcpy.",true)?;
+    publish(&mut out,&work,&stage,b"[\"PrefixFlow\",\"Utf8Callers\",\"StringSigned\",\"PrefixResult\",\"PrefixAction\",\"PrefixSource\",\"PrefixContract\",\"PrefixNative\",\"PrefixPhysical\",\"PrefixString\",\"StringWriter\",\"StringResults\"]",true)
+}
+
+fn readers(work: &[u8], stage: &[u8], lengths: bool) -> Option<Vec<u8>> uses fs, alloc {
+    let packet = load(&work,b"packet")?;
+    let code = item(&packet,0,0);
+    let entries = encoded(&packet,item(&packet,0,1))?;
+    let changes = encoded(&packet,item(&packet,code,2))?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"entries",&entries,false)?;
+    add(&mut out,b"native_mutations",&changes,false)?;
+    checksum(&mut out,b"prefix_receipt_sha256",&stage,b"strings/string-results.json")?;
+    if lengths {
+        checksum(&mut out,b"core_sha256",&work,b"core")?;
+        add(&mut out,b"source_mutations",b"[\"lengthModeSource\",\"countModeSource\"]",false)?;
+        add(&mut out,b"theorem",b"Norito.Release.LengthReaders.verified",true)?;
+        add(&mut out,b"domain",b"Three typed layouts, arbitrary mapped nonwrapping disjoint input, result and private stack, and 64-bit cursors.",true)?;
+        return publish(&mut out,&work,&stage,b"[\"LengthSigned\",\"LengthReaders\",\"LengthControls\"]",true);
+    }
+    add(&mut out,b"signed_mutations",b"[\"get_span None polarity\",\"read_field None polarity\",\"read_bytes None polarity\"]",false)?;
+    add(&mut out,b"theorem",b"Norito.Release.SpanRead.verified",true)?;
+    add(&mut out,b"domain",b"Typed layout or private Boolean mode, 64-bit cursors, mapped nonwrapping disjoint input, output and private stack.",true)?;
+    publish(&mut out,&work,&stage,b"[\"SpanReadSigned\",\"SpanRead\",\"SpanReadControls\"]",false)
+}
+
+fn tagged(work: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let packet = load(&work,b"packet")?;
+    let entries = encoded(&packet,item(&packet,0,2))?;
+    let changes = encoded(&packet,item(&packet,0,3))?;
+    let reader = member(&entries,b"get_tagged")?;
+    let writer_info = member(&entries,b"write_option")?;
+    let rows = member(&reader,b"normalized_rows")?;
+    let writes = member(&writer_info,b"normalized_rows")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"entries",&entries,false)?;
+    add(&mut out,b"native_mutations",&changes,false)?;
+    add(&mut out,b"read_rows",&rows,false)?;
+    add(&mut out,b"write_rows",&writes,false)?;
+    checksum(&mut out,b"core_sha256",&work,b"core")?;
+    checksum(&mut out,b"validator_receipt_sha256",&work,b"public")?;
+    checksum(&mut out,b"span_receipt_sha256",&work,b"span")?;
+    checksum(&mut out,b"prefix_receipt_sha256",&work,b"strings")?;
+    add(&mut out,b"source_mutations",b"[\"read_option tag bound\",\"write_option absent tag byte\"]",false)?;
+    add(&mut out,b"source_theorems",b"[\"TaggedReadBytes.verified\",\"TaggedReader.publicResults\",\"TaggedWriteBytes.verified\"]",false)?;
+    add(&mut out,b"scope",b"All layouts, source-valid disjoint slices and return storage on Darwin ARM64. Byte projections separate stack scratch and assume returning memcpy.",true)?;
+    publish(&mut out,&work,&stage,b"[\"TaggedSigned\",\"TaggedRows\",\"TaggedReader\",\"TaggedWriter\",\"TaggedReadBytes\",\"TaggedWriteBytes\",\"TaggedControl\",\"TaggedAudit\"]",true)
+}
+
+// Recover all body bytes and displayed coordinates from the same
+// authenticated Core ordinal and the image reader's checked ranges.
+fn entry(work: &[u8], label: &[u8], limit: usize) -> Option<std::core_ranges::Entry> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    let ranges = load(&work,b"ranges")?;
+    let id = unsigned(&ids,field(&ids,0,&label))?;
+    let e = std::core_ranges::find(&ranges,id,limit)?;
+    if e.start%4 != 0 || e.end%4 != 0 || e.pc%4 != 0 { return None; }
+    Some(e)
+}
+
+fn numeric(out: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let decimal = std::decimal::digits(n)?;
+    add(&mut out,&key,&decimal,false)
+}
+
+fn machine(out: &mut Vec<u8>, image: &[u8], e: &std::core_ranges::Entry, pc: &[u8], details: &[u8])
+    -> Option<()> uses alloc
+{
+    if e.start >= e.end || e.end > image.len() || (e.end-e.start)%4 != 0 { return None; }
+    numeric(&mut out,&pc,e.pc)?;
+    if details.len() > 0 {
+        let digest = hex(&image[e.start..e.end]);
+        add(&mut out,b"machine_sha256",&digest,true)?;
+        return numeric(&mut out,&details,((e.end-e.start)/4) as u64);
+    }
+    let mut words = writer();
+    std::byte_writer::decimal_words_le(&mut words,&image[e.start..e.end],false);
+    let code = finish(words)?;
+    add(&mut out,b"code",&code,false)
+}
+
+fn memcpy(linkage: &[u8]) -> Option<u64> uses alloc {
+    let imports = std::json_value::array_offsets(&linkage,field(&linkage,0,b"imports"))?;
+    let mut address = 0u64;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let name = string(&linkage,item(&linkage,imports[i],1))?;
+        if equal(&name,b"_memcpy") {
+            if address != 0 { return None; }
+            address = unsigned(&linkage,item(&linkage,imports[i],0))?;
+            if address == 0 || address%4 != 0 { return None; }
+        }
+    }
+    if address == 0 { return None; }
+    Some(address)
+}
+
+fn file_field(out: &mut Vec<u8>, name: &[u8], work: &[u8], file: &[u8]) -> Option<()> uses fs,alloc {
+    let data = read(&work,&file)?;
+    add(&mut out,&name,&data,true)
+}
+
+fn request(work: &[u8], label: &[u8], text: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let image = read(&work,b"image")?;
+    let e = entry(&work,&label,image.len())?;
+    let linkage = load(&work,b"linkage")?;
+    let address = memcpy(&linkage)?;
+    let tests = load(&work,b"tests")?;
+    let edits = if text { member(&tests,b"text")? } else { member(&tests,b"span")? };
+    let mut out: Vec<u8> = vec_new();
+    machine(&mut out,&image,&e,b"pc",b"")?;
+    numeric(&mut out,b"memcpy",address)?;
+    add(&mut out,b"tests",&edits,false)?;
+    if text {
+        file_field(&mut out,b"rows",&work,b"text-rows")?;
+    } else {
+        file_field(&mut out,b"rows",&work,b"span-rows")?;
+        file_field(&mut out,b"path",&work,b"path")?;
+        file_field(&mut out,b"length",&work,b"length")?;
+    }
+    object(&out)
+}
+
+fn callers(work: &[u8], summary: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let image = read(&work,b"image")?;
+    let target = entry(&work,b"payload::put_span",image.len())?;
+    let mut out: Vec<u8> = vec_new();
+    if !summary { numeric(&mut out,b"target",target.pc)?; }
+    for i in 0usize..2 {
+        let name = if i == 0 { copy(b"write_field")? } else { copy(b"write_bytes")? };
+        let label = concat(b"payload::",&name)?;
+        let e = entry(&work,&label,image.len())?;
+        let mut info: Vec<u8> = vec_new();
+        if summary {
+            machine(&mut info,&image,&e,b"start",b"instructions")?;
+        } else {
+            machine(&mut info,&image,&e,b"pc",b"")?;
+        }
+        let row = object(&info)?;
+        add(&mut out,&name,&row,false)?;
+    }
+    object(&out)
+}
+
+// A changed postcondition is fed back through the same production clause
+// printer. Select it by the ordinal returned by the bound call reader.
+fn post(work: &[u8], name: &[u8], patch: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let keys = load(&work,b"ids")?;
+    let core = load(&work,b"program")?;
+    let label = if equal(&name,b"write") { copy(b"text::write")? } else { concat(b"payload::",&name)? };
+    let id = unsigned(&keys,field(&keys,0,&label))?;
+    if id >= core.len() as u64 { return None; }
+    let row = item(&core,field(&core,0,b"fns"),id as usize);
+    let decl = field(&core,row,b"name");
+    let actual = string(&core,field(&core,decl,b"name"))?;
+    if !equal(&actual,&name) { return None; }
+    let pos = field(&core,row,b"ensures");
+    let original = encoded(&core,pos)?;
+    if patch {
+        let updated = load(&work,b"changed-post")?;
+        if equal(&updated,&original) { return None; }
+        return std::json_edit::replace_value(&core,pos,&updated);
+    }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"name",&name,true)?;
+    add(&mut out,b"ensures",&original,false)?;
+    object(&out)
+}
+
+fn clause(work: &[u8], kind: &[u8], control: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let template = if control { read(&work,b"negative")? } else { read(&work,b"positive")? };
+    let first = if control { read(&work,b"changed-clause")? } else { read(&work,b"post")? };
+    if equal(&kind,b"caller") {
+        let other = if control { read(&work,b"other-changed")? } else { read(&work,b"other")? };
+        let head = if control { concat(&first,b"\n")? } else { concat(&first,b"\n\n")? };
+        let joined = concat(&head,&other)?;
+        let source = std::source_text::replace_unique(&template,b"SIGNED",&joined)?;
+        if control { return Some(source); }
+        let lifted = load(&work,b"lifted")?;
+        let rows = encoded(&lifted,item(&lifted,0,0))?;
+        let values = std::json_text::spaced(&rows)?;
+        return std::source_text::replace_unique(&source,b"ROWS",&values);
+    }
+    if !control { return std::source_text::replace_unique(&template,b"SIGNED_POST",&first); }
+    let filled = std::source_text::replace_unique(&template,b"SIGNED",&first)?;
+    if equal(&kind,b"text") && filled.len()>0 && filled[filled.len()-1] == 10 {
+        return copy(&filled[0..filled.len()-1]);
+    }
+    Some(filled)
+}
+
+fn writer_report(work: &[u8], stage: &[u8], text: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let observed = load(&work,b"lifted")?;
+    let seen = std::json_value::array_offsets(&observed,item(&observed,0,0))?;
+    let changes = encoded(&observed,item(&observed,0,1))?;
+    let image = read(&work,b"image")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"mutation_controls",&changes,false)?;
+    checksum(&mut out,b"core_sha256",&work,b"core")?;
+    if text {
+        let e = entry(&work,b"text::write",image.len())?;
+        machine(&mut out,&image,&e,b"start",b"function_words")?;
+        add(&mut out,b"entry",b"text::write",true)?;
+        numeric(&mut out,b"prefix_classes",4)?;
+        numeric(&mut out,b"reached_instruction_words",seen.len() as u64)?;
+        checksum(&mut out,b"public_receipt_sha256",&work,b"public")?;
+        checksum(&mut out,b"span_receipt_sha256",&stage,b"span/span-writer.json")?;
+        checksum(&mut out,b"signed_post_sha256",&work,b"post")?;
+        checksum(&mut out,b"row_module_sha256",&stage,b"TextRows.lean")?;
+        checksum(&mut out,b"proof_sha256",&stage,b"TextWriter.lean")?;
+        checksum(&mut out,b"source_mutation_sha256",&stage,b"TextWriteControl.lean")?;
+        add(&mut out,b"theorem",b"Norito.Release.TextWriter.verified",true)?;
+        add(&mut out,b"domain",b"Darwin arm64 mapped nonwrapping disjoint Text and output with a returning memcpy.",true)?;
+        let encoder = load(&work,b"encoder")?;
+        add(&mut out,b"encoder",&encoder,false)?;
+        return receipt(&mut out,&work,&stage,b"source",true);
+    }
+    let e = entry(&work,b"payload::put_span",image.len())?;
+    machine(&mut out,&image,&e,b"start",b"function_words")?;
+    add(&mut out,b"entry",b"payload::put_span",true)?;
+    numeric(&mut out,b"prefix_cases",11)?;
+    numeric(&mut out,b"typed_path_instruction_words",seen.len() as u64)?;
+    checksum(&mut out,b"byte_model_receipt_sha256",&work,b"public")?;
+    checksum(&mut out,b"source_postcondition_sha256",&work,b"post")?;
+    add(&mut out,b"source_mutation",b"insufficient capacity inequality",true)?;
+    add(&mut out,b"theorem",b"Norito.Release.SpanWriter.verified",true)?;
+    add(&mut out,b"domain",b"Mapped, disjoint Darwin ARM64 byte slices with representable ends and a returning memcpy.",true)?;
+    let names = b"[\"NoritoRadix\",\"SpanPrefixSource\",\"SpanHeap\",\"SpanRows\",\"SpanPath\",\"SpanWriter\",\"SpanWriterControl\"]";
+    publish(&mut out,&work,&stage,&names,true)
+}
+
+fn caller_report(work: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let observed = load(&work,b"lifted")?;
+    let rows = encoded(&observed,item(&observed,0,0))?;
+    let changes = encoded(&observed,item(&observed,0,1))?;
+    let entries = callers(&work,true)?;
+    let source = load(&stage,b"span/span-writer.json")?;
+    let domain = member(&source,b"domain")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"entries",&entries,false)?;
+    add(&mut out,b"observed_rows",&rows,false)?;
+    add(&mut out,b"native_mutations",&changes,false)?;
+    add(&mut out,b"signed_mutations",b"[\"field prefix layout\",\"byte prefix layout\"]",false)?;
+    checksum(&mut out,b"signed_control_sha256",&stage,b"SpanCallerControl.lean")?;
+    checksum(&mut out,b"module_sha256",&stage,b"SpanCaller.lean")?;
+    checksum(&mut out,b"span_receipt_sha256",&work,b"span")?;
+    add(&mut out,b"replayed_span_directory",b"span",true)?;
+    add(&mut out,b"theorem",b"Norito.Release.SpanCaller.verified",true)?;
+    add(&mut out,b"domain",&domain,false)?;
+    receipt(&mut out,&work,&stage,b"signed",false)
+}
+
+// Derive both views of each encoder instruction from the same byte range.
+// The independent encoder_calls machine consumes all 48 Text flag cases.
+fn encoder_name(kind: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"span") {
+        if i == 0 { return copy(b"write_field"); }
+        if i == 1 { return copy(b"write_bytes"); }
+    }
+    if i == 0 && equal(&kind,b"text") { return copy(b"write_text"); }
+    if i == 0 && equal(&kind,b"string") { return copy(b"write_string"); }
+    None
+}
+
+fn encoder_request(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let image = read(&work,b"image")?;
+    let label = concat(b"encoder::",&name)?;
+    let e = entry(&work,&label,image.len())?;
+    let mut out: Vec<u8> = vec_new();
+    machine(&mut out,&image,&e,b"base",b"")?;
+    let text = equal(&name,b"write_text");
+    let callee = if text { copy(b"text::write")? } else { copy(b"payload::put_span")? };
+    let target = entry(&work,&callee,image.len())?;
+    numeric(&mut out,b"target",target.pc)?;
+    add(&mut out,b"name",&name,true)?;
+    let all = load(&work,b"controls")?;
+    let tests = if text { copy(b"[]")? } else { member(&all,&name)? };
+    add(&mut out,b"tests",&tests,false)?;
+    if equal(&name,b"write_string") {
+        let utf = entry(&work,b"simdutf8::valid_utf8",image.len())?;
+        numeric(&mut out,b"utf",utf.pc)?;
+    } else { add(&mut out,b"utf",b"null",false)?; }
+    object(&out)
+}
+
+fn text_request(work: &[u8], trial: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = encoder_request(&work,b"write_text")?;
+    let template = b"{\"routines\":[@0@]}";
+    if equal(&trial,b"original") { return std::template::render_one(&template,&raw); }
+    let n = std::decimal::parse_u64(&trial)?;
+    let table = load(&work,b"write_text")?;
+    let controls = field(&table,0,b"controls");
+    if n >= table.len() as u64 { return None; }
+    let row = item(&table,controls,n as usize);
+    let pc = unsigned(&table,field(&table,row,b"pc"))?;
+    let base = unsigned(&raw,field(&raw,0,b"base"))?;
+    if pc < base || (pc-base)%4 != 0 || (pc-base)/4 >= raw.len() as u64 { return None; }
+    let word = item(&raw,field(&raw,0,b"code"),((pc-base)/4) as usize);
+    let value = unsigned(&raw,word)?;
+    let changed = unsigned(&table,field(&table,row,b"new"))?;
+    if unsigned(&table,field(&table,row,b"old"))? != value || value == changed || changed > 0xffffffff {
+        return None;
+    }
+    let next = std::decimal::digits(changed)?;
+    let edited = std::json_edit::replace_value(&raw,word,&next)?;
+    std::template::render_one(&template,&edited)
+}
+
+fn text_observations(work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let observed = load(&work,b"write_text")?;
+    let reference = load(&work,b"reference")?;
+    let rows = field(&observed,0,b"rows");
+    if std::json::count(&reference,0)? != 48 || std::json::count(&observed,rows)? != 24 { return None; }
+    for i in 0usize..24 {
+        let expected = unsigned(&reference,item(&reference,0,2*i))?;
+        if unsigned(&observed,item(&observed,rows,i))? != expected { return None; }
+    }
+    let failures = read(&work,b"reasons")?;
+    let reasons = std::json_lines::strings(&failures)?;
+    let controls = field(&observed,0,b"controls");
+    let entries = std::json_value::array_offsets(&observed,controls)?;
+    if entries.len() != 8 || std::json::count(&reasons,0)? != entries.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let edit = encoded(&observed,entries[i])?;
+        let pos = item(&reasons,0,i);
+        let detail = string(&reasons,pos)?;
+        if detail.len() == 0 { return None; }
+        let reason = encoded(&reasons,pos)?;
+        let item = std::json_edit::set_member(&edit,0,b"reason",&reason)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&item);
+    }
+    put(&mut out,b"]");
+    let changed = finish(out)?;
+    std::json_edit::replace_value(&observed,controls,&changed)
+}
+
+fn selection(work: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let ids = load(&work,b"ids")?;
+    let core = read(&work,b"program")?;
+    let advance = member(&ids,b"encoder::advance")?;
+    let n = if equal(&kind,b"span") { 2usize } else { 1usize };
+    let mut out = writer();
+    put(&mut out,b"{\"core\":");
+    put(&mut out,&core);
+    put(&mut out,b",\"advance\":");
+    put(&mut out,&advance);
+    put(&mut out,b",\"requests\":[");
+    for i in 0usize..n {
+        let name = encoder_name(&kind,i)?;
+        let label = concat(b"encoder::",&name)?;
+        let id = member(&ids,&label)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"name",&name,true)?;
+        add(&mut fields,b"encoder",&id,false)?;
+        if !equal(&kind,b"text") {
+            let key = concat(b"payload::",&name)?;
+            let direct = member(&ids,&key)?;
+            add(&mut fields,b"payload",&direct,false)?;
+        }
+        let row = object(&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn encoder_inputs(work: &[u8], kind: &[u8], summary: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let n = if equal(&kind,b"span") { 2usize } else { 1usize };
+    let jobs = load(&work,b"jobs")?;
+    let tasks = field(&jobs,0,b"jobs");
+    if std::json::count(&jobs,tasks)? != n { return None; }
+    let image = read(&work,b"image")?;
+    let mut list = writer();
+    let mut entries: Vec<u8> = vec_new();
+    put(&mut list,b"[");
+    for i in 0usize..n {
+        let name = encoder_name(&kind,i)?;
+        let label = concat(b"encoder::",&name)?;
+        let e = entry(&work,&label,image.len())?;
+        let row = item(&jobs,tasks,i);
+        let supplied = string(&jobs,field(&jobs,row,b"name"))?;
+        if !equal(&name,&supplied) { return None; }
+        let observed = if equal(&kind,b"text") { text_observations(&work)? } else { load(&work,&name)? };
+        let mut extra: Vec<u8> = vec_new();
+        if summary {
+            if e.start >= e.end || e.end > image.len() { return None; }
+            let mut code = writer();
+            std::byte_writer::hex_bytes(&mut code,&image[e.start..e.end],false);
+            let text = finish(code)?;
+            add(&mut extra,b"code",&text,true)?;
+            numeric(&mut extra,b"base",e.pc)?;
+            let info = object(&extra)?;
+            let linked = std::json_edit::disjoint_union(&observed,&info)?;
+            add(&mut entries,&name,&linked,false)?;
+        } else {
+            let job = encoded(&jobs,row)?;
+            let values = member(&observed,b"rows")?;
+            add(&mut extra,b"rows",&values,false)?;
+            if n == 2 { machine(&mut extra,&image,&e,b"base",b"")?; }
+            let fields = object(&extra)?;
+            let updated = std::json_edit::disjoint_union(&job,&fields)?;
+            if i > 0 { put(&mut list,b","); }
+            put(&mut list,&updated);
+        }
+    }
+    let callee = if equal(&kind,b"text") { copy(b"text::write")? } else { copy(b"payload::put_span")? };
+    let target = entry(&work,&callee,image.len())?;
+    let mut out: Vec<u8> = vec_new();
+    numeric(&mut out,b"target",target.pc)?;
+    if summary {
+        let table = object(&entries)?;
+        add(&mut out,b"entries",&table,false)?;
+        checksum(&mut out,b"theorem",&work,b"theorem")?;
+        checksum(&mut out,b"control",&work,b"control")?;
+        if !equal(&kind,b"text") {
+            let before = load(&work,b"dependencies")?;
+            let hashes = member(&before,b"hashes")?;
+            let after = receipt_hashes(&work)?;
+            add(&mut out,b"hashes",&hashes,false)?;
+            add(&mut out,b"after",&after,false)?;
+        }
+        if equal(&kind,b"string") {
+            let utf = entry(&work,b"simdutf8::valid_utf8",image.len())?;
+            numeric(&mut out,b"utf",utf.pc)?;
+        }
+        return object(&out);
+    }
+    put(&mut list,b"]");
+    let edited = finish(list)?;
+    let input = std::json_edit::replace_value(&jobs,tasks,&edited)?;
+    if n == 2 { file_field(&mut out,b"machine",&work,b"machine")?; }
+    file_field(&mut out,b"source",&work,b"template")?;
+    file_field(&mut out,b"control",&work,b"control-template")?;
+    let payload = object(&out)?;
+    std::json_edit::disjoint_union(&input,&payload)
+}
+
+fn receipt_hashes(work: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let a = digest(&work,b"public")?;
+    let b = digest(&work,b"span")?;
+    let c = digest(&work,b"wrappers")?;
+    std::template::render_three(b"[\"@0@\",\"@1@\",\"@2@\"]",&a,&b,&c)
+}
+
+fn encoder_dependencies(work: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let public = load(&work,b"public")?;
+    let span = load(&work,b"span")?;
+    let wrappers = load(&work,b"wrappers")?;
+    let source = load(&work,b"source")?;
+    let hashes = receipt_hashes(&work)?;
+    let image = read(&work,b"image")?;
+    let digest = hex(&image);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"public",&public,false)?;
+    add(&mut out,b"span",&span,false)?;
+    add(&mut out,b"callers",&wrappers,false)?;
+    add(&mut out,b"signed",&source,false)?;
+    add(&mut out,b"image",&digest,true)?;
+    add(&mut out,b"hashes",&hashes,false)?;
+    let n = if equal(&kind,b"span") { 3usize } else { 2usize };
+    if n == 2 { add(&mut out,b"string",b"true",false)?; }
+    else { add(&mut out,b"string",b"false",false)?; }
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let name = if i == 0 { copy(b"put_span")? } else { encoder_name(&kind,i-1)? };
+        let label = concat(b"payload::",&name)?;
+        let e = entry(&work,&label,image.len())?;
+        if e.start >= e.end || e.end > image.len() { return None; }
+        let hash = hex(&image[e.start..e.end]);
+        let mut info: Vec<u8> = vec_new();
+        numeric(&mut info,b"pc",e.pc)?;
+        add(&mut info,b"sha256",&hash,true)?;
+        let row = object(&info)?;
+        add(&mut rows,&name,&row,false)?;
+    }
+    let table = object(&rows)?;
+    add(&mut out,b"linked",&table,false)?;
+    object(&out)
+}
+
+fn encoder_report(work: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let deps = load(&work,b"base")?;
+    let summary = load(&work,b"encoder")?;
+    let both = std::json_edit::disjoint_union(&deps,&summary)?;
+    let mut extra: Vec<u8> = vec_new();
+    let common = receipt(&mut extra,&work,&stage,b"signed",true)?;
+    let report = std::json_edit::disjoint_union(&common,&both)?;
+    let ordered = sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&ordered,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mode = path_argument(1)?;
+    if last(3) {
+        let raw = read_argument(2,67108864)?;
+        if equal(&mode,b"directory") { return archive::directory(&raw); }
+        if equal(&mode,b"canonical") { return sorted_ascii(&raw); }
+        if equal(&mode,b"action") {
+            let doc = sorted_ascii(&raw)?;
+            let source = string(&doc,item(&doc,0,1))?;
+            let mut out = writer();
+            put(&mut out,b"import PrefixResult\nnamespace Norito.Release.PrefixResult\n");
+            put(&mut out,&source);
+            put(&mut out,b"\nend Norito.Release.PrefixResult\n");
+            return finish(out);
+        }
+        return None;
+    }
+    let work = path_argument(2)?;
+    let stage = path_argument(3)?;
+    if equal(&mode,b"bind") {
+        let span = path_argument(4)?;
+        if last(5) { return validate(&work,&stage,&span,b""); }
+        if !last(6) { return None; }
+        let reader = path_argument(5)?;
+        return validate(&work,&stage,&span,&reader);
+    }
+    if !last(4) { return None; }
+    if equal(&mode,b"encoder-trace") { return encoder_request(&work,&stage); }
+    if equal(&mode,b"text-reference") { return text_request(&work,&stage); }
+    if equal(&mode,b"encoder-select") { return selection(&work,&stage); }
+    if equal(&mode,b"encoder-modules") { return encoder_inputs(&work,&stage,false); }
+    if equal(&mode,b"encoder-summary") { return encoder_inputs(&work,&stage,true); }
+    if equal(&mode,b"encoder-inputs") { return encoder_dependencies(&work,&stage); }
+    if equal(&mode,b"encoder") { return encoder_report(&work,&stage); }
+    if equal(&mode,b"writer-bind") {
+        let report = load(&work,b"public")?;
+        let image = digest(&work,b"image")?;
+        expect(&report,b"image_sha256",&image)?;
+        definitions(&work,&stage)?;
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"writer-input") {
+        if equal(&stage,b"span") { return request(&work,b"payload::put_span",false); }
+        if equal(&stage,b"text") { return request(&work,b"text::write",true); }
+        if equal(&stage,b"caller") { return callers(&work,false); }
+        return None;
+    }
+    if equal(&mode,b"writer-post") || equal(&mode,b"writer-patch") {
+        return post(&work,&stage,equal(&mode,b"writer-patch"));
+    }
+    if equal(&mode,b"writer-source") || equal(&mode,b"writer-control") {
+        return clause(&work,&stage,equal(&mode,b"writer-control"));
+    }
+    if equal(&mode,b"span-writer") { return writer_report(&work,&stage,false); }
+    if equal(&mode,b"text-writer") { return writer_report(&work,&stage,true); }
+    if equal(&mode,b"span-callers") { return caller_report(&work,&stage); }
+    if equal(&mode,b"check-hash") {
+        let actual = match std::file_snapshot::digest(&work,0x1fffffffffffffff) {
+            Ok(d) => d.hash,
+            Err(_) => { return None; },
+        };
+        if !equal(&actual,&stage) { return None; }
+        return copy(b"ok\n");
+    }
+    if equal(&mode,b"strings") { return prefix(&work,&stage); }
+    if equal(&mode,b"spans") { return readers(&work,&stage,false); }
+    if equal(&mode,b"lengths") { return readers(&work,&stage,true); }
+    if equal(&mode,b"tagged") { return tagged(&work,&stage); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid signed string proof inputs\n"); 1 },
+    }
+}

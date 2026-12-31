@@ -1,0 +1,107 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json::field;
+use std::json::is_value;
+
+// Ordered paths, edit masks, external model revisions and the eight
+// required Lean modules. Keep this order for source admission.
+pub fn plan(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{\"pcs\":[");
+    for i in 0usize..20usize {
+        let pc = if i < 9 { 0x214c8+4*i } else { 0x21908+4*(i-9) };
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,pc as u64);
+    }
+    put(&mut out,b"]");
+    put(&mut out,b",\"masks\":{\"18\":6,\"35\":4,\"55\":3,\"68\":1,\"90\":1,\"525\":1,\"617\":2,\"630\":1,\"1009\":1}");
+    put(&mut out,b",\"kinds\":{\"branch\":24,\"call\":26,\"conditional\":94,\"indirect\":1,\"next\":1306,\"page\":12,\"ret\":5}");
+    put(&mut out,b",\"boundaries\":{\"high\":280000,\"high_lr\":137524,\"low\":\"__tlv_bootstrap\",\"low_lr\":136428,\"panic_frame\":608}");
+    put(&mut out,b",\"prints\":{");
+    put(&mut out,b"\"LinkedMach\":[\"Mach\",\"\"]");
+    put(&mut out,b",\"LinkedMachImage\":[\"Mach\",\"\"]");
+    put(&mut out,b",\"Relocated\":[\"Relocated\",\"site dispatch serial page move step returnAddress fits exactWord oldHighBit wrap\"]");
+    put(&mut out,b",\"RelocatedTable\":[\"Relocated\",\"count checked selected counter linkedDispatch\"]");
+    put(&mut out,b",\"CounterTrace\":[\"CounterTrace\",\"linked exits\"]");
+    put(&mut out,b",\"HandlerTrace\":[\"HandlerTrace\",\"linked aligned handoff exits\"]");
+    put(&mut out,b",\"HandlerMemory\":[\"HandlerMemory\",\"linked narrow inputs safe checked edge reject\"]");
+    put(&mut out,b",\"HandlerClosed\":[\"HandlerClosed\",\"linked enter checked reject\"]");
+    put(&mut out,b"}");
+    put(&mut out,b",\"ctl\":{\"0x214c8\":\"unknown atomic operation\",\"0x214cc\":\"counter dispatch\",\"0x214e0\":\"shared address\",\"0x214e8\":\"TLV call\",\"0x21910\":\"diagnostic pointer\",\"0x21930\":\"diagnostic call\",\"sleigh\":\"different addend\"}");
+    put(&mut out,b",\"edits\":[[136392,65536],[136396,524288],[136416,8192],[136424,32],[137488,1024],[137520,1]]");
+    put(&mut out,b",\"sail\":\"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8\"");
+    put(&mut out,b",\"sla\":\"4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df\"");
+    put(&mut out,b",\"alternate\":4163567913");
+    put(&mut out,b",\"old\":[0,9223372036854775807,9223372036854775808,18446744073709551615]");
+    put(&mut out,b",\"slots\":[-560,-552,-544,-536]");
+    put(&mut out,b",\"diagnostic\":[-584,138288,-600,80688]");
+    put(&mut out,b",\"constant\":334205");
+    put(&mut out,b",\"counter\":396496");
+    put(&mut out,b",\"resolver\":396288");
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() == 0 || data.len() > limit { return None; }
+    Some(data)
+}
+
+pub fn rejections(raw: &[u8]) -> Option<Vec<u8>> {
+    let d = std::json_order::sorted_ascii(&raw)?;
+    let profile = plan(8192)?;
+    let expected = encoded(&profile,field(&profile,0,b"ctl"))?;
+    if !std::bytes::equal(&d,&expected) {
+        eprint_bytes(b"unexpected counter rejection\n");
+        return None;
+    }
+    if d.len() == 0 { return None; }
+    Some(d)
+}
+
+pub fn fields(raw: &[u8]) -> Option<Vec<u8>> {
+    let d = std::json_order::sorted_ascii(&raw)?;
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 20 { eprint_bytes(b"unexpected counter decode\n"); return None; }
+    let tags = [525u64,1009,55,35,18,630,90,617,68];
+    let mut counts = [0usize;9];
+    for i in 0usize..20usize {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        if row.len() != 2 { return None; }
+        let matches = array_offsets(&d,row[0])?;
+        if matches.len() != 1 { return None; }
+        let tag = unsigned(&d,matches[0])?;
+        let parts = row[1];
+        if tag == 525 && !is_value(&d,parts,
+            b"{\"A\":0,\"R\":0,\"Rn\":9,\"Rs\":10,\"Rt\":9,\"opc\":0,\"size\":3}") {
+            eprint_bytes(b"unrecognized atomic fields\n");
+            return None;
+        }
+        if tag == 90 && (!is_value(&d,field(&d,parts,b"Rn"),b"9") ||
+                         !is_value(&d,field(&d,parts,b"A"),b"0")) {
+            eprint_bytes(b"unrecognized indirect call\n");
+            return None;
+        }
+        for j in 0usize..9usize {
+            if tags[j] == tag {
+                if counts[j] >= 20 { return None; }
+                counts[j] += 1;
+            }
+        }
+    }
+    let profile = plan(8192)?;
+    let masks = field(&profile,0,b"masks");
+    for i in 0usize..9usize {
+        let key = std::decimal::digits(tags[i])?;
+        if unsigned(&profile,field(&profile,masks,&key))? != counts[i] as u64 {
+            eprint_bytes(b"unexpected counter decode\n");
+            return None;
+        }
+    }
+    let answer = encoded(&profile,masks)?;
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}

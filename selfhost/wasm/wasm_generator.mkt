@@ -1,0 +1,187 @@
+// What `kamotsu generate` and the package graph do with a [generator]
+// table, without the files: check the pins, run the tool and compare. This
+// is the port of crates/kamotsu/src/generator/mod.rs. A driver that already
+// holds the bytes of a package, such as one replaying a pinned package,
+// needs only this module.
+use std::bytes::equal;
+use wasm_exec::Files;
+use wasm_exec::ROW_FILE;
+use wasm_exec::add_file;
+use wasm_exec::file_count;
+use wasm_run::name;
+use wasm_vec::put_bytes;
+
+// The lists are sorted by name. The files of `inputs` and `outputs` have no
+// contents here.
+pub struct Recipe {
+    pub tool: Vec<u8>,
+    pub tool_sha256: Vec<u8>,
+    pub inputs: Files,
+    pub inputs_sha256: Vec<u8>,
+    pub outputs: Files,
+}
+
+pub fn text(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_bytes(&mut out,&words);
+    out
+}
+
+fn is_digest(s: &[u8]) -> bool {
+    if s.len() != 64 { return false; }
+    for i in 0usize..64 { if !((s[i] >= 48 && s[i] <= 57) || (s[i] >= 97 && s[i] <= 102)) { return false; } }
+    true
+}
+
+// Components of letters, digits, `.`, `-` and `_` that do not start with a
+// dot, separated by single slashes.
+fn is_path(s: &[u8]) -> bool {
+    if s.len() == 0 || s[s.len()-1] == 47 { return false; }
+    let mut first = true;
+    for i in 0usize..s.len() {
+        let b = s[i];
+        if first && (b == 46 || b == 47) { return false; }
+        first = b == 47;
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57);
+        if !letter && b != 46 && b != 45 && b != 95 && b != 47 { return false; }
+    }
+    true
+}
+
+fn ends(s: &[u8], tail: &[u8]) -> bool { s.len() >= tail.len() && equal(&s[s.len()-tail.len()..s.len()],&tail) }
+
+// A module, spec or proof source directly under src/. The module is named by
+// an identifier, and `_` alone is reserved.
+fn is_output(s: &[u8]) -> bool {
+    if s.len() < 9 || !equal(&s[0..4],b"src/") || !ends(&s,b".mkt") { return false; }
+    let mut end = s.len()-4;
+    if ends(&s[0..end],b".spec") { end -= 5; } else if ends(&s[0..end],b".proof") { end -= 6; }
+    if end <= 4 || (s[4] >= 48 && s[4] <= 57) || (end == 5 && s[4] == 95) { return false; }
+    for i in 4usize..end {
+        let b = s[i];
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95) { return false; }
+    }
+    true
+}
+
+fn problem(before: &[u8], path: &[u8], after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = text(&before);
+    put_bytes(&mut out,&path);
+    put_bytes(&mut out,&after);
+    out
+}
+
+fn lowered(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..s.len() { let b = s[i]; wasm_vec::put8(&mut out,if b >= 65 && b <= 90 { b+32 } else { b }); }
+    out
+}
+
+fn overlaps(used: &mut Files, path: &[u8]) -> bool uses alloc {
+    let small = lowered(&path);
+    if wasm_exec::find(&used,&small) != wasm_module::NONE { return true; }
+    add_file(&mut used,&small,b"");
+    false
+}
+
+fn in_order(f: &Files) -> bool uses alloc {
+    for i in 1usize..file_count(&f) {
+        let a = name(&f,i-1);
+        let b = name(&f,i);
+        if std::byte_index::compare(&a,&b) > 0 { return false; }
+    }
+    true
+}
+
+// The rules of crates/ofuda/src/manifest/generator.rs, for a recipe that did
+// not come from a checked manifest. The result is empty if all of them hold.
+pub fn check_recipe(r: &Recipe) -> Vec<u8> uses alloc {
+    if !is_digest(&r.tool_sha256) || !is_digest(&r.inputs_sha256) { return text(b"expected 64 lowercase hex digits for a raw SHA-256"); }
+    let bad = b"`: expected a package-relative path with ordinary ASCII components";
+    if !is_path(&r.tool) { return problem(b"invalid generator path `",&r.tool,&bad); }
+    let mut used = wasm_exec::no_files();
+    let _first = overlaps(&mut used,&r.tool);
+    for i in 0usize..file_count(&r.inputs) {
+        let path = name(&r.inputs,i);
+        if !is_path(&path) { return problem(b"invalid generator path `",&path,&bad); }
+        if overlaps(&mut used,&path) { return problem(b"overlapping generator paths at `",&path,b"`"); }
+    }
+    if file_count(&r.outputs) == 0 { return text(b"a generator must declare at least one output"); }
+    for i in 0usize..file_count(&r.outputs) {
+        let path = name(&r.outputs,i);
+        if !is_path(&path) { return problem(b"invalid generator path `",&path,&bad); }
+        if !is_output(&path) { return problem(b"generator output `",&path,b"` must be a module, spec or proof source under src/"); }
+        if overlaps(&mut used,&path) { return problem(b"overlapping generator paths at `",&path,b"`"); }
+    }
+    if !in_order(&r.inputs) || !in_order(&r.outputs) { return text(b"generator paths are not sorted"); }
+    text(b"")
+}
+
+// The digest that a recipe pins for its inputs, over their names and
+// contents in the order of the names.
+pub fn inputs_digest(inputs: &Files) -> Vec<u8> uses alloc {
+    let mut all = text(b"kamotsu.generator.inputs.v1\0");
+    for i in 0usize..file_count(&inputs) {
+        let row = i*ROW_FILE;
+        let a = inputs.rows[row];
+        let b = inputs.rows[row+1];
+        put_bytes(&mut all,&inputs.names[a..b]);
+        wasm_vec::put8(&mut all,0u8);
+        let c = inputs.rows[row+2];
+        let e = inputs.rows[row+3];
+        match std::sha256::digest(&inputs.data[c..e]) {
+            Some(hash) => { put_bytes(&mut all,&hash); },
+            None => { assert false; },
+        }
+    }
+    let hex = std::sha256::hex(&all);
+    text(&hex)
+}
+
+fn same_names(a: &Files, b: &Files) -> bool uses alloc {
+    if file_count(&a) != file_count(&b) { return false; }
+    for i in 0usize..file_count(&a) {
+        let left = name(&a,i);
+        let right = name(&b,i);
+        if left.len() != right.len() || std::byte_index::compare(&left,&right) != 0 { return false; }
+    }
+    true
+}
+
+// Check both pins and run the tool. The outputs are added to `made` in the
+// order of the recipe. The result is empty, or the reason that there are
+// none.
+pub fn execute(r: &Recipe, tool: &[u8], inputs: &Files, made: &mut Files) -> Vec<u8> uses alloc {
+    let bad = check_recipe(&r);
+    if bad.len() > 0 { return bad; }
+    let actual = std::sha256::hex(&tool);
+    if !equal(&actual,&r.tool_sha256) {
+        let mut out = text(b"generator tool SHA-256 mismatch for ");
+        put_bytes(&mut out,&r.tool);
+        put_bytes(&mut out,b": expected ");
+        put_bytes(&mut out,&r.tool_sha256);
+        put_bytes(&mut out,b", found ");
+        put_bytes(&mut out,&actual);
+        return out;
+    }
+    if !same_names(&inputs,&r.inputs) { return text(b"generator input files differ from the declared paths"); }
+    let found = inputs_digest(&inputs);
+    if !equal(&found,&r.inputs_sha256) {
+        let mut out = text(b"generator input SHA-256 mismatch: expected ");
+        put_bytes(&mut out,&r.inputs_sha256);
+        put_bytes(&mut out,b", found ");
+        put_bytes(&mut out,&found);
+        return out;
+    }
+    let mut x = wasm_exec::machine(wasm_exec::MAX_FUEL);
+    let stop = wasm_run::run(&tool,&inputs,&r.outputs,&mut x,&mut made);
+    if stop.len() == 0 && !same_names(&made,&r.outputs) { return text(b"generator did not produce exactly the declared outputs"); }
+    stop
+}
+
+// Whether `source`, the file in the package, is output `i` of `made`.
+pub fn is_generated(made: &Files, i: usize, source: &[u8]) -> bool {
+    let a = made.rows[i*ROW_FILE+2];
+    let b = made.rows[i*ROW_FILE+3];
+    b-a == source.len() && std::byte_index::compare(&made.data[a..b],&source) == 0
+}

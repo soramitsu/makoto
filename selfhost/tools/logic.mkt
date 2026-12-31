@@ -1732,6 +1732,93 @@ pub fn ordered_only(s: &[u8]) -> bool {
     return start_refutation(&s, &a, 2);
 }
 
+// The integer difference rule handles unsigned range claims for x - k.
+// Both inequalities must concern the same variable and literal. Exclude
+// division and remainder just as in the original integer selector.
+fn difference_range(a: &[u64], p: usize) -> bool {
+    if a.len() != 65535 || p < 6 || p > 65529 || a[p] != 22 { return false; }
+    let lo = a[p+1] as usize;
+    let hi = a[p+2] as usize;
+    if lo >= p || hi >= p || a[lo] != 19 || a[hi] != 19 { return false; }
+    let zero = a[lo+1] as usize;
+    let cap = a[hi+2] as usize;
+    let left = a[lo+2] as usize;
+    let right = a[hi+1] as usize;
+    if zero >= lo || cap >= hi || a[zero] != 1 || a[zero+1] != 0 || a[cap] != 1 || a[cap+2] != 0
+        || left >= lo || right >= hi || a[left] != 11 || a[right] != 11 { return false; }
+    let x = a[left+1] as usize;
+    let k = a[left+2] as usize;
+    let n = a[right+2] as usize;
+    return x < left && k < left && n < right && a[x] == 5 && a[right+1] == x as u64
+        && a[k] == 1 && a[k+2] == 0 && a[n] == 1 && a[n+2] == 0 && a[k+1] == a[n+1];
+}
+
+pub fn integer_difference(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 65535 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let p = statement_tree(&s, &mut a);
+    if a[0] > 8192 || !difference_range(&a, p) { return false; }
+    let mut i = 6usize;
+    let end = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 || a[i] == 44 || a[i] == 45 { return false; }
+        i += 6;
+    }
+    reduce_constants(&s, &mut a);
+    return start_refutation(&s, &a, 0);
+}
+
+// A prepared list slice requires a capacity bound on a sum. The
+// guarded push profile instead requires an implication with both an
+// equality and a bound. The shape selects a rule, never a truth value.
+fn sequence_claim(a: &[u64], p: usize, push: bool) -> bool {
+    if a.len() != 65535 || p < 6 || p > 65529 { return false; }
+    let x = a[p+1] as usize;
+    let y = a[p+2] as usize;
+    if x >= p || y >= p { return false; }
+    if push {
+        if a[p] != 24 || a[x] != 16 || a[y] != 22 { return false; }
+        let eq = a[y+1] as usize;
+        let bound = a[y+2] as usize;
+        return eq < y && bound < y && a[eq] == 16 && a[bound] == 19;
+    }
+    if a[p] != 19 || a[x] != 10 || a[y] != 32 { return false; }
+    let left = a[x+1] as usize;
+    let right = a[x+2] as usize;
+    if left >= x || right >= x || a[left] != 8 || a[right] != 8 { return false; }
+    let slice = a[right+1] as usize;
+    return slice < right && a[slice] == 30;
+}
+
+// Drop one whole domain conjunction before refuting the original
+// counterexample. No hypothesis is strengthened. The remaining terms
+// keep their original binders, identifiers and exact sequence operators.
+pub fn prepared_sequence(s: &[u8], push: bool) -> bool {
+    if s.len() == 0 || s.len() > 65535 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let p = statement_tree(&s, &mut a);
+    if a[0] > 8192 || !sequence_claim(&a, p, push) { return false; }
+    let mut dropped = false;
+    let mut seen = false;
+    let mut i = 6usize;
+    while i < p
+        decreases p - i
+    {
+        if i > 65529 { return false; }
+        if push && a[i] == 37 { seen = true; }
+        if !dropped && a[i+5] == 1 && a[i] == 22 {
+            a[i+5] = 0;
+            dropped = true;
+        }
+        i += 6;
+    }
+    if !dropped || (push && !seen) { return false; }
+    reduce_constants(&s, &mut a);
+    return start_refutation(&s, &a, 0);
+}
+
 // Only for makoto-sliced-infix/2. All hypotheses come from the
 // regenerated smaller component. Keep division uninterpreted.
 pub fn sliced_order(s: &[u8]) -> bool {
@@ -1741,4 +1828,42 @@ pub fn sliced_order(s: &[u8]) -> bool {
     if claim == 0 || a[0] > 65535 { return false; }
     reduce_constants(&s, &mut a);
     return start_refutation(&s, &a, 3);
+}
+
+// Proving one disjunct suffices. Only follow disjunctions starting
+// from the actual conclusion, never from premises or below negation.
+// The parser emits children before their parent. Keep all the same
+// hypotheses, and require both sides of a selected conjunction.
+pub fn sliced_alternative(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim < 6 || claim > 65529 || claim % 6 != 0 || a[0] > 8192
+        || a[3] != claim as u64 || a[claim] != 23 { return false; }
+    let mut reachable: [u64; 10926] = [0; 10926];
+    reachable[claim / 6] = 1;
+    let mut i = claim;
+    let mut remaining = 16usize;
+    while i >= 6
+        decreases i
+    {
+        if i > 65529 { return false; }
+        if reachable[i / 6] == 1 {
+            if a[i + 4] != 4 || a[i + 5] != 0 { return false; }
+            if a[i] == 23 {
+                let left = a[i + 1] as usize;
+                let right = a[i + 2] as usize;
+                if left < 6 || left >= i || left % 6 != 0 || right < 6 || right >= i || right % 6 != 0 { return false; }
+                reachable[left / 6] = 1;
+                reachable[right / 6] = 1;
+            } else if a[i] == 22 {
+                if remaining == 0 { return false; }
+                remaining -= 1;
+                a[3] = i as u64;
+                if start_refutation(&s, &a, 3) { return true; }
+            }
+        }
+        i -= 6;
+    }
+    return false;
 }

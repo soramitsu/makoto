@@ -21,6 +21,40 @@ pub fn index(doc: &[u8], pos: usize) -> Option<Index>
 pub fn get(table: &Index, name: &[u8]) -> Option<usize>
     ensures match result { Some(_) => table.keys.len() > 0, None => true, };
 
+/// A consumable index. Store offsets into the sorted index so removal
+/// moves only the remaining positions, never the decoded names.
+pub struct Cursor {
+    names: Vec<u8>,
+    spans: Vec<Key>,
+    pub keys: Vec<usize>,
+}
+
+pub fn cursor(doc: &[u8], pos: usize) -> Option<Cursor>
+    uses alloc
+    ensures match result { Some(c) => c.keys.len() < doc.len(), None => true, };
+
+example cursor(b"{}",0) admits Some(Cursor { names:[], spans:[], keys:[] });
+example cursor(b"{\"a\":1,\"\\u0061\":2}",0) admits None;
+example cursor(b"[]",0) admits None;
+example cursor(b"",0) forbids Some(Cursor { names:[], spans:[], keys:[] });
+
+/// Consume exactly one decoded member. The remaining offsets keep their
+/// order. Callers check for an empty key list to reject extra fields.
+pub fn take(cursor: &mut Cursor, name: &[u8]) -> Option<usize>
+    ensures match result { Some(_) => cursor.keys.len()+1 == old(cursor).keys.len(), None => true, };
+
+example take(Cursor {
+    names:[122,97], spans:[Key { start:1,end:2,value:12 },Key { start:0,end:1,value:6 }], keys:[0,1],
+} => Cursor {
+    names:[122,97], spans:[Key { start:1,end:2,value:12 },Key { start:0,end:1,value:6 }], keys:[1],
+},b"a") admits Some(12);
+example take(Cursor { names:[], spans:[Key { start:0,end:0,value:4 }], keys:[0] }
+    => Cursor { names:[], spans:[Key { start:0,end:0,value:4 }], keys:[] },b"") admits Some(4);
+example take(Cursor { names:[97], spans:[Key { start:0,end:1,value:5 }], keys:[0] }
+    => Cursor { names:[97], spans:[Key { start:0,end:1,value:5 }], keys:[0] },b"b") admits None;
+example take(Cursor { names:[], spans:[], keys:[] }
+    => Cursor { names:[], spans:[], keys:[] },b"") forbids Some(0);
+
 /// Check all object member names in a validated compact JSON document.
 /// Pass the output of json_text::compact. This checks name uniqueness
 /// within each object, not JSON syntax. Escaped names count by their

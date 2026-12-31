@@ -1,0 +1,227 @@
+// The mutation generator and the checkers are deliberately separate.
+// Decode binary records into a fresh workspace without using a label or
+// an input pathname as a filename. Only the ordinal names payloads.
+use files::read;
+use files::write;
+use files::doc;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+
+fn token(raw: &[u8]) -> bool {
+    if raw.len() == 0 { return false; }
+    for i in 0usize..raw.len() {
+        if i >= raw.len() || raw[i] < 32 || raw[i] > 126 { return false; }
+    }
+    true
+}
+
+fn edits(work: &[u8], data: &[u8], prefix: &[u8], count: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let mut rows = writer();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    let words = equal(&prefix,b"word-");
+    while pos < data.len() decreases data.len()-pos {
+        let row = std::binary_records::read(&data,pos)?;
+        if row.start >= row.end || row.end > data.len() || i >= count || i >= 300 { return None; }
+        let fields = array_offsets(&row.header,0)?;
+        if fields.len() != 4 { return None; }
+        let part = string(&row.header,item(&row.header,0,0))?;
+        let label = string(&row.header,item(&row.header,0,1))?;
+        let reason = string(&row.header,item(&row.header,0,2))?;
+        if !token(&part) || !token(&label) || !token(&reason) { return None; }
+        let id = std::decimal::digits(i as u64)?;
+        let key = concat(&prefix,&id)?;
+        if words && i < 299 {
+            let name = concat(b"word ",&id)?;
+            let why = concat(b"LLVM byte mismatch at ",&id)?;
+            if !equal(&part,b"word") || !equal(&name,&label) || !equal(&why,&reason) { return None; }
+        } else if words {
+            if !equal(&part,b"listing") || !equal(&label,b"LLVM operand") || !equal(&reason,b"mnemonic") {
+                return None;
+            }
+        } else if equal(&prefix,b"proof-") {
+            if !equal(&part,b"module") && !equal(&part,b"core") && !equal(&part,b"ofuda") &&
+               !(count == 13 && equal(&part,b"spec")) { return None; }
+        } else if equal(&prefix,b"span-") && !equal(&part,b"adapter") { return None; }
+        write(&work,&key,&data[row.start..row.end])?;
+        put(&mut rows,&key); put(&mut rows,b"\t");
+        put(&mut rows,&part); put(&mut rows,b"\t");
+        put(&mut rows,&label); put(&mut rows,b"\t");
+        put(&mut rows,&reason); put(&mut rows,b"\n");
+        pos = row.end;
+        i += 1;
+    }
+    if i != count { return None; }
+    finish(rows)
+}
+
+fn normalized(folder: &[u8], work: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let raw = read(&folder,&name)?;
+    if !std::utf8::valid(&raw) { return None; }
+    let text = std::byte_fields::normalize_newlines(&raw)?;
+    write(&work,&name,&text)
+}
+
+fn targets(root: &[u8], archive: &[u8], work: &[u8], retained: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let folder = files::path(&archive,b"count-proof")?;
+    if retained { normalized(&folder,&work,b"count-llvm.txt")?; }
+    let plan = doc(&root,b"closure_checks/count.json")?;
+    let items = member_offsets(&plan,0)?;
+    if items.len() != 8 { return None; }
+    let mut names = writer();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&plan,items[i].key)?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        let log = concat(&name,b".log")?;
+        if retained { normalized(&folder,&work,&log)?; }
+        let filename = concat(&name,b".targets")?;
+        let values = std::json_value::encoded(&plan,items[i].value)?;
+        write(&work,&filename,&values)?;
+        put(&mut names,&name);
+        put(&mut names,b"\n");
+    }
+    finish(names)
+}
+
+fn summary(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let labels = std::json_lines::strings(&raw)?;
+    let ids = array_offsets(&labels,0)?;
+    // 299 byte checks, one independently decoded operand, fourteen
+    // source and receipt changes, three data controls and eight logs.
+    if ids.len() != 325 { return None; }
+    let mut seen = std::byte_pool::pool();
+    let mut answer = writer();
+    put(&mut answer,b"{\"rejected\":325,\"word_changes\":299,\"other\":[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let label = string(&labels,ids[i])?;
+        let key = std::byte_pool::intern(&mut seen,&label)?;
+        if key != i || !token(&label) { return None; }
+        if i < 299 {
+            let index = std::decimal::digits(i as u64)?;
+            let expected = concat(b"word ",&index)?;
+            if !equal(&expected,&label) { return None; }
+        } else {
+            if i > 299 { put(&mut answer,b","); }
+            let value = std::json_string::encode(&label)?;
+            put(&mut answer,&value);
+        }
+    }
+    put(&mut answer,b"]}");
+    let data = finish(answer)?;
+    let text = std::json_text::indented(&data,2)?;
+    concat(&text,b"\n")
+}
+
+fn checked_labels(work: &[u8], count: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&work,b"rejected")?;
+    let labels = std::json_lines::strings(&raw)?;
+    let ids = array_offsets(&labels,0)?;
+    if ids.len() != count { return None; }
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let label = string(&labels,ids[i])?;
+        let key = std::byte_pool::intern(&mut seen,&label)?;
+        if key != i || !token(&label) { return None; }
+    }
+    let mut out: Vec<u8> = vec_new();
+    std::json_members::add_unsigned(&mut out,b"count",count as u64)?;
+    std::json_members::add(&mut out,b"rejected",&labels,false)?;
+    std::json_members::object(&out)
+}
+
+fn grouped(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let report = doc(&work,b"adapter")?;
+    let checked = checked_labels(&work,113)?;
+    let full = std::json_members::overlay(&report,&checked)?;
+    files::pretty(&full)
+}
+
+fn room_summary(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let report = doc(&work,b"projection")?;
+    let at = std::json::field(&report,0,b"comparison");
+    let changed = array_offsets(&report,std::json::field(&report,at,b"changed"))?;
+    let added = array_offsets(&report,std::json::field(&report,at,b"added"))?;
+    let removed = array_offsets(&report,std::json::field(&report,at,b"removed"))?;
+    if changed.len() != 1052 || added.len() != 583 || removed.len() != 110 { return None; }
+    let fields = std::json_members::select_fields(&report,0,b"[\"core\",\"ofuda_sha256\"]")?;
+    let linked = files::digest(&work,b"linked")?;
+    let headroom = files::digest(&work,b"headroom")?;
+    let pins = doc(&work,b"observed")?;
+    let expected = string(&pins,std::json::field(&pins,0,b"headroom"))?;
+    if !equal(&headroom,&expected) { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    std::json_members::add(&mut hashes,b"linked_sha256",&linked,true)?;
+    std::json_members::add(&mut hashes,b"headroom_sha256",&headroom,true)?;
+    let values = std::json_members::object(&hashes)?;
+    let checked = checked_labels(&work,21)?;
+    let merged = std::json_members::overlay(&fields,&values)?;
+    let full = std::json_members::overlay(&merged,&checked)?;
+    files::pretty(&full)
+}
+
+fn single_line(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let text = std::json_text::spaced(&sorted)?;
+    concat(&text,b"\n")
+}
+
+fn inputs(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let checked = checked_labels(&work,7)?;
+    let summary = std::json_members::overlay(&checked,b"{\"archives\":4,\"uuid_changes_accepted\":2}")?;
+    single_line(&summary)
+}
+
+pub fn command(mode: &[u8], first: &[u8], second: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 { return None; }
+    if equal(&mode,b"count-targets") { return targets(&first,&second,&work,true); }
+    if equal(&mode,b"count-order") { return targets(&first,&second,&work,false); }
+    if equal(&mode,b"count-controls") {
+        let raw = read(&work,b"rejected")?;
+        return summary(&raw);
+    }
+    if equal(&mode,b"count-copy") {
+        let count = std::file_copy::tree_new(&second,&work,65536,32,1099511627776)?;
+        if count == 0 { return None; }
+        return std::bytes::copy(b"");
+    }
+    if equal(&mode,b"grouped-controls") { return grouped(&work); }
+    if equal(&mode,b"room-controls") { return room_summary(&work); }
+    if equal(&mode,b"room-inputs") { return inputs(&work); }
+    if equal(&mode,b"room-chain") {
+        let data = checked_labels(&work,5)?;
+        return single_line(&data);
+    }
+    if equal(&mode,b"count-words") {
+        let data = read(&work,b"listing-edits")?;
+        return edits(&work,&data,b"word-",300);
+    }
+    if equal(&mode,b"grouped-spans") {
+        let data = read(&work,b"span-edits")?;
+        return edits(&work,&data,b"span-",79);
+    }
+    if equal(&mode,b"room-templates") {
+        let data = read(&work,b"template-edits")?;
+        return edits(&work,&data,b"rust-",2);
+    }
+    if equal(&mode,b"grouped-rehash") || equal(&mode,b"room-rehash") || equal(&mode,b"carry-rehash") {
+        let data = read(&work,b"machine-edits")?;
+        let count = if equal(&mode,b"grouped-rehash") { 23usize }
+                    else if equal(&mode,b"room-rehash") { 4usize } else { 3usize };
+        return edits(&work,&data,b"hash-",count);
+    }
+    let data = read(&work,b"project-edits")?;
+    if equal(&mode,b"count-receipts") { return edits(&work,&data,b"proof-",14); }
+    if equal(&mode,b"grouped-receipts") { return edits(&work,&data,b"proof-",11); }
+    if equal(&mode,b"room-receipts") { return edits(&work,&data,b"proof-",13); }
+    None
+}

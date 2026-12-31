@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import struct
 from pathlib import Path
 
 import capstone
@@ -311,6 +312,83 @@ class Analysis:
         return dict(words=len(self.visited), paths={f"{a}->{b}": n for (a,b), n in self.paths.items()},
                     feasible_paths={f"{a}->{b}": n for (a,b), n in self.feasible_paths.items()},
                     obligations=self.obligations, unsat=self.queries, accesses=sorted(self.accesses))
+
+
+def span_results():
+    """Solve native SMT-LIB queries with an independent bit-vector solver."""
+    from core_binding import run_checker
+    queries = json.loads(run_checker("reconciliation/isa_checks", ["span-queries"], []))
+    answers = []
+    for script in queries:
+        assertions = list(z.parse_smt2_string(script))
+        solver = z.SolverFor("QF_BV")
+        solver.set(timeout=30000)
+        solver.add(*assertions[:-1])
+        before = solver.check()
+        solver.add(assertions[-1])
+        answers.append([str(before), str(solver.check())])
+    return answers
+
+
+def checked_spans(results):
+    from core_binding import encoded, run_checker
+    return json.loads(run_checker("reconciliation/isa_checks", ["span-result"], [encoded(results)]))
+
+
+class Reader:
+    """Run native memory requests in order against the symbolic state."""
+
+    def observe(self, command, *args):
+        if command == "heads":
+            return HEADS
+        if command == "spans":
+            return checked_spans(span_results())
+        if command == "empty":
+            self.state = State({}, {}, ())
+        elif command == "write":
+            self.state.write(args[0], const(*args[1:]))
+        elif command == "read":
+            return self.state.read(*args).as_long()
+        elif command == "cut":
+            self.state = cut(*args)
+            self.analysis = Analysis([])
+        elif command == "live":
+            return args[0] in self.state.memory
+        elif command == "step":
+            pc, word = args
+            self.analysis.pc = pc
+            op, = decode(struct.pack("<I", word), BATCH + 4*pc)
+            self.analysis.step(self.state, op)
+        elif command == "edge":
+            head, phase = args
+            state = cut(head)
+            analysis = Analysis([])
+            analysis.pc = head
+            if phase >= 1:
+                state.regs["x8"] += 1
+            if phase == 2:
+                state = state.fork(state.regs["x8"] != N)
+            analysis.edge(state, head, head)
+        elif command == "backedge":
+            self.analysis.pc = args[0]
+            self.analysis.edge(self.state, args[0], args[0])
+        elif command == "spill":
+            self.state.write(args[0], SAVED[args[1]])
+        elif command == "drop":
+            del self.state.regs[args[0]]
+        elif command == "at_end":
+            self.state = self.state.fork(INDEX == N)
+        elif command == "minimum":
+            self.state = self.state.fork(z.UGE(N, args[0]))
+        elif command == "invalid_shape":
+            self.state = interface().fork(z.Not(VALID))
+            self.analysis = Analysis([])
+        elif command == "finish":
+            self.analysis.pc, x0, x1, self.state.written = args
+            self.state.regs.update(x0=const(x0), x1=const(x1))
+            self.analysis.finish(self.state, 0, SAVED["x30"])
+        else:
+            raise ValueError("unknown memory request")
 
 
 def audit(image):

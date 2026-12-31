@@ -1,0 +1,192 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_array::add;
+use std::json_array::array;
+use std::frequency::Entry;
+
+pub fn routine(tag: u64) -> Option<Vec<u8>> {
+    if tag == 1 { return copy(b"execute_aarch64_instrs_branch_conditional_compare"); }
+    if tag == 2 { return copy(b"execute_aarch64_instrs_branch_conditional_cond"); }
+    if tag == 3 { return copy(b"execute_aarch64_instrs_branch_conditional_test"); }
+    if tag == 4 { return copy(b"execute_aarch64_instrs_branch_unconditional_immediate"); }
+    if tag == 5 { return copy(b"execute_aarch64_instrs_branch_unconditional_register"); }
+    None
+}
+
+pub fn key(tag: u64, args: &[u8]) -> Option<Vec<u8>> {
+    if tag < 1 || tag > 5 { return None; }
+    let tag_field = std::decimal::digits(tag)?;
+    std::template::render_two(b"[@0@,@1@]",&tag_field,&args)
+}
+
+fn locate(o: &[u8], rows: &[Request], tag: u64, args: usize) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if rows[i].tag == tag && std::json_value::same(&o,rows[i].args,args) { return Some(i); }
+    }
+    None
+}
+
+pub fn reached(o: &[u8]) -> Option<Vec<Request>> {
+    // Check sorted unique requests against the actual branch sites. Tags
+    // are selected before testing addresses so other instructions at the
+    // same PC do not contribute to this set.
+    let mut rows: Vec<Request> = vec_new();
+    let execution = field(&o,0,b"execution");
+    for t in 1usize..6 {
+        let tag = t as u64;
+        let name = routine(tag)?;
+        let records = array_offsets(&o,field(&o,execution,&name))?;
+        let mut previous = o.len();
+        for i in 0usize..records.len() {
+            if i >= records.len() || rows.len() >= 111 { return None; }
+            let row = records[i];
+            if count(&o,row)? != 3 { return None; }
+            let a = item(&o,row,0);
+            let prior = if i == 0 { a } else { previous };
+            let order = std::json_numbers::compare_unsigned(&o,prior,a)?;
+            if (i > 0 && order != -1) || count(&o,a)? == 0 { return None; }
+            previous = a;
+            let room = vec_try_reserve(&mut rows,1);
+            if !room { return None; }
+            vec_push(&mut rows,Request { tag: tag, row: row, args: a, pc: 0, word: 0, found: false });
+        }
+    }
+    if rows.len() != 111 { return None; }
+    let sites = array_offsets(&o,field(&o,0,b"requests"))?;
+    let mut addresses: Vec<Entry> = vec_new();
+    let mut covered = 0usize;
+    for k in 0usize..sites.len() {
+        if k >= sites.len() { return None; }
+        let s = sites[k];
+        if count(&o,s)? != 6 { return None; }
+        let tag = unsigned(&o,item(&o,s,4))?;
+        if tag < 1 || tag > 5 { continue; }
+        let address = std::json_array::subarray(&o,s,0,2)?;
+        let n = std::frequency::record(&mut addresses,&address)?;
+        if n != 1 || addresses.len() > 116 { return None; }
+        let args = item(&o,s,5);
+        let id = locate(&o,&rows,tag,args)?;
+        if id >= rows.len() { return None; }
+        if !rows[id].found {
+            let pc = unsigned(&o,item(&o,s,0))?;
+            let word = unsigned(&o,item(&o,s,1))?;
+            let prior = rows[id];
+            rows[id] = Request { tag:tag, row:prior.row, args:prior.args, pc:pc, word:word, found:true };
+            if covered >= 111 { return None; }
+            covered += 1;
+        }
+    }
+    if rows.len() != 111 || covered != 111 || addresses.len() != 116 { return None; }
+    Some(rows)
+}
+
+pub fn queried(tag: u64, args: &[u8]) -> bool {
+    tag == 5 || (tag == 4 && unsigned(&args,item(&args,0,0)) == Some(129))
+}
+
+fn job(out: &mut Vec<u8>, tag: u64, args: &[u8], pair: &[u8], normal: bool, feature: bool)
+    -> Option<()> uses alloc
+{
+    if count(&pair,0)? != 2 { return None; }
+    let mut row = writer();
+    put(&mut row,b"[");
+    number(&mut row,tag);
+    put(&mut row,b",");
+    put(&mut row,&args);
+    put(&mut row,b",");
+    put(&mut row,&pair);
+    if normal { put(&mut row,b",true,["); } else { put(&mut row,b",false,["); }
+    if feature {
+        put(&mut row,b"[false,false,false],[true,false,false],[true,true,false]");
+        if queried(tag,&args) { put(&mut row,b",[true,true,true]"); }
+    }
+    put(&mut row,b"]]");
+    let data = finish(row)?;
+    add(&mut out,&data,false)?;
+    Some(())
+}
+
+pub fn examples(d: &[u8]) -> Option<Vec<u8>> {
+    if count(&d,0)? != 2 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..2 {
+        let row = item(&d,0,k);
+        let tag = unsigned(&d,item(&d,row,0))?;
+        let args = encoded(&d,item(&d,row,1))?;
+        let tests = item(&d,row,2);
+        if count(&d,row)? != 3 || count(&d,tests)? != 4 ||
+           tag != 4 + k as u64 || !queried(tag,&args) { return None; }
+        for j in 0usize..4 {
+            let pair = encoded(&d,item(&d,tests,j))?;
+            job(&mut out,tag,&args,&pair,j == 0,true)?;
+        }
+    }
+    array(&out)
+}
+
+fn body(d: &[u8], pairs: usize, tag: u64) -> Option<Vec<u8>> uses alloc {
+    let key = std::decimal::digits(tag)?;
+    encoded(&d,field(&d,pairs,&key))
+}
+
+fn validate(o: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let source = string(&data,item(&data,0,0))?;
+    if count(&data,0)? != 2 || !equal(&source,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8") {
+        return None;
+    }
+    let defs = field(&o,field(&o,0,b"definitions"),b"execution");
+    for i in 1usize..6 {
+        let tag = i as u64;
+        let hashes = body(&o,defs,tag)?;
+        let pair = body(&data,item(&data,0,1),tag)?;
+        if count(&hashes,0)? != 2 || count(&pair,0)? != 2 { return None; }
+        for c in 0usize..2 {
+            let text = string(&pair,item(&pair,0,c))?;
+            let digest = std::sha256::hex(&text);
+            let expected = string(&hashes,item(&hashes,0,c))?;
+            if !equal(&expected,&digest) { return None; }
+        }
+    }
+    Some(())
+}
+
+pub fn jobs(o: &[u8], data: &[u8], changes: usize) -> Option<Vec<u8>> {
+    if changes != 0 && changes != 27 && changes != 35 { return None; }
+    // Reconstructed source pairs have their own independent caller pins.
+    // Fresh or mutation runs authenticate both original bodies here.
+    if changes > 0 { validate(&o,&data)?; }
+    let pairs = if changes > 0 { item(&data,0,1) } else { 0usize };
+    let batch = reached(&o)?;
+    requests(&o,&data,pairs,changes,&batch)
+}
+
+fn requests(o: &[u8], data: &[u8], pairs: usize, changes: usize, rows: &[Request]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let tag = rows[i].tag;
+        let pair = body(&data,pairs,tag)?;
+        let values = encoded(&o,rows[i].args)?;
+        job(&mut out,tag,&values,&pair,true,tag >= 4)?;
+    }
+    for j in 0usize..changes {
+        let edit = edits::mutation(j)?;
+        let tag = unsigned(&edit,item(&edit,0,1))?;
+        let args = encoded(&edit,item(&edit,0,2))?;
+        let pair = body(&data,pairs,tag)?;
+        let modified = edits::changed(&pair,j,&edit)?;
+        job(&mut out,tag,&args,&modified,true,j < 27)?;
+    }
+    array(&out)
+}

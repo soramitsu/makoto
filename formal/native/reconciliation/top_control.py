@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Extract the pinned Arm Sail and generated C wrappers and recheck theorems."""
 import argparse
+import atexit
+from functools import lru_cache
+import sys
 from hashlib import sha256
 import json
 import os
@@ -13,7 +16,7 @@ import tempfile
 
 from decode_syntax import flatten, require
 from top_reader import ControlReader, PROCS, parse
-from top_lower import ABI, PREDICATES, Lower
+from top_lower import ABI, FIELDS, PREDICATES, Lower
 
 HERE = Path(__file__).resolve().parent
 MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
@@ -34,6 +37,106 @@ def checked(path, pin):
     raw = path.read_bytes()
     require(digest(raw)==pin, "wrong input "+path.name)
     return raw
+
+
+# The same readers work in the checkout and in a flat source archive.
+READERS = {
+    "top_probes": {"mkt": "src/main.mkt", "toml": "Kamotsu.toml", "json": "abi.json"},
+    "wrapper_repair": {"mkt": "src/main.mkt", "toml": "Kamotsu.toml",
+                       "json": "plan.json", "lean.in": "corrected.lean.in"},
+}
+
+
+def reader_file(package, extension):
+    if (HERE/package).is_dir():
+        return HERE/package/READERS[package][extension]
+    return HERE/(package+"."+extension)
+
+
+def copy_probes(out):
+    for name, files in READERS.items():
+        for ext in files:
+            shutil.copyfile(reader_file(name,ext), out/(name+"."+ext))
+
+
+REPAIR_PIN = "14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33"
+REPAIR = json.loads(checked(reader_file("wrapper_repair","json"),REPAIR_PIN))
+DERIVED = REPAIR["model"]
+REPAIR_NAME = REPAIR["name"]
+require(list(REPAIR["procedures"].items()) == list(PROCS.items()), "wrong repair procedures")
+ABI_PIN = "094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412"
+PROBE_ABI = json.loads(checked(reader_file("top_probes","json"), ABI_PIN))
+NEW_RUNTIME = PROBE_ABI["runtime"]
+require(PROBE_ABI["helpers"] == {k:[v, list(a)] for k,(v,a) in ABI.items() if k not in PROCS}
+        and PROBE_ABI["procedures"] == list(PROCS) and PROBE_ABI["fields"] == list(FIELDS),
+        "probe ABI differs from wrapper reader")
+
+
+@lru_cache(maxsize=2)
+def probe_binary(package):
+    # Build once per observer process from the local reader. All files
+    # in the input packets are treated as data.
+    temp = tempfile.TemporaryDirectory(prefix="makoto-top-reader-")
+    atexit.register(temp.cleanup)
+    stage = Path(temp.name)
+    (stage/"src").mkdir()
+    shutil.copyfile(reader_file(package,"mkt"),stage/"src/main.mkt")
+    shutil.copyfile(reader_file(package,"toml"),stage/"Kamotsu.toml")
+    subprocess.run([os.environ.get("KAMOTSU","kamotsu"), "--package",stage,"build"],
+                   stdout=sys.stderr,check=True)
+    return stage/"target/debug"/package
+
+
+def probe(action, inputs, repaired=False, trailing=(), package="top_probes"):
+    args = [probe_binary(package), action]
+    if action != "wrong-payload":
+        args.append(reader_file(package,"json"))
+        if package == "top_probes":
+            args.append("corrected" if repaired else "generated")
+    with tempfile.TemporaryDirectory(prefix="makoto-top-inputs-") as directory:
+        for i, data in enumerate(inputs):
+            path = Path(directory)/str(i)
+            path.write_bytes(data)
+            args.append(path)
+        job = subprocess.run([*args,*trailing],capture_output=True)
+        require(job.returncode == 0, job.stderr.decode().strip() or "invalid Arm probe")
+        return job.stdout
+
+
+def render_probe(model, spans, signatures, dest, repaired=False):
+    names = sorted(("z"+k for k in PROCS), key=lambda key:spans[key].start)
+    selected = {k:[spans[k].start,spans[k].stop] for k in names}
+    inputs = (json.dumps(signatures).encode(), json.dumps(selected).encode(), model)
+    return json.loads(probe("instrument",inputs,repaired,(dest,)))
+
+
+def probe_witnesses(trace, repaired=False):
+    return json.loads(probe("witnesses",[trace.encode()],repaired))
+
+
+def wrong_payload(source):
+    return probe("wrong-payload",[source.encode()]).decode()
+
+
+def run_probe(model,spans,signatures,runtime,gmp,clang,work,evidence,repaired=False):
+    for filename,digest in NEW_RUNTIME.items():
+        data = checked(runtime/filename,digest)
+        (work/filename).write_bytes(data)
+    (work/"top_probe.h").write_bytes((HERE/"top_probe.h").read_bytes())
+    src = work/"top_model.c"
+    patches = render_probe(model,spans,signatures,src,repaired)
+    (evidence/"instrumentation.json").write_text(json.dumps(patches,indent=2)+"\n")
+    options = [str(clang),"-O0","-w","-DHAVE_SETCONFIG","-I",str(gmp.resolve()/"include")]
+    invoke = options+["-o","probe","top_model.c","elf.c","rts.c","sail.c","sail_failure.c",
+                      "sail_config.c","cJSON.c","-L",str(gmp.resolve()/"lib"),"-lgmp","-lz"]
+    subprocess.run(invoke,cwd=work,check=True)
+    data = subprocess.run([str(work/"probe")],cwd=work,check=True,capture_output=True)
+    require(not data.stderr, "unexpected runtime diagnostic "+repr(data.stderr[:200]))
+    (evidence/"native.txt").write_bytes(data.stdout)
+    return {"callbacks":len(patches["declarations"]),"runtime":NEW_RUNTIME,
+            "model_with_callbacks":sha256(src.read_bytes()).hexdigest(),
+            "trace":sha256(data.stdout).hexdigest(),
+            "compiler":subprocess.check_output([str(clang),"--version"],text=True).splitlines()[0]}
 
 
 def depth_plan():
@@ -315,10 +418,9 @@ PREFIX = "NiuePay.TopControl."
 
 
 def kernel(lean_bin,out,negatives,extra,corrected=False):
-    import top_correction
     lean_bin = lean_bin.resolve()
     env = dict(os.environ,LEAN_PATH=str(out),LEAN_NUM_THREADS="1")
-    fixes = top_correction.THEOREMS + depth_plan()["theorems"] if corrected else []
+    fixes = REPAIR["theorems"] + depth_plan()["theorems"] if corrected else []
     names = [PREFIX+n for n in PROOF_NAMES+fixes+extra]
     modules = ["TopControl","TopWrappers","TopPaths"]
     if corrected:
@@ -372,6 +474,56 @@ def write_json(path,value):
     path.write_text(json.dumps(value,indent=2,sort_keys=True,ensure_ascii=False)+"\n")
 
 
+def emission(raw, span):
+    packet = probe("emission", [raw], trailing=(str(span.start), str(span.stop)),
+                   package="wrapper_repair")
+    patch, model = packet.split(b"\0", 1)
+    return model, patch.decode()
+
+
+def repair_program(c, derived=None, spans=None):
+    body = probe("both", [c[REPAIR_NAME].encode()], package="wrapper_repair").decode()
+    fixed, info = {}, {}
+    for name in PROCS:
+        raw = body if name == REPAIR_NAME else c[name]
+        if derived is not None:
+            require(derived[spans["z"+name]] == raw.encode(), "unrelated edit "+name)
+        fixed[name], info[name] = lower(name, raw, True)
+    return fixed, info
+
+
+def graph(program):
+    dag = Trees()
+    roots = {name:dag.intern(program[name]) for name in PROCS}
+    return {"roots":roots, "nodes":dag.nodes}
+
+
+def corrected_proof(sail, program, rollback=False):
+    table = graph(program)
+    inputs = [json.dumps(x).encode() for x in (graph(sail), table)]
+    result = probe("rollback" if rollback else "corrected", inputs,
+                   trailing=(reader_file("wrapper_repair","lean.in"),), package="wrapper_repair")
+    return result.decode(), table
+
+
+def validate_repair(derived, spans, c, sail, out):
+    fixed, info = repair_program(c, derived, spans)
+    text, dag = corrected_proof(sail, fixed)
+    (out/"TopCorrected.lean").write_text(text)
+    write_json(out/"corrected-trees.json", dag)
+    write_json(out/"corrected-spans.json", info)
+    negatives = []
+    for mode, label in (("rethrow", "width left at four"),
+                        ("width", "unmatched exception still falls through")):
+        code = probe(mode, [c[REPAIR_NAME].encode()], package="wrapper_repair").decode()
+        partial = lower(REPAIR_NAME,code,True)[0]
+        program = dict(fixed, **{REPAIR_NAME:partial})
+        negatives.append((label, corrected_proof(sail,program,rollback=True)[0]))
+    return {"sha256":DERIVED,"size":len(derived),"nodes":len(dag["nodes"]),
+            "instructions":sum(r["instructions"] for r in info.values()),
+            "visited":sum(r["visited"] for r in info.values())}, negatives
+
+
 def compile_packet(args):
     out=args.output.resolve()
     out.mkdir(parents=True,exist_ok=False)
@@ -391,9 +543,10 @@ def compile_packet(args):
     require(negative != lean,"inactive Lean negative control")
     (out/"TopWrappers.lean").write_text(lean)
     for filename in ("TopControl.lean","TopPaths.lean","top_control.py","decode_syntax.py",
-                     "top_reader.py","top_lower.py","top_native.py","top_probe.h",
-                     "TopRepair.lean","top_correction.py","top_depth.json","TopDepth.lean"):
+                     "top_reader.py","top_lower.py","top_probe.h",
+                     "TopRepair.lean","top_depth.json","TopDepth.lean"):
         shutil.copyfile(HERE/filename,out/filename)
+    copy_probes(out)
     write_json(out/"trees.json",dag)
     write_json(out/"bindings.json",signatures)
     write_json(out/"spans.json",stats)
@@ -410,19 +563,17 @@ def compile_packet(args):
         model=checked(args.model,MODEL)
         spans=c_index(model)
     if args.corrected:
-        import top_correction
-        model,patch=top_correction.emission(model,spans["z__InstructionExecute"])
+        model,patch=emission(model,spans["z"+REPAIR_NAME])
         spans=c_index(model)
         (out/"correction.patch").write_text(patch)
-        report["corrected"],rollbacks=top_correction.validate(
-            model,spans,c,programs[0],PROCS,lower,Trees,out,write_json)
+        report["corrected"],rollbacks=validate_repair(
+            model,spans,c,programs[0],out)
         negatives.extend(rollbacks)
     if args.native_runtime or args.native_trace:
-        import top_native
         if args.native_runtime:
             require(args.gmp and args.clang,"native probe requires --gmp and --clang")
             with tempfile.TemporaryDirectory(prefix="makoto-top-probe.") as work:
-                report["native"]=top_native.run(model,spans,signatures,args.native_runtime,
+                report["native"]=run_probe(model,spans,signatures,args.native_runtime,
                                                 args.gmp,args.clang.resolve(),Path(work),out,
                                                 args.corrected)
                 del model
@@ -431,9 +582,9 @@ def compile_packet(args):
             (out/"native.txt").write_bytes(data)
             report["native"]={"trace":digest(data),"mode":"read supplied observations only"}
         trace=(out/"native.txt").read_text()
-        text,extra=top_native.witnesses(trace,args.corrected)
+        text,extra=probe_witnesses(trace,args.corrected)
         (out/"TopProbe.lean").write_text(text)
-        negatives.append(("changed native SError payload",top_native.wrong_payload(text)))
+        negatives.append(("changed native SError payload",wrong_payload(text)))
         report["native"]["observations"]=len(extra)
         report["native"]["events"]=len(re.findall("^event ",trace,re.M))
         report["native"]["attempts"]=len(re.findall("^attempt ",trace,re.M))
@@ -462,4 +613,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

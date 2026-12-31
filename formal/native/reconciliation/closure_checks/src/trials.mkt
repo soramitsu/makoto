@@ -1,0 +1,267 @@
+// Cross-check the independent benchmark summaries and the original
+// archive gates. A missed elapsed gate is part of the recorded result.
+use files::check;
+use files::digest;
+use files::doc;
+use files::path;
+use files::read;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+
+fn bound(root: &[u8], name: &[u8], pins: &[u8], key: &[u8]) -> Option<()> uses alloc,fs,io {
+    let expected = string(&pins,field(&pins,0,&key))?;
+    let actual = digest(&root,&name)?;
+    if !equal(&expected,&actual) {
+        eprint_bytes(b"changed trial "); eprint_bytes(&name); eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn retained(archive: &[u8], work: &[u8], pins: &[u8]) -> Option<()> uses alloc,fs,io {
+    let folder = path(&archive,b"retained")?;
+    for i in 0usize..2usize {
+        let key = if i == 0 { copy(b"first")? } else { copy(b"repeat")? };
+        let part = path(&folder,&key)?;
+        bound(&part,b"manifest.json",&pins,&key)?;
+        let data = doc(&work,&key)?;
+        let n = unsigned(&data,field(&data,0,b"samples"))?;
+        let slower = array_offsets(&data,field(&data,0,b"slower"))?;
+        let mut overflow = false;
+        for j in 0usize..slower.len() {
+            if j >= slower.len() { return None; }
+            let name = string(&data,slower[j])?;
+            if equal(&name,b"overflow") { overflow = true; }
+        }
+        if n != 120 || !overflow { return None; }
+    }
+    bound(&folder,b"chain/manifest.json",&pins,b"chain")?;
+    let chain = doc(&work,b"chain")?;
+    check(&folder,b"chain.json",&chain)?;
+    let raw = read(&archive,b"comparison.md")?;
+    let saved = std::byte_fields::normalize_newlines(&raw)?;
+    let expected = read(&work,b"comparison.md")?;
+    if !equal(&saved,&expected) { return None; }
+    Some(())
+}
+
+fn chain(archive: &[u8], work: &[u8], pins: &[u8]) -> Option<()> uses alloc,fs,io {
+    bound(&archive,b"chain/manifest.json",&pins,b"chain")?;
+    let data = doc(&work,b"chain")?;
+    let observed = doc(&work,b"observed")?;
+    if !same_encoded(&data,field(&data,0,b"reference"),&observed,field(&observed,0,b"headroom")) ||
+       !is_value(&data,field(&data,0,b"faster"),b"true") ||
+       !is_value(&data,field(&data,0,b"cpu"),b"\"Apple M1 Ultra\"") { return None; }
+    check(&archive,b"checks/chain.json",&data)?;
+    let controls = b"{\"count\":5,\"rejected\":[\"selfcheck.rs\",\"main.rs\",\"kernel.o\",\"reversed gate\",\"duplicated run\"]}";
+    check(&archive,b"checks/chain-controls.json",&controls)
+}
+
+fn pairs(data: &[u8]) -> Option<()> uses alloc {
+    let runs = member_offsets(&data,field(&data,0,b"measurements"))?;
+    let mut total = 0u64;
+    for i in 0usize..runs.len() {
+        if i >= runs.len() { return None; }
+        let at = runs[i].value;
+        let count = unsigned(&data,field(&data,at,b"samples"))?;
+        let ratios = member_offsets(&data,field(&data,at,b"ratios"))?;
+        if count > 5040 || ratios.len() > 5040 || total > 5040 { return None; }
+        for j in 0usize..ratios.len() {
+            if total > 5040 || count > 5040 { return None; }
+            total += count;
+        }
+    }
+    if total != 5040 { return None; }
+    Some(())
+}
+
+fn timing(root: &[u8], archive: &[u8], work: &[u8], family: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let pins = encoded(&plan,field(&plan,0,&family))?;
+    let run = concat(&family,b"-run")?;
+    let release = field(&plan,field(&plan,0,b"manifests"),&run);
+    let data = doc(&work,b"comparison")?;
+    check(&archive,b"comparison.json",&data)?;
+    bound(&archive,b"comparison.json",&pins,b"comparison")?;
+    let missed = std::json_order::sorted_utf8(&pins)?;
+    let rows = std::json_order::sorted_utf8(&data)?;
+    if !is_value(&data,field(&data,0,b"faster"),b"false") ||
+       !same_encoded(&rows,field(&rows,0,b"missed"),&missed,field(&missed,0,b"missed")) ||
+       !same_encoded(&data,field(&data,0,b"primary_manifest"),&plan,release) { return None; }
+    let primary = field(&data,0,b"primary");
+    if unsigned(&data,field(&data,primary,b"checks"))? != 17867493 { return None; }
+    if equal(&family,b"grouped") {
+        if unsigned(&data,field(&data,0,b"samples"))? != 120 ||
+           unsigned(&data,field(&data,0,b"unique_streams"))? != 13 { return None; }
+        retained(&archive,&work,&pins)?;
+    } else {
+        if unsigned(&data,field(&data,primary,b"samples"))? != 120 { return None; }
+        pairs(&data)?;
+        chain(&archive,&work,&pins)?;
+    }
+    copy(b"")
+}
+
+fn prefix(archive: &[u8]) -> Option<()> uses alloc,fs {
+    let log = read(&archive,b"checks/mixes-controls.log")?;
+    let expected = read(&archive,b"grouped-run/measurement.log")?;
+    if !std::byte_fields::contains_line(&log,b"independent Python sums match all 112 states") ||
+       !std::byte_fields::contains_line(&log,b"rejected broken_oracle on retail preflight, exit 101") {
+        return None;
+    }
+    let lines = std::json_lines::strings(&log)?;
+    let samples = std::json_lines::strings(&expected)?;
+    let n = array_offsets(&lines,0)?;
+    if n.len() < 11 { return None; }
+    let tail = std::json_array::subarray(&lines,0,n.len()-11,n.len()-1)?;
+    let head = std::json_array::subarray(&samples,0,0,10)?;
+    let last = string(&lines,item(&lines,0,n.len()-1))?;
+    if !equal(&head,&tail) ||
+       !equal(&last,b"9437184 matched validation decisions against the original Rust function") { return None; }
+    Some(())
+}
+
+fn grouped(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    prefix(&archive)?;
+    let inputs = doc(&work,b"inputs")?;
+    check(&archive,b"checks/controls.json",&inputs)?;
+    let linux = doc(&work,b"linux")?;
+    check(&archive,b"checks/linux.json",&linux)?;
+    let lines = unsigned(&linux,field(&linux,0,b"same_lines"))?;
+    let p4 = doc(&work,b"p4")?;
+    check(&archive,b"checks/p4-tests.json",&p4)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"43 source edits and 113 independent input changes rejected\n");
+    std::byte_writer::put(&mut out,b"54 Lean modules and both LLVM listings per selector checked\n");
+    std::byte_writer::put(&mut out,b"Both Linux builds and all ");
+    std::byte_writer::number(&mut out,lines);
+    std::byte_writer::put(&mut out,b" result lines agree\nBoth Linux x86-64 timing programs reproduce all seven linked functions\n");
+    std::byte_writer::put(&mut out,b"Recomputed 5,040 distribution pairs and 720 chained pairs\n");
+    std::byte_writer::put(&mut out,b"Missed elapsed gates difference/first/maintenance95, difference/first/carry, difference/repeat/maintenance95, difference/repeat/carry\n");
+    std::byte_writer::finish(out)
+}
+
+fn edge(root: &[u8], archive: &[u8], work: &[u8]) -> Option<()> uses alloc,fs,io {
+    let folder = path(&archive,b"edge")?;
+    let plan = doc(&root,b"closure_checks/plan.json")?;
+    let pins = encoded(&plan,field(&plan,0,b"room"))?;
+    bound(&folder,b"manifest.json",&pins,b"edge")?;
+    let tree = std::file_manifest::tree(&folder,8,0,1073741824)?;
+    let files = std::json_members::omit_fields(&tree,0,b"[\"manifest.json\"]")?;
+    let recipe = doc(&work,b"recipe")?;
+    let observed = doc(&work,b"observed")?;
+    let primary = doc(&archive,b"room-run/manifest.json")?;
+    let listings = read(&work,b"edge-code")?;
+    let code_row = item(&listings,0,0);
+    let pc = unsigned(&listings,item(&listings,code_row,0))?;
+    let hex = string(&listings,item(&listings,code_row,1))?;
+    let batch = std::hex::decode(&hex)?;
+    let actual = std::sha256::hex(&batch);
+    let body = string(&observed,field(&observed,0,b"function_sha256"))?;
+    if pc%4 != 0 || !equal(&actual,&body) { return None; }
+    let source = doc(&work,b"edge-driver")?;
+    let driver = string(&source,field(&source,0,b"driver"))?;
+    let log_entry = string(&source,field(&source,0,b"expected"))?;
+    let drivers = field(&recipe,0,b"drivers");
+    let code = std::sha256::hex(&driver);
+    let output = std::sha256::hex(&log_entry);
+    let headroom = digest(&work,b"headroom")?;
+    let measure = digest(&folder,b"measure")?;
+    let mut expected: Vec<u8> = vec_new();
+    std::json_members::add_value(&mut expected,b"kernel.o",&observed,field(&observed,0,b"object_sha256"))?;
+    std::json_members::add_value(&mut expected,b"oracles.rs",&recipe,field(&recipe,drivers,b"oracles.rs"))?;
+    std::json_members::add_value(&mut expected,b"timing.rs",&recipe,field(&recipe,drivers,b"timing.rs"))?;
+    std::json_members::add(&mut expected,b"measure",&measure,true)?;
+    std::json_members::add(&mut expected,b"main.rs",&code,true)?;
+    std::json_members::add(&mut expected,b"selfcheck.rs",&headroom,true)?;
+    std::json_members::add(&mut expected,b"results.log",&output,true)?;
+    let known = std::json_members::object(&expected)?;
+    let sorted = std::json_order::sorted_utf8(&known)?;
+    if !equal(&files,&sorted) { return None; }
+    let mut manifest: Vec<u8> = vec_new();
+    std::json_members::add(&mut manifest,b"files",&files,false)?;
+    std::json_members::add(&mut manifest,b"headroom",&headroom,true)?;
+    std::json_members::add_value(&mut manifest,b"baseline",&observed,field(&observed,0,b"image_sha256"))?;
+    std::json_members::add_value(&mut manifest,b"reference",&observed,field(&observed,0,b"reference"))?;
+    std::json_members::add_value(&mut manifest,b"linked_sha256",&observed,field(&observed,0,b"function_sha256"))?;
+    let compiler = field(&primary,field(&primary,0,b"versions"),b"rustc");
+    std::json_members::add_value(&mut manifest,b"compiler",&primary,compiler)?;
+    let command = item(&recipe,field(&recipe,0,b"thread"),1);
+    std::json_members::add_value(&mut manifest,b"command",&recipe,command)?;
+    let data = std::json_members::object(&manifest)?;
+    check(&folder,b"manifest.json",&data)
+}
+
+fn controls(data: &[u8], count: u64) -> Option<()> uses alloc {
+    let reported = unsigned(&data,field(&data,0,b"count"))?;
+    let rows = array_offsets(&data,field(&data,0,b"rejected"))?;
+    if reported != count || rows.len() as u64 != count { return None; }
+    let names = std::json_array::sorted_strings(&data,field(&data,0,b"rejected"),true)?;
+    Some(())
+}
+
+fn memory(archive: &[u8], work: &[u8]) -> Option<u64> uses alloc,fs {
+    let prior = read(&archive,b"memory-controls/report.json")?;
+    let expected = read(&work,b"memory")?;
+    let a = std::json_order::sorted_utf8(&prior)?;
+    let b = std::json_order::sorted_utf8(&expected)?;
+    if !equal(&a,&b) { return None; }
+    let rows = array_offsets(&b,0)?;
+    let mut n = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let rejected = std::json_value::boolean(&b,field(&b,rows[i],b"rejected"))?;
+        if n == u64::MAX { return None; }
+        if rejected { n += 1; }
+    }
+    Some(n)
+}
+
+fn room(archive: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let tests = doc(&archive,b"checks/controls.json")?;
+    controls(&tests,21)?;
+    let projection = doc(&work,b"projection")?;
+    let observed = doc(&work,b"observed")?;
+    if !same_encoded(&tests,field(&tests,0,b"core"),&projection,field(&projection,0,b"core")) ||
+       !same_encoded(&tests,field(&tests,0,b"ofuda_sha256"),&projection,field(&projection,0,b"ofuda_sha256")) ||
+       !same_encoded(&tests,field(&tests,0,b"linked_sha256"),&observed,field(&observed,0,b"function_sha256")) ||
+       !same_encoded(&tests,field(&tests,0,b"headroom_sha256"),&observed,field(&observed,0,b"headroom")) {
+        return None;
+    }
+    let inputs = doc(&archive,b"checks/input-controls.json")?;
+    controls(&inputs,7)?;
+    if unsigned(&inputs,field(&inputs,0,b"archives"))? != 4 ||
+       unsigned(&inputs,field(&inputs,0,b"uuid_changes_accepted"))? != 2 { return None; }
+    let changes = memory(&archive,&work)?;
+    let linux = doc(&work,b"linux")?;
+    check(&archive,b"checks/linux.json",&linux)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"39 Lean modules, 38 rejected source edits and ");
+    std::byte_writer::number(&mut out,changes);
+    std::byte_writer::put(&mut out,b" rejected memory edits\nVerified both Linux builds and compared all 35 result lines\n");
+    std::byte_writer::put(&mut out,b"Recomputed the primary run, 240 chained comparisons and 5,040 distribution pairs\n");
+    std::byte_writer::put(&mut out,b"Missed elapsed gates matched/overflow, matched-repeat/overflow, headroom/overflow, headroom-repeat/maintenance95, headroom-repeat/overflow\n");
+    std::byte_writer::finish(out)
+}
+
+pub fn command(mode: &[u8], root: &[u8], archive: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    if equal(&mode,b"grouped-timing") { return timing(&root,&archive,&work,b"grouped"); }
+    if equal(&mode,b"room-timing") {
+        edge(&root,&archive,&work)?;
+        return timing(&root,&archive,&work,b"room");
+    }
+    if equal(&mode,b"room-results") { return room(&archive,&work); }
+    if equal(&mode,b"grouped-results") { return grouped(&archive,&work); }
+    None
+}

@@ -1,0 +1,179 @@
+use std::byte_index::Key;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_order::sorted_ascii;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+
+fn routine(out: &mut Writer, doc: &[u8], pos: usize, key: &[u8], crc: bool, utf8: bool)
+    -> Option<()> uses alloc
+{
+    let words = unsigned(&doc,field(&doc,pos,&key))?;
+    if words == 0 { return None; }
+    put(&mut out,b"{\"name\":\"");
+    if crc { put(&mut out,b"literal::"); }
+    put(&mut out,&key);
+    put(&mut out,b"\",\"reachable_words\":");
+    number(&mut out,words);
+    if utf8 {
+        if equal(&key,b"simdutf8::utf8_words") {
+            put(&mut out,b",\"domain\":\"valid span bounds\"");
+        } else {
+            put(&mut out,b",\"domain\":\"valid slice descriptors\"");
+        }
+    }
+    put(&mut out,b",\"requires_entries\":[");
+    if equal(&key,b"payload::valid_utf8") || equal(&key,b"text::assign") {
+        put(&mut out,b"\"simdutf8::valid_utf8\"");
+    } else if equal(&key,b"checksum") {
+        put(&mut out,b"\"literal::prefix_crc\"");
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+pub fn crc16(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_ascii(&raw)?;
+    let fields = member_offsets(&doc,0)?;
+    if fields.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    routine(&mut out,&doc,0,b"prefix_crc",true,false)?;
+    put(&mut out,b",");
+    routine(&mut out,&doc,0,b"checksum",true,false)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn copy_entry(out: &mut Writer, doc: &[u8], pos: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let key = string(&doc,field(&doc,pos,b"name"))?;
+    if !equal(&key,&expected) { return None; }
+    let row = encoded(&doc,pos)?;
+    put(&mut out,b",");
+    put(&mut out,&row);
+    Some(())
+}
+
+pub fn text(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_ascii(&raw)?;
+    let utf8 = field(&doc,0,b"utf8");
+    let copies = field(&doc,0,b"copies");
+    let source = field(&doc,0,b"object");
+    let callers = member_offsets(&doc,utf8)?;
+    let entries = member_offsets(&doc,source)?;
+    if callers.len() != 3 || entries.len() != 2 || count(&doc,copies)? != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    routine(&mut out,&doc,utf8,b"simdutf8::valid_utf8",false,true)?;
+    put(&mut out,b",");
+    routine(&mut out,&doc,utf8,b"payload::valid_utf8",false,true)?;
+    put(&mut out,b",");
+    routine(&mut out,&doc,utf8,b"simdutf8::utf8_words",false,true)?;
+    copy_entry(&mut out,&doc,item(&doc,copies,0),b"text::copy")?;
+    copy_entry(&mut out,&doc,item(&doc,copies,1),b"payload::copy_bytes")?;
+    put(&mut out,b",");
+    routine(&mut out,&doc,source,b"text::empty",false,false)?;
+    put(&mut out,b",");
+    routine(&mut out,&doc,source,b"text::assign",false,false)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn witnesses(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 2 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    let paths = array_offsets(&doc,0)?;
+    let mut keys = std::byte_pool::pool();
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let pos = paths[i];
+        if count(&doc,pos)? != 2 { return None; }
+        let file = string(&doc,item(&doc,pos,0))?;
+        let dir = string(&doc,item(&doc,pos,1))?;
+        if file.len() == 0 || dir.len() == 0 { return None; }
+        let data = match std::file_snapshot::digest(&file,0x1fffffffffffffff) {
+            Ok(value) => value,
+            Err(_) => { return None; },
+        };
+        if std::byte_pool::locate(&keys,&data.hash) == None {
+            std::byte_pool::intern(&mut keys,&data.hash)?;
+            add(&mut fields,&data.hash,&dir,true)?;
+        }
+    }
+    object(&fields)
+}
+
+// The host only lists regular archive entries. Compare paths by component
+// so that a/b/problem.cnf precedes a-x/problem.cnf even though '-' sorts
+// before '/'. This decides which candidate wins on duplicate DIMACS.
+pub fn paths(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return Some(vec_new()); }
+    if raw[raw.len()-1] != 0 { return None; }
+    let fields = std::byte_fields::split_ranges(&raw,b"\0")?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut proofs = std::byte_pool::pool();
+    let refutation = b"/refutation.lrat";
+    let packed = b"/refutation.lrat.gz";
+    let problem = b"/problem.cnf";
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let start = fields[i].start;
+        let stop = fields[i].end;
+        if start == raw.len() { continue; }
+        if start >= stop || stop > raw.len() || raw[start] != 47 { return None; }
+        if std::bytes::ends_with(&raw[start..stop],&refutation) {
+            if stop < refutation.len() || stop - refutation.len() < start { return None; }
+            std::byte_pool::intern(&mut proofs,&raw[start..stop-refutation.len()])?;
+        } else if std::bytes::ends_with(&raw[start..stop],&packed) {
+            if stop < packed.len() || stop - packed.len() < start { return None; }
+            std::byte_pool::intern(&mut proofs,&raw[start..stop-packed.len()])?;
+        } else if std::bytes::ends_with(&raw[start..stop],&problem) {
+            if stop < problem.len() || stop - problem.len() < start { return None; }
+            let room = vec_try_reserve(&mut keys,1);
+            if !room { return None; }
+            vec_push(&mut keys,Key {start:start,end:stop,value:stop-problem.len()});
+        } else { return None; }
+    }
+    let comparison = std::source_text::replace_all(&raw,b"/",b"\0")?;
+    let sorted = std::byte_index::sort_unique(&comparison,&mut keys);
+    if !sorted { return None; }
+    let mut files = writer();
+    put(&mut files,b"[");
+    let mut comma = false;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let start = keys[i].start;
+        let stop = keys[i].end;
+        let directory = keys[i].value;
+        if start >= directory || directory >= stop || stop > raw.len() { return None; }
+        if std::byte_pool::locate(&proofs,&raw[start..directory]) == None { continue; }
+        let file = std::json_string::encode(&raw[start..stop])?;
+        let dir = std::json_string::encode(&raw[start..directory])?;
+        if comma { put(&mut files,b","); }
+        comma = true;
+        put(&mut files,b"[");
+        put(&mut files,&file);
+        put(&mut files,b",");
+        put(&mut files,&dir);
+        put(&mut files,b"]");
+    }
+    put(&mut files,b"]");
+    let pairs = finish(files)?;
+    let indexed = witnesses(&pairs)?;
+    std::json_members::nul_pairs(&indexed)
+}

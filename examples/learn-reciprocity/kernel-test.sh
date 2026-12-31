@@ -104,11 +104,48 @@ bundle small wrong > broken
 reject changed-conclusion
 cat small > with
 printf '%s\n' '(def alias (Eq Nat 4 4) beta)' >> with
-bundle with goals > good
-./dependent cert < good > checked
+bundle with goals > alias-cert
+./dependent cert < alias-cert > checked
 printf '%s\n' '(check alias (Eq Nat 4 4))' > wrong
 bundle with wrong > broken
 reject definition-as-theorem
+# Replay the identity from meta/witness.proof with no external
+# vocabulary. A repeated request has its own position. A failure in
+# either position must keep the entire certificate open.
+printf '%s\n' '(thm identity (Pi P Prop p P P) (fn P Prop p P p))' > identity
+printf '%s\n' '(check identity (Pi Q Prop (-> Q Q)))' > request
+printf '%s\n' '(check identity (Pi Q Prop Q))' > false-request
+{
+    printf '\000'
+    cat identity
+    printf '\000'
+    cat request request
+} > identity-cert
+./dependent cert < identity-cert > checked
+grep -q '^makoto-dependent/1: 1 theorems, 0 definitions, 2 checked conclusions$' checked
+for order in first last; do
+    {
+        printf '\000'
+        cat identity
+        printf '\000'
+        if [ "$order" = first ]; then cat false-request request
+        else cat request false-request; fi
+    } > broken
+    reject "false-$order"
+done
+{
+    cat identity request
+    printf '\000\000'
+    cat request
+} > broken
+reject query-in-library
+{
+    printf '\000'
+    cat identity request
+    printf '\000'
+    cat request
+} > broken
+reject query-in-evidence
 printf '(def extra Type Nat)\n' > wrong
 bundle small wrong > broken
 reject injected-definition

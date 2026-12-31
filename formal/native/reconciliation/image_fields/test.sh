@@ -40,6 +40,47 @@ reject 'wrong link pins' audit changed 0 0 module chain chain
 "$bin" mutations chain module >out
 cmp "$fixtures/mutations.json" out
 
+# Exercise the same driver and untrusted paths used by collectors. A
+# complete synthetic link is valid on its own and fails the archive pin.
+pins=$here/links.sha256
+mkdir 'proof dir'
+cp module 'proof dir/LinkedMachImage.lean'
+reject 'primary identity' command "$pins" --proof='proof dir' --mutations \
+    --image chain --replica chain --repeat=chain
+reject 'primary identity' command "$pins" --image chain --repeat missing --proof 'proof dir' \
+    --replica missing --replica missing --replica missing --replica missing \
+    --replica missing --replica missing --replica missing
+reject 'wrong link pins' command changed --proof 'proof dir' --image chain --repeat chain
+reject 'wrong Rust baseline' baseline "$pins" chain chain
+reject 'wrong Rust baseline' baseline "$pins" slices slice
+"$bin" timing chain >snapshot
+cmp chain snapshot
+ln -s chain symlink
+mkfifo fifo
+dd if=/dev/zero of=large count=0 bs=1 seek=540673 2>/dev/null
+: >empty
+for file in symlink fifo 'proof dir' large empty missing; do
+    reject 'file size or type' command "$pins" --image "$file" --repeat chain --proof 'proof dir'
+done
+for flag in --extra --replica --replica= --image-with-typo; do
+    status=0
+    "$bin" command "$pins" --image chain --repeat chain --proof 'proof dir' "$flag" \
+        >out 2>error || status=$?
+    test "$status" = 2 && test ! -s out
+    grep -q 'usage:' error
+done
+"$bin" pins "$pins" >pairs
+test "$(grep -o '"chain"' pairs | wc -l)" -eq 8
+test "$(grep -o '"slices"' pairs | wc -l)" -eq 8
+"$bin" signature 533056 301344 chain >expected
+"$bin" caller 301344 chain >observed
+cmp expected observed
+"$bin" grouped 301344 chain >observed
+cmp expected observed
+reject 'signature extent' caller 301344 module
+reject 'unexpected signature range' grouped 301344 module
+reject 'CodeDirectory layout' grouped 238536 chain
+
 # Recover every page and all three word lists from the complete grammar.
 dd if=chain of=closure bs=4 skip=3104 count=281 2>/dev/null
 dd if=chain of=adapter bs=4 skip=16995 count=77 2>/dev/null

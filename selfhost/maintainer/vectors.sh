@@ -2,8 +2,13 @@
 # Compare original library exports with independent answers and models.
 set -eu
 export LC_ALL=C
+operation=exports
+if [ "$#" = 2 ] && [ "$1" = --blake3-stream ]; then
+    operation=stream
+    shift
+fi
 if [ "$#" != 1 ]; then
-    echo "usage: $0 EXPORTED_LIBRARIES" >&2
+    echo "usage: $0 EXPORTED_LIBRARIES | --blake3-stream BLAKE3_PACKAGE" >&2
     exit 2
 fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -13,6 +18,93 @@ pkg=$bin/makoto-package
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-vectors.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# Run the BLAKE3 host study without a package export or a legacy driver.
+# Only the private diagnostic copy gains accessors for the nine state fields.
+blake3_stream() {
+    study=$here/../../libraries/studies/host-callers/diagnostics
+    src=$work/stream/src
+    mkdir -p "$src"
+    cp "$catalog/Kamotsu.toml" "$work/stream/"
+    for name in blake3 blake3.spec blake3.proof; do
+        cp "$catalog/src/$name.mkt" "$src/"
+    done
+    "$pkg" lock "$work/stream" > "$work/source.lock"
+    case $(cat "$work/source.lock") in
+        'makoto-seed/1 sha256:990e8e635232b9b23a190064194ad6d64b7f47cd8e2cd781c835fce314299603')
+            echo "BLAKE3 host trial" ;;
+        'makoto-seed/1 sha256:fd84774187d447a4b02e6c35b788e92708872ce8ce2275023d7e89d05dd873a0')
+            echo "BLAKE3 standalone library" ;;
+        *) echo "Unexpected BLAKE3 source lock" >&2; exit 1 ;;
+    esac
+    "$pkg" locked "$work/stream" "$work/source.lock" > "$work/locked"
+    "$pkg" source "$work/stream" > "$work/source"
+    cmp "$work/locked" "$work/source"
+    cp "$study/blake3_vectors.txt" "$work/answers"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum < "$work/answers")
+    else
+        sum=$(shasum -a 256 < "$work/answers")
+    fi
+    [ "${sum%% *}" = 258f7f5157a33f2dc2ffa6d5923c25172793cf3c71db6d60779d68b65d10fae3 ]
+    # Keep the original test and example input separate from the probe.
+    printf 'mod blake3;\nfn main() {}\n' > "$src/main.mkt"
+    sh "$here/../input.sh" "$src" blake3 > "$work/original"
+    [ "$(grep -c '^#\[test\]' "$work/original")" = 2 ]
+    cp "$study/blake3_runtime.mkt" "$src/main.mkt"
+    for part in mkt spec.mkt; do
+        printf '\n' >> "$src/blake3.$part"
+        cat "$study/blake3_counters.$part" >> "$src/blake3.$part"
+    done
+    sh "$here/../input.sh" "$src" blake3 > "$work/runtime"
+    cp "$study/blake3_reference.mkt" "$work/reference"
+    # Change only the 193rd output byte, after three full output blocks.
+    sed '1s/.$/0/' "$work/answers" > "$work/bad"
+    if cmp -s "$work/answers" "$work/bad"; then
+        sed '1s/.$/1/' "$work/answers" > "$work/bad"
+    fi
+    sed '1d' "$work/answers" > "$work/short"
+    sed '1p' "$work/answers" > "$work/duplicate"
+    for mode in seed checked; do
+        for job in original reference runtime; do
+            exe=$work/$job-$mode
+            "$bin/makoto-$mode" < "$work/$job" > "$exe.c"
+            set --
+            if [ "$job" = original ]; then
+                set -- -DMAKOTO_TEST
+                if [ "$mode" = checked ]; then
+                    [ "$(grep -c '^m_bool admitted=1;' "$exe.c")" = 12 ]
+                    set -- "$@" -DMAKOTO_REQUIRE_ALL_EXAMPLES
+                fi
+            fi
+            if [ "${SANITIZE:-0}" = 1 ]; then
+                set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+            fi
+            "${CC:-cc}" -std=c11 -O2 -Werror=return-type -Werror=incompatible-pointer-types "$@" "$exe.c" -o "$exe"
+        done
+        "$work/original-$mode" </dev/null
+        "$work/reference-$mode" > "$work/generated"
+        cmp "$work/answers" "$work/generated"
+        "$work/runtime-$mode" < "$work/generated" > "$work/result"
+        cmp "$work/expected" "$work/result"
+        for bad in short duplicate bad; do
+            status=0
+            "$work/runtime-$mode" < "$work/$bad" > "$work/refused" || status=$?
+            [ "$status" = 1 ] && [ ! -s "$work/refused" ] || exit 1
+        done
+        echo "$mode passed the BLAKE3 originals and rejected three altered streams."
+        cat "$work/result"
+    done
+}
+
+if [ "$operation" = stream ]; then
+    cat > "$work/expected" <<'EXPECTED'
+Matched 48 digest prefixes and 480 XOF outputs across 12291 byte updates
+Matched 54 carry lengths, the final permitted byte and 7 atomic rejections
+EXPECTED
+    blake3_stream
+    exit 0
+fi
 
 # Pin the answers and exact library inputs before either compiler runs.
 copy_export() {

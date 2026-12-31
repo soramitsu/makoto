@@ -16,8 +16,8 @@ carry tuple. The position counts below are disjoint.
 | Bitmask pair components | 30 | All 32,768 input combinations |
 | VFP expansion | 4 | All 256 bytes at three widths |
 
-The [paired interpreter](reply_tables/README.md) uses the existing
-[helper expression reader](execution_helpers_paths.py). It evaluates
+The [paired interpreter](reply_tables/README.md) uses the
+[Makoto helper reader](helper_syntax/src/main.mkt). It evaluates
 Sail blocks and generated C instructions separately. In C it follows
 the jumps and pointer assignments, including both tuple fields.
 The input definitions, their hashes and the enum declarations come

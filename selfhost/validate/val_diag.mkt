@@ -6,11 +6,12 @@
 //   %e specification     %p place               %o operand
 //   %r value             %l local               %f function
 //   %k one statement     %b operation (Debug)   %y machine integer type
-//   %E effect             %m parameter mode      %P a place prefix (three
+//   %E effect    %K statement kind    %m parameter mode      %P a place prefix (three
 //   arguments: root, projection list, length)
 //   %i the item being checked (no argument)     %% a percent sign
 //
 // Locals in a template are named by the locals table in `locals`.
+use core_types::append;
 use core_types::display_form;
 use core_types::display_qualified;
 use core_types::effect_name;
@@ -21,6 +22,7 @@ use core_types::put_name;
 use core_types::put_number;
 use core_types::put_text;
 use core_types::put_word;
+use core_types::stmt_name;
 use val_print::put_fn;
 use val_print::put_local;
 use val_print::put_operand;
@@ -127,6 +129,13 @@ pub fn begin() -> Check uses alloc {
 
 pub fn clean(v: &Check) -> bool { v.diags.len() == 0 }
 
+// Name %i freely, for messages about items without a locals table.
+pub fn title(v: &mut Check, text: &[u8]) uses alloc {
+    v.item = v.names.len();
+    put(&mut v.names,&text);
+    v.locals = 0;
+}
+
 // Name the item that %i and the locals table belong to.
 pub fn enter(p: &Image, v: &mut Check, name: u64, locals: u64) uses alloc {
     v.item = v.names.len();
@@ -155,6 +164,7 @@ fn write(p: &Image, v: &mut Check, kind: u8, a: u64, b: u64) uses alloc {
     if kind == 102 { put_fn(&p,a,&mut v.text); }
     if kind == 107 { put_stmt(&p,locals,a,&mut v.text); }
     if kind == 98 { intrinsic_label(&p,a,&mut v.text); }
+    if kind == 75 { stmt_name(a,&mut v.text); }
     if kind == 69 { effect_name(a,&mut v.text); }
     if kind == 109 { put_word(b"Value Ref RefMut Ghost",a,&mut v.text); }
     if kind == 121 { int_name(a,&mut v.text); }
@@ -169,7 +179,7 @@ fn write(p: &Image, v: &mut Check, kind: u8, a: u64, b: u64) uses alloc {
 // Append a filled template to the open message.
 pub fn say(p: &Image, v: &mut Check, text: &[u8], a: u64, b: u64, c: u64) uses alloc {
     if v.quiet { return; }
-    let args = [a,b,c,0,0];
+    let args: [u64; 5] = [a,b,c,0,0];
     let mut next = 0usize;
     let mut from = 0usize;
     let mut at = 0usize;
@@ -192,8 +202,8 @@ pub fn say(p: &Image, v: &mut Check, text: &[u8], a: u64, b: u64, c: u64) uses a
 pub fn open(v: &mut Check, code: u64, span: u64) uses alloc {
     if v.quiet { return; }
     v.start = v.text.len();
-    vec_push(&mut v.diags,code);
-    vec_push(&mut v.diags,span);
+    append(&mut v.diags,code);
+    append(&mut v.diags,span);
 }
 
 // Finish a message and cut it after LIMIT characters.
@@ -208,9 +218,9 @@ pub fn close(v: &mut Check) uses alloc {
         if chars == LIMIT { end = i; cut = 1; break; }
         chars += 1;
     }
-    vec_push(&mut v.diags,from as u64);
-    vec_push(&mut v.diags,end as u64);
-    vec_push(&mut v.diags,cut);
+    append(&mut v.diags,from as u64);
+    append(&mut v.diags,end as u64);
+    append(&mut v.diags,cut);
 }
 
 pub fn err(p: &Image, v: &mut Check, code: u64, span: u64, text: &[u8], a: u64, b: u64, c: u64) uses alloc {

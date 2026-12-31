@@ -1,0 +1,436 @@
+// Compare the production projection, the kernel and both oracles with the
+// trace of the independent capture model. The model records a caller whose
+// receipts had a fixed physical layout and whose columns grew in a certain
+// way. This driver has neither, so it reads those numbers without claiming
+// them: three layout lines and 63 lists of capacities. It must reproduce
+// every other byte of the trace.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Sums;
+use reference::Stop;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+
+const TOP: u64 = 0xffffffffffffffff;
+const HIGH: u64 = 0x8000000000000000;
+const LIMIT: usize = 65535;
+
+struct Reader { at: usize, foreign: usize }
+
+fn expect(from: &mut Reader, model: &[u8], data: &[u8]) {
+    let at = from.at;
+    assert data.len() <= model.len() - at;
+    for i in 0usize..data.len() { assert model[at + i] == data[i]; }
+    from.at = at + data.len();
+}
+
+fn line(from: &mut Reader, model: &[u8], out: &mut Writer) uses alloc {
+    put(&mut out, b"\n");
+    let data = match std::byte_writer::take(&mut out) { Some(bytes) => bytes, None => { assert false; return; }, };
+    expect(&mut from, &model, &data);
+}
+
+// Read `[a, b, ...]` with exactly `count` numbers, none below `least`.
+fn foreign(from: &mut Reader, model: &[u8], count: usize, least: u64) {
+    let start = from.at;
+    assert start < model.len() && model[start] == 91;
+    let mut i = start + 1;
+    for k in 0usize..count {
+        let mut n = 0u64;
+        let first = i;
+        while i < model.len() && model[i] >= 48 && model[i] <= 57 decreases model.len() - i {
+            assert i - first < 12;
+            n = 10 * n + ((model[i] - 48) as u64);
+            i += 1;
+        }
+        assert i > first && n >= least && i + 2 <= model.len();
+        if k + 1 < count {
+            assert model[i] == 44 && model[i + 1] == 32;
+            i += 2;
+        }
+    }
+    assert model[i] == 93 && model[i + 1] == 10;
+    from.foreign += i + 2 - start;
+    from.at = i + 2;
+}
+
+fn words(from: &mut Reader, model: &[u8], column: &[u64]) {
+    for i in 0usize..column.len() {
+        let at = from.at + 8 * i;
+        assert at + 8 <= model.len() && std::little_endian::load64(&model, at) == column[i];
+    }
+    from.at += 8 * column.len();
+}
+
+fn live(from: &mut Reader, model: &[u8], c: &Columns) {
+    foreign(&mut from, &model, 8, c.kind.len() as u64);
+    expect(&mut from, &model, &c.kind);
+    words(&mut from, &model, &c.scheduled);
+    words(&mut from, &model, &c.collected);
+    words(&mut from, &model, &c.waived);
+    words(&mut from, &model, &c.count);
+    words(&mut from, &model, &c.assessed_count);
+    words(&mut from, &model, &c.assessed_fee);
+    expect(&mut from, &model, &c.flags);
+}
+
+fn comma(out: &mut Writer) uses alloc { put(&mut out, b", "); }
+
+fn sums(out: &mut Writer, t: &Sums) uses alloc {
+    number(&mut out, t.maintenance);
+    comma(&mut out);
+    number128(&mut out, t.scheduled);
+    comma(&mut out);
+    number128(&mut out, t.collected);
+    comma(&mut out);
+    number128(&mut out, t.waived);
+    comma(&mut out);
+    number(&mut out, t.payments);
+    comma(&mut out);
+    number128(&mut out, t.qualifying);
+    comma(&mut out);
+    number128(&mut out, t.fees);
+}
+
+fn edge(payment: bool, flags: u64, mismatch: u64, shape: usize) -> Receipt {
+    let s = [0u64, TOP, TOP, TOP, 0, 1, HIGH, 0];
+    let c = [0u64, TOP, 0, HIGH, TOP, 1, HIGH, 0];
+    let w = [0u64, 0, TOP, HIGH - 1, 1, 0, 0, 0];
+    let n = [0u64, TOP, 0, 0, TOP, TOP, 1, 1];
+    let ac = [0u64, TOP, HIGH, TOP, TOP, TOP - 1, 1, 1];
+    let af = [0u64, TOP, TOP, HIGH, 0, 1, HIGH + 1, 0];
+    let mut r = corpus::payment(1, 1);
+    r.payment = payment;
+    r.scheduled = s[shape];
+    r.collected = c[shape];
+    r.waived = w[shape];
+    r.count = n[shape];
+    r.hash = flags & 1 != 0;
+    r.effective = flags & 4 != 0;
+    r.assessed = flags & 2 != 0;
+    r.signed_account = if mismatch & 1 == 0 { 7u64 } else { TOP };
+    r.signed_month = if mismatch & 2 == 0 { corpus::MONTH } else { corpus::MONTH + 1 };
+    r.signed_revision = if mismatch & 4 == 0 { 1u64 } else { HIGH + 1 };
+    r.signed_count = ac[shape];
+    r.signed_fee = af[shape];
+    if !r.assessed {
+        r.signed_account = 0;
+        r.signed_month = 0;
+        r.signed_revision = 0;
+        r.signed_count = 0;
+        r.signed_fee = 0;
+    }
+    r
+}
+
+fn edges(from: &mut Reader, model: &[u8]) uses alloc {
+    let mut rows: Vec<Receipt> = vec_new();
+    assert vec_try_reserve(&mut rows, 576);
+    for kind in 0u64..2 {
+        for flags in 0u64..8 {
+            let variants = if flags & 2 == 0 { 1u64 } else { 8u64 };
+            for mismatch in 0u64..variants {
+                for shape in 0usize..8 { vec_push(&mut rows, edge(kind == 1, flags, mismatch, shape)); }
+            }
+        }
+    }
+    assert rows.len() == 576;
+    let cols = corpus::columns(&rows);
+    live(&mut from, &model, &cols);
+    for i in 0usize..576 {
+        let mut whole = corpus::zero();
+        let r = rows[i];
+        let one = [r];
+        let want = port::record(&mut whole, &one);
+        let mut t = corpus::zero();
+        let mut raw = native::totals(&t);
+        let got = native::record(&mut raw, &cols, i, i + 1);
+        let actual = native::sums(&raw);
+        let code = reference::original_code(cols.kind[i], cols.scheduled[i], cols.collected[i], cols.waived[i],
+                                            cols.count[i], cols.assessed_count[i], cols.assessed_fee[i], cols.flags[i]);
+        let accepted = if code == 0 { 1usize } else { 0usize };
+        assert want.accepted == accepted && want.code == code;
+        assert got.accepted == accepted && got.code == code && corpus::same(&actual, &whole);
+        let byte = [code];
+        expect(&mut from, &model, &byte);
+    }
+}
+
+// Accept the batch only if whole receipts, the original loop and the kernel
+// agree on the outcome and on every total.
+fn verified(t: &mut Sums, rows: &[Receipt]) -> Stop uses alloc {
+    let cols = corpus::columns(&rows);
+    let mut whole = corpus::snapshot(&t);
+    let want = port::record(&mut whole, &rows);
+    let mut prior = corpus::snapshot(&t);
+    let seen = reference::record(reference::ORIGINAL, &mut prior, &cols, 0, rows.len());
+    let mut raw = native::totals(&t);
+    let got = native::record(&mut raw, &cols, 0, rows.len());
+    let sum = native::sums(&raw);
+    assert got.accepted == want.accepted && got.code == want.code;
+    assert got.accepted == seen.accepted && got.code == seen.code;
+    assert corpus::same(&sum, &whole) && corpus::same(&sum, &prior);
+    corpus::store(&mut t, &sum);
+    got
+}
+
+fn row(out: &mut Writer, c: &Columns) uses alloc {
+    put(&mut out, b"[");
+    number(&mut out, c.kind[0] as u64);
+    comma(&mut out);
+    number(&mut out, c.scheduled[0]);
+    comma(&mut out);
+    number(&mut out, c.collected[0]);
+    comma(&mut out);
+    number(&mut out, c.waived[0]);
+    comma(&mut out);
+    number(&mut out, c.count[0]);
+    comma(&mut out);
+    number(&mut out, c.assessed_count[0]);
+    comma(&mut out);
+    number(&mut out, c.assessed_fee[0]);
+    comma(&mut out);
+    number(&mut out, c.flags[0] as u64);
+    put(&mut out, b"]");
+}
+
+fn attempt(out: &mut Writer, got: &Stop, t: &Sums) uses alloc {
+    comma(&mut out);
+    number(&mut out, got.accepted as u64);
+    comma(&mut out);
+    number(&mut out, got.code as u64);
+    put(&mut out, b", [");
+    sums(&mut out, &t);
+    put(&mut out, b"]");
+}
+
+fn defects(from: &mut Reader, model: &[u8], rows: &[Receipt]) uses alloc {
+    assert !rows[48].payment && rows[0].payment;
+    // This pair raises all seven totals, including waived maintenance.
+    let charge = rows[48];
+    let fee = rows[0];
+    let pair = [charge, fee];
+    let mut opening = corpus::zero();
+    let ok = verified(&mut opening, &pair);
+    assert ok.accepted == 2 && ok.code == 0;
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"[");
+    sums(&mut out, &opening);
+    put(&mut out, b"]");
+    line(&mut from, &model, &mut out);
+    for side in 0usize..2 {
+        let index = 48 * (1 - side);
+        for defect in 0u64..corpus::DEFECTS {
+            let mut changed = rows[index];
+            corpus::corrupt(&mut changed, defect);
+            // The valid second receipt must stay unread on both calls.
+            let next = rows[2];
+            let batch = [changed, next];
+            let cols = corpus::columns(&batch);
+            let mut t = corpus::snapshot(&opening);
+            let refused = verified(&mut t, &batch);
+            assert refused.accepted == 0 && refused.code >= 1 && refused.code <= 3 && corpus::same(&t, &opening);
+            put(&mut out, b"[");
+            number(&mut out, index as u64);
+            comma(&mut out);
+            number(&mut out, defect);
+            comma(&mut out);
+            row(&mut out, &cols);
+            attempt(&mut out, &refused, &t);
+            let retry = verified(&mut t, &batch);
+            assert retry.accepted == 0 && retry.code == refused.code && corpus::same(&t, &opening);
+            attempt(&mut out, &retry, &t);
+            put(&mut out, b"]");
+            line(&mut from, &model, &mut out);
+        }
+    }
+    // These two defects write the values that the payment already has.
+    for i in 0u64..2 {
+        let mut payment = rows[0];
+        payment.account = 8 - i;
+        payment.revision = 1 + i;
+        payment.signed_account = payment.account;
+        payment.signed_revision = payment.revision;
+        let first = [payment];
+        let mut agreed = corpus::snapshot(&opening);
+        let fine = verified(&mut agreed, &first);
+        assert fine.accepted == 1 && fine.code == 0;
+        let mut edited = payment;
+        corpus::corrupt(&mut edited, 9 + i);
+        assert unchanged(&edited, &payment);
+        let second = [edited];
+        let mut t = corpus::snapshot(&opening);
+        let same = verified(&mut t, &second);
+        assert same.accepted == 1 && same.code == 0 && corpus::same(&t, &agreed);
+        put(&mut out, b"[");
+        number(&mut out, 9 + i);
+        comma(&mut out);
+        number(&mut out, payment.account);
+        comma(&mut out);
+        number(&mut out, payment.revision);
+        attempt(&mut out, &same, &t);
+        put(&mut out, b"]");
+        line(&mut from, &model, &mut out);
+    }
+}
+
+fn unchanged(a: &Receipt, b: &Receipt) -> bool {
+    a.account == b.account && a.payment == b.payment && a.month == b.month && a.revision == b.revision
+        && a.scheduled == b.scheduled && a.collected == b.collected && a.waived == b.waived
+        && a.count == b.count && a.hash == b.hash && a.effective == b.effective && a.assessed == b.assessed
+        && a.signed_account == b.signed_account && a.signed_month == b.signed_month
+        && a.signed_revision == b.signed_revision && a.signed_count == b.signed_count
+        && a.signed_fee == b.signed_fee
+}
+
+fn patch(to: &mut Columns, i: usize, c: &Columns, j: usize) {
+    to.kind[i] = c.kind[j];
+    to.scheduled[i] = c.scheduled[j];
+    to.collected[i] = c.collected[j];
+    to.waived[i] = c.waived[j];
+    to.count[i] = c.count[j];
+    to.assessed_count[i] = c.assessed_count[j];
+    to.assessed_fee[i] = c.assessed_fee[j];
+    to.flags[i] = c.flags[j];
+}
+
+fn refusals(from: &mut Reader, model: &[u8], rows: &[Receipt], full: &Columns, scratch: &mut Columns) uses alloc {
+    // A wrong amount, a forbidden hash and a mismatched month.
+    let mut bad = [corpus::payment(1, 1), corpus::maintenance(1, 1), corpus::payment(1, 1)];
+    let kinds = [0u64, 3, 12];
+    for i in 0usize..3 {
+        let mut r = bad[i];
+        corpus::corrupt(&mut r, kinds[i]);
+        bad[i] = r;
+    }
+    let stops = [65534usize, 65535, 65536, 999999];
+    let mut out = std::byte_writer::writer();
+    for p in 0usize..4 {
+        let pos = stops[p];
+        let prefix = corpus::prefix(&rows, pos);
+        for i in 0usize..3 {
+            let code = 1 + i as u8;
+            let wrong = bad[i];
+            let one = [wrong];
+            let c = corpus::columns(&one);
+            patch(&mut scratch, pos, &c, 0);
+            let mut t = [0u64; 12];
+            let lo = pos / LIMIT * LIMIT;
+            let mut at = 0usize;
+            while at < lo decreases lo - at {
+                let ok = native::record(&mut t, &scratch, at, at + LIMIT);
+                assert ok.accepted == LIMIT && ok.code == 0;
+                at += LIMIT;
+            }
+            let mut hi = rows.len();
+            if hi - lo > LIMIT { hi = lo + LIMIT; }
+            let refused = native::record(&mut t, &scratch, lo, hi);
+            assert refused.accepted == pos - lo && refused.code == code;
+            let sum = native::sums(&t);
+            assert corpus::same(&sum, &prefix);
+            let retry = native::record(&mut t, &scratch, pos, hi);
+            let left = native::sums(&t);
+            assert retry.accepted == 0 && retry.code == code && corpus::same(&left, &prefix);
+            let mut again = [0u64; 12];
+            let whole = native::record_all(&mut again, &scratch, LIMIT);
+            let total = native::sums(&again);
+            assert whole.accepted == pos && whole.code == code && corpus::same(&total, &prefix);
+            put(&mut out, b"[");
+            number(&mut out, whole.accepted as u64);
+            comma(&mut out);
+            number(&mut out, lo as u64);
+            comma(&mut out);
+            number(&mut out, refused.accepted as u64);
+            comma(&mut out);
+            number(&mut out, whole.code as u64);
+            comma(&mut out);
+            number(&mut out, retry.accepted as u64);
+            comma(&mut out);
+            number(&mut out, retry.code as u64);
+            comma(&mut out);
+            sums(&mut out, &sum);
+            put(&mut out, b"]");
+            line(&mut from, &model, &mut out);
+            patch(&mut scratch, pos, &full, pos);
+        }
+    }
+}
+
+// Sizes around each power of two below the ledger, then four others.
+fn prefixes(from: &mut Reader, model: &[u8], rows: &[Receipt], scratch: &mut Columns) uses alloc {
+    let mut expected = corpus::zero();
+    let mut lo = 0usize;
+    let mut n = 0usize;
+    while n <= rows.len() decreases 1000002 - n {
+        for i in lo..n {
+            let r = rows[i];
+            corpus::push(&mut scratch, &r);
+            let one = [r];
+            let step = port::record(&mut expected, &one);
+            assert step.accepted == 1;
+        }
+        lo = n;
+        let mut raw = [0u64; 12];
+        let got = native::record_all(&mut raw, &scratch, LIMIT);
+        let sum = native::sums(&raw);
+        assert got.accepted == n && got.code == 0 && corpus::same(&sum, &expected);
+        size(&mut from, &model, n);
+        foreign(&mut from, &model, 8, n as u64);
+        if n == rows.len() { return; }
+        n = following(n);
+    }
+}
+
+fn size(from: &mut Reader, model: &[u8], n: usize) uses alloc {
+    let mut out = std::byte_writer::writer();
+    number(&mut out, n as u64);
+    put(&mut out, b" ");
+    let data = match std::byte_writer::take(&mut out) { Some(bytes) => bytes, None => { assert false; return; }, };
+    expect(&mut from, &model, &data);
+}
+
+// The next sampled size.
+fn following(n: usize) -> usize {
+    let mut best = 1000000usize;
+    let others = [65534usize, 131070, 999999];
+    for i in 0usize..3 { if others[i] > n && others[i] < best { best = others[i]; } }
+    for p in 0u32..20 {
+        let power = 1usize << p;
+        for d in 0usize..3 {
+            let size = power - 1 + d;
+            if size > n && size < best { best = size; }
+        }
+    }
+    best
+}
+
+pub fn compare(model: &[u8]) uses alloc, io {
+    let mut from = Reader { at: 0, foreign: 0 };
+    foreign(&mut from, &model, 11, 0);
+    foreign(&mut from, &model, 8, 0);
+    foreign(&mut from, &model, 5, 0);
+    edges(&mut from, &model);
+    let mut rng = corpus::seeded(0x0123456789abcdef);
+    let mut rows: Vec<Receipt> = vec_new();
+    assert vec_try_reserve(&mut rows, mix::ROWS);
+    for i in 0usize..mix::ROWS { vec_push(&mut rows, corpus::retail(&mut rng)); }
+    let mut scratch = corpus::empty();
+    prefixes(&mut from, &model, &rows, &mut scratch);
+    let full = corpus::columns(&rows);
+    live(&mut from, &model, &full);
+    let sum = corpus::prefix(&rows, mix::ROWS);
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"[");
+    sums(&mut out, &sum);
+    put(&mut out, b"]");
+    line(&mut from, &model, &mut out);
+    refusals(&mut from, &model, &rows, &full, &mut scratch);
+    defects(&mut from, &model, &rows);
+    assert from.at == model.len();
+    print_uint((from.at - from.foreign) as u64);
+    print_str(" of ");
+    print_uint(from.at as u64);
+    print_str(" trace bytes agree\n");
+}

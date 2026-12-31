@@ -1,7 +1,8 @@
 // Read the eleven literal argument types from kernel.mkt. This reader
-// recognizes a closed subset of the source language and emits only
-// definitions in the independent higher-order logic. No source text
-// or source name is interpolated into the output.
+// recognizes a closed subset of the source language. The default and
+// syntax modes emit only definitions. The separate proof mode emits
+// untrusted HOL proof terms for replay against both translations.
+// No source text or source name is interpolated into the output.
 mod prooflex;
 use prooflex::Scan;
 use prooflex::matches;
@@ -268,7 +269,85 @@ fn emit(t: &Tree, i: usize, used: usize) uses io {
     else if k == PROP { print_str("VProp"); }
     else { reference(x); }
 }
-fn main() -> u8 uses io, alloc {
+fn numbered(local: bool, i: usize) uses io {
+    if local { print_str("x"); } else { print_str("r"); }
+    print_uint(i as u64);
+}
+fn variable(distance: usize) uses io {
+    for j in 0usize..distance { print_str("(KUp "); }
+    print_str("KTop");
+    for j in 0usize..distance { print_str(")"); }
+}
+fn syntax(t: &Tree, i: usize, used: usize) uses io {
+    let k = t.kinds[i];
+    let x = t.left[i];
+    if k == PROD || k == APPLY {
+        let mut depth = used;
+        if k == PROD { print_str("(KPi "); depth += 1; }
+        else { print_str("(KApp "); }
+        syntax(&t,x,used);
+        print_str(" ");
+        syntax(&t,t.right[i],depth);
+        print_str(")");
+    } else if k == LOCAL { variable(used-1-x); }
+    else if k == TYPE { print_str("(KSort (UvSucc UvZero))"); }
+    else if k == PROP { print_str("(KSort UvZero)"); }
+    else { print_str("(KsLiteral "); reference(x); print_str(")"); }
+}
+fn at_stack(t: &Tree, i: usize, used: usize) uses io {
+    print_str("(KDen h "); syntax(&t,i,used); print_str(" ");
+    numbered(false,used); print_str(")");
+}
+// The stack at binder j+1 is (r_j,x_j). Eliminate one pair for
+// every skipped variable before taking the matching right projection.
+fn project(x: usize, used: usize) uses io {
+    let d = used-1;
+    if d == x {
+        print_str("(VCdrPair t "); numbered(false,d); print_str(" "); numbered(true,d);
+    } else {
+        print_str("(RcPrior t (KDen h "); variable(d-1-x); print_str(") ");
+        numbered(false,d); print_str(" "); numbered(true,d); print_str(" "); numbered(true,x);
+        print_str(" "); project(x,d);
+    }
+    print_str(")");
+}
+fn derive(t: &Tree, i: usize, used: usize) uses io {
+    let k = t.kinds[i];
+    let x = t.left[i];
+    let y = t.right[i];
+    if k == PROD {
+        print_str("(RcProd t "); at_stack(&t,x,used); print_str(" "); emit(&t,x,used);
+        print_str("\n    (fn v V (KDen h "); syntax(&t,y,used+1);
+        print_str(" (VPair "); numbered(false,used); print_str(" v))) (fn ");
+        numbered(true,used); print_str(" V "); emit(&t,y,used+1); print_str(")\n    ");
+        derive(&t,x,used);
+        print_str("\n    (fn "); numbered(true,used); print_str(" V (let "); numbered(false,used+1);
+        print_str(" (VPair "); numbered(false,used); print_str(" "); numbered(true,used);
+        print_str(")\n      "); derive(&t,y,used+1); print_str(")))");
+    } else if k == APPLY {
+        print_str("(VAppCong "); at_stack(&t,x,used); print_str(" "); emit(&t,x,used);
+        print_str(" "); at_stack(&t,y,used); print_str(" "); emit(&t,y,used);
+        print_str("\n      "); derive(&t,x,used); print_str("\n      "); derive(&t,y,used);
+        print_str(")");
+    } else if k == LOCAL { project(x,used); }
+    else if k == PROP { print_str("z"); }
+    else { print_str("(VRefl "); emit(&t,i,used); print_str(")"); }
+}
+fn bridge(t: &Tree, i: usize) uses io {
+    let n = (i+1) as u64;
+    print_str("(thm TqExact"); print_uint(n);
+    print_str("\n  (-> VTheory (Pi h KH (-> (KHZero h) (Pi r V (VEq (KDen h (Tq");
+    print_uint(n); print_str(" (KsType h)) r) (Ts"); print_uint(n);
+    print_str(" (KsType h)))))))\n  (fn t VTheory h KH z (KHZero h) r0 V (let U (KsType h)\n    ");
+    derive(&t,t.roots[i],0);
+    print_str(")))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;8];
+    let len = os_arg(1,&mut option);
+    let quote = len == 6 && same(&option[0..6],b"syntax");
+    let produce = len == 5 && same(&option[0..5],b"proof");
+    if (!quote && !produce && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -283,11 +362,17 @@ fn main() -> u8 uses io, alloc {
         kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11] };
     if load(&s,&mut t) == None { return 1; }
     for i in 0usize..11 {
-        print_str("(def Ts");
-        print_uint((i+1) as u64);
-        print_str(" (-> V V) (fn U V ");
-        emit(&t,t.roots[i],0);
-        print_str("))\n");
+        if quote {
+            print_str("(def Tq"); print_uint((i+1) as u64);
+            print_str(" (-> V KT) (fn U V ");
+            syntax(&t,t.roots[i],0); print_str("))\n");
+        } else if produce {
+            bridge(&t,i);
+        } else {
+            print_str("(def Ts"); print_uint((i+1) as u64);
+            print_str(" (-> V V) (fn U V ");
+            emit(&t,t.roots[i],0); print_str("))\n");
+        }
     }
     0
 }

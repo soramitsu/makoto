@@ -1,0 +1,101 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_fields::word;
+use std::byte_fields::digit_run;
+use std::source_text::replace_span;
+use std::source_text::replace_first;
+
+fn flip(token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&token,b"t") { return copy(b"f"); }
+    if equal(&token,b"f") { return copy(b"t"); }
+    if token.len() < 2 { return None; }
+    if token[0] == 105 {
+        let n = std::signed_decimal::parse_integer(&token[1..token.len()])?;
+        let changed = std::signed_decimal::format_integer(n+1)?;
+        return concat(b"i",&changed);
+    }
+    if token[0] != 98 { return None; }
+    let width = digit_run(&token,1,10)?;
+    if width.end >= token.len() || token[width.end] != 58 { return None; }
+    let bits = copy(&token[width.end+1..token.len()])?;
+    if !std::hex::is_lowercase(&bits) { return None; }
+    let value = std::hex::parse_uint(&bits)?;
+    let changed = std::big_bits::to_hex(value ^ 1)?;
+    concat(&token[0..width.end+1],&changed)
+}
+
+fn operand(row: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let name = std::source_tokens::identifier_at(&row,start)?;
+    if name.end >= row.len() || row[name.end] != 32 { return None; }
+    let n = digit_run(&row,name.end+1,10)?;
+    if n.end >= row.len() || row[n.end] != 32 { return None; }
+    let first = word(&row,n.end+1)?;
+    if first.start != n.end+1 || first.end >= row.len() || row[first.end] != 32 { return None; }
+    let replacement = flip(&row[first.start..first.end])?;
+    replace_span(&row,first.start,first.end,&replacement)
+}
+
+pub fn alter(event: &[u8]) -> Option<Change> {
+    if event.len() == 0 { return None; }
+    let mut cursor = 0usize;
+    while cursor < event.len()
+        decreases event.len()-cursor
+    {
+        let p = find(&event,b" call ",cursor);
+        if p >= event.len() { break; }
+        match operand(&event,p+6) {
+            Some(text) => { return Some(Change { text:text, kind:0 }); },
+            None => {},
+        }
+        cursor = p+1;
+    }
+    if cursor > 0 {
+        let changed = replace_first(&event,b" call ",b" call wrong_")?;
+        return Some(Change { text:changed, kind:1 });
+    }
+    let end = find(&event,b" end ",0);
+    if end >= event.len() { return None; }
+    let tag = word(&event,end+5)?;
+    if tag.start != end+5 || tag.end >= event.len() || event[tag.end] != 32 { return None; }
+    let number = std::signed_decimal::parse_integer(&event[tag.start..tag.end])?;
+    let revised = if equal(&event[tag.start..tag.end],b"-1") { copy(b"1")? } else { copy(b"-1")? };
+    let changed = replace_span(&event,tag.start,tag.end,&revised)?;
+    Some(Change { text:changed, kind:2 })
+}
+
+pub fn extra(event: &[u8], code: usize) -> Option<Vec<u8>> {
+    let check = b" call CheckSVEEnabled 1 u u . .";
+    if code == 0 { return replace_first(&event,b"b128:304050607080911",b"b128:304050607080910"); }
+    if code == 1 { return replace_first(&event,&check,b""); }
+    if code == 2 {
+        let twice = concat(&check,&check)?;
+        return replace_first(&event,&check,&twice);
+    }
+    if code == 3 { return concat(&event,b" ."); }
+    if code == 4 { return replace_first(&event,b" fault 1 ",b" fault 6 "); }
+    if code == 5 {
+        // Match only the final register bank, leaving earlier C flags intact.
+        let p = find(&event,b" end -1 reg PSTATE ",0);
+        if p >= event.len() { return None; }
+        let mut text = copy(&event)?;
+        let mut at = p;
+        while at < text.len()
+            invariant text.len() == event.len()
+            decreases event.len()-at
+        {
+            let marker = find(&text,b" C b1:",at);
+            if marker < at || marker >= text.len() || marker+6 >= text.len() { break; }
+            let j = marker+6;
+            if j+1 < text.len() && text[j+1] == 32 && (text[j] == 48 || text[j] == 49) {
+                text[j] = text[j] ^ 1u8;
+            }
+            at = j;
+        }
+        if equal(&event,&text) { return None; }
+        return Some(text);
+    }
+    if code == 6 { return replace_first(&event,b"call AddWithCarry 3 b32:",b"call AddWithCarry 3 b33:"); }
+    None
+}

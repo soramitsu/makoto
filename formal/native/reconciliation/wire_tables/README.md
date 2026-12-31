@@ -1,6 +1,6 @@
 # A32 wiring
 
-The [A32 host](../effect_a32.py) passes separate Sail and C observations
+The [A32 host](../integrated_proof.py) uses `--run-a32` to pass separate Sail and C observations
 to the [Makoto generator](src/main.mkt). The program mode folds each
 33-selector word from the most significant digit to the least. A leading
 one distinguishes a valid result with only zero selectors from rejection.

@@ -1,0 +1,191 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn local(root: &[u8], stem: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = concat(&stem,&suffix)?;
+    match std::path::join(&root,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn module_digest(paths: &[u8], kind: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let token = std::byte_fields::identifier(&name,0)?;
+    if token.start != 0 || token.end != name.len() { return None; }
+    let folder = string(&paths,field(&paths,0,&kind))?;
+    let input = local(&folder,&name,b".lean")?;
+    let compiled = local(&folder,&name,b".olean")?;
+    let present = match std::file_snapshot::prefix(&compiled,1) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+    if present.len() != 1 { return None; }
+    let data = match std::file_snapshot::read(&input,67108864) { Ok(d) => d, Err(_) => { return None; }, };
+    let digest = hex(&data);
+    std::bytes::copy(&digest)
+}
+
+fn modules(paths: &[u8], records: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let body = module_digest(&paths,b"body",b"PackageGuardBodies")?;
+    let reload = module_digest(&paths,b"reload",b"GuardReload")?;
+    let flow = module_digest(&paths,b"flow",b"FailureExcluded")?;
+    let linked = module_digest(&paths,b"linked",b"ProtectedNoFailure")?;
+    let normal = field(&records,0,b"normal");
+    let entries = array_offsets(&records,field(&records,normal,b"entries"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let stem = string(&records,field(&records,entries[i],b"model"))?;
+        let source = module_digest(&paths,b"normal",&stem)?;
+        let name = concat(b"Admitted",&stem)?;
+        let typed = module_digest(&paths,b"typed",&name)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"model",&stem,true)?;
+        add(&mut fields,b"normal",&source,true)?;
+        add(&mut fields,b"typed",&typed,true)?;
+        let record = object(&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    put(&mut out,b"]");
+    let observed = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"body",&body,true)?;
+    add(&mut fields,b"reload",&reload,true)?;
+    add(&mut fields,b"flow",&flow,true)?;
+    add(&mut fields,b"linked",&linked,true)?;
+    add(&mut fields,b"normal",&observed,false)?;
+    object(&fields)
+}
+
+fn matching(doc: &[u8], rows: &[usize], pc: u64) -> Option<usize> {
+    let mut pos = doc.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if unsigned(&doc,item(&doc,row,0))? == pc {
+            if pos < doc.len() { return None; }
+            pos = row;
+        }
+    }
+    if pos >= doc.len() { return None; }
+    Some(pos)
+}
+
+fn claims(image: &[u8], links: &[u8], graph: &[u8], guards: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&links,field(&links,0,b"functions"))?;
+    let names = array_offsets(&graph,item(&graph,0,0))?;
+    let sites = array_offsets(&guards,field(&guards,0,b"sites"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let r = sites[i];
+        let start = unsigned(&guards,field(&guards,r,b"start"))?;
+        let fail = unsigned(&guards,field(&guards,r,b"failure"))?;
+        if fail < start || (fail-start)%4 != 0 { return None; }
+        let range = matching(&links,&entries,start)?;
+        let offset = unsigned(&links,item(&links,range,1))?;
+        let length = unsigned(&links,item(&links,range,2))?;
+        if offset > image.len() as u64 || length > image.len() as u64-offset ||
+           length < 4 || fail-start > length-4 { return None; }
+        let word = std::little_endian::load32(&image,(offset+(fail-start)) as usize);
+        let target = matching(&graph,&names,start)?;
+        let mut added: Vec<u8> = vec_new();
+        add_value(&mut added,b"name",&graph,item(&graph,target,1))?;
+        add_unsigned(&mut added,b"failure_word",word as u64)?;
+        let fields = object(&added)?;
+        let before = encoded(&guards,r)?;
+        let site = overlay(&before,&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&site);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn failures(graph: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&graph,item(&graph,0,2))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let row = calls[i];
+        let name = string(&graph,field(&graph,row,b"callee"))?;
+        if !equal(&name,b"___stack_chk_fail") { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put_json(&mut out,&graph,row)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn packet(metadata: &[u8], transfers: &[u8], binary: &[u8], core: &[u8],
+              checks: &[u8], records: &[u8], locations: &[u8]) -> Option<Vec<u8>> {
+    if binary.len() < 4 || core.len() == 0 { return None; }
+    let links = checked(&metadata)?;
+    let graph = checked(&transfers)?;
+    let receipts = checked(&checks)?;
+    let reports = checked(&records)?;
+    let paths = checked(&locations)?;
+    let names = std::json_members::sorted_keys(&reports)?;
+    if !equal(&names,b"[\"body\",\"flow\",\"linked\",\"normal\",\"reload\",\"typed\"]") { return None; }
+    let guards = encoded(&receipts,field(&receipts,0,b"guards"))?;
+    let image_digest = hex(&binary);
+    let canonical = std::json_order::sorted_ascii(&core)?;
+    let digest = hex(&canonical);
+    let starts = std::json_array::column(&links,field(&links,0,b"functions"),0)?;
+    let sites = claims(&binary,&links,&graph,&guards)?;
+    let imports = failures(&graph)?;
+    let proofs = modules(&paths,&reports)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image",&image_digest,true)?;
+    add(&mut fields,b"core",&digest,true)?;
+    add(&mut fields,b"starts",&starts,false)?;
+    add(&mut fields,b"sites",&sites,false)?;
+    add_value(&mut fields,b"failure_stub",&guards,field(&guards,0,b"failure_stub"))?;
+    add_value(&mut fields,b"normal_sha",&paths,field(&paths,0,b"normal_sha"))?;
+    add(&mut fields,b"failures",&imports,false)?;
+    add(&mut fields,b"reports",&reports,false)?;
+    add(&mut fields,b"modules",&proofs,false)?;
+    object(&fields)
+}
+
+pub fn receipt(records: &[u8], source: &[u8], sites: &[u8]) -> Option<Vec<u8>> {
+    if records.len() == 0 || source.len() == 0 || sites.len() == 0 { return None; }
+    let reports = checked(&records)?;
+    let data = checked(&sites)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() == 0 { return None; }
+    let typed = field(&reports,0,b"typed");
+    let linked = field(&reports,0,b"linked");
+    let source_digest = hex(&source);
+    let sites_digest = hex(&sites);
+    let mut domains: Vec<u8> = vec_new();
+    add_value(&mut domains,b"linked",&reports,field(&reports,linked,b"domain"))?;
+    add_value(&mut domains,b"typed",&reports,field(&reports,typed,b"domain"))?;
+    let conditions = object(&domains)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_unsigned(&mut fields,b"excluded_import_calls",rows.len() as u64)?;
+    add_value(&mut fields,b"typed_variants",&reports,field(&reports,typed,b"typed_variants"))?;
+    add_unsigned(&mut fields,b"guarded_entries",rows.len() as u64)?;
+    add(&mut fields,b"proof_sha256",&source_digest,true)?;
+    add(&mut fields,b"sites_sha256",&sites_digest,true)?;
+    add(&mut fields,b"theorem",b"Norito.Release.CallComposition.excluded",true)?;
+    add(&mut fields,b"domain",&conditions,false)?;
+    object(&fields)
+}

@@ -1,0 +1,516 @@
+// Run the validator's test cases.
+//
+//   core-cases run FILE...     check every case, one line for each failure
+//   core-cases emit FILE NAME  write the Core JSON of one base program
+//
+// A case file holds base programs in the notation of val_asm.mkt and cases
+// that change one of them:
+//
+//   base NAME            the lines up to `end` are a program
+//   case TITLE           starts a case, which runs to the next case or base
+//   from NAME            start from this base program
+//   (...                 a line that starts with ( or a space adds to the program
+//   each X a b c         repeat the case with {X} replaced by a, then b, then c
+//   - OLD                OLD occurs once in the program and is replaced by the
+//   + NEW                following + lines, or removed
+//   at PLACE             the lines after `;[PLACE` and before `;]PLACE` are
+//                        replaced by the following lines, which start with a space
+//   gen N TEXT           add N lines of TEXT with {i} counting from 0, {j} from 1
+//   < OLD                the same as - and + for the Core JSON
+//   > NEW
+//   expect MODE ok       MODE is full, partial, effects or profile (see main.mkt)
+//   expect MODE CODE TEXT    some diagnostic has this code and contains TEXT
+//   nth MODE K CODE TEXT     diagnostic K does
+//   count MODE N [TEXT]      there are exactly N diagnostics [containing TEXT]
+//   every MODE CODE TEXT     all diagnostics have this code and contain TEXT
+//   print TEXT           the listing contains TEXT
+//   line TEXT            a line of the listing is TEXT, apart from its indent
+//   omits TEXT           the listing does not contain TEXT
+//   summaries            each If, Switch and While prints on one line in a message
+//   kinds N WORDS        the properties of type N among copy drop linear handle
+//   checks N a b c       the refinements that type N's predicate depends on
+//   ; ...                a comment
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use std::bytes::equal;
+
+const NONE: usize = 1000000000;
+
+struct Tally { cases: usize, checks: usize, failed: usize }
+
+// ---- Text ------------------------------------------------------------------
+
+fn line_end(t: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < t.len() && t[at] != 10 { at += 1; }
+    at
+}
+
+fn starts(t: &[u8], at: usize, word: &[u8]) -> bool {
+    if t.len()-at < word.len() { return false; }
+    for i in 0usize..word.len() { if t[at+i] != word[i] { return false; } }
+    true
+}
+
+fn seek(t: &[u8], from: usize, word: &[u8]) -> usize {
+    let mut at = from;
+    while at+word.len() <= t.len() {
+        if starts(&t,at,&word) { return at; }
+        at += 1;
+    }
+    NONE
+}
+
+fn holds(t: &[u8], word: &[u8]) -> bool { seek(&t,0,&word) != NONE }
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc { core_types::put(&mut out,&text); }
+
+fn cut(t: &[u8], from: usize, to: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&t[from..to]);
+    out
+}
+
+fn number(t: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..t.len() { if t[i] < 48 || t[i] > 57 { return NONE; } n = n*10+(t[i]-48) as usize; }
+    n
+}
+
+// The end of word k of a line, and its start: words are separated by one
+// space, and `rest` is everything after k words.
+fn rest(t: &[u8], k: usize) -> usize {
+    let mut at = 0usize;
+    let mut left = k;
+    while left > 0 && at < t.len() {
+        while at < t.len() && t[at] != 32 { at += 1; }
+        if at < t.len() { at += 1; }
+        left -= 1;
+    }
+    at
+}
+fn word_end(t: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < t.len() && t[at] != 32 { at += 1; }
+    at
+}
+
+fn replace_all(t: &[u8], was: &[u8], new: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    while from < t.len() {
+        let at = seek(&t,from,&was);
+        if at == NONE { put(&mut out,&t[from..t.len()]); return out; }
+        put(&mut out,&t[from..at]);
+        put(&mut out,&new);
+        from = at+was.len();
+    }
+    out
+}
+
+// ---- Validation ------------------------------------------------------------
+
+fn verdict(p: &Image, mode: &[u8]) -> Vec<u8> uses alloc {
+    let mut v = val_types::start(&p);
+    if equal(&mode,b"profile") { val_profile::profile_01(&p,&mut v); }
+    else if equal(&mode,b"full") { val_items::validate(&p,&mut v,val_items::PLAIN); }
+    else if equal(&mode,b"effects") { val_items::validate(&p,&mut v,val_items::EFFECTS_02); }
+    else { assert equal(&mode,b"partial"); val_items::validate(&p,&mut v,val_items::PARTIAL); }
+    val_diag::render(&p,&v)
+}
+
+// Whether one diagnostic line has a code and a text.
+fn fits(line: &[u8], code: &[u8], text: &[u8]) -> bool {
+    starts(&line,0,b"error[") && starts(&line,6,&code) && holds(&line,&text)
+}
+
+fn report(t: &mut Tally, title: &[u8], what: &[u8], more: &[u8]) uses alloc, io {
+    t.failed += 1;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"FAILED ");
+    put(&mut out,&title);
+    put(&mut out,b": ");
+    put(&mut out,&what);
+    put(&mut out,b"\n");
+    put(&mut out,&more);
+    print_bytes(&out);
+}
+
+// expect, nth, count and every on the text of all diagnostics.
+fn judge(found: &[u8], line: &[u8]) -> bool {
+    let nth = starts(&line,0,b"nth ");
+    let count = starts(&line,0,b"count ");
+    let every = starts(&line,0,b"every ");
+    let a = rest(&line,2);
+    if starts(&line,0,b"expect ") && equal(&line[a..line.len()],b"ok") { return found.len() == 0; }
+    let b = rest(&line,3);
+    let c = rest(&line,4);
+    let wanted = if nth || count { number(&line[a..word_end(&line,a)]) } else { 0usize };
+    let code_at = if nth { b } else { a };
+    let text_at = if nth { c } else { b };
+    let mut at = 0usize;
+    let mut k = 0usize;
+    let mut hits = 0usize;
+    while at < found.len() {
+        let end = line_end(&found,at);
+        if count {
+            if holds(&found[at..end],&line[text_at..line.len()]) { hits += 1; }
+        } else if fits(&found[at..end],&line[code_at..word_end(&line,code_at)],&line[text_at..line.len()]) {
+            if !nth || k == wanted { hits += 1; }
+        }
+        k += 1;
+        at = end+1;
+    }
+    if count { hits == wanted } else if every { hits == k && k > 0 } else { hits > 0 }
+}
+
+fn has_line(listing: &[u8], text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < listing.len() {
+        let end = line_end(&listing,at);
+        while at < end && listing[at] == 32 { at += 1; }
+        if equal(&listing[at..end],&text) { return true; }
+        at = end+1;
+    }
+    false
+}
+
+fn summaries(p: &Image, listing: &[u8]) -> bool uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let mut controls = 0usize;
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        let body = get(&p,f,core_ids::FUNC_BODY);
+        if body == 0 { continue; }
+        for j in 0usize..len(&p,body-1) {
+            let s = item(&p,body-1,j);
+            let kind = tag(&p,get(&p,s,core_ids::STMT_KIND));
+            let mut start: Vec<u8> = vec_new();
+            put(&mut start,b"s");
+            core_types::put_number(get(&p,s,core_ids::STMT_SITE),&mut start);
+            if kind == core_ids::STMTKIND_IF { put(&mut start,b": if "); }
+            else if kind == core_ids::STMTKIND_SWITCH { put(&mut start,b": switch "); }
+            else if kind == core_ids::STMTKIND_WHILE { put(&mut start,b": while "); }
+            else { continue; }
+            let mut row: Vec<u8> = vec_new();
+            val_print::put_stmt(&p,get(&p,f,core_ids::FUNC_LOCALS),s,&mut row);
+            if !starts(&row,0,&start) || !holds(&row,b"{ \xe2\x80\xa6 }") || holds(&row,b"\n") || holds(&listing,&row) { return false; }
+            controls += 1;
+        }
+    }
+    controls > 0
+}
+
+// The properties of a type definition, in the order of the directive.
+fn kinds(p: &mut Image, line: &[u8]) -> bool uses alloc {
+    let a = rest(&line,1);
+    let b = rest(&line,2);
+    let n = number(&line[a..word_end(&line,a)]);
+    let def = item(&p,get(&p,p.root,core_ids::PROGRAM_TYPES),n);
+    let form = tag(&p,def);
+    let kind = if form == core_ids::TYPEDEF_STRUCT { core_ids::TY_STRUCT } else if form == core_ids::TYPEDEF_ENUM { core_ids::TY_ENUM } else { core_ids::TY_REFINED };
+    let ty = core_types::ty_one(&mut p,kind,n as u64);
+    let v = val_types::start(&p);
+    let mut found: Vec<u8> = vec_new();
+    if val_types::is_copy(&p,&v,ty) { put(&mut found,b"copy "); }
+    if val_types::needs_drop(&p,&v,ty) { put(&mut found,b"drop "); }
+    if val_types::is_linear(&p,&v,ty) { put(&mut found,b"linear "); }
+    if val_types::contains_handle(&p,&v,ty,1000000) { put(&mut found,b"handle "); }
+    let size = found.len();
+    let end = if size == 0 { 0usize } else { size-1 };
+    equal(&found[0usize..end],&line[b..line.len()])
+}
+
+fn checks(p: &Image, line: &[u8]) -> bool uses alloc {
+    let a = rest(&line,1);
+    let n = number(&line[a..word_end(&line,a)]);
+    let g = val_graph::predicate_dependencies(&p);
+    let mut found: Vec<u8> = vec_new();
+    for k in g.starts[n]..g.starts[n+1] {
+        put(&mut found,b" ");
+        core_types::put_number(g.edges[k] as u64,&mut found);
+    }
+    equal(&found,&line[word_end(&line,a)..line.len()])
+}
+
+// ---- Cases -----------------------------------------------------------------
+
+// Replace the one occurrence of a text. Empty when it occurs 0 or 2 times.
+fn edit(t: &[u8], was: &[u8], new: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let at = seek(&t,0,&was);
+    if at == NONE || seek(&t,at+1,&was) != NONE { return out; }
+    put(&mut out,&t[0usize..at]);
+    put(&mut out,&new);
+    put(&mut out,&t[at+was.len()..t.len()]);
+    out
+}
+
+// Replace the lines between two marks.
+fn fill(t: &[u8], name: &[u8], new: &[u8]) -> Vec<u8> uses alloc {
+    let mut open: Vec<u8> = vec_new();
+    put(&mut open,b";[");
+    put(&mut open,&name);
+    put(&mut open,b"\n");
+    let mut shut: Vec<u8> = vec_new();
+    put(&mut shut,b";]");
+    put(&mut shut,&name);
+    let mut out: Vec<u8> = vec_new();
+    let from = seek(&t,0,&open);
+    let to = seek(&t,0,&shut);
+    if from == NONE || to == NONE { return out; }
+    put(&mut out,&t[0usize..from+open.len()]);
+    put(&mut out,&new);
+    put(&mut out,&t[to..t.len()]);
+    out
+}
+
+// Join the lines that follow and start with a mark, without the mark. A plus
+// or an angle bracket is followed by one space.
+fn block(c: &[u8], from: usize, mark: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = from;
+    while at < c.len() && c[at] == mark {
+        let end = line_end(&c,at);
+        if at > from { put(&mut out,b"\n"); }
+        let skip = if mark == 32 || end == at+1 { 1usize } else { 2usize };
+        put(&mut out,&c[at+skip..end]);
+        at = end+1;
+    }
+    out
+}
+
+fn apply(t: &[u8], line: &[u8], new: &[u8], one: bool) -> Vec<u8> uses alloc {
+    if one { return edit(&t,&line[2usize..line.len()],&new); }
+    fill(&t,&line[3usize..line.len()],&new)
+}
+
+fn generate(t: &mut Vec<u8>, size: usize, text: &[u8]) uses alloc {
+    for i in 0usize..size {
+        let mut a: Vec<u8> = vec_new();
+        let mut b: Vec<u8> = vec_new();
+        core_types::put_number(i as u64,&mut a);
+        core_types::put_number((i+1) as u64,&mut b);
+        let half = replace_all(&text,b"{i}",&a);
+        let whole = replace_all(&half,b"{j}",&b);
+        put(&mut t,&whole);
+        put(&mut t,b"\n");
+    }
+}
+
+// The base program (or, with json set, the Core JSON) after the changes of
+// a case from one offset on. None when a change does not apply. Each change
+// builds a new text, so the changes recurse.
+fn change(base: &[u8], c: &[u8], from: usize, json: bool, tally: &mut Tally, fuel: usize) -> Option<Vec<u8>> uses alloc, io
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut t: Vec<u8> = vec_new();
+    put(&mut t,&base);
+    let mut at = from;
+    while at < c.len() {
+        let end = line_end(&c,at);
+        let line = cut(&c,at,end);
+        at = end+1;
+        let one = if json { starts(&line,0,b"< ") } else { starts(&line,0,b"- ") };
+        if one || (!json && starts(&line,0,b"at ")) {
+            let mark = if !one { 32u8 } else if json { 62u8 } else { 43u8 };
+            let new = block(&c,at,mark);
+            let next = apply(&t,&line,&new,one);
+            if next.len() == 0 { report(&mut tally,&c[5usize..line_end(&c,0)],b"no single place for this change",&line); return None; }
+            while at < c.len() && c[at] == mark { at = line_end(&c,at)+1; }
+            return change(&next,&c,at,json,&mut tally,fuel-1);
+        }
+        if !json && starts(&line,0,b"gen ") {
+            let a = rest(&line,1);
+            generate(&mut t,number(&line[a..word_end(&line,a)]),&line[rest(&line,2)..line.len()]);
+        } else if !json && (starts(&line,0,b"(") || starts(&line,0,b" ")) {
+            put(&mut t,&line);
+            put(&mut t,b"\n");
+        }
+    }
+    Some(t)
+}
+
+fn assembled(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut a = val_asm::parse(&text)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&a.out);
+    Some(out)
+}
+
+// One case after its {X} are replaced, and its base program.
+fn one(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally) -> Option<()> uses alloc, io {
+    tally.cases += 1;
+    let mut title: Vec<u8> = vec_new();
+    put(&mut title,&c[5usize..line_end(&c,0)]);
+    let text = change(&base,&c,0,false,&mut tally,64)?;
+    let core = assembled(&text)?;
+    let json = change(&core,&c,0,true,&mut tally,64)?;
+    let mut p = image::decode(&s,ty,&json)?;
+    let back = image::encode(&s,ty,&p,p.root)?;
+    if !equal(&back,&json) { report(&mut tally,&title,b"the JSON does not survive a round trip",b""); }
+    let mut listing: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < c.len() {
+        let end = line_end(&c,at);
+        let line = cut(&c,at,end);
+        let shows = starts(&line,0,b"print ") || starts(&line,0,b"line ") || starts(&line,0,b"omits ") || equal(&line,b"summaries");
+        if shows && listing.len() == 0 { let printed = val_print::print_program(&p); put(&mut listing,&printed); }
+        let text_at = rest(&line,1);
+        if starts(&line,0,b"expect ") || starts(&line,0,b"nth ") || starts(&line,0,b"count ") || starts(&line,0,b"every ") {
+            tally.checks += 1;
+            let found = verdict(&p,&line[text_at..word_end(&line,text_at)]);
+            if !judge(&found,&line) { report(&mut tally,&title,&line,&found); }
+        } else if shows {
+            tally.checks += 1;
+            let good = if starts(&line,0,b"print ") { holds(&listing,&line[text_at..line.len()]) }
+                else if starts(&line,0,b"line ") { has_line(&listing,&line[text_at..line.len()]) }
+                else if starts(&line,0,b"omits ") { !holds(&listing,&line[text_at..line.len()]) }
+                else { summaries(&p,&listing) };
+            if !good { report(&mut tally,&title,&line,&listing); }
+        } else if starts(&line,0,b"kinds ") {
+            tally.checks += 1;
+            if !kinds(&mut p,&line) { report(&mut tally,&title,&line,b""); }
+        } else if starts(&line,0,b"checks ") {
+            tally.checks += 1;
+            if !checks(&p,&line) { report(&mut tally,&title,&line,b""); }
+        } else if !known(&line) { report(&mut tally,&title,b"unknown line",&line); }
+        at = end+1;
+    }
+    Some(())
+}
+
+// The lines of a case that `change` or `cases` reads.
+fn known(line: &[u8]) -> bool {
+    if line.len() == 0 { return true; }
+    let c = line[0];
+    if c == 40 || c == 32 || c == 59 || c == 45 || c == 43 || c == 60 || c == 62 { return true; }
+    starts(&line,0,b"case ") || starts(&line,0,b"from ") || starts(&line,0,b"each ") || starts(&line,0,b"at ") || starts(&line,0,b"gen ")
+}
+
+// Expand the first `each` line that is left, or run the case.
+fn expand(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally, fuel: usize) uses alloc, io
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut at = 0usize;
+    while at < c.len() && !starts(&c,at,b"each ") { at = line_end(&c,at)+1; }
+    if at >= c.len() {
+        match one(&s,ty,&base,&c,&mut tally) {
+            Some(_) => {},
+            None => { report(&mut tally,&c[5usize..line_end(&c,0)],b"the case could not be built",b""); },
+        }
+        return;
+    }
+    let end = line_end(&c,at);
+    let line = cut(&c,at,end);
+    let n = rest(&line,1);
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name,b"{");
+    put(&mut name,&line[n..word_end(&line,n)]);
+    put(&mut name,b"}");
+    let mut left: Vec<u8> = vec_new();
+    put(&mut left,&c[0usize..at]);
+    if end < c.len() { put(&mut left,&c[end+1..c.len()]); }
+    let mut v = rest(&line,2);
+    while v < line.len() {
+        let to = word_end(&line,v);
+        let b = replace_all(&base,&name,&line[v..to]);
+        let d = replace_all(&left,&name,&line[v..to]);
+        expand(&s,ty,&b,&d,&mut tally,fuel-1);
+        v = to+1;
+    }
+}
+
+// The body of a base program as an offset. Its end is the line `end`.
+fn base_at(t: &[u8], name: &[u8]) -> usize {
+    let mut at = 0usize;
+    while at < t.len() {
+        let end = line_end(&t,at);
+        if starts(&t,at,b"base ") && equal(&t[at+5..end],&name) { return end+1; }
+        at = end+1;
+    }
+    NONE
+}
+
+fn base_end(t: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < t.len() && !(starts(&t,at,b"end\n")) { at = line_end(&t,at)+1; }
+    if at > t.len() { t.len() } else { at }
+}
+
+fn cases(s: &wire::Layout, ty: wire::Type, t: &[u8], tally: &mut Tally) uses alloc, io {
+    let mut at = 0usize;
+    while at < t.len() {
+        let end = line_end(&t,at);
+        if starts(&t,at,b"base ") { at = base_end(&t,end+1)+4; continue; }
+        if !starts(&t,at,b"case ") {
+            if end > at && t[at] != 59 { report(&mut tally,&t[at..end],b"a line outside any case",b""); }
+            at = end+1;
+            continue;
+        }
+        let mut stop = end+1;
+        let mut from = NONE;
+        while stop < t.len() && !starts(&t,stop,b"case ") && !starts(&t,stop,b"base ") {
+            let line = line_end(&t,stop);
+            if starts(&t,stop,b"from ") {
+                from = base_at(&t,&t[stop+5..line]);
+                if from == NONE { report(&mut tally,&t[at+5..end],b"no such base",b""); }
+            }
+            stop = line+1;
+        }
+        if stop > t.len() { stop = t.len(); }
+        if from == NONE { expand(&s,ty,b"",&t[at..stop],&mut tally,8); }
+        else { expand(&s,ty,&t[from..base_end(&t,from)],&t[at..stop],&mut tally,8); }
+        at = stop;
+    }
+}
+
+fn load(k: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = std::file_args::path_argument(k)?;
+    match std::file_snapshot::read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    if equal(&mode,b"emit") {
+        let t = load(2)?;
+        let name = std::file_args::path_argument(3)?;
+        let from = base_at(&t,&name);
+        if from == NONE { return None; }
+        let json = assembled(&t[from..base_end(&t,from)])?;
+        print_bytes(&json);
+        print_bytes(b"\n");
+        return Some(());
+    }
+    if !equal(&mode,b"run") { return None; }
+    let mut tally = Tally { cases: 0, checks: 0, failed: 0 };
+    let mut k = 2usize;
+    let mut tail = [0u8;1];
+    while os_arg(k,&mut tail) != -2 {
+        let t = load(k)?;
+        cases(&s,ty,&t,&mut tally);
+        k += 1;
+    }
+    print_uint(tally.cases as u64);
+    print_str(" cases, ");
+    print_uint(tally.checks as u64);
+    print_str(" checks, ");
+    print_uint(tally.failed as u64);
+    print_str(" failed\n");
+    if tally.failed == 0 && tally.cases > 0 { Some(()) } else { None }
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"core-cases: refused\n"); assert false; },
+    }
+}

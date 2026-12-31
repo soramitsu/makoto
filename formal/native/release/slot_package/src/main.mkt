@@ -1,0 +1,986 @@
+mod stores;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_array::unique_by_string;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::sha256::hex;
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    std::json_text::compact(&data)
+}
+
+fn text(d: &[u8], r: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,r,&key))
+}
+
+fn num(d: &[u8], r: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,r,&key))
+}
+
+fn compare(d: &[u8], r: usize, key: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    let claimed = text(&d,r,&key)?;
+    if !equal(&claimed,&actual) { return None; }
+    Some(())
+}
+
+fn identify(d: &[u8], pos: usize, base: &[u8]) -> Option<()> uses alloc {
+    let value = encoded(&d,pos)?;
+    let observed = sorted_ascii(&value)?;
+    let expected = sorted_ascii(&base)?;
+    if !equal(&observed,&expected) { return None; }
+    Some(())
+}
+
+fn attr(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    add(&mut fields,&key,&value,false)
+}
+
+fn file_hash(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&file)?;
+    let digest = hex(&data);
+    copy(&digest)
+}
+
+fn print_receipt(out: &mut Writer, fields: &[u8]) -> Option<()> uses alloc {
+    let record = object(&fields)?;
+    let pretty = std::json_text::indented(&record,2)?;
+    put(&mut out,b"\n");
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn generation(report: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&report,0,b"proof_directory");
+    if p == report.len() { return copy(b"."); }
+    let name = string(&report,p)?;
+    if equal(&name,b".") { return Some(name); }
+    let base = std::path::file_name(&name)?;
+    if !equal(&name,&base) || !starts_with(&name,b"proofs-") || find(&name,b"\n",0) < name.len() { return None; }
+    Some(name)
+}
+
+fn guard_archive() -> Option<Vec<u8>> uses alloc,fs {
+    let report = json(b"archive/guards.json")?;
+    let hash = file_hash(b"image")?;
+    compare(&report,0,b"image_sha256",&hash)?;
+    generation(&report)
+}
+
+// Read the certified window names and numeric parameters directly from
+// the checked declarations. Keep their order for the conjunction proof.
+fn window(out: &mut Writer, line: &[u8], simple: bool, comma: bool) -> Option<bool> uses alloc {
+    if !starts_with(&line,b"theorem ") { return Some(false); }
+    let pattern: Vec<u8> = if simple {
+        if starts_with(&line,b"theorem separated") {
+            copy(b"theorem separated@w@ : (@w@).all (fun r => fits @d@ r && misses @d@ r)")?
+        } else {
+            copy(b"theorem safe@w@ : @w@.all (fun r => fits @d@ r && misses @d@ r)")?
+        }
+    } else {
+        copy(b"theorem safe_@w@ : @w@.all (safe @d@ @d@ (-@d@))")?
+    };
+    let hit = std::byte_pattern::search(&line,&pattern,0)?;
+    if hit.start != 0 || hit.end == 0 { return Some(false); }
+    if hit.captures.len() < 4 { return None; }
+    let label = std::json_string::encode(&hit.captures[1])?;
+    let frame = std::decimal::parse_u64(&hit.captures[2])?;
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"[");
+    put(&mut out,&label);
+    put(&mut out,b",");
+    number(&mut out,frame);
+    if !simple {
+        put(&mut out,b",");
+        number(&mut out,std::decimal::parse_u64(&hit.captures[3])?);
+    }
+    put(&mut out,b"]");
+    Some(true)
+}
+
+fn windows(source: &[u8], simple: bool) -> Option<Vec<u8>> uses alloc {
+    let mut cursor = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    while cursor < source.len() decreases source.len()-cursor {
+        let span = std::byte_fields::line(&source,cursor)?;
+        if span.start > span.end || span.end > source.len() { return None; }
+        let matched = window(&mut out,&source[span.start..span.end],simple,comma)?;
+        if matched { comma = true; }
+        cursor = span.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn cases(d: &[u8], simple: bool) -> Option<usize> uses alloc {
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    if simple { return Some(entries.len()); }
+    let mut n = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = field(&d,entries[i],b"cases");
+        let k = if p == d.len() { 1usize } else { count(&d,p)? };
+        if k > 67108864 || n > 67108864 { return None; }
+        n = n+k;
+    }
+    Some(n)
+}
+
+fn update_loans(out: &mut Writer, d: &[u8], manifest: &[u8]) -> Option<()> uses alloc {
+    let updates = array_offsets(&d,field(&d,0,b"updates"))?;
+    let sites = array_offsets(&d,field(&d,0,b"sites"))?;
+    if updates.len() == 0 { return None; }
+    for i in 0usize..updates.len() {
+        if i >= updates.len() { return None; }
+        let r = updates[i];
+        let name = text(&d,r,b"routine")?;
+        let plan = unique_by_string(&manifest,field(&manifest,0,b"entries"),b"name",&name)?;
+        compare(&manifest,plan,b"group",b"update")?;
+        let tag = digits(num(&manifest,plan,b"start")?)?;
+        let scope = concat(b"GroupUpdate",&tag)?;
+        let mut calls = writer();
+        put(&mut calls,b"[");
+        let mut found = false;
+        for j in 0usize..sites.len() {
+            if j >= sites.len() { return None; }
+            let owner = text(&d,sites[j],b"caller")?;
+            if equal(&owner,&name) {
+                if found { put(&mut calls,b","); }
+                put_json(&mut calls,&d,sites[j])?;
+                found = true;
+            }
+        }
+        if !found { return None; }
+        put(&mut calls,b"]");
+        let selected = finish(calls)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"kind",b"update",true)?;
+        add_value(&mut fields,b"row",&d,r)?;
+        add(&mut fields,b"scope",&scope,true)?;
+        add(&mut fields,b"sites",&selected,false)?;
+        let row = object(&fields)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    Some(())
+}
+
+fn guard_manifest() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"guards/bodies/package-guards.json")?;
+    let image = file_hash(b"image")?;
+    compare(&d,0,b"image_sha256",&image)?;
+    let artifact = file_hash(b"guards/bodies/PackageGuardBodies.lean")?;
+    compare(&d,0,b"source_sha256",&artifact)?;
+    Some(d)
+}
+
+fn guard_loans() -> Option<Vec<u8>> uses alloc,fs {
+    let manifest = guard_manifest()?;
+    let img = text(&manifest,0,b"image_sha256")?;
+    let hashes = field(&manifest,0,b"group_reports_sha256");
+    let groups = json(b"release/guard_bodies/groups.json")?;
+    let rows = array_offsets(&groups,0)?;
+    if rows.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let key = string(&groups,item(&groups,r,0))?;
+        let namespace = string(&groups,item(&groups,r,1))?;
+        let report = string(&groups,item(&groups,r,2))?;
+        let base = concat(b"guards/",&key)?;
+        let prefix = concat(&base,b"/")?;
+        let path = concat(&prefix,&report)?;
+        let raw = read(&path)?;
+        let hash = hex(&raw);
+        compare(&manifest,hashes,&key,&hash)?;
+        let d = std::json_text::compact(&raw)?;
+        compare(&d,0,b"image_sha256",&img)?;
+        if i != 0 { put(&mut out,b","); }
+        if equal(&key,b"update") {
+            update_loans(&mut out,&d,&manifest)?;
+        } else {
+            let filename = string(&groups,item(&groups,r,3))?;
+            let checksum = string(&groups,item(&groups,r,4))?;
+            let file = concat(&prefix,&filename)?;
+            let source = read(&file)?;
+            let actual = hex(&source);
+            compare(&d,0,&checksum,&actual)?;
+            let simple = equal(&key,b"frame") || equal(&key,b"units") || equal(&key,b"sha_fixtures");
+            let observed = windows(&source,simple)?;
+            let expected = cases(&d,simple)?;
+            if expected == 0 || count(&observed,0)? != expected { return None; }
+            let scope = concat(b"Group",&namespace)?;
+            let mut fields: Vec<u8> = vec_new();
+            attr(&mut fields,b"expected",expected as u64)?;
+            add(&mut fields,b"kind",&key,true)?;
+            add(&mut fields,b"scope",&scope,true)?;
+            add(&mut fields,b"windows",&observed,false)?;
+            let record = object(&fields)?;
+            put(&mut out,&record);
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn claims_list(labels: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut cursor = 0usize;
+    while cursor < labels.len() decreases labels.len()-cursor {
+        let part = std::byte_fields::line(&labels,cursor)?;
+        if part.start >= part.end || part.end > labels.len() { return None; }
+        let name = std::json_string::encode(&labels[part.start..part.end])?;
+        if cursor != 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        cursor = part.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn loan_result() -> Option<Vec<u8>> uses alloc,fs {
+    let observations = guard_loans()?;
+    let submitted = read(b"observations")?;
+    if !equal(&submitted,&observations) { return None; }
+    let packet = json(b"generated")?;
+    let original = text(&packet,0,b"source")?;
+    let artifact = read(b"out/SavedLinkBodyLoans.lean")?;
+    if !equal(&artifact,&original) { return None; }
+    let checksum = hex(&artifact);
+    let labels = text(&packet,0,b"claims")?;
+    let claims = claims_list(&labels)?;
+    let manifest = guard_manifest()?;
+    let entries = array_offsets(&manifest,field(&manifest,0,b"entries"))?;
+    let mut names = writer();
+    put(&mut names,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i != 0 { put(&mut names,b","); }
+        put_json(&mut names,&manifest,field(&manifest,entries[i],b"name"))?;
+    }
+    put(&mut names,b"]");
+    let routines = finish(names)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"image_sha256",&manifest,field(&manifest,0,b"image_sha256"))?;
+    add_value(&mut fields,b"guard_module_sha256",&manifest,field(&manifest,0,b"source_sha256"))?;
+    add(&mut fields,b"proof_sha256",&checksum,true)?;
+    add(&mut fields,b"routines",&routines,false)?;
+    add(&mut fields,b"claims",&claims,false)?;
+    let mut out = writer();
+    number(&mut out,entries.len() as u64);
+    put(&mut out,b" ");
+    number(&mut out,count(&claims,0)? as u64);
+    print_receipt(&mut out,&fields)?;
+    finish(out)
+}
+
+// Bind both selected compressors to Core and the original Mach-O file.
+fn compressor_jobs() -> Option<Vec<u8>> uses alloc,fs {
+    let ranges = json(b"ranges")?;
+    let core = json(b"core")?;
+    let symbols = array_offsets(&core,field(&core,0,b"fns"))?;
+    let table = array_offsets(&ranges,0)?;
+    let mut out = writer();
+    for which in 0usize..2usize {
+        let width = if which == 0 { 32u64 } else { 64u64 };
+        let mut found = false;
+        for i in 0usize..table.len() {
+            if i >= table.len() { return None; }
+            let r = table[i];
+            let index = unsigned(&ranges,item(&ranges,r,0))?;
+            if index >= symbols.len() as u64 { return None; }
+            let fid = index as usize;
+            if fid >= symbols.len() { return None; }
+            let pair = field(&core,symbols[fid],b"name");
+            let name = text(&core,pair,b"name")?;
+            if !equal(&name,b"compress") { continue; }
+            let module_name = text(&core,pair,b"module")?;
+            if which == 0 {
+                if !equal(&module_name,b"sha2") { continue; }
+            } else if !equal(&module_name,b"sha512") { continue; }
+            if found { return None; }
+            let pc = unsigned(&ranges,item(&ranges,r,1))?;
+            let offset = unsigned(&ranges,item(&ranges,r,2))?;
+            let size = unsigned(&ranges,item(&ranges,r,3))?;
+            if size == 0 || size%4 != 0 || offset%4 != 0 || pc%4 != 0 { return None; }
+            let mut fields: Vec<u8> = vec_new();
+            attr(&mut fields,b"start",pc)?;
+            add(&mut fields,b"module",&module_name,true)?;
+            let data = object(&fields)?;
+            number(&mut out,width);
+            put(&mut out,b" ");
+            number(&mut out,offset/4);
+            put(&mut out,b" ");
+            number(&mut out,size/4);
+            put(&mut out,b" ");
+            put(&mut out,&data);
+            put(&mut out,b"\n");
+            found = true;
+        }
+        if !found { return None; }
+    }
+    finish(out)
+}
+
+fn module_hash(name: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if !std::lean_tokens::identifier(&name,false) { return None; }
+    let path = concat(b"out/",&name)?;
+    let file = concat(&path,b".lean")?;
+    let actual = read(&file)?;
+    if !equal(&actual,&source) { return None; }
+    let hash = hex(&actual);
+    copy(&hash)
+}
+
+fn module_models() -> Option<Vec<u8>> uses alloc,fs {
+    let definition = json(b"release/slot_package/models.json")?;
+    let models = array_offsets(&definition,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..models.len() {
+        if i >= models.len() { return None; }
+        let r = models[i];
+        let name = string(&definition,item(&definition,r,0))?;
+        let filename = string(&definition,item(&definition,r,1))?;
+        let path = concat(b"release/",&filename)?;
+        let body = read(&path)?;
+        let digest = module_hash(&name,&body)?;
+        add(&mut fields,&name,&digest,true)?;
+    }
+    let mutation = file_hash(b"out/ShaMutationBytes.lean")?;
+    add(&mut fields,b"ShaMutationBytes",&mutation,true)?;
+    object(&fields)
+}
+
+// Only contiguous checkpoint names derived from the known state width
+// may appear in a compile request.
+fn check_packet(packet: &[u8], width: u64, publish: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let tag = digits(width)?;
+    let file = concat(b"code-",&tag)?;
+    let raw = read(&file)?;
+    let digest = hex(&raw);
+    let path = concat(b"metadata-",&tag)?;
+    let metadata = json(&path)?;
+    let module_name = text(&metadata,0,b"module")?;
+    let expected = if width == 32 { equal(&module_name,b"sha2") } else { equal(&module_name,b"sha512") };
+    let row = item(&packet,0,6);
+    if !expected || width != num(&packet,row,b"state_bytes")? ||
+       num(&packet,row,b"start")? != num(&metadata,0,b"start")? { return None; }
+    compare(&packet,row,b"machine_sha256",&digest)?;
+    let target = concat(b"ShaSlot",&tag)?;
+    let base = concat(&target,b"Base")?;
+    let candidate = string(&packet,item(&packet,0,3))?;
+    let actual = string(&packet,item(&packet,0,0))?;
+    if !equal(&candidate,&target) || !equal(&actual,&base) { return None; }
+    let theorem = concat(&target,b".preservesSpill")?;
+    compare(&packet,row,b"theorem",&theorem)?;
+    let parts = array_offsets(&packet,item(&packet,0,2))?;
+    if parts.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    if publish {
+        let source = string(&packet,item(&packet,0,1))?;
+        let checksum = module_hash(&base,&source)?;
+        add(&mut fields,&base,&checksum,true)?;
+    }
+    let prefix = concat(&target,b"Part")?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let r = parts[i];
+        let suffix = digits(i as u64)?;
+        let name = concat(&prefix,&suffix)?;
+        let observed = string(&packet,item(&packet,r,0))?;
+        if !equal(&name,&observed) { return None; }
+        if publish {
+            let source = string(&packet,item(&packet,r,1))?;
+            let checksum = module_hash(&name,&source)?;
+            add(&mut fields,&name,&checksum,true)?;
+        }
+    }
+    if !publish { return digits(parts.len() as u64); }
+    let final_source = string(&packet,item(&packet,0,4))?;
+    let checksum = module_hash(&target,&final_source)?;
+    let checkpoints = object(&fields)?;
+    let mut patch: Vec<u8> = vec_new();
+    add(&mut patch,b"source_sha256",&checksum,true)?;
+    add(&mut patch,b"checkpoint_modules",&checkpoints,false)?;
+    let changes = object(&patch)?;
+    let record = encoded(&packet,row)?;
+    overlay(&record,&changes)
+}
+
+fn compressor_parts() -> Option<Vec<u8>> uses alloc,fs {
+    let packet = json(b"packet")?;
+    let width = num(&packet,item(&packet,0,6),b"state_bytes")?;
+    if width != 32 && width != 64 { return None; }
+    check_packet(&packet,width,false)
+}
+
+fn compressor_result() -> Option<Vec<u8>> uses alloc,fs {
+    let submitted = read(b"jobs")?;
+    let plan = compressor_jobs()?;
+    if !equal(&submitted,&plan) { return None; }
+    let mut models = module_models()?;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let width = if i == 0 { 32u64 } else { 64u64 };
+        let suffix = digits(width)?;
+        let file = concat(b"packet-",&suffix)?;
+        let packet = json(&file)?;
+        let row = check_packet(&packet,width,true)?;
+        let checkpoints = encoded(&row,field(&row,0,b"checkpoint_modules"))?;
+        let merged = overlay(&models,&checkpoints)?;
+        models = merged;
+        if i == 0 { add(&mut entries,b"sha2::compress",&row,false)?; }
+        else { add(&mut entries,b"sha512::compress",&row,false)?; }
+    }
+    let observations = object(&entries)?;
+    let image = file_hash(b"image")?;
+    let core = file_hash(b"core")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    add(&mut fields,b"core_sha256",&core,true)?;
+    add(&mut fields,b"models",&models,false)?;
+    add(&mut fields,b"entries",&observations,false)?;
+    let mut out = writer();
+    put(&mut out,b"2 SHA compressors");
+    print_receipt(&mut out,&fields)?;
+    finish(out)
+}
+
+
+// Reports use either the exact package Core or emit-core's output with
+// one final newline. Permit those two identities and reject a second LF.
+struct Inputs {
+    image: Vec<u8>,
+    raw: Vec<u8>,
+    canonical: Vec<u8>,
+    printed: Vec<u8>,
+}
+
+fn identities() -> Option<Inputs> uses alloc,fs {
+    let image = file_hash(b"image")?;
+    let core = read(b"core")?;
+    let raw = hex(&core);
+    let mut end = core.len();
+    if end > 0 && core[end-1] == 10 { end = end-1; }
+    if end == 0 || end > core.len() || core[end-1] == 10 { return None; }
+    let plain = hex(&core[0..end]);
+    let printed = concat(&core[0..end],b"\n")?;
+    let other = hex(&printed);
+    Some(Inputs { image:image,raw:copy(&raw)?,canonical:copy(&plain)?,printed:copy(&other)? })
+}
+
+fn check_identity(d: &[u8], inputs: &Inputs, required: bool) -> Option<()> uses alloc {
+    compare(&d,0,b"image_sha256",&inputs.image)?;
+    let p = field(&d,0,b"core_sha256");
+    if p == d.len() && !required { return Some(()); }
+    let id = string(&d,p)?;
+    if !equal(&id,&inputs.canonical) && !equal(&id,&inputs.printed) { return None; }
+    Some(())
+}
+
+fn check_file(d: &[u8], pos: usize, key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
+    let digest = file_hash(&file)?;
+    compare(&d,pos,&key,&digest)
+}
+
+struct Receipts {
+    reports: Vec<u8>,
+    hashes: Vec<u8>,
+    names: Vec<u8>,
+}
+
+fn load_reports(inputs: &Inputs) -> Option<Receipts> uses alloc,fs {
+    let names = json(b"release/slot_package/reports.json")?;
+    let rows = std::json_value::member_offsets(&names,0)?;
+    if rows.len() != 19 { return None; }
+    let mut reports = writer();
+    put(&mut reports,b"{");
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let relative = string(&names,rows[i].value)?;
+        let path = concat(b"out/",&relative)?;
+        let data = read(&path)?;
+        let hash = hex(&data);
+        let d = std::json_text::compact(&data)?;
+        check_identity(&d,&inputs,false)?;
+        add(&mut hashes,&relative,&hash,true)?;
+        if i != 0 { put(&mut reports,b","); }
+        put_json(&mut reports,&names,rows[i].key)?;
+        put(&mut reports,b":");
+        put(&mut reports,&d);
+    }
+    put(&mut reports,b"}");
+    Some(Receipts { reports:finish(reports)?,hashes:object(&hashes)?,names:names })
+}
+
+fn report(all: &Receipts, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&all.reports,field(&all.reports,0,&key))
+}
+
+fn receipt_hash(all: &Receipts, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = text(&all.names,0,&key)?;
+    text(&all.hashes,0,&name)
+}
+
+fn check_calls(all: &Receipts) -> Option<()> uses alloc,fs {
+    let direct = report(&all,b"direct")?;
+    check_file(&direct,0,b"package_proof_sha256",b"out/direct-qualified/AllLinkedStackWords.lean")?;
+    let joint = report(&all,b"joint_calls")?;
+    let hash = receipt_hash(&all,b"calls")?;
+    compare(&joint,0,b"source_receipt_sha256",&hash)?;
+    check_file(&joint,0,b"proof_sha256",b"out/calls-complete/joint/AllCallLoans.lean")?;
+    check_file(&joint,0,b"model_sha256",b"out/calls-complete/joint/SlotCallJoint.lean")?;
+    let calls = report(&all,b"calls")?;
+    if num(&joint,0,b"call_sites")? != num(&calls,0,b"call_sites")? ||
+        num(&joint,0,b"arguments")? != num(&calls,0,b"checked_arguments")? { return None; }
+    let arguments = report(&all,b"arguments")?;
+    let stores = field(&arguments,0,b"physical_stores");
+    check_file(&arguments,stores,b"proof_sha256",b"out/arguments-complete/ArgumentPhysicalStores.lean")?;
+    check_file(&arguments,stores,b"store_model_sha256",b"out/arguments-complete/SlotArgumentStore.lean")?;
+    check_file(&arguments,stores,b"byte_model_sha256",b"out/arguments-complete/StoreEffects.lean")
+}
+
+fn compressor_source(name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if !std::lean_tokens::identifier(&name,false) { return None; }
+    let stem = concat(b"out/compressor-physical/",&name)?;
+    let path = concat(&stem,b".lean")?;
+    read(&path)
+}
+
+fn compressor_models(all: &Receipts) -> Option<()> uses alloc,fs {
+    let d = report(&all,b"sha")?;
+    let models = field(&d,0,b"models");
+    let rows = std::json_value::member_offsets(&d,models)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i].key)?;
+        let content = compressor_source(&name)?;
+        let hash = hex(&content);
+        compare(&d,models,&name,&hash)?;
+    }
+    let entries = std::json_value::member_offsets(&d,field(&d,0,b"entries"))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i].value;
+        let theorem = text(&d,row,b"theorem")?;
+        let dot = find(&theorem,b".",0);
+        if dot >= theorem.len() || !equal(&theorem[dot..theorem.len()],b".preservesSpill") { return None; }
+        let name = copy(&theorem[0..dot])?;
+        let body = compressor_source(&name)?;
+        let digest = hex(&body);
+        compare(&d,row,b"source_sha256",&digest)?;
+        let prefix = concat(&name,b"Part")?;
+        let base = concat(&name,b"Base")?;
+        let mut checkpoints: Vec<u8> = vec_new();
+        add_value(&mut checkpoints,&base,&d,field(&d,models,&base))?;
+        let mut found = false;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let part = string(&d,rows[j].key)?;
+            if !starts_with(&part,&prefix) { continue; }
+            let import_line = concat(b"import ",&part)?;
+            if !std::byte_fields::contains_line(&body,&import_line) { return None; }
+            found = true;
+            add_value(&mut checkpoints,&part,&d,rows[j].value)?;
+        }
+        if !found { return None; }
+        let mut cursor = 0usize;
+        while cursor < body.len() decreases body.len()-cursor {
+            let line = std::byte_fields::line(&body,cursor)?;
+            if line.start > line.end || line.end > body.len() { return None; }
+            if starts_with(&body[line.start..line.end],b"import ") {
+                if line.end-line.start <= 7 { return None; }
+                let dep = copy(&body[line.start+7..line.end])?;
+                if !starts_with(&dep,&prefix) || field(&d,models,&dep) == d.len() { return None; }
+            }
+            cursor = line.next;
+        }
+        let required = object(&checkpoints)?;
+        identify(&d,field(&d,row,b"checkpoint_modules"),&required)?;
+    }
+    Some(())
+}
+
+fn scalar_source(directory: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let files = match std::directory::names(&directory,4096) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut selected: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if starts_with(&files[i],b"SlotScalar") && std::bytes::ends_with(&files[i],&suffix) {
+            if selected.len() != 0 { return None; }
+            selected = concat(&directory,&files[i])?;
+        }
+    }
+    file_hash(&selected)
+}
+
+fn scalar_models(all: &Receipts) -> Option<()> uses alloc,fs {
+    let d = report(&all,b"scalar")?;
+    let native = report(&all,b"scalar_physical")?;
+    let digest = receipt_hash(&all,b"scalar")?;
+    compare(&native,0,b"source_receipt_sha256",&digest)?;
+    let objects = field(&native,0,b"proofs");
+    let entries = std::json_value::member_offsets(&d,field(&d,0,b"entries"))?;
+    let proofs = std::json_value::member_offsets(&native,objects)?;
+    if entries.len() != proofs.len() { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&d,entries[i].key)?;
+        let row = entries[i].value;
+        let label = std::source_text::replace_all(&key,b"::",b"-")?;
+        let basename = std::path::file_name(&label)?;
+        if !equal(&basename,&label) || equal(&label,b".") || equal(&label,b"..") { return None; }
+        let path = concat(b"out/scalar-writers/",&label)?;
+        let dir = concat(&path,b"/")?;
+        let actual = scalar_source(&dir,b"Native.lean")?;
+        compare(&native,objects,&key,&actual)?;
+        let source = scalar_source(&dir,b"Proof.lean")?;
+        compare(&d,row,b"source_sha256",&source)?;
+        let joined = scalar_source(&dir,b"Spill.lean")?;
+        compare(&d,row,b"saved_bytes_sha256",&joined)?;
+        let file = concat(&dir,b"refutation.lrat")?;
+        let data = match std::file_snapshot::digest(&file,u64::MAX) { Ok(data) => data, Err(_) => { return None; }, };
+        compare(&d,row,b"lrat_sha256",&data.hash)?;
+    }
+    Some(())
+}
+
+fn release_binding() -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(b"release-report")?;
+    let manifest = std::json_text::compact(&raw)?;
+    let published = field(&manifest,0,b"native_a2");
+    let build = json(b"verified/build/build.json")?;
+    identify(&manifest,field(&manifest,0,b"build"),&build)?;
+    let image = read(b"image")?;
+    let file = read(b"verified/build/library.dylib")?;
+    if !equal(&image,&file) { return None; }
+    let digest = hex(&image);
+    compare(&manifest,published,b"image_sha256",&digest)?;
+    compare(&build,0,b"image_sha256",&digest)?;
+    let program = read(b"core")?;
+    let core = read(b"verified/source/norito.core")?;
+    let mut n = program.len();
+    if n > 0 && program[n-1] == 10 { n = n-1; }
+    if n == 0 || n > program.len() || program[n-1] == 10 || !equal(&core,&program[0..n]) { return None; }
+    let source = std::makoto_digest::v1(b"core",&core)?;
+    compare(&build,0,b"canonical_core",&source)?;
+    let artifact = read(b"verified/source/norito.ofuda")?;
+    let certificate = std::makoto_digest::v1(b"ofuda",&artifact)?;
+    compare(&manifest,published,b"source_certificate",&certificate)?;
+    compare(&build,0,b"source_certificate",&certificate)?;
+    let receipt = std::json_text::compact(&artifact)?;
+    let summary = field(&receipt,0,b"summary");
+    let recorded = encoded(&receipt,summary)?;
+    identify(&manifest,field(&manifest,0,b"source_obligations"),&recorded)?;
+    if !std::json_value::boolean(&manifest,field(&manifest,0,b"all_core_entries_checked"))? ||
+       num(&receipt,summary,b"open")? != 0 || num(&receipt,summary,b"assumed")? != 0 ||
+       num(&receipt,summary,b"total")? != num(&receipt,summary,b"proved")? { return None; }
+    let hash = hex(&raw);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"release_report_sha256",&hash,true)?;
+    add(&mut fields,b"image_sha256",&digest,true)?;
+    add(&mut fields,b"source_certificate",&certificate,true)?;
+    add(&mut fields,b"canonical_core",&source,true)?;
+    add(&mut fields,b"source_obligations",&recorded,false)?;
+    object(&fields)
+}
+
+fn labels() -> Option<Vec<u8>> uses alloc,fs {
+    let core = json(b"core")?;
+    let symbols = array_offsets(&core,field(&core,0,b"fns"))?;
+    let ranges = json(b"ranges")?;
+    let entries = array_offsets(&ranges,0)?;
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let index = unsigned(&ranges,item(&ranges,entries[i],0))?;
+        if index >= symbols.len() as u64 { return None; }
+        let fid = index as usize;
+        if fid >= symbols.len() { return None; }
+        let pair = field(&core,symbols[fid],b"name");
+        let module_name = text(&core,pair,b"module")?;
+        let function = text(&core,pair,b"name")?;
+        let scope = concat(&module_name,b"::")?;
+        let name = concat(&scope,&function)?;
+        let pc = digits(unsigned(&ranges,item(&ranges,entries[i],1))?)?;
+        add(&mut names,&pc,&name,true)?;
+    }
+    let helpers = json(b"symbols")?;
+    let start = unsigned(&helpers,item(&helpers,item(&helpers,0,0),0))?;
+    let pc = digits(start)?;
+    let cache = read(b"cache")?;
+    add(&mut names,&pc,&cache,true)?;
+    object(&names)
+}
+
+fn linked_entries(all: &Receipts, names: &[u8], group: &[u8]) -> Option<()> uses alloc,fs {
+    let image = read(b"image")?;
+    let d = report(&all,&group)?;
+    let rows = std::json_value::member_offsets(&d,field(&d,0,b"entries"))?;
+    let ranges = json(b"ranges")?;
+    let locations = array_offsets(&ranges,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i].value;
+        let key = string(&d,rows[i].key)?;
+        let pc = num(&d,r,b"start")?;
+        let label = digits(pc)?;
+        compare(&names,0,&label,&key)?;
+        let mut found = false;
+        for j in 0usize..locations.len() {
+            if j >= locations.len() { return None; }
+            let row = locations[j];
+            if unsigned(&ranges,item(&ranges,row,1))? != pc { continue; }
+            let offset = unsigned(&ranges,item(&ranges,row,2))?;
+            let size = unsigned(&ranges,item(&ranges,row,3))?;
+            if offset > 67108864 || size > 67108864 || size == 0 || found { return None; }
+            let start = offset as usize;
+            let stop = start+(size as usize);
+            if stop <= start || stop > image.len() { return None; }
+            let digest = hex(&image[start..stop]);
+            compare(&d,r,b"machine_sha256",&digest)?;
+            found = true;
+        }
+        if !found { return None; }
+    }
+    Some(())
+}
+
+fn guard_stores(all: &Receipts, raw: &[u64], image: &[u8]) -> Option<Vec<u64>> uses alloc,fs {
+    let guards = json(b"guards/bodies/package-guards.json")?;
+    compare(&guards,0,b"image_sha256",&image)?;
+    let hash = text(&guards,0,b"source_sha256")?;
+    let loans = report(&all,b"loans")?;
+    compare(&loans,0,b"guard_module_sha256",&hash)?;
+    stores::guarded(&guards,&raw)
+}
+
+fn direct_stores(all: &Receipts, stack: &[u8]) -> Option<Vec<u64>> uses alloc,fs {
+    let crc = report(&all,b"crc_result")?;
+    compare(&crc,0,b"symbol",b"_mk_crc64_xz_copy")?;
+    let helpers = json(b"symbols")?;
+    let code = string(&helpers,item(&helpers,item(&helpers,0,1),1))?;
+    if code.len()%8 != 0 || code.len()/8 == 0 || num(&crc,0,b"function_words")? != (code.len()/8) as u64 { return None; }
+    let raw = stores::collect(&stack,b"direct")?;
+    let kinds = field(&stack,0,b"store_kinds");
+    if num(&stack,kinds,b"indirect")? != raw.len() as u64 { return None; }
+    let keys = std::json_value::member_offsets(&stack,kinds)?;
+    let mut total = 0u64;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let n = unsigned(&stack,keys[i].value)?;
+        if total > u64::MAX-n { return None; }
+        total = total+n;
+    }
+    if total != num(&stack,0,b"instructions")? { return None; }
+    Some(raw)
+}
+
+// A store can have several independent justifications. Keep each group's
+// count, then take the union before comparing with the direct inventory.
+struct Coverage {
+    counts: Vec<u8>,
+    covered: Vec<u64>,
+    missing: Vec<u64>,
+}
+
+fn coverage(all: &Receipts, stack: &[u8], image: &[u8]) -> Option<Coverage> uses alloc,fs {
+    let raw = direct_stores(&all,&stack)?;
+    let groups = json(b"release/slot_package/groups.json")?;
+    let rows = std::json_value::member_offsets(&groups,0)?;
+    if rows.len() != 14 { return None; }
+    let mut covered: Vec<u64> = vec_new();
+    let mut counts: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&groups,rows[i].key)?;
+        let description = string(&groups,rows[i].value)?;
+        let group = if equal(&key,b"guards") { guard_stores(&all,&raw,&image)? } else {
+            let d = report(&all,&key)?;
+            stores::collect(&d,&key)?
+        };
+        attr(&mut counts,&description,group.len() as u64)?;
+        let merged = std::u64_set::union(&covered,&group)?;
+        covered = merged;
+    }
+    if !std::u64_set::is_subset(&covered,&raw) { return None; }
+    let missing = std::u64_set::difference(&raw,&covered)?;
+    Some(Coverage { counts:object(&counts)?,covered:covered,missing:missing })
+}
+
+fn list(words: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,words[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Routines {
+    records: Vec<u8>,
+    owners: usize,
+}
+
+fn routine_records(d: &[u8], names: &[u8], covered: &[u64]) -> Option<Routines> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"routines"))?;
+    let mut owners: Vec<u64> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let sites = stores::at(&d,r)?;
+        if sites.len() == 0 { continue; }
+        let pc = num(&d,r,b"start")?;
+        let key = digits(pc)?;
+        let p = field(&names,0,&key);
+        let label = if p == names.len() { concat(b"private_",&key)? } else { string(&names,p)? };
+        let remaining = std::u64_set::difference(&sites,&covered)?;
+        let saves = field(&d,r,b"owns_saved_lr");
+        if std::json_value::boolean(&d,saves)? {
+            let merged = std::u64_set::union(&owners,&remaining)?;
+            owners = merged;
+        }
+        let missing = list(&remaining)?;
+        let mut fields: Vec<u8> = vec_new();
+        attr(&mut fields,b"start",pc)?;
+        add(&mut fields,b"name",&label,true)?;
+        add_value(&mut fields,b"saves_lr",&d,saves)?;
+        attr(&mut fields,b"indirect_stores",sites.len() as u64)?;
+        add(&mut fields,b"remaining",&missing,false)?;
+        let row = object(&fields)?;
+        if comma { put(&mut out,b","); }
+        put(&mut out,&row);
+        comma = true;
+    }
+    put(&mut out,b"]");
+    Some(Routines { records:finish(out)?,owners:owners.len() })
+}
+
+fn summary() -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = identities()?;
+    let all = load_reports(&inputs)?;
+    check_calls(&all)?;
+    compressor_models(&all)?;
+    let names = labels()?;
+    linked_entries(&all,&names,b"arrays")?;
+    linked_entries(&all,&names,b"scalar")?;
+    linked_entries(&all,&names,b"sha")?;
+    let stack = report(&all,b"direct")?;
+    let totals = coverage(&all,&stack,&inputs.image)?;
+    let routines = routine_records(&stack,&names,&totals.covered)?;
+    let calls = report(&all,b"calls")?;
+    let joint = report(&all,b"joint_calls")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&inputs.image,true)?;
+    add(&mut fields,b"core_sha256",&inputs.raw,true)?;
+    add(&mut fields,b"canonical_core_sha256",&inputs.canonical,true)?;
+    add(&mut fields,b"emit_core_sha256",&inputs.printed,true)?;
+    attr(&mut fields,b"entries",num(&stack,0,b"entries")?)?;
+    attr(&mut fields,b"instructions",num(&stack,0,b"instructions")?)?;
+    add_value(&mut fields,b"store_word_counts",&stack,field(&stack,0,b"store_kinds"))?;
+    attr(&mut fields,b"abi_loan_arguments",num(&calls,0,b"checked_arguments")?)?;
+    attr(&mut fields,b"abi_loan_call_sites",num(&calls,0,b"call_sites")?)?;
+    add_value(&mut fields,b"unverified_fixed_abi_arguments",&calls,field(&calls,0,b"unverified_fixed_arguments"))?;
+    attr(&mut fields,b"calls_with_multiple_fixed_loans",num(&joint,0,b"calls_with_multiple_loans")?)?;
+    attr(&mut fields,b"indirect_store_pcs_covered",totals.covered.len() as u64)?;
+    attr(&mut fields,b"indirect_store_pcs_open",totals.missing.len() as u64)?;
+    attr(&mut fields,b"open_in_routines_saving_lr",routines.owners as u64)?;
+    add(&mut fields,b"scope",b"Normal Darwin arm64 execution, valid nonwrapping input and writable loans, callee and runtime effects as recorded by each theorem.",true)?;
+    add(&mut fields,b"qualification",b"Saved link-register slot byte preservation on the recorded physical store and callee domains.",true)?;
+    add(&mut fields,b"group_static_store_pcs",&totals.counts,false)?;
+    add(&mut fields,b"routines",&routines.records,false)?;
+    add(&mut fields,b"receipt_sha256",&all.hashes,false)?;
+    let flags = json(b"flags")?;
+    if std::json_value::boolean(&flags,field(&flags,0,b"release"))? {
+        let binding = release_binding()?;
+        add(&mut fields,b"verified_release",&binding,false)?;
+    }
+    if std::json_value::boolean(&flags,field(&flags,0,b"progress"))? {
+        let linked = json(b"out/physical-call-windows/physical-call-loans.json")?;
+        check_identity(&linked,&inputs,true)?;
+        add(&mut fields,b"physical_call_windows",&linked,false)?;
+    }
+    scalar_models(&all)?;
+    let mut out = writer();
+    number(&mut out,num(&stack,0,b"entries")?);
+    put(&mut out,b" ");
+    number(&mut out,totals.covered.len() as u64);
+    put(&mut out,b" ");
+    number(&mut out,totals.missing.len() as u64);
+    put(&mut out,b" ");
+    number(&mut out,routines.owners as u64);
+    print_receipt(&mut out,&fields)?;
+    finish(out)
+}
+
+fn require_complete() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"out/link-slot-isolation.json")?;
+    if num(&d,0,b"indirect_store_pcs_open")? != 0 ||
+       count(&d,field(&d,0,b"unverified_fixed_abi_arguments"))? != 0 { return None; }
+    copy(b"ok\n")
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"archive") { return guard_archive(); }
+    if equal(&mode,b"loans") { return guard_loans(); }
+    if equal(&mode,b"loans-result") { return loan_result(); }
+    if equal(&mode,b"compressor-jobs") { return compressor_jobs(); }
+    if equal(&mode,b"parts") { return compressor_parts(); }
+    if equal(&mode,b"compressor-result") { return compressor_result(); }
+    if equal(&mode,b"release-directory") { let d = json(b"release-report")?; return generation(&d); }
+    if equal(&mode,b"release") { return release_binding(); }
+    if equal(&mode,b"summary") { return summary(); }
+    if equal(&mode,b"complete") { return require_complete(); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut args = [0u8;32];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut args);
+    let last = os_arg(2,&mut extra);
+    if n <= 0 || last != -2 { return 1; }
+    match run(&args[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid saved link-slot evidence\n"); 1 },
+    }
+}

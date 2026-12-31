@@ -16,10 +16,10 @@ and run from the repository root
 d=formal/native/reconciliation
 q=target/services-02/qualification-concrete-20261222
 ram="$q/ram"
-python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$ram/memory.txt" --archive "$ram"
+PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" --archive "$ram"
 ```
 
-The [full execution replay](concrete_replay.py) checks the native
+The [full execution replay](concrete_replay.sh) checks the native
 `c-memory.txt` against the independently computed Sail transactions.
 Use that C log as `--memory` to bind a separate replay to this packet.
 The SHA-256 digest of the qualified log is
@@ -31,7 +31,7 @@ lists, then compare all files against the report. To rerun Lean and
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$ram/memory.txt" \
+PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 

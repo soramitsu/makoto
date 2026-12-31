@@ -148,6 +148,13 @@ pub fn nth(state: &mut [u64], index: usize, out: &mut [u8]) -> bool {
     next(&mut state,&mut out)
 }
 
+// Consume the remaining prefix and its last row without allocating.
+// A short output buffer leaves the reader at the same position.
+pub fn last(state: &mut [u64], out: &mut [u8]) -> bool {
+    let n = remaining(&state);
+    n > 0 && nth(&mut state,n-1,&mut out)
+}
+
 pub fn at(model: &[u64], ctx: &[u8], n: usize, index: usize, out: &mut [u8]) -> bool {
     let mut state = [0u64;86];
     new(&model,&ctx,n,&mut state) && nth(&mut state,index,&mut out)
@@ -248,7 +255,13 @@ fn machine_horizon_swap_and_checked_reservation() uses alloc {
     assert next(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
     assert nth(&mut s,usize::MAX-3,&mut row) && row[0] == 9 && row[1] == 6;
     assert remaining(&s) == 1;
-    assert next(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert last(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert !last(&mut s,&mut row);
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert next(&mut s,&mut row) && !last(&mut s,&mut row[0..1]);
+    assert remaining(&s) == usize::MAX-1;
+    assert last(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert remaining(&s) == 0;
     assert !next(&mut s,&mut row) && !next(&mut s,&mut row);
     assert !at(&m,&ctx,usize::MAX,usize::MAX,&mut row);
     assert !new(&m,&ctx,2,&mut s[0..85]);
@@ -270,6 +283,10 @@ fn position(bias: usize, marker: u8) -> Option<()> uses alloc {
     assert materialize(&mut s,false) == None;
     assert at(&m,&ctx,usize::MAX,usize::MAX-1,&mut row);
     assert row[0] == (254-bias) as u8;
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert nth(&mut s,256,&mut row);
+    assert last(&mut s,&mut row) && row[0] == (254-bias) as u8;
+    assert remaining(&s) == 0 && !last(&mut s,&mut row);
     let single = collect(&m,&ctx,70000,false)?;
     let bulk = collect(&m,&ctx,70000,true)?;
     assert new(&m,&ctx,70000,&mut s);

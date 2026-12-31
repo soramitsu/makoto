@@ -1,3 +1,7 @@
+mod batches;
+mod streaming;
+mod reports;
+mod observed;
 // The host invokes the independent proof lifts. This checker decides which
 // rows can be published, and which callees each such row assumes.
 use std::byte_fields::line;
@@ -153,6 +157,102 @@ fn sha_entries(out: &mut Writer, d: &[u8]) -> Option<bool>
     if count != proved.len() { return None; }
     put(&mut out, b"true");
     Some(true)
+}
+
+fn has_streaming(names: &[u8]) -> Option<bool> uses alloc {
+    let locations = array(&names,0)?;
+    for i in 0usize..locations.len() {
+        if i >= locations.len() { return None; }
+        if is_value(&names,locations[i],b"\"frame::inspect_header_bounded\"") { return Some(true); }
+    }
+    Some(false)
+}
+
+fn frame_group(source: &[u8], rows: &[u8], extra: &[u8], bounds: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = std::core_ranges::function_names(&source)?;
+    let first = std::json_order::sorted_ascii(&rows)?;
+    let bounded = has_streaming(&names)?;
+    if bounded != (extra.len() > 0) || bounded != (bounds.len() > 0) { return None; }
+    let mut binding = writer();
+    put(&mut binding,b"{\"functions\":");
+    put(&mut binding,&names);
+    put(&mut binding,b",\"images\":");
+    let data = if bounded {
+        let record = streaming::results(&extra,&bounds)?;
+        std::byte_writer::put_json(&mut binding,&record,item(&record,0,0))?;
+        let last = std::json_value::encoded(&record,item(&record,0,1))?;
+        std::json_array::concat(&first,&last)?
+    } else {
+        put(&mut binding,b"[]");
+        first
+    };
+    put(&mut binding,b",\"rows\":");
+    put(&mut binding,&data);
+    put(&mut binding,b"}");
+    let packet = finish(binding)?;
+    let mut deps = writer();
+    frames(&mut deps,&packet)?;
+    let changes = finish(deps)?;
+    let observed_rows = array(&data,0)?;
+    let patches = array(&changes,0)?;
+    if observed_rows.len() != patches.len() { return None; }
+    let mut result_rows = writer();
+    put(&mut result_rows,b"[");
+    for i in 0usize..observed_rows.len() {
+        if i >= observed_rows.len() || i >= patches.len() { return None; }
+        let row = std::json_value::encoded(&data,observed_rows[i])?;
+        let patch = std::json_value::encoded(&changes,patches[i])?;
+        let merged = std::json_members::overlay(&row,&patch)?;
+        if i > 0 { put(&mut result_rows,b","); }
+        put(&mut result_rows,&merged);
+    }
+    put(&mut result_rows,b"]");
+    finish(result_rows)
+}
+
+// The lifted rows keep their full proofs. At each stage pass the checker
+// just the name and immediate obligations. Only the final stage is allowed
+// to claim coverage of every SHA function in the supplied Core.
+fn sha_group(rows: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = std::json_order::sorted_ascii(&rows)?;
+    let entries = std::json_value::array_offsets(&data,0)?;
+    let mut packet = writer();
+    let mut names = writer();
+    put(&mut packet,b"{\"rows\":[");
+    put(&mut names,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = entries[i];
+        let name = field(&data,entry,b"name");
+        let deps = field(&data,entry,b"requires_entries");
+        if i > 0 { put(&mut packet,b","); put(&mut names,b","); }
+        put_name(&mut names,&data,name)?;
+        put(&mut packet,b"{\"name\":");
+        put_name(&mut packet,&data,name)?;
+        put(&mut packet,b",\"requires_entries\":");
+        if deps == data.len() {
+            put(&mut packet,b"[]");
+        } else {
+            let before = std::json_value::encoded(&data,deps)?;
+            put(&mut packet,&before);
+        }
+        put(&mut packet,b"}");
+    }
+    put(&mut names,b"]");
+    let available = finish(names)?;
+    put(&mut packet,b"],\"functions\":");
+    if source.len() == 0 {
+        put(&mut packet,&available);
+    } else {
+        let names = std::core_ranges::function_names(&source)?;
+        put(&mut packet,&names);
+    }
+    put(&mut packet,b"}");
+    let doc = finish(packet)?;
+    let mut checked = writer();
+    sha_entries(&mut checked,&doc)?;
+    if source.len() == 0 { return Some(available); }
+    Some(data)
 }
 
 fn units(out: &mut Writer, d: &[u8], literals: bool) -> Option<bool>
@@ -492,14 +592,524 @@ fn containers(out: &mut Writer, d: &[u8], raw: &[u8]) -> Option<bool>
     Some(true)
 }
 
+// Preserve publication order within a group. The seven observations
+// enter in dependency order, with reader calls following the four leaves.
+fn complete(d: &[u8]) -> Option<()> uses alloc {
+    let rows = array(&d,0)?;
+    if rows.len() != 39 { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if member(&d,&seen,rows[i]) { return None; }
+        push_name(&mut seen,rows[i])?;
+    }
+    Some(())
+}
+
+fn region(members: &mut Vec<u8>, name: &[u8], pc: u64, start: usize, stop: usize) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,pc);
+    put(&mut out,b",");
+    number(&mut out,start as u64);
+    put(&mut out,b",");
+    number(&mut out,stop as u64);
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    std::json_members::add(&mut members,&name,&data,false)
+}
+
+fn regions(core: &[u8], ranges: &[u8], links: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let fns = std::json_value::array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array(&ranges,0)?;
+    let mut members: Vec<u8> = vec_new();
+    if rows.len() > 512 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = uint(&ranges,item(&ranges,rows[i],0))?;
+        if id >= fns.len() as u64 || id as usize >= fns.len() { return None; }
+        let site = std::core_ranges::find(&ranges,id,limit)?;
+        let label = field(&core,fns[id as usize],b"name");
+        let scope = text(&core,field(&core,label,b"module"))?;
+        let fn_name = text(&core,field(&core,label,b"name"))?;
+        let key = std::template::render_two(b"@0@::@1@",&scope,&fn_name)?;
+        region(&mut members,&key,site.pc,site.start,site.end)?;
+    }
+    let imports = array(&links,field(&links,0,b"imports"))?;
+    if imports.len() > 512 || rows.len() > 512-imports.len() { return None; }
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let name = text(&links,item(&links,imports[i],1))?;
+        let pc = uint(&links,item(&links,imports[i],0))?;
+        region(&mut members,&name,pc,0,0)?;
+    }
+    // The sorted object also rejects aliasing duplicate symbol names.
+    std::json_members::object(&members)
+}
+
+fn packed(d: &[u8], image: &[u8], code: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let items = std::json_value::member_offsets(&d,0)?;
+    let mut out = writer();
+    let mut total = 0u64;
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let row = items[i].value;
+        let first = uint(&d,item(&d,row,1))?;
+        let limit = uint(&d,item(&d,row,2))?;
+        if first > limit || limit > image.len() as u64 || first as usize > limit as usize || limit as usize > image.len() { return None; }
+        let size = limit-first;
+        if total > u64::MAX-size { return None; }
+        total += size;
+        put(&mut code,&image[first as usize..limit as usize]);
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_name(&mut out,&d,items[i].key)?;
+        put(&mut out,b",");
+        number(&mut out,uint(&d,item(&d,row,0))?);
+        put(&mut out,b",");
+        number(&mut out,total);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn needed(d: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let names = array(&d,0)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let value = text(&d,names[i])?;
+        if equal(&value,&key) { return Some(()); }
+    }
+    None
+}
+
+fn pending(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = std::json_value::member_offsets(&d,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_name(&mut out,&d,rows[i].key)?;
+        put(&mut out,b",");
+        number(&mut out,uint(&d,rows[i].value)?);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn declarations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_name(&mut out,&d,field(&d,rows[i],b"name"))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn linked(d: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let program = input(3)?;
+    let core = compact(&program)?;
+    let table = input(4)?;
+    let ranges = compact(&table)?;
+    let linkage = input(5)?;
+    let links = compact(&linkage)?;
+    let image = input(6)?;
+    let catalog = regions(&core,&ranges,&links,image.len())?;
+    let mut code = writer();
+    let index = packed(&catalog,&image,&mut code)?;
+    let bytes = finish(code)?;
+    let groups = std::json_value::array_offsets(&d,field(&d,0,b"groups"))?;
+    if groups.len() != 7 { return None; }
+    let mut available = std::json_value::encoded(&d,field(&d,0,b"available"))?;
+    let mut all = std::bytes::copy(b"[]")?;
+    for i in 0usize..7 {
+        if i >= groups.len() { return None; }
+        if i == 4 || i == 5 || i == 6 { needed(&available,b"payload::get_prefix")?; }
+        if i == 6 {
+            needed(&available,b"payload::put_span")?;
+            needed(&available,b"simdutf8::valid_utf8")?;
+            needed(&available,b"text::write")?;
+        }
+        let group = pending(&d,groups[i])?;
+        let mut fields: Vec<u8> = vec_new();
+        std::json_members::add(&mut fields,b"routines",&index,false)?;
+        std::json_members::add(&mut fields,b"available",&available,false)?;
+        std::json_members::add(&mut fields,b"pending",&group,false)?;
+        let request = std::json_members::object(&fields)?;
+        let mut out = writer();
+        containers(&mut out,&request,&bytes)?;
+        let results = finish(out)?;
+        let names = declarations(&results)?;
+        available = std::json_array::concat(&available,&names)?;
+        all = std::json_array::concat(&all,&results)?;
+    }
+    let declared = declarations(&all)?;
+    complete(&declared)?;
+    Some(all)
+}
+
+// The Unit adapter has no retained Core entry. Feed both original and
+// deliberately changed words to Lean's independent instruction decoder.
+fn pair(first: u32, second: u32) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,first as u64);
+    put(&mut out,b", ");
+    number(&mut out,second as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn adapter(pc: u64, code: &[u8], model: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 8 || pc%4 != 0 { return None; }
+    let word = load32(&code,0);
+    let ret = load32(&code,4);
+    let original = pair(word,ret)?;
+    let changed = pair(word ^ 32,ret)?;
+    let source = std::template::render_three(&template,&model,&original,&changed)?;
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",{\"symbol\":\"_norito_generated_main\",\"address\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"machine_sha256\":\"");
+    let machine = std::sha256::hex(&code);
+    put(&mut out,&machine);
+    put(&mut out,b"\",\"proof_sha256\":\"");
+    let digest = std::sha256::hex(&source);
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"property\":\"Darwin C entry returns integer zero without writing memory.\"}]");
+    finish(out)
+}
+
+fn adapter_proof(d: &[u8]) -> Option<()> uses alloc {
+    let p = field(&d,0,b"entries");
+    if p >= d.len() { return None; }
+    if d[p] == 123 {
+        let index = std::json_object::index(&d,p)?;
+        std::json_object::get(&index,b"_norito_generated_main")?;
+        return Some(());
+    }
+    let entries = array(&d,p)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if is_value(&d,entries[i],b"\"_norito_generated_main\"") { return Some(()); }
+    }
+    None
+}
+
+fn formatter(d: &[u8]) -> Option<usize> uses alloc {
+    let rows = array(&d,field(&d,0,b"literals"))?;
+    let mut pos = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if !is_value(&d,field(&d,row,b"name"),b"\"literal::format\"") { continue; }
+        if pos < d.len() || !is_value(&d,field(&d,row,b"cache_helper_total"),b"true") { return None; }
+        pos = field(&d,row,b"cache_helper");
+        if pos >= d.len() { return None; }
+    }
+    if pos == d.len() { return None; }
+    Some(pos)
+}
+
+fn helper_symbol(d: &[u8], symbols: &[usize], pc: u64) -> Option<Vec<u8>> uses alloc {
+    let mut pos = d.len();
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        if uint(&d,item(&d,symbols[i],0))? == pc {
+            if pos < d.len() { return None; }
+            pos = item(&d,symbols[i],1);
+            if pos >= d.len() { return None; }
+        }
+    }
+    text(&d,pos)
+}
+
+// The linked image reader supplies sorted [pc, offset, size] rows. Remove
+// retained ABI targets. Require exactly one proof per remaining function.
+fn generated(d: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    adapter_proof(&d)?;
+    let cache = formatter(&d)?;
+    let crc = text(&d,field(&d,field(&d,0,b"crc"),b"symbol"))?;
+    let reuse = text(&d,field(&d,cache,b"symbol"))?;
+    let post = text(&d,field(&d,cache,b"postcondition"))?;
+    let property = encode(&post)?;
+    let symbols = array(&d,field(&d,0,b"symbols"))?;
+    let raw = input(3)?;
+    let doc = compact(&raw)?;
+    let functions = array(&doc,field(&doc,0,b"functions"))?;
+    let bound = array(&doc,field(&doc,0,b"bound"))?;
+    let image = input(4)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut seen = 0u8;
+    let mut last = 0u64;
+    let mut matched = 0usize;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = array(&doc,functions[i])?;
+        if row.len() != 3 { return None; }
+        let pc = uint(&doc,row[0])?;
+        let start = uint(&doc,row[1])? as usize;
+        let size = uint(&doc,row[2])? as usize;
+        if pc%4 != 0 || pc < last || size == 0 || size%4 != 0 || (size as u64) > u64::MAX-pc
+            || start > image.len() || size > image.len()-start { return None; }
+        last = pc + (size as u64);
+        let mut retained = false;
+        for j in 0usize..bound.len() {
+            if j >= bound.len() { return None; }
+            if uint(&doc,item(&doc,bound[j],1))? == pc {
+                if retained || matched >= bound.len() { return None; }
+                retained = true;
+                matched += 1;
+            }
+        }
+        if retained { continue; }
+        let name = helper_symbol(&d,&symbols,pc)?;
+        let quoted = encode(&name)?;
+        if seen != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"symbol\":");
+        put(&mut out,&quoted);
+        put(&mut out,b",\"address\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"bytes\":");
+        number(&mut out,size as u64);
+        put(&mut out,b",\"machine_sha256\":\"");
+        let stop = start + size;
+        if start >= stop || stop > image.len() { return None; }
+        let digest = std::sha256::hex(&image[start..stop]);
+        put(&mut out,&digest);
+        put(&mut out,b"\",\"property\":");
+        let mut bit = 0u8;
+        if equal(&name,&crc) {
+            bit = 1;
+            put(&mut out,b"\"CRC64 copy and polynomial recurrence\"");
+        } else if equal(&name,&reuse) {
+            bit = 2;
+            put(&mut out,&property);
+        } else if equal(&name,b"_norito_generated_main") {
+            bit = 4;
+            put(&mut out,b"\"Darwin library Unit entry adapter\"");
+        } else { return None; }
+        if (seen & bit) != 0 { return None; }
+        seen = seen | bit;
+        put(&mut out,b"}");
+    }
+    if seen != 7 || matched != bound.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>>
     uses alloc, env, fs
 {
     let mut extra = [0u8;1];
+    if equal(&mode,b"groups") || equal(&mode,b"leaf-names") || equal(&mode,b"unit-names") {
+        let dir = std::file_args::path_argument(2)?;
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let more = os_arg(3,&mut extra);
+        if more == -2 { return batches::gather(&dir,&mode,false); }
+        let flag = std::file_args::path_argument(3)?;
+        if !equal(&flag,b"--portable") { return None; }
+        return batches::gather(&dir,&mode,true);
+    }
+    if equal(&mode,b"publish") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let leaf = std::file_args::path_argument(3)?;
+        return batches::publish(&raw,&leaf);
+    }
+    if equal(&mode,b"test-names") || equal(&mode,b"literal-report") {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        if equal(&mode,b"test-names") { return batches::test_names(&raw); }
+        let request = batches::literal_request(&raw)?;
+        let mut out = writer();
+        literal_rows(&mut out,&request)?;
+        let changes = finish(out)?;
+        return batches::literals(&raw,&changes);
+    }
+    let portable = equal(&mode,b"portable-packet");
+    if equal(&mode,b"packet") || equal(&mode,b"replay-packet") || portable {
+        let trailing = os_arg(5,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let core = input(3)?;
+        let links = input(4)?;
+        return reports::packet(&groups,&core,&links,equal(&mode,b"replay-packet") || portable,portable);
+    }
+    if equal(&mode,b"checked-entries") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let selected = input(2)?;
+        let expected = std::json_order::sorted_ascii(&selected)?;
+        let report = input(3)?;
+        let data = std::json_object::checked(&report)?;
+        let pos = field(&data,0,b"entries");
+        let rows = array(&data,pos)?;
+        let mut names = writer();
+        put(&mut names,b"{\"expected\":");
+        put(&mut names,&expected);
+        put(&mut names,b",\"actual\":[");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i != 0 { put(&mut names,b","); }
+            let id = text(&data,field(&data,rows[i],b"name"))?;
+            let encoded_id = encode(&id)?;
+            put(&mut names,&encoded_id);
+        }
+        put(&mut names,b"]}");
+        let check = finish(names)?;
+        let mut admitted = writer();
+        selection(&mut admitted,&check)?;
+        return std::json_value::encoded(&data,pos);
+    }
+    let from_a2 = equal(&mode,b"portable-inputs");
+    if equal(&mode,b"helper-inputs") || from_a2 {
+        let trailing = os_arg(6,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let links = input(3)?;
+        let helper = input(4)?;
+        let unit = input(5)?;
+        return reports::helper_inputs(&groups,&links,&helper,&unit,from_a2);
+    }
+    if equal(&mode,b"request") {
+        let trailing = os_arg(7,&mut extra);
+        if trailing != -2 { return None; }
+        let groups = input(2)?;
+        let helper = input(3)?;
+        let unit = input(4)?;
+        let generated = input(5)?;
+        let prior = input(6)?;
+        return reports::request(&groups,&helper,&unit,&generated,&prior);
+    }
+    let first = equal(&mode,b"proofs-file");
+    let second = equal(&mode,b"callees-file");
+    if first || second || equal(&mode,b"report-file") {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        return reports::formatted(&raw,first || second,if second { 1usize } else { 0usize });
+    }
+    if equal(&mode,b"families") || equal(&mode,b"replay-families") {
+        let trailing = os_arg(3,&mut extra);
+        if trailing != -2 { return None; }
+        let names = input(2)?;
+        return reports::order(&names,equal(&mode,b"replay-families"));
+    }
+    if equal(&mode,b"index") || equal(&mode,b"replay") {
+        let trailing = os_arg(8,&mut extra);
+        if trailing != -2 { return None; }
+        let data = input(2)?;
+        let image = input(3)?;
+        let core = input(4)?;
+        let proofs = input(5)?;
+        let calls = input(6)?;
+        let other = input(7)?;
+        if equal(&mode,b"index") {
+            return reports::receipt(&data,&image,&core,&proofs,&calls,&other);
+        }
+        return reports::replay(&data,&image,&core,&proofs,&calls,&other);
+    }
+    if equal(&mode,b"frame-mode") || equal(&mode,b"frame-report") {
+        let source = input(2)?;
+        if equal(&mode,b"frame-mode") {
+            let trailing = os_arg(3,&mut extra);
+            if trailing != -2 { return None; }
+            let names = std::core_ranges::function_names(&source)?;
+            if has_streaming(&names)? { return std::bytes::copy(b"streaming"); }
+            return std::bytes::copy(b"basic");
+        }
+        let trailing = os_arg(6,&mut extra);
+        if trailing != -2 { return None; }
+        let rows = input(3)?;
+        let streaming = input(4)?;
+        let index = input(5)?;
+        return frame_group(&source,&rows,&streaming,&index);
+    }
+    if equal(&mode,b"sha-prefix") || equal(&mode,b"sha-all") {
+        let full = equal(&mode,b"sha-all");
+        let trailing = os_arg(if full { 4 } else { 3 },&mut extra);
+        if trailing != -2 { return None; }
+        let data = input(2)?;
+        if !full { return sha_group(&data,b""); }
+        let source = input(3)?;
+        if source.len() == 0 { return None; }
+        return sha_group(&data,&source);
+    }
+    if equal(&mode,b"adapter-report") {
+        let trailing = os_arg(4,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let data = compact(&raw)?;
+        let source = input(3)?;
+        let result_row = item(&data,0,1);
+        let expected = text(&data,field(&data,result_row,b"proof_sha256"))?;
+        let digest = std::sha256::hex(&source);
+        if !equal(&digest,&expected) { return None; }
+        return std::json_value::encoded(&data,result_row);
+    }
+    if equal(&mode,b"adapter-image") {
+        let trailing = os_arg(5,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let data = compact(&raw)?;
+        let rows = std::json_value::array_offsets(&data,0)?;
+        if rows.len() != 1 { return None; }
+        let item_ids = std::json_value::array_offsets(&data,rows[0])?;
+        if item_ids.len() != 2 { return None; }
+        let pc = uint(&data,item_ids[0])?;
+        let hex = text(&data,item_ids[1])?;
+        let code = std::hex::decode(&hex)?;
+        let model = input(3)?;
+        let template = input(4)?;
+        return adapter(pc,&code,&model,&template);
+    }
+    if equal(&mode,b"adapter") || equal(&mode,b"generated") {
+        let unit = equal(&mode,b"adapter");
+        let trailing = os_arg(if unit { 6 } else { 5 },&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let data = compact(&raw)?;
+        if unit {
+            let pc = uint(&data,0)?;
+            let code = input(3)?;
+            let model = input(4)?;
+            let template = input(5)?;
+            return adapter(pc,&code,&model,&template);
+        }
+        return generated(&data);
+    }
+    if equal(&mode,b"linked") {
+        let trailing = os_arg(7,&mut extra);
+        if trailing != -2 { return None; }
+        let raw = input(2)?;
+        let data = compact(&raw)?;
+        return linked(&data);
+    }
     let is_group = equal(&mode, b"containers");
     let more = os_arg(if is_group { 4 } else { 3 }, &mut extra);
     if more != -2 { return None; }
     let data = input(2)?;
+    if equal(&mode,b"text") { return observed::text(&data); }
+    if equal(&mode,b"crc16") { return observed::crc16(&data); }
+    if equal(&mode,b"witness-paths") { return observed::paths(&data); }
+    if equal(&mode,b"witnesses") { return observed::witnesses(&data); }
     let d = compact(&data)?;
     let mut out = writer();
     if equal(&mode, b"selection") {
@@ -516,14 +1126,7 @@ fn run(mode: &[u8]) -> Option<Vec<u8>>
         let raw = input(3)?;
         containers(&mut out, &d, &raw)?;
     } else if equal(&mode, b"complete") {
-        let rows = array(&d, 0)?;
-        if rows.len() != 39 { return None; }
-        let mut seen: Vec<usize> = vec_new();
-        for i in 0usize..rows.len() {
-            if i >= rows.len() { return None; }
-            if member(&d, &seen, rows[i]) { return None; }
-            push_name(&mut seen, rows[i])?;
-        }
+        complete(&d)?;
         put(&mut out, b"true");
     } else { return None; }
     finish(out)

@@ -1015,6 +1015,136 @@ pub fn stepped(start: &[u64], goals: &[u64], limit: u64, probe: usize,
     Some(prune(&m,&goals,&mut out))
 }
 
+
+// Each arc costs 1..4 uses of a retained positive difference.
+// Edges go in either direction. A component requires one direct root.
+pub struct Forest {
+    pub step: [u64;4], pub count: usize,
+    pub left: [usize;128], pub right: [usize;128], pub channel: [usize;128],
+    pub hops: [usize;128], pub links: usize, pub group: [usize;128],
+    pub cap: usize, pub value: usize,
+}
+
+// Orient each chosen tree at its cheapest direct construction. Process
+// the largest child last so that it can consume its parent's register.
+struct Branches {
+    parent: [usize;128], edge: [usize;128], last: [usize;128],
+    slots: [usize;4],
+}
+
+fn visit(m: &mut Machine, goals: &[u64], s: &Forest, b: &Branches,
+         i: usize, slot: usize) -> Option<()> {
+    if slot >= 48 || m.bank[slot] != goals[i] { return None; }
+    let saved = m.pinned;
+    for pass in 0usize..2 {
+        for j in 0usize..goals.len() {
+            if b.parent[j] != i || (b.last[i] == j) != (pass == 1) { continue; }
+            m.pinned = if pass == 0 { saved | bit(slot) } else { saved };
+            let link = b.edge[j];
+            let k = s.channel[link];
+            let d = s.step[k];
+            let mut r = slot;
+            let mut x = goals[i];
+            for hop in 0usize..s.hops[link] {
+                if goals[j] > goals[i] {
+                    x += d;
+                    r = emit(&mut m,&goals,43,r,b.slots[k],x)?;
+                } else {
+                    if x <= d { return None; }
+                    x -= d;
+                    r = emit(&mut m,&goals,45,r,b.slots[k],x)?;
+                }
+            }
+            visit(&mut m,&goals,&s,&b,j,r)?;
+        }
+    }
+    m.pinned = saved;
+    Some(())
+}
+
+pub fn branched(start: &[u64], goals: &[u64], limit: u64, probe: usize,
+                hits: &coverage::Hits, s: &Forest, out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || s.count == 0 || s.count > 4 || s.cap > 43 || s.cap < 36 ||
+       out.len() < 16384 || goals.len() > 128 || s.links >= goals.len() ||
+       !replay::valid(&start,&goals,limit) { return None; }
+    let n = goals.len();
+    for j in 0usize..n { if s.group[j] >= n { return None; } }
+    for k in 0usize..s.count { if s.step[k] == 0 || s.step[k] > limit { return None; } }
+    for l in 0usize..s.links {
+        let i = s.left[l];
+        let j = s.right[l];
+        if i >= j || j >= n || s.channel[l] >= s.count || s.hops[l] == 0 ||
+           s.hops[l] > 4 || s.group[i] != s.group[j] ||
+           goals[j]-goals[i] != (s.hops[l] as u64)*s.step[s.channel[l]] { return None; }
+    }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() { m.bank[i] = start[i]; cover(&mut m,&goals,start[i]); }
+    guided(&mut m,&goals,limit,probe,&hits,&goals,s.cap,false)?;
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    let end = m.size;
+    let mut snapshot = m.bank;
+    let mut b = Branches { parent: [128usize;128], edge: [128usize;128],
+        last: [128usize;128], slots: [0usize;4] };
+    for k in 0usize..s.count {
+        let step = obtain(&mut m,&goals,&t,s.step[k],limit)?;
+        b.slots[k] = step;
+        m.pinned = m.pinned | bit(b.slots[k]);
+    }
+    let mut roots = [128usize;128];
+    let mut cost = [66usize;128];
+    let mut path = [0u8;65];
+    for i in 0usize..n {
+        let g = s.group[i];
+        let mut bytes = 66usize;
+        if locate(&m,goals[i]) < 48 { bytes = 0; }
+        else {
+            match residue::plan(&t,goals[i],limit,&mut path) {
+                None => {},
+                Some(len) => { bytes = len; }
+            }
+        }
+        if bytes < cost[g] { cost[g] = bytes; roots[g] = i; }
+    }
+    let mut queue = [0usize;128];
+    let mut tail = 0usize;
+    let mut seen = [false;128];
+    for g in 0usize..n {
+        if roots[g] < n { queue[tail] = roots[g]; tail += 1; seen[roots[g]] = true; }
+    }
+    let trees = tail;
+    if trees+s.links != n { return None; }
+    let mut head = 0usize;
+    while head < tail {
+        let i = queue[head]; head += 1;
+        for l in 0usize..s.links {
+            if s.left[l] != i && s.right[l] != i { continue; }
+            let j = if s.left[l] == i { s.right[l] } else { s.left[l] };
+            if seen[j] { continue; }
+            seen[j] = true;
+            b.parent[j] = i; b.edge[j] = l;
+            queue[tail] = j; tail += 1;
+        }
+    }
+    if tail != n { return None; }
+    let mut weight = [1usize;128];
+    for k in 0usize..n-trees {
+        let j = queue[n-1-k];
+        let i = b.parent[j];
+        weight[i] += weight[j];
+        if b.last[i] == 128 || weight[b.last[i]] < weight[j] { b.last[i] = j; }
+    }
+    for k in 0usize..trees {
+        let root = queue[k];
+        let r = obtain(&mut m,&goals,&t,goals[root],limit)?;
+        visit(&mut m,&goals,&s,&b,root,r)?;
+    }
+    for i in 0usize..n { if m.first[i] == 0 { return None; } }
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
 pub struct Groups {
     pub f: [u64;40], pub c: [u64;40], pub n: usize,
     pub label: [usize;128], pub last: [usize;40], pub peak: usize,

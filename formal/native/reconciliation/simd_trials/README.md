@@ -6,8 +6,8 @@ The test uses [the 108 conversion selectors](converters.json) and golden
 hashes from the independent arithmetic and instruction readers. It
 requires neither a Sail installation nor a CPU with those extensions.
 
-The [vector driver](../concrete_vector.py) uses the full authenticated
-dispatch table. The [closure driver](../closure_vector.py) checks the
+The [vector driver](../vector_replay/README.md) uses the full authenticated
+dispatch table. The [closure driver](../fixed_closure/README.md) checks the
 80 conversions to integers with all 64 control combinations and
 first-fault cases. The [scalar trials](../float_trials/README.md) use
 the same [conversion arithmetic](../../../../std/binary_conversion.mkt)

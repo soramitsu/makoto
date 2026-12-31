@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Check the kind selector and replay the two compiled adaptive loops on Apple ARM64."""
+"""Replay the two archived adaptive loops. driver/build.sh checks the selector afresh."""
 import argparse
 from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
 from statistics import median
-import subprocess
 
 import adaptive
 import delta
@@ -17,9 +16,7 @@ import local_ref
 import mixes
 import paired_stats
 import room_chain
-import room_controls
 from run import check_timing
-import verify
 
 require = mixes.require
 ORIGINAL = mixes.Fixture(
@@ -64,32 +61,6 @@ def check_frames(path, size):
     return changes
 
 
-def selector(base, out, kernel):
-    """Rebuild the edge harness with a pinned C input, never run archived binaries."""
-    primary(base)
-    fixture = ORIGINAL if kernel is None else GUARDED
-    raw = (kernel or base / "kernel.c").read_bytes()
-    require(sha256(raw).hexdigest() == fixture.source, "unexpected C input")
-    shared, marker, _ = room_controls.driver(base).partition("    // Every row increments")
-    require(marker, "changed shared boundary driver")
-    out.mkdir()
-    (out / "kernel.c").write_bytes(raw)
-    (out / "main.rs").write_text(shared + (mixes.HERE / "adaptive_checks.rs.in").read_text() + "\n")
-    (out / "selfcheck.rs").write_bytes(mixes.matching_reference(base, local_ref.DELTA))
-    for name in ("timing.rs", "oracles.rs"):
-        (out / name).write_bytes((base / name).read_bytes())
-    cc, rustc = mixes.compile_commands(True)
-    subprocess.run(cc, cwd=out, check=True)
-    require(mixes.digest(out / "kernel.o") == fixture.obj, "changed batch object")
-    subprocess.run(rustc, cwd=out, check=True)
-    require(sha256(mixes.arm.linked(out / "measure")).hexdigest() == fixture.body,
-            "different linked batch")
-    transcript = subprocess.check_output(["./measure"], cwd=out)
-    require(transcript == EXPECTED, "selector coverage changed")
-    (out / "checks.log").write_bytes(transcript)
-    print(transcript.decode(), end="")
-
-
 def chain_stats(pairs):
     # Each chain cycle rotates three arms through six positions. The two-arm
     # slice schedule would associate samples with the wrong execution order.
@@ -106,10 +77,10 @@ def chain_stats(pairs):
 def replay(base, slices, chain, fixture, seen):
     """Read all nine tests. Keep the wall-time majority rule for each input."""
     control = replace(fixture, reference=local_ref.DELTA)
-    for folder, source, expected in zip((slices, chain), ("mixes.rs", "main.rs"),
+    for folder, source, expected in zip((slices, chain), (mixes.MIX_DRIVER, mixes.CHAIN_DRIVER),
                                         CONTROLS[fixture.body], strict=True):
         image = folder / "measure"
-        inputs = {**control.inputs, "main.rs": mixes.digest(mixes.HERE / source)}
+        inputs = {**control.inputs, "main.rs": source}
         require(room_chain.files(folder, inputs) == inputs, "changed build inputs")
         require(grouped_runs.rust_body(image) == expected, "changed Rust loop")
         require(sha256(mixes.arm.linked(image)).hexdigest() == fixture.body, "changed batch")
@@ -147,16 +118,8 @@ def replay(base, slices, chain, fixture, seen):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", type=Path, help="adaptive primary archive")
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--selector", type=Path, help="new directory for boundary checks")
-    mode.add_argument("--replay", type=Path, help="root of the two comparison archives")
-    p.add_argument("--guarded-c", type=Path, help="test guarded code instead of frozen C")
+    p.add_argument("--replay", type=Path, required=True, help="root of the two comparison archives")
     args = p.parse_args()
-    if args.selector:
-        selector(args.base, args.selector, args.guarded_c)
-        return
-    if args.guarded_c:
-        p.error("--guarded-c requires --selector")
     root = args.replay
     fixture = primary(args.base)
     for folder, expected, digest in [
@@ -164,7 +127,8 @@ def main():
         (root / "base", 1796, "e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d"),
     ]:
         require(mixes.digest(folder / "manifest.json") == digest, "different primary archive")
-        verify.inputs(folder, root / "tools", expected_obligations=expected)
+        mixes.arm.run_checker("reconciliation/baseline_checks", ["inputs", folder, root / "tools", str(expected)],
+                              [mixes.arm.encoded(mixes.recipe())])
     seen = set()
     paired_stats.read_blocks(args.base / "trials.csv", 120, seen=seen)
     paired_stats.read_blocks(root / "base/trials.csv", 120, seen=seen)

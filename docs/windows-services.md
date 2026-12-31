@@ -276,7 +276,11 @@ The pin must come from the approved review packet outside the candidate
 checkout. A change to the scope requires a fresh review.
 
 Production mode rejects both fixture keys. A delegated review cannot meet
-that threshold.
+that threshold. The [policy reader](../formal/native/windows/review_policy/src/main.mkt)
+uses `toml_v1` to select trusted keys and enforce each threshold. The host
+verifies each selected signature independently. The [delivery checker](../formal/native/windows/release_gate/src/delivery.mkt)
+compares the subject, lock, executable, certificate and every witness
+with the archived bytes before recording the operator approval.
 Select `production` on a manual master run to require independent reviews.
 Setting either public repository variable below also enables the gate on
 master. A missing variable or insufficient signatures fails the run.
@@ -299,6 +303,15 @@ subject and detached fixture approval. In production mode both release
 groups must also reproduce every file under the independent policy. The
 attested `operator.json` identifies the reviewed subjects, policy hashes,
 thresholds and signers. Consumers recheck the signatures from operator inputs.
+
+The [Windows ZIP exporter](../formal/native/windows/bundle_zip/README.md)
+uses Makoto's `std::zip_writer` and `libraries/flate2`. Each new export
+orders the files by member name and preserves their exact bytes. Keep
+earlier archives intact for verification. A different DEFLATE encoder can
+change the signed archive digest even when all extracted files match.
+The [native ZIP reader](../formal/native/windows/bundle_reader/README.md)
+and the independent ZIP reader must agree on the ordered member names,
+uncompressed lengths and SHA-256 digests.
 
 After the service tests, machine proofs and target comparison pass, a job
 without a checkout signs `windows-qualification.json`. Version 3 binds the eight
@@ -349,3 +362,137 @@ checkout and the authenticated exports. It relies on the workflow's Lean
 and `leanchecker` runs for proof checking. The S0 release stage remains in
 force for all fifteen releases. To replay a source proof
 run `kamotsu verify` with the matching compiler, policy and source closure.
+
+### Paired source replay and S1 scope
+
+After checking the release archives, `windows-compare` regenerates the
+15 Core inputs and runs the [Makoto receipt checker](../formal/native/s1_contracts/README.md#paired-windows-builds)
+on both targets before uploading the qualification. It checks the target
+and build identities, profiles, obligation order and file contents.
+Use the same `reviewed` and `provider` directories for the separate Lean
+replay. Supply a trusted task-levels tree built from the same checkout.
+
+The [source implication](../formal/lean/audit/S1/HostMixedShutdownWindowsSource.lean)
+derives certification from the generated claims for accepted Core.
+[The paired reader](../formal/lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
+supplies the premises for the x64 and ARM64 archives. The replay of
+[run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
+checked 847 pairs of witnesses. Fourteen packages admit every driver.
+Echo uses the reference service at task 10. Its [scheduler theorem](../formal/lean/audit/S1/HostMixedShutdownWorkerRoundMaximal.lean)
+covers admitted decisions in the model, including the choice to report
+a failed lock callback. It establishes neither fairness nor termination.
+
+The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
+reads the entry from that same Core and requires a body for every
+spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)
+bounds the cooperative interpreter's first terminal answer by
+`8 * steps + 3` for every seed. It replays the live prefix with
+two task decisions per answer, reproduces exits and Core faults,
+and diagnoses refusals and deadlocks. Later answers leave the
+entire terminal state unchanged. The task projection hides cell
+contents and completed results. The service proof uses a separate
+reference schedule. Correspondence with the Windows runtime remains
+open.
+
+[The timed replay](../formal/lean/audit/S1/HostTypedClockPrefixWindows.lean)
+uses the same pair of releases. It distinguishes a service
+handoff from an ordinary return or a resource refusal. For an
+ordinary call it records the host replies and allocation choices.
+The singleton scheduler replays the compatible prefix on both
+cursors. A conflicting sleep reports the first incompatible
+wake code or deadline. Echo's handoff uses the reference
+drivers and has its own proof obligations.
+
+[The packet check](../formal/lean/audit/S1/HostTypedBindingsPosition.lean)
+recomputes the Core digest, the ordered release base and each
+certificate address. It requires a single toolchain build per
+target across the 15 packages. [The release reader](../formal/lean/audit/S1/HostTypedRelease.lean)
+checks the supplied Makoto prelude and regenerates the definition
+and goal text for the supported fragment. Signatures and reviewer
+policy are checked separately.
+
+[Entry safety](../formal/lean/audit/S1/HostTypedReleaseMain.lean)
+starts at the entry named by Core. All 15 packages start without a
+caller contract. Thirteen require a return with sufficient resources.
+Gate and Echo allow continued service. Echo uses the reference
+scheduler. This does not establish safe execution for every host
+implementation or every Core program.
+
+[The joint check](../formal/lean/audit/S1/HostTypedProgramRelease.lean)
+recovers the same source obligations on both targets. It also checks
+Echo's parent and worker frames and the variables and quantifier
+domains of 847 published and five internal claims. Thirteen Ledger
+claims use sequence variables. Their separate proof uses actual
+lists, including the empty list. It avoids the empty type domain
+in the original binder interpretation.
+
+[The execution proof](../formal/lean/audit/S1/HostTypedStrict.lean)
+uses the same interpretation for the callable bodies as for the
+generated claims. Five Echo clauses use conversions.
+[The field check](../formal/lean/audit/S1/HostTypedStatsTable.lean)
+reads both actual statistics in the constructor, callback and
+recorder. Every live worker has access to the published mutex and
+atomic counter while the task pool is running.
+
+[The scheduler](../formal/lean/audit/S1/HostTypedStreamLimit.lean)
+receives an arbitrary stream of answers. At fixed depth either each
+finite step clock runs out or the scheduler has a final state with
+an exact minimum step budget. This includes rejection, faults and
+deadlock. [The two budget limits](../formal/lean/audit/S1/HostTypedHeightTransfer.lean)
+apply simultaneously on both scheduler cursors, without a fairness
+assumption. A refused spawn disposes of its captured clone and keeps
+the parent's two cells. The exit check accounts for the two drops
+before the successful return.
+
+[The paired audit](../formal/lean/audit/S1/HostTypedIndexed.lean)
+also checks contract types and guarded sequence reads on all 74
+executable bodies. It checks the positions of two reads in entry
+conditions and 61 in return conditions. This counts reads directly
+in the clauses. [The definition check](../formal/lean/audit/S1/HostTypedReadProgram.lean)
+covers all 16 specification definitions and 18 calls in those
+clauses. The ordered input check works even for an admissible
+argument list that fails a precondition. Each ordinary clause of
+a successful call with valid inputs evaluates uniquely to true.
+
+[The recursive check](../formal/lean/audit/S1/HostTypedSingleRecursive.lean)
+uses all 33 declared argument types. It tracks four calls into
+three recursive bodies, preserving the carriers and proving descent
+at each active edge. The paired reader also establishes
+[independent source replay](../formal/lean/audit/S1/HostTypedSinglePair.lean)
+for each architecture. The two archives are still compared for
+release qualification.
+
+[The Echo launch](../formal/lean/audit/S1/HostTypedDetachWindows.lean)
+covers the two initial allocations and the first checked reply.
+At sufficient depth, a single budget of 66 steps lets the parent
+detach the granted worker or reach the socket close after refusal.
+Any smaller step allowance faults on the same scheduler stream.
+This result starts the replay at tick 57 after both allocations.
+
+### Checking the Windows contracts from Core alone
+
+The [source checker](../formal/lean/audit/S1/DataCarrierWindows.lean)
+takes only the program bytes. With the checked Lean modules from this
+checkout and the fifteen JSON files from staging, run
+
+```sh
+sh formal/lean/audit/S1/windows_receipts.sh --core-only \
+  --work /tmp/windows-core --inputs /tmp/windows-stage/inputs --checked "$levels"
+```
+
+Use a new work directory. The check needs neither architecture's
+archives nor the Ukehi transcript. It tests the generated packet
+against proved rules, including the array recipes and the fixed octet
+instance. Package names only select which proof to attempt. The
+[arithmetic fallback](../formal/lean/audit/S1/DataArithmeticMethod.lean)
+proves every transfer claim directly. The combined check covers 847
+public and five internal claims. It keeps the service at task 10 and
+checks the original clauses and recursive arguments. Use `--paired`
+separately for the release witnesses and target identities.
+
+The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
+for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
+tracks the remaining allocation, task and host semantics under S1-04,
+the generator under S1-06 and the conditional verifier and call results
+under S1-07 and S1-10. A successful paired replay alone leaves the
+Windows release classification at S0.

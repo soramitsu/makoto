@@ -246,34 +246,37 @@ fn shape_ok(f: &mut Fault, source: &[u8], d: &Doc, n: usize, schema: &[u8], lo: 
     fields_ok(&mut f,&source,&d,n,&schema,fields,depth-1)
 }
 
-// Order the members of every table by the bytes of their names, so that a
-// walk visits them as the sorted maps of the canonical formats do.
-fn sort_tables(d: &mut Doc, n: usize, depth: usize) uses alloc decreases depth {
-    assert depth > 0;
-    let k = cert_value::kind(&d,n);
-    if k != cert_value::TABLE && k != cert_value::ARRAY { return; }
+// Order the members of a table by the bytes of their names, as the sorted
+// maps of the canonical formats do.
+pub fn sort_names(d: &mut Doc, table: usize) uses alloc {
     let mut keys: Vec<Key> = vec_new();
-    let room = vec_try_reserve(&mut keys,cert_value::size(&d,n));
+    let count = cert_value::size(&d,table);
+    let room = vec_try_reserve(&mut keys,count);
     assert room;
-    let mut c = cert_value::first(&d,n);
+    let mut c = cert_value::first(&d,table);
     while c != NONE {
         vec_push(&mut keys,Key { start: cert_value::get(&d,c,cert_value::KEY), end: cert_value::get(&d,c,cert_value::KEY_END), value: c });
         c = cert_value::next(&d,c);
     }
-    let mut i = 0usize;
-    let count = keys.len();
-    while i < count decreases count-i { sort_tables(&mut d,keys[i].value,depth-1); i += 1; }
-    if k == cert_value::ARRAY { return; }
     let unique = std::byte_index::sort_unique(&d.pool,&mut keys);
     assert unique;
-    i = 0;
+    let mut i = 0usize;
     while i < count decreases count-i {
-        let head = cert_value::first(&d,n);
-        cert_value::remove(&mut d,n,head);
+        let head = cert_value::first(&d,table);
+        cert_value::remove(&mut d,table,head);
         i += 1;
     }
     i = 0;
-    while i < count decreases count-i { cert_value::push(&mut d,n,keys[i].value); i += 1; }
+    while i < count decreases count-i { cert_value::push(&mut d,table,keys[i].value); i += 1; }
+}
+
+fn sort_tables(d: &mut Doc, n: usize, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let k = cert_value::kind(&d,n);
+    if k != cert_value::TABLE && k != cert_value::ARRAY { return; }
+    let mut c = cert_value::first(&d,n);
+    while c != NONE { sort_tables(&mut d,c,depth-1); c = cert_value::next(&d,c); }
+    if k == cert_value::TABLE { sort_names(&mut d,n); }
 }
 
 const DEPTH: usize = 256;

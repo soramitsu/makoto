@@ -1,0 +1,246 @@
+// Reconcile independent benchmark, projection, replay and linker records.
+// Work directories are private. Never emit argv from archive metadata.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::file_args::path_argument;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn raw(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match std::file_snapshot::read(&p,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn doc(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = raw(&root,&name)?;
+    std::json_object::checked(&data)
+}
+
+fn digest(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match std::file_snapshot::digest(&p,1099511627776) {
+        Ok(stamp) => copy(&stamp.hash), Err(_) => None,
+    }
+}
+
+fn take(data: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&data,field(&data,0,&name))
+}
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+// The trusted benchmark supplies both commands. The manifest selects
+// the same CPU-time option validated by baseline_checks inputs.
+fn arguments(work: &[u8], compiler: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let pins = doc(&work,b"recipe")?;
+    let manifest = doc(&work,b"manifest")?;
+    let cpu = std::json_value::boolean(&manifest,field(&manifest,0,b"thread_cpu"))?;
+    let plan = if cpu { take(&pins,b"thread")? } else { take(&pins,b"plain")? };
+    let rows = array_offsets(&plan,0)?;
+    if rows.len() != 2 { return None; }
+    let row = if compiler { rows[0] } else { rows[1] };
+    let tool = string(&plan,item(&plan,row,0))?;
+    if (compiler && !equal(&tool,b"clang")) || (!compiler && !equal(&tool,b"rustc")) { return None; }
+    let args = array_offsets(&plan,row)?;
+    let mut out = writer();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = string(&plan,args[i])?;
+        if std::bytes::find(&arg,b"\0",0) < arg.len() { return None; }
+        put(&mut out,&arg); put(&mut out,b"\0");
+    }
+    finish(out)
+}
+
+fn source(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let c = digest(&work,b"kernel.c")?;
+    let expected = digest(&work,b"archive/kernel.c")?;
+    if !equal(&c,&expected) { eprint_bytes(b"C regeneration mismatch\n"); return None; }
+    let first = path(&work,b"archive/package/target/release")?;
+    let second = path(&work,b"locked/target/release")?;
+    let actual = std::file_manifest::tree(&second,65536,32,1099511627776)?;
+    let recorded = std::file_manifest::tree(&first,65536,32,1099511627776)?;
+    let initial = digest(&work,b"archive/package/Kamotsu.lock")?;
+    let fresh = digest(&work,b"locked/Kamotsu.lock")?;
+    if !equal(&initial,&fresh) || !equal(&actual,&recorded) {
+        eprint_bytes(b"clean locked rebuild differs\n"); return None;
+    }
+    let files = member_offsets(&actual,0)?;
+    if files.len() == 0 || files.len() > 65536 { return None; }
+    let projection = doc(&work,b"projection")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"c_sha256",&c,true)?;
+    add_unsigned(&mut fields,b"locked_files",files.len() as u64+1)?;
+    let details = object(&fields)?;
+    std::json_edit::disjoint_union(&projection,&details)
+}
+
+fn rebuild(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let archived = digest(&work,b"archive/kernel.o")?;
+    let fresh = digest(&work,b"build/kernel.o")?;
+    if !equal(&archived,&fresh) { eprint_bytes(b"changed C object\n"); return None; }
+    let layout = doc(&work,b"comparison")?;
+    let before = digest(&work,b"archive/measure")?;
+    let after = digest(&work,b"build/measure")?;
+    let expected = string(&layout,field(&layout,0,b"image_sha256"))?;
+    let checked = string(&layout,field(&layout,0,b"rebuild_sha256"))?;
+    if !equal(&before,&expected) || !equal(&after,&checked) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"object_sha256",&fresh,true)?;
+    let details = object(&fields)?;
+    std::json_edit::disjoint_union(&layout,&details)
+}
+
+fn report(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let input = digest(&work,b"archive/manifest.json")?;
+    let base = digest(&work,b"base/manifest.json")?;
+    let timing = doc(&work,b"timing")?;
+    let release = doc(&work,b"source")?;
+    let link = doc(&work,b"rebuild")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"manifest_sha256",&input,true)?;
+    add(&mut fields,b"baseline_manifest_sha256",&base,true)?;
+    add(&mut fields,b"timing",&timing,false)?;
+    add(&mut fields,b"source",&release,false)?;
+    add(&mut fields,b"rebuild",&link,false)?;
+    if !equal(&family,b"carry") && !equal(&family,b"payment") {
+        let name = if equal(&family,b"room") { copy(b"payment_manifest_sha256")? }
+            else if equal(&family,b"grouped") { copy(b"capacity_manifest_sha256")? }
+            else if equal(&family,b"count") { copy(b"grouped_manifest_sha256")? }
+            else if equal(&family,b"delta") { copy(b"count_manifest_sha256")? }
+            else { return None; };
+        let previous = digest(&work,b"previous/manifest.json")?;
+        add(&mut fields,&name,&previous,true)?;
+        let observed = string(&link,field(&link,0,b"function_sha256"))?;
+        let fixture = doc(&work,b"fixture")?;
+        let expected = string(&fixture,field(&fixture,0,b"function_sha256"))?;
+        if !equal(&observed,&expected) {
+            eprint_bytes(b"rebuilt linked body changed\n"); return None;
+        }
+    }
+    object(&fields)
+}
+
+fn summary(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let release = doc(&work,b"source")?;
+    let link = doc(&work,b"rebuild")?;
+    let info = take(&release,b"summary")?;
+    let locked = take(&release,b"locked_files")?;
+    let body = string(&link,field(&link,0,b"function_sha256"))?;
+    let mut out = writer();
+    put(&mut out,b"Verified ");
+    let names = member_offsets(&info,0)?;
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&info,names[i].key)?;
+        if !std::lean_tokens::identifier(&key,false) { return None; }
+        let n = unsigned(&info,names[i].value)?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"'"); put(&mut out,&key); put(&mut out,b"': ");
+        std::byte_writer::number(&mut out,n);
+    }
+    put(&mut out,b"} ");
+    let single = equal(&family,b"room") || equal(&family,b"grouped");
+    if single { put(&mut out,b"and "); }
+    put(&mut out,&locked); put(&mut out,b" locked files");
+    if single { put(&mut out,b". "); } else { put(&mut out,b"\n"); }
+    put(&mut out,b"Linked batch SHA-256 "); put(&mut out,&body); put(&mut out,b"\n");
+    finish(out)
+}
+
+fn observation(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let fixture = doc(&work,b"fixture")?;
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&family,b"delta") {
+        let release = doc(&work,b"projection")?;
+        let timing = doc(&work,b"timing")?;
+        add(&mut fields,b"source",&release,false)?;
+        add(&mut fields,b"timing",&timing,false)?;
+    } else if !equal(&family,b"count") { return None; }
+    add_value(&mut fields,b"c_sha256",&fixture,field(&fixture,0,b"c_sha256"))?;
+    add_value(&mut fields,b"object_sha256",&fixture,field(&fixture,0,b"object_sha256"))?;
+    add_value(&mut fields,b"image_sha256",&fixture,field(&fixture,0,b"image_sha256"))?;
+    let output = std::json_members::ordered_object(&fields)?;
+    let line = std::json_text::spaced(&output)?;
+    concat(&line,b"\n")
+}
+
+fn count(family: &[u8]) -> Option<usize> {
+    if equal(&family,b"carry") { return Some(18); }
+    if equal(&family,b"payment") { return Some(23); }
+    None
+}
+
+fn controls(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let before = doc(&work,b"projection")?;
+    let after = doc(&work,b"restored")?;
+    if !equal(&before,&after) { return None; }
+    let raw = raw(&work,b"rejected")?;
+    let labels = std::json_lines::strings(&raw)?;
+    let names = array_offsets(&labels,0)?;
+    if names.len() != count(&family)? { return None; }
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&labels,names[i])?;
+        let k = std::byte_pool::intern(&mut seen,&name)?;
+        if k != i { return None; }
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"core",&before,field(&before,0,b"core"))?;
+    add_value(&mut fields,b"ofuda_sha256",&before,field(&before,0,b"ofuda_sha256"))?;
+    add(&mut fields,b"rejected",&labels,false)?;
+    add_unsigned(&mut fields,b"count",names.len() as u64)?;
+    object(&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let mode = path_argument(1)?;
+    let family = path_argument(2)?;
+    let work = path_argument(3)?;
+    let mut extra = [0u8;1];
+    let last = os_arg(4,&mut extra);
+    if last != -2 { return None; }
+    if equal(&mode,b"clang") || equal(&mode,b"rustc") { return arguments(&work,equal(&mode,b"clang")); }
+    if equal(&mode,b"edits") {
+        let data = raw(&work,b"project-edits")?;
+        return std::binary_records::stage(&data,&work,b"proof-",count(&family)?,3);
+    }
+    if equal(&mode,b"summary") { return summary(&family,&work); }
+    if equal(&mode,b"observe") { return observation(&family,&work); }
+    let data = if equal(&mode,b"report") { report(&family,&work)? }
+        else if equal(&mode,b"source") { source(&work)? }
+        else if equal(&mode,b"rebuild") { rebuild(&work)? }
+        else if equal(&mode,b"controls") { controls(&family,&work)? }
+        else { return None; };
+    pretty(&data)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid batch release observations\n"); 1 },
+    }
+}

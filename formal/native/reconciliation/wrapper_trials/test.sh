@@ -239,5 +239,31 @@ for edit in 's/"predicates"/"other"/' 's/"instructions": 9/"instructions": 8/' \
     sed "$edit" before >corrected/report.json
     refuse raw corrected other
 done
+cp before corrected/report.json
+for dir in raw corrected; do
+    cp "$dir/report.json" "$dir/old"
+    for name in top_control.py top_probes.mkt top_probes.toml top_probes.json \
+        wrapper_repair.mkt wrapper_repair.toml wrapper_repair.json wrapper_repair.lean.in; do
+        : >"$dir/$name"
+    done
+    jq '.files |= (.["top_native.py"] as $pin | del(.["top_native.py"]) |
+        . + {"top_control.py":$pin, "top_probes.mkt":$pin, "top_probes.toml":$pin,
+             "top_probes.json":$pin, "wrapper_repair.mkt":$pin, "wrapper_repair.toml":$pin,
+             "wrapper_repair.json":$pin, "wrapper_repair.lean.in":$pin})' "$dir/old" >"$dir/report.json"
+    if [ "$dir" = raw ]; then refuse raw corrected other; fi
+done
+"$bin" raw corrected new
+cmp original.json new
+cp corrected/report.json fresh
+for name in top_control.py top_probes.mkt top_probes.toml top_probes.json \
+        wrapper_repair.mkt wrapper_repair.toml wrapper_repair.json wrapper_repair.lean.in; do
+    echo changed >"corrected/$name"
+    hash=$(shasum -a 256 "corrected/$name" | cut -d' ' -f1)
+    jq --arg file "$name" --arg hash "$hash" '.files[$file]=$hash' fresh >corrected/report.json
+    refuse raw corrected other
+    : >"corrected/$name"
+    jq --arg file "$name" 'del(.files[$file])' fresh >corrected/report.json
+    refuse raw corrected other
+done
 test ! -e other
 echo "Checked both packets, trace edits with updated digests, context and publication"

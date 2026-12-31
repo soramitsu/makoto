@@ -54,6 +54,27 @@ example search(b"x",b"x@",0) admits None;
 example search(b"",b"@x@",0) admits None;
 example search(b"x12",b"x@d@",0) forbids Some(Hit { start:2, end:1, captures:[[49]] });
 
+/// Consume a pattern exactly at offset. Return None on a mismatch,
+/// even if a match exists later, or on an invalid pattern, offset or
+/// allocation failure. Use the end of a hit as the next offset.
+pub fn match_at(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> uses alloc
+    ensures match result {
+        Some(m) => m.start == offset && offset < m.end && m.end <= text.len(),
+        None => true,
+    };
+
+example match_at(b"x 12:AB!",b"@d@:@w@",2) admits
+    Some(Hit { start:2, end:7, captures:[[49,50],[65,66]] });
+example match_at(b"x 12:AB!",b"@d@:@w@",1) admits None;
+example match_at(b"12=7 34:5",b"@d@:@d@",0) admits None;
+example match_at(b"a\tb",b"@s@b",1) admits Some(Hit { start:1, end:3, captures:[] });
+example match_at(b"foo",b"@w@",3) admits None;
+example match_at(b"foo",b"@w@",4) admits None;
+example match_at(b"foo",b"@s@",0) admits None;
+example match_at(b"foo",b"@x@",0) admits None;
+example match_at(b"a foo",b"@w@",0) forbids
+    Some(Hit { start:2, end:5, captures:[[102,111,111]] });
+
 /// Collect successive nonoverlapping matches in input order. The
 /// returned list omits the final unsuccessful search.
 pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> uses alloc
@@ -90,3 +111,36 @@ example full_match(b"",b"x") admits None;
 example full_match(b"",b"@s@") admits None;
 example full_match(b"x",b"@x@") admits None;
 example full_match(b"x",b"@w@") forbids Some([[120],[120]]);
+
+/// Substitute each nonoverlapping match, scanning the original bytes
+/// from left to right. In the template @@ emits a literal @, @0@ the
+/// complete match, and @1@, @2@, ... the numbered captures. Indices are
+/// unsigned decimal numbers. The inserted bytes are never rescanned.
+/// Return None for an invalid pattern, malformed template, missing
+/// capture or allocation failure. Both inputs are validated even when
+/// the pattern has no matches.
+pub fn replace_all(text: &[u8], pattern: &[u8], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+    ensures match result {
+        Some(_) => pattern.len() > 0,
+        None => true,
+    };
+
+example replace_all(b"a=12, b=4",b"@w@=@d@",b"@2@:@1@") admits Some([49,50,58,97,44,32,52,58,98]);
+example replace_all(b"X=2",b"X=@d@",b"@0@/@@/@1@@1@") admits Some([88,61,50,47,64,47,50,50]);
+example replace_all(b"abcabc",b"abc",b"") admits Some([]);
+example replace_all(b"aaa",b"aa",b"aaaa") admits Some([97,97,97,97,97]);
+example replace_all(b"az",b"@d@",b"@1@") admits Some([97,122]);
+example replace_all(b"",b"@w@",b"@0@") admits Some([]);
+example replace_all(b"=x + y;",b"=@*@;",b"@1@") admits Some([120,32,43,32,121]);
+example replace_all(b"v\n = 5",b"@w@@s@=@s@@d@",b"@1@-@2@") admits Some([118,45,53]);
+example replace_all([255,0,255],[255],b"@0@@0@") admits Some([255,255,0,255,255]);
+example replace_all(b"1,2,3,4,5,6,7,8,9,0",b"@d@,@d@,@d@,@d@,@d@,@d@,@d@,@d@,@d@,@d@",b"@10@") admits Some([48]);
+example replace_all(b"1",b"@d@",b"@2@") admits None;
+example replace_all(b"abc",b"@d@",b"@2@") admits None;
+example replace_all(b"",b"@s@",b"") admits None;
+example replace_all(b"",b"x",b"@") admits None;
+example replace_all(b"!",b"!",b"@x@") admits None;
+example replace_all(b"!",b"!",b"@18446744073709551616@") admits None;
+example replace_all(b"aa",b"a",b"aa") admits Some([97,97,97,97]);
+example replace_all(b"aa",b"",b"aa") forbids Some([97,97]);

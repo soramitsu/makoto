@@ -57,3 +57,54 @@ for call in '["bad",["fbits"]]' '["zB",["unit","unit","unit","unit","fbits"]]' \
     reject widths bad "$f/types.sail"
 done
 echo 'Matched fixed input widths, including the setter and constructor. Rejected 24 changes.'
+
+# Each digest is from the independent generator, including the NUL between
+# the decoded helper names and the instrumented C program.
+model=$f/model.c
+sail=$f/model.sail
+rows=$f/trace.json
+template=$here/../concrete_trace.c
+matches() {
+    digest=$1
+    shift
+    "$bin" "$@" >actual
+    test "$(shasum -a 256 actual | cut -d' ' -f1)" = "$digest"
+}
+matches 74eead79d0ef5c1e4244dcf19e23d6be87884350ff1ad144ad9daf7a5ab586f9 schema "$model" "$sail"
+matches 7f20e7c923966a9fda33889cf7b8fe579eeb08965870b7505da76271997107f3 bank-schema "$model" "$sail"
+matches 920803810b70e039567d53f47f302dc0b2dc3071f37eb69da761739fa8b79765 direct "$model" "$sail" "$rows" "$template"
+matches ea34d025769140e3bb7d0b05f6c8532bb9faccd8a7adab3108f631f22695f279 direct-fpsr "$model" "$sail" "$rows" "$template"
+matches 7cde20d944f12ad7af5640fad0fac0b6e1d889c73451dcf7df8dd2552dea2695 observer "$model" "$sail" "$rows" "$template"
+for mode in direct observer; do
+    for change in 's/zR1;/zR2x;/' 's/zdepth;/zmissing;/' 's/zClosed/Closed/' \
+        's/unit zexecute_Skip/unit zno/'; do
+        sed "$change" "$model" >bad
+        reject "$mode" bad "$sail" "$rows" "$template"
+    done
+    for change in 's/type Word/type Other/' 's/bits(5)/bits(65)/' 's/register R1/register R2/'; do
+        sed "$change" "$sail" >bad
+        reject "$mode" "$model" bad "$rows" "$template"
+    done
+    for width in 'bits(65)' 'bits(0)' "bits('n)"; do
+        jq --arg w "$width" '.[0][1].parameters[3][2]=$w' "$rows" >bad
+        reject "$mode" "$model" "$sail" bad "$template"
+    done
+    jq '.[0][1].parameters[0][0]="m"' "$rows" >bad
+    reject "$mode" "$model" "$sail" bad "$template"
+done
+for change in 's/zCode(zc)/zc/' 's/zCode(zc)/zCode(zCode(zc))/' 's/[*]zanswer/zanswer/' \
+    's/void zPair/unit zPair/' 's/zPair(&pair/zOther(\&pair/'; do
+    sed "$change" "$model" >bad
+    reject observer bad "$sail" "$rows" "$template"
+done
+for change in 's/val Pair/val Other/' 's/bits(4) -> bits(4)/bits(4) -> bits(65)/' \
+    "s/bits('n), bits(4)/bits('n), bits(0)/"; do
+    sed "$change" "$sail" >bad
+    reject observer "$model" bad "$rows" "$template"
+done
+cp "$sail" bad
+echo 'val Code : bits(4) -> bits(3)' >>bad
+reject schema "$model" bad
+cat "$template" "$template" >bad
+reject observer "$model" "$sail" "$rows" bad
+echo 'Matched both schemas and three generated programs. Rejected 30 paired changes and two additional ambiguities.'

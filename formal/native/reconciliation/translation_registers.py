@@ -94,16 +94,6 @@ NAMES = {"_VTTBR_EL2": "vbase", "VTCR_EL2": "vctrl",
 SOURCES = {"TTBR0_read": "bank0", "TTBR1_read": "bank1", "HTTBR": "hyp", "VTTBR": "legacy"}
 SITES = tuple(context.LEAF + level for level in context.LEVELS)
 CALLERS = tuple("z" + key for key in SITES)
-PROOFS = {
-    "AddressRegisters": ("maskAt cutExact inserted spanExact loopPrefix updateExact subrangeExact "
-                         "toLargeExact rangeExact updateValue extractValue banked hyp bankField hypField "
-                         "atBit enableExact hostExact lowVmid vmidExact fields narrow switches order hostOrder vmidOrder exactFields reduce "
-                         "sequence frame trace historic", "33323333233333333323333112322232"),
-    "RegisterTables": ("sourceOk targetOk featureCode wrongOffset wrongBank wrongWidth wrongVmid "
-                        "decoded paired crossRevision", "1111111332"),
-}
-
-
 def tokens(text, c):
     if c:
         return [t.decode("ascii") for t in census.lex(text.encode())]

@@ -13,10 +13,10 @@ In the [vector audit environment](../grouped-arm64.md), run
 
 ```sh
 MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
-  "$py" -OB "$d/sail_correspondence.py" --controls
+  sh "$d/sail_correspondence.sh" --controls
 ```
 
-The [observer](../sail_correspondence.py) checks the Sail and generated
+The [observer](../sail_arguments/README.md) checks the Sail and generated
 C file identities before extracting both argument lists. The
 [Makoto program](src/main.mkt) writes those lists into the six Lean
 modules using the original field order and both original encodings.

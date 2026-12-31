@@ -1,0 +1,526 @@
+// Extend every open path of --fans. Independently obtain parameters
+// for the Piezas family from the roots of the outside occurrences.
+fn append(dst: &mut Vec<BigInt>, src: &[BigInt]) uses alloc {
+    assert vec_try_reserve(&mut dst,src.len());
+    for i in 0usize..src.len() { vec_push(&mut dst,src[i]); }
+}
+
+fn clique(row: &[BigInt]) -> bool {
+    for i in 0usize..row.len()/2 {
+        let x = sixths::get(&row,i);
+        if x.n == 0 || x.d <= 0 { return false; }
+        for j in 0usize..i {
+            let y = sixths::get(&row,j);
+            if x.n*y.d == x.d*y.n || !sixths::edge(x,y) { return false; }
+        }
+    }
+    true
+}
+
+fn collect(three: &[BigInt], vals: &[BigInt], paths: &mut Vec<BigInt>) uses alloc {
+    let m = vals.len()/2;
+    if m < 4 { return; }
+    assert m <= 15;
+    let mut edges = [false;225];
+    for i in 0usize..m {
+        let x = sixths::get(&vals,i);
+        assert reseed::meets(&three,x);
+        for j in 0usize..i {
+            let hit = sixths::edge(x,sixths::get(&vals,j));
+            edges[i*m+j] = hit;
+            edges[j*m+i] = hit;
+        }
+    }
+    // Anchor triple, center, then the unordered pair of leaves.
+    for v in 0usize..m {
+        for i in 1usize..m {
+            if !edges[v*m+i] { continue; }
+            for j in 0usize..i {
+                if !edges[v*m+j] || edges[i*m+j] { continue; }
+                append(&mut paths,&three);
+                append(&mut paths,&vals[2*v..2*v+2]);
+                append(&mut paths,&vals[2*i..2*i+2]);
+                append(&mut paths,&vals[2*j..2*j+2]);
+            }
+        }
+    }
+}
+
+fn trial(three: &[BigInt], common: &[BigInt], all: &[BigInt], id: usize, paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>) -> Option<usize> uses alloc, io {
+    let mut vals: Vec<BigInt> = vec_new();
+    while true {
+        let b = cascade::byte();
+        if b == 116 { break; }
+        if b != 98 || !cascade::expect(b"eyond,") { return None; }
+        let label = cascade::number(44)?;
+        let x = cascade::read(10)?;
+        if label != id as BigInt || triangles::height(x)>100000 || !reseed::meets(&three,x) { return None; }
+        if arrivals::same(&vals,x) || arrivals::same(&all,x) || vals.len() >= 30 { return None; }
+        arrivals::insert(&mut vals,x);
+        append(&mut outside,&three);
+        assert vec_try_reserve(&mut outside,2);
+        vec_push(&mut outside,x.n); vec_push(&mut outside,x.d);
+    }
+    if !cascade::expect(b"rial,") { return None; }
+    let label = cascade::number(44)?;
+    if label != id as BigInt { return None; }
+    for i in 0usize..3 {
+        let x = cascade::read(44)?;
+        if x.n != three[2*i] || x.d != three[2*i+1] { return None; }
+    }
+    let direct = cascade::number(44)?;
+    let count = cascade::number(44)?;
+    let size = cascade::number(10)?;
+    let mut low = vals.len()/2;
+    for i in 0usize..common.len()/2 {
+        if triangles::height(sixths::get(&common,i)) <= 100000 { low += 1; }
+    }
+    if low as BigInt != direct || count != (common.len()/2) as BigInt || vals.len()+common.len()>30 { return None; }
+    reseed::seeds(&three,&common,&mut vals);
+    if size != (vals.len()/2) as BigInt { return None; }
+    collect(&three,&vals,&mut paths);
+    Some(vals.len()/2)
+}
+
+fn load(paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, known: &mut Vec<BigInt>) -> Option<usize> uses alloc, io {
+    let mut source: Vec<BigInt> = vec_new();
+    let fresh = cascade::input(&mut source,true,true)?;
+    let n = source.len();
+    if fresh != 549 || n != 2602 { return None; }
+    let mut all: Vec<BigInt> = vec_new();
+    for i in 0usize..n { arrivals::insert(&mut all,pooled::value(&source,i)); }
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&all,&mut graph,&mut links);
+    if links[2] != 12202 { return None; }
+    let mut id = 0usize;
+    let mut size = 0usize;
+    for h in 0usize..fresh {
+        let i = 2*h;
+        for j in i+1..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in j+1..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&all,i,j,k,&mut three);
+                let mut common: Vec<BigInt> = vec_new();
+                for l in 0usize..n {
+                    if graph[i*n+l]+graph[j*n+l]+graph[k*n+l] == 3 {
+                        arrivals::insert(&mut common,sixths::get(&all,l));
+                    }
+                }
+                id += 1;
+                let row = trial(&three,&common,&all,id,&mut paths,&mut outside)?;
+                size += row;
+            }
+        }
+    }
+    if id != 2316 || size != 13289 || paths.len() != 12*1759 || outside.len() != 8*972 { return None; }
+    for i in 1usize..15 {
+        if !cascade::expect(b"six,") { return None; }
+        let label = cascade::number(44)?;
+        if label != i as BigInt { return None; }
+        let mut row: Vec<BigInt> = vec_new();
+        for j in 0usize..6 {
+            let end = if j<5 {44usize} else {10usize};
+            let x = cascade::read(end)?;
+            arrivals::insert(&mut row,x);
+        }
+        if row.len()!=12 || !clique(&row) { return None; }
+        append(&mut known,&row);
+    }
+    // Rebuild the sextuples without repeating the large parameter sieve.
+    for i in 1usize..2210 {
+        if !cascade::expect(b"row,") { return None; }
+        let label = cascade::number(44)?;
+        let u = cascade::read(44)?;
+        let t = cascade::read(44)?;
+        let x = cascade::read(10)?;
+        if label != i as BigInt || triangles::height(u)>96 || triangles::height(t)>4096 { return None; }
+        let p = fraction::reduced(u.n as i128,4*(u.d as i128));
+        if fraction::height(p)>24 { return None; }
+        let mut row: Vec<BigInt> = vec_new();
+        if !quartic::build(p.n,p.d,fraction::reduced(t.n as i128,t.d as i128),&mut row) { return None; }
+        arrivals::insert(&mut row,x);
+        if row.len()!=12 || !clique(&row) { return None; }
+        append(&mut known,&row);
+    }
+    if cascade::byte()!=256 { return None; }
+    Some(size)
+}
+
+// Reuse the homogeneous formulas of families::piezas at unbounded
+// parameter height. An algebraic family generates proposals only.
+fn piezas(t: interpolate::Ratio, six: &mut Vec<BigInt>) -> bool uses alloc {
+    let x = t.n; let y = t.d;
+    if x <= y || y <= 0 { return false; }
+    let u = x*x; let v = y*y; let z = x*y;
+    let a = u-2*z-v;
+    let b = u+2*z-v;
+    let c = 4*z*(u-v);
+    let e = u*u*u-7*u*u*v+7*u*v*v-v*v*v;
+    let f = 4*z*(u*u-6*u*v+v*v);
+    if a*b*c*e*f == 0 { return false; }
+    parabola::put(&mut six,a*(u+2*z+3*v)*(3*u-2*z+v),c*b);
+    parabola::put(&mut six,c*a,b*b*b);
+    parabola::put(&mut six,c*b,a*a*a);
+    parabola::put(&mut six,b*(u-2*z+3*v)*(3*u+2*z+v),c*a);
+    parabola::put(&mut six,z*(-u*u+14*u*v-v*v),e);
+    parabola::put(&mut six,3*u*u*u-13*u*u*v+13*u*v*v-3*v*v*v,f);
+    clique(&six)
+}
+
+// Pick the simplest ratio of two distinct nonzero square roots for
+// the three edges incident to the recovered fourth. Always take t>1.
+fn ratio(row: &[BigInt]) -> interpolate::Ratio {
+    let y = sixths::get(&row,3);
+    let mut best = interpolate::Ratio { n:0, d:1 };
+    for i in 0usize..3 {
+        let x = sixths::get(&row,i);
+        let d = x.d*y.d;
+        let r = interpolate::root(d*(d+x.n*y.n));
+        assert r >= 0;
+        if r == 0 { continue; }
+        for j in 0usize..i {
+            let z = sixths::get(&row,j);
+            let b = z.d*y.d;
+            let s = interpolate::root(b*(b+z.n*y.n));
+            if s <= 0 || r*b==s*d { continue; }
+            let mut t = interpolate::Ratio { n:r*b, d:s*d };
+            if t.n < t.d { let v = t.n; t.n = t.d; t.d = v; }
+            t = interpolate::reduced(t);
+            if best.n==0 || t.n<best.n { best = t; }
+        }
+    }
+    best
+}
+
+// Try both relative signs on the leaves and on a third abscissa.
+// The latter is zero, or the omitted anchor for a cubic.
+fn interpolate_pair(row: &[BigInt], x: interpolate::Ratio, y: interpolate::Ratio, z: interpolate::Ratio, path: &[BigInt], vals: &mut Vec<BigInt>) uses alloc {
+    let f = triangles::poly(&row);
+    let p = triangles::node(&row,x);
+    let q = triangles::node(&row,y);
+    let r = triangles::node(&row,z);
+    for sign in 0usize..4 {
+        let mut a = q; let mut b = r;
+        if sign%2 == 1 { a.y = -a.y; }
+        if sign>=2 { b.y = -b.y; }
+        let w = triangles::fourth(f,p,a,b);
+        if w.n==0 || w.d<=0 || sixths::member(&path,w) { continue; }
+        triangles::add(&mut vals,w);
+    }
+}
+
+fn candidates(path: &[BigInt], vals: &mut Vec<BigInt>, tiers: &mut [usize]) uses alloc {
+    let mut regular: Vec<BigInt> = vec_new();
+    sixths::propose(&path[0..8],4,&mut regular);
+    sixths::propose(&path[0..8],3,&mut regular);
+    for i in 0usize..regular.len()/2 {
+        let x = sixths::get(&regular,i);
+        if !arrivals::same(&path,x) { arrivals::insert(&mut vals,x); }
+    }
+    tiers[0] = vals.len()/2;
+    let x = sixths::get(&path,4);
+    let y = sixths::get(&path,5);
+    let zero = interpolate::Ratio { n:0, d:1 };
+    interpolate_pair(&path[0..8],x,y,zero,&path,&mut vals);
+    tiers[1] = vals.len()/2;
+    for omit in 0usize..4 {
+        let mut three: Vec<BigInt> = vec_new();
+        for i in 0usize..4 {
+            if i!=omit { arrivals::insert(&mut three,sixths::get(&path,i)); }
+        }
+        interpolate_pair(&three,x,y,zero,&path,&mut vals);
+        interpolate_pair(&three,x,y,sixths::get(&path,omit),&path,&mut vals);
+    }
+    tiers[2] = vals.len()/2;
+    assert tiers[2]<=46;
+}
+
+// Three distinct queries per policy. Exact labels are a replay oracle
+// for the number of compatible anchors among the four.
+fn benchmark(vals: &[BigInt], labels: &[usize], kinds: &[usize], rng: &mut [u64], totals: &mut [usize]) uses alloc {
+    let n = vals.len()/2;
+    if n<3 { return; }
+    totals[0] += 1;
+    let mut order = [0usize;46];
+    for i in 0usize..n { order[i] = i; }
+    let mut left = n;
+    while left>1 {
+        let k = (history::word(&mut rng)%(left as u64)) as usize;
+        left -= 1;
+        let a = order[k]; order[k] = order[left]; order[left] = a;
+    }
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,4*n) && vec_try_reserve(&mut costs,3);
+    for i in 0usize..n {
+        let x = sixths::get(&vals,order[i]);
+        vec_push(&mut rows,fifths::bits(x.n)); vec_push(&mut rows,fifths::bits(x.d));
+        vec_push(&mut rows,if x.n<0 {1u128} else {0u128});
+        vec_push(&mut rows,kinds[order[i]] as u128);
+    }
+    let mut learner = pool::new(&rows,4);
+    let mut high = 0u128; let mut best = 0usize;
+    let mut used = [false;92];
+    for turn in 0usize..3 {
+        match pool::next(&mut learner,&rows,&costs,best,high) {
+            Some(j) => {
+                let score = labels[order[j]];
+                if score==4 { totals[1]+=1; }
+                let loss = (4-score) as u128;
+                vec_push(&mut costs,loss);
+                if loss>high { high=loss; }
+                if loss<costs[best] { best=turn; }
+            }
+            None => { assert false; }
+        }
+        if labels[order[turn]]==4 { totals[2]+=1; }
+        for method in 0usize..2 {
+            let mut top = n;
+            for i in 0usize..n {
+                let j = order[i];
+                if used[46*method+j] { continue; }
+                if top==n || (method==1 && kinds[j]<kinds[top]) ||
+                    ((method==0 || kinds[j]==kinds[top]) && triangles::height(sixths::get(&vals,j))<triangles::height(sixths::get(&vals,top))) {
+                    top=j;
+                }
+            }
+            used[46*method+top]=true;
+            if labels[top]==4 { totals[3+method]+=1; }
+        }
+    }
+}
+
+fn fifths(path: &[BigInt], live: &mut Vec<BigInt>, stats: &mut [usize], rng: &mut [u64], bench: &mut [usize]) uses alloc {
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut tiers=[0usize;3];
+    candidates(&path,&mut vals,&mut tiers);
+    let mut labels=[0usize;46];
+    let mut kinds=[0usize;46];
+    append(&mut live,&path[8..12]);
+    for i in 0usize..tiers[2] {
+        let x = sixths::get(&vals,i);
+        let kind = if i<tiers[0] {0usize} else if i<tiers[1] {1usize} else {2usize};
+        kinds[i]=kind; stats[kind]+=1;
+        for j in 0usize..4 {
+            if sixths::edge(x,sixths::get(&path,j)) { labels[i]+=1; }
+        }
+        if labels[i]==4 {
+            stats[3+kind]+=1;
+            arrivals::insert(&mut live,x);
+        }
+    }
+    benchmark(&vals,&labels,&kinds,&mut rng,&mut bench);
+}
+
+fn output(id: usize, six: &[BigInt], x: interpolate::Ratio) uses io {
+    let mut missing = 0usize;
+    for j in 0usize..6 {
+        if !sixths::edge(x,sixths::get(&six,j)) {
+            if missing!=0 { return; }
+            missing=j+1;
+        }
+    }
+    let total = if missing==0 {21usize} else {20usize};
+    assert sixths::audit(&six,x)==total;
+    print_str("set,0,"); print_uint(id as u64); print_str(","); print_uint(total as u64);
+    for j in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,j)); }
+    print_str(","); sixths::show(x); print_str(","); print_uint(missing as u64); println();
+}
+
+fn seventh(id: usize, six: &[BigInt], data: &mut [usize], stats: &mut [usize]) uses alloc, io {
+    assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
+    let mut vals: Vec<BigInt> = vec_new();
+    for j in 3usize..6 { sixths::propose(&six,j,&mut vals); }
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&six,10000000000,&mut data,&mut direct,&mut stats[7..11]);
+    if id%50==1 {
+        let mut control: Vec<BigInt> = vec_new();
+        projective::search(&six,10000000,&mut data,&mut control,&mut stats[11..15]);
+        for i in 0usize..control.len()/2 { assert arrivals::same(&direct,sixths::get(&control,i)); }
+        for i in 0usize..direct.len()/2 {
+            let z = sixths::get(&direct,i);
+            if triangles::height(z)<=10000000 { assert arrivals::same(&control,z); }
+        }
+        stats[15]+=1;
+    }
+    for i in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,i);
+        let mut edges = 0usize;
+        for j in 0usize..6 {
+            if sixths::edge(x,sixths::get(&six,j)) { edges+=1; }
+        }
+        stats[edges]+=1;
+        if edges>=5 {
+            output(id,&six,x);
+            if edges==6 && triangles::height(x)<=10000000000 { assert arrivals::same(&direct,x); }
+        }
+    }
+    for i in 0usize..direct.len()/2 {
+        let x = sixths::get(&direct,i);
+        assert sixths::audit(&six,x)==21;
+        if !arrivals::same(&vals,x) { output(id,&six,x); }
+    }
+}
+
+fn study(paths: &[BigInt], outside: &[BigInt], known: &[BigInt]) uses alloc, io {
+    let mut index = quartic::empty();
+    let mut stored: Vec<BigInt> = vec_new();
+    for i in 0usize..known.len()/12 {
+        let ok = quartic::record(&mut index,&mut stored,&known[12*i..12*i+12]);
+        if i>=14 { assert ok; }
+    }
+    let earlier = additional::prior();
+    for i in 0usize..698 {
+        let mut row: Vec<BigInt> = vec_new();
+        sixths::convert(&earlier[12*i..12*i+12],&mut row);
+        let added = quartic::record(&mut index,&mut stored,&row);
+    }
+    let before = stored.len()/12;
+    print_str("# input,open_paths,outside,comparison_sixes"); println();
+    let mut counts=[0usize;3];
+    counts[0]=paths.len()/12; counts[1]=outside.len()/8; counts[2]=before;
+    print_str("input,"); triangles::show(&counts);
+    let mut rng = [42u64];
+    let mut bench = [0usize;5];
+    let mut stats=[0usize;10];
+    let mut data=[0usize;45100];
+    let mut totals=[0usize;16];
+    print_str("# new,id,path,outside,parameter,a,b,c,d,e,f"); println();
+    for h in 0usize..paths.len()/12 {
+        let mut path: Vec<BigInt> = vec_new();
+        append(&mut path,&paths[12*h..12*h+12]);
+        let mut live: Vec<BigInt> = vec_new();
+        fifths(&path,&mut live,&mut stats,&mut rng,&mut bench);
+        for i in 2usize..live.len()/2 {
+            for j in 0usize..i {
+                stats[6]+=1;
+                if !sixths::edge(sixths::get(&live,i),sixths::get(&live,j)) { continue; }
+                stats[7]+=1;
+                let mut six: Vec<BigInt> = vec_new();
+                append(&mut six,&path[0..8]);
+                append(&mut six,&live[2*i..2*i+2]);
+                append(&mut six,&live[2*j..2*j+2]);
+                assert clique(&six);
+                let fresh = quartic::record(&mut index,&mut stored,&six);
+                if fresh {
+                    stats[8]+=1;
+                    let id=stored.len()/12-before;
+                    print_str("new,"); print_uint(id as u64); print_str(","); print_uint((h+1) as u64); print_str(",0,0");
+                    for k in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,k)); }
+                    println();
+                    seventh(id,&six,&mut data,&mut totals);
+                }
+                for k in 0usize..live.len()/2 {
+                    if k==j || k==i { continue; }
+                    let z=sixths::get(&live,k);
+                    if sixths::edge(z,sixths::get(&live,i)) && sixths::edge(z,sixths::get(&live,j)) {
+                        stats[9]+=1; output(h+1,&six,z);
+                    }
+                }
+            }
+        }
+    }
+    print_str("# paths,regular,quartic,cubic,regular5,quartic5,cubic5,pairs,sixes,new6,seven_visits"); println();
+    print_str("paths,"); triangles::show(&stats);
+    print_str("# ranking,pools,learn,shuffle,height,regular_then_height"); println();
+    print_str("ranking,"); triangles::show(&bench);
+    let mut seen=quartic::empty();
+    let mut unique: Vec<BigInt> = vec_new();
+    let mut tally=[0usize;4];
+    for i in 0usize..outside.len()/8 {
+        let t=ratio(&outside[8*i..8*i+8]);
+        let mut six: Vec<BigInt> = vec_new();
+        if !piezas(t,&mut six) { continue; }
+        tally[0]+=1;
+        if !quartic::record(&mut seen,&mut unique,&six) { continue; }
+        tally[1]+=1;
+        if !quartic::record(&mut index,&mut stored,&six) { tally[2]+=1; continue; }
+        tally[3]+=1;
+        let id=stored.len()/12-before;
+        print_str("new,"); print_uint(id as u64); print_str(",0,"); print_uint((i+1) as u64);
+        print_str(","); sixths::show(t);
+        for j in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,j)); }
+        println();
+        seventh(id,&six,&mut data,&mut totals);
+    }
+    print_str("# lifted,valid,distinct,overlap,new6"); println();
+    print_str("lifted,"); triangles::show(&tally);
+    print_str("# regular7,15,16,17,18,19,20,21"); println();
+    print_str("regular7,"); triangles::show(&totals[0..7]);
+    print_str("# bounded,classes,probes,primitive,seventh,control_classes,control_probes,control_primitive,control_seventh,controls"); println();
+    print_str("bounded,"); triangles::show(&totals[7..16]);
+}
+
+pub fn run() -> u8 uses alloc, io {
+    let mut paths: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut known: Vec<BigInt> = vec_new();
+    match load(&mut paths,&mut outside,&mut known) {
+        Some(n) => { study(&paths,&outside,&known); 0 }
+        None => { eprint_bytes(b"invalid wedge rows\n"); 1 }
+    }
+}
+
+#[test]
+fn recovered_root_ratio_and_repeated_member() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    parabola::put(&mut row,1,1); parabola::put(&mut row,3,1);
+    parabola::put(&mut row,8,1); parabola::put(&mut row,120,1);
+    assert clique(&row);
+    // 11, 19, 31 are the three incident square roots.
+    let t = ratio(&row);
+    assert t.n==19 && t.d==11;
+    let mut six: Vec<BigInt> = vec_new();
+    assert piezas(t,&mut six);
+    let mut legacy = [0u64;12];
+    families::piezas(19,11,&mut legacy);
+    let mut reference: Vec<BigInt> = vec_new();
+    sixths::convert(&legacy,&mut reference);
+    for i in 0usize..12 { assert reference[i]==six[i]; }
+    assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
+    six[0]+=1;
+    assert !clique(&six);
+    let mut invalid: Vec<BigInt> = vec_new();
+    assert !piezas(interpolate::Ratio { n:1,d:1 },&mut invalid);
+    assert !piezas(interpolate::Ratio { n:2,d:1 },&mut invalid);
+}
+
+#[test]
+fn two_open_paths_and_no_triangle_as_path() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut paths: Vec<BigInt> = vec_new();
+    collect(&row[0..6],&row[6..14],&mut paths);
+    assert paths.len()==24;
+    for i in 0usize..2 {
+        let first = 12*i;
+        let a = sixths::get(&paths,6*i+4);
+        let b = sixths::get(&paths,6*i+5);
+        assert !sixths::edge(a,b);
+        assert sixths::audit(&paths[first..first+10],b)==14;
+    }
+    let mut full: Vec<BigInt> = vec_new();
+    collect(&row[0..6],&row[6..12],&mut full);
+    assert full.len()==0;
+    let mut stats = [0usize;10];
+    let mut bench = [0usize;5];
+    let mut rng = [42u64];
+    let mut restored = 0usize;
+    for omit in 0usize..5 {
+        let mut path: Vec<BigInt> = vec_new();
+        triangles::withhold(&row,omit,&mut path);
+        append(&mut path,&row[10..14]);
+        let mut live: Vec<BigInt> = vec_new();
+        fifths(&path,&mut live,&mut stats,&mut rng,&mut bench);
+        for i in 2usize..live.len()/2 {
+            let x = sixths::get(&live,i);
+            assert !arrivals::same(&path,x);
+            assert sixths::audit(&path[0..8],x)==10;
+        }
+        if arrivals::same(&live,sixths::get(&row,omit)) { restored+=1; }
+    }
+    assert restored>0 && bench[0]>0;
+}

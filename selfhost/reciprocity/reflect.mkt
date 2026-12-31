@@ -444,6 +444,154 @@ fn names(s: &[u8]) -> Option<()> uses io {
     if !matches(&s,&mut p,b")?;if check{p.checks+=1;return Some(());}if sealed{let opaque=fresh(&mut a,SEALED,ty)?;value=opaque;p.proofs+=1;}") { return None; }
     if !matches(&s,&mut p,b"add_name(&mut p,start,end,value,sealed)?;p.globals+=1;p.declarations+=1;Some(())}") { return None; }
     print_str(")))\n");
+    certificate(&s)
+}
+// Project the cert=true path to section selection, change in the check
+// counter and final counter positivity. The two counter increments and
+// the early return of a query are matched by names above. Keep the
+// marker traversal and error exit fixed around the selected predicates.
+fn certificate(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s,b"fn run")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(s:&[u8],cert:bool)->u8 uses io,alloc{let mut stops=[0usize;3];for j in 0usize..3 {stops[j]=s.len();}") { return None; }
+    if !matches(&s,&mut p,b"let mut markers=0usize;for i in 0usize..s.len(){if s[i]==0{if !cert||markers>=2{return 1;}stops[markers]=i;markers+=1;}}") { return None; }
+    if !matches(&s,&mut p,b"if cert&&markers!=2{return 1;}let mut a=Arena{data:vec_new(),buckets:vec_new(),rules:vec_new(),fresh:0,") { return None; }
+    if !matches(&s,&mut p,b"budget:200000000,want:0,got:0,site:0};if initialize(&mut a)==None||primitives(&mut a)==None{return 1;}") { return None; }
+    if !matches(&s,&mut p,b"let mut p=Reader{cursor:0,names:vec_new(),used:0,globals:0,declarations:0,proofs:0,checks:0,offset:0,limit:0};") { return None; }
+    if !matches(&s,&mut p,b"let mut segment=0usize;while true{let stop=stops[segment];skip(&s[0..stop],&mut p);if p.cursor==stop{") { return None; }
+    if !matches(&s,&mut p,b"if segment==markers{break;}segment+=1;p.cursor+=1;continue;}let checks=p.checks;if declaration(&s[0..stop],&mut p,&mut a)==None{") { return None; }
+    if !matches(&s,&mut p,b"let mut line=1usize;for i in 0usize..p.cursor{if s[i]==10{line+=1;}}eprint_bytes(b\"open dependent obligation \");") { return None; }
+    if !matches(&s,&mut p,b"eprint_bytes(&s[p.offset..p.limit]);eprint_bytes(b\" at line \");decimal(line);eprint_bytes(b\" after \");decimal(a.data.len()/STRIDE);eprint_bytes(b\" nodes\\n\");") { return None; }
+    if !matches(&s,&mut p,b"if a.site!=0{eprint_bytes(b\"application \");describe(&s,&p,&a,a.site,10);eprint_bytes(b\"\\n\");}") { return None; }
+    if !matches(&s,&mut p,b"if a.want!=0{eprint_bytes(b\"expected \");describe(&s,&p,&a,a.want,10);eprint_bytes(b\"\\n\");}") { return None; }
+    if !matches(&s,&mut p,b"if a.got!=0{eprint_bytes(b\"inferred \");describe(&s,&p,&a,a.got,10);eprint_bytes(b\"\\n\");}return 1;}") { return None; }
+    if !matches(&s,&mut p,b"if cert&&(segment==") { return None; }
+    let stage = flag(&s,&mut p)?;
+    if stage > 2 || !matches(&s,&mut p,b")!=(") { return None; }
+    let grew = matches(&s,&mut p,b"p.checks>checks");
+    if !grew && !matches(&s,&mut p,b"p.checks==checks") { return None; }
+    if !matches(&s,&mut p,b"){return 1;}}if p.proofs==0") { return None; }
+    let need = matches(&s,&mut p,b"||(cert&&p.checks==0)");
+    if !matches(&s,&mut p,b"{return 1;}print_str(\"makoto-dependent/1: \");print_uint(p.proofs as u64);print_str(\" theorems, \");") { return None; }
+    if !matches(&s,&mut p,b"print_uint((p.declarations-p.proofs)as u64);print_str(\" definitions, \");print_uint(p.checks as u64);print_str(\" checked conclusions\\n\");0}") { return None; }
+    print_str("(def MtGate (-> (-> Prop Prop Prop Prop) Prop Prop)\n  (fn k (-> Prop Prop Prop Prop) inc Prop (Iff (k");
+    for i in 0usize..3 {
+        print_str(" ");
+        if i == stage { truth(1); } else { truth(0); }
+    }
+    if grew { print_str(") inc)))\n"); } else { print_str(") (Not inc))))\n"); }
+    print_str("(def MtExit (-> Prop Prop Prop) (fn proofs Prop checks Prop ");
+    if need { print_str("(And proofs checks)"); } else { print_str("proofs"); }
+    print_str("))\n");
+    Some(())
+}
+// Skip one mutually exclusive arm, just after its opening brace. Never
+// skip a statement which executes on the let or lambda path.
+fn head_other(s: &[u8], p: &mut Scan) -> Option<()> {
+    let mut depth = 1usize;
+    while depth != 0 {
+        let i = token(&s,&mut p)?;
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 { depth -= 1; }
+    }
+    Some(())
+}
+// x,y are the value/body of LET or the two children of APP. The archive
+// also stores the LET annotation in u.x, outside this projected language.
+// a,b are the domain and body of the lambda reached by the first call.
+fn head_arg(s: &[u8], p: &mut Scan, small: bool, local: bool, body: usize) -> Option<usize> {
+    if body != 0 && matches(&s,&mut p,b"body") { return Some(body); }
+    let k = field(&s,&mut p,small)?;
+    if !small && local {
+        if k == 1 { return None; }
+        return Some(k-1);
+    }
+    if k > 2 { return None; }
+    Some(k)
+}
+fn head_name(k: usize) uses io {
+    if k == 3 { print_str("a"); }
+    else if k == 4 { print_str("b"); }
+    else { emit_field(k); }
+}
+fn head_paths(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s,b"fn head")?;
+    let mut p = Scan { at: start };
+    let small = matches(&s,&mut p,b"(a:&mut Arena,t:usize,depth:usize)");
+    if !small && !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,t:usize,depth:usize)") {
+        return None;
+    }
+    if !matches(&s,&mut p,b"->Option<usize> uses alloc{") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"if depth>4096||a.budget==0||a.data[t+3]!=0{return None;}a.budget-=1;")
+            || !matches(&s,&mut p,b"if a.data[t+5]!=0{return Some(a.data[t+5]);}")
+            || !matches(&s,&mut p,b"let k=tag(&a,t);let x=first(&a,t);let y=second(&a,t);")
+            || !matches(&s,&mut p,b"let mut out=t;if k==LET{let z=open_body(&mut a,") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"if depth>4096&&w.site==0{w.site=t;}tick(&mut w,depth)?;")
+            || !matches(&s,&mut p,b"if w.data[t+4]!=0{return None;}if w.data[t+6]!=0{return Some(w.data[t+6]);}")
+            || !matches(&s,&mut p,b"let u=node(&w,t);let mut out=t;if u.tag==LET{let v=open_term(&mut w,") {
+            return None;
+        }
+    }
+    let l = head_arg(&s,&mut p,small,true,0)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let r = head_arg(&s,&mut p,small,true,0)?;
+    if small {
+        if !matches(&s,&mut p,b")?;let r=head(&mut a,z,depth+1)?;out=r;}else if k==APP{let f=head(&mut a,") {
+            return None;
+        }
+    } else {
+        if !matches(&s,&mut p,b")?;let a=head(&g,&mut l,&mut w,v,depth+1)?;out=a;}else if u.tag==CST{") {
+            return None;
+        }
+        head_other(&s,&mut p)?;
+        if !matches(&s,&mut p,b"else if u.tag==APP{let fast=evaluate(&g,&mut l,&mut w,t,depth+1)?;")
+            || !matches(&s,&mut p,b"if fast!=0{w.data[t+6]=fast;return Some(fast);}let f=head(&g,&mut l,&mut w,") {
+            return None;
+        }
+    }
+    let fun = head_arg(&s,&mut p,small,false,0)?;
+    if !matches(&s,&mut p,b",depth+1)?;") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"if tag(&a,f)==LAM{let body=") { return None; }
+    } else if !matches(&s,&mut p,b"let rebuilt=intern(&mut w,APP,f,u.y,0)?;let mut next=rebuilt;")
+        || !matches(&s,&mut p,b"if kind(&w,f)==LAM{let body=") { return None; }
+    let fst = matches(&s,&mut p,b"first");
+    if !fst && !matches(&s,&mut p,b"second") { return None; }
+    let body = if fst { 3usize } else { 4usize };
+    if small {
+        if !matches(&s,&mut p,b"(&a,f);let z=open_body(&mut a,") { return None; }
+    } else if !matches(&s,&mut p,b"(&w,f);let v=open_term(&mut w,") { return None; }
+    let u = head_arg(&s,&mut p,small,false,body)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let v = head_arg(&s,&mut p,small,false,body)?;
+    if small {
+        if !matches(&s,&mut p,b")?;let r=head(&mut a,z,depth+1)?;out=r;}else if tag(&a,f)==SUCC{") {
+            return None;
+        }
+        head_other(&s,&mut p)?;
+        if !matches(&s,&mut p,b"else{") { return None; }
+        head_other(&s,&mut p)?;
+        if !matches(&s,&mut p,b"}a.data[t+5]=out;Some(out)}") { return None; }
+    } else {
+        if !matches(&s,&mut p,b")?;next=v;}else{") { return None; }
+        head_other(&s,&mut p)?;
+        // When next is rebuilt the last head step is reflexivity.
+        if !matches(&s,&mut p,b"if next==rebuilt{out=rebuilt;}else{")
+            || !matches(&s,&mut p,b"let v=head(&g,&mut l,&mut w,next,depth+1)?;out=v;}}else if u.tag==PROJ{") {
+            return None;
+        }
+        head_other(&s,&mut p)?;
+        if !matches(&s,&mut p,b"w.data[t+6]=out;Some(out)}") { return None; }
+    }
+    if small { print_str("(def MhSmallLet "); } else { print_str("(def MhArchiveLet "); }
+    print_str("(-> KSig MfOpen KT KT MfResult) (fn w KSig o MfOpen x KT y KT (MfSeq (o ");
+    head_name(l); print_str(" "); head_name(r); print_str(") w)))\n");
+    if small { print_str("(def MhSmallBeta "); } else { print_str("(def MhArchiveBeta "); }
+    print_str("(-> KSig MfOpen KT KT KT KT KT Prop) (fn w KSig o MfOpen x KT y KT a KT b KT result KT (And (w ");
+    head_name(fun); print_str(" (KLam a b)) (MfSeq (o ");
+    head_name(u); print_str(" "); head_name(v); print_str(") w result))))\n");
     Some(())
 }
 fn command(a: &[u8], n: i64, b: &[u8]) -> bool {
@@ -456,7 +604,8 @@ fn main() -> u8 uses alloc, io, env {
     let n = os_arg(1,&mut arg);
     let cache = command(&arg,n,b"cache");
     let decl = command(&arg,n,b"names");
-    if (!cache && !decl && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
+    let head = command(&arg,n,b"head");
+    if (!cache && !decl && !head && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -471,6 +620,8 @@ fn main() -> u8 uses alloc, io, env {
         if comparison(&s) == None { return 1; }
     } else if decl {
         if names(&s) == None { return 1; }
+    } else if head {
+        if head_paths(&s) == None { return 1; }
     } else if translate(&s) == None { return 1; }
     0
 }
@@ -484,4 +635,18 @@ fn distinct_sources() {
     assert field(b"u.y",&mut p,true) == None;
     assert p.at == 0;
     assert field(b"u.y",&mut p,false) == Some(2usize);
+}
+
+#[test]
+fn projected_head_fields() {
+    let mut p = Scan { at: 0 };
+    assert head_arg(b"u.z",&mut p,false,true,0) == Some(2usize);
+    p.at = 0;
+    assert head_arg(b"u.x",&mut p,false,true,0) == None;
+    p.at = 0;
+    assert head_arg(b"u.z",&mut p,false,false,4) == None;
+    p.at = 0;
+    assert head_arg(b"body",&mut p,true,false,4) == Some(4usize);
+    p.at = 0;
+    assert head_other(b"{unfinished}",&mut p) == None;
 }

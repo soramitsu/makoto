@@ -73,11 +73,10 @@ pub const END: u64 = 4294967297;
 //   binders      previous, binder, carrier, source
 //   facts        previous, term, origin
 //   bound        previous, identity of a bound variable, term
-//   seen         previous, function, inputs, outputs (symbolic models)
 // `cur` is a table of the values of locals. Copies of a state share it
 // until `fork`.
 #[derive(Copy)]
-pub struct State { pub binders: u64, pub facts: u64, pub cur: usize, pub bound: u64, pub seen: u64 }
+pub struct State { pub binders: u64, pub facts: u64, pub cur: usize, pub bound: u64 }
 
 pub const THIS_OTHER: u64 = 0;
 pub const THIS_FN: u64 = 1;
@@ -95,19 +94,8 @@ pub struct Exec {
     // In a dispatch function every obligation is reported at the statement:
     // 0 elsewhere, 1 before the first statement, else its span plus 2.
     pub dispatch: u64,
-    // Enclosing loops, LOOP cells each. `m0` holds measures at the pre-head.
-    pub loops: Vec<u64>,
-    pub m0: Vec<u64>,
-    // Symbolic models: their call stack and what remains of each bound.
-    pub models: bool,
-    pub stack: Vec<u64>,
-    pub left: usize,
-    pub nodes: usize,
-    pub observed: usize,
-    // Return paths as addresses of a state and its outputs.
-    pub returns: Vec<u64>,
-    // Bindings of quantified test cases, see ob_cases.
-    pub cases: Vec<u64>,
+    // The innermost enclosing loop as a FRAME block, or 0.
+    pub frame: usize,
 }
 
 pub fn new_exec(w: &mut World, locals: u64, this: u64, id: u64) -> Exec uses alloc {
@@ -125,18 +113,17 @@ pub fn new_exec(w: &mut World, locals: u64, this: u64, id: u64) -> Exec uses all
     }
     let mut x = Exec {
         locals: locals, size: size, entry: entry, this: this, id: id, versions: versions, dispatch: dispatch,
-        loops: vec_new(), m0: vec_new(), models: false, stack: vec_new(), left: 0, nodes: 0, observed: 0,
-        returns: vec_new(), cases: vec_new(),
+        frame: 0,
     };
     x
 }
 
-pub fn same(st: &State) -> State {
-    State { binders: st.binders, facts: st.facts, cur: st.cur, bound: st.bound, seen: st.seen }
+pub fn again(st: &State) -> State {
+    State { binders: st.binders, facts: st.facts, cur: st.cur, bound: st.bound }
 }
 
 pub fn new_state(w: &mut World, size: usize) -> State uses alloc {
-    State { binders: 0, facts: 0, cur: table(&mut w,size), bound: 0, seen: 0 }
+    State { binders: 0, facts: 0, cur: table(&mut w,size), bound: 0 }
 }
 
 // A copy with its own table of values.
@@ -145,8 +132,6 @@ pub fn fork(w: &mut World, x: &Exec, st: State) -> State uses alloc {
     out.cur = copy_table(&mut w,st.cur,x.size);
     out
 }
-
-pub fn in_model(x: &Exec) -> bool { x.stack.len() > 0 }
 
 pub fn this_func(w: &World, x: &Exec) -> u64 { item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),x.id as usize) }
 pub fn is_partial(w: &World, x: &Exec) -> bool { x.this == THIS_FN && get(&w.p,this_func(&w,&x),FUNC_PARTIAL) == 1 }
@@ -237,7 +222,7 @@ pub fn fact(w: &mut World, st: &mut State, term: u64, origin: u64) uses alloc {
     st.facts = cell(&mut w,&xs);
 }
 
-pub fn open(w: &mut World, st: &mut State, label: u64, c: u64, source: u64) -> u64 uses alloc {
+pub fn open_binder(w: &mut World, st: &mut State, label: u64, c: u64, source: u64) -> u64 uses alloc {
     let b = binder_named(label,&mut w.t);
     let xs = [st.binders, b, c, source];
     st.binders = cell(&mut w,&xs);
@@ -287,7 +272,6 @@ pub fn alloc_next(w: &mut World, x: &mut Exec, st: &mut State, l: u64, why: u64,
 pub const DRAFT: usize = 8;
 
 pub fn raise_hint(w: &mut World, x: &Exec, st: &State, key: u64, class: u64, span: u64, what: u64, hint: u64, claim: u64) uses alloc {
-    if in_model(&x) { return; }
     let mut at = span;
     if x.dispatch > 1 { at = x.dispatch-2; }
     let xs = [key, class, at, what, hint, st.binders, st.facts, claim];

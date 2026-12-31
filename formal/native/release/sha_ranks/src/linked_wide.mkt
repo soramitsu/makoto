@@ -1,0 +1,181 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::decimal::digits;
+use std::sha256::hex;
+
+use std::json_members::ordered_object;
+use std::little_endian::load32;
+use linked::read;
+use linked::json;
+use linked::num;
+use linked::text;
+use linked::body;
+use linked::routine;
+use linked::image_key;
+use linked::environment;
+use linked::packet;
+use linked::sha;
+use linked::checked;
+use linked::pretty;
+
+// Locate the immutable width table. The independent rank checker
+// decodes these address words again and verifies the three load values.
+fn width_table(pc: u64, code: &[u8]) -> Option<u64> {
+    if code.len() != 704 || pc > u64::MAX-704 { return None; }
+    let adr = load32(&code,60) as u64;
+    let add = load32(&code,64) as u64;
+    let imm = ((adr >> 5)&524287)*4+((adr >> 29)&3);
+    let page = std::bit_fields::relative((pc+60)&0xfffffffffffff000,imm,21,12)?;
+    if page > u64::MAX-4095 { return None; }
+    Some(page+((add >> 10)&4095))
+}
+
+fn observe(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let layout = json(b"layout")?;
+    let code = read(b"code")?;
+    let names = json(b"names")?;
+    let target = routine(&names,b"sha512::compress")?;
+    let base = routine(&names,b"sha512::finalize")?;
+    let raw = body(&layout,&code,base)?;
+    let table = digits(width_table(base,&raw)?)?;
+    if equal(&mode,b"widths") {
+        let prefix = concat(b"[[",&table)?;
+        return concat(&prefix,b",24]]");
+    }
+    let start = digits(base)?;
+    let compressor = digits(target)?;
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&mode,b"trace") {
+        add(&mut fields,b"start",&start,false)?;
+        add(&mut fields,b"compress",&compressor,false)?;
+        add(&mut fields,b"width",b"128",false)?;
+        add(&mut fields,b"site",b"null",false)?;
+        return packet(&fields,&raw);
+    }
+    let callee = body(&layout,&code,target)?;
+    if equal(&mode,b"callee") { return Some(callee); }
+    if equal(&mode,b"wide") {
+        let costs = json(b"compressor/fixed-rounds.json")?;
+        let entry = field(&costs,field(&costs,0,b"entries"),b"sha512::compress");
+        checked(&costs,0,b"image_sha256",b"image")?;
+        checked(&costs,entry,b"proof_sha256",b"compressor/CompressorSha512.lean")?;
+        sha(&costs,entry,b"machine_sha256",&callee)?;
+        if num(&costs,entry,b"pc")? != target || num(&costs,entry,b"instructions_including_ret")? != 4801 {
+            return None;
+        }
+    }
+    let env = json(b"environment")?;
+    let traces = json(b"traces")?;
+    image_key(&mut fields,b"image")?;
+    environment(&mut fields,&layout)?;
+    add(&mut fields,b"pc",&start,false)?;
+    add(&mut fields,b"callee",&compressor,false)?;
+    add(&mut fields,b"table",&table,false)?;
+    add_value(&mut fields,b"symbols",&env,field(&env,0,b"imports"))?;
+    add(&mut fields,b"traces",&traces,false)?;
+    packet(&fields,&raw)
+}
+
+fn module_hashes(modules: &mut Vec<u8>, root: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let base = concat(&root,&name)?;
+    let src = concat(&base,b".lean")?;
+    let obj = concat(&base,b".olean")?;
+    let source = read(&src)?;
+    let compiled = read(&obj)?;
+    let a = hex(&source);
+    let b = hex(&compiled);
+    let mut pair: Vec<u8> = vec_new();
+    add(&mut pair,b"source_sha256",&a,true)?;
+    add(&mut pair,b"olean_sha256",&b,true)?;
+    let hashes = ordered_object(&pair)?;
+    add(&mut modules,&name,&hashes,false)
+}
+
+// Check both before and after transport. Only the newly verified
+// Rebound module may change while the archive is in use.
+fn dependencies() -> Option<Vec<u8>> uses alloc,fs {
+    let prior = json(b"previous/sha512-final-progress.json")?;
+    let costs = json(b"compressor/fixed-rounds.json")?;
+    let a = text(&prior,0,b"image_sha256")?;
+    let b = text(&costs,0,b"image_sha256")?;
+    if !equal(&a,&b) { return None; }
+    let entry = field(&costs,field(&costs,0,b"entries"),b"sha512::compress");
+    checked(&prior,0,b"proof_sha256",b"previous/Sha512FinalProgress.lean")?;
+    checked(&costs,entry,b"proof_sha256",b"compressor/CompressorSha512.lean")?;
+    checked(&costs,0,b"model_sha256",b"compressor/FixedRounds.lean")?;
+    let mut modules: Vec<u8> = vec_new();
+    module_hashes(&mut modules,b"previous/",b"Sha512FinalProgress")?;
+    module_hashes(&mut modules,b"previous/control/",b"ControlBounds")?;
+    module_hashes(&mut modules,b"previous/control/",b"Flow")?;
+    module_hashes(&mut modules,b"compressor/",b"CompressorSha512")?;
+    module_hashes(&mut modules,b"compressor/",b"FixedRounds")?;
+    let hashes = ordered_object(&modules)?;
+    let previous = read(b"previous-path")?;
+    let control = concat(&previous,b"/control")?;
+    let compressor = read(b"compressor-path")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"previous_directory",&previous,true)?;
+    add(&mut fields,b"control_directory",&control,true)?;
+    add(&mut fields,b"compressor_directory",&compressor,true)?;
+    add(&mut fields,b"image_sha256",&a,true)?;
+    add_value(&mut fields,b"compressor_machine_sha256",&costs,field(&costs,entry,b"machine_sha256"))?;
+    add(&mut fields,b"modules",&hashes,false)?;
+    ordered_object(&fields)
+}
+
+fn receipt(rebind: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let data = json(b"proposal")?;
+    let report = item(&data,0,1);
+    let source = string(&data,item(&data,0,0))?;
+    sha(&data,report,b"proof_sha256",&source)?;
+    if !rebind {
+        checked(&data,report,b"proof_sha256",b"out/Sha512FinalProgress.lean")?;
+        return encoded(&data,report);
+    }
+    checked(&data,report,b"proof_sha256",b"out/Sha512FinalRebound.lean")?;
+    let before = read(b"dependencies")?;
+    let after = dependencies()?;
+    if !equal(&before,&after) { return None; }
+    let prior = json(b"previous/sha512-final-progress.json")?;
+    let original = encoded(&data,report)?;
+    if original.len() < 2 { return None; }
+    let mut fields = copy(&original[1..original.len()-1])?;
+    let keys = b"[\"complete_instruction_bound\",\"one_block_maximum\",\"bad_capacity_maximum\",\"callee_instructions\",\"maximum_caller_words\",\"domain\",\"widths\"]";
+    for i in 0usize..7 {
+        let key = string(&keys,item(&keys,0,i))?;
+        add_value(&mut fields,&key,&prior,field(&prior,0,&key))?;
+    }
+    add_value(&mut fields,b"source_progress_proof",&prior,field(&prior,0,b"proof_sha256"))?;
+    add(&mut fields,b"dependencies",&before,false)?;
+    let object = read(b"out/Sha512FinalRebound.olean")?;
+    let hash = hex(&object);
+    add(&mut fields,b"olean_sha256",&hash,true)?;
+    ordered_object(&fields)
+}
+
+pub fn wide_request(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"trace") || equal(&mode,b"widths") || equal(&mode,b"callee") ||
+       equal(&mode,b"wide") || equal(&mode,b"rebind") { return observe(&mode); }
+    if equal(&mode,b"dependencies") { return dependencies(); }
+    if equal(&mode,b"proof") || equal(&mode,b"transport") {
+        return receipt(equal(&mode,b"transport"));
+    }
+    if equal(&mode,b"report") {
+        let data = json(b"receipt")?;
+        return pretty(&data);
+    }
+    if equal(&mode,b"display") {
+        let data = json(b"receipt")?;
+        let text = std::json_display::diagnostic(&data)?;
+        return concat(&text,b"\n");
+    }
+    None
+}

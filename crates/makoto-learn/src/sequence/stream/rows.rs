@@ -128,45 +128,6 @@ impl Iterator for Rows<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
-
-    fn count(self) -> usize {
-        self.remaining
-    }
-
-    fn last(mut self) -> Option<Row> {
-        self.nth(self.remaining.checked_sub(1)?)
-    }
-
-    fn nth(&mut self, n: usize) -> Option<Row> {
-        if n >= self.remaining {
-            self.remaining = 0;
-            return None;
-        }
-        if let Some(other) = &mut self.alternate {
-            if n % 2 == 1 {
-                std::mem::swap(&mut self.row, other);
-            }
-            self.remaining -= n;
-        } else {
-            let mut left = n;
-            while left >= 256 {
-                let first = self.row;
-                for _ in 0..256 {
-                    self.next()?;
-                }
-                left -= 256;
-                if self.row == first {
-                    self.remaining -= left - left % 256;
-                    left %= 256;
-                    break;
-                }
-            }
-            for _ in 0..left {
-                self.next()?;
-            }
-        }
-        self.next()
-    }
 }
 
 impl ExactSizeIterator for Rows<'_> {}

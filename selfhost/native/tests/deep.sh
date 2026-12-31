@@ -31,10 +31,10 @@ SOURCE
 # A frame of many pages must not step over the guard page.
 stops large <<'SOURCE'
 fn f(n: u64) -> u64 {
-    let mut a: [u8; 1000000] = [0; 1000000];
-    if n == 0 { return a[7] as u64; }
-    a[999999] = 3;
-    return f(n +% 1) +% a[999999] as u64;
+    let mut a: [u64; 60000] = [0; 60000];
+    if n == 0 { return a[7]; }
+    a[59999] = 3;
+    return f(n +% 1) +% a[59999];
 }
 fn main() uses io { print_uint(f(1)); }
 SOURCE

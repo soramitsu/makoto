@@ -15,6 +15,7 @@ This proves progress, access bounds, preservation, publication extent and
 return ranges. Arithmetic equivalence of the ledger is a separate question.
 """
 import argparse
+import subprocess
 import sys
 from hashlib import sha256
 import json
@@ -24,8 +25,11 @@ import capstone as cs
 import z3 as z
 
 if __package__:
+    from . import adaptive_proof as spec, isa_crosscheck_symbolic as paths
     from . import arm, isa_memory as mem, vector_entry
 else:
+    import adaptive_proof as spec
+    import isa_crosscheck_symbolic as paths
     import arm
     import isa_memory as mem
     import vector_entry
@@ -143,7 +147,8 @@ def spans():
 
 
 class Suffix(mem.Analysis):
-    def __init__(self, code, base):
+    def __init__(self, code, base, dispatch=None):
+        self.dispatch = dispatch
         super().__init__(code)
         self.base = base
         self.edges = graph(code, base)
@@ -172,6 +177,10 @@ class Suffix(mem.Analysis):
         self.prove(s, z.And(mem.VALID, z.ULT(i, N), progress), "scalar loop bounds or progress")
         self.feasible_paths[root, head] += int(mem.feasible(s))
         self.paths[root, head] += 1
+        if self.dispatch is not None:
+            _, _, _, yes, no, _, mixed = self.dispatch
+            if head in (yes, no):
+                self.prove(s, mixed == (head == yes), "wrong scalar selector choice")
 
     def finish(self, s, root, target):
         for key, value in mem.SAVED.items():
@@ -234,6 +243,13 @@ class Suffix(mem.Analysis):
                     values.append((item.value, s.read(at, size)))
 
     def step(self, s, op):
+        if self.dispatch is not None:
+            first, stop, minimum, _, _, sample, _ = self.dispatch
+            if self.pc == first:
+                self.prove(s, z.And(s.regs["x8"] == mem.COLS[0], s.regs["x9"] == mem.COLS[0],
+                                    s.regs["sp"] == BASE-FRAME, z.UGE(N, minimum)), "sample entry")
+            elif self.pc == stop:
+                s.regs["x8"] = sample
         check(op.inputs.keys() <= s.regs.keys(), f"uninitialized registers at {self.pc} "
               f"{op.inputs.keys() - s.regs.keys()}")
         check("x18" not in op.changes, "reserved register write")
@@ -388,6 +404,348 @@ def retained(root):
     return vector_entry.path_cases("retained", snapshot)
 
 
+# The native transfer checker owns the register file and spill slots.
+# The host holds opaque Z3 terms so it can substitute them into the
+# independently decoded effects. Register IDs and term handles are
+# separate namespaces.
+def substitute_fragment(effects, first, stop, count):
+    from core_binding import checker_path
+    from struct import pack, unpack
+
+    kinds = [mem.fresh(8) for _ in range(count)]
+    ids = {"sp": 0, "x8": 1, "x9": 2}
+    terms = [None, BASE-FRAME, mem.COLS[0]]
+
+    def intern(value):
+        terms.append(value)
+        return len(terms)-1
+
+    def send(*words):
+        child.stdin.write(pack(f"<{len(words)}Q", *words))
+
+    def receive(n):
+        child.stdin.flush()
+        if child.stdout.readline() != f"{8*n}\n".encode():
+            raise EOFError
+        payload = child.stdout.read(8*n)
+        if len(payload) != 8*n or child.stdout.read(1) != b"\n":
+            raise EOFError
+        return unpack(f"<{n}Q", payload)
+
+    def put(value):
+        return z.substitute(value, *env) if env else value
+
+    with subprocess.Popen([checker_path(CHECKS), "selector"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            for pc in range(first, stop):
+                op = effects[pc]
+                delta = mem.offset(op.changes["pc"], const(op.ins.address))
+                send(pc, (delta or 0) % 2**64, len(op.inputs),
+                     *(ids.setdefault(k, len(ids)) for k in op.inputs))
+                observed, *refs = receive(1+len(op.inputs))
+                check(observed == pc, "selector instruction order")
+                env = list(zip(op.inputs.values(), (terms[r] for r in refs), strict=True))
+                send(len(op.memory))
+                for access in op.memory:
+                    address = put(access.address)
+                    for origin in (1, 2):
+                        at = mem.offset(address, terms[origin])
+                        if at is not None:
+                            break
+                    else:
+                        origin, at = 3, 0
+                    send(int(access.write), access.size, origin-1, at % 2**64,
+                         intern(put(access.value)) if access.write else 0)
+                    if not access.write:
+                        ref, start, width = receive(3)
+                        data = kinds[start:start+width]
+                        value = terms[ref] if ref else (z.Concat(*reversed(data)) if width > 1 else data[0])
+                        env.append((access.value, value))
+                outputs = [(ids.setdefault(k, len(ids)), intern(put(v)))
+                           for k, v in op.changes.items() if k != "pc"]
+                send(len(outputs), *(x for pair in outputs for x in pair))
+            result, = receive(1)
+            check(child.stdout.read() == b"0\n" and child.wait() == 0, "incomplete selector")
+        except (EOFError, BrokenPipeError) as exc:
+            raise ValueError(child.stderr.read().decode().strip() or "missing selector state") from exc
+    return terms[result], kinds
+
+
+CHECKS = "reconciliation/vector_checks"
+
+
+def mixed_terms():
+    sample = mem.fresh()
+    return sample, z.substitute(spec.MIXED, (spec.SAMPLE, sample), (spec.N, N))
+
+
+def selector_observation(op, *args):
+    if op == "threshold":
+        sample, mixed = mixed_terms()
+        value = mem.evaluate(mixed, [(N, const(args[0])), (sample, const(args[1]))])
+        check(z.is_true(value) or z.is_false(value), "undecided selector")
+        return z.is_true(value)
+    if op == "sum":
+        kinds = [mem.fresh(8) for _ in range(257)]
+        terms = [z.If(a == b, const(0), const(1)) for a, b in zip(kinds, kinds[1:])]
+        return paths.selector(sum(terms[i] for i in args[0]), kinds)
+    raise ValueError("unknown selector control")
+
+
+def audit_selector(image, kind, *, mutations=False):
+    from core_binding import encoded, run_checker
+    linked, start, batch, depth = vector_entry.load_image(image, kind)
+    base, raw = arm.unique(linked, "_mk_fn7")
+    check(depth == FRAME+CALLER, "wrong joint frame")
+    check_call(batch, start, base)
+    flag = str(int(mutations))
+    plan = json.loads(run_checker(CHECKS, ["selector-plan", flag], [raw]))
+    first, stop, size, minimum, yes, no, edits = plan
+    dispatch = first, stop, minimum, yes, no, *mixed_terms()
+    proof = Suffix(decode(raw, base), base, dispatch)
+    proof.explore(0)
+    reachable = [proof.feasible_paths[0, h] for h in HEADS]
+    counts = [proof.paths[0, h] for h in (*HEADS, -1)]
+    sum_checked = paths.selector(*substitute_fragment(proof.effects, first, stop, size)) is None
+    observations = []
+    for pc, word, straight in edits:
+        op, = mem.decode(word.to_bytes(4, "little"), base+4*pc)
+        code = proof.code.copy()
+        code[pc] = op.ins
+        trial = Suffix(code, base, dispatch)
+        trial.effects = {**proof.effects, pc: op}
+        try:
+            if straight:
+                paths.selector(*substitute_fragment(trial.effects, first, stop, size))
+            else:
+                trial.explore(0)
+        except ValueError as exc:
+            observations.append([pc, str(exc)])
+        else:
+            raise ValueError(f"accepted selector mutation {pc}")
+    report = [kind, start, base, counts, reachable, sum_checked,
+              z.get_version_string(), observations]
+    return json.loads(run_checker(CHECKS, ["selector-report", flag],
+                                  [encoded(report), linked.data, batch, raw]))
+
+
+RESULTS = "reconciliation/suffix_results"
+
+
+def names(prefix, values):
+    return {prefix + str(i): value for i, value in enumerate(values)}
+
+
+class ResultTerms:
+    """Instantiate native assertions with the independent adaptive equations."""
+    def __init__(self, plan):
+        self.plan = plan
+        self.initial = {pc: dict(zip(keys, values, strict=True)) for pc, keys, values in plan["initial"]}
+        self.opening, self.live, post, self.row = (
+            [mem.fresh(v.size()) for v in fields] for fields in (spec.S, spec.D, spec.D, spec.ROW))
+        bindings = [*zip(spec.S+spec.ROW, self.opening+self.row, strict=True), (spec.N, N)]
+
+        def bind(value):
+            return z.substitute(value, *bindings)
+
+        terms = dict(valid=mem.VALID, length=N, cursor=ROW, room=bind(spec.ROOM))
+        terms.update(names("opening", self.opening), **names("row", self.row))
+        terms.update(names("live", self.live), **names("post", post))
+        terms.update(names("published", map(bind, spec.publish(self.live, ROW))))
+        terms.update(names("merged", map(bind, spec.publish(post, N))))
+        self.symbols = terms
+        self.splits = [[(terms[k], const(v, terms[k].size())) for k, v in case]
+                       for case in plan["splits"]]
+        self.carries, self.widths = [], []
+        x, y = z.BitVecs("carry_x carry_y", 64)
+        for formula, uses in plan["carry"]:
+            identity, = z.parse_smt2_string(formula, decls=dict(x=x, y=y))
+            solver = z.SolverFor("QF_BV")
+            solver.set(timeout=30000)
+            solver.add(z.Not(identity))
+            check(z.is_eq(identity) and solver.check() == z.unsat, "unproved scalar carry identity")
+            self.widths.append(identity.arg(0).size())
+            for left, right in uses:
+                a, *more = (terms[k] for k in left)
+                subst = (x, sum(more, a)), (y, terms[right])
+                self.carries.append(tuple(z.simplify(z.substitute(v, *subst), bv_sort_ac=True)
+                                          for v in identity.children()))
+
+        self.rules, self.codes, self.modes = {}, {}, {}
+        for root in (0, *HEADS):
+            env = terms.copy()
+            if root:
+                code, limbs = spec.row_step(self.live, root == plan["checked"])
+                self.codes[root] = env["code"] = bind(code)
+                env.update(names("advanced", map(bind, limbs)))
+            # Parse against placeholders, then replace by entire terms.
+            # Only register and spill reads remain free until a path is reached.
+            decls = {k: z.FreshConst(v.sort()) for k, v in env.items()}
+            replace = [(decls[k], v) for k, v in env.items()]
+            for pc, end, merged, keys, text, mode in plan["claims"]:
+                if pc != root:
+                    continue
+                inputs = [mem.fresh() for _ in keys]
+                local = names("slot", inputs)
+                if end == -1:
+                    keys = [*keys, "x0", "x1"]
+                    inputs.extend((mem.fresh(), mem.fresh()))
+                    local.update(count=inputs[-2], status=inputs[-1])
+                parsed = z.parse_smt2_string(text, decls={**decls, **local})
+                check(len(parsed) >= len(keys), "missing result claims")
+                check(mode in ("direct", "carry", "split"), "unknown result rule")
+                self.modes[root, end] = mode
+                self.rules[root, end, merged] = keys, inputs, [z.substitute(c, *replace) for c in parsed]
+
+    @staticmethod
+    def read(s, key):
+        return s.regs[key] if isinstance(key, str) else s.read(key-FRAME, 8)
+
+    def install(self, s, pc):
+        for key, name in self.initial[pc].items():
+            if isinstance(key, str):
+                s.regs[key] = self.symbols[name]
+            else:
+                s.write(key-FRAME, self.symbols[name])
+
+    def claims(self, state, root, end):
+        keys, variables, formulas = self.rules[root, end, end == -1 and getattr(state, "success_merge", False)]
+        subst = [(var, self.read(state, k)) for var, k in zip(variables, keys, strict=True)]
+        return [z.substitute(c, *subst) for c in formulas]
+
+
+class Counterexample(ValueError):
+    pass
+
+
+class ResultObserver(Suffix):
+    def __init__(self, code, base, terms):
+        super().__init__(code, base)
+        self.terms, self.verdicts = terms, []
+
+    def initial(self, root):
+        self.root = root
+        s = super().initial(root)
+        self.terms.install(s, root)
+        return s
+
+    def step(self, s, op):
+        if self.pc == self.terms.plan["join"]:
+            check(self.root != self.terms.plan["checked"] and not s.written, "unexpected fast completion")
+            self.equate(s, self.root, self.pc)
+            self.terms.install(s, self.pc)
+            s.success_merge = True
+        return super().step(s, op)
+
+    def transfer(self, s, op, values, bottom):
+        super().transfer(s, op, values, bottom)
+        if self.pc in READS:
+            variable, old = values[-1]
+            field = self.terms.row[READS[self.pc]]
+            check(old.size() == field.size(), "row width")
+            values[-1] = variable, field
+
+    def edge(self, s, root, head):
+        super().edge(s, root, head)
+        self.equate(s, root, head)
+
+    def finish(self, s, root, target):
+        super().finish(s, root, target)
+        self.equate(s, root, -1)
+
+    def equate(self, state, root, end, claims=None):
+        terms = self.terms
+        if claims is None:
+            claims = terms.claims(state, root, end)
+        mode = terms.modes[root, end]
+        if mode == "carry":
+            claims = [z.substitute(z.simplify(c, bv_sort_ac=True), *terms.carries) for c in claims]
+        bad = z.And(*state.facts, z.Not(z.And(*claims)))
+        cases = [bad]
+        if mode == "split":
+            # Also check every input outside the normalization cases.
+            domains = [z.And(*(v == c for v, c in subst)) for subst in terms.splits]
+            cases = [z.substitute(bad, *subst) for subst in terms.splits]
+            cases.append(z.And(bad, z.Not(z.Or(*domains))))
+        verdicts = []
+        for case in cases:
+            solver = z.SolverFor("QF_BV")
+            solver.set(timeout=120000)
+            solver.add(case)
+            result = solver.check()
+            if result == z.sat:
+                raise Counterexample(f"scalar result {root}->{end}: {str(solver.model())[:400]}")
+            check(result == z.unsat, f"inconclusive scalar result {root}->{end}")
+            verdicts.append(str(result))
+        self.verdicts.append([root, end, verdicts])
+
+
+def audit_result(image, kind, *, mutations=False):
+    from core_binding import run_checker
+    linked, start, batch, depth = vector_entry.load_image(image, kind)
+    base, raw = arm.unique(linked, "_mk_fn7")
+    check(depth == FRAME+CALLER, "wrong joint frame")
+    check_call(batch, start, base)
+    spans()
+    flag = str(int(mutations))
+    terms = ResultTerms(json.loads(run_checker(RESULTS, ["plan", flag], [raw])))
+    proof = ResultObserver(decode(raw, base), base, terms)
+    summary = proof.run()
+    observed = []
+    for root, pc, word in terms.plan["edits"]:
+        code = proof.code.copy()
+        replacement, = mem.decode(word.to_bytes(4, "little"), base+4*pc)
+        code[pc] = replacement.ins
+        trial = ResultObserver(code, base, terms)
+        trial.effects = {k: v for k, v in proof.effects.items() if k != pc}
+        rejected = False
+        try:
+            trial.explore(root)
+        except Counterexample:
+            rejected = True
+        observed.append([root, pc, rejected, pc in trial.visited])
+    report = [kind, start, base, z.get_version_string(), terms.widths, proof.verdicts, summary, observed]
+    data = json.dumps(report, allow_nan=False, separators=(",", ":")).encode()
+    return json.loads(run_checker(RESULTS, ["report", flag], [data, linked.data, batch, raw]))
+
+
+def result_controls():
+    from core_binding import run_checker
+    terms = ResultTerms(json.loads(run_checker(RESULTS, ["controls"], [])))
+
+    def observe_result(op, *args):
+        if op == "row":
+            fields, full = args
+            bindings = [(v, const(n, v.size())) for v, n in zip(terms.row, fields, strict=True)]
+            bindings += [(v, const(-1 if i in full else 0)) for i, v in enumerate(terms.live)]
+            return mem.evaluate(terms.codes[terms.plan["checked"]], bindings).as_long()
+        proof = ResultObserver([], 0, terms)
+        root = terms.plan["mixed" if op == "kind" else "regular"]
+        state = proof.initial(root)
+        if op == "slots":
+            return all(z.eq(terms.read(state, key), terms.symbols[name])
+                       for key, name in terms.initial[root].items())
+        if op == "prefix":
+            state.facts += (ROW + args[0] == N,)
+            claim = N == ROW + args[1]
+        elif op == "kind":
+            claim = z.Or(*(terms.row[0] == v for v in args))
+        elif op == "carries":
+            a, b, c = (terms.live[i] for i in args[:3])
+            first = z.If(z.ULT(b+c, b), const(1), const(0))
+            second = z.If(z.ULT(b+c+a, b+c), const(1), const(0))
+            claim = z.ULE(first+second, args[3])
+        else:
+            raise ValueError("unknown result control")
+        try:
+            proof.equate(state, root, root if op == "kind" else -1, [claim])
+        except Counterexample:
+            return "counterexample"
+
+    return vector_entry.path_cases("result", observe_result)
+
+
 def audit(image: Path, kind: str, *, mutations=False):
     linked, start, batch, depth = vector_entry.load_image(image, kind)
     base, raw = arm.unique(linked, "_mk_fn7")
@@ -406,6 +764,12 @@ def audit(image: Path, kind: str, *, mutations=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--result", "--controls"]:
+        print(result_controls())
+        raise SystemExit
+    if sys.argv[1:] == ["--selector", "--controls"]:
+        print(vector_entry.path_cases("selector", selector_observation))
+        raise SystemExit
     if len(sys.argv) == 3 and sys.argv[1] == "--controls":
         print(retained(Path(sys.argv[2])))
         raise SystemExit
@@ -413,7 +777,13 @@ if __name__ == "__main__":
         print(vector_entry.path_cases("scalar", observe))
         raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--result", action="store_true", help="check the scalar ledger arithmetic")
+    modes.add_argument("--selector", action="store_true", help="check the scalar kind selector alone")
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=vector_entry.PINS, required=True)
     parser.add_argument("--mutations", action="store_true")
-    print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
+    options = vars(parser.parse_args())
+    selector, result = options.pop("selector"), options.pop("result")
+    driver = audit_selector if selector else audit_result if result else audit
+    print(json.dumps(driver(**options), indent=2))

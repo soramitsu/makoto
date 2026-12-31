@@ -4,12 +4,17 @@ here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/wrapper_records
+if [ "$#" = 0 ] || [ "$1" = --class-archive ]; then
+    bin="$dir/wrapper_records"
+    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+    shift
+fi
+archive=
+if [ "$#" -gt 0 ]; then
+    [ "$#" = 2 ] && [ "$1" = --class-archive ] || exit 1
+    archive=$(CDPATH='' cd -- "$2" && pwd)
 fi
 cd "$dir"
 check() {
@@ -157,3 +162,27 @@ done
 sed '1d' rows >bad
 reject matrix fixed prior links current build bad packet/thumb_abi.h model fresh
 printf 'Checked wrapper manifests, T16 conditions, both matrix profiles and repaired source archives.\n'
+
+if [ -n "$archive" ]; then
+    mkdir classifiers
+    cd classifiers
+    plan=$here/readers.json
+    dest=local/reconciliation/exception_classes
+    mkdir -p prior "$dest"
+    cp "$archive/top_classes.py" prior/
+    cp "$here/../../core_binding.py" local/
+    cp -R "$here/../exception_classes/src" "$here/../exception_classes/Kamotsu.toml" "$dest/"
+    jq '.classifiers.archived' "$plan" >files
+    check class-readers prior local "$plan" files
+    for name in prior/top_classes.py local/core_binding.py "$dest/Kamotsu.toml" "$dest/src/main.mkt"; do
+        cp "$name" saved
+        printf '\n' >>"$name"
+        reject class-readers prior local "$plan" files
+        mv saved "$name"
+    done
+    printf '{}' >missing
+    reject class-readers prior local "$plan" missing
+    : >"$dest/src/added.mkt"
+    reject class-readers prior local "$plan" files
+    echo 'Checked both classifier readers and refused six archive or source changes.'
+fi

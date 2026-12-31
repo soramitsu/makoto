@@ -138,6 +138,9 @@ pub const SCATTER: usize = 14;
 pub const MIX: usize = 15;
 pub const STREAM: usize = 16;
 pub const STRIDE: usize = 17;
+pub const SPAN: usize = 18;
+pub const BRIDGE: usize = 19;
+pub const FOREST: usize = 20;
 
 fn process(data: &[u8], answer: &[u8], mode: usize, verify: bool, strategy: usize,
            out: &mut Vec<u8>) -> Option<usize> uses alloc {
@@ -170,8 +173,11 @@ fn process(data: &[u8], answer: &[u8], mode: usize, verify: bool, strategy: usiz
             // Keep the verified binary incumbent unless another setting
             // beats it. Only the exact missing-target bound can stop early.
             let mut cost = 0usize;
-            if strategy == STRIDE {
-                cost = stride::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            if strategy == BRIDGE || strategy == FOREST {
+                let budget = if strategy == BRIDGE { 1usize } else { 4usize };
+                cost = forest::solve(&start[0..p.n],&targets[0..p.m],p.limit,budget,&mut raw)?;
+            } else if strategy == STRIDE || strategy == SPAN {
+                cost = stride::solve(&start[0..p.n],&targets[0..p.m],p.limit,strategy == SPAN,&mut raw)?;
             } else if strategy == STREAM {
                 let choice = scatter::expanded(&start[0..p.n],&targets[0..p.m],p.limit,2,&mut raw)?;
                 cost = choice[0];
@@ -230,7 +236,7 @@ pub fn solve(data: &[u8], out: &mut Vec<u8>, mode: usize) -> Option<usize> uses 
 }
 
 pub fn generate(data: &[u8], out: &mut Vec<u8>, mode: usize, strategy: usize) -> Option<usize> uses alloc {
-    if strategy > STRIDE { return None; }
+    if strategy > FOREST { return None; }
     let total = process(&data,b"",mode,false,strategy,&mut out)?;
     let replayed = check(&data,&out,mode)?;
     if replayed != total { return None; }
@@ -243,7 +249,15 @@ fn toy_round_trip_and_private_id_boundaries() uses alloc {
     let mut out: Vec<u8> = vec_new();
     assert solve(&data,&mut out,EXAMPLES) == Some(4usize);
     let mut alternative: Vec<u8> = vec_new();
-    assert generate(&data,&mut alternative,EXAMPLES,STRIDE+1) == None;
+    assert generate(&data,&mut alternative,EXAMPLES,FOREST+1) == None;
+    for style in BRIDGE..FOREST+1 {
+        let mut tree_answer: Vec<u8> = vec_new();
+        assert generate(&data,&mut tree_answer,EXAMPLES,style) == Some(4usize);
+        assert check(&data,&tree_answer,EXAMPLES) == Some(4usize);
+    }
+    let mut span_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut span_answer,EXAMPLES,SPAN) == Some(4usize);
+    assert check(&data,&span_answer,EXAMPLES) == Some(4usize);
     let mut stride_answer: Vec<u8> = vec_new();
     assert generate(&data,&mut stride_answer,EXAMPLES,STRIDE) == Some(4usize);
     assert check(&data,&stride_answer,EXAMPLES) == Some(4usize);

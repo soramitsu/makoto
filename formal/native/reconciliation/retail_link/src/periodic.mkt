@@ -1,0 +1,133 @@
+// Full-width periodic columns. The expected ledger is computed by
+// counting payments in each period, independently of the machine loop.
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::store64;
+
+const MAX: u64 = u64::MAX;
+
+pub fn bank(mode: usize) -> Option<Vec<u8>> {
+    if mode > 1 { return None; }
+    let mut seed = [0u32;624];
+    std::mt19937::seed(&mut seed,0x1925721);
+    let mut cursor = [0usize;1];
+    let mut bank = [0u64;97];
+    for i in 0usize..97usize {
+        if i != 31 && i != 32 {
+            bank[i] = std::mt19937::next64(&mut seed,&mut cursor)?;
+        }
+    }
+    bank[0] = 0x320000000;
+    bank[8] = 0x330000fa0;
+    bank[30] = 0x340000000;
+    bank[31] = if mode == 1 { 0x310000020u64 } else { 0x310000000u64 };
+    let mut out = writer();
+    words64_le(&mut out,&bank);
+    let bytes = finish(out)?;
+    if bytes.len() != 776 { return None; }
+    Some(bytes)
+}
+
+pub fn columns(case: usize) -> Option<Vec<u8>> {
+    if case > 3 { return None; }
+    let mut data = std::bytes::repeat(0,50000000)?;
+    if data.len() != 50000000 { return None; }
+    for j in 0usize..16usize {
+        let k = j as u64;
+        if k >= 16 { return None; }
+        let fee = MAX - 19*k;
+        let count = MAX - 101 - k;
+        let credit = 0x8000000000000000u64 + 37*k;
+        let discount = 0x4000000000000000u64 - 13*k;
+        let payment = [1u64,fee,fee,0,count,count,fee,11];
+        let maintenance = [0u64,credit+discount,credit,discount,0,0,0,4];
+        let lo = j*65535;
+        let hi = if j == 15 { 1000000usize } else { lo+65535 };
+        for i in lo..hi {
+            if i >= 1000000 || i < lo { return None; }
+            let odd = (i-lo)%2 != 0;
+            let pay = j%4 == 0 || (j%4 == 2 && !odd) || (j%4 == 3 && odd);
+            let row = if pay { payment } else { maintenance };
+            if data.len() != 50000000 || row[0] > 255 || row[7] > 255 { return None; }
+            data[i] = row[0] as u8;
+            if 49000000+i >= data.len() { return None; }
+            data[49000000+i] = row[7] as u8;
+            for c in 1usize..7usize {
+                let pos = 1000000+(c-1)*8000000+i*8;
+                let ok = store64(&mut data,pos,row[c]);
+                if !ok { return None; }
+            }
+        }
+    }
+    if data.len() != 50000000 { return None; }
+    if case == 1 { data[1000000] = data[1000000] ^ 1; }
+    if case == 2 { data[49065535] = 0; }
+    if case == 3 { data[999999] = 2; }
+    Some(data)
+}
+
+fn ledger(totals: &[u128;7]) -> Option<Vec<u8>> uses alloc {
+    let mut words = [0u64;12];
+    for i in 0usize..7usize {
+        let value = totals[i];
+        let bottom = value & (MAX as u128);
+        if bottom > (MAX as u128) { return None; }
+        let low = bottom as u64;
+        let high = (value >> 64) as u64;
+        if i == 0 || i == 4 {
+            if high != 0 { return None; }
+            if i == 0 { words[0] = low; } else { words[7] = low; }
+        } else {
+            let slot = if i < 4 { 2*i-1 } else { 2*i-2 };
+            if slot >= 11 { return None; }
+            words[slot] = high;
+            words[slot+1] = low;
+        }
+    }
+    let mut out = writer();
+    words64_le(&mut out,&words);
+    finish(out)
+}
+
+pub fn oracle(case: usize) -> Option<Vec<u8>> {
+    if case > 3 { return None; }
+    let mut totals = [0u128;7];
+    let mut out = writer();
+    let stops = [1000000u64,0,65535,999999];
+    let codes = [0u64,1,2,6];
+    let stop = stops[case];
+    for j in 0u64..16u64 {
+        let lo = j*65535;
+        let hi = if j == 15 { 1000000u64 } else { lo+65535 };
+        if stop < lo || lo >= hi { return None; }
+        let bad = stop < hi;
+        let used = if bad { stop-lo } else { hi-lo };
+        if used > 65535 { return None; }
+        let payments = if j%4 == 0 { used } else if j%4 == 1 { 0u64 }
+            else if j%4 == 2 { (used+1)/2 } else { used/2 };
+        if payments > used { return None; }
+        let fees = used-payments;
+        let credit = 0x8000000000000000u64 + 37*j;
+        let discount = 0x4000000000000000u64 - 13*j;
+        let unit = [1u64,credit+discount,credit,discount,1,MAX-101-j,MAX-19*j];
+        for i in 0usize..7usize {
+            let count = if i < 4 { fees } else { payments };
+            // A product of two u64 values always fits in a u128.
+            let delta = (unit[i] as u128) *% (count as u128);
+            if delta > u128::MAX - totals[i] { return None; }
+            totals[i] += delta;
+        }
+        let info = [lo,hi,used,if bad { codes[case] } else { 0u64 }];
+        let raw = ledger(&totals)?;
+        let tuple = state::publication(&raw)?;
+        words64_le(&mut out,&info);
+        put(&mut out,&raw);
+        put(&mut out,&tuple);
+        if bad { break; }
+    }
+    let bytes = finish(out)?;
+    if bytes.len() == 0 || bytes.len() > 3584 || bytes.len()%224 != 0 { return None; }
+    Some(bytes)
+}

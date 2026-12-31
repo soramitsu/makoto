@@ -11,11 +11,12 @@ use std::source_text::strip_c_comments;
 use std::template::render_one;
 use std::template::render_two;
 
-fn push(out: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Option<()> uses alloc {
+fn push(out: &mut Vec<Vec<u8>>, item: &[u8]) -> Option<()> uses alloc {
     if out.len() >= 304 || item.len() == 0 { return None; }
     let ok = vec_try_reserve(&mut out,1);
     if !ok { return None; }
-    vec_push(&mut out,item);
+    let row = copy(&item)?;
+    vec_push(&mut out,row);
     Some(())
 }
 
@@ -37,21 +38,21 @@ fn layout(out: &mut Vec<Vec<u8>>, row: &[u8], kind: &[u8], sdk: bool) -> Option<
     if record { last = 4; }
     let tail = column(&row,last,9)?;
     if tail.end != row.len() { return None; }
-    if equal(&kind,b"value") { return push(&mut out,name); }
+    if equal(&kind,b"value") { return push(&mut out,&name); }
     if record {
         if n > 3 { return None; }
         let member = field(&row,n+1)?;
         let offset = render_two(b"__builtin_offsetof(@0@, @1@)",&name,&member)?;
         let size = render_two(b"sizeof(((@0@ *)0)->@1@)",&name,&member)?;
-        let ok = push(&mut out,offset);
+        let ok = push(&mut out,&offset);
         ok?;
-        return push(&mut out,size);
+        return push(&mut out,&size);
     }
     let size = render_one(b"sizeof(@0@)",&name)?;
     let align = render_one(b"_Alignof(@0@)",&name)?;
-    let ok = push(&mut out,size);
+    let ok = push(&mut out,&size);
     ok?;
-    push(&mut out,align)
+    push(&mut out,&align)
 }
 
 pub fn literal(text: &[u8], start: usize) -> Option<usize> {
@@ -101,7 +102,7 @@ fn capture(out: &mut Vec<Vec<u8>>, row: &[u8], pattern: &[u8], matched: &[u8], s
             if label.start == label.end || n == usize::MAX { return None; }
             let mut value = copy(&matched[pos..end])?;
             if sdk { value = copy(&row[label.start..label.end])?; }
-            let ok = push(&mut out,value);
+            let ok = push(&mut out,&value);
             ok?;
             n += 1;
             pos = end;
@@ -122,9 +123,13 @@ fn literals(out: &mut Vec<Vec<u8>>, row: &[u8], text: &[u8], sdk: bool) -> Optio
     if prefix == 0 || prefix >= pattern.len() || remaining == 0 { return None; }
     let mut i = 0usize;
     while i < text.len() invariant prefix < pattern.len() decreases text.len()-i {
-        let start = find(&text,&pattern[0..prefix],i);
-        if start < i { return None; }
-        if start >= text.len() { break; }
+        // Check one candidate at a time. Searching the entire remaining
+        // suffix rechecks every earlier offset in the checked interpreter.
+        if !starts_with(&text[i..text.len()],&pattern[0..prefix]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
         match endpoint(&text,&pattern,start) {
             Some(end) => {
                 if end <= start || end > text.len() || remaining == 0 { return None; }

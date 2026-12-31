@@ -93,37 +93,38 @@ fn is_list(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses all
     is_kind(&mut l,&d,n,&path,cert_value::ARRAY,b"an array")
 }
 
-fn lesser(best: &[u8], name: &[u8]) -> bool { best.len() == 0 || std::byte_index::compare(&name,&best) < 0 }
+fn precedes(table: &[u8], name: &[u8], i: usize) -> bool uses alloc {
+    let other = cert_text::word(&table,i);
+    std::byte_index::compare(&name,&other) < 0
+}
 
 /// An object with exactly these fields. The least unknown field is reported
 /// before the least missing one.
 fn object(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], fields: &[u8]) -> bool uses alloc {
     if !is_kind(&mut l,&d,n,&path,cert_value::TABLE,b"an object") { return false; }
-    let mut unknown: Vec<u8> = vec_new();
-    let mut extra = false;
+    let mut extra = NONE;
     let mut c = first(&d,n);
     while c != NONE {
         let name = cert_value::key(&d,c);
         let known = match word_index(&fields,&name) { Some(_) => name.len() > 0, None => false, };
-        if !known && (!extra || std::byte_index::compare(&name,&unknown) < 0) {
-            let was = mem_replace(&mut unknown,name);
-            extra = true;
-        }
+        if !known && (extra == NONE || cert_value::compare_keys(&d,c,&d,extra) < 0) { extra = c; }
         c = next(&d,c);
     }
-    if extra {
+    if extra != NONE {
+        let unknown = cert_value::key(&d,extra);
         let words = fill(b"unknown field `{}`",&unknown,b"",b"");
         return refuse(&mut l,&cert_codes::OFUDA_UNKNOWN_FIELD,&path,&words);
     }
-    let mut least: Vec<u8> = vec_new();
+    let mut absent = NONE;
     let mut i = 0usize;
     while true {
         let name = cert_text::word(&fields,i);
         if name.len() == 0 { break; }
-        if find(&d,n,&name) == NONE && lesser(&least,&name) { let was = mem_replace(&mut least,name); }
+        if find(&d,n,&name) == NONE && (absent == NONE || precedes(&fields,&name,absent)) { absent = i; }
         i += 1;
     }
-    if least.len() == 0 { return true; }
+    if absent == NONE { return true; }
+    let least = cert_text::word(&fields,absent);
     let words = fill(b"missing field `{}`",&least,b"",b"");
     refuse(&mut l,&cert_codes::OFUDA_MISSING_FIELD,&path,&words)
 }

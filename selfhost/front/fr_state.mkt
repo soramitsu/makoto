@@ -9,10 +9,12 @@
 // rules that needs itself is one module:
 //
 //   fr_codes, fr_state, fr_core, fr_body   data, no rules
-//   fr_flow     call graphs, cycles, initialization: reads finished Core only
+//   fr_flow     graphs and cycles
+//   fr_init, fr_calls   initialization and calls, read from finished Core
 //   fr_load, fr_gate, fr_derives, fr_env   files, names, imports, visibility
 //   fr_sema     types, constants, patterns of constants, traits, bindings and
 //               demands of instances, signatures
+//   fr_declare, fr_checks   the passes before and after the bodies
 //   spec        specification expressions, predicates, clauses and proofs
 //   exec        statements, expressions, matching, loans, heap, tasks
 //   items       the order of the whole check, drops, the final program
@@ -57,11 +59,11 @@
 // way stay BUSY, so a cycle through the predicate is found as in Rust. The
 // spec module wraps the rules of fr_sema that can do this:
 //
-//   loop {
+//   while true {
 //       let from = attempt(&e);
 //       let r = fr_sema::force_const(&mut e, c);
 //       let t = wanted(&mut e);        // clears it
-//       if t == 0 { break r; }
+//       if t == 0 { return r; }
 //       force_pred(&mut e, t - 1);     // reports a cycle or lowers it
 //       again(&mut e, from);           // BUSY entries become TODO
 //   }
@@ -370,7 +372,7 @@ pub fn cut(items: &mut Vec<usize>, count: usize) uses alloc {
 pub fn cut_words(items: &mut Vec<u64>, count: usize) uses alloc {
     while items.len() > count { let last = items.len() - 1; let gone = vec_remove(&mut items, last); }
 }
-fn cut_text(items: &mut Vec<u8>, count: usize) uses alloc {
+pub fn cut_text(items: &mut Vec<u8>, count: usize) uses alloc {
     while items.len() > count { let last = items.len() - 1; let gone = vec_remove(&mut items, last); }
 }
 
@@ -630,6 +632,9 @@ pub fn number(e: &mut Env, n: usize) -> usize uses alloc {
 
 pub fn say(e: &mut Env, words: &[u8]) uses alloc { put(&mut e.text, &words); }
 pub fn say_text(e: &mut Env, id: usize) uses alloc { put_text(&mut e.text, &e.tree, id); }
+// A string of the image, such as a name in finished Core.
+pub fn say_core(e: &mut Env, s: u64) uses alloc { put_core(&mut e.text, &e.img, s as usize); }
+fn put_core(out: &mut Vec<u8>, img: &Image, s: usize) uses alloc { put_part(&mut out, &img.bytes, img.starts[s], img.starts[s + 1]); }
 // The source text of a span, for a literal.
 pub fn say_source(e: &mut Env, place: Span) uses alloc { put_source(&mut e.text, &e.src, place); }
 fn put_source(out: &mut Vec<u8>, src: &Sources, place: Span) uses alloc {
@@ -1053,6 +1058,19 @@ pub fn operation(e: &Env, name: usize, services: bool) -> usize {
     let kind = intrinsic_kind(found - 1);
     let early = kind <= core_ids::INTRINSIC_READBYTE || (kind == core_ids::INTRINSIC_HOST && !core_types::host_02(intrinsic_op(found - 1)));
     if early { found } else { 0 }
+}
+
+// The set with the one effect of this name, as in SIG_EFFECTS, or 0.
+pub fn effect_bit(tree: &Ast, name: usize) -> usize {
+    let names = b"io    alloc fs    net   time  rand  env   thread";
+    let mut k = 0usize;
+    while k < 8 {
+        let mut end = k * 6 + 6;
+        while names[end - 1] == 32 { end -= 1; }
+        if syn_ast::text_is(&tree, name, &names[k * 6..end]) { let one = 1usize; return one << (k as u32); }
+        k += 1;
+    }
+    0
 }
 
 // The provisional id of the record of an intrinsic with type arguments.

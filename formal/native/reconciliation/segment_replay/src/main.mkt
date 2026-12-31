@@ -1,0 +1,321 @@
+// A segment request and the independent comparisons use the adapter's
+// little-endian bank order. The final report joins validated segment records.
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_numbers::sum_field;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn wrong(reason: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,io
+    ensures result == None
+{
+    let n = std::decimal::digits(i as u64)?;
+    let message = std::bytes::concat(&reason,&n)?;
+    fail(&message)
+}
+
+fn request(i: usize, bank: &[u8], stop: u64, spans: &[u8], data: &[u8])
+    -> Option<Vec<u8>> uses alloc,io {
+    let batch = i % 2 == 1;
+    let n = if batch { 13usize } else { 5usize };
+    if bank.len() != 784 || spans.len() != 16*n { return fail(b"wrong segment request"); }
+    let mut left = data.len() as u64;
+    for j in 0usize..n {
+        if j >= 13 || 16*j+16 > spans.len() { return None; }
+        let size = load64(&spans,16*j+8);
+        if size > left || size > 1048576 { return fail(b"wrong segment request"); }
+        left -= size;
+    }
+    if left != 0 { return fail(b"wrong segment request"); }
+    let bound = if batch { 2000000u64 } else { 1024u64 };
+    let head = [load64(&bank,0),stop,bound,n as u64,n as u64];
+    let mut out = writer();
+    words64_le(&mut out,&head);
+    put(&mut out,&bank[8..784]);
+    put(&mut out,&spans);
+    put(&mut out,&spans);
+    put(&mut out,&data);
+    let end = [0u64];
+    words64_le(&mut out,&end);
+    finish(out)
+}
+
+// The observed and expected frames each comprise 98 words, a stack page
+// and a 96-byte publication. Do not accept a length or digest in place of
+// equality with the independently reconstructed instruction stream.
+fn boundary(i: usize, trace: &[u8], observed: &[u8], expected: &[u8],
+            pcs: &[u8], predicted: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if observed.len() != 4992 || expected.len() != 4976 { return None; }
+    let step = index(&trace,0)?;
+    let count = load64(&observed,0);
+    if count != unsigned(&trace,get(&step,b"steps")?)? ||
+       load64(&observed,8) != unsigned(&trace,get(&step,b"start")?)? ||
+       load64(&observed,16) != unsigned(&trace,get(&step,b"stop")?)? {
+        return wrong(b"wrong execution extent ",i);
+    }
+    let digest = string(&trace,get(&step,b"sha256")?)?;
+    let actual = hex(&pcs);
+    if count > 2000000 || pcs.len() as u64 != count*4 ||
+       !equal(&pcs,&predicted) || !equal(&actual,&digest) {
+        return wrong(b"wrong PC sequence ",i);
+    }
+    if !equal(&observed[16..800],&expected[0..784]) { return wrong(b"register mismatch ",i); }
+    if !equal(&observed[800..4992],&expected[784..4976]) { return wrong(b"memory mismatch ",i); }
+    std::bytes::copy(b"ok")
+}
+
+fn number(doc: &[u8], at: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,std::json::field(&doc,at,&key))
+}
+
+fn column(i: usize) -> Option<Vec<u8>> uses alloc {
+    let names = b"kind scheduled collected waived payments assessed_count assessed_fee flags";
+    let part = std::byte_fields::column(&names,i,32)?;
+    std::bytes::copy(&names[part.start..part.end])
+}
+
+fn join(doc: &[u8], pcs: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let header = index(&doc,0)?;
+    let at = get(&header,b"segments")?;
+    let parts = array_offsets(&doc,at)?;
+    if parts.len() != 33 { return fail(b"disconnected segments"); }
+    let mut traces = [0usize;33];
+    let mut callers = [0usize;17];
+    let mut batches = [0usize;16];
+    let mut memory = [0usize;33];
+    let mut objects = [0usize;293]; // 33 base frames of five, plus 16 sets of eight columns.
+    let mut columns = [0usize;128];
+    let mut count = 0usize;
+    for i in 0usize..33 {
+        if i >= parts.len() { return None; }
+        let part = index(&doc,parts[i])?;
+        if unsigned(&doc,get(&part,b"index")?)? != i as u64 { return fail(b"disconnected segments"); }
+        if i > 0 {
+            let prior = std::json::field(&doc,parts[i-1],b"exit");
+            let before = get(&part,b"entry")?;
+            // State identities contain only scalar fields. Ignore member order.
+            match std::json_diff::changed_keys(&doc,prior,&doc,before) {
+                Some(keys) => { if keys.len() != 0 { return fail(b"disconnected segments"); } },
+                None => { return fail(b"disconnected segments"); },
+            }
+        }
+        traces[i] = get(&part,b"trace")?;
+        memory[i] = get(&part,b"memory")?;
+        let frame = index(&doc,std::json::field(&doc,memory[i],b"objects"))?;
+        let n = if i%2 == 1 { 13usize } else { 5usize };
+        if frame.keys.len() != n { return fail(b"wrong memory frame"); }
+        for j in 0usize..frame.keys.len() {
+            if j >= frame.keys.len() || count >= 293 { return None; }
+            objects[count] = frame.keys[j].value;
+            count += 1;
+        }
+        let k = i/2;
+        if k >= 17 { return None; }
+        if i%2 == 0 {
+            // Only a batch can account for input rows.
+            let groups = std::json::field(&doc,traces[i],b"groups");
+            let tail = std::json::field(&doc,traces[i],b"suffix");
+            if (groups < doc.len() && unsigned(&doc,groups)? != 0) ||
+               (tail < doc.len() && unsigned(&doc,tail)? != 0) {
+                return fail(b"wrong receipt partition");
+            }
+            callers[k] = traces[i];
+        } else {
+            if k >= 16 { return None; }
+            batches[k] = traces[i];
+            for j in 0usize..8 {
+                let name = column(j)?;
+                if 8*k+j >= 128 { return None; }
+                columns[8*k+j] = get(&frame,&name)?;
+            }
+        }
+    }
+    if count != 293 { return None; }
+    let steps = sum_field(&doc,&traces,b"steps")?;
+    let pc_hash = hex(&pcs);
+    let expected = string(&doc,get(&header,b"sha256")?)?;
+    if steps != unsigned(&doc,get(&header,b"steps")?)? ||
+        pcs.len()%4 != 0 || (pcs.len()/4) as u64 != steps || !equal(&pc_hash,&expected) {
+        return fail(b"wrong complete trace");
+    }
+    let groups = sum_field(&doc,&batches,b"groups")?;
+    let tail = sum_field(&doc,&batches,b"suffix")?;
+    if groups > 3906 || tail > 1000000 || groups*256+tail != 1000000 ||
+        unsigned(&doc,get(&header,b"prefix_count")?)? != 17 {
+        return fail(b"wrong receipt partition");
+    }
+    let last = std::json::field(&doc,memory[32],b"objects");
+    let publication = std::json::field(&doc,last,b"result");
+    if sum_field(&doc,&columns,b"writes")? != 0 || number(&doc,publication,b"written_extent")? != 96 {
+        return fail(b"wrong publication or column writes");
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"images",&doc,get(&header,b"images")?)?;
+    add_value(&mut fields,b"seed",&doc,get(&header,b"seed")?)?;
+    add_unsigned(&mut fields,b"rows",1000000)?;
+    add(&mut fields,b"model",b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",true)?;
+    add(&mut fields,b"snapshot",b"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e",true)?;
+    add(&mut fields,b"runtime",b"8217b279ef55b3c32e792b9683a75f2ce0cfad29",true)?;
+    add_unsigned(&mut fields,b"checkpoints",34)?;
+    add_unsigned(&mut fields,b"groups",groups)?;
+    add_unsigned(&mut fields,b"scalar_rows",tail)?;
+    add_unsigned(&mut fields,b"steps",steps)?;
+    add(&mut fields,b"pc_sha256",&pc_hash,true)?;
+    add_value(&mut fields,b"segments",&doc,at)?;
+    add_unsigned(&mut fields,b"caller_steps",sum_field(&doc,&callers,b"steps")?)?;
+    add_value(&mut fields,b"column_bytes",&doc,get(&header,b"column_bytes")?)?;
+    add_unsigned(&mut fields,b"column_read_extent",sum_field(&doc,&columns,b"read_extent")?)?;
+    add_unsigned(&mut fields,b"reads",sum_field(&doc,&objects,b"reads")?)?;
+    add_unsigned(&mut fields,b"writes",sum_field(&doc,&objects,b"writes")?)?;
+    add_unsigned(&mut fields,b"page_table_reads",sum_field(&doc,&memory,b"page_table_reads")?)?;
+    add_value(&mut fields,b"ledger",&doc,get(&header,b"ledger")?)?;
+    add_value(&mut fields,b"result",&doc,get(&header,b"result")?)?;
+    add(&mut fields,b"scope",b"separately initialized Sail segments with equal visible boundaries",true)?;
+    ordered_object(&fields)
+}
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let indented = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&indented,b"\n")
+}
+
+// Return exclusive-create payloads in publication order. A literal zero
+// cannot appear inside JSON. Keep insertion order for the terminal summary.
+fn report(meta: &[u8], schedule: &[u8], data: &[u8], lean: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let receipt = index(&lean,0)?;
+    let modules = index(&lean,get(&receipt,b"modules")?)?;
+    let checkpoint = get(&modules,b"SegmentRetailData")?;
+    let pin = string(&lean,std::json::field(&lean,checkpoint,b"sha256"))?;
+    if !equal(&pin,b"9fc2ce78931ad7923ccb0547744fbd9a32c2e8fb7193d19116cae1b7be875b18") {
+        return fail(b"wrong checkpoint data");
+    }
+    let mode = index(&meta,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"mode",&meta,get(&mode,b"mode")?)?;
+    add_value(&mut fields,b"source",&meta,get(&mode,b"source")?)?;
+    add_value(&mut fields,b"lean",&lean,get(&receipt,b"version")?)?;
+    add_value(&mut fields,b"lean_reports",&lean,get(&receipt,b"reports")?)?;
+    add_unsigned(&mut fields,b"lean_modules",modules.keys.len() as u64)?;
+    add(&mut fields,b"projection",&pin,true)?;
+    let head = ordered_object(&fields)?;
+    let totals = std::json_edit::remove_member(&data,0,b"segments")?;
+    let merged = std::json_edit::disjoint_union(&head,&totals)?;
+    let verification = pretty(&data)?;
+    let proofs = pretty(&lean)?;
+    let mut files: Vec<u8> = vec_new();
+    let a = hex(&schedule);
+    let b = hex(&verification);
+    let c = hex(&proofs);
+    add(&mut files,b"schedule.json",&a,true)?;
+    add(&mut files,b"checked.json",&b,true)?;
+    add(&mut files,b"lean.json",&c,true)?;
+    let inventory = ordered_object(&files)?;
+    let summary = std::json_edit::set_member(&merged,0,b"files",&inventory)?;
+    let final_file = pretty(&summary)?;
+    let mut out = writer();
+    put(&mut out,&proofs);
+    put(&mut out,b"\x00");
+    put(&mut out,&verification);
+    put(&mut out,b"\x00");
+    put(&mut out,&final_file);
+    put(&mut out,b"\x00");
+    put(&mut out,&summary);
+    finish(out)
+}
+
+fn options(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let flags = array_offsets(&doc,0)?;
+    if flags.len() != 4 { return None; }
+    let snapshot = std::json_value::boolean(&doc,flags[0])?;
+    let runtime = std::json_value::boolean(&doc,flags[1])?;
+    let gmp = std::json_value::boolean(&doc,flags[2])?;
+    let archive = std::json_value::boolean(&doc,flags[3])?;
+    if archive {
+        if snapshot || runtime || gmp { return fail(b"choose archive consistency or fresh Sail execution"); }
+        return std::bytes::copy(b"archive consistency");
+    }
+    if !snapshot || !runtime || !gmp { return fail(b"fresh replay requires --snapshot --runtime --gmp"); }
+    std::bytes::copy(b"fresh Sail replay")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"report") {
+        let info = read_argument(2,16777216)?;
+        let meta = checked(&info)?;
+        let schedule = read_argument(3,16777216)?;
+        let raw = read_argument(4,16777216)?;
+        let data = checked(&raw)?;
+        let receipt = read_argument(5,16777216)?;
+        let lean = checked(&receipt)?;
+        return report(&meta,&schedule,&data,&lean);
+    }
+    if equal(&mode,b"sources") {
+        let root = path_argument(2)?;
+        let order = read_argument(3,65536)?;
+        let projection = read_argument(4,1048576)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"SegmentRetailData",&projection,true)?;
+        let generated = ordered_object(&fields)?;
+        return std::lean_project::collect(&root,&order,&generated,16777216);
+    }
+    if equal(&mode,b"execution") {
+        let raw = read_argument(2,128)?;
+        let flags = checked(&raw)?;
+        return options(&flags);
+    }
+    if equal(&mode,b"request") {
+        let i = argument(2,32)? as usize;
+        let bank = read_argument(3,792)?;
+        if bank.len() != 792 { return None; }
+        let spans = read_argument(4,208)?;
+        let data = read_argument(5,4000000)?;
+        return request(i,&bank[0..784],load64(&bank,784),&spans,&data);
+    }
+    if equal(&mode,b"boundary") {
+        let i = argument(2,32)? as usize;
+        let raw = read_argument(3,65536)?;
+        let trace = checked(&raw)?;
+        let observed = read_argument(4,4992)?;
+        let expected = read_argument(5,4976)?;
+        let pcs = read_argument(6,8000000)?;
+        let predicted = read_argument(7,8000000)?;
+        return boundary(i,&trace,&observed,&expected,&pcs,&predicted);
+    }
+    if equal(&mode,b"join") {
+        let raw = read_argument(2,16777216)?;
+        let doc = checked(&raw)?;
+        let pcs = read_argument(3,80400000)?;
+        return join(&doc,&pcs);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

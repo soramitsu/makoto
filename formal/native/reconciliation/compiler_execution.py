@@ -13,11 +13,10 @@ from tempfile import TemporaryDirectory
 from contextlib import nullcontext
 
 import regenerated_tokens as gen
-from path_evidence import digest
 import thumb_reset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core_binding import encoded, run_checker
+from core_binding import digest, encoded, run_checker
 sys.path.pop(0)
 
 CHECKER = "reconciliation/compiler_inputs"
@@ -63,7 +62,7 @@ def selection(packet, code, dispatch, *, gmp=None, archive=None):
     import dispatch_audit as audit
     original = audit.pin.read(dispatch/"report.json",2<<20,audit.REPORT)
     src = audit.read_source(packet/"inputs/new/arm-v9.4-a")
-    emitted = audit.dispatch_c.read(code)
+    emitted = audit.read_generated(code)
     stats = audit.paired("compare",src,emitted)
     files = audit.paired("modules",src,emitted)
     files["DispatchClassification"] = audit.classification(src[0])
@@ -82,8 +81,8 @@ def selection(packet, code, dispatch, *, gmp=None, archive=None):
 
 def inspect(args, code):
     import dispatch_audit as audit
-    import nofold_helpers
-    import regenerated_handlers as handlers
+    import decode_bodies
+    import regenerated_projection as handlers
     packet = args.packet
     args.out.mkdir(exist_ok=bool(args.select))
     if args.select in (None,"dispatch"):
@@ -91,11 +90,11 @@ def inspect(args, code):
         gen.write(args.out/"dispatch.json",report)
     if args.select in (None,"retail"):
         src = packet/"inputs/new/arm-v9.4-a"
-        with nofold_helpers.control(packet,code) if args.profile=="no-fold" else nullcontext():
+        with decode_bodies.nofold_control(packet,code) if args.profile=="no-fold" else nullcontext():
             _,data,_ = audit.pin.arm(src,"new")
             obs = json.loads(audit.pin.read(args.base/"arm64/observations.json",1<<20,audit.pin.OBSERVATIONS))
             audit.pin.reached(data,obs)
-            report = handlers.read_handlers(handlers.read_proofs(args.base),obs,data,code,
+            report = handlers.read_handlers(handlers.handler_proofs(args.base),obs,data,code,
                                             src/"src/instrs64.sail",current=True)
         prior = (packet/"arm64/handler-new.json").read_bytes()
         (args.out/"handlers.json").write_bytes(handlers.canonical(view("exports",prior,report)))
@@ -133,13 +132,12 @@ def run(args):
     corrected = args.profile=="corrected"
     patch = None
     if corrected:
-        import top_correction
         import top_control
-        identity = top_correction.DERIVED
+        identity = top_control.DERIVED
         if args.out:
             raw = native.load_model(args.packet/"toolchain/arm-v9.4-a/armv9.c",True)
-            span = top_control.c_index(raw)["z"+top_correction.NAME]
-            code,patch = top_correction.emission(raw,span)
+            span = top_control.c_index(raw)["z"+top_control.REPAIR_NAME]
+            code,patch = top_control.emission(raw,span)
     else:
         path,identity = certify(args.packet,args.build,args.tests,args.profile)
         code = path.read_bytes()

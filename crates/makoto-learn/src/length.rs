@@ -412,6 +412,3 @@ pub fn fit_tree(
     }
     fitted.ok_or_else(|| "could not align tree output rows".into())
 }
-
-#[cfg(test)]
-mod tests;

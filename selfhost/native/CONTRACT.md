@@ -140,6 +140,7 @@ every type of every test program.
 | `&[T]`, `&mut [T]` | `data` at 0, `len` at 8. Size 16. `len` counts elements |
 | `[T; n]` | `n` elements without gaps other than those of `T` |
 | `Vec<T>` | `data` at 0, `len` at 8, `cap` at 16. Size 24. An empty vector that never held anything is all zero |
+| Elements of a vector | `T` without gaps, as in an array. Other scalars than `u8` take eight bytes each, extended to 64 bits: the seed has one vector for them all, and lends no slice of the narrow ones |
 | `Option<T>` | A byte, 0 for `None` and 1 for `Some`, then `T` at the next multiple of its alignment. `Option<()>` is two bytes. `Option<Vec<u8>>` has eight more bytes at the end, a host error of the seed that is always 0 here |
 | `struct` | Fields in order, each naturally aligned. Alignment is the largest of the fields, and the size a multiple of it |
 | `enum`, always `Copy` | 16 bytes, aligned to 16, as one unsigned 128-bit number: the variant's index plus 1 in the low byte, then the payload fields in order without gaps, then zeros |
@@ -321,7 +322,8 @@ message:
 | What | Limit |
 | --- | --- |
 | Parameters of a function, arguments of a call | 64 |
-| One slot, one global, all globals together, one frame | below 2 GiB each |
+| One slot, one global, all globals together | below 2 GiB each |
+| One frame, counted with 8 bytes for every register | below 2 GiB |
 | A position | below 2^32 |
 | The Flow text | 512 MiB |
 
@@ -390,18 +392,21 @@ the scripts, except `TMPDIR`.
 
 ## Acceptance
 
-1. The executable and the one built from the seed's C for the same program
-   agree on standard output, standard error and exit status, for every
-   program that `main.mkt` accepts. `check.sh` tests this. It also calls
-   loops with many forms of measure, native and from the seed's C, with the
-   same arguments, and compares which of them fault.
-2. The compiler in `selfhost/src`, built natively, writes the pinned
-   snapshot, passes the compiler suites and refuses what the C build refuses,
-   with the same diagnostics and status. `self.sh` tests this.
-3. The native tools, built through C, compile their own source to an object.
-   The tools made from that object compile the same source to the same
-   object, and the executables are identical. `twice.sh` tests this.
+| Test | What must hold | Script |
+| --- | --- | --- |
+| Programs | The native executable and the one from the seed's C agree on standard output, standard error, exit status and every allocation and release, for each program that `main.mkt` accepts. Programs that allocate run again with the first allocations, one in the middle and the last one failing. The C written from Core is the seed's | `check.sh`, `tests/case.sh` |
+| Generated programs | The same, for programs at three levels: scalars, then arrays, slices, vectors and up to 16 parameters, then structs, options, enums, `match`, `?` and `for`. Programs that the seed refuses are left out, at most 5 % | `check.sh`, `tests/generate.mkt` |
+| Refusals | One line that starts with `native: byte N:`, status 1 and no output | `check.sh`, `tests/refused.txt` |
+| Loop measures | Loops with many forms of measure fault for the same arguments as the seed's C | `tests/measures.sh` |
+| Layout | `extent.mkt` gives every type the size, alignment and offsets that it has in the seed's C. The C compiler judges | `tests/layout.sh` |
+| Faults | The class, and the source position, of every kind of fault | `tests/classes.sh` |
+| Stack | Endless recursion stops at the guard page with a signal and no output, with small frames, frames of many pages and arguments on the stack. Where it stops is outside the comparison with C | `tests/deep.sh` |
+| The compiler | `selfhost/src`, built natively, writes the pinned snapshot, passes the suites of `selfhost/bootstrap.sh` and refuses what the C build refuses, with the same messages and status | `self.sh` |
+| The native tools | Built through C, they compile their own source to an object. The tools made from that object write the same object, and the two executables are identical | `twice.sh` |
+| Deliberate errors | Each error in `tests/mutations.txt` is noticed by the named program, and each one in `tests/broken.txt` makes the native compiler write other C than the snapshot | `tests/mutations.sh` |
+| Linking | The same object and tools give the same executable twice. A changed byte of code, relocation or import is refused | `runtime/check.sh` |
 
-A program that overflows the stack must stop at the guard page. Where it
-stops is outside the comparison. Every register has its own stack slot, so
-native frames are larger than those of optimized C.
+`check.sh` runs the rows down to the stack, and the errors in
+`tests/mutations.txt`. A difference between a native
+program and the seed's C comes from the lowering or from the backend.
+`tests/flowc.sh` translates the same Flow to C to tell which.

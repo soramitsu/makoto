@@ -1,0 +1,155 @@
+use std::bytes::equal;
+use std::file_buffer::refill;
+use std::fs::write_all;
+use std::little_endian::load64;
+use std::sha256::begin;
+use std::sha256::extend;
+use std::sha256::finish;
+
+pub fn inspect(path: &[u8]) -> Result<[u8;64],i64> {
+    if path.len() == 0 { return Err(-22); }
+    let mut stat = [0u8;64];
+    let rc = os_path_stat(&path,path.len(),&mut stat);
+    if rc < 0 { return Err(rc); }
+    if (stat[1] & 240) != 128 { return Err(-22); }
+    let handle = os_open(&path,path.len(),6);
+    if handle < 0 { return Err(handle); }
+    let mut snapshot = [0u8;64];
+    let status = os_file_snapshot(handle,&mut snapshot);
+    let closed = os_close(handle);
+    if status < 0 { return Err(status); }
+    if closed < 0 { return Err(closed); }
+    if !equal(&stat[40..64],&snapshot[0..24]) { return Err(-5); }
+    Ok(snapshot)
+}
+
+fn transfer(input: i64, output: i64, size: u64) -> Result<[u8;64],i64>
+    uses fs,alloc
+    ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0, }
+{
+    let mut prefix = begin();
+    let mut buffer = match std::bytes::repeat(0,32768) {
+        Some(bytes) => bytes, None => { return Err(-12); },
+    };
+    let mut remaining = size;
+    while remaining >= 32768
+        invariant buffer.len() == 32768
+        decreases remaining
+    {
+        let read = refill(input,&mut buffer,0,0);
+        match read {
+            Ok(n) => { if n != 32768 || buffer.len() != 32768 { return Err(-5); } },
+            Err(e) => { return Err(e); },
+        }
+        match write_all(output,&buffer) { Ok(_) => {}, Err(e) => { return Err(e); }, }
+        let consumed = extend(&mut prefix,&buffer);
+        if !consumed { return Err(-27); }
+        remaining -= 32768;
+    }
+    // Refill even at an exact block boundary to detect surplus bytes.
+    let tail = refill(input,&mut buffer,0,0);
+    let n = match tail { Ok(n) => n, Err(e) => { return Err(e); }, };
+    if n != remaining as usize || n >= buffer.len() { return Err(-5); }
+    match write_all(output,&buffer[0..n]) { Ok(_) => {}, Err(e) => { return Err(e); }, }
+    Ok(finish(&prefix,&buffer[0..n]))
+}
+
+fn stable(input: i64, expected: &[u8]) -> i64
+    uses fs
+    ensures -4095 <= result && result <= 0
+{
+    let mut actual = [0u8;64];
+    let rc = os_file_snapshot(input,&mut actual);
+    if rc < 0 { return rc; }
+    if !equal(&actual,&expected) { return -5; }
+    0
+}
+
+fn save(input: i64, expected: &[u8], dest: &[u8], size: u64) -> Result<[u8;64],i64>
+    uses fs,alloc
+    ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0, }
+{
+    let start = stable(input,&expected);
+    if start < 0 { return Err(start); }
+    let output = os_open(&dest,dest.len(),1);
+    if output < 0 { return Err(output); }
+    let copied = transfer(input,output,size);
+    let written = os_close(output);
+    let end = stable(input,&expected);
+    if written < 0 { return Err(written); }
+    if end < 0 { return Err(end); }
+    copied
+}
+
+fn named(path: &[u8], expected: &[u8]) -> i64
+    uses fs
+    ensures -4095 <= result && result <= 0
+{
+    let actual = match inspect(&path) {
+        Ok(snapshot) => snapshot,
+        Err(e) => { if e < -4095 || e >= 0 { return -5; } return e; },
+    };
+    if !equal(&actual,&expected) { return -5; }
+    0
+}
+
+fn write_checked(path: &[u8], expected: &[u8], dest: &[u8], size: u64) -> Result<[u8;64],i64>
+    uses fs,alloc
+    ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0, }
+{
+    let input = os_open(&path,path.len(),6);
+    if input < 0 { return Err(input); }
+    let copied = save(input,&expected,&dest,size);
+    let closed = os_close(input);
+    if closed < 0 { return Err(closed); }
+    let rc = named(&path,&expected);
+    if rc < 0 { return Err(rc); }
+    copied
+}
+
+pub fn copy_new(path: &[u8], expected: &[u8], dest: &[u8], limit: u64) -> Result<Digest,i64> {
+    if path.len() == 0 || expected.len() != 64 || dest.len() == 0 { return Err(-22); }
+    let size = load64(&expected,24);
+    if size > limit || size > 0x1fffffffffffffff { return Err(-27); }
+    let copied = write_checked(&path,&expected,&dest,size);
+    let hash = match copied { Ok(hash) => hash, Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); }, };
+    Ok(Digest { size:size, hash:hash })
+}
+
+pub fn tree_new(root: &[u8], dest: &[u8], limit: usize, depth: usize, per_file: u64)
+    -> Option<usize>
+{
+    if root.len() == 0 || dest.len() == 0 || depth > 128 ||
+       root[0] != 47 || dest[0] != 47 { return None; }
+    match std::path::relative_to(&dest,&root) { Some(_) => { return None; }, None => {}, }
+    let entries = std::file_tree::entries(&root,limit,depth)?;
+    if entries.len() > limit || os_mkdir(&dest,dest.len()) < 0 { return None; }
+    let mut files = 0usize;
+    // Directories follow their descendants in the listing. Walk backwards
+    // so each parent is created exactly once, before its first child.
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let j = entries.len()-1-i;
+        if j >= entries.len() { return None; }
+        let path = match std::path::join(&dest,&entries[j]) {
+            Ok(name) => name, Err(_) => { return None; },
+        };
+        let n = path.len();
+        if n <= 1 { return None; }
+        if path[n-1] == 47 {
+            if os_mkdir(&path[0..n-1],n-1) < 0 { return None; }
+            continue;
+        }
+        let source = match std::path::join(&root,&entries[j]) {
+            Ok(name) => name, Err(_) => { return None; },
+        };
+        let id = match inspect(&source) {
+            Ok(id) => id, Err(_) => { return None; },
+        };
+        match copy_new(&source,&id,&path,per_file) { Ok(_) => {}, Err(_) => { return None; }, }
+        if files >= limit { return None; }
+        files += 1;
+    }
+    if files > limit { return None; }
+    Some(files)
+}

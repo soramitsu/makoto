@@ -41,7 +41,7 @@ The [fixture](fixture.json) contains the 99-word checked decoder and
 two 12-word wrappers. Its Core has SHA-256
 `0634f9612946ea10e07ad570ba506a08a607c50bd3a64cea68db1776d5713e59`.
 The checked C emitted by `makotoc emit-c` was linked with the [Norito
-flags](../norito.py) and `-mllvm -inline-threshold=215`. The resulting
+flags](../linked_library/flags.txt) and `-mllvm -inline-threshold=215`. The resulting
 image has SHA-256
 `c63c0aac61c2f19a84c110a4444544ee1e9fea2a1dac5d9f9f46a41369d19fff`.
 Threshold 110 produced the same transitions. Default inlining and
