@@ -79,7 +79,9 @@ if [ -n "$archive" ]; then
     cmp -s "$work/report.json" "$old" || proof_die 'changed report'
     sized "$archive/SemanticsImage.lean" 1048576
     cmp -s "$archive/SemanticsImage.lean" "$work/SemanticsImage.lean" || proof_die 'changed image'
-    echo "Matched $audited proof records $(sha256 "$old")"
+    # echo would hide a digest that cannot be computed.
+    digest=$(sha256 "$old")
+    echo "Matched $audited proof records $digest"
     finished=yes
     exit 0
 fi
@@ -163,8 +165,9 @@ for name in SemanticsMachine SemanticsImage SemanticsBodies; do lean_good "$name
 
 identify bodies
 report
+digest=$(sha256 "$work/report.json")
 mkdir -p "$(dirname "$out")"
 mkdir "$out"
 cp "$work/report.json" "$work/SemanticsImage.lean" "$out/"
-echo "Report $(sha256 "$out/report.json")"
+echo "Report $digest"
 finished=yes
