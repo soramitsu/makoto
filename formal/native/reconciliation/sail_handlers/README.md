@@ -15,9 +15,10 @@ checks two reports with different temporary names and compares both
 against the same body bindings and independent probe results.
 
 For the authenticated inputs use the [reproduction commands](../regenerated-sail.md).
-The `--handlers` mode of [the projection host](../regenerated_projection.py)
-uses the same symbolic observers as the body and memory checks. It
-selects the old or new pinned model before reading C. The Makoto reader
+The [handler driver](../regenerated_handlers.sh) uses the same symbolic
+observers as the body and memory checks. It selects the old or new
+pinned model before reading C. The steps are in
+[handler_host.sh](../handler_host.sh). The Makoto reader
 requires each generated module to equal the replayed source, checks the
 observation fields independently of the C body hashes and writes the
 canonical report. The archive reader binds those hashes to the two

@@ -4,6 +4,7 @@
 
 projection_report=b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f481e4096
 projection_inventory=6e0e3584f0d4748d868a6f543e2385b25a35f5e55a5c40b07f463fb6862ea137
+projection_snapshot=d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa
 projection_model=ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748
 projection_requests=e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de
 
@@ -221,8 +222,8 @@ projection_registers() {
     projection_arm new "$2" src/impdefs.sail "$work/tmp/impdefs"
     mkdir "$work/tmp/library"
     for name in sail.c sail_failure.c sail.h; do
-        projection_file "$work/tmp/library/$name" "$3/$name" 1048576 \
-            "$(jq -er --arg k "$name" '.inputs[$k]' "$here/register_paths/library.json")"
+        pin=$(jq -er --arg k "$name" '.inputs[$k]' "$here/register_paths/library.json") || exit 1
+        projection_file "$work/tmp/library/$name" "$3/$name" 1048576 "$pin"
     done
     projection_script "$4" project "$work/new/base" "$work/tmp/impdefs" "$1" "$work/tmp/library"
 }
@@ -255,7 +256,8 @@ projection_extract() {
     projection_file "$current" "$4" 536870912 "$projection_model"
     projection_target old "$archive"
     projection_target new "$current"
-    [ "$(jq -r .owner "$work/old/selected")" = "$(jq -r .owner "$work/new/selected")" ] ||
+    owner=$(jq -er .owner "$work/old/selected") || exit 1
+    [ "$owner" = "$(jq -r .owner "$work/new/selected")" ] ||
         proof_die 'reset moved to another function'
 
     # Each Sail revision has to give the program of its own C model.
@@ -292,8 +294,9 @@ projection_extract() {
     jq -acn --slurpfile a "$work/old/words" --slurpfile b "$work/old/tokens" '[$a[0], $b[0][0], $b[0][1]]' >"$work/r/old"
     jq -acn --slurpfile a "$work/new/words" --slurpfile b "$work/new/tokens" '[$a[0], $b[0][0], $b[0][1]]' >"$work/r/fresh"
     jq -acn --rawfile a "$work/old/profile" --rawfile b "$work/new/profile" '[$a, $b]' >"$work/r/profiles"
+    pin=$(proof_archive digest "$archive") || exit 1
     jq -acSn --slurpfile a "$work/old/info" --slurpfile b "$work/new/info" --slurpfile c "$work/coverage" \
-        --slurpfile owner "$work/new/selected" --arg first "$(proof_archive digest "$archive")" \
+        --slurpfile owner "$work/new/selected" --arg first "$pin" \
         --arg second "$projection_model" --arg requests "$projection_requests" '
         {before: $a[0].revision, after: $b[0].revision, old_sha256: $first, new_sha256: $second,
          reset_owner: $owner[0].owner, observation_sha256: $requests, compared: $c[0].groups,
@@ -313,13 +316,23 @@ projection_complete() {
     branch_pinned "$work/inventory" "$projection_inventory" "$1"
 }
 
-# projection_handlers BUNDLE NEW MODEL SHA256 [--old]
-# The symbolic observers of the instruction bodies are still Python.
+# projection_handlers BUNDLE NEW MODEL SHA256 DIALECT OUTPUT
+# Repeat the handler readers of handler_host.sh on one pinned model.
 projection_handlers() {
-    rm -f "$work/handlers"
-    "${PYTHON:-python3.12}" -OB "$here/regenerated_projection.py" --handlers --bundle "$1" --new "$2" \
-        --model "$3" --out "$work/handlers" ${5:+"$5"} >/dev/null || proof_die 'invalid handler extraction'
-    branch_pinned "$work/handlers" "$4" 'changed handler extraction'
+    root=${2%/}
+    case $root in */src) root=$(dirname "$root") ;; esac
+    mkdir -p "$work/new"
+    proof_call "$work/new/info" arm_sources inspect new "$root"
+    projection_arm new "$root" src/instrs64.sail "$work/code"
+    projection_file "$work/requests" "$1/arm64/observations.json" 1048576 "$projection_requests"
+    proof_call "$work/tmp/reply" sail_preflight reached "$work/code" "$work/requests"
+    projection_file "$work/model" "$3" 536870912 "$4"
+    if [ ! -s "$work/proofs" ]; then
+        if [ ! -s "$work/tmp/operands" ]; then projection_prior "$1"; fi
+        branch_join "$work/proofs" "$work/deps" "$work/tmp/operands"
+    fi
+    handler_observe "$work/requests" "$work/code" "$root/src" "$work/model" "$5" "$6"
+    rm "$work/model"
 }
 
 # projection_reextract PACKET BUNDLE
@@ -352,9 +365,12 @@ projection_reextract() {
     projection_file "$work/tmp/prior" "$packet/arm64/replay/observations.json" 2097152 "$projection_report"
     cmp -s "$work/record" "$work/tmp/prior" || proof_die 'changed paired projections'
     projection_complete 'changed C definition inventory'
-    projection_handlers "$bundle" "$second" "$work/snapshot/armv9.c" \
-        8e56dc7970dbac28d5b95f0b08a67bd75ea00b60f1d4ec41148ce3cdc088c267 --old
-    projection_handlers "$bundle" "$second" "$work/current" \
-        6f3ab7ca30ba1cc9db7cbe7b197616924def25ee599e9e7d28c67def95c4a67e
+    : >"$work/cells"
+    projection_handlers "$bundle" "$second" "$work/snapshot/armv9.c" "$projection_snapshot" 0 "$work/handlers"
+    branch_pinned "$work/handlers" 8e56dc7970dbac28d5b95f0b08a67bd75ea00b60f1d4ec41148ce3cdc088c267 \
+        'changed handler extraction'
+    projection_handlers "$bundle" "$second" "$work/current" "$projection_model" 1 "$work/handlers"
+    branch_pinned "$work/handlers" 6f3ab7ca30ba1cc9db7cbe7b197616924def25ee599e9e7d28c67def95c4a67e \
+        'changed handler extraction'
     echo 'Reconstructed the Sail and C projections, inventory and both handler reports.'
 }

@@ -12,7 +12,9 @@ usage() {
 case ${1:-} in -h|--help) usage; exit 0 ;; esac
 . "$here/proof_host.sh"
 . "$here/branch_host.sh"
+. "$here/model_probe.sh"
 . "$here/regenerated_host.sh"
+. "$here/handler_host.sh"
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=

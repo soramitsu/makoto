@@ -77,7 +77,8 @@ same projection and the same `RegisterTables.lean`, byte for byte. Of 400
 random word changes both readers refused 340 with the same text and read
 the other 60 alike. Of 200 changed records 14 ended the Python reader with
 an internal error and are now refused, and one gets another refusal text.
-`regenerated_projection.py` still uses the Python reader.
+The shell drivers use these tables. `regenerated_projection.py`, which
+`security_replay.py` still imports, uses the Python reader.
 
 ## Values and effects
 

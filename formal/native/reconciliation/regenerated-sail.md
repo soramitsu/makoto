@@ -195,9 +195,9 @@ write fresh files. Use absolute paths for local inputs and outputs.
 
 ```sh
 gzip -dc "$snapshot" > "$work/archived.c"
-"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
+sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --old --model "$work/archived.c" --out "$work/handler-old.json"
-"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
+sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
 export KAMOTSU="$PWD/target/release/kamotsu"
 sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
