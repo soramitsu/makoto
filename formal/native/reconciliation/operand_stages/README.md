@@ -14,5 +14,6 @@ from the original driver.
 gives the driver replies with missing or surplus rows and other forms that no
 reader may send. The driver must refuse each one. It also checks that a failed
 copy, a missing or killed reader and a time limit stop the driver and do not
-count as the refusal of a changed input. `DIR` holds built copies of `json_rows`
+count as the refusal of a changed input, and that a program that prints nothing
+and ends with status 0 is refused. `DIR` holds built copies of `json_rows`
 and `proof_archive`.

@@ -127,6 +127,9 @@ behave() {
     echo "$1" >"$work/stubs/example.mode"
 }
 question() { proof_call "$tmp/answer" example "$tmp/value.json"; }
+lost() { proof_call "$tmp/answer" example "$tmp/value.json" "$tmp/absent"; }
+unopened() { proof_archive digest "$tmp/absent"; }
+unheld() { holds 'wrong table' '["$!equal","$v/0",1]' v "$tmp/absent"; }
 copied() { cp "$tmp/absent" "$tmp/copy"; question; }
 dropped() { [ "$(question; cat "$tmp/answer")" = '[1]' ] || proof_die 'wrong answer'; }
 unwritten() { proof_call "$tmp/absent/answer" example "$tmp/value.json"; }
@@ -186,6 +189,9 @@ for helper in reject refused rejection; do
     done
     behave refuse
     stops 1 "$helper" copied
+    stops 1 "$helper" lost
+    stops 1 "$helper" unopened
+    stops 1 "$helper" unheld
     # dash ends with 2 where a file cannot be created.
     stops '1|2' "$helper" unwritten
     stops 127 "$helper" absent_command
@@ -221,5 +227,112 @@ set -e
 [ "$status" = 1 ] && grep -qx 'compiler_views ended with status 137 and no answer' "$tmp/error" ||
     proof_die "counted a killed reader: $(cat "$tmp/error")"
 cases=$((cases + 1))
+# A program that ends with status 0 and prints nothing has failed. The stub
+# stands for proof_archive, json_rows and operand_audit in turn.
+printf '#!/bin/sh\nexit 0\n' >"$tmp/silent"
+chmod +x "$tmp/silent"
+silence() {
+    ln -sf "$readers/proof_archive" "$work/stubs/proof_archive"
+    ln -sf "$readers/json_rows" "$work/stubs/json_rows"
+    rm -f "$work/broken" "$work/stubs/operand_audit"
+    [ -z "$1" ] || { rm -f "$work/stubs/$1"; cp "$tmp/silent" "$work/stubs/$1"; }
+}
+quiet() {
+    wanted=$1
+    shift
+    status=0
+    set +e
+    (set -e; "$@") >"$tmp/output" 2>"$tmp/error"
+    status=$?
+    set -e
+    [ "$status" = 1 ] && [ ! -s "$tmp/output" ] || proof_die "status $status without an answer: $*"
+    grep -qxF -- "$wanted" "$tmp/error" || proof_die "wrong reason: $(cat "$tmp/error")"
+    cases=$((cases + 1))
+}
+mkdir "$tmp/modules" "$tmp/none"
+echo 'theorem a : True := trivial' >"$tmp/modules/A.lean"
+echo '{"A":"log"}' >"$tmp/logs.json"
+echo '{"a":{"b":""},"c":{}}' >"$tmp/object.json"
+echo '["one"]' >"$tmp/list.json"
+: >"$tmp/nothing"
+silence proof_archive
+f=$tmp/object.json
+while read -r operation arguments; do
+    eval "set -- $arguments"
+    rm -f "$work/broken"
+    quiet "proof_archive $operation gave no answer" proof_archive "$operation" "$@"
+done <<'EOF'
+read "$f" 100
+digest "$f"
+compact "$f"
+pretty "$f"
+get "$f" /a
+text "$f" /a/b
+count "$f" /a
+lines "$tmp/list.json"
+array "$f"
+strings "$f"
+object name "$f"
+named name "$f"
+overlay "$f" "$f"
+tables "$f" /a "$tmp/none"
+tables "$f" /c "$tmp/none"
+pinned "$tmp/modules" 00 "$tmp/copy"
+manifest "$tmp/modules"
+modules "$tmp/modules"
+logs "$tmp/modules" "$tmp/logs.json" "$tmp/copy"
+seal compact "$tmp/modules" "$f"
+publish archive "$tmp/modules" "$tmp/modules" 00
+EOF
+rm -f "$work/broken"
+quiet 'proof_archive pinned gave no answer' proof_pinned key "$tmp/modules" 00
+rm -f "$work/broken"
+quiet 'proof_archive read gave no answer' proof_recorded "$tmp" 00
+
+# The five answers that may be empty.
+silence ''
+accept proof_archive read "$tmp/nothing" 100
+accept proof_archive text "$f" /a/b
+accept proof_archive tables "$f" /c "$tmp/none"
+accept proof_archive manifest "$tmp/none"
+echo '{}' >"$tmp/logs.json"
+accept proof_archive logs "$tmp/none" "$tmp/logs.json" "$tmp/no.logs"
+
+# A lost status still ends the driver, and nothing is published after it.
+silence proof_archive
+quiet 'proof_archive get gave no answer' sh -c 'set -eu; finished=; here=$1; . "$here/proof_host.sh"
+    proof_start; echo "Checked $(proof_json "$2" /a) rows." >/dev/null; finished=yes' sh "$here" "$f"
+silence ''
+: >"$work/broken"
+quiet 'an earlier step failed' proof_archive publish out "$tmp/published" "$tmp/modules" 00
+[ ! -e "$tmp/published" ] || proof_die 'published after a failure'
+
+# holds, proof_validate and proof_reject call their readers directly.
+silence json_rows
+quiet 'json_rows gave no answer' holds 'wrong table' '["$!equal","$v/0",1]' v "$tmp/value.json"
+for helper in reject refused rejection; do
+    rm -f "$work/broken"
+    stops 1 "$helper" untested
+done
+rm -f "$work/broken"
+quiet 'invalid Core inputs' shown python "$tmp/value.json"
+silence operand_audit
+echo log >"$tmp/modules/A.log"
+quiet 'invalid proof dependencies in A' proof_validate "$tmp/modules" "$tmp/modules"
+printf '#!/bin/sh\necho 1x\n' >"$work/stubs/operand_audit"
+quiet 'invalid proof dependencies in A' proof_validate "$tmp/modules" "$tmp/modules"
+# This one writes the false claims and then says nothing about them.
+cat >"$work/stubs/operand_audit" <<'EOF'
+#!/bin/sh
+[ "$1" != examples ] || printf '1\nexample\n'
+EOF
+mkdir "$tmp/lean" "$tmp/root"
+printf '#!/bin/sh\necho wrong\nexit 1\n' >"$tmp/lean/lean"
+chmod +x "$tmp/lean/lean"
+lean=$tmp/lean
+quiet 'unexpected negative replay' proof_reject "$tmp/root" Init "$tmp/list.json"
+silence ''
+rm -f "$work/broken"
+
 echo "Checked $cases replies."
 finished=yes
