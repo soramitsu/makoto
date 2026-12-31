@@ -87,7 +87,7 @@ independent reference before deleting the implementation that supplied it.
 | Learn example `induction_ranking.rs` | [Ranking study](../selfhost/learn/induction/study.mkt), [operator corpus](../selfhost/learn/induction/corpus.mkt), [search](../selfhost/learn/induction/search.mkt) and [scheduler](../selfhost/learn/induction/schedule.mkt) | The [check](../selfhost/learn/induction/check.sh) passed 31 tests. All 126 rows matched on deterministic fields with and without sanitizers and with the rebuilt seed. The 109 fits and 17 work-limit refusals reproduced all ten [original](learn-ranking.md#equal-budget-search) and [expanded](learn-adaptive.md#search-at-equal-budgets) summary rows for the current policies and 24 individual work totals. |
 | Learn example `counterexamples/labels.rs` and its audit dispatch | [Paired teachers](../selfhost/learn/induction/pairs.mkt), [query cache](../selfhost/learn/induction/queries.mkt), [point repair](../selfhost/learn/induction/opaque.mkt) and [transcript comparison](../selfhost/learn/induction/labels.mkt) | The [check](../selfhost/learn/induction/labels-check.sh) passed 58 tests. All 64 rows matched with and without sanitizers and with the rebuilt seed. Both budgets reproduced the [published query totals, 72 hidden errors and eight positive controls](learn-adaptive.md#what-the-24-label-only-failures-reveal). |
 | Learn example `counterexamples.rs` modes `--multiple`, `--multiple --bit`, `--fresh` and `--parity-case` | [Study](../selfhost/learn/induction/multiple.mkt), [refit](../selfhost/learn/induction/refit.mkt), [checked teachers](../selfhost/learn/induction/comparisons.mkt), [full orderings](../selfhost/learn/induction/feedback.mkt) and [bit search](../selfhost/learn/induction/bit.mkt) | The [check](../selfhost/learn/induction/multiple-check.sh) passed 81 tests and six argument refusals. All 1,611 report rows matched across ordinary, sanitized and rebuilt-seed runs. |
-| Learn example `counterexamples.rs` sweeps from `--paired` through `--nineteen-validation` | [Fixture streams](../selfhost/learn/induction/sweeps.mkt), [archived coordinates and filters](../selfhost/learn/induction/archive.mkt) and [reports](../selfhost/learn/induction/archive.txt) | All 71 options, 124,677 rows and 111 focused replays matched the independent panel roster. The [current results](learn-adaptive.md#recovering-eleven-hidden-pairs) include three parity misses. |
+| Learn example `counterexamples.rs` sweeps from `--paired` through `--twenty-two-validation` | [Fixture streams](../selfhost/learn/induction/sweeps.mkt), [archived coordinates and filters](../selfhost/learn/induction/archive.mkt) and [reports](../selfhost/learn/induction/archive.txt) | The [80 sweeps](learn-adaptive.md#query-costs-across-70528-panels) cover 141,705 rows and 123 focused replays. Seven teachers still have parity misses. |
 | Learn example `counterexamples.rs`, default and `--bit` | [Wide fixtures](../selfhost/learn/induction/wide.mkt), [interval and shift repairs](../selfhost/learn/induction/guards.mkt) and [reports](../selfhost/learn/induction/wide.txt) | All 960 shared rows matched. Full feedback and parity each passed all 539,072 checks on 96 panels. The [check](../selfhost/learn/induction/multiple-check.sh) passed with the pinned seed, sanitizers and a two-stage rebuilt seed. This removes the last Rust example in the crate. |
 | Learn integration target `tests/memory.rs` | [Public client](../selfhost/learn/memory/study.mkt), [fitter](../selfhost/learn/memory/memory.mkt), [predictor](../selfhost/learn/memory/model.mkt) and [refusals](../selfhost/learn/memory/refusals.mkt) | The [check](../selfhost/learn/memory/check.sh) reproduced all 4,096 arbitrary labels on twelve inputs, rejected conflicting labels and invalid teacher answers, and passed with the pinned seed, sanitizers and a two-stage rebuilt seed. |
 | Learn module `action.rs` and its export | [Action learner](../selfhost/learn/action/action.mkt), [support inference](../selfhost/learn/action/support.mkt) and [tree selection](../selfhost/learn/action/selection.mkt) | The [check](../selfhost/learn/action/check.sh) preserves the four original controls. All 65,792 three-bit and four-bit tree shapes matched independent references. All 1,050,624 predictions matched their labels. |
@@ -1175,6 +1175,18 @@ shift relations or a full refit.
 Run `SANITIZE=1 sh selfhost/learn/induction/multiple-check.sh target/selfhost/makoto-seed`
 to check the [two wide](../selfhost/learn/induction/wide.txt) and
 [four multiple-exception reports](../selfhost/learn/induction/multiple.txt).
+
+The [quarter-split regression](../selfhost/learn/induction/bit_sweep.mkt)
+checks 48 points across 16-, 32- and 64-bit domains. It reflects the
+lane before multiplying by the step so a 64-bit endpoint fits in a word.
+The [paired probe](../selfhost/learn/induction/bit.mkt) checks the first
+field's query order at widths 32 and 64. It rejects width 16, so the
+smaller case exercises the sweep stages with a 32-bit carrier. The
+single-field callback in the Rust induction library remains separate.
+The ordinary and checked builds passed all 100 module tests. Moving a
+reflected quarter by one input in each width separately caused each
+checked build to reject the change.
+
 The wide study compares the checked teacher graph, a typed function and
 an independent reference for every training, probe and panel label.
 All 960 original rows matched in the 1,056-row parity run. Two automatic
@@ -1191,6 +1203,12 @@ automatic refits exhausted the work budget and returned no model.
 All 224 common rows matched when the bit controls were enabled.
 Full feedback and parity each passed all 2,643,456 checks on the 512
 additional teachers. The focused seed-2049 replay matched both rows.
+The [revised sweep](learn-adaptive.md#six-hidden-pairs-and-a-shorter-sweep)
+used 509,112 calls and 148,828 parity bits on those 512 teachers.
+The ordinary and checked builds produced identical `--fresh` reports.
+On `--twenty-one-six`, the checked build reproduced all six published
+parity results with 38,734 calls and 37,897 bits, and all six full
+feedback results with 8,807 calls and 36,779 orderings.
 
 Validating each fitted instruction graph once per panel and reusing the
 evaluation workspace reduced median user CPU time for `--fresh` from
@@ -1199,16 +1217,24 @@ macOS at `-O2`. All six CSV reports matched byte for byte.
 
 Run `sh selfhost/learn/induction/multiple-check.sh target/selfhost/makoto-seed --archive`
 to compare every archive report with the saved counts and checksums.
-The two-stage rebuilt seed passed the full check. The default check
-passed 97 module tests, 12 argument refusals and five representative
-sweeps with and without address and undefined-behavior sanitizers.
-The archive covers 61,440 distinct teachers. Each of the 111 focused
-replays reproduced both comparison rows from the unfiltered sweep.
+The rebuilt seed passed the full check and the sanitized default run.
+Both passed all 100 module tests and 12 argument refusals.
+The 80 sweeps cover 69,888 distinct teachers. Including the wide,
+multiple and fresh controls brings the total to 70,528. Full feedback
+passed every panel in 80,362,333 calls. Parity used 103,326,208 calls
+and missed 16 of 364,033,184 predictions across seven panels. The
+check excludes the 123 focused replays from these totals and compares
+each replay with its two original policy rows.
+
+At `7c7a4a633`, the two-stage rebuilt seed passed the full check.
+The default check passed 97 module tests, 12 argument refusals and
+five representative sweeps with and without address and undefined-behavior
+sanitizers. That archive covered 61,440 distinct teachers. Each of the
+111 focused replays reproduced both comparison rows from the unfiltered sweep.
 An independent roster from [the CLI study](../examples/learn-general/adaptive.py)
 matched the teacher families, seeds, widths and order. Through the
 eighteenth validation the 58,624 panels reproduced the published
 66,810,031 full-feedback calls after excluding the separate controls.
-The new Makoto checksums record the current parity schedule.
 
 The [Kamotsu command](../crates/kamotsu/src/commands/learn/bit_tree.rs)
 still needs the Rust [induction library](../crates/makoto-learn/src/induction.rs)

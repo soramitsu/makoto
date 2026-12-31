@@ -318,8 +318,10 @@ the 224 shared multiple-exception rows, replays the historical miss from
 512 additional teachers, tests argument refusals and checks the
 [four multiple-exception reports](learn/induction/multiple.txt).
 The default check includes five of the [archived sweeps](learn/induction/archive.txt).
-Append `--archive` after the seed path to run all 71 sweeps and compare
-both policy rows for each of 111 replays with the original panels.
+Append `--archive` after the seed path to run all 80 sweeps, compare
+both policy rows for each of 123 replays with the original panels and
+check the [combined results](../docs/learn-adaptive.md#query-costs-across-70528-panels)
+across 70,528 distinct panels.
 Use the `counterexamples` build option for the [standalone commands](../docs/learn-adaptive.md#reproduce).
 
 Run `sh selfhost/learn/memory/check.sh target/selfhost/makoto-seed`

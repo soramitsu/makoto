@@ -460,3 +460,65 @@ fn deferred_root_skips_the_already_bisected_interval() uses alloc {
     assert d.n == 133 && c.attempts == before+93;
     assert !s.changed && s.count == 4;
 }
+
+#[test]
+fn one_bit_alternates_quarter_splits_across_short_groups() uses alloc {
+    let widths = [16usize,32,64];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let carrier = if w == 16 { 32usize } else { w };
+        let step = 1u64 << ((w-7) as u32);
+        let lo = 7*step+3;
+        let hi = 55*step+5;
+        let p = pairs::parity_interval(carrier,lo,hi);
+        let mut c = queries::checked(p,queries::PARITY,65536+64);
+        for i in 0usize..64 { assert queries::get(&mut c,i as u64,0) == i; }
+        let code = [
+            Step { op: program::FIELD, width: carrier, a: 0, b: 0, c: 0 },
+            Step { op: program::FIELD, width: carrier, a: 1, b: 0, c: 0 },
+            Step { op: program::XOR, width: carrier, a: 0, b: 1, c: 0 },
+        ];
+        let mut s = bit_state::start(carrier,65536,false);
+        let mut d = cuts::new();
+        if w == 16 {
+            // The paired study accepts 32- and 64-bit fields. Exercise
+            // the same root stages over a 16-bit domain in a u32 field.
+            s.w = w;
+            assert !sweep(&mut s,&mut c,&code,&mut d);
+            let max = 65535u64;
+            assert initial(&mut s,&mut c,&code,&mut d,max,EDGE,ROOT_DEPTH);
+            assert outer(&mut s,&mut c,&code,&mut d,max);
+            assert refine(&mut s,&mut c,&code,&mut d,max,EDGE,ROOT_DEPTH,false,false);
+            assert bisect(&mut s,&mut c,&code,&d,max);
+        } else {
+            assert sweep(&mut s,&mut c,&code,&mut d);
+        }
+        assert c.count == 0 && c.attempts == c.bits && c.calls == c.bits;
+        assert cuts::transitions(&d) == 2;
+        for i in 0usize..d.n {
+            let x = cuts::x(&d,i);
+            assert cuts::bit(&d,i) == (lo <= x && x < hi);
+            if i > 0 { assert cuts::x(&d,i-1) < x; }
+        }
+        let unit = step/512;
+        let quarter = (77*unit)/4;
+        for block in 0u64..2 {
+            for j in 0u64..4 {
+                let lane = 4+16*j;
+                let offset = if j < 2 { 128*unit+quarter } else { 205*unit-quarter };
+                let x = (64*block+lane)*step+offset;
+                // Subtract the lane before scaling. The exclusive end
+                // of the second block at width 64 is one past u64::MAX.
+                let mirror = (64*block+64-lane)*step-offset;
+                let mut seen = false;
+                let mut reflected = false;
+                for i in 0usize..d.n {
+                    let point = cuts::x(&d,i);
+                    if point == x { seen = true; }
+                    if point == mirror { reflected = true; }
+                }
+                assert seen && reflected;
+            }
+        }
+    }
+}
