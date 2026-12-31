@@ -51,15 +51,62 @@ step_folder() { CDPATH='' cd -- "$1" && pwd -P; }
 
 step_digest() { proof_archive digest "$1"; }
 
+# step_sum OUTPUT FILE writes the digest of a file as a JSON string.
+step_sum() {
+    sum=$(step_digest "$2") || exit 1
+    [ -n "$sum" ] || proof_die "unreadable file $2"
+    step_quote_at "$1" "$sum"
+}
+
 # step_match FILE SHA256 REASON. An empty digest comes from a failed reader
 # and never matches.
 step_match() { if [ -z "$2" ] || [ "$(step_digest "$1")" != "$2" ]; then proof_die "$3"; fi; }
 
-# step_pin FILE SHA256 [DESTINATION] refuses other bytes and links.
+# step_pin FILE SHA256 [DESTINATION] refuses other bytes and links. The
+# digest is taken from the private copy when there is a destination.
 step_pin() {
     if [ -L "$1" ] || [ ! -f "$1" ]; then proof_die "expected regular file $1"; fi
-    step_match "$1" "$2" "wrong input ${1##*/}"
-    [ "$#" = 2 ] || cp "$1" "$3"
+    if [ "$#" = 2 ]; then
+        step_match "$1" "$2" "wrong input ${1##*/}"
+    else
+        cp "$1" "$3.unread" || exit 1
+        step_match "$3.unread" "$2" "wrong input ${1##*/}"
+        mv "$3.unread" "$3" || exit 1
+    fi
+}
+
+# step_inputs checks the plans that all four drivers read. A changed probe
+# ABI could name another Sail runtime.
+step_inputs() {
+    repair=$here/wrapper_repair/plan.json
+    probes=$here/top_probes/abi.json
+    step_pin "$repair" 14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33
+    step_pin "$probes" 094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412
+    step_control agreement "$probes" "$repair"
+}
+
+# step_trials checks the plan of the reset trials.
+step_trials() {
+    step_pin "$here/thumb_trials/plan.json" 6351a12087a3f337139a274ce4818c7c55c09fb9890934d1adc431f02a39830b
+}
+
+# step_differ A B succeeds for different files. A failed comparison is
+# neither equal nor different.
+step_differ() {
+    compared=0
+    cmp -s "$1" "$2" || compared=$?
+    [ "$compared" -le 1 ] || proof_die "cannot compare $1"
+    [ "$compared" = 1 ]
+}
+
+# step_judged FILE reads the refusals of edited bodies. A reader that ran
+# out of room or lost a name, or a shell error, has not judged the edit.
+step_judged() {
+    [ -s "$1" ] || proof_die 'refusal without a reason'
+    lost=0
+    grep -Eq 'invalid (request or input|Core inputs)|(reader|helper) storage|(nested [a-z]+|wrapper step) limit|missing (binding|definition) |[.]sh: (line )?[0-9]+: ' \
+        "$1" || lost=$?
+    [ "$lost" = 1 ] || proof_die "reader failure in ${1##*/}"
 }
 
 # Print names without quotes or backslashes as a JSON array.
@@ -73,9 +120,12 @@ step_list() {
     printf ']'
 }
 
-step_quote_at() { printf '%s' "$2" >"$1.text"; proof_archive strings "$1.text" >"$1.json"; proof_json "$1.json" /0 >"$1"; }
-
-# step_quote TEXT prints a JSON string.
+# step_quote_at OUTPUT TEXT writes a JSON string, step_quote TEXT prints it.
+step_quote_at() {
+    printf '%s' "$2" >"$1.text" || exit 1
+    proof_archive strings "$1.text" >"$1.json" || exit 1
+    proof_json "$1.json" /0 >"$1" || exit 1
+}
 step_quote() { printf '%s' "$1" >"$work/tmp/quoted"; proof_archive strings "$work/tmp/quoted" >"$work/tmp/quoted.json"; proof_json "$work/tmp/quoted.json" /0; }
 
 # step_copy PACKAGE... places the source of each reader in the packet.
@@ -98,6 +148,20 @@ step_runtime() {
         step_pin "$1/$file" "$(proof_value "$work/runtime.json" "/$file")" "$2/$file"
     done
     [ "$(proof_archive count "$work/runtime.json")" = 12 ] || proof_die 'unexpected runtime files'
+}
+
+# step_timer builds the launcher that ends a program after 60 seconds.
+step_timer() {
+    "$clang" -std=c11 -O2 -Wall -Wextra -Werror "$here/path_controls/enter.c" -o "$work/enter" || exit 1
+}
+step_limited() { "$work/enter" --seconds 60 "$@"; }
+
+# step_compiler OUTPUT writes the first line of the compiler version.
+step_compiler() {
+    if ! "$clang" --version >"$work/tmp/version" || [ ! -s "$work/tmp/version" ]; then
+        proof_die 'no compiler version'
+    fi
+    step_quote_at "$1" "$(head -n 1 "$work/tmp/version")"
 }
 
 # step_flags ARGUMENT... runs Clang as the reset observations do.

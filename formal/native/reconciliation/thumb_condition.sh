@@ -3,6 +3,8 @@
 # observations. The native readers own the parsed trees, controls and
 # reports. This file selects inputs and launches Clang, the machine and Lean.
 set -efu
+# Bash keeps set -e in command substitutions only in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 # shellcheck source=formal/native/reconciliation/proof_host.sh
 . "$here/proof_host.sh"
@@ -51,16 +53,24 @@ model=$(step_folder "$(dirname "$model")")/$(basename "$model")
 clang=$(step_folder "$(dirname "$clang")")/$(basename "$clang")
 if [ -n "$object" ]; then object=$(step_folder "$(dirname "$object")")/$(basename "$object"); fi
 plan=$here/step_control/condition.json
+step_inputs
+step_trials
+step_timer
 step_new "$output"
 for file in thumb_condition.c thumb_condition.sh ThumbCondition.lean TopControl.lean top_depth.json \
             step_host.sh proof_host.sh; do
     cp "$here/$file" "$out/$file"
 done
 step_copy step_control thumb_trials dispatch_clauses dispatch_decode thumb_predicates top_probes
+mkdir "$out/path_controls"
+cp "$here/path_controls/enter.c" "$out/path_controls/enter.c"
 
+# In the trial of an edit, `fault` separates a failure of this script from
+# the refusal of a reader.
+fault=1
 # setup INPUTS PREFIX renders both setup wrappers as ConditionSetup.
 setup() {
-    mkdir "$2.setup"
+    mkdir "$2.setup" || exit "$fault"
     step_control setup "$1" "$2.setup" || exit 1
     proof_call "$2.lean" thumb_predicates setup "$2.setup/programs.json"
 }
@@ -68,8 +78,8 @@ setup() {
 dispatch() {
     proof_call "$2.clauses" dispatch_clauses group T16 src/instrs32.sail "$1/instrs32.sail"
     proof_call "$2.unit" dispatch_decode unit T16 "$1/__DecodeT16"
-    proof_json "$2.unit" /0 >"$2.rows"
-    proof_archive array "$2.clauses" "$2.rows" >"$2.pair" || exit 1
+    proof_json "$2.unit" /0 >"$2.rows" || exit "$fault"
+    proof_archive array "$2.clauses" "$2.rows" >"$2.pair" || exit "$fault"
     proof_call "$2.dispatch" thumb_predicates dispatch "$2.pair"
 }
 definitions() { step_control definitions "$1" >"$2.sail" || exit 1; }
@@ -108,19 +118,23 @@ while [ "$i" -lt "$total" ]; do
         __DefaultCond|__SetThisInstrDetails) trial=setup ;;
         *) trial=values ;;
     esac
-    if (
+    status=0
+    (
+        fault=2
         if [ "$trial" = sail ]; then
             definitions "$changed" "$changed.out"
             proof_call "$changed.out.matrix" thumb_predicates sail "$changed.out.sail"
         else
             "$trial" "$changed" "$changed.out"
         fi
-    ) 2>"$changed.reason"; then
-        [ "$trial" = setup ] && ! cmp -s "$changed.out.lean" "$data/base.lean" ||
-            proof_die "undetected edit $title"
+    ) 2>"$changed.reason" || status=$?
+    if [ "$status" = 0 ]; then
+        [ "$trial" = setup ] || proof_die "undetected edit $title"
+        step_differ "$changed.out.lean" "$data/base.lean" || proof_die "undetected edit $title"
         printf 'changed statement tree' >"$changed.reason"
     else
-        [ -s "$changed.reason" ] || proof_die "undetected edit $title"
+        [ "$status" = 1 ] || proof_die "failed trial $title: $(cat "$changed.reason")"
+        step_judged "$changed.reason"
         reason=$(cat "$changed.reason")
         printf '%s' "$reason" >"$changed.reason"
     fi
@@ -146,7 +160,7 @@ if [ -n "$object" ]; then
     cp "$object" "$probe/model.o"
     cached=true
 else
-    cp "$model" "$probe/armv9.c"
+    step_pin "$model" "$(proof_value "$plan" /model)" "$probe/armv9.c"
     (CDPATH='' cd -- "$probe" && step_flags -w -Dmain=armv9main -c armv9.c -o model.o)
     cached=false
 fi
@@ -157,7 +171,7 @@ cond=0
 while [ "$cond" -lt 14 ]; do
     flags=0
     while [ "$flags" -lt 16 ]; do
-        if ! (CDPATH='' cd -- "$probe" && ./observe "$flags" "$((0xd001 + 256 * cond))") \
+        if ! (CDPATH='' cd -- "$probe" && step_limited "$probe/observe" "$flags" "$((0xd001 + 256 * cond))") \
             </dev/null >>"$out/observations.txt" 2>"$work/tmp/diagnostic" ||
             [ -s "$work/tmp/diagnostic" ]; then
             proof_die 'reset failed'
@@ -199,9 +213,9 @@ step_quote "$version" >"$data/version"
 step_list $modules >"$data/modules"
 proof_archive object version "$data/version" modules "$data/modules" axioms "$data/axioms" \
     rejected "$data/rejected" >"$data/proof"
-step_quote "$(step_digest "$model")" >"$data/pin"
-step_quote "$(step_digest "$probe/model.o")" >"$data/binary"
-step_quote "$("$clang" --version | head -n 1)" >"$data/compiler"
+proof_json "$plan" /model >"$data/pin"
+step_sum "$data/binary" "$probe/model.o"
+step_compiler "$data/compiler"
 printf '%s' "$cached" >"$data/cached"
 proof_archive object model "$data/pin" object "$data/binary" trusted_cached_object "$data/cached" \
     runtime "$work/runtime.json" compiler "$data/compiler" >"$data/native"

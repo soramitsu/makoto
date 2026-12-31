@@ -19,10 +19,17 @@ Run the tests from this checkout with `jq` and `gzip`.
 
 ```sh
 sh formal/native/reconciliation/step_control/test.sh
+sh formal/native/reconciliation/step_control/drivers.sh
 ```
 
-Set `KAMOTSU` to choose the compiler or pass an existing executable as
-the first argument. The package uses the C and Sail grammars of
+`test.sh` compares each request with recorded values. `drivers.sh` runs the
+four launchers on small inputs with stand-ins for the other readers, Clang
+and Lean. It checks that they refuse a changed plan, a slow machine, a
+silent compiler, an input replaced during the run and a reader that fails.
+
+Set `KAMOTSU` to choose the compiler. Otherwise pass an existing executable
+to `test.sh`, or a directory with `step_control` and `proof_archive` to
+`drivers.sh`. The package uses the C and Sail grammars of
 `std::sail_syntax`. The self-hosted driver accepts at most 128 modules
 and cannot compile it yet.
 
