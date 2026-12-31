@@ -1,0 +1,158 @@
+// The whole executable closure up to two changes that keep every step of
+// the computation, as in Rust's contract_model/state.rs:
+//
+// 1. let t = !x; if t { A } B   becomes   if x { B } A
+//    when A and B both end in a return and hold only lets, assignments and
+//    calls before it, the if is the last one of its block, has no else
+//    block, and the let stands directly before it. CONDITION: t is used
+//    nowhere else and is no parameter. A second use has no model.
+// 2. The locals of the function itself are numbered in the order of their
+//    first use, parameters first. A local without a use is gone.
+//
+// Nothing else is erased, in particular no write through a mutable
+// parameter. Equal bytes mean equal results, writes and faults. They do not
+// say that the function ends.
+use cm_work::Work;
+use cm_walk::Slots;
+use cm_blocks::kind;
+use cm_blocks::parts;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+pub struct State { pub bytes: Vec<u8>, pub functions: u64, pub inverted_guards: u64 }
+
+// Whether the statements from `from` on end in a return and cannot leave
+// before it.
+fn terminal(q: &Image, block: u64, from: usize) -> bool {
+    let count = len(&q,block);
+    if from >= count { return false; }
+    if kind(&q,item(&q,block,count-1)) != core_ids::STMTKIND_RETURN { return false; }
+    for i in from..count-1 {
+        let k = kind(&q,item(&q,block,i));
+        if k != core_ids::STMTKIND_LET && k != core_ids::STMTKIND_ASSIGN && k != core_ids::STMTKIND_CALL { return false; }
+    }
+    true
+}
+
+// The value of `let t = !x` with a copied local x as [t plus one, x], or 0.
+fn negation(q: &Image, s: u64) -> [u64; 2] {
+    let no = [0u64,0u64];
+    if kind(&q,s) != core_ids::STMTKIND_LET { return no; }
+    let r = parts(&q,s);
+    let rv = get(&q,r,core_ids::STMTLET_RV);
+    if tag(&q,rv) != core_ids::RVALUE_UNARY { return no; }
+    let unary = payload(&q,rv);
+    let arg = get(&q,unary,core_ids::RVUNARY_ARG);
+    if get(&q,unary,core_ids::RVUNARY_OP) != core_ids::UNOP_NOT || tag(&q,arg) != core_ids::OPERAND_COPY { return no; }
+    let found = [get(&q,r,core_ids::STMTLET_DST)+1,payload(&q,arg)];
+    found
+}
+
+// Exchange the two ends of one block, whose list is in the cell `place`.
+// Returns false for a negation that was removed twice.
+fn exchange(w: &mut Work, place: u64, removed: &mut Vec<u64>) -> Option<bool> uses alloc {
+    let block = w.q.cells[place as usize];
+    let count = len(&w.q,block);
+    let mut at = count;
+    for i in 0usize..count { if kind(&w.q,item(&w.q,block,i)) == core_ids::STMTKIND_IF { at = i; } }
+    if at == 0 || at == count { return Some(true); }
+    let found = negation(&w.q,item(&w.q,block,at-1));
+    if found[0] == 0 { return Some(true); }
+    let dst = found[0]-1;
+    let r = parts(&w.q,item(&w.q,block,at));
+    let cond = get(&w.q,r,core_ids::STMTIF_COND);
+    let then = get(&w.q,r,core_ids::STMTIF_THEN_BLOCK);
+    if tag(&w.q,cond) != core_ids::OPERAND_COPY || payload(&w.q,cond) != dst
+        || get(&w.q,r,core_ids::STMTIF_ELSE_BLOCK) != 0
+        || !terminal(&w.q,then,0) || !terminal(&w.q,block,at+1) { return Some(true); }
+    if dst >= removed.len() as u64 || removed[dst as usize] == 1 { return Some(false); }
+    removed[dst as usize] = 1;
+    let direct = cm_blocks::choice(&mut w,core_ids::OPERAND_COPY,found[1])?;
+    let mut tail: Vec<u64> = vec_new();
+    for i in at+1..count { cm_blocks::add(&mut tail,item(&w.q,block,i))?; }
+    let mut rest: Vec<u64> = vec_new();
+    for i in 0usize..at-1 { cm_blocks::add(&mut rest,item(&w.q,block,i))?; }
+    cm_blocks::add(&mut rest,item(&w.q,block,at))?;
+    for i in 0usize..len(&w.q,then) { cm_blocks::add(&mut rest,item(&w.q,then,i))?; }
+    let new_then = image::list(&mut w.q,&tail)?;
+    let new_block = image::list(&mut w.q,&rest)?;
+    image::set(&mut w.q,r,core_ids::STMTIF_COND,direct);
+    image::set(&mut w.q,r,core_ids::STMTIF_THEN_BLOCK,new_then);
+    w.q.cells[place as usize] = new_block;
+    Some(true)
+}
+
+// The blocks that are reached through ifs alone, the outer ones first. An
+// exchange moves only statements without blocks, so the order is free.
+fn guarded(q: &Image, root: u64) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    cm_blocks::add(&mut out,root)?;
+    let mut at = 0usize;
+    let most = q.cells.len();
+    while at < out.len() && at < most decreases most-at {
+        let list = q.cells[out[at] as usize];
+        for i in 0usize..len(&q,list) {
+            let s = item(&q,list,i);
+            if kind(&q,s) == core_ids::STMTKIND_IF { cm_blocks::nested(&q,s,&mut out)?; }
+        }
+        at += 1;
+    }
+    Some(out)
+}
+
+// Visit the parameters, then the body.
+fn visit(w: &mut Work, f: u64, slots: &mut Slots) -> Option<()> uses alloc {
+    let params = get(&w.q,f,cm_work::FUNCTION_PARAMS);
+    for i in 0usize..len(&w.q,params) {
+        let one = item(&w.q,params,i);
+        let id = get(&w.q,one,core_ids::PARAM_LOCAL);
+        if !cm_walk::allows(&slots,id) { w.refusal = cm_work::UNSUPPORTED; return None; }
+        let own = cm_walk::local(&mut slots,id)?;
+        image::set(&mut w.q,one,core_ids::PARAM_LOCAL,own);
+    }
+    let body = get(&w.q,f,cm_work::FUNCTION_BODY);
+    cm_walk::block(&mut w,&mut slots,body)
+}
+
+pub fn model(w: &mut Work, p: &Image, root: u64) -> Option<State> uses alloc {
+    cm_work::begin(&mut w);
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.state-model.v1")?;
+    if !cm_model::pure(&w,m) { w.refusal = cm_work::UNSUPPORTED; return None; }
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let f = item(&w.q,fns,0);
+    let locals = get(&w.q,f,cm_work::FUNCTION_LOCALS);
+    let count = len(&w.q,locals);
+    let mut removed = cm_blocks::zeros(count)?;
+    let all = guarded(&w.q,f+(cm_work::FUNCTION_BODY as u64))?;
+    for i in 0usize..all.len() {
+        let once = exchange(&mut w,all[i],&mut removed)?;
+        if !once { w.refusal = cm_work::UNSUPPORTED; return None; }
+    }
+    // A removed local may occur nowhere. The same visit that numbers
+    // everything else finds out.
+    let mut slots = cm_walk::all(count,true)?;
+    let mut inverted = 0u64;
+    for i in 0usize..count {
+        if removed[i] == 1 { slots.map[i] = 0; inverted += 1; }
+    }
+    visit(&mut w,f,&mut slots)?;
+    let order = cm_walk::take(&mut slots);
+    let mut own = cm_walk::none(count)?;
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..order.len() {
+        let id = order[i] as usize;
+        if own.map[id] == 0 {
+            cm_blocks::add(&mut kept,item(&w.q,locals,id))?;
+            own.map[id] = kept.len() as u64;
+        }
+    }
+    visit(&mut w,f,&mut own)?;
+    let new_locals = image::list(&mut w.q,&kept)?;
+    image::set(&mut w.q,f,cm_work::FUNCTION_LOCALS,new_locals);
+    let bytes = cm_model::write(&w,m)?;
+    Some(State { bytes: bytes, functions: len(&w.q,fns) as u64, inverted_guards: inverted })
+}

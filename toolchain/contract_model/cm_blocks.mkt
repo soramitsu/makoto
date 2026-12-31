@@ -1,0 +1,155 @@
+// Statements and blocks of a model in the work image. A block is a list of
+// statements, and the cell that holds the address of the list is its place.
+// The passes use the site of a statement, which is 0 in every model, for a
+// mark of their own and clear it again.
+use cm_work::Work;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+
+// `before` is the statement before this one in the same block, or 0.
+// `depth` counts the blocks around it.
+#[derive(Copy)]
+pub struct Entry { pub stmt: u64, pub before: u64, pub depth: u64 }
+
+pub fn kind(q: &Image, s: u64) -> u64 { image::tag(&q,get(&q,s,core_ids::STMT_KIND)) }
+
+// The record with the parts of a statement.
+pub fn parts(q: &Image, s: u64) -> u64 { image::payload(&q,get(&q,s,core_ids::STMT_KIND)) }
+
+pub fn add(out: &mut Vec<u64>, v: u64) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,v);
+    Some(())
+}
+
+pub fn zeros(count: usize) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let ready = vec_try_reserve(&mut out,count);
+    if !ready { return None; }
+    for i in 0usize..count { vec_push(&mut out,0u64); }
+    Some(out)
+}
+
+pub fn items(q: &Image, list: u64) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let count = len(&q,list);
+    let ready = vec_try_reserve(&mut out,count);
+    if !ready { return None; }
+    for i in 0usize..count { vec_push(&mut out,item(&q,list,i)); }
+    Some(out)
+}
+
+// Add the places of the blocks inside a statement.
+pub fn nested(q: &Image, s: u64, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let k = kind(&q,s);
+    let r = parts(&q,s);
+    if k == core_ids::STMTKIND_IF {
+        add(&mut out,r+(core_ids::STMTIF_THEN_BLOCK as u64))?;
+        add(&mut out,r+(core_ids::STMTIF_ELSE_BLOCK as u64))?;
+    } else if k == core_ids::STMTKIND_WHILE {
+        add(&mut out,r+(core_ids::STMTWHILE_HEAD as u64))?;
+        add(&mut out,r+(core_ids::STMTWHILE_BODY as u64))?;
+    } else if k == core_ids::STMTKIND_SWITCH {
+        let arms = get(&q,r,core_ids::STMTSWITCH_ARMS);
+        for i in 0usize..len(&q,arms) { add(&mut out,item(&q,arms,i)+(core_ids::SWITCHARM_BODY as u64))?; }
+    }
+    Some(())
+}
+
+// The places of a block and of all blocks inside it. A block comes before
+// the blocks inside it.
+pub fn places(q: &Image, root: u64) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    add(&mut out,root)?;
+    // Every place is visited once, and a model is a tree.
+    let mut at = 0usize;
+    let most = q.cells.len();
+    while at < out.len() && at < most decreases most-at {
+        let list = q.cells[out[at] as usize];
+        for i in 0usize..len(&q,list) { nested(&q,item(&q,list,i),&mut out)?; }
+        at += 1;
+    }
+    Some(out)
+}
+
+#[derive(Copy)]
+struct Open { list: u64, next: usize, depth: u64 }
+
+fn enter(open: &mut Vec<Open>, depth: usize, one: Open) -> Option<()> uses alloc {
+    if depth < open.len() { open[depth] = one; return Some(()); }
+    let ready = vec_try_reserve(&mut open,1);
+    if !ready { return None; }
+    vec_push(&mut open,one);
+    Some(())
+}
+
+// Every statement of a block and of the blocks inside it, in the order of
+// the text: a statement, then the statements inside it, then the next one.
+pub fn listing(q: &Image, block: u64) -> Option<Vec<Entry>> uses alloc {
+    let mut out: Vec<Entry> = vec_new();
+    let mut open: Vec<Open> = vec_new();
+    enter(&mut open,0,Open { list: block, next: 0, depth: 0 })?;
+    let mut depth = 1usize;
+    // Each step opens a block or passes a statement.
+    let mut left = q.cells.len()*2+2;
+    while depth > 0 && left > 0 decreases left {
+        left -= 1;
+        let one = open[depth-1];
+        if one.next == len(&q,one.list) { depth -= 1; continue; }
+        let s = item(&q,one.list,one.next);
+        let before = if one.next > 0 { item(&q,one.list,one.next-1) } else { 0u64 };
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,Entry { stmt: s, before: before, depth: one.depth });
+        open[depth-1] = Open { list: one.list, next: one.next+1, depth: one.depth };
+        let mut inside: Vec<u64> = vec_new();
+        nested(&q,s,&mut inside)?;
+        let count = inside.len();
+        for i in 0usize..count {
+            enter(&mut open,depth,Open { list: q.cells[inside[count-1-i] as usize], next: 0, depth: one.depth+1 })?;
+            depth += 1;
+        }
+    }
+    if depth > 0 { return None; }
+    Some(out)
+}
+
+// A new statement from the ordinal of its kind and its parts.
+pub fn statement(w: &mut Work, kind: u64, parts: u64) -> Option<u64> uses alloc {
+    let choice = [kind,parts];
+    let own = image::node(&mut w.q,&choice)?;
+    let fields = [own,0u64,w.mark];
+    image::node(&mut w.q,&fields)
+}
+
+pub fn choice(w: &mut Work, ordinal: u64, payload: u64) -> Option<u64> uses alloc {
+    let fields = [ordinal,payload];
+    image::node(&mut w.q,&fields)
+}
+
+// A bool or an integer.
+pub fn scalar(q: &Image, ty: u64) -> bool {
+    let k = image::tag(&q,ty);
+    k == core_ids::TY_BOOL || k == core_ids::TY_INT
+}
+
+pub fn block_type(w: &Work) -> wire::Type { wire::Type { id: w.stmt.id, wrappers: wire::LIST } }
+
+// How often each local of a function of the model is named, once for every
+// parameter and once for every use in its body.
+pub fn uses_of(w: &mut Work, f: u64) -> Option<Vec<u64>> uses alloc {
+    let count = len(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS));
+    let mut total = zeros(count)?;
+    let mut slots = cm_walk::all(count,true)?;
+    let ty = block_type(&w);
+    let body = get(&w.q,f,cm_work::FUNCTION_BODY);
+    cm_walk::look(&mut w,&mut slots,ty,body)?;
+    let seen = cm_walk::take(&mut slots);
+    for i in 0usize..seen.len() { total[seen[i] as usize] += 1; }
+    let params = get(&w.q,f,cm_work::FUNCTION_PARAMS);
+    for i in 0usize..len(&w.q,params) { total[get(&w.q,item(&w.q,params,i),core_ids::PARAM_LOCAL) as usize] += 1; }
+    Some(total)
+}

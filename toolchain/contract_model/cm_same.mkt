@@ -1,0 +1,102 @@
+// Equality of two values of the work image over all their fields, as `==`
+// in Rust. Without memory the answer is false, so it can lose a proof and
+// never make one. The pairs that are still to compare are in a list.
+use cm_work::Work;
+use wire::Type;
+
+#[derive(Copy)]
+struct Pair { ty: Type, role: u8, a: u64, b: u64 }
+
+fn enter(open: &mut Vec<Pair>, depth: usize, one: Pair) -> bool uses alloc {
+    if depth < open.len() { open[depth] = one; return true; }
+    let ready = vec_try_reserve(&mut open,1);
+    if !ready { return false; }
+    vec_push(&mut open,one);
+    true
+}
+
+// Ends on a damaged image that contains itself.
+const STEPS: u64 = 1099511627776;
+
+// With `renamed` a local of the left side counts as `left[local]` and one of
+// the right side as `right[local]`.
+fn compare(w: &Work, ty: Type, a: u64, b: u64, renamed: bool, left: &[u64], right: &[u64]) -> bool uses alloc {
+    let mut open: Vec<Pair> = vec_new();
+    let mut ready = enter(&mut open,0,Pair { ty: ty, role: cm_work::COPY, a: a, b: b });
+    if !ready { return false; }
+    let mut depth = 1usize;
+    let mut steps = STEPS;
+    while depth > 0 decreases steps {
+        if steps == 0 { return false; }
+        steps -= 1;
+        depth -= 1;
+        let one = open[depth];
+        let r = cm_work::rule(&w.s,one.ty.id);
+        let wrapper = one.ty.wrappers & 3;
+        if renamed && wrapper == 0 && r.form == wire::NUMBER && one.role == cm_work::LOCAL {
+            if one.a >= left.len() as u64 || one.b >= right.len() as u64 || left[one.a as usize] != right[one.b as usize] { return false; }
+            continue;
+        }
+        // The same number or string, or the very same cells. These hold
+        // the same locals, which can still have different new names.
+        if one.a == one.b && (!renamed || wrapper == 0 && r.form >= wire::NUMBER) { continue; }
+        let inner = Type { id: one.ty.id, wrappers: one.ty.wrappers >> 2 };
+        if wrapper == wire::OPTIONAL {
+            if one.a == 0 && one.b == 0 { continue; }
+            if one.a == 0 || one.b == 0 { return false; }
+            ready = enter(&mut open,depth,Pair { ty: inner, role: one.role, a: one.a-1, b: one.b-1 });
+            if !ready { return false; }
+            depth += 1;
+        } else if wrapper == wire::LIST {
+            let count = image::len(&w.q,one.a);
+            if count != image::len(&w.q,one.b) { return false; }
+            for i in 0usize..count {
+                ready = enter(&mut open,depth,Pair { ty: inner, role: one.role, a: image::item(&w.q,one.a,i), b: image::item(&w.q,one.b,i) });
+                if !ready { return false; }
+                depth += 1;
+            }
+        } else if r.form == wire::CHOICE && w.plain[one.ty.id] == 0 {
+            let k = image::tag(&w.q,one.a);
+            if k != image::tag(&w.q,one.b) || k >= (r.end-r.first) as u64 { return false; }
+            let at = r.first+(k as usize);
+            let slot = cm_work::slot(&w.s,at);
+            if slot.id > 0 {
+                ready = enter(&mut open,depth,Pair { ty: wire::child(slot), role: w.role[at], a: image::payload(&w.q,one.a), b: image::payload(&w.q,one.b) });
+                if !ready { return false; }
+                depth += 1;
+            }
+        } else if r.form == wire::RECORD || r.form == wire::TUPLE {
+            for i in 0usize..r.end-r.first {
+                ready = enter(&mut open,depth,Pair { ty: wire::child(cm_work::slot(&w.s,r.first+i)), role: w.role[r.first+i], a: image::get(&w.q,one.a,i), b: image::get(&w.q,one.b,i) });
+                if !ready { return false; }
+                depth += 1;
+            }
+        } else if one.a != one.b { return false; }
+    }
+    true
+}
+
+fn same(w: &Work, ty: Type, a: u64, b: u64) -> bool uses alloc {
+    let none: Vec<u64> = vec_new();
+    compare(&w,ty,a,b,false,&none,&none)
+}
+
+// Two statements or operands after a renaming of the locals of each.
+pub fn renamed(w: &Work, ty: Type, a: u64, b: u64, left: &[u64], right: &[u64]) -> bool uses alloc {
+    compare(&w,ty,a,b,true,&left,&right)
+}
+
+fn list_of(ty: Type) -> Type { Type { id: ty.id, wrappers: wire::LIST } }
+
+pub fn types(w: &Work, a: u64, b: u64) -> bool uses alloc { same(&w,w.ty,a,b) }
+pub fn statements(w: &Work, a: u64, b: u64) -> bool uses alloc { same(&w,w.stmt,a,b) }
+pub fn rvalues(w: &Work, a: u64, b: u64) -> bool uses alloc { same(&w,w.rvalue,a,b) }
+pub fn type_lists(w: &Work, a: u64, b: u64) -> bool uses alloc { same(&w,list_of(w.ty),a,b) }
+pub fn blocks(w: &Work, a: u64, b: u64) -> bool uses alloc { same(&w,list_of(w.stmt),a,b) }
+
+// One step of a scalar region: destination, type and expression.
+pub fn steps(w: &Work, a: u64, b: u64) -> bool uses alloc {
+    image::get(&w.q,a,cm_work::STEP_DST) == image::get(&w.q,b,cm_work::STEP_DST)
+        && types(&w,image::get(&w.q,a,cm_work::STEP_TY),image::get(&w.q,b,cm_work::STEP_TY))
+        && rvalues(&w,image::get(&w.q,a,cm_work::STEP_RV),image::get(&w.q,b,cm_work::STEP_RV))
+}

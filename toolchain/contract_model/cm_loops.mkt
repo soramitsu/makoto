@@ -1,0 +1,388 @@
+// Fold guarded copies of a loop step back into their loop, then cut the
+// result as cm_control does. Rust's contract_model/loops.rs. With the guard
+// G and the step B,
+//
+//    while G { B }   equals   if G { B; while G { B } }
+//
+// at every loop head, with early returns and faults. So "if G { B }"
+// directly before the loop is its first step (a peel), and "if G { B }" at
+// the end of B is its next one (an unroll). When an inner G is false, the
+// tests after it see the same state and are false too. Nothing bounds the
+// number of steps.
+//
+// CONDITIONS, each one checked here for every loop in every function:
+// 1. The guard is repeatable. Its statements are only plain scalar lets and
+//    lengths of whole values, and its condition is a local or a bool.
+// 2. The copy is the same guard and the same step, over all of Core: types,
+//    calls, loans, index checks, order of effects and returns. Only locals
+//    that occur nowhere else than in this copy may have other numbers.
+// 3. Every local that a step or guard writes with a let, a check or a call
+//    is such a private local, and every private local is written in it. A
+//    result that another part of the function can see stops the rewrite.
+// 4. A step has no loop, no match and no break, continue or unreachable.
+// 5. At the end of a step all copies must match, or none is folded.
+//    Before the loop the matching ones next to it are folded.
+use cm_work::Work;
+use cm_control::Control;
+use cm_blocks::add;
+use cm_blocks::kind;
+use cm_blocks::parts;
+use cm_blocks::scalar;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+// Where a rewrite was made. The numbers count from 0 inside the closure.
+#[derive(Copy)]
+pub struct LoopRewrite {
+    pub function: u64,
+    pub loop_index: u64,
+    pub unrolls: u64,
+    pub peels: u64,
+    pub head_statements: u64,
+    pub body_statements: u64,
+}
+
+pub struct Loops { pub control: Control, pub loop_count: u64, pub rewrites: Vec<LoopRewrite> }
+
+// The cost of all trial renamings of one model.
+const BUDGET: u64 = 4000000;
+
+// Some statements of a list and the condition after them, or 0. `names` has
+// a number for each local: its own, or for a private one the number of
+// locals plus its place in the order of the first use.
+struct Piece { list: u64, from: usize, to: usize, cond: u64, names: Vec<u64>, types: Vec<u64> }
+
+// The function that is being rewritten. `total` counts the uses of each
+// local, with its use as a parameter.
+struct Pass { types: Vec<u64>, total: Vec<u64>, left: u64 }
+
+// The guard and the block of an if without an else block, or 0.
+fn guard(q: &Image, s: u64) -> u64 {
+    if kind(&q,s) != core_ids::STMTKIND_IF { return 0; }
+    let r = parts(&q,s);
+    if get(&q,r,core_ids::STMTIF_ELSE_BLOCK) != 0 { return 0; }
+    r
+}
+
+fn repeatable(q: &Image, head: u64, cond: u64, types: &[u64]) -> bool {
+    let k = tag(&q,cond);
+    if k != core_ids::OPERAND_COPY
+        && (k != core_ids::OPERAND_CONST || tag(&q,payload(&q,cond)) != core_ids::CONSTVAL_BOOL) { return false; }
+    for i in 0usize..len(&q,head) {
+        let s = item(&q,head,i);
+        if kind(&q,s) != core_ids::STMTKIND_LET { return false; }
+        let r = parts(&q,s);
+        if !scalar(&q,types[get(&q,r,core_ids::STMTLET_DST) as usize]) { return false; }
+        let rv = get(&q,r,core_ids::STMTLET_RV);
+        let args = cm_scalar::inputs(&q,rv,&types);
+        if args.ok { continue; }
+        if tag(&q,rv) != core_ids::RVALUE_LEN || get(&q,payload(&q,rv),core_ids::PLACE_PROJ) != 0 { return false; }
+    }
+    true
+}
+
+// Mark a written local in `fresh`. It must be private.
+fn written(names: &[u64], fresh: &mut Vec<u64>, id: u64) -> u64 {
+    let at = id as usize;
+    if names[at] < names.len() as u64 { return 2; }
+    if fresh[at] == 1 { return 0; }
+    fresh[at] = 1;
+    1
+}
+
+// The number of private locals that a statement writes itself, or `bad` for
+// a write that others can see and for a form that no step may hold.
+fn writes(q: &Image, s: u64, names: &[u64], fresh: &mut Vec<u64>, bad: u64) -> u64 {
+    let k = kind(&q,s);
+    let r = parts(&q,s);
+    if k == core_ids::STMTKIND_IF || k == core_ids::STMTKIND_ASSIGN || k == core_ids::STMTKIND_VARIANTCHECK
+        || k == core_ids::STMTKIND_DROP || k == core_ids::STMTKIND_RETURN { return 0; }
+    let mut id = 0u64;
+    if k == core_ids::STMTKIND_LET { id = get(&q,r,core_ids::STMTLET_DST)+1; }
+    else if k == core_ids::STMTKIND_BOUNDSCHECK { id = get(&q,r,core_ids::STMTBOUNDSCHECK_DST)+1; }
+    else if k == core_ids::STMTKIND_CALL {
+        id = get(&q,r,core_ids::STMTCALL_DST);
+        if id == 0 { return 0; }
+    } else if k == core_ids::STMTKIND_RANGECHECK {
+        let low = written(&names,&mut fresh,get(&q,r,core_ids::STMTRANGECHECK_LO_DST));
+        let high = written(&names,&mut fresh,get(&q,r,core_ids::STMTRANGECHECK_HI_DST));
+        if low == 2 || high == 2 { return bad; }
+        return low+high;
+    } else { return bad; }
+    let one = written(&names,&mut fresh,id-1);
+    if one == 2 { return bad; }
+    one
+}
+
+fn see(w: &mut Work, list: u64, from: usize, to: usize, cond: u64, count: usize) -> Option<Vec<u64>> uses alloc {
+    let mut slots = cm_walk::all(count,true)?;
+    let ty = w.stmt;
+    for i in from..to {
+        let s = item(&w.q,list,i);
+        cm_walk::look(&mut w,&mut slots,ty,s)?;
+    }
+    if cond > 0 {
+        let operand = w.operand;
+        cm_walk::look(&mut w,&mut slots,operand,cond)?;
+    }
+    let seen = cm_walk::take(&mut slots);
+    Some(seen)
+}
+
+const NONE: u64 = 0;
+const SOME: u64 = 1;
+const STOP: u64 = 2;
+
+// Read one piece. NONE when it cannot be a guard or step, and STOP without
+// budget or memory.
+fn piece(w: &mut Work, pass: &mut Pass, out: &mut Piece, list: u64, from: usize, to: usize, cond: u64) -> u64 uses alloc {
+    let made = read(&mut w,&mut pass,&mut out,list,from,to,cond);
+    match made { Some(ok) => { if ok { return SOME; } return NONE; }, None => {}, }
+    STOP
+}
+
+fn read(w: &mut Work, pass: &mut Pass, out: &mut Piece, list: u64, from: usize, to: usize, cond: u64) -> Option<bool> uses alloc {
+    let count = pass.types.len();
+    let cost = ((count+to)-from) as u64+1;
+    if pass.left <= cost {
+        pass.left = 0;
+        w.refusal = cm_work::BUDGET;
+        return None;
+    }
+    pass.left -= cost;
+    let seen = see(&mut w,list,from,to,cond,count)?;
+    let mut uses_here = cm_blocks::zeros(count)?;
+    for i in 0usize..seen.len() { uses_here[seen[i] as usize] += 1; }
+    let mut names: Vec<u64> = vec_new();
+    let ready = vec_try_reserve(&mut names,count);
+    if !ready { return None; }
+    for i in 0usize..count { vec_push(&mut names,i as u64); }
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..seen.len() {
+        let id = seen[i] as usize;
+        if uses_here[id] != pass.total[id] || names[id] != id as u64 { continue; }
+        names[id] = (count+types.len()) as u64;
+        add(&mut types,pass.types[id])?;
+    }
+    let mut fresh = cm_blocks::zeros(count)?;
+    let bad = (count as u64)+1;
+    let mut total = 0u64;
+    for i in from..to {
+        let s = item(&w.q,list,i);
+        let own = writes(&w.q,s,&names,&mut fresh,bad);
+        if own == bad { return Some(false); }
+        total += own;
+        if kind(&w.q,s) != core_ids::STMTKIND_IF { continue; }
+        let mut inside: Vec<u64> = vec_new();
+        cm_blocks::nested(&w.q,s,&mut inside)?;
+        for j in 0usize..inside.len() {
+            let all = cm_blocks::listing(&w.q,w.q.cells[inside[j] as usize])?;
+            for k in 0usize..all.len() {
+                let more = writes(&w.q,all[k].stmt,&names,&mut fresh,bad);
+                if more == bad { return Some(false); }
+                total += more;
+            }
+        }
+    }
+    if total != types.len() as u64 { return Some(false); }
+    out.list = list;
+    out.from = from;
+    out.to = to;
+    out.cond = cond;
+    out.names = names;
+    out.types = types;
+    Some(true)
+}
+
+fn blank() -> Piece { Piece { list: 0, from: 0, to: 0, cond: 0, names: vec_new(), types: vec_new() } }
+
+fn equal(w: &Work, a: &Piece, b: &Piece) -> bool uses alloc {
+    if a.types.len() != b.types.len() || a.to-a.from != b.to-b.from || (a.cond == 0) != (b.cond == 0) { return false; }
+    for i in 0usize..a.types.len() { if !cm_same::types(&w,a.types[i],b.types[i]) { return false; } }
+    for i in 0usize..a.to-a.from {
+        if !cm_same::renamed(&w,w.stmt,item(&w.q,a.list,a.from+i),item(&w.q,b.list,b.from+i),&a.names,&b.names) { return false; }
+    }
+    a.cond == 0 || cm_same::renamed(&w,w.operand,a.cond,b.cond,&a.names,&b.names)
+}
+
+// Whether the statements `from..to` are one guarded copy.
+fn matches(w: &mut Work, pass: &mut Pass, list: u64, from: usize, to: usize, test: &Piece, step: &Piece) -> u64 uses alloc {
+    if from >= to { return NONE; }
+    let r = guard(&w.q,item(&w.q,list,to-1));
+    if r == 0 { return NONE; }
+    let body = get(&w.q,r,core_ids::STMTIF_THEN_BLOCK);
+    if len(&w.q,body) != step.to-step.from { return NONE; }
+    let mut head = blank();
+    let cond = get(&w.q,r,core_ids::STMTIF_COND);
+    let head_state = piece(&mut w,&mut pass,&mut head,list,from,to-1,cond);
+    if head_state != SOME { return head_state; }
+    if !equal(&w,&head,&test) { return NONE; }
+    let mut code = blank();
+    let size = len(&w.q,body);
+    let code_state = piece(&mut w,&mut pass,&mut code,body,0,size,0);
+    if code_state != SOME { return code_state; }
+    if !equal(&w,&code,&step) { return NONE; }
+    SOME
+}
+
+// The copies around the loop at `at` of the block `before`:
+// [found, statements of one step, unrolls, peels].
+fn copies(w: &mut Work, pass: &mut Pass, before: u64, at: usize) -> Option<[u64; 4]> uses alloc {
+    let no = [0u64,0u64,0u64,0u64];
+    let r = parts(&w.q,item(&w.q,before,at));
+    let head = get(&w.q,r,core_ids::STMTWHILE_HEAD);
+    let cond = get(&w.q,r,core_ids::STMTWHILE_COND);
+    let body = get(&w.q,r,core_ids::STMTWHILE_BODY);
+    let heads = len(&w.q,head);
+    let width = heads+1;
+    let size = len(&w.q,body);
+    if size == 0 || !repeatable(&w.q,head,cond,&pass.types) { return Some(no); }
+    let last = guard(&w.q,item(&w.q,body,size-1));
+    let mut prior = 0u64;
+    if at > 0 { prior = guard(&w.q,item(&w.q,before,at-1)); }
+    if last == 0 && prior == 0 { return Some(no); }
+    let mut test = blank();
+    let test_state = piece(&mut w,&mut pass,&mut test,head,0,heads,cond);
+    if test_state == STOP { return None; }
+    if test_state == NONE { return Some(no); }
+    let mut step = size;
+    let mut unrolls = 0usize;
+    let mut n = 0usize;
+    if last > 0 { n = len(&w.q,get(&w.q,last,core_ids::STMTIF_THEN_BLOCK)); }
+    if n > 0 && n < size && (size-n) % width == 0 {
+        let mut expected = blank();
+        let state = piece(&mut w,&mut pass,&mut expected,body,0,n,0);
+        if state == STOP { return None; }
+        if state == NONE { return Some(no); }
+        let groups = (size-n)/width;
+        let mut every = true;
+        for k in 0usize..groups {
+            if !every { continue; }
+            let from = n+k*width;
+            let one = matches(&mut w,&mut pass,body,from,from+width,&test,&expected);
+            if one == STOP { return None; }
+            if one == NONE { every = false; }
+        }
+        if every {
+            step = n;
+            unrolls = groups;
+        }
+    }
+    let mut peels = 0usize;
+    if prior > 0 {
+        let mut expected = blank();
+        let state = piece(&mut w,&mut pass,&mut expected,body,0,step,0);
+        if state == STOP { return None; }
+        if state == NONE { return Some(no); }
+        let groups = at/width;
+        let mut more = true;
+        for k in 0usize..groups {
+            if !more { continue; }
+            let to = at-k*width;
+            let one = matches(&mut w,&mut pass,before,to-width,to,&test,&expected);
+            if one == STOP { return None; }
+            if one == NONE { more = false; } else { peels += 1; }
+        }
+    }
+    let mut found = 0u64;
+    if unrolls+peels > 0 { found = 1; }
+    let out = [found,step as u64,unrolls as u64,peels as u64];
+    Some(out)
+}
+
+fn cut(w: &mut Work, list: u64, from: usize, to: usize) -> Option<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.q,list) { if i < from || i >= to { add(&mut out,item(&w.q,list,i))?; } }
+    image::list(&mut w.q,&out)
+}
+
+// The place of a block and the statement in it that comes next.
+#[derive(Copy)]
+struct Open { place: u64, next: usize }
+
+fn enter(open: &mut Vec<Open>, depth: usize, one: Open) -> Option<()> uses alloc {
+    if depth < open.len() { open[depth] = one; return Some(()); }
+    let ready = vec_try_reserve(&mut open,1);
+    if !ready { return None; }
+    vec_push(&mut open,one);
+    Some(())
+}
+
+// Rewrite one function in the order of its text and return the number of
+// its loops. The statements before a loop have been rewritten when the loop
+// is reached, and those inside it have not.
+fn function(w: &mut Work, pass: &mut Pass, f: u64, number: u64, rewrites: &mut Vec<LoopRewrite>) -> Option<u64> uses alloc {
+    let mut open: Vec<Open> = vec_new();
+    enter(&mut open,0,Open { place: f+(cm_work::FUNCTION_BODY as u64), next: 0 })?;
+    let mut depth = 1usize;
+    let mut loops = 0u64;
+    let mut left = w.q.cells.len()*2+2;
+    while depth > 0 && left > 0 decreases left {
+        left -= 1;
+        let one = open[depth-1];
+        let list = w.q.cells[one.place as usize];
+        if one.next >= len(&w.q,list) { depth -= 1; continue; }
+        let s = item(&w.q,list,one.next);
+        let mut next = one.next+1;
+        if kind(&w.q,s) == core_ids::STMTKIND_WHILE {
+            let index = loops;
+            loops += 1;
+            let found = copies(&mut w,&mut pass,list,one.next)?;
+            if found[0] == 1 {
+                let r = parts(&w.q,s);
+                let heads = len(&w.q,get(&w.q,r,core_ids::STMTWHILE_HEAD));
+                let peeled = (found[3] as usize)*(heads+1);
+                if peeled > 0 {
+                    let shorter = cut(&mut w,list,one.next-peeled,one.next)?;
+                    w.q.cells[one.place as usize] = shorter;
+                    next -= peeled;
+                }
+                let body = get(&w.q,r,core_ids::STMTWHILE_BODY);
+                let size = len(&w.q,body);
+                let step = cut(&mut w,body,found[1] as usize,size)?;
+                image::set(&mut w.q,r,core_ids::STMTWHILE_BODY,step);
+                let ready = vec_try_reserve(&mut rewrites,1);
+                if !ready { return None; }
+                vec_push(&mut rewrites,LoopRewrite { function: number, loop_index: index, unrolls: found[2], peels: found[3],
+                    head_statements: heads as u64, body_statements: found[1] });
+            }
+        }
+        open[depth-1] = Open { place: one.place, next: next };
+        let mut inside: Vec<u64> = vec_new();
+        cm_blocks::nested(&w.q,s,&mut inside)?;
+        let count = inside.len();
+        for i in 0usize..count {
+            enter(&mut open,depth,Open { place: inside[count-1-i], next: 0 })?;
+            depth += 1;
+        }
+    }
+    if depth > 0 { return None; }
+    Some(loops)
+}
+
+pub fn model(w: &mut Work, p: &Image, root: u64) -> Option<Loops> uses alloc {
+    cm_work::begin(&mut w);
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.loop-skeleton.v1")?;
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let mut rewrites: Vec<LoopRewrite> = vec_new();
+    let mut count = 0u64;
+    let mut left = BUDGET;
+    for i in 0usize..len(&w.q,fns) {
+        let f = item(&w.q,fns,i);
+        let types = cm_blocks::items(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS))?;
+        let total = cm_blocks::uses_of(&mut w,f)?;
+        let mut pass = Pass { types: types, total: total, left: left };
+        let loops = function(&mut w,&mut pass,f,i as u64,&mut rewrites)?;
+        left = pass.left;
+        count += loops;
+    }
+    // The cut drops the locals of removed copies and finds out whether all
+    // others still exist.
+    let control = cm_control::factor(&mut w,m)?;
+    let out = Loops { control: control, loop_count: count, rewrites: rewrites };
+    Some(out)
+}

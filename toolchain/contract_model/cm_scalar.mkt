@@ -1,0 +1,278 @@
+// Cut the executable closure into runs of plain scalar computations and a
+// skeleton that holds everything else, as in Rust's contract_model/scalar.rs.
+//
+// The skeleton is not a model of the function. Two functions are equal only
+// when their skeletons have equal bytes AND every pair of regions computes
+// the same values with the same faults. The skeleton binds signatures, types
+// of locals, effects, calls, the order of all other statements, and the
+// place and the living results of every region: a result stays in it as the
+// marker "let x = None" of an integer or bool type, which no checked program
+// can contain.
+//
+// CONDITIONS. A step of a region reads only copied scalar locals and scalar
+// constants. Loads, moves, calls, index checks, divisions, remainders and
+// shifts by a variable stay in the skeleton, so no step crosses them. A
+// local is private to a region only when it is written once in it and used
+// nowhere else. When that fails for one local, no local of the function is
+// private. A second write of one local in one region has no model.
+use cm_work::Work;
+use cm_walk::Slots;
+use cm_blocks::add;
+use cm_blocks::kind;
+use cm_blocks::parts;
+use cm_blocks::scalar;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+pub struct Scalar { pub skeleton: Vec<u8>, pub functions: Vec<u64> }
+
+// The operands of a plain computation, as addresses.
+#[derive(Copy)]
+pub struct Inputs { pub ok: bool, pub count: u64, pub a: u64, pub b: u64 }
+
+// A copied scalar local or a scalar constant.
+pub fn plain(q: &Image, x: u64, types: &[u64]) -> bool {
+    let k = tag(&q,x);
+    if k == core_ids::OPERAND_COPY {
+        let id = payload(&q,x);
+        return id < types.len() as u64 && scalar(&q,types[id as usize]);
+    }
+    if k != core_ids::OPERAND_CONST { return false; }
+    let value = tag(&q,payload(&q,x));
+    value == core_ids::CONSTVAL_INT || value == core_ids::CONSTVAL_BOOL
+}
+
+pub fn inputs(q: &Image, rv: u64, types: &[u64]) -> Inputs {
+    let no = Inputs { ok: false, count: 0, a: 0, b: 0 };
+    let k = tag(&q,rv);
+    let x = payload(&q,rv);
+    if k == core_ids::RVALUE_BINARY {
+        let op = get(&q,x,core_ids::RVBINARY_OP);
+        let lhs = get(&q,x,core_ids::RVBINARY_LHS);
+        let rhs = get(&q,x,core_ids::RVBINARY_RHS);
+        let shift = op == core_ids::BINOP_SHL || op == core_ids::BINOP_SHLWRAP || op == core_ids::BINOP_SHR;
+        if op == core_ids::BINOP_DIV || op == core_ids::BINOP_REM || (shift && tag(&q,rhs) != core_ids::OPERAND_CONST)
+            || !plain(&q,lhs,&types) || !plain(&q,rhs,&types) { return no; }
+        return Inputs { ok: true, count: 2, a: lhs, b: rhs };
+    }
+    let mut arg = x;
+    if k == core_ids::RVALUE_UNARY { arg = get(&q,x,core_ids::RVUNARY_ARG); }
+    else if k == core_ids::RVALUE_CAST { arg = get(&q,x,core_ids::RVCAST_ARG); }
+    else if k != core_ids::RVALUE_USE { return no; }
+    if !plain(&q,arg,&types) { return no; }
+    Inputs { ok: true, count: 1, a: arg, b: 0 }
+}
+
+// Make the result of a scalar return the result of a region, also when it is
+// a constant or a parameter. The new local has one writer and one reader.
+fn returns(w: &mut Work, place: u64, ret: u64, types: &mut Vec<u64>) -> Option<()> uses alloc {
+    let all = cm_blocks::listing(&w.q,w.q.cells[place as usize])?;
+    for i in 0usize..all.len() {
+        let s = all[i].stmt;
+        if kind(&w.q,s) != core_ids::STMTKIND_RETURN { continue; }
+        let r = parts(&w.q,s);
+        let value = get(&w.q,r,core_ids::STMTRETURN_VALUE);
+        if value == 0 { continue; }
+        let dst = types.len() as u64;
+        add(&mut types,ret)?;
+        let rv = cm_blocks::choice(&mut w,core_ids::RVALUE_USE,value-1)?;
+        let fields = [dst,rv];
+        let own = image::node(&mut w.q,&fields)?;
+        let before = cm_blocks::statement(&mut w,core_ids::STMTKIND_LET,own)?;
+        let copy = cm_blocks::choice(&mut w,core_ids::OPERAND_COPY,dst)?;
+        image::set(&mut w.q,r,core_ids::STMTRETURN_VALUE,copy+1);
+        image::set(&mut w.q,s,core_ids::STMT_SITE,before);
+    }
+    let blocks = cm_blocks::places(&w.q,place)?;
+    for i in 0usize..blocks.len() {
+        let was = w.q.cells[blocks[i] as usize];
+        let mut next: Vec<u64> = vec_new();
+        for j in 0usize..len(&w.q,was) {
+            let s = item(&w.q,was,j);
+            let before = get(&w.q,s,core_ids::STMT_SITE);
+            if before > 0 {
+                image::set(&mut w.q,s,core_ids::STMT_SITE,0);
+                add(&mut next,before)?;
+            }
+            add(&mut next,s)?;
+        }
+        if next.len() > len(&w.q,was) {
+            let list = image::list(&mut w.q,&next)?;
+            w.q.cells[blocks[i] as usize] = list;
+        }
+    }
+    Some(())
+}
+
+// Move the plain computations out of the body. `steps` gets the steps of all
+// regions in order and `ends` the end of each region in it. `hidden` gets,
+// for a local that is read in the region that wrote it, this region plus
+// one. False for a local that is written twice in one region.
+fn collect(w: &mut Work, body: u64, types: &[u64], compact: bool, steps: &mut Vec<u64>, ends: &mut Vec<u64>, hidden: &mut Vec<u64>)
+    -> Option<bool> uses alloc
+{
+    let all = cm_blocks::listing(&w.q,body)?;
+    // The region that wrote a local last, plus one.
+    let mut defined = cm_blocks::zeros(types.len())?;
+    let mut last = 0u64;
+    for i in 0usize..all.len() {
+        let s = all[i].stmt;
+        if kind(&w.q,s) != core_ids::STMTKIND_LET { continue; }
+        let r = parts(&w.q,s);
+        let dst = get(&w.q,r,core_ids::STMTLET_DST);
+        if !scalar(&w.q,types[dst as usize]) { continue; }
+        let rv = get(&w.q,r,core_ids::STMTLET_RV);
+        let args = inputs(&w.q,rv,&types);
+        if !args.ok { continue; }
+        // Only the statement right after a step continues its region.
+        if all[i].before == 0 || all[i].before != last { add(&mut ends,steps.len() as u64)?; }
+        last = s;
+        let region = ends.len() as u64;
+        if compact {
+            for j in 0u64..args.count {
+                let x = if j == 0 { args.a } else { args.b };
+                if tag(&w.q,x) != core_ids::OPERAND_COPY { continue; }
+                let id = payload(&w.q,x) as usize;
+                if defined[id] == region { hidden[id] = region; }
+            }
+        }
+        if defined[dst as usize] == region { return Some(false); }
+        defined[dst as usize] = region;
+        let fields = [dst,types[dst as usize],rv];
+        let step = image::node(&mut w.q,&fields)?;
+        add(&mut steps,step)?;
+        ends[(region-1) as usize] = steps.len() as u64;
+        let marker = cm_blocks::choice(&mut w,core_ids::RVALUE_NONE,0)?;
+        image::set(&mut w.q,r,core_ids::STMTLET_RV,marker);
+    }
+    Some(true)
+}
+
+// Take the markers of private results out of every block.
+fn erase(w: &mut Work, place: u64, types: &[u64], hidden: &[u64]) -> Option<()> uses alloc {
+    let blocks = cm_blocks::places(&w.q,place)?;
+    for i in 0usize..blocks.len() {
+        let was = w.q.cells[blocks[i] as usize];
+        let mut next: Vec<u64> = vec_new();
+        for j in 0usize..len(&w.q,was) {
+            let s = item(&w.q,was,j);
+            if kind(&w.q,s) == core_ids::STMTKIND_LET {
+                let r = parts(&w.q,s);
+                let dst = get(&w.q,r,core_ids::STMTLET_DST) as usize;
+                if tag(&w.q,get(&w.q,r,core_ids::STMTLET_RV)) == core_ids::RVALUE_NONE
+                    && scalar(&w.q,types[dst]) && hidden[dst] > 0 { continue; }
+            }
+            add(&mut next,s)?;
+        }
+        if next.len() < len(&w.q,was) {
+            let list = image::list(&mut w.q,&next)?;
+            w.q.cells[blocks[i] as usize] = list;
+        }
+    }
+    Some(())
+}
+
+fn refuse(w: &mut Work) -> Option<u64> {
+    w.refusal = cm_work::UNSUPPORTED;
+    None
+}
+
+// Cut one function, whose body is in the cell `place`. The result is the
+// block [locals, regions].
+fn split(w: &mut Work, f: u64, place: u64, compact: bool) -> Option<u64> uses alloc {
+    let mut types = cm_blocks::items(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS))?;
+    let ret = get(&w.q,f,cm_work::FUNCTION_RET);
+    if scalar(&w.q,ret) { returns(&mut w,place,ret,&mut types)?; }
+    let mut steps: Vec<u64> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    let mut hidden = cm_blocks::zeros(types.len())?;
+    let body = w.q.cells[place as usize];
+    let once = collect(&mut w,body,&types,compact,&mut steps,&mut ends,&mut hidden)?;
+    if !once { return refuse(&mut w); }
+    erase(&mut w,place,&types,&hidden)?;
+    let mut slots = cm_walk::none(types.len())?;
+    let mut locals: Vec<u64> = vec_new();
+    for i in 0usize..types.len() {
+        if hidden[i] > 0 { continue; }
+        add(&mut locals,types[i])?;
+        slots.map[i] = locals.len() as u64;
+    }
+    // The numbers of parameters are part of the skeleton.
+    let params = get(&w.q,f,cm_work::FUNCTION_PARAMS);
+    for i in 0usize..len(&w.q,params) {
+        let id = get(&w.q,item(&w.q,params,i),core_ids::PARAM_LOCAL);
+        if slots.map[id as usize] != id+1 { return refuse(&mut w); }
+    }
+    // This visits every other use: places, indexes, bindings, results of
+    // calls and loans. A private local in one of them refuses the attempt.
+    let kept = w.q.cells[place as usize];
+    cm_walk::block(&mut w,&mut slots,kept)?;
+    let mut regions: Vec<u64> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..ends.len() {
+        let end = ends[i] as usize;
+        let first = at;
+        let mut private: Vec<u64> = vec_new();
+        while at < end decreases end-at {
+            let step = steps[at];
+            let rv = get(&w.q,step,cm_work::STEP_RV);
+            cm_walk::rvalue(&mut w,&mut slots,rv)?;
+            let dst = get(&w.q,step,cm_work::STEP_DST) as usize;
+            if hidden[dst] > 0 {
+                if hidden[dst] != (i as u64)+1 || slots.map[dst] > 0 { return refuse(&mut w); }
+                // It can be read from here to the end of the region.
+                add(&mut private,dst as u64)?;
+                slots.map[dst] = (locals.len()+private.len()) as u64;
+            }
+            image::set(&mut w.q,step,cm_work::STEP_DST,slots.map[dst]-1);
+            at += 1;
+        }
+        for j in 0usize..private.len() { slots.map[private[j] as usize] = 0; }
+        let region = image::list(&mut w.q,&steps[first..end])?;
+        add(&mut regions,region)?;
+    }
+    let own_locals = image::list(&mut w.q,&locals)?;
+    let own_regions = image::list(&mut w.q,&regions)?;
+    image::set(&mut w.q,f,cm_work::FUNCTION_LOCALS,own_locals);
+    image::set(&mut w.q,f,cm_work::FUNCTION_BODY,kept);
+    let fields = [own_locals,own_regions];
+    image::node(&mut w.q,&fields)
+}
+
+// Private results are optional. A use in another place of the function
+// gives up the private results, never the use.
+fn function(w: &mut Work, f: u64) -> Option<u64> uses alloc {
+    let body = get(&w.q,f,cm_work::FUNCTION_BODY);
+    let ty = cm_blocks::block_type(&w);
+    let mut ids = cm_walk::same_ids();
+    let mut slots = cm_walk::all(len(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS)),false)?;
+    let copy = cm_walk::again(&mut w,&mut ids,&mut slots,ty,body)?;
+    let place = image::block(&mut w.q,1)?;
+    w.q.cells[place] = copy;
+    let first = split(&mut w,f,place as u64,true);
+    match first {
+        Some(own) => { return Some(own); },
+        None => {},
+    }
+    if w.refusal != cm_work::UNSUPPORTED { return None; }
+    cm_work::begin(&mut w);
+    split(&mut w,f,f+(cm_work::FUNCTION_BODY as u64),false)
+}
+
+pub fn model(w: &mut Work, p: &Image, root: u64) -> Option<Scalar> uses alloc {
+    cm_work::begin(&mut w);
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.scalar-skeleton.v1")?;
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let mut functions: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.q,fns) {
+        let f = item(&w.q,fns,i);
+        let own = function(&mut w,f)?;
+        add(&mut functions,own)?;
+    }
+    let skeleton = cm_model::write(&w,m)?;
+    Some(Scalar { skeleton: skeleton, functions: functions })
+}
