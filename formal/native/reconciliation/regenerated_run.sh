@@ -149,7 +149,7 @@ compare)
             cat "$work/report" >>"$work/list"
         done
     done
-    jq -acs . "$work/list" >"$work/recordings"
+    jq -acjs . "$work/list" >"$work/recordings"
     if [ -n "$out" ]; then set -- --out "$out"; else set -- --check "$check"; fi
     proof_call "$work/answer" regenerated_branches compare "$archive" "$@" "$work/recordings"
     cat "$work/answer"
