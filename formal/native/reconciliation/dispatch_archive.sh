@@ -66,7 +66,15 @@ artifact() {
 # The receipt readers check the files of an archive and the native readers
 # of this checkout against the pinned lists.
 receipt() { proof_call "$work/tmp/reply" wrapper_records "$@"; }
-depth() { proof_call "$work/tmp/reply" wrapper_depth "$1" "$3/top_depth.json" "$2" "$3"; }
+# depth MODE ARCHIVE FOLDER [CHECKOUT]. The reader also pins the drivers of
+# this checkout that replay the archived proof. The files of a variant are
+# read from a flat folder, so its caller names the checkout.
+depth() {
+    depth_mode=$1 depth_archive=$2 depth_folder=$3
+    shift 3
+    proof_call "$work/tmp/reply" wrapper_depth "$depth_mode" "$depth_folder/top_depth.json" \
+        "$depth_archive" "$depth_folder" "$@"
+}
 
 texts() { # DIRECTORY SUFFIX NAME...: the files as one JSON object of texts
     texts_folder=$1 texts_suffix=$2
@@ -248,8 +256,7 @@ variant_inputs() { # ARCHIVE DIRECTORY
     done
     step_pin "$here/TopDepth.lean" "$(proof_value "$plan" /depth)" "$2/TopDepth.lean"
     step_pin "$here/sail-runtime-reads.patch" "$(proof_value "$plan" /patch)" "$2/sail-runtime-reads.patch"
-    for name in TopVariant.lean RuntimeWidth.lean RuntimeClasses.lean top_control.py top_depth.json top_probe.h \
-                top_variant.py top_variant_probe.h; do
+    for name in TopVariant.lean RuntimeWidth.lean RuntimeClasses.lean top_depth.json top_probe.h top_variant_probe.h; do
         cp "$here/$name" "$2/$name"
     done
     for file in top_probes/src/main.mkt top_probes/Kamotsu.toml top_probes/abi.json wrapper_repair/src/main.mkt \
@@ -304,7 +311,7 @@ variant() {
     receipt tree "$2" "$data/saved"
     step_pin "$3" "$(proof_value "$plan" /model)"
     variant_inputs "$2" "$data/shared"
-    depth variant-archive "$2" "$data/shared"
+    depth variant-archive "$2" "$data/shared" "$here"
     receipt prepared "$2" "$data/shared"
     classes=reconciliation/exception_classes
     mkdir -p "$data/classes/$classes"

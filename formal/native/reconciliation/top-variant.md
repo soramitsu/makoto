@@ -55,7 +55,9 @@ The checker reconstructs both programs from source, runs the native controls, co
 For an archive-only comparison, set packet to the unpacked original Sail qualification, fixed to the separate compiler output and receipt to the variant directory. Run from formal/native/reconciliation.
 The reader checks the archived depth driver and the current depth declarations
 against separate SHA-256 pins. It compares their module and theorem lists
-as data, without running the archived driver. It also authenticates
+as data, without running the archived driver. It also requires the pinned
+bytes of `top_variant.sh`, of its two shell hosts and of every file of the
+step reader in this checkout. It authenticates
 the original classifier script and verifies the current launcher,
 package and input adapter against separate hashes. All other prepared
 inputs still require identical bytes.

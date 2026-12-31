@@ -1,5 +1,6 @@
 // Verify the pinned Lean inputs before staging anything for the kernel.
 // The launcher only supplies the working directory and the Lean binaries.
+mod current;
 use std::byte_fields::column;
 use std::byte_fields::word;
 use std::byte_fields::normalize_newlines;
@@ -329,15 +330,16 @@ fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs
     let no_import = replace_unique(&plan,b"    import top_depth\n",b"")?;
     let terms = replace_unique(&no_import,b"top_depth.THEOREMS",b"depth_plan()[\"theorems\"]")?;
     let source = replace_unique(&terms,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
-    let after = load(&current,b"top_control.py")?;
-    // Bind the exact intermediate depth edit and both versions of the
-    // probe driver. The variant reader checks a flat staging directory.
+    // Bind the exact intermediate depth edit, the archived probe driver
+    // and the native drivers that now replay these proofs. The variant
+    // reader checks a flat staging directory and names the checkout.
     let intermediate_driver = hex(&source);
-    let current_driver = hex(&after);
+    let native = if variant { path_argument(5)? } else { copy(&current)? };
+    let current_drivers = current::matches(&native,variant);
     let original_probe = load(&archive,b"top_native.py")?;
     let archived_driver = hex(&original_probe);
     if !equal(&intermediate_driver,b"ca09187b9f3859fcb971a8ea64b5371b98a17a9a62f797d7e2fb8bad6543a307") ||
-       !equal(&current_driver,b"9fab94ec680ddc26db0ef46d82ae4761677bbc2510ef4bc9de2978ea98d3b040") ||
+       !current_drivers ||
        !equal(&archived_driver,b"38bc7227513415d9d8eafc2b3cb0a95c09af9496ff838bc709dc094773441094") {
         return None;
     }
@@ -348,13 +350,8 @@ fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs
     if !equal(&b,b"ddf6e78bc73618737df3355645989552d07412cd48630ede252554a22204fe17") { return None; }
     let changed = replace_unique(&driver,b"from top_depth import MODULES",b"\nMODULES = original.depth_plan()[\"modules\"]")?;
     let adapted = replace_unique(&changed,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
-    let local = load(&current,b"top_variant.py")?;
     let intermediate = hex(&adapted);
-    let launcher = hex(&local);
-    if !equal(&intermediate,b"1dab38b79c2b11c878dc5e48b07790a16af1b385032674197167d7f750840510") ||
-       !equal(&launcher,b"8da4888fc9ef5cdb79dc7dfcbd9da936c6b7b662d739800f0ba447e1281c348a") {
-        return None;
-    }
+    if !equal(&intermediate,b"1dab38b79c2b11c878dc5e48b07790a16af1b385032674197167d7f750840510") { return None; }
     let prior = load(&archive,b"top_depth.py")?;
     let c = hex(&prior);
     if !equal(&c,b"30ebe82cadb7b53b3c8ee45f91b6727c804cc21c62aea3b5dafe5cf5e324bae2") { return None; }
