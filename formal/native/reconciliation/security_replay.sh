@@ -106,15 +106,23 @@ fi
 printf %s "$manifest" >"$work/tmp/pin"
 issued_readers() {
     current_readers "$work/tmp/current"
-    proof_archive read "$here/security_packet/readers.json" 262144 "$table" >"$work/tmp/table" || exit 1
+    proof_call "$work/tmp/table" proof_archive read "$here/security_packet/readers.json" 262144 "$table"
     proof_call "$work/tmp/issued" compiler_views readers "$work/tmp/table" "$work/tmp/current"
 }
-proof_archive read "$here/operand_checks/extensions.json" 1048576 "$(proof_value "$pins" /plan)" \
-    >"$work/tmp/replay-plan" || exit 1
-proof_value "$pins" /observations >"$work/tmp/observations"
-proof_value "$pins" /model >"$work/tmp/model"
-proof_json "$pins" /leanchecker >"$work/tmp/modules"
-modules=$(proof_archive lines "$work/tmp/modules")
+# asked ARGUMENT... sets `answer` to the text that the archive reader prints.
+# A reader that ends with 0 and prints nothing has failed, here as in
+# proof_call. An empty list or digest would agree with another empty one.
+asked() {
+    proof_call "$work/tmp/answer" proof_archive "$@"
+    answer=$(cat "$work/tmp/answer")
+}
+asked text "$pins" /plan
+proof_call "$work/tmp/replay-plan" proof_archive read "$here/operand_checks/extensions.json" 1048576 "$answer"
+proof_call "$work/tmp/observations" proof_archive text "$pins" /observations
+proof_call "$work/tmp/model" proof_archive text "$pins" /model
+proof_call "$work/tmp/modules" proof_archive get "$pins" /leanchecker
+asked lines "$work/tmp/modules"
+modules=$answer
 
 # judged OUTPUT PACKAGE ARGUMENT... asks a reader about the packet itself.
 # Its refusal ends the run with the status in `refusal`, which the controls
@@ -143,14 +151,14 @@ checked() {
 load() {
     mkdir "$3"
     if [ "$2" = current ]; then
-        proof_archive read "$1/manifest.json" 262144 >"$3/manifest.json" || exit 1
+        proof_call "$3/manifest.json" proof_archive read "$1/manifest.json" 262144
     else
-        proof_archive read "$1/manifest.json" 262144 "$manifest" >"$3/manifest.json" || exit 1
+        proof_call "$3/manifest.json" proof_archive read "$1/manifest.json" 262144 "$manifest"
     fi
     checked "$3/manifest.json" "$2" "$work/tmp/loaded"
     proof_call "$work/tmp/names" security_packet names "$work/tmp/loaded" files_sha256
     while read -r name hash; do
-        proof_archive read "$1/$name" 1048576 "$hash" >"$3/$name" || exit 1
+        proof_call "$3/$name" proof_archive read "$1/$name" 1048576 "$hash"
     done <"$work/tmp/names"
 }
 
@@ -159,10 +167,10 @@ lean_sources() {
     mkdir "$2" || exit 1
     for module in AddressFlow EmulatorCallbacks AddressContext AddressRegisters \
         ArmSecurity ArmSecurityEffects ArmSecurityFlow; do
-        proof_archive read "$here/$module.lean" 1048576 >"$2/$module.lean" || exit 1
+        proof_call "$2/$module.lean" proof_archive read "$here/$module.lean" 1048576
     done
     for part in address callbacks context registers; do
-        proof_json "$1/observations.json" "/$part" >"$work/tmp/$part.json" || exit 1
+        proof_call "$work/tmp/$part.json" proof_archive get "$1/observations.json" "/$part"
     done
     proof_call "$2/AddressInstances.lean" translation_tables flow witness "$work/tmp/address.json"
     proof_call "$2/EmulatorReadback.lean" emulator_readback witness "$work/tmp/callbacks.json" \
@@ -191,6 +199,7 @@ digests() {
         done
         "$reader" digests "$@"
     ) >"$2" || exit 1
+    [ -s "$2" ] || proof_die 'missing packet digests'
 }
 
 # summary DIRECTORY KIND OUTPUT with the kind issued or current
@@ -220,7 +229,8 @@ verify() {
         expected "$module"
         cmp -s "$1/$module.log" "$work/tmp/expected" || proof_die "wrong conclusion list $module"
     done
-    verdict="$(proof_archive digest "$1/manifest.json") $(cat "$work/tmp/verdict")"
+    asked digest "$1/manifest.json"
+    verdict="$answer $(cat "$work/tmp/verdict")"
 }
 
 # refused DIRECTORY KIND LABEL REASON tells whether a check of the packet
@@ -239,8 +249,8 @@ refused() {
 # packet_controls DIRECTORY KIND sets `rejected` to the number of changes.
 packet_controls() {
     proof_call "$work/tmp/packet" security_trials packet "$1/security.json"
-    proof_json "$work/tmp/packet" /0 >"$work/tmp/altered" || exit 1
-    proof_archive lines "$work/tmp/altered" >"$work/tmp/names" || exit 1
+    proof_call "$work/tmp/altered" proof_archive get "$work/tmp/packet" /0
+    proof_call "$work/tmp/names" proof_archive lines "$work/tmp/altered"
     rejected=0
     while read -r name; do
         rm -rf "$work/altered" || exit 1
@@ -258,7 +268,7 @@ packet_controls() {
     # A consistent packet for a program without its reads is not an issued one.
     rm -rf "$work/altered" || exit 1
     cp -R "$1" "$work/altered" || exit 1
-    proof_json "$work/tmp/packet" /1 >"$work/tmp/revised" || exit 1
+    proof_call "$work/tmp/revised" proof_archive get "$work/tmp/packet" /1
     canonical "$work/tmp/revised" "$work/altered/security.json"
     proof_call "$work/altered/SecurityTables.lean" translation_tables security witness "$work/altered/security.json"
     summary "$work/altered" "$2" "$work/tmp/forged"
@@ -271,25 +281,25 @@ packet_controls() {
 
 # canonical INPUT OUTPUT sorts a record and ends it with a line feed.
 canonical() {
-    proof_archive compact "$1" >"$2" || exit 1
+    proof_call "$2" proof_archive compact "$1"
 }
 
 # same RECORD POINTER FILE [POINTER] compares two values.
 same() {
-    proof_json "$1" "$2" >"$work/tmp/left" || exit 1
-    if [ "$#" = 4 ]; then proof_json "$3" "$4" >"$work/tmp/right" || exit 1
+    proof_call "$work/tmp/left" proof_archive get "$1" "$2"
+    if [ "$#" = 4 ]; then proof_call "$work/tmp/right" proof_archive get "$3" "$4"
     else cp "$3" "$work/tmp/right" || exit 1
     fi
-    proof_archive compact "$work/tmp/left" >"$work/tmp/left.json" || exit 1
-    proof_archive compact "$work/tmp/right" >"$work/tmp/right.json" || exit 1
+    proof_call "$work/tmp/left.json" proof_archive compact "$work/tmp/left"
+    proof_call "$work/tmp/right.json" proof_archive compact "$work/tmp/right"
     cmp -s "$work/tmp/left.json" "$work/tmp/right.json"
 }
 
 # exercise PARTS PREVIOUS RECORD OUTPUT changes one part at a time.
 exercise() {
-    proof_json "$1" /source >"$work/tmp/sail" || exit 1
-    proof_json "$1" /code >"$work/tmp/generated" || exit 1
-    proof_archive object sail "$work/tmp/sail" generated "$work/tmp/generated" >"$work/tmp/sides" || exit 1
+    proof_call "$work/tmp/sail" proof_archive get "$1" /source
+    proof_call "$work/tmp/generated" proof_archive get "$1" /code
+    proof_call "$work/tmp/sides" proof_archive object sail "$work/tmp/sail" generated "$work/tmp/generated"
     proof_call "$work/tmp/edits" security_trials edits "$work/tmp/sides" "$changes"
     proof_call "$work/tmp/fields" register_tables security-trials "$1" "$2" "$work/tmp/edits"
     proof_call "$work/tmp/replies" translation_tables security replies "$1" "$work/tmp/edits" "$work/tmp/fields"
@@ -299,21 +309,21 @@ exercise() {
 # execute MODEL REGISTER_PARTS PARTS PACKET RECORD OUTPUT
 # Compile the selected generated functions and run them on every start.
 execute() {
-    proof_json "$2" /code >"$work/tmp/unit-registers" || exit 1
-    proof_json "$3" /code >"$work/tmp/unit-observed" || exit 1
-    proof_json "$4" /registers/generated_sha256 >"$work/tmp/unit-first" || exit 1
-    proof_json "$5" /generated_sha256 >"$work/tmp/unit-second" || exit 1
-    proof_archive object registers "$work/tmp/unit-registers" observed "$work/tmp/unit-observed" \
-        register_digests "$work/tmp/unit-first" observed_digests "$work/tmp/unit-second" \
-        >"$work/tmp/unit-data" || exit 1
+    proof_call "$work/tmp/unit-registers" proof_archive get "$2" /code
+    proof_call "$work/tmp/unit-observed" proof_archive get "$3" /code
+    proof_call "$work/tmp/unit-first" proof_archive get "$4" /registers/generated_sha256
+    proof_call "$work/tmp/unit-second" proof_archive get "$5" /generated_sha256
+    proof_call "$work/tmp/unit-data" proof_archive object registers "$work/tmp/unit-registers" \
+        observed "$work/tmp/unit-observed" register_digests "$work/tmp/unit-first" \
+        observed_digests "$work/tmp/unit-second"
     proof_call "$work/tmp/unit" security_trials unit "$work/tmp/unit-data" \
         "$here/security_trials/components.json" "$1" "$here/security_trials/control.c.in"
     mkdir "$work/unit"
     proof_call "$work/tmp/names" security_packet names "$pins" runtime
     while read -r name hash; do
-        proof_archive read "$library/$name" 1048576 "$hash" >"$work/unit/$name" || exit 1
+        proof_call "$work/unit/$name" proof_archive read "$library/$name" 1048576 "$hash"
     done <"$work/tmp/names"
-    proof_value "$work/tmp/unit" /unit >"$work/unit/check.c" || exit 1
+    proof_call "$work/unit/check.c" proof_archive text "$work/tmp/unit" /unit
     set -- "$5" "$6" -std=gnu11 -O1 -fno-strict-aliasing -Wall -Wno-unused-function \
         -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
     if [ -n "$gmp" ]; then set -- "$@" "-I$gmp/include" "-L$gmp/lib"; fi
@@ -340,12 +350,13 @@ execute() {
     done
     printf ']' >>"$work/tmp/runs"
     proof_call "$work/tmp/observed" security_trials observe "$record" "$work/tmp/runs"
-    proof_json "$work/tmp/unit" /functions >"$work/tmp/functions" || exit 1
-    proof_json "$pins" /runtime >"$work/tmp/runtime" || exit 1
-    printf '"%s"' "$(proof_archive digest "$work/unit/check.c")" >"$work/tmp/unit-digest"
-    proof_archive object functions "$work/tmp/functions" runtime "$work/tmp/runtime" \
-        unit_sha256 "$work/tmp/unit-digest" >"$work/tmp/native-head" || exit 1
-    proof_archive overlay "$work/tmp/native-head" "$work/tmp/observed" >"$work/tmp/native" || exit 1
+    proof_call "$work/tmp/functions" proof_archive get "$work/tmp/unit" /functions
+    proof_call "$work/tmp/runtime" proof_archive get "$pins" /runtime
+    asked digest "$work/unit/check.c"
+    printf '"%s"' "$answer" >"$work/tmp/unit-digest"
+    proof_call "$work/tmp/native-head" proof_archive object functions "$work/tmp/functions" \
+        runtime "$work/tmp/runtime" unit_sha256 "$work/tmp/unit-digest"
+    proof_call "$work/tmp/native" proof_archive overlay "$work/tmp/native-head" "$work/tmp/observed"
     canonical "$work/tmp/native" "$native"
 }
 
@@ -368,8 +379,9 @@ cold() {
         'Lean (version 4.30.0,'*'commit d024af099ca4bf2c86f649261ebf59565dc8c622'*) ;;
         *) proof_die 'unexpected Lean' ;;
     esac
-    proof_json "$pins" /options >"$work/tmp/options" || exit 1
-    options=$(proof_archive lines "$work/tmp/options")
+    proof_call "$work/tmp/options" proof_archive get "$pins" /options
+    asked lines "$work/tmp/options"
+    options=$answer
     for module in $modules; do
         cp "$1/$module.lean" "$root/$module.lean"
         # shellcheck disable=SC2086
@@ -388,7 +400,8 @@ build() {
     # Recompute all the current address and register observations.
     packet=$work/packet
     mkdir "$packet"
-    proof_archive read "$observations" 1048576 "$(cat "$work/tmp/observations")" >"$packet/observations.json" || exit 1
+    proof_call "$packet/observations.json" proof_archive read "$observations" 1048576 \
+        "$(cat "$work/tmp/observations")"
     case $source_dir in
         src|*/src|*/src/) sail=$source_dir; root=$source_dir/.. ;;
         *) sail=$source_dir/src; root=$source_dir ;;
@@ -397,11 +410,12 @@ build() {
     cp "$sail/v8_base.sail" "$sail/impdefs.sail" "$sail/interface.sail" "$work/data/"
     for name in v8_base impdefs interface; do
         hash=$(tr -d ' \n' <"$work/tmp/arm" | sed -n 's/.*\["src\/'"$name"'\.sail","\([0-9a-f]*\)"\].*/\1/p')
-        [ "$(proof_archive digest "$work/data/$name.sail")" = "$hash" ] || proof_die "bad input $name.sail"
+        asked digest "$work/data/$name.sail"
+        [ "$answer" = "$hash" ] || proof_die "bad input $name.sail"
     done
-    proof_archive read "$model" 536870912 "$(cat "$work/tmp/model")" >"$work/data/model.c" || exit 1
-    [ "$(proof_value "$packet/observations.json" /new_sha256)" = "$(cat "$work/tmp/model")" ] ||
-        proof_die 'wrong regenerated C'
+    proof_call "$work/data/model.c" proof_archive read "$model" 536870912 "$(cat "$work/tmp/model")"
+    asked text "$packet/observations.json" /new_sha256
+    [ "$answer" = "$(cat "$work/tmp/model")" ] || proof_die 'wrong regenerated C'
     echo 'Reading generated C and the pinned Sail configuration'
     base=$work/data/v8_base.sail
     code=$work/data/model.c
@@ -418,8 +432,9 @@ build() {
     proof_call "$work/tmp/context-record" translation_tables context project "$base" "$code" "$work/tmp/spans"
     same "$packet/observations.json" /context "$work/tmp/context-record" || proof_die 'changed context'
     for name in common translation; do
-        proof_archive read "$library/concurrency_interface/$name.sail" 1048576 \
-            "$(proof_value "$pins" "/interface/$name.sail")" >"$work/data/$name.sail" || exit 1
+        asked text "$pins" "/interface/$name.sail"
+        proof_call "$work/data/$name.sail" proof_archive read \
+            "$library/concurrency_interface/$name.sail" 1048576 "$answer"
     done
     proof_call "$work/tmp/callback-record" emulator_readback project "$work/data/common.sail" \
         "$work/data/translation.sail" "$work/data/interface.sail" "$code"
@@ -433,14 +448,17 @@ build() {
     proof_call "$work/tmp/decisions" translation_tables security project "$work/tmp/parts" "$work/tmp/facts"
     exercise "$work/tmp/parts" "$packet/observations.json" "$work/tmp/decisions" "$work/tmp/controls"
     malformed "$work/tmp/decisions" "$work/tmp/schema"
-    proof_archive object controls "$work/tmp/controls" malformed "$work/tmp/schema" >"$work/tmp/trials" || exit 1
-    proof_archive overlay "$work/tmp/decisions" "$work/tmp/trials" >"$work/tmp/security" || exit 1
+    proof_call "$work/tmp/trials" proof_archive object controls "$work/tmp/controls" malformed "$work/tmp/schema"
+    proof_call "$work/tmp/security" proof_archive overlay "$work/tmp/decisions" "$work/tmp/trials"
     canonical "$work/tmp/security" "$packet/security.json"
-    echo "Checked projection and mutation controls $(proof_archive count "$work/tmp/controls")" \
-        "$(proof_archive count "$work/tmp/schema")"
+    asked count "$work/tmp/controls"
+    count=$answer
+    asked count "$work/tmp/schema"
+    echo "Checked projection and mutation controls $count $answer"
     execute "$code" "$work/tmp/register-parts" "$work/tmp/parts" "$packet/observations.json" \
         "$packet/security.json" "$packet/native.json"
-    echo "Generated C runtime $(proof_json "$packet/native.json" /results)"
+    asked get "$packet/native.json" /results
+    echo "Generated C runtime $answer"
     lean_sources "$packet" "$work/sources"
     cp "$work/sources"/*.lean "$packet/"
     cold "$work/sources" "$packet"

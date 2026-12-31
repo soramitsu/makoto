@@ -40,5 +40,6 @@ of the manifest or of the packet may refuse such a change, and only with its
 own reason. A failed copy, a reader that does not run or a reader file that
 changed meanwhile ends the run. [driver_test.sh](driver_test.sh) checks this
 with stand-ins for the readers, and that both drivers pin their inputs in
-each command. It needs jq and no built reader. It runs the drivers with `sh`
-and `bash`, or with the shells that you name.
+each command. It also replaces each program by one that ends with 0 and
+prints nothing, which has to end the run. It needs jq and no built reader. It
+runs the drivers with `sh` and `bash`, or with the shells that you name.

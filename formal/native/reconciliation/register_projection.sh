@@ -25,8 +25,8 @@ trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finish
 # in one that reads only the other file.
 modes=aafbca4ffdd526a232f09b7a9678103460eee8e1aa16831bed6648c3181930b8
 library=0dbeeb86705461f8609184cc039eb897d3c992b13619cfa15570968aa292b209
-proof_archive read "$here/register_paths/modes.json" 1048576 "$modes" >"$work/data/modes.json" || exit 1
-proof_archive read "$here/register_paths/library.json" 1048576 "$library" >"$work/data/library.json" || exit 1
+proof_call "$work/data/modes.json" proof_archive read "$here/register_paths/modes.json" 1048576 "$modes"
+proof_call "$work/data/library.json" proof_archive read "$here/register_paths/library.json" 1048576 "$library"
 
 # Ask the path checker about each group of mode functions. Null stands for
 # its refusal. Any other failure ends the run. The checker gives the same
