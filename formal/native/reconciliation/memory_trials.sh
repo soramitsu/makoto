@@ -4,6 +4,7 @@
 # defines the functions below and the paths of the two plans. Each function
 # stops the (sub)shell at a failed step.
 #
+#   memory_plans             the two pinned plans. Call this first.
 #   memory_tables            opcodes, handlers and setup rows in $stage
 #   memory_source OUTPUT MODEL TEMPLATE
 #                            the observer for one model
@@ -30,6 +31,12 @@
 
 memory=$here/memory_receipt/profile.json
 choices=$here/choice_trials/choices.json
+
+memory_plans() {
+    take "$memory" "$work/plan" 16384 824fa6f14e090512d1bcb72e40c840423845531dd7a581ab17a7da9270bd4cb3
+    take "$here/overlap_choices/claims.json" "$work/plan" 65536 "$(proof_value "$memory" /claims)"
+    rm "$work/plan" || exit 1
+}
 
 # memory_reply OUTPUT MODE FILE... calls the reader of the memory trials.
 memory_reply() {

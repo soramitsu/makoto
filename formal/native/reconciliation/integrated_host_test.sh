@@ -14,14 +14,18 @@ trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/readers" "$tmp/parent"
 # The drivers read some pinned digests from the source tree before the
-# options and the policy profile after them. Every other request ends the
-# run.
+# options and the pinned plans after them. Every other request ends the
+# run. CHANGED names a plan that has other bytes.
 cat >"$tmp/readers/stand_in" <<'READER'
 #!/bin/sh
 case ${0##*/}:${1:-}:${2:-} in
 proof_archive:text:*/parent/*) ;;
 proof_archive:text:*) printf '%064d\n' 0; exit 0 ;;
-proof_archive:read:*/constraint_guards/profile.json) cat "$2"; exit 0 ;;
+proof_archive:read:*/"${CHANGED:-/}") echo "different bytes for $CHANGED" >&2; exit 1 ;;
+proof_archive:read:*/constraint_guards/profile.json | proof_archive:read:*/memory_receipt/profile.json | \
+    proof_archive:read:*/overlap_choices/claims.json | proof_archive:read:*/conversion_decoder/profile.json)
+    cat "$2"
+    exit 0 ;;
 esac
 echo 'options accepted' >&2
 exit 1
@@ -68,6 +72,17 @@ while IFS='|' read -r driver mode required other; do
         else
             drive 1 'options accepted' "$driver" "$@"
             drive 1 'options accepted' "$driver" "$@" "--${required%% *}=$tmp/parent"
+            # The Python hosts compare these plans while they are imported.
+            plans=constraint_guards/profile.json
+            case $driver in
+            integrated_proof) plans="$plans memory_receipt/profile.json overlap_choices/claims.json" ;;
+            integrated_float_trials) plans="$plans conversion_decoder/profile.json" ;;
+            esac
+            for CHANGED in $plans; do
+                export CHANGED
+                drive 1 "different bytes for $CHANGED" "$driver" "$@"
+            done
+            unset CHANGED
         fi
     done
     modes=$((modes+1))
@@ -391,6 +406,50 @@ done
 trialled 44 floats other
 # A packet that is shorter than its last job is not an answer.
 trialled 1 moves right 14
+
+# The link runs in another folder, but --clang belongs to the folder of the
+# caller. A bare name must not find a program in PATH. The stand-in writes a
+# program that prints the path of its compiler.
+mkdir -p "$tmp/link/tools" "$tmp/link/path" "$tmp/link/empty/include"
+cat >"$tmp/link/tools/clang" <<'COMPILER'
+#!/bin/sh
+for output do :; done
+printf '#!/bin/sh\necho "%s"\n' "$0" >"$output"
+chmod +x "$output"
+COMPILER
+chmod +x "$tmp/link/tools/clang"
+cp "$tmp/link/tools/clang" "$tmp/link/path/clang"
+echo input >"$tmp/link/input"
+cat >"$tmp/link.sh" <<'TRIAL'
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+here=$1
+. "$here/effect_host.sh"
+boot_library() { mkdir "$2"; }
+cd "$2"
+boot_link packet input empty "$3" trial input input "$work/output"
+cat "$work/output"
+finished=yes
+TRIAL
+# linked STATUS TEXT CLANG expects the compiler or the reason.
+linked() {
+    code=0
+    PATH=$tmp/link/path:$PATH KAMOTSU=/nonexistent PROOF_READERS=$tmp/controls \
+        "$shell" "$tmp/link.sh" "$here" "$tmp/link" "$3" >"$tmp/out" 2>&1 || code=$?
+    if [ "$code" != "$1" ] || [ "$(tail -n 1 "$tmp/out")" != "$2" ]; then
+        echo "compiler $3: expected exit $1 with: $2" >&2
+        echo "Received exit $code with: $(tail -n 1 "$tmp/out")" >&2
+        exit 1
+    fi
+}
+folder=$(CDPATH='' cd -- "$tmp/link" && pwd -P)
+linked 0 "$folder/tools/clang" tools/clang
+linked 0 "$folder/tools/clang" "$tmp/link/tools/clang"
+linked 1 'missing compiler' clang
+linked 1 'missing compiler' tools
+linked 1 'missing compiler' tools/absent
+cp "$tmp/link/tools/clang" "$tmp/link/clang"
+linked 0 "$folder/clang" clang
 
 # The policy profile must have its pinned digest, name the joint build as
 # its parent and repeat the released runtime files. The stand-in passes

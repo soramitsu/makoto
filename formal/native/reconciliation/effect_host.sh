@@ -285,11 +285,19 @@ boot_library() {
     done <"$2/runtime" || exit 1
     rm -rf "$2/release" || exit 1
 }
+# compiler_path FILE prints the full path of a compiler. The link runs in
+# another folder. A bare name is a file of this folder, never of PATH.
+compiler_path() {
+    [ -f "$1" ] || proof_die 'missing compiler'
+    compiler_folder=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P) || exit 1
+    printf '%s/%s\n' "$compiler_folder" "${1##*/}"
+}
 boot_link() {
     boot=$(mktemp -d "$work/tmp/boot.XXXXXX") || exit 1
     same "$(archive_answer digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
     boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P) || exit 1
     boot_object=$boot_object/${2##*/}
+    boot_clang=$(compiler_path "$4") || exit 1
     boot_library "$1" "$boot/lib"
     boot_gmp=$(CDPATH='' cd -- "$3" && pwd -P) || exit 1
     if [ "${9:-}" = repaired ]; then
@@ -297,7 +305,7 @@ boot_link() {
         mv "$boot/sail.c" "$boot/lib/sail.c" || exit 1
     fi
     cp "$6" "$boot/lib/$5.c" || exit 1
-    (cd "$boot/lib" && "$4" -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$boot_gmp/include" "$5.c" \
+    (cd "$boot/lib" && "$boot_clang" -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$boot_gmp/include" "$5.c" \
         elf.c rts.c sail.c sail_failure.c sail_config.c cJSON.c "$boot_object" \
         -L "$boot_gmp/lib" -lgmp -lz -o "$boot/lib/$5") >&2 || proof_die 'trial link failed'
     feed "$7" "$boot/lib" 120 "./$5" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
