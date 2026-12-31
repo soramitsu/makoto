@@ -63,9 +63,9 @@ condition_observed() {
     fi
 }
 condition_declarations() {
-    "$condition" c-source "$1" >"$work/normalized" || return 1
-    "$join" statements "$work/normalized" >"$work/steps" || return 1
-    "$condition" declarations "$work/steps" "$here/condition_programs/locals.json" >/dev/null || return 1
+    "$condition" c-source "$1" >"$work/normalized" || return $?
+    "$join" statements "$work/normalized" >"$work/steps" || return $?
+    "$condition" declarations "$work/steps" "$here/condition_programs/locals.json" >/dev/null || return $?
 }
 
 # Regenerate the body and effect modules and the report.

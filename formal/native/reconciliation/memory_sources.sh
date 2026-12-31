@@ -92,11 +92,26 @@ bodies() {
 }
 # One group of address or alignment helpers.
 group() {
-    execution definitions "$1" >"$work/trees" && "$helpers" "$2" "$work/trees"
+    execution definitions "$1" >"$work/trees" || return $?
+    "$helpers" "$2" "$work/trees" || return $?
 }
+# The refusal of an edited group as a JSON string, or an empty one. Both
+# readers refuse with status 1 and a reason, which memory_challenges
+# compares with the expected one. Any other failure stops the driver.
 reason() {
-    if group "$@" >"$work/accepted" 2>"$work/error"; then printf '""'
-    else "$join" explained "$work/error"
+    : >"$work/accepted"
+    : >"$work/refusal"
+    : >"$work/trees"
+    status=0
+    group "$@" >"$work/accepted" 2>"$work/refusal" || status=$?
+    if [ "$status" = 0 ]; then
+        printf '""'
+    elif [ "$status" = 1 ] && [ -s "$work/refusal" ]; then
+        "$join" explained "$work/refusal"
+    else
+        cat "$work/refusal" >&2
+        echo "failed run of the $2 reader (status $status)" >&2
+        exit 1
     fi
 }
 # Run the edits of the plan and let memory_challenges check the results.

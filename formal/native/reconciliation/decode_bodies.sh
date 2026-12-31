@@ -87,10 +87,33 @@ ask() {
 }
 # The tags are places in these two lists.
 ask "$join" lists "$names/targets.json" "$names/enums.json" >/dev/null
+# Does a check refuse its changed input? A reader refuses with status 1 and
+# a reason. A missing reader, a signal, a file that cannot be written and a
+# silent failure are errors of this run and stop the driver.
+refuses() {
+    for file in accepted refusal; do
+        true >"$work/$file" || fail "cannot write $file"
+    done
+    status=0
+    "$@" >"$work/accepted" 2>"$work/refusal" || status=$?
+    if test "$status" = 0; then return 1; fi
+    if test "$status" = 1 && test -s "$work/refusal"; then return 0; fi
+    cat "$work/refusal" >&2
+    fail "failed run of $(basename "$1") (status $status)"
+}
+# One step of such a check. The next reader would refuse a text that was
+# cut short, so the file has to hold complete JSON values.
+step() {
+    file=$work/$1
+    shift
+    true >"$file" || return 3
+    "$@" >"$file" || return $?
+    jq -e true "$file" >/dev/null || return 3
+}
 # The refusal of a command as a JSON string, or an empty one.
 reason() {
-    if "$@" >"$work/accepted" 2>"$work/error"; then printf '""'
-    else "$join" explained "$work/error"
+    if refuses "$@"; then "$join" explained "$work/refusal"
+    else printf '""'
     fi
 }
 execution() {

@@ -38,6 +38,15 @@ sh formal/native/reconciliation/body_observations/test.sh
 [memory_source_tests.sh](../memory_source_tests.sh) runs `memory_sources.sh`
 itself with these fixtures. It executes the alignment profile and stops
 each mode with a change of both languages.
+[decode_body_tests.sh](../decode_body_tests.sh) runs both control modes of
+`decode_bodies.sh`. Its optional argument is a directory with the five
+programs that they use.
+
+A changed input counts as refused only if its reader ends with status 1 and
+names a reason. A missing program, a signal, a silent failure, a text that
+is cut short and a file that cannot be written are errors of the run and
+stop the driver. Both driver tests cause these failures during a changed
+input, with `sh` and with `bash`.
 
 The test takes an optional executable path. The fixtures contain one
 synthetic decoder, one synthetic routine and five words. The former Python
