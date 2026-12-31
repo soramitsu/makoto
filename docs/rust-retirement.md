@@ -169,7 +169,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 86 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 85 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -177,6 +177,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 86 now.
 | `http1` | `corpus.py`, `fuzz.py`, `harness.py`, `reference.py` | [test.sh](../libraries/http1/conformance/test.sh) and a [Makoto reference](../libraries/http1/conformance/reference) with the calls and answers of the Python one | |
 | `conformance/codecs`, `conformance/hashes` | `compare.py` in each | [codecs](../libraries/conformance/codecs/compare.sh) and [hashes](../libraries/conformance/hashes/compare.sh) scripts with the earlier Makoto references | |
 | `pbkdf2` | `lengths.py` | [compare.sh](../libraries/pbkdf2/conformance/compare.sh) with archived records of Python's `hashlib` | |
+| `rsa` | `compare.py` | [compare.sh](../libraries/rsa/conformance/compare.sh) with archived OpenSSL signatures and the answers of an independent Python verifier, and [cpu.sh](../libraries/rsa/conformance/cpu.sh) for the time | |
 
 ## Python tools in formal verification
 
