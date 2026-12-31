@@ -21,6 +21,7 @@ usage() {
 . "$here/effect_host.sh"
 # shellcheck source=float_traces.sh
 . "$here/float_traces.sh"
+host_plans=float_plans
 stage=$work/stage
 data=$work/data
 mkdir "$stage"

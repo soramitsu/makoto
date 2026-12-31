@@ -322,6 +322,8 @@ host_options() {
     # Some modes allow five Lean jobs.
     case ${opt_jobs:-1} in [1-4] | "${most_jobs:-4}") ;; *) misuse "argument --jobs: invalid choice: $opt_jobs" ;; esac
     joint_parent
+    # A driver may name a function that checks more plans for every mode.
+    ${host_plans:-:}
 }
 misuse() { usage >&2; echo "${0##*/}: error: $1" >&2; exit 2; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }

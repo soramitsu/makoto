@@ -5,6 +5,7 @@
 # defines the functions below and the paths of the four plans. Each function
 # stops the (sub)shell at a failed step.
 #
+#   float_plans              the pinned plan of the decoder. Call this first.
 #   float_models [REASON]    both models and their definition indexes
 #   observer_source MODEL OUTPUT
 #                            the C observer for one model
@@ -43,6 +44,11 @@ vectors=$here/vector_replay/profile.json
 fixed=$here/fixed_closure/profile.json
 
 pin_text() { proof_value "$1" "/$2"; }
+
+float_plans() {
+    take "$decoder" "$work/plan" 16384 13a666624cc2f60e8ffef143419ef475e9b0a80a46c4b3cad426393ed405cc77
+    rm "$work/plan" || exit 1
+}
 
 # Recorded producers of the reports, after a check of the present sources.
 recorded_oracles() {

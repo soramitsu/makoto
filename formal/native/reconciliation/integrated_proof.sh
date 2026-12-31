@@ -22,6 +22,7 @@ usage() {
 . "$here/effect_host.sh"
 # shellcheck source=memory_trials.sh
 . "$here/memory_trials.sh"
+host_plans=memory_plans
 stage=$work/stage
 data=$work/data
 mkdir "$stage"
