@@ -64,7 +64,7 @@ if [ "$name" = iroha_config ]; then
     source=$tmp/work/iroha_config/src/operator_profile.mkt
     test=configured_staking_commit_and_lease_controls
     item=operator_profile::$test
-    cp "$source" "$tmp/original"
+    cp "$source" "$tmp/source"
     probe() { prove "$tmp/work/iroha_config" "$item" "$tmp/$1"; }
     probe original
     "$proofs" outcome --rows "$tmp/original" "$item" "$status" "$tmp/original" - -
@@ -75,15 +75,15 @@ if [ "$name" = iroha_config ]; then
         /^fn initial\(/ { if (held !~ /^#\[contract_model\("sha256:[0-9a-f]*"\)\]$/) exit 1; found++; held = $0; next }
         NR > 1 { print held }
         { held = $0 }
-        END { print held; if (found != 1) exit 1 }' "$tmp/original" > "$source" || fail "has no model of the initial settings"
+        END { print held; if (found != 1) exit 1 }' "$tmp/source" > "$source" || fail "has no model of the initial settings"
     probe removed
     "$proofs" outcome --rows "$tmp/original" "$item" "$status" "$tmp/removed" - \
         's8.assert.1 s9.assert.1 s10.assert.1 s16.assert.1' 'the model of initial'
     lease='s.policy.lease_drain_ms == 100'
-    "$proofs" edit "$tmp/original" "$test" "${lease}1;" "${lease}2;" > "$source"
+    "$proofs" edit "$tmp/source" "$test" "${lease}1;" "${lease}2;" > "$source"
     probe wrong
     "$proofs" outcome --rows "$tmp/original" "$item" "$status" "$tmp/wrong" - s8.assert.1 "${lease}1;"
-    "$proofs" edit "$tmp/original" initial 'let backend = b"pipa-r/pasta";' 'let backend = b"pipa-r/pastx";' > "$source"
+    "$proofs" edit "$tmp/source" initial 'let backend = b"pipa-r/pasta";' 'let backend = b"pipa-r/pastx";' > "$source"
     probe false
     "$proofs" refused "$status" "$tmp/false" U0009 - operator_profile::initial
     echo "A changed initial implementation was refused with U0009"
