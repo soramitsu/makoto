@@ -82,6 +82,14 @@ fn has(p: &Program, at: usize) -> bool
     ensures result == (at < p.doc.len())
 { at < p.doc.len() }
 
+// A value which can hold a member. Other values in its place are malformed
+// Core, not an unsupported construct.
+fn composite(p: &Program, at: usize) -> bool {
+    has(&p,at) && (p.doc[at] == 123 || p.doc[at] == 91)
+}
+
+fn text(p: &Program, at: usize) -> bool { has(&p,at) && p.doc[at] == 34 }
+
 // A decimal literal in a JSON string, modulo 2^128.
 #[derive(Copy)]
 struct Decimal { value: u128, negative: bool, bits: u32 }
@@ -125,18 +133,29 @@ fn scalar(v: Value) -> Option<Word>
     Some(v.word)
 }
 
+// The variant of an enumeration is its first key. An object with another
+// key in front of a known one is another variant.
+#[derive(Copy)]
+struct Variant { key: usize, value: usize }
+
+fn variant(p: &Program, at: usize) -> Option<Variant> uses alloc {
+    let rows = member_offsets(&p.doc,at)?;
+    if rows.len() == 0 { return None; }
+    Some(Variant { key:rows[0].key,value:rows[0].value })
+}
+
+fn reads_local(p: &Program, key: usize) -> bool {
+    is_value(&p.doc,key,b"\"Copy\"") || is_value(&p.doc,key,b"\"Move\"")
+}
+
 fn operand(m: &mut Model, p: &Program, env: Env, o: usize) -> Option<Value> uses alloc {
-    let copy = field(&p.doc,o,b"Copy");
-    if has(&p,copy) { return at_local(&m,&p,env,copy); }
-    let moved = field(&p.doc,o,b"Move");
-    if has(&p,moved) { return at_local(&m,&p,env,moved); }
-    let data = field(&p.doc,o,b"Const");
-    if !has(&p,data) {
-        let rows = member_offsets(&p.doc,o)?;
-        if rows.len() == 0 { return None; }
-        refuse_value(&mut m,b"",&p.doc,rows[0].key);
+    let kind = variant(&p,o)?;
+    if reads_local(&p,kind.key) { return at_local(&m,&p,env,kind.value); }
+    if !is_value(&p.doc,kind.key,b"\"Const\"") {
+        refuse_value(&mut m,b"",&p.doc,kind.key);
         return None;
     }
+    let data = kind.value;
     let flag = field(&p.doc,data,b"Bool");
     if has(&p,flag) {
         let b = boolean(&p.doc,flag)?;
@@ -149,7 +168,7 @@ fn operand(m: &mut Model, p: &Program, env: Env, o: usize) -> Option<Value> uses
         let n = decimal(&p,field(&p.doc,whole,b"value"))?;
         return Some(term(num(n.value,bits)));
     }
-    refuse(&mut m,b"constant");
+    if composite(&p,data) || text(&p,data) { refuse(&mut m,b"constant"); }
     None
 }
 
@@ -158,15 +177,15 @@ fn operand_word(m: &mut Model, p: &Program, env: Env, o: usize) -> Option<Word> 
     scalar(v)
 }
 
-fn signed_operand(p: &Program, r: &Routine, o: usize) -> Option<bool> {
-    let mut at = field(&p.doc,o,b"Copy");
-    if !has(&p,at) { at = field(&p.doc,o,b"Move"); }
-    if has(&p,at) {
-        let i = local(&p,at)?;
+fn signed_operand(p: &Program, r: &Routine, o: usize) -> Option<bool> uses alloc {
+    let kind = variant(&p,o)?;
+    if reads_local(&p,kind.key) {
+        let i = local(&p,kind.value)?;
         if i >= r.locals.len() { return None; }
         return Some(is_signed(&p.doc,field(&p.doc,r.locals[i],b"Int")));
     }
-    let whole = field(&p.doc,field(&p.doc,o,b"Const"),b"Int");
+    if !is_value(&p.doc,kind.key,b"\"Const\"") { return Some(false); }
+    let whole = field(&p.doc,kind.value,b"Int");
     Some(is_signed(&p.doc,field(&p.doc,whole,b"ty")))
 }
 
@@ -333,7 +352,7 @@ fn binary(m: &mut Model, p: &Program, r: &Routine, env: Env, v: usize, live: Wor
         return Some(Result { value:term(out),live:live });
     }
     if negative {
-        refuse_value(&mut m,b"signed arithmetic: ",&p.doc,o);
+        if text(&p,o) { refuse_value(&mut m,b"signed arithmetic: ",&p.doc,o); }
         return None;
     }
     if is_value(&p.doc,o,b"\"Shr\"") || is_value(&p.doc,o,b"\"Shl\"") || is_value(&p.doc,o,b"\"ShlWrap\"") {
@@ -345,7 +364,7 @@ fn binary(m: &mut Model, p: &Program, r: &Routine, env: Env, v: usize, live: Wor
     if is_value(&p.doc,o,b"\"Sub\"") { code = 2; }
     if is_value(&p.doc,o,b"\"Mul\"") { code = 3; }
     if code == 0 {
-        refuse_value(&mut m,b"",&p.doc,o);
+        if !composite(&p,o) { refuse_value(&mut m,b"",&p.doc,o); }
         return None;
     }
     let out = operate(&mut m,code,a,b)?;
@@ -563,7 +582,8 @@ fn observable(m: &mut Model, env: Env, text: &[u8]) -> Option<Value> uses alloc 
 fn finished(m: &mut Model, p: &Program, r: &Routine, q: &Request, env: Env, v: usize) -> Option<Value> uses alloc {
     let mut ans = term(num(0,r.width));
     let value = field(&p.doc,v,b"value");
-    if has(&p,value) && !is_value(&p.doc,value,b"null") {
+    if !has(&p,value) { return None; }
+    if !is_value(&p.doc,value,b"null") {
         ans = operand(&mut m,&p,env,value)?;
     }
     if q.capture { return Some(ans); }
@@ -657,15 +677,13 @@ fn arm(m: &mut Model, p: &Program, pattern: usize, val: Value) -> Option<Arm> us
         }
         return Some(Arm { guard:guard,bound:none,local:0 });
     }
-    let mut wanted = field(&p.doc,pattern,b"Variant");
-    if !has(&p,wanted) { wanted = field(&p.doc,pattern,b"Int"); }
-    if has(&p,wanted) {
+    if has(&p,field(&p.doc,pattern,b"Variant")) || has(&p,field(&p.doc,pattern,b"Int")) {
         let w = scalar(val)?;
-        let n = decimal(&p,wanted)?;
+        let n = decimal(&p,variant(&p,pattern)?.value)?;
         let guard = op(&mut m.terms,w,b"==",num(n.value,w.width))?;
         return Some(Arm { guard:guard,bound:none,local:0 });
     }
-    refuse(&mut m,b"switch pattern");
+    if composite(&p,pattern) || text(&p,pattern) { refuse(&mut m,b"switch pattern"); }
     None
 }
 
@@ -688,7 +706,9 @@ fn bind_call(m: &mut Model, p: &Program, env: Env, v: usize) -> Option<Binding> 
     let mut params: Vec<usize> = vec_new();
     for i in 0usize..all.len() {
         if i >= all.len() { return None; }
-        if !is_value(&p.doc,field(&p.doc,all[i],b"mode"),b"\"Ghost\"") {
+        let mode = field(&p.doc,all[i],b"mode");
+        if !has(&p,mode) { return None; }
+        if !is_value(&p.doc,mode,b"\"Ghost\"") {
             let room = vec_try_reserve(&mut params,1);
             if !room { return None; }
             vec_push(&mut params,all[i]);
@@ -735,7 +755,8 @@ fn bind_call(m: &mut Model, p: &Program, env: Env, v: usize) -> Option<Binding> 
     let dst = field(&p.doc,v,b"dst");
     let mut kept = false;
     let mut slot = 0usize;
-    if has(&p,dst) && !is_value(&p.doc,dst,b"null") { slot = local(&p,dst)?; kept = true; }
+    if !has(&p,dst) { return None; }
+    if !is_value(&p.doc,dst,b"null") { slot = local(&p,dst)?; kept = true; }
     Some(Binding { env:inner,from:from,to:to,callee:callee,dst:slot,stored:kept })
 }
 
@@ -1152,6 +1173,7 @@ pub fn inputs(m: &mut Model, p: &Program, id: usize, s: &mut State) -> Option<En
     for n in 0usize..params.len() invariant next <= 9 {
         if n >= params.len() { return None; }
         let mode = field(&p.doc,params[n],b"mode");
+        if !has(&p,mode) { return None; }
         if !is_value(&p.doc,mode,b"\"Ghost\"") {
             let i = next;
             if i >= 8 {
@@ -1232,7 +1254,9 @@ fn spec_local(m: &mut Model, p: &Program, f: usize, env: Env, value: usize) -> O
 }
 
 fn spec_length(m: &mut Model, p: &Program, env: Env, view: usize) -> Option<Word> uses alloc {
-    let at = field(&p.doc,field(&p.doc,view,b"kind"),b"Local");
+    let place = field(&p.doc,view,b"kind");
+    if !composite(&p,place) { return None; }
+    let at = field(&p.doc,place,b"Local");
     let mut v = nothing();
     if has(&p,at) { v = at_local(&m,&p,env,at)?; }
     if v.tag != 2 {
@@ -1265,7 +1289,9 @@ fn clause(m: &mut Model, p: &Program, f: usize, env: Env, ast: usize, scope: &mu
         return Some(w);
     }
     if is_value(&p.doc,k,b"\"SeqLen\"") {
-        let view = field(&p.doc,field(&p.doc,value,b"kind"),b"View");
+        let inner = field(&p.doc,value,b"kind");
+        if !has(&p,inner) { return None; }
+        let view = field(&p.doc,inner,b"View");
         if has(&p,view) {
             let w = spec_length(&mut m,&p,env,view)?;
             return Some(w);

@@ -8,6 +8,7 @@
 # check does not run Lean. It leaves its files in a new directory below
 # TMPDIR.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 native=$(CDPATH='' cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/core-equivalence.XXXXXXXX")

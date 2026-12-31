@@ -3,9 +3,13 @@
 # prepared_frame.py. The fixtures hold the machine words of the release
 # and public encoders and a small encoder for the timed layout. The
 # digests, counts, changed words and refusals were recorded from the
-# Python observer. This check does not run Lean. It leaves its files in
-# a new directory below TMPDIR.
+# Python observer. In fixtures/changes "-" stands for a refusal with other
+# words. "unobserved" marks a path which ends without a refusal, usually
+# because it reads an unset register or stack slot. Python raised KeyError
+# or AttributeError there. This check does not run Lean. It leaves its
+# files in a new directory below TMPDIR.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 native=$(CDPATH='' cd "$here/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/encoder-frames.XXXXXXXX")
@@ -66,14 +70,32 @@ while IFS=$tab read -r kind symbol index word name digest reason; do
     sh "$native/encoder_frame.sh" --state "$kind" changed cases >packet 2>err || status=$?
     if [ "$digest" = refused ]; then
         [ "$status" = 1 ] && [ ! -s packet ] || fail "accepted changed $kind $symbol $index"
-        if [ "$reason" != - ]; then
-            grep -Fqx "$reason" err || { cat err >&2; fail "other refusal: $kind $symbol $index"; }
+        observed=yes
+        if grep -q 'ended with status 3$' err; then observed=no; fi
+        case $reason in
+            unobserved) [ "$observed" = no ] || fail "refused $kind $symbol $index" ;;
+            *) [ "$observed" = yes ] || fail "no reason: $kind $symbol $index" ;;
+        esac
+        case $reason in
+            unobserved|-) ;;
+            *) grep -Fqx "$reason" err || { cat err >&2; fail "other refusal: $kind $symbol $index"; } ;;
+        esac
+        # Keep one release control of each sort for the driver below.
+        if [ "$kind" = release ]; then
+            sort=refused
+            if [ "$observed" = no ]; then sort=unobserved; fi
+            cp changed "control.$sort"
+            jq -c '{label:"control",last:true,case:.[0]}' cases >"header.$sort"
         fi
         refused=$((refused+1))
     else
         [ "$status" = 0 ] || { cat err >&2; fail "refused changed $kind $symbol $index"; }
         jq -ej '.cases|if length==1 then .[0].goal else null end' packet >goal
         [ "$(shasum -a 256 <goal | cut -d' ' -f1)" = "$digest" ] || fail "other goal: $kind $symbol $index"
+        if [ "$kind" = release ]; then
+            cp changed control.stated
+            jq -c '{label:"control",last:true,case:.[0]}' cases >header.stated
+        fi
         accepted=$((accepted+1))
     fi
 done <"$here/fixtures/changes"
@@ -97,4 +119,79 @@ for command in 'timed timed.dylib timed.index' 'other timed.dylib timed.index re
     if "$MAKOTO_ENCODER_FRAMES" $command >packet 2>err || [ -s packet ]; then fail "accepted $command"; fi
     malformed=$((malformed+1))
 done
+# The callee of a timed call must be an instruction symbol. Put its name in
+# an empty section at the same address, as a linked image can.
+for name in _mk_fn40 _mk_pending_read_29_1; do
+    jq -c --arg name "$name" --slurpfile rows timed.symbols '.sections[.text] as $text |
+        ([$rows[0][]|select(.[0]==$name)|$text[2]+.[1]-$text[4]]|if length==1 then .[0] else error("symbol") end) as $at |
+        .sections[2]|=(.[2]=$at|.[3]=0|.[4]=$at) | .symbols|=map(if .[2]==$at then .[3]=2 else . end)' \
+        timed.index >moved
+    if cmp -s timed.index moved; then fail "did not move $name"; fi
+    status=0
+    "$MAKOTO_ENCODER_FRAMES" timed timed.dylib moved request >packet 2>err || status=$?
+    [ "$status" = 1 ] && [ ! -s packet ] && grep -Fqx 'not an instruction symbol' err || fail "accepted $name"
+    malformed=$((malformed+1))
+done
+
+# A control counts as rejected only when a checker refuses it. Stand-ins
+# supply the changed images and Lean.
+mkdir tools
+printf '#!/bin/sh\n[ "$*" != "env which cadical" ] || echo /bin/sh\n' >tools/lake
+printf '#!/bin/sh\ncat "%s/header" "%s/control"\n' "$work" "$work" >controls
+chmod +x tools/lake controls
+# mutations SORT PATH: run the release controls with one changed image.
+mutations() {
+    cp "control.$1" control
+    cp "header.$1" header
+    status=0
+    PATH=$2 MAKOTO_ENCODER_CONTROLS=$work/controls \
+        sh "$native/encoder_frame.sh" --mutations --release release.dylib >packet 2>err || status=$?
+}
+mutations refused "$work/tools:$PATH"
+[ "$status" = 0 ] && [ "$(cat packet)" = 'Rejected control' ] || { cat err >&2; fail 'accepted the refused control'; }
+mutations unobserved "$work/tools:$PATH"
+[ "$status" = 1 ] && [ ! -s packet ] || fail 'counted an unobserved control'
+# Lean has to print a counterexample. A time limit, a crash and an accepted
+# theorem are errors.
+lean() {
+    printf '#!/bin/sh\n%s\n' "$1" >tools/lean
+    chmod +x tools/lean
+    mutations stated "$work/tools:$PATH"
+}
+lean 'echo "error: The prover found a counterexample"; exit 1'
+[ "$status" = 0 ] && [ "$(cat packet)" = 'Rejected control' ] || { cat err >&2; fail 'accepted the disproved control'; }
+for end in 'echo "error: The SAT solver timed out."; exit 1' 'echo counterexample; kill -s KILL $$' 'exit 0' 'exit 127'; do
+    lean "$end"
+    [ "$status" = 1 ] && [ ! -s packet ] || fail "counted a control after: $end"
+done
+printf '#!/bin/sh\nexit 0\n' >tools/leanchecker
+chmod +x tools/leanchecker
+rup=$MAKOTO_RUP_CHECK
+MAKOTO_RUP_CHECK=$work/tools/leanchecker
+lean 'cd "$MAKOTO_CORE_LRAT_DIR" && echo 1 >problem.cnf && echo 1 >refutation.lrat'
+MAKOTO_RUP_CHECK=$rup
+[ "$status" = 1 ] && [ ! -s packet ] && grep -Fqx 'accepted changed control' err ||
+    { cat err >&2; fail 'counted an accepted control'; }
+# The same refused control must not count when a tool fails after the
+# unchanged image was read.
+mkdir broken
+printf '#!/bin/sh\n[ ! -s "%s/used" ] || exit 1\nexec "%s" "$@"\n' "$work" "$(command -v xxd)" >broken/xxd
+printf '#!/bin/sh\necho yes >"%s/used"\ncat "%s/header" "%s/control"\n' "$work" "$work" "$work" >controls
+chmod +x broken/xxd
+mutations refused "$work/broken:$work/tools:$PATH"
+[ -s used ] && [ "$status" = 1 ] && [ ! -s packet ] || fail 'counted a failed tool as a rejected control'
+grep -q '^could not write ' err || { cat err >&2; fail 'other failure of the tool'; }
+
+# The public controls name one image each. A missing file is an error.
+mkdir stage replay
+cp public.dylib replay/first.dylib
+offset=$(jq '.[]|select(.[0]=="_makoto_13norito_string_7strings_encode")|.[1]' public.symbols)
+printf '\037\040\003\325' | dd of=replay/first.dylib bs=1 seek="$offset" conv=notrunc 2>/dev/null
+echo '{}' >stage/library.core.json
+jq -cn '{controls:[["first",0,0,"admitted"],["second",0,0,"admitted"]],tasks:[],jobs:1}' >replay/request
+status=0
+MAKOTO_PUBLIC_PREFLIGHT=unused MAKOTO_ENCODER_PREFLIGHT=unused \
+    sh "$native/encoder_frame.sh" --public-replay replay stage >packet 2>err || status=$?
+[ "$status" = 1 ] && [ ! -e replay/observations ] && grep -q '^could not copy replay/second.dylib$' err ||
+    { cat err >&2; fail 'counted a missing image as a rejected control'; }
 echo "Matched $total frame goals, $accepted changed goals and $refused refusals. Rejected $malformed malformed requests."

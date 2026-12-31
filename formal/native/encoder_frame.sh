@@ -3,6 +3,7 @@
 # through its frame. encoder_frames and encoder_preflight state each claim.
 # Lean, leanchecker and the separate RUP reader then check it.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 umask 077
 usage() {
     echo 'usage: encoder_frame.sh IMAGE OUT'
@@ -39,16 +40,23 @@ fi
 # shellcheck source=formal/native/release/literal_tools.sh
 . "$native/release/literal_tools.sh"
 
-# Status 1 is an ordinary refusal by a checker. A crash or a missing
-# program must never count as a rejected control.
+# Status 1 is an ordinary refusal by a checker. A crash, a missing program
+# or an input which could not be written must never count as a rejected
+# control. Only this function records a refusal.
+denied=
 tool() {
     status=0
     "$@" || status=$?
     case $status in
-        0|1) return "$status" ;;
+        0) return 0 ;;
+        1) denied=yes; return 1 ;;
         *) fail "$1 ended with status $status" ;;
     esac
 }
+
+# written FILE: the shell ignores a failed command inside a condition, so
+# check each file which was put together from several commands.
+written() { jq -e . "$1" >/dev/null || fail "could not write $1"; }
 
 build_tools() {
     reader=${MAKOTO_IMAGE_READER:-$(literal_build image)}
@@ -74,8 +82,7 @@ build_tools() {
 
 # freeze IMAGE NAME: keep one copy of the image and its index.
 freeze() {
-    mkdir -p "$work/$2"
-    cp "$1" "$work/$2/image"
+    mkdir -p "$work/$2" && cp "$1" "$work/$2/image" || fail "could not copy $1"
     tool "$reader" index "$work/$2/image" >"$work/$2/index"
 }
 
@@ -88,9 +95,9 @@ spaced() {
 # guard_claim NAME CORE SYMBOL MODE: regenerate the preflight claim.
 guard_claim() {
     guard=$work/$1
-    jq -cn --arg symbol "$3" '[$symbol]' >"$guard/symbol"
+    jq -cn --arg symbol "$3" '[$symbol]' >"$guard/symbol" || fail 'could not write the symbol'
     tool "$reader" code "$guard/image" "$guard/symbol" >"$guard/code" || return 1
-    printf 'null\n' >"$guard/export"
+    printf 'null\n' >"$guard/export" || fail 'could not write the export'
     if [ "$4" = plan ]; then
         tool "$reader" export "$guard/image" "$3" >"$guard/export" || return 1
     fi
@@ -98,11 +105,11 @@ guard_claim() {
         $code[0][0] as [$at,$body] |
         ([.segments[] | select(.[1]<=$at and $at<.[1]+.[2])] | if length==1 then .[0] else error("segment") end) as $row |
         [$symbol,$at] + (if $export[0]==null then [] else $export end) + [$row[3]+$at-$row[1],($body|length)/2]
-        ' "$guard/index" >"$guard/entry"
+        ' "$guard/index" >"$guard/entry" || fail "could not locate $3"
     tool "$lifter" "$4" "$2" "$guard/image" "$guard/entry" >"$guard/plan" || return 1
     tool "$guards" "$2" "$guard/plan" >"$guard/claim" || return 1
-    jq -j '.[0]' "$guard/claim" >"$guard/binders"
-    jq -j '.[1]' "$guard/claim" >"$guard/proposition"
+    jq -j '.[0]' "$guard/claim" >"$guard/binders" || fail 'could not write the binders'
+    jq -j '.[1]' "$guard/claim" >"$guard/proposition" || fail 'could not write the proposition'
 }
 
 guard_module() {
@@ -141,6 +148,8 @@ frame_packet() {
             while [ "$row" -lt "$rows" ]; do
                 if [ "$row" -gt 0 ]; then printf ','; fi
                 jq -j ".[$row][1]" "$frame/bodies" | xxd -r -p >"$frame/body"
+                [ "$(($(wc -c <"$frame/body")*2))" = "$(jq ".[$row][1]|length" "$frame/bodies")" ] ||
+                    fail "could not write $frame/body"
                 jq -cj "\"[\",(.[$row][0]|tojson),\",\"" "$frame/bodies"
                 tool "$effects" decode "$frame/body" || return 1
                 if [ "$2" = public ]; then
@@ -152,6 +161,7 @@ frame_packet() {
             done
             printf ']'
         } >"$frame/functions"
+        written "$frame/functions"
     fi
     if [ "$2" = release ]; then
         {
@@ -161,6 +171,7 @@ frame_packet() {
             "$effects" bad-alignment
             printf '}'
         } >"$frame/refusals"
+        written "$frame/refusals"
     fi
     if [ "$2" = public ]; then
         rows=$(jq length "$frame/cases")
@@ -169,14 +180,17 @@ frame_packet() {
             row=0
             while [ "$row" -lt "$rows" ]; do
                 if [ "$row" -gt 0 ]; then printf ','; fi
-                jq -c ".[$row]|[.[1],.[2],.[3],(.[3]!=8),.[4]]" "$frame/cases" >"$frame/partition"
+                jq -c ".[$row]|[.[1],.[2],.[3],(.[3]!=8),.[4]]" "$frame/cases" >"$frame/partition" ||
+                    fail "could not write $frame/partition"
                 tool "$partitions" partition "$frame/partition" || return 1
                 row=$((row+1))
             done
             printf ']'
         } >"$frame/partitions"
+        written "$frame/partitions"
     fi
     frame_request >"$frame/request"
+    written "$frame/request"
     if [ "$2" != timed ]; then
         tool "$frames" "$2" "$frame/image" "$frame/index" "$frame/request" >"$frame/shapes" || return 1
         rows=$(jq '.cases|length' "$frame/shapes")
@@ -185,7 +199,8 @@ frame_packet() {
             row=0
             while [ "$row" -lt "$rows" ]; do
                 if [ "$row" -gt 0 ]; then printf ','; fi
-                jq -c ".cases[$row].request|if .==null then null else .[1] end" "$frame/shapes" >"$frame/shape"
+                jq -c ".cases[$row].request|if .==null then null else .[1] end" "$frame/shapes" >"$frame/shape" ||
+                    fail "could not write $frame/shape"
                 case $(jq -r ".cases[$row].request|if .==null then \"none\" else .[0] end" "$frame/shapes") in
                     none) printf '[]' ;;
                     project) tool "$effects" project "$frame/shape" || return 1 ;;
@@ -196,7 +211,9 @@ frame_packet() {
             done
             printf ']'
         } >"$frame/effects"
+        written "$frame/effects"
         frame_request "$frame/effects" >"$frame/request"
+        written "$frame/request"
     fi
     tool "$frames" "$2" "$frame/image" "$frame/index" "$frame/request" >"$frame/packet"
 }
@@ -214,9 +231,9 @@ frame_request() {
     printf '}\n'
 }
 
-# frame_proof PACKET INDEX OUT ARCHIVE: check one goal. The two early
-# returns are closed by reflexivity and must not use the solver.
-frame_proof() {
+# frame_module PACKET INDEX OUT ARCHIVE: write the theorem of one goal. The
+# two early returns are closed by reflexivity and must not use the solver.
+frame_module() {
     name=$(jq -r ".cases[$2].name" "$1")
     folder=$3/$name
     mkdir -p "$folder"
@@ -233,6 +250,10 @@ frame_proof() {
         # shellcheck disable=SC2016
         printf '\nrun_cmd checkCoreAxioms `frame %s\n' "$solved"
     } >"$folder/FrameCandidate.lean" || fail "could not write the theorem for $name"
+}
+
+frame_proof() {
+    frame_module "$@"
     literal_lean "$folder" FrameCandidate "$replay"
 }
 
@@ -282,10 +303,17 @@ control() {
     label=$(jq -r .label "$work/changed/header")
 }
 
-# Only Lean's own refusal counts. An accepted module leaves its olean file,
-# so a later failure in leanchecker or the RUP reader is an error.
+# disproved FOLDER MODULE TEXT: a changed theorem counts as rejected only when
+# Lean itself refuses it with a counterexample. An accepted module leaves
+# its olean file, so a later failure in leanchecker or the RUP reader, a
+# missing solver and a time limit are errors.
 disproved() {
-    [ "$1" = 1 ] && [ ! -e "$2" ] || fail "could not check: $label"
+    status=0
+    literal_lean "$1" "$2" '' >"$work/log" 2>&1 || status=$?
+    cat "$work/log" >&2
+    if [ "$status" = 0 ]; then fail "$3 $label"; fi
+    [ "$status" = 1 ] && [ ! -e "$1/$2.olean" ] && grep -q counterexample "$work/log" ||
+        fail "could not check: $label"
     echo "Rejected $label"
 }
 
@@ -302,10 +330,7 @@ guard_mutations() {
         mkdir "$work/proof-$number"
         guard_claim changed "$2" "$prepared" "$4" || fail "could not state: $label"
         guard_module "$work/proof-$number"
-        status=0
-        literal_lean "$work/proof-$number" Prepared '' >&2 || status=$?
-        if [ "$status" = 0 ]; then fail "accepted mutation: $label"; fi
-        disproved "$status" "$work/proof-$number/Prepared.olean"
+        disproved "$work/proof-$number" Prepared 'accepted mutation:'
         if [ "$(jq -r .last "$work/changed/header")" = true ]; then return; fi
         number=$((number+1))
     done
@@ -333,12 +358,12 @@ frame_mutations() {
         control "$family" "$number"
         jq -c '[.case]' "$work/changed/header" >"$work/changed/cases"
         tool "$reader" index "$work/changed/image" >"$work/changed/index" || fail "could not read: $label"
+        denied=
         if frame_packet changed "$2"; then
-            status=0
-            frame_proof "$work/changed/packet" 0 "$work/proof-$number" '' >&2 || status=$?
-            if [ "$status" = 0 ]; then fail "accepted changed $label"; fi
-            disproved "$status" "$folder/FrameCandidate.olean"
+            frame_module "$work/changed/packet" 0 "$work/proof-$number" ''
+            disproved "$folder" FrameCandidate 'accepted changed'
         else
+            [ "$denied" = yes ] || fail "could not check: $label"
             echo "Rejected $label"
         fi
         if [ "$(jq -r .last "$work/changed/header")" = true ]; then return; fi
@@ -351,7 +376,8 @@ altered() {
     if [ "$1" = preflight ]; then
         guard_claim changed "$core" "$public" plan
     else
-        jq -cn --arg kind "$1" '[["control",23,1,8,$kind=="admitted"]]' >"$work/changed/cases"
+        jq -cn --arg kind "$1" '[["control",23,1,8,$kind=="admitted"]]' >"$work/changed/cases" ||
+            fail 'could not write the control'
         frame_packet changed public
     fi
 }
@@ -370,7 +396,9 @@ public_replay() {
         name=$(jq -r ".controls[$number][0]" "$request")
         kind=$(jq -r ".controls[$number][3]" "$request")
         freeze "$1/$name.dylib" changed || fail "could not read altered native operation $name"
+        denied=
         if altered "$kind"; then fail "accepted altered native operation $name"; fi
+        [ "$denied" = yes ] || fail "could not check altered native operation $name"
         jq -c --arg name "$name" '.+[$name]' "$work/rejected" >"$work/next"
         mv "$work/next" "$work/rejected"
         number=$((number+1))

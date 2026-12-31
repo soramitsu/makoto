@@ -19,6 +19,7 @@ use core_value::locals;
 use core_value::set;
 use core_value::term;
 use core_value::refusal;
+use core_value::refuse;
 use core_layout::Program;
 use core_layout::program;
 use core_calls::Calls;
@@ -113,14 +114,20 @@ fn claimed(m: &mut Model, p: &Program, plan: &[u8]) -> Option<Vec<u8>> uses allo
     let mut values: Vec<Word> = vec_new();
     for i in 0usize..14usize { append(&mut values,seeds[i])?; }
     let rows = array_offsets(&plan,item(&plan,0,1))?;
-    if rows.len() == 0 { return None; }
+    if rows.len() == 0 {
+        refuse(&mut m,b"expected a preflight proposition");
+        return None;
+    }
     let mut claim = seeds[0];
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         claim = applied(&mut m,&values,&plan,rows[i])?;
         append(&mut values,claim)?;
     }
-    if claim.width != 0 { return None; }
+    if claim.width != 0 {
+        refuse(&mut m,b"expected a preflight proposition");
+        return None;
+    }
     let parameters = binders(&m.terms)?;
     let text = proposition(&m.terms,claim)?;
     let mut out = writer();
@@ -134,7 +141,7 @@ fn claimed(m: &mut Model, p: &Program, plan: &[u8]) -> Option<Vec<u8>> uses allo
     finish(out)
 }
 
-fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
+fn run(reason: &mut Vec<u8>) -> Option<Vec<u8>> uses env, fs, alloc {
     let core = read_argument(1,268435456)?;
     let raw = read_argument(2,67108864)?;
     let mut extra = [0u8;1];
@@ -149,16 +156,25 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
         None => {},
     }
     let why = refusal(&mut m);
-    if why.len() != 0 {
-        eprint_bytes(&why);
-        eprint_bytes(b"\n");
-    }
+    reason = why;
     None
 }
 
+// Status 1 is a refusal with its reason. Status 3 means that the claim could
+// not be evaluated, for example because it uses an undefined register.
 fn main() -> u8 uses env, fs, alloc, io {
-    match run() {
+    let mut reason: Vec<u8> = vec_new();
+    let answer = run(&mut reason);
+    match answer {
         Some(text) => { print_bytes(&text); 0 },
-        None => { eprint_bytes(b"invalid encoder preflight\n"); 1 },
+        None => {
+            if reason.len() == 0 {
+                eprint_bytes(b"invalid encoder preflight\n");
+                return 3;
+            }
+            eprint_bytes(&reason);
+            eprint_bytes(b"\n");
+            1
+        },
     }
 }
