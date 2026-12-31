@@ -9,7 +9,55 @@ use tomlv1_read::ABSENT;
 use tomlv1_scan::RULES_08;
 use std::json::field;
 use std::json_value::string;
+use std::json_value::unsigned;
 use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+
+// The verifier records its kernel as a table of text fields and its rule
+// set as an integer. Every other toolchain field is plain text.
+fn text(lock: &[u8], nodes: &[Node], node: usize, doc: &[u8], at: usize) -> bool uses alloc {
+    match string(&doc,at) {
+        Some(value) => string_is(&lock,&nodes,node,&value),
+        None => false,
+    }
+}
+
+fn number(lock: &[u8], nodes: &[Node], node: usize, doc: &[u8], at: usize) -> bool uses alloc {
+    match unsigned(&doc,at) {
+        Some(expected) => {
+            match tomlv1_read::integer(&lock,&nodes,node) {
+                Some(actual) => actual >= 0 && actual as u64 == expected,
+                None => false,
+            }
+        },
+        None => false,
+    }
+}
+
+fn table_fields(lock: &[u8], nodes: &[Node], node: usize, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    if !tomlv1_read::is_table(&nodes,node) { return None; }
+    let members = member_offsets(&doc,at)?;
+    let mut keys = std::byte_pool::pool();
+    let mut current = first(&nodes,node);
+    for i in 0usize..members.len() {
+        if i >= members.len() || current == ABSENT { return None; }
+        let key = string(&doc,members[i].key)?;
+        let id = std::byte_pool::intern(&mut keys,&key)?;
+        let value = get(&lock,&nodes,node,&key);
+        if id != i || !text(&lock,&nodes,value,&doc,members[i].value) { return None; }
+        current = next(&nodes,current);
+    }
+    if members.len() == 0 || current != ABSENT { return None; }
+    Some(())
+}
+
+fn same(lock: &[u8], nodes: &[Node], node: usize, doc: &[u8], at: usize) -> bool uses alloc {
+    if text(&lock,&nodes,node,&doc,at) || number(&lock,&nodes,node,&doc,at) { return true; }
+    match table_fields(&lock,&nodes,node,&doc,at) {
+        Some(_) => true,
+        None => false,
+    }
+}
 
 fn chain(lock: &[u8], nodes: &[Node], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
     let table = get(&lock,&nodes,0,b"toolchain");
@@ -27,9 +75,8 @@ fn chain(lock: &[u8], nodes: &[Node], doc: &[u8]) -> Option<Vec<u8>> uses alloc 
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let key = string(&keys,rows[i])?;
-        let value = string(&doc,field(&doc,tool,&key))?;
         let node = get(&lock,&nodes,table,&key);
-        if !string_is(&lock,&nodes,node,&value) { return None; }
+        if !same(&lock,&nodes,node,&doc,field(&doc,tool,&key)) { return None; }
     }
     let portfolio = string(&doc,field(&doc,tool,b"portfolio"))?;
     std::bytes::concat(b"portfolio/",&portfolio)

@@ -23,6 +23,10 @@ source=${MAKOTO_PAIR_SOURCES:-$(build pair_sources)}
 writer=${MAKOTO_WRITE_SOURCES:-$(build write_sources)}
 entry=${MAKOTO_ENTRY_SOURCES:-$(build entry_sources)}
 cases=${MAKOTO_PE_CASES:-$(build pe_cases)}
+# The command host below runs these same executables.
+export MAKOTO_REFINEMENT="$bin" MAKOTO_PAIR_CHECKS="$pair"
+export MAKOTO_PE_READER="${MAKOTO_PE_READER:-$(build pe_reader)}"
+export MAKOTO_BUILD_IDENTITY="${MAKOTO_BUILD_IDENTITY:-$(build build_identity)}"
 cd "$tmp"
 refuse() {
     rc=0
@@ -106,7 +110,7 @@ done
 for flags in '' '--run-id 123' '--unsigned --attempt 2'; do
     rc=0
     # shellcheck disable=SC2086
-    "${PYTHON:-python3}" -B "$win/refine.py" aarch64 --kamotsu compiler --inputs missing \
+    sh "$win/refine.sh" aarch64 --kamotsu compiler --inputs missing \
         --output results $flags >partial 2>error || rc=$?
     test "$rc" = 2
     grep -Fq -- '--run-id, --attempt and --commit' error
@@ -125,7 +129,7 @@ EOF
 chmod +x runner
 expected=$(pwd -P)/report
 export expected
-refuse "${PYTHON:-python3}" -B "$win/refine.py" pair-sweep x86_64 image --report report --core-runner runner
+refuse sh "$win/refine.sh" pair-sweep x86_64 image --report report --core-runner runner
 grep -Fxq 'wrong unread suffix' error
 grep -Fq 'exit status 7' error
 

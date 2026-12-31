@@ -201,7 +201,7 @@ for prefix in '[]' '[1,2]'; do
 done
 # The current command host must still demand explicit producer identity.
 status=0
-"${PYTHON:-python3}" -B "$win/refine.py" reader x86_64 --inputs export --makotoc makotoc --bound 2 \
+MAKOTO_WINDOWS_TOOLS="$tmp/tools" sh "$win/refine.sh" reader x86_64 --inputs export --makotoc makotoc --bound 2 \
     >partial 2>error || status=$?
 test "$status" = 2
 grep -Fq -- '--unsigned alone' error
