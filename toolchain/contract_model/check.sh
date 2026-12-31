@@ -65,6 +65,13 @@ pairs() {
 core=$here/cases/core.json
 digests "$core" "" > "$tmp/digests" || fail "no digest"
 diff $here/cases/digests.txt "$tmp/digests" >&2 || fail "digests differ from Rust's"
+# On purpose: t_base takes a struct Meters and t_feet a struct Feet with the
+# same field. The closure drops the names of types, so both have one digest and
+# equal models, here and in Rust. Whoever compares two functions must compare
+# the types of their parameters and results by name first.
+for name in t_base t_feet; do grep "^contract main::$name " "$tmp/digests" | cut -d' ' -f3; done > "$tmp/names"
+[ "$(wc -l < "$tmp/names" | tr -d ' ') $(sort -u "$tmp/names" | wc -l | tr -d ' ')" = "2 1" ] ||
+    fail "the case about names of types is gone"
 # Equal types share one cell, as in an image of the front end.
 digests "$core" shared- > "$tmp/shared" || fail "no digest of a program with shared types"
 cmp "$tmp/digests" "$tmp/shared" || fail "shared types change a digest"
