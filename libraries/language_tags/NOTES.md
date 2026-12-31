@@ -11,9 +11,7 @@ are spans into the caller's bytes).
 | --- | --- |
 | `$K --package libraries/language_tags check` | passed: 399 obligations proved, 0 open; 31 functions, 5 spec functions, 0 lemmas, 14 examples |
 | `$K --package libraries/language_tags test --native` | 14 of 14 examples pass in the interpreter; 14 agree natively, 0 disagree |
-| `$K --package libraries/language_tags/conformance build` | passed: 441 obligations (library and harness) |
-| `python3.12 -I conformance/compare.py` (full) | 984,597 records (83,158 items kept), 0 mismatches |
-| `python3.12 -I conformance/compare.py --quick` | 86,597 records (27,524 items kept), 0 mismatches, ~35 s |
+| `sh libraries/language_tags/conformance/compare.sh` | plain build and build with contracts checked: 984,597 records (83,158 items kept), 0 mismatches |
 
 `$K = /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
 
@@ -72,8 +70,7 @@ decimal digits with integers: `floor(x * 1000)` for a value that is not an exact
 multiple of 0.001, and `n` for `x = n/1000`, except `n` in
 {251, 253, 502, 506, 511}, which give `n - 1` because `fl32(n/1000) * 1000`
 rounds below `n` in `f32`. The exception table was derived and is checked by an
-exact rational model of `f32` arithmetic (`fractions.Fraction`, round to
-nearest even) over every `n/1000` and every q-value of up to five characters.
+exact model of `f32` arithmetic (128-bit integers, round to nearest even) over every `n/1000` and every q-value of up to five characters.
 Accepted q-value syntax is Rust's `f32::from_str` grammar
 (`[+-]?(digits[.digits?]|.digits)([eE][+-]?digits)?`, with `inf`, `infinity`,
 `nan` out of range), `q=`/`Q=` with at most five characters after it, the value
@@ -81,18 +78,28 @@ in `0.0..=1.0`; `-0` and `-0.0` are 0.
 
 ## Conformance
 
-```
-cd libraries/language_tags
-$K --package conformance build
-/opt/homebrew/bin/python3.12 -I conformance/compare.py --quick
-/opt/homebrew/bin/python3.12 -I conformance/compare.py
+```sh
+sh libraries/language_tags/conformance/compare.sh
 ```
 
-The reference is a transliteration of the actix and language-tags code with an
+The script needs the [self-hosted tools](../../toolchain/README.md) and a C11
+compiler. `BIN` selects the tools, by default `target/toolchain`. The script
+pins the SHA-256 of the records and of the expected lines. Both digests were
+computed with Python 3.12.16 from `corpus` (seed 20261218) and `ref_line` of
+`conformance/compare.py` at revision `924fb0a69`. That model used
+`fractions.Fraction`.
+
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. With `SAMPLE=N` as well, only one more build has them. It reads every
+Nth record of each kind, the last and longest ones, and all refused tags,
+which the shared [sampler](../conformance/sample/src/main.mkt) chooses.
+`SAMPLE=20` ran here: 114,527 records, with all 68,715 refused tags.
+
+The [reference](conformance/reference/src/main.mkt) is a transliteration of the actix and language-tags code with an
 exact `f32` model (the library uses integers and the exception table, so the
 two computations are independent). Corpus: real browser headers, every
 grandfathered tag in several cases, private-use tags, every q-value of up to
-four characters over `0-9 . e E + -` (five in the full run), the `n/1000` grid,
+five characters over `0-9 . e E + -`, the `n/1000` grid,
 random tags and headers, byte mutations, Unicode white space around tags for
 `parse_trimmed`, an `eq_ignore_case` grid.
 
