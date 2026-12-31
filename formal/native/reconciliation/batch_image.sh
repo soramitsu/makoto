@@ -51,6 +51,8 @@ image=${MACHO_IMAGE:-$(built image)}
 if [[ $mode != relink ]]; then
     closure=${TIMED_CLOSURE:-$(built timed_closure)}
     "$closure" caller-file "$file" >"$work/image"
+    # The image reader has its own refusal for an empty file.
+    [[ ! -s $file ]] || answered "$work/image"
 fi
 
 # Name the symbol behind a generic refusal of a readable image. Count the
@@ -98,7 +100,7 @@ select_code() {
         names=$names${names:+,}\"$name\"
     done
     printf '[%s]' "$names" >"$work/names" || return 1
-    "$image" code "$work/image" "$work/names" >"$work/code" || return 1
+    reply "$image" code "$work/image" "$work/names" >"$work/code" || return 1
     tr -d '[]"' <"$work/code" | tr , '\n' | paste -d ' ' - - >"$work/functions"
 }
 # Print the entry of function $1. Save its bytes, unframed, in file $2.
@@ -107,7 +109,7 @@ function_bytes() {
     read -r entry data < <(sed -n "$1p" "$work/functions") || return 1
     [[ $entry && $data ]] || return 1
     printf '[[%s,%s]]' "$entry" "$(( ${#data} / 2 ))" >"$work/span" || return 1
-    "$image" text "$work/image" "$work/span" >"$2" || return 1
+    reply "$image" text "$work/image" "$work/span" >"$2" || return 1
     echo "$entry"
 }
 # The body of frame comes from the text of the image. Compare it with the
@@ -119,21 +121,23 @@ grouped() {
     held=$(od -An -v -tx1 <"$1" | tr -d ' \n') || return 1
     [[ $data && $held == "$data" ]] || { echo 'different grouped fallback' >&2; return 1; }
     target=$(function_bytes 2 "$work/scalar") || return 1
-    "$closure" grouped-frame "$1" "$work/scalar" "$entry" "$target"
+    # The report of this mode has no line end.
+    held=$(number "$closure" grouped-frame "$1" "$work/scalar" "$entry" "$target") || return 1
+    printf %s "$held"
 }
 frame() {
     local size
     select_code "$batch" 2>/dev/null || explain "$batch" || return 1
     function_bytes 1 "$work/body" >/dev/null || return 1
-    size=$("$closure" frame "$work/body") || return 1
+    size=$(number "$closure" frame "$work/body") || return 1
     if [[ $size == 0 ]]; then grouped "$work/body"; else echo "$size"; fi
 }
 # The caller reader also requires one assertion handler and no second
 # batch symbol. It lists the closure, wrapper, batch and handler.
 callers() {
-    "$image" index "$work/image" >"$work/index"
-    if ! "$closure" caller-select "$work/image" "$work/index" >"$work/names" 2>/dev/null ||
-        ! "$image" code "$work/image" "$work/names" >"$work/code" 2>/dev/null; then
+    reply "$image" index "$work/image" >"$work/index"
+    if ! reply "$closure" caller-select "$work/image" "$work/index" >"$work/names" 2>/dev/null ||
+        ! reply "$image" code "$work/image" "$work/names" >"$work/code" 2>/dev/null; then
         explain '*_4main6corpus3runs_0B5_' "$wrapper" =4core9panicking13assert_failedTyhE "$batch"
     fi
     tr -d '[]"' <"$work/code" | tr , '\n' | paste -d ' ' - - >"$work/functions"
@@ -150,21 +154,21 @@ case $mode in
     grouped-frame) grouped "$extra" ;;
     relink)
         printf '["%s","%s"]' "$wrapper" "$batch" >"$work/names"
-        "$image" relink "$file" "$extra" "$work/names" ;;
+        reply "$image" relink "$file" "$extra" "$work/names" ;;
     adapter|adapter-controls)
         reader=${BATCH_ADAPTER:-$(built batch_adapter)}
         select_code "$wrapper" "$batch"
         start=$(function_bytes 1 "$work/adapter")
         target=$(function_bytes 2 "$work/body")
-        if [[ $mode == adapter ]]; then "$reader" project "$start" "$target" "$work/adapter"
-        else "$reader" controls "$start" "$target" "$work/adapter"
+        if [[ $mode == adapter ]]; then reply "$reader" project "$start" "$target" "$work/adapter"
+        else reply "$reader" controls "$start" "$target" "$work/adapter"
         fi ;;
     calls)
         callers
-        "$closure" read "$work/closure" "$base" "$adapter" "$panic" ;;
+        reply "$closure" read "$work/closure" "$base" "$adapter" "$panic" ;;
     lift|lift-controls)
         callers
         depth=$(frame)
-        "$closure" "$mode" "$work/closure" "$base" "$adapter" "$panic" "$here/Timed.lean.in" "$depth" ;;
+        reply "$closure" "$mode" "$work/closure" "$base" "$adapter" "$panic" "$here/Timed.lean.in" "$depth" ;;
 esac
 finished=yes

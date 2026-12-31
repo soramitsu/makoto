@@ -22,10 +22,11 @@ trap 'exit 1' HUP INT TERM
 . "$here/tools.sh"
 read -r start base kind <"$from/place"
 scalar=${SCALAR_SUFFIX:-$(tool scalar_suffix)}
-solved() {
-    if sh "$here/../solver_terms/run.sh" "$z3" "$scalar" "$@" 2>"$dir/said"; then return; fi
-    if test -s "$dir/said"; then cat "$dir/said" >&2; exit 1; fi
-    stop 'incomplete scalar check'
+
+# The batch must call the scalar function at its address.
+linked_call() {
+    word=$(reply "$scalar" call "$start" "$from/batch" "$base") || return 1
+    test "$word" = ok || stop 'invalid Core inputs'
 }
 
 # The text of the refusal of fragment N, or nothing if it is complete.
@@ -34,6 +35,7 @@ solved() {
 fragment() {
     state=$(cat "$1.state") || return 1
     if "$checks" selector <"$1.wire" >"$dir/bound" 2>"$dir/said"; then
+        answered "$dir/bound" || return 1
         cmp -s "$1.replies" "$dir/bound" || { echo 'incomplete selector'; return; }
         if test "$state" = stopped; then echo 'incomplete selector'; return; fi
     else
@@ -46,31 +48,33 @@ fragment() {
 if test "$suite" = access; then
     if test "$edits" = 1; then
         paths=${VECTOR_PATHS:-$(tool vector_paths)}
-        "$scalar" call "$start" "$from/batch" "$base" >"$dir/called"
+        linked_call
         { cat "$from/scalar"; tail -c +1645 "$from/batch" | head -c 4; } >"$dir/code"
-        "$paths" edits scalar "$dir/code" >"$dir/plan"
+        reply "$paths" edits scalar "$dir/code" >"$dir/plan"
     else
-        "$scalar" call "$start" "$from/batch" "$base" >"$dir/called"
+        linked_call
         echo '[]' >"$dir/plan"
     fi
     solved access "$dir/found" "$from/scalar" "$base" "$start" "$dir/plan" "$kind"
+    answered "$dir/found"
     : >"$dir/checked"
     if test "$edits" = 1; then
-        "$scalar" observed "$dir/found" >"$dir/rows"
-        "$paths" rejections scalar "$dir/rows" >"$dir/checked"
+        reply "$scalar" observed "$dir/found" >"$dir/rows"
+        reply "$paths" rejections scalar "$dir/rows" >"$dir/checked"
     fi
-    "$scalar" report "$from/image" "$from/batch" "$from/scalar" "$dir/found" "$dir/checked" >"$dir/report"
+    reply "$scalar" report "$from/image" "$from/batch" "$from/scalar" "$dir/found" "$dir/checked" >"$dir/report"
 elif test "$suite" = result; then
     results=${SUFFIX_RESULTS:-$(tool suffix_results)}
-    "$scalar" call "$start" "$from/batch" "$base" >"$dir/called"
-    "$results" plan "$edits" "$from/scalar" >"$dir/plan"
+    linked_call
+    reply "$results" plan "$edits" "$from/scalar" >"$dir/plan"
     solved result "$dir/found" "$from/scalar" "$base" "$start" "$dir/plan" "$kind"
-    "$results" report "$edits" "$dir/found" "$from/image" "$from/batch" "$from/scalar" >"$dir/report"
+    answered "$dir/found"
+    reply "$results" report "$edits" "$dir/found" "$from/image" "$from/batch" "$from/scalar" >"$dir/report"
 elif test "$suite" = selector; then
     checks=${VECTOR_CHECKS:-$(tool vector_checks)}
     schedule=${PATH_SCHEDULE:-$(tool path_schedule)}
-    "$scalar" call "$start" "$from/batch" "$base" >"$dir/called"
-    "$checks" selector-plan "$edits" "$from/scalar" >"$dir/plan"
+    linked_call
+    reply "$checks" selector-plan "$edits" "$from/scalar" >"$dir/plan"
     mkdir "$dir/parts"
     solved selector "$dir/parts" "$from/scalar" "$base" "$start" "$dir/plan" "$kind"
     text=$(fragment "$dir/parts/0")
@@ -81,8 +85,8 @@ elif test "$suite" = selector; then
         n=${n%.state}
         if test "$n" != 0; then fragment "$dir/parts/$n" >"$dir/parts/$n.text"; fi
     done
-    "$scalar" selection "$dir/parts" "$dir/plan" >"$dir/found"
-    "$checks" selector-report "$edits" "$dir/found" "$from/image" "$from/batch" "$from/scalar" >"$dir/report"
+    reply "$scalar" selection "$dir/parts" "$dir/plan" >"$dir/found"
+    reply "$checks" selector-report "$edits" "$dir/found" "$from/image" "$from/batch" "$from/scalar" >"$dir/report"
 else usage; fi
-"$scalar" pretty "$dir/report"
+reply "$scalar" pretty "$dir/report"
 finished=yes

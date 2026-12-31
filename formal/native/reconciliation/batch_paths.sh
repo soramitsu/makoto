@@ -92,7 +92,7 @@ if [[ $machine ]]; then
     fi
     if [[ $changes ]]; then set -- "$@" --mutations; fi
     # A failure ends the run here and keeps its status.
-    bash "$here/adaptive_rows.sh" "$@"
+    reply bash "$here/adaptive_rows.sh" "$@"
     finished=yes
     exit 0
 fi
@@ -118,27 +118,40 @@ native BATCH_PATHS batch_paths
 paths=$BATCH_PATHS
 z3=${Z3:-z3}
 
-# Run a reader. A silent refusal has the wording of the launcher.
+# Run a reader. A silent refusal has the wording of the launcher. A reader
+# that ends with 0 and says nothing leaves a mark for the controls.
 ask() {
-    if ! "$@" >"$work/answer" 2>"$work/reason" || [[ ! -s $work/answer ]]; then
+    local status=0
+    "$@" >"$work/answer" 2>"$work/reason" || status=$?
+    if [[ $status != 0 || ! -s $work/answer ]]; then
+        if [[ $status == 0 ]]; then : >"$work/silent"; fi
         if [[ -s $work/reason ]]; then cat "$work/reason" >&2; else echo 'invalid Core inputs' >&2; fi
         return 1
     fi
     cat "$work/answer"
 }
+# A control expects a refusal. No answer at all is a broken reader.
+spoken() { [[ ! -e $work/silent ]] || die 'invalid Core inputs'; }
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum <"$1" | cut -c1-64
     else shasum -a 256 <"$1" | cut -c1-64
     fi
 }
 circuit() { native SYMBOLIC_CIRCUIT symbolic_circuit || return 1; ask "$SYMBOLIC_CIRCUIT" "$1" base "$2"; }
-# Check that one count of the paths is the sum of the 256 comparisons.
+# The answer to a complete sum of the 256 comparisons is null.
+whole() {
+    circuit selector "$work/count" >"$work/sum" || return 1
+    [[ $(cat "$work/sum") == null ]] || { say 'invalid Core inputs'; return 1; }
+}
+# Check that one count of the paths is that sum.
 counted() {
     ask "$paths" circuit "$1" "$2" "$3" >"$work/count" || return 1
-    circuit selector "$work/count" >/dev/null || return 1
+    whole
 }
 certificate() {
-    sh "$here/path_evidence.sh" --timeout 120 --problem "$1" "${@:2}"
+    if reply sh "$here/path_evidence.sh" --timeout 120 --problem "$1" "${@:2}" 2>"$work/unproved"; then return; fi
+    if [[ -s $work/unproved ]]; then cat "$work/unproved" >&2; else echo 'proof replay failed' >&2; fi
+    return 1
 }
 
 # Read the answers of Z3 in the order of the paths and stop at the first
@@ -194,9 +207,10 @@ instruction_controls() {
     local body=$1 kind start pc mask label reason status refuted='' malformed=''
     ask "$paths" edits "$body" >"$work/edits" || return 1
     while IFS=$'\t' read -r kind start pc mask label reason <&3; do
-        "$paths" edit "$body" "$pc" "$mask" >"$work/changed" || return 1
+        ask "$paths" edit "$body" "$pc" "$mask" >"$work/changed" || return 1
         status=0
         prove "$work/changed" "$start" >"$work/accepted" 2>"$work/refused" || status=$?
+        spoken || return 1
         case $kind:$status in
             counterexample:0) say "accepted changed instruction: $label"; return 1 ;;
             structural:0) say "accepted malformed instruction: $label"; return 1 ;;
@@ -294,17 +308,19 @@ circuit_controls() {
         if [[ $kind != '=' ]]; then
             printf '%s' "$data" >"$work/graph"
             if circuit "$kind" "$work/graph" >"$work/result" 2>"$work/refused"; then
-                if [[ $kind == words ]]; then data=$("$paths" field "$work/result" 0)
+                if [[ $kind == words ]]; then data=$(ask "$paths" field "$work/result" 0)
                 else data=$(cat "$work/result")
                 fi
-            else data=$("$paths" quote "$work/refused")
+            else
+                spoken
+                data=$(ask "$paths" quote "$work/refused")
             fi
         fi
         printf '%s%s' "$sep" "$data" >>"$work/observed"
         sep=,
     done 3<"$work/observations"
     printf ']' >>"$work/observed"
-    "$paths" operators >"$work/operators"
+    ask "$paths" operators >"$work/operators"
     circuit trace "$work/operators" >"$work/trace"
     result=$(ask "$ADAPTIVE_CHECKS" check "$work/observed" "$work/trace")
     printf '%s\n' "$result"
@@ -315,19 +331,19 @@ row_formula() {
     local name=$1 functions=$2 folder=$3 mode=project n total label receipt sites rejected=''
     certificate_readers
     reader ADAPTIVE_ROWS adaptive_rows
-    "$paths" row >"$work/reference"
+    ask "$paths" row >"$work/reference"
     if [[ $changes ]]; then mode=controls; fi
     ask "$ADAPTIVE_ROWS" "$mode" "$name" "$functions" "$work/reference" >"$work/projection"
     if [[ $changes ]]; then
         # With every symbol bound the gate builder must reduce the whole
         # proposition to a single, fixed literal.
-        "$paths" field "$work/projection" controls >"$work/controls"
-        total=$("$paths" size "$work/controls")
+        ask "$paths" field "$work/projection" controls >"$work/controls"
+        total=$(number "$paths" size "$work/controls")
         for ((n=0;n<total;n++)); do
-            "$paths" field "$work/controls" "$n" >"$work/control"
-            label=$("$paths" field "$work/control" 0)
-            "$paths" field "$work/control" 1 >"$work/before"
-            "$paths" field "$work/control" 2 >"$work/after"
+            ask "$paths" field "$work/controls" "$n" >"$work/control"
+            label=$(ask "$paths" field "$work/control" 0)
+            ask "$paths" field "$work/control" 1 >"$work/before"
+            ask "$paths" field "$work/control" 2 >"$work/after"
             ask "$PATH_FORMULAS" expression "$work/before" >"$work/before.cnf"
             ask "$PATH_FORMULAS" expression "$work/after" >"$work/after.cnf"
             printf 'p cnf 1 2\n1 0\n-1 0\n' | cmp -s - "$work/before.cnf" &&
@@ -335,48 +351,49 @@ row_formula() {
             rejected="$rejected,$label"
         done
     fi
-    "$paths" field "$work/projection" expression >"$work/expression"
+    ask "$paths" field "$work/projection" expression >"$work/expression"
     ask "$PATH_FORMULAS" expression "$work/expression" >"$work/problem.cnf"
     if [[ $solver ]]; then set -- --produce "$folder" --cadical "$solver"; else set -- --replay "$folder"; fi
     certificate "$work/problem.cnf" "$@" >"$work/receipt"
     receipt=$(cat "$work/receipt")
-    sites=$("$paths" field "$work/projection" statements)
+    sites=$(ask "$paths" field "$work/projection" statements)
     printf '[%s,%s,[%s]]' "$receipt" "$sites" "${rejected#,}" >"$work/row"
-    "$paths" spaced "$work/row"
+    ask "$paths" spaced "$work/row"
 }
 
 # Print the count that the linked selector leaves in X8.
 sampled() {
     ask "$paths" sample-circuit "$1" "$work/layout" >"$work/count" || return 1
-    circuit selector "$work/count" >/dev/null || return 1
+    whole || return 1
     ask "$paths" sample "$1" "$work/layout"
 }
 sample_graph() {
     local body=$1 n total fields pc word outcomes='' text
-    total=$("$paths" size "$2")
+    total=$(number "$paths" size "$2")
     [[ $total == 2 ]] || die 'invalid sample request'
-    "$paths" field "$2" 0 >"$work/layout"
-    "$paths" field "$2" 1 >"$work/edits"
+    ask "$paths" field "$2" 0 >"$work/layout"
+    ask "$paths" field "$2" 1 >"$work/edits"
     sampled "$body" >"$work/shared"
     if [[ $changes ]]; then
-        total=$("$paths" size "$work/edits")
+        total=$(number "$paths" size "$work/edits")
         for ((n=0;n<total;n++)); do
-            "$paths" field "$work/edits" "$n" >"$work/edit"
-            fields=$("$paths" size "$work/edit")
+            ask "$paths" field "$work/edits" "$n" >"$work/edit"
+            fields=$(number "$paths" size "$work/edit")
             [[ $fields == 3 ]] || die 'invalid sample request'
-            pc=$("$paths" field "$work/edit" 1)
-            word=$("$paths" field "$work/edit" 2)
-            "$paths" replace "$body" "$pc" "$word" >"$work/changed"
+            pc=$(ask "$paths" field "$work/edit" 1)
+            word=$(ask "$paths" field "$work/edit" 2)
+            ask "$paths" replace "$body" "$pc" "$word" >"$work/changed"
             text=null
             if ! sampled "$work/changed" >/dev/null 2>"$work/refused"; then
-                text=$("$paths" quote "$work/refused")
+                spoken
+                text=$(ask "$paths" quote "$work/refused")
             fi
             outcomes="$outcomes,$text"
         done
     fi
     text=$(cat "$work/shared")
     printf '[%s,[%s]]' "$text" "${outcomes#,}" >"$work/sample"
-    "$paths" spaced "$work/sample"
+    ask "$paths" spaced "$work/sample"
 }
 
 observations() {
@@ -386,11 +403,12 @@ observations() {
     if [[ ${#seconds} -lt 9 && $seconds != -* ]]; then timeout=$((10#$seconds*1000)); fi
     prove "$body" all >"$work/proved" || exit 1
     version=$("$z3" -version | awk '{ print $3 }')
-    part=$("$paths" report "$body" "$version")
+    [[ $version =~ ^[0-9]+([.][0-9]+)+$ ]] || die 'invalid solver version'
+    part=$(ask "$paths" report "$body" "$version")
     # The report counts the queries again. Z3 must have refuted as many.
     printf '%s' "$part" >"$work/batch"
     proved=$(cat "$work/proved")
-    reported=$("$paths" field "$work/batch" unsat)
+    reported=$(number "$paths" field "$work/batch" unsat)
     [[ $proved == "$reported" ]] || die 'different query count'
     printf '{"batch":%s' "$part" >"$work/observed"
     if [[ $changes ]]; then
@@ -404,7 +422,7 @@ observations() {
         printf ',"lrat":%s' "$part" >>"$work/observed"
     fi
     printf '}' >>"$work/observed"
-    "$paths" spaced "$work/observed"
+    ask "$paths" spaced "$work/observed"
 }
 
 case $command in
@@ -422,13 +440,13 @@ case $command in
         found=$(digest "$pins")
         [[ $found == 13b81faf4fec2db64c150ccc876f300b9ffdde036918b2ca7847330388659cb7 ]] ||
             die 'changed adaptive caller pins'
-        "$paths" field "$pins" bodies >"$work/bodies"
-        bash "$here/batch_image.sh" body "$image" >"$work/body"
+        ask "$paths" field "$pins" bodies >"$work/bodies"
+        reply bash "$here/batch_image.sh" body "$image" >"$work/body"
         found=$(digest "$work/body")
         [[ ${#found} == 64 ]] && grep -Fq "\"$found\"" "$work/bodies" || die 'wrong body'
         certificate_readers
         if [[ $create ]]; then mkdir "$evidence"; fi
         lrat_audit "$work/body" "$evidence" >"$work/audit" || exit 1
-        "$paths" indented "$work/audit" ;;
+        ask "$paths" indented "$work/audit" ;;
 esac
 finished=yes

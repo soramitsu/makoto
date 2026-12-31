@@ -104,11 +104,22 @@ for bad in "" "body" "other $tmp/original" "relink $tmp/original" "frame $tmp/or
     bash "$host" $bad >"$tmp/out" 2>"$tmp/reason" || status=$?
     [[ $status == 2 && ! -s $tmp/out ]] || { echo "accepted command $bad" >&2; exit 1; }
 done
+# No reader call may pass without an answer. The host uses <( ), so only
+# bash can run it.
+. "$dir/../batch_paths/silent.sh"
+( # The wrappers take the names of the readers inside this subshell only.
+    dir=$tmp
+    for name in MACHO_IMAGE TIMED_CLOSURE BATCH_ADAPTER; do quiet "$name" "${!name}"; done
+    export MACHO_IMAGE=$dir/quiet/MACHO_IMAGE TIMED_CLOSURE=$dir/quiet/TIMED_CLOSURE BATCH_ADAPTER=$dir/quiet/BATCH_ADAPTER
+    for mode in entry frame adapter adapter-controls calls lift lift-controls; do silent bash . "$host" "$mode" "$tmp/original"; done
+    silent bash . "$host" relink "$tmp/original" "$tmp/original"
+    [[ $(silenced) == 48 ]]
+)
 # A grouped batch has no frame of its own. The two extractions of its body
 # must agree, even if the reader returns other bytes for the text.
 cat >"$tmp/closure" <<'S'
 #!/bin/sh
-case $1 in frame) echo 0 ;; grouped-frame) echo 1088 ;; *) exec "$CLOSURE" "$@" ;; esac
+case $1 in frame) echo 0 ;; grouped-frame) printf %s "$DEPTH" ;; *) exec "$CLOSURE" "$@" ;; esac
 S
 cat >"$tmp/reader" <<'S'
 #!/bin/sh
@@ -116,10 +127,12 @@ cat >"$tmp/reader" <<'S'
 if [ "$1" = text ] && [ "$LONGER" = yes ]; then printf '\0\0\0\0'; fi
 S
 chmod +x "$tmp/closure" "$tmp/reader"
-export CLOSURE=$TIMED_CLOSURE READER=$MACHO_IMAGE LONGER=no
+export CLOSURE=$TIMED_CLOSURE READER=$MACHO_IMAGE LONGER=no DEPTH=1088
 TIMED_CLOSURE=$tmp/closure MACHO_IMAGE=$tmp/reader
-[[ $(bash "$host" frame "$tmp/original") == 1088 ]]
+printf 1088 | cmp - <(bash "$host" frame "$tmp/original")
 LONGER=yes
 refuse 'different grouped fallback' frame "$tmp/original"
+LONGER=no
+for DEPTH in '' 1088x; do refuse 'invalid Core inputs' frame "$tmp/original"; done
 echo "$count linked images: every body, frame, adapter, closure and relink matches"
 finished=yes

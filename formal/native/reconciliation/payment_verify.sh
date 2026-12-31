@@ -63,9 +63,9 @@ export BATCH_RELEASE=${BATCH_RELEASE:-$(build_reader batch_release)}
 export MACHO_IMAGE=${MACHO_IMAGE:-$(build_reader image)}
 export TIMED_CLOSURE=${TIMED_CLOSURE:-$(build_reader timed_closure)}
 export BATCH_ADAPTER=${BATCH_ADAPTER:-$(build_reader batch_adapter)}
-run() { "$links" "study-$1" "$variant" "$work"; }
-observe() { ADAPTIVE_RELEASE="$archive_reader" bash "$here/adaptive_rows.sh" "$machine" "$@"; }
-clocks() { benchmark payment_first --observations "$@"; }
+run() { reply "$links" "study-$1" "$variant" "$work"; }
+observe() { ADAPTIVE_RELEASE="$archive_reader" reply bash "$here/adaptive_rows.sh" "$machine" "$@"; }
+clocks() { reply benchmark payment_first --observations "$@"; }
 cp "$here/payment_links/study.json" "$work/study.json"
 run tools >"$work/prior"
 read -r prior <"$work/prior"
@@ -83,15 +83,15 @@ else
 fi
 if [[ $prior != valid-first ]]; then observe --accepted "$prior" >"$work/parent"; fi
 src=package/target/release/niue_fee_reconciliation
-"$archive_reader" goals "$machine/$prior/$src.ofuda" "$machine/$variant/$src.ofuda" >"$work/goals"
+reply "$archive_reader" goals "$machine/$prior/$src.ofuda" "$machine/$variant/$src.ofuda" >"$work/goals"
 
 # Work exclusively from the private image snapshots. The independent
 # benchmark also checks the complete measured inputs before comparison.
 echo '["*_4main6corpus10ref_record","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/keys"
 echo '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/wrapper"
 snapshot() {
-    "$TIMED_CLOSURE" caller-file "$1/measure" >"$2.measure"
-    "$MACHO_IMAGE" code "$2.measure" "$work/keys" >"$2.code"
+    reply "$TIMED_CLOSURE" caller-file "$1/measure" >"$2.measure"
+    reply "$MACHO_IMAGE" code "$2.measure" "$work/keys" >"$2.code"
 }
 for kind in chain slices; do
     folder=$work/$kind
@@ -99,14 +99,14 @@ for kind in chain slices; do
     snapshot "$previous/$kind" "$folder/previous"
     snapshot "$candidate/$kind" "$folder/current"
     if [[ $peer ]]; then
-        "$MACHO_IMAGE" relink "$folder/current.measure" "$peer/$kind/measure" "$work/wrapper" >"$folder/repeat"
+        reply "$MACHO_IMAGE" relink "$folder/current.measure" "$peer/$kind/measure" "$work/wrapper" >"$folder/repeat"
     fi
     if [[ $other ]]; then
         snapshot "$other/$kind" "$folder/other"
         clocks image "$prior" "$other/$kind" >"$folder/other.pin"
         clocks image "$variant" "$candidate/$kind" >"$folder/current.pin"
         for side in current other; do
-            "$MACHO_IMAGE" index "$folder/$side.measure" >"$folder/$side.index"
+            reply "$MACHO_IMAGE" index "$folder/$side.measure" >"$folder/$side.index"
         done
     fi
 done
@@ -116,24 +116,24 @@ run body >"$work/body"
 # call, panic handler, frame and pinned 989-instruction body.
 packet() {
     local key=$1 file=$2 start target
-    "$MACHO_IMAGE" index "$file" >"$work/index"
-    "$TIMED_CLOSURE" caller-select "$file" "$work/index" >"$work/select"
-    "$MACHO_IMAGE" code "$file" "$work/select" >"$work/code"
-    "$TIMED_CLOSURE" caller-extract "$file" "$work/code" "$work/$key.pin" >"$work/$key.packet"
+    reply "$MACHO_IMAGE" index "$file" >"$work/index"
+    reply "$TIMED_CLOSURE" caller-select "$file" "$work/index" >"$work/select"
+    reply "$MACHO_IMAGE" code "$file" "$work/select" >"$work/code"
+    reply "$TIMED_CLOSURE" caller-extract "$file" "$work/code" "$work/$key.pin" >"$work/$key.packet"
     if [[ $key == base ]]; then return; fi
-    "$TIMED_CLOSURE" caller-bridge "$work/$key.packet" >"$work/bridge"
-    "$TIMED_CLOSURE" caller-addresses "$work/$key.packet" >"$work/addresses"
+    reply "$TIMED_CLOSURE" caller-bridge "$work/$key.packet" >"$work/bridge"
+    reply "$TIMED_CLOSURE" caller-addresses "$work/$key.packet" >"$work/addresses"
     read -r start target <"$work/addresses"
-    "$BATCH_ADAPTER" project "$start" "$target" "$work/bridge" >"$work/$key.project"
-    "$BATCH_ADAPTER" controls "$start" "$target" "$work/bridge" >"$work/edits"
+    reply "$BATCH_ADAPTER" project "$start" "$target" "$work/bridge" >"$work/$key.project"
+    reply "$BATCH_ADAPTER" controls "$start" "$target" "$work/bridge" >"$work/edits"
     {
         printf '['; cat "$work/$key.packet"; printf ','; cat "$work/base.packet"
         printf ','; cat "$work/edits"; printf ']'
     } >"$work/control"
-    "$TIMED_CLOSURE" caller-controls "$work/control" >"$work/$key.controls"
+    reply "$TIMED_CLOSURE" caller-controls "$work/control" >"$work/$key.controls"
 }
-"$TIMED_CLOSURE" caller-fixture "$here/timed_closure/caller-links.json" 0 >"$work/base.pin"
-"$TIMED_CLOSURE" caller-file "$study/base/measure" >"$work/base.measure"
+reply "$TIMED_CLOSURE" caller-fixture "$here/timed_closure/caller-links.json" 0 >"$work/base.pin"
+reply "$TIMED_CLOSURE" caller-file "$study/base/measure" >"$work/base.measure"
 packet base "$work/base.measure"
 for side in previous current; do
     run "$side" >"$work/$side.pin"
@@ -142,12 +142,12 @@ done
 {
     printf '['; cat "$work/current.packet"; printf ','; cat "$work/previous.packet"; printf ']'
 } >"$work/group"
-"$TIMED_CLOSURE" caller-source "$work/group" "$here" >"$work/AdaptiveCaller.lean"
-sh "$here/timed_closure/replay.sh" "$work/AdaptiveCaller.lean" "$lean" "$TIMED_CLOSURE" 0 >"$work/lean"
+reply "$TIMED_CLOSURE" caller-source "$work/group" "$here" >"$work/AdaptiveCaller.lean"
+reply sh "$here/timed_closure/replay.sh" "$work/AdaptiveCaller.lean" "$lean" "$TIMED_CLOSURE" 0 >"$work/lean"
 
 root=$machine/$variant
-bash "$here/adaptive_replay.sh" source "$root" "$tools" >"$work/replay"
-bash "$here/batch_paths.sh" --observations "$work/body" --timeout "$timeout" \
+reply bash "$here/adaptive_replay.sh" source "$root" "$tools" >"$work/replay"
+reply bash "$here/batch_paths.sh" --observations "$work/body" --timeout "$timeout" \
     --mutations --lrat "$root/lrat" >"$work/symbolic"
 observe --row "$variant" --mutations >"$work/core_row"
 if [[ $direct ]]; then
@@ -162,13 +162,11 @@ else
 fi
 run delta >"$work/identity"
 read -r identity <"$work/identity"
-"$archive_reader" shared "$delta/delta-run/$src" "$root/$src" "$identity" >"$work/shared_core"
+reply "$archive_reader" shared "$delta/delta-run/$src" "$root/$src" "$identity" >"$work/shared_core"
 for kind in slices chain; do
-    bash "$here/adaptive_replay.sh" relink "$candidate/$kind" >"$work/$kind/relink"
+    reply bash "$here/adaptive_replay.sh" relink "$candidate/$kind" >"$work/$kind/relink"
 done
 run report >"$work/report"
+if [[ $gate ]]; then reply "$links" faster "$work/report" >"$work/gate"; fi
 cat "$work/report"
-if [[ $gate ]]; then
-    "$links" faster "$work/report" >"$work/gate"
-    [[ $(cat "$work/gate") == true ]] || exit 2
-fi
+if [[ $gate ]]; then [[ $(cat "$work/gate") == true ]] || exit 2; fi

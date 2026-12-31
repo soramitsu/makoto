@@ -15,4 +15,4 @@ Run the test from the root with a Makoto compiler from this checkout. It needs n
 KAMOTSU=kamotsu sh formal/native/reconciliation/archive_replay/test.sh
 ```
 
-`cases.tsv` in the fixture lists the recorded requests: the exit status, the expected document and the arguments. `@N` names a document. The requests come from runs in which the retired Python host and this one gave the same report or the same refusal on stand-in archives. The archives of the recorded qualifications are not in this repository, so the test does not replay a real proof.
+`cases.tsv` in the fixture lists the recorded requests: the exit status, the expected document and the arguments. `@N` names a document. The requests come from runs in which the retired Python host and this one gave the same report or the same refusal on stand-in archives. The archives of the recorded qualifications are not in this repository, so the test does not replay a real proof. The test also [silences](../batch_paths/silent.sh) the calls of the host one at a time, for the controls of `bridge` and for single steps of the replay. A call without an answer must stop the host.

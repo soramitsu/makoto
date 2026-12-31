@@ -93,19 +93,33 @@ reader ARCHIVE_REPLAY archive_replay
 reader PROOF_SERIES proof_series
 check=archive_check
 # A value of the wrong type or a missing member has no text of its own.
+# A check without an answer is refused too. Only a text can be empty, and
+# then its JSON form says so.
 archive_check() {
-    if "$ARCHIVE_REPLAY" "$@" 2>"$work/refusal"; then return; fi
+    if "$ARCHIVE_REPLAY" "$@" >"$work/told" 2>"$work/refusal"; then
+        if [[ ! -s $work/told && $1 == text ]]; then
+            if "$ARCHIVE_REPLAY" select "$2" "$3" >"$work/told" 2>"$work/refusal" &&
+                [[ $(cat "$work/told") == '""' ]]; then return 0; fi
+            : >"$work/told"
+        fi
+        if [[ -s $work/told ]]; then cat "$work/told"; return; fi
+    fi
     if [[ -s $work/refusal ]]; then cat "$work/refusal" >&2; else echo 'invalid archive data' >&2; fi
     return 1
 }
 
-# Run a host and give its own refusal, or a fixed one when it is silent.
+# Give the refusal of a host, or a fixed one when it is silent.
+failed() {
+    if [[ -s $work/guard ]]; then cat "$work/guard" >&2; else echo "$1" >&2; fi
+    return 1
+}
+# Run a host. Its report cannot be empty.
 guard() {
     local reason=$1
     shift
-    if "$@" 2>"$work/guard"; then return; fi
-    if [[ -s $work/guard ]]; then cat "$work/guard" >&2; else echo "$reason" >&2; fi
-    return 1
+    if "$@" >"$work/guarded" 2>"$work/guard" && [[ -s $work/guarded ]]; then cat "$work/guarded"
+    else failed "$reason"
+    fi
 }
 # Run a native reader. A silent refusal has the wording of the launcher.
 ask() {
@@ -122,7 +136,19 @@ compare() {
     same "$1" "$work/pretty" "changed data in $(basename "$1")"
 }
 value() { "$check" select "$1" "$2"; }
-size() { "$check" size "$1" "$2"; }
+size() {
+    local total
+    total=$("$check" size "$1" "$2") || return 1
+    [[ $total =~ ^[0-9]+$ ]] || { echo 'invalid archive data' >&2; return 1; }
+    echo "$total"
+}
+# Some checks only confirm how many things they compared.
+agreed() {
+    local count=$1 told
+    shift
+    told=$("$check" "$@") || return 1
+    [[ $told == "$count" ]] || { echo 'invalid archive data' >&2; return 1; }
+}
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum <"$1" | cut -c1-64
     else shasum -a 256 <"$1" | cut -c1-64
@@ -174,7 +200,11 @@ generated() {
     image_readers "$at" no
     set -- --emit --stage "$at" --archive "$previous" --output "$dest"
     if [[ $image ]]; then set -- "$@" --image "$image"; fi
-    guard 'invalid proof observations' bash "$here/projection_verify.sh" "$@" >/dev/null
+    # This host has no report. It writes two files.
+    if ! bash "$here/projection_verify.sh" "$@" >/dev/null 2>"$work/guard" ||
+        [[ ! -s $dest/sources || ! -s $dest/machine ]]; then
+        failed 'invalid proof observations'
+    fi
 }
 proof_record() {
     local at=$1 previous=$2 out=$3 dir=$4
@@ -252,7 +282,7 @@ seed_observation() {
 # The projection study keeps its own reader next to the benchmark.
 study() {
     local root=$1 prior=$2 fresh=$3 dir=$4
-    "${PYTHON:-python3.12}" -OB "$bench/projection.py" --run "$root/seeded/capture/stack/$run" \
+    reply "${PYTHON:-python3.12}" -OB "$bench/projection.py" --run "$root/seeded/capture/stack/$run" \
         --replay "$root/study" --pairs 40 >"$dir/replayed"
     tail -n +2 "$dir/replayed" >"$dir/clocks"
     value "$prior" /observation >"$dir/source"
@@ -265,7 +295,7 @@ study() {
 boundary_observation() {
     local previous=$1 seen=$2 out=$3
     inventory "$seen" >"$work/seen"
-    "$check" files "$work/seen" >/dev/null
+    agreed 3 files "$work/seen"
     observer boundary "$previous/seeded/capture/stack/$run" --expected >"$work/expected"
     "$check" pretty "$work/expected" >"$work/pretty"
     same "$seen/allocation.json" "$work/pretty" 'changed allocation report'
@@ -306,7 +336,7 @@ bridge_observation() {
     "$check" pretty "$work/calls" >"$work/pretty"
     same "$root/bridge.json" "$work/pretty" 'changed bridge report'
     if [[ $fresh ]]; then same "$fresh" "$root/bridge.json" 'different compiled observation'; fi
-    "$check" relocations "$work/calls" "$machine" >/dev/null
+    agreed 1 relocations "$work/calls" "$machine"
     observer bridge "$source" --report "$root/bridge.json" --labels >"$work/labels"
     # An argument or a comparison would lose the status of a substitution.
     hash=$(digest "$root/bridge.json")
@@ -368,7 +398,7 @@ qualify() {
             if [[ $stage == refill ]]; then supplied=$replay; else supplied=$generator; fi
             refill_observation "$previous" "$dir/machine" "$folder/replay.json" "$supplied" >"$dir/observed" ;;
         push)
-            "$check" helper "$dir/machine" "$previous/proof/boundary-report.json" >/dev/null
+            agreed 4 helper "$dir/machine" "$previous/proof/boundary-report.json"
             push_observation "$previous" "$dir/machine" "$folder/push.json" "$replay" >"$dir/observed" ;;
         bridge) bridge_observation "$folder" "$dir/machine" "$compiled" >"$dir/observed" ;;
         lifetime) lifetime_observation "$folder" "$drops" >"$dir/observed" ;;

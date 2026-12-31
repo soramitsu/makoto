@@ -49,4 +49,6 @@ fixture is a small ARM64 library with the modeled closure of the
 [adapter test](../batch_adapter/test.sh), a batch with a recognized frame, one
 fallback function and an assertion handler. `arm.py` recorded each digest and
 each refusal in the test from the same bytes. The grouped frame needs the
-pinned grouped batch, so the test covers its refusal only.
+pinned grouped batch, so the test covers its refusal only. Every mode is also
+run with one reader call after another [silenced](../batch_paths/silent.sh),
+and none of these runs may succeed.

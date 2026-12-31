@@ -18,6 +18,9 @@ Set `MAKOTO_DRIVER` to the [self-hosted driver](../../selfhost.sh) and `KAMOTSU`
 
 ```sh
 bash formal/native/reconciliation/batch_paths/test.sh
+bash formal/native/reconciliation/batch_paths/callers_test.sh
 ```
 
 The test runs without an archive. Its three bodies were written by hand for the three layouts. They are not the measured batches, whose certificates are in the machine archives. `cases.json` has the digests and refusals that the Python engine gave for these bodies and for 68 changed copies. The engine ran with every check in place. Copies that made it fail with an error of Python or Z3 are not in it, because this port refuses them with its own text. A small stand-in for the solver checks how the host reads each kind of answer. If Z3 is present, the test also proves the 90 questions of one body and its 19 changes.
+
+A program that ends with status 0 but prints nothing has not answered, and a host must refuse it. [`silent.sh`](silent.sh) silences the calls of a host one at a time. The second test does this for [`adaptive_rows.sh`](../adaptive_rows.sh), [`adaptive_verify.sh`](../adaptive_verify.sh) and [`payment_verify.sh`](../payment_verify.sh) with a stand-in for every program, so it needs no build and no archive. The two RUP readers and `path_controls inventory` answer by their status only. Silence is their normal success.

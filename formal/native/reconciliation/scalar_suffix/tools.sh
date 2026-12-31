@@ -25,6 +25,23 @@ tool() {
     echo "$dir/tools/$1/target/debug/$1"
 }
 
+# A program that ends with status 0 but prints nothing has not answered.
+answered() { test -s "$1" || { echo 'invalid Core inputs' >&2; return 1; }; }
+# Pass on the answer of one program. The status of a failed one is kept.
+reply() {
+    held=$(mktemp "$dir/reply.XXXXXXXX") || return 1
+    "$@" >"$held" || return
+    answered "$held" && cat "$held" && rm -f "$held"
+}
+
+# Let the proof code ask Z3. A failure without a text gets one. The caller
+# also sets z3 and scalar and defines stop.
+solved() {
+    if sh "$here/../solver_terms/run.sh" "$z3" "$scalar" "$@" 2>"$dir/said"; then return; fi
+    if test -s "$dir/said"; then cat "$dir/said" >&2; exit 1; fi
+    stop 'incomplete scalar check'
+}
+
 # The refusal of the sum in fragment N, or nothing.
 summed() {
     judged=$(cat "$1.state") || return 1
@@ -33,6 +50,7 @@ summed() {
         head -n 1 "$dir/said" | grep . || echo 'invalid Core inputs'
         return
     fi
+    answered "$dir/order" || return 1
     if ! cmp -s "$1.order" "$dir/order" || test "$judged" = pairs; then echo 'different selector order'; return; fi
     if test "$judged" != whole; then echo 'wrong selector contribution'; fi
 }

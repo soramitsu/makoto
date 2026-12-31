@@ -93,5 +93,44 @@ for words in '' '--kind chain' '--image x' '--kind other --image x' '--controls 
     test "$status" = 2
     test ! -s "$dir/out"
 done
-echo 'Checked 36 observations, 3 reports with 31 edits and 12 changed words.'
+
+# No call of a reader or of Z3 may pass without an answer. The functions
+# of an image come from stand-ins, which return the ledger.
+. "$here/../batch_paths/silent.sh"
+echo '4295248336 4295252432 slices' >"$work/place"
+quiet Z3 "$(command -v "${Z3:-z3}")"
+quiet VECTOR_CHECKS "$VECTOR_CHECKS"
+quiet SUFFIX_RESULTS "$SUFFIX_RESULTS"
+quiet PATH_SCHEDULE "$PATH_SCHEDULE"
+cat >"$dir/bodies" <<S
+#!/bin/sh
+case \$1 in
+    bodies) echo '4295248336 4295252432'; cat "$work/batch" "$work/scalar" ;;
+    text-size) echo 7796 ;;
+    *) exec "$SCALAR_SUFFIX" "\$@" ;;
+esac
+S
+printf '%s\n' '#!/bin/sh' "if [ \"\$2\" = retained ]; then cat \"\$3\"; else exec \"$VECTOR_PATHS\" \"\$@\"; fi" >"$dir/access"
+printf '%s\n' '#!/bin/sh' 'echo "[]"' >"$dir/image"
+printf '%s\n' '#!/bin/sh' 'echo 1088' >"$dir/frame"
+chmod +x "$dir/bodies" "$dir/access" "$dir/image" "$dir/frame"
+quiet SCALAR_SUFFIX "$dir/bodies"
+quiet VECTOR_PATHS "$dir/access"
+quiet MACHO_IMAGE "$dir/image"
+quiet TIMED_CLOSURE "$dir/frame"
+quiet IMAGE_FIELDS "$dir/image"
+export Z3="$dir/quiet/Z3" SCALAR_SUFFIX="$dir/quiet/SCALAR_SUFFIX" VECTOR_PATHS="$dir/quiet/VECTOR_PATHS"
+export VECTOR_CHECKS="$dir/quiet/VECTOR_CHECKS" SUFFIX_RESULTS="$dir/quiet/SUFFIX_RESULTS"
+export PATH_SCHEDULE="$dir/quiet/PATH_SCHEDULE" MACHO_IMAGE="$dir/quiet/MACHO_IMAGE"
+export TIMED_CLOSURE="$dir/quiet/TIMED_CLOSURE" IMAGE_FIELDS="$dir/quiet/IMAGE_FIELDS"
+silent 'sh bash' . "$here/check.sh" access "$work" --mutations
+silent 'sh bash' . "$here/check.sh" result "$work"
+silent 'sh bash' . "$here/check.sh" selector "$work" --mutations
+silent 'sh bash' . "$host" --image "$dir/code" --kind slices
+mkdir -p "$dir/root/chain" "$dir/root/slices"
+cp "$dir/code" "$dir/root/chain/measure"
+cp "$dir/code" "$dir/root/slices/measure"
+silent 'sh bash' ' (retained|check) ' "$host" --controls "$dir/root"
+for suite in '' --result --selector; do silent 'sh bash' ' 1$' "$host" $suite --controls; done
+echo "Checked 36 observations, 3 reports with 31 edits, 12 changed words and $(silenced) silent calls."
 finished=yes

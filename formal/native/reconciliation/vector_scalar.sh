@@ -46,8 +46,8 @@ if test -n "$root"; then
     for kind in chain slices; do
         sh "$0" --image "$root/$kind/measure" --kind "$kind" --mutations >"$dir/$kind"
     done
-    "$scalar" retained "$dir/chain" "$dir/slices" >"$dir/observed"
-    "$paths" check retained "$dir/observed"
+    reply "$scalar" retained "$dir/chain" "$dir/slices" >"$dir/observed"
+    reply "$paths" check retained "$dir/observed"
     echo
     finished=yes
     exit 0
@@ -60,18 +60,18 @@ if test -n "$controls"; then
     if test "$suite" = access; then
         reader=${VECTOR_PATHS:-$(tool vector_paths)}
         name=scalar
-        "$reader" fixture scalar "$near/vector_paths/fixtures/scalar.hex" >"$dir/code"
+        reply "$reader" fixture scalar "$near/vector_paths/fixtures/scalar.hex" >"$dir/code"
     else
         reader=${VECTOR_CHECKS:-$(tool vector_checks)}
         name=$suite
     fi
     if test "$suite" = result; then
         results=${SUFFIX_RESULTS:-$(tool suffix_results)}
-        "$results" controls >"$dir/plan"
+        reply "$results" controls >"$dir/plan"
     fi
-    "$reader" requests "$name" >"$dir/requests"
+    reply "$reader" requests "$name" >"$dir/requests"
     mkdir "$dir/parts"
-    sh "$here/../solver_terms/run.sh" "$z3" "$scalar" observe "$dir/parts" "$name" "$dir/requests" "$dir/code" "$dir/plan"
+    solved observe "$dir/parts" "$name" "$dir/requests" "$dir/code" "$dir/plan"
     # A sum of the sampler is a fragment that path_schedule judges.
     if test "$suite" = selector; then schedule=${PATH_SCHEDULE:-$(tool path_schedule)}; fi
     before='['
@@ -86,7 +86,7 @@ if test -n "$controls"; then
         esac
     done <"$dir/parts/0.rows" >"$dir/observed"
     printf ']' >>"$dir/observed"
-    "$reader" check "$name" "$dir/observed"
+    reply "$reader" check "$name" "$dir/observed"
     echo
     finished=yes
     exit 0
@@ -99,8 +99,8 @@ test "$(wc -c <"$dir/image")" -le 1048576 || stop 'grouped image'
 images=${MACHO_IMAGE:-$(tool image)}
 # Each name is a suffix that one symbol of the image must have.
 printf '%s\n' '["*_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","*_mk_fn7"]' >"$dir/names"
-"$images" code "$dir/image" "$dir/names" >"$dir/selected"
-"$scalar" bodies "$kind" "$dir/selected" >"$dir/bodies"
+reply "$images" code "$dir/image" "$dir/names" >"$dir/selected"
+reply "$scalar" bodies "$kind" "$dir/selected" >"$dir/bodies"
 read -r start base <"$dir/bodies"
 tail -c "+$(($(head -n 1 "$dir/bodies" | wc -c)+1))" "$dir/bodies" >"$dir/linked"
 head -c 1688 "$dir/linked" >"$dir/batch"
@@ -108,9 +108,9 @@ tail -c +1689 "$dir/linked" >"$dir/scalar"
 frames=${TIMED_CLOSURE:-$(tool timed_closure)}
 depth=$("$frames" grouped-frame "$dir/batch" "$dir/scalar" "$start" "$base")
 fields=${IMAGE_FIELDS:-$(tool image_fields)}
-"$images" index "$dir/image" >"$dir/index"
-size=$("$scalar" text-size "$dir/index")
-"$fields" grouped "$size" "$dir/image" >"$dir/layout"
+reply "$images" index "$dir/image" >"$dir/index"
+size=$(reply "$scalar" text-size "$dir/index")
+reply "$fields" grouped "$size" "$dir/image" >"$dir/layout"
 test "$depth" = 1088 || stop 'wrong joint frame'
 echo "$start $base $kind" >"$dir/place"
 if test -n "$edits"; then sh "$here/check.sh" "$suite" "$dir" "$edits"; else sh "$here/check.sh" "$suite" "$dir"; fi

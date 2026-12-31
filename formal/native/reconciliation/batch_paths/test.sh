@@ -153,7 +153,16 @@ printf '#!/bin/sh\ncat "$2"\n' >"$linked/batch_image.sh"
 printf '#!/bin/sh\necho %s\n' "'[\"cnf\",\"lrat\"]'" >"$linked/path_evidence.sh"
 cat >"$dir/forms" <<'S'
 #!/bin/sh
-if [ "$1" = path ]; then cat "$2"; else echo '{"certificates":[]}'; fi
+case $1 in
+    path) cat "$2" ;;
+    expression)
+        case $(cat "$2") in
+            '"before"') printf 'p cnf 1 2\n1 0\n-1 0\n' ;;
+            '"after"') printf 'p cnf 1 2\n1 0\n1 0\n' ;;
+            *) echo row ;;
+        esac ;;
+    *) echo '{"certificates":[]}' ;;
+esac
 S
 # The reader itself, with a chosen fault.
 cat >"$dir/reader" <<'S'
@@ -221,6 +230,40 @@ refuse 'incomplete solver answers' prove fewer
 head -c 3952 "$dir/payment" >"$dir/short"
 refuse 'unexpected batch size' bash "$host" --observations "$dir/short"
 refuse 'invalid solver timeout' bash "$host" --observations "$dir/payment" --timeout 0
+
+# No call of a reader, a host or the solver may pass without an answer.
+. "$here/silent.sh"
+printf '#!/bin/sh\necho %s\n' "'"'{"controls":[["edit","before","after"]],"expression":"row","statements":3}'"'" >"$dir/model"
+chmod +x "$dir/model"
+(
+    for name in BATCH_PATHS SYMBOLIC_CIRCUIT ADAPTIVE_CHECKS; do quiet "$name" "${!name}"; done
+    quiet Z3 "$dir/solver"
+    quiet PATH_FORMULAS "$dir/forms"
+    quiet ADAPTIVE_ROWS "$dir/model"
+    for name in BATCH_PATHS SYMBOLIC_CIRCUIT ADAPTIVE_CHECKS Z3 PATH_FORMULAS ADAPTIVE_ROWS; do
+        export "$name=$dir/quiet/$name"
+    done
+    # The two certificate readers and the inventory answer by status only.
+    export ANSWER=unsat PATH_CONTROLS=true MAKOTO_RUP_CHECK=true PATH_ENTER=true MAKOTO_STREAM_RUP=true
+    for name in batch_image path_evidence; do
+        mv "$linked/$name.sh" "$dir/$name"
+        chmod +x "$dir/$name"
+        quiet "$name" "$dir/$name"
+        cp "$dir/quiet/$name" "$linked/$name.sh"
+    done
+    printf '#!/bin/sh\necho rows\n' >"$dir/row-report"
+    chmod +x "$dir/row-report"
+    quiet adaptive_rows "$dir/row-report"
+    cp "$dir/quiet/adaptive_rows" "$rows/adaptive_rows.sh"
+    jq -c '.[1]|=.[:1]' "$dir/layout" >"$dir/request"
+    silent 'sh bash' . "$host" --observations "$dir/payment"
+    silent 'sh bash' . "$host" --sample-graph "$dir/payment" "$dir/request" --mutations
+    silent 'sh bash' ' 1$' "$host" --circuit-controls
+    silent 'sh bash' '( 1|path_evidence .* 2)$' "$linked/batch_paths.sh" --image "$dir/payment" --replay "$dir/evidence" --mutations
+    silent 'sh bash' . "$linked/batch_paths.sh" --row-formula adaptive "$dir/payment" "$dir/evidence" --mutations
+    silent 'sh bash' . "$rows/batch_paths.sh" --machine "$dir/a machine" --replay "$dir/a proof"
+)
+echo "$(silenced) silent calls refused"
 
 if command -v "${Z3:-z3}" >/dev/null; then
     bash "$host" --observations "$dir/payment" --mutations >"$dir/proof"
