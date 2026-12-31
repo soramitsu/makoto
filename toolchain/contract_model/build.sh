@@ -9,7 +9,7 @@ case $2 in /*) out=$2 ;; *) out=$PWD/$2 ;; esac
 cd "$root"
 modules="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs
     toolchain/image/image toolchain/image/core_ids"
-for m in work walk model same blocks state scalar control loops; do modules="$modules toolchain/contract_model/cm_$m"; done
+for m in work walk model same blocks state scalar control loops reservations fusion; do modules="$modules toolchain/contract_model/cm_$m"; done
 # The module paths have no spaces.
 # shellcheck disable=SC2086
 sh toolchain/build-tool.sh "$compiler" toolchain/contract_model/main.mkt "$out" --std "bytes decimal json sha256

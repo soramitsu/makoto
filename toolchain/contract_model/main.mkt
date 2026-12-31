@@ -258,6 +258,39 @@ fn loops(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
     Some(())
 }
 
+fn fusion_sites(m: &cm_fusion::Fusion) uses io {
+    print_bytes(b"[");
+    for i in 0usize..m.rewrites.len() {
+        if i > 0 { print_bytes(b","); }
+        let r = m.rewrites[i];
+        let cells = [r.function,r.first_loop,r.depth,r.levels,r.loops,r.accumulators,r.dependencies,r.bounds_checks,r.array_limit];
+        row(&cells);
+    }
+    print_bytes(b"]");
+}
+
+// `way` is 0 for loops alone, 1 without the reservations that cannot fail
+// and 2 without any reservation.
+fn fused(w: &mut Work, p: &Image, root: u64, way: u64) -> Option<cm_fusion::Fusion> uses alloc {
+    if way == 1 { return cm_fusion::with_failures(&mut w,&p,root); }
+    cm_fusion::model(&mut w,&p,root,way == 2)
+}
+
+fn fusion(w: &mut Work, p: &Image, a: u64, b: u64, way: u64) -> Option<()> uses alloc,io {
+    let x = fused(&mut w,&p,a,way)?;
+    let y = fused(&mut w,&p,b,way)?;
+    aligned(&w,&x.control.skeleton,&y.control.skeleton,&x.control.functions,&y.control.functions,true);
+    count(b" guards ",x.control.return_guards+y.control.return_guards);
+    count(b" reservations ",x.reservations);
+    count(b"/",y.reservations);
+    print_bytes(b" sites [");
+    fusion_sites(&x);
+    print_bytes(b",");
+    fusion_sites(&y);
+    print_bytes(b"]");
+    Some(())
+}
+
 fn compare(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
     print_bytes(b"state ");
     let state_done = state(&mut w,&p,a,b);
@@ -271,6 +304,15 @@ fn compare(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io 
     print_bytes(b"loop ");
     let loops_done = loops(&mut w,&p,a,b);
     match loops_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"fusion ");
+    let fusion_done = fusion(&mut w,&p,a,b,0);
+    match fusion_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"failures ");
+    let failures_done = fusion(&mut w,&p,a,b,1);
+    match failures_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"successful ");
+    let successful_done = fusion(&mut w,&p,a,b,2);
+    match successful_done { Some(_) => { println(); }, None => { refusal(&w); }, }
     Some(())
 }
 
@@ -297,7 +339,14 @@ fn run() -> Option<()> uses alloc,env,fs,io {
     let digest = shared || equal(&mode,b"digest") || equal(&mode,b"vector-digest");
     let vector = equal(&mode,b"vector") || equal(&mode,b"vector-digest") || equal(&mode,b"shared-vector-digest");
     if !digest && !vector && !equal(&mode,b"contract") { return None; }
-    let before = image::encode(&w.s,program,&p,p.root)?;
+    let mut cells: Vec<u64> = vec_new();
+    let first = vec_try_reserve(&mut cells,p.cells.len());
+    if !first { return None; }
+    vec_extend_from_slice(&mut cells,&p.cells);
+    let mut text: Vec<u8> = vec_new();
+    let second = vec_try_reserve(&mut text,p.bytes.len());
+    if !second { return None; }
+    vec_extend_from_slice(&mut text,&p.bytes);
     let mut n = 3u32;
     let mut tail = [0u8;1];
     let mut more = os_arg(3,&mut tail);
@@ -310,8 +359,8 @@ fn run() -> Option<()> uses alloc,env,fs,io {
         more = os_arg(n as usize,&mut tail);
     }
     // The models left the program as it was.
-    let after = image::encode(&w.s,program,&p,p.root)?;
-    if !equal(&before,&after) { return None; }
+    if cells.len() != p.cells.len() || !equal(&text,&p.bytes) { return None; }
+    for i in 0usize..cells.len() { if cells[i] != p.cells[i] { return None; } }
     Some(())
 }
 

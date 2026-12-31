@@ -8,10 +8,13 @@
 #                 #[contract_model] pin, a vector digest in a certificate
 #   models.txt    LEFT RIGHT MODEL ANSWER for pairs that differ in one thing.
 #                 The figures are those of the certificate of `learn
-#                 --prove-equivalent all`. "apart" means that Rust refused
-#                 the pair, so the models may not be equal. "refused" and
-#                 "same for the caller to refuse" are pairs that Rust stops
-#                 before it asks for a model.
+#                 --prove-equivalent all`, and of `all-success` for the
+#                 model "successful". "apart" means that Rust refused the
+#                 pair, so the models may not be equal. "refused" and "same
+#                 for the caller to refuse" are pairs that Rust stops before
+#                 it asks for a model. The f_ pairs have two loops against one
+#                 and break one condition of cm_fusion each, the r_ pairs do
+#                 so for cm_reservations and differ in one reservation.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
@@ -48,6 +51,10 @@ pairs() {
         case $ours in
             refused:*) kind=refused ;;
             different*) kind=apart ;;
+            # Rust gives no answer of these models when they changed nothing.
+            functions*" reservations 0/0 sites [[],[]]") kind=plain ;;
+            functions*" reservations 0/0 "*) if [ "$model" = failures ]; then kind=plain; else kind=equal; fi
+                case $ours in *" symbolic 0 "*) ;; *) kind=open ;; esac ;;
             functions*" symbolic 0 "*) kind=equal ;;
             functions*" symbolic "*) kind=open ;;
             functions*) kind=equal ;;
@@ -56,7 +63,7 @@ pairs() {
         case $answer in
             refused) [ $kind = refused ] ;;
             apart) [ $kind != equal ] ;;
-            same*) [ $kind = equal ] ;;
+            same*) [ $kind = equal ] || [ $kind = plain ] ;;
             *) [ "$ours" = "$answer" ] ;;
         esac || echo "$left $right $model: $ours, Rust: $answer"
     done < $here/cases/models.txt
@@ -79,12 +86,12 @@ pairs "$core" > "$tmp/pairs" || fail "no comparison"
 [ ! -s "$tmp/pairs" ] || { cat "$tmp/pairs" >&2; fail "models differ from Rust's"; }
 
 # First control: one constant in the body of `one`, which only the c_ functions
-# call. Their digests must change and no other.
+# and the pair f_call call. Their digests must change and no other.
 sed 's/"173"/"172"/' "$core" > "$tmp/changed.json"
 if cmp -s "$core" "$tmp/changed.json"; then fail "the control changed nothing"; fi
 digests "$tmp/changed.json" "" > "$tmp/other" || fail "no digest of the changed program"
 diff "$tmp/digests" "$tmp/other" | sed -n 's/^> //p' | cut -d' ' -f2 > "$tmp/changed"
-grep ' main::c_' "$tmp/digests" | cut -d' ' -f2 > "$tmp/expected"
+grep ' main::c_\| main::f_call_' "$tmp/digests" | cut -d' ' -f2 > "$tmp/expected"
 [ -s "$tmp/expected" ] || fail "the control has no function"
 cmp "$tmp/expected" "$tmp/changed" || fail "a changed constant and the changed digests do not agree"
 # Second control: the last constant 15 of s_copy, which is a copy of s_base.
