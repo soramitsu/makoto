@@ -153,6 +153,10 @@ sh "$d/branch_helpers.sh" --replay --bundle "$bundle" \
   --lean-bin "$LEAN_BIN" --jobs 6
 ```
 
+A changed input counts as refused only if a reader refused it. The
+[control test](branch_host_test.sh) checks that a missing or killed reader, a
+reply without a verdict and a failed copy stop the run.
+
 This rebuilds all 827 modules by default. Use `--replay --sources-only`
 without `--lean-bin` to authenticate the stored source and report data.
 For the recorded run, the

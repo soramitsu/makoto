@@ -24,6 +24,42 @@ branch_attempt() {
     set -e
 }
 
+# branch_refused COMMAND... runs a control. `outcome` is 1 if a Makoto
+# reader refused its input and 0 if the command succeeded. Every other
+# failure ends the script. A missing reader, a failed copy or a killed
+# program says nothing about the input.
+branch_refused() {
+    rm -f "$work/tmp/refused"
+    set +e
+    (
+        set -e
+        proof_call() { branch_reader "$@"; }
+        "$@"
+    ) >"$work/tmp/attempt" 2>&1
+    outcome=$?
+    set -e
+    [ "$outcome" != 0 ] || return 0
+    if [ ! -e "$work/tmp/refused" ]; then cat "$work/tmp/attempt" >&2; proof_die 'a control did not run'; fi
+    outcome=1
+}
+
+# branch_reader OUTPUT PACKAGE ARGUMENT... takes the place of proof_call in
+# a control. A reader refuses with status 1 and prints no reply.
+branch_reader() {
+    reply=$1 package=$2
+    proof_reader "$2"
+    shift 2
+    : >"$reply"
+    code=0
+    "$reader" "$@" >"$reply" 2>"$work/reason" || code=$?
+    cat "$work/reason"
+    if [ "$code" = 1 ] && [ ! -s "$reply" ]; then
+        : >"$work/tmp/refused"
+        exit 1
+    fi
+    if [ "$code" != 0 ] || [ ! -s "$reply" ]; then proof_die "$package ended with status $code"; fi
+}
+
 # branch_file OUTPUT FILE LIMIT REASON reads one regular file.
 branch_file() {
     proof_reader path_controls

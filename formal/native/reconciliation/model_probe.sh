@@ -12,11 +12,17 @@
 # to go on after a refusal.
 
 # probe_pinned OUTPUT FILE LIMIT SHA256
+# Only a refusal of the reader or another digest names the file. A reader
+# that did not run says nothing about it.
 probe_pinned() {
     name=${2##*/}
     proof_reader path_controls
-    "$reader" file "$2" "$3" >"$1" 2>/dev/null || proof_die "invalid input $name"
-    [ "$(proof_archive digest "$1")" = "$4" ] || proof_die "different input $name"
+    if ! why=$("$reader" file "$2" "$3" 2>&1 >"$1"); then
+        [ "$why" = 'invalid file' ] || proof_die "path_controls did not run: $why"
+        proof_die "invalid input $name"
+    fi
+    found=$(proof_archive digest "$1") || exit 1
+    [ "$found" = "$4" ] || proof_die "different input $name"
 }
 
 # probe_sources snapshot|regenerated lists the files of one Sail library.

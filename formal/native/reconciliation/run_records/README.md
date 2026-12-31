@@ -39,3 +39,7 @@ the tests use short streams.
 The expected rows and refusals come from the Python functions that these
 modes replaced, run on the same short files. The digests, stream sizes and
 segment counts of the complete recording were replaced on both sides.
+For `reference`, `visible`, `report` and `splice`, short data also stood in
+for the results of the segment replay, the response reader, the packet and
+sample comparisons and the branch prediction. These rows say nothing about
+those checks.

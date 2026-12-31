@@ -212,7 +212,7 @@ digest() { proof_archive digest "$1"; }
 size() { wc -c <"$1" | tr -d ' '; }
 # flip FILE OFFSET MASK changes one byte.
 flip() {
-    old=$(od -An -tu1 -j"$2" -N1 "$1" | tr -d ' ')
+    old=$(od -An -tu1 -j"$2" -N1 "$1")
     printf '%b' "$(printf '\\0%03o' $((old ^ $3)))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
 }
 # sizes FILE PIECE... writes 64-bit lengths.
@@ -241,7 +241,10 @@ refusal() {
 # instrument FILE wraps the two byte accessors of the Sail runtime.
 instrument() {
     for site in 'uint64_t read_mem(uint64_t address)' 'void write_mem(uint64_t address, uint64_t byte)'; do
-        [ "$(grep -Fo "$site" "$1" | wc -l | tr -d ' ')" = 1 ] || proof_die "changed observation site $site"
+        # Status 1 of grep means no match. Every other failure ends the run.
+        LC_ALL=C grep -Fo "$site" "$1" >"$work/tmp/sites" || [ "$?" = 1 ] || exit 1
+        count=$(wc -l <"$work/tmp/sites") || exit 1
+        [ "$((count))" = 1 ] || proof_die "changed observation site $site"
     done
     proof_call "$work/tmp/instrumented" sail_snapshot instrument "$1"
 }
@@ -401,7 +404,9 @@ refusal observed snapshot
 i=0
 while [ "$i" -lt "$(get '.hints | length')" ]; do
     cp "$work/recent" "$root/branches.bin"
-    flip "$root/branches.bin" "$(get ".hints[$i][0]")" "$(get ".hints[$i][1]")"
+    place=$(get ".hints[$i][0]")
+    mask=$(get ".hints[$i][1]")
+    flip "$root/branches.bin" "$place" "$mask"
     refusal observed regenerated
     i=$((i+1))
 done
@@ -470,7 +475,8 @@ refusal packets "$work/tmp/packets" "$data/reversed" segments
 i=0
 while [ "$i" -lt "$(get '.events | length')" ]; do
     cp "$data/last" "$root/1/instructions.bin"
-    flip "$root/1/instructions.bin" "$(get ".events[$i]")" 1
+    place=$(get ".events[$i]")
+    flip "$root/1/instructions.bin" "$place" 1
     refusal packets "$work/tmp/packets" "$data/one" segments
     i=$((i+1))
 done
@@ -486,8 +492,10 @@ refusal instrument "$data/source"
 printf data >"$data/original"
 printf changed >"$data/changed"
 ln -s "$data/original" "$data/symlink"
-refusal probe_pinned "$work/tmp/pinned" "$data/symlink" 20 "$(digest "$data/original")"
-refusal probe_pinned "$work/tmp/pinned" "$data/original" 20 "$(digest "$data/changed")"
+first=$(digest "$data/original")
+last=$(digest "$data/changed")
+refusal probe_pinned "$work/tmp/pinned" "$data/symlink" 20 "$first"
+refusal probe_pinned "$work/tmp/pinned" "$data/original" 20 "$last"
 call "$work/tmp/callers" cases callers
 call "$work/tmp/last" cases tail
 call "$work/tmp/every" cases segments

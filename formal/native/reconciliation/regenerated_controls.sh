@@ -30,9 +30,9 @@ input() {
     jq -ej "$@" "$filter" "$work/probes" >"$file" || proof_die 'missing probe input'
 }
 
-# verdict COMMAND... appends one byte: 1 for a refusal, else 0.
+# verdict COMMAND... appends one byte: 1 if a reader refuses, else 0.
 verdict() {
-    branch_attempt "$@" >"$work/tmp/ignored" 2>&1
+    branch_refused "$@"
     if [ "$outcome" = 0 ]; then printf '\000'; else printf '\001'; fi >>"$work/bits"
 }
 

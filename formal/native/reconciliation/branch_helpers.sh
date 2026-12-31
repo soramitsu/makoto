@@ -40,7 +40,7 @@ done
 
 # rejected COMMAND... holds when a reader refuses its input.
 rejected() {
-    branch_attempt "$@" >/dev/null 2>&1
+    branch_refused "$@"
     if [ "$outcome" = 0 ]; then echo false; else echo true; fi
 }
 
@@ -74,7 +74,7 @@ observe_portable() {
     while [ "$i" -lt "$count" ]; do
         jq -j "\"function Hint_Branch hint = { \" + .[2][$i] + \" }\"" "$work/plan" >"$work/body"
         echo null >"$work/event"
-        branch_attempt hint_event >/dev/null 2>&1
+        branch_refused hint_event
         if [ "$outcome" = 0 ]; then cp "$work/hint" "$work/event"; fi
         jq -ac --slurpfile v "$work/event" '. + $v' "$work/events" >"$work/next"
         mv "$work/next" "$work/events"
@@ -225,7 +225,7 @@ negative() {
             >"$work/changed"
         kind=sail mode=sail
         case $key in original|candidate) kind=c mode=generated ;; esac
-        branch_attempt branch_project "$work/changed" "$kind" "$mode" "$work/answer" 2>/dev/null
+        branch_refused branch_project "$work/changed" "$kind" "$mode" "$work/answer"
         if [ "$outcome" = 0 ]; then
             jq -en --arg k "$key" --slurpfile m "$work/models" --slurpfile a "$work/answer" '$m[0][$k] != $a[0]' \
                 >/dev/null || proof_die "undetected mutation $before"
