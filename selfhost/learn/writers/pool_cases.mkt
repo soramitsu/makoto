@@ -18,10 +18,17 @@ fn model(m: &mut [u64], depth: usize) {
     m[at+143] = 256; m[at+144] = 256; m[at+146] = 254;
 }
 
-fn compare(label: &[u8]) uses io {
-    print_str("expect_pool(");
+fn compare(label: &[u8], local: &[u8]) uses io {
+    // The seed can match a vector result at the call site. Pass the
+    // resulting bytes to the comparison without moving the vector.
+    print_str("let ");
+    print_bytes(&local);
+    print_str(": Vec<u8> = match ");
     print_bytes(&label);
-    print_str("(&v0,&v1,&src,&dst,&e0,&e1),&expected);\n");
+    print_str("(&v0,&v1,&src,&dst,&e0,&e1) { Ok(v) => v, Err(_) => { assert false; return; }, };\n");
+    print_str("expect_pool(&");
+    print_bytes(&local);
+    print_str(",&expected);\n");
 }
 
 fn replay(name: &[u8], net: &[u64], g: &[u64], fused: bool) -> Option<()> uses alloc, io {
@@ -53,8 +60,8 @@ fn replay(name: &[u8], net: &[u64], g: &[u64], fused: bool) -> Option<()> uses a
         if j == 0 { print_str("u8"); }
     }
     print_str("];\n");
-    compare(&ordinary);
-    compare(&name);
+    compare(&ordinary,b"reference");
+    compare(&name,b"candidate");
     print_str("}\n");
     Some(())
 }
@@ -64,8 +71,7 @@ pub fn run() -> Option<()> uses alloc, io {
     model(&mut net,1);
     let g = [3u64,5,0,0,0x0309,0x0511,0x0106,65536,0x0401,65536,0x0108,
              131073,0x1205,2,0x0203,0,0x0505];
-    print_str("fn expect_pool(output: Result<Vec<u8>, AllocError>, expected: &[u8]) uses alloc {\n");
-    print_str("let values: Vec<u8> = match output { Ok(v) => v, Err(_) => { assert false; return; }, };\n");
+    print_str("fn expect_pool(values: &[u8], expected: &[u8]) {\n");
     print_str("assert values.len() == expected.len();\nfor i in 0usize..expected.len() { assert values[i] == expected[i]; }\n}\n");
     replay(b"pooled",&net,&g,true)?;
     model(&mut net,2);
