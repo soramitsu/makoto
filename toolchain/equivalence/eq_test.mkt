@@ -1,0 +1,521 @@
+// Tests of the comparison modules that need no program.
+use eq_bdd::Bdd;
+use eq_bdd::Assigned;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_bdd::AND;
+use eq_bdd::OR;
+use eq_bdd::MAX_NODES;
+use eq_bdd::MAX_APPLICATIONS;
+use eq_bdd::nodes;
+use eq_bdd::variable;
+use eq_bdd::choose;
+use eq_bdd::apply;
+use eq_bdd::and;
+use eq_bdd::or;
+use eq_bdd::xor;
+use eq_bdd::not;
+use eq_bdd::entry_witness;
+use eq_bdd::assigned;
+use eq_word::Word;
+use image::Image;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::BUDGET;
+use eq_value::INPUT;
+use eq_value::MAYBE;
+use eq_value::PARTS;
+use eq_frame::Frames;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_SIZE;
+use core_ids::INTTY_I8;
+use core_ids::INTTY_U8;
+use core_ids::PROJ_FIELD;
+use core_ids::TY_BOOL;
+use core_ids::TY_OPTION;
+
+
+
+
+fn witness_is(b: &mut Bdd, formula: usize, inputs: u64, wanted: &[Assigned]) -> Option<()> uses alloc {
+    let bits = entry_witness(&mut b,formula,inputs)?;
+    assert bits.len() == wanted.len();
+    for i in 0usize..bits.len() {
+        assert bits[i].slot == wanted[i].slot;
+        assert bits[i].bit == wanted[i].bit;
+    }
+    Some(())
+}
+
+fn has_witness(b: &mut Bdd, formula: usize, inputs: u64) -> Option<usize> uses alloc {
+    let bits = entry_witness(&mut b,formula,inputs)?;
+    Some(bits.len())
+}
+
+fn no_witness(b: &mut Bdd, formula: usize, inputs: u64) uses alloc {
+    let answer = has_witness(&mut b,formula,inputs);
+    match answer { Some(_) => { assert false; }, None => {}, }
+}
+
+fn value_is(b: &Bdd, formula: usize, bits: &[Assigned], wanted: bool) {
+    match assigned(&b,formula,&bits) { Some(v) => { assert v == wanted; }, None => { assert false; }, }
+}
+
+fn apply_takes_both_branches_at_any_depth_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let last = variable(&mut b,4096,0)?;
+    let mut every = last;
+    let mut any = last;
+    let mut slot = 4096u64;
+    while slot > 0
+        decreases slot
+    {
+        slot -= 1;
+        let all = choose(&mut b,slot,0,ZERO,every)?;
+        every = all;
+        let one = choose(&mut b,slot,0,any,ONE)?;
+        any = one;
+    }
+    let count = nodes(&b);
+    let x = and(&mut b,every,last)?;
+    assert x == every;
+    let y = or(&mut b,any,last)?;
+    assert y == any;
+    let made = nodes(&b);
+    assert made == count;
+    let other = not(&mut b,last)?;
+    let zero = and(&mut b,every,other)?;
+    assert zero == ZERO;
+    let one = or(&mut b,any,other)?;
+    assert one == ONE;
+    Some(())
+}
+#[test]
+fn apply_takes_both_branches_at_any_depth() uses alloc { done(apply_takes_both_branches_at_any_depth_holds()); }
+
+fn a_full_arena_gives_no_answer_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    for i in 0usize..MAX_NODES {
+        let id = variable(&mut b,i as u64,0)?;
+        assert id == i+2;
+    }
+    let more = variable(&mut b,MAX_NODES as u64,0);
+    match more { Some(_) => { assert false; }, None => {}, }
+    let known_node = variable(&mut b,7,0)?;
+    assert known_node == 9;
+    // An operation that needs one more node ends as well.
+    let more = and(&mut b,2,3);
+    match more { Some(_) => { assert false; }, None => {}, }
+    Some(())
+}
+#[test]
+fn a_full_arena_gives_no_answer() uses alloc { done(a_full_arena_gives_no_answer_holds()); }
+
+// Five applications for each pair of variables and one new node.
+fn applications(b: &mut Bdd) -> Option<usize> uses alloc {
+    let mut count = 0usize;
+    for j in 1usize..400 {
+        let y = variable(&mut b,j as u64,0)?;
+        for i in 0usize..j {
+            let x = variable(&mut b,i as u64,0)?;
+            let first = or(&mut b,x,y);
+            match first {
+                None => { return Some(count); },
+                Some(either) => {
+                    count += 1;
+                    for k in 0usize..4 {
+                        let one = if k%2 == 0 { x } else { y };
+                        let answer = apply(&mut b,if k < 2 { AND } else { OR },one,either);
+                        match answer { None => { return Some(count); }, Some(id) => { assert id == (if k < 2 { one } else { either }); }, }
+                        count += 1;
+                    }
+                },
+            }
+        }
+    }
+    Some(count)
+}
+
+fn a_full_memo_gives_no_answer_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let count = applications(&mut b)?;
+    assert count == MAX_APPLICATIONS;
+    let made = nodes(&b);
+    assert made < MAX_NODES;
+    // What is stored is still answered.
+    let either = or(&mut b,2,3)?;
+    let again = and(&mut b,either,2)?;
+    assert again == 2;
+    Some(())
+}
+#[test]
+fn a_full_memo_gives_no_answer() uses alloc { done(a_full_memo_gives_no_answer_holds()); }
+
+fn nodes_with_one_different_part_stay_apart_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    // More nodes than places of the first table, so that places collide.
+    let x = variable(&mut b,0,0)?;
+    let y = variable(&mut b,0,1)?;
+    let mut ids: Vec<usize> = vec_new();
+    for slot in 1u64..600 {
+        let room = vec_try_reserve(&mut ids,4);
+        assert room;
+        let one = choose(&mut b,slot,2,ZERO,x)?;
+        let two = choose(&mut b,slot,2,x,ZERO)?;
+        let three = choose(&mut b,slot,2,ZERO,y)?;
+        let four = choose(&mut b,slot,3,ZERO,x)?;
+        vec_push(&mut ids,one);
+        vec_push(&mut ids,two);
+        vec_push(&mut ids,three);
+        vec_push(&mut ids,four);
+    }
+    for i in 0usize..ids.len() { assert ids[i] == i+4; }
+    let made = nodes(&b);
+    assert made == 2+599*4;
+    Some(())
+}
+#[test]
+fn nodes_with_one_different_part_stay_apart() uses alloc { done(nodes_with_one_different_part_stay_apart_holds()); }
+
+fn a_witness_never_depends_on_an_opaque_reply_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let x = variable(&mut b,0,0)?;
+    let helper = variable(&mut b,1,3)?;
+    no_witness(&mut b,helper,1);
+    // Each reply allows some input, but no single input works for both.
+    let different = xor(&mut b,x,helper)?;
+    no_witness(&mut b,different,1);
+    Some(())
+}
+#[test]
+fn a_witness_never_depends_on_an_opaque_reply() uses alloc { done(a_witness_never_depends_on_an_opaque_reply_holds()); }
+
+fn a_witness_joins_the_branches_of_a_helper_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let x = variable(&mut b,0,0)?;
+    let y = variable(&mut b,1,7)?;
+    let helper = variable(&mut b,2,3)?;
+    let other = not(&mut b,helper)?;
+    let left = and(&mut b,helper,x)?;
+    let right = and(&mut b,other,y)?;
+    let formula = or(&mut b,left,right)?;
+    let wanted = [Assigned { slot: 0, bit: 0 },Assigned { slot: 1, bit: 7 }];
+    witness_is(&mut b,formula,2,&wanted)?;
+    let yes = [Assigned { slot: 0, bit: 0 },Assigned { slot: 1, bit: 7 },Assigned { slot: 2, bit: 3 }];
+    value_is(&b,formula,&wanted,true);
+    value_is(&b,formula,&yes,true);
+    value_is(&b,formula,&yes[1..3],false);
+    Some(())
+}
+#[test]
+fn a_witness_joins_the_branches_of_a_helper() uses alloc { done(a_witness_joins_the_branches_of_a_helper_holds()); }
+
+fn an_empty_witness_is_not_a_missing_one_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let nothing: [Assigned; 0] = [];
+    no_witness(&mut b,ZERO,0);
+    witness_is(&mut b,ONE,0,&nothing)?;
+    let x = variable(&mut b,0,7)?;
+    let helper = variable(&mut b,1,0)?;
+    let zero = not(&mut b,x)?;
+    let formula = or(&mut b,zero,helper)?;
+    witness_is(&mut b,formula,1,&nothing)?;
+    Some(())
+}
+#[test]
+fn an_empty_witness_is_not_a_missing_one() uses alloc { done(an_empty_witness_is_not_a_missing_one_holds()); }
+
+fn witnesses_of_deep_diagrams_and_of_a_full_arena_holds() -> Option<()> uses alloc {
+    let mut b = eq_bdd::empty()?;
+    let x = variable(&mut b,0,1)?;
+    let y = variable(&mut b,0,0)?;
+    let guarded = choose(&mut b,1,2,x,y)?;
+    let mut deep = ONE;
+    let mut slot = (MAX_NODES-3) as u64;
+    while slot > 0
+        decreases slot
+    {
+        slot -= 1;
+        let next = choose(&mut b,slot,0,deep,ZERO)?;
+        deep = next;
+    }
+    let nothing: [Assigned; 0] = [];
+    witness_is(&mut b,deep,MAX_NODES as u64,&nothing)?;
+    // Without the helper the formula needs a new node for x and y.
+    no_witness(&mut b,guarded,1);
+    Some(())
+}
+#[test]
+fn witnesses_of_deep_diagrams_and_of_a_full_arena() uses alloc { done(witnesses_of_deep_diagrams_and_of_a_full_arena_holds()); }
+
+fn open() -> Option<Image> uses alloc { image::empty() }
+
+// The value of a word when the bits of two inputs are those of x and y.
+fn value(b: &Bdd, w: &Word, x: u64, y: u64) -> Option<u64> uses alloc {
+    let mut bits: Vec<Assigned> = vec_new();
+    let room = vec_try_reserve(&mut bits,128);
+    if !room { return None; }
+    for i in 0usize..64 { if ((x >> i as u32) & 1) == 1 { vec_push(&mut bits,Assigned { slot: 0, bit: i }); } }
+    for i in 0usize..64 { if ((y >> i as u32) & 1) == 1 { vec_push(&mut bits,Assigned { slot: 1, bit: i }); } }
+    let mut out = 0u64;
+    let mut i = w.bits.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let bit = eq_bdd::assigned(&b,w.bits[i],&bits)?;
+        out = (out << 1) | (if bit { 1u64 } else { 0u64 });
+    }
+    let fault = eq_bdd::assigned(&b,w.fault,&bits)?;
+    Some(if fault { out | 1099511627776 } else { out })
+}
+
+// The exact result of an operation on two mathematical values of 8 bits.
+fn byte(x: i64) -> u64 { ((x+1048576)%256) as u64 }
+
+fn exact(op: u64, signed: bool, x: i64, y: i64) -> i64 {
+    if op == BINOP_ADD || op == BINOP_ADDWRAP { return x+y; }
+    if op == BINOP_SUB || op == BINOP_SUBWRAP { return x-y; }
+    if op == BINOP_MUL || op == BINOP_MULWRAP { return x*y; }
+    if op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR {
+        let a = byte(x);
+        let c = byte(y);
+        let bits = if op == BINOP_BITAND { a & c } else { if op == BINOP_BITOR { a | c } else { a ^ c } };
+        return if signed && bits >= 128 { (bits as i64)-256 } else { bits as i64 };
+    }
+    let yes = if op == BINOP_EQ { x == y } else { if op == BINOP_NE { x != y } else { if op == BINOP_LT { x < y } else {
+        if op == BINOP_LE { x <= y } else { if op == BINOP_GT { x > y } else { x >= y } } } } };
+    if yes { 1 } else { 0 }
+}
+
+// Every pair of operands of one 8-bit type. The low bits and the fault are
+// those of the exact result.
+fn all_pairs(k: u64, op: u64) -> Option<()> uses alloc {
+    let mut img = open()?;
+    let ty = core_types::ty_int(&mut img,k);
+    let mut b = eq_bdd::empty()?;
+    let x = eq_word::input(&mut b,&img,0,ty)?;
+    let y = eq_word::input(&mut b,&img,1,ty)?;
+    let w = eq_word::binary(&mut b,op,&x,&y)?;
+    let signed = k == INTTY_I8;
+    let low = if signed { 0i64-128 } else { 0i64 };
+    let wraps = op == BINOP_ADDWRAP || op == BINOP_SUBWRAP || op == BINOP_MULWRAP;
+    for i in 0usize..256 {
+        for j in 0usize..256 {
+            let u = low+(i as i64);
+            let v = low+(j as i64);
+            let r = exact(op,signed,u,v);
+            let actual = value(&b,&w,byte(u),byte(v))?;
+            let want = byte(r);
+            assert (actual & 255) == want;
+            assert (actual >= 1099511627776) == (!wraps && (r < low || r > low+255));
+        }
+    }
+    Some(())
+}
+
+fn done(x: Option<()>) { match x { Some(_) => {}, None => { assert false; }, } }
+
+#[test]
+fn eight_bit_operators_on_all_pairs() uses alloc {
+    for op in 0u64..20 {
+        if op == BINOP_DIV || op == BINOP_REM || core_types::is_shift(op) { continue; }
+        done(all_pairs(INTTY_U8,op));
+        // The checked product of two full i8 needs more than the 65,536
+        // nodes. That has to be a refusal and never a shortened product.
+        if op == BINOP_MUL { refused(all_pairs(INTTY_I8,op)); } else { done(all_pairs(INTTY_I8,op)); }
+    }
+}
+
+fn refused(x: Option<()>) { match x { Some(_) => { assert false; }, None => {}, } }
+
+// ---- Values and frames -----------------------------------------------------
+
+fn input_of(cx: &mut Checker, p: &mut Image, kind: u64) -> Option<Value> uses alloc {
+    let ty = core_types::ty_one(&mut p,kind,0);
+    eq_value::fresh(&mut cx,&p,ty)
+}
+
+fn same_value(x: Value, y: Value) -> bool { x.kind == y.kind && x.a == y.a && x.b == y.b }
+
+fn element_is(cx: &Checker, list: u64, i: usize, wanted: Value) {
+    let actual = eq_value::at(&cx,list,i);
+    let same = same_value(actual,wanted);
+    assert same;
+}
+
+fn pair_of(cx: &mut Checker, x: Value, y: Value) -> Option<Value> uses alloc {
+    let mut items: Vec<u64> = vec_new();
+    eq_value::put(&mut items,x);
+    eq_value::put(&mut items,y);
+    let fields = eq_value::list(&mut cx,&items)?;
+    Some(Value { kind: PARTS, a: fields, b: 0 })
+}
+
+fn a_changed_copy_leaves_the_other_one_holds() -> Option<()> uses alloc {
+    let mut p = open()?;
+    let mut cx = eq_value::open()?;
+    let x = input_of(&mut cx,&mut p,TY_BOOL)?;
+    let y = input_of(&mut cx,&mut p,TY_BOOL)?;
+    let z = input_of(&mut cx,&mut p,TY_BOOL)?;
+    let old_pair = pair_of(&mut cx,x,y)?;
+    let changed = eq_value::replaced(&mut cx,old_pair.a,1,z)?;
+    let new_pair = Value { kind: PARTS, a: changed, b: 0 };
+    assert changed != old_pair.a;
+    element_is(&cx,old_pair.a,0,x);
+    element_is(&cx,old_pair.a,1,y);
+    element_is(&cx,changed,0,x);
+    element_is(&cx,changed,1,z);
+    eq_value::equal(&mut cx,&p,ONE,old_pair,old_pair)?;
+    let refusal1 = eq_value::equal(&mut cx,&p,ONE,old_pair,new_pair);
+    refused(refusal1);
+    // They are equal exactly where the two inputs are.
+    let same = eq_value::equal_guard(&mut cx,&p,ONE,old_pair,new_pair)?;
+    let inputs = eq_value::equal_guard(&mut cx,&p,ONE,y,z)?;
+    assert same == inputs && same != ONE && same != ZERO;
+    let none = eq_value::replaced(&mut cx,old_pair.a,2,z);
+    match none { Some(_) => { assert false; }, None => {}, }
+    Some(())
+}
+#[test]
+fn a_changed_copy_leaves_the_other_one() uses alloc { done(a_changed_copy_leaves_the_other_one_holds()); }
+
+// A function with `count` locals of type `ty` and an empty body.
+fn small_function(p: &mut Image, ty: u64, count: usize) -> Option<u64> uses alloc {
+    let cells = [0,1,0,0,ty];
+    let decl = image::node(&mut p,&cells)?;
+    let mut locals: Vec<u64> = vec_new();
+    for _i in 0usize..count { core_types::append(&mut locals,decl); }
+    let list = image::list(&mut p,&locals)?;
+    let func = image::block(&mut p,FUNC_SIZE)?;
+    image::set(&mut p,func as u64,FUNC_LOCALS,list);
+    image::set(&mut p,func as u64,FUNC_BODY,1);
+    Some(func as u64)
+}
+
+fn place(p: &mut Image, local: u64, first: u64, second: u64) -> Option<u64> uses alloc {
+    let outer = [PROJ_FIELD,first];
+    let inner = [PROJ_FIELD,second];
+    let one = image::node(&mut p,&outer)?;
+    let two = image::node(&mut p,&inner)?;
+    let both = [one,two];
+    let steps = image::list(&mut p,&both)?;
+    let cells = [local,steps];
+    image::node(&mut p,&cells)
+}
+
+fn leaf(cx: &Checker, fs: &Frames, p: &mut Image, frame: u64, local: u64, k: u64) -> Option<Value> uses alloc {
+    let at = place(&mut p,local,k/2,k%2)?;
+    eq_frame::load(&cx,&fs,&p,frame,at)
+}
+
+// Two locals share all blocks after `let b = a`. A store into one, or into
+// a frame that a branch copied, must not reach the other.
+fn a_store_reaches_one_local_of_one_frame_holds() -> Option<()> uses alloc {
+    let mut p = open()?;
+    let mut cx = eq_value::open()?;
+    let mut fs = eq_frame::open();
+    let boolean = core_types::ty_one(&mut p,TY_BOOL,0);
+    let row = core_types::ty_array(&mut p,boolean,2);
+    let table = core_types::ty_array(&mut p,row,2);
+    let func = small_function(&mut p,table,2)?;
+    let frame = eq_frame::create(&mut cx,&mut fs,&p,func)?;
+    let whole = eq_value::fresh(&mut cx,&p,table)?;
+    let new_leaf = eq_value::fresh(&mut cx,&p,boolean)?;
+    eq_frame::set(&mut fs,frame,0,whole)?;
+    eq_frame::set(&mut fs,frame,1,whole)?;
+    let branch = eq_frame::fork(&mut fs,frame)?;
+    let target = place(&mut p,0,1,0)?;
+    eq_frame::store(&mut cx,&mut fs,&p,frame,target,new_leaf)?;
+    for k in 0u64..4 {
+        let written = leaf(&cx,&fs,&mut p,frame,0,k)?;
+        let copied = leaf(&cx,&fs,&mut p,frame,1,k)?;
+        let forked = leaf(&cx,&fs,&mut p,branch,0,k)?;
+        assert copied.kind == INPUT && copied.a == k;
+        assert forked.kind == INPUT && forked.a == k;
+        assert written.a == (if k == 2 { new_leaf.a } else { k });
+    }
+    let a = eq_frame::read_local(&fs,frame,0)?;
+    let b = eq_frame::read_local(&fs,frame,1)?;
+    let c = eq_frame::read_local(&fs,branch,0)?;
+    let refusal2 = eq_value::equal(&mut cx,&p,ONE,a,b);
+    refused(refusal2);
+    eq_value::equal(&mut cx,&p,ONE,b,c)?;
+    // The same store in the branch gives an equal value in new blocks.
+    eq_frame::store(&mut cx,&mut fs,&p,branch,target,new_leaf)?;
+    let d = eq_frame::read_local(&fs,branch,0)?;
+    assert d.a != a.a;
+    eq_value::equal(&mut cx,&p,ONE,a,d)?;
+    let e = eq_frame::read_local(&fs,branch,1)?;
+    eq_value::equal(&mut cx,&p,ONE,b,e)?;
+    Some(())
+}
+#[test]
+fn a_store_reaches_one_local_of_one_frame() uses alloc { done(a_store_reaches_one_local_of_one_frame_holds()); }
+
+// Two options of bool are equal when both are None, or both are Some with
+// the same payload. All 16 inputs.
+fn equality_of_options_on_all_inputs_holds() -> Option<()> uses alloc {
+    let mut p = open()?;
+    let mut cx = eq_value::open()?;
+    let boolean = core_types::ty_one(&mut p,TY_BOOL,0);
+    let option = core_types::ty_one(&mut p,TY_OPTION,boolean);
+    let x = eq_value::fresh(&mut cx,&p,option)?;
+    let y = eq_value::fresh(&mut cx,&p,option)?;
+    let same = eq_value::equal_guard(&mut cx,&p,ONE,x,y)?;
+    for n in 0usize..16 {
+        let mut bits: Vec<Assigned> = vec_new();
+        let room = vec_try_reserve(&mut bits,4);
+        if !room { return None; }
+        for i in 0usize..4 { if ((n >> i as u32) & 1) == 1 { vec_push(&mut bits,Assigned { slot: i as u64, bit: 0 }); } }
+        let some = n%2 == 1;
+        let other = (n/4)%2 == 1;
+        let actual = assigned(&cx.bdd,same,&bits)?;
+        assert actual == (some == other && (!some || (n/2)%2 == n/8));
+    }
+    let refusal3 = eq_value::equal(&mut cx,&p,ONE,x,y);
+    refused(refusal3);
+    // Equal wherever the formula holds, and nowhere else.
+    eq_value::equal(&mut cx,&p,same,x,y)?;
+    let none = Value { kind: MAYBE, a: ZERO as u64, b: 0 };
+    let without = eq_value::equal_guard(&mut cx,&p,ONE,x,none)?;
+    let missing = not(&mut cx.bdd,x.a as usize)?;
+    assert without == missing;
+    Some(())
+}
+#[test]
+fn equality_of_options_on_all_inputs() uses alloc { done(equality_of_options_on_all_inputs_holds()); }
+
+// The budget is a limit of the whole comparison, and what does not fit is
+// refused without taking a part.
+fn the_budget_is_never_overdrawn_holds() -> Option<()> uses alloc {
+    let mut cx = eq_value::open()?;
+    let refusal4 = eq_value::charge(&mut cx,BUDGET+1);
+    refused(refusal4);
+    assert cx.remaining == BUDGET;
+    eq_value::charge(&mut cx,BUDGET)?;
+    let refusal5 = eq_value::charge(&mut cx,1);
+    refused(refusal5);
+    eq_value::charge(&mut cx,0)
+}
+#[test]
+fn the_budget_is_never_overdrawn() uses alloc { done(the_budget_is_never_overdrawn_holds()); }
+
+fn main() {}
