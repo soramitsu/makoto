@@ -8,7 +8,7 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 # The issued manifest and the table with the digests of both reader sets.
 manifest=ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544
-table=b7409476b2736b2d1eaafaee2c03c958c08b2a4278838d05dd35a3f4bde1b891
+table=edcde7a5512f0c40398712c33af81c560f4a231c32f95a4f646e778c5dcdeda1
 usage() {
     echo 'usage: security_replay.sh --source DIR --model FILE --library DIR --observations FILE'
     echo '       --lean-bin DIR --out NEW_DIR [--gmp DIR] [--compiler FILE]'
@@ -64,7 +64,6 @@ proof_start
 # With a trap, /bin/sh of macOS ends with status 0 after an unset variable or
 # a syntax error. Only a run that reached its end counts.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 pins=$here/security_packet/pins.json
 changes=$here/security_trials/changes.json
 

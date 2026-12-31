@@ -15,7 +15,6 @@ if [ "$#" -ne 1 ] || [ "$1" != --controls ]; then usage >&2; exit 2; fi
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 # Find every reader first. A missing tool must not pass for a refusal.
 for name in branch_readback recorder_checks compiler_views branch_projection branch_routes body_syntax \
     branch_programs; do proof_reader "$name"; done

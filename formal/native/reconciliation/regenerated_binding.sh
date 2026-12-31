@@ -30,7 +30,6 @@ if [ -z "$archive" ] || [ -z "$old" ] || [ -z "$new" ]; then usage >&2; exit 2; 
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 # proof_call refuses an empty answer.
 proof_call "$work/locations" helper_bindings locations "$archive" "$old" "$new"
 proof_call "$work/qualified" helper_bindings qualify "$archive" "${model:-$archive}"

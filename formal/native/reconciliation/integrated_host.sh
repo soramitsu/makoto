@@ -20,7 +20,6 @@ proof_start
 # macOS /bin/sh ends with status 0 after an unset variable or a syntax
 # error. Each host sets `finished` at the end of a complete run.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 parent=$work/parent
 
 # A caller may run these functions after `if`, `!`, `&&` or `||` or inside

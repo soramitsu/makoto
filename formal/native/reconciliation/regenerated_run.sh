@@ -92,7 +92,6 @@ if [ "$task" != controls ] && [ -z "$sdk" ]; then refuse 'supply --unicorn-sdk o
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 
 if [ "$task" != controls ]; then
     . "$here/segment_host.sh"

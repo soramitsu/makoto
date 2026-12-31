@@ -40,7 +40,6 @@ if [ -e "$out" ] || [ -L "$out" ]; then refuse 'choose a fresh output folder'; f
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 # The readers name an Arm tree by its root. Also accept its src directory.
 case ${old%/} in */src) old=$(dirname "${old%/}") ;; esac
 case ${new%/} in */src) new=$(dirname "${new%/}") ;; esac

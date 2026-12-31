@@ -94,7 +94,6 @@ fi
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 
 # input OUTPUT FILE LIMIT SHA256 reads one file of the parent archives.
 input() {

@@ -279,7 +279,6 @@ if [ -n "$portable" ]; then
     proof_start
     # macOS sh can end early with status 0. Only a finished run may succeed.
     finished=
-    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
     proof_call "$work/manifest" branch_routes manifest
     observe_portable
     finished=yes
@@ -297,7 +296,6 @@ fi
 if [ -z "$sources$tools" ]; then refuse 'supply --lean-bin for replay'; fi
 proof_start
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ -z "$sources" ]; then proof_lean "$tools"; fi
 if [ -n "$replay" ]; then
     branch_prior "$bundle"

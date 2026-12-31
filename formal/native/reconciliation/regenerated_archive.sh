@@ -18,7 +18,6 @@ case ${1:-} in -h|--help) usage; exit 0 ;; esac
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ -n "${SAIL_ARCHIVE:-}" ]; then
     folder=$(CDPATH='' cd -- "$(dirname "$SAIL_ARCHIVE")" && pwd -P)
     ln -s "$folder/${SAIL_ARCHIVE##*/}" "$work/readers/sail_archive"

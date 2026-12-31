@@ -12,7 +12,6 @@
 dispatch_start() {
     proof_start
     finished=
-    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 }
 dispatch_done() { dispatch_sound; finished=yes; }
 

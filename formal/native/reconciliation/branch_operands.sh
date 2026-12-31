@@ -18,7 +18,6 @@ done
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 build() {
     if [ -n "${PROOF_READERS:-}" ] && [ -x "$PROOF_READERS/$1" ]; then echo "$PROOF_READERS/$1"; return; fi
     sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$work/$1" >&2 || return 1

@@ -45,7 +45,6 @@ if [ "$task" = profile ] && [ -n "$bundle" ]; then refuse '--bundle belongs to -
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 [ -z "$gmp" ] || gmp=$(CDPATH='' cd -- "$gmp" && pwd -P)
 folder=$work/model
 mkdir "$folder"

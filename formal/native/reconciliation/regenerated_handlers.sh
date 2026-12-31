@@ -16,7 +16,6 @@ done
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 proof_reader sail_handlers
 if ! "$reader" options "$@" >"$work/options" 2>/dev/null; then usage >&2; exit 2; fi
 [ -s "$work/options" ] || proof_die 'no answer from sail_handlers'

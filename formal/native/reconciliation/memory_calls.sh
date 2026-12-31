@@ -17,7 +17,6 @@ done
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ -n "${MEMORY_ARCHIVE:-}" ]; then
     archive=$(CDPATH='' cd -- "$(dirname "$MEMORY_ARCHIVE")" && pwd -P)/${MEMORY_ARCHIVE##*/}
     ln -s "$archive" "$work/readers/memory_archive"

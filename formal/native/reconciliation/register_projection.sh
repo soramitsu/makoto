@@ -19,7 +19,6 @@ proof_start
 # With a trap, /bin/sh of macOS ends with status 0 after an unset variable or
 # a syntax error. Only a run that reached its end counts.
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 
 # Both template files have to be the reviewed ones in every command, also
 # in one that reads only the other file.

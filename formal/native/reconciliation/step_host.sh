@@ -10,7 +10,6 @@
 step_start() {
     finished=
     proof_start
-    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 }
 
 # A reader that ends with status 0 and without an answer has not done its
