@@ -41,7 +41,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case $controls$isa$mutations in
-    100) [ -z "$image$kind$sail$proof$cadical" ] && [ -n "$engine" ] || invalid ;;
+    100) [ -z "$image$kind$sail$proof$cadical" ] && [ -n "$engine" ] || invalid
+        kind=chain ;;
     010) [ -n "$image" ] && [ -n "$engine" ] && [ -n "$sail" ] && [ -n "$proof" ] || invalid
         kind=${kind:-chain} ;;
     00?) [ -n "$image" ] && [ -n "$kind" ] && [ -z "$sail$proof$cadical" ] || invalid ;;
