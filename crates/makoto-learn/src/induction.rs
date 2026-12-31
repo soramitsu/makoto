@@ -12,8 +12,6 @@ mod probes;
 mod program;
 mod schedule;
 mod search;
-#[cfg(test)]
-mod tests;
 
 use crate::interventions::support;
 pub use bit::comparison_bit;
