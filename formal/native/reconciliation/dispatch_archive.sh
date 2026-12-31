@@ -238,8 +238,9 @@ condition() {
     echo 'Regenerated 224 reset claims and the two condition tables from the pinned inputs.'
 }
 
-# Place the proof sources and the readers that the issued variant shares
-# with this checkout.
+# Place the proof sources and the reader inputs that the issued variant
+# shares with this checkout. The parsers of the archive are retired. Their
+# digests and the readers that replaced them are in readers.json.
 variant_inputs() { # ARCHIVE DIRECTORY
     proof_json "$here/top_depth.json" /modules >"$data/modules"
     for name in TopControl TopWrappers TopPaths TopRepair TopCorrected; do
@@ -247,8 +248,8 @@ variant_inputs() { # ARCHIVE DIRECTORY
     done
     step_pin "$here/TopDepth.lean" "$(proof_value "$plan" /depth)" "$2/TopDepth.lean"
     step_pin "$here/sail-runtime-reads.patch" "$(proof_value "$plan" /patch)" "$2/sail-runtime-reads.patch"
-    for name in TopVariant.lean RuntimeWidth.lean RuntimeClasses.lean decode_syntax.py top_reader.py top_lower.py \
-                top_control.py top_depth.json top_probe.h top_variant.py top_variant_reader.py top_variant_probe.h; do
+    for name in TopVariant.lean RuntimeWidth.lean RuntimeClasses.lean top_control.py top_depth.json top_probe.h \
+                top_variant.py top_variant_probe.h; do
         cp "$here/$name" "$2/$name"
     done
     for file in top_probes/src/main.mkt top_probes/Kamotsu.toml top_probes/abi.json wrapper_repair/src/main.mkt \
@@ -307,9 +308,11 @@ variant() {
     receipt prepared "$2" "$data/shared"
     classes=reconciliation/exception_classes
     mkdir -p "$data/classes/$classes"
-    cp "$here/../core_binding.py" "$data/classes/core_binding.py"
+    cp "$here/proof_host.sh" "$data/classes/reconciliation/proof_host.sh"
+    [ ! -e "$here/../core_binding.py" ] || cp "$here/../core_binding.py" "$data/classes/core_binding.py"
     cp -R "$here/exception_classes/src" "$here/exception_classes/Kamotsu.toml" "$data/classes/$classes/"
     jq -c .files "$data/saved" >"$data/files"
+    receipt variant-readers "$2" "$here" "$here/wrapper_records/readers.json" "$data/files"
     receipt class-readers "$2" "$data/classes" "$here/wrapper_records/readers.json" "$data/files"
     dispatch_library "$1" "$data/lib"
     step_runtime "$data/lib" "$data/probe"
