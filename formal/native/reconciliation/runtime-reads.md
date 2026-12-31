@@ -96,11 +96,9 @@ recipes and library inputs with the parent build.
 It checks tool hashes against the small experiment. Rebuilt tools can
 differ in their byte identities. The saved hashes identify the measured
 toolchains. Keep each compiler and all plugins fixed across both runs.
-The recipe controls, the local build with its reset cases and the
-selections `dispatch` and `inventory` run with Makoto readers. The driver
-starts [compiler_execution.py](compiler_execution.py) for the instruction
-handlers of `--select retail`, for `--evidence`, for `--archive` and for
-the corrected profile, with `python3.12` or the program in `PYTHON`.
+All comparisons run with Makoto readers. A continuous run needs the
+[Unicorn library and the other tools](regenerated-run.md#reproduction)
+of the retail comparison.
 
 Set `evidence` to the original local service evidence root containing
 `niuepay-machine` for full continuous runs. One build object per recipe

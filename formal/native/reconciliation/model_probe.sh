@@ -1,5 +1,15 @@
-# Compile a generated Arm model with one of the C observers. Source this
-# file after proof_host.sh. The Makoto readers check the observations.
+# Compile a generated Arm model with one of the C observers. The Makoto
+# readers check the observations. This file only defines functions. Source
+# it after proof_host.sh, with
+#   here   this folder
+#   work   a private folder with the subfolder tmp, as proof_start makes it
+# proof_host.sh finds the readers path_controls, proof_archive,
+# sail_snapshot and branch_trials. A GMP folder holds include and lib and
+# is an absolute path, because clang runs in the folder of the model.
+#
+# A failed step prints its reason and leaves the shell with status 1, also
+# when the caller runs the function in a condition. Call it in a subshell
+# to go on after a refusal.
 
 # probe_pinned OUTPUT FILE LIMIT SHA256
 probe_pinned() {
@@ -12,13 +22,15 @@ probe_pinned() {
 # probe_sources snapshot|regenerated lists the files of one Sail library.
 probe_sources() {
     jq -r --arg p "$1" '.[$p] | to_entries[] | "\(.value) \(.key)"' "$here/regenerated_branches/runtime.json" \
-        >"$work/tmp/runtime"
+        >"$work/tmp/runtime" || exit 1
 }
 
 # probe_runtime DIRECTORY FOLDER snapshot|regenerated copies the library.
 probe_runtime() {
     probe_sources "$3"
-    while read -r pin name; do probe_pinned "$2/$name" "$1/$name" 1048576 "$pin"; done <"$work/tmp/runtime"
+    while read -r pin name; do
+        probe_pinned "$2/$name" "$1/$name" 1048576 "$pin"
+    done <"$work/tmp/runtime" || exit 1
 }
 
 # probe_text prints a JSON document the way the earlier reports did.
@@ -29,7 +41,7 @@ probe_text() {
         elif type == "string" then "\u0027" + . + "\u0027"
         elif . == null then "None" elif . == true then "True" elif . == false then "False"
         else tostring end;
-        show' "$1"
+        show' "$1" || exit 1
 }
 
 # probe_model FILE OUTPUT snapshot|regenerated reads the pinned model.
@@ -49,13 +61,14 @@ probe_model() {
 probe_object() {
     if [ -n "${4:-}" ]; then
         [ -e "$4" ] || proof_die 'bad local object'
-        beside=$(CDPATH='' cd -- "$(dirname -- "$4")" && pwd -P)
+        beside=$(dirname -- "$4") || exit 1
+        beside=$(CDPATH='' cd -- "$beside" && pwd -P) || exit 1
         cmp -s "$beside/armv9.c" "$2" || proof_die 'different input armv9.c'
         proof_reader path_controls
         "$reader" file "$beside/${4##*/}" 536870912 >"$1/armv9.o" 2>/dev/null || proof_die 'bad local object'
         return
     fi
-    [ "$2" = "$1/armv9.c" ] || cp "$2" "$1/armv9.c"
+    [ "$2" = "$1/armv9.c" ] || cp "$2" "$1/armv9.c" || exit 1
     (cd "$1" && clang -I "$3/include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c) || exit 1
 }
 
@@ -70,9 +83,58 @@ probe_link() {
         set --
         while read -r pin name; do
             case $name in *.c) set -- "$@" "$name" ;; esac
-        done <"$work/tmp/runtime"
+        done <"$work/tmp/runtime" || exit 1
         clang -I "$gmp/include" -DHAVE_SETCONFIG -O2 $flags -o "$output" "$source" armv9.o "$@" \
             -L "$gmp/lib" -lgmp -lz
+    ) || exit 1
+}
+
+# probe_digests FOLDER OUTPUT lists the digest of every file in FOLDER.
+probe_digests() {
+    for path in "$1"/*; do
+        if [ ! -d "$path" ]; then
+            pin=$(proof_archive digest "$path") || exit 1
+            echo "$pin ${path##*/}"
+        fi
+    done >"$work/tmp/digests" || exit 1
+    jq -acRnS '[inputs | split(" ") | {(.[1]): .[0]}] | add' "$work/tmp/digests" >"$2" || exit 1
+}
+
+# probe_instrument FOLDER wraps the byte reads and writes of its rts.c.
+probe_instrument() {
+    proof_reader sail_snapshot
+    "$reader" instrument "$1/rts.c" >"$work/tmp/rts" || proof_die 'changed observation site'
+    mv "$work/tmp/rts" "$1/rts.c" || exit 1
+}
+
+# probe_adapter FOLDER continuous|segmented
+# Write kind.h and arm_snapshot.h for the model in FOLDER and add the
+# observer sources of this checkout.
+probe_adapter() {
+    proof_reader sail_snapshot
+    "$reader" adapter "$1/armv9.c" "$1" || proof_die 'missing branch type'
+    "$reader" "$2" "$here" "$1" || proof_die 'changed observation site'
+}
+
+# probe_observer FOLDER RUNTIME PROFILE continuous|segmented
+# Add the instrumented library and the step observer to the model in FOLDER.
+probe_observer() {
+    probe_runtime "$2" "$1" "$3"
+    probe_instrument "$1"
+    probe_adapter "$1" "$4"
+}
+
+# probe_steps FOLDER GMP continuous|segmented links the step observer with
+# armv9.o and the library in FOLDER as FOLDER/sail-steps.
+probe_steps() {
+    (
+        cd "$1" || exit 1
+        gmp=$2
+        set -- "$3"
+        if [ "$1" = continuous ]; then set -- -DMAKOTO_SAIL_CONTINUOUS; else set --; fi
+        set -- "$@" -O2 -o "$PWD/sail-steps" vector_sail.c armv9.o elf.c rts.c sail.c sail_failure.c
+        if [ -f sail_config.h ]; then set -- "$@" sail_config.c cJSON.c; fi
+        clang -I "$gmp/include" -DHAVE_SETCONFIG -DMAKOTO_SAIL_TRACE "$@" -L "$gmp/lib" -lgmp -lz
     ) || exit 1
 }
 
@@ -90,15 +152,18 @@ probe_entry() {
     if [ "$4" = regenerated ]; then aligned=1 mode=current; fi
     probe_link "$folder" "$5" probe probe.c "-DALIGNED=$aligned"
     (cd "$folder" && ./probe <"$3" >"$work/tmp/observed") || exit 1
-    jq -acS . "$work/tmp/observed" >"$work/tmp/canonical"
+    jq -acS . "$work/tmp/observed" >"$work/tmp/canonical" || exit 1
     proof_call "$work/tmp/reply" branch_trials "$mode" "$work/tmp/canonical"
     trusted=false
     [ -z "${7:-}" ] || trusted=true
-    jq -nS --slurpfile observed "$work/tmp/observed" --arg model "$(proof_archive digest "$2")" \
+    : >"$work/tmp/digests" || exit 1
+    for path in "$2" "$3" "$folder/armv9.o" "$folder/probe.c" "$folder/vector_sail.c"; do
+        pin=$(proof_archive digest "$path") || exit 1
+        echo "$pin" >>"$work/tmp/digests" || exit 1
+    done
+    jq -nS --slurpfile observed "$work/tmp/observed" --rawfile digests "$work/tmp/digests" \
         --slurpfile runtime "$here/regenerated_branches/runtime.json" --arg profile "${8:-$4}" \
-        --arg requests "$(proof_archive digest "$3")" --argjson trusted "$trusted" \
-        --arg object "$(proof_archive digest "$folder/armv9.o")" --arg probe "$(proof_archive digest "$folder/probe.c")" \
-        --arg adapter "$(proof_archive digest "$folder/vector_sail.c")" '
-        {observed: $observed[0], model: $model, runtime: $runtime[0][$profile], requests: $requests,
-         trusted_object: $trusted, object: $object, probe: $probe, adapter: $adapter}' >"$6"
+        --argjson trusted "$trusted" '($digests | split("\n")) as $d |
+        {observed: $observed[0], model: $d[0], runtime: $runtime[0][$profile], requests: $d[1],
+         trusted_object: $trusted, object: $d[2], probe: $d[3], adapter: $d[4]}' >"$6" || exit 1
 }

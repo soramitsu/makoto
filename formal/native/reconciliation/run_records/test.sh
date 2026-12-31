@@ -144,6 +144,8 @@ printf 'namespace X\ndef cuts : List Nat :=\n  [4, 20,\n   4]\n' >module
 printf '{"segments":[{"start":0,"steps":4,"stop":8},{"start":8,"steps":20,"stop":2},{"start":2,"steps":4,"stop":9}]}' >plan
 printf '[{"segments":[0],"steps":4},{"segments":[1],"steps":20},{"segments":[2],"steps":4}]' >rows
 accept '[4,20,4]' cuts module plan rows
+sed 's/[,:]/& /g' plan >changed
+accept '[4,20,4]' cuts module changed rows
 sed 's/20/2 0/' module >changed
 reject 'missing projected partition' cuts changed plan rows
 sed 's/20/21/' module >changed
@@ -158,6 +160,83 @@ sed 's/"steps":20/"steps":19/' rows >changed
 reject 'wrong projected partition' cuts module plan changed
 sed 's/\[2\]/[1]/' rows >changed
 reject 'segments out of order' cuts module plan changed
+
+# A published run of 33 segments, and what a second check found.
+i=0
+: >known
+while [ "$i" -lt 33 ]; do
+    [ "$i" = 0 ] || printf ',' >>known
+    printf '{"index":%s,"memory":{"sha256":"m%s"},"response_sha256":"r%s","trace":{"sha256":"p%s"}}' "$i" "$i" "$i" "$i" >>known
+    i=$((i+1))
+done
+printf '{"request_sha256":"boot","result":"00ff","segments":[%s]}' "$(cat known)" >again
+printf '{"registers":{"total":5},"request_sha256":"boot","result":"00ff","segments":[%s]}' "$(cat known)" >checked
+accept "$(cat again)" reference checked again
+sed 's/"m7"/"m8"/' again >changed
+reject 'different native reference' reference checked changed
+reject 'different native reference' reference checked checked
+
+# Every segment needs the published state, the last one also the result.
+printf '{"index":3,"memory":{"sha256":"m3"},"request_sha256":"q3","response_sha256":"r3","trace":{"sha256":"p3"}}' >third
+printf '{"index":32,"memory":{"sha256":"m32"},"request_sha256":"q32","response_sha256":"r32","trace":{"sha256":"p32"}}' >final
+printf '[[1,13958643712,0],"00","00ff"]' >fields
+accept '{"index":3,"memory":"m3","pc":"p3","request":"q3","response":"r3"}' visible segments 3 again third fields
+accept '{"index":3,"memory":"m3","pc":"p3","request":null,"response":"r3"}' visible continuous 3 again third fields
+accept '{"index":32,"memory":"m32","pc":"p32","request":"q32","response":"r32"}' visible segments 32 again final fields
+reject 'changed native observation 4' visible segments 4 again third fields
+sed 's/"p3"/"p4"/' third >changed
+reject 'changed native observation 3' visible continuous 3 again changed fields
+printf '[[1,13958643716,0],"00","00ff"]' >changed
+reject 'different publication' visible segments 32 again final changed
+accept '{"index":3,"memory":"m3","pc":"p3","request":"q3","response":"r3"}' visible segments 3 again third changed
+printf '[[1,13958643712,0],"00","00fe"]' >changed
+reject 'different publication' visible continuous 32 again final changed
+
+# The report of a run counts the packets and the branch samples.
+printf '{"profile":"regenerated"}' >versions
+printf '[%s]' "$("$bin" visible segments 32 again final fields)" >shown
+printf '[{"index":32,"offset":0,"sha256":"s","size":51,"steps":2}]' >matched
+printf '[{"final":"RET","steps":2}]' >sampled
+pin=$(digest stream)
+reference=$(digest checked)
+accept "{\"boot_sha256\":null,\"final_pc\":13958643712,\"full_schedule\":false,\"matched_packets\":$(cat matched),\"mode\":\"tail\",\"observations\":$(cat sampled),\"packet_bytes\":51,\"packet_reference_sha256\":\"$pin\",\"profile\":\"regenerated\",\"reference_sha256\":\"$reference\",\"result\":\"00ff\",\"samples\":3,\"steps\":2,\"uninterrupted\":false,\"visible\":$(cat shown)}" \
+    report regenerated tail pins versions checked shown matched sampled
+i=0
+: >shown
+while [ "$i" -lt 33 ]; do
+    [ "$i" = 0 ] || printf ',' >>shown
+    printf '{"index":%s}' "$i" >>shown
+    i=$((i+1))
+done
+printf '[%s]' "$(cat shown)" >complete
+printf '[{"final":"DIRCALL","steps":2}]' >snapshot
+accept "{\"boot_sha256\":\"boot\",\"final_pc\":13958643712,\"full_schedule\":true,\"matched_packets\":$(cat matched),\"mode\":\"continuous\",\"observations\":$(cat snapshot),\"packet_bytes\":51,\"packet_reference_sha256\":\"$pin\",\"profile\":\"regenerated\",\"reference_sha256\":\"$reference\",\"result\":\"00ff\",\"samples\":3,\"steps\":2,\"uninterrupted\":true,\"visible\":$(cat complete)}" \
+    report snapshot continuous pins versions checked complete matched snapshot
+reject 'wrong return kind' report snapshot tail pins versions checked complete matched sampled
+reject 'wrong return kind' report regenerated tail pins versions checked complete matched snapshot
+printf '[{"final":"RET","steps":1}]' >changed
+reject 'wrong number of branch samples' report regenerated tail pins versions checked complete matched changed
+
+# The joined branch bytes of all processes have one opening byte.
+printf '{"mode":"segments"}' >stats
+printf '[1,2]' >cut
+printf '{"sha256":"plan"}' >schedule
+{ printf '1\n'; printf '\013\004\011\012'; } >spliced
+{ printf '{"DIR":1}\n'; printf '\010\000\010\010'; printf '\013\004\011\012'; } >predicted
+accept "{\"derived_splice\":{\"branch_sha256\":\"$(tail -c 4 spliced >wire; digest wire)\",\"changed_fallthroughs\":1,\"omitted_resets\":1,\"proof_sha256\":\"$(digest module)\",\"samples\":4,\"schedule_sha256\":\"plan\",\"steps\":[1,2],\"taken\":{\"DIR\":1}},\"mode\":\"segments\"}" \
+    splice pins stats module schedule cut spliced predicted
+{ printf '1\n'; printf '\010\000\010\010'; } >changed
+reject 'wrong spliced wire' splice pins stats module schedule cut changed predicted
+{ printf '1\n'; printf '\013\004\011'; } >changed
+reject 'wrong spliced wire' splice pins stats module schedule cut changed predicted
+sed 's/"steps":3/"steps":4/' pins >changed
+reject 'wrong spliced wire' splice changed stats module schedule cut spliced predicted
+printf '[1,258]' >list
+"$bin" words list >out
+test "$(od -An -v -tu1 out | tr -s ' \n' ' ')" = ' 1 0 0 0 0 0 0 0 2 1 0 0 0 0 0 0 '
+count=$((count+1))
+printf '[1,-1]' >list
+reject 'invalid run records' words list
 reject 'invalid run records' other
 echo "Checked $count packet, state and partition cases."
 finished=yes

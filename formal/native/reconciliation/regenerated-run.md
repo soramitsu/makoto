@@ -1,6 +1,6 @@
 # Native retail comparison after Arm Sail regeneration
 
-[regenerated_run.py](regenerated_run.py) runs the pinned retail link as data
+[regenerated_run.sh](regenerated_run.sh) runs the pinned retail link as data
 inside the compiled Arm emulator. It accepts the historical C snapshot with
 Sail 0.17.1, or the independently regenerated C with Sail 0.19. It pins each
 model and its matching runtime by SHA-256. The generated model is compiled as
@@ -46,10 +46,12 @@ fallthrough kinds. On the snapshot, all fallthrough kinds remain unchanged.
 
 Run from the repository root on a little-endian ARM64 Mac with Apple Clang,
 GMP using 64-bit limbs and zlib. The measured environment used Apple Clang
-21.0.0, GMP 6.3.0, Python 3.12.16, pypcode 4.1.0, capstone 5.0.9,
-z3-solver 5.5.0.0 and unicorn 2.1.4. Put the platform compiler first on
-`PATH`. Set `py` to this Python environment and `build` to the completed
-output of [regenerate_sail.sh](regenerate_sail.sh). Set `snapshot` to the
+21.0.0, GMP 6.3.0 and Unicorn 2.1.4. The driver also needs jq, Kamotsu
+and the self-hosted package driver in `MAKOTO_DRIVER`. It takes built
+readers from the folder `PROOF_READERS`. Put the platform compiler first on
+`PATH`. Set `UNICORN_SDK` to the Unicorn directory that contains
+`include/unicorn` and `lib`, or pass it with `--unicorn-sdk`. Set `build`
+to the completed output of [regenerate_sail.sh](regenerate_sail.sh). Set `snapshot` to the
 pinned historical `armv9.c.gz` and `runtime0171` to the extracted
 `sail-0.17.1/lib` directory. Check the
 [Makoto branch decoder](regenerated_branches/README.md) and the
@@ -63,10 +65,10 @@ work=$(mktemp -d)
 gmp=$(brew --prefix gmp)
 sh "$d/regenerated_branches/test.sh"
 sh "$d/regenerated_run.sh" --controls
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile snapshot \
   --mode tail --model "$snapshot" --runtime "$runtime0171" \
   --gmp "$gmp" --out "$work/snapshot"
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile regenerated \
   --mode tail --model "$build/arm-v9.4-a/c/armv9.c" --runtime "$build/lib" \
   --gmp "$gmp" --out "$work/regenerated"
 ```
@@ -76,19 +78,19 @@ The two modes in each profile can share the identical unmodified model
 object. The following commands rebuild it for each run.
 
 ```sh
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile snapshot \
   --mode segments --jobs 2 --model "$snapshot" --runtime "$runtime0171" \
   --gmp "$gmp" --out "$work/snapshot-segments"
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile snapshot \
   --mode continuous --model "$snapshot" --runtime "$runtime0171" \
   --gmp "$gmp" --out "$work/snapshot-continuous"
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile regenerated \
   --mode segments --jobs 3 --model "$build/arm-v9.4-a/c/armv9.c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/segments"
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile regenerated \
   --mode continuous --model "$build/arm-v9.4-a/c/armv9.c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/continuous"
-"$py" -OB "$d/regenerated_run.py" --compare --evidence "$e" --archive "$work" \
+sh "$d/regenerated_run.sh" --compare --evidence "$e" --archive "$work" \
   --out "$work/comparison.json"
 ```
 
@@ -99,11 +101,11 @@ input, object and executable digests for provenance. Rebuilding from the
 source inputs and executing again is needed to reproduce a native observation.
 
 ```sh
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile snapshot \
   --mode tail --archive "$work/snapshot"
-"$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
+sh "$d/regenerated_run.sh" --evidence "$e" --profile regenerated \
   --mode tail --archive "$work/regenerated"
-"$py" -OB "$d/regenerated_run.py" --compare --evidence "$e" --archive "$work" \
+sh "$d/regenerated_run.sh" --compare --evidence "$e" --archive "$work" \
   --check "$work/comparison.json"
 ```
 
@@ -178,7 +180,9 @@ UNKNOWN as the model does. Taken samples retain their actual local byte.
 The checker compares the result to the branch prediction for the unbroken
 schedule and checks the partition against the pinned Lean source.
 
-The runner independently replays all four recordings against the original
+The [segment functions](segment_host.sh) compute the inputs, the schedule and
+the predicted states of every run. [The run functions](retail_host.sh) execute
+the model and compare its files. The runner independently replays all four recordings against the original
 schedule and packets. The [Makoto comparison](regenerated_branches/src/comparison.mkt)
 checks the canonical reports and build inputs, reads the branch files
 again as data and compares the reconstructed streams directly with the

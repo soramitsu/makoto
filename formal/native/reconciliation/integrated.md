@@ -165,9 +165,10 @@ rebuilds the two manifests and reports, checks the stream inventory and
 hashes, and verifies the counters from the independent runner. Run its
 portable fixture with `sh "$d/retail_views/test.sh"`.
 
-Use the earlier retail evidence tree at `$q/niuepay-machine` and set `py`
-to the interpreter with the retail dependencies. Only `--retail` calls
-the existing Unicorn and trace observer in [regenerated_run.py](regenerated_run.py). Each invocation checks
+Use the earlier retail evidence tree at `$q/niuepay-machine` and set
+`UNICORN_SDK` to the Unicorn 2.1.4 directory that contains `include/unicorn`
+and `lib`. Only `--retail` calls the existing Unicorn and trace observer in
+[regenerated_run.sh](regenerated_run.sh). Each invocation checks
 the source ledger, boot image and prior run. The continuous recorder
 links the stated object with instrumented runtime callbacks. No reference
 instruction packets steer execution. After the child exits the replay
@@ -175,9 +176,9 @@ compares each packet, the 33 checkpoint responses, PC traces, memory
 events, branch samples, control bytes, initial register bank and result.
 
 ```sh
-PYTHON="$py" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/joint" \
+UNICORN_SDK="$sdk" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/joint" \
   --gmp "$gmp" --out "$work/retail"
-PYTHON="$py" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/selected" \
+UNICORN_SDK="$sdk" sh "$d/integrated_runner.sh" --retail --evidence "$q" --build "$work/selected" \
   --policy --gmp "$gmp" --out "$work/policy-retail"
 sh "$d/integrated_runner.sh" --observations --packet "$packet" \
   --records "$work" --out "$work/observations"

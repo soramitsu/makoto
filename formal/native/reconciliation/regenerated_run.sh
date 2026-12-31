@@ -1,12 +1,91 @@
 #!/bin/sh
-# Check the readers of the native retail recordings on small inputs that
-# regenerated_branches supplies. This does not open a retained recording.
+# Compare native runs of the pinned Arm emulator C from two Sail revisions
+# with the reference recording of the retail call. The inputs of the model
+# are computed from the pinned link and seed. An archive is read as data.
+# --controls checks the readers on the small inputs of regenerated_branches
+# and opens no recording.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
-usage() { echo 'usage: regenerated_run.sh --controls'; }
+usage() {
+    echo 'usage: regenerated_run.sh --controls'
+    echo '       regenerated_run.sh --evidence DIR --profile snapshot|regenerated'
+    echo '           --mode callers|tail|segments|continuous [--jobs N] [--unicorn-sdk DIR]'
+    echo '           (--archive DIR | --out NEW-DIR --model FILE --runtime DIR --gmp DIR)'
+    echo '       regenerated_run.sh --compare --evidence DIR --archive DIR (--out NEW-FILE | --check FILE)'
+    echo '           [--unicorn-sdk DIR]'
+    echo '       regenerated_run.sh --observe-continuous EVIDENCE ROOT WORK measured|saved'
+    echo 'The Unicorn folder holds include and lib. It can also be set in UNICORN_SDK.'
+}
+refuse() { usage >&2; echo "regenerated_run.sh: error: $1" >&2; exit 2; }
+absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 case ${1:-} in --help|-h) usage; exit 0 ;; esac
-if [ "$#" -ne 1 ] || [ "$1" != --controls ]; then usage >&2; exit 2; fi
+task=run sdk=${UNICORN_SDK:-}
+evidence='' archive='' out='' check='' mode='' profile='' jobs=1 model='' runtime='' gmp=''
+case ${1:-} in
+--controls)
+    [ "$#" = 1 ] || refuse '--controls takes no other option'
+    task=controls
+    shift ;;
+--compare) task=compare; shift ;;
+--observe-continuous)
+    task=observe
+    [ "$#" = 5 ] || { echo 'bad observation request' >&2; exit 1; }
+    case $5 in measured|saved) ;; *) echo 'bad observation request' >&2; exit 1 ;; esac
+    evidence=$(absolute "$2")
+    root=$(absolute "$3")
+    folder=$(absolute "$4")
+    mode=$5
+    shift 5 ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case $1 in
+    --help|-h) usage; exit 0 ;;
+    --*=*) name=${1%%=*} value=${1#*=}; shift ;;
+    --*) [ "$#" -gt 1 ] || refuse "expected a value for $1"; name=$1 value=$2; shift 2 ;;
+    *) refuse "unexpected argument $1" ;;
+    esac
+    [ -n "$value" ] || refuse "expected a value for $name"
+    case $task$name in
+    *--evidence) evidence=$(absolute "$value") ;;
+    *--archive) archive=$(absolute "$value") ;;
+    *--out) out=$(absolute "$value") ;;
+    *--unicorn-sdk) sdk=$(absolute "$value") ;;
+    compare--check) check=$(absolute "$value") ;;
+    run--mode) mode=$value ;;
+    run--profile) profile=$value ;;
+    run--jobs) jobs=$value ;;
+    run--model) model=$(absolute "$value") ;;
+    run--runtime) runtime=$(absolute "$value") ;;
+    run--gmp) gmp=$(absolute "$value") ;;
+    *) refuse "unexpected argument $name" ;;
+    esac
+done
+case $task in
+compare)
+    if [ -z "$evidence" ] || [ -z "$archive" ]; then refuse '--evidence and --archive are required'; fi
+    if [ -n "$out" ] && [ -n "$check" ]; then refuse 'choose --out or --check'; fi
+    [ -n "$out$check" ] || refuse 'choose --out or --check'
+    if [ -n "$out" ] && { [ -e "$out" ] || [ -L "$out" ]; }; then refuse 'choose a new output file'; fi ;;
+run)
+    [ -n "$evidence" ] || refuse '--evidence is required'
+    case $mode in callers|tail|segments|continuous) ;; *) refuse 'choose a --mode' ;; esac
+    case $profile in snapshot|regenerated) ;; *) refuse 'choose a --profile' ;; esac
+    if [ -n "$archive" ] && [ -n "$out" ]; then refuse 'choose --archive or --out'; fi
+    [ -n "$archive$out" ] || refuse 'choose --archive or --out'
+    if [ -n "$archive" ] && [ -n "$model$runtime$gmp" ]; then refuse 'archive mode takes no build inputs'; fi
+    if [ -n "$out" ]; then
+        for value in "$model" "$runtime" "$gmp"; do
+            [ -n "$value" ] || refuse 'a fresh run requires --model --runtime --gmp'
+        done
+        [ ! -e "$out" ] || refuse '--out must be a new directory'
+    fi
+    case $jobs in ''|*[!0-9]*|0*) jobs=0 ;; esac
+    if [ "$jobs" -lt 1 ] || { [ "$mode" = continuous ] && [ "$jobs" != 1 ]; }; then
+        refuse 'use positive --jobs for segmented runs and one for continuous'
+    fi ;;
+esac
+if [ "$task" != controls ] && [ -z "$sdk" ]; then refuse 'supply --unicorn-sdk or UNICORN_SDK'; fi
 . "$here/proof_host.sh"
 . "$here/branch_host.sh"
 . "$here/model_probe.sh"
@@ -14,6 +93,97 @@ proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+
+if [ "$task" != controls ]; then
+    . "$here/segment_host.sh"
+    . "$here/retail_host.sh"
+fi
+# measured compiles the model with its observer and runs it.
+measured() {
+    native=$work/native
+    mkdir "$native" "$out"
+    gmp=$(CDPATH='' cd -- "$gmp" && pwd -P)
+    probe_model "$model" "$native/armv9.c" "$profile"
+    kind=segmented
+    [ "$mode" != continuous ] || kind=continuous
+    probe_observer "$native" "$runtime" "$profile" "$kind"
+    probe_digests "$native" "$work/files"
+    probe_object "$native" "$native/armv9.c" "$gmp"
+    probe_steps "$native" "$gmp" "$kind"
+    object=$(proof_archive digest "$native/armv9.o")
+    program=$(proof_archive digest "$native/sail-steps")
+    jq -acS --arg object "$object" --arg program "$program" \
+        '{inputs: ., object_sha256: $object, executable_sha256: $program}' "$work/files" >"$work/build"
+    proof_archive pretty "$work/build" >"$out/build.json"
+    retail_execute "$native/sail-steps" "$out/run" "$mode" "$jobs"
+}
+case $task in
+observe)
+    retail_trial "$evidence"
+    if [ "$mode" = measured ]; then
+        echo 'Starting integrated continuous run'
+        retail_execute "$folder/input/sail-steps" "$root/run" continuous 1
+    fi
+    echo '{}' >"$work/none"
+    retail_verify "$root/run" continuous regenerated "$work/none" "$work/report"
+    retail_versions regenerated "$work/versions"
+    set -C
+    proof_archive pretty "$work/versions" >"$folder/versions"
+    proof_archive pretty "$work/report" >"$folder/stats"
+    set +C
+    finished=yes
+    exit 0 ;;
+compare)
+    retail_trial "$evidence"
+    retail_hashes segmented "$work/hashes0"
+    retail_hashes continuous "$work/hashes1"
+    jq -c .sha256 "$work/trial/plan" >"$work/list"
+    cat "$work/hashes0" "$work/hashes1" >>"$work/list"
+    for profile in snapshot regenerated; do
+        retail_versions "$profile" "$work/versions"
+        for mode in segments continuous; do
+            name=$mode
+            [ "$profile" = regenerated ] || name=snapshot-$mode
+            echo "Checking $name"
+            retail_verify "$archive/$name/run" "$mode" "$profile" "$work/versions" "$work/report"
+            cat "$work/report" >>"$work/list"
+        done
+    done
+    jq -acs . "$work/list" >"$work/recordings"
+    if [ -n "$out" ]; then set -- --out "$out"; else set -- --check "$check"; fi
+    proof_call "$work/answer" regenerated_branches compare "$archive" "$@" "$work/recordings"
+    cat "$work/answer"
+    finished=yes
+    exit 0 ;;
+run)
+    echo 'Replaying schedule, source ledger, Unicorn and pinned reference'
+    retail_trial "$evidence"
+    if [ -n "$out" ]; then
+        measured
+        note='Fresh native execution.'
+    else
+        note='Recording consistency only.'
+    fi
+    retail_versions "$profile" "$work/versions"
+    retail_verify "$out$archive/run" "$mode" "$profile" "$work/versions" "$work/report"
+    proof_archive pretty "$work/report" >"$work/pretty"
+    if [ -n "$out" ]; then cp "$work/pretty" "$out/report.json"
+    else
+        "$PATH_CONTROLS" file "$archive/report.json" 1048576 >"$work/saved" 2>/dev/null || proof_die 'invalid report'
+        cmp -s "$work/saved" "$work/pretty" || proof_die 'unexpected recorded result'
+    fi
+    echo "$note"
+    steps=$(jq .steps "$work/report")
+    starts=$(jq '.observations | length' "$work/report")
+    last=$(jq -r '.observations[-1].final' "$work/report")
+    bytes=$(jq .packet_bytes "$work/report")
+    runs=runs
+    [ "$starts" != 1 ] || runs=run
+    echo "Checked $(retail_grouped "$steps") steps in $starts independently initialized $runs. Last kind $last."
+    echo "Matched $(retail_grouped "$bytes") bytes of original instruction records."
+    finished=yes
+    exit 0 ;;
+esac
 # Find every reader first. A missing tool must not pass for a refusal.
 for name in proof_archive path_controls regenerated_branches run_records sail_snapshot; do proof_reader "$name"; done
 data=$work/data
@@ -28,7 +198,8 @@ records() { reply=$1; shift; proof_call "$reply" run_records "$@"; }
 octets() {
     file=$1 filter=$2
     shift 2
-    printf '%b' "$(jq -j "$@" "$filter | .[] | \"\\\\0\\(. / 64 | floor)\\(. / 8 | floor % 8)\\(. % 8)\"" "$work/stimuli")" >"$file"
+    octal=$(jq -j "$@" "$filter | .[] | \"\\\\0\\(. / 64 | floor)\\(. / 8 | floor % 8)\\(. % 8)\"" "$work/stimuli")
+    printf '%b' "$octal" >"$file"
 }
 # words FILE FILTER [JQ-ARGUMENT...] writes little-endian 32-bit words.
 words() {

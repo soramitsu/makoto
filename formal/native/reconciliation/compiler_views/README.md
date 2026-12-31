@@ -18,8 +18,9 @@ For a full run use the [compiler reproduction commands](../runtime-reads.md).
 The [host](../compiler_execution.sh) authenticates the model through
 [compiler_inputs](../compiler_inputs/README.md), compiles trusted local
 code and transports the resulting bytes.
-[compiler_execution.py](../compiler_execution.py) still runs the
-instruction handler readers and the comparisons with the evidence bundle.
+The [handler steps](../handler_host.sh) repeat the symbolic readers of the
+instructions. The [run functions](../retail_host.sh) execute the retail
+call and compare it with the evidence bundle.
 All checker inputs after the mode and optional profile and identity are
 file paths. Most modes write one JSON value on success.
 

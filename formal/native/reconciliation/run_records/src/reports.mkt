@@ -1,0 +1,236 @@
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::equal;
+use std::json::field;
+use std::json_edit::overlay;
+use std::json_edit::remove_member;
+use std::json_edit::set_member;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::append_words64;
+use std::sha256::hex;
+
+fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    if why.len() == 0 { append(&mut why,&reason); }
+    None
+}
+
+pub fn reference(prior: &[u8], observed: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if prior.len() == 0 { return None; }
+    let whole = sorted_ascii(&prior)?;
+    let kept = remove_member(&whole,0,b"registers")?;
+    let seen = sorted_ascii(&observed)?;
+    if !equal(&kept,&seen) { refuse(&mut why,b"different native reference")?; return None; }
+    if kept.len() == 0 { return None; }
+    Some(kept)
+}
+
+// The run ends at the return address of the caller.
+fn published(prior: &[u8], response: &[u8]) -> Option<bool> uses alloc {
+    let parts = array_offsets(&response,0)?;
+    if parts.len() != 3 { return None; }
+    let fields = array_offsets(&response,parts[0])?;
+    if fields.len() < 2 { return None; }
+    let stop = unsigned(&response,fields[1])?;
+    let result_hex = string(&response,parts[2])?;
+    let wanted = string(&prior,field(&prior,0,b"result"))?;
+    Some(stop == 0x340000000 && equal(&result_hex,&wanted))
+}
+
+pub fn visible(prior: &[u8], index: usize, record: &[u8], response: &[u8], continuous: bool,
+               why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if prior.len() == 0 || index > 32 { return None; }
+    let known = sorted_ascii(&prior)?;
+    let segments = array_offsets(&known,field(&known,0,b"segments"))?;
+    if segments.len() != 33 || index >= segments.len() { return None; }
+    let wanted = encoded(&known,segments[index])?;
+    let doc = sorted_ascii(&record)?;
+    let request = encoded(&doc,field(&doc,0,b"request_sha256"))?;
+    let seen = remove_member(&doc,0,b"request_sha256")?;
+    if !equal(&seen,&wanted) {
+        let mut reason = writer();
+        put(&mut reason,b"changed native observation ");
+        number(&mut reason,index as u64);
+        let text = finish(reason)?;
+        refuse(&mut why,&text)?;
+        return None;
+    }
+    if index == 32 {
+        let last = published(&known,&response);
+        if last != Some(true) { refuse(&mut why,b"different publication")?; return None; }
+    }
+    let memory = encoded(&doc,field(&doc,field(&doc,0,b"memory"),b"sha256"))?;
+    let trace = encoded(&doc,field(&doc,field(&doc,0,b"trace"),b"sha256"))?;
+    let reply = encoded(&doc,field(&doc,0,b"response_sha256"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"index\":");
+    number(&mut out,index as u64);
+    put(&mut out,b",\"memory\":");
+    put(&mut out,&memory);
+    put(&mut out,b",\"pc\":");
+    put(&mut out,&trace);
+    put(&mut out,b",\"request\":");
+    if continuous { put(&mut out,b"null"); } else { put(&mut out,&request); }
+    put(&mut out,b",\"response\":");
+    put(&mut out,&reply);
+    put(&mut out,b"}");
+    let row = finish(out)?;
+    if row.len() == 0 { return None; }
+    Some(row)
+}
+
+fn total(doc: &[u8], rows: &[usize], name: &[u8]) -> Option<u64> uses alloc {
+    let mut sum = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,field(&doc,rows[i],&name))?;
+        if n > 1000000000000 || sum > 1000000000000000 { return None; }
+        sum += n;
+    }
+    Some(sum)
+}
+
+// The complete schedule has the 33 segments in order.
+fn complete(doc: &[u8], rows: &[usize]) -> bool uses alloc {
+    if rows.len() != 33 { return false; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return false; }
+        if unsigned(&doc,field(&doc,rows[i],b"index")) != Some(i as u64) { return false; }
+    }
+    true
+}
+
+pub fn report(versions: &[u8], reference: &[u8], stream: &[u8], visible: &[u8], packets: &[u8],
+              observations: &[u8], mode: &[u8], recent: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if visible.len() == 0 { return None; }
+    let transfers = array_offsets(&packets,0)?;
+    let samples = array_offsets(&observations,0)?;
+    let rows = array_offsets(&visible,0)?;
+    let steps = total(&packets,&transfers,b"steps")?;
+    let bytes = total(&packets,&transfers,b"size")?;
+    let observed = total(&observations,&samples,b"steps")?;
+    if observed != steps { refuse(&mut why,b"wrong number of branch samples")?; return None; }
+    if samples.len() == 0 || samples.len() > 33 || steps > 1000000000000 { return None; }
+    let last = string(&observations,field(&observations,samples[samples.len()-1],b"final"))?;
+    let known = if recent { equal(&last,b"RET") } else { equal(&last,b"DIRCALL") };
+    if !known { refuse(&mut why,b"wrong return kind")?; return None; }
+    let continuous = equal(&mode,b"continuous");
+    let prior = checked(&reference)?;
+    let reference_id = hex(&reference);
+    let publication = encoded(&prior,field(&prior,0,b"result"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"boot_sha256\":");
+    if continuous {
+        let boot = encoded(&prior,field(&prior,0,b"request_sha256"))?;
+        put(&mut out,&boot);
+    } else { put(&mut out,b"null"); }
+    put(&mut out,b",\"final_pc\":13958643712,\"full_schedule\":");
+    if complete(&visible,&rows) { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"matched_packets\":");
+    put(&mut out,&packets);
+    put(&mut out,b",\"mode\":\"");
+    put(&mut out,&mode);
+    put(&mut out,b"\",\"observations\":");
+    put(&mut out,&observations);
+    put(&mut out,b",\"packet_bytes\":");
+    number(&mut out,bytes);
+    put(&mut out,b",\"packet_reference_sha256\":\"");
+    put(&mut out,&stream);
+    put(&mut out,b"\",\"reference_sha256\":\"");
+    put(&mut out,&reference_id);
+    put(&mut out,b"\",\"result\":");
+    put(&mut out,&publication);
+    put(&mut out,b",\"samples\":");
+    number(&mut out,steps+samples.len() as u64);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,steps);
+    put(&mut out,b",\"uninterrupted\":");
+    if continuous { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"visible\":");
+    put(&mut out,&visible);
+    put(&mut out,b"}");
+    let stats = finish(out)?;
+    let joined = overlay(&versions,&stats)?;
+    let text = sorted_ascii(&joined)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The position after the first line of a reply.
+fn body(reply: &[u8]) -> Option<usize>
+    ensures match result { Some(p) => p > 0 && p <= reply.len(), None => true, }
+{
+    for i in 0usize..reply.len() {
+        if i > 1048576 { return None; }
+        if reply[i] == 10 { return Some(i+1); }
+    }
+    None
+}
+
+pub fn splice(report: &[u8], module: &[u8], plan: &[u8], cuts: &[u8], joined: &[u8], states: &[u8],
+              steps: u64, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if joined.len() == 0 { return None; }
+    let a = body(&joined)?;
+    let b = body(&states)?;
+    if a == 0 || a > joined.len() || b == 0 || b > states.len() { return None; }
+    let both = states.len()-b;
+    let count = both/2;
+    let mut same = both%2 == 0 && joined.len()-a == count && steps < 0xffffffff && count as u64 == steps+1;
+    if same && count <= states.len()-b { same = equal(&joined[a..joined.len()],&states[b+count..states.len()]); }
+    if !same { refuse(&mut why,b"wrong spliced wire")?; return None; }
+    let parts = array_offsets(&cuts,0)?;
+    if parts.len() == 0 { return None; }
+    let schedule = encoded(&plan,field(&plan,0,b"sha256"))?;
+    let wire = hex(&joined[a..joined.len()]);
+    let partition = hex(&module);
+    let mut out = writer();
+    put(&mut out,b"{\"branch_sha256\":\"");
+    put(&mut out,&wire);
+    put(&mut out,b"\",\"changed_fallthroughs\":");
+    put(&mut out,&joined[0..a-1]);
+    put(&mut out,b",\"omitted_resets\":");
+    number(&mut out,(parts.len()-1) as u64);
+    put(&mut out,b",\"proof_sha256\":\"");
+    put(&mut out,&partition);
+    put(&mut out,b"\",\"samples\":");
+    number(&mut out,count as u64);
+    put(&mut out,b",\"schedule_sha256\":");
+    put(&mut out,&schedule);
+    put(&mut out,b",\"steps\":");
+    put(&mut out,&cuts);
+    put(&mut out,b",\"taken\":");
+    put(&mut out,&states[0..b-1]);
+    put(&mut out,b"}");
+    let row = finish(out)?;
+    let doc = sorted_ascii(&report)?;
+    let whole = set_member(&doc,0,b"derived_splice",&row)?;
+    let text = sorted_ascii(&whole)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn words(list: &[u8]) -> Option<Vec<u8>> {
+    let doc = checked(&list)?;
+    let items = array_offsets(&doc,0)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..items.len()
+        invariant out.len()%8 == 0
+    {
+        if i >= items.len() { return None; }
+        let value = unsigned(&doc,items[i])?;
+        let n = [value];
+        let added = append_words64(&mut out,&n);
+        if !added || out.len()%8 != 0 { return None; }
+    }
+    if out.len()%8 != 0 { return None; }
+    Some(out)
+}
