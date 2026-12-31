@@ -194,7 +194,7 @@ malformed flags "$work/small"
 # The theorem must be the first that the change breaks.
 fails() {
     lean_build Changed "$1"
-    "$semantics_controls" failure flags Changed "$2" "$status" "$1" "$proof/run.log"
+    refused flags Changed "$2" "$1"
 }
 # Without a change, every shortened module is accepted.
 jq -r '[.flags.proofs[], .flags.changes[] | .[-2:]] | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end)

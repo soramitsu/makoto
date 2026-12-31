@@ -32,7 +32,8 @@ while [ "$n" -lt "$total" ]; do
     words=$(jq -r '.args | @sh' ../case)
     eval "set -- $words"
     code=0
-    "$reader" "$@" >../output 2>../reason || code=$?
+    # With set -e, Bash 3.2 gives a missing program the status 1.
+    (set +e; "$reader" "$@" >../output 2>../reason; exit $?) || code=$?
     kind=$(jq -r 'if has("output") then "output" else "refusal" end' ../case)
     if [ "$kind" = output ]; then
         jq -j .output ../case >../want

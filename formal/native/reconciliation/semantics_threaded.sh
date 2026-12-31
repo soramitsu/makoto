@@ -108,7 +108,7 @@ while [ "$i" -lt "$total" ]; do
     name=${row%% *} theorem=${row#* }
     "$semantics_controls" statement "$pinned" threaded "$i" "$here/$name.lean" >"$proof/Changed.lean"
     lean_run lean -j1 Changed.lean
-    "$semantics_controls" failure threaded Changed "$theorem" "$status" "$proof/Changed.lean" "$proof/run.log"
+    refused threaded Changed "$theorem" "$proof/Changed.lean"
     echo "Rejected altered statement in $theorem"
     i=$((i+1))
 done
@@ -133,7 +133,7 @@ while [ "$i" -lt "$total" ]; do
         previous=$name
         [ "$name" != "$goal" ] || break
     done
-    "$semantics_controls" failure threaded "$goal" "$theorem" "$status" "$here/$goal.lean" "$proof/run.log"
+    refused threaded "$goal" "$theorem" "$here/$goal.lean"
     echo "Rejected altered $function in $theorem"
     i=$((i+1))
 done

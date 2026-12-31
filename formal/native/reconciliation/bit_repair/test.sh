@@ -64,7 +64,8 @@ cmp repaired a/lib/sail.c
 
 refuse() {
     code=0
-    "$reader" "$@" >partial 2>reason || code=$?
+    # With set -e, Bash 3.2 gives a missing program the status 1.
+    (set +e; "$reader" "$@" >partial 2>reason; exit $?) || code=$?
     test "$code" = 1 && test ! -s partial
 }
 changed() {

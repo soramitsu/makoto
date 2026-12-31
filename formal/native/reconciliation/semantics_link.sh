@@ -191,6 +191,7 @@ reject_reached() {
         name=$(jq -r --argjson i "$i" '.mutations[$i][0]' "$work/controls.json")
         "$semantics_records" edit "$cases" "$i" "$here/$theorem.lean" >"$work/tmp/edit"
         proof_split "$work/tmp/edit" "$work/tmp/header" "$work/proof/Changed.lean"
+        rm -f "$work/tmp/changed"
         status=0
         (
             cd "$work/proof" || exit 2

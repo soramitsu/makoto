@@ -142,8 +142,7 @@ while [ "$i" -lt "$total" ]; do
         proof_value "$work/packet" /source >"$work/changed.lean"
         lean_good SemanticsImage "$work/changed.lean"
         lean_build SemanticsBodies "$here/SemanticsBodies.lean"
-        "$semantics_controls" failure bodies SemanticsBodies "$theorem" "$status" \
-            "$proof/SemanticsBodies.lean" "$proof/run.log"
+        refused bodies SemanticsBodies "$theorem" "$proof/SemanticsBodies.lean"
         echo "Changed body rejected by $theorem"
     fi
     i=$((i+1))
@@ -156,7 +155,7 @@ while [ "$i" -lt "$total" ]; do
     theorem=$(jq -r --argjson i "$i" '.bodies.proofs[$i][3]' "$plan")
     "$semantics_controls" statement "$pinned" bodies "$i" "$here/$name.lean" >"$work/changed.lean"
     lean_build "$name" "$work/changed.lean"
-    "$semantics_controls" failure bodies "$name" "$theorem" "$status" "$work/changed.lean" "$proof/run.log"
+    refused bodies "$name" "$theorem" "$work/changed.lean"
     echo "Changed statement rejected by $theorem"
     i=$((i+1))
 done

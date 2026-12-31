@@ -140,14 +140,23 @@ sail_failure.c 8ee184d2d2c54af090e5e169541e734c1f63b08024a6b5734e454256953a7024
 EOF
 }
 
-# Translate three listings. A refusal has a reason. Silence is a failure of
-# the reader and stops the run.
+# Translate three listings. A refusal has the status 1 and a reason. Silence,
+# another status and a file that cannot be written are failures of the run.
+# They stop it, also inside a condition.
 lower() {
-    if "$semantics_images" "$1" "$2" "$3/armv9.ll" "$3/sail.c.ll" "$3/sail_failure.c.ll" >"$4" 2>"$work/reason"; then
-        return 0
-    fi
-    [ -s "$work/reason" ] || proof_die 'invalid Core inputs'
-    return 1
+    : >"$4" || exit 1
+    : >"$work/reason" || exit 1
+    code=0
+    # With set -e, Bash 3.2 gives a missing program the status 1.
+    (
+        set +e
+        "$semantics_images" "$1" "$2" "$3/armv9.ll" "$3/sail.c.ll" "$3/sail_failure.c.ll" >"$4" 2>"$work/reason"
+        exit $?
+    ) || code=$?
+    if [ "$code" = 0 ] && [ -s "$4" ]; then return 0; fi
+    if [ "$code" = 1 ] && [ -s "$work/reason" ]; then return 1; fi
+    cat "$work/reason" >&2
+    proof_die 'invalid Core inputs'
 }
 
 # Translate or stop with the reason.
@@ -186,6 +195,8 @@ malformed() {
 lean_run() {
     tool=$1
     shift
+    # A control reads this file. It must not see an earlier transcript.
+    rm -f "$proof/run.log"
     status=0
     (
         cd "$proof" || exit 2
@@ -209,6 +220,14 @@ clip() { jq -jRs --argjson count "$2" '.[0:$count]' "$1"; }
 
 # An exit code as text. A signal gives a negative number.
 exit_code() { if [ "$1" -gt 128 ]; then echo "-$(($1 - 128))"; else echo "$1"; fi; }
+
+# refused KIND NAME THEOREM SOURCE: the last compiler run must have rejected
+# the theorem. Lean reports an error with the status 1. A run that a signal
+# or a limit ended rejects nothing, whatever it printed before.
+refused() {
+    [ "$status" -le 1 ] || failed "unexpected Lean exit $(exit_code "$status") for $3" 1200
+    "$semantics_controls" failure "$1" "$2" "$3" "$status" "$4" "$proof/run.log"
+}
 
 # Compile without a warning, then replay the module in the kernel. Keep the
 # transcript of the compiler.

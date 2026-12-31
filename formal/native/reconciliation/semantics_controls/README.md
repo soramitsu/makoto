@@ -24,7 +24,8 @@ A changed proof has to fail in the theorem that the plan names. That is the
 last declaration above the first error. The bodies count theorems only. The
 flags and threaded proofs count definitions as well. The flags refuse an
 unknown name or a timeout as a reason, because such a control tests
-nothing. The threaded proofs require exit status 1.
+nothing. The threaded proofs require exit status 1. The drivers require it for
+all three, so a compiler that a signal or a limit ended has rejected nothing.
 
 ## Check
 
@@ -37,3 +38,11 @@ sh formal/native/reconciliation/semantics_controls/test.sh
 [The recorded calls](cases.json) contain changed proofs, transcripts and
 audits with the answers of the Python drivers. The test also compares every
 edited statement and 383 shortened proofs with their digests.
+
+[The test of the drivers](../semantics_host_test.sh) checks that only a reader
+or Lean can reject a changed input. A missing program, a crash or a failed copy
+has to stop the run. It needs no Lean and no built reader:
+
+```sh
+sh formal/native/reconciliation/semantics_host_test.sh
+```
