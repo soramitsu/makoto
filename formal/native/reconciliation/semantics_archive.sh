@@ -1,7 +1,8 @@
 # Steps that the drivers for the control flow archives share. Source this
 # file after integrated_host.sh and semantics_host.sh. The driver sets
 # semantics, integrated, packet, arm, lean, out and archive from its options.
-# shellcheck shell=sh disable=SC2154
+# shellcheck shell=sh disable=SC2154,SC2031 source=dispatch_host.sh
+. "$here/dispatch_host.sh"
 plan=$here/semantics_extract/plan.json
 policy=$here/constraint_guards/profile.json
 cases=$here/semantics_records/cases.json
@@ -127,40 +128,67 @@ flow_paths() {
     [ "$(distinct "$work/added")" = 37 ] || proof_die 'wrong generated closure'
 }
 
+# The 138 modules below the thirty terminal decoders go to $work/base and
+# their transcripts to $work/outer.json. $work/decoder gets the dispatch
+# tables of the Sail sources in source.json, their first part in tables.json
+# and those of the policy model in generated/model.json.
+terminal_parents() {
+    compiler=$arm/compiler
+    authentic "$compiler/terminal/report.json" 1048576 terminal "$work/tmp/terminal"
+    member "$work/tmp/terminal" /results >"$work/tmp/results"
+    proof_call "$work/tmp/claims" terminal_group call-claims "$work/tmp/results"
+    sized "$compiler/terminal/TerminalProgram.lean" 1048576
+    cp "$work/tmp/sized" "$work/base/TerminalProgram.lean"
+    bindings=$(dispatch_pin bindings)
+    edges=$(dispatch_pin edges)
+    step=$(sha256 "$here/TerminalStep.lean")
+    body=$(sha256 "$work/base/TerminalProgram.lean")
+    jq -n --slurpfile results "$work/tmp/results" --arg bindings "$bindings" --arg edges "$edges" \
+        --arg step "$step" --arg program "$body" \
+        '{bindings: $bindings, edges: $edges, step: $step, program: $program, results: $results[0]}' >"$work/tmp/doc"
+    member "$work/tmp/terminal" '' >"$work/tmp/first"
+    member "$work/tmp/doc" '' >"$work/tmp/second"
+    cmp -s "$work/tmp/first" "$work/tmp/second" || proof_die 'different terminal packet'
+    proof_reader arm_sources
+    "$reader" inspect new "$packet/inputs/new/arm-v9.4-a" >"$work/tmp/sources" 2>/dev/null ||
+        proof_die 'invalid Sail input or destination'
+    # This driver rebuilds the program from the sources and the model and
+    # checks the modules and reports below it.
+    sh "$here/terminal_boot.sh" --calls --packet "$packet" --arm "$arm" --archive "$compiler/terminal" \
+        >"$work/tmp/checked" || exit 1
+    mkdir "$work/decoder" "$work/decoder/tmp"
+    ln -s "$work/readers" "$work/decoder/readers"
+    (
+        # The functions of dispatch_host.sh write fixed names below $work.
+        # The exit trap still has to remove the whole folder.
+        parent=$work
+        # shellcheck disable=SC2030
+        work=$parent/decoder
+        dispatch_bindings "$packet" "$arm" "$compiler/fixed/dispatch.json" "$compiler/formals/formals.json"
+        dispatch_read "$work/edges.json" "$compiler/edges/report.json" 2097152 "$edges"
+        dispatch_read "$work/bound.json" "$compiler/bindings/report.json" 1048576 "$bindings"
+        dispatch_modules "$work/files.json" "$parent/base"
+        dispatch_modules "$work/more.json" "$parent/base"
+        cp "$here/DecodeLeaves.lean" "$here/TerminalStep.lean" "$parent/base/"
+        dispatch_json .erased "$work/edges.json" >"$work/short.json"
+        proof_call "$parent/base/DecodeCases.lean" decoder_edges cases "$work/short.json"
+        jq -c --slurpfile bound "$work/bound.json" --slurpfile edges "$work/edges.json" \
+            --slurpfile results "$parent/tmp/results" \
+            '.outputs + $bound[0].outputs + $edges[0].results + $results[0]' "$work/base.json" >"$parent/tmp/logs"
+        dispatch_generated "$parent/joint/armv9.c" "$work/generated"
+        # A digest that could not be computed leaves this mark.
+        [ ! -e "$work/unread" ] || proof_die 'missing digest'
+    )
+    member "$work/tmp/logs" '' >"$work/outer.json"
+}
+
 # The 230 modules below the decoder theorem in $work/base, with
 # expected.json. The 19 modules composed from them go to $work/composed and
 # the facts for their report to summary.json.
 decoder_parents() {
     joint "$packet" "$arm"
-    packet_dir=$(absolute "$packet")
-    arm_dir=$(absolute "$arm")
-    mkdir "$work/base" "$work/dispatch" "$work/composed" "$work/tmp/decoder"
-    # terminal_boot.py and dispatch_audit.py have no native replacement yet.
-    (cd "$here" && "${PYTHON:-python3.12}" -OBS -c '
-import json, sys, dispatch_audit, terminal_boot
-from pathlib import Path
-packet, arm, model, out = map(Path, sys.argv[1:])
-files, logs, doc = terminal_boot.call_inputs(packet, arm)
-tables, misses, routes, checked, _ = dispatch_audit.read_generated(model.read_bytes())
-source = dispatch_audit.read_source(packet/"inputs/new/arm-v9.4-a")
-# The order of the groups affects the generated Lean text.
-for name, value in dict(files=files, logs=logs, doc=doc, source=source, tables=source[0],
-                        generated=[tables, misses, routes, len(checked)]).items():
-    (out/(name+".json")).write_text(json.dumps(value, default=dispatch_audit.asdict, separators=(",", ":")))
-' "$packet_dir" "$arm_dir" "$work/joint/armv9.c" "$work/tmp/decoder") || exit 1
-    spread "$work/tmp/decoder/files.json" '' "$work/base"
-
-    # The terminal program of the checked decoder.
-    authentic "$arm/compiler/terminal/report.json" 1048576 terminal "$work/tmp/terminal"
-    member "$work/tmp/terminal" /results >"$work/tmp/results"
-    proof_call "$work/tmp/claims" terminal_group call-claims "$work/tmp/results"
-    printf '{"results":%s}\n' "$(cat "$work/tmp/results")" >"$work/tmp/first"
-    overlaid "$work/tmp/decoder/doc.json" "$work/tmp/first" >"$work/tmp/second"
-    member "$work/tmp/terminal" '' >"$work/tmp/first"
-    sized "$arm/compiler/terminal/TerminalProgram.lean" 1048576
-    cmp -s "$work/tmp/first" "$work/tmp/second" && cmp -s "$work/tmp/sized" "$work/base/TerminalProgram.lean" ||
-        proof_die 'different terminal packet'
-    overlaid "$work/tmp/decoder/logs.json" "$work/tmp/results" >"$work/tmp/outer"
+    mkdir "$work/base" "$work/dispatch" "$work/composed"
+    terminal_parents
 
     # The proofs about the inner decoders.
     proof_pinned lookup "$integrated/lookup" "$lookup"
@@ -174,7 +202,7 @@ for name, value in dict(files=files, logs=logs, doc=doc, source=source, tables=s
         [ ! -e "$work/base/${file##*/}" ] || proof_die 'different inner modules'
     done
     cp "$work/inner"/*.lean "$work/base/"
-    overlaid "$work/tmp/outer" "$work/tmp/inner" >"$work/expected.json"
+    overlaid "$work/outer.json" "$work/tmp/inner" >"$work/expected.json"
     digests_of "$work/base" >"$work/tmp/digests"
     if [ "$(jq length "$work/tmp/digests")" != 230 ] ||
         [ "$(jq -c keys "$work/tmp/digests")" != "$(jq -c keys "$work/expected.json")" ]; then
@@ -182,13 +210,13 @@ for name, value in dict(files=files, logs=logs, doc=doc, source=source, tables=s
     fi
 
     # The dispatch model of the policy build.
-    source=$work/tmp/decoder/source.json
-    generated=$work/tmp/decoder/generated.json
+    source=$work/decoder/source.json
+    generated=$work/decoder/generated/model.json
     proof_call "$work/tmp/stats" dispatch_tables compare "$source" "$generated"
     proof_call "$work/tmp/modules" dispatch_tables modules "$source" "$generated"
     spread "$work/tmp/modules" '' "$work/dispatch"
-    mv "$work/tmp/decoder/tables.json" "$work/tables.json"
-    proof_call "$work/dispatch/DispatchClassification.lean" dispatch_tables classification "$work/tables.json"
+    tables=$work/decoder/tables.json
+    proof_call "$work/dispatch/DispatchClassification.lean" dispatch_tables classification "$tables"
     cp "$here/SailFields.lean" "$here/Dispatch.lean" "$here/DispatchExceptions.lean" "$work/dispatch/"
     [ "$(distinct "$work/dispatch")" = 70 ] || proof_die 'changed dispatch model'
     for file in "$work/dispatch"/*.lean; do
@@ -196,7 +224,7 @@ for name, value in dict(files=files, logs=logs, doc=doc, source=source, tables=s
     done
 
     cover=$here/decoder_cover
-    proof_call "$work/tmp/composed" decoder_cover "$work/tables.json" "$work/base/InnerJoinRows.lean" \
+    proof_call "$work/tmp/composed" decoder_cover "$tables" "$work/base/InnerJoinRows.lean" \
         "$work/base/TerminalProgram.lean" "$work/base/InnerGuardedRows.lean" "$work/base/InnerReplyRows.lean" \
         "$work/base/InnerBuiltinRows.lean" "$cover/SemanticsDecodeNames.lean.in" \
         "$cover/SemanticsDecodeChunk.lean.in" "$cover/SemanticsDecodeTables.lean.in"

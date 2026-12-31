@@ -3,7 +3,8 @@
 # the optional single-bit repair of the runtime.
 #
 # The functions options and readers assign variables by name.
-# shellcheck disable=SC2154
+# One step of semantics_archive.sh runs in a subshell with its own $work.
+# shellcheck disable=SC2154,SC2031
 set -eu
 # Bash keeps set -e inside $( ) only in this mode.
 [ -z "${BASH_VERSION:-}" ] || set -o posix
