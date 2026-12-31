@@ -172,6 +172,14 @@ S3 does not need one either. Chapter 05 §7.2 validates "the actual link image",
 
 ### N7. Linux and Windows (Linux on ARM64 built)
 
+Linux on ARM64 needed an ELF writer, stack probes every 4 KiB, a list of imports for musl, and scripts that link with LLD ([linux](../../toolchain/native/linux/README.md)). The lowering, the code generator and `runtime.c` are the ones for macOS. The runtime got one line, a larger guard page for its thread, because the functions of musl do not probe the stack.
+
+Every object for Linux is compared with the Mach-O object of the same program. Code, constants, globals, symbols and relocations have to agree. Only the start of a function whose frame has a page or more may differ, and `linux/tests/same.c` computes what it has to be. So a test on one system also says something about the other.
+
+`linux/check.sh` builds everything on a Mac and runs it in a Linux guest. It repeats the comparisons of N2 to N5 there, and the linking tests of N6 with changes to ELF files. A seed program has no arguments, so each tool is built for one target. A later version could read the target from its input.
+
+The suites of `toolchain/bootstrap.sh` have not run on Linux. They compile C, so they need a compiler in the guest. Kernels with pages of 16 or 64 KiB are untested. Linux on x86-64 and Windows are not started.
+
 - **Entry.** N5 on macOS. Nothing in Flow may name a target.
 - **What names a target.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
 

@@ -492,7 +492,7 @@ fallback may close it.
 
 For the [0.2 linked countdown](A3-native-linear.md), Ukehi retains the typed
 match let and names its branch equation `hbranch`. The generated
-[`decreasing_by` block](../crates/ukehi/src/defs.rs) applies
+[`decreasing_by` block](../toolchain/obligations/ob_defs.mkt) applies
 `Makoto.Termination.embedLast` to the raw descent. It specializes the
 option premise of the active domain guard using the payload and `hbranch`,
 projects the invariant and the nonnegative depth bound, and rewrites the

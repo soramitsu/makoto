@@ -178,6 +178,18 @@ early. A missed target leaves the best measurement and any requested
 checkpoint available, sets `target_met` to false and returns status 1.
 The default budget is 64 and the maximum is 1,024.
 
+The [Makoto command adapter](../toolchain/learn/learn_command.mkt) shares
+the standalone inspector’s [saved-search reader](../toolchain/learn/big/saved_search.mkt).
+It resolves the file from the caller’s working directory and reads at most
+1 GiB. Inspection does not call the teacher or check a package review.
+The adapter refuses a review pin and leaves search and resume to the
+standalone tools. A malformed save produces `K0603` without a partial report.
+
+Run `sh toolchain/learn/command-check.sh target/toolchain/makoto-seed`
+to compare human and JSON output with the [independent reader](../toolchain/learn/inspect/main.mkt).
+Pass a Kamotsu executable as the second argument to check its integrated
+`learn --inspect` command with the same inputs.
+
 The standalone inspector accepts `--json` or `--message-format json`.
 It also accepts Kamotsu's `--package DIR` and `--classroom` flags. It reads
 the history relative to the working directory without opening the package.

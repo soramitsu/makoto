@@ -43,6 +43,8 @@ function each(file, learning, prefix,    line, part) {
             learn(line, "\"plan_digest\":\"", "plan")
             learn(line, "Plan digest  ", "plan")
             learn(line, "\"approval_digest\":\"", "approval")
+            # The kernel of a native profile is a part of the toolchain.
+            if (line ~ /makoto-linear\/[0-9] replay base /) learn(line, " replay base ", "base")
             if (line ~ / (linked|built|published release) /) {
                 learn(line, " bytes, ", "program")
                 learn(line, "/1 (", "recipe")
@@ -75,6 +77,8 @@ function each(file, learning, prefix,    line, part) {
             if (line ~ /^kamotsu — the Makoto build tool/ || line ~ /^makotoc — the Makoto compiler driver/) { print prefix "(the help)"; break }
             # The words after this are those of the installed git.
             sub(/git failed: [^"]*/, "git failed: (message)", line)
+            # Systems number this error differently.
+            sub(/Too many levels of symbolic links \(os error [0-9]+\)/, "Too many levels of symbolic links", line)
             # The name of a bounds run depends on the toolchain.
             gsub(/bounds\/v1\/[0-9a-f]+/, "bounds/v1/RUN", line)
             sub(/run [0-9a-f]+ for /, "run RUN for ", line)

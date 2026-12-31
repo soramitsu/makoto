@@ -41,7 +41,7 @@ dependencies and a matching immutable release compiler. From its root run
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --rec --release --jobs 2 \
-  --kamotsu target/release/kamotsu --report /tmp/core-vc-rec.json
+  --kamotsu target/makoto/bin/kamotsu --report /tmp/core-vc-rec.json
 ```
 
 The [driver](core_vc.sh) replays 45 modules before the transitive

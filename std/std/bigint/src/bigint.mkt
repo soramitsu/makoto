@@ -1,0 +1,159 @@
+pub fn abs(x: BigInt) -> BigUint {
+    if x < 0 { (-x) as BigUint } else { x as BigUint }
+}
+
+pub fn min(a: BigInt, b: BigInt) -> BigInt {
+    if a <= b { a } else { b }
+}
+
+pub fn max(a: BigInt, b: BigInt) -> BigInt {
+    if a <= b { b } else { a }
+}
+
+pub fn pow(base: BigInt, exponent: u32) -> BigInt {
+    let mut product: BigInt = 1;
+    let mut square: BigInt = base;
+    let mut left: u32 = exponent;
+    while left > 0
+        invariant raised(product as int, square as int, left as int) == power(base as int, exponent as int)
+        decreases left
+    {
+        if left % 2 == 1 {
+            proof {
+                raised_step(product as int, square as int, left as int, product as int * square as int);
+            }
+            product = product * square;
+            left -= 1;
+        } else {
+            left = left / 2;
+            proof {
+                raised_square(product as int, square as int, left as int);
+            }
+            square = square * square;
+        }
+    }
+    product
+}
+
+pub fn parse(text: &[u8]) -> Option<BigUint> {
+    if text.len() == 0 {
+        return None;
+    }
+    let mut value: BigUint = 0;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len()
+        invariant value == decimal(text@.subrange(0, i as int))
+        decreases text.len() - i
+    {
+        let byte: u8 = text[i];
+        proof {
+            decimal_step(text@, i as int);
+        }
+        if byte < 48 || byte > 57 {
+            proof {
+                decimal_invalid(text@, i + 1, text@.len());
+            }
+            return None;
+        }
+        value = value * 10 + ((byte - 48) as BigUint);
+        i += 1;
+    }
+    proof {
+        whole(text@);
+    }
+    Some(value)
+}
+
+fn empty() -> Vec<u8>
+    ensures result@.len() == 0
+{
+    vec_new()
+}
+
+// Write one digit after the others.
+fn append(out: &mut Vec<u8>, digit: u8) -> bool
+    uses alloc
+    ensures result ==> out@ == old(out)@.push(digit)
+{
+    let room: bool = vec_try_reserve(&mut out, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut out, digit);
+    true
+}
+
+fn finished(out: Vec<u8>, n: BigUint) -> Result<Vec<u8>, AllocError>
+    requires canonical(out@)
+    requires decimal(out@) == n
+    ensures match result {
+        Ok(v) => canonical(v@) && decimal(v@) == n,
+        Err(_) => true,
+    }
+{
+    Ok(out)
+}
+
+pub fn to_decimal(n: BigUint) -> Result<Vec<u8>, AllocError> {
+    // The digits after the first, least significant first.
+    let mut later: Vec<u8> = empty();
+    let mut rest: BigUint = n;
+    proof {
+        appended_none(later@, rest as int);
+    }
+    while rest >= 10
+        invariant appended(rest as int, later@, later@.len()) == n
+        invariant later@.len() > 0 ==> rest >= 1
+        decreases rest
+    {
+        let digit: u8 = 48 + ((rest % 10) as u8);
+        ghost let before: Seq<u8> = later@;
+        let kept: bool = append(&mut later, digit);
+        if !kept {
+            return Err(AllocError);
+        }
+        rest = rest / 10;
+        proof {
+            appended_push(before, later@, digit, rest as int);
+        }
+    }
+    let mut out: Vec<u8> = empty();
+    let first: u8 = 48 + (rest as u8);
+    ghost let nothing: Seq<u8> = out@;
+    let started: bool = append(&mut out, first);
+    if !started {
+        return Err(AllocError);
+    }
+    proof {
+        decimal_none(nothing);
+        pushed(nothing, out@, first);
+        decimal_push(nothing, out@, first);
+    }
+    let mut left: usize = later.len();
+    while left > 0
+        invariant left <= later@.len()
+        invariant out@.len() == 1 + later@.len() - left
+        invariant out@[0] == first
+        invariant later@.len() > 0 ==> first > 48
+        invariant appended(decimal(out@), later@, left as int) == n
+        decreases left
+    {
+        let digit: u8 = later[left - 1];
+        ghost let before: Seq<u8> = out@;
+        let kept: bool = append(&mut out, digit);
+        if !kept {
+            return Err(AllocError);
+        }
+        proof {
+            decimal_push(before, out@, digit);
+            appended_step(later@, left as int, decimal(before), decimal(out@));
+        }
+        left -= 1;
+    }
+    proof {
+        appended_none(later@, decimal(out@));
+        starts_well(out@, first, later@.len());
+    }
+    finished(out, n)
+}

@@ -8,9 +8,11 @@ use std::decimal::digits;
 use std::decimal::parse_u64;
 use std::source_text::replace_all;
 use std::template::render;
+use std::template::render_one;
 use std::template::render_two;
 
-fn number(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+fn number(f: &Facts, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = value(&f,&key,0)?;
     let plain = replace_all(&text,b"_",b"")?;
     let n = parse_u64(&plain)?;
     digits(n)
@@ -31,37 +33,42 @@ fn translate(text: &[u8], table: &[u8]) -> Option<Vec<u8>> uses alloc {
     None
 }
 
-fn order(text: &[u8]) -> Option<Vec<u8>> uses alloc {
-    translate(&text,b"< => <\n<= => \xe2\x89\xa4\n> => >\n>= => \xe2\x89\xa5\n")
+// The k-th expression of a key, translated.
+fn lifted(f: &Facts, key: &[u8], k: usize, table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = value(&f,&key,k)?;
+    translate(&text,&table)
+}
+
+fn order(f: &Facts, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    lifted(&f,&key,0,b"< => <\n<= => \xe2\x89\xa4\n> => >\n>= => \xe2\x89\xa5\n")
 }
 
 pub fn matrix(f: &Facts, template: &[u8]) -> Option<Vec<u8>> uses alloc {
     let cell = b"if v < 0 { 1u64 } else { 0u64 } => (if x.msb then 1 else 0)\nif v < 0 { 0u64 } else { 1u64 } => (if x.msb then 0 else 1)\nm as % u64 => (magnitude.setWidth 64).toNat\n( m > > 64 ) as % u64 => ((magnitude >>> 64).setWidth 64).toNat\n";
-    let sign = translate(&value(&f,b"cell",0)?,&cell)?;
-    let low = translate(&value(&f,b"cell",1)?,&cell)?;
-    let high = translate(&value(&f,b"cell",2)?,&cell)?;
+    let sign = lifted(&f,b"cell",0,&cell)?;
+    let low = lifted(&f,b"cell",1,&cell)?;
+    let high = lifted(&f,b"cell",2,&cell)?;
     // The weight test skips a row, the model keeps the others.
-    let keep = translate(&value(&f,b"skip",0)?,b"== => !=\n!= => ==\n")?;
-    let cap = number(&value(&f,b"cells",0)?)?;
-    let parts = [sign,low,high,keep,cap];
+    let keep = lifted(&f,b"skip",0,b"== => !=\n!= => ==\n")?;
+    let cap = number(&f,b"cells")?;
+    let parts = [copy(&sign)?,copy(&low)?,copy(&high)?,copy(&keep)?,copy(&cap)?];
     render(&template,&parts)
 }
 
 // What the driver makes of a returned Boolean and of anything else.
 pub fn outcome(f: &Facts, template: &[u8]) -> Option<Vec<u8>> uses alloc {
     let table = b"ACCEPTED => .ok true\nREJECTED => .ok false\nINCONCLUSIVE => .error ()\n";
-    let other = translate(&value(&f,b"unanswered",0)?,&table)?;
-    let yes = translate(&value(&f,b"true",0)?,&table)?;
-    let no = translate(&value(&f,b"false",0)?,&table)?;
+    let other = lifted(&f,b"unanswered",0,&table)?;
+    let yes = lifted(&f,b"true",0,&table)?;
+    let no = lifted(&f,b"false",0,&table)?;
     let mut name = copy(b"b")?;
     let mut answer = render_two(b"if b then @0@ else @1@",&yes,&no)?;
     if equal(&yes,b".ok true") && equal(&no,b".ok false") { answer = copy(b".ok b")?; }
     if equal(&yes,b".ok false") && equal(&no,b".ok true") { answer = copy(b".ok (!b)")?; }
-    if equal(&yes,&no) { name = copy(b"_")?; answer = yes; }
+    if equal(&yes,&no) { name = copy(b"_")?; answer = copy(&yes)?; }
     let first = render_two(b"  | (.returned (.bool @0@)) => @1@",&name,&answer)?;
     let rules = render_two(b"@0@\n  | _ => @1@",&first,&other)?;
-    let parts = [rules];
-    render(&template,&parts)
+    render_one(&template,&rules)
 }
 
 fn steps(f: &Facts) -> Option<Vec<u8>> uses alloc {
@@ -69,17 +76,17 @@ fn steps(f: &Facts) -> Option<Vec<u8>> uses alloc {
     let a = value(&f,b"steps",0)?;
     let b = value(&f,b"steps",1)?;
     if !equal(&a,&b) { return None; }
-    order(&a)
+    order(&f,b"steps")
 }
 
 pub fn entry(f: &Facts, wrong: &Facts, template: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let parts = [number(&value(&f,b"max_steps",0)?)?,number(&value(&f,b"max_depth",0)?)?,steps(&f)?,steps(&wrong)?,order(&value(&f,b"depth",0)?)?];
+    let parts = [number(&f,b"max_steps")?,number(&f,b"max_depth")?,steps(&f)?,steps(&wrong)?,order(&f,b"depth")?];
     render(&template,&parts)
 }
 
 fn bounds(f: &Facts) -> Option<Vec<u8>> uses alloc {
-    let over = order(&value(&f,b"bound",0)?)?;
-    let stored = translate(&value(&f,b"stored",0)?,b"INTTY_USIZE , v . d => .size i.toNat\nINTTY_U64 , v . d => .word i.toNat\nINTTY_USIZE , n as u64 => .size n\n")?;
+    let over = order(&f,b"bound")?;
+    let stored = lifted(&f,b"stored",0,b"INTTY_USIZE , v . d => .size i.toNat\nINTTY_U64 , v . d => .word i.toNat\nINTTY_USIZE , n as u64 => .size n\n")?;
     render_two(b"if i < 0 \xe2\x88\xa8 i @0@ (n : Int) then none else some (.number @1@)",&over,&stored)
 }
 
@@ -92,9 +99,9 @@ pub fn word(f: &Facts, wrong: &Facts, template: &[u8]) -> Option<Vec<u8>> uses a
     let sum = b"small ( a ) + small ( b ) => small a + small b\nsmall ( a ) - small ( b ) => small a - small b\n";
     let product = b"( x as u128 ) * % ( y as u128 ) => a * b\n( x as u128 ) + % ( y as u128 ) => a + b\n";
     let same = b"equal == ( op == BINOP_EQ ) => same == !neg\nequal == ( op == BINOP_NE ) => same == neg\n";
-    let parts = [translate(&value(&f,b"add",0)?,&sum)?,translate(&value(&f,b"subtract",0)?,&sum)?,translate(&value(&f,b"multiply",0)?,&product)?,
-        order(&value(&f,b"less",0)?)?,order(&value(&f,b"less_equal",0)?)?,order(&value(&f,b"greater",0)?)?,order(&value(&f,b"greater_equal",0)?)?,
-        translate(&value(&f,b"equal",0)?,&same)?,translate(&value(&wrong,b"add",0)?,&sum)?];
+    let parts = [lifted(&f,b"add",0,&sum)?,lifted(&f,b"subtract",0,&sum)?,lifted(&f,b"multiply",0,&product)?,
+        order(&f,b"less")?,order(&f,b"less_equal")?,order(&f,b"greater")?,order(&f,b"greater_equal")?,
+        lifted(&f,b"equal",0,&same)?,lifted(&wrong,b"add",0,&sum)?];
     render(&template,&parts)
 }
 
@@ -102,7 +109,7 @@ pub fn bits(f: &Facts, wrong: &Facts, template: &[u8]) -> Option<Vec<u8>> uses a
     let quotient = b"small ( a ) / small ( b ) => Int.tdiv (small a) (small b)\nsmall ( a ) % small ( b ) => Int.tmod (small a) (small b)\n";
     let shift = b"> > => >>>\n< < => <<<\n";
     let both = b"& => &&&\n| => |||\n^ => ^^^\n";
-    let parts = [translate(&value(&f,b"quotient",0)?,&quotient)?,order(&value(&f,b"shift_bound",0)?)?,translate(&value(&f,b"shift",0)?,&shift)?,
-        translate(&value(&f,b"mask",0)?,&both)?,translate(&value(&wrong,b"shift",0)?,&shift)?];
+    let parts = [lifted(&f,b"quotient",0,&quotient)?,order(&f,b"shift_bound")?,lifted(&f,b"shift",0,&shift)?,
+        lifted(&f,b"mask",0,&both)?,lifted(&wrong,b"shift",0,&shift)?];
     render(&template,&parts)
 }

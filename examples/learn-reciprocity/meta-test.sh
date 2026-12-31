@@ -77,6 +77,7 @@ done
 ./nodestore < dependent.c > invert-e-code.def
 ./headread < dependent.c > invert-h-code.def
 ./headread let < dependent.c > invert-j-code.def
+./headread replace < dependent.c > invert-k-code.def
 ./telescopes rows < "$src/../kernel.mkt" > source.rows
 ./telread rows < dependent.c > emitted.rows
 cmp source.rows emitted.rows
@@ -189,7 +190,14 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-h-typed invert-h-seed invert-h-fit invert-h-decode invert-h-computed \
     invert-j-zeta invert-j-carry invert-j-publish invert-j-finish \
     invert-j-cell invert-j-rows invert-j-store invert-j-edit invert-j-fields \
-    invert-j-code invert-j-post; do
+    invert-j-code invert-j-post \
+    invert-j-open invert-j-resume \
+    invert-j-cached invert-j-unpack invert-j-move invert-j-frame invert-j-writes invert-j-direct \
+    invert-j-join invert-j-tree \
+    invert-j-head invert-j-run invert-j-miss invert-j-result invert-j-advance invert-j-sound \
+    invert-k-tree invert-k-open invert-k-link invert-k-compose invert-k-limit invert-k-depth \
+    invert-k-quote invert-k-leaf invert-k-reuse invert-k-layout invert-k-code \
+    invert-k-children invert-k-return invert-k-advance invert-k-opens invert-k-sound invert-k-example; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -869,6 +877,12 @@ change_conclusion() {
     refuse "$1"
     grep -Eq "$1" log || { cat log >&2; echo "Unexpected refusal for $1" >&2; exit 1; }
 }
+change_conclusion KzSub '/^(check KzSub$/,/^(check /s/(BqQuote p a g w (d U z))/(BqQuote p a g w (d S z))/'
+change_conclusion KzSound '/^(check KzSound$/,/^(check /s/(E KNil (d (view h) t) (d (view G) v))/(E KNil (d (view h) t) (d (view G) t))/'
+change_conclusion KzSound '/^(check KzSound$/,/^(check /s/(KDen L (d (view G) v) r)/(KDen L (d (view h) v) r)/'
+change_conclusion KxOpened '/^(check KxOpened$/,/^(check KxRefine$/s/(E g (KSub y x) v)/(E g (KSub x y) v)/'
+change_conclusion JzFinish '/^(check JzFinish$/,/^(check /s/(MmPath D KNil d S W)/(MmPath D KNil d S V)/'
+change_conclusion JzSound '/^(check JzSound$/,/^(check /s/(KDen L (d (view G) v) r)/(KDen L (d (view h) v) r)/'
 change_conclusion DzComputed '/^(check DzComputed$/,/^$/s/(KsMember h (e U t) (e U v))/(KsMember h (e U v) (e U t))/'
 change_conclusion DzObserved '/^(check DzObserved$/,/^$/s/(KxHas (KsLookup T) KNil (e S t) (e U v))/(KxHas (KsLookup T) KNil (e S v) (e U t))/'
 change_conclusion EzComputed '/^(check EzComputed$/,/^$/s/(KxHas (KsLookup T) KNil (e U t) (e U v))/(KxHas (KsLookup T) KNil (e U v) (e U t))/'
@@ -1134,6 +1148,98 @@ mutate letcode-return '/^(def JxLet /,/^(def JzLoose /s/max (idx t) v H/max (idx
 mutate letcode-put '/^(thm JzPost$/,/^  (fn inj /s/(CxPut pick h (ptr i) v)/(CxPut pick h (ptr i) t)/' JzPost
 mutate letcode-layout '/^(thm JzPost$/,/^(thm JzOpened$/s/(EzLayout raw key flag word at N G U after)/(EzLayout raw key flag word at N F S before)/' JzPost
 mutate letcode-edge '/^(thm JzPost$/,$s/(let update (McEdit S U (McOne McW t v))/(let update (McEdit S U (McOne McW v t))/' JzPost
+mutate letopen-model '/^(thm MrOpenModel$/,/^(thm MrInvariant$/s/(MfOpenOk th inj sep keys h y x z open r)/(MfOpenOk th inj sep keys h x y z open r)/' MrOpenModel
+mutate letopen-declare '/^(thm KxOpened$/,/^(thm KxRefine$/s/(trans g (KSub y x) z v/(trans g (KSub x y) z v/' KxOpened
+mutate letopen-graph '/^(thm JzMatched$/,/^  (fn D /s/(MfGraphOpen y x z)/(MfGraphOpen x y z)/' JzMatched
+mutate letopen-term '/^(thm JzFinish$/,/^  (fn D /s/(MfGraphOpen (d S y) (d S x) (d U z))/(MfGraphOpen (d S y) (d S x) (d S z))/' JzFinish
+mutate letopen-run '/^(thm JzOpened$/,/^  (fn inj /s/(replace y x BiZ BiZ HmHeadLimit h b H n z)/(replace x y BiZ BiZ HmHeadLimit h b H n z)/' JzOpened
+mutate letopen-budget '/^(thm JzOpened$/,/^  (fn inj /s/(ok H n z)/(ok h b z)/' JzOpened
+mutate letopen-bound '/^(thm JzOpened$/,/^  (fn inj /s/(Not (BiLt Pk1 (idx (h /(Not (BiLt BiZ (idx (h /' JzOpened
+mutate letopen-frame '/^(thm JzResumed$/,$s/(addr G) (len G) max (idx t) v G k ok store/(addr H) (len G) max (idx t) v G k ok store/' JzResumed
+mutate letopen-result '/^(thm JzResumed$/,$s/(give G k v returned/(give G n v returned/' JzResumed
+mutate letopen-depth '/^(thm JzResumed$/,/^  (fn inj /s/(rec z (BiS depth) H n G k v)/(rec z depth H n G k v)/' JzResumed
+mutate letframe-slot '/^(thm JzCached$/,/^  (fn /s/(let i (FxFive (idx t))/(let i (idx t)/' JzCached
+mutate letframe-return '/^(thm JzCached$/,/^  (fn /s/(MmHead D KNil d t S (h (ptr i)) S)/(MmHead D KNil d t S t S)/' JzCached
+mutate letframe-empty '/^(thm JzCached$/,/^  (fn /s/(Not (McWordEq (h (ptr i)) McZero))/(McWordEq (h (ptr i)) McZero)/' JzCached
+mutate letframe-tag '/^(thm JzLetCode$/,/^  (fn /s/(PnCode key (word BpLet) KLet)/(PnCode key (word BpLam) KLet)/' JzLetCode
+mutate letframe-order '/^(thm JzUnpack$/,$s/(code (F i) (F j) d S P/(code (F j) (F i) d S P/' JzUnpack
+mutate letframe-field '/^(thm JzUnpack$/,$s/(observed j pre b2/(observed i pre b1/' JzUnpack
+mutate letframe-path '/^(thm JzMove$/,/^  (fn /s/(MmPath D KNil d (view h) (view G))/(MmPath D KNil d (view G) (view h))/' JzMove
+mutate letframe-live '/^(thm JzMove$/,/^  (fn /s/(JzIn D d view safe G t)/(JzIn D d view safe G McZero)/' JzMove
+mutate letframe-decode '/^(thm JzRead$/,/^  (fn /s/(McDecode d S)/(McStable d S)/' JzRead
+mutate letframe-post '/^(thm JzStoreOk$/,$s/pre post base mux live bound/pre pre base mux live bound/' JzStoreOk
+mutate letframe-room '/^(thm JzStoreOk$/,$s/room h t v valid/room h t t valid/' JzStoreOk
+mutate letframe-store '/^(thm JzStoreOk$/,$s/ptr view pick h t v$/ptr view pick h v t/' JzStoreOk
+mutate letframe-self '/^(thm JzDirect$/,$s/(FxSelf D d S t U dec live edit)/(FxSelf D d S t S dec live edit)/' JzDirect
+mutate letframe-depth '/^(thm JzGrow$/,/^  (fn /s/(step (JzTree step))/(JzTree step)/' JzGrow
+mutate letframe-induct '/^(thm JzInduct$/,$s/(JzOut D d view safe before x after y)/(JzOut D d view safe before x before y)/' JzInduct
+mutate letframe-child '/^(thm JzInduct$/,/^  (fn /s/(JzValid D d view safe (step rec))/(JzValid D d view safe rec)/' JzInduct
+mutate letframe-split '/^(thm JzJoin$/,/^  (fn /s/(view H)/(view G)/' JzJoin
+mutate letframe-value '/^(thm JzJoin$/,/^  (fn /s/(FxFive (idx t))) v) v/(FxFive (idx t))) t) v/' JzJoin
+mutate letframe-newbase '/^(thm JzJoin$/,/^  (fn /s/(addr G (FxFive/(addr h (FxFive/' JzJoin
+mutate lettree-depth '/^(def JxHead /,/^(def JzStep /s/(BiLt HxLimit depth)/(BiLt HxLimit BiZ)/' JzHeadCode
+mutate lettree-heap '/^(def JzStep /,/^(thm JzHeadCode$/s/(CxExit G n v)/(CxExit h n v)/' JzHeadCode
+mutate lettree-order '/^(def JzBranch /,/^(def JxHead /s/rec t depth x y)/rec t depth y x)/' JzHeadCode
+mutate lettree-app '/^(def JzBranch /,/^(def JxHead /s/(word HxApp)/(word HxLet)/' JzHeadCode
+mutate lettree-sub '/^(thm JzLetRun$/,$s/sub h t b H n z input/sub h t n H b z input/' JzLetRun
+mutate lettree-budget '/^(thm JzLetRun$/,$s/valid z (BiS depth) H n G k v/valid z (BiS depth) H b G k v/' JzLetRun
+mutate lettree-slot '/^(thm JzLetRun$/,$s/(addr G (FxFive (idx t))) v/(addr h (FxFive (idx t))) v/' JzLetRun
+mutate lettree-store '/^(thm JzMiss$/,$s/(CxPut pick h (ptr (FxFive a)) t)/(CxPut pick h (ptr a) t)/' JzMiss
+mutate lettree-tag '/^(thm JzMiss$/,$s/(word Pk11)) bind rest/(word Pk10)) bind rest/' JzMiss
+mutate lettree-reach '/^(thm JzResult$/,$s/(FxAfter D d S t v U start head)/start/' JzResult
+mutate lettree-denote '/^(thm JzResult$/,/^  (fn /s/(KxEqual D KNil (d S t) (d U v))/(KxEqual D KNil (d S t) (d S v))/' JzResult
+mutate lettree-base '/^(thm JzResult$/,/^  (fn /s/(KConstants (KDen L) (KStack L) D)/(KConstants (KDen L) (KStack L) (fn x KT a KT False))/' JzResult
+mutate lettree-cold '/^(thm JzAdvance$/,$s/rec h t depth mid ok/rec h t depth b ok/' JzAdvance
+mutate lettree-warm '/^(thm JzAdvance$/,$s/(MmHead D KNil d t S saved S)/(MmHead D KNil d t S t S)/' JzAdvance
+mutate lettree-child '/^(thm JzAdvance$/,/^  (fn /s/(JzValid D d view safe rec)/(JzValid D d view safe (JzStep word idx addr len max pick replace rec))/' JzAdvance
+mutate lettree-output '/^(thm JzSound$/,/^  (fn /s/(MmReach D KNil d (view G))/(MmReach D KNil d (view h))/' JzSound
+mutate lettree-result '/^(thm JzSound$/,/^  (fn /s/(d (view G) v)/(d (view G) t)/' JzSound
+mutate lettree-tree '/^(thm JzSound$/,/^  (fn /s/(JzTree step t depth h b G n v)/(JzTree step t depth h n G b v)/' JzSound
+mutate replace-mode '/^(thm KzGrow$/,$s/(KzTree step body arg i mode limit/(KzTree step body arg i limit mode/' KzGrow
+mutate replace-induct '/^(thm KzInduct$/,/^  (fn /s/(KzSubset (step rec) P)/(KzSubset rec P)/' KzInduct
+mutate replace-row '/^(thm KzSkip$/,$s/(skip d t l f row/(skip d t f l row/' KzSkip
+mutate replace-hit '/^(thm KzHit$/,$s/(bound d i a (BiSym/(bound d i (BiB i) (BiSym/' KzHit
+mutate replace-miss '/^(thm KzMiss$/,$s/(BiMiss BiB d a i ne)/(BiMiss BiB i a i ne)/' KzMiss
+mutate replace-fork '/^(thm KzFork$/,$s/second (BiRunOpen a (s d) y v)/second (BiRunOpen a d y v)/' KzFork
+mutate replace-atom '/^(thm KzAtom$/,$s/(atom d c)/(atom BiZ c)/' KzAtom
+mutate replace-local '/^(thm KzLocal$/,$s/(local d i (BiV i)/(local d i (BiB i)/' KzLocal
+mutate replace-join '/^(thm KzCompose$/,/^  (fn /s/(KzLink D d view safe tree H G)/(KzLink D d view safe tree h G)/' KzCompose
+mutate replace-keep '/^(thm KzKeep$/,/^  (fn /s/(BiSame (tree h t) (tree H t))/(BiSame (tree H t) (tree h t))/' KzKeep
+mutate replace-ready '/^(thm KzReady$/,/^  (fn /s/(safe H)/(safe h)/' KzReady
+mutate replace-limit '/^(thm KzLimit$/,/^  (fn /s/(Not (BiLt Pk1 i))/(Not (BiLt i Pk1))/' KzLimit
+mutate replace-zero '/^(thm KzZero$/,/^  (fn /s/(BiEq (idx x) BiZ)/(BiEq (idx x) Pk1)/' KzZero
+mutate replace-depth '/^(thm KzDepth$/,/^  (fn /s/(BiNat (s i))/(BiNat BiZ)/' KzDepth
+mutate replace-bound '/^(thm KzSub$/,$s/(KzLimit inj sep l nat limit)/(KzLimit inj sep i natural limit)/' KzSub
+mutate replace-argument '/^(thm KzSub$/,$s/(valid y x BiZ BiZ HmHeadLimit/(valid x y BiZ BiZ HmHeadLimit/' KzSub
+mutate replace-quote '/^(thm KzSub$/,$s/(quote H z after sz)/(quote h z ready sz)/' KzSub
+mutate replace-match '/^(thm KzBound$/,$s/(KzHit a i (idx x)/(KzHit a i i/' KzBound
+mutate replace-plain '/^(thm KzPlain$/,$s/(KzMiss a i (idx x)/(KzMiss a (idx x) (idx x)/' KzPlain
+mutate replace-reuse '/^(thm KzReused$/,/^  (fn /s/(KzReuse x y u v)/(KzReuse x y v u)/' KzReused
+mutate replace-pair '/^(thm KzReused$/,/^  (fn /s/(tree G u) (tree G v)/(tree G u) (tree G u)/' KzReused
+mutate replace-exit '/^(thm KzExit$/,/^  (fn /s/(CxExit H n z h m u)/(CxExit H n z h m t)/' KzExit
+mutate openrun-depth '/^(thm KzChildren$/,/^  (fn /s/(rec y a (s i) c g U r G m v)/(rec y a i c g U r G m v)/' KzChildren
+mutate openrun-heap '/^(thm KzChildren$/,/^  (fn /s/(rec y a (s i) c g U r G m v)/(rec y a (s i) c g h r G m v)/' KzChildren
+mutate openrun-budget '/^(thm KzChildren$/,/^  (fn /s/(rec y a (s i) c g U r G m v)/(rec y a (s i) c g U b G m v)/' KzChildren
+mutate openrun-result '/^(thm KzChildren$/,/^  (fn /s/(tree G u) (tree G v)/(tree U u) (tree G v)/' KzChildren
+mutate openrun-keep '/^(thm KzReturn$/,$s/(finish G t link/(finish G u link/' KzReturn
+mutate openrun-node '/^(thm KzReturn$/,$s/(alloc k s u v G m H n z/(alloc k s v u G m H n z/' KzReturn
+mutate openrun-compose '/^(thm KzReturn$/,$s/(KzCompose D d view safe tree h G H link step)/(KzCompose D d view safe tree h G H step link)/' KzReturn
+mutate openrun-offset '/^(thm KzAdvance$/,$s/(FgSumThree inj sep j q sum/(FgSumThree inj sep i q sum/' KzAdvance
+mutate openrun-parent '/^(thm KzAdvance$/,$s/sx sy parent l rcall/sx sy parent rcall l/' KzAdvance
+mutate openrun-hit '/^(thm KzAdvance$/,$s/(finish mid a ready arg/(finish mid t ready arg/' KzAdvance
+mutate openrun-recurse '/^(thm KzAdvance$/,/^  (fn /s/(KzSubset rec (KzSpec D d view safe tree))/(KzSubset rec (RzStep word idx addr len node rec))/' KzAdvance
+mutate openrun-call '/^(thm KzOpens$/,$s/(KzSub inj sep D d view safe tree word idx addr len/(KzSub inj sep D d view safe tree word idx addr (fn h RwAddr BiZ)/' KzOpens
+mutate openrun-source '/^(thm KzSound$/,/^  (fn /s/(d (view h) t)/(d (view G) t)/' KzSound
+mutate openrun-semantics '/^(thm KzSound$/,/^  (fn /s/(MrE L KNil (d (view h) t) (d (view G) v))/(MrE L KNil (d (view h) t) (d (view h) v))/' KzSound
+mutate openrun-trace '/^(thm KzSound$/,/^  (fn /s/(JzTree step t depth h b G n v)/(JzTree step t depth G b h n v)/' KzSound
+mutate openrun-model '/^(thm KzSound$/,/^  (fn /s/(KConstants (KDen L) (KStack L) D)/(KConstants (KDen L) (KStack L) (fn x KT a KT False))/' KzSound
+mutate openrun-left '/^(def KzProgram /,/^(def RzStep /s/(rec x a i close f h mid U r u)/(rec y a i close f h mid U r u)/' KzAdvance
+mutate openrun-right '/^(def KzProgram /,/^(def RzStep /s/(rec y a (s i) close g U r G m v)/(rec y a (s i) close g h mid G m v)/' KzAdvance
+mutate openrun-allocate '/^(def KzProgram /,/^(def RzStep /s/(node k u v G m H n z)/(node k u v h mid H n z)/' KzAdvance
+mutate openrun-reuse '/^(def KzProgram /,/^(def RzStep /s/(exit G m t)/(exit G m u)/' KzAdvance
+mutate openrun-example '/^(thm KzExample$/,/^  (fn /s/HmHeadLimit h (BiS n) h n a/HmHeadLimit h (BiS n) h n t/' KzExample
+mutate openrun-debit '/^(thm KzExample$/,/^  (fn /s/HmHeadLimit h (BiS n) h n a/HmHeadLimit h (BiS n) h (BiS n) a/' KzExample
+mutate openrun-prune '/^(thm KzExample$/,/^  (fn /s/(BiEq (idx (F (FgThird j))) Pk1)/(BiEq (idx (F (FgThird j))) BiZ)/' KzExample
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.
@@ -1160,11 +1266,14 @@ change_runtime() {
         nodestore) part=invert-e-code ;;
         headread) part=invert-h-code ;;
         letread) part=invert-j-code ;;
+        replread) part=invert-k-code ;;
         *) exit 2 ;;
     esac
     sed "$2" dependent.c > altered.c
     if [ "$1" = letread ]; then
         ./headread let < altered.c > changed
+    elif [ "$1" = replread ]; then
+        ./headread replace < altered.c > changed
     else
         "./$1" < altered.c > changed
     fi
@@ -1178,6 +1287,59 @@ bad_runtime() {
     test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for $2" >&2; exit 1; }
     count=$((count+1))
 }
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/ { / = v_a->field_budget;/ { n; s/ = 0ULL;/ = 1ULL;/; }; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/ { / = v_fuel;/ { n; s/ = 0ULL;/ = 1ULL;/; }; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/ = 1ULL;/ = 2ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = 3ULL;/ = 4ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /<=(m_int)/,$s/ = 2ULL;/ = 1ULL;/; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = 8ULL;/ = 9ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = 9ULL;/ = 8ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_usize v_y = /s/ = 10ULL;/ = 11ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = 11ULL;/ = 10ULL;/' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_y = /,$s/ = 10ULL;/ = 9ULL;/; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_y = /,/^m_usize v_next = /s/ = 1ULL;/ = 0ULL;/; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/ = 1ULL;/ = 0ULL;/; }' RzCode
+change_runtime replread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/ = 1ULL;/ = 2ULL;/; }' RzCode
+bad_runtime headread '/^m_opt_usize f_[0-9]*_node(.*);$/p'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/==(m_int)/!=(m_int)/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/if (!/if (/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/ = v_fuel;/ = v_depth;/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/ = sub(/ = add(/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^v_a->field_budget = sub(/s/(m_opt_usize ){0}/(m_opt_usize ){1,v_t}/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_usize v_y = / { / = v_close;/ { n; s/if (/if (!/; }; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_usize v_y = / { / = 4ULL;/s/^/#define hidden 1 \/\/ /; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_usize v_y = / { / = 4ULL;/s/^/goto hidden; /; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = f_[0-9]*_tag(/ = f_0_tag(/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/ = f_[0-9]*_second(/ = f_0_second(/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/ = add(/ = sub(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/WORDS(v_a->field_data)/WORDS(v_a->field_rules)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/s/<=(m_int)/<(m_int)/'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/ = v_t;/ = v_arg;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/ = v_arg;/ = v_t;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/ = v_depth;/ = v_fuel;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 3ULL;/,/ = 8ULL;/s/==(m_int)/!=(m_int)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 8ULL;/,/^m_usize v_y = /s/!=(m_int)/==(m_int)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { / = 8ULL;/,/^m_usize v_y = /s/ = v_t;/ = v_arg;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_y = /,/^m_usize v_next = /s/==(m_int)/!=(m_int)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_y = /,/^m_usize v_next = /s/ = add(/ = sub(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/ = v_depth;/ = v_next;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/ = v_next;/ = v_depth;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/ = v_x;/ = v_y;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/ = v_y;/ = v_x;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/ = v_close;/ = 1;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/ = sub(/ = add(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/_replace(\(t[0-9_]*\),\(t[0-9_]*\),\(t[0-9_]*\),/_replace(\1,\3,\2,/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/if(!/if(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_next = /,/^m_usize v_u = /s/if(!/if(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_u = /,/^m_usize v_v = /s/(m_opt_usize ){0}/(m_opt_usize ){1,v_t}/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/==(m_int)/!=(m_int)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/ = v_x;/ = v_y;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/ = v_t;/ = v_arg;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/ = f_[0-9]*_node(/ = f_0_node(/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/_node(\(t[0-9_]*\),\(t[0-9_]*\),\(t[0-9_]*\),\(t[0-9_]*\))/_node(\1,\2,\4,\3)/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$s/ = v_u;/ = v_v;/; }'
+bad_runtime headread '/^m_opt_usize f_[0-9]*_replace(.*) {$/,/^m_opt_usize f_[0-9]*_open_body(.*) {$/ { /^m_usize v_v = /,$ { / = f_[0-9]*_node(/ { n; s/^return t[0-9_]*;/return (m_opt_usize){0};/; }; }; }'
+bad_runtime headread '1{p;s/.*/#define v_next v_depth/;}'
 change_runtime letread '/^m_opt_usize f_[0-9]*_head(.*) {$/,/^v_out = t[0-9_]*;/ { /^m_usize v_z = /,$s/ = 1ULL;/ = 2ULL;/; }' JzCode
 change_runtime letread '/^m_opt_usize f_[0-9]*_open_body(.*) {$/,/^m_usize f_[0-9]*_spine(.*) {$/ { /^m_record_[0-9]* prior_v_a = /,/>(m_int)/s/ = 3ULL;/ = 2ULL;/; }' JzCode
 change_runtime letread '/^m_opt_usize f_[0-9]*_open_body(.*) {$/,/^m_usize f_[0-9]*_spine(.*) {$/s/ = 1ULL;/ = 2ULL;/' JzCode

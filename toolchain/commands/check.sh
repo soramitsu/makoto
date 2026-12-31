@@ -10,8 +10,8 @@
 #
 # The transcripts come from kamotsu of revision 48cecfbf, not from this
 # program. tests/corrections.awk lists the lines that differ from it on
-# purpose, with the reason of each. tests/help.txt is the help in
-# crates/kamotsu/src/main.rs, which is newer than that revision.
+# purpose, with the reason of each. tests/help.txt is the help of the Rust
+# program at revision ffcb95ce7, which is newer.
 # --record prints what FILE does instead, for a comparison with a reference.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -65,7 +65,7 @@ if [ "$#" -eq 0 ]; then
     for path in "$here"/tests/*.sh; do
         name=$(basename "$path" .sh)
         case "$name" in
-            lib) ;;
+            lib|orders) ;;
             *) set -- "$@" "$name" ;;
         esac
     done

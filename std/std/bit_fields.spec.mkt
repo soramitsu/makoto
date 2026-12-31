@@ -1,0 +1,228 @@
+/// Rotate all 32 bits toward the high end, reducing the count modulo 32.
+pub fn rotate_left32(word: u32, count: u32) -> u32
+    ensures count % 32 == 0 ==> result == word;
+
+example rotate_left32(123, 0) == 123;
+example rotate_left32(0x80000001, 1) == 3;
+example rotate_left32(0x12345678, 8) == 0x34567812;
+example rotate_left32(0x12345678, 16) == 0x56781234;
+example rotate_left32(1, 31) == 0x80000000;
+example rotate_left32(101, 32) == 101;
+example rotate_left32(3, 33) == 6;
+example rotate_left32(1, u32::MAX) == 0x80000000;
+example rotate_left32(1, 32) != 0;
+
+/// Rotate all 64 bits toward the low end, reducing the count modulo 64.
+pub fn rotate_right64(word: u64, count: u32) -> u64
+    ensures count % 64 == 0 ==> result == word;
+
+example rotate_right64(123, 0) == 123;
+example rotate_right64(1, 1) == 0x8000000000000000;
+example rotate_right64(0x123456789abcdef0, 8) == 0xf0123456789abcde;
+example rotate_right64(0x123456789abcdef0, 32) == 0x9abcdef012345678;
+example rotate_right64(1, 63) == 2;
+example rotate_right64(101, 64) == 101;
+example rotate_right64(3, 65) == 0x8000000000000001;
+example rotate_right64(0x8000000000000000, u32::MAX) == 1;
+example rotate_right64(1, 64) != 0;
+
+/// Read a field of 1..64 bits. Bit 0 is the low bit of byte 0, and the
+/// first bit of the field is the low bit of the returned integer.
+/// Missing bits and unrepresentable bit indices return None.
+pub fn extract(data: &[u8], start: usize, width: usize) -> Option<u64>
+    ensures match result { Some(_) => width > 0 && width <= 64, None => true, };
+
+example extract([128, 3], 7, 3) == Some(7);
+example extract([0], 0, 65) != Some(0);
+example extract([1, 0, 2], 1, 17) == Some(65536);
+example extract([255u8; 9], 7, 64) == Some(u64::MAX);
+example extract([255], 0, 0) == None;
+example extract([255], 7, 2) == None;
+example extract([255], usize::MAX, 2) == None;
+example extract([0u8; 9], 0, 65) == None;
+
+/// Replace the selected bits with the low width bits of value, leaving
+/// surrounding bits in place. Reject invalid fields before writing.
+pub fn insert(data: &mut [u8], start: usize, width: usize, value: u64) -> bool
+    ensures result ==> width > 0 && width <= 64
+    ensures !result ==> data@ == old(data)@;
+
+example insert([255, 255] => [127, 252], 7, 3, 0) admits true;
+example insert([15, 240] => [143, 241], 7, 3, 11) admits true;
+example insert([0u8; 8] => [255u8; 8], 0, 64, u64::MAX) admits true;
+example insert([255] => [255], 7, 2, 0) admits false;
+example insert([0] => [0], usize::MAX, 2, 3) admits false;
+example insert([1] => [1], 0, 0, 2) forbids true;
+
+/// Add a signed two's-complement field to base in units of 2^scale.
+/// Require 1..64 bits, a field that fits this width, and a scale of 0..63.
+/// Reject a result outside the unsigned 64-bit range.
+pub fn relative(base: u64, bits: u64, width: u32, scale: u32) -> Option<u64>
+    ensures match result { Some(_) => width > 0 && width <= 64 && scale < 64, None => true, };
+
+example relative(16, 3, 4, 2) == Some(28);
+example relative(16, 13, 4, 2) == Some(4);
+example relative(0, 7, 4, 0) == Some(7);
+example relative(8, 8, 4, 0) == Some(0);
+example relative(7, 8, 4, 0) == None;
+example relative(0, 0, 1, 63) == Some(0);
+example relative(9223372036854775808, 1, 1, 63) == Some(0);
+example relative(0, 1, 2, 63) == Some(9223372036854775808);
+example relative(9223372036854775808, 1, 2, 63) == None;
+example relative(9223372036854775808, 9223372036854775807, 64, 0) == Some(u64::MAX);
+example relative(9223372036854775808, 9223372036854775808, 64, 0) == Some(0);
+example relative(u64::MAX, u64::MAX, 64, 0) == Some(18446744073709551614);
+example relative(u64::MAX, 9223372036854775808, 64, 63) == None;
+example relative(0, 9223372036854775807, 64, 63) == None;
+example relative(0, 0, 0, 0) == None;
+example relative(0, 0, 65, 0) == None;
+example relative(0, 16, 4, 0) == None;
+example relative(0, 1, 3, 64) == None;
+example relative(u64::MAX, 1, 4, 0) == None;
+example relative(0, 1, 3, 64) != Some(0);
+
+/// Interpret an unsigned field of 1..64 bits as a signed two's-complement
+/// integer. Reject any set bit above the declared width.
+pub fn sign_extend(bits: u64, width: u32) -> Option<i64>
+    ensures match result { Some(_) => width > 0 && width <= 64, None => true, };
+
+example sign_extend(0,1) == Some(0);
+example sign_extend(1,1) == Some(-1);
+example sign_extend(1,0) != Some(1);
+example sign_extend(0,65) == None;
+example sign_extend(256,8) == None;
+example sign_extend(127,8) == Some(127);
+example sign_extend(128,8) == Some(-128);
+example sign_extend(524287,19) == Some(-1);
+example sign_extend(262144,19) == Some(-262144);
+example sign_extend(9223372036854775807,64) == Some(i64::MAX);
+example sign_extend(9223372036854775808,64) == Some(i64::MIN);
+example sign_extend(u64::MAX,64) == Some(-1);
+
+/// Transpose one column of a packed bit matrix into a word. Data contains
+/// 1..128 complete rows, each occupying row_bytes consecutive bytes.
+/// Column zero is the low bit of the first byte in each row. Row zero
+/// supplies the low result bit. Reject missing columns and partial rows.
+pub fn column128(data: &[u8], row_bytes: usize, bit: usize) -> Option<u128>
+    ensures match result { Some(_) => row_bytes > 0 && data.len() > 0, None => true, };
+
+example column128([1, 2, 3], 1, 0) == Some(5);
+example column128([1, 2, 3], 1, 1) == Some(6);
+example column128([1, 128, 0, 0, 0, 128], 2, 15) == Some(5);
+example column128([255u8; 128], 1, 7) == Some(u128::MAX);
+example column128([255u8; 129], 1, 7) == None;
+example column128([], 1, 0) == None;
+example column128([1, 2, 3], 2, 0) == None;
+example column128([0], 1, 8) == None;
+example column128([0], 0, 0) != Some(0);
+example column128([0], 1, usize::MAX) == None;
+
+/// Transpose one bit column of any nonempty number of complete rows.
+/// Number both row and column bits from the low bit of byte zero.
+/// The first row supplies bit zero of the result. Unused high bits of
+/// the last byte are zero. Reject partial rows and missing columns.
+pub fn column_bytes(data: &[u8], row_bytes: usize, bit: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(bytes) => row_bytes > 0 && data.len() > 0 && bit/8 < row_bytes && bytes.len() > 0,
+        None => true,
+    };
+
+example column_bytes([1,2,3],1,0) == Some([5]);
+example column_bytes([1,128,0,0,0,128],2,15) == Some([5]);
+example column_bytes([255,255,255,255,255,255,255,255],1,7) == Some([255]);
+example column_bytes([0,1,0,1,0,1,0,1,1],1,0) == Some([170,1]);
+example column_bytes([],1,0) == None;
+example column_bytes([1,2,3],2,0) == None;
+example column_bytes([0],1,8) == None;
+example column_bytes([0],1,usize::MAX) == None;
+example column_bytes([0],0,0) != Some([0]);
+
+/// Encode target minus base as a two's-complement field in units of
+/// 2^scale. This inverts relative for bit widths 1..64 and scales 0..63.
+/// Reject misaligned differences or distances outside the signed range.
+pub fn displacement(base: u64, target: u64, width: u32, scale: u32) -> Option<u64>
+    ensures match result { Some(_) => width > 0 && width <= 64 && scale < 64, None => true, };
+
+example displacement(16, 28, 4, 2) == Some(3);
+example displacement(16, 4, 4, 2) == Some(13);
+example displacement(16, 5, 4, 2) == None;
+example displacement(0, 28, 4, 2) == Some(7);
+example displacement(0, 32, 4, 2) == None;
+example displacement(32, 0, 4, 2) == Some(8);
+example displacement(36, 0, 4, 2) == None;
+example displacement(12, 12, 1, 0) == Some(0);
+example displacement(13, 12, 1, 0) == Some(1);
+example displacement(12, 13, 1, 0) == None;
+example displacement(9223372036854775808, 0, 1, 63) == Some(1);
+example displacement(0, 9223372036854775808, 2, 63) == Some(1);
+example displacement(9223372036854775808, 0, 64, 0) == Some(9223372036854775808);
+example displacement(9223372036854775809, 0, 64, 0) == None;
+example displacement(0, 9223372036854775808, 64, 0) == None;
+example displacement(0, 9223372036854775807, 64, 0) == Some(9223372036854775807);
+example displacement(u64::MAX, 18446744073709551614, 64, 0) == Some(u64::MAX);
+example displacement(0, u64::MAX, 64, 0) == None;
+example displacement(u64::MAX, 0, 64, 0) == None;
+example displacement(0, 0, 0, 0) != Some(0);
+example displacement(0, 0, 65, 0) == None;
+example displacement(0, 0, 1, 64) == None;
+
+/// Construct a [mask, pattern] pair for equality with an unsigned bit
+/// field. A word matches exactly when (word & mask) == pattern. Count
+/// offsets from the least significant bit. Reject an empty field, a
+/// value that does not fit, or a field extending past the 64-bit word.
+pub fn match_field(offset: u32, width: u32, value: u64) -> Option<[u64;2]>
+    ensures match result {
+        Some(pair) => width > 0 && width <= 64 && offset <= 64u32 -% width &&
+                      pair[0] == ((u64::MAX >> (64u32 -% width)) <<% offset) &&
+                      pair[1] == (value <<% offset),
+        None => true,
+    };
+
+example match_field(0,1,0) == Some([1,0]);
+example match_field(1,2,3) == Some([6,6]);
+example match_field(10,6,61) == Some([64512,62464]);
+example match_field(0,32,4294967295) == Some([4294967295,4294967295]);
+example match_field(63,1,1) == Some([9223372036854775808,9223372036854775808]);
+example match_field(0,64,u64::MAX) == Some([u64::MAX,u64::MAX]);
+example match_field(48,16,5) == Some([18446462598732840960,1407374883553280]);
+example match_field(0,2,4) == None;
+example match_field(0,0,0) == None;
+example match_field(63,2,1) == None;
+example match_field(1,64,0) == None;
+example match_field(64,1,0) == None;
+example match_field(0,u32::MAX,1) == None;
+example match_field(u32::MAX,1,0) == None;
+example match_field(0,0,0) != Some([0,0]);
+
+/// Gather 1..64 distinct bit positions in a 128-bit word. Entry i
+/// names the bit to place at index i in the result, starting at the
+/// low bit. Empty selections, duplicates and indices above 127 fail.
+pub fn gather128(word: u128, positions: &[u8]) -> Option<u64>
+    ensures match result { Some(_) => positions.len() > 0 && positions.len() <= 64, None => true, };
+
+example gather128(18,[4,3,1]) == Some(5);
+example gather128(16,[4,3,1]) == Some(1);
+example gather128(16,[1,3,4]) == Some(4);
+example gather128(0x80000000000000010000000000000000,[0,64,127]) == Some(6);
+example gather128(u128::MAX,[1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47,49,51,53,55,57,59,61,63,65,67,69,71,73,75,77,79,81,83,85,87,89,91,93,95,97,99,101,103,105,107,109,111,113,115,117,119,121,123,125,127]) == Some(u64::MAX);
+example gather128(0,[4,4]) == None;
+example gather128(0,[128]) == None;
+example gather128(0,[]) == None;
+example gather128(0,[0u8;65]) != Some(0);
+
+/// Replace the selected bits of word in gather128 order with the low
+/// positions.len() bits of value. Leave every other bit unchanged.
+/// The same selection checks as gather128 apply.
+pub fn scatter128(word: u128, positions: &[u8], value: u64) -> Option<u128>
+    ensures match result { Some(_) => positions.len() > 0 && positions.len() <= 64, None => true, };
+
+example scatter128(31,[4,3,1],1) == Some(21);
+example scatter128(31,[1,3,4],1) == Some(7);
+example scatter128(5,[4,3,1],13) == Some(23);
+example scatter128(1,[0,64,127],6) == Some(0x80000000000000010000000000000000);
+example scatter128(0,[1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47,49,51,53,55,57,59,61,63,65,67,69,71,73,75,77,79,81,83,85,87,89,91,93,95,97,99,101,103,105,107,109,111,113,115,117,119,121,123,125,127],u64::MAX) == Some(0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+example scatter128(0,[1,1],1) == None;
+example scatter128(0,[128],0) == None;
+example scatter128(0,[],0) == None;
+example scatter128(0,[0u8;65],0) != Some(0);

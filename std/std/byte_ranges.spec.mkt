@@ -1,0 +1,49 @@
+/// Mark a previously unused half-open byte range with ones. A nonzero
+/// mark is occupied. Reject overlaps and out-of-bounds requests without
+/// writing, including when start + size would overflow.
+pub fn claim(used: &mut [u8], start: usize, size: usize) -> bool
+    ensures result ==> start + size <= used.len()
+    ensures !result ==> used@ == old(used)@;
+
+example claim([2,0,0,3] => [2,1,1,3],1,2) admits true;
+example claim([0,0,0] => [1,1,1],0,3) admits true;
+example claim([0,0,2] => [0,0,2],0,3) admits false;
+example claim([1,2] => [1,2],2,0) admits true;
+example claim([] => [],0,0) admits true;
+example claim([0,0] => [0,0],2,1) forbids true;
+example claim([0,0] => [0,0],1,usize::MAX) forbids true;
+example claim([0] => [1],0,1) forbids false;
+
+/// Test intersection of two half-open byte ranges. Lengths do not
+/// wrap the ends back through zero. Empty ranges never intersect.
+pub fn intersects(a: u64, n: u64, b: u64, m: u64) -> bool
+    ensures result == (n > 0 && m > 0 && a < b + m && b < a + n);
+
+example intersects(2,4,5,1) == true;
+example intersects(5,1,2,4) == true;
+example intersects(2,3,5,1) == false;
+example intersects(3,0,2,4) == false;
+example intersects(u64::MAX,1,u64::MAX,1) == true;
+example intersects(u64::MAX,2,0,1) != true;
+
+/// Map a virtual byte range into a file of length limit. The mapping
+/// begins at base and covers span bytes from file offset. Reject an
+/// invalid mapping even when its requested subrange alone would fit.
+/// A zero-byte read may point immediately past the mapped bytes.
+pub fn translate(base: u64, offset: u64, span: u64, address: u64, size: u64, limit: usize)
+    -> Option<usize>
+    ensures match result {
+        Some(at) => address >= base && address + size <= base + span &&
+            at + base == offset + address && at + size <= limit,
+        None => true,
+    };
+
+example translate(4096,8,16,4108,4,24) == Some(20);
+example translate(4096,8,16,4112,0,24) == Some(24);
+example translate(u64::MAX,0,1,u64::MAX,1,1) == Some(0);
+example translate(0,0,0,0,0,0) == Some(0);
+example translate(4096,8,16,4095,1,24) == None;
+example translate(4096,8,16,4108,5,24) == None;
+example translate(4096,8,16,4096,1,23) == None;
+example translate(u64::MAX,0,2,u64::MAX,1,2) == None;
+example translate(0,u64::MAX,1,0,1,usize::MAX) != Some(0);

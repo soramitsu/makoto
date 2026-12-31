@@ -133,7 +133,7 @@ part_packages() {
 }
 
 # Every line of these packages deleted or doubled, and every replacement of
-# crates/makoto-front/tests/robust.rs.
+# the Rust robustness test at revision ffcb95ce7.
 part_mutants() {
     for cases in packages data; do
         "$bin/front" "$here/cases_$cases.txt" mutants > "$tmp/out" || { cat "$tmp/out" >&2; fail "a change to a package of cases_$cases.txt"; }

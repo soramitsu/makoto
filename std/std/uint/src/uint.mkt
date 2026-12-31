@@ -1,0 +1,606 @@
+pub fn from_u128(x: u128) -> U256 {
+    U256 { hi: 0, lo: x }
+}
+
+pub fn to_u128(x: U256) -> Option<u128> {
+    if x.hi == 0 { Some(x.lo) } else { None }
+}
+
+pub fn lt(a: U256, b: U256) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+fn add_word(a: u128, b: u128, carry: u128) -> (u128, bool)
+    requires carry <= 1
+    ensures result.0 == sum_mod(a + b + carry, u128::MAX as int)
+    ensures result.1 == (a + b + carry > u128::MAX)
+{
+    let room: u128 = u128::MAX - b;
+    if a > room {
+        return (a - room - 1 + carry, true);
+    }
+    if a == room && carry == 1 {
+        return (0, true);
+    }
+    (a + b + carry, false)
+}
+
+fn sum_pair(a: u128, b: u128) -> (u128, bool)
+    ensures result.0 == sum_mod(a + b, u128::MAX as int)
+    ensures result.1 == (a + b > u128::MAX)
+{
+    add_word(a, b, 0)
+}
+
+pub fn overflowing_add(a: U256, b: U256) -> (U256, bool) {
+    let low = sum_pair(a.lo, b.lo);
+    let carry: u128 = if low.1 { 1 } else { 0 };
+    let high = add_word(a.hi, b.hi, carry);
+    (U256 { hi: high.0, lo: low.0 }, high.1)
+}
+
+pub fn checked_add(a: U256, b: U256) -> Option<U256> {
+    let sum = overflowing_add(a, b);
+    if sum.1 { None } else { Some(sum.0) }
+}
+
+pub fn wrapping_add(a: U256, b: U256) -> U256 {
+    overflowing_add(a, b).0
+}
+
+fn sub_word(a: u128, b: u128, borrow: u128) -> (u128, bool)
+    requires borrow <= 1
+    ensures result.0 == diff_mod(a - b - borrow, u128::MAX as int)
+    ensures result.1 == (a - b - borrow < 0)
+{
+    if a < b {
+        return (u128::MAX - (b - a - 1) - borrow, true);
+    }
+    if a == b && borrow == 1 {
+        return (u128::MAX, true);
+    }
+    (a - b - borrow, false)
+}
+
+pub fn overflowing_sub(a: U256, b: U256) -> (U256, bool) {
+    let low = sub_word(a.lo, b.lo, 0);
+    let borrow: u128 = if low.1 { 1 } else { 0 };
+    let high = sub_word(a.hi, b.hi, borrow);
+    (U256 { hi: high.0, lo: low.0 }, high.1)
+}
+
+pub fn checked_sub(a: U256, b: U256) -> Option<U256> {
+    let diff = overflowing_sub(a, b);
+    if diff.1 { None } else { Some(diff.0) }
+}
+
+pub fn wrapping_sub(a: U256, b: U256) -> U256 {
+    overflowing_sub(a, b).0
+}
+
+fn high(a: u128) -> u64
+    ensures result == (a / 18446744073709551616) % 18446744073709551616
+{
+    (a / 18446744073709551616u128) as% u64
+}
+
+fn low(a: u128) -> u64
+    ensures result == a % 18446744073709551616
+{
+    a as% u64
+}
+
+fn combine(h: u64, l: u64) -> u128
+    ensures result == h * 18446744073709551616 + l
+{
+    // h * (2^64 - 1) + h + l. The multiply-accumulate bound is exact.
+    mac(h, u64::MAX, h, l)
+}
+
+fn mac(a: u64, b: u64, c: u64, d: u64) -> u128
+    ensures result == a * b + c + d
+{
+    (a as u128) * (b as u128) + (c as u128) + (d as u128)
+}
+
+pub fn widening_mul(a: u128, b: u128) -> U256 {
+    let a0 = low(a);
+    let a1 = high(a);
+    let b0 = low(b);
+    let b1 = high(b);
+    let p00 = mac(a0, b0, 0, 0);
+    let p01 = mac(a0, b1, high(p00), 0);
+    let p10 = mac(a1, b0, low(p01), 0);
+    let p11 = mac(a1, b1, high(p01), high(p10));
+    U256 { hi: p11, lo: combine(low(p10), low(p00)) }
+}
+
+pub fn overflowing_mul(a: U256, b: U256) -> (U256, bool) {
+    // With B = 2^128, hi*hi starts at B². Only the low words of
+    // the two cross products contribute below B².
+    let ll = widening_mul(a.lo, b.lo);
+    let hl = widening_mul(a.hi, b.lo);
+    let lh = widening_mul(a.lo, b.hi);
+    let part = sum_pair(ll.hi, hl.lo);
+    let full = sum_pair(part.0, lh.lo);
+    let overflow = (a.hi != 0 && b.hi != 0) || hl.hi != 0 || lh.hi != 0 || part.1 || full.1;
+    (U256 { hi: full.0, lo: ll.lo }, overflow)
+}
+
+pub fn wrapping_mul(a: U256, b: U256) -> U256 {
+    overflowing_mul(a, b).0
+}
+
+pub fn checked_mul(a: U256, b: U256) -> Option<U256> {
+    let product = overflowing_mul(a, b);
+    if product.1 { None } else { Some(product.0) }
+}
+
+// Bring down one bit. The doubled remainder can reach 2^256, so its top
+// bit is kept as a carry.
+fn next_digit(d: U256, r: U256, bit: u128) -> (u128, U256)
+    requires less(r, d) && bit <= 1
+    ensures result.0 <= 1
+    ensures less(result.1, d)
+    ensures result.0 == 0 ==> whole(result.1) == whole(r) + whole(r) + bit
+    ensures result.0 == 1 ==> whole(result.1) == whole(r) + whole(r) + bit - whole(d)
+{
+    let low = add_word(r.lo, r.lo, bit);
+    let carry: u128 = if low.1 { 1 } else { 0 };
+    let high = add_word(r.hi, r.hi, carry);
+    let top: u128 = if high.1 { 1 } else { 0 };
+    let twice = U256 { hi: high.0, lo: low.0 };
+    if !high.1 && lt(twice, d) {
+        proof {
+            doubled_value(r, bit as int, carry as int, twice);
+        }
+        return (0, twice);
+    }
+    // The bit carried out of the doubled remainder cancels the borrow.
+    let next_lo = sub_word(twice.lo, d.lo, 0);
+    let borrow: u128 = if next_lo.1 { 1 } else { 0 };
+    let next_hi = sub_word(twice.hi, d.hi, borrow);
+    let next = U256 { hi: next_hi.0, lo: next_lo.0 };
+    proof {
+        assert next_hi.1 == high.1;
+        reduced_value(r, bit as int, carry as int, twice, top as int, d, borrow as int, next);
+    }
+    (1, next)
+}
+
+// Binary long division for a divisor with no shorter path.
+fn divide_bits(d: U256, r: U256, bits: u128) -> (u128, U256)
+    requires less(r, d)
+    ensures less(result.1, d)
+    ensures result.0 * whole(d) + whole(result.1) == whole(r) * pow2(128) + bits
+{
+    let mut q: u128 = 0;
+    let mut rem: U256 = r;
+    let mut rest: u128 = bits;
+    let mut k: u32 = 0;
+    proof {
+        pow2_word();
+        start(whole(d), whole(r), pow2(128), bits as int);
+    }
+    while k < 128
+        invariant k <= 128
+        invariant less(rem, d)
+        invariant q < pow2(k as int)
+        invariant pow2(k as int) * (whole(r) * pow2(128) + bits)
+            == (q * whole(d) + whole(rem)) * pow2(128) + rest
+        decreases 128 - k
+    {
+        let set: bool = rest >= 170141183460469231731687303715884105728u128;
+        let bit: u128 = if set { 1 } else { 0 };
+        let kept: u128 = if set {
+            rest - 170141183460469231731687303715884105728u128
+        } else {
+            rest
+        };
+        let next = next_digit(d, rem, bit);
+        proof {
+            pow2_step(k as int);
+            pow2_below(k as int + 1, 128);
+        }
+        let twice: u128 = q + q + next.0;
+        let tail: u128 = kept + kept;
+        proof {
+            advance(
+                k as int,
+                whole(r) * pow2(128) + bits,
+                q as int,
+                whole(d),
+                whole(rem),
+                rest as int,
+                bit as int,
+                next.0 as int,
+                whole(next.1),
+                twice as int,
+                tail as int,
+            );
+        }
+        q = twice;
+        rem = next.1;
+        rest = tail;
+        k += 1;
+    }
+    proof {
+        pow2_word();
+        unique(whole(r) * pow2(128) + bits, 0, q * whole(d) + whole(rem), rest as int, pow2(128));
+    }
+    (q, rem)
+}
+
+// Two divisions of machine words when the divisor fits one base-2^64 digit.
+fn divide_digits(d: u128, r: u128, bits: u128) -> (u128, u128)
+    requires r < d && d <= 18446744073709551615
+    ensures result.1 < d
+    ensures result.0 * d + result.1 == r * pow2(128) + bits
+{
+    let n1: u128 = combine(low(r), high(bits));
+    let q1: u128 = n1 / d;
+    let r1: u128 = n1 % d;
+    let n0: u128 = combine(low(r1), low(bits));
+    let q0: u128 = n0 / d;
+    let r0: u128 = n0 % d;
+    proof {
+        digit_fits(r as int, hi(bits as int), d as int);
+        digit_fits(r1 as int, lo(bits as int), d as int);
+        euclid(n1 as int, d as int);
+        euclid(n0 as int, d as int);
+        digits_joined(q1 as int, q0 as int, d as int, r as int, r1 as int, r0 as int, bits as int);
+    }
+    (combine(low(q1), low(q0)), r0)
+}
+
+// Append one word to a remainder smaller than d and divide by d.
+fn divide_word(d: U256, r: U256, bits: u128) -> (u128, U256)
+    requires less(r, d)
+    ensures less(result.1, d)
+    ensures result.0 * whole(d) + whole(result.1) == whole(r) * pow2(128) + bits
+{
+    if d.hi == 0 && r.lo == 0 {
+        let q: u128 = bits / d.lo;
+        let rem = U256 { hi: 0, lo: bits % d.lo };
+        proof {
+            euclid(bits as int, d.lo as int);
+            zero_mul(r.lo as int, pow2(128));
+            narrow(d, r, rem, q as int, bits as int);
+        }
+        return (q, rem);
+    }
+    if d.hi == 0 && d.lo <= 18446744073709551615 {
+        let short = divide_digits(d.lo, r.lo, bits);
+        let rem = U256 { hi: 0, lo: short.1 };
+        proof {
+            narrow(d, r, rem, short.0 as int, bits as int);
+        }
+        return (short.0, rem);
+    }
+    divide_bits(d, r, bits)
+}
+
+pub fn checked_div_rem(a: U256, d: U256) -> Option<(U256, U256)> {
+    if d.hi == 0 && d.lo == 0 {
+        return None;
+    }
+    if lt(a, d) {
+        proof {
+            smaller_dividend(a, d);
+        }
+        return Some((ZERO, a));
+    }
+    let first: (u128, u128) = if d.hi == 0 { (a.hi / d.lo, a.hi % d.lo) } else { (0, a.hi) };
+    let top = U256 { hi: 0, lo: first.1 };
+    let next = divide_word(d, top, a.lo);
+    let q = U256 { hi: first.0, lo: next.0 };
+    proof {
+        if d.hi == 0 {
+            euclid(a.hi as int, d.lo as int);
+        }
+        top_digit(a, d, first.0 as int, first.1 as int);
+        small_whole(top);
+        value_whole(a);
+        long_division(whole(a), d, a.hi as int, top, a.lo, q, next.1);
+    }
+    Some((q, next.1))
+}
+
+pub fn checked_div(a: U256, d: U256) -> Option<U256> {
+    match checked_div_rem(a, d) {
+        Some(v) => Some(v.0),
+        None => None,
+    }
+}
+
+pub fn checked_rem(a: U256, d: U256) -> Option<U256> {
+    match checked_div_rem(a, d) {
+        Some(v) => Some(v.1),
+        None => None,
+    }
+}
+
+pub fn checked_div_u128(a: U256, d: u128) -> Option<u128> {
+    if a.hi >= d {
+        return None;
+    }
+    let divisor = from_u128(d);
+    let top = from_u128(a.hi);
+    let v = divide_word(divisor, top, a.lo);
+    proof {
+        small_whole(divisor);
+        small_whole(top);
+        value_whole(a);
+        small_remainder(v.1, divisor);
+        euclid_unique(whole(a), v.0 as int, whole(divisor), whole(v.1));
+    }
+    Some(v.0)
+}
+
+pub fn checked_rem_u128(a: U256, d: u128) -> Option<u128> {
+    let divisor = from_u128(d);
+    proof {
+        small_whole(divisor);
+        value_whole(divisor);
+    }
+    match checked_rem(a, divisor) {
+        Some(r) => {
+            proof {
+                euclid(value(a), value(divisor));
+                value_fits(r, divisor);
+            }
+            Some(r.lo)
+        }
+        None => None,
+    }
+}
+
+pub fn mul_div(a: u128, b: u128, d: u128) -> Option<u128> {
+    let product = widening_mul(a, b);
+    proof {
+        word_product_value(a, b, product);
+    }
+    match checked_div_u128(product, d) {
+        Some(q) => {
+            proof {
+                same_quotient(value(product), a * b, d as int);
+            }
+            Some(q)
+        }
+        None => {
+            proof {
+                if d != 0 {
+                    high_quotient(product, d as int);
+                    same_quotient(value(product), a * b, d as int);
+                }
+            }
+            None
+        }
+    }
+}
+
+// a*b + c + e never exceeds 2^256 - 1.
+fn mul_add(a: u128, b: u128, c: u128, e: u128) -> U256
+    ensures whole(result) == a * b + c + e
+{
+    let product = widening_mul(a, b);
+    let first = sum_pair(product.lo, c);
+    let second = sum_pair(first.0, e);
+    let c1: u128 = if first.1 { 1 } else { 0 };
+    let c2: u128 = if second.1 { 1 } else { 0 };
+    proof {
+        pow2_word();
+        product_exact(a as int, b as int);
+        add_words(
+            product.hi as int,
+            product.lo as int,
+            c as int,
+            e as int,
+            c1 as int,
+            c2 as int,
+            second.0 as int,
+        );
+        mac_fits(
+            a as int,
+            b as int,
+            c as int,
+            e as int,
+            product.hi + c1 + c2,
+            second.0 as int,
+            pow2(128),
+        );
+    }
+    U256 { hi: product.hi + c1 + c2, lo: second.0 }
+}
+
+pub fn widening_mul_u256(a: U256, b: U256) -> (U256, U256) {
+    let p00 = mul_add(a.lo, b.lo, 0, 0);
+    let p01 = mul_add(a.lo, b.hi, p00.hi, 0);
+    let p10 = mul_add(a.hi, b.lo, p01.lo, 0);
+    let p11 = mul_add(a.hi, b.hi, p01.hi, p10.hi);
+    let low = U256 { hi: p10.lo, lo: p00.lo };
+    proof {
+        wide_product(a, b, p00, p01, p10, p11, low);
+    }
+    (p11, low)
+}
+
+pub fn mul_div_u256(a: U256, b: U256, d: U256) -> Option<U256> {
+    let product = widening_mul_u256(a, b);
+    proof {
+        value_whole(d);
+        value_whole(product.0);
+        value_whole(product.1);
+        less_whole(product.0, d);
+        whole_bound(d);
+        whole_bound(product.1);
+        pow2_double_word();
+    }
+    if !lt(product.0, d) {
+        proof {
+            if value(d) != 0 {
+                too_large(value(product.0), value(product.1), value(d), pow2(256));
+            }
+        }
+        return None;
+    }
+    let first = divide_word(d, product.0, product.1.hi);
+    let second = divide_word(d, first.1, product.1.lo);
+    let q = U256 { hi: first.0, lo: second.0 };
+    proof {
+        radix(whole(product.0), product.1.hi as int, product.1.lo as int, pow2(128), pow2(256));
+        long_division(
+            value(a) * value(b),
+            d,
+            whole(product.0) * pow2(128) + product.1.hi,
+            first.1,
+            product.1.lo,
+            q,
+            second.1,
+        );
+    }
+    Some(q)
+}
+
+pub fn bitand(a: U256, b: U256) -> U256 {
+    if a == b {
+        return a;
+    }
+    U256 { hi: a.hi & b.hi, lo: a.lo & b.lo }
+}
+
+pub fn bitor(a: U256, b: U256) -> U256 {
+    if a == b {
+        return a;
+    }
+    U256 { hi: a.hi | b.hi, lo: a.lo | b.lo }
+}
+
+pub fn bitxor(a: U256, b: U256) -> U256 {
+    if a == b {
+        return ZERO;
+    }
+    U256 { hi: a.hi ^ b.hi, lo: a.lo ^ b.lo }
+}
+
+pub fn bitnot(a: U256) -> U256 {
+    U256 { hi: u128::MAX - a.hi, lo: u128::MAX - a.lo }
+}
+
+pub fn shl(a: U256, n: u32) -> U256 {
+    if n == 0 {
+        a
+    } else if n < 128 {
+        U256 { hi: (a.hi <<% n) | (a.lo >> (128u32 - n)), lo: a.lo <<% n }
+    } else if n < 256 {
+        U256 { hi: a.lo <<% (n - 128u32), lo: 0 }
+    } else {
+        ZERO
+    }
+}
+
+pub fn shr(a: U256, n: u32) -> U256 {
+    if n == 0 {
+        a
+    } else if n < 128 {
+        U256 { hi: a.hi >> n, lo: (a.lo >> n) | (a.hi <<% (128u32 - n)) }
+    } else if n < 256 {
+        U256 { hi: 0, lo: a.hi >> (n - 128u32) }
+    } else {
+        ZERO
+    }
+}
+
+pub fn to_le_bytes(a: U256) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 16
+        invariant k <= 16
+        invariant forall |i in 0..k| out[i] == ((a.lo >> ((8 * i) as u32)) as% u8)
+        decreases 16 - k
+    {
+        let n: u32 = 8 * (k as u32);
+        out[k] = (a.lo >> n) as% u8;
+        k += 1;
+    }
+    k = 0;
+    while k < 16
+        invariant k <= 16
+        invariant forall |i in 0..16| out[i] == ((a.lo >> ((8 * i) as u32)) as% u8)
+        invariant forall |i in 0..k| out[16 + i] == ((a.hi >> ((8 * i) as u32)) as% u8)
+        decreases 16 - k
+    {
+        let n: u32 = 8 * (k as u32);
+        out[16 + k] = (a.hi >> n) as% u8;
+        k += 1;
+    }
+    out
+}
+
+pub fn to_be_bytes(a: U256) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 16
+        invariant k <= 16
+        invariant forall |i in 0..k| out[i] == ((a.hi >> ((8 * (15 - i)) as u32)) as% u8)
+        decreases 16 - k
+    {
+        let n: u32 = 8 * (15 - (k as u32));
+        out[k] = (a.hi >> n) as% u8;
+        k += 1;
+    }
+    k = 0;
+    while k < 16
+        invariant k <= 16
+        invariant forall |i in 0..16| out[i] == ((a.hi >> ((8 * (15 - i)) as u32)) as% u8)
+        invariant forall |i in 0..k| out[16 + i] == ((a.lo >> ((8 * (15 - i)) as u32)) as% u8)
+        decreases 16 - k
+    {
+        let n: u32 = 8 * (15 - (k as u32));
+        out[16 + k] = (a.lo >> n) as% u8;
+        k += 1;
+    }
+    out
+}
+
+// Read groups from least to most significant, reversing the byte
+// indices only at the leaves when the input is big-endian.
+fn read2(bytes: &[u8; 32], i: usize, be: bool) -> u16
+    requires i + 2 <= 32
+    ensures result == decode2(bytes@, i as int, be)
+{
+    if be {
+        (bytes[31 - i] as u16) + (bytes[30 - i] as u16) * 256
+    } else {
+        (bytes[i] as u16) + (bytes[i + 1] as u16) * 256
+    }
+}
+
+fn read4(bytes: &[u8; 32], i: usize, be: bool) -> u32
+    requires i + 4 <= 32
+    ensures result == decode4(bytes@, i as int, be)
+{
+    (read2(&bytes, i, be) as u32) + ((read2(&bytes, i + 2, be) as u32) * 65536)
+}
+
+fn read8(bytes: &[u8; 32], i: usize, be: bool) -> u64
+    requires i + 8 <= 32
+    ensures result == decode8(bytes@, i as int, be)
+{
+    (read4(&bytes, i, be) as u64) + ((read4(&bytes, i + 4, be) as u64) * 4294967296)
+}
+
+fn read16(bytes: &[u8; 32], i: usize, be: bool) -> u128
+    requires i + 16 <= 32
+    ensures result == decode16(bytes@, i as int, be)
+{
+    combine(read8(&bytes, i + 8, be), read8(&bytes, i, be))
+}
+
+pub fn from_le_bytes(bytes: [u8; 32]) -> U256 {
+    U256 { hi: read16(&bytes, 16, false), lo: read16(&bytes, 0, false) }
+}
+
+pub fn from_be_bytes(bytes: [u8; 32]) -> U256 {
+    U256 { hi: read16(&bytes, 16, true), lo: read16(&bytes, 0, true) }
+}

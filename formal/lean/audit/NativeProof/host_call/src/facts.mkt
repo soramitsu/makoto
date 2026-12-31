@@ -10,6 +10,7 @@ use items::reduce;
 use items::split;
 use std::byte_fields::line;
 use std::byte_fields::word;
+use std::bytes::append;
 use std::bytes::copy;
 use std::bytes::equal;
 use std::bytes::find;
@@ -37,6 +38,40 @@ pub fn file(root: &[u8], path: &[u8], change: &Change) -> Option<Vec<u8>> uses f
     if equal(&path,&change.path) { return copy(&change.text); }
     let full = match join(&root,&path) { Ok(p) => p, Err(_) => { return None; }, };
     match read(&full,4194304) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// `text` with `before` replaced at each of exactly `times` places. A source
+// file is long, and the search of std::bytes checks its invariant again at
+// every step in a development build, so this one goes over the text once.
+pub fn replaced(text: &[u8], before: &[u8], after: &[u8], times: usize) -> Option<Vec<u8>> uses alloc {
+    let n = before.len();
+    if n == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut found = 0usize;
+    let mut kept = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let mut same = 0usize;
+        if n <= text.len()-i {
+            while same < n && text[i+same] == before[same]
+                decreases n-same
+            { same += 1; }
+        }
+        if same == n {
+            if found == times { return None; }
+            let head = append(&mut out,&text[kept..i]);
+            let new = append(&mut out,&after);
+            if !head || !new { return None; }
+            found += 1;
+            i += n;
+            kept = i;
+        } else { i += 1; }
+    }
+    let tail = append(&mut out,&text[kept..text.len()]);
+    if !tail || found != times { return None; }
+    Some(out)
 }
 
 fn keep(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
@@ -86,7 +121,8 @@ fn complain(what: &[u8], path: &[u8], name: &[u8], loud: bool) uses io {
 // Compare every item, or only those of the changed file. With `listing` the
 // list is printed with the digests of the present text instead.
 pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, loud: bool) -> Option<Facts> uses fs, alloc, io {
-    let mut facts = Facts { keys: vec_new(), values: vec_new() };
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut values: Vec<Vec<u8>> = vec_new();
     let mut path: Vec<u8> = vec_new();
     let mut source: Vec<u8> = vec_new();
     let mut tokens: Vec<u64> = vec_new();
@@ -105,7 +141,8 @@ pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, lou
         if starts_with(&text,b"file ") {
             path = copy(&text[5..text.len()])?;
             source = file(&root,&path,&change)?;
-            tokens = split(&source)?;
+            let fresh = split(&source)?;
+            tokens = fresh;
             if listing { print_bytes(&text); print_bytes(b"\n"); }
             continue;
         }
@@ -132,8 +169,8 @@ pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, lou
             for i in 0usize..which.len() {
                 if which[i] != k as u64 { continue; }
                 seen += 1;
-                keep(&mut facts.keys,&keys[k])?;
-                keep(&mut facts.values,&found[i])?;
+                keep(&mut names,&keys[k])?;
+                keep(&mut values,&found[i])?;
             }
             if seen != counts[k] { complain(b"changed expression in",&path,&text[name.start..name.end],loud); return None; }
         }
@@ -151,7 +188,7 @@ pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, lou
         }
     }
     if path.len() == 0 { return None; }
-    Some(facts)
+    Some(Facts { keys: names, values: values })
 }
 
 // The k-th expression lifted for a key.

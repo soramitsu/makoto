@@ -31,7 +31,7 @@ behavior. The existing validator and external contract assumptions
 
 ## Reproduce
 
-Use Lean 4.30.0 and a built `target/release/makotoc`. From the repository
+Use Lean 4.30.0 and a built `target/makoto/bin/makotoc`. From the repository
 root, set `S1_CACHE` to a matching successful [data_package.sh](data_package.md)
 proof directory, or let the first command build one.
 
@@ -44,7 +44,7 @@ if [ -z "${S1_CACHE:-}" ]; then
   sh "$audit/data_package.sh" --work "$S1_CACHE" --jobs 2
 fi
 sh "$audit/service.sh" data_box_nested --checked "$S1_CACHE" \
-  --compiler "$PWD/target/release/makotoc" --work "$work/nested"
+  --compiler "$PWD/target/makoto/bin/makotoc" --work "$work/nested"
 ~~~
 
 The [service planner](real_goals.md#shared-service-replay-driver) generates

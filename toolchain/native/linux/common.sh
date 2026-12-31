@@ -23,8 +23,8 @@ digest() {
     if [ -x /usr/bin/sha256sum ]; then clean sha256sum "$@"; else clean shasum -a 256 "$@"; fi
 }
 
-# compile OPTION...: C for the target. Executables have a fixed
-# address, as those of the recipe.
+# compile OPTION...: C for the target. Executables have a fixed address, as
+# those of the recipe.
 compile() {
     clean "$root/bin/clang" --no-default-config -target "$target" -march=armv8-a -nostdinc \
         -isystem "$root/clang" -isystem "$root/include" -std=c11 -fno-pic -fno-pie -fno-addrsig -c "$@"

@@ -523,13 +523,19 @@ static HANDLE object(const wchar_t *name, int flags, int *existed) {
     if (strncmp(text, "Global\\", 7) || strchr(text + 7, '\\')) abort();
     snprintf(path, sizeof path, "/tmp/makoto-objects-%u", (unsigned)getuid());
     mkdir(path, 0700);
-    snprintf(path + strlen(path), sizeof path - strlen(path), "/%s", text + 7);
+    // Windows does this in one step. The second lock below gives up the first
+    // for a moment, so one program at a time comes here.
+    size_t n = strlen(path);
+    snprintf(path + n, sizeof path - n, "/guard");
+    int guard = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (guard < 0 || flock(guard, LOCK_EX)) abort();
+    snprintf(path + n, sizeof path - n, "/%s", text + 7);
     free(text);
-    int fd = open(path, flags, 0600);
-    if (fd < 0) { failed(); return NULL; }
+    int fd = open(path, flags | O_CLOEXEC, 0600);
+    if (fd < 0) { failed(); close(guard); return NULL; }
     *existed = flock(fd, LOCK_EX | LOCK_NB) != 0;
     if (flock(fd, LOCK_SH)) abort();
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    close(guard);
     return handle(fd);
 }
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *s, BOOL manual, BOOL set, const wchar_t *name) {
@@ -565,17 +571,23 @@ NTSTATUS NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES *o, IO_STATUS
     char *name = narrow(text);
     int dir = number(o->RootDirectory), fd = -1;
     struct stat st;
-    int there = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
-    NTSTATUS rc = 0;
+    int there;
+    NTSTATUS rc;
+    // Another program can make the name between the two looks at it.
+again:
+    rc = 0;
+    there = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
     if (!there && errno != ENOENT) rc = status(code_of(errno));
     else if (there && how == 2) rc = status(183);
     else if (!there && how == 1) rc = status(2);
     else if (there && options & 1 && !S_ISDIR(st.st_mode)) rc = status(267);
     else if (!there && options & 1) {
-        if (mkdirat(dir, name, 0755)) rc = status(code_of(errno));
-        else fd = openat(dir, name, O_RDONLY | O_DIRECTORY);
+        if (!mkdirat(dir, name, 0755)) fd = openat(dir, name, O_RDONLY | O_DIRECTORY);
+        else if (errno == EEXIST && how == 3) goto again;
+        else rc = status(code_of(errno));
     } else if (there && S_ISLNK(st.st_mode)) fd = openat(dir, name, O_RDONLY | O_SYMLINK);
     else fd = openat(dir, name, (there && S_ISDIR(st.st_mode) ? O_RDONLY : how_to_open(access)) | O_NONBLOCK | (there ? 0 : O_CREAT | O_EXCL), 0644);
+    if (fd < 0 && !rc && !there && errno == EEXIST && how == 3) goto again;
     free(name);
     if (rc) return rc;
     HANDLE h = keep(fd, access, share);

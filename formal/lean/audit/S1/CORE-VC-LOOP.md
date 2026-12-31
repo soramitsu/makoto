@@ -40,7 +40,7 @@ Cargo dependencies available and an immutable matching compiler.
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 \
-  --kamotsu target/release/kamotsu --report /tmp/core-vc-loop.json
+  --kamotsu target/makoto/bin/kamotsu --report /tmp/core-vc-loop.json
 ```
 
 The [audit driver](core_vc.sh) replays 40 modules before auditing

@@ -4691,6 +4691,13 @@ ordinal advances across nested calls, so repeated visits with identical
 arguments can receive different answers. The comparison uses no equation
 from a helper implementation. Package checking still applies to the helpers.
 
+The [Makoto value checks](learn-equivalence-tests.md#lean-values-and-projections)
+generate Lean expressions from checked Core and compare them with
+independent definitions of a field update, a byte guard and indexed
+vector access. Reversing the order of two mutable arguments must make
+the field check fail. The package proof still needs the full loop and
+helper comparison below.
+
 The [loop semantics](../crates/makoto-core/src/equivalence/lean/Semantics.lean)
 defines successful execution by a finite sequence of steps. Each step
 executes the guard, including writes on its false path. Lean checks the
@@ -5793,6 +5800,12 @@ The learner scores the quantized models using checked integer arithmetic,
 division toward zero and saturation to the output type. The generated code
 uses integer operations. For a single unit, the emitter can combine the
 linear terms on each side of the threshold and remove redundant clamps.
+
+The [regression checks](../toolchain/learn/general/study.mkt) fit the
+same curve twice and compare every coefficient at widths 1, 2, 4 and 8.
+They also check that the affine fitter returns no candidate for an empty
+training set and predicts the label of four identical examples without
+adding a hidden unit.
 
 The [deep fitter](../toolchain/learn/general/network.mkt) grows a
 network one layer at a time. After the first layer each unit depends on

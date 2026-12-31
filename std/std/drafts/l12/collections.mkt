@@ -1,0 +1,629 @@
+// std::collections bodies. Loop invariants state the view relation; the lemmas they call
+// are in collections.proof.mkt (proofs waiting on L8's map rules, std/WAITING.md).
+
+use hash::FIXED_KEY;
+use intrinsics::seq_reverse;
+
+// ---------------------------------------------------------------------------------------
+// VecDeque
+
+impl<T> VecDeque<T> {
+    pub spec fn view(&self) -> Seq<T> {
+        seq_reverse(self.front@).concat(self.back@)
+    }
+
+    pub fn new() -> VecDeque<T>
+        ensures result@ == Seq::empty()
+    {
+        VecDeque { front: vec_new(), back: vec_new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures result == self@.len()
+    {
+        proof {
+            reverse_len(self.front@);
+        }
+        // `len <= capacity <= 2^64 - 1` for each stack, and both together are one view of
+        // owned memory, so the sum fits: REVIEW (needs an allocation-size fact, L8/L4).
+        self.front.len() + self.back.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures result == (self@.len() == 0)
+    {
+        self.front.len() == 0 && self.back.len() == 0
+    }
+
+    pub fn try_push_back(&mut self, x: T) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.push(x),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        self.back.try_push(x)
+    }
+
+    pub fn try_push_front(&mut self, x: T) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == Seq::empty().push(x).concat(old(*self)@),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        proof {
+            reverse_push(self.front@, x);
+        }
+        self.front.try_push(x)
+    }
+
+    pub fn pop_front(&mut self) -> Option<T>
+        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
+        ensures old(*self)@.len() > 0
+            ==> result == Some(old(*self)@[0])
+                && self@ == old(*self)@.subrange(1, old(*self)@.len())
+    {
+        if self.front.len() == 0 {
+            vec_reverse(&mut self.back);
+            mem_swap(&mut self.front, &mut self.back);
+            proof {
+                reverse_reverse(self.front@);
+            }
+        }
+        proof {
+            reverse_pop(self.front@);
+        }
+        vec_pop(&mut self.front)
+    }
+
+    pub fn pop_back(&mut self) -> Option<T>
+        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
+        ensures old(*self)@.len() > 0
+            ==> result == Some(old(*self)@[old(*self)@.len() - 1])
+                && self@ == old(*self)@.subrange(0, old(*self)@.len() - 1)
+    {
+        if self.back.len() == 0 {
+            vec_reverse(&mut self.front);
+            mem_swap(&mut self.front, &mut self.back);
+        }
+        vec_pop(&mut self.back)
+    }
+
+    pub fn clear(&mut self)
+        ensures self@ == Seq::empty()
+    {
+        vec_truncate(&mut self.front, 0);
+        vec_truncate(&mut self.back, 0);
+    }
+}
+
+impl<T: Copy> VecDeque<T> {
+    pub fn get(&self, i: usize) -> Option<T>
+        ensures i < self@.len() ==> result == Some(self@[i])
+        ensures i >= self@.len() ==> result == None
+    {
+        let nf: usize = self.front.len();
+        if i < nf {
+            proof {
+                reverse_at(self.front@, i as int);
+            }
+            Some(self.front[nf - 1 - i])
+        } else if i - nf < self.back.len() {
+            Some(self.back[i - nf])
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HashMap
+
+impl<K: Hash + Eq, V> HashMap<K, V> {
+    pub spec fn view(&self) -> Map<K, V> {
+        let s = flatten(self.buckets@, 0, self.buckets@.len());
+        map_of(s, 0, s.len())
+    }
+
+    /// Empty, under the public `hash::FIXED_KEY`. No allocation, no effect.
+    pub fn new() -> HashMap<K, V>
+        ensures result@ == Map::empty()
+    {
+        HashMap { key: FIXED_KEY, buckets: vec_new(), len: 0 }
+    }
+
+    /// Empty, under the caller's key (use `hash::random_key()` against hash flooding).
+    pub fn with_key(k: SipKey) -> HashMap<K, V>
+        ensures result@ == Map::empty()
+    {
+        HashMap { key: k, buckets: vec_new(), len: 0 }
+    }
+
+    pub fn len(&self) -> usize
+        ensures result == self@.dom().len()
+    {
+        proof {
+            distinct_map_size(flatten(self.buckets@, 0, self.buckets@.len()));
+        }
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures result == (self@.dom().len() == 0)
+    {
+        self.len == 0
+    }
+
+    pub fn contains_key(&self, k: &K) -> bool
+        ensures result == self@.contains_key(*k)
+    {
+        match self.home(k) {
+            None => false,
+            Some(b) => {
+                proof {
+                    lookup_home(self.key, self.buckets@, *k, b as int);
+                }
+                match self.find(b, k) {
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+        }
+    }
+
+    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(p) => self@ == old(*self)@.insert(k, v) && p == old(*self)@.get(k),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        if self.len >= self.buckets.len() {
+            self.try_grow()?;
+        }
+        let b: usize = match self.home(&k) {
+            Some(b) => b,
+            None => {
+                return Err(AllocError {});
+            }
+        };
+        match self.find(b, &k) {
+            Some(i) => {
+                let prev: V = mem_replace(&mut self.buckets[b][i].1, v);
+                proof {
+                    replace_value(self.key, old(*self).buckets@, k, b as int, i as int);
+                }
+                Ok(Some(prev))
+            }
+            None => {
+                proof {
+                    absent_everywhere(self.key, self.buckets@, k, b as int);
+                }
+                self.buckets[b].try_push((k, v))?;
+                self.len = self.len + 1;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V>
+        ensures self@ == old(*self)@.remove(*k)
+        ensures result == old(*self)@.get(*k)
+    {
+        let b: usize = match self.home(k) {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        match self.find(b, k) {
+            Some(i) => {
+                let e: (K, V) = self.buckets[b].swap_remove(i);
+                self.len = self.len - 1;
+                proof {
+                    remove_entry(self.key, old(*self).buckets@, *k, b as int, i as int);
+                }
+                let (_, val) = e;
+                Some(val)
+            }
+            None => {
+                proof {
+                    absent_everywhere(self.key, self.buckets@, *k, b as int);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures self@ == Map::empty()
+    {
+        vec_truncate(&mut self.buckets, 0);
+        self.len = 0;
+    }
+
+    /// The home bucket of `k`; `None` when the table has no buckets.
+    fn home(&self, k: &K) -> Option<usize>
+        ensures match result {
+            Some(b) => self.buckets@.len() > 0 && b < self.buckets@.len()
+                && b == K::hash_spec(self.key, *k) % self.buckets@.len(),
+            None => self.buckets@.len() == 0,
+        }
+
+    {
+        let nb: usize = self.buckets.len();
+        if nb == 0 {
+            return None;
+        }
+        Some((k.hash(&self.key) % (nb as u64)) as usize)
+    }
+
+    /// The position of `k` in bucket `b`.
+    fn find(&self, b: usize, k: &K) -> Option<usize>
+        requires b < self.buckets@.len()
+        ensures match result {
+            Some(i) => i < self.buckets@[b]@.len() && self.buckets@[b]@[i].0 == *k,
+            None => forall |i in 0..self.buckets@[b]@.len()| self.buckets@[b]@[i].0 != *k,
+        }
+
+    {
+        let n: usize = self.buckets[b].len();
+        for i in 0..n
+            invariant forall |j in 0..i| self.buckets@[b]@[j].0 != *k
+        {
+            if self.buckets[b][i].0.eq(k) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Doubles the bucket count (at least 8) without moving anything until every new
+    /// bucket has its capacity, so the only failure point leaves `self` untouched.
+    fn try_grow(&mut self) -> Result<(), AllocError>
+        uses alloc
+        ensures self@ == old(*self)@
+        ensures match result {
+            Ok(_) => self.buckets@.len() > old(*self).len,
+            Err(_) => self.buckets@ == old(*self).buckets@,
+        }
+
+    {
+        let old_nb: usize = self.buckets.len();
+        let nb: usize = if old_nb < 8 { 8 } else if old_nb > 4611686018427387904 { return Err(AllocError {}); } else { old_nb * 2 };
+        // Pass 1: count the entries of each new bucket.
+        let mut counts: Vec<usize> = Vec::try_filled(0, nb)?;
+        for b in 0..old_nb {
+            let m: usize = self.buckets[b].len();
+            for i in 0..m {
+                let h: usize = (self.buckets[b][i].0.hash(&self.key) % (nb as u64)) as usize;
+                counts.set(h, counts[h] + 1);
+            }
+        }
+        // Pass 2: allocate every new bucket at its exact size.
+        let mut fresh: Vec<Vec<(K, V)>> = Vec::try_with_capacity(nb)?;
+        for b in 0..nb {
+            let v: Vec<(K, V)> = Vec::try_with_capacity(counts[b])?;
+            fresh.push_within_capacity(v);
+        }
+        // Pass 3: move the entries; every push is within the reserved capacity.
+        for b in 0..old_nb {
+            let mut bucket: Vec<(K, V)> = mem_replace(&mut self.buckets[b], vec_new());
+            loop
+                decreases bucket@.len()
+            {
+                match vec_pop(&mut bucket) {
+                    Some(e) => {
+                        let h: usize = (e.0.hash(&self.key) % (nb as u64)) as usize;
+                        fresh[h].push_within_capacity(e);
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+        }
+        self.buckets = fresh;
+        Ok(())
+    }
+}
+
+impl<K: Hash + Eq, V: Copy> HashMap<K, V> {
+    pub fn get(&self, k: &K) -> Option<V>
+        ensures result == self@.get(*k)
+    {
+        let b: usize = self.home(k)?;
+        let i: usize = self.find(b, k)?;
+        Some(self.buckets[b][i].1)
+    }
+}
+
+impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
+    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(r) => r == self@.get(*k),
+            Err(_) => true,
+        }
+    {
+        let b: usize = match self.home(k) {
+            Some(b) => b,
+            None => {
+                return Ok(None);
+            }
+        };
+        match self.find(b, k) {
+            Some(i) => {
+                let c: V = self.buckets[b][i].1.try_clone()?;
+                Ok(Some(c))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone, V> HashMap<K, V> {
+    /// The keys, each once, in bucket order.
+    pub fn try_keys(&self) -> Result<Vec<K>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(ks) => ks@.len() == self@.dom().len()
+                && (forall |i in 0..ks@.len()| self@.contains_key(ks@[i])),
+            Err(_) => true,
+        }
+    {
+        let mut out: Vec<K> = Vec::try_with_capacity(self.len)?;
+        for b in 0..self.buckets.len() {
+            for i in 0..self.buckets[b].len() {
+                let c: K = self.buckets[b][i].0.try_clone()?;
+                out.try_push(c)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HashSet
+
+impl<T: Hash + Eq> HashSet<T> {
+    pub spec fn view(&self) -> Set<T> {
+        self.map@.dom()
+    }
+
+    pub fn new() -> HashSet<T>
+        ensures result@ == Set::empty()
+    {
+        HashSet { map: HashMap::new() }
+    }
+
+    pub fn with_key(k: SipKey) -> HashSet<T>
+        ensures result@ == Set::empty()
+    {
+        HashSet { map: HashMap::with_key(k) }
+    }
+
+    pub fn len(&self) -> usize
+        ensures result == self@.len()
+    {
+        self.map.len()
+    }
+
+    pub fn contains(&self, x: &T) -> bool
+        ensures result == self@.contains(*x)
+    {
+        self.map.contains_key(x)
+    }
+
+    /// `Ok(true)` when `x` was not present.
+    pub fn try_insert(&mut self, x: T) -> Result<bool, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(fresh) => self@ == old(*self)@.insert(x) && fresh == !old(*self)@.contains(x),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        match self.map.try_insert(x, ())? {
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    pub fn remove(&mut self, x: &T) -> bool
+        ensures self@ == old(*self)@.remove(*x)
+        ensures result == old(*self)@.contains(*x)
+    {
+        match self.map.remove(x) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// BTreeMap
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    pub spec fn view(&self) -> Map<K, V> {
+        map_of(self.entries@, 0, self.entries@.len())
+    }
+
+    /// The pairs in key order.
+    pub spec fn entries(&self) -> Seq<(K, V)> {
+        self.entries@
+    }
+
+    pub fn new() -> BTreeMap<K, V>
+        ensures result@ == Map::empty()
+        ensures result.entries() == Seq::empty()
+    {
+        BTreeMap { entries: vec_new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures result == self.entries().len()
+        ensures result == self@.dom().len()
+    {
+        proof {
+            sorted_distinct(self.entries@);
+            distinct_map_size(self.entries@);
+        }
+        self.entries.len()
+    }
+
+    pub fn contains_key(&self, k: &K) -> bool
+        ensures result == self@.contains_key(*k)
+    {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(p) => self@ == old(*self)@.insert(k, v) && p == old(*self)@.get(k),
+            Err(_) => self@ == old(*self)@ && self.entries() == old(*self).entries(),
+        }
+    {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(&k) {
+            Ok(i) => {
+                let prev: V = mem_replace(&mut self.entries[i].1, v);
+                proof {
+                    map_of_replace(old(*self).entries@, i as int, k);
+                }
+                Ok(Some(prev))
+            }
+            Err(i) => {
+                proof {
+                    map_of_insert_at(self.entries@, i as int, k);
+                }
+                self.entries.try_insert(i, (k, v))?;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V>
+        ensures self@ == old(*self)@.remove(*k)
+        ensures result == old(*self)@.get(*k)
+    {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => {
+                proof {
+                    map_of_remove_at(self.entries@, i as int);
+                }
+                let (_, val) = self.entries.remove(i);
+                Some(val)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures self@ == Map::empty()
+    {
+        vec_truncate(&mut self.entries, 0);
+    }
+
+    /// `Ok(i)`: `entries[i].0 == *k`. `Err(i)`: keys before `i` are smaller, from `i` on larger.
+    fn search(&self, k: &K) -> Result<usize, usize>
+        ensures match result {
+            Ok(i) => i < self.entries@.len() && self.entries@[i].0 == *k,
+            Err(i) => i <= self.entries@.len()
+                && (forall |j in 0..i| lt(self.entries@[j].0, *k))
+                && (forall |j in i..self.entries@.len()| lt(*k, self.entries@[j].0)),
+        }
+
+    {
+        let mut lo: usize = 0;
+        let mut hi: usize = self.entries.len();
+        while lo < hi
+            invariant lo <= hi && hi <= self.entries@.len()
+            invariant forall |j in 0..lo| lt(self.entries@[j].0, *k)
+            invariant forall |j in hi..self.entries@.len()| lt(*k, self.entries@[j].0)
+            decreases hi - lo
+        {
+            let mid: usize = lo + (hi - lo) / 2;
+            match self.entries[mid].0.cmp(k) {
+                Ordering::Equal => {
+                    return Ok(mid);
+                }
+                Ordering::Less => {
+                    proof {
+                        keys_below(self.entries@, mid as int, *k);
+                    }
+                    lo = mid + 1;
+                }
+                Ordering::Greater => {
+                    proof {
+                        K::le_total(self.entries@[mid as int].0, *k);
+                        keys_above(self.entries@, mid as int, *k);
+                    }
+                    hi = mid;
+                }
+            }
+        }
+        Err(lo)
+    }
+}
+
+impl<K: Ord, V: Copy> BTreeMap<K, V> {
+    pub fn get(&self, k: &K) -> Option<V>
+        ensures result == self@.get(*k)
+    {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => Some(self.entries[i].1),
+            Err(_) => None,
+        }
+    }
+}
+
+impl<K: Ord, V: Clone> BTreeMap<K, V> {
+    pub fn try_get_clone(&self, k: &K) -> Result<Option<V>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(r) => r == self@.get(*k),
+            Err(_) => true,
+        }
+    {
+        proof {
+            sorted_distinct(self.entries@);
+        }
+        match self.search(k) {
+            Ok(i) => {
+                let c: V = self.entries[i].1.try_clone()?;
+                Ok(Some(c))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V: Copy> BTreeMap<K, V> {
+    /// The `i`-th pair in key order: ordered traversal without iterators.
+    pub fn entry_at(&self, i: usize) -> Option<(K, V)>
+        ensures i < self.entries().len() ==> result == Some(self.entries()[i])
+        ensures i >= self.entries().len() ==> result == None
+    {
+        if i < self.entries.len() {
+            Some(self.entries[i])
+        } else {
+            None
+        }
+    }
+}

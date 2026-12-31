@@ -115,17 +115,17 @@ tables and compares the validator with a model of ownership at joins.
 
 ## Reproduce
 
-Use the pinned Rust and Lean versions from the repository, Bash, jq and
+Use the pinned Lean version from the repository, a C11 compiler, Bash, jq and
 the native Linux release tools from the `s1-proofs` job. Run from the
-repository root in a frozen source tree with its own Cargo target directory.
+repository root in a frozen source tree.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
-cargo fetch --locked
-cargo build --release --locked --offline -p kamotsu
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/lean/tests/check_tokens.sh
-bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/release/kamotsu
+bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/makoto/bin/kamotsu
 ```
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
@@ -154,14 +154,19 @@ for each open goal in a multi-goal edit. The 19 families account for
 3,095 baseline obligations and 4,875 obligations in the changed programs.
 
 Run `formal/lean/audit/S1/inventory.sh --controls` for the independent
-constructor audit. The [reviewed lists](inventory/rules) bind each Rust
-enum and Lean constructor family to its source file. The 24 controls
-include operator expansion, renamed constructors, mismatched host and heap
-operations and the six excluded arbitrary-precision constructors. The
-[host audit](inventory/hosts/src/main.mkt) checks 52 Rust records against
+constructor audit. The [reviewed lists](inventory/rules) bind each choice of
+the [Core schema](../../../../toolchain/core/execution.mkt) and each Lean
+constructor family to its source file. For the choices that language 0.1
+had too, the shorter list may only leave names out. `SpecKind` is the one
+choice whose order in the schema differs from the reviewed list, so its
+names are compared without their order. The 24 controls
+include an added choice, a repeated operator number, renamed constructors,
+mismatched host and heap operations and the six excluded arbitrary-precision
+constructors. The [host audit](inventory/hosts/src/main.mkt) checks the 52
+records that the [production observer](observers/production.mkt) prints against
 51 standard declarations and the built-in wipe rule. It generates
 `HostTable.lean` from the contract clauses and `HostObserved.lean` from
-the Rust signatures. The Windows audit reads the same status and write
+the recorded signatures. The Windows audit reads the same status and write
 bounds with `--shapes`. A new host operation requires review of both
 the inventory and the Lean model.
 
@@ -269,7 +274,7 @@ their results separately.
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
   H4 argument tuple. The [host table check](inventory/hosts/src/main.mkt) compares all 52
-  Rust signatures, return types and effects with the 51 standard declarations
+  recorded signatures, return types and effects with the 51 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
@@ -335,7 +340,7 @@ With the prerequisites above, select the heap proof and its controls alone.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --release --jobs 3 --heap-only \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 [HeapRecords](HeapRecords.lean) constructs the generic Core declarations
@@ -398,7 +403,7 @@ the same toolchain and observer prerequisites as for the direct calls.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [Makoto planner](render/src/reserve.mkt) combines the heap proof
@@ -846,17 +851,17 @@ Run the focused proof and validator comparison from the repository root.
 The Makoto matrix checker uses `KAMOTSU` or the `kamotsu` on PATH.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
+export LEAN_NUM_THREADS=2
 bash formal/lean/audit/S1/check.sh --release --drops-only
-cargo test --locked --offline -p makoto-validate
+sh toolchain/validate/check.sh target/toolchain/makoto-seed
 ```
 
-The [validator](../../../../crates/makoto-validate/src/validate.rs)
+The [validator](../../../../toolchain/validate/val_flow.mkt)
 records a hole when a field is dropped. A hole on either incoming path
 blocks an overlapping read or drop. Replacing an owner requires a hole
 on every incoming path. If every child might have been dropped but some
 child can still be live, the parent might still owe a destructor.
-The [regressions](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+The [regressions](../../../../toolchain/validate/cases/profile_02.txt)
 exercise early returns, nested conditionals, a loop break, and two
 branches that release opposite fields before releasing the tail.
 
@@ -1469,16 +1474,15 @@ an operator, move an operand or read a future result.
 [Division controls](SignedTreeDivisionControls.lean) cover all four sign
 combinations, the two domain faults and the resulting array contents.
 
-The [native interval rule](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+The [native interval rule](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-signed-ranges/1`. It bounds quotients using the
 four corners of operand intervals when the divisor interval excludes
 zero. It bounds remainders using the dividend's sign and magnitude
 and the largest divisor magnitude. Verification rejected four rehashed
 edits apiece to Quotient's `s15.overflow.1` and NegativeDivisor's
 `s16.overflow.1`. The edits selected the frame or plain profile,
-removed the prepared flag or zeroed the weights. The Rust interval
-derivation remains trusted. For a focused replay run
-`cargo test --release --locked --offline -p kamotsu --lib signed_ranges_for_truncating_division`.
+removed the prepared flag or zeroed the weights. The interval
+derivation remains trusted.
 The SignedTree proof fixes one helper site, three distinct arrays and
 one moved box. Branches between arithmetic steps remain open.
 
@@ -1556,9 +1560,8 @@ The [two fixtures](inputs/fixtures/FrameLoop.json) cover 66 obligations. Left wa
 byte before the first write. Right watches the exclusive end of the
 second write. The full audit with `--controls` above also checks two
 overlaps, a tighter exit threshold and five malformed Core variants.
-Each source edit reopens exactly one row. For a focused native check,
-run `cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_preserve_explicit_loop_frames`.
-The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+Each source edit reopens exactly one row.
+The [native matcher](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-frame-reads/1` to relate the joined read to the
 incoming cut read. Verification refused four rehashed changes to
 `main::fill#s1.invariant_preserved.2` using the branch profile, the
@@ -1606,12 +1609,11 @@ invariant pairs, the inner reset and the moving index.
 [MultiFrameControls](MultiFrameControls.lean) checks five executions,
 six offset choices and six combinations of entry and cut limits.
 
-The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+The [native matcher](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-offset-frames/1` for the two inner preservation
 rows in each program. It bounds each splice relative to the watched
-base using premises active on that path. Rust matching and interval
-inference remain trusted. For a focused replay run
-`cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_across_two_changing_counters`.
+base using premises active on that path. The matching and the interval
+inference remain trusted.
 For both programs the verifier rejected four rehashed edits to
 `main::fill#s6.invariant_preserved.2` selecting the earlier frame profile,
 selecting the plain profile, removing the prepared flag or zeroing the weights.

@@ -33,7 +33,7 @@ stages=
 windows=
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --output) [ "$#" -ge 2 ] || usage; case $2 in /*|[A-Za-z]:*) out=$2 ;; *) out=$PWD/$2 ;; esac; shift 2 ;;
+        --output) [ "$#" -ge 2 ] || usage; case $2 in /*) out=$2 ;; [A-Za-z]:[/\\]*) out=$(cygpath -u -- "$2") ;; *) out=$PWD/$2 ;; esac; shift 2 ;;
         --stages) [ "$#" -ge 2 ] || usage; stages=$(CDPATH='' cd "$2" && pwd -P); shift 2 ;;
         --jobs) [ "$#" -ge 2 ] || usage; case $2 in ''|0*|*[!0-9]*) usage ;; esac; jobs=$2; shift 2 ;;
         --source) source=1; shift ;;

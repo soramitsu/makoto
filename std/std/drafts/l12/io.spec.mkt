@@ -1,0 +1,48 @@
+// std::io: the error type shared by env, fs and net. NOT IN plan §1.9 (owner decision in
+// std/WAITING.md): without it each of env, fs and net would declare its own copy.
+//
+// Host operations return a negative system error code in `[-4095, -1]` (04 §9.12 H2);
+// growing buffers can also fail to allocate. `IoError` carries either.
+//
+// Waiting on: F1a payload enums (L2).
+
+pub enum IoError {
+    Os(i64),
+    Alloc,
+}
+
+/// The error codes a host operation can return.
+pub spec fn os_code(e: i64) -> bool {
+    -4095 <= e && e <= -1
+}
+
+/// A well-formed error: an OS code in range, or an allocation failure.
+pub spec fn io_error_ok(e: IoError) -> bool {
+    match e {
+        IoError::Os(c) => os_code(c),
+        IoError::Alloc => true,
+    }
+}
+
+pub fn from_code(c: i64) -> IoError
+    requires os_code(c)
+    ensures result == IoError::Os(c) && io_error_ok(result);
+
+pub fn from_alloc(e: AllocError) -> IoError
+    ensures result == IoError::Alloc;
+
+/// The OS code, or `-12` (`ENOMEM`) for an allocation failure.
+pub fn code(e: IoError) -> i64
+    requires io_error_ok(e)
+    ensures os_code(result)
+    ensures match e {
+        IoError::Os(c) => result == c,
+        IoError::Alloc => result == -12,
+    };
+
+example from_code(-2) == IoError::Os(-2);
+example from_code(-2) != IoError::Os(-3);
+example from_alloc(AllocError {}) == IoError::Alloc;
+example from_alloc(AllocError {}) != IoError::Os(-12);
+example code(IoError::Alloc) == -12;
+example code(IoError::Os(-9)) != -12;

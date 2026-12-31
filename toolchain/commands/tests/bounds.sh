@@ -1,4 +1,5 @@
-# `test --bounds`. The registries are those of crates/kamotsu/tests/bounds.rs.
+# `test --bounds`. The registries are those of the Rust bounds tests at
+# revision 48cecfbf.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
 profile=makoto-linear/3

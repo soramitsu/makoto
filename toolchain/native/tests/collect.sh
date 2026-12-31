@@ -53,9 +53,12 @@ for kind in same fault; do
     while IFS='|' read -r name source; do lines "$source" > "$cases/taken/$kind.$name"; done < "$here/../core/tests/$kind.txt"
 done
 sh "$here/../core/tests/sweep.sh" "$here/../core/tests/sweep.txt" "$cases/taken" "$cases/taken"
+# The four of each number at the same time.
 i=$first
 while [ "$i" -lt $((first + generated)) ]; do
-    for level in 0 1 2; do echo "$i $level" | "$work/generate" > "$cases/generated/$level.$i"; done
-    echo "$i" | "$work/owners" > "$cases/generated/owners.$i"
+    jobs=
+    for level in 0 1 2; do echo "$i $level" | "$work/generate" > "$cases/generated/$level.$i" & jobs="$jobs $!"; done
+    echo "$i" | "$work/owners" > "$cases/generated/owners.$i" & jobs="$jobs $!"
+    for job in $jobs; do wait "$job" || exit 1; done
     i=$((i + 1))
 done

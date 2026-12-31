@@ -1,0 +1,783 @@
+// Programs about ownership, each on both sides of the rules: named ones from
+// static.txt, and random ones about joins, drops of parts, loops and the
+// binders of a switch. The generator tracks which boxes are live and at times
+// ignores what it knows. Functions that the validator accepts and functions
+// that it refuses go to separate programs with the results of the runs or the
+// codes. A program for one name has the types of `base mix` in static.txt.
+use run_full::batch;
+use run_full::draw;
+use run_lab::is;
+use run_lab::number;
+use run_lab::put;
+use run_lab::refuse;
+
+// The boxes that the generator believes to be live: the locals a and b, the
+// fields l and r of the struct q, the option o and the enum e.
+const LIVE_A: u64 = 1;
+const LIVE_B: u64 = 2;
+const LIVE_L: u64 = 4;
+const LIVE_R: u64 = 8;
+const LIVE_O: u64 = 16;
+const LIVE_E: u64 = 32;
+const ALL: u64 = 63;
+
+// How a block ends. A break and a continue have the number of the loop in the
+// higher bits, 0 for the innermost.
+const FALL: u64 = 0;
+const RETURN: u64 = 1;
+const LEAVE: u64 = 2;
+const AGAIN: u64 = 3;
+
+// The locals of every function. RAW are two indices as given, BOXES the same
+// ones checked for w and CHECKED for z.
+const RAW: u64 = 7;
+const FLAGS: u64 = 9;
+const LOCAL_A: u64 = 12;
+const LOCAL_B: u64 = 13;
+const LOCAL_Q: u64 = 14;
+const LOCAL_O: u64 = 15;
+const LOCAL_E: u64 = 16;
+const LOCAL_W: u64 = 17;
+const LOCAL_Z: u64 = 18;
+const LOCAL_N: u64 = 19;
+const BOXES: u64 = 20;
+const CHECKED: u64 = 22;
+const FIRST: u64 = 24;
+
+struct Gen {
+    state: u64,
+    // The percentage of decisions that ignore what is live.
+    slip: u64,
+    // The declarations of the temporaries, and the number of locals.
+    locals: Vec<u8>,
+    count: u64,
+    // What was live at the head of each enclosing loop, outermost first.
+    heads: [u64; 2],
+    loops: usize,
+}
+
+fn below(g: &mut Gen, n: u64) -> u64 {
+    let x = draw(&mut g.state);
+    x % n
+}
+
+fn chance(g: &mut Gen, percent: u64) -> bool { let x = below(&mut g,100); x < percent }
+fn slips(g: &mut Gen) -> bool { let percent = g.slip; chance(&mut g,percent) }
+// Whether an operation that needs `ready` may be written.
+fn allow(g: &mut Gen, ready: bool) -> bool { if ready { return true; } slips(&mut g) }
+// Whether a necessary operation is written.
+fn care(g: &mut Gen, needed: bool) -> bool { if !needed { return false; } let lost = slips(&mut g); !lost }
+
+fn temp(g: &mut Gen, ty: &[u8]) -> u64 uses alloc {
+    put(&mut g.locals,b" (temp t ");
+    put(&mut g.locals,&ty);
+    put(&mut g.locals,b")");
+    g.count += 1;
+    g.count-1
+}
+fn option_temp(g: &mut Gen) -> u64 uses alloc { temp(&mut g,b"(Option (Box u8))") }
+
+// Text in the notation. $ takes the next local of `xs`, @ is the place `at`,
+// and a semicolon stands before every statement.
+fn say(out: &mut Vec<u8>, text: &[u8], xs: &[u64], at: &[u8]) uses alloc {
+    let mut k = 0usize;
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] == 36 || text[i] == 64 {
+            put(&mut out,&text[from..i]);
+            from = i+1;
+            if text[i] == 64 { put(&mut out,&at); }
+            else { put(&mut out,b"#"); number(&mut out,xs[k]); k += 1; }
+        }
+    }
+    put(&mut out,&text[from..text.len()]);
+}
+fn say_one(out: &mut Vec<u8>, text: &[u8], x: u64) uses alloc { let xs = [x]; say(&mut out,&text,&xs,b""); }
+fn say_two(out: &mut Vec<u8>, text: &[u8], x: u64, y: u64) uses alloc { let xs = [x,y]; say(&mut out,&text,&xs,b""); }
+fn say_at(out: &mut Vec<u8>, text: &[u8], x: u64, at: &[u8]) uses alloc { let xs = [x,x]; say(&mut out,&text,&xs,&at); }
+
+// The parts of a place.
+fn part(root: u64, rest: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    say_one(&mut out,b"$",root);
+    put(&mut out,&rest);
+    out
+}
+fn half(i: u64) -> Vec<u8> uses alloc { if i == 0 { part(LOCAL_Q,b" .0") } else { part(LOCAL_Q,b" .1") } }
+fn element(root: u64, index: u64, rest: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    say_two(&mut out,b"$ [$]",root,index);
+    put(&mut out,&rest);
+    out
+}
+
+fn read(g: &mut Gen, at: &[u8], out: &mut Vec<u8>) uses alloc {
+    let t = temp(&mut g,b"u8");
+    say_at(&mut out,b" ;(let $ (load (@)))",t,&at);
+    say_two(&mut out,b" ;(store $ $)",LOCAL_N,t);
+}
+
+// Drop everything that is not live in `to`. Fill what can be made from
+// nothing.
+fn settle(g: &mut Gen, st: &mut u64, to: u64, out: &mut Vec<u8>) uses alloc {
+    let live = st;
+    let gone = live & (ALL ^ to);
+    let a = care(&mut g,gone & LIVE_A != 0);
+    if a { say_one(&mut out,b" ;(drop $)",LOCAL_A); }
+    let b = care(&mut g,gone & LIVE_B != 0);
+    if b { say_one(&mut out,b" ;(drop $)",LOCAL_B); }
+    let mut whole = gone & LIVE_L != 0 && gone & LIVE_R != 0;
+    if whole { whole = chance(&mut g,60); }
+    if whole {
+        let q = care(&mut g,true);
+        if q { say_one(&mut out,b" ;(drop $)",LOCAL_Q); }
+    } else {
+        let l = care(&mut g,gone & LIVE_L != 0);
+        if l { let at = half(0); say_at(&mut out,b" ;(drop (@))",0,&at); }
+        let r = care(&mut g,gone & LIVE_R != 0);
+        if r { let at = half(1); say_at(&mut out,b" ;(drop (@))",0,&at); }
+    }
+    let o = care(&mut g,gone & LIVE_O != 0);
+    if o { say_one(&mut out,b" ;(drop $)",LOCAL_O); }
+    let e = care(&mut g,gone & LIVE_E != 0);
+    if e { say_one(&mut out,b" ;(drop $)",LOCAL_E); }
+    let empty = care(&mut g,live & LIVE_O == 0 && to & LIVE_O != 0);
+    if empty {
+        let t = option_temp(&mut g);
+        say_one(&mut out,b" ;(let $ none)",t);
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_O,t);
+    }
+    let zero = care(&mut g,live & LIVE_E == 0 && to & LIVE_E != 0);
+    if zero {
+        let t = temp(&mut g,b"main::Parcel");
+        say_one(&mut out,b" ;(let $ (variant main::Parcel 0))",t);
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_E,t);
+    }
+    st = to;
+}
+
+// What was live at the head of the innermost loop.
+fn head(g: &Gen) -> u64 { if g.loops == 0 { 0u64 } else { g.heads[g.loops-1] } }
+
+// Return the option, the box a or nothing, and drop the rest.
+fn leave(g: &mut Gen, st: &mut u64, out: &mut Vec<u8>) uses alloc {
+    let t = option_temp(&mut g);
+    let mut how = 0u64;
+    if st & LIVE_O != 0 { let yes = chance(&mut g,60); if yes { how = 1; } }
+    if how == 0 && st & LIVE_A != 0 { let yes = chance(&mut g,50); if yes { how = 2; } }
+    if how == 1 { say_two(&mut out,b" ;(let $ (move $))",t,LOCAL_O); st = st ^ LIVE_O; }
+    else if how == 2 { say_two(&mut out,b" ;(let $ (some (move $)))",t,LOCAL_A); st = st ^ LIVE_A; }
+    else { say_one(&mut out,b" ;(let $ none)",t); }
+    settle(&mut g,&mut st,0,&mut out);
+    let w = care(&mut g,true);
+    if w { say_one(&mut out,b" ;(drop $)",LOCAL_W); }
+    say_one(&mut out,b" ;(return (move $))",t);
+}
+
+// The box `x` of a binder goes to a free slot or is dropped.
+fn give(g: &mut Gen, st: &mut u64, x: u64, out: &mut Vec<u8>) uses alloc {
+    let free = slips(&mut g);
+    let k = below(&mut g,4);
+    if k == 0 && (st & LIVE_A == 0 || free) {
+        st = st | LIVE_A;
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_A,x);
+        return;
+    }
+    if k == 1 && (st & LIVE_B == 0 || free) {
+        st = st | LIVE_B;
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_B,x);
+        return;
+    }
+    let l = st & LIVE_L != 0;
+    let r = st & LIVE_R != 0;
+    if k == 2 && l != r {
+        let i = if l { 1u64 } else { 0u64 };
+        let at = half(i);
+        st = st | LIVE_L | LIVE_R;
+        say_at(&mut out,b" ;(store (@) (move $))",x,&at);
+        return;
+    }
+    let kept = slips(&mut g);
+    if !kept { say_one(&mut out,b" ;(drop $)",x); }
+}
+
+// The paths of a branch, at most three. The text of path i is between
+// cuts[i] and cuts[i+1], and what closes it between ends[i] and ends[i+1].
+struct Paths {
+    text: Vec<u8>,
+    closing: Vec<u8>,
+    cuts: [usize; 4],
+    ends: [usize; 4],
+    live: [u64; 3],
+    exit: [u64; 3],
+    count: usize,
+}
+
+fn paths() -> Paths uses alloc {
+    Paths { text: vec_new(), closing: vec_new(), cuts: [0usize;4], ends: [0usize;4], live: [0u64;3], exit: [0u64;3], count: 0 }
+}
+
+fn close_path(p: &mut Paths, live: u64, exit: u64) {
+    let i = p.count;
+    p.live[i] = live;
+    p.exit[i] = exit;
+    p.cuts[i+1] = p.text.len();
+    p.count = i+1;
+}
+
+// Make the paths that go on agree about what is live.
+fn join(g: &mut Gen, st: &mut u64, before: u64, p: &mut Paths) uses alloc {
+    let mut to = ALL;
+    let mut any = 0u64;
+    let mut falls = false;
+    for i in 0usize..p.count { if p.exit[i] == FALL { falls = true; to = to & p.live[i]; any = any | p.live[i]; } }
+    if !falls { to = before; }
+    if any & LIVE_O != 0 { let keep = chance(&mut g,50); if keep { to = to | LIVE_O; } }
+    if any & LIVE_E != 0 { let keep = chance(&mut g,50); if keep { to = to | LIVE_E; } }
+    for i in 0usize..p.count {
+        if p.exit[i] == FALL {
+            let mut live = p.live[i];
+            settle(&mut g,&mut live,to,&mut p.closing);
+        }
+        p.ends[i+1] = p.closing.len();
+    }
+    st = to;
+}
+
+fn put_path(out: &mut Vec<u8>, p: &Paths, i: usize) uses alloc {
+    put(&mut out,&p.text[p.cuts[i]..p.cuts[i+1]]);
+    put(&mut out,&p.closing[p.ends[i]..p.ends[i+1]]);
+}
+
+// How a nested path ends. One path of a branch always goes on.
+fn ending(g: &mut Gen) -> u64 {
+    let k = below(&mut g,10);
+    if k == 0 { return RETURN; }
+    if k > 4 || g.loops == 0 { return FALL; }
+    let n = g.loops as u64;
+    let d = below(&mut g,n);
+    let how = if k < 3 { LEAVE } else { AGAIN };
+    how | (d << 2)
+}
+
+// The condition of a branch. It may need a statement before it.
+fn condition(g: &mut Gen, out: &mut Vec<u8>) -> u64 uses alloc {
+    let flag = chance(&mut g,70);
+    if flag { let k = below(&mut g,3); return FLAGS+k; }
+    let t = temp(&mut g,b"bool");
+    say_two(&mut out,b" ;(let $ (== $ 0u8))",t,LOCAL_N);
+    t
+}
+
+// A fresh box for a from b. Without one the exchange happens once, outside
+// every loop.
+fn renew(g: &mut Gen, st: &mut u64, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut none = st & LIVE_B == 0;
+    if !none { let kept = head(&g) & LIVE_B != 0; none = care(&mut g,kept); }
+    if none {
+        st = st & (ALL ^ LIVE_A);
+        if g.loops != 0 { return false; }
+        say_one(&mut out,b" ;(store $ 1u8)",LOCAL_N);
+        return true;
+    }
+    st = st ^ LIVE_B;
+    say_two(&mut out,b" ;(store $ (move $))",LOCAL_A,LOCAL_B);
+    true
+}
+
+fn block(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, top: bool, out: &mut Vec<u8>) uses alloc
+    decreases 2*depth+1
+{
+    let mut count = below(&mut g,4);
+    if top { count += 3; }
+    while count > 0 {
+        count -= 1;
+        let mut tries = 12u64;
+        while tries > 0 {
+            tries -= 1;
+            let done = action(&mut g,&mut st,depth,exit,&mut out);
+            if done { tries = 0; }
+        }
+    }
+    let how = exit & 3;
+    if how == RETURN { leave(&mut g,&mut st,&mut out); }
+    if how == LEAVE || how == AGAIN {
+        let d = exit >> 2;
+        let to = g.heads[g.loops-1-d as usize];
+        settle(&mut g,&mut st,to,&mut out);
+        if how == LEAVE { put(&mut out,b" ;(break "); } else { put(&mut out,b" ;(continue "); }
+        number(&mut out,d);
+        put(&mut out,b")");
+    }
+}
+
+// A read, a write or a drop. False when it does not fit here.
+fn simple(g: &mut Gen, st: &mut u64, k: u64, exit: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    // The boxes that the innermost loop does not need again.
+    let mut free = st;
+    if exit != RETURN { free = st & (ALL ^ (head(&g) & 15)); }
+    if k < 2 {
+        let first = chance(&mut g,50);
+        let bit = if first { LIVE_A } else { LIVE_B };
+        let good = allow(&mut g,free & bit != 0);
+        if !good { return false; }
+        st = st & (ALL ^ bit);
+        if first { say_one(&mut out,b" ;(drop $)",LOCAL_A); } else { say_one(&mut out,b" ;(drop $)",LOCAL_B); }
+        return true;
+    }
+    if k < 4 {
+        let i = below(&mut g,2);
+        let bit = LIVE_L << i;
+        let good = allow(&mut g,free & bit != 0);
+        if !good { return false; }
+        st = st & (ALL ^ bit);
+        let at = half(i);
+        say_at(&mut out,b" ;(drop (@))",0,&at);
+        return true;
+    }
+    if k == 4 {
+        let good = allow(&mut g,free & 12 == 12);
+        if !good { return false; }
+        st = st & (ALL ^ 12);
+        say_one(&mut out,b" ;(drop $)",LOCAL_Q);
+        return true;
+    }
+    if k == 5 {
+        let good = allow(&mut g,st & LIVE_O != 0);
+        if !good { return false; }
+        st = st & (ALL ^ LIVE_O);
+        say_one(&mut out,b" ;(drop $)",LOCAL_O);
+        return true;
+    }
+    if k == 6 {
+        let to_a = chance(&mut g,50);
+        let to = if to_a { LIVE_A } else { LIVE_B };
+        let from = 3 ^ to;
+        let good = allow(&mut g,free & from != 0 && st & to == 0);
+        if !good { return false; }
+        st = (st & (ALL ^ 3)) | to;
+        if to_a { say_two(&mut out,b" ;(store $ (move $))",LOCAL_A,LOCAL_B); } else { say_two(&mut out,b" ;(store $ (move $))",LOCAL_B,LOCAL_A); }
+        return true;
+    }
+    if k < 9 {
+        // Fill the missing half.
+        let i = below(&mut g,2);
+        let bit = LIVE_L << i;
+        let use_a = chance(&mut g,50);
+        let from = if use_a { LIVE_A } else { LIVE_B };
+        let good = allow(&mut g,st & 12 == 12 ^ bit && free & from != 0);
+        if !good { return false; }
+        st = (st | bit) & (ALL ^ from);
+        let at = half(i);
+        let x = if use_a { LOCAL_A } else { LOCAL_B };
+        say_at(&mut out,b" ;(store (@) (move $))",x,&at);
+        return true;
+    }
+    if k == 9 {
+        // Exchange a half with a box, which a loop may repeat.
+        let i = below(&mut g,2);
+        let good = allow(&mut g,st & 13 == 13);
+        if !good { return false; }
+        let mut fresh: Vec<u8> = vec_new();
+        let made = renew(&mut g,&mut st,&mut fresh);
+        if !made { return false; }
+        let at = half(i);
+        say_at(&mut out,b" ;(drop (@)) ;(store (@) (move $))",LOCAL_A,&at);
+        put(&mut out,&fresh);
+        return true;
+    }
+    if k == 10 {
+        let good = allow(&mut g,st & LIVE_O == 0 && free & LIVE_A != 0);
+        if !good { return false; }
+        st = (st | LIVE_O) & (ALL ^ LIVE_A);
+        let t = option_temp(&mut g);
+        say_two(&mut out,b" ;(let $ (some (move $)))",t,LOCAL_A);
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_O,t);
+        return true;
+    }
+    if k == 11 {
+        let good = allow(&mut g,st & LIVE_O == 0);
+        if !good { return false; }
+        st = st | LIVE_O;
+        let t = option_temp(&mut g);
+        say_one(&mut out,b" ;(let $ none)",t);
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_O,t);
+        return true;
+    }
+    if k == 12 {
+        let good = allow(&mut g,st & 12 == 0 && free & 3 == 3);
+        if !good { return false; }
+        st = (st & (ALL ^ 3)) | 12;
+        let t = temp(&mut g,b"main::Pair");
+        let xs = [t,LOCAL_A,LOCAL_B];
+        say(&mut out,b" ;(let $ (struct main::Pair (move $) (move $)))",&xs,b"");
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_Q,t);
+        return true;
+    }
+    if k == 13 {
+        let good = allow(&mut g,st & LIVE_E == 0);
+        if !good { return false; }
+        st = st | LIVE_E;
+        let t = temp(&mut g,b"main::Parcel");
+        if free & LIVE_B != 0 {
+            st = st & (ALL ^ LIVE_B);
+            say_two(&mut out,b" ;(let $ (variant main::Parcel 1 (move $)))",t,LOCAL_B);
+        } else { say_one(&mut out,b" ;(let $ (variant main::Parcel 0))",t); }
+        say_two(&mut out,b" ;(store $ (move $))",LOCAL_E,t);
+        return true;
+    }
+    if k == 14 {
+        // Read or write through a box.
+        let i = below(&mut g,3);
+        let bit = if i == 0 { LIVE_A } else { LIVE_L << (i-1) };
+        let good = allow(&mut g,st & bit != 0);
+        if !good { return false; }
+        let mut at: Vec<u8> = vec_new();
+        if i == 0 { say_one(&mut at,b"$ *",LOCAL_A); } else if i == 1 { say_one(&mut at,b"$ .0 *",LOCAL_Q); } else { say_one(&mut at,b"$ .1 *",LOCAL_Q); }
+        let write = chance(&mut g,50);
+        if write { say_at(&mut out,b" ;(store (@) 7u8)",0,&at); } else { read(&mut g,&at,&mut out); }
+        return true;
+    }
+    if k == 15 {
+        // A box in a checked variant.
+        let option = chance(&mut g,50);
+        let root = if option { LOCAL_O } else { LOCAL_E };
+        let mut variant = 1u64;
+        if !option { let more = below(&mut g,2); variant = 1+more; }
+        let bit = if option { LIVE_O } else { LIVE_E };
+        let live = st & bit != 0;
+        let good = allow(&mut g,live && exit == RETURN);
+        if !good { return false; }
+        let mut at: Vec<u8> = vec_new();
+        if variant == 1 { say_one(&mut at,b"$ ?1 .0",root); } else { say_one(&mut at,b"$ ?2 .0",root); }
+        let checked = care(&mut g,true);
+        if checked && variant == 1 { say_one(&mut out,b" ;(variant-check $ 1)",root); }
+        if checked && variant == 2 { say_one(&mut out,b" ;(variant-check $ 2)",root); }
+        if free & LIVE_A != 0 {
+            let fill = chance(&mut g,60);
+            if fill {
+                st = st & (ALL ^ LIVE_A);
+                say_at(&mut out,b" ;(drop (@)) ;(store (@) (move $))",LOCAL_A,&at);
+            }
+        }
+        put(&mut at,b" *");
+        read(&mut g,&at,&mut out);
+        return true;
+    }
+    if k == 16 {
+        // An element of the array of boxes is emptied and filled again.
+        let i = below(&mut g,2);
+        let other = slips(&mut g);
+        let to = if other { BOXES+1-i } else { BOXES+i };
+        let t = option_temp(&mut g);
+        say_two(&mut out,b" ;(drop ($ [$]))",LOCAL_W,BOXES+i);
+        say_one(&mut out,b" ;(let $ none)",t);
+        let more = chance(&mut g,30);
+        if more {
+            let index = temp(&mut g,b"usize");
+            let xs = [index,RAW+i,LOCAL_Z];
+            say(&mut out,b" ;(check $ $ $)",&xs,b"");
+            say_two(&mut out,b" ;(variant-check ($ [$]) 1)",LOCAL_Z,index);
+            let at = element(LOCAL_Z,index,b" ?1 .0");
+            read(&mut g,&at,&mut out);
+        }
+        let xs = [LOCAL_W,to,t];
+        say(&mut out,b" ;(store ($ [$]) (move $))",&xs,b"");
+        return true;
+    }
+    if k > 18 { return false; }
+    // A fact about an element, and perhaps a write to an element.
+    let x = below(&mut g,2);
+    let y = below(&mut g,2);
+    say_two(&mut out,b" ;(variant-check ($ [$]) 1)",LOCAL_Z,CHECKED+x);
+    let percent = 4*g.slip;
+    let write = chance(&mut g,percent);
+    if write {
+        let t = temp(&mut g,b"(Option u8)");
+        say_one(&mut out,b" ;(let $ none)",t);
+        let xs = [LOCAL_Z,CHECKED+y,t];
+        say(&mut out,b" ;(store ($ [$]) $)",&xs,b"");
+    }
+    let at = element(LOCAL_Z,CHECKED+x,b" ?1 .0");
+    read(&mut g,&at,&mut out);
+    let fill = chance(&mut g,30);
+    if fill {
+        let t = temp(&mut g,b"(Option u8)");
+        say_one(&mut out,b" ;(let $ (some 3u8))",t);
+        let xs = [LOCAL_Z,CHECKED+x,t];
+        say(&mut out,b" ;(store ($ [$]) $)",&xs,b"");
+    }
+    true
+}
+
+// One statement, or a few that belong together. False when what was drawn does
+// not fit here. A failed exchange still uses up a.
+fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>) -> bool uses alloc
+    decreases 2*depth
+{
+    let k = below(&mut g,26);
+    if k < 19 { return simple(&mut g,&mut st,k,exit,&mut out); }
+    if k == 25 {
+        // One side of a branch forgets to agree.
+        let forgets = slips(&mut g);
+        if !forgets { return false; }
+        let c = below(&mut g,3);
+        let first = chance(&mut g,50);
+        if first { let at = half(0); say_at(&mut out,b" ;(if $ (;(drop (@))) ())",FLAGS+c,&at); }
+        else { say_two(&mut out,b" ;(if $ (;(drop $)) ())",FLAGS+c,LOCAL_A); }
+        return true;
+    }
+    if depth == 0 { return false; }
+    if k < 21 {
+        let c = condition(&mut g,&mut out);
+        let before = st;
+        let other = ending(&mut g);
+        let turn = chance(&mut g,50);
+        let mut p = paths();
+        for i in 0usize..2 {
+            let mut live = before;
+            let how = if (i == 0) == turn { FALL } else { other };
+            block(&mut g,&mut live,depth-1,how,false,&mut p.text);
+            close_path(&mut p,live,how);
+        }
+        join(&mut g,&mut st,before,&mut p);
+        say_one(&mut out,b" ;(if $ (",c);
+        put_path(&mut out,&p,0);
+        put(&mut out,b") (");
+        put_path(&mut out,&p,1);
+        put(&mut out,b"))");
+        return true;
+    }
+    if k < 23 {
+        // Take an option or an enum apart.
+        let option = chance(&mut g,50);
+        let bit = if option { LIVE_O } else { LIVE_E };
+        let good = allow(&mut g,st & bit != 0);
+        if !good { return false; }
+        st = st & (ALL ^ bit);
+        let before = st;
+        let last = if option { 1u64 } else { 2u64 };
+        let reversed = chance(&mut g,50);
+        let wild = chance(&mut g,25);
+        let mut p = paths();
+        let mut pats: Vec<u8> = vec_new();
+        let mut marks = [0usize;4];
+        for i in 0u64..last+1 {
+            let n = if reversed { last-i } else { i };
+            let mut live = before;
+            if wild && i == last { put(&mut pats,b"_"); }
+            else if option && n == 0 { put(&mut pats,b"none"); }
+            else {
+                put(&mut pats,b"(bind ");
+                number(&mut pats,n);
+                for part in 0u64..n {
+                    if part == 1 { put(&mut pats,b" _"); }
+                    let named = chance(&mut g,70);
+                    if named {
+                        let x = temp(&mut g,b"(Box u8)");
+                        give(&mut g,&mut live,x,&mut p.text);
+                        say_one(&mut pats,b" $",x);
+                    } else { put(&mut pats,b" _"); }
+                }
+                put(&mut pats,b")");
+            }
+            marks[i as usize+1] = pats.len();
+            let mut how = FALL;
+            if i > 0 { how = ending(&mut g); }
+            block(&mut g,&mut live,depth-1,how,false,&mut p.text);
+            close_path(&mut p,live,how);
+        }
+        join(&mut g,&mut st,before,&mut p);
+        let root = if option { LOCAL_O } else { LOCAL_E };
+        say_one(&mut out,b" ;(switch (move $)",root);
+        for i in 0usize..p.count {
+            put(&mut out,b" (");
+            put(&mut out,&pats[marks[i]..marks[i+1]]);
+            put_path(&mut out,&p,i);
+            put(&mut out,b")");
+        }
+        put(&mut out,b")");
+        return true;
+    }
+    if g.loops == 2 { return false; }
+    // A counted loop.
+    let left = g.count;
+    g.count += 1;
+    put(&mut g.locals,b" (mut left u8)");
+    let more = temp(&mut g,b"bool");
+    let less = temp(&mut g,b"u8");
+    let times = below(&mut g,3);
+    let start = st;
+    g.heads[g.loops] = start;
+    g.loops += 1;
+    let mut live = start;
+    say_one(&mut out,b" ;(let $ ",left);
+    number(&mut out,1+times);
+    put(&mut out,b"u8)");
+    say_two(&mut out,b" ;(while (;(let $ (> $ 0u8))",more,left);
+    let longer = chance(&mut g,15);
+    if longer {
+        let _done = action(&mut g,&mut live,0,FALL,&mut out);
+        settle(&mut g,&mut live,start,&mut out);
+    }
+    say_one(&mut out,b") $ () ()",more);
+    say_two(&mut out,b" ;(let $ (-% $ 1u8))",less,left);
+    say_two(&mut out,b" ;(store $ $)",left,less);
+    block(&mut g,&mut live,depth-1,FALL,false,&mut out);
+    settle(&mut g,&mut live,start,&mut out);
+    put(&mut out,b")");
+    g.loops -= 1;
+    st = start;
+    true
+}
+
+// A random function f0, f1, f2 or f3. With `facts` it has assertions between
+// its statements, which every checker has to step over.
+fn generate(name: u64, d: &mut u64, slip: u64, facts: bool, out: &mut Vec<u8>) uses alloc {
+    let mut g = Gen { state: d, slip: slip, locals: vec_new(), count: FIRST, heads: [0u64;2], loops: 0 };
+    let mut body: Vec<u8> = vec_new();
+    for i in 0u64..6 { say_two(&mut body,b" ;(let $ (move $))",LOCAL_A+i,i); }
+    say_two(&mut body,b" ;(let $ $)",LOCAL_Z,6);
+    say_one(&mut body,b" ;(let $ 0u8)",LOCAL_N);
+    for i in 0u64..4 {
+        let xs = [BOXES+i,RAW+i%2,LOCAL_W+i/2];
+        say(&mut body,b" ;(check $ $ $)",&xs,b"");
+    }
+    let mut live = ALL;
+    block(&mut g,&mut live,3,RETURN,true,&mut body);
+    d = g.state;
+    put(&mut out,b"(fn main::f");
+    number(&mut out,name);
+    put(&mut out,b" ((pa (Box u8)) (pb (Box u8)) (pq main::Pair) (po (Option (Box u8))) (pe main::Parcel) (pw (Array (Option (Box u8)) 2)) (pz (Array (Option u8) 2)) (i usize) (j usize) (c bool) (d bool) (g bool)) (Option (Box u8)) pub partial\n");
+    put(&mut out,b" (mut a (Box u8)) (mut b (Box u8)) (mut q main::Pair) (mut o (Option (Box u8))) (mut e main::Parcel) (mut w (Array (Option (Box u8)) 2)) (mut z (Array (Option u8) 2)) (mut n u8) (temp t usize) (temp t usize) (temp t usize) (temp t usize)");
+    put(&mut out,&g.locals);
+    put(&mut out,b"\n (do");
+    let mut from = 0usize;
+    let mut seen = 0u64;
+    for i in 0usize..body.len() {
+        if body[i] == 59 {
+            put(&mut out,&body[from..i]);
+            from = i+1;
+            seen += 1;
+            if facts && seen % 4 == 1 { put(&mut out,b"(assert true) "); }
+        }
+    }
+    put(&mut out,&body[from..body.len()]);
+    put(&mut out,b"))\n");
+}
+
+// ---- Batches -------------------------------------------------------------------
+
+// The functions of one name that the validator accepts, or those that it
+// refuses, with what was seen of each.
+struct Side { text: Vec<u8>, seen: Vec<u8>, count: u64 }
+
+fn side() -> Side uses alloc { Side { text: vec_new(), seen: vec_new(), count: 0 } }
+
+fn add(s: &mut Side, function: &[u8], seen: &[u8]) uses alloc {
+    if s.count > 0 { put(&mut s.seen,b","); }
+    put(&mut s.text,&function);
+    put(&mut s.seen,b"[");
+    number(&mut s.seen,s.count);
+    put(&mut s.seen,b",");
+    put(&mut s.seen,&seen);
+    put(&mut s.seen,b"]");
+    s.count += 1;
+}
+
+fn whole(types: &[u8], functions: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&types);
+    put(&mut out,&functions);
+    out
+}
+
+// Judge one function in a program of its own, and run it on every row when it
+// is accepted.
+fn judge(name: &[u8], types: &[u8], function: &[u8], rows: &[u8], yes: &mut Side, no: &mut Side) -> Option<()> uses alloc,io {
+    let text = whole(&types,&function);
+    let core = run_lab::core(&name,&text)?;
+    let p = run_lab::decoded(&name,&core)?;
+    let mut seen: Vec<u8> = vec_new();
+    let good = run_lab::accepted(&p,&mut seen);
+    if !good { add(&mut no,&function,&seen); return Some(()); }
+    let mut x = int_state::exec(&p);
+    put(&mut seen,b"[");
+    batch(&name,&p,&mut x,0,&rows,true,&mut seen)?;
+    put(&mut seen,b"]");
+    add(&mut yes,&function,&seen);
+    Some(())
+}
+
+// Write one side. Together its functions get the same verdict as alone.
+fn write(folder: &[u8], name: &[u8], word: &[u8], types: &[u8], rows: &[u8], s: &Side) -> Option<()> uses alloc,fs,io {
+    if s.count == 0 { return Some(()); }
+    let mut title: Vec<u8> = vec_new();
+    put(&mut title,&name);
+    put(&mut title,b".");
+    put(&mut title,&word);
+    let text = whole(&types,&s.text);
+    let core = run_lab::core(&title,&text)?;
+    let p = run_lab::decoded(&title,&core)?;
+    let mut codes: Vec<u8> = vec_new();
+    let good = run_lab::accepted(&p,&mut codes);
+    if good != is(&word,b"accepted") { return refuse(&title,b"the functions get another verdict together"); }
+    run_lab::store(&folder,&title,b".json",&core)?;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    put(&mut out,&rows);
+    put(&mut out,b",[");
+    put(&mut out,&s.seen);
+    put(&mut out,b"]]");
+    run_lab::store(&folder,&title,b".seen",&out)
+}
+
+const NAMES: usize = 288;
+const SLIPS: [u64; 4] = [0u64,1,2,4];
+
+fn mixed(folder: &[u8], types: &[u8], rows: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut d = 20261223u64;
+    for k in 0usize..NAMES {
+        let mut name: Vec<u8> = vec_new();
+        put(&mut name,b"mix_");
+        let digits = [48+(k/100) as u8,48+(k/10%10) as u8,48+(k%10) as u8];
+        put(&mut name,&digits);
+        let mut yes = side();
+        let mut no = side();
+        for i in 0u64..4 {
+            let mut function: Vec<u8> = vec_new();
+            generate(i,&mut d,SLIPS[k%4],k%8 > 3,&mut function);
+            judge(&name,&types,&function,&rows,&mut yes,&mut no)?;
+        }
+        write(&folder,&name,b"accepted",&types,&rows,&yes)?;
+        write(&folder,&name,b"refused",&types,&rows,&no)?;
+    }
+    Some(())
+}
+
+// Every program of static.txt has one function after its types. Its line of
+// inputs follows, and `base mix` has only the types and the inputs.
+pub fn observe(text: &[u8], folder: &[u8], directed: bool) -> Option<()> uses alloc,fs,io {
+    let mut at = 0usize;
+    while at < text.len() {
+        let end = run_lab::line_end(&text,at);
+        if !run_full::starts(&text[at..end],b"base ") { at = end+1; continue; }
+        let name = cert_text::copy(&text[at+5..end]);
+        let found = run_lab::part(&text,&name)?;
+        at = run_lab::line_end(&text,found.to)+1;
+        let stop = run_lab::line_end(&text,at);
+        if !run_full::starts(&text[at..stop],b"rows ") { return refuse(&name,b"no inputs"); }
+        let from = at+5;
+        at = stop+1;
+        if is(&name,b"mix") {
+            if !directed { mixed(&folder,&text[found.from..found.to],&text[from..stop])?; }
+            continue;
+        }
+        let mut yes = side();
+        let mut no = side();
+        judge(&name,b"",&text[found.from..found.to],&text[from..stop],&mut yes,&mut no)?;
+        write(&folder,&name,b"accepted",b"",&text[from..stop],&yes)?;
+        write(&folder,&name,b"refused",b"",&text[from..stop],&no)?;
+    }
+    Some(())
+}

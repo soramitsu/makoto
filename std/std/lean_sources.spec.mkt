@@ -1,0 +1,66 @@
+/// Decode generated Lean modules in emission order. Each record contains
+/// a qualified name, LF, UTF-8 source bytes and NUL. Reject an empty stream,
+/// repeated names and incomplete records, even after a valid proposal.
+pub fn proposals(data: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(doc) => data.len() >= 3 && doc.len() >= 2, None => true, };
+
+example proposals(b"A\nx\0") == Some([123,34,65,34,58,34,120,34,125]);
+example proposals(b"B\n\0A\n\0") == Some([123,34,66,34,58,34,34,44,34,65,34,58,34,34,125]);
+example proposals(b"A\nx\0A\ny\0") == None;
+example proposals(b"A\nx\0B\ny") == None;
+example proposals(b"../A\nx\0") == None;
+example proposals(b"X\0Y\nx\0") == None;
+example proposals(b"") == None;
+example proposals(b"A\n") != Some([123,125]);
+
+/// Invert lean_tokens::module_path. Accept only its canonical relative
+/// file spellings. A dot in a filename cannot stand for a directory.
+pub fn module_name(file: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(name) => name.len() > 0 && file.len() > 5, None => true, };
+
+example module_name(b"A/B.lean") == Some([65,46,66]);
+example module_name(b"A.lean") == Some([65]);
+example module_name(b"A.B.lean") == None;
+example module_name(b"/A.lean") == None;
+example module_name(b"../A.lean") == None;
+example module_name(b"A//B.lean") == None;
+example module_name(b"A.olean") == None;
+example module_name(b".lean") == None;
+example module_name(b".lean") != Some([65]);
+
+/// Read a private source-only Lean tree as a JSON object keyed by
+/// qualified module names. Preserve UTF-8 bytes, including line endings.
+/// Reject links, other file types and noncanonical names. The traversal
+/// budgets and depth convention are those of file_tree::files.
+pub fn tree(root: &[u8], entries: usize, depth: usize, bytes_per_file: usize) -> Option<Vec<u8>> uses fs,alloc
+    ensures match result { Some(doc) => root.len() > 0 && depth <= 128 && doc.len() >= 2, None => true, };
+
+example tree(b"",0,0,0) admits None;
+example tree(b".",1,129,1) admits None;
+example tree(b"",1,0,0) forbids Some([123,125]);
+
+/// Read the given JSON array of distinct qualified Lean module names
+/// under a trusted root, ignoring unrelated files. Reject empty or invalid
+/// names and files larger than the caller's byte limit.
+pub fn selected(root: &[u8], names: &[u8], bytes_per_file: usize) -> Option<Vec<u8>> uses fs,alloc
+    ensures match result { Some(doc) => root.len() > 0 && doc.len() >= 2, None => true, };
+
+example selected(b".",b"[]",1) admits Some([123,125]);
+example selected(b".",b"[\"../A\"]",1) admits None;
+example selected(b"",b"[]",1) forbids Some([123,125]);
+
+/// Collect UTF-8 logs from a flat replay directory. Sources maps module
+/// names to Lean texts. Completed lists one name per line in completion
+/// order. Require every source exactly once, and read only those logs,
+/// retaining dots in filenames such as A.B.log. Return a JSON object in
+/// completion order. The caller checks exit status and the reports.
+pub fn reports(root: &[u8], sources: &[u8], completed: &[u8], bytes_per_file: usize)
+    -> Option<Vec<u8>> uses fs,alloc
+    ensures match result { Some(doc) => root.len() > 0 && doc.len() >= 2, None => true, };
+
+example reports(b".",b"{}",b"",0) admits Some([123,125]);
+example reports(b".",b"{\"X\":\"\"}",b"",0) admits None;
+example reports(b".",b"{\"X\":\"\"}",b"Other\n",0) admits None;
+example reports(b".",b"{}",b"unexpected\n",0) admits None;
+example reports(b".",b"{\"../X\":\"\"}",b"../X\n",0) admits None;
+example reports(b"",b"{}",b"",0) forbids Some([123,125]);

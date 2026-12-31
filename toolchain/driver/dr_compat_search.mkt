@@ -1,0 +1,795 @@
+// A bounded search for values that break a public rule. Nothing here is
+// trusted: a hit only counts when the closed goal over its values has a proof
+// that the checker accepts.
+//
+// Interface
+//   start(c, rows, shown, words)    what every search of one comparison needs.
+//                                   `rows` has the fields of the requests,
+//                                   `shown` the numbers of the old examples
+//                                   in interface files by name, and `words`
+//                                   the integers of both sources, one on each
+//                                   line, each with a minus sign when the
+//                                   source has one before it
+//   find(s, k, c, r, n, build, q)   whether there is one for goal `n`
+//
+// The order of the attempts is fixed: the examples of the old interface, then
+// the products of the values of each variable by the sum of their places.
+use cert_text::List;
+use cert_text::copy;
+use cert_value::Doc;
+use core_ids::CLAUSE_PROP;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::PARAM_LOCAL;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use dr_compat_phase::Phase;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use np_audited::Kernel;
+use np_compute::Rules;
+use ob_compat::Context;
+use ob_items::OB;
+use ob_items::OB_CLAIM;
+use ob_items::OB_WHAT;
+use ob_world::name_text;
+use pv_lean::Results;
+
+const BUDGET: usize = 65536;
+const NODES: usize = 256;
+const DEPTH: usize = 24;
+const VARIABLES: usize = 64;
+const FUEL: usize = 4096;
+
+pub const FIELDS: usize = 7;
+const F_MODULE: usize = 1;
+const F_NAME: usize = 2;
+
+pub struct Search { rows: List, shown: Vec<usize>, numbers: List, older: Exec, newer: Exec }
+
+// One counterexample to the goal `row`: its values, and the closed goal over
+// them with its base and its evidence. Without a base there is none.
+pub struct Refuted { pub row: usize, pub values: Doc, pub tuple: usize, pub base: Vec<u8>, pub goal: Vec<u8>, pub id: Vec<u8>, pub some: Results }
+
+pub fn no_refutation() -> Refuted uses alloc {
+    let values = cert_value::new();
+    let some = pv_lean::results();
+    Refuted { row: 0, values: values, tuple: 0, base: vec_new(), goal: vec_new(), id: vec_new(), some: some }
+}
+
+// Keep the closed goal of a phase in the record.
+pub fn closed_goal(q: &mut Refuted, n: usize, p: &Phase) uses alloc {
+    q.row = n;
+    let goal = np_base::goal_of(&p.bound,0);
+    let id = np_base::id_of(&p.bound,0);
+    cert_text::put(&mut q.base,&p.bound.base);
+    cert_text::put(&mut q.goal,&goal);
+    cert_text::put(&mut q.id,&id);
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// ---- Integers of the sources -----------------------------------------------------
+
+// The number after or before a canonical decimal number.
+fn beside(n: &[u8], up: bool) -> Vec<u8> uses alloc {
+    let negative = n.len() > 0 && n[0] == 45;
+    if is(&n,b"0") && !up { return copy(b"-1"); }
+    let from = if negative { 1usize } else { 0usize };
+    let mut out: Vec<u8> = vec_new();
+    let more = up != negative;
+    let mut digits = copy(&n[from..n.len()]);
+    let mut i = digits.len();
+    let mut open = true;
+    while i > 0 && open {
+        i -= 1;
+        if more && digits[i] == 57 { digits[i] = 48; continue; }
+        if !more && digits[i] == 48 { digits[i] = 57; continue; }
+        if more { digits[i] += 1; } else { digits[i] -= 1; }
+        open = false;
+    }
+    if open { cert_text::put(&mut out,b"1"); }
+    let mut start = 0usize;
+    while start+1 < digits.len() && digits[start] == 48 && !open { start += 1; }
+    cert_text::put(&mut out,&digits[start..digits.len()]);
+    if !negative || is(&out,b"0") { return out; }
+    let mut signed = copy(b"-");
+    cert_text::put(&mut signed,&out);
+    signed
+}
+
+// A text whose byte order is the order of the attempts: 0, 1 and 2, then by
+// size, and the positive one of two numbers of the same size first.
+fn ranked(n: &[u8]) -> Vec<u8> uses alloc {
+    let negative = n[0] == 45;
+    let from = if negative { 1usize } else { 0usize };
+    let mut out: Vec<u8> = vec_new();
+    let small = n.len() == 1 && n[0] <= 50;
+    if small { cert_text::put(&mut out,b"0"); } else { cert_text::put(&mut out,b"1"); }
+    let size = n.len()-from;
+    let mut unit = 1000000000usize;
+    while unit > 0 decreases unit {
+        let digit = [(48+size/unit%10) as u8];
+        cert_text::put(&mut out,&digit);
+        unit = unit/10;
+    }
+    cert_text::put(&mut out,&n[from..n.len()]);
+    if negative { cert_text::put(&mut out,b"-"); } else { cert_text::put(&mut out,b"+"); }
+    out
+}
+
+fn ordered(words: &[u8]) -> List uses alloc {
+    let mut keys = cert_text::list();
+    let small = b"0\n1\n2\n";
+    let mut from = 0usize;
+    for i in 0usize..small.len() {
+        if small[i] != 10 { continue; }
+        let key = ranked(&small[from..i]);
+        cert_text::push(&mut keys,&key);
+        from = i+1;
+    }
+    from = 0;
+    for i in 0usize..words.len() {
+        if words[i] != 10 { continue; }
+        let n = copy(&words[from..i]);
+        from = i+1;
+        if n.len() == 0 || is(&n,b"-") { continue; }
+        let below = beside(&n,false);
+        let above = beside(&n,true);
+        let a = ranked(&n);
+        let b = ranked(&below);
+        let c = ranked(&above);
+        cert_text::push(&mut keys,&a);
+        cert_text::push(&mut keys,&b);
+        cert_text::push(&mut keys,&c);
+    }
+    let all = cert_text::sorted(&keys);
+    let mut out = cert_text::list();
+    let mut last: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&all) {
+        let key = cert_text::entry(&all,i);
+        if is(&key,&last) { continue; }
+        cert_text::reset(&mut last,&key);
+        let mut n: Vec<u8> = vec_new();
+        if key[key.len()-1] == 45 { cert_text::put(&mut n,b"-"); }
+        cert_text::put(&mut n,&key[11..key.len()-1]);
+        cert_text::push(&mut out,&n);
+    }
+    out
+}
+
+pub fn start(c: &Context, rows: &List, shown: &[usize], words: &[u8]) -> Search uses alloc {
+    let numbers = ordered(&words);
+    let mut own = cert_text::list();
+    for i in 0usize..cert_text::entries(&rows) { let one = cert_text::entry(&rows,i); cert_text::push(&mut own,&one); }
+    let mut kept: Vec<usize> = vec_new();
+    for i in 0usize..shown.len() { cert_text::cell(&mut kept,shown[i]); }
+    let a = int_state::exec(&c.older.p);
+    let b = int_state::exec(&c.newer.p);
+    let made = Search { rows: own, shown: kept, numbers: numbers, older: a, newer: b };
+    made
+}
+
+// ---- Values of a type --------------------------------------------------------------
+
+fn within(c: &mut Context, ty: u64, n: &[u8]) -> bool uses alloc {
+    let k = tag(&c.w.p,ty);
+    if n[0] == 45 && (k == TY_MATHNAT || k == TY_BIGUINT) { return false; }
+    if k != TY_INT { return true; }
+    let kind = payload(&c.w.p,ty);
+    let least = ob_world::min_term(kind,&mut c.w);
+    let most = ob_world::max_term(kind,&mut c.w);
+    let a = name_text(&c.w,ob_term::arg(&c.w.t,least,0));
+    let b = name_text(&c.w,ob_term::arg(&c.w.t,most,0));
+    !dr_compat_refute::below(&n,&a) && !dr_compat_refute::below(&b,&n)
+}
+
+fn integers(c: &mut Context, ty: u64, numbers: &List, limit: usize, d: &mut Doc, out: &mut Vec<usize>) uses alloc {
+    for i in 0usize..cert_text::entries(&numbers) {
+        if out.len() >= limit { return; }
+        let n = cert_text::entry(&numbers,i);
+        if !within(&mut c,ty,&n) { continue; }
+        let made = cert_value::string(&mut d,&n);
+        cert_text::cell(&mut out,made);
+    }
+}
+
+// A copy of a value for another place of the document.
+fn again(d: &mut Doc, n: usize) -> usize uses alloc {
+    let mut other = cert_value::new();
+    let one = cert_value::graft(&mut other,&d,n);
+    cert_value::graft(&mut d,&other,one)
+}
+
+fn labelled(c: &Context, id: u64, d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::array(&mut d);
+    let name = ob_compat::qualified_type(&c,id);
+    cert_value::push_text(&mut d,made,&name);
+    made
+}
+
+fn definition(c: &Context, id: u64) -> u64 { payload(&c.w.p,item(&c.w.p,get(&c.w.p,c.w.p.root,PROGRAM_TYPES),id as usize)) }
+
+fn sequences(d: &mut Doc, xs: &[usize], low: usize, high: usize, limit: usize, out: &mut Vec<usize>) uses alloc {
+    for n in low..high+1 {
+        if n == 0 { let none = cert_value::array(&mut d); cert_text::cell(&mut out,none); }
+        if n == 1 {
+            for i in 0usize..xs.len() {
+                let list = cert_value::array(&mut d);
+                let x = again(&mut d,xs[i]);
+                cert_value::push(&mut d,list,x);
+                cert_text::cell(&mut out,list);
+            }
+        }
+        if n == 2 {
+            for i in 0usize..xs.len() {
+                for j in 0usize..xs.len() {
+                    let list = cert_value::array(&mut d);
+                    let x = again(&mut d,xs[i]);
+                    let y = again(&mut d,xs[j]);
+                    cert_value::push(&mut d,list,x);
+                    cert_value::push(&mut d,list,y);
+                    cert_text::cell(&mut out,list);
+                }
+            }
+        }
+    }
+    while out.len() > limit { let last = out.len()-1; let _gone = vec_remove(&mut out,last); }
+}
+
+// Values of a type, the simplest first. `nodes` bounds the size of one value,
+// so nested types cannot grow without limit before the budget counts.
+fn pool(c: &mut Context, ty: u64, numbers: &List, limit: usize, nodes: usize, fuel: usize, d: &mut Doc, out: &mut Vec<usize>) uses alloc decreases fuel {
+    if limit == 0 || nodes == 0 || fuel == 0 { return; }
+    let k = tag(&c.w.p,ty);
+    if k == TY_UNIT { let n = cert_value::null(&mut d); cert_text::cell(&mut out,n); return; }
+    if k == TY_BOOL {
+        let no = cert_value::boolean(&mut d,false);
+        cert_text::cell(&mut out,no);
+        if limit > 1 { let yes = cert_value::boolean(&mut d,true); cert_text::cell(&mut out,yes); }
+        return;
+    }
+    if k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT || k == TY_MATHINT || k == TY_MATHNAT { integers(&mut c,ty,&numbers,limit,&mut d,&mut out); return; }
+    if k == TY_REFINED {
+        let base = get(&c.w.p,definition(&c,payload(&c.w.p,ty)),REFINEDEF_BASE);
+        pool(&mut c,base,&numbers,limit,nodes,fuel-1,&mut d,&mut out);
+        return;
+    }
+    if k == TY_ENUM {
+        let id = payload(&c.w.p,ty);
+        let vs = get(&c.w.p,definition(&c,id),ENUMDEF_VARIANTS);
+        for i in 0usize..len(&c.w.p,vs) {
+            if out.len() >= limit { return; }
+            let made = labelled(&c,id,&mut d);
+            let label = ob_world::program_text(&c.w,item(&c.w.p,vs,i));
+            cert_value::push_text(&mut d,made,&label);
+            cert_text::cell(&mut out,made);
+        }
+        return;
+    }
+    if k == TY_STRUCT {
+        let id = payload(&c.w.p,ty);
+        let fs = get(&c.w.p,definition(&c,id),STRUCTDEF_FIELDS);
+        let n = len(&c.w.p,fs);
+        let room = (nodes-1)/(if n == 0 { 1usize } else { n });
+        let made = labelled(&c,id,&mut d);
+        let fields = cert_value::table(&mut d);
+        for i in 0usize..n {
+            let f = item(&c.w.p,fs,i);
+            let ft = get(&c.w.p,f,FIELDDEF_TY);
+            let mut one: Vec<usize> = vec_new();
+            pool(&mut c,ft,&numbers,1,room,fuel-1,&mut d,&mut one);
+            if one.len() == 0 { return; }
+            let label = ob_world::program_text(&c.w,get(&c.w.p,f,FIELDDEF_NAME));
+            cert_value::member(&mut d,fields,&label,one[0]);
+        }
+        cert_value::push(&mut d,made,fields);
+        cert_text::cell(&mut out,made);
+        return;
+    }
+    if k == TY_OPTION {
+        let none = cert_value::array(&mut d);
+        cert_value::push_text(&mut d,none,b"none");
+        cert_text::cell(&mut out,none);
+        let mut xs: Vec<usize> = vec_new();
+        let el = payload(&c.w.p,ty);
+        pool(&mut c,el,&numbers,limit-1,nodes-1,fuel-1,&mut d,&mut xs);
+        for i in 0usize..xs.len() {
+            let some = cert_value::array(&mut d);
+            cert_value::push_text(&mut d,some,b"some");
+            cert_value::push(&mut d,some,xs[i]);
+            cert_text::cell(&mut out,some);
+        }
+        return;
+    }
+    if k == TY_SEQ || k == TY_SLICE || k == TY_ARRAY {
+        let mut el = payload(&c.w.p,ty);
+        let mut low = 0usize;
+        let mut high = 2usize;
+        if k == TY_ARRAY {
+            low = get(&c.w.p,el,1) as usize;
+            high = low;
+            el = get(&c.w.p,el,0);
+        }
+        let mut xs: Vec<usize> = vec_new();
+        pool(&mut c,el,&numbers,3,(nodes-1)/2,fuel-1,&mut d,&mut xs);
+        if low <= 2 { sequences(&mut d,&xs,low,high,limit,&mut out); }
+    }
+}
+
+// ---- Values of the interpreter -------------------------------------------------------
+
+// The value of a closed specification, written for a certificate.
+fn encoded(c: &Context, h: &mut Heap, v: V, d: &mut Doc, fuel: usize) -> usize uses alloc decreases fuel {
+    if fuel == 0 { return cert_value::NONE; }
+    let k = v.t & 31;
+    if int_heap::is_int(v) {
+        let mut words: Vec<u8> = vec_new();
+        int_heap::put_int(&mut h,v,&mut words);
+        return cert_value::string(&mut d,&words);
+    }
+    if k == int_heap::UNIT { return cert_value::null(&mut d); }
+    if k == int_heap::BOOL { return cert_value::boolean(&mut d,v.d == 1); }
+    if k == int_heap::NONE {
+        let none = cert_value::array(&mut d);
+        cert_value::push_text(&mut d,none,b"none");
+        return none;
+    }
+    if k == int_heap::SOME {
+        let some = cert_value::array(&mut d);
+        cert_value::push_text(&mut d,some,b"some");
+        let inner = int_heap::at(&h,v.d,0);
+        let x = encoded(&c,&mut h,inner,&mut d,fuel-1);
+        if x == cert_value::NONE { return x; }
+        cert_value::push(&mut d,some,x);
+        return some;
+    }
+    if k == int_heap::ARRAY {
+        let list = cert_value::array(&mut d);
+        for i in 0usize..int_heap::len(&h,v.d) {
+            let inner = int_heap::at(&h,v.d,i);
+            let x = encoded(&c,&mut h,inner,&mut d,fuel-1);
+            if x == cert_value::NONE { return x; }
+            cert_value::push(&mut d,list,x);
+        }
+        return list;
+    }
+    // The types of the old program are the first ones of the comparison.
+    let id = v.t >> 32;
+    if k == int_heap::ENUM {
+        let vs = get(&c.w.p,definition(&c,id),ENUMDEF_VARIANTS);
+        if v.d as usize >= len(&c.w.p,vs) { return cert_value::NONE; }
+        let made = labelled(&c,id,&mut d);
+        let label = ob_world::program_text(&c.w,item(&c.w.p,vs,v.d as usize));
+        cert_value::push_text(&mut d,made,&label);
+        return made;
+    }
+    if k != int_heap::STRUCT { return cert_value::NONE; }
+    let fs = get(&c.w.p,definition(&c,id),STRUCTDEF_FIELDS);
+    let made = labelled(&c,id,&mut d);
+    let fields = cert_value::table(&mut d);
+    for i in 0usize..len(&c.w.p,fs) {
+        let inner = int_heap::at(&h,v.d,i);
+        let x = encoded(&c,&mut h,inner,&mut d,fuel-1);
+        if x == cert_value::NONE { return x; }
+        let label = ob_world::program_text(&c.w,get(&c.w.p,item(&c.w.p,fs,i),FIELDDEF_NAME));
+        cert_value::member(&mut d,fields,&label,x);
+    }
+    cert_value::push(&mut d,made,fields);
+    made
+}
+
+// Scalars and sequences only. The numbers and the field order of nominal
+// types can differ between the sides, and the closed goal decides those.
+fn simple(h: &mut Heap, d: &Doc, n: usize, fuel: usize) -> V uses alloc decreases fuel {
+    let none = int_heap::plain(int_heap::EMPTY);
+    if fuel == 0 { return none; }
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::NULL { return int_heap::plain(int_heap::UNIT); }
+    if k == cert_value::BOOL { return int_heap::boolean(cert_value::is_true(&d,n)); }
+    if k == cert_value::STRING {
+        let words = cert_value::text(&d,n);
+        return match int_heap::parse(&mut h,int_heap::MATH,&words) { Some(v) => v, None => none, };
+    }
+    if k != cert_value::ARRAY { return none; }
+    let size = cert_value::size(&d,n);
+    if size == 0 { return int_heap::plain(int_heap::ARRAY); }
+    let made = blank(&mut h,size);
+    let mut at = cert_value::first(&d,n);
+    for i in 0usize..size {
+        let x = simple(&mut h,&d,at,fuel-1);
+        if int_heap::kind(x) == int_heap::EMPTY { int_heap::release(&mut h,made); return none; }
+        int_heap::set(&mut h,made.d,i,x);
+        at = cert_value::next(&d,at);
+    }
+    made
+}
+
+// A sequence of empty elements.
+fn blank(h: &mut Heap, size: usize) -> V uses alloc {
+    if size == 0 { return int_heap::plain(int_heap::ARRAY); }
+    let at = int_heap::block(&mut h,2*size,size as u64);
+    for i in 0usize..size { int_heap::set(&mut h,at,i,int_heap::plain(int_heap::EMPTY)); }
+    V { t: int_heap::ARRAY, d: at }
+}
+
+// The state of a clause: the parameters before and after, and the result.
+#[derive(Copy)]
+struct Frame { good: bool, entry: V, last: V, answer: V }
+
+fn frame(c: &Context, h: &mut Heap, n: usize, params: &[u64], d: &Doc, tuple: usize) -> Frame uses alloc {
+    let mut size = 0usize;
+    for i in 0usize..params.len() { if params[i] as usize >= size { size = (params[i] as usize)+1; } }
+    let entry = blank(&mut h,size);
+    let last = blank(&mut h,size);
+    let mut f = Frame { good: true, entry: entry, last: last, answer: int_heap::plain(int_heap::EMPTY) };
+    let vs = dr_compat_refute::variables(&c,n);
+    let mut at = cert_value::first(&d,tuple);
+    for i in 0usize..vs.len() {
+        let v = simple(&mut h,&d,at,FUEL);
+        at = cert_value::next(&d,at);
+        let role = dr_compat_refute::part(&c,vs[i],ob_compat::V_ROLE);
+        let own = dr_compat_refute::part(&c,vs[i],ob_compat::V_AT) as usize;
+        let known = own < params.len();
+        if int_heap::kind(v) == int_heap::EMPTY { f.good = false; return f; }
+        if role == ob_compat::RESULT { f.answer = v; continue; }
+        if role == ob_compat::ENTRY && known { int_heap::replace(&mut h,entry.d,params[own] as usize,v); continue; }
+        if role == ob_compat::FINAL && known { int_heap::replace(&mut h,last.d,params[own] as usize,v); continue; }
+        int_heap::release(&mut h,v);
+        f.good = false;
+        return f;
+    }
+    f
+}
+
+fn dropped(h: &mut Heap, f: Frame) uses alloc {
+    int_heap::release(&mut h,f.entry);
+    int_heap::release(&mut h,f.last);
+    int_heap::release(&mut h,f.answer);
+}
+
+// ---- The filter ----------------------------------------------------------------------
+
+const UNDECIDED: u64 = 0;
+const NO: u64 = 1;
+const YES: u64 = 2;
+
+// The number of a named function plus one, or 0.
+fn named(p: &Image, list: usize, label: usize, module: &[u8], name: &[u8]) -> usize {
+    let all = get(&p,p.root,list);
+    for i in 0usize..len(&p,all) {
+        let q = get(&p,item(&p,all,i),label);
+        if image::is_text(&p,get(&p,q,QNAME_NAME),&name) && image::is_text(&p,get(&p,q,QNAME_MODULE),&module) { return i+1; }
+    }
+    0
+}
+
+fn truth(x: &mut Exec, p: &Image, clause: u64, f: Frame) -> u64 uses alloc {
+    let v = int_candidate::evaluate(&mut x,&p,clause,f.entry,f.last,f.answer);
+    if int_heap::kind(v) == int_heap::BOOL { return if v.d == 1 { YES } else { NO }; }
+    int_heap::release(&mut x.h,v);
+    UNDECIDED
+}
+
+fn parameters(p: &Image, f: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let ps = get(&p,f,FUNC_PARAMS);
+    for i in 0usize..len(&p,ps) { ob_term::push(&mut out,get(&p,item(&p,ps,i),PARAM_LOCAL)); }
+    out
+}
+
+fn function(p: &Image, module: &[u8], name: &[u8]) -> u64 {
+    let i = named(&p,PROGRAM_FNS,FUNC_NAME,&module,&name);
+    if i == 0 { return 0; }
+    item(&p,get(&p,p.root,PROGRAM_FNS),i-1)+1
+}
+
+// The ordinal in the description of a postcondition of the old version.
+fn ordinal(what: &[u8]) -> usize uses alloc {
+    let start = b"OLD ensures ";
+    if what.len() <= start.len() || !is(&what[0..start.len()],&start) { return 0; }
+    match std::decimal::parse_u64(&what[start.len()..what.len()]) { Some(n) => n as usize, None => 0usize, }
+}
+
+fn outcome(s: &mut Search, c: &Context, n: usize, module: &[u8], name: &[u8], d: &Doc, tuple: usize) -> u64 uses alloc {
+    let what = name_text(&c.w,c.goals.list[OB*n+OB_WHAT]);
+    let k = ordinal(&what);
+    if k == 0 { return UNDECIDED; }
+    let a = function(&c.older.p,&module,&name);
+    let b = function(&c.newer.p,&module,&name);
+    if a == 0 || b == 0 { return UNDECIDED; }
+    let gives = get(&c.older.p,a-1,FUNC_ENSURES);
+    if k > len(&c.older.p,gives) { return UNDECIDED; }
+    let first = parameters(&c.older.p,a-1);
+    let f = frame(&c,&mut s.older.h,n,&first,&d,tuple);
+    let mut holds = UNDECIDED;
+    if f.good { holds = truth(&mut s.older,&c.older.p,get(&c.older.p,item(&c.older.p,gives,k-1),CLAUSE_PROP),f); }
+    dropped(&mut s.older.h,f);
+    if holds == UNDECIDED { return UNDECIDED; }
+    if holds == YES { return NO; }
+    let second = parameters(&c.newer.p,b-1);
+    let g = frame(&c,&mut s.newer.h,n,&second,&d,tuple);
+    let mut answer = UNDECIDED;
+    if g.good {
+        answer = YES;
+        let more = get(&c.newer.p,b-1,FUNC_ENSURES);
+        for i in 0usize..len(&c.newer.p,more) {
+            if answer != YES { continue; }
+            holds = truth(&mut s.newer,&c.newer.p,get(&c.newer.p,item(&c.newer.p,more,i),CLAUSE_PROP),g);
+            if holds != YES { answer = holds; }
+        }
+    }
+    dropped(&mut s.newer.h,g);
+    answer
+}
+
+// The value of a specification function of one side, empty when undecided.
+fn applied(x: &mut Exec, c: &Context, p: &Image, n: usize, module: &[u8], name: &[u8], d: &Doc, tuple: usize) -> V uses alloc {
+    let i = named(&p,PROGRAM_SPEC_FNS,SPECFN_NAME,&module,&name);
+    if i == 0 { return int_heap::plain(int_heap::EMPTY); }
+    let f = item(&p,get(&p,p.root,PROGRAM_SPEC_FNS),i-1);
+    let ps = get(&p,f,SPECFN_PARAMS);
+    let mut params: Vec<u64> = vec_new();
+    for k in 0usize..len(&p,ps) { ob_term::push(&mut params,item(&p,ps,k)); }
+    let g = frame(&c,&mut x.h,n,&params,&d,tuple);
+    let mut v = int_heap::plain(int_heap::EMPTY);
+    if g.good { v = int_candidate::evaluate(&mut x,&p,get(&p,f,SPECFN_BODY),g.entry,g.last,int_heap::plain(int_heap::EMPTY)); }
+    dropped(&mut x.h,g);
+    v
+}
+
+// The two results are in different heaps, so their texts are compared.
+fn equality(s: &mut Search, c: &Context, n: usize, module: &[u8], name: &[u8], d: &Doc, tuple: usize) -> u64 uses alloc {
+    let a = applied(&mut s.older,&c,&c.older.p,n,&module,&name,&d,tuple);
+    if int_heap::kind(a) == int_heap::EMPTY { return UNDECIDED; }
+    let b = applied(&mut s.newer,&c,&c.newer.p,n,&module,&name,&d,tuple);
+    if int_heap::kind(b) == int_heap::EMPTY { int_heap::release(&mut s.older.h,a); return UNDECIDED; }
+    let mut one: Vec<u8> = vec_new();
+    let mut two: Vec<u8> = vec_new();
+    let first = written(&mut s.older.h,a,&mut one,FUEL);
+    let second = written(&mut s.newer.h,b,&mut two,FUEL);
+    int_heap::release(&mut s.older.h,a);
+    int_heap::release(&mut s.newer.h,b);
+    if !first || !second { return UNDECIDED; }
+    if is(&one,&two) { NO } else { YES }
+}
+
+// A text that only equal values share, with the number of a nominal type of
+// its own side.
+fn written(h: &mut Heap, v: V, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = v.t & 31;
+    if int_heap::is_int(v) { int_heap::put_int(&mut h,v,&mut out); return true; }
+    if !int_heap::is_block(v) {
+        cert_text::put(&mut out,b"<");
+        cert_text::number(&mut out,k);
+        cert_text::put(&mut out,b" ");
+        if k == int_heap::ENUM { cert_text::number(&mut out,v.t >> 32); cert_text::put(&mut out,b" "); }
+        cert_text::number(&mut out,v.d);
+        cert_text::put(&mut out,b">");
+        return true;
+    }
+    if k != int_heap::ARRAY && k != int_heap::STRUCT && k != int_heap::SOME { return false; }
+    cert_text::put(&mut out,b"(");
+    cert_text::number(&mut out,k);
+    cert_text::put(&mut out,b" ");
+    if k == int_heap::STRUCT { cert_text::number(&mut out,v.t >> 32); }
+    for i in 0usize..int_heap::len(&h,v.d) {
+        cert_text::put(&mut out,b" ");
+        let x = int_heap::at(&h,v.d,i);
+        if !written(&mut h,x,&mut out,fuel-1) { return false; }
+    }
+    cert_text::put(&mut out,b")");
+    true
+}
+
+// NO rules a tuple out for the search only. YES is worth an attempt even if
+// the computation of the closed goal stops early.
+fn suggests(s: &mut Search, c: &Context, n: usize, d: &Doc, tuple: usize) -> u64 uses alloc {
+    let rule = c.entries[ob_compat::ROW*n+ob_compat::ROW_RULE];
+    if rule != ob_compat::R_EQUALITY && rule != ob_compat::R_OUTCOME { return UNDECIDED; }
+    let row = c.entries[ob_compat::ROW*n+ob_compat::ROW_REQUEST] as usize;
+    let module = cert_text::entry(&s.rows,FIELDS*row+F_MODULE);
+    let name = cert_text::entry(&s.rows,FIELDS*row+F_NAME);
+    if rule == ob_compat::R_EQUALITY { return equality(&mut s,&c,n,&module,&name,&d,tuple); }
+    outcome(&mut s,&c,n,&module,&name,&d,tuple)
+}
+
+// ---- Attempts ------------------------------------------------------------------------
+
+fn attempt(s: &mut Search, k: &mut Kernel, c: &mut Context, r: &Rules, n: usize, build: &[u8], d: &Doc, tuple: usize, q: &mut Refuted) -> bool uses alloc,fs,io,time {
+    let suggestion = suggests(&mut s,&c,n,&d,tuple);
+    if suggestion == NO { return false; }
+    let mut why: Vec<u8> = vec_new();
+    let closed = match dr_compat_refute::refute(&mut c,&r,n,&d,tuple,&mut why) { Some(made) => made, None => { return false; }, };
+    if cert_value::size(&d,tuple) > 0 {
+        let mut g = np_goal::new_goal(closed.list[OB_CLAIM]);
+        np_compute::compute(&r,&mut g,&mut c.w.t);
+        let kind = ob_term::kind(&c.w.t,g.claim);
+        if kind == ob_term::FALSE || kind != ob_term::TRUE && suggestion != YES { return false; }
+    }
+    let mut p = match dr_compat_phase::phase(&mut c.w,&closed,&build) { Some(made) => made, None => { return false; }, };
+    let mut some = pv_lean::results();
+    dr_compat_phase::produce(&mut k,&mut c.w,&r,&closed,&mut p,0,&mut some);
+    if some.kinds[0] != pv_lean::ACCEPTED { return false; }
+    q.tuple = cert_value::graft(&mut q.values,&d,tuple);
+    closed_goal(&mut q,n,&p);
+    pv_lean::merge(&mut q.some,&some,0);
+    true
+}
+
+fn observed(x: &mut Exec, c: &Context, value: u64, d: &mut Doc) -> usize uses alloc {
+    let none = int_heap::plain(int_heap::ARRAY);
+    let v = int_candidate::evaluate(&mut x,&c.older.p,value,none,none,int_heap::plain(int_heap::EMPTY));
+    if int_heap::kind(v) == int_heap::EMPTY { return cert_value::NONE; }
+    let made = encoded(&c,&mut x.h,v,&mut d,FUEL);
+    int_heap::release(&mut x.h,v);
+    made
+}
+
+// The values of an example of the old interface, or NONE.
+fn sample(s: &mut Search, c: &Context, n: usize, e: usize, module: &[u8], name: &[u8], d: &mut Doc) -> usize uses alloc {
+    let x = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_EXAMPLES),e);
+    let f = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_FNS),get(&c.older.p,x,EXAMPLE_CALLEE) as usize);
+    let q = get(&c.older.p,f,FUNC_NAME);
+    if !image::is_text(&c.older.p,get(&c.older.p,q,QNAME_NAME),&name) || !image::is_text(&c.older.p,get(&c.older.p,q,QNAME_MODULE),&module) { return cert_value::NONE; }
+    let args = get(&c.older.p,x,EXAMPLE_ARGS);
+    let vs = dr_compat_refute::variables(&c,n);
+    let tuple = cert_value::array(&mut d);
+    for i in 0usize..vs.len() {
+        let role = dr_compat_refute::part(&c,vs[i],ob_compat::V_ROLE);
+        let own = dr_compat_refute::part(&c,vs[i],ob_compat::V_AT) as usize;
+        let mut value = 0u64;
+        if role == ob_compat::ENTRY && own < len(&c.older.p,args) { value = get(&c.older.p,item(&c.older.p,args,own),EXAMPLEARG_BEFORE)+1; }
+        if role == ob_compat::FINAL && own < len(&c.older.p,args) { value = get(&c.older.p,item(&c.older.p,args,own),EXAMPLEARG_AFTER); }
+        if role == ob_compat::RESULT { value = get(&c.older.p,x,EXAMPLE_OUTCOME); }
+        let mut v = cert_value::NONE;
+        if value != 0 { v = observed(&mut s.older,&c,value-1,&mut d); }
+        else if role == ob_compat::RESULT { v = cert_value::null(&mut d); }
+        if v == cert_value::NONE { return v; }
+        cert_value::push(&mut d,tuple,v);
+    }
+    tuple
+}
+
+pub fn find(s: &mut Search, k: &mut Kernel, c: &mut Context, r: &Rules, n: usize, build: &[u8], q: &mut Refuted) -> bool uses alloc,fs,io,time {
+    let row = c.entries[ob_compat::ROW*n+ob_compat::ROW_REQUEST] as usize;
+    if !ob_compat::is_preservation(c.entries[ob_compat::ROW*n+ob_compat::ROW_RULE]) { return false; }
+    let vs = dr_compat_refute::variables(&c,n);
+    if vs.len() == 0 {
+        let mut none = cert_value::new();
+        let tuple = cert_value::array(&mut none);
+        return attempt(&mut s,&mut k,&mut c,&r,n,&build,&none,tuple,&mut q);
+    }
+    if vs.len() > VARIABLES { return false; }
+    let mut left = BUDGET;
+    let module = cert_text::entry(&s.rows,FIELDS*row+F_MODULE);
+    let name = cert_text::entry(&s.rows,FIELDS*row+F_NAME);
+    for i in 0usize..s.shown.len() {
+        let mut d = cert_value::new();
+        let e = s.shown[i];
+        let tuple = sample(&mut s,&c,n,e,&module,&name,&mut d);
+        if tuple == cert_value::NONE { continue; }
+        if left == 0 { return false; }
+        left -= 1;
+        if attempt(&mut s,&mut k,&mut c,&r,n,&build,&d,tuple,&mut q) { return true; }
+    }
+    products(&mut s,&mut k,&mut c,&r,n,&build,&vs,left,&mut q)
+}
+
+// Every place of a tuple is the rank of its value. The tuples come by the sum
+// of their places, so the last variable gets new values as early as the first.
+fn products(s: &mut Search, k: &mut Kernel, c: &mut Context, r: &Rules, n: usize, build: &[u8], vs: &[u64], budget: usize, q: &mut Refuted) -> bool uses alloc,fs,io,time {
+    let mut d = cert_value::new();
+    let mut all: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..vs.len() {
+        let ty = dr_compat_refute::part(&c,vs[i],ob_compat::V_TYPE);
+        let mut own: Vec<usize> = vec_new();
+        pool(&mut c,ty,&s.numbers,BUDGET,NODES,DEPTH,&mut d,&mut own);
+        if own.len() == 0 { return false; }
+        for j in 0usize..own.len() { cert_text::cell(&mut all,own[j]); }
+        cert_text::cell(&mut ends,all.len());
+    }
+    // The largest sum of the places from each variable on.
+    let mut rest: Vec<usize> = vec_new();
+    for i in 0usize..vs.len()+1 { cert_text::cell(&mut rest,0); }
+    let mut i = vs.len();
+    while i > 0 { i -= 1; rest[i] = rest[i+1]+size_at(&ends,i)-1; }
+    let mut left = budget;
+    let mut cost = 0usize;
+    let mut places: Vec<usize> = vec_new();
+    for _i in 0usize..vs.len() { cert_text::cell(&mut places,0); }
+    while cost <= rest[0] && left > 0 {
+        // The first tuple of this sum has the smallest places in front.
+        lowest(&ends,&rest,&mut places,0,cost);
+        let mut more = true;
+        while more && left > 0 {
+            left -= 1;
+            let mut own = cert_value::new();
+            let tuple = cert_value::array(&mut own);
+            for v in 0usize..vs.len() {
+                let x = cert_value::graft(&mut own,&d,all[start_at(&ends,v)+places[v]]);
+                cert_value::push(&mut own,tuple,x);
+            }
+            if attempt(&mut s,&mut k,&mut c,&r,n,&build,&own,tuple,&mut q) { return true; }
+            more = following(&ends,&rest,&mut places,cost);
+        }
+        cost += 1;
+    }
+    false
+}
+
+fn start_at(ends: &[usize], i: usize) -> usize { if i == 0 { 0 } else { ends[i-1] } }
+fn size_at(ends: &[usize], i: usize) -> usize { ends[i]-start_at(&ends,i) }
+
+// The first places from variable `from` on whose sum is `cost`.
+fn lowest(ends: &[usize], rest: &[usize], places: &mut [usize], from: usize, cost: usize) {
+    let mut left = cost;
+    for i in from..places.len() {
+        let least = if left > rest[i+1] { left-rest[i+1] } else { 0usize };
+        places[i] = least;
+        left -= least;
+    }
+    assert left == 0;
+    assert ends.len() == places.len();
+}
+
+// The next tuple with the same sum: the last variable that can take one more
+// place, with the smallest places behind it.
+fn following(ends: &[usize], rest: &[usize], places: &mut [usize], cost: usize) -> bool {
+    let mut i = places.len();
+    let mut tail = 0usize;
+    while i > 0 decreases i {
+        i -= 1;
+        let whole = tail+places[i];
+        if places[i]+1 < size_at(&ends,i) && tail > 0 {
+            places[i] += 1;
+            let left = whole-places[i];
+            lowest(&ends,&rest,&mut places,i+1,left);
+            return true;
+        }
+        tail = whole;
+    }
+    assert tail == cost;
+    false
+}

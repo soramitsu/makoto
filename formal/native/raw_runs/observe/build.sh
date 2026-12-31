@@ -52,7 +52,9 @@ replace int_exec.mkt '        let how = run_frames(&mut x,&p);' \
     '        let how = run_frames(&mut x,&p); if how == LEAVES { int_state::keep_word(&mut x,18446744073709551615); }'
 program() {
     MAKOTO_SEED=$compiler sh "$root/formal/lean/audit/NativeProof/production/build.sh" "$here/runs.mkt" "$out/$1" \
-        "run_control=$here/run_control" "int_state=$tmp/int_state" "int_exec=$tmp/int_exec"
+        "run_control=$here/run_control" "run_lab=$here/run_lab" "run_values=$here/run_values" "run_full=$here/run_full" \
+        "run_static=$here/run_static" \
+        "int_state=$tmp/int_state" "int_exec=$tmp/int_exec"
 }
 program runs
 replace int_exec.mkt '    if fields { return int_state::write_place(' '    if false { return int_state::write_place('

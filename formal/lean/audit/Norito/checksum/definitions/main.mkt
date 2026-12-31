@@ -48,26 +48,32 @@ fn said(w: &ob_world::World) -> Vec<u8> uses alloc {
 
 // The text of Defs.lean, after the checks that every caller of the
 // generator makes.
-fn generated(w: &mut ob_world::World) -> Option<Vec<u8>> uses alloc, io {
+fn generated(w: &mut ob_world::World, out: &mut Vec<u8>) -> Option<()> uses alloc, io {
     ob_contract::check(&mut w)?;
     let _items = ob_items::enumerate(&mut w)?;
     let made = ob_defs::defs_text(&mut w)?;
-    Some(made)
+    put(&mut out, &made);
+    Some(())
 }
 
-// The definitions of a checked program. None after a report.
-fn definitions(r: &mut Reporter, core: &[u8], rules: u64) -> Option<Vec<u8>> uses alloc, io {
+// Print the definitions of a checked program. False after a report.
+fn definitions(r: &mut Reporter, core: &[u8], rules: u64) -> bool uses alloc, io {
     let mut w = match ob_world::load(&core, rules) {
         Some(found) => found,
-        None => { let _told = refuse(&mut r, b"the generator cannot read the Core program"); return None; },
+        None => { return refuse(&mut r, b"the generator cannot read the Core program"); },
     };
-    match generated(&mut w) {
-        Some(made) => { if !w.failed { return Some(made); } },
+    let mut out: Vec<u8> = vec_new();
+    let mut good = false;
+    match generated(&mut w, &mut out) {
+        Some(_) => { good = true; },
         None => {},
     }
+    if good && !w.failed && out.len() > 0 {
+        print_bytes(&out);
+        return true;
+    }
     let words = said(&w);
-    let _told = refuse(&mut r, &words);
-    None
+    refuse(&mut r, &words)
 }
 
 // Check one package of the graph and print the definitions of the last.
@@ -99,12 +105,7 @@ fn package(r: &mut Reporter, t: &Loaded, name: &[u8], carried: &Object, needed: 
     let core = fr_program::core_json(&e)?;
     let mut rules = 1u64;
     if later { rules = 2; }
-    let mut good = false;
-    match definitions(&mut r, &core, rules) {
-        Some(made) => { print_bytes(&made); good = true; },
-        None => {},
-    }
-    Some(good)
+    Some(definitions(&mut r, &core, rules))
 }
 
 fn run(r: &mut Reporter, std: &[u8], root: &[u8]) -> Option<bool> uses alloc, env, fs, io, time {
@@ -134,21 +135,28 @@ fn run(r: &mut Reporter, std: &[u8], root: &[u8]) -> Option<bool> uses alloc, en
 
 fn leave(status: i32) uses env, io { let _never = host_calls::sys_exit(status); }
 
-fn main() uses alloc, env, fs, io, time {
-    let std = match path_argument(1) { Some(word) => word, None => vec_new(), };
-    let root = match path_argument(2) { Some(word) => word, None => vec_new(), };
+// The two names on the command line and what they lead to. None for another
+// command line.
+fn answer() -> Option<bool> uses alloc, env, fs, io, time {
+    let std = path_argument(1)?;
+    let root = path_argument(2)?;
     let mut last = [0u8; 1];
-    if std.len() == 0 || root.len() == 0 || os_arg(3, &mut last) != -2 {
-        eprint_bytes(&USAGE);
-        eprint_bytes(b"\n");
-        leave(2);
-        return;
-    }
+    if std.len() == 0 || root.len() == 0 || os_arg(3, &mut last) != -2 { return None; }
     let mut r = cmd_report::reporter(false, false);
-    let mut good = false;
     match run(&mut r, &std, &root) {
-        Some(done) => { good = done; },
-        None => { let _told = refuse(&mut r, b"the front end ran out of memory"); },
+        Some(done) => { return Some(done); },
+        None => {},
     }
-    if !good { leave(1); }
+    Some(refuse(&mut r, b"the front end ran out of memory"))
+}
+
+fn main() uses alloc, env, fs, io, time {
+    match answer() {
+        Some(good) => { if !good { leave(1); } },
+        None => {
+            eprint_bytes(&USAGE);
+            eprint_bytes(b"\n");
+            leave(2);
+        },
+    }
 }

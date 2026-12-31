@@ -39,7 +39,7 @@ dependencies and the release compiler built in its own target, run
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --calls --release --jobs 2 \
-  --kamotsu target/release/kamotsu --report /tmp/core-vc-calls.json
+  --kamotsu target/makoto/bin/kamotsu --report /tmp/core-vc-calls.json
 ```
 
 The [driver](core_vc.sh) reobserves the Core, raw syntax and

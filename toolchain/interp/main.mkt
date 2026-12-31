@@ -417,14 +417,31 @@ fn examples(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, t: &mut Tally)
 }
 
 // Put `text` at `path`, making missing directories and replacing a report
-// that is already there.
-fn write_report(path: &[u8], text: &[u8]) -> bool uses fs {
+// that is already there. `why` says why there is no report, or nothing.
+fn write_report(path: &[u8], text: &[u8], why: &mut Vec<u8>) uses alloc, fs {
     let mut k = path.len();
     while k > 0 && path[k-1] != 47 { k -= 1; }
-    if k > 1 { match std::fs::create_dir_all(&path[0..k-1]) { Ok(_) => {}, Err(_) => { return false; }, } }
-    match std::fs::write_new(&path,&text) { Ok(_) => { return true; }, Err(e) => { if e != -17 { return false; } }, }
-    if os_unlink(&path,path.len()) < 0 { return false; }
-    match std::fs::write_new(&path,&text) { Ok(_) => true, Err(_) => false, }
+    let n = path.len()-k;
+    if n == 0 || n == 1 && path[k] == 46 || n == 2 && path[k] == 46 && path[k+1] == 46 {
+        put(&mut why,b"expected a file name");
+        return;
+    }
+    let mut code = 0i64;
+    if k > 1 { match std::fs::create_dir_all(&path[0..k-1]) { Ok(_) => {}, Err(e) => { code = e; }, } }
+    // Something else than a directory has its name.
+    if (code == -20 || code == -2 || int_options::is_link(code)) && os_mkdir(&path[0..k-1],k-1) == -17 { code = -17; }
+    if code == 0 {
+        let there = os_open(&path,path.len(),0);
+        if there > 0 {
+            let closed = os_close(there);
+            code = os_unlink(&path,path.len());
+        } else if there == -22 || int_options::is_link(there) {
+            put(&mut why,b"expected a regular output file");
+            return;
+        } else if there != -2 { code = there; }
+    }
+    if code == 0 { match std::fs::write_new(&path,&text) { Ok(_) => { return; }, Err(e) => { code = e; }, } }
+    int_options::put_reason(&mut why,code);
 }
 
 fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8], prefix: &[u8], reason: &mut Vec<u8>) -> bool uses alloc, fs {
@@ -432,12 +449,14 @@ fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8],
     let lines = int_cover::lcov(&p,&s,&rows,&prefix);
     let mut line = true;
     for i in 0usize..prefix.len() { if prefix[i] == 10 || prefix[i] == 13 { line = false; } }
-    let good = line && write_report(&path,&lines.text);
+    let mut why: Vec<u8> = vec_new();
+    if line { write_report(&path,&lines.text,&mut why); } else { put(&mut why,b"source path cannot be represented in LCOV"); }
     let mut text: Vec<u8> = vec_new();
-    if !good {
+    if why.len() > 0 {
         put(&mut text,b"cannot write coverage report ");
         put(&mut text,&path);
-        if !line { put(&mut text,b": source path cannot be represented in LCOV"); }
+        put(&mut text,b": ");
+        put(&mut text,&why);
         error(&mut r,&p,&s,b"K0002",0,&text);
         put(&mut reason,&text);
         return false;

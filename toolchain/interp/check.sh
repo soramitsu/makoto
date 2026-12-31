@@ -109,6 +109,20 @@ for turn in first second; do
         cat "$tmp/out" "$tmp/err" >&2; fail "the $turn coverage report"; }
     test -f "$tmp/reports/new/cov.info" || fail "no $turn coverage report"
 done
+# Why a file cannot be written or read. Nothing that is there is changed.
+echo text > "$tmp/plain"
+ln -s plain "$tmp/link"
+because() { answers 1 "error[K0002]: cannot write coverage report $1: $2" test $mask --coverage-report "$1"; }
+because "$tmp/plain/cov.info" 'File exists (os error 17)'
+because "$tmp/plain/below/cov.info" 'Not a directory (os error 20)'
+because "$tmp/reports" 'expected a regular output file'
+because "$tmp/link" 'expected a regular output file'
+because "$tmp/plain/" 'expected a file name'
+[ "$(cat "$tmp/link")" = text ] && [ -h "$tmp/link" ] || fail "a report replaced another file"
+because() { answers 2 "error[K0001]: cannot read the world file $1: $2" run $mask --world "$1"; }
+because "$tmp/none.json" 'No such file or directory (os error 2)'
+because "$tmp/plain/world.json" 'Not a directory (os error 20)'
+because "$tmp/reports" 'Is a directory (os error 21)'
 
 # Coverage reports, against those of the reference for a package with a
 # library below it, from the package itself and from two directories above.

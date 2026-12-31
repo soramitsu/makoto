@@ -1,0 +1,66 @@
+// Both offline entry points read and validate the entire trace before
+// printing any row. Diagnostics belong to the caller's reporter.
+use observations::Issue;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const LIMIT: usize = 1073741824;
+const READ: usize = 13;
+const LARGE: usize = 14;
+
+pub fn message(path: &[u8], issue: &Issue, json: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    if json { put(&mut out,&path); }
+    else { inspect_output::visible(&mut out,&path)?; }
+    put(&mut out,b": ");
+    if issue.row != usize::MAX {
+        if issue.outside { put(&mut out,b"outside_domain row "); }
+        else { put(&mut out,b"observations row "); }
+        number(&mut out,issue.row as u64);
+        put(&mut out,b": ");
+    }
+    let code = issue.reason;
+    if code == READ { put(&mut out,b"cannot read saved search"); }
+    else if code == LARGE { put(&mut out,b"exceeds 1 GiB"); }
+    else if code == observations::SCHEMA { put(&mut out,b"expected the schema makoto.learn.observations.v1"); }
+    else if code == observations::IDENTITY { put(&mut out,b"invalid item, types, teacher model or guide"); }
+    else if code == observations::DOMAIN { put(&mut out,b"invalid saved domain"); }
+    else if code == observations::ROWS { put(&mut out,b"expected observations and outside_domain arrays"); }
+    else if code == observations::ROW { put(&mut out,b"the row does not match the kind of domain"); }
+    else if code == observations::VALUE { put(&mut out,b"the value needs a plain decimal string"); }
+    else if code == observations::INPUT { put(&mut out,b"the input needs plain decimal strings"); }
+    else if code == observations::INDEX { put(&mut out,b"expected a nonnegative integer index in the pool"); }
+    else if code == observations::ARITY { put(&mut out,b"wrong number of coordinates"); }
+    else if code == observations::SIDE {
+        if issue.outside { put(&mut out,b"the input is inside the saved domain"); }
+        else { put(&mut out,b"the input is outside the saved domain"); }
+    } else if code == observations::REPEATED { put(&mut out,b"the input was already measured in an earlier row"); }
+    else if code == observations::UNKNOWN { put(&mut out,b"unknown field in saved search"); }
+    else { put(&mut out,b"not a saved search"); }
+    std::byte_writer::finish(out)
+}
+
+// An issue carries the first error. None means the report was written.
+pub fn inspect(path: &[u8], json: bool) -> Option<Issue> uses alloc, fs, io {
+    let mut issue = Issue { reason: 0, row: usize::MAX, outside: false };
+    let data = match std::fs::read(&path,LIMIT) {
+        Ok(text) => text,
+        Err(e) => {
+            issue.reason = if e == -27 { LARGE } else { READ };
+            return Some(issue);
+        },
+    };
+    let doc = match std::json_object::checked(&data) {
+        Some(text) => text,
+        None => { return Some(issue); },
+    };
+    let best = match observations::validate(&doc,&mut issue) {
+        Some(i) => i,
+        None => { return Some(issue); },
+    };
+    if !inspect_output::render(&doc,best,json) {
+        issue.reason = 0;
+        return Some(issue);
+    }
+    None
+}

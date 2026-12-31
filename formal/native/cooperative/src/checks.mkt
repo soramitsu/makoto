@@ -28,8 +28,8 @@ fn tick(row: &[u8], families: &[u8]) -> Option<usize> {
     Some(i)
 }
 
-pub fn observations(rust: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
-    if rust.len() == 0 || rust.len() != lean.len() || !equal(&rust,&lean) { return None; }
+pub fn observations(makoto: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
+    if makoto.len() == 0 || makoto.len() != lean.len() || !equal(&makoto,&lean) { return None; }
     let families = b"sphaklr";
     let mut counts = [0u64;7];
     let mut cursor = 0usize;
@@ -41,7 +41,7 @@ pub fn observations(rust: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
             let last = find_last(&lean[s.start..s.end],b" ");
             if last >= s.end-s.start { return None; }
             let edit = replace_span(&lean,s.start+last+1,s.end,b"987654321")?;
-            if equal(&rust,&edit) { return None; }
+            if equal(&makoto,&edit) { return None; }
         }
         let n = counts[i] + 1;
         counts[i] = n;
@@ -125,54 +125,50 @@ fn token(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
     copy(&doc[start..stop])
 }
 
+fn sum(out: &mut Vec<u8>, folder: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let data = load(&folder,&name)?;
+    let digest = hex(&data);
+    add(&mut out,&name,&digest,true)
+}
+
+// Everything but the measured observer has one recorded digest.
 fn report(folder: &[u8], inputs: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
     let production = token(&inputs,b"production")?;
     let sources = token(&inputs,b"sources")?;
-    let rust = load(&folder,b"rust.txt")?;
+    let makoto = load(&folder,b"makoto.txt")?;
     let lean = load(&folder,b"lean.txt")?;
-    let counts = observations(&rust,&lean)?;
+    let counts = observations(&makoto,&lean)?;
     let mut hashes: Vec<u8> = vec_new();
-    let interp = load(&folder,b"interpreter.json")?;
-    let core = load(&folder,b"tasks.json")?;
-    let a = hex(&rust);
-    let b = hex(&lean);
-    let c = hex(&interp);
-    let d = hex(&core);
-    add(&mut hashes,b"rust.txt",&a,true)?;
-    add(&mut hashes,b"lean.txt",&b,true)?;
-    add(&mut hashes,b"interpreter.json",&c,true)?;
-    add(&mut hashes,b"tasks.json",&d,true)?;
+    sum(&mut hashes,&folder,b"makoto.txt")?;
+    sum(&mut hashes,&folder,b"lean.txt")?;
+    sum(&mut hashes,&folder,b"tasks.json")?;
     let files = object(&hashes)?;
     let mut data: Vec<u8> = vec_new();
     add(&mut data,b"sources",&sources,false)?;
-    add(&mut data,b"production",&production,false)?;
     add(&mut data,b"counts",&counts,false)?;
     add(&mut data,b"files",&files,false)?;
     add(&mut data,b"checked",&evidence,false)?;
     add(&mut data,b"mutations",b"[\"a\",\"h\",\"k\",\"l\",\"p\",\"r\",\"s\"]",false)?;
+    let fixed = object(&data)?;
+    let digest = hex(&fixed);
+    if !equal(&digest,b"PIN") { return None; }
+    add(&mut data,b"production",&production,false)?;
     object(&data)
-}
-
-fn pinned(data: &[u8]) -> bool uses alloc {
-    let digest = hex(&data);
-    equal(&digest,b"1c66bcda0a811e410d256bea434e25aacbd2fceabbd557f63fbd2ad77bfd24a5")
 }
 
 pub fn verify(folder: &[u8], inputs: &[u8], compiler: &[u8]) -> Option<Vec<u8>> {
     if folder.len() == 0 || inputs.len() == 0 { return None; }
-    let entries = match names(&folder,5) { Ok(v) => v, Err(_) => { return None; }, };
+    let entries = match names(&folder,4) { Ok(v) => v, Err(_) => { return None; }, };
     if compiler.len() == 0 {
-        if entries.len() != 5 { return None; }
+        if entries.len() != 4 { return None; }
         let saved = load(&folder,b"report.json")?;
-        if !pinned(&saved) { return None; }
         let evidence = token(&saved,b"checked")?;
         let current = report(&folder,&inputs,&evidence)?;
         if !equal(&saved,&current) { return None; }
         Some(current)
     } else {
-        if entries.len() != 4 { return None; }
+        if entries.len() != 3 { return None; }
         let current = report(&folder,&inputs,&compiler)?;
-        if !pinned(&current) { return None; }
         save(&folder,b"report.json",&current)?;
         Some(current)
     }

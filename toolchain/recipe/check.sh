@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check the native recipes.
-#   check.sh [COMPILER]              (default target/toolchain/makoto-seed)
-#   check.sh --keep DIRECTORY [COMPILER]
+#   check.sh [COMPILER [PART ...]]   (default target/toolchain/makoto-seed)
+#   check.sh --keep DIRECTORY [COMPILER [PART ...]]
 #                                    leaves its programs in a new directory
 #   check.sh --built PROGRAM TESTS [PART ...]
 #                                    with the programs of such a directory
@@ -9,12 +9,20 @@
 # The module tests use stand-ins for the tools of Linux, macOS and Windows.
 # They are built from copies of three modules (placed.sh) that look for the
 # fixed places of those systems below one directory, which TESTS.root names.
-# The unit, screen and provider cases run on every host. Identities and
-# builds need macOS with Xcode in /Applications. cases/copies.c is C from a
-# test of the Rust recipe. The other cases are C that the Rust compiler of
-# revision 48cecfbf wrote, and the digests in reference() are of the programs
-# it built from them. They hold for one version of the Apple tools, which the
-# recipe digest names.
+# The unit and screen cases run on every host. Without a PART all others that
+# need nothing but the system run too: on macOS with Xcode in /Applications
+# its identities and builds, on Windows with LLVM in C:/Program Files the
+# builds there. On Linux name the builds when clang, lld, musl-dev and
+# libclang-rt-dev are installed: plain wide rebuilt selectors libc runtime
+# tasks directory. windows_images and windows_services run on each host that has the
+# LLVM of rc_win_tools.mkt, and only Windows starts what they build.
+#
+# cases/copies.c and cases/directory.c are C from tests of the Rust recipe.
+# selectors.c, console.c and bounds.c are what toolchain/cgen makes of a Core
+# program of that compiler and of two programs in cgen/cases/behavior.txt.
+# The other cases are C that the Rust compiler of revision 48cecfbf wrote.
+# The digests in reference() are of the programs it built from them. They
+# hold for one version of the Apple tools, which the recipe digest names.
 set -eu
 export LC_ALL=C
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
@@ -25,6 +33,8 @@ tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 fail() { echo "recipe/check.sh: $*" >&2; exit 1; }
+system=$(uname -s)
+case $system in MINGW*|MSYS*|CYGWIN*) system=Windows ;; esac
 
 if [ "${1:-}" = --built ]; then
     program=$2
@@ -57,12 +67,16 @@ else
         own="$own toolchain/recipe/rc_$name"
         if [ -f "$tmp/placed/rc_$name.mkt" ]; then copies="$copies $tmp/placed/rc_$name"; else copies="$copies toolchain/recipe/rc_$name"; fi
     done
-    for name in archive elf pe stand_in screen windows linux host macos kept; do copies="$copies toolchain/recipe/rc_${name}_test"; done
+    # Windows starts no shell script, so the tests with stand-in tools are
+    # for the other systems.
+    tested="archive elf pe stand_in screen"
+    if [ "$system" = Windows ]; then echo "recipe/check.sh: no tests with stand-in tools on Windows" >&2; else tested="$tested windows linux host macos kept"; fi
+    for name in $tested; do copies="$copies toolchain/recipe/rc_${name}_test"; done
     sh toolchain/recipe/archive.sh "$tmp/archive" toolchain/recipe/main.mkt
     standard="bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer binary64 json byte_writer float_shortest"
     # The module names have no spaces. Nor has the temporary directory of the
     # copies, which placed.sh checked.
-    sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$tmp/placed-recipe" --tests "$tests" --embed "$tmp/archive" --std "$standard" -- $modules $copies & building=$!
+    sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$made/placed-recipe" --tests "$tests" --embed "$tmp/archive" --std "$standard" -- $modules $copies & building=$!
     sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$program" --embed "$tmp/archive" --std "$standard" -- $modules $own
     wait "$building"
 fi
@@ -80,6 +94,16 @@ refused() {
     grep -F "error[$code]: " "$tmp/$label.refused" | grep -qF -- "$words" || { cat "$tmp/$label.refused" >&2; fail "$label: expected \"$words\""; }
 }
 array() { printf '%s' "$1" | sed 's/ /","/g; s/^/["/; s/$/"]/'; }
+# The digest of the recipe in a measurement, which holds other digests in
+# its inner tables.
+recipe() { sed -n -e 1p "$1" | sed -e :a -e 's/:{[^{}]*}/:0/g' -e ta | sed 's/.*[{,]"digest":"\(sha256:[0-9a-f]*\)".*/\1/'; }
+# What a release without the runtime says of a function outside its list,
+# and of one that only the runtime has.
+case $system in
+    Darwin) outside="native artifact imports disallowed symbol _" absent_code=C0712 absent="Apple ld did not link the generated object" ;;
+    Linux) outside="generated Linux object references an unsupported external symbol" absent_code=C0713 absent=$outside ;;
+    *) outside="generated COFF object references an unsupported external symbol" absent_code=C0713 absent=$outside ;;
+esac
 
 # The units of the runtime in link order, then every unit that a smaller set
 # of needs can compile. Needs are a sum of 1 runtime, 2 TLS, 4 cryptography
@@ -315,9 +339,9 @@ part_plain() {
     build plain2 plain 0 plain 11
     wait "$first"
     cmp "$tmp"/plain1/program-* "$tmp"/plain2/program-*
-    recipe=$(sed 's/^{"digest":"\([^"]*\)".*/\1/' "$tmp/plain2.json")
-    known=$(reference | sed -n "s/^$recipe plain //p")
-    if [ -z "$known" ]; then echo "recipe/check.sh: no reference result for recipe $recipe" >&2; return; fi
+    own=$(recipe "$tmp/plain2.json")
+    known=$(reference | sed -n "s/^$own plain //p")
+    if [ -z "$known" ]; then echo "recipe/check.sh: no reference result for recipe $own" >&2; return; fi
     same "$known" "$(sed -n 2p "$tmp/plain1.out")" "the program of the Rust compiler"
 }
 part_runtime() {
@@ -343,7 +367,167 @@ part_tasks() {
     build atomics2 checked 1 atomics "$atomics"
     for pid in "$a" "$b" "$c"; do wait "$pid"; done
     cmp "$tmp"/tasks1/program-* "$tmp"/tasks2/program-*
-    refused closed C0712 "Apple ld did not link the generated object" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/closed" "$cases/tasks.c"
+    refused closed "$absent_code" "$absent" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/closed" "$cases/tasks.c"
+}
+
+# A release and a checked program, each from two places. The second ends at a
+# failed check, which it names.
+part_rebuilt() {
+    again() {
+        "$program" build plain 0 "$tmp/$1-first" < "$cases/$1.c" > "$tmp/$1-first.out" & a=$!
+        "$program" build plain 0 "$tmp/$1 in a different location" < "$cases/$1.c" > "$tmp/$1-other.out" || { cat "$tmp/$1-other.out" >&2; fail "$1 failed"; }
+        wait "$a"
+        made=$(sed -n 1p "$tmp/$1-other.out")
+        cmp "$(sed -n 1p "$tmp/$1-first.out")" "$made"
+        same "$(sed -n 2p "$tmp/$1-first.out")" "$(sed -n 2p "$tmp/$1-other.out")" "$1: its digest"
+        same "$(digest artifact < "$made")" "$(sed -n 2p "$tmp/$1-other.out")" "$1: its digest"
+        status=0
+        "$made" > "$tmp/$1.said" 2> "$tmp/$1.err" || status=$?
+        same "$2" "$status" "$1: its status"
+        printf -- "$3" | cmp - "$tmp/$1.said"
+        printf -- "$4" | cmp - "$tmp/$1.err"
+    }
+    again console 0 '-9223372036854775808\n-1\n0\n9223372036854775807\n0\n1\n18446744073709551615\nfalsetrue\0007"\\%%\r\303\251\377\0009' ''
+    again bounds 101 before 'main::main#s2.bounds.1 <generated>\n'
+}
+
+# The program of a test suite runs the case whose number is its only
+# argument.
+part_selectors() {
+    "$program" build plain 0 "$tmp/suite" < "$cases/selectors.c" > "$tmp/suite.out" || { cat "$tmp/suite.out" >&2; fail "the suite failed"; }
+    suite=$(sed -n 1p "$tmp/suite.out")
+    chosen() {
+        status=0
+        "$suite" "$1" > "$tmp/suite.said" 2> "$tmp/suite.err" || status=$?
+        same "$2" "$status" "the status of case $1"
+        same "$3" "$(cat "$tmp/suite.said")" "the output of case $1"
+        [ ! -s "$tmp/suite.err" ] || fail "case $1 wrote an error"
+    }
+    chosen 0 0 one
+    chosen 1 0 two
+    chosen 2 2 ""
+    chosen bad 2 ""
+}
+
+# A program has only the listed functions of the C library, also where a
+# release links all of it.
+part_libc() {
+    denied() {
+        printf '%s\n' "$2" > "$tmp/libc-$1.c"
+        refused "libc-$1" C0713 "$outside" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/libc" "$tmp/libc-$1.c"
+    }
+    mkdir "$tmp/libc"
+    denied system '#include <stdlib.h>
+int main(void) { return system("true"); }'
+    denied fopen '#include <stdio.h>
+int main(void) { return fopen("unexpected", "r") == 0; }'
+    same "" "$(find "$tmp/libc" -mindepth 1)" "files left by refused builds"
+    printf '#include <stdio.h>\nint main(void) { return fputs("hello", stdout) < 0; }\n' | "$program" build plain 0 "$tmp/libc" > "$tmp/libc.out" || { cat "$tmp/libc.out" >&2; fail "fputs was refused"; }
+    same hello "$("$(sed -n 1p "$tmp/libc.out")")" "the output"
+}
+
+# The runtime opens a directory only when no link stands at its end. The
+# numbers in the case are those of Linux.
+part_directory() {
+    source=$tmp/directory.c
+    if [ "$system" = Darwin ]; then sed 's/ELOOP = 40/ELOOP = 62/' "$cases/directory.c" > "$source"; else cp "$cases/directory.c" "$source"; fi
+    "$program" measure plain 0 > "$tmp/alone.json" & a=$!
+    "$program" measure release 1 > "$tmp/served.json"
+    wait "$a"
+    one=$(recipe "$tmp/alone.json") two=$(recipe "$tmp/served.json")
+    same 71,71 "${#one},${#two}" "the lengths of two recipe digests"
+    [ "$one" != "$two" ] || fail "the runtime does not change the recipe"
+    id=$(sed -n '1s/.*"id":"\(cc-[^"]*\)\/1".*/\1/p' "$tmp/alone.json")
+    grep -qF "\"id\":\"$id/2\"" "$tmp/served.json" || fail "the recipe with the runtime is not $id/2"
+    refused unserved "$absent_code" "$absent" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/unserved" "$source"
+    "$program" build release 1 "$tmp/served1" < "$source" > "$tmp/served1.out" & a=$!
+    "$program" build release 1 "$tmp/served2" < "$source" > "$tmp/served2.out" || { cat "$tmp/served2.out" >&2; fail "the build failed"; }
+    wait "$a"
+    made=$(sed -n 1p "$tmp/served1.out")
+    other=$(sed -n 1p "$tmp/served2.out")
+    cmp "$made" "$other"
+    same "$(digest artifact < "$made")" "$(sed -n 2p "$tmp/served1.out")" "its digest"
+    mkdir "$tmp/folder"
+    ln -s "$tmp/folder" "$tmp/folder-link"
+    status=0
+    "$made" "$tmp/folder" "$tmp/folder-link" "$other" || status=$?
+    same 0 "$status" "the status of the directory program"
+}
+
+# The Windows recipes make the same program twice, link none that calls
+# another function, and leave nothing behind then.
+part_windows_images() {
+    cat > "$tmp/image.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+int main(void) { volatile uint8_t scratch[8192];
+for (size_t i = 0; i < sizeof scratch; ++i) scratch[i] = (uint8_t)i;
+return scratch[8191] != 255 || fwrite("hello", 1, 5, stdout) != 5; }
+EOF
+    printf 'extern int system(const char *);\nint main(void) { return system("true"); }\n' > "$tmp/image-denied.c"
+    for target in 3 4; do
+        mkdir "$tmp/image$target"
+        refused "image-denied$target" C0713 "generated COFF object references an unsupported external symbol" \
+            sh -c '"$1" windows 0 "$2" "$3" < "$4"' sh "$program" "$target" "$tmp/image$target" "$tmp/image-denied.c"
+        same "" "$(find "$tmp/image$target" -mindepth 1)" "files left by a refused build"
+        twice "image$target" 0 "$target" "$tmp/image.c"
+        case $target in 3) machine=64aa ;; 4) machine=6486 ;; esac
+        # The header of the image is at the offset that byte 60 gives.
+        header=$(od -An -tu4 -j60 -N4 "$made" | tr -d ' ')
+        same "50450000$machine" "$(od -An -v -tx1 -j"$header" -N6 "$made" | tr -d ' \n')" "the signature and processor"
+        [ "$system" != Windows ] || [ "$target" != "$(windows_target)" ] || same hello "$("$made")" "the output"
+    done
+}
+# twice LABEL NEEDS TARGET FILE.c : two equal programs, one of them $made
+twice() {
+    "$program" windows "$2" "$3" "$tmp/$1-one" < "$4" > "$tmp/$1-one.out" & a=$!
+    "$program" windows "$2" "$3" "$tmp/$1-two" < "$4" > "$tmp/$1-two.out" || { cat "$tmp/$1-two.out" >&2; fail "$1 failed"; }
+    wait "$a"
+    made=$(sed -n 1p "$tmp/$1-one.out")
+    cmp "$made" "$(sed -n 1p "$tmp/$1-two.out")"
+    same "$(sed -n 2p "$tmp/$1-one.out")" "$(sed -n 2p "$tmp/$1-two.out")" "$1: its digest"
+    same "$(digest artifact < "$made")" "$(sed -n 2p "$tmp/$1-one.out")" "$1: its digest"
+}
+# The number of the Windows target that runs this.
+windows_target() { if "$program" measure plain 0 | grep -qF '"target":"aarch64-'; then echo 3; else echo 4; fi; }
+
+# The client of the services in C, which has macros, so it goes to the tools
+# as it is. It tests tasks, files, the environment and TCP.
+part_windows_services() {
+    runtime=crates/makoto-cgen/tests/runtime
+    { cat crates/makoto-cgen/src/rt_abi.h; printf '\nstatic int tcp_test(void);\n'; cat "$runtime/windows-services.c"; echo; cat "$runtime/windows-net.h"; echo; } > "$tmp/client.c"
+    printf 'extern int CreateThread(void); int main(void) {return CreateThread();}\n' > "$tmp/direct.c"
+    targets="3 4"
+    if [ "$system" = Windows ]; then targets=$(windows_target); else echo "recipe/check.sh: the client of the services is built and not started here" >&2; fi
+    for target in $targets; do
+        "$program" windows 0 "$target" > "$tmp/image-alone$target"
+        "$program" windows 1 "$target" > "$tmp/image-served$target"
+        [ "$(recipe "$tmp/image-alone$target")" != "$(recipe "$tmp/image-served$target")" ] || fail "the services do not change the recipe"
+        "$program" screen < "$tmp/direct.c"
+        refused "direct$target" C0713 "generated COFF object references an unsupported external symbol" \
+            sh -c '"$1" windows 1 "$2" "$3" < "$4"' sh "$program" "$target" "$tmp/direct$target" "$tmp/direct.c"
+        twice "client$target" 1 "$target" "$tmp/client.c"
+        if [ "$system" = Windows ]; then (cd "$tmp" && TRIAL=value "$made" "two args") || fail "the client failed"; fi
+    done
+}
+
+# An installation of Xcode behind a link is used under the name of the link,
+# and is the same recipe. The program from the placed copies looks for Xcode
+# below its own directory.
+part_xcode_link() {
+    mkdir -p "$standins/Applications"
+    rm -f "$standins/Applications/Xcode.app"
+    ln -s /Applications/Xcode.app "$standins/Applications/Xcode.app"
+    "$program" measure plain 0 > "$tmp/direct.json" & a=$!
+    "$placed" measure plain 0 > "$tmp/linked.json" || { cat "$tmp/linked.json" >&2; fail "the linked Xcode was refused"; }
+    wait "$a"
+    grep -qF "\"resource\":\"$standins/Applications/Xcode.app/" "$tmp/linked.json" || fail "the compiler's directory lost the name of the link"
+    sed "s#$standins/Applications/#/Applications/#g" "$tmp/linked.json" | cmp - "$tmp/direct.json"
+    "$program" build plain 0 "$tmp/direct" < "$cases/plain.c" > "$tmp/direct.out" & a=$!
+    "$placed" build plain 0 "$tmp/linked" < "$cases/plain.c" > "$tmp/linked.out" || { cat "$tmp/linked.out" >&2; fail "the build with the linked Xcode failed"; }
+    wait "$a"
+    cmp "$(sed -n 1p "$tmp/direct.out")" "$(sed -n 1p "$tmp/linked.out")"
+    rm -f "$standins/Applications/Xcode.app"
 }
 
 # Copies, moves and zeroing that the compiler may turn into calls. Neither
@@ -520,12 +704,14 @@ relock_all() {
     printf '{"files":{%s},%s' "$files" "$rest" > "$1/provider.lock"
 }
 
-parts="units screen windows_lists provider"
-if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && [ -x "$usr/bin/clang" ]; then
-    parts="$parts identity plain wide runtime tasks signed headers archives address thread refusals release_provider"
+parts="units screen windows_lists"
+if [ "$system" = Windows ]; then parts="$parts selectors windows_images windows_services"; else parts="$parts provider"; fi
+if [ "$system-$(uname -m)" = Darwin-arm64 ] && [ -x "$usr/bin/clang" ]; then
+    parts="$parts identity plain wide rebuilt selectors libc runtime tasks directory signed headers archives address thread refusals release_provider xcode_link"
 else echo "recipe/check.sh: no macOS recipe on this host" >&2; fi
 [ "$#" -eq 0 ] || parts=$*
 standins=$(cat "$tests.root")
+placed=$(dirname "$tests")/placed-recipe
 env -u MAKOTO_BLST_PREFIX MAKOTO_UNIX_CRYPTO="$standins/unix-crypto" "$tests"
 for part in $parts; do
     ( set -eu; "part_$part" ) > "$tmp/$part.log" 2>&1 &

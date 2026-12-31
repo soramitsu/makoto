@@ -54,7 +54,7 @@ rebuild the canonical bytes and compare both digests with the published
 list. The [0.2 checks](core/services-check.sh) exercise omitted defaults,
 payloads, effects, intrinsics and new executable and specification nodes.
 Both profiles must agree on all eight old images.
-The [source check](../crates/kamotsu/tests/core_golden.rs)
+The [source check](package-tests/core-golden.sh)
 is separate. A stored image cannot establish how a compiler lowered
 the source or whether its obligations hold.
 

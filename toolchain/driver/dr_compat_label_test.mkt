@@ -1,0 +1,45 @@
+// The label of a pair of versions, which `update --preview` shows.
+//   dr_compat_label_test OLD NEW DIRECTORY
+// OLD and NEW are the directories of the versions, and DIRECTORY holds the
+// certificates. The answer is one line, `LABEL CERTIFICATE REASON` with `-`
+// for what is not there, or `refused` and the reason.
+use cert_text::copy;
+use cmd_graph::Loaded;
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let mut words = [0u8; 4096];
+    let n = os_arg(i, &mut words);
+    if n < 0 { return vec_new(); }
+    copy(&words[0..n as usize])
+}
+
+fn loaded(r: &mut cmd_report::Reporter, dir: &[u8], t: &mut Loaded) -> bool uses alloc, env, fs, io, time {
+    let mut list = diag::diagnostics();
+    if cmd_frozen::freeze(&dir, b"", &mut t, &mut list) { return true; }
+    let none = diag::sources();
+    cmd_report::diagnostics(&mut r, &list, &none);
+    false
+}
+
+fn shown(words: &[u8]) uses alloc, io { print_bytes(b" "); if words.len() == 0 { print_bytes(b"-"); } else { print_bytes(&words); } }
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { return 3; }
+    let mut r = cmd_report::reporter(false, false);
+    let from = argument(1);
+    let to = argument(2);
+    let dir = argument(3);
+    let mut a = cmd_graph::loaded();
+    let mut b = cmd_graph::loaded();
+    if !loaded(&mut r, &from, &mut a) || !loaded(&mut r, &to, &mut b) { return 1; }
+    let mut l = dr_compat::Label { label: vec_new(), certificate: vec_new(), reason: vec_new() };
+    let wrong = dr_compat::label(&mut r, &mut a, &mut b, &dir, &carried, &mut l);
+    if wrong.len() > 0 { print_bytes(b"refused: "); print_bytes(&wrong); print_bytes(b"\n"); return 1; }
+    print_bytes(&l.label);
+    shown(&l.certificate);
+    shown(&l.reason);
+    print_bytes(b"\n");
+    0
+}

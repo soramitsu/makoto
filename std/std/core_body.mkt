@@ -1,0 +1,123 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+
+fn project(out: &mut Writer, doc: &[u8], block: usize, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let statements = array_offsets(&doc,block)?;
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let stmt = statements[i];
+        let fields = member_offsets(&doc,stmt)?;
+        let kind = field(&doc,stmt,b"kind");
+        if fields.len() != 3 || kind >= doc.len() || field(&doc,stmt,b"site") >= doc.len()
+            || field(&doc,stmt,b"span") >= doc.len() { return None; }
+        if field(&doc,kind,b"Ghost") < doc.len() { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        let branch = field(&doc,kind,b"If");
+        let loop_op = field(&doc,kind,b"While");
+        let switch = field(&doc,kind,b"Switch");
+        if switch < doc.len() {
+            // Replace only each arm's body and keep the scrutinee and
+            // every pattern, including binding names, exactly as encoded.
+            let arms = array_offsets(&doc,field(&doc,switch,b"arms"))?;
+            let mut cursor = kind;
+            for j in 0usize..arms.len() {
+                if j >= arms.len() { return None; }
+                let pos = field(&doc,arms[j],b"body");
+                if pos >= doc.len() || cursor > pos { return None; }
+                put(&mut out,&doc[cursor..pos]);
+                project(&mut out,&doc,pos,depth-1)?;
+                cursor = end(&doc,pos);
+            }
+            let limit = end(&doc,kind);
+            if cursor > limit || limit > doc.len() { return None; }
+            put(&mut out,&doc[cursor..limit]);
+        } else if branch < doc.len() || loop_op < doc.len() {
+            let looped = loop_op < doc.len();
+            let op = if looped { loop_op } else { branch };
+            let parts = member_offsets(&doc,op)?;
+            let head = if looped { field(&doc,op,b"head") } else { field(&doc,op,b"then_block") };
+            let body = if looped { field(&doc,op,b"body") } else { field(&doc,op,b"else_block") };
+            let inv = field(&doc,op,b"invariants");
+            let decr = field(&doc,op,b"decreases");
+            if head >= doc.len() || body >= doc.len()
+                || (looped && (inv >= doc.len() || decr >= doc.len())) { return None; }
+            if looped { put(&mut out,b"{\"While\":{"); } else { put(&mut out,b"{\"If\":{"); }
+            let mut separator = false;
+            for j in 0usize..parts.len() {
+                if j >= parts.len() { return None; }
+                let key = parts[j].key;
+                let value = parts[j].value;
+                if looped && (value == inv || value == decr) { continue; }
+                if separator { put(&mut out,b","); }
+                separator = true;
+                if key >= value || value >= doc.len() { return None; }
+                put(&mut out,&doc[key..value]);
+                if value == head || value == body {
+                    project(&mut out,&doc,value,depth-1)?;
+                } else {
+                    put_json(&mut out,&doc,value)?;
+                }
+            }
+            put(&mut out,b"}}");
+        } else {
+            put_json(&mut out,&doc,kind)?;
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn executable(doc: &[u8], block: usize) -> Option<Vec<u8>> {
+    let sites = std::core_sites::scan(&doc,block)?;
+    let mut out = writer();
+    project(&mut out,&doc,block,256)?;
+    let bytes = finish(out)?;
+    if block >= doc.len() || bytes.len() < 2 || bytes.len() > doc.len()
+        || (bytes.len() == 2) != (sites.statements.len() == 0) { return None; }
+    Some(bytes)
+}
+
+pub fn same(a: &[u8], first: usize, b: &[u8], second: usize) -> Option<bool> {
+    let left = executable(&a,first)?;
+    let right = executable(&b,second)?;
+    Some(std::bytes::equal(&left,&right))
+}
+
+fn attribute(a: &[u8], x: usize, b: &[u8], y: usize, key: &[u8]) -> Option<bool> {
+    let left = field(&a,x,&key);
+    let right = field(&b,y,&key);
+    if left >= a.len() || right >= b.len() { return None; }
+    Some(same_encoded(&a,left,&b,right))
+}
+
+pub fn same_locals(a: &[u8], first: usize, b: &[u8], second: usize, named: usize) -> Option<bool> {
+    if first >= a.len() || second >= b.len() { return None; }
+    let left = array_offsets(&a,field(&a,first,b"locals"))?;
+    let right = array_offsets(&b,field(&b,second,b"locals"))?;
+    if named > left.len() || named > right.len() { return None; }
+    if left.len() != right.len() { return Some(false); }
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let x = left[i];
+        let y = right[i];
+        if !attribute(&a,x,&b,y,b"ty")? || !attribute(&a,x,&b,y,b"mutable")?
+            || !attribute(&a,x,&b,y,b"ghost")? || (i < named && !attribute(&a,x,&b,y,b"origin")?) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}

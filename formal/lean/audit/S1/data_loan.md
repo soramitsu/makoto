@@ -9,8 +9,8 @@ cover slices and ranges, which have [their own packet](data_slice.md).
 
 ## What a loan does
 
-The machine follows `bind_args` and the write-back in
-`crates/makoto-interp/src/exec.rs`.
+The machine follows `bind` and the write-back of `complete` in
+`toolchain/interp/int_exec.mkt`.
 
 * `Arg::Shared` lends the value at a place. The callee can read it and cannot
   move or change it. The box identities still belong to the caller. The
@@ -30,7 +30,7 @@ The machine follows `bind_args` and the write-back in
 
 `l[i]` and `l[j]` are different places if `i ≠ j`. Core does not decide this.
 Ukehi emits a goal of the class `disjoint` for it, in `disjoint` of
-`crates/ukehi/src/symex.rs`. For each pair of loans of one local with an
+`toolchain/obligations/ob_call.mkt`. For each pair of loans of one local with an
 exclusive one it looks at the first projection where the paths differ.
 
 | First difference | Ukehi | Here |

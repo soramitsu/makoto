@@ -1,0 +1,127 @@
+/// Match an Ofuda's exact artifact metadata and Core identity against
+/// the named bytes. Require a canonical UTF-8 JSON object with integer
+/// numeric tokens. This checks the two domain-separated digests, name
+/// and byte count. The caller must verify proofs and source identity
+/// separately. Return false for malformed input or allocation failure.
+pub fn matches_core(manifest: &[u8], name: &[u8], data: &[u8]) -> bool
+    uses alloc
+    ensures result ==> manifest.len() > 0 && name.len() > 0 && data.len() > 0;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":2,\"digest\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\"},\"core\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"}",
+    b"demo",b"{}") admits true;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":2,\"digest\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\"},\"core\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"}",
+    b"other",b"{}") admits false;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":1,\"digest\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\"},\"core\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"}",
+    b"demo",b"{}") admits false;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":2,\"digest\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"},\"core\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"}",
+    b"demo",b"{}") admits false;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":2,\"digest\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\"},\"core\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\"}",
+    b"demo",b"{}") admits false;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":2,\"digest\":\"sha256:f2ff5c3e109cee76cd68d7e210c191b79f15f334a399b4efc780cbc53e289188\",\"other\":0},\"core\":\"sha256:baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4\"}",
+    b"demo",b"{}") admits false;
+
+example matches_core(
+    b"{\"artifact\":{\"name\":\"demo\",\"size\":3,\"digest\":\"sha256:93ae17f4c2c471a2282c3ca258d71ded6c0089ea69d38355e3c9bfb94c6ac65d\"},\"core\":\"sha256:45466c5f4fe3979daa0e3daff58eb266f2d194faa91bce920efe4b8e414d3dbe\"}",
+    b"demo",b"{ }") admits false;
+example matches_core(b"",b"foo",b"{}") forbids true;
+
+/// Match a successful Kamotsu verifier's JSON Lines output to the original
+/// Ofuda bytes and expected kernel name. Require exactly one verify event
+/// and, when reviewed is true, a positive review confirmation. Return false
+/// on malformed input or allocation failure. The caller must run the
+/// matching verifier and check its exit status. This only checks its report.
+pub fn accepted_verification(manifest: &[u8], events: &[u8], kernel: &[u8], reviewed: bool) -> bool
+    uses alloc
+    ensures result ==> manifest.len() > 0 && events.len() > 0 && kernel.len() > 0;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"k",false) admits true;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"diagnostic\"}\n{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\",\"reviewed\":true}\n",
+    b"k",true) admits true;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"k",true) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\",\"reviewed\":1}\n",
+    b"k",true) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\",\"reviewed\":false}\n",
+    b"k",false) admits true;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"k",false) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}\n",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"k",false) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"rejected\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"k",false) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"diagnostic\"}\n",
+    b"k",false) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\n",
+    b"other",false) admits false;
+
+example accepted_verification(
+    b"{\"toolchain\":{\"kernel\":{\"name\":\"k\"}}}",
+    b"{\"kind\":\"verify\",\"outcome\":\"accepted\",\"ofuda\":\"sha256:3603d5c29224639ae9aa3a33ed9a0f82a56bb3f16559c3a4d9852fe71dc8aa25\"}\ninvalid\n",
+    b"k",false) admits false;
+
+example accepted_verification(b"",b"",b"k",false) forbids true;
+
+/// Regenerate an Ofuda sources object from a trusted map of relative
+/// paths to roles. Sort by path and hash the exact files and canonical
+/// list with the source and source-tree domains. Reject duplicate paths,
+/// unknown roles and files larger than limit. Use a private directory
+/// with no symlinks in parent components. Check any additional files
+/// separately, since this reads just the named files.
+pub fn source_tree(root: &[u8], roles: &[u8], limit: usize) -> Option<Vec<u8>>
+    uses alloc,fs
+    ensures match result {
+        Some(data) => root.len() > 0 && roles.len() >= 2 && data.len() > 0,
+        None => true,
+    };
+
+example source_tree(b"",b"{}",10) admits None;
+example source_tree(b".",b"[]",10) admits None;
+example source_tree(b".",b"{\"../x\":\"proof\"}",10) admits None;
+example source_tree(b".",b"{\"x\":\"test\"}",10) admits None;
+example source_tree(b".",b"{\"x\":\"script\",\"x\":\"spec\"}",10) admits None;
+example source_tree(b".",b"{}",0) admits Some([
+    123,34,102,105,108,101,115,34,58,91,93,44,34,116,114,101,101,34,58,34,115,104,97,50,53,54,58,49,54,57,51,
+    52,100,52,102,56,49,53,52,97,101,99,55,53,57,48,51,99,53,55,102,54,51,98,52,53,102,51,48,53,57,50,
+    100,51,56,57,54,98,51,101,102,52,56,100,98,57,57,53,102,99,53,54,50,56,100,99,100,49,99,55,98,34,125]);
+example source_tree(b"",b"{}",0) forbids Some([]);

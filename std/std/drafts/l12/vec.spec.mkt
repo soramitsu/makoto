@@ -1,0 +1,84 @@
+// std::vec: the methods of `Vec<T>` over the heap intrinsics (01 §8.9, plan §1.9).
+//
+// In specifications a `Vec<T>` is the sequence `v@: Seq<T>` together with `capacity(v)`,
+// with `len <= capacity` (02 §11.1, 04 §9.2). Every contract below is an equation over
+// `push`, `concat`, `update` and `subrange` of the views (plan L12 authoring rule: no `∀`
+// in a frame fact). Allocating methods return `Err(AllocError {})` and leave the vector
+// unchanged on failure (D-173). An element moved into a failing call is dropped.
+//
+// `len()` is built in for `Vec` as for slices (01 §8.9); indexing `v[i]` reads an element,
+// and `&mut v[i]` lends one (01 §8.10).
+//
+// Waiting on: F2a generics and generic impls (L3); F3a `Vec`, drops (L4); F1a `match`,
+// payload enums (L2); F1b element loans for `set` / `replace` (L2). Proofs: list
+// set/splice length and read-over-write (L8, plan §4.4 row "Vec, String, Box").
+
+use intrinsics::seq_reverse;
+
+/// `x` occurs in `s`.
+pub spec fn seq_contains<T>(s: Seq<T>, x: T) -> bool {
+    exists |i in 0..s.len()| s[i] == x
+}
+
+/// `n` copies of `x`. Countdown recursion with step 1 (A3 §1).
+pub spec fn seq_repeat<T>(x: T, n: int) -> Seq<T>
+    decreases n
+{
+    if n <= 0 { Seq::empty() } else { seq_repeat(x, n - 1).push(x) }
+}
+
+// Examples at `u8` and `u64` (two instances, plan L12 gate). A `Vec` argument or outcome is
+// written as an array literal for its `Seq` view. SPEC-QUESTION: how an example states a
+// capacity (02 §10.2 predates `capacity(v)`); the examples below avoid stating one except
+// through `try_with_capacity`, whose outcome capacity is left to the contract.
+example Vec::new() == [];
+example Vec::new() != [0u8];
+example Vec::try_with_capacity(4) == Ok([]);
+example Vec::try_with_capacity(4) != Ok([0u8]);
+example Vec::is_empty([0u8; 0]) == true;
+example Vec::is_empty([1u8]) != true;
+example Vec::try_push([1u8] => [1u8, 2u8], 2u8) == Ok(());
+example Vec::try_push([1u8] => [1u8], 2u8) != Ok(());
+example Vec::try_push([1u64] => [1u64], 2u64) == Err(AllocError {});
+example Vec::try_push([1u64] => [2u64], 2u64) != Err(AllocError {});
+example Vec::pop([1u8, 2u8] => [1u8]) == Some(2u8);
+example Vec::pop([1u8, 2u8] => [1u8]) != Some(1u8);
+example Vec::pop([0u64; 0] => [0u64; 0]) == None;
+example Vec::try_insert([1u8, 3u8] => [1u8, 2u8, 3u8], 1, 2u8) == Ok(());
+example Vec::try_insert([1u8, 3u8] => [2u8, 1u8, 3u8], 1, 2u8) != Ok(());
+example Vec::remove([1u8, 2u8, 3u8] => [1u8, 3u8], 1) == 2u8;
+example Vec::remove([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != 2u8;
+example Vec::swap_remove([1u8, 2u8, 3u8] => [1u8, 3u8], 1) == 2u8;
+example Vec::swap_remove([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != 2u8;
+example Vec::truncate([1u8, 2u8, 3u8] => [1u8], 1);
+example Vec::truncate([1u8, 2u8, 3u8] => [1u8, 2u8], 1) != ();
+example Vec::clear([1u8, 2u8] => [0u8; 0]);
+example Vec::clear([1u8, 2u8] => [1u8]) != ();
+example Vec::swap([1u8, 2u8, 3u8] => [3u8, 2u8, 1u8], 0, 2);
+example Vec::swap([1u8, 2u8, 3u8] => [1u8, 2u8, 3u8], 0, 2) != ();
+example Vec::reverse([1u8, 2u8, 3u8] => [3u8, 2u8, 1u8]);
+example Vec::reverse([1u8, 2u8, 3u8] => [1u8, 2u8, 3u8]) != ();
+example Vec::set([1u8, 2u8] => [1u8, 9u8], 1, 9u8);
+example Vec::set([1u8, 2u8] => [1u8, 2u8], 1, 9u8) != ();
+example Vec::replace([1u8, 2u8] => [1u8, 9u8], 1, 9u8) == 2u8;
+example Vec::replace([1u8, 2u8] => [1u8, 9u8], 1, 9u8) != 9u8;
+example Vec::try_append([1u8] => [1u8, 2u8, 3u8], [2u8, 3u8] => [0u8; 0]) == Ok(());
+example Vec::try_append([1u8] => [1u8, 2u8, 3u8], [2u8, 3u8] => [2u8, 3u8]) != Ok(());
+example Vec::get([5u8, 6u8], 1) == Some(6u8);
+example Vec::get([5u8, 6u8], 2) != Some(6u8);
+example Vec::last([5u64, 6u64]) == Some(6u64);
+example Vec::last([5u64, 6u64]) != Some(5u64);
+example Vec::try_extend_from_slice([1u8] => [1u8, 2u8], [2u8]) == Ok(());
+example Vec::try_extend_from_slice([1u8] => [1u8], [2u8]) != Ok(());
+example Vec::try_from_slice([1u8, 2u8]) == Ok([1u8, 2u8]);
+example Vec::try_from_slice([1u8, 2u8]) != Ok([2u8, 1u8]);
+example Vec::try_filled(7u8, 2) == Ok([7u8, 7u8]);
+example Vec::try_filled(7u8, 2) != Ok([7u8]);
+example Vec::contains([1u8, 2u8], 2u8) == true;
+example Vec::contains([1u8, 2u8], 3u8) != true;
+example Vec::eq([1u8, 2u8], [1u8, 2u8]) == true;
+example Vec::eq([1u8, 2u8], [2u8, 1u8]) != true;
+example Vec::try_clone([1u64, 2u64]) == Ok([1u64, 2u64]);
+example Vec::try_clone([1u64, 2u64]) != Ok([1u64]);
+// `capacity`, `try_reserve` and `push_within_capacity` state capacities; their examples
+// wait on the SPEC-QUESTION above (std/WAITING.md).

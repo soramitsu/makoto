@@ -106,7 +106,7 @@ with an existing archive, use its exact producing toolchain. The archives of
 the Rust compiler need the driver of their own revision.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 export MAKOTO_SEED="$PWD/target/toolchain/makoto-seed"
 compiler=$(mktemp -d)
 git archive HEAD | tar -x -C "$compiler"

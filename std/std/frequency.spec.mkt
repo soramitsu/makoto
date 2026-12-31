@@ -1,0 +1,50 @@
+/// One exact byte key and its multiplicity. For a small number of
+/// distinct keys, start with an empty vector and call record for every
+/// observation. Entries retain their order of first occurrence.
+pub struct Entry {
+    pub key: Vec<u8>,
+    pub count: u64,
+}
+
+/// Return the first matching multiplicity, or zero for an absent key.
+/// Keys need not be valid text. Lookup is linear in the number of entries.
+pub fn frequency(entries: &[Entry], key: &[u8]) -> u64
+    ensures entries.len() == 0 ==> result == 0;
+
+example frequency([],b"x") == 0;
+example frequency([Entry { key:[0,255],count:7 }],[0,255]) == 7;
+example frequency([Entry { key:[0,255],count:7 }],[0]) == 0;
+example frequency([],b"x") != 1;
+
+/// Increment the first matching entry or append a new key with count
+/// one. Return the new count. Overflow or allocation failure leaves the
+/// logical contents unchanged.
+pub fn record(entries: &mut Vec<Entry>, key: &[u8]) -> Option<u64> uses alloc
+    ensures match result {
+        Some(n) => n > 0,
+        None => entries.len() == old(entries).len(),
+    };
+
+example record([] => [Entry { key:[],count:1 }],b"") admits Some(1);
+example record([Entry { key:[97],count:3 }] => [Entry { key:[97],count:4 }],b"a") admits Some(4);
+example record([Entry { key:[97],count:3 }] =>
+    [Entry { key:[97],count:3 },Entry { key:[97,98],count:1 }],b"ab") admits Some(1);
+example record([Entry { key:[255],count:18446744073709551615 }] =>
+    [Entry { key:[255],count:18446744073709551615 }],[255]) admits None;
+example record([] => [],b"x") forbids Some(0);
+
+/// Add an observed multiplicity, inserting a previously unseen key even
+/// when amount is zero. Return the new total. Fail without changing the
+/// entries on overflow or failed allocation.
+pub fn add(entries: &mut Vec<Entry>, key: &[u8], amount: u64) -> Option<u64> uses alloc
+    ensures match result {
+        Some(n) => n >= amount,
+        None => entries.len() == old(entries).len(),
+    };
+
+example add([] => [Entry { key:[97],count:0 }],b"a",0) admits Some(0);
+example add([Entry { key:[255],count:8 }] =>
+    [Entry { key:[255],count:23 }],[255],15) admits Some(23);
+example add([Entry { key:[],count:1 }] =>
+    [Entry { key:[],count:1 }],b"",18446744073709551615) admits None;
+example add([] => [],b"x",5) forbids Some(4);

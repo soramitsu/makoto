@@ -1,0 +1,103 @@
+/// Return the distinct paths in a line list, sorted one slash-separated
+/// component at a time. A path precedes its descendants. Use normalized
+/// names for filesystem comparisons. This does not interpret dot segments
+/// or resolve links. Reject blank entries, NUL and allocation failure.
+pub fn ordered_paths(raw: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(paths) => paths.len() <= raw.len() && (raw.len() == 0 || paths.len() > 0), None => true, };
+
+example ordered_paths(b"") admits Some([]);
+example ordered_paths(b"a!\na/x\na\na/x\n") admits Some([[97],[97,47,120],[97,33]]);
+example ordered_paths(b"b\r\na") admits Some([[97],[98]]);
+example ordered_paths(b"a\n\nb") admits None;
+example ordered_paths([97,0]) admits None;
+example ordered_paths(b"a\n") forbids Some([]);
+
+/// Write a sorted JSON object of SHA-256 hex digests for the regular
+/// files in a line list. Key by full path as given, or just its final
+/// component if basename is set. Apply file_snapshot::digest to each
+/// file with the supplied byte limit. Reject read errors, repeated keys,
+/// invalid UTF-8 keys, empty lines and allocation failures.
+pub fn hashes(files: &[u8], basename: bool, limit: u64) -> Option<Vec<u8>>
+    uses fs,alloc
+    ensures match result { Some(doc) => doc.len() >= 2 && (files.len() == 0 || doc.len() > 2), None => true, };
+
+example hashes(b"",false,0) admits Some([123,125]);
+example hashes(b"\n",true,1) admits None;
+example hashes(b"\n",false,0) forbids Some([123,125]);
+
+/// Hash the regular files of a private directory into a sorted JSON
+/// object keyed by their relative paths. Use the traversal budgets of
+/// file_tree::files and the per-file limit of file_snapshot::digest.
+/// No filename delimiters are needed. Reject invalid UTF-8, links and
+/// incomplete reads. The caller keeps the tree private during traversal.
+pub fn tree(root: &[u8], entries: usize, depth: usize, bytes_per_file: u64) -> Option<Vec<u8>>
+    uses fs,alloc
+    ensures match result {
+        Some(doc) => root.len() > 0 && depth <= 128 && doc.len() >= 2,
+        None => true,
+    };
+
+example tree(b"",0,0,0) admits None;
+example tree(b".",1,129,100) admits None;
+example tree(b"",1,1,10) forbids Some([123,125]);
+
+/// Check a JSON object of normalized relative paths and lowercase SHA-256
+/// digests. Reject duplicate keys and read failures. Require bare filenames
+/// when flat is true. Each named file must fit the given byte limit. Extra
+/// files are ignored. The caller supplies a private tree with no directory
+/// symlinks and authenticates the manifest separately.
+pub fn verify(root: &[u8], manifest: &[u8], flat: bool, limit: u64) -> bool
+    uses fs,alloc
+    ensures !result || root.len() > 0;
+
+example verify(b".",b"{}",true,0) admits true;
+example verify(b".",b"[]",true,0) admits false;
+example verify(b"",b"{}",false,1) forbids true;
+example verify(b".",b"{\"a/b\":\"\"}",true,4) admits false;
+example verify(b".",b"{\"../a\":\"x\"}",false,4) admits false;
+example verify(b".",b"{\"a\":\"x\",\"a\":\"y\"}",false,4) admits false;
+example verify(b".",b"{\"x\":0}",false,4) admits false;
+
+/// Parse SHA256SUMS lines with a lowercase digest, two spaces and an
+/// unescaped UTF-8 relative filename. Preserve spaces in names. Accept
+/// LF, CRLF or CR, including a final unterminated line. Reject duplicate
+/// paths, non-normal paths, blank lines and malformed digests. Return
+/// the same sorted JSON path map as tree without accessing the filesystem.
+pub fn sha256sums(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(doc) => doc.len() >= 2 && (text.len() == 0 || doc.len() > 2),
+        None => true,
+    };
+
+example sha256sums(b"") admits Some([123,125]);
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a b\r\n") admits Some([
+    123, 34, 97, 32, 98, 34, 58, 34, 101, 51, 98, 48, 99, 52, 52,
+    50, 57, 56, 102, 99, 49, 99, 49, 52, 57, 97, 102, 98, 102, 52,
+    99, 56, 57, 57, 54, 102, 98, 57, 50, 52, 50, 55, 97, 101, 52,
+    49, 101, 52, 54, 52, 57, 98, 57, 51, 52, 99, 97, 52, 57, 53,
+    57, 57, 49, 98, 55, 56, 53, 50, 98, 56, 53, 53, 34, 125
+]);
+example sha256sums(b"00  a\n") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *a") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ../a") admits None;
+example sha256sums(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a") admits None;
+example sha256sums(b"\n") forbids Some([123,125]);
+
+/// Return a JSON array of [relative path, lowercase hex] pairs sorted by
+/// the UTF-8 bytes of each path. Preserve all content bytes, including
+/// line endings and empty files. Reject duplicate or non-normal names,
+/// non-regular files and reads exceeding the per-file byte limit.
+/// Keep the directory tree private while reading. file_snapshot rejects
+/// links in the final component and checks each file independently.
+pub fn hex_rows(root: &[u8], paths: &Vec<Vec<u8>>, limit: usize) -> Option<Vec<u8>>
+    uses alloc,fs
+    ensures match result { Some(rows) => root.len() > 0 && rows.len() >= 2, None => true, };
+
+example hex_rows(b".", [], 0) admits Some([91,93]);
+example hex_rows(b"", [], 0) admits None;
+example hex_rows(b".", [[97],[97]], 7) admits None;
+example hex_rows(b".", [[46,46,47,97]], 7) admits None;
+example hex_rows(b".", [[47,120]], 7) admits None;
+example hex_rows(b"", [], 7) forbids Some([91,93]);

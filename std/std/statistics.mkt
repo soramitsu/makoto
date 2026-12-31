@@ -1,0 +1,156 @@
+use std::binary64::add;
+use std::binary64::div;
+fn sift(a: &mut [u64], root: usize, n: usize)
+    requires n <= a.len()
+{
+    let mut i = root;
+    while i < n / 2
+        decreases n - i
+    {
+        let mut j = i * 2 + 1;
+        if j >= n {
+            return;
+        }
+        if j + 1 < n && a[j + 1] > a[j] {
+            j += 1;
+        }
+        if a[i] >= a[j] {
+            break;
+        }
+        slice_swap(&mut a, i, j);
+        i = j;
+    }
+}
+
+pub fn sort_u64(a: &mut [u64]) {
+    if a.len() < 2 {
+        return;
+    }
+    let mut i = a.len() / 2;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let size = a.len();
+        sift(&mut a, i, size);
+    }
+    let mut n = a.len();
+    while n > 1
+        invariant n <= a.len()
+        decreases n
+    {
+        n -= 1;
+        slice_swap(&mut a, 0, n);
+        sift(&mut a, 0, n);
+    }
+}
+
+pub fn distinct_u64(values: &mut [u64]) -> usize {
+    if values.len() == 0 { return 0; }
+    sort_u64(&mut values);
+    let mut n = 1usize;
+    let mut i = 1usize;
+    while i < values.len()
+        invariant n >= 1 && n <= i && i <= values.len()
+        decreases values.len()-i
+    {
+        let x = values[i];
+        if values[n-1] != x {
+            values[n] = x;
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn median_bits(values: &mut [u64]) -> Option<u64> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    for i in 0usize..n {
+        if values[i] >= 0x7ff0000000000000 {
+            return None;
+        }
+    }
+    sort_u64(&mut values);
+    let i = n / 2;
+    if i >= values.len() {
+        return None;
+    }
+    let hi = values[i];
+    if n % 2 == 1 || i == 0 {
+        return Some(hi);
+    }
+    let low = values[i - 1];
+    let half = 0x4000000000000000u64;
+    match add(low, hi) {
+        Some(sum) => div(sum, half),
+        None => {
+            let a = div(low, half)?;
+            let b = div(hi, half)?;
+            add(a, b)
+        },
+    }
+}
+
+// Normalize the largest binomial mass to 2^96. Toward the left tail
+// each step multiplies by k/(n-k+1) <= 1. Rounding downward thus loses
+// less than n units at any point, or n*n over either half of the sum.
+fn step(w: u128, k: usize, n: usize) -> u128
+    requires n <= 1000000 && 1 <= k && k <= n / 2
+    requires w <= 79228162514264337593543950336
+    ensures result <= 79228162514264337593543950336
+{
+    let next = w * (k as u128) / ((n - k + 1) as u128);
+    if next > w { w } else { next }
+}
+
+pub fn median_rank95(n: usize) -> usize {
+    if n < 6 || n > 1000000 {
+        return 0;
+    }
+    let unit = 79228162514264337593543950336u128;
+    let mut weight = unit;
+    let mut sum = 0u128;
+    let mut k = n / 2;
+    while k > 0
+        invariant k <= n / 2 && weight <= 79228162514264337593543950336
+        decreases k
+    {
+        weight = step(weight, k, n);
+        if sum > 1000000000000000000000000000000000000 {
+            return 0;
+        }
+        sum += weight;
+        k -= 1;
+    }
+    if sum > 1000000000000000000000000000000000000 {
+        return 0;
+    }
+    let total = 2 * sum + (if n % 2 == 0 { unit } else { 2 * unit });
+    k = n / 2;
+    weight = unit;
+    while k > 0
+        invariant k <= n / 2 && weight <= 79228162514264337593543950336
+        invariant sum <= 1000000000000000000000000000000000000
+        decreases k
+    {
+        // Only return a rank if neither integer rounding bound can
+        // change the decision on the 1/40 tail threshold.
+        if 40 * sum + 40000000000000 <= total {
+            return k;
+        }
+        if 40 * sum <= total + 2000000000000 {
+            return 0;
+        }
+        weight = step(weight, k, n);
+        if weight > sum {
+            return 0;
+        }
+        sum -= weight;
+        k -= 1;
+    }
+    0
+}

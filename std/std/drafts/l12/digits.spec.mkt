@@ -1,0 +1,48 @@
+// std::digits: minimal base-10 ASCII digits of an unsigned integer, the kernel of
+// `fmt::Writer` (01 §8.6) and of `print`-free text output. 0.1 syntax, checked by the 0.1
+// toolchain today (std/WAITING.md). Layout note: a helper module of `fmt` (plan §1.9 lists
+// `fmt` only).
+//
+// The recursion is the `n / d` countdown schema of A3 §1 (measure `x`, call at `x / 10`).
+
+/// The number of digits of `x`.
+pub spec fn dec_len(x: int) -> int
+    requires x >= 0
+    decreases x
+{
+    if x < 10 { 1 } else { 1 + dec_len(x / 10) }
+}
+
+/// The digits of `x`, most significant first, with no leading zero (`0` is `"0"`).
+pub spec fn dec_digits(x: int) -> Seq<u8>
+    requires x >= 0
+    decreases x
+{
+    if x < 10 {
+        Seq::empty().push((48 + x) as u8)
+    } else {
+        dec_digits(x / 10).push((48 + x % 10) as u8)
+    }
+}
+
+pub fn decimal_len(x: u64) -> usize
+    ensures result == dec_len(x as int)
+    ensures 1 <= result && result <= 20;
+
+/// Writes the digits of `x` to `out[at..at + n]` and returns `n`, or returns 0 and leaves
+/// `out` unchanged when they do not fit.
+pub fn write_u64(x: u64, out: &mut [u8], at: usize) -> usize
+    ensures result == 0 ==> out == old(out)
+    ensures result == 0 <==> at as int + dec_len(x as int) > out.len()
+    ensures result > 0 ==> result == dec_len(x as int)
+        && out.subrange(at as int, at as int + result) == dec_digits(x as int)
+        && out.subrange(0, at as int) == old(out).subrange(0, at as int)
+        && out.subrange(at as int + result, out.len())
+            == old(out).subrange(at as int + result, old(out).len());
+
+example decimal_len(0) == 1;
+example decimal_len(0) != 0;
+example decimal_len(18446744073709551615) == 20;
+example decimal_len(1000) != 3;
+example write_u64(42, [0, 0, 0] => [52, 50, 0], 0) == 2;
+example write_u64(42, [0, 0, 0] => [0, 0, 0], 2) != 2;

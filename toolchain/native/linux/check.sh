@@ -18,9 +18,10 @@
 #   mutations errors in the backend, which the parts above have to notice
 # and all of them run by default, at the same time. JOBS limits the parallel
 # jobs of each (3 by default). GENERATED and FIRST are those of ../check.sh.
-# KEEP=1 uses the tools and cases that WORK has already.
+# KEEP=1 uses the tools and cases that WORK has already. NICE is the priority
+# to run at, 10 by default.
 set -eu
-[ "$#" -ge 3 ] || { sed -n '2,22s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ "$#" -ge 3 ] || { sed -n '2,23s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 native=$here/..
 seed=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
@@ -33,7 +34,7 @@ JOBS=${JOBS:-3} RUN=${RUN:-}
 export JOBS RUN
 tools=$work/tools cases=$work/cases tests=$here/tests
 trap 'exit 1' HUP INT TERM
-renice -n 10 $$ > /dev/null 2>&1 || true
+renice -n "${NICE:-10}" $$ > /dev/null 2>&1 || true
 [ "$($RUN uname -sm)" = 'Linux aarch64' ] || { echo 'RUN does not reach a Linux for ARM64' >&2; exit 2; }
 echo visible > "$work/visible"
 [ "$($RUN cat "$work/visible" 2> /dev/null)" = visible ] || { echo "$work is not visible on Linux" >&2; exit 2; }
@@ -120,17 +121,24 @@ part() {
         *) echo "check.sh: no part $1" >&2; return 1 ;;
     esac
 }
-case " $* " in *' programs '* | *' compiler '*) collect ;; esac
 # All parts at once, each in a shell of its own, so that a failed command
-# ends only its part.
-for name do
-    rm -f "$work/$name.status"
+# ends only its part. Two of them wait for the cases.
+start() {
+    rm -f "$work/$1.status"
     (
         status=0
-        (set -e; part "$name") > "$work/$name.log" 2>&1 & wait $! || status=$?
-        echo "$status" > "$work/$name.status"
+        (set -e; part "$1") > "$work/$1.log" 2>&1 & wait $! || status=$?
+        echo "$status" > "$work/$1.status"
     ) &
+}
+later=
+for name do
+    case $name in programs | compiler) later="$later $name" ;; *) start "$name" ;; esac
 done
+if [ -n "$later" ]; then
+    (set -e; collect) & wait $! || { echo 'the cases are incomplete' >&2; exit 1; }
+    for name in $later; do start "$name"; done
+fi
 wait
 bad=
 for name do

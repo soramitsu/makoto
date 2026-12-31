@@ -1,0 +1,46 @@
+/// Read the positive decimal line number from "file:line:...".
+/// Match the full path, which can itself contain a colon.
+pub fn line_number(text: &[u8], file: &[u8]) -> Option<u64>
+    ensures match result { Some(n) => n > 0 && file.len() > 0 && file.len() < text.len(), None => true, };
+
+example line_number(b"foo:19:4: error: unknown",b"foo") == Some(19);
+example line_number(b"C:/a:7:14",b"C:/a") == Some(7);
+example line_number(b"foo:1:2",b"fo") == None;
+example line_number(b"a:0:",b"a") == None;
+example line_number(b"a:0:",b"a") != Some(0);
+example line_number(b"a:9",b"a") == None;
+example line_number(b"a:18446744073709551616:",b"a") == None;
+example line_number(b"a:x:4",b"a") == None;
+example line_number(b":2:1",b"") == None;
+
+/// Check every line containing marker. Each must name the supplied file and
+/// a source line strictly after the specified boundary. Return the byte offset
+/// of the first match or log.len() for no matches. Reject empty filters.
+pub fn first_local(log: &[u8], file: &[u8], marker: &[u8], after: u64) -> Option<usize>
+    ensures match result { Some(offset) => offset <= log.len(), None => true, };
+
+example first_local(b"a:3: error:\na:5: error:",b"a",b": error:",2) == Some(0);
+example first_local(b"ok\r\na:3:1: error: fail",b"a",b": error:",2) == Some(4);
+example first_local(b"a:3: error:\nb:3: error:",b"a",b": error:",2) == None;
+example first_local(b"a:3: error:\ra:2: error:",b"a",b": error:",2) == None;
+example first_local(b"ok\n",b"a",b": error:",0) == Some(3);
+example first_local(b"",b"a",b"error",2) == Some(0);
+example first_local(b"ok",b"a",b"",2) == None;
+example first_local(b"ok",b"",b"error",2) == None;
+example first_local(b"ok",b"a",b"error",2) != Some(3);
+
+/// One-based line and zero-based Unicode scalar column at a byte offset.
+/// Input uses LF for line breaks. Reject an invalid or partial UTF-8 prefix.
+pub fn position(text: &[u8], offset: usize) -> Option<[usize; 2]>
+    ensures match result { Some(p) => offset <= text.len() && p[0] > 0 && p[1] <= offset, None => true, };
+
+example position(b"",0) == Some([1,0]);
+example position(b"one\n\na",5) == Some([3,0]);
+example position(b"one\n\na",6) == Some([3,1]);
+example position(b"\xf0\x9f\x8c\x8d\xcc\x81",6) == Some([1,2]);
+example position(b"\xe2\x89\xa4",2) == None;
+example position(b"\xff",1) == None;
+example position(b"\xff",0) == Some([1,0]);
+example position(b"x",2) == None;
+example position(b"x",usize::MAX) == None;
+example position(b"",1) != Some([1,0]);

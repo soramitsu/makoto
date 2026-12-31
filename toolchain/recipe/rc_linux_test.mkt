@@ -374,6 +374,34 @@ fn linked_as(report: &[u8]) -> bool uses alloc {
     rc_linux::link_inputs(&report,&names)
 }
 
+// The report of a linker that read these files, against the staged ones.
+fn read_as_linked(names: &[u8], staged: &[u8]) -> bool uses alloc {
+    let mut text = fill(b"program: {}\n",&names,b"",b"");
+    let mut i = 0usize;
+    while i < 40 decreases 40-i {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let rule = fill(b"\n{}:\n",&name,b"",b"");
+        put(&mut text,&rule);
+        i += 1;
+    }
+    let mut all = cert_text::list();
+    rc_linux::listing(&mut all,&staged);
+    rc_linux::link_inputs(&text,&all)
+}
+
+#[test]
+fn the_linker_reads_the_archives_of_the_provider_and_no_others() uses alloc {
+    let own = b"crt1.o crti.o program.o libc.a builtins.a crtn.o";
+    let both = fill(b"{} host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a",&own,b"",b"");
+    assert read_as_linked(&both,&both) && read_as_linked(&own,&own);
+    // One that the recipe does not link, one that was not read, and one of
+    // the system in its place.
+    assert !read_as_linked(&both,&own) && !read_as_linked(&own,&both);
+    let other = fill(b"{} host-libs/openssl/lib/libssl.a /usr/lib/libcrypto.a",&own,b"",b"");
+    assert !read_as_linked(&other,&both);
+}
+
 #[test]
 fn the_linker_report_names_exactly_the_staged_inputs() uses alloc {
     let first = b"program: \\\n crt1.o \\\n crti.o \\\n program.o \\\n libc.a \\\n builtins.a \\\n crtn.o\n";

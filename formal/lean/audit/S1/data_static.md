@@ -74,10 +74,12 @@ is accepted only as a whole, so one such form in any function refuses it.
 Intrinsic declarations without a body are allowed because they cannot be
 entered. Types must unfold within 64 levels, which excludes recursive types.
 
-## The rules and the Rust validator
+## The rules and the validator
 
 The left column names definitions in `DataStaticCheck`, the right column
-functions in `crates/makoto-validate/src/validate.rs`.
+functions of the former Rust validator. The
+[flow](../../../../toolchain/validate/val_flow.mkt) and
+[body](../../../../toolchain/validate/val_body.mkt) modules replace it.
 
 | Checker | Validator |
 | --- | --- |
@@ -165,8 +167,7 @@ The validator also kept the wrong length facts for `Vec`. A new bounds check
 made an index valid again that had been checked against an earlier length, and
 a source program could reach this. `Vec` is outside this fragment, so nothing
 here covers that defect or its repair. Its tests are in
-`crates/kamotsu/tests/stale_index.rs` and
-`crates/makoto-validate/src/validate/profile_02.rs`.
+`toolchain/validate/cases/profile_02.txt`.
 
 ## What is tested
 

@@ -90,8 +90,8 @@ The [general learner study](../toolchain/learn/general/study.mkt) runs through [
 - `integer_refit_handles_signed_division_and_redundant_features` → `signed_division_and_repeated_inputs` checks three divisors on every signed byte pair.
 - `one_unit_generalizes_to_every_byte_pair` → `one_unit_covers_every_pair_of_bytes` checks the first two fits agree and enumerates every byte pair for difference, minimum and maximum.
 - `close_knots_are_resolved_at_machine_boundaries` → `close_thresholds_near_the_largest_input` checks the shifted absolute value and unsigned 32-bit saturation.
-- `extra_units_improve_a_held_out_curve` → OPEN — `more_units_follow_a_curve_more_closely` compares held-out errors. The full four-width fit still needs a repeatability check.
-- `constant_or_dependent_columns_do_not_create_spurious_units` → OPEN — `equal_rows_need_no_unit` covers identical rows. The empty affine input refusal still needs a direct check.
+- `extra_units_improve_a_held_out_curve` → `more_units_follow_a_curve_more_closely` compares both complete fits at widths 1, 2, 4 and 8, then checks that the held-out error improves twice and ends at most two.
+- `constant_or_dependent_columns_do_not_create_spurious_units` → `equal_rows_need_no_unit` refuses an empty affine fit and predicts 82 for repeated rows with no hidden unit at any width.
 
 ## `crates/makoto-learn/src/regression/deep.rs`
 

@@ -1,6 +1,6 @@
 # Builds and releases of workspaces, pinned roots and replacements, and what
-# they record. The packages are those of package_plan.rs, build_history.rs,
-# source_updates.rs and replace_and_approval.rs in crates/kamotsu/tests.
+# they record. The packages are those of the Rust tests for plans, histories,
+# updates, replacements and approvals at revision 48cecfbf.
 # shellcheck disable=SC2046,SC2086
 . "$tests/lib.sh"
 export KAMOTSU_JOBS=1

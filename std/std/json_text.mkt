@@ -1,0 +1,390 @@
+use std::bytes::append;
+
+fn continuation(c: u8) -> bool {
+    c >= 128 && c <= 191
+}
+
+// Return the length of a valid non-ASCII UTF-8 scalar, or zero.
+fn width(s: &[u8], i: usize) -> usize {
+    if i >= s.len() || s.len() - i < 2 {
+        return 0;
+    }
+    let a = s[i];
+    let b = s[i + 1];
+    if a < 194 || a > 244 || !continuation(b) {
+        return 0;
+    }
+    if a < 224 {
+        return 2;
+    }
+    if s.len() - i < 3 || !continuation(s[i + 2]) {
+        return 0;
+    }
+    if (a == 224 && b < 160) || (a == 237 && b >= 160) {
+        return 0;
+    }
+    if a < 240 {
+        return 3;
+    }
+    if s.len() - i < 4 || !continuation(s[i + 3]) {
+        return 0;
+    }
+    if (a == 240 && b < 144) || (a == 244 && b >= 144) {
+        return 0;
+    }
+    4
+}
+
+fn digit(c: u8) -> bool {
+    48 <= c && c <= 57
+}
+
+fn hex_digit(c: u8) -> bool {
+    digit(c) || (65 <= c && c <= 70) || (97 <= c && c <= 102)
+}
+
+fn quoted(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s[start] != 34 {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        if c == 34 {
+            return i + 1;
+        }
+        if c < 32 {
+            return start;
+        }
+        if c == 92 {
+            i += 1;
+            if i >= s.len() {
+                return start;
+            }
+            let e = s[i];
+            if e == 117 {
+                if s.len() - i < 5
+                    || !hex_digit(s[i + 1])
+                    || !hex_digit(s[i + 2])
+                    || !hex_digit(s[i + 3])
+                    || !hex_digit(s[i + 4]) {
+                    return start;
+                }
+                i += 5;
+            } else {
+                if e != 34
+                    && e != 47
+                    && e != 92
+                    && e != 98
+                    && e != 102
+                    && e != 110
+                    && e != 114
+                    && e != 116 {
+                    return start;
+                }
+                i += 1;
+            }
+        } else if c >= 128 {
+            let n = width(&s, i);
+            if n == 0 || n > s.len() - i {
+                return start;
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    start
+}
+
+fn digits(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < s.len() && digit(s[i])
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn number(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i < s.len() && s[i] == 45 {
+        i += 1;
+    }
+    if i >= s.len() || !digit(s[i]) {
+        return start;
+    }
+    if s[i] == 48 {
+        i += 1;
+    } else {
+        i = digits(&s, i);
+    }
+    if i < s.len() && s[i] == 46 {
+        i += 1;
+        if i >= s.len() || !digit(s[i]) {
+            return start;
+        }
+        i = digits(&s, i);
+    }
+    if i < s.len() && (s[i] == 69 || s[i] == 101) {
+        i += 1;
+        if i < s.len() && (s[i] == 43 || s[i] == 45) {
+            i += 1;
+        }
+        if i >= s.len() || !digit(s[i]) {
+            return start;
+        }
+        i = digits(&s, i);
+    }
+    i
+}
+
+fn literal(s: &[u8], pos: usize, word: &[u8]) -> usize {
+    if pos > s.len() || word.len() > s.len() - pos {
+        return pos;
+    }
+    let mut i = 0usize;
+    while i < word.len()
+        decreases word.len() - i
+    {
+        if s[pos + i] != word[i] {
+            return pos;
+        }
+        i += 1;
+    }
+    pos + word.len()
+}
+
+// Each open container saves its parent's state *after* a complete value.
+// 0/1 = root before/after value, 2/3/4 = array first/next/after value,
+// 5/6/7/8/9 = object first key/next key/colon/value/after value.
+pub fn compact(data: &[u8]) -> Option<Vec<u8>> {
+    let mut stack = [0u8; 512];
+    let mut depth = 0usize;
+    let mut state = 0u8;
+    let mut i = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut out, data.len());
+    if !reserved {
+        return None;
+    }
+    while i < data.len()
+        invariant depth <= 512
+        invariant i <= data.len()
+        invariant out.len() <= i
+        invariant capacity(out) >= data.len()
+        decreases data.len() - i
+    {
+        let c = data[i];
+        let mut stop = i + 1;
+        let space = c == 32 || c == 9 || c == 10 || c == 13;
+        if !space {
+            if (c == 93 && (state == 2 || state == 4)) || (c == 125 && (state == 5 || state == 9)) {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                state = stack[depth];
+            } else if state == 4 || state == 9 {
+                if c != 44 {
+                    return None;
+                }
+                if state == 4 {
+                    state = 3;
+                } else {
+                    state = 6;
+                }
+            } else if state == 5 || state == 6 {
+                stop = quoted(&data, i);
+                state = 7;
+            } else if state == 7 {
+                if c != 58 {
+                    return None;
+                }
+                state = 8;
+            } else {
+                if state == 0 {
+                    state = 1;
+                } else if state == 2 || state == 3 {
+                    state = 4;
+                } else if state == 8 {
+                    state = 9;
+                } else {
+                    return None;
+                }
+                if c == 91 || c == 123 {
+                    if depth >= 512 {
+                        return None;
+                    }
+                    stack[depth] = state;
+                    depth += 1;
+                    if c == 91 {
+                        state = 2;
+                    } else {
+                        state = 5;
+                    }
+                } else if c == 34 {
+                    stop = quoted(&data, i);
+                } else if c == 116 {
+                    stop = literal(&data, i, b"true");
+                } else if c == 102 {
+                    stop = literal(&data, i, b"false");
+                } else if c == 110 {
+                    stop = literal(&data, i, b"null");
+                } else {
+                    stop = number(&data, i);
+                }
+            }
+            if stop <= i || stop > data.len() {
+                return None;
+            }
+            // Each token occupies at most its original input range. The
+            // full reservation covers it, even with no whitespace to skip.
+            vec_extend_from_slice(&mut out, &data[i..stop]);
+            if out.len() > stop { return None; }
+        }
+        i = stop;
+    }
+    if state != 1 || depth != 0 || out.len() == 0 || out.len() > data.len() {
+        return None;
+    }
+    Some(out)
+}
+
+// Reuse the validating scanner and skip strings as whole tokens. A
+// comma or colon in a quoted key or value must never gain a space.
+pub fn spaced(data: &[u8]) -> Option<Vec<u8>> {
+    let text = compact(&data)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant start <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        if text[i] == 34 {
+            let stop = quoted(&text, i);
+            if stop <= i || stop > text.len() { return None; }
+            i = stop;
+        } else {
+            if text[i] == 44 || text[i] == 58 {
+                let prefix = append(&mut out, &text[start..i+1]);
+                let space = append(&mut out, b" ");
+                if !prefix || !space { return None; }
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+    if start > text.len() { return None; }
+    let rest = append(&mut out, &text[start..text.len()]);
+    if !rest || out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn from_lines(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out, b"[");
+    if !ok { return None; }
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let mut stop = pos;
+        while stop < data.len()
+            invariant pos <= stop && stop <= data.len()
+            decreases data.len() - stop
+        {
+            if data[stop] == 10 || data[stop] == 13 { break; }
+            stop += 1;
+        }
+        // Validate each line separately. A comma between two values on
+        // one line would become invisible if we only checked the array.
+        let record = compact(&data[pos..stop])?;
+        if pos > 0 {
+            ok = append(&mut out, b",");
+            if !ok { return None; }
+        }
+        ok = append(&mut out, &record);
+        if !ok { return None; }
+        if stop >= data.len() { break; }
+        pos = stop + 1;
+        if data[stop] == 13 && pos < data.len() && data[pos] == 10 {
+            pos += 1;
+        }
+    }
+    ok = append(&mut out, b"]");
+    if !ok { return None; }
+    // The enclosing array counts toward the document's nesting limit.
+    compact(&out)
+}
+
+fn new_line(out: &mut Vec<u8>, depth: usize, spaces: usize) -> bool uses alloc {
+    let mut width = 0usize;
+    for i in 0usize..depth {
+        if width > usize::MAX - spaces { return false; }
+        width += spaces;
+    }
+    let line = append(&mut out, b"\n");
+    if !line { return false; }
+    let room = vec_try_reserve(&mut out, width);
+    if !room { return false; }
+    let block = [32u8; 64];
+    while width > 64
+        decreases width
+    {
+        let ok = append(&mut out, &block);
+        if !ok { return false; }
+        width -= 64;
+    }
+    append(&mut out, &block[0..width])
+}
+
+pub fn indented(data: &[u8], spaces: usize) -> Option<Vec<u8>> {
+    let text = compact(&data)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < text.len()
+        invariant depth <= 512
+        decreases text.len() - i
+    {
+        let c = text[i];
+        // Skip each complete string so its punctuation and escapes survive.
+        let mut stop = i + 1;
+        if c == 34 {
+            stop = quoted(&text, i);
+            if stop <= i || stop > text.len() { return None; }
+        }
+        if c == 93 || c == 125 {
+            if depth == 0 || i == 0 { return None; }
+            depth -= 1;
+            if text[i - 1] != 91 && text[i - 1] != 123 {
+                let line = new_line(&mut out, depth, spaces);
+                if !line { return None; }
+            }
+        }
+        let ok = append(&mut out, &text[i..stop]);
+        if !ok { return None; }
+        if c == 91 || c == 123 {
+            if depth >= 512 || stop >= text.len() { return None; }
+            depth += 1;
+            if text[stop] != 93 && text[stop] != 125 {
+                let line = new_line(&mut out, depth, spaces);
+                if !line { return None; }
+            }
+        } else if c == 44 {
+            let line = new_line(&mut out, depth, spaces);
+            if !line { return None; }
+        } else if c == 58 {
+            let gap = append(&mut out, b" ");
+            if !gap { return None; }
+        }
+        i = stop;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}

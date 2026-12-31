@@ -1,0 +1,195 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::bytes::append;
+use std::bytes::equal;
+
+pub fn pool() -> Pool {
+    Pool { bytes: vec_new(), ends: vec_new(), slots: vec_new() }
+}
+
+pub fn size(p: &Pool) -> usize {
+    p.ends.len()
+}
+
+// Keep tiny pools allocation-light. Larger tables use linear probing at
+// most half full. The hash selects the first candidate only. Every hit
+// still compares the entire key, including its length.
+fn home(key: &[u8], n: usize) -> usize {
+    if n == 0 { return 0; }
+    let mut h = 14695981039346656037u64;
+    for i in 0usize..key.len() {
+        h = (h ^ (key[i] as u64)) *% 1099511628211;
+    }
+    (h as usize) % n
+}
+
+fn slot(table: &[usize], key: &[u8], bytes: &[u8], ends: &[usize]) -> Option<usize> {
+    let mut at = home(&key, table.len());
+    for j in 0usize..table.len() {
+        if at >= table.len() { return None; }
+        let id = table[at];
+        if id == 0 { return Some(at); }
+        if id > ends.len() { return None; }
+        let last = ends[id-1];
+        let first = if id > 1 { ends[id-2] } else { 0usize };
+        if first > last || last > bytes.len() { return None; }
+        if equal(&bytes[first..last], &key) { return Some(at); }
+        at = if at + 1 == table.len() { 0usize } else { at + 1 };
+    }
+    None
+}
+
+fn rehash(p: &Pool) -> Option<Vec<usize>> uses alloc {
+    let n = p.ends.len();
+    if n == 0 || n > 4611686018427387903usize { return None; }
+    let limit = 4 * n;
+    let mut table: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut table, limit);
+    if !ok { return None; }
+    for j in 0usize..limit {
+        let ready = vec_try_reserve(&mut table, 1);
+        if !ready { return None; }
+        vec_push(&mut table, 0);
+    }
+    if table.len() != limit { return None; }
+    let mut first = 0usize;
+    for i in 0usize..p.ends.len() {
+        let last = p.ends[i];
+        if first > last || last > p.bytes.len() { return None; }
+        let at = slot(&table, &p.bytes[first..last], &p.bytes, &p.ends)?;
+        if at >= table.len() || table[at] != 0 { return None; }
+        table[at] = i + 1;
+        first = last;
+    }
+    Some(table)
+}
+
+pub fn locate(p: &Pool, key: &[u8]) -> Option<usize> {
+    if p.slots.len() > 0 {
+        let at = slot(&p.slots, &key, &p.bytes, &p.ends)?;
+        if at >= p.slots.len() { return None; }
+        let id = p.slots[at];
+        if id == 0 || id > p.ends.len() { return None; }
+        return Some(id-1);
+    }
+    let mut start = 0usize;
+    for i in 0usize..p.ends.len() {
+        let stop = p.ends[i];
+        if stop < start || stop > p.bytes.len() { return None; }
+        if equal(&p.bytes[start..stop], &key) { return Some(i); }
+        start = stop;
+    }
+    None
+}
+
+fn place(slots: &mut Vec<usize>, at: usize, id: usize) {
+    if at < slots.len() { slots[at] = id; }
+}
+
+fn record(p: &mut Pool, n: usize)
+    requires p.ends.len() < capacity(p.ends)
+    ensures p.ends.len() == old(p).ends.len() + 1
+{
+    vec_push(&mut p.ends, n);
+}
+
+fn save(data: &mut Vec<u8>, key: &[u8]) -> bool
+    uses alloc
+    ensures !result ==> data@ == old(data)@
+{
+    append(&mut data, &key)
+}
+
+pub fn intern(p: &mut Pool, key: &[u8]) -> Option<usize> {
+    match locate(&p, &key) {
+        Some(i) => { return Some(i); },
+        None => (),
+    }
+    let id = p.ends.len();
+    if id >= 8 && id >= p.slots.len()/2 {
+        let fresh = rehash(&p)?;
+        p.slots = fresh;
+    }
+    let at = if p.slots.len() == 0 { 0usize }
+             else { slot(&p.slots, &key, &p.bytes, &p.ends)? };
+    if p.slots.len() != 0 && (at >= p.slots.len() || p.slots[at] != 0) { return None; }
+    let ok = vec_try_reserve(&mut p.ends, 1);
+    if !ok { return None; }
+    let saved = save(&mut p.bytes, &key);
+    if !saved { return None; }
+    let end = p.bytes.len();
+    place(&mut p.slots, at, id+1);
+    record(&mut p, end);
+    Some(id)
+}
+
+pub fn entry(p: &Pool, i: usize) -> Option<Vec<u8>> {
+    if i >= p.ends.len() { return None; }
+    let start = if i > 0 { p.ends[i-1] } else { 0usize };
+    let stop = p.ends[i];
+    if start > stop || stop > p.bytes.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &p.bytes[start..stop]);
+    if !ok || out.len() > p.bytes.len() { return None; }
+    Some(out)
+}
+
+pub fn ordered(p: &Pool) -> Option<Vec<usize>> {
+    let mut keys: Vec<Key> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..p.ends.len() {
+        let end = p.ends[i];
+        let room = vec_try_reserve(&mut keys, 1);
+        if !room { return None; }
+        vec_push(&mut keys, Key { start: start, end: end, value: i });
+        start = end;
+    }
+    if start != p.bytes.len() { return None; }
+    let sorted = sort_unique(&p.bytes, &mut keys);
+    if !sorted { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    for j in 0usize..keys.len() {
+        if j >= keys.len() { return None; }
+        let room = vec_try_reserve(&mut ids, 1);
+        if !room { return None; }
+        vec_push(&mut ids, keys[j].value);
+    }
+    if ids.len() != p.ends.len() { return None; }
+    Some(ids)
+}
+
+fn count_line(p: &Pool, key: &[u8], counts: &mut [usize]) -> Option<()> {
+    match locate(&p, &key) {
+        Some(i) => {
+            if i >= counts.len() || counts[i] == usize::MAX { return None; }
+            counts[i] += 1;
+        },
+        None => (),
+    }
+    Some(())
+}
+
+pub fn line_counts(p: &Pool, text: &[u8], interior: bool) -> Option<Vec<usize>> {
+    let mut counts: Vec<usize> = vec_new();
+    for j in 0usize..p.ends.len() {
+        let room = vec_try_reserve(&mut counts, 1);
+        if !room { return None; }
+        vec_push(&mut counts, 0);
+    }
+    let mut first = 0usize;
+    for i in 0usize..text.len()
+        invariant first <= i
+    {
+        if text[i] == 10 {
+            if !interior || first != 0 {
+                count_line(&p, &text[first..i], &mut counts)?;
+            }
+            first = i+1;
+        }
+    }
+    if !interior && first < text.len() {
+        count_line(&p, &text[first..text.len()], &mut counts)?;
+    }
+    if counts.len() != p.ends.len() { return None; }
+    Some(counts)
+}

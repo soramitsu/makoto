@@ -503,7 +503,7 @@ example uses an unreviewed local release in a temporary package.
 ```sh
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 cp -R "$s1/fixture" "$work/loop"
 cp "$s1/entry_loop/main.mkt" "$work/loop/src/main.mkt"
 : > "$work/loop/src/main.spec.mkt"

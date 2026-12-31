@@ -237,3 +237,57 @@ wrong output fault "$other" "1 agree with the interpreter, 1 disagree" 'output b
 sed 's/^{"cases":\[\(.*\)\],"files"/{"cases":[\1,\1],"files"/' "$tmp/fault/cases.json" > "$other"
 wrong position fault "$other" "2 agree with the interpreter, 2 disagree" 'the native run ended with status Some(2) and'
 echo "native harness: wrong expectations are disagreements"
+
+# The whole entry point of examples/parallel-map as a release: its map of
+# 65535 words runs in parallel. toolchain/interp/check.sh has the same stored
+# Core end with status 0 and without output in the interpreter.
+parallel=toolchain/interp/cases/coverage/parallel_map.core.json
+tune=portable
+case $(uname -m) in arm64|aarch64) tune=arm64 ;; esac
+"$emitter" "$parallel" --release --tune $tune > "$tmp/parallel.c" || fail "no release C of the parallel map"
+[ $platform != macos ] || grep -F dispatch_apply_f "$tmp/parallel.c" > /dev/null || fail "the map is not parallel"
+"$recipe" build release 0 "$tmp/parallel.d" < "$tmp/parallel.c" > "$tmp/parallel.txt" || { cat "$tmp/parallel.txt" >&2; fail "no release of the parallel map"; }
+program=$(sed -n 1p "$tmp/parallel.txt")
+chmod 755 "$program"
+status=0
+env -i "$program" > "$tmp/out" 2> "$tmp/err" < /dev/null || status=$?
+[ "$status" = 0 ] && [ ! -s "$tmp/out" ] && [ ! -s "$tmp/err" ] || { cat "$tmp/out" "$tmp/err" >&2; fail "the parallel map ends with status $status"; }
+echo "native harness: the whole parallel map ends as in the interpreter"
+
+# The same programs, none of which needs a host runtime, instrumented. The
+# C is this host's, as compiled above.
+instrumented() {
+    want=$1 kind=$2 name=$3 source=$4 label=$5
+    case $kind in address) mode=asan ;; thread) mode=tsan ;; *) mode=native ;; esac
+    "$recipe" build "$kind" 0 "$tmp/$label.d" < "$source" > "$tmp/$label.txt" || { cat "$tmp/$label.txt" >&2; fail "$label: no $kind build of $name"; }
+    chmod 755 "$(sed -n 1p "$tmp/$label.txt")"
+    judge "$want" "$tmp/$name/cases.json" "$(sed -n 1p "$tmp/$label.txt")" "$tmp/$label" $mode 600000 "$here/cases/$name" human
+}
+if [ $platform = linux ]; then
+    for kind in address thread; do
+        "$recipe" build $kind 0 "$tmp/refused.d" < "$tmp/pick/suite.c" > "$tmp/out" 2>&1 && fail "a $kind build on Linux"
+        grep -F 'the static Linux recipe cannot run a sanitizer build' "$tmp/out" > /dev/null || { cat "$tmp/out" >&2; fail "$kind: another refusal"; }
+    done
+    echo "native harness: no sanitizer build on Linux"
+    exit 0
+fi
+clean=0
+for kind in address thread; do
+    for name in pick vectors heap; do
+        instrumented 0 $kind $name "$tmp/$name/suite.c" "$kind-$name"
+        count=$(grep -c . "$tmp/$name/ids")
+        grep -F " $count agree with the interpreter, 0 disagree, " "$tmp/both" > /dev/null || { cat "$tmp/both" >&2; fail "$kind $name: not $count agree"; }
+        clean=$((clean+count))
+    done
+done
+# Allocations that are one byte short. The first case of `vectors` writes past
+# one. Its output stays the same, so only the address sanitizer shows it.
+short=$tmp/short.c
+sed 's/return calloc(1, size ? (size_t)size : 1);/return calloc(1, size ? (size_t)size-1 : 1);/' "$tmp/vectors/suite.c" > "$short"
+cmp "$short" "$tmp/vectors/suite.c" > /dev/null && fail "no allocation to shorten"
+instrumented 0 checked vectors "$short" short-plain
+instrumented 1 address vectors "$short" short-address
+if ! grep -F ' 2 agree with the interpreter, 1 disagree, 0 not run' "$tmp/both" > /dev/null || ! grep -F 'AddressSanitizer: heap-buffer-overflow' "$tmp/both" > /dev/null; then
+    cat "$tmp/both" >&2; fail "the address sanitizer's finding"
+fi
+echo "native harness: $clean instrumented cases agree, and a write past an allocation is a disagreement"

@@ -1,0 +1,50 @@
+/// A simple SMT-LIB symbol with a decimal suffix. Restrict the prefix to
+/// ASCII letters and internal underscores. Excluding digits from the
+/// prefix makes the split into name and index unambiguous.
+pub fn indexed(prefix: &[u8], index: u64) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => prefix.len() > 0, None => true, };
+
+example indexed(b"x",0) == Some([120,48]);
+example indexed(b"mem_",123) == Some([109,101,109,95,49,50,51]);
+example indexed(b"A",10) == Some([65,49,48]);
+example indexed(b"_",0) == None;
+example indexed(b"x9",1) == None;
+example indexed(b"x) (assert false",2) == None;
+example indexed([],0) forbids Some([48]);
+
+/// An unsigned SMT-LIB bit-vector literal in decimal notation.
+/// Reject zero widths and values that would require truncation.
+pub fn bitvector(value: u64, width: u32) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => width > 0, None => true, };
+
+example bitvector(0u64,0) == None;
+example bitvector(0u64,1) == Some([40,95,32,98,118,48,32,49,41]);
+example bitvector(1u64,1) == Some([40,95,32,98,118,49,32,49,41]);
+example bitvector(2u64,1) == None;
+example bitvector(255u64,8) == Some([40,95,32,98,118,50,53,53,32,56,41]);
+example bitvector(256u64,8) == None;
+example bitvector(1u64,129) == Some([40,95,32,98,118,49,32,49,50,57,41]);
+example bitvector(u64::MAX,63) == None;
+example bitvector(1u64,0) forbids Some([]);
+
+/// Append an unsigned bit-vector literal, including widened addresses
+/// such as the exclusive limit of a 64-bit address space. Reject zero
+/// widths and out-of-range values before appending anything.
+pub fn append_bitvector(out: &mut Vec<u8>, value: u128, width: u32) -> bool uses alloc
+    ensures result ==> width > 0
+    ensures !result ==> out@ == old(out)@;
+
+example append_bitvector([] =>
+    [], 0u128,0) == false;
+example append_bitvector([35] =>
+    [35,40,95,32,98,118,49,32,49,41], 1u128,1) == true;
+example append_bitvector([35] =>
+    [35], 18446744073709551616u128,64) == false;
+example append_bitvector([] =>
+    [40,95,32,98,118,49,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,54,32,54,53,41], 18446744073709551616u128,65) == true;
+example append_bitvector([] =>
+    [], u128::MAX,127) == false;
+example append_bitvector([] =>
+    [40,95,32,98,118,51,52,48,50,56,50,51,54,54,57,50,48,57,51,56,52,54,51,52,54,51,51,55,52,54,48,55,52,51,49,55,54,56,50,49,49,52,53,53,32,49,50,56,41], u128::MAX,128) == true;
+example append_bitvector([] =>
+    [], 0,0) forbids true;

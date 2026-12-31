@@ -144,6 +144,79 @@ fn read(model: &[u64], row: usize, work: &[u64], base: usize) -> u8 {
     clip(y) as u8
 }
 
+// Index incoming edges in the fresh prediction workspace. Zero ends a
+// list and means "unseen" in the vertex map, so both ids are one-based.
+// The queue gives each vertex its compact id in order of distance from
+// the root. Only receivers strictly inside the radius need their edges.
+fn neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> bool {
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    let root = g[2] as usize;
+    let ids = n;
+    let queue = 2*n;
+    let links = 3*n;
+    let edges = links+m;
+    for j in 0usize..m {
+        let dst = (g[4+n+2*j] >> 16) as usize;
+        work[links+j] = work[dst];
+        work[dst] = (j+1) as u64;
+    }
+    work[ids+root] = 1;
+    work[queue] = g[2];
+    let mut count = 1usize;
+    let mut kept = 0usize;
+    let mut first = 0usize;
+    for d in 0usize..depth {
+        let end = count;
+        for i in first..end {
+            let v = work[queue+i] as usize;
+            let mut link = work[v];
+            while link != 0 {
+                let j = (link-1) as usize;
+                let src = (g[4+n+2*j] & 65535) as usize;
+                if work[ids+src] == 0 {
+                    work[queue+count] = src as u64;
+                    count += 1;
+                    work[ids+src] = count as u64;
+                }
+                work[edges+kept] = j as u64;
+                kept += 1;
+                if 4+count+2*kept > near.len() || count == n { return false; }
+                link = work[links+j];
+            }
+        }
+        if count == end { break; }
+        first = end;
+    }
+    near[0] = count as u64;
+    near[1] = kept as u64;
+    near[2] = 0;
+    near[3] = g[3];
+    for i in 0usize..count { near[4+i] = g[4+(work[queue+i] as usize)]; }
+    for i in 0usize..kept {
+        let at = 4+n+2*(work[edges+i] as usize);
+        let src = (g[at] & 65535) as usize;
+        let dst = (g[at] >> 16) as usize;
+        near[4+count+2*i] = (work[ids+src]-1)+65536*(work[ids+dst]-1);
+        near[5+count+2*i] = g[at+1];
+    }
+    true
+}
+
+// Use the same synchronous propagation for both layouts. Bound the
+// temporary graph to 8 KiB and use the original input for dense roots.
+fn predict_states(g: &[u64], model: &[u64], work: &mut [u64], all: bool) -> usize {
+    if !all && !small(&g) {
+        let mut near = [0u64;1024];
+        if neighborhood(&g,model[360] as usize,&mut work,&mut near) {
+            propagate(&near,&model,&mut work,false);
+            return 0;
+        }
+    }
+    propagate(&g,&model,&mut work,all);
+    if all { 0usize } else { g[2] as usize }
+}
+
 pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> {
     if !valid(&model) || !data::valid(&g,model[357] as usize,model[358] as usize) { return None; }
     if small(&g) {
@@ -152,8 +225,8 @@ pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> {
         return Some(read(&model,352,&scratch,4*(g[2] as usize)));
     }
     let mut work = [0u64;49152];
-    propagate(&g,&model,&mut work,false);
-    Some(read(&model,352,&work,4*(g[2] as usize)))
+    let root = predict_states(&g,&model,&mut work,false);
+    Some(read(&model,352,&work,4*root))
 }
 
 // The state and sum buffers need eight words per vertex, plus up to
@@ -175,13 +248,12 @@ pub fn predict_multi(g: &[u64], model: &[u64], all: bool) -> Option<Vec<u8>> use
 
 fn project_outputs(g: &[u64], model: &[u64], all: bool,
                    work: &mut [u64]) -> Option<Vec<u8>> uses alloc {
-    let start = if all { 0usize } else { g[2] as usize };
-    let end = if all { g[0] as usize } else { start+1 };
+    let count = if all { g[0] as usize } else { 1usize };
     let outputs = model[396] as usize;
     let mut bytes: Vec<u8> = vec_new();
-    if !vec_try_reserve(&mut bytes,(end-start)*outputs) { return None; }
-    propagate(&g,&model,&mut work,all);
-    for v in start..end {
+    if !vec_try_reserve(&mut bytes,count*outputs) { return None; }
+    let start = predict_states(&g,&model,&mut work,all);
+    for v in start..(start+count) {
         for h in 0usize..outputs {
             vec_push(&mut bytes,read(&model,head(h),&work,4*v));
         }
@@ -293,6 +365,54 @@ fn agrees(g: &[u64], model: &[u64], all: bool, expected: &[u8]) -> Option<bool> 
         if actual[i] != expected[i] { return Some(false); }
     }
     Some(true)
+}
+
+fn compare_root(g: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let rows = predict_multi(&g,&model,true)?;
+    let heads = model[396] as usize;
+    let start = (g[2] as usize)*heads;
+    assert predict(&g,&model[0..361]) == Some(rows[start]);
+    assert agrees(&g,&model,false,&rows[start..start+heads]) == Some(true);
+    Some(())
+}
+
+#[test]
+fn reverse_paths_match_full_propagation() uses alloc {
+    // The last nine vertices form a path, with two edges into its
+    // middle, a back edge and a loop. All other vertices are isolated.
+    let mut g = [0u64;4122];
+    g[0] = 4096; g[1] = 11; g[2] = 4095;
+    for i in 0usize..9 { g[4091+i] = 0x0801+3*(i as u64); }
+    for i in 0usize..8 {
+        g[4100+2*i] = (4087+i+65536*(4088+i)) as u64;
+        g[4101+2*i] = (i+256*(7-i)) as u64;
+    }
+    g[4116] = g[4106]; g[4117] = 0x0301;
+    g[4118] = 4094+65536*4093; g[4119] = 0x0102;
+    g[4120] = 4095*65537; g[4121] = 0x0503;
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[396] = 3;
+    m[0] = 256; m[9] = 256; m[32] = 254; m[41] = 256;
+    m[352] = 256; m[362] = 256; m[366] = 254; m[367] = 256;
+    for k in 0usize..8 {
+        m[360] = (k+1) as u64;
+        m[80+36*k] = 256; m[85+36*k] = 256;
+        m[68+36*k] = 254; m[96+36*k] = 256;
+        assert compare_root(&g,&m) == Some(());
+    }
+    g[2] = 73;
+    assert compare_root(&g,&m) == Some(());
+    // Even a malformed record disconnected from this root is fatal.
+    let slots = [4099usize,4120,4121];
+    let bad = [65536u64,4096,65536];
+    let empty = [0u8;3];
+    for i in 0usize..slots.len() {
+        let saved = g[slots[i]];
+        g[slots[i]] = bad[i];
+        assert predict(&g,&m[0..361]) == None;
+        assert agrees(&g,&m,false,&empty) == None;
+        g[slots[i]] = saved;
+    }
 }
 
 #[test]

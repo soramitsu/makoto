@@ -1,0 +1,358 @@
+// std::vec bodies. Clauses are in vec.spec.mkt; Seq lemmas in vec.proof.mkt.
+
+use intrinsics::seq_reverse;
+
+impl<T> Vec<T> {
+    pub fn new() -> Vec<T>
+        ensures result@ == Seq::empty()
+        ensures capacity(result) == 0
+    {
+        vec_new()
+    }
+
+    pub fn try_with_capacity(n: usize) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == Seq::empty() && capacity(v) >= n,
+            Err(_) => true,
+        }
+    {
+        let mut v: Vec<T> = vec_new();
+        if vec_try_reserve(&mut v, n) {
+            Ok(v)
+        } else {
+            Err(AllocError {})
+        }
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures result == (self@.len() == 0)
+    {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize
+        ensures result == capacity(*self)
+    {
+        vec_capacity(self)
+    }
+
+    pub fn try_reserve(&mut self, n: usize) -> Result<(), AllocError>
+        uses alloc
+        ensures self@ == old(*self)@
+        ensures match result {
+            Ok(_) => capacity(*self) >= old(*self)@.len() + n,
+            Err(_) => capacity(*self) == capacity(old(*self)),
+        }
+    {
+        if vec_try_reserve(self, n) {
+            Ok(())
+        } else {
+            Err(AllocError {})
+        }
+    }
+
+    /// Doubles the capacity when full (at least 4), falling back to one more slot when the
+    /// doubled request fails. `len + len` is never computed in exec: the intrinsic refuses a
+    /// request beyond `2^64 - 1` by returning `false` (its `wf` bound on `capacity`).
+    pub fn try_push(&mut self, x: T) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.push(x),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        if self.len() == vec_capacity(self) {
+            let grow: usize = if self.len() == 0 { 4 } else { self.len() };
+            if !vec_try_reserve(self, grow) {
+                if !vec_try_reserve(self, 1) {
+                    return Err(AllocError {});
+                }
+            }
+        }
+        vec_push(self, x);
+        Ok(())
+    }
+
+    /// `push` when the caller has reserved room (after `try_reserve` or
+    /// `try_with_capacity`). Never allocates.
+    pub fn push_within_capacity(&mut self, x: T)
+        requires self@.len() < capacity(*self)
+        ensures self@ == old(*self)@.push(x)
+        ensures capacity(*self) == capacity(old(*self))
+    {
+        vec_push(self, x);
+    }
+
+    pub fn pop(&mut self) -> Option<T>
+        ensures old(*self)@.len() == 0 ==> result == None && self@ == old(*self)@
+        ensures old(*self)@.len() > 0
+            ==> result == Some(old(*self)@[old(*self)@.len() - 1])
+                && self@ == old(*self)@.subrange(0, old(*self)@.len() - 1)
+    {
+        vec_pop(self)
+    }
+
+    pub fn try_insert(&mut self, i: usize, x: T) -> Result<(), AllocError>
+        uses alloc
+        requires i <= self@.len()
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.subrange(0, i).push(x)
+                .concat(old(*self)@.subrange(i, old(*self)@.len())),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        if self.len() == vec_capacity(self) {
+            let grow: usize = if self.len() == 0 { 4 } else { self.len() };
+            if !vec_try_reserve(self, grow) {
+                if !vec_try_reserve(self, 1) {
+                    return Err(AllocError {});
+                }
+            }
+        }
+        vec_insert(self, i, x);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, i: usize) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.subrange(0, i)
+            .concat(old(*self)@.subrange(i + 1, old(*self)@.len()))
+    {
+        vec_remove(self, i)
+    }
+
+    pub fn swap_remove(&mut self, i: usize) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.update(i, old(*self)@[old(*self)@.len() - 1])
+            .subrange(0, old(*self)@.len() - 1)
+    {
+        vec_swap_remove(self, i)
+    }
+
+    pub fn truncate(&mut self, n: usize)
+        ensures n < old(*self)@.len() ==> self@ == old(*self)@.subrange(0, n)
+        ensures n >= old(*self)@.len() ==> self@ == old(*self)@
+        ensures capacity(*self) == capacity(old(*self))
+    {
+        vec_truncate(self, n);
+    }
+
+    pub fn clear(&mut self)
+        ensures self@ == Seq::empty()
+        ensures capacity(*self) == capacity(old(*self))
+    {
+        vec_truncate(self, 0);
+    }
+
+    pub fn swap(&mut self, i: usize, j: usize)
+        requires i < self@.len() && j < self@.len()
+        ensures self@ == old(*self)@.update(i, old(*self)@[j]).update(j, old(*self)@[i])
+    {
+        slice_swap(self, i, j);
+    }
+
+    pub fn reverse(&mut self)
+        ensures self@ == seq_reverse(old(*self)@)
+    {
+        vec_reverse(self);
+    }
+
+    /// Overwrites element `i`; the old element is dropped.
+    pub fn set(&mut self, i: usize, x: T)
+        requires i < self@.len()
+        ensures self@ == old(*self)@.update(i, x)
+    {
+        let prev: T = mem_replace(&mut self[i], x);
+        // `prev` is dropped here.
+    }
+
+    /// Overwrites element `i` and returns the old element.
+    pub fn replace(&mut self, i: usize, x: T) -> T
+        requires i < self@.len()
+        ensures result == old(*self)@[i]
+        ensures self@ == old(*self)@.update(i, x)
+    {
+        mem_replace(&mut self[i], x)
+    }
+
+    /// Moves every element of `other` to the end of `self`.
+    pub fn try_append(&mut self, other: &mut Vec<T>) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(old(*other)@) && other@ == Seq::empty(),
+            Err(_) => self@ == old(*self)@ && other@ == old(*other)@,
+        }
+    {
+        if !vec_try_reserve(self, other.len()) {
+            return Err(AllocError {});
+        }
+        ghost let s0: Seq<T> = self@;
+        ghost let o0: Seq<T> = other@;
+        let n: usize = other.len();
+        vec_reverse(other);
+        while other.len() > 0
+            invariant other@.len() <= n
+            invariant self@ == s0.concat(o0.subrange(0, n - other@.len()))
+            invariant other@ == seq_reverse(o0.subrange(n - other@.len(), n))
+            invariant capacity(*self) >= s0.len() + n
+            decreases other@.len()
+        {
+            proof {
+                reverse_last(o0.subrange(n - other@.len(), n));
+                subrange_push(o0, n - other@.len());
+            }
+            match vec_pop(other) {
+                Some(x) => vec_push(self, x),
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Copy> Vec<T> {
+    pub fn get(&self, i: usize) -> Option<T>
+        ensures i < self@.len() ==> result == Some(self@[i])
+        ensures i >= self@.len() ==> result == None
+    {
+        if i < self.len() {
+            Some(self[i])
+        } else {
+            None
+        }
+    }
+
+    pub fn last(&self) -> Option<T>
+        ensures self@.len() == 0 ==> result == None
+        ensures self@.len() > 0 ==> result == Some(self@[self@.len() - 1])
+    {
+        if self.len() == 0 {
+            None
+        } else {
+            Some(self[self.len() - 1])
+        }
+    }
+
+    pub fn try_extend_from_slice(&mut self, s: &[T]) -> Result<(), AllocError>
+        uses alloc
+        ensures match result {
+            Ok(_) => self@ == old(*self)@.concat(s@),
+            Err(_) => self@ == old(*self)@,
+        }
+    {
+        if !vec_try_reserve(self, s.len()) {
+            return Err(AllocError {});
+        }
+        vec_extend_from_slice(self, s);
+        Ok(())
+    }
+
+    pub fn try_from_slice(s: &[T]) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == s@,
+            Err(_) => true,
+        }
+    {
+        let mut v: Vec<T> = vec_new();
+        if !vec_try_reserve(&mut v, s.len()) {
+            return Err(AllocError {});
+        }
+        vec_extend_from_slice(&mut v, s);
+        Ok(v)
+    }
+
+    pub fn try_filled(x: T, n: usize) -> Result<Vec<T>, AllocError>
+        uses alloc
+        ensures match result {
+            Ok(v) => v@ == seq_repeat(x, n),
+            Err(_) => true,
+        }
+    {
+        let mut v: Vec<T> = vec_new();
+        if !vec_try_reserve(&mut v, n) {
+            return Err(AllocError {});
+        }
+        let mut i: usize = 0;
+        while i < n
+            invariant i <= n
+            invariant v@ == seq_repeat(x, i)
+            invariant capacity(v) >= n
+            decreases n - i
+        {
+            vec_push(&mut v, x);
+            i += 1;
+        }
+        Ok(v)
+    }
+}
+
+impl<T: Eq> Vec<T> {
+    pub fn contains(&self, x: &T) -> bool
+        ensures result == seq_contains(self@, *x)
+    {
+        let mut i: usize = 0;
+        while i < self.len()
+            invariant i <= self@.len()
+            invariant forall |k in 0..i| self@[k] != *x
+            decreases self@.len() - i
+        {
+            if self[i].eq(x) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+impl<T: Eq> Eq for Vec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.len()
+            invariant i <= self@.len() && self@.len() == other@.len()
+            invariant self@.subrange(0, i) == other@.subrange(0, i)
+            decreases self@.len() - i
+        {
+            if !self[i].eq(&other[i]) {
+                return false;
+            }
+            proof {
+                subrange_push(self@, i as int);
+                subrange_push(other@, i as int);
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl<T: Clone> Clone for Vec<T> {
+    fn try_clone(&self) -> Result<Vec<T>, AllocError> {
+        let mut out: Vec<T> = vec_new();
+        if !vec_try_reserve(&mut out, self.len()) {
+            return Err(AllocError {});
+        }
+        let mut i: usize = 0;
+        while i < self.len()
+            invariant i <= self@.len()
+            invariant out@ == self@.subrange(0, i)
+            invariant capacity(out) >= self@.len()
+            decreases self@.len() - i
+        {
+            let c: T = self[i].try_clone()?;
+            proof {
+                subrange_push(self@, i as int);
+            }
+            vec_push(&mut out, c);
+            i += 1;
+        }
+        Ok(out)
+    }
+}

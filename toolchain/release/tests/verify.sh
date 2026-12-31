@@ -8,7 +8,8 @@
 # goals.json, outcomes.json and toolchain.json hold what its front end, its
 # goal generator and its proof checker had determined, and native.json the
 # record of its backend. For a directory in place of a file the answers are
-# those of the current crates/kamotsu/src/verify.rs, "expected a regular file".
+# those of crates/kamotsu/src/verify.rs at revision ffcb95ce7, "expected a
+# regular file".
 set -eu
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)

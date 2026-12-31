@@ -41,11 +41,11 @@ program() {
 modules() { prefix=$1; shift; for m do printf 'toolchain/%s%s ' "$prefix" "$m"; done; }
 
 # The audited digest names the Core that the replay runs, and the source of that
-# Core is unchanged since the review.
+# Core is unchanged since the review. The digest is written here a second time,
+# as the reference had it in AUDITED_CORE_DIGEST. A new one needs a new review.
 part_kernel() {
-    pin=$(sed -n 's/^    "\([0-9a-f]\{64\}\)";$/\1/p' "$root/crates/kamotsu/src/native_proof/kernel.rs")
-    [ -n "$pin" ] || pin=$(sed -n 's/^const AUDITED.*b"\([0-9a-f]\{64\}\)";$/\1/p' "$here/np_audited.mkt")
-    grep -q "b\"$pin\"" "$here/np_audited.mkt" || fail "the audited digest is not the one of the reference"
+    pin=db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001
+    grep -q "b\"$pin\"" "$here/np_audited.mkt" || fail "the audited digest is not the reviewed one"
     { printf 'makoto.core.v1\000'; tr -d '\n' < "$audited"; } > "$tmp/tagged"
     [ "$(shasum -a 256 "$tmp/tagged" | cut -d ' ' -f 1)" = "$pin" ] || fail "the stored checker is not the audited one"
     [ "$(shasum -a 256 "$root/crates/kamotsu/src/native_proof/kernel.mkt" | cut -d ' ' -f 1)" = 063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a ] || fail "the source of the arithmetic checker changed"

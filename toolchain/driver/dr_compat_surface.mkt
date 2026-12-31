@@ -1,0 +1,667 @@
+// The source surface of a checked package, and what a later version of it
+// changes for the packages that use it (kotowari/05, 2.5).
+//
+// A row is one declaration. Its digest is over a normalized term without
+// table numbers, places or bound names (fr_review), so a comparison of two
+// packages needs no number of either program. A closure is the digest of a
+// declaration with everything that it reaches.
+//
+// Interface
+//   collect(e, modules, owners, library)  the surface of a package. The two
+//                         lists say which package owns each module
+//   unusable(s, side)     why the surface has no comparison, or nothing
+// The comparison of two surfaces is in dr_compat_delta.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::fill;
+use cert_text::put;
+use fr_state::Env;
+use fr_state::def;
+use fr_state::h;
+use fr_state::word;
+use image::Image;
+
+// The kinds of declarations, as positions in KINDS.
+const KINDS: [u8; 75] = b"struct enum refinement alias constant example fn spec_fn lemma axiom source";
+pub const STRUCT: u64 = 0;
+pub const ENUM: u64 = 1;
+pub const REFINEMENT: u64 = 2;
+pub const ALIAS: u64 = 3;
+pub const CONSTANT: u64 = 4;
+pub const EXAMPLE: u64 = 5;
+pub const FN: u64 = 6;
+pub const SPEC_FN: u64 = 7;
+pub const LEMMA: u64 = 8;
+pub const AXIOM: u64 = 9;
+
+pub const MODULE: usize = 0; // a string of the program, like the name
+pub const NAME: usize = 1;
+pub const KIND: usize = 2;
+pub const PUBLIC: usize = 3;
+pub const SEALED: usize = 4;
+pub const ENTRY: usize = 5;
+// The Core number of a type, function, lemma or example. The target of an
+// alias and the definition of a constant are nodes.
+pub const CORE: usize = 6;
+// The front end's record of the fields or variants, or 0 for a type of the
+// language. For a constant, the type of its uses.
+pub const INFO: usize = 7;
+pub const OWNER: usize = 8; // an entry of Surface.owners
+pub const DEPS: usize = 9; // the first of its dependencies, and the end of them
+pub const DEPS_END: usize = 10;
+pub const CHECKED: usize = 11; // a function with err_only_on_alloc_failure
+pub const CELLS: usize = 12;
+
+pub const SLOT_CELLS: usize = 4; // the row, the name, the first source and the end
+
+pub struct Surface {
+    pub rows: Vec<u64>, pub digests: Vec<u8>, pub deps: Vec<usize>,
+    // The definition term of each row, for the closures.
+    pub terms: Vec<u8>, pub term_ends: Vec<usize>,
+    pub modules: List, pub owners: List,
+    // For each Core type its row plus one, and whether a user can name it.
+    pub types: Vec<usize>, pub nameable: Vec<usize>,
+    pub slots: Vec<usize>, pub slot_names: List, pub sources: Vec<usize>,
+    pub problem: Vec<u8>
+}
+
+// ---- Terms -----------------------------------------------------------------
+
+fn frame(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut part = [0u8; 8];
+    let mut left = n;
+    let mut i = 8usize;
+    while i > 0 { i -= 1; part[i] = (left % 256) as u8; left = left / 256; }
+    put(&mut out, &part);
+}
+pub fn open(out: &mut Vec<u8>, name: &[u8], children: usize) uses alloc {
+    frame(&mut out, name.len());
+    put(&mut out, &name);
+    frame(&mut out, children);
+}
+pub fn atom(out: &mut Vec<u8>, name: &[u8]) uses alloc { open(&mut out, &name, 0); }
+fn truth(out: &mut Vec<u8>, x: bool) uses alloc { if x { atom(&mut out, b"true"); } else { atom(&mut out, b"false"); } }
+
+pub fn stream(kind: &[u8]) -> std::sha256::Stream {
+    let zero = [0u8];
+    let mut hash = std::sha256::stream();
+    let _a = std::sha256::update(&mut hash, b"makoto.definitions.v1");
+    let _b = std::sha256::update(&mut hash, &zero);
+    let _c = std::sha256::update(&mut hash, &kind);
+    let _d = std::sha256::update(&mut hash, &zero);
+    hash
+}
+// `sha256:` and the digest of a term. A stream takes any input of this size.
+pub fn finish(hash: &mut std::sha256::Stream) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    match std::sha256::finalize(&hash) { Some(hex) => { put(&mut out, b"sha256:"); put(&mut out, &hex); }, None => {}, }
+    out
+}
+pub fn digest(kind: &[u8], term: &[u8]) -> Vec<u8> uses alloc {
+    let mut hash = stream(&kind);
+    let _full = std::sha256::update(&mut hash, &term);
+    finish(&mut hash)
+}
+
+// ---- Rows ------------------------------------------------------------------
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+pub fn text(p: &Image, s: u64) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); core_types::put_text(&p, s, &mut out); out }
+pub fn at(s: &Surface, r: usize, field: usize) -> u64 { s.rows[r * CELLS + field] }
+pub fn count(s: &Surface) -> usize { s.rows.len() / CELLS }
+fn put_full(p: &Image, module: u64, name: u64, out: &mut Vec<u8>) uses alloc {
+    core_types::put_text(&p, module, &mut out);
+    put(&mut out, b"::");
+    core_types::put_text(&p, name, &mut out);
+}
+pub fn full(p: &Image, s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_full(&p, at(&s, r, MODULE), at(&s, r, NAME), &mut out);
+    out
+}
+pub fn kind_word(k: u64) -> Vec<u8> uses alloc { cert_text::word(&KINDS, k as usize) }
+
+struct Made { t: fr_review::Table, rows: Vec<u64> }
+
+fn row(m: &mut Made, kind: u64, public: bool, sealed: bool, entry: bool, core: u64, info: u64) uses alloc {
+    word(&mut m.rows, 0);
+    word(&mut m.rows, 0);
+    word(&mut m.rows, kind);
+    word(&mut m.rows, if public { 1u64 } else { 0u64 });
+    word(&mut m.rows, if sealed { 1u64 } else { 0u64 });
+    word(&mut m.rows, if entry { 1u64 } else { 0u64 });
+    word(&mut m.rows, core);
+    word(&mut m.rows, info);
+    let mut i = OWNER;
+    while i < CELLS { word(&mut m.rows, 0); i += 1; }
+}
+
+// The fields of a struct with an invariant are a type of their own without a
+// name for users.
+fn exported(e: &Env, i: usize) -> bool { !fr_state::hidden_fields(&e, i) && fr_state::def_public(&e, def(fr_state::DEF_TYPE, i)) }
+
+// The rows in the order in which fr_review declares them.
+fn type_rows(e: &Env, m: &mut Made) uses alloc {
+    for i in 0usize..e.types.len() {
+        let t = e.types[i];
+        let public = exported(&e, i);
+        let sealed = h(&e, h(&e, t, fr_state::TYPE_SRC), fr_state::SRC_ROLE) == syn_ast::ROLE_SPEC;
+        let core = h(&e, t, fr_state::TYPE_CORE);
+        if core == 0 { row(&mut m, ALIAS, public, sealed, false, fr_state::h_core(&e, t, fr_state::TYPE_BODY), 0); continue; }
+        let k = h(&e, t, fr_state::TYPE_KIND);
+        let body = h(&e, t, fr_state::TYPE_BODY) as u64;
+        let id = core as u64 - 1;
+        if k == fr_state::RES_FIELDS { row(&mut m, STRUCT, public, sealed, false, id, body); }
+        else if k == fr_state::RES_VARIANTS { row(&mut m, ENUM, public, sealed, false, id, body); }
+        else { row(&mut m, REFINEMENT, public, sealed, false, id, 0); }
+    }
+    for k in 0usize..e.synth.len() {
+        let id = (e.core_types.len() + k) as u64;
+        let whole = image::tag(&e.img, core_types::type_def(&e.img, id)) == core_ids::TYPEDEF_STRUCT;
+        row(&mut m, if whole { STRUCT } else { ENUM }, false, true, false, id, 0);
+    }
+}
+fn list_of(e: &Env, field: usize) -> u64 { image::get(&e.img, e.img.root, field) }
+fn constant_rows(e: &mut Env, m: &mut Made) uses alloc {
+    for i in 0usize..e.consts.len() {
+        let c = image::item(&e.img, list_of(&e, core_ids::PROGRAM_CONSTS), i);
+        let ty = image::get(&e.img, c, core_ids::CONSTDEF_TY);
+        let natural = fr_sema::erase_leaves(&mut e, ty);
+        let public = image::get(&e.img, c, core_ids::CONSTDEF_PUBLIC) != 0;
+        row(&mut m, CONSTANT, public, fr_state::spec_defined(&e, def(fr_state::DEF_CONST, i)), false, c, natural);
+    }
+}
+fn callable_rows(e: &Env, m: &mut Made) uses alloc {
+    let entry = list_of(&e, core_ids::PROGRAM_ENTRY);
+    for i in 0usize..e.order.len() {
+        let id = fr_state::fn_id(i);
+        let f = image::item(&e.img, list_of(&e, core_ids::PROGRAM_FNS), id as usize);
+        let public = image::get(&e.img, f, core_ids::FUNC_PUBLIC) != 0;
+        row(&mut m, FN, public, fr_state::spec_defined(&e, def(fr_state::DEF_FN, e.order[i])), entry == id + 1, id, 0);
+        let d = h(&e, e.fns[e.order[i]], fr_state::FN_DECL);
+        if d != 0 && fr_state::has_attr(&e, h(&e, d, fr_state::SRC_ITEM), b"err_only_on_alloc_failure") {
+            let last = m.rows.len() - CELLS + CHECKED;
+            m.rows[last] = 1;
+        }
+    }
+    let specs = list_of(&e, core_ids::PROGRAM_SPEC_FNS);
+    for i in 0usize..image::len(&e.img, specs) {
+        let f = image::item(&e.img, specs, i);
+        row(&mut m, SPEC_FN, image::get(&e.img, f, core_ids::SPECFN_PUBLIC) != 0, image::get(&e.img, f, core_ids::SPECFN_SEALED) != 0, false, i as u64, 0);
+    }
+    let lemmas = list_of(&e, core_ids::PROGRAM_LEMMAS);
+    for i in 0usize..image::len(&e.img, lemmas) {
+        let l = image::item(&e.img, lemmas, i);
+        let kind = if image::get(&e.img, l, core_ids::LEMMA_BODY) == 0 { AXIOM } else { LEMMA };
+        row(&mut m, kind, image::get(&e.img, l, core_ids::LEMMA_PUBLIC) != 0, fr_state::spec_defined(&e, def(fr_state::DEF_LEMMA, i)), false, i as u64, 0);
+    }
+}
+
+fn target_of(e: &Env, i: usize) -> u64 { image::get(&e.img, image::item(&e.img, list_of(&e, core_ids::PROGRAM_EXAMPLES), i), core_ids::EXAMPLE_CALLEE) }
+// Only the examples of a specification file have a row.
+fn example_rows(e: &Env, m: &mut Made) uses alloc {
+    let entry = list_of(&e, core_ids::PROGRAM_ENTRY);
+    for i in 0usize..e.examples.len() {
+        if h(&e, h(&e, e.examples[i], fr_state::EX_SRC), fr_state::SRC_ROLE) != syn_ast::ROLE_SPEC { continue; }
+        let x = image::item(&e.img, list_of(&e, core_ids::PROGRAM_EXAMPLES), i);
+        let id = target_of(&e, i);
+        let f = image::item(&e.img, list_of(&e, core_ids::PROGRAM_FNS), id as usize);
+        let mut n = fr_review::begin(b"example", false, true, false);
+        open(&mut n.out, b"example", 6);
+        fr_review::known_as(&e.img, &mut n, image::get(&e.img, f, core_ids::FUNC_NAME));
+        truth(&mut n.out, image::get(&e.img, f, core_ids::FUNC_PUBLIC) != 0);
+        truth(&mut n.out, entry == id + 1);
+        truth(&mut n.out, image::get(&e.img, x, core_ids::EXAMPLE_POSITIVE) != 0);
+        let args = image::get(&e.img, x, core_ids::EXAMPLE_ARGS);
+        open(&mut n.out, b"args", image::len(&e.img, args));
+        for k in 0usize..image::len(&e.img, args) {
+            let a = image::item(&e.img, args, k);
+            open(&mut n.out, b"arg", 2);
+            fr_review::term(&e.img, &mut n, image::get(&e.img, a, core_ids::EXAMPLEARG_BEFORE));
+            optional(&e.img, &mut n, b"after", image::get(&e.img, a, core_ids::EXAMPLEARG_AFTER));
+        }
+        optional(&e.img, &mut n, b"result", image::get(&e.img, x, core_ids::EXAMPLE_OUTCOME));
+        let q = image::get(&e.img, x, core_ids::EXAMPLE_NAME);
+        fr_review::declare(&mut m.t, image::get(&e.img, q, core_ids::QNAME_MODULE), image::get(&e.img, q, core_ids::QNAME_NAME), &n);
+        row(&mut m, EXAMPLE, false, true, false, i as u64, 0);
+    }
+}
+fn optional(p: &Image, n: &mut fr_review::Norm, name: &[u8], v: u64) uses alloc {
+    if v == 0 { open(&mut n.out, &name, 0); return; }
+    open(&mut n.out, &name, 1);
+    fr_review::term(&p, &mut n, v - 1);
+}
+
+// The name of a definition in the program, as two of its strings.
+fn slice_len(s: &[u8]) -> usize { s.len() }
+fn text_size(tree: &syn_ast::Ast, id: usize) -> usize { slice_len(&tree.texts[id]) }
+
+fn defined(e: &mut Env, d: usize) -> [u64; 2] uses alloc {
+    let mut whole: Vec<u8> = vec_new();
+    fr_facts::put_name(&mut e, d, &mut whole);
+    let own = fr_state::module_name(&e, fr_state::def_module(&e, d));
+    let module = fr_state::string(&mut e, own);
+    let first = text_size(&e.tree, own) + 2;
+    let rest = fr_state::text(&mut e, &whole[first..whole.len()]);
+    let name = fr_state::string(&mut e, rest);
+    [module, name]
+}
+
+// ---- Dependencies ----------------------------------------------------------
+
+// Pairs of a declaration and a name that it uses, before the rows have their
+// final places.
+struct Links { from: Vec<usize>, names: Vec<u64> }
+
+fn link(l: &mut Links, from: usize, module: u64, name: u64) uses alloc {
+    cell(&mut l.from, from);
+    word(&mut l.names, module);
+    word(&mut l.names, name);
+}
+
+fn example_at(e: &Env, m: &Made, first: usize, file: usize, lo: usize, hi: usize) -> usize {
+    let mut r = first;
+    while r < m.rows.len() / CELLS {
+        let i = m.rows[r * CELLS + CORE] as usize;
+        let place = syn_ast::span(&e.tree, h(&e, h(&e, e.examples[i], fr_state::EX_SRC), fr_state::SRC_ITEM));
+        if place.file == file && place.lo == lo && place.hi == hi { return r + 1; }
+        r += 1;
+    }
+    0
+}
+
+// Core has no aliases, and the values of constants instead of their names.
+// So the written names count with those in the terms.
+fn links(e: &mut Env, m: &Made, order: &[usize], refs: &[usize], names: &[u64]) -> Links uses alloc {
+    let mut out = Links { from: vec_new(), names: vec_new() };
+    let mut examples = m.rows.len() / CELLS;
+    while examples > 0 && m.rows[(examples - 1) * CELLS + KIND] == EXAMPLE { examples -= 1; }
+    for r in 0usize..m.rows.len() / CELLS {
+        let mut k = m.t.starts[r];
+        while k < m.t.starts[r + 1] { link(&mut out, r, m.t.mentions[k], m.t.mentions[k + 1]); k += 2; }
+    }
+    let mut r = 0usize;
+    let mut i = 0usize;
+    // The names are asked for in runs of one item.
+    let mut last = 0usize;
+    let mut last_row = 0usize;
+    while r < refs.len() {
+        let site = refs[r + fr_facts::REF_SITE];
+        let mut from = 0usize;
+        if site == fr_facts::SITE_DECLARATION {
+            let whose = refs[r + fr_facts::REF_OWNER];
+            if whose != last {
+                let q = defined(&mut e, whose);
+                last = whose;
+                last_row = fr_review::find_row(&e.img, &m.t, &order, q[0], q[1]);
+            }
+            from = last_row;
+        } else if site == fr_facts::SITE_EXAMPLE {
+            from = example_at(&e, &m, examples, refs[r + fr_facts::REF_FILE], refs[r + fr_facts::REF_ITEM_LO], refs[r + fr_facts::REF_ITEM_HI]);
+        }
+        if from != 0 { link(&mut out, from - 1, names[i], names[i + 1]); }
+        r += fr_facts::REF_CELLS;
+        i += 2;
+    }
+    out
+}
+
+fn before(p: &Image, a: u64, b: u64, c: u64, d: u64) -> bool {
+    let first = image::compare_strings(&p, a, c);
+    first < 0 || (first == 0 && image::compare_strings(&p, b, d) < 0)
+}
+
+pub fn insert(list: &mut Vec<usize>, from: usize, x: usize) uses alloc {
+    let mut i = list.len();
+    while i > from {
+        if list[i - 1] == x { return; }
+        if list[i - 1] < x { break; }
+        i -= 1;
+    }
+    cell(&mut list, x);
+    let mut k = list.len() - 1;
+    while k > i { list[k] = list[k - 1]; k -= 1; }
+    list[i] = x;
+}
+
+// The first name in a set that has no declaration.
+struct Gap { module: u64, name: u64, some: bool }
+fn gap(p: &Image, g: &mut Gap, module: u64, name: u64) {
+    if !g.some || before(&p, module, name, g.module, g.name) { g.module = module; g.name = name; g.some = true; }
+}
+
+fn note(s: &mut Surface, words: &[u8]) uses alloc { if s.problem.len() == 0 { put(&mut s.problem, &words); } }
+
+// ---- Written types of a slot -----------------------------------------------
+
+struct Slots { rows: Vec<usize>, names: List, sources: Vec<u64> }
+
+fn first_ref(refs: &[usize], file: usize, lo: usize) -> usize {
+    let mut low = 0usize;
+    let mut high = refs.len() / fr_facts::REF_CELLS;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let r = mid * fr_facts::REF_CELLS;
+        let f = refs[r + fr_facts::REF_FILE];
+        if f < file || (f == file && refs[r + fr_facts::REF_LO] < lo) { low = mid + 1; } else { high = mid; }
+    }
+    low
+}
+
+// The declarations that the written type of a slot names, also inside the
+// lengths of its arrays.
+fn slot(e: &Env, l: &mut Slots, refs: &[usize], names: &[u64], from: usize, name: &[u8], ty: usize) uses alloc {
+    if ty == 0 { return; }
+    let place = syn_ast::span(&e.tree, ty);
+    let start = l.sources.len();
+    let mut i = first_ref(&refs, place.file, place.lo);
+    while i * fr_facts::REF_CELLS < refs.len() {
+        let r = i * fr_facts::REF_CELLS;
+        if refs[r + fr_facts::REF_FILE] != place.file || refs[r + fr_facts::REF_LO] >= place.hi { break; }
+        if refs[r + fr_facts::REF_HI] <= place.hi { word(&mut l.sources, names[i * 2]); word(&mut l.sources, names[i * 2 + 1]); }
+        i += 1;
+    }
+    if l.sources.len() == start { return; }
+    cell(&mut l.rows, from);
+    cert_text::push(&mut l.names, &name);
+    cell(&mut l.rows, cert_text::entries(&l.names) - 1);
+    cell(&mut l.rows, start);
+    cell(&mut l.rows, l.sources.len());
+}
+fn numbered(name: &[u8], i: usize) -> Vec<u8> uses alloc { let mut out = cert_text::copy(&name); cert_text::number(&mut out, i as u64); out }
+
+fn slots(e: &Env, refs: &[usize], names: &[u64]) -> Slots uses alloc {
+    let mut l = Slots { rows: vec_new(), names: cert_text::list(), sources: vec_new() };
+    let mut r = 0usize;
+    for i in 0usize..e.types.len() {
+        let form = h(&e, e.types[i], fr_state::TYPE_FORM);
+        let item = h(&e, h(&e, e.types[i], fr_state::TYPE_SRC), fr_state::SRC_ITEM);
+        if form == fr_state::FORM_STRUCT {
+            let fields = syn_ast::get(&e.tree, item, syn_ast::STRUCT_FIELDS);
+            for k in 0usize..syn_ast::len(&e.tree, fields) {
+                let f = syn_ast::item(&e.tree, fields, k);
+                let mut path = cert_text::copy(b"field/");
+                let own = syn_ast::name(&e.tree, syn_ast::get(&e.tree, f, syn_ast::FIELD_DECL_NAME));
+                fr_state::put_text(&mut path, &e.tree, own);
+                slot(&e, &mut l, &refs, &names, r, &path, syn_ast::get(&e.tree, f, syn_ast::FIELD_DECL_TYPE));
+            }
+        }
+        if form == fr_state::FORM_ALIAS { slot(&e, &mut l, &refs, &names, r, b"target", syn_ast::get(&e.tree, item, syn_ast::ALIAS_TYPE)); }
+        r += 1;
+    }
+    r += e.synth.len();
+    for i in 0usize..e.consts.len() {
+        let item = h(&e, h(&e, e.consts[i], fr_state::CONST_SRC), fr_state::SRC_ITEM);
+        slot(&e, &mut l, &refs, &names, r, b"constant", syn_ast::get(&e.tree, item, syn_ast::CONST_TYPE));
+        r += 1;
+    }
+    for i in 0usize..e.order.len() {
+        let src = fr_state::head(&e, e.order[i]);
+        if src != 0 {
+            let item = h(&e, src, fr_state::SRC_ITEM);
+            let f = image::item(&e.img, list_of(&e, core_ids::PROGRAM_FNS), fr_state::fn_id(i) as usize);
+            let own = image::get(&e.img, f, core_ids::FUNC_PARAMS);
+            // A receiver is the first parameter and has no written type.
+            let off = if syn_ast::get(&e.tree, item, syn_ast::FN_SELF) != 0 { 1usize } else { 0usize };
+            let params = syn_ast::get(&e.tree, item, syn_ast::FN_PARAMS);
+            for j in 0usize..syn_ast::len(&e.tree, params) {
+                if image::get(&e.img, image::item(&e.img, own, j + off), core_ids::PARAM_MODE) != core_ids::PARAMMODE_REFMUT { continue; }
+                let name = numbered(b"parameter/", j + off);
+                slot(&e, &mut l, &refs, &names, r, &name, syn_ast::get(&e.tree, syn_ast::item(&e.tree, params, j), syn_ast::PARAM_TYPE));
+            }
+            slot(&e, &mut l, &refs, &names, r, b"result", syn_ast::get(&e.tree, item, syn_ast::FN_RET));
+        }
+        r += 1;
+    }
+    l
+}
+
+// ---- The surface -----------------------------------------------------------
+
+pub fn position(l: &List, words: &[u8]) -> usize {
+    let mut lo = 0usize;
+    let mut hi = cert_text::entries(&l);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = cert_text::compare_entry(&l, mid, &words);
+        if c == 0 { return mid + 1; }
+        if c < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    0
+}
+
+// `modules` is ascending and `owners` has the owner of each of them.
+pub fn collect(e: &mut Env, modules: &List, owners: &List, library: bool) -> Surface uses alloc {
+    let mut m = Made { t: fr_review::Table { names: vec_new(), digests: vec_new(), starts: vec_new(), mentions: vec_new(), good: true }, rows: vec_new() };
+    cell(&mut m.t.starts, 0);
+    fr_review::user_types(&mut e, &mut m.t);
+    fr_review::user_constants(&e, &mut m.t);
+    fr_review::callables(&e, &mut m.t);
+    type_rows(&e, &mut m);
+    constant_rows(&mut e, &mut m);
+    callable_rows(&e, &mut m);
+    example_rows(&e, &mut m);
+    assert m.t.good && m.t.names.len() / 2 == m.rows.len() / CELLS;
+
+    let refs = fr_facts::references(&e);
+    let mut names: Vec<u64> = vec_new();
+    let mut r = 0usize;
+    while r < refs.len() {
+        let q = defined(&mut e, refs[r + fr_facts::REF_TARGET]);
+        word(&mut names, q[0]);
+        word(&mut names, q[1]);
+        r += fr_facts::REF_CELLS;
+    }
+    let sorted = fr_review::table_order(&e.img, &m.t);
+    let l = links(&mut e, &m, &sorted, &refs, &names);
+    let w = slots(&e, &refs, &names);
+    let mut s = Surface {
+        rows: vec_new(), digests: vec_new(), deps: vec_new(), terms: vec_new(), term_ends: vec_new(),
+        modules: cert_text::list(), owners: cert_text::list(), types: vec_new(), nameable: vec_new(),
+        slots: vec_new(), slot_names: cert_text::list(), sources: vec_new(), problem: vec_new()
+    };
+    exports(&mut e, &mut s, &m, &sorted);
+    spaces(&e, &mut s, &modules, library);
+    for i in 0usize..cert_text::entries(&owners) { let name = cert_text::entry(&owners, i); cert_text::push(&mut s.owners, &name); }
+    let places = placed(&e, &mut s, &m, &sorted, &modules, library);
+    joined(&e, &mut s, &m, &sorted, &places, &l);
+    nameables(&e, &mut s, &places);
+    definitions(&e, &mut s);
+    written(&e, &mut s, &m, &sorted, &places, &w);
+    s
+}
+
+// A public item without a declaration in the program is a template, a trait
+// or a constant function. Its instances alone say too little.
+fn exports(e: &mut Env, s: &mut Surface, m: &Made, sorted: &[usize]) uses alloc {
+    let mut g = Gap { module: 0, name: 0, some: false };
+    let sizes = [e.fn_count, e.spec_count, e.lemma_count, e.types.len(), e.consts.len(), e.const_fns.len(), e.traits.len()];
+    let kinds = [fr_state::DEF_FN, fr_state::DEF_SPEC, fr_state::DEF_LEMMA, fr_state::DEF_TYPE, fr_state::DEF_CONST, fr_state::DEF_CONST_FN, fr_state::DEF_TRAIT];
+    for k in 0usize..7 {
+        for i in 0usize..sizes[k] {
+            let d = def(kinds[k], i);
+            if !fr_state::def_public(&e, d) { continue; }
+            let q = defined(&mut e, d);
+            if fr_review::find_row(&e.img, &m.t, &sorted, q[0], q[1]) == 0 { gap(&e.img, &mut g, q[0], q[1]); }
+        }
+    }
+    if !g.some { return; }
+    let mut words = cert_text::copy(b" export `");
+    put_full(&e.img, g.module, g.name, &mut words);
+    put(&mut words, b"` has no source correspondence");
+    note(&mut s, &words);
+}
+
+// The entry module of a library is made by the tools.
+fn spaces(e: &Env, s: &mut Surface, modules: &List, library: bool) uses alloc {
+    let mut all = cert_text::list();
+    for i in 0usize..e.mods.len() {
+        let mut name: Vec<u8> = vec_new();
+        fr_state::put_text(&mut name, &e.tree, fr_state::module_name(&e, i));
+        if !(library && is(&name, b"main")) { cert_text::push(&mut all, &name); }
+    }
+    s.modules = cert_text::sorted(&all);
+    for i in 0usize..cert_text::entries(&s.modules) {
+        let name = cert_text::entry(&s.modules, i);
+        if position(&modules, &name) != 0 { continue; }
+        let words = fill(b" module `{}` lacks an owner", &name, b"", b"");
+        note(&mut s, &words);
+    }
+}
+
+// The rows in the order of their names. For each declaration of fr_review,
+// its row plus one. The last of two with one name counts.
+fn placed(e: &Env, s: &mut Surface, m: &Made, sorted: &[usize], modules: &List, library: bool) -> Vec<usize> uses alloc {
+    let mut places: Vec<usize> = vec_new();
+    for _i in 0usize..sorted.len() { cell(&mut places, 0); }
+    for i in 0usize..sorted.len() {
+        let k = sorted[i];
+        let module = m.t.names[k * 2];
+        let name = m.t.names[k * 2 + 1];
+        if i + 1 < sorted.len() && m.t.names[sorted[i + 1] * 2] == module && m.t.names[sorted[i + 1] * 2 + 1] == name { continue; }
+        let own = text(&e.img, module);
+        if library && is(&own, b"main") { continue; }
+        let to = s.rows.len();
+        for f in 0usize..CELLS { word(&mut s.rows, m.rows[k * CELLS + f]); }
+        s.rows[to + MODULE] = module;
+        s.rows[to + NAME] = name;
+        s.rows[to + OWNER] = position(&modules, &own) as u64;
+        put(&mut s.digests, &m.t.digests[k * 64..k * 64 + 64]);
+        places[k] = to / CELLS + 1;
+    }
+    places
+}
+
+fn joined(e: &Env, s: &mut Surface, m: &Made, sorted: &[usize], places: &[usize], l: &Links) uses alloc {
+    let mut heads: Vec<usize> = vec_new();
+    let mut next: Vec<usize> = vec_new();
+    for _i in 0usize..count(&s) { cell(&mut heads, 0); }
+    for i in 0usize..l.from.len() {
+        let r = places[l.from[i]];
+        if r == 0 { cell(&mut next, 0); continue; }
+        cell(&mut next, heads[r - 1]);
+        heads[r - 1] = i + 1;
+    }
+    for r in 0usize..count(&s) {
+        let first = s.deps.len();
+        let mut g = Gap { module: 0, name: 0, some: false };
+        let mut i = heads[r];
+        while i != 0 {
+            let module = l.names[(i - 1) * 2];
+            let name = l.names[(i - 1) * 2 + 1];
+            i = next[i - 1];
+            let k = fr_review::find_row(&e.img, &m.t, &sorted, module, name);
+            if k == 0 || places[k - 1] == 0 { gap(&e.img, &mut g, module, name); } else { insert(&mut s.deps, first, places[k - 1] - 1); }
+        }
+        s.rows[r * CELLS + DEPS] = first as u64;
+        s.rows[r * CELLS + DEPS_END] = s.deps.len() as u64;
+        if at(&s, r, OWNER) == 0 {
+            let q = full(&e.img, &s, r);
+            let words = fill(b" declaration `{}` lacks an owner", &q, b"", b"");
+            note(&mut s, &words);
+        }
+        if g.some {
+            let q = full(&e.img, &s, r);
+            let mut other: Vec<u8> = vec_new();
+            put_full(&e.img, g.module, g.name, &mut other);
+            let words = fill(b" declaration `{}` depends on unrepresented `{}`", &q, &other, b"");
+            note(&mut s, &words);
+        }
+    }
+}
+
+fn is_nominal(k: u64) -> bool { k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED }
+
+// 1 for a type that a user can name, 2 when a public alias names it, and 3
+// for a type of the language.
+fn nameables(e: &Env, s: &mut Surface, places: &[usize]) uses alloc {
+    for _i in 0usize..core_types::type_count(&e.img) { cell(&mut s.nameable, 0); cell(&mut s.types, 0); }
+    for i in 0usize..e.types.len() + e.synth.len() {
+        let mut id = i - 0;
+        if i < e.types.len() {
+            let core = h(&e, e.types[i], fr_state::TYPE_CORE);
+            let public = exported(&e, i);
+            if core == 0 {
+                let to = fr_state::h_core(&e, e.types[i], fr_state::TYPE_BODY);
+                if public && is_nominal(image::tag(&e.img, to)) { s.nameable[image::payload(&e.img, to) as usize] = 2; }
+                continue;
+            }
+            id = core - 1;
+            if public && s.nameable[id] == 0 { s.nameable[id] = 1; }
+        } else {
+            id = e.core_types.len() + i - e.types.len();
+            s.nameable[id] = 3;
+        }
+        s.types[id] = places[i];
+    }
+}
+
+// What a closure says about each row.
+fn definitions(e: &Env, s: &mut Surface) uses alloc {
+    for r in 0usize..count(&s) {
+        let owner = owner_of(&s, r);
+        let kind = kind_word(at(&s, r, KIND));
+        open(&mut s.terms, b"definition", 5);
+        atom(&mut s.terms, &owner);
+        // The number of an example is not a part of what it says.
+        let mut name = full(&e.img, &s, r);
+        if at(&s, r, KIND) == EXAMPLE { let module = text(&e.img, at(&s, r, MODULE)); cert_text::reset(&mut name, &module); }
+        atom(&mut s.terms, &name);
+        atom(&mut s.terms, &kind);
+        let own = normalized(&s, r);
+        atom(&mut s.terms, &own);
+        let mut more: Vec<u8> = vec_new();
+        dependency_terms(&e, &s, r, &mut more);
+        put(&mut s.terms, &more);
+        cell(&mut s.term_ends, s.terms.len());
+    }
+}
+pub fn normalized(s: &Surface, r: usize) -> Vec<u8> uses alloc { let mut out = cert_text::copy(b"sha256:"); put(&mut out, &s.digests[r * 64..r * 64 + 64]); out }
+pub fn dependency_terms(e: &Env, s: &Surface, r: usize, out: &mut Vec<u8>) uses alloc {
+    let first = at(&s, r, DEPS) as usize;
+    let end = at(&s, r, DEPS_END) as usize;
+    open(&mut out, b"dependencies", end - first);
+    for i in first..end { let name = full(&e.img, &s, s.deps[i]); atom(&mut out, &name); }
+}
+pub fn owner_of(s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let i = at(&s, r, OWNER) as usize;
+    if i == 0 { return vec_new(); }
+    cert_text::entry(&s.owners, i - 1)
+}
+
+fn written(e: &Env, s: &mut Surface, m: &Made, sorted: &[usize], places: &[usize], w: &Slots) uses alloc {
+    let mut i = 0usize;
+    while i < w.rows.len() {
+        let r = places[w.rows[i]];
+        let name = cert_text::entry(&w.names, w.rows[i + 1]);
+        let mut k = w.rows[i + 2];
+        let end = w.rows[i + 3];
+        i += SLOT_CELLS;
+        if r == 0 { continue; }
+        let first = s.sources.len();
+        while k < end {
+            let at_row = fr_review::find_row(&e.img, &m.t, &sorted, w.sources[k], w.sources[k + 1]);
+            if at_row != 0 && places[at_row - 1] != 0 { insert(&mut s.sources, first, places[at_row - 1] - 1); }
+            else {
+                let q = full(&e.img, &s, r - 1);
+                let mut other: Vec<u8> = vec_new();
+                put_full(&e.img, w.sources[k], w.sources[k + 1], &mut other);
+                let words = fill(b" `{}` slot `{}` depends on unrepresented `{}`", &q, &name, &other);
+                note(&mut s, &words);
+            }
+            k += 2;
+        }
+        cell(&mut s.slots, r - 1);
+        cert_text::push(&mut s.slot_names, &name);
+        cell(&mut s.slots, cert_text::entries(&s.slot_names) - 1);
+        cell(&mut s.slots, first);
+        cell(&mut s.slots, s.sources.len());
+    }
+}
+
+pub fn unusable(s: &Surface, side: &[u8]) -> Vec<u8> uses alloc {
+    if s.problem.len() == 0 { return vec_new(); }
+    let mut out = cert_text::copy(&side);
+    put(&mut out, &s.problem);
+    out
+}

@@ -37,35 +37,81 @@ pub fn sort(order: &mut [usize], keys: &mut [u64], from: usize, to: usize, x: &[
 
 fn energy(sum: i128, count: usize) -> i128 { ((sum * sum) * 65536i128) / (count as i128) }
 
+struct Best { cut: Split, most: i128, even: usize }
+
 // Less squared error is more energy of the sums. Equal cuts go to the more
 // even one, then to the earlier. A cut may gain nothing by itself, because
 // the next one can still separate an interaction.
+fn consider(best: &mut Best, input: usize, a: i64, b: i64, count: usize, sum: i128, n: usize, all: i128) {
+    let score = energy(sum, count) + energy(all - sum, n - count);
+    let least = if count < n - count { count } else { n - count };
+    if !best.cut.found || score > best.most || (score == best.most && least > best.even) {
+        best.cut = Split { found: true, input: input, threshold: a + (b - a) / 2, count: count };
+        best.most = score;
+        best.even = least;
+    }
+}
+
+// A cut can only separate distinct values. If they span at most a byte,
+// visit the same gaps as the sort using one count and sum per value.
+fn narrow(order: &[usize], x: &[u64], y: &[u64], features: usize, input: usize, all: i128, best: &mut Best) -> bool {
+    let mut low = signed(x[order[0] * features + input]);
+    let mut high = low;
+    for i in 1usize..order.len() {
+        let v = signed(x[order[i] * features + input]);
+        if v < low { low = v; }
+        if v > high { high = v; }
+        if high - low >= 256 { return false; }
+    }
+    if low == high { return true; }
+    let mut counts = [0usize; 256];
+    let mut sums = [0i128; 256];
+    for i in 0usize..order.len() {
+        let row = order[i];
+        let k = (signed(x[row * features + input]) - low) as usize;
+        counts[k] += 1;
+        sums[k] += signed(y[row]) as i128;
+    }
+    let mut count = counts[0];
+    let mut sum = sums[0];
+    let mut a = low;
+    for k in 1usize..((high - low) as usize) + 1 {
+        if counts[k] == 0 { continue; }
+        let b = low + (k as i64);
+        consider(&mut best, input, a, b, count, sum, order.len(), all);
+        count += counts[k];
+        sum += sums[k];
+        a = b;
+    }
+    true
+}
+
 pub fn split(order: &mut [usize], keys: &mut [u64], from: usize, to: usize, x: &[u64], y: &[u64], features: usize) -> Split {
     let n = to - from;
     let mut all = 0i128;
     for i in from..to { all += signed(y[order[i]]) as i128; }
-    let mut best = Split { found: false, input: 0, threshold: 0, count: 0 };
-    let mut most = 0i128;
-    let mut even = 0usize;
+    let none = Split { found: false, input: 0, threshold: 0, count: 0 };
+    let mut best = Best { cut: none, most: 0i128, even: 0 };
+    let mut sorted = features;
     for j in 0usize..features {
+        if n >= 32 && narrow(&order[from..to], &x, &y, features, j, all, &mut best) { continue; }
         sort(&mut order, &mut keys, from, to, &x, features, j);
+        sorted = j;
         let mut sum = 0i128;
         for i in 1usize..n {
             sum += signed(y[order[from + i - 1]]) as i128;
             let a = signed(x[order[from + i - 1] * features + j]);
             let b = signed(x[order[from + i] * features + j]);
             if a == b { continue; }
-            let score = energy(sum, i) + energy(all - sum, n - i);
-            let least = if i < n - i { i } else { n - i };
-            if !best.found || score > most || (score == most && least > even) {
-                best = Split { found: true, input: j, threshold: a + (b - a) / 2, count: i };
-                most = score;
-                even = least;
-            }
+            consider(&mut best, j, a, b, i, sum, n, all);
         }
     }
-    if best.found { sort(&mut order, &mut keys, from, to, &x, features, best.input); }
-    best
+    // Keep ties in row-number order, even if every column was constant.
+    if features > 0 {
+        let input = if best.cut.found { best.cut.input } else { features - 1 };
+        if sorted != input { sort(&mut order, &mut keys, from, to, &x, features, input); }
+    }
+    best.cut
 }
 
 // A tree grown to full depth, with the value each node would have as a leaf.

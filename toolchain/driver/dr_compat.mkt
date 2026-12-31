@@ -1,0 +1,650 @@
+// `kamotsu compat`: whether a version of a package can take the place of an
+// earlier one, with a certificate for the answer (kotowari/05-toolchain.md,
+// 2.5), and what the certificates of a directory say about two versions.
+//
+// Interface
+//   compat(r, root, f, carried)      the command, with its exit status: 0
+//                                    compatible, 1 a break or a refusal, 2 a
+//                                    wrong call, 3 no answer
+//   label(r, a, b, dir, carried, out)
+//                                    replay the certificates below `dir` for
+//                                    two frozen graphs. The error of two
+//                                    valid certificates that disagree, or
+//                                    nothing
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use cert_text::reset;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use diag::Sources;
+use diag::Span;
+use dr_compat_cert::Certificate;
+use dr_compat_decide::Open;
+use dr_compat_decide::Pair;
+use dr_compat_facts::Frozen;
+use dr_compat_facts::Side;
+use image::Image;
+use image::get;
+use src_object::Object;
+use src_object::below;
+
+const USAGE: i32 = 2;
+const INPUT: [u8; 5] = b"K0010";
+const NAMES: [u8; 5] = b"K0011";
+const BREAK: [u8; 5] = b"K0209";
+const UNKNOWN: [u8; 5] = b"K0210";
+const CERTIFICATE: [u8; 5] = b"K0211";
+const PUBLISH: [u8; 5] = b"K0306";
+// Where the certificates are without --cert-dir, below the control directory.
+pub const DEFAULT: [u8; 24] = b"target/kamotsu/compat/v1";
+const MAX_CANDIDATES: usize = 16;
+const MAX_ENTRIES: usize = 4096;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+fn text(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { cert_value::text(&d, find(&d, n, &name)) }
+
+// ---- Options ----------------------------------------------------------------------
+
+const OPTIONS: [u8; 41] = b"--from --to --subject --cert-dir --replay";
+const FROM: usize = 0;
+const TO: usize = 1;
+const SUBJECT: usize = 2;
+const DIRECTORY: usize = 3;
+const REPLAY: usize = 4;
+
+// The value of each option in the order of OPTIONS, or nothing.
+fn options(args: &List, problem: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    let count = entries(&args);
+    let mut i = 0usize;
+    while i < count {
+        let flag = entry(&args, i);
+        let known = match cert_text::word_index(&OPTIONS, &flag) { Some(_) => true, None => false, };
+        if !known { let why = fill(b"unexpected argument `{}` for `kamotsu compat`", &flag, b"", b""); reset(&mut problem, &why); return out; }
+        let mut value: Vec<u8> = vec_new();
+        if i + 1 < count { let given = entry(&args, i + 1); put(&mut value, &given); }
+        if value.len() == 0 || value[0] == 45 { let why = fill(b"{} takes a value", &flag, b"", b""); reset(&mut problem, &why); return out; }
+        let mut k = 0usize;
+        while k < i {
+            if cert_text::compare_entry(&args, k, &flag) == 0 { let why = fill(b"supply {} once", &flag, b"", b""); reset(&mut problem, &why); return out; }
+            k += 2;
+        }
+        i += 2;
+    }
+    for n in 0usize..5 {
+        let flag = cert_text::word(&OPTIONS, n);
+        let mut value: Vec<u8> = vec_new();
+        let mut k = 0usize;
+        while k + 1 < count {
+            if cert_text::compare_entry(&args, k, &flag) == 0 { let given = entry(&args, k + 1); put(&mut value, &given); }
+            k += 2;
+        }
+        push(&mut out, &value);
+    }
+    if cert_text::compare_entry(&out, FROM, b"") == 0 || cert_text::compare_entry(&out, TO, b"") == 0 { reset(&mut problem, b"compat requires --from OLD and --to NEW"); return out; }
+    if cert_text::compare_entry(&out, DIRECTORY, b"") != 0 && cert_text::compare_entry(&out, REPLAY, b"") != 0 { reset(&mut problem, b"choose one of --cert-dir and --replay"); }
+    out
+}
+
+// ---- The two versions ---------------------------------------------------------------
+
+fn context(side: &[u8], path: &[u8]) -> Vec<u8> uses alloc { fill(b"cannot freeze {} compatibility input {}: ", &side, &path, b"") }
+
+fn stopped(r: &Reporter) -> i32 { if r.missing { dr_stage::INFRASTRUCTURE } else { 1i32 } }
+
+fn captured(r: &mut Reporter, side: &[u8], path: &[u8], subject: &[u8]) -> Option<Frozen> uses alloc, env, fs, io, time {
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let good = cmd_frozen::freeze(&path, &subject, &mut t, &mut list);
+    let files = diag::sources();
+    let start = context(&side, &path);
+    reset(&mut r.input, &start);
+    cmd_report::diagnostics(&mut r, &list, &files);
+    reset(&mut r.input, b"");
+    if !good { return None; }
+    let made = dr_compat_facts::frozen(&mut t);
+    Some(made)
+}
+
+// ---- Places -------------------------------------------------------------------------
+
+fn place_of(p: &Image, span: u64) -> Span {
+    diag::span(get(&p, span, core_ids::SPAN_FILE) as usize, get(&p, span, core_ids::SPAN_LO) as usize, get(&p, span, core_ids::SPAN_HI) as usize)
+}
+
+fn spelled(p: &Image, name: u64, module: &[u8], own: &[u8]) -> bool uses alloc {
+    let a = dr_compat_surface::text(&p, get(&p, name, core_ids::QNAME_MODULE));
+    let b = dr_compat_surface::text(&p, get(&p, name, core_ids::QNAME_NAME));
+    is(&a, &module) && is(&b, &own)
+}
+
+// The declaration in OLD that `OWNER/MODULE::NAME` names.
+fn declared(p: &Image, item: &[u8]) -> Span uses alloc {
+    let mut from = 0usize;
+    while from < item.len() && item[from] != 47 { from += 1; }
+    if from == item.len() { return diag::generated(); }
+    from += 1;
+    let mut to = from;
+    while to + 1 < item.len() && !(item[to] == 58 && item[to + 1] == 58) { to += 1; }
+    if to + 1 >= item.len() { return diag::generated(); }
+    let start = to + 2;
+    let tables = [core_ids::PROGRAM_FNS, core_ids::PROGRAM_SPEC_FNS, core_ids::PROGRAM_EXAMPLES, core_ids::PROGRAM_LEMMAS, core_ids::PROGRAM_CONSTS];
+    let names = [core_ids::FUNC_NAME, core_ids::SPECFN_NAME, core_ids::EXAMPLE_NAME, core_ids::LEMMA_NAME, core_ids::CONSTDEF_NAME];
+    let places = [core_ids::FUNC_SPAN, core_ids::SPECFN_SPAN, core_ids::EXAMPLE_SPAN, core_ids::LEMMA_SPAN, core_ids::CONSTDEF_SPAN];
+    for k in 0usize..5 {
+        let list = get(&p, p.root, tables[k]);
+        for i in 0usize..image::len(&p, list) {
+            let d = image::item(&p, list, i);
+            if spelled(&p, get(&p, d, names[k]), &item[from..to], &item[start..item.len()]) { return place_of(&p, get(&p, d, places[k])); }
+        }
+    }
+    let types = get(&p, p.root, core_ids::PROGRAM_TYPES);
+    for i in 0usize..image::len(&p, types) {
+        let t = image::item(&p, types, i);
+        let d = image::payload(&p, t);
+        let k = image::tag(&p, t);
+        let mut name = core_ids::REFINEDEF_NAME;
+        let mut span = core_ids::REFINEDEF_SPAN;
+        if k == core_ids::TYPEDEF_STRUCT { name = core_ids::STRUCTDEF_NAME; span = core_ids::STRUCTDEF_SPAN; }
+        if k == core_ids::TYPEDEF_ENUM { name = core_ids::ENUMDEF_NAME; span = core_ids::ENUMDEF_SPAN; }
+        if spelled(&p, get(&p, d, name), &item[from..to], &item[start..item.len()]) { return place_of(&p, get(&p, d, span)); }
+    }
+    diag::generated()
+}
+
+// ---- Counterexamples ----------------------------------------------------------------
+
+// The function of a version by its item, or 0.
+fn function(p: &Image, module: &[u8], name: &[u8]) -> u64 uses alloc {
+    let list = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..image::len(&p, list) {
+        let f = image::item(&p, list, i);
+        if spelled(&p, get(&p, f, core_ids::FUNC_NAME), &module, &name) { return f; }
+    }
+    0
+}
+
+fn parameter(p: &Image, f: u64, i: usize) -> Vec<u8> uses alloc {
+    if f != 0 {
+        let params = get(&p, f, core_ids::FUNC_PARAMS);
+        let locals = get(&p, f, core_ids::FUNC_LOCALS);
+        if i < image::len(&p, params) {
+            let local = get(&p, image::item(&p, params, i), core_ids::PARAM_LOCAL) as usize;
+            if local < image::len(&p, locals) {
+                let origin = get(&p, image::item(&p, locals, local), core_ids::LOCALDECL_ORIGIN);
+                if image::tag(&p, origin) == core_ids::LOCALORIGIN_SOURCE {
+                    let mut out: Vec<u8> = vec_new();
+                    core_types::put_text(&p, get(&p, image::payload(&p, origin), core_ids::SOURCEORIGIN_NAME), &mut out);
+                    return out;
+                }
+            }
+        }
+    }
+    let mut out = copy(b"argument[");
+    cert_text::number(&mut out, i as u64);
+    put(&mut out, b"]");
+    out
+}
+
+// The number behind a prefix minus one, or NONE.
+fn ordinal(what: &[u8], prefix: &[u8]) -> usize {
+    if what.len() <= prefix.len() || !is(&what[0..prefix.len()], &prefix) { return NONE; }
+    match std::decimal::canonical_u64(&what[prefix.len()..what.len()]) { Some(n) => if n == 0 { NONE } else { n as usize - 1 }, None => NONE, }
+}
+
+fn cut(text: &[u8], at: &Span, out: &mut Vec<u8>) uses alloc {
+    if at.lo <= at.hi && at.hi <= text.len() { put(&mut out, &text[at.lo..at.hi]); }
+}
+
+fn written(src: &Sources, at: &Span, out: &mut Vec<u8>) uses alloc {
+    if at.file < diag::source_count(&src) { cut(&src.texts[at.file], &at, &mut out); }
+}
+
+// The source of a clause of a function, if there is one.
+fn clause(e: &fr_state::Env, f: u64, field: usize, n: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if f == 0 || n == NONE { return false; }
+    let list = get(&e.img, f, field);
+    if n >= image::len(&e.img, list) { return false; }
+    let at = place_of(&e.img, get(&e.img, image::item(&e.img, list, n), core_ids::CLAUSE_SPAN));
+    written(&e.src, &at, &mut out);
+    true
+}
+
+const ROLES: [u8; 24] = b"input result output base";
+
+// The counterexample of a finding with names, or NONE when it has none.
+fn counterexample(q: &Pair, d: &Doc, finding: usize, out: &mut Doc) -> usize uses alloc {
+    if finding == NONE || cert_value::kind(&d, finding) != cert_value::TABLE || find(&d, finding, b"goal") == NONE || q.seen_at == NONE { return NONE; }
+    let goal = text(&d, finding, b"goal");
+    let mut row = first(&q.seen, find(&q.seen, q.seen_at, b"rows"));
+    while row != NONE && !cert_value::text_is(&q.seen, find(&q.seen, row, b"id"), &goal) { row = next(&q.seen, row); }
+    if row == NONE { return NONE; }
+    let request = cert_value::value(&q.seen, find(&q.seen, row, b"request")) as usize * dr_compat_delta::REQUEST;
+    let module = entry(&q.delta.requests, request + 1);
+    let name = entry(&q.delta.requests, request + 2);
+    let f = function(&q.a.p.e.img, &module, &name);
+    let what = text(&q.seen, row, b"what");
+    let made = cert_value::table(&mut out);
+    cert_value::put_text(&mut out, made, b"claim", &what);
+    let list = cert_value::put_array(&mut out, made, b"values");
+    let mut v = first(&q.seen, find(&q.seen, row, b"variables"));
+    let mut given = first(&d, find(&d, finding, b"bindings"));
+    while v != NONE && given != NONE {
+        let role = cert_value::value(&q.seen, cert_value::nth(&q.seen, v, 0)) as usize;
+        let at = cert_value::value(&q.seen, cert_value::nth(&q.seen, v, 1)) as usize;
+        let word = cert_text::word(&ROLES, role);
+        let mut shown = copy(&word);
+        if role == role_at(b"input") || role == role_at(b"output") { let own = parameter(&q.a.p.e.img, f, at); reset(&mut shown, &own); }
+        let one = cert_value::table(&mut out);
+        cert_value::put_text(&mut out, one, b"role", &word);
+        cert_value::put_text(&mut out, one, b"name", &shown);
+        let value = cert_value::graft(&mut out, &d, given);
+        cert_value::member(&mut out, one, b"value", value);
+        cert_value::push(&mut out, list, one);
+        v = next(&q.seen, v);
+        given = next(&d, given);
+    }
+    let mut before: Vec<u8> = vec_new();
+    if clause(&q.a.p.e, f, core_ids::FUNC_ENSURES, ordinal(&what, b"OLD ensures "), &mut before) { cert_value::put_text(&mut out, made, b"old_clause", &before); }
+    let g = function(&q.b.p.e.img, &module, &name);
+    let mut after: Vec<u8> = vec_new();
+    if clause(&q.b.p.e, g, core_ids::FUNC_REQUIRES, ordinal(&what, b"NEW requires "), &mut after) { cert_value::put_text(&mut out, made, b"new_clause", &after); }
+    made
+}
+fn role_at(name: &[u8]) -> usize uses alloc { match cert_text::word_index(&ROLES, &name) { Some(i) => i, None => NONE, } }
+
+// The note of a break.
+fn described(d: &Doc, shown: usize) -> Vec<u8> uses alloc {
+    let mut out = copy(b"replayed counterexample for ");
+    let mut n = find(&d, shown, b"old_clause");
+    if n == NONE { n = find(&d, shown, b"new_clause"); }
+    if n == NONE { n = find(&d, shown, b"claim"); }
+    let words = cert_value::text(&d, n);
+    put(&mut out, &words);
+    put(&mut out, b"\n");
+    let mut v = first(&d, find(&d, shown, b"values"));
+    let mut start = true;
+    while v != NONE {
+        if !start { put(&mut out, b", "); }
+        start = false;
+        let name = text(&d, v, b"name");
+        let mut label_text = copy(&name);
+        if cert_value::text_is(&d, find(&d, v, b"role"), b"input") { let own = fill(b"old({})", &name, b"", b""); reset(&mut label_text, &own); }
+        put(&mut out, &label_text);
+        put(&mut out, b" = ");
+        let value = find(&d, v, b"value");
+        let own = shown_value(&d, value);
+        put(&mut out, &own);
+        v = next(&d, v);
+    }
+    out
+}
+// A text as it is, and another value as JSON.
+fn shown_value(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if cert_value::kind(&d, n) == cert_value::STRING { return cert_value::text(&d, n); }
+    cert_value::canonical(&d, n)
+}
+
+// ---- The report ---------------------------------------------------------------------
+
+fn put_or_null(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d, t, &name, &words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d, t, &name, none);
+}
+
+fn interface(s: &Side, module: &[u8]) -> Vec<u8> uses alloc {
+    let mut n = first(&s.p.k, find(&s.p.k, s.p.table, b"interfaces"));
+    while n != NONE {
+        if cert_value::text_is(&s.p.k, find(&s.p.k, n, b"module"), &module) { return text(&s.p.k, n, b"digest"); }
+        n = next(&s.p.k, n);
+    }
+    vec_new()
+}
+
+fn sealed_modules(s: &Side, out: &mut List) uses alloc {
+    let mut n = first(&s.p.k, find(&s.p.k, s.p.table, b"interfaces"));
+    while n != NONE { let module = text(&s.p.k, n, b"module"); push(&mut out, &module); n = next(&s.p.k, n); }
+}
+
+// The modules whose sealed interface differs.
+fn changes(r: &Reporter, q: &Pair, d: &mut Doc) -> usize uses alloc, io {
+    let mut all = cert_text::list();
+    sealed_modules(&q.a, &mut all);
+    sealed_modules(&q.b, &mut all);
+    let sorted = cert_text::sorted(&all);
+    let list = cert_value::array(&mut d);
+    for i in 0usize..entries(&sorted) {
+        let module = entry(&sorted, i);
+        if i > 0 && cert_text::compare_entry(&sorted, i - 1, &module) == 0 { continue; }
+        let was = interface(&q.a, &module);
+        let now = interface(&q.b, &module);
+        if is(&was, &now) { continue; }
+        let one = cert_value::table(&mut d);
+        cert_value::put_text(&mut d, one, b"module", &module);
+        put_or_null(&mut d, one, b"old", &was);
+        put_or_null(&mut d, one, b"new", &now);
+        cert_value::push(&mut d, list, one);
+        let words = fill(b"sealed interface changed in {}", &module, b"", b"");
+        cmd_report::status(&r, b"Kotowari", &words);
+    }
+    list
+}
+
+struct Told { package: Vec<u8>, from: Vec<u8>, to: Vec<u8>, replayed: bool }
+
+// Status lines, the record of the command and its errors.
+fn record(r: &Reporter, x: &Told, baseline: &[u8], c: &Certificate, o: &Open, id: &[u8], added: usize, shown: usize, changed: usize, d: &mut Doc) uses alloc, io {
+    if !r.json { return; }
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d, t, b"package", &x.package);
+    cert_value::put_text(&mut d, t, b"from", &x.from);
+    cert_value::put_text(&mut d, t, b"to", &x.to);
+    put_or_null(&mut d, t, b"baseline", &baseline);
+    let mut verdict = copy(b"unknown");
+    if id.len() > 0 { let own = text(&c.d, c.record, b"verdict"); reset(&mut verdict, &own); }
+    cert_value::put_text(&mut d, t, b"verdict", &verdict);
+    linked(&mut d, t, b"added_modules", added);
+    if id.len() > 0 {
+        let narrowed = cert_value::graft(&mut d, &c.d, find(&c.d, c.record, b"narrowed"));
+        cert_value::member(&mut d, t, b"narrowed", narrowed);
+        let finding = cert_value::graft(&mut d, &c.d, find(&c.d, c.record, b"break"));
+        cert_value::member(&mut d, t, b"break", finding);
+    } else {
+        let _none = cert_value::put_array(&mut d, t, b"narrowed");
+        put_or_null(&mut d, t, b"break", b"");
+    }
+    let list = cert_value::put_array(&mut d, t, b"open");
+    for i in 0usize..entries(&o.items) {
+        let item = entry(&o.items, i);
+        let rule = entry(&o.rules, i);
+        let goal = entry(&o.goals, i);
+        let reason = entry(&o.reasons, i);
+        let one = cert_value::table(&mut d);
+        cert_value::put_text(&mut d, one, b"item", &item);
+        cert_value::put_text(&mut d, one, b"rule", &rule);
+        put_or_null(&mut d, one, b"goal", &goal);
+        cert_value::put_text(&mut d, one, b"reason", &reason);
+        cert_value::push(&mut d, list, one);
+    }
+    put_or_null(&mut d, t, b"certificate", &id);
+    cert_value::put_flag(&mut d, t, b"replayed", x.replayed);
+    linked(&mut d, t, b"counterexample", shown);
+    linked(&mut d, t, b"interface_changes", changed);
+    cmd_report::record(&r, b"compat", &mut d, t);
+}
+fn linked(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc {
+    if n == NONE { put_or_null(&mut d, t, &name, b""); return; }
+    cert_value::member(&mut d, t, &name, n);
+}
+
+fn unknown(r: &mut Reporter, o: &Open, i: usize, place: Span, files: &diag::Sources) uses alloc, io {
+    let item = entry(&o.items, i);
+    let reason = entry(&o.reasons, i);
+    let words = fill(b"compatibility unknown for {}: {}", &item, &reason, b"");
+    let mut list = diag::diagnostics();
+    diag::error(&mut list, &UNKNOWN, place, &words);
+    let goal = entry(&o.goals, i);
+    if goal.len() > 0 {
+        let rule = entry(&o.rules, i);
+        let note = fill(b"{} goal {}", &rule, &goal, b"");
+        diag::note(&mut list, &note);
+    }
+    cmd_report::diagnostics(&mut r, &list, &files);
+}
+
+// Nothing to compare, so there are no places and no baseline.
+fn incomparable(r: &mut Reporter, x: &Told, why: &[u8]) -> i32 uses alloc, io {
+    let mut o = dr_compat_decide::open();
+    dr_compat_decide::add(&mut o, &x.package, b"comparison", b"", &why, false);
+    let c = dr_compat_cert::certificate();
+    let mut d = cert_value::new();
+    record(&r, &x, b"", &c, &o, b"", NONE, NONE, NONE, &mut d);
+    let files = diag::sources();
+    unknown(&mut r, &o, 0, diag::generated(), &files);
+    dr_stage::INFRASTRUCTURE
+}
+
+// `decided` says that the certificate holds.
+fn report(r: &mut Reporter, x: &Told, q: &Pair, c: &Certificate, o: &Open, decided: bool) -> i32 uses alloc, io {
+    let mut d = cert_value::new();
+    let changed = changes(&r, &q, &mut d);
+    let added = cert_value::array(&mut d);
+    let more = dr_compat_facts::added(&q.a, &q.b);
+    let mut i = 0usize;
+    while i + 1 < entries(&more) {
+        let one = cert_value::array(&mut d);
+        let owner = entry(&more, i);
+        let module = entry(&more, i + 1);
+        cert_value::push_text(&mut d, one, &owner);
+        cert_value::push_text(&mut d, one, &module);
+        cert_value::push(&mut d, added, one);
+        i += 2;
+    }
+    let mut id: Vec<u8> = vec_new();
+    let mut shown = NONE;
+    let mut finding = NONE;
+    if decided {
+        let own = dr_compat_cert::id(&c);
+        put(&mut id, &own);
+        finding = find(&c.d, c.record, b"break");
+        shown = counterexample(&q, &c.d, finding, &mut d);
+    }
+    let mut note: Vec<u8> = vec_new();
+    if shown != NONE { let words = described(&d, shown); put(&mut note, &words); }
+    record(&r, &x, &q.baseline, &c, &o, &id, added, shown, changed, &mut d);
+    if !decided {
+        for k in 0usize..entries(&o.items) {
+            let at = k * dr_compat_decide::PLACE;
+            let place = diag::span(o.places[at + 1], o.places[at + 2], o.places[at + 3]);
+            if o.places[at] == 1 { unknown(&mut r, &o, k, place, &q.a.p.e.src); continue; }
+            if o.places[at] == 2 { unknown(&mut r, &o, k, place, &q.b.p.e.src); continue; }
+            let item = entry(&o.items, k);
+            unknown(&mut r, &o, k, declared(&q.a.p.e.img, &item), &q.a.p.e.src);
+        }
+        return dr_stage::INFRASTRUCTURE;
+    }
+    if cert_value::text_is(&c.d, find(&c.d, c.record, b"verdict"), b"incompatible") {
+        let item = text(&c.d, finding, b"item");
+        let rule = text(&c.d, finding, b"rule");
+        let words = fill(b"compatibility break in {}: {}", &item, &rule, b"");
+        let mut list = diag::diagnostics();
+        diag::error(&mut list, &BREAK, declared(&q.a.p.e.img, &item), &words);
+        if note.len() > 0 { diag::note(&mut list, &note); }
+        cmd_report::diagnostics(&mut r, &list, &q.a.p.e.src);
+        if !r.json { let line = fill(b"certified incompatible {}\n", &id, b"", b""); cmd_report::text(&r, &line); }
+        return 1;
+    }
+    if r.json { return 0; }
+    let line = fill(b"certified compatible {}\n", &id, b"", b"");
+    cmd_report::text(&r, &line);
+    let mut n = first(&c.d, find(&c.d, c.record, b"narrowed"));
+    while n != NONE { let name = cert_value::text(&c.d, n); let one = fill(b"narrowed: {}\n", &name, b"", b""); cmd_report::text(&r, &one); n = next(&c.d, n); }
+    let mut k = 0usize;
+    while k + 1 < entries(&more) {
+        let owner = entry(&more, k);
+        let module = entry(&more, k + 1);
+        let one = fill(b"added module: {}/{}\n", &owner, &module, b"");
+        cmd_report::text(&r, &one);
+        k += 2;
+    }
+    0
+}
+
+fn rejected(r: &mut Reporter, why: &[u8]) -> i32 uses alloc, io {
+    let words = fill(b"compatibility certificate rejected: {}", &why, b"", b"");
+    cmd_report::refuse(&mut r, &CERTIFICATE, &words);
+    1
+}
+
+// ---- The command --------------------------------------------------------------------
+
+pub fn compat(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc, env, fs, io, time {
+    let mut problem: Vec<u8> = vec_new();
+    let o = options(&f.rest, &mut problem);
+    if problem.len() > 0 { cmd_help::usage(&problem); return USAGE; }
+    let from = entry(&o, FROM);
+    let to = entry(&o, TO);
+    let subject = entry(&o, SUBJECT);
+    let mut a = match captured(&mut r, b"OLD", &from, &subject) { Some(made) => made, None => { return stopped(&r); }, };
+    let mut b = match captured(&mut r, b"NEW", &to, &subject) { Some(made) => made, None => { return stopped(&r); }, };
+    let package = text(&a.d, a.closure, b"root");
+    let other = text(&b.d, b.closure, b"root");
+    if !is(&package, &other) {
+        let words = fill(b"compatibility inputs name different packages: {} and {}", &package, &other, b"");
+        cmd_report::refuse(&mut r, &NAMES, &words);
+        return 1;
+    }
+    let first_words = context(b"OLD", &from);
+    let second_words = context(b"NEW", &to);
+    let mut q = match dr_compat_decide::pair(&mut r, &mut a, &mut b, &first_words, &second_words, &carried) { Some(made) => made, None => { return stopped(&r); }, };
+    let record_path = entry(&o, REPLAY);
+    let was = copy(&a.id);
+    let now = copy(&b.id);
+    let x = Told { package: package, from: was, to: now, replayed: record_path.len() > 0 };
+    let mut dir = entry(&o, DIRECTORY);
+    if dir.len() == 0 { let own = below(&root, &DEFAULT); reset(&mut dir, &own); }
+    let good = dr_compat_decide::begin(&mut r, &mut q, &mut problem);
+    let code = if good { answered(&mut r, &x, &mut q, &problem, &record_path, &dir) } else { dr_stage::INFRASTRUCTURE };
+    dr_compat_decide::dropped(&q);
+    code
+}
+
+// A break decides the question, whatever else stayed open.
+fn settled(r: &mut Reporter, x: &Told, q: &Pair, c: &Certificate) -> i32 uses alloc, io {
+    let none = dr_compat_decide::open();
+    report(&mut r, &x, &q, &c, &none, true)
+}
+
+fn answered(r: &mut Reporter, x: &Told, q: &mut Pair, problem: &[u8], path: &[u8], dir: &[u8]) -> i32 uses alloc, env, fs, io {
+    if problem.len() > 0 {
+        if path.len() > 0 { return rejected(&mut r, &problem); }
+        return incomparable(&mut r, &x, &problem);
+    }
+    let mut c = dr_compat_cert::certificate();
+    let mut o = dr_compat_decide::open();
+    let mut why: Vec<u8> = vec_new();
+    if path.len() > 0 {
+        let wrong = dr_compat_cert::read(&path, &x.from, &x.to, &mut c);
+        if wrong.len() > 0 { return rejected(&mut r, &wrong); }
+        let answer = dr_compat_decide::verify(&mut r, &mut q, &mut o, &c, &mut why);
+        if answer == dr_compat_decide::STOPPED { return dr_stage::INFRASTRUCTURE; }
+        if answer == dr_compat_decide::REFUSED { return rejected(&mut r, &why); }
+        if answer != dr_compat_decide::DECIDED { return report(&mut r, &x, &q, &c, &o, false); }
+        return settled(&mut r, &x, &q, &c);
+    }
+    let answer = dr_compat_decide::issue(&mut r, &mut q, &mut o, &mut c);
+    if answer == dr_compat_decide::STOPPED { return dr_stage::INFRASTRUCTURE; }
+    if answer != dr_compat_decide::DECIDED { return report(&mut r, &x, &q, &c, &o, false); }
+    // Nothing is published that this program would not accept.
+    let mut again = dr_compat_decide::open();
+    let checked = dr_compat_decide::verify(&mut r, &mut q, &mut again, &c, &mut why);
+    if checked == dr_compat_decide::STOPPED { return dr_stage::INFRASTRUCTURE; }
+    if checked == dr_compat_decide::REFUSED {
+        let mut one = dr_compat_decide::open();
+        dr_compat_decide::add(&mut one, &x.package, b"certificate replay", b"", &why, false);
+        return report(&mut r, &x, &q, &c, &one, false);
+    }
+    if checked != dr_compat_decide::DECIDED { return report(&mut r, &x, &q, &c, &again, false); }
+    let failure = dr_compat_cert::publish(&c, &dir, &x.from, &x.to);
+    if failure.len() > 0 {
+        let words = fill(b"cannot publish compatibility certificate: {}", &failure, b"", b"");
+        cmd_report::refuse(&mut r, &PUBLISH, &words);
+        return dr_stage::INFRASTRUCTURE;
+    }
+    settled(&mut r, &x, &q, &c)
+}
+
+// ---- Labels -------------------------------------------------------------------------
+
+// `certified_compatible` or `certified_incompatible` with the deciding
+// certificate, or `unchecked` with a reason.
+pub struct Label { pub label: Vec<u8>, pub certificate: Vec<u8>, pub reason: Vec<u8> }
+
+fn unchecked(out: &mut Label, why: &[u8]) uses alloc { reset(&mut out.label, b"unchecked"); reset(&mut out.certificate, b""); reset(&mut out.reason, &why); }
+
+fn is_name(s: &[u8]) -> bool {
+    if s.len() != 64 { return false; }
+    for i in 0usize..64 { if !(cert_text::is_digit(s[i]) || s[i] >= 97 && s[i] <= 102) { return false; } }
+    true
+}
+
+// The certificates of a pair, ascending. A reason when their number is not
+// between 1 and 16.
+fn candidates(place: &[u8], out: &mut List) -> Vec<u8> uses alloc, env, fs {
+    match host::look(&place, true) {
+        Ok(_) => {},
+        Err(code) => { return unlisted(code); },
+    }
+    let list = cert_files::open(&place, true);
+    if cert_files::problem(&list) != 0 { return copy(b"cannot read certificate directory"); }
+    let count = cert_files::count(&list);
+    if count > MAX_ENTRIES { return copy(b"too many directory entries"); }
+    for i in 0usize..count {
+        let name = cert_files::name(&list, i);
+        if is_name(&name) { push(&mut out, &name); }
+    }
+    if entries(&out) > MAX_CANDIDATES { return copy(b"too many certificates"); }
+    if entries(&out) == 0 { return copy(b"no certificate"); }
+    vec_new()
+}
+fn unlisted(code: i64) -> Vec<u8> uses alloc { if code == -2 { return copy(b"no certificate"); } copy(b"cannot read certificate directory") }
+
+pub fn label(r: &mut Reporter, a: &mut Loaded, b: &mut Loaded, dir: &[u8], carried: &Object, out: &mut Label) -> Vec<u8> uses alloc, env, fs, io {
+    let mut old_one = dr_compat_facts::frozen(&mut a);
+    let mut new_one = dr_compat_facts::frozen(&mut b);
+    let place = dr_compat_cert::pair(&dir, &old_one.id, &new_one.id);
+    let mut names = cert_text::list();
+    let none = candidates(&place, &mut names);
+    if none.len() > 0 { unchecked(&mut out, &none); return vec_new(); }
+    // The preview shows one reason and no errors of the two versions.
+    let mut quiet = cmd_report::reporter(false, false);
+    quiet.quiet = true;
+    let mut q = match dr_compat_decide::pair(&mut quiet, &mut old_one, &mut new_one, b"", b"", &carried) { Some(made) => made, None => { unchecked(&mut out, b"cannot compile certificate inputs"); return vec_new(); }, };
+    let mut problem: Vec<u8> = vec_new();
+    let good = dr_compat_decide::begin(&mut r, &mut q, &mut problem);
+    if !good { unchecked(&mut out, b"certificate replay inconclusive"); dr_compat_decide::dropped(&q); return vec_new(); }
+    if problem.len() > 0 { unchecked(&mut out, &problem); dr_compat_decide::dropped(&q); return vec_new(); }
+    let mut weak = false;
+    let mut conflict = false;
+    reset(&mut out.label, b"");
+    let sorted = cert_text::sorted(&names);
+    for i in 0usize..entries(&sorted) {
+        if conflict { continue; }
+        let name = entry(&sorted, i);
+        let folder = below(&place, &name);
+        let path = below(&folder, b"record.json");
+        let mut c = dr_compat_cert::certificate();
+        let wrong = dr_compat_cert::read(&path, &old_one.id, &new_one.id, &mut c);
+        if wrong.len() > 0 { continue; }
+        let mut o = dr_compat_decide::open();
+        let mut why: Vec<u8> = vec_new();
+        let answer = dr_compat_decide::verify(&mut r, &mut q, &mut o, &c, &mut why);
+        if answer == dr_compat_decide::REFUSED { continue; }
+        if answer != dr_compat_decide::DECIDED { weak = true; continue; }
+        let mut word = copy(b"certified_");
+        let verdict = text(&c.d, c.record, b"verdict");
+        put(&mut word, &verdict);
+        if out.label.len() > 0 { if !is(&out.label, &word) { conflict = true; } continue; }
+        let id = dr_compat_cert::id(&c);
+        reset(&mut out.label, &word);
+        reset(&mut out.certificate, &id);
+        reset(&mut out.reason, b"");
+    }
+    dr_compat_decide::dropped(&q);
+    if conflict { return copy(b"conflicting valid verdicts"); }
+    if out.label.len() > 0 { return vec_new(); }
+    if weak { unchecked(&mut out, b"certificate replay inconclusive"); } else { unchecked(&mut out, b"no valid certificate"); }
+    vec_new()
+}

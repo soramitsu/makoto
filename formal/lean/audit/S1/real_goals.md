@@ -48,7 +48,7 @@ Core emission. This uses the library package, never `examples/norito`.
 ```sh
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
 sh "$audit/real_goals.sh" --work /tmp/s1-archive \
-  --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
+  --suite archive --makotoc target/makoto/bin/makotoc --libraries /tmp/s1-pins \
   --print-controls --declarations --require-all
 ```
 
@@ -61,7 +61,7 @@ Omit both input options to run without a release packet.
 
 ```sh
 sh "$audit/real_goals.sh" --work /tmp/s1-windows \
-  --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
+  --suite windows-reader --makotoc target/makoto/bin/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
 
@@ -75,7 +75,7 @@ make those refusals fail the command.
 
 ```sh
 sh "$audit/real_goals.sh" --work /tmp/s1-releases \
-  --suite windows-release --makotoc target/release/makotoc --print-controls --declarations \
+  --suite windows-release --makotoc target/makoto/bin/makotoc --print-controls --declarations \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
@@ -273,7 +273,7 @@ compiler build throughout.
 
 ```sh
 audit=formal/lean/audit/S1
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$audit/windows_host.sh" --work /tmp/s1-host \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"

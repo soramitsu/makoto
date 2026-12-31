@@ -58,13 +58,61 @@ part_names() {
     }
     for name in mk_s128 mk_vec_uint8_t mk_resume0 mk_device_42 mk_batch64_42 'mk_new#'; do trial "$name" reached; done
     trial mk_u128 free
+    # A known source of each kind, with the whole answer.
+    known() { # FILE STATUS, the answer on standard input
+        code=0
+        LC_ALL=C sh $here/names.sh --list "$tmp/$1" > "$tmp/names" || code=$?
+        [ "$code" = "$2" ] || fail "names.sh ends with $code for a known $1"
+        sed "s#$tmp/##" "$tmp/names" | LC_ALL=C sort | cmp - "$tmp/answer" || fail "names.sh finds something else in a known $1"
+    }
+    printf 'mk_resume0: mk_device_42(); mk_batch64_42(); mk_resume_task();\n' > "$tmp/known.c"
+    cat > "$tmp/answer" <<'END'
+fixed mk_batch64_42
+fixed mk_device_42
+fixed mk_resume0
+fixed mk_resume_task
+mk_batch64_42 (known.c) is a mk_batch{N} name
+mk_device_42 (known.c) is a mk_device_{N} name
+mk_resume0 (known.c) is a mk_resume{N} name
+END
+    known known.c 1
+    cat > "$tmp/known.mkt" <<'END'
+fn mk_s1() { put(b"mk_vec_# mk_plain\nmk_y1 \"mk_y2"); put(b"mk_s mk_drop_all"); } // "mk_s2"
+END
+    # A comment, a name outside a string and a bare prefix are no fixed names.
+    cat > "$tmp/answer" <<'END'
+4 fixed names, 1 templates, none reachable
+fixed mk_drop_all
+fixed mk_plain
+fixed mk_y1
+fixed mk_y2
+template mk_vec_
+END
+    known known.mkt 0
+    printf 'fn f() { let n = named(&mut u.t,b"mk_s",id); let m = named(&mut t,b"mk_even",id); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'fixed mk_even' 'mk_even# (known.mkt) is a template of no listed family' 'template mk_even' 'template mk_s' > "$tmp/answer"
+    known known.mkt 1
+    printf 'fn f() { put(b"mk_odd#"); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'mk_odd# (known.mkt) is a template of no listed family' 'template mk_odd' > "$tmp/answer"
+    known known.mkt 1
+    printf 'fn f() { put(b"mk_plain); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'fixed mk_plain' 'known.mkt:1: a string has no end' > "$tmp/answer"
+    known known.mkt 1
     source=crates/makoto-cgen/src
     set --
     for file in $here/cg_*.mkt toolchain/recipe/rc_*.mkt; do
         case $file in */cg_files.mkt|*_test.mkt) ;; *) set -- "$@" "$file" ;; esac
     done
-    sh $here/names.sh "$@" $here/fragments.c $source/*.[ch] $source/sha256/*.[chm]* $source/recipe/*/*.[ch] \
-        || fail "a fixed name is also the name of a generated declaration"
+    sh $here/names.sh --list "$@" $here/fragments.c $source/*.[ch] $source/sha256/*.[chm]* $source/recipe/*/*.[ch] > "$tmp/names" \
+        || { grep -v '^fixed \|^template ' "$tmp/names" >&2; fail "a fixed name is also the name of a generated declaration"; }
+    # The scan must see the names that matter.
+    for name in mk_u128 mk_unit mk_rt_spawn mk_os_open mk_world_random mk_pending_copy mk_vec_grow; do
+        grep -qxF "fixed $name" "$tmp/names" || fail "the scan missed $name"
+    done
+    for name in mk_s mk_e mk_fn mk_a mk_vec_ mk_bulk_copy mk_resume mk_device_ mk_batch; do
+        grep -qxF "template $name" "$tmp/names" || fail "the scan missed the template $name"
+    done
+    grep 'none reachable$' "$tmp/names"
 }
 
 part_programs() { need_emitter; need_metal; need_assembler; echo "programs: built"; }
@@ -183,7 +231,7 @@ part_metal() {
 }
 
 # Programs with a known result. They run in both modes, optimized and with
-# the sanitizers, as crates/makoto-cgen/tests/behavior.rs runs them.
+# the sanitizers.
 cases=toolchain/validate
 strict="-std=c11 -fno-strict-aliasing -Wall -Wextra -Werror"
 export UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=halt_on_error=1
@@ -494,7 +542,8 @@ tool() {
 }
 
 # The mask window, for every table of four inputs and every read-once formula
-# of up to six. The numbers are those of crates/makoto-cgen/src/boolean.rs.
+# of up to six. The numbers are those of the Rust test at
+# revision 48cecfbf.
 part_window() {
     tool "$bin/cgen-window" window core text types int files memo unit layout own walk big expr mask
     "$bin/cgen-window" > "$tmp/stdout" || fail "window: status $?"
@@ -503,8 +552,8 @@ part_window() {
 }
 
 # The identity of an executable graph. The first three digests and the kinds are
-# those of crates/makoto-cgen/src/sha256.rs. The others only have to be equal or
-# different, as in src/emission_tests/identity.rs.
+# those of the Rust tests at revision 48cecfbf. The others only have to be equal
+# or different.
 part_identity() {
     tool "$bin/cgen-identity" identity core memo text types unit identity walk sha
     gzip -dc $here/cases/reference.tar.gz | (cd "$tmp" && tar xf -)

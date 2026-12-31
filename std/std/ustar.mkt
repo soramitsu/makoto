@@ -1,0 +1,115 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::path::join;
+
+fn zeros(data: &[u8]) -> bool {
+    for i in 0usize..data.len() {
+        if data[i] != 0 { return false; }
+    }
+    true
+}
+
+pub fn finished(data: &[u8], at: usize) -> bool {
+    if at > data.len() || data.len()-at < 1024 { return false; }
+    if at%512 != 0 || data.len()%512 != 0 { return false; }
+    zeros(&data[at..data.len()])
+}
+
+fn octal(field: &[u8]) -> Option<usize> {
+    let mut digits = false;
+    let mut value = 0usize;
+    for i in 0usize..field.len() {
+        let c = field[i];
+        if c == 32 && !digits { continue; }
+        if c == 0 || c == 32 {
+            if !digits { return None; }
+            for j in i..field.len() {
+                if field[j] != 0 && field[j] != 32 { return None; }
+            }
+            return Some(value);
+        }
+        if c < 48 || c > 55 || value > (usize::MAX-7)/8 { return None; }
+        digits = true;
+        value = value*8 + (c-48) as usize;
+    }
+    // Some writers use all eight checksum bytes for octal digits.
+    if field.len() == 8 && digits { return Some(value); }
+    None
+}
+
+fn header(h: &[u8]) -> bool requires h.len() == 512 {
+    if !equal(&h[257..265],b"ustar\x0000") { return false; }
+    let mut sum = 0usize;
+    for i in 0usize..512 {
+        if sum > 512*255 { return false; }
+        // Compute the checksum with its own field filled with spaces.
+        if i >= 148 && i < 156 { sum += 32; }
+        else { sum += h[i] as usize; }
+    }
+    match octal(&h[148..156]) {
+        Some(expected) => sum == expected,
+        None => false,
+    }
+}
+
+fn length(field: &[u8]) -> Option<usize>
+    ensures match result { Some(n) => n <= field.len(), None => true, }
+{
+    let n = find(&field,b"\0",0);
+    if !zeros(&field[n..field.len()]) { return None; }
+    Some(n)
+}
+
+fn relative(path: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < path.len()
+        decreases path.len()-start
+    {
+        let end = find(&path,b"/",start);
+        if end <= start || equal(&path[start..end],b".") || equal(&path[start..end],b"..") {
+            return false;
+        }
+        for i in start..end {
+            if path[i] == 92 || path[i] == 58 { return false; }
+        }
+        if end == path.len() { return true; }
+        start = end+1;
+    }
+    false
+}
+
+fn pathname(h: &[u8], directory: bool) -> Option<Vec<u8>>
+    uses alloc
+    requires h.len() == 512
+{
+    let mut n = length(&h[0..100])?;
+    if n == 0 || h[0] == 47 { return None; }
+    if directory && h[n-1] == 47 { n -= 1; }
+    let p = length(&h[345..500])?;
+    if p == 0 { return copy(&h[0..n]); }
+    if h[344+p] == 47 { return None; }
+    match join(&h[345..345+p],&h[0..n]) {
+        Ok(name) => Some(name),
+        Err(_) => None,
+    }
+}
+
+pub fn entry(data: &[u8], at: usize) -> Option<Entry> {
+    if at > data.len() || data.len()-at < 512 || at%512 != 0 { return None; }
+    let start = at+512;
+    if !header(&data[at..start]) { return None; }
+    let kind = data[at+156];
+    let directory = kind == 53;
+    if !directory && kind != 48 && kind != 0 { return None; }
+    let size = octal(&data[at+124..at+136])?;
+    if size > data.len()-start || (directory && size != 0) { return None; }
+    let end = start+size;
+    let padding = (512-(size%512))%512;
+    if padding > data.len()-end { return None; }
+    let next = end+padding;
+    if !zeros(&data[end..next]) { return None; }
+    let name = pathname(&data[at..start],directory)?;
+    if name.len() == 0 || !relative(&name) { return None; }
+    Some(Entry { name:name, directory:directory, start:start, end:end, next:next })
+}

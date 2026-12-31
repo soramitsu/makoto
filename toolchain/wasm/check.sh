@@ -5,11 +5,11 @@
 #   check.sh --programs DIRECTORY  (programs that build.sh already built)
 # Run it with makoto-checked too, which also checks indexes and contracts.
 # The expected values are those of the WebAssembly specification, of
-# crates/kamotsu/tests/generator.rs and of kamotsu from revision 48cecfbf.
+# the Rust generator tests and of kamotsu from revision 48cecfbf.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 here=$root/toolchain/wasm
-fixture=$root/crates/kamotsu/tests/fixtures/generator/copy.wasm
+fixture=$here/copy.wasm
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/wasm-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT

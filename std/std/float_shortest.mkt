@@ -1,0 +1,146 @@
+use std::decimal::digits;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// The magnitude is coefficient * 10^(scale - 400). The bias covers
+// the least subnormal down to its seventeenth significant digit.
+struct Decimal {
+    coefficient: u64,
+    scale: usize,
+}
+
+fn decimal(mantissa: u64, exponent: u64) -> Option<Decimal> {
+    if mantissa == 0 || mantissa >= 9007199254740992 || exponent >= 2047 { return None; }
+    let even = mantissa % 2 == 0;
+    // Express both distances to the nearest rounding boundaries as
+    // integer counts of quarter ulps. Immediately below a normal power
+    // of two the predecessor is closer, except at the subnormal boundary.
+    let mut lower: BigUint = if exponent > 1 && mantissa == 4503599627370496 { 1 } else { 2 };
+    let mut upper: BigUint = 2;
+    let mut top = (mantissa as BigUint) * 4;
+    let mut bottom: BigUint = 4;
+    if exponent >= 1075 {
+        let shift = (exponent - 1075) as u32;
+        top = top << shift;
+        lower = lower << shift;
+        upper = upper << shift;
+    } else {
+        let shift = if exponent == 0 { 1074u32 } else { (1075-exponent) as u32 };
+        bottom = bottom << shift;
+    }
+
+    // Normalize the leading digit, scaling the distances with the numerator.
+    let mut scale = 400usize;
+    for i in 0usize..325 {
+        if top < bottom {
+            if scale == 0 { return None; }
+            top *= 10;
+            lower *= 10;
+            upper *= 10;
+            scale -= 1;
+        } else if top >= bottom * 10 {
+            if scale >= 709 { return None; }
+            bottom *= 10;
+            scale += 1;
+        } else {
+            break;
+        }
+    }
+
+    // At the first precision that admits either neighboring decimal,
+    // choose the nearest one. Binary64 needs at most 17 digits.
+    for i in 0usize..17 {
+        if bottom == 0 { return None; }
+        let q = top / bottom;
+        let r = top % bottom;
+        if r >= bottom { return None; }
+        let gap = bottom - r;
+        let down = r < lower || (even && r == lower);
+        let up = gap < upper || (even && gap == upper);
+        if down || up {
+            if q == 0 || q >= 100000000000000000 { return None; }
+            let mut chosen = q as u64;
+            if up && (!down || gap < r || (gap == r && chosen % 2 == 1)) {
+                chosen += 1;
+            }
+            if chosen == 0 { return None; }
+            // A carry from the leading digit can give 10 in place of 1.
+            while chosen % 10 == 0
+                invariant chosen > 0
+                decreases chosen
+            {
+                if scale >= 709 { return None; }
+                chosen = chosen / 10;
+                scale += 1;
+            }
+            return Some(Decimal { coefficient: chosen, scale: scale });
+        }
+        if scale == 0 { return None; }
+        top *= 10;
+        lower *= 10;
+        upper *= 10;
+        scale -= 1;
+    }
+    None
+}
+
+fn render(out: &mut Writer, value: Decimal) -> Option<()> uses alloc {
+    let text = digits(value.coefficient)?;
+    let n = text.len();
+    if n == 0 || n > 17 || value.scale > 709 { return None; }
+    let exponent = value.scale + n - 1;
+    if exponent < 396 || exponent > 415 {
+        put(&mut out, &text[0..1]);
+        if n > 1 {
+            put(&mut out, b".");
+            put(&mut out, &text[1..n]);
+        }
+        let mut magnitude = 0usize;
+        if exponent < 400 {
+            put(&mut out, b"e-");
+            magnitude = 400 - exponent;
+        } else {
+            put(&mut out, b"e+");
+            magnitude = exponent - 400;
+        }
+        if magnitude < 10 { put(&mut out, b"0"); }
+        number(&mut out, magnitude as u64);
+    } else if exponent < 400 {
+        put(&mut out, b"0.");
+        for i in 0usize..399-exponent { put(&mut out, b"0"); }
+        put(&mut out, &text);
+    } else {
+        let point = exponent - 399;
+        if point >= n {
+            put(&mut out, &text);
+            for i in n..point { put(&mut out, b"0"); }
+            put(&mut out, b".0");
+        } else {
+            put(&mut out, &text[0..point]);
+            put(&mut out, b".");
+            put(&mut out, &text[point..n]);
+        }
+    }
+    Some(())
+}
+
+pub fn shortest(bits: u64) -> Option<Vec<u8>> {
+    let exponent = (bits >> 52) & 2047;
+    if exponent >= 2047 { return None; }
+    let mut mantissa = bits & 0xfffffffffffff;
+    if exponent != 0 { mantissa = mantissa | 0x10000000000000; }
+    let mut out = writer();
+    if bits >> 63 != 0 { put(&mut out, b"-"); }
+    if mantissa == 0 {
+        put(&mut out, b"0.0");
+    } else {
+        let value = decimal(mantissa, exponent)?;
+        render(&mut out, value)?;
+    }
+    let text = finish(out)?;
+    if text.len() < 3 || text.len() > 24 { return None; }
+    Some(text)
+}

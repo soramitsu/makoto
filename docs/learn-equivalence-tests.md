@@ -62,6 +62,34 @@ control-flow and semantic checkers still use their Rust implementations.
 - `entry_witness_distinguishes_all_zero_inputs_from_no_witness` → `bdd_tests.mkt` — distinguish an empty assignment from an impossible formula.
 - `entry_witness_walks_deep_diagrams_and_honors_node_limits` → `bdd_tests.mkt` — extract witnesses iteratively and stop when the diagram budget runs out.
 
+## Lean values and projections
+
+Run the [value checks](../toolchain/learn/equivalence/lean-values-check.sh) with
+the same pinned Lean and front end as the writeback check.
+
+```sh
+sh toolchain/learn/equivalence/lean-values-check.sh target/toolchain/makoto-seed target/toolchain/makotoc
+SANITIZE=1 sh toolchain/learn/equivalence/lean-values-check.sh target/toolchain/makoto-checked target/toolchain/makotoc
+```
+
+The [type and literal printer](../toolchain/learn/equivalence/lean_terms.mkt)
+parses numeric text, limits recursive type expansion and counts repeated
+cells against the same budget. The [expression printer](../toolchain/learn/equivalence/lean_expr.mkt)
+uses products through 16 cells and length-indexed vectors above that.
+The [place reader and writer](../toolchain/learn/equivalence/lean_places.mkt)
+rebuild the enclosing records, arrays and active variant payloads.
+
+[Term tests](../toolchain/learn/equivalence/lean_term_tests.mkt) and
+[array tests](../toolchain/learn/equivalence/lean_arrays.mkt) check exact
+spelling and refusals. A [separate test](../toolchain/learn/equivalence/lean_values.mkt)
+reads checked Core for a field copy, an overflow guard and a 129-cell
+vector. Lean checks three equalities against independent expressions.
+The first two use no axioms. The third uses only `propext`, required by
+Lean 4.30.0’s `Vector.setIfInBounds`. Reversing the arguments to the
+fixture’s swap must break the field equality. These checks assume the
+caller has validated Core and the access bounds. They do not discharge
+package obligations or produce release evidence.
+
 ## `crates/makoto-core/src/equivalence/lean/tests.rs`
 
 - `paired_induction_keeps_guard_direction_and_mutable_answer` → OPEN — check the paired induction report and refusals for changed guards and final state.
@@ -72,13 +100,13 @@ control-flow and semantic checkers still use their Rust implementations.
 - `exact_resource_bounds_charge_the_reached_helper_and_fail_closed` → OPEN — charge helpers by reachability and refuse missing or insufficient cost evidence.
 - `rebuilding_a_nested_option_preserves_only_active_variant_payloads` → OPEN — preserve the active payload when writing a nested option.
 - `signed_decreases_uses_lifted_math_and_unsigned_ne_uses_the_direction` → OPEN — check signed mathematical variants and distinguish the two directions of unsigned inequality.
-- `long_array_literals_and_dynamic_indices_keep_the_exact_length` → OPEN — preserve array length for long literals and dynamic access.
+- `long_array_literals_and_dynamic_indices_keep_the_exact_length` → `lean_arrays.mkt` — preserve array length for long literals and dynamic access.
 
 ## `crates/makoto-core/src/equivalence/lean/values.rs`
 
-- `literal_bits_are_canonical_and_source_text_is_never_spliced` → OPEN — emit checked bit widths and canonical signed values, rejecting malformed literal text.
-- `empty_singleton_and_right_nested_products_have_matching_projections` → OPEN — check tuple types, terms and projections for all three layouts.
-- `tags_keep_even_identical_empty_payloads_distinct` → OPEN — distinguish variant tags when their payloads are empty and identical.
+- `literal_bits_are_canonical_and_source_text_is_never_spliced` → `lean_term_tests.mkt` — emit checked bit widths and canonical signed values, rejecting malformed literal text.
+- `empty_singleton_and_right_nested_products_have_matching_projections` → `lean_term_tests.mkt` — check tuple types, terms and projections for all three layouts.
+- `tags_keep_even_identical_empty_payloads_distinct` → `lean_term_tests.mkt` — distinguish variant tags when their payloads are empty and identical.
 
 ## Helper contracts
 

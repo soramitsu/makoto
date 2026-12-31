@@ -1,0 +1,265 @@
+use std::byte_index::compare;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::signed_decimal::format_integer;
+
+pub fn table() -> Table {
+    Table { values: vec_new(), children: vec_new(), order: vec_new() }
+}
+
+pub fn size(t: &Table) -> usize {
+    t.values.len()
+}
+
+// Only this index is sorted. ID order stays fixed as new nodes are added.
+fn lower(t: &Table, key: &[u8]) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = t.order.len();
+    while lo < hi
+        invariant lo <= hi && hi <= t.order.len()
+        decreases hi-lo
+    {
+        let mid = lo+(hi-lo)/2;
+        if mid < lo || mid >= hi { return None; }
+        let id = t.order[mid];
+        if id >= t.values.len() { return None; }
+        if compare(&t.values[id],&key) < 0 { lo = mid+1; } else { hi = mid; }
+    }
+    Some(lo)
+}
+
+pub fn locate(t: &Table, key: &[u8]) -> Option<usize> {
+    let pos = lower(&t,&key)?;
+    if pos >= t.order.len() { return None; }
+    let i = t.order[pos];
+    if i >= t.values.len() || !equal(&t.values[i],&key) { return None; }
+    Some(i)
+}
+
+pub fn encoded(t: &Table, id: usize) -> Option<Vec<u8>> {
+    if id >= t.values.len() { return None; }
+    copy(&t.values[id])
+}
+
+pub fn scalar_texts(t: &Table) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..t.values.len() {
+        if i >= t.values.len() || t.values[i].len() == 0 { return None; }
+        let c = t.values[i][0];
+        let text = if c == 34 {
+            decode(&t.values[i])?
+        } else if c == 91 || c == 123 {
+            vec_new()
+        } else {
+            copy(&t.values[i])?
+        };
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,text);
+    }
+    if out.len() != t.values.len() { return None; }
+    Some(out)
+}
+
+pub fn length(t: &Table, id: usize) -> Option<usize> {
+    if id >= t.values.len() || id >= t.children.len()
+        || t.values[id].len() == 0 || t.values[id][0] != 91 { return None; }
+    Some(t.children[id].len())
+}
+
+pub fn get(t: &Table, id: usize, index: usize) -> Option<usize> {
+    if id >= t.values.len() || id >= t.children.len() || index >= t.children[id].len() {
+        return None;
+    }
+    let child = t.children[id][index];
+    if child >= id { return None; }
+    Some(child)
+}
+
+pub fn has_tag(t: &Table, id: usize, tag: &[u8]) -> bool {
+    let child = match get(&t,id,0) { Some(i) => i, None => { return false; }, };
+    if child >= t.values.len() { return false; }
+    match decode(&t.values[child]) {
+        Some(bytes) => equal(&bytes,&tag),
+        None => false,
+    }
+}
+
+fn insert(order: &mut [usize], pos: usize, n: usize)
+    requires pos <= n && n < order.len()
+{
+    let mut i = n;
+    while i > pos
+        invariant i < order.len() && pos <= i
+        decreases i-pos
+    {
+        order[i] = order[i-1];
+        i -= 1;
+    }
+    order[pos] = n;
+}
+
+fn add(t: &mut Table, raw: Vec<u8>, children: Vec<usize>) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, }
+{
+    let n = t.values.len();
+    let pos = lower(&t,&raw)?;
+    if t.order.len() != n || t.children.len() != n || pos > n { return None; }
+    if pos < n {
+        let id = t.order[pos];
+        if id >= n { return None; }
+        if equal(&t.values[id],&raw) { return Some(id); }
+    }
+    append(&mut t,raw,children,pos)?;
+    if n >= t.values.len() { return None; }
+    Some(n)
+}
+
+fn append(t: &mut Table, raw: Vec<u8>, children: Vec<usize>, pos: usize)
+    -> Option<()> uses alloc
+{
+    let n = t.order.len();
+    if pos > n { return None; }
+    // Reserve every vector before publishing any part of the new entry.
+    let a = vec_try_reserve(&mut t.values,1);
+    let b = vec_try_reserve(&mut t.children,1);
+    let c = vec_try_reserve(&mut t.order,1);
+    if !a || !b || !c { return None; }
+    vec_push(&mut t.values,raw);
+    vec_push(&mut t.children,children);
+    vec_push(&mut t.order,n);
+    if n >= t.order.len() { return None; }
+    insert(&mut t.order,pos,n);
+    Some(())
+}
+
+fn push(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+// Arrays point only to already interned children. Objects, numbers,
+// strings and keywords are indivisible values in this representation.
+fn read(t: &mut Table, doc: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 || pos >= doc.len() { return None; }
+    let limit = end(&doc,pos);
+    if limit <= pos || limit > doc.len() { return None; }
+    match locate(&t,&doc[pos..limit]) {
+        Some(i) => { return Some(i); },
+        None => (),
+    }
+    let mut children: Vec<usize> = vec_new();
+    if doc[pos] == 91 {
+        let ns = array_offsets(&doc,pos)?;
+        for i in 0usize..ns.len() {
+            if i >= ns.len() { return None; }
+            let child = read(&mut t,&doc,ns[i],depth-1)?;
+            push(&mut children,child)?;
+        }
+    }
+    let value = copy(&doc[pos..limit])?;
+    add(&mut t,value,children)
+}
+
+pub fn load(t: &mut Table, raw: &[u8]) -> Option<usize> {
+    let doc = compact(&raw)?;
+    let id = read(&mut t,&doc,0,256)?;
+    if id >= t.values.len() { return None; }
+    Some(id)
+}
+
+pub fn text(t: &mut Table, bytes: &[u8]) -> Option<usize> {
+    let value = encode_ascii(&bytes)?;
+    add(&mut t,value,vec_new())
+}
+
+pub fn integer(t: &mut Table, n: BigInt) -> Option<usize> {
+    let raw = format_integer(n)?;
+    add(&mut t,raw,vec_new())
+}
+
+pub fn array(t: &mut Table, items: &[usize]) -> Option<usize> {
+    let mut out = writer();
+    let mut children: Vec<usize> = vec_new();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        let id = items[i];
+        if id >= t.values.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&t.values[id]);
+        push(&mut children,id)?;
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    add(&mut t,raw,children)
+}
+
+pub fn tagged(t: &mut Table, name: &[u8], args: &[usize]) -> Option<usize> {
+    let n = t.values.len();
+    for i in 0usize..args.len() { if args[i] >= n { return None; } }
+    let head = text(&mut t,&name)?;
+    let mut ids: Vec<usize> = vec_new();
+    push(&mut ids,head)?;
+    for i in 0usize..args.len() {
+        push(&mut ids,args[i])?;
+    }
+    array(&mut t,&ids)
+}
+
+pub fn at_path(t: &Table, root: usize, path: &[usize]) -> Option<usize> {
+    if root >= t.values.len() { return None; }
+    let mut current = root;
+    for i in 0usize..path.len() {
+        current = get(&t,current,path[i])?;
+    }
+    if current >= t.values.len() || current > root { return None; }
+    Some(current)
+}
+
+pub fn replace_path(t: &mut Table, root: usize, path: &[usize], replacement: usize)
+    -> Option<usize>
+{
+    if root >= t.values.len() || replacement >= t.values.len() { return None; }
+    let mut parents: Vec<usize> = vec_new();
+    let mut current = root;
+    for i in 0usize..path.len() {
+        push(&mut parents,current)?;
+        current = get(&t,current,path[i])?;
+    }
+    if current == replacement { return Some(root); }
+    let mut out = replacement;
+    // Rebuild only the arrays on the path. Even when two elements share
+    // an ID, the other occurrence keeps its original child.
+    let mut i = path.len();
+    while i != 0
+        invariant i <= path.len()
+        decreases i
+    {
+        i -= 1;
+        if i >= parents.len() { return None; }
+        let parent = parents[i];
+        let n = length(&t,parent)?;
+        if path[i] >= n { return None; }
+        let mut children: Vec<usize> = vec_new();
+        for j in 0usize..n {
+            let id = if j == path[i] { out } else { get(&t,parent,j)? };
+            push(&mut children,id)?;
+        }
+        out = array(&mut t,&children)?;
+    }
+    if out >= t.values.len() { return None; }
+    Some(out)
+}

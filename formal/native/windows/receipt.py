@@ -19,7 +19,7 @@ REPO = "soramitsu/makoto"
 MACHINES = {"x86_64": 0x8664, "aarch64": 0xAA64}
 
 
-# Policy::strict().digest() in crates/ofuda/src/policy.rs. The Windows
+# The digest of `strict` in toolchain/certify/cert_policy.mkt. The Windows
 # producer invokes verify without a policy override.
 STRICT = "sha256:37b61be0d482d345f92f605e690ad569cf78815ed53b0e6cf77d3f53f81d32cc"
 

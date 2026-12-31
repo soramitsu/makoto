@@ -17,7 +17,7 @@ stages=
 if [ "$#" = 3 ]; then stages=$(CDPATH='' cd "$3" && pwd -P); fi
 cd "$root"
 std="binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest
-    fs git_tree hex json json_object json_string json_text json_value little_endian path sha256 unicode utf8"
+    fs git_tree hex json json_object json_order json_string json_text json_value little_endian path sha256 unicode utf8"
 modules="toolchain/source-pinned/ed25519_dalek/src/ed25519_dalek toolchain/source-pinned/curve25519_dalek/src/edwards
     toolchain/source-pinned/ed25519/src/ed25519 toolchain/norito-pinned/sha2/src/sha512"
 add() { # DIRECTORY PREFIX NAME ...
@@ -45,7 +45,9 @@ add commands cmd_ lessons report record replace frozen graph help flags why bund
     review update history tools approval plan workspace new codes fmt generate
 add interp int_ big body code eval heap options sched state types world
 add release rel_ log core package profile assemble review admit assure artifact windows publish verify release
-add driver dr_ table stage load prove native_judge native strict bounds tool speed build release verify audit explain run makotoc main
+add learn '' learn_command big/observations big/inspect_output big/saved_search
+add driver dr_ table stage load prove native_judge native strict bounds tool speed build release verify audit explain run makotoc \
+    compat_surface compat_delta compat_facts compat_cert compat_decide compat main
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -63,6 +65,8 @@ done > "$tmp/scripts"
 sh toolchain/cgen/build.sh "$compiler" "$tmp/none" metal
 sh toolchain/commands/makotoc.sh "$compiler" "$tmp/none"
 echo toolchain/commands/makotoc.sh >> "$tmp/scripts"
+sh toolchain/driver/dr_compat_build.sh "$compiler" "$tmp/none"
+echo toolchain/driver/dr_compat_build.sh >> "$tmp/scripts"
 unset MAKOTO_TOOL_SOURCES
 {
     cat "$tmp/sources" "$tmp/scripts"

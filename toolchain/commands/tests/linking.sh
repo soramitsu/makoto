@@ -1,6 +1,6 @@
 # What a package links besides its own modules: the standard library, which
 # only a 0.2 package has, and the items of its dependencies. The programs are
-# those of crates/kamotsu/src/package.rs and package/local.rs.
+# those of the Rust package tests at revision 48cecfbf.
 . "$tests/lib.sh"
 language=0.2.0 profile=makoto-linear/4
 package app app -

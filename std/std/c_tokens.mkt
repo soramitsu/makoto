@@ -1,0 +1,465 @@
+use std::byte_fields::identifier;
+use std::byte_fields::quoted;
+use std::bytes::find;
+
+fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+fn pair(a: u8, b: u8) -> bool {
+    if a == b {
+        return a == 60 || a == 62 || a == 61 || a == 124 || a == 38 || a == 43 || a == 45;
+    }
+    if b == 62 { return a == 45; }
+    b == 61 && (a == 33 || a == 60 || a == 62 || a == 43 || a == 45 ||
+                a == 42 || a == 47 || a == 38 || a == 124 || a == 94 || a == 37)
+}
+
+fn symbol(c: u8) -> bool {
+    (c >= 37 && c <= 47 && c != 39) || (c >= 58 && c <= 63) ||
+    c == 33 || c == 91 || c == 93 || c == 94 || (c >= 123 && c <= 126)
+}
+
+pub fn next(text: &[u8], offset: usize) -> Option<Span> {
+    if offset > text.len() { return None; }
+    let mut p = offset;
+    while p < text.len()
+        invariant offset <= p && p <= text.len()
+        decreases text.len()-p
+    {
+        let c = text[p];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p += 1;
+            continue;
+        }
+        if c == 47 && p+1 < text.len() {
+            if text[p+1] == 47 {
+                p = find(&text,b"\n",p+2);
+                continue;
+            }
+            if text[p+1] == 42 {
+                let stop = find(&text,b"*/",p+2);
+                if stop >= text.len() || stop+1 >= text.len() { return None; }
+                p = stop+2;
+                continue;
+            }
+        }
+        let mut end = p+1;
+        if word(c) {
+            return identifier(&text,p);
+        } else if c == 34 {
+            let s = quoted(&text,p,34,92)?;
+            if s.next <= p || s.next > text.len() { return None; }
+            if find(&text[p..s.next],b"\n",0) < s.next-p { return None; }
+            end = s.next;
+        } else {
+            if !symbol(c) { return None; }
+            if end < text.len() && pair(c,text[end]) {
+                let shift = (c == 60 || c == 62) && c == text[end];
+                end += 1;
+                if shift && end < text.len() && text[end] == 61 { end += 1; }
+            }
+        }
+        return Some(Span { start:p, end:end, next:end });
+    }
+    Some(Span { start:p, end:p, next:p })
+}
+
+pub fn canonical(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        invariant out.len() <= 2 * i
+        decreases text.len()-i
+    {
+        let part = next(&text,i)?;
+        if part.start == part.end { break; }
+        if out.len() > 0 {
+            let spaced = std::bytes::append(&mut out,b" ");
+            if !spaced { return None; }
+        }
+        let added = std::bytes::append(&mut out,&text[part.start..part.end]);
+        if !added { return None; }
+        i = part.end;
+    }
+    Some(out)
+}
+
+fn blank(c: u8) -> bool { c == 32 || c == 9 || c == 10 }
+
+// Check features that could change token boundaries before comment
+// removal. A backslash, optional blanks and LF may splice a line.
+fn plain(text: &[u8]) -> bool {
+    let mut slash = false;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if (!blank(c) && (c < 32 || c > 126)) || c == 35 || (slash && c == 10) { return false; }
+        if c != 32 && c != 9 { slash = c == 92; }
+        if i > 0 {
+            let a = text[i-1];
+            if (a == 63 && c == 63) || (a == 37 && c == 58) || (a == 47 && c == 47) { return false; }
+        }
+    }
+    true
+}
+
+fn octal_literal(text: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 10 { return false; }
+        if text[p] == 92 {
+            if text.len()-p < 4 { return false; }
+            for j in 1usize..4usize {
+                if text[p+j] < 48 || text[p+j] > 55 { return false; }
+            }
+            p += 4;
+        } else { p += 1; }
+    }
+    true
+}
+
+fn boundary(text: &[u8], p: usize) -> bool {
+    p >= text.len() || blank(text[p]) || text[p] == 34 ||
+        (text.len()-p >= 2 && text[p] == 47 && text[p+1] == 42)
+}
+
+fn statement_end(text: &[u8], start: usize) -> Option<usize>
+    ensures match result { Some(p) => start < p && p <= text.len(), None => true, }
+{
+    if start >= text.len() { return None; }
+    if text[start] == 34 {
+        let s = quoted(&text,start,34,92)?;
+        if !octal_literal(&text[s.start..s.end]) { return None; }
+        return Some(s.next);
+    }
+    let mut p = start;
+    while p < text.len() && !boundary(&text,p)
+        decreases text.len()-p
+    {
+        if text[p] == 39 || text[p] == 92 { return None; }
+        if text.len()-p >= 2 && text[p] == 42 && text[p+1] == 47 { return None; }
+        p += 1;
+    }
+    if p <= start || p > text.len() { return None; }
+    Some(p)
+}
+
+pub fn statement_words(text: &[u8]) -> Option<Vec<u8>> {
+    if !plain(&text) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant p <= text.len()
+        invariant out.len() <= 2 * p
+        decreases text.len()-p
+    {
+        let start = p;
+        if blank(text[p]) {
+            p += 1;
+            continue;
+        }
+        if text.len()-p >= 2 && text[p] == 47 && text[p+1] == 42 {
+            let end = find(&text,b"*/",p+2);
+            if end < p || end >= text.len() || text.len()-end < 2 { return None; }
+            p = end+2;
+            continue;
+        }
+        p = statement_end(&text,start)?;
+        if out.len() > 0 {
+            let ok = std::bytes::append(&mut out,b" ");
+            if !ok { return None; }
+        }
+        let put = std::bytes::append(&mut out,&text[start..p]);
+        if !put { return None; }
+    }
+    Some(out)
+}
+
+pub fn octal_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let digits = b"01234567";
+    for i in 0usize..data.len()
+        invariant out.len() == 4 * i
+    {
+        let c = data[i];
+        let escape = [92u8, digits[(c / 64) as usize], digits[((c / 8) % 8) as usize], digits[(c % 8) as usize]];
+        let ok = std::bytes::append(&mut out,&escape);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+pub fn template_token(text: &[u8], offset: usize) -> Option<Span> {
+    if offset > text.len() { return None; }
+    let mut i = offset;
+    while i < text.len()
+        invariant offset <= i && i <= text.len()
+        decreases text.len()-i
+    {
+        let c = text[i];
+        if c == 32 || c == 9 || c == 10 || c == 13 { i += 1; continue; }
+        if c == 64 {
+            let name = identifier(&text,i+1)?;
+            if name.start != i+1 || name.end <= name.start || name.end > text.len() { return None; }
+            return Some(Span { start:i,end:name.end,next:name.end });
+        }
+        if c == 47 && i+1 < text.len() {
+            if text[i+1] == 47 { return None; }
+            if text[i+1] == 42 {
+                let end = find(&text,b"*/",i+2);
+                if end < i+2 || end >= text.len() || end+1 >= text.len() { return None; }
+                return Some(Span { start:i,end:end+2,next:end+2 });
+            }
+        }
+        return next(&text,i);
+    }
+    Some(Span { start:i,end:i,next:i })
+}
+
+fn valid_prefixes(text: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        match std::byte_fields::word(&text,pos) {
+            None => { return true; },
+            Some(s) => {
+                let c = text[s.start];
+                if c >= 48 && c <= 57 { return false; }
+                for i in s.start..s.end {
+                    if !word(text[i]) { return false; }
+                }
+                pos = s.end;
+            },
+        }
+    }
+    true
+}
+
+fn family(text: &[u8], prefixes: &[u8]) -> usize {
+    if text.len() < 2 { return 0; }
+    let last = text[text.len()-1];
+    if last < 48 || last > 57 { return 0; }
+    let mut best = 0usize;
+    let mut pos = 0usize;
+    while pos < prefixes.len()
+        decreases prefixes.len()-pos
+    {
+        match std::byte_fields::word(&prefixes,pos) {
+            None => { break; },
+            Some(s) => {
+                let n = s.end-s.start;
+                if n > best && n < text.len() &&
+                    std::bytes::starts_with(&text,&prefixes[s.start..s.end]) {
+                    match std::byte_fields::digit_run(&text,n,10) {
+                        Some(d) => { if d.end == text.len() { best = n; } },
+                        None => {},
+                    }
+                }
+                pos = s.end;
+            },
+        }
+    }
+    best
+}
+
+pub fn numbered_pairs(expected: &[u8], actual: &[u8], prefixes: &[u8]) -> Option<Vec<[usize;4]>> {
+    let mut pairs: Vec<[usize;4]> = vec_new();
+    if !valid_prefixes(&prefixes) { return None; }
+    let mut names = std::byte_pool::pool();
+    let mut bound = std::byte_pool::pool();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < expected.len()
+        invariant i <= expected.len() && j <= actual.len()
+        decreases expected.len()-i
+    {
+        let a = next(&expected,i)?;
+        if a.start == a.end { break; }
+        let b = next(&actual,j)?;
+        if b.start == b.end || a.next <= i || b.next <= j { return None; }
+        let n = family(&expected[a.start..a.end],&prefixes);
+        if n == 0 {
+            if !std::bytes::equal(&expected[a.start..a.end],&actual[b.start..b.end]) { return None; }
+        } else {
+            if n > a.end-a.start || n > b.end-b.start ||
+                family(&actual[b.start..b.end],&prefixes) != n ||
+                !std::bytes::equal(&expected[a.start..a.start+n],&actual[b.start..b.start+n]) { return None; }
+            // Encounter order on each side detects captures in both directions.
+            let left = std::byte_pool::intern(&mut names,&expected[a.start..a.end])?;
+            let right = std::byte_pool::intern(&mut bound,&actual[b.start..b.end])?;
+            if left != right { return None; }
+            if left == pairs.len() {
+                let room = vec_try_reserve(&mut pairs,1);
+                if !room { return None; }
+                vec_push(&mut pairs,[a.start,a.end,b.start,b.end]);
+            }
+        }
+        i = a.next;
+        j = b.next;
+    }
+    let tail = next(&actual,j)?;
+    let n = std::byte_pool::size(&names);
+    if tail.start != actual.len() || n > expected.len() || n > actual.len() { return None; }
+    if pairs.len() != n { return None; }
+    Some(pairs)
+}
+
+pub fn numbered_bindings(expected: &[u8], actual: &[u8], prefixes: &[u8]) -> Option<usize> {
+    let pairs = numbered_pairs(&expected,&actual,&prefixes)?;
+    Some(pairs.len())
+}
+
+fn declaration(text: &[u8], p: usize, end: usize, prefix: &[u8]) -> Option<[usize;2]> {
+    let kind = identifier(&text,p)?;
+    if kind.start != p || kind.end >= text.len() || text[kind.end] != 32 { return None; }
+    let key = identifier(&text,kind.end+1)?;
+    if key.start != kind.end+1 || key.end >= text.len() || text[key.end] != 40 ||
+       key.end-key.start <= prefix.len() ||
+       !std::bytes::starts_with(&text[key.start..key.end],&prefix) { return None; }
+    if key.end >= end || end > text.len() ||
+       std::source_text::find_marker(&text[key.end..end],b";",0) != end-key.end { return None; }
+    Some([key.start,key.end])
+}
+
+fn header(text: &[u8], brace_next: bool, prefix: &[u8]) -> Option<[usize;2]> {
+    let n = text.len();
+    if n < 5 || !word(text[0]) { return None; }
+    let end = if std::bytes::equal(&text[n-3..n],b") {") { n-3 }
+              else if brace_next && text[n-1] == 41 { n-1 } else { return None; };
+    let p = if std::bytes::starts_with(&text,b"static ") { 7usize } else { 0usize };
+    if p > n { return None; }
+    let mut q = p;
+    if std::bytes::starts_with(&text[p..n],b"struct ") { q = p+7; }
+    else if std::bytes::starts_with(&text[p..n],b"enum ") { q = p+5; }
+    if q > p {
+        match declaration(&text,q,end,&prefix) {
+            Some(span) => { return Some(span); },
+            None => {},
+        }
+    }
+    if p > 0 {
+        match declaration(&text,p,end,&prefix) {
+            Some(span) => { return Some(span); },
+            None => {},
+        }
+    }
+    declaration(&text,0,end,&prefix)
+}
+
+pub fn definition_spans(code: &[u8], prefix: &[u8]) -> Option<Vec<[usize;4]>> {
+    let mut names = std::byte_pool::pool();
+    let mut out: Vec<[usize;4]> = vec_new();
+    let mut pos = 0usize;
+    let mut previous = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let a = pos;
+        let end = std::source_text::find_marker(&code,b"\n",pos);
+        if end < pos || end >= code.len() { break; }
+        pos = end+1;
+        if !word(code[a]) { continue; }
+        let more = code.len()-pos >= 2 && code[pos] == 123 && code[pos+1] == 10;
+        let span = match header(&code[a..end],more,&prefix) {
+            Some(s) => s,
+            None => { continue; },
+        };
+        if span[0] >= span[1] || span[1] > end-a || a < previous { return None; }
+        let lo = a+span[0];
+        let hi = a+span[1];
+        let id = std::byte_pool::intern(&mut names,&code[lo..hi])?;
+        if id != out.len() { return None; }
+        let stop = std::source_text::find_marker(&code,b"\n}\n",end);
+        if stop >= code.len() || code.len()-stop < 3 { return None; }
+        previous = stop+2;
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,[lo,hi,a,previous]);
+    }
+    if out.len() > code.len() { return None; }
+    Some(out)
+}
+
+pub fn selected_definitions(code: &[u8], prefix: &[u8], names: &[u8]) -> Option<Vec<[usize;2]>> {
+    let spans = definition_spans(&code,&prefix)?;
+    let mut wanted = std::byte_pool::pool();
+    let mut result_rows: Vec<[usize;2]> = vec_new();
+    let mut at = 0usize;
+    while at < names.len()
+        decreases names.len()-at
+    {
+        let stop = find(&names,b" ",at);
+        if stop <= at || stop > names.len() { return None; }
+        let id = std::byte_pool::intern(&mut wanted,&names[at..stop])?;
+        if id != result_rows.len() { return None; }
+        let ok = vec_try_reserve(&mut result_rows,1);
+        if !ok { return None; }
+        vec_push(&mut result_rows,[0usize,0usize]);
+        if stop == names.len() { break; }
+        at = stop+1;
+        if at == names.len() { return None; }
+    }
+    let mut found = 0usize;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let span = spans[i];
+        let start = span[0];
+        let stop = span[1];
+        if stop <= start || stop > code.len() { return None; }
+        match std::byte_pool::locate(&wanted,&code[start..stop]) {
+            Some(j) => {
+                if j >= result_rows.len() || span[2] >= span[3] || span[3] > code.len() ||
+                   result_rows[j][1] != 0 || found >= result_rows.len() { return None; }
+                result_rows[j] = [span[2],span[3]];
+                found += 1;
+            },
+            None => {},
+        }
+    }
+    if found != result_rows.len() || found > names.len() || found > code.len() { return None; }
+    Some(result_rows)
+}
+
+// Token classes for the two pointer invocation patterns excluded by
+// application_words. Strings and unrelated punctuation break either run.
+fn application_token(c: u8) -> u8 {
+    if c == 40 { return 1; }
+    if c == 42 { return 2; }
+    if word(c) { return 3; }
+    if c == 41 { return 4; }
+    0
+}
+
+pub fn application_words(text: &[u8]) -> Option<Vec<[usize;2]>> {
+    let mut found: Vec<[usize;2]> = vec_new();
+    let mut previous = [0u8;4];
+    let mut last = [0usize;2];
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let token = next(&text,pos)?;
+        if token.start >= token.end { break; }
+        let tag = application_token(text[token.start]);
+        if tag == 1 {
+            if previous[0] == 1 && previous[1] == 2 && previous[2] == 3 && previous[3] == 4 {
+                return None;
+            }
+            if previous[3] == 3 {
+                let room = vec_try_reserve(&mut found,1);
+                if !room { return None; }
+                vec_push(&mut found,last);
+            }
+        }
+        if tag == 2 && previous[2] == 4 && previous[3] == 1 { return None; }
+        previous = [previous[1],previous[2],previous[3],tag];
+        last = [token.start,token.end];
+        pos = token.end;
+    }
+    if found.len() > text.len() { return None; }
+    Some(found)
+}

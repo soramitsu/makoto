@@ -16,7 +16,7 @@ parts="host syntax certify core image validate interp front obligations nativepr
     release recipe cgen harness lint sources wasm lean table speed"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
-case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$PWD/$compiler ;; esac
+case $compiler in /*) ;; [A-Za-z]:[/\\]*) compiler=$(cygpath -u -- "$compiler") ;; *) compiler=$PWD/$compiler ;; esac
 [ -x "$compiler" ] || { echo "check-tools.sh: no compiler at $compiler" >&2; exit 2; }
 # The names have no spaces.
 # shellcheck disable=SC2086

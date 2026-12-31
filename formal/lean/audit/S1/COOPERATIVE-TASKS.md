@@ -92,10 +92,11 @@ They leave full S1 soundness and compiled execution correspondence open.
 
 ## Concrete checks
 
-`cooperative_probe.rs` runs in a disposable copy, using test-only wrappers
-to invoke the interpreter's own scheduler, synchronization, host and entry
-functions. It writes normalized observations and the 6,254-byte hand-built
-Core fixture from the interpreter's test module. `CooperativeVM.lean`
+The [observer](../../../native/cooperative/observer) calls the scheduler,
+synchronization, host and entry functions of the [interpreter](../../../../toolchain/interp).
+It writes normalized observations for the 6,254-byte hand-built Core fixture
+from the interpreter's test module. The recorded packet used `cooperative_probe.rs`
+in a copy of the interpreter in Rust. `CooperativeVM.lean`
 decodes those exact bytes. For the last row family it executes both
 control representations using fixture-specific worker identifiers, join
 operands and return values and checks the output against an independent

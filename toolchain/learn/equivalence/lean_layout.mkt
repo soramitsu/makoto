@@ -1,0 +1,300 @@
+// The executable variables at a loop boundary in checked, canonical
+// Core. A local introduced inside a loop can belong to a child loop's
+// state, but never to the parent loop's state.
+use lean_terms::uint;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::only_member;
+use std::json::is_value;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+pub const RETURN: usize = 0;
+pub const BREAK: usize = 1;
+pub const CONTINUE: usize = 2;
+
+#[derive(Copy)]
+pub struct Jump { pub kind: usize, pub depth: usize }
+pub struct Layout {
+    pub index: usize,
+    pub captures: Vec<usize>,
+    pub carried: Vec<usize>,
+    pub jumps: Vec<Jump>,
+}
+
+pub fn name(jump: Jump) -> Option<Vec<u8>> uses alloc {
+    if jump.kind == RETURN { return std::bytes::copy(b"ret"); }
+    let mut out = writer();
+    if jump.kind == BREAK { put(&mut out,b"br"); }
+    else if jump.kind == CONTINUE { put(&mut out,b"cont"); }
+    else { return None; }
+    number(&mut out,jump.depth as u64);
+    std::byte_writer::finish(out)
+}
+
+// Ordered and unique, with return first, then breaks and continues in
+// ascending order of the remaining number of loops to exit.
+fn jump(jumps: &mut Vec<Jump>, kind: usize, depth: usize) -> Option<()> uses alloc {
+    let n = jumps.len();
+    let mut i = 0usize;
+    while i < n {
+        let old = jumps[i];
+        if old.kind == kind && old.depth == depth { return Some(()); }
+        if old.kind > kind || (old.kind == kind && old.depth > depth) { break; }
+        i += 1;
+    }
+    if !vec_try_reserve(&mut jumps,1) { return None; }
+    let entry = Jump { kind: kind, depth: depth };
+    vec_push(&mut jumps,entry);
+    let mut j = n;
+    while j > i {
+        jumps[j] = jumps[j-1];
+        j -= 1;
+    }
+    jumps[i] = entry;
+    Some(())
+}
+
+// One flag per local. A declaration wins over every occurrence inside
+// this loop. Writes count as references even without an explicit read.
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+const FRESH: u8 = 3;
+
+fn mark(d: &[u8], pos: usize, flags: &mut [u8], mode: u8) -> Option<()> {
+    let i = uint(&d,pos)?;
+    if i >= flags.len() { return None; }
+    if flags[i] < mode { flags[i] = mode; }
+    Some(())
+}
+
+fn destination(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    if is_value(&d,pos,b"null") { return Some(()); }
+    mark(&d,pos,&mut flags,FRESH)
+}
+
+fn operand(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    let op = only_member(&d,pos)?;
+    if is_value(&d,op.key,b"\"Const\"") { return Some(()); }
+    if !is_value(&d,op.key,b"\"Copy\"") && !is_value(&d,op.key,b"\"Move\"") { return None; }
+    mark(&d,op.value,&mut flags,READ)
+}
+
+fn place(d: &[u8], pos: usize, flags: &mut [u8], mode: u8) -> Option<()> {
+    mark(&d,field(&d,pos,b"local"),&mut flags,mode)?;
+    let proj = field(&d,pos,b"proj");
+    let n = std::json::count(&d,proj)?;
+    let mut p = proj+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        let index = field(&d,p,b"Index");
+        let range = field(&d,p,b"Range");
+        if index < d.len() { mark(&d,index,&mut flags,READ)?; }
+        else if range < d.len() {
+            mark(&d,item(&d,range,0),&mut flags,READ)?;
+            mark(&d,item(&d,range,1),&mut flags,READ)?;
+        } else if field(&d,p,b"Field") == d.len() && field(&d,p,b"Variant") == d.len()
+            && !is_value(&d,p,b"\"Deref\"") { return None; }
+        p = entry.next;
+    }
+    Some(())
+}
+
+fn rvalue(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    if is_value(&d,pos,b"\"None\"") { return Some(()); }
+    let op = only_member(&d,pos)?;
+    let k = op.key;
+    let v = op.value;
+    if is_value(&d,k,b"\"Use\"") || is_value(&d,k,b"\"Coerce\"") || is_value(&d,k,b"\"Some\"")
+        || is_value(&d,k,b"\"Unbox\"") || is_value(&d,k,b"\"Unpack\"") {
+        return operand(&d,v,&mut flags);
+    }
+    if is_value(&d,k,b"\"Unary\"") || is_value(&d,k,b"\"Cast\"") {
+        return operand(&d,field(&d,v,b"arg"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Repeat\"") { return operand(&d,field(&d,v,b"elem"),&mut flags); }
+    if is_value(&d,k,b"\"Binary\"") {
+        operand(&d,field(&d,v,b"lhs"),&mut flags)?;
+        return operand(&d,field(&d,v,b"rhs"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Load\"") || is_value(&d,k,b"\"Len\"") || is_value(&d,k,b"\"Tag\"") {
+        return place(&d,v,&mut flags,READ);
+    }
+    let mut fields = v;
+    if is_value(&d,k,b"\"Struct\"") || is_value(&d,k,b"\"Variant\"") {
+        fields = field(&d,v,b"fields");
+        if fields == d.len() && is_value(&d,k,b"\"Variant\"") { return Some(()); }
+    } else if !is_value(&d,k,b"\"Array\"") { return None; }
+    let n = std::json::count(&d,fields)?;
+    let mut p = fields+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        operand(&d,p,&mut flags)?;
+        p = entry.next;
+    }
+    Some(())
+}
+
+// Calls contribute their executable operands and mutable roots. Do
+// not traverse the callee or count its ghost arguments as captures.
+fn call(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    destination(&d,field(&d,pos,b"dst"),&mut flags)?;
+    let args = field(&d,pos,b"args");
+    let n = std::json::count(&d,args)?;
+    let mut p = args+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        let arg = only_member(&d,p)?;
+        if is_value(&d,arg.key,b"\"Value\"") { operand(&d,arg.value,&mut flags)?; }
+        else if is_value(&d,arg.key,b"\"Mut\"") { place(&d,arg.value,&mut flags,WRITE)?; }
+        else if is_value(&d,arg.key,b"\"Shared\"") { place(&d,arg.value,&mut flags,READ)?; }
+        else if !is_value(&d,arg.key,b"\"Const\"") { return None; }
+        p = entry.next;
+    }
+    Some(())
+}
+
+fn pattern(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    let some = field(&d,pos,b"Some");
+    if some < d.len() { return destination(&d,some,&mut flags); }
+    let bind = field(&d,pos,b"Bind");
+    if bind == d.len() { return Some(()); }
+    let names = field(&d,bind,b"binds");
+    let n = std::json::count(&d,names)?;
+    let mut p = names+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        destination(&d,p,&mut flags)?;
+        p = entry.next;
+    }
+    Some(())
+}
+
+#[derive(Copy)]
+struct Block { pos: usize, depth: usize }
+
+fn enqueue(todo: &mut Vec<Block>, pos: usize, depth: usize) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut todo,1) { return None; }
+    vec_push(&mut todo,Block { pos: pos, depth: depth });
+    Some(())
+}
+
+fn loop_parts(d: &[u8], pos: usize, depth: usize, todo: &mut Vec<Block>,
+              flags: &mut [u8]) -> Option<()> uses alloc {
+    operand(&d,field(&d,pos,b"cond"),&mut flags)?;
+    enqueue(&mut todo,field(&d,pos,b"head"),depth)?;
+    enqueue(&mut todo,field(&d,pos,b"body"),depth)
+}
+
+fn statement(d: &[u8], pos: usize, depth: usize, todo: &mut Vec<Block>,
+             flags: &mut [u8], jumps: &mut Vec<Jump>) -> Option<()> uses alloc {
+    let kind = field(&d,pos,b"kind");
+    if is_value(&d,kind,b"\"Unreachable\"") { return Some(()); }
+    let node = only_member(&d,kind)?;
+    let k = node.key;
+    let v = node.value;
+    if is_value(&d,k,b"\"Let\"") {
+        mark(&d,field(&d,v,b"dst"),&mut flags,FRESH)?;
+        return rvalue(&d,field(&d,v,b"rv"),&mut flags);
+    }
+    if is_value(&d,k,b"\"BoundsCheck\"") {
+        mark(&d,field(&d,v,b"dst"),&mut flags,FRESH)?;
+        operand(&d,field(&d,v,b"index"),&mut flags)?;
+        return place(&d,field(&d,v,b"place"),&mut flags,READ);
+    }
+    if is_value(&d,k,b"\"Assign\"") {
+        place(&d,field(&d,v,b"place"),&mut flags,WRITE)?;
+        return operand(&d,field(&d,v,b"src"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Call\"") { return call(&d,v,&mut flags); }
+    if is_value(&d,k,b"\"If\"") {
+        operand(&d,field(&d,v,b"cond"),&mut flags)?;
+        enqueue(&mut todo,field(&d,v,b"then_block"),depth)?;
+        return enqueue(&mut todo,field(&d,v,b"else_block"),depth);
+    }
+    if is_value(&d,k,b"\"While\"") { return loop_parts(&d,v,depth+1,&mut todo,&mut flags); }
+    if is_value(&d,k,b"\"Switch\"") {
+        operand(&d,field(&d,v,b"scrutinee"),&mut flags)?;
+        let arms = field(&d,v,b"arms");
+        let n = std::json::count(&d,arms)?;
+        let mut p = arms+1;
+        for i in 0usize..n {
+            let arm = element(&d,p)?;
+            pattern(&d,field(&d,p,b"pattern"),&mut flags)?;
+            enqueue(&mut todo,field(&d,p,b"body"),depth)?;
+            p = arm.next;
+        }
+        return Some(());
+    }
+    if is_value(&d,k,b"\"Return\"") {
+        let value = field(&d,v,b"value");
+        if !is_value(&d,value,b"null") { operand(&d,value,&mut flags)?; }
+        return jump(&mut jumps,RETURN,0);
+    }
+    let leave = is_value(&d,k,b"\"Break\"");
+    if leave || is_value(&d,k,b"\"Continue\"") {
+        let n = uint(&d,field(&d,v,b"depth"))?;
+        if n <= depth { return Some(()); }
+        let exit = if leave { BREAK } else { CONTINUE };
+        return jump(&mut jumps,exit,n-depth);
+    }
+    if is_value(&d,k,b"\"Ghost\"") { return Some(()); }
+    None
+}
+
+// Each return also observes the final value of every mutable parameter.
+fn returned(d: &[u8], f: usize, flags: &mut [u8]) -> Option<()> {
+    let params = field(&d,f,b"params");
+    let n = std::json::count(&d,params)?;
+    let mut p = params+1;
+    for i in 0usize..n {
+        let param = element(&d,p)?;
+        if is_value(&d,field(&d,p,b"mode"),b"\"RefMut\"") {
+            mark(&d,field(&d,p,b"local"),&mut flags,READ)?;
+        }
+        p = param.next;
+    }
+    Some(())
+}
+
+// Both offsets name complete records, a Func and its While statement.
+pub fn read(d: &[u8], f: usize, stmt: usize) -> Option<Layout> uses alloc {
+    let body = field(&d,field(&d,stmt,b"kind"),b"While");
+    if body == d.len() { return None; }
+    let size = std::json::count(&d,field(&d,f,b"locals"))?;
+    let mut flags: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut flags,size) { return None; }
+    for j in 0usize..size { vec_push(&mut flags,0); }
+    let mut todo: Vec<Block> = vec_new();
+    let mut jumps: Vec<Jump> = vec_new();
+    loop_parts(&d,body,0,&mut todo,&mut flags)?;
+    let mut i = 0usize;
+    while i < todo.len() {
+        let block = todo[i];
+        let n = std::json::count(&d,block.pos)?;
+        let mut p = block.pos+1;
+        for j in 0usize..n {
+            let entry = element(&d,p)?;
+            statement(&d,p,block.depth,&mut todo,&mut flags,&mut jumps)?;
+            p = entry.next;
+        }
+        i += 1;
+    }
+    if jumps.len() > 0 && jumps[0].kind == RETURN { returned(&d,f,&mut flags)?; }
+    let mut captures: Vec<usize> = vec_new();
+    let mut carried: Vec<usize> = vec_new();
+    for j in 0usize..size {
+        if flags[j] == READ {
+            if !vec_try_reserve(&mut captures,1) { return None; }
+            vec_push(&mut captures,j);
+        } else if flags[j] == WRITE {
+            if !vec_try_reserve(&mut carried,1) { return None; }
+            vec_push(&mut carried,j);
+        }
+    }
+    Some(Layout { index: 0, captures: captures, carried: carried, jumps: jumps })
+}

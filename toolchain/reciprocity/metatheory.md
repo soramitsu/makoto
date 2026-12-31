@@ -57,6 +57,11 @@ traces of the parser, synthesis and command operations.
 return and an immediate cache hit. It types the original term and
 proves membership at the level returned by both calls, given the
 preceding inference and the input invariants.
+[KzSound](meta/invert-k-sound.goal) proves declarative equality and
+equality of interpretations for a separate projection of recursive
+`head` calls. It covers memo hits, direct returns and LET misses.
+It needs heap and allocation invariants and a successful projected
+execution. An APP miss is outside this projection.
 [CyHit](meta/invert-c-hit.goal) handles a nonempty
 cache on any live syntax row with the cache invariant.
 Both readers reconstruct name tables from traces of writes and
@@ -94,7 +99,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,086 theorems and 1,896 required conclusions on identical
+each checked 3,145 theorems and 1,955 required conclusions on identical
 inputs. Each extension replayed all the derivations and goals.
 The independent checker was rebuilt at the instruction projection
 stage to reduce the cost of term lookup.
@@ -174,6 +179,15 @@ stage to reduce the cost of term lookup.
 | Direct sort return, immediate reuse and decoded reduction | 3,081 | 1,891 | 11 |
 | Typing and membership at the returned level | 3,086 | 1,896 | 10 |
 | Changes to the required payload, mode results, typing and membership | — | — | 5 |
+| LET reduction and publication of a memo | 3,090 | 1,900 | 10 |
+| Row reads and the single memo edit | 3,095 | 1,905 | 11 |
+| Projected LET and opening operations | 3,097 | 1,907 | 46 |
+| Traversal, declarative opening and semantic interpretation | 3,102 | 1,912 | 10 |
+| Moving the input and writing the recursive result | 3,112 | 1,922 | 19 |
+| Induction on head calls | 3,118 | 1,928 | 18 |
+| Projected replacement, quotation and heap preservation | 3,139 | 1,949 | 75 |
+| Induction on replacement calls and matching-index execution | 3,145 | 1,955 | 23 |
+| Changes to the opening, reachability and equality conclusions | — | — | 6 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -248,7 +262,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 1,408 refusal cases. The table counts each case once.
+The driver has 1,626 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -314,6 +328,20 @@ They changed the returned level in `HzRun`, the plain endpoint and
 certificate boundaries in `HzSound`, and the argument order of typing
 and membership in `HzComputed`. The driver runs all controls against
 the current assembly when invoked from scratch.
+
+The recursive head and replacement stages added 59 theorems and
+59 required conclusions. The traversal stage revised the machine
+rules and replayed the earlier derivations with the added rule,
+including separate proofs of its interpretation and declarative
+validity. The first 40 proof mutations were repeated after this
+revision. In all, 122 new proof mutations ran with the affected
+modules and their dependencies. Both builds repeated the previous
+45 generated head controls and checked 90 new ones. Of the 90,
+the reader refused 69 and the checker rejected 21 changed operands
+at `JzCode` or `RzCode`. Six more tests kept all derivations intact
+on the 4,465,780-byte input and changed the opening order, final
+state, quoted result or one of the equality conclusions. These are
+staged refusal counts. The full positive input includes every module.
 
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
 200,000,000-unit replay budget at `IcDecoded`. Each collision costs
@@ -418,9 +446,11 @@ The other operations in the body are checked syntactically.
 [headread.mkt](headread.mkt) checks the generated guard, memo test
 and reload, field reads, dispatch, bounds tests, direct store and
 return of `head`, along with `sort_of` and the relevant helpers.
-It checks the delimiters and lexical restrictions of the two
-recursive arms. Their bodies are opaque. [HzCode](meta/invert-h-code.goal)
-connects the ten projected operands to the commands used in the proofs.
+[HzCode](meta/invert-h-code.goal) connects the ten default operands
+to the commands used in the proofs. The same reader checks the LET
+arm, `open_body` and the opening path through `replace`. Its `let`
+and `replace` modes emit eight and thirteen more operands respectively.
+The APP arm and the closing path remain opaque.
 The [shared matcher](cpattern.mkt) binds numbered temporaries,
 record and storage names, and the identities of `run` and `skip` across
 their declarations, definitions and calls. It checks the generated
@@ -1056,6 +1086,63 @@ uses the real bucket observation and still needs its preservation.
 Neither result derives the preceding inference from the execution
 of `synth` or treats generated C as an execution trace.
 
+### Recursive head calls and opening a binder
+
+[KzSound](meta/invert-k-sound.goal) starts with a reachable heap and
+a live syntax handle. For a successful projected head call it proves
+reachability of the returned heap, declarative equality under
+`KxRules`, and equality of the two denotations in the empty context.
+The first term uses the incoming heap. The second uses the returned
+heap, even if its base address and length changed. The model assumes
+`VTheory`, the binder representation laws, a hierarchy and an
+interpretation satisfying the signature. The conclusion concerns
+equality. It does not assert that the input has a type.
+
+[JzHeadCode](meta/invert-j-head.goal) exposes the guard, memo read and
+three field loads. The restricted relation permits a hit at any tag.
+On a miss it models the LET case and the direct return case. It has
+no successful APP miss, which says nothing about the production
+result of that branch. [JzLetRun](meta/invert-j-run.proof) threads the
+budget and heap from opening into the recursive call. [JzJoin](meta/invert-j-join.proof)
+carries the original handle through both paths before publishing the
+memo. [JzStoreOk](meta/invert-j-writes.proof) derives the decoder
+equations and the single cache edit from a write at offset five.
+[JzInduct](meta/invert-j-tree.proof) discharges the recursive call
+hypothesis in [JzSound](meta/invert-j-sound.proof).
+
+An opened arena term need not be the syntax constructor `KSub`.
+[KxOpened](meta/refinement.proof) derives the step from the declarative
+opening rule and transitivity. [MrOpenModel](meta/machine.proof)
+justifies the same step using the substitution theorem.
+[KzOpens](meta/invert-k-opens.proof) supplies the opening premise of
+`JzSound` by a second induction. [RzCode](meta/invert-k-code.proof)
+specializes the successful opening branches to the projected operands.
+[KzAdvance](meta/invert-k-advance.proof) derives the traversal using
+the loose bound, bound index comparison, leaf case or two recursive
+calls. Only the right child of a binder sees a larger depth.
+[KzChildren](meta/invert-k-children.proof) uses the heap and budget
+returned by the first child for the second. [KzReturn](meta/invert-k-return.proof)
+handles reusing the parent as well as calling `node`. [KzSub](meta/invert-k-quote.proof)
+quotes the original operands and the result of that traversal in one
+environment to establish `MfGraphOpen`.
+[KzExample](meta/invert-k-example.goal) constructs a successful
+replacement of bound index zero at depth zero from the three
+in-bounds loads and the remaining natural budget. The projection
+returns the argument, preserves the heap and deducts one unit.
+The example requires no hypothesis about a recursive result.
+
+These are inductive relations on successful calls. The proofs do
+not establish termination or that the generated C induces the
+relations. [JzFrame and JzRoom](meta/invert-j-frame.proof) require
+the current row representation and its preservation by an in-bounds
+memo store. [KzLayout](meta/invert-k-layout.proof) and
+[KzQuote](meta/invert-k-quote.proof) require the physical fields,
+tree shapes, metadata and quoted terms to agree.
+[KzAlloc](meta/invert-k-depth.proof) requires a successful node
+operation to preserve prior handles and produce the requested fork.
+Deriving these facts for each live arena and connecting the two
+call trees to production execution remain open.
+
 ### Buffered input and command processing
 
 [entryread.mkt](entryread.mkt) projects the two argument observations,
@@ -1581,8 +1668,9 @@ is still open. These local lemmas do not assert that a complete
    the stated host contracts. Derive `DgScan`, `DgLoop`, `DdCycle`,
    `IaInit` and `HzCall`, including vector writes, allocation,
    arithmetic, the parser and synthesis logs, the projected `sort_of`
-   execution and `HzReady` at each call. Cover the recursive `head`
-   branches and the joint input buffer and sort setup. Connect
+   execution and `HzReady` at each call. Construct the `KzSound`
+   call trees and heap premises, cover APP misses and closing,
+   and establish the joint input buffer and sort setup. Connect
    `IcBefore` and `IcLater`
    to the executed vector and syntax arena reads. Derive the projected
    `CpSynth` execution from the production C for the covered branches

@@ -1,0 +1,101 @@
+// An output bit holds one affine form over GF(2). Bit zero of the
+// coefficient bitmap is the constant. Bit i+1 multiplies input i. Equal
+// bitmaps therefore agree on every assignment, including the all-zero one.
+pub fn constant(value: u128) -> [BigUint;128] {
+    let mut out = [0 as BigUint;128];
+    for i in 1usize..128 {
+        out[i] = ((value >> (i as u32)) & 1) as BigUint;
+    }
+    out[0] = if (value&1) == 0 { 0BigUint } else { 1BigUint };
+    out
+}
+
+pub fn concrete(bits: &[BigUint]) -> Option<u128> {
+    if bits.len() == 0 || bits.len() > 128 { return None; }
+    let mut n = 0u128;
+    for i in 0usize..bits.len() {
+        if i >= bits.len() || bits[i] > 1 { return None; }
+        if bits[i] == 1 { n = n | (1u128 <<% (i as u32)); }
+    }
+    Some(n)
+}
+
+pub fn variables(first: usize, width: usize) -> Option<[BigUint;128]> {
+    if width > 128 || first > 65536 || width > 65536-first { return None; }
+    let mut out = [0 as BigUint;128];
+    for i in 0usize..width {
+        if i >= 128 || first > 65536 { return None; }
+        out[i] = (1 as BigUint) << ((1+first+i) as u32);
+    }
+    Some(out)
+}
+
+pub fn transfer(dst: &mut [BigUint], pos: usize, src: &[BigUint], start: usize, count: usize) -> bool {
+    if pos > dst.len() || count > dst.len()-pos || start > src.len() || count > src.len()-start {
+        return false;
+    }
+    for i in 0usize..count {
+        dst[pos+i] = src[start+i];
+    }
+    true
+}
+
+pub fn shift(bits: &[BigUint], amount: usize, left: bool) -> Option<[BigUint;128]> {
+    let n = bits.len();
+    if n == 0 || n > 128 { return None; }
+    let mut out = [0 as BigUint;128];
+    if amount < n {
+        let pos = if left { amount } else { 0usize };
+        let start = if left { 0usize } else { amount };
+        let ok = transfer(&mut out,pos,&bits,start,n-amount);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+pub fn same(a: &[BigUint], b: &[BigUint]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if i >= b.len() || a[i] != b[i] { return false; }
+    }
+    true
+}
+
+pub fn xor(a: &[BigUint], b: &[BigUint]) -> Option<[BigUint;128]> {
+    if a.len() != b.len() || a.len() > 128 { return None; }
+    let mut out = [0 as BigUint;128];
+    for i in 0usize..a.len() {
+        if i >= 128 || i >= b.len() { return None; }
+        out[i] = a[i] ^ b[i];
+    }
+    Some(out)
+}
+
+pub fn linear(bits: &[BigUint], columns: &[u128]) -> Option<[BigUint;128]> {
+    if columns.len() != bits.len() { return None; }
+    let mut out = [0 as BigUint;128];
+    for i in 0usize..bits.len() {
+        if i >= columns.len() { return None; }
+        let mut column = columns[i];
+        let form = bits[i];
+        for j in 0usize..128 {
+            if (column & 1) == 1 { out[j] = out[j] ^ form; }
+            column = column >> 1;
+        }
+    }
+    Some(out)
+}
+
+pub fn carryless(bits: &[BigUint], multiplier: u64) -> Option<[BigUint;128]> {
+    if bits.len() > 64 { return None; }
+    let mut out = [0 as BigUint;128];
+    for j in 0usize..64 {
+        if ((multiplier >> (j as u32)) & 1) == 1 {
+            for i in 0usize..bits.len() {
+                if i >= 64 || j >= 64 { return None; }
+                out[i+j] = out[i+j] ^ bits[i];
+            }
+        }
+    }
+    Some(out)
+}

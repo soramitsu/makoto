@@ -7,13 +7,16 @@ use facts::file;
 use items::is;
 use items::split;
 use std::byte_fields::contains_word;
+use std::byte_fields::split_words;
 use std::bytes::append;
 use std::bytes::concat;
 use std::bytes::copy;
 use std::bytes::equal;
 use std::template::render_two;
 
-const SETTINGS: [u8;95] = b"max_steps max_call_depth explicit_depth check watch reduce comparing covering alloc_mode live e";
+// `live` is left out: it chooses where printed text goes, and the checker
+// prints nothing.
+const SETTINGS: [u8;90] = b"max_steps max_call_depth explicit_depth check watch reduce comparing covering alloc_mode e";
 
 fn known(list: &[Vec<u8>], name: &[u8]) -> bool {
     for i in 0usize..list.len() { if equal(&list[i],&name) { return true; } }
@@ -30,19 +33,18 @@ fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
 
 // The path of a module, empty for a name that is no production module.
 fn place(root: &[u8], name: &[u8], change: &Change) -> Option<Vec<u8>> uses fs, alloc {
-    let parts = [b"interp     ",b"nativeproof",b"image      ",b"obligations",b"core       ",b"base       ",b"validate   ",b"syntax     ",b"front      "];
+    let parts = split_words(b"interp nativeproof image obligations core base validate syntax front")?;
     for i in 0usize..parts.len() {
-        let mut n = parts[i].len();
-        while n > 0 && parts[i][n-1] == 32 decreases n { n -= 1; }
-        let path = render_two(b"toolchain/@0@/@1@.mkt",&parts[i][0..n],&name)?;
+        let path = render_two(b"toolchain/@0@/@1@.mkt",&parts[i],&name)?;
         let found = file(&root,&path,&change);
         match found { Some(_) => { return Some(path); }, None => {}, }
     }
     Some(vec_new())
 }
 
+// A token, empty after the last one.
 fn name_at(text: &[u8], t: &[u64], i: usize) -> Option<Vec<u8>> uses alloc {
-    if i >= t.len()/2 { return None; }
+    if i >= t.len()/2 { return Some(vec_new()); }
     copy(&text[t[2*i] as usize..t[2*i+1] as usize])
 }
 
@@ -54,7 +56,7 @@ fn writes(path: &[u8], text: &[u8], t: &[u64], out: &mut Vec<u8>, records: &mut 
         // and the one call of it.
         if (is(&text,&t,i,b"Exec") && is(&text,&t,i+1,b"{")) || (is(&text,&t,i,b"exec") && is(&text,&t,i+1,b"(")) { records = records+1; }
         if !is(&text,&t,i,b".") || i == 0 { continue; }
-        let field = match name_at(&text,&t,i+1) { Some(f) => f, None => { continue; }, };
+        let field = name_at(&text,&t,i+1)?;
         if !contains_word(&SETTINGS,&field) { continue; }
         // A changed or lent setting. The evaluator `e` is lent all the time,
         // so for it only a replacement counts.
@@ -62,7 +64,7 @@ fn writes(path: &[u8], text: &[u8], t: &[u64], out: &mut Vec<u8>, records: &mut 
         let lent = borrowed(&text,&t,i) && !equal(&field,b"e") && !is(&text,&t,i+2,b".");
         if !assigned && !lent { continue; }
         let owner = name_at(&text,&t,i-1)?;
-        let next = match name_at(&text,&t,i+3) { Some(v) => v, None => vec_new(), };
+        let next = name_at(&text,&t,i+3)?;
         let what = render_two(b"@0@.@1@",&owner,&field)?;
         let row = render_two(b"@0@ = @1@;",&what,&next)?;
         let whole = render_two(b"@0@: @1@\n",&path,&row)?;

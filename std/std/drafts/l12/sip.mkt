@@ -1,0 +1,101 @@
+// std::sip bodies (0.1 syntax). Each function mirrors its spec function operation by
+// operation, so the equalities are congruences, not bit-level reasoning.
+
+fn round(s: SipState) -> SipState
+    ensures result == sip_round(s)
+{
+    let a0: u64 = s.v0 +% s.v1;
+    let a1: u64 = (s.v1 <<% 13) | (s.v1 >> 51);
+    let b1: u64 = a1 ^ a0;
+    let b0: u64 = (a0 <<% 32) | (a0 >> 32);
+    let a2: u64 = s.v2 +% s.v3;
+    let a3: u64 = (s.v3 <<% 16) | (s.v3 >> 48);
+    let b3: u64 = a3 ^ a2;
+    let c0: u64 = b0 +% b3;
+    let c3: u64 = (b3 <<% 21) | (b3 >> 43);
+    let d3: u64 = c3 ^ c0;
+    let c2: u64 = a2 +% b1;
+    let c1: u64 = (b1 <<% 17) | (b1 >> 47);
+    let d1: u64 = c1 ^ c2;
+    let d2: u64 = (c2 <<% 32) | (c2 >> 32);
+    SipState { v0: c0, v1: d1, v2: d2, v3: d3 }
+}
+
+fn init(k: SipKey) -> SipState
+    ensures result == sip_init(k)
+{
+    SipState {
+        v0: k.k0 ^ 0x736f6d6570736575,
+        v1: k.k1 ^ 0x646f72616e646f6d,
+        v2: k.k0 ^ 0x6c7967656e657261,
+        v3: k.k1 ^ 0x7465646279746573,
+    }
+}
+
+fn compress(s: SipState, m: u64) -> SipState
+    ensures result == sip_compress(s, m)
+{
+    let t: SipState = round(SipState { v0: s.v0, v1: s.v1, v2: s.v2, v3: s.v3 ^ m });
+    SipState { v0: t.v0 ^ m, v1: t.v1, v2: t.v2, v3: t.v3 }
+}
+
+fn finish(s: SipState, last: u64) -> u64
+    ensures result == sip_finish(s, last)
+{
+    let a: SipState = compress(s, last);
+    let b: SipState = round(round(round(SipState { v0: a.v0, v1: a.v1, v2: a.v2 ^ 0xff, v3: a.v3 })));
+    b.v0 ^ b.v1 ^ b.v2 ^ b.v3
+}
+
+fn word_at(b: &[u8], pos: usize) -> u64
+    requires pos + 8 <= b.len()
+    ensures result == le_word(b, pos as int)
+{
+    (b[pos] as u64)
+        | ((b[pos + 1] as u64) <<% 8)
+        | ((b[pos + 2] as u64) <<% 16)
+        | ((b[pos + 3] as u64) <<% 24)
+        | ((b[pos + 4] as u64) <<% 32)
+        | ((b[pos + 5] as u64) <<% 40)
+        | ((b[pos + 6] as u64) <<% 48)
+        | ((b[pos + 7] as u64) <<% 56)
+}
+
+fn tail_at(b: &[u8], pos: usize) -> u64
+    requires pos <= b.len()
+    ensures result == tail_word(b, pos as int, b.len())
+{
+    let mut acc: u64 = 0;
+    let mut j: usize = b.len();
+    while j > pos
+        invariant pos <= j && j <= b.len()
+        invariant acc == tail_word(b, j as int, b.len())
+        decreases j - pos
+    {
+        j = j - 1;
+        acc = (acc <<% 8) | (b[j] as u64);
+    }
+    acc
+}
+
+pub fn siphash13(key: SipKey, b: &[u8]) -> u64 {
+    let mut st: SipState = init(key);
+    let mut pos: usize = 0;
+    while b.len() - pos >= 8
+        invariant pos <= b.len()
+        invariant sip_absorb(st, b, pos as int, b.len()) == sip13(key, b)
+        decreases b.len() - pos
+    {
+        st = compress(st, word_at(&b, pos));
+        pos = pos + 8;
+    }
+    finish(st, ((b.len() as u64) <<% 56) | tail_at(&b, pos))
+}
+
+pub fn siphash13_u64(key: SipKey, x: u64) -> u64 {
+    finish(compress(init(key), x), 576460752303423488)
+}
+
+pub fn siphash13_u128(key: SipKey, lo: u64, hi: u64) -> u64 {
+    finish(compress(compress(init(key), lo), hi), 1152921504606846976)
+}

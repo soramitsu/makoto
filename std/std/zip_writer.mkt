@@ -1,0 +1,80 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::length;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::store16;
+use std::little_endian::store32;
+
+// The local header and the directory share 26 consecutive bytes,
+// including both lengths and the flags. Encode those fields once.
+fn record(body: &mut Writer, index: &mut Writer, file: &Part,
+          name: &[u8], data: &[u8], unix: bool) -> Option<()> uses alloc {
+    let offset = length(&body)?;
+    let n = name.len();
+    if n == 0 || n > 65535 || offset >= u32::MAX as usize ||
+       data.len() >= u32::MAX as usize || file.size >= u32::MAX as usize { return None; }
+    if file.method == 0 {
+        if data.len() != file.size { return None; }
+    } else if file.method != 8 { return None; }
+    let mut flags = 0u16;
+    for i in 0usize..n {
+        if i >= name.len() || name[i] == 0 { return None; }
+        if name[i] >= 128 { flags = 2048; }
+    }
+    let mut header = [0u8;26];
+    let version = store16(&mut header,0,20);
+    let flag_bits = store16(&mut header,2,flags);
+    let method = store16(&mut header,4,file.method);
+    let date = store16(&mut header,8,33);
+    let checksum = store32(&mut header,10,file.crc);
+    let packed = store32(&mut header,14,data.len() as u32);
+    let original = store32(&mut header,18,file.size as u32);
+    let key = store16(&mut header,22,n as u16);
+    if !version || !flag_bits || !method || !date || !checksum || !packed || !original || !key { return None; }
+    put(&mut body,b"PK\x03\x04");
+    put(&mut body,&header);
+    put(&mut body,&name);
+    put(&mut body,&data);
+
+    if unix { put(&mut index,b"PK\x01\x02\x14\x03"); }
+    else { put(&mut index,b"PK\x01\x02\x14\x00"); }
+    put(&mut index,&header);
+    let mut entry = [0u8;14];
+    let mode = store32(&mut entry,6,0x01800000);
+    let at = store32(&mut entry,10,offset as u32);
+    if !mode || !at { return None; }
+    put(&mut index,&entry);
+    put(&mut index,&name);
+    Some(())
+}
+
+pub fn archive(parts: &[Part], names: &[Vec<u8>], payloads: &[Vec<u8>], unix: bool) -> Option<Vec<u8>> {
+    if parts.len() >= 65535 || parts.len() != names.len() || parts.len() != payloads.len() { return None; }
+    let mut body = writer();
+    let mut index = writer();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() || i >= names.len() || i >= payloads.len() { return None; }
+        record(&mut body,&mut index,&parts[i],&names[i],&payloads[i],unix)?;
+    }
+    let offset = length(&body)?;
+    let records = finish(index)?;
+    if offset >= u32::MAX as usize || records.len() >= u32::MAX as usize { return None; }
+    let count = parts.len() as u16;
+    let mut end = [0u8;22];
+    let magic = store32(&mut end,0,0x06054b50);
+    let local_count = store16(&mut end,8,count);
+    let total = store16(&mut end,10,count);
+    let size = store32(&mut end,12,records.len() as u32);
+    let base = store32(&mut end,16,offset as u32);
+    if !magic || !local_count || !total || !size || !base { return None; }
+    put(&mut body,&records);
+    put(&mut body,&end);
+    let data = finish(body)?;
+    if data.len() < 22 { return None; }
+    // Re-index the exact final bytes to validate UTF-8, duplicate keys,
+    // offsets and every cross-header field with the separate reader.
+    let checked = std::zip::directory(&data)?;
+    if checked.entries.len() != parts.len() { return None; }
+    Some(data)
+}

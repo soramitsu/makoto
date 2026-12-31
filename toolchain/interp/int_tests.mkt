@@ -109,6 +109,105 @@ fn bytes(h: &mut Heap) -> V uses alloc {
     int_heap::push(&mut h,v,int_heap::number(core_ids::INTTY_U8,255))
 }
 
+fn window_cases() -> Option<bool> uses alloc {
+    let p = shapes()?;
+    let mut x = int_state::exec(&p);
+    let held = x.h.live;
+    let s = image::schema()?;
+    let place = image::decode(&s,wire::named(&s,b"Place")?,b"{\"local\":0,\"proj\":[{\"Range\":[1,2]}]}")?;
+    let slots = int_heap::block(&mut x.h,6,3);
+    x.base = (slots as usize)+int_heap::HEAD;
+    let data = bytes(&mut x.h);
+    x.h.cells[(data.d as usize)+int_heap::EXTRA] = 9;
+    int_heap::set(&mut x.h,slots,0,V { t: int_heap::VECTOR, d: data.d });
+    int_heap::set(&mut x.h,slots,1,int_heap::number(core_ids::INTTY_USIZE,0));
+    int_heap::set(&mut x.h,slots,2,int_heap::number(core_ids::INTTY_USIZE,2));
+    let snapshot = int_state::read_place(&mut x,&place,place.root);
+    assert snapshot.t == int_heap::ARRAY && snapshot.d == data.d;
+    assert x.h.live == held+2 && x.h.cells[data.d as usize] == 2;
+
+    // A mutable window still gets a private copy. Writeback must detach
+    // the Vec from the earlier snapshot without losing its capacity.
+    let edit = int_state::take_place(&mut x,&place,place.root);
+    assert edit.t == int_heap::ARRAY && edit.d != data.d;
+    assert x.h.cells[(edit.d as usize)+int_heap::EXTRA] == 0;
+    int_heap::replace(&mut x.h,edit.d,1,int_heap::number(core_ids::INTTY_U8,7));
+    let wrote = int_state::write_place(&mut x,&place,place.root,edit);
+    let now = int_state::slot_value(&x,0);
+    assert wrote && now.t == int_heap::VECTOR && now.d != snapshot.d;
+    assert x.h.cells[(now.d as usize)+int_heap::EXTRA] == 9;
+    assert int_heap::at(&x.h,snapshot.d,1).d == 255;
+    int_heap::release(&mut x.h,snapshot);
+
+    int_state::store(&mut x,1,int_heap::number(core_ids::INTTY_USIZE,1));
+    let tail = int_state::read_place(&mut x,&place,place.root);
+    assert tail.t == int_heap::ARRAY && tail.d != now.d && int_heap::len(&x.h,tail.d) == 1;
+    assert int_heap::at(&x.h,tail.d,0).d == 7;
+    int_heap::release(&mut x.h,tail);
+    int_state::store(&mut x,2,int_heap::number(core_ids::INTTY_USIZE,1));
+    let empty = int_state::read_place(&mut x,&place,place.root);
+    assert empty.t == int_heap::ARRAY && empty.d == 0;
+    int_state::store(&mut x,2,int_heap::number(core_ids::INTTY_USIZE,0));
+    let invalid = int_state::read_place(&mut x,&place,place.root);
+    assert invalid.t == int_heap::EMPTY && x.stop == int_state::INTERNAL;
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: slots });
+    Some(x.h.live == held && x.allocations == 0)
+}
+
+#[test]
+fn only_a_whole_read_shares_the_window() uses alloc {
+    let done = match window_cases() { Some(b) => b, None => false, };
+    assert done;
+}
+
+#[test]
+fn an_empty_window_does_not_keep_a_reserved_vec_alive() uses alloc {
+    let mut h = int_heap::heap();
+    let d = int_heap::block(&mut h,4,0);
+    h.cells[(d as usize)+int_heap::EXTRA] = 8;
+    let empty = int_heap::read_slice(&mut h,d,0,0);
+    assert empty.t == int_heap::ARRAY && empty.d == 0;
+    int_heap::release(&mut h,V { t: int_heap::VECTOR, d: d });
+    assert h.live == 0;
+}
+
+fn subrange_cases() -> Option<bool> uses alloc {
+    let s = image::schema()?;
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"{\"kind\":{\"SeqSubrange\":[");
+    put(&mut text,b"{\"kind\":{\"Local\":0},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":{\"Seq\":{\"Array\":[{\"Int\":\"U8\"},2]}}},");
+    put(&mut text,b"{\"kind\":{\"Int\":\"0\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":\"MathInt\"},");
+    put(&mut text,b"{\"kind\":{\"Local\":1},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":\"MathInt\"}]},");
+    put(&mut text,b"\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":{\"Seq\":{\"Array\":[{\"Int\":\"U8\"},2]}}}");
+    let p = image::decode(&s,wire::named(&s,b"Spec")?,&text)?;
+    let mut h = int_heap::heap();
+    let child = bytes(&mut h);
+    let data = int_heap::wrap_one(&mut h,int_heap::ARRAY,child);
+    let slots = int_heap::block(&mut h,4,2);
+    int_heap::set(&mut h,slots,0,data);
+    int_heap::set(&mut h,slots,1,int_heap::number(int_heap::MATH,1));
+    let mut e = int_eval::eval(4,10);
+    int_eval::state(&mut e,(slots as usize)+int_heap::HEAD,2,int_eval::NO_STATE,0);
+    let saved = int_eval::evaluate(&mut e,&mut h,&p,p.root);
+    assert saved.t == int_heap::ARRAY && saved.d == data.d && e.steps == 4;
+    assert h.live == 3 && h.cells[data.d as usize] == 2 && h.cells[child.d as usize] == 1;
+    int_heap::set(&mut h,slots,1,int_heap::number(int_heap::MATH,2));
+    int_eval::fresh(&mut e,false);
+    let bad = int_eval::evaluate(&mut e,&mut h,&p,p.root);
+    assert bad.t == int_heap::DOMAIN && e.steps == 4;
+    int_heap::release(&mut h,bad);
+    int_heap::release(&mut h,V { t: int_heap::ARRAY, d: slots });
+    assert int_heap::at(&h,saved.d,0).d == child.d && h.live == 2;
+    int_heap::release(&mut h,saved);
+    Some(h.live == 0)
+}
+
+#[test]
+fn a_whole_subrange_keeps_the_nested_values_alive() uses alloc {
+    let done = match subrange_cases() { Some(b) => b, None => false, };
+    assert done;
+}
+
 // Both the shape of an executable value and the validity of a value of the
 // specification.
 fn check(p: &Image, x: &mut int_state::Exec, v: V, k: usize, good: bool) uses alloc {

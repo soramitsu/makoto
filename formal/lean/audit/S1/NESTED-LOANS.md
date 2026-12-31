@@ -16,15 +16,12 @@ on the search path. Run from the repository root.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.94.1
-export CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR="$(mktemp -d)"
-cargo build --locked --offline --release -p kamotsu -p makotoc
-export PATH="$CARGO_TARGET_DIR/release:$PATH"
+tool=$(mktemp -d)
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$tool"
+export PATH="$tool/bin:$PATH"
 export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
-tool="$CARGO_TARGET_DIR/release/kamotsu"
-shasum -a 256 "$tool"
-bash formal/lean/audit/S1/nested_loans.sh --release --jobs 2 --kamotsu "$tool"
+shasum -a 256 "$tool/bin/kamotsu"
+bash formal/lean/audit/S1/nested_loans.sh --release --jobs 2 --kamotsu "$tool/bin/kamotsu"
 ```
 
 The [Makoto observer](nested_loan/observer/src/main.mkt) reconstructs
@@ -140,7 +137,7 @@ Two of its preconditions concern the lengths of nested slices.
 Both source arrays have length six. The original premises set both
 windows to 0..2. Unfolding `Makoto.Seq.len` and `Makoto.V2.list_slice`
 allows Lean to prove strict positivity. The
-[field rule](../../../../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+[field rule](../../../../toolchain/nativeproof/np_windows.mkt)
 checks the path through the declared record types and finds an
 unconditional length equality on the exact field. The
 [independent audit](../NativeProof/FIELD-SLICES.md) checks the

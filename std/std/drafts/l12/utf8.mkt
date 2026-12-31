@@ -1,0 +1,162 @@
+// std::utf8 bodies (0.1 syntax). Clauses are in utf8.spec.mkt.
+
+fn is_cont(x: u8) -> bool
+    ensures result == (128 <= x && x <= 191)
+{
+    128 <= x && x <= 191
+}
+
+pub fn width_at(b: &[u8], i: usize) -> usize {
+    if i >= b.len() {
+        return 0;
+    }
+    let x: u8 = b[i];
+    if x < 128 {
+        return 1;
+    }
+    if 194 <= x && x <= 223 {
+        if i < b.len() - 1 && is_cont(b[i + 1]) {
+            return 2;
+        }
+        return 0;
+    }
+    if 224 <= x && x <= 239 {
+        if b.len() >= 3 && i < b.len() - 2 && is_cont(b[i + 1]) && is_cont(b[i + 2]) {
+            if x == 224 && b[i + 1] < 160 {
+                return 0;
+            }
+            if x == 237 && b[i + 1] >= 160 {
+                return 0;
+            }
+            return 3;
+        }
+        return 0;
+    }
+    if 240 <= x && x <= 244 {
+        if b.len() >= 4 && i < b.len() - 3 && is_cont(b[i + 1]) && is_cont(b[i + 2])
+            && is_cont(b[i + 3])
+        {
+            if x == 240 && b[i + 1] < 144 {
+                return 0;
+            }
+            if x == 244 && b[i + 1] >= 144 {
+                return 0;
+            }
+            return 4;
+        }
+        return 0;
+    }
+    0
+}
+
+pub fn validate(b: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < b.len()
+        invariant i <= b.len()
+        invariant utf8_span(b, 0, b.len()) == utf8_span(b, i as int, b.len())
+        decreases b.len() - i
+    {
+        let w: usize = width_at(&b, i);
+        if w == 0 {
+            return false;
+        }
+        proof {
+            width_fits(b, i as int);
+            span_step(b, i as int, b.len());
+        }
+        i = i + w;
+    }
+    true
+}
+
+pub fn decode(b: &[u8], i: usize) -> Option<Scalar> {
+    if i >= b.len() {
+        return None;
+    }
+    let x: u32 = b[i] as u32;
+    if x < 128 {
+        return Some(Scalar { value: x, width: 1 });
+    }
+    if 194 <= x && x <= 223 {
+        if i < b.len() - 1 && is_cont(b[i + 1]) {
+            return Some(Scalar { value: (x - 192) * 64 + ((b[i + 1] as u32) - 128), width: 2 });
+        }
+        return None;
+    }
+    if 224 <= x && x <= 239 {
+        if b.len() >= 3 && i < b.len() - 2 && is_cont(b[i + 1]) && is_cont(b[i + 2]) {
+            if x == 224 && b[i + 1] < 160 {
+                return None;
+            }
+            if x == 237 && b[i + 1] >= 160 {
+                return None;
+            }
+            return Some(Scalar {
+                value: (x - 224) * 4096 + ((b[i + 1] as u32) - 128) * 64 + ((b[i + 2] as u32) - 128),
+                width: 3,
+            });
+        }
+        return None;
+    }
+    if 240 <= x && x <= 244 {
+        if b.len() >= 4 && i < b.len() - 3 && is_cont(b[i + 1]) && is_cont(b[i + 2])
+            && is_cont(b[i + 3])
+        {
+            if x == 240 && b[i + 1] < 144 {
+                return None;
+            }
+            if x == 244 && b[i + 1] >= 144 {
+                return None;
+            }
+            return Some(Scalar {
+                value: (x - 240) * 262144 + ((b[i + 1] as u32) - 128) * 4096
+                    + ((b[i + 2] as u32) - 128) * 64 + ((b[i + 3] as u32) - 128),
+                width: 4,
+            });
+        }
+        return None;
+    }
+    None
+}
+
+pub fn encode(cp: u32, out: &mut [u8], at: usize) -> usize {
+    if cp > 1114111 || (55296 <= cp && cp <= 57343) {
+        return 0;
+    }
+    if at > out.len() {
+        return 0;
+    }
+    let room: usize = out.len() - at;
+    if cp < 128 {
+        if room < 1 {
+            return 0;
+        }
+        out[at] = cp as u8;
+        return 1;
+    }
+    if cp < 2048 {
+        if room < 2 {
+            return 0;
+        }
+        out[at] = (192 + cp / 64) as u8;
+        out[at + 1] = (128 + cp % 64) as u8;
+        return 2;
+    }
+    if cp < 65536 {
+        if room < 3 {
+            return 0;
+        }
+        out[at] = (224 + cp / 4096) as u8;
+        out[at + 1] = (128 + (cp / 64) % 64) as u8;
+        out[at + 2] = (128 + cp % 64) as u8;
+        return 3;
+    }
+    if room < 4 {
+        return 0;
+    }
+    out[at] = (240 + cp / 262144) as u8;
+    out[at + 1] = (128 + (cp / 4096) % 64) as u8;
+    out[at + 2] = (128 + (cp / 64) % 64) as u8;
+    out[at + 3] = (128 + cp % 64) as u8;
+    4
+}

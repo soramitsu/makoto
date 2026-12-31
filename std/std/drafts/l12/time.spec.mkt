@@ -1,0 +1,70 @@
+// std::time: steady and wall clocks, sleeping and deadlines (01 §8.11 `time`).
+//
+// The host promises no steady-clock monotonicity (04 §9.12 H5), so `Clock` keeps the
+// largest reading it has returned and never goes back. A `Deadline` is an absolute steady
+// value as `deadline_ms` arguments take it (01 §8.11); `Deadline::never()` is `u64::MAX`.
+// Errors are host codes in `[-4095, -1]`.
+//
+// Waiting on: F4a `time` effect and host contracts (L4, L6, L10b); F1a `Result`, methods
+// (L2). Every body is 0.1-expressible apart from `Result` and `uses time`.
+
+use io::os_code;
+
+pub struct Instant {
+    ms: u64,
+}
+
+pub struct Deadline {
+    at_ms: u64,
+}
+
+/// Remembers the largest steady reading so `now` is monotonic.
+pub struct Clock {
+    last: u64,
+}
+
+/// Wall-clock Unix seconds and milliseconds: arbitrary values (H5), not monotonic.
+pub fn unix_seconds() -> i64
+    uses time
+    ensures true;
+
+pub fn unix_ms() -> i64
+    uses time
+    ensures true;
+
+pub fn sleep_ms(ms: u32) -> Result<(), i64>
+    uses time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+pub fn sleep_until(d: &Deadline) -> Result<(), i64>
+    uses time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => os_code(e),
+    };
+
+example Instant::from_millis(7) == Instant { ms: 7 };
+example Instant::from_millis(7) != Instant { ms: 8 };
+example Instant::since(Instant { ms: 10 }, Instant { ms: 4 }) == 6;
+example Instant::since(Instant { ms: 4 }, Instant { ms: 10 }) != 6;
+example Deadline::never() == Deadline { at_ms: 18446744073709551615 };
+example Deadline::never() != Deadline { at_ms: 0 };
+example Deadline::after(Instant { ms: 10 }, 5) == Deadline { at_ms: 15 };
+example Deadline::after(Instant { ms: 18446744073709551610 }, 10) != Deadline { at_ms: 4 };
+example Deadline::millis(Deadline { at_ms: 15 }) == 15;
+example Deadline::millis(Deadline { at_ms: 15 }) != 16;
+example Deadline::expired(Deadline { at_ms: 15 }, Instant { ms: 15 }) == true;
+example Deadline::expired(Deadline { at_ms: 15 }, Instant { ms: 14 }) != true;
+example Clock::new() == Clock { last: 0 };
+example Clock::new() != Clock { last: 1 };
+example Clock::now(Clock { last: 5 } => Clock { last: 7 }) == Ok(Instant { ms: 7 });
+example Clock::now(Clock { last: 5 } => Clock { last: 4 }) != Ok(Instant { ms: 4 });
+example sleep_ms(0) == Ok(());
+example sleep_ms(0) != Err(0);
+example sleep_until(Deadline { at_ms: 0 }) == Ok(());
+example sleep_until(Deadline { at_ms: 0 }) != Err(1);
+example unix_seconds() == 0;
+example unix_ms() == 0;

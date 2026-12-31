@@ -1,0 +1,128 @@
+use std::bytes::concat;
+use std::directory::names;
+use std::path::join;
+
+struct Walk {
+    left: usize,
+    directories: bool,
+}
+
+fn regular(path: &[u8]) -> bool uses fs {
+    let handle = os_open(&path,path.len(),0);
+    if handle < 0 { return false; }
+    let mut metadata = [0u8;64];
+    let status = os_file_snapshot(handle,&mut metadata);
+    let closed = os_close(handle);
+    status == 64 && closed == 0
+}
+
+fn visit(walk: &mut Walk, paths: &mut Vec<Vec<u8>>, root: &[u8], prefix: &[u8], depth: usize, banned: &[u8]) -> Option<()>
+    uses fs, alloc
+    decreases depth
+{
+    let entries = match names(&root,walk.left) {
+        Ok(list) => list,
+        Err(_) => { return None; },
+    };
+    if entries.len() > walk.left { return None; }
+    walk.left -= entries.len();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if banned.len() != 0 && std::bytes::equal(&entries[i],&banned) { return None; }
+        let absolute = match join(&root,&entries[i]) {
+            Ok(path) => path,
+            Err(_) => { return None; },
+        };
+        let relative = concat(&prefix,&entries[i])?;
+        if regular(&absolute) {
+            let space = vec_try_reserve(&mut paths,1);
+            if !space { return None; }
+            vec_push(&mut paths,relative);
+        } else {
+            // Only a directory that can itself be listed is admissible.
+            if depth == 0 { return None; }
+            let sub = concat(&relative,b"/")?;
+            visit(&mut walk,&mut paths,&absolute,&sub,depth-1,&banned)?;
+            if walk.directories {
+                let space = vec_try_reserve(&mut paths,1);
+                if !space { return None; }
+                vec_push(&mut paths,sub);
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn files(root: &[u8], limit: usize, depth: usize) -> Option<Vec<Vec<u8>>> {
+    files_rejecting(&root,limit,depth,b"")
+}
+
+pub fn files_rejecting(root: &[u8], limit: usize, depth: usize, banned: &[u8]) -> Option<Vec<Vec<u8>>> {
+    list(&root,limit,depth,&banned,false)
+}
+
+pub fn entries(root: &[u8], limit: usize, depth: usize) -> Option<Vec<Vec<u8>>> {
+    list(&root,limit,depth,b"",true)
+}
+
+fn list(root: &[u8], limit: usize, depth: usize, banned: &[u8], directories: bool)
+    -> Option<Vec<Vec<u8>>> uses alloc,fs
+    ensures match result {
+        Some(paths) => root.len() > 0 && depth <= 128 && paths.len() <= limit,
+        None => true,
+    }
+{
+    if root.len() == 0 || depth > 128 { return None; }
+    let mut paths: Vec<Vec<u8>> = vec_new();
+    let mut walk = Walk { left:limit, directories:directories };
+    let done = visit(&mut walk,&mut paths,&root,b"",depth,&banned);
+    done?;
+    if paths.len() > limit { return None; }
+    Some(paths)
+}
+
+pub fn exact(root: &[u8], expected: &Vec<Vec<u8>>) -> bool {
+    if root.len() == 0 { return false; }
+    let observed = match files(&root,expected.len(),0) {
+        Some(list) => list,
+        None => { return false; },
+    };
+    same_names(&observed,&expected)
+}
+
+pub fn exact_names(root: &[u8], expected: &Vec<Vec<u8>>) -> bool {
+    if root.len() == 0 { return false; }
+    let observed = match names(&root,expected.len()) {
+        Ok(list) => list,
+        Err(_) => { return false; },
+    };
+    same_names(&observed,&expected)
+}
+
+fn same_names(observed: &Vec<Vec<u8>>, expected: &Vec<Vec<u8>>) -> bool uses alloc {
+    let count = expected.len();
+    if observed.len() != count { return false; }
+    let mut wanted = std::byte_pool::pool();
+    for i in 0usize..count {
+        if i >= expected.len() { return false; }
+        let id = std::byte_pool::intern(&mut wanted,&expected[i]);
+        match id {
+            Some(index) => { if index != i { return false; } },
+            None => { return false; },
+        }
+    }
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..observed.len() {
+        if i >= observed.len() { return false; }
+        match std::byte_pool::locate(&wanted,&observed[i]) {
+            Some(_) => {},
+            None => { return false; },
+        }
+        let fresh = std::byte_pool::intern(&mut seen,&observed[i]);
+        match fresh {
+            Some(index) => { if index != i { return false; } },
+            None => { return false; },
+        }
+    }
+    true
+}

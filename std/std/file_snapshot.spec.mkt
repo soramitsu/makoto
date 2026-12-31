@@ -1,0 +1,64 @@
+/// Read a regular file with a size limit and reject changes observed
+/// during the read. The final path component cannot be a link. Compare
+/// the host snapshots of the open file before and after reading to EOF
+/// and again on reopening the path. Equal metadata cannot authenticate
+/// content. Check the expected digest separately when required.
+/// Errors include -27 for excess input, -12 for allocation failure and
+/// -5 for a short read, trailing bytes or changed metadata.
+pub fn read(path: &[u8], limit: usize) -> Result<Vec<u8>, i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(data) => path.len() > 0 && data.len() <= limit,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+example read(b"", 12) admits Err(-22);
+example read(b"", 0) forbids Ok([]);
+
+/// Read exactly the first count bytes of a regular file. Apply the same
+/// path and snapshot checks as read, without reading or allocating the
+/// remainder. A file shorter than count returns -5. A request for zero
+/// bytes still opens and checks the file.
+pub fn prefix(path: &[u8], count: usize) -> Result<Vec<u8>,i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(data) => path.len() > 0 && data.len() == count,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+example prefix(b"", 0) admits Err(-22);
+example prefix(b"", 31) forbids Ok([]);
+
+pub struct Digest {
+    pub size: u64,
+    pub hash: [u8; 64],
+}
+
+/// SHA-256 and size of a stable regular file, using a 32 KiB buffer.
+/// Apply the same open, size and identity checks as read. Return -27 for
+/// files beyond the limit or beyond the SHA-256 message length bound.
+/// Return -12 if the streaming buffer cannot be allocated.
+pub fn digest(path: &[u8], limit: u64) -> Result<Digest,i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(d) => path.len() > 0 && d.size <= limit && d.size <= 0x1fffffffffffffff,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+example digest(b"", 0) admits Err(-22);
+example digest(b"", 0) forbids Ok(Digest { size:1, hash:[0;64] });
+
+/// Return the stable bytes read by read only if their SHA-256 matches
+/// expected, a 64-byte lowercase hexadecimal digest. Use these bytes
+/// directly so a later file replacement cannot change the checked input.
+pub fn read_verified(path: &[u8], limit: usize, expected: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+    ensures match result {
+        Some(data) => path.len() > 0 && expected.len() == 64 &&
+                      data.len() <= limit && data.len() <= 0x1fffffffffffffff,
+        None => true,
+    };
+
+example read_verified(b"", 0, b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") admits None;
+example read_verified(b"input", 1024, b"") admits None;
+example read_verified(b"input", 1024, b"bad") forbids Some([]);

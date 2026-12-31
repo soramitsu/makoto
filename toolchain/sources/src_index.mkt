@@ -17,7 +17,6 @@ use cert_value::first;
 use cert_value::key;
 use cert_value::next;
 use cert_value::text;
-use std::byte_index::Key;
 use std::byte_index::compare;
 
 const SCHEMA: [u8; 113] = b"Document format:u registry:s packages?[Entry\nEntry name:s version:s url:s revision:s sha256:s yanked?b advisory?s";
@@ -54,22 +53,29 @@ pub fn version_of(d: &Doc, release: usize) -> Version uses alloc {
     match cert_names::version(&words) { Some(v) => v, None => Version { major: 0, minor: 0, patch: 0 }, }
 }
 
-fn entry_ok(d: &Doc, e: usize, problem: &mut Vec<u8>) -> bool uses alloc {
-    let name = text(&d,find(&d,e,b"name"));
+#[derive(Copy)]
+struct Entry { node: usize, name: usize, version: Version }
+
+fn entry(d: &Doc, e: usize, problem: &mut Vec<u8>) -> Option<Entry> uses alloc {
+    let member = find(&d,e,b"name");
+    let name = text(&d,member);
     let pin = src_lock::pin(&d,e);
     let good = src_object::valid_pin(&name,&pin,&mut problem);
-    if !good { return false; }
+    if !good { return None; }
     let version = text(&d,find(&d,e,b"version"));
-    if !cert_names::is_version(&version) {
-        say(&mut problem,b"invalid package version {}@{}",&name,&version,b"");
-        return false;
-    }
+    let parsed = match cert_names::version(&version) {
+        Some(v) => v,
+        None => {
+            say(&mut problem,b"invalid package version {}@{}",&name,&version,b"");
+            return None;
+        },
+    };
     let advisory = find(&d,e,b"advisory");
     if advisory != NONE {
         let words = text(&d,advisory);
-        if blank(&words) { say(&mut problem,b"empty advisory for {}@{}",&name,&version,b""); return false; }
+        if blank(&words) { say(&mut problem,b"empty advisory for {}@{}",&name,&version,b""); return None; }
     }
-    true
+    Some(Entry { node: e, name: member, version: parsed })
 }
 
 // Copy one entry to the model.
@@ -91,12 +97,12 @@ fn release(m: &mut Doc, list: usize, d: &Doc, e: usize) uses alloc {
     }
 }
 
-fn origins_ok(d: &Doc, name: &[u8], group: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
-    let url = text(&d,find(&d,group[0],b"url"));
+fn origins_ok(d: &Doc, name: &[u8], group: &[Entry], problem: &mut Vec<u8>) -> bool uses alloc {
+    let url = text(&d,find(&d,group[0].node,b"url"));
     let mut same = true;
     let mut i = 1usize;
     while i < group.len() decreases group.len()-i {
-        if !cert_value::text_is(&d,find(&d,group[i],b"url"),&url) { same = false; }
+        if !cert_value::text_is(&d,find(&d,group[i].node,b"url"),&url) { same = false; }
         i += 1;
     }
     if same { return true; }
@@ -104,8 +110,8 @@ fn origins_ok(d: &Doc, name: &[u8], group: &[usize], problem: &mut Vec<u8>) -> b
     let list = cert_value::array(&mut lines);
     i = 0;
     while i < group.len() decreases group.len()-i {
-        let version = text(&d,find(&d,group[i],b"version"));
-        let place = text(&d,find(&d,group[i],b"url"));
+        let version = text(&d,find(&d,group[i].node,b"version"));
+        let place = text(&d,find(&d,group[i].node,b"url"));
         let line = fill(b"{}@{} uses {}",&name,&version,&place);
         cert_value::push_text(&mut lines,list,&line);
         i += 1;
@@ -123,39 +129,50 @@ fn origins_ok(d: &Doc, name: &[u8], group: &[usize], problem: &mut Vec<u8>) -> b
     false
 }
 
-// Entry nodes of one package, newest release first.
-fn sorted(d: &Doc, keys: &[Key], lo: usize, hi: usize) -> Vec<usize> uses alloc {
-    let mut out: Vec<usize> = vec_new();
-    let mut i = lo;
-    while i < hi decreases hi-i {
-        let e = keys[i].value;
-        cert_text::cell(&mut out,e);
-        let v = version_of(&d,e);
-        let mut j = i-lo;
-        while j > 0 && order(version_of(&d,out[j-1]),v) == 0 decreases j {
-            out[j] = out[j-1];
-            j -= 1;
-        }
-        out[j] = e;
-        i += 1;
-    }
-    out
+// One stable merge sort by package name, then newest release first.
+// Keep the version parsed during validation for sorting and duplicate checks.
+fn precedes(d: &Doc, a: Entry, b: Entry) -> bool {
+    let names = cert_value::compare_text(&d,a.name,&d,b.name);
+    names < 0 || (names == 0 && order(a.version,b.version) != 0)
 }
 
-fn package(m: &mut Doc, packages: usize, d: &Doc, keys: &[Key], lo: usize, hi: usize, problem: &mut Vec<u8>) -> bool uses alloc {
-    let group = sorted(&d,&keys,lo,hi);
-    let name = text(&d,find(&d,group[0],b"name"));
+fn sort_entries(d: &Doc, rows: &mut [Entry], scratch: &mut [Entry], lo: usize, hi: usize) {
+    if hi-lo < 2 { return; }
+    let mid = lo+(hi-lo)/2;
+    sort_entries(&d,&mut rows,&mut scratch,lo,mid);
+    sort_entries(&d,&mut rows,&mut scratch,mid,hi);
+    if precedes(&d,rows[mid-1],rows[mid]) { return; }
+    // Only the left run needs a copy. The right run never gets overwritten
+    // before it is consumed, and its remaining suffix is already in place.
+    for k in lo..mid { scratch[k-lo] = rows[k]; }
+    let mut i = 0usize;
+    let mut j = mid;
+    let mut k = lo;
+    while i < mid-lo decreases hi-k {
+        if j == hi || precedes(&d,scratch[i],rows[j]) {
+            rows[k] = scratch[i];
+            i += 1;
+        } else {
+            rows[k] = rows[j];
+            j += 1;
+        }
+        k += 1;
+    }
+}
+
+fn package(m: &mut Doc, packages: usize, d: &Doc, group: &[Entry], problem: &mut Vec<u8>) -> bool uses alloc {
+    let name = text(&d,group[0].name);
     let one = origins_ok(&d,&name,&group,&mut problem);
     if !one { return false; }
     let list = cert_value::put_array(&mut m,packages,&name);
     let mut i = 0usize;
     while i < group.len() decreases group.len()-i {
-        if i > 0 && order(version_of(&d,group[i-1]),version_of(&d,group[i])) == 1 {
-            let version = text(&d,find(&d,group[i],b"version"));
+        if i > 0 && order(group[i-1].version,group[i].version) == 1 {
+            let version = text(&d,find(&d,group[i].node,b"version"));
             say(&mut problem,b"duplicate registry entry {}@{}",&name,&version,b"");
             return false;
         }
-        release(&mut m,list,&d,group[i]);
+        release(&mut m,list,&d,group[i].node);
         i += 1;
     }
     true
@@ -194,27 +211,29 @@ pub fn parse(source: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses al
         return NONE;
     }
     let entries = find(&d,root,b"packages");
-    let mut keys: Vec<Key> = vec_new();
+    let mut rows: Vec<Entry> = vec_new();
     let mut e = if entries == NONE { NONE } else { first(&d,entries) };
     while e != NONE {
-        let good = entry_ok(&d,e,&mut problem);
-        if !good { return NONE; }
-        let name = find(&d,e,b"name");
-        let room = vec_try_reserve(&mut keys,1);
+        let row = match entry(&d,e,&mut problem) { Some(r) => r, None => { return NONE; }, };
+        let room = vec_try_reserve(&mut rows,1);
         assert room;
-        vec_push(&mut keys,Key { start: cert_value::get(&d,name,cert_value::TEXT), end: cert_value::get(&d,name,cert_value::TEXT_END), value: e });
+        vec_push(&mut rows,row);
         e = next(&d,e);
     }
-    let ordered = std::byte_index::sort(&d.pool,&mut keys);
-    assert ordered;
+    let count = rows.len();
+    let mut scratch: Vec<Entry> = vec_new();
+    let room = vec_try_reserve(&mut scratch,count/2);
+    assert room;
+    for k in 0usize..count/2 { vec_push(&mut scratch,rows[k]); }
+    sort_entries(&d,&mut rows,&mut scratch,0,count);
     let index = cert_value::table(&mut m);
     cert_value::put_text(&mut m,index,b"registry",&registry);
     let packages = cert_value::put_table(&mut m,index,b"packages");
     let mut i = 0usize;
-    while i < keys.len() decreases keys.len()-i {
+    while i < count decreases count-i {
         let mut j = i+1;
-        while j < keys.len() && compare(&d.pool[keys[i].start..keys[i].end],&d.pool[keys[j].start..keys[j].end]) == 0 decreases keys.len()-j { j += 1; }
-        let good = package(&mut m,packages,&d,&keys,i,j,&mut problem);
+        while j < count && cert_value::compare_text(&d,rows[i].name,&d,rows[j].name) == 0 decreases count-j { j += 1; }
+        let good = package(&mut m,packages,&d,&rows[i..j],&mut problem);
         if !good { return NONE; }
         i = j;
     }
@@ -251,8 +270,7 @@ pub fn record(d: &Doc, index: usize, name: &[u8], version: &[u8]) -> usize {
 
 pub fn yanked(d: &Doc, release: usize) -> bool { cert_value::is_true(&d,find(&d,release,b"yanked")) }
 
-fn origin(d: &Doc, index: usize, name: &[u8]) -> usize {
-    let list = releases(&d,index,&name);
+fn origin(d: &Doc, list: usize) -> usize {
     if list == NONE { return NONE; }
     find(&d,find(&d,first(&d,list),b"pin"),b"url")
 }
@@ -309,7 +327,7 @@ pub fn check_lock(d: &Doc, index: usize, l: &Doc, lock: usize, problem: &mut Vec
             put(&mut all,&head);
             put_pin(&mut all,&l,before);
             put(&mut all,b", new ");
-            let url = origin(&d,index,&name);
+            let url = origin(&d,releases(&d,index,&name));
             if r != NONE { put_pin(&mut all,&d,find(&d,r,b"pin")); }
             else if url != NONE && cert_value::compare_text(&d,url,&l,find(&l,before,b"url")) != 0 {
                 let place = text(&d,url);
@@ -372,19 +390,36 @@ fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: u
     }
 }
 
-// Put the names below a table, or the versions of a list, in one sorted set.
-fn collect(set: &mut Doc, list: usize, d: &Doc, from: usize, versions: bool) uses alloc {
-    if from == NONE { return; }
-    let mut n = first(&d,from);
-    while n != NONE {
-        if versions {
-            let version = text(&d,find(&d,n,b"version"));
-            cert_value::push_text(&mut set,list,&version);
-        } else {
-            let name = key(&d,n);
-            cert_value::push_text(&mut set,list,&name);
-        }
-        n = next(&d,n);
+// Diff order is lexical (1.10.0 before 1.2.0), unlike the solver's order.
+// Keep the release nodes so a match never needs another list traversal.
+fn by_version(d: &Doc, list: usize) -> Vec<usize> uses alloc {
+    let records = cert_value::children(&d,list);
+    if records.len() < 2 { return records; }
+    let mut versions: Vec<usize> = vec_new();
+    for i in 0usize..records.len() {
+        cert_text::cell(&mut versions,find(&d,records[i],b"version"));
+    }
+    let mut ranked = cert_value::text_order(&d,&versions);
+    for i in 0usize..ranked.len() { ranked[i] = records[ranked[i]]; }
+    ranked
+}
+
+fn diff_package(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, changes: usize) uses alloc {
+    let name = if before == NONE { key(&b,now) } else { key(&a,before) };
+    let from = origin(&a,before);
+    let left = by_version(&a,before);
+    let right = by_version(&b,now);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() || j < right.len() decreases left.len()-i+(right.len()-j) {
+        let direction = if i == left.len() { 1i32 } else if j == right.len() { -1i32 } else {
+            cert_value::compare_text(&a,find(&a,left[i],b"version"),&b,find(&b,right[j],b"version"))
+        };
+        let mut old = NONE;
+        let mut new = NONE;
+        if direction <= 0 { old = left[i]; i += 1; }
+        if direction >= 0 { new = right[j]; j += 1; }
+        change(&mut out,changes,&a,old,&b,new,&name,from);
     }
 }
 
@@ -400,33 +435,18 @@ pub fn diff(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, problem:
         return NONE;
     }
     let changes = cert_value::array(&mut out);
-    let mut set = cert_value::new();
-    let names = cert_value::array(&mut set);
-    collect(&mut set,names,&a,find(&a,before,b"packages"),false);
-    collect(&mut set,names,&b,find(&b,now,b"packages"),false);
-    cert_value::sort_texts(&mut set,names);
-    let mut n = first(&set,names);
-    while n != NONE {
-        let after = next(&set,n);
-        let repeated = after != NONE && cert_value::compare_text(&set,n,&set,after) == 0;
-        if !repeated {
-            let name = text(&set,n);
-            let versions = cert_value::array(&mut set);
-            collect(&mut set,versions,&a,releases(&a,before,&name),true);
-            collect(&mut set,versions,&b,releases(&b,now,&name),true);
-            cert_value::sort_texts(&mut set,versions);
-            let mut v = first(&set,versions);
-            while v != NONE {
-                let later = next(&set,v);
-                let again = later != NONE && cert_value::compare_text(&set,v,&set,later) == 0;
-                if !again {
-                    let version = text(&set,v);
-                    change(&mut out,changes,&a,record(&a,before,&name,&version),&b,record(&b,now,&name,&version),&name,origin(&a,before,&name));
-                }
-                v = later;
-            }
-        }
-        n = after;
+    // parse inserts one list per package in ascending name order.
+    let mut left = first(&a,find(&a,before,b"packages"));
+    let mut right = first(&b,find(&b,now,b"packages"));
+    while left != NONE || right != NONE {
+        let direction = if left == NONE { 1i32 } else if right == NONE { -1i32 } else {
+            cert_value::compare_keys(&a,left,&b,right)
+        };
+        let mut old = NONE;
+        let mut new = NONE;
+        if direction <= 0 { old = left; left = next(&a,left); }
+        if direction >= 0 { new = right; right = next(&b,right); }
+        diff_package(&a,old,&b,new,&mut out,changes);
     }
     changes
 }

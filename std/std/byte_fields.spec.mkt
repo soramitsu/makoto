@@ -1,0 +1,392 @@
+/// A half-open byte range with the offset to resume scanning from.
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub next: usize,
+}
+
+/// Exclude leading and trailing ASCII whitespace (9 through 13 and 32).
+/// The interior stays byte-exact. An all-space input ends at text.len().
+pub fn trim_ascii(text: &[u8]) -> Span
+    ensures result.start <= result.end && result.end == result.next && result.next <= text.len();
+
+example trim_ascii(b"") == Span { start:0, end:0, next:0 };
+example trim_ascii([9,10,11,12,13,32]) == Span { start:6, end:6, next:6 };
+example trim_ascii(b"  a b\r\n") == Span { start:2, end:5, next:5 };
+example trim_ascii([28,0,160,255]) == Span { start:0, end:4, next:4 };
+example trim_ascii(b"ab") != Span { start:0, end:3, next:3 };
+
+/// The longest nonempty run of ASCII digits starting at offset, using
+/// radix 2 through 36. Letter case is ignored. Signs, prefixes and
+/// separators are left to the caller. No machine integer limit applies.
+pub fn digit_run(text: &[u8], offset: usize, radix: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => s.start == offset && offset < s.end && s.end == s.next
+            && s.end <= text.len() && 2 <= radix && radix <= 36,
+        None => true,
+    };
+
+example digit_run(b"0x1aF0UL",2,16) == Some(Span { start:2, end:6, next:6 });
+example digit_run(b"102",0,2) == Some(Span { start:0, end:2, next:2 });
+example digit_run(b"Z,",0,36) == Some(Span { start:0, end:1, next:1 });
+example digit_run(b"012",1,10) == Some(Span { start:1, end:3, next:3 });
+example digit_run(b"8",0,8) == None;
+example digit_run(b"0",0,1) == None;
+example digit_run(b"0",0,37) == None;
+example digit_run(b"-1",0,10) == None;
+example digit_run(b"0",1,10) == None;
+example digit_run(b"0",2,10) != Some(Span { start:2, end:2, next:2 });
+
+/// Return one line without its LF, CR or CRLF terminator. A trailing
+/// terminator does not introduce an extra empty line.
+pub fn line(text: &[u8], offset: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => offset == s.start && s.start <= s.end && s.end <= s.next
+            && offset < s.next && s.next <= text.len(),
+        None => offset >= text.len(),
+    };
+
+example line(b"a\r\nb", 0) == Some(Span { start: 0, end: 1, next: 3 });
+example line(b"a\r\nb", 3) == Some(Span { start: 3, end: 4, next: 4 });
+example line(b"\n", 0) == Some(Span { start: 0, end: 0, next: 1 });
+example line(b"x\n", 2) == None;
+example line(b"", 0) != Some(Span { start: 0, end: 0, next: 0 });
+
+/// Like line for UTF-8 text, also recognizing VT, FF, FS, GS, RS, NEL,
+/// and Unicode line and paragraph separators. Matches str.splitlines()
+/// on UTF-8 strings. Other bytes are consumed without UTF-8 validation.
+pub fn text_line(text: &[u8], offset: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => offset == s.start && s.start <= s.end && s.end <= s.next
+            && offset < s.next && s.next <= text.len(),
+        None => offset >= text.len(),
+    };
+
+example text_line(b"a\r\nb", 0) == Some(Span { start: 0, end: 1, next: 3 });
+example text_line(b"a\r\nb", 3) == Some(Span { start: 3, end: 4, next: 4 });
+example text_line(b"\n", 0) == Some(Span { start: 0, end: 0, next: 1 });
+example text_line(b"\x0b\x0c", 0) == Some(Span { start: 0, end: 0, next: 1 });
+example text_line(b"\x0b\x0c", 1) == Some(Span { start: 1, end: 1, next: 2 });
+example text_line(b"\x1c\x1d\x1e", 0) == Some(Span { start: 0, end: 0, next: 1 });
+example text_line(b"\x1c\x1d\x1e", 1) == Some(Span { start: 1, end: 1, next: 2 });
+example text_line(b"\x1c\x1d\x1e", 2) == Some(Span { start: 2, end: 2, next: 3 });
+example text_line(b"\x1f\x20\xc2\x85", 0) == Some(Span { start: 0, end: 2, next: 4 });
+example text_line(b"\xe2\x80\xa8", 0) == Some(Span { start: 0, end: 0, next: 3 });
+example text_line(b"\xe2\x80\xa9", 0) == Some(Span { start: 0, end: 0, next: 3 });
+example text_line(b"\xe2\x80\xaa", 0) == Some(Span { start: 0, end: 3, next: 3 });
+example text_line(b"\xe2\x80", 0) == Some(Span { start: 0, end: 2, next: 2 });
+example text_line(b"\xc2", 0) == Some(Span { start: 0, end: 1, next: 1 });
+example text_line(b"x\n", 2) == None;
+example text_line(b"", 0) != Some(Span { start: 0, end: 0, next: 0 });
+
+/// Match one complete line using text_line boundaries. Compare the bytes
+/// exactly, including any spaces. A final terminator adds no extra line.
+pub fn contains_line(text: &[u8], key: &[u8]) -> bool
+    ensures !result || (text.len() > 0 && key.len() <= text.len());
+
+example contains_line(b"a\r\nb\nc", b"b") == true;
+example contains_line(b"a\xe2\x80\xa8b", b"b") == true;
+example contains_line(b"a\n\n", b"") == true;
+example contains_line(b"a\n", b"") == false;
+example contains_line(b"a b", b"a") == false;
+example contains_line(b"a\nb", b"a\nb") == false;
+example contains_line(b" a ", b"a") == false;
+example contains_line(b"", b"") != true;
+example contains_line(b"a", b"ab") != true;
+
+/// Find the next nonempty word separated by ASCII whitespace. Resume at
+/// the end of the word. Return None if the remaining bytes are whitespace.
+pub fn word(text: &[u8], offset: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => offset <= s.start && s.start < s.end && s.end == s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example word(b" abc  def", 0) == Some(Span { start: 1, end: 4, next: 4 });
+example word(b" abc  def", 4) == Some(Span { start: 6, end: 9, next: 9 });
+example word(b" \r\t", 0) == None;
+example word(b"ab", 0) != Some(Span { start: 0, end: 0, next: 1 });
+
+/// Copy the nonempty words separated by ASCII whitespace. The result
+/// owns its fields. Use word for a borrowed span or incremental parsing.
+pub fn split_words(text: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(parts) => parts.len() <= text.len(), None => true, };
+
+example split_words(b"") admits Some([]);
+example split_words([9,10,11,12,13,32]) admits Some([]);
+example split_words(b"  x\t-1  y\r\n") admits Some([[120],[45,49],[121]]);
+example split_words([0,255,32,160]) admits Some([[0,255],[160]]);
+example split_words(b"a  b") admits Some([[97],[98]]);
+example split_words(b"a") forbids Some([[97],[]]);
+
+/// Test for a complete, nonempty word using the same ASCII whitespace
+/// boundaries as word. Other bytes, including punctuation, match exactly.
+pub fn contains_word(list: &[u8], key: &[u8]) -> bool
+    ensures result ==> key.len() > 0 && key.len() <= list.len();
+
+example contains_word(b"add sub mul", b"add") == true;
+example contains_word(b"  a\tb\r\nc ", b"b") == true;
+example contains_word(b"a\x0bb\x0cc", b"c") == true;
+example contains_word(b"  x:y  x:y ", b"x:y") == true;
+example contains_word(b"abc def", b"ab") == false;
+example contains_word(b"abc def", b"ABC") == false;
+example contains_word(b"abc def", b"abc def") == false;
+example contains_word(b"a\xc2\xa0b", b"b") == false;
+example contains_word(b"", b"a") == false;
+example contains_word(b" \r\n", b"") == false;
+example contains_word(b"a", b"ab") != true;
+
+/// Scan one field up to a single delimiter. Empty fields are significant.
+/// Pass next for another field if next > end. A final delimiter produces
+/// a final empty field at offset text.len(). No quoting or escaping is used.
+pub fn separated(text: &[u8], offset: usize, delimiter: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => s.start == offset && offset <= s.end && s.end <= s.next
+            && s.next <= text.len() && (s.next == s.end + 1 || s.end == text.len()),
+        None => offset > text.len(),
+    };
+
+example separated(b"1,,", 0, 44) == Some(Span { start: 0, end: 1, next: 2 });
+example separated(b"1,,", 2, 44) == Some(Span { start: 2, end: 2, next: 3 });
+example separated(b"1,,", 3, 44) == Some(Span { start: 3, end: 3, next: 3 });
+example separated(b"ab", 0, 9) == Some(Span { start: 0, end: 2, next: 2 });
+example separated(b"", 0, 9) == Some(Span { start: 0, end: 0, next: 0 });
+example separated(b"ab", 3, 9) == None;
+example separated(b"a", 0, 44) != Some(Span { start: 0, end: 0, next: 0 });
+
+/// Select a zero-based field without copying or interpreting its bytes.
+/// Empty fields count, including the one after a trailing delimiter.
+/// Use separated directly for a single pass over all fields.
+pub fn column(text: &[u8], index: usize, delimiter: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => index <= s.start && s.start <= s.end && s.end <= s.next
+            && s.next <= text.len() && (s.next == s.end + 1 || s.end == text.len()),
+        None => index > 0,
+    };
+
+example column(b"", 0, 9) == Some(Span { start: 0, end: 0, next: 0 });
+example column(b"ab\tcd\te", 1, 9) == Some(Span { start: 3, end: 5, next: 6 });
+example column(b",,x,", 1, 44) == Some(Span { start: 1, end: 1, next: 2 });
+example column(b",,x,", 3, 44) == Some(Span { start: 4, end: 4, next: 4 });
+example column(b",,x,", 4, 44) == None;
+example column(b"x", usize::MAX, 44) == None;
+example column(b"a", 0, 44) != None;
+
+/// Find the next run of ASCII letters, digits or underscores at or beyond
+/// offset. A digit can start a run. Punctuation and non-ASCII bytes are
+/// separators. Resume at next, the first byte after the run.
+pub fn identifier(text: &[u8], offset: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => offset <= s.start && s.start < s.end && s.end == s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example identifier(b"(v_1 + R2)", 0) == Some(Span { start: 1, end: 4, next: 4 });
+example identifier(b"(v_1 + R2)", 4) == Some(Span { start: 7, end: 9, next: 9 });
+example identifier(b"≤42", 0) == Some(Span { start: 3, end: 5, next: 5 });
+example identifier(b"ab", 1) == Some(Span { start: 1, end: 2, next: 2 });
+example identifier(b".+", 0) == None;
+example identifier(b"a", 1) == None;
+example identifier(b"", 2) == None;
+example identifier(b"v11", 0) != Some(Span { start: 0, end: 0, next: 0 });
+
+/// Find the first literal prefix followed by one or more decimal digits.
+/// Include the prefix in the span and stop at the first non-digit, even
+/// inside an identifier. A failed candidate may overlap the next one.
+pub fn prefixed_digits(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span>
+    ensures match result {
+        Some(s) => offset <= s.start && s.start < s.end && s.end == s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example prefixed_digits(b"ax03a x5",0,b"x") == Some(Span { start:1, end:4, next:4 });
+example prefixed_digits(b"ax03a x5",4,b"x") == Some(Span { start:6, end:8, next:8 });
+example prefixed_digits(b"aaaz aaa1",0,b"aa") == Some(Span { start:6, end:9, next:9 });
+example prefixed_digits(b"p-7 p",0,b"p") == None;
+example prefixed_digits(b"7",0,b"") == None;
+example prefixed_digits(b"p8",usize::MAX,b"p") == None;
+example prefixed_digits(b"p7",1,b"p") != Some(Span { start:0, end:2, next:2 });
+
+/// Find a literal nonempty prefix followed immediately by one or more
+/// ASCII identifier bytes. Include the prefix in the span. A prefix may
+/// begin inside another word, as in a conservative source reference scan.
+pub fn prefixed_identifier(text: &[u8], offset: usize, prefix: &[u8]) -> Option<Span>
+    ensures match result {
+        Some(s) => offset <= s.start && s.start < s.end && s.end == s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example prefixed_identifier(b"z; azX_3 = zR",0,b"z") == Some(Span { start:4, end:8, next:8 });
+example prefixed_identifier(b"z; azX_3 = zR",8,b"z") == Some(Span { start:11, end:13, next:13 });
+example prefixed_identifier(b":::x",0,b"::") == Some(Span { start:1, end:4, next:4 });
+example prefixed_identifier(b"::",0,b"::") == None;
+example prefixed_identifier(b"z\nzz",0,b"") == None;
+example prefixed_identifier(b"z1",usize::MAX,b"z") == None;
+example prefixed_identifier(b"aa.z",0,b"z") == None;
+example prefixed_identifier(b"xx",1,b"x") != Some(Span { start:0, end:2, next:2 });
+
+/// Match a complete, case-sensitive run returned by identifier.
+/// A key containing separators or no bytes cannot match.
+pub fn contains_identifier(text: &[u8], key: &[u8]) -> bool
+    ensures result ==> 0 < key.len() && key.len() <= text.len();
+
+example contains_identifier(b"(v11, v1)", b"v1") == true;
+example contains_identifier(b"v11 + _v1 + v1_ + av1", b"v1") == false;
+example contains_identifier(b"R2≤42", b"42") == true;
+example contains_identifier(b"r2", b"R2") == false;
+example contains_identifier(b"v_1", b"v_1") == true;
+example contains_identifier(b"a-b", b"a-b") == false;
+example contains_identifier(b"()", b"") == false;
+example contains_identifier(b"", b"x") != true;
+
+/// Return the interior of one nested delimiter pair beginning at offset.
+/// Resume immediately after the matching closer. Require distinct bytes,
+/// an opener at offset and a matching closer. Every occurrence counts,
+/// even inside quotes. Other delimiter types have no special meaning.
+pub fn delimited(text: &[u8], offset: usize, open: u8, close: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => open != close && offset < text.len() && s.start == offset + 1
+            && s.start <= s.end && s.next == s.end + 1 && s.next <= text.len(),
+        None => true,
+    };
+
+example delimited(b"(a(b)c)d", 0, 40, 41) == Some(Span { start: 1, end: 6, next: 7 });
+example delimited(b"(a(b)c)d", 2, 40, 41) == Some(Span { start: 3, end: 4, next: 5 });
+example delimited(b"a{}{}", 1, 123, 125) == Some(Span { start: 2, end: 2, next: 3 });
+example delimited(b"{[}", 0, 123, 125) == Some(Span { start: 1, end: 2, next: 3 });
+example delimited(b"(\"x)\")", 0, 40, 41) == Some(Span { start: 1, end: 3, next: 4 });
+example delimited([0,0,255,255], 0, 0, 255) == Some(Span { start: 1, end: 3, next: 4 });
+example delimited(b"(())", 0, 40, 40) == None;
+example delimited(b"()()", 1, 40, 41) == None;
+example delimited(b"(()", 0, 40, 41) == None;
+example delimited(b"", 0, 40, 41) == None;
+example delimited(b"()", usize::MAX, 40, 41) == None;
+example delimited(b"[]", 0, 91, 93) != Some(Span { start: 0, end: 2, next: 2 });
+
+/// Return the raw interior of a quoted field beginning at offset, and
+/// resume immediately after the closing delimiter. An escape quotes
+/// exactly one following byte. The delimiter and escape must differ.
+/// Preserve escapes and line breaks for the caller to interpret. Reject
+/// a missing opener, an unterminated field or a trailing escape.
+pub fn quoted(text: &[u8], offset: usize, delimiter: u8, escape: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => delimiter != escape && offset < text.len() && s.start == offset + 1
+            && s.start <= s.end && s.next == s.end + 1 && s.next <= text.len(),
+        None => true,
+    };
+
+example quoted(b"\"\"", 0, 34, 92) == Some(Span { start: 1, end: 1, next: 2 });
+example quoted(b"a\"b\\\"c\"d", 1, 34, 92) == Some(Span { start: 2, end: 6, next: 7 });
+example quoted(b"'\\\\'a", 0, 39, 92) == Some(Span { start: 1, end: 3, next: 4 });
+example quoted(b"\"a\nb\"", 0, 34, 92) == Some(Span { start: 1, end: 4, next: 5 });
+example quoted([0,255,0,0], 0, 0, 255) == Some(Span { start: 1, end: 3, next: 4 });
+example quoted(b"\"\\x\"\"\"", 0, 34, 92) == Some(Span { start: 1, end: 3, next: 4 });
+example quoted(b"\"\\\"", 0, 34, 92) == None;
+example quoted([34,92], 0, 34, 92) == None;
+example quoted(b"\"abc", 0, 34, 92) == None;
+example quoted(b"abc\"\"", 0, 34, 92) == None;
+example quoted(b"\"\"", 0, 34, 34) == None;
+example quoted(b"\"\"", usize::MAX, 34, 92) == None;
+example quoted(b"", 0, 34, 92) == None;
+example quoted(b"'''", 0, 39, 92) != Some(Span { start: 1, end: 2, next: 2 });
+
+/// Convert CRLF and bare CR line endings to LF. Preserve all other bytes,
+/// including a missing final newline. Allocation failure returns None.
+pub fn normalize_newlines(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() <= data.len(), None => true, };
+
+example normalize_newlines(b"") admits Some([]);
+example normalize_newlines(b"\r\nx\r") admits Some([10,120,10]);
+example normalize_newlines(b"a\rb\nc") admits Some([97,10,98,10,99]);
+example normalize_newlines(b"\r\r\n\n\r") admits Some([10,10,10,10]);
+example normalize_newlines([0,255,13,10]) admits Some([0,255,10]);
+example normalize_newlines(b"x") forbids Some([120,10]);
+
+/// Find the first unused ASCII identifier by appending underscores to
+/// base. Compare complete identifier tokens, including digit boundaries.
+/// Base must begin with a letter or underscore and contain only ASCII
+/// letters, digits and underscores. Allocation failure returns None.
+pub fn fresh_identifier(text: &[u8], base: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(name) => base.len() > 0 && name.len() >= base.len(), None => true, };
+
+example fresh_identifier(b"x x_ x__",b"x") admits Some([120,95,95,95]);
+example fresh_identifier(b"x_ x___ xx",b"x") admits Some([120]);
+example fresh_identifier(b"x x__ x0",b"x") admits Some([120,95]);
+example fresh_identifier(b"x0 x1",b"x0") admits Some([120,48,95]);
+example fresh_identifier(b"",b"_") admits Some([95]);
+example fresh_identifier(b"x",b"x.y") admits None;
+example fresh_identifier(b"x",b"7x") admits None;
+example fresh_identifier(b"",b"") forbids Some([]);
+
+/// Split at non-overlapping occurrences of a nonempty byte sequence.
+/// Preserve empty fields, including the final one. Each span excludes
+/// the separator and points to the start of the following field, or to
+/// the end of the input for the last field.
+pub fn split_ranges(text: &[u8], delimiter: &[u8]) -> Option<Vec<Span>> uses alloc
+    ensures match result { Some(fields) => delimiter.len() > 0 && fields.len() > 0, None => true, };
+
+example split_ranges(b"",b"::") admits Some([Span { start:0, end:0, next:0 }]);
+example split_ranges(b"x\n\ny",b"\n\n") admits Some([Span { start:0, end:1, next:3 },Span { start:3, end:4, next:4 }]);
+example split_ranges(b"::::",b"::") admits Some([Span { start:0, end:0, next:2 },Span { start:2, end:2, next:4 },Span { start:4, end:4, next:4 }]);
+example split_ranges(b"aaa",b"aa") admits Some([Span { start:0, end:0, next:2 },Span { start:2, end:3, next:3 }]);
+example split_ranges(b"abc",b"") admits None;
+example split_ranges(b"a",b"::") forbids Some([]);
+
+/// Split as in split_ranges, ignoring separators inside matched (), []
+/// and {}. Preserve empty fields. Reject unmatched or crossed brackets,
+/// an empty delimiter or a delimiter containing a bracket. Quotes and
+/// escapes have no special meaning.
+pub fn split_top_level(text: &[u8], delimiter: &[u8]) -> Option<Vec<Span>> uses alloc
+    ensures match result { Some(fields) => delimiter.len() > 0 && fields.len() > 0, None => true, };
+
+example split_top_level(b"",b",") admits Some([Span { start:0, end:0, next:0 }]);
+example split_top_level(b",x,",b",") admits Some([Span { start:0, end:0, next:1 },Span { start:1, end:2, next:3 },Span { start:3, end:3, next:3 }]);
+example split_top_level(b"a, f(x, y), z",b", ") admits Some([Span { start:0, end:1, next:3 },Span { start:3, end:10, next:12 },Span { start:12, end:13, next:13 }]);
+example split_top_level(b"{[a,(b,c)]},z",b",") admits Some([Span { start:0, end:11, next:12 },Span { start:12, end:13, next:13 }]);
+example split_top_level(b"aaa",b"aa") admits Some([Span { start:0, end:0, next:2 },Span { start:2, end:3, next:3 }]);
+example split_top_level(b"x,(y",b",") admits None;
+example split_top_level(b"x],y",b",") admits None;
+example split_top_level(b"[(])",b",") admits None;
+example split_top_level(b"x",b"") admits None;
+example split_top_level(b"a()",b"a(") admits None;
+example split_top_level(b"[x,y]",b",") admits Some([Span { start:0, end:5, next:5 }]);
+example split_top_level(b"x,y",b",") forbids Some([]);
+
+/// Locate the unique line whose first field equals key. The whole line
+/// is the first field if it has no delimiter. The returned span excludes
+/// LF, CR or CRLF and next points beyond the line ending. A missing or
+/// repeated key yields None. Fields have no quoting or escaping.
+pub fn unique_line(text: &[u8], key: &[u8], delimiter: u8) -> Option<Span>
+    ensures match result {
+        Some(s) => s.start <= s.end && s.end <= s.next && s.start < s.next && s.next <= text.len(),
+        None => true,
+    };
+
+example unique_line(b"ab\t0\r\na\t1\r\nc",b"a",9) == Some(Span { start:6, end:9, next:11 });
+example unique_line(b"a:0\rb",b"b",58) == Some(Span { start:4, end:5, next:5 });
+example unique_line(b",x\n",b"",44) == Some(Span { start:0, end:2, next:3 });
+example unique_line(b"a\t1\na\t2",b"a",9) == None;
+example unique_line(b"ab\t0\nb\ta",b"a",9) == None;
+example unique_line(b"",b"",9) != Some(Span { start:0, end:0, next:0 });
+
+/// Read the contiguous ASCII letters, digits and underscores immediately
+/// before end. Stop at the first other byte, without skipping punctuation.
+/// As with identifier, a boundary inside a run limits the returned span.
+pub fn identifier_before(text: &[u8], end: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => s.start < s.end && s.end == end && s.next == end && end <= text.len(),
+        None => true,
+    };
+
+example identifier_before(b"(v_1 + R2)",4) == Some(Span { start:1, end:4, next:4 });
+example identifier_before(b"(v_1 + R2)",9) == Some(Span { start:7, end:9, next:9 });
+example identifier_before(b"a.42",4) == Some(Span { start:2, end:4, next:4 });
+example identifier_before(b"abc",2) == Some(Span { start:0, end:2, next:2 });
+example identifier_before(b"abc",3) != Some(Span { start:0, end:2, next:2 });
+example identifier_before(b"x ",2) == None;
+example identifier_before(b"λ",2) == None;
+example identifier_before(b"",0) == None;
+example identifier_before(b"abc",4) == None;

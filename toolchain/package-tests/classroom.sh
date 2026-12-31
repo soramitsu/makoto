@@ -41,6 +41,9 @@ note 'A lock keeps the profile'
 lesson locked "$closed"
 cd locked
 json prove
+# Two status lines have the digest of this build of the tool.
+grep -v '"component":"Saniwa"' "$log/$step.out" > "$log/kept"
+mv "$log/kept" "$log/$step.out"
 cp Kamotsu.lock ../lock
 edit Kamotsu.toml makoto-linear/4 makoto-linear/5
 json check

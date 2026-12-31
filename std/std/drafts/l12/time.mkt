@@ -1,0 +1,98 @@
+// std::time bodies.
+
+impl Instant {
+    pub spec fn millis(&self) -> int {
+        self.ms as int
+    }
+
+    /// The instant at steady value `ms` (for values a program stored or received).
+    pub fn from_millis(ms: u64) -> Instant
+        ensures result.ms == ms
+    {
+        Instant { ms: ms }
+    }
+
+    /// Milliseconds from `earlier` to `self`, 0 when `earlier` is later.
+    pub fn since(&self, earlier: &Instant) -> u64
+        ensures self.ms >= earlier.ms ==> result == self.ms - earlier.ms
+        ensures self.ms < earlier.ms ==> result == 0
+    {
+        if self.ms >= earlier.ms { self.ms - earlier.ms } else { 0 }
+    }
+}
+
+impl Deadline {
+    pub fn never() -> Deadline
+        ensures result.at_ms == 18446744073709551615
+    {
+        Deadline { at_ms: 18446744073709551615 }
+    }
+
+    /// `ms` after `t`, saturating at `never()`.
+    pub fn after(t: &Instant, ms: u64) -> Deadline
+        ensures t.ms as int + ms as int <= 18446744073709551615 ==> result.at_ms == t.ms + ms
+        ensures t.ms as int + ms as int > 18446744073709551615 ==> result.at_ms == 18446744073709551615
+    {
+        if t.ms > 18446744073709551615 - ms {
+            Deadline { at_ms: 18446744073709551615 }
+        } else {
+            Deadline { at_ms: t.ms + ms }
+        }
+    }
+
+    pub fn millis(&self) -> u64
+        ensures result == self.at_ms
+    {
+        self.at_ms
+    }
+
+    pub fn expired(&self, now: &Instant) -> bool
+        ensures result == (now.ms >= self.at_ms)
+    {
+        now.ms >= self.at_ms
+    }
+}
+
+impl Clock {
+    pub fn new() -> Clock
+        ensures result.last == 0
+    {
+        Clock { last: 0 }
+    }
+
+    pub fn now(&mut self) -> Result<Instant, i64>
+        uses time
+        ensures match result {
+            Ok(t) => t.ms >= old(*self).last && self.last == t.ms,
+            Err(e) => os_code(e) && self.last == old(*self).last,
+        }
+    {
+        let r: i64 = os_steady_ms();
+        if r < 0 {
+            return Err(r);
+        }
+        let ms: u64 = r as u64;
+        if ms > self.last {
+            self.last = ms;
+        }
+        Ok(Instant { ms: self.last })
+    }
+}
+
+pub fn unix_seconds() -> i64 {
+    os_unix_seconds()
+}
+
+pub fn unix_ms() -> i64 {
+    os_unix_ms()
+}
+
+pub fn sleep_ms(ms: u32) -> Result<(), i64> {
+    let r: i64 = os_sleep_ms(ms);
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+pub fn sleep_until(d: &Deadline) -> Result<(), i64> {
+    let r: i64 = os_sleep_until(d.at_ms);
+    if r < 0 { Err(r) } else { Ok(()) }
+}

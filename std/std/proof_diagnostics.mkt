@@ -1,0 +1,53 @@
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_fields::line;
+
+pub fn single_core(log: &[u8]) -> Option<Vec<u8>> {
+    let at = find(&log,b"Core sha256:",0);
+    if at >= log.len() || log.len()-at < 77 || log[at+76] != 41 { return None; }
+    if !std::hex::is_lowercase(&log[at+12..at+76]) ||
+       find(&log,b"Core sha256:",at+77) < log.len() { return None; }
+    let id = copy(&log[at+5..at+76])?;
+    if id.len() != 71 || log.len() < 77 { return None; }
+    Some(id)
+}
+
+fn parse_goal(text: &[u8], owner: &[u8]) -> Option<OpenGoal> uses alloc {
+    let prefix = b"error[K0201]: open obligation `";
+    if text.len() <= prefix.len() || !starts_with(&text,&prefix) { return None; }
+    let end = find(&text,b"`",prefix.len());
+    if end < prefix.len() || end >= text.len() || text.len()-end <= 3 ||
+       !starts_with(&text[end..text.len()],b"` (") { return None; }
+    let key = copy(&text[prefix.len()..end])?;
+    if owner.len() >= key.len() || !starts_with(&key,&owner) || key[owner.len()] != 35 { return None; }
+    let stop = find(&text,b")",end+3);
+    if stop <= end+3 || stop >= text.len() { return None; }
+    let kind = copy(&text[end+3..stop])?;
+    Some(OpenGoal { key:key, kind:kind })
+}
+
+pub fn open_goals(log: &[u8], owner: &[u8]) -> Option<Vec<OpenGoal>> {
+    if owner.len() == 0 { return None; }
+    let mut items: Vec<OpenGoal> = vec_new();
+    let mut at = 0usize;
+    let mut done = false;
+    while at < log.len()
+        decreases log.len()-at
+    {
+        let row = line(&log,at)?;
+        at = row.next;
+        if !starts_with(&log[row.start..row.end],b"error[") { continue; }
+        if done { return None; }
+        if starts_with(&log[row.start..row.end],b"error[K0208]") {
+            done = true;
+        } else {
+            let goal = parse_goal(&log[row.start..row.end],&owner)?;
+            let ready = vec_try_reserve(&mut items,1);
+            if !ready { return None; }
+            vec_push(&mut items,goal);
+        }
+    }
+    if !done || items.len() == 0 || owner.len() == 0 { return None; }
+    Some(items)
+}

@@ -69,6 +69,6 @@ operations. [Makoto tests](main.mkt) also cover payload access,
 
 This checks the wire format. It cannot validate the semantics of a program,
 derive a program from source or establish a proof. The independent
-[source-lowering check](../../crates/kamotsu/tests/core_golden.rs) and
-[rule comparison](../../crates/ukehi/tests/rules_v2.rs) still consume
+[source-lowering check](../package-tests/core-golden.sh) and
+[rule comparison](../obligations/check.sh) (part `rules`) still consume
 the same fixtures.

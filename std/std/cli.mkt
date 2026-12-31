@@ -1,0 +1,44 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+pub fn arguments(first: usize, limit: usize) -> Option<Vec<Vec<u8>>> {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let mut buffer = [0u8;4096];
+    let mut i = 0usize;
+    while i <= limit
+        decreases limit-i
+    {
+        if first > usize::MAX-i { return None; }
+        let n = os_arg(first+i,&mut buffer);
+        // ENOENT denotes end of argv. Reject all other failures.
+        if n == -2 && args.len() <= limit { return Some(args); }
+        if n < 0 || n > 4096 || i >= limit { return None; }
+        let text = copy(&buffer[0..n as usize])?;
+        let room = vec_try_reserve(&mut args,1);
+        if !room { return None; }
+        vec_push(&mut args,text);
+        i += 1;
+    }
+    None
+}
+
+fn attached(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = name.len();
+    if n >= text.len() || text[n] != 61 || !starts_with(&text,&name) { return None; }
+    copy(&text[n+1..text.len()])
+}
+
+pub fn value(args: &[Vec<u8>], at: usize, name: &[u8]) -> Option<Value> {
+    if at >= args.len() || name.len() <= 2 || !starts_with(&name,b"--") ||
+       std::bytes::find(&name,b"=",0) < name.len() { return None; }
+    if equal(&args[at],&name) {
+        if at+1 >= args.len() || starts_with(&args[at+1],b"--") { return None; }
+        let bytes = copy(&args[at+1])?;
+        if bytes.len() == 0 { return None; }
+        return Some(Value { bytes:bytes, next:at+2 });
+    }
+    let bytes = attached(&args[at],&name)?;
+    if bytes.len() == 0 { return None; }
+    Some(Value { bytes:bytes, next:at+1 })
+}

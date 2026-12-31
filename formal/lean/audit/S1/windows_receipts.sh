@@ -81,7 +81,7 @@ if [ "$paired" != no ]; then
             S1_COMPARISON=$(sh "$here/service_build.sh" s1_comparison "$work")
         fi
         export S1_COMPARISON
-        compiler=${MAKOTOC:-$root/target/release/makotoc}
+        compiler=${MAKOTOC:-$root/target/makoto/bin/makotoc}
         compiler=$(command -v "$compiler") || fail 'could not locate makotoc'
         case "$compiler" in /*) ;; *) compiler=$PWD/$compiler;; esac
         sh "$root/formal/native/s1_comparison/services.sh" "$work/services"

@@ -1,0 +1,112 @@
+// Each cell is one bit. Retain its origin across shifts and byte swaps.
+// An initialized zero is distinguishable from an absent input.
+pub fn constant(value: u128) -> [u32;128] {
+    let mut out = [1u32;128];
+    let mut left = value;
+    for i in 1usize..128 {
+        left = left>>1;
+        out[i] = if (left&1) == 0 { 1u32 } else { 2u32 };
+    }
+    out[0] = if (value&1) == 0 { 1u32 } else { 2u32 };
+    out
+}
+
+pub fn concrete(bits: &[u32]) -> Option<u128> {
+    if bits.len() == 0 || bits.len() > 128 { return None; }
+    let mut value = 0u128;
+    for i in 0usize..bits.len() {
+        if i >= 128 || i >= bits.len() { return None; }
+        if bits[i] == 2 { value = value | (1u128 <<% (i as u32)); }
+        else if bits[i] != 1 { return None; }
+    }
+    Some(value)
+}
+
+pub fn symbol(id: u32, width: usize) -> Option<[u32;128]> {
+    if id > 0x1fffffe || width == 0 || width > 128 { return None; }
+    let first = (id+1)<<7;
+    let mut out = [1u32;128];
+    for i in 0usize..width {
+        if i >= 128 { return None; }
+        out[i] = first | (i as u32);
+    }
+    Some(out)
+}
+
+pub fn identity(bits: &[u32]) -> Option<u32> {
+    if bits.len() == 0 || bits.len() > 128 { return None; }
+    let first = bits[0];
+    if first < 128 || (first&127) != 0 { return None; }
+    for i in 0usize..bits.len() {
+        if i >= 128 || i >= bits.len() || bits[i] != (first | (i as u32)) { return None; }
+    }
+    Some((first>>7)-1)
+}
+
+pub fn transfer(dst: &mut [u32], pos: usize, src: &[u32], start: usize, count: usize) -> bool {
+    if pos > dst.len() || count > dst.len()-pos || start > src.len() || count > src.len()-start {
+        return false;
+    }
+    for i in 0usize..count {
+        if src[start+i] == 0 { return false; }
+    }
+    for i in 0usize..count {
+        dst[pos+i] = src[start+i];
+    }
+    true
+}
+
+pub fn shift(bits: &[u32], amount: usize, left: bool) -> Option<[u32;128]> {
+    let n = bits.len();
+    if n == 0 || n > 128 { return None; }
+    let mut out = [1u32;128];
+    for i in 0usize..n {
+        if i >= n || i >= bits.len() || n > 128 || bits[i] == 0 { return None; }
+        if left {
+            if amount < n-i { out[i+amount] = bits[i]; }
+        } else if i >= amount {
+            out[i-amount] = bits[i];
+        }
+    }
+    Some(out)
+}
+
+pub fn reverse_bytes(bits: &[u32]) -> Option<[u32;128]> {
+    let n = bits.len();
+    if n == 0 || n > 128 || n%8 != 0 { return None; }
+    let mut out = [1u32;128];
+    for i in 0usize..n {
+        if i >= n || i >= bits.len() || bits[i] == 0 { return None; }
+        let dst = ((n-1-i)/8)*8 + i%8;
+        if dst >= 128 { return None; }
+        out[dst] = bits[i];
+    }
+    Some(out)
+}
+
+pub fn mask(bits: &[u32], select: u128) -> Option<[u32;128]> {
+    if bits.len() == 0 || bits.len() > 128 { return None; }
+    let mut out = [1u32;128];
+    let mut left = select;
+    for i in 0usize..bits.len() {
+        if i >= bits.len() || i >= 128 || bits[i] == 0 { return None; }
+        if (left&1) != 0 { out[i] = bits[i]; }
+        left = left>>1;
+    }
+    Some(out)
+}
+
+pub fn combine(a: &[u32], b: &[u32], conjunction: bool) -> Option<[u32;128]> {
+    if a.len() == 0 || a.len() > 128 || a.len() != b.len() { return None; }
+    let absorbing = if conjunction { 1u32 } else { 2u32 };
+    let neutral = if conjunction { 2u32 } else { 1u32 };
+    let mut out = [1u32;128];
+    for i in 0usize..a.len() {
+        if i >= 128 || i >= a.len() || i >= b.len() || a[i] == 0 || b[i] == 0 { return None; }
+        if a[i] == absorbing || b[i] == absorbing { out[i] = absorbing; }
+        else if a[i] == b[i] || b[i] == neutral { out[i] = a[i]; }
+        else if a[i] == neutral { out[i] = b[i]; }
+        else { return None; }
+    }
+    Some(out)
+}

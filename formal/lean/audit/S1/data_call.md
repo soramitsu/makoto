@@ -16,7 +16,7 @@ loans that a return has to write back, and the local that receives the result.
 The driver, the control machine and the effects inside one function are the
 unchanged ones of `data_full`.
 
-The order follows the interpreter in `crates/makoto-interp/src/exec.rs`.
+The order follows the interpreter in `toolchain/interp/int_exec.mkt`.
 
 * Arguments are evaluated from left to right. Then the depth limit is tested.
 * `Return` first evaluates its operand and closes the frame. Then exclusive

@@ -1,5 +1,6 @@
 // Compare constructor spelling and order independently of compiler output.
-// Rust enum payloads do not participate in the constructor-name audit.
+// The Core schema lists the names of each choice with the types of their
+// payloads, which do not participate in this audit.
 use std::bytes::append;
 use std::bytes::equal;
 use std::bytes::find;
@@ -117,60 +118,128 @@ fn occurrences(s: &[u8], key: &[u8], whole: bool) -> Option<usize> {
     Some(n)
 }
 
-fn variants(s: &[u8], r: &[u8], expected: usize) -> Option<bool> {
-    let mut at = 0usize;
+// A reviewed name, or the first or second name of a reviewed pair.
+fn cell(r: &[u8], rule: usize, column: usize) -> usize {
+    if column >= 2 { return rule; }
+    item(&r, rule, column)
+}
+
+fn place(r: &[u8], expected: usize, column: usize, name: &[u8]) -> usize {
     for i in 0usize..256 {
-        let mut start = skip(&s, at);
-        if start < s.len() && s.len()-start >= 8 && equal(&s[start..start+8], b"#[serde(") {
-            let attr = find(&s, b"]", start);
-            if attr >= s.len() { return None; }
-            start = skip(&s, attr+1);
-        }
-        let name = item(&r, expected, i);
-        if start == s.len() { return Some(name == r.len()); }
-        let stop = token(&s, start);
-        if stop <= start || stop > s.len() || !matches(&r, name, &s[start..stop]) { return None; }
-        at = skip(&s, stop);
-        if at < s.len() && (s[at] == 40 || s[at] == 123) {
-            let close = if s[at] == 40 { 41u8 } else { 125u8 };
-            let needle = [close];
-            let last = find(&s, &needle, at);
-            if last <= at || last >= s.len() { return None; }
-            at = skip(&s, last+1);
-        }
-        if at == s.len() { return Some(item(&r, expected, i+1) == r.len()); }
-        if at >= s.len() || s[at] != 44 { return None; }
-        at += 1;
+        let rule = item(&r, expected, i);
+        if rule == r.len() { return 256; }
+        if matches(&r, cell(&r, rule, column), &name) { return i; }
+    }
+    256
+}
+
+// The names of one list, each at most once. A colon starts a payload type.
+// `whole` asks for every reviewed name, `ordered` for the reviewed order.
+fn names(s: &[u8], r: &[u8], expected: usize, column: usize, whole: bool, ordered: bool) -> Option<bool> {
+    let mut seen = [false; 256];
+    let mut at = 0usize;
+    let mut least = 0usize;
+    for i in 0usize..256 {
+        if at >= s.len() { return Some(i > 0 && (!whole || item(&r, expected, i) == r.len())); }
+        let stop = token(&s, at);
+        if stop <= at || stop > s.len() { return None; }
+        if stop < s.len() && s[stop] != 32 && s[stop] != 58 { return None; }
+        let j = place(&r, expected, column, &s[at..stop]);
+        if j >= 256 { return Some(false); }
+        if seen[j] || (ordered && j < least) { return Some(false); }
+        seen[j] = true;
+        least = j+1;
+        let space = find(&s, b" ", stop);
+        if space < stop || space > s.len() { return None; }
+        if space == s.len() { at = space; } else { at = space+1; }
     }
     None
 }
 
-fn mappings(s: &[u8], r: &[u8], expected: usize, pair: bool) -> Option<bool> {
+// The first list is that of language 0.2 and has every reviewed name. A
+// second list is that of 0.1 and may only leave names out.
+fn lists(s: &[u8], key: &[u8], limit: &[u8], r: &[u8], expected: usize, column: usize, ordered: bool)
+    -> Option<bool>
+{
     let mut at = 0usize;
+    let mut n = 0usize;
+    while at < s.len()
+        decreases s.len()-at
+    {
+        let p = find(&s, &key, at);
+        if p >= s.len() { break; }
+        if p < at || key.len() == 0 || key.len() > s.len()-p { return None; }
+        let start = p+key.len();
+        let stop = find(&s, &limit, start);
+        if start >= stop || stop >= s.len() || n >= 2 { return None; }
+        let ok = names(&s[start..stop], &r, expected, column, n == 0, ordered)?;
+        if !ok { return Some(false); }
+        n += 1;
+        at = stop;
+    }
+    Some(n > 0)
+}
+
+// Every choice of the schema, in the order of its first declaration.
+fn families(s: &[u8], key: &[u8], r: &[u8], expected: usize) -> Option<bool> {
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for i in 0usize..128 {
+        let p = find(&s, &key, at);
+        if p >= s.len() { return Some(n > 0 && item(&r, expected, n) == r.len()); }
+        if p < at || key.len() == 0 || key.len() > s.len()-p { return None; }
+        let start = p+key.len();
+        let stop = token(&s, start);
+        if stop <= start || stop > s.len() { return None; }
+        let j = place(&r, expected, 2, &s[start..stop]);
+        if j > n || n >= 128 { return Some(false); }
+        if j == n { n += 1; }
+        at = stop;
+    }
+    None
+}
+
+// The numbered constants of one choice, with no further one of that prefix.
+fn ordinals(s: &[u8], prefix: &[u8], r: &[u8], expected: usize) -> Option<bool> uses alloc {
     for i in 0usize..256 {
-        let next = find(&s, b"=>", at);
-        let rule = item(&r, expected, i);
-        if next == s.len() { return Some(rule == r.len()); }
-        if next < at || next >= s.len() || s.len()-next < 2 { return None; }
-        let mut stop = next;
-        while stop > 0 && s[stop-1] <= 32
-            invariant stop <= next
-            decreases stop
-        { stop -= 1; }
-        let mut start = stop;
-        while start > 0 && ident(s[start-1])
-            invariant start <= stop
-            decreases start
-        { start -= 1; }
-        let name = if pair { item(&r, rule, 0) } else { rule };
-        if start >= stop || !matches(&r, name, &s[start..stop]) { return None; }
-        at = next+2;
-        if pair {
-            let a = skip(&s, at);
-            if a >= s.len() || s[a] != 34 { return None; }
-            let b = find(&s, b"\"", a+1);
-            if b <= a || b >= s.len() || !matches(&r, item(&r, rule, 1), &s[a+1..b]) { return None; }
+        let pos = item(&r, expected, i);
+        if pos == r.len() {
+            let n = occurrences(&s, &prefix, false)?;
+            return Some(i > 0 && n == i);
         }
+        let rest = string(&r, pos)?;
+        let mut line: Vec<u8> = vec_new();
+        let a = append(&mut line, &prefix);
+        let b = append(&mut line, &rest);
+        if !a || !b { return None; }
+        let n = occurrences(&s, &line, false)?;
+        if n != 1 { return Some(false); }
+    }
+    None
+}
+
+// Parameter letters: one word for each operation, `-` alone for none. Every
+// reviewed letter occurs and no other.
+fn letters(s: &[u8], r: &[u8], expected: usize, count: usize) -> Option<bool> {
+    let mut used = [false; 256];
+    let mut groups = 1usize;
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c == 32 {
+            if groups >= 65536 { return None; }
+            groups += 1;
+        } else if c == 45 {
+            if (i > 0 && s[i-1] != 32) || (s.len()-i > 1 && s[i+1] != 32) { return Some(false); }
+        } else {
+            let one = [c];
+            let j = place(&r, expected, 1, &one);
+            if j >= 256 { return Some(false); }
+            used[j] = true;
+        }
+    }
+    for i in 0usize..256 {
+        if item(&r, expected, i) == r.len() { return Some(i > 0 && groups == count); }
+        if !used[i] { return Some(false); }
     }
     None
 }
@@ -271,6 +340,21 @@ fn verify(s: &[u8], r: &[u8], rule: usize) -> Option<bool> uses alloc {
         let flat = words(&s)?;
         return Some(occurrences(&flat, &key, true)? == number(&r, wanted)?);
     }
+    let choice = is_value(&r, kind, b"\"choice\"");
+    if choice || is_value(&r, kind, b"\"members\"") {
+        let limit = string(&r, item(&r, rule, 3))?;
+        return lists(&s, &key, &limit, &r, wanted, 2, choice);
+    }
+    if is_value(&r, kind, b"\"families\"") { return families(&s, &key, &r, wanted); }
+    if is_value(&r, kind, b"\"ordinals\"") { return ordinals(&s, &key, &r, wanted); }
+    if is_value(&r, kind, b"\"pairs\"") {
+        let limit = string(&r, item(&r, rule, 3))?;
+        let ok = lists(&s, &key, &limit, &r, wanted, 0, true)?;
+        if !ok { return Some(false); }
+        let table = string(&r, item(&r, rule, 5))?;
+        if occurrences(&s, &table, false)? != 1 { return None; }
+        return lists(&s, &table, &limit, &r, wanted, 1, true);
+    }
     let lean = is_value(&r, kind, b"\"lean\"") || is_value(&r, kind, b"\"targets\"");
     if occurrences(&s, &key, lean)? != 1 { return None; }
     let mut p = find(&s, &key, 0);
@@ -286,15 +370,14 @@ fn verify(s: &[u8], r: &[u8], rule: usize) -> Option<bool> uses alloc {
     let limit = string(&r, item(&r, rule, 3))?;
     let stop = if lean { lean_end(&s, p)? } else { find(&s, &limit, start) };
     if start >= stop || stop > s.len() || (!lean && stop == s.len()) { return None; }
-    if is_value(&r, kind, b"\"enum\"") { return variants(&s[start..stop], &r, wanted); }
     if is_value(&r, kind, b"\"lean\"") { return constructors(&s[start..stop], &r, wanted); }
     if is_value(&r, kind, b"\"targets\"") { return targets(&s, &s[start..stop], &r, wanted); }
     if is_value(&r, kind, b"\"heap\"") { return heap(&s[start..stop], &r, wanted); }
-    if is_value(&r, kind, b"\"words\"") {
-        let actual = words(&s[start..stop])?;
-        return Some(matches(&r, wanted, &actual));
+    if is_value(&r, kind, b"\"letters\"") {
+        let count = number(&r, item(&r, rule, 5))?;
+        return letters(&s[start..stop], &r, wanted, count);
     }
-    mappings(&s[start..stop], &r, wanted, is_value(&r, kind, b"\"pairs\""))
+    None
 }
 
 fn check(src: &[u8], r: &[u8], lean: bool) -> Option<usize> uses alloc {

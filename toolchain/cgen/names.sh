@@ -3,12 +3,16 @@
 # output, may have a name that a generated family can produce. The 128-bit
 # prelude once declared mk_s128, the C name of the struct with Core type 128,
 # and the C compiler refused every unit that had both.
-#   names.sh FILE ...
+#   names.sh [--list] FILE ...
 # A .mkt source is scanned inside its string literals, where # stands for a
-# part that is filled in. Any other file is scanned as C text.
+# part that is filled in. The literal in named(&mut ..,b"..",n) gets a number at
+# its end, see cg_text.mkt. Any other file is scanned as C text. --list also
+# prints what the scan found.
 set -eu
-[ "$#" -gt 0 ] || { echo "usage: names.sh FILE ..." >&2; exit 2; }
-LC_ALL=C awk '
+list=0
+if [ "${1:-}" = --list ]; then list=1; shift; fi
+[ "$#" -gt 0 ] || { echo "usage: names.sh [--list] FILE ..." >&2; exit 2; }
+LC_ALL=C awk -v list=$list '
     BEGIN {
         # Families with a number after the prefix, with a word from a fixed
         # list, and with the C name of a type.
@@ -35,11 +39,26 @@ LC_ALL=C awk '
             } else if (ch == "\"") quoted = 1
             else if (ch == "/" && substr(line, i, 2) == "//") break
         }
+        if (quoted) { print FILENAME ":" FNR ": a string has no end"; bad = 1 }
         return out
     }
     function type_name(rest) { return rest ~ /^(mk_|__)/ || rest ~ /_t$/ || rest ~ /^(bool|void|char)$/ }
+    # A prefix that is given to named() is a template.
+    function numbers(line) {
+        while (match(line, /named\(&mut [A-Za-z0-9_.]+, *b"mk_[A-Za-z0-9_]*"/)) {
+            name = substr(line, RSTART, RLENGTH - 1)
+            line = substr(line, RSTART + RLENGTH)
+            sub(/^[^"]*"/, "", name)
+            template(name)
+        }
+    }
+    function template(name) {
+        if (!(name in known) && !(name in unknown)) { unknown[name]; print name "# (" FILENAME ") is a template of no listed family"; bad = 1 }
+        templates[name]
+    }
     function reach(name, family) { print name " (" FILENAME ") is a " family " name"; bad = 1 }
     {
+        if (FILENAME ~ /\.mkt$/) numbers($0)
         text = FILENAME ~ /\.mkt$/ ? literals($0) : $0
         while (match(text, /[A-Za-z0-9_]+/)) {
             name = substr(text, RSTART, RLENGTH)
@@ -48,8 +67,7 @@ LC_ALL=C awk '
             if (name !~ /^mk_/) continue
             if (after == "#" && FILENAME ~ /\.mkt$/) {
                 for (i = 1; i <= k; i++) if (index(name, kinds[i]) == 1) known[name]
-                if (!(name in known) && !(name in unknown)) { unknown[name]; print name "# (" FILENAME ") is a template of no listed family"; bad = 1 }
-                templates[name]; continue
+                template(name); continue
             }
             if (name in known || (FILENAME, name) in seen) continue
             seen[FILENAME, name]; fixed[name]
@@ -59,6 +77,10 @@ LC_ALL=C awk '
         }
     }
     END {
+        if (list) {
+            for (name in fixed) print "fixed " name
+            for (name in templates) print "template " name
+        }
         if (bad) exit 1
         for (name in fixed) count++
         for (name in templates) shapes++

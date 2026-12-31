@@ -7,7 +7,7 @@ to run the observer, transcript and replay plan checks without building the
 arithmetic release.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/native/s1_production/test.sh --release
 ```
 

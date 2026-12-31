@@ -59,6 +59,7 @@ objects() {
 .type mk_entry,%function
 mk_entry: ret'
     echo earlier > kept
+    mkdir 'a directory'
     refused() { status 1 "$2" sh "$link" sysroot "$1" "${3:-runtime.o}" kept; [ "$(cat kept)" = earlier ] || fail "$1 replaced the output"; }
     only='instead of only the function mk_entry'
     printf '%s\n.section .init_array,"aw",%%init_array\n.xword mk_entry\n' "$head" | object constructor.o
@@ -128,6 +129,7 @@ runtime() {
 }
 
 surroundings() {
+    mkdir 'a directory'
     # Another library is another executable, even if the program does not use
     # what changed.
     mkdir other
@@ -152,14 +154,14 @@ surroundings() {
     surrounded() {
         env PATH="$work/tools:$PATH" CPATH="$work" LLD_REPRODUCE="$work/reproduce.tar" LLD_VERSION=forged CCC_OVERRIDE_OPTIONS='# O0' \
             LC_ALL=ja_JP.UTF-8 TMPDIR="$work/a directory" CDPATH=/ /bin/sh "$@"
-}
-status 1 'differ: the code\.' surrounded "$verify" sysroot bad program.o runtime.o
-status 0 '' surrounded "$link" sysroot program.o runtime.o attacked
-cmp plain attacked || fail 'the environment changes the executable'
-[ ! -e reproduce.tar ] || fail 'a variable of the linker had an effect'
-status 0 '' surrounded "$linux/build.sh" sysroot attacked.o
-cmp runtime.o attacked.o || fail 'the environment changes the runtime object'
-echo 'exported functions, PATH and the variables of Clang and LLD change nothing'
+    }
+    status 1 'differ: the code\.' surrounded "$verify" sysroot bad program.o runtime.o
+    status 0 '' surrounded "$link" sysroot program.o runtime.o attacked
+    cmp plain attacked || fail 'the environment changes the executable'
+    [ ! -e reproduce.tar ] || fail 'a variable of the linker had an effect'
+    status 0 '' surrounded "$linux/build.sh" sysroot attacked.o
+    cmp runtime.o attacked.o || fail 'the environment changes the runtime object'
+    echo 'exported functions, PATH and the variables of Clang and LLD change nothing'
 }
 
 weakened() {
@@ -170,6 +172,15 @@ weakened() {
     status 0 '' attack NONE= sh weak/verify.sh sysroot bad program.o runtime.o
     weaker common.sh 's/--build-id=none/--build-id=uuid/'
     status 1 'two links of the same objects differ' sh weak/link.sh sysroot program.o runtime.o weak.out
+    # link.sh looks at the image itself, not only at the options.
+    weaker common.sh 's/-z noexecstack/-z execstack/'
+    status 1 'has an executable stack' sh weak/link.sh sysroot program.o runtime.o weak.out
+    weaker common.sh 's/-z max-page-size=65536/--omagic/'
+    status 1 'has memory to write and to execute' sh weak/link.sh sysroot program.o runtime.o weak.out
+    weaker common.sh 's/--static/-pie -z notext/'
+    status 1 'is not an executable for this processor' sh weak/link.sh sysroot program.o runtime.o weak.out
+    weaker common.sh 's/--static/--dynamic-linker=ld.so --export-dynamic/'
+    status 1 'needs a dynamic loader' sh weak/link.sh sysroot program.o runtime.o weak.out
     # The first relocation of the runtime is the page of stderr. The type for it
     # that skips the check of the distance gives the same code.
     weaker link.sh 's/^    echo .\.section \.makoto\.objects.*/    : /; s/^    sed .*tmp\/objects"$/    :/'
@@ -179,6 +190,7 @@ weakened() {
     status 1 'the digests of the objects' sh "$verify" sysroot plain program.o moved.o
     if grep -q 'the code' log; then fail 'the changed relocation shows in the code'; fi
     echo 'without the clean environment, the fixed identifier or the digests, these tests fail'
+    echo 'link.sh refuses an image that is dynamic or has memory or a stack to write and to execute'
 }
 
 cd "$work"

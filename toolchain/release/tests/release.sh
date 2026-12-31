@@ -99,7 +99,7 @@ release open-locked --locked --unreviewed
 diff "$here/release.expected" answers >&2 || exit 1
 
 # Two cases that the original cannot be led into. The words are those of
-# crates/kamotsu/src/release.rs.
+# crates/kamotsu/src/release.rs at revision ffcb95ce7.
 says() { grep -qF "$1" answers || { cat answers >&2; echo "release.sh: no $1" >&2; exit 1; }; }
 unpublished() { [ ! -e root/target/release ] && [ ! -e root/target/releases ] && [ -z "$(ls root/target/kamotsu/staging 2> /dev/null)" ]; }
 kind=

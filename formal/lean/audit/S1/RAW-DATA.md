@@ -69,7 +69,7 @@ reader and program projection do not discharge those obligations.
 ## Interpreter regression
 
 The validator permits consuming a struct by dropping every field.
-Before the [interpreter repair](../../../../crates/makoto-interp/src/exec.rs),
+Before the repair of `drop_place` in the [interpreter](../../../../toolchain/interp/int_exec.mkt),
 a projected drop only borrowed the field. After the last field drop,
 the frame could still contain stale boxes and report a missing drop at
 return. A nonempty path consisting entirely of field projections now
@@ -118,18 +118,18 @@ sh formal/lean/audit/S1/raw_data.sh \
   --archive target/services-02/qualification-semantics-20261222/core-data
 ```
 
-A fresh run needs Lean 4.30.0, `leanchecker` and the local Cargo cache.
+A fresh run needs Lean 4.30.0 and `leanchecker`.
 It rebuilds the twelve parent modules and eight data modules,
 checks assumptions on 459 theorem declarations in the eight new
 modules, requires all 44 named results and runs each observation in a separate
-temporary source tree with its own Cargo target.
+temporary folder.
 
 ```sh
 work=$(mktemp -d)
 sh formal/lean/audit/S1/raw_data.sh \
   --parent target/services-02/qualification-semantics-20261222/core \
   --work "$work/replay" --jobs 2
-cargo test --locked --offline -p makoto-interp projected_drop_tests
+sh toolchain/interp/check.sh target/toolchain/makoto-seed
 ```
 
 For local iteration `--checked DIR` reuses already built parent

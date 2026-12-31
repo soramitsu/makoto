@@ -1,0 +1,36 @@
+; Inclusion preserves the entire call, including both heaps and budgets.
+(def JzSubset (-> JzCall JzCall Prop)
+  (fn small JzCall large JzCall
+    (Pi t MsWord depth BiI h RwAddr b BiI H RwAddr n BiI v MsWord
+      (-> (small t depth h b H n v) (large t depth h b H n v)))))
+; An induction predicate must accept a step over any call relation
+; already contained in it. This formulation needs no monotonicity axiom.
+(def JzTree (-> (-> JzCall JzCall) JzCall)
+  (fn step (-> JzCall JzCall) t MsWord depth BiI h RwAddr b BiI H RwAddr n BiI v MsWord
+    (Pi P JzCall
+      (-> (Pi rec JzCall (-> (JzSubset rec P) (JzSubset (step rec) P)))
+          (P t depth h b H n v)))))
+(thm JzGrow
+  (Pi step (-> JzCall JzCall) (JzSubset (step (JzTree step)) (JzTree step)))
+  (fn step (-> JzCall JzCall) t MsWord depth BiI h RwAddr b BiI H RwAddr n BiI v MsWord
+      run (step (JzTree step) t depth h b H n v)
+      P JzCall closed (Pi rec JzCall (-> (JzSubset rec P) (JzSubset (step rec) P)))
+    (closed (JzTree step)
+      (fn x MsWord j BiI before RwAddr fuel BiI after RwAddr rest BiI y MsWord
+          child (JzTree step x j before fuel after rest y)
+        (child P closed))
+      t depth h b H n v run)))
+; Specialize induction to the conditional head specification. The
+; input invariant and depth bound are supplied independently per call.
+(thm JzInduct
+  (Pi D KSig d MsDecode view CxView safe JzSafe step (-> JzCall JzCall)
+    (-> (Pi rec JzCall
+          (-> (JzValid D d view safe rec) (JzValid D d view safe (step rec))))
+        (JzValid D d view safe (JzTree step))))
+  (fn D KSig d MsDecode view CxView safe JzSafe step (-> JzCall JzCall)
+      advance (Pi rec JzCall (-> (JzValid D d view safe rec) (JzValid D d view safe (step rec))))
+      t MsWord depth BiI h RwAddr b BiI H RwAddr n BiI v MsWord
+      run (JzTree step t depth h b H n v)
+    (let invariant (fn x MsWord j BiI before RwAddr fuel BiI after RwAddr rest BiI y MsWord
+          (-> (BiNat j) (JzIn D d view safe before x) (JzOut D d view safe before x after y)))
+      (run invariant advance))))

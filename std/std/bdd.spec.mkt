@@ -1,0 +1,81 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// A reduced ordered binary decision diagram. Terminals 0 (false) and 1
+/// (true) are implicit. Variables increase along each path, while child
+/// IDs precede their parents. IDs are local to a diagram and are stable.
+/// Combining nodes can leave new subexpressions in the diagram on failure.
+pub struct Diagram {
+    nodes: Vec<[usize;4]>,
+    keys: Pool,
+    pairs: Pool,
+    products: Vec<usize>,
+}
+
+pub spec fn empty_diagram() -> Diagram {
+    Diagram { nodes:[], keys:empty_pool(), pairs:empty_pool(), products:[] }
+}
+
+pub fn diagram() -> Diagram uses alloc
+    ensures result.nodes.len() == 0 && result.products.len() == 0;
+
+/// Number of nonterminal nodes. Iterate IDs from 2 through count + 1.
+pub fn count(d: &Diagram) -> usize
+    ensures result == d.nodes.len();
+
+/// Return [variable, low child, high child] for a nonterminal ID.
+pub fn node(d: &Diagram, id: usize) -> Option<[usize;3]>
+    ensures match result {
+        Some(t) => id >= 2 && id < d.nodes.len()+2 && t[1] < id && t[2] < id,
+        None => true,
+    };
+
+/// Return the canonical if-then-else testing variable. Check both child
+/// IDs, reduce equal children, and enforce increasing variable order.
+pub fn branch(d: &mut Diagram, variable: usize, low: usize, high: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < d.nodes.len()+2, None => true, };
+
+/// Complement one node. Recursive operations return None for unknown
+/// IDs, allocation failure or more than 1,024 uncached recursive levels.
+pub fn negate(d: &mut Diagram, id: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < d.nodes.len()+2, None => true, };
+
+/// Conjunction, descending low branches first and sharing subproducts.
+pub fn meet(d: &mut Diagram, a: usize, b: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < d.nodes.len()+2, None => true, };
+
+/// Disjunction by De Morgan's law.
+pub fn join(d: &mut Diagram, a: usize, b: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < d.nodes.len()+2, None => true, };
+
+/// Evaluate a node. A variable missing along the visited path or an
+/// unknown node ID yields None.
+pub fn evaluate(d: &Diagram, id: usize, assignment: &[bool]) -> Option<bool>
+    ensures id == 0 ==> result == Some(false)
+    ensures id == 1 ==> result == Some(true);
+
+example diagram() admits empty_diagram();
+example count(empty_diagram()) == 0;
+example node(empty_diagram(),0) admits None;
+example node(empty_diagram(),1) forbids Some([0,0,1]);
+example branch(empty_diagram() => empty_diagram(),3,1,1) admits Some(1);
+example branch(empty_diagram() => empty_diagram(),3,0,2) admits None;
+example negate(empty_diagram() => empty_diagram(),0) admits Some(1);
+example negate(empty_diagram() => empty_diagram(),1) admits Some(0);
+example negate(empty_diagram() => empty_diagram(),2) admits None;
+example meet(empty_diagram() => empty_diagram(),1,0) admits Some(0);
+example meet(empty_diagram() => empty_diagram(),1,1) admits Some(1);
+example meet(empty_diagram() => empty_diagram(),0,2) admits None;
+example join(empty_diagram() => empty_diagram(),0,1) admits Some(1);
+example join(empty_diagram() => empty_diagram(),0,0) admits Some(0);
+example join(empty_diagram() => empty_diagram(),2,1) admits None;
+example evaluate(empty_diagram(),0,[]) == Some(false);
+example evaluate(empty_diagram(),1,[]) != Some(false);
+example evaluate(empty_diagram(),2,[true]) admits None;
+
+example diagram() forbids Diagram {nodes:[],keys:empty_pool(),pairs:empty_pool(),products:[1]};
+example count(empty_diagram()) != 1;
+example branch(empty_diagram() => empty_diagram(),2,0,0) forbids Some(2);
+example negate(empty_diagram() => empty_diagram(),0) forbids Some(2);
+example meet(empty_diagram() => empty_diagram(),1,1) forbids Some(2);
+example join(empty_diagram() => empty_diagram(),1,0) forbids Some(2);

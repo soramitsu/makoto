@@ -722,7 +722,7 @@ and a word-wide wipe in libraries/zeroize.
    clang that clones or specialises the recursion.
 8. The native prover unfolds every spec function at every use and splits on each
    implication, disjunction, `if` and pair of sequence reads, up to 128 branches
-   (`MAX_BRANCHES` in `crates/kamotsu/src/native_proof/lower.rs`). The DER proofs
+   (`MAX_BRANCHES` in `toolchain/nativeproof/np_expand.mkt`). The DER proofs
    therefore live in small lemmas with few reads each (`src/p256.proof.mkt`). Seen on
    2026-12-19 with a probe package under `target/` (since removed):
    - Refused, K0201 with K0207 "native proof limit: number of branches": one lemma for

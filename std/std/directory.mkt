@@ -1,0 +1,40 @@
+use std::bytes::copy;
+
+fn entries(h: i64, limit: usize) -> Result<Vec<Vec<u8>>,i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(list) => list.len() <= limit,
+        Err(e) => -4095 <= e && e < 0,
+    }
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut name = [0u8;4096];
+    for i in 0usize..limit {
+        let n = os_dir_next(h,&mut name);
+        if n < 0 { return Err(n); }
+        if out.len() != i { return Err(-5); }
+        if n == 0 { return Ok(out); }
+        let bytes = match copy(&name[0..n as usize]) {
+            Some(data) => data,
+            None => { return Err(-12); },
+        };
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return Err(-12); }
+        vec_push(&mut out,bytes);
+    }
+    let extra = os_dir_next(h,&mut name);
+    if extra < 0 { return Err(extra); }
+    if extra != 0 { return Err(-27); }
+    if out.len() != limit { return Err(-5); }
+    Ok(out)
+}
+
+pub fn names(path: &[u8], limit: usize) -> Result<Vec<Vec<u8>>,i64> {
+    if path.len() == 0 { return Err(-22); }
+    let h = os_open(&path,path.len(),2);
+    if h < 0 { return Err(h); }
+    let list = entries(h,limit);
+    let closed = os_close(h);
+    if closed < 0 { return Err(closed); }
+    list
+}

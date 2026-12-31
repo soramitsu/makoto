@@ -1,6 +1,6 @@
 # One command after another on the same package: what a proof, a build, a
 # lock, a history and an approval leave for the next one. The packages are
-# those of crates/kamotsu/src/cli_tests.rs and its modules.
+# those of the Rust command tests at revision 48cecfbf.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
 export KAMOTSU_JOBS=1

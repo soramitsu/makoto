@@ -1,0 +1,175 @@
+/// Replace @0@, @1@, ... with the corresponding byte sequences in one
+/// pass. Use @@ for a literal @. Inserted values are never rescanned.
+/// Indices are canonical unsigned decimal. Every supplied value must
+/// occur, possibly more than once. Return None for missing or unused
+/// values, malformed markers or failed allocation.
+pub fn render(source: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => values.len() <= source.len(), None => true, };
+
+example render(b"", []) admits Some([]);
+example render(b"hi", []) admits Some([104,105]);
+example render(b"@@", []) admits Some([64]);
+example render(b"@0@", [[88]]) admits Some([88]);
+example render(b"@1@:@0@@1@", [[65],[66]]) admits Some([66,58,65,66]);
+example render(b"@@@0@", [[]]) admits Some([64]);
+example render(b"@0@", [[64,49,64]]) admits Some([64,49,64]);
+example render(b"@00@", [[88]]) admits None;
+example render(b"@1@", [[88]]) admits None;
+example render(b"@0", [[88]]) admits None;
+example render(b"unused", [[88]]) admits None;
+example render(b"@0@@0@", [[1],[2]]) admits None;
+example render(b"@18446744073709551616@", [[88]]) admits None;
+example render(b"", [[88]]) forbids Some([]);
+
+/// Render with a single borrowed byte slice. As in render, the marker
+/// must occur and marker bytes in the inserted value stay literal.
+pub fn render_one(source: &[u8], a: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 1, None => true, };
+
+example render_one(b"@0@:@0@", b"@") admits Some([64,58,64]);
+example render_one(b"@0@", b"@1@") admits Some([64,49,64]);
+example render_one(b"@@", b"") admits None;
+example render_one(b"@1@", b"x") admits None;
+example render_one(b"", b"x") forbids Some([]);
+
+/// Bind @0@ and @1@ to two borrowed byte slices.
+pub fn render_two(source: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 2, None => true, };
+
+example render_two(b"@1@@0@@1@", b"x", b"y") admits Some([121,120,121]);
+example render_two(b"@0@@1@", b"", b"") admits Some([]);
+example render_two(b"@0@@0@", b"x", b"y") admits None;
+example render_two(b"@1@ @00@", b"", b"") admits None;
+example render_two(b"@", b"x", b"y") forbids Some([]);
+
+/// Bind @0@, @1@ and @2@ to three borrowed byte slices.
+pub fn render_three(source: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 3, None => true, };
+
+example render_three(b"@2@@0@@1@", b"b", b"c", b"a") admits Some([97,98,99]);
+example render_three(b"@0@@1@@2@@@", [0], [255], []) admits Some([0,255,64]);
+example render_three(b"@1@@2@", b"x", b"y", b"z") admits None;
+example render_three(b"@0@@1@@2@@3@", b"", b"", b"") admits None;
+example render_three(b"@@", b"x", b"y", b"z") forbids Some([64]);
+
+/// Match the whole source against a template. Capture nonempty byte
+/// strings with @0@, @1@, ... in that order, once each. Escape a literal
+/// @ with @@. Consecutive captures need a literal separator. A capture
+/// ends at the first occurrence of the next literal or at the end of
+/// the source for a trailing marker. There is no backtracking. Return
+/// None on a mismatch, malformed marker or allocation failure.
+pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() <= source.len(), None => true, };
+
+example captures(b"", b"") admits Some([]);
+example captures(b"literal", b"literal") admits Some([]);
+example captures(b"@@", b"@@@@") admits Some([]);
+example captures(b"x", b"@0@") admits Some([[120]]);
+example captures(b"X@yz", b"@0@@@@1@") admits Some([[88],[121,122]]);
+example captures(b"a(1, b)", b"a(@0@, @1@)") admits Some([[49],[98]]);
+example captures(b"A::B::C", b"@0@::@1@") admits Some([[65],[66,58,58,67]]);
+example captures(b"@ab@", b"@@@0@@@") admits Some([[97,98]]);
+example captures([255,0,65], b"@0@A") admits Some([[255,0]]);
+example captures(b"bad", b"") admits None;
+example captures(b"bad", b"bad@") admits None;
+example captures(b"", b"@0@") admits None;
+example captures(b"AA", b"@0@@1@") admits None;
+example captures(b"X", b"@1@") admits None;
+example captures(b"X", b"@00@") admits None;
+example captures(b"X", b"@x@") admits None;
+example captures(b"A:B", b"@0@:@0@") admits None;
+example captures(b":B", b"@0@:@1@") admits None;
+example captures(b"A:", b"@0@:@1@") admits None;
+example captures(b"A:B:", b"@0@:") admits None;
+example captures(b"ab", b"@0@c") admits None;
+example captures(b"ab", b"a@0@b") admits None;
+example captures(b"x", b"@18446744073709551616@") admits None;
+example captures(b"", b"") forbids Some([[1]]);
+
+/// Replace @name@ markers in a single pass. Each name must be a unique
+/// ASCII identifier with a corresponding value, and each must occur at
+/// least once in the source. Repeated markers share a value. Use @@ for
+/// a literal @. Marker bytes in inserted text are never interpreted.
+pub fn render_named(source: &[u8], names: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => names.len() == values.len() && values.len() <= source.len(), None => true, };
+
+example render_named(b"@@",[],[]) admits Some([64]);
+example render_named(b"@B@@a_1@@B@",[[97,95,49],[66]],[[120],[121]]) admits Some([121,120,121]);
+example render_named(b"@A@:@B@",[[65],[66]],[[64,66,64],[]]) admits Some([64,66,64,58]);
+example render_named(b"@A@",[[65],[65]],[[97],[98]]) admits None;
+example render_named(b"@A@",[[65],[66]],[[97],[98]]) admits None;
+example render_named(b"@A@",[[97]],[[97]]) admits None;
+example render_named(b"@1A@",[[49,65]],[[97]]) admits None;
+example render_named(b"@-@",[[45]],[[97]]) admits None;
+example render_named(b"@A",[[65]],[[97]]) admits None;
+example render_named(b"@A@",[[65]],[]) forbids Some([]);
+
+pub struct Bindings {
+    pub names: Vec<Vec<u8>>,
+    pub values: Vec<Vec<u8>>,
+}
+
+/// Match @name@ markers with the identifier syntax of render_named.
+/// Capture nonempty byte strings in first-use order. A repeated name
+/// must have exactly the same value at every occurrence. Distinct names
+/// may have equal values. As with captures, use @@ for a literal @ and
+/// separate captures with a literal. Match its first occurrence without
+/// backtracking, even when a repeated name has already been bound.
+pub fn named_captures(source: &[u8], pattern: &[u8]) -> Option<Bindings>
+    uses alloc
+    ensures match result {
+        Some(b) => b.names.len() == b.values.len() && b.names.len() <= source.len(),
+        None => true,
+    };
+
+example named_captures(b"",b"") admits Some(Bindings { names:[], values:[] });
+example named_captures(b"@",b"@@") admits Some(Bindings { names:[], values:[] });
+example named_captures(b"X:Y:X",b"@b@:@a@:@b@") admits
+    Some(Bindings { names:[[98],[97]], values:[[88],[89]] });
+example named_captures(b"1=1",b"@_2@=@x@") admits
+    Some(Bindings { names:[[95,50],[120]], values:[[49],[49]] });
+example named_captures([255,0,64,255,0],b"@a@@@@a@") admits
+    Some(Bindings { names:[[97]], values:[[255,0]] });
+example named_captures(b"X:Y",b"@x@:@x@") admits None;
+example named_captures(b":Y",b"@x@:@y@") admits None;
+example named_captures(b"X:",b"@x@:@y@") admits None;
+example named_captures(b"XY",b"@x@@y@") admits None;
+example named_captures(b"X",b"@1x@") admits None;
+example named_captures(b"X",b"@a-b@") admits None;
+example named_captures(b"X",b"@a") admits None;
+example named_captures(b"A:B:A:B",b"@x@:@x@") admits None;
+example named_captures(b"X",b"@x@") forbids Some(Bindings { names:[[120]], values:[] });
+
+/// Append one fresh ASCII identifier and its replacement to the parallel
+/// lists used by render_named. Both lists retain their contents on failure.
+/// Values can be empty and may contain arbitrary marker bytes.
+pub fn bind(fields: &mut Bindings, name: &[u8], value: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => fields.names.len() == old(fields).names.len() + 1,
+        None => true,
+    }
+    ensures match result {
+        Some(_) => fields.values.len() == old(fields).values.len() + 1,
+        None => true,
+    }
+    ensures result == Some(()) ==> fields.names.len() == fields.values.len();
+
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [[97]], values: [[64]] }, b"a", b"@") admits Some(());
+example bind(Bindings { names: [[97]], values: [[64]] } =>
+    Bindings { names: [[97],[98]], values: [[64],[]] }, b"b", b"") admits Some(());
+example bind(Bindings { names: [[97]], values: [[64]] } =>
+    Bindings { names: [[97]], values: [[64]] }, b"a", b"x") admits None;
+example bind(Bindings { names: [[97]], values: [] } =>
+    Bindings { names: [[97]], values: [] }, b"b", b"x") admits None;
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [], values: [] }, b"1", b"x") admits None;
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [], values: [] }, b"field", b"x") forbids Some(());

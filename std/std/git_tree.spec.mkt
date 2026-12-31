@@ -1,0 +1,44 @@
+use std::byte_index::Key;
+
+/// Read Git's NUL-delimited 'ls-tree -rz --full-tree' output for a tree
+/// containing only regular files. Return unique raw paths in byte order.
+/// For a row, start..end is its path, value is the start of its six-byte
+/// mode and value+12..start-1 is its full SHA-1 or SHA-256 object ID.
+pub fn regular_files(tree: &[u8]) -> Option<Vec<Key>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() <= tree.len(), None => true, };
+
+example regular_files(b"") admits Some([]);
+example regular_files(b"") forbids Some([Key { start:0, end:0, value:0 }]);
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef01234567\tz\x00100755 blob 0123456789abcdef0123456789abcdef01234567\ta\0") admits
+    Some([Key { start:108, end:109, value:55 }, Key { start:53, end:54, value:0 }]);
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef01234567\ta\x00100755 blob 0123456789abcdef0123456789abcdef01234567\ta\0") admits None;
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef01234567\tb\0") admits
+    Some([Key { start:53, end:54, value:0 }]);
+example regular_files(b"100755 blob 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ta\tb\0") admits
+    Some([Key { start:77, end:80, value:0 }]);
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef01234567\ta") admits None;
+example regular_files(b"120000 blob 0123456789abcdef0123456789abcdef01234567\ta\0") admits None;
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef01234567\t\0") admits None;
+example regular_files(b"100644 blob 0123456789abcdef0123456789abcdef0123456g\tz\0") admits None;
+
+/// Locate one regular blob in Git's 'cat-file --batch' response. Check
+/// its full object ID, type, size and trailing LF. The returned half-open
+/// interval excludes the LF. The next header starts at the end plus one.
+pub fn blob_range(batch: &[u8], pos: usize, object: &[u8]) -> Option<[usize;2]>
+    ensures match result {
+        Some(bounds) => pos < bounds[0] && bounds[0] <= bounds[1] && bounds[1] < batch.len(),
+        None => true,
+    };
+
+example blob_range(b"0123456789abcdef0123456789abcdef01234567 blob 3\na\0b\n",0,
+    b"0123456789abcdef0123456789abcdef01234567") admits Some([48,51]);
+example blob_range(b"0123456789abcdef0123456789abcdef01234567 blob 0\n\n",0,
+    b"0123456789abcdef0123456789abcdef01234567") admits Some([48,48]);
+example blob_range(b"0123456789abcdef0123456789abcdef01234567 blob 1\nx",0,
+    b"0123456789abcdef0123456789abcdef01234567") admits None;
+example blob_range(b"0123456789abcdef0123456789abcdef01234567 blob 0\n\n",0,
+    b"0123456789abcdef0123456789abcdef01234568") admits None;
+example blob_range(b"0123456789abcdef0123456789abcdef01234567 tree 1\nx\n",0,
+    b"0123456789abcdef0123456789abcdef01234567") admits None;
+example blob_range(b"",0,b"") forbids Some([0,0]);

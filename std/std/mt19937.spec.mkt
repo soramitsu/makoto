@@ -1,0 +1,120 @@
+/// Initialize a deterministic MT19937 stream as in CPython Random(key)
+/// for a single unsigned 32-bit seed. For reproducible fixtures only.
+pub fn seed(state: &mut [u32; 624], key: u32)
+    ensures state[0] == 0x80000000;
+
+/// Draw one word. Start at index zero after seeding, then advance modulo 624.
+pub fn next_word(state: &mut [u32; 624], i: usize) -> u32
+    requires i < 624
+    ensures forall |p in 0..624| p != i ==> old(state)[p] == state[p];
+
+/// Return the numerator of CPython Random.random() over 2^53. The high
+/// 27 bits of the first draw precede the high 26 bits of the second.
+/// An invalid cursor returns 2^53 and leaves the stream unchanged.
+pub fn fraction53(state: &mut [u32; 624], cursor: &mut [usize; 1]) -> u64
+    ensures result <= 9007199254740992
+    ensures result < 9007199254740992 ==> cursor[0] < 624 && old(cursor)[0] < 624;
+
+example fraction53([0u32; 624] => [0u32; 624], [0] => [2]) admits 0;
+example fraction53([0u32; 624] => [0u32; 624], [623] => [1]) admits 0;
+example fraction53([0u32; 624] => [0u32; 624], [624] => [624]) admits 9007199254740992;
+example fraction53([0u32; 624] => [0u32; 624], [0] => [2]) forbids 9007199254740993;
+
+/// Draw from [0, upper) by rejection sampling, advancing cursor for each
+/// attempt. Start with [0] after seeding. An invalid bound, invalid cursor,
+/// or 128 rejections returns upper.
+pub fn below(state: &mut [u32; 624], cursor: &mut [usize; 1], upper: usize) -> usize
+    ensures result <= upper
+    ensures result < upper ==> cursor[0] < 624 && upper <= 4294967295 && old(cursor)[0] < 624;
+
+// Only the leading marker is specified here. The full seeded stream is
+// compared with independently generated benchmark fixtures.
+example seed([0u32; 624] => [2147483648u32; 624], 2027);
+example seed([0u32; 624] => [0u32; 624], 2027) forbids ();
+example next_word([0u32; 624] => [0u32; 624], 0) admits 0;
+example next_word([0u32; 624] => [1u32; 624], 0) forbids 0;
+example below([0u32; 624] => [0u32; 624], [0] => [1], 8) admits 0;
+example below([0u32; 624] => [0u32; 624], [623] => [0], 65536) admits 0;
+example below([0u32; 624] => [0u32; 624], [624] => [624], 1) admits 1;
+example below([0u32; 624] => [0u32; 624], [0] => [1], 8) forbids 9;
+
+/// Draw from [0, upper) for arbitrary nonzero 64-bit bounds. Use the
+/// same getrandbits word order and rejection rule as Random.randrange.
+/// Return None for an invalid bound, cursor, or 128 rejected candidates.
+pub fn below64(state: &mut [u32;624], cursor: &mut [usize;1], upper: u64) -> Option<u64>
+    ensures match result {
+        Some(n) => n < upper && old(cursor)[0] < 624 && cursor[0] < 624,
+        None => true,
+    };
+
+example below64([0u32;624] => [0u32;624], [0] => [1], 4294967295) admits Some(0);
+example below64([0u32;624] => [0u32;624], [623] => [1], 4294967296) admits Some(0);
+example below64([0u32;624] => [0u32;624], [0] => [2], 18446744073709551615) admits Some(0);
+example below64([0u32;624] => [0u32;624], [0] => [0], 0) admits None;
+example below64([0u32;624] => [0u32;624], [624] => [624], 1) admits None;
+example below64([0u32;624] => [0u32;624], [0] => [1], 1) forbids Some(1);
+
+/// Draw in [0, 2^bits) using Random.randrange's word order and rejection
+/// rule. An invalid width or cursor leaves the stream untouched. Return
+/// None on invalid input or after 128 rejections.
+pub fn below_power_of_two(state: &mut [u32; 624], cursor: &mut [usize; 1], bits: u32) -> Option<u128>
+    ensures match result {
+        Some(_) => bits <= 128 && old(cursor)[0] < 624 && cursor[0] < 624,
+        None => true,
+    };
+
+example below_power_of_two([0u32;624] => [0u32;624], [0] => [1], 0) admits Some(0);
+example below_power_of_two([0u32;624] => [0u32;624], [623] => [1], 32) admits Some(0);
+example below_power_of_two([0u32;624] => [0u32;624], [0] => [3], 64) admits Some(0);
+example below_power_of_two([0u32;624] => [0u32;624], [622] => [3], 128) admits Some(0);
+example below_power_of_two([0u32;624] => [0u32;624], [624] => [624], 8) admits None;
+example below_power_of_two([0u32;624] => [0u32;624], [0] => [0], 129) forbids Some(0);
+
+/// Fisher-Yates on a stream already initialized with seed. Draws in the
+/// same order as Random.shuffle. A failed draw leaves a partial shuffle.
+pub fn shuffle(state: &mut [u32; 624], cursor: &mut [usize; 1], values: &mut [u32]) -> bool
+    ensures values.len() == old(values).len()
+    ensures values.len() <= 1 ==> result;
+
+example shuffle([0u32; 624] => [0u32; 624], [0] => [2], [1, 2, 3] => [2, 3, 1]) admits true;
+example shuffle([0u32; 624] => [0u32; 624], [624] => [624], [1, 2] => [1, 2]) admits false;
+example shuffle([0u32; 624] => [0u32; 624], [0] => [0], [1] => [1]) forbids false;
+
+/// Initialize from little-endian 32-bit limbs with the MT19937 array
+/// initialization algorithm. Supply a single zero limb for a zero seed.
+pub fn seed_words(state: &mut [u32; 624], words: &[u32])
+    requires words.len() > 0
+    ensures state[0] == 0x80000000;
+
+example seed_words([0u32; 624] => [2147483648u32; 624], [1, 2, 3]);
+example seed_words([0u32; 624] => [0u32; 624], [1, 2, 3]) forbids ();
+
+/// Fill selected with distinct indices from 0..size in selection order.
+/// At each draw the last remaining entry replaces the chosen one. This
+/// matches the pool algorithm used by Random.sample for small populations
+/// and uses space proportional to size. A failed draw may advance the
+/// cursor and leave the destination partially filled.
+pub fn sample_indices(state: &mut [u32;624], cursor: &mut [usize;1], size: usize, selected: &mut [usize]) -> bool
+    uses alloc
+    ensures result ==> selected.len() <= size && size <= 4294967295 && old(cursor)[0] < 624;
+
+example sample_indices([0u32;624] => [0u32;624], [0] => [3], 4, [0,0,0] => [0,3,2]) admits true;
+example sample_indices([0u32;624] => [0u32;624], [623] => [1], 2, [0,0] => [0,1]) admits true;
+example sample_indices([0u32;624] => [0u32;624], [0] => [0], 0, [] => []) admits true;
+example sample_indices([0u32;624] => [0u32;624], [0] => [0], 1, [0,0] => [0,0]) admits false;
+example sample_indices([0u32;624] => [0u32;624], [0] => [0], 1, [0,0] => [0,0]) forbids true;
+
+/// Draw two consecutive MT19937 words, low word first, in the same
+/// order as Random.getrandbits(64). A cursor outside the 624-word
+/// state is rejected before either word is drawn.
+pub fn next64(state: &mut [u32;624], cursor: &mut [usize;1]) -> Option<u64>
+    ensures match result {
+        Some(_) => old(cursor)[0] < 624 && cursor[0] < 624,
+        None => old(cursor)[0] >= 624 && cursor[0] == old(cursor)[0],
+    };
+
+example next64([0u32;624] => [0u32;624], [0] => [2]) admits Some(0);
+example next64([0u32;624] => [0u32;624], [622] => [0]) admits Some(0);
+example next64([0u32;624] => [0u32;624], [623] => [1]) admits Some(0);
+example next64([0u32;624] => [0u32;624], [624] => [624]) admits None;
+example next64([0u32;624] => [0u32;624], [624] => [624]) forbids Some(0);

@@ -3,7 +3,7 @@
 #   build.sh COMPILER NEW_DIRECTORY [PART ...]
 # NEW_DIRECTORY gets bin/kamotsu, bin/makotoc and libexec/makoto. A PART is
 # kamotsu, makotoc, proof-stage, core-emit-c, core-emit-metal, core-run,
-# core-tests or makoto-lint. Without one all are built, JOBS of them at once
+# core-tests, makoto-lint or compat-stage. Without one all are built, JOBS of them at once
 # (default 2). An existing program is an error, so a part can be added to a
 # directory that has the others. kamotsu starts only the programs that it was
 # built with, so it comes last and has to be built again after a change of
@@ -14,11 +14,11 @@
 # the shell of Git, and on another system with a compiler for Windows.
 set -eu
 [ "$#" -ge 2 ] || { echo "usage: build.sh COMPILER NEW_DIRECTORY [PART ...]" >&2; exit 2; }
-absolute() { case $1 in /*|[A-Za-z]:*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+absolute() { case $1 in /*) echo "$1" ;; [A-Za-z]:[/\\]*) cygpath -u -- "$1" ;; *) echo "$PWD/$1" ;; esac; }
 compiler=$(absolute "$1")
 out=$(absolute "$2")
 shift 2
-[ "$#" -gt 0 ] || set -- proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint makotoc kamotsu
+[ "$#" -gt 0 ] || set -- proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage makotoc kamotsu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 bin=$out/bin
@@ -38,6 +38,7 @@ part() {
         core-run) sh toolchain/interp/build.sh "$compiler" "$stages/core-run$exe" ;;
         core-tests) sh toolchain/harness/build.sh "$compiler" "$stages/core-tests$exe" ;;
         makoto-lint) sh toolchain/lint/build.sh "$compiler" "$stages/makoto-lint$exe" ;;
+        compat-stage) sh toolchain/driver/dr_compat_build.sh "$compiler" "$stages/compat-stage$exe" ;;
         *) echo "build.sh: unknown part $1" >&2; exit 2 ;;
     esac
 }

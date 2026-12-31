@@ -1,0 +1,61 @@
+use std::decimal::parse_u64;
+use std::json::element;
+
+pub fn u32_array(doc: &[u8], pos: usize, limit: usize) -> Option<Vec<u32>> {
+    if pos >= doc.len() || doc[pos] != 91 { return None; }
+    let mut words: Vec<u32> = vec_new();
+    let mut i = pos + 1;
+    while i < doc.len()
+        invariant words.len() <= limit
+        decreases doc.len() - i
+    {
+        if doc[i] == 93 { return Some(words); }
+        if words.len() >= limit { return None; }
+        let entry = element(&doc, i)?;
+        let n = parse_u64(&doc[i..entry.limit])?;
+        if n > 4294967295 { return None; }
+        let room = vec_try_reserve(&mut words, 1);
+        if !room { return None; }
+        vec_push(&mut words, n as u32);
+        if words.len() > limit { return None; }
+        i = entry.next;
+    }
+    None
+}
+
+pub fn sum_field(doc: &[u8], rows: &[usize], name: &[u8]) -> Option<u64> {
+    if rows.len() == 0 { return Some(0); }
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = std::json_object::index(&doc,rows[i])?;
+        let pos = std::json_object::get(&row,&name)?;
+        let value = std::json_value::unsigned(&doc,pos)?;
+        if value > u64::MAX - total { return None; }
+        total += value;
+    }
+    Some(total)
+}
+
+
+/// Compare every pair before returning the first unequal ordering. Validating
+/// both tails matters even when the very first element orders the arrays.
+pub fn compare_unsigned(doc: &[u8], left: usize, right: usize) -> Option<i32> {
+    if left >= doc.len() || right >= doc.len() { return None; }
+    let a = std::json_value::array_offsets(&doc,left)?;
+    let b = std::json_value::array_offsets(&doc,right)?;
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut order = 0i32;
+    for i in 0usize..n {
+        let x = if i < a.len() { std::json_value::unsigned(&doc,a[i])? } else { 0 };
+        let y = if i < b.len() { std::json_value::unsigned(&doc,b[i])? } else { 0 };
+        if order == 0 {
+            if i >= a.len() { order = -1; }
+            else if i >= b.len() { order = 1; }
+            else if x < y { order = -1; }
+            else if x > y { order = 1; }
+        }
+    }
+    if order < -1 || order > 1 { return None; }
+    Some(order)
+}

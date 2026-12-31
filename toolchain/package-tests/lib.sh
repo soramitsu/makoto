@@ -253,3 +253,14 @@ connect() { # BYTES PROGRAM ARGUMENT ...
     must test ! -s "$log/peer"
     note "the program ended with $status"
 }
+# The identity and digest of each goal of a package, in the order of the names.
+goals_of() { # PACKAGE
+    "$makotoc" --message-format json obligations "$1" > "$log/goals" 2>&1 || { echo "$0: no goals of $1" >&2; exit 1; }
+    sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)","kind":"obligation".*/\2 \1/p' "$log/goals" | sort
+}
+# The same from its lock, with the proof or `-`.
+entries() { # PACKAGE
+    awk '/^\[\[/ { on = $0 == "[[obligation]]"; if (on) n++ }
+        on && $2 == "=" { value[n, $1] = $3; gsub(/"/, "", value[n, $1]) }
+        END { for (i = 1; i <= n; i++) print value[i, "id"], value[i, "goal"], ((i, "proof") in value ? value[i, "proof"] : "-") }' "$1/Kamotsu.lock" | sort
+}

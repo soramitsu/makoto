@@ -1,0 +1,103 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn decimal_strings(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let rows = array_offsets(&doc,pos)?;
+    let mut width = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&doc,rows[i])?;
+        if i == 0 {
+            width = cells.len();
+        } else {
+            if width != cells.len() { return None; }
+            put(&mut out,b",");
+        }
+        put(&mut out,b"[");
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            let text = string(&doc,cells[j])?;
+            let digits = std::decimal_field::canonical(&text,text.len())?;
+            if !std::bytes::equal(&text,&digits) { return None; }
+            put(&mut out,&digits);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 || data.len() > doc.len()-pos { return None; }
+    Some(data)
+}
+
+pub fn unsigned_row(doc: &[u8], pos: usize, width: usize) -> Option<Vec<u64>> {
+    if pos >= doc.len() || width > doc.len()-pos { return None; }
+    let cells = array_offsets(&doc,pos)?;
+    if cells.len() != width { return None; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..width {
+        if i >= cells.len() { return None; }
+        let x = std::json_value::unsigned(&doc,cells[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,x);
+    }
+    if out.len() != width { return None; }
+    Some(out)
+}
+
+pub fn decimal_rows(text: &[u8], width: usize) -> Option<Vec<u8>> {
+    if width == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut start = 0usize;
+    while start < text.len()
+        decreases text.len()-start
+    {
+        let row = std::byte_fields::line(&text,start)?;
+        if start > 0 { put(&mut out,b","); }
+        start = row.next;
+        put(&mut out,b"[");
+        let mut offset = row.start;
+        for i in 0usize..width {
+            if i > 0 { put(&mut out,b","); }
+            let field = std::byte_fields::word(&text[0..row.end],offset)?;
+            if field.start > field.end || field.end > row.end { return None; }
+            let digits = std::decimal_field::canonical(&text[field.start..field.end],field.end-field.start)?;
+            put(&mut out,&digits);
+            offset = field.next;
+        }
+        match std::byte_fields::word(&text[0..row.end],offset) {
+            Some(_) => { return None; },
+            None => {},
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn nested_unsigned_sum(doc: &[u8], pos: usize) -> Option<u64> {
+    if pos >= doc.len() { return None; }
+    let rows = std::json_object::index(&doc,pos)?;
+    let mut total = 0u64;
+    for i in 0usize..rows.keys.len() {
+        if i >= rows.keys.len() { return None; }
+        let cells = std::json_object::index(&doc,rows.keys[i].value)?;
+        for j in 0usize..cells.keys.len() {
+            if j >= cells.keys.len() { return None; }
+            let count = std::json_value::unsigned(&doc,cells.keys[j].value)?;
+            if total > u64::MAX-count { return None; }
+            total += count;
+        }
+    }
+    Some(total)
+}

@@ -301,6 +301,12 @@ fn more_units_follow_a_curve_more_closely() uses alloc {
         let v = vv as i64; if v % 5 != 0 { let row = [v]; add(&mut x, &mut y, &row, v * v / 255); } }
     let mut path = model::empty();
     network::shallow(&x, &y, 1, 0, 255, &mut path);
+    let mut again = model::empty();
+    network::shallow(&x, &y, 1, 0, 255, &mut again);
+    assert model::count(&path) == 4 && model::count(&again) == 4;
+    for i in 0usize..4 {
+        assert model::size(&path, i) > 0 && equal(&path, i, &again, i);
+    }
     let mut line: Vec<u64> = vec_new();
     network::affine(&x, &y, 1, 0, 255, &mut line);
     let one = furthest(&path.cells[0..path.ends[0]]);
@@ -312,14 +318,18 @@ fn more_units_follow_a_curve_more_closely() uses alloc {
 fn equal_rows_need_no_unit() uses alloc {
     let mut x: Vec<u64> = vec_new();
     let mut y: Vec<u64> = vec_new();
+    let mut line: Vec<u64> = vec_new();
+    network::affine(&x, &y, 2, 0, 255, &mut line);
+    assert line.len() == 0;
     let row = [1i64, 2];
     for i in 0usize..4 { add(&mut x, &mut y, &row, 82); }
-    let mut line: Vec<u64> = vec_new();
     network::affine(&x, &y, 2, 0, 255, &mut line);
     let one = [1u64, 2];
     assert model::predict(&line, &one, 0, 255) == Some(82);
     let mut path = model::empty();
     network::shallow(&x, &y, 2, 0, 255, &mut path);
+    // Each requested width keeps its slot even when it has no model.
+    assert model::count(&path) == 4;
     for i in 0usize..model::count(&path) { assert model::size(&path, i) == 0; }
 }
 
@@ -340,6 +350,23 @@ fn extremes(d: usize, smallest: bool, x: &mut Vec<u64>, y: &mut Vec<u64>) uses a
     }
 }
 
+fn repeat_search(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &search::Search,
+                 trials: &[Trial], kept: &Models) uses alloc {
+    let mut again = search::start();
+    let mut models = model::empty();
+    let mut other: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut again, &mut other, &mut models);
+    assert again.training == s.training && again.validation == s.validation;
+    assert s.trial_ends.len() == again.trial_ends.len() && s.ranked_ends.len() == again.ranked_ends.len();
+    for i in 0usize..s.trial_ends.len() { assert s.trial_ends[i] == again.trial_ends[i]; }
+    for i in 0usize..s.ranked_ends.len() { assert s.ranked_ends[i] == again.ranked_ends[i]; }
+    assert s.ranked.len() == again.ranked.len() && trials.len() == other.len();
+    for i in 0usize..s.ranked.len() { assert s.ranked[i] == again.ranked[i]; }
+    for i in 0usize..trials.len() { assert same_trial(trials[i], other[i]); }
+    assert model::count(&kept) == model::count(&models);
+    for i in 0usize..model::count(&kept) { assert equal(&kept, i, &models, i); }
+}
+
 #[test]
 fn the_largest_of_three_needs_a_second_layer() uses alloc {
     let mut x: Vec<u64> = vec_new();
@@ -357,6 +384,7 @@ fn the_largest_of_three_needs_a_second_layer() uses alloc {
     // The second unit reads the first, and the output reads the second.
     assert cell(&kept, best, 0) == model::DEEP && cell(&kept, best, 3) == 2;
     assert cell(&kept, best, 5 + 4) != 0 && cell(&kept, best, 5 + 5 + 4 + 1 + 3) != 0;
+    repeat_search(&x, &y, &b, &c, &s, &trials, &kept);
     let c2 = [0i64, 1, 0, 0, 64, 127, 128, 254, 255];
     for ii in 0usize..4096 {
         let i = ii as i64;
@@ -379,13 +407,17 @@ fn times(text: &[u8], word: &[u8]) -> usize {
     out
 }
 
-fn written(m: &[u64], b: &Box) -> Option<Vec<u8>> uses alloc {
+fn prefixed(m: &[u64], b: &Box, prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
     let p = write::plan(&m, &b);
     if !p.fits { return None; }
     let names = search::plain(b.count);
     let mut out = std::byte_writer::writer();
-    write::code(&mut out, &m, &names, &b, &p, b"v");
+    write::code(&mut out, &m, &names, &b, &p, &prefix);
     std::byte_writer::finish(out)
+}
+
+fn written(m: &[u64], b: &Box) -> Option<Vec<u8>> uses alloc {
+    prefixed(&m, &b, b"v")
 }
 
 fn compares(m: &[u64], b: &Box) -> usize uses alloc {
@@ -408,7 +440,17 @@ fn depth_follows_the_number_of_comparisons() uses alloc {
         search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
         let best = s.ranked[0];
         assert trials[best].capacity == d - 1;
-        assert compares(&kept.cells[model::first(&kept, best)..kept.ends[best]], &b) == d - 1;
+        let code = written(&kept.cells[model::first(&kept, best)..kept.ends[best]], &b);
+        match code {
+            Some(text) => {
+                // A minimum replaces the accumulator when it is greater
+                // than the next input. A maximum uses the opposite guard.
+                assert times(&text, b"if ") == d - 1 && times(&text, b"raw") == 0;
+                if k == 0 { assert times(&text, b"if vt > x") == d - 1; }
+                else { assert times(&text, b"if vt < x") == d - 1; }
+            },
+            None => { assert false; },
+        }
     }
 }
 
@@ -438,15 +480,27 @@ fn later_layers_read_earlier_ones_within_range() uses alloc {
     let one = model::listed(&folded);
     let b = same_range(1, -128, 127, -128, 127);
     assert model::complete(&one, 1) && write::plan(&one, &b).fits;
+    let emitted = prefixed(&one, &b, b"unit");
+    match emitted {
+        Some(code) => { assert times(&code, b"unith0") > 0; },
+        None => { assert false; },
+    }
     for vv in 0usize..256 {
         let v = vv as i64 - 128;
         let row = [bits(v)];
         assert model::predict(&one, &row, -128, 127) == Some(-(size(v) / 3));
     }
     assert !model::complete(&one[0..17], 1);
+    // A fourth weight on the last unit would refer to that unit itself.
+    let mut extra = model::listed(&folded);
+    assert vec_try_reserve(&mut extra, 1);
+    vec_push(&mut extra, 2u64);
+    let zero = [0u64];
+    assert model::predict(&extra, &zero, -128, 127) == None;
+    let malformed = prefixed(&extra, &b, b"unit");
+    match malformed { Some(_) => { assert false; }, None => {}, }
     let mut wide = model::listed(&folded);
     wide[17] = bits(9223372036854775807);
-    let zero = [0u64];
     let two = [bits(-2)];
     assert model::predict(&wide, &zero, -128, 127) == Some(0);
     assert model::predict(&wide, &two, -128, 127) == None;
@@ -1002,17 +1056,7 @@ fn the_goal_decides_between_a_constant_and_a_step() uses alloc {
             assert tree;
         } else { assert cell(&kept, best, 0) == model::CONSTANT && cell(&kept, best, 1) == 6; }
         if goal == search::LATENCY {
-            let mut again = search::start();
-            let mut models = model::empty();
-            let mut other: Vec<Trial> = vec_new();
-            search::run(&x, &y, &b, &c, &mut again, &mut other, &mut models);
-            assert again.training == s.training && again.validation == s.validation;
-            assert s.ranked.len() == again.ranked.len() && trials.len() == other.len();
-            assert model::count(&kept) == model::count(&models);
-            for i in 0usize..s.ranked.len() { assert s.ranked[i] == again.ranked[i]; }
-            for i in 0usize..trials.len() {
-                assert same_trial(trials[i], other[i]) && equal(&kept, i, &models, i);
-            }
+            repeat_search(&x, &y, &b, &c, &s, &trials, &kept);
         }
     }
 }

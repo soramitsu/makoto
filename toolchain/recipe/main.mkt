@@ -5,6 +5,10 @@
 //   native-recipe measure KIND NEEDS        the recipe and its inputs
 //   native-recipe build KIND NEEDS OUT < FILE.c
 //   native-recipe elf MACHINE < PROGRAM     what a Linux release refuses
+//   native-recipe windows NEEDS TARGET [OUT < FILE.c]
+//                                           a Windows recipe, or its program
+//                                           from C that was not screened, on
+//                                           each host with LLVM
 // KIND is plain, checked, address, thread or release. NEEDS is a sum of
 // 1 runtime, 2 TLS, 4 cryptography and 8 BLS signing. The program carries the
 // files of recipe/archive.sh.
@@ -94,6 +98,37 @@ fn ready(kind: &[u8], needs: u64, carried: &Object, list: &mut Diagnostics) -> R
     Ready { good: good, d: d, r: r, h: h }
 }
 
+fn show_made(made: &rc_macos::Artifact) uses alloc,io {
+    if !made.good { return; }
+    print_bytes(&made.path);
+    println();
+    print_bytes(&made.digest);
+    println();
+    print_bytes(&made.generated_c);
+    println();
+}
+
+// TARGET is 3 for ARM64 and 4 for x86-64.
+fn windows(carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let needs = number(2);
+    let target = number(3) as usize;
+    let mut d = cert_value::new();
+    let r = rc_windows::measure(&mut d,target,&carried,&mut list);
+    if r == NONE { return false; }
+    if needs != 0 {
+        let h = rc_host::empty(&mut d);
+        let mut record: Vec<u8> = vec_new();
+        if !rc_host::extend(&mut d,h,needs,&mut list) || !rc_windows::inventory(&mut d,h,needs,&carried,&mut list) { return false; }
+        if !rc_windows::attach_on(&mut d,r,h,target,&carried,&mut record,&mut list) { return false; }
+    }
+    let out = argument(4);
+    if out.len() == 0 { print_node(&d,r); return true; }
+    let source = input();
+    let made = rc_windows::unscreened(&d,r,&source,&carried,&out,&mut list);
+    show_made(&made);
+    made.good
+}
+
 fn main() uses alloc,env,fs,io,time {
     let command = argument(1);
     let mut list = diag::diagnostics();
@@ -103,6 +138,7 @@ fn main() uses alloc,env,fs,io,time {
     let mut problem: Vec<u8> = vec_new();
     let carried = rc_archive::load(&mut problem);
     if problem.len() > 0 { print_bytes(&problem); println(); let _end = host_calls::sys_exit(1); }
+    if is(&command,b"windows") { let good = windows(&carried,&mut list); finish(&list,good); return; }
     let kind = argument(2);
     let needs = number(3);
     if is(&command,b"provider") {
@@ -130,6 +166,6 @@ fn main() uses alloc,env,fs,io,time {
     let out = argument(4);
     let sanitizer = if is(&kind,b"address") { rc_macos::ADDRESS } else if is(&kind,b"thread") { rc_macos::THREAD } else { rc_macos::NO_SANITIZER };
     let made = rc_native::build(&m.d,m.r,m.h,needs,true,&source,&carried,&out,sanitizer,&mut list);
-    if made.good { print_bytes(&made.path); println(); print_bytes(&made.digest); println(); print_bytes(&made.generated_c); println(); }
+    show_made(&made);
     finish(&list,made.good);
 }

@@ -1,0 +1,59 @@
+/// Emit a byte-oriented unified diff with the given number of context
+/// lines. Preserve LF, CR and CRLF terminators, including a missing final
+/// terminator. Equal inputs give an empty diff. Header names must not
+/// contain CR or LF. Allocation failure returns None.
+///
+/// Use longest contiguous matching blocks, preferring earlier left then
+/// right starts. For a second input of at least 200 lines, occurrences
+/// above floor(lines / 100) + 1 may extend a match but cannot anchor it.
+/// This matches the default grouping used by difflib.unified_diff.
+pub fn unified(before: &[u8], after: &[u8], old_name: &[u8], new_name: &[u8], context: usize)
+    -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(out) => out.len() == 0 || out.len() >= 10, None => true, };
+
+example unified(b"",b"",b"a",b"b",3) admits Some([]);
+example unified(b"same",b"same",b"a",b"b",0) admits Some([]);
+example unified(b"one\n",b"two\n",b"a",b"b",3)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,49,32,43,49,32,64,
+        64,10,45,111,110,101,10,43,116,119,111,10]);
+example unified(b"",b"1\n2\n",b"a",b"b",0)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,48,44,48,32,43,49,
+        44,50,32,64,64,10,43,49,10,43,50,10]);
+example unified(b"x\ny\n",b"x\n",b"a",b"b",0)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,50,32,43,49,44,48,
+        32,64,64,10,45,121,10]);
+example unified(b"a\r\nb\r",b"a\r\nc\r",b"a",b"b",1)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,49,44,50,32,43,49,
+        44,50,32,64,64,10,32,97,13,10,45,98,13,43,99,13]);
+example unified(b"x",b"y",b"",b"",0)
+    admits Some([45,45,45,32,10,43,43,43,32,10,64,64,32,45,49,32,43,49,32,64,64,10,
+        45,120,43,121]);
+example unified(b"x\ny\n",b"y\nx\n",b"a",b"b",0)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,48,44,48,32,43,49,
+        32,64,64,10,43,121,10,64,64,32,45,50,32,43,50,44,48,32,64,64,10,45,
+        121,10]);
+example unified(b"1\n2\n3\n4\n",b"A\n2\n3\nB\n",b"a",b"b",1)
+    admits Some([45,45,45,32,97,10,43,43,43,32,98,10,64,64,32,45,49,44,52,32,43,49,
+        44,52,32,64,64,10,45,49,10,43,65,10,32,50,10,32,51,10,45,52,10,43,
+        66,10]);
+example unified(b"a\n",b"b\n",b"a\r",b"b",0) admits None;
+example unified(b"",b"",b"a",b"b\n",3) admits None;
+example unified(b"1",b"2",b"a",b"b",0) forbids Some([0]);
+
+/// Emit unified hunks for a region of a larger file, without file headers.
+/// Each offset counts preceding lines in its respective file. Region
+/// boundaries limit context. Reject coordinates that overflow usize.
+pub fn unified_hunks(before: &[u8], after: &[u8], context: usize,
+                     old_offset: usize, new_offset: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(out) => out.len() == 0 || out.len() >= 10, None => true, };
+
+example unified_hunks(b"same",b"same",3,5,7) admits Some([]);
+example unified_hunks(b"A\n",b"B\n",3,12,16)
+    admits Some([64,64,32,45,49,51,32,43,49,55,32,64,64,10,45,65,10,43,66,10]);
+example unified_hunks(b"",b"B\n",0,5,7)
+    admits Some([64,64,32,45,53,44,48,32,43,56,32,64,64,10,43,66,10]);
+example unified_hunks(b"A\n",b"",0,5,7)
+    admits Some([64,64,32,45,54,32,43,55,44,48,32,64,64,10,45,65,10]);
+example unified_hunks(b"a",b"b",1,usize::MAX,0) admits None;
+example unified_hunks(b"a",b"b",1,0,usize::MAX) admits None;
+example unified_hunks(b"a",b"b",1,0,0) forbids Some([0]);

@@ -64,6 +64,14 @@ hosted() {
     sed -E 's/("?kernel_digest"?[: ]+)"sha256:[0-9a-f]{64}"/\1"KERNEL"/' "$log/$step.out" > "$log/hosted"
     mv "$log/hosted" "$log/$step.out"
 }
+# After `timed=yes` the times of this host choose the function, so the reports
+# are left out here, and with a replay also the number of its goals. The part
+# looks at the files of the reports.
+choices() { # [KIND]
+    [ -n "${timed:-}" ] || return 0
+    grep -vE "\"kind\":\"(equivalence|latency|synthesis${1:+|$1})\"" "$log/$step.out" > "$log/chosen" || :
+    mv "$log/chosen" "$log/$step.out"
+}
 # Run in PACKAGE: learn ACTION for the inputs of DOMAIN.
 learn() { # PACKAGE ACTION DOMAIN MODE OUT ARGUMENT ...
     learn_in=$1 action=$2 domain=$3 mode=$4 out=$5
@@ -72,6 +80,7 @@ learn() { # PACKAGE ACTION DOMAIN MODE OUT ARGUMENT ...
     json learn "$action" --item step::exact --as step::preview --prove-equivalent "$domain" --equivalence "$mode" --out "$out" "$@"
     cd "$work"
     cp "$log/$step.out" said
+    choices
     brief
     hosted
 }
@@ -81,6 +90,7 @@ replay() { # PACKAGE ARGUMENT ...
     json learn --check-equivalence "$@"
     cd "$work"
     cp "$log/$step.out" said
+    choices witness-cache
     brief
     hosted
 }
@@ -90,3 +100,6 @@ refuses() { must test "$status" != 0; must grep -q '"code":"K0603"' said; }
 without_lean() { must grep -q W0001 said; }
 # The report has these members, given one in a line.
 states() { while read -r member; do must grep -qxF ".$member" "$1"; done; }
+# A member of a file, and all members below a path without the path.
+value() { PLACE=".$2 " awk 'index($0, ENVIRON["PLACE"]) == 1 { print substr($0, length(ENVIRON["PLACE"]) + 1) }' "$1"; }
+below() { PLACE=".$2" awk 'index($0, ENVIRON["PLACE"]) == 1 { print substr($0, length(ENVIRON["PLACE"]) + 1) }' "$1"; }

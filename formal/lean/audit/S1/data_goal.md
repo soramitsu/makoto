@@ -588,7 +588,7 @@ against Ukehi and separately records the static check and a bounded run of
 
 ```sh
 sh formal/lean/audit/S1/real_goals.sh --work /path/to/new/folder \
-  --suite acceptance --makotoc target/release/makotoc --print-controls
+  --suite acceptance --makotoc target/makoto/bin/makotoc --print-controls
 ```
 
 | Package | Bodies matching Ukehi | Matching obligations | `Calls.accepts handed` | Entry result |

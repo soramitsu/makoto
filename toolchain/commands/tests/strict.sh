@@ -1,5 +1,6 @@
 # `check --strict-dependencies`, and what `check` refuses in a package that
-# opted in. The graphs are those of crates/kamotsu/tests/declared_references.rs.
+# opted in. The graphs are those of the Rust tests for declared
+# references at revision 48cecfbf.
 . "$tests/lib.sh"
 # A program when MODULE is -, and otherwise a library. NAME=public makes a
 # dependency public. The sources are written separately.

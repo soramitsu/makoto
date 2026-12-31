@@ -252,6 +252,18 @@ constructs a direct return and an immediate hit from an empty head
 memo on a closed, nonzero SORT. It also derives decoder correctness
 after the write and the two judgments for the input term.
 
+[KzSound](../toolchain/reciprocity/meta/invert-k-sound.goal) covers
+projected recursive `head` calls on cache hits, direct returns and
+LET misses. It derives reachability, declarative equality and equal
+interpretations using the original and returned heaps.
+[JzSound](../toolchain/reciprocity/meta/invert-j-sound.proof) discharges
+the recursive head hypothesis by induction.
+[KzOpens](../toolchain/reciprocity/meta/invert-k-opens.proof) supplies
+its opening premise by induction over the open arm of `replace`.
+The proof carries handles across both children and uses the returned
+base for the cache write. [KzExample](../toolchain/reciprocity/meta/invert-k-example.goal)
+constructs the bound-zero case from row observations and budget.
+
 The first open steps are constructing `HkMain` with the
 [registration trace](../toolchain/reciprocity/meta/invert-h-adapt.proof),
 subsequent [bucket log](../toolchain/reciprocity/meta/invert-e-log.proof)
@@ -264,8 +276,10 @@ memory, the parser, synthesis and sort traces of each
 [`HzCall`](../toolchain/reciprocity/meta/invert-h-register.proof),
 and the transitions of `declaration` at the generated
 call sites. Prove the syntax premise on a hit, the input tag and
-bucket preservation on a direct miss, and the behavior of the
-recursive LET and APP arms. Connect executed reads to the same vector throughout
+bucket preservation on a direct miss, and construct the `KzSound`
+execution trees and their heap, quotation and node allocation
+premises. Cover APP misses and the closing path through `replace`.
+Connect executed reads to the same vector throughout
 registration and command processing. Connect the production C
 execution to the [projected commands](../toolchain/reciprocity/meta/invert-c-machine.proof)
 and cover the remaining dispatch arms. Prove the raw arena layout,
@@ -292,7 +306,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,086 theorems with 1,896
+Normal and sanitizer replay each checked 3,145 theorems with 1,955
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -331,8 +345,12 @@ the full positive input and checked 72 proof mutations with their
 dependencies. The reader refused 35 C edits. Ten operand changes
 failed at `HzCode` on the complete projection-stage input. Five more
 tests changed only the required level, command endpoints, typing
-and membership on the full final input. The staged total is 1,408
-per build.
+and membership on the full head and sort input. Recursive head and
+replacement added 122 proof mutations replayed with their dependencies,
+69 reader refusals and 21 projected operand changes. All 45 prior
+generated head controls were repeated. Six more controls changed
+only required conclusions on the complete input. The staged total
+is 1,626 per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -340,7 +358,7 @@ replayed all derivations and required conclusions, the 28 logic
 controls, 64 earlier primitive reader cases and 61 new refusals.
 The other earlier refusals were checked at their respective stages.
 Rerunning the source and generated C readers in both builds produced
-the same 4,315,199-byte input. A separately rebuilt normal checker
+the same 4,465,780-byte input. A separately rebuilt normal checker
 accepted that input too. For the head and sort stages, rebuilding the
 dependent kernel from the hash-checked snapshot reproduced the
 earlier generated C in both builds.
@@ -38426,9 +38444,23 @@ entry proofs also passed. Their 68 archived modules per architecture
 reproduced the counts in the table above and both status sequences
 matched the local sweep.
 
-The `refine.py pair-sweep` command below runs the audit automatically
-with `--core-runner`. To run it alone use
-`target/windows-pair-audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
+With `--core-runner`, `refine.py pair-sweep` uses `makotoc emit-core` to
+export all ten programs afresh. The
+[Makoto interpreter audit](../formal/native/windows/pair_audit/main.mkt)
+checks each Core digest against the refinement report before running the
+program. On each target the frozen exporter replayed 428 obligations and
+the interpreter ran 131,858 cases. All 65,793 `pair` status bytes matched
+the archived sequence.
+
+To repeat just the interpreter check, use the report and Core files saved
+by the refinement step. The full sweep compares these status bytes with
+the compiled Lean model and saves the agreed sequence in `pair.status`
+under the proof directory.
+
+```sh
+proofs=target/windows-proofs/x86_64
+target/windows-tools/pair-audit --suite "$proofs/results.json" "$proofs/core" > pair.status
+```
 
 The [comparison](../formal/native/windows/compare_targets.py) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout
@@ -38481,24 +38513,38 @@ byte literal and projected program. Lean rejected all ten serialization
 equalities and all ten executable-program equalities. These checks use the
 Core shared by both targets. CI builds the proofs from fresh directories.
 
-To reproduce, append `--proof-inputs target/windows-inputs/x86_64` to the release
-gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host build
-`kamotsu` and `makotoc` as described in the [toolchain guide](../toolchain/README.md) and the audit with
-`sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-pair-audit`,
-put the pinned Lean tools on PATH and run `export KAMOTSU="$PWD/target/makoto/bin/kamotsu"`.
-Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/makoto/bin/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
-on a trusted local export. For the input sweep run
-`python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --makotoc target/makoto/bin/makotoc --core-runner target/windows-pair-audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
-For the stdout and diagnostic tables run
-`python3 -B formal/native/windows/refine.py writes x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
-and
-`python3 -B formal/native/windows/refine.py diagnostics x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
-Repeat all four commands replacing `x86_64` with `aarch64`.
-Run `python3 -B formal/native/windows/compare_targets.py target/windows-proofs --inputs target/windows-inputs --unsigned`
-to compare all ten Core identities and observations and check the archived
-sources, theorem inventories and release digests for both sets of tables.
-Compare the two complete status sequences with
-`cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status`.
+To reproduce the audit with trusted local exports, append
+`--proof-inputs target/windows-inputs/x86_64` to the release gate command
+on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host,
+follow the [Windows setup instructions](../formal/native/windows/README.md#reproduce-locally)
+to prepare the pinned Lean tools and the matching `KAMOTSU` and `MAKOTOC`
+executables. Build the interpreter once with
+`sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-tools/pair-audit`.
+
+Run the entry proofs, input sweep and both schedule checks in fresh proof
+directories. The final comparison checks all ten Core identities, recorded
+observations, archived sources, theorem inventories and release digests.
+
+```sh
+set -eu
+for arch in x86_64 aarch64; do
+  inputs="target/windows-inputs/$arch"
+  proofs="target/windows-proofs/$arch"
+  python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
+    --kamotsu "$KAMOTSU" --makotoc "$MAKOTOC" --inputs "$inputs" --output "$proofs"
+  python3 -B formal/native/windows/refine.py pair-sweep "$arch" "$inputs/pair.exe" \
+    --makotoc "$MAKOTOC" --core-runner target/windows-tools/pair-audit \
+    --statuses "$proofs/pair.status" --report "$proofs/results.json"
+  for schedule in writes diagnostics; do
+    python3 -B formal/native/windows/refine.py "$schedule" "$arch" --inputs "$inputs" \
+      --report "$proofs/results.json" --output "$proofs/$schedule"
+  done
+done
+python3 -B formal/native/windows/compare_targets.py target/windows-proofs \
+  --inputs target/windows-inputs --unsigned
+cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
+```
+
 [Hosted verification](../formal/native/windows/README.md#authenticate-a-hosted-run)
 checks an attested manifest on the trusted branch. The workflow archives
 all Lean sources and per-image digests.
@@ -38523,8 +38569,7 @@ Each `*_certified` theorem combines that result with validation of the
 linked PE entry for the same canonical Core. The schedule jobs require
 all ten results per architecture and reject five contract mutations.
 
-After the local `refine.py` step above, keep `KAMOTSU` set to the same
-paired build with `export KAMOTSU="$PWD/target/debug/kamotsu"`. Run
+Keep `KAMOTSU` set to the same executable used for entry refinement. Run
 `python3 -B formal/native/windows/refine.py contracts x86_64 --unsigned --mutations --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64`
 and repeat for `aarch64`. The schedule and comparison commands above
 check the combined results. Hosted exports require the run identity

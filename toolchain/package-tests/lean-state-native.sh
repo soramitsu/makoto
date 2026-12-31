@@ -19,11 +19,9 @@ END
     must test "$(PREFIX=".$2equivalence.mutable_parameters[" awk 'index($0, ENVIRON["PREFIX"]) == 1' "$1" | wc -l | tr -d ' ')" = 1
     must test "$(PREFIX=".$2equivalence.lean.source_digest \"sha256:" awk 'index($0, ENVIRON["PREFIX"]) == 1 && length($NF) == 73' "$1" | wc -l | tr -d ' ')" = 1
 }
-# A member of a file, and all members below a path without the path.
-value() { PLACE=".$2 " awk 'index($0, ENVIRON["PLACE"]) == 1 { print substr($0, length(ENVIRON["PLACE"]) + 1) }' "$1"; }
-below() { PLACE=".$2" awk 'index($0, ENVIRON["PLACE"]) == 1 { print substr($0, length(ENVIRON["PLACE"]) + 1) }' "$1"; }
 learn source --compare all lean-full-state ../plain
 proved
+timed=yes
 # shellcheck disable=SC2086
 learn source --compare all lean-full-state ../tuned $native
 proved

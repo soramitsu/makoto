@@ -7,6 +7,7 @@ use fr_core::place_of;
 use fr_core::size;
 use fr_flow::Graph;
 use fr_state::Env;
+use fr_state::cell;
 use fr_state::err;
 use fr_state::fail;
 use fr_state::h;
@@ -122,19 +123,42 @@ fn holds(e: &Env, m: usize, file: usize) -> bool {
 
 // ---- Modules ---------------------------------------------------------------
 
-pub fn modules(e: &mut Env) uses alloc {
+// Dependencies can be discovered in any order. Link the distinct MAP_EDGE
+// rows by source so we can emit each vertex's edges together. cycles sorts
+// the components and their members, so target order does not affect reports.
+fn module_graph(e: &Env) -> Graph uses alloc {
     let n = e.mods.len();
+    let mut heads: Vec<usize> = vec_new();
+    let mut edges: Vec<usize> = vec_new(); // previous end, target
+    while heads.len() < n { cell(&mut heads, 0); }
+    let mut r = fr_state::next(&e, fr_state::MAP_EDGE, 0);
+    while r != 0 {
+        let from = fr_state::key(&e, r, 0);
+        let to = fr_state::key(&e, r, 1);
+        if from < n && to < n && fr_state::key(&e, r, 2) == 0 {
+            cell(&mut edges, heads[from]);
+            cell(&mut edges, to);
+            heads[from] = edges.len();
+        }
+        r = fr_state::next(&e, fr_state::MAP_EDGE, r);
+    }
     let mut g = fr_flow::graph();
     let mut a = 0usize;
     while a < n {
         fr_flow::begin(&mut g);
-        let mut b = 0usize;
-        while b < n {
-            if fr_state::find(&e, fr_state::MAP_EDGE, a, b, 0) != 0 { fr_flow::edge(&mut g, b); }
-            b += 1;
+        let mut end = heads[a];
+        while end != 0 {
+            fr_flow::edge(&mut g, edges[end - 1]);
+            end = edges[end - 2];
         }
         a += 1;
     }
+    g
+}
+
+pub fn modules(e: &mut Env) uses alloc {
+    if e.mods.len() < 2 { return; }
+    let g = module_graph(&e);
     let found = fr_flow::cycles(&g);
     let mut i = 0usize;
     while i < found.len() {
@@ -151,17 +175,14 @@ pub fn modules(e: &mut Env) uses alloc {
         i = last + 1;
     }
 }
-// The first edge inside a cycle, by its ends.
+// Every member of a nontrivial component has an edge within it. The first
+// such edge by its ends therefore starts at the smallest member.
 fn first_use(e: &Env, members: &[usize]) -> Span {
-    let mut i = 0usize;
-    while i < members.len() {
-        let mut j = 0usize;
-        while j < members.len() {
-            let s = fr_state::find(&e, fr_state::MAP_EDGE, members[i], members[j], 0);
-            if s != 0 { return h_span(&e, s - 1, 0); }
-            j += 1;
-        }
-        i += 1;
+    let mut j = 0usize;
+    while j < members.len() {
+        let s = fr_state::find(&e, fr_state::MAP_EDGE, members[0], members[j], 0);
+        if s != 0 { return h_span(&e, s - 1, 0); }
+        j += 1;
     }
     diag::generated()
 }

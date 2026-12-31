@@ -1,0 +1,158 @@
+/// A small append-only table of JSON values. IDs start at zero and
+/// remain stable. Identity compares compact bytes, including original
+/// number and escape spellings and object member order. Arrays expose
+/// child IDs. All other values, including objects, are leaves.
+///
+/// Each entry retains its complete encoding. Lookup uses binary search,
+/// insertion may move a linear number of IDs. Use separate tables for
+/// independent documents. An allocation failure may leave new child
+/// entries, but no previously issued ID is reused.
+pub struct Table {
+    values: Vec<Vec<u8>>,
+    children: Vec<Vec<usize>>,
+    order: Vec<usize>,
+}
+
+pub fn table() -> Table uses alloc
+    ensures result.values.len() == 0 && result.children.len() == 0 && result.order.len() == 0;
+
+pub fn size(t: &Table) -> usize
+    ensures result == t.values.len();
+
+/// Find an exact compact encoding. No normalization is performed.
+pub fn locate(t: &Table, key: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Copy the complete compact encoding at id.
+pub fn encoded(t: &Table, id: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => id < t.values.len() && bytes.len() == t.values[id].len(), None => true, };
+
+/// Cache scalar text by ID for repeated reads of a loaded table. Strings
+/// decode to UTF-8. Other scalars retain their compact spelling. Arrays
+/// and objects have empty slots, avoiding copies of their entire subtrees.
+/// Use encoded to distinguish empty strings, containers and scalar types.
+pub fn scalar_texts(t: &Table) -> Option<Vec<Vec<u8>>> uses alloc
+    ensures match result { Some(rows) => rows.len() == t.values.len(), None => true, };
+
+/// Return the array arity. A leaf or an invalid ID has no arity.
+pub fn length(t: &Table, id: usize) -> Option<usize>
+    ensures match result { Some(k) => id < t.values.len() && id < t.children.len() && k == t.children[id].len(), None => true, };
+
+/// Child IDs precede their parent. A leaf and a missing index return None.
+pub fn get(t: &Table, id: usize, index: usize) -> Option<usize>
+    ensures match result { Some(k) => k < id && id < t.values.len(), None => true, };
+
+/// Compare the decoded first string of an array to a UTF-8 name.
+pub fn has_tag(t: &Table, id: usize, tag: &[u8]) -> bool uses alloc
+    ensures result ==> id < t.values.len();
+
+/// Validate and compact one JSON document. Intern each element of
+/// every array before its parent, up to 256 levels of traversal.
+pub fn load(t: &mut Table, raw: &[u8]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Intern a UTF-8 string using ASCII JSON escaping.
+pub fn text(t: &mut Table, bytes: &[u8]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Intern an arbitrary precision decimal integer.
+pub fn integer(t: &mut Table, n: BigInt) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Form an array of existing entries, preserving order and repetitions.
+pub fn array(t: &mut Table, items: &[usize]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Prepend a UTF-8 string tag to the given argument IDs.
+pub fn tagged(t: &mut Table, name: &[u8], args: &[usize]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+/// Follow zero-based array indices from root. An empty path selects
+/// root itself. A missing child or invalid root returns None.
+pub fn at_path(t: &Table, root: usize, path: &[usize]) -> Option<usize>
+    ensures match result {
+        Some(i) => i <= root && i < t.values.len() && root < t.values.len(),
+        None => true,
+    };
+
+/// Replace one occurrence in a nested array. Intern the rebuilt ancestors
+/// and return the new root ID. Existing IDs keep their original values.
+/// An empty path returns replacement when both IDs exist.
+pub fn replace_path(t: &mut Table, root: usize, path: &[usize], replacement: usize)
+    -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.values.len(), None => true, };
+
+example table() admits Table { values: [], children: [], order: [] };
+example table() forbids Table { values: [], children: [], order: [0] };
+example size(Table { values: [[49]], children: [[]], order: [0] }) == 1;
+example size(Table { values: [], children: [], order: [] }) != 1;
+example locate(Table { values: [[50],[49]], children: [[],[]], order: [1,0] }, b"1") admits Some(1);
+example locate(Table { values: [[50],[49]], children: [[],[]], order: [1,0] }, b"3") admits None;
+example locate(Table { values: [], children: [], order: [] }, b"0") forbids Some(0);
+example encoded(Table { values: [[49]], children: [[]], order: [0] }, 0) admits Some([49]);
+example encoded(Table { values: [], children: [], order: [] }, 0) forbids Some([]);
+example scalar_texts(Table { values: [], children: [], order: [] }) admits Some([]);
+example scalar_texts(Table { values: [[34,92,117,48,48,101,57,34],[45,49],[91,93],[123,125]],
+    children: [[],[],[],[]], order: [0,1,2,3] }) admits Some([[195,169],[45,49],[],[]]);
+example scalar_texts(Table { values: [[34,34],[116,114,117,101],[110,117,108,108]],
+    children: [[],[],[]], order: [0,2,1] }) admits Some([[],[116,114,117,101],[110,117,108,108]]);
+example scalar_texts(Table { values: [[]], children: [[]], order: [0] }) admits None;
+example scalar_texts(Table { values: [[34,92,113,34]], children: [[]], order: [0] }) admits None;
+example scalar_texts(Table { values: [[34,120,34]], children: [[]], order: [0] }) forbids Some([]);
+example length(Table { values: [[49]], children: [[]], order: [0] }, 0) admits None;
+example length(Table { values: [[91,93]], children: [[]], order: [0] }, 0) admits Some(0);
+example length(Table { values: [], children: [], order: [] }, 0) forbids Some(0);
+example get(Table { values: [[49],[91,49,93]], children: [[],[0]], order: [0,1] }, 1, 0) admits Some(0);
+example get(Table { values: [[49],[91,49,93]], children: [[],[0]], order: [0,1] }, 1, 1) admits None;
+example get(Table { values: [[49],[91,49,93]], children: [[],[0]], order: [0,1] }, 1, 0) forbids Some(1);
+example has_tag(Table { values: [[34,120,34],[91,34,120,34,93]], children: [[],[0]], order: [0,1] }, 1, b"x") == true;
+example has_tag(Table { values: [], children: [], order: [] }, 0, b"x") != true;
+example load(Table { values: [], children: [], order: [] }
+    => Table { values: [[49],[91,49,44,49,93]], children: [[],[0,0]], order: [0,1] }, b"[1, 1]") admits Some(1);
+example load(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, b"[1,]") admits None;
+example load(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, b"") forbids Some(0);
+example text(Table { values: [], children: [], order: [] }
+    => Table { values: [[34,97,34]], children: [[]], order: [0] }, b"a") admits Some(0);
+example text(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, [255]) admits None;
+example text(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, b"a") forbids Some(0);
+example integer(Table { values: [], children: [], order: [] }
+    => Table { values: [[45,49]], children: [[]], order: [0] }, -1) admits Some(0);
+example integer(Table { values: [[49]], children: [[]], order: [0] }
+    => Table { values: [[49]], children: [[]], order: [0] }, 1) admits Some(0);
+example integer(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, 1) forbids Some(0);
+example array(Table { values: [[49]], children: [[]], order: [0] }
+    => Table { values: [[49],[91,49,93]], children: [[],[0]], order: [0,1] }, [0]) admits Some(1);
+example array(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, [0]) admits None;
+example array(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, []) forbids Some(0);
+example tagged(Table { values: [], children: [], order: [] }
+    => Table { values: [[34,120,34],[91,34,120,34,93]], children: [[],[0]], order: [0,1] }, b"x", []) admits Some(1);
+example tagged(Table { values: [[49]], children: [[]], order: [0] }
+    => Table { values: [[49],[34,120,34],[91,34,120,34,44,49,93]], children: [[],[],[1,0]], order: [1,0,2] }, b"x", [0]) admits Some(2);
+example tagged(Table { values: [], children: [], order: [] }
+    => Table { values: [], children: [], order: [] }, b"x", []) forbids Some(0);
+example at_path(Table { values:[[49],[91,49,93]], children:[[],[0]], order:[0,1] },1,[0]) admits Some(0);
+example at_path(Table { values:[[49]], children:[[]], order:[0] },0,[]) admits Some(0);
+example at_path(Table { values:[[49]], children:[[]], order:[0] },0,[0]) admits None;
+example at_path(Table { values:[], children:[], order:[] },0,[]) forbids Some(0);
+example replace_path(Table {
+    values:[[49],[50],[91,49,93],[91,91,49,93,93]], children:[[],[],[0],[2]], order:[0,1,2,3]
+} => Table {
+    values:[[49],[50],[91,49,93],[91,91,49,93,93],[91,50,93],[91,91,50,93,93]],
+    children:[[],[],[0],[2],[1],[4]], order:[0,1,2,4,3,5]
+},3,[0,0],1) admits Some(5);
+example replace_path(Table { values:[[49],[50],[91,49,44,49,93]], children:[[],[],[0,0]], order:[0,1,2] }
+    => Table { values:[[49],[50],[91,49,44,49,93],[91,50,44,49,93]], children:[[],[],[0,0],[1,0]], order:[0,1,2,3] },
+    2,[0],1) admits Some(3);
+example replace_path(Table { values:[[49],[50]], children:[[],[]], order:[0,1] }
+    => Table { values:[[49],[50]], children:[[],[]], order:[0,1] },0,[],1) admits Some(1);
+example replace_path(Table { values:[[49]], children:[[]], order:[0] }
+    => Table { values:[[49]], children:[[]], order:[0] },0,[0],0) admits None;
+example replace_path(Table { values:[], children:[], order:[] }
+    => Table { values:[], children:[], order:[] },0,[],0) forbids Some(0);

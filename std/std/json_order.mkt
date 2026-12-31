@@ -1,0 +1,128 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_object::unique_names;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+
+fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || pos >= d.len() { return None; }
+    if d[pos] == 123 {
+        let t = index(&d,pos)?;
+        put(&mut out,b"{");
+        for i in 0usize..t.keys.len() {
+            if i >= t.keys.len() { return None; }
+            let a = t.keys[i].start;
+            let b = t.keys[i].end;
+            if a > b || b > t.names.len() { return None; }
+            let key = if ascii { encode_ascii(&t.names[a..b])? } else { encode(&t.names[a..b])? };
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,&key);
+            put(&mut out,b":");
+            render(&mut out,&d,t.keys[i].value,fuel-1,ascii)?;
+        }
+        put(&mut out,b"}");
+    } else if d[pos] == 91 {
+        let rows = array_offsets(&d,pos)?;
+        put(&mut out,b"[");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i > 0 { put(&mut out,b","); }
+            render(&mut out,&d,rows[i],fuel-1,ascii)?;
+        }
+        put(&mut out,b"]");
+    } else if d[pos] == 34 {
+        let text = string(&d,pos)?;
+        let encoded = if ascii { encode_ascii(&text)? } else { encode(&text)? };
+        put(&mut out,&encoded);
+    } else {
+        put_json(&mut out,&d,pos)?;
+    }
+    Some(())
+}
+
+pub fn sorted_ascii(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let d = compact(&data)?;
+    let mut out = writer();
+    // compact accepts at most 512 containers. Allow a final scalar.
+    render(&mut out,&d,0,513,true)?;
+    finish(out)
+}
+
+pub fn sorted_utf8(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let d = compact(&data)?;
+    let mut out = writer();
+    render(&mut out,&d,0,513,false)?;
+    finish(out)
+}
+
+pub fn compact_ascii(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let d = compact(&data)?;
+    if !unique_names(&d) { return None; }
+    let mut out = writer();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < d.len()
+        invariant start <= i && i <= d.len()
+        decreases d.len()-i
+    {
+        if d[i] == 34 {
+            let stop = end(&d,i);
+            if stop <= i || stop > d.len() { return None; }
+            let value = string(&d,i)?;
+            let token = encode_ascii(&value)?;
+            put(&mut out,&d[start..i]);
+            put(&mut out,&token);
+            start = stop;
+            i = stop;
+        } else {
+            i += 1;
+        }
+    }
+    put(&mut out,&d[start..d.len()]);
+    finish(out)
+}
+
+pub fn is_canonical_integers(data: &[u8], signed64: bool) -> bool {
+    if data.len() == 0 { return false; }
+    let encoded = match sorted_utf8(&data) { Some(v) => v, None => { return false; }, };
+    if !std::bytes::equal(&encoded,&data) { return false; }
+    // sorted_utf8 validates JSON syntax, but retains every number's
+    // original bytes. Skip strings before inspecting numeric tokens.
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let c = data[p];
+        if c == 34 || c == 45 || (48 <= c && c <= 57) {
+            let next = end(&data,p);
+            if next <= p || next > data.len() { return false; }
+            if c != 34 {
+                if c == 45 && (p+1 >= data.len() || data[p+1] == 48) { return false; }
+                let start = if c == 45 { p+1 } else { p };
+                if start >= next { return false; }
+                for i in start..next {
+                    if i >= data.len() || data[i] < 48 || data[i] > 57 { return false; }
+                }
+                if signed64 {
+                    match std::json_value::signed(&data,p) { Some(_) => {}, None => { return false; }, }
+                }
+            }
+            p = next;
+        } else { p += 1; }
+    }
+    true
+}

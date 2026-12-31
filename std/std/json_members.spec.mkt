@@ -1,0 +1,204 @@
+/// Append one member to an initially empty list of JSON object members.
+/// Quote UTF-8 names. With quote=true, treat value as UTF-8 text, otherwise
+/// require one complete JSON value. Insert the separating comma as needed.
+/// Check every result. The list is unchanged on failure. Use object to
+/// close the list and reject duplicate keys, including nested duplicates.
+pub fn add(out: &mut Vec<u8>, name: &[u8], value: &[u8], quote: bool) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => out.len() > old(out).len(),
+        None => out.len() == old(out).len(),
+    };
+
+example add([] => [34,120,34,58,49],b"x",b" 1 ",false) admits Some(());
+example add([] => [34,120,34,58,34,49,34],b"x",b"1",true) admits Some(());
+example add([34,120,34,58,49] => [34,120,34,58,49,44,34,121,34,58,34,92,110,34],b"y",b"\n",true) admits Some(());
+example add([] => [],b"x",b"0,1",false) admits None;
+example add([] => [],[255],b"null",false) admits None;
+example add([] => [],b"x",[128],true) admits None;
+example add([] => [],b"x",b"1",false) forbids Some(());
+example add([65] => [],b"x",b"",false) forbids None;
+
+/// Return a compact ASCII JSON object using json_order::sorted_ascii.
+/// Accept members in any order. Reject malformed objects and duplicate
+/// decoded keys at every depth.
+pub fn object(members: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(data) => data.len() >= 2, None => true, };
+
+example object(b"") admits Some([123,125]);
+example object(b"\"b\":1,\"a\":0") admits Some([123,34,97,34,58,48,44,34,98,34,58,49,125]);
+example object(b"\"a\":1,\"\\u0061\":2") admits None;
+example object(b"\"k\":{\"x\":1,\"x\":2}") admits None;
+example object(b"\"x\":1,") admits None;
+example object(b"") forbids Some([]);
+
+/// Return the top-level names of one JSON object as a compact ASCII
+/// JSON array. Sort by decoded UTF-8 and reject duplicate names at
+/// every depth, as in json_order::sorted_ascii.
+pub fn sorted_keys(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(keys) => keys.len() >= 2, None => true, };
+
+example sorted_keys(b"{}") admits Some([91,93]);
+example sorted_keys(b"{ \"b\":{}, \"\\u0061\":[0] }") admits Some([91,34,97,34,44,34,98,34,93]);
+example sorted_keys(b"{\"\\u2603\":0,\"\":1}") admits Some([91,34,34,44,34,92,117,50,54,48,51,34,93]);
+example sorted_keys(b"{\"a\":1,\"\\u0061\":2}") admits None;
+example sorted_keys(b"{\"o\":{\"x\":0,\"x\":1}}") admits None;
+example sorted_keys(b"[]") admits None;
+example sorted_keys(b"{}") forbids Some([]);
+
+/// Build a compact ASCII JSON object, preserving insertion order at
+/// every depth. Like object, reject malformed input and repeated keys.
+pub fn ordered_object(members: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(data) => data.len() >= 2, None => true, };
+
+example ordered_object(b"") admits Some([123,125]);
+example ordered_object(b"\"b\":2, \"a\":1") admits Some([123,34,98,34,58,50,44,34,97,34,58,49,125]);
+example ordered_object(b"\"x\":{\"z\":0,\"a\":1}") admits Some([123,34,120,34,58,123,34,122,34,58,48,44,34,97,34,58,49,125,125]);
+example ordered_object(b"\"y\":1,\"\\u0079\":2") admits None;
+example ordered_object(b"\"x\":{\"z\":1,\"z\":2}") admits None;
+example ordered_object(b"\"x\":") admits None;
+example ordered_object(b"") forbids Some([]);
+
+/// Emit a string-valued object's decoded UTF-8 fields in input order,
+/// terminating each name and each value with NUL. Reject embedded NULs,
+/// duplicate decoded names, non-string values and malformed JSON.
+pub fn nul_pairs(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => data.len() >= 2, None => true, };
+
+example nul_pairs(b"{}") admits Some([]);
+example nul_pairs(b"{ \"y\":\"\\n\", \"x\":\"\" }") admits Some([121,0,10,0,120,0,0]);
+example nul_pairs(b"{\"\":\"\\u96ea\"}") admits Some([0,233,155,170,0]);
+example nul_pairs(b"{\"x\":\"a\",\"\\u0078\":\"b\"}") admits None;
+example nul_pairs(b"{\"x\":\"a\\u0000b\"}") admits None;
+example nul_pairs(b"{\"\\u0000\":\"\"}") admits None;
+example nul_pairs(b"{\"x\":null}") admits None;
+example nul_pairs(b"[]") admits None;
+example nul_pairs(b"{}[]") admits None;
+example nul_pairs(b"") forbids Some([]);
+
+/// Append a token from a validated compact JSON document without first
+/// copying it into a separate buffer. Pass an offset returned by field,
+/// item or array_offsets. Missing values leave the member list unchanged.
+pub fn add_value(out: &mut Vec<u8>, name: &[u8], doc: &[u8], pos: usize) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => pos < doc.len() && out.len() > old(out).len(),
+        None => out.len() == old(out).len(),
+    };
+
+example add_value([] => [34,120,34,58,91,49,93],b"x",b"{\"a\":[1]}",5) admits Some(());
+example add_value([34,120,34,58,49] => [34,120,34,58,49,44,34,121,34,58,34,122,34],b"y",b"[\"z\"]",1) admits Some(());
+example add_value([65] => [65],b"x",b"[]",2) admits None;
+example add_value([] => [],[255],b"false",0) admits None;
+example add_value([] => [],b"x",b"",0) forbids Some(());
+example add_value([65] => [],b"x",b"null",4) forbids None;
+
+/// Select required fields from an object at pos in a validated compact
+/// document. Pass names as a JSON array of strings. Decode keys before
+/// lookup, reject duplicate or missing names, and return the same sorted
+/// ASCII representation as object. The selection is shallow.
+pub fn select_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => pos < doc.len() && out.len() >= 2, None => true, };
+
+example select_fields(b"{\"x\":1}",0,b"[]") admits Some([123,125]);
+example select_fields(b"[{\"b\":2,\"x\":3,\"a\":1}]",1,b"[\"b\", \"a\"]")
+    admits Some([123,34,97,34,58,49,44,34,98,34,58,50,125]);
+example select_fields(b"{\"\\u0078\":[1]}",0,b"[\"x\"]") admits Some([123,34,120,34,58,91,49,93,125]);
+example select_fields(b"{}",0,b"[\"absent\"]") admits None;
+example select_fields(b"{\"a\":1}",0,b"[\"a\",\"\\u0061\"]") admits None;
+example select_fields(b"{\"a\":1,\"a\":2}",0,b"[]") admits None;
+example select_fields(b"{}",0,b"[1]") admits None;
+example select_fields(b"[]",0,b"[]") admits None;
+example select_fields(b"",0,b"[]") forbids Some([]);
+example select_fields(b"{}",0,b"[]") forbids Some([]);
+
+/// Keep the requested direct members that exist at pos in a validated
+/// compact document. Preserve explicit nulls, skip absent names and
+/// return a sorted ASCII object. Reject duplicate decoded names even
+/// when the repeated name is absent from the source.
+pub fn select_present(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => pos < doc.len() && out.len() >= 2, None => true, };
+
+example select_present(b"[{\"b\":null,\"x\":2,\"a\":1}]",1,b"[\"b\",\"z\",\"\\u0061\"]")
+    admits Some([123,34,97,34,58,49,44,34,98,34,58,110,117,108,108,125]);
+example select_present(b"{\"x\":{\"y\":3}}",0,b"[\"y\"]") admits Some([123,125]);
+example select_present(b"{}",0,b"[]") admits Some([123,125]);
+example select_present(b"{}",0,b"[\"a\",\"\\u0061\"]") admits None;
+example select_present(b"{\"x\":1,\"x\":2}",0,b"[]") admits None;
+example select_present(b"{}",0,b"[false]") admits None;
+example select_present(b"[]",0,b"[]") admits None;
+example select_present(b"{}",2,b"[]") admits None;
+example select_present(b"",0,b"[]") forbids Some([]);
+
+/// Omit required direct members of the object at pos in a validated
+/// compact document. The result is a sorted ASCII object. Missing or
+/// repeated names fail. Matching names in nested objects are retained.
+pub fn omit_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => pos < doc.len() && out.len() >= 2, None => true, };
+
+example omit_fields(b"[{\"a\":2,\"b\":{\"a\":1}}]",1,b"[\"a\"]")
+    admits Some([123,34,98,34,58,123,34,97,34,58,49,125,125]);
+example omit_fields(b"{\"x\":1,\"y\":2}",0,b"[\"y\",\"\\u0078\"]") admits Some([123,125]);
+example omit_fields(b"{}",0,b"[]") admits Some([123,125]);
+example omit_fields(b"{\"a\":1}",0,b"[\"missing\"]") admits None;
+example omit_fields(b"{\"a\":1}",0,b"[\"a\",\"\\u0061\"]") admits None;
+example omit_fields(b"{\"a\":1}",0,b"[1]") admits None;
+example omit_fields(b"[]",0,b"[]") admits None;
+example omit_fields(b"",0,b"[]") forbids Some([123,125]);
+
+/// Merge two complete JSON objects and sort the result as in object().
+/// A field of changes replaces the entire value with the same decoded name
+/// in base. Null is a value. Reject duplicate names in either document,
+/// including in replaced subobjects.
+pub fn overlay(base: &[u8], changes: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => base.len() >= 2 && changes.len() >= 2 && out.len() >= 2, None => true, };
+
+example overlay(b" { } ",b"{}") admits Some([123,125]);
+example overlay(b"{\"x\":1}",b"{\"a\":0,\"\\u0078\":2}")
+    admits Some([123,34,97,34,58,48,44,34,120,34,58,50,125]);
+example overlay(b"{\"a\":{\"x\":1}}",b"{\"a\":{}}")
+    admits Some([123,34,97,34,58,123,125,125]);
+example overlay(b"{\"a\":1}",b"{\"a\":null}")
+    admits Some([123,34,97,34,58,110,117,108,108,125]);
+example overlay(b"{\"a\":{\"x\":0,\"x\":1}}",b"{\"a\":2}") admits None;
+example overlay(b"{}",b"{\"a\":1,\"\\u0061\":2}") admits None;
+example overlay(b"[]",b"{}") admits None;
+example overlay(b"{}",b"null") admits None;
+example overlay(b"{",b"{}") forbids Some([123,125]);
+
+/// Append a decimal u64 without quotes. As with add, leave the list
+/// unchanged if the name is invalid or the member cannot be appended.
+pub fn add_unsigned(out: &mut Vec<u8>, name: &[u8], value: u64) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => out.len() > old(out).len(),
+        None => out.len() == old(out).len(),
+    };
+
+example add_unsigned([] => [34,110,34,58,49,50],b"n",12) admits Some(());
+example add_unsigned([34,97,34,58,48] => [34,97,34,58,48,44,34,98,34,58,48],b"b",0) admits Some(());
+example add_unsigned([] => [],[255],9) admits None;
+example add_unsigned([] => [],b"n",1) forbids Some(());
+
+/// Sort the outer member list by decoded key, preserving the order of
+/// nested fields. Use this when a child object already has its own
+/// order, such as numeric IDs. Reject duplicate names at every depth.
+pub fn sort_outer(members: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(data) => data.len() >= 2, None => true, };
+
+example sort_outer(b"") admits Some([123,125]);
+example sort_outer(b"\"z\":0,\"a\":{\"2\":2,\"10\":1}") admits Some([123,34,97,34,58,123,34,50,34,58,50,44,34,49,48,34,58,49,125,44,34,122,34,58,48,125]);
+example sort_outer(b"\"b\":2,\"\\u0061\":1") admits Some([123,34,97,34,58,49,44,34,98,34,58,50,125]);
+example sort_outer(b"\"a\":1,\"\\u0061\":2") admits None;
+example sort_outer(b"\"a\":{\"x\":1,\"x\":2}") admits None;
+example sort_outer(b"\"key\":") admits None;
+example sort_outer(b"") forbids Some([]);

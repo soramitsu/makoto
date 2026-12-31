@@ -1,0 +1,199 @@
+use std::bytes::copy;
+use std::bytes::starts_with;
+
+lemma concat_length(xs: Seq<u8>, ys: Seq<u8>)
+    ensures xs.concat(ys).len() == xs.len() + ys.len()
+{}
+
+fn assemble(dir: &[u8], sep: &[u8], name: &[u8]) -> Result<Vec<u8>, i64>
+    uses alloc
+    requires sep.len() <= 1
+    ensures match result {
+        Ok(path) => path.len() == dir.len() + sep.len() + name.len(),
+        Err(e) => e == -12,
+    }
+{
+    if dir.len() >= usize::MAX - name.len() {
+        return Err(-12);
+    }
+    let mut path: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut path, dir.len() + sep.len() + name.len());
+    if !room {
+        return Err(-12);
+    }
+    proof {
+        assert path.len() == 0;
+        concat_length(path@, dir@);
+    }
+    vec_extend_from_slice(&mut path, &dir);
+    proof {
+        assert path.len() == dir.len();
+        concat_length(path@, sep@);
+    }
+    vec_extend_from_slice(&mut path, &sep);
+    proof {
+        assert path.len() == dir.len() + sep.len();
+        concat_length(path@, name@);
+    }
+    vec_extend_from_slice(&mut path, &name);
+    proof {
+        assert path.len() == dir.len() + sep.len() + name.len();
+    }
+    Ok(path)
+}
+
+pub fn join(dir: &[u8], name: &[u8]) -> Result<Vec<u8>, i64> {
+    if dir.len() == 0 || name.len() == 0 || name[0] == 47 {
+        return Err(-22);
+    }
+    if dir[dir.len() - 1] == 47 {
+        return assemble(&dir, b"", &name);
+    }
+    assemble(&dir, b"/", &name)
+}
+
+pub fn relative_to(path: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || root.len() > path.len() || !starts_with(&path, &root) {
+        return None;
+    }
+    let mut start = root.len();
+    if start < path.len() && root[root.len() - 1] != 47 {
+        if path[start] != 47 {
+            return None;
+        }
+        start += 1;
+    }
+    copy(&path[start..path.len()])
+}
+
+fn final_component(path: &[u8]) -> [usize;2]
+    ensures result[0] <= result[1] && result[1] <= path.len()
+{
+    let mut end = path.len();
+    while end > 0
+        invariant end <= path.len()
+        decreases end
+    {
+        if path[end-1] == 47 { end -= 1; continue; }
+        let mut start = end-1;
+        while start > 0 && path[start-1] != 47
+            invariant start < end
+            decreases start
+        {
+            start -= 1;
+        }
+        if end-start != 1 || path[start] != 46 {
+            return [start,end];
+        }
+        end = start;
+    }
+    [0usize,0]
+}
+
+pub fn file_name(path: &[u8]) -> Option<Vec<u8>> {
+    let span = final_component(&path);
+    if span[0] > span[1] || span[1] > path.len() { return None; }
+    copy(&path[span[0]..span[1]])
+}
+
+fn stem_end(name: &[u8]) -> usize
+    ensures result <= name.len()
+{
+    let mut at = name.len();
+    while at > 1
+        invariant at <= name.len()
+        decreases at
+    {
+        at -= 1;
+        if name[at] == 46 {
+            if at+1 == name.len() { return name.len(); }
+            return at;
+        }
+    }
+    name.len()
+}
+
+pub fn file_stem(path: &[u8]) -> Option<Vec<u8>> {
+    let span = final_component(&path);
+    let a = span[0];
+    let b = span[1];
+    if a > b || b > path.len() { return None; }
+    let n = stem_end(&path[a..b]);
+    if n > b-a { return None; }
+    copy(&path[a..a+n])
+}
+
+fn component_end(path: &[u8], start: usize) -> usize
+    requires start <= path.len()
+    ensures start <= result && result <= path.len()
+{
+    let mut end = start;
+    while end < path.len() && path[end] != 47
+        invariant start <= end && end <= path.len()
+        decreases path.len()-end
+    {
+        end += 1;
+    }
+    end
+}
+
+fn absolute(path: &[u8]) -> bool {
+    if path.len() == 0 || path[0] != 47 { return false; }
+    if path.len() == 1 { return true; }
+    is_normal_relative(&path[1..path.len()])
+}
+
+pub fn is_normal_relative(path: &[u8]) -> bool {
+    if path.len() == 0 || path[path.len()-1] == 47 { return false; }
+    let mut pos = 0usize;
+    while pos < path.len()
+        decreases path.len()-pos
+    {
+        let end = component_end(&path,pos);
+        if pos == end || std::bytes::equal(&path[pos..end],b".") || std::bytes::equal(&path[pos..end],b"..") {
+            return false;
+        }
+        for i in pos..end {
+            if i >= path.len() || path[i] == 0 { return false; }
+        }
+        if end == path.len() { return true; }
+        pos = end+1;
+    }
+    true
+}
+
+pub fn relative_between(path: &[u8], directory: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 || directory.len() == 0 || !absolute(&path) || !absolute(&directory) { return None; }
+    let mut target = 1usize;
+    let mut base = 1usize;
+    while target < path.len() && base < directory.len()
+        decreases path.len()-target
+    {
+        let a = component_end(&path,target);
+        let b = component_end(&directory,base);
+        if a == target || b == base { return None; }
+        if !std::bytes::equal(&path[target..a],&directory[base..b]) { break; }
+        target = if a < path.len() { a+1 } else { a };
+        base = if b < directory.len() { b+1 } else { b };
+    }
+    if target > path.len() || base > directory.len() { return None; }
+    if target == path.len() && base == directory.len() { return copy(b"."); }
+    let mut out: Vec<u8> = vec_new();
+    while base < directory.len()
+        decreases directory.len()-base
+    {
+        let end = component_end(&directory,base);
+        if end == base { return None; }
+        let ok = std::bytes::append(&mut out,b"..");
+        if !ok { return None; }
+        if end < directory.len() || target < path.len() {
+            let slash = std::bytes::append(&mut out,b"/");
+            if !slash { return None; }
+        }
+        base = if end < directory.len() { end+1 } else { end };
+    }
+    if target > path.len() { return None; }
+    let ok = std::bytes::append(&mut out,&path[target..path.len()]);
+    if !ok || out.len() == 0 { return None; }
+    Some(out)
+}

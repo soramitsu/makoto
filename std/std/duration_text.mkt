@@ -1,0 +1,38 @@
+use std::bytes::concat;
+use std::bytes::repeat;
+use std::decimal::digits;
+
+pub fn seconds(nanoseconds: u64, places: usize) -> Option<Vec<u8>> {
+    if places > 9 { return None; }
+    let mut unit = 1000000000u64;
+    for i in 0usize..places {
+        unit = unit/10;
+    }
+    if unit == 0 { return None; }
+    let mut ticks = nanoseconds/unit;
+    let residue = nanoseconds%unit;
+    if residue > unit/2 || (residue != 0 && residue == unit/2 && ticks%2 == 1) {
+        if ticks == u64::MAX { return None; }
+        ticks += 1;
+    }
+    let text = digits(ticks)?;
+    if places == 0 { return Some(text); }
+    // Ensure at least one digit before the point, even for a zero result.
+    let pad = if text.len() <= places { 1+places-text.len() } else { 0usize };
+    let zeros = repeat(48,pad)?;
+    let numeral = concat(&zeros,&text)?;
+    if numeral.len() <= places { return None; }
+    let point = numeral.len()-places;
+    let mut end = numeral.len();
+    while end > point+1
+        invariant point < end && end <= numeral.len()
+        decreases end
+    {
+        if numeral[end-1] != 48 { break; }
+        end -= 1;
+    }
+    let prefix = concat(&numeral[0..point],b".")?;
+    let result_text = concat(&prefix,&numeral[point..end])?;
+    if result_text.len() < 3 || result_text.len() > 21 { return None; }
+    Some(result_text)
+}

@@ -1,0 +1,477 @@
+// compat-stage, the part of `kamotsu compat` that needs the comparison
+// program. It reads the two checked programs from Core files and decides the
+// goals that relate them. The driver decides everything else.
+//
+//   compat-stage --rules=1|2 --required CORE
+//       a line with 1 for each obligation of a program that belongs to its
+//       interface, and 0 for the others
+//   compat-stage --rules=1|2 --output=NEW_DIR [--no-search | --replay=DIR |
+//                --refute=DIR] KERNEL BUILD INPUT
+//       the comparison of the programs in the directory INPUT:
+//         old.json new.json        canonical Core
+//         old.owners new.owners    a line `MODULE OWNER` for each module
+//         requests                 seven fields with tabs between them, see
+//                                  ob_compat
+//         integers examples        see dr_compat_search
+//
+// Without another option it searches for proofs, and for a counterexample to
+// the first public rule without one. --replay checks given evidence: `list`
+// has a line for each goal, `-` for none, and the evidence of goal N is in the
+// file N. --refute checks one counterexample: the files `goal`, `bindings` and
+// `evidence`.
+//
+// The answer is NEW_DIR/phase.json and the accepted evidence in
+// NEW_DIR/evidence:
+//   {"problem": WORDS, "closed": BOOL}     nothing to compare
+//   {"base", "refuted", "rows", "unknown"}
+// A row has {goal, id, outcome, public, request, rule, variables, what}. An
+// outcome is {evidence}, {message, reason} or null, and `refuted` is null or
+// {base, bindings, goal, id, outcome, row}. The exit status is 0 for every
+// answer.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cmd_report::Reporter;
+use dr_compat_phase::Phase;
+use dr_compat_search::Refuted;
+use np_audited::Kernel;
+use np_compute::Rules;
+use ob_compat::Context;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ITEM;
+use ob_items::OB_SITE;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_world::World;
+use ob_world::name_text;
+use pv_lean::Results;
+
+const LIMIT: usize = 268435456;
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+const INFRASTRUCTURE: i32 = 3;
+
+const SEARCH: usize = 0;
+const QUIET: usize = 1;
+const REPLAY: usize = 2;
+const REFUTE: usize = 3;
+const REQUIRED: usize = 4;
+
+struct Options { rules: u64, json: bool, mode: usize, output: Vec<u8>, given: Vec<u8>, places: List }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { src_object::below(&dir,&name) }
+
+fn value(word: &[u8], name: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if word.len() <= name.len() || !is(&word[0..name.len()],&name) { return false; }
+    cert_text::reset(&mut out,&word[name.len()..word.len()]);
+    true
+}
+
+fn option(o: &mut Options, word: &[u8]) -> bool uses alloc {
+    if is(&word,b"--message-format=json") { o.json = true; return true; }
+    if is(&word,b"--rules=1") { o.rules = 1; return true; }
+    if is(&word,b"--rules=2") { o.rules = 2; return true; }
+    if value(&word,b"--output=",&mut o.output) { return true; }
+    if o.mode != SEARCH { return false; }
+    if is(&word,b"--required") { o.mode = REQUIRED; return true; }
+    if is(&word,b"--no-search") { o.mode = QUIET; return true; }
+    if value(&word,b"--replay=",&mut o.given) { o.mode = REPLAY; return true; }
+    if value(&word,b"--refute=",&mut o.given) { o.mode = REFUTE; return true; }
+    false
+}
+
+fn options(o: &mut Options) -> bool uses alloc,env {
+    for i in 1usize..64 {
+        let mut one = [0u8;1];
+        if os_arg(i,&mut one) == -2 {
+            let n = cert_text::entries(&o.places);
+            if o.rules == 0 { return false; }
+            if o.mode == REQUIRED { return n == 1 && o.output.len() == 0; }
+            return n == 3 && o.output.len() > 0;
+        }
+        let word = match std::file_args::path_argument(i) { Some(w) => w, None => { return false; }, };
+        if word.len() == 0 { return false; }
+        if word[0] == 45 { if cert_text::entries(&o.places) > 0 || !option(&mut o,&word) { return false; } continue; }
+        cert_text::push(&mut o.places,&word);
+    }
+    false
+}
+
+fn complain(r: &mut Reporter, words: &[u8]) uses alloc,io { cmd_report::refuse(&mut r,b"K0002",&words); }
+
+fn file(r: &mut Reporter, path: &[u8], out: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let bytes = match std::file_snapshot::read(&path,LIMIT) { Ok(all) => all, Err(e) => {
+        let why = host::message(e);
+        let words = fill(b"cannot read {}: {}",&path,&why,b"");
+        complain(&mut r,&words);
+        return false;
+    }, };
+    put(&mut out,&bytes);
+    true
+}
+
+fn kept(r: &mut Reporter, dir: &[u8], name: &[u8], data: &[u8]) -> bool uses alloc,env,fs,io {
+    let path = at(&dir,&name);
+    let done = host::write_new(&path,&data,0o600);
+    if done >= 0 { return true; }
+    let why = host::message(done);
+    let words = fill(b"cannot write {}: {}",&path,&why,b"");
+    complain(&mut r,&words);
+    false
+}
+
+// ---- The interface part of a program ------------------------------------------------
+
+// A specification function, a refinement type or a declaration. The bodies
+// and proofs of functions and lemmas and the examples are not part of it.
+fn declared(o: &Obligations, i: usize) -> bool {
+    let kind = o.list[OB*i+OB_ITEM];
+    if kind == ob_items::SPEC_ITEM || kind == ob_items::REFINEMENT_ITEM { return true; }
+    if kind == ob_items::EXAMPLE_ITEM || o.list[OB*i+OB_SITE] != 0 { return false; }
+    kind != ob_items::LEMMA_ITEM || o.list[OB*i+OB_CLASS] != ob_class::LEMMA_CLASS
+}
+
+fn generated(w: &mut World) -> Option<Obligations> uses alloc,io {
+    ob_contract::check(&mut w)?;
+    ob_items::enumerate(&mut w)
+}
+
+fn required(r: &mut Reporter, o: &Options) -> i32 uses alloc,env,fs,io {
+    let path = cert_text::entry(&o.places,0);
+    let mut core: Vec<u8> = vec_new();
+    if !file(&mut r,&path,&mut core) { return INFRASTRUCTURE; }
+    let mut w = match ob_world::load(&core,o.rules) { Some(made) => made, None => { complain(&mut r,b"the Core program is not valid"); return FAILURE; }, };
+    let list = match generated(&mut w) { Some(made) => made, None => { complain(&mut r,b"the Core program has no obligations"); return FAILURE; }, };
+    let mut line: Vec<u8> = vec_new();
+    for i in 0usize..list.list.len()/OB { if declared(&list,i) { put(&mut line,b"1"); } else { put(&mut line,b"0"); } }
+    put(&mut line,b"\n");
+    print_bytes(&line);
+    0
+}
+
+// ---- The answer -----------------------------------------------------------------------
+
+fn nothing(r: &mut Reporter, o: &Options, why: &[u8], closed: bool) -> i32 uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,root,b"problem",&why);
+    cert_value::put_flag(&mut d,root,b"closed",closed);
+    let words = cert_value::canonical(&d,root);
+    if kept(&mut r,&o.output,b"phase.json",&words) { 0 } else { INFRASTRUCTURE }
+}
+
+// The refusal of the renderer or of the generator.
+fn refused(c: &Context) -> Vec<u8> uses alloc {
+    let words = name_text(&c.w,c.w.message);
+    if words.len() > 0 { return words; }
+    cert_text::copy(b"the comparison program is not valid")
+}
+
+fn outcome(d: &mut Doc, some: &Results, i: usize) -> usize uses alloc {
+    if i >= pv_lean::count(&some) || some.kinds[i] == pv_open::NOT_ATTEMPTED { return cert_value::null(&mut d); }
+    let row = cert_value::table(&mut d);
+    if some.kinds[i] == pv_lean::ACCEPTED {
+        let object = cert_text::entry(&some.objects,i);
+        let digest = cert_digest::of(b"evidence",&object);
+        cert_value::put_text(&mut d,row,b"evidence",&digest);
+        return row;
+    }
+    let problem = cert_text::entry(&some.problems,i);
+    let message = ln_process::message(&problem);
+    let reason = pv_lean::reason(some.kinds[i]);
+    cert_value::put_text(&mut d,row,b"message",&message);
+    cert_value::put_text(&mut d,row,b"reason",&reason);
+    row
+}
+
+fn row(d: &mut Doc, list: usize, c: &Context, p: &Phase, some: &Results, i: usize) uses alloc {
+    let made = cert_value::table(&mut d);
+    let goal = np_base::goal_of(&p.bound,i);
+    let id = np_base::id_of(&p.bound,i);
+    let kind = c.entries[ob_compat::ROW*i+ob_compat::ROW_RULE];
+    let what = name_text(&c.w,c.goals.list[OB*i+OB_WHAT]);
+    let mut rule: Vec<u8> = vec_new();
+    ob_compat::rule_name(kind,&mut rule);
+    cert_value::put_text(&mut d,made,b"goal",&goal);
+    cert_value::put_text(&mut d,made,b"id",&id);
+    let result_node = outcome(&mut d,&some,i);
+    cert_value::member(&mut d,made,b"outcome",result_node);
+    cert_value::put_flag(&mut d,made,b"public",ob_compat::is_preservation(kind));
+    cert_value::put_integer(&mut d,made,b"request",c.entries[ob_compat::ROW*i+ob_compat::ROW_REQUEST] as i64);
+    cert_value::put_text(&mut d,made,b"rule",&rule);
+    let vs = dr_compat_refute::variables(&c,i);
+    let all = cert_value::put_array(&mut d,made,b"variables");
+    for k in 0usize..vs.len() {
+        let one = cert_value::array(&mut d);
+        let role = cert_value::integer(&mut d,dr_compat_refute::part(&c,vs[k],ob_compat::V_ROLE) as i64);
+        let place = cert_value::integer(&mut d,dr_compat_refute::part(&c,vs[k],ob_compat::V_AT) as i64);
+        cert_value::push(&mut d,one,role);
+        cert_value::push(&mut d,one,place);
+        cert_value::push(&mut d,all,one);
+    }
+    cert_value::put_text(&mut d,made,b"what",&what);
+    cert_value::push(&mut d,list,made);
+}
+
+fn answer(r: &mut Reporter, o: &Options, c: &Context, p: &Phase, some: &Results, q: &Refuted) -> i32 uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,root,b"base",&p.bound.base);
+    if q.base.len() == 0 { let none = cert_value::null(&mut d); cert_value::member(&mut d,root,b"refuted",none); }
+    else {
+        let t = cert_value::put_table(&mut d,root,b"refuted");
+        cert_value::put_text(&mut d,t,b"base",&q.base);
+        let values = cert_value::graft(&mut d,&q.values,q.tuple);
+        cert_value::member(&mut d,t,b"bindings",values);
+        cert_value::put_text(&mut d,t,b"goal",&q.goal);
+        cert_value::put_text(&mut d,t,b"id",&q.id);
+        let result_node = outcome(&mut d,&q.some,0);
+        cert_value::member(&mut d,t,b"outcome",result_node);
+        cert_value::put_integer(&mut d,t,b"row",q.row as i64);
+    }
+    let rows = cert_value::put_array(&mut d,root,b"rows");
+    for i in 0usize..c.goals.list.len()/OB { row(&mut d,rows,&c,&p,&some,i); }
+    let open = cert_value::put_array(&mut d,root,b"unknown");
+    let mut i = 0usize;
+    while i < c.unknown.len() {
+        let one = cert_value::array(&mut d);
+        let place = cert_value::integer(&mut d,c.unknown[i] as i64);
+        let why = name_text(&c.w,c.unknown[i+1]);
+        cert_value::push(&mut d,one,place);
+        cert_value::push_text(&mut d,one,&why);
+        cert_value::push(&mut d,open,one);
+        i += 2;
+    }
+    let words = cert_value::canonical(&d,root);
+    let mut b = cert_evidence::bundle();
+    pv_goals::evidence(&some,&mut b);
+    pv_goals::evidence(&q.some,&mut b);
+    let mut list = diag::diagnostics();
+    let folder = at(&o.output,b"evidence");
+    let stored = cert_evidence::write(&b,&folder,&mut list);
+    let files = diag::sources();
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if stored && kept(&mut r,&o.output,b"phase.json",&words) { 0 } else { INFRASTRUCTURE }
+}
+
+// ---- Modes -------------------------------------------------------------------------------
+
+struct Input { build: Vec<u8>, rows: List, shown: Vec<usize>, words: Vec<u8> }
+
+// The fields of the requests.
+fn fields(lines: &[u8], out: &mut List) uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..lines.len() {
+        if lines[i] != 9 && lines[i] != 10 { continue; }
+        cert_text::push(&mut out,&lines[from..i]);
+        from = i+1;
+    }
+}
+
+fn numbers(lines: &[u8], out: &mut Vec<usize>) -> bool uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..lines.len() {
+        if lines[i] != 10 { continue; }
+        match std::decimal::canonical_u64(&lines[from..i]) { Some(n) => { cert_text::cell(&mut out,n as usize); }, None => { return false; }, }
+        from = i+1;
+    }
+    from == lines.len()
+}
+
+fn searched(r: &mut Reporter, o: &Options, k: &mut Kernel, c: &mut Context, rules: &Rules, p: &mut Phase, x: &Input) -> i32 uses alloc,env,fs,io,time {
+    let mut some = pv_lean::results();
+    let mut q = dr_compat_search::no_refutation();
+    let mut s = dr_compat_search::start(&c,&x.rows,&x.shown,&x.words);
+    let quiet = o.mode == QUIET;
+    let list = copied(&c.goals);
+    for i in 0usize..c.entries.len()/ob_compat::ROW {
+        if quiet { pv_lean::open(&mut some,pv_lean::NO_EVIDENCE,b"K0207 native proof search disabled",b""); continue; }
+        if q.base.len() > 0 { pv_lean::open(&mut some,pv_open::NOT_ATTEMPTED,b"",b""); continue; }
+        dr_compat_phase::produce(&mut k,&mut c.w,&rules,&list,&mut p,i,&mut some);
+        if some.kinds[i] == pv_lean::ACCEPTED { continue; }
+        let _hit = dr_compat_search::find(&mut s,&mut k,&mut c,&rules,i,&x.build,&mut q);
+    }
+    answer(&mut r,&o,&c,&p,&some,&q)
+}
+
+fn copied(o: &Obligations) -> Obligations uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..o.list.len() { ob_term::push(&mut list,o.list[i]); }
+    let made = Obligations { list: list };
+    made
+}
+
+fn replayed(r: &mut Reporter, o: &Options, k: &mut Kernel, c: &mut Context, rules: &Rules, p: &mut Phase) -> i32 uses alloc,env,fs,io {
+    let path = at(&o.given,b"list");
+    let mut lines: Vec<u8> = vec_new();
+    if !file(&mut r,&path,&mut lines) { return INFRASTRUCTURE; }
+    let mut some = pv_lean::results();
+    let list = copied(&c.goals);
+    let total = c.entries.len()/ob_compat::ROW;
+    let mut i = 0usize;
+    let mut from = 0usize;
+    for at_end in 0usize..lines.len() {
+        if lines[at_end] != 10 { continue; }
+        let none = is(&lines[from..at_end],b"-");
+        from = at_end+1;
+        if i >= total { i += 1; continue; }
+        if none { pv_lean::open(&mut some,pv_open::NOT_ATTEMPTED,b"",b""); i += 1; continue; }
+        let mut name: Vec<u8> = vec_new();
+        cert_text::number(&mut name,i as u64);
+        let own = at(&o.given,&name);
+        let mut object: Vec<u8> = vec_new();
+        if !file(&mut r,&own,&mut object) { return INFRASTRUCTURE; }
+        dr_compat_phase::replay(&mut k,&mut c.w,&rules,&list,&mut p,i,&object,&mut some);
+        i += 1;
+    }
+    if i != total || from != lines.len() { complain(&mut r,b"the list of the given evidence does not fit the goals"); return INFRASTRUCTURE; }
+    let q = dr_compat_search::no_refutation();
+    answer(&mut r,&o,&c,&p,&some,&q)
+}
+
+// The goal of the counterexample plus one, or 0.
+fn sought(c: &Context, p: &Phase, id: &[u8]) -> usize uses alloc {
+    for i in 0usize..c.entries.len()/ob_compat::ROW {
+        let own = np_base::id_of(&p.bound,i);
+        if is(&own,&id) && ob_compat::is_preservation(c.entries[ob_compat::ROW*i+ob_compat::ROW_RULE]) { return i+1; }
+    }
+    0
+}
+
+fn refuted(r: &mut Reporter, o: &Options, k: &mut Kernel, c: &mut Context, rules: &Rules, p: &Phase, x: &Input) -> i32 uses alloc,env,fs,io {
+    let mut id: Vec<u8> = vec_new();
+    let mut words: Vec<u8> = vec_new();
+    let mut object: Vec<u8> = vec_new();
+    let first = at(&o.given,b"goal");
+    let second = at(&o.given,b"bindings");
+    let third = at(&o.given,b"evidence");
+    if !file(&mut r,&first,&mut id) || !file(&mut r,&second,&mut words) || !file(&mut r,&third,&mut object) { return INFRASTRUCTURE; }
+    let n = sought(&c,&p,&id);
+    if n == 0 { return nothing(&mut r,&o,b"unknown public preservation goal",true); }
+    let mut q = dr_compat_search::no_refutation();
+    let mut problem: Vec<u8> = vec_new();
+    q.tuple = cert_json::read(&words,&mut q.values,&mut problem);
+    if q.tuple == cert_value::NONE || cert_value::kind(&q.values,q.tuple) != cert_value::ARRAY { return nothing(&mut r,&o,b"missing witness tuple",true); }
+    let mut why: Vec<u8> = vec_new();
+    let closed = match dr_compat_refute::refute(&mut c,&rules,n-1,&q.values,q.tuple,&mut why) { Some(made) => made, None => { return nothing(&mut r,&o,&why,true); }, };
+    let mut own = match dr_compat_phase::phase(&mut c.w,&closed,&x.build) { Some(made) => made, None => {
+        let words_of = refused(&c);
+        return nothing(&mut r,&o,&words_of,true);
+    }, };
+    dr_compat_phase::replay(&mut k,&mut c.w,&rules,&closed,&mut own,0,&object,&mut q.some);
+    dr_compat_search::closed_goal(&mut q,n-1,&own);
+    let some = pv_lean::results();
+    answer(&mut r,&o,&c,&p,&some,&q)
+}
+
+// ---- The comparison -----------------------------------------------------------------------
+
+// The rules of well-formed Core that a program breaks, a line for each.
+fn malformed(p: &image::Image, mode: usize) -> Vec<u8> uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,mode);
+    if val_diag::clean(&v) { return vec_new(); }
+    let lines = val_diag::render(&p,&v);
+    brief(&lines)
+}
+
+// `error[CODE] PLACE: internal compiler error: TEXT` as `CODE internal
+// compiler error: TEXT`, and no end of line after the last one.
+fn brief(lines: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mark = b": internal compiler error: ";
+    let mut from = 0usize;
+    while from < lines.len() {
+        let mut to = from;
+        while to < lines.len() && lines[to] != 10 { to += 1; }
+        if from > 0 { cert_text::byte(&mut out,10); }
+        let mut close = from;
+        while close < to && lines[close] != 93 { close += 1; }
+        let mut text = close;
+        while text+mark.len() <= to && !is(&lines[text..text+mark.len()],&mark) { text += 1; }
+        if close < to && from+6 <= close && text+mark.len() <= to {
+            put(&mut out,&lines[from+6..close]);
+            put(&mut out,&lines[text+1..to]);
+        } else { put(&mut out,&lines[from..to]); }
+        from = to+1;
+    }
+    out
+}
+
+fn decoded(core: &[u8]) -> Option<image::Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&core)
+}
+
+// What is wrong with the Core of one version.
+fn ill(core: &[u8]) -> Vec<u8> uses alloc {
+    let p = match decoded(&core) { Some(made) => made, None => { return fill(b"a program that is not canonical Core",b"",b"",b""); }, };
+    malformed(&p,val_items::PLAIN)
+}
+
+fn compared(r: &mut Reporter, o: &Options) -> i32 uses alloc,env,fs,io,time {
+    let kernel = cert_text::entry(&o.places,0);
+    let toolchain = cert_text::entry(&o.places,1);
+    let dir = cert_text::entry(&o.places,2);
+    let mut program: Vec<u8> = vec_new();
+    let mut build: Vec<u8> = vec_new();
+    if !file(&mut r,&kernel,&mut program) || !file(&mut r,&toolchain,&mut build) { return INFRASTRUCTURE; }
+    if !np_audited::is_audited(&program) { complain(&mut r,b"the arithmetic checker of this installation is not the audited one"); return INFRASTRUCTURE; }
+    if build.len() < 64 || build.len() > 64 && build[64] != 10 { complain(&mut r,b"the build file holds no digest"); return USAGE; }
+    let mut k = match np_audited::kernel(&program) { Some(made) => made, None => { complain(&mut r,b"the arithmetic checker is not valid"); return INFRASTRUCTURE; }, };
+    let mut before: Vec<u8> = vec_new();
+    let mut before_owners: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    let mut after_owners: Vec<u8> = vec_new();
+    let mut lines: Vec<u8> = vec_new();
+    let mut shown: Vec<u8> = vec_new();
+    let mut x = Input { build: vec_new(), rows: cert_text::list(), shown: vec_new(), words: vec_new() };
+    let a = at(&dir,b"old.json");
+    let b = at(&dir,b"old.owners");
+    let e = at(&dir,b"new.json");
+    let f = at(&dir,b"new.owners");
+    let g = at(&dir,b"requests");
+    let h = at(&dir,b"integers");
+    let i = at(&dir,b"examples");
+    if !file(&mut r,&a,&mut before) || !file(&mut r,&b,&mut before_owners) || !file(&mut r,&e,&mut after) || !file(&mut r,&f,&mut after_owners) { return INFRASTRUCTURE; }
+    if !file(&mut r,&g,&mut lines) || !file(&mut r,&h,&mut x.words) || !file(&mut r,&i,&mut shown) { return INFRASTRUCTURE; }
+    put(&mut x.build,&build[0..64]);
+    fields(&lines,&mut x.rows);
+    if !numbers(&shown,&mut x.shown) { complain(&mut r,b"the list of the examples is not valid"); return USAGE; }
+    let made = host_calls::sys_mkdir(&o.output,0o700);
+    if made < 0 { let why = host::message(made); let words = fill(b"cannot create {}: {}",&o.output,&why,b""); complain(&mut r,&words); return INFRASTRUCTURE; }
+    let of_old = ill(&before);
+    if of_old.len() > 0 { return nothing(&mut r,&o,&of_old,false); }
+    let of_new = ill(&after);
+    if of_new.len() > 0 { return nothing(&mut r,&o,&of_new,false); }
+    let mut why: Vec<u8> = vec_new();
+    let mut c = match ob_compat::build(&before,&before_owners,&after,&after_owners,&lines,o.rules,&mut why) { Some(found) => found, None => {
+        if why.len() == 0 { put(&mut why,b"the comparison program is not valid"); }
+        return nothing(&mut r,&o,&why,false);
+    }, };
+    let first = malformed(&c.w.p,val_items::PLAIN);
+    if first.len() > 0 { return nothing(&mut r,&o,&first,false); }
+    let rules = match np_compute::rules(&mut c.w,&c.goals) { Some(found) => found, None => { let words = refused(&c); return nothing(&mut r,&o,&words,false); }, };
+    let list = copied(&c.goals);
+    let mut p = match dr_compat_phase::phase(&mut c.w,&list,&x.build) { Some(found) => found, None => { let words = refused(&c); return nothing(&mut r,&o,&words,false); }, };
+    let ledger = ob_ledger::ledger(&mut c.w);
+    if ledger.width > 0 { return nothing(&mut r,&o,b"the comparison program has assumptions",false); }
+    let words = dr_compat_phase::refusal(&c.w,&rules,&p);
+    if words.len() > 0 { return nothing(&mut r,&o,&words,false); }
+    if o.mode == REPLAY { return replayed(&mut r,&o,&mut k,&mut c,&rules,&mut p); }
+    if o.mode == REFUTE { return refuted(&mut r,&o,&mut k,&mut c,&rules,&p,&x); }
+    searched(&mut r,&o,&mut k,&mut c,&rules,&mut p,&x)
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    let places = cert_text::list();
+    let mut o = Options { rules: 0, json: false, mode: SEARCH, output: vec_new(), given: vec_new(), places: places };
+    if !options(&mut o) { eprint_bytes(b"compat-stage: the arguments are not valid\n"); return USAGE as u8; }
+    let mut r = cmd_report::reporter(o.json,false);
+    if o.mode == REQUIRED { return required(&mut r,&o) as u8; }
+    compared(&mut r,&o) as u8
+}

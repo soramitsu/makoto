@@ -5,7 +5,7 @@ Run the standalone audit from the repository root with the
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 \
   --kamotsu "$KAMOTSU"
 ```
@@ -140,7 +140,7 @@ from the repository root.
 ```sh
 bash formal/lean/audit/NativeProof/lowering.sh vector_slice --mutations
 bash formal/lean/audit/NativeProof/vector_slice_receipt.sh \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [receipt check](../NativeProof/vector_slice_receipt.sh) builds a
