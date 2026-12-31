@@ -9,12 +9,13 @@
 //
 // The choice is every STEPth record of each kind, starting with the first,
 // the last and the longest ones of each kind, and all refusals.
-use std::bytes::starts_with;
+use std::bytes::find;
 use std::decimal::parse_u64;
 use std::fs::read;
 use std::fs::write_new;
 
-const LIMIT: usize = 1073741824;
+// The largest file: 4 GiB.
+const LARGEST: usize = 4294967296;
 
 struct Kinds {
     count: [usize; 256],
@@ -30,16 +31,17 @@ fn argument(i: usize) -> Vec<u8> uses env, alloc {
     return out;
 }
 
-// std's append and find check their contracts in every build, and the cost
-// grows with the whole vector or line. This and `contains` stay linear.
+// std's append compares its result with a copy of the whole vector in every
+// build, so building a large file with it takes quadratic time.
 fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
     let ready = vec_try_reserve(&mut out, data.len());
     assert ready;
     vec_extend_from_slice(&mut out, &data);
 }
 
+// The bytes of a file, or none if it can't be read.
 fn file(path: &[u8]) -> Vec<u8> uses fs, alloc {
-    let data = match read(&path, LIMIT) {
+    let data = match read(&path, LARGEST) {
         Ok(bytes) => bytes,
         Err(_) => { return vec_new(); },
     };
@@ -84,11 +86,7 @@ fn survey(records: &[u8], head: usize, kinds: &mut Kinds) -> usize {
 }
 
 fn contains(line: &[u8], word: &[u8]) -> bool {
-    if word.len() == 0 { return false; }
-    for i in 0usize..line.len() {
-        if starts_with(&line[i..line.len()], &word) { return true; }
-    }
-    false
+    find(&line, &word, 0) < line.len()
 }
 
 struct Choice {
@@ -178,8 +176,12 @@ fn main() -> u8 uses io, env, fs, alloc {
     print_uint(out.chosen as u64);
     print_str(" of ");
     print_uint(total as u64);
-    print_str(" records, with all ");
-    print_uint(out.refusals as u64);
-    print_str(" refusals\n");
+    print_str(" records");
+    if refusal.len() > 0 {
+        print_str(", with all ");
+        print_uint(out.refusals as u64);
+        print_str(" refusals");
+    }
+    print_str("\n");
     0
 }
