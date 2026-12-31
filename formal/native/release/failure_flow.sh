@@ -82,7 +82,7 @@ sources() (
     cd "$root"
     {
         printf '%s\n' formal/native/release/failure_flow.sh formal/native/release/guards.lean.inc \
-            formal/native/Flow.lean formal/native/flow.sh formal/native/macho.py formal/native/core_binding.py \
+            formal/native/Flow.lean formal/native/flow.sh \
             formal/native/release/literal_tools.sh formal/native/release/guard_observer/compile.sh
         for package in image linked_flow release/guard_goals release/guard_observer release/return_replay; do
             echo "formal/native/$package/Kamotsu.toml"

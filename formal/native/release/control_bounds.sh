@@ -55,7 +55,7 @@ sources() (
     cd "$release"
     {
         printf '%s\n' acyclic_progress.sh library_progress.sh control_bounds.sh ControlBounds.lean.inc \
-            ../Flow.lean ../flow.sh ../macho.py ../core_binding.py ../image/Kamotsu.toml
+            ../Flow.lean ../flow.sh literal_tools.sh ../image/Kamotsu.toml
         find ../image/src -type f -name '*.mkt'
     } > "$work/inputs"
     "$audit" basenames "$work/inputs" > "$work/base"

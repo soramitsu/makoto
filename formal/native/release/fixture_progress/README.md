@@ -7,7 +7,7 @@ source of each proof. The [linked reader](src/linked.mkt) resolves the
 Core ranges, projects the import and entry columns, reads the Text call
 instruction, and records the compiled module digest. It preserves the
 full 128-bit bound. The [driver](check.sh) runs Lean and leanchecker on
-every resulting module. The [closed interpreter](../../package_closed.py)
+every resulting module. The [closed interpreter](../../fixture_trace.sh)
 supplies the register, private stack and path observations.
 
 ## Literal fixtures

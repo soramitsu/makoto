@@ -88,6 +88,8 @@ cases=$release/controls/word_cases.json
 case "$group" in
     frame|progress|scalar)
         cases=$release/controls/cases.json
+        MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
+        export MAKOTO_CORE_OBSERVER
         if [ "$group" != scalar ]; then
             mkdir -p "$dest"
             dest=$(CDPATH='' cd "$dest" && pwd -P)
@@ -257,7 +259,7 @@ loan_observation() (
 # readers choose projections and bind expected outcomes to the edited site.
 witness_pair() {
     fid=$(jq -er .fid "$work/site")
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-code "$group" \
+    MAKOTO_IMAGE_READER=$reader sh "$native/core_observe.sh" code "$group" \
         "$work/core" "$work/image" "$work/changed" "$fid" > "$work/sides"
     jq -cjs --arg group "$group" '.[0]+{group:$group,sides:.[1]}' "$work/site" "$work/sides" > "$work/witness"
     if [ "$group" = scalar ]; then
