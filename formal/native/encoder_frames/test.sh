@@ -7,7 +7,8 @@
 # words. "unobserved" marks a path which ends without a refusal, usually
 # because it reads an unset register or stack slot. Python raised KeyError
 # or AttributeError there. This check does not run Lean. It leaves its
-# files in a new directory below TMPDIR.
+# files in a new directory below TMPDIR. The driver runs in the shell which
+# runs this test.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
@@ -24,9 +25,17 @@ MAKOTO_IMAGE_READER=${MAKOTO_IMAGE_READER:-$(literal_build image)}
 MAKOTO_FRAME_EFFECTS=${MAKOTO_FRAME_EFFECTS:-$(literal_build release/frame_effects)}
 MAKOTO_PUBLIC_FRAME=${MAKOTO_PUBLIC_FRAME:-$(literal_build release/public_frame)}
 MAKOTO_ENCODER_FRAMES=${MAKOTO_ENCODER_FRAMES:-$(literal_build encoder_frames)}
+MAKOTO_PUBLIC_PREFLIGHT=${MAKOTO_PUBLIC_PREFLIGHT:-$(literal_build release/public_preflight)}
+if [ -z "${MAKOTO_ENCODER_PREFLIGHT:-}" ]; then
+    literal_copy word_terms
+    literal_copy core_model
+fi
+MAKOTO_ENCODER_PREFLIGHT=${MAKOTO_ENCODER_PREFLIGHT:-$(literal_build encoder_preflight)}
 # The driver only needs the RUP reader for proofs.
 MAKOTO_RUP_CHECK=${MAKOTO_RUP_CHECK:-unused}
-export MAKOTO_IMAGE_READER MAKOTO_FRAME_EFFECTS MAKOTO_PUBLIC_FRAME MAKOTO_ENCODER_FRAMES MAKOTO_RUP_CHECK
+export MAKOTO_IMAGE_READER MAKOTO_FRAME_EFFECTS MAKOTO_PUBLIC_FRAME MAKOTO_ENCODER_FRAMES \
+    MAKOTO_PUBLIC_PREFLIGHT MAKOTO_ENCODER_PREFLIGHT MAKOTO_RUP_CHECK
+shell=${BASH:-sh}
 cd "$work"
 fail() { echo "$1" >&2; exit 1; }
 tab=$(printf '\t')
@@ -34,7 +43,7 @@ tab=$(printf '\t')
 for kind in timed release public; do
     cc -arch arm64 -mmacosx-version-min=13.0 -dynamiclib -Wl,-no_uuid -Wl,-no_fixup_chains \
         -install_name fixture.dylib "$here/fixtures/$kind.s" -o "$kind.dylib"
-    sh "$native/encoder_frame.sh" --state "$kind" "$kind.dylib" >"$kind.packet"
+    "$shell" "$native/encoder_frame.sh" --state "$kind" "$kind.dylib" >"$kind.packet"
     jq -c --arg kind "$kind" '[.instructions,[.cases[]|if $kind=="timed" then [.name,.visited]
         else [.name,.visited,.caller,.crc,.zero] end]]' "$kind.packet" >counts
     grep "^$kind$tab" "$here/fixtures/counts" | cut -f2 | cmp - counts
@@ -67,7 +76,7 @@ while IFS=$tab read -r kind symbol index word name digest reason; do
         dd of=changed bs=1 seek="$offset" conv=notrunc 2>/dev/null
     jq -c --arg name "$name" 'map(select(.[0]==$name))' "$kind.cases" >cases
     status=0
-    sh "$native/encoder_frame.sh" --state "$kind" changed cases >packet 2>err || status=$?
+    "$shell" "$native/encoder_frame.sh" --state "$kind" changed cases >packet 2>err || status=$?
     if [ "$digest" = refused ]; then
         [ "$status" = 1 ] && [ ! -s packet ] || fail "accepted changed $kind $symbol $index"
         observed=yes
@@ -145,7 +154,7 @@ mutations() {
     cp "header.$1" header
     status=0
     PATH=$2 MAKOTO_ENCODER_CONTROLS=$work/controls \
-        sh "$native/encoder_frame.sh" --mutations --release release.dylib >packet 2>err || status=$?
+        "$shell" "$native/encoder_frame.sh" --mutations --release release.dylib >packet 2>err || status=$?
 }
 mutations refused "$work/tools:$PATH"
 [ "$status" = 0 ] && [ "$(cat packet)" = 'Rejected control' ] || { cat err >&2; fail 'accepted the refused control'; }
@@ -190,8 +199,170 @@ printf '\037\040\003\325' | dd of=replay/first.dylib bs=1 seek="$offset" conv=no
 echo '{}' >stage/library.core.json
 jq -cn '{controls:[["first",0,0,"admitted"],["second",0,0,"admitted"]],tasks:[],jobs:1}' >replay/request
 status=0
-MAKOTO_PUBLIC_PREFLIGHT=unused MAKOTO_ENCODER_PREFLIGHT=unused \
-    sh "$native/encoder_frame.sh" --public-replay replay stage >packet 2>err || status=$?
+"$shell" "$native/encoder_frame.sh" --public-replay replay stage >packet 2>err || status=$?
 [ "$status" = 1 ] && [ ! -e replay/observations ] && grep -q '^could not copy replay/second.dylib$' err ||
     { cat err >&2; fail 'counted a missing image as a rejected control'; }
-echo "Matched $total frame goals, $accepted changed goals and $refused refusals. Rejected $malformed malformed requests."
+# Each program which the driver starts has to print its result. Replace one
+# at a time by a program which prints nothing and ends with 0. No such run
+# may succeed, publish a file or count a control as rejected. The copy of
+# the driver has stand-ins for the two CRC proofs. Lean, leanchecker and the
+# RUP reader are stand-ins too. The last two print nothing on success. A
+# row of fixtures/silent names the mode, the program with its first argument
+# and the reason. "-" in place of the program is the complete run.
+core=$native/encoder_preflight/fixtures/core.json
+mkdir -p native/release lean real quiet
+cp "$native/encoder_frame.sh" "$native/core_axioms.lean.inc" "$native/core_lrat.sh" native/
+cp "$native/release/literal_tools.sh" native/release/
+cp "$MAKOTO_IMAGE_READER" real/image
+cp "$MAKOTO_FRAME_EFFECTS" real/frame_effects
+cp "$MAKOTO_PUBLIC_FRAME" real/public_frame
+cp "$MAKOTO_ENCODER_FRAMES" real/encoder_frames
+cp "$MAKOTO_PUBLIC_PREFLIGHT" real/public_preflight
+cp "$MAKOTO_ENCODER_PREFLIGHT" real/encoder_preflight
+cp tools/lake real/lake
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v shasum)" >real/shasum
+printf '#!/bin/sh\ncat "%s/header" "%s/control"\n' "$work" "$work" >real/encoder_controls
+# Lean writes a module. It asks the solver only if there is a theorem.
+cat >real/lean <<'EOF'
+#!/bin/sh
+if [ "$(cat "$QUIET/refuted")" = yes ]; then echo 'error: The prover found a counterexample'; exit 1; fi
+out=''
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = -o ]; then out=$2; fi
+    shift
+done
+if [ -s "$1" ] && [ -n "${MAKOTO_CORE_LRAT_DIR:-}" ]; then
+    [ -n "$MAKOTO_CORE_CADICAL" ] || exit 1
+    echo 1 >"$MAKOTO_CORE_LRAT_DIR/problem.cnf"
+    echo 1 >"$MAKOTO_CORE_LRAT_DIR/refutation.lrat"
+fi
+echo module >"$out"
+EOF
+printf '#!/bin/sh\n[ -s "$LEAN_PATH/$1.olean" ]\n' >real/leanchecker
+printf '#!/bin/sh\n[ -s "$1" ] && [ -s "$2" ]\n' >real/rup_check
+cat >real/crc64_edges.sh <<'EOF'
+#!/bin/sh
+while [ "$1" != --receipt ]; do shift; done
+cat "$QUIET/edges" >"$2"
+EOF
+cat >real/crc64_progress.sh <<'EOF'
+#!/bin/sh
+while [ "$1" != --out ]; do shift; done
+mkdir -p "$2"
+cat "$QUIET/progress" >"$2/progress.json"
+EOF
+cat >quiet/program <<'EOF'
+#!/bin/sh
+name=${0##*/}
+silent=$(cat "$QUIET/silent")
+case "$name $* " in "$silent "*) echo yes >"$QUIET/used"; exit 0 ;; esac
+exec "$QUIET/real/$name" "$@"
+EOF
+chmod +x real/* quiet/program
+for name in real/*; do cp quiet/program "quiet/${name#real/}"; done
+cp quiet/program native/crc64_edges.sh
+cp quiet/program native/release/crc64_progress.sh
+echo '{"stand-in":"edges"}' >edges
+echo '{"stand-in":"progress"}' >progress
+jq -c '[.[]|select(.[0]=="medium")]' release.cases >one.release
+cp one.release one.timed
+jq -c '.[:2]' public.cases >tasks
+cp tasks one.public
+cp replay/first.dylib nop.dylib
+jq -cn --slurpfile tasks tasks \
+    '{controls:[["nop",0,0,"admitted"],["nop",0,0,"preflight"]],tasks:$tasks[0],jobs:2}' >replay.request
+
+# drive ROUTE: run one mode of the driver. Its files go to a new directory.
+runs=0
+drive() {
+    runs=$((runs+1))
+    out=$work/run-$runs
+    mkdir "$out"
+    echo no >refuted
+    case $1 in
+        state-*) set -- --state "${1#state-}" "$work/${1#state-}.dylib" "$work/one.${1#state-}" ;;
+        timed) set -- "$work/timed.dylib" "$out/proof" ;;
+        frame) set -- --release-frame "$work/release.dylib" "$out/proof" "$out/report" "$out/trace" ;;
+        obligation) set -- --release-obligation "$work/release.dylib" "$core" "$out/goal" "$out/info" ;;
+        guards) set -- --guards --release --image "$work/release.dylib" --core "$core" --output "$out/proof" ;;
+        preflight) set -- --public-preflight "$work/public.dylib" "$core" "$out/proof" ;;
+        checked) set -- --observe-checked "$work/timed.dylib" "$out/proof" "$out/record" "$core" "$out/guards" "$out/conditions" ;;
+        controls)
+            cp control.refused control
+            cp header.refused header
+            set -- --mutations --release "$work/release.dylib" ;;
+        guard-controls)
+            echo yes >refuted
+            cp release.dylib control
+            echo '{"label":"control","last":true}' >header
+            set -- --guards --release --mutations --image "$work/release.dylib" --core "$core" ;;
+        replay)
+            mkdir "$out/replay" "$out/stage"
+            cp replay.request "$out/replay/request"
+            cp nop.dylib "$out/replay/"
+            cp public.dylib "$out/stage/libnorito_string.dylib"
+            cp "$core" "$out/stage/library.core.json"
+            set -- --public-replay "$out/replay" "$out/stage" ;;
+    esac
+    status=0
+    (
+        QUIET=$work PATH=$work/quiet:$PATH
+        MAKOTO_IMAGE_READER=$work/quiet/image
+        MAKOTO_FRAME_EFFECTS=$work/quiet/frame_effects
+        MAKOTO_PUBLIC_FRAME=$work/quiet/public_frame
+        MAKOTO_ENCODER_FRAMES=$work/quiet/encoder_frames
+        MAKOTO_PUBLIC_PREFLIGHT=$work/quiet/public_preflight
+        MAKOTO_ENCODER_PREFLIGHT=$work/quiet/encoder_preflight
+        MAKOTO_ENCODER_CONTROLS=$work/quiet/encoder_controls
+        MAKOTO_RUP_CHECK=$work/quiet/rup_check
+        MAKOTO_STREAM_RUP=$MAKOTO_RUP_CHECK
+        export QUIET PATH MAKOTO_IMAGE_READER MAKOTO_FRAME_EFFECTS MAKOTO_PUBLIC_FRAME MAKOTO_ENCODER_FRAMES \
+            MAKOTO_PUBLIC_PREFLIGHT MAKOTO_ENCODER_PREFLIGHT MAKOTO_ENCODER_CONTROLS MAKOTO_RUP_CHECK MAKOTO_STREAM_RUP
+        exec "$shell" "$work/native/encoder_frame.sh" "$@"
+    ) >packet 2>err || status=$?
+}
+# unpublished LABEL: the last run failed without any result.
+unpublished() {
+    [ "$status" != 0 ] && [ ! -s packet ] || { cat err >&2; fail "accepted $1"; }
+    for file in report trace goal info record conditions replay/observations; do
+        [ ! -e "$out/$file" ] || fail "published $file after $1"
+    done
+}
+silenced=0
+while IFS=$tab read -r route silent reason <&3; do
+    case $silent in
+        -)  echo none >silent
+            drive "$route"
+            [ "$status" = 0 ] || { cat err >&2; fail "no result of $route"; }
+            case $route in
+                frame) [ -s "$out/report" ] && [ -s "$out/trace" ] ;;
+                obligation) [ -s "$out/goal" ] && [ -s "$out/info" ] ;;
+                replay) jq -e '.rejected==["nop","nop"] and (.counts|length)==2' "$out/replay/observations" >/dev/null ;;
+                *controls) [ "$(cat packet)" = 'Rejected control' ] ;;
+                *) [ -s packet ] ;;
+            esac || fail "no output of $route"
+            continue ;;
+    esac
+    printf '%s\n' "$silent" >silent
+    : >used
+    drive "$route"
+    [ -s used ] || fail "$route does not start $silent"
+    unpublished "$route without a result of $silent"
+    [ "$reason" = - ] || grep -q "$reason" err || { cat err >&2; fail "other failure: $route $silent"; }
+    silenced=$((silenced+1))
+done 3<"$here/fixtures/silent"
+echo none >silent
+# An empty receipt of a CRC proof is no result either.
+for file in edges progress; do
+    cp "$file" saved
+    : >"$file"
+    drive replay
+    unpublished "an empty receipt: $file"
+    cp saved "$file"
+done
+# The frame record is published only together with the conditions. The small
+# encoder passes the frame proofs and has other preflight guards.
+drive checked
+[ -s "$out/proof/short-or-oversize/FrameCandidate.olean" ] || fail 'no frame proofs'
+unpublished 'refused conditions'
+echo "Matched $total frame goals, $accepted changed goals and $refused refusals. Rejected $malformed malformed requests and $silenced silent programs."

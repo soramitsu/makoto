@@ -42,13 +42,16 @@ fi
 
 # Status 1 is an ordinary refusal by a checker. A crash, a missing program
 # or an input which could not be written must never count as a rejected
-# control. Only this function records a refusal.
+# control. Only this function records a refusal. Every program below prints
+# its result, so success without output is an error as well.
 denied=
 tool() {
+    true >"$work/output" || fail "could not write $work/output"
     status=0
-    "$@" || status=$?
+    "$@" >"$work/output" || status=$?
     case $status in
-        0) return 0 ;;
+        0)  [ -s "$work/output" ] || fail "$1 printed no result"
+            cat "$work/output" || fail "could not copy the result of $1" ;;
         1) denied=yes; return 1 ;;
         *) fail "$1 ended with status $status" ;;
     esac
@@ -113,7 +116,7 @@ guard_claim() {
 }
 
 guard_module() {
-    "$lifter" render "$guard/binders" "$guard/proposition" "$native/core_axioms.lean.inc" \
+    tool "$lifter" render "$guard/binders" "$guard/proposition" "$native/core_axioms.lean.inc" \
         >"$1/Prepared.lean" || fail 'could not write the preflight theorem'
 }
 
@@ -166,9 +169,9 @@ frame_packet() {
     if [ "$2" = release ]; then
         {
             printf '{"short":'
-            "$effects" short
+            tool "$effects" short || fail 'no plan for a short output'
             printf ',"bad-alignment":'
-            "$effects" bad-alignment
+            tool "$effects" bad-alignment || fail 'no plan for a bad alignment'
             printf '}'
         } >"$frame/refusals"
         written "$frame/refusals"
@@ -277,6 +280,7 @@ frame_run() {
         row=$((row+1))
     done
     digest=$(shasum -a 256 <"$work/frame/image")
+    [ -n "$digest" ] || fail 'shasum printed no result'
     jq -c --arg kind "$2" --arg digest "${digest%% *}" '{image_sha256:$digest,
         partitions:(reduce .cases[] as $x ({};.[$x.name]=$x.visited)),instructions,
         requires:((if $kind=="release" then [] else ["the timed compact prefix writer"] end) +
@@ -295,7 +299,7 @@ need_solver() {
 # control FAMILY INDEX: write one changed image and its description.
 control() {
     mkdir -p "$work/changed"
-    "$controls" "$1" "$work/metadata" "$work/base/image" "$2" >"$work/control" ||
+    tool "$controls" "$1" "$work/metadata" "$work/base/image" "$2" >"$work/control" ||
         fail "no control $2 for this encoder"
     head -n 1 "$work/control" >"$work/changed/header"
     tail -n +2 "$work/control" >"$work/changed/image"
@@ -321,7 +325,7 @@ guard_mutations() {
     need_solver
     controls=${MAKOTO_ENCODER_CONTROLS:-$(literal_build encoder_controls)}
     freeze "$1" base || exit 1
-    "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols"
+    tool "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols" || fail "no symbols in $1"
     jq -cn --slurpfile rows "$work/symbols" '{symbols:$rows[0]}' >"$work/metadata"
     number=0
     while :; do
@@ -341,7 +345,7 @@ frame_mutations() {
     need_solver
     controls=${MAKOTO_ENCODER_CONTROLS:-$(literal_build encoder_controls)}
     freeze "$1" base || exit 1
-    "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols"
+    tool "$frames" symbols "$work/base/image" "$work/base/index" >"$work/symbols" || fail "no symbols in $1"
     family=frame
     printf 'null\n' >"$work/traced"
     if [ "$2" = release ]; then
@@ -423,6 +427,8 @@ public_replay() {
         --mutations --receipt "$work/crc64" --proof-dir "$stage/crc" >&2
     sh "$native/release/crc64_progress.sh" --image "$stage/libnorito_string.dylib" \
         --out "$stage/crc-progress" --timed >&2
+    written "$work/crc64"
+    written "$stage/crc-progress/progress.json"
     jq -cjS -n --slurpfile preflight "$work/preflight" --slurpfile packet "$work/frame/packet" \
         --slurpfile rejected "$work/rejected" --slurpfile crc64 "$work/crc64" \
         --slurpfile progress "$stage/crc-progress/progress.json" '{preflight:$preflight[0],
@@ -442,15 +448,17 @@ case ${1:-} in
         [ "$#" = 7 ] || [ "$#" = 8 ] || bad
         build_tools all
         frame_run "$2" timed "$3" "${8:-}" >"$work/report"
-        jq -cj . "$work/report" >"$4"
+        jq -cj . "$work/report" >"$work/record"
         guard_proof frame "$5" "$prepared" checked "$6" || exit 1
-        guard_receipt frame | jq -cj . >"$7" ;;
+        guard_receipt frame | jq -cj . >"$work/info"
+        cp "$work/record" "$4"
+        cp "$work/info" "$7" ;;
     --release-obligation)
         [ "$#" = 5 ] || bad
         build_tools guards
         freeze "$2" frame || exit 1
         guard_claim frame "$3" "$prepared" release || exit 1
-        "$lifter" goal "$guard/binders" "$guard/proposition" >"$work/goal"
+        tool "$lifter" goal "$guard/binders" "$guard/proposition" >"$work/goal" || fail 'could not write the goal'
         guard_receipt frame | jq -cjS '{symbol,entry,checked_words,max_steps_to_partition}' >"$work/info"
         cp "$work/goal" "$4"
         cp "$work/info" "$5" ;;
@@ -458,9 +466,11 @@ case ${1:-} in
         [ "$#" = 5 ] || [ "$#" = 6 ] || bad
         build_tools frames
         frame_run "$2" release "$3" "${6:-}" >"$work/report"
-        jq -cjS . "$work/report" >"$4"
+        jq -cjS . "$work/report" >"$work/record"
         jq -cj --slurpfile cases "$work/frame/cases" '[.cases|to_entries[]|.key as $i|.value|
-            [.name,$cases[0][$i][1]>0,$cases[0][$i][3],.caller,.crc,.zero]]' "$work/frame/packet" >"$5" ;;
+            [.name,$cases[0][$i][1]>0,$cases[0][$i][3],.caller,.crc,.zero]]' "$work/frame/packet" >"$work/trace"
+        cp "$work/record" "$4"
+        cp "$work/trace" "$5" ;;
     --public-preflight)
         [ "$#" = 4 ] || bad
         build_tools guards
@@ -481,7 +491,7 @@ case ${1:-} in
         encoder_cases >"$work/frame/cases"
         if [ "$2" = public ]; then
             partitions=${MAKOTO_PUBLIC_FRAME:-$(literal_build release/public_frame)}
-            "$partitions" tasks >"$work/frame/cases"
+            tool "$partitions" tasks >"$work/frame/cases" || fail 'no public cases'
         fi
         if [ -n "${4:-}" ]; then cp "$4" "$work/frame/cases"; fi
         frame_packet frame "$2" || exit 1
