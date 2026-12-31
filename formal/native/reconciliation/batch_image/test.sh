@@ -12,7 +12,7 @@ tmp=$(mktemp -d)
 # Only a run that reaches its end may report success.
 finished=
 trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 build() (
     # shellcheck source=/dev/null
     source "$dir/../reservation_host.sh" || return 1
@@ -115,7 +115,7 @@ refuse 'ambiguous or absent timing symbol filler' entry "$tmp/original" '*filler
 refuse 'missing or ambiguous symbol _filler' entry "$tmp/original" _filler
 refuse 'missing or ambiguous symbol _filler' code "$tmp/original" "$batch" _filler
 printf 'not an image' >"$tmp/text"
-refuse 'invalid or unsupported Mach-O image, export or Core entry table' text "$tmp/text"
+refuse 'expected a linked arm64 executable or dylib' text "$tmp/text"
 bash "$host" body "$tmp/original" >"$tmp/body"
 printf '\0' >>"$tmp/body"
 refuse 'different grouped fallback' grouped-frame "$tmp/original" "$tmp/body"
