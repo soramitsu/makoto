@@ -270,6 +270,18 @@ part_report() {
     : > "$tmp/verdicts"
     reports "$tmp/verdicts" '"assumptions":\[{"id":"main::ax","kind":"axiom"[^{}]*},{"id":"main::helper#s0","kind":"assume"[^{}]*}\]' \
         '"obligations":\[{[^{}]*"reason":"no_evidence"' '"totals":{"assumed":0,"open":4,"proved":0,"refuted":0,"total":4}'
+    # Inside a dispatch function a goal has the place of the statement, which is that of the first
+    # coercion. Elsewhere it has the place of the clause, which is unknown here.
+    "$bin/assemble" "$in/dispatch.core" > "$tmp/arm.json" || fail "report: the dispatch does not assemble"
+    for name in '{fn#0123456789abcdef}::call' arm '{fn#0123}::call' '{fn#0123456789ABCDEF}::call'; do
+        place=null
+        [ "$name" != '{fn#0123456789abcdef}::call' ] || place='"src/main.mkt@40"'
+        sed 's/"files":\[\]/"files":["src\/main.mkt"]/; s/"name":"arm"/"name":"'"$name"'"/; s/\("site":[0-9]*,"span":\){"file":4294967295,"hi":0,"lo":0}/\1{"file":0,"hi":52,"lo":40}/g' "$tmp/arm.json" > "$tmp/core.json"
+        "$bin/core-obligations" --rules=2 --json "$tmp/core.json" > "$tmp/text" || fail "report: $name"
+        for t in "\"id\":\"main::$name#s0.precondition.1\".*\"span\":$place}" '"id":"main::h#s0.precondition.1".*"span":null}'; do
+            grep -q "$t" "$tmp/text" || { cat "$tmp/text" >&2; fail "report: a goal of $name has another place"; }
+        done
+    done
     echo "obligations: 3 explanations, 2 requests and a proof report are those of the reference, and 5 more reports have the given verdicts"
 }
 
@@ -318,7 +330,7 @@ theorems() {
         FILENAME == ARGV[1] { number[$2] = substr($1, 2); next }
         FILENAME == ARGV[2] && /^def G[0-9]+ / { at = substr($2, 2); vars[at] = facts[at] = 0; next }
         FILENAME == ARGV[2] && /^    \(h[0-9]+ : / { facts[at]++; next }
-        FILENAME == ARGV[2] && /^  [^ ].* \([a-z0-9_]+ : / && !vars[at] {
+        FILENAME == ARGV[2] && /^  \342\210\200 \(/ && !vars[at] {
             line = $0
             while (match(line, /\([A-Za-z0-9_]+ : /)) { place[at, substr(line, RSTART+1, RLENGTH-4)] = ++vars[at]; line = substr(line, RSTART+RLENGTH) }
             next

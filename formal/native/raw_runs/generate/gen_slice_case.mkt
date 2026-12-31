@@ -1,0 +1,500 @@
+// Small programs, one per rule about slices: arrays lent whole or as ranges,
+// and functions that check, read, write and lend parts of a slice.
+use gen_case::R;
+use gen_case::V;
+use gen_case::W;
+use gen_case::close;
+use gen_case::close_with;
+use gen_case::idle;
+use gen_case::open;
+use gen_case::opt;
+use gen_case::save;
+use gen_case::wipe;
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::assign;
+use gen_core::block;
+use gen_core::branch;
+use gen_core::call;
+use gen_core::check_index;
+use gen_core::check_range;
+use gen_core::check_variant;
+use gen_core::cp;
+use gen_core::deref;
+use gen_core::drop_place;
+use gen_core::give;
+use gen_core::index;
+use gen_core::lend;
+use gen_core::let_array;
+use gen_core::let_bin;
+use gen_core::let_len;
+use gen_core::let_load;
+use gen_core::let_none;
+use gen_core::let_use;
+use gen_core::local;
+use gen_core::look;
+use gen_core::mv;
+use gen_core::num;
+use gen_core::payload;
+use gen_core::pl;
+use gen_core::range;
+use gen_core::same;
+use gen_core::temp;
+use gen_run::Batch;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::UNIT;
+use gen_types::array;
+use gen_types::slice;
+use gen_values::array_of;
+use gen_values::size;
+use gen_values::some_held;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+
+// ---- Parts -------------------------------------------------------------------
+
+// A checked range of p between two sizes.
+pub fn between(b: &mut Builder, c: u64, p: Place, lo: u64, hi: u64) -> Place uses alloc {
+    let low = temp(&mut b,SIZE);
+    let high = temp(&mut b,SIZE);
+    check_range(&mut b,c,p,lo,hi,low,high);
+    range(p,low,high)
+}
+// A checked element of p.
+pub fn spot(b: &mut Builder, c: u64, p: Place, i: u64) -> Place uses alloc {
+    let t = temp(&mut b,SIZE);
+    check_index(&mut b,c,t,i,p);
+    index(p,t)
+}
+// The byte in the box of a full option.
+pub fn content(p: Place) -> Place { deref(payload(p,1,0)) }
+
+fn part() -> u64 { slice(opt()) }
+fn cells() -> u64 { array(opt(),2) }
+
+// Function 0 has an array of three options in a mutable local and four sizes.
+const X: u64 = 5;
+const A: u64 = 1;
+const B: u64 = 2;
+const C: u64 = 3;
+const D: u64 = 4;
+fn begin(b: &mut Builder) -> u64 uses alloc {
+    let three = array(opt(),3);
+    let params = [three,V,SIZE,V,SIZE,V,SIZE,V,SIZE,V];
+    let c = open(&mut b,0,&params,three);
+    let x = local(&mut b,b"x",0,three,true);
+    assert x == X;
+    let_use(&mut b,c,X,mv(0));
+    c
+}
+fn end(b: &mut Builder, c: u64) uses alloc { close_with(&mut b,c,mv(X)); }
+fn go(b: &mut Builder, c: u64, k: u64) uses alloc { call(&mut b,c,NOWHERE,k); }
+fn first_range(b: &mut Builder, c: u64) -> Place uses alloc { between(&mut b,c,pl(X),cp(A),cp(B)) }
+fn last_range(b: &mut Builder, c: u64) -> Place uses alloc { between(&mut b,c,pl(X),cp(C),cp(D)) }
+
+// A function over one slice of options, which is its local 0.
+fn over(b: &mut Builder, k: u64, mode: u64) -> u64 uses alloc {
+    let params = [part(),mode];
+    open(&mut b,k,&params,UNIT)
+}
+// Empties the first element of its slice.
+fn first(b: &mut Builder, k: u64) uses alloc {
+    let c = over(&mut b,k,W);
+    let p = spot(&mut b,c,pl(0),num(0));
+    wipe(&mut b,c,p);
+    close(&mut b,c);
+}
+fn read(b: &mut Builder, c: u64, p: Place) uses alloc {
+    let t = temp(&mut b,BYTE);
+    let_load(&mut b,c,t,content(p));
+}
+
+// ---- Rows --------------------------------------------------------------------
+
+fn row(t: &mut Batch, w: u64, x: u64, y: u64, z: u64) uses alloc {
+    let at = gen_run::open_row(&mut t);
+    array_of(&mut t.rows,3);
+    for k in 0u64..3 { some_held(&mut t.rows,10+k); }
+    size(&mut t.rows,w);
+    size(&mut t.rows,x);
+    size(&mut t.rows,y);
+    size(&mut t.rows,z);
+    gen_run::close_row(&mut t,at);
+}
+const ONCE: u64 = 0;
+// Every pair of bounds up to four, and then the same pair again.
+const BOUNDS: u64 = 1;
+// Two ranges in an array of three.
+const QUADS: u64 = 2;
+// The indices of an array of three, one for each row.
+const INDICES: u64 = 3;
+fn rows(t: &mut Batch, what: u64) uses alloc {
+    if what == ONCE { row(&mut t,0,1,2,3); }
+    if what == BOUNDS { for w in 0u64..5 { for x in 0u64..5 { row(&mut t,w,x,w,x); } } }
+    if what == QUADS {
+        for w in 0u64..4 { for x in w..4 { for y in 0u64..4 { for z in y..4 { row(&mut t,w,x,y,z); } } } }
+    }
+    if what == INDICES { for w in 0u64..3 { row(&mut t,w,0,0,0); } }
+}
+// A new batch with its rows.
+fn started(folder: &[u8], what: u64) -> Batch uses alloc {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,what);
+    t
+}
+fn named(t: &mut Batch, names: &[u8], which: u64, depth: u64) -> Option<()> uses alloc,fs,io {
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&names,which,&mut name);
+    save(&mut t,&name,depth)
+}
+
+// ---- Ranges ------------------------------------------------------------------
+
+// A slice lent whole and as a range. Then range ends without a check, in the
+// other order, of two checks and of another array.
+const RANGES: [u8; 77] = b"slice_whole slice_range range_unchecked range_reversed range_mixed range_half";
+fn ranges(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,if which == 0 { ONCE } else if which < 4 { BOUNDS } else { QUADS });
+    let c = begin(&mut t.b);
+    if which == 0 { lend(&mut t.b,pl(X)); }
+    if which == 1 { let p = first_range(&mut t.b,c); lend(&mut t.b,p); }
+    if which == 2 { lend(&mut t.b,range(pl(X),A,B)); }
+    if which > 2 {
+        let e = temp(&mut t.b,SIZE);
+        let f = temp(&mut t.b,SIZE);
+        let g = temp(&mut t.b,SIZE);
+        let h = temp(&mut t.b,SIZE);
+        check_range(&mut t.b,c,pl(X),cp(A),cp(B),e,f);
+        check_range(&mut t.b,c,pl(X),cp(C),cp(D),g,h);
+        if which == 3 { lend(&mut t.b,range(pl(X),f,e)); }
+        if which == 4 { lend(&mut t.b,range(pl(X),e,h)); }
+        if which == 5 { lend(&mut t.b,range(pl(X),e,C)); }
+    }
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let params = [part(),W];
+    if which < 2 { first(&mut t.b,1); } else { idle(&mut t.b,1,&params); }
+    named(&mut t,&RANGES,which,3)
+}
+
+// Two slices of different lengths. An index and a range belong to one.
+const HALVES: [u8; 46] = b"index_own index_other range_other range_deeper";
+fn halves(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,INDICES);
+    let c = begin(&mut t.b);
+    let left = between(&mut t.b,c,pl(X),num(0),num(2));
+    let right = between(&mut t.b,c,pl(X),num(2),num(3));
+    lend(&mut t.b,left);
+    lend(&mut t.b,right);
+    same(&mut t.b,A);
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let params = [part(),W,part(),W,SIZE,V];
+    let d = open(&mut t.b,1,&params,UNIT);
+    if which == 0 { let p = spot(&mut t.b,d,pl(1),cp(2)); wipe(&mut t.b,d,p); }
+    if which == 1 {
+        let i = temp(&mut t.b,SIZE);
+        check_index(&mut t.b,d,i,cp(2),pl(0));
+        wipe(&mut t.b,d,index(pl(1),i));
+    }
+    if which >= 2 {
+        let low = temp(&mut t.b,SIZE);
+        let high = temp(&mut t.b,SIZE);
+        check_range(&mut t.b,d,pl(0),cp(2),num(2),low,high);
+        lend(&mut t.b,range(pl(if which == 2 { 1u64 } else { 0u64 }),low,high));
+        go(&mut t.b,d,2);
+    }
+    close(&mut t.b,d);
+    first(&mut t.b,2);
+    named(&mut t,&HALVES,which,3)
+}
+
+// What a loan of a slice leaves. The length stays, so an index and a range
+// stay checked. The variant of an element does not.
+const AFTER: [u8; 52] = b"slice_index_kept slice_check_ended slice_check_again";
+fn after(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,ONCE);
+    let c = begin(&mut t.b);
+    lend(&mut t.b,pl(X));
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let d = over(&mut t.b,1,W);
+    let p = spot(&mut t.b,d,pl(0),num(0));
+    check_variant(&mut t.b,d,p,1);
+    lend(&mut t.b,pl(0));
+    go(&mut t.b,d,2);
+    if which == 0 { wipe(&mut t.b,d,p); }
+    if which == 2 { check_variant(&mut t.b,d,p,1); }
+    if which > 0 { read(&mut t.b,d,p); }
+    close(&mut t.b,d);
+    first(&mut t.b,2);
+    named(&mut t,&AFTER,which,4)
+}
+fn range_kept(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,ONCE);
+    let c = begin(&mut t.b);
+    let p = between(&mut t.b,c,pl(X),num(1),num(3));
+    lend(&mut t.b,p);
+    go(&mut t.b,c,1);
+    lend(&mut t.b,pl(X));
+    go(&mut t.b,c,1);
+    lend(&mut t.b,p);
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    first(&mut t.b,1);
+    save(&mut t,b"range_kept",4)
+}
+// A range that may hold the checked element.
+fn range_check_ended(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,BOUNDS);
+    let c = begin(&mut t.b);
+    let e = spot(&mut t.b,c,pl(X),num(1));
+    check_variant(&mut t.b,c,e,1);
+    let p = first_range(&mut t.b,c);
+    lend(&mut t.b,p);
+    go(&mut t.b,c,1);
+    read(&mut t.b,c,e);
+    end(&mut t.b,c);
+    first(&mut t.b,1);
+    save(&mut t,b"range_check_ended",3)
+}
+
+// ---- Elements that are missing -----------------------------------------------
+
+fn emptied(folder: &[u8], lent: bool) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,ONCE);
+    let c = begin(&mut t.b);
+    lend(&mut t.b,pl(X));
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let d = over(&mut t.b,1,W);
+    let p = spot(&mut t.b,d,pl(0),num(0));
+    drop_place(&mut t.b,d,p);
+    if lent { look(&mut t.b,pl(0)); go(&mut t.b,d,2); }
+    close(&mut t.b,d);
+    let params = [part(),R];
+    idle(&mut t.b,2,&params);
+    if lent { save(&mut t,b"slice_emptied_lent",4) } else { save(&mut t,b"slice_emptied",4) }
+}
+fn range_emptied(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,BOUNDS);
+    let c = begin(&mut t.b);
+    let e = spot(&mut t.b,c,pl(X),num(1));
+    let p = first_range(&mut t.b,c);
+    drop_place(&mut t.b,c,e);
+    look(&mut t.b,p);
+    go(&mut t.b,c,1);
+    let v = temp(&mut t.b,opt());
+    let_none(&mut t.b,c,v);
+    assign(&mut t.b,c,e,mv(v));
+    end(&mut t.b,c);
+    let params = [part(),R];
+    idle(&mut t.b,1,&params);
+    save(&mut t,b"range_emptied_lent",4)
+}
+
+// A slice has no value of its own. The last three have a shared loan.
+const BODIES: [u8; 84] = b"slice_assigned slice_dropped range_dropped shared_written shared_lent slice_measured";
+fn body(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,ONCE);
+    let c = begin(&mut t.b);
+    if which < 3 { lend(&mut t.b,pl(X)); } else { look(&mut t.b,pl(X)); }
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let d = over(&mut t.b,1,if which < 3 { W } else { R });
+    if which == 0 {
+        let v = temp(&mut t.b,opt());
+        let a = temp(&mut t.b,array(opt(),1));
+        let_none(&mut t.b,d,v);
+        let items = [mv(v)];
+        let_array(&mut t.b,d,a,&items);
+        drop_place(&mut t.b,d,pl(0));
+        assign(&mut t.b,d,pl(0),mv(a));
+    }
+    if which == 1 { drop_place(&mut t.b,d,pl(0)); }
+    if which == 2 { let p = between(&mut t.b,d,pl(0),num(0),num(1)); drop_place(&mut t.b,d,p); }
+    if which == 3 { let p = spot(&mut t.b,d,pl(0),num(0)); wipe(&mut t.b,d,p); }
+    if which == 4 { lend(&mut t.b,pl(0)); go(&mut t.b,d,2); }
+    if which == 5 {
+        let n = temp(&mut t.b,SIZE);
+        let_len(&mut t.b,d,n,pl(0));
+        let p = between(&mut t.b,d,pl(0),num(1),cp(n));
+        let m = temp(&mut t.b,SIZE);
+        let_len(&mut t.b,d,m,p);
+        // Checks of a range, whose names no place can use.
+        let i = temp(&mut t.b,SIZE);
+        let low = temp(&mut t.b,SIZE);
+        let high = temp(&mut t.b,SIZE);
+        check_index(&mut t.b,d,i,num(1),p);
+        check_range(&mut t.b,d,p,num(2),cp(m),low,high);
+    }
+    close(&mut t.b,d);
+    first(&mut t.b,2);
+    named(&mut t,&BODIES,which,4)
+}
+
+// ---- Two loans of one array --------------------------------------------------
+
+const PAIRS: [u8; 126] = b"ranges_two ranges_read ranges_both_read range_and_index index_and_range range_twice range_and_whole range_and_moved four_loans";
+fn pairs(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,if which >= 5 && which < 8 { BOUNDS } else { QUADS });
+    let c = begin(&mut t.b);
+    let mut params = [part(),W,part(),W,part(),W,opt(),W];
+    let mut n = 2usize;
+    if which < 3 || which == 8 {
+        let p = first_range(&mut t.b,c);
+        let q = last_range(&mut t.b,c);
+        if which == 8 {
+            // Four loans leave six claims.
+            let i = spot(&mut t.b,c,pl(X),cp(B));
+            let j = spot(&mut t.b,c,pl(X),cp(C));
+            lend(&mut t.b,p);
+            lend(&mut t.b,i);
+            lend(&mut t.b,q);
+            lend(&mut t.b,j);
+            params[2] = opt();
+            n = 4;
+        } else {
+            if which == 0 { lend(&mut t.b,p); } else { look(&mut t.b,p); params[1] = R; }
+            if which == 2 { look(&mut t.b,q); params[3] = R; } else { lend(&mut t.b,q); }
+        }
+    } else if which == 4 {
+        let e = spot(&mut t.b,c,pl(X),cp(C));
+        check_variant(&mut t.b,c,e,1);
+        let p = first_range(&mut t.b,c);
+        lend(&mut t.b,content(e));
+        look(&mut t.b,p);
+        params[0] = BYTE;
+        params[3] = R;
+    } else {
+        let p = first_range(&mut t.b,c);
+        if which == 7 { look(&mut t.b,p); params[1] = R; } else { lend(&mut t.b,p); }
+        if which == 3 { let e = spot(&mut t.b,c,pl(X),cp(C)); lend(&mut t.b,e); params[2] = opt(); }
+        if which == 5 { lend(&mut t.b,p); }
+        if which == 6 { look(&mut t.b,pl(X)); params[3] = R; }
+        if which == 7 { give(&mut t.b,X); params[2] = array(opt(),3); params[3] = V; }
+    }
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    idle(&mut t.b,1,&params[0..2*n]);
+    named(&mut t,&PAIRS,which,3)
+}
+
+// A slice whose halves are lent until one element is left.
+fn deep(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder,BOUNDS);
+    let c = begin(&mut t.b);
+    let p = first_range(&mut t.b,c);
+    lend(&mut t.b,p);
+    go(&mut t.b,c,1);
+    end(&mut t.b,c);
+    let d = over(&mut t.b,1,W);
+    let n = temp(&mut t.b,SIZE);
+    let m = temp(&mut t.b,SIZE);
+    let more = temp(&mut t.b,BOOL);
+    let one = temp(&mut t.b,BOOL);
+    let_len(&mut t.b,d,n,pl(0));
+    let_bin(&mut t.b,d,more,BINOP_GT,cp(n),num(1));
+    let both = block(&mut t.b);
+    let_bin(&mut t.b,both,m,BINOP_DIV,cp(n),num(2));
+    let left = between(&mut t.b,both,pl(0),num(0),cp(m));
+    let right = between(&mut t.b,both,pl(0),cp(m),cp(n));
+    lend(&mut t.b,left);
+    go(&mut t.b,both,1);
+    lend(&mut t.b,right);
+    go(&mut t.b,both,1);
+    let_bin(&mut t.b,d,one,BINOP_EQ,cp(n),num(1));
+    let last = block(&mut t.b);
+    let e = spot(&mut t.b,last,pl(0),num(0));
+    wipe(&mut t.b,last,e);
+    let rest = block(&mut t.b);
+    let none = block(&mut t.b);
+    branch(&mut t.b,rest,cp(one),last,none);
+    branch(&mut t.b,d,cp(more),both,rest);
+    close(&mut t.b,d);
+    save(&mut t,b"slice_deep",7)
+}
+
+// Ranges below an index, a field and a box. Nothing follows a range, which
+// the last one tries. The array of two rows is local 3.
+const GRIDS: [u8; 53] = b"range_below range_beside range_of_rows range_not_last";
+fn grids(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    for i in 0u64..3 {
+        for j in 0u64..3 {
+            let at = gen_run::open_row(&mut t);
+            array_of(&mut t.rows,2);
+            for k in 1u64..3 {
+                array_of(&mut t.rows,2);
+                some_held(&mut t.rows,10*k);
+                some_held(&mut t.rows,10*k+1);
+            }
+            size(&mut t.rows,i);
+            size(&mut t.rows,j);
+            gen_run::close_row(&mut t,at);
+        }
+    }
+    let grid = array(cells(),2);
+    let owned = [grid,V,SIZE,V,SIZE,V];
+    let c = open(&mut t.b,0,&owned,grid);
+    let id = local(&mut t.b,b"x",0,grid,true);
+    let x = pl(id);
+    let_use(&mut t.b,c,id,mv(0));
+    let mut params = [part(),W,part(),W];
+    let mut n = 2usize;
+    if which == 0 {
+        let p = spot(&mut t.b,c,x,cp(1));
+        let q = spot(&mut t.b,c,x,cp(2));
+        let r = between(&mut t.b,c,p,num(0),num(1));
+        let s = between(&mut t.b,c,q,num(1),num(2));
+        lend(&mut t.b,r);
+        lend(&mut t.b,s);
+    }
+    if which == 1 {
+        let p = spot(&mut t.b,c,x,num(0));
+        let r = between(&mut t.b,c,p,num(0),num(1));
+        let e = spot(&mut t.b,c,p,cp(1));
+        lend(&mut t.b,r);
+        lend(&mut t.b,e);
+        params[2] = opt();
+    }
+    if which == 2 {
+        let r = between(&mut t.b,c,x,num(0),cp(1));
+        let e = spot(&mut t.b,c,x,cp(2));
+        lend(&mut t.b,r);
+        lend(&mut t.b,e);
+        params[0] = slice(cells());
+    }
+    if which == 3 {
+        let r = between(&mut t.b,c,x,num(0),num(2));
+        let e = spot(&mut t.b,c,r,num(1));
+        look(&mut t.b,e);
+        params[0] = cells();
+        params[1] = R;
+        n = 1;
+    }
+    go(&mut t.b,c,1);
+    close_with(&mut t.b,c,mv(id));
+    idle(&mut t.b,1,&params[0..2*n]);
+    named(&mut t,&GRIDS,which,3)
+}
+
+pub fn slices(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    for which in 0u64..6 { ranges(&folder,which)?; }
+    for which in 0u64..4 { halves(&folder,which)?; }
+    for which in 0u64..3 { after(&folder,which)?; }
+    range_kept(&folder)?;
+    range_check_ended(&folder)?;
+    emptied(&folder,false)?;
+    emptied(&folder,true)?;
+    range_emptied(&folder)?;
+    for which in 0u64..6 { body(&folder,which)?; }
+    for which in 0u64..9 { pairs(&folder,which)?; }
+    deep(&folder)?;
+    for which in 0u64..4 { grids(&folder,which)?; }
+    Some(())
+}

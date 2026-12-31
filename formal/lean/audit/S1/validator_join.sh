@@ -96,12 +96,6 @@ sh "$src/formal/lean/audit/S1/observers/build.sh" "$compiler" "$observer" valida
 snapshot() { sh "$here/observers/freeze.sh" check "$root" "$src" || fail 'changed validator or observer'; }
 snapshot
 
-# The driver knows the reports by the words of the validator that they were
-# first written for.
-named() {
-    sed -e 's/^Checked 4225 joins /Checked 4225 Rust joins /' -e 's/^Checked 48 If /Checked 48 Rust If /' \
-        -e 's/^Checked 6 nested /Checked 6 Rust nested /' -e 's/ in 15 programs\.$/ in 15 Rust programs./' "$1"
-}
 compare() {
     cp "$work/original-rows" "$work/rows.jsonl"
     cp "$work/original-branches" "$work/branches.jsonl"
@@ -117,8 +111,7 @@ compare() {
     rc=0
     "$observer" join "$work/rows.jsonl" "$work/branches.jsonl" "$work/nested.jsonl" "$work/windows.jsonl" "$work" \
         >"$work/observed-$1.log" 2>&1 || rc=$?
-    named "$work/observed-$1.log" >"$work/named.log"
-    "$validator" join-check "$work/named.log" "$1" "$rc" >"$work/report" || {
+    "$validator" join-check "$work/observed-$1.log" "$1" "$rc" >"$work/report" || {
         tail -c 2500 "$work/observed-$1.log" >&2
         exit 1
     }

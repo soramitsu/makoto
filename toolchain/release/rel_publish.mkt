@@ -2,7 +2,9 @@
 // (kotowari/05-toolchain.md section 2). A generation is the directory
 // target/releases/HEX, where HEX is the digest of its Ofuda, and
 // target/release is a link to the current one. An existing generation is
-// compared and never rewritten. The preceding one stays, older ones go.
+// compared and never rewritten. The preceding one stays, older ones go. On
+// Windows target/release is a file with these digits, and a generation whose
+// program still runs goes with a later release.
 //
 // Interface
 //   stage(path, problem) -> Stage     the identity of a stage directory that
@@ -524,6 +526,73 @@ fn process(prefix: &[u8]) -> Vec<u8> uses alloc, env {
     out
 }
 
+// Windows has a file with the digest of the current generation in place of
+// the link, because a program that runs cannot be renamed away.
+fn at_fault(s: &Session, why: &[u8], r: &mut Refusal) uses alloc {
+    say(&mut r.words,b"cannot publish release at {}: {}",&s.target,&why,b"");
+}
+
+// The generation that this file names, or nothing when there is no file. A
+// damaged file, a link and a directory are refused.
+fn pointed(s: &Session, link: &[u8], r: &mut Refusal) -> Vec<u8> uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    let kind = match host::look(&link,false) {
+        Ok(f) => f.kind,
+        Err(e) => {
+            if e != -2 { let why = host::message(e); at_fault(&s,&why,&mut r); }
+            return vec_new();
+        },
+    };
+    if kind != host::REGULAR {
+        let why = fill(b"unexpected file type at {}",&link,b"",b"");
+        at_fault(&s,&why,&mut r);
+        return vec_new();
+    }
+    let data = match std::fs::read(&link,66) {
+        Ok(all) => all,
+        Err(e) => {
+            // A longer file is no pointer either.
+            if e == -27 { let none = rel_windows::generation(b"",&mut problem); } else { let why = host::message(e); put(&mut problem,&why); }
+            at_fault(&s,&problem,&mut r);
+            return vec_new();
+        },
+    };
+    let name = rel_windows::generation(&data,&mut problem);
+    if problem.len() > 0 { at_fault(&s,&problem,&mut r); }
+    name
+}
+
+fn switch_pointer(s: &Session, link: &[u8], hex: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    let own = process(b".release.");
+    let new = below(&s.target,&own);
+    let gone = os_unlink(&new,new.len());
+    let text = rel_windows::pointer(&hex);
+    let mut rc = host::write_synced(&new,&text,0o644);
+    if rc == 0 {
+        rc = host_calls::sys_rename(&new,&link,false);
+        if rc < 0 { let left = os_unlink(&new,new.len()); }
+    }
+    if rc < 0 { let why = host::message(rc); at_fault(&s,&why,&mut r); return false; }
+    true
+}
+
+// An open program can delay the removal of its generation until a later
+// release. The new name keeps a tree that is partly removed out of the
+// digests.
+fn retire(store: &[u8], hex: &[u8], previous: &[u8]) uses alloc, fs {
+    let names = match std::directory::names(&store,COUNT) { Ok(l) => l, Err(e) => { return; }, };
+    for i in 0usize..names.len() {
+        if std::byte_index::compare(&names[i],&hex) == 0 || std::byte_index::compare(&names[i],&previous) == 0 { continue; }
+        let path = below(&store,&names[i]);
+        if rel_windows::is_retired(&names[i]) { let left = host::remove_tree(&path,DEPTH); continue; }
+        if !is_generation(&names[i]) { continue; }
+        let name = fill(b".retired-{}",&names[i],b"",b"");
+        let aside = below(&store,&name);
+        let rc = host_calls::sys_rename(&path,&aside,true);
+        if rc >= 0 { let left = host::remove_tree(&aside,DEPTH); }
+    }
+}
+
 // The name in the store that the public link had before. An older layout has
 // a directory in its place, which moves into the store.
 fn displace(s: &Session, link: &[u8], r: &mut Refusal) -> Vec<u8> uses alloc, env, fs {
@@ -581,6 +650,7 @@ fn remove_others(store: &[u8], hex: &[u8], previous: &[u8]) -> i64 uses alloc, f
 
 // A reader can still open files of the preceding generation, so it stays.
 fn prune(s: &Session, link: &[u8], hex: &[u8], previous: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    if host::windows() { retire(&s.store,&hex,&previous); return true; }
     let rc = remove_others(&s.store,&hex,&previous);
     if rc >= 0 { return true; }
     let dest = below(&s.store,&hex);
@@ -594,6 +664,13 @@ pub fn install(s: &Session, hex: &[u8], r: &mut Refusal) -> bool uses alloc, env
     if s.lock < 0 { say(&mut r.words,b"the release store is not locked",b"",b"",b""); return false; }
     let dest = below(&s.store,&hex);
     let link = below(&s.target,b"release");
+    let windows = host::windows();
+    let mut previous: Vec<u8> = vec_new();
+    if windows {
+        let named = pointed(&s,&link,&mut r);
+        if r.words.len() > 0 { return false; }
+        put(&mut previous,&named);
+    }
     let mut there = true;
     match host::look(&dest,false) {
         Ok(f) => {},
@@ -608,10 +685,14 @@ pub fn install(s: &Session, hex: &[u8], r: &mut Refusal) -> bool uses alloc, env
         let rc = host_calls::sys_rename(&s.stage,&dest,true);
         if rc < 0 { let why = host::message(rc); say(&mut r.words,b"cannot move the staged release: {}",&why,b"",b""); return false; }
     }
-    let previous = displace(&s,&link,&mut r);
-    if r.words.len() > 0 { return false; }
+    if !windows {
+        let named = displace(&s,&link,&mut r);
+        if r.words.len() > 0 { return false; }
+        put(&mut previous,&named);
+    }
     if std::byte_index::compare(&previous,&hex) != 0 {
-        if !switch_link(&s,&link,&hex,&mut r) { return false; }
+        let done = if windows { switch_pointer(&s,&link,&hex,&mut r) } else { switch_link(&s,&link,&hex,&mut r) };
+        if !done { return false; }
         if !prune(&s,&link,&hex,&previous,&mut r) { return false; }
     }
     put(&mut r.place,&dest);

@@ -22,8 +22,9 @@ use rel_release::Release;
 use src_object::Object;
 
 // asked is the proof profile of the command line, or cmd_inputs::ANY, and
-// grouped says that the reviews are those of a workspace.
-pub struct Asked { pub locked: bool, pub asked: usize, pub grouped: bool }
+// grouped says that the reviews are those of a workspace. remarks asks for
+// the performance report.
+pub struct Asked { pub locked: bool, pub asked: usize, pub grouped: bool, pub remarks: bool }
 
 // The regenerated goals and the toolchain that they were made with.
 struct Goals { g: Doc, goals: usize, t: Doc, tool: usize, core: rel_core::Core, name: Vec<u8>, w: Doc, plans: usize, lock: Committed }
@@ -249,7 +250,29 @@ fn authentic(v: &Release, dest: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
     problem
 }
 
-fn installed(v: &mut Release, p: &Package, x: &Goals, root: &[u8], work: &[u8], bytes: &[u8], b: &cert_evidence::Bundle) -> bool uses alloc,env,fs,io,time {
+// The performance report as rel_release::publish prints it, from one more
+// compile of the C in dir. A library has no C of its own.
+fn explained(v: &Release, p: &mut Package, m: &Built, dir: &[u8], work: &[u8], carried: &Object) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    let mut source: Vec<u8> = vec_new();
+    let mut digest: Vec<u8> = vec_new();
+    let mut stage: Vec<u8> = vec_new();
+    let mut part = 0u64;
+    if !p.i.library {
+        let file = below(&dir,b"program.c");
+        let own = text(&m.n,find(&m.n,m.native,b"generated_c"));
+        put(&mut source,&file);
+        put(&mut digest,&own);
+        put(&mut stage,&work);
+        part = dr_build::needs(&p.core)?;
+    }
+    let made = dr_speed::describe(&mut p.tools.k,&carried,&p.i.root,&p.core,&p.e.src,true,part & rc_target::RUNTIME != 0,&source,&digest,&stage)?;
+    let mut l = rel_log::log(v.log.json);
+    if l.json { rel_log::record(&mut l,b"performance",&made.d,made.t); } else { rel_log::words(&mut l,&made.words); }
+    let lines = copy(&l.out);
+    Some(lines)
+}
+
+fn installed(v: &mut Release, p: &Package, x: &Goals, root: &[u8], work: &[u8], bytes: &[u8], b: &cert_evidence::Bundle, report: &[u8]) -> bool uses alloc,env,fs,io,time {
     let target = below(&root,b"target");
     let out = below(&work,b"out");
     let mut stage = rel_publish::nowhere();
@@ -259,7 +282,7 @@ fn installed(v: &mut Release, p: &Package, x: &Goals, root: &[u8], work: &[u8], 
     if why.len() > 0 { rel_release::failed(&mut v,b"K0306",&why); return false; }
     if !rel_release::ready(&mut v,&target,&stage) { return false; }
     let problem = authentic(&v,&name);
-    rel_release::publish(&mut v,&p.k,p.table,&root,&target,&problem,&p.core,&x.core)
+    rel_release::publish(&mut v,&p.k,p.table,&root,&target,&problem,&p.core,&x.core,&report)
 }
 
 fn made(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &mut Package, s: &Stages, a: &Asked, f: &Flags, dir: &[u8], root: &[u8], work: &[u8], carried: &Object) -> Built uses alloc,env,fs,io,time {
@@ -278,7 +301,12 @@ fn finished(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &mut Packag
     }
     if !rel_release::certify(&mut v,&p.k,p.table,&p.core,&x.core,&x.t,x.tool,&x.g,x.goals,&e.q,e.outcomes,&m.bytes,&m.n,m.native,&m.measured,m.reproduced,&e.b,&p.e.src) { return ended(&v); }
     cmd_history::enter(&mut h,b"publish");
-    if installed(&mut v,&p,&x,&root,&work,&m.bytes,&e.b) { 0 } else { ended(&v) }
+    let mut report: Vec<u8> = vec_new();
+    if a.remarks {
+        let lines = match explained(&v,&mut p,&m,&dir,&work,&carried) { Some(all) => all, None => { return mismatch(&mut v,b"the checked program cannot be read again"); }, };
+        put(&mut report,&lines);
+    }
+    if installed(&mut v,&p,&x,&root,&work,&m.bytes,&e.b,&report) { 0 } else { ended(&v) }
 }
 
 fn steps(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &mut Package, s: &Stages, a: &Asked, f: &Flags, dir: &[u8], root: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io,time {
@@ -294,7 +322,7 @@ fn steps(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &mut Package, 
     if m.code != 0 { return m.code; }
     let lock = below(&root,b"Kamotsu.lock");
     if !rel_release::proved(&mut v,&p.k,p.table,&p.core,&x.core,&x.g,x.goals,&x.w,x.plans,&m.q,m.outcomes,&x.lock,&lock,&p.e.src) { return ended(&v); }
-    if !p.i.library { cmd_history::enter(&mut h,b"native"); }
+    cmd_history::enter(&mut h,b"native");
     let staging = below(&root,b"target/kamotsu/staging");
     let work = match host::work_directory(&staging,b"release-") {
         Ok(path) => path,
@@ -327,7 +355,7 @@ pub fn release(r: &mut Reporter, root: &[u8], f: &Flags, a: &Asked, carried: &Ob
     let asked = request(&f,a.grouped);
     if rel_release::approve(&mut v,&p.k,p.table,&policy,&asked,&p.e.src) {
         show(&mut v);
-        let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+        let dir = dr_prove::prepare(&mut r,&p);
         if dir.len() > 0 { code = steps(&mut r,&mut v,&mut h,&mut p,&s,&a,&f,&dir,&root,&carried); }
         dr_stage::remove(&dir);
     }

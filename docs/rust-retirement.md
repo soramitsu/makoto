@@ -106,7 +106,8 @@ independent reference before deleting the implementation that supplied it.
 | Learn two comparison-collector tests in `induction/comparisons.rs` | [Stored Core reader](../toolchain/learn/induction/operands.mkt), [scope and order tests](../toolchain/learn/induction/operand_tests.mkt) and [reproduction](learn-ranking.md#reading-comparison-values-from-stored-core) | The collector kept the first 32 of 128 values and followed wrapped constants without leaking branch-local values. The ordinary and sanitized checks matched ten values from Norito’s `simdutf8::valid_utf8` and refused a missing function body. |
 | Learn guided and nine opaque cases in `induction/tests.rs` and the `makoto-front` dev dependency | [Checked source fixture](../toolchain/learn/induction/suggestions/src/main.mkt), [guided check](../toolchain/learn/induction/guided_tests.mkt) and [opaque checks](../toolchain/learn/induction/opaque_tests.mkt) | The caller supplied 222 where the inspected teacher returned 111. All eight neighbors kept XOR. The 64-value product used 4,096 pairs and 16 neighbors. Both shift directions and interval endpoints passed. Incomplete guards, malformed vocabularies and out-of-range labels failed closed. |
 | Learn parity, eight feedback and two additional opaque cases in `induction/tests.rs` and their shared point checks | [Trace reduction](../toolchain/learn/induction/comparisons.mkt), [ordered sweep](../toolchain/learn/induction/ordered.mkt) and [external teacher checks](../toolchain/learn/induction/ordered_tests.mkt) | The first 32 comparisons determine parity. A reversed comparison located a nested exception across 32-, 64- and 16-bit fields. A 33rd comparison could not supply a label. Five misses exhausted the one-unit budget without publishing a partial repair. |
-| Learn example `induction_ranking.rs` | [Ranking study](../toolchain/learn/induction/study.mkt), [operator corpus](../toolchain/learn/induction/corpus.mkt), [search](../toolchain/learn/induction/search.mkt) and [scheduler](../toolchain/learn/induction/schedule.mkt) | The [check](../toolchain/learn/induction/check.sh) passed all 127 module tests and the checked source fixture in both ordinary and sanitized builds. All 126 rows matched on deterministic fields with and without sanitizers and with the rebuilt seed. The 109 fits and 17 work-limit refusals reproduced all ten [original](learn-ranking.md#equal-budget-search) and [expanded](learn-adaptive.md#search-at-equal-budgets) summary rows for the current policies and 24 individual work totals. |
+| Learn last 58 cases in `induction/tests.rs` and its module registration | [Direct proposals](../toolchain/learn/induction/bit_probe_tests.mkt), [checked teachers](../toolchain/learn/induction/bit_teacher_tests.mkt) and [boundary cases](../toolchain/learn/induction/bit_teacher_cases.mkt) | The [ranking check](../toolchain/learn/induction/check.sh) passed all 18 direct and 40 checked cases in ordinary and sanitized builds. The default [paired check](../toolchain/learn/induction/multiple-check.sh) reproduced the 29-line report. |
+| Learn example `induction_ranking.rs` | [Ranking study](../toolchain/learn/induction/study.mkt), [operator corpus](../toolchain/learn/induction/corpus.mkt), [search](../toolchain/learn/induction/search.mkt) and [scheduler](../toolchain/learn/induction/schedule.mkt) | The [check](../toolchain/learn/induction/check.sh) passed all 195 module tests and the checked source fixture in both ordinary and sanitized builds. All 126 rows matched on deterministic fields with and without sanitizers and with the rebuilt seed. The 109 fits and 17 work-limit refusals reproduced all ten [original](learn-ranking.md#equal-budget-search) and [expanded](learn-adaptive.md#search-at-equal-budgets) summary rows for the current policies and 24 individual work totals. |
 | Learn example `counterexamples/labels.rs` and its audit dispatch | [Paired teachers](../toolchain/learn/induction/pairs.mkt), [query cache](../toolchain/learn/induction/queries.mkt), [point repair](../toolchain/learn/induction/opaque.mkt) and [transcript comparison](../toolchain/learn/induction/labels.mkt) | The [check](../toolchain/learn/induction/labels-check.sh) passed 58 tests. All 64 rows matched with and without sanitizers and with the rebuilt seed. Both budgets reproduced the [published query totals, 72 hidden errors and eight positive controls](learn-adaptive.md#what-the-24-label-only-failures-reveal). |
 | Learn example `counterexamples.rs` modes `--multiple`, `--multiple --bit`, `--fresh` and `--parity-case` | [Study](../toolchain/learn/induction/multiple.mkt), [refit](../toolchain/learn/induction/refit.mkt), [checked teachers](../toolchain/learn/induction/comparisons.mkt), [full orderings](../toolchain/learn/induction/feedback.mkt) and [bit search](../toolchain/learn/induction/bit.mkt) | The [check](../toolchain/learn/induction/multiple-check.sh) passed 81 tests and six argument refusals. All 1,611 report rows matched across ordinary, sanitized and rebuilt-seed runs. |
 | Learn example `counterexamples.rs` sweeps from `--paired` through `--twenty-two-validation` | [Fixture streams](../toolchain/learn/induction/sweeps.mkt), [archived coordinates and filters](../toolchain/learn/induction/archive.mkt) and [reports](../toolchain/learn/induction/archive.txt) | The [80 options](learn-adaptive.md#replaying-the-archived-panels-in-makoto) cover 139,776 original rows and 123 focused replays, for 141,705 rows across all policies. The twenty-second sets have seven parity misses. |
@@ -122,7 +123,9 @@ independent reference before deleting the implementation that supplied it.
 | Learn `feature_use_includes_hidden_units_and_tree_children` in `cases/numeric.rs` | [Numeric model parameters](../toolchain/learn/general/parameters.mkt), [active columns](../toolchain/learn/general/model.mkt) and [report tests](../toolchain/learn/general/parameter_tests.mkt) | The sanitized fitter matched the expected columns and parameter bytes for constants, affine fits, ReLU, deep networks, trees and boosted trees. It refused incomplete branches and layers and a zero divisor. |
 | Learn `malformed_dynamic_inputs_do_not_publish_a_model` in `shapes.rs` | [Static package learner](../toolchain/learn/dynamic/learn.mkt), [checked measurements](../toolchain/learn/dynamic/measure.mkt) and [publication tests](../toolchain/learn/dynamic/package-check.sh) | A byte overflow, 4,097 readings, an unknown vertex, an invalid root, an incomplete edge and an empty nested record each produced one `K0603` diagnostic and no output package. |
 | Learn four `recursive.rs` unit tests | [Typed record rows](../toolchain/learn/records/panel.mkt), [guarded field access](../toolchain/learn/records/emit.mkt) and [independent Core replay](../toolchain/learn/records/check.sh) | Optional nodes returned 0, 1, 2 and 700. Boxed trees returned 4, 10, 23, 33 and 900. The last input in each set reached the teacher. The tests retain the malformed inputs and the 16-coordinate diagnostic for the union of two valid paths. |
-| Learn `equivalence/tests.rs` and its registration | [Makoto package](../toolchain/learn/writers/equivalence/src/main.mkt), [input listing](../toolchain/learn/writers/case_text.mkt) and [nine checks](../toolchain/learn/writers/equivalence/check.sh) | The self-hosted frontend and replay tool checked 306 graphs, 356 trees and 612 shared allocation paths. The tests also check row differences, contracts, malformed domains, step counts, and allocation errors. |
+| Learn four Core contract tests in `equivalence/semantic/contracts.rs` and their last use of the test evaluator in `equivalence/bdd.rs` | [Interface equations](../toolchain/learn/equivalence/contracts.mkt), [symbolic calls](../toolchain/learn/equivalence/contract_calls.mkt), [digest](../toolchain/learn/equivalence/contract_id.mkt) and [tests](learn-equivalence-tests.md#helper-contracts) | The [check](../toolchain/learn/equivalence/contract-check.sh) passed in ordinary and sanitized builds. Both equation orders produced the correct two outputs over every byte. Conditional, circular, incomplete and overflowing equations left calls unresolved. |
+| Learn Core `makoto-core/src/equivalence/tests.rs`, its registration and six tests in `equivalence/bdd.rs` | [Decision diagrams](../toolchain/learn/equivalence/bdd.mkt), [checked words](../toolchain/learn/equivalence/word.mkt) and [differential tests](learn-equivalence-tests.md#decision-diagrams-and-checked-arithmetic) | All 15 [checks](../toolchain/learn/equivalence/diagram-check.sh) passed in ordinary and sanitized builds. They include all 65,536 byte pairs for both signs, 256 three-bit truth tables, the 65,536-node limit and the 262,144-application limit. |
+| Learn Kamotsu `commands/learn/equivalence/tests.rs` and its registration | [Makoto package](../toolchain/learn/writers/equivalence/src/main.mkt), [input listing](../toolchain/learn/writers/case_text.mkt) and [nine checks](../toolchain/learn/writers/equivalence/check.sh) | The self-hosted frontend and replay tool checked 306 graphs, 356 trees and 612 shared allocation paths. The tests also check row differences, contracts, malformed domains, step counts, and allocation errors. |
 | Learn unit test in `equivalence/failures.rs` | [Allocation prefixes and independent stream enumeration](../toolchain/learn/writers/prefixes.mkt) | The seed and sanitized checked compiler reproduced the five retry paths and the 91 paths with 90 queries. All 16,384 pairs of depth-three decision trees agreed with exhaustive streams. The Rust command still uses its allocation runner. |
 | Learn `makoto-learn/src/tests.rs` and its registration | [General model tests](../toolchain/learn/general/study.mkt), [rank sweep](../toolchain/learn/lookup/stride.mkt), [guard writer](../toolchain/learn/lookup/guard.mkt) and [package checks](../toolchain/learn/general/check.sh) | All 18 Rust cases now run in Makoto. Independent checks enumerate channel divisors, compare 6,434 sorted tables and check both signs of a one-unit network on every pair of bytes. Changing a tree split, comparison or clamp failed the corresponding test. |
 | Learn refusal and inferred-name tests in `kamotsu/tests/learn/automatic.rs` | [Package checks](../toolchain/learn/general/package-check.sh), [messages](../toolchain/learn/general/messages.mkt) and [review checks](../toolchain/learn/review/reference-check.sh) | Eight incompatible option pairs and four invalid or unfit tables produced no package. The inferred name cannot overwrite a body. Adding a public function under the previous review pin failed. The two tests that require proof results remain in Rust. |
@@ -1354,20 +1357,44 @@ in ordinary and sanitized runs. A separate default run of
 comparisons, argument refusals and five selected archive sweeps.
 This run did not include the full `--archive` selection.
 
-All 58 remaining induction tests in
-[induction/tests.rs](../crates/makoto-learn/src/induction/tests.rs)
-exercise one-bit feedback. Forty run the checked learner on pairs of
-32-bit or 64-bit words. Eighteen exercise the probes directly, including
-single words, 16-bit fields and a mixed 32-bit and 64-bit pair.
-Next, adapt [bit sampling](../toolchain/learn/induction/bit_state.mkt)
-to an external teacher and carry each field’s width through the
-[sweep](../toolchain/learn/induction/bit_sweep.mkt). Preserve the
-distinction between a false bit and an earlier label carrying no bit.
+The [one-bit probe](../toolchain/learn/induction/bit_probe.mkt) now
+serves the checked learner and the paired study. Each field carries its
+own width. A fresh sweep record needs exactly one bit. A cached false bit
+and a label without a bit stay distinct. On 32 paired configurations the
+new probe matched the [paired reference](../toolchain/learn/induction/bit.mkt)
+on the order of fresh records, labels, attempt counts, teacher calls and
+disagreements. Two additional checks cover mixed-width budget boundaries
+and invalid reply order or record shape.
+
 [Kamotsu](../crates/kamotsu/src/commands/learn/bit_tree.rs) still calls
-the checked, opaque, feedback and bit entry points. These removals leave
-the Rust file count unchanged. The Learn manifest dropped its front-end
-test dependency. Removing that edge from the shared root lockfile is
-pending with the merge session.
+the checked, opaque, feedback and bit entry points. Next, connect the
+Makoto induction session to the package command, including validation of
+probe options before publication. Wider inputs, proof reporting and
+package replay still need independent checks. The Learn manifest dropped
+its front-end test dependency. Removing that edge from the shared root
+lockfile is pending with the merge session.
+
+The [library](learn-library-tests.md), [command](learn-command-tests.md),
+[package](learn-package-tests.md) and [equivalence](learn-equivalence-tests.md)
+maps name 464 tests, including the 58 induction and 11 Core tests
+retired here. The 390 OPEN entries document missing assertions.
+The counts include the Kamotsu test driver,
+23 Core tests and one writeback test from `lean_full_state.rs`.
+The [writeback check](../toolchain/learn/equivalence/check.sh) passed
+with ordinary and sanitized Makoto builds. Lean 4.30.0 accepted both
+generated comparisons and rejected a change to the right mutable byte
+alone. The generator covers two loop forms and issues no release evidence.
+The [diagram suite](../toolchain/learn/equivalence/diagram-check.sh) checks
+each result bit and the separate arithmetic fault against exact integer
+arithmetic. Scalar, control-flow and semantic comparisons still call the
+Rust diagram and word implementations. The [helper fixtures](../toolchain/learn/equivalence/helpers/src/main.mkt)
+check a guarded increment and a field swap through the front end.
+A failed destination store leaves both original fields and the program
+counter unchanged. The [semantic executor](../crates/makoto-core/src/equivalence/semantic.rs)
+still calls the Rust contract reader. The Makoto path needs to connect
+call synchronization, costs and evidence replay before that reader can go.
+Next, port the Lean value and projection tests, including the size checks
+on long array literals.
 
 The paired audit reuses the same search with an external label stream.
 Run `SANITIZE=1 sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed`
@@ -1617,10 +1644,11 @@ still calls `Predicate::fit` for its byte-tree fallback. The graph and
 tree commands also use callback fits.
 
 Five sequence test files, three embedded test modules and two standalone
-emitter tests have moved to Makoto. The Learn inventory now has 80 Rust files in
+emitter tests have moved to Makoto. The Learn inventory now has 79 Rust files in
 `crates/makoto-learn`, 100 under `crates/kamotsu/src/commands/learn`
-and 28 under `crates/kamotsu/tests/learn`, for 208 in total. This count excludes the
-top-level Kamotsu test driver. The [decoder](../toolchain/learn/sequence/decoder.mkt)
+and 28 under `crates/kamotsu/tests/learn`, for 207 in total. This count excludes the
+top-level Kamotsu test driver and the separate Core equivalence engine.
+The [decoder](../toolchain/learn/sequence/decoder.mkt)
 now handles direct prediction from a context. The [handoff emitter](../crates/kamotsu/src/commands/learn/sequence/handoff.rs)
 still writes the optimized loop for the legacy command.
 

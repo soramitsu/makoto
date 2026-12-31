@@ -80,12 +80,17 @@ cmp "$tmp/out" "$tmp/later"
 [ ! -e "$tmp/store/$key" ] || fail "a free witness was kept"
 
 # A witness that is no regular file is refused, and a new one replaces it.
-"$program" produce "$tmp/store" "$key" "$tmp/candidate" > "$tmp/out"
-rm "$tmp/store/$key/evidence"
-ln -s "$tmp/other" "$tmp/store/$key/evidence"
-"$program" produce "$tmp/store" "$key" "$tmp/candidate" > "$tmp/out"
-printf 'rejected\nstored\n' | cmp - "$tmp/out"
-same other "$(cat "$tmp/other")" "the file behind a link"
+case $(uname -s) in
+MINGW*|MSYS*|CYGWIN*) echo "prove/check.sh: a link in place of a witness was NOT RUN on Windows" ;;
+*)
+    "$program" produce "$tmp/store" "$key" "$tmp/candidate" > "$tmp/out"
+    rm "$tmp/store/$key/evidence"
+    ln -s "$tmp/other" "$tmp/store/$key/evidence"
+    "$program" produce "$tmp/store" "$key" "$tmp/candidate" > "$tmp/out"
+    printf 'rejected\nstored\n' | cmp - "$tmp/out"
+    same other "$(cat "$tmp/other")" "the file behind a link"
+    ;;
+esac
 
 now=$(date +%s)
 same due "$("$program" due "$tmp/store" "$now")" "a first pass"

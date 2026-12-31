@@ -1,7 +1,8 @@
 import Std
 
-/-! Unsigned and signed quotient and remainder in int128.rs. The model uses natural
-numbers, literal unsigned casts, and modular products and corrections.
+/-! Unsigned and signed quotient and remainder in the C text of
+toolchain/cgen/fragments.c. The model uses natural numbers, literal
+unsigned casts, and modular products and corrections.
 It covers the word path, the quotient-zero/one test, all three
 divisor widths, and both prefix lengths of the normalized loop.
 For signed inputs the fault predicate excludes zero and MIN / -1.

@@ -58,15 +58,14 @@ case "${1:-}" in
         built=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-program.XXXXXXXX")
         trap 'rm -rf "$built"' EXIT
         trap 'exit 1' HUP INT TERM
-        program=$built/kamotsu
-        sh "$here/build.sh" "$compiler" "$program" ;;
+        sh "$root/toolchain/driver/build.sh" "$compiler" "$built"
+        program=$built/bin/kamotsu ;;
 esac
 if [ "$#" -eq 0 ]; then
     for path in "$here"/tests/*.sh; do
         name=$(basename "$path" .sh)
         case "$name" in
             lib) ;;
-            compiled) [ "$mode" = record ] || echo "commands compiled: not run, because the package tool does not compile yet" ;;
             *) set -- "$@" "$name" ;;
         esac
     done

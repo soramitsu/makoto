@@ -1,0 +1,145 @@
+// Immutable symbolic values. Slots store handles, so taking a snapshot
+// before a call shares even large aggregate arguments. Materialize input
+// bits only on demand and charge semantic work separately from BDD nodes.
+use word::Word;
+use bdd::Bdd;
+
+pub const MISSING: usize = usize::MAX;
+pub const VALUE: usize = 0;
+pub const REF: usize = 1;
+pub const MUT: usize = 2;
+
+pub const UNIT: usize = 0;
+pub const INPUT: usize = 1;
+pub const BITS: usize = 2;
+pub const PARTS: usize = 3;
+pub const MAYBE: usize = 4;
+pub const VARIANT: usize = 5;
+pub const WORK: usize = 262144;
+
+pub struct Context {
+    pub b: Bdd,
+    remaining: usize,
+    // Four entries per handle. Kind, tag, payload offset and length.
+    headers: Vec<usize>,
+    data: Vec<usize>,
+}
+
+pub fn new() -> Context uses alloc {
+    Context { b: bdd::new(), remaining: WORK, headers: vec_new(), data: vec_new() }
+}
+
+pub fn charge(cx: &mut Context, n: usize) -> bool {
+    if cx.remaining < n { return false; }
+    cx.remaining -= n;
+    true
+}
+
+pub fn kind(cx: &Context, id: usize) -> usize {
+    if id >= cx.headers.len()/4 { return MISSING; }
+    cx.headers[4*id]
+}
+
+pub fn tag(cx: &Context, id: usize) -> usize {
+    if id >= cx.headers.len()/4 { return MISSING; }
+    cx.headers[4*id+1]
+}
+
+pub fn length(cx: &Context, id: usize) -> usize {
+    if id >= cx.headers.len()/4 { return 0; }
+    cx.headers[4*id+3]
+}
+
+pub fn get(cx: &Context, id: usize, index: usize) -> Option<usize> {
+    if index >= length(&cx,id) { return None; }
+    Some(cx.data[cx.headers[4*id+2]+index])
+}
+
+fn store(cx: &mut Context, form: usize, mark: usize, data: &[usize]) -> Option<usize> uses alloc {
+    if !vec_try_reserve(&mut cx.headers,4) || !vec_try_reserve(&mut cx.data,data.len()) { return None; }
+    let id = cx.headers.len()/4;
+    let offset = cx.data.len();
+    vec_push(&mut cx.headers,form);
+    vec_push(&mut cx.headers,mark);
+    vec_push(&mut cx.headers,offset);
+    vec_push(&mut cx.headers,data.len());
+    for i in 0usize..data.len() { vec_push(&mut cx.data,data[i]); }
+    Some(id)
+}
+
+fn flag(signed: bool) -> usize { if signed { 1usize } else { 0usize } }
+
+pub fn input(cx: &mut Context, slot: usize, width: usize, signed: bool) -> Option<usize> uses alloc {
+    if slot > 4294967295usize || !((width == 1 && !signed) || width == 8 || width == 16
+        || width == 32 || width == 64 || width == 128) { return None; }
+    let info = [slot,width];
+    store(&mut cx,INPUT,flag(signed),&info)
+}
+
+pub fn bits(cx: &mut Context, x: &Word) -> Option<usize> uses alloc {
+    if x.width == 0 || x.width > 128 { return None; }
+    for j in 0usize..x.width {
+        if x.bits[j] > bdd::nodes(&cx.b)+1 { return None; }
+    }
+    store(&mut cx,BITS,flag(x.signed),&x.bits[0..x.width])
+}
+
+pub fn unit(cx: &mut Context) -> Option<usize> uses alloc {
+    let empty = [0usize];
+    store(&mut cx,UNIT,0,&empty[0..0])
+}
+
+pub fn option(cx: &mut Context, present: usize, payload: usize) -> Option<usize> uses alloc {
+    if present > bdd::nodes(&cx.b)+1 { return None; }
+    let field = [payload];
+    if payload == MISSING {
+        if present != bdd::ZERO { return None; }
+        return store(&mut cx,MAYBE,present,&field[0..0]);
+    }
+    if kind(&cx,payload) == MISSING { return None; }
+    store(&mut cx,MAYBE,present,&field)
+}
+
+pub fn aggregate(cx: &mut Context, form: usize, variant: usize, fields: &[usize]) -> Option<usize> uses alloc {
+    if form != PARTS && form != VARIANT { return None; }
+    for i in 0usize..fields.len() {
+        if kind(&cx,fields[i]) == MISSING { return None; }
+    }
+    store(&mut cx,form,variant,&fields)
+}
+
+pub fn word(cx: &mut Context, id: usize) -> Option<Word> uses alloc {
+    let form = kind(&cx,id);
+    let signed = tag(&cx,id) == 1;
+    if form == INPUT {
+        let slot = get(&cx,id,0)?;
+        let width = get(&cx,id,1)?;
+        return word::input(&mut cx.b,slot,width,signed);
+    }
+    if form != BITS { return None; }
+    let mut x = Word { bits: [0usize;256], width: length(&cx,id), signed: signed };
+    let start = cx.headers[4*id+2];
+    for i in 0usize..x.width { x.bits[i] = cx.data[start+i]; }
+    Some(x)
+}
+
+pub fn boolean(cx: &mut Context, id: usize) -> Option<usize> uses alloc {
+    let w = word(&mut cx,id)?;
+    if w.width != 1 { return None; }
+    Some(w.bits[0])
+}
+
+// An index has to be constant in this frame. Never select a branch by
+// evaluating a symbolic index at one convenient assignment.
+pub fn index(cx: &Context, id: usize) -> Option<usize> {
+    if kind(&cx,id) != BITS { return None; }
+    let mut i = length(&cx,id);
+    let mut value = 0usize;
+    while i != 0 {
+        i -= 1;
+        let digit = get(&cx,id,i)?;
+        if digit > 1 || value > usize::MAX/2 { return None; }
+        value = value*2+digit;
+    }
+    Some(value)
+}

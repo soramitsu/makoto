@@ -65,7 +65,7 @@ build_dag_tools
 )
 count=$("$DAG_REPLAY" stage "$work" "$goal" "$selection")
 [[ $count =~ ^(0|[1-9][0-9]*)$ ]]
-"$KERNEL_MODEL" pinned "$work/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+"$KERNEL_MODEL" pinned "$work/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
     "$here/dag_replay/Header.lean.in" "$work/model" > "$work/pin"
 cat "$work/pin"
 if [[ -n $runner ]]; then

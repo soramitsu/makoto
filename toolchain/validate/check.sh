@@ -52,6 +52,13 @@ limited "$tmp/core-cases" run $here/cases/samples.txt $here/cases/core.txt $here
 "$tmp/core-cases" emit $here/cases/samples.txt aggregates > "$tmp/colors.json"
 "$tmp/core-check" validate "$tmp/colors.json"
 
+# A function type is named by lower-case digits of its digest and no others.
+test "$("$tmp/core-cases" name 0123456789abcdef0123)" = '{fn#0123456789abcdef}'
+for digest in 0123456789ABCDEF 0123456789abcde; do
+    if "$tmp/core-cases" name "$digest" > "$tmp/out" 2> /dev/null || [ -s "$tmp/out" ]; then
+        echo "check.sh: a function type named by $digest" >&2; exit 1; fi
+done
+
 # The driver fails on a refused program and on input that is not Core.
 sed 's/"entry":[0-9]*/"entry":null/' "$golden/fill.core.json" > "$tmp/bad.json"
 if "$tmp/core-check" validate "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err"; then

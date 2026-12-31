@@ -58,7 +58,7 @@ observe() {
 observe --controls >"$work/HostTable.lean"
 observe --observed >"$work/HostObserved.lean"
 observe --shapes >"$tmp/shapes"
-echo 'Checked 13 declaration and 7 Rust host controls, including 4 alternative Lean shapes'
+echo 'Checked 13 declaration and 7 production host controls, including 4 alternative Lean shapes'
 echo "Observed $(awk 'END {print NR}' "$tmp/shapes") host signatures, effects, status bounds and write windows"
 archive() {
     case "$1" in crypto|tls) echo "$provider/$1.zip";; *) echo "$reviewed/$1.zip";; esac

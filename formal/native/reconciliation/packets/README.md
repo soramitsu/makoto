@@ -23,6 +23,10 @@ For a historical qualification, restore its exact revision and changes
 as documented in the packet README. Use that revision's reader in the
 restored tree. A packet that records an older audit source will fail
 the source check in this checkout. Leave the recorded hashes intact.
+The Rust paths in [the host](../semantics_packet.py) and
+[the checker](src/main.mkt), and the Rust tests in
+[the assurance pins](../assurance_pins.json), name parts of such packets.
+They are data, and no test or other current script opens them here.
 
 For a packet matching the current checkout, put a matched `kamotsu` and
 `makotoc` on PATH. From the repository root, run the corresponding stage.

@@ -71,7 +71,7 @@ case "$mode" in
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex
         done
         cp "$kernel/cpattern.mkt" "$tmp/meta-src/"
-        for reader in mainread runread skipread initread telread primread nodestore; do
+        for reader in mainread runread skipread initread telread primread nodestore headread; do
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex cpattern
         done
         sh "$here/meta-test.sh" "$tmp" "$kernel/meta"

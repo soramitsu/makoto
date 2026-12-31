@@ -216,7 +216,7 @@ part_compiler() {
     build "$program" "$tmp/rc_macos"
     c=$cases/pond/checked.c
     set -- "$c" "$(digest < "$c")" "$tmp/work"
-    unavailable 'error[K0102]: cannot load the native tool environment for recipe' "$@"
+    unavailable 'error[K0102]: cannot load the native tool environment for recipe cc-macos-arm64/1' "$@"
     cat > "$usr/bin/clang" <<END
 #!/bin/sh
 case " \$* " in

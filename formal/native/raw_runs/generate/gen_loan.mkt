@@ -1,0 +1,289 @@
+// Small programs, one per rule about loans of parts of a variable: elements
+// of an array, fields of a struct, payloads and the inside of a box.
+use gen_case::R;
+use gen_case::V;
+use gen_case::W;
+use gen_case::cell;
+use gen_case::clear;
+use gen_case::close;
+use gen_case::close_with;
+use gen_case::hand_on;
+use gen_case::idle;
+use gen_case::open;
+use gen_case::opt;
+use gen_case::save;
+use gen_case::wipe;
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::assign;
+use gen_core::byte;
+use gen_core::call;
+use gen_core::check_index;
+use gen_core::check_variant;
+use gen_core::cp;
+use gen_core::deref;
+use gen_core::drop_place;
+use gen_core::field;
+use gen_core::give;
+use gen_core::index;
+use gen_core::lend;
+use gen_core::let_array;
+use gen_core::let_load;
+use gen_core::let_none;
+use gen_core::let_use;
+use gen_core::local;
+use gen_core::look;
+use gen_core::mv;
+use gen_core::payload;
+use gen_core::pl;
+use gen_core::same;
+use gen_core::temp;
+use gen_kinds::K_CELLS;
+use gen_kinds::K_PAIR;
+use gen_kinds::type_of;
+use gen_run::Batch;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::UNIT;
+use gen_types::array;
+use gen_values::array_of;
+use gen_values::held;
+use gen_values::size;
+use gen_values::some_held;
+
+// What the array holds: an option of each kind, two full options or pairs.
+const CELLS: u64 = 0;
+const FULL: u64 = 1;
+const PAIRS: u64 = 2;
+// Every pair of indices below three.
+fn rows(t: &mut Batch, what: u64) uses alloc {
+    for i in 0u64..3 {
+        for j in 0u64..3 {
+            let at = gen_run::open_row(&mut t);
+            if what == CELLS { gen_kinds::value(&mut t.rows,K_CELLS,0,10); }
+            else {
+                array_of(&mut t.rows,2);
+                for k in 0u64..2 {
+                    if what == FULL { some_held(&mut t.rows,10+k); } else { gen_kinds::value(&mut t.rows,K_PAIR,0,10+10*k); }
+                }
+            }
+            size(&mut t.rows,i);
+            size(&mut t.rows,j);
+            gen_run::close_row(&mut t,at);
+        }
+    }
+}
+
+// The locals of function 0: the array, both checked indices and the result.
+const X: u64 = 3;
+const I: u64 = 4;
+const J: u64 = 5;
+const OUT: u64 = 6;
+fn first() -> Place { index(pl(X),I) }
+fn second() -> Place { index(pl(X),J) }
+fn begin(b: &mut Builder, ty: u64) -> u64 uses alloc {
+    let params = [ty,V,SIZE,V,SIZE,V];
+    let c = open(&mut b,0,&params,BYTE);
+    let x = local(&mut b,b"x",0,ty,true);
+    let i = temp(&mut b,SIZE);
+    let j = temp(&mut b,SIZE);
+    let out = temp(&mut b,BYTE);
+    assert x == X && i == I && j == J && out == OUT;
+    let_use(&mut b,c,X,mv(0));
+    check_index(&mut b,c,I,cp(1),pl(X));
+    check_index(&mut b,c,J,cp(2),pl(X));
+    c
+}
+fn end(b: &mut Builder, c: u64) uses alloc { drop_place(&mut b,c,pl(X)); close_with(&mut b,c,cp(OUT)); }
+// The same with a result that does not come from the array.
+fn give_out(b: &mut Builder, c: u64) uses alloc { let_use(&mut b,c,OUT,byte(7)); end(&mut b,c); }
+
+fn shown(b: &mut Builder, p: Place, exclusive: bool) uses alloc { if exclusive { lend(&mut b,p); } else { look(&mut b,p); } }
+fn mode(exclusive: bool) -> u64 { if exclusive { W } else { R } }
+
+// Two arguments of one call. The first four lend both elements. With equal
+// indices the obligation about them does not hold, and there is none when both
+// loans only read.
+const PAIR_NAMES: [u8; 109] = b"place_two place_shared_two place_two_shared place_both_shared place_same_index place_and_root place_and_index";
+fn elements(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,CELLS);
+    let c = begin(&mut t.b,type_of(K_CELLS));
+    let one = which != 1 && which != 3;
+    let two = which == 0 || which == 1 || which == 4;
+    shown(&mut t.b,first(),one);
+    let mut params = [opt(),mode(one),opt(),mode(two)];
+    if which < 4 { shown(&mut t.b,second(),two); }
+    if which == 4 { lend(&mut t.b,first()); }
+    if which == 5 { look(&mut t.b,pl(X)); params[2] = type_of(K_CELLS); }
+    if which == 6 { same(&mut t.b,I); params[2] = SIZE; params[3] = V; }
+    call(&mut t.b,c,NOWHERE,1);
+    give_out(&mut t.b,c);
+    if which == 0 || which == 4 { clear(&mut t.b,1,2); } else { idle(&mut t.b,1,&params); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&PAIR_NAMES,which,&mut name);
+    save(&mut t,&name,3)
+}
+
+// Different fields of elements with equal indices share nothing, but the
+// obligation is about the indices.
+fn two_fields(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,PAIRS);
+    let c = begin(&mut t.b,array(type_of(K_PAIR),2));
+    lend(&mut t.b,field(first(),0));
+    lend(&mut t.b,field(second(),1));
+    call(&mut t.b,c,NOWHERE,1);
+    give_out(&mut t.b,c);
+    let params = [cell(),W,cell(),W];
+    let d = open(&mut t.b,1,&params,UNIT);
+    assign(&mut t.b,d,deref(pl(0)),byte(1));
+    assign(&mut t.b,d,deref(pl(1)),byte(2));
+    close(&mut t.b,d);
+    save(&mut t,b"place_two_fields",3)
+}
+
+// Stores into the box behind its loan.
+fn store(b: &mut Builder, k: u64) uses alloc {
+    let params = [cell(),W];
+    let c = open(&mut b,k,&params,UNIT);
+    assign(&mut b,c,deref(pl(0)),byte(9));
+    close(&mut b,c);
+}
+
+// A check of the first element ends with a loan of an element of any other
+// name. The last loan is of the payload itself, so the variant stays.
+const CHECK_NAMES: [u8; 122] = b"place_check_ended place_check_other place_check_root place_check_deeper place_check_again place_check_shared place_payload";
+fn checked(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,FULL);
+    let c = begin(&mut t.b,type_of(K_CELLS));
+    check_variant(&mut t.b,c,first(),1);
+    if which == 0 { lend(&mut t.b,first()); }
+    else if which == 2 { lend(&mut t.b,pl(X)); }
+    else if which == 6 { lend(&mut t.b,payload(first(),1,0)); }
+    else { shown(&mut t.b,second(),which != 5); }
+    call(&mut t.b,c,NOWHERE,1);
+    if which == 4 { check_variant(&mut t.b,c,first(),1); }
+    let_load(&mut t.b,c,OUT,deref(payload(first(),1,0)));
+    end(&mut t.b,c);
+    let shared = [opt(),R];
+    if which == 0 || which == 1 || which == 4 { clear(&mut t.b,1,1); }
+    if which == 2 {
+        let params = [type_of(K_CELLS),W];
+        let d = open(&mut t.b,1,&params,UNIT);
+        let one = temp(&mut t.b,opt());
+        let two = temp(&mut t.b,opt());
+        let r = temp(&mut t.b,type_of(K_CELLS));
+        let_none(&mut t.b,d,one);
+        let_none(&mut t.b,d,two);
+        let both = [mv(one),mv(two)];
+        let_array(&mut t.b,d,r,&both);
+        drop_place(&mut t.b,d,pl(0));
+        assign(&mut t.b,d,pl(0),mv(r));
+        close(&mut t.b,d);
+    }
+    if which == 3 { hand_on(&mut t.b,1,opt(),W,true); clear(&mut t.b,2,1); }
+    if which == 5 { idle(&mut t.b,1,&shared); }
+    if which == 6 { store(&mut t.b,1); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&CHECK_NAMES,which,&mut name);
+    save(&mut t,&name,if which == 3 { 4u64 } else { 3u64 })
+}
+
+// The check of the second element still holds for the second argument.
+fn two_depths(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,FULL);
+    let c = begin(&mut t.b,type_of(K_CELLS));
+    check_variant(&mut t.b,c,second(),1);
+    lend(&mut t.b,first());
+    lend(&mut t.b,payload(second(),1,0));
+    call(&mut t.b,c,NOWHERE,1);
+    give_out(&mut t.b,c);
+    let params = [opt(),W,cell(),W];
+    let d = open(&mut t.b,1,&params,UNIT);
+    wipe(&mut t.b,d,pl(0));
+    assign(&mut t.b,d,deref(pl(1)),byte(8));
+    close(&mut t.b,d);
+    save(&mut t,b"place_two_depths",3)
+}
+// Without a check, or with a part dropped under another name.
+fn unchecked(folder: &[u8], dropped: bool) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    rows(&mut t,FULL);
+    let c = begin(&mut t.b,type_of(K_CELLS));
+    if dropped { drop_place(&mut t.b,c,first()); look(&mut t.b,second()); } else { lend(&mut t.b,payload(first(),1,0)); }
+    call(&mut t.b,c,NOWHERE,1);
+    give_out(&mut t.b,c);
+    let shared = [opt(),R];
+    if dropped { idle(&mut t.b,1,&shared); return save(&mut t,b"place_dropped_other",3); }
+    store(&mut t.b,1);
+    save(&mut t,b"place_no_check",3)
+}
+
+// Fields of a struct.
+const FIELD_NAMES: [u8; 82] = b"place_fields place_field_twice place_field_moved place_field_left place_field_gone";
+fn fields(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    let at = gen_run::open_row(&mut t);
+    gen_kinds::value(&mut t.rows,K_PAIR,0,10);
+    gen_run::close_row(&mut t,at);
+    let pair = type_of(K_PAIR);
+    let owned = [pair,V];
+    let c = open(&mut t.b,0,&owned,UNIT);
+    let x = local(&mut t.b,b"x",0,pair,true);
+    let_use(&mut t.b,c,x,mv(0));
+    let zero = field(pl(x),0);
+    let one = field(pl(x),1);
+    if which >= 3 { drop_place(&mut t.b,c,zero); }
+    lend(&mut t.b,if which == 3 { one } else { zero });
+    if which < 2 { lend(&mut t.b,if which == 0 { one } else { zero }); }
+    if which == 2 { give(&mut t.b,x); }
+    call(&mut t.b,c,NOWHERE,1);
+    if which < 2 { drop_place(&mut t.b,c,pl(x)); }
+    if which >= 3 { drop_place(&mut t.b,c,one); }
+    close(&mut t.b,c);
+    let both = [cell(),W,cell(),W];
+    if which < 2 { idle(&mut t.b,1,&both); }
+    if which == 2 {
+        let params = [cell(),W,pair,V];
+        let d = open(&mut t.b,1,&params,UNIT);
+        drop_place(&mut t.b,d,pl(1));
+        close(&mut t.b,d);
+    }
+    if which >= 3 { store(&mut t.b,1); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&FIELD_NAMES,which,&mut name);
+    save(&mut t,&name,3)
+}
+fn inside_box(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    let at = gen_run::open_row(&mut t);
+    held(&mut t.rows,10);
+    gen_run::close_row(&mut t,at);
+    let params = [cell(),V];
+    let c = open(&mut t.b,0,&params,cell());
+    let x = local(&mut t.b,b"x",0,cell(),true);
+    let_use(&mut t.b,c,x,mv(0));
+    lend(&mut t.b,deref(pl(x)));
+    call(&mut t.b,c,NOWHERE,1);
+    close_with(&mut t.b,c,mv(x));
+    let loan = [BYTE,W];
+    let d = open(&mut t.b,1,&loan,UNIT);
+    assign(&mut t.b,d,pl(0),byte(4));
+    close(&mut t.b,d);
+    save(&mut t,b"place_inside_box",3)
+}
+
+pub fn places(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    for which in 0u64..7 { elements(&folder,which)?; }
+    two_fields(&folder)?;
+    for which in 0u64..7 { checked(&folder,which)?; }
+    two_depths(&folder)?;
+    unchecked(&folder,false)?;
+    unchecked(&folder,true)?;
+    for which in 0u64..5 { fields(&folder,which)?; }
+    inside_box(&folder)
+}

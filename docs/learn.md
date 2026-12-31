@@ -4908,6 +4908,12 @@ An incomplete or unsupported contract falls back to the matching-call
 rule. The comparison records the contracts it uses. The ordinary package
 checker still verifies implementations and refuses unresolved assumptions.
 
+The [standalone Makoto contract check](learn-equivalence-tests.md#helper-contracts)
+exercises the summary reader on a field swap and a byte increment.
+It checks that a missing result equation leaves the call pending and
+preserves the caller’s original mutable arguments. Kamotsu still uses
+its existing semantic executor for package comparisons.
+
 #### Read costs, witnesses and counterexamples
 
 `steps` counts executed non-ghost entry statements including tests, calls

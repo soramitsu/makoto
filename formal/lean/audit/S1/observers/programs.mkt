@@ -1,0 +1,476 @@
+// Write the programs of data_goal.md and the obligations that the production
+// modules give for them. DataGoal.lean reads both and compares the obligations
+// with its own.
+//   programs FOLDER CASES [directed]
+//       CASES is programs.txt beside this file. FOLDER exists and gets
+//       NAME.json and NAME.goals of each package, and outside_NAME.json of
+//       those for which Lean must give nothing. With `directed` the random
+//       functions are left out.
+use core_ids::FUNC_BODY;
+use core_ids::PROGRAM_FNS;
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+use image::get;
+use image::item;
+use image::len;
+use s1_random::Gen;
+use s1_set::trouble;
+use so_random::Random;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+// A package is shorter than this many bytes of Core. Lean reads each as one
+// list of bytes.
+const LIMIT: usize = 60000;
+const RANDOM: usize = 480;
+const HEAD: [u8; 38] = b"(package goals) (file \"src/main.mkt\")\n";
+const TAIL: [u8; 59] = b"\n(fn main::main () () pub (do (return))) (entry main::main)";
+
+struct Work {
+    folder: Vec<u8>,
+    cases: Vec<u8>,
+    // The types of most packages, and the functions of contracts.
+    types: Vec<u8>,
+    words: Vec<u8>,
+    // The random functions of a family, or 0.
+    count: usize,
+    goals: usize,
+    packages: usize,
+}
+
+// ---- The case file --------------------------------------------------------------
+
+// The first line after the heading `= NAME` that starts at `from` or later, or
+// the end of the text.
+fn after(cases: &[u8], from: usize, name: &[u8]) -> usize {
+    let mut at = from;
+    while at < cases.len() {
+        let end = s1_rows::line_end(&cases,at);
+        if end == at+2+name.len() && cases[at] == 61 && equal(&cases[at+2..end],&name) { return end+1; }
+        at = end+1;
+    }
+    cases.len()
+}
+// The lines up to the next heading. Those with a leading + are optional.
+fn lines(cases: &[u8], from: usize, all: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = from;
+    while at < cases.len() {
+        let end = s1_rows::line_end(&cases,at);
+        if cases[at] == 61 { break; }
+        if cases[at] != 43 { put(&mut out,&cases[at..end]); put(&mut out,b"\n"); }
+        else if all { put(&mut out,&cases[at+1..end]); put(&mut out,b"\n"); }
+        at = end+1;
+    }
+    out
+}
+fn section(cases: &[u8], name: &[u8], all: bool) -> Option<Vec<u8>> uses alloc,io {
+    let from = after(&cases,0,&name);
+    if from >= cases.len() { let no = trouble(b"no section",&name); return None; }
+    let text = lines(&cases,from,all);
+    Some(text)
+}
+// Where each list at the top of a text starts and ends.
+fn tops(text: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut depth = 0usize;
+    let mut comment = false;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c == 10 { comment = false; }
+        if comment { continue; }
+        if c == 59 { comment = true; continue; }
+        if c == 40 { if depth == 0 { append_index(&mut out,i); } depth += 1; }
+        if c == 41 && depth > 0 { depth -= 1; if depth == 0 { append_index(&mut out,i+1); } }
+    }
+    out
+}
+
+// ---- One package -----------------------------------------------------------------
+
+// The canonical Core of a package with these definitions and an empty main.
+fn core(name: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut whole: Vec<u8> = vec_new();
+    put(&mut whole,&HEAD);
+    put(&mut whole,&text);
+    put(&mut whole,&TAIL);
+    let mut a = match val_asm::parse(&whole) { Some(a) => a, None => { let no = trouble(b"no notation in",&name); return None; }, };
+    if !val_asm::assemble(&mut a) {
+        let from = if a.bad > 0 { a.bad-1 } else { 0usize };
+        let to = if from+200 < whole.len() { from+200 } else { whole.len() };
+        let no = trouble(&name,&whole[from..to]);
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&a.out);
+    Some(out)
+}
+fn write(w: &Work, name: &[u8], ending: &[u8], text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&w.folder);
+    put(&mut path,b"/");
+    put(&mut path,&name);
+    put(&mut path,&ending);
+    match std::fs::write_new(&path,&text) { Ok(_) => { return Some(()); }, Err(_) => {}, }
+    trouble(b"cannot write",&path)
+}
+// Write a package and the obligations of each of its functions. No other
+// obligations may exist but those of the specification functions.
+fn observe(w: &mut Work, name: &[u8], text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let good = s1_set::sound(&text,&name)?;
+    let s = s1_set::obligations(&text,2)?;
+    let mut out: Vec<u8> = vec_new();
+    let fns = get(&s.w.p,s.w.p.root,PROGRAM_FNS);
+    let mut seen = 0usize;
+    for i in 0usize..len(&s.w.p,fns) {
+        if get(&s.w.p,item(&s.w.p,fns,i),FUNC_BODY) == 0 { continue; }
+        let found = s1_set::body(&s,i,&mut out)?;
+        seen += found;
+    }
+    let mut others = 0usize;
+    for k in 0usize..s1_set::size(&s) { if s.o.list[ob_items::OB*k+ob_items::OB_ITEM] == ob_items::SPEC_ITEM { others += 1; } }
+    if seen+others != s1_set::size(&s) { return trouble(b"obligations of other items in",&name); }
+    let one = write(&w,&name,b".json",&text)?;
+    let two = write(&w,&name,b".goals",&out)?;
+    w.goals += seen;
+    w.packages += 1;
+    Some(())
+}
+fn join(x: &[u8], y: &[u8], z: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&x);
+    put(&mut out,&y);
+    put(&mut out,&z);
+    out
+}
+fn package(w: &mut Work, name: &[u8], text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let c = core(&name,&text)?;
+    observe(&mut w,&name,&c)
+}
+fn typed(w: &mut Work, name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let head = join(b"typed ",&name,b"");
+    let text = section(&w.cases,&head,true)?;
+    let whole = join(&w.types,&text,b"");
+    package(&mut w,&name,&whole)
+}
+// NAME_ and a number of at least `digits` digits.
+fn numbered(name: &[u8], n: usize, digits: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&name);
+    put(&mut out,b"_");
+    if digits > 2 && n < 100 { put(&mut out,b"0"); }
+    if digits > 1 && n < 10 { put(&mut out,b"0"); }
+    put_number(n as u64,&mut out);
+    out
+}
+
+// ---- Families --------------------------------------------------------------------
+
+// The functions of a family. Those after `from` wait for their package.
+struct Batch { text: Vec<u8>, from: usize, size: usize, count: usize }
+fn batch() -> Batch uses alloc { Batch { text: vec_new(), from: 0, size: 0, count: 0 } }
+
+fn flush(w: &mut Work, b: &mut Batch, family: &[u8]) -> Option<()> uses alloc,fs,io {
+    if b.size == 0 { return Some(()); }
+    let name = numbered(&family,b.count,3);
+    let whole = join(&w.types,&b.text[b.from..b.text.len()],b"");
+    let done = package(&mut w,&name,&whole)?;
+    b.count += 1;
+    b.from = b.text.len();
+    b.size = 0;
+    Some(())
+}
+// The bytes of Core of a package with this function alone.
+fn length(before: &[u8], f: &[u8]) -> Option<usize> uses alloc,io {
+    let whole = join(&before,&f,b"");
+    let c = core(b"one function",&whole)?;
+    Some(c.len())
+}
+fn add(w: &mut Work, b: &mut Batch, family: &[u8], f: &[u8]) -> Option<()> uses alloc,fs,io {
+    let size = length(&w.types,&f)?;
+    if size >= LIMIT { return trouble(b"a function that is too long:",&f); }
+    if b.size+size > LIMIT { let done = flush(&mut w,&mut b,&family)?; }
+    b.size += size;
+    put(&mut b.text,&f);
+    put(&mut b.text,b"\n");
+    Some(())
+}
+fn written(w: &mut Work, family: &[u8]) -> Option<()> uses alloc,fs,io {
+    let head = join(b"family ",&family,b"");
+    let text = section(&w.cases,&head,true)?;
+    let parts = tops(&text);
+    let mut b = batch();
+    for i in 0usize..parts.len()/2 { let done = add(&mut w,&mut b,&family,&text[parts[2*i]..parts[2*i+1]])?; }
+    flush(&mut w,&mut b,&family)
+}
+
+// Each operator and each conversion at every type of numbers.
+const OPS: [u8; 88] = b"add sub mul addwrap subwrap mulwrap div rem shl shlwrap shr bitand bitor bitxor eq ne lt";
+const MORE: [u8; 8] = b"le gt ge";
+const SIGNS: [u8; 50] = b"+ - * +% -% *% / % << <<% >> & | ^ == != < <= > >=";
+const INTS: [u8; 45] = b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128";
+fn int_name(t: usize, out: &mut Vec<u8>) uses alloc { core_types::put_word(&INTS,t as u64,&mut out); }
+fn put3(out: &mut Vec<u8>, x: &[u8], y: &[u8], z: &[u8]) uses alloc { put(&mut out,&x); put(&mut out,&y); put(&mut out,&z); }
+fn operator(op: usize, t: usize) -> Vec<u8> uses alloc {
+    let mut n: Vec<u8> = vec_new();
+    int_name(t,&mut n);
+    let mut name: Vec<u8> = vec_new();
+    if op < 17 { core_types::put_word(&OPS,op as u64,&mut name); } else { core_types::put_word(&MORE,(op-17) as u64,&mut name); }
+    let mut sign: Vec<u8> = vec_new();
+    core_types::put_word(&SIGNS,op as u64,&mut sign);
+    let mut answer: Vec<u8> = vec_new();
+    if op >= 14 { put(&mut answer,b"bool"); } else { put(&mut answer,&n); }
+    let mut out: Vec<u8> = vec_new();
+    put3(&mut out,b"(fn main::",&name,b"_");
+    put3(&mut out,&n,b" ((a ",&n);
+    put(&mut out,b") (b ");
+    if op >= 8 && op < 11 { put(&mut out,b"u32"); } else { put(&mut out,&n); }
+    put3(&mut out,b")) ",&answer,b" pub (temp r ");
+    put3(&mut out,&answer,b") (do (let r (",&sign);
+    put(&mut out,b" a b)) (return r)))");
+    out
+}
+fn unary(name: &[u8], sign: &[u8], t: usize) -> Vec<u8> uses alloc {
+    let mut n: Vec<u8> = vec_new();
+    int_name(t,&mut n);
+    let mut out: Vec<u8> = vec_new();
+    put3(&mut out,b"(fn main::",&name,b"_");
+    put3(&mut out,&n,b" ((a ",&n);
+    put3(&mut out,b")) ",&n,b" pub (temp r ");
+    put3(&mut out,&n,b") (do (let r (",&sign);
+    put(&mut out,b" a)) (return r)))");
+    out
+}
+fn conversion(t: usize, to: usize) -> Vec<u8> uses alloc {
+    let mut n: Vec<u8> = vec_new();
+    int_name(t,&mut n);
+    let mut m: Vec<u8> = vec_new();
+    int_name(to,&mut m);
+    let mut out: Vec<u8> = vec_new();
+    put3(&mut out,b"(fn main::cast_",&n,b"_");
+    put3(&mut out,&m,b" ((a ",&n);
+    put3(&mut out,b")) ",&m,b" pub (ensures (== (machine Cast ");
+    put3(&mut out,&m,b" (lift a)) result)) (temp r ",&m);
+    put3(&mut out,b") (temp w ",&m,b") (do (let r (cast a ");
+    put3(&mut out,&m,b")) (let w (cast% a ",&m);
+    put(&mut out,b")) (return w)))");
+    out
+}
+fn table(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let mut b = batch();
+    for t in 0usize..11 {
+        for op in 0usize..20 {
+            let f = operator(op,t);
+            let done = add(&mut w,&mut b,b"table",&f)?;
+        }
+        let g = unary(b"bitnot",b"~",t);
+        let next = add(&mut w,&mut b,b"table",&g)?;
+        if (t > 4 && t < 9) || t == 10 { let h = unary(b"neg",b"neg",t); let more = add(&mut w,&mut b,b"table",&h)?; }
+        for to in 0usize..11 {
+            let f = conversion(t,to);
+            let last = add(&mut w,&mut b,b"table",&f)?;
+        }
+    }
+    flush(&mut w,&mut b,b"table")
+}
+
+// ---- Random functions ---------------------------------------------------------------
+
+fn named(letter: &[u8], n: usize) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); put(&mut out,&letter); put_number(n as u64,&mut out); out }
+// All functions of the three families are drawn before a package is written.
+fn random(w: &mut Work, g: &mut Gen) -> Option<()> uses alloc,fs,io {
+    let mut b = batch();
+    s1_random::program(&mut g);
+    for i in 0usize..w.count {
+        let name = named(b"f",i);
+        let f = s1_random::member(&mut g,&name,false,0,false);
+        let done = add(&mut w,&mut b,b"scalar",&f)?;
+    }
+    let all = flush(&mut w,&mut b,b"scalar")?;
+    let mixed = random_mixed(&mut w,&mut g)?;
+    random_owned(&mut w,&mut g)
+}
+fn random_mixed(w: &mut Work, g: &mut Gen) -> Option<()> uses alloc,fs,io {
+    let mut b = batch();
+    for i in 0usize..w.count {
+        let name = named(b"g",i);
+        let f = s1_random::member(&mut g,&name,true,0,false);
+        let size = length(&w.types,&f)?;
+        if size < LIMIT { let done = add(&mut w,&mut b,b"mixed",&f)?; }
+    }
+    flush(&mut w,&mut b,b"mixed")
+}
+fn random_owned(w: &mut Work, g: &mut Gen) -> Option<()> uses alloc,fs,io {
+    let mut b = batch();
+    for i in 0usize..w.count/2 {
+        let name = named(b"h",i);
+        let f = s1_owners::function(&mut g.dice,&mut g.t,&name);
+        let done = add(&mut w,&mut b,b"owned",&f)?;
+    }
+    flush(&mut w,&mut b,b"owned")
+}
+// Functions that call the ones before them and themselves.
+fn network(w: &mut Work, g: &mut Gen, name: &[u8], mixed: bool, loans: usize) -> Option<()> uses alloc,fs,io {
+    s1_random::program(&mut g);
+    let mut text = join(&w.types,b"",b"");
+    let n = 3+so_random::below(&mut g.dice,3);
+    for i in 0usize..n {
+        let own = named(b"c",i);
+        let f = s1_random::member(&mut g,&own,mixed && i%2 == 0,loans,true);
+        put(&mut text,&f);
+        put(&mut text,b"\n");
+    }
+    let c = core(&name,&text)?;
+    if c.len() < LIMIT { return observe(&mut w,&name,&c); }
+    Some(())
+}
+fn networks(w: &mut Work, g: &mut Gen, family: &[u8], loans: usize) -> Option<()> uses alloc,fs,io {
+    for i in 0usize..w.count/4 {
+        let name = numbered(&family,i,3);
+        let mixed = if loans == 0 { i%2 == 0 } else { i%4 != 3 };
+        let done = network(&mut w,&mut g,&name,mixed,loans)?;
+    }
+    Some(())
+}
+fn spoken(w: &mut Work, g: &mut Gen, i: usize) -> Option<()> uses alloc,fs,io {
+    s1_random::program(&mut g);
+    let mut first: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    append_index(&mut ends,0);
+    for j in 0usize..5 {
+        let own = named(b"s",j);
+        let f = s1_random::member(&mut g,&own,j%2 == 1,0,false);
+        put(&mut first,&f);
+        append_index(&mut ends,first.len());
+    }
+    let mut s = s1_speech::start(g.dice.s);
+    let before = join(&w.types,&w.words,b"");
+    let long = length(&before,b"")?;
+    let plain = length(&w.types,b"")?;
+    let mut text = join(&before,b"",b"");
+    for j in 0usize..5 {
+        let f = s1_speech::function(&mut s,&first[ends[j]..ends[j+1]]);
+        // The length without the words, whose numbers have one digit.
+        let size = length(&before,&f)?;
+        if size-long+plain < LIMIT/4 { put(&mut text,&f); }
+    }
+    g.dice.s = s.dice.s;
+    let name = numbered(b"spoken",i,3);
+    package(&mut w,&name,&text)
+}
+
+// ---- All of them -----------------------------------------------------------------------
+
+fn limits(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let before = section(&w.cases,b"limits",true)?;
+    let mut at = after(&w.cases,0,b"limit");
+    let mut i = 0usize;
+    while at < w.cases.len() {
+        let name = numbered(b"limits",i,2);
+        let more = lines(&w.cases,at,true);
+        let whole = join(&before,&more,b"");
+        let done = package(&mut w,&name,&whole)?;
+        at = after(&w.cases,at,b"limit");
+        i += 1;
+    }
+    if i != 41 { return trouble(b"another number of",b"limits"); }
+    Some(())
+}
+fn outside(w: &Work, name: &[u8], types: bool) -> Option<()> uses alloc,fs,io {
+    let mut head: Vec<u8> = vec_new();
+    if types { put(&mut head,b"outside-typed "); } else { put(&mut head,b"outside "); }
+    put(&mut head,&name);
+    let text = section(&w.cases,&head,true)?;
+    let mut whole: Vec<u8> = vec_new();
+    if types { put(&mut whole,&w.types); }
+    put(&mut whole,&text);
+    let c = core(&name,&whole)?;
+    let good = s1_set::sound(&c,&name)?;
+    let s = s1_set::obligations(&c,2)?;
+    let file = join(b"outside_",&name,b"");
+    write(&w,&file,b".json",&c)
+}
+fn slices(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let wide = section(&w.cases,b"program slices slices_narrow",true)?;
+    let one = package(&mut w,b"slices",&wide)?;
+    let narrow = section(&w.cases,b"program slices slices_narrow",false)?;
+    package(&mut w,b"slices_narrow",&narrow)
+}
+fn contracts(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let text = section(&w.cases,b"worded contracts",true)?;
+    let whole = join(&w.types,&w.words,&text);
+    package(&mut w,b"contracts",&whole)
+}
+fn instances(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let a = typed(&mut w,b"instance")?;
+    let b = typed(&mut w,b"instance_calls")?;
+    let c = typed(&mut w,b"instance_loose")?;
+    let d = typed(&mut w,b"instance_lent")?;
+    let e = typed(&mut w,b"instance_grown")?;
+    let f = typed(&mut w,b"instance_stated")?;
+    typed(&mut w,b"instance_rows")
+}
+// Each group of random packages after the first two has its own draws.
+fn all(w: &mut Work) -> Option<()> uses alloc,fs,io {
+    let mut g = s1_random::new();
+    let a = instances(&mut w)?;
+    let b = written(&mut w,b"aggregate")?;
+    let c = written(&mut w,b"case")?;
+    let d = table(&mut w)?;
+    g.dice.s = 20261222;
+    let e = random(&mut w,&mut g)?;
+    let f = typed(&mut w,b"calls")?;
+    let h = networks(&mut w,&mut g,b"network",0)?;
+    let i = typed(&mut w,b"loans")?;
+    g.dice.s = 20261224;
+    let j = networks(&mut w,&mut g,b"lent",1)?;
+    let k = typed(&mut w,b"changes")?;
+    g.dice.s = 20261225;
+    let l = networks(&mut w,&mut g,b"given",2)?;
+    rest(&mut w,&mut g)
+}
+fn rest(w: &mut Work, g: &mut Gen) -> Option<()> uses alloc,fs,io {
+    let a = slices(&mut w)?;
+    let b = limits(&mut w)?;
+    g.dice.s = 20261227;
+    let c = networks(&mut w,&mut g,b"sliced",3)?;
+    let d = contracts(&mut w)?;
+    g.dice.s = 20261226;
+    for i in 0usize..w.count/4 { let e = spoken(&mut w,&mut g,i)?; }
+    outsides(&w)
+}
+fn outsides(w: &Work) -> Option<()> uses alloc,fs,io {
+    let a = outside(&w,b"assertion_by",true)?;
+    let b = outside(&w,b"push",true)?;
+    let c = outside(&w,b"concat",true)?;
+    let d = outside(&w,b"sequence_binder",true)?;
+    let e = outside(&w,b"loan",true)?;
+    outside(&w,b"refined",false)
+}
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let folder = path_argument(1)?;
+    let path = path_argument(2)?;
+    let mut count = RANDOM;
+    let mut one = [0u8;1];
+    if os_arg(3,&mut one) != -2 {
+        let word = path_argument(3)?;
+        if !equal(&word,b"directed") || os_arg(4,&mut one) != -2 { return trouble(b"unknown argument",&word); }
+        count = 0;
+    }
+    let cases = match s1_rows::contents(&path) { Some(cases) => cases, None => { return trouble(b"cannot read",&path); }, };
+    let types = section(&cases,b"types",true)?;
+    let words = section(&cases,b"words",true)?;
+    let mut w = Work { folder: folder, cases: cases, types: types, words: words, count: count, goals: 0, packages: 0 };
+    let done = all(&mut w)?;
+    let mut out: Vec<u8> = vec_new();
+    put_number(w.goals as u64,&mut out);
+    put(&mut out,b" goals\n");
+    print_bytes(&out);
+    Some(())
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => { return 0; }, None => {}, }
+    eprint_bytes(b"programs: the observation failed\n");
+    1
+}

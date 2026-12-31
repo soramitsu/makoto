@@ -1,0 +1,312 @@
+// Lean expressions for checked Copy Core. Only parsed numbers reach
+// terms. Checked arithmetic and wrapping arithmetic agree on the domain
+// established by the package's separate safety proof.
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::only_member;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use lean_terms::uint;
+
+// Constants carry the integer name directly. The document length marks
+// an absent local type or absent integer name.
+#[derive(Copy)]
+pub struct OperandType { pub ty: usize, pub integer: usize }
+
+pub fn operand_ty(d: &[u8], locals: usize, pos: usize) -> Option<OperandType> {
+    let op = only_member(&d,pos)?;
+    if is_value(&d,op.key,b"\"Copy\"") {
+        let slot = uint(&d,op.value)?;
+        let t = field(&d,item(&d,locals,slot),b"ty");
+        if t >= d.len() { return None; }
+        return Some(OperandType { ty: t, integer: field(&d,t,b"Int") });
+    }
+    if !is_value(&d,op.key,b"\"Const\"") { return None; }
+    if is_value(&d,op.value,b"\"Unit\"") || field(&d,op.value,b"Bool") < d.len() {
+        return Some(OperandType { ty: d.len(), integer: d.len() });
+    }
+    let name = field(&d,field(&d,op.value,b"Int"),b"ty");
+    if name >= d.len() { return None; }
+    Some(OperandType { ty: d.len(), integer: name })
+}
+
+fn emit_operand(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let op = only_member(&d,pos)?;
+    if is_value(&d,op.key,b"\"Copy\"") {
+        let slot = uint(&d,op.value)?;
+        put(&mut out,b"v");
+        number(&mut out,slot as u64);
+        return Some(());
+    }
+    if !is_value(&d,op.key,b"\"Const\"") { return None; }
+    if is_value(&d,op.value,b"\"Unit\"") { put(&mut out,b"()"); return Some(()); }
+    let c = only_member(&d,op.value)?;
+    if is_value(&d,c.key,b"\"Bool\"") {
+        if is_value(&d,c.value,b"true") { put(&mut out,b"true"); }
+        else if is_value(&d,c.value,b"false") { put(&mut out,b"false"); }
+        else { return None; }
+        return Some(());
+    }
+    if !is_value(&d,c.key,b"\"Int\"") { return None; }
+    let ty = field(&d,c.value,b"ty");
+    let width = lean_terms::width(&d,ty)?;
+    let p = field(&d,c.value,b"value");
+    let q = std::json::end(&d,p);
+    if p >= d.len() || q <= p+2 || d[p] != 34 || d[q-1] != 34 { return None; }
+    let n = lean_terms::integer(&d[p+1..q-1],width,lean_terms::signed(&d,ty))?;
+    put(&mut out,&n);
+    Some(())
+}
+
+pub fn operand(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    emit_operand(&mut out,&d,pos)?;
+    finish(out)
+}
+
+fn unary(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let op = field(&d,p,b"op");
+    let mut out = writer();
+    if is_value(&d,op,b"\"Neg\"") { put(&mut out,b"(-"); }
+    else if is_value(&d,op,b"\"Not\"") { put(&mut out,b"(!"); }
+    else if is_value(&d,op,b"\"BitNot\"") { put(&mut out,b"(~~~"); }
+    else { return None; }
+    emit_operand(&mut out,&d,field(&d,p,b"arg"))?;
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn infix(out: &mut Writer, d: &[u8], op: usize) -> Option<()> uses alloc {
+    if is_value(&d,op,b"\"Add\"") || is_value(&d,op,b"\"AddWrap\"") { put(&mut out,b" + "); }
+    else if is_value(&d,op,b"\"Sub\"") || is_value(&d,op,b"\"SubWrap\"") { put(&mut out,b" - "); }
+    else if is_value(&d,op,b"\"Mul\"") || is_value(&d,op,b"\"MulWrap\"") { put(&mut out,b" * "); }
+    else if is_value(&d,op,b"\"Div\"") { put(&mut out,b" / "); }
+    else if is_value(&d,op,b"\"Rem\"") { put(&mut out,b" % "); }
+    else if is_value(&d,op,b"\"Shl\"") || is_value(&d,op,b"\"ShlWrap\"") { put(&mut out,b" <<< "); }
+    else if is_value(&d,op,b"\"Shr\"") { put(&mut out,b" >>> "); }
+    else if is_value(&d,op,b"\"BitAnd\"") { put(&mut out,b" &&& "); }
+    else if is_value(&d,op,b"\"BitOr\"") { put(&mut out,b" ||| "); }
+    else if is_value(&d,op,b"\"BitXor\"") { put(&mut out,b" ^^^ "); }
+    else if is_value(&d,op,b"\"Eq\"") { put(&mut out,b" == "); }
+    else if is_value(&d,op,b"\"Ne\"") { put(&mut out,b" != "); }
+    else { return None; }
+    Some(())
+}
+
+fn binary(d: &[u8], locals: usize, p: usize) -> Option<Vec<u8>> uses alloc {
+    let op = field(&d,p,b"op");
+    let lhs = field(&d,p,b"lhs");
+    let rhs = field(&d,p,b"rhs");
+    let source = operand_ty(&d,locals,lhs)?;
+    let mut name = source.integer;
+    if source.ty < d.len() && name == d.len() {
+        let base = lean_terms::base(&d,source.ty)?;
+        name = field(&d,base,b"Int");
+    }
+    let signed = name < d.len() && lean_terms::signed(&d,name);
+    let strict = is_value(&d,op,b"\"Lt\"") || is_value(&d,op,b"\"Gt\"");
+    let reversed = is_value(&d,op,b"\"Gt\"") || is_value(&d,op,b"\"Ge\"");
+    let mut out = writer();
+    if strict || reversed || is_value(&d,op,b"\"Le\"") {
+        let x = if reversed { rhs } else { lhs };
+        let y = if reversed { lhs } else { rhs };
+        if !signed { put(&mut out,b"(decide ("); }
+        else if strict { put(&mut out,b"(BitVec.slt "); }
+        else { put(&mut out,b"(BitVec.sle "); }
+        emit_operand(&mut out,&d,x)?;
+        if signed { put(&mut out,b" "); }
+        else if strict { put(&mut out,b" < "); }
+        else { put(&mut out,b" ≤ "); }
+        emit_operand(&mut out,&d,y)?;
+        if !signed { put(&mut out,b")"); }
+    } else {
+        let div = is_value(&d,op,b"\"Div\"");
+        let rem = is_value(&d,op,b"\"Rem\"");
+        if signed && (div || rem || is_value(&d,op,b"\"Shr\"")) {
+            if div { put(&mut out,b"(BitVec.sdiv "); }
+            else if rem { put(&mut out,b"(BitVec.srem "); }
+            else { put(&mut out,b"(BitVec.sshiftRight' "); }
+            emit_operand(&mut out,&d,lhs)?;
+            put(&mut out,b" ");
+        } else {
+            put(&mut out,b"(");
+            emit_operand(&mut out,&d,lhs)?;
+            infix(&mut out,&d,op)?;
+        }
+        emit_operand(&mut out,&d,rhs)?;
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn cast(d: &[u8], locals: usize, p: usize) -> Option<Vec<u8>> uses alloc {
+    let arg = field(&d,p,b"arg");
+    let source = operand_ty(&d,locals,arg)?;
+    if source.integer >= d.len() { return None; }
+    let width = lean_terms::width(&d,field(&d,p,b"to"))?;
+    let mut out = writer();
+    if lean_terms::signed(&d,source.integer) { put(&mut out,b"(BitVec.signExtend "); }
+    else { put(&mut out,b"(BitVec.zeroExtend "); }
+    number(&mut out,width as u64);
+    put(&mut out,b" ");
+    emit_operand(&mut out,&d,arg)?;
+    put(&mut out,b")");
+    finish(out)
+}
+
+// Bound the depth of Lean's literal push chain. Write the operands once,
+// with both lengths explicit at each balanced append.
+fn cells(out: &mut Writer, d: &[u8], fields: &[usize], vector: bool) -> Option<()> uses alloc {
+    let n = fields.len();
+    if vector && n > 128 {
+        let mid = n/2;
+        put(&mut out,b"(Vector.append (n := ");
+        number(&mut out,mid as u64);
+        put(&mut out,b") (m := ");
+        number(&mut out,(n-mid) as u64);
+        put(&mut out,b") ");
+        cells(&mut out,&d,&fields[0..mid],true)?;
+        put(&mut out,b" ");
+        cells(&mut out,&d,&fields[mid..n],true)?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    if vector { put(&mut out,b"(#["); }
+    else if n != 1 { put(&mut out,b"("); }
+    for i in 0usize..n {
+        if i != 0 { put(&mut out,b", "); }
+        emit_operand(&mut out,&d,fields[i])?;
+    }
+    if vector { put(&mut out,b"].toVector)"); }
+    else if n != 1 { put(&mut out,b")"); }
+    Some(())
+}
+
+fn components(d: &[u8], xs: usize, array: bool) -> Option<Vec<u8>> uses alloc {
+    let fields = std::json_value::array_offsets(&d,xs)?;
+    let mut out = writer();
+    cells(&mut out,&d,&fields,array && fields.len() > lean_terms::PRODUCT_CELLS)?;
+    finish(out)
+}
+
+fn repeat(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let n = uint(&d,field(&d,p,b"len"))?;
+    let elem = operand(&d,field(&d,p,b"elem"))?;
+    let mut out = writer();
+    if n > lean_terms::PRODUCT_CELLS {
+        put(&mut out,b"(Vector.replicate ");
+        number(&mut out,n as u64);
+        put(&mut out,b" ");
+        put(&mut out,&elem);
+        put(&mut out,b")");
+    } else {
+        if n != 1 { put(&mut out,b"("); }
+        for i in 0usize..n {
+            if i != 0 { put(&mut out,b", "); }
+            put(&mut out,&elem);
+        }
+        if n != 1 { put(&mut out,b")"); }
+    }
+    finish(out)
+}
+
+fn variants(d: &[u8], pos: usize) -> Option<usize> {
+    let id = uint(&d,pos)?;
+    let def = lean_terms::definition(&d,id,b"Enum")?;
+    let xs = field(&d,def,b"variants");
+    if xs >= d.len() || d[xs] != 91 { return None; }
+    let n = std::json::count(&d,xs)?;
+    if n == 0 { return None; }
+    Some(n)
+}
+
+fn annotated(d: &[u8], dst: usize, term: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ty = lean_terms::ty(&d,dst)?;
+    let mut out = writer();
+    put(&mut out,b"(");
+    put(&mut out,&term);
+    put(&mut out,b" : ");
+    put(&mut out,&ty);
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn variant(d: &[u8], p: usize, dst: usize) -> Option<Vec<u8>> uses alloc {
+    let n = variants(&d,field(&d,p,b"ty"))?;
+    let index = uint(&d,field(&d,p,b"index"))?;
+    let xs = field(&d,p,b"fields");
+    // Canonical Core omits the field list for an empty payload.
+    if xs == d.len() {
+        let empty = lean_terms::variant_pattern(index,n,b"()")?;
+        return annotated(&d,dst,&empty);
+    }
+    let args = components(&d,xs,false)?;
+    let value = lean_terms::variant_pattern(index,n,&args)?;
+    annotated(&d,dst,&value)
+}
+
+fn tag(d: &[u8], locals: usize, place: usize) -> Option<Vec<u8>> uses alloc {
+    let target = lean_places::target(&d,locals,place)?;
+    let ty = lean_terms::base(&d,target)?;
+    let root = lean_places::load(&d,locals,place)?;
+    let mut out = writer();
+    if field(&d,ty,b"Option") < d.len() {
+        put(&mut out,b"(if Option.isSome ");
+        put(&mut out,&root);
+        put(&mut out,b" then (1 : BitVec 32) else (0 : BitVec 32))");
+        return finish(out);
+    }
+    let n = variants(&d,field(&d,ty,b"Enum"))?;
+    if n == 1 { return lean_terms::integer(b"0",32,false); }
+    put(&mut out,b"(");
+    for i in 0usize..n {
+        if i+1 < n { put(&mut out,b"(Sum.elim "); }
+        put(&mut out,b"(fun _ => (");
+        number(&mut out,i as u64);
+        put(&mut out,b" : BitVec 32))");
+        if i+1 < n { put(&mut out,b" "); }
+    }
+    for i in 1usize..n { put(&mut out,b")"); }
+    put(&mut out,b" ");
+    put(&mut out,&root);
+    put(&mut out,b")");
+    finish(out)
+}
+
+pub fn rvalue(d: &[u8], locals: usize, rv: usize, dst: usize) -> Option<Vec<u8>> uses alloc {
+    if is_value(&d,rv,b"\"None\"") { return annotated(&d,dst,b"Option.none"); }
+    let r = only_member(&d,rv)?;
+    let p = r.value;
+    if is_value(&d,r.key,b"\"Use\"") || is_value(&d,r.key,b"\"Coerce\"") {
+        return operand(&d,p);
+    }
+    if is_value(&d,r.key,b"\"Unary\"") { return unary(&d,p); }
+    if is_value(&d,r.key,b"\"Binary\"") { return binary(&d,locals,p); }
+    if is_value(&d,r.key,b"\"Cast\"") { return cast(&d,locals,p); }
+    if is_value(&d,r.key,b"\"Load\"") { return lean_places::load(&d,locals,p); }
+    if is_value(&d,r.key,b"\"Len\"") {
+        let n = lean_places::array_len(&d,locals,p)?;
+        let mut out = writer();
+        put(&mut out,b"(");
+        number(&mut out,n as u64);
+        put(&mut out,b" : BitVec 64)");
+        return finish(out);
+    }
+    if is_value(&d,r.key,b"\"Array\"") { return components(&d,p,true); }
+    if is_value(&d,r.key,b"\"Struct\"") { return components(&d,field(&d,p,b"fields"),false); }
+    if is_value(&d,r.key,b"\"Repeat\"") { return repeat(&d,p); }
+    if is_value(&d,r.key,b"\"Some\"") {
+        let mut out = writer();
+        put(&mut out,b"(Option.some ");
+        emit_operand(&mut out,&d,p)?;
+        put(&mut out,b")");
+        return finish(out);
+    }
+    if is_value(&d,r.key,b"\"Variant\"") { return variant(&d,p,dst); }
+    if is_value(&d,r.key,b"\"Tag\"") { return tag(&d,locals,p); }
+    None
+}

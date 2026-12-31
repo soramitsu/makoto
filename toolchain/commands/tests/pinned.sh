@@ -26,7 +26,11 @@ bound=$(member source_lock)
 [ -n "$bound" ] || bound=$(sed -n 's/.*(\(sha256:[0-9a-f]*\)).*/\1/p' "$log/$step.out" | head -1)
 run build --release --unreviewed
 tree target/release/app.sources
+run why --rebuild search
 run build --release --unreviewed
+# The history that the first release wrote is read again and compared.
+run why --rebuild search
+run why --rebuild native
 json build --release --unreviewed
 status=0
 target/release/app || status=$?

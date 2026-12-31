@@ -73,6 +73,11 @@ int main(void) {
     check(pthread_sigmask(SIG_SETMASK, &all, &blocked) == 0);
     check(pthread_attr_init(&attributes) == 0);
     check(pthread_attr_setstacksize(&attributes, 256u * 1024u * 1024u) == 0);
+#ifdef __linux__
+    // The functions of a static musl do not touch every page of their
+    // frames. This is more than any of those that the runtime calls has.
+    check(pthread_attr_setguardsize(&attributes, 65536) == 0);
+#endif
     check(pthread_create(&thread, &attributes, root, &status) == 0);
     check(pthread_attr_destroy(&attributes) == 0);
     check(pthread_join(thread, NULL) == 0);

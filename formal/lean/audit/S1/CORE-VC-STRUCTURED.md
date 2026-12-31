@@ -131,7 +131,10 @@ SHA-256 values are pinned separately from the proof report.
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
 The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
-The [observer](production.rs) uses the [library build helper](production/operations.sh).
+The pinned `observe` was built from the Rust observer of that revision. The
+current [observer](observers/production.mkt) reads the Makoto modules. The
+[build helper](production/operations.sh) builds it with the compiler that
+`MAKOTO_SEED` names. The pin refuses it, as it refuses every other candidate.
 To build candidates from a frozen checkout with its own target directory,
 run the following from its root. A different toolchain, checkout path or
 source revision can change binary identities. The native comparison
@@ -148,7 +151,7 @@ harness=$(cargo test --release --locked --offline -p kamotsu --lib --no-run \
     | if length == 1 then .[0] else error("missing unique kamotsu harness") end')
 install -m 0555 "$CARGO_TARGET_DIR/release/kamotsu" "$tools/kamotsu"
 install -m 0555 "$harness" "$tools/harness"
-bash "$s1/production.sh" compile "$s1/production.rs" "$tools/observe" "$PWD" 0 linked
+bash "$s1/production.sh" compile production "$tools/observe" 0
 bash "$s1/corevc_structured.sh" --bundle "$result/bundle" \
   --check-report "$result/structured.json" --native-tools "$tools"
 ```

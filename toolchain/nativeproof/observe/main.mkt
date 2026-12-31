@@ -1,0 +1,611 @@
+// Show what the checker of native proofs reads and computes for a Core
+// program. An independent reader compares or proves it. Nothing here is a
+// verdict. observe.sh starts this program for a package.
+//
+//   proof-observe identity [--goal=ID] [--goals=FILE [--selector=NAME]] CORE
+//   proof-observe syntax CORE
+//   proof-observe witness --goal=ID --selector=NAME --build=HEX CORE
+//   proof-observe replay --goal=ID --evidence=FILE --kernel=FILE --build=HEX CORE
+//   proof-observe replay --goal=ID --archive=FILE --kernel=FILE CORE
+//   proof-observe receipts --archive=FILE --kernel=FILE CORE
+//   proof-observe frames CORE
+//   proof-observe printer
+//
+// CORE is the output of `makotoc emit-core`. --rules=2 selects the goals of
+// language version 0.2 and --closed-tests those of makoto-linear/5, as for
+// native-proof. KERNEL holds the Core of the audited arithmetic checker. HEX
+// is the digest of the build that evidence names. --archive=FILE takes it from
+// a release instead, and also the evidence of the goal unless --evidence names
+// it. The answer is JSON on standard output, whose bytes are
+// those of the audits that Kamotsu had in its test program. After any refusal
+// the program aborts with a message on standard error, and what it has written
+// until then means nothing.
+use np_audited::ACCEPTED;
+use np_audited::Kernel;
+use np_base::Bindings;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_receipts::Tests;
+use cert_value::Doc;
+use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::mk2;
+use ob_term::name;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Options {
+    mode: Vec<u8>,
+    rules: u64,
+    closed: bool,
+    goal: Vec<u8>,
+    goals: Vec<u8>,
+    selector: Vec<u8>,
+    evidence: Vec<u8>,
+    kernel: Vec<u8>,
+    build: Vec<u8>,
+    archive: Vec<u8>,
+    core: Vec<u8>,
+}
+
+fn starts(a: &[u8], with: &[u8]) -> bool { a.len() >= with.len() && equal(&a[0..with.len()],&with) }
+
+// The value of an option, once.
+fn value(a: &[u8], option: &[u8], out: &mut Vec<u8>) -> Option<bool> uses alloc {
+    if !starts(&a,&option) { return Some(false); }
+    if out.len() != 0 || a.len() == option.len() { return None; }
+    cat(&mut out,&a[option.len()..a.len()]);
+    Some(true)
+}
+
+fn accepts(o: &Options) -> bool {
+    let core = o.core.len() != 0;
+    let goal = o.goal.len() != 0;
+    let selector = o.selector.len() != 0;
+    let goals = o.goals.len() != 0;
+    let evidence = o.evidence.len() != 0;
+    let kernel = o.kernel.len() != 0;
+    let build = o.build.len() != 0;
+    let archive = o.archive.len() != 0;
+    if o.closed && o.rules != 2 { return false; }
+    if equal(&o.mode,b"printer") { return !core && !goal && !selector && !goals && !evidence && !kernel && !build && !archive; }
+    if !core { return false; }
+    if equal(&o.mode,b"identity") { return !evidence && !kernel && !build && !archive && (goals || !selector); }
+    if equal(&o.mode,b"syntax") || equal(&o.mode,b"frames") { return !goal && !selector && !goals && !evidence && !kernel && !build && !archive; }
+    if goals { return false; }
+    if equal(&o.mode,b"witness") { return goal && selector && !evidence && !kernel && build != archive; }
+    if equal(&o.mode,b"replay") { return goal && !selector && kernel && build != archive && (evidence || archive); }
+    if equal(&o.mode,b"receipts") { return !goal && !selector && !evidence && kernel && !build && archive; }
+    false
+}
+
+fn options() -> Option<Options> uses alloc,env {
+    let mode = path_argument(1)?;
+    let mut o = Options { mode: mode, rules: 1, closed: false, goal: vec_new(), goals: vec_new(), selector: vec_new(), evidence: vec_new(), kernel: vec_new(), build: vec_new(), archive: vec_new(), core: vec_new() };
+    let mut i = 2usize;
+    let mut tail = [0u8;1];
+    while os_arg(i,&mut tail) != -2 {
+        let a = path_argument(i)?;
+        i += 1;
+        if equal(&a,b"--rules=1") { o.rules = 1; continue; }
+        if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if equal(&a,b"--closed-tests") { o.closed = true; continue; }
+        let mut taken = value(&a,b"--goal=",&mut o.goal)?;
+        if !taken { taken = value(&a,b"--goals=",&mut o.goals)?; }
+        if !taken { taken = value(&a,b"--selector=",&mut o.selector)?; }
+        if !taken { taken = value(&a,b"--evidence=",&mut o.evidence)?; }
+        if !taken { taken = value(&a,b"--kernel=",&mut o.kernel)?; }
+        if !taken { taken = value(&a,b"--build=",&mut o.build)?; }
+        if !taken { taken = value(&a,b"--archive=",&mut o.archive)?; }
+        if taken { continue; }
+        if a[0] == 45 || o.core.len() != 0 { return None; }
+        cat(&mut o.core,&a);
+    }
+    if !accepts(&o) { return None; }
+    Some(o)
+}
+
+fn none(why: &mut Vec<u8>, text: &[u8]) -> Option<()> uses alloc { if why.len() == 0 { cat(&mut why,&text); } None }
+fn say(why: &mut Vec<u8>, text: &[u8], what: &[u8], more: &[u8]) uses alloc {
+    if why.len() != 0 { return; }
+    cat(&mut why,&text);
+    cat(&mut why,b" `");
+    cat(&mut why,&what);
+    cat(&mut why,b"`");
+    if more.len() > 0 { cat(&mut why,b": "); cat(&mut why,&more); }
+}
+fn about(why: &mut Vec<u8>, text: &[u8], what: &[u8]) -> Option<()> uses alloc { say(&mut why,&text,&what,b""); None }
+
+fn read_file(path: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { about(&mut why,b"cannot read",&path)?; return None; },
+    };
+    Some(data)
+}
+
+// Where the 64 digits of a digest start, with or without its prefix, or the
+// length of a text that is no digest.
+fn digits(text: &[u8]) -> usize {
+    let from = if starts(&text,b"sha256:") { 7usize } else { 0usize };
+    if text.len() != from+64 { return text.len(); }
+    for i in from..text.len() { let c = text[i]; if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return text.len(); } }
+    from
+}
+
+fn named_build(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let from = digits(&text);
+    if from == text.len() { about(&mut why,b"this is not the digest of a build:",&text)?; }
+    let own = ob_term::copy(&text[from..text.len()]);
+    Some(own)
+}
+
+// A JSON file. The answer is its root.
+fn document(path: &[u8], d: &mut Doc, why: &mut Vec<u8>) -> Option<usize> uses alloc,fs {
+    let data = read_file(&path,&mut why)?;
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&data,&mut d,&mut problem);
+    if root == cert_value::NONE {
+        say(&mut why,b"cannot read",&path,&problem);
+        return None;
+    }
+    Some(root)
+}
+fn build(o: &Options, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    if o.archive.len() == 0 { return named_build(&o.build,&mut why); }
+    let mut doc = cert_value::new();
+    let root = document(&o.archive,&mut doc,&mut why)?;
+    let text = cert_value::text(&doc,cert_value::at(&doc,root,b"toolchain.kernel.build"));
+    if !starts(&text,b"sha256:") { about(&mut why,b"this release names no build:",&o.archive)?; }
+    named_build(&text,&mut why)
+}
+
+fn kernel(o: &Options, text: &mut Vec<u8>, why: &mut Vec<u8>) -> Option<Kernel> uses alloc,fs {
+    let data = read_file(&o.kernel,&mut why)?;
+    if !np_audited::is_audited(&data) { none(&mut why,b"the arithmetic checker is not the audited one")?; }
+    // Its text is canonical JSON. A file can add a newline.
+    let mut n = data.len();
+    if n > 0 && data[n-1] == 10 { n -= 1; }
+    cat(&mut text,&data[0..n]);
+    np_audited::kernel(&data)
+}
+
+fn translation(o: &Options, why: &mut Vec<u8>) -> Option<u64> uses alloc {
+    let code = np_cert::translation_code(&o.selector);
+    if code == np_cert::UNKNOWN { about(&mut why,b"there is no translation",&o.selector)?; }
+    Some(code)
+}
+
+fn count(ob: &Obligations) -> usize { ob.list.len()/OB }
+fn id_of(w: &World, ob: &Obligations, i: usize) -> Vec<u8> uses alloc { name_text(&w,ob.list[OB*i+ob_items::OB_ID]) }
+
+fn position(w: &World, ob: &Obligations, id: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    for i in 0usize..count(&ob) { let own = id_of(&w,&ob,i); if equal(&own,&id) { return Some(i); } }
+    about(&mut why,b"the program has no obligation",&id)?;
+    None
+}
+// The whole goal, with the applications of checked contract models.
+fn goal_at(w: &World, ob: &Obligations, i: usize) -> Goal uses alloc { np_check::goal_with(&w,&ob,i,true) }
+
+// The branches of a goal as text.
+fn matrices(r: &Rules, code: u64, g: &Goal, id: &[u8], w: &mut World, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut own = np_goal::copy_goal(&g);
+    let mut found = np_rows::no_branches();
+    if !np_translate::matrices(&r,code,&mut own,&mut found,&mut w.t) {
+        let m = name_text(&w,found.why);
+        say(&mut why,b"the translation refuses",&id,&m);
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    po_json::rows(&mut out,&found.list,&found.cells);
+    Some(out)
+}
+
+// The marks of the selected obligations.
+fn chosen(w: &World, ob: &Obligations, path: &[u8], why: &mut Vec<u8>) -> Option<Vec<u64>> uses alloc,fs {
+    let mut doc = cert_value::new();
+    let root = document(&path,&mut doc,&mut why)?;
+    if cert_value::kind(&doc,root) != cert_value::ARRAY { about(&mut why,b"this is no list of obligations:",&path)?; }
+    let mut marks: Vec<u64> = vec_new();
+    for i in 0usize..count(&ob) { push(&mut marks,0); }
+    let mut at = cert_value::first(&doc,root);
+    while at != cert_value::NONE {
+        if cert_value::kind(&doc,at) != cert_value::STRING { about(&mut why,b"this is no list of obligations:",&path)?; }
+        let id = cert_value::text(&doc,at);
+        let k = position(&w,&ob,&id,&mut why)?;
+        if marks[k] != 0 { about(&mut why,b"the selection names an obligation twice:",&id)?; }
+        marks[k] = 1;
+        at = cert_value::next(&doc,at);
+    }
+    Some(marks)
+}
+
+// The goals in the order of their identities, as in a JSON object.
+fn ordered(w: &World, ob: &Obligations, marks: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..marks.len() {
+        if marks[i] == 0 { continue; }
+        push(&mut out,i as u64);
+        let id = id_of(&w,&ob,i);
+        let mut at = out.len()-1;
+        while at > 0 {
+            let before = id_of(&w,&ob,out[at-1] as usize);
+            if !less(&id,&before) { break; }
+            out[at] = out[at-1];
+            at -= 1;
+        }
+        out[at] = i as u64;
+    }
+    out
+}
+fn less(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() { if a[i] != b[i] { return a[i] < b[i]; } i += 1; }
+    a.len() < b.len()
+}
+
+fn identity(w: &mut World, o: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let ob = ob_items::enumerate(&mut w)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"definitions\":");
+    quoted(&mut out,&defs);
+    cat(&mut out,b",\"selected\":");
+    if o.goal.len() == 0 { cat(&mut out,b"null"); }
+    else {
+        let i = position(&w,&ob,&o.goal,&mut why)?;
+        let g = goal_at(&w,&ob,i);
+        po_json::selected(&mut out,&g,b"",&mut w.t)?;
+    }
+    cat(&mut out,b",\"selections\":");
+    if o.goals.len() == 0 { cat(&mut out,b"null"); }
+    else {
+        let marks = chosen(&w,&ob,&o.goals,&mut why)?;
+        let order = ordered(&w,&ob,&marks);
+        cat(&mut out,b"{");
+        let mut code = np_cert::UNKNOWN;
+        if o.selector.len() != 0 { code = translation(&o,&mut why)?; }
+        let r = np_compute::rules(&mut w,&ob)?;
+        for k in 0usize..order.len() {
+            let i = order[k] as usize;
+            let id = id_of(&w,&ob,i);
+            if k > 0 { cat(&mut out,b","); }
+            quoted(&mut out,&id);
+            cat(&mut out,b":");
+            let g = goal_at(&w,&ob,i);
+            let mut found: Vec<u8> = vec_new();
+            if code != np_cert::UNKNOWN { let text = matrices(&r,code,&g,&id,&mut w,&mut why)?; cat(&mut found,&text); }
+            po_json::selected(&mut out,&g,&found,&mut w.t)?;
+        }
+        cat(&mut out,b"}");
+    }
+    cat(&mut out,b",\"statements\":[");
+    for i in 0usize..count(&ob) {
+        let id = id_of(&w,&ob,i);
+        let g = goal_at(&w,&ob,i);
+        let text = po_json::statement(&g,&w.t)?;
+        if i > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"[");
+        quoted(&mut out,&id);
+        cat(&mut out,b",");
+        quoted(&mut out,&text);
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"]}");
+    print_bytes(&out);
+    Some(())
+}
+
+fn syntax(w: &mut World) -> Option<()> uses alloc,io {
+    let ob = ob_items::enumerate(&mut w)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"definitions\":");
+    quoted(&mut out,&defs);
+    cat(&mut out,b",\"goals\":[");
+    for i in 0usize..count(&ob) {
+        let id = id_of(&w,&ob,i);
+        let g = goal_at(&w,&ob,i);
+        if i > 0 { cat(&mut out,b","); }
+        po_json::syntax(&mut out,&id,&g,true,&mut w.t)?;
+        if out.len() > 1048576 { print_bytes(&out); let none: Vec<u8> = vec_new(); out = none; }
+    }
+    cat(&mut out,b"]}");
+    print_bytes(&out);
+    Some(())
+}
+
+// The definitions of a package whose frame checksum has the read footprint
+// that the proof of its frames assumes.
+fn frames(w: &mut World, why: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let ob = ob_items::enumerate(&mut w)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let module = name(b"frame",&mut w.t);
+    let own = [name(b"checksum",&mut w.t), name(b"continued",&mut w.t)];
+    for i in 0usize..2 {
+        let f = mk2(ob_term::SPECFN,module,own[i],&mut w.t);
+        let found = ob_footprint::fold_footprint(&d,f,&mut w.t);
+        if !found.good { none(&mut why,b"a function of the frame checksum has no admitted read footprint")?; }
+        if found.shifted != (i == 0) { none(&mut why,b"a function of the frame checksum has another index form")?; }
+        if i == 1 && (found.list != 1 || found.start != 2 || found.end != 3) { none(&mut why,b"frame::continued has other parameters")?; }
+    }
+    print_bytes(&defs);
+    Some(())
+}
+
+struct Prepared { obligations: Obligations, rules: Rules, tests: Tests, bound: Bindings, defs: Vec<u8> }
+
+fn prepare(w: &mut World, o: &Options, build: &[u8], why: &mut Vec<u8>) -> Option<Prepared> uses alloc,io {
+    let ob = ob_items::enumerate(&mut w)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&defs)?;
+    let r = np_compute::rules(&mut w,&ob)?;
+    let tests = np_receipts::tests(&mut w,&ob,o.closed)?;
+    let bound = np_base::closed_bindings(&mut w,&ob,&seal,&build,&tests.core,&tests.rows)?;
+    let mut refused: Vec<u8> = vec_new();
+    if np_compute::unadmitted(&w,&r,&mut refused) > 0 { none(&mut why,&refused)?; }
+    let p = Prepared { obligations: ob, rules: r, tests: tests, bound: bound, defs: defs };
+    Some(p)
+}
+
+// Evidence for obligation `i` from the search of one translation.
+fn witness(w: &mut World, o: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let code = translation(&o,&mut why)?;
+    let own = build(&o,&mut why)?;
+    let p = prepare(&mut w,&o,&own,&mut why)?;
+    let i = position(&w,&p.obligations,&o.goal,&mut why)?;
+    let digest = np_base::goal_of(&p.bound,i);
+    let g = goal_at(&w,&p.obligations,i);
+    let mut c = np_cert::blank();
+    if w.rules == 1 { cat(&mut c.profile,b"makoto-linear/3"); } else { cat(&mut c.profile,b"makoto-linear/4"); }
+    cat(&mut c.base,&p.bound.base);
+    cat(&mut c.id,&o.goal);
+    cat(&mut c.goal,&digest);
+    c.translation = code;
+    if !ns_witness::witness(&p.rules,code,&g,false,&mut c,&mut why,&mut w.t) { return None; }
+    let bytes = np_cert::encode(&c);
+    print_bytes(&bytes);
+    Some(())
+}
+
+fn weights(out: &mut Vec<u8>, c: &np_cert::Certificate) uses alloc {
+    cat(&mut out,b"[");
+    let mut from = 0usize;
+    for i in 0usize..c.ends.len() {
+        let to = c.ends[i] as usize;
+        if i > 0 { cat(&mut out,b","); }
+        po_json::numbers(&mut out,&c.weights[from..to]);
+        from = to;
+    }
+    cat(&mut out,b"]");
+}
+
+// Drop the records of earlier work.
+fn forget(seen: &mut Vec<u64>) { while seen.len() > 0 { let _last = np_map::pop(&mut seen); } }
+
+fn accepted(k: &mut Kernel, w: &mut World, p: &Prepared, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut reason: Vec<u8> = vec_new();
+    let v = np_check::check(&mut k,&mut w,&p.rules,&p.obligations,&p.bound,i,&bytes,&mut reason);
+    if v == ACCEPTED { return Some(()); }
+    let id = np_base::id_of(&p.bound,i);
+    say(&mut why,b"the replay refuses the evidence of",&id,&reason);
+    None
+}
+
+// The file that the caller names, or the evidence of the release.
+fn chosen_evidence(o: &Options, p: &Prepared, i: usize, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    if o.evidence.len() != 0 { return read_file(&o.evidence,&mut why); }
+    let mut doc = cert_value::new();
+    let root = document(&o.archive,&mut doc,&mut why)?;
+    let mut at = released(&doc,root,&p,&mut why)?;
+    for k in 0usize..i { at = cert_value::next(&doc,at); }
+    member(&doc,at,&o.archive,&p,i,&mut why)
+}
+
+// The statement that the digest of goal `i` binds. An assertion of a closed
+// test has a second alternative.
+fn bound_statement(p: &Prepared, g: &Goal, i: usize, t: &ob_term::Terms) -> Option<Vec<u8>> uses alloc {
+    let text = po_json::statement(&g,&t)?;
+    if !np_receipts::site(&p.tests,i) { return Some(text); }
+    let id = np_base::id_of(&p.bound,i);
+    let mut both: Vec<u8> = vec_new();
+    ob_closed::statement(&mut both,&p.tests.core,&id,&text);
+    Some(both)
+}
+
+fn replay(w: &mut World, o: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let mut program: Vec<u8> = vec_new();
+    let mut k = kernel(&o,&mut program,&mut why)?;
+    let own = build(&o,&mut why)?;
+    let p = prepare(&mut w,&o,&own,&mut why)?;
+    let i = position(&w,&p.obligations,&o.goal,&mut why)?;
+    let bytes = chosen_evidence(&o,&p,i,&mut why)?;
+    forget(&mut w.t.seen);
+    accepted(&mut k,&mut w,&p,i,&bytes,&mut why)?;
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) { return None; }
+    let records = np_goal::duplicate(&w.t.seen);
+    let seen = po_trace::goals(&records,true,&mut w.t)?;
+    let calls = po_trace::kernel_calls(&k.seen,c.ends.len())?;
+    let g = goal_at(&w,&p.obligations,i);
+    let id = np_base::id_of(&p.bound,i);
+    let digest = np_base::goal_of(&p.bound,i);
+    let text = bound_statement(&p,&g,i,&w.t)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"branches\":");
+    cat(&mut out,&calls.weighed);
+    cat(&mut out,b",\"calls\":[");
+    cat(&mut out,&calls.list);
+    cat(&mut out,b"],\"classes\":[");
+    cat(&mut out,&seen.merged);
+    cat(&mut out,b"],\"dags\":[");
+    cat(&mut out,&seen.graphs);
+    cat(&mut out,b"],\"definitions\":");
+    quoted(&mut out,&p.defs);
+    cat(&mut out,b",\"digest\":");
+    quoted(&mut out,&digest);
+    cat(&mut out,b",\"expected\":{\"base\":");
+    quoted(&mut out,&p.bound.base);
+    cat(&mut out,b",\"goal\":");
+    quoted(&mut out,&digest);
+    cat(&mut out,b",\"id\":");
+    quoted(&mut out,&id);
+    // The format names this profile for every language version.
+    cat(&mut out,b",\"profile\":\"makoto-linear/3\"},\"goal\":");
+    po_json::describe(&mut out,&g,&mut w.t)?;
+    cat(&mut out,b",\"id\":");
+    quoted(&mut out,&id);
+    cat(&mut out,b",\"kernel\":");
+    cat(&mut out,&program);
+    cat(&mut out,b",\"mixedSource\":");
+    po_json::mixed(&mut out,&g,&w.t);
+    cat(&mut out,b",\"selector\":");
+    let selector = np_cert::translation_name(c.translation);
+    quoted(&mut out,&selector);
+    cat(&mut out,b",\"statement\":");
+    quoted(&mut out,&text);
+    cat(&mut out,b",\"weights\":");
+    weights(&mut out,&c);
+    cat(&mut out,b"}");
+    print_bytes(&out);
+    Some(())
+}
+
+fn same_field(doc: &Doc, at: usize, name: &[u8], text: &[u8]) -> bool uses alloc {
+    let n = cert_value::find(&doc,at,&name);
+    n != cert_value::NONE && cert_value::text_is(&doc,n,&text)
+}
+
+// The directory of the evidence beside a release: its path with the
+// extension `evidence`.
+fn beside(archive: &[u8]) -> Vec<u8> uses alloc {
+    let mut n = archive.len();
+    while n > 0 && archive[n-1] != 46 && archive[n-1] != 47 { n -= 1; }
+    let end = if n > 0 && archive[n-1] == 46 { n-1 } else { archive.len() };
+    let mut out = ob_term::copy(&archive[0..end]);
+    cat(&mut out,b".evidence/");
+    out
+}
+
+// The first obligation of a release that belongs to the program.
+fn released(doc: &Doc, root: usize, p: &Prepared, why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if !same_field(&doc,root,b"base",&p.bound.base) { none(&mut why,b"the release has another base")?; }
+    let list = cert_value::find(&doc,root,b"obligations");
+    if list == cert_value::NONE || cert_value::kind(&doc,list) != cert_value::ARRAY || cert_value::size(&doc,list) != count(&p.obligations) { none(&mut why,b"the release has another number of obligations")?; }
+    Some(cert_value::first(&doc,list))
+}
+// The released evidence of obligation `i`, whose record is node `at`.
+fn member(doc: &Doc, at: usize, path: &[u8], p: &Prepared, i: usize, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let id = np_base::id_of(&p.bound,i);
+    let digest = np_base::goal_of(&p.bound,i);
+    if !same_field(&doc,at,b"id",&id) { about(&mut why,b"the release has another obligation in place of",&id)?; }
+    if !same_field(&doc,at,b"goal",&digest) { about(&mut why,b"the release has another goal for",&id)?; }
+    let evidence = cert_value::text(&doc,cert_value::at(&doc,at,b"evidence"));
+    if digits(&evidence) != 7 { about(&mut why,b"the release has no evidence of",&id)?; }
+    let mut file = beside(&path);
+    cat(&mut file,&evidence[7..71]);
+    let bytes = read_file(&file,&mut why)?;
+    let actual = ob_goals::digest_of(b"evidence",&bytes)?;
+    if !equal(&actual,&evidence[7..71]) { about(&mut why,b"changed evidence of",&id)?; }
+    Some(bytes)
+}
+
+// The lowered goals of all top-level direct evidence of a release, one line
+// for each. The whole release has to belong to the program.
+fn receipts(w: &mut World, o: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let mut program: Vec<u8> = vec_new();
+    let mut k = kernel(&o,&mut program,&mut why)?;
+    let own = build(&o,&mut why)?;
+    let mut doc = cert_value::new();
+    let root = document(&o.archive,&mut doc,&mut why)?;
+    let mut p = prepare(&mut w,&o,&own,&mut why)?;
+    let mut following = released(&doc,root,&p,&mut why)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..count(&p.obligations) {
+        let at = following;
+        following = cert_value::next(&doc,at);
+        let id = np_base::id_of(&p.bound,i);
+        let digest = np_base::goal_of(&p.bound,i);
+        let bytes = member(&doc,at,&o.archive,&p,i,&mut why)?;
+        let mut c = np_cert::blank();
+        if !np_cert::decode(&bytes,&mut c) {
+            // The receipt of a closed test is no direct evidence.
+            let mut reason: Vec<u8> = vec_new();
+            let v = np_receipts::check(&mut p.tests,&w,i,&p.bound.base,&id,&digest,&bytes,&mut reason);
+            if v == ACCEPTED { continue; }
+            about(&mut why,b"invalid evidence of",&id)?;
+        }
+        if c.translation != np_cert::DIRECT { continue; }
+        forget(&mut w.t.seen);
+        forget(&mut k.seen);
+        accepted(&mut k,&mut w,&p,i,&bytes,&mut why)?;
+        let records = np_goal::duplicate(&w.t.seen);
+        let seen = po_trace::goals(&records,false,&mut w.t)?;
+        let calls = po_trace::kernel_calls(&k.seen,c.ends.len())?;
+        if seen.number != 1 || !starts(&seen.graphs,b"{\"branches\":") || !starts(&seen.graphs[12..seen.graphs.len()],&calls.weighed) { about(&mut why,b"the checker weighed other branches than the lowered ones of",&id)?; }
+        cat(&mut out,b"{\"evidence\":");
+        let evidence = cert_value::text(&doc,cert_value::find(&doc,at,b"evidence"));
+        quoted(&mut out,&evidence);
+        cat(&mut out,b",\"graph\":");
+        cat(&mut out,&seen.graphs);
+        cat(&mut out,b",\"id\":");
+        quoted(&mut out,&id);
+        cat(&mut out,b"}\n");
+        if out.len() > 1048576 { print_bytes(&out); let none: Vec<u8> = vec_new(); out = none; }
+    }
+    print_bytes(&out);
+    Some(())
+}
+
+fn observed(w: &mut World, o: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc,fs,io {
+    ob_contract::check(&mut w)?;
+    if equal(&o.mode,b"identity") { return identity(&mut w,&o,&mut why); }
+    if equal(&o.mode,b"syntax") { return syntax(&mut w); }
+    if equal(&o.mode,b"frames") { return frames(&mut w,&mut why); }
+    if equal(&o.mode,b"witness") { return witness(&mut w,&o,&mut why); }
+    if equal(&o.mode,b"replay") { return replay(&mut w,&o,&mut why); }
+    receipts(&mut w,&o,&mut why)
+}
+
+fn run(why: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let o = options()?;
+    if equal(&o.mode,b"printer") {
+        let mut out: Vec<u8> = vec_new();
+        po_printer::controls(&mut out)?;
+        print_bytes(&out);
+        return Some(());
+    }
+    let core = read_file(&o.core,&mut why)?;
+    let mut w = ob_world::load(&core,o.rules)?;
+    let mut done = false;
+    match observed(&mut w,&o,&mut why) { Some(_) => { done = true; }, None => {}, }
+    if w.failed {
+        let code = name_text(&w,w.code);
+        let text = name_text(&w,w.message);
+        cat(&mut why,b"the program is refused: ");
+        if code.len() > 0 { cat(&mut why,&code); cat(&mut why,b": "); }
+        cat(&mut why,&text);
+        return None;
+    }
+    if !done { return None; }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let mut complete = false;
+    match run(&mut why) { Some(_) => { complete = true; }, None => {}, }
+    if !complete {
+        eprint_bytes(b"proof-observe: ");
+        if why.len() == 0 { eprint_bytes(b"the arguments, the program or the files are not valid"); }
+        eprint_bytes(&why);
+        eprint_bytes(b"\n");
+    }
+    assert complete;
+}

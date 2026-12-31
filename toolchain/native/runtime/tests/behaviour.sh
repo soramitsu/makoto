@@ -34,6 +34,9 @@ run() {
         full) (trap '' XFSZ; ulimit -f 8; exec "$program" < in > out 2> err) || code=$? ;;
         # The same limit with the signal that ends the process.
         limit) { (ulimit -f 8; exec "$program" < in > out 2> err) || code=$?; } 2> /dev/null ;;
+        # Some shells write their message about a signal to the error stream
+        # of the command, unless it replaces a shell.
+        signal) { (exec "$program" < in > out 2> err) || code=$?; } 2> /dev/null ;;
         # The reader is gone before the program starts.
         pipe-closed) { until [ -e gone ]; do sleep 0.02; done
             (trap '' PIPE; exec "$program" < in 2> err) || code=$?
@@ -130,7 +133,7 @@ alone "$faults" input-directory '' 101 '' 'fault 0 0'
 alone "$faults" files n 0 "$(printf n | "$reference")" ''
 printf o > in
 program=$subject
-{ run files; } 2> /dev/null
+run signal
 status=$(cat status)
 [ "$status" -ge 128 ] && [ ! -s out ] && [ ! -s err ] || fail "endless recursion: status $status, $(cat out err)"
 echo "200 MiB of stack are usable, and endless recursion stops with status $status"

@@ -3,7 +3,6 @@
 # the prior visitor independently of the Lean observer and Makoto port.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
-root=$(CDPATH='' cd -- "$here/../../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -22,11 +21,6 @@ reject() {
     test ! -s partial
 }
 cp "$here"/fixture/* .
-"$bin" observer "$root/formal/lean/audit/S1/production.rs" >observer.rs
-echo '0a4b379f0a349d006a69b522827ca5c0e4a500dff5cf5e2cb93d8b180d852f12  observer.rs' | shasum -a 256 -c -
-reject observer core.json
-cat observer.rs observer.rs >duplicate
-reject observer duplicate
 "$bin" inventory hosts.json shapes.tsv demo core.json >observed
 cmp sites.txt observed
 for change in 's/31/32/' 's/128/129/' 's/"16"/"17"/' 's/"17"/"15"/' 's/32/31/' \

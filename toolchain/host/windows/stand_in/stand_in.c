@@ -8,6 +8,7 @@
 // - each call needs the access rights that its handle was opened with;
 // - directories cannot be locked, and a read-only file cannot be flushed.
 #define _DARWIN_C_SOURCE
+#define STAND_IN_ITSELF
 #include <crt_externs.h>
 #include <dirent.h>
 #include <errno.h>
@@ -42,6 +43,7 @@ typedef struct { DWORD flags; HANDLE root; DWORD bytes; wchar_t name[]; } target
 
 static DWORD last;
 DWORD GetLastError(void) { return last; }
+void SetLastError(DWORD code) { last = code; }
 static int fail(DWORD code) { last = code; return 0; }
 static DWORD code_of(int error) {
     switch (error) {
@@ -171,8 +173,11 @@ static DWORD kinds(DWORD access) {
 // Whether an open file stands against this use of the same one.
 static int shares(const struct stat *st, DWORD access, DWORD share) {
     DWORD want = kinds(access);
+    struct stat now;
     for (int i = 0; i < FILES; i++) {
         if (!rights[i].open || rights[i].dev != st->st_dev || rights[i].ino != st->st_ino) continue;
+        // fclose has closed this one.
+        if (fstat(i, &now) || now.st_ino != st->st_ino || now.st_dev != st->st_dev) { rights[i].open = 0; continue; }
         if ((want & ~rights[i].share) || (kinds(rights[i].access) & ~share)) return fail(32);
     }
     return 1;
@@ -183,6 +188,7 @@ static HANDLE keep(int fd, DWORD access, DWORD share) {
     if (fd < 0) { failed(); return INVALID_HANDLE_VALUE; }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (fstat(fd, &st) || fd >= FILES) abort();
+    rights[fd].open = 0;
     if (!shares(&st, access, share)) { close(fd); return INVALID_HANDLE_VALUE; }
     rights[fd].open = 1;
     rights[fd].access = access;

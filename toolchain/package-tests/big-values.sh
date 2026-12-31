@@ -38,7 +38,7 @@ note 'Conversions to a machine integer'
 done; } | bc > limits
 awk '
     function refused(type, from) { print type, "(" from "BigInt) as " type > "cases" }
-    function kept(type, from) { printf "    print_bool(((%sBigInt) as %s) as BigInt == %s);\n", from, type, from > "defined" }
+    function kept(type, from) { printf "    print_bool(((%sBigInt) as %s) as BigInt == %s);\n", from, type, from > "kept" }
     NR == 1 { far = $1; next }
     NR == 2 {
         print "BigUint 0BigUint - 1BigUint" > "cases"
@@ -58,14 +58,14 @@ awk '
         refused(type, "-1"); refused(type, limit[5]); refused(type, far); refused(type, "-" far)
         kept(type, "0"); kept(type, limit[4])
     }' limits
-{ echo 'fn main() uses io {'; cat defined; echo '}'; } | code defined io
+{ echo 'fn main() uses io {'; cat kept; echo '}'; } | code defined io
 run --package defined run
 emit defined checked
 flags="$strict -O1"
 alone defined checked
 runs ./defined.checked
 must cmp "$log/$step.out" "$log/$((step-1)).out"
-must test "$(wc -l < defined)" -eq 20
+must test "$(wc -l < kept)" -eq 20
 must test "$(wc -l < cases)" -eq 46
 
 note 'Operations without a value'

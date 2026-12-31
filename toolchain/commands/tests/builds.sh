@@ -245,12 +245,12 @@ run plan --replace leaf=../local/major
 checkout minor leaf 1.5.0
 echo '// a local edit' >> ../local/minor/src/leaf.mkt
 json plan --replace leaf=../local/minor
-checkout extra right 1.0.0 leaf@^1 extra@^1
+checkout adds right 1.0.0 leaf@^1 extra@^1
 checkout wants right 1.0.0 leaf@^2
 checkout bar right 1.0.0 leaf=../bar
 checkout nested right 1.0.0 leaf=../vendor/leaf
 checkout above right 1.0.0 leaf=../../leaf
-for name in extra wants bar nested above; do
+for name in adds wants bar nested above; do
     for words in plan check; do run $words --replace right=../local/$name; done
 done
 checkout sibling right 1.0.0 leaf=../leaf
@@ -287,7 +287,7 @@ same
 
 begin approved 'Approved plans proceed, and changed ones stop before any step'
 diamond . app
-for name in left right; do plain "$name" "$name"; done
+for name in left right app; do plain "$name" "$name"; done
 file leaf/src/word.spec.mkt 'pub fn value() -> u8 ensures result == 12;
 example value() == 12;
 example value() != 11;'

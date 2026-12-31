@@ -260,13 +260,14 @@ fn sdk_inputs(d: &mut Doc, inputs: usize, resource: &[u8], list: &mut Diagnostic
 }
 
 // Append each word of a command to an array.
+// The arguments as host::args takes them. An empty part of a command leaves
+// two spaces side by side, which do not end it.
 fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
-    let mut i = 0usize;
-    while true {
-        let word = cert_text::word(&text,i);
-        if word.len() == 0 { break; }
-        cert_value::push_text(&mut d,list,&word);
-        i += 1;
+    let mut start = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i < text.len() && text[i] != 32 { continue; }
+        if i > start { cert_value::push_text(&mut d,list,&text[start..i]); }
+        start = i+1;
     }
 }
 
@@ -758,8 +759,7 @@ pub fn inventory(d: &mut Doc, r: usize, h: usize, part: u64, carried: &Object, l
     if !rc_host::covers(rc_host::needs(&d,h),part) { return fail(&mut list,&BUILD,b"the host runtime can be inventoried only against host libraries that were measured"); }
     let units = rc_host::missing(&d,h,part,target);
     if units.len() > 0 {
-        let mut parent: Vec<u8> = vec_new();
-        if !host::variable(b"TMPDIR",&mut parent) || parent.len() == 0 { put(&mut parent,b"/tmp"); }
+        let parent = host::temporary();
         let stage = rc_base::stage(&parent,&mut list);
         if stage.len() == 0 { return false; }
         let mut good = true;
@@ -914,7 +914,9 @@ fn link(d: &Doc, r: usize, h: usize, part: u64, carried: &Object, stage: &[u8], 
     if extra.len() > 0 && !listed(&linked.others,&extra) { return fail(&mut list,&BUILD,b"the linker did not report the requested sanitizer runtime"); }
     if !check_inputs(&d,r,&linked.others,&extra,&extra_digest,&mut list) { return false; }
     let mut look = command(b"dyld_info",&stage);
-    if h == NONE || release {
+    // An instrumented program imports its sanitizer too and is a test, so it
+    // has only the rule about its libraries.
+    if h == NONE && sanitizer == NO_SANITIZER || release {
         host::args(&mut look,&INSPECT);
         let shown = rc_base::checked(&look,&CLOSURE,b"could not inspect linked import inventory",&mut list);
         if shown.status != 0 { return false; }

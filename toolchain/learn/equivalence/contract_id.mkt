@@ -1,0 +1,142 @@
+// The caller supplies a function offset in canonical, checked Core.
+// Only the interface and clauses identify the opaque helper contract.
+use std::json::field;
+use std::json_value::array_offsets;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+
+fn begins(d: &[u8], p: usize, byte: u8) -> bool {
+    p < d.len() && d[p] == byte
+}
+
+fn ty(d: &[u8], p: usize) -> bool {
+    begins(&d,p,34) || begins(&d,p,123)
+}
+
+fn contract(d: &[u8], f: usize) -> Option<Vec<u8>> uses alloc {
+    let name = field(&d,f,b"name");
+    let params = field(&d,f,b"params");
+    let ret = field(&d,f,b"ret");
+    let pre = field(&d,f,b"requires");
+    let post = field(&d,f,b"ensures");
+    if !begins(&d,field(&d,name,b"module"),34) || !begins(&d,field(&d,name,b"name"),34)
+        || !ty(&d,ret) || !begins(&d,pre,91) || !begins(&d,post,91) { return None; }
+    let args = array_offsets(&d,params)?;
+    let locals = array_offsets(&d,field(&d,f,b"locals"))?;
+    let mut out = writer();
+    put(&mut out,b"[\"makoto.opaque-helper-contract.v1\",");
+    put_json(&mut out,&d,name)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,params)?;
+    put(&mut out,b",[");
+    // A parameter may refer to any local. Follow local IDs in parameter
+    // order, including ghost parameters, without emitting private locals.
+    for i in 0usize..args.len() {
+        let slot = std::json_value::unsigned(&d,field(&d,args[i],b"local"))?;
+        if slot > 4294967295 || slot >= locals.len() as u64
+            || !begins(&d,field(&d,args[i],b"mode"),34) { return None; }
+        let t = field(&d,locals[slot as usize],b"ty");
+        if !ty(&d,t) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,t)?;
+    }
+    put(&mut out,b"],");
+    put_json(&mut out,&d,ret)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,pre)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,post)?;
+    put(&mut out,b"]");
+    let tuple = finish(out)?;
+    std::json_filter::without_keys(&tuple,b"[\"span\"]")
+}
+
+pub fn digest(d: &[u8], f: usize) -> Option<Vec<u8>> uses alloc {
+    if !begins(&d,f,123) || std::json::end(&d,f) <= f { return None; }
+    let data = contract(&d,f)?;
+    // Removing keys preserves the order and encoding of canonical Core.
+    if !std::json_order::is_canonical_integers(&data,true) { return None; }
+    let mut hash = std::sha256::stream();
+    if !std::sha256::update(&mut hash,b"makoto.core.v1\0")
+        || !std::sha256::update(&mut hash,&data) { return None; }
+    let hex = std::sha256::finalize(&hash)?;
+    std::bytes::copy(&hex)
+}
+
+// Expected hex strings were computed independently from the seven
+// canonical tuple elements, with the Core domain and one NUL byte.
+fn check(d: &[u8], f: usize, expected: &[u8], same: bool) uses alloc {
+    let value = digest(&d,f);
+    match value {
+        Some(bytes) => {
+            assert bytes.len() == 64;
+            assert std::bytes::equal(&bytes,&expected) == same;
+        },
+        None => { assert false; },
+    }
+}
+
+fn changed(d: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> uses alloc {
+    let p = std::bytes::find(&d,&from,0);
+    assert p < d.len();
+    let mut out: Vec<u8> = vec_new();
+    assert std::bytes::append(&mut out,&d[0..p]);
+    assert std::bytes::append(&mut out,&to);
+    assert std::bytes::append(&mut out,&d[p+from.len()..d.len()]);
+    out
+}
+
+#[test]
+fn parameter_types_follow_the_referenced_slots_including_ghosts() uses alloc {
+    let d = b"{\"ensures\":[],\"locals\":[{\"ty\":{\"Int\":\"U8\"}},{\"ty\":\"Bool\"},{\"ty\":{\"Int\":\"I32\"}}],\"name\":{\"module\":\"step\",\"name\":\"span\"},\"params\":[{\"local\":2,\"mode\":\"RefMut\"},{\"local\":0,\"mode\":\"Ghost\"}],\"requires\":[],\"ret\":\"Unit\"}";
+    let expected = b"b38161bed7a49af527f77b86855a2553a24fc8b44538398dad1d019bad429a0e";
+    check(&d,0,&expected,true);
+    let private = changed(&d,b"Bool",b"Unit");
+    check(&private,0,&expected,true);
+    let first = changed(&d,b"I32",b"U32");
+    check(&first,0,&expected,false);
+    let second = changed(&d,b"U8",b"U16");
+    check(&second,0,b"918b0bb804e5d7e6e0243b758c3b66f5c6721fef77f241a397a706f22f93c70c",true);
+    let mode = changed(&d,b"RefMut",b"Ref");
+    check(&mode,0,&expected,false);
+    let name = changed(&d,b"span",b"other");
+    check(&name,0,&expected,false);
+    let ret = changed(&d,b"Unit",b"Bool");
+    check(&ret,0,&expected,false);
+}
+
+#[test]
+fn nested_spans_and_implementation_bytes_do_not_bind_the_clauses() uses alloc {
+    let d = b"[{\"body\":[],\"ensures\":[{\"origin\":\"Inline\",\"prop\":{\"kind\":\"Result\",\"span\":{\"file\":0,\"hi\":212,\"lo\":206},\"ty\":\"Bool\"},\"span\":{\"file\":0,\"hi\":212,\"lo\":198}}],\"locals\":[{\"ty\":\"Bool\"}],\"name\":{\"module\":\"main\",\"name\":\"truth\"},\"params\":[{\"local\":0,\"mode\":\"Value\"}],\"requires\":[{\"origin\":\"Inline\",\"prop\":{\"kind\":{\"Local\":0},\"span\":{\"file\":0,\"hi\":197,\"lo\":196},\"ty\":\"Bool\"},\"span\":{\"file\":0,\"hi\":197,\"lo\":187}}],\"ret\":\"Bool\"}]";
+    let expected = b"93576150a667782ce74940ab0155db4f23c2de8bfe2c94ac7aded052915e4e08";
+    check(&d,1,&expected,true);
+    let moved = changed(&d,b"206",b"209");
+    check(&moved,1,&expected,true);
+    let body = changed(&d,b"\"body\":[]",b"\"body\":null");
+    check(&body,1,&expected,true);
+    let pre = changed(&d,b"{\"Local\":0}",b"\"Result\"");
+    check(&pre,1,&expected,false);
+    let post = changed(&d,b"\"Result\"",b"{\"Local\":0}");
+    check(&post,1,&expected,false);
+}
+
+fn refuse(d: &[u8], f: usize) uses alloc {
+    let value = digest(&d,f);
+    match value { Some(_) => { assert false; }, None => {}, }
+}
+
+#[test]
+fn missing_parameter_types_and_contract_fields_do_not_hash() uses alloc {
+    let d = b"{\"ensures\":[],\"locals\":[],\"name\":{\"module\":\"main\",\"name\":\"main\"},\"params\":[],\"requires\":[],\"ret\":\"Unit\"}";
+    check(&d,0,b"82db3c5c9bd62d8d68938b861dccf3704ae31b99ff5b58b23663c335ee538279",true);
+    refuse(&d,d.len());
+    refuse(&d,usize::MAX);
+    let missing = changed(&d,b"\"requires\":[],",b"");
+    refuse(&missing,0);
+    let dangling = changed(&d,b"\"params\":[]",b"\"params\":[{\"local\":0,\"mode\":\"Value\"}]");
+    refuse(&dangling,0);
+    let untyped = changed(&dangling,b"\"locals\":[]",b"\"locals\":[{}]");
+    refuse(&untyped,0);
+}

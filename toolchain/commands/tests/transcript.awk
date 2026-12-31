@@ -34,7 +34,7 @@ function clean(s,    out, at) {
     }
     return out s
 }
-function each(file, learning, prefix,    line) {
+function each(file, learning, prefix,    line, part) {
     while ((getline line < file) > 0) {
         if (learning) {
             learn(line, "(stage S0, build ", "build")
@@ -48,6 +48,22 @@ function each(file, learning, prefix,    line) {
                 learn(line, "/1 (", "recipe")
                 if (line ~ / published /) learn(line, " (", "program")
             }
+            # The lock names the toolchain, so its digest is that of a tool too.
+            if (match(line, /"input":"Kamotsu.lock","new":(null|"[^"]*"),"old":(null|"[^"]*")/)) {
+                part = substr(line, RSTART, RLENGTH)
+                learn(part, "\"old\":\"", "lock")
+                learn(part, "\"new\":\"", "lock")
+            }
+            if (line ~ /^ +Kamotsu.lock  /) { learn(line, "Kamotsu.lock  ", "lock"); learn(line, " → ", "lock") }
+            # So does a compatibility certificate. A proposal names those that it relies
+            # on, and the directory of a package that it cannot freeze.
+            if (line ~ /"kind":"compat"/ || line ~ /"compatibility":\[/) {
+                learn(line, "\"certificate\":\"", "compatibility")
+                if (line ~ /"certificate":"|"reason":"cannot freeze /) learn(line, "\"proposal_digest\":\"", "proposal")
+            }
+            if (line ~ / by certificate sha256:/) { learn(line, " by certificate ", "compatibility"); bound = 1 }
+            if (line ~ /  unchecked: cannot freeze /) bound = 1
+            if (line ~ /^ +Proposal sha256:/) { if (bound) learn(line, "Proposal ", "proposal"); bound = 0 }
             learn(line, ".ofuda (", "certificate")
             learn(line, ".ofuda strictly (", "certificate")
             learn(line, "\"artifact\":\"", "program")

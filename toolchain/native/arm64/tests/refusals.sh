@@ -11,7 +11,7 @@ modules=${SOURCE:-$here/..}
 mkdir -p "$work/source"
 cd "$work"
 cp "$here/refusals.mkt" source
-for name in flow check encode generate object backend; do cp "$modules/$name.mkt" source; done
+for name in flow check encode generate object elf backend; do cp "$modules/$name.mkt" source; done
 SOURCE=$work/source MAIN=refusals sh "$here/../build.sh" tool "$seed" checker
 
 # Collect programs in one file, each after a byte 1, and what to expect.

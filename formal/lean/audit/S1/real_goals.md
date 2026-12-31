@@ -10,20 +10,23 @@ on any generated list stops the run.
 
 ## Reproduce
 
-Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0,
-`leanchecker`, Rust and the locked Cargo dependencies available offline.
-Run from the repository root. Each `--work` directory must be new.
+Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0, `leanchecker`
+and a C11 compiler. Run from the repository root. Each `--work` directory
+must be new.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc --bins
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+export MAKOTO_SEED="$PWD/target/toolchain/makoto-seed"
+tools=$(mktemp -d)/tools
+sh toolchain/driver/build.sh "$MAKOTO_SEED" "$tools"
+export KAMOTSU="$tools/bin/kamotsu"
 audit=formal/lean/audit/S1
 pkg=$(mktemp -d)
 cp -R formal/native/s1_goals/src formal/native/s1_goals/Kamotsu.toml "$pkg/"
 "$KAMOTSU" --package "$pkg" build
 "$pkg/target/debug/s1_goals" --controls formal/native/s1_goals/controls.json
 sh "$audit/real_goals.sh" --work /tmp/s1-acceptance \
-  --suite acceptance --makotoc target/release/makotoc --print-controls --declarations --require-all
+  --suite acceptance --makotoc "$tools/bin/makotoc" --print-controls --declarations --require-all
 ```
 
 The standalone controls check six accepted reports or release verdicts

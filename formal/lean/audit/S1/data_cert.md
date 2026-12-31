@@ -98,24 +98,19 @@ proof report. The kernel checked the generated questions and certificates.
 The evaluator compared the questions with those regenerated from Core.
 Four changes per receipt and six archive changes were refused.
 
-Use a current Kamotsu for the audit tools and an isolated profile-3
-compiler for the fixture. On Linux or WSL, prepare a disposable copy
-of the compiler sources with its own Cargo target. A historical profile-3
-revision is shown below. To compare with an existing archive, use its
-exact producing toolchain.
+Use one Kamotsu for the audit tools and a source tree whose
+`target/release` holds the toolchain built from it. `product` selects
+`makoto-linear/3`. The driver builds the observer of the replay from the same
+tree, and requires that the lock names the digest of its sources. To compare
+with an existing archive, use its exact producing toolchain. The archives of
+the Rust compiler need the driver of their own revision.
 
 ```sh
 export KAMOTSU="$PWD/target/release/kamotsu"
+export MAKOTO_SEED="$PWD/target/toolchain/makoto-seed"
 compiler=$(mktemp -d)
-git archive c029b22365831b3175aac8c2e46c626cba586469661dbd3214b2cf728f2d778e \
-    Cargo.toml Cargo.lock crates examples std formal/lean formal/saniwa |
-    tar -x -C "$compiler"
-(
-    cd "$compiler"
-    export CARGO_TARGET_DIR="$PWD/target"
-    cargo build --release --locked --offline -p kamotsu -p makotoc --bins
-    cargo test --release --locked --offline -p kamotsu --lib --no-run
-)
+git archive HEAD | tar -x -C "$compiler"
+sh "$compiler/toolchain/driver/build.sh" "$MAKOTO_SEED" "$compiler/target/release"
 bash formal/lean/audit/S1/product_bounds.sh --historical-kernel \
     --compiler "$compiler" --work /tmp/product-fresh
 bash formal/lean/audit/S1/product_bounds.sh --historical-kernel \
@@ -352,8 +347,8 @@ These are finite checks by a program.
 * The programs that perform the finite checks: the driver, the compiled Lean
   and the exporter of the compiler
 
-The verdict of Rust is not trusted. The theorems use the run of the checker in
-Lean.
+The verdict of the compiler's own checker is not trusted. The theorems use the
+run of the checker in Lean.
 
 ## Not covered
 
@@ -381,10 +376,9 @@ sh formal/lean/audit/S1/data_package.sh --work NEW-DIRECTORY
 ```
 
 The original direct-only release audit has a separate pinned report.
-Lean 4.30.0, `leanchecker` and an offline Rust toolchain must be on the path. The
-Rust sources come from this repository, or from the folder after `--source`.
-The report pins each source file of the compiler, with every file of
-`crates/ukehi/src`.
+Lean 4.30.0 and `leanchecker` must be on the path. The compiler of a new run is
+built with `MAKOTO_SEED` from the sources in this repository, or in the folder
+after `--source`. The report pins each source file of the compiler.
 
 ```
 bash formal/lean/audit/S1/data_cert.sh --historical-kernel \
@@ -397,8 +391,10 @@ The Makoto [archive reader](../../../native/s1_data/README.md) hashes
 the original driver from Git revision `d049ba5e` as required by the
 published report. The old driver is never executed. The
 original report additionally requires its exact compiler and Lean
-sources. A changed snapshot can be exercised with `--work`, but the
-final digest check will refuse the result.
+sources, which were those of the Rust compiler. Check it with the driver of
+its own revision. A changed snapshot, and each run of the Makoto compiler, can be
+exercised with `--work`, but the final digest check refuses the result until a
+reviewed report is pinned.
 
 The first command builds the compiler from a copy of the sources, releases the
 packages, compiles every Lean module with warnings as errors, replays them with
@@ -407,5 +403,5 @@ report. `--jobs` sets the number of parallel Lean processes. Each of them can
 need 7 GB of memory. `--tools FOLDER/source` uses the binaries of an earlier run
 again. The release still has to name the
 digest of the present sources. The second command checks a finished folder
-without Rust or Lean. If the data of a release change, `--data NEW-FOLDER` writes
+without the compiler or Lean. If the data of a release change, `--data NEW-FOLDER` writes
 the three data modules again from that run.

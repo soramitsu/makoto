@@ -7,13 +7,16 @@
 # passes. A part that this host cannot run completely says so in its log,
 # which is printed too. commands/check.sh and package-tests/check.sh test the
 # finished kamotsu and are not among the parts.
+# On Windows this runs in the shell of Git. Programs are then compiled by
+# toolchain/host/windows/cc, which takes the compiler from WINDOWS_CC.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" ;; esac
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
     release recipe cgen harness lint sources wasm lean table speed"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
-case $compiler in /*) ;; *) compiler=$PWD/$compiler ;; esac
+case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$PWD/$compiler ;; esac
 [ -x "$compiler" ] || { echo "check-tools.sh: no compiler at $compiler" >&2; exit 2; }
 # The names have no spaces.
 # shellcheck disable=SC2086

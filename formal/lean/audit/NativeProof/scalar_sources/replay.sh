@@ -116,7 +116,7 @@ prepare_receipt() {
     if [[ $case_name == bounds ]]; then method=bounds; fi
     mkdir "$dir/MakotoPkg"
     n=$("$DAG_REPLAY" stage "$dir" "$goal" "$method")
-    "$KERNEL_MODEL" pinned "$dir/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" "$fixtures/Header.lean.in" "$dir"
+    "$KERNEL_MODEL" pinned "$dir/frame" "$root/toolchain/nativeproof/np_audited.mkt" "$fixtures/Header.lean.in" "$dir"
     for ((i=0;i<n;i++)); do "$KERNEL_CASES" matrix "$dir/rows-$i" > "$dir/call-$i"; done
     "$SCALAR_SOURCES" --receipt "$case_name" "$dir" "$fixtures" "$archive" "$dir/inventory.json" "$data"
     check_lift "$dir" "$case_name"

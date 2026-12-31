@@ -1,6 +1,7 @@
 # `update` after the declarations of an editable root have changed.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
+bare=yes
 profile=makoto-linear/3
 index=$repos/index.toml
 project() { # NAME, DEPENDENCIES OF THE APP, DEPENDENCIES OF ../local

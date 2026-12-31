@@ -71,6 +71,17 @@ pub fn with_kernel(r: &mut Reporter, dir: &[u8], d: &mut Doc, tool: usize) -> bo
 
 fn nothing() -> Planned uses alloc { let d = cert_value::new(); Planned { good: false, d: d, r: NONE, h: NONE } }
 
+// Whether this host can give the program what it needs. TLS, cryptography
+// and BLS signing on Windows come from a provider that the user names, and
+// without one nothing is measured or compiled. False after an error in `list`.
+pub fn available(part: u64, list: &mut Diagnostics) -> bool uses alloc,env {
+    if !rc_target::is_windows(rc_target::native()) { return true; }
+    if part & (rc_target::TLS | rc_target::CRYPTO | rc_target::BLS) == 0 { return true; }
+    let mut named: Vec<u8> = vec_new();
+    if host::variable(b"MAKOTO_WINDOWS_CRYPTO",&mut named) { return true; }
+    rc_base::fail(&mut list,&rc_base::NO_RUNTIME,b"Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider")
+}
+
 // Whether the program starts through the host runtime. The profile 0.1 has
 // no release with one.
 fn served(p: &Package, part: u64) -> bool { fr_package::language_02(&p.t.g,p.node) && part & rc_target::RUNTIME != 0 }
@@ -78,6 +89,7 @@ fn served(p: &Package, part: u64) -> bool { fr_package::language_02(&p.t.g,p.nod
 pub fn recipe(p: &mut Package, part: u64, carried: &Object, list: &mut Diagnostics) -> Planned uses alloc,env,fs,time {
     let services = served(&p,part);
     if services {
+        if !available(part,&mut list) { return nothing(); }
         let windows = rc_target::is_windows(rc_target::native());
         let known = windows || part == rc_target::RUNTIME || rc_host::within_provider(part);
         if !known || !p.i.runtime {

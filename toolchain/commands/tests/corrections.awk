@@ -35,8 +35,13 @@ panic { if ($0 == "[101]") { print "[1]"; panic = 0 } next }
 /cannot write plan record [^ ]*\/\.?: / { sub(/(Not a directory|No such file or directory) \(os error [0-9]+\)/, "expected a file name") }
 
 # The reasons of the wasmi library are not repeated word for word.
-/^! .*invalid generator Wasm: magic header not detected/ { skipping = 1; next }
-skipping { if (/^! \] \(at offset 0x0\)$/) { print "! error[K0003]: invalid generator Wasm: not a WebAssembly 1 module (at offset 0)"; skipping = 0 } next }
+/^! .*invalid generator Wasm: magic header not detected/ {
+    sub(/magic header not detected.*/, "not a WebAssembly 1 module (at offset 0)")
+    print
+    skipping = 1
+    next
+}
+skipping { if (/^! \] \(at offset 0x0\)$/) skipping = 0; next }
 /invalid generator Wasm: magic header not detected/ {
     sub(/invalid generator Wasm: [^"]*/, "invalid generator Wasm: not a WebAssembly 1 module (at offset 0)")
 }

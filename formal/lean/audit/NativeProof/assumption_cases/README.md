@@ -9,11 +9,11 @@ bash audit/NativeProof/lowering.sh source_assumptions --mutations
 ```
 
 Both fixture drivers accept `--kamotsu PATH` to select the compiler under
-test. The default is a locked offline Cargo release build. Each driver
+test. The default is the `kamotsu` on the path. Each driver
 freezes a single executable, creates a fresh directory per fixture and
 runs compiler operations with the evidence cache off and Lean outside
 the path. Set `KAMOTSU` to a compiler carrying this checkout's standard
-library to build the readers. The variables `ASSUMPTION_CASES` and
+library to select it for both, and to build the readers. The variables `ASSUMPTION_CASES` and
 `PARSED_ASSUMPTIONS` can name prebuilt readers.
 
 ## Source and diagnostic checks

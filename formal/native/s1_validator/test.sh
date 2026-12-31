@@ -71,26 +71,7 @@ sed '1s/mask/codec/' core/mask.json >bad
 mv bad core/mask.json
 refuse rows core names edges declarations
 grep -q 'mismatched package name' error
-# Changes to non-Rust source data and optional build scripts count too.
-mkdir sources
-touch sources/Cargo.lock sources/Cargo.toml
-for name in makoto-base makoto-core makoto-validate; do
-    dir=sources/crates/$name
-    mkdir -p "$dir/src/nested"
-    touch "$dir/Cargo.toml" "$dir/src/lib.rs" "$dir/src/nested/table"
-done
-"$bin" sources sources >baseline
-dir=sources/crates/makoto-validate
-echo changed >"$dir/src/nested/table"
-"$bin" sources sources >observed
-if cmp -s baseline observed; then exit 1; fi
-: >"$dir/src/nested/table"
-touch "$dir/build.rs"
-"$bin" sources sources >observed
-if cmp -s baseline observed; then exit 1; fi
-rm sources/Cargo.lock
-refuse sources sources
-echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed graphs and source changes.'
+echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed graphs.'
 
 # Original Lean probe output and the independent driver's byte digests.
 gzip -dc "$here/fixture/rows.jsonl.gz" >joins
@@ -126,13 +107,13 @@ refuse join-rows bad 7
 sed '$s/.*/[[],[],[],[],[]]/' joins >bad
 refuse join-rows bad 1
 refuse join-rows bad 6
-printf 'Checked 4225 Rust joins on 65 optional states.\n' >positive
+printf 'Checked 4225 joins on 65 optional states.\n' >positive
 refuse join-check positive 11 0
-echo 'Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).' >>positive
+echo 'Checked 48 If traces and function verdicts (21 accepted, 27 refused).' >>positive
 refuse join-check positive 11 0
-echo 'Checked 6 Rust nested verdicts (1 accepted, 5 refused).' >>positive
+echo 'Checked 6 nested verdicts (1 accepted, 5 refused).' >>positive
 refuse join-check positive 11 0
-echo 'Checked 71 Windows starts and 764 statement exits in 15 Rust programs.' >>positive
+echo 'Checked 71 Windows starts and 764 statement exits in 15 programs.' >>positive
 "$bin" join-check positive 11 0 >reported
 cmp positive reported
 refuse join-check positive 11 1
@@ -150,34 +131,4 @@ for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no'
     refuse join-check log "$i" 101
     i=$((i+1))
 done
-printf 'tests' >original
-printf 'harness' >observer
-digest() { shasum -a 256 | cut -d' ' -f1; }
-manifest() { printf '{"crates/makoto-validate/src":{"validate/tests.rs":"%s"}}' "$1"; }
-manifest "$(digest <original)" >before
-manifest "$(printf 'tests\nharness' | digest)" >expected
-"$bin" join-source before original observer >patched
-cmp expected patched
-echo x >>original
-refuse join-source before original observer
-echo 'Matched the four Lean tables, all sixteen changes and the instrumented Rust test digest.'
-
-printf '%s\n' first 'Some(state) => cur = self.stmt(s, state),' last >block
-printf '%s\n' first 'Some(state) => cur = tests::nested_statement(self, s, state),' last >hooked
-"$bin" nested-hook block >altered
-cmp hooked altered
-cat block block >twice
-refuse nested-hook twice
-cat block hooked >twice
-refuse nested-hook twice
-refuse nested-hook hooked
-refuse nested-hook observer
-body_manifest() { printf '{"crates/makoto-validate/src":{"validate.rs":"%s"}}' "$1"; }
-body_manifest "$(digest <block)" >before
-body_manifest "$(digest <hooked)" >expected
-"$bin" nested-source before block >patched
-cmp expected patched
-refuse nested-source patched block
-echo x >>block
-refuse nested-source before block
-echo 'Checked the nested observer placement, single use and source digests.'
+echo 'Matched the four Lean tables and all sixteen changes.'

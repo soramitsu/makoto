@@ -1,0 +1,222 @@
+// Construct the checked interface independently of the front end. The
+// helper has no body, so the only source of its behavior is its clauses.
+use values::Context;
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert std::bytes::append(&mut out,&text);
+}
+
+fn span(out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b",\"span\":{\"file\":0,\"hi\":0,\"lo\":0}");
+}
+
+fn typed(kind: &[u8], ty: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\"kind\":");
+    put(&mut out,&kind);
+    span(&mut out);
+    put(&mut out,b",\"ty\":");
+    put(&mut out,&ty);
+    put(&mut out,b"}");
+    out
+}
+
+fn byte(kind: &[u8]) -> Vec<u8> uses alloc {
+    typed(&kind,b"{\"Int\":\"U8\"}")
+}
+
+fn binary(op: &[u8], a: &[u8], b: &[u8], ty: &[u8]) -> Vec<u8> uses alloc {
+    let mut kind: Vec<u8> = vec_new();
+    put(&mut kind,b"{\"Binary\":[\"");
+    put(&mut kind,&op);
+    put(&mut kind,b"\",");
+    put(&mut kind,&a);
+    put(&mut kind,b",");
+    put(&mut kind,&b);
+    put(&mut kind,b"]}");
+    typed(&kind,&ty)
+}
+
+fn equal(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    binary(b"Eq",&a,&b,b"\"Bool\"")
+}
+
+fn clause(out: &mut Vec<u8>, prop: &[u8]) uses alloc {
+    put(&mut out,b"{\"origin\":\"Inline\",\"prop\":");
+    put(&mut out,&prop);
+    span(&mut out);
+    put(&mut out,b"}");
+}
+
+fn increment(x: &[u8]) -> Vec<u8> uses alloc {
+    let mut prior: Vec<u8> = vec_new();
+    put(&mut prior,b"{\"Old\":");
+    put(&mut prior,&x);
+    put(&mut prior,b"}");
+    let old_x = byte(&prior);
+    let one = byte(b"{\"Int\":\"1\"}");
+    let mut kind: Vec<u8> = vec_new();
+    put(&mut kind,b"{\"Machine\":[\"AddWrap\",\"U8\",[");
+    put(&mut kind,&old_x);
+    put(&mut kind,b",");
+    put(&mut kind,&one);
+    put(&mut kind,b"]]}");
+    byte(&kind)
+}
+
+fn math_cast(overflow: bool) -> Vec<u8> uses alloc {
+    let n = if overflow { b"{\"Int\":\"170141183460469231731687303715884105727\"}" }
+            else { b"{\"Int\":\"170141183460469231731687303715884105726\"}" };
+    let a = typed(&n,b"\"MathInt\"");
+    let one = typed(b"{\"Int\":\"1\"}",b"\"MathInt\"");
+    let sum = binary(b"Add",&a,&one,b"\"MathInt\"");
+    let mut kind: Vec<u8> = vec_new();
+    put(&mut kind,b"{\"Machine\":[\"CastWrap\",\"U8\",[");
+    put(&mut kind,&sum);
+    put(&mut kind,b"]]}");
+    byte(&kind)
+}
+
+const NORMAL: usize = 0;
+const REVERSED: usize = 1;
+const MISSING: usize = 2;
+const CONDITIONAL: usize = 3;
+const CIRCULAR: usize = 4;
+const EXACT: usize = 5;
+const OVERFLOW: usize = 6;
+
+fn helper(form: usize, body: bool, requires_zero: bool) -> Vec<u8> uses alloc {
+    let x = byte(b"{\"Local\":0}");
+    let ret = byte(b"\"Result\"");
+    let zero = byte(b"{\"Int\":\"0\"}");
+    let guard = equal(&x,&zero);
+    let returns = equal(&ret,&x);
+    let next = increment(&x);
+    let write = equal(&next,&x);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\"body\":");
+    if body { put(&mut out,b"[]"); } else { put(&mut out,b"null"); }
+    put(&mut out,b",\"decreases\":[],\"effects\":[],\"ensures\":[");
+    if form == REVERSED {
+        clause(&mut out,&write);
+        put(&mut out,b",");
+    }
+    clause(&mut out,&returns);
+    if form == NORMAL {
+        put(&mut out,b",");
+        clause(&mut out,&write);
+    } else if form == CONDITIONAL || form == CIRCULAR {
+        let conditional = binary(b"Implies",&guard,&write,b"\"Bool\"");
+        put(&mut out,b",");
+        clause(&mut out,&conditional);
+        if form == CIRCULAR {
+            let cycle = equal(&x,&ret);
+            put(&mut out,b",");
+            clause(&mut out,&cycle);
+        }
+    } else if form == EXACT || form == OVERFLOW {
+        let cast = math_cast(form == OVERFLOW);
+        let equation = equal(&x,&cast);
+        put(&mut out,b",");
+        clause(&mut out,&equation);
+    }
+    put(&mut out,b"],\"intrinsic\":null,\"locals\":[{\"ghost\":false,\"mutable\":false,");
+    put(&mut out,b"\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}}");
+    span(&mut out);
+    put(&mut out,b",\"ty\":{\"Int\":\"U8\"}}],\"name\":{\"module\":\"lib\",\"name\":\"increment\"},");
+    put(&mut out,b"\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"public\":false,\"requires\":[");
+    if requires_zero { clause(&mut out,&guard); }
+    put(&mut out,b"],\"ret\":{\"Int\":\"U8\"}");
+    span(&mut out);
+    put(&mut out,b",\"test\":false}");
+    assert std::json::end(&out,0) == out.len();
+    out
+}
+
+fn solve(cx: &mut Context, d: &[u8], live: usize) -> Option<Vec<usize>> uses alloc {
+    let input = values::input(&mut cx,0,8,false)?;
+    let before = [input];
+    let modes = [values::MUT];
+    contracts::solve(&mut cx,&d,0,live,&before,&modes)
+}
+
+fn resolved(cx: &mut Context, d: &[u8]) -> Option<()> uses alloc {
+    let ids = solve(&mut cx,&d,bdd::ONE)?;
+    assert ids.len() == 2;
+    Some(())
+}
+
+fn outputs(cx: &mut Context, d: &[u8], incremented: bool) -> Option<()> uses alloc {
+    let ids = solve(&mut cx,&d,bdd::ONE)?;
+    assert ids.len() == 2;
+    for j in 0usize..2 {
+        let w = values::word(&mut cx,ids[j])?;
+        assert w.width == 8 && !w.signed;
+        for i in 0usize..256 {
+            let input = [i as u8];
+            let expected = if incremented { (i+1)%256 } else { 255usize };
+            for k in 0usize..8 {
+                let bit = bdd::evaluate(&cx.b,w.bits[k],&input);
+                assert bit == ((expected >> (k as u32)) & 1);
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn summaries_use_old_state_and_resolve_dependencies_in_either_order() uses alloc {
+    let mut cx = values::new();
+    for order in NORMAL..REVERSED+1 {
+        let d = helper(order,false,false);
+        assert outputs(&mut cx,&d,true) == Some(());
+    }
+}
+
+#[test]
+fn neither_conditional_nor_circular_equations_complete_a_contract() uses alloc {
+    let mut cx = values::new();
+    for form in MISSING..CIRCULAR+1 {
+        let d = helper(form,false,false);
+        assert resolved(&mut cx,&d) == None;
+    }
+}
+
+fn guarded() -> Option<()> uses alloc {
+    let missing = helper(NORMAL,false,false);
+    let empty = helper(NORMAL,true,false);
+    let required = helper(NORMAL,true,true);
+    let original = contract_id::digest(&missing,0)?;
+    let same = contract_id::digest(&empty,0)?;
+    let changed = contract_id::digest(&required,0)?;
+    assert std::bytes::equal(&original,&same);
+    assert !std::bytes::equal(&original,&changed);
+    let mut cx = values::new();
+    assert resolved(&mut cx,&required) == None;
+    let mut zero = bdd::ONE;
+    for i in 0usize..8 {
+        let bit = bdd::variable(&mut cx.b,0,i)?;
+        let off = bdd::invert(&mut cx.b,bit)?;
+        let next = bdd::band(&mut cx.b,zero,off)?;
+        zero = next;
+    }
+    assert zero != bdd::ZERO;
+    let ids = solve(&mut cx,&required,zero)?;
+    assert ids.len() == 2;
+    Some(())
+}
+
+#[test]
+fn preconditions_must_hold_over_the_whole_guard() uses alloc {
+    assert guarded() == Some(());
+}
+
+#[test]
+fn math_overflow_cannot_become_machine_wrapping() uses alloc {
+    let mut cx = values::new();
+    // The same wrapped cast succeeds when the sum is exactly i128::MAX.
+    let exact = helper(EXACT,false,false);
+    assert outputs(&mut cx,&exact,false) == Some(());
+    let overflow = helper(OVERFLOW,false,false);
+    assert resolved(&mut cx,&overflow) == None;
+}

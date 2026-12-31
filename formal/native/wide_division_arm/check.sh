@@ -26,9 +26,8 @@ cp "$here"/*.lean.inc .
 cp "$root/formal/lean/audit/WideDivision.lean" "$root/formal/lean/audit/WideDivisionArm.lean" audit/
 cgen="$root/crates/makoto-cgen"
 cp "$cgen/benchmarks/wide_division_current.c" pair.c
-check=0
-if [ -f "$cgen/src/int128.rs" ]; then cp "$cgen/src/int128.rs" emitter; check=1; fi
-"$driver" prepare "$check"
+cp "$root/toolchain/cgen/fragments.c" emitter
+"$driver" prepare 1
 for name in current signed_pair; do
     clang -std=c11 -O3 -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror -c "$name.c"
     clang -dynamiclib -Wl,-no_fixup_chains "$name.o" -o "$name.dylib"

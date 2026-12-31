@@ -1,0 +1,190 @@
+// Compare the model of the arithmetic checker's call with the production
+// code around it, and write the parts of the model that are lifted from it.
+//   host_call source MODEL ROOT DATA    MODEL is matrix outcome entry frames
+//                                       word or bits
+//   host_call controls ROOT DATA        every row of changes.json
+//   host_call outcomes ROOT DATA        0.lean and the changed outcomes
+//   host_call digests ROOT DATA         reviewed.txt with present digests
+mod items;
+mod facts;
+mod reach;
+mod lean;
+use facts::Change;
+use facts::Facts;
+use facts::compare;
+use facts::unchanged;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::fs::read;
+use std::fs::write_new;
+use std::json::count;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::replace_exact;
+use std::template::render_one;
+
+fn data(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = match join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match read(&path,1048576) { Ok(text) => Some(text), Err(_) => None, }
+}
+
+fn changed(root: &[u8], path: &[u8], before: &[u8], after: &[u8], times: usize) -> Option<Change> uses fs, alloc {
+    let none = unchanged();
+    let text = facts::file(&root,&path,&none)?;
+    let new = replace_exact(&text,&before,&after,times)?;
+    let own = copy(&path)?;
+    Some(Change { path: own, text: new })
+}
+
+// The deliberately wrong comparison of each model is lifted from a changed
+// source as well.
+fn wrong(root: &[u8], reviewed: &[u8], model: &[u8]) -> Option<Facts> uses fs, alloc, io {
+    let heap = b"toolchain/interp/int_heap.mkt";
+    let exec = b"toolchain/interp/int_exec.mkt";
+    let change = if equal(&model,b"entry") { changed(&root,&exec,b"if x.steps > x.max_steps {",b"if x.steps >= x.max_steps {",2)? }
+        else if equal(&model,b"frames") { changed(&root,&exec,b"|| v.d >= n as u64 {",b"|| v.d > n as u64 {",1)? }
+        else if equal(&model,b"word") { changed(&root,&heap,b"integer(&mut h,ty,small(a)+small(b))",b"integer(&mut h,ty,small(a)-small(b))",1)? }
+        else if equal(&model,b"bits") { changed(&root,&heap,b"small(a) >> (if k > 127",b"small(a) << (if k > 127",1)? }
+        else { unchanged() };
+    compare(&root,&reviewed,&change,false,true)
+}
+
+fn model(root: &[u8], dir: &[u8], reviewed: &[u8], name: &[u8], change: &Change, loud: bool) -> Option<Vec<u8>> uses fs, alloc, io {
+    let facts = compare(&root,&reviewed,&change,false,loud)?;
+    let file = render_one(b"@0@.lean.in",&name)?;
+    let template = data(&dir,&file)?;
+    if equal(&name,b"matrix") { return lean::matrix(&facts,&template); }
+    if equal(&name,b"outcome") { return lean::outcome(&facts,&template); }
+    let other = wrong(&root,&reviewed,&name)?;
+    if equal(&name,b"entry") { return lean::entry(&facts,&other,&template); }
+    if equal(&name,b"frames") { return lean::frames(&facts,&other,&template); }
+    if equal(&name,b"word") { return lean::word(&facts,&other,&template); }
+    if equal(&name,b"bits") { return lean::bits(&facts,&other,&template); }
+    None
+}
+
+fn same_facts(a: &Facts, b: &Facts) -> bool {
+    if a.values.len() != b.values.len() { return false; }
+    for i in 0usize..a.values.len() { if !equal(&a.values[i],&b.values[i]) { return false; } }
+    true
+}
+
+// Every change must be refused, or change the model it is lifted into. Rows
+// of the kind `same` are changes of comments and layout.
+fn controls(root: &[u8], dir: &[u8], reviewed: &[u8]) -> Option<()> uses fs, alloc, io {
+    let none = unchanged();
+    let start = compare(&root,&reviewed,&none,false,true)?;
+    let raw = data(&dir,b"changes.json")?;
+    let edits = compact(&raw)?;
+    let rows = array_offsets(&edits,0)?;
+    let names = [b"matrix ",b"outcome",b"entry  ",b"frames ",b"word   ",b"bits   "];
+    let mut refused = 0u64;
+    let mut lifted = 0u64;
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        if count(&edits,row)? != 5 { return None; }
+        let kind = string(&edits,item(&edits,row,0))?;
+        let path = string(&edits,item(&edits,row,1))?;
+        let before = string(&edits,item(&edits,row,2))?;
+        let after = string(&edits,item(&edits,row,3))?;
+        let reason = string(&edits,item(&edits,row,4))?;
+        let change = match changed(&root,&path,&before,&after,1) {
+            Some(c) => c,
+            None => { eprint_bytes(b"no single place for the change: "); eprint_bytes(&reason); eprint_bytes(b"\n"); return None; },
+        };
+        let mut seen = copy(b"refused")?;
+        let reached = reach::settings(&root,&change,false);
+        let holds = match reached { Some(_) => true, None => false, };
+        if holds {
+            match compare(&root,&reviewed,&change,false,false) {
+                None => {},
+                Some(now) => {
+                    if same_facts(&start,&now) { seen = copy(b"same")?; }
+                    else {
+                        // An expression without a translation is refused too.
+                        for k in 0usize..names.len() {
+                            let mut n = names[k].len();
+                            while n > 0 && names[k][n-1] == 32 decreases n { n -= 1; }
+                            let was = model(&root,&dir,&reviewed,&names[k][0..n],&none,true)?;
+                            match model(&root,&dir,&reviewed,&names[k][0..n],&change,false) {
+                                Some(text) => { if !equal(&text,&was) { seen = copy(b"lifted")?; } },
+                                None => { seen = copy(b"refused")?; break; },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if !equal(&seen,&kind) {
+            eprint_bytes(b"expected ");
+            eprint_bytes(&kind);
+            eprint_bytes(b", got ");
+            eprint_bytes(&seen);
+            eprint_bytes(b": ");
+            eprint_bytes(&reason);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        if equal(&kind,b"refused") { refused += 1; }
+        if equal(&kind,b"lifted") { lifted += 1; }
+        print_bytes(&kind);
+        print_bytes(b" (");
+        print_bytes(&reason);
+        print_bytes(b")\n");
+    }
+    if refused == 0 || lifted == 0 { return None; }
+    Some(())
+}
+
+fn outcomes(root: &[u8], dir: &[u8], reviewed: &[u8]) -> Option<()> uses fs, alloc, io {
+    let none = unchanged();
+    let first = model(&root,&dir,&reviewed,b"outcome",&none,true)?;
+    match write_new(b"0.lean",&first) { Ok(_) => {}, Err(_) => { return None; }, }
+    let raw = data(&dir,b"outcomes.json")?;
+    let edits = compact(&raw)?;
+    let rows = array_offsets(&edits,0)?;
+    let names = [b"1.lean",b"2.lean",b"3.lean",b"4.lean",b"5.lean"];
+    if rows.len() != names.len() { return None; }
+    for i in 0usize..rows.len() {
+        if count(&edits,rows[i])? != 2 { return None; }
+        let before = string(&edits,item(&edits,rows[i],0))?;
+        let after = string(&edits,item(&edits,rows[i],1))?;
+        let change = changed(&root,b"toolchain/nativeproof/np_audited.mkt",&before,&after,1)?;
+        let text = model(&root,&dir,&reviewed,b"outcome",&change,true)?;
+        if equal(&text,&first) { return None; }
+        match write_new(&names[i],&text) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env, fs, alloc, io {
+    let mode = path_argument(1)?;
+    let named = equal(&mode,b"source");
+    let root = path_argument(if named { 3usize } else { 2usize })?;
+    let dir = path_argument(if named { 4usize } else { 3usize })?;
+    let reviewed = data(&dir,b"reviewed.txt")?;
+    let none = unchanged();
+    if equal(&mode,b"digests") { compare(&root,&reviewed,&none,true,true)?; return Some(()); }
+    reach::settings(&root,&none,true)?;
+    if named {
+        let name = path_argument(2)?;
+        let text = model(&root,&dir,&reviewed,&name,&none,true)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    if equal(&mode,b"controls") { return controls(&root,&dir,&reviewed); }
+    if equal(&mode,b"outcomes") { return outcomes(&root,&dir,&reviewed); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let done = run();
+    match done {
+        Some(_) => 0,
+        None => { eprint_bytes(b"host_call: refused production source, change or arguments\n"); 1 },
+    }
+}

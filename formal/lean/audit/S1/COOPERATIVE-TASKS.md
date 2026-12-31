@@ -8,10 +8,12 @@ driver=formal/lean/audit/S1/cooperative_tasks.sh
 sh "$driver" --archive "$packet"
 ```
 
-To run the Rust observer, Lean checks, negative controls and Lean VM again,
+To run the Makoto observer, Lean checks, negative controls and Lean VM again,
 provide the Lean 4.30.0 binary directory containing both `lean` and
-`leanchecker`. Cargo needs Rust 1.94.1 and the locked dependencies available
-offline. The output must be a new directory.
+`leanchecker`. `COOPERATIVE_OBSERVER` names a built
+[observer](../../../native/cooperative/observer/build.sh). Without it the
+launcher builds one with `makoto-seed` from `MAKOTO_TOOLS`
+(`target/toolchain`). The output must be a new directory.
 
 ```sh
 work=$(mktemp -d)
@@ -27,13 +29,13 @@ This packet records the interpreter **before the return conformance repair**.
 Both commands authenticate the interpreter manifest and source files in
 `interpreter.json` before using them. Build Kamotsu from this checkout.
 The [Makoto reader](../../../native/cooperative/src/inputs.mkt) measures
-the other Rust and Lean inputs at `75826d8b`, including the historical
+the archived Rust sources and the Lean inputs at `75826d8b`, including the historical
 driver as inert bytes. By default the launcher extracts them with
 `git archive`. Supply `--sources ROOT` to use a local copy of those
 sources. Omitting `--snapshot` in a fresh run requires a source tree
 with the pre-repair interpreter. The repair check requires the one
-reviewed change in `exec.rs` and reruns the Rust observer against the
-archived Lean transcript and Core. The archive check verifies the exact
+reviewed change in `exec.rs` and runs the interpreter of this checkout against
+the archived Lean transcript and Core. The archive check verifies the exact
 file set, report and source
 hashes and compares the entire pair of transcripts again. A new execution
 also builds 19 modules from source, runs `leanchecker` on each, audits the

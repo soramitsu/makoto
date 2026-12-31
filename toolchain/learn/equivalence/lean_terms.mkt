@@ -1,0 +1,255 @@
+// Lean terms for validated Copy Core. The formatter accepts generated
+// names and terms. Every literal coming from Core is parsed numerically.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::is_value;
+
+pub const PRODUCT_CELLS: usize = 16;
+const TYPE_NODES: usize = 65536;
+const TYPE_DEPTH: usize = 128;
+// Do not iterate beyond what the comparison source can hold.
+const SOURCE_LIMIT: usize = 2000000;
+
+pub fn uint(d: &[u8], p: usize) -> Option<usize> {
+    if p >= d.len() { return None; }
+    let value = std::decimal::canonical_u64(&d[p..std::json::end(&d,p)])?;
+    if value > 4294967295 { return None; }
+    Some(value as usize)
+}
+
+pub fn definition(d: &[u8], index: usize, key: &[u8]) -> Option<usize> {
+    let entry = item(&d,field(&d,0,b"types"),index);
+    let node = field(&d,entry,&key);
+    if node >= d.len() || d[node] != 123 { return None; }
+    Some(node)
+}
+
+pub fn base(d: &[u8], t: usize) -> Option<usize> {
+    let mut p = t;
+    for depth in 0usize..TYPE_DEPTH {
+        if p >= d.len() { return None; }
+        let link = field(&d,p,b"Refined");
+        if link == d.len() { return Some(p); }
+        let index = uint(&d,link)?;
+        let def = definition(&d,index,b"Refine")?;
+        p = field(&d,def,b"base");
+    }
+    None
+}
+
+pub fn width(d: &[u8], p: usize) -> Option<usize> {
+    let t = core_integer::integer(&d,p)?;
+    Some(t.width)
+}
+
+pub fn signed(d: &[u8], p: usize) -> bool {
+    match core_integer::integer(&d,p) { Some(t) => t.signed, None => false, }
+}
+
+pub fn integer(text: &[u8], bits: usize, is_signed: bool) -> Option<Vec<u8>> uses alloc {
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128 { return None; }
+    let mut raw = 0u128;
+    let shift = (128-bits) as u32;
+    if is_signed {
+        let n = std::decimal::parse_i128(&text)?;
+        if n < (i128::MIN >> shift) || n > (i128::MAX >> shift) { return None; }
+        raw = (n as% u128) & (u128::MAX >> shift);
+    } else if bits == 128 {
+        let start = if text.len() != 0 && text[0] == 43 { 1usize } else { 0usize };
+        let n = std::decimal::parse_u128(&text[start..text.len()])?;
+        raw = n;
+    } else {
+        let n = std::decimal::parse_i128(&text)?;
+        if n < 0 || (n as u128) > (u128::MAX >> shift) { return None; }
+        raw = n as u128;
+    }
+    let mut out = writer();
+    put(&mut out,b"(");
+    std::byte_writer::number128(&mut out,raw);
+    put(&mut out,b" : BitVec ");
+    number(&mut out,bits as u64);
+    put(&mut out,b")");
+    finish(out)
+}
+
+// Boundaries include the start of the first term and the final end.
+fn grouped(parts: &[u8], offsets: &[usize], types: bool) -> Option<Vec<u8>> uses alloc {
+    if offsets.len() == 0 || offsets[0] != 0 || offsets[offsets.len()-1] != parts.len() { return None; }
+    let n = offsets.len()-1;
+    let mut out = writer();
+    if n == 0 && types { put(&mut out,b"Unit"); }
+    else {
+        if n != 1 { put(&mut out,b"("); }
+        for j in 0usize..n {
+            if offsets[j+1] <= offsets[j] || offsets[j+1] > parts.len() { return None; }
+            if j > 0 {
+                if types { put(&mut out,b" × "); } else { put(&mut out,b", "); }
+            }
+            put(&mut out,&parts[offsets[j]..offsets[j+1]]);
+        }
+        if n != 1 { put(&mut out,b")"); }
+    }
+    finish(out)
+}
+
+pub fn tuple(parts: &[u8], offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    grouped(&parts,&offsets,false)
+}
+
+pub fn product(parts: &[u8], offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    grouped(&parts,&offsets,true)
+}
+
+pub fn projection(expr: &[u8], index: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    if index >= n || index > SOURCE_LIMIT/2 { return None; }
+    if n == 1 { return std::bytes::copy(&expr); }
+    let mut out = writer();
+    put(&mut out,b"(");
+    put(&mut out,&expr);
+    put(&mut out,b")");
+    for i in 0usize..index { put(&mut out,b".2"); }
+    if index+1 != n { put(&mut out,b".1"); }
+    finish(out)
+}
+
+pub fn variant_pattern(index: usize, n: usize, payload: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if index >= n || index > SOURCE_LIMIT/10 { return None; }
+    let mut out = writer();
+    for i in 0usize..index { put(&mut out,b"(Sum.inr "); }
+    if index+1 < n { put(&mut out,b"(Sum.inl "); }
+    put(&mut out,&payload);
+    if index+1 < n { put(&mut out,b")"); }
+    for i in 0usize..index { put(&mut out,b")"); }
+    finish(out)
+}
+
+// The budget counts expanded nodes, including all copies of a repeated
+// array element in a small product. Long arrays use a single Vector type.
+fn count(d: &[u8], pos: usize) -> Option<usize> {
+    if pos >= d.len() || d[pos] != 91 { return None; }
+    std::json::count(&d,pos)
+}
+
+fn fields(d: &[u8], array: usize, record: bool, depth: usize,
+          left: &mut usize, out: &mut Writer) -> Option<()> uses alloc {
+    let n = count(&d,array)?;
+    if n > left { return None; }
+    if n == 0 { put(&mut out,b"Unit"); return Some(()); }
+    if n > 1 { put(&mut out,b"("); }
+    let mut p = array+1;
+    for j in 0usize..n {
+        let part = element(&d,p)?;
+        let t = if record { field(&d,p,b"ty") } else { p };
+        if j != 0 { put(&mut out,b" × "); }
+        render(&d,t,depth,&mut left,&mut out)?;
+        p = part.next;
+    }
+    if n > 1 { put(&mut out,b")"); }
+    Some(())
+}
+
+fn array_type(d: &[u8], array: usize, depth: usize, left: &mut usize, out: &mut Writer)
+        -> Option<()> uses alloc {
+    let n = uint(&d,item(&d,array,1))?;
+    let before = left;
+    let mut part = writer();
+    render(&d,item(&d,array,0),depth,&mut left,&mut part)?;
+    let text = finish(part)?;
+    if n > PRODUCT_CELLS {
+        put(&mut out,b"(Vector (");
+        put(&mut out,&text);
+        put(&mut out,b") ");
+        number(&mut out,n as u64);
+        put(&mut out,b")");
+        return Some(());
+    }
+    if n == 0 { put(&mut out,b"Unit"); return Some(()); }
+    let extra = (before-left)*(n-1);
+    if extra > left { return None; }
+    left -= extra;
+    if n > 1 { put(&mut out,b"("); }
+    for i in 0usize..n {
+        if i != 0 { put(&mut out,b" × "); }
+        put(&mut out,&text);
+    }
+    if n > 1 { put(&mut out,b")"); }
+    Some(())
+}
+
+fn sum_type(d: &[u8], def: usize, depth: usize, left: &mut usize, out: &mut Writer)
+        -> Option<()> uses alloc {
+    let n = count(&d,field(&d,def,b"variants"))?;
+    if n == 0 || n > left || is_value(&d,field(&d,def,b"origin"),b"\"FnType\"") { return None; }
+    left -= n;
+    let payloads = field(&d,def,b"payloads");
+    if payloads < d.len() && count(&d,payloads) != Some(n) { return None; }
+    let mut pos = payloads+1;
+    put(&mut out,b"(");
+    for j in 0usize..n {
+        if j != 0 { put(&mut out,b" ⊕ "); }
+        if payloads == d.len() { put(&mut out,b"Unit"); }
+        else {
+            let payload = element(&d,pos)?;
+            fields(&d,pos,false,depth,&mut left,&mut out)?;
+            pos = payload.next;
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn render(d: &[u8], p: usize, depth: usize, left: &mut usize, out: &mut Writer) -> Option<()> uses alloc {
+    if depth == 0 || left == 0 || p >= d.len() { return None; }
+    left -= 1;
+    if is_value(&d,p,b"\"Unit\"") { put(&mut out,b"Unit"); return Some(()); }
+    if is_value(&d,p,b"\"Bool\"") { put(&mut out,b"Bool"); return Some(()); }
+    let int_ty = field(&d,p,b"Int");
+    if int_ty < d.len() {
+        let w = width(&d,int_ty)?;
+        put(&mut out,b"BitVec ");
+        number(&mut out,w as u64);
+        return Some(());
+    }
+    let refinement = field(&d,p,b"Refined");
+    if refinement < d.len() {
+        let index = uint(&d,refinement)?;
+        let def = definition(&d,index,b"Refine")?;
+        return render(&d,field(&d,def,b"base"),depth-1,&mut left,&mut out);
+    }
+    let optional = field(&d,p,b"Option");
+    if optional < d.len() {
+        put(&mut out,b"(Option (");
+        render(&d,optional,depth-1,&mut left,&mut out)?;
+        put(&mut out,b"))");
+        return Some(());
+    }
+    let array = field(&d,p,b"Array");
+    if array < d.len() { return array_type(&d,array,depth-1,&mut left,&mut out); }
+    let record = field(&d,p,b"Struct");
+    if record < d.len() {
+        let index = uint(&d,record)?;
+        let def = definition(&d,index,b"Struct")?;
+        if !is_value(&d,field(&d,def,b"copy"),b"true") { return None; }
+        return fields(&d,field(&d,def,b"fields"),true,depth-1,&mut left,&mut out);
+    }
+    let sum = field(&d,p,b"Enum");
+    if sum < d.len() {
+        let index = uint(&d,sum)?;
+        let def = definition(&d,index,b"Enum")?;
+        return sum_type(&d,def,depth-1,&mut left,&mut out);
+    }
+    None
+}
+
+pub fn ty(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut left = TYPE_NODES;
+    render(&d,p,TYPE_DEPTH,&mut left,&mut out)?;
+    finish(out)
+}

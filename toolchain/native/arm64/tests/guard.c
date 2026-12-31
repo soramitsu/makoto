@@ -11,7 +11,13 @@
 #include <unistd.h>
 
 uint32_t mk_entry(void);
-enum { PAGE = 16384, BELOW = 1024 * PAGE, STACK = 512 * PAGE };
+// A page of macOS on arm64, or of a Linux with the smallest ones.
+#ifdef __APPLE__
+enum { PAGE = 16384 };
+#else
+enum { PAGE = 4096 };
+#endif
+enum { BELOW = 1024 * PAGE, STACK = 512 * PAGE };
 static uint8_t *memory;
 
 _Noreturn void mk_fault(uint32_t class, uint64_t position) {

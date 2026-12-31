@@ -1,17 +1,18 @@
 # S1 production observations
 
-From the repository root, use one Kamotsu built from this checkout and
-a private Cargo target. The [test](test.sh) needs the locked Cargo
-dependencies, Rust and jq. Omit `--release` to run the observer, transcript
-and replay plan checks without building the arithmetic release.
+From the repository root, use one Kamotsu built from this checkout. The
+[test](test.sh) needs jq and `MAKOTO_SEED` (default
+`target/toolchain/makoto-seed`), which compiles the observer. Omit `--release`
+to run the observer, transcript and replay plan checks without building the
+arithmetic release.
 
 ```sh
 export KAMOTSU="$PWD/target/release/kamotsu"
-export CARGO_TARGET_DIR=$(mktemp -d)
 bash formal/native/s1_production/test.sh --release
 ```
 
-[The Rust observer](../../lean/audit/S1/production.rs) reports Core, raw goals
+[The observer](../../lean/audit/S1/observers/production.mkt) of the production
+modules reports Core, raw goals
 and the emitted definitions. [The Makoto reader](src/observed.mkt) checks
 canonical Core bytes, the domain-separated digest, rule version 2, the
 expected definitions, unique obligation IDs, and each statement's identity

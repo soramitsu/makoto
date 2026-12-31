@@ -313,6 +313,47 @@ fn errors() uses alloc,env,io {
     number(host::pass(&c));
 }
 
+// Names for a stage that are taken stay as they are. When all of them are
+// taken, nothing is written.
+fn occupied(work: &[u8]) -> Option<()> uses alloc,env,fs {
+    let room = at(&work,b"occupied")?;
+    let out = at(&room,b"record")?;
+    assert host::create_directories(&room) == 0 && host::write_new(&out,b"old",0o644) == 0;
+    for n in 0u64..64 { let path = stage(&room,n)?; assert host::write_new(&path,b"other",0o644) == 0; }
+    assert host::publish(&out,b"new") == -17 && holds(&out,b"old");
+    let free = stage(&room,63)?;
+    assert os_unlink(&free,free.len()) == 0;
+    assert host::publish(&out,b"new") == 0 && holds(&out,b"new") && !host::present(&free);
+    for n in 0u64..63 { let path = stage(&room,n)?; assert holds(&path,b"other"); }
+    // A path from the root of the disk and a directory are no file below it.
+    assert host::publish_below(&work,b"/occupied/record",b"x") < 0 && host::publish_below(&work,b"occupied",b"x") == -22 && holds(&out,b"new");
+    assert host::remove_tree(&room,2) == 0;
+    Some(())
+}
+
+// The name that this process gives to its stage number n.
+fn stage(room: &[u8], n: u64) -> Option<Vec<u8>> uses alloc,env {
+    let own = std::decimal::digits(host_calls::sys_process_id() as u64)?;
+    let number = std::decimal::digits(n)?;
+    let mut name: Vec<u8> = vec_new();
+    add(&mut name,b".kamotsu-write-");
+    add(&mut name,&own);
+    add(&mut name,b"-");
+    add(&mut name,&number);
+    at(&room,&name)
+}
+
+fn add(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out,text.len());
+    assert room;
+    vec_extend_from_slice(&mut out,&text);
+}
+
+fn holds(path: &[u8], data: &[u8]) -> bool uses alloc,fs {
+    let own = match std::fs::read(&path,64) { Ok(found) => found, Err(_) => { return false; }, };
+    equal(&own,&data)
+}
+
 fn main() uses alloc,env,fs,io,time {
     let work = match path_argument(1) { Some(p) => p, None => { return; }, };
     // A second argument asks for one thing: `embedded` for the file built
@@ -333,4 +374,5 @@ fn main() uses alloc,env,fs,io,time {
     match files(&work) { Some(_) => {}, None => { assert false; }, }
     match folders(&work) { Some(_) => {}, None => { assert false; }, }
     match between(&work) { Some(_) => {}, None => { assert false; }, }
+    match occupied(&work) { Some(_) => {}, None => { assert false; }, }
 }

@@ -1,0 +1,205 @@
+// The obligations for the calls of recorded Core.
+//   duty FOLDER
+// For every NAME.accepted.json in the folder it writes NAME.accepted.duty:
+// first the function, the statement and the locals of each obligation that two
+// loans are disjoint, then the function, the statement and the clause of the
+// callee for each precondition. A disjoint obligation is about two indices
+// that differ, an index and a range that does not hold it, or two ranges of
+// which one is empty or ends before the other starts. For a program without
+// obligations it writes the code of the refusal.
+use core_ids::FUNC_LOCALS;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::PROGRAM_FNS;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_class::DISJOINT;
+use ob_class::PRECONDITION;
+use ob_items::FUNCTION_ITEM;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_CLASS;
+use ob_items::OB_ITEM;
+use ob_items::OB_ROW;
+use ob_items::OB_SITE;
+use ob_items::Obligations;
+use ob_term::EQ;
+use ob_term::INFIX;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::NE;
+use ob_term::OR;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+
+fn failed(what: &[u8]) uses io { eprint_bytes(b"duty: "); eprint_bytes(&what); eprint_bytes(b"\n"); }
+
+// The local that a variable stands for. Its name t<n>_<version> tells which
+// temporary it is.
+fn local_of(w: &World, o: &Obligations, k: usize, a: u64) -> Option<u64> uses alloc {
+    if kind(&w.t,a) != VAR { return None; }
+    let b = arg(&w.t,a,0);
+    let bound = ob_goals::oldest_first(&w,o.list[OB*k+OB_BINDERS]);
+    let mut here = false;
+    for i in 0usize..bound.len() { if w.heap[(bound[i] as usize)+1] == b { here = true; } }
+    let spelled = w.t.spelling[b as usize];
+    if !here || spelled < 2 { return None; }
+    let name = name_text(&w,spelled-2);
+    let mut line = 1usize;
+    while line < name.len() && name[line] != 95 { line += 1; }
+    if name.len() < 4 || name[0] != 116 || line+1 >= name.len() { return None; }
+    let number = std::decimal::parse_u64(&name[1..line])?;
+    let version = std::decimal::parse_u64(&name[line+1..name.len()])?;
+    let f = item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),o.list[OB*k+OB_ROW] as usize-1);
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    for l in 0usize..len(&w.p,locals) {
+        let origin = get(&w.p,item(&w.p,locals,l),LOCALDECL_ORIGIN);
+        if tag(&w.p,origin) == LOCALORIGIN_TEMP && payload(&w.p,origin) == number { return Some(l as u64); }
+    }
+    None
+}
+
+// The comparisons of a disjunction in order, each as an operator and two
+// locals.
+fn comparisons(w: &World, o: &Obligations, k: usize) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut left: Vec<u64> = vec_new();
+    push(&mut left,o.list[OB*k+OB_CLAIM]);
+    while left.len() > 0 {
+        let last = left.len()-1;
+        let a = vec_remove(&mut left,last);
+        if kind(&w.t,a) != INFIX || count(&w.t,a) != 3 { return None; }
+        let op = arg(&w.t,a,0);
+        let x = arg(&w.t,a,1);
+        let y = arg(&w.t,a,2);
+        if op == OR { push(&mut left,y); push(&mut left,x); continue; }
+        let one = local_of(&w,&o,k,x)?;
+        let two = local_of(&w,&o,k,y)?;
+        push(&mut out,op);
+        push(&mut out,one);
+        push(&mut out,two);
+    }
+    Some(out)
+}
+fn are(c: &[u64], ops: &[u64]) -> bool {
+    if c.len() != 3*ops.len() { return false; }
+    for i in 0usize..ops.len() { if c[3*i] != ops[i] { return false; } }
+    true
+}
+fn names(c: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let differ = [NE];
+    let outside = [LT,LE];
+    let beside = [EQ,EQ,LE,LE];
+    if are(&c,&differ) { push(&mut out,c[1]); push(&mut out,c[2]); return Some(out); }
+    // i < lo or hi <= i
+    if are(&c,&outside) && c[1] == c[5] { push(&mut out,c[1]); push(&mut out,c[2]); push(&mut out,c[4]); return Some(out); }
+    // a = b or c = d or b <= c or d <= a
+    if are(&c,&beside) && c[7] == c[2] && c[8] == c[4] && c[10] == c[5] && c[11] == c[1] {
+        push(&mut out,c[1]);
+        push(&mut out,c[2]);
+        push(&mut out,c[4]);
+        push(&mut out,c[5]);
+        return Some(out);
+    }
+    None
+}
+
+fn row(out: &mut Vec<u8>, slot: u64, site: u64, xs: &[u64]) uses alloc {
+    if out.len() > 1 { cat(&mut out,b","); }
+    cat(&mut out,b"[");
+    cat_number(&mut out,slot);
+    cat(&mut out,b",");
+    cat_number(&mut out,site);
+    cat(&mut out,b",[");
+    for i in 0usize..xs.len() { if i > 0 { cat(&mut out,b","); } cat_number(&mut out,xs[i]); }
+    cat(&mut out,b"]]");
+}
+fn listed(w: &World, o: &Obligations, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    cat(&mut out,b"[");
+    // The function, the statement and the number of the last precondition. The
+    // recorded files count as if the first statement had one before.
+    let mut slot = 1u64;
+    let mut site = 1u64;
+    let mut clause = 0u64;
+    for class in 0usize..2 {
+        for k in 0usize..o.list.len()/OB {
+            if o.list[OB*k+OB_CLASS] != (if class == 0 { DISJOINT } else { PRECONDITION }) { continue; }
+            if o.list[OB*k+OB_ITEM] != FUNCTION_ITEM || o.list[OB*k+OB_SITE] == 0 { failed(b"an obligation outside a statement"); return None; }
+            let f = o.list[OB*k+OB_ROW];
+            let s = o.list[OB*k+OB_SITE];
+            if class == 1 {
+                if f == slot && s == site { clause += 1; } else { clause = 0; }
+                slot = f;
+                site = s;
+                let one = [clause];
+                row(&mut out,f-1,s-1,&one);
+                continue;
+            }
+            // Without an answer the claim is not about temporaries, or not about
+            // two loans.
+            let c = comparisons(&w,&o,k)?;
+            let xs = names(&c)?;
+            row(&mut out,f-1,s-1,&xs);
+        }
+    }
+    cat(&mut out,b"]");
+    Some(())
+}
+fn enumerated(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc,io {
+    let good = ob_contract::check(&mut w)?;
+    ob_items::fill(&mut w,&mut o)
+}
+fn duties(core: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut w = ob_world::load(&core,2)?;
+    let mut o = Obligations { list: vec_new() };
+    let mut out: Vec<u8> = vec_new();
+    let done = match enumerated(&mut w,&mut o) { Some(_) => true, None => false, };
+    if w.failed { let code = name_text(&w,w.code); ob_goals::quoted(&mut out,&code); return Some(out); }
+    if !done { return None; }
+    let all = listed(&w,&o,&mut out)?;
+    Some(out)
+}
+
+fn ends(name: &[u8], end: &[u8]) -> bool {
+    name.len() > end.len() && std::byte_index::compare(&name[name.len()-end.len()..name.len()],&end) == 0
+}
+fn one(folder: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let from = match std::path::join(&folder,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    let core = match std::fs::read(&from,268435456) { Ok(core) => core, Err(_) => { return None; }, };
+    let text = duties(&core)?;
+    let mut to: Vec<u8> = vec_new();
+    cat(&mut to,&from[0..from.len()-4]);
+    cat(&mut to,b"duty");
+    match std::fs::write_new(&to,&text) { Ok(_) => { return Some(()); }, Err(_) => {}, }
+    failed(&to);
+    None
+}
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let folder = std::file_args::path_argument(1)?;
+    let list = match std::directory::names(&folder,100000) { Ok(list) => list, Err(_) => { failed(b"cannot read the folder"); return None; }, };
+    let mut some = false;
+    for i in 0usize..list.len() {
+        if !ends(&list[i],b".accepted.json") { continue; }
+        some = true;
+        match one(&folder,&list[i]) { Some(_) => {}, None => { failed(&list[i]); return None; }, }
+    }
+    if !some { failed(b"no accepted program"); return None; }
+    Some(())
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => { return 0; }, None => {}, }
+    eprint_bytes(b"usage: duty FOLDER\n");
+    1
+}

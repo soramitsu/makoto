@@ -82,17 +82,16 @@ audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if *
 audit/S1/raw_data.rs|f.k_partial().public();
 audit/S1/raw_observe.rs|f.k_partial();
 audit/NativeProof/interpreter_driver.sh|set -- "$@" --k_extern "$lib=$file"
-audit/NativeProof/probe.sh|rustc --edition=2021 -Dwarnings "$work/observe.rs" --k_extern "ukehi=$ukehi" \
 audit/NativeProof/runner/src/listing.mkt|let constructor = b"k_opaque";
 audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
+audit/S1/observers/goals.mkt|else if kind == ob_items::AXIOM_ITEM { cat(&mut out,b"\"k_axiom\""); }
+audit/S1/observers/programs.txt|(fn main::forever () i32 pub k_partial (mut i i32) (temp t i32)
+audit/S1/observers/programs.txt|(fn main::spin ((n i32)) i32 pub k_partial (ensures (== (lift result) 3)) (temp x i32)
+audit/S1/observers/programs.txt|(fn main::never () i32 pub k_partial (temp x i32) (temp c bool)
+audit/S1/observers/programs.txt|(fn main::other () () pub k_partial (do (return)))
+audit/S1/observers/s1_build.mkt|if diverges { put(&mut out,b" k_partial"); }
+audit/S1/observers/s1_vm.mkt|say(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"root\"},\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"k_partial\":true,\"public\":false,\"requires\":[],\"ret\":\"Bool\",\"span\":%s,\"test\":false}",0);
 audit/S1/render/test.sh|'.cases[0].info.goals[2].statement="1 = 1; k_sorry"' \
-audit/S1/loan_cases/check.sh|set -- "$@" --k_extern "$name=$file"
-audit/S1/frame_events.sh|libs+=(--k_extern "$name=${candidates[0]}")
-audit/NativeProof/wide_division.sh|-L "dependency=${cgen%/*}/deps" --k_extern "makoto_front=$front" \
-audit/NativeProof/wide_division.sh|--k_extern "makoto_cgen=$cgen" -o "$work/observe"
-audit/NativeProof/text_contracts.sh|-L "dependency=$(dirname "$validate")" --k_extern "makoto_front=$front" \
-audit/NativeProof/text_contracts.sh|--k_extern "makoto_validate=$validate" \
-audit/NativeProof/text_contracts.sh|--k_extern "ukehi=$ukehi"
 audit/NativeProof/statement_operands/src/spelling.mkt|if top && contains_word(b"# ! trait k_extern macro macro_rules ) ] }",&name) { return None; }
 audit/NativeProof/serde_certificate.sh|deps+=(--k_extern "$name=$library" -L "dependency=${library%/*}")
 audit/NativeProof/rust_sources/src/screen.spec.mkt|example file(b"k_extern crate other;",[]) == false;
@@ -100,7 +99,6 @@ audit/NativeProof/rust_sources/src/screen.mkt|if n >= 2 && at(&t,i,b"k_extern") 
 audit/NativeProof/rust_sources/src/screen.mkt|} else if contains_word(b"trait k_extern macro_rules macro",&t[i]) || contains_word(&forbidden,&t[i]) {
 audit/NativeProof/rust_sources/selector/controls.json|"k_extern crate shadow as std;\n",
 audit/NativeProof/rust_sources/printer/controls.json|"k_extern crate shadow as std;\n",
-audit/NativeProof/execution/replay.sh|libraries+=(--k_extern "$name=$lib")
 audit/NativeProof/assumption_cases/program.mkt.in|k_axiom premise(n: int) ensures n == n;
 audit/NativeProof/assumption_cases/linked.json|"pub k_axiom premise(n: int) ensures n == n;\nfn main() { /* 試験 assume false; */ let assumed = true; assume assumed; assume assumed; }\n"
 END

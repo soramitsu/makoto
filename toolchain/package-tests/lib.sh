@@ -13,6 +13,8 @@
 makotoc=${tool%kamotsu}makotoc
 fixtures=$here/fixtures
 
+# A note is one line of the index, whatever it quotes.
+note() { printf 'note %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$log/index"; }
 # End a part that this host cannot run. It does not count as passed.
 skip() { echo "$*" > "$log/skipped"; exit 77; }
 # A check of the part itself, for what a transcript cannot show.
@@ -148,7 +150,7 @@ policy() { # FILE CAPABILITY ...
 
 # The place of an obligation in a certificate, and the digest of its evidence.
 index_of() { # CERTIFICATE ID
-    flat "$1" | ID="\"$2\"" awk '$2 == ENVIRON["ID"] && match($1, /^\.obligations\[[0-9]+\]\.id$/) { print substr($1, 14, RLENGTH - 17) }'
+    flat "$1" | ID="\"$2\"" awk 'substr($0, length($1) + 2) == ENVIRON["ID"] && match($1, /^\.obligations\[[0-9]+\]\.id$/) { print substr($1, 14, RLENGTH - 17) }'
 }
 evidence_of() { # CERTIFICATE ID
     flat "$1" | sed -n "s/^\\.obligations\\[$(index_of "$1" "$2")\\]\\.evidence \"sha256:\\(.*\\)\"\$/\\1/p"

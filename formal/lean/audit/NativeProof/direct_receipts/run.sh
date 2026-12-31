@@ -179,7 +179,7 @@ else
         . "$here/production/tools.sh"
         production_kernel_core "$work/core.raw"
     fi
-    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/toolchain/nativeproof/np_audited.mkt" \
         "$here/kernel_model/Header.lean.in" "$work"
     if [[ $mode == branch ]]; then
         "$DIRECT_RECEIPTS" branch "${inputs[@]}" "$work/kernel" "$data/Branch.lean.in" "$work" > "$work/report"

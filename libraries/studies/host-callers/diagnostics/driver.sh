@@ -41,7 +41,8 @@ trap 'exit 1' HUP INT TERM
 "$bin/makoto-package" lock "$package" > "$tmp/lock"
 "$bin/makoto-package" locked "$package" "$tmp/lock" > "$tmp/linked"
 # Keep only the modules that the drivers reach. Every kept section stays byte
-# for byte the same, with the private accessors after the implementation.
+# for byte the same, except for a comparison that an accessor file restates.
+# The private accessors follow the implementation.
 awk -v here="$here" -v tree="$tree" -v drivers="$*" -v examples="$tmp/examples" -v direct="$tmp/direct" \
     -f "$here/driver.awk" "$tmp/linked" > "$tmp/source"
 "$bin/makoto-checked" < "$tmp/source" > "$tmp/program.c"

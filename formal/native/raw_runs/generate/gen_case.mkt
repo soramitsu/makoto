@@ -1,0 +1,552 @@
+// Small programs, one per rule, each as a group in a batch of its own. This
+// module has the parts that all of them share, and the programs about values
+// and about loans of whole variables.
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::assign;
+use gen_core::block;
+use gen_core::branch;
+use gen_core::byte;
+use gen_core::call;
+use gen_core::check_index;
+use gen_core::check_variant;
+use gen_core::cp;
+use gen_core::deref;
+use gen_core::drop_place;
+use gen_core::field;
+use gen_core::give;
+use gen_core::give_back;
+use gen_core::index;
+use gen_core::lend;
+use gen_core::let_array;
+use gen_core::let_bin;
+use gen_core::let_load;
+use gen_core::let_none;
+use gen_core::let_some;
+use gen_core::let_use;
+use gen_core::local;
+use gen_core::look;
+use gen_core::mv;
+use gen_core::payload;
+use gen_core::pl;
+use gen_core::repeat;
+use gen_core::return_unit;
+use gen_core::same;
+use gen_core::temp;
+use gen_kinds::K_PAIR;
+use gen_kinds::K_ROW;
+use gen_run::Batch;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::UNIT;
+use gen_types::array;
+use gen_types::boxed;
+use gen_types::maybe;
+use gen_values::held;
+use gen_values::nothing;
+use gen_values::small;
+use gen_values::some_held;
+use gen_values::truth;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+
+// How a parameter is passed: PARAMMODE_VALUE, PARAMMODE_REF and
+// PARAMMODE_REFMUT of core_ids.
+pub const V: u64 = 0;
+pub const R: u64 = 1;
+pub const W: u64 = 2;
+
+pub fn cell() -> u64 { boxed(BYTE) }
+pub fn opt() -> u64 { maybe(cell()) }
+pub fn row_type() -> u64 { array(maybe(BYTE),2) }
+
+// Start function k. `params` has a type and a mode for each parameter, which
+// become the locals 0, 1 and so on. The answer is the block of its body.
+pub fn open(b: &mut Builder, k: u64, params: &[u64], ret: u64) -> u64 uses alloc { opened(&mut b,k,&params,ret,true) }
+fn opened(b: &mut Builder, k: u64, params: &[u64], ret: u64, diverges: bool) -> u64 uses alloc {
+    assert V == PARAMMODE_VALUE && R == PARAMMODE_REF && W == PARAMMODE_REFMUT;
+    gen_core::start(&mut b,b"f",k+1,ret,diverges);
+    for i in 0usize..params.len()/2 { let id = gen_core::param(&mut b,b"p",i as u64+1,params[2*i],params[2*i+1]); }
+    block(&mut b)
+}
+// The end of a function without a result.
+pub fn close(b: &mut Builder, c: u64) uses alloc { return_unit(&mut b,c); gen_core::finish(&mut b,c); }
+pub fn close_with(b: &mut Builder, c: u64, x: u64) uses alloc { give_back(&mut b,c,x); gen_core::finish(&mut b,c); }
+// A function that does nothing.
+pub fn idle(b: &mut Builder, k: u64, params: &[u64]) uses alloc { let c = open(&mut b,k,&params,UNIT); close(&mut b,c); }
+
+// Judge the functions and rows of a batch as one group, and write it.
+pub fn save(t: &mut Batch, name: &[u8], depth: u64) -> Option<()> uses alloc,fs,io {
+    gen_run::add(&mut t,0,depth,0)?;
+    let mut title: Vec<u8> = vec_new();
+    core_types::put(&mut title,b"case_");
+    core_types::put(&mut title,&name);
+    gen_run::write(&t,&title)
+}
+
+// One row of n boxes from 10 on.
+fn row_of_cells(t: &mut Batch, n: u64) uses alloc {
+    let at = gen_run::open_row(&mut t);
+    for k in 0u64..n { held(&mut t.rows,10+k); }
+    gen_run::close_row(&mut t,at);
+}
+// A flag, both ways, and a box.
+fn row_of_flags(t: &mut Batch) uses alloc {
+    for k in 0usize..2 {
+        let at = gen_run::open_row(&mut t);
+        truth(&mut t.rows,k == 1);
+        held(&mut t.rows,10);
+        gen_run::close_row(&mut t,at);
+    }
+}
+
+// ---- Values ------------------------------------------------------------------
+
+// Returns its box.
+fn echo(b: &mut Builder, k: u64) uses alloc {
+    let params = [cell(),V];
+    let c = open(&mut b,k,&params,cell());
+    close_with(&mut b,c,mv(0));
+}
+fn sink(b: &mut Builder, k: u64) uses alloc {
+    let params = [cell(),V];
+    let c = open(&mut b,k,&params,UNIT);
+    drop_place(&mut b,c,pl(0));
+    close(&mut b,c);
+}
+// Passes its box on and returns the answer of function `next`.
+fn relay(b: &mut Builder, k: u64, next: u64) uses alloc {
+    let params = [cell(),V];
+    let c = open(&mut b,k,&params,cell());
+    let t = temp(&mut b,cell());
+    give(&mut b,0);
+    call(&mut b,c,t,next);
+    close_with(&mut b,c,mv(t));
+}
+// Calls function `next` with both arguments while the flag holds.
+fn swing(b: &mut Builder, k: u64, next: u64) uses alloc {
+    let params = [BOOL,V,cell(),V];
+    let c = open(&mut b,k,&params,cell());
+    let t = temp(&mut b,cell());
+    let yes = block(&mut b);
+    same(&mut b,0);
+    give(&mut b,1);
+    call(&mut b,yes,t,next);
+    give_back(&mut b,yes,mv(t));
+    let no = block(&mut b);
+    branch(&mut b,c,cp(0),yes,no);
+    close_with(&mut b,c,mv(1));
+}
+// Drops the first box and returns the second.
+fn second(b: &mut Builder) uses alloc {
+    let params = [cell(),V,cell(),V];
+    let c = open(&mut b,1,&params,cell());
+    drop_place(&mut b,c,pl(0));
+    close_with(&mut b,c,mv(1));
+}
+fn both(b: &mut Builder, x: u64, y: u64) uses alloc {
+    let params = [cell(),V,cell(),V];
+    let c = open(&mut b,0,&params,cell());
+    let t = temp(&mut b,cell());
+    give(&mut b,x);
+    give(&mut b,y);
+    call(&mut b,c,t,1);
+    if x == y { drop_place(&mut b,c,pl(1-x)); }
+    close_with(&mut b,c,mv(t));
+}
+// Gives its box away and perhaps drops it again.
+fn one(b: &mut Builder, again: bool) uses alloc {
+    let params = [cell(),V];
+    let c = open(&mut b,0,&params,UNIT);
+    give(&mut b,0);
+    call(&mut b,c,NOWHERE,1);
+    if again { drop_place(&mut b,c,pl(0)); }
+    close(&mut b,c);
+}
+// Gives a box to every turn of a loop, and keeps the one that comes back.
+fn round(b: &mut Builder, keep: bool) uses alloc {
+    let params = [BYTE,V,cell(),V];
+    let c = open(&mut b,0,&params,cell());
+    let n = local(&mut b,b"n",0,BYTE,true);
+    let x = local(&mut b,b"x",0,cell(),true);
+    let more = temp(&mut b,BOOL);
+    let less = temp(&mut b,BYTE);
+    let t = temp(&mut b,cell());
+    let body = block(&mut b);
+    let_bin(&mut b,body,less,BINOP_SUBWRAP,cp(n),byte(1));
+    assign(&mut b,body,pl(n),cp(less));
+    give(&mut b,x);
+    call(&mut b,body,t,1);
+    if keep { assign(&mut b,body,pl(x),mv(t)); } else { drop_place(&mut b,body,pl(t)); }
+    let head = block(&mut b);
+    let_bin(&mut b,head,more,BINOP_GT,cp(n),byte(0));
+    let_use(&mut b,c,n,cp(0));
+    let_use(&mut b,c,x,mv(1));
+    repeat(&mut b,c,head,cp(more),body);
+    close_with(&mut b,c,mv(x));
+}
+fn looped(folder: &[u8], keep: bool) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    let turns = [0u64,1u64,3u64];
+    for k in 0usize..3 {
+        let at = gen_run::open_row(&mut t);
+        small(&mut t.rows,turns[k]);
+        held(&mut t.rows,10);
+        gen_run::close_row(&mut t,at);
+    }
+    round(&mut t.b,keep);
+    echo(&mut t.b,1);
+    if keep { save(&mut t,b"loop_returns",3) } else { save(&mut t,b"loop_consumes",3) }
+}
+
+// A program about boxes in one or two arguments, by its place in this list.
+const BOXES: [u8; 129] = b"in_order crossed moved_twice missing_argument consumed dropped_after callee_leaks result_lost no_result named_result total_caller";
+fn with_boxes(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    row_of_cells(&mut t,if which < 3 { 2u64 } else { 1u64 });
+    let params = [cell(),V];
+    if which == 0 { both(&mut t.b,0,1); }
+    if which == 1 { both(&mut t.b,1,0); }
+    if which == 2 { both(&mut t.b,0,0); }
+    if which == 3 || which == 8 { relay(&mut t.b,0,1); }
+    if which <= 3 { second(&mut t.b); }
+    if which >= 4 && which <= 7 { one(&mut t.b,which == 5); }
+    if which == 9 {
+        let c = open(&mut t.b,0,&params,cell());
+        let x = local(&mut t.b,b"t",0,cell(),false);
+        give(&mut t.b,0);
+        call(&mut t.b,c,x,1);
+        close_with(&mut t.b,c,mv(x));
+    }
+    if which == 10 {
+        let c = opened(&mut t.b,0,&params,UNIT,false);
+        give(&mut t.b,0);
+        call(&mut t.b,c,NOWHERE,1);
+        close(&mut t.b,c);
+    }
+    if which == 4 || which == 5 || which == 8 || which == 10 { sink(&mut t.b,1); }
+    if which == 6 { idle(&mut t.b,1,&params); }
+    if which == 7 || which == 9 { echo(&mut t.b,1); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&BOXES,which,&mut name);
+    save(&mut t,&name,3)
+}
+
+pub fn values(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let depths = [0u64,1u64,7u64];
+    for k in 0usize..3 {
+        let mut t = gen_run::batch(&folder,false);
+        row_of_flags(&mut t);
+        swing(&mut t.b,0,0);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_word(b"deep_0 deep_1 deep_7",k as u64,&mut name);
+        save(&mut t,&name,depths[k])?;
+    }
+    for depth in 2u64..4 {
+        let mut t = gen_run::batch(&folder,false);
+        row_of_cells(&mut t,1);
+        relay(&mut t.b,0,1);
+        relay(&mut t.b,1,2);
+        echo(&mut t.b,2);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_word(b"chain_2 chain_3",depth-2,&mut name);
+        save(&mut t,&name,depth)?;
+    }
+    for which in 0u64..11 { with_boxes(&folder,which)?; }
+    looped(&folder,true)?;
+    looped(&folder,false)?;
+    let mut wrong = gen_run::batch(&folder,false);
+    let at = gen_run::open_row(&mut wrong);
+    truth(&mut wrong.rows,true);
+    gen_run::close_row(&mut wrong,at);
+    let flag = [BOOL,V];
+    let c = open(&mut wrong.b,0,&flag,UNIT);
+    same(&mut wrong.b,0);
+    call(&mut wrong.b,c,NOWHERE,1);
+    close(&mut wrong.b,c);
+    let number = [BYTE,V];
+    idle(&mut wrong.b,1,&number);
+    save(&mut wrong,b"wrong_type",3)?;
+    faulting(&folder)?;
+    // Rules of the call graph, which the static checker leaves out.
+    let mut t = gen_run::batch(&folder,false);
+    row_of_flags(&mut t);
+    swing(&mut t.b,0,1);
+    swing(&mut t.b,1,0);
+    save(&mut t,b"mutual",4)
+}
+// The callee faults after it took the box.
+fn faulting(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    let first = gen_run::open_row(&mut t);
+    some_held(&mut t.rows,10);
+    gen_run::close_row(&mut t,first);
+    let next = gen_run::open_row(&mut t);
+    nothing(&mut t.rows);
+    gen_run::close_row(&mut t,next);
+    let params = [opt(),V];
+    let c = open(&mut t.b,0,&params,BYTE);
+    let x = temp(&mut t.b,BYTE);
+    give(&mut t.b,0);
+    call(&mut t.b,c,x,1);
+    close_with(&mut t.b,c,cp(x));
+    let d = open(&mut t.b,1,&params,BYTE);
+    let y = temp(&mut t.b,BYTE);
+    check_variant(&mut t.b,d,pl(0),1);
+    let_load(&mut t.b,d,y,deref(payload(pl(0),1,0)));
+    drop_place(&mut t.b,d,pl(0));
+    close_with(&mut t.b,d,cp(y));
+    save(&mut t,b"callee_faults",3)
+}
+
+// ---- Loans of variables ------------------------------------------------------
+
+// Empties the option at p.
+pub fn wipe(b: &mut Builder, c: u64, p: Place) uses alloc {
+    let t = temp(&mut b,opt());
+    drop_place(&mut b,c,p);
+    let_none(&mut b,c,t);
+    assign(&mut b,c,p,mv(t));
+}
+// The same for each of its n parameters.
+pub fn clear(b: &mut Builder, k: u64, n: usize) uses alloc {
+    let params = [opt(),W,opt(),W];
+    let c = open(&mut b,k,&params[0..2*n],UNIT);
+    for i in 0u64..n as u64 { wipe(&mut b,c,pl(i)); }
+    close(&mut b,c);
+}
+// Lends its parameter to the next function.
+pub fn hand_on(b: &mut Builder, k: u64, ty: u64, mode: u64, exclusive: bool) uses alloc {
+    let params = [ty,mode];
+    let c = open(&mut b,k,&params,UNIT);
+    if exclusive { lend(&mut b,pl(0)); } else { look(&mut b,pl(0)); }
+    call(&mut b,c,NOWHERE,k+1);
+    close(&mut b,c);
+}
+
+// Two options in locals, a check of the first, a call, then a read.
+const AROUND: [u8; 71] = b"variant_ended variant_other variant_again variant_shared variant_deeper";
+fn around(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    for k in 0usize..2 {
+        let at = gen_run::open_row(&mut t);
+        if k == 0 { some_held(&mut t.rows,10); } else { nothing(&mut t.rows); }
+        some_held(&mut t.rows,11);
+        gen_run::close_row(&mut t,at);
+    }
+    let params = [opt(),V,opt(),V];
+    let c = open(&mut t.b,0,&params,BYTE);
+    let x = local(&mut t.b,b"x",0,opt(),true);
+    let y = local(&mut t.b,b"y",0,opt(),true);
+    let out = temp(&mut t.b,BYTE);
+    let_use(&mut t.b,c,x,mv(0));
+    let_use(&mut t.b,c,y,mv(1));
+    check_variant(&mut t.b,c,pl(x),1);
+    if which == 3 { look(&mut t.b,pl(x)); } else { lend(&mut t.b,pl(if which == 1 { y } else { x })); }
+    call(&mut t.b,c,NOWHERE,1);
+    if which == 2 { check_variant(&mut t.b,c,pl(x),1); }
+    let_load(&mut t.b,c,out,deref(payload(pl(x),1,0)));
+    drop_place(&mut t.b,c,pl(x));
+    drop_place(&mut t.b,c,pl(y));
+    close_with(&mut t.b,c,cp(out));
+    let shared = [opt(),R];
+    if which == 3 { idle(&mut t.b,1,&shared); }
+    else if which == 4 { hand_on(&mut t.b,1,opt(),W,true); clear(&mut t.b,2,1); }
+    else { clear(&mut t.b,1,1); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&AROUND,which,&mut name);
+    save(&mut t,&name,if which == 4 { 4u64 } else { 3u64 })
+}
+
+// The length of an array does not change behind a loan.
+fn kept_index(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    for i in 0u64..3 {
+        let at = gen_run::open_row(&mut t);
+        gen_kinds::value(&mut t.rows,K_ROW,0,20);
+        gen_values::size(&mut t.rows,i);
+        gen_run::close_row(&mut t,at);
+    }
+    let params = [row_type(),V,SIZE,V];
+    let c = open(&mut t.b,0,&params,BYTE);
+    let x = local(&mut t.b,b"x",0,row_type(),true);
+    let i = temp(&mut t.b,SIZE);
+    let out = temp(&mut t.b,BYTE);
+    let e = index(pl(x),i);
+    let_use(&mut t.b,c,x,cp(0));
+    check_index(&mut t.b,c,i,cp(1),pl(x));
+    lend(&mut t.b,pl(x));
+    call(&mut t.b,c,NOWHERE,1);
+    check_variant(&mut t.b,c,e,1);
+    let_load(&mut t.b,c,out,payload(e,1,0));
+    close_with(&mut t.b,c,cp(out));
+    let loan = [row_type(),W];
+    let d = open(&mut t.b,1,&loan,UNIT);
+    let a = temp(&mut t.b,maybe(BYTE));
+    let r = temp(&mut t.b,row_type());
+    let_some(&mut t.b,d,a,byte(3));
+    let two = [cp(a),cp(a)];
+    let_array(&mut t.b,d,r,&two);
+    assign(&mut t.b,d,pl(0),cp(r));
+    close(&mut t.b,d);
+    save(&mut t,b"index_kept",3)
+}
+
+// The ways to pass a variable.
+const LOOKS: u64 = 0;
+const LENDS: u64 = 1;
+const GIVES: u64 = 2;
+const COPIES: u64 = 3;
+fn pass(b: &mut Builder, how: u64, x: u64) uses alloc {
+    if how == LOOKS { look(&mut b,pl(x)); }
+    if how == LENDS { lend(&mut b,pl(x)); }
+    if how == GIVES { give(&mut b,x); }
+    if how == COPIES { same(&mut b,x); }
+}
+// Moves its parameter to a local, passes that to function 1 in one or two
+// ways, and drops it if it is still there.
+fn passes(b: &mut Builder, ty: u64, hows: &[u64], left: bool) uses alloc {
+    let params = [ty,V];
+    let c = open(&mut b,0,&params,UNIT);
+    let x = local(&mut b,b"x",0,ty,true);
+    let plain = ty == BYTE;
+    let_use(&mut b,c,x,if plain { cp(0) } else { mv(0) });
+    for i in 0usize..hows.len() { pass(&mut b,hows[i],x); }
+    call(&mut b,c,NOWHERE,1);
+    if !plain && left { drop_place(&mut b,c,pl(x)); }
+    close(&mut b,c);
+}
+fn mode_for(how: u64) -> u64 { if how == LOOKS { R } else if how == LENDS { W } else { V } }
+
+// Two arguments on one variable.
+const PAIRS: [u8; 102] = b"shared_shared shared_mut mut_shared mut_mut shared_moved moved_mut copied_mut mut_copied shared_copied";
+fn twice(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    let first = [LOOKS,LOOKS,LENDS,LENDS,LOOKS,GIVES,COPIES,LENDS,LOOKS];
+    let next = [LOOKS,LENDS,LOOKS,LENDS,GIVES,LENDS,LENDS,COPIES,COPIES];
+    let hows = [first[which as usize],next[which as usize]];
+    let ty = if which < 6 { cell() } else { BYTE };
+    if which < 6 { row_of_cells(&mut t,1); }
+    else {
+        let at = gen_run::open_row(&mut t);
+        small(&mut t.rows,3);
+        gen_run::close_row(&mut t,at);
+    }
+    passes(&mut t.b,ty,&hows,which != 4);
+    let params = [ty,mode_for(hows[0]),ty,mode_for(hows[1])];
+    let c = open(&mut t.b,1,&params,UNIT);
+    for i in 0usize..2 { if hows[i] == GIVES { drop_place(&mut t.b,c,pl(i as u64)); } }
+    close(&mut t.b,c);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&PAIRS,which,&mut name);
+    save(&mut t,&name,3)
+}
+
+// What a callee may do with its loan.
+const CALLEES: [u8; 91] = b"loan_emptied loan_moved loan_written shared_dropped shared_written shared_taken loan_shared";
+fn callee(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    row_of_cells(&mut t,1);
+    let shared = which >= 3 && which <= 5;
+    let hows = [if shared { LOOKS } else { LENDS }];
+    passes(&mut t.b,cell(),&hows,true);
+    let mode = mode_for(hows[0]);
+    let params = [cell(),mode];
+    if which < 5 {
+        let c = open(&mut t.b,1,&params,UNIT);
+        if which == 0 || which == 3 { drop_place(&mut t.b,c,pl(0)); }
+        if which == 1 {
+            let x = temp(&mut t.b,cell());
+            let_use(&mut t.b,c,x,mv(0));
+            assign(&mut t.b,c,pl(0),mv(x));
+        }
+        if which == 2 || which == 4 { assign(&mut t.b,c,deref(pl(0)),byte(9)); }
+        close(&mut t.b,c);
+    } else {
+        hand_on(&mut t.b,1,cell(),mode,which == 5);
+        let last = [cell(),if which == 5 { W } else { R }];
+        idle(&mut t.b,2,&last);
+    }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&CALLEES,which,&mut name);
+    save(&mut t,&name,if which < 5 { 3u64 } else { 4u64 })
+}
+
+// A lent variable has to be writable, whole and of the exact type.
+fn unfit(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut fixed = gen_run::batch(&folder,false);
+    row_of_cells(&mut fixed,1);
+    let params = [cell(),V];
+    let c = open(&mut fixed.b,0,&params,UNIT);
+    lend(&mut fixed.b,pl(0));
+    call(&mut fixed.b,c,NOWHERE,1);
+    drop_place(&mut fixed.b,c,pl(0));
+    close(&mut fixed.b,c);
+    let loan = [cell(),W];
+    idle(&mut fixed.b,1,&loan);
+    save(&mut fixed,b"fixed_lent",3)?;
+
+    let mut halves = gen_run::batch(&folder,false);
+    let at = gen_run::open_row(&mut halves);
+    gen_kinds::value(&mut halves.rows,K_PAIR,0,10);
+    gen_run::close_row(&mut halves,at);
+    let pair = gen_kinds::type_of(K_PAIR);
+    let owned = [pair,V];
+    let d = open(&mut halves.b,0,&owned,UNIT);
+    let x = local(&mut halves.b,b"x",0,pair,true);
+    let_use(&mut halves.b,d,x,mv(0));
+    drop_place(&mut halves.b,d,field(pl(x),0));
+    look(&mut halves.b,pl(x));
+    call(&mut halves.b,d,NOWHERE,1);
+    drop_place(&mut halves.b,d,field(pl(x),1));
+    close(&mut halves.b,d);
+    let seen = [pair,R];
+    idle(&mut halves.b,1,&seen);
+    save(&mut halves,b"half_lent",3)?;
+
+    let mut mixed = gen_run::batch(&folder,false);
+    row_of_cells(&mut mixed,1);
+    let hows = [LENDS];
+    passes(&mut mixed.b,cell(),&hows,true);
+    let shared = [cell(),R];
+    idle(&mut mixed.b,1,&shared);
+    save(&mut mixed,b"mode_mixed",3)
+}
+// The depth limit, with a loan in every activation.
+fn deep_loan(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,false);
+    row_of_flags(&mut t);
+    let params = [BOOL,V,cell(),V];
+    let c = open(&mut t.b,0,&params,cell());
+    let x = local(&mut t.b,b"x",0,cell(),true);
+    let_use(&mut t.b,c,x,mv(1));
+    same(&mut t.b,0);
+    lend(&mut t.b,pl(x));
+    call(&mut t.b,c,NOWHERE,1);
+    close_with(&mut t.b,c,mv(x));
+    let loan = [BOOL,V,cell(),W];
+    let d = open(&mut t.b,1,&loan,UNIT);
+    let yes = block(&mut t.b);
+    same(&mut t.b,0);
+    lend(&mut t.b,pl(1));
+    call(&mut t.b,yes,NOWHERE,1);
+    let no = block(&mut t.b);
+    assign(&mut t.b,d,deref(pl(1)),byte(5));
+    branch(&mut t.b,d,cp(0),yes,no);
+    close(&mut t.b,d);
+    save(&mut t,b"loan_deep",5)
+}
+
+pub fn roots(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    for which in 0u64..5 { around(&folder,which)?; }
+    kept_index(&folder)?;
+    for which in 0u64..9 { twice(&folder,which)?; }
+    for which in 0u64..7 { callee(&folder,which)?; }
+    unfit(&folder)?;
+    deep_loan(&folder)
+}

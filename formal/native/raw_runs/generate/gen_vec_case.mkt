@@ -1,0 +1,513 @@
+// Small programs, one per rule about vectors: the operations that need no
+// allocation, checks whose vector changes its length, and entry functions
+// that borrow from outside.
+use gen_case::R;
+use gen_case::V;
+use gen_case::W;
+use gen_case::close;
+use gen_case::close_with;
+use gen_case::idle;
+use gen_case::open;
+use gen_case::opt;
+use gen_case::save;
+use gen_case::wipe;
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::assign;
+use gen_core::block;
+use gen_core::branch;
+use gen_core::call;
+use gen_core::check_index;
+use gen_core::check_variant;
+use gen_core::cp;
+use gen_core::drop_place;
+use gen_core::give;
+use gen_core::index;
+use gen_core::lend;
+use gen_core::let_bin;
+use gen_core::let_len;
+use gen_core::let_load;
+use gen_core::let_use;
+use gen_core::local;
+use gen_core::look;
+use gen_core::mv;
+use gen_core::num;
+use gen_core::operate;
+use gen_core::pl;
+use gen_core::same;
+use gen_core::temp;
+use gen_core::value;
+use gen_run::Batch;
+use gen_slice_case::between;
+use gen_slice_case::content;
+use gen_slice_case::spot;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::UNIT;
+use gen_types::maybe;
+use gen_types::slice;
+use gen_types::vector;
+use gen_values::array_of;
+use gen_values::nothing;
+use gen_values::size;
+use gen_values::small;
+use gen_values::some_held;
+use gen_values::vector_of;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_LE;
+use core_ids::HEAPOP_MEMREPLACE;
+use core_ids::HEAPOP_MEMSWAP;
+use core_ids::HEAPOP_SLICESWAP;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECINSERT;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECPOP;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECREMOVE;
+use core_ids::HEAPOP_VECREVERSE;
+use core_ids::HEAPOP_VECSWAPREMOVE;
+use core_ids::HEAPOP_VECTRUNCATE;
+
+// ---- Parts -------------------------------------------------------------------
+
+fn cells() -> u64 { vector(opt()) }
+fn bytes() -> u64 { vector(BYTE) }
+
+pub fn length(b: &mut Builder, c: u64, p: Place) -> u64 uses alloc {
+    let n = temp(&mut b,SIZE);
+    let_len(&mut b,c,n,p);
+    n
+}
+// Whether the vector p has room for `more` elements of type t.
+pub fn room(b: &mut Builder, c: u64, t: u64, p: Place, more: u64) -> u64 uses alloc {
+    let n = length(&mut b,c,p);
+    let sum = temp(&mut b,SIZE);
+    let cap = temp(&mut b,SIZE);
+    let ok = temp(&mut b,BOOL);
+    let_bin(&mut b,c,sum,BINOP_ADD,cp(n),more);
+    look(&mut b,p);
+    operate(&mut b,c,cap,HEAPOP_VECCAPACITY,t);
+    let_bin(&mut b,c,ok,BINOP_LE,cp(sum),cp(cap));
+    ok
+}
+
+// ---- Rows --------------------------------------------------------------------
+
+// A vector of options from n on. Every third is empty.
+fn stock(t: &mut Batch, n: u64, len: usize, cap: usize) uses alloc {
+    vector_of(&mut t.rows,len,cap);
+    for k in 0u64..len as u64 { if k%3 == 2 { nothing(&mut t.rows); } else { some_held(&mut t.rows,n+k); } }
+}
+fn byte_vector(t: &mut Batch, n: u64, len: usize, cap: usize) uses alloc {
+    vector_of(&mut t.rows,len,cap);
+    for k in 0u64..len as u64 { small(&mut t.rows,n+k); }
+}
+// An array of options of which the second is empty.
+fn line(t: &mut Batch, n: u64, len: usize) uses alloc {
+    array_of(&mut t.rows,len);
+    for k in 0u64..len as u64 { if k == 1 { nothing(&mut t.rows); } else { some_held(&mut t.rows,n+k); } }
+}
+// Vectors of three and of one element with all pairs of sizes up to four.
+fn started(folder: &[u8]) -> Batch uses alloc {
+    let mut t = gen_run::batch(&folder,true);
+    for i in 0u64..5 {
+        for j in 0u64..5 {
+            let at = gen_run::open_row(&mut t);
+            stock(&mut t,10,3,3+(i%2) as usize);
+            stock(&mut t,20,1,1+(j%2) as usize);
+            some_held(&mut t.rows,30);
+            size(&mut t.rows,i);
+            size(&mut t.rows,j);
+            gen_run::close_row(&mut t,at);
+        }
+    }
+    t
+}
+
+// ---- One owner ---------------------------------------------------------------
+
+// Function 0 has two vectors of options, a spare element and two sizes.
+const A: u64 = 3;
+const B: u64 = 4;
+const X: u64 = 5;
+const Y: u64 = 6;
+const SPARE: u64 = 7;
+fn begin(b: &mut Builder) -> u64 uses alloc {
+    let params = [cells(),V,cells(),V,opt(),V,SIZE,V,SIZE,V];
+    let c = open(&mut b,0,&params,cells());
+    let x = local(&mut b,b"v",0,cells(),true);
+    let y = local(&mut b,b"w",0,cells(),true);
+    let spare = local(&mut b,b"x",0,opt(),true);
+    assert x == X && y == Y && spare == SPARE;
+    let_use(&mut b,c,X,mv(0));
+    let_use(&mut b,c,Y,mv(1));
+    let_use(&mut b,c,SPARE,mv(2));
+    c
+}
+// Returns the first vector, and drops what the program does not use.
+fn end(b: &mut Builder, c: u64, second_used: bool, spare_used: bool) uses alloc {
+    if !second_used { drop_place(&mut b,c,pl(Y)); }
+    if !spare_used { drop_place(&mut b,c,pl(SPARE)); }
+    close_with(&mut b,c,mv(X));
+}
+
+const OPERATIONS: [u8; 258] = b"push_checked push_blind push_moved insert_blind pop pop_lost remove_checked remove_other swap_remove_checked swap_remove_other truncate reverse reverse_range swap_blind replace exchange exchange_itself exchange_elements emptied overwritten kept moved_element";
+fn operation(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let e = opt();
+    let mut t = started(&folder);
+    let c = begin(&mut t.b);
+    if which == 0 {
+        let ok = room(&mut t.b,c,e,pl(X),num(1));
+        let yes = block(&mut t.b);
+        lend(&mut t.b,pl(X));
+        give(&mut t.b,SPARE);
+        operate(&mut t.b,yes,NOWHERE,HEAPOP_VECPUSH,e);
+        let no = block(&mut t.b);
+        drop_place(&mut t.b,no,pl(SPARE));
+        branch(&mut t.b,c,cp(ok),yes,no);
+    }
+    if which == 1 || which == 2 {
+        lend(&mut t.b,pl(X));
+        give(&mut t.b,SPARE);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECPUSH,e);
+    }
+    if which == 3 {
+        lend(&mut t.b,pl(X));
+        same(&mut t.b,A);
+        give(&mut t.b,SPARE);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECINSERT,e);
+    }
+    if which == 4 || which == 5 {
+        let r = temp(&mut t.b,maybe(e));
+        lend(&mut t.b,pl(X));
+        operate(&mut t.b,c,r,HEAPOP_VECPOP,e);
+        if which == 4 { drop_place(&mut t.b,c,pl(r)); }
+    }
+    if which >= 6 && which <= 9 {
+        let i = temp(&mut t.b,SIZE);
+        let r = temp(&mut t.b,e);
+        check_index(&mut t.b,c,i,cp(A),pl(if which%2 == 0 { X } else { Y }));
+        lend(&mut t.b,pl(X));
+        same(&mut t.b,i);
+        operate(&mut t.b,c,r,if which < 8 { HEAPOP_VECREMOVE } else { HEAPOP_VECSWAPREMOVE },e);
+        drop_place(&mut t.b,c,pl(r));
+    }
+    if which == 10 {
+        lend(&mut t.b,pl(X));
+        same(&mut t.b,A);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECTRUNCATE,e);
+    }
+    if which == 11 || which == 12 {
+        let mut p = pl(X);
+        if which == 12 { p = between(&mut t.b,c,pl(X),cp(A),cp(B)); }
+        lend(&mut t.b,p);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECREVERSE,e);
+    }
+    if which == 13 {
+        lend(&mut t.b,pl(X));
+        same(&mut t.b,A);
+        same(&mut t.b,B);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_SLICESWAP,e);
+    }
+    if which == 14 { replaced(&mut t.b,c); }
+    if which == 15 || which == 16 {
+        lend(&mut t.b,pl(X));
+        lend(&mut t.b,pl(if which == 15 { Y } else { X }));
+        operate(&mut t.b,c,NOWHERE,HEAPOP_MEMSWAP,cells());
+    }
+    if which == 17 {
+        let p = spot(&mut t.b,c,pl(X),cp(A));
+        let q = spot(&mut t.b,c,pl(X),cp(B));
+        lend(&mut t.b,p);
+        lend(&mut t.b,q);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_MEMSWAP,e);
+    }
+    if which == 18 || which == 19 {
+        let r = temp(&mut t.b,cells());
+        operate(&mut t.b,c,r,HEAPOP_VECNEW,e);
+        if which == 18 { drop_place(&mut t.b,c,pl(X)); }
+        assign(&mut t.b,c,pl(X),mv(r));
+    }
+    if which == 21 { let p = spot(&mut t.b,c,pl(X),cp(A)); drop_place(&mut t.b,c,p); }
+    end(&mut t.b,c,which == 14 || which == 20,which < 4 && which != 2);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&OPERATIONS,which,&mut name);
+    save(&mut t,&name,4)
+}
+// Puts the second vector in the place of the first, which is dropped.
+fn replaced(b: &mut Builder, c: u64) uses alloc {
+    let r = temp(&mut b,cells());
+    lend(&mut b,pl(X));
+    give(&mut b,Y);
+    operate(&mut b,c,r,HEAPOP_MEMREPLACE,cells());
+    drop_place(&mut b,c,pl(r));
+}
+fn extend(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,true);
+    for n in 0u64..5 {
+        let at = gen_run::open_row(&mut t);
+        byte_vector(&mut t,1,2,3);
+        byte_vector(&mut t,5,3,3);
+        size(&mut t.rows,n);
+        gen_run::close_row(&mut t,at);
+    }
+    let params = [bytes(),V,bytes(),V,SIZE,V];
+    let c = open(&mut t.b,0,&params,bytes());
+    let v = local(&mut t.b,b"v",0,bytes(),true);
+    let_use(&mut t.b,c,v,mv(0));
+    let part = between(&mut t.b,c,pl(1),num(0),cp(2));
+    lend(&mut t.b,pl(v));
+    look(&mut t.b,part);
+    operate(&mut t.b,c,NOWHERE,HEAPOP_VECEXTENDFROMSLICE,BYTE);
+    drop_place(&mut t.b,c,pl(1));
+    close_with(&mut t.b,c,mv(v));
+    save(&mut t,b"extend",4)
+}
+
+// ---- Checks that end ---------------------------------------------------------
+
+// Functions 1 to 3 shorten a vector, reverse a slice and look at a vector.
+fn callees(b: &mut Builder) uses alloc {
+    let first = [cells(),W,SIZE,V];
+    let c = open(&mut b,1,&first,UNIT);
+    lend(&mut b,pl(0));
+    same(&mut b,1);
+    operate(&mut b,c,NOWHERE,HEAPOP_VECTRUNCATE,opt());
+    close(&mut b,c);
+    let second = [slice(opt()),W];
+    let d = open(&mut b,2,&second,UNIT);
+    lend(&mut b,pl(0));
+    operate(&mut b,d,NOWHERE,HEAPOP_VECREVERSE,opt());
+    close(&mut b,d);
+    let third = [cells(),R];
+    idle(&mut b,3,&third);
+}
+// What happens between a check of the first vector and a use of the checked
+// part. The first four use up the second vector.
+const BETWEEN: [u8; 79] = b"another again same_again replaced shorter popped callee elements looked element";
+const USES: [u8; 15] = b"write read lent";
+fn stale(folder: &[u8], which: u64, how: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = started(&folder);
+    let c = begin(&mut t.b);
+    let i = temp(&mut t.b,SIZE);
+    check_index(&mut t.b,c,i,cp(A),pl(X));
+    let part = between(&mut t.b,c,pl(X),cp(A),num(3));
+    if which < 3 {
+        // The vector becomes another one, with or without a new check.
+        let mut again = 0u64;
+        if which > 0 { again = temp(&mut t.b,SIZE); }
+        drop_place(&mut t.b,c,pl(X));
+        assign(&mut t.b,c,pl(X),mv(Y));
+        if which > 0 { check_index(&mut t.b,c,again,if which == 1 { num(0) } else { cp(A) },pl(X)); }
+    }
+    if which == 3 { replaced(&mut t.b,c); }
+    if which == 4 {
+        lend(&mut t.b,pl(X));
+        same(&mut t.b,B);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECTRUNCATE,opt());
+    }
+    if which == 5 {
+        let r = temp(&mut t.b,maybe(opt()));
+        lend(&mut t.b,pl(X));
+        operate(&mut t.b,c,r,HEAPOP_VECPOP,opt());
+        drop_place(&mut t.b,c,pl(r));
+    }
+    if which == 6 { lend(&mut t.b,pl(X)); same(&mut t.b,B); call(&mut t.b,c,NOWHERE,1); }
+    if which == 7 { lend(&mut t.b,pl(X)); call(&mut t.b,c,NOWHERE,2); }
+    if which == 8 { look(&mut t.b,pl(X)); call(&mut t.b,c,NOWHERE,3); }
+    if which == 9 {
+        // The spare element is exchanged.
+        let p = spot(&mut t.b,c,pl(X),cp(B));
+        lend(&mut t.b,p);
+        lend(&mut t.b,pl(SPARE));
+        operate(&mut t.b,c,NOWHERE,HEAPOP_MEMSWAP,opt());
+    }
+    if how == 0 { wipe(&mut t.b,c,index(pl(X),i)); }
+    if how == 1 { check_variant(&mut t.b,c,index(pl(X),i),1); }
+    if how == 2 { lend(&mut t.b,part); call(&mut t.b,c,NOWHERE,2); }
+    end(&mut t.b,c,which < 4,false);
+    callees(&mut t.b);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put(&mut name,b"stale_");
+    core_types::put_word(&BETWEEN,which,&mut name);
+    core_types::put(&mut name,b"_");
+    core_types::put_word(&USES,how,&mut name);
+    save(&mut t,&name,4)
+}
+
+// The length of a vector inside an element that another index may name.
+const INNER: [u8; 58] = b"inner_kept inner_other inner_lent inner_looked inner_range";
+fn inside(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,true);
+    for i in 0u64..2 {
+        for j in 0u64..2 {
+            let at = gen_run::open_row(&mut t);
+            vector_of(&mut t.rows,2,2);
+            byte_vector(&mut t,0,3,3);
+            byte_vector(&mut t,0,3,3);
+            byte_vector(&mut t,0,1,1);
+            size(&mut t.rows,i);
+            size(&mut t.rows,j);
+            gen_run::close_row(&mut t,at);
+        }
+    }
+    let deep = vector(bytes());
+    let params = [deep,V,bytes(),V,SIZE,V,SIZE,V];
+    let c = open(&mut t.b,0,&params,BYTE);
+    let v = local(&mut t.b,b"v",0,deep,true);
+    let_use(&mut t.b,c,v,mv(0));
+    let p = spot(&mut t.b,c,pl(v),cp(2));
+    let q = spot(&mut t.b,c,pl(v),cp(3));
+    let e = spot(&mut t.b,c,p,num(2));
+    if which == 1 { drop_place(&mut t.b,c,q); assign(&mut t.b,c,q,mv(1)); }
+    if which == 2 { lend(&mut t.b,q); }
+    if which == 3 { look(&mut t.b,q); }
+    if which == 4 { let part = between(&mut t.b,c,pl(v),num(0),num(2)); lend(&mut t.b,part); }
+    if which > 1 { call(&mut t.b,c,NOWHERE,which-1); }
+    if which != 1 { drop_place(&mut t.b,c,pl(1)); }
+    let out = temp(&mut t.b,BYTE);
+    let_load(&mut t.b,c,out,e);
+    drop_place(&mut t.b,c,pl(v));
+    close_with(&mut t.b,c,cp(out));
+    if which > 1 {
+        let first = [bytes(),W];
+        let d = open(&mut t.b,1,&first,UNIT);
+        lend(&mut t.b,pl(0));
+        value(&mut t.b,num(0));
+        operate(&mut t.b,d,NOWHERE,HEAPOP_VECTRUNCATE,BYTE);
+        close(&mut t.b,d);
+        let second = [bytes(),R];
+        idle(&mut t.b,2,&second);
+        let third = [slice(bytes()),W];
+        let f = open(&mut t.b,3,&third,UNIT);
+        let one = spot(&mut t.b,f,pl(0),num(0));
+        lend(&mut t.b,one);
+        value(&mut t.b,num(0));
+        operate(&mut t.b,f,NOWHERE,HEAPOP_VECTRUNCATE,BYTE);
+        close(&mut t.b,f);
+    }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&INNER,which,&mut name);
+    save(&mut t,&name,4)
+}
+
+// ---- Entry functions that borrow ---------------------------------------------
+
+const OPTIONS: [u8; 97] = b"outside_exchanged outside_taken outside_emptied outside_moved outside_shared_dropped outside_read";
+fn options(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,true);
+    for k in 0usize..4 {
+        let at = gen_run::open_row(&mut t);
+        if k%2 == 0 { some_held(&mut t.rows,10); } else { nothing(&mut t.rows); }
+        if k < 2 { some_held(&mut t.rows,20); } else { nothing(&mut t.rows); }
+        gen_run::close_row(&mut t,at);
+    }
+    let params = [opt(),if which == 5 { R } else { W },opt(),if which == 0 { W } else if which == 1 { V } else { R }];
+    let ret = if which == 1 || which == 3 { opt() } else if which == 5 { BYTE } else { UNIT };
+    let c = open(&mut t.b,0,&params,ret);
+    if which == 0 {
+        lend(&mut t.b,pl(0));
+        lend(&mut t.b,pl(1));
+        operate(&mut t.b,c,NOWHERE,HEAPOP_MEMSWAP,opt());
+    }
+    if which == 1 {
+        let r = temp(&mut t.b,opt());
+        lend(&mut t.b,pl(0));
+        give(&mut t.b,1);
+        operate(&mut t.b,c,r,HEAPOP_MEMREPLACE,opt());
+        gen_core::give_back(&mut t.b,c,mv(r));
+    }
+    if which == 2 { drop_place(&mut t.b,c,pl(0)); }
+    if which == 3 { gen_core::give_back(&mut t.b,c,mv(0)); }
+    if which == 4 { drop_place(&mut t.b,c,pl(1)); }
+    if which == 5 {
+        let r = temp(&mut t.b,BYTE);
+        check_variant(&mut t.b,c,pl(0),1);
+        let_load(&mut t.b,c,r,content(pl(0)));
+        gen_core::give_back(&mut t.b,c,cp(r));
+    }
+    if ret == UNIT { gen_core::return_unit(&mut t.b,c); }
+    gen_core::finish(&mut t.b,c);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&OPTIONS,which,&mut name);
+    save(&mut t,&name,4)
+}
+
+// A slice from outside. The last two lend it twice to one call, as ranges
+// that may meet and whole.
+const LINES: [u8; 64] = b"outside_slice outside_slice_emptied outside_ranges outside_twice";
+fn lines(folder: &[u8], which: u64) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,true);
+    for i in 0u64..3 {
+        for j in 0u64..4 {
+            let at = gen_run::open_row(&mut t);
+            line(&mut t,10,3);
+            size(&mut t.rows,i);
+            size(&mut t.rows,j);
+            gen_run::close_row(&mut t,at);
+        }
+    }
+    let part = slice(opt());
+    let params = [part,W,SIZE,V,SIZE,V];
+    let c = open(&mut t.b,0,&params,UNIT);
+    if which == 0 {
+        let p = between(&mut t.b,c,pl(0),cp(1),cp(2));
+        lend(&mut t.b,p);
+        operate(&mut t.b,c,NOWHERE,HEAPOP_VECREVERSE,opt());
+        let q = spot(&mut t.b,c,pl(0),cp(1));
+        wipe(&mut t.b,c,q);
+    }
+    if which == 1 { let q = spot(&mut t.b,c,pl(0),cp(1)); drop_place(&mut t.b,c,q); }
+    if which == 2 {
+        let p = between(&mut t.b,c,pl(0),num(0),cp(1));
+        let q = between(&mut t.b,c,pl(0),cp(2),num(3));
+        lend(&mut t.b,p);
+        lend(&mut t.b,q);
+    }
+    if which == 3 { lend(&mut t.b,pl(0)); lend(&mut t.b,pl(0)); }
+    if which >= 2 { call(&mut t.b,c,NOWHERE,1); }
+    close(&mut t.b,c);
+    if which >= 2 {
+        let both = [part,W,part,W];
+        let d = open(&mut t.b,1,&both,UNIT);
+        for k in 0u64..2 { lend(&mut t.b,pl(k)); operate(&mut t.b,d,NOWHERE,HEAPOP_VECREVERSE,opt()); }
+        close(&mut t.b,d);
+    }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(&LINES,which,&mut name);
+    save(&mut t,&name,4)
+}
+fn outside_vector(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut t = gen_run::batch(&folder,true);
+    for n in 0u64..4 {
+        let at = gen_run::open_row(&mut t);
+        stock(&mut t,10,3,4);
+        line(&mut t,20,2);
+        size(&mut t.rows,n);
+        gen_run::close_row(&mut t,at);
+    }
+    let params = [cells(),W,slice(opt()),R,SIZE,V];
+    let c = open(&mut t.b,0,&params,UNIT);
+    lend(&mut t.b,pl(0));
+    same(&mut t.b,2);
+    operate(&mut t.b,c,NOWHERE,HEAPOP_VECTRUNCATE,opt());
+    let n = length(&mut t.b,c,pl(1));
+    lend(&mut t.b,pl(0));
+    same(&mut t.b,n);
+    operate(&mut t.b,c,NOWHERE,HEAPOP_VECTRUNCATE,opt());
+    close(&mut t.b,c);
+    save(&mut t,b"outside_vector",4)
+}
+
+pub fn vectors(folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    for which in 0u64..22 { operation(&folder,which)?; }
+    extend(&folder)?;
+    for which in 0u64..10 { for how in 0u64..3 { stale(&folder,which,how)?; } }
+    for which in 0u64..5 { inside(&folder,which)?; }
+    for which in 0u64..6 { options(&folder,which)?; }
+    for which in 0u64..4 { lines(&folder,which)?; }
+    outside_vector(&folder)
+}

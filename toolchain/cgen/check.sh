@@ -635,6 +635,63 @@ part_texts() {
         cc $strict $sanitized "$tmp/whole.c" -o "$tmp/program" && "$tmp/program" || fail "$label: a method cannot be called"
         held=$((held+1))
     done
+    # A function that clears its registers keeps its C export, a method too.
+    # The stored programs have no public function, so each one becomes public.
+    for change in '' 's/"clear_registers":true,//'; do
+        for name in 29:4main_ 30:4main3Key_; do
+            sed -e 's/"public":false/"public":true/g' -e "$change" "$tmp/reference/cleared_inline-${name%%:*}.core" > "$tmp/reference/changed.core"
+            text c changed --header --module main; made
+            for function in secret caller other; do counted 1 "_${name#*:}$function("; done
+        done
+    done
+    # A library has one header for both modes.
+    text c changed --header --release --module main
+    [ "$code" = 2 ] && [ ! -s "$tmp/c" ] || fail "a header takes a mode"; held=$((held+1))
+    sed 's/"public":false/"public":true/g' "$tmp/reference/rust_inline-1.core" > "$tmp/reference/open.core"
+    text c open --header --module main; made
+    for function in leaf guarded caller words; do counted 1 "makoto_x10_6367656e2d7465737473_4main_$function("; done
+    # In the forms of cleared_inline.rs each function but main clears its registers
+    # in turn. The attribute stands on its two lines and the header stays.
+    # marks FILE [ID]: with an ID the program whose function ID clears its registers,
+    # without one the functions that return a number, as ID.TYPE
+    marks() {
+        awk -v want="${2-}" '{
+            s = $0; id = 0
+            while ((k = index(s,",\"test\":")) > 0) {
+                piece = substr(s,1,k+7); s = substr(s,k+8)
+                if (want == "") {
+                    if (piece !~ /"body":null|"name":"main"[}]/ && match(piece,/"ret":[{]"Int":"[A-Za-z0-9]*"/)) {
+                        t = substr(piece,RSTART+14,RLENGTH-15)
+                        print id "." (t == "U8" ? "uint8_t" : t == "U32" ? "uint32_t" : t == "U64" || t == "Usize" ? "uint64_t" : t)
+                    }
+                } else {
+                    if (id == want) {
+                        p = 0
+                        while ((q = index(substr(piece,p+1),"\"decreases\":")) > 0) p += q
+                        piece = substr(piece,1,p-1) "\"clear_registers\":true," substr(piece,p)
+                    }
+                    printf "%s", piece
+                }
+                id++
+            }
+            if (want != "") print s
+        }' "$1"
+    }
+    clear='static __attribute__((noinline, disable_tail_calls, zero_call_used_regs("all"))) '
+    marked=0
+    for name in $(cd "$tmp/reference" && ls cleared_inline-?.core cleared_inline-1?.core cleared_inline-2[0-7].core mu-clear-scan.core); do
+        sed 's/"public":false/"public":true/g' "$tmp/reference/$name" > "$tmp/reference/open.core"
+        text open.h open --header --module main; made
+        for one in $(marks "$tmp/reference/open.core"); do
+            marks "$tmp/reference/open.core" "${one%%.*}" > "$tmp/reference/marked.core"
+            text c marked --library --release --module main; made
+            counted 2 "$clear${one#*.} mk_fn${one%%.*}("
+            text h marked --header --module main; made
+            cmp "$tmp/open.h" "$tmp/h" || fail "$name: another header"
+            marked=$((marked+1))
+        done
+    done
+    [ $marked = 38 ] || fail "$marked functions in the forms of cleared_inline.rs"
     # A literal outside its type is refused wherever it comes from.
     while read -r program type value other; do
         literals=$tmp/reference/$program.core

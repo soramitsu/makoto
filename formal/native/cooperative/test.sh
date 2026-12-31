@@ -1,8 +1,12 @@
 #!/bin/sh
-# The default controls use synthetic observations. Supply --archive DIR
+# The transcript controls use synthetic observations. The scheduler of this
+# checkout then has to give the recorded observations. Supply --archive DIR
 # to exercise every file in a real five-file scheduler packet as well.
+# COOPERATIVE_OBSERVER names a built observer. Without it the test builds one
+# with makoto-seed from MAKOTO_TOOLS or target/toolchain.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -42,6 +46,58 @@ for edit in '1d' '1s/^s/h/' '1s/^s/x/' '1s/ //'; do
 done
 reject "$bin" transcripts "$tmp" "$tmp" extra
 echo 'Checked 9,363 observations, seven changed answers, four invalid pairs and an extra argument.'
+
+# These are the digests that the pinned report has for the program and for
+# the transcript of the Rust interpreter, which Lean also gave.
+compiler=${MAKOTO_TOOLS:-$root/target/toolchain}/makoto-seed
+if [ -z "${COOPERATIVE_OBSERVER:-}" ]; then
+    test -x "$compiler" || { echo "missing Makoto compiler $compiler" >&2; exit 1; }
+    sh "$here/observer/build.sh" "$compiler" "$tmp/task-observer" >&2
+    COOPERATIVE_OBSERVER=$tmp/task-observer
+fi
+export COOPERATIVE_OBSERVER
+if command -v sha256sum >/dev/null 2>&1; then sum() { sha256sum; }; else sum() { shasum -a 256; }; fi
+sh "$here/observe.sh" "$tmp/run" >"$tmp/said"
+echo 'Makoto observer passed' | cmp - "$tmp/said"
+for name in tasks.json observed; do sum <"$tmp/run/$name" | cut -c1-64; done >"$tmp/said"
+cmp - "$tmp/said" <<'EOF'
+b95f799740364839f558b5f820a2f27ffb9374c45b223a6284a0ba8ce79c229a
+1ba83c119a8a3fc9911275e213490696c0f59a4dcbe1c7691578592b13d9c297
+EOF
+reject sh "$here/observe.sh" "$tmp/run"
+observe() { "$COOPERATIVE_OBSERVER" "$1" "$2" "$tmp/new"; }
+refuse() {
+    reject observe "$@"
+    if [ -e "$tmp/new" ]; then echo "The observer left a transcript for $*" >&2; exit 1; fi
+}
+tasks=$here/observer/tasks.json
+locks=$here/observer/lock.json
+for changed in "$tasks" "$locks"; do
+    sed 's/^{/{ /' "$changed" >"$tmp/spaced"
+    sed 's/"name":"main"/"name":"other"/g' "$changed" >"$tmp/renamed"
+    head -c 4000 "$changed" >"$tmp/short"
+    for file in spaced renamed short absent; do
+        if [ "$changed" = "$tasks" ]; then refuse "$tmp/$file" "$locks"; else refuse "$tasks" "$tmp/$file"; fi
+    done
+done
+refuse "$locks" "$tasks"
+reject "$COOPERATIVE_OBSERVER" "$tasks" "$locks" "$tmp/new" extra
+reject "$COOPERATIVE_OBSERVER" "$tasks" "$locks" "$tmp/run/observed"
+
+# The build opens three private declarations. It has to notice another form.
+mkdir -p "$tmp/tree/formal/native/cooperative" "$tmp/tree/toolchain"
+cp -R "$here/observer" "$tmp/tree/formal/native/cooperative/"
+for change in 's/^    random: u64,/    random: u32,/' 's/^fn finish_task(/pub fn finish_task(/' \
+        's/^fn reschedule(x/fn reschedule(y/'; do
+    rm -rf "$tmp/tree/toolchain/interp"
+    mkdir "$tmp/tree/toolchain/interp"
+    for name in int_sched int_exec; do
+        sed "$change" "$root/toolchain/interp/$name.mkt" >"$tmp/tree/toolchain/interp/$name.mkt"
+    done
+    reject sh "$tmp/tree/formal/native/cooperative/observer/build.sh" /bin/sh "$tmp/built"
+    grep -q 'is not in the form that the observer knows' "$tmp/err"
+done
+echo 'Matched the recorded transcript. Refused eleven observer calls, a used directory and three other interpreters.'
 [ "$#" -gt 0 ] || exit 0
 [ "$#" = 2 ] && [ "$1" = --archive ] || exit 1
 export S1_COOPERATIVE="$bin"

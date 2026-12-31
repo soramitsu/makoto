@@ -10,10 +10,8 @@ case "${1:-}" in
     --kamotsu) [[ $# == 2 && -n $2 ]] || { usage >&2; exit 2; }; compiler=$2 ;;
     -h|--help) usage; exit 0 ;;
     "") [[ $# == 0 ]] || { usage >&2; exit 2; }
-        (cd "$root" && cargo build --release --locked --offline -p kamotsu --bin kamotsu)
-        target=${CARGO_TARGET_DIR:-target}
-        if [[ $target != /* ]]; then target=$root/$target; fi
-        compiler=$target/release/kamotsu ;;
+        compiler=$(command -v "${KAMOTSU:-kamotsu}") ||
+            { echo "missing ${KAMOTSU:-kamotsu}, give --kamotsu PATH" >&2; exit 2; } ;;
     *) usage >&2; exit 2 ;;
 esac
 . "$data/build.sh"

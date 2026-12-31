@@ -98,9 +98,11 @@ No Rust, Cargo or interpreter is involved.
   of its own. The build stops when this list differs from the compiler's.
   For an example with `!=` the call compares the results only. It does
   not show that the contract rules out the refused value.
-* An accessor file can also restate a contract clause that the compiler
-  does not accept, with an equal one that it does accept. There is one such
-  clause, in [poly1305](access/poly1305.mkt).
+* An accessor file can also restate a comparison in a contract that the
+  compiler does not accept, with an equal one that it does accept, and it
+  states how often the comparison occurs. Only
+  [poly1305](access/poly1305.mkt) needs this, for a comparison of its five
+  words with zeros.
 * The peer drivers `shared`, `peer_bytes` and `relay` link code that can
   sign with BLS and open TLS connections. They need OpenSSL and `blst`,
   named by `OPENSSL_PREFIX` and `MAKOTO_BLST_PREFIX`. The comparisons do

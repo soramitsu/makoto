@@ -56,7 +56,8 @@ file() { # PATH TEXT
     case "$1" in */*) [ -d "${1%/*}" ] || mkdir -p "${1%/*}" ;; esac
     printf '%s\n' "$2" > "$1"
 }
-# A package. A module of `-` makes a program.
+# A package. A module of `-` makes a program. A library has one function, which
+# the specification policy refuses in `check`, or with bare=yes no item.
 package() { # DIRECTORY NAME MODULE [DEPENDENCY=PATH ...]
     dir=$1 name=$2 module=$3
     shift 3
@@ -75,6 +76,7 @@ package() { # DIRECTORY NAME MODULE [DEPENDENCY=PATH ...]
         done
     } > "$dir/Kamotsu.toml"
     if [ "$module" = - ]; then printf 'fn main() {}\n' > "$dir/src/main.mkt"
+    elif [ -n "${bare:-}" ]; then printf '// %s\n' "$module" > "$dir/src/$module.mkt"
     else printf 'pub fn value() -> u8 { 12 }\n' > "$dir/src/$module.mkt"; fi
 }
 diamond() { # DIRECTORY MODULE_OF_APP

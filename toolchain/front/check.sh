@@ -15,7 +15,9 @@
 # than that revision: its text and the names are those of lapsed_check and its
 # test in crates/makoto-front. cases_tests.txt has the programs of the tests in
 # crates/makoto-front that no other file has, named after them. Each answer
-# has the outcome that its test asserts. The form of the files is described in
+# has the outcome that its test asserts. `core *` stands where a standard
+# module differs from that revision. cases_data.txt is tests/data_02.mkt, which
+# is also changed by `mutants`. The form of the files is described in
 # fr_test_main.mkt. packages.txt gives the number of sources and the
 # digest that the same revision printed for packages of this repository.
 # runs.txt holds what those tests assert about runs of accepted cases.
@@ -142,7 +144,7 @@ part_mutants() {
 # runs.txt: requests to toolchain/interp/cases.mkt, with `case NAME` for a
 # stored case in the place of its program. A line `change TEXT` and a line
 # `to TEXT` after it damage the Core first, as a test does before it calls the
-# validator.
+# validator. A change to the same text only asks that the text is there.
 part_runs() {
     awk '/^case / { print $2 }' "$here/runs.txt" > "$tmp/names"
     awk 'NR == FNR { wanted[$1] = 1; next } /^# / { on = $2 in wanted } on' "$tmp/names" "$here"/cases*.txt > "$tmp/wanted"

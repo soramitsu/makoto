@@ -47,8 +47,16 @@ given the additional storage, budget and field conditions.
 [FySound](meta/invert-f-sound.goal) constructs a decoder from the
 arena history through the end of the command loop. It uses that
 decoder to replay all eleven registrations and to interpret the
-plain or certificate result. This still requires a trace of the
-parser, synthesis and command operations.
+plain or certificate result. [GzSound](meta/invert-g-sound.goal)
+lets each registration use the already installed rules during
+synthesis. [HzSound](meta/invert-h-sound.goal) obtains the sort
+observations at all eleven registrations from projected executions
+of `sort_of` and the covered paths through `head`. This still requires
+traces of the parser, synthesis and command operations.
+[HzComputed](meta/invert-h-computed.goal) constructs a direct sort
+return and an immediate cache hit. It types the original term and
+proves membership at the level returned by both calls, given the
+preceding inference and the input invariants.
 [CyHit](meta/invert-c-hit.goal) handles a nonempty
 cache on any live syntax row with the cache invariant.
 Both readers reconstruct name tables from traces of writes and
@@ -72,7 +80,7 @@ seed or builds one from the pinned snapshot. [The tests](../../examples/learn-re
 translate selected source and the generated `dependent.c`, combine the
 derivations in dependency order and supply a separate sequence of
 required conclusions. The driver uses the same translation unit for
-the executable and all eight C readers. No theorem
+the executable and all nine C readers. No theorem
 archive, Lean toolchain, learner, network, package profile or Ofuda is
 involved. `check.sh native` separately checks the number theory library
 with the production checker. A pass there does not discharge a soundness
@@ -86,7 +94,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,041 theorems and 1,851 required conclusions on identical
+each checked 3,086 theorems and 1,896 required conclusions on identical
 inputs. Each extension replayed all the derivations and goals.
 The independent checker was rebuilt at the instruction projection
 stage to reduce the cost of term lookup.
@@ -156,6 +164,16 @@ stage to reduce the cost of term lookup.
 | Registered primitive inference and immediate reuse | 3,037 | 1,847 | 6 |
 | Final decoder and both command modes | 3,041 | 1,851 | 8 |
 | Changes to the required primitive and command results | — | — | 4 |
+| Access to the incoming rule vector during synthesis | 3,047 | 1,857 | 8 |
+| Carrying that prefix through the main callback | 3,050 | 1,860 | 5 |
+| Head guard, memo test, store and sort inspection | 3,060 | 1,870 | 13 |
+| Projecting the generated head and sort operations | 3,064 | 1,874 | 54 |
+| From successful sort execution to the head observation | 3,067 | 1,877 | 10 |
+| Sort executions at all eleven registrations | 3,070 | 1,880 | 7 |
+| Constructing individual head and sort operations | 3,076 | 1,886 | 12 |
+| Direct sort return, immediate reuse and decoded reduction | 3,081 | 1,891 | 11 |
+| Typing and membership at the returned level | 3,086 | 1,896 | 10 |
+| Changes to the required payload, mode results, typing and membership | — | — | 5 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -230,7 +248,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 1,273 refusal cases. The table counts each case once.
+The driver has 1,408 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -278,6 +296,25 @@ Four additional tests kept all proofs intact on the full
 final arena with its initial arena and exchanged the certificate's
 two stop positions in `FySound`.
 
+The rule prefix stages added eight proof and goal pairs. Both builds
+replayed each complete input and checked 13 further mutations with
+their dependencies. These include reading one rule past the incoming
+count, presenting the output vector as the input, using the ninth
+prefix at call eleven, and exchanging the last two calls. These
+stages produced a 4,198,993-byte input.
+
+The head and sort stages added 36 theorems in 34 proof and goal pairs. Both builds
+replayed the complete positive input at each stage. The 72 proof
+mutations ran with the affected files and their dependencies.
+Of 45 edits to generated C, [headread](headread.mkt) refused 35.
+The other ten each changed a projected operand and the checker
+rejected each at `HzCode` on the full projection-stage input.
+Five edits kept every proof intact on the 4,315,199-byte input.
+They changed the returned level in `HzRun`, the plain endpoint and
+certificate boundaries in `HzSound`, and the argument order of typing
+and membership in `HzComputed`. The driver runs all controls against
+the current assembly when invoked from scratch.
+
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
 200,000,000-unit replay budget at `IcDecoded`. Each collision costs
 a probe. With 524,287 buckets the same input consumed 58,645,406
@@ -310,9 +347,13 @@ For the generated entry tests the seed was rebuilt from
 `01acac01da1f467ea198b605ca5765cbaafd47ecdefd652a99fc7001f84aa2a9`.
 Both seeds produced identical C for the versions of `meta.mkt` and
 `kernel.mkt` used at that stage. The term-table rebuild used the
-second seed. The staged runs used the driver to assemble the new
-proof sections on the verified prefixes and checked that the final
-inputs matched across both builds.
+second seed. For the head and sort tests, a fresh build of the
+second seed reproduced the earlier `dependent.c` byte for byte.
+The installed seed produced different unrelated runtime helpers
+but the same ten `headread` definitions. The staged runs used the
+driver to assemble the new proof sections on the verified prefixes.
+Reassembling with all the readers reproduced the same final input
+in both builds.
 The driver checks the snapshot when there is no existing seed executable.
 The digest identifies the bootstrap input. The HOL checker still reads
 and verifies every derivation.
@@ -337,7 +378,7 @@ declarations and 49 required conclusions.
 
 | Path | Main checked conclusion | Input still required |
 | --- | --- | --- |
-| Small, both modes | [FySound](meta/invert-f-sound.goal) supplies the decoder, installed rules, initial cache reachability and final bucket validity for the two branches below. | A successful `HkMain` with the [registration trace](meta/invert-f-loaded.proof), a subsequent arena log and the [command trace](meta/invert-f-visible.proof) for each decoder satisfying the reconstructed conditions. |
+| Small, both modes | [HzSound](meta/invert-h-sound.goal) supplies the decoder, installed rules, initial cache reachability and final bucket validity for the two branches below. | A successful `HkMain` with the [registration trace](meta/invert-h-adapt.proof), a subsequent arena log and the [command trace](meta/invert-f-visible.proof) for each decoder satisfying the reconstructed conditions. |
 | Small, plain | [IlSound](meta/loader-sound.goal) gives the installed rules and uses [IaSound](meta/driver-start.goal), [DxSound](meta/driver-sound.goal), [NuSound](meta/reader-entry.goal) and [OuSound](meta/plain-run.goal) for the command results. | A zero return in [HkMain](meta/host-main.proof) with [IlStartup](meta/loader-startup.proof) and [DxCall](meta/driver-call.proof) in the successful callback, command traces and compact layout and decoding laws. A stream may have no check commands. |
 | Small, certificate | [IlSound](meta/loader-sound.goal) also recovers exactly one argument after the program name, its four bytes, source intervals, typing and membership for every request via [CeProject](meta/cert-route.goal) and [PySound](meta/prefix-sound.goal). | The same entry and representation premises, including traces of inference, head reduction and checking. |
 | Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
@@ -374,6 +415,12 @@ It does not establish the behavior of the skipped arms.
 the field accessors, reservation and push helpers. It projects the
 three comparisons and eight pushed operands into `ErGate` and `ErStore`.
 The other operations in the body are checked syntactically.
+[headread.mkt](headread.mkt) checks the generated guard, memo test
+and reload, field reads, dispatch, bounds tests, direct store and
+return of `head`, along with `sort_of` and the relevant helpers.
+It checks the delimiters and lexical restrictions of the two
+recursive arms. Their bodies are opaque. [HzCode](meta/invert-h-code.goal)
+connects the ten projected operands to the commands used in the proofs.
 The [shared matcher](cpattern.mkt) binds numbered temporaries,
 record and storage names, and the identities of `run` and `skip` across
 their declarations, definitions and calls. It checks the generated
@@ -945,17 +992,69 @@ the selector and decidable equality on the entire index carrier
 cache. These results do not show that production C supplies these
 representations or executes the projected commands.
 
-The parser and synthesis premises in `FxRead` and `FxTest` still
+### Rules available during registration
+
+The intermediate premise `FxTest` has no incoming rule count.
+Justifying its lookups using the completed table would be circular.
+[GzRead and GzFirst](meta/invert-g-before.goal) start with the
+empty vector and derive [IgDuring](meta/invert-lookup.goal) for
+the prefix reached so far. [GzTest](meta/invert-g-probe.goal) uses
+the decoder equations before parsing and the corresponding load to
+give synthesis access to this prefix. [GzDirect](meta/invert-g-direct.goal)
+uses the incoming vector and count, even if the push reallocates
+the vector. [GzStep](meta/invert-g-step.goal) extends the invariant
+only after replaying the current call. [GzSequence](meta/invert-g-sequence.goal)
+and [GzBatch](meta/invert-g-batch.goal) prove this for all eleven
+literals. [GzSound](meta/invert-g-sound.goal) uses the resulting
+registration proof in the `FySound` callback.
+
+The parser and synthesis premises in `FxRead` and `GzProbe` still
 require a successful `IlParse` and an `MmInfer` in the full initial
-signature under the reconstructed preconditions. `FxTest` has no
-incoming rule count. Justifying its lookups using the completed
-table would be circular. Use the earlier vector and its proved
-prefix as in [IgDuring](meta/invert-lookup.goal). The `FyCall` premise
+signature under the reconstructed preconditions. The prefix theorem
+justifies lookups given their `IlLookup` and load witnesses. The
+implementation must still supply those witnesses. The `FyCall` premise
 requires a stop scan and the numeric loop trace under the decoder,
 load, reachability and rule-table conditions. Its wrapper provides
 the table, but `DxTrace` has no rule-vector argument. Connecting
 each executed lookup to the same vector and constructing the
 recursive traces remain open.
+
+### Head reduction and level returned by sort_of
+
+[HzRun](meta/invert-h-run.goal) inverts a successful projected
+execution. It recovers the one-unit charge, the zero loose field,
+the [memo hit or store](meta/invert-f-stop.proof), and the sort
+tag and level of the returned handle in the **output** heap.
+[HzReady](meta/invert-h-probe.proof) requires a syntax key on a hit.
+On a miss it requires a SORT input and preservation of the bucket
+vector across the store. A SORT cannot select LET or APP under
+the [tag representation](meta/invert-h-tags.goal). The proof
+makes no assumption about what those recursive arms would return.
+[HzRegister](meta/invert-h-register.goal) derives the two observations
+needed by `GzCall` from this trace. [HzAdapt](meta/invert-h-adapt.goal)
+carries the stride through all eleven calls before [HzSound](meta/invert-h-sound.goal)
+uses the result in the main callback.
+
+[HzReduced](meta/invert-h-reduced.goal) uses the decoder, reachability,
+link and sort representation premises to prove reduction to the sort
+at the returned level. [HzTyped](meta/invert-h-typed.goal) combines
+this with inference for the original term. The typing and set
+membership conclusions use the term decoded **before** inference.
+They use the same foundational assumptions as [IlTyped](meta/loader-kind.goal).
+
+[HzComputed](meta/invert-h-computed.goal) starts with an inference
+whose result is a nonzero closed SORT with an empty head memo.
+[HzFit](meta/invert-h-fit.goal) derives space for the reads from
+liveness and arena bounds. [HzTwice](meta/invert-h-twice.goal)
+constructs both calls for any remaining natural budget `n` with
+`n + 2` representable. The first writes the handle to offset five.
+The second reads it from that heap. Both return the original first
+field. [HzDecode](meta/invert-h-decode.goal) establishes the decoder
+equations after the write. This local theorem observes a constant
+auxiliary vector and makes no claim about bucket storage. Registration
+uses the real bucket observation and still needs its preservation.
+Neither result derives the preceding inference from the execution
+of `synth` or treats generated C as an execution trace.
 
 ### Buffered input and command processing
 
@@ -1476,13 +1575,15 @@ is still open. These local lemmas do not assert that a complete
 
 ## Open implementation obligations
 
-1. Construct `HkMain` with the [FySound callback](meta/invert-f-sound.goal),
+1. Construct `HkMain` with the [HzSound callback](meta/invert-h-sound.goal),
    `NgRun` and `MaAccepted` from
    successful executions. Connect the C projections to execution under
    the stated host contracts. Derive `DgScan`, `DgLoop`, `DdCycle`,
-   `IaInit` and `FxCall`, including vector writes, allocation,
-   arithmetic, the parser and synthesis logs, the head branches and the
-   joint input buffer and sort setup. Connect `IcBefore` and `IcLater`
+   `IaInit` and `HzCall`, including vector writes, allocation,
+   arithmetic, the parser and synthesis logs, the projected `sort_of`
+   execution and `HzReady` at each call. Cover the recursive `head`
+   branches and the joint input buffer and sort setup. Connect
+   `IcBefore` and `IcLater`
    to the executed vector and syntax arena reads. Derive the projected
    `CpSynth` execution from the production C for the covered branches
    and extend coverage to the recursive arms. Establish `DzArena`,

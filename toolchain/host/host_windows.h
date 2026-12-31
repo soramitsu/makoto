@@ -6,16 +6,14 @@
 //
 // Results use '/' in paths. Every call returns the errno numbers of Linux.
 //
-// Three things differ from POSIX because Windows does not have them:
+// Two things differ from POSIX because Windows does not have them:
 // - Permission bits. A file is 0644, or 0755 with the stream that marks an
 //   executable source, and a directory is 0755. Other bits are ignored.
-// - Locks on directories. LockFileEx takes files only, so they are refused
-//   and the caller locks a file, as sys_open_in does.
 // - Symbolic links. None is made. Every reparse point counts as a link.
 #ifdef M_TASK_PERMITS
 #error "host_windows.h requires a single-threaded program"
 #endif
-#ifdef _WINDOWS_
+#if defined(_WINDOWS_) && !defined(MAKOTO_WINDOWS_LAYOUT)
 #error "host_windows.h declares the Windows calls itself"
 #endif
 #include <posix.h>
@@ -51,6 +49,7 @@ typedef struct {
 } win_system;
 typedef struct { win_dword size, major, minor, build, platform; win_char pack[128]; } win_version;
 _Static_assert(offsetof(win_target, name) == 20 && sizeof(win_startup) == 112, "Windows layout");
+#ifndef MAKOTO_WINDOWS_LAYOUT  // layout_test.c wants the types alone
 
 WIN_CALL win_long NtSetInformationFile(win_handle, win_io *, void *, win_dword, int);
 WIN_CALL win_long RtlGetVersion(win_version *);
@@ -86,10 +85,13 @@ WIN_CALL int GetExitCodeProcess(win_handle, win_dword *);
 WIN_CALL int TerminateProcess(win_handle, unsigned);
 WIN_CALL void GetSystemInfo(win_system *);
 WIN_CALL win_dword FormatMessageW(win_dword, const void *, win_dword, win_dword, win_char *, win_dword, void *);
-// The Universal C Runtime, whose streams the runtime uses.
+// The Universal C Runtime, whose streams the runtime uses. <stdio.h> has
+// _fileno and _fdopen there.
+#ifdef MAKOTO_WINDOWS_STAND_IN
 int _fileno(FILE *);
-intptr_t _get_osfhandle(int);
 FILE *_fdopen(int, const char *);
+#endif
+intptr_t _get_osfhandle(int);
 int _close(int);
 
 static size_t win_length(const win_char *text) {
@@ -954,3 +956,4 @@ m_i64 HOST_MESSAGE(m_i64 code, m_bytes out) {
     while (n && (text[n - 1] == '\r' || text[n - 1] == '\n' || text[n - 1] == ' ')) n--;
     return n ? win_put(out, text, n) : win_copy(out, "Unknown error", 13);
 }
+#endif

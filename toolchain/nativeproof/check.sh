@@ -1,8 +1,8 @@
 #!/bin/sh
 # Check the replay of native evidence.
 #   check.sh COMPILER [PART ...]
-# The parts are kernel, programs, cases, replay, refused, open, changed and search. All of
-# them run by default. Set KEEP to a directory to keep the programs between runs, and
+# The parts are kernel, programs, cases, replay, releases, refused, open, changed and search.
+# All of them run by default. Set KEEP to a directory to keep the programs between runs, and
 # OPTIMIZE for their C compiler flags.
 #
 # evidence/NAME.txt holds what the reference archived for a release of NAME:
@@ -14,7 +14,7 @@
 set -eu
 compiler=${1:?usage: check.sh COMPILER [PART ...]}
 shift
-[ "$#" -gt 0 ] || set -- kernel programs cases replay refused open changed search
+[ "$#" -gt 0 ] || set -- kernel programs cases replay releases refused open changed search
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 here=$root/toolchain/nativeproof
 cores=$root/crates/makoto-core/tests/golden
@@ -79,19 +79,7 @@ core_of() {
 # tests, whose manifest names makoto-linear/5, and of five packages with
 # contract cases and models.
 part_replay() {
-    total=0
-    while read -r name count rules closed; do
-        core_of "$name"
-        "$bin/native-proof" --rules="$rules" $closed "$audited" "$here/evidence/$name.txt" "$own" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "$name is refused"; }
-        [ "$(cat "$tmp/out")" = "$count obligations, $count accepted, 0 refused, 0 of them without a verdict" ] || { cat "$tmp/out" >&2; fail "$name: wrong totals"; }
-        "$bin/native-proof" --rules="$rules" $closed --expected "$audited" "$here/evidence/$name.txt" "$own" | sed 's/,"translation":.*//' > "$tmp/expected"
-        # The components come between the base and the goal, and the mark of
-        # a preparation between the identity and the profile. The receipt of a
-        # closed test has a profile of its own.
-        sed '1d; s/,"components":\[[^]]*\]//; s/,"translation":.*//; s/,"prepared":true//; s/"makoto-linear\/5","test_reduction".*/"makoto-linear\/4"/; s/"makoto-linear\/4-[a-z-]*\/1"/"makoto-linear\/4"/' "$here/evidence/$name.txt" | cmp - "$tmp/expected" || fail "$name: the bindings differ"
-        total=$((total+count))
-        echo "nativeproof: $name has $count accepted obligations"
-    done <<LIST
+    replayed <<LIST
 transfer 28 1
 fill 54 1
 search 53 1
@@ -109,6 +97,40 @@ widecases 39 2
 widerel 31 2
 LIST
     [ "$total" = 445 ] || fail "$total obligations instead of 445"
+}
+
+# The releases of examples/0.2/router, split and sorted: record cases, record sequences,
+# closed constructors, guarded data and contiguous ranges. They take longer.
+part_releases() {
+    for name in router split sorted; do
+        gzip -dc "$here/evidence/$name.txt.gz" > "$tmp/$name.txt"
+        gzip -dc "$here/evidence/$name.core.json.gz" > "$tmp/$name.core.json"
+    done
+    replayed <<LIST
+router 101 2
+split 394 2
+sorted 907 2
+LIST
+    [ "$total" = 1402 ] || fail "$total obligations instead of 1402"
+}
+
+# replayed: every obligation of the packages in the list is accepted with the evidence of
+# the reference, and has the same bindings.
+replayed() {
+    total=0
+    while read -r name count rules closed; do
+        evidence=$here/evidence/$name.txt
+        if [ -f "$tmp/$name.core.json" ]; then own=$tmp/$name.core.json evidence=$tmp/$name.txt; else core_of "$name"; fi
+        "$bin/native-proof" --rules="$rules" $closed "$audited" "$evidence" "$own" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "$name is refused"; }
+        [ "$(cat "$tmp/out")" = "$count obligations, $count accepted, 0 refused, 0 of them without a verdict" ] || { cat "$tmp/out" >&2; fail "$name: wrong totals"; }
+        "$bin/native-proof" --rules="$rules" $closed --expected "$audited" "$evidence" "$own" | sed 's/,"translation":.*//' > "$tmp/expected"
+        # The components come between the base and the goal, and the mark of
+        # a preparation between the identity and the profile. The receipt of a
+        # closed test has a profile of its own.
+        sed '1d; s/,"components":\[[^]]*\]//; s/,"translation":.*//; s/,"prepared":true//; s/"makoto-linear\/5","test_reduction".*/"makoto-linear\/4"/; s/"makoto-linear\/4-[a-z-]*\/1"/"makoto-linear\/4"/' "$evidence" | cmp - "$tmp/expected" || fail "$name: the bindings differ"
+        total=$((total+count))
+        echo "nativeproof: $name has $count accepted obligations"
+    done
 }
 
 refusals=0
@@ -464,7 +486,7 @@ s/\(\[[0,]*\)[1-9][0-9]*\([],]\)/\10\2/; t a'; do
     done
 }
 
-# searches.txt names one goal of programs/ for each profile and translation that the
+# searches.txt names one goal of programs/ or evidence/ for each profile and translation that the
 # reference used there. The search of toolchain/nativesearch has to find its evidence for
 # them, byte for byte, which only a replay by this checker lets out.
 part_search() {
@@ -473,9 +495,12 @@ part_search() {
     n=0
     while read -r name rules id; do
         base=$name
-        package_core
-        "$bin/native-search" --rules="$rules" --id="$id" "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2> "$tmp/err" || { cat "$tmp/out" "$tmp/err" >&2; fail "search: $name: $id stays open"; }
-        grep -F "\"id\":\"$id\"" "$src/$name.txt" > "$tmp/one" || fail "search: $name has no evidence for $id"
+        case "$name" in
+            evidence/*) core_of "${name#evidence/}"; evidence=$here/$name.txt ;;
+            *) package_core; own=$tmp/core evidence=$src/$name.txt ;;
+        esac
+        "$bin/native-search" --rules="$rules" --id="$id" "$audited" "$evidence" "$own" > "$tmp/out" 2> "$tmp/err" || { cat "$tmp/out" "$tmp/err" >&2; fail "search: $name: $id stays open"; }
+        grep -F "\"id\":\"$id\"" "$evidence" > "$tmp/one" || fail "search: $name has no evidence for $id"
         cmp -s "$tmp/one" "$tmp/out" || { cut -c1-600 "$tmp/one" "$tmp/out" >&2; fail "search: $name: other evidence for $id"; }
         n=$((n+1))
     done < "$src/searches.txt"
@@ -485,7 +510,7 @@ part_search() {
 
 for part do
     case "$part" in
-        kernel|programs|cases|replay|refused|open|changed|search) "part_$part" ;;
+        kernel|programs|cases|replay|releases|refused|open|changed|search) "part_$part" ;;
         *) fail "unknown part $part" ;;
     esac
 done

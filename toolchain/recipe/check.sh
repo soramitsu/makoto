@@ -1,14 +1,20 @@
 #!/bin/sh
 # Check the native recipes.
 #   check.sh [COMPILER]              (default target/toolchain/makoto-seed)
+#   check.sh --keep DIRECTORY [COMPILER]
+#                                    leaves its programs in a new directory
 #   check.sh --built PROGRAM TESTS [PART ...]
-#                                    with programs that were built before
+#                                    with the programs of such a directory
 #
+# The module tests use stand-ins for the tools of Linux, macOS and Windows.
+# They are built from copies of three modules (placed.sh) that look for the
+# fixed places of those systems below one directory, which TESTS.root names.
 # The unit, screen and provider cases run on every host. Identities and
-# builds need macOS with Xcode in /Applications. cases/plain.c and
-# cases/files.c are C that the Rust compiler of revision 48cecfbf wrote, and
-# the digests in reference() are of the programs it built from them. They
-# hold for one version of the Apple tools, which the recipe digest names.
+# builds need macOS with Xcode in /Applications. cases/copies.c is C from a
+# test of the Rust recipe. The other cases are C that the Rust compiler of
+# revision 48cecfbf wrote, and the digests in reference() are of the programs
+# it built from them. They hold for one version of the Apple tools, which the
+# recipe digest names.
 set -eu
 export LC_ALL=C
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
@@ -25,23 +31,40 @@ if [ "${1:-}" = --built ]; then
     tests=$3
     shift 3
 else
+    made=$tmp
+    if [ "${1:-}" = --keep ]; then
+        mkdir "$2"
+        made=$(CDPATH='' cd "$2" && pwd -P)
+        shift 2
+    fi
     compiler=${1:-target/toolchain/makoto-seed}
     [ "$#" -eq 0 ] || shift
-    program=$tmp/native-recipe
-    tests=$tmp/tests
+    program=$made/native-recipe
+    tests=$made/tests
+    printf '%s\n' "$made/stand-ins" > "$tests.root"
+    mkdir "$tmp/placed"
+    placed() { name=$1; shift; sh toolchain/recipe/placed.sh "toolchain/recipe/$name.mkt" "$made/stand-ins" "$@" > "$tmp/placed/$name.mkt"; }
+    placed rc_linux usr lib lib64 etc
+    placed rc_macos Applications
+    placed rc_host opt usr
     modules=toolchain/base/diag
     for name in number json text names value toml digest semver codes schema report manifest files sources policy lock; do
         modules="$modules toolchain/certify/cert_$name"
     done
     modules="$modules toolchain/sources/src_toml toolchain/sources/src_object toolchain/cgen/cg_text toolchain/cgen/cg_files"
-    for name in target archive base screen units host provider macos elf linux pe win_services win_provider win_tools windows native kept archive_test elf_test pe_test windows_test; do
-        modules="$modules toolchain/recipe/rc_$name"
+    own= copies=
+    for name in target archive base screen units host provider macos elf linux pe win_services win_provider win_tools windows native kept; do
+        own="$own toolchain/recipe/rc_$name"
+        if [ -f "$tmp/placed/rc_$name.mkt" ]; then copies="$copies $tmp/placed/rc_$name"; else copies="$copies toolchain/recipe/rc_$name"; fi
     done
+    for name in archive elf pe stand_in screen windows linux host macos kept; do copies="$copies toolchain/recipe/rc_${name}_test"; done
     sh toolchain/recipe/archive.sh "$tmp/archive" toolchain/recipe/main.mkt
-    # The module names have no spaces.
-    sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$program" --tests "$tests" --embed "$tmp/archive" \
-        --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer binary64 json byte_writer float_shortest" \
-        -- $modules
+    standard="bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer binary64 json byte_writer float_shortest"
+    # The module names have no spaces. Nor has the temporary directory of the
+    # copies, which placed.sh checked.
+    sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$tmp/placed-recipe" --tests "$tests" --embed "$tmp/archive" --std "$standard" -- $modules $copies & building=$!
+    sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$program" --embed "$tmp/archive" --std "$standard" -- $modules $own
+    wait "$building"
 fi
 
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
@@ -82,7 +105,7 @@ EOF
 
 # C that a build accepts from its caller. `printf` spells each case.
 part_screen() {
-    for name in plain files; do "$program" screen < "$cases/$name.c" || fail "$name.c was refused"; done
+    for name in plain files wide atomics tasks copies; do "$program" screen < "$cases/$name.c" || fail "$name.c was refused"; done
     n=0
     while IFS= read -r text; do
         n=$((n+1))
@@ -127,6 +150,32 @@ int x;\r\n
 static inline __attribute__((always_inline)) __attribute__((weak)) int f(void) { return 1; }\n
 EOF
     same 22 "$n" "refused texts"
+}
+
+# The import lists of the Windows runtime as they are shipped. The module
+# tests read stand-ins for them.
+part_windows_lists() {
+    lists=crates/makoto-cgen/src/recipe/windows
+    names() { tr -d '\r' < "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+    dll() { names "$1" | sed -n 's/^LIBRARY //p'; }
+    # only FUNCTION DLL : this library lists it and no other does.
+    only() {
+        found=
+        for list in "$lists"/*.def; do if names "$list" | grep -qxF "$1"; then found="$found$(dll "$list" | tr a-z A-Z) "; fi; done
+        same "${2:+$2 }" "$found" "the libraries that list $1"
+    }
+    only send WS2_32.DLL
+    only CreateThread KERNEL32.DLL
+    only NtOpenFile NTDLL.DLL
+    only CreateProcessW ""
+    # A provider adds functions to the lists of the services, each to its own
+    # library and none twice.
+    more=$lists/provider-imports.txt
+    same ws2_32.dll "$(names "$more" | sed -n 's/ inet_pton$//p' | tr A-Z a-z)" "the library of inet_pton"
+    same "" "$(names "$more" | grep -i '^libcrypto' || :)" "a dynamic OpenSSL"
+    { names "$lists/ws2_32.def"; names "$more" | sed -n 's/^[Ww][Ss]2_32\.dll //p'; } > "$tmp/winsock"
+    for name in inet_pton closesocket; do same 1 "$(grep -cxF "$name" "$tmp/winsock")" "the entries of $name"; done
+    if grep -q @ "$tmp/winsock"; then fail "a Winsock function is imported by its number"; fi
 }
 
 # A provider directory over stand-in files with a correct lock, written here
@@ -279,6 +328,148 @@ part_runtime() {
     wait "$b"
     cmp "$tmp"/release1/program-* "$tmp"/release2/program-*
 }
+# Wide division stays inside the program, so the recipe without a runtime
+# builds it. The operands depend on the empty input, so nothing is folded.
+part_wide() { build wide plain 0 wide "$(printf '281474976710655\n8\n1')"; }
+
+# Four tasks on four workers, and atomics. Without the runtime no program
+# with tasks is linked.
+part_tasks() {
+    tasks=$(printf '42\n43\n44\n45') atomics=$(printf '41\n42\n1')
+    build tasks1 release 1 tasks "$tasks" & a=$!
+    build tasks2 release 1 tasks "$tasks" & b=$!
+    build tasks3 checked 1 tasks "$tasks"
+    build atomics1 release 1 atomics "$atomics" & c=$!
+    build atomics2 checked 1 atomics "$atomics"
+    for pid in "$a" "$b" "$c"; do wait "$pid"; done
+    cmp "$tmp"/tasks1/program-* "$tmp"/tasks2/program-*
+    refused closed C0712 "Apple ld did not link the generated object" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/closed" "$cases/tasks.c"
+}
+
+# Copies, moves and zeroing that the compiler may turn into calls. Neither
+# the place nor an earlier or a refused build changes the program.
+part_signed() {
+    left=$tmp/left
+    right="$tmp/right directory with spaces"
+    "$program" build plain 0 "$left" < "$cases/copies.c" > "$tmp/left.out" & a=$!
+    "$program" build plain 0 "$right" < "$cases/copies.c" > "$tmp/right.out"
+    wait "$a"
+    made=$(sed -n 1p "$tmp/left.out")
+    cmp "$made" "$(sed -n 1p "$tmp/right.out")"
+    for path in "$left" "$right"; do if grep -qaF "$path" "$made"; then fail "the program holds the path $path"; fi; done
+    status=0
+    "$made" > "$tmp/copies.out" 2> "$tmp/copies.err" || status=$?
+    same 37 "$status" "the exit status"
+    same 4d00 "$(od -An -v -tx1 "$tmp/copies.out" | tr -d ' \n')" "the output"
+    [ ! -s "$tmp/copies.err" ] || fail "the program wrote an error"
+    /usr/bin/codesign -dv --verbose=2 "$made" 2>&1 | grep -xF "Signature=adhoc" > "$tmp/signature" || fail "the program has no ad-hoc signature"
+    before=$(sha < "$made")
+    into() { printf '%s\n' "$4" > "$tmp/$1.c"; refused "$1" "$2" "$3" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$left" "$tmp/$1.c"; }
+    into getpid C0713 "native artifact imports disallowed symbol _getpid" 'extern int getpid(void); int main(void) {return getpid();}'
+    into error C0712 "unsupported compiler input in generated C" '#error invalid'
+    into text C0712 "Apple clang did not compile the generated C" 'invalid C'
+    same "$before" "$(sha < "$made")" "the earlier program"
+    same 1 "$(find "$left" -mindepth 1 | grep -c .)" "files left"
+    # The frame of 64 KiB has no probe in a closed build, and one where the
+    # program can run on the stack of a task.
+    "$program" build checked 1 "$tmp/probed" < "$cases/copies.c" > "$tmp/probed.out"
+    probe() { "$usr/bin/otool" -tV "$1" | sed -n '/^_main:/,/^_/p' | grep -c ___chkstk_darwin || :; }
+    same 0 "$(probe "$made")" "stack probes of a closed build"
+    [ "$(probe "$(sed -n 1p "$tmp/probed.out")")" -gt 0 ] || fail "the checked build has no stack probe"
+}
+
+# What each unit of the runtime reads of the SDK.
+part_headers() {
+    "$program" measure release 1 > "$tmp/headers1" & a=$!
+    "$program" measure release 1 > "$tmp/headers2"
+    wait "$a"
+    cmp "$tmp/headers1" "$tmp/headers2"
+    unit() { sed -n 's/.*"'"$1"'":{"files":{[^}]*},"logical":{\([^}]*\)},"staged":{}}.*/\1/p' "$tmp/headers1" | sed 1q | tr , '\n' | sed 's/^"\([^"]*\)":.*/\1/'; }
+    for name in host.c host_net.c rt_sched.c rt_switch_arm64.S; do
+        unit "$name" > "$tmp/unit-$name"
+        grep -q . "$tmp/unit-$name" || fail "$name has no inventory"
+        same "" "$(grep -v '^sdk/\|^resource/' "$tmp/unit-$name" || :)" "what $name reads elsewhere"
+    done
+    reads() { grep -qxF "sdk/usr/include/$2" "$tmp/unit-$1" || fail "the inventory of $1 lacks $2"; }
+    for name in dirent.h stdio.h sys/stat.h; do reads host.c "$name"; done
+    for name in sys/socket.h netdb.h stdio.h; do reads host_net.c "$name"; done
+    same sdk/SDKSettings.json "$(cat "$tmp/unit-rt_switch_arm64.S")" "the inventory of the context switch"
+    # Two properties of the compiler that an inventory relies on: a header
+    # that is only looked for is reported, and no assembler text can read a
+    # file unseen, while a label is allowed.
+    cc() { "$usr/bin/clang" --no-default-config -target arm64-apple-macos14.0 -std=c11 -isysroot "$sdk" -fno-gnu-inline-asm "$@"; }
+    printf '#if __has_include(<fnmatch.h>)\nint found;\n#endif\n' > "$tmp/probe.c"
+    cc -M -MT program.o "$tmp/probe.c" > "$tmp/probe.d"
+    grep -qF "$sdk/usr/include/fnmatch.h" "$tmp/probe.d" || fail "a header that is looked for is not reported"
+    printf 'extern int renamed(void) __asm("_other");\n' > "$tmp/label.c"
+    cc -c "$tmp/label.c" -o "$tmp/label.o"
+    printf '__asm__(".incbin \\"/etc/hosts\\"");\n' > "$tmp/asm.c"
+    if cc -c "$tmp/asm.c" -o "$tmp/asm.o" 2> "$tmp/asm.err"; then fail "inline assembly was compiled"; fi
+    grep -qF "inline assembly is disabled" "$tmp/asm.err" || fail "another refusal of inline assembly"
+}
+
+# A checked build measures an archive by its bytes, whatever is in it.
+# MAKOTO_BLST_PREFIX names one with stand-ins for the functions of blst, so
+# only OpenSSL must be installed.
+part_archives() {
+    if [ ! -f /opt/homebrew/opt/openssl@3/lib/libcrypto.a ]; then echo "recipe/check.sh: no installed OpenSSL, so checked links with an archive were not checked" >&2; return; fi
+    printf 'extern int next(int);\nint main(int argc, char **argv) { (void)argv; return next(argc) - 2; }\n' > "$tmp/next.c"
+    # archive NAME NEXT OPTION...
+    archive() {
+        own=$tmp/blst-$1 body=$2
+        shift 2
+        mkdir -p "$own/include" "$own/lib"
+        cat > "$own/include/blst.h" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+typedef struct { uint8_t b[32]; } blst_scalar;
+typedef struct { uint64_t l[36]; } blst_p2;
+void blst_scalar_from_lendian(blst_scalar *out, const uint8_t in[32]);
+_Bool blst_sk_check(const blst_scalar *a);
+void blst_hash_to_g2(blst_p2 *out, const uint8_t *msg, size_t n, const uint8_t *dst, size_t m, const uint8_t *aug, size_t k);
+void blst_sign_pk_in_g1(blst_p2 *out, const blst_p2 *hash, const blst_scalar *sk);
+void blst_p2_compress(uint8_t out[96], const blst_p2 *in);
+EOF
+        echo '/* nothing */' > "$own/include/blst_aux.h"
+        cat > "$own/blst.c" <<'EOF'
+#include "include/blst.h"
+void blst_scalar_from_lendian(blst_scalar *out, const uint8_t in[32]) { out->b[0] = in[0]; }
+_Bool blst_sk_check(const blst_scalar *a) { return a->b[0] != 0; }
+void blst_hash_to_g2(blst_p2 *out, const uint8_t *msg, size_t n, const uint8_t *dst, size_t m, const uint8_t *aug, size_t k) { (void)msg; (void)dst; (void)aug; out->l[0] = n + m + k; }
+void blst_sign_pk_in_g1(blst_p2 *out, const blst_p2 *hash, const blst_scalar *sk) { out->l[0] = hash->l[0] + sk->b[0]; }
+void blst_p2_compress(uint8_t out[96], const blst_p2 *in) { out[0] = (uint8_t)in->l[0]; }
+EOF
+        printf '%s\n' "$body" >> "$own/blst.c"
+        (cd "$own" && "$usr/bin/clang" --no-default-config -target arm64-apple-macos14.0 -isysroot "$sdk" "$@" blst.c)
+        [ -f "$own/lib/libblst.a" ] || (cd "$own" && ZERO_AR_DATE=1 "$usr/bin/libtool" -static -o lib/libblst.a blst.o)
+        rm -f "$own"/blst.*
+    }
+    link() { MAKOTO_BLST_PREFIX="$tmp/blst-$1" "$program" build checked 13 "$tmp/$2" < "$tmp/next.c"; }
+    one='int next(int n) { return n + 1; }'
+    archive debug "$one" -g -c
+    archive dynamic "$one" -dynamiclib -install_name /nonexistent/libnext.dylib -o lib/libblst.a
+    archive available 'int next(int n) { if (__builtin_available(macOS 99.0, *)) { return n; } return n + 1; }' -c
+    archive division 'int next(int n) { unsigned __int128 a = (unsigned __int128)n << 70; return (int)(a / (a + (unsigned)n)) + 2; }' -c
+    # An object with debug information would name its own path in the program.
+    link debug debug1 > "$tmp/debug1.out" & a=$!
+    link debug debug2 > "$tmp/debug2.out"
+    wait "$a"
+    made=$(sed -n 1p "$tmp/debug1.out")
+    cmp "$made" "$(sed -n 1p "$tmp/debug2.out")"
+    "$made" || fail "the program with an archive failed"
+    if grep -qaF .makoto-stage- "$made"; then fail "the program names its stage"; fi
+    # A dynamic library under the name of an archive would be loaded.
+    refused dynamic C0713 "links a dynamic library other than libSystem" link dynamic dynamic
+    # The linker reads no archive of the compiler: what only that defines is
+    # missing, and what libSystem has comes from there.
+    refused available C0712 "could not link checked native host program" link available available
+    grep -qF ___isPlatformVersionAtLeast "$tmp/available.refused" || fail "another function was missing"
+    link division division > "$tmp/division.out"
+    "$(sed -n 1p "$tmp/division.out")" || fail "the program with a wide division failed"
+    "$usr/bin/dyld_info" -imports "$(sed -n 1p "$tmp/division.out")" > "$tmp/division.imports"
+    grep -q '___udivti3 *(from libSystem)' "$tmp/division.imports" || fail "the division is not of libSystem"
+    same "" "$(find "$tmp/dynamic" "$tmp/available" -mindepth 1 2> /dev/null)" "files left by refused links"
+}
 part_address() { build address address 1 files absent; }
 part_thread() { build thread thread 1 files absent; }
 
@@ -329,12 +520,13 @@ relock_all() {
     printf '{"files":{%s},%s' "$files" "$rest" > "$1/provider.lock"
 }
 
-parts="units screen provider"
+parts="units screen windows_lists provider"
 if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && [ -x "$usr/bin/clang" ]; then
-    parts="$parts identity plain runtime address thread refusals release_provider"
+    parts="$parts identity plain wide runtime tasks signed headers archives address thread refusals release_provider"
 else echo "recipe/check.sh: no macOS recipe on this host" >&2; fi
 [ "$#" -eq 0 ] || parts=$*
-"$tests"
+standins=$(cat "$tests.root")
+env -u MAKOTO_BLST_PREFIX MAKOTO_UNIX_CRYPTO="$standins/unix-crypto" "$tests"
 for part in $parts; do
     ( set -eu; "part_$part" ) > "$tmp/$part.log" 2>&1 &
     echo "$part $!" >> "$tmp/pids"

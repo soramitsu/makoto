@@ -1,0 +1,57 @@
+; A flow describes the successful calls of a callee. Its output
+; includes the heap and budget that the caller must resume with.
+(type JzFlow (-> RwAddr BiI RwAddr BiI MsWord Prop))
+(type JzRepl (-> MsWord MsWord BiI BiI BiI JzFlow))
+(type JzCall (-> MsWord BiI JzFlow))
+(type JzAddr (-> RwAddr PdUnary))
+(type JzSize (-> RwAddr BiI))
+(def JzSend (-> JzFlow CxCmd)
+  (fn step JzFlow h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (Pi P Prop (-> (Pi H RwAddr n BiI v MsWord (-> (step h b H n v) (ok H n v) P)) P))))
+(def JzBind (-> CxCmd (-> MsWord CxCmd) CxCmd)
+  (fn call CxCmd k (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (call h b (fn H RwAddr n BiI v MsWord (k v H n ok no trap)) no trap)))
+; The body guard short-circuits before the argument read.
+(def JxOpen (-> RwAddr JwIndex PdUnary BiI BiI JzRepl MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex ptr PdUnary len BiI max BiI replace JzRepl y MsWord x MsWord
+    (CxAdd max (idx y) JxBody (fn i BiI (CxGet ptr len i (fn loose MsWord
+      (CxIf (BiLt JxBound (idx loose)) CxNone
+        (CxAdd max (idx x) JxArg (fn j BiI (CxGet ptr len j (fn free MsWord
+          (CxIf (McWordEq free (word JxZero))
+            (JzSend (replace y x JxStart JxClose JxFuel)) CxNone))))))))))))
+; A recursive call may allocate. Reread both the pointer and length
+; from the returned state when writing the answer.
+(def JxLet (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall
+               MsWord BiI MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI x MsWord y MsWord h RwAddr
+    (JzBind (JxOpen word idx (addr h) (len h) max replace y x)
+      (fn z MsWord
+        (CxAdd max depth JxNext (fn j BiI
+          (JzBind (JzSend (rec z j))
+            (fn v MsWord H RwAddr (HxWrite pick (addr H) (len H) max (idx t) v H))))))
+      h)))
+(def JzLoose (-> JwIndex PdUnary BiI BiI MsWord (-> MsWord CxCmd) CxCmd)
+  (fn idx JwIndex ptr PdUnary len BiI max BiI t MsWord k (-> MsWord CxCmd)
+    (CxAdd max (idx t) Pk3 (fn i BiI (CxGet ptr len i k)))))
+(def JzOpen (-> RwAddr JwIndex PdUnary BiI BiI JzRepl MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex ptr PdUnary len BiI max BiI replace JzRepl y MsWord x MsWord
+    (let run (JzSend (replace y x BiZ BiZ HmHeadLimit))
+    (let right (JzLoose idx ptr len max x (fn w MsWord (CxIf (McWordEq w (word BiZ)) run CxNone)))
+      (JzLoose idx ptr len max y (fn w MsWord (CxIf (BiLt Pk1 (idx w)) CxNone right)))))))
+(def JzResume (-> JwIndex JzAddr JzSize BiI CxMux JzCall MsWord BiI MsWord CxCmd)
+  (fn idx JwIndex addr JzAddr len JzSize max BiI pick CxMux rec JzCall t MsWord depth BiI z MsWord
+    (CxAdd max depth Pk1 (fn j BiI
+      (JzBind (JzSend (rec z j))
+        (fn v MsWord H RwAddr (HmWrite pick (addr H) (len H) max (idx t) v H)))))))
+(thm JzCode
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI x MsWord y MsWord h RwAddr b BiI ok CxEnd
+    (-> (CxOk (JxLet word idx addr len max pick replace rec t depth x y) h b ok)
+        (CxOk (JzOpen word idx (addr h) (len h) max replace y x) h b
+          (fn H RwAddr n BiI z MsWord
+            (CxOk (JzResume idx addr len max pick rec t depth z) H n ok)))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI x MsWord y MsWord h RwAddr b BiI ok CxEnd
+      hit (CxOk (JxLet word idx addr len max pick replace rec t depth x y) h b ok)
+    hit))

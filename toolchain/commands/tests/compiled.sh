@@ -1,5 +1,4 @@
-# Commands that compile what they check. The package tool refuses them so far,
-# and check.sh runs this part only by name.
+# Source bundles, whose verification compiles the packages in them.
 . "$tests/lib.sh"
 profile=makoto-linear/3
 publish leaf 1.0.0 leaf

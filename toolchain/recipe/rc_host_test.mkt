@@ -228,13 +228,14 @@ fn a_missing_library_is_never_an_empty_measurement() uses alloc,env,fs {
 }
 
 // Change the mode of a directory below the root.
-fn mode(name: &[u8], bits: u32) -> bool uses alloc,fs {
+fn mode(name: &[u8], bits: &[u8]) -> bool uses alloc,env,fs,time {
+    let mut c = host::command(b"/bin/chmod");
+    host::arg(&mut c,&bits);
     let path = at(&name);
-    let h = os_open(&path,path.len(),2);
-    if h < 0 { return false; }
-    let changed = host_calls::sys_chmod(h,bits);
-    let closed = os_close(h);
-    changed == 0 && closed == 0
+    host::arg(&mut c,&path);
+    let mut list = diag::diagnostics();
+    let done = rc_base::checked(&c,b"C0711",b"no mode",&mut list);
+    done.status == 0
 }
 
 // A file that its owner cannot read. The administrator can read any file.
@@ -245,7 +246,7 @@ fn hidden(name: &[u8]) -> bool uses alloc,fs {
 }
 
 #[test]
-fn a_header_tree_holds_only_plain_files() uses alloc,env,fs {
+fn a_header_tree_holds_only_plain_files() uses alloc,env,fs,time {
     let words = b"cannot measure the openssl library in {}: include/openssl";
     for i in 0usize..4 {
         assert clear() && openssl(&OPENSSL);
@@ -280,17 +281,11 @@ fn a_header_tree_holds_only_plain_files() uses alloc,env,fs {
     assert unmeasured(3,&dangling,&OPENSSL) && os_unlink(&link,link.len()) == 0;
     if hidden(b"opt/homebrew/opt/openssl@3/include/openssl/err.h") {
         assert unmeasured(3,b"cannot measure the openssl library in {}: cannot read include/openssl/err.h",&OPENSSL);
-        assert save(b"opt/homebrew/opt/openssl@3/include/openssl/err.h",b"",0o644) && mode(b"opt/homebrew/opt/openssl@3/include/openssl",0o311);
+        assert save(b"opt/homebrew/opt/openssl@3/include/openssl/err.h",b"",0o644) && mode(b"opt/homebrew/opt/openssl@3/include/openssl",b"311");
         let denied = host::message(-13);
         let closed = fill(b"cannot measure the openssl library in {}: cannot list include/openssl: {}",b"{}",&denied,b"");
         let refused = unmeasured(3,&closed,&OPENSSL);
-        let path = at(b"opt/homebrew/opt/openssl@3");
-        assert refused;
-        // The directory cannot be opened to give it its mode back, so it moves
-        // away with its files, which it still lets go one by one.
-        for i in 0usize..3 { let file = cert_text::word(&SSL_HEADERS,i); let own = src_object::below(&path,&file); assert os_unlink(&own,own.len()) == 0; }
-        let empty = src_object::below(&path,b"include/openssl");
-        assert host_calls::sys_rmdir(&empty) == 0;
+        assert mode(b"opt/homebrew/opt/openssl@3/include/openssl",b"755") && refused;
         assert clear() && blst(&BLST) && openssl(&OPENSSL) && hidden(b"opt/homebrew/opt/blst/include/blst_aux.h");
         assert unmeasured(9,b"cannot measure the blst library in {}: cannot read include/blst_aux.h",&BLST);
     }
@@ -800,6 +795,10 @@ fn no_provider(file: &[u8], text: &[u8], code: &[u8], words: &[u8]) -> bool uses
     let path = src_object::below(b"own",&file);
     let bits = if is(&text,b"hidden") { 0u32 } else { 0o644u32 };
     let _gone = gone(&path);
+    let own = at(&path);
+    let above = rc_base::parent(&own);
+    // A file in the place of the directory, which stays.
+    let _file = os_unlink(&above,above.len());
     if text.len() > 0 && !save(&path,&text,bits) { return false; }
     let mut d = cert_value::new();
     let h = rc_host::empty(&mut d);

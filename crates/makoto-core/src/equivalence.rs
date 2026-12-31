@@ -12,8 +12,6 @@ pub mod lean;
 mod scalar;
 mod semantic;
 pub(crate) use semantic::{check_laws, prove_relation};
-#[cfg(test)]
-mod tests;
 mod word;
 
 use crate::{FnId, ParamMode, Program, Ty, TypeDef};

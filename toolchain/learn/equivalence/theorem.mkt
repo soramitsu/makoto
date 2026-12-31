@@ -1,0 +1,134 @@
+// The comparison stays pending. Only the separate Lean process checks
+// the theorem. Emit only fixed Lean names and checked byte bounds.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use shape::Plan;
+
+fn model(out: &mut Writer, p: &Plan) uses alloc {
+    put(&mut out,b"import Std\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"namespace MakotoProof\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"abbrev U := Fin 256\n");
+    if p.nested {
+        put(&mut out,b"\n");
+        put(&mut out,b"abbrev Pair := U × U × U\n");
+        put(&mut out,b"abbrev State := Pair × U\n");
+        put(&mut out,b"abbrev Answer := Nat × U × State\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"structure Helpers where\n");
+        put(&mut out,b"  visit : Nat → U → U → U → U × U × U\n");
+        put(&mut out,b"  stop : Nat → U → U → Bool × U\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"abbrev Round := Bool × Nat × State\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def inner (h : Helpers) (i : U) (r : Round) : Round :=\n");
+        put(&mut out,b"  if r.1 then\n");
+        put(&mut out,b"    let (tick, (x, y, keep), count) := r.2\n");
+        put(&mut out,b"    let (sample, x', y') := h.visit tick x y i\n");
+        put(&mut out,b"    let (done, count') := h.stop (tick+1) count sample\n");
+        put(&mut out,b"    (!done, tick+2, (x', y', keep), count')\n");
+        put(&mut out,b"  else r\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def step (h : Helpers) (tick : Nat) (i : U) (s : State) : Round :=\n");
+        put(&mut out,b"  let row := Nat.repeat (inner h i) ");
+        number(&mut out,p.cols as u64);
+        put(&mut out,b"\n  Nat.repeat row ");
+        number(&mut out,p.rows as u64);
+        put(&mut out,b" (true, tick, s)\n");
+    } else {
+        put(&mut out,b"\n");
+        put(&mut out,b"abbrev State := U\n");
+        put(&mut out,b"abbrev Answer := Nat × U × State\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"structure Helpers where\n");
+        put(&mut out,b"  visit : Nat → U → U → Bool × U\n");
+        put(&mut out,b"\n");
+        put(&mut out,b"def step (h : Helpers) (tick : Nat) (i : U) (s : State) : Bool × Nat × State :=\n");
+        put(&mut out,b"  let (keep, updated) := h.visit tick s i\n");
+        put(&mut out,b"  (keep, tick+1, updated)\n");
+    }
+}
+
+// Termination and safety are part of the generated claim. A true guard
+// at zero fuel or an out-of-range increment produces none. The induction
+// uses i + fuel = n and is universal in the helper interpretations.
+fn walk(out: &mut Writer) uses alloc {
+    put(&mut out,b"\n");
+    put(&mut out,b"abbrev Inputs := U × State\n");
+    put(&mut out,b"abbrev Guard := U → U → Bool\n");
+    put(&mut out,b"abbrev Last := Nat × U × State\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"def walk (h : Helpers) (g : Guard) (n : U) : Nat → U → Nat → State → Option Last\n");
+    put(&mut out,b"  | 0, i, tick, s => if g i n then none else some (tick, i, s)\n");
+    put(&mut out,b"  | k+1, i, tick, s =>\n");
+    put(&mut out,b"    if g i n then\n");
+    put(&mut out,b"      let r := step h tick i s\n");
+    put(&mut out,b"      if r.1 then\n");
+    put(&mut out,b"        if ok : i.val+1 < 256 then walk h g n k ⟨i.val+1, ok⟩ r.2.1 r.2.2\n");
+    put(&mut out,b"        else none\n");
+    put(&mut out,b"      else some (r.2.1, i, r.2.2)\n");
+    put(&mut out,b"    else some (tick, i, s)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"def Bounded (g : Guard) : Prop :=\n");
+    put(&mut out,b"  ∀ i n : U, i.val ≤ n.val → (g i n = true ↔ i.val < n.val)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem aligned (h : Helpers) (a b : Guard) (ha : Bounded a) (hb : Bounded b)\n");
+    put(&mut out,b"    (n : U) (k : Nat) (i : U) (tick : Nat) (s : State) (inv : i.val+k = n.val) :\n");
+    put(&mut out,b"    ∃ o, walk h a n k i tick s = some o ∧ walk h b n k i tick s = some o := by\n");
+    put(&mut out,b"  induction k generalizing i tick s with\n");
+    put(&mut out,b"  | zero =>\n");
+    put(&mut out,b"    have x : ¬ a i n = true := fun e => by have := (ha i n (by omega)).mp e; omega\n");
+    put(&mut out,b"    have y : ¬ b i n = true := fun e => by have := (hb i n (by omega)).mp e; omega\n");
+    put(&mut out,b"    simp [walk, x, y]\n");
+    put(&mut out,b"  | succ k ih =>\n");
+    put(&mut out,b"    have x := (ha i n (by omega)).mpr (by omega)\n");
+    put(&mut out,b"    have y := (hb i n (by omega)).mpr (by omega)\n");
+    put(&mut out,b"    have ok : i.val+1 < 256 := by omega\n");
+    put(&mut out,b"    simp only [walk, x, y, if_true, dif_pos ok]\n");
+    put(&mut out,b"    by_cases cont : (step h tick i s).1 = true\n");
+    put(&mut out,b"    · simp only [cont, if_true]\n");
+    put(&mut out,b"      exact ih ⟨i.val+1, ok⟩ _ _ (by simp; omega)\n");
+    put(&mut out,b"    · simp [cont]\n");
+    put(&mut out,b"\n");
+}
+
+fn entry(out: &mut Writer, side: &[u8], unequal: bool, nested: bool) uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&side);
+    put(&mut out,b"guard (i n : U) : Bool := decide (i.val ");
+    if unequal { put(&mut out,b"≠"); } else { put(&mut out,b"<"); }
+    put(&mut out,b" n.val)\n\ntheorem ");
+    put(&mut out,&side);
+    put(&mut out,b"bound : Bounded ");
+    put(&mut out,&side);
+    put(&mut out,b"guard := by\n  intro i n hi\n  simp only [");
+    put(&mut out,&side);
+    put(&mut out,b"guard, decide_eq_true_eq] <;> omega\n\ndef ");
+    put(&mut out,&side);
+    put(&mut out,b" (h : Helpers) (args : Inputs) : Option Answer := do\n");
+    if nested { put(&mut out,b"  let (tick, _v2, v1) ← walk h "); }
+    else { put(&mut out,b"  let (tick, v2, v1) ← walk h "); }
+    put(&mut out,&side);
+    put(&mut out,b"guard args.1 args.1.val 0 0 args.2\n");
+    if nested { put(&mut out,b"  some (tick, v1.2, v1)\n\n"); }
+    else { put(&mut out,b"  some (tick, v2, v1)\n\n"); }
+}
+
+pub fn comparison(p: &Plan) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    model(&mut out,&p);
+    walk(&mut out);
+    entry(&mut out,b"L",p.left_ne,p.nested);
+    entry(&mut out,b"R",p.right_ne,p.nested);
+    put(&mut out,b"theorem equivalent (h : Helpers) (args : Inputs) :\n");
+    put(&mut out,b"    ∃ o, L h args = some o ∧ R h args = some o := by\n");
+    put(&mut out,b"  obtain ⟨⟨t, i, s⟩, hl, hr⟩ := aligned h Lguard Rguard Lbound Rbound\n");
+    put(&mut out,b"    args.1 args.1.val 0 0 args.2 (by simp)\n");
+    put(&mut out,b"  simp [L, R, hl, hr]\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"end MakotoProof\n");
+    put(&mut out,b"#print axioms MakotoProof.equivalent\n");
+    std::byte_writer::finish(out)
+}

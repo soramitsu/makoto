@@ -64,6 +64,6 @@ byte=$(od -An -tu1 -j $((size/2)) -N 1 "$object" | tr -d ' ')
 # shellcheck disable=SC2059
 printf "\\$(printf %03o $((byte%2?byte-1:byte+1)))" | dd of="$object" bs=1 seek=$((size/2)) conv=notrunc 2> "$log/dd"
 json verify --unreviewed --policy verifier-policy.toml target/release/bigthreads.ofuda target/release/bigthreads
-sed 's/evidence\/[0-9a-f]\{64\}/evidence\/(an object)/g' "$log/$step.out" > "$log/named"
+sed 's/evidence file `[0-9a-f]\{64\}` has digest sha256:[0-9a-f]\{64\}/evidence file (an object) has another digest/' "$log/$step.out" > "$log/named"
 mv "$log/named" "$log/$step.out"
 brief

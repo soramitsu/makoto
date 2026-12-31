@@ -26,6 +26,10 @@ use core_types::host_effects;
 use core_types::host_02;
 use core_types::host_crypto;
 use core_types::heap_effects;
+use core_types::heap_name;
+use core_types::sync_name;
+use core_types::int_name;
+use core_types::int_signed;
 use core_types::sync_arity;
 use core_types::sync_effects;
 use core_types::signature;
@@ -96,6 +100,12 @@ use core_ids::HOSTOP_UNIXCONNECT;
 use core_ids::HOSTOP_PATHSTAT;
 use core_ids::HOSTOP_SIGNALWAIT;
 use core_ids::HOSTOP_STEADYNS;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::HOSTOP_NETCLOSE;
+use core_ids::HOSTOP_TLSALPN;
+use core_ids::SYNCOP_TASKJOIN;
+use core_ids::SYNCOP_TASKPARK;
+use core_ids::SYNCOP_ATOMICFETCHADDWRAP;
 
 fn eq(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
 
@@ -190,6 +200,22 @@ fn synthetic_names() uses alloc {
     put(&mut rest,b" ");
     fn_type_name(b"0123456789abcdef0123",&mut rest);
     assert eq(&rest,b"Vec<u8>::len main::run::{closure#2} {fn#0123456789abcdef}");
+    match instance_names() { Some(_) => {}, None => { assert false; }, }
+}
+
+fn instance_names() -> Option<()> uses alloc {
+    let mut p = types_program()?;
+    let mut out: Vec<u8> = vec_new();
+    let nothing: Vec<u64> = vec_new();
+    instance_name(&p,b"f",&nothing,&mut out);
+    put(&mut out,b" ");
+    let byte = [ty_int(&mut p,INTTY_U8)];
+    instance_name(&p,b"vec_try_reserve",&byte,&mut out);
+    put(&mut out,b" ");
+    let word = [ty_int(&mut p,INTTY_U64)];
+    instance_name(&p,b"swap",&word,&mut out);
+    assert eq(&out,b"f vec_try_reserve<u8> swap<u64>");
+    Some(())
 }
 
 #[test]
@@ -211,6 +237,20 @@ fn integer_ranges_are_exact() {
     let mut wide = 0usize;
     for k in 0u64..11 { if int_wide(k) { wide += 1; } }
     assert wide == 2;
+}
+
+// The 128-bit types follow the nine of 0.1, which keep their numbers.
+#[test]
+fn integer_types_in_order() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for k in 0u64..11 {
+        assert int_wide(k) == (k >= 9);
+        int_name(k,&mut out);
+        put(&mut out,b" ");
+    }
+    assert eq(&out,b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128 ");
+    assert int_bits(INTTY_U128) == 128 && !int_signed(INTTY_U128) && int_signed(INTTY_I128);
+    assert int_max(INTTY_U128) == 340282366920938463463374607431768211455 && int_min(INTTY_U128) == 0;
 }
 
 fn host_row(k: u64, want: &[u8]) uses alloc {
@@ -249,6 +289,76 @@ fn host_table() uses alloc {
     assert (host_effects(k) == 0) == (host_crypto(k) || k == HOSTOP_WIPE);
     }
     assert later == 21;
+    // Later operations are appended, so the earlier ones keep their numbers.
+    assert HOSTOP_ENVGET == 31 && HOSTOP_TLSSERVER == 43 && HOSTOP_HARDENPROCESS == 44 && HOSTOP_FILESTAT == 45;
+    assert HOSTOP_TLSSERVERNOCLIENTAUTH == 46 && HOSTOP_TCPNODELAY == 47 && HOSTOP_UNIXCONNECT == 48;
+    assert HOSTOP_PATHSTAT == 49 && HOSTOP_SIGNALWAIT == 50 && HOSTOP_STEADYNS == 51;
+    assert host_02(HOSTOP_FILESTAT) && host_02(HOSTOP_TCPNODELAY) && host_02(HOSTOP_UNIXCONNECT) && host_02(HOSTOP_SIGNALWAIT);
+    assert !host_02(HOSTOP_FILESNAPSHOT) && host_02(HOSTOP_ENVGET);
+    match host_types() { Some(_) => {}, None => { assert false; }, }
+}
+
+// Every host operation returns an i64. The last parameter of some.
+fn host_types() -> Option<()> uses alloc {
+    let mut p = types_program()?;
+    for k in 0u64..52 {
+        let op = ty_one(&mut p,INTRINSIC_HOST,k);
+        let t = result_type(&mut p,op,0)?;
+        canonical(&p,t,b"i64");
+    }
+    host_last(&mut p,HOSTOP_RECV,5,b"u64")?;
+    host_last(&mut p,HOSTOP_TCPNODELAY,2,b"u8")?;
+    host_last(&mut p,HOSTOP_UNIXCONNECT,3,b"u32")?;
+    host_last(&mut p,HOSTOP_SIGNALWAIT,1,b"u32")
+}
+
+fn host_last(p: &mut Image, k: u64, n: usize, want: &[u8]) -> Option<()> uses alloc {
+    let op = ty_one(&mut p,INTRINSIC_HOST,k);
+    let s = signature(&mut p,op,0)?;
+    assert s.types.len() == n && s.modes[n-1] == PARAMMODE_VALUE;
+    canonical(&p,s.types[n-1],&want);
+    Some(())
+}
+
+// All names of the heap and task operations in the order of their numbers.
+#[test]
+fn heap_and_task_operations_in_order() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for k in 0u64..19 { heap_name(k,&mut out); put(&mut out,b" "); }
+    assert eq(&out,b"vec_new vec_try_reserve vec_push vec_pop vec_insert vec_remove vec_swap_remove vec_truncate vec_extend_from_slice vec_reverse vec_capacity slice_swap box_try_new shared_try_new shared_clone mem_replace mem_swap vec_env_copy env_lookup ");
+    let mut rest: Vec<u8> = vec_new();
+    for k in 0u64..18 { sync_name(k,&mut rest); put(&mut rest,b" "); }
+    assert eq(&rest,b"task_join task_detach task_cancel task_yield task_park task_unpark task_current task_id runtime_workers mutex_new mutex_into_inner atomic_new atomic_load atomic_store atomic_swap atomic_compare_exchange atomic_fetch_add_wrap atomic_into_inner ");
+}
+
+// In Core an operation is written as the name of its variant.
+fn written(kind: &[u8], name: &[u8], number: u64) -> Option<()> uses alloc {
+    let s = image::schema()?;
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"{\"");
+    put(&mut text,&kind);
+    put(&mut text,b"\":\"");
+    put(&mut text,&name);
+    put(&mut text,b"\"}");
+    let ty = wire::named(&s,b"Intrinsic")?;
+    let p = image::decode(&s,ty,&text)?;
+    assert image::payload(&p,p.root) == number;
+    let again = image::encode(&s,ty,&p,p.root)?;
+    assert eq(&again,&text);
+    Some(())
+}
+
+fn written_names() -> Option<()> uses alloc {
+    written(b"Host",b"FileSnapshot",HOSTOP_FILESNAPSHOT)?;
+    written(b"Host",b"TlsAlpn",HOSTOP_TLSALPN)?;
+    written(b"Host",b"NetClose",HOSTOP_NETCLOSE)?;
+    written(b"Heap",b"VecTryReserve",HEAPOP_VECTRYRESERVE)?;
+    written(b"Sync",b"AtomicFetchAddWrap",SYNCOP_ATOMICFETCHADDWRAP)
+}
+
+#[test]
+fn operations_are_written_as_their_variants() uses alloc {
+    match written_names() { Some(_) => {}, None => { assert false; }, }
 }
 
 fn result_type(p: &mut Image, op: u64, arg: u64) -> Option<u64> uses alloc {
@@ -299,7 +409,8 @@ fn schemas_body() -> Option<()> uses alloc {
     let op = ty_one(&mut p,INTRINSIC_HEAP,HEAPOP_ENVLOOKUP);
     let s2 = signature(&mut p,op,0)?;
     assert s2.types.len() == 3 && s2.modes[0] == PARAMMODE_REF && s2.modes[1] == PARAMMODE_REF && s2.modes[2] == PARAMMODE_REFMUT;
-    canonical(&p,s2.types[2],b"[u8]");
+    for i in 0usize..3 { canonical(&p,s2.types[i],b"[u8]"); }
+    assert image::is_text(&p,s2.names[0],b"data") && image::is_text(&p,s2.names[1],b"name") && image::is_text(&p,s2.names[2],b"out");
     canonical(&p,s2.ret,b"i64");
     let op = ty_one(&mut p,INTRINSIC_SYNC,SYNCOP_ATOMICCOMPAREEXCHANGE);
     let s3 = signature(&mut p,op,byte)?;
@@ -307,6 +418,19 @@ fn schemas_body() -> Option<()> uses alloc {
     canonical(&p,s3.types[0],b"Atomic<u8>");
     assert s3.modes[0] == PARAMMODE_REF && s3.modes[2] == PARAMMODE_VALUE;
     canonical(&p,s3.ret,b"u8");
+    let op = ty_one(&mut p,INTRINSIC_HEAP,HEAPOP_VECENVCOPY);
+    let s4 = signature(&mut p,op,0)?;
+    assert s4.types.len() == 1 && s4.modes[0] == PARAMMODE_REFMUT && image::is_text(&p,s4.names[0],b"data");
+    canonical(&p,s4.types[0],b"Vec<u8>");
+    canonical(&p,s4.ret,b"i64");
+    let op = ty_one(&mut p,INTRINSIC_SYNC,SYNCOP_TASKJOIN);
+    let s5 = signature(&mut p,op,byte)?;
+    assert s5.types.len() == 1 && s5.modes[0] == PARAMMODE_VALUE && image::is_text(&p,s5.names[0],b"t");
+    canonical(&p,s5.types[0],b"Task<u8>");
+    canonical(&p,s5.ret,b"u8");
+    let op = ty_one(&mut p,INTRINSIC_SYNC,SYNCOP_TASKPARK);
+    let t = result_type(&mut p,op,0)?;
+    canonical(&p,t,b"i64");
     assert heap_effects(HEAPOP_VECTRYRESERVE) == effect_bit(EFFECT_ALLOC) && heap_effects(HEAPOP_VECPUSH) == 0;
     assert heap_effects(HEAPOP_VECENVCOPY) == effect_bit(EFFECT_ENV) && heap_effects(HEAPOP_ENVLOOKUP) == 0;
     assert sync_effects(SYNCOP_MUTEXNEW) == 0 && sync_effects(SYNCOP_ATOMICLOAD) == effect_bit(EFFECT_THREAD);

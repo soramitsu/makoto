@@ -9,7 +9,7 @@ cd "$root"
 compiler=${1:-target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 here=toolchain/release
-parts="review core release publish windows history sidecar replay driver"
+parts="review core release publish windows pointer history sidecar replay driver"
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2086
     printf '%s\n' $parts | xargs -n 1 -P "${JOBS:-2}" sh "$here/check.sh" "$compiler"
@@ -82,6 +82,16 @@ sidecar() {
     tests sidecar
 }
 
+# The file that Windows has in place of the public link. Elsewhere the tests
+# run against a stand-in for the Windows calls, which exists for macOS.
+pointer() {
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*) tests pointer ;;
+        Darwin) (CC=$root/toolchain/host/windows/stand_in/cc; export CC; tests pointer) ;;
+        *) echo "release pointer: not run, because the stand-in for Windows needs macOS" ;;
+    esac
+}
+
 # The program itself has no proof checker yet and accepts nothing. The test
 # program reads what the checker of the reference answered instead, to compare
 # all that follows the replay.
@@ -106,6 +116,7 @@ for part do
     case $part in
         history) history ;;
         sidecar) sidecar ;;
+        pointer) pointer ;;
         replay) replay ;;
         driver) driver ;;
         *) tests "$part" ;;

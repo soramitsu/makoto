@@ -72,6 +72,37 @@ sed 's/"entry":[0-9]*/"entry":null/' $mask > "$tmp/bad.json"
 answers 1 'error[K0507]: the program has no entry point' run "$tmp/bad.json"
 sed 's/"entry":[0-9]*/"entry":0/' $mask > "$tmp/bad.json"
 answers 1 'error[K0507]: the program is not well-formed Core (1 diagnostics)' run "$tmp/bad.json"
+# Of more than five diagnostics the first five are listed.
+several() {
+    limited 60 "$tmp/core-run" run "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err" && fail "ran an ill-formed program"
+    count=$(sed -n 's/^error\[K0507\]: the program is not well-formed Core (\([0-9]*\) diagnostics)$/\1/p' "$tmp/err")
+    shown=$(grep -c '^  E09' "$tmp/err")
+    [ -n "$count" ] && [ "$count" "$1" 5 ] && [ "$shown" = 5 ] || { cat "$tmp/err" >&2; fail "not five lines for $count diagnostics"; }
+}
+empty='"entry":null,"examples":[],"files":["src/main.mkt"],"fns":[],"lemmas":[],"package":"none","spec_fns":[],"types":[]}'
+printf '{"consts":[],%s' "$empty" > "$tmp/bad.json"
+several -eq
+sed 's/"module":"main"/"module":""/g' $golden/search.core.json > "$tmp/bad.json"
+several -gt
+# The output of a program as it runs, and its exit status.
+prints() {
+    want=$1; place=$2; status=0
+    limited 60 "$tmp/core-cases" program $here/cases/samples.txt "$place" > "$tmp/sample.json" || fail "program $place of samples.txt"
+    limited 60 "$tmp/core-run" run "$tmp/sample.json" > "$tmp/out" 2> "$tmp/err" || status=$?
+    [ "$status" = "$want" ] && cmp "$tmp/want" "$tmp/out" || { cat "$tmp/err" >&2; fail "program $place of samples.txt: status $status"; }
+}
+printf '7\n-3\n255\n-5\n-3\n1\n16\n8\n2147483648\n-4\n200\n20\n9\n' > "$tmp/want"
+prints 0 3
+printf '1 10\n7 7\n0\n2\n3\n5 0\n-42\ta"b\\\000\377\n' > "$tmp/want"
+prints 200 5
+# A test run also reports the constants that violate their types.
+limited 60 "$tmp/core-cases" program $here/cases/contracts.txt 17 > "$tmp/constants.json" || fail "program 17 of contracts.txt"
+violates='error[K0507]: front end admitted a constant that violates its type: coerced value violates refinement'
+for name in Small Pct; do answers 1 "$violates main::$name" test "$tmp/constants.json"; done
+# Output that cannot be written is a failure.
+status=0
+(ulimit -t 60; exec "$tmp/core-run" run "$tmp/sample.json") < /dev/null >&- 2> "$tmp/err" || status=$?
+case $status in 0 | 200) fail "output without a destination gave status $status" ;; esac
 # A report makes its directory and replaces an older one.
 for turn in first second; do
     limited 60 "$tmp/core-run" test $mask --coverage-report "$tmp/reports/new/cov.info" > "$tmp/out" 2> "$tmp/err" || {

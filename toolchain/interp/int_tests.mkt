@@ -240,3 +240,92 @@ fn the_options_are_recorded_unless_all_are_defaults() uses alloc {
     let wrong = int_record::options_record(0,3,0,b"");
     match wrong { Some(_) => { assert false; }, None => {}, }
 }
+
+// A proposed final state may lack a parameter but not name something else.
+fn candidate_cases() -> Option<bool> uses alloc {
+    let p = shapes()?;
+    let mut x = int_state::exec(&p);
+    let held = x.h.live;
+    let entry = bytes(&mut x.h);
+    let long = bytes(&mut x.h);
+    let last = int_heap::push(&mut x.h,long,int_heap::number(core_ids::INTTY_U8,0));
+    let nothing = int_heap::plain(int_heap::EMPTY);
+    let v = int_candidate::evaluate(&mut x,&p,0,entry,last,nothing);
+    let refused = v.t == int_heap::EMPTY;
+    int_heap::release(&mut x.h,entry);
+    int_heap::release(&mut x.h,last);
+    Some(refused && x.h.live == held)
+}
+
+#[test]
+fn a_candidate_with_a_value_for_no_parameter_has_no_answer() uses alloc {
+    let done = match candidate_cases() { Some(b) => b, None => false, };
+    assert done;
+}
+
+// The exit statuses of kotowari ch. 02.
+#[test]
+fn every_fault_has_its_exit_status() {
+    assert int_heap::BOUNDS == 101;
+    assert int_heap::OVERFLOW == 102;
+    assert int_heap::DIV_ZERO == 103;
+    assert int_heap::SHIFT == 104;
+    assert int_heap::UNREACHABLE == 105;
+    assert int_heap::WRONG_VARIANT == 106;
+}
+
+fn kept(ty: u64, given: &[u8], want: &[u8]) uses alloc {
+    let mut h = int_heap::heap();
+    let v = match int_heap::parse(&mut h,ty,&given) { Some(v) => v, None => { assert false; int_heap::number(ty,0) }, };
+    let r = int_heap::wrap(&mut h,ty,v);
+    let mut out: Vec<u8> = vec_new();
+    int_heap::put_int(&mut h,r,&mut out);
+    assert std::bytes::equal(&out,&want) && int_heap::contains(&h,ty,r);
+}
+
+// Machine types keep the low bits of an integer.
+#[test]
+fn wrapping_keeps_the_low_bits() uses alloc {
+    kept(core_ids::INTTY_U8,b"256",b"0");
+    kept(core_ids::INTTY_U8,b"-1",b"255");
+    kept(core_ids::INTTY_I8,b"128",b"-128");
+    kept(core_ids::INTTY_I8,b"-129",b"127");
+    kept(core_ids::INTTY_I32,b"2147483648",b"-2147483648");
+    kept(core_ids::INTTY_U64,b"-1",b"18446744073709551615");
+    kept(core_ids::INTTY_U128,b"-1",b"340282366920938463463374607431768211455");
+    kept(core_ids::INTTY_U128,b"340282366920938463463374607431768211456",b"0");
+    kept(core_ids::INTTY_U128,b"115792089237316195423570985008687907852589419931798687112530834793049593217025",b"1");
+    kept(core_ids::INTTY_I128,b"170141183460469231731687303715884105728",b"-170141183460469231731687303715884105728");
+    kept(core_ids::INTTY_I128,b"-170141183460469231731687303715884105729",b"170141183460469231731687303715884105727");
+    // 3*2^128 + 5
+    for ty in 0u64..11 { kept(ty,b"1020847100762815390390123822295304634373",b"5"); }
+}
+
+fn product(ty: u64, a: &[u8], b: &[u8], exact: &[u8], wrapped: &[u8]) uses alloc {
+    let mut h = int_heap::heap();
+    let x = match int_heap::parse(&mut h,ty,&a) { Some(v) => v, None => { assert false; int_heap::number(ty,0) }, };
+    let y = match int_heap::parse(&mut h,ty,&b) { Some(v) => v, None => { assert false; int_heap::number(ty,0) }, };
+    let r = int_heap::arith(&mut h,core_ids::BINOP_MUL,ty,x,y);
+    assert int_heap::is_fault(r) == (exact.len() == 0);
+    if exact.len() > 0 {
+        let mut out: Vec<u8> = vec_new();
+        int_heap::put_int(&mut h,r,&mut out);
+        assert std::bytes::equal(&out,&exact);
+    }
+    let w = int_heap::arith(&mut h,core_ids::BINOP_MULWRAP,ty,x,y);
+    let mut low: Vec<u8> = vec_new();
+    int_heap::put_int(&mut h,w,&mut low);
+    assert std::bytes::equal(&low,&wrapped);
+}
+
+#[test]
+fn products_are_formed_in_full_before_the_range_check() uses alloc {
+    let most = b"18446744073709551615";
+    product(core_ids::INTTY_U64,&most,&most,b"",b"1");
+    product(core_ids::INTTY_U64,&most,b"1",&most,&most);
+    product(core_ids::INTTY_I64,b"-9223372036854775808",b"-1",b"",b"-9223372036854775808");
+    product(core_ids::INTTY_I8,b"-128",b"-1",b"",b"-128");
+    product(core_ids::INTTY_U8,b"16",b"16",b"",b"0");
+    product(core_ids::INTTY_I32,b"-65536",b"32768",b"-2147483648",b"-2147483648");
+    product(core_ids::INTTY_I32,b"65536",b"32768",b"",b"-2147483648");
+}

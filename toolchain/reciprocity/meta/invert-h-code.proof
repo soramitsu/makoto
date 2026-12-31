@@ -1,0 +1,45 @@
+; Instantiate the tested paths with the operands from headread.
+; On a miss, vx and vy are fetched by CpFields even when unused.
+(def HxWrite (-> CxMux PdUnary BiI BiI BiI MsWord CxCmd)
+  (fn pick CxMux ptr PdUnary len BiI max BiI a BiI t MsWord
+    (CxAdd max a HxStore (fn q BiI
+      (CxCheck (BiLt q len) (CxCheck (BiLt q len)
+        (CxSet pick ptr q t (CxSome t))))))))
+(def HxHead (-> CxMux RwAddr JwIndex PdUnary BiI BiI MsWord CxCmd CxCmd CxCmd)
+  (fn pick CxMux word RwAddr idx JwIndex ptr PdUnary len BiI max BiI t MsWord bind CxCmd app CxCmd
+    (let a (idx t)
+    (let write (HxWrite pick ptr len max a t)
+    (let miss (CpFields ptr len max a (fn k MsWord x MsWord
+        (CxIf (McWordEq k (word HxLet)) bind (CxIf (McWordEq k (word HxApp)) app write))))
+    (let memo (CxAdd max a HxCheck (fn p BiI (CxGet ptr len p (fn saved MsWord
+          (CxIf (McWordEq saved McZero) miss
+                (CxAdd max a HxHit (fn r BiI (CxGet ptr len r CxSome))))))))
+    (let pay (CxBudget (fn before BiI (CxSub max before HxCharge (fn mid BiI (CxPay mid memo)))))
+      (CxIf (BiLt HxLimit HxDepth) CxNone
+        (CxBudget (fn b BiI (CxIf (BiEq b BiZ) CxNone
+          (CxAdd max a HxLoose (fn c BiI (CxGet ptr len c (fn loose MsWord
+            (CxIf (McWordEq loose McZero) pay CxNone))))))))))))))))
+; A failed head call propagates its failure. The success continuation
+; reads the tag and payload from the returned heap.
+(def HxSortOf (-> CxMux RwAddr JwIndex PdUnary BiI BiI MsWord CxCmd CxCmd CxCmd)
+  (fn pick CxMux word RwAddr idx JwIndex ptr PdUnary len BiI max BiI t MsWord bind CxCmd app CxCmd
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (HxHead pick word idx ptr len max t bind app h b
+      (fn next RwAddr mid BiI z MsWord
+        (CxGet ptr len (idx z) (fn k MsWord
+          (CxIf (McWordEq k (word HxSort))
+              (CxAdd max (idx z) Pk1 (fn f BiI (CxGet ptr len f CxSome))) CxNone))
+          next mid ok no trap))
+      no trap)))
+(thm HzCode
+  (Pi pick CxMux word RwAddr idx JwIndex ptr PdUnary len BiI max BiI t MsWord bind CxCmd app CxCmd
+      h RwAddr b BiI ok CxEnd
+    (let a (idx t)
+    (let miss (HzMiss pick word idx ptr len max t bind app)
+      (-> (CxOk (HxSortOf pick word idx ptr len max t bind app) h b ok)
+          (CxOk (HmGuard ptr len max a BiZ (HmMemo ptr len max a miss)) h b
+            (fn next RwAddr mid BiI z MsWord
+              (CxOk (HzInspect word idx ptr len max z) next mid ok)))))))
+  (fn pick CxMux word RwAddr idx JwIndex ptr PdUnary len BiI max BiI t MsWord bind CxCmd app CxCmd
+      h RwAddr b BiI ok CxEnd run (CxOk (HxSortOf pick word idx ptr len max t bind app) h b ok)
+    run))

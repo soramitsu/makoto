@@ -33,12 +33,13 @@ const REFUSED: [u8; 5] = b"K0006";
 fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
 
 // A path from the current directory, without `.` parts and double slashes.
-fn absolute(path: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env {
+fn absolute(words: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env {
+    let path = host::slashes(&words);
     let mut out: Vec<u8> = vec_new();
-    if path[0] != 47 {
+    if !host::is_absolute(&path) {
         let mut here = [0u8;4096];
         let size = host_calls::sys_cwd(&mut here);
-        if size < 0 { let words = host::message(size); put(&mut why,&words); return out; }
+        if size < 0 { let reason = host::message(size); put(&mut why,&reason); return out; }
         put(&mut out,&here[0..size as usize]);
     } else if path.len() > 1 && path[1] == 47 && (path.len() == 2 || path[2] != 47) { byte(&mut out,47); }
     let mut at = 0usize;
@@ -46,7 +47,8 @@ fn absolute(path: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env {
         let mut end = at;
         while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
         if end > at && !(end-at == 1 && path[at] == 46) {
-            if out.len() == 0 || out[out.len()-1] != 47 { byte(&mut out,47); }
+            // A drive of Windows has no slash before it.
+            if (out.len() == 0 && !host::has_drive(&path)) || (out.len() > 0 && out[out.len()-1] != 47) { byte(&mut out,47); }
             put(&mut out,&path[at..end]);
         }
         at = end+1;

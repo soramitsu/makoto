@@ -65,9 +65,7 @@ binary=$work/validator
 sh "$src/formal/lean/audit/S1/observers/build.sh" "$compiler" "$binary" validator
 "$binary" bridge "$work/rows" "$@" >"$work/result" 2>"$work/error" || { cat "$work/error" >&2; exit 1; }
 [ ! -s "$work/error" ] || fail 'unexpected validator diagnostics'
-# The stored lines name the validator that they were first written for.
-sed 's/^Rust //' "$root/formal/native/s1_validator/expected.txt" >"$work/expected-result"
-cmp "$work/expected-result" "$work/result"
+cmp "$root/formal/native/s1_validator/expected.txt" "$work/result"
 cat "$work/result"
 i=0
 while [ "$i" -lt 14 ]; do

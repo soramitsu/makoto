@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check the original packet or rerun the independent Rust and Lean observers.
+# Check the original packet or rerun the independent Makoto and Lean observers.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../../.." && pwd)
@@ -54,17 +54,17 @@ fi
 stage=$tmp/work
 if [ -n "$repair" ]; then
     "$bin" repair "$source" "$assets" "$archive" "$stage" "$repair"
-    (cd "$stage/rust" && sh "$assets/observe.sh" "$source")
+    sh "$assets/observe.sh" "$stage/run"
     "$bin" compare "$source" "$assets" "$archive" "$stage" "$repair"
 elif [ -n "$archive" ]; then
     "$bin" archive "$source" "$assets" "$archive"
 else
     snapshot=${snapshot:--}
     "$bin" stage "$source" "$assets" "$snapshot" "$stage"
-    (cd "$stage/rust" && sh "$assets/observe.sh" "$source")
-    cp "$stage/rust/tasks.json" "$stage/proof/"
-    cp "$stage/rust/tasks.json" "$stage/packet/"
-    cp "$stage/rust/observed" "$stage/packet/rust.txt"
+    sh "$assets/observe.sh" "$stage/run"
+    cp "$stage/run/tasks.json" "$stage/proof/"
+    cp "$stage/run/tasks.json" "$stage/packet/"
+    cp "$stage/run/observed" "$stage/packet/rust.txt"
     (cd "$stage/proof" && sh "$assets/replay.sh" "$lean")
     "$bin" finish "$source" "$assets" "$snapshot" "$stage"
     "$bin" archive "$source" "$assets" "$stage/packet" >/dev/null

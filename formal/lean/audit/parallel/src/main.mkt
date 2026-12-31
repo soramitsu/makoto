@@ -110,8 +110,8 @@ fn fail(message: &[u8]) -> Option<()>
 }
 
 // Whitespace is irrelevant to the dispatcher and emitter grammars.
-// C block comments and the Rust line comments are removed independently.
-fn compact(data: &[u8], rust: bool) -> Option<Vec<u8>>
+// C block comments and Makoto line comments are removed independently.
+fn compact(data: &[u8], makoto: bool) -> Option<Vec<u8>>
     uses alloc
 {
     let mut out: Vec<u8> = vec_new();
@@ -121,13 +121,13 @@ fn compact(data: &[u8], rust: bool) -> Option<Vec<u8>>
     {
         let i = pos;
         pos += 1;
-        if rust && begins(&data, i, b"//") {
+        if makoto && begins(&data, i, b"//") {
             let next = find(&data, b"\n", pos);
             if next < pos {
                 return None;
             }
             pos = next;
-        } else if !rust && begins(&data, i, b"/*") {
+        } else if !makoto && begins(&data, i, b"/*") {
             if pos >= data.len() {
                 return None;
             }
@@ -243,19 +243,22 @@ fn dispatcher(source: &[u8], emitter: &[u8], model: &[u8]) -> Option<()>
     uses io, alloc
 {
     let c = compact(&source, false)?;
-    let rust = compact(&emitter, true)?;
+    let plan = compact(&emitter, true)?;
     let shape = b"#include<string.h>#ifdefined(__APPLE__)#include<dispatch/dispatch.h>#endiftypedefvoid(*mk_range_fn)(void*,constvoid*,size_t,size_t,constuint64_t*);#ifdefined(__APPLE__)typedefstruct{void*out;constvoid*in;size_tcount,chunks;constuint64_t*args;mk_range_fnkernel;}mk_parallel_job;staticvoidmk_parallel_chunk(void*context,size_tchunk){constmk_parallel_job*job=context;size_tquotient=job->count@ajob->chunks;size_tremainder=job->count@ajob->chunks;size_tfirst=chunk@mquotient@p(chunk@cremainder?chunk:remainder);size_tcount=quotient@a(chunk@cremainder);job->kernel(job->out,job->in,@w,@w,job->args);}#endifstaticinlinevoidmk_parallel_apply(void*out,constvoid*in,size_tcount,size_tgrain,constuint64_t*args,mk_range_fnkernel){#ifdefined(__APPLE__)size_tchunks=count@agrain;if(chunks@c@n){if(chunks@c@n)chunks=@n;mk_parallel_jobjob={out,in,count,chunks,args,kernel};dispatch_apply_f(chunks,DISPATCH_APPLY_AUTO,&job,mk_parallel_chunk);return;}#else(void)grain;#endifkernel(out,in,@s,@s,args);}";
     let worker = captures(&c, 0, &shape, true)?;
-    let i = unique(&rust, b"fngrain(&self)->Option<usize>")?;
+    // A share of 0 means that one core does the whole range. The model has
+    // no share there. The count of steps is far below 2^63, so the sum for
+    // the rounded quotient is exact in 64 bits.
+    let i = unique(&plan, b"fngrain(steps:&[u64])->u64")?;
     let grain = captures(
-        &rust,
+        &plan,
         i,
-        b"fngrain(&self)->Option<usize>{letAction::Map(steps)=&self.actionelse{returnNone;};(steps.len()@c@n).then(||@r_usize.div_ceil(steps.len()).max(@r))}",
+        b"fngrain(steps:&[u64])->u64{letcount=(steps.len()/STEP_SIZE)asu64;ifcount@c@n{return0;}letn=(@n+count-1)/count;ifn@c@n{@n}else{n}}",
         false,
     )?;
     unique(
-        &rust,
-        b"ifletSome(grain)=self.grain(){writeln!(output,\"mk_parallel_apply(out,in,count,{grain},args,{name}_chunk);\").unwrap();}",
+        &plan,
+        b"letshare=ifaction==MAP{grain(&steps)}else{0};ifshare!=0{letn=num(&mutt,share);lets=f2(&mutt,b\"mk_parallel_apply(out,in,count,#,args,#_chunk);\\n\",n,name);add(&mutout,&t,s);}",
     )?;
     let mut pos = 0usize;
     while pos < model.len()
@@ -276,7 +279,9 @@ fn dispatcher(source: &[u8], emitter: &[u8], model: &[u8]) -> Option<()>
         if key >= 65 && key <= 81 {
             field(&c, &worker, (key - 65) as usize)?;
         } else if key >= 82 && key <= 85 {
-            field(&rust, &grain, (key - 82) as usize)?;
+            field(&plan, &grain, (key - 82) as usize)?;
+        } else if key == 87 || key == 88 {
+            field(&plan, &grain, (key - 83) as usize)?;
         } else if key == 86 {
             if begins(&c, worker[30], b"0") && begins(&c, worker[32], b"0") {
                 print_str("_");

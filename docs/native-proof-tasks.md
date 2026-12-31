@@ -234,19 +234,38 @@ decoder after the last row allocation. [FyLoaded](../toolchain/reciprocity/meta/
 replays the eleven calls with it and derives the rule table.
 [FySound](../toolchain/reciprocity/meta/invert-f-sound.goal) uses that
 decoder for the plain and certificate branches of a successful main trace.
+[GzStep](../toolchain/reciprocity/meta/invert-g-step.goal) makes the
+incoming rule prefix available during synthesis. It derives the
+next prefix after the push. [GzSound](../toolchain/reciprocity/meta/invert-g-sound.goal)
+applies this to all eleven calls before entering the command loop.
+[headread](../toolchain/reciprocity/headread.mkt) projects the generated
+`sort_of` call and the cache hit and direct return paths of `head`.
+[HzRun](../toolchain/reciprocity/meta/invert-h-run.goal) derives the
+memo operation, budget charge, SORT test and level read from a
+successful projected execution under the stated representation and
+branch conditions. [HzSound](../toolchain/reciprocity/meta/invert-h-sound.goal)
+uses those executions across all eleven registrations.
+[HzTyped](../toolchain/reciprocity/meta/invert-h-typed.goal) derives
+typing and set membership at the actual returned level, given the
+preceding inference. [HzComputed](../toolchain/reciprocity/meta/invert-h-computed.goal)
+constructs a direct return and an immediate hit from an empty head
+memo on a closed, nonzero SORT. It also derives decoder correctness
+after the write and the two judgments for the input term.
 
 The first open steps are constructing `HkMain` with the
-[registration trace](../toolchain/reciprocity/meta/invert-f-loaded.proof),
+[registration trace](../toolchain/reciprocity/meta/invert-h-adapt.proof),
 subsequent [bucket log](../toolchain/reciprocity/meta/invert-e-log.proof)
 and [command callback](../toolchain/reciprocity/meta/invert-f-visible.proof)
 from execution. Establish
 bucket indices, child liveness, the executed comparisons and link
 reads, metadata, reservation, the pushes and bucket publication.
 Establish the reserved word vectors and their mapping to syntax
-memory, the parser, synthesis and head observations of each
-[`FxCall`](../toolchain/reciprocity/meta/invert-f-step.proof),
+memory, the parser, synthesis and sort traces of each
+[`HzCall`](../toolchain/reciprocity/meta/invert-h-register.proof),
 and the transitions of `declaration` at the generated
-call sites. Connect executed reads to the same vector throughout
+call sites. Prove the syntax premise on a hit, the input tag and
+bucket preservation on a direct miss, and the behavior of the
+recursive LET and APP arms. Connect executed reads to the same vector throughout
 registration and command processing. Connect the production C
 execution to the [projected commands](../toolchain/reciprocity/meta/invert-c-machine.proof)
 and cover the remaining dispatch arms. Prove the raw arena layout,
@@ -273,7 +292,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,041 theorems with 1,851
+Normal and sanitizer replay each checked 3,086 theorems with 1,896
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -305,7 +324,15 @@ changed projections and conclusions ran against the full input at
 their respective stages. The eight further registration and command
 stages added 79 mutations with their dependencies. Four more tests
 changed the required membership, typing, plain endpoint and certificate
-boundaries on the complete input. The staged total is 1,273 per build.
+boundaries on the complete input. The two rule prefix stages replayed the
+full input and checked 13 mutations of the rule prefix and its use
+with the relevant dependencies. Seven head and sort stages replayed
+the full positive input and checked 72 proof mutations with their
+dependencies. The reader refused 35 C edits. Ten operand changes
+failed at `HzCode` on the complete projection-stage input. Five more
+tests changed only the required level, command endpoints, typing
+and membership on the full final input. The staged total is 1,408
+per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -313,8 +340,10 @@ replayed all derivations and required conclusions, the 28 logic
 controls, 64 earlier primitive reader cases and 61 new refusals.
 The other earlier refusals were checked at their respective stages.
 Rerunning the source and generated C readers in both builds produced
-the same 4,159,798-byte input. A separately rebuilt normal checker
-accepted that input too.
+the same 4,315,199-byte input. A separately rebuilt normal checker
+accepted that input too. For the head and sort stages, rebuilding the
+dependent kernel from the hash-checked snapshot reproduced the
+earlier generated C in both builds.
 The separate dependent tests rejected 68 invalid certificates and six
 invalid plain streams. Both builds accepted a theorem padded to exactly
 33,554,432 bytes, rejected one extra space and distinguished a closed
@@ -25629,7 +25658,7 @@ for the subsequent modular run.
 
 ### Wide division and paired timing checks on 2026-12-16
 
-The [C backend](../crates/makoto-cgen/src/int128.rs) computes signed
+The [C backend](../toolchain/cgen/fragments.c) computes signed
 and unsigned 128-bit quotients with word-sized divides. The
 [arithmetic audit](../formal/lean/audit/WideDivision.lean) covers the
 unsigned dispatch, both prefix lengths, casts, wrapped products and
@@ -38281,7 +38310,8 @@ Another 391 executable checks per target exercise every output prefix
 and uniform short-write limit for all seven writers. A separate
 [compiled-model test](../formal/native/windows/pair_checks/src/main.mkt) compares all
 65,793 inputs of length zero through two for `pair` against the
-[proof-admitted Core interpreter](../crates/kamotsu/examples/windows_pair_audit.rs).
+[Core interpreter](../formal/native/windows/pair_audit/main.mkt), after
+`makotoc` has proved the package.
 Both targets matched on every exit status. The 65,793-byte sequence has
 SHA-256 `3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e`.
 The ten native `pair` samples include a three-byte stream. The kernel
@@ -38398,7 +38428,7 @@ matched the local sweep.
 
 The `refine.py pair-sweep` command below runs the audit automatically
 with `--core-runner`. To run it alone use
-`target/debug/examples/windows_pair_audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
+`target/windows-pair-audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
 
 The [comparison](../formal/native/windows/compare_targets.py) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout
@@ -38453,11 +38483,12 @@ Core shared by both targets. CI builds the proofs from fresh directories.
 
 To reproduce, append `--proof-inputs target/windows-inputs/x86_64` to the release
 gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host build
-`cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit`,
-put the pinned Lean tools on PATH and run `export KAMOTSU="$PWD/target/debug/kamotsu"`.
-Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
+`kamotsu` and `makotoc` as described in the [toolchain guide](../toolchain/README.md) and the audit with
+`sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-pair-audit`,
+put the pinned Lean tools on PATH and run `export KAMOTSU="$PWD/target/makoto/bin/kamotsu"`.
+Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/makoto/bin/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
 on a trusted local export. For the input sweep run
-`python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
+`python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --makotoc target/makoto/bin/makotoc --core-runner target/windows-pair-audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
 For the stdout and diagnostic tables run
 `python3 -B formal/native/windows/refine.py writes x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
 and

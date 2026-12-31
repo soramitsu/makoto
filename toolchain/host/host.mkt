@@ -471,6 +471,62 @@ pub fn variable(name: &[u8], out: &mut Vec<u8>) -> bool uses alloc,env {
     true
 }
 
+// Whether this is Windows. A path there can start with a drive, as in C:/a,
+// and a person can write it with backslashes. Every result of a host call has
+// slashes on both systems.
+pub fn windows() -> bool uses env {
+    let mut name = [0u8;16];
+    host_calls::sys_system(0,&mut name) == 7 && name[0] == 87
+}
+
+// Whether a path names a drive of Windows.
+pub fn has_drive(path: &[u8]) -> bool uses env {
+    path.len() > 1 && path[1] == 58 && windows()
+}
+
+// Whether a path does not depend on the current directory.
+pub fn is_absolute(path: &[u8]) -> bool uses env {
+    if path.len() == 0 { return false; }
+    if path[0] == 47 { return true; }
+    if path[0] == 92 { return windows(); }
+    path.len() > 2 && (path[2] == 47 || path[2] == 92) && has_drive(&path)
+}
+
+// A path from a person or from the environment as the tools write it.
+// Elsewhere than on Windows a backslash is a part of a name and stays.
+pub fn slashes(path: &[u8]) -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,path.len());
+    assert room;
+    let change = windows();
+    let mut i = 0usize;
+    while i < path.len() decreases path.len()-i {
+        vec_push(&mut out,if change && path[i] == 92 { 47u8 } else { path[i] });
+        i += 1;
+    }
+    out
+}
+
+// Append the path in an environment variable. False if it is not set or empty.
+pub fn path_variable(name: &[u8], out: &mut Vec<u8>) -> bool uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    if !variable(&name,&mut words) || words.len() == 0 { return false; }
+    let path = slashes(&words);
+    let good = append(&mut out,&path);
+    assert good;
+    true
+}
+
+// The directory for temporary files.
+pub fn temporary() -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    if path_variable(b"TMPDIR",&mut out) { return out; }
+    if windows() && (path_variable(b"TMP",&mut out) || path_variable(b"TEMP",&mut out)) { return out; }
+    let good = append(&mut out,b"/tmp");
+    assert good;
+    out
+}
+
 // `No such file or directory (os error 2)`.
 pub fn message(code: i64) -> Vec<u8> uses alloc,env {
     let mut out: Vec<u8> = vec_new();

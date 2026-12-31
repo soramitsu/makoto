@@ -5,10 +5,8 @@ work=$(cd "$work" && pwd -P)
 trap 'rm -r "$work"' EXIT
 trap 'exit 1' INT TERM HUP
 if [[ -z $compiler ]]; then
-    (cd "$root" && cargo build --release --locked --offline -p kamotsu --bin kamotsu)
-    target=${CARGO_TARGET_DIR:-target}
-    if [[ $target != /* ]]; then target=$root/$target; fi
-    compiler=$target/release/kamotsu
+    compiler=$(command -v "${KAMOTSU:-kamotsu}") ||
+        { echo "missing ${KAMOTSU:-kamotsu}, give --kamotsu FILE" >&2; exit 2; }
 fi
 cp "$compiler" "$work/kamotsu"
 compiler=$work/kamotsu

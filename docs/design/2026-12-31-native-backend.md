@@ -18,9 +18,9 @@ Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `toolchai
 **Built on the same day, experimental**, under the [contract](../../toolchain/native/CONTRACT.md) between the parts ([overview](../../toolchain/native/README.md))
 
 - Typed Core in Makoto, with a C emitter whose output equals the seed's ([core](../../toolchain/native/core/README.md)). This holds for the whole of `toolchain/src`: its C, written from Core, is the pinned snapshot.
-- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS ([arm64](../../toolchain/native/arm64/README.md)).
+- A back end that turns a textual control-flow graph, Flow, into an ARM64 object, Mach-O for macOS or ELF for Linux ([arm64](../../toolchain/native/arm64/README.md)).
 - The lowering between them. A Makoto program in the subset becomes an executable without generated C for the program. `sh toolchain/native/check.sh SEED` compares such programs with the seed's C build.
-- One runtime object in C and scripts that link and verify an executable ([runtime](../../toolchain/native/runtime/README.md)).
+- One runtime object in C and scripts that link and verify an executable for macOS ([runtime](../../toolchain/native/runtime/README.md)) and for Linux ([linux](../../toolchain/native/linux/README.md)).
 
 None of it is part of the qualified toolchain.
 
@@ -170,19 +170,19 @@ S3 does not need one either. Chapter 05 §7.2 validates "the actual link image",
 - **Test.** The same object and tools give the same executable twice. Changing one byte of code, one relocation or one import in the executable is refused.
 - **Reopen if** building on a Mac without Apple's tools becomes a goal, or validating the system linker's image proves harder than writing one. The smaller answer is then a writer for a single object against `libSystem`. A general linker is not needed.
 
-### N7. Linux and Windows
+### N7. Linux and Windows (Linux on ARM64 built)
 
 - **Entry.** N5 on macOS. Nothing in Flow may name a target.
-- **What names macOS today.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
+- **What names a target.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
 
-| Part | macOS today | Linux ARM64 | Linux x86-64 | Windows |
+| Part | macOS | Linux ARM64, built | Linux x86-64 | Windows |
 | --- | --- | --- | --- | --- |
 | Instructions, `arm64/generate.mkt` and `encode.mkt` | ARM64 | The same | A second selector and encoder. Overflow comes from the flags there, and 128-bit products from one instruction | Either |
-| Stack probes, `PAGE` in `generate.mkt` | 16 KiB pages, touched in order | Pages of 4, 16 or 64 KiB, so probe every 4 KiB | 4 KiB | 4 KiB, and in order, because Windows commits the stack one guard page at a time |
+| Stack probes, `PAGE` and `SMALL_PAGE` in `generate.mkt` | 16 KiB pages, touched in order | Pages of 4, 16 or 64 KiB, so probe every 4 KiB | 4 KiB | 4 KiB, and in order, because Windows commits the stack one guard page at a time |
 | Calls | AAPCS64. The backend already gives each stack argument eight bytes, which is the standard rule and not Apple's | The same | Six argument registers | Four registers and 32 bytes of shadow space on x86-64. `x18` belongs to the system on ARM64, and the backend never touches it |
-| Object, `arm64/object.mkt` | Mach-O, symbols with an underscore | ELF, with a note that the stack is not executable | ELF | COFF, with unwind data for every function that has a frame |
+| Object | Mach-O, symbols with an underscore, `arm64/object.mkt` | ELF, with a note that the stack is not executable, `arm64/elf.mkt` | ELF | COFF, with unwind data for every function that has a frame |
 | Runtime object | `imports.txt` holds names of Apple's C library such as `___srget` and `___stdinp` | A list for musl | A list for musl | Binary mode for the standard streams, and a thread that reserves 256 MiB. There is no SIGPIPE |
-| `link.sh` and `verify.sh` | Apple's linker, ad-hoc signature, section flags of Mach-O | LLD, static musl, no signature | The same | LLD |
+| `link.sh` and `verify.sh` | Apple's linker, ad-hoc signature, section flags of Mach-O | `linux/`: LLD, static musl, no signature | The same | LLD |
 
 - **Order.** Linux ARM64 first: the same instructions with an ELF writer and the standard ABI in place of Apple's. Linux x86-64 next, which needs a second instruction selector. Windows last, on both processors, because it adds PE objects, its own calling conventions and its own stack probes.
 - **Deliver.** One object writer and ABI per target. Keep LLD and static musl on Linux and LLD on Windows, as the recipes do now (`05-toolchain.md:2445-2464`).

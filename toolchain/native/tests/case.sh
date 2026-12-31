@@ -23,39 +23,10 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-native-case.XXXXXXXX") || exit 2
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
-# limited PROGRAM NAME FAIL. Ten seconds of processor time and 8 MiB of
-# output are enough for every case. A signal ends a program that needs more.
-limited() {
-    # A program that never allocates leaves this empty.
-    : > "$work/$2.heap"
-    (ulimit -t 10; ulimit -f 16384; ulimit -c 0; HEAP_LOG=$work/$2.heap HEAP_FAIL=$3 exec "$1") > "$work/$2" 2> "$work/$2.err" < "$input"
-}
-
-# How a shell reports a signal. No test program uses these statuses.
-signal() { [ "$1" -gt 128 ] && [ "$1" -lt 160 ]; }
+. "$here/compare.sh"
 
 # A refusal has status 1, one line on standard error and no output.
 refusal() { [ "$1" -eq 1 ] && [ ! -s "$work/flow" ] && [ "$(wc -l < "$work/flow.err")" -eq 1 ] && grep -q '^native: byte [0-9]*: .' "$work/flow.err"; }
-
-# The same allocations one by one, and the same blocks released in any order.
-reordered() {
-    for file in want got; do
-        { grep -v '^give' "$work/$file.heap"; grep '^give' "$work/$file.heap" | sort; } > "$work/$file.sorted"
-    done
-    cmp -s "$work/want.sorted" "$work/got.sorted" && order=', released in another order'
-}
-
-# same FAIL: both programs do the same.
-same() {
-    want=0 got=0
-    limited "$reference" want "$1" || want=$?
-    limited "$work/native" got "$1" || got=$?
-    [ "$want" -eq "$got" ] || { echo "status $got instead of $want$(blame "$1")"; return 1; }
-    for part in '' .err .heap; do
-        cmp -s "$work/want$part" "$work/got$part" || { [ "$part" = .heap ] && reordered; } || { echo "different ${part:-output}$(blame "$1"): $(cmp "$work/want$part" "$work/got$part" 2>&1 | sed 's,/[^ ]*/,,g')"; return 1; }
-    done
-    ! signal "$got" || { echo "status $got"; return 1; }
-}
 
 # Which half is wrong, by a second translation of the Flow program.
 blame() {
@@ -112,13 +83,10 @@ check() {
         cc -std=c11 -O1 -w -fno-builtin-realloc -fno-builtin-free "$work/seed.c" "$tools/heap.o" -o "$work/seed" || { echo 'the C does not compile'; return 1; }
         mv "$work/seed" "$reference"
     fi
+    native=$work/native
     same 0 || return 1
     summary="$(wc -c < "$work/got" | tr -d ' ') bytes, status $got"
-    # Fail the first allocations, the last one and one in the middle.
-    count=$(grep -c '^take' "$work/got.heap")
-    for fail in $(awk -v n="$count" 'BEGIN { for (i = 1; i <= n && i <= 4; i++) print i; if (n > 5) print int(n / 2) + 2; if (n > 4) print n }' | sort -un); do
-        same "$fail" || return 1
-    done
+    failing || return 1
     echo "$summary, $count allocations$order"
 }
 

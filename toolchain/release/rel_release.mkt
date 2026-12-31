@@ -582,7 +582,7 @@ pub fn staged(r: &mut Release, out: &[u8], k: &Doc, p: usize, bytes: &[u8], b: &
     let name = named(&k,p);
     let own = artifact_name(&r,&k,p);
     let mut invalid: Vec<u8> = vec_new();
-    if own.len() > name.len() && !rel_windows::component(&name,&mut invalid) {
+    if (host::windows() || own.len() > name.len()) && !rel_windows::component(&name,&mut invalid) {
         let words = fill(b"invalid release filename: {}",&invalid,b"",b"");
         failed(&mut r,b"K0306",&words);
         return false;
@@ -641,7 +641,7 @@ fn divergent(r: &mut Release, name: &[u8], refusal: &rel_publish::Refusal) uses 
     rel_log::record(&mut r.log,b"release-divergent",&d,n);
 }
 
-pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8], problem: &[u8], s: &[u8], core: &Core) -> bool uses alloc, env, fs {
+pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8], problem: &[u8], s: &[u8], core: &Core, report: &[u8]) -> bool uses alloc, env, fs {
     if problem.len() > 0 { failed(&mut r,b"K0306",&problem); return false; }
     let name = named(&k,p);
     let mut refusal = rel_publish::refusal_record();
@@ -655,7 +655,10 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     }
     let link = fill(b"{}/release",&target,b"",b"");
     let n = decimal(r.objects);
-    let mut words = fill(b"wrote {}/{}.ofuda ({})",&link,&name,&r.digest);
+    // On Windows target/release is a file, so the generation is shown.
+    let mut shown: Vec<u8> = vec_new();
+    if host::windows() { put(&mut shown,&refusal.place); } else { put(&mut shown,&link); }
+    let mut words = fill(b"wrote {}/{}.ofuda ({})",&shown,&name,&r.digest);
     let rest = fill(b" and the evidence bundle ({} objects)",&n,b"",b"");
     put(&mut words,&rest);
     say(&mut r,b"Ofuda",&words);
@@ -676,7 +679,7 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     let artifact = text(&r.d,at(&r.d,r.root,b"artifact.digest"));
     let kind = text(&r.d,at(&r.d,r.root,b"codegen.evidence_kind"));
     let file = artifact_name(&r,&k,p);
-    let mut line = fill(b"published release {}/{} ({})",&link,&file,&artifact);
+    let mut line = fill(b"published release {}/{} ({})",&shown,&file,&artifact);
     let more = fill(b" from generation {}; stage S0, back-end evidence {}",&refusal.place,&kind,b"");
     put(&mut line,&more);
     say(&mut r,b"Kamotsu",&line);
@@ -692,6 +695,7 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     cert_value::put_text(&mut d,t,b"link",&link);
     cert_value::put_text(&mut d,t,b"generation",&refusal.place);
     if lock.len() > 0 { cert_value::put_text(&mut d,t,b"source_lock",&lock); }
+    put(&mut r.log.out,&report);
     rel_log::record(&mut r.log,b"release",&d,t);
     r.end = 0;
     true

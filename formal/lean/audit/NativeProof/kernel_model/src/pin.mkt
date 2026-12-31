@@ -2,19 +2,40 @@ use std::rust_tokens::find_sequence;
 use std::rust_tokens::scan;
 use std::bytes::equal;
 
-pub fn expected(host: &[u8]) -> Option<Vec<u8>> {
-    let prefix = b"const AUDITED_CORE_DIGEST: &str =";
-    let decl = find_sequence(&host,&prefix,0)?;
-    let literal = scan(&host,decl.end)?;
+// The 64 digits of a string literal that starts at or past `offset` and ends
+// its declaration. No second declaration follows.
+fn digits(host: &[u8], offset: usize, again: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let literal = scan(&host,offset)?;
     let a = literal.start;
     let b = literal.end;
     if b > host.len() || a >= b || b-a != 66 || host[a] != 34 || host[b-1] != 34 { return None; }
     let end = scan(&host,b)?;
     if end.start >= host.len() || host[end.start] != 59 { return None; }
-    match find_sequence(&host,&prefix,end.end) { Some(_) => { return None; }, None => {}, }
+    match find_sequence(&host,&again,end.end) { Some(_) => { return None; }, None => {}, }
     let hex = std::bytes::copy(&host[a+1..b-1])?;
     if hex.len() != 64 || !std::hex::is_lowercase(&hex) { return None; }
     Some(hex)
+}
+
+pub fn expected(host: &[u8]) -> Option<Vec<u8>> {
+    let rust = b"const AUDITED_CORE_DIGEST: &str =";
+    let name = b"const AUDITED:";
+    let makoto = b"const AUDITED: [u8;64] = b";
+    match find_sequence(&host,&rust,0) {
+        Some(decl) => {
+            match find_sequence(&host,&name,0) { Some(_) => { return None; }, None => {}, }
+            return digits(&host,decl.end,&rust);
+        },
+        None => {},
+    }
+    // Text that does not scan to its end could hide a second declaration.
+    let tokens = std::rust_tokens::tokenize(&host)?;
+    if tokens.len() == 0 { return None; }
+    // The first constant of that name has this type.
+    let first = find_sequence(&host,&name,0)?;
+    let decl = find_sequence(&host,&makoto,0)?;
+    if decl.start != first.start || decl.end >= host.len() || host[decl.end] != 34 { return None; }
+    digits(&host,decl.end,&name)
 }
 
 pub fn check(raw: &[u8], host: &[u8], candidate: bool) -> Option<Vec<u8>> {

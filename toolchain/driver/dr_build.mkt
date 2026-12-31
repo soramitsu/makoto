@@ -81,7 +81,7 @@ pub fn check(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 
 
 pub fn admitted(r: &mut Reporter, root: &[u8], p: &mut Package, carried: &Object) -> i32 uses alloc,env,fs,io,time {
     let s = dr_stage::stages(&carried);
-    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    let dir = dr_prove::prepare(&mut r,&p);
     if dir.len() == 0 { return 1; }
     let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
     dr_stage::remove(&dir);
@@ -224,7 +224,9 @@ pub fn emitted(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source
     emitted_for(&mut r,&mut p,&s,&dir,&source,release,b"")
 }
 
-fn executable(path: &[u8]) -> i64 uses fs {
+// Windows decides by the ending of the name.
+fn executable(path: &[u8]) -> i64 uses env,fs {
+    if host::windows() { return 0; }
     let h = os_open(&path,path.len(),0);
     if h < 0 { return h; }
     let done = host_calls::sys_chmod(h,0o755);
@@ -235,6 +237,14 @@ fn executable(path: &[u8]) -> i64 uses fs {
 // Move the program to its place, which a running one can hold.
 fn placed(r: &mut Reporter, a: &rc_macos::Artifact, root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
     let folder = src_object::below(&root,b"target/debug");
+    if host::windows() {
+        let mut problem: Vec<u8> = vec_new();
+        if !rel_windows::component(&name,&mut problem) {
+            let words = fill(b"invalid executable name: {}",&problem,b"",b"");
+            cmd_report::refuse(&mut r,&IO,&words);
+            return vec_new();
+        }
+    }
     let mut dest = src_object::below(&folder,&name);
     if rc_target::is_windows(rc_target::native()) { put(&mut dest,b".exe"); }
     let mut done = host::create_directories(&folder);
@@ -247,10 +257,11 @@ fn placed(r: &mut Reporter, a: &rc_macos::Artifact, root: &[u8], name: &[u8]) ->
     vec_new()
 }
 
-fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
+fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], remarks: bool, carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
     cmd_history::enter(&mut h,b"native");
     let part = match needs(&p.core) { Some(n) => n, None => { cmd_report::refuse(&mut r,b"K0101",b"the checked program cannot be read again"); return dr_stage::INFRASTRUCTURE; }, };
     let mut list = diag::diagnostics();
+    if !dr_tool::available(part,&mut list) { cmd_report::diagnostics(&mut r,&list,&p.e.src); return cmd_graph::status_of(&list); }
     let ready = rc_kept::planned(&mut p.tools.k,false,false,part,&carried,&mut list);
     if !ready.good { cmd_report::diagnostics(&mut r,&list,&p.e.src); return cmd_graph::status_of(&list); }
     dr_tool::recorded(&mut h,&mut p,&ready,&carried);
@@ -273,29 +284,31 @@ fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8]
     cmd_history::enter(&mut h,b"publish");
     let name = cert_text::copy(&p.i.root);
     let dest = placed(&mut r,&made,&root,&name);
-    dr_stage::remove(&out);
-    if dest.len() == 0 { return 1; }
+    if dest.len() == 0 { dr_stage::remove(&out); return 1; }
     let mut words = fill(b"linked {} (",&dest,b"",b"");
     cert_text::number(&mut words,made.size as u64);
     put(&mut words,b" bytes, ");
     put(&mut words,&made.digest);
     put(&mut words,b")");
     cmd_report::status(&r,b"cc",&words);
+    if remarks { dr_speed::report(&mut r,&mut p.tools.k,&carried,&p.i.root,&p.core,&p.e.src,false,part & rc_target::RUNTIME != 0,&source,&made.generated_c,&out); }
+    dr_stage::remove(&out);
     0
 }
 
-fn proved(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
+fn proved(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], remarks: bool, carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
     cmd_history::enter(&mut h,b"goals");
     let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
     dr_prove::observed(&mut h,&dir);
     if code != 0 { return code; }
     cmd_history::enter(&mut h,b"policy");
-    if !p.i.library { return native(&mut r,&mut p,&s,&dir,&root,&carried,&mut h); }
+    if !p.i.library { return native(&mut r,&mut p,&s,&dir,&root,remarks,&carried,&mut h); }
     cmd_report::status(&r,b"Kamotsu",b"source library proved; its modules build into each consuming executable");
+    if remarks { dr_speed::report(&mut r,&mut p.tools.k,&carried,&p.i.root,&p.core,&p.e.src,false,false,b"",b"",b""); }
     0
 }
 
-pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, remarks: bool, carried: &Object) -> i32 uses alloc,env,fs,io,time {
     let s = dr_stage::stages(&carried);
     let o = cmd_approval::operation(b"build",cmd_inputs::ANY,false);
     let mut h = cmd_history::start(&root,false);
@@ -304,8 +317,8 @@ pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 
         return 1;
     }, };
     let mut code = 1i32;
-    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
-    if dir.len() > 0 { code = proved(&mut r,&mut p,&s,&dir,&root,&carried,&mut h); }
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() > 0 { code = proved(&mut r,&mut p,&s,&dir,&root,remarks,&carried,&mut h); }
     dr_stage::remove(&dir);
     cmd_history::finish(&mut r,&h,&root,code);
     code

@@ -46,9 +46,17 @@ for file in "$export"/*/src/*.mkt; do
     [ ! -e "$place" ] || { echo "inspect.sh: duplicate linked file ${file##*/}" >&2; exit 1; }
     cp "$file" "$place"
 done
+# The front end writes the root module of a library itself. It has no goals.
+root_module=$work/sources/src/main.mkt
+written=
+if [ ! -e "$root_module" ]; then : > "$root_module"; written=1; fi
 : > "$work/verdicts"
 # shellcheck disable=SC2086
 "$tools/core-obligations" --rules=2 $closed "--sources=$work/sources" "--report=$work/verdicts" "$work/core.json" > "$work/goals"
+if [ -n "$written" ] && grep -q '"location":"src/main\.mkt' "$work/goals"; then
+    echo "inspect.sh: a goal in the generated root module" >&2
+    exit 1
+fi
 "$bin/makoto-package" lock "$export/$name" > "$work/lock"
 "$bin/makoto-package" locked "$export/$name" "$work/lock" > "$work/linked"
 policy=$export/$name/Kotowari.toml

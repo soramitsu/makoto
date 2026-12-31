@@ -1,0 +1,197 @@
+// Read the caller's checked Core operands and places. Slots are handles
+// to immutable values, so an argument remains valid after writeback.
+use values::Context;
+use std::json::field;
+use std::json::only_member;
+use std::json::is_value;
+
+fn get(cx: &Context, slots: &[usize], local: usize) -> Option<usize> {
+    if local >= slots.len() || values::kind(&cx,slots[local]) == values::MISSING { return None; }
+    Some(slots[local])
+}
+
+pub fn read(cx: &mut Context, d: &[u8], operand: usize, slots: &[usize]) -> Option<usize> uses alloc {
+    let op = only_member(&d,operand)?;
+    if is_value(&d,op.key,b"\"Copy\"") {
+        let local = contract_ops::id(&d,op.value)?;
+        return get(&cx,&slots,local);
+    }
+    if !is_value(&d,op.key,b"\"Const\"") { return None; }
+    if is_value(&d,op.value,b"\"Unit\"") { return values::unit(&mut cx); }
+    let c = only_member(&d,op.value)?;
+    if is_value(&d,c.key,b"\"Bool\"") { return contract_ops::boolean(&mut cx,&d,c.value); }
+    if !is_value(&d,c.key,b"\"Int\"") { return None; }
+    let ty = field(&d,c.value,b"ty");
+    if is_value(&d,ty,b"\"MathInt\"") || is_value(&d,ty,b"\"MathNat\"") { return None; }
+    contract_ops::constant(&mut cx,&d,ty,field(&d,c.value,b"value"))
+}
+
+fn projection(cx: &Context, d: &[u8], pos: usize, slots: &[usize]) -> Option<usize> {
+    let proj = only_member(&d,pos)?;
+    let index = contract_ops::id(&d,proj.value)?;
+    if is_value(&d,proj.key,b"\"Field\"") { return Some(index); }
+    if !is_value(&d,proj.key,b"\"Index\"") { return None; }
+    let value = get(&cx,&slots,index)?;
+    values::index(&cx,value)
+}
+
+fn start(d: &[u8], place: usize) -> Option<usize> {
+    let proj = field(&d,place,b"proj");
+    if proj >= d.len() || d[proj] != 91 || proj+1 >= d.len() { return None; }
+    Some(proj+1)
+}
+
+pub fn load(cx: &Context, d: &[u8], place: usize, slots: &[usize]) -> Option<usize> {
+    let local = contract_ops::id(&d,field(&d,place,b"local"))?;
+    let mut value = get(&cx,&slots,local)?;
+    let mut pos = start(&d,place)?;
+    while d[pos] != 93 {
+        if values::kind(&cx,value) != values::PARTS { return None; }
+        let entry = std::json::element(&d,pos)?;
+        let i = projection(&cx,&d,pos,&slots)?;
+        let child = values::get(&cx,value,i)?;
+        value = child;
+        pos = entry.next;
+    }
+    Some(value)
+}
+
+pub fn argument(cx: &mut Context, d: &[u8], arg: usize, slots: &[usize]) -> Option<usize> uses alloc {
+    let a = only_member(&d,arg)?;
+    if is_value(&d,a.key,b"\"Value\"") { return read(&mut cx,&d,a.value,&slots); }
+    if is_value(&d,a.key,b"\"Shared\"") || is_value(&d,a.key,b"\"Mut\"") {
+        return load(&cx,&d,a.value,&slots);
+    }
+    None
+}
+
+fn replace(cx: &mut Context, parent: usize, index: usize, value: usize) -> Option<usize> uses alloc {
+    let n = values::length(&cx,parent);
+    let mut fields: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut fields,n) { return None; }
+    for i in 0usize..n {
+        let previous = values::get(&cx,parent,i)?;
+        let child = if i == index { value } else { previous };
+        vec_push(&mut fields,child);
+    }
+    let tag = values::tag(&cx,parent);
+    values::aggregate(&mut cx,values::PARTS,tag,&fields)
+}
+
+fn write(cx: &mut Context, d: &[u8], place: usize, slots: &mut [usize], value: usize)
+        -> Option<()> uses alloc {
+    let local = contract_ops::id(&d,field(&d,place,b"local"))?;
+    if local >= slots.len() || values::kind(&cx,value) == values::MISSING { return None; }
+    let mut pos = start(&d,place)?;
+    // Resolve all indices against the original frame. Remember each
+    // parent and field for rebuilding the path from the leaf upwards.
+    let mut path: Vec<usize> = vec_new();
+    let mut parent = slots[local];
+    while d[pos] != 93 {
+        if values::kind(&cx,parent) != values::PARTS { return None; }
+        let n = values::length(&cx,parent);
+        if !values::charge(&mut cx,n) { return None; }
+        let entry = std::json::element(&d,pos)?;
+        let i = projection(&cx,&d,pos,&slots)?;
+        let child = values::get(&cx,parent,i)?;
+        if !vec_try_reserve(&mut path,2) { return None; }
+        vec_push(&mut path,parent);
+        vec_push(&mut path,i);
+        parent = child;
+        pos = entry.next;
+    }
+    let mut updated = value;
+    let mut end = path.len();
+    while end != 0 {
+        end -= 2;
+        let next = replace(&mut cx,path[end],path[end+1],updated)?;
+        updated = next;
+    }
+    slots[local] = updated;
+    Some(())
+}
+
+pub fn store(cx: &mut Context, d: &[u8], place: usize, slots: &mut [usize], value: usize)
+        -> bool uses alloc {
+    write(&mut cx,&d,place,&mut slots,value) == Some(())
+}
+
+fn constants() -> Option<()> uses alloc {
+    let mut cx = values::new();
+    let slots = [values::MISSING];
+    let unit = argument(&mut cx,b"{\"Value\":{\"Const\":\"Unit\"}}",0,&slots)?;
+    assert values::kind(&cx,unit) == values::UNIT;
+    let flag = argument(&mut cx,b"{\"Value\":{\"Const\":{\"Bool\":true}}}",0,&slots)?;
+    assert values::boolean(&mut cx,flag) == Some(bdd::ONE);
+    let low = b"{\"Const\":{\"Int\":{\"ty\":\"I8\",\"value\":\"-128\"}}}";
+    let below = b"{\"Const\":{\"Int\":{\"ty\":\"I8\",\"value\":\"-129\"}}}";
+    let signed = read(&mut cx,&low,0,&slots)?;
+    let w = values::word(&mut cx,signed)?;
+    assert w.width == 8 && w.signed && values::index(&cx,signed) == Some(128usize);
+    assert read(&mut cx,&below,0,&slots) == None;
+    assert argument(&mut cx,b"{\"Value\":{\"Copy\":0}}",0,&slots) == None;
+    Some(())
+}
+
+#[test]
+fn argument_constants_preserve_boolean_unit_and_signed_types() uses alloc {
+    assert constants() == Some(());
+}
+
+fn snapshot() -> Option<()> uses alloc {
+    let mut cx = values::new();
+    let a = values::input(&mut cx,0,8,false)?;
+    let b = values::input(&mut cx,1,8,false)?;
+    let c = values::input(&mut cx,2,8,false)?;
+    let fields = [a,b];
+    let pair = values::aggregate(&mut cx,values::PARTS,0,&fields)?;
+    let outer = [b,pair];
+    let root = values::aggregate(&mut cx,values::PARTS,0,&outer)?;
+    let index = read(&mut cx,b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"1\"}}}",0,&fields)?;
+    let mut slots = [root,index,values::MISSING];
+    let target = b"{\"Mut\":{\"local\":0,\"proj\":[{\"Field\":1},{\"Index\":1}]}}";
+    let sibling = b"{\"Shared\":{\"local\":0,\"proj\":[{\"Field\":1},{\"Field\":0}]}}";
+    let before = argument(&mut cx,b"{\"Value\":{\"Copy\":0}}",0,&slots)?;
+    assert argument(&mut cx,&target,0,&slots) == Some(b);
+    assert store(&mut cx,&target,field(&target,0,b"Mut"),&mut slots,c);
+    assert argument(&mut cx,&target,0,&slots) == Some(c);
+    assert argument(&mut cx,&sibling,0,&slots) == Some(a);
+    assert values::get(&cx,slots[0],0) == Some(b);
+    assert values::get(&cx,before,1) == Some(pair);
+    assert values::get(&cx,pair,1) == Some(b);
+    // A direct write can initialize a previously empty local.
+    assert read(&mut cx,b"{\"Copy\":2}",0,&slots) == None;
+    assert store(&mut cx,b"{\"local\":2,\"proj\":[]}",0,&mut slots,before);
+    assert read(&mut cx,b"{\"Copy\":2}",0,&slots) == Some(root);
+    Some(())
+}
+
+#[test]
+fn nested_writeback_preserves_siblings_and_old_arguments() uses alloc {
+    assert snapshot() == Some(());
+}
+
+fn refusals() -> Option<()> uses alloc {
+    let mut cx = values::new();
+    let index = values::input(&mut cx,1,64,false)?;
+    let single = [index];
+    let root = values::aggregate(&mut cx,values::PARTS,0,&single)?;
+    let mut slots = [root,index];
+    let dynamic = b"{\"local\":0,\"proj\":[{\"Index\":1}]}";
+    let outside = b"{\"local\":0,\"proj\":[{\"Field\":1}]}";
+    let inside = b"{\"local\":0,\"proj\":[{\"Field\":0}]}";
+    assert load(&cx,&dynamic,0,&slots) == None;
+    assert !store(&mut cx,&dynamic,0,&mut slots,root);
+    assert !store(&mut cx,&outside,0,&mut slots,root);
+    assert read(&mut cx,b"{\"Move\":1}",0,&slots) == None;
+    assert values::charge(&mut cx,values::WORK-2);
+    assert !store(&mut cx,&inside,0,&mut slots,root);
+    assert slots[0] == root && slots[1] == index;
+    assert load(&cx,&inside,0,&slots) == Some(index);
+    Some(())
+}
+
+#[test]
+fn symbolic_indices_and_exhausted_writes_leave_the_frame_unchanged() uses alloc {
+    assert refusals() == Some(());
+}

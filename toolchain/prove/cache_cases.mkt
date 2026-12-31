@@ -67,7 +67,8 @@ fn main() uses alloc,env,fs,io,time {
 }
 
 fn folder(name: &[u8]) -> Vec<u8> uses alloc,env,fs {
-    let made = match host::work_directory(b"/tmp",&name) { Ok(path) => path, Err(_) => { return cert_text::copy(b""); }, };
+    let parent = host::temporary();
+    let made = match host::work_directory(&parent,&name) { Ok(path) => path, Err(_) => { return cert_text::copy(b""); }, };
     let root = match host::canonical(&made) { Ok(path) => path, Err(_) => { return cert_text::copy(b""); }, };
     root
 }
@@ -99,7 +100,8 @@ fn a_replaced_directory_receives_nothing() uses alloc,env,fs {
     let evidence = src_object::below(&moved,b"evidence");
     assert holds(&evidence,b"second");
     let mode = match host::look(&evidence,false) { Ok(f) => f.mode, Err(_) => 0o777, };
-    assert mode & 0o077 == 0;
+    // On Windows the directory decides who reads the file.
+    assert host::windows() || mode & 0o077 == 0;
     assert pv_cache::discard(&s);
     assert !host::present(&evidence);
     pv_cache::release(&s);
@@ -127,10 +129,13 @@ fn large_and_linked_witnesses_are_refused() uses alloc,env,fs {
     assert pv_cache::read(&s,&mut more) == pv_cache::REJECTED;
     assert pv_cache::discard(&s);
     assert pv_cache::read(&s,&mut more) == pv_cache::MISS;
-    assert host_calls::sys_symlink(b"elsewhere",&evidence) == 0;
-    assert pv_cache::read(&s,&mut more) == pv_cache::REJECTED;
-    assert more.len() == 0;
-    assert pv_cache::discard(&s);
+    // Windows makes no links.
+    if !host::windows() {
+        assert host_calls::sys_symlink(b"elsewhere",&evidence) == 0;
+        assert pv_cache::read(&s,&mut more) == pv_cache::REJECTED;
+        assert more.len() == 0;
+        assert pv_cache::discard(&s);
+    }
     pv_cache::release(&s);
     // A key without a witness leaves no directory.
     assert !host::present(&s.path);

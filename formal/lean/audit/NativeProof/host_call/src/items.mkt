@@ -1,0 +1,148 @@
+// Find one item of a source file, take out the lifted expressions and
+// identify everything else by a digest of its tokens. Comments and layout
+// are no part of the tokens.
+use std::byte_fields::contains_word;
+use std::bytes::append;
+use std::bytes::equal;
+use std::rust_tokens::scan;
+use std::utf8::valid;
+
+// The start and the end of every token.
+pub fn split(text: &[u8]) -> Option<Vec<u64>> uses alloc {
+    if !valid(&text) { return None; }
+    let mut out: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let s = scan(&text,p)?;
+        if s.start == text.len() { break; }
+        if s.next <= p { return None; }
+        p = s.next;
+        let room = vec_try_reserve(&mut out,2);
+        if !room { return None; }
+        vec_push(&mut out,s.start as u64);
+        vec_push(&mut out,s.end as u64);
+    }
+    Some(out)
+}
+
+pub fn is(text: &[u8], t: &[u64], i: usize, word: &[u8]) -> bool {
+    if i >= t.len()/2 { return false; }
+    equal(&text[t[2*i] as usize..t[2*i+1] as usize],&word)
+}
+
+fn opens(text: &[u8], t: &[u64], i: usize) -> bool { is(&text,&t,i,b"(") || is(&text,&t,i,b"[") || is(&text,&t,i,b"{") }
+fn closes(text: &[u8], t: &[u64], i: usize) -> bool { is(&text,&t,i,b")") || is(&text,&t,i,b"]") || is(&text,&t,i,b"}") }
+
+// Whether the tokens of `part` stand at token i.
+fn stands(text: &[u8], t: &[u64], i: usize, part: &[u8], u: &[u64]) -> bool {
+    let n = u.len()/2;
+    if n > t.len()/2 || i > t.len()/2-n { return false; }
+    for k in 0usize..n {
+        if !is(&text,&t,i+k,&part[u[2*k] as usize..u[2*k+1] as usize]) { return false; }
+    }
+    true
+}
+
+pub struct Range {
+    pub first: usize,
+    pub last: usize,
+}
+
+// The only function, constant or structure with a name. What follows it has
+// to start another item, so that no part of it is left out.
+pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range> {
+    let n = t.len()/2;
+    let mut hit = n;
+    for i in 0usize..n {
+        if !is(&text,&t,i+1,&name) { continue; }
+        let function = is(&text,&t,i,b"fn") && is(&text,&t,i+2,b"(");
+        let constant = is(&text,&t,i,b"const") && is(&text,&t,i+2,b":");
+        let structure = is(&text,&t,i,b"struct") && is(&text,&t,i+2,b"{");
+        if !function && !constant && !structure { continue; }
+        if hit != n { return None; }
+        hit = i;
+    }
+    if hit == n { return None; }
+    let first = if hit > 0 && is(&text,&t,hit-1,b"pub") { hit-1 } else { hit };
+    let constant = is(&text,&t,hit,b"const");
+    let mut depth = 0usize;
+    let mut last = 0usize;
+    for i in hit+2..n {
+        if opens(&text,&t,i) { depth += 1; continue; }
+        if closes(&text,&t,i) {
+            if depth == 0 { return None; }
+            depth -= 1;
+            if depth == 0 && !constant && is(&text,&t,i,b"}") { last = i+1; break; }
+            continue;
+        }
+        if constant && depth == 0 && is(&text,&t,i,b";") { last = i+1; break; }
+    }
+    if last == 0 { return None; }
+    if last < n && !contains_word(b"pub fn const use struct enum mod",&text[t[2*last] as usize..t[2*last+1] as usize]) { return None; }
+    Some(Range { first: first, last: last })
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8], t: &[u64], from: usize, to: usize) -> Option<()> uses alloc {
+    if from > to || to > t.len()/2 { return None; }
+    for i in from..to {
+        if out.len() > 0 {
+            let gap = append(&mut out,b" ");
+            if !gap { return None; }
+        }
+        let ok = append(&mut out,&text[t[2*i] as usize..t[2*i+1] as usize]);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+// Every lift is a prefix and a suffix with the lifted tokens between them.
+// The captures of lift k are appended to `found` with k in `which`.
+pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut Vec<u64>, found: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = r.first;
+    while i < r.last
+        decreases r.last-i
+    {
+        let mut next = i;
+        for k in 0usize..lifts.len()/2 {
+            let head = split(&lifts[2*k])?;
+            let tail = split(&lifts[2*k+1])?;
+            if head.len() == 0 || tail.len() == 0 { return None; }
+            if !stands(&text,&t,i,&lifts[2*k],&head) { continue; }
+            let from = i+head.len()/2;
+            let mut depth = 0usize;
+            let mut end = from;
+            while end < r.last && !(depth == 0 && stands(&text,&t,end,&lifts[2*k+1],&tail))
+                decreases r.last-end
+            {
+                if opens(&text,&t,end) { depth += 1; }
+                if closes(&text,&t,end) {
+                    if depth == 0 { return None; }
+                    depth -= 1;
+                }
+                end += 1;
+            }
+            if end == from || end >= r.last { return None; }
+            put(&mut out,&text,&t,i,from)?;
+            let hole = append(&mut out,b" @");
+            if !hole { return None; }
+            let mut value: Vec<u8> = vec_new();
+            put(&mut value,&text,&t,from,end)?;
+            let a = vec_try_reserve(&mut which,1);
+            let b = vec_try_reserve(&mut found,1);
+            if !a || !b { return None; }
+            vec_push(&mut which,k as u64);
+            vec_push(&mut found,value);
+            next = end;
+            break;
+        }
+        if next == i {
+            put(&mut out,&text,&t,i,i+1)?;
+            next = i+1;
+        }
+        i = next;
+    }
+    Some(out)
+}

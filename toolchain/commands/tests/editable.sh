@@ -1,6 +1,7 @@
 # A root that is edited in place and pins its registry dependencies.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
+bare=yes
 profile=makoto-linear/3
 publish leaf 1.0.0 leaf
 publish leaf 1.1.0 leaf

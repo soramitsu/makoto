@@ -81,6 +81,7 @@ if [[ $models ]]; then export LEAN_PATH="$work:$models:$LEAN_PATH"; fi
 "$LAYOUT_CACHE" store.json
 "$LAYOUT_CASES" corpus > main.mkt
 production_package "$work/layouts" layouts
+printf '\n[capabilities]\nalloc = true\nio = true\n' >> "$work/layouts/Kamotsu.toml"
 cp main.mkt layouts/src/
 "$MAKOTOC" emit-core --std "$root/std" layouts > emitted
 printf %s "$(cat emitted)" > core.json

@@ -1,0 +1,303 @@
+// The control positions of a run, one line each, for the control reader of
+// src/events.mkt.
+//
+// Lean and the recorded transcripts describe a frame by a stack: a block of
+// statements with the next index, or a loop in one of three phases. The
+// interpreter runs compiled code (toolchain/interp/int_body.mkt) and build.sh
+// makes it keep the words that it runs. This module rebuilds the stacks from
+// the statements of the program and requires that every kept word is the one
+// where the stack stands. A choice is the place where the next word is.
+//
+//   P task function depth mode index site    a position: mode 0 is a block,
+//                 and 1, 2 and 3 a loop before its head, at its condition
+//                 and after its body
+//   V choice      0 or 1 for the blocks of an if, or the arm of a switch
+//   A mark        0 next, 1 loop, 2 enter a block, 3 call, 4 return, 5 break,
+//                 6 continue, 7 switch tasks, 8 end of a block, 9 switch
+//                 before a lock
+// A position without A is where the run stopped.
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::SWITCHARM_BODY;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_state::Exec;
+
+// The words of `Exec.trail`: four for each word that ran, and LEAVE where a
+// task gave way to the others.
+pub const STEP: usize = 4;
+const TASK: usize = 0;
+const FUNCTION: usize = 1;
+const DEPTH: usize = 2;
+const PLACE: usize = 3;
+pub const LEAVE: u64 = 18446744073709551615;
+
+// The stacks, linked through one list of cells. A frame has its function, its
+// top, the frame that called it, its depth, and whether it left at the lock
+// where it stands. An entry of a stack has its kind (BLOCK or the phase of a
+// loop), the list or statement, the index in a block and the entry below.
+const BLOCK: u64 = 0;
+const BEFORE: u64 = 1;
+const CONDITION: u64 = 2;
+const AFTER: u64 = 3;
+
+struct Stacks { cells: Vec<u64>, frames: Vec<u64> }
+
+fn put(out: &mut Vec<u64>, x: u64) uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    assert room;
+    vec_push(&mut out,x);
+}
+
+fn letter(out: &mut Vec<u8>, c: u8) uses alloc { let one = [c]; core_types::put(&mut out,&one); }
+
+fn line(out: &mut Vec<u8>, key: u8, words: &[u64]) uses alloc {
+    letter(&mut out,key);
+    for i in 0usize..words.len() { letter(&mut out,32); int_heap::put_word(&mut out,words[i]); }
+    letter(&mut out,10);
+}
+
+fn mark(out: &mut Vec<u8>, n: u64) uses alloc { let one = [n]; line(&mut out,65,&one); }
+
+fn node(z: &mut Stacks, kind: u64, what: u64, below: u64) -> u64 uses alloc {
+    let at = z.cells.len() as u64;
+    put(&mut z.cells,kind);
+    put(&mut z.cells,what);
+    put(&mut z.cells,0);
+    put(&mut z.cells,below);
+    at
+}
+
+fn body_of(p: &Image, fid: u64) -> u64 {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if fid >= len(&p,fns) as u64 { return 0; }
+    let func = item(&p,fns,fid as usize);
+    if get(&p,func,FUNC_INTRINSIC) != 0 { return 0; }
+    get(&p,func,FUNC_BODY)
+}
+
+// A frame at the start of a function, over the frame `caller` or 0. None for
+// a function without a body.
+fn enter(z: &mut Stacks, p: &Image, fid: u64, caller: u64, depth: u64) -> Option<u64> uses alloc {
+    let body = body_of(&p,fid);
+    if body == 0 { return None; }
+    let top = node(&mut z,BLOCK,body-1,0);
+    let at = z.cells.len() as u64;
+    put(&mut z.cells,fid);
+    put(&mut z.cells,top);
+    put(&mut z.cells,caller);
+    put(&mut z.cells,depth);
+    put(&mut z.cells,0);
+    Some(at)
+}
+
+fn push(z: &mut Stacks, f: usize, kind: u64, what: u64) uses alloc {
+    let below = z.cells[f+1];
+    let at = node(&mut z,kind,what,below);
+    z.cells[f+1] = at;
+}
+
+// Leave the blocks and loops inside the loop `up` levels out. A break leaves
+// that loop too and a continue starts it again.
+fn unwind(z: &mut Stacks, f: usize, up: u64, leaves: bool) -> Option<()> {
+    let mut left = up;
+    let mut top = z.cells[f+1] as usize;
+    while top != 0 {
+        let below = z.cells[top+3];
+        if z.cells[top] != BLOCK {
+            if left == 0 {
+                if z.cells[top] == CONDITION { return None; }
+                if leaves { z.cells[f+1] = below; } else { z.cells[top] = BEFORE; z.cells[f+1] = top as u64; }
+                return Some(());
+            }
+            left -= 1;
+        }
+        top = below as usize;
+    }
+    None
+}
+
+fn position(p: &Image, z: &Stacks, task: u64, f: usize, out: &mut Vec<u8>) uses alloc {
+    let top = z.cells[f+1] as usize;
+    let kind = z.cells[top];
+    let what = z.cells[top+1];
+    let mut index = 0u64;
+    let mut site = 0u64;
+    if kind == BLOCK {
+        index = z.cells[top+2];
+        if index < len(&p,what) as u64 { site = get(&p,item(&p,what,index as usize),STMT_SITE); }
+    } else { site = get(&p,what,STMT_SITE); }
+    let words = [task,z.cells[f],z.cells[f+3],kind,index,site];
+    line(&mut out,80,&words);
+}
+
+// Positions that compiled code passes without a word of its own: the end of
+// a block and the end of a loop's body.
+fn pass(p: &Image, z: &mut Stacks, task: u64, f: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    while true {
+        let top = z.cells[f+1] as usize;
+        if top == 0 { return None; }
+        if z.cells[top] == BLOCK && z.cells[top+2] == len(&p,z.cells[top+1]) as u64 {
+            position(&p,&z,task,f,&mut out);
+            mark(&mut out,8);
+            z.cells[f+1] = z.cells[top+3];
+        } else if z.cells[top] == AFTER {
+            position(&p,&z,task,f,&mut out);
+            mark(&mut out,0);
+            z.cells[top] = BEFORE;
+        } else { return Some(()); }
+    }
+    None
+}
+
+fn choose(out: &mut Vec<u8>, n: u64) uses alloc { let one = [n]; line(&mut out,86,&one); mark(&mut out,2); }
+
+// The word at `at` ran, and the next one is at `next`. `left` says that the
+// task gave way after it.
+fn advance(x: &Exec, p: &Image, z: &mut Stacks, task: u64, f: usize, at: usize, next: usize, left: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let top = z.cells[f+1] as usize;
+    let s = x.b.words[at] >> 8;
+    let kind = z.cells[top];
+    if kind != BLOCK {
+        let inner = payload(&p,get(&p,s,STMT_KIND));
+        if left { return None; }
+        if kind == BEFORE {
+            mark(&mut out,2);
+            z.cells[top] = CONDITION;
+            let head = get(&p,inner,STMTWHILE_HEAD);
+            push(&mut z,f,BLOCK,head);
+        } else if next == at+2 {
+            mark(&mut out,2);
+            z.cells[top] = AFTER;
+            let body = get(&p,inner,STMTWHILE_BODY);
+            push(&mut z,f,BLOCK,body);
+        } else {
+            if next as u64 != x.b.words[at+1] { return None; }
+            mark(&mut out,0);
+            z.cells[f+1] = z.cells[top+3];
+        }
+        return Some(());
+    }
+    let k = tag(&p,get(&p,s,STMT_KIND));
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    if k == STMTKIND_WITHLOCK && left {
+        if z.cells[f+4] == 1 { return None; }
+        z.cells[f+4] = 1;
+        mark(&mut out,9);
+        return Some(());
+    }
+    z.cells[f+4] = 0;
+    z.cells[top+2] += 1;
+    if left && k != STMTKIND_CALL && k != STMTKIND_RETURN { return None; }
+    if k == STMTKIND_IF {
+        let yes = next == at+2;
+        if !yes && next as u64 != x.b.words[at+1] { return None; }
+        choose(&mut out,if yes { 0u64 } else { 1u64 });
+        let block = get(&p,a,if yes { STMTIF_THEN_BLOCK } else { STMTIF_ELSE_BLOCK });
+        push(&mut z,f,BLOCK,block);
+    } else if k == STMTKIND_SWITCH {
+        let arms = get(&p,a,STMTSWITCH_ARMS);
+        let n = len(&p,arms);
+        let mut i = 0usize;
+        while i < n && x.b.words[at+2+i] != next as u64 { i += 1; }
+        if i == n { return None; }
+        choose(&mut out,i as u64);
+        let block = get(&p,item(&p,arms,i),SWITCHARM_BODY);
+        push(&mut z,f,BLOCK,block);
+    } else if k == STMTKIND_WHILE {
+        mark(&mut out,1);
+        push(&mut z,f,BEFORE,s);
+    } else if k == STMTKIND_RETURN {
+        mark(&mut out,4);
+        z.frames[task as usize] = z.cells[f+2];
+    } else if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+        mark(&mut out,if k == STMTKIND_BREAK { 5u64 } else { 6u64 });
+        return unwind(&mut z,f,get(&p,a,LOOPJUMP_DEPTH),k == STMTKIND_BREAK);
+    } else if k == STMTKIND_CALL || k == STMTKIND_WITHLOCK {
+        let callee = get(&p,a,if k == STMTKIND_CALL { STMTCALL_CALLEE } else { STMTWITHLOCK_CALLEE });
+        if body_of(&p,callee) == 0 { mark(&mut out,if left { 7u64 } else { 0u64 }); return Some(()); }
+        if left { return None; }
+        // The recorded interpreter ran these without a frame of their own.
+        if callee == z.cells[f] && x.b.info[int_body::INFO*(callee as usize)+int_body::FOLD] != 0 { return None; }
+        mark(&mut out,3);
+        let depth = z.cells[f+3]+1;
+        let frame = enter(&mut z,&p,callee,f as u64,depth)?;
+        z.frames[task as usize] = frame;
+    } else { mark(&mut out,0); }
+    Some(())
+}
+
+// Whether a word belongs to the top of a stack.
+fn stands(p: &Image, z: &Stacks, f: usize, w: u64) -> bool {
+    let top = z.cells[f+1] as usize;
+    let what = z.cells[top+1];
+    if z.cells[top] == BEFORE { return w == int_body::TOP | (what << 8); }
+    if z.cells[top] == CONDITION { return w == int_body::TEST | (what << 8); }
+    if z.cells[top] != BLOCK { return false; }
+    let s = item(&p,what,z.cells[top+2] as usize);
+    w == tag(&p,get(&p,s,STMT_KIND)) | (s << 8)
+}
+
+fn jumps(x: &Exec, i: usize) -> bool { x.trail[i] != LEAVE && x.b.words[x.trail[i+PLACE] as usize] & 255 == int_body::JUMP }
+
+// Write the positions of the run in `x`. None when the words are not a run of
+// this program.
+pub fn positions(x: &Exec, p: &Image, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut z = Stacks { cells: vec_new(), frames: vec_new() };
+    // Address 0 stands for no entry.
+    put(&mut z.cells,0);
+    let end = x.trail.len();
+    let mut i = 0usize;
+    while i < end {
+        if x.trail[i] == LEAVE { return None; }
+        if jumps(&x,i) { i += STEP; continue; }
+        let task = x.trail[i];
+        let fid = x.trail[i+FUNCTION];
+        let at = x.trail[i+PLACE] as usize;
+        i += STEP;
+        if task > 4096 { return None; }
+        while z.frames.len() <= task as usize { put(&mut z.frames,0); }
+        if z.frames[task as usize] == 0 {
+            // A task starts in its own function.
+            let first = enter(&mut z,&p,fid,0,1)?;
+            z.frames[task as usize] = first;
+        }
+        let f = z.frames[task as usize] as usize;
+        pass(&p,&mut z,task,f,&mut out)?;
+        if z.cells[f] != fid || z.cells[f+3] != x.trail[i-STEP+DEPTH] || !stands(&p,&z,f,x.b.words[at]) { return None; }
+        position(&p,&z,task,f,&mut out);
+        if i == end && x.stop != int_state::RUNNING {
+            // The call was made before its depth was refused.
+            if x.stop == int_state::CALL_DEPTH { mark(&mut out,3); }
+            return Some(());
+        }
+        let left = i < end && x.trail[i] == LEAVE;
+        if left { i += STEP; }
+        let next = if i < end && x.trail[i] != LEAVE { x.trail[i+PLACE] as usize } else { 0usize };
+        advance(&x,&p,&mut z,task,f,at,next,left,&mut out)?;
+    }
+    if x.stop == int_state::RUNNING && z.frames.len() > 0 && z.frames[0] == 0 { Some(()) } else { None }
+}

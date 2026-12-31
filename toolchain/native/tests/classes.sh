@@ -2,6 +2,9 @@
 # Check the class and the source position of faults, which the ordinary
 # runtime leaves out. runtime/tests/faults.c prints them.
 #   sh classes.sh TOOLS
+# ../linux/check.sh sets FAULTS, the runtime that prints them, LINK, the
+# start of a command that links, and RUN, the start of one that runs a
+# program on Linux.
 # Each line of classes.txt is NAME|CLASS|TEXT|SOURCE. The program has to
 # stop with the class, at the last place where TEXT occurs in SOURCE.
 set -eu
@@ -10,7 +13,8 @@ tools=$1
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-classes.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-sh "$here/../runtime/build.sh" "$work/faults.o" "$here/../runtime/tests/faults.c"
+if [ -n "${FAULTS:-}" ]; then cp "$FAULTS" "$work/faults.o"
+else sh "$here/../runtime/build.sh" "$work/faults.o" "$here/../runtime/tests/faults.c"; fi
 count=0 bad=0
 number() {
     n=0
@@ -29,9 +33,9 @@ while IFS='|' read -r name class text source; do
     if ! "$tools/flow" < "$work/source" > "$work/flow" 2> "$work/error" || ! "$tools/arm64" < "$work/flow" > "$work/program.o" 2> "$work/error"; then
         echo "$name: $(cat "$work/error")"; bad=1; continue
     fi
-    cc "$work/program.o" "$work/faults.o" -o "$work/program"
+    ${LINK:-cc -o} "$work/program" "$work/program.o" "$work/faults.o"
     status=0
-    "$work/program" > /dev/null 2> "$work/error" || status=$?
+    ${RUN:-} "$work/program" > /dev/null 2> "$work/error" < /dev/null || status=$?
     want="fault $(number "$class") $at"
     [ "$status" -eq 101 ] && [ "$(cat "$work/error")" = "$want" ] || { echo "$name: status $status, $(cat "$work/error") instead of $want"; bad=1; }
 done < "$here/classes.txt"

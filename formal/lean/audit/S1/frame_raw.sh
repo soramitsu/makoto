@@ -7,7 +7,7 @@ s1=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$s1/../../../.." && pwd -P)
 here=$root/formal/lean/audit/NativeProof
 pkg=$root/formal/native/s1_package
-kernel=$root/crates/kamotsu/src/native_proof/kernel.rs
+kernel=$root/toolchain/nativeproof/np_audited.mkt
 usage() {
     echo "usage: $0 --work NEW [--jobs 1..4] [--scalar] [--passes] [--checked TRUSTED_OBJECTS]... [--runner AUDIT_EXE]"
     echo "          [--release entry|structured PRELUDE CORE OFUDA EVIDENCE_DIR]"
@@ -61,7 +61,7 @@ select_runner
 collect() {
     local dest=$1
     mkdir "$dest"
-    cp "$kernel" "$dest/kernel.rs"
+    cp "$kernel" "$dest/np_audited.mkt"
     cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
     cp "$s1/frame_raw_events.lean.inc" "$dest/FrameRawEventTrials.lean"
     if [[ $passes ]]; then cp "$s1"/frame_passes.{sh,lean.inc,rs.in} "$dest/"; fi
@@ -83,7 +83,7 @@ collect() {
     cp "$s1/frame_raw_header.lean.inc" "$dest/header"
     cp "$s1/frame_raw_kernel.lean.inc" "$dest/tail"
     "$runner" --core > "$dest/frame"
-    "$KERNEL_MODEL" pinned "$dest/frame" "$dest/kernel.rs" "$dest/header" "$dest"
+    "$KERNEL_MODEL" pinned "$dest/frame" "$dest/np_audited.mkt" "$dest/header" "$dest"
     cat "$dest/Matched.lean" "$dest/tail" > "$dest/FrameRawPinned.lean"
 }
 collect "$logs/core"

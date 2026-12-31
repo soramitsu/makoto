@@ -13,12 +13,16 @@ bash formal/lean/audit/NativeProof/core_witness.sh
 bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$PWD/target/debug/kamotsu"
 ```
 
-The Core audit uses the production digest in `kernel.rs`. Pass
+The Core audit uses the reviewed digest in
+[`np_audited.mkt`](../../../../../toolchain/nativeproof/np_audited.mkt). Pass
 `--candidate-core` only while qualifying a replacement. This permits a
 different digest and skips the in-memory check, which needs a pinned kernel.
 Repeat `--matrix FILE` for extra JSON objects with `rows` and `weights`.
-Both audits accept `--runner PATH` for the production `native_kernel_audit`
-example and `--lean-path PATH` for already compiled audit modules.
+Both audits build [`kernel_runner.mkt`](../production/kernel_runner.mkt), which
+runs the checker in the production interpreter. They need a compiler built
+from the current sources in `MAKOTO_SEED`. `--runner PATH` names a finished
+program with the same interface, and `--lean-path PATH` already compiled
+audit modules.
 
 * `kernel_model` checks the digest, discovers the four actual function
   indices and produces typed and erased Lean declarations.

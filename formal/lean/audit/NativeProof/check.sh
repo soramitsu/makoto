@@ -80,6 +80,7 @@ bash audit/NativeProof/direct_constructor_refusal.sh
 bash audit/NativeProof/recursive_schemas.sh
 bash audit/NativeProof/recursive_schema_corpus/test.sh
 bash audit/NativeProof/emitted_domains/test.sh
+bash audit/NativeProof/kernel_model/test.sh
 bash audit/NativeProof/scalar_sources/test.sh
 bash audit/NativeProof/direct_receipts/test.sh
 bash audit/NativeProof/selected_sources/test.sh

@@ -39,7 +39,7 @@ if [[ -z ${KERNEL_CASES:-} ]]; then
 fi
 select_runner
 "$runner" --core > "$work/frame"
-"$KERNEL_MODEL" "$mode" "$work/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+"$KERNEL_MODEL" "$mode" "$work/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
     "$here/kernel_cases/Header.lean.in" "$work"
 {
     "$KERNEL_CASES" vectors

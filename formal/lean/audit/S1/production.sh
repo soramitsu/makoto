@@ -8,10 +8,9 @@ work=$(cd "$work" && pwd -P)
 trap 'rm -r "$work"' EXIT
 source "$s1/production/operations.sh"
 if [[ ${1:-} == compile ]]; then
-    [[ $# == 6 ]] || exit 2
-    source_path=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+    [[ $# == 4 && ( $4 == 0 || $4 == 1 ) ]] || exit 2
     output_path=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
-    compile_observer "$source_path" "$output_path" "$4" "$5" "$6"
+    compile_observer "$2" "$output_path" "$4"
     exit
 fi
 if [[ ${1:-} == gate && ${S1_PRODUCTION_DRIVER:-} && ${S1_LOAN_OBSERVER:-} ]]; then
@@ -72,7 +71,7 @@ case "${1:-}" in
     *)
         cat >&2 <<'HELP'
 usage: bash production.sh generate FAMILY OUT RELEASE CONTROLS VERIFY ROOT
-       bash production.sh compile SOURCE EXE ROOT RELEASE MODE
+       bash production.sh compile OBSERVER EXE RELEASE
        bash production.sh observe OBSERVER OUT SOURCE SPEC MODE COUNT DEFINITIONS
        bash production.sh verify OBSERVATION DEFINITIONS OPEN_IDS CAPABILITY
        bash production.sh retain OBSERVATION

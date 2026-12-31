@@ -1,0 +1,1154 @@
+// The macOS recipe with stand-ins for Xcode and the SDK. The tests are built
+// from the copies of placed.sh, so /Applications is below one directory and
+// every host can run them. The commands and records come from the constants
+// of the Rust recipe, not from this code. check.sh runs the real tools.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use rc_base::starts;
+use rc_stand_in_test::array;
+use rc_stand_in_test::at;
+use rc_stand_in_test::clear;
+use rc_stand_in_test::gone;
+use rc_stand_in_test::load;
+use rc_stand_in_test::once;
+use rc_stand_in_test::once_about;
+use rc_stand_in_test::root;
+use rc_stand_in_test::save;
+use rc_target::MACOS_ARM64;
+use src_object::Object;
+
+const USR: [u8; 81] = b"Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr";
+const KIT: [u8; 93] = b"Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+const CC: [u8; 373] = b"--no-default-config -target arm64-apple-macos14.0 -std=c11 -O3 -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror -Wdate-time -Wno-infinite-recursion -fno-stack-check -fno-stack-protector -fno-builtin -fno-modules -fno-autolink -D_FORTIFY_SOURCE=0 -g0 -fdebug-compilation-dir=. -integrated-as -isysroot {sdk} -nostdinc -isystem {resource}/include -isystem {sdk}/usr/include";
+const COMPILE: [u8; 44] = b" -MD -MF compile.d -c program.c -o program.o";
+const LINK: [u8; 244] = b"-arch arm64 -platform_version macos 14.0 {sdk_version} -syslibroot {sdk} -Z -ignore_auto_link -e _main -exported_symbol _main -adhoc_codesign -reproducible -fatal_warnings -dependency_info link.d -o program program.o {sdk}/usr/lib/libSystem.tbd";
+const HOST_LINK: [u8; 205] = b"-arch arm64 -platform_version macos 14.0 {sdk_version} -syslibroot {sdk} -Z -ignore_auto_link -e _main -exported_symbol _main -adhoc_codesign -reproducible -dead_strip -S -dependency_info link.d -o program";
+const IMPORTS: [u8; 172] = b"___srget ___stderrp ___stdinp ___stdoutp _bzero _calloc _dispatch_apply_f _exit _ferror _fflush _fgetc _flockfile _fputs _free _funlockfile _fwrite _memcpy _memmove _memset";
+const RUNTIME_IMPORTS: [u8; 888] = b"___chkstk_darwin ___error __tlv_bootstrap _abort _accept _arc4random_buf _bind _clock_gettime _close _closedir _connect _environ _fclose _fcntl _fdopendir _fileno _flock _freeaddrinfo _fstat _fstatat _fsync _getaddrinfo _getegid _geteuid _getsockname _getsockopt _kevent _kqueue _link _listen _malloc _memchr _mkdir _mmap _mprotect _munmap _nanosleep _open _openat _os_unfair_lock_lock _os_unfair_lock_trylock _os_unfair_lock_unlock _pipe _poll _posix_memalign _pread _pthread_attr_destroy _pthread_attr_init _pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_cond_signal _pthread_cond_wait _pthread_create _pthread_mutex_init _pthread_mutex_lock _pthread_mutex_unlock _pthread_once _pthread_sigmask _read _readdir _realloc _recv _sched_yield _send _setsockopt _shutdown _sigaction _snprintf _socket _strchr _strcmp _strlen _strncmp _strrchr _sysconf _tmpfile _unlink _write";
+const PROGRAM: [u8; 53] = b"#include <stdint.h>\nint main(void) {\n    return 0;\n}\n";
+const PLIST: [u8; 113] = b"<dict>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t<key>ProductVersion</key>\n\t<string>27.0</string>\n</dict>\n";
+const LIBRARIES: [u8; 72] = b"libLTO.dylib libcodedirectory.dylib libswiftDemangle.dylib libtapi.dylib";
+// What dyld_info prints for a program that loads libSystem alone, with the
+// spacing of Xcode 16 and of Xcode 27.
+const EARLIER: [u8; 120] = b"program [arm64]:\n    -linked_dylibs:\n        attributes     load path\n                       /usr/lib/libSystem.B.dylib\n";
+const LATER: [u8; 124] = b"program [arm64]:\n    -linked_dylibs:\n        attributes       load path\n                         /usr/lib/libSystem.B.dylib\n";
+const CLANG_VERSION: [u8; 43] = b"Apple clang version 21.0.0 (clang-2100.0.1)";
+const LD_VERSION: [u8; 32] = b"@(#)PROGRAM:ld PROJECT:ld-1230.1";
+const INVENTORY: [u8; 42] = b"unrecognized compiler dependency inventory";
+const UNREADABLE: [u8; 54] = b"could not read a file in the selected native toolchain";
+const CHANGED: [u8; 52] = b"a native input changed after the recipe was selected";
+const ONLY_RUNTIME: [u8; 87] = b"the services release requires exactly the embedded runtime, without installed libraries";
+
+fn usr(name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&USR,&name,b"") }
+
+fn kit(name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&KIT,&name,b"") }
+
+fn resource() -> Vec<u8> uses alloc { let own = usr(b"lib/clang/21"); at(&own) }
+
+fn in_kit(name: &[u8]) -> Vec<u8> uses alloc { let own = kit(&name); at(&own) }
+
+// A command with its logical names replaced as the build replaces them.
+fn filled(words: &[u8]) -> Vec<u8> uses alloc {
+    let own = resource();
+    let system = at(&KIT);
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < words.len() decreases words.len()-i {
+        if starts(&words[i..words.len()],b"{sdk}") { put(&mut out,&system); i += 5; continue; }
+        if starts(&words[i..words.len()],b"{resource}") { put(&mut out,&own); i += 10; continue; }
+        if starts(&words[i..words.len()],b"{sdk_version}") { put(&mut out,b"27.0"); i += 13; continue; }
+        cert_text::byte(&mut out,words[i]);
+        i += 1;
+    }
+    out
+}
+
+// Each tool notes how it was called. `more` is shell text that runs first.
+fn tool_text(index: usize, more: &[u8]) -> Vec<u8> uses alloc {
+    let own = root();
+    let head = fill(b"#!/bin/sh\nroot={}\nusr=$root/{}\nsdk=$root/{}\n",&own,&USR,&KIT);
+    let note = b"echo \"${0##*/} $*\" >> \"$root/log\"\necho \"$LC_ALL $SOURCE_DATE_EPOCH $ZERO_AR_DATE ${HOME-none}\" >> \"$root/settings\"\n";
+    let mut out = fill(b"{}{}{}",&head,&note,&more);
+    if index == 0 { put(&mut out,b"case \"$*\" in\n*--version) echo 'Apple clang version 21.0.0 (clang-2100.0.1)'; echo \"InstalledDir: $usr/bin\"; exit 0 ;;\n*-print-resource-dir) echo \"$usr/lib/clang/21\"; exit 0 ;;\n*' -x c -') cat > \"$root/probe\"\n    printf 'program.o: %s/usr/include/stdint.h \\\\\\n  %s/lib/clang/21/include/stddef.h\\n' \"$sdk\" \"$usr\"\n    exit 0 ;;\nesac\nlast= out= report= name= list=\nfor word; do\n    case \"$last\" in -o) out=$word ;; -MF) report=$word ;; esac\n    case \"$word\" in -M) list=1 ;; -*|/*) ;; *.c|*.S) name=$word ;; esac\n    last=$word\ndone\ncase \"$name\" in\nprogram.c) files=\"$sdk/usr/include/stdint.h\" ;;\n*.S) files=\"$sdk/SDKSettings.json\" ;;\n*) files=\"rt_abi.h $sdk/usr/include/stdio.h $sdk/usr/include/sys/socket.h\"\n    [ ! -d host-libs ] || files=\"$files host-libs/openssl/include/openssl/ssl.h\" ;;\nesac\nif [ -n \"$list\" ]; then echo \"program.o: $name $files\"; exit 0; fi\necho \"program.o: $name $files\" > \"$report\"\ncat \"$root/unit\" > \"$out\"\n"); }
+    if index == 1 { put(&mut out,b"[ \"$*\" != -v ] || { echo '@(#)PROGRAM:ld PROJECT:ld-1230.1' >&2; exit 0; }\nhere=$(pwd -P)\n{ printf '\\000@(#)PROGRAM:ld PROJECT:ld-1230.1\\000'\n  for word; do\n      case \"$word\" in /*.tbd|/*.dylib) printf '\\020%s\\000' \"$word\" ;; *.o|*.a) [ -f \"$word\" ] || exit 8; printf '\\020%s/%s\\000' \"$here\" \"$word\" ;; esac\n  done\n  printf '\\021/none\\000\\100%s/program\\000' \"$here\"; } > link.d\ncat \"$root/image\" > program\n"); }
+    if index == 2 { put(&mut out,b"case \"$*\" in -imports*) cat \"$root/imports\" ;; *) cat \"$root/libraries\" ;; esac\n"); }
+    out
+}
+
+// Xcode with every file that the recipe names. Most have their own path as
+// their text.
+fn xcode(more: &[u8]) -> bool uses alloc,fs {
+    if !clear() { return false; }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"bin/clang bin/ld bin/dyld_info",i);
+        let path = usr(&name);
+        let text = tool_text(i,&more);
+        if !save(&path,&text,0o755) { return false; }
+    }
+    for i in 0usize..6 {
+        let name = cert_text::word(b"lib/clang/21/include/stddef.h lib/libLTO.dylib lib/libcodedirectory.dylib lib/libswiftDemangle.dylib lib/libtapi.dylib lib/clang/21/lib/darwin/libclang_rt.asan_osx_dynamic.dylib",i);
+        let path = usr(&name);
+        if !save(&path,&path,0o644) { return false; }
+    }
+    // The last two are no stubs.
+    for i in 0usize..8 {
+        let name = cert_text::word(b"SDKSettings.json usr/lib/libSystem.tbd usr/include/stdint.h usr/include/stdio.h usr/include/sys/socket.h usr/lib/system/libx.tbd usr/lib/system/libx.txt usr/lib/system/.tbd",i);
+        let path = kit(&name);
+        if !save(&path,&path,0o644) { return false; }
+    }
+    let version = kit(b"System/Library/CoreServices/SystemVersion.plist");
+    let imports = fill(b"{}    -imports:\n        0x0000 _exit (from libSystem)\n",&LATER,b"",b"");
+    save(&version,&PLIST,0o644) && save(b"imports",&imports,0o644) && save(b"libraries",&LATER,0o644) && save(b"unit",b"object",0o644) && save(b"image",b"program",0o755)
+}
+
+fn put_digest(d: &mut Doc, table: usize, key: &[u8], text: &[u8]) uses alloc { let made = rc_base::text_digest(&text); cert_value::put_text(&mut d,table,&key,&made); }
+
+// The recipe that `rc_macos::measure` makes of the stand-ins, by hand.
+fn recipe(d: &mut Doc, more: &[u8]) -> usize uses alloc,env {
+    let r = cert_value::table(&mut d);
+    let id = rc_target::recipe(rc_target::PLAIN);
+    let target = rc_target::name();
+    let own = resource();
+    cert_value::put_text(&mut d,r,b"id",&id);
+    cert_value::put_text(&mut d,r,b"target",&target);
+    cert_value::put_text(&mut d,r,b"resource",&own);
+    let inputs = cert_value::put_table(&mut d,r,b"inputs");
+    let mut names = copy(b"{");
+    for i in 0usize..6 {
+        let name = cert_text::word(b"include/stddef.h SDKSettings.json System/Library/CoreServices/SystemVersion.plist usr/include/stdint.h usr/lib/libSystem.tbd usr/lib/system/libx.tbd",i);
+        let one = usr(b"lib/clang/21/include/stddef.h");
+        let other = kit(&name);
+        let file = rc_base::either(i == 0,&one,&other);
+        let path = at(&file);
+        let text = rc_base::either(i == 2,&PLIST,&file);
+        put_digest(&mut d,inputs,&path,&text);
+        let made = rc_base::text_digest(&text);
+        let head = rc_base::either(i == 0,b"\"resource/",b",\"sdk/");
+        let line = fill(b"{}{}\":\"{}\"",&head,&name,&made);
+        put(&mut names,&line);
+    }
+    put(&mut names,b"}");
+    let tools = cert_value::put_table(&mut d,r,b"tools");
+    for i in 0usize..3 {
+        let key = cert_text::word(b"cc linker sdk",i);
+        let t = cert_value::put_table(&mut d,tools,&key);
+        let version = rc_base::either(i == 0,&CLANG_VERSION,&LD_VERSION);
+        let shown = rc_base::either(i == 2,b"27.0",&version);
+        cert_value::put_text(&mut d,t,b"version",&shown);
+        let text = tool_text(i,&more);
+        let whole = rc_base::either(i == 2,&names,&text);
+        put_digest(&mut d,t,b"digest",&whole);
+    }
+    let look = tool_text(2,&more);
+    put_digest(&mut d,r,b"inspector",&look);
+    let libraries = cert_value::put_table(&mut d,r,b"tool_libraries");
+    for i in 0usize..4 {
+        let name = cert_text::word(&LIBRARIES,i);
+        let part = fill(b"lib/{}",&name,b"",b"");
+        let path = usr(&part);
+        put_digest(&mut d,libraries,&name,&path);
+    }
+    let record = plain_record(&d,r);
+    let made = cert_digest::of(b"recipe",&record);
+    cert_value::put_text(&mut d,r,b"digest",&made);
+    r
+}
+
+// The record of a recipe without a runtime, with its names in order.
+fn plain_record(d: &Doc, r: usize) -> Vec<u8> uses alloc,env {
+    let whole = fill(b"{}{}",&CC,&COMPILE,b"");
+    let compile = array(&whole);
+    let id = member(&d,r,b"id");
+    let imports = array(&IMPORTS);
+    let mut out = fill(b"{\"compile\":{},\"environment\":[[\"LC_ALL\",\"C\"],[\"SOURCE_DATE_EPOCH\",\"0\"],[\"ZERO_AR_DATE\",\"1\"]],\"id\":\"{}\",\"imports\":{},",&compile,&id,&imports);
+    let link = array(&LINK);
+    let target = member(&d,r,b"target");
+    let more = fill(b"\"inspect\":[\"-imports\",\"-linked_dylibs\",\"program\"],\"link\":{},\"sdk_root\":\"Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk\",\"stage\":\"S0\",\"target\":\"{}\",\"tool_libraries\":{",&link,&target,b"");
+    put(&mut out,&more);
+    let libraries = find(&d,r,b"tool_libraries");
+    for i in 0usize..4 {
+        let name = cert_text::word(&LIBRARIES,i);
+        let made = member(&d,libraries,&name);
+        let comma = rc_base::either(i > 0,b",",b"");
+        let line = fill(b"{}\"{}\":\"{}\"",&comma,&name,&made);
+        put(&mut out,&line);
+    }
+    put(&mut out,b"},\"toolchain\":\"Toolchains/XcodeDefault.xctoolchain/usr\",\"tools\":[");
+    let tools = find(&d,r,b"tools");
+    for i in 0usize..3 {
+        let key = cert_text::word(b"cc linker sdk",i);
+        let shown = cert_text::word(b"bin/clang bin/ld MacOSX.sdk",i);
+        let t = find(&d,tools,&key);
+        let version = member(&d,t,b"version");
+        let made = member(&d,t,b"digest");
+        if i == 2 { let look = member(&d,r,b"inspector"); let row = fill(b"[\"bin/dyld_info\",\"{}\"],",&look,b"",b""); put(&mut out,&row); }
+        let line = fill(b"[\"{}\",\"{}\",\"{}\"]",&shown,&version,&made);
+        put(&mut out,&line);
+        if i == 0 { put(&mut out,b","); }
+        if i == 1 { put(&mut out,b","); }
+    }
+    put(&mut out,b"]}");
+    out
+}
+
+// The commands of the units, one on each line, in logical names.
+fn unit_lines(provider: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..5 {
+        if i == 4 && !provider { continue; }
+        put(&mut out,&CC);
+        put(&mut out,b" -fno-gnu-inline-asm -fstack-check");
+        if provider && i == 0 { put(&mut out,b" -DMK_OPENSSL"); }
+        if provider && i == 1 { put(&mut out,b" -DMK_TLS"); }
+        if provider && (i < 2 || i == 4) { put(&mut out,b" -I host-libs/openssl/include"); }
+        let source = cert_text::word(b"host.c host_net.c rt_sched.c rt_switch_arm64.S host_crypto.c",i);
+        let object = cert_text::word(b"host.o host_net.o rt_sched.o rt_switch.o host_crypto.o",i);
+        let tail = fill(b" -MD -MF unit.d -MT program.o -c {} -o ../{}\n",&source,&object,b"");
+        put(&mut out,&tail);
+    }
+    out
+}
+
+// The words of a link with the runtime after its settings.
+fn linked(provider: bool) -> Vec<u8> uses alloc { rc_base::either(provider,b" program.o host.o host_net.o rt_sched.o rt_switch.o host_crypto.o host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a {sdk}/usr/lib/libSystem.tbd",b" program.o host.o host_net.o rt_sched.o rt_switch.o {sdk}/usr/lib/libSystem.tbd") }
+
+// The record of an extended recipe over `base`. A lock makes it recipe 3.
+fn extended_record(base: &[u8], headers: &[u8], lock: &[u8]) -> Vec<u8> uses alloc,env {
+    let provided = lock.len() > 0;
+    let switch = rc_stand_in_test::component(b"context-switch-arm64/1",b"rt_switch_arm64.S");
+    let host = rc_stand_in_test::component(b"host-runtime/2",b"rt_abi.h rt_internal.h host_io.c host_net.c host_crypto.c");
+    let scheduler = rc_stand_in_test::component(b"scheduler/1",b"rt_sched.c");
+    let mut out = fill(b"{\"base\":\"{}\",\"components\":[[\"context-switch-arm64/1\",\"{}\"],[\"host-runtime/2\",\"{}\"],",&base,&switch,&host);
+    let task = fill(b"[\"scheduler/1\",\"{}\"]",&scheduler,b"",b"");
+    put(&mut out,&task);
+    if provided { let own = fill(b",[\"unix-static-crypto/1\",\"{}\"]",&lock,b"",b""); put(&mut out,&own); }
+    let id = rc_target::recipe(if provided { rc_target::PROVIDER } else { rc_target::SERVICES });
+    let imports = array(&RUNTIME_IMPORTS);
+    let more = fill(b"],\"headers\":\"{}\",\"id\":\"{}\",\"imports\":{},",&headers,&id,&imports);
+    put(&mut out,&more);
+    let inputs = linked(provided);
+    let words = fill(b"{} -fatal_warnings{}",&HOST_LINK,&inputs,b"");
+    let link = array(&words);
+    let whole = fill(b"{} -fstack-check{}",&CC,&COMPILE,b"");
+    let program = array(&whole);
+    let commands = fill(b"\"link\":{},\"program\":{},",&link,&program,b"");
+    put(&mut out,&commands);
+    if provided { let own = fill(b"\"provider\":\"{}\",\"provider_imports\":[\"_qsort\",\"_time\"],",&lock,b"",b""); put(&mut out,&own); }
+    put(&mut out,b"\"units\":[");
+    let lines = unit_lines(provided);
+    let mut i = 0usize;
+    while true {
+        let line = cert_text::line(&lines,i);
+        if line.len() == 0 { break; }
+        if i > 0 { put(&mut out,b","); }
+        let shown = array(&line);
+        put(&mut out,&shown);
+        i += 1;
+    }
+    put(&mut out,b"]}");
+    out
+}
+
+fn same_text(a: &Doc, x: usize, b: &Doc, y: usize) -> bool uses alloc {
+    let one = cert_value::canonical(&a,x);
+    let two = cert_value::canonical(&b,y);
+    one.len() > 2 && is(&one,&two)
+}
+
+#[test]
+fn a_recipe_names_every_tool_input_and_command() uses alloc,env,fs,time {
+    assert xcode(b"");
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = rc_macos::measure(&mut d,&mut list);
+    let mut other = cert_value::new();
+    let want = recipe(&mut other,b"");
+    assert r != NONE && diag::count(&list) == 0 && same_text(&d,r,&other,want);
+    // The tools ran with these arguments and no other setting.
+    let flags = filled(&CC);
+    let log = load(b"log");
+    let expected = fill(b"clang --no-default-config -no-canonical-prefixes -print-resource-dir\nclang {} -M -MT program.o -x c -\nclang --version\nld -v\n",&flags,b"",b"");
+    assert is(&log,&expected);
+    let settings = load(b"settings");
+    assert is(&settings,b"C 0 1 none\nC 0 1 none\nC 0 1 none\nC 0 1 none\n");
+    let probe = load(b"probe");
+    assert is(&probe,b"#include <dispatch/dispatch.h>\n#include <limits.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    // Another byte in any of these files is another recipe.
+    let digest = member(&d,r,b"digest");
+    for i in 0usize..6 {
+        let part = cert_text::word(b"lib/libtapi.dylib lib/clang/21/include/stddef.h usr/include/stdint.h SDKSettings.json usr/lib/libSystem.tbd usr/lib/system/libx.tbd",i);
+        let one = usr(&part);
+        let two = kit(&part);
+        let file = rc_base::either(i < 2,&one,&two);
+        assert save(&file,b"changed",0o644);
+        let s = rc_macos::measure(&mut d,&mut list);
+        let made = member(&d,s,b"digest");
+        assert made.len() == 71 && !is(&made,&digest) && save(&file,&file,0o644);
+    }
+    let _swept = clear();
+}
+
+// A measurement with a changed system: the text of its only refusal.
+fn unmeasured(file: &[u8], text: &[u8], more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !xcode(&more) { return false; }
+    if file.len() > 0 {
+        let _gone = gone(&file);
+        if text.len() > 0 && !save(&file,&text,0o644) { return false; }
+    }
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    rc_macos::measure(&mut d,&mut list) == NONE && once(&list,&code,&words)
+}
+
+fn without(file: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time { unmeasured(&file,b"",b"",b"C0710",&words) }
+
+fn says_first(more: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time { unmeasured(b"",b"",&more,b"C0710",&words) }
+
+#[test]
+fn every_step_of_a_measurement_can_be_refused() uses alloc,env,fs,time {
+    let directory = b"unrecognized Apple clang resource directory";
+    assert says_first(b"case \"$*\" in *-print-resource-dir) echo \"$usr/lib/clang/21\"; exit 3 ;; esac\n",&directory);
+    assert says_first(b"case \"$*\" in *-print-resource-dir) echo \"$usr/lib/clang\"; exit 0 ;; esac\n",&directory);
+    assert says_first(b"case \"$*\" in *-print-resource-dir) echo \"$usr/lib/clang/21/include\"; exit 0 ;; esac\n",&directory);
+    assert says_first(b"case \"$*\" in *-print-resource-dir) echo /elsewhere/lib/clang/21; exit 0 ;; esac\n",&directory);
+    let prelude = b"could not inventory the generated prelude headers";
+    assert says_first(b"case \"$*\" in *' -x c -') exit 3 ;; esac\n",&prelude);
+    assert unmeasured(b"",b"",b"case \"$*\" in *' -x c -') echo 'other.o: x'; exit 0 ;; esac\n",b"C0712",&INVENTORY);
+    let outside = b"unexpected input in Apple prelude header search";
+    assert says_first(b"case \"$*\" in *' -x c -') echo 'program.o: /usr/include/stdint.h'; exit 0 ;; esac\n",&outside);
+    assert says_first(b"case \"$*\" in *' -x c -') echo \"program.o: $sdk/usr/../x.h\"; exit 0 ;; esac\n",&outside);
+    assert says_first(b"case \"$*\" in *' -x c -') echo \"program.o: $usr/lib/clang/21/../x.h\"; exit 0 ;; esac\n",&outside);
+    for i in 0usize..4 {
+        let part = cert_text::word(b"usr/include/stdint.h SDKSettings.json System/Library/CoreServices/SystemVersion.plist usr/lib/libSystem.tbd",i);
+        let file = kit(&part);
+        assert without(&file,&UNREADABLE);
+    }
+    let stubs = kit(b"usr/lib/system");
+    assert without(&stubs,b"could not inventory libSystem stubs");
+    let stub = kit(b"usr/lib/system/libx.tbd");
+    let inner = fill(b"{}/x",&stub,b"",b"");
+    assert xcode(b"") && gone(&stub) && save(&inner,b"",0o644);
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    assert rc_macos::measure(&mut d,&mut list) == NONE && once(&list,b"C0710",&UNREADABLE);
+    let unknown = b"could not identify the selected Apple tool";
+    assert says_first(b"case \"$*\" in *--version) echo 'Apple clang version 21'; exit 3 ;; esac\n",&unknown);
+    assert says_first(b"case \"$*\" in *--version) echo 'clang version 21'; exit 0 ;; esac\n",&unknown);
+    assert says_first(b"case \"$*\" in *--version) echo 'Apple clang version 21 /opt'; exit 0 ;; esac\n",&unknown);
+    assert says_first(b"case \"$*\" in -v) echo 'ld: LLD'; exit 0 ;; esac\n",&unknown);
+    // A tool that goes away after it named itself.
+    assert says_first(b"case \"$*\" in *--version) rm \"$0\"; echo 'Apple clang version 21'; exit 0 ;; esac\n",&UNREADABLE);
+    let plist = kit(b"System/Library/CoreServices/SystemVersion.plist");
+    assert unmeasured(&plist,b"<key>ProductVersion</key><string>27/1</string>",b"",b"C0710",b"unrecognized macOS SDK product version");
+    let look = usr(b"bin/dyld_info");
+    let library = usr(b"lib/libtapi.dylib");
+    assert without(&look,&UNREADABLE) && without(&library,&UNREADABLE);
+    let _swept = clear();
+}
+
+fn version_is(text: &[u8], expected: &[u8]) -> bool uses alloc,fs {
+    let file = kit(b"System/Library/CoreServices/SystemVersion.plist");
+    if !save(&file,&text,0o644) { return false; }
+    let mut list = diag::diagnostics();
+    let made = rc_macos::sdk_version(&mut list);
+    if expected.len() > 0 { return is(&made,&expected) && diag::count(&list) == 0; }
+    made.len() == 0 && once(&list,b"C0710",b"unrecognized macOS SDK product version")
+}
+
+#[test]
+fn an_sdk_has_one_dotted_version() uses alloc,env,fs {
+    assert clear();
+    let mut list = diag::diagnostics();
+    let none = rc_macos::sdk_version(&mut list);
+    assert none.len() == 0 && once(&list,b"C0710",b"missing macOS SDK identity");
+    assert version_is(&PLIST,b"27.0") && version_is(b"<key>ProductVersion</key>\n<string>14</string>",b"14") && version_is(b"<key>ProductVersion</key><string>26.4.1</string>",b"26.4.1");
+    for i in 0usize..9 {
+        let one = cert_text::word(b"27. .27 27..1 27.0.0.1 27.a - 27.0/ 27.0</key> +27",i);
+        let text = fill(b"<key>ProductVersion</key><string>{}</string>",&one,b"",b"");
+        assert version_is(&text,b"");
+    }
+    assert version_is(b"",b"") && version_is(b"<key>ProductVersion</key>",b"") && version_is(b"<key>ProductVersion</key><string></string>",b"");
+    assert version_is(b"<key>ProductVersion</key><real>27.0</real><string>27.0</string>",b"") && version_is(b"<key>ProductVersion</key><string>27.0",b"");
+    assert version_is(b"<string>27.0</string>",b"");
+    let _swept = clear();
+}
+
+fn logical(path: &[u8], expected: &[u8]) -> bool uses alloc { let own = resource(); let made = rc_macos::logical_name(&path,&own); is(&made,&expected) }
+
+fn unlisted(report: &[u8]) -> bool uses alloc { let paths = rc_base::header_paths(&report); !paths.good }
+
+#[test]
+fn an_input_is_named_below_a_measured_directory() uses alloc {
+    let own = resource();
+    let system = at(&KIT);
+    let builtin = src_object::below(&own,b"include/stddef.h");
+    let types = src_object::below(&system,b"usr/include/sys/types.h");
+    assert logical(&builtin,b"resource/include/stddef.h") && logical(&types,b"sdk/usr/include/sys/types.h");
+    let detour = src_object::below(&own,b"include/../types.h");
+    let other = src_object::below(&system,b"usr/../types.h");
+    assert logical(&detour,b"") && logical(&other,b"") && logical(b"/other/include/stddef.h",b"") && logical(&own,b"") && logical(&system,b"");
+    // One rule and names without quoting.
+    let paths = rc_base::header_paths(b"program.o: program.c /toolchain/lib/clang/20/include/stddef.h \\\n  /sdk/usr/include/sys/types.h\n");
+    assert paths.good && cert_text::entries(&paths.list) == 3;
+    let first = cert_text::entry(&paths.list,0);
+    let second = cert_text::entry(&paths.list,1);
+    let third = cert_text::entry(&paths.list,2);
+    assert is(&first,b"program.c") && is(&second,b"/toolchain/lib/clang/20/include/stddef.h") && is(&third,b"/sdk/usr/include/sys/types.h");
+    assert unlisted(b"another.o: program.c") && unlisted(b"program.o: program.c\nother.o: other.c") && unlisted(b"program.o: a\\ b.h");
+    assert unlisted(b"program.o: a.h # secondary") && unlisted(b"program.o: a$tag.h") && unlisted(b"program.o: \xff") && unlisted(b"unexpected: program.c");
+}
+
+#[test]
+fn an_extended_recipe_names_the_runtime_and_the_provider() uses alloc,env,fs {
+    assert clear() && rc_stand_in_test::provider(b"own",MACOS_ARM64,b"one") && rc_stand_in_test::provider(b"other",rc_target::LINUX_ARM64,b"one");
+    let o = rc_stand_in_test::carried();
+    let named = rc_stand_in_test::naming(b"own",MACOS_ARM64);
+    let theirs = rc_stand_in_test::naming(b"other",rc_target::LINUX_ARM64);
+    for k in 0usize..2 {
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,b"");
+        let base = member(&d,r,b"digest");
+        let runtime = rc_stand_in_test::runtime(&mut d,MACOS_ARM64,b"headers");
+        let provider = rc_stand_in_test::provided(&mut d,b"own",MACOS_ARM64,&named,7);
+        // What extends no release: a measurement without an inventory, an
+        // installed library, a provider that nobody named or for another
+        // target, and BLS signing beside it.
+        let bare = rc_host::empty(&mut d);
+        rc_stand_in_test::set_needs(&mut d,bare,1);
+        let mut why = diag::diagnostics();
+        assert !rc_macos::attach(&mut d,r,bare,&o,&mut why) && once(&why,b"C0712",b"missing services runtime header inventory");
+        let installed = rc_stand_in_test::copied(&mut d,provider);
+        rc_stand_in_test::drop_member(&mut d,installed,b"provider");
+        let nothing = rc_host::empty(&mut d);
+        let elsewhere = rc_stand_in_test::provided(&mut d,b"other",rc_target::LINUX_ARM64,&theirs,7);
+        let signing = rc_stand_in_test::copied(&mut d,provider);
+        rc_stand_in_test::set_needs(&mut d,signing,15);
+        for i in 0usize..4 {
+            let used = if i == 0 { installed } else if i == 1 { nothing } else if i == 2 { elsewhere } else { signing };
+            let mut refused = diag::diagnostics();
+            assert used != NONE && !rc_macos::attach(&mut d,r,used,&o,&mut refused) && once(&refused,b"C0712",&ONLY_RUNTIME);
+        }
+        let unnamed = rc_stand_in_test::provided(&mut d,b"own",MACOS_ARM64,b"",7);
+        let mut unknown = diag::diagnostics();
+        assert unnamed != NONE && !rc_macos::attach(&mut d,r,unnamed,&o,&mut unknown) && diag::count(&unknown) == 1;
+        let still = member(&d,r,b"digest");
+        assert is(&still,&base);
+        let h = if k == 0 { runtime } else { provider };
+        let headers = rc_host::runtime_headers(&d,h,MACOS_ARM64);
+        let mut lock: Vec<u8> = vec_new();
+        if k == 1 { let own = member(&d,find(&d,h,b"provider"),b"lock"); put(&mut lock,&own); }
+        let record = extended_record(&base,&headers,&lock);
+        let mut list = diag::diagnostics();
+        assert rc_macos::attach(&mut d,r,h,&o,&mut list) && diag::count(&list) == 0 && rc_stand_in_test::digest_is(&d,r,&record);
+        let id = member(&d,r,b"id");
+        let want = rc_target::recipe(if k == 0 { rc_target::SERVICES } else { rc_target::PROVIDER });
+        assert is(&id,&want) && same_text(&d,find(&d,r,b"host"),&d,h);
+        assert !rc_macos::attach(&mut d,r,h,&o,&mut list) && once(&list,b"C0712",&ONLY_RUNTIME);
+    }
+    let _swept = clear();
+}
+
+// A measurement of the runtime with the inventory that the stand-ins give.
+fn measured_runtime(d: &mut Doc) -> usize uses alloc {
+    let h = rc_host::empty(&mut d);
+    rc_stand_in_test::set_needs(&mut d,h,rc_target::RUNTIME);
+    for i in 0usize..4 {
+        let name = cert_text::word(b"host.c host_net.c rt_sched.c rt_switch_arm64.S",i);
+        let table = find(&d,h,b"units");
+        let u = cert_value::put_table(&mut d,table,&name);
+        let files = cert_value::put_table(&mut d,u,b"files");
+        let names = cert_value::put_table(&mut d,u,b"logical");
+        cert_value::put_table(&mut d,u,b"staged");
+        for k in 0usize..3 {
+            if (k == 2) != (i == 3) { continue; }
+            let part = cert_text::word(b"usr/include/stdio.h usr/include/sys/socket.h SDKSettings.json",k);
+            let file = kit(&part);
+            let path = at(&file);
+            let short = fill(b"sdk/{}",&part,b"",b"");
+            put_digest(&mut d,files,&path,&file);
+            put_digest(&mut d,names,&short,&file);
+        }
+    }
+    h
+}
+
+#[test]
+fn an_inventory_holds_what_each_unit_reads() uses alloc,env,fs,time {
+    assert xcode(b"") && rc_stand_in_test::provider(b"provider",MACOS_ARM64,b"one");
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,b"");
+    let h = rc_host::empty(&mut d);
+    rc_stand_in_test::set_needs(&mut d,h,1);
+    let want = measured_runtime(&mut d);
+    let mut list = diag::diagnostics();
+    assert !rc_macos::inventory(&mut d,r,h,3,&o,&mut list) && once(&list,b"C0712",b"the host runtime can be inventoried only against host libraries that were measured");
+    let mut none = diag::diagnostics();
+    assert rc_macos::inventory(&mut d,r,h,1,&o,&mut none) && diag::count(&none) == 0 && same_text(&d,h,&d,want);
+    let lines = unit_lines(false);
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..4 {
+        let line = cert_text::line(&lines,i);
+        let whole = filled(&line);
+        let source = cert_text::word(b"host.c host_net.c rt_sched.c rt_switch_arm64.S",i);
+        let mut cut = 0usize;
+        while cut < whole.len() && !starts(&whole[cut..whole.len()],b" -MD") decreases whole.len()-cut { cut += 1; }
+        let shown = fill(b"clang {} -M -MT program.o {}\n",&whole[0..cut],&source,b"");
+        put(&mut text,&shown);
+    }
+    let log = load(b"log");
+    assert is(&log,&text);
+    // Nothing is read a second time.
+    assert gone(b"log") && rc_macos::inventory(&mut d,r,h,1,&o,&mut none);
+    let quiet = load(b"log");
+    assert quiet.len() == 0;
+    // The variants with a library read its staged headers, the others none.
+    let p = rc_host::empty(&mut d);
+    let place = at(b"provider");
+    assert rc_provider::measure_at(&mut d,p,&place,MACOS_ARM64,b"",&o,&mut none) && rc_macos::inventory(&mut d,r,p,7,&o,&mut none);
+    let units = find(&d,p,b"units");
+    assert cert_value::size(&d,units) == 7;
+    for i in 0usize..5 {
+        let name = cert_text::line(b"host.c\nhost.c -DMK_OPENSSL\nhost_net.c\nhost_net.c -DMK_TLS\nhost_crypto.c",i);
+        let staged = find(&d,find(&d,units,&name),b"staged");
+        let with = i == 1 || i > 2;
+        assert staged != NONE && cert_value::size(&d,staged) == (if with { 1usize } else { 0usize });
+        assert !with || find(&d,staged,b"host-libs/openssl/include/openssl/ssl.h") != NONE;
+    }
+    let _swept = clear();
+}
+
+fn uninventoried(act: usize, more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !xcode(&more) { return false; }
+    let left_out = rc_base::either(act == 1,b"runtime/host_net.c",b"");
+    let o = rc_stand_in_test::carried_but(&left_out);
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,&more);
+    let first = rc_host::empty(&mut d);
+    rc_stand_in_test::set_needs(&mut d,first,1);
+    let earlier = measured_runtime(&mut d);
+    let h = if act == 2 { earlier } else { first };
+    if act == 2 {
+        // One unit was measured before a header changed.
+        let units = find(&d,h,b"units");
+        rc_stand_in_test::drop_member(&mut d,units,b"host_net.c");
+        let file = kit(b"usr/include/sys/socket.h");
+        if !save(&file,b"changed",0o644) { return false; }
+    }
+    let mut list = diag::diagnostics();
+    !rc_macos::inventory(&mut d,r,h,1,&o,&mut list) && once(&list,&code,&words)
+}
+
+fn outside(path: &[u8]) -> Vec<u8> uses alloc { fill(b"the checked host build read {}, which is outside the measured host libraries and the header inventory of the host runtime",&path,b"",b"") }
+
+#[test]
+fn every_step_of_an_inventory_can_be_refused() uses alloc,env,fs,time {
+    assert uninventoried(1,b"",b"C0711",b"could not stage a host runtime source");
+    assert uninventoried(2,b"",b"C0712",b"sdk/usr/include/sys/socket.h, a header of the host runtime, changed while the runtime was inventoried");
+    assert uninventoried(0,b"exit 3\n",b"C0710",b"could not inventory the headers of the checked host runtime");
+    assert uninventoried(0,b"echo 'other.o: host.c'; exit 0\n",b"C0712",&INVENTORY);
+    let near = outside(b"other.h");
+    let far = outside(b"/elsewhere/x.h");
+    let away = outside(b"host-libs/../x.h");
+    assert uninventoried(0,b"echo 'program.o: host.c other.h'; exit 0\n",b"C0712",&near);
+    assert uninventoried(0,b"echo 'program.o: host.c host-libs/../x.h'; exit 0\n",b"C0712",&away);
+    assert uninventoried(0,b"echo 'program.o: host.c /elsewhere/x.h'; exit 0\n",b"C0712",&far);
+    assert uninventoried(0,b"echo \"program.o: host.c $sdk/none.h\"; exit 0\n",b"C0710",&UNREADABLE);
+    assert uninventoried(0,b"echo \"program.o: rt_abi.h\"; exit 0\n",b"C0712",b"missing host runtime source in compiler inventory");
+    let _swept = clear();
+}
+
+// Whether a report of host.c agrees with the inventory `u`, or the words of
+// the refusal.
+fn unit_says(d: &Doc, u: usize, names: &[u8], expected: &[u8]) -> bool uses alloc,fs {
+    let mut paths = cert_text::list();
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::line(&names,i);
+        if name.len() == 0 { break; }
+        cert_text::push(&mut paths,&name);
+        i += 1;
+    }
+    let mut list = diag::diagnostics();
+    let good = rc_macos::check_unit(&d,u,rc_units::HOST,&paths,&mut list);
+    if expected.len() == 0 { return good && diag::count(&list) == 0; }
+    !good && once(&list,b"C0712",&expected)
+}
+
+#[test]
+fn a_unit_reads_its_inventory_and_nothing_else() uses alloc,env,fs {
+    assert clear() && save(b"socket.h",b"socket",0o644) && save(b"netdb.h",b"netdb",0o644);
+    let socket = at(b"socket.h");
+    let netdb = at(b"netdb.h");
+    let mut d = cert_value::new();
+    let u = cert_value::table(&mut d);
+    let files = cert_value::put_table(&mut d,u,b"files");
+    put_digest(&mut d,files,&socket,b"socket");
+    let staged = cert_value::put_table(&mut d,u,b"staged");
+    let evp = b"host-libs/openssl/include/openssl/evp.h";
+    let blst = b"host-libs/blst/include/blst.h";
+    cert_value::put_flag(&mut d,staged,&evp,true);
+    cert_value::put_flag(&mut d,staged,&blst,true);
+    let whole = fill(b"host.c\n{}\nhost-libs/openssl/include/./openssl//evp.h\nrt_abi.h\nhost-libs/blst/include/blst.h",&socket,b"",b"");
+    let plain = fill(b"host.c\n{}\n{}\nhost-libs/blst/include/blst.h",&socket,&evp,b"");
+    assert unit_says(&d,u,&plain,b"");
+    // Another file of the SDK, an installed library, the working directory
+    // and paths that leave the copies of the libraries.
+    let names = b"/opt/homebrew/opt/openssl@3/include/openssl/evp.h\n/usr/local/include/blst.h\nother.h\nhost_io.h\nprogram.c\nhost-libs/../x.h\nhost-libs/openssl/../../../x.h\nhost-libs/openssl/include/openssl/ssl.h\nhost-libs/openssl/include/openssl/EVP.h\nhost-libs/blst/include/sub dir/blst.h\nhost-libs\nsub/../host.c";
+    for i in 0usize..14 {
+        let one = cert_text::line(&names,i);
+        let detour = at(b"sub/../socket.h");
+        let other = rc_base::either(i == 12,&netdb,&detour);
+        let path = rc_base::either(i < 12,&one,&other);
+        let report = fill(b"{}\n{}",&plain,&path,b"");
+        let words = outside(&path);
+        assert unit_says(&d,u,&report,&words);
+    }
+    // A report that does not name the source is not one of this unit.
+    let source = fill(b"{}\n{}\n{}",&socket,&evp,&blst);
+    assert unit_says(&d,u,&source,b"missing checked host source in compiler inventory");
+    // A header that is no longer read took another branch somewhere.
+    let first = fill(b"host.c\n{}\n{}",&evp,&blst,b"");
+    let unread = fill(b"the checked host build did not read {}, a header of the inventory of the host runtime",&socket,b"",b"");
+    assert unit_says(&d,u,&first,&unread);
+    let second = fill(b"host.c\n{}\n{}",&socket,&evp,b"");
+    assert unit_says(&d,u,&second,b"the checked host build did not read host-libs/blst/include/blst.h, a header of the inventory of the host runtime");
+    assert save(b"socket.h",b"another socket.h",0o644);
+    let changed = fill(b"{}, a header of the host runtime, changed after it was measured",&socket,b"",b"");
+    assert unit_says(&d,u,&plain,&changed) && whole.len() > plain.len();
+    let _swept = clear();
+}
+
+fn warned(text: &[u8], stage: &[u8], archives: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    if rc_macos::link_report(&text,&stage,&archives,&mut list) { return diag::count(&list) != 0; }
+    once(&list,b"C0712",b"Apple ld reported an unexpected condition while linking the checked host program")
+}
+
+fn newer(archive: &[u8], version: &[u8]) -> Vec<u8> uses alloc { fill(b"ld: warning: object file ({}[3](libssl-lib-d1_lib.o)) was built for newer 'macOS' version (27.0) than being linked ({})\n",&archive,&version,b"") }
+
+#[test]
+fn a_checked_link_reports_one_known_condition() uses alloc {
+    let own = b"host-libs/openssl/lib/libssl.a";
+    let known = newer(b"/stage/host-libs/openssl/lib/libssl.a",b"14.0");
+    let twice = fill(b"{}\n{}",&known,&known,b"");
+    let both = fill(b"{} host-libs/blst/lib/libblst.a",&own,b"",b"");
+    assert !warned(b"",b"/stage",&own) && !warned(&twice,b"/stage",&own) && !warned(&twice,b"/stage",&both);
+    // An archive that is no staged copy, another version, another report.
+    let installed = newer(b"/opt/homebrew/Cellar/openssl@3/3.5.10/lib/libssl.a",b"14.0");
+    let older = newer(b"/stage/host-libs/openssl/lib/libssl.a",b"13.0");
+    let longer = newer(b"/stage/host-libs/openssl/lib/libssl.a.other",b"14.0");
+    let search = fill(b"{}ld: warning: search path '/usr/local/lib' not found\n",&known,b"",b"");
+    assert warned(&installed,b"/stage",&own) && warned(&older,b"/stage",&own) && warned(&longer,b"/stage",&own) && warned(&search,b"/stage",&own);
+    assert warned(b"ld: warning: ignoring duplicate libraries: 'libcrypto.a'\n",b"/stage",&own) && warned(&known,b"/stage",b"");
+    assert warned(b"ld: warning: object file (/stage/host-libs/openssl/lib/libssl.a[3](x.o)) has no symbols\n",b"/stage",&own);
+    // The path of a stage can hold a bracket or the words of the report.
+    let blst = b"host-libs/blst/lib/libblst.a";
+    let bracket = newer(b"/out/build[arm]/stage/host-libs/blst/lib/libblst.a",b"14.0");
+    let cut = newer(b"/out/build",b"14.0");
+    assert !warned(&bracket,b"/out/build[arm]/stage",&blst) && warned(&cut,b"/out/build[arm]/stage",&blst);
+    let quoting = newer(b"/out/x) was built for newer 'macOS' version (1/host-libs/blst/lib/libblst.a",b"14.0");
+    assert !warned(&quoting,b"/out/x) was built for newer 'macOS' version (1",&blst);
+}
+
+fn opened(report: &[u8], staged: &[u8], others: &[u8]) -> bool uses alloc {
+    let mut names = cert_text::list();
+    rc_linux::listing(&mut names,&staged);
+    let made = rc_macos::link_inputs(&report,&names);
+    let mut want = cert_text::list();
+    rc_linux::listing(&mut want,&others);
+    made.good == (others.len() > 0) && rc_linux::same(&made.others,&want)
+}
+
+fn record(out: &mut Vec<u8>, op: u8, name: &[u8]) uses alloc { cert_text::byte(&mut out,op); put(&mut out,&name); cert_text::byte(&mut out,0); }
+
+// The report of a linker that opened these files.
+fn report(names: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    record(&mut out,0,b"@(#)PROGRAM:ld PROJECT:ld-1\n");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        record(&mut out,0x10,&name);
+        i += 1;
+    }
+    record(&mut out,0x11,b"/absent/libSystem.dylib");
+    record(&mut out,0x40,b"/stage/program");
+    out
+}
+
+#[test]
+fn a_link_report_names_every_staged_input() uses alloc {
+    let staged = b"/stage/program.o /stage/host.o /stage/host-libs/openssl/lib/libcrypto.a";
+    let stub = in_kit(b"usr/lib/libSystem.tbd");
+    let all = fill(b"{} {}",&staged,&stub,b"");
+    let good = report(&all);
+    assert opened(&good,&staged,&stub);
+    // The compiler's runtime archive is an input that no recipe holds.
+    let runtime = b"/toolchain/lib/clang/21/lib/darwin/libclang_rt.osx.a";
+    let more = fill(b"{} {} {}",&all,&runtime,&runtime);
+    let both = fill(b"{} {}",&stub,&runtime,b"");
+    let with = report(&more);
+    assert opened(&with,&staged,&both);
+    // A staged input that was not opened, and no stub.
+    let fewer = fill(b"/stage/program.o /stage/host.o /stage/host.o {}",&stub,b"",b"");
+    let missing = report(&fewer);
+    let bare = report(&staged);
+    assert opened(&missing,&staged,b"") && opened(&bare,&staged,b"");
+    let one = fill(b"/stage/program.o {}",&stub,b"",b"");
+    let closed = report(&one);
+    let none = report(&stub);
+    assert opened(&closed,b"/stage/program.o",&stub) && opened(&none,b"/stage/program.o",b"");
+    // Another form: no version or two, an unknown record, no end, no text.
+    let mut bad = fill(b"{}",&good,b"",b"");
+    record(&mut bad,0x55,b"unknown-record");
+    assert opened(&bad,&staged,b"") && opened(b"",&staged,b"") && opened(b"\x10missing-terminator",b"program.o",b"") && opened(b"\x55unknown-record\0",b"program.o",b"");
+    assert opened(&good[29..good.len()],&staged,b"") && opened(&good[0..good.len()-1],&staged,b"");
+    let twice = fill(b"{}{}",&good,&good[0..30],b"");
+    assert opened(&twice,&staged,b"");
+    let mut other: Vec<u8> = vec_new();
+    record(&mut other,0,b"ld64");
+    put(&mut other,&good[30..good.len()]);
+    assert opened(&other,&staged,b"");
+    let mut text = fill(b"{}",&good,b"",b"");
+    record(&mut text,0x10,b"/\xff");
+    assert opened(&text,&staged,b"");
+}
+
+fn audited(names: &[u8], extra: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,fs {
+    let mut d = cert_value::new();
+    let r = cert_value::table(&mut d);
+    let inputs = cert_value::put_table(&mut d,r,b"inputs");
+    let known = at(b"header.h");
+    put_digest(&mut d,inputs,&known,b"original");
+    let mut paths = cert_text::list();
+    rc_linux::listing(&mut paths,&names);
+    let want = rc_base::text_digest(b"library");
+    let mut list = diag::diagnostics();
+    let good = rc_macos::check_inputs(&d,r,&paths,&extra,&want,&mut list);
+    if code.len() == 0 { return good && diag::count(&list) == 0; }
+    !good && once(&list,&code,&words)
+}
+
+#[test]
+fn an_input_is_bound_and_unchanged() uses alloc,env,fs {
+    assert clear() && save(b"header.h",b"original",0o644) && save(b"library",b"library",0o644) && save(b"unknown.h",b"original",0o644);
+    let known = at(b"header.h");
+    let library = at(b"library");
+    let unknown = at(b"unknown.h");
+    let unbound = b"an input to the native build is outside the selected recipe";
+    let both = fill(b"{} {}",&known,&library,b"");
+    assert audited(&known,b"",b"",b"") && audited(&both,&library,b"",b"") && audited(b"",b"",b"",b"");
+    assert audited(&both,b"",b"C0712",&unbound) && audited(&unknown,b"",b"C0712",&unbound) && audited(&unknown,&library,b"C0712",&unbound);
+    assert save(b"library",b"other",0o644) && audited(&both,&library,b"C0712",&CHANGED);
+    assert save(b"header.h",b"changed",0o644) && audited(&known,b"",b"C0712",&CHANGED);
+    assert gone(b"header.h") && audited(&known,b"",b"C0710",&UNREADABLE);
+    let _swept = clear();
+}
+
+fn imported(rows: &[u8], more: &[u8], words: &[u8]) -> bool uses alloc {
+    for k in 0usize..2 {
+        let head = rc_base::either(k == 0,&EARLIER,&LATER);
+        let text = fill(b"{}    -imports:\n{}",&head,&rows,b"");
+        let mut list = diag::diagnostics();
+        let good = rc_macos::check_imports(&text,&more,&mut list);
+        if words.len() == 0 && (!good || diag::count(&list) != 0) { return false; }
+        if words.len() > 0 && (good || !once(&list,b"C0713",&words)) { return false; }
+    }
+    true
+}
+
+fn unlinked(text: &[u8], words: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let mut other = diag::diagnostics();
+    let rest = fill(b"{}-imports:\n0x0000 _exit (from libSystem)\n",&text,b"",b"");
+    let first = rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",&mut list);
+    let second = rc_macos::check_imports(&rest,b"",&mut other);
+    let known = rc_base::either(words.len() == 0,b"the checked host program links a dynamic library other than libSystem",&words);
+    let closed = rc_base::either(words.len() == 0,b"unrecognized linked import inventory",&words);
+    !first && !second && once(&list,b"C0713",&known) && once(&other,b"C0713",&closed)
+}
+
+#[test]
+fn a_program_imports_only_named_functions_of_libsystem() uses alloc {
+    let form = b"unrecognized linked import inventory";
+    assert imported(b"",b"",b"");
+    let mut i = 0usize;
+    while i < 200 decreases 200-i {
+        let name = cert_text::word(&IMPORTS,i);
+        if name.len() == 0 { break; }
+        let row = fill(b"        0x0000 {} (from libSystem)\n",&name,b"",b"");
+        assert imported(&row,b"",b"");
+        i += 1;
+    }
+    assert i == 19;
+    i = 0;
+    while i < 200 decreases 200-i {
+        let name = cert_text::word(&RUNTIME_IMPORTS,i);
+        if name.len() == 0 { break; }
+        let row = fill(b"0x0000 {} (from libSystem)\n",&name,b"",b"");
+        let words = fill(b"native artifact imports disallowed symbol {}",&name,b"",b"");
+        assert imported(&row,b"",&words) && imported(&row,&rc_macos::RUNTIME_IMPORTS,b"");
+        i += 1;
+    }
+    assert i == 78;
+    assert imported(b"0x0000 _unknown (from libSystem)\n",&RUNTIME_IMPORTS,b"native artifact imports disallowed symbol _unknown");
+    let rows = b"0x0000 _open (from elsewhere)\n0x0000 _open (from libSystem) extra\ngarbage\n0x _fwrite (from libSystem)\n0x0000 _fwrite (from elsewhere)\n0x00g0 _fwrite (from libSystem)\n1x0000 _fwrite (from libSystem)\n0x0000 _fwrite (in libSystem)\n0x0000 _exit";
+    for k in 0usize..9 { let row = cert_text::line(&rows,k); assert imported(&row,&RUNTIME_IMPORTS,&form); }
+}
+
+#[test]
+fn a_program_loads_libsystem_alone() uses alloc {
+    let head = b"unrecognized linked library inventory header";
+    for k in 0usize..2 {
+        let text = rc_base::either(k == 0,&EARLIER,&LATER);
+        let mut list = diag::diagnostics();
+        assert rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",&mut list) && diag::count(&list) == 0;
+        let other = fill(b"{}                         /usr/lib/libz.1.dylib\n",&text,b"",b"");
+        assert unlinked(&other,b"");
+    }
+    assert unlinked(b"program [arm64]:\n-linked_dylibs:\nattributes     load path\nweak /usr/lib/libSystem.B.dylib\n",b"");
+    assert unlinked(b"program [arm64]:\n-linked_dylibs:\nattributes     load path\n/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib\n",b"") && unlinked(b"program [arm64]:\n-linked_dylibs:\nattributes     load path\n",b"");
+    assert unlinked(b"program [x86_64]:\n-linked_dylibs:\nattributes     load path\n/usr/lib/libSystem.B.dylib\n",&head);
+    assert unlinked(b"program [arm64]:\n-linked_dylibs:\nattributes     path\n/usr/lib/libSystem.B.dylib\n",&head) && unlinked(b"program [arm64]:\n-imports:\nattributes     load path\n/usr/lib/libSystem.B.dylib\n",&head);
+    let mut bytes = fill(b"{}",&LATER,b"",b"");
+    put(&mut bytes,b"\xff\n");
+    assert unlinked(&bytes,&head);
+    // Less than the heading, which the imports then do not follow.
+    let mut list = diag::diagnostics();
+    assert !rc_macos::check_libraries(b"program [arm64]:\n    missing LC_UUID load command",rc_macos::NO_SANITIZER,b"",&mut list) && once(&list,b"C0713",&head);
+    let mut why = diag::diagnostics();
+    assert !rc_macos::check_imports(b"",b"",&mut why) && once(&why,b"C0713",&head);
+    let mut short = diag::diagnostics();
+    assert !rc_macos::check_libraries(b"program [arm64]:\n-linked_dylibs:\n",rc_macos::NO_SANITIZER,b"",&mut short) && once(&short,b"C0713",&head);
+}
+
+fn instrumented(text: &[u8], sanitizer: usize, directory: &[u8], words: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let good = rc_macos::check_libraries(&text,sanitizer,&directory,&mut list);
+    if words.len() == 0 { return good && diag::count(&list) == 0; }
+    let whole = fill(b"the instrumented test does not link exactly libSystem and its sanitizer: {}",&words,b"",b"");
+    !good && once(&list,b"C0713",&whole)
+}
+
+#[test]
+fn an_instrumented_test_loads_its_sanitizer_too() uses alloc {
+    let place = b"/clang/lib/darwin";
+    for k in 0usize..4 {
+        let kind = if k < 2 { rc_macos::ADDRESS } else { rc_macos::THREAD };
+        let foreign = if k < 2 { rc_macos::THREAD } else { rc_macos::ADDRESS };
+        let library = rc_base::either(k < 2,b"@rpath/libclang_rt.asan_osx_dynamic.dylib",b"@rpath/libclang_rt.tsan_osx_dynamic.dylib");
+        let head = rc_base::either(k%2 == 0,&EARLIER,&LATER);
+        let text = fill(b"{}                 {}\n-rpaths:\n     {}\n",&head,&library,&place);
+        assert instrumented(&text,kind,&place,b"");
+        let mut turned = copy(b"program [arm64]:\n-linked_dylibs:\nattributes     load path\n");
+        let rows = fill(b"{}\n/usr/lib/libSystem.B.dylib\n-rpaths:\n{}\n",&library,&place,b"");
+        put(&mut turned,&rows);
+        assert instrumented(&turned,kind,&place,b"");
+        let shown = fill(b"\"/usr/lib/libSystem.B.dylib\", \"{}\", \"-rpaths:\", \"{}\"",&library,&place,b"");
+        assert instrumented(&text,kind,b"/wrong",&shown) && instrumented(&text,foreign,&place,&shown);
+        assert instrumented(&head,kind,&place,b"\"/usr/lib/libSystem.B.dylib\"");
+        let more = fill(b"{}extra\n",&text,b"",b"");
+        let longer = fill(b"{}, \"extra\"",&shown,b"",b"");
+        assert instrumented(&more,kind,&place,&longer);
+        let without = fill(b"{}                 {}\n",&head,&library,b"");
+        let two = fill(b"\"/usr/lib/libSystem.B.dylib\", \"{}\"",&library,b"",b"");
+        assert instrumented(&without,kind,&place,&two);
+        let mut list = diag::diagnostics();
+        assert !rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,&place,&mut list) && once(&list,b"C0713",b"the checked host program links a dynamic library other than libSystem");
+    }
+}
+
+#[test]
+fn a_program_is_published_under_the_name_of_its_bytes() uses alloc,env,fs {
+    assert clear() && save(b"out/first/x",b"",0o644);
+    let out = at(b"out");
+    let first = at(b"out/first");
+    let mut list = diag::diagnostics();
+    let none = rc_macos::publish(&first,&out,b"int main(void) {}",&mut list);
+    assert !none.good && once(&list,b"C0711",b"could not read generated artifact") && rc_stand_in_test::entries(b"out") == 1;
+    let exact = b"deterministic native artifact";
+    let source = b"int main(void) { return 0; }";
+    assert save(b"out/first/program",&exact,0o755);
+    let mut good = diag::diagnostics();
+    let made = rc_macos::publish(&first,&out,&source,&mut good);
+    let want = cert_digest::of(b"artifact",&exact);
+    let unit = cert_digest::of(b"generated-c",&source);
+    let name = fill(b"out/program-{}",&want[7..want.len()],b"",b"");
+    let path = at(&name);
+    let bytes = load(&name);
+    assert made.good && diag::count(&good) == 0 && made.size == exact.len() && is(&made.digest,&want) && is(&made.generated_c,&unit) && is(&made.path,&path) && is(&bytes,&exact);
+    let moved = load(b"out/first/program");
+    assert moved.len() == 0 && gone(b"out/first") && rc_stand_in_test::entries(b"out") == 1;
+    // Another program cannot reach a directory that is not there.
+    assert save(b"out/second/program",b"another artifact",0o755);
+    let second = at(b"out/second");
+    let missing = at(b"out/missing");
+    let mut why = diag::diagnostics();
+    let refused = rc_macos::publish(&second,&missing,&source,&mut why);
+    let kept = load(&name);
+    assert !refused.good && once(&why,b"C0711",b"could not publish generated artifact") && is(&kept,&exact) && !host::present(&missing);
+    let _swept = clear();
+}
+
+fn logged(text: &[u8]) -> bool uses alloc,fs { let log = load(b"log"); is(&log,&text) }
+
+#[test]
+fn a_program_is_compiled_linked_and_inspected() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    let out = at(b"out");
+    let flags = filled(&CC);
+    // Plain, with probes asked for in vain, and instrumented.
+    for k in 0usize..3 {
+        assert xcode(b"");
+        let sanitizer = if k == 2 { rc_macos::ADDRESS } else { rc_macos::NO_SANITIZER };
+        let library = usr(b"lib/clang/21/lib/darwin/libclang_rt.asan_osx_dynamic.dylib");
+        let place = at(&library);
+        let above = rc_base::parent(&place);
+        let rows = fill(b"{}@rpath/libclang_rt.asan_osx_dynamic.dylib\n-rpaths:\n{}\n",&LATER,&above,b"");
+        assert k != 2 || save(b"libraries",&rows,0o644);
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,b"");
+        let mut list = diag::diagnostics();
+        let made = rc_macos::build(&d,r,NONE,0,k == 1,&PROGRAM,&o,&out,sanitizer,&mut list);
+        let want = cert_digest::of(b"artifact",b"program");
+        assert made.good && diag::count(&list) == 0 && is(&made.digest,&want) && rc_stand_in_test::entries(b"out") == 1;
+        let link = filled(&LINK);
+        let own = rc_base::either(k == 2,b" -O1 -fno-omit-frame-pointer -fno-sanitize-ignorelist -fsanitize=address",b"");
+        let mut text = fill(b"clang {}{}{}\n",&flags,&own,&COMPILE);
+        let mut second = fill(b"ld {}",&link,b"",b"");
+        if k == 2 { let more = fill(b" -rpath {} {}",&above,&place,b""); put(&mut second,&more); }
+        put(&mut text,&second);
+        let look = rc_base::either(k == 2,b"\ndyld_info -linked_dylibs program\n",b"\ndyld_info -imports -linked_dylibs program\n");
+        put(&mut text,&look);
+        assert logged(&text);
+    }
+    let _swept = clear();
+}
+
+#[test]
+fn a_runtime_is_built_beside_the_program() uses alloc,env,fs,time {
+    let out = at(b"out");
+    let o = rc_stand_in_test::carried();
+    let flags = filled(&CC);
+    // Checked, checked with the provider, a release, and a checked test
+    // under the thread sanitizer without probes.
+    for k in 0usize..4 {
+        let more = b"case \"$*\" in *program.o*libSystem.tbd) cat host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a > \"$root/archives\" 2> /dev/null ;; *' -c host_net.c'*) ls > \"$root/seen\" ;; esac\n";
+        assert xcode(&more);
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,&more);
+        let mut list = diag::diagnostics();
+        let provider = k == 1;
+        let mut h = measured_runtime(&mut d);
+        if provider {
+            assert rc_stand_in_test::provider(b"provider",MACOS_ARM64,b"one");
+            let place = at(b"provider");
+            h = rc_host::empty(&mut d);
+            assert rc_provider::measure_at(&mut d,h,&place,MACOS_ARM64,b"",&o,&mut list) && rc_macos::inventory(&mut d,r,h,7,&o,&mut list) && gone(b"log");
+        }
+        let release = k == 2;
+        if release {
+            let imports = fill(b"{}-imports:\n0x0000 _malloc (from libSystem)\n",&LATER,b"",b"");
+            assert rc_macos::attach(&mut d,r,h,&o,&mut list) && save(b"imports",&imports,0o644);
+        }
+        let name = usr(b"lib/clang/21/lib/darwin/libclang_rt.tsan_osx_dynamic.dylib");
+        let place = at(&name);
+        let above = rc_base::parent(&place);
+        let rows = fill(b"{}@rpath/libclang_rt.tsan_osx_dynamic.dylib\n-rpaths:\n{}\n",&LATER,&above,b"");
+        assert k != 3 || (save(&name,b"tsan",0o644) && save(b"libraries",&rows,0o644));
+        let sanitizer = if k == 3 { rc_macos::THREAD } else { rc_macos::NO_SANITIZER };
+        let used = if release { NONE } else { h };
+        let needs = if provider { 7u64 } else { 1u64 };
+        let made = rc_macos::build(&d,r,used,needs,k != 3 && !release,&PROGRAM,&o,&out,sanitizer,&mut list);
+        assert made.good && diag::count(&list) == 0 && rc_stand_in_test::entries(b"out") == 1;
+        let probes = rc_base::either(k == 3,b" -O1 -fno-omit-frame-pointer -fno-sanitize-ignorelist -fsanitize=thread",b" -fstack-check");
+        let mut text = fill(b"clang {}{}{}\n",&flags,&probes,&COMPILE);
+        let lines = unit_lines(provider);
+        let units = if provider { 5usize } else { 4usize };
+        for i in 0usize..units {
+            let line = cert_text::line(&lines,i);
+            let whole = filled(&line);
+            let mut cut = 0usize;
+            while cut < whole.len() && !starts(&whole[cut..whole.len()],b" -MD") decreases whole.len()-cut { cut += 1; }
+            // Assembler takes no instrumentation.
+            let own = rc_base::either(k == 3 && i != 3,&probes,b"");
+            let shown = fill(b"clang {}{}{}\n",&whole[0..cut],&own,&whole[cut..whole.len()]);
+            put(&mut text,&shown);
+        }
+        let first = filled(&HOST_LINK);
+        let rest = linked(provider);
+        let last = filled(&rest);
+        let strict = rc_base::either(release,b" -fatal_warnings",b"");
+        let link = fill(b"ld {}{}{}",&first,&strict,&last);
+        // A sanitizer stands before the stub.
+        let stub = in_kit(b"usr/lib/libSystem.tbd");
+        let end = link.len()-stub.len();
+        let loaded = fill(b"-rpath {} {} ",&above,&place,b"");
+        let extra = rc_base::either(k == 3,&loaded,b"");
+        put(&mut text,&link[0..end]);
+        put(&mut text,&extra);
+        put(&mut text,&stub);
+        let look = rc_base::either(release,b"\ndyld_info -imports -linked_dylibs program\n",b"\ndyld_info -linked_dylibs program\n");
+        put(&mut text,&look);
+        assert logged(&text);
+        let bytes = load(b"archives");
+        let both = rc_base::either(provider,b"!<arch>\nssl!<arch>\none",b"");
+        assert is(&bytes,&both);
+        let seen = load(b"seen");
+        let own = rc_base::either(provider,b"host-libs\nhost_net.c\nrt_abi.h\nrt_internal.h\n",b"host_net.c\nrt_abi.h\nrt_internal.h\n");
+        assert is(&seen,&own);
+    }
+    let _swept = clear();
+}
+
+// A build in which one thing goes wrong after the recipe was selected, with
+// its only diagnostic. KIND is 0 plain, 1 checked, 2 a release and 3 a plain
+// test under the address sanitizer.
+fn refuses(kind: usize, act: usize, more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !xcode(&more) { return false; }
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,&more);
+    let mut list = diag::diagnostics();
+    let left_out = rc_base::either(act == 14,b"runtime/host_net.c",b"");
+    let o = rc_stand_in_test::carried_but(&left_out);
+    let h = measured_runtime(&mut d);
+    if kind == 2 && !rc_macos::attach(&mut d,r,h,&o,&mut list) { return false; }
+    let mut good = true;
+    for i in 0usize..9 {
+        // 1..9 change a file, 21..29 take it away.
+        if act != i+1 && act != i+21 { continue; }
+        let part = cert_text::word(b"bin/clang bin/ld bin/dyld_info lib/libtapi.dylib lib/clang/21/lib/darwin/libclang_rt.asan_osx_dynamic.dylib usr/include/stdint.h usr/lib/libSystem.tbd usr/include/stdio.h SDKSettings.json",i);
+        let one = usr(&part);
+        let two = kit(&part);
+        let file = rc_base::either(i < 5,&one,&two);
+        if act == i+1 { good = save(&file,b"#!/bin/sh\n",0o755); } else { good = gone(&file); }
+    }
+    if act == 10 { good = save(b"out",b"file",0o644); }
+    if act == 11 { let units = find(&d,h,b"units"); rc_stand_in_test::drop_member(&mut d,units,b"host_net.c"); }
+    if act == 12 { let imports = fill(b"{}-imports:\n0x0000 _system (from libSystem)\n",&LATER,b"",b""); good = save(b"imports",&imports,0o644); }
+    if act == 13 { let rows = fill(b"{}/usr/lib/libz.1.dylib\n",&LATER,b"",b""); good = save(b"libraries",&rows,0o644); }
+    if !good { return false; }
+    let out = at(b"out");
+    let source = rc_base::either(act == 15,b"#include \"other.h\"\n",&PROGRAM);
+    let sanitizer = if kind == 3 || act == 16 { rc_macos::ADDRESS } else { rc_macos::NO_SANITIZER };
+    let used = if kind == 1 || act == 17 { h } else { NONE };
+    let needs = if kind == 1 { 1u64 } else { 0u64 };
+    let made = rc_macos::build(&d,r,used,needs,kind == 1,&source,&o,&out,sanitizer,&mut list);
+    if made.good || !once(&list,&code,&words) { return false; }
+    let left = if act == 18 { 1usize } else { 0usize };
+    act == 10 || rc_stand_in_test::entries(b"out") == left
+}
+
+#[test]
+fn a_changed_tool_stops_the_build() uses alloc,env,fs,time {
+    let tool = b"a native tool changed after the recipe was selected";
+    assert refuses(0,1,b"",b"C0712",&tool) && refuses(0,2,b"",b"C0712",&tool) && refuses(0,3,b"",b"C0712",&tool);
+    assert refuses(0,4,b"",b"C0712",b"a native tool library changed after the recipe was selected");
+    assert refuses(0,23,b"",b"C0710",&UNREADABLE) && refuses(0,24,b"",b"C0710",&UNREADABLE);
+    assert refuses(0,10,b"",b"C0711",b"could not create artifact directory");
+    assert refuses(0,15,b"",b"C0712",b"unsupported compiler input in generated C");
+    let suite = b"a services release recipe cannot build a development suite";
+    assert refuses(2,16,b"",b"C0712",&suite) && refuses(2,17,b"",b"C0712",&suite);
+    assert refuses(1,11,b"",b"C0712",b"the checked host build needs a header inventory of the host runtime that was not measured for this command");
+    let _swept = clear();
+}
+
+#[test]
+fn every_step_of_a_compilation_can_be_refused() uses alloc,env,fs,time {
+    assert refuses(0,0,b"case \"$*\" in *program.c*) exit 3 ;; esac\n",b"C0712",b"Apple clang did not compile the generated C");
+    assert refuses(0,0,b"case \"$*\" in *program.c*) exit 0 ;; esac\n",b"C0711",b"could not read compiler dependency inventory");
+    assert refuses(0,0,b"case \"$*\" in *program.c*) echo 'other.o: program.c' > compile.d; exit 0 ;; esac\n",b"C0712",&INVENTORY);
+    assert refuses(0,0,b"case \"$*\" in *program.c*) echo \"program.o: $sdk/usr/include/stdint.h\" > compile.d; exit 0 ;; esac\n",b"C0712",b"missing generated translation unit in compiler inventory");
+    assert refuses(0,0,b"case \"$*\" in *program.c*) echo \"program.o: program.c $sdk/usr/include/stdio.h\" > compile.d; exit 0 ;; esac\n",b"C0712",b"an input to the native build is outside the selected recipe");
+    assert refuses(0,6,b"",b"C0712",&CHANGED) && refuses(0,26,b"",b"C0710",&UNREADABLE);
+    // A stage never holds a file twice.
+    assert xcode(b"") && save(b"stage/program.c",b"other",0o644);
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,b"");
+    let stage = at(b"stage");
+    let mut list = diag::diagnostics();
+    assert !rc_macos::compile(&d,r,&stage,&PROGRAM,false,rc_macos::NO_SANITIZER,false,&mut list) && once(&list,b"C0711",b"could not write generated C in the build stage");
+    // Remarks are asked for in the words that a reader of them expects.
+    assert gone(b"stage/program.c");
+    let mut none = diag::diagnostics();
+    assert rc_macos::compile(&d,r,&stage,&PROGRAM,true,rc_macos::NO_SANITIZER,true,&mut none) && diag::count(&none) == 0;
+    let flags = filled(&CC);
+    let text = fill(b"clang {} -fstack-check -fstack-usage -fsave-optimization-record=yaml -foptimization-record-passes=^(inline|loop-vectorize|loop-unroll|slp-vectorizer)${}\n",&flags,&COMPILE,b"");
+    assert logged(&text);
+    let _swept = clear();
+}
+
+#[test]
+fn every_step_of_a_link_can_be_refused() uses alloc,env,fs,time {
+    let start = b"case \"$*\" in *-adhoc_codesign*) ";
+    let fails = fill(b"{}exit 3 ;; esac\n",&start,b"",b"");
+    let quiet = fill(b"{}exit 0 ;; esac\n",&start,b"",b"");
+    let other = fill(b"{}printf 'x' > link.d; exit 0 ;; esac\n",&start,b"",b"");
+    assert refuses(0,0,&fails,b"C0712",b"Apple ld did not link the generated object") && refuses(1,0,&fails,b"C0712",b"could not link checked native host program");
+    assert refuses(0,0,&quiet,b"C0711",b"could not read linker dependency inventory") && refuses(0,0,&other,b"C0712",b"unrecognized linker dependency inventory");
+    let warns = fill(b"{}echo 'ld: warning: x' >&2 ;; esac\n",&start,b"",b"");
+    assert refuses(1,0,&warns,b"C0712",b"Apple ld reported an unexpected condition while linking the checked host program");
+    assert refuses(0,7,b"",b"C0712",&CHANGED);
+    let more = fill(b"{}set -- \"$@\" /elsewhere/libz.tbd ;; esac\n",&start,b"",b"");
+    assert refuses(0,0,&more,b"C0712",b"an input to the native build is outside the selected recipe");
+    // The program of the linker is gone before it can be read.
+    let look = b"case \"${0##*/}\" in dyld_info) ";
+    let gives = fill(b"{}exit 3 ;; esac\n",&look,b"",b"");
+    assert refuses(0,0,&gives,b"C0713",b"could not inspect linked import inventory") && refuses(2,0,&gives,b"C0713",b"could not inspect linked import inventory");
+    assert refuses(1,0,&gives,b"C0713",b"could not inspect the linked libraries");
+    let removes = fill(b"{}rm program ;; esac\n",&look,b"",b"");
+    assert refuses(0,0,&removes,b"C0711",b"could not read generated artifact");
+    assert refuses(0,12,b"",b"C0713",b"native artifact imports disallowed symbol _system") && refuses(2,12,b"",b"C0713",b"native artifact imports disallowed symbol _system");
+    assert refuses(1,13,b"",b"C0713",b"the checked host program links a dynamic library other than libSystem");
+    let _swept = clear();
+}
+
+#[test]
+fn a_sanitizer_is_measured_and_opened() uses alloc,env,fs,time {
+    assert refuses(3,25,b"",b"C0710",b"the selected compiler has no requested sanitizer");
+    let hides = b"case \"$*\" in *-adhoc_codesign*) while [ $# -gt 0 ]; do case \"$1\" in *asan*) ;; *) args=\"$args $1\" ;; esac; shift; done; set -- $args ;; esac\n";
+    assert refuses(3,0,&hides,b"C0712",b"the linker did not report the requested sanitizer runtime");
+    let changes = b"case \"$*\" in *-adhoc_codesign*) echo x >> \"$usr/lib/clang/21/lib/darwin/libclang_rt.asan_osx_dynamic.dylib\" ;; esac\n";
+    assert refuses(3,0,&changes,b"C0712",&CHANGED);
+    assert refuses(3,0,b"",b"C0713",b"the instrumented test does not link exactly libSystem and its sanitizer: \"/usr/lib/libSystem.B.dylib\"");
+    let _swept = clear();
+}
+
+#[test]
+fn every_step_of_a_unit_can_be_refused() uses alloc,env,fs,time {
+    assert refuses(1,14,b"",b"C0711",b"could not stage a host runtime source") && refuses(2,14,b"",b"C0711",b"could not stage a host runtime source");
+    assert refuses(1,0,b"case \"$*\" in *host_net.c*) exit 3 ;; esac\n",b"C0712",b"could not compile checked native host program");
+    assert refuses(1,0,b"case \"$*\" in *host_net.c*) exit 0 ;; esac\n",b"C0711",b"could not read compiler dependency inventory");
+    assert refuses(1,0,b"case \"$*\" in *host_net.c*) echo 'other.o: host_net.c' > unit.d; exit 0 ;; esac\n",b"C0712",&INVENTORY);
+    let path = in_kit(b"usr/include/stdio.h");
+    let changed = fill(b"{}, a header of the host runtime, changed after it was measured",&path,b"",b"");
+    assert refuses(1,8,b"",b"C0712",&changed) && refuses(1,28,b"",b"C0712",&changed);
+    let _swept = clear();
+}
+
+#[test]
+fn a_changed_archive_of_the_provider_is_not_linked() uses alloc,env,fs,time {
+    assert xcode(b"") && rc_stand_in_test::provider(b"provider",MACOS_ARM64,b"one");
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,b"");
+    let h = rc_host::empty(&mut d);
+    let place = at(b"provider");
+    let mut list = diag::diagnostics();
+    assert rc_provider::measure_at(&mut d,h,&place,MACOS_ARM64,b"",&o,&mut list) && rc_macos::inventory(&mut d,r,h,7,&o,&mut list);
+    assert save(b"provider/lib/libssl.a",b"!<arch>\nother",0o644);
+    let out = at(b"out");
+    let made = rc_macos::build(&d,r,h,7,false,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !made.good && rc_stand_in_test::entries(b"out") == 0;
+    assert once_about(&list,b"C0712",b"lib/libssl.a of the openssl library in {} changed after it was measured",b"provider");
+    let _swept = clear();
+}

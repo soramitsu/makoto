@@ -131,8 +131,11 @@ release_variant() {
     joint release-edits "$s1/$fixture" >"$job/edits"
     bash "$s1/open_cases/host.sh" variant "$compiler" "$observer_tool" "$s1/$fixture" "$folder" \
         "$job/edits" "$job/refused"
-    (cd "$s1/../../../.." && sh "$s1/../NativeProof/interpreter_driver.sh" "$job" "$s1/loan_counter.rs" "$job/counter")
-    "$job/counter" "$folder/core.json" >"$job/interpreter"
+    if [[ ! -x $job/counter ]]; then
+        sh "$s1/observers/build.sh" "${MAKOTO_SEED:-$s1/../../../../target/toolchain/makoto-seed}" \
+            "$job/counter" runs >&2
+    fi
+    "$job/counter" counter "$folder/core.json" >"$job/interpreter"
     joint guard "$job/interpreter" "$(label "$cases/$kind.json" /trace)" >/dev/null
     loan trace "$job/interpreter" >"$job/executed"
     if [[ $trace_dest ]]; then publish "$job/interpreter" "$trace_dest"; fi

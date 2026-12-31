@@ -12,8 +12,8 @@ prove "$work" audit/ParallelChunkWords
 prove "$work" audit/ParallelMap
 
 check_dispatch() {
-    local label=$1 source=$2 rust=$3
-    lift_dispatch "$source" "$rust" > "$work/audit/ParallelDispatchSource.lean"
+    local label=$1 source=$2 plan=$3
+    lift_dispatch "$source" "$plan" > "$work/audit/ParallelDispatchSource.lean"
     build_unit "$work" audit/ParallelDispatchSource
     if [[ $label == production ]]; then
         prove "$work" audit/ParallelDispatch
@@ -48,8 +48,8 @@ control 'incorrect worker clamp' 'chunks = 32;' 'chunks = 31;'
 control 'wrong remainder computation' 'remainder = job->count % job->chunks' 'remainder = job->count / job->chunks'
 control 'swapped callback interval' 'job->in, first, count, job->args' 'job->in, count, first, job->args'
 control 'empty scalar fallback' 'kernel(out, in, 0, count, args)' 'kernel(out, in, 0, 0, args)'
-edit "$emitter" 'steps.len() >= 16' 'steps.len() >= 0' > "$work/grain.rs"
-check_dispatch 'zero-step grain admission' "$dispatcher" "$work/grain.rs"
+edit "$emitter" 'if count < 16 { return 0; }' 'if count < 0 { return 0; }' > "$work/grain.mkt"
+check_dispatch 'zero-step grain admission' "$dispatcher" "$work/grain.mkt"
 check_c -D__APPLE__=1 production "$dispatcher"
 for label in "${labels[@]}"; do check_c -D__APPLE__=1 "$label" "$work/$label.c"; done
 check_c -U__APPLE__ 'scalar production' "$dispatcher"

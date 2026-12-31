@@ -1,0 +1,354 @@
+// Summarize a call using only its checked interface. The caller owns Core
+// validation, purity, termination and discharge of the helper obligations.
+// Missing information leaves the call available for opaque synchronization.
+use values::Context;
+use values::MISSING;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::element;
+use contract_ops::id;
+
+const DEPTH: usize = 48;
+
+pub fn size(d: &[u8], p: usize) -> Option<usize> {
+    if p >= d.len() || d[p] != 91 { return None; }
+    std::json::count(&d,p)
+}
+
+// In the working vector, slot zero holds the result. Read-only parameters
+// retain their original values. Unknown mutable slots have no value.
+fn expr(cx: &mut Context, d: &[u8], p: usize, before: &[usize], after: &[usize],
+        live: usize, previous: bool, depth: usize) -> Option<usize> uses alloc {
+    if !values::charge(&mut cx,1) || depth > DEPTH { return None; }
+    let k = field(&d,p,b"kind");
+    if k >= d.len() { return None; }
+    let local = field(&d,k,b"Local");
+    if local < d.len() {
+        let j = id(&d,local)?;
+        if j >= before.len() { return None; }
+        if previous { return Some(before[j]); }
+        if after[j+1] == MISSING { return None; }
+        return Some(after[j+1]);
+    }
+    if is_value(&d,k,b"\"Result\"") {
+        if previous || after[0] == MISSING { return None; }
+        return Some(after[0]);
+    }
+    if is_value(&d,k,b"\"Unit\"") { return values::unit(&mut cx); }
+    let prior = field(&d,k,b"Old");
+    if prior < d.len() { return expr(&mut cx,&d,prior,&before,&after,live,true,depth+1); }
+    let flag = field(&d,k,b"Bool");
+    if flag < d.len() { return contract_ops::boolean(&mut cx,&d,flag); }
+    let integer = field(&d,k,b"Int");
+    if integer < d.len() {
+        let ty = field(&d,p,b"ty");
+        let machine = field(&d,ty,b"Int");
+        let raw = if machine < d.len() { machine } else { ty };
+        return contract_ops::constant(&mut cx,&d,raw,integer);
+    }
+    let lower = field(&d,k,b"IntMin");
+    if lower < d.len() { return contract_ops::bound(&mut cx,&d,lower,true); }
+    let upper = field(&d,k,b"IntMax");
+    if upper < d.len() { return contract_ops::bound(&mut cx,&d,upper,false); }
+
+    let lift = field(&d,k,b"Lift");
+    let neg = field(&d,k,b"Neg");
+    let inv = field(&d,k,b"Not");
+    if lift < d.len() || neg < d.len() || inv < d.len() {
+        let x = if lift < d.len() { lift } else if neg < d.len() { neg } else { inv };
+        let a = expr(&mut cx,&d,x,&before,&after,live,previous,depth+1)?;
+        if x == lift { return contract_ops::lift(&mut cx,live,a); }
+        let op = if x == neg { word::NEG } else { word::NOT };
+        return contract_ops::unary(&mut cx,live,a,op);
+    }
+    let ops = field(&d,k,b"Machine");
+    if ops < d.len() {
+        let args = item(&d,ops,2);
+        let n = size(&d,args)?;
+        let left = expr(&mut cx,&d,item(&d,args,0),&before,&after,live,previous,depth+1)?;
+        let a = contract_ops::scalar(&mut cx,left)?;
+        if n == 1 { return contract_ops::machine_unary(&mut cx,live,a,&d,ops); }
+        if n != 2 { return None; }
+        let b = expr(&mut cx,&d,item(&d,args,1),&before,&after,live,previous,depth+1)?;
+        return contract_ops::binary(&mut cx,live,a,b,&d,item(&d,ops,0),true);
+    }
+    let binary = field(&d,k,b"Binary");
+    if binary < d.len() {
+        let left = expr(&mut cx,&d,item(&d,binary,1),&before,&after,live,previous,depth+1)?;
+        let a = contract_ops::scalar(&mut cx,left)?;
+        let b = expr(&mut cx,&d,item(&d,binary,2),&before,&after,live,previous,depth+1)?;
+        return contract_ops::binary(&mut cx,live,a,b,&d,item(&d,binary,0),false);
+    }
+
+    // Each branch must be safe only where it executes. A dead branch
+    // contributes neither a value nor a demand for an unknown output.
+    let choice = field(&d,k,b"If");
+    if choice < d.len() {
+        let test = expr(&mut cx,&d,item(&d,choice,0),&before,&after,live,previous,depth+1)?;
+        let bit = values::boolean(&mut cx,test)?;
+        let take = bdd::band(&mut cx.b,live,bit)?;
+        let left = item(&d,choice,1);
+        let right = item(&d,choice,2);
+        if take == bdd::ZERO { return expr(&mut cx,&d,right,&before,&after,live,previous,depth+1); }
+        if take == live { return expr(&mut cx,&d,left,&before,&after,live,previous,depth+1); }
+        let skip = bdd::bxor(&mut cx.b,live,take)?;
+        let taken = expr(&mut cx,&d,left,&before,&after,take,previous,depth+1)?;
+        let yes = contract_ops::scalar(&mut cx,taken)?;
+        let no = expr(&mut cx,&d,right,&before,&after,skip,previous,depth+1)?;
+        return contract_ops::merge(&mut cx,take,skip,yes,no);
+    }
+
+    if is_value(&d,k,b"\"None\"") { return values::option(&mut cx,bdd::ZERO,MISSING); }
+    let payload = field(&d,k,b"Some");
+    if payload < d.len() {
+        let v = expr(&mut cx,&d,payload,&before,&after,live,previous,depth+1)?;
+        return values::option(&mut cx,bdd::ONE,v);
+    }
+    let project = field(&d,k,b"Field");
+    if project < d.len() {
+        let base = expr(&mut cx,&d,item(&d,project,0),&before,&after,live,previous,depth+1)?;
+        if values::kind(&cx,base) != values::PARTS { return None; }
+        let j = id(&d,item(&d,project,1))?;
+        return values::get(&cx,base,j);
+    }
+    let variant = field(&d,k,b"Variant");
+    let record = field(&d,k,b"Struct");
+    let mut fields = field(&d,k,b"Array");
+    let mut tag = 0usize;
+    let mut form = values::PARTS;
+    if record < d.len() { fields = item(&d,record,1); }
+    if variant < d.len() {
+        let index = id(&d,item(&d,variant,1))?;
+        form = values::VARIANT;
+        tag = index;
+        fields = item(&d,variant,2);
+        if fields == d.len() && size(&d,variant) == Some(2usize) {
+            return values::aggregate(&mut cx,form,tag,&before[0..0]);
+        }
+    }
+    let n = size(&d,fields)?;
+    let mut ids: Vec<usize> = vec_new();
+    if !values::charge(&mut cx,n) || !vec_try_reserve(&mut ids,n) { return None; }
+    let mut next = fields+1;
+    for i in 0usize..n {
+        let part = element(&d,next)?;
+        let v = expr(&mut cx,&d,next,&before,&after,live,previous,depth+1)?;
+        vec_push(&mut ids,v);
+        next = part.next;
+    }
+    values::aggregate(&mut cx,form,tag,&ids)
+}
+
+// A conditional guarantee never authorizes using its consequent as an
+// equation. Try either orientation of an unconditional equality and leave
+// unsolved right-hand sides for the next pass.
+fn learn(cx: &mut Context, d: &[u8], p: usize, before: &[usize], after: &mut [usize],
+         live: usize, depth: usize) -> Option<usize> uses alloc {
+    if !values::charge(&mut cx,1) || depth > DEPTH { return None; }
+    let pair = field(&d,field(&d,p,b"kind"),b"Binary");
+    if pair == d.len() { return Some(0usize); }
+    let op = item(&d,pair,0);
+    let left = item(&d,pair,1);
+    let right = item(&d,pair,2);
+    if is_value(&d,op,b"\"And\"") {
+        let first = learn(&mut cx,&d,left,&before,&mut after,live,depth+1)?;
+        let second = learn(&mut cx,&d,right,&before,&mut after,live,depth+1)?;
+        return Some(first+second);
+    }
+    if !is_value(&d,op,b"\"Eq\"") && !is_value(&d,op,b"\"Iff\"") { return Some(0usize); }
+    let mut solved = 0usize;
+    for j in 0usize..2 {
+        let lhs = if j == 0 { left } else { right };
+        let rhs = if j == 0 { right } else { left };
+        let lift = field(&d,field(&d,lhs,b"kind"),b"Lift");
+        let target = if lift == d.len() { lhs } else { lift };
+        let k = field(&d,target,b"kind");
+        let mut slot = 0usize;
+        if !is_value(&d,k,b"\"Result\"") {
+            let local = field(&d,k,b"Local");
+            if local == d.len() { continue; }
+            let index = id(&d,local)?;
+            if index >= before.len() { return None; }
+            slot = index+1;
+        }
+        if after[slot] != MISSING { continue; }
+        let answer = expr(&mut cx,&d,rhs,&before,&after,live,false,0);
+        let mut value = match answer { Some(v) => v, None => { continue; }, };
+        if lift < d.len() {
+            let exact = contract_ops::narrow(&mut cx,live,value,&d,field(&d,target,b"ty"))?;
+            value = exact;
+        }
+        after[slot] = value;
+        solved += 1;
+    }
+    Some(solved)
+}
+
+fn mode(d: &[u8], p: usize) -> usize {
+    if is_value(&d,p,b"\"Value\"") { return values::VALUE; }
+    if is_value(&d,p,b"\"Ref\"") { return values::REF; }
+    if is_value(&d,p,b"\"RefMut\"") { return values::MUT; }
+    MISSING
+}
+
+// Charge before reading the first argument, including attempts whose
+// later argument turns out to be unavailable or unsupported.
+fn eligible(cx: &mut Context, d: &[u8], f: usize, live: usize, n: usize) -> Option<()> uses alloc {
+    let flag = field(&d,f,b"partial");
+    if (flag != d.len() && !is_value(&d,flag,b"false"))
+        || !is_value(&d,field(&d,f,b"intrinsic"),b"null")
+        || !is_value(&d,field(&d,f,b"effects"),b"[]")
+        || live > bdd::nodes(&cx.b)+1 { return None; }
+    let guarantees = size(&d,field(&d,f,b"ensures"))?;
+    if guarantees == 0 || size(&d,field(&d,f,b"params")) != Some(n)
+        || !values::charge(&mut cx,n) { return None; }
+    Some(())
+}
+
+fn argument_mode(d: &[u8], arg: usize) -> usize {
+    if field(&d,arg,b"Mut") < d.len() { return values::MUT; }
+    if field(&d,arg,b"Shared") < d.len() { return values::REF; }
+    if field(&d,arg,b"Value") < d.len() { return values::VALUE; }
+    MISSING
+}
+
+// Read all arguments from the same pre-call slots. Only the caller
+// commits the resolved outputs and advances the statement cursor.
+pub fn call(cx: &mut Context, d: &[u8], f: usize, live: usize, args: usize,
+            slots: &[usize], after: &mut Vec<usize>) -> Option<()> uses alloc {
+    let n = size(&d,args)?;
+    eligible(&mut cx,&d,f,live,n)?;
+    let mut before: Vec<usize> = vec_new();
+    let mut modes: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut before,n) || !vec_try_reserve(&mut modes,n) { return None; }
+    let mut pos = args+1;
+    let mut pp = field(&d,f,b"params")+1;
+    for i in 0usize..n {
+        let arg = element(&d,pos)?;
+        let param = element(&d,pp)?;
+        let m = argument_mode(&d,pos);
+        if m == MISSING || mode(&d,field(&d,pp,b"mode")) != m
+            || id(&d,field(&d,pp,b"local")) != Some(i) { return None; }
+        let value = contract_places::argument(&mut cx,&d,pos,&slots)?;
+        vec_push(&mut before,value);
+        vec_push(&mut modes,m);
+        pos = arg.next;
+        pp = param.next;
+    }
+    resolve(&mut cx,&d,f,live,&before,&modes,&mut after)
+}
+
+// Input and output handles belong to the same immutable value arena.
+// Return [result, post0, ...] with MISSING for parameters without a store.
+// No intermediate output is ever committed to the caller's frame.
+pub fn solve(cx: &mut Context, d: &[u8], f: usize, live: usize,
+             before: &[usize], modes: &[usize]) -> Option<Vec<usize>> uses alloc {
+    eligible(&mut cx,&d,f,live,before.len())?;
+    if modes.len() != before.len() { return None; }
+    let mut pos = field(&d,f,b"params")+1;
+    for j in 0usize..modes.len() {
+        let param = element(&d,pos)?;
+        if modes[j] == MISSING || mode(&d,field(&d,pos,b"mode")) != modes[j]
+            || id(&d,field(&d,pos,b"local")) != Some(j) { return None; }
+        pos = param.next;
+    }
+    let mut after: Vec<usize> = vec_new();
+    resolve(&mut cx,&d,f,live,&before,&modes,&mut after)?;
+    Some(after)
+}
+
+// The scratch vector is usable only on success.
+fn resolve(cx: &mut Context, d: &[u8], f: usize, live: usize,
+               before: &[usize], modes: &[usize], after: &mut Vec<usize>) -> Option<()> uses alloc {
+    let pre = field(&d,f,b"requires");
+    let post = field(&d,f,b"ensures");
+    let n = before.len();
+    let requirements = size(&d,pre)?;
+    let guarantees = size(&d,post)?;
+    if after.len() != 0 || !vec_try_reserve(&mut after,n+1) { return None; }
+    let mut missing = 1usize;
+    if is_value(&d,field(&d,f,b"ret"),b"\"Unit\"") {
+        let unit = values::unit(&mut cx)?;
+        vec_push(&mut after,unit);
+        missing = 0;
+    } else { vec_push(&mut after,MISSING); }
+    for j in 0usize..n {
+        if values::kind(&cx,before[j]) == MISSING { return None; }
+        if modes[j] == values::MUT {
+            vec_push(&mut after,MISSING);
+            missing += 1;
+        } else { vec_push(&mut after,before[j]); }
+    }
+    // A precondition has to follow from the entire incoming guard.
+    let mut pos = pre+1;
+    for i in 0usize..requirements {
+        let clause = element(&d,pos)?;
+        let prop = field(&d,pos,b"prop");
+        let value = expr(&mut cx,&d,prop,&before,&after,live,true,0)?;
+        let bit = values::boolean(&mut cx,value)?;
+        let accepted = bdd::band(&mut cx.b,live,bit)?;
+        if accepted != live { return None; }
+        pos = clause.next;
+    }
+    while missing > 0 {
+        let start = missing;
+        pos = post+1;
+        for j in 0usize..guarantees {
+            let clause = element(&d,pos)?;
+            let prop = field(&d,pos,b"prop");
+            let solved = learn(&mut cx,&d,prop,&before,&mut after,live,0)?;
+            missing -= solved;
+            pos = clause.next;
+        }
+        if missing == start { return None; }
+    }
+    for i in 0usize..n {
+        if modes[i] != values::MUT { after[i+1] = MISSING; }
+    }
+    Some(())
+}
+
+#[test]
+fn unsupported_left_operand_does_not_charge_the_right_operand() uses alloc {
+    let d = b"{\"kind\":{\"Binary\":[\"Eq\",{\"kind\":{\"Array\":[]}},{\"kind\":{\"Array\":[]}}]}}";
+    let mut cx = values::new();
+    let slot = [0usize];
+    assert expr(&mut cx,&d,0,&slot[0..0],&slot,bdd::ONE,false,0) == None;
+    assert values::charge(&mut cx,values::WORK-2);
+    assert !values::charge(&mut cx,1);
+}
+
+#[test]
+fn eligible_calls_charge_even_when_an_argument_is_unavailable() uses alloc {
+    let d = b"{\"args\":[{\"Mut\":{\"local\":0,\"proj\":[]}}],\"effects\":[],\"ensures\":[{}],\"intrinsic\":null,\"params\":[{\"local\":0,\"mode\":\"RefMut\"}]}";
+    let mut cx = values::new();
+    let missing = MISSING;
+    let slots = [missing];
+    let mut out: Vec<usize> = vec_new();
+    let args = field(&d,0,b"args");
+    assert call(&mut cx,&d,0,bdd::ONE,args,&slots,&mut out) == None;
+    assert values::charge(&mut cx,values::WORK-1);
+    assert !values::charge(&mut cx,1);
+    let no = b"{\"args\":[{\"Value\":{\"Const\":\"Unit\"}}],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"params\":[{\"local\":0,\"mode\":\"Value\"}]}";
+    let mut other = values::new();
+    let arg = field(&no,0,b"args");
+    assert call(&mut other,&no,0,bdd::ONE,arg,&slots,&mut out) == None;
+    assert values::charge(&mut other,values::WORK);
+    assert values::unit(&mut other) == Some(0usize);
+}
+
+#[test]
+fn nested_expression_depth_is_bounded_even_on_constants() uses alloc {
+    let mut d: Vec<u8> = vec_new();
+    let slot = [0usize];
+    let mut cx = values::new();
+    for i in 0usize..49 { assert std::bytes::append(&mut d,b"{\"kind\":{\"Not\":"); }
+    let start = b"{\"kind\":{\"Not\":";
+    assert std::bytes::append(&mut d,b"{\"kind\":{\"Bool\":true}}");
+    for i in 0usize..49 { assert std::bytes::append(&mut d,b"}}"); }
+    let bound = expr(&mut cx,&d,start.len(),&slot[0..0],&slot,bdd::ONE,false,0);
+    let v = match bound { Some(a) => a, None => { assert false; return; }, };
+    assert values::boolean(&mut cx,v) == Some(bdd::ONE);
+    assert expr(&mut cx,&d,0,&slot[0..0],&slot,bdd::ONE,false,0) == None;
+}

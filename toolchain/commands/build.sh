@@ -45,7 +45,7 @@ add commands cmd_ lessons report record replace frozen graph help flags why bund
     review update history tools approval plan workspace new codes fmt generate
 add interp int_ big body code eval heap options sched state types world
 add release rel_ log core package profile assemble review admit assure artifact windows publish verify release
-add driver dr_ table stage load prove native_judge native strict bounds tool build release verify audit explain run makotoc main
+add driver dr_ table stage load prove native_judge native strict bounds tool speed build release verify audit explain run makotoc main
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -68,6 +68,7 @@ unset MAKOTO_TOOL_SOURCES
     cat "$tmp/sources" "$tmp/scripts"
     for path in toolchain/src/*.mkt toolchain/seed.c.gz toolchain/input.sh toolchain/build-tool.sh \
         toolchain/commands/build.sh toolchain/driver/build.sh toolchain/recipe/archive.sh toolchain/host/host.h toolchain/host/host_windows.h \
+        toolchain/host/windows/cc toolchain/host/windows/*.[ch] toolchain/host/windows/sys/*.h \
         toolchain/host/bind.sh formal/lean/audit/NativeProof/scalar_sources/fixture/core.json; do echo "$path"; done
 } | LC_ALL=C sort -u > "$tmp/all"
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64; }

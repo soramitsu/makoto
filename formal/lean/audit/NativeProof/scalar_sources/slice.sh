@@ -156,7 +156,7 @@ release_slices() {
 }
 
 pinned_kernel() {
-    "$KERNEL_MODEL" pinned "$1" "$root/crates/kamotsu/src/native_proof/kernel.rs" "$templates/Header.lean.in" "$dir"
+    "$KERNEL_MODEL" pinned "$1" "$root/toolchain/nativeproof/np_audited.mkt" "$templates/Header.lean.in" "$dir"
 }
 
 replay_slices() (

@@ -2,6 +2,7 @@
 # generators in roots that have one.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
+bare=yes
 profile=makoto-linear/3
 index=$repos/index.toml
 project() { # NAME, DEPENDENCIES OF THE APP, DEPENDENCIES OF ../local
@@ -226,8 +227,8 @@ note 'A generator in a pinned dependency'
 repository maker
 copier "$repos/maker/copy.wasm"
 package "$repos/maker" maker out
-printf 'pub fn value() -> u8 { 11 }\n' > "$repos/maker/src/out.mkt"
-printf 'pub fn value() -> u8 { 12 }\n' > "$repos/maker/input.txt"
+printf '// 11\n' > "$repos/maker/src/out.mkt"
+printf '// 12\n' > "$repos/maker/input.txt"
 recipe "$repos/maker" copy.wasm input.txt src/out.mkt >> "$repos/maker/Kamotsu.toml"
 commit maker 0.1.0
 publish user 1.0.0 user maker=../maker
