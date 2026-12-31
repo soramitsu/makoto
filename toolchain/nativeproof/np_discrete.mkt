@@ -1,0 +1,276 @@
+// The cases of an integer predicate that lists its values, or of an
+// enumeration that a premise maps to numbers. Each case gets exact laws of
+// the remainders, decisions and calls that it mentions.
+use np_cases::children;
+use np_cases::is_closed;
+use np_cases::propagate;
+use np_cases::simplify;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_compute::compute;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_sequent::decided;
+use np_split::carrier_at;
+use np_split::place;
+use np_term::F_DECIDE;
+use np_term::F_TOBOOL;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::OR;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::not;
+use ob_term::push;
+
+const HALF: i128 = 85070591730234615865843651857942052863;
+
+// Collect the literals of a disjunction of equations `x = n`. Another form
+// is no list of values.
+pub fn literals(a: u64, x: u64, values: &mut Vec<u64>, budget: &mut usize, t: &Terms) -> bool uses alloc {
+    if budget == 0 { return false; }
+    budget -= 1;
+    if kind(&t,a) == FALSE { return true; }
+    if is_op(&t,a,OR) {
+        if !literals(left(&t,a),x,&mut values,&mut budget,&t) { return false; }
+        return literals(right(&t,a),x,&mut values,&mut budget,&t);
+    }
+    if decided(a,&t) {
+        let at = choice(kind(&t,a));
+        if kind(&t,arg(&t,a,at+1)) != TRUE { return false; }
+        if !literals(arg(&t,a,at),x,&mut values,&mut budget,&t) { return false; }
+        return literals(arg(&t,a,at+2),x,&mut values,&mut budget,&t);
+    }
+    if !is_op(&t,a,EQ) || !np_term::is_var(&t,left(&t,a),x) { return false; }
+    let n = right(&t,a);
+    let v = int_value(&t,n);
+    if kind(&t,n) != INT || !v.good { return false; }
+    if !contains(&values,n) { push(&mut values,n); }
+    values.len() <= 8
+}
+
+// Order distinct numerals.
+fn ascend(v: &mut Vec<u64>, t: &Terms) {
+    for i in 1usize..v.len() {
+        let mut j = i;
+        while j > 0 && np_num::less(&t,v[j],v[j-1]) {
+            let x = v[j];
+            v[j] = v[j-1];
+            v[j-1] = x;
+            j -= 1;
+        }
+    }
+}
+
+// Find a call whose body lists the values of its integer argument. The call
+// is the answer and its literals go to `values`.
+fn observed(r: &Rules, g: &Goal, values: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut todo = np_goal::duplicate(&g.hyps);
+    push(&mut todo,g.claim);
+    let mut room = 8192usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return 0; }
+        room -= 1;
+        if kind(&t,a) == APP && count(&t,a) == 2 && kind(&t,arg(&t,a,1)) == VAR {
+            let x = arg(&t,arg(&t,a,1),0);
+            let i = place(&g,x);
+            let mut whole = false;
+            if i != np_defs::NONE { whole = kind(&t,carrier_at(&g,i)) == INT_C; }
+            if whole {
+                let body = ob_copy::observed_body(&r.d.bodies,a,&outer,&mut t);
+                if body != 0 {
+                    let mut found: Vec<u64> = vec_new();
+                    let mut budget = 48usize;
+                    let listed = literals(body,x,&mut found,&mut budget,&t);
+                    if listed && found.len() >= 2 {
+                        ascend(&mut found,&t);
+                        append(&mut values,&found);
+                        return a;
+                    }
+                }
+            }
+        }
+        if kind(&t,a) == MATCH {
+            let mut i = 0usize;
+            while i < count(&t,a) { push(&mut todo,arg(&t,a,i)); i += 2; }
+            continue;
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    0
+}
+
+// The exact meaning of a flag in an equation with a truth value.
+fn decision(a: u64, facts: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    for side in 1usize..3 {
+        let call = arg(&t,a,side);
+        let flag = kind(&t,arg(&t,a,3-side));
+        let f = applies(&t,call,1);
+        if f != F_DECIDE && f != F_TOBOOL { continue; }
+        if flag != BTRUE && flag != BFALSE { continue; }
+        let p = arg(&t,call,1);
+        let value = if flag == BTRUE { p } else { not(p,&mut t) };
+        push(&mut facts,imp(a,value,&mut t));
+    }
+}
+// The remainder of a dividend in one of the three periods around zero.
+fn periods(a: u64, k: i128, facts: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let n = left(&t,a);
+    let zero = lit(0,&mut t);
+    let size = lit(k,&mut t);
+    let divisible = eq(a,zero,&mut t);
+    let positive = lt(zero,n,&mut t);
+    let guard = and(divisible,positive,&mut t);
+    let large = le(size,n,&mut t);
+    push(&mut facts,imp(guard,large,&mut t));
+    for i in 0usize..3 {
+        let mut from = 0i128;
+        if i == 0 { from = 0-k; } else if i == 2 { from = k; }
+        let lo = lit(from,&mut t);
+        let hi = lit(from+k,&mut t);
+        let above = le(lo,n,&mut t);
+        let below = lt(n,hi,&mut t);
+        let inside = and(above,below,&mut t);
+        let shifted = infix(SUB,n,lo,&mut t);
+        let same = eq(a,shifted,&mut t);
+        push(&mut facts,imp(inside,same,&mut t));
+    }
+}
+// The equation of an integer function with a literal argument.
+fn equation(r: &Rules, outer: &Table, a: u64, facts: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let f = arg(&t,a,0);
+    if kind(&t,f) != SPECFN { return; }
+    if np_defs::arity(&r.d,f) == np_defs::NONE { return; }
+    if kind(&t,np_defs::result_carrier(&r.d,f)) != INT_C { return; }
+    let mut literal = false;
+    for i in 1usize..count(&t,a) { if kind(&t,arg(&t,a,i)) == INT { literal = true; } }
+    if !literal { return; }
+    let mut why = 0u64;
+    if ob_unfold::unfold_head(&r.d,a,&mut why,&mut t) == 0 { return; }
+    let body = ob_copy::observed_body(&r.d.bodies,a,&outer,&mut t);
+    if body != 0 { push(&mut facts,eq(a,body,&mut t)); }
+}
+
+pub fn arithmetic_laws(r: &Rules, g: &mut Goal, t: &mut Terms) uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut seen = new_table();
+    let mut facts: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    let mut i = g.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,g.hyps[i]); }
+    let mut fuel = 8192usize;
+    while todo.len() > 0 && fuel > 0 && facts.len() < 40 {
+        let a = pop(&mut todo);
+        fuel -= 1;
+        if get(&seen,a) == 0 {
+            set(&mut seen,a,1);
+            if is_closed(a,&outer,96,&t) {
+                if is_op(&t,a,EQ) { decision(a,&mut facts,&mut t); }
+                else if is_op(&t,a,MOD) {
+                    let k = right(&t,a);
+                    let v = int_value(&t,k);
+                    if kind(&t,k) == INT && v.good && v.v > 0 && v.v <= HALF { periods(a,v.v,&mut facts,&mut t); }
+                } else if kind(&t,a) == APP { equation(&r,&outer,a,&mut facts,&mut t); }
+            }
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    append(&mut g.hyps,&facts);
+}
+
+pub fn goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    np_guards::simplify(&mut g,&mut t);
+    let mut inputs = new_goals();
+    let mut values: Vec<u64> = vec_new();
+    let call = observed(&r,&g,&mut values,&mut t);
+    if call != 0 {
+        let x = arg(&t,call,1);
+        let mut rest: Vec<u64> = vec_new();
+        push(&mut rest,not(call,&mut t));
+        for i in 0usize..values.len() {
+            let test = eq(x,values[i],&mut t);
+            push(&mut rest,not(test,&mut t));
+            let mut part = copy_goal(&g);
+            let mut first: Vec<u64> = vec_new();
+            push(&mut first,test);
+            push(&mut first,call);
+            if !simplify(&mut part,&first,&mut t) { g.why = part.why; return false; }
+            add_goal(&mut inputs,&part);
+        }
+        let mut part = copy_goal(&g);
+        if !simplify(&mut part,&rest,&mut t) { g.why = part.why; return false; }
+        add_goal(&mut inputs,&part);
+    } else if !np_steps::numeric_match(&r,&mut g,&mut inputs,&mut t) { return false; }
+    let before = out.starts.len();
+    for i in 0usize..inputs.starts.len() {
+        let mut p = goal_at(&inputs,i);
+        for pass in 0usize..2 {
+            compute(&r,&mut p,&mut t);
+            np_guards::simplify(&mut p,&mut t);
+            let mut ok = tidy(&mut p,&mut t);
+            if ok { ok = propagate(&mut p,&mut t); }
+            if !ok { g.why = p.why; return false; }
+        }
+        let mut parts = new_goals();
+        let mut joined = false;
+        if kind(&t,p.claim) == MATCH {
+            // Without the cases of the join the goal stays whole.
+            let mut q = copy_goal(&p);
+            joined = np_invert::contract_goals(&r,&mut q,&mut parts,&mut t);
+        }
+        let first = if joined { 0usize } else { parts.starts.len() };
+        if !joined { add_goal(&mut parts,&p); }
+        for j in first..parts.starts.len() {
+            let mut part = goal_at(&parts,j);
+            arithmetic_laws(&r,&mut part,&mut t);
+            compute(&r,&mut part,&mut t);
+            if !tidy(&mut part,&mut t) { g.why = part.why; return false; }
+            add_goal(&mut out,&part);
+        }
+        if out.starts.len()-before > 128 { return fail(&mut g,b"native proof limit: integer predicate cases",&mut t); }
+    }
+    true
+}

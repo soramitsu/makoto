@@ -1,0 +1,101 @@
+// Read every checkpoint from disk, including the empty search. Leave the
+// tied result in place for independent human and JSON inspection.
+mod domain;
+mod observations;
+mod saved;
+mod recorder;
+mod posix;
+mod checkpoint;
+
+use domain::Axis;
+use checkpoint::Output;
+
+fn read_back(path: &[u8], id: &[u8], n: usize, wide: BigInt) -> Option<()> uses alloc, fs {
+    let raw = match std::fs::read(&path,65536) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    // A guide can change on resume, so check it separately from the identity.
+    let doc = std::json_object::checked(&raw)?;
+    let root = std::json_object::index(&doc,0)?;
+    let at = std::json_object::get(&root,b"guide")?;
+    let guide = std::json_value::string(&doc,at)?;
+    if !std::bytes::equal(&guide,b"cost::near") { return None; }
+
+    // Read the saved box as written, without imposing a new teacher's bounds.
+    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let axes = [open,open];
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut issue = saved::Issue { reason: 0 };
+    let review = saved::box_history(&raw,&id,&axes,&open,&axes[0..0],&mut bounds,&mut prior,&mut outside,&mut issue)?;
+    if bounds.len() != 2 || !bounds[0].lower || bounds[0].lo != -9 || bounds[0].upper ||
+        bounds[1].lower || !bounds[1].upper || bounds[1].hi != 3 { return None; }
+    if outside.len() != 3 || outside[0] != -10 || outside[1] != 3 || outside[2] != 1 { return None; }
+    if prior.len() != 3*n { return None; }
+    if n > 0 && (prior[0] != 4 || prior[1] != 3 || prior[2] != 17) { return None; }
+    if n > 1 && (prior[3] != -9 || prior[4] != 3 || prior[5] != wide) { return None; }
+    if n > 2 && (prior[6] != 7 || prior[7] != 3 || prior[8] != wide) { return None; }
+    if n == 0 {
+        if review.best != None || saved::rechecked(&review,None) != Some(0usize) { return None; }
+    } else if n == 1 {
+        if review.best != Some(0usize) || saved::rechecked(&review,Some(17BigInt)) != Some(1usize) { return None; }
+    } else {
+        if review.best != Some(1usize) || saved::rechecked(&review,Some(wide)) != Some(1usize) { return None; }
+    }
+    Some(())
+}
+
+fn exercise(dest: &mut Output, path: &[u8]) -> Option<()> uses alloc, fs, rand, time {
+    let id = b"{\"item\":\"cost::loss\",\"teacher_model\":\"sha256:12\",\"input_types\":[\"BigInt\",\"[i8; 1]\"],\"output_type\":\"BigInt\",\"guide\":\"cost::near\"}";
+    let a = Axis { lo: -9, hi: 0, lower: true, upper: false };
+    let b = Axis { lo: 0, hi: 3, lower: false, upper: true };
+    let bounds = [a,b];
+    let mut outside: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut outside,3) { return None; }
+    vec_push(&mut outside,-10BigInt);
+    vec_push(&mut outside,3BigInt);
+    vec_push(&mut outside,1BigInt);
+    let mut r = recorder::new(&id,&bounds,&outside)?;
+    let mut x: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,2) { return None; }
+    vec_push(&mut x,4BigInt);
+    vec_push(&mut x,3BigInt);
+    let wide = -(3BigInt << 5000);
+    for n in 0usize..4 {
+        if n > 0 {
+            if n == 2 { x[0] = -9; }
+            if n == 3 { x[0] = 7; }
+            let y = if n == 1 { 17BigInt } else { wide };
+            if !recorder::push(&mut r,None,&x,y) { return None; }
+        }
+        if !checkpoint::write(&mut dest,&r) { return None; }
+        read_back(&path,&id,n,wide)?;
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env, alloc, fs, io, rand, time {
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut path);
+    if n <= 0 || os_arg(2,&mut extra) != -2 {
+        eprint_bytes(b"usage: checkpoint-cases FILE\n");
+        return 2;
+    }
+    let mut dest = checkpoint::closed();
+    if !checkpoint::open(&mut dest,&path[0..n as usize],b"") {
+        eprint_bytes(b"cannot open a new checkpoint\n");
+        return 1;
+    }
+    let passed = match exercise(&mut dest,&path[0..n as usize]) {
+        Some(_) => true,
+        None => false,
+    };
+    if !checkpoint::close(&mut dest) || !passed {
+        eprint_bytes(b"checkpoint round trip failed\n");
+        return 1;
+    }
+    0
+}

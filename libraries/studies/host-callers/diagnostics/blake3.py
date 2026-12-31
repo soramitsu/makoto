@@ -1,8 +1,8 @@
-"""Compare BLAKE3 streams with the archived XOF prefixes in the interpreter.
+"""Compare BLAKE3 streams with the archived XOF prefixes, and check their proof controls.
 
-Supply a prebuilt driver and an optional client or peer export. To check the
-independent reference or the compiled runtime, run blake3-reference.sh or
-selfhost/maintainer/vectors.sh --blake3-stream instead.
+Supply an optional client or peer export. The comparison compiles the original
+module with toolchain/maintainer/vectors.sh --blake3-stream. BIN names the
+toolchain directory. To check the independent reference, supply --seed.
 """
 import argparse
 import hashlib
@@ -13,9 +13,9 @@ import subprocess
 import tempfile
 
 if __package__:
-    from .check import compile_driver, ordered_ids_and_classes
+    from .check import ordered_ids_and_classes
 else:
-    from check import compile_driver, ordered_ids_and_classes
+    from check import ordered_ids_and_classes
 from libraries import checkout
 from libraries.studies.configuration.controls import edit, outcomes
 from libraries.studies.qualification import isolated_env, require
@@ -95,19 +95,15 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--seed", type=Path, help="Makoto seed to regenerate the independent reference vectors")
     inputs.add_argument("--vectors", type=Path, help="directory with previously generated reference.txt")
-    parser.add_argument("--driver", type=Path, help="previously built blake3.rs")
     parser.add_argument("--controls", action="store_true", help="also check proof coverage and reject altered streams")
     parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
     args = parser.parse_args()
-    # Only the proof controls still build the interpreter driver here.
-    if not args.driver and (args.seed or not args.controls):
-        parser.error("the historical interpreter study requires --driver PATH")
     external = None
     if args.seed:
         external = subprocess.check_output(["sh", HERE / "blake3-reference.sh", args.seed.resolve()])
     elif args.vectors:
         external = (args.vectors / "reference.txt").read_bytes()
-    data = reference_bytes(HERE / "blake3_vectors.txt", external)
+    reference_bytes(HERE / "blake3_vectors.txt", external)
     with tempfile.TemporaryDirectory(prefix="makoto-blake3-") as tmp:
         work = Path(tmp).resolve()
         if args.export:
@@ -121,16 +117,16 @@ def main():
             pins = checkout.load_export_sources(libraries)
             trial = checkout.release_patches(HERE.parent, pins)
             checkout.export_package(libraries, work, "blake3", pins["blake3"], trial["blake3"])
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "blake3")
-        env = isolated_env(work)
-        env.setdefault("KAMOTSU_JOBS", "3")
-        package = work / "harness"
-        (package / "src").mkdir(parents=True)
-        # TREE binds the exact source bytes, including LF on Windows.
-        (package / "Kamotsu.toml").write_bytes(MANIFEST.encode())
-        (package / "src/main.mkt").write_bytes(b"fn main() uses time { let now = os_steady_ms(); }\n")
-        subprocess.run([driver, package, TREE], cwd=work, input=data, env=env, check=True)
+        subprocess.run(["sh", HERE.parents[3] / "toolchain/maintainer/vectors.sh", "--blake3-stream", work / "blake3"],
+                       check=True)
         if args.controls:
+            env = isolated_env(work)
+            env.setdefault("KAMOTSU_JOBS", "3")
+            package = work / "harness"
+            (package / "src").mkdir(parents=True)
+            # TREE binds the exact source bytes, including LF on Windows.
+            (package / "Kamotsu.toml").write_bytes(MANIFEST.encode())
+            (package / "src/main.mkt").write_bytes(b"fn main() uses time { let now = os_steady_ms(); }\n")
             tool = work / "kamotsu"
             shutil.copy2(args.kamotsu, tool)
             tool.chmod(0o555)

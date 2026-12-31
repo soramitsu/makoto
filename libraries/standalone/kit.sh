@@ -9,7 +9,7 @@ fi
 export LC_ALL=C COPYFILE_DISABLE=1
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 repo=$(CDPATH='' cd "$here/../.." && pwd -P)
-bin=${BIN:-$repo/target/selfhost}
+bin=${BIN:-$repo/target/toolchain}
 driver=$bin/makoto-package
 src=$(CDPATH='' cd "$1" && pwd -P)
 mkdir "$2"
@@ -75,8 +75,8 @@ mkdir "$checker"
 mkdir "$checker/src"
 cp "$here/main.mkt" "$checker/src/"
 for mod in tree resolver standard manifest digest files symbols tokens number emit lex; do
-    origin=$repo/selfhost/tools
-    if [ -f "$repo/selfhost/src/$mod.mkt" ]; then origin=$repo/selfhost/src; fi
+    origin=$repo/toolchain/tools
+    if [ -f "$repo/toolchain/src/$mod.mkt" ]; then origin=$repo/toolchain/src; fi
     cp "$origin/$mod.mkt" "$origin/$mod.spec.mkt" "$checker/src/"
 done
 cat > "$checker/Kamotsu.toml" <<'TOML'

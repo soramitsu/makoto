@@ -22,12 +22,12 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-isolate.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 modules='real point history line blocks regions schedule early later projection minimize'
-for name in $modules; do cp "$root/selfhost/learn/$name.mkt" "$tmp/"; done
+for name in $modules; do cp "$root/toolchain/learn/$name.mkt" "$tmp/"; done
 cp "$here/regions/previous.mkt" "$tmp/regions.mkt"
 sed "s/^const REVISION: i64 = 0;$/const REVISION: i64 = $revision;/" \
     "$here/bend8/isolate.mkt" > "$tmp/main.mkt"
 grep -qx "const REVISION: i64 = $revision;" "$tmp/main.mkt"
-sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" \
+sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" \
     binary64 bytes fs -- $modules > "$tmp/input"
 "$seed" < "$tmp/input" > "$tmp/generated.c"
 

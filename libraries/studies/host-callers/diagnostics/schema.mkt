@@ -1,0 +1,49 @@
+// Modules: keyed_schema
+// Depth: 70000
+// The keyed directory reader against decisions and complete directories of
+// the original Rust resolver. A row holds a label, the bundle, its extent,
+// the pin, the size of the workspace, the capacity and the directory.
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut total: usize = 0;
+    let mut accepted: usize = 0;
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        assert row.count == 7;
+        let mut wire: Vec<u8> = vec_new();
+        trial::decode(&data[row.start[1]..row.stop[1]], &mut wire);
+        let used: usize = trial::number(&data[row.start[2]..row.stop[2]]) as usize;
+        let pin: [u8; 32] = trial::decode32(&data[row.start[3]..row.stop[3]]);
+        let scratch: usize = trial::number(&data[row.start[4]..row.stop[4]]) as usize;
+        let capacity: usize = trial::number(&data[row.start[5]..row.stop[5]]) as usize;
+        let some: bool = !trial::same(&data[row.start[6]..row.stop[6]], b"-");
+        let mut want: Vec<u8> = vec_new();
+        trial::decode(&data[row.start[6]..row.stop[6]], &mut want);
+        let mut work: Vec<u8> = vec_new();
+        trial::fill(&mut work, scratch, 0xa5);
+        let mut out: Vec<u8> = vec_new();
+        trial::fill(&mut out, capacity, 0x5a);
+        let mut good: bool = false;
+        match keyed_schema::reopen(&wire, used, &pin, &mut work, &mut out) {
+            Some(size) => { good = some && size == want.len(); }
+            None => { good = !some; }
+        }
+        // A refusal leaves the whole output, and bytes after a directory stay.
+        good = good && trial::starts(&out, &want, 0x5a);
+        // An invalid extent must not even reach the workspace.
+        if used > wire.len() || used > 16777216 { good = good && trial::starts(&work, b"", 0xa5); }
+        trial::agree(good, &data[row.start[0]..row.stop[0]], total);
+        print_bytes(&data[row.start[0]..row.stop[0]]);
+        print_str(" passed\n");
+        total += 1;
+        if some { accepted += 1; }
+        at = stop + 1;
+    }
+    assert total == 97 && accepted == 15;
+    print_str("97 directory cases passed (15 accepted, 97 with contracts)\n");
+}

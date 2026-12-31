@@ -49,6 +49,25 @@ host_table() {
     cp "$work/HostObserved" "$output/HostObserved.lean"
 }
 
+# The compiler names the first undeclared operation of a program. Observe each
+# appended caller in a program of its own, then all of them in one program,
+# which has to report the first of them.
+heap_refusals() {
+    local call folder count=0
+    tail -n "+$(($(wc -l < "$src")+1))" "$missing/main.mkt" > "$missing/calls"
+    : > "$missing/diagnostics"
+    while IFS= read -r call; do
+        folder="$missing/$count"
+        mkdir "$folder"
+        { cat "$src"; printf '%s\n' "$call"; } > "$folder/main.mkt"
+        : > "$folder/main.spec.mkt"
+        "$observer" "$folder" "$folder" --heap-missing >> "$missing/diagnostics"
+        count=$((count+1))
+    done < "$missing/calls"
+    "$observer" "$missing" "$missing" --heap-missing > "$missing/first"
+    sed 1q "$missing/diagnostics" | cmp - "$missing/first"
+}
+
 heap_table() {
     local data="$render/fixtures/Heap.json" src="$s1/heap/main.mkt"
     local good="$work/heap" bad="$work/unguarded" missing="$work/missing"
@@ -61,7 +80,7 @@ heap_table() {
         mkdir "$missing"
         "$driver" heap missing "$data" "$src" > "$missing/main.mkt"
         : > "$missing/main.spec.mkt"
-        "$observer" "$missing" "$missing" --heap-missing > "$missing/diagnostics"
+        heap_refusals
         "$driver" heap diagnostics "$data" "$missing/diagnostics" > "$missing/request"
         "$renderer" "$templates" "$missing/request" > /dev/null
         echo 'All six undeclared heap operations refused with U0007 at the expected callers'
@@ -111,8 +130,8 @@ worker_table() {
 }
 
 generate() {
-    local kind=$1 output=$2 release=$3 controls=$4 verify=$5 cargo_root=$6
-    local observer=${S1_PRODUCTION_OBSERVER:-} mode=production
+    local kind=$1 output=$2 release=$3 controls=$4 verify=$5
+    local observer=${S1_PRODUCTION_OBSERVER:-}
     local renderer render templates matrix
     [[ $release =~ ^[01]$ && $controls =~ ^[01]$ && $verify =~ ^[01]$ ]] || return 2
     mkdir -p "$output"
@@ -121,17 +140,16 @@ generate() {
     if [[ $kind == loans ]]; then loan_table; return; fi
     if [[ $kind == drops ]]; then
         matrix_init
-        compile_observer "$s1/drop_matrix.rs" "$work/drop" "$cargo_root" "$release" linked
+        compile_observer drops "$work/drop" "$release"
         "$work/drop" > "$work/validator"
         "$matrix" --drop-matrix "$work/validator" > "$output/DropMatrix.lean"
         echo 'Validator accepted 16 and refused 1008 owner plans'
         echo 'Validator accepted 7 and refused 73 linear wrapper plans'
         return
     fi
-    if [[ $kind == all ]]; then mode=linked; fi
     if [[ ! $observer ]]; then
         observer="$work/observe"
-        compile_observer "$s1/production.rs" "$observer" "$cargo_root" "$release" "$mode"
+        compile_observer production "$observer" "$release"
     fi
     renderer_init
     case "$kind" in

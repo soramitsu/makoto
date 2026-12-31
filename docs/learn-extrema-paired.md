@@ -111,7 +111,7 @@ same coarse-to-fine refinement. No position is read twice.
 | 256 | 64 + 0 | 48 + 16 | 32 + 32 | 192 |
 | 512 | 128 + 0 | 96 + 32 | 64 + 64 | 384 |
 
-The [sampler](../selfhost/learn/extrema/prefix.mkt)
+The [sampler](../toolchain/learn/extrema/prefix.mkt)
 takes anchors without replacement from the same seeded permutation as
 the uniform control. It assigns partners to successive anchors at lags
 of **1, 8, 64, 512, 2, 16, 128, 1,024, 4, 32, 256 and 2,048** retained
@@ -168,7 +168,7 @@ same for both training splits.
 
 ### Check with known correlation lengths
 
-The [synthetic example](../selfhost/learn/extrema/lengths.mkt)
+The [synthetic example](../toolchain/learn/extrema/lengths.mkt)
 uses 256 simulated Gaussian AR(1) traces of 8,192 rows per true length.
 Each design sees the same simulated signals and search seeds. Entries
 are the percentage of estimates within a factor of two of the true
@@ -190,7 +190,7 @@ light curves, EEG traces and earthquake records need not follow it.
 
 ## Training and evaluation
 
-The [benchmark](../selfhost/learn/extrema/pilot.mkt)
+The [benchmark](../toolchain/learn/extrema/pilot.mkt)
 reuses the [held-out groups](learn-extrema-cross-domain.md#experimental-design)
 and [source extracts and credits](learn-extrema-cross-domain.md#sources-and-attribution).
 Kepler stars and PhysioNet EEG participants use four folds each. For
@@ -218,7 +218,7 @@ of independent subjects or events.
 
 ## Reproduce the comparison
 
-Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+Run from the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust)
 and the checked-in extracts. Each decision file must be new.
 
 ```sh
@@ -227,7 +227,7 @@ mkdir -p target/extrema
 work=$(mktemp -d)
 for program in pilot lengths
 do
-    sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/$program" "$program"
+    sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/$program" "$program"
 done
 for design in uniform sparse paired
 do
@@ -238,7 +238,7 @@ do
 done
 python3 -B crates/makoto-learn/examples/extrema/paired.py target/extrema \
     > target/extrema/paired-summary.csv
-sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/pilot-check.sh target/toolchain/makoto-seed
 ```
 
 The [report](../crates/makoto-learn/examples/extrema/paired.py) checks

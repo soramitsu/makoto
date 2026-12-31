@@ -2,9 +2,9 @@
 
 ## Self-hosted measurements
 
-Use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust),
+Use a [bootstrapped seed](../../../toolchain/README.md#start-without-rust),
 Python 3 and Clang. Run from the repository root. The [launcher](typed.py)
-uses the [pinned package sources](../../../selfhost/norito-pinned). Use
+uses the [pinned package sources](../../../toolchain/norito-pinned). Use
 `--seed PATH` to supply a different bootstrap compiler.
 
 ```sh
@@ -47,7 +47,7 @@ the new `Reference` columns. It records `"reference":"makoto"` and names
 the time of the second implementation `reference_ns_per_frame`. Use
 `--record-all` to retain losses. Archived Rust timing reports retain
 their original fields. Run the checker regression with
-`sh formal/native/timings/test.sh --seed target/selfhost/makoto-seed`.
+`sh formal/native/timings/test.sh --seed target/toolchain/makoto-seed`.
 
 For the migration check, the new driver also ran against the archived
 Makoto adapter object from the signed-source `89fda356` comparison and a
@@ -104,7 +104,7 @@ Before timing, the driver compares the independently computed schema hashes, eve
 The compiler recognizes three UTF-8 algorithms in executable Core, including the [library validator](../../../libraries/simdutf8/src/simdutf8.mkt). It checks the complete helper bodies. On arm64 the generated code uses NEON table lookups. On x86_64 it uses byte comparisons. Both carry the preceding three bytes across vector boundaries and check truncation with an ASCII sentinel. The `--source-utf8` control keeps the compiled Makoto loops, including the word-at-a-time validator, and uses the same hardware CRC as the automatic build. Both controls call the normal public codec.
 
 The [Makoto differential test](../conformance/utf8.mkt) runs separately with
-the [self-hosted compiler](../../../selfhost/README.md#start-without-rust).
+the [self-hosted compiler](../../../toolchain/README.md#start-without-rust).
 It needs no Rust toolchain or Iroha checkout. From the repository root, after
 bootstrapping, run both kernel selections.
 
@@ -118,7 +118,7 @@ The [launcher](../conformance/utf8.py) binds the test call to the same
 benchmark. The default uses Clang to select the host implementation.
 `--portable` forces the scalar kernel. Both run direct Makoto examples first
 and delegate invalid ranges to the Makoto library.
-`--source` runs the [pinned Makoto validator](../../../selfhost/norito-pinned/simdutf8/src/simdutf8.mkt)
+`--source` runs the [pinned Makoto validator](../../../toolchain/norito-pinned/simdutf8/src/simdutf8.mkt)
 directly for every case, including its runtime contracts, which takes longer.
 Use `--seed PATH` for another seed. A local simdutf8 package supplied with
 `--library PATH` implies `--source` and cannot be combined with `--portable`.
@@ -170,7 +170,7 @@ retained inputs and the final destination. The `reference_` CSV columns
 record the independent encoder. New measurements have their own reference
 identity and cannot be combined with the historical Rust measurements.
 
-Use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust),
+Use a [bootstrapped seed](../../../toolchain/README.md#start-without-rust),
 Clang, Python 3.12 and the signed-source qualification archive on Darwin
 ARM64. The `strict.json` receipt supplies the two original Core identities.
 The commands below reuse the archived images. They do not rebuild the
@@ -201,10 +201,10 @@ python3.12 -IB examples/norito/benchmark/fixed_prevalidated.py \
   --image-sha256 89fda356e9b4b4023e5466e8fd419c618189f2f8f8c44aef0f2fb825f5b20418 \
   --processes 5 --pairs 7 --out "$out/fixed"
 
-sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
+sh formal/native/release/prepared_library_timings.sh --seed target/toolchain/makoto-seed \
   --proof "$proof" --timings "$out/fixed/fixed-prevalidated.json" \
   --out "$out/verified-timings.json"
-sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed
+sh formal/native/release/prepared_timings/test.sh --seed target/toolchain/makoto-seed
 ```
 
 With `--check` on both launchers, ASan and UBSan instrument the callers.
@@ -233,11 +233,11 @@ sh formal/native/release/prepared_library.sh --package "$s/native-source-release
   --ofuda "$source_dir/norito.ofuda" --core "$source_dir/norito.core" \
   --image "$out/fixed/$run/adapter/libnorito_qualified.dylib" --out "$out/fixed-native-proof"
 
-sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
+sh formal/native/release/prepared_library_timings.sh --seed target/toolchain/makoto-seed \
   --proof "$out/fixed-native-proof/prepared-library.json" \
   --timings "$out/fixed/fixed-prevalidated.json" \
   --out "$out/fixed-native-proof/verified-timings.json"
-sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed
+sh formal/native/release/prepared_timings/test.sh --seed target/toolchain/makoto-seed
 python3.12 -B examples/norito/benchmark/test_fixed_prevalidated.py
 formal/native/benchmark_result_tests.sh
 ```

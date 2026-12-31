@@ -1,0 +1,138 @@
+// A slice that is not empty. The whole claim has to say so for a window of a
+// vector or of a list in a record. The new claim has both ends in order and in
+// bounds. No premise changes.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::fail;
+use np_map::pop;
+use np_num::is_int;
+use np_prep::MAX_VISITS;
+use np_prep::calls;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::right;
+use ob_datatypes::Datatypes;
+use ob_term::AND;
+use ob_term::EQ;
+use ob_term::GT;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::PROJ;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::tm;
+
+const MAX_FIELDS: usize = 32;
+
+// The carrier of a variable that the goal declares exactly once, or 0.
+fn variable(g: &Goal, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != VAR { return 0; }
+    let mut c = 0u64;
+    let mut n = 0usize;
+    for i in 0usize..binder_count(&g) { if g.binders[BIND*i] == arg(&t,a,0) { if n == 0 { c = g.binders[BIND*i+1]; } n += 1; } }
+    if n == 1 { c } else { 0 }
+}
+fn is_integer(g: &Goal, a: u64, t: &Terms) -> bool {
+    let c = variable(&g,a,&t);
+    c != 0 && kind(&t,c) == INT_C
+}
+fn holds_integers(c: u64, k: u64, t: &Terms) -> bool {
+    if c == 0 { return false; }
+    if kind(&t,c) != k { return false; }
+    kind(&t,arg(&t,c,0)) == INT_C
+}
+
+// The slice whose length the claim says is positive, or 0.
+fn window(g: &Goal, t: &Terms) -> u64 {
+    if !is_op(&t,g.claim,GT) { return 0; }
+    let size = left(&t,g.claim);
+    if !is_int(&t,right(&t,g.claim),0) || !calls(&t,size,b"Makoto.Seq.len",1) { return 0; }
+    let s = arg(&t,size,1);
+    if !calls(&t,s,b"Makoto.V2.list_slice",3) { return 0; }
+    if is_integer(&g,arg(&t,s,2),&t) && is_integer(&g,arg(&t,s,3),&t) { s } else { 0 }
+}
+fn inside(g: &mut Goal, s: u64, size: u64, t: &mut Terms) uses alloc {
+    let zero = num(0,&mut t);
+    let xs = [zero, arg(&t,s,2), arg(&t,s,3), size];
+    g.claim = tm(b"(& (<= $0 $1) (& (< $1 $2) (<= $2 $3)))",&xs,&mut t);
+}
+
+pub fn vector(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let s = window(&g,&t);
+    let mut ok = s != 0;
+    if ok {
+        let list = arg(&t,s,1);
+        ok = kind(&t,list) == PROJ;
+        if ok { ok = named(&t,arg(&t,list,1),b"elems") && holds_integers(variable(&g,arg(&t,list,0),&t),VECTOR_C,&t); }
+    }
+    if !ok { return fail(&mut g,b"no direct nonempty vector slice claim",&mut t); }
+    let list = arg(&t,s,1);
+    let size = seq_len(list,&mut t);
+    inside(&mut g,s,size,&mut t);
+    true
+}
+
+// Whether the path of fields from a goal variable has a list of integers at
+// its end.
+fn is_field(g: &Goal, d: &Datatypes, a: u64, t: &Terms) -> bool uses alloc {
+    let mut path: Vec<u64> = vec_new();
+    let mut x = a;
+    while kind(&t,x) == PROJ {
+        if path.len() == MAX_FIELDS { return false; }
+        push(&mut path,arg(&t,x,1));
+        x = arg(&t,x,0);
+    }
+    if path.len() == 0 { return false; }
+    let mut c = variable(&g,x,&t);
+    while path.len() > 0 {
+        if c == 0 { return false; }
+        let f = pop(&mut path);
+        let row = ob_datatypes::record(&d,c);
+        let mut n = 0usize;
+        for i in 0usize..ob_datatypes::size(&d,row) { if ob_datatypes::at(&d,row,2*i) == f { n += 1; } }
+        if n != 1 { return false; }
+        c = ob_datatypes::field_carrier(&d,c,f);
+    }
+    holds_integers(c,LIST_C,&t)
+}
+
+// The numeral that a premise gives as the length of a list, or 0. Only an
+// equation without a condition counts.
+fn known_length(g: &Goal, size: u64, t: &Terms) -> u64 uses alloc {
+    let mut room = MAX_VISITS;
+    let mut todo: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        push(&mut todo,g.hyps[i]);
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if room == 0 { return 0; }
+            room -= 1;
+            if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); continue; }
+            if !is_op(&t,a,EQ) { continue; }
+            let n = right(&t,a);
+            if left(&t,a) == size && kind(&t,n) == INT { if !np_num::is_negative(&t,n) { return n; } }
+        }
+    }
+    0
+}
+
+pub fn field(d: &Datatypes, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let s = window(&g,&t);
+    let mut n = 0u64;
+    if s != 0 {
+        let list = arg(&t,s,1);
+        if is_field(&g,&d,list,&t) { let size = seq_len(list,&mut t); n = known_length(&g,size,&t); }
+    }
+    if n == 0 { return fail(&mut g,b"no nonempty slice of a known record field",&mut t); }
+    inside(&mut g,s,n,&mut t);
+    true
+}

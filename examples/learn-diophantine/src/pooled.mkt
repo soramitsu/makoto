@@ -1,5 +1,8 @@
 // Join the inputs across all trials, including both signs. Store only
 // positive representatives and index their two signs as 2*i and 2*i+1.
+// The catalog and controls have at most twice (5662*6+27*7)
+// signed entries. Keep the sign-canonical sentinel outside the range.
+const LIMIT: usize = 70000;
 pub fn include(magnitudes: &mut Vec<BigInt>, row: &[BigInt]) uses alloc {
     for i in 0usize..row.len()/2 {
         arrivals::insert(&mut magnitudes,arrivals::unsigned(sixths::get(&row,i)));
@@ -27,7 +30,7 @@ pub fn edge(bits: &[u64], words: usize, i: usize, j: usize) -> bool {
 
 pub fn build(pool: &[BigInt], words: usize, bits: &mut Vec<u64>, stats: &mut [usize]) uses alloc {
     let n = pool.len();
-    assert n%2 == 0 && n <= 50000;
+    assert n%2 == 0 && n <= LIMIT;
     let mut square = [false;4096];
     let mut residues: Vec<usize> = vec_new();
     assert vec_try_reserve(&mut residues,32*n);
@@ -73,7 +76,7 @@ pub fn build(pool: &[BigInt], words: usize, bits: &mut Vec<u64>, stats: &mut [us
 // A seven-set has at least one magnitude occurring only once. Use its
 // lowest such index to select one of two simultaneous sign reversals.
 fn canonical(ids: &[usize]) -> bool {
-    let mut best = 50000usize;
+    let mut best = LIMIT;
     for i in 0usize..7 {
         let mut paired = false;
         for j in 0usize..7 {
@@ -81,7 +84,7 @@ fn canonical(ids: &[usize]) -> bool {
         }
         if !paired && ids[i] < best { best = ids[i]; }
     }
-    assert best != 50000;
+    assert best != LIMIT;
     best%2 == 0
 }
 
@@ -161,14 +164,23 @@ pub fn search(pool: &[BigInt], bits: &[u64], words: usize, stats: &mut [usize]) 
 }
 
 pub fn scan(pool: &[BigInt], bits: &[u64], words: usize, stats: &mut [usize], controls: bool) uses alloc, io {
+    prefix(&pool,&bits,words,pool.len(),&mut stats,controls);
+}
+
+// Positive and negative representatives are consecutive. The initial n
+// vertices therefore form a sign-closed induced subgraph when n is even.
+pub fn prefix(pool: &[BigInt], bits: &[u64], words: usize, n: usize, stats: &mut [usize], controls: bool) uses alloc, io {
+    assert n<=pool.len() && n%2==0;
     let mut ids = [0usize;7];
-    for i in 0usize..pool.len() {
+    for i in 0usize..n {
         let mut list: Vec<usize> = vec_new();
-        for k in 0usize..words {
+        for k in 0usize..(n+63)/64 {
             if bits[(i/2)*words+k] == 0 { continue; }
             for j in (64*k)..(64*k+64) {
                 if edge(&bits,words,i,j) {
-                    assert j < pool.len() && vec_try_reserve(&mut list,1);
+                    assert j < pool.len();
+                    if j>=n { continue; }
+                    assert vec_try_reserve(&mut list,1);
                     vec_push(&mut list,j);
                 }
             }

@@ -1,0 +1,212 @@
+// For each unique key x at table position r, find the positive u32
+// divisors d with floor(x/d) == r. Choose the smallest d that matches
+// the largest number of positions. Keep endpoints wide enough for 2^32.
+const MAX_KEY: u64 = 4294967295;
+
+#[derive(Copy)]
+pub struct Model {
+    pub divisor: u64,
+    pub unique: usize,
+    pub hits: usize,
+}
+
+// The matching interval is [first, last]. Encode an opening at d as
+// 2*d+1 and a closing at d as 2*d, so adjacent intervals never overlap.
+fn interval(events: &mut Vec<u64>, x: u64, rank: u64) uses alloc {
+    if rank > MAX_KEY { return; }
+    let first = x/(rank+1)+1;
+    let last = if rank == 0 { MAX_KEY } else { x/rank };
+    if first <= last {
+        vec_push(&mut events,2*first+1);
+        vec_push(&mut events,2*(last+1));
+    }
+}
+
+fn sweep(events: &mut [u64], unique: usize) -> Option<Model> {
+    if events.len() == 0 { return None; }
+    std::statistics::sort_u64(&mut events);
+    let mut active = 0usize;
+    let mut hits = 0usize;
+    let mut best = 0u64;
+    for i in 0usize..events.len() {
+        let event = events[i];
+        if event % 2 == 0 {
+            active -= 1;
+        } else {
+            active += 1;
+            if active > hits {
+                hits = active;
+                best = event/2;
+            }
+        }
+    }
+    Some(Model { divisor: best, unique: unique, hits: hits })
+}
+
+// Equal neighbors force a fallback to the teacher. Exclude the whole
+// run of ties from fitting without renumbering the positions after it.
+pub fn fit(keys: &[u64]) -> Option<Model> uses alloc {
+    let n = keys.len();
+    if n == 0 || n > 65535 { return None; }
+    let mut events: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut events,2*n) { return None; }
+    let mut unique = 0usize;
+    for i in 0usize..n {
+        let x = keys[i];
+        if x > MAX_KEY || (i > 0 && keys[i-1] > x) { return None; }
+        if (i > 0 && keys[i-1] == x) || (i+1 < n && keys[i+1] == x) { continue; }
+        unique += 1;
+        interval(&mut events,x,i as u64);
+    }
+    sweep(&mut events,unique)
+}
+
+// Explicit ranks need not be in table order. Every observation counts,
+// including repeats. Ranks above u32::MAX cannot match any divisor.
+pub fn fit_ranks(keys: &[u64], ranks: &[u64]) -> Option<u64> uses alloc {
+    let n = keys.len();
+    if n != ranks.len() || n > usize::MAX/2 { return None; }
+    let mut events: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut events,2*n) { return None; }
+    for i in 0usize..n {
+        if keys[i] > MAX_KEY { return None; }
+        interval(&mut events,keys[i],ranks[i]);
+    }
+    let best = sweep(&mut events,n)?;
+    Some(best.divisor)
+}
+
+#[test]
+fn boundary_and_unreachable_ranks() uses alloc {
+    let xs = [0u64,4294967294,4294967295,4294967296];
+    let rs = [0u64,1,4294967295];
+    assert fit_ranks(&xs[0..0],&rs[0..0]) == None;
+    assert fit_ranks(&xs,&rs) == None;
+    assert fit_ranks(&xs[0..1],&rs[0..1]) == Some(1u64);
+    assert fit_ranks(&xs[1..2],&rs[0..1]) == Some(4294967295u64);
+    assert fit_ranks(&xs[2..3],&rs[1..2]) == Some(2147483648u64);
+    assert fit_ranks(&xs[2..3],&rs[2..3]) == Some(1u64);
+    assert fit_ranks(&xs[2..4],&rs[1..3]) == None;
+    let impossible = [5u64,4294967295,1];
+    let ranks = [3u64,0,u64::MAX];
+    assert fit_ranks(&impossible,&ranks) == None;
+    let mixed = [1u64,5,4];
+    let positions = [u64::MAX,3,2];
+    assert fit_ranks(&mixed,&positions) == Some(2u64);
+}
+
+#[test]
+fn adjacent_intervals_and_repeated_observations() uses alloc {
+    let xs = [1u64,1,1];
+    let a = [0u64,1,0];
+    let b = [0u64,0,1];
+    assert fit_ranks(&xs[0..2],&a[0..2]) == Some(1u64);
+    assert fit_ranks(&xs,&a) == Some(2u64);
+    assert fit_ranks(&xs,&b) == Some(2u64);
+}
+
+#[test]
+fn arbitrary_ranks_match_direct_division() uses alloc {
+    let mut keys = [0u64;17];
+    let mut ranks = [0u64;17];
+    for seed in 0usize..100 {
+        for j in 0usize..17 {
+            keys[j] = ((seed*j+11)%64) as u64;
+            ranks[j] = ((seed+j*j)%13) as u64;
+        }
+        let mut best: Option<u64> = None;
+        let mut most = 0usize;
+        // All divisors beyond the largest key predict zero.
+        for d in 1usize..65 {
+            let mut hits = 0usize;
+            for j in 0usize..17 {
+                if keys[j]/(d as u64) == ranks[j] { hits += 1; }
+            }
+            if hits > most { most = hits; best = Some(d as u64); }
+        }
+        assert fit_ranks(&keys,&ranks) == best;
+    }
+}
+
+// A zero divisor here asks for a refusal.
+fn check(keys: &[u64], divisor: u64, unique: usize, hits: usize) uses alloc {
+    match fit(&keys) {
+        Some(m) => {
+            assert divisor != 0 && m.divisor == divisor;
+            assert m.unique == unique && m.hits == hits;
+        },
+        None => { assert divisor == 0; },
+    }
+}
+
+#[test]
+fn table_limits_and_large_divisors() uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    let mut ranks: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut keys,65536) && vec_try_reserve(&mut ranks,6000);
+    check(&keys,0,0,0);
+    for i in 0usize..6000 {
+        vec_push(&mut keys,(5000*i+1731) as u64);
+        vec_push(&mut ranks,i as u64);
+    }
+    assert fit_ranks(&keys,&ranks) == Some(5000u64);
+    check(&keys,5000,6000,6000);
+    for i in 6000usize..65535 { vec_push(&mut keys,(5000*i+1731) as u64); }
+    check(&keys,5000,65535,65535);
+    vec_push(&mut keys,4294967295u64);
+    check(&keys,0,0,0);
+}
+
+#[test]
+fn tied_keys_keep_their_places() uses alloc {
+    let keys = [0u64,0,0,9,12];
+    check(&keys,3,2,2);
+    check(&keys[0..3],0,0,0);
+    let unsorted = [0u64,1,0];
+    let oversized = [0u64,4294967296];
+    let maximum = [4294967295u64;1];
+    check(&unsorted,0,0,0);
+    check(&oversized,0,0,0);
+    check(&maximum,0,0,0);
+}
+
+// Count occurrences independently of the neighbor test and score each
+// candidate directly. For keys 0 through 7, d = 8 covers every d >= 8.
+fn compare(keys: &[u64]) uses alloc {
+    let mut unique = 0usize;
+    let mut scores = [0usize;8];
+    for i in 0usize..keys.len() {
+        let mut count = 0usize;
+        for j in 0usize..keys.len() { if keys[i] == keys[j] { count += 1; } }
+        if count == 1 {
+            unique += 1;
+            for j in 0usize..8 {
+                if keys[i]/((j+1) as u64) == i as u64 { scores[j] += 1; }
+            }
+        }
+    }
+    let mut best = 0u64;
+    let mut most = 0usize;
+    for j in 0usize..8 {
+        if scores[j] > most { best = (j+1) as u64; most = scores[j]; }
+    }
+    check(&keys,best,unique,most);
+}
+
+#[test]
+fn every_small_sorted_table_matches_direct_division() uses alloc {
+    let mut count = 0usize;
+    for n in 1usize..8 {
+        let mut keys = [0u64;7];
+        while true {
+            compare(&keys[0..n]);
+            count += 1;
+            let mut i = n;
+            while i > 0 && keys[i-1] == 7 { i -= 1; }
+            if i == 0 { break; }
+            let next = keys[i-1]+1;
+            for j in i-1..n { keys[j] = next; }
+        }
+    }
+    assert count == 6434;
+}

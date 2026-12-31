@@ -13,7 +13,7 @@ source_log=''
 cached=''
 policy=''
 reviews=''
-compiler=${KAMOTSU:-$root/target/release/kamotsu}
+compiler=${KAMOTSU:-kamotsu}
 package=$root/libraries/norito
 args=()
 while (( $# )); do

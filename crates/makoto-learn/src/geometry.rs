@@ -2,9 +2,6 @@
 //! made *before* each observation. Their weights guide sampling only. The
 //! integer source fitter and the proof checker never use predicted labels.
 
-#[cfg(test)]
-mod tests;
-
 /// Maximum number of sequential queries in one search.
 pub const MAX_PROBES: usize = 256;
 

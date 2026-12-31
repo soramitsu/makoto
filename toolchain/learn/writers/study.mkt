@@ -1,0 +1,134 @@
+// Write sequence readouts as Makoto source and learn.json records.
+mod lex;
+mod core_ids;
+mod int_big;
+mod int_heap;
+mod labels;
+mod gate;
+mod graph;
+mod readout;
+mod search;
+mod heap;
+mod data;
+mod network;
+mod forest;
+mod train;
+mod tree;
+mod encoder;
+mod heads;
+mod decoder;
+mod handoff;
+mod fit;
+mod sequence;
+mod count;
+mod stream;
+mod cases;
+mod rows;
+mod emissions;
+mod terminal;
+mod guard;
+mod decision;
+mod split;
+mod program;
+mod deadline;
+mod expressions;
+mod ordering;
+mod rules;
+mod bindings;
+mod record;
+mod source;
+mod plan;
+mod lookup;
+mod threshold;
+mod rollout;
+mod affine;
+mod blocks;
+mod stamped;
+mod materialize;
+mod loops;
+mod subtrees;
+mod counts;
+mod graph_input;
+mod graph_math;
+mod graph_plan;
+mod propagation;
+mod graph_writer;
+mod vertices;
+mod vertex_cases;
+mod graph_cases;
+mod graph_records;
+mod pool_cases;
+mod fold_plan;
+mod fold_math;
+mod postorder;
+mod fold_writer;
+mod fold_cases;
+mod node_rows;
+mod tree_cases;
+mod direct;
+mod length_record;
+mod count_cases;
+mod loop_cases;
+mod probes;
+mod writer_tests;
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: writers --source|--records|--loops|--arrays|--counts|--graphs|--vertices|--postorder\n");
+    2
+}
+
+fn graphs() -> Option<()> uses alloc, io {
+    graph_cases::run()?;
+    graph_records::run()?;
+    pool_cases::run()
+}
+
+fn write_rules(records: bool) -> Option<()> uses alloc, io {
+    probes::run(records)?;
+    if records {
+        count_cases::records()?;
+        vertex_cases::records()?;
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env, alloc, io {
+    let mut arg = [0u8;16];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut arg);
+    if n <= 0 || n > arg.len() as i64 || os_arg(2,&mut extra) != -2 { return usage(); }
+    let records = std::bytes::equal(&arg[0..(n as usize)],b"--records");
+    if std::bytes::equal(&arg[0..(n as usize)],b"--postorder") {
+        match tree_cases::run() {
+            Some(_) => { print_str("fn main() {}\n"); return 0; },
+            None => { eprint_bytes(b"could not write tree predictor\n"); return 1; },
+        }
+    }
+    let vertices = std::bytes::equal(&arg[0..(n as usize)],b"--vertices");
+    if vertices || std::bytes::equal(&arg[0..(n as usize)],b"--graphs") {
+        let written = if vertices { vertex_cases::run() } else { graphs() };
+        match written {
+            Some(_) => { print_str("fn main() {}\n"); return 0; },
+            None => { eprint_bytes(b"could not write graph predictor\n"); return 1; },
+        }
+    }
+    if std::bytes::equal(&arg[0..(n as usize)],b"--counts") {
+        match count_cases::run() {
+            Some(_) => { return 0; },
+            None => { eprint_bytes(b"could not write stream count\n"); return 1; },
+        }
+    }
+    let arrays = std::bytes::equal(&arg[0..(n as usize)],b"--arrays");
+    if arrays && (tree_cases::arrays() == None || vertex_cases::typed() == None) { return 1; }
+    if arrays || std::bytes::equal(&arg[0..(n as usize)],b"--loops") {
+        match loop_cases::run(arrays) {
+            Some(_) => { return 0; },
+            None => { eprint_bytes(b"could not write sequence loop\n"); return 1; },
+        }
+    }
+    if !records && !std::bytes::equal(&arg[0..(n as usize)],b"--source") { return usage(); }
+    match write_rules(records) {
+        Some(_) => { return 0; },
+        None => { eprint_bytes(b"could not write stopping rule\n"); return 1; },
+    }
+}

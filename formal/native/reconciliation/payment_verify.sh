@@ -164,7 +164,14 @@ run delta >"$work/identity"
 read -r identity <"$work/identity"
 "$archive_reader" shared "$delta/delta-run/$src" "$root/$src" "$identity" >"$work/shared_core"
 for kind in slices chain; do
-    bash "$here/adaptive_replay.sh" relink "$candidate/$kind" >"$work/$kind/relink"
+    # The benchmark checks the private copy against its pinned sources, C
+    # object and image before that copy is used.
+    input=$work/inputs/$kind
+    mkdir -p "$input"
+    cp "$candidate/$kind/"{main.rs,selfcheck.rs,oracles.rs,timing.rs,kernel.c,kernel.o,measure} "$input/"
+    clocks image "$variant" "$input" >"$work/$kind/input.pin"
+    caller_record "$input" >"$work/$kind/record"
+    bash "$here/adaptive_replay.sh" image "$input" "$work/$kind/record" >"$work/$kind/image"
 done
 run report >"$work/report"
 cat "$work/report"

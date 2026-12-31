@@ -10,15 +10,15 @@ case "$#" in
     *) exit 2 ;;
 esac
 root=$(cd ../../.. && pwd -P)
-export MAKOTO_SEED=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
-build=$root/selfhost/learn/build.sh
+export MAKOTO_SEED=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
+build=$root/toolchain/learn/build.sh
 previous=$(pwd -P)/regions/previous.mkt
 work=$(mktemp -d)
 printf 'Measurements in %s\n' "$work"
 for version in previous current
 do
     sh "$build" "$MAKOTO_SEED" "$work/$version" "$version"
-    sh "$root/selfhost/learn/curves.sh" "$work/$version" > "$work/landscapes-$version.csv"
+    sh "$root/toolchain/learn/curves.sh" "$work/$version" > "$work/landscapes-$version.csv"
     "$work/$version" --ranges > "$work/ranges-$version.csv"
 done
 gzip -dc ranges/trials.csv.gz | cmp - "$work/ranges-previous.csv"

@@ -20,6 +20,17 @@ pin() {
     echo "same $3"
 }
 line() { [ "$2" = "$1" ] || fail "$3: expected '$1', got '$2'"; echo "same $3"; }
+# usage: schedule TRIALS COLUMN 'ORDERS' ROWS NAME
+# The trial number and its arm order start at COLUMN. Each block of trials
+# uses every order, in the sequence that the timing readers expect.
+schedule() {
+    awk -F, -v at="$2" -v want="$3" -v rows="$4" '
+        BEGIN { n = split(want, order, " ") }
+        NR == 1 { next }
+        { k = (NR - 2) % n + 1; if ($(at) != k || $(at + 1) != order[k]) { bad = 1; exit } }
+        END { exit bad || NR != rows + 1 }' "$1" || fail "$5"
+    echo "same $5"
+}
 
 sh "$here/kernel.sh" "$kernel" "$work/kernel.o"
 sh "$here/build.sh" "$work/measure" "$work/kernel.o"
@@ -54,11 +65,15 @@ pin 4b56b60292239c7757d378044167cb7d1d10168004d3f2b107ba16e1426b3a88 "$work/publ
 pin 388cd4395b657638253688c91ef45a26c3565598413727008cdad01bab92ad8a "$work/holdouts" 'holdout snapshots'
 "$run" mixes 4 original "$work/mixes" "$work/mix-trials" > /dev/null
 pin bd07607de7d2ccf4126ebf6907dbf460f6618b6a9be586857136ed048f49d84b "$work/mixes" 'mix prefixes'
+schedule "$work/mix-trials" 2 'MR RM RM MR' 28 'mix schedule'
 "$run" seeds 4 original "$work/seeds" "$work/seed-trials" > /dev/null
 pin af25e452034b735d61a353eaf3a868a2ef50ab8d261ca732a7cd62c8eb271900 "$work/seeds" 'seed prefixes'
-"$run" chain 6 original "$work/chain-trials" | grep -Fq \
-    'all seven totals agree: (199782, 83800600, 79651843, 4148757, 800218, 1599865, 10690050)' || fail 'chain totals'
+schedule "$work/seed-trials" 3 'MR RM RM MR' 60 'seed schedule'
+"$run" chain 6 original "$work/chain-trials" > "$work/chain"
+grep -Fq 'all seven totals agree: (199782, 83800600, 79651843, 4148757, 800218, 1599865, 10690050)' "$work/chain" ||
+    fail 'chain totals'
 echo 'same chain totals'
+schedule "$work/chain-trials" 1 'MCR CRM RMC MRC RCM CMR' 6 'chain schedule'
 
 # The archived Rust caller also counted 160,000,000 bytes of its receipt
 # records. This caller keeps the same eight columns and reads one row at a time.

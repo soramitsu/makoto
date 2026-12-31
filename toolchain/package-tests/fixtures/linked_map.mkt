@@ -1,0 +1,51 @@
+struct Link {
+    key: Vec<u8>,
+    other: Vec<u8>,
+    prev: Option<Vec<u8>>,
+    rank: u64,
+    rest: Option<Box<Link>>,
+} invariant |p| match p.rest { Some(q) => q.rank < p.rank, None => true, }
+
+spec fn height(u: Option<Box<Link>>) -> int {
+    match u { Some(n) => n.rank + 1, None => 0, }
+}
+
+spec fn restore(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, prev: Option<Vec<u8>>) -> Map<Seq<u8>, Seq<u8>> {
+    match prev {
+        Some(x) => m.insert(k, x@),
+        None => m.remove(k),
+    }
+}
+
+spec fn apply(m: Map<Seq<u8>, Seq<u8>>, k: Vec<u8>, prev: Option<Vec<u8>>) -> Map<Seq<u8>, Seq<u8>> {
+    restore(m, k@, prev)
+}
+
+spec fn fold(m: Map<Seq<u8>, Seq<u8>>, u: Option<Box<Link>>) -> Map<Seq<u8>, Seq<u8>>
+    decreases height(u)
+{
+    match u {
+        None => m,
+        Some(n) => fold(apply(m, n.key, n.prev), n.rest),
+    }
+}
+
+lemma step(m: Map<Seq<u8>, Seq<u8>>, n: Box<Link>)
+    ensures fold(m, Some(n)) == fold(apply(m, n.key, n.prev), n.rest)
+{}
+
+lemma rollback_insert(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, v: Seq<u8>, prev: Option<Vec<u8>>)
+    requires match prev {
+        Some(x) => m.get(k) == Some(x@),
+        None => !m.contains_key(k),
+    }
+    ensures restore(m.insert(k, v), k, prev) == m
+{}
+
+lemma rollback_delete(m: Map<Seq<u8>, Seq<u8>>, k: Seq<u8>, prev: Option<Vec<u8>>)
+    requires match prev {
+        Some(x) => m.get(k) == Some(x@),
+        None => !m.contains_key(k),
+    }
+    ensures restore(m.remove(k), k, prev) == m
+{}

@@ -1,0 +1,342 @@
+// Two rules for a result that repeats a recursive definition: one step of a
+// calculation, and a word that a function reads again from its bytes.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frames::case;
+use np_frames::lengths;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_instantiate::work_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_term::NO_SLOT;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use np_transport::require;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::call4;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::var;
+
+fn nothing(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"no matching guarded calculation",&mut t) }
+
+fn has(a: u64, f: u64, t: &Terms) -> bool uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(a,400,&mut all,&t);
+    for i in 0usize..all.len() { if kind(&t,all[i]) == APP { if arg(&t,all[i],0) == f { return true; } } }
+    false
+}
+
+struct Reduce {
+    f: u64,
+    outer: Table,
+    aliases: Table,
+    // Variables whose values are being used.
+    active: Table,
+    // Known calls and their values.
+    calls: Vec<u64>,
+    values: Vec<u64>,
+    room: usize,
+}
+
+// Use the equations of variables, the known calls and the other definitions.
+// 0 at a limit.
+fn reduce(p: &mut Reduce, r: &Rules, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if p.room == 0 || depth > 64 { return 0; }
+    p.room -= 1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let id = arg(&t,a,0);
+        let v = get(&p.aliases,id);
+        if v == 0 || get(&p.active,id) != 0 { return a; }
+        set(&mut p.active,id,1);
+        let out = reduce(&mut p,&r,v,depth+1,&mut t);
+        set(&mut p.active,id,0);
+        return out;
+    }
+    if k != APP && k != INFIX && k != NEG && k != NOT && choice(k) == NO_SLOT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        if k == APP && at == 0 { continue; }
+        let x = reduce(&mut p,&r,xs[at],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    let mut v = mk(k,&xs,&mut t);
+    if is_op(&t,v,SUB) {
+        let y = right(&t,v);
+        if is_op(&t,y,SUB) && kind(&t,left(&t,v)) == INT { if left(&t,y) == left(&t,v) { return right(&t,y); } }
+    }
+    if !is_spec(v,&t) { return v; }
+    if arg(&t,v,0) == p.f {
+        let mut room_v = p.room;
+        v = lengths(v,&mut room_v,0,&mut t);
+        p.room = room_v;
+        if v == 0 { return 0; }
+        for j in 0usize..p.calls.len() { if p.calls[j] == v { let part1 = p.values[j]; return reduce(&mut p,&r,part1,depth+1,&mut t); } }
+        return v;
+    }
+    let mut why = 0u64;
+    let body = ob_unfold::unfold_head(&r.d,v,&mut why,&mut t);
+    if why != 0 { return 0; }
+    if body == 0 { return v; }
+    if !is_closed(v,&p.outer,256,&t) { return 0; }
+    reduce(&mut p,&r,body,depth+1,&mut t)
+}
+
+// The case of a recursive definition that calls the function again, with the
+// conditions for it.
+fn attempt(r: &Rules, g: &Goal, call: u64, value: u64, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !is_spec(call,&t) { return false; }
+    let f = arg(&t,call,0);
+    if np_defs::arity(&r.d,f) == np_defs::NONE || count(&t,call) > 9 { return false; }
+    if kind(&t,np_defs::result_carrier(&r.d,f)) != INT_C { return false; }
+    let outer = outer_table(&g);
+    let mut body = ob_copy::observed_body(&r.d.bodies,call,&outer,&mut t);
+    if body == 0 { return false; }
+    if !has(body,f,&t) { return false; }
+    let mut checks: Vec<u64> = vec_new();
+    for i in 0usize..4 {
+        let at = choice(kind(&t,body));
+        if at == NO_SLOT { break; }
+        let c = arg(&t,body,at);
+        let first = has(arg(&t,body,at+1),f,&t);
+        if first == has(arg(&t,body,at+2),f,&t) { return false; }
+        let guard = if first { c } else { ob_term::not(c,&mut t) };
+        if !require(guard,&g,&mut checks,&mut t) { return false; }
+        body = arg(&t,body,if first { at+1 } else { at+2 });
+    }
+    if checks.len() == 0 || !has(body,f,&t) { return false; }
+    let a1 = new_table();
+    let a2 = new_table();
+    let mut p = Reduce { f: f, outer: outer, aliases: a1, active: a2, calls: vec_new(), values: vec_new(), room: 65536 };
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let x = arg(&t,h,side);
+            let y = arg(&t,h,3-side);
+            if kind(&t,x) == APP {
+                if arg(&t,x,0) != f || has(y,f,&t) || !is_closed(y,&p.outer,256,&t) { continue; }
+                let mut room = 4096usize;
+                let own = lengths(x,&mut room,0,&mut t);
+                if own == 0 { return false; }
+                push(&mut p.calls,own);
+                push(&mut p.values,y);
+            }
+            if kind(&t,x) != VAR { continue; }
+            let id = arg(&t,x,0);
+            if get(&p.outer,id) == 0 || get(&p.aliases,id) != 0 || !is_closed(y,&p.outer,128,&t) || has(y,f,&t) { continue; }
+            set(&mut p.aliases,id,y);
+        }
+    }
+    if p.calls.len() == 0 { return false; }
+    let mut solve = copy_goal(&g);
+    solve.claim = conj(&checks,&mut t);
+    if !case(&r,&mut solve,&mut out,&mut t) { return false; }
+    let mut u = reduce(&mut p,&r,value,0,&mut t);
+    if u == 0 { return false; }
+    let mut v = reduce(&mut p,&r,body,0,&mut t);
+    if v == 0 { return false; }
+    let mut room_u = p.room;
+    u = lengths(u,&mut room_u,0,&mut t);
+    p.room = room_u;
+    if u == 0 { return false; }
+    let mut room_v = p.room;
+    v = lengths(v,&mut room_v,0,&mut t);
+    p.room = room_v;
+    if v == 0 { return false; }
+    if u == v { return settled(&mut out); }
+    let mut last = copy_goal(&g);
+    last.claim = eq(u,v,&mut t);
+    if !np_congruence::establish(&last,&mut t) { return false; }
+    settled(&mut out)
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > 256 || binder_count(&g) > 256 || !is_op(&t,g.claim,EQ) { return nothing(&mut out,&mut t); }
+    if !is_spec(left(&t,g.claim),&t) && !is_spec(right(&t,g.claim),&t) { return nothing(&mut out,&mut t); }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if !is_op(&t,g.claim,EQ) { return nothing(&mut out,&mut t); }
+    for side in 1usize..3 {
+        let mut own = no_branches();
+        let call = arg(&t,g.claim,side);
+        let value = arg(&t,g.claim,3-side);
+        if attempt(&r,&g,call,value,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+    }
+    nothing(&mut out,&mut t)
+}
+
+// ---- Words from bytes ----------------------------------------------------------------------------
+
+fn power(j: u64, t: &mut Terms) -> u64 uses alloc {
+    let eight = num(8,&mut t);
+    let bits = infix(MUL,j,eight,&mut t);
+    call1(b"Makoto.pow2",bits,&mut t)
+}
+
+// The conditions under which reading `n` bytes from the lowest one gives the
+// value, when the bytes are the digits of the value, or 0. The definition of
+// the function and every premise about a digit come from the goal.
+fn reassembled(r: &Rules, g: &Goal, call: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_spec(call,&t) || count(&t,call) != 4 { return 0; }
+    let f = arg(&t,call,0);
+    let s = arg(&t,call,1);
+    let start = arg(&t,call,2);
+    let size = int_value(&t,arg(&t,call,3));
+    if kind(&t,arg(&t,call,3)) != INT || !size.good { return 0; }
+    if size.v != 1 && size.v != 2 && size.v != 4 && size.v != 8 { return 0; }
+    let n = size.v as u64;
+    let mut lower_word = 0u64;
+    let mut upper_word = 1u64;
+    if n < 8 { let one_bit = 1u64; let places = (8*n) as u32; lower_word = one_bit << places; upper_word = 0; }
+    let bound = np_num::join(lower_word,upper_word);
+    let modulo = np_num::lit(bound,&mut t);
+    let outer = outer_table(&g);
+    if !is_closed(s,&outer,96,&t) || !is_closed(start,&outer,96,&t) || !is_closed(value,&outer,96,&t) { return 0; }
+    // One step of the definition for any number of bytes.
+    let b = ob_term::binder(b"byte_count",&mut t);
+    let k = var(b,&mut t);
+    let mut wider = outer_table(&g);
+    set(&mut wider,b,1);
+    let zero = num(0,&mut t);
+    let one_int = num(1,&mut t);
+    let last = infix(SUB,k,one_int,&mut t);
+    let at = infix(ADD,start,last,&mut t);
+    let byte = seq_get(s,at,&mut t);
+    let weight = power(last,&mut t);
+    let part = infix(MUL,byte,weight,&mut t);
+    let high = infix(MOD,part,modulo,&mut t);
+    let before = [s,start,last];
+    let lower = app(f,&before,&mut t);
+    let bits = ob_term::natural(8*n,&mut t);
+    let unsigned = leaf(BFALSE,&mut t);
+    let step = call4(b"Makoto.bor",bits,unsigned,lower,high,&mut t);
+    let empty = eq(k,zero,&mut t);
+    let expected = mk3(ITE,empty,zero,step,&mut t);
+    let whole = [s,start,k];
+    let any = app(f,&whole,&mut t);
+    let body = ob_copy::observed_body(&r.d.bodies,any,&wider,&mut t);
+    if body == 0 { return 0; }
+    if kind(&t,body) != ITE || arg(&t,body,1) != expected || arg(&t,body,2) != zero { return 0; }
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,le(zero,value,&mut t));
+    push(&mut out,lt(value,modulo,&mut t));
+    for i in 0u64..n+1 {
+        let xs = [s,start,num(i,&mut t)];
+        let own = app(f,&xs,&mut t);
+        let seen = ob_copy::observed_body(&r.d.bodies,own,&outer,&mut t);
+        if seen == 0 { return 0; }
+        if kind(&t,seen) != ITE { return 0; }
+        let domain = arg(&t,seen,0);
+        if !require(domain,&g,&mut out,&mut t) { return 0; }
+    }
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if kind(&t,h) != FORALL || kind(&t,arg(&t,h,1)) != INT_C { continue; }
+        let j = arg(&t,h,0);
+        if get(&outer,j) != 0 { continue; }
+        let mut inner = arg(&t,h,2);
+        let mut pre: Vec<u64> = vec_new();
+        while is_op(&t,inner,IMP) && pre.len() < 6 { push(&mut pre,left(&t,inner)); inner = right(&t,inner); }
+        if !is_op(&t,inner,EQ) { continue; }
+        let x = var(j,&mut t);
+        let place = infix(ADD,start,x,&mut t);
+        let cell = seq_get(s,place,&mut t);
+        let scale = power(x,&mut t);
+        let rest = infix(DIV,value,scale,&mut t);
+        let base = num(256,&mut t);
+        let digit = infix(MOD,rest,base,&mut t);
+        if !(left(&t,inner) == cell && right(&t,inner) == digit) && !(right(&t,inner) == cell && left(&t,inner) == digit) { continue; }
+        let mut w = work_of(2048);
+        for m in 0u64..n {
+            let v = num(m,&mut t);
+            for p in 0usize..pre.len() {
+                let own = instance(pre[p],one(j,v),&outer,0,&mut w,&mut t);
+                if own == 0 { return 0; }
+                if !require(own,&g,&mut out,&mut t) { return 0; }
+            }
+        }
+        return conj(&out,&mut t);
+    }
+    0
+}
+
+pub fn packed_word(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut fits = binder_count(&g) <= 1024 && g.hyps.len() <= 1024 && is_op(&t,g.claim,EQ);
+    if fits {
+        let x = left(&t,g.claim);
+        let y = right(&t,g.claim);
+        fits = (is_spec(x,&t) && count(&t,x) == 4) || (is_spec(y,&t) && count(&t,y) == 4);
+    }
+    if !fits { return refuse(&mut out,b"no matching checked word reassembly",&mut t); }
+    if !np_open::open_frames(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut claim = 0u64;
+    if is_op(&t,g.claim,EQ) {
+        let x = left(&t,g.claim);
+        let y = right(&t,g.claim);
+        claim = reassembled(&r,&g,x,y,&mut t);
+        if claim == 0 { claim = reassembled(&r,&g,y,x,&mut t); }
+    }
+    if claim == 0 { return refuse(&mut out,b"no matching checked word reassembly",&mut t); }
+    g.claim = claim;
+    case(&r,&mut g,&mut out,&mut t)
+}

@@ -1,0 +1,155 @@
+; Joint atoms and nodes all emit one four-word row. The old term
+; count is the returned handle. Neither the type of the operands nor
+; the key of the new row is needed to preserve the existing prefix.
+(def GaAppend (-> MsDecode RwMemory RwKey RwRow MsState MsWord MsState Prop)
+  (fn d MsDecode m RwMemory key RwKey row RwRow S MsState x MsWord W MsState
+    (Pi P PnOut (-> (Pi addr RwAddr n BiI U MsState
+      (-> (PnReach d S) (McLive S McZero)
+          (BiNat n) (RwNoWrap addr n) (RwLayout S addr n) (RwLayout U addr (BiS n))
+          (RwView m (RwArchive key) S) (RwView m (RwArchive key) U)
+          (RwWrite m S U (addr n) row) (McDecode d U) (P (addr n) U))) (P x W)))))
+(thm GaLength
+  (Pi d MsDecode m RwMemory key RwRecord row RwRow S MsState a MsWord U MsState
+    (-> (PnReach d S) (RwGrew S U a)
+        (RwView m key S) (RwView m key U) (RwWrite m S U a row)
+        (GaEffect d S a U)))
+  (fn d MsDecode m RwMemory key RwRecord row RwRow S MsState a MsWord U MsState
+      reach (PnReach d S) grew (RwGrew S U a)
+      pre (RwView m key S) post (RwView m key U) write (RwWrite m S U a row)
+    (grew (GaEffect d S a U)
+      (fn keep (Pi j MsWord (-> (McLive S j) (McLive U j))) unused (Not (McLive S a))
+          live (McLive U a) range (Pi j MsWord (-> (McLive U j) (Or (McLive S j) (McWordEq a j))))
+        (pair (PnReach d S) (And (McPrefix S U) (McLive U a)) reach
+          (pair (McPrefix S U) (McLive U a)
+            (fn j MsWord old (McLive S j)
+              (pair (McLive U j) (RwEqual (McRow U j) (McRow S j)) (keep j old)
+                (RwAcross (McRow U j) (key (m S j)) (McRow S j)
+                  (RwKeyStore m key U j (m S j) post (keep j old) (RwPreserved m S U a row write j old))
+                  (RwBack (McRow S j) (key (m S j)) (pre j old)))))
+            live))))))
+(thm GaEmit
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey row RwRow S MsState x MsWord W MsState
+    (-> (GaAppend d m key row S x W) (GaEffect d S x W))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey row RwRow S MsState x MsWord W MsState
+      emit (GaAppend d m key row S x W)
+    (emit (GaEffect d S)
+      (fn addr RwAddr n BiI U MsState reach (PnReach d S) zero (McLive S McZero)
+          size (BiNat n) safe (RwNoWrap addr n) start (RwLayout S addr n)
+          end (RwLayout U addr (BiS n)) pre (RwView m (RwArchive key) S)
+          post (RwView m (RwArchive key) U)
+          write (RwWrite m S U (addr n) row) read (McDecode d U)
+        (GaLength d m (RwArchive key) row S (addr n) U reach
+          (RwLength inj sep S U addr n size safe start end) pre post write)))))
+(thm GaGraphNodes
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr
+    (GaNodes d (PnGraph d m key word))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr
+      k BiI x MsWord y MsWord S MsState a MsWord W MsState
+    (GaEmit inj sep d m key (PnGraphRow (word k) x y) S a W)))
+
+; A query's last allocation is a constant, with no syntax children.
+; Its inert key permits the stronger conclusion of output reachability.
+(thm GaGraphCst
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr
+    (-> (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (GaCstEnd d (PnGraph d m key word)))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr
+      inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      id MsWord S MsState x MsWord W MsState call (PzCst (PnGraph d m key word) id S x W)
+    (let term (PzKey key word Pk3 id) (let row (PnGraphRow (word Pk3) id McZero)
+      (call (fn a MsWord U MsState (PnReach d U))
+        (fn addr RwAddr n BiI U MsState reach (PnReach d S) zero (McLive S McZero)
+            size (BiNat n) safe (RwNoWrap addr n) start (RwLayout S addr n)
+            end (RwLayout U addr (BiS n)) pre (RwView m (RwArchive key) S)
+            post (RwView m (RwArchive key) U)
+            write (RwWrite m S U (addr n) row) read (McDecode d U)
+            P McInv init (Pi t MsState (-> (McDecode d t)
+              (Pi j MsWord (-> (McLive t j) (McWordEq McZero j))) (P t)))
+            step (Pi t MsState v MsState (-> (P t) (McExtend t v) (McDecode d v) (P v)))
+          (let grew (RwLength inj sep S U addr n size safe start end)
+          (let fresh (RwNew m (RwArchive key) S U (addr n) row grew pre post write
+                        (PzOld term S (inert id) zero))
+            (step S U (reach P init step) (McAllocate S U (addr n) fresh) read)))))))))
+
+; External constants carry two additional fields, the level vector
+; offset and length. This case uses PeEmit directly, without assuming
+; any semantic interpretation for path lookup or level values.
+(thm GaExternal
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr table PhTable arity PeCounts
+      sorts RwAddr levels RwAddr
+    (GaAtoms d (PtExternal d m key word table arity sorts levels))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr table PhTable arity PeCounts
+      sorts RwAddr levels RwAddr s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      call (PtExternal d m key word table arity sorts levels s i j n A u S x W)
+    (call (GaEffect d S x W)
+      (fn text ByteStream z BiI at BiI id MsWord first BiI count BiI
+          lt (BiLt i j) tag (BiEq (s i) Pk64) same (BnJointSame s i j text BiZ z)
+          walk (PeWalk table text z PxOffset PxRoot at id)
+          nat (BiNat first) loop (PuLoop text at z sorts levels first count)
+          guard (PeGuard table arity id count) emit (PeEmit d m key word id first count S x W)
+        (GaEmit inj sep d m key (PxCst (word Pk3) id (word first) (word count)) S x W emit)))))
+(thm GaChoose
+  (Pi d MsDecode test PtTest yes PtRead no PtRead
+    (-> (GaAtoms d yes) (GaAtoms d no) (GaAtoms d (PtIf test yes no))))
+  (fn d MsDecode test PtTest yes PtRead no PtRead good (GaAtoms d yes) bad (GaAtoms d no)
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      choice (PtIf test yes no s i j n A u S x W)
+    (let B (test (s i) n) (let Y (yes s i j n A u S x W) (let Z (no s i j n A u S x W)
+      (right (BiLt i j) (PkIf B Y Z) choice (GaEffect d S x W)
+        (fn hit (And B Y) (good s i j n A u S x W (right B Y hit)))
+        (fn miss (And (Not B) Z) (bad s i j n A u S x W (right (Not B) Z miss)))))))))
+(thm GaFixed
+  (Pi d MsDecode node PaNode sorts RwAddr table PkTable
+    (-> (GaNodes d node) (GaAtoms d (PtFixed table (PzEmit node sorts table)))))
+  (fn d MsDecode node PaNode sorts RwAddr table PkTable nodes (GaNodes d node)
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      call (PtFixed table (PzEmit node sorts table) s i j n A u S x W)
+    (call (GaEffect d S x W)
+      (fn k BiI a BiI hit (table n k a) emit (PzEmit node sorts table k a S x W)
+        (nodes k (sorts a) McZero S x W
+          (right (Pi p Prop (-> (Pi name MdName (-> (table name k a) p)) p))
+            (node k (sorts a) McZero S x W) emit))))))
+(thm GaPool
+  (Pi d MsDecode node PaNode word RwAddr pool ByteStream
+    (-> (GaNodes d node) (GaAtoms d (PtCopy (PvPool pool node word)))))
+  (fn d MsDecode node PaNode word RwAddr pool ByteStream nodes (GaNodes d node)
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      call (PtCopy (PvPool pool node word) s i j n A u S x W)
+    (call (GaEffect d S x W)
+      (fn len BiI g ByteStream a BiI b BiI lt (BiLt i j) gate (PdJointGate (s i) len)
+          copy (PdCopy s i j g a b len) write (PvPool pool node word g a len S x W)
+        (nodes Pk9 (word a) (word len) S x W
+          (right (Pi end BiI name MdName v BiI
+                   (-> (BnSlice g a end name) (PdDigits name len v) (BnSlice pool a end name)))
+            (node Pk9 (word a) (word len) S x W) write))))))
+(thm GaLookup
+  (Pi d MsDecode node PaNode word RwAddr
+    (-> (GaNodes d node) (GaAtoms d (PtLookup (PzBound node word) (PzCst node)))))
+  (fn d MsDecode node PaNode word RwAddr nodes (GaNodes d node)
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      call (PtLookup (PzBound node word) (PzCst node) s i j n A u S x W)
+    (let goal (GaEffect d S x W)
+      (call goal
+        (fn V PlStack rows (PlRows A u V) hit (PtHit (PzBound node word) (PzCst node) s i j S x W V)
+          (hit goal
+            (fn index BiI local (PlLocal V s i j index)
+              (nodes Pk2 (word index) McZero S x W))
+            (fn id MsWord a Prop b Prop outer (PlGlobal V s i j id a b MdTrue)
+              (nodes Pk3 id McZero S x W))))))))
+(thm GaGraphAtoms
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr sorts RwAddr pool ByteStream
+      table PhTable arity PeCounts levels RwAddr
+    (GaAtoms d (PtGraph d m key word sorts pool table arity levels))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr sorts RwAddr pool ByteStream
+      table PhTable arity PeCounts levels RwAddr
+    (let node (PnGraph d m key word) (let nodes (GaGraphNodes inj sep d m key word)
+    (let fixed (PtFixed PkJointFixed (PzEmit node sorts PkJointFixed))
+    (let number (PtCopy (PvPool pool node word))
+    (let lookup (PtLookup (PzBound node word) (PzCst node))
+      (GaChoose d PtAt (PtExternal d m key word table arity sorts levels)
+        (PtIf (PtKnown PkJointFixed) fixed (PtIf PtDigit number lookup))
+        (GaExternal inj sep d m key word table arity sorts levels)
+        (GaChoose d (PtKnown PkJointFixed) fixed (PtIf PtDigit number lookup)
+          (GaFixed d node sorts PkJointFixed nodes)
+          (GaChoose d PtDigit number lookup
+            (GaPool d node word pool nodes) (GaLookup d node word nodes)))))))))))

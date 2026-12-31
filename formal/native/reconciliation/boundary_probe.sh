@@ -20,7 +20,7 @@ boundary() {
     local cases
     projection_sources boundary
     measured_compile "$work/original" project
-    cases=$("$work/original/project" projection headroom)
+    cases=$("$work/original/project" projection delta)
     [[ $cases == '52428800 column bytes [27, 56, 72, 80, 6, 15, 0, 6]' ]] ||
         { echo 'different projection cases' >&2; return 1; }
     [[ $("$work/original/project" fault) == '5 3 8 5' ]] || { echo 'different refusal' >&2; return 1; }

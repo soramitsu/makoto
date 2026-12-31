@@ -1,0 +1,210 @@
+; graph::define appends a six-word Name and a twenty-five-word Decl.
+; The old prefix is immutable. Offsets are local to each row, so even
+; the unused fields of old rows are included in JwKeep.
+(def JwKeep (-> JwMem BiI JwMem Prop)
+  (fn A JwMem n BiI B JwMem
+    (Pi i BiI (-> (BiLt i n) (Pi j BiI (McWordEq (A i j) (B i j)))))))
+(thm JwKeepLink
+  (Pi A JwMem n BiI B JwMem i BiI
+    (-> (JwKeep A n B) (BiLt i n) (McWordEq (JwLink A i) (JwLink B i))))
+  (fn A JwMem n BiI B JwMem i BiI keep (JwKeep A n B) lt (BiLt i n) (keep i lt Pk3)))
+(thm JwKeepTag
+  (Pi A JwMem n BiI B JwMem i BiI
+    (-> (JwKeep A n B) (BiLt i n) (McWordEq (JwTag A i) (JwTag B i))))
+  (fn A JwMem n BiI B JwMem i BiI keep (JwKeep A n B) lt (BiLt i n) (keep i lt BiZ)))
+(thm JwKeepName
+  (Pi A JwMem n BiI B JwMem i BiI
+    (-> (JwKeep A n B) (BiLt i n) (McWordEq (JwName A i) (JwName B i))))
+  (fn A JwMem n BiI B JwMem i BiI keep (JwKeep A n B) lt (BiLt i n) (keep i lt Pk1)))
+(thm JwKeepTy
+  (Pi A JwMem n BiI B JwMem i BiI
+    (-> (JwKeep A n B) (BiLt i n) (McWordEq (JwTy A i) (JwTy B i))))
+  (fn A JwMem n BiI B JwMem i BiI keep (JwKeep A n B) lt (BiLt i n) (keep i lt Pk4)))
+(thm JwKeepVal
+  (Pi A JwMem n BiI B JwMem i BiI
+    (-> (JwKeep A n B) (BiLt i n) (McWordEq (JwVal A i) (JwVal B i))))
+  (fn A JwMem n BiI B JwMem i BiI keep (JwKeep A n B) lt (BiLt i n) (keep i lt Pk5)))
+
+(def JwAppend (-> RwAddr JwMem BiI JwMem BiI BiI MsWord MsWord JwMem JwMem Prop)
+  (fn word RwAddr A JwMem n BiI D JwMem r BiI k BiI a MsWord x MsWord B JwMem E JwMem
+    (Pi p Prop (-> (Pi start MsWord len MsWord
+      (-> (JwNameWrite word n r start len A B) (JwDeclWrite word n r k a x D E) p)) p))))
+(def JwResult (-> RwAddr JwMem BiI JwMem BiI BiI MsWord MsWord JwMem JwMem Prop)
+  (fn word RwAddr A JwMem n BiI D JwMem r BiI k BiI a MsWord x MsWord B JwMem E JwMem
+    (Pi p Prop (-> (-> (JwKeep A n B) (JwKeep D r E)
+      (McWordEq (JwLink B n) (word r)) (McWordEq (JwTag E r) (word k))
+      (McWordEq (JwName E r) (word n)) (McWordEq (JwTy E r) a)
+      (McWordEq (JwVal E r) x) p) p))))
+
+; The current row has a second, growing prefix of words. One push
+; leaves all older rows and all earlier offsets in this row intact.
+(def JwBefore (-> JwMem BiI BiI JwMem Prop)
+  (fn A JwMem n BiI i BiI B JwMem (Pi j BiI (-> (BiLt j i) (McWordEq (A n j) (B n j))))))
+(def JwApart (-> BiI BiI BiI BiI Prop)
+  (fn m BiI n BiI j BiI i BiI (Or (BiNe m n) (BiNe j i))))
+(thm JwOneWord
+  (-> BiInj BiSep (Pi n BiI i BiI x MsWord A JwMem B JwMem
+    (-> (BiNat n) (BiNat i) (JwWrite A n i x B)
+        (Pi p Prop (-> (-> (JwKeep A n B) (JwBefore A n i B) (McWordEq (B n i) x) p) p)))))
+  (fn inj BiInj sep BiSep n BiI i BiI x MsWord A JwMem B JwMem
+      nn (BiNat n) ni (BiNat i) put (JwWrite A n i x B)
+      p Prop give (-> (JwKeep A n B) (JwBefore A n i B) (McWordEq (B n i) x) p)
+    (put p (fn hit (McWordEq (B n i) x)
+        other (Pi m BiI j BiI (-> (JwApart m n j i) (McWordEq (A m j) (B m j))))
+      (give (fn m BiI lt (BiLt m n) j BiI (other m j
+              (inl (BiNe m n) (BiNe j i) (BiDifferent inj sep m n nn lt))))
+            (fn j BiI lt (BiLt j i) (other n j
+              (inr (BiNe n n) (BiNe j i) (BiDifferent inj sep j i ni lt))))
+            hit)))))
+
+; Run a sequence from any offset. A postcondition describes exactly
+; the words of the sequence in the final memory, at their own offsets.
+(type JwSeq (-> BiI BiI JwSteps))
+(type JwFields (-> BiI RwAddr Prop))
+(def JwFinal (-> JwMem BiI BiI JwMem JwFields Prop)
+  (fn A JwMem n BiI i BiI B JwMem Q JwFields
+    (Pi p Prop (-> (-> (JwKeep A n B) (JwBefore A n i B) (Q i (B n)) p) p))))
+(def JwPlan (-> JwSeq JwFields Prop)
+  (fn F JwSeq Q JwFields (Pi n BiI i BiI A JwMem B JwMem
+    (-> (BiNat n) (BiNat i) (F n i A B) (JwFinal A n i B Q)))))
+(def JwEnd (-> MsWord JwSeq) (fn x MsWord n BiI i BiI (JwLast n i x)))
+(def JwCell (-> MsWord JwFields) (fn x MsWord i BiI row RwAddr (McWordEq (row i) x)))
+(def JwPut (-> MsWord JwSeq JwSeq)
+  (fn x MsWord F JwSeq n BiI i BiI (JwPush n i x (F n (BiS i)))))
+(def JwHead (-> MsWord JwFields JwFields)
+  (fn x MsWord Q JwFields i BiI row RwAddr (And (McWordEq (row i) x) (Q (BiS i) row))))
+(thm JwEndOk
+  (-> BiInj BiSep (Pi x MsWord (JwPlan (JwEnd x) (JwCell x))))
+  (fn inj BiInj sep BiSep x MsWord n BiI i BiI A JwMem B JwMem
+    (JwOneWord inj sep n i x A B)))
+(thm JwPutOk
+  (-> BiInj BiSep (Pi x MsWord F JwSeq Q JwFields
+    (-> (JwPlan F Q) (JwPlan (JwPut x F) (JwHead x Q)))))
+  (fn inj BiInj sep BiSep x MsWord F JwSeq Q JwFields tail (JwPlan F Q)
+      n BiI i BiI A JwMem B JwMem nn (BiNat n) ni (BiNat i) steps (JwPut x F n i A B)
+      p Prop give (-> (JwKeep A n B) (JwBefore A n i B) (JwHead x Q i (B n)) p)
+    (steps p (fn C JwMem put (JwWrite A n i x C) rest (F n (BiS i) C B)
+      (JwOneWord inj sep n i x A C nn ni put p
+        (fn old (JwKeep A n C) early (JwBefore A n i C) hit (McWordEq (C n i) x)
+          (tail n (BiS i) C B nn (BiNext BiZ i ni) rest p
+            (fn older (JwKeep C n B) prefix (JwBefore C n (BiS i) B) fields (Q (BiS i) (B n))
+              (give
+                (fn m BiI lt (BiLt m n) j BiI
+                  (RwTrans (A m j) (C m j) (B m j) (old m lt j) (older m lt j)))
+                (fn j BiI lt (BiLt j i)
+                  (RwTrans (A n j) (C n j) (B n j) (early j lt) (prefix j (BiNext (BiS j) i lt))))
+                (pair (McWordEq (B n i) x) (Q (BiS i) (B n))
+                  (prefix i (BiSelf (BiS i)) (fn y MsWord (McWordEq y x)) hit)
+                  fields))))))))))
+
+; Both records expose the first six fields. The remaining nineteen
+; words of blank(tag,0) all carry zero. They must preserve fields 0..5.
+(def JwPut5 (-> MsWord MsWord MsWord MsWord MsWord JwSeq JwSeq)
+  (fn a MsWord b MsWord c MsWord d MsWord e MsWord F JwSeq
+    (JwPut a (JwPut b (JwPut c (JwPut d (JwPut e F)))))))
+(def JwHead5 (-> MsWord MsWord MsWord MsWord MsWord JwFields JwFields)
+  (fn a MsWord b MsWord c MsWord d MsWord e MsWord Q JwFields
+    (JwHead a (JwHead b (JwHead c (JwHead d (JwHead e Q)))))))
+(thm JwFive
+  (-> BiInj BiSep (Pi a MsWord b MsWord c MsWord d MsWord e MsWord F JwSeq Q JwFields
+    (-> (JwPlan F Q) (JwPlan (JwPut5 a b c d e F) (JwHead5 a b c d e Q)))))
+  (fn inj BiInj sep BiSep a MsWord b MsWord c MsWord d MsWord e MsWord F JwSeq Q JwFields
+      plan (JwPlan F Q)
+    (let push (JwPutOk inj sep)
+    (let Ge (JwPut e F) (let Re (JwHead e Q)
+    (let Gd (JwPut d Ge) (let Rd (JwHead d Re)
+    (let Gc (JwPut c Gd) (let Rc (JwHead c Rd)
+    (let Gb (JwPut b Gc) (let Rb (JwHead b Rc)
+      (push a Gb Rb (push b Gc Rc (push c Gd Rd (push d Ge Re (push e F Q plan))))))))))))))))
+(def JwPad (-> JwSeq JwSeq)
+  (fn F JwSeq (JwPut5 McZero McZero McZero McZero McZero (JwPut McZero F))))
+(def JwZeros (-> JwFields JwFields)
+  (fn Q JwFields (JwHead5 McZero McZero McZero McZero McZero (JwHead McZero Q))))
+(thm JwPadOk
+  (-> BiInj BiSep (Pi F JwSeq Q JwFields (-> (JwPlan F Q) (JwPlan (JwPad F) (JwZeros Q)))))
+  (fn inj BiInj sep BiSep F JwSeq Q JwFields plan (JwPlan F Q)
+    (JwFive inj sep McZero McZero McZero McZero McZero (JwPut McZero F) (JwHead McZero Q)
+      (JwPutOk inj sep McZero F Q plan))))
+(def JwBlank JwSeq (JwPad (JwPad (JwPad (JwEnd McZero)))))
+(def JwZeroFields JwFields (JwZeros (JwZeros (JwZeros (JwCell McZero)))))
+(thm JwBlankOk
+  (-> BiInj BiSep (JwPlan JwBlank JwZeroFields))
+  (fn inj BiInj sep BiSep
+    (let pad (JwPadOk inj sep) (let F (JwEnd McZero) (let Q (JwCell McZero)
+      (pad (JwPad (JwPad F)) (JwZeros (JwZeros Q))
+        (pad (JwPad F) (JwZeros Q) (pad F Q (JwEndOk inj sep McZero)))))))))
+(def JwNameFields (-> RwAddr BiI MsWord MsWord JwFields)
+  (fn word RwAddr r BiI start MsWord len MsWord
+    (JwHead5 McZero start len (word r) McZero (JwCell McZero))))
+(def JwDeclFields (-> RwAddr BiI BiI MsWord MsWord JwFields)
+  (fn word RwAddr n BiI k BiI a MsWord x MsWord
+    (JwHead5 (word k) (word n) McZero McZero a (JwHead x JwZeroFields))))
+(thm JwNameWritten
+  (-> BiInj BiSep (Pi word RwAddr n BiI r BiI start MsWord len MsWord A JwMem B JwMem
+    (-> (BiNat n) (JwNameWrite word n r start len A B)
+        (JwFinal A n BiZ B (JwNameFields word r start len)))))
+  (fn inj BiInj sep BiSep word RwAddr n BiI r BiI start MsWord len MsWord A JwMem B JwMem
+      nn (BiNat n) run (JwNameWrite word n r start len A B)
+    (JwFive inj sep McZero start len (word r) McZero (JwEnd McZero) (JwCell McZero)
+      (JwEndOk inj sep McZero) n BiZ A B nn (BiSelf BiZ) run)))
+(thm JwDeclWritten
+  (-> BiInj BiSep (Pi word RwAddr n BiI r BiI k BiI a MsWord x MsWord D JwMem E JwMem
+    (-> (BiNat r) (JwDeclWrite word n r k a x D E)
+        (JwFinal D r BiZ E (JwDeclFields word n k a x)))))
+  (fn inj BiInj sep BiSep word RwAddr n BiI r BiI k BiI a MsWord x MsWord D JwMem E JwMem
+      nr (BiNat r) run (JwDeclWrite word n r k a x D E)
+    (JwFive inj sep (word k) (word n) McZero McZero a (JwPut x JwBlank) (JwHead x JwZeroFields)
+      (JwPutOk inj sep x JwBlank JwZeroFields (JwBlankOk inj sep))
+      r BiZ D E nr (BiSelf BiZ) run)))
+
+; Use the independently decoded graph::name and graph::decl selectors.
+(thm JwReadName
+  (Pi word RwAddr n BiI r BiI start MsWord len MsWord B JwMem
+    (-> (JwNameFields word r start len BiZ (B n)) (McWordEq (JwLink B n) (word r))))
+  (fn word RwAddr n BiI r BiI start MsWord len MsWord B JwMem
+      row (JwNameFields word r start len BiZ (B n))
+    (let M (B n) (let end (JwHead McZero (JwCell McZero))
+    (let link (JwHead (word r) end) (let width (JwHead len link)
+    (let pos (JwHead start width)
+      (left (McWordEq (M Pk3) (word r)) (end Pk4 M)
+        (right (McWordEq (M Pk2) len) (link Pk3 M)
+          (right (McWordEq (M Pk1) start) (width Pk2 M)
+            (right (McWordEq (M BiZ) McZero) (pos Pk1 M) row)))))))))))
+(thm JwReadDecl
+  (Pi word RwAddr n BiI r BiI k BiI a MsWord x MsWord E JwMem
+    (-> (JwDeclFields word n k a x BiZ (E r))
+        (Pi p Prop (-> (-> (McWordEq (JwTag E r) (word k)) (McWordEq (JwName E r) (word n))
+          (McWordEq (JwTy E r) a) (McWordEq (JwVal E r) x) p) p))))
+  (fn word RwAddr n BiI r BiI k BiI a MsWord x MsWord E JwMem
+      row (JwDeclFields word n k a x BiZ (E r))
+      p Prop give (-> (McWordEq (JwTag E r) (word k)) (McWordEq (JwName E r) (word n))
+          (McWordEq (JwTy E r) a) (McWordEq (JwVal E r) x) p)
+    (let M (E r) (let val (JwHead x JwZeroFields) (let ty (JwHead a val)
+    (let count (JwHead McZero ty) (let first (JwHead McZero count)
+    (let name (JwHead (word n) first)
+      (row p (fn tag (McWordEq (M BiZ) (word k)) following (name Pk1 M)
+        (following p (fn id (McWordEq (M Pk1) (word n)) aux (first Pk2 M)
+          (let data (right (McWordEq (M Pk3) McZero) (ty Pk4 M)
+                      (right (McWordEq (M Pk2) McZero) (count Pk3 M) aux))
+            (data p (fn typeword (McWordEq (M Pk4) a) last (val Pk5 M)
+              (give tag id typeword (left (McWordEq (M Pk5) x) (JwZeroFields Pk6 M) last)))))))))))))))))
+(thm JwReturned
+  (Pi word RwAddr n BiI r BiI (McWordEq (JwId word n r) (word n)))
+  (fn word RwAddr n BiI r BiI (RwId (word n))))
+(thm JwReadback
+  (-> BiInj BiSep (Pi word RwAddr A JwMem n BiI D JwMem r BiI k BiI a MsWord x MsWord B JwMem E JwMem
+    (-> (BiNat n) (BiNat r) (JwAppend word A n D r k a x B E) (JwResult word A n D r k a x B E))))
+  (fn inj BiInj sep BiSep word RwAddr A JwMem n BiI D JwMem r BiI k BiI a MsWord x MsWord B JwMem E JwMem
+      nn (BiNat n) nr (BiNat r) append (JwAppend word A n D r k a x B E)
+      p Prop give (-> (JwKeep A n B) (JwKeep D r E)
+        (McWordEq (JwLink B n) (word r)) (McWordEq (JwTag E r) (word k))
+        (McWordEq (JwName E r) (word n)) (McWordEq (JwTy E r) a)
+        (McWordEq (JwVal E r) x) p)
+    (append p (fn start MsWord len MsWord names (JwNameWrite word n r start len A B)
+        decls (JwDeclWrite word n r k a x D E)
+      (JwNameWritten inj sep word n r start len A B nn names p
+        (fn earlier (JwKeep A n B) first (JwBefore A n BiZ B) name (JwNameFields word r start len BiZ (B n))
+          (JwDeclWritten inj sep word n r k a x D E nr decls p
+            (fn older (JwKeep D r E) next (JwBefore D r BiZ E) decl (JwDeclFields word n k a x BiZ (E r))
+              (JwReadDecl word n r k a x E decl p
+                (give earlier older (JwReadName word n r start len B name)))))))))))

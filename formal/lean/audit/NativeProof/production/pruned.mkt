@@ -1,0 +1,263 @@
+// One goal with a case split that no refutation needs: the prepared goal,
+// the selected prefix, the ordered matrices and their weights, as the
+// definitions of ../PrunedReceiptData.lean. The checks inside refuse other
+// selections. A wrong result stops the run.
+// ../observer.sh builds this with a copy of ns_search.mkt that exports its
+// cut search.
+use np_cert::Certificate;
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_num::low;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::cell;
+use np_rows::no_branches;
+use ob_term::ADD;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::MUL;
+use ob_term::OR;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::num;
+use ob_term::push;
+use ob_term::var;
+use ob_term::yes;
+
+// A program without items, so without definitions.
+const EMPTY: [u8; 115] = b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[],\"fns\":[],\"lemmas\":[],\"package\":\"audit\",\"spec_fns\":[],\"types\":[]}";
+
+fn sample(minimum: u64, double: bool, t: &mut Terms) -> Goal uses alloc {
+    let x = binder(b"x",&mut t);
+    let y = binder(b"y",&mut t);
+    let z = binder(b"z",&mut t);
+    let w = binder(b"w",&mut t);
+    let ids = [x, y, z, w];
+    let xv = var(x,&mut t);
+    let yv = var(y,&mut t);
+    let least = num(minimum,&mut t);
+    let sum = infix(ADD,xv,yv,&mut t);
+    let claim = infix(GE,sum,least,&mut t);
+    let mut g = new_goal(claim);
+    let c = leaf(INT_C,&mut t);
+    let zero = num(0,&mut t);
+    let three = num(3,&mut t);
+    let five = num(5,&mut t);
+    let count = if double { 4usize } else { 3usize };
+    for i in 0usize..count {
+        add_binder(&mut g,ids[i],c,0);
+        let v = var(ids[i],&mut t);
+        let mut h = infix(GE,v,zero,&mut t);
+        if i >= 2 {
+            let a = eq(v,three,&mut t);
+            let b = eq(v,five,&mut t);
+            h = infix(OR,a,b,&mut t);
+        }
+        push(&mut g.hyps,h);
+    }
+    g
+}
+
+// The identities count from one in the first goal.
+fn raw(a: u64, first: u64, t: &Terms) uses io {
+    let k = kind(&t,a);
+    if k == VAR { print_str("(.var "); print_uint(arg(&t,a,0)-first+1); print_str(")"); return; }
+    if k == INT {
+        print_str("(.int (");
+        let i = arg(&t,a,0) as usize;
+        print_bytes(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+        print_str("))");
+        return;
+    }
+    if k == TRUE { print_str("(.prop true)"); return; }
+    assert k == INFIX;
+    let op = arg(&t,a,0);
+    print_str("(.infixOp .");
+    if op == ADD { print_str("add"); }
+    else if op == GE { print_str("ge"); }
+    else if op == LE { print_str("le"); }
+    else if op == EQ { print_str("eq"); }
+    else { assert op == OR; print_str("or"); }
+    print_str(" ");
+    raw(arg(&t,a,1),first,&t);
+    print_str(" ");
+    raw(arg(&t,a,2),first,&t);
+    print_str(")");
+}
+fn emit_goal(label: &[u8], g: &Goal, first: u64, t: &Terms) uses io {
+    print_str("def ");
+    print_bytes(&label);
+    print_str("Ds : List MixedDeclarations.Decl := [");
+    for i in 0usize..g.binders.len()/BIND {
+        assert kind(&t,g.binders[BIND*i+1]) == INT_C;
+        if i > 0 { print_str(","); }
+        print_str("(");
+        print_uint(g.binders[BIND*i]-first+1);
+        print_str(",.int)");
+    }
+    print_str("]\ndef ");
+    print_bytes(&label);
+    print_str("Claim : RawGround.Raw := ");
+    raw(g.claim,first,&t);
+    print_str("\ndef ");
+    print_bytes(&label);
+    print_str("Hyps : List RawGround.Raw := [");
+    for i in 0usize..g.hyps.len() { if i > 0 { print_str(","); } raw(g.hyps[i],first,&t); }
+    print_str("]\n");
+}
+
+fn matrices(b: &Branches) uses io {
+    print_str("[");
+    for i in 0usize..branch_count(&b) {
+        if i > 0 { print_str(", "); }
+        print_str("[");
+        for r in 0usize..b.list[BRANCH*i+1] as usize {
+            if r > 0 { print_str(", "); }
+            print_str("[");
+            for c in 0usize..b.list[BRANCH*i+2] as usize {
+                if c > 0 { print_str(", "); }
+                let v = cell(&b,i,r,c);
+                let m = magnitude(v);
+                assert m < 18446744073709551616;
+                if v < 0 { print_str("-"); }
+                print_uint(low(m as% i128));
+            }
+            print_str("]");
+        }
+        print_str("]");
+    }
+    print_str("]\n");
+}
+fn same(a: &Branches, b: &Branches) -> bool {
+    if a.list.len() != b.list.len() || a.cells.len() != b.cells.len() { return false; }
+    for i in 0usize..a.list.len() { if a.list[i] != b.list[i] { return false; } }
+    for i in 0usize..a.cells.len() { if a.cells[i] != b.cells[i] { return false; } }
+    true
+}
+// Whether a search has weights for every branch.
+fn refuted(b: &Branches) -> bool uses alloc {
+    for i in 0usize..branch_count(&b) {
+        let mut weights: Vec<u64> = vec_new();
+        if !ns_eliminate::refute(&b,i,false,&mut weights) { return false; }
+    }
+    true
+}
+fn accepts(g: &Goal, cuts: &[u64], t: &mut Terms) -> bool uses alloc {
+    let mut b = no_branches();
+    np_lower::lower_cuts(&g,&cuts,&mut b,&mut t)
+}
+
+// The preparation adds no lifted products. These goals have none to add
+// either, since the lifted translation refuses a goal without a nonlinear
+// product. On an actual product the two translations differ.
+fn without_products(r: &Rules, t: &mut Terms) uses alloc {
+    for k in 0usize..3 {
+        let g = sample(if k == 1 { 1 } else { 0 },k == 2,&mut t);
+        let mut b = no_branches();
+        let ok = np_lifted::matrices(&r.d,&g,&mut b,&mut t);
+        let i = b.why as usize;
+        assert !ok && std::bytes::equal(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]],b"no nonlinear product");
+    }
+    let mut square = sample(0,false,&mut t);
+    let x = var(square.binders[0],&mut t);
+    let product = infix(MUL,x,x,&mut t);
+    let zero = num(0,&mut t);
+    square.claim = infix(GE,product,zero,&mut t);
+    let mut lifted = no_branches();
+    let ok = np_lifted::matrices(&r.d,&square,&mut lifted,&mut t);
+    assert ok && refuted(&lifted);
+    let mut c = np_cert::blank();
+    let selected = ns_search::observed_selections(&r,&square,false,&mut c,&mut t);
+    assert !selected;
+    let prepared = np_abstract::prepare(&r.d,&mut square,&mut t);
+    let mut plain = no_branches();
+    let lowered = np_lower::lower(&square,&mut plain,&mut t);
+    assert prepared && lowered && !refuted(&plain);
+}
+
+fn run() -> Option<()> uses alloc, io {
+    let mut w = ob_world::load(&EMPTY,2)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let r = np_compute::rules(&mut w,&o)?;
+    let source = sample(0,false,&mut w.t);
+    let first = source.binders[0];
+    let mut accepted = copy_goal(&source);
+    let ok = np_abstract::prepare(&r.d,&mut accepted,&mut w.t);
+    assert ok;
+    emit_goal(b"source",&source,first,&w.t);
+    emit_goal(b"prepared",&accepted,first,&w.t);
+    let mut c = np_cert::blank();
+    let found = ns_search::observed_selections(&r,&source,false,&mut c,&mut w.t);
+    assert found && c.cuts.len() == 1 && c.cuts[0] == 1;
+    let mut rows = no_branches();
+    let replayed = np_lower::lower_cuts(&accepted,&c.cuts,&mut rows,&mut w.t);
+    assert replayed && c.ends.len() == branch_count(&rows);
+    print_str("def rows : List (List (List Int)) := ");
+    matrices(&rows);
+    print_str("def weights : List EvidenceReplay.Weights := [");
+    let mut from = 0usize;
+    for i in 0usize..c.ends.len() {
+        if i > 0 { print_str(", "); }
+        print_str("[");
+        let to = c.ends[i] as usize;
+        for j in from..to { if j > from { print_str(", "); } print_uint(c.weights[j]); }
+        print_str("]");
+        from = to;
+    }
+    print_str("]\n");
+    // A false claim keeps a case that has no contradiction.
+    let one = [1u64];
+    let false_claim = sample(1,false,&mut w.t);
+    let mut open = no_branches();
+    let lowered = np_lower::lower_cuts(&false_claim,&one,&mut open,&mut w.t);
+    assert lowered && !refuted(&open);
+    // Selections that no split has, repeated ones and too many of them.
+    let none: Vec<u64> = vec_new();
+    let truth = yes(&mut w.t);
+    let clash = new_goal(truth);
+    let empty = accepts(&clash,&none,&mut w.t);
+    let missing = accepts(&clash,&one,&mut w.t);
+    assert empty && !missing;
+    let bad = [0u64, 0, 1, 1, 2, 1, 1, 2, 4294967295, 4294967295];
+    for i in 0usize..5 {
+        let mut cuts: Vec<u64> = vec_new();
+        push(&mut cuts,bad[2*i]);
+        if i > 0 && i < 4 { push(&mut cuts,bad[2*i+1]); }
+        let taken = accepts(&accepted,&cuts,&mut w.t);
+        assert !taken;
+    }
+    let mut many: Vec<u64> = vec_new();
+    for i in 1u64..130 { push(&mut many,i); }
+    let taken = accepts(&accepted,&many,&mut w.t);
+    assert !taken;
+    let double = sample(0,true,&mut w.t);
+    let pair = [2u64, 3];
+    let mut two = no_branches();
+    let both = np_lower::lower_cuts(&double,&pair,&mut two,&mut w.t);
+    assert both;
+    print_str("def twoCuts : List (List (List Int)) := ");
+    matrices(&two);
+    without_products(&r,&mut w.t);
+    Some(())
+}
+fn main() -> u8 uses alloc, io {
+    let done = run();
+    match done { Some(_) => 0, None => { eprint_bytes(b"pruned: the empty program is refused\n"); 1 }, }
+}

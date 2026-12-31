@@ -1,0 +1,182 @@
+// The files that this toolchain carries for Windows programs: the headers
+// and runtime of the plain recipe and the embedded host services. No SDK of
+// the build host is read. The digests of these files identify a recipe.
+//
+// Interface
+//   carries(o)                  whether every file is there
+//   text(o, name)               a file by the name it is staged under
+//   sdk(o)                      the digest of the plain runtime
+//   headers(o)                  the digest of all headers of the services
+//   component(o)                the digest of the services themselves
+//   link_words(kind, o)         the arguments of lld-link after the machine
+//   imports(kind, o)            what rc_pe lets a program import
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use rc_base::is;
+use src_object::Object;
+
+pub const PLAIN_HEADERS: [u8; 118] = b"include/limits.h include/stdbool.h include/stddef.h include/stdint.h include/stdio.h include/stdlib.h include/string.h";
+pub const PLAIN_RUNTIME: [u8; 30] = b"kernel32.def runtime.c stack.S";
+pub const SERVICE_HEADERS: [u8; 63] = b"include/rt_abi.h include/scheduler.h include/fs.h include/net.h";
+// The import libraries of the services, in link order.
+pub const LIBRARIES: [u8; 45] = b"services ntdll advapi32 bcrypt shell32 ws2_32";
+// A provider brings the others itself.
+pub const PROVIDER_LIBRARIES: [u8; 12] = b"ntdll ws2_32";
+const OTHERS: [u8; 102] = b"services.c include/tls.h bridge.c crypto.c host_crypto.c tls.c provider-files.txt provider-imports.txt";
+pub const COMPONENT: [u8; 22] = b"windows-host-runtime/1";
+const LINK: [u8; 209] = b"/nodefaultlib /subsystem:console /entry:makoto_entry /incremental:no /dynamicbase /nxcompat /highentropyva /timestamp:0 /opt:ref /manifest:no /WX /out:program.exe program.obj runtime.obj stack.obj kernel32.lib";
+const STACK: [u8; 28] = b" /stack:8388608 services.obj";
+
+// The headers that the services share with other systems are carried with
+// the runtime. The rest has its own directory.
+pub fn text(o: &Object, name: &[u8]) -> Vec<u8> uses alloc {
+    let own = rc_base::relative(&name,b"include");
+    if is(&own,b"rt_abi.h") || is(&name,b"host_crypto.c") {
+        let shared = rc_base::either(own.len() > 0,b"runtime/rt_abi.h",b"runtime/host_crypto.c");
+        return rc_archive::file(&o,&shared);
+    }
+    // Only the headers of the plain recipe have a directory in the archive.
+    let beside = match cert_text::word_index(b"scheduler.h fs.h net.h tls.h",&own) { Some(_) => true, None => false, };
+    let file = rc_base::either(beside,&own,&name);
+    let place = fill(b"windows/{}",&file,b"",b"");
+    rc_archive::file(&o,&place)
+}
+
+pub fn definition(o: &Object, library: &[u8]) -> Vec<u8> uses alloc { let name = fill(b"{}.def",&library,b"",b""); text(&o,&name) }
+
+fn all_there(o: &Object, names: &[u8]) -> bool uses alloc {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { return true; }
+        let words = text(&o,&name);
+        if words.len() == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn carries(o: &Object) -> bool uses alloc {
+    for i in 0usize..6 { let library = cert_text::word(&LIBRARIES,i); let words = definition(&o,&library); if words.len() == 0 { return false; } }
+    all_there(&o,&PLAIN_HEADERS) && all_there(&o,&PLAIN_RUNTIME) && all_there(&o,&SERVICE_HEADERS) && all_there(&o,&OTHERS)
+}
+
+// Append `NAME DIGEST` for each of some files.
+fn put_rows(out: &mut Vec<u8>, o: &Object, names: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { return; }
+        let words = text(&o,&name);
+        let made = rc_base::text_digest(&words);
+        let row = fill(b"{} {}\n",&name,&made,b"");
+        put(&mut out,&row);
+        i += 1;
+    }
+}
+
+pub fn sdk(o: &Object) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    let names = fill(b"{} {}",&PLAIN_HEADERS,&PLAIN_RUNTIME,b"");
+    for i in 0usize..10 {
+        let name = cert_text::word(&names,i);
+        let words = text(&o,&name);
+        let made = rc_base::text_digest(&words);
+        cert_value::put_text(&mut d,table,&name,&made);
+    }
+    let record = cert_value::canonical(&d,table);
+    rc_base::text_digest(&record)
+}
+
+pub fn headers(o: &Object) -> Vec<u8> uses alloc {
+    let mut rows = cert_text::copy(b"makoto.windows-services.v1\n");
+    put_rows(&mut rows,&o,&PLAIN_HEADERS);
+    put_rows(&mut rows,&o,&SERVICE_HEADERS);
+    rc_base::text_digest(&rows)
+}
+
+// The definitions of the import libraries are listed by library.
+pub fn component(o: &Object) -> Vec<u8> uses alloc {
+    let mut rows = cert_text::copy(b"makoto.windows-services.v1\n");
+    put_rows(&mut rows,&o,&SERVICE_HEADERS);
+    for i in 0usize..6 {
+        let library = cert_text::word(&LIBRARIES,i);
+        let words = definition(&o,&library);
+        let made = rc_base::text_digest(&words);
+        let row = fill(b"{} {}\n",&library,&made,b"");
+        put(&mut rows,&row);
+    }
+    put_rows(&mut rows,&o,b"services.c");
+    rc_base::text_digest(&rows)
+}
+
+// The files of a provider in link order, separated by spaces.
+pub fn provider_files(o: &Object) -> Vec<u8> uses alloc {
+    let names = text(&o,b"provider-files.txt");
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::line(&names,i);
+        if name.len() == 0 { return out; }
+        put_word(&mut out,&name);
+        i += 1;
+    }
+    out
+}
+
+fn put_word(out: &mut Vec<u8>, word: &[u8]) uses alloc { if out.len() > 0 { byte(&mut out,32); } put(&mut out,&word); }
+
+// `kind` is rc_pe::PLAIN, SERVICES or PROVIDER.
+pub fn link_words(kind: usize, o: &Object) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..16 {
+        let word = cert_text::word(&LINK,i);
+        if kind == rc_pe::PROVIDER && (is(&word,b"stack.obj") || is(&word,b"kernel32.lib")) { continue; }
+        if kind == rc_pe::PLAIN || !is(&word,b"/entry:makoto_entry") { put_word(&mut out,&word); continue; }
+        let entry = rc_base::either(kind == rc_pe::PROVIDER,b"/entry:mainCRTStartup",b"/entry:makoto_service_entry");
+        put_word(&mut out,&entry);
+    }
+    if kind == rc_pe::PLAIN { return out; }
+    put(&mut out,&STACK);
+    let libraries = rc_base::either(kind == rc_pe::PROVIDER,&PROVIDER_LIBRARIES,&LIBRARIES);
+    let mut i = 0usize;
+    while true {
+        let library = cert_text::word(&libraries,i);
+        if library.len() == 0 { break; }
+        let file = fill(b"{}.lib",&library,b"",b"");
+        put_word(&mut out,&file);
+        i += 1;
+    }
+    if kind == rc_pe::PROVIDER { let files = provider_files(&o); put_word(&mut out,&files); }
+    out
+}
+
+pub fn library_words(library: &[u8]) -> Vec<u8> uses alloc { fill(b"/lib /def:{}.def /out:{}.lib",&library,&library,b"") }
+
+// `LIBRARY NAME` for each function that a definition file names. A file of
+// another form names none.
+fn put_exports(out: &mut Vec<u8>, definition: &[u8]) uses alloc {
+    let first = cert_text::line(&definition,0);
+    let second = cert_text::line(&definition,1);
+    if !rc_base::starts(&first,b"LIBRARY ") || !is(&second,b"EXPORTS") { return; }
+    let mut at = first.len()+second.len()+2;
+    while at < definition.len() decreases definition.len()-at {
+        let mut end = at;
+        while end < definition.len() && definition[end] != 10 decreases definition.len()-end { end += 1; }
+        let name = rc_base::trimmed(&definition[at..end]);
+        at = end+1;
+        if name.len() == 0 { continue; }
+        let row = fill(b"{} {}\n",&first[8..first.len()],&name,b"");
+        put(&mut out,&row);
+    }
+}
+
+pub fn imports(kind: usize, o: &Object) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if kind == rc_pe::PLAIN { return out; }
+    for i in 0usize..6 { let library = cert_text::word(&LIBRARIES,i); let words = definition(&o,&library); put_exports(&mut out,&words); }
+    if kind == rc_pe::PROVIDER { let more = text(&o,b"provider-imports.txt"); put(&mut out,&more); }
+    out
+}

@@ -1,0 +1,214 @@
+// A route starts at 1. Each subsequent bit selects the first or second
+// recursive link, in declaration order. Optional nodes contribute a presence
+// bit followed by their payload. A required root contributes only its payload.
+use branches::Schema;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+
+#[derive(Copy)]
+struct Layout {
+    width: usize,
+    links: [usize;2],
+    count: usize,
+    fields: [usize;17],
+    stride: usize,
+    skip: usize,
+}
+
+fn layout(s: &Schema, routes: &[u64]) -> Option<Layout> {
+    let width = branches::width(&s,routes.len())?;
+    if width == 0 { return None; }
+    let mut links = [0usize;2];
+    let mut fields = [0usize;17];
+    let mut count = 0usize;
+    let mut stride = 1usize;
+    for i in 0usize..s.tags.len() {
+        if s.tags[i] == branches::LINK {
+            links[count] = i;
+            count += 1;
+        } else {
+            fields[stride] = i;
+            stride += 1;
+        }
+    }
+    // Pop skipped branches permanently. This checks order, uniqueness and
+    // parent presence before any caller uses a route as a path or local name.
+    // At most 17 nodes can fit, so even the last child's route fits in u64.
+    let mut pending = [0u64;18];
+    pending[0] = 1;
+    let mut n = 1usize;
+    for i in 0usize..routes.len() {
+        let r = routes[i];
+        while n > 0 && pending[n-1] != r { n -= 1; }
+        if n == 0 { return None; }
+        n -= 1;
+        if count == 2 { pending[n] = 2*r+1; n += 1; }
+        pending[n] = 2*r;
+        n += 1;
+    }
+    let skip = if s.root == branches::OPTIONAL { 0usize } else { 1usize };
+    Some(Layout { width: width, links: links, count: count, fields: fields, stride: stride, skip: skip })
+}
+
+fn field(out: &mut Writer, s: &Schema, i: usize) uses alloc {
+    let a = if i == 0 { 0usize } else { s.ends[i-1] };
+    put(&mut out,b".");
+    put(&mut out,&s.names[a..s.ends[i]]);
+}
+
+pub fn column(s: &Schema, routes: &[u64], index: usize) -> Option<Vec<u8>> uses alloc {
+    let p = layout(&s,&routes)?;
+    if index >= p.width { return None; }
+    let r = routes[(index+p.skip)/p.stride];
+    let col = (index+p.skip)%p.stride;
+    let mut out = writer();
+    put(&mut out,b"root");
+    let mut bit = 1u64;
+    while 2*bit <= r { bit *= 2; }
+    while bit > 1 {
+        bit = bit/2;
+        field(&mut out,&s,p.links[((r/bit)%2) as usize]);
+    }
+    if col == 0 { put(&mut out,b"?"); }
+    else { field(&mut out,&s,p.fields[col]); }
+    finish(out)
+}
+
+pub fn bounds(s: &Schema, routes: &[u64], index: usize) -> Option<element::Kind> {
+    let p = layout(&s,&routes)?;
+    if index >= p.width { return None; }
+    let col = (index+p.skip)%p.stride;
+    if col == 0 { return branches::kind(branches::BOOL); }
+    branches::kind(s.tags[p.fields[col]])
+}
+
+fn indent(out: &mut Writer, level: usize) uses alloc {
+    for i in 0usize..level { put(&mut out,b"    "); }
+}
+
+fn local(out: &mut Writer, prefix: &[u8], kind: &[u8], index: u64) uses alloc {
+    put(&mut out,&prefix);
+    put(&mut out,&kind);
+    number(&mut out,index);
+}
+
+fn node(out: &mut Writer, s: &Schema, arg: &[u8], prefix: &[u8], r: u64) uses alloc {
+    if r == 1 && s.root == branches::DIRECT { put(&mut out,&arg); return; }
+    put(&mut out,b"(*");
+    if r == 1 && s.root == branches::BOXED { put(&mut out,&arg); }
+    else { local(&mut out,&prefix,b"node",r); }
+    put(&mut out,b")");
+}
+
+fn payload(out: &mut Writer, s: &Schema, arg: &[u8], prefix: &[u8], r: u64, i: usize) uses alloc {
+    let flag = s.tags[i] == branches::BOOL;
+    if flag { put(&mut out,b"(if "); } else { put(&mut out,b"("); }
+    node(&mut out,&s,&arg,&prefix,r);
+    field(&mut out,&s,i);
+    if flag { put(&mut out,b" { 1i64 } else { 0i64 })"); }
+    else { put(&mut out,b" as i64)"); }
+}
+
+fn observed(routes: &[u64], r: u64) -> bool {
+    for i in 0usize..routes.len() { if routes[i] == r { return true; } }
+    false
+}
+
+fn identifier(name: &[u8]) -> bool {
+    lex::ident(&name,0) && lex::end(&name,0) == name.len()
+}
+
+// Only a caller with a direct contract may omit the fallback. Otherwise
+// every previously absent edge is checked, including on unused branches.
+pub fn record(s: &Schema, routes: &[u64], arg: &[u8], prefix: &[u8], used: &[bool],
+              teacher: &[u8], direct: bool) -> Option<columns::Columns> uses alloc {
+    let p = layout(&s,&routes)?;
+    if used.len() != p.width || !identifier(&arg) || !identifier(&prefix) || !identifier(&teacher)
+        || std::bytes::equal(&arg,&teacher) || std::bytes::starts_with(&arg,&prefix)
+        || std::bytes::starts_with(&teacher,&prefix) { return None; }
+    let mut out = writer();
+    let mut text = writer();
+    let mut ends: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ends,p.width) { return None; }
+    // Optional payloads stay zero whenever their match arm is not taken.
+    for j in 0usize..p.width {
+        if p.skip == 1 && j+1 < p.stride {
+            payload(&mut text,&s,&arg,&prefix,1,p.fields[j+1]);
+        } else {
+            local(&mut text,&prefix,b"column",j as u64);
+            if used[j] {
+                put(&mut out,b"    let mut ");
+                local(&mut out,&prefix,b"column",j as u64);
+                put(&mut out,b" = 0i64;\n");
+            }
+        }
+        let end = std::byte_writer::length(&text)?;
+        vec_push(&mut ends,end);
+    }
+    let mut level = 1usize;
+    let mut current = 0u64;
+    // A final sentinel closes all remaining matches. The preorder check
+    // guarantees each next parent is on the path from current to the root.
+    for i in 0usize..routes.len()+1 {
+        let r = if i == routes.len() { 0u64 } else { routes[i] };
+        while current != r/2 {
+            if current != 1 || p.skip == 0 {
+                level -= 2;
+                indent(&mut out,level+1);
+                put(&mut out,b"},\n");
+                indent(&mut out,level+1);
+                put(&mut out,b"None => {},\n");
+                indent(&mut out,level);
+                put(&mut out,b"}\n");
+            }
+            current = current/2;
+        }
+        if r == 0 { break; }
+        if r != 1 || p.skip == 0 {
+            indent(&mut out,level);
+            put(&mut out,b"match ");
+            if r == 1 { put(&mut out,&arg); }
+            else {
+                node(&mut out,&s,&arg,&prefix,r/2);
+                field(&mut out,&s,p.links[(r%2) as usize]);
+            }
+            put(&mut out,b" {\n");
+            indent(&mut out,level+1);
+            put(&mut out,b"Some(");
+            local(&mut out,&prefix,b"node",r);
+            put(&mut out,b") => {\n");
+            level += 2;
+            for k in 0usize..p.stride {
+                let j = i*p.stride+k-p.skip;
+                if !used[j] { continue; }
+                indent(&mut out,level);
+                local(&mut out,&prefix,b"column",j as u64);
+                put(&mut out,b" = ");
+                if k == 0 { put(&mut out,b"1i64"); }
+                else { payload(&mut out,&s,&arg,&prefix,r,p.fields[k]); }
+                put(&mut out,b";\n");
+            }
+        }
+        if !direct {
+            for k in 0usize..p.count {
+                if observed(&routes,2*r+(k as u64)) { continue; }
+                indent(&mut out,level);
+                put(&mut out,b"match ");
+                node(&mut out,&s,&arg,&prefix,r);
+                field(&mut out,&s,p.links[k]);
+                put(&mut out,b" { Some(_) => { return ");
+                put(&mut out,&teacher);
+                put(&mut out,b"(&");
+                put(&mut out,&arg);
+                put(&mut out,b"); }, None => {}, }\n");
+            }
+        }
+        current = r;
+    }
+    let code = finish(out)?;
+    let expressions = finish(text)?;
+    Some(columns::Columns { code: code, expressions: expressions, ends: ends })
+}

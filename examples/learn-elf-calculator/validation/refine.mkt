@@ -1,0 +1,299 @@
+// Private synthetic study. No puzzle files, solver imports or feedback.
+const MAX: u64 = 1000000000000000000;
+
+// SplitMix64, explicitly wrapping the state and the mixer products.
+fn draw(state: &mut [u64]) -> u64 {
+    state[0] = state[0] +% 11400714819323198485;
+    let x = state[0];
+    let y = (x^(x>>30)) *% 13787848793156543929;
+    let z = (y^(y>>27)) *% 10723151780598845931;
+    z^(z>>31)
+}
+
+fn add(xs: &mut [u64], n: usize, x: u64) -> bool {
+    if x == 0 || x > MAX || n >= xs.len() { return false; }
+    let mut pos = n;
+    while pos > 0 && xs[pos-1] > x { pos -= 1; }
+    if pos > 0 && xs[pos-1] == x { return false; }
+    let mut j = n;
+    while j > pos { xs[j] = xs[j-1]; j -= 1; }
+    xs[pos] = x;
+    true
+}
+
+fn valid(bank: &[u64], xs: &[u64], cap: u64) -> bool {
+    if bank.len() == 0 || bank.len() > 48 || xs.len() < 32 ||
+       xs.len() > 120 || cap < 32 || cap > MAX { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > cap { return false; }
+    }
+    for i in 0usize..xs.len() {
+        if xs[i] == 0 || xs[i] > cap || (i > 0 && xs[i-1] >= xs[i]) { return false; }
+    }
+    // One self-division and 31 additions give a base-32 table. The 12
+    // digits of each target use at most 11 further multiply-add pairs.
+    32+22*xs.len() <= 4096
+}
+
+// Family, target count, initial register count, magnitude, cap and gaps.
+// Every two-way combination of the three size profiles occurs once or twice.
+fn plan(k: usize) -> [usize;6] {
+    let order = (19*k+17)%48;
+    let f = order/6;
+    let r = order%6;
+    let shifts = [0usize,1,2,4,5,3,5,4];
+    [f,r,(r+f)%6,(5*r+shifts[f])%6,(r+5*f+2)%6,(5*r+f+f/3)%6]
+}
+
+fn coprime(a: u64, b: u64) -> bool {
+    let mut x = a;
+    let mut y = b;
+    while y > 0 { let r = x%y; x = y; y = r; }
+    x == 1
+}
+
+fn generate(k: usize, bank: &mut [u64], xs: &mut [u64]) -> Option<[u64;6]> {
+    if k >= 48 { return None; }
+    let p = plan(k);
+    let f = p[0];
+    let counts = [40usize,56,76,84,100,116];
+    let banks = [1usize,4,8,16,32,48];
+    let scales = [100000000u64,100000000000,100000000000000,
+                  10000000000000000,100000000000000000,MAX];
+    let divisors = [1u64,3,11,43,179,781];
+    let ratios = [2u64,5,11,3,17,7];
+    let m = counts[p[1]];
+    let b = banks[p[2]];
+    if b > bank.len() || m > xs.len() { return None; }
+    let mut state = [731409377844112639u64+19770953677*(k as u64)];
+    let scale = scales[p[3]];
+    let unit = scale/(512*divisors[p[5]]);
+    let d = unit+draw(&mut state)%unit;
+    let e = 3*unit+draw(&mut state)%unit;
+    let g = 7*unit+draw(&mut state)%unit;
+    let rate = ratios[p[4]];
+    let base = scale/10+draw(&mut state)%(scale/10);
+    let mut n = 0usize;
+    if f == 0 {
+        // Alternating runs at two speeds from fresh starting values.
+        for run in 0usize..m {
+            if n == m { break; }
+            let length = 4usize+(draw(&mut state)%7) as usize;
+            let root = base+draw(&mut state)%(scale/2);
+            let stride = if run%2 == 0 { d } else { e };
+            for j in 0usize..length {
+                if n == m { break; }
+                if !add(&mut xs,n,root+(j as u64)*stride) { return None; }
+                n += 1;
+            }
+        }
+    } else if f == 1 {
+        // A wrapped progression. Coprimality prevents an early repeat.
+        let mut period = (2+p[1] as u64)*d+1+draw(&mut state)%d;
+        while !coprime(period,d) { period += 1; }
+        let mut z = draw(&mut state)%period;
+        for j in 0usize..m {
+            if !add(&mut xs,n,base+z) { return None; }
+            n += 1;
+            z = (z+d)%period;
+        }
+    } else if f == 2 {
+        // Three additive directions. Replace one random corner per complete
+        // eight-point block with an unrelated value at the same scale.
+        let shifts = [0u64,d,e,d+e,g,g+d,g+e,g+d+e];
+        for h in 0usize..(m+7)/8 {
+            let root = base+draw(&mut state)%(scale/2);
+            let drop = (draw(&mut state)%8) as usize;
+            for j in 0usize..8 {
+                if 8*h+j >= m { break; }
+                if 8*h+8 <= m && j == drop { continue; }
+                if !add(&mut xs,n,root+shifts[j]) { return None; }
+                n += 1;
+            }
+        }
+    } else if f == 3 {
+        // Two nearby values and their images under a common multiplier.
+        // Some of the images have a small additive error.
+        let range = scale/rate;
+        for h in 0usize..m/4 {
+            let z = range/4+draw(&mut state)%(range/3);
+            let error = if h%3 == 1 { 1+draw(&mut state)%37 } else { 0u64 };
+            let block = [z,z+d,rate*z,rate*(z+d)+error];
+            for j in 0usize..4 {
+                if !add(&mut xs,n,block[j]) { return None; }
+                n += 1;
+            }
+        }
+    } else if f == 4 {
+        // Paired quadratic sequences. Preload one interior target.
+        let skew = scale/((m*m) as u64);
+        for j in 0usize..m/2 {
+            let x = base+((j*j) as u64)*skew;
+            if !add(&mut xs,n,x) || !add(&mut xs,n+1,x+d) { return None; }
+            n += 2;
+        }
+    } else if f == 5 || f == 6 {
+        // Interleave additive pairs, products and noise, or use products
+        // alone as a negative control for a repeated additive difference.
+        let mut factors = [0u64;5];
+        for j in 0usize..5 { factors[j] = 11+53*(j as u64)+draw(&mut state)%53; }
+        let terms = if f == 5 { m/4 } else { m };
+        for j in 0usize..terms {
+            let factor = factors[j%5];
+            let range = scale/factor;
+            let x = factor*(range/5+draw(&mut state)%(range/2));
+            if !add(&mut xs,n,x) { return None; }
+            n += 1;
+            if f == 5 {
+                let root = base+draw(&mut state)%(scale/2);
+                if !add(&mut xs,n,root) || !add(&mut xs,n+1,root+d) { return None; }
+                n += 2;
+            }
+        }
+    }
+    // This also generates all of family 7, the unstructured controls.
+    let extra = m-n;
+    for trial in 0usize..512 {
+        if n == m { break; }
+        if add(&mut xs,n,scale/64+draw(&mut state)%(scale-scale/64)) { n += 1; }
+    }
+    if n != m || xs[m-1] > scale { return None; }
+    let high = xs[m-1];
+    let room = scale-high;
+    let limits = [high,high+room/10000,high+room/5,scale,scale+(MAX-scale)/4,MAX];
+    let cap = limits[p[4]];
+    let widths = [193u64,743,1451,5113,65521,500009];
+    let mut filled = 0usize;
+    if f == 1 || f == 4 {
+        bank[0] = if f == 1 { d } else { xs[m/2] };
+        filled = 1;
+    }
+    for trial in 0usize..512 {
+        if filled == b { break; }
+        let x = 1+draw(&mut state)%widths[(p[1]+2*f)%6];
+        if add(&mut bank,filled,x) { filled += 1; }
+    }
+    if filled != b { return None; }
+    for i in 1usize..b {
+        let j = (draw(&mut state)%((i+1) as u64)) as usize;
+        let t = bank[i]; bank[i] = bank[j]; bank[j] = t;
+    }
+    if !valid(&bank[0..b],&xs[0..m],cap) { return None; }
+    Some([b as u64,m as u64,cap,d,rate,extra as u64])
+}
+
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..48 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&xs[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+fn hits(xs: &[u64], factor: u64, gap: u64) -> usize {
+    let mut count = 0usize;
+    let mut j = 1usize;
+    for i in 0usize..xs.len() {
+        if xs[i] > (MAX-gap)/factor { break; }
+        let z = xs[i]*factor+gap;
+        if j <= i { j = i+1; }
+        while j < xs.len() && xs[j] < z { j += 1; }
+        if j < xs.len() && xs[j] == z { count += 1; }
+    }
+    count
+}
+
+#[test]
+fn profiles_signal_and_controls() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    let mut seen = [0u64;3776];
+    let mut total = 0usize;
+    let mut balance = [0usize;240];
+    let mut pairs = [0usize;108];
+    for k in 0usize..48 {
+        let p = plan(k);
+        let f = p[0];
+        for j in 1usize..6 { balance[30*f+6*(j-1)+p[j]] += 1; }
+        pairs[6*p[1]+p[2]] += 1;
+        pairs[36+6*p[1]+p[3]] += 1;
+        pairs[72+6*p[2]+p[3]] += 1;
+        match generate(k,&mut bank,&mut xs) {
+            None => { assert false; },
+            Some(row) => {
+                let n = row[0] as usize;
+                let m = row[1] as usize;
+                assert valid(&bank[0..n],&xs[0..m],row[2]);
+                assert !valid(&bank[0..n],&xs[0..m],xs[m-1]-1);
+                let mut available = 0usize;
+                let mut step = false;
+                for i in 0usize..n {
+                    if bank[i] == row[3] { step = true; }
+                    for j in 0usize..m { if bank[i] == xs[j] { available += 1; } }
+                }
+                if f == 1 { assert step; }
+                if f == 4 { assert available == 1; } else { assert available == 0; }
+                for i in 0usize..m {
+                    assert add(&mut seen,total,xs[i]);
+                    total += 1;
+                }
+                if f <= 5 { assert hits(&xs[0..m],1,row[3]) >= m/5; }
+                if f == 2 { assert row[5] == (m/8) as u64; }
+                if f == 3 { assert hits(&xs[0..m],row[4],0) >= m/4; }
+                if f == 5 { assert row[5] == (m/4) as u64; }
+                if f >= 6 {
+                    for i in 0usize..m {
+                        for j in i+1..m { assert hits(&xs[0..m],1,xs[j]-xs[i]) <= 2; }
+                    }
+                }
+            }
+        }
+    }
+    assert total == seen.len();
+    for i in 0usize..balance.len() { assert balance[i] == 1; }
+    for i in 0usize..pairs.len() { assert pairs[i] == 1 || pairs[i] == 2; }
+}
+
+#[test]
+fn refusal_and_arithmetic_checks() {
+    let mut state = [0u64];
+    assert draw(&mut state) == 16294208416658607535;
+    assert coprime(203,30) && !coprime(203,28);
+    let sample = [1u64,3,5,9,MAX];
+    assert hits(&sample,1,2) == 2 && hits(&sample,3,0) == 2;
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    assert generate(48,&mut bank,&mut xs) == None;
+    assert generate(0,&mut bank[0..0],&mut xs) == None;
+    assert generate(0,&mut bank,&mut xs[0..31]) == None;
+    assert !add(&mut bank,0,0) && !add(&mut bank,0,MAX+1);
+    assert add(&mut bank,0,2) && !add(&mut bank,1,2);
+    for i in 0usize..32 { xs[i] = (i+1) as u64; }
+    assert valid(&bank[0..1],&xs[0..32],32);
+    xs[1] = xs[0];
+    assert !valid(&bank[0..1],&xs[0..32],32);
+    xs[1] = 2;
+    bank[0] = 0;
+    assert !valid(&bank[0..1],&xs[0..32],32);
+}

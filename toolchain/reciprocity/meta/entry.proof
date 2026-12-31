@@ -1,0 +1,189 @@
+; Host interface for kernel.mkt::main. EcArg index zero encodes
+; os_arg's result (-2 => 0, other errors => 1, n >= 0 => n+2).
+; The remaining indices snapshot the returned bytes before the next
+; call reuses option. Only a four-byte success can select cert.
+(type EcRun (-> Prop ByteStream BiI Prop))
+(def EcAbsent (-> EcArg Prop) (fn a EcArg (BiEq (a BiZ) BiZ)))
+(def EcCert (-> EcArg Prop)
+  (fn a EcArg
+    (And (BiEq (a BiZ) (BiS (BiS Pk4)))
+      (And (BiEq (a Pk1) Bn99) (And (BiEq (a Pk2) Bn101)
+        (And (BiEq (a Pk3) Pk114) (BiEq (a Pk4) Bn116)))))))
+(def EcSelect (-> EcArg EcArg (-> Prop Prop) Prop)
+  (fn a EcArg b EcArg call (-> Prop Prop)
+    (Or (And (EcTest a) (And (EcAllow a b MdTrue) (call (EcPass MdTrue))))
+        (And (Not (EcTest a)) (And (EcAllow a b False) (call (EcPass False)))))))
+(thm EcOptions
+  (Pi a EcArg b EcArg call (-> Prop Prop)
+    (-> (EcSelect a b call)
+      (And (EcAbsent b)
+        (Or (And (EcAbsent a) (call False)) (And (EcCert a) (call MdTrue))))))
+  (fn a EcArg b EcArg call (-> Prop Prop) selected (EcSelect a b call)
+    (let plain (And (EcAbsent a) (call False))
+    (let cert (And (EcCert a) (call MdTrue))
+    (let choice (Or plain cert) (let goal (And (EcAbsent b) choice)
+      (selected goal
+        (fn yes (And (EcTest a) (And (EcAllow a b MdTrue) (call (EcPass MdTrue))))
+          (yes goal (fn match (EcTest a) branch (And (EcAllow a b MdTrue) (call (EcPass MdTrue)))
+            (branch goal (fn allow (EcAllow a b MdTrue) ok (call (EcPass MdTrue))
+              (pair (EcAbsent b) choice (right (Or MdTrue (EcAbsent a)) (EcAbsent b) allow)
+                (inr plain cert (pair (EcCert a) (call MdTrue) match ok))))))))
+        (fn no (And (Not (EcTest a)) (And (EcAllow a b False) (call (EcPass False))))
+          (no goal (fn miss (Not (EcTest a)) branch (And (EcAllow a b False) (call (EcPass False)))
+            (branch goal (fn allow (EcAllow a b False) ok (call (EcPass False))
+              (allow goal (fn guard (Or False (EcAbsent a)) last (EcAbsent b)
+                (pair (EcAbsent b) choice last
+                  (inl plain cert (pair (EcAbsent a) (call False)
+                    (guard (EcAbsent a) (fn bad False (bad (EcAbsent a))) (fn h (EcAbsent a) h))
+                    ok)))))))))))))))))
+
+; The native numeral library uses decimal scaling by repeated addition.
+(def EcPlus3 (-> BiI BiI) (fn n BiI (BiS (BiS (BiS n)))))
+(def EcPlus4 (-> BiI BiI) (fn n BiI (BiS (EcPlus3 n))))
+(def EcPlus5 (-> BiI BiI) (fn n BiI (BiS (EcPlus4 n))))
+(def Ec33554432 (-> BiI Prop)
+  (fn cap BiI
+    (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI e BiI f BiI g BiI
+      (-> (PdScale Pk3 a) (PdScale (EcPlus3 a) b)
+          (PdScale (EcPlus5 b) c) (PdScale (EcPlus5 c) d)
+          (PdScale (EcPlus4 d) e) (PdScale (EcPlus4 e) f)
+          (PdScale (EcPlus3 f) g) (BiEq (BiS (BiS g)) cap) p)) p))))
+(thm EcLimit
+  (Pi cap BiI (Iff (EcCeiling cap) (Ec33554432 cap)))
+  (fn cap BiI
+    (pair (-> (EcCeiling cap) (Ec33554432 cap))
+          (-> (Ec33554432 cap) (EcCeiling cap))
+      (fn h (EcCeiling cap) h) (fn h (Ec33554432 cap) h))))
+(thm EcNatural
+  (Pi cap BiI (-> (Ec33554432 cap) (BiNat cap)))
+  (fn cap BiI ceiling (Ec33554432 cap)
+    (ceiling (BiNat cap) (fn a BiI b BiI c BiI d BiI e BiI f BiI g BiI
+        sa (PdScale Pk3 a) sb (PdScale (EcPlus3 a) b)
+        sc (PdScale (EcPlus5 b) c) sd (PdScale (EcPlus5 c) d)
+        se (PdScale (EcPlus4 d) e) sf (PdScale (EcPlus4 e) f)
+        sg (PdScale (EcPlus3 f) g) eq (BiEq (BiS (BiS g)) cap)
+      (eq BiNat (BiNext BiZ (BiS g) (BiNext BiZ g (JwScaleNat (EcPlus3 f) g sg))))))))
+
+; i is the number of successful read_byte calls. n is the vector
+; length. Capacity is immaterial following a successful reservation.
+; At the start no assumptions apply to the storage of an empty vector.
+(def EcBytes (-> ByteStream ByteStream BiI Prop)
+  (fn input ByteStream B ByteStream n BiI
+    (Pi j BiI (-> (BiLt j n) (BiEq (input j) (B j))))))
+(def EcStore (-> ByteStream BiI BiI ByteStream Prop)
+  (fn B ByteStream n BiI c BiI C ByteStream
+    (And (BiEq c (C n)) (Pi j BiI (-> (BiLt j n) (BiEq (B j) (C j)))))))
+(type EcState (-> BiI ByteStream BiI Prop))
+(def EcSome (-> ByteStream BiI BiI EcState Prop)
+  (fn input ByteStream len BiI cap BiI P EcState
+    (Pi i BiI B ByteStream n BiI c BiI C ByteStream
+      (-> (P i B n) (BiLt i len) (BiEq (input i) c)
+          (EcRoom n cap) (EcStore B n (EcValue c) C)
+          (P (BiS i) C (BiS n))))))
+(def EcRead (-> ByteStream BiI BiI EcState)
+  (fn input ByteStream len BiI cap BiI i BiI B ByteStream n BiI
+    (Pi P EcState (-> (Pi A ByteStream (P BiZ A BiZ)) (EcSome input len cap P) (P i B n)))))
+(def EcInv (-> ByteStream BiI EcState)
+  (fn input ByteStream cap BiI i BiI B ByteStream n BiI
+    (And (BiEq i n) (And (BiLe n cap) (EcBytes input B n)))))
+(thm EcEmpty
+  (-> BiSep (Pi input ByteStream cap BiI (-> (BiNat cap)
+    (Pi B ByteStream (EcInv input cap BiZ B BiZ)))))
+  (fn sep BiSep input ByteStream cap BiI nat (BiNat cap) B ByteStream
+    (pair (BiEq BiZ BiZ) (And (BiNat cap) (EcBytes input B BiZ)) (BiRefl BiZ)
+      (pair (BiNat cap) (EcBytes input B BiZ) nat
+        (fn j BiI lt (BiLt j BiZ)
+          (sep j (BiZeroOnly sep (BiS j) lt) (BiEq (input j) (B j))))))))
+(thm EcStep
+  (-> BiInj (Pi input ByteStream len BiI cap BiI
+    (EcSome input len cap (EcInv input cap))))
+  (fn inj BiInj input ByteStream len BiI cap BiI
+      i BiI B ByteStream n BiI c BiI C ByteStream
+      before (EcInv input cap i B n) more (BiLt i len) read (BiEq (input i) c)
+      room (EcRoom n cap) push (EcStore B n (EcValue c) C)
+    (let eq (left (BiEq i n) (And (BiLe n cap) (EcBytes input B n)) before)
+    (let bytes (right (BiLe n cap) (EcBytes input B n)
+      (right (BiEq i n) (And (BiLe n cap) (EcBytes input B n)) before))
+    (let fresh (eq (fn k BiI (BiEq (input k) c)) read)
+    (let keep (Pi j BiI (-> (BiLt j n) (BiEq (B j) (C j))))
+      (pair (BiEq (BiS i) (BiS n)) (And (BiLe (BiS n) cap) (EcBytes input C (BiS n))) (BiSuccEq i n eq)
+        (pair (BiLe (BiS n) cap) (EcBytes input C (BiS n)) room
+          (fn j BiI lt (BiLt j (BiS n))
+            (RwSplit j n (BiDown inj j n lt) (BiEq (input j) (C j))
+              (fn here (BiEq j n)
+                (BiSym j n here (fn k BiI (BiEq (input k) (C k)))
+                  (left (BiEq c (C n)) keep push (BiEq (input n)) fresh)))
+              (fn old (BiLt j n)
+                (right (BiEq c (C n)) keep push j old (BiEq (input j)) (bytes j old)))))))))))))
+
+; None at position i is EOF at the supplied stream length. No byte
+; relation between the final vector and the input is a premise here.
+(def EcDrain (-> ByteStream BiI BiI (-> ByteStream BiI Prop) Prop)
+  (fn input ByteStream len BiI cap BiI call (-> ByteStream BiI Prop)
+    (Pi p Prop (-> (Pi i BiI B ByteStream n BiI
+      (-> (EcRead input len cap i B n) (BiEq i len) (call B n) p)) p))))
+(thm EcCopy
+  (-> BiInj BiSep (Pi input ByteStream len BiI cap BiI call (-> ByteStream BiI Prop)
+    (-> (EcCeiling cap) (EcDrain input len cap call)
+      (Pi p Prop (-> (Pi B ByteStream
+        (-> (BiLe len cap) (EcBytes input B len) (call B len) p)) p)))))
+  (fn inj BiInj sep BiSep input ByteStream len BiI cap BiI call (-> ByteStream BiI Prop)
+      exact (EcCeiling cap) drain (EcDrain input len cap call)
+      p Prop use (Pi B ByteStream (-> (BiLe len cap) (EcBytes input B len) (call B len) p))
+    (let nat (EcNatural cap (mp (EcCeiling cap) (Ec33554432 cap) (EcLimit cap) exact))
+      (drain p (fn i BiI B ByteStream n BiI
+          reads (EcRead input len cap i B n) eof (BiEq i len) ok (call B n)
+        (reads (EcInv input cap) (EcEmpty sep input cap nat) (EcStep inj input len cap)
+          p (fn eq (BiEq i n) body (And (BiLe n cap) (EcBytes input B n))
+            (let same (eq (fn k BiI (BiEq k len)) eof)
+              (body p (fn bound (BiLe n cap) bytes (EcBytes input B n)
+                (use B (same (fn k BiI (BiLe k cap)) bound)
+                  (same (EcBytes input B) bytes) (same (call B) ok))))))))))))
+(def EcMain (-> EcArg EcArg ByteStream BiI EcRun Prop)
+  (fn first EcArg second EcArg input ByteStream len BiI run EcRun
+    (Pi p Prop (-> (Pi cap BiI
+      (-> (EcCeiling cap) (EcSelect first second (fn cert Prop (EcDrain input len cap (run cert)))) p)) p))))
+(thm EcBounded
+  (-> BiInj BiSep (Pi first EcArg second EcArg input ByteStream len BiI run EcRun
+    (-> (EcMain first second input len run)
+      (Pi p Prop (-> (Pi cap BiI B ByteStream
+        (-> (Ec33554432 cap) (BiLe len cap) (EcBytes input B len) (EcAbsent second)
+          (Or (And (EcAbsent first) (run False B len)) (And (EcCert first) (run MdTrue B len))) p)) p)))))
+  (fn inj BiInj sep BiSep first EcArg second EcArg input ByteStream len BiI run EcRun
+      main (EcMain first second input len run)
+      p Prop use (Pi cap BiI B ByteStream
+        (-> (Ec33554432 cap) (BiLe len cap) (EcBytes input B len) (EcAbsent second)
+          (Or (And (EcAbsent first) (run False B len)) (And (EcCert first) (run MdTrue B len))) p))
+    (main p (fn cap BiI exact (EcCeiling cap)
+        args (EcSelect first second (fn cert Prop (EcDrain input len cap (run cert))))
+      (let call (fn cert Prop (EcDrain input len cap (run cert)))
+      (let plain (fn B ByteStream (And (EcAbsent first) (run False B len)))
+      (let cert (fn B ByteStream (And (EcCert first) (run MdTrue B len)))
+      (let bound (mp (EcCeiling cap) (Ec33554432 cap) (EcLimit cap) exact)
+      (let a (And (EcAbsent first) (call False)) (let b (And (EcCert first) (call MdTrue))
+        (EcOptions first second call args p
+          (fn last (EcAbsent second) mode (Or a b)
+            (mode p
+              (fn leftCase a (leftCase p (fn absent (EcAbsent first) read (call False)
+                (EcCopy inj sep input len cap (run False) exact read p
+                  (fn B ByteStream le (BiLe len cap) bytes (EcBytes input B len) ok (run False B len)
+                    (use cap B bound le bytes last (inl (plain B) (cert B)
+                      (pair (EcAbsent first) (run False B len) absent ok))))))))
+              (fn rightCase b (rightCase p (fn name (EcCert first) read (call MdTrue)
+                (EcCopy inj sep input len cap (run MdTrue) exact read p
+                  (fn B ByteStream le (BiLe len cap) bytes (EcBytes input B len) ok (run MdTrue B len)
+                    (use cap B bound le bytes last (inr (plain B) (cert B)
+                      (pair (EcCert first) (run MdTrue B len) name ok)))))))))))))))))))))
+(thm EcProject
+  (-> BiInj BiSep (Pi first EcArg second EcArg input ByteStream len BiI run EcRun
+    (-> (EcMain first second input len run)
+      (Pi p Prop (-> (Pi B ByteStream
+        (-> (EcBytes input B len) (EcAbsent second)
+          (Or (And (EcAbsent first) (run False B len)) (And (EcCert first) (run MdTrue B len))) p)) p)))))
+  (fn inj BiInj sep BiSep first EcArg second EcArg input ByteStream len BiI run EcRun
+      main (EcMain first second input len run)
+      p Prop use (Pi B ByteStream
+        (-> (EcBytes input B len) (EcAbsent second)
+          (Or (And (EcAbsent first) (run False B len)) (And (EcCert first) (run MdTrue B len))) p))
+    (EcBounded inj sep first second input len run main p
+      (fn cap BiI B ByteStream limit (Ec33554432 cap) bound (BiLe len cap) (use B)))))

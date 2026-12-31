@@ -1,0 +1,133 @@
+// The goals of a program and the results of their proofs as the documents
+// that the release modules read (toolchain/release/rel_assemble.mkt).
+//
+// Interface
+//   goals(w, o, l, digests, definitions, files, closed, d) -> table
+//                         digests holds the goal digest of each obligation
+//   outcomes(r, d) -> list
+//   evidence(r, b)        every accepted object
+use cert_text::copy;
+use cert_text::put;
+use cert_value::Doc;
+use diag::Sources;
+use diag::Span;
+use ob_items::OB;
+use ob_items::OB_ID;
+use ob_items::OB_ROW;
+use ob_items::OB_SPAN;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_ledger::LEDGER;
+use ob_ledger::Ledger;
+use ob_world::World;
+use ob_world::name_text;
+use pv_lean::Results;
+
+// A digest with its prefix `sha256:`.
+const DIGEST: usize = 71;
+
+fn placed(d: &mut Doc, row: usize, files: &Sources, place: Span) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    diag::location(&mut words,&files,place);
+    cert_value::put_text(&mut d,row,b"span",&words);
+    if diag::is_generated(place) {
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,row,b"place",none);
+        return;
+    }
+    let at = cert_value::put_table(&mut d,row,b"place");
+    cert_value::put_integer(&mut d,at,b"file",place.file as i64);
+    cert_value::put_integer(&mut d,at,b"hi",place.hi as i64);
+    cert_value::put_integer(&mut d,at,b"lo",place.lo as i64);
+}
+
+fn assumption(d: &mut Doc, list: usize, w: &World, l: &Ledger, k: usize, files: &Sources) uses alloc {
+    let row = cert_value::table(&mut d);
+    let id = name_text(&w,l.entries[LEDGER*k+1]);
+    let text = name_text(&w,l.entries[LEDGER*k+3]);
+    cert_value::put_text(&mut d,row,b"id",&id);
+    if l.entries[LEDGER*k] == ob_ledger::LEDGER_AXIOM { cert_value::put_text(&mut d,row,b"kind",b"axiom"); }
+    else { cert_value::put_text(&mut d,row,b"kind",b"assume"); }
+    placed(&mut d,row,&files,pv_open::place(&w,l.entries[LEDGER*k+2]));
+    cert_value::put_text(&mut d,row,b"statement",&text);
+    cert_value::push(&mut d,list,row);
+}
+
+fn goal(d: &mut Doc, list: usize, w: &World, o: &Obligations, l: &Ledger, digest: &[u8], i: usize, files: &Sources) uses alloc {
+    let row = cert_value::table(&mut d);
+    let on = cert_value::put_array(&mut d,row,b"depends_on");
+    let own = o.list[OB*i+OB_ROW];
+    if own != 0 {
+        for k in 0usize..l.width {
+            if l.sets[((own-1) as usize)*l.width+k] == 0 { continue; }
+            let id = name_text(&w,l.entries[LEDGER*k+1]);
+            cert_value::push_text(&mut d,on,&id);
+        }
+    }
+    let what = name_text(&w,o.list[OB*i+OB_WHAT]);
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    cert_value::put_text(&mut d,row,b"description",&what);
+    cert_value::put_text(&mut d,row,b"goal",&digest);
+    cert_value::put_text(&mut d,row,b"id",&id);
+    placed(&mut d,row,&files,pv_open::place(&w,o.list[OB*i+OB_SPAN]));
+    cert_value::push(&mut d,list,row);
+}
+
+pub fn goals(w: &World, o: &Obligations, l: &Ledger, digests: &[u8], definitions: &[u8], files: &Sources, closed: bool, d: &mut Doc) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,root,b"closed_tests",closed);
+    cert_value::put_text(&mut d,root,b"definitions",&definitions);
+    let assumed = cert_value::put_array(&mut d,root,b"ledger");
+    for k in 0usize..l.width { assumption(&mut d,assumed,&w,&l,k,&files); }
+    let list = cert_value::put_array(&mut d,root,b"obligations");
+    for i in 0usize..o.list.len()/OB { goal(&mut d,list,&w,&o,&l,&digests[DIGEST*i..DIGEST*(i+1)],i,&files); }
+    root
+}
+
+fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i < text.len() && text[i] != 32 { continue; }
+        if i > from { cert_value::push_text(&mut d,list,&text[from..i]); }
+        from = i+1;
+    }
+}
+
+fn outcome(d: &mut Doc, r: &Results, i: usize) -> usize uses alloc {
+    if r.kinds[i] == pv_open::NOT_ATTEMPTED { return cert_value::null(&mut d); }
+    let row = cert_value::table(&mut d);
+    if r.kinds[i] == pv_lean::ACCEPTED {
+        let object = cert_text::entry(&r.objects,i);
+        let digest = cert_digest::of(b"evidence",&object);
+        let axioms = cert_text::entry(&r.axioms,i);
+        let list = cert_value::put_array(&mut d,row,b"axioms");
+        words(&mut d,list,&axioms);
+        cert_value::put_text(&mut d,row,b"evidence",&digest);
+        return row;
+    }
+    let problem = cert_text::entry(&r.problems,i);
+    let code = pv_open::code(&problem);
+    let message = ln_process::message(&problem);
+    let reason = pv_lean::reason(r.kinds[i]);
+    cert_value::put_text(&mut d,row,b"code",&code);
+    cert_value::put_text(&mut d,row,b"message",&message);
+    cert_value::put_text(&mut d,row,b"reason",&reason);
+    row
+}
+
+pub fn outcomes(r: &Results, d: &mut Doc) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..pv_lean::count(&r) {
+        let row = outcome(&mut d,&r,i);
+        cert_value::push(&mut d,list,row);
+    }
+    list
+}
+
+pub fn evidence(r: &Results, b: &mut cert_evidence::Bundle) uses alloc {
+    for i in 0usize..pv_lean::count(&r) {
+        if r.kinds[i] != pv_lean::ACCEPTED { continue; }
+        let object = cert_text::entry(&r.objects,i);
+        let _digest = cert_evidence::insert(&mut b,&object);
+    }
+}

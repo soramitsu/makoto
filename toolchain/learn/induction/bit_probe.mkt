@@ -1,0 +1,229 @@
+// Pull one proposal at a time. The caller supplies only the requested
+// bit and whether the label was a newly observed disagreement. Cached
+// training observations have no bit and still consume a probe attempt.
+use cuts::Cuts;
+use bit_axis::Axis;
+
+const SELECT: usize = 0;
+const FIELD: usize = 1;
+const SWEEP: usize = 2;
+
+pub struct Probe {
+    status: usize,
+    pending: bool,
+    phase: usize,
+    fields: usize,
+    widths: [usize;6],
+    early: bool,
+    pass: usize,
+    level: usize,
+    // Every equality fixes one more field in the next starting record.
+    // The final two slots are for the deferred root and its resumed guard.
+    rows: [u64;204],
+    masks: [usize;34],
+    count: usize,
+    cursor: usize,
+    current: usize,
+    root: bool,
+    axis: usize,
+    edge_anchor: bool,
+    changed: bool,
+    new_hit: bool,
+    hits: usize,
+    four: bool,
+    can_defer: bool,
+    deferred_axis: usize,
+    resume: usize,
+    a: Axis,
+    d: Cuts,
+    // Saved root prefixes for each field, and one suspended inner sweep.
+    saved: Vec<u64>,
+    starts: [usize;7],
+    lengths: [usize;7],
+    transitions: [usize;6],
+}
+
+pub fn start(widths: &[usize], limit: usize, early_hit: bool) -> Probe uses alloc {
+    let n = widths.len();
+    let mut p = Probe { status: bank::FOUND, pending: false, phase: SELECT, fields: n,
+        widths: [0usize;6], early: early_hit, pass: bit_spacing::SPARSE, level: 0,
+        rows: [0u64;204], masks: [0usize;34], count: 1, cursor: 0, current: 0,
+        root: true, axis: 0, edge_anchor: false, changed: false, new_hit: false,
+        hits: 0, four: false, can_defer: !early_hit && n == 2 && limit >= 4096,
+        deferred_axis: 0, resume: 0, a: bit_axis::empty(limit), d: cuts::new(),
+        saved: vec_new(), starts: [0usize;7], lengths: [0usize;7], transitions: [0usize;6] };
+    if n == 0 || n > 6 || limit == 0 { return p; }
+    for j in 0usize..n {
+        let w = widths[j];
+        if w == 1 { return p; }
+        if !program::supported(w) { p.status = bank::INVALID; return p; }
+        p.widths[j] = w;
+        p.rows[j] = (u64::MAX >> ((64-w) as u32))/7;
+    }
+    p.status = bank::OPEN;
+    p
+}
+
+fn remember(p: &mut Probe) {
+    p.changed = true;
+    let fixed = p.masks[p.current] | (1usize << (p.axis as u32));
+    if p.count >= 32 || fixed == (1usize << (p.fields as u32))-1 { return; }
+    let at = 6*p.count;
+    for j in 0usize..p.fields { p.rows[at+j] = p.rows[6*p.current+j]; }
+    p.rows[at+p.axis] = p.a.x;
+    for i in 0usize..p.count {
+        let mut j = 0usize;
+        while j < p.fields && p.rows[6*i+j] == p.rows[at+j] { j += 1; }
+        if j == p.fields { return; }
+    }
+    p.masks[p.count] = fixed;
+    p.count += 1;
+}
+
+fn repeat(p: &mut Probe, from: usize) {
+    for j in 0usize..p.fields { p.rows[6*p.count+j] = p.rows[6*from+j]; }
+    p.masks[p.count] = p.masks[from];
+    p.count += 1;
+}
+
+fn defer(p: &mut Probe, guard: bool) {
+    p.a.deferred = false;
+    p.pass = bit_spacing::DEFERRED;
+    repeat(&mut p,0);
+    if guard {
+        let from = p.current;
+        repeat(&mut p,from);
+        p.resume = p.count;
+    }
+}
+
+// Finish a complete resolution across all fields before the next retry.
+// A fresh wrong label is sufficient to start interval checks, even when
+// every bit observed during this pass was the same.
+fn advance(p: &mut Probe) {
+    if p.root && p.changed && p.fields == 2 {
+        let a = p.transitions[0];
+        let b = p.transitions[1];
+        p.four = (a == 4 && b == 0) || (a == 0 && b == 4);
+    }
+    if p.cursor == p.count && p.hits < 3 && p.a.deferred { defer(&mut p,false); }
+    if p.cursor == p.count && p.root && !p.changed && !p.new_hit {
+        if p.pass == bit_spacing::SPARSE { p.pass = bit_spacing::MIDPOINTS; p.level = 4; }
+        else if p.pass == bit_spacing::MIDPOINTS {
+            if p.level < 5 { p.level += 1; }
+            else { p.pass = bit_spacing::FILL; }
+        } else if p.pass == bit_spacing::FILL { p.pass = bit_spacing::RETRY; p.level = 8; }
+        else if p.pass == bit_spacing::RETRY && p.level < 12 { p.level += 1; }
+        else { p.status = bank::FOUND; return; }
+        p.cursor = 0;
+    }
+    p.phase = SELECT;
+}
+
+fn select(p: &mut Probe) {
+    if p.cursor == p.count { p.status = bank::FOUND; return; }
+    p.current = p.cursor;
+    p.cursor += 1;
+    p.axis = 0;
+    p.changed = false;
+    p.new_hit = false;
+    p.edge_anchor = false;
+    let fixed = p.masks[p.current];
+    p.root = fixed == 0;
+    for j in 0usize..p.fields {
+        if (fixed & (1usize << (j as u32))) != 0 && p.widths[j] >= 16 {
+            let x = p.rows[6*p.current+j];
+            let max = u64::MAX >> ((64-p.widths[j]) as u32);
+            if x <= 65 || max-x <= 65 { p.edge_anchor = true; }
+        }
+    }
+    p.phase = FIELD;
+}
+
+fn save(p: &mut Probe, slot: usize) -> bool uses alloc {
+    if !vec_try_reserve(&mut p.saved,2*p.d.n) { return false; }
+    p.starts[slot] = p.saved.len();
+    p.lengths[slot] = p.d.n;
+    for i in 0usize..p.d.n {
+        vec_push(&mut p.saved,cuts::x(&p.d,i));
+        let value = if cuts::bit(&p.d,i) { 1u64 } else { 0u64 };
+        vec_push(&mut p.saved,value);
+    }
+    true
+}
+
+fn field(p: &mut Probe) uses alloc {
+    while p.axis < p.fields {
+        let j = p.axis;
+        let w = p.widths[j];
+        if (p.masks[p.current] & (1usize << (j as u32))) != 0
+            || (p.root && p.pass != bit_spacing::SPARSE && w < 16)
+            || (p.root && p.pass == bit_spacing::DEFERRED && j != p.deferred_axis) {
+            p.axis += 1;
+            continue;
+        }
+        let resumed = p.cursor == p.resume;
+        let single = if p.root { p.early } else if resumed { p.count <= 5 } else { p.count <= 3 };
+        cuts::clear(&mut p.d);
+        if p.root || resumed {
+            let slot = if p.root { j } else { 6usize };
+            for i in 0usize..p.lengths[slot] {
+                let at = p.starts[slot]+2*i;
+                cuts::push(&mut p.d,p.saved[at],p.saved[at+1] != 0);
+            }
+            if resumed { p.resume = 0; }
+        }
+        bit_axis::begin(&mut p.a,w,p.root,single,p.edge_anchor,p.four,p.pass,p.level,
+                        p.can_defer,p.d.n);
+        p.phase = SWEEP;
+        return;
+    }
+    advance(&mut p);
+}
+
+fn finish_field(p: &mut Probe) uses alloc {
+    let changes = cuts::transitions(&p.d);
+    if p.root {
+        let j = p.axis;
+        p.transitions[j] = changes;
+        if !save(&mut p,j) { p.status = bank::SPACE; return; }
+        if p.a.deferred && p.can_defer {
+            p.deferred_axis = j;
+            p.can_defer = false;
+        }
+        if p.pass == bit_spacing::RETRY && changes >= 4 { p.axis = p.fields; }
+    } else if p.a.deferred && changes == 1 && p.count <= 3 {
+        if !save(&mut p,6) { p.status = bank::SPACE; return; }
+        defer(&mut p,true);
+    }
+    p.axis += 1;
+    p.phase = FIELD;
+}
+
+pub fn next(p: &mut Probe, row: &mut [u64]) -> usize uses alloc {
+    if p.status != bank::OPEN { return p.status; }
+    if p.pending || row.len() != p.fields { p.status = bank::INVALID; return p.status; }
+    while p.status == bank::OPEN {
+        if p.phase == SELECT { select(&mut p); continue; }
+        if p.phase == FIELD { field(&mut p); continue; }
+        let status = bit_axis::next(&mut p.a,&mut p.d);
+        if status == bit_axis::KEEP { remember(&mut p); continue; }
+        if status == bank::FOUND { finish_field(&mut p); continue; }
+        if status == bit_axis::HALT { p.status = bank::FOUND; break; }
+        if status != bank::OPEN { p.status = status; break; }
+        for j in 0usize..p.fields { row[j] = p.rows[6*p.current+j]; }
+        row[p.axis] = p.a.x;
+        p.pending = true;
+        break;
+    }
+    p.status
+}
+
+pub fn answer(p: &mut Probe, bit: Option<bool>, wrong: bool) -> bool uses alloc {
+    if p.status != bank::OPEN || !p.pending { return false; }
+    p.pending = false;
+    if wrong { p.hits += 1; p.new_hit = true; }
+    let reply = if bit == None { 0usize } else if bit == Some(true) { 2usize } else { 1usize };
+    if bit_axis::answer(&mut p.a,&mut p.d,reply) { remember(&mut p); }
+    true
+}

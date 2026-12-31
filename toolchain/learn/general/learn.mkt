@@ -1,0 +1,521 @@
+// Learn a linked function as a constant, a weighted sum, a small network or
+// a tree. The linker adds `plane_input`, which holds the ranges of the
+// inputs and outputs and calls the function.
+//
+//   learn FAMILY OBJECTIVE ERROR POOL PROBES
+//
+// FAMILY is `default`, `auto` or the name of one kind of model. OBJECTIVE is
+// latency, accuracy or size. ERROR is the largest allowed distance from an
+// output. POOL chooses the inputs to learn from:
+//
+//   every      all of them, at most 65,536
+//   N          that many different ones from a fixed random sequence
+//   given      one per line of standard input
+//   labelled   the same with the outputs, so nothing calls the function
+//
+// PROBES is zero, or how many inputs of the pool to ask about. The first
+// line of the output has the number of choices and of outputs, then what
+// the first choice predicts for the first observation. Every choice follows
+// with one model per output for the linker and one line for the report. The
+// next line describes the observations, and the rest lists them.
+mod heap;
+mod real;
+mod report;
+mod forms;
+mod views;
+mod fit;
+mod network;
+mod model;
+mod tree;
+mod bounded;
+mod boosted;
+mod write;
+mod search;
+mod parameters;
+mod describe;
+mod distinct;
+mod pool;
+use forms::NONE;
+use model::Models;
+use model::bits;
+use model::signed;
+use search::Config;
+use search::Search;
+use search::Trial;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::float_shortest::shortest;
+use write::Box;
+
+const MOST_ERROR: usize = 4294967295;
+const MOST_CHOICES: usize = 16;
+// Kinds of pools, after any number of samples.
+const EVERY: usize = 100000;
+const GIVEN: usize = 100001;
+const LABELLED: usize = 100002;
+const DEFAULT: usize = 9;
+
+struct Rows { x: Vec<u64>, y: Vec<u64>, count: usize }
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// A whole number without a leading zero, or NONE.
+fn whole(text: &[u8], most: usize) -> usize {
+    let mut out = 0usize;
+    if text.len() == 0 || text.len() > 10 || (text[0] == 48 && text.len() > 1) { return NONE; }
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return NONE; }
+        out = out * 10 + ((text[i] - 48) as usize);
+    }
+    if out > most { NONE } else { out }
+}
+
+fn family(name: &[u8]) -> usize {
+    if equal(&name, b"default") { DEFAULT }
+    else if equal(&name, b"auto") { search::AUTO }
+    else if equal(&name, b"constant") { search::CONSTANT }
+    else if equal(&name, b"scale") { search::SCALE }
+    else if equal(&name, b"affine") { search::AFFINE }
+    else if equal(&name, b"tree") { search::TREE }
+    else if equal(&name, b"relu") { search::RELU }
+    else if equal(&name, b"deep") { search::DEEP }
+    else if equal(&name, b"error-tree") { search::ERROR_TREE }
+    else if equal(&name, b"boosted") { search::BOOSTED }
+    else { NONE }
+}
+
+fn objective(name: &[u8]) -> usize {
+    if equal(&name, b"latency") { search::LATENCY }
+    else if equal(&name, b"accuracy") { search::ACCURACY }
+    else if equal(&name, b"size") { search::SIZE }
+    else { NONE }
+}
+
+fn source(name: &[u8]) -> usize {
+    if equal(&name, b"every") { return EVERY; }
+    if equal(&name, b"given") { return GIVEN; }
+    if equal(&name, b"labelled") { return LABELLED; }
+    let n = whole(&name, distinct::MOST);
+    if n < 2 { NONE } else { n }
+}
+
+// The next number of standard input and whether it ends its line. The table
+// reader wrote it, so anything unexpected is a fault.
+#[derive(Copy)]
+struct Cell { value: i64, last: bool }
+
+fn cell() -> Option<Cell> uses io {
+    let mut value = 0i64;
+    let mut negative = false;
+    for i in 0usize..12 {
+        match read_byte() {
+            Some(b) => {
+                if b == 32 || b == 10 {
+                    assert i > 0;
+                    return Some(Cell { value: if negative { -value } else { value }, last: b == 10 });
+                }
+                if b == 45 && i == 0 { negative = true; }
+                else {
+                    assert b >= 48 && b <= 57;
+                    value = value * 10 + ((b - 48) as i64);
+                }
+            },
+            None => { assert i == 0; return None; },
+        }
+    }
+    assert false;
+    None
+}
+
+fn ask(out: &mut Rows, x: &[u64], row: usize, features: usize) uses alloc {
+    let mut p = [0i64; 16];
+    let mut q = [0i64; 8];
+    for j in 0usize..features { p[j] = signed(x[row * features + j]); }
+    plane_input::teacher(&p[0..features], &mut q);
+    assert vec_try_reserve(&mut out.x, features) && vec_try_reserve(&mut out.y, plane_input::OUTPUTS);
+    for j in 0usize..features { vec_push(&mut out.x, bits(p[j])); }
+    for k in 0usize..plane_input::OUTPUTS { vec_push(&mut out.y, bits(q[k])); }
+    out.count += 1;
+}
+
+// Rows of inputs, with their outputs if they are labelled.
+fn read_rows(b: &Box, labelled: bool, out: &mut Rows) -> bool uses io, alloc {
+    let width = b.count + (if labelled { plane_input::OUTPUTS } else { 0 });
+    let mut going = true;
+    while going {
+        for j in 0usize..width {
+            match cell() {
+                Some(one) => {
+                    assert one.last == (j + 1 == width) && out.count < distinct::MOST;
+                    if j < b.count {
+                        if one.value < b.lows[j] || one.value > b.highs[j] {
+                            report::fail(b"an input is outside the range of its type");
+                            return false;
+                        }
+                        assert vec_try_reserve(&mut out.x, 1);
+                        vec_push(&mut out.x, bits(one.value));
+                    } else {
+                        assert vec_try_reserve(&mut out.y, 1);
+                        vec_push(&mut out.y, bits(one.value));
+                    }
+                },
+                None => { assert j == 0; going = false; },
+            }
+            if !going { break; }
+        }
+        if going { out.count += 1; }
+    }
+    if out.count == 0 || (!labelled && out.count < 2) {
+        report::fail(b"there must be 2 to 65,536 different inputs");
+        return false;
+    }
+    if distinct::repeated(&out.x, b.count) != out.count {
+        report::fail(b"two rows have the same inputs");
+        return false;
+    }
+    true
+}
+
+fn real_number(value: u64) uses io, alloc {
+    let done = shortest(value);
+    match done {
+        Some(text) => { print_bytes(&text); },
+        None => { assert false; },
+    }
+}
+
+fn origin(source: usize) uses io {
+    if source == EVERY { print_str("\"exhaustive\""); }
+    else if source == GIVEN { print_str("\"provided\""); }
+    else if source == LABELLED { print_str("\"examples\""); }
+    else { print_str("\"generated\""); }
+}
+
+// How each view of the inputs predicted the outputs in the end.
+fn viewed(s: &views::State, features: usize, source: usize, rows: usize) uses io, alloc {
+    print_str(",\"probes\":{\"policy\":\"geometry-v1\",\"pool_size\":");
+    print_uint(rows as u64);
+    print_str(",\"pool_sampling\":");
+    origin(source);
+    print_str(",\"indices\":");
+    report::list(&s.order);
+    print_str(",\"views\":[");
+    for i in 0usize..views::count(&s) {
+        let kind = views::kind(&s, i);
+        if i > 0 { print_str(","); }
+        if kind == views::NEAREST { print_str("{\"kind\":\"joint\""); }
+        else if kind != views::DIRECTION {
+            print_str("{\"kind\":\"axis\",\"column\":");
+            print_uint(kind as u64);
+        } else {
+            print_str("{\"kind\":\"projection\",\"direction\":[");
+            for j in 0usize..features {
+                if j > 0 { print_str(","); }
+                real_number(views::coefficient(&s, j));
+            }
+            print_str("]");
+        }
+        print_str(",\"weight\":");
+        real_number(views::weight(&s, i));
+        print_str("}");
+    }
+    print_str("]}");
+}
+
+// Say which output has no model, and how close the best one came.
+fn hopeless(c: &Config, trials: &[Trial], first: usize, k: usize, rows: usize) uses io, alloc {
+    let mut out = writer();
+    put(&mut out, b"learn: no model for output ");
+    number(&mut out, k as u64);
+    put(&mut out, b" stays within --max-error ");
+    number(&mut out, c.error as u64);
+    put(&mut out, b" on ");
+    number(&mut out, rows as u64);
+    put(&mut out, b" inputs");
+    let mut best = u64::MAX;
+    for i in first..trials.len() {
+        let t = trials[i];
+        if t.outcome == search::OVER_BUDGET && t.most < best { best = t.most; }
+    }
+    if best != u64::MAX {
+        put(&mut out, b". The closest one has an error of ");
+        number(&mut out, best);
+    }
+    put(&mut out, b"\n");
+    let done = finish(out);
+    match done {
+        Some(text) => { eprint_bytes(&text); },
+        None => { assert false; },
+    }
+}
+
+// Add every way to spread `left` ranks over the last `open` outputs. Each
+// takes OUTPUTS cells of `out`, in alphabetical order.
+fn spread(ends: &[usize], open: usize, left: usize, now: &mut [usize], out: &mut Vec<usize>) uses alloc
+    decreases open
+{
+    let outputs = ends.len();
+    let i = outputs - open;
+    if out.len() == MOST_CHOICES * outputs { return; }
+    if open == 0 {
+        if left != 0 { return; }
+        assert vec_try_reserve(&mut out, outputs);
+        for k in 0usize..outputs { vec_push(&mut out, now[k]); }
+        return;
+    }
+    // The outputs after this one can take at most this many.
+    let room = ends[outputs - 1] - ends[i] - (open - 1);
+    let size = ends[i] - (if i == 0 { 0 } else { ends[i - 1] });
+    for rank in 0usize..size {
+        if rank <= left && left - rank <= room {
+            now[i] = rank;
+            spread(&ends, open - 1, left - rank, &mut now, &mut out);
+        }
+    }
+}
+
+fn number_at(s: &Search, k: usize, rank: usize) -> usize {
+    s.ranked[(if k == 0 { 0 } else { s.ranked_ends[k - 1] }) + rank]
+}
+
+// The report line of one choice, with its errors on the observations.
+fn chosen(s: &Search, trials: &[Trial], kept: &Models, ranks: &[usize], c: &Config, r: &Rows, boxes: &[Box]) -> bool uses io, alloc {
+    let outputs = ranks.len();
+    print_str("\"model\":{");
+    if outputs > 1 { print_str("\"family\":\"product\",\"outputs\":[{"); }
+    for k in 0usize..outputs {
+        if k > 0 { print_str("},{"); }
+        let from = if k == 0 { 0 } else { s.ranked_ends[k - 1] };
+        let first = if k == 0 { 0 } else { s.trial_ends[k - 1] };
+        let one = number_at(&s, k, ranks[k]);
+        if !describe::output(&kept.cells[model::first(&kept, one)..kept.ends[one]], boxes[k].count,
+                             &trials, first, s.trial_ends[k], &s.ranked[from..s.ranked_ends[k]],
+                             ranks[k], s.training, s.validation) { return false; }
+    }
+    if outputs > 1 { print_str("}]"); }
+    print_str(",\"architecture\":\"");
+    describe::family(c.family);
+    print_str("\",\"max_error\":");
+    print_uint(c.error as u64);
+    print_str(",\"observations\":");
+    print_uint(r.count as u64);
+    let mut exact = 0usize;
+    let mut most = 0u64;
+    let mut total = 0u64;
+    let d = r.x.len() / r.count;
+    for i in 0usize..r.count {
+        let mut right = true;
+        for k in 0usize..outputs {
+            let b = boxes[k];
+            let one = number_at(&s, k, ranks[k]);
+            match model::predict(&kept.cells[model::first(&kept, one)..kept.ends[one]], &r.x[i * d..i * d + d], b.low, b.high) {
+                Some(v) => {
+                    let label = signed(r.y[i * outputs + k]);
+                    let error = if v < label { (label - v) as u64 } else { (v - label) as u64 };
+                    if error > most { most = error; }
+                    total += error;
+                    if error > 0 { right = false; }
+                },
+                None => { assert false; },
+            }
+        }
+        if right { exact += 1; }
+    }
+    print_str("},\"fit\":{\"inputs\":");
+    print_uint(r.count as u64);
+    print_str(",\"exact\":");
+    print_uint(exact as u64);
+    print_str(",\"max_error\":");
+    print_uint(most);
+    print_str(",\"total_error\":");
+    print_uint(total);
+    print_str("}\n");
+    true
+}
+
+fn ranges(k: usize) -> Box {
+    let mut lows = [0i64; 16];
+    let mut highs = [0i64; 16];
+    for j in 0usize..plane_input::FEATURES {
+        lows[j] = plane_input::lowest(j);
+        highs[j] = lows[j] + (plane_input::size(j) as i64) - 1;
+    }
+    Box { count: plane_input::FEATURES, lows: lows, highs: highs, low: plane_input::least(k), high: plane_input::most(k) }
+}
+
+fn listed(r: &Rows, d: usize, outputs: usize) uses io {
+    for i in 0usize..r.count {
+        for j in 0usize..d { print_int(signed(r.x[i * d + j])); print_str(" "); }
+        for k in 0usize..outputs {
+            print_int(signed(r.y[i * outputs + k]));
+            if k + 1 < outputs { print_str(" "); }
+        }
+        print_str("\n");
+    }
+}
+
+fn learned(r: &Rows, wanted: &Config) -> bool uses io, alloc {
+    let outputs = plane_input::OUTPUTS;
+    let mut s = search::start();
+    let mut trials: Vec<Trial> = vec_new();
+    let mut kept = model::empty();
+    let mut boxes: Vec<Box> = vec_new();
+    assert vec_try_reserve(&mut boxes, outputs);
+    for k in 0usize..outputs {
+        let b = ranges(k);
+        vec_push(&mut boxes, b);
+        let mut y: Vec<u64> = vec_new();
+        assert vec_try_reserve(&mut y, r.count);
+        for i in 0usize..r.count { vec_push(&mut y, r.y[i * outputs + k]); }
+        // A boolean is right or wrong.
+        let c = Config { family: wanted.family, objective: wanted.objective, error: if b.low == 0 && b.high == 1 { 0 } else { wanted.error } };
+        let first = trials.len();
+        let before = s.ranked.len();
+        search::run(&r.x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        if s.ranked.len() == before { hopeless(&c, &trials, first, k, r.count); return false; }
+    }
+    let mut choices: Vec<usize> = vec_new();
+    let mut now = [0usize; 8];
+    for left in 0usize..s.ranked.len() - outputs + 1 { spread(&s.ranked_ends, outputs, left, &mut now, &mut choices); }
+    let count = choices.len() / outputs;
+    print_uint(count as u64);
+    print_str(" ");
+    print_uint(outputs as u64);
+    let d = plane_input::FEATURES;
+    for k in 0usize..outputs {
+        let b = boxes[k];
+        let one = number_at(&s, k, 0);
+        print_str(" ");
+        match model::predict(&kept.cells[model::first(&kept, one)..kept.ends[one]], &r.x[0..d], b.low, b.high) {
+            Some(v) => { print_int(v); },
+            None => { assert false; },
+        }
+    }
+    print_str("\n");
+    for i in 0usize..count {
+        for k in 0usize..outputs {
+            let one = number_at(&s, k, choices[i * outputs + k]);
+            let from = model::first(&kept, one);
+            for p in from..kept.ends[one] {
+                if p > from { print_str(" "); }
+                print_int(signed(kept.cells[p]));
+            }
+            print_str("\n");
+        }
+        if !chosen(&s, &trials, &kept, &choices[i * outputs..(i + 1) * outputs], &wanted, &r, &boxes) { return false; }
+    }
+    true
+}
+
+fn empty() -> Rows uses alloc {
+    let x: Vec<u64> = vec_new();
+    let y: Vec<u64> = vec_new();
+    Rows { x: x, y: y, count: 0 }
+}
+
+fn drawn(b: &Box, source: usize, some: bool) -> Vec<u64> uses alloc {
+    if some { return pool::sampled(&b, source); }
+    if source <= EVERY { return pool::everything(&b); }
+    let out: Vec<u64> = vec_new();
+    out
+}
+
+fn work(wanted: &Config, source: usize, probes: usize) -> u8 uses io, alloc {
+    let b = ranges(0);
+    let d = b.count;
+    let channel = search::channel(&b) && plane_input::OUTPUTS == 1;
+    let mut c = Config { family: wanted.family, objective: wanted.objective, error: wanted.error };
+    if c.family == DEFAULT {
+        c.family = if channel && c.objective == search::LATENCY && source == EVERY && probes == 0 { search::SCALE } else { search::AUTO };
+    }
+    if c.family == search::SCALE && !channel {
+        report::fail(b"--architecture scale needs one u16 input and one u8 output");
+        return 2;
+    }
+    let domain = pool::domain(&b);
+    let given = source == GIVEN;
+    let some = source < EVERY && (source as u64) < domain;
+    if !some && !given && source != LABELLED && domain > (distinct::MOST as u64) {
+        report::fail(b"the function has more than 65,536 different inputs. Choose some with --samples N or --inputs FILE");
+        return 1;
+    }
+    let mut r = empty();
+    if (given || source == LABELLED) && !read_rows(&b, source == LABELLED, &mut r) { return 1; }
+    let x = drawn(&b, source, some);
+    let origin_of = if some || given || source == LABELLED { source } else { EVERY };
+    // Rows from standard input still need their outputs.
+    let mut asked = empty();
+    let rows = if given || source == LABELLED { r.count } else { x.len() / d };
+    let mut complete = (rows as u64) == domain;
+    if probes > rows {
+        report::fail(b"--probes exceeds the number of inputs to choose from");
+        return 2;
+    }
+    if source == LABELLED {
+        if !learned(&r, &c) { return 1; }
+        print_str("\"observations\":{\"sampling\":\"examples\"");
+    } else if probes > 0 {
+        let mut scaled: Vec<u64> = vec_new();
+        assert vec_try_reserve(&mut scaled, rows * d);
+        for i in 0usize..rows * d { vec_push(&mut scaled, views::ordered(signed(if given { r.x[i] } else { x[i] }))); }
+        let none: Vec<usize> = vec_new();
+        let unknown: Vec<u64> = vec_new();
+        let mut s = views::resume(&scaled, d, probes, &none, &unknown);
+        while s.next != NONE {
+            let row = s.next;
+            if given { ask(&mut asked, &r.x, row, d); } else { ask(&mut asked, &x, row, d); }
+            let end = asked.y.len();
+            let known = views::observe(&mut s, row, &asked.y[end - plane_input::OUTPUTS..end]);
+            assert known;
+        }
+        if !learned(&asked, &c) { return 1; }
+        print_str("\"observations\":{\"sampling\":\"adaptive\"");
+        viewed(&s, d, origin_of, rows);
+        complete = complete && asked.count == rows;
+    } else {
+        for i in 0usize..rows { if given { ask(&mut asked, &r.x, i, d); } else { ask(&mut asked, &x, i, d); } }
+        if !learned(&asked, &c) { return 1; }
+        print_str("\"observations\":{\"sampling\":");
+        origin(origin_of);
+    }
+    print_str(",\"exhaustive\":");
+    if complete { print_str("true}\n"); } else { print_str("false}\n"); }
+    if source == LABELLED { listed(&r, d, plane_input::OUTPUTS); } else { listed(&asked, d, plane_input::OUTPUTS); }
+    0
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut name = [0u8; 16];
+    let mut wanted = [0u8; 16];
+    let mut error = [0u8; 16];
+    let mut from = [0u8; 16];
+    let mut probes = [0u8; 16];
+    let mut extra = [0u8; 1];
+    let a = os_arg(1, &mut name);
+    let b = os_arg(2, &mut wanted);
+    let c = os_arg(3, &mut error);
+    let d = os_arg(4, &mut from);
+    let e = os_arg(5, &mut probes);
+    if a <= 0 || b <= 0 || c <= 0 || d <= 0 || e <= 0 || os_arg(6, &mut extra) != -2 {
+        report::fail(b"expected FAMILY OBJECTIVE ERROR POOL PROBES");
+        return 2;
+    }
+    let kind = family(&name[0..a as usize]);
+    let goal = objective(&wanted[0..b as usize]);
+    let limit = whole(&error[0..c as usize], MOST_ERROR);
+    let source = source(&from[0..d as usize]);
+    let count = whole(&probes[0..e as usize], views::MAX_PROBES);
+    if kind == NONE { report::fail(b"--architecture is auto, constant, scale, affine, tree, error-tree, boosted, relu or deep"); return 2; }
+    if goal == NONE { report::fail(b"--optimize is latency, accuracy or size"); return 2; }
+    if limit == NONE { report::fail(b"--max-error needs a whole number from 0 to 4,294,967,295"); return 2; }
+    if source == NONE { report::fail(b"--samples needs a whole number from 2 to 65,536"); return 2; }
+    if count == NONE || count == 1 { report::fail(b"--probes needs a whole number from 2 to 256"); return 2; }
+    let c2 = Config { family: kind, objective: goal, error: limit as i64 };
+    work(&c2, source, count)
+}

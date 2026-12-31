@@ -1,0 +1,137 @@
+; Erase term, scope and spelling from a surface derivation. Work over
+; an arbitrary relation closed under the reflected cursor rules, so
+; every recursive occurrence already carries its cursor induction fact.
+(def PsErase (-> BpRec PsTree)
+  (fn R BpRec d BiI L PaCtx m BiI i BiI j BiI x KT (R d m i j)))
+(thm PsCursorEntry
+  (Pi s ByteStream z BiI R BpRec (-> (BpRules s z R)
+    (Pi d BiI m BiI i BiI k BiI j BiI (-> (PsEntry s z d i k)
+      (BpBranch s z (R (BiS d)) m k j) (R d m i j)))))
+  (fn s ByteStream z BiI R BpRec rule (BpRules s z R)
+      d BiI m BiI i BiI k BiI j BiI entry (PsEntry s z d i k)
+      branch (BpBranch s z (R (BiS d)) m k j)
+    (entry (R d m i j)
+      (fn cap (BiLe d BpCap) rest (And (BlSkip s z i k) (BiLt k z))
+        (rest (R d m i j) (fn skip (BlSkip s z i k) live (BiLt k z)
+          (rule d m i k j cap skip live branch)))))))
+(thm PsCursorHead
+  (Pi s ByteStream z BiI K PsKeywords v BiI f BiI
+    (-> (PsHead s z K v f) (BpHead s z v f)))
+  (fn s ByteStream z BiI K PsKeywords v BiI f BiI head (PsHead s z K v f)
+      p Prop paren (-> (And (BiEq (s v) BlOpen) (BiEq v f)) p)
+      atom (-> (Pi q Prop (-> (Pi j BiI (-> (BiNe (s v) BlOpen) (BlWord s z v f j) q)) q)) p)
+    (head p paren
+      (fn look (Pi q Prop (-> (Pi j BiI n MdName
+              (-> (BiNe (s v) BlOpen) (BlWord s z v f j) (BnSlice s f j n) (PsOther K n) q)) q))
+        (atom (fn q Prop use (Pi j BiI (-> (BiNe (s v) BlOpen) (BlWord s z v f j) q))
+          (look q (fn j BiI n MdName ne (BiNe (s v) BlOpen) word (BlWord s z v f j)
+              bytes (BnSlice s f j n) other (PsOther K n) (use j ne word)))))))))
+; PsArgs is indexed by its final cursor whereas the cursor loop fixes
+; that cursor before introducing its induction predicate. Generalize
+; over the final cursor as well as the count of consumed arguments.
+(def PsCursorTail (-> ByteStream BiI BpSub BiI BiI BiI Prop)
+  (fn s ByteStream z BiI V BpSub c BiI k BiI e BiI
+    (Pi P (-> BiI BiI Prop)
+      (-> (Pi n BiI i BiI (-> (BlAccept s z i BlClose e) (BiNe n BiZ) (P n i)))
+          (Pi n BiI i BiI u BiI v BiI
+            (-> (BlReject s z i BlClose u) (BiLt n BpCap) (V BiZ u v) (P (BiS n) v) (P n i)))
+          (P c k)))))
+(thm PsCursorArgs
+  (Pi s ByteStream z BiI R BpRec d BiI L PaCtx w BiI x KT j BiI y KT
+    (-> (PsArgs s z (PsErase R) d L BiZ w x j y) (BpArgs s z (R (BiS d)) w j)))
+  (fn s ByteStream z BiI R BpRec d BiI L PaCtx w BiI x KT j BiI y KT
+      args (PsArgs s z (PsErase R) d L BiZ w x j y)
+    (let V (R (BiS d))
+    (let end (fn e BiI P (-> BiI BiI Prop)
+          (Pi n BiI i BiI (-> (BlAccept s z i BlClose e) (BiNe n BiZ) (P n i))))
+    (let next (fn P (-> BiI BiI Prop) (Pi n BiI i BiI u BiI v BiI
+          (-> (BlReject s z i BlClose u) (BiLt n BpCap) (V BiZ u v) (P (BiS n) v) (P n i))))
+      (args (fn c BiI k BiI h KT e BiI b KT (PsCursorTail s z V c k e))
+        (fn c BiI k BiI h KT e BiI close (BlAccept s z k BlClose e) ne (BiNe c BiZ)
+            P (-> BiI BiI Prop) stop (end e P) step (next P)
+          (stop c k close ne))
+        (fn c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+            miss (BlReject s z k BlClose u) cap (BiLt c BpCap) arg (V BiZ u v)
+            tail (PsCursorTail s z V (BiS c) v e)
+            P (-> BiI BiI Prop) stop (end e P) step (next P)
+          (step c k u v miss cap arg (tail P stop step)))))))))
+
+; Each surface constructor selects the corresponding reflected branch.
+; The application argument list has its own induction above.
+(thm PsCursorRules
+  (Pi s ByteStream z BiI K PsKeywords A PaLeaf R BpRec
+    (-> (PsTags K) (BpRules s z R) (PsRules s z K A (PsErase R))))
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R BpRec tags (PsTags K) rules (BpRules s z R)
+      g Prop cases (-> (PsAtom s z A (PsErase R)) (PsKey s z K (PsErase R))
+          (PsApply s z K (PsErase R)) (PsFinal s z (PsErase R))
+          (PsMore s z (PsErase R)) (PsNamed s z (PsErase R)) g)
+    (let start (PsCursorEntry s z R rules)
+      (cases
+        (fn d BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName x KT
+            entry (PsEntry s z d i k) miss (BlReject s z k BlOpen u) word (BlWord s z u a j)
+            bytes (BnSlice s a j n) leaf (A L n x)
+          (let V (R (BiS d))
+            (start d BiZ i k j entry
+              (fn p Prop atom (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                  apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                  more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                (atom u a (BiRefl BiZ) miss word)))))
+        (fn d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI x KT
+            entry (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v)
+            live (BiLt v z) ne (BiNe (s v) BlOpen) word (BlWord s z v a b)
+            bytes (BnSlice s a b n) keyword (K n tag)
+            child (R (BiS d) tag b w) close (BlAccept s z w BlClose j)
+          (let V (R (BiS d))
+            (start d BiZ i k j entry
+              (fn p Prop atom (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                  apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                  more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                (key u v a b tag w (BiRefl BiZ) open skip live ne word (tags n tag keyword) child close)))))
+        (fn d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI x KT y KT
+            entry (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v)
+            live (BiLt v z) head (PsHead s z K v f) first (R (BiS d) BiZ f w)
+            args (PsArgs s z (PsErase R) d L BiZ w x j y)
+          (let V (R (BiS d))
+            (start d BiZ i k j entry
+              (fn p Prop atom (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                  apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                  more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                (apply u v f w (BiRefl BiZ) open skip live (PsCursorHead s z K v f head) first
+                  (PsCursorArgs s z R d L w x j y args))))))
+        (fn d BiI L PaCtx i BiI k BiI u BiI j BiI x KT
+            entry (PsEntry s z d i k) domain (R (BiS d) BiZ k u)
+            skip (BlSkip s z u j) hit (BpHit s z j BlClose)
+          (let V (R (BiS d))
+            (start d BpTail i k j entry
+              (fn p Prop atom (BpAtom s z V BpTail k j p) key (BpKey s z V BpTail k j p)
+                  apply (BpApply s z V BpTail k j p) final (BpFinal s z V BpTail k j p)
+                  more (BpMore s z V BpTail k j p) named (BpNamed s z V BpTail k j p)
+                (final u (BiRefl BpTail) domain skip hit)))))
+        (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI x KT y KT
+            entry (PsEntry s z d i k) domain (R (BiS d) BiZ k u) skip (BlSkip s z u v)
+            continue (PsContinue s z m v) tail (R (BiS d) BpTail v j)
+          (let V (R (BiS d))
+            (start d m i k j entry
+              (fn p Prop atom (BpAtom s z V m k j p) key (BpKey s z V m k j p)
+                  apply (BpApply s z V m k j p) final (BpFinal s z V m k j p)
+                  more (BpMore s z V m k j p) named (BpNamed s z V m k j p)
+                (more u v domain skip continue tail)))))
+        (fn d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+            F PaCtor x KT y KT entry (PsEntry s z d i k) bind (BpBind m)
+            word (BlWord s z k a b) bytes (BnSlice s a b n)
+            domain (R (BiS d) BiZ b u) skip (BlSkip s z u v) live (BiLt v z)
+            peek (BpNext s z m v next) body (R (BiS d) next v j) kind (PaKind m F)
+          (let V (R (BiS d))
+            (start d m i k j entry
+              (fn p Prop atom (BpAtom s z V m k j p) key (BpKey s z V m k j p)
+                  apply (BpApply s z V m k j p) final (BpFinal s z V m k j p)
+                  more (BpMore s z V m k j p) named (BpNamed s z V m k j p)
+                (named a b u v next bind word domain skip live peek body)))))))))
+(thm PsCursor
+  (Pi s ByteStream z BiI K PsKeywords A PaLeaf (-> (PsTags K)
+    (Pi d BiI L PaCtx m BiI i BiI j BiI x KT
+      (-> (PsSyntax s z K A d L m i j x) (BpCall s z d m i j)))))
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf tags (PsTags K)
+      d BiI L PaCtx m BiI i BiI j BiI x KT syntax (PsSyntax s z K A d L m i j x)
+      R BpRec rules (BpRules s z R)
+    (syntax (PsErase R) (PsCursorRules s z K A R tags rules))))

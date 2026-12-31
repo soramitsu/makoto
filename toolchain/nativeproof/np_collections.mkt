@@ -1,0 +1,275 @@
+// Maps and sets that are written out: the typed empty value with all of its
+// changes. The support comes from the term alone. Two keys are different
+// only when both are values in their one form.
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::append;
+use np_prep::MAX_FACTS;
+use np_prep::MAX_VISITS;
+use np_prep::calls;
+use np_term::NO_SLOT;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::NONE;
+use ob_term::TRUE;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::num;
+use ob_term::push;
+
+const MAX_UPDATES: usize = 64;
+const MAX_LIST: usize = 256;
+
+fn scalar(c: u64, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    let s = kind(&t,c);
+    (s == INT_C && k == INT) || (s == BOOL_C && (k == BTRUE || k == BFALSE)) || (s == UNIT_C && k == UNIT)
+}
+// Each value of a carrier has one such term, so different terms are
+// different values. Nothing follows for a term outside of this form.
+fn literal(c: u64, a: u64, t: &Terms) -> bool {
+    if kind(&t,c) != LIST_C || kind(&t,a) != LIST { return scalar(c,a,&t); }
+    let own = arg(&t,a,0);
+    if arg(&t,c,0) != own || count(&t,a) > MAX_LIST+1 { return false; }
+    for i in 1usize..count(&t,a) { if !scalar(own,arg(&t,a,i),&t) { return false; } }
+    true
+}
+
+// The carriers of the keys and the values, and each key with its value. A set
+// has 0 for the values.
+struct Support { good: bool, key: u64, value: u64, entries: Vec<u64> }
+fn no_support() -> Support uses alloc { let s = Support { good: false, key: 0, value: 0, entries: vec_new() }; s }
+
+fn is_type(a: u64, t: &Terms) -> bool { kind(&t,a) == TYPE }
+
+// Add the changes of a term to an empty support. False outside of the form.
+fn read(a: u64, room: usize, s: &mut Support, t: &Terms) -> bool uses alloc {
+    if calls(&t,a,b"@Makoto.V2.Map.empty",2) {
+        if !is_type(arg(&t,a,1),&t) || !is_type(arg(&t,a,2),&t) { return false; }
+        s.key = arg(&t,arg(&t,a,1),0);
+        s.value = arg(&t,arg(&t,a,2),0);
+        return true;
+    }
+    if calls(&t,a,b"@Makoto.V2.Set.empty",1) {
+        if !is_type(arg(&t,a,1),&t) { return false; }
+        s.key = arg(&t,arg(&t,a,1),0);
+        return true;
+    }
+    let keys = calls(&t,a,b"Makoto.V2.Map.dom",1);
+    let insert = calls(&t,a,b"Makoto.V2.Map.insert",3);
+    let map = insert || calls(&t,a,b"Makoto.V2.Map.remove",2);
+    let add = calls(&t,a,b"Makoto.V2.Set.insert",2);
+    if !keys && !map && !add && !calls(&t,a,b"Makoto.V2.Set.remove",2) { return false; }
+    if room == 0 { return false; }
+    if !read(arg(&t,a,1),room-1,&mut s,&t) { return false; }
+    if keys {
+        if s.value == 0 { return false; }
+        s.value = 0;
+        let mut i = 0usize;
+        while i < s.entries.len() { s.entries[i+1] = 0; i += 2; }
+        return true;
+    }
+    let k = arg(&t,a,2);
+    if map != (s.value != 0) || !literal(s.key,k,&t) { return false; }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < s.entries.len() {
+        let key = s.entries[i];
+        let own = s.entries[i+1];
+        i += 2;
+        if key == k { continue; }
+        s.entries[n] = key;
+        s.entries[n+1] = own;
+        n += 2;
+    }
+    while s.entries.len() > n { let gone = np_map::pop(&mut s.entries); }
+    if !insert && !add { return true; }
+    let v = if insert { arg(&t,a,3) } else { 0u64 };
+    if insert { if !literal(s.value,v,&t) { return false; } }
+    push(&mut s.entries,k);
+    push(&mut s.entries,v);
+    true
+}
+fn support(a: u64, t: &Terms) -> Support uses alloc {
+    let mut s = no_support();
+    s.good = read(a,MAX_UPDATES,&mut s,&t);
+    s
+}
+fn has(s: &Support, k: u64) -> bool {
+    let mut i = 0usize;
+    while i < s.entries.len() { if s.entries[i] == k { return true; } i += 2; }
+    false
+}
+fn value_of(s: &Support, k: u64) -> u64 {
+    let mut i = 0usize;
+    while i < s.entries.len() { if s.entries[i] == k { return s.entries[i+1]; } i += 2; }
+    0
+}
+
+// The value of an observation of written-out collections, or 0.
+fn observe(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if is_op(&t,a,EQ) {
+        let x = support(left(&t,a),&t);
+        if !x.good { return 0; }
+        let y = support(right(&t,a),&t);
+        if !y.good || x.key != y.key || x.value != y.value { return 0; }
+        let mut same = x.entries.len() == y.entries.len();
+        let mut i = 0usize;
+        while i < x.entries.len() {
+            if !has(&y,x.entries[i]) { same = false; } else if value_of(&y,x.entries[i]) != x.entries[i+1] { same = false; }
+            i += 2;
+        }
+        return leaf(if same { TRUE } else { FALSE },&mut t);
+    }
+    let get = calls(&t,a,b"Makoto.V2.Map.get",2);
+    let contains = calls(&t,a,b"Makoto.V2.Set.contains",2);
+    let size = calls(&t,a,b"Makoto.V2.Set.len",1);
+    if !get && !contains && !size && !calls(&t,a,b"Makoto.V2.Set.finite",1) { return 0; }
+    let s = support(arg(&t,a,1),&t);
+    if !s.good || get != (s.value != 0) { return 0; }
+    if size { return num((s.entries.len()/2) as u64,&mut t); }
+    if !get && !contains { return leaf(TRUE,&mut t); }
+    let k = arg(&t,a,2);
+    if !literal(s.key,k,&t) { return 0; }
+    if contains { return leaf(if has(&s,k) { BTRUE } else { BFALSE },&mut t); }
+    if has(&s,k) { let v = value_of(&s,k); return call1(b"some",v,&mut t); }
+    mk1(NONE,s.value,&mut t)
+}
+
+struct Walk { visits: usize, found: usize, stopped: bool }
+
+// The body of a universal at one entry.
+fn placed(w: &mut Walk, a: u64, k: u64, key: u64, v: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    if w.visits == 0 { w.stopped = true; return 0; }
+    w.visits -= 1;
+    if kind(&t,a) == VAR {
+        let mut own = a;
+        if arg(&t,a,0) == k { own = key; } else if v != 0 && arg(&t,a,0) == v { own = value; }
+        if kind(&t,own) == LIST {
+            let n = count(&t,own)-1;
+            if w.visits < n { w.stopped = true; return 0; }
+            w.visits -= n;
+        }
+        return own;
+    }
+    let c = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(c,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = placed(&mut w,part,k,key,v,value,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(c,xs.len(),i);
+    }
+    if i == 0 { a } else { mk(c,&xs,&mut t) }
+}
+
+// The two forms that well-formed collections have: every entry of a map or
+// every member of a set satisfies the body. Outside of the support the
+// condition is false. Answer whether the universal holds.
+fn holds(r: &Rules, w: &mut Walk, a: u64, t: &mut Terms) -> bool uses alloc {
+    let k = arg(&t,a,0);
+    let kc = arg(&t,a,1);
+    let mut body = arg(&t,a,2);
+    let mut v = 0u64;
+    let mut vc = 0u64;
+    if kind(&t,body) == FORALL { if arg(&t,body,0) != k { v = arg(&t,body,0); vc = arg(&t,body,1); body = arg(&t,body,2); } }
+    if !is_op(&t,body,IMP) { return false; }
+    let guard = left(&t,body);
+    let claim = right(&t,body);
+    if !is_op(&t,guard,EQ) { return false; }
+    let from = left(&t,guard);
+    let to = right(&t,guard);
+    if v != 0 {
+        if !calls(&t,from,b"Makoto.V2.Map.get",2) || !calls(&t,to,b"some",1) { return false; }
+        if !is_var(&t,arg(&t,from,2),k) || !is_var(&t,arg(&t,to,1),v) { return false; }
+    } else {
+        if !calls(&t,from,b"Makoto.V2.Set.contains",2) || kind(&t,to) != BTRUE { return false; }
+        if !is_var(&t,arg(&t,from,2),k) { return false; }
+    }
+    let s = support(arg(&t,from,1),&t);
+    if !s.good || kc != s.key || vc != s.value { return false; }
+    let mut i = 0usize;
+    while i < s.entries.len() {
+        let x = placed(&mut w,claim,k,s.entries[i],v,s.entries[i+1],&mut t);
+        if x == 0 { return false; }
+        let mut point = new_goal(x);
+        np_compute::compute(&r,&mut point,&mut t);
+        if kind(&t,point.claim) != TRUE { return false; }
+        i += 2;
+    }
+    true
+}
+
+fn walk(r: &Rules, w: &mut Walk, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if w.visits == 0 { w.stopped = true; return 0; }
+    w.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&r,&mut w,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    let mut c = 0u64;
+    if k == FORALL { if holds(&r,&mut w,b,&mut t) { c = leaf(TRUE,&mut t); } } else { c = observe(b,&mut t); }
+    if w.stopped { return 0; }
+    if c == 0 { return b; }
+    w.found += 1;
+    if w.found > MAX_FACTS { w.stopped = true; return 0; }
+    c
+}
+
+// Only the claim changes. All premises go, which makes the goal harder.
+pub fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_FACTS { return limit(&mut g,&mut t); }
+    let mut own = np_goal::copy_goal(&g);
+    if !ob_unfold::unfold(&r.d,&mut own,&mut t) { g.why = own.why; return false; }
+    let mut w = Walk { visits: MAX_VISITS, found: 0, stopped: false };
+    let claim = walk(&r,&mut w,own.claim,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    if w.found == 0 { return fail(&mut g,b"no concrete collection observation",&mut t); }
+    let mut next = new_goal(claim);
+    append(&mut next.binders,&own.binders);
+    np_compute::compute(&r,&mut next,&mut t);
+    replace_goal(&mut g,&next);
+    np_prepare::prepare(&r.d,&mut g,&mut t)
+}
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t) }

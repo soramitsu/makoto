@@ -1,0 +1,158 @@
+// The binary digits of an unsigned OR whose upper word is a multiple of a
+// power of two, and of an AND with a mask of low bits.
+use np_num::Num;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::lit;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::DIV;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::num;
+use ob_term::push;
+
+// 2 to the power n, for n up to 64.
+pub fn power_of_two(n: u64) -> i128 {
+    if n >= 64 { return np_num::join(0,1); }
+    let one = 1u64;
+    np_num::join(one << (n as u32),0)
+}
+pub fn is_power_of_two(v: i128) -> bool {
+    if v <= 0 { return false; }
+    let x = v as% u128;
+    (x & (x-1)) == 0
+}
+fn power_in(a: u64, t: &Terms) -> Num {
+    let v = int_value(&t,a);
+    if v.good && is_power_of_two(v.v) { v } else { np_num::none() }
+}
+
+// 2 to the width of an unsigned bit operation, or 0.
+pub fn word(a: u64, f: u64, t: &Terms) -> i128 {
+    if applies(&t,a,4) != f { return 0; }
+    if kind(&t,arg(&t,a,1)) != NAT || kind(&t,arg(&t,a,2)) != BFALSE { return 0; }
+    let w = np_num::value(&t,arg(&t,a,1));
+    if !w.good || w.v < 1 || w.v > 64 { return 0; }
+    power_of_two(w.v as u64)
+}
+
+fn digit(x: u64, d: i128, radix: i128, t: &mut Terms) -> u64 uses alloc {
+    let mut v = x;
+    if d != 1 { let by_text = lit(d,&mut t); v = infix(DIV,x,by_text,&mut t); }
+    let b = lit(radix,&mut t);
+    infix(MOD,v,b,&mut t)
+}
+fn within(lo: u64, x: u64, hi: u64, t: &mut Terms) -> u64 uses alloc {
+    let p = le(lo,x,&mut t);
+    let q = lt(x,hi,&mut t);
+    and(p,q,&mut t)
+}
+
+fn masked(a: u64, width: i128, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    for side in 3usize..5 {
+        let byte = arg(&t,a,side);
+        let mask = int_value(&t,arg(&t,a,7-side));
+        if !mask.good { continue; }
+        let next = np_num::add(mask.v,1);
+        if !next.good || next.v <= 0 || next.v > width || !is_power_of_two(next.v) { continue; }
+        let radix = lit(next.v,&mut t);
+        let twice = lit(2*next.v,&mut t);
+        let zero = num(0,&mut t);
+        let rest = infix(MOD,byte,radix,&mut t);
+        push(&mut out,eq(a,rest,&mut t));
+        let below = within(zero,byte,radix,&mut t);
+        let same = eq(a,byte,&mut t);
+        push(&mut out,imp(below,same,&mut t));
+        let above = within(radix,byte,twice,&mut t);
+        let sum = infix(ADD,radix,a,&mut t);
+        let split = eq(byte,sum,&mut t);
+        push(&mut out,imp(above,split,&mut t));
+        push(&mut out,within(zero,a,radix,&mut t));
+        return;
+    }
+}
+
+fn combined(a: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    if !is_op(&t,a,MOD) { return; }
+    let b = power_in(right(&t,a),&t);
+    if !b.good { return; }
+    let mut whole = left(&t,a);
+    let mut d = 1i128;
+    if is_op(&t,whole,DIV) {
+        let n = power_in(right(&t,whole),&t);
+        if !n.good { return; }
+        d = n.v;
+        whole = left(&t,whole);
+    }
+    let width = word(whole,F_BOR,&t);
+    if width == 0 { return; }
+    for side in 3usize..5 {
+        let lo = arg(&t,whole,side);
+        let high = arg(&t,whole,7-side);
+        if !is_op(&t,high,MUL) { continue; }
+        for place in 1usize..3 {
+            let hi = arg(&t,high,place);
+            let k = power_in(arg(&t,high,3-place),&t);
+            if !k.good { continue; }
+            let v = np_num::mul(d,b.v);
+            if v.good && v.v <= k.v && v.v <= width {
+                let own = digit(lo,d,b.v,&mut t);
+                push(&mut out,eq(a,own,&mut t));
+            } else if d == k.v && k.v <= width {
+                let room = np_num::div(width,k.v).v;
+                let most = if b.v < room { b.v } else { room };
+                let zero = num(0,&mut t);
+                let scale = lit(k.v,&mut t);
+                let limit = lit(most,&mut t);
+                let low = within(zero,lo,scale,&mut t);
+                let top = within(zero,hi,limit,&mut t);
+                let both = and(low,top,&mut t);
+                let same = eq(a,hi,&mut t);
+                push(&mut out,imp(both,same,&mut t));
+            }
+        }
+    }
+}
+
+fn collect(a: u64, out: &mut Vec<u64>, room: &mut usize, t: &mut Terms) uses alloc {
+    if room == 0 || out.len() >= 24 { return; }
+    room -= 1;
+    let width = word(a,F_BAND,&t);
+    if width != 0 { masked(a,width,&mut out,&mut t); }
+    combined(a,&mut out,&mut t);
+    let k = kind(&t,a);
+    if k == APP { for i in 1usize..count(&t,a) { let x = arg(&t,a,i); collect(x,&mut out,&mut room,&mut t); } }
+    if k == INFIX { for i in 1usize..3 { let x = arg(&t,a,i); collect(x,&mut out,&mut room,&mut t); } }
+    if k == NOT || k == NEG { let x = arg(&t,a,0); collect(x,&mut out,&mut room,&mut t); }
+}
+
+// The facts about such words in a term. Some of them have a condition.
+pub fn facts(a: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut room = 512usize;
+    collect(a,&mut out,&mut room,&mut t);
+    out
+}

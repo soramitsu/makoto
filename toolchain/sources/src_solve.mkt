@@ -1,0 +1,1674 @@
+// Choose one release of every package that a root needs from a registry
+// index (kotowari/05-toolchain.md section 2.4). The search goes breadth
+// first by distance from the root, newest release first, and backs up over
+// releases whose own declarations cannot be met. A refusal names every
+// declaration involved and its route from the root.
+//
+// The state of a branch is three tables that only grow. Backing up returns
+// to an earlier length. Requirements are kept in the order they were found.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use std::byte_index::compare;
+
+// What to solve and where candidates come from.
+pub struct Task {
+    pub index: Doc, pub at: usize,
+    // {name: {version, pin}} of the starting lock
+    pub locked: Doc, pub held: usize,
+    // {pins: {name: version}, update: {name: ""}, editable: [node, ...]}
+    pub request: Doc, pub wants: usize,
+    pub root: Vec<u8>, pub range: Vec<u8>,
+    pub kind: usize, pub bounds: bool,
+    pub store: Vec<u8>, pub folder: Vec<u8>, pub online: bool,
+    // The reviewed proposal when one is applied. Nothing new is acquired.
+    pub reviewed: Vec<u8>
+}
+pub const ROOT_RANGE: usize = 0;
+pub const EDITABLE: usize = 1;
+pub const EDITABLE_UPDATE: usize = 2;
+
+// Cells of a requirement. The numbers are names in `Search.names`.
+const TO: usize = 0;
+const FROM: usize = 1;
+const KIND: usize = 2;
+const WORDS: usize = 3;
+const REGISTRY: usize = 4;
+const DEPTH: usize = 5;
+const LINE: usize = 6;
+const COLUMN: usize = 7;
+const ROW: usize = 8;
+
+const RANGE: usize = 0;
+const PATH: usize = 1;
+const PIN: usize = 2;
+// A range from another registry than the index's. No release meets it.
+const FOREIGN: usize = 3;
+
+pub struct Search {
+    names: Doc,
+    needs: Vec<usize>, need_count: usize,
+    // name, release
+    chosen: Vec<usize>, chosen_count: usize,
+    // module, owner
+    owners: Vec<usize>, owner_count: usize,
+    // name, the declaration that makes it editable
+    editable: Vec<usize>,
+    // Manifests, failures and the set of releases passed over.
+    pub docs: Doc,
+    // release, manifest
+    manifests: Vec<usize>,
+    pub passed: usize,
+    pub problem: Vec<u8>
+}
+
+// A failure is the table {kind, message, declarers, reasons, held}.
+const CONFLICT: i64 = 0;
+const INVALID: i64 = 1;
+const OTHER_REGISTRY: i64 = 2;
+// Why a release was passed over.
+pub const BYPASSED: i64 = 0;
+pub const EXCLUDED: i64 = 1;
+pub const YANKED: i64 = 2;
+const LABELS: [u8; 24] = b"bypassed excluded yanked";
+// Causes of a conflict, in the order of a report.
+const STUCK: i64 = 0;
+const REJECTED: i64 = 1;
+const REQUIREMENTS: i64 = 2;
+
+// A name's number is its node in a document of strings.
+fn id(names: &mut Doc, words: &[u8]) -> usize uses alloc {
+    let known = known_id(&names,&words);
+    if known != NONE { return known; }
+    cert_value::string(&mut names,&words)
+}
+
+fn known_id(names: &Doc, words: &[u8]) -> usize {
+    let count = cert_value::count(&names);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        if cert_value::text_is(&names,i,&words) { return i; }
+        i += 1;
+    }
+    NONE
+}
+
+fn name(s: &Search, i: usize) -> Vec<u8> uses alloc { text(&s.names,i) }
+
+fn before(s: &Search, a: usize, b: usize) -> bool uses alloc {
+    let x = name(&s,a);
+    let y = name(&s,b);
+    compare(&x,&y) < 0
+}
+
+fn put_cells(rows: &mut Vec<usize>, at: usize, value: usize) uses alloc {
+    if at < rows.len() { set(&mut rows,at,value); } else { cert_text::cell(&mut rows,value); }
+}
+
+fn set(cells: &mut [usize], at: usize, value: usize) { cells[at] = value; }
+
+fn need(s: &mut Search, to: usize, from: usize, kind: usize, words: usize, registry: usize, depth: usize, line: usize, column: usize) uses alloc {
+    let at = s.need_count*ROW;
+    put_cells(&mut s.needs,at+TO,to);
+    put_cells(&mut s.needs,at+FROM,from);
+    put_cells(&mut s.needs,at+KIND,kind);
+    put_cells(&mut s.needs,at+WORDS,words);
+    put_cells(&mut s.needs,at+REGISTRY,registry);
+    put_cells(&mut s.needs,at+DEPTH,depth);
+    put_cells(&mut s.needs,at+LINE,line);
+    put_cells(&mut s.needs,at+COLUMN,column);
+    s.need_count += 1;
+}
+
+fn cell(s: &Search, row: usize, column: usize) -> usize { s.needs[row*ROW+column] }
+
+// The least distance from the root, or NONE for a name that only an
+// operator pin or an editable declaration mentions.
+fn depth(s: &Search, n: usize) -> usize {
+    let mut least = NONE;
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n && cell(&s,i,DEPTH) < least { least = cell(&s,i,DEPTH); }
+        i += 1;
+    }
+    least
+}
+
+fn chosen(s: &Search, n: usize) -> usize {
+    let mut i = 0usize;
+    while i < s.chosen_count decreases s.chosen_count-i {
+        if s.chosen[i*2] == n { return s.chosen[i*2+1]; }
+        i += 1;
+    }
+    NONE
+}
+
+fn release_version(t: &Task, release: usize) -> Vec<u8> uses alloc {
+    text(&t.index,find(&t.index,release,b"version"))
+}
+
+fn label(t: &Task, s: &Search, n: usize) -> Vec<u8> uses alloc {
+    let words = name(&s,n);
+    let release = chosen(&s,n);
+    if release == NONE { return words; }
+    let version = release_version(&t,release);
+    fill(b"{}@{}",&words,&version,b"")
+}
+
+fn in_range(range: &[u8], version: &[u8]) -> bool uses alloc {
+    let mut r = cert_semver::range();
+    let why = cert_semver::parse(&range,&mut r);
+    if why.len() > 0 { return false; }
+    match cert_names::version(&version) { Some(v) => cert_semver::matches(&r,v), None => false, }
+}
+
+fn admits(s: &Search, row: usize, version: &[u8]) -> bool uses alloc {
+    let kind = cell(&s,row,KIND);
+    if kind == PATH { return true; }
+    if kind == FOREIGN { return false; }
+    let words = name(&s,cell(&s,row,WORDS));
+    if kind == PIN { return compare(&words,&version) == 0; }
+    in_range(&words,&version)
+}
+
+fn fits(s: &Search, n: usize, version: &[u8]) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n && !admits(&s,i,&version) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn foreign(s: &Search, n: usize) -> bool {
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n && cell(&s,i,KIND) == FOREIGN { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Pairs of an ancestor and its next hop toward `n`, nearest first. One walk
+// gives short routes and finds cycles across shared dependencies.
+fn ancestors(s: &Search, n: usize) -> Vec<usize> uses alloc {
+    let mut toward: Vec<usize> = vec_new();
+    cert_text::cell(&mut toward,n);
+    cert_text::cell(&mut toward,NONE);
+    let mut at = 0usize;
+    while at < toward.len() {
+        let child = toward[at];
+        let mut i = 0usize;
+        while i < s.need_count decreases s.need_count-i {
+            let parent = cell(&s,i,FROM);
+            if cell(&s,i,TO) == child && parent != NONE && hop(&toward,parent) == NONE {
+                cert_text::cell(&mut toward,parent);
+                cert_text::cell(&mut toward,child);
+            }
+            i += 1;
+        }
+        at += 2;
+    }
+    toward
+}
+
+fn hop(toward: &[usize], n: usize) -> usize {
+    let mut i = 0usize;
+    while i < toward.len() decreases toward.len()-i {
+        if toward[i] == n { return i; }
+        i += 2;
+    }
+    NONE
+}
+
+// The route `start -> ... -> n` for the walk from n.
+fn route(t: &Task, s: &Search, toward: &[usize], start: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = start;
+    while at != NONE {
+        let words = label(&t,&s,at);
+        if out.len() > 0 { put(&mut out,b" -> "); }
+        put(&mut out,&words);
+        let i = hop(&toward,at);
+        assert i != NONE;
+        at = toward[i+1];
+    }
+    out
+}
+
+fn put_quoted_member(out: &mut Vec<u8>, before_: &[u8], words: &[u8]) uses alloc {
+    put(&mut out,&before_);
+    src_object::quoted(&mut out,&words);
+}
+
+// One requirement in words with its route from the root. With `registry`
+// the declaration's place and the registry of every range are added.
+// Nothing for a request that has no declaration to show.
+fn describe(t: &Task, s: &Search, row: usize, registry: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let to = name(&s,cell(&s,row,TO));
+    let words = name(&s,cell(&s,row,WORDS));
+    let index = text(&t.index,find(&t.index,t.at,b"registry"));
+    let kind = cell(&s,row,KIND);
+    let from = cell(&s,row,FROM);
+    if from == NONE {
+        if kind == RANGE {
+            let line = fill(b"requested root {} {}",&to,&words,b"");
+            put(&mut out,&line);
+            if registry { put_quoted_member(&mut out,b" from registry ",&index); }
+        } else if kind == PIN {
+            let line = fill(b"operator --pin {}={}",&to,&words,b"");
+            put(&mut out,&line);
+        }
+        return out;
+    }
+    let walk = ancestors(&s,from);
+    let start = known_id(&s.names,&t.root);
+    let path = route(&t,&s,&walk,start);
+    let parent = name(&s,from);
+    let line = fill(b"{}: {}/Kamotsu.toml",&path,&parent,b"");
+    put(&mut out,&line);
+    if registry && cell(&s,row,LINE) != NONE {
+        byte(&mut out,58);
+        cert_text::number(&mut out,cell(&s,row,LINE) as u64);
+        byte(&mut out,58);
+        cert_text::number(&mut out,cell(&s,row,COLUMN) as u64);
+    }
+    let field = fill(b" [dependencies.{}] requires ",&to,b"",b"");
+    put(&mut out,&field);
+    if kind == PATH { put_quoted_member(&mut out,b"path ",&words); return out; }
+    put_quoted_member(&mut out,b"version ",&words);
+    if kind == FOREIGN {
+        let other = name(&s,cell(&s,row,REGISTRY));
+        put_quoted_member(&mut out,b" from registry ",&other);
+    } else if registry { put_quoted_member(&mut out,b" from registry ",&index); }
+    out
+}
+
+fn joined(d: &Doc, list: usize, between: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut n = first(&d,list);
+    while n != NONE {
+        let line = text(&d,n);
+        if n != first(&d,list) { put(&mut out,&between); }
+        put(&mut out,&line);
+        n = next(&d,n);
+    }
+    out
+}
+
+// The sorted requests for a name that a version does not satisfy.
+fn excluding(t: &Task, s: &Search, n: usize, version: &[u8], lines: &mut Doc) -> usize uses alloc {
+    let list = cert_value::array(&mut lines);
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n && !admits(&s,i,&version) {
+            let line = describe(&t,&s,i,false);
+            if line.len() > 0 { cert_value::push_text(&mut lines,list,&line); }
+        }
+        i += 1;
+    }
+    cert_value::sort_texts(&mut lines,list);
+    list
+}
+
+// Every request for a name, indented, in order of its text.
+fn requests(t: &Task, s: &Search, n: usize, registry: bool) -> Vec<u8> uses alloc {
+    let mut lines = cert_value::new();
+    let list = cert_value::array(&mut lines);
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n {
+            let line = describe(&t,&s,i,registry);
+            if line.len() > 0 {
+                let shown = fill(b"  {}",&line,b"",b"");
+                cert_value::push_text(&mut lines,list,&shown);
+            }
+        }
+        i += 1;
+    }
+    cert_value::sort_texts(&mut lines,list);
+    joined(&lines,list,b"\n")
+}
+
+fn explain(t: &Task, s: &Search, n: usize, eligible: &[usize], problem: &[u8]) -> Vec<u8> uses alloc {
+    let mut versions: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < eligible.len() decreases eligible.len()-i {
+        let version = release_version(&t,eligible[i]);
+        if i > 0 { put(&mut versions,b", "); }
+        put(&mut versions,&version);
+        i += 1;
+    }
+    let reasons = requests(&t,&s,n,false);
+    fill(b"{}; eligible versions: [{}]\n{}",&problem,&versions,&reasons)
+}
+
+fn locked(t: &Task, words: &[u8]) -> usize { find(&t.locked,t.held,&words) }
+
+fn locked_version(t: &Task, words: &[u8]) -> Vec<u8> uses alloc {
+    text(&t.locked,find(&t.locked,locked(&t,&words),b"version"))
+}
+
+fn is_root(t: &Task, words: &[u8]) -> bool { compare(&words,&t.root) == 0 }
+
+fn is_target(t: &Task, words: &[u8]) -> bool {
+    find(&t.request,find(&t.request,t.wants,b"update"),&words) != NONE
+}
+
+// A lock entry that this update does not release. In a bounds case that is
+// only the root of a pinned lock.
+fn is_held(t: &Task, words: &[u8]) -> bool {
+    if locked(&t,&words) == NONE { return false; }
+    if t.bounds { is_root(&t,&words) } else { !is_target(&t,&words) }
+}
+
+// Reached by a path declaration, with no range from the root and no
+// operator pin.
+fn path_only(t: &Task, s: &Search, n: usize) -> bool {
+    let root = known_id(&s.names,&t.root);
+    let mut path = false;
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        if cell(&s,i,TO) == n {
+            let kind = cell(&s,i,KIND);
+            if kind == PIN || (kind != PATH && cell(&s,i,FROM) == root) { return false; }
+            if kind == PATH { path = true; }
+        }
+        i += 1;
+    }
+    path
+}
+
+// A bounds case holds the starting binding of a package that only a path
+// declaration reaches, even when that declaration appears later.
+fn path_held(t: &Task, s: &Search, n: usize) -> bool uses alloc {
+    if !t.bounds { return false; }
+    let words = name(&s,n);
+    !is_root(&t,&words) && locked(&t,&words) != NONE && path_only(&t,&s,n)
+}
+
+fn unbound(t: &Task, s: &Search, n: usize) -> bool uses alloc {
+    let words = name(&s,n);
+    if is_root(&t,&words) || is_held(&t,&words) || path_held(&t,&s,n) { return false; }
+    path_only(&t,&s,n)
+}
+
+fn is_locked_release(t: &Task, entry: usize, release: usize) -> bool {
+    cert_value::compare_text(&t.locked,find(&t.locked,entry,b"version"),&t.index,find(&t.index,release,b"version")) == 0
+        && src_index::same_pin(&t.locked,find(&t.locked,entry,b"pin"),&t.index,find(&t.index,release,b"pin"))
+}
+
+// The releases that may be tried, newest first. `ok` is false when the
+// index no longer has the reviewed pin.
+struct Choice { ok: bool, releases: Vec<usize> }
+
+fn candidates(t: &Task, s: &Search, n: usize, unbound_: bool) -> Choice uses alloc {
+    let words = name(&s,n);
+    let mut c = Choice { ok: true, releases: vec_new() };
+    let list = src_index::releases(&t.index,t.at,&words);
+    let entry = locked(&t,&words);
+    let starting = entry != NONE && (!t.bounds || is_held(&t,&words) || path_held(&t,&s,n));
+    let target = is_target(&t,&words);
+    let mut found = false;
+    let mut r = if list == NONE { NONE } else { first(&t.index,list) };
+    while r != NONE {
+        let yanked = src_index::yanked(&t.index,r);
+        let same = entry != NONE && is_locked_release(&t,entry,r);
+        if same { found = true; }
+        let mut keep = !yanked;
+        if !starting { if t.bounds && same { keep = true; } }
+        else {
+            let version = cert_value::compare_text(&t.locked,find(&t.locked,entry,b"version"),&t.index,find(&t.index,r,b"version")) == 0;
+            if target { keep = !yanked || (!unbound_ && version); } else { keep = version; }
+        }
+        if keep { cert_text::cell(&mut c.releases,r); }
+        r = next(&t.index,r);
+    }
+    if starting && !found { c.ok = false; }
+    c
+}
+
+fn lost_pin(t: &Task, s: &Search, n: usize) -> Vec<u8> uses alloc {
+    let words = name(&s,n);
+    let version = locked_version(&t,&words);
+    fill(b"registry index lacks the reviewed Git pin for {}@{}",&words,&version,b"")
+}
+
+// Derived order of two values: members in turn, then length.
+fn order(d: &Doc, a: usize, b: usize, fuel: usize) -> i32 decreases fuel {
+    assert fuel > 0;
+    let k = cert_value::kind(&d,a);
+    if k == cert_value::STRING { return cert_value::compare_text(&d,a,&d,b); }
+    if k == cert_value::INTEGER {
+        if cert_value::value(&d,a) == cert_value::value(&d,b) { return 0; }
+        return if cert_value::value(&d,a) < cert_value::value(&d,b) { -1i32 } else { 1i32 };
+    }
+    let mut x = first(&d,a);
+    let mut y = first(&d,b);
+    while x != NONE && y != NONE {
+        let o = order(&d,x,y,fuel-1);
+        if o != 0 { return o; }
+        x = next(&d,x);
+        y = next(&d,y);
+    }
+    if x == NONE && y == NONE { return 0; }
+    if x == NONE { -1 } else { 1 }
+}
+
+const DEEP: usize = 16;
+
+// Add a detached value to an ordered set unless it is already there.
+fn insert(d: &mut Doc, set: usize, value: usize) {
+    let mut at = first(&d,set);
+    while at != NONE && order(&d,at,value,DEEP) < 0 { at = next(&d,at); }
+    if at != NONE && order(&d,at,value,DEEP) == 0 { return; }
+    if at == NONE { cert_value::push(&mut d,set,value); return; }
+    // The later elements follow the new one.
+    let mut count = 0usize;
+    let mut i = at;
+    while i != NONE { count += 1; i = next(&d,i); }
+    cert_value::push(&mut d,set,value);
+    while count > 0 decreases count {
+        let after = next(&d,at);
+        cert_value::remove(&mut d,set,at);
+        cert_value::push(&mut d,set,at);
+        at = after;
+        count -= 1;
+    }
+}
+
+fn copy(d: &mut Doc, n: usize, fuel: usize) -> usize uses alloc decreases fuel {
+    assert fuel > 0;
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::STRING { let words = text(&d,n); return cert_value::string(&mut d,&words); }
+    if k == cert_value::INTEGER { let v = cert_value::value(&d,n); return cert_value::integer(&mut d,v); }
+    let made = if k == cert_value::TABLE { cert_value::table(&mut d) } else { cert_value::array(&mut d) };
+    let mut c = first(&d,n);
+    while c != NONE {
+        let child = copy(&mut d,c,fuel-1);
+        if k == cert_value::TABLE { let words = key(&d,c); cert_value::member(&mut d,made,&words,child); }
+        else { cert_value::push(&mut d,made,child); }
+        c = next(&d,c);
+    }
+    made
+}
+
+fn merge(d: &mut Doc, set: usize, from: usize) uses alloc {
+    let mut n = first(&d,from);
+    while n != NONE {
+        let value = copy(&mut d,n,DEEP);
+        insert(&mut d,set,value);
+        n = next(&d,n);
+    }
+}
+
+// {name, version, reason, kind, held}
+fn bypass(d: &mut Doc, words: &[u8], version: &[u8], reason: &[u8], kind: i64) -> usize uses alloc {
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"name",&words);
+    cert_value::put_text(&mut d,n,b"version",&version);
+    cert_value::put_text(&mut d,n,b"reason",&reason);
+    cert_value::put_integer(&mut d,n,b"kind",kind);
+    cert_value::put_array(&mut d,n,b"held");
+    n
+}
+
+fn failure(d: &mut Doc, kind: i64, message: &[u8]) -> usize uses alloc {
+    let n = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,n,b"kind",kind);
+    cert_value::put_text(&mut d,n,b"message",&message);
+    cert_value::put_array(&mut d,n,b"declarers");
+    cert_value::put_array(&mut d,n,b"reasons");
+    cert_value::put_array(&mut d,n,b"held");
+    n
+}
+
+fn cause(d: &mut Doc, failure_: usize, rank: i64, message: &[u8]) uses alloc {
+    let n = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,n,b"rank",rank);
+    cert_value::put_text(&mut d,n,b"message",&message);
+    let set = find(&d,failure_,b"reasons");
+    insert(&mut d,set,n);
+}
+
+fn rejected_cause(d: &mut Doc, failure_: usize, words: &[u8], version: &[u8], reason: &[u8]) uses alloc {
+    let n = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,n,b"rank",REJECTED);
+    let b = bypass(&mut d,&words,&version,&reason,BYPASSED);
+    cert_value::member(&mut d,n,b"bypass",b);
+    let set = find(&d,failure_,b"reasons");
+    insert(&mut d,set,n);
+}
+
+fn reject(t: &Task, s: &mut Search, n: usize, release: usize, reason: &[u8]) -> usize uses alloc {
+    let words = name(&s,n);
+    let version = release_version(&t,release);
+    let f = failure(&mut s.docs,CONFLICT,b"");
+    rejected_cause(&mut s.docs,f,&words,&version,&reason);
+    f
+}
+
+// `name@version: reason`
+fn shown(d: &Doc, b: usize) -> Vec<u8> uses alloc {
+    let words = text(&d,find(&d,b,b"name"));
+    let version = text(&d,find(&d,b,b"version"));
+    let reason = text(&d,find(&d,b,b"reason"));
+    fill(b"{}@{}: {}",&words,&version,&reason)
+}
+
+pub fn kind_label(d: &Doc, b: usize) -> Vec<u8> uses alloc {
+    cert_text::word(&LABELS,cert_value::value(&d,find(&d,b,b"kind")) as usize)
+}
+
+fn refusal(d: &Doc, b: usize) -> Vec<u8> uses alloc {
+    let words = shown(&d,b);
+    if cert_value::value(&d,find(&d,b,b"kind")) == BYPASSED { return fill(b"rejected {}",&words,b"",b""); }
+    let label = kind_label(&d,b);
+    fill(b"{} {}",&label,&words,b"")
+}
+
+fn cause_message(d: &Doc, c: usize) -> Vec<u8> uses alloc {
+    if cert_value::value(&d,find(&d,c,b"rank")) == REJECTED { return refusal(&d,find(&d,c,b"bypass")); }
+    text(&d,find(&d,c,b"message"))
+}
+
+fn put_flat(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let mut start = 0usize;
+    let mut lines = 0usize;
+    let mut i = 0usize;
+    while i <= words.len() decreases words.len()+1-i {
+        if i == words.len() || words[i] == 10 {
+            if i < words.len() || start < i {
+                let mut a = start;
+                let mut b = i;
+                while a < b && words[a] <= 32 decreases b-a { a += 1; }
+                while b > a && words[b-1] <= 32 decreases b { b -= 1; }
+                if lines > 0 { byte(&mut out,32); }
+                put(&mut out,&words[a..b]);
+                lines += 1;
+            }
+            start = i+1;
+        }
+        i += 1;
+    }
+}
+
+fn bypass_reason(d: &Doc, failure_: usize, words: &[u8], version: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let set = find(&d,failure_,b"reasons");
+    let mut c = first(&d,set);
+    while c != NONE {
+        if c != first(&d,set) { put(&mut out,b" / "); }
+        let b = find(&d,c,b"bypass");
+        if b != NONE && cert_value::text_is(&d,find(&d,b,b"name"),&words) && cert_value::text_is(&d,find(&d,b,b"version"),&version) {
+            let reason = text(&d,find(&d,b,b"reason"));
+            put(&mut out,&reason);
+        } else {
+            let message = cause_message(&d,c);
+            put_flat(&mut out,&message);
+        }
+        c = next(&d,c);
+    }
+    out
+}
+
+fn conflict(t: &Task, s: &mut Search, n: usize, eligible: &[usize]) -> usize uses alloc {
+    let words = name(&s,n);
+    let releases = src_index::releases(&t.index,t.at,&words);
+    let mut offered = false;
+    let mut r = if releases == NONE { NONE } else { first(&t.index,releases) };
+    while r != NONE {
+        let version = release_version(&t,r);
+        if !src_index::yanked(&t.index,r) && fits(&s,n,&version) { offered = true; }
+        r = next(&t.index,r);
+    }
+    let mut possible = false;
+    let mut i = 0usize;
+    while i < eligible.len() decreases eligible.len()-i {
+        let version = release_version(&t,eligible[i]);
+        if fits(&s,n,&version) { possible = true; }
+        i += 1;
+    }
+    // Name the lock only when another release would meet the requests.
+    let is_blocked = is_held(&t,&words) && !possible && offered;
+    let mut head: Vec<u8> = vec_new();
+    let selected = chosen(&s,n);
+    if selected != NONE {
+        let version = release_version(&t,selected);
+        let line = fill(b"selected {}@{} conflicts with the accumulated requirements",&words,&version,b"");
+        put(&mut head,&line);
+    } else {
+        let line = fill(b"no compatible registry version of {}",&words,b"",b"");
+        put(&mut head,&line);
+    }
+    let mut message = explain(&t,&s,n,&eligible,&head);
+    let f = failure(&mut s.docs,CONFLICT,b"");
+    if path_held(&t,&s,n) {
+        let version = locked_version(&t,&words);
+        let line = fill(b"\n  a path declaration reaches {} and neither a root range nor a pin does, so this case holds its starting binding {}; pass --pin {}=VERSION to choose another release",&words,&version,&words);
+        put(&mut message,&line);
+    }
+    if is_blocked {
+        let version = locked_version(&t,&words);
+        let line = fill(b"\n  {} is held at {} by the starting lock; changing it requires naming {} in the update",&words,&version,&words);
+        put(&mut message,&line);
+        let mut lines = cert_value::new();
+        let list = excluding(&t,&s,n,&version,&mut lines);
+        let h = held_entry(&mut s.docs,&words,&version);
+        let copied = cert_value::graft(&mut s.docs,&lines,list);
+        cert_value::member(&mut s.docs,h,b"declarations",copied);
+        let set = find(&s.docs,f,b"held");
+        insert(&mut s.docs,set,h);
+    }
+    cause(&mut s.docs,f,REQUIREMENTS,&message);
+    f
+}
+
+fn held_entry(d: &mut Doc, words: &[u8], version: &[u8]) -> usize uses alloc {
+    let h = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,h,b"package",&words);
+    cert_value::put_text(&mut d,h,b"version",&version);
+    h
+}
+
+// Put a line in its place among the texts of an array, repeated or not.
+fn add_line(d: &mut Doc, list: usize, line: &[u8]) uses alloc { cert_value::push_text(&mut d,list,&line); }
+
+// The held releases whose declarations alone exclude a newer release of an
+// update target, when the index offers each of them in another release. An
+// empty set when naming them would not admit it.
+fn range_block(t: &Task, s: &mut Search, n: usize, version: &[u8]) -> usize uses alloc {
+    let none = cert_value::array(&mut s.docs);
+    let set = cert_value::array(&mut s.docs);
+    let mut i = 0usize;
+    while i < s.need_count {
+        if cell(&s,i,TO) == n && !admits(&s,i,&version) {
+            let from = cell(&s,i,FROM);
+            if from == NONE { return none; }
+            let parent = name(&s,from);
+            if is_root(&t,&parent) || !is_held(&t,&parent) { return none; }
+            let at = locked_version(&t,&parent);
+            let list = src_index::releases(&t.index,t.at,&parent);
+            let mut offered = false;
+            let mut r = if list == NONE { NONE } else { first(&t.index,list) };
+            while r != NONE {
+                if !src_index::yanked(&t.index,r) && !cert_value::text_is(&t.index,find(&t.index,r,b"version"),&at) { offered = true; }
+                r = next(&t.index,r);
+            }
+            if !offered { return none; }
+            let line = describe(&t,&s,i,false);
+            let mut h = first(&s.docs,set);
+            while h != NONE && !cert_value::text_is(&s.docs,find(&s.docs,h,b"package"),&parent) { h = next(&s.docs,h); }
+            if h == NONE {
+                h = held_entry(&mut s.docs,&parent,&at);
+                cert_value::put_array(&mut s.docs,h,b"declarations");
+                insert(&mut s.docs,set,h);
+            }
+            if line.len() > 0 { let lines = find(&s.docs,h,b"declarations"); add_line(&mut s.docs,lines,&line); }
+        }
+        i += 1;
+    }
+    set
+}
+
+fn is_empty(d: &Doc, list: usize) -> bool { cert_value::size(&d,list) == 0 }
+
+// The refusal of an update whose target could only stay where it is.
+// `blocked` lists [version, held] pairs.
+fn stuck(s: &Search, words: &[u8], version: &[u8], blocked: usize) -> Vec<u8> uses alloc {
+    let mut out = fill(b"update target {} can only stay at {} while the starting lock holds its other releases",&words,&version,b"");
+    let mut names = cert_value::new();
+    let set = cert_value::array(&mut names);
+    let mut b = first(&s.docs,blocked);
+    while b != NONE {
+        let release = text(&s.docs,first(&s.docs,b));
+        let mut h = first(&s.docs,next(&s.docs,first(&s.docs,b)));
+        while h != NONE {
+            let package = text(&s.docs,find(&s.docs,h,b"package"));
+            let at = text(&s.docs,find(&s.docs,h,b"version"));
+            let line = fill(b"\n  {}@{} is not taken: held ",&words,&release,b"");
+            let rest = fill(b"{}@{} would have to move",&package,&at,b"");
+            put(&mut out,&line);
+            put(&mut out,&rest);
+            let mut l = first(&s.docs,find(&s.docs,h,b"declarations"));
+            while l != NONE {
+                let declaration = text(&s.docs,l);
+                put(&mut out,b"\n    ");
+                put(&mut out,&declaration);
+                l = next(&s.docs,l);
+            }
+            let entry = cert_value::string(&mut names,&package);
+            insert(&mut names,set,entry);
+            h = next(&s.docs,h);
+        }
+        b = next(&s.docs,b);
+    }
+    let all = joined(&names,set,b", ");
+    let last = fill(b"\n  name {} in the update as well",&all,b"",b"");
+    put(&mut out,&last);
+    out
+}
+
+// Names of all rows once each, in byte order, for loops over the sorted map
+// of requirements.
+fn sorted_names(s: &Search) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < s.need_count decreases s.need_count-i {
+        let n = cell(&s,i,TO);
+        let mut j = 0usize;
+        while j < out.len() && before(&s,out[j],n) decreases out.len()-j { j += 1; }
+        if j == out.len() { cert_text::cell(&mut out,n); }
+        else if out[j] != n {
+            cert_text::cell(&mut out,n);
+            let mut k = out.len()-1;
+            while k > j decreases k { out[k] = out[k-1]; k -= 1; }
+            out[j] = n;
+        }
+        i += 1;
+    }
+    out
+}
+
+// Requests for another registry cannot be met. The report lists every
+// request for each such package. A failure, or NONE.
+fn other_registry(t: &Task, s: &mut Search) -> usize uses alloc {
+    let registry = text(&t.index,find(&t.index,t.at,b"registry"));
+    let quoted = src_object::quote(&registry);
+    let mut message: Vec<u8> = vec_new();
+    let mut fixed = false;
+    let declarers = cert_value::array(&mut s.docs);
+    let names = sorted_names(&s);
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let n = names[i];
+        if foreign(&s,n) {
+            let words = name(&s,n);
+            let lines = requests(&t,&s,n,true);
+            let section = fill(b"conflicting registries for {}: the supplied index is registry {}\n{}",&words,&quoted,&lines);
+            if message.len() > 0 { byte(&mut message,10); }
+            put(&mut message,&section);
+            let mut r = 0usize;
+            while r < s.need_count {
+                let from = cell(&s,r,FROM);
+                if cell(&s,r,TO) == n && cell(&s,r,KIND) == FOREIGN && from != NONE {
+                    let parent = name(&s,from);
+                    if is_root(&t,&parent) || is_held(&t,&parent) { fixed = true; }
+                    let version = release_version(&t,chosen(&s,from));
+                    let pair = cert_value::array(&mut s.docs);
+                    cert_value::push_text(&mut s.docs,pair,&parent);
+                    cert_value::push_text(&mut s.docs,pair,&version);
+                    insert(&mut s.docs,declarers,pair);
+                }
+                r += 1;
+            }
+        }
+        i += 1;
+    }
+    if message.len() == 0 { return NONE; }
+    if fixed {
+        let line = fill(b"\n  a root resolves against one index: declarations of the root and of held releases must name registry {}",&quoted,b"",b"");
+        put(&mut message,&line);
+        return failure(&mut s.docs,INVALID,&message);
+    }
+    let f = failure(&mut s.docs,OTHER_REGISTRY,&message);
+    let set = find(&s.docs,f,b"declarers");
+    merge(&mut s.docs,set,declarers);
+    let mut d = first(&s.docs,declarers);
+    while d != NONE {
+        let words = text(&s.docs,first(&s.docs,d));
+        let version = text(&s.docs,next(&s.docs,first(&s.docs,d)));
+        rejected_cause(&mut s.docs,f,&words,&version,&message);
+        d = next(&s.docs,d);
+    }
+    f
+}
+
+// Where a manifest declares a dependency, from the text the digest covers.
+fn place_lines(m: &mut Doc, manifest: usize, source: &[u8]) uses alloc {
+    let mut files = diag::sources();
+    let file = diag::add_source(&mut files,b"Kamotsu.toml",&source);
+    let lines = cert_value::put_array(&mut m,manifest,b"places");
+    // The search goes by name, whatever the order in the manifest.
+    let declared = find(&m,manifest,b"dependencies");
+    src_strict::sort_names(&mut m,declared);
+    let mut d = first(&m,declared);
+    while d != NONE {
+        let at = diag::position(&files,file,cert_value::get(&m,d,cert_value::KEY_LO));
+        let pair = cert_value::array(&mut m);
+        cert_value::push(&mut m,lines,pair);
+        let line = cert_value::integer(&mut m,at.line as i64);
+        cert_value::push(&mut m,pair,line);
+        let column = cert_value::integer(&mut m,at.column as i64);
+        cert_value::push(&mut m,pair,column);
+        d = next(&m,d);
+    }
+}
+
+// The modules that the sources of a binary package define.
+fn put_modules(m: &mut Doc, manifest: usize, o: &src_object::Object) uses alloc {
+    let list = cert_value::put_array(&mut m,manifest,b"modules");
+    let count = src_object::files(&o);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let path = src_object::name(&o,i);
+        let module = src_graph::source_module(&path);
+        if module.len() > 0 && !cert_value::has_text(&m,list,&module) { cert_value::push_text(&mut m,list,&module); }
+        i += 1;
+    }
+    cert_value::sort_texts(&mut m,list);
+}
+
+// The checked manifest of a release, read once. NONE after a refusal.
+fn manifest(t: &Task, s: &mut Search, n: usize, release: usize, why: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut i = 0usize;
+    while i < s.manifests.len() decreases s.manifests.len()-i {
+        if s.manifests[i] == release { return s.manifests[i+1]; }
+        i += 2;
+    }
+    let words = name(&s,n);
+    let pin = src_lock::pin(&t.index,find(&t.index,release,b"pin"));
+    let object = src_object::below(&t.store,&pin.sha256);
+    if t.reviewed.len() > 0 && !host::present(&object) {
+        let head = fill(b"cannot apply reviewed proposal {}: {} at {}",&t.reviewed,&words,&pin.revision);
+        put(&mut why,&head);
+        put(&mut why,b" is not in the object store, so the inputs differ from its preview; run --preview again");
+        return NONE;
+    }
+    if t.kind != ROOT_RANGE {
+        let ready = src_graph::ensure_store(&t.store,&mut why);
+        if !ready { return NONE; }
+    }
+    let checkout = src_object::below(&t.folder,&words);
+    let entry = locked(&t,&words);
+    let reviewed = entry != NONE && src_index::same_pin(&t.locked,find(&t.locked,entry,b"pin"),&t.index,find(&t.index,release,b"pin"));
+    let mut found = 0usize;
+    if reviewed {
+        let o = src_git::fetch(&t.store,&words,&pin,&checkout,t.online,&mut why);
+        if !o.good { return NONE; }
+        found = keep(&t,&mut s,&words,&o,&mut why);
+    } else {
+        let o = src_git::fetch_new(&t.store,&words,&pin,&checkout,t.online,&mut why);
+        if !o.good { return NONE; }
+        found = keep(&t,&mut s,&words,&o,&mut why);
+    }
+    if found == NONE { return NONE; }
+    cert_text::cell(&mut s.manifests,release);
+    cert_text::cell(&mut s.manifests,found);
+    found
+}
+
+fn keep(t: &Task, s: &mut Search, words: &[u8], o: &src_object::Object, why: &mut Vec<u8>) -> usize uses alloc {
+    let m = src_object::manifest(&o,&words,&mut s.docs,&mut why);
+    if m == NONE { return NONE; }
+    match src_object::find(&o,b"Kamotsu.toml") {
+        Some(row) => { let source = src_object::contents(&o,row); place_lines(&mut s.docs,m,&source); },
+        None => {},
+    }
+    let library = cert_value::kind(&s.docs,find(&s.docs,m,b"library")) != cert_value::NULL;
+    if !library && t.kind == ROOT_RANGE && is_root(&t,&words) { put_modules(&mut s.docs,m,&o); }
+    m
+}
+
+fn editable_claim(s: &Search, n: usize) -> usize {
+    let mut i = 0usize;
+    while i < s.editable.len() decreases s.editable.len()-i {
+        if s.editable[i] == n { return s.editable[i+1]; }
+        i += 2;
+    }
+    NONE
+}
+
+fn owner(s: &Search, module: usize) -> usize {
+    let mut i = 0usize;
+    while i < s.owner_count decreases s.owner_count-i {
+        if s.owners[i*2] == module { return s.owners[i*2+1]; }
+        i += 1;
+    }
+    NONE
+}
+
+fn own(s: &mut Search, module: usize, package: usize) uses alloc {
+    let at = s.owner_count*2;
+    put_cells(&mut s.owners,at,module);
+    put_cells(&mut s.owners,at+1,package);
+    s.owner_count += 1;
+}
+
+// Merge a selected manifest's declarations: registry requests, then paths,
+// each by name. What is wrong with one of them, or nothing.
+fn expand(t: &Task, s: &mut Search, n: usize, m: usize) -> Vec<u8> uses alloc {
+    let above = ancestors(&s,n);
+    let distance = depth(&s,n)+1;
+    let registry = text(&t.index,find(&t.index,t.at,b"registry"));
+    let mut round = 0usize;
+    while round < 2 decreases 2-round {
+        let mut place = first(&s.docs,find(&s.docs,m,b"places"));
+        let mut d = first(&s.docs,find(&s.docs,m,b"dependencies"));
+        while d != NONE {
+            let path = find(&s.docs,d,b"path");
+            if (path == NONE) == (round == 0) {
+                let words = key(&s.docs,d);
+                let to = id(&mut s.names,&words);
+                let mut kind = PATH;
+                let mut request = 0usize;
+                let mut other = NONE;
+                if path == NONE {
+                    let range = text(&s.docs,find(&s.docs,d,b"version"));
+                    let from = text(&s.docs,find(&s.docs,d,b"registry"));
+                    request = id(&mut s.names,&range);
+                    if compare(&from,&registry) == 0 {
+                        kind = RANGE;
+                        let mut r = cert_semver::range();
+                        let why = cert_semver::parse(&range,&mut r);
+                        if why.len() > 0 { return why; }
+                    } else { kind = FOREIGN; other = id(&mut s.names,&from); }
+                } else {
+                    let dir = text(&s.docs,path);
+                    request = id(&mut s.names,&dir);
+                    let own_name = name(&s,n);
+                    let why = src_graph::sibling_problem(&own_name,&words,&dir);
+                    if why.len() > 0 {
+                        let version = text(&s.docs,find(&s.docs,m,b"version"));
+                        let head = fill(b"{}@{} Kamotsu.toml [dependencies.{}] path ",&own_name,&version,&words);
+                        let shown_dir = src_object::quote(&dir);
+                        return fill(b"{}{}: {}",&head,&shown_dir,&why);
+                    }
+                }
+                if hop(&above,to) != NONE {
+                    let cycle = route(&t,&s,&above,to);
+                    return fill(b"registry dependency cycle: {} -> {}",&cycle,&words,b"");
+                }
+                let line = cert_value::value(&s.docs,first(&s.docs,place)) as usize;
+                let column = cert_value::value(&s.docs,next(&s.docs,first(&s.docs,place))) as usize;
+                need(&mut s,to,n,kind,request,other,distance,line,column);
+            }
+            d = next(&s.docs,d);
+            place = next(&s.docs,place);
+        }
+        round += 1;
+    }
+    cert_text::copy(b"")
+}
+
+fn invalid(s: &mut Search, pending: usize, reason: &[u8]) -> usize uses alloc {
+    if pending == NONE { return failure(&mut s.docs,INVALID,&reason); }
+    let refusal_ = text(&s.docs,find(&s.docs,pending,b"message"));
+    let both = fill(b"{}\n{}",&refusal_,&reason,b"");
+    failure(&mut s.docs,INVALID,&both)
+}
+
+// Take one release and go on. NONE when the whole selection is complete.
+fn choose(t: &Task, s: &mut Search, n: usize, release: usize, pending: usize, fuel: usize) -> usize uses alloc,env,fs,time decreases fuel {
+    assert fuel > 0;
+    let words = name(&s,n);
+    let version = release_version(&t,release);
+    let mut unread: Vec<u8> = vec_new();
+    let m = manifest(&t,&mut s,n,release,&mut unread);
+    if m == NONE {
+        let why = fill(b"registry {}@{}: {}",&words,&version,&unread);
+        return invalid(&mut s,pending,&why);
+    }
+    if !cert_value::text_is(&s.docs,find(&s.docs,m,b"version"),&version) {
+        let declared = text(&s.docs,find(&s.docs,m,b"version"));
+        let head = fill(b"registry selected {}@{} but its pinned manifest declares ",&words,&version,b"");
+        let why = fill(b"{}{}@{}",&head,&words,&declared);
+        return invalid(&mut s,pending,&why);
+    }
+    let mut list = diag::diagnostics();
+    let runs = cert_manifest::check_toolchain(&s.docs,m,0,b"0.1.0",&mut list);
+    if !runs {
+        let why = cert_report::message(&list,0);
+        return reject(&t,&mut s,n,release,&why);
+    }
+    let library = find(&s.docs,m,b"library");
+    let is_library = cert_value::kind(&s.docs,library) != cert_value::NULL;
+    if !is_library && !is_root(&t,&words) {
+        return reject(&t,&mut s,n,release,b"binary package; its dependent requires a source library");
+    }
+    let mut modules = library;
+    if !is_library { modules = find(&s.docs,m,b"modules"); }
+    let mut c = if modules == NONE { NONE } else { first(&s.docs,modules) };
+    while c != NONE {
+        let module = text(&s.docs,c);
+        let mark = id(&mut s.names,&module);
+        let has = owner(&s,mark);
+        if has != NONE {
+            let holder = name(&s,has);
+            let claim = editable_claim(&s,has);
+            if claim != NONE {
+                let walk = ancestors(&s,n);
+                let start = known_id(&s.names,&t.root);
+                let path = route(&t,&s,&walk,start);
+                let local = name(&s,claim);
+                let head = fill(b"{}: {}@{} Kamotsu.toml [library].modules claims module ",&path,&words,&version);
+                let why = fill(b"`{}` already owned by editable package `{}` ({})",&module,&holder,&local);
+                let whole = fill(b"{}{}",&head,&why,b"");
+                return reject(&t,&mut s,n,release,&whole);
+            }
+            let other = release_version(&t,chosen(&s,has));
+            let why = fill(b"module `{}` is already owned by {}@{}",&module,&holder,&other);
+            return reject(&t,&mut s,n,release,&why);
+        }
+        own(&mut s,mark,n);
+        c = next(&s.docs,c);
+    }
+    let at = s.chosen_count*2;
+    put_cells(&mut s.chosen,at,n);
+    put_cells(&mut s.chosen,at+1,release);
+    s.chosen_count += 1;
+    let clash = editable_clash(&t,&s,n,m);
+    if clash.len() > 0 { return reject(&t,&mut s,n,release,&clash); }
+    let wrong = expand(&t,&mut s,n,m);
+    if wrong.len() > 0 { return reject(&t,&mut s,n,release,&wrong); }
+    search(&t,&mut s,fuel-1)
+}
+
+// A dependency of a pinned release that the editable closure provides.
+// Path declarations come first, as the original reports them.
+fn editable_clash(t: &Task, s: &Search, n: usize, m: usize) -> Vec<u8> uses alloc {
+    let mut round = 0usize;
+    while round < 2 decreases 2-round {
+        let mut d = first(&s.docs,find(&s.docs,m,b"dependencies"));
+        while d != NONE {
+            let path = find(&s.docs,d,b"path");
+            let words = key(&s.docs,d);
+            let to = known_id(&s.names,&words);
+            let claim = if to == NONE { NONE } else { editable_claim(&s,to) };
+            if (path != NONE) == (round == 0) && claim != NONE {
+                let mut declaration: Vec<u8> = vec_new();
+                if path != NONE {
+                    let dir = text(&s.docs,path);
+                    put_quoted_member(&mut declaration,b"path ",&dir);
+                } else {
+                    let registry = text(&s.docs,find(&s.docs,d,b"registry"));
+                    let version = text(&s.docs,find(&s.docs,d,b"version"));
+                    put_quoted_member(&mut declaration,b"registry ",&registry);
+                    put_quoted_member(&mut declaration,b", version ",&version);
+                }
+                let walk = ancestors(&s,n);
+                let start = known_id(&s.names,&t.root);
+                let above = route(&t,&s,&walk,start);
+                let local = name(&s,claim);
+                let from = name(&s,n);
+                let head = fill(b"package `{}` is both editable and registry-selected\n{}\n{}",&words,&local,&above);
+                let tail = fill(b" -> {}: {}/Kamotsu.toml [dependencies.{}] ",&words,&from,&words);
+                return fill(b"{}{}{}",&head,&tail,&declaration);
+            }
+            d = next(&s.docs,d);
+        }
+        round += 1;
+    }
+    cert_text::copy(b"")
+}
+
+// The reachable name nearest to the root, then first by its bytes, that is
+// unbound, or that is still to be chosen.
+fn nearest(t: &Task, s: &Search, missing: bool) -> usize uses alloc {
+    let mut best = NONE;
+    let mut best_depth = NONE;
+    let names = sorted_names(&s);
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let n = names[i];
+        let d = depth(&s,n);
+        if d < best_depth {
+            let mut wanted = unbound(&t,&s,n);
+            if !missing { wanted = !wanted && chosen(&s,n) == NONE && !foreign(&s,n); }
+            if wanted { best = n; best_depth = d; }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn unbound_message(t: &Task, s: &Search, n: usize) -> Vec<u8> uses alloc {
+    let words = name(&s,n);
+    let c = candidates(&t,&s,n,true);
+    if !c.ok { return lost_pin(&t,&s,n); }
+    let mut eligible: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < c.releases.len() decreases c.releases.len()-i {
+        let version = release_version(&t,c.releases[i]);
+        if fits(&s,n,&version) { cert_text::cell(&mut eligible,c.releases[i]); }
+        i += 1;
+    }
+    let head = fill(b"unranged path dependency {} has no reviewed binding",&words,b"",b"");
+    let message = explain(&t,&s,n,&eligible,&head);
+    let help = fill(b"\n  pass --pin {}=VERSION, or declare a registry requirement for {} in the root manifest",&words,&words,b"");
+    fill(b"{}{}",&message,&help,b"")
+}
+
+// The first selected package, by name, that its requests or a late path
+// declaration exclude.
+fn unsettled(t: &Task, s: &Search) -> usize uses alloc {
+    let mut best = NONE;
+    let mut i = 0usize;
+    while i < s.chosen_count decreases s.chosen_count-i {
+        let n = s.chosen[i*2];
+        let release = s.chosen[i*2+1];
+        let version = release_version(&t,release);
+        let words = name(&s,n);
+        let mut bad = !fits(&s,n,&version);
+        if !bad && path_held(&t,&s,n) { bad = !is_locked_release(&t,locked(&t,&words),release); }
+        if bad && (best == NONE || before(&s,n,best)) { best = n; }
+        i += 1;
+    }
+    best
+}
+
+// A yanked release that a finished bounds case kept without holding it.
+fn unheld_yank(t: &Task, s: &Search) -> usize uses alloc {
+    if !t.bounds { return NONE; }
+    let mut best = NONE;
+    let mut i = 0usize;
+    while i < s.chosen_count decreases s.chosen_count-i {
+        let n = s.chosen[i*2];
+        let words = name(&s,n);
+        if src_index::yanked(&t.index,s.chosen[i*2+1]) && !is_held(&t,&words) && !path_held(&t,&s,n)
+            && (best == NONE || before(&s,n,best)) { best = n; }
+        i += 1;
+    }
+    best
+}
+
+fn is_newer(a: &[u8], b: &[u8]) -> bool {
+    match cert_names::version(&a) {
+        Some(x) => match cert_names::version(&b) { Some(y) => src_index::order(x,y) == 2, None => false, },
+        None => false,
+    }
+}
+
+// Whether every cause is the rejection of a release that nothing admits.
+fn only_bypassed(d: &Doc, f: usize) -> bool {
+    if !is_empty(&d,find(&d,f,b"held")) { return false; }
+    let mut c = first(&d,find(&d,f,b"reasons"));
+    while c != NONE {
+        let b = find(&d,c,b"bypass");
+        if b == NONE || cert_value::value(&d,find(&d,b,b"kind")) != BYPASSED { return false; }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn declares(d: &Doc, f: usize, words: &[u8], version: &[u8]) -> bool {
+    let mut p = first(&d,find(&d,f,b"declarers"));
+    while p != NONE {
+        if cert_value::text_is(&d,first(&d,p),&words) && cert_value::text_is(&d,next(&d,first(&d,p)),&version) { return true; }
+        p = next(&d,p);
+    }
+    false
+}
+
+fn block(d: &mut Doc, blocked: usize, version: &[u8], held: usize) uses alloc {
+    let pair = cert_value::array(&mut d);
+    cert_value::push_text(&mut d,pair,&version);
+    let set = copy(&mut d,held,DEEP);
+    cert_value::push(&mut d,pair,set);
+    cert_value::push(&mut d,blocked,pair);
+}
+
+fn search(t: &Task, s: &mut Search, fuel: usize) -> usize uses alloc,env,fs,time decreases fuel {
+    assert fuel > 0;
+    // A later manifest may add a path declaration or a range to a package
+    // that is already chosen, so every reached name is examined.
+    let mut pending = NONE;
+    let missing = nearest(&t,&s,true);
+    if missing != NONE {
+        let c = candidates(&t,&s,missing,true);
+        let message = unbound_message(&t,&s,missing);
+        pending = failure(&mut s.docs,INVALID,&message);
+        if !c.ok { return pending; }
+    } else { pending = other_registry(&t,&mut s); }
+    let bad = unsettled(&t,&s);
+    if bad != NONE {
+        if pending != NONE { return pending; }
+        let c = candidates(&t,&s,bad,false);
+        if !c.ok { let why = lost_pin(&t,&s,bad); return failure(&mut s.docs,INVALID,&why); }
+        return conflict(&t,&mut s,bad,&c.releases);
+    }
+    let n = nearest(&t,&s,false);
+    // Before a missing binding or another registry is reported, the other
+    // reachable packages are chosen once to collect their declarations.
+    if n == NONE {
+        if pending != NONE { return pending; }
+        let yank = unheld_yank(&t,&s);
+        if yank == NONE { return NONE; }
+        let shown_ = label(&t,&s,yank);
+        let why = fill(b"selected {} is yanked in the supplied index and this case does not hold it: a bounds case keeps a yanked release only as its pinned root or as the starting binding of a package that a path declaration reaches and neither a root range nor a pin does",&shown_,b"",b"");
+        let f = failure(&mut s.docs,CONFLICT,b"");
+        cause(&mut s.docs,f,REQUIREMENTS,&why);
+        return f;
+    }
+    let c = candidates(&t,&s,n,false);
+    if !c.ok { let why = lost_pin(&t,&s,n); return failure(&mut s.docs,INVALID,&why); }
+    let words = name(&s,n);
+    let target = is_target(&t,&words);
+    let entry = locked(&t,&words);
+    let rejected = failure(&mut s.docs,CONFLICT,b"");
+    let reasons = find(&s.docs,rejected,b"reasons");
+    let all_held = find(&s.docs,rejected,b"held");
+    // Releases of a target not taken because a held release has to move.
+    let blocked = cert_value::array(&mut s.docs);
+    let needs = s.need_count;
+    let chosen_ = s.chosen_count;
+    let owners = s.owner_count;
+    let mut i = 0usize;
+    while i < c.releases.len() decreases c.releases.len()-i {
+        let release = c.releases[i];
+        let version = release_version(&t,release);
+        i += 1;
+        if !fits(&s,n,&version) {
+            if target && entry != NONE {
+                let start = locked_version(&t,&words);
+                if is_newer(&version,&start) {
+                    let held = range_block(&t,&mut s,n,&version);
+                    if !is_empty(&s.docs,held) { block(&mut s.docs,blocked,&version,held); }
+                }
+            }
+            continue;
+        }
+        let f = choose(&t,&mut s,n,release,pending,fuel-1);
+        let mut kind = INVALID;
+        if f != NONE {
+            s.need_count = needs;
+            s.chosen_count = chosen_;
+            s.owner_count = owners;
+            kind = cert_value::value(&s.docs,find(&s.docs,f,b"kind"));
+            if kind == OTHER_REGISTRY && pending == NONE && declares(&s.docs,f,&words,&version) { kind = CONFLICT; }
+        }
+        if f != NONE && kind == CONFLICT {
+            if pending != NONE { return pending; }
+            let held = find(&s.docs,f,b"held");
+            let reason = bypass_reason(&s.docs,f,&words,&version);
+            let passed_kind = if only_bypassed(&s.docs,f) { BYPASSED } else { EXCLUDED };
+            if !is_empty(&s.docs,held) { block(&mut s.docs,blocked,&version,held); }
+            let b = bypass(&mut s.docs,&words,&version,&reason,passed_kind);
+            let b_held = find(&s.docs,b,b"held");
+            merge(&mut s.docs,b_held,held);
+            let passed = s.passed;
+            insert(&mut s.docs,passed,b);
+            merge(&mut s.docs,all_held,held);
+            let causes = find(&s.docs,f,b"reasons");
+            merge(&mut s.docs,reasons,causes);
+            continue;
+        }
+        if f == NONE && target && entry != NONE && !is_empty(&s.docs,blocked) {
+            // An upgrade to an intermediate release is fine. Falling back to
+            // the starting one would hide the update that is still needed.
+            let start = locked_version(&t,&words);
+            if compare(&start,&version) == 0 {
+                let why = stuck(&s,&words,&version,blocked);
+                cause(&mut s.docs,rejected,STUCK,&why);
+                return rejected;
+            }
+        }
+        return f;
+    }
+    if pending != NONE { return pending; }
+    if is_empty(&s.docs,reasons) { return conflict(&t,&mut s,n,&c.releases); }
+    rejected
+}
+
+fn put_passed(out: &mut Vec<u8>, d: &Doc, passed: usize) uses alloc {
+    let mut b = first(&d,passed);
+    while b != NONE {
+        let words = kind_label(&d,b);
+        let what = shown(&d,b);
+        let line = fill(b"\n  {} {}",&words,&what,b"");
+        put(&mut out,&line);
+        b = next(&d,b);
+    }
+}
+
+// The whole refusal of a conflict: a stuck target first, then every other
+// cause and every release passed over in order of their text.
+fn put_refusal(out: &mut Vec<u8>, d: &Doc, f: usize, passed: usize) uses alloc {
+    let mut lines = cert_value::new();
+    let set = cert_value::array(&mut lines);
+    let mut c = first(&d,find(&d,f,b"reasons"));
+    while c != NONE {
+        let message = cause_message(&d,c);
+        if cert_value::value(&d,find(&d,c,b"rank")) == STUCK {
+            if out.len() > 0 { byte(&mut out,10); }
+            put(&mut out,&message);
+        } else {
+            let line = cert_value::string(&mut lines,&message);
+            insert(&mut lines,set,line);
+        }
+        c = next(&d,c);
+    }
+    let mut b = first(&d,passed);
+    while b != NONE {
+        let message = refusal(&d,b);
+        let line = cert_value::string(&mut lines,&message);
+        insert(&mut lines,set,line);
+        b = next(&d,b);
+    }
+    let rest = joined(&lines,set,b"\n");
+    if out.len() > 0 && rest.len() > 0 { byte(&mut out,10); }
+    put(&mut out,&rest);
+}
+
+// Keep only the releases that this selection actually passed over.
+fn forget_chosen(t: &Task, s: &mut Search) uses alloc {
+    let passed = s.passed;
+    let mut b = first(&s.docs,passed);
+    while b != NONE {
+        let after = next(&s.docs,b);
+        let words = text(&s.docs,find(&s.docs,b,b"name"));
+        let n = known_id(&s.names,&words);
+        let release = if n == NONE { NONE } else { chosen(&s,n) };
+        if release != NONE {
+            let version = release_version(&t,release);
+            if cert_value::text_is(&s.docs,find(&s.docs,b,b"version"),&version) { cert_value::remove(&mut s.docs,passed,b); }
+        }
+        b = after;
+    }
+}
+
+fn is_passed(s: &Search, words: &[u8], version: &[u8]) -> bool {
+    let mut b = first(&s.docs,s.passed);
+    while b != NONE {
+        if cert_value::text_is(&s.docs,find(&s.docs,b,b"name"),&words) && cert_value::text_is(&s.docs,find(&s.docs,b,b"version"),&version) { return true; }
+        b = next(&s.docs,b);
+    }
+    false
+}
+
+// Say why each newer release of an update target is not selected, unless
+// the search did.
+fn not_taken(t: &Task, s: &mut Search) uses alloc {
+    let mut u = first(&t.request,find(&t.request,t.wants,b"update"));
+    while u != NONE {
+        let words = key(&t.request,u);
+        let n = known_id(&s.names,&words);
+        let current = release_version(&t,chosen(&s,n));
+        let list = src_index::releases(&t.index,t.at,&words);
+        let mut r = if list == NONE { NONE } else { first(&t.index,list) };
+        while r != NONE {
+            let version = release_version(&t,r);
+            if is_newer(&version,&current) && !is_passed(&s,&words,&version) {
+                let mut lines = cert_value::new();
+                let out = excluding(&t,&s,n,&version,&mut lines);
+                let mut b = NONE;
+                if !is_empty(&lines,out) {
+                    let all = joined(&lines,out,b"; ");
+                    let reason = fill(b"excluded by {}",&all,b"",b"");
+                    let held = range_block(&t,&mut s,n,&version);
+                    b = bypass(&mut s.docs,&words,&version,&reason,EXCLUDED);
+                    let set = find(&s.docs,b,b"held");
+                    merge(&mut s.docs,set,held);
+                } else if src_index::yanked(&t.index,r) {
+                    b = bypass(&mut s.docs,&words,&version,b"yanked in the supplied index",YANKED);
+                }
+                if b != NONE { let passed = s.passed; insert(&mut s.docs,passed,b); }
+            }
+            r = next(&t.index,r);
+        }
+        u = next(&t.request,u);
+    }
+}
+
+// The editable closure: who owns which module and what it asks for. The
+// nodes come with parents before children, as
+// {name, manifest, modules, edges: [{package, path?, registry?, version?,
+// line, column}]}.
+fn from_editable(t: &Task, s: &mut Search) -> bool uses alloc {
+    let registry = text(&t.index,find(&t.index,t.at,b"registry"));
+    let root = id(&mut s.names,&t.root);
+    let nodes = find(&t.request,t.wants,b"editable");
+    let place = text(&t.request,find(&t.request,first(&t.request,nodes),b"manifest"));
+    let head = fill(b"{}: {} [package].name",&t.root,&place,b"");
+    let head_id = id(&mut s.names,&head);
+    cert_text::cell(&mut s.editable,root);
+    cert_text::cell(&mut s.editable,head_id);
+    let mut depths: Vec<usize> = vec_new();
+    cert_text::cell(&mut depths,root);
+    cert_text::cell(&mut depths,0);
+    // {target: [{declaration, registry, version, parent, depth}]}
+    let mut claims = cert_value::new();
+    let wanted = cert_value::table(&mut claims);
+    let mut n = first(&t.request,nodes);
+    while n != NONE {
+        let words = text(&t.request,find(&t.request,n,b"name"));
+        let me = id(&mut s.names,&words);
+        let mut m = first(&t.request,find(&t.request,n,b"modules"));
+        while m != NONE {
+            let module = text(&t.request,m);
+            let mark = id(&mut s.names,&module);
+            own(&mut s,mark,me);
+            m = next(&t.request,m);
+        }
+        let distance = depths[hop(&depths,me)+1]+1;
+        let walk = ancestors(&s,me);
+        let above = route(&t,&s,&walk,root);
+        let file = text(&t.request,find(&t.request,n,b"manifest"));
+        let mut e = first(&t.request,find(&t.request,n,b"edges"));
+        while e != NONE {
+            let target = text(&t.request,find(&t.request,e,b"package"));
+            let to = id(&mut s.names,&target);
+            let mut field = fill(b"{} -> {}: {}:",&above,&target,&file);
+            cert_text::signed(&mut field,cert_value::value(&t.request,find(&t.request,e,b"line")));
+            byte(&mut field,58);
+            cert_text::signed(&mut field,cert_value::value(&t.request,find(&t.request,e,b"column")));
+            let tail = fill(b" [dependencies.{}] ",&target,b"",b"");
+            put(&mut field,&tail);
+            let path = find(&t.request,e,b"path");
+            if path != NONE {
+                let dir = text(&t.request,path);
+                if editable_claim(&s,to) == NONE {
+                    put_quoted_member(&mut field,b"path ",&dir);
+                    let mark = id(&mut s.names,&field);
+                    cert_text::cell(&mut s.editable,to);
+                    cert_text::cell(&mut s.editable,mark);
+                }
+                let at = hop(&depths,to);
+                if at == NONE { cert_text::cell(&mut depths,to); cert_text::cell(&mut depths,distance); }
+                else if distance < depths[at+1] { depths[at+1] = distance; }
+                let request = id(&mut s.names,&dir);
+                need(&mut s,to,me,PATH,request,NONE,NONE,NONE,NONE);
+            } else {
+                let from = text(&t.request,find(&t.request,e,b"registry"));
+                let version = text(&t.request,find(&t.request,e,b"version"));
+                put_quoted_member(&mut field,b"registry ",&from);
+                put_quoted_member(&mut field,b", version ",&version);
+                let mut list = find(&claims,wanted,&target);
+                if list == NONE { list = cert_value::put_array(&mut claims,wanted,&target); }
+                let c = cert_value::table(&mut claims);
+                cert_value::push(&mut claims,list,c);
+                cert_value::put_text(&mut claims,c,b"declaration",&field);
+                cert_value::put_text(&mut claims,c,b"registry",&from);
+                cert_value::put_text(&mut claims,c,b"version",&version);
+                cert_value::put_text(&mut claims,c,b"parent",&words);
+                cert_value::put_integer(&mut claims,c,b"depth",distance as i64);
+            }
+            e = next(&t.request,e);
+        }
+        n = next(&t.request,n);
+    }
+    if is_empty(&claims,wanted) && t.kind == EDITABLE {
+        let why = fill(b"editable root `{}` has only path declarations and needs no source lock",&t.root,b"",b"");
+        put(&mut s.problem,&why);
+        return false;
+    }
+    src_strict::sort_names(&mut claims,wanted);
+    claims_ok(&t,&mut s,&claims,wanted,&registry)
+}
+
+fn claims_ok(t: &Task, s: &mut Search, claims: &Doc, wanted: usize, registry: &[u8]) -> bool uses alloc {
+    let mut errors: Vec<u8> = vec_new();
+    let mut elsewhere = false;
+    let mut w = first(&claims,wanted);
+    while w != NONE {
+        let target = key(&claims,w);
+        let to = id(&mut s.names,&target);
+        let mut lines: Vec<u8> = vec_new();
+        let mut other = false;
+        let mut c = first(&claims,w);
+        while c != NONE {
+            let line = text(&claims,find(&claims,c,b"declaration"));
+            if lines.len() > 0 { byte(&mut lines,10); }
+            put(&mut lines,&line);
+            if !cert_value::text_is(&claims,find(&claims,c,b"registry"),&registry) { other = true; }
+            c = next(&claims,c);
+        }
+        if other {
+            elsewhere = true;
+            let line = fill(b"registry requests for `{}` must name the supplied index `{}`\n{}",&target,&registry,&lines);
+            if errors.len() > 0 { byte(&mut errors,10); }
+            put(&mut errors,&line);
+        }
+        let claim = editable_claim(&s,to);
+        if claim != NONE {
+            let local = name(&s,claim);
+            let line = fill(b"package `{}` is both editable and registry-selected\n{}\n{}",&target,&local,&lines);
+            if errors.len() > 0 { byte(&mut errors,10); }
+            put(&mut errors,&line);
+        }
+        c = first(&claims,w);
+        while c != NONE {
+            let version = text(&claims,find(&claims,c,b"version"));
+            let parent = text(&claims,find(&claims,c,b"parent"));
+            let distance = cert_value::value(&claims,find(&claims,c,b"depth")) as usize;
+            let mut r = cert_semver::range();
+            let why = cert_semver::parse(&version,&mut r);
+            if why.len() > 0 { put(&mut s.problem,&why); return false; }
+            let from = id(&mut s.names,&parent);
+            let request = id(&mut s.names,&version);
+            need(&mut s,to,from,RANGE,request,NONE,distance,NONE,NONE);
+            c = next(&claims,c);
+        }
+        w = next(&claims,w);
+    }
+    if elsewhere && t.kind == EDITABLE_UPDATE {
+        put(&mut errors,b"\n  an update stays in the lock's registry; changing registry needs a fresh selection: remove Kamotsu.sources.lock and run `kamotsu fetch --index FILE --expect-index DIGEST`");
+    }
+    if errors.len() == 0 { return true; }
+    put(&mut s.problem,&errors);
+    false
+}
+
+fn blank() -> Search uses alloc {
+    let names = cert_value::new();
+    let mut docs = cert_value::new();
+    let passed = cert_value::array(&mut docs);
+    Search { names: names, needs: vec_new(), need_count: 0, chosen: vec_new(), chosen_count: 0,
+        owners: vec_new(), owner_count: 0, editable: vec_new(), docs: docs, manifests: vec_new(), passed: passed, problem: vec_new() }
+}
+
+fn started(t: &Task, s: &mut Search) -> bool uses alloc {
+    if !cert_names::is_package_name(&t.root) {
+        let words = src_object::quote(&t.root);
+        let why = fill(b"invalid registry root {}",&words,b"",b"");
+        put(&mut s.problem,&why);
+        return false;
+    }
+    if t.kind != ROOT_RANGE { return from_editable(&t,&mut s); }
+    let mut r = cert_semver::range();
+    let why = cert_semver::parse(&t.range,&mut r);
+    if why.len() > 0 { put(&mut s.problem,&why); return false; }
+    let root = id(&mut s.names,&t.root);
+    let range = id(&mut s.names,&t.range);
+    need(&mut s,root,NONE,RANGE,range,NONE,0,NONE,NONE);
+    true
+}
+
+fn outside(t: &Task, s: &Search) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut p = first(&t.request,find(&t.request,t.wants,b"pins"));
+    while p != NONE && !t.bounds {
+        let words = key(&t.request,p);
+        let n = known_id(&s.names,&words);
+        if n == NONE || chosen(&s,n) == NONE {
+            let version = text(&t.request,p);
+            return fill(b"operator --pin {}={} names a package outside the selected graph",&words,&version,b"");
+        }
+        p = next(&t.request,p);
+    }
+    let mut u = first(&t.request,find(&t.request,t.wants,b"update"));
+    while u != NONE {
+        let words = key(&t.request,u);
+        let n = known_id(&s.names,&words);
+        if n == NONE || chosen(&s,n) == NONE {
+            let line = fill(b"update target {} is not reached by the proposed selection: no selected manifest declares it\n  update without naming {}; the proposal then lists it as dropped",&words,&words,b"");
+            put(&mut out,&line);
+            return out;
+        }
+        u = next(&t.request,u);
+    }
+    out
+}
+
+// Run a task. `problem` is empty when a selection was found.
+pub fn solve(t: &Task) -> Search uses alloc,env,fs,time {
+    let mut s = blank();
+    let ready = started(&t,&mut s);
+    if !ready { return s; }
+    // An operator pin constrains a package that is reached. It makes none
+    // reachable.
+    let mut p = first(&t.request,find(&t.request,t.wants,b"pins"));
+    while p != NONE {
+        let words = key(&t.request,p);
+        let version = text(&t.request,p);
+        let to = id(&mut s.names,&words);
+        let request = id(&mut s.names,&version);
+        need(&mut s,to,NONE,PIN,request,NONE,NONE,NONE,NONE);
+        p = next(&t.request,p);
+    }
+    let packages = cert_value::size(&t.index,find(&t.index,t.at,b"packages"));
+    let f = search(&t,&mut s,packages*2+4);
+    if f != NONE {
+        let kind = cert_value::value(&s.docs,find(&s.docs,f,b"kind"));
+        let mut out: Vec<u8> = vec_new();
+        if kind == INVALID {
+            let message = text(&s.docs,find(&s.docs,f,b"message"));
+            put(&mut out,&message);
+            put_passed(&mut out,&s.docs,s.passed);
+        } else { put_refusal(&mut out,&s.docs,f,s.passed); }
+        put(&mut s.problem,&out);
+        return s;
+    }
+    forget_chosen(&t,&mut s);
+    let wrong = outside(&t,&s);
+    if wrong.len() > 0 {
+        put(&mut s.problem,&wrong);
+        let mut more: Vec<u8> = vec_new();
+        put_passed(&mut more,&s.docs,s.passed);
+        put(&mut s.problem,&more);
+        return s;
+    }
+    not_taken(&t,&mut s);
+    s
+}
+
+pub fn count(s: &Search) -> usize { s.chosen_count }
+
+pub fn package(s: &Search, i: usize) -> Vec<u8> uses alloc { name(&s,s.chosen[i*2]) }
+
+pub fn release(s: &Search, i: usize) -> usize { s.chosen[i*2+1] }
+
+// The manifest that the selected release was checked with.
+pub fn manifest_of(s: &Search, i: usize) -> usize {
+    let mut m = 0usize;
+    while m < s.manifests.len() decreases s.manifests.len()-m {
+        if s.manifests[m] == s.chosen[i*2+1] { return s.manifests[m+1]; }
+        m += 2;
+    }
+    NONE
+}
+
+pub fn put_bypass(out: &mut Vec<u8>, s: &Search, b: usize) uses alloc {
+    let words = kind_label(&s.docs,b);
+    let what = shown(&s.docs,b);
+    let line = fill(b"{} {}",&words,&what,b"");
+    put(&mut out,&line);
+}

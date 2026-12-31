@@ -1,0 +1,52 @@
+# Correct a transcript of kamotsu 48cecfbf to what the package tool prints on
+# purpose:
+#   check.sh --record KAMOTSU PART | awk -f corrections.awk > PART.txt
+# Every other line of the .txt files is that of kamotsu.
+
+# Later revisions show control characters in an excerpt as escapes
+# (crates/makoto-base/src/diag.rs), and the mark moves with them.
+/^!  *[0-9]+ \| .*\t/ { gsub(/\t/, "\\t"); print; wider = 1; next }
+wider { sub(/\| /, "|  "); wider = 0 }
+
+# `fmt` of a file that is not UTF-8 ended in a panic. Later revisions place
+# the offset at the start of its character (crates/makoto-base/src/span.rs).
+/^! $/ { if (blank) print "! "; blank = 1; next }
+blank && /^! thread .* panicked at crates\/makoto-base\/src\/span.rs/ {
+    blank = 0
+    panic = 1
+    print "! error[E0001]: source file is not well-formed UTF-8"
+    print "!   --> src/bytes.mkt:2:4"
+    print "!    |"
+    print "!  2 | // \357\277\275"
+    print "!    |    ^"
+    print "!       Misogi  2 files checked, 0 not in canonical format"
+    next
+}
+blank { print "! "; blank = 0 }
+panic { if ($0 == "[101]") { print "[1]"; panic = 0 } next }
+
+# tests/help.txt is the help of the later revisions.
+/^# The help differs from tests\/help.txt$/ { print "# The help is that of tests/help.txt"; next }
+# The emission of inlinable Rust is gone, and with it a line of this help.
+/^# The help differs from tests\/makotoc-help.txt$/ { print "# The help is that of tests/makotoc-help.txt"; next }
+
+# Later revisions refuse a path that ends in a directory before they open
+# anything (crates/kamotsu/src/commands/atomic.rs).
+/cannot write plan record [^ ]*\/\.?: / { sub(/(Not a directory|No such file or directory) \(os error [0-9]+\)/, "expected a file name") }
+
+# The reasons of the wasmi library are not repeated word for word.
+/^! .*invalid generator Wasm: magic header not detected/ { skipping = 1; next }
+skipping { if (/^! \] \(at offset 0x0\)$/) { print "! error[K0003]: invalid generator Wasm: not a WebAssembly 1 module (at offset 0)"; skipping = 0 } next }
+/invalid generator Wasm: magic header not detected/ {
+    sub(/invalid generator Wasm: [^"]*/, "invalid generator Wasm: not a WebAssembly 1 module (at offset 0)")
+}
+
+# A build history with other fields is refused without the place that serde
+# names. Later revisions open the file before they look at its kind
+# (crates/kamotsu/src/history/storage.rs).
+/cannot read build history/ {
+    sub(/build-history-v1.json: (missing field|invalid length|invalid type|invalid value|unknown variant|unknown field)[^"]* at line [0-9]+ column [0-9]+/,
+        "build-history-v1.json: the file does not have the fields of a build history")
+    sub(/build-history-v1.json: Is a directory \(os error 21\)/, "build-history-v1.json: expected a regular file")
+}
+{ print }

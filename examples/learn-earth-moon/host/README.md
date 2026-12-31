@@ -94,13 +94,13 @@ extension problems or the least order requiring ten colors.
 
 ```sh
 work=$(mktemp -d)
-seed="${MAKOTO_SEED:-$PWD/target/selfhost/makoto-seed}"
+seed="${MAKOTO_SEED:-$PWD/target/toolchain/makoto-seed}"
 src=examples/learn-earth-moon/host
 for name in host twelve
 do
     entry="$src/main.mkt"
     if [ "$name" = twelve ]; then entry="$src/twelve/main.mkt"; fi
-    sh selfhost/maintainer/reference-input.sh "$entry" "$work/$name-src" -- > "$work/$name.in"
+    sh toolchain/maintainer/reference-input.sh "$entry" "$work/$name-src" -- > "$work/$name.in"
     "$seed" < "$work/$name.in" > "$work/$name.c"
     cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/$name.c" -o "$work/$name"
     cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST -fsanitize=address,undefined -fno-sanitize-recover=all "$work/$name.c" -o "$work/$name-tests"

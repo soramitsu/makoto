@@ -1019,7 +1019,9 @@ pub fn stepped(start: &[u64], goals: &[u64], limit: u64, probe: usize,
 // Each arc costs 1..4 uses of a retained positive difference.
 // Edges go in either direction. A component requires one direct root.
 pub struct Forest {
-    pub step: [u64;4], pub count: usize,
+    // div = 0 denotes an additive step. Otherwise step / div is
+    // an increasing rational ratio, implemented by exact division first.
+    pub step: [u64;4], pub div: [u64;4], pub count: usize,
     pub left: [usize;128], pub right: [usize;128], pub channel: [usize;128],
     pub hops: [usize;128], pub links: usize, pub group: [usize;128],
     pub cap: usize, pub value: usize,
@@ -1029,7 +1031,7 @@ pub struct Forest {
 // the largest child last so that it can consume its parent's register.
 struct Branches {
     parent: [usize;128], edge: [usize;128], last: [usize;128],
-    slots: [usize;4],
+    slots: [usize;4], divisors: [usize;4],
 }
 
 fn visit(m: &mut Machine, goals: &[u64], s: &Forest, b: &Branches,
@@ -1046,7 +1048,23 @@ fn visit(m: &mut Machine, goals: &[u64], s: &Forest, b: &Branches,
             let mut r = slot;
             let mut x = goals[i];
             for hop in 0usize..s.hops[link] {
-                if goals[j] > goals[i] {
+                if s.div[k] != 0 {
+                    let up = goals[j] > goals[i];
+                    let den = if up { s.div[k] } else { d };
+                    let num = if up { d } else { s.div[k] };
+                    if den != 1 {
+                        if x%den != 0 { return None; }
+                        x = x/den;
+                        let src = if up { b.divisors[k] } else { b.slots[k] };
+                        r = emit(&mut m,&goals,47,r,src,x)?;
+                    }
+                    if num != 1 {
+                        if x > goals[goals.len()-1]/num { return None; }
+                        x *= num;
+                        let src = if up { b.slots[k] } else { b.divisors[k] };
+                        r = emit(&mut m,&goals,42,r,src,x)?;
+                    }
+                } else if goals[j] > goals[i] {
                     x += d;
                     r = emit(&mut m,&goals,43,r,b.slots[k],x)?;
                 } else {
@@ -1062,6 +1080,17 @@ fn visit(m: &mut Machine, goals: &[u64], s: &Forest, b: &Branches,
     Some(())
 }
 
+// Return zero for a nonintegral or out-of-range endpoint.
+pub fn scaled(x: u64, num: u64, den: u64, hops: usize, limit: u64) -> u64 {
+    if den == 0 || num <= den || x == 0 || hops == 0 || hops > 4 { return 0; }
+    let mut v = x;
+    for h in 0usize..hops {
+        if v%den != 0 || v/den > limit/num { return 0; }
+        v = (v/den)*num;
+    }
+    v
+}
+
 pub fn branched(start: &[u64], goals: &[u64], limit: u64, probe: usize,
                 hits: &coverage::Hits, s: &Forest, out: &mut [u8]) -> Option<usize> {
     if probe >= 8 || s.count == 0 || s.count > 4 || s.cap > 43 || s.cap < 36 ||
@@ -1069,13 +1098,21 @@ pub fn branched(start: &[u64], goals: &[u64], limit: u64, probe: usize,
        !replay::valid(&start,&goals,limit) { return None; }
     let n = goals.len();
     for j in 0usize..n { if s.group[j] >= n { return None; } }
-    for k in 0usize..s.count { if s.step[k] == 0 || s.step[k] > limit { return None; } }
+    let mut need = s.count;
+    for k in 0usize..s.count {
+        if s.step[k] == 0 || s.step[k] > limit || s.div[k] >= s.step[k] { return None; }
+        if s.div[k] > 1 { need += 1; }
+    }
+    if need > 4 { return None; }
     for l in 0usize..s.links {
         let i = s.left[l];
         let j = s.right[l];
         if i >= j || j >= n || s.channel[l] >= s.count || s.hops[l] == 0 ||
-           s.hops[l] > 4 || s.group[i] != s.group[j] ||
-           goals[j]-goals[i] != (s.hops[l] as u64)*s.step[s.channel[l]] { return None; }
+           s.hops[l] > 4 || s.group[i] != s.group[j] { return None; }
+        let k = s.channel[l];
+        if s.div[k] == 0 {
+            if goals[j]-goals[i] != (s.hops[l] as u64)*s.step[k] { return None; }
+        } else if scaled(goals[i],s.step[k],s.div[k],s.hops[l],limit) != goals[j] { return None; }
     }
     let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
         first: [0u64;4144], code: [0u8;16384], size: 0 };
@@ -1086,11 +1123,16 @@ pub fn branched(start: &[u64], goals: &[u64], limit: u64, probe: usize,
     let end = m.size;
     let mut snapshot = m.bank;
     let mut b = Branches { parent: [128usize;128], edge: [128usize;128],
-        last: [128usize;128], slots: [0usize;4] };
+        last: [128usize;128], slots: [0usize;4], divisors: [48usize;4] };
     for k in 0usize..s.count {
         let step = obtain(&mut m,&goals,&t,s.step[k],limit)?;
         b.slots[k] = step;
         m.pinned = m.pinned | bit(b.slots[k]);
+        if s.div[k] > 1 {
+            let denominator = obtain(&mut m,&goals,&t,s.div[k],limit)?;
+            b.divisors[k] = denominator;
+            m.pinned = m.pinned | bit(denominator);
+        }
     }
     let mut roots = [128usize;128];
     let mut cost = [66usize;128];

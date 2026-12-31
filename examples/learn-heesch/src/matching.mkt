@@ -8,14 +8,19 @@ const STEPS: usize = 150;
 const LAST: usize = 20000;
 const COPIES: usize = 8;
 const LATTICE: usize = 300;
-const BUDGET: usize = 100000;
+// Copies per period for a listed tile with three coronas or more, and steps
+// per lattice there. One tile of two cells first repeats after 12 copies.
+const LONG: usize = 16;
+const PATIENT: usize = 3000;
+pub const BUDGET: usize = 100000;
+pub const SEED: u64 = 1;
 // Coronas looked for, and steps per depth for a single marked tile.
 pub const CAP: usize = 7;
 const DEEP: usize = 3000;
 // The ranked and the shuffled order: cells, probes, steps per depth, tiles
 // remembered, and one fresh tile in so many probes.
-const CLIMB: usize = 6;
-const PROBES: usize = 20000;
+pub const CLIMB: usize = 6;
+pub const PROBES: usize = 10000;
 const QUICK: usize = 500;
 const MEMORY: usize = 128;
 const FRESH: usize = 16;
@@ -79,7 +84,7 @@ pub fn draw(key: u128, n: usize, marks: &[usize]) uses io {
     }
 }
 
-fn title(family: usize) uses io {
+pub fn title(family: usize) uses io {
     if family == edges::PAIRS { print_str("bumps_dents"); }
     else if family == edges::TURNS { print_str("halves_rotations"); }
     else { print_str("halves_all"); }
@@ -92,15 +97,15 @@ fn seen(codes: &[u64], code: u128) -> bool {
 
 // Sort every marking of every hole-free shape of one size. Markings with the
 // wanted coronas and no tiling, and the undecided ones, join the finds.
-pub fn cover(n: usize, family: usize, depth: usize, f: &mut marked::Field, finds: &mut Finds,
-         loud: bool) uses io, alloc {
+pub fn cover(n: usize, family: usize, depth: usize, copies: usize, budget: usize,
+             f: &mut marked::Field, finds: &mut Finds, loud: bool) uses io, alloc {
     let list = larger::complete(n);
-    let mut sums = [0usize; 9];
+    let mut sums = [0usize; 11];
     let mut deepest = [0usize; 8];
     for x in 0usize..list.len()/2 {
         let key = point::get(&list, x);
         if !hex::hole_free(key, n) { continue; }
-        let mut t = sift::new(key, n, family, depth, STEPS, LAST, COPIES, LATTICE, BUDGET);
+        let mut t = sift::new(key, n, family, depth, STEPS, LAST, copies, LATTICE, budget);
         let mut state = [0usize; 120];
         let mut marks = [0usize; 60];
         sift::start(key, n, family, &mut state);
@@ -113,7 +118,8 @@ pub fn cover(n: usize, family: usize, depth: usize, f: &mut marked::Field, finds
                 state[i] = if c < sets { t.out[c*sift::WIDTH+i] } else { t.open[(c-sets)*sift::WIDTH+i] };
             }
             let groups = sift::choose(&state, n, 0, &mut marks);
-            // At most 64 members of a set are listed. All have the coronas.
+            // At most 64 members of a set are listed, and larger sets counted.
+            if groups > 6 { sums[10] += 1; }
             for pick in 0usize..(if groups > 6 { 64usize } else { 1usize << (groups as u32) }) {
                 sift::choose(&state, n, pick, &mut marks);
                 let code = marked::canonical(key, n, &marks);
@@ -122,6 +128,16 @@ pub fn cover(n: usize, family: usize, depth: usize, f: &mut marked::Field, finds
                 vec_push(&mut codes, code as% u64);
                 vec_push(&mut codes, (code >> 64) as u64);
                 let r = edges::probe(&mut f, key, n, &marks, family, DEEP, CAP);
+                if edges::excess(&marks, n) == 0 {
+                    let tile = marked::described(key, n, &marks);
+                    let w = edges::tiling(&f, &tile, family != edges::TURNS, copies+1, COPIES, LATTICE);
+                    let mut found = w.copies != 0;
+                    if !found && r.depth > 2 {
+                        let again = edges::tiling(&f, &tile, family != edges::TURNS, 1, LONG, PATIENT);
+                        found = again.copies != 0;
+                    }
+                    if found { sums[9] += 1; continue; }
+                }
                 sums[8] += 1;
                 deepest[r.depth] += 1;
                 add(&mut finds, key, n, &marks, family, &r);
@@ -139,7 +155,7 @@ pub fn cover(n: usize, family: usize, depth: usize, f: &mut marked::Field, finds
     if !loud { return; }
     title(family);
     comma(n); comma(depth);
-    for i in 0usize..9 { comma(sums[i]); }
+    for i in 0usize..11 { comma(sums[i]); }
     for i in 1usize..8 { comma(deepest[i]); }
     println();
 }
@@ -197,7 +213,7 @@ pub fn order(n: usize, family: usize, ranked: bool, probes: usize, rng: &mut [u6
         }
         hist[r.depth] += 1;
         if r.depth > best || first == 0 { best = r.depth; first = done; }
-        if r.depth >= 2 { add(&mut finds, key, n, &marks, family, &r); }
+        if r.depth >= 1 { add(&mut finds, key, n, &marks, family, &r); }
         let value = 10000*r.depth + r.most;
         if !ranked { continue; }
         let mut at = score.len();
@@ -223,4 +239,62 @@ pub fn order(n: usize, family: usize, ranked: bool, probes: usize, rng: &mut [u6
     comma(n); comma(probes); comma(tilers);
     for i in 0usize..8 { comma(hist[i]); }
     comma(best); comma(first); comma(steps); println();
+}
+
+pub fn columns() uses io {
+    print_str("family,cells,wanted,shapes,sets,tiler_sets,empty_sets,blind,not_reached,undecided_sets,sets_found,tiles_found,long_tilers,sets_listed_in_part");
+    for i in 1usize..8 { print_str(",depth_"); print_uint(i as u64); }
+    println();
+}
+
+// Tiles with at least this many coronas, deepest first.
+fn best(finds: &Finds, low: usize) uses io {
+    print_str("family,cells,coronas,next_depth,tile\n");
+    for back in 0usize..CAP+1-low {
+        for i in 0usize..count(&finds) {
+            if finds.depth[i] != CAP-back { continue; }
+            title(finds.family[i]);
+            comma(finds.cells[i]); comma(finds.depth[i]);
+            name(finds.outcome[i]);
+            print_str(",");
+            draw(point::get(&finds.keys, i), finds.cells[i], &finds.marks[edges::ROW*i..edges::ROW*(i+1)]);
+            println();
+        }
+    }
+}
+
+pub fn report() uses io, alloc {
+    let mut f = marked::new();
+    let mut finds = none();
+    columns();
+    for n in 1usize..5 {
+        let depth = if n == 1 { 1usize } else { 2usize };
+        cover(n, edges::PAIRS, depth, 4, BUDGET, &mut f, &mut finds, true);
+    }
+    cover(1, edges::TURNS, 1, 4, BUDGET, &mut f, &mut finds, true);
+    cover(1, edges::SIDED, 1, 4, BUDGET, &mut f, &mut finds, true);
+    cover(2, edges::TURNS, 2, 4, BUDGET, &mut f, &mut finds, true);
+    cover(2, edges::SIDED, 2, 4, BUDGET, &mut f, &mut finds, true);
+    print_str("order,family,cells,probes,tilers");
+    for i in 0usize..8 { print_str(",depth_"); print_uint(i as u64); }
+    print_str(",best,first_at,steps\n");
+    for family in 0usize..3 {
+        let n = if family == edges::PAIRS { CLIMB } else { CLIMB-1 };
+        let mut rng = [SEED + family as u64];
+        order(n, family, true, PROBES, &mut rng, &mut f, &mut finds, true);
+        let mut again = [SEED + family as u64];
+        order(n, family, false, PROBES, &mut again, &mut f, &mut finds, true);
+    }
+    best(&finds, 2);
+}
+
+// The two longest complete lists: five cells with bumps and dents, and three
+// cells with all marks and rotations only.
+pub fn more() uses io, alloc {
+    let mut f = marked::new();
+    let mut finds = none();
+    columns();
+    cover(5, edges::PAIRS, 3, 4, BUDGET, &mut f, &mut finds, true);
+    cover(3, edges::TURNS, 3, 4, 10*BUDGET, &mut f, &mut finds, true);
+    best(&finds, 3);
 }

@@ -1,0 +1,470 @@
+// Reads that a write does not change. A write to a slice can happen in only
+// one of two branches, and both ways have to lead back to the same old list.
+// Each write uses the bounds, the width and the distance of its own branch.
+// The equation of one branch never goes into the other one, and the claim is
+// never a premise. The claim names at most the read that is asked for.
+use np_goal::fail;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_num::Num;
+use np_num::int_value;
+use np_num::lit;
+use np_num::magnitude;
+use np_num::none;
+use np_num::some;
+use np_prep::MAX_FACTS;
+use np_prep::Prep;
+use np_prep::calls;
+use np_prep::closed;
+use np_prep::conjuncts;
+use np_prep::fact;
+use np_prep::list_carrier;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_big::compare;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::EQ;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::OR;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::tm;
+
+fn assigns(a: u64, t: &Terms) -> bool { is_op(&t,a,EQ) && kind(&t,left(&t,a)) == VAR }
+fn is_read(a: u64, t: &Terms) -> bool { calls(&t,a,b"Makoto.Seq.get",2) }
+fn is_write(a: u64, t: &Terms) -> bool { calls(&t,a,b"Makoto.V2.list_splice",4) }
+// The value of the first equation for a variable, or 0.
+fn definition(facts: &[u64], v: u64, t: &Terms) -> u64 {
+    for i in 0usize..facts.len() { if assigns(facts[i],&t) { if left(&t,facts[i]) == v { return right(&t,facts[i]); } } }
+    0
+}
+
+// The parts of a conjunction. False at a limit.
+fn collect(a: u64, facts: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    if facts.len() >= 3*MAX_FACTS { return false; }
+    if !is_op(&t,a,AND) { push(&mut facts,a); return true; }
+    if !collect(left(&t,a),&mut facts,&t) { return false; }
+    collect(right(&t,a),&mut facts,&t)
+}
+// The facts of the branch with a condition. `others` keeps the implications
+// with another condition.
+fn branch(facts: &[u64], guard: u64, others: bool, out: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    for i in 0usize..facts.len() {
+        let f = facts[i];
+        let mut own = f;
+        if is_op(&t,f,IMP) {
+            if left(&t,f) == guard { own = right(&t,f); } else if !others { continue; }
+        }
+        if !collect(own,&mut out,&t) { return false; }
+    }
+    true
+}
+
+// ---- Writes that miss a cell --------------------------------------------------------------------------
+
+// A term as a base plus a numeral, through the equations of variables.
+struct Offset { base: u64, n: u64 }
+fn offset(facts: &[u64], from: u64, t: &Terms) -> Offset {
+    let mut a = from;
+    for i in 0usize..8 {
+        if is_op(&t,a,ADD) { if kind(&t,right(&t,a)) == INT { return Offset { base: left(&t,a), n: right(&t,a) }; } }
+        a = definition(&facts,a,&t);
+        if a == 0 { break; }
+    }
+    Offset { base: 0, n: 0 }
+}
+
+// The write is within the old list and has the width of the new cells.
+fn fits(facts: &[u64], write: u64, t: &mut Terms) -> bool uses alloc {
+    let prior = arg(&t,write,1);
+    let lo = arg(&t,write,2);
+    let hi = arg(&t,write,3);
+    let reply = arg(&t,write,4);
+    let zero = num(0,&mut t);
+    let start = le(zero,lo,&mut t);
+    let ordered = le(lo,hi,&mut t);
+    let size = seq_len(prior,&mut t);
+    let end = le(hi,size,&mut t);
+    let width = infix(SUB,hi,lo,&mut t);
+    let given = seq_len(reply,&mut t);
+    let exact = eq(given,width,&mut t);
+    contains(&facts,start) && contains(&facts,ordered) && contains(&facts,end) && contains(&facts,exact)
+}
+fn framed(facts: &[u64], write: u64, index: u64, t: &mut Terms) -> bool uses alloc {
+    let j = offset(&facts,index,&t);
+    if j.base == 0 { return false; }
+    let lo = offset(&facts,arg(&t,write,2),&t);
+    let hi = offset(&facts,arg(&t,write,3),&t);
+    let mut outside = false;
+    if lo.base == j.base { outside = compare(j.n,lo.n,&t) == 0; }
+    if !outside && hi.base == j.base { outside = compare(hi.n,j.n,&t) != 2; }
+    outside && fits(&facts,write,&mut t)
+}
+
+// ---- Bounds ---------------------------------------------------------------------------------------------
+
+struct Range { good: bool, low: i128, high: i128 }
+fn no_range() -> Range { Range { good: false, low: 0, high: 0 } }
+fn range(low: Num, high: Num) -> Range { Range { good: low.good && high.good, low: low.v, high: high.v } }
+
+fn quotient(x: i128, y: i128) -> Num { np_num::signed((x < 0) != (y < 0),magnitude(x)/magnitude(y)) }
+fn least(a: i128, b: i128) -> i128 { if a < b { a } else { b } }
+fn most(a: i128, b: i128) -> i128 { if a > b { a } else { b } }
+
+// With a divisor of one sign, the ends of x / y are at the corners, since
+// truncation keeps the order. A remainder has the sign of the dividend, is
+// smaller than the divisor and never larger than the dividend.
+fn truncate(x: &Range, y: &Range, rem: bool) -> Range {
+    if y.low <= 0 && 0 <= y.high { return no_range(); }
+    if rem {
+        let a = if y.low < 0 { np_num::neg(y.low) } else { some(y.low) };
+        let b = if y.high < 0 { np_num::neg(y.high) } else { some(y.high) };
+        if !a.good || !b.good { return no_range(); }
+        let m = most(a.v,b.v)-1;
+        return Range { good: true, low: most(least(x.low,0),-m), high: least(most(x.high,0),m) };
+    }
+    let a = quotient(x.low,y.low);
+    let b = quotient(x.low,y.high);
+    let c = quotient(x.high,y.low);
+    let d = quotient(x.high,y.high);
+    Range { good: a.good && b.good && c.good && d.good, low: least(least(a.v,b.v),least(c.v,d.v)), high: most(most(a.v,b.v),most(c.v,d.v)) }
+}
+
+// The bounds of a term, or of its difference from a base when `base` is not
+// 0. Then exactly one summand has the base. Every answer has a finite
+// derivation, also when the equations have a cycle.
+fn span(facts: &[u64], a: u64, base: u64, room: &mut usize, t: &Terms) -> Range {
+    if room == 0 { return no_range(); }
+    room -= 1;
+    if base == a { return Range { good: true, low: 0, high: 0 }; }
+    let k = kind(&t,a);
+    if k == INT {
+        if base != 0 { return no_range(); }
+        let n = int_value(&t,a);
+        return range(n,n);
+    }
+    let plus = is_op(&t,a,ADD);
+    if plus || is_op(&t,a,SUB) {
+        let mut x = span(&facts,left(&t,a),base,&mut room,&t);
+        let mut y = no_range();
+        if x.good { y = span(&facts,right(&t,a),0,&mut room,&t); }
+        else if base != 0 && plus {
+            x = span(&facts,left(&t,a),0,&mut room,&t);
+            if x.good { y = span(&facts,right(&t,a),base,&mut room,&t); }
+        }
+        if !x.good || !y.good { return no_range(); }
+        if plus { return range(np_num::add(x.low,y.low),np_num::add(x.high,y.high)); }
+        return range(np_num::sub(x.low,y.high),np_num::sub(x.high,y.low));
+    }
+    let rem = calls(&t,a,b"Int.tmod",2);
+    if rem || calls(&t,a,b"Int.tdiv",2) {
+        if base != 0 { return no_range(); }
+        let x = span(&facts,arg(&t,a,1),0,&mut room,&t);
+        if !x.good { return no_range(); }
+        let y = span(&facts,arg(&t,a,2),0,&mut room,&t);
+        if !y.good { return no_range(); }
+        return truncate(&x,&y,rem);
+    }
+    if k != VAR { return no_range(); }
+    let mut low = none();
+    let mut high = none();
+    if base == 0 {
+        for i in 0usize..facts.len() {
+            if !is_op(&t,facts[i],LE) { continue; }
+            if left(&t,facts[i]) == a {
+                let n = int_value(&t,right(&t,facts[i]));
+                if n.good && (!high.good || n.v < high.v) { high = n; }
+            }
+            if right(&t,facts[i]) == a {
+                let n = int_value(&t,left(&t,facts[i]));
+                if n.good && (!low.good || n.v > low.v) { low = n; }
+            }
+        }
+    }
+    let value = definition(&facts,a,&t);
+    if value != 0 {
+        let s = span(&facts,value,base,&mut room,&t);
+        if s.good && (!low.good || s.low > low.v) { low = some(s.low); }
+        if s.good && (!high.good || s.high < high.v) { high = some(s.high); }
+    }
+    if !low.good || !high.good || low.v > high.v { return no_range(); }
+    range(low,high)
+}
+
+// The same as `framed` with bounds in place of exact offsets.
+fn apart(facts: &[u64], write: u64, j: u64, t: &mut Terms) -> bool uses alloc {
+    let mut base = j;
+    let mut at = some(0);
+    if is_op(&t,j,ADD) { base = left(&t,j); at = int_value(&t,right(&t,j)); } else if kind(&t,j) != VAR { return false; }
+    if !at.good || !fits(&facts,write,&mut t) { return false; }
+    let mut room = 48usize;
+    let lo = span(&facts,arg(&t,write,2),base,&mut room,&t);
+    if lo.good && at.v < lo.low { return true; }
+    room = 48;
+    let hi = span(&facts,arg(&t,write,3),base,&mut room,&t);
+    hi.good && hi.high <= at.v
+}
+
+// ---- Joined branches ------------------------------------------------------------------------------------
+
+const LIMIT: u64 = 0;
+const NO: u64 = 1;
+const YES: u64 = 2;
+
+fn splits(facts: &[u64], guard: u64, v: u64, t: &Terms) -> bool {
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],IMP) { continue; }
+        let body = right(&t,facts[i]);
+        if left(&t,facts[i]) == guard && assigns(body,&t) { if left(&t,body) == v { return true; } }
+    }
+    false
+}
+
+// Whether these facts give version[j] = old[j]. A cycle of names and a spent
+// limit give nothing.
+fn preserves(facts: &[u64], version: u64, prior: u64, j: u64, depth: usize, room: &mut usize, bounds: bool, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return LIMIT; }
+    room -= 1;
+    if version == prior { return YES; }
+    if depth == 0 { return LIMIT; }
+    let value = definition(&facts,version,&t);
+    if value != 0 {
+        if kind(&t,value) == VAR { return preserves(&facts,value,prior,j,depth-1,&mut room,bounds,&mut t); }
+        if !is_write(value,&t) { return NO; }
+        let before = arg(&t,value,1);
+        if kind(&t,before) != VAR { return NO; }
+        let misses = if bounds { apart(&facts,value,j,&mut t) } else { framed(&facts,value,j,&mut t) };
+        if !misses { return NO; }
+        return preserves(&facts,before,prior,j,depth-1,&mut room,bounds,&mut t);
+    }
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],OR) { continue; }
+        let yes = left(&t,facts[i]);
+        let no = right(&t,facts[i]);
+        if !splits(&facts,yes,version,&t) || !splits(&facts,no,version,&t) { continue; }
+        let mut first: Vec<u64> = vec_new();
+        if !branch(&facts,yes,true,&mut first,&t) { return LIMIT; }
+        let v = preserves(&first,version,prior,j,depth-1,&mut room,bounds,&mut t);
+        if v != YES { return v; }
+        let mut second: Vec<u64> = vec_new();
+        if !branch(&facts,no,true,&mut second,&t) { return LIMIT; }
+        return preserves(&second,version,prior,j,depth-1,&mut room,bounds,&mut t);
+    }
+    NO
+}
+
+fn add_facts(p: &mut Prep, facts: &[u64]) -> bool uses alloc {
+    for i in 0usize..facts.len() { if !fact(&mut p,facts[i]) { return false; } }
+    true
+}
+
+// A read of a list that is either written or the old one.
+pub fn joined(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let hyps = conjuncts(&p,&t);
+    if hyps.len() > 2*MAX_FACTS { return false; }
+    let mut any = false;
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..hyps.len() {
+        let h = hyps[i];
+        if is_op(&t,h,IMP) {
+            let body = right(&t,h);
+            if assigns(body,&t) { if np_prep::called(&t,right(&t,body)) != np_prep::NO_NAME { if np_term::named(&t,np_prep::called(&t,right(&t,body)),b"Makoto.V2.list_splice") { any = true; } } }
+        }
+        if assigns(h,&t) { let a = right(&t,h); if is_read(a,&t) && closed(&p,a,&t) { push(&mut reads,a); } }
+    }
+    if !any { return fail(&mut p.g,b"no guarded splice",&mut t); }
+    if reads.len() == 0 { return false; }
+    let mut derived: Vec<u64> = vec_new();
+    let mut room = 8*MAX_FACTS;
+    for i in 0usize..hyps.len() {
+        if !is_op(&t,hyps[i],OR) { continue; }
+        let mut yes: Vec<u64> = vec_new();
+        if !branch(&hyps,left(&t,hyps[i]),false,&mut yes,&t) { return false; }
+        let mut no: Vec<u64> = vec_new();
+        if !branch(&hyps,right(&t,hyps[i]),false,&mut no,&t) { return false; }
+        for k in 0usize..yes.len() {
+            if !assigns(yes[k],&t) { continue; }
+            let written = left(&t,yes[k]);
+            let write = right(&t,yes[k]);
+            if !is_write(write,&t) { continue; }
+            let prior = arg(&t,write,1);
+            if kind(&t,prior) != VAR || !closed(&p,write,&t) { continue; }
+            for r in 0usize..reads.len() {
+                if room == 0 { return false; }
+                room -= 1;
+                let list = arg(&t,reads[r],1);
+                let j = arg(&t,reads[r],2);
+                let new = eq(list,written,&mut t);
+                let same = eq(list,prior,&mut t);
+                if !contains(&yes,new) || !contains(&no,same) { continue; }
+                if !framed(&yes,write,j,&mut t) { continue; }
+                let before = seq_get(prior,j,&mut t);
+                let f = eq(reads[r],before,&mut t);
+                if contains(&derived,f) { continue; }
+                if derived.len() >= MAX_FACTS { return false; }
+                push(&mut derived,f);
+            }
+        }
+    }
+    if derived.len() == 0 { return fail(&mut p.g,b"no disjoint read through a joined splice",&mut t); }
+    add_facts(&mut p,&derived)
+}
+
+// The same through any number of nested branches.
+pub fn branches(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let facts = conjuncts(&p,&t);
+    if facts.len() > 3*MAX_FACTS { return false; }
+    let mut any = false;
+    for i in 0usize..facts.len() { if is_op(&t,facts[i],OR) { any = true; } }
+    if !any { return fail(&mut p.g,b"no branch cover",&mut t); }
+    let mut earlier: Vec<u64> = vec_new();
+    let mut derived: Vec<u64> = vec_new();
+    let mut room = 8*MAX_FACTS;
+    for i in 0usize..facts.len() {
+        if !assigns(facts[i],&t) { continue; }
+        let read = right(&t,facts[i]);
+        if !is_read(read,&t) { continue; }
+        let list = arg(&t,read,1);
+        let j = arg(&t,read,2);
+        if kind(&t,list) != VAR || !closed(&p,read,&t) { continue; }
+        let c = list_carrier(&p,list,&mut t);
+        if c == 0 { continue; }
+        for k in 0usize..earlier.len() {
+            let prior = earlier[k];
+            if prior == list { continue; }
+            if list_carrier(&p,prior,&mut t) != c { continue; }
+            let v = preserves(&facts,list,prior,j,32,&mut room,false,&mut t);
+            if v == LIMIT { return false; }
+            if v == NO { continue; }
+            let before = seq_get(prior,j,&mut t);
+            let f = eq(read,before,&mut t);
+            if contains(&derived,f) { continue; }
+            if derived.len() >= MAX_FACTS { return false; }
+            push(&mut derived,f);
+        }
+        if !contains(&earlier,list) { push(&mut earlier,list); }
+    }
+    if derived.len() == 0 { return fail(&mut p.g,b"no preserved read through branches",&mut t); }
+    add_facts(&mut p,&derived)
+}
+
+// A loop invariant that compares a read with an earlier value. The claim says
+// which read. The list before the loop comes from a premise.
+pub fn frame(p: &mut Prep, bounds: bool, t: &mut Terms) -> bool uses alloc {
+    let goal = p.g.claim;
+    if !is_op(&t,goal,EQ) { return fail(&mut p.g,b"no read equality",&mut t); }
+    let facts = conjuncts(&p,&t);
+    if facts.len() > 3*MAX_FACTS { return false; }
+    let mut room = 8*MAX_FACTS;
+    for side in 1usize..3 {
+        let read = arg(&t,goal,side);
+        let snapshot = arg(&t,goal,3-side);
+        if !is_read(read,&t) { continue; }
+        let list = arg(&t,read,1);
+        let j = arg(&t,read,2);
+        if kind(&t,list) != VAR || !closed(&p,read,&t) { continue; }
+        let c = list_carrier(&p,list,&mut t);
+        if c == 0 { continue; }
+        for i in 0usize..facts.len() {
+            if !is_op(&t,facts[i],EQ) { continue; }
+            let mut before = 0u64;
+            if left(&t,facts[i]) == snapshot { before = right(&t,facts[i]); } else if right(&t,facts[i]) == snapshot { before = left(&t,facts[i]); }
+            if before == 0 { continue; }
+            if !is_read(before,&t) { continue; }
+            let prior = arg(&t,before,1);
+            if kind(&t,prior) != VAR || arg(&t,before,2) != j || prior == list { continue; }
+            if list_carrier(&p,prior,&mut t) != c { continue; }
+            let v = preserves(&facts,list,prior,j,32,&mut room,bounds,&mut t);
+            if v == LIMIT { return false; }
+            if v == YES { let f = eq(read,before,&mut t); return fact(&mut p,f); }
+        }
+    }
+    fail(&mut p.g,b"no preserved loop read",&mut t)
+}
+
+// The range of each division or remainder that truncates.
+pub fn signed_ranges(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let facts = conjuncts(&p,&t);
+    if facts.len() > 3*MAX_FACTS { return false; }
+    let mut more: Vec<u64> = vec_new();
+    for i in 0usize..facts.len() {
+        if !assigns(facts[i],&t) { continue; }
+        let v = left(&t,facts[i]);
+        let a = right(&t,facts[i]);
+        if !calls(&t,a,b"Int.tdiv",2) && !calls(&t,a,b"Int.tmod",2) { continue; }
+        let c = get(&p.vars,arg(&t,v,0));
+        if c == 0 { continue; }
+        if kind(&t,c) != INT_C || !closed(&p,a,&t) { continue; }
+        let mut room = 96usize;
+        let s = span(&facts,a,0,&mut room,&t);
+        if !s.good { continue; }
+        let low = lit(s.low,&mut t);
+        let high = lit(s.high,&mut t);
+        let xs = [low, v, high];
+        push(&mut more,tm(b"(& (<= $0 $1) (<= $1 $2))",&xs,&mut t));
+    }
+    if more.len() == 0 { return fail(&mut p.g,b"no bounded truncating operation",&mut t); }
+    add_facts(&mut p,&more)
+}
+
+// Every quotient and remainder of small rectangles is inside of its range.
+fn encloses(x: &Range, y: &Range, rem: bool) -> bool {
+    let r = truncate(&x,&y,rem);
+    if r.good != (y.low > 0 || y.high < 0) { return false; }
+    if !r.good { return true; }
+    let mut u = x.low;
+    while u <= x.high {
+        let mut v = y.low;
+        while v <= y.high {
+            let q = quotient(u,v).v;
+            let z = if rem { u-q*v } else { q };
+            if z < r.low || z > r.high { return false; }
+            v += 1;
+        }
+        u += 1;
+    }
+    true
+}
+fn rectangles(low: i128, high: i128) -> bool {
+    let x = Range { good: true, low: low, high: high };
+    let mut a = -5i128;
+    while a <= 5 {
+        let mut b = a;
+        while b <= 5 {
+            let y = Range { good: true, low: a, high: b };
+            if !encloses(&x,&y,false) || !encloses(&x,&y,true) { return false; }
+            b += 1;
+        }
+        a += 1;
+    }
+    true
+}
+#[test]
+fn truncate_test() {
+    let mut low = -4i128;
+    while low <= 4 {
+        let mut high = low;
+        while high <= 4 { let good = rectangles(low,high); assert good; high += 1; }
+        low += 1;
+    }
+    let all = Range { good: true, low: np_num::MIN, high: 1 };
+    let minus = Range { good: true, low: -1, high: -1 };
+    let r = truncate(&all,&minus,false);
+    assert !r.good;
+}

@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 BENCH = HERE.parent / "benchmark"
 sys.path.insert(0, str(BENCH))
 sys.path.insert(0, str(HERE))
-from strict_scalar import SANITIZE, SEED, SELFHOST, bind
+from strict_scalar import SANITIZE, SEED, TOOLCHAIN, bind
 
 FRAME_HASH = "6f27af3536607abd8d4e94a00733c84d41563b05515128ec086627554443f87b"
 # Both checked and release observations at Iroha 89227f74 have this digest.
@@ -120,7 +120,7 @@ def driver_source(tmp, seed, image):
         shutil.copyfile(BENCH / "crc_reference.mkt", local / "crc_reference.mkt")
         for name in ("simdutf8", "payload", "frame"):
             package = "simdutf8" if name == "simdutf8" else "norito"
-            for path in (SELFHOST / "norito-pinned" / package / "src").glob(name + ".*mkt"):
+            for path in (TOOLCHAIN / "norito-pinned" / package / "src").glob(name + ".*mkt"):
                 shutil.copyfile(path, local / path.name)
         frame = local / "frame.mkt"
         contents = frame.read_bytes()
@@ -135,7 +135,7 @@ def driver_source(tmp, seed, image):
         modules = imports + modules
     (local / "main.mkt").write_text(driver)
     source = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", local / "main.mkt", tmp / "src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", local / "main.mkt", tmp / "src",
         "bytes", "crc64_xz", "leb128", "little_endian", "utf8", "--", *modules,
     ])
     program = subprocess.check_output([seed], input=source).decode()

@@ -1,0 +1,334 @@
+// Select a quarter of a private example batch for a second search.
+// Freeze ranks before loading any second answer from the test set.
+// Strict headers, ID order and independent program replay follow choose.mkt.
+mod real;
+mod point;
+mod history;
+mod replay;
+mod wire;
+use std::bytes::equal;
+use std::bytes::append;
+use std::csv::field;
+
+fn header(data: &[u8], expected: &[u8]) -> Option<usize> {
+    let n = expected.len();
+    if data.len() <= n || !equal(&data[0..n],&expected) { return None; }
+    if data[n] == 10 { return Some(n+1); }
+    if data[n] == 13 && n+1 < data.len() && data[n+1] == 10 { return Some(n+2); }
+    None
+}
+
+struct Entry { next: usize, cost: usize }
+
+fn checked(data: &[u8], pos: usize, id: &[u8], start: &[u64], targets: &[u64],
+           limit: u64, code: &mut [u8]) -> Option<Entry> uses alloc {
+    let key = field(&data,pos)?;
+    if key.last || !equal(&data[key.start..key.end],&id) { return None; }
+    let body = field(&data,key.next)?;
+    if !body.last || body.end-body.start > 262144 { return None; }
+    let next = body.next;
+    let text = std::csv::value(&data,body)?;
+    let n = wire::decode(&text,&mut code)?;
+    let cost = replay::score(&start,&targets,limit,&code[0..n])?;
+    Some(Entry { next: next, cost: cost })
+}
+
+
+fn gcd(a:u64,b:u64)->u64 {
+    let mut x=a;let mut y=b;
+    while y!=0 {let z=x%y;x=y;y=z;}
+    x
+}
+
+// For the leading fractional ratio a/b count interiors of chains.
+// A middle target must have both an exact predecessor and successor.
+fn metrics(xs:&[u64],cost:usize,divisions:usize)->[usize;8] {
+    let mut hist=[0usize;4225];
+    let mut best=0usize;
+    let mut ints=0usize;
+    for i in 0usize..xs.len() {
+        for j in i+1..xs.len() {
+            let g=gcd(xs[i],xs[j]);
+            let a=xs[j]/g; let b=xs[i]/g;
+            if a>64 {continue;}
+            let k=(65*a+b) as usize;
+            hist[k]+=1;
+            if b==1 && hist[k]>ints {ints=hist[k];}
+            if b>1 && (hist[k]>hist[best] || (hist[k]==hist[best] && k<best)) {best=k;}
+        }
+    }
+    let mut n=0usize;
+    let mut m=0usize;
+    let mut den=0usize;
+    if hist[best]>=3 {
+        den=best%65;
+        let a=(best/65) as u128;let b=den as u128;
+        for i in 0usize..xs.len() {
+            let v=xs[i] as u128;
+            let mut down=false;let mut up=false;
+            for j in 0usize..xs.len() {
+                let w=xs[j] as u128;
+                if w*a==v*b {down=true;}
+                if w*b==v*a {up=true;}
+            }
+            if up && down {n+=1;}
+        }
+        m=hist[best];
+    }
+    let mut big=xs[xs.len()-1];let mut digits=0usize;
+    while big!=0 {big=big/10;digits+=1;}
+    let l=xs.len();
+    [100*n/l,100*m/l,100*ints/l,den,10*cost/l,100*divisions/l,l,digits]
+}
+
+struct Table {
+    count: usize,
+    start: [usize;1001], end: [usize;1001],
+    keys: [u64;1001], picked: [bool;1001]
+}
+
+fn table()->Table {
+    Table { count:0, start:[0usize;1001],end:[0usize;1001],
+            keys:[0u64;1001],picked:[false;1001] }
+}
+
+fn method(arg:&[u8])->Option<usize> {
+    if equal(&arg,b"learn") {return Some(1usize);}
+    if equal(&arg,b"chains") {return Some(2usize);}
+    if equal(&arg,b"length") {return Some(3usize);}
+    if equal(&arg,b"shuffle") {return Some(4usize);}
+    if arg.len()==9 && equal(&arg[0..7],b"shuffle") &&
+       arg[7]>=48 && arg[7]<=49 && arg[8]>=48 && arg[8]<=57 {
+        let j=10*((arg[7]-48) as usize)+((arg[8]-48) as usize);
+        if j<16 {return Some(4+j);}
+    }
+    None
+}
+
+fn rank(policy:usize,x:&[usize],cost:usize,points:&[u64],scores:&[u64],rng:&mut [u64])->Option<u64> uses alloc {
+    if x.len()!=8 {return None;}
+    if policy==1 {
+        let scale=[40usize,60,70,60,100,100,130,16];
+        let mut spans:Vec<u128> = vec_new();let mut row:Vec<u128> = vec_new();
+        if !vec_try_reserve(&mut spans,8) || !vec_try_reserve(&mut row,8) {return None;}
+        for j in 0usize..8 {vec_push(&mut spans,scale[j] as u128);vec_push(&mut row,x[j] as u128);}
+        let mut samples:Vec<u128> = vec_new();let mut y:Vec<u128> = vec_new();
+        if !vec_try_reserve(&mut samples,points.len()) || !vec_try_reserve(&mut y,scores.len()) {return None;}
+        for i in 0usize..points.len() {vec_push(&mut samples,points[i] as u128);}
+        for i in 0usize..scores.len() {vec_push(&mut y,scores[i] as u128);}
+        let gain=history::predict(&spans,&samples,&y,&row)?;
+        return Some((gain as u64)*1000+(x[0] as u64));
+    }
+    if policy==2 {return Some(x[0] as u64);}
+    if policy==3 {return Some(cost as u64);}
+    if policy>=4 && policy<20 {return Some(history::word(&mut rng));}
+    None
+}
+
+fn pick(t:&mut Table)->bool {
+    if t.count<4 || t.count>1000 {return false;}
+    for z in 0usize..t.count/4 {
+        let mut best=0usize;
+        for i in 1usize..1001 {
+            if t.start[i]!=0 && !t.picked[i] && (best==0 || t.keys[i]>t.keys[best]) {best=i;}
+        }
+        if best==0 {return false;}
+        t.picked[best]=true;
+    }
+    true
+}
+
+struct Puzzle { id:usize, from:usize, to:usize, next:usize, n:usize, m:usize, limit:u64 }
+
+fn parse(data:&[u8],p:usize,start:&mut [u64],xs:&mut [u64])->Option<Puzzle> {
+    let name=field(&data,p)?;
+    if name.last || name.end-name.start!=12 || !equal(&data[name.start..name.start+8],b"example_") {return None;}
+    let id=std::decimal::parse_u64(&data[name.start+8..name.end])?;
+    if id==0 || id>1000 {return None;}
+    let init=field(&data,name.next)?;
+    let list=field(&data,init.next)?;
+    let bound=field(&data,list.next)?;
+    let regs=field(&data,bound.next)?;
+    if init.last || list.last || bound.last || !regs.last || !equal(&data[regs.start..regs.end],b"48") {return None;}
+    let n=wire::numbers(&data[init.start..init.end],&mut start)?;
+    let m=wire::numbers(&data[list.start..list.end],&mut xs)?;
+    let limit=std::decimal::canonical_u64(&data[bound.start..bound.end])?;
+    if !replay::valid(&start[0..n],&xs[0..m],limit) {return None;}
+    Some(Puzzle {id:id as usize,from:name.start,to:name.end,next:regs.next,n:n,m:m,limit:limit})
+}
+
+fn scan(policy:usize,data:&[u8],base:&[u8],other:&[u8],points:&mut Vec<u64>,scores:&mut Vec<u64>,t:&mut Table)->Option<usize> uses alloc {
+    let mut p=header(&data,b"id,starting_values,targets,value_limit,registers")?;
+    let mut a=header(&base,b"id,program")?;
+    let mut b=0usize;
+    if policy==0 {b=header(&other,b"id,program")?;}
+    let mut start=[0u64;48];let mut xs=[0u64;128];let mut code=[0u8;16384];
+    let mut prev=0usize; let mut total=0usize;
+    let mut rng=[914173u64];
+    if policy>=4 && policy<20 {rng[0]+=104729*((policy-4) as u64);}
+    while p<data.len() {
+        let q=parse(&data,p,&mut start,&mut xs)?;
+        if q.id<=prev {return None;}
+        prev=q.id;
+        let l=checked(&base,a,&data[q.from..q.to],&start[0..q.n],&xs[0..q.m],q.limit,&mut code)?;
+        let mut divisions=0usize;
+        for j in 0usize..l.cost {if code[4*j]==47 {divisions+=1;}}
+        let x=metrics(&xs[0..q.m],l.cost,divisions);
+        if policy==0 {
+            let r=checked(&other,b,&data[q.from..q.to],&start[0..q.n],&xs[0..q.m],q.limit,&mut code)?;
+            if !vec_try_reserve(&mut points,8) || !vec_try_reserve(&mut scores,1) {return None;}
+            for j in 0usize..8 {vec_push(&mut points,x[j] as u64);}
+            let gain=if l.cost>r.cost {l.cost-r.cost} else {0usize};
+            vec_push(&mut scores,gain as u64);
+            b=r.next;
+        } else {
+            let key=rank(policy,&x,l.cost,&points,&scores,&mut rng)?;
+            t.keys[q.id]=key;
+            t.start[q.id]=p;t.end[q.id]=q.next;t.count+=1;
+        }
+        total+=l.cost; a=l.next;p=q.next;
+    }
+    if prev==0 || a!=base.len() || b!=other.len() {return None;}
+    Some(total)
+}
+
+fn emit(data:&[u8],t:&Table,out:&mut Vec<u8>)->bool uses alloc {
+    if !append(&mut out,b"id,starting_values,targets,value_limit,registers\n") {return false;}
+    for i in 1usize..1001 {
+        if t.picked[i] && !append(&mut out,&data[t.start[i]..t.end[i]]) {return false;}
+    }
+    true
+}
+
+fn combine(data:&[u8],base:&[u8],other:&[u8],t:&Table,out:&mut Vec<u8>)->Option<usize> uses alloc {
+    let mut a=header(&base,b"id,program")?;
+    let mut b=header(&other,b"id,program")?;
+    if !append(&mut out,b"id,program\n") {return None;}
+    let mut start=[0u64;48];let mut xs=[0u64;128];
+    let mut left=[0u8;16384];let mut right=[0u8;16384];
+    let mut total=0usize;
+    for i in 1usize..1001 {
+        if t.start[i]==0 {continue;}
+        let q=parse(&data,t.start[i],&mut start,&mut xs)?;
+        if q.id!=i {return None;}
+        let l=checked(&base,a,&data[q.from..q.to],&start[0..q.n],&xs[0..q.m],q.limit,&mut left)?;
+        let mut cost=l.cost;
+        if t.picked[i] {
+            let r=checked(&other,b,&data[q.from..q.to],&start[0..q.n],&xs[0..q.m],q.limit,&mut right)?;
+            b=r.next;
+            if r.cost<cost {
+                cost=r.cost;
+                for j in 0usize..4*cost {left[j]=right[j];}
+            }
+        }
+        let body=wire::cell(&left[0..4*cost])?;
+        if !append(&mut out,&data[q.from..q.to]) || !append(&mut out,b",") ||
+           !append(&mut out,&body) || !append(&mut out,b"\n") {return None;}
+        a=l.next;total+=cost;
+    }
+    if a!=base.len() || b!=other.len() {return None;}
+    Some(total)
+}
+fn load(i: usize, cap: usize) -> Result<Vec<u8>,i64> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let n = os_arg(i,&mut path);
+    if n <= 0 { return Err(-22); }
+    std::fs::read(&path[0..n as usize],cap)
+}
+
+// METHOD TRAIN ORBIT_TRAIN FINISH_TRAIN TEST ORBIT_TEST [FINISH_SELECTED] OUT
+fn run()->Result<usize,i64> uses env, fs, alloc {
+    let mut arg=[0u8;64];
+    let n=os_arg(1,&mut arg);
+    if n<=0 {return Err(-22);}
+    let mut policy=0usize;
+    match method(&arg[0..n as usize]) {
+        Some(value)=>{policy=value;},
+        None=>{return Err(-22);}
+    }
+    let train=load(2,16777216)?;
+    let l=load(3,268435456)?;
+    let r=load(4,268435456)?;
+    let data=load(5,16777216)?;
+    let base=load(6,268435456)?;
+    let mut t=table();
+    let mut points:Vec<u64> = vec_new();
+    let mut scores:Vec<u64> = vec_new();
+    match scan(0,&train,&l,&r,&mut points,&mut scores,&mut t) {
+        None=>{return Err(-22);},Some(v)=>{}
+    }
+    let mut cost=0usize;
+    match scan(policy,&data,&base,b"",&mut points,&mut scores,&mut t) {
+        None=>{return Err(-22);},Some(v)=>{cost=v;}
+    }
+    if !pick(&mut t) {return Err(-22);}
+    let mut out:Vec<u8> = vec_new();
+    let mut path=[0u8;4096];
+    let mut extra=[0u8;1];
+    let tail=os_arg(8,&mut path);
+    let mut len=tail;
+    if tail == -2 {
+        len=os_arg(7,&mut path);
+        if !emit(&data,&t,&mut out) {return Err(-22);}
+    } else {
+        if tail<=0 || os_arg(9,&mut extra)!=-2 {return Err(-22);}
+        let other=load(7,268435456)?;
+        match combine(&data,&base,&other,&t,&mut out) {
+            None=>{return Err(-22);},Some(v)=>{cost=v;}
+        }
+    }
+    if len<=0 {return Err(-22);}
+    std::fs::write_new(&path[0..len as usize],&out)?;
+    Ok(cost)
+}
+
+fn main()->u8 uses env,fs,io,alloc {
+    match run() {
+        Ok(score)=>{print_str("instructions=");print_uint(score as u64);println();0},
+        Err(_)=>{eprint_bytes(b"budget: invalid inputs or destination unavailable\n");1}
+    }
+}
+
+#[test]
+fn chains_and_ties() uses alloc {
+    let xs=[8u64,12,18,27];
+    let x=metrics(&xs,20,3);
+    assert x[0]==50 && x[1]==75 && x[2]==0 && x[3]==2;
+    let amb=[8u64,12,18,28];
+    assert metrics(&amb,1,0)[0]==0;
+    let mut t=table();
+    for i in 1usize..9 {t.start[i]=i;}
+    t.count=8;t.keys[5]=7;
+    assert pick(&mut t) && t.picked[1] && t.picked[5] && !t.picked[2];
+    let mut rng=[42u64];let costs=[3u64,9];
+    let inputs=[50u64,75,0,2,50,75,4,2,0,0,0,0,100,0,60,9];
+    assert rank(1,&x,20,&inputs,&costs,&mut rng)==Some(3050u64);
+    assert rank(2,&x,20,&inputs,&costs,&mut rng)==Some(50u64);
+    assert rank(3,&x,20,&inputs,&costs,&mut rng)==Some(20u64);
+    assert method(b"shuffle00")==Some(4usize) && method(b"shuffle15")==Some(19usize);
+    assert method(b"shuffle16")==None && method(b"shuffle1")==None && method(b"shuffle0A")==None;
+    assert method(b"learn")==Some(1usize) && method(b"guess")==None;
+}
+
+#[test]
+fn sparse_second_pass() uses alloc {
+    let puzzles=b"id,starting_values,targets,value_limit,registers\nexample_0001,[2],[2],8,48\nexample_0003,[2],[2],8,48\nexample_0004,[2],[2],8,48\nexample_0010,[2],[2],8,48\n";
+    let base=b"id,program\nexample_0001,[]\nexample_0003,[]\nexample_0004,[]\nexample_0010,\"[[\"\"+\"\",0,0,1]]\"\n";
+    let second=b"id,program\nexample_0010,[]\n";
+    let wrong=b"id,program\nexample_0003,[]\n";
+    let invalid=b"id,program\nexample_0010,\"[[\"\"+\"\",0,5,1]]\"\n";
+    let mut points:Vec<u64> = vec_new();let mut scores:Vec<u64> = vec_new();
+    let mut t=table();
+    assert scan(0,&puzzles,&base,&base,&mut points,&mut scores,&mut t)==Some(1usize);
+    assert t.count==0 && scores.len()==4;
+    assert scan(3,&puzzles,&base,b"",&mut points,&mut scores,&mut t)==Some(1usize);
+    assert pick(&mut t) && t.picked[10];
+    let mut rows:Vec<u8> = vec_new();
+    assert emit(&puzzles,&t,&mut rows);
+    assert equal(&rows,b"id,starting_values,targets,value_limit,registers\nexample_0010,[2],[2],8,48\n");
+    let mut out:Vec<u8> = vec_new();
+    assert combine(&puzzles,&base,&second,&t,&mut out)==Some(0usize);
+    assert combine(&puzzles,&base,&invalid,&t,&mut out)==None;
+    assert combine(&puzzles,&base,&wrong,&t,&mut out)==None;
+    assert combine(&puzzles,&base,&base,&t,&mut out)==None;
+}

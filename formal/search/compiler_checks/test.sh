@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the Makoto driver on small records without building Rust observers.
+# Exercise the checker on small records without building the observers.
 set -eu
 source_dir=$(CDPATH="" cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -10,7 +10,7 @@ cd "$work"
 # Both predicate spellings produce the same suffix. Replacing the first
 # frees its earlier text for the unqualified program name.
 cat > files.json <<'JSON'
-{"rust":[["example","r##\"fn main() { if PRED { } }\"##"]],
+{"stored":[["example","r##\"fn main() { if PRED { } }\"##"]],
  "templates":[["PRED",["< 128",">= 128"]]],
  "samples":[["a","initial"],["a","replacement"],["b","initial"],["c","initial"]],
  "libraries":{
@@ -83,11 +83,6 @@ check 0 plant fault-place
 printf 'slice_sum-01\000\\163\\065\\056\\142\000\\163\\066\\056\\142\000' >expected.bin
 cmp expected.bin observed
 check 2 plant missing
-check 0 manifest '/work tree' driver
-grep -Fxq 'name = "native_claims"' observed
-grep -Fxq 'makoto-base = { path = "/work tree/crates/makoto-base" }' observed
-grep -Fxq 'overflow-checks = true' observed
-check 2 manifest /work unknown
 
 printf '%s\n' '{"program":"z","refused":"E0668"}' '{"program":"a","refused":"E0668"}' >before
 printf '%s\n' '{"program":"a","refused":"E0668"}' '{"program":"z","refused":"E0668"}' >after

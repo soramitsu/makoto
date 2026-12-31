@@ -1,0 +1,1071 @@
+// Functions, specification functions, lemmas and examples as finished Core
+// items (kotowari/02, 7 and 10; kotowari/03, 1 and 3).
+//
+// Each function here lowers one row of a table of fr_state. None means that
+// an error was reported. Lowering can add instances to the tables, so
+// fr_program repeats it until no row is left.
+//
+// A refined parameter or result becomes clauses in front of the written
+// ones. They are copies of the predicate, so each gets binders of its own.
+use diag::Span;
+use fr_body::Body;
+use fr_core::at;
+use fr_core::size;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::core_list;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::h_core;
+use fr_state::h_span;
+use fr_state::item;
+use fr_state::label;
+use fr_state::len;
+use fr_state::say;
+use fr_state::say_num;
+use fr_state::say_text;
+use fr_state::say_ty;
+use fr_state::word;
+
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+fn count(e: &Env, items: usize) -> usize { syn_ast::len(&e.tree, items) }
+fn child(e: &Env, items: usize, i: usize) -> usize { syn_ast::item(&e.tree, items, i) }
+fn span(e: &Env, n: usize) -> Span { syn_ast::span(&e.tree, n) }
+fn called(e: &Env, ident: usize) -> usize { syn_ast::name(&e.tree, ident) }
+fn flag(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+fn origin_of(role: usize) -> u64 {
+    if role == syn_ast::ROLE_SPEC { core_ids::CLAUSEORIGIN_SPECFILE } else { core_ids::CLAUSEORIGIN_INLINE }
+}
+
+// ---- Copies of predicates --------------------------------------------------
+
+// `value` replaces `self`. `names` holds pairs of a variable of the predicate
+// and its new number, innermost last.
+struct Renaming { value: u64, names: Vec<u64> }
+
+fn renamed(r: &Renaming, id: u64) -> u64 {
+    let mut i = r.names.len();
+    while i > 0 {
+        i -= 2;
+        if r.names[i] == id { return r.names[i + 1]; }
+    }
+    id
+}
+fn copies(e: &mut Env, b: &mut Body, r: &mut Renaming, terms: u64) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < size(&e, terms) {
+        let one = fr_core::item(&e, terms, i);
+        let t = copy_of(&mut e, &mut b, &mut r, one);
+        word(&mut out, t);
+        i += 1;
+    }
+    core_list(&mut e, &out)
+}
+// A binder with a fresh number, in scope from here on. Its range can use the
+// binders before it but not the binder itself.
+fn fresh(e: &mut Env, b: &mut Body, r: &mut Renaming, binder: u64) -> u64 uses alloc {
+    let mut range = at(&e, binder, core_ids::BINDER_RANGE);
+    if range != 0 {
+        let lo = at(&e, range - 1, 0);
+        let hi = at(&e, range - 1, 1);
+        let from = copy_of(&mut e, &mut b, &mut r, lo);
+        let to = copy_of(&mut e, &mut b, &mut r, hi);
+        range = fr_core::pair(&mut e, from, to) + 1;
+    }
+    let id = fr_body::new_bound(&mut b);
+    word(&mut r.names, at(&e, binder, core_ids::BINDER_ID));
+    word(&mut r.names, id);
+    let fields = [id, at(&e, binder, core_ids::BINDER_NAME), range, at(&e, binder, core_ids::BINDER_TY)];
+    fr_state::node(&mut e, &fields)
+}
+// The binders of a list. With `optional` its items are optional.
+fn fresh_all(e: &mut Env, b: &mut Body, r: &mut Renaming, binders: u64, optional: bool) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < size(&e, binders) {
+        let one = fr_core::item(&e, binders, i);
+        i += 1;
+        if optional && one == 0 { word(&mut out, 0); continue; }
+        let was = if optional { one - 1 } else { one };
+        let mut made = fresh(&mut e, &mut b, &mut r, was);
+        if optional { made += 1; }
+        word(&mut out, made);
+    }
+    core_list(&mut e, &out)
+}
+fn copy_arms(e: &mut Env, b: &mut Body, r: &mut Renaming, arms: u64) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < size(&e, arms) {
+        let arm = fr_core::item(&e, arms, i);
+        i += 1;
+        let mark = r.names.len();
+        let mut pattern = at(&e, arm, core_ids::SPECARM_PATTERN);
+        let k = fr_core::variant(&e, pattern);
+        let x = fr_core::content(&e, pattern);
+        if k == core_ids::SPECPATTERN_SOME && x != 0 {
+            let made = fresh(&mut e, &mut b, &mut r, x - 1);
+            pattern = fr_core::pick(&mut e, k, made + 1);
+        }
+        if k == core_ids::SPECPATTERN_BIND {
+            let binders = at(&e, x, core_ids::SPECBIND_BINDERS);
+            let index = at(&e, x, core_ids::SPECBIND_VARIANT);
+            let made = fresh_all(&mut e, &mut b, &mut r, binders, true);
+            let content = fr_core::pair(&mut e, made, index);
+            pattern = fr_core::pick(&mut e, k, content);
+        }
+        let was = at(&e, arm, core_ids::SPECARM_BODY);
+        let body = copy_of(&mut e, &mut b, &mut r, was);
+        fr_state::cut_words(&mut r.names, mark);
+        let new_arm = fr_core::pair(&mut e, body, pattern);
+        word(&mut out, new_arm);
+    }
+    core_list(&mut e, &out)
+}
+// The content of a term of kind k with its parts copied.
+fn copy_content(e: &mut Env, b: &mut Body, r: &mut Renaming, k: u64, x: u64) -> u64 uses alloc {
+    if k == core_ids::SPECKIND_BOUND { return renamed(&r, x); }
+    // How the content of each kind holds its parts: `.` none, 1 one, p two,
+    // t three, l a list, 0 one before a number, L a list after a number, M
+    // after two numbers, b two after an operator, m a match, e a `let`, q a
+    // quantifier.
+    let shapes = b".....1pL1....111bM011pttp.lLtmeqqLl01.M.tpp1.ppp111";
+    let shape = shapes[k as usize];
+    if shape == 46 { return x; }
+    if shape == 49 { return copy_of(&mut e, &mut b, &mut r, x); }
+    if shape == 108 { return copies(&mut e, &mut b, &mut r, x); }
+    let x0 = at(&e, x, 0);
+    let x1 = at(&e, x, 1);
+    if shape == 48 { let one = copy_of(&mut e, &mut b, &mut r, x0); return fr_core::pair(&mut e, one, x1); }
+    if shape == 76 { let all = copies(&mut e, &mut b, &mut r, x1); return fr_core::pair(&mut e, x0, all); }
+    if shape == 112 {
+        let one = copy_of(&mut e, &mut b, &mut r, x0);
+        let two = copy_of(&mut e, &mut b, &mut r, x1);
+        return fr_core::pair(&mut e, one, two);
+    }
+    if shape == 109 {
+        let one = copy_of(&mut e, &mut b, &mut r, x0);
+        let arms = copy_arms(&mut e, &mut b, &mut r, x1);
+        return fr_core::pair(&mut e, one, arms);
+    }
+    let mark = r.names.len();
+    if shape == 113 {
+        let binders = fresh_all(&mut e, &mut b, &mut r, x0, false);
+        let body = copy_of(&mut e, &mut b, &mut r, x1);
+        fr_state::cut_words(&mut r.names, mark);
+        return fr_core::pair(&mut e, binders, body);
+    }
+    let x2 = at(&e, x, 2);
+    if shape == 77 { let all = copies(&mut e, &mut b, &mut r, x2); return fr_core::triple(&mut e, x0, x1, all); }
+    if shape == 98 {
+        let one = copy_of(&mut e, &mut b, &mut r, x1);
+        let two = copy_of(&mut e, &mut b, &mut r, x2);
+        return fr_core::triple(&mut e, x0, one, two);
+    }
+    if shape == 116 {
+        let one = copy_of(&mut e, &mut b, &mut r, x0);
+        let two = copy_of(&mut e, &mut b, &mut r, x1);
+        let three = copy_of(&mut e, &mut b, &mut r, x2);
+        return fr_core::triple(&mut e, one, two, three);
+    }
+    assert shape == 101;
+    let value = copy_of(&mut e, &mut b, &mut r, x1);
+    let binder = fresh(&mut e, &mut b, &mut r, x0);
+    let body = copy_of(&mut e, &mut b, &mut r, x2);
+    fr_state::cut_words(&mut r.names, mark);
+    fr_core::triple(&mut e, binder, value, body)
+}
+fn copy_of(e: &mut Env, b: &mut Body, r: &mut Renaming, t: u64) -> u64 uses alloc {
+    let k = fr_core::term_kind(&e, t);
+    let place = at(&e, t, core_ids::SPEC_SPAN);
+    // The replacement belongs to the receiving item, so its variables are not
+    // those of the predicate. Only its position is that of `self`.
+    if k == core_ids::SPECKIND_SELFVALUE {
+        let fields = [at(&e, r.value, core_ids::SPEC_KIND), place, at(&e, r.value, core_ids::SPEC_TY)];
+        return fr_state::node(&mut e, &fields);
+    }
+    let x = fr_core::term_body(&e, t);
+    let new = copy_content(&mut e, &mut b, &mut r, k, x);
+    if new == x { return t; }
+    let kind = fr_core::pick(&mut e, k, new);
+    let fields = [kind, place, at(&e, t, core_ids::SPEC_TY)];
+    fr_state::node(&mut e, &fields)
+}
+
+// The clauses that a value of a refined type stands for: one for each named
+// refinement, from the base outward, about the value weakened to its base.
+fn refinement_clauses(e: &mut Env, b: &mut Body, value: u64, place: Span, out: &mut Vec<u64>) -> bool uses alloc {
+    let ty = fr_core::term_ty(&e, value);
+    let chain = fr_sema::refinement_chain(&mut e, ty);
+    let mut i = chain.len();
+    while i > 0 {
+        i -= 1;
+        if fr_state::tag(&e, chain[i]) != core_ids::TY_REFINED { continue; }
+        let id = fr_state::part(&e, chain[i]);
+        let row = fr_state::user_type(&e, id) - 1;
+        let pred = match fr_spec::force_pred(&mut e, row) { Some(p) => p, None => { return false; }, };
+        let base = fr_sema::refine_base(&mut e, id);
+        if base == 0 { return false; }
+        let own = if ty == base { value } else { fr_core::term(&mut e, core_ids::SPECKIND_COERCE, value, base, place) };
+        let mut r = Renaming { value: own, names: vec_new() };
+        let prop = copy_of(&mut e, &mut b, &mut r, pred);
+        let c = fr_core::clause(&mut e, core_ids::CLAUSEORIGIN_REFINEMENT, prop, place);
+        word(&mut out, c);
+    }
+    true
+}
+fn is_refined(e: &Env, ty: u64) -> bool { fr_state::tag(&e, ty) == core_ids::TY_REFINED }
+
+// ---- Clauses ---------------------------------------------------------------
+
+struct Contract {
+    pre: Vec<u64>,
+    post: Vec<u64>,
+    measures: Vec<u64>,
+    // The span record of the last `decreases`, or 0.
+    measured: usize,
+    ok: bool,
+}
+fn contract() -> Contract { Contract { pre: vec_new(), post: vec_new(), measures: vec_new(), measured: 0, ok: true } }
+
+// Lower the clauses of item n, all of them even after an error. For a trait
+// member the first error ends it, and other clauses than conditions are one.
+fn written_clauses(e: &mut Env, b: &mut Body, n: usize, role: usize, member: bool, c: &mut Contract) uses alloc {
+    let clauses = node(&e, n, syn_ast::FN_CLAUSES);
+    let origin = origin_of(role);
+    let mut i = 0usize;
+    while i < count(&e, clauses) {
+        let one = child(&e, clauses, i);
+        i += 1;
+        let k = syn_ast::kind(&e.tree, one);
+        let place = span(&e, one);
+        if member {
+            if k != syn_ast::REQUIRES && k != syn_ast::ENSURES && (k != syn_ast::USES || b.kind != fr_body::KIND_FN) { c.ok = false; }
+            if !c.ok { return; }
+        }
+        if k == syn_ast::REQUIRES || (k == syn_ast::ENSURES && b.kind != fr_body::KIND_SPEC) {
+            let x = node(&e, one, syn_ast::CLAUSE_EXPR);
+            let m = if k == syn_ast::ENSURES && b.kind == fr_body::KIND_FN { fr_spec::mode_ensures() } else { fr_spec::mode_params() };
+            match fr_spec::spec_bool(&mut e, &mut b, x, m) {
+                Some(prop) => {
+                    let done = fr_core::clause(&mut e, origin, prop, place);
+                    if k == syn_ast::REQUIRES { word(&mut c.pre, done); } else { word(&mut c.post, done); }
+                },
+                None => { c.ok = false; },
+            }
+        }
+        if k == syn_ast::DECREASES {
+            c.measured = fr_state::keep_span(&mut e, place);
+            let parts = node(&e, one, syn_ast::CLAUSE_LIST);
+            let mut j = 0usize;
+            while j < count(&e, parts) {
+                let x = child(&e, parts, j);
+                j += 1;
+                let m = fr_spec::mode_params();
+                match fr_spec::measure(&mut e, &mut b, x, m) { Some(t) => { word(&mut c.measures, t); }, None => { c.ok = false; }, }
+            }
+        }
+        if k == syn_ast::WRITES && b.kind == fr_body::KIND_FN {
+            err(&mut e, syn_codes::UNEXPECTED_TOKEN, place, b"not supported in 0.1: `writes` clauses");
+            c.ok = false;
+        }
+    }
+}
+
+// The clauses of the trait member that this item implements, with the names
+// of its parameters. They stay apart from the clauses of the item.
+fn member_clauses(e: &mut Env, b: &mut Body, member: usize, sig: usize) -> Option<Contract> uses alloc {
+    let home = b.cx;
+    let cx = fr_state::src_ctx(&e, h(&e, member, fr_state::MEMBER_CTX));
+    let n = h(&e, member, fr_state::MEMBER_DECL);
+    let saved = fr_body::take_scope(&mut b);
+    b.cx = cx;
+    let params = h(&e, sig, fr_state::SIG_PARAMS);
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        let word_of = h(&e, item(&e, params, i), fr_state::PI_NAME);
+        fr_body::bind_local(&mut b, word_of, i as u64);
+        i += 1;
+    }
+    let mut c = contract();
+    written_clauses(&mut e, &mut b, n, cx.role, true, &mut c);
+    b.cx = home;
+    fr_body::return_scope(&mut b, &saved);
+    if c.ok { Some(c) } else { None }
+}
+
+// Parameters by type alone, or also by mode and form.
+fn same_params(e: &Env, a: usize, b: usize, modes: bool) -> bool {
+    if len(&e, a) != len(&e, b) { return false; }
+    let mut i = 0usize;
+    while i < len(&e, a) {
+        let x = item(&e, a, i);
+        let y = item(&e, b, i);
+        if h(&e, x, fr_state::PI_TY) != h(&e, y, fr_state::PI_TY) { return false; }
+        if modes && (h(&e, x, fr_state::PI_MODE) != h(&e, y, fr_state::PI_MODE) || h(&e, x, fr_state::PI_UTF8) != h(&e, y, fr_state::PI_UTF8)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The parameters of a specification function or lemma as the first locals.
+fn logic_locals(e: &Env, b: &mut Body, params: usize) uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        let p = item(&e, params, i);
+        let l = fr_body::add_param(&mut b, h(&e, p, fr_state::PI_NAME), h_core(&e, p, fr_state::PI_TY), core_ids::PARAMMODE_VALUE as usize, h_span(&e, p, fr_state::PI_SPAN));
+        i += 1;
+    }
+}
+fn first_locals(e: &mut Env, n: usize) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < n { word(&mut out, i as u64); i += 1; }
+    core_list(&mut e, &out)
+}
+fn own_name(e: &mut Env, src: usize, name: usize) -> u64 uses alloc {
+    let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+    fr_state::core_name(&mut e, module, name)
+}
+
+// ---- Functions -------------------------------------------------------------
+
+fn say_mode(e: &mut Env, mode: usize) uses alloc {
+    if mode == core_ids::PARAMMODE_VALUE as usize { say(&mut e, b"Value"); }
+    if mode == core_ids::PARAMMODE_REF as usize { say(&mut e, b"Ref"); }
+    if mode == core_ids::PARAMMODE_REFMUT as usize { say(&mut e, b"RefMut"); }
+    if mode == core_ids::PARAMMODE_GHOST as usize { say(&mut e, b"Ghost"); }
+}
+fn say_param(e: &mut Env, p: usize) uses alloc {
+    let name = h(&e, p, fr_state::PI_NAME);
+    let ty = h_core(&e, p, fr_state::PI_TY);
+    let mode = h(&e, p, fr_state::PI_MODE);
+    say_text(&mut e, name);
+    say(&mut e, b": ");
+    say_ty(&mut e, ty);
+    say(&mut e, b"` (");
+    say_mode(&mut e, mode);
+    say(&mut e, b")");
+}
+
+fn differs(e: &mut Env, place: Span, declared: Span) uses alloc {
+    fail(&mut e, fr_codes::DECL_MISMATCH, place);
+    label(&mut e, declared, b"declared here");
+}
+
+// Whether the implementation of a contract declaration repeats its head and
+// states no clauses.
+fn matches_declaration(e: &mut Env, row: usize) -> bool uses alloc {
+    let decl = h(&e, row, fr_state::FN_DECL);
+    let imp = h(&e, row, fr_state::FN_IMPL);
+    if decl == 0 || imp == 0 { return true; }
+    let name = h(&e, row, fr_state::FN_NAME);
+    let d = h(&e, decl, fr_state::SRC_ITEM);
+    let i = h(&e, imp, fr_state::SRC_ITEM);
+    let d_name = span(&e, node(&e, d, syn_ast::ITEM_NAME));
+    let i_name = span(&e, node(&e, i, syn_ast::ITEM_NAME));
+    let d_item = span(&e, d);
+    let i_item = span(&e, i);
+    let mut ok = true;
+    if (node(&e, d, syn_ast::FN_PARTIAL) != 0) != (node(&e, i, syn_ast::FN_PARTIAL) != 0) {
+        say(&mut e, b"the `partial` status of `");
+        say_text(&mut e, name);
+        say(&mut e, b"` differs from its contract declaration");
+        differs(&mut e, i_name, d_name);
+        ok = false;
+    }
+    if fr_state::item_pub(&e, d) != fr_state::item_pub(&e, i) {
+        say(&mut e, b"the visibility of `");
+        say_text(&mut e, name);
+        say(&mut e, b"` differs from its contract declaration");
+        differs(&mut e, i_item, d_item);
+        ok = false;
+    }
+    let clauses = node(&e, i, syn_ast::FN_CLAUSES);
+    let mut k = 0usize;
+    while k < count(&e, clauses) {
+        let place = span(&e, child(&e, clauses, k));
+        k += 1;
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` has a contract declaration in the spec file; its implementation must not state clauses of its own");
+        fail(&mut e, fr_codes::IMPL_HAS_CLAUSES, place);
+        label(&mut e, d_item, b"declared here");
+        ok = false;
+    }
+    let d_ctx = fr_state::src_ctx(&e, decl);
+    let i_ctx = fr_state::src_ctx(&e, imp);
+    let declared = fr_sema::fn_head(&mut e, d_ctx, d);
+    let written = fr_sema::fn_head(&mut e, i_ctx, i);
+    let a = match declared { Some(s) => s, None => { return false; }, };
+    let b = match written { Some(s) => s, None => { return false; }, };
+    let dp = h(&e, a, fr_state::SIG_PARAMS);
+    let ip = h(&e, b, fr_state::SIG_PARAMS);
+    if len(&e, dp) != len(&e, ip) {
+        let given = len(&e, ip);
+        let wanted = len(&e, dp);
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` has ");
+        say_num(&mut e, given);
+        say(&mut e, b" parameters, its contract declaration ");
+        say_num(&mut e, wanted);
+        differs(&mut e, i_name, d_name);
+        return false;
+    }
+    k = 0;
+    while k < len(&e, dp) {
+        let x = item(&e, dp, k);
+        let y = item(&e, ip, k);
+        k += 1;
+        let same = h(&e, x, fr_state::PI_NAME) == h(&e, y, fr_state::PI_NAME) && h(&e, x, fr_state::PI_MODE) == h(&e, y, fr_state::PI_MODE)
+            && h(&e, x, fr_state::PI_TY) == h(&e, y, fr_state::PI_TY) && h(&e, x, fr_state::PI_UTF8) == h(&e, y, fr_state::PI_UTF8);
+        if same { continue; }
+        say(&mut e, b"parameter `");
+        say_param(&mut e, y);
+        say(&mut e, b" differs from the contract declaration's `");
+        say_param(&mut e, x);
+        let place = h_span(&e, y, fr_state::PI_SPAN);
+        let first = h_span(&e, x, fr_state::PI_SPAN);
+        differs(&mut e, place, first);
+        ok = false;
+    }
+    let dr = h_core(&e, a, fr_state::SIG_RET);
+    let ir = h_core(&e, b, fr_state::SIG_RET);
+    if dr != ir {
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` returns `");
+        say_ty(&mut e, ir);
+        say(&mut e, b"`, its contract declaration `");
+        say_ty(&mut e, dr);
+        say(&mut e, b"`");
+        differs(&mut e, i_name, d_name);
+        ok = false;
+    }
+    ok
+}
+
+// The parameters as the first locals, at their places in the implementation.
+fn fn_locals(e: &Env, b: &mut Body, params: usize, n: usize) uses alloc {
+    let own = node(&e, n, syn_ast::FN_SELF);
+    let written = node(&e, n, syn_ast::FN_PARAMS);
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        let p = item(&e, params, i);
+        let mut at_node = own;
+        if own == 0 { at_node = child(&e, written, i); } else if i > 0 { at_node = child(&e, written, i - 1); }
+        let l = fr_body::add_param(&mut b, h(&e, p, fr_state::PI_NAME), h_core(&e, p, fr_state::PI_TY), h(&e, p, fr_state::PI_MODE), span(&e, at_node));
+        if h(&e, p, fr_state::PI_UTF8) != 0 { fr_body::set_utf8(&mut b, l); }
+        i += 1;
+    }
+}
+// The clauses of the refined parameters that `mutable` selects.
+fn param_clauses(e: &mut Env, b: &mut Body, params: usize, mutable: bool, c: &mut Contract) uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        let p = item(&e, params, i);
+        let l = i as u64;
+        i += 1;
+        let ty = h_core(&e, p, fr_state::PI_TY);
+        if !is_refined(&e, ty) || (mutable && h(&e, p, fr_state::PI_MODE) != core_ids::PARAMMODE_REFMUT as usize) { continue; }
+        let place = h_span(&e, p, fr_state::PI_SPAN);
+        let v = fr_core::term(&mut e, core_ids::SPECKIND_LOCAL, l, ty, place);
+        let done = if mutable { refinement_clauses(&mut e, &mut b, v, place, &mut c.post) } else { refinement_clauses(&mut e, &mut b, v, place, &mut c.pre) };
+        if !done { c.ok = false; }
+    }
+}
+
+// The contract of the trait method that function f implements. An own
+// contract of the function stays apart from it: the result is that record
+// plus one. Otherwise the clauses join the function and the result is 0.
+fn trait_contract(e: &mut Env, b: &mut Body, member: usize, sig: usize, n: usize, c: &mut Contract) -> Option<u64> uses alloc {
+    let cx = fr_state::src_ctx(&e, h(&e, member, fr_state::MEMBER_CTX));
+    let d = h(&e, member, fr_state::MEMBER_DECL);
+    let declared = fr_sema::fn_head(&mut e, cx, d)?;
+    let same = (node(&e, n, syn_ast::FN_SELF) != 0) == (node(&e, d, syn_ast::FN_SELF) != 0)
+        && same_params(&e, h(&e, declared, fr_state::SIG_PARAMS), h(&e, sig, fr_state::SIG_PARAMS), true)
+        && h(&e, declared, fr_state::SIG_RET) == h(&e, sig, fr_state::SIG_RET)
+        && h(&e, declared, fr_state::SIG_EFFECTS) == h(&e, sig, fr_state::SIG_EFFECTS)
+        && (node(&e, n, syn_ast::FN_PARTIAL) != 0) == (node(&e, d, syn_ast::FN_PARTIAL) != 0);
+    if !same {
+        let place = span(&e, node(&e, n, syn_ast::ITEM_NAME));
+        err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, place, b"method signature differs from the trait declaration");
+        return None;
+    }
+    let law = member_clauses(&mut e, &mut b, member, declared)?;
+    let clauses = node(&e, n, syn_ast::FN_CLAUSES);
+    let mut own = false;
+    let mut i = 0usize;
+    while i < count(&e, clauses) {
+        let k = syn_ast::kind(&e.tree, child(&e, clauses, i));
+        if k == syn_ast::REQUIRES || k == syn_ast::ENSURES { own = true; }
+        i += 1;
+    }
+    if own {
+        let post = core_list(&mut e, &law.post);
+        let pre = core_list(&mut e, &law.pre);
+        return Some(fr_core::pair(&mut e, post, pre) + 1);
+    }
+    i = 0;
+    while i < law.pre.len() { word(&mut c.pre, law.pre[i]); i += 1; }
+    i = 0;
+    while i < law.post.len() { word(&mut c.post, law.post[i]); i += 1; }
+    Some(0)
+}
+
+fn has_ghost(e: &Env, params: usize) -> bool {
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        if h(&e, item(&e, params, i), fr_state::PI_MODE) == core_ids::PARAMMODE_GHOST as usize { return true; }
+        i += 1;
+    }
+    false
+}
+// The cases of the contract attributes of item n, as strings of the image.
+fn contract_cases(e: &mut Env, n: usize, sig: usize) -> Option<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let attrs = node(&e, n, syn_ast::ITEM_ATTRS);
+    let mut i = 0usize;
+    while i < count(&e, attrs) {
+        let a = child(&e, attrs, i);
+        i += 1;
+        let place = span(&e, a);
+        let model = fr_state::is(&e, called(&e, node(&e, a, syn_ast::ATTR_NAME)), b"contract_model");
+        let closed = h(&e, sig, fr_state::SIG_TEST) != 0 || h(&e, sig, fr_state::SIG_EFFECTS) != 0 || has_ghost(&e, h(&e, sig, fr_state::SIG_PARAMS));
+        if model && closed {
+            err(&mut e, syn_codes::BAD_ATTRIBUTE, place, b"a contract model requires a function without declared effects, ghost parameters or `#[test]`");
+            return None;
+        }
+        let cases = node(&e, a, syn_ast::ATTR_CASES);
+        let mut j = 0usize;
+        while j < count(&e, cases) {
+            let t = node(&e, child(&e, cases, j), syn_ast::STR_BYTES);
+            j += 1;
+            if !fr_load::is_utf8(&e.tree, t) {
+                err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, place, b"contract cases require text");
+                return None;
+            }
+            // Only the model attribute can introduce this reserved marker.
+            let mut bytes: Vec<u8> = vec_new();
+            if model { fr_state::put(&mut bytes, b"model:"); }
+            fr_state::put_text(&mut bytes, &e.tree, t);
+            let id = fr_state::text(&mut e, &bytes);
+            let s = fr_state::string(&mut e, id);
+            word(&mut out, s);
+        }
+    }
+    Some(core_list(&mut e, &out))
+}
+fn has_cases(e: &Env, n: usize) -> bool {
+    let attrs = node(&e, n, syn_ast::ITEM_ATTRS);
+    let mut i = 0usize;
+    while i < count(&e, attrs) {
+        if count(&e, node(&e, child(&e, attrs, i), syn_ast::ATTR_CASES)) != 0 { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub fn effect_list(e: &mut Env, set: usize) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut k = 0u64;
+    while k < 8 {
+        if set as u64 & core_types::effect_bit(k) != 0 { word(&mut out, k); }
+        k += 1;
+    }
+    core_list(&mut e, &out)
+}
+
+pub struct Lowered { pub item: u64, pub charged: usize }
+
+pub fn function(e: &mut Env, f: usize) -> Option<Lowered> uses alloc {
+    let sig = fr_spec::fn_sig(&mut e, f)?;
+    let row = e.fns[f];
+    let head = fr_state::head(&e, f);
+    let n = h(&e, head, fr_state::SRC_ITEM);
+    let imp = h(&e, row, fr_state::FN_IMPL);
+    if imp == 0 {
+        let name = h(&e, row, fr_state::FN_NAME);
+        let place = span(&e, n);
+        say(&mut e, b"the contract declaration of `");
+        say_text(&mut e, name);
+        say(&mut e, b"` has no implementation in the module's `.mkt` file");
+        fail(&mut e, fr_codes::DECL_WITHOUT_BODY, place);
+        return None;
+    }
+    if !matches_declaration(&mut e, row) { return None; }
+    let code = h(&e, imp, fr_state::SRC_ITEM);
+    let block = node(&e, code, syn_ast::FN_BODY);
+    if block == 0 { return None; }
+    let params = h(&e, sig, fr_state::SIG_PARAMS);
+    let ret = h_core(&e, sig, fr_state::SIG_RET);
+    let mut b = fr_body::body(fr_state::src_ctx(&e, head), fr_body::KIND_FN);
+    b.ret = ret;
+    b.effects = h(&e, sig, fr_state::SIG_EFFECTS);
+    b.may_diverge = node(&e, n, syn_ast::FN_PARTIAL) != 0;
+    b.lock_call = h(&e, row, fr_state::FN_LOCK);
+    fn_locals(&e, &mut b, params, code);
+    let mut c = contract();
+    param_clauses(&mut e, &mut b, params, false, &mut c);
+    if is_refined(&e, ret) {
+        let written = node(&e, n, syn_ast::FN_RET);
+        let place = if written != 0 { span(&e, written) } else { span(&e, n) };
+        let v = fr_core::term(&mut e, core_ids::SPECKIND_RESULT, 0, ret, place);
+        if !refinement_clauses(&mut e, &mut b, v, place, &mut c.post) { c.ok = false; }
+    }
+    param_clauses(&mut e, &mut b, params, true, &mut c);
+    let role = h(&e, head, fr_state::SRC_ROLE);
+    written_clauses(&mut e, &mut b, n, role, false, &mut c);
+    let member = h(&e, row, fr_state::FN_MEMBER);
+    let mut apart = 0u64;
+    if member != 0 && h(&e, member, fr_state::MEMBER_DECL) != code { apart = trait_contract(&mut e, &mut b, member, sig, n, &mut c)?; }
+    // The body, in the context of the implementation.
+    b.cx = fr_state::src_ctx(&e, imp);
+    let whole = span(&e, block);
+    let last = if whole.hi > 0 { whole.hi - 1 } else { 0usize };
+    let end = diag::span(whole.file, last, whole.hi);
+    let from = fr_body::open(&mut b);
+    if !fr_bodies::fn_body(&mut e, &mut b, block, end) { c.ok = false; }
+    let inner = fr_body::close(&mut e, &mut b, from);
+    if !c.ok { return None; }
+    let sites = fr_core::number_block(&mut e, inner.block, 0);
+    let cases = contract_cases(&mut e, n, sig)?;
+    if node(&e, n, syn_ast::FN_BODY) == 0 && has_cases(&e, code) {
+        let place = span(&e, code);
+        err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, place, b"put contract cases or a contract model on the function declaration");
+        return None;
+    }
+    let mut taken: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, params) {
+        let mode = h(&e, item(&e, params, i), fr_state::PI_MODE) as u64;
+        let p = fr_core::pair(&mut e, i as u64, mode);
+        word(&mut taken, p);
+        i += 1;
+    }
+    let mut out: [u64; 18] = [0u64; 18];
+    out[core_ids::FUNC_BODY] = inner.block + 1;
+    out[core_ids::FUNC_CLEAR_REGISTERS] = flag(fr_state::has_attr(&e, code, b"clear_registers"));
+    out[core_ids::FUNC_CONTRACT_CASES] = cases;
+    out[core_ids::FUNC_DECREASES] = core_list(&mut e, &c.measures);
+    let effects = h(&e, sig, fr_state::SIG_EFFECTS);
+    out[core_ids::FUNC_EFFECTS] = effect_list(&mut e, effects);
+    out[core_ids::FUNC_ENSURES] = core_list(&mut e, &c.post);
+    out[core_ids::FUNC_INLINE_ALWAYS] = flag(fr_state::has_attr(&e, code, b"inline"));
+    out[core_ids::FUNC_LOCALS] = fr_body::local_list(&mut e, &b);
+    let name = h(&e, row, fr_state::FN_NAME);
+    let module = fr_state::module_name(&e, h(&e, row, fr_state::FN_MODULE));
+    out[core_ids::FUNC_NAME] = fr_state::core_name(&mut e, module, name);
+    out[core_ids::FUNC_PARAMS] = core_list(&mut e, &taken);
+    out[core_ids::FUNC_PARTIAL] = flag(b.may_diverge);
+    out[core_ids::FUNC_PUBLIC] = h(&e, sig, fr_state::SIG_PUBLIC) as u64;
+    out[core_ids::FUNC_REQUIRES] = core_list(&mut e, &c.pre);
+    out[core_ids::FUNC_RET] = ret;
+    let place = span(&e, code);
+    out[core_ids::FUNC_SPAN] = fr_state::core_span(&mut e, place);
+    out[core_ids::FUNC_TEST] = h(&e, sig, fr_state::SIG_TEST) as u64;
+    out[core_ids::FUNC_TRAIT_CONTRACT] = apart;
+    Some(Lowered { item: fr_state::node(&mut e, &out), charged: b.charged })
+}
+
+// ---- Specification functions -----------------------------------------------
+
+fn say_name(e: &mut Env, module: usize, name: usize) uses alloc {
+    say(&mut e, b"`");
+    say_text(&mut e, module);
+    say(&mut e, b"::");
+    say_text(&mut e, name);
+    say(&mut e, b"`");
+}
+fn calls(e: &Env, t: u64, id: u64) -> bool uses alloc { core_types::spec_calls(&e.img, t, id) }
+fn has_quantifier(e: &Env, t: u64) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    core_types::spec_nodes(&e.img, t, &mut nodes);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let k = fr_core::term_kind(&e, nodes[i]);
+        if k == core_ids::SPECKIND_FORALL || k == core_ids::SPECKIND_EXISTS { return true; }
+        i += 1;
+    }
+    false
+}
+// The first call of this function with another one in its arguments, or 0.
+fn nested_call(e: &Env, t: u64, id: u64) -> u64 uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    core_types::spec_nodes(&e.img, t, &mut nodes);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let x = fr_core::term_body(&e, nodes[i]);
+        if fr_core::term_kind(&e, nodes[i]) == core_ids::SPECKIND_CALL && at(&e, x, core_ids::SPECCALL_0) == id {
+            let args = at(&e, x, core_ids::SPECCALL_1);
+            let mut j = 0usize;
+            while j < size(&e, args) {
+                if calls(&e, fr_core::item(&e, args, j), id) { return nodes[i]; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+// Whether a specification function recurses only as the rules allow. Report
+// each violation.
+fn recursion_ok(e: &mut Env, c: &Contract, body: u64, id: u64, module: usize, name: usize, ident: Span) -> bool uses alloc {
+    let recursive = calls(&e, body, id);
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < c.pre.len() {
+        let prop = at(&e, c.pre[i], core_ids::CLAUSE_PROP);
+        let place = fr_core::place_of(&e, at(&e, c.pre[i], core_ids::CLAUSE_SPAN));
+        i += 1;
+        if calls(&e, prop, id) {
+            say_name(&mut e, module, name);
+            say(&mut e, b" calls itself in a `requires` clause");
+            fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+            ok = false;
+        }
+        if recursive && has_quantifier(&e, prop) {
+            say(&mut e, b"the `requires` clauses of the recursive spec function ");
+            say_name(&mut e, module, name);
+            say(&mut e, b" must be quantifier-free in 0.1");
+            fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+            ok = false;
+        }
+    }
+    i = 0;
+    while i < c.measures.len() {
+        let m = c.measures[i];
+        i += 1;
+        if !calls(&e, m, id) { continue; }
+        let place = fr_core::term_place(&e, m);
+        say_name(&mut e, module, name);
+        say(&mut e, b" calls itself in its measure");
+        fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+        ok = false;
+    }
+    let nested = nested_call(&e, body, id);
+    if nested != 0 {
+        let place = fr_core::term_place(&e, nested);
+        say(&mut e, b"a self-call of ");
+        say_name(&mut e, module, name);
+        say(&mut e, b" occurs inside the arguments of another self-call (each self-call carries its own termination obligation; not supported in 0.1)");
+        fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+        ok = false;
+    }
+    if recursive && c.measures.len() == 0 {
+        say(&mut e, b"the recursive spec function ");
+        say_name(&mut e, module, name);
+        say(&mut e, b" needs a `decreases` measure");
+        fail(&mut e, fr_codes::RECURSION_WITHOUT_DECREASES, ident);
+        ok = false;
+    }
+    if !recursive && c.measures.len() > 0 { idle_measure(&mut e, &c, module, name); ok = false; }
+    ok
+}
+fn idle_measure(e: &mut Env, c: &Contract, module: usize, name: usize) uses alloc {
+    let place = h_span(&e, c.measured, 0);
+    say(&mut e, b"`decreases` on ");
+    say_name(&mut e, module, name);
+    say(&mut e, b", which does not call itself");
+    fail(&mut e, fr_codes::DECREASES_WITHOUT_RECURSION, place);
+}
+
+pub fn spec_function(e: &mut Env, i: usize) -> Option<u64> uses alloc {
+    let sig = fr_spec::spec_sig(&mut e, i)?;
+    let row = e.specs[i];
+    let src = h(&e, row, fr_state::LOGIC_SRC);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let ident = span(&e, node(&e, n, syn_ast::ITEM_NAME));
+    let params = h(&e, sig, fr_state::SIG_PARAMS);
+    let ret = h_core(&e, sig, fr_state::SIG_RET);
+    let member = h(&e, row, fr_state::LOGIC_MEMBER);
+    if member != 0 {
+        let cx = fr_state::src_ctx(&e, h(&e, member, fr_state::MEMBER_CTX));
+        let d = h(&e, member, fr_state::MEMBER_DECL);
+        let written = node(&e, d, syn_ast::FN_PARAMS);
+        let mut own: Vec<usize> = vec_new();
+        if !fr_sema::logic_params(&mut e, cx, written, b"trait spec function", &mut own) { return None; }
+        let declared = fr_state::list(&mut e, &own);
+        let mut same = same_params(&e, declared, params, false);
+        let result_type = node(&e, d, syn_ast::FN_RET);
+        if same { let own_ret = fr_spec::resolve_type(&mut e, cx, result_type)?; same = own_ret == ret; }
+        if !same {
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, ident, b"signature differs from trait spec function");
+            return None;
+        }
+    }
+    let id = fr_state::spec_id(&e, i);
+    let mut b = fr_body::body(fr_state::src_ctx(&e, src), fr_body::KIND_SPEC);
+    logic_locals(&e, &mut b, params);
+    let role = h(&e, src, fr_state::SRC_ROLE);
+    let mut c = contract();
+    written_clauses(&mut e, &mut b, n, role, false, &mut c);
+    let written = node(&e, n, syn_ast::FN_BODY);
+    if written == 0 { fr_state::beyond(&mut e, fr_codes::TRAITS, ident); return None; }
+    let m = fr_spec::mode_params();
+    let body = fr_spec::spec_at(&mut e, &mut b, written, ret, m)?;
+    if !c.ok { return None; }
+    let name = h(&e, row, fr_state::LOGIC_NAME);
+    let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+    if !recursion_ok(&mut e, &c, body, id, module, name, ident) { return None; }
+    let mut out: [u64; 11] = [0u64; 11];
+    out[core_ids::SPECFN_BODY] = body;
+    out[core_ids::SPECFN_DECREASES] = core_list(&mut e, &c.measures);
+    out[core_ids::SPECFN_LOCALS] = fr_body::local_list(&mut e, &b);
+    out[core_ids::SPECFN_NAME] = own_name(&mut e, src, name);
+    let taken = len(&e, params);
+    out[core_ids::SPECFN_PARAMS] = first_locals(&mut e, taken);
+    out[core_ids::SPECFN_PUBLIC] = flag(fr_state::def_public(&e, fr_state::def(fr_state::DEF_SPEC, i)));
+    out[core_ids::SPECFN_RECURSIVE] = flag(calls(&e, body, id));
+    out[core_ids::SPECFN_REQUIRES] = core_list(&mut e, &c.pre);
+    out[core_ids::SPECFN_RET] = ret;
+    out[core_ids::SPECFN_SEALED] = flag(role == syn_ast::ROLE_SPEC);
+    let place = span(&e, n);
+    out[core_ids::SPECFN_SPAN] = fr_state::core_span(&mut e, place);
+    Some(fr_state::node(&mut e, &out))
+}
+
+// ---- Lemmas ----------------------------------------------------------------
+
+pub fn lemma_item(e: &mut Env, i: usize) -> Option<u64> uses alloc {
+    let sig = fr_spec::lemma_sig(&mut e, i)?;
+    let row = e.lemmas[i];
+    let src = h(&e, row, fr_state::LOGIC_SRC);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let whole = span(&e, n);
+    let params = h(&e, sig, fr_state::SIG_PARAMS);
+    let mut b = fr_body::body(fr_state::src_ctx(&e, src), fr_body::KIND_LEMMA);
+    logic_locals(&e, &mut b, params);
+    let role = h(&e, src, fr_state::SRC_ROLE);
+    let mut c = contract();
+    written_clauses(&mut e, &mut b, n, role, false, &mut c);
+    // An implementation can restate the law, but that cannot narrow its
+    // domain or drop a conclusion. Its own conditions become assertions at
+    // the entry and both sets of conclusions stay.
+    let mut steps: Vec<u64> = vec_new();
+    let member = h(&e, row, fr_state::LOGIC_MEMBER);
+    if member != 0 {
+        let cx = fr_state::src_ctx(&e, h(&e, member, fr_state::MEMBER_CTX));
+        let written = node(&e, h(&e, member, fr_state::MEMBER_DECL), syn_ast::FN_PARAMS);
+        let mut own: Vec<usize> = vec_new();
+        if !fr_sema::logic_params(&mut e, cx, written, b"trait law", &mut own) { return None; }
+        let declared = fr_state::list(&mut e, &own);
+        if !same_params(&e, declared, params, false) {
+            err(&mut e, fr_codes::IMPL_SIGNATURE_MISMATCH, whole, b"signature differs from trait law");
+            return None;
+        }
+        let mut k = 0usize;
+        while k < c.pre.len() {
+            let prop = at(&e, c.pre[k], core_ids::CLAUSE_PROP);
+            let place = fr_core::place_of(&e, at(&e, c.pre[k], core_ids::CLAUSE_SPAN));
+            let hint = fr_core::pick(&mut e, core_ids::HINT_AUTO, 0);
+            let content = fr_core::pair(&mut e, hint, prop);
+            let s = fr_core::step(&mut e, core_ids::GHOSTKIND_ASSERT, content, place);
+            word(&mut steps, s);
+            k += 1;
+        }
+        fr_state::cut_words(&mut c.pre, 0);
+        let as_sig = fr_state::record(&mut e, fr_state::SIG_CELLS);
+        fr_state::set(&mut e, as_sig, fr_state::SIG_PARAMS, declared);
+        let law = member_clauses(&mut e, &mut b, member, as_sig)?;
+        k = 0;
+        while k < law.pre.len() { word(&mut c.pre, law.pre[k]); k += 1; }
+        k = 0;
+        while k < law.post.len() { word(&mut c.post, law.post[k]); k += 1; }
+    }
+    let id = fr_state::lemma_id(&e, i);
+    let mut body = 0u64;
+    let mut recursive = false;
+    if syn_ast::kind(&e.tree, n) != syn_ast::AXIOM_ITEM {
+        let given = node(&e, n, syn_ast::FN_BODY);
+        if given == 0 {
+            let place = span(&e, node(&e, n, syn_ast::ITEM_NAME));
+            fr_state::beyond(&mut e, fr_codes::TRAITS, place);
+            return None;
+        }
+        let m = fr_spec::mode_proof();
+        let own = fr_spec::proof_steps(&mut e, &mut b, given, m)?;
+        let mut k = 0usize;
+        while k < size(&e, own) { word(&mut steps, fr_core::item(&e, own, k)); k += 1; }
+        let all = core_list(&mut e, &steps);
+        let sites = fr_core::number_steps(&mut e, all, 0);
+        body = all + 1;
+        let mut used: Vec<usize> = vec_new();
+        fr_calls::lemmas(&e, all, &mut used);
+        k = 0;
+        while k < used.len() { if used[k] as u64 == id { recursive = true; } k += 1; }
+    }
+    if !c.ok { return None; }
+    let name = h(&e, row, fr_state::LOGIC_NAME);
+    let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+    if recursive && c.measures.len() == 0 {
+        say(&mut e, b"the lemma ");
+        say_name(&mut e, module, name);
+        say(&mut e, b" calls itself and needs a `decreases` measure");
+        fail(&mut e, fr_codes::RECURSION_WITHOUT_DECREASES, whole);
+        return None;
+    }
+    if !recursive && c.measures.len() > 0 { idle_measure(&mut e, &c, module, name); return None; }
+    let mut out: [u64; 9] = [0u64; 9];
+    out[core_ids::LEMMA_BODY] = body;
+    out[core_ids::LEMMA_DECREASES] = core_list(&mut e, &c.measures);
+    out[core_ids::LEMMA_ENSURES] = core_list(&mut e, &c.post);
+    out[core_ids::LEMMA_LOCALS] = fr_body::local_list(&mut e, &b);
+    out[core_ids::LEMMA_NAME] = own_name(&mut e, src, name);
+    let taken = len(&e, params);
+    out[core_ids::LEMMA_PARAMS] = first_locals(&mut e, taken);
+    out[core_ids::LEMMA_PUBLIC] = flag(fr_state::def_public(&e, fr_state::def(fr_state::DEF_LEMMA, i)));
+    out[core_ids::LEMMA_REQUIRES] = core_list(&mut e, &c.pre);
+    out[core_ids::LEMMA_SPAN] = fr_state::core_span(&mut e, whole);
+    Some(fr_state::node(&mut e, &out))
+}
+
+// ---- Examples (kotowari/02, 10.2) ------------------------------------------
+
+// One value of an example for parameter p.
+fn example_value(e: &mut Env, b: &mut Body, x: usize, p: usize) -> Option<u64> uses alloc {
+    let place = span(&e, x);
+    let ty = h_core(&e, p, fr_state::PI_TY);
+    if h(&e, p, fr_state::PI_UTF8) != 0 && !fr_bodies::require_utf8(&mut e, &mut b, x) { return None; }
+    if syn_ast::kind(&e.tree, x) == syn_ast::STR && h(&e, p, fr_state::PI_MODE) != core_ids::PARAMMODE_REF as usize {
+        err(&mut e, fr_codes::BAD_EXAMPLE, place, b"a string literal supplies an immutable loan");
+        return None;
+    }
+    let m = fr_spec::mode_closed();
+    if fr_state::tag(&e, ty) != core_ids::TY_SLICE { return fr_spec::spec_at(&mut e, &mut b, x, ty, m); }
+    // An argument for a slice is an array of any length.
+    let t = fr_spec::term_of(&mut e, &mut b, x, ty, m)?;
+    let own = fr_core::term_ty(&e, t);
+    let element = fr_state::part(&e, ty);
+    if fr_state::tag(&e, own) == core_ids::TY_ARRAY && fr_state::part(&e, own) == element { return Some(t); }
+    say(&mut e, b"expected an array of `");
+    say_ty(&mut e, element);
+    say(&mut e, b"` for a slice parameter, found `");
+    say_ty(&mut e, own);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::TYPE_MISMATCH, place);
+    None
+}
+
+fn example_arg(e: &mut Env, b: &mut Body, a: usize, p: usize) -> Option<u64> uses alloc {
+    let name = h(&e, p, fr_state::PI_NAME);
+    let first = node(&e, a, syn_ast::EXAMPLE_ARG_BEFORE);
+    let second = node(&e, a, syn_ast::EXAMPLE_ARG_AFTER);
+    let before = example_value(&mut e, &mut b, first, p);
+    let writes = h(&e, p, fr_state::PI_MODE) == core_ids::PARAMMODE_REFMUT as usize;
+    if writes && second == 0 {
+        let place = span(&e, a);
+        say(&mut e, b"parameter `");
+        say_text(&mut e, name);
+        say(&mut e, b"` is `&mut`: write its entry and final values as `before => after`");
+        fail(&mut e, fr_codes::BAD_EXAMPLE, place);
+        return None;
+    }
+    if !writes && second != 0 {
+        let place = span(&e, second);
+        say(&mut e, b"only a `&mut` parameter takes `before => after`, and `");
+        say_text(&mut e, name);
+        say(&mut e, b"` is not one");
+        fail(&mut e, fr_codes::BAD_EXAMPLE, place);
+        return None;
+    }
+    let mut after = 0u64;
+    if writes { let last = example_value(&mut e, &mut b, second, p)?; after = last + 1; }
+    match before { Some(start) => Some(fr_core::pair(&mut e, after, start)), None => None, }
+}
+
+pub fn example_item(e: &mut Env, i: usize) -> Option<u64> uses alloc {
+    let row = e.examples[i];
+    let src = h(&e, row, fr_state::EX_SRC);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let place = span(&e, n);
+    let cx = fr_state::src_ctx(&e, src);
+    let path = node(&e, n, syn_ast::EXAMPLE_CALLEE);
+    let name = called(&e, node(&e, path, syn_ast::PATH_NAME));
+    let what = fr_spec::resolve_value(&mut e, cx, path)?;
+    if what.kind != fr_value::VALUE_FN {
+        let at_path = span(&e, path);
+        say(&mut e, b"an example observes an executable function, and `");
+        say_text(&mut e, name);
+        say(&mut e, b"` is not one");
+        fail(&mut e, fr_codes::BAD_EXAMPLE, at_path);
+        return None;
+    }
+    let mut f = what.index;
+    if fr_state::fn_template(&e, f) {
+        let mut own = fr_body::body(cx, fr_body::KIND_EXAMPLE);
+        f = fr_spec::instance_for_example(&mut e, &mut own, f, n)?;
+    }
+    let sig = fr_spec::fn_sig(&mut e, f)?;
+    let params = h(&e, sig, fr_state::SIG_PARAMS);
+    let given = node(&e, n, syn_ast::EXAMPLE_ARGS);
+    if count(&e, given) != len(&e, params) {
+        let wanted = len(&e, params);
+        let found = count(&e, given);
+        say(&mut e, b"an example gives exactly one argument per parameter of `");
+        say_text(&mut e, name);
+        say(&mut e, b"` (ghost parameters included): ");
+        say_num(&mut e, wanted);
+        say(&mut e, b" expected, ");
+        say_num(&mut e, found);
+        say(&mut e, b" given");
+        fail(&mut e, fr_codes::BAD_EXAMPLE, place);
+        return None;
+    }
+    let mut b = fr_body::body(cx, fr_body::KIND_EXAMPLE);
+    let mut args: Vec<u64> = vec_new();
+    let mut ok = true;
+    let mut k = 0usize;
+    while k < len(&e, params) {
+        let a = child(&e, given, k);
+        let p = item(&e, params, k);
+        match example_arg(&mut e, &mut b, a, p) { Some(done) => { word(&mut args, done); }, None => { ok = false; }, }
+        k += 1;
+    }
+    let ret = h_core(&e, sig, fr_state::SIG_RET);
+    let nothing = fr_state::tag(&e, ret) == core_ids::TY_UNIT;
+    let outcome = node(&e, n, syn_ast::EXAMPLE_RESULT);
+    let mut value = 0u64;
+    let mut positive = true;
+    if outcome == 0 && !nothing {
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` returns `");
+        say_ty(&mut e, ret);
+        say(&mut e, b"`: the example needs an outcome (`admits v` or `forbids v`)");
+        fail(&mut e, fr_codes::BAD_EXAMPLE, place);
+        return None;
+    }
+    if outcome != 0 {
+        let test = node(&e, outcome, syn_ast::EXAMPLE_OUTCOME_TEST);
+        positive = test == syn_ast::ADMITS || test == syn_ast::EQUALS;
+        if nothing && positive {
+            let word_place = span(&e, outcome);
+            err(&mut e, fr_codes::BAD_EXAMPLE, word_place, b"for a function returning `()`, write `example f(\xe2\x80\xa6);` for an admitted outcome or `example f(\xe2\x80\xa6) forbids ();` for a forbidden outcome");
+            return None;
+        }
+        let x = node(&e, outcome, syn_ast::EXAMPLE_OUTCOME_VALUE);
+        let m = fr_spec::mode_closed();
+        let v = fr_spec::spec_at(&mut e, &mut b, x, ret, m)?;
+        if !nothing { value = v + 1; }
+    }
+    if !ok { return None; }
+    let mut out: [u64; 6] = [0u64; 6];
+    out[core_ids::EXAMPLE_ARGS] = core_list(&mut e, &args);
+    out[core_ids::EXAMPLE_CALLEE] = fr_state::fn_id(f);
+    let mut own: Vec<u8> = vec_new();
+    fr_state::put(&mut own, b"@example");
+    fr_state::put_number(&mut own, h(&e, row, fr_state::EX_K));
+    let word_of = fr_state::text(&mut e, &own);
+    out[core_ids::EXAMPLE_NAME] = own_name(&mut e, src, word_of);
+    out[core_ids::EXAMPLE_OUTCOME] = value;
+    out[core_ids::EXAMPLE_POSITIVE] = flag(positive);
+    out[core_ids::EXAMPLE_SPAN] = fr_state::core_span(&mut e, place);
+    Some(fr_state::node(&mut e, &out))
+}

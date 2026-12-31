@@ -126,8 +126,8 @@ the three exceptional cases.
 umask 077
 d=$(mktemp -d)
 f=examples/learn-earth-moon/heptagon
-sh selfhost/maintainer/reference-input.sh "$f/main.mkt" "$d/src" -- > "$d/input"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$d/input" > "$d/study.c"
+sh toolchain/maintainer/reference-input.sh "$f/main.mkt" "$d/src" -- > "$d/input"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$d/input" > "$d/study.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$d/study.c" -o "$d/tests"
 "$d/tests"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$d/study.c" -o "$d/study"

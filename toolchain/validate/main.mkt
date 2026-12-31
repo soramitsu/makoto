@@ -1,0 +1,62 @@
+// core-check validate FILE   refuse ill-formed Core, one diagnostic a line
+// core-check print FILE      the readable listing of the program
+// core-check partial FILE    as validate, but the entry point may be absent
+// core-check effects FILE    as validate for a program from 0.2 source,
+//                            where a scratch loan always charges alloc
+// core-check profile FILE    refuse every construct outside the 0.1 profile
+//
+// The file is canonical Core JSON (ch. 03 section 5). A text that means the
+// same program but is written differently is refused before any rule applies.
+use val_diag::clean;
+use val_diag::render;
+use val_types::start;
+use val_profile::profile_01;
+use val_items::EFFECTS_02;
+use val_items::PARTIAL;
+use val_items::PLAIN;
+use val_items::validate;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let mut tail = [0u8;1];
+    if os_arg(3,&mut tail) != -2 { return None; }
+    let input = match std::file_snapshot::read(&path,4294967296) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&input)?;
+    let canonical = image::encode(&s,ty,&p,p.root)?;
+    // Only a text with white space needs `compact`, which stops at 512 levels.
+    let mut end = input.len();
+    if end > 0 && input[end-1] == 10 { end -= 1; }
+    if std::byte_index::compare(&input[0..end],&canonical) != 0 {
+        let given = std::json_text::compact(&input)?;
+        if std::byte_index::compare(&given,&canonical) != 0 { return None; }
+    }
+    if equal(&mode,b"print") {
+        let out = val_print::print_program(&p);
+        print_bytes(&out);
+        return Some(());
+    }
+    let mut v = start(&p);
+    if equal(&mode,b"validate") { validate(&p,&mut v,PLAIN); }
+    else if equal(&mode,b"partial") { validate(&p,&mut v,PARTIAL); }
+    else if equal(&mode,b"effects") { validate(&p,&mut v,EFFECTS_02); }
+    else if equal(&mode,b"profile") { profile_01(&p,&mut v); }
+    else { return None; }
+    let out = render(&p,&v);
+    print_bytes(&out);
+    if clean(&v) { Some(()) } else { None }
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"core-check: refused\n"); assert false; },
+    }
+}

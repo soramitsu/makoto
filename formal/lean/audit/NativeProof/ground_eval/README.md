@@ -1,7 +1,7 @@
 # Ground evaluator source audit
 
-Run these checks from the repository root with the locked Cargo dependencies
-and [Lean prerequisites](../../../../../docs/native-proof-tasks.md) available.
+Run these checks from the repository root with the bootstrapped toolchain
+and the [Lean prerequisites](../../../../../docs/native-proof-tasks.md) available.
 
 ```sh
 audit=formal/lean/audit/NativeProof
@@ -11,6 +11,9 @@ bash "$audit/raw_ground.sh" --cases
 
 Both drivers build temporary copies of this package. Set `KAMOTSU` to choose
 the compiler, or `GROUND_EVAL` to select a matching prebuilt executable.
+`GROUND_OBSERVER` and `MAKOTOC` select prebuilt programs of the evaluator
+observer and the front end, otherwise [tools.sh](../production/tools.sh)
+builds them with `MAKOTO_SEED`.
 Use `--write` for a deliberate regeneration of the Lean source. The raw
 driver rewrites the case file only when `--cases` is also present.
 
@@ -24,15 +27,19 @@ exact-integer check covers that complete module outside its tests.
 The raw reader separately derives the infix enumeration and short-circuit
 patterns from the checked source.
 
-The Rust observers [ground_cases](../ground_cases.rs) and [raw_ground](../raw_ground.rs)
-execute Ukehi. Each [compiled change](changes.json) is enabled separately.
-For bounded evaluation the disabled probe must agree byte for byte with
-the ordinary production library. A changed result or a Rust panic can
-detect a bounded mutation. A failed launch or process signal now fails
-the audit. Raw evaluation requires a changed result and a successful exit
-for every variant. The proof controls first compile an unmodified Lean
-baseline and require a located error in `GroundValues` for each altered
-operator.
+The [observer](../production/ground.mkt) executes the production evaluator
+in `toolchain/obligations`. `cases` prints closed expressions with their
+results and compares long edited vectors and 9,360 word cases inside. `raw`
+prints the tree and the tagged result of the evaluator itself. Every
+[changed evaluator](../production/ground/changes.tsv) is built separately
+from a copy with one edit, which must match exactly once. For bounded
+evaluation a changed result, a failed check or a refusal by the observer
+detects the change. A failed launch or a signal fails the audit. Raw
+evaluation requires a changed result and a successful exit for every edit.
+The proof controls first compile an unmodified Lean baseline and require a
+located error in `GroundValues` for each altered operator. They and the
+source reader still inspect the legacy Rust evaluator, and
+[changes.json](changes.json) holds their edits.
 
 The migration compared all four generated Lean files, five exact-operator
 proof cases, four staged Rust files and 19 Rust mutation outcomes with the

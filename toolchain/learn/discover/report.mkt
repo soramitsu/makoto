@@ -1,0 +1,111 @@
+// Keep node, pin and output order. Only the active columns are deduplicated.
+use graph::Graph;
+use data::Layout;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn boolean(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn wires(out: &mut Writer, pins: &[usize]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..pins.len() {
+        if i > 0 { put(&mut out,b","); }
+        let pin = pins[i];
+        if pin < 2 {
+            boolean(&mut out,pin == 1);
+        } else if pin >= graph::NODE {
+            put(&mut out,b"{\"node\":");
+            number(&mut out,(pin-graph::NODE) as u64);
+            put(&mut out,b"}");
+        } else {
+            let bit = pin-2;
+            put(&mut out,b"{\"bit\":");
+            number(&mut out,(bit%64) as u64);
+            put(&mut out,b",\"column\":");
+            number(&mut out,(bit/64) as u64);
+            put(&mut out,b"}");
+        }
+    }
+    put(&mut out,b"]");
+}
+
+fn describe(out: &mut Writer, g: &Graph) uses alloc {
+    put(&mut out,b"{\"depth\":");
+    number(&mut out,graph::depth(&g) as u64);
+    put(&mut out,b",\"nodes\":[");
+    for i in 0usize..g.maps.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"pins\":");
+        wires(&mut out,&g.pins[g.offsets[i]..g.offsets[i+1]]);
+        put(&mut out,b",\"table\":");
+        number(&mut out,g.maps[i] as u64);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"outputs\":");
+    wires(&mut out,&g.roots);
+    put(&mut out,b",\"parent_counts\":[");
+    for i in 0usize..g.parents.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,g.parents[i] as u64);
+    }
+    put(&mut out,b"],\"tables\":[");
+    for i in 1usize..g.starts.len() {
+        if i > 1 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in g.starts[i-1]..g.starts[i] {
+            if j > g.starts[i-1] { put(&mut out,b","); }
+            boolean(&mut out,g.tables[j] != 0);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+}
+
+pub fn parameters(g: &Graph, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    if !graph::valid(&g) || g.roots.len() != l.output || !data::valid(&l,samples)
+        || forest::shape(&l.widths,l.output,samples) != 0 { return None; }
+    let bits = graph::active(&g);
+    let n = l.widths.len();
+    if l.names[0] != 0 || l.names[n] != l.display.len() { return None; }
+    let mut total = 0usize;
+    for j in 0usize..n {
+        total += l.widths[j];
+        if l.names[j] >= l.names[j+1] { return None; }
+    }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"{\"active_columns\":[");
+    for i in 0usize..bits.len() {
+        let col = bits[i]/64;
+        if col >= n || bits[i]%64 >= l.widths[col] { return None; }
+        if i > 0 && bits[i-1]/64 == col { continue; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,col as u64);
+    }
+    put(&mut out,b"],\"active_features\":[");
+    for i in 0usize..bits.len() {
+        let col = bits[i]/64;
+        if i > 0 && bits[i-1]/64 == col { continue; }
+        if i > 0 { put(&mut out,b","); }
+        let name = std::json_string::encode(&l.display[l.names[col]..l.names[col+1]])?;
+        put(&mut out,&name);
+    }
+    put(&mut out,b"],\"architecture\":\"discovered\",\"family\":\"graph\",\"graph\":");
+    describe(&mut out,&g);
+    put(&mut out,b",\"input_bits\":");
+    number(&mut out,total as u64);
+    put(&mut out,b",\"max_error\":0,\"observations\":");
+    number(&mut out,samples as u64);
+    put(&mut out,b",\"output_bits\":");
+    number(&mut out,l.output as u64);
+    put(&mut out,b",\"scalar_coordinates\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"training_rows\":");
+    number(&mut out,samples as u64);
+    put(&mut out,b",\"used_bits\":");
+    number(&mut out,bits.len() as u64);
+    put(&mut out,b"}");
+    std::byte_writer::finish(out)
+}

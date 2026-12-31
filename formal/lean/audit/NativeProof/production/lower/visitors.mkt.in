@@ -1,0 +1,834 @@
+
+// Observers of the private visitors above. ../../observer.sh appends this
+// text to a copy of np_lower.mkt, once for the original and once for each
+// changed copy. The inputs are the expressions of the Lean model, so both
+// sides of a comparison read the same text. Nothing here computes or knows
+// an expected result.
+
+struct Input { from: usize, ok: bool, sort: u64 }
+
+fn see_space(r: &mut Input, s: &[u8]) { while r.from < s.len() && s[r.from] == 32 { r.from += 1; } }
+fn see_is(r: &mut Input, s: &[u8], text: &[u8]) -> bool {
+    see_space(&mut r,&s);
+    if !std::bytes::starts_with(&s[r.from..s.len()],&text) { return false; }
+    r.from += text.len();
+    true
+}
+fn see_need(r: &mut Input, s: &[u8], text: &[u8]) { if !see_is(&mut r,&s,&text) { r.ok = false; } }
+fn see_letter(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+// A constructor name after its point.
+fn see_name(r: &mut Input, s: &[u8]) -> Vec<u8> uses alloc {
+    see_need(&mut r,&s,b".");
+    let from = r.from;
+    while r.from < s.len() && see_letter(s[r.from]) { r.from += 1; }
+    if from == r.from { r.ok = false; }
+    ob_term::copy(&s[from..r.from])
+}
+fn see_digits(r: &mut Input, s: &[u8]) -> usize {
+    see_space(&mut r,&s);
+    let from = r.from;
+    let mut n = 0usize;
+    while r.from < s.len() && s[r.from] >= 48 && s[r.from] <= 57 && r.from-from < 9 {
+        n = 10*n+(s[r.from]-48) as usize;
+        r.from += 1;
+    }
+    if from == r.from { r.ok = false; }
+    n
+}
+fn see_index(r: &mut Input, s: &[u8], size: usize) -> usize {
+    let n = see_digits(&mut r,&s);
+    if n >= size { r.ok = false; return 0; }
+    n
+}
+fn see_carrier(r: &mut Input, s: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let nested = see_is(&mut r,&s,b"(");
+    let n = see_name(&mut r,&s);
+    if nested {
+        if !std::bytes::equal(&n,b"list") { r.ok = false; return 0; }
+        let k = see_index(&mut r,&s,2);
+        see_need(&mut r,&s,b")");
+        let element = ob_term::leaf(if k == 0 { INT_C } else { BOOL_C },&mut t);
+        return ob_term::mk1(LIST_C,element,&mut t);
+    }
+    if std::bytes::equal(&n,b"int") { return ob_term::leaf(INT_C,&mut t); }
+    if std::bytes::equal(&n,b"bool") { return ob_term::leaf(BOOL_C,&mut t); }
+    if !std::bytes::equal(&n,b"prop") { r.ok = false; }
+    ob_term::leaf(PROP_C,&mut t)
+}
+fn see_operator(r: &mut Input, s: &[u8]) -> u64 uses alloc {
+    let n = see_name(&mut r,&s);
+    let names = b"add  sub  mul  eq   ne   lt   le   gt   ge   conj disj imp  equiv";
+    let ops = [ADD, SUB, MUL, EQ, NE, LT, LE, GT, GE, AND, OR, IMP, IFF];
+    for i in 0usize..13 {
+        let mut end = 5*i;
+        while end < names.len() && end < 5*i+5 && names[end] != 32 { end += 1; }
+        if std::bytes::equal(&n,&names[5*i..end]) { return ops[i]; }
+    }
+    r.ok = false;
+    ADD
+}
+
+// One expression of the model. `ids` are the identities of its numbered
+// variables. `r.sort` is the kind of carrier of the expression, which the
+// model has in its types: a negation and an untyped `let` depend on it.
+fn see_term(r: &mut Input, s: &[u8], ids: &[u64], t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 || !r.ok { r.ok = false; return 0; }
+    let nested = see_is(&mut r,&s,b"(");
+    let n = see_name(&mut r,&s);
+    // Only the term without a translation has no operand.
+    if !nested && !std::bytes::equal(&n,b"unsupported") { r.ok = false; return 0; }
+    let a = see_node(&mut r,&s,&n,&ids,&mut t,fuel-1);
+    if nested { see_need(&mut r,&s,b")"); }
+    a
+}
+fn see_node(r: &mut Input, s: &[u8], n: &[u8], ids: &[u64], t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 || !r.ok { r.ok = false; return 0; }
+    if std::bytes::equal(&n,b"var") || std::bytes::equal(&n,b"atom") {
+        let i = see_index(&mut r,&s,ids.len());
+        r.sort = if n[0] == 118 { INT_C } else { PROP_C };
+        return ob_term::var(ids[i],&mut t);
+    }
+    if std::bytes::equal(&n,b"global") || std::bytes::equal(&n,b"localVar") {
+        let c = see_carrier(&mut r,&s,&mut t);
+        let i = see_index(&mut r,&s,ids.len());
+        r.sort = kind(&t,c);
+        return ob_term::var(ids[i],&mut t);
+    }
+    if std::bytes::equal(&n,b"lit") {
+        see_need(&mut r,&s,b"(");
+        let from = r.from;
+        while r.from < s.len() && s[r.from] != 41 { r.from += 1; }
+        let v = ob_term::int_text(&s[from..r.from],&mut t);
+        see_need(&mut r,&s,b")");
+        r.sort = INT_C;
+        return v;
+    }
+    if std::bytes::equal(&n,b"literal") {
+        see_space(&mut r,&s);
+        r.sort = PROP_C;
+        if r.from < s.len() && s[r.from] == 46 { let c = see_carrier(&mut r,&s,&mut t); r.sort = kind(&t,c); }
+        let yes = see_is(&mut r,&s,b"true");
+        if !yes { see_need(&mut r,&s,b"false"); }
+        if r.sort == BOOL_C { return ob_term::leaf(if yes { BTRUE } else { BFALSE },&mut t); }
+        return ob_term::leaf(if yes { TRUE } else { FALSE },&mut t);
+    }
+    if std::bytes::equal(&n,b"unsupported") {
+        let c = ob_term::leaf(INT_C,&mut t);
+        return ob_term::mk1(NONE,c,&mut t);
+    }
+    if std::bytes::equal(&n,b"value") || std::bytes::equal(&n,b"input") { return see_term(&mut r,&s,&ids,&mut t,fuel-1); }
+    if std::bytes::equal(&n,b"neg") {
+        let a = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+        let k = if r.sort == INT_C { NEG } else if r.sort == BOOL_C { BNOT } else { NOT };
+        return ob_term::mk1(k,a,&mut t);
+    }
+    if std::bytes::equal(&n,b"decideBool") || std::bytes::equal(&n,b"toBool") {
+        let a = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+        r.sort = BOOL_C;
+        if n[0] == 100 { return ob_term::call1(b"decide",a,&mut t); }
+        return ob_term::call1(b"Makoto.toBool",a,&mut t);
+    }
+    if std::bytes::equal(&n,b"bind") || std::bytes::equal(&n,b"letE") {
+        let i = see_index(&mut r,&s,ids.len());
+        let mut c = 0u64;
+        if n[0] == 108 { c = see_carrier(&mut r,&s,&mut t); }
+        let v = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+        if n[0] != 108 { c = ob_term::leaf(r.sort,&mut t); }
+        let b = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+        return ob_term::mk4(LET,ids[i],c,v,b,&mut t);
+    }
+    let mut op = EQ;
+    let mut sort = PROP_C;
+    if std::bytes::equal(&n,b"imp") { op = IMP; }
+    else if std::bytes::equal(&n,b"bin") { op = see_operator(&mut r,&s); sort = INT_C; }
+    else if std::bytes::equal(&n,b"binary") || std::bytes::equal(&n,b"comparison") { op = see_operator(&mut r,&s); }
+    else if !std::bytes::equal(&n,b"eq") { r.ok = false; return 0; }
+    let x = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+    let y = see_term(&mut r,&s,&ids,&mut t,fuel-1);
+    r.sort = sort;
+    ob_term::infix(op,x,y,&mut t)
+}
+fn see_all(s: &[u8], ids: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut r = Input { from: 0, ok: true, sort: INT_C };
+    let a = see_term(&mut r,&s,&ids,&mut t,100);
+    assert r.ok && r.from == s.len();
+    a
+}
+
+// The next line without its end, or the end of the text.
+fn see_line(s: &[u8], from: &mut [usize; 1]) -> [usize; 2] {
+    let a = from[0];
+    let b = std::bytes::find(&s,b"\n",a);
+    assert a < b && b < s.len();
+    from[0] = b+1;
+    [a, b]
+}
+
+fn see_new(g: &Goal, t: &Terms) -> Lower uses alloc {
+    let n = g.binders.len()/BIND;
+    let f = Formulas { list: vec_new(), cells: vec_new(), width: n+1 };
+    let heads = np_map::new_table();
+    let mut bound = np_map::new_table();
+    let locals = np_map::new_table();
+    let mut columns: Vec<u64> = vec_new();
+    let mut held: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        set(&mut bound,g.binders[BIND*i],(i as u64)+1);
+        push(&mut columns,0);
+        push(&mut held,0);
+    }
+    let s = Lower { f: f, heads: heads, next: vec_new(), bound: bound, locals: locals, values: vec_new(), columns: columns, held: held, used: 0, lengths: vec_new(), terms: 0, why: 0, omits: false };
+    s
+}
+fn see_binder(g: &mut Goal, id: u64, carrier: u64, t: &mut Terms) uses alloc {
+    let c = ob_term::leaf(carrier,&mut t);
+    np_goal::add_binder(&mut g,id,c,0);
+}
+fn see_list(t: &mut Terms) -> u64 uses alloc { let c = ob_term::leaf(INT_C,&mut t); ob_term::mk1(LIST_C,c,&mut t) }
+fn see_names(text: &[u8], n: usize, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..n { let id = ob_term::binder(&text,&mut t); push(&mut ids,id); }
+    ids
+}
+
+fn see_number(v: i128) uses io {
+    if v < 0 { print_str("-"); }
+    let mut m = np_num::magnitude(v);
+    let mut digits = [0u8; 40];
+    let mut n = 0usize;
+    while n == 0 || m > 0 { digits[n] = 48+((m%10) as u8); m = m/10; n += 1; }
+    for i in 0usize..n { print_bytes(&digits[n-1-i..n-i]); }
+}
+fn see_row(s: &Lower, row: u64) uses io {
+    print_str("[");
+    for i in 0usize..s.f.width { if i > 0 { print_str(", "); } see_number(at(&s,row,i)); }
+    print_str("]");
+}
+fn see_words(v: &[u64]) uses io {
+    print_str("[");
+    for i in 0usize..v.len() { if i > 0 { print_str(", "); } print_uint(v[i]); }
+    print_str("]");
+}
+// The declaration positions of the columns in use, in column order.
+fn see_used(s: &Lower) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for c in 1usize..s.used+1 {
+        let mut found = 0usize;
+        for p in 0usize..s.columns.len() { if s.columns[p] == c as u64 { push(&mut out,p as u64); found += 1; } }
+        assert found == 1;
+    }
+    out
+}
+fn see_flag(n: u64) uses io { if n == 1 { print_str("true"); } else { assert n == 0; print_str("false"); } }
+
+// The formula graph as constructors of the Lean model.
+const SEE_JSON: u64 = 0;
+const SEE_NODES: u64 = 1;
+const SEE_PLAIN: u64 = 2;
+fn see_graph(s: &Lower, form: u64) uses io {
+    print_str("[");
+    for i in 0usize..s.f.list.len()/FORMULA {
+        if i > 0 { print_str(", "); }
+        let k = formula_kind(&s,i as u64);
+        let a = operand(&s,i as u64,1);
+        let b = operand(&s,i as u64,2);
+        if form == SEE_JSON { print_str("[\""); } else if form == SEE_NODES { print_str("(."); } else { print_str("."); }
+        if form != SEE_JSON && k != INEQUALITY && k != CONSTANT && k != NEGATION { print_str("binary ."); }
+        if k == INEQUALITY { print_str("atom"); }
+        else if k == CONSTANT { print_str("literal"); }
+        else if k == NEGATION { print_str("neg"); }
+        else if k == CONJUNCTION { print_str("conj"); }
+        else if k == DISJUNCTION { print_str("disj"); }
+        else { assert k == EQUIVALENCE; print_str("equiv"); }
+        if form == SEE_JSON { print_str("\", "); } else { print_str(" "); }
+        if k == INEQUALITY { see_row(&s,a); }
+        else if k == CONSTANT { see_flag(a); }
+        else {
+            print_uint(a);
+            if k != NEGATION { if form == SEE_JSON { print_str(", "); } else { print_str(" "); } print_uint(b); }
+        }
+        if form == SEE_JSON { print_str("]"); } else if form == SEE_NODES { print_str(")"); }
+    }
+    print_str("]");
+}
+fn see_no_locals(s: &Lower, ids: &[u64]) { for i in 0usize..ids.len() { assert get(&s.locals,ids[i]) == 0; } }
+
+// Three propositions start every tree with the same nonconstant roots.
+fn see_booleans(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..16 {
+        let l = see_line(&table,&mut from);
+        let ids = see_names(b"p",3,&mut t);
+        let mut g = np_goal::new_goal(0);
+        for i in 0usize..3 { see_binder(&mut g,ids[i],PROP_C,&mut t); }
+        let mut s = see_new(&g,&t);
+        for i in 0usize..3 {
+            let v = ob_term::var(ids[i],&mut t);
+            let e = term(&mut s,&g,v,0,&mut t);
+            assert e.kind == PROPOSITION && e.a == i as u64;
+        }
+        let a = see_all(&table[l[0]..l[1]],&ids,&mut t);
+        let v = term(&mut s,&g,a,0,&mut t);
+        assert v.kind == PROPOSITION;
+        print_str("[");
+        see_graph(&s,SEE_JSON);
+        print_str(", ");
+        print_uint(v.a);
+        print_str("]\n");
+    }
+    assert from[0] == table.len();
+}
+
+fn see_integers(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..24 {
+        let l = see_line(&table,&mut from);
+        let ids = see_names(b"b",6,&mut t);
+        let mut g = np_goal::new_goal(0);
+        for i in 0usize..3 { see_binder(&mut g,ids[i],INT_C,&mut t); }
+        let mut s = see_new(&g,&t);
+        let a = see_all(&table[l[0]..l[1]],&ids,&mut t);
+        let v = term(&mut s,&g,a,0,&mut t);
+        if v.kind != INTEGER { print_str("open\n"); continue; }
+        let used = see_used(&s);
+        see_words(&used);
+        print_str("|");
+        see_row(&s,v.a);
+        print_str("\n");
+    }
+    assert from[0] == table.len();
+}
+
+fn see_value(v: Value, s: &Lower, t: &Terms) uses io {
+    if v.kind == INTEGER || v.kind == SEQUENCE {
+        if v.kind == INTEGER { print_str("[\"int\", "); }
+        else {
+            let k = kind(&t,v.b);
+            assert k == INT_C || k == BOOL_C;
+            print_str("[\"list\", ");
+            print_uint(if k == INT_C { 0u64 } else { 1u64 });
+            print_str(", ");
+        }
+        see_row(&s,v.a);
+    } else {
+        if v.kind == BOOLEAN { print_str("[\"bool\", "); } else { assert v.kind == PROPOSITION; print_str("[\"prop\", "); }
+        print_uint(v.a);
+    }
+    print_str("]");
+}
+
+// Distinct identities have the same printed spelling. Two integer
+// parameters that no other step uses are at the positions 0 and 5, and one
+// local is present from the start.
+fn see_scopes(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..16 {
+        let l = see_line(&table,&mut from);
+        let tab = std::bytes::find(&table,b"\t",l[0]);
+        assert tab < l[1];
+        let row = ob_term::copy(&table[tab+1..l[1]]);
+        let ids = see_names(b"x",9,&mut t);
+        let mut g = np_goal::new_goal(0);
+        see_binder(&mut g,ids[0],INT_C,&mut t);
+        let list = see_list(&mut t);
+        np_goal::add_binder(&mut g,ids[1],list,0);
+        np_goal::add_binder(&mut g,ids[2],list,0);
+        see_binder(&mut g,ids[3],BOOL_C,&mut t);
+        see_binder(&mut g,ids[4],PROP_C,&mut t);
+        see_binder(&mut g,ids[5],INT_C,&mut t);
+        let mut s = see_new(&g,&t);
+        let nine = new_row(&mut s,9);
+        let h = keep(&mut s,Value { kind: INTEGER, a: nine, b: 0 });
+        set(&mut s.locals,ids[6],h);
+        let mut r = Input { from: 0, ok: true, sort: INT_C };
+        print_str("[");
+        let mut step = 0usize;
+        while r.from < row.len() {
+            if step > 0 { see_need(&mut r,&row,b","); print_str(", "); }
+            see_need(&mut r,&row,b"(");
+            let premise = see_is(&mut r,&row,b"true");
+            if !premise { see_need(&mut r,&row,b"false"); }
+            see_need(&mut r,&row,b",");
+            let a = see_term(&mut r,&row,&ids,&mut t,100);
+            see_need(&mut r,&row,b")");
+            assert r.ok;
+            let mut v = no_value();
+            if premise { v = hypothesis(&mut s,&g,a,&mut t); } else { v = term(&mut s,&g,a,0,&mut t); }
+            print_str("[");
+            if v.kind != NOTHING { print_str("[\"ok\", "); see_value(v,&s,&t); print_str("]"); }
+            else if s.omits { print_str("[\"unsupported\"]"); }
+            else { print_str("[\"invalid\"]"); }
+            print_str(", ");
+            let used = see_used(&s);
+            see_words(&used);
+            print_str(", [");
+            for i in 0usize..6 {
+                if i > 0 { print_str(", "); }
+                if s.columns[i] == 0 { print_str("null"); } else { see_value(kept(&s,s.held[i]),&s,&t); }
+            }
+            print_str("], [");
+            for i in 0usize..9 {
+                if i > 0 { print_str(", "); }
+                let own = get(&s.locals,ids[i]);
+                if own == 0 { print_str("null"); } else { see_value(kept(&s,own),&s,&t); }
+            }
+            print_str("], ");
+            see_words(&s.lengths);
+            print_str(", ");
+            see_graph(&s,SEE_JSON);
+            print_str("]");
+            step += 1;
+        }
+        print_str("]\n");
+    }
+    assert from[0] == table.len();
+}
+
+fn see_branches(b: &Branches) uses io {
+    print_str("[");
+    for i in 0usize..np_rows::branch_count(&b) {
+        if i > 0 { print_str(", "); }
+        print_str("[");
+        for r in 0usize..b.list[BRANCH*i+1] as usize {
+            if r > 0 { print_str(", "); }
+            print_str("[");
+            for c in 0usize..b.list[BRANCH*i+2] as usize { if c > 0 { print_str(", "); } see_number(np_rows::cell(&b,i,r,c)); }
+            print_str("]");
+        }
+        print_str("]");
+    }
+    print_str("]");
+}
+fn see_same(a: &Branches, b: &Branches) -> bool {
+    if a.list.len() != b.list.len() || a.cells.len() != b.cells.len() { return false; }
+    for i in 0usize..a.list.len() { if a.list[i] != b.list[i] { return false; } }
+    for i in 0usize..a.cells.len() { if a.cells[i] != b.cells[i] { return false; } }
+    true
+}
+fn see_reason(why: u64, text: &[u8], t: &Terms) -> bool {
+    let i = why as usize;
+    why != 0 && std::bytes::equal(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]],&text)
+}
+
+// Whole goals with a premise that has no translation, a value of another
+// carrier and a claim that no counterexample row may lose.
+fn see_goals(t: &mut Terms) uses alloc, io {
+    print_str("[");
+    for case in 0usize..3 {
+        let ids = see_names(b"x",6,&mut t);
+        let p = ob_term::var(ids[5],&mut t);
+        let mut g = np_goal::new_goal(p);
+        let list = see_list(&mut t);
+        for i in 0usize..6 {
+            if i == 2 { np_goal::add_binder(&mut g,ids[i],list,0); }
+            else if i == 5 { see_binder(&mut g,ids[i],PROP_C,&mut t); }
+            else { see_binder(&mut g,ids[i],INT_C,&mut t); }
+        }
+        let own = ob_term::binder(b"x",&mut t);
+        let xs = ob_term::var(ids[2],&mut t);
+        let strange = ob_term::cst(b"unrecognized",&mut t);
+        let mut c = list;
+        if case == 2 { c = ob_term::leaf(INT_C,&mut t); }
+        let h = ob_term::mk4(LET,own,c,xs,strange,&mut t);
+        push(&mut g.hyps,h);
+        if case != 1 { push(&mut g.hyps,p); }
+        let mut rows = no_branches();
+        let ok = lower(&g,&mut rows,&mut t);
+        if case > 0 { print_str(", "); }
+        if case == 2 {
+            assert !ok && see_reason(rows.why,b"invalid operand or carrier in the native integer proof fragment",&t);
+            print_str("null");
+            continue;
+        }
+        // The omitted premise is reported.
+        assert ok && rows.note != 0;
+        let none: Vec<u64> = vec_new();
+        let mut again = no_branches();
+        let same = lower_cuts(&g,&none,&mut again,&mut t);
+        assert same && see_same(&rows,&again);
+        see_branches(&rows);
+    }
+    print_str("]\n");
+}
+
+fn see_numbers(r: &mut Input, s: &[u8], out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    see_need(&mut r,&s,b"[");
+    while r.ok && !see_is(&mut r,&s,b"]") {
+        if out.len() > 0 { see_need(&mut r,&s,b","); see_space(&mut r,&s); }
+        let from = r.from;
+        while r.from < s.len() && s[r.from] != 44 && s[r.from] != 93 { r.from += 1; }
+        let a = ob_term::int_text(&s[from..r.from],&mut t);
+        push(&mut out,a);
+    }
+}
+
+// Every relation on explicit rows, after one inequality and one constant.
+fn see_comparisons(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..12 {
+        let l = see_line(&table,&mut from);
+        let mut r = Input { from: 0, ok: true, sort: INT_C };
+        let mut a: Vec<u64> = vec_new();
+        see_numbers(&mut r,&table[l[0]..l[1]],&mut a,&mut t);
+        see_need(&mut r,&table[l[0]..l[1]],b"\t");
+        let mut b: Vec<u64> = vec_new();
+        see_numbers(&mut r,&table[l[0]..l[1]],&mut b,&mut t);
+        assert r.ok && r.from == l[1]-l[0] && a.len() == 3 && b.len() == 3;
+        let ops = [LE, GT, GE, LT, EQ, NE];
+        for k in 0usize..6 {
+            let ids = see_names(b"b",2,&mut t);
+            let mut g = np_goal::new_goal(0);
+            for i in 0usize..2 { see_binder(&mut g,ids[i],INT_C,&mut t); }
+            let mut s = see_new(&g,&t);
+            let first = new_row(&mut s,0);
+            put(&mut s,first,1,1);
+            let atom = nonnegative(&mut s,first);
+            let yes = truth(&mut s,true);
+            assert atom == 0 && yes == 1;
+            let x = new_row(&mut s,0);
+            let y = new_row(&mut s,0);
+            for i in 0usize..3 {
+                let u = int_value(&t,a[i]);
+                let v = int_value(&t,b[i]);
+                assert u.good && v.good;
+                put(&mut s,x,i,u.v);
+                put(&mut s,y,i,v.v);
+            }
+            let v = binary(&mut s,ops[k],Value { kind: INTEGER, a: x, b: 0 },Value { kind: INTEGER, a: y, b: 0 },&mut t);
+            if v.kind == NOTHING {
+                assert !s.omits && see_reason(s.why,b"integer coefficient outside the native proof range",&t);
+                assert s.f.list.len() == 2*FORMULA;
+                print_str("none\n");
+                continue;
+            }
+            assert v.kind == PROPOSITION;
+            print_str("some (");
+            print_uint(v.a);
+            print_str(", ");
+            see_graph(&s,SEE_NODES);
+            print_str(")\n");
+        }
+    }
+    assert from[0] == table.len();
+}
+
+fn see_scalars(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..57 {
+        let l = see_line(&table,&mut from);
+        let tab = std::bytes::find(&table,b"\t",l[0]);
+        assert tab < l[1];
+        let ids = see_names(b"v",8,&mut t);
+        let mut g = np_goal::new_goal(0);
+        see_binder(&mut g,ids[0],INT_C,&mut t);
+        see_binder(&mut g,ids[1],INT_C,&mut t);
+        see_binder(&mut g,ids[7],PROP_C,&mut t);
+        see_binder(&mut g,ids[6],BOOL_C,&mut t);
+        let mut s = see_new(&g,&t);
+        let a = see_all(&table[tab+1..l[1]],&ids,&mut t);
+        let v = term(&mut s,&g,a,0,&mut t);
+        see_no_locals(&s,&ids);
+        if v.kind == NOTHING { print_str("none\n"); continue; }
+        if v.kind == BOOLEAN { print_str("bool "); } else { assert v.kind == PROPOSITION; print_str("prop "); }
+        print_uint(v.a);
+        print_str(" [");
+        let mut some = false;
+        for i in 0usize..4 {
+            if s.columns[i] == 0 { continue; }
+            if some { print_str(", "); }
+            print_str("(");
+            print_uint(i as u64);
+            print_str(",");
+            print_uint(s.columns[i]);
+            print_str(")");
+            some = true;
+        }
+        print_str("] ");
+        see_graph(&s,SEE_NODES);
+        print_str("\n");
+    }
+    assert from[0] == table.len();
+}
+
+// Premises that fail after a part of them has been visited. Each list of
+// cases runs in one state, up to an invalid premise.
+fn see_partials(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..10 {
+        let l = see_line(&table,&mut from);
+        let mut r = Input { from: 0, ok: true, sort: INT_C };
+        let ids = see_names(b"v",5,&mut t);
+        let x = ob_term::var(ids[0],&mut t);
+        let xs = ob_term::var(ids[1],&mut t);
+        let p = ob_term::var(ids[2],&mut t);
+        let own = ob_term::var(ids[3],&mut t);
+        let unknown = ob_term::var(ids[4],&mut t);
+        let list = see_list(&mut t);
+        let int_c = ob_term::leaf(INT_C,&mut t);
+        let prop_c = ob_term::leaf(PROP_C,&mut t);
+        let mut g = np_goal::new_goal(0);
+        np_goal::add_binder(&mut g,ids[1],list,0);
+        np_goal::add_binder(&mut g,ids[2],prop_c,0);
+        np_goal::add_binder(&mut g,ids[0],int_c,0);
+        let mut s = see_new(&g,&t);
+        let mut cases: Vec<u64> = vec_new();
+        see_numbers(&mut r,&table[l[0]..l[1]],&mut cases,&mut t);
+        assert r.ok && r.from == l[1]-l[0];
+        print_str("[");
+        for i in 0usize..cases.len() {
+            let n = int_value(&t,cases[i]);
+            assert n.good && n.v >= 0 && n.v < 7;
+            let k = n.v as u64;
+            let mut lhs = ob_term::no(&mut t);
+            if k != 6 { let zero = ob_term::num(0,&mut t); lhs = ob_term::infix(GE,x,zero,&mut t); }
+            let mut body = p;
+            if k == 1 || k == 6 { body = ob_term::cst(b"unrecognized",&mut t); }
+            if k == 2 { body = own; }
+            if k == 3 { body = unknown; }
+            if k == 5 { body = ob_term::mk4(LET,ids[3],prop_c,p,own,&mut t); }
+            let mut c = list;
+            if k == 4 { c = int_c; }
+            let rhs = ob_term::mk4(LET,ids[3],c,xs,body,&mut t);
+            let both = ob_term::and(lhs,rhs,&mut t);
+            let v = hypothesis(&mut s,&g,both,&mut t);
+            see_no_locals(&s,&ids);
+            if i > 0 { print_str(","); }
+            print_str("(");
+            if v.kind == NOTHING { if s.omits { print_str("-1"); } else { print_str("-2"); } }
+            else { assert v.kind == PROPOSITION; print_uint(v.a); }
+            print_str(",");
+            let used = see_used(&s);
+            see_words(&used);
+            print_str(",[");
+            for j in 0usize..3 {
+                if j > 0 { print_str(","); }
+                if s.columns[j] == 0 { print_str("none"); continue; }
+                let slot = kept(&s,s.held[j]);
+                if slot.kind == INTEGER { print_str("some (.int "); see_row(&s,slot.a); }
+                else if slot.kind == PROPOSITION { print_str("some (.prop "); print_uint(slot.a); }
+                else if slot.kind == BOOLEAN { print_str("some (.bool "); print_uint(slot.a); }
+                else {
+                    assert slot.kind == SEQUENCE && kind(&t,slot.b) == INT_C;
+                    print_str("some (.list 0 ");
+                    see_row(&s,slot.a);
+                }
+                print_str(")");
+            }
+            print_str("],");
+            see_words(&s.lengths);
+            print_str(",");
+            see_graph(&s,SEE_PLAIN);
+            print_str(")");
+            if v.kind == NOTHING && !s.omits { break; }
+        }
+        print_str("]\n");
+    }
+    assert from[0] == table.len();
+}
+
+// The premises and claims of the visit limits. An `unsupported` term is one
+// that no rule of the visitor has.
+fn see_scoped(k: usize, xs: u64, i: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = ob_term::binder(b"x",&mut t);
+    let y = ob_term::binder(b"y",&mut t);
+    let list = see_list(&mut t);
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let strange = ob_term::cst(b"outside-the-fragment",&mut t);
+    let a = ob_term::var(xs,&mut t);
+    let n = ob_term::var(i,&mut t);
+    let own = ob_term::var(x,&mut t);
+    if k == 0 { return a; }
+    if k == 1 { return ob_term::mk4(LET,x,list,a,own,&mut t); }
+    if k == 2 { return ob_term::mk4(LET,x,list,a,strange,&mut t); }
+    if k == 3 { let b = ob_term::mk4(LET,y,int_c,n,own,&mut t); return ob_term::mk4(LET,x,list,a,b,&mut t); }
+    if k == 4 { return ob_term::mk4(LET,x,int_c,a,n,&mut t); }
+    assert k == 5;
+    ob_term::mk4(LET,x,list,strange,n,&mut t)
+}
+fn see_balanced(height: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut a = ob_term::yes(&mut t);
+    for i in 0usize..height { a = ob_term::and(a,a,&mut t); }
+    a
+}
+fn see_nested(k: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut a = ob_term::leaf(if k == NOT { TRUE } else { BTRUE },&mut t);
+    for i in 0usize..depth { a = ob_term::mk1(k,a,&mut t); }
+    a
+}
+fn see_verdict(claim: u64, hyps: &[u64], t: &mut Terms) uses alloc, io {
+    let mut g = np_goal::new_goal(claim);
+    for i in 0usize..hyps.len() { push(&mut g.hyps,hyps[i]); }
+    let mut rows = no_branches();
+    let ok = lower(&g,&mut rows,&mut t);
+    let none: Vec<u64> = vec_new();
+    let mut again = no_branches();
+    let replayed = lower_cuts(&g,&none,&mut again,&mut t);
+    assert ok == replayed;
+    if ok {
+        assert see_same(&rows,&again);
+        if rows.note != 0 { print_str("omitted\n"); } else { print_str("complete\n"); }
+        return;
+    }
+    assert rows.why == again.why && see_reason(rows.why,b"native proof limit: term count or depth",&t);
+    print_str("limit\n");
+}
+// A count near the limit refuses at the entry, in an initializer or in a
+// body. The depths test the other limit in the same way.
+fn see_limits(t: &mut Terms) uses alloc, io {
+    let counts = [0usize, 4091, 4092, 4093, 4094, 4095, 4096, 0, 0, 0, 0];
+    let depths = [0usize, 0, 0, 0, 0, 0, 0, 126, 127, 128, 129];
+    for k in 0usize..6 {
+        for c in 0usize..11 {
+            let i = ob_term::binder(b"i",&mut t);
+            let xs = ob_term::binder(b"xs",&mut t);
+            let mut g = np_goal::new_goal(0);
+            see_binder(&mut g,i,INT_C,&mut t);
+            let list = see_list(&mut t);
+            np_goal::add_binder(&mut g,xs,list,0);
+            let mut s = see_new(&g,&t);
+            s.terms = counts[c];
+            let a = see_scoped(k,xs,i,&mut t);
+            let v = term(&mut s,&g,a,depths[c],&mut t);
+            assert np_map::get(&s.locals,xs) == 0 && np_map::get(&s.locals,i) == 0;
+            print_str("(");
+            print_uint(s.terms as u64);
+            print_str(", ");
+            let used = see_used(&s);
+            see_words(&used);
+            print_str(", ");
+            see_words(&s.lengths);
+            print_str(", ");
+            if v.kind == SEQUENCE { print_str("1"); }
+            else {
+                assert v.kind == NOTHING;
+                if s.omits { print_str("-1"); }
+                else if see_reason(s.why,b"native proof limit: term count or depth",&t) { print_str("-3"); }
+                else { assert see_reason(s.why,b"invalid operand or carrier in the native integer proof fragment",&t); print_str("-2"); }
+            }
+            print_str(")\n");
+        }
+    }
+    // Each balanced tree has 4095 visited nodes but only twelve gates.
+    let tree = see_balanced(11,&mut t);
+    let yes = ob_term::yes(&mut t);
+    let strange = ob_term::cst(b"outside-the-fragment",&mut t);
+    let hyps1 = [yes];
+    see_verdict(tree,&hyps1,&mut t);
+    let hyps2 = [strange];
+    see_verdict(tree,&hyps2,&mut t);
+    let hyps3 = [yes, strange];
+    see_verdict(tree,&hyps3,&mut t);
+    let hyps4 = [strange, yes];
+    see_verdict(tree,&hyps4,&mut t);
+    let hyps5 = [tree];
+    see_verdict(yes,&hyps5,&mut t);
+    let none: Vec<u64> = vec_new();
+    let deep = see_nested(NOT,128,&mut t);
+    let deeper = see_nested(NOT,129,&mut t);
+    see_verdict(deep,&none,&mut t);
+    see_verdict(deeper,&none,&mut t);
+    let hyps6 = [deeper];
+    see_verdict(yes,&hyps6,&mut t);
+    // An equality that is a whole premise uses its own root visit and starts
+    // each operand at depth one.
+    let b = ob_term::leaf(BTRUE,&mut t);
+    let l = see_nested(BNOT,127,&mut t);
+    let m = see_nested(BNOT,128,&mut t);
+    let e = ob_term::eq(l,b,&mut t);
+    let f = ob_term::eq(m,b,&mut t);
+    let hyps7 = [e];
+    see_verdict(yes,&hyps7,&mut t);
+    let hyps8 = [f];
+    see_verdict(yes,&hyps8,&mut t);
+}
+
+// Every attempted visit with its depth, from a copy whose visitor also adds
+// the pair (counter, depth) to the term arena. No term is read from there.
+fn see_trace(claim: u64, hyps: &[u64], t: &mut Terms) uses alloc, io {
+    let mut g = np_goal::new_goal(claim);
+    for i in 0usize..hyps.len() { push(&mut g.hyps,hyps[i]); }
+    let from = t.cells.len();
+    let mut rows = no_branches();
+    let ok = lower(&g,&mut rows,&mut t);
+    if ok { assert rows.note == 0; }
+    else { assert see_reason(rows.why,b"native proof limit: term count or depth",&t); }
+    print_str("[");
+    print_bool(ok);
+    print_str(",[");
+    let n = (t.cells.len()-from)/2;
+    assert from+2*n == t.cells.len();
+    for i in 0usize..n {
+        // The counter goes on from one root to the next.
+        assert t.cells[from+2*i] == (i as u64)+1;
+        if i > 0 { print_str(", "); }
+        print_uint(t.cells[from+2*i+1]);
+    }
+    print_str("]]\n");
+}
+fn see_visits(t: &mut Terms) uses alloc, io {
+    let p = ob_term::binder(b"p",&mut t);
+    let z = ob_term::binder(b"z",&mut t);
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let prop_c = ob_term::leaf(PROP_C,&mut t);
+    let yes = ob_term::yes(&mut t);
+    let no = ob_term::no(&mut t);
+    let five = ob_term::num(5,&mut t);
+    let one = ob_term::num(1,&mut t);
+    let zero = ob_term::num(0,&mut t);
+    let minus = ob_term::mk1(NEG,five,&mut t);
+    let zv = ob_term::var(z,&mut t);
+    let sum = ob_term::infix(ADD,zv,one,&mut t);
+    let number = ob_term::mk4(LET,z,int_c,minus,sum,&mut t);
+    let low_bound = ob_term::infix(GE,number,zero,&mut t);
+    let pv = ob_term::var(p,&mut t);
+    let not_no = ob_term::not(no,&mut t);
+    let both = ob_term::and(pv,not_no,&mut t);
+    let claim = ob_term::mk4(LET,p,prop_c,low_bound,both,&mut t);
+    let to_false = ob_term::call1(b"Makoto.toBool",no,&mut t);
+    let left = ob_term::mk1(BNOT,to_false,&mut t);
+    let not_yes = ob_term::not(yes,&mut t);
+    let right = ob_term::call1(b"Makoto.toBool",not_yes,&mut t);
+    let boolean = ob_term::eq(left,right,&mut t);
+    let seven = ob_term::int_text(b"-7",&mut t);
+    let once = ob_term::mk1(NEG,seven,&mut t);
+    let twice = ob_term::mk1(NEG,once,&mut t);
+    let integer = ob_term::eq(seven,twice,&mut t);
+    let two = see_nested(NOT,2,&mut t);
+    let last = ob_term::and(no,two,&mut t);
+    let hyps9 = [boolean, integer, last];
+    see_trace(claim,&hyps9,&mut t);
+    let none: Vec<u64> = vec_new();
+    for n in 127usize..130 { let c = see_nested(NOT,n,&mut t); see_trace(c,&none,&mut t); }
+    let long = see_nested(NOT,128,&mut t);
+    let wide = ob_term::and(long,two,&mut t);
+    let hyps10 = [wide];
+    see_trace(yes,&hyps10,&mut t);
+    // 1 + 63 * 64 visits before the final premise.
+    let many = see_nested(NOT,63,&mut t);
+    for n in 61usize..64 {
+        let mut hyps: Vec<u64> = vec_new();
+        for i in 0usize..63 { push(&mut hyps,many); }
+        let c = see_nested(NOT,n,&mut t);
+        push(&mut hyps,c);
+        see_trace(yes,&hyps,&mut t);
+    }
+}
+
+fn see(what: &[u8], table: &[u8]) -> Option<bool> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    if std::bytes::equal(&what,b"boolean_traversal") { see_booleans(&table,&mut t); }
+    else if std::bytes::equal(&what,b"direct_let") { see_scopes(&table,&mut t); }
+    else if std::bytes::equal(&what,b"matrices") { see_goals(&mut t); }
+    else if std::bytes::equal(&what,b"mixed_integer") { see_integers(&table,&mut t); }
+    else if std::bytes::equal(&what,b"mixed_compare_cases") { see_comparisons(&table,&mut t); }
+    else if std::bytes::equal(&what,b"mixed_scalar_cases") { see_scalars(&table,&mut t); }
+    else if std::bytes::equal(&what,b"mixed_partial_cases") { see_partials(&table,&mut t); }
+    else if std::bytes::equal(&what,b"mixed_visit_limits") { see_visits(&mut t); }
+    else if std::bytes::equal(&what,b"scoped_visits") { see_limits(&mut t); }
+    else { return None; }
+    Some(true)
+}
+pub fn observe(what: &[u8], table: &[u8]) -> bool uses alloc, io {
+    let done = see(&what,&table);
+    match done { Some(ok) => ok, None => false, }
+}

@@ -1,0 +1,716 @@
+// The items of a program: constants, refinement predicates, specification
+// functions, lemmas, functions and examples, the entry point and the names
+// (ch. 03 section 3), and the order in which they are checked.
+use core_types::append;
+use core_types::is_int;
+use core_types::payload_list;
+use core_types::put;
+use core_types::put_number;
+use core_types::same_type;
+use core_types::site_nodes;
+use core_types::spec_calls;
+use core_types::spec_nodes;
+use core_types::ty_child;
+use core_types::type_count;
+use core_types::type_name;
+use val_diag::Check;
+use val_diag::clean;
+use val_diag::close;
+use val_diag::enter;
+use val_diag::err;
+use val_diag::insert;
+use val_diag::open;
+use val_diag::reset;
+use val_diag::say;
+use val_diag::span_ok;
+use val_types::EXEC;
+use val_types::SLICE;
+use val_types::SPEC;
+use val_types::enum_def;
+use val_types::enum_payloads;
+use val_types::is_plain_scalar;
+use val_types::refine_def;
+use val_types::strip;
+use val_types::struct_def;
+use val_types::type_table;
+use val_types::wf_ty;
+use val_spec::Cx;
+use val_spec::PARAMS;
+use val_spec::check_spec;
+use val_spec::closed;
+use val_spec::expect_ty;
+use val_spec::measure_ty;
+use val_spec::over;
+use val_spec::prop;
+use val_flow::new_state;
+use val_body::block;
+use val_body::check_inits;
+use val_body::new_body;
+use val_body::prescan;
+use val_body::steps;
+use val_records::intrinsic_records;
+use val_graph::call_graphs;
+use image::Image;
+use image::get;
+use image::is_text;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::CLAUSEORIGIN_INTRINSIC;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::CONSTDEF_NAME;
+use core_ids::CONSTDEF_SPAN;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::EFFECT_ALLOC;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CLEAR_REGISTERS;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INLINE_ALWAYS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::FUNC_TRAIT_CONTRACT;
+use core_ids::INTTY_U8;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_DECREASES;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LEMMA_SPAN;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_MUTABLE;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_SPAN;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_ENTRY;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::REFINEDEF_PRED;
+use core_ids::SOURCEORIGIN_NAME;
+use core_ids::SOURCEORIGIN_SHADOW;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SPAN;
+use core_ids::SPEC_TY;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TRAITCONTRACT_ENSURES;
+use core_ids::TRAITCONTRACT_REQUIRES;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+
+// Which rules apply: PLAIN for a complete program, EFFECTS_02 for one from
+// 0.2 source, where a scratch loan always charges alloc, and PARTIAL for a
+// program that need not have an entry point.
+pub const PLAIN: usize = 0;
+pub const EFFECTS_02: usize = 1;
+pub const PARTIAL: usize = 2;
+
+pub fn validate(p: &Image, v: &mut Check, mode: usize) uses alloc {
+    if mode == EFFECTS_02 { v.scratch = EFFECT_ALLOC+1; }
+    type_table(&p,&mut v);
+    // Everything below resolves types through the type table.
+    if !clean(&v) { return; }
+    intrinsic_records(&p,&mut v);
+    predicates(&p,&mut v);
+    constants(&p,&mut v);
+    let specs = get(&p,p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p,specs) { spec_fn(&p,&mut v,i as u64,item(&p,specs,i)); }
+    let lemmas = get(&p,p.root,PROGRAM_LEMMAS);
+    for i in 0usize..len(&p,lemmas) { lemma_item(&p,&mut v,i as u64,item(&p,lemmas,i)); }
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) { func(&p,&mut v,i as u64,item(&p,fns,i)); }
+    examples(&p,&mut v);
+    entry(&p,&mut v,mode != PARTIAL);
+    names(&p,&mut v);
+    call_graphs(&p,&mut v);
+    // The rules above read a parameter's local only where it exists, and `func`
+    // leaves the body of a function without them unchecked. This rule is not in
+    // the Rust validator. It comes last, for programs that nothing else refuses.
+    if clean(&v) {
+        for i in 0usize..len(&p,specs) {
+            let f = item(&p,specs,i);
+            parameter_locals(&p,&mut v,get(&p,f,SPECFN_NAME),get(&p,f,SPECFN_PARAMS),get(&p,f,SPECFN_LOCALS));
+        }
+        for i in 0usize..len(&p,lemmas) {
+            let l = item(&p,lemmas,i);
+            parameter_locals(&p,&mut v,get(&p,l,LEMMA_NAME),get(&p,l,LEMMA_PARAMS),get(&p,l,LEMMA_LOCALS));
+        }
+        for i in 0usize..len(&p,fns) {
+            let f = item(&p,fns,i);
+            parameter_locals(&p,&mut v,get(&p,f,FUNC_NAME),get(&p,f,FUNC_PARAMS),get(&p,f,FUNC_LOCALS));
+        }
+    }
+}
+
+fn parameter_locals(p: &Image, v: &mut Check, name: u64, params: u64, locals: u64) uses alloc {
+    if len(&p,params) <= len(&p,locals) { return; }
+    begin_item(&p,&mut v,name,locals);
+    err(&p,&mut v,917,0,b"%i: %n parameters but %n locals; every parameter is a local",len(&p,params) as u64,len(&p,locals) as u64,0);
+}
+
+fn begin_item(p: &Image, v: &mut Check, name: u64, locals: u64) uses alloc {
+    enter(&p,&mut v,name,locals);
+    reset(&mut v.seen);
+}
+
+fn predicates(p: &Image, v: &mut Check) uses alloc {
+    for i in 0usize..type_count(&p) {
+        let r = refine_def(&p,i as u64);
+        if r == 0 { continue; }
+        begin_item(&p,&mut v,get(&p,r,REFINEDEF_NAME),0);
+        let mut cx = closed();
+        let base = get(&p,r,REFINEDEF_BASE);
+        cx.self_ty = base;
+        prop(&p,&mut v,cx,get(&p,r,REFINEDEF_PRED),b"refinement predicate");
+    }
+}
+
+// ---- Constants -------------------------------------------------------------
+
+fn constants(p: &Image, v: &mut Check) uses alloc {
+    let consts = get(&p,p.root,PROGRAM_CONSTS);
+    for i in 0usize..len(&p,consts) {
+        let c = item(&p,consts,i);
+        let span = get(&p,c,CONSTDEF_SPAN);
+        let ty = get(&p,c,CONSTDEF_TY);
+        let value = get(&p,c,CONSTDEF_VALUE);
+        begin_item(&p,&mut v,get(&p,c,CONSTDEF_NAME),0);
+        span_ok(&p,&mut v,span,b"%i",0,0);
+        if !wf_ty(&p,&mut v,ty,EXEC,span,b"const %i",0,0,0) { continue; }
+        check_spec(&p,&mut v,closed(),value);
+        if !same_type(&p,get(&p,value,SPEC_TY),ty) {
+            err(&p,&mut v,903,span,b"const %i: the value has type `%t`, declared `%t`",get(&p,value,SPEC_TY),ty,0);
+        }
+        literal_tree(&p,&mut v,span,value,ty);
+    }
+}
+
+fn no_literal(p: &Image, v: &mut Check, span: u64, value: u64, why: &[u8], a: u64, b: u64) uses alloc {
+    open(&mut v,919,span);
+    say(&p,&mut v,b"const %i: `%e` is not a closed literal tree of its type: ",value,0,0);
+    say(&p,&mut v,&why,a,b,0);
+    close(&mut v);
+}
+
+fn unit_variant(p: &Image, kind: u64) -> bool { tag(&p,kind) == SPECKIND_VARIANT && get(&p,payload(&p,kind),2) == 0 }
+
+fn push_two(todo: &mut Vec<u64>, depth: usize, e: u64, t: u64) uses alloc {
+    if depth*2 == todo.len() { append(&mut todo,e); append(&mut todo,t); return; }
+    todo[depth*2] = e;
+    todo[depth*2+1] = t;
+}
+
+// The value of a constant has the shape of an evaluated one: integer and
+// Boolean literals, structs, arrays (never Repeat), options and variants,
+// and a coerced literal at each leaf whose type is refined.
+fn literal_tree(p: &Image, v: &mut Check, span: u64, value: u64, ty: u64) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    push_two(&mut todo,0,value,ty);
+    let mut depth = 1usize;
+    while depth > 0 {
+        depth -= 1;
+        let e = todo[depth*2];
+        let t = todo[depth*2+1];
+        if !same_type(&p,get(&p,e,SPEC_TY),t) {
+            no_literal(&p,&mut v,span,value,b"a node of type `%t` where `%t` is expected",get(&p,e,SPEC_TY),t);
+            return;
+        }
+        let kind = get(&p,e,SPEC_KIND);
+        let k = tag(&p,kind);
+        let d = payload(&p,kind);
+        let h = tag(&p,t);
+        if h == TY_REFINED {
+            let under = strip(&p,t);
+            let mut ok = k == SPECKIND_COERCE && same_type(&p,get(&p,d,SPEC_TY),under);
+            if ok && is_plain_scalar(&p,t) {
+                let inner = get(&p,d,SPEC_KIND);
+                ok = tag(&p,inner) == SPECKIND_INT || tag(&p,inner) == SPECKIND_BOOL || unit_variant(&p,inner);
+            }
+            if !ok { no_literal(&p,&mut v,span,value,b"a scalar leaf of refined type must be `Coerce` of a literal of the base type",0,0); return; }
+            push_two(&mut todo,depth,d,under);
+            depth += 1;
+            continue;
+        }
+        if h == TY_UNIT {
+            if k != SPECKIND_UNIT { no_literal(&p,&mut v,span,value,b"expected `()`",0,0); return; }
+            continue;
+        }
+        if h == TY_BOOL {
+            if k != SPECKIND_BOOL { no_literal(&p,&mut v,span,value,b"expected a Boolean literal",0,0); return; }
+            continue;
+        }
+        if h == TY_INT || h == TY_BIGINT || h == TY_BIGUINT {
+            if k != SPECKIND_INT { no_literal(&p,&mut v,span,value,b"expected an integer literal",0,0); return; }
+            continue;
+        }
+        if h == TY_ENUM {
+            let def = enum_def(&p,payload(&p,t));
+            let mut fields = 0u64;
+            let mut some = false;
+            if k == SPECKIND_VARIANT && def != 0 && enum_payloads(&p,def) {
+                fields = payload_list(&p,def,get(&p,d,1));
+                some = len(&p,fields) == len(&p,get(&p,d,2));
+            }
+            if !some {
+                if !unit_variant(&p,kind) { no_literal(&p,&mut v,span,value,b"expected a variant without payload",0,0); return; }
+                continue;
+            }
+            let mut left = len(&p,fields);
+            while left > 0 {
+                left -= 1;
+                push_two(&mut todo,depth,item(&p,get(&p,d,2),left),item(&p,fields,left));
+                depth += 1;
+            }
+            continue;
+        }
+        if h == TY_ARRAY {
+            if k != SPECKIND_ARRAY { no_literal(&p,&mut v,span,value,b"an array value must be an `Array` literal (never `Repeat`)",0,0); return; }
+            let mut left = len(&p,d);
+            while left > 0 {
+                left -= 1;
+                push_two(&mut todo,depth,item(&p,d,left),ty_child(&p,t));
+                depth += 1;
+            }
+            continue;
+        }
+        if h == TY_OPTION {
+            if k == SPECKIND_NONE { continue; }
+            if k != SPECKIND_SOME { no_literal(&p,&mut v,span,value,b"expected `Some` or `None`",0,0); return; }
+            push_two(&mut todo,depth,d,ty_child(&p,t));
+            depth += 1;
+            continue;
+        }
+        if h == TY_STRUCT {
+            let def = struct_def(&p,payload(&p,t));
+            let mut fields = 0u64;
+            let mut some = false;
+            if k == SPECKIND_STRUCT && def != 0 {
+                fields = get(&p,def,STRUCTDEF_FIELDS);
+                some = len(&p,fields) == len(&p,get(&p,d,1));
+            }
+            if !some { no_literal(&p,&mut v,span,value,b"expected a struct literal",0,0); return; }
+            let mut left = len(&p,fields);
+            while left > 0 {
+                left -= 1;
+                push_two(&mut todo,depth,item(&p,get(&p,d,1),left),get(&p,item(&p,fields,left),FIELDDEF_TY));
+                depth += 1;
+            }
+            continue;
+        }
+        no_literal(&p,&mut v,span,value,b"not a constant type",0,0);
+        return;
+    }
+}
+
+// ---- Locals ----------------------------------------------------------------
+
+// A name with its shadow number, or a temporary, as one number.
+fn origin_key(p: &Image, origin: u64) -> u64 {
+    let d = payload(&p,origin);
+    if tag(&p,origin) == LOCALORIGIN_TEMP { return 9223372036854775808+d; }
+    get(&p,d,SOURCEORIGIN_NAME)*4294967296+get(&p,d,SOURCEORIGIN_SHADOW)
+}
+
+// The locals of an item. `params` lists local numbers, or parameter
+// records for a function (`exec`).
+fn locals_table(p: &Image, v: &mut Check, params: u64, exec: bool) uses alloc {
+    let locals = v.locals;
+    for i in 0usize..len(&p,params) {
+        let l = if exec { get(&p,item(&p,params,i),PARAM_LOCAL) } else { item(&p,params,i) };
+        if l != i as u64 { err(&p,&mut v,917,0,b"%i: parameter %n is local #%n; parameters must be locals 0..n in order",i as u64,l,0); }
+    }
+    reset(&mut v.once);
+    for i in 0usize..len(&p,locals) {
+        let d = item(&p,locals,i);
+        let l = i as u64;
+        let span = get(&p,d,LOCALDECL_SPAN);
+        let ty = get(&p,d,LOCALDECL_TY);
+        let proof_only = get(&p,d,LOCALDECL_GHOST);
+        let mutable = get(&p,d,LOCALDECL_MUTABLE);
+        let is_param = i < len(&p,params);
+        span_ok(&p,&mut v,span,b"%i: local %l",l,0);
+        if !insert(&mut v.once,origin_key(&p,get(&p,d,LOCALDECL_ORIGIN))) {
+            err(&p,&mut v,917,0,b"%i: local %l repeats the origin of an earlier local",l,0,0);
+        }
+        if !exec { let ok = wf_ty(&p,&mut v,ty,SPEC,span,b"%i: local %l",l,0,0); continue; }
+        if tag(&p,get(&p,d,LOCALDECL_ORIGIN)) == LOCALORIGIN_TEMP && (mutable == 1 || proof_only == 1 || is_param) {
+            err(&p,&mut v,917,span,b"%i: temporary %l must be an immutable executable non-parameter local",l,0,0);
+        }
+        // The mode of the parameter that names this local.
+        let mut mode = 9u64;
+        for j in 0usize..len(&p,params) {
+            if mode == 9 && get(&p,item(&p,params,j),PARAM_LOCAL) == l { mode = get(&p,item(&p,params,j),PARAM_MODE); }
+        }
+        if is_param && (proof_only == 1) != (mode == PARAMMODE_GHOST) { err(&p,&mut v,917,span,b"%i: parameter %l: `ghost` flag disagrees with its mode",l,0,0); }
+        if is_param && mutable == 1 { err(&p,&mut v,917,span,b"%i: parameter %l is declared mutable",l,0,0); }
+        let lent = mode == PARAMMODE_REF || mode == PARAMMODE_REFMUT;
+        let admits = proof_only*SPEC+(if lent { SLICE } else { EXEC });
+        let ok = wf_ty(&p,&mut v,ty,admits,span,b"%i: local %l",l,0,0);
+    }
+}
+
+// ---- Specification functions and lemmas ------------------------------------
+
+fn spec_fn(p: &Image, v: &mut Check, id: u64, f: u64) uses alloc {
+    let span = get(&p,f,SPECFN_SPAN);
+    let ret = get(&p,f,SPECFN_RET);
+    let body = get(&p,f,SPECFN_BODY);
+    let pres = get(&p,f,SPECFN_REQUIRES);
+    let measure = get(&p,f,SPECFN_DECREASES);
+    begin_item(&p,&mut v,get(&p,f,SPECFN_NAME),get(&p,f,SPECFN_LOCALS));
+    span_ok(&p,&mut v,span,b"%i",0,0);
+    locals_table(&p,&mut v,get(&p,f,SPECFN_PARAMS),false);
+    let ok = wf_ty(&p,&mut v,ret,SPEC,span,b"%i: result type",0,0,0);
+    let mut cx = over(PARAMS,len(&p,get(&p,f,SPECFN_PARAMS)));
+    cx.spec_function = 1;
+    for i in 0usize..len(&p,pres) {
+        let c = item(&p,pres,i);
+        span_ok(&p,&mut v,get(&p,c,CLAUSE_SPAN),b"%i",0,0);
+        prop(&p,&mut v,cx,get(&p,c,CLAUSE_PROP),b"requires clause");
+        if spec_calls(&p,get(&p,c,CLAUSE_PROP),id) { err(&p,&mut v,910,get(&p,c,CLAUSE_SPAN),b"%i: a requires clause calls the function itself",0,0,0); }
+    }
+    for i in 0usize..len(&p,measure) {
+        let m = item(&p,measure,i);
+        check_spec(&p,&mut v,cx,m);
+        measure_ty(&p,&mut v,m);
+        if spec_calls(&p,m,id) { err(&p,&mut v,910,get(&p,m,SPEC_SPAN),b"%i: the measure calls the function itself",0,0,0); }
+    }
+    check_spec(&p,&mut v,cx,body);
+    expect_ty(&p,&mut v,body,ret,b"body");
+    let calls = spec_calls(&p,body,id);
+    if calls && nested_call(&p,body,id) {
+        err(&p,&mut v,910,span,b"%i: a self-call occurs in the arguments of another self-call (not supported in 0.1: each self-call carries its own termination obligation)",0,0,0);
+    }
+    let recursive = get(&p,f,SPECFN_RECURSIVE) == 1;
+    if recursive && !calls { err(&p,&mut v,910,span,b"%i: `recursive` is true but the body does not call itself",0,0,0); }
+    if !recursive && calls { err(&p,&mut v,910,span,b"%i: `recursive` is false but the body calls itself",0,0,0); }
+    if recursive != (measure != 0) { err(&p,&mut v,910,span,b"%i: `decreases` must be present exactly when the spec function is recursive",0,0,0); }
+}
+
+fn nested_call(p: &Image, body: u64, id: u64) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,body,&mut nodes);
+    for i in 0usize..nodes.len() {
+        let kind = get(&p,nodes[i],SPEC_KIND);
+        if tag(&p,kind) != SPECKIND_CALL || get(&p,payload(&p,kind),SPECCALL_0) != id { continue; }
+        let args = get(&p,payload(&p,kind),SPECCALL_1);
+        for j in 0usize..len(&p,args) { if spec_calls(&p,item(&p,args,j),id) { return true; } }
+    }
+    false
+}
+
+fn clauses(p: &Image, v: &mut Check, cx: Cx, list: u64, what: &[u8]) uses alloc {
+    for i in 0usize..len(&p,list) {
+        let c = item(&p,list,i);
+        span_ok(&p,&mut v,get(&p,c,CLAUSE_SPAN),b"%i",0,0);
+        prop(&p,&mut v,cx,get(&p,c,CLAUSE_PROP),&what);
+    }
+}
+
+fn measures(p: &Image, v: &mut Check, cx: Cx, list: u64) uses alloc {
+    for i in 0usize..len(&p,list) {
+        check_spec(&p,&mut v,cx,item(&p,list,i));
+        measure_ty(&p,&mut v,item(&p,list,i));
+    }
+}
+
+fn lemma_item(p: &Image, v: &mut Check, id: u64, l: u64) uses alloc {
+    let span = get(&p,l,LEMMA_SPAN);
+    let locals = get(&p,l,LEMMA_LOCALS);
+    let params = get(&p,l,LEMMA_PARAMS);
+    begin_item(&p,&mut v,get(&p,l,LEMMA_NAME),locals);
+    span_ok(&p,&mut v,span,b"%i",0,0);
+    locals_table(&p,&mut v,params,false);
+    let cx = over(PARAMS,len(&p,params));
+    clauses(&p,&mut v,cx,get(&p,l,LEMMA_REQUIRES),b"clause");
+    clauses(&p,&mut v,cx,get(&p,l,LEMMA_ENSURES),b"clause");
+    measures(&p,&mut v,cx,get(&p,l,LEMMA_DECREASES));
+    let mut calls = false;
+    if get(&p,l,LEMMA_BODY) != 0 {
+        let body = get(&p,l,LEMMA_BODY)-1;
+        let mut b = new_body(&p,&v,0,id,len(&p,params));
+        let mut st = new_state(len(&p,locals),len(&p,params));
+        steps(&p,&mut v,&mut b,body,&mut st);
+        calls = b.recursive;
+        sites(&p,&mut v,body,true);
+    }
+    if calls != (get(&p,l,LEMMA_DECREASES) != 0) { err(&p,&mut v,910,span,b"%i: `decreases` must be present exactly when the lemma calls itself",0,0,0); }
+}
+
+// Sites count every statement and step from zero in pre-order. Only the
+// first mismatch is reported.
+fn sites(p: &Image, v: &mut Check, body: u64, ghosts: bool) uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    site_nodes(&p,body,ghosts,&mut all);
+    for i in 0usize..all.len() {
+        let site = get(&p,all[i],STMT_SITE);
+        let span = get(&p,all[i],STMT_SPAN);
+        span_ok(&p,&mut v,span,b"%i: s%n",site,0);
+        if site == i as u64 { continue; }
+        err(&p,&mut v,912,span,b"%i: statement %n in pre-order has site s%n; sites must be dense from 0 in pre-order",i as u64,site,0);
+        return;
+    }
+}
+
+// ---- Functions -------------------------------------------------------------
+
+// The first clause of origin Intrinsic in a list, or zero.
+fn intrinsic_clause(p: &Image, list: u64) -> u64 {
+    for i in 0usize..len(&p,list) { if get(&p,item(&p,list,i),CLAUSE_ORIGIN) == CLAUSEORIGIN_INTRINSIC { return item(&p,list,i); } }
+    0
+}
+
+fn func(p: &Image, v: &mut Check, id: u64, f: u64) uses alloc {
+    let span = get(&p,f,FUNC_SPAN);
+    let locals = get(&p,f,FUNC_LOCALS);
+    let params = get(&p,f,FUNC_PARAMS);
+    let ret = get(&p,f,FUNC_RET);
+    let effects = get(&p,f,FUNC_EFFECTS);
+    let pres = get(&p,f,FUNC_REQUIRES);
+    let posts = get(&p,f,FUNC_ENSURES);
+    let measure = get(&p,f,FUNC_DECREASES);
+    begin_item(&p,&mut v,get(&p,f,FUNC_NAME),locals);
+    span_ok(&p,&mut v,span,b"%i",0,0);
+    for i in 1usize..len(&p,effects) {
+        if item(&p,effects,i-1) >= item(&p,effects,i) { err(&p,&mut v,909,span,b"%i: effects are not sorted without duplicates",0,0,0); }
+    }
+    let shared = get(&p,f,FUNC_TRAIT_CONTRACT);
+    let before = if shared == 0 { 0 } else { get(&p,shared-1,TRAITCONTRACT_REQUIRES) };
+    let after = if shared == 0 { 0 } else { get(&p,shared-1,TRAITCONTRACT_ENSURES) };
+    if get(&p,f,FUNC_INTRINSIC) != 0 {
+        // The rest was checked as a whole record.
+        if shared != 0 { err(&p,&mut v,925,span,b"%i: an intrinsic cannot implement a trait contract",0,0,0); }
+        return;
+    }
+    let mut stray = intrinsic_clause(&p,pres);
+    if stray == 0 { stray = intrinsic_clause(&p,posts); }
+    if stray == 0 { stray = intrinsic_clause(&p,before); }
+    if stray == 0 { stray = intrinsic_clause(&p,after); }
+    if stray != 0 { err(&p,&mut v,925,get(&p,stray,CLAUSE_SPAN),b"%i: an `Intrinsic`-origin clause outside an intrinsic record",0,0,0); }
+    if get(&p,f,FUNC_BODY) == 0 { err(&p,&mut v,900,span,b"%i: a function that is not an intrinsic has no body",0,0,0); return; }
+    let body = get(&p,f,FUNC_BODY)-1;
+    locals_table(&p,&mut v,params,true);
+    if len(&p,params) > len(&p,locals) { return; }
+    if wf_ty(&p,&mut v,ret,EXEC,span,b"%i: result type",0,0,0) && tag(&p,ret) == TY_SLICE { err(&p,&mut v,901,span,b"%i: returns a slice",0,0,0); }
+    if get(&p,f,FUNC_TEST) == 1 && (params != 0 || tag(&p,ret) != TY_UNIT || pres != 0) {
+        err(&p,&mut v,900,span,b"%i: a #[test] function takes no parameters, returns () and has no requires",0,0,0);
+    }
+    let cx = over(PARAMS,len(&p,params));
+    clauses(&p,&mut v,cx,pres,b"requires clause");
+    clauses(&p,&mut v,cx,before,b"requires clause");
+    let mut post = cx;
+    post.old_ok = 1;
+    if tag(&p,ret) != TY_UNIT { post.ret = ret; }
+    clauses(&p,&mut v,post,posts,b"ensures clause");
+    clauses(&p,&mut v,post,after,b"ensures clause");
+    measures(&p,&mut v,cx,measure);
+    let mut b = new_body(&p,&v,f,id,len(&p,params));
+    prescan(&p,&v,&mut b,body);
+    check_inits(&p,&mut v,&b);
+    let mut st = new_state(len(&p,locals),len(&p,params));
+    block(&p,&mut v,&mut b,body,&mut st);
+    let calls = b.recursive;
+    if st.live { err(&p,&mut v,907,span,b"%i: a path through the body completes without `Return` or `Unreachable`",0,0,0); }
+    sites(&p,&mut v,body,false);
+    if get(&p,f,FUNC_PARTIAL) == 1 {
+        // A partial function may leave out the measure of its self calls.
+        if !calls && measure != 0 { err(&p,&mut v,926,span,b"%i: a partial function that does not call itself has `decreases`",0,0,0); }
+    } else if calls != (measure != 0) { err(&p,&mut v,910,span,b"%i: `decreases` must be present exactly when the function calls itself",0,0,0); }
+    let inline = get(&p,f,FUNC_INLINE_ALWAYS) == 1;
+    if calls && inline { err(&p,&mut v,910,span,b"%i: a recursive function cannot use #[inline(always)]",0,0,0); }
+    if get(&p,f,FUNC_CLEAR_REGISTERS) == 1 && inline { err(&p,&mut v,910,span,b"%i: #[clear_registers] excludes #[inline(always)]",0,0,0); }
+}
+
+// ---- Examples --------------------------------------------------------------
+
+// Whether an argument of type t may stand for a parameter: the same type,
+// or an array where the parameter lends a slice of its element.
+fn argument_fits(p: &Image, t: u64, want: u64) -> bool {
+    same_type(&p,t,want) || (tag(&p,want) == TY_SLICE && tag(&p,t) == TY_ARRAY && same_type(&p,ty_child(&p,want),ty_child(&p,t)))
+}
+
+fn examples(p: &Image, v: &mut Check) uses alloc {
+    let list = get(&p,p.root,PROGRAM_EXAMPLES);
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    // Modules met so far and their examples, in pairs.
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,list) {
+        let e = item(&p,list,i);
+        let name = get(&p,e,EXAMPLE_NAME);
+        let span = get(&p,e,EXAMPLE_SPAN);
+        begin_item(&p,&mut v,name,0);
+        span_ok(&p,&mut v,span,b"%i",0,0);
+        let mut at = 0usize;
+        while at < counts.len() && counts[at] != get(&p,name,QNAME_MODULE) { at += 2; }
+        if at == counts.len() { append(&mut counts,get(&p,name,QNAME_MODULE)); append(&mut counts,0u64); }
+        counts[at+1] += 1;
+        let k = counts[at+1];
+        let mut want: Vec<u8> = vec_new();
+        put(&mut want,b"@example");
+        put_number(k,&mut want);
+        if !is_text(&p,get(&p,name,QNAME_NAME),&want) {
+            err(&p,&mut v,915,span,b"%i: example %n of module %s must be named `@example%n`",k,get(&p,name,QNAME_MODULE),k);
+        }
+        let callee = get(&p,e,EXAMPLE_CALLEE);
+        if callee >= len(&p,fns) as u64 { err(&p,&mut v,900,span,b"%i: callee #%n does not exist",callee,0,0); continue; }
+        let f = item(&p,fns,callee as usize);
+        if get(&p,f,FUNC_INTRINSIC) != 0 { err(&p,&mut v,915,span,b"%i: an example of an intrinsic",0,0,0); continue; }
+        one_example(&p,&mut v,e,f);
+    }
+}
+
+fn one_example(p: &Image, v: &mut Check, e: u64, f: u64) uses alloc {
+    let span = get(&p,e,EXAMPLE_SPAN);
+    let args = get(&p,e,EXAMPLE_ARGS);
+    let params = get(&p,f,FUNC_PARAMS);
+    let locals = get(&p,f,FUNC_LOCALS);
+    if len(&p,args) != len(&p,params) {
+        err(&p,&mut v,915,span,b"%i: %q takes %n arguments (ghost included), the example gives %n",get(&p,f,FUNC_NAME),len(&p,params) as u64,len(&p,args) as u64);
+        return;
+    }
+    let mut cx = closed();
+    cx.sample = 1;
+    for i in 0usize..len(&p,args) {
+        let k = i as u64;
+        let prm = item(&p,params,i);
+        let l = get(&p,prm,PARAM_LOCAL);
+        if l >= len(&p,locals) as u64 { continue; }
+        let want = get(&p,item(&p,locals,l as usize),LOCALDECL_TY);
+        let before = get(&p,item(&p,args,i),EXAMPLEARG_BEFORE);
+        let after = get(&p,item(&p,args,i),EXAMPLEARG_AFTER);
+        check_spec(&p,&mut v,cx,before);
+        if !argument_fits(&p,get(&p,before,SPEC_TY),want) {
+            err(&p,&mut v,915,span,b"%i: argument %n has type `%t`, the parameter `%t`",k,get(&p,before,SPEC_TY),want);
+        }
+        let exclusive = get(&p,prm,PARAM_MODE) == PARAMMODE_REFMUT;
+        if after == 0 {
+            if exclusive { err(&p,&mut v,915,span,b"%i: argument %n is a &mut parameter and needs `before => after`",k,0,0); }
+            continue;
+        }
+        if !exclusive { err(&p,&mut v,915,span,b"%i: argument %n is not a &mut parameter and cannot have an outcome",k,0,0); continue; }
+        check_spec(&p,&mut v,cx,after-1);
+        if !argument_fits(&p,get(&p,after-1,SPEC_TY),want) {
+            err(&p,&mut v,915,span,b"%i: outcome of argument %n has type `%t`, the parameter `%t`",k,get(&p,after-1,SPEC_TY),want);
+        }
+    }
+    let outcome = get(&p,e,EXAMPLE_OUTCOME);
+    let ret = get(&p,f,FUNC_RET);
+    let name = get(&p,f,FUNC_NAME);
+    if tag(&p,ret) == TY_UNIT {
+        if outcome != 0 { err(&p,&mut v,915,span,b"%i: %q returns (); the outcome must be absent",name,0,0); }
+        return;
+    }
+    if outcome == 0 { err(&p,&mut v,915,span,b"%i: %q returns a value; the example needs an outcome",name,0,0); return; }
+    check_spec(&p,&mut v,cx,outcome-1);
+    expect_ty(&p,&mut v,outcome-1,ret,b"example outcome");
+}
+
+// ---- The entry point and names ---------------------------------------------
+
+fn entry(p: &Image, v: &mut Check, required: bool) uses alloc {
+    let slot = get(&p,p.root,PROGRAM_ENTRY);
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if slot == 0 {
+        if required { err(&p,&mut v,900,0,b"the program has no entry point (a 0.1 program is a binary package with `main::main`)",0,0,0); }
+        return;
+    }
+    if slot-1 >= len(&p,fns) as u64 { err(&p,&mut v,900,0,b"entry fn #%n does not exist",slot-1,0,0); return; }
+    let f = item(&p,fns,slot as usize-1);
+    let name = get(&p,f,FUNC_NAME);
+    let ret = get(&p,f,FUNC_RET);
+    let named = is_text(&p,get(&p,name,QNAME_MODULE),b"main") && is_text(&p,get(&p,name,QNAME_NAME),b"main");
+    let bare = get(&p,f,FUNC_PARAMS) == 0 && get(&p,f,FUNC_REQUIRES) == 0 && get(&p,f,FUNC_INTRINSIC) == 0 && get(&p,f,FUNC_TEST) == 0;
+    if named && bare && (tag(&p,ret) == TY_UNIT || is_int(&p,ret,INTTY_U8)) { return; }
+    err(&p,&mut v,900,get(&p,f,FUNC_SPAN),b"entry %q must be `main::main` with no parameters, no requires and result () or u8",name,0,0);
+}
+
+fn name_key(p: &Image, name: u64) -> u64 { get(&p,name,QNAME_MODULE)*4294967296+get(&p,name,QNAME_NAME) }
+
+fn value_names(p: &Image, v: &mut Check, list: u64, field: usize) uses alloc {
+    for i in 0usize..len(&p,list) {
+        let name = get(&p,item(&p,list,i),field);
+        if get(&p,name,QNAME_MODULE) == 0 || get(&p,name,QNAME_NAME) == 0 { err(&p,&mut v,900,0,b"item `%q` has an empty module or name",name,0,0); }
+        if !insert(&mut v.once,name_key(&p,name)) { err(&p,&mut v,900,0,b"item %q is defined twice",name,0,0); }
+    }
+}
+
+// Types have a name space of their own.
+fn names(p: &Image, v: &mut Check) uses alloc {
+    reset(&mut v.once);
+    for i in 0usize..type_count(&p) {
+        let name = type_name(&p,i as u64);
+        if !insert(&mut v.once,name_key(&p,name)) { err(&p,&mut v,900,0,b"type %q is defined twice",name,0,0); }
+    }
+    reset(&mut v.once);
+    value_names(&p,&mut v,get(&p,p.root,PROGRAM_CONSTS),CONSTDEF_NAME);
+    value_names(&p,&mut v,get(&p,p.root,PROGRAM_SPEC_FNS),SPECFN_NAME);
+    value_names(&p,&mut v,get(&p,p.root,PROGRAM_LEMMAS),LEMMA_NAME);
+    value_names(&p,&mut v,get(&p,p.root,PROGRAM_FNS),FUNC_NAME);
+    value_names(&p,&mut v,get(&p,p.root,PROGRAM_EXAMPLES),EXAMPLE_NAME);
+}

@@ -1,0 +1,681 @@
+; The directed programs of data_goal.md in the notation of
+; toolchain/validate/val_asm.mkt. programs.mkt adds the random ones.
+; A line that starts with = opens a section.
+;   = types               the types that most programs define
+;   = words               the specification functions of the contracts
+;   = program NAME [TWO]  a package of its own. The second one has the same text
+;                         without the lines that start with +.
+;   = typed NAME          a package with the types
+;   = worded NAME         a package with the types and the words
+;   = family NAME         functions, distributed over packages with the types
+;   = limits              what comes before each package of the next kind
+;   = limit               one more of them, numbered from 0
+;   = outside NAME        a package without obligations in Lean
+;   = outside-typed NAME  the same with the types
+; Each package also gets an empty main.
+
+= types
+(struct main::Pair copy (a i32) (b bool))
+(struct main::Nest copy (p main::Pair) (xs (Array u8 3)) (o (Option i32)))
+(enum main::Color Red Green Blue)
+(enum main::Shape Dot (Line i32) (Rect i32 u8) (Tagged main::Pair (Option u8)))
+(struct main::Own (v (Box i32)) (n i32))
+(struct main::Cell linear (v (Box i32)))
+
+; On numbers, with a requirement, on formulas, on aggregates, without
+; parameters and with sequences as results.
+= words
+(spec main::twice ((n int)) int pub (requires (< n 1000)) (requires (<= -1000 n)) (is (* 2 n)))
+(spec main::small ((n int)) bool pub (is (< n 9)))
+(spec main::both ((x bool) (y bool)) bool pub (requires (|| x (not x))) (is (&& x y)))
+(spec main::weigh ((q main::Nest) (k i32)) i32 pub (requires (< (lift k) (len (view (field q 1 (Array u8 3)))))) (is (field (field q 0 main::Pair) 0 i32)))
+(spec main::first ((s (Seq i32))) i32 pub (requires (< 0 (len s))) (is (at s 0)))
+(spec main::maybe ((q main::Nest)) (Option u8) pub (is (some (at (view (field q 1 (Array u8 3))) 1))))
+(spec main::base () int pub (is 7))
+(spec main::row ((n int)) (Seq int) pub (is (seq int n (+ n 1))))
+(spec main::bytes ((q main::Nest)) (Seq u8) pub (is (view (field q 1 (Array u8 3)))))
+
+; ---- The packages written in Lean ------------------------------------------
+
+; DataGoalInstance.lean
+= typed instance
+(fn main::product ((n i32) (m i32)) i32 pub
+  (requires (<= 0 (lift n))) (requires (<= (lift n) 100)) (requires (<= 0 (lift m))) (requires (<= (lift m) 100))
+  (ensures (== (lift result) (* (lift n) (lift m))))
+  (mut i i32) (mut s i32) (mut j i32) (temp go bool) (temp on bool) (temp t2 i32) (temp t3 i32) (temp t4 i32)
+  (do (store i 0i32) (store s 0i32)
+    (while ((let go (< i n))) go ((<= 0 (lift i)) (<= (lift i) (lift n)) (== (lift s) (* (lift i) (lift m)))) ((- (lift n) (lift i)))
+      (store j 0i32)
+      (while ((let on (< j m))) on ((<= 0 (lift j)) (<= (lift j) (lift m)) (== (lift s) (+ (* (lift i) (lift m)) (lift j)))) ((- (lift m) (lift j)))
+        (let t2 (+ s 1i32)) (store s t2) (let t3 (+ j 1i32)) (store j t3))
+      (let t4 (+ i 1i32)) (store i t4))
+    (return s)))
+(fn main::next ((n i32)) i32 pub (ensures (== (lift result) (+ (lift n) 1))) (temp t0 i32)
+  (do (let t0 (+ n 1i32)) (return t0)))
+(fn main::fill ((v i32)) (Array i32 4) pub
+  (ensures (forall ((k$0 0 4)) (== (at (view result) k$0) v)))
+  (mut a (Array i32 4)) (mut i usize) (temp c bool) (temp k usize) (temp t usize) (temp u (Array i32 4))
+  (do (let u (repeat 0i32 4)) (store a u) (store i 0usize)
+    (while ((let c (< i 4usize))) c ((<= (lift i) 4) (forall ((k$1 0 (lift i))) (== (at (view a) k$1) v))) ((- 4 (lift i)))
+      (check k i a) (store (a [k]) v) (let t (+ i 1usize)) (store i t))
+    (return a)))
+(fn main::area ((s main::Shape)) (Option i32) pub
+  (ensures (forall ((k$0 i32)) (==> (== s (variant main::Shape 1 k$0)) (== result (some k$0)))))
+  (ensures (==> (!= (tag s) 1) (== result (none i32))))
+  (var w i32) (mut x (Option i32)) (temp t (Option i32)) (temp u (Option i32))
+  (do (switch s ((bind 1 w) (let t (some w)) (store x t)) (_ (let u none) (store x u))) (return x)))
+(fn main::pick ((a (Array i32 4)) (i usize)) i32 pub (temp k usize) (temp t i32)
+  (do (check k i a) (let t (load (a [k]))) (return t)))
+
+; DataGoalCalls.lean, with and without the bound that `twice` needs.
+= typed instance_calls
+(fn main::bump ((n i32)) i32 pub (requires (<= 0 (lift n))) (requires (<= (lift n) 100)) (ensures (== (lift result) (+ (lift n) 1))) (temp t i32)
+  (do (let t (+ n 1i32)) (return t)))
+(fn main::twice ((n i32)) i32 pub (requires (<= 0 (lift n))) (requires (<= (lift n) 99)) (ensures (== (lift result) (+ (lift n) 2))) (temp x i32) (temp y i32)
+  (do (call x main::bump (n)) (call y main::bump (x)) (return y)))
+(fn main::down ((n i32)) i32 pub (requires (<= 0 (lift n))) (ensures (== (lift result) 0)) (decreases (lift n)) (temp c bool) (temp m i32) (temp x i32)
+  (do (let c (== n 0i32)) (if c ((return 0i32)) ()) (let m (- n 1i32)) (call x main::down (m)) (return x)))
+= typed instance_loose
+(fn main::bump ((n i32)) i32 pub (requires (<= 0 (lift n))) (requires (<= (lift n) 100)) (ensures (== (lift result) (+ (lift n) 1))) (temp t i32)
+  (do (let t (+ n 1i32)) (return t)))
+(fn main::twice ((n i32)) i32 pub (ensures (== (lift result) (+ (lift n) 2))) (temp x i32) (temp y i32)
+  (do (call x main::bump (n)) (call y main::bump (x)) (return y)))
+(fn main::down ((n i32)) i32 pub (requires (<= 0 (lift n))) (ensures (== (lift result) 0)) (decreases (lift n)) (temp c bool) (temp m i32) (temp x i32)
+  (do (let c (== n 0i32)) (if c ((return 0i32)) ()) (let m (- n 1i32)) (call x main::down (m)) (return x)))
+; A shared loan.
+= typed instance_lent
+(fn main::peek ((q & main::Pair)) i32 pub (requires (<= 0 (lift (field q 0 i32)))) (requires (<= (lift (field q 0 i32)) 100))
+  (ensures (== (lift result) (+ (lift (field q 0 i32)) 1))) (temp x i32) (temp t i32)
+  (do (let x (load (q .0))) (let t (+ x 1i32)) (return t)))
+(fn main::both ((q main::Pair)) i32 pub (requires (<= 0 (lift (field q 0 i32)))) (requires (<= (lift (field q 0 i32)) 100))
+  (ensures (== (lift result) (+ (+ (lift (field q 0 i32)) (lift (field q 0 i32))) 2))) (temp x i32) (temp y i32) (temp t i32)
+  (do (call x main::peek ((& q))) (call y main::peek ((& q))) (let t (+ x y)) (return t)))
+; Exclusive loans.
+= typed instance_grown
+(fn main::raise ((n &mut i32)) () pub (requires (<= 0 (lift n))) (requires (<= (lift n) 1000)) (ensures (== (lift n) (+ (old (lift n)) 1))) (temp t i32)
+  (do (let t (+ n 1i32)) (store n t) (return)))
+(fn main::lifts ((n i32)) i32 pub (requires (<= 0 (lift n))) (requires (<= (lift n) 100)) (ensures (== (lift result) (+ (lift n) 2))) (mut x i32)
+  (do (store x n) (call _ main::raise ((&mut x))) (call _ main::raise ((&mut x))) (return x)))
+; A contract that calls a specification function, and an assertion.
+= typed instance_stated
+(spec main::double ((n int)) int pub (is (* 2 n)))
+(fn main::sum ((n i32)) i32 pub (requires (<= 0 (lift n))) (requires (<= (lift n) 1000)) (ensures (== (lift result) (main::double (lift n)))) (temp t i32)
+  (do (let t (+ n n)) (assert (== (lift t) (main::double (lift n)))) (return t)))
+; DataGoalRows.lean, with an exclusive slice.
+= typed instance_rows
+(fn main::writes ((s &mut (Slice i32)) (x i32)) () pub (requires (< 0 (len (view s)))) (ensures (== (lift (at (view s) 0)) (lift x))) (temp k usize)
+  (do (check k 0usize s) (store (s [k]) x) (return)))
+(fn main::keeps ((n i32)) i32 pub (ensures (== (lift result) (+ (lift n) 0))) (mut own (Array i32 4)) (temp t (Array i32 4)) (temp k usize) (temp y i32)
+  (do (let t (repeat 0i32 4)) (store own t) (call _ main::writes ((&mut own) n)) (check k 0usize own) (let y (load (own [k]))) (return y)))
+
+; ---- Control flow and state ------------------------------------------------
+
+= family case
+(fn main::old_parameter ((a i32) (c bool)) i32 pub (ensures (== (lift result) (lift (old a)))) (mut x i32)
+  (do (if c ((store x 0i32)) ((store x a))) (return x)))
+(fn main::early ((a i32)) i32 pub (ensures (>= (lift result) (lift a))) (temp c bool) (temp r i32)
+  (do (let c (== a -2147483648i32)) (if c ((return a)) ()) (let r (neg a)) (return r)))
+(fn main::early_else ((a i32) (c bool)) i32 pub (temp r i32)
+  (do (if c () ((return 3i32))) (let r (bitnot a)) (return r)))
+(fn main::both_return ((c bool)) bool pub (ensures (<==> result (not c)))
+  (do (if c ((return false)) ((return true)))))
+(fn main::join_same ((a i32) (c bool)) i32 pub (mut x i32)
+  (do (store x a) (if c () ()) (return x)))
+(fn main::join_one ((a i32) (c bool)) i32 pub (mut x i32)
+  (do (store x a) (if c ((store x 0i32)) ()) (return x)))
+(fn main::join_lost ((a i32) (c bool)) i32 pub (mut x i32)
+  (do (if c ((store x a)) ()) (store x 1i32) (return x)))
+(fn main::join_three ((c bool) (d bool)) i32 pub (ensures (==> c (== (lift result) 1))) (mut x i32)
+  (do (if c ((store x 1i32)) ((if d ((store x 2i32)) ((store x 3i32))))) (return x)))
+(fn main::dead_arm ((a i32)) i32 pub (requires (< (lift a) 9)) (temp c bool)
+  (do (let c (< a 9i32)) (if c () ((unreachable))) (return a)))
+(fn main::shadows ((x i32)) i32 pub (mut x' i32) (mut x'' i32) (temp t0 i32) (temp t1 i32)
+  (do (store x' x) (store x'' x') (let t0 (+ x'' 1i32)) (store x'' t0) (let t1 (+ x' 1i32)) (store x' t1) (return x'')))
+(fn main::unit_result ((a i32)) () pub (requires (< (lift a) 7)) (ensures (< (lift a) 8)) (ensures (== (old (lift a)) (lift a)))
+  (do (return)))
+; Loops: exits from an inner loop, `old`, no entry value, no measure.
+(fn main::leave_outer ((n i32)) i32 pub (mut i i32) (mut j i32) (temp c bool) (temp d bool) (temp e bool) (temp g bool) (temp t4 i32) (temp t5 i32) (temp t6 i32)
+  (do (store i 0i32)
+    (while ((let c (< i n))) c ((<= 0 (lift i))) ((- (lift n) (lift i)))
+      (store j 0i32)
+      (while ((let d (< j i))) d ((<= 0 (lift j))) ((- (lift i) (lift j)))
+        (let e (== j 5i32)) (if e ((break 1)) ()) (let g (== j 6i32))
+        (if g ((let t4 (+ i 1i32)) (store i t4) (continue 1)) ())
+        (let t5 (+ j 1i32)) (store j t5))
+      (let t6 (+ i 1i32)) (store i t6))
+    (return i)))
+(fn main::three_exits ((n i32) (c bool)) i32 pub (ensures (>= (lift result) 0)) (mut i i32) (mut x i32) (temp g bool) (temp h bool) (temp t i32)
+  (do (store i 0i32) (store x 0i32)
+    (while ((let g (< i n))) g ((&& (<= 0 (lift i)) (== (lift x) 0)) (<= (old (lift n)) (lift n))) ((- (lift n) (lift i)))
+      (let h (== i 3i32)) (if h ((store x 10i32) (break 0)) ()) (if c ((store x 20i32) (break 0)) ())
+      (let t (+ i 1i32)) (store i t))
+    (return x)))
+(fn main::late_entry ((n i32)) i32 pub (mut x i32) (temp g bool)
+  (do (while ((store x 4i32) (let g (< n 0i32))) g ((<= (lift n) (lift n))) ((lift n)) (store x 5i32) (continue 0)) (return x)))
+(fn main::head_returns ((n i32) (c bool)) i32 pub (mut i i32) (temp t i32) (temp g bool)
+  (do (store i 0i32)
+    (while ((if c ((return i)) ()) (let t (+ i 1i32)) (store i t) (let g (< i n))) g ((<= 0 (lift i))) ((- (lift n) (lift i))))
+    (return i)))
+(fn main::head_leaves ((n i32)) i32 pub (mut i i32) (temp g bool) (temp t i32)
+  (do (store i 0i32)
+    (while ((let g (< i n))) g () ((- (lift n) (lift i))) (let t (+ i 1i32)) (store i t) (while ((break 1)) false () (1)))
+    (return i)))
+(fn main::forever () i32 pub partial (mut i i32) (temp t i32)
+  (do (store i 0i32) (while () true () () (let t (+% i 1i32)) (store i t)) (return i)))
+(fn main::never () i32 pub (mut i i32) (temp t i32)
+  (do (store i 0i32) (while () false () (0) (let t (+ i 1i32)) (store i t)) (return i)))
+(fn main::two_measures ((n i32) (m i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= 0 (lift m))))
+  (mut i i32) (mut j i32) (temp g bool) (temp h bool) (temp t2 i32) (temp t3 i32)
+  (do (store i n) (store j m)
+    (while ((let g (> i 0i32))) g ((&& (<= 0 (lift i)) (<= (lift j) (lift m)))) ((lift i) (lift j) 7)
+      (let h (> j 0i32)) (if h ((let t2 (- j 1i32)) (store j t2)) ((let t3 (- i 1i32)) (store i t3) (store j m))))
+    (return i)))
+(fn main::loop_twice ((n i32)) i32 pub (mut i i32) (temp g bool) (temp t1 i32) (temp h bool) (temp t3 i32)
+  (do (store i 0i32)
+    (while ((let g (< i n))) g ((<= 0 (lift i))) ((- (lift n) (lift i))) (let t1 (+ i 1i32)) (store i t1))
+    (while ((let h (< i n))) h ((<= 0 (lift i))) ((- (lift n) (lift i))) (let t3 (+ i 2i32)) (store i t3))
+    (return i)))
+(fn main::quantity ((a i32)) i32 pub
+  (requires (where (d$0 int) 3 (&& (!= (lift a) d$0) (>= (/ (lift a) d$0) 0))))
+  (ensures (== (ite (< (lift a) 0) (neg (lift a)) (lift a)) (lift result)))
+  (do (return a)))
+
+; ---- Aggregates ------------------------------------------------------------
+
+; The last clause of these functions has a definedness goal, which lists the
+; facts of the parameters and the result also where the body has no claims.
+= family aggregate
+(fn main::wf_pair ((a main::Pair)) main::Pair pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_nest ((a main::Nest)) main::Nest pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_color ((a main::Color)) main::Color pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_shape ((a main::Shape)) main::Shape pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_own ((a main::Own)) main::Own pub (ensures (== (/ 6 2) 3)) (do (return (move a))))
+(fn main::wf_bytes ((a (Array u8 3))) (Array u8 3) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_flags ((a (Array bool 2))) (Array bool 2) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_rows ((a (Array (Array main::Pair 2) 3))) (Array (Array main::Pair 2) 3) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_shapes ((a (Array main::Shape 2))) (Array main::Shape 2) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_maybe ((a (Option main::Nest))) (Option main::Nest) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_twice ((a (Option (Option u8)))) (Option (Option u8)) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_bits ((a (Option bool))) (Option bool) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_box ((a (Box (Array i32 4)))) (Box (Array i32 4)) pub (ensures (== (/ 6 2) 3)) (do (return (move a))))
+(fn main::wf_words ((a (Array i128 0))) (Array i128 0) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::wf_units ((a (Array () 2))) (Array () 2) pub (ensures (== (/ 6 2) 3)) (do (return a)))
+(fn main::struct_literal ((a i32) (b bool)) main::Pair pub
+  (ensures (== (lift (field result 0 i32)) (lift a))) (ensures (<==> (field result 1 bool) b)) (ensures (== result (struct main::Pair a b))) (ensures (== (/ 6 2) 3))
+  (temp t main::Pair) (do (let t (struct main::Pair a b)) (return t)))
+(fn main::fields ((n main::Nest)) i32 pub (requires (field (field n 0 main::Pair) 1 bool)) (requires (< (lift (field (field n 0 main::Pair) 0 i32)) 5)) (ensures (== (/ 6 2) 3))
+  (temp t i32) (temp u i32) (do (let t (load (n .0 .0))) (let u (+ t 1i32)) (return u)))
+(fn main::field_write ((n main::Nest)) main::Nest pub
+  (ensures (field (field result 0 main::Pair) 1 bool)) (ensures (== (field result 1 (Array u8 3)) (old (field n 1 (Array u8 3))))) (ensures (== (/ 6 2) 3))
+  (mut m main::Nest) (temp t bool) (do (store m n) (let t true) (store (m .0 .1) t) (return m)))
+(fn main::array_literal ((a i32)) (Array i32 3) pub
+  (ensures (== (lift (at (view result) 1)) (lift a))) (ensures (== (len (view result)) 3)) (ensures (== (/ 6 2) 3))
+  (temp t (Array i32 3)) (do (let t (array 0i32 a -1i32)) (return t)))
+(fn main::repeat ((a u8)) (Array u8 9) pub
+  (ensures (forall ((k$0 0 9)) (== (lift (at (view result) k$0)) (lift a)))) (ensures (== result (repeat a 9))) (ensures (== (/ 6 2) 3))
+  (temp t (Array u8 9)) (do (let t (repeat a 9)) (return t)))
+(fn main::length ((a (Array u8 7))) usize pub (ensures (== (lift result) (len (view a)))) (ensures (== (/ 6 2) 3))
+  (temp t usize) (do (let t (len a)) (return t)))
+(fn main::read ((a (Array u8 7)) (i usize)) u8 pub (requires (< (lift i) 7)) (ensures (== (lift result) (lift (at (view a) (lift i))))) (ensures (== (/ 6 2) 3))
+  (temp k usize) (temp t u8) (do (check k i a) (let t (load (a [k]))) (return t)))
+(fn main::read_constant ((a (Array u8 7))) u8 pub (ensures (== (/ 6 2) 3))
+  (temp k usize) (temp t u8) (do (check k 7usize a) (let t (load (a [k]))) (return t)))
+(fn main::write ((a (Array main::Pair 4)) (i usize) (v i32)) (Array main::Pair 4) pub (requires (< (lift i) 4)) (ensures (== (/ 6 2) 3))
+  (mut b (Array main::Pair 4)) (temp k usize) (do (store b a) (check k i b) (store (b [k] .0) v) (return b)))
+(fn main::write_row ((a (Array (Array u8 2) 3)) (i usize) (v u8)) (Array (Array u8 2) 3) pub (requires (< (lift i) 2)) (ensures (== result (old a))) (ensures (== (/ 6 2) 3))
+  (mut b (Array (Array u8 2) 3)) (temp k usize) (temp j usize)
+  (do (store b a) (check k i b) (check j i (b [k])) (store (b [k] [j]) v) (return b)))
+(fn main::some ((a main::Pair)) (Option main::Pair) pub (ensures (== result (some a))) (ensures (== (/ 6 2) 3))
+  (temp t (Option main::Pair)) (do (let t (some a)) (return t)))
+(fn main::none () (Option u8) pub (ensures (== result (none u8))) (ensures (== (/ 6 2) 3))
+  (temp t (Option u8)) (do (let t none) (return t)))
+(fn main::variant_0 ((a i32) (p main::Pair)) main::Shape pub (ensures (== (/ 6 2) 3)) (temp t main::Shape) (temp o (Option u8))
+  (do (let t (variant main::Shape 0)) (return t)))
+(fn main::variant_1 ((a i32) (p main::Pair)) main::Shape pub (ensures (== (/ 6 2) 3)) (temp t main::Shape) (temp o (Option u8))
+  (do (let t (variant main::Shape 1 a)) (return t)))
+(fn main::variant_2 ((a i32) (p main::Pair)) main::Shape pub (ensures (== (/ 6 2) 3)) (temp t main::Shape) (temp o (Option u8))
+  (do (let t (variant main::Shape 2 a 9u8)) (return t)))
+(fn main::variant_3 ((a i32) (p main::Pair)) main::Shape pub (ensures (== (/ 6 2) 3)) (temp t main::Shape) (temp o (Option u8))
+  (do (let o none) (let t (variant main::Shape 3 p o)) (return t)))
+(fn main::fieldless () main::Color pub (ensures (== result (variant main::Color 2))) (ensures (== (/ 6 2) 3))
+  (temp t main::Color) (do (let t (variant main::Color 2)) (return t)))
+(fn main::tag_shape ((a main::Shape)) u32 pub (ensures (== (/ 6 2) 3)) (temp t u32) (do (let t (tag a)) (return t)))
+(fn main::tag_color ((a main::Color)) u32 pub (ensures (== (/ 6 2) 3)) (temp t u32) (do (let t (tag a)) (return t)))
+(fn main::tag_option ((a (Option i32))) u32 pub (ensures (== (/ 6 2) 3)) (temp t u32) (do (let t (tag a)) (return t)))
+(fn main::payload_1 ((a main::Shape)) i32 pub (ensures (== (/ 6 2) 3)) (temp t i32)
+  (do (variant-check a 1) (let t (load (a ?1 .0))) (return t)))
+(fn main::payload_write_1 ((a main::Shape) (v i32)) main::Shape pub (ensures (== (/ 6 2) 3)) (mut b main::Shape)
+  (do (store b a) (variant-check b 1) (store (b ?1 .0) v) (return b)))
+(fn main::payload_2 ((a main::Shape)) i32 pub (ensures (== (/ 6 2) 3)) (temp t i32)
+  (do (variant-check a 2) (let t (load (a ?2 .0))) (return t)))
+(fn main::payload_write_2 ((a main::Shape) (v i32)) main::Shape pub (ensures (== (/ 6 2) 3)) (mut b main::Shape)
+  (do (store b a) (variant-check b 2) (store (b ?2 .0) v) (return b)))
+(fn main::payload_3 ((a main::Shape)) bool pub (ensures (== (/ 6 2) 3)) (temp t bool)
+  (do (variant-check a 3) (let t (load (a ?3 .0 .1))) (return t)))
+(fn main::payload_write_3 ((a main::Shape) (v i32)) main::Shape pub (ensures (== (/ 6 2) 3)) (mut b main::Shape)
+  (do (store b a) (variant-check b 3) (store (b ?3 .0 .0) v) (return b)))
+(fn main::option_payload ((a (Option main::Pair)) (v i32)) (Option main::Pair) pub (requires (!= a (none main::Pair))) (ensures (== (/ 6 2) 3)) (mut b (Option main::Pair))
+  (do (store b a) (variant-check b 1) (store (b ?1 .0 .0) v) (return b)))
+(fn main::option_none ((a (Option u8))) () pub (ensures (== (/ 6 2) 3)) (do (variant-check a 0) (return)))
+(fn main::color_check ((a main::Color)) () pub (requires (== a (variant main::Color 1))) (ensures (== (/ 6 2) 3)) (do (variant-check a 1) (return)))
+(fn main::equal ((a main::Nest) (b main::Nest)) bool pub (ensures (<==> result (== a b))) (ensures (== (/ 6 2) 3)) (temp t bool) (temp u bool) (temp r bool)
+  (do (let t (== a b)) (let u (!= a b)) (let r (!= t u)) (return r)))
+; Switch: each scrutinee type, wildcards, an arm that returns, payloads.
+(fn main::switch_int ((a i32)) i32 pub (ensures (== (/ 6 2) 3)) (mut x i32)
+  (do (switch a (0 (store x 1i32)) (-7 (return 3i32)) (12 (store x 2i32)) (_ (store x a))) (return x)))
+(fn main::switch_bool ((a bool)) i32 pub (ensures (== (/ 6 2) 3)) (mut x i32)
+  (do (switch a (false (store x 1i32)) (true (store x 2i32))) (return x)))
+(fn main::switch_color ((a main::Color)) i32 pub (ensures (==> (== a (variant main::Color 0)) (== (lift result) 5))) (ensures (== (/ 6 2) 3)) (mut x i32)
+  (do (switch a ((v 2) (store x 1i32)) ((v 0) (store x 5i32)) ((v 1) (unreachable))) (return x)))
+(fn main::switch_option ((a (Option i32))) i32 pub (ensures (== (/ 6 2) 3)) (var x i32) (mut y i32)
+  (do (switch a ((some x) (store y x)) (none (store y 0i32))) (return y)))
+(fn main::switch_ignored ((a (Option main::Pair))) i32 pub (ensures (== (/ 6 2) 3)) (mut y i32)
+  (do (switch a (none (return 0i32)) ((some _) (store y 4i32))) (return y)))
+(fn main::switch_bind ((a main::Shape)) i32 pub (ensures (== (/ 6 2) 3)) (var w i32) (var h u8) (var l i32) (var p main::Pair) (mut x i32) (temp t i32)
+  (do (switch a ((bind 1 l) (store x l)) ((bind 2 w h) (let t (cast h i32)) (store x t)) ((bind 3 p _) (return 2i32)) (_ (store x 0i32))) (return x)))
+(fn main::switch_dead ((a bool)) i32 pub (ensures (== (/ 6 2) 3))
+  (do (switch a (true (return 1i32)) (false (return 2i32)))))
+(fn main::switch_loop ((a (Array (Option u8) 5))) usize pub (ensures (<= (lift result) 5)) (ensures (== (/ 6 2) 3))
+  (mut i usize) (var x u8) (mut n usize) (temp c bool) (temp k usize) (temp e (Option u8)) (temp t usize) (temp u usize)
+  (do (store i 0usize) (store n 0usize)
+    (while ((let c (< i 5usize))) c ((<= (lift i) 5) (<= (lift n) (lift i))) ((- 5 (lift i)))
+      (check k i a) (let e (load (a [k]))) (let t (+ i 1usize)) (store i t)
+      (switch e ((some x) (let u (+ n 1usize)) (store n u)) (none (continue 0))))
+    (return n)))
+; Boxes enter as parameters.
+(fn main::unbox ((b (Box main::Pair))) main::Pair pub (ensures (== (field result 0 i32) (field b 0 i32))) (ensures (== (/ 6 2) 3)) (temp t main::Pair)
+  (do (let t (unbox (move b))) (return t)))
+(fn main::deref ((b (Box main::Pair))) i32 pub (ensures (== (/ 6 2) 3)) (temp t i32)
+  (do (let t (load (b * .0))) (drop b) (return t)))
+(fn main::deref_write ((b (Box main::Pair)) (v i32)) (Box main::Pair) pub (ensures (== (/ 6 2) 3)) (mut c (Box main::Pair))
+  (do (store c (move b)) (store (c * .0) v) (return (move c))))
+(fn main::own_field ((o main::Own)) i32 pub (ensures (== (/ 6 2) 3)) (temp t i32)
+  (do (let t (load (o .0 *))) (drop o) (return t)))
+(fn main::own_build ((b (Box i32)) (n i32)) main::Own pub (ensures (== (lift (field result 1 i32)) 3)) (ensures (== (/ 6 2) 3)) (temp t main::Own)
+  (do (let t (struct main::Own (move b) n)) (return (move t))))
+(fn main::own_drop_part ((o main::Own) (b (Box i32))) i32 pub (ensures (== (/ 6 2) 3)) (mut m main::Own) (temp t i32)
+  (do (store m (move o)) (drop (m .0)) (store (m .0) (move b)) (let t (load (m .0 *))) (drop m) (return t)))
+(fn main::option_box ((o (Option (Box i32)))) i32 pub (ensures (== (/ 6 2) 3)) (var b (Box i32)) (mut x i32) (temp t i32)
+  (do (switch (move o) ((bind 1 b) (let t (unbox (move b))) (store x t)) (none (store x 0i32))) (return x)))
+; Loops over arrays with quantified invariants, as in DataGoalInstance.lean.
+(fn main::fill ((v i32)) (Array i32 4) pub
+  (ensures (forall ((k$0 0 4)) (== (at (view result) k$0) v)))
+  (mut a (Array i32 4)) (mut i usize) (temp c bool) (temp k usize) (temp t usize) (temp u (Array i32 4))
+  (do (let u (repeat 0i32 4)) (store a u) (store i 0usize)
+    (while ((let c (< i 4usize))) c ((<= (lift i) 4) (forall ((k$1 0 (lift i))) (== (at (view a) k$1) v))) ((- 4 (lift i)))
+      (check k i a) (store (a [k]) v) (let t (+ i 1usize)) (store i t))
+    (return a)))
+(fn main::pick ((a (Array i32 4)) (i usize)) i32 pub (temp k usize) (temp t i32)
+  (do (check k i a) (let t (load (a [k]))) (return t)))
+(fn main::area ((s main::Shape)) (Option i32) pub
+  (ensures (forall ((k$0 i32)) (==> (== s (variant main::Shape 1 k$0)) (== result (some k$0)))))
+  (ensures (==> (!= (tag s) 1) (== result (none i32))))
+  (var w i32) (mut x (Option i32)) (temp t (Option i32)) (temp u (Option i32))
+  (do (switch s ((bind 1 w) (let t (some w)) (store x t)) (_ (let u none) (store x u))) (return x)))
+; Quantifiers and sequence expressions.
+(fn main::unpack ((a main::Cell)) (Box i32) pub (ensures (== (/ 6 2) 3)) (temp t (Box i32))
+  (do (let t (unpack (move a))) (return (move t))))
+(fn main::repack ((a main::Cell)) main::Cell pub (ensures (== (/ 6 2) 3)) (temp t (Box i32)) (temp u main::Cell)
+  (do (let t (unpack (move a))) (let u (struct main::Cell (move t))) (return (move u))))
+(fn main::quantifiers ((a (Array i32 6)) (n usize)) () pub
+  (requires (forall ((i$0 0 (len (view a))) (j$1 0 6)) (==> (< i$0 j$1) (<= (lift (at (view a) i$0)) (lift (at (view a) j$1))))))
+  (requires (exists ((k$2 0 6)) (== (lift (at (view a) k$2)) (lift n))))
+  (ensures (forall ((b$3 u8)) (exists ((m$4 int)) (< (lift b$3) m$4))))
+  (ensures (forall ((p$5 main::Pair) (q$6 bool)) (|| q$6 (>= (lift (field p$5 0 i32)) (lift (min i32))))))
+  (ensures (not (exists ((o$7 (Option (Array u8 2)))) (!= o$7 o$7))))
+  (ensures (== (/ 6 2) 3))
+  (do (return)))
+(fn main::sequences ((a (Array i32 6))) () pub
+  (requires (!= (update (view a) 2 7i32) (view a)))
+  (requires (where (d$0 int) (lift (at (view a) 0)) (< d$0 (lift (at (update (view a) 6 1i32) 3)))))
+  (ensures (!= (empty i32) (seq i32 1i32 2i32)))
+  (ensures (== (len (seq i32 1i32)) 1))
+  (ensures (< (lift (ite (== (view a) (view a)) 1i32 2i32)) 3))
+  (ensures (< (ite (forall ((k$1 0 6)) (>= (lift (at (view a) k$1)) 0)) 1 2) 3))
+  (ensures (== (/ 6 2) 3))
+  (do (return)))
+
+; ---- Calls -----------------------------------------------------------------
+
+= typed calls
+; Contracts with a requirement of two parts, and one that names the old value.
+(fn main::bump ((n i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= (lift n) 100))) (ensures (== (lift result) (+ (lift (old n)) 1))) (temp t i32)
+  (do (let t (+ n 1i32)) (return t)))
+(fn main::check ((n i32) (c bool)) () pub (requires (==> c (<= (lift n) 7))) (ensures (<==> c (|| c (< (lift n) -9))))
+  (do (return)))
+(fn main::swap ((q main::Pair) (a (Array i32 4))) main::Pair pub (requires (< (lift (field q 0 i32)) (lift (at (view a) 2)))) (ensures (== result q))
+  (do (return q)))
+(fn main::twice ((n i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= (lift n) 100))) (ensures (== (lift result) (+ (lift n) 2))) (temp x i32) (temp y i32)
+  (do (call x main::bump (n)) (call y main::bump (x)) (return y)))
+(fn main::quiet ((n i32)) () pub
+  (do (call _ main::check (n false)) (call _ main::check (n true)) (return)))
+(fn main::records ((q main::Pair) (a (Array i32 4))) main::Pair pub (mut k i32) (temp r main::Pair) (temp t main::Pair) (temp x i32)
+  (do (call r main::swap (q a)) (let x (load (r .0))) (store k x) (call t main::swap (r a)) (return t)))
+; The result of a call in a loop, which its invariant names through a variable.
+(fn main::rounds ((n i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= (lift n) 100))) (ensures (== (lift result) (lift n))) (mut i i32) (temp go bool) (temp x i32)
+  (do (store i 0i32)
+    (while ((let go (< i n))) go ((<= 0 (lift i)) (<= (lift i) (lift n))) ((- (lift n) (lift i))) (call x main::bump (i)) (store i x))
+    (return i)))
+; Recursion with a measure, below branches and with none of the results used.
+(fn main::down ((n i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= (lift n) 100))) (ensures (== (lift result) 0)) (decreases (lift n)) (temp c bool) (temp m i32) (temp x i32)
+  (do (let c (== n 0i32)) (if c ((return 0i32)) ()) (let m (- n 1i32)) (call x main::down (m)) (return x)))
+(fn main::lexical ((n i32) (m i32)) () pub (requires (<= 0 (lift n))) (requires (<= 0 (lift m))) (decreases (lift n) (lift m)) (temp c bool) (temp d bool) (temp x i32) (temp y i32)
+  (do (let c (== m 0i32)) (let d (== n 0i32))
+    (if c ((if d ((return)) ()) (let x (- n 1i32)) (call _ main::lexical (x 5i32))) ((let y (- m 1i32)) (call _ main::lexical (n y))))
+    (return)))
+; Without termination no measure is asked for.
+(fn main::spin ((n i32)) i32 pub partial (ensures (== (lift result) 3)) (temp x i32)
+  (do (call x main::spin (n)) (return x)))
+(fn main::never () i32 pub partial (temp x i32) (temp c bool)
+  (do (call x main::spin (1i32)) (let c (< x 0i32)) (if c ((unreachable)) ()) (return x)))
+
+; Shared loans that the random programs reach rarely: parts of a place, owned
+; values, a loan passed on, and loans next to values that move.
+= typed loans
+(fn main::look ((n & i32) (c & bool)) i32 pub (requires (==> c (<= (lift n) 7))) (ensures (== (lift result) (lift (old n))))
+  (do (return n)))
+(fn main::weigh ((o & main::Own) (k i32)) i32 pub (requires (< (lift (field o 1 i32)) (lift k))) (ensures (<= (lift result) (lift k))) (temp t i32)
+  (do (let t (load (o .1))) (return t)))
+; A loan of a loan, and of its fields.
+(fn main::onward ((o & main::Own) (q & main::Nest)) i32 pub (requires (< (lift (field o 1 i32)) 50)) (temp x i32) (temp y i32)
+  (do (call x main::weigh ((& o) 50i32)) (call y main::look ((& q .0 .0) (& q .0 .1))) (return y)))
+; The content of a box, and a value that moves beside a loan.
+(fn main::burn ((v (Box i32)) (n & i32)) i32 pub (ensures (== (lift result) (lift n)))
+  (do (drop v) (return n)))
+(fn main::content ((v (Box i32)) (w (Box i32)) (c bool)) i32 pub (requires (not c)) (temp x i32) (temp y i32)
+  (do (call x main::look ((& w *) (& c))) (call y main::burn ((move v) (& w *))) (drop w) (return y)))
+; Elements, twice the same one, and a payload in its arm.
+(fn main::elements ((a (Array i32 4)) (i usize) (c & (Array bool 2))) i32 pub (temp k usize) (temp j usize) (temp x i32)
+  (do (check k i a) (check j i c) (call x main::look ((& a [k]) (& c [j]))) (return x)))
+; Recursion that lends its own parameter on.
+(fn main::walk ((q & main::Pair) (n i32)) i32 pub (requires (<= 0 (lift n))) (ensures (== (lift result) (lift (field q 0 i32)))) (decreases (lift n))
+  (temp c bool) (temp z i32) (temp m i32) (temp x i32)
+  (do (let c (== n 0i32)) (let z (load (q .0))) (if c ((return z)) ()) (let m (- n 1i32)) (call x main::walk ((& q) m)) (return x)))
+
+; Exclusive loans that the random programs reach rarely: owned values, parts
+; of a place, a loan passed on, loans next to values that move, in loops and
+; in recursion.
+= typed changes
+(fn main::raise ((n &mut i32)) () pub (requires (< (lift n) 100)) (ensures (== (lift n) (+ (lift (old n)) 1))) (temp t i32)
+  (do (let t (+ n 1i32)) (store n t) (return)))
+; The result and the old values, for two loans in one call.
+(fn main::swap ((x &mut i32) (k & i32) (y &mut i32)) i32 pub
+  (ensures (&& (== (lift x) (lift (old y))) (== (lift y) (lift (old x))))) (ensures (== (lift result) (lift k))) (temp t i32) (temp u i32)
+  (do (let t (load x)) (let u (load y)) (store x u) (store y t) (return k)))
+; An array keeps its length.
+(fn main::store ((a &mut (Array i32 4)) (k i32)) () pub (ensures (== (lift (at (view a) 2)) (lift k))) (ensures (== (len (view a)) (len (view (old a))))) (temp i usize)
+  (do (check i 2usize a) (store (a [i]) k) (return)))
+; An owned value whose box is replaced, and one that is lent on by parts.
+(fn main::weigh ((o &mut main::Own) (k i32)) i32 pub (requires (< (lift (field o 1 i32)) (lift k)))
+  (ensures (<= (lift (field o 1 i32)) (lift k))) (ensures (== (lift result) (old (lift (field o 1 i32))))) (temp t i32)
+  (do (let t (load (o .1))) (store (o .1) k) (store (o .0 *) t) (return t)))
+(fn main::onward ((o &mut main::Own) (q &mut main::Nest)) i32 pub (requires (< (lift (field o 1 i32)) 50)) (ensures (<= (lift (field o 1 i32)) 100)) (temp x i32) (temp y i32)
+  (do (call x main::weigh ((&mut o) 50i32)) (call _ main::raise ((&mut o .1))) (call y main::swap ((&mut q .0 .0) (& x) (&mut o .0 *))) (return y)))
+; The content of a box, and a value that moves beside a loan.
+(fn main::burn ((v (Box i32)) (n &mut i32) (k i32)) () pub (ensures (== (lift n) (lift k)))
+  (do (store n k) (drop v) (return)))
+(fn main::content ((v (Box i32)) (c (Box i32))) i32 pub (ensures (== (lift result) 4)) (mut w (Box i32)) (temp x i32)
+  (do (store w (move c)) (call _ main::burn ((move v) (&mut w *) 4i32)) (let x (load (w *))) (drop w) (return x)))
+; Elements of a field, a payload in its arm, and a whole array.
+(fn main::elements ((i usize) (n i32)) i32 pub (requires (< (lift n) 9))
+  (mut a (Array i32 4)) (mut o (Option i32)) (temp k usize) (temp j usize) (temp x i32) (temp r (Array i32 4)) (temp s (Option i32))
+  (do (let r (repeat n 4)) (store a r) (let s (some n)) (store o s)
+    (check k i a) (call _ main::raise ((&mut a [k]))) (variant-check o 1) (call _ main::raise ((&mut o ?1 .0)))
+    (call _ main::store ((&mut a) n)) (check j i a) (let x (load (a [j]))) (return x)))
+; A loop whose body lends a variable that its invariant names.
+(fn main::rounds ((n i32)) i32 pub (requires (&& (<= 0 (lift n)) (<= (lift n) 50))) (ensures (== (lift result) (lift n))) (mut i i32) (temp go bool)
+  (do (store i 0i32)
+    (while ((let go (< i n))) go ((<= 0 (lift i)) (<= (lift i) (lift n))) ((- (lift n) (lift i))) (call _ main::raise ((&mut i))))
+    (return i)))
+; Recursion that lends its own exclusive parameter on.
+(fn main::climb ((x &mut i32) (n i32)) () pub (requires (&& (<= 0 (lift n)) (<= (+ (lift x) (lift n)) 100))) (ensures (== (lift x) (+ (lift (old x)) (lift n)))) (decreases (lift n))
+  (temp c bool) (temp k i32)
+  (do (let c (== n 0i32)) (if c ((return)) ()) (call _ main::raise ((&mut x))) (let k (- n 1i32)) (call _ main::climb ((&mut x) k)) (return)))
+
+; Slices: loans of slices, of arrays and of fields, element writes in branches
+; and loops, recursion, and the lengths that a call keeps. A package without
+; anything of version 0.2, such as a payload check, has smaller limits.
+= program slices slices_narrow
+(struct main::Pair copy (a i32) (b bool))
+(struct main::Rows copy (xs (Array i32 4)) (n i32))
++(struct main::Own (v (Box i32)))
+(fn main::head ((s & (Slice i32)) (i usize)) i32 pub (requires (< (lift i) (len (view s)))) (ensures (== (lift result) (lift (at (view s) (lift i))))) (temp k usize) (temp x i32)
+  (do (check k i s) (let x (load (s [k]))) (return x)))
+(fn main::count ((s & (Slice u8))) usize pub (ensures (== (lift result) (len (view s)))) (ensures (== (/ 6 2) 3)) (temp n usize)
+  (do (let n (len s)) (return n)))
+; The body may drop what the contract does not say: a call only keeps lengths.
+(fn main::put ((s &mut (Slice i32)) (i usize) (x i32)) () pub (requires (< (lift i) (len (view s)))) (ensures (== (lift (at (view s) (lift i))) (lift x))) (temp k usize)
+  (do (check k i s) (store (s [k]) x) (return)))
+(fn main::fill ((s &mut (Slice i32)) (x i32)) () pub
+  (ensures (forall ((k$0 0 (len (view s)))) (== (lift (at (view s) k$0)) (lift x)))) (ensures (== (len (view s)) (len (view (old s)))))
+  (mut i usize) (temp n usize) (temp k usize) (temp go bool) (temp t usize)
+  (do (store i 0usize)
+    (while ((let n (len s)) (let go (< i n))) go ((<= (lift i) (len (view s))) (forall ((j$1 0 (lift i))) (== (lift (at (view s) j$1)) (lift x)))) ((- (len (view s)) (lift i)))
+      (check k i s) (store (s [k]) x) (let t (+ i 1usize)) (store i t))
+    (return)))
+; A slice on, a whole array, a field of a loan, and a shared look at each.
+(fn main::onward ((s &mut (Slice i32)) (q &mut main::Rows) (a & (Array i32 3))) i32 pub (requires (< 2 (len (view s))))
+  (ensures (== (len (view s)) (len (view (old s))))) (ensures (< (lift result) (+ (lift (at (view s) 0)) 1)))
+  (mut own (Array i32 4)) (temp x i32) (temp y i32) (temp u i32) (temp v i32) (temp t (Array i32 4))
+  (do (let t (repeat 9i32 4)) (store own t)
+    (call _ main::put ((&mut s) 1usize 5i32)) (call _ main::put ((&mut q .0) 2usize 7i32)) (call _ main::put ((&mut own) 3usize 8i32))
+    (call x main::head ((& a) 2usize)) (call y main::head ((& s) 0usize)) (call u main::head ((& q .0) 2usize)) (call v main::head ((& own) 3usize))
+    (return y)))
+; A write in one of two branches, and one in an arm.
+(fn main::clip ((s &mut (Slice i32)) (i usize) (c bool)) i32 pub (ensures (==> c (== (lift result) 0))) (temp k usize) (temp j usize) (temp x i32)
+  (do (check k i s) (if c ((store (s [k]) 0i32)) ()) (switch c (true) (_ (store (s [k]) 3i32))) (check j i s) (let x (load (s [j]))) (return x)))
+; Two slices in one loop, one of them read.
+(fn main::copies ((s &mut (Slice main::Pair)) (t & (Slice main::Pair))) () pub (requires (== (len (view s)) (len (view t)))) (ensures (== (view s) (view t)))
+  (mut i usize) (temp n usize) (temp k usize) (temp j usize) (temp x main::Pair) (temp go bool) (temp u usize)
+  (do (store i 0usize) (let n (len s))
+    (while ((let go (< i n))) go ((<= (lift i) (len (view s))) (== (len (view s)) (len (view t)))) ((- (len (view t)) (lift i)))
+      (check k i s) (check j i t) (let x (load (t [j]))) (store (s [k]) x) (let u (+ i 1usize)) (store i u))
+    (return)))
+; Bytes have their own limit, and exchange lends two slices at once.
+(fn main::mix ((s &mut (Slice u8)) (t &mut (Slice u8))) usize pub (ensures (== (lift result) (+ (len (view s)) 0))) (ensures (== (len (view t)) (len (view (old t))))) (temp x usize) (temp k usize)
+  (do (call x main::count ((& s))) (check k 0usize t) (store (t [k]) 1u8) (return x)))
+(fn main::mixes ((s &mut (Slice u8)) (t &mut (Array u8 6))) usize pub (ensures (== (lift result) (+ (len (view s)) (len (view t))))) (temp x usize) (temp y usize) (temp u usize)
+  (do (call x main::mix ((&mut s) (&mut t))) (call y main::mix ((&mut t) (&mut s))) (let u (+ x y)) (return u)))
+; Rows of rows, a part of an element, and an element that is itself lent.
+(fn main::grid ((s &mut (Slice (Array u8 3))) (i usize)) u8 pub (requires (< (lift i) (len (view s)))) (ensures (== (lift result) 4)) (temp k usize) (temp j usize) (temp x u8) (temp n usize)
+  (do (check k i s) (check j 2usize (s [k])) (store (s [k] [j]) 4u8) (call n main::count ((& s [k]))) (let x (load (s [k] [j]))) (return x)))
++(fn main::marks ((s &mut (Slice main::Pair)) (t & (Slice (Option i32)))) bool pub (requires (&& (< 1 (len (view s))) (< 1 (len (view t))))) (ensures (== (field (at (view s) 1) 1 bool) result)) (temp k usize) (temp j usize) (temp x i32) (temp q bool)
++  (do (check k 1usize s) (check j 0usize t) (variant-check (t [j]) 1) (let x (load (t [j] ?1 .0))) (store (s [k] .0) x) (store (s [k] .1) true) (let q (load (s [k] .1))) (return q)))
+; A call that lends the slice in a loop. The invariants name it.
+(fn main::rounds ((s &mut (Slice i32))) () pub (requires (<= 3 (len (view s)))) (ensures (== (len (view s)) (len (view (old s))))) (mut i usize) (temp go bool) (temp t usize)
+  (do (store i 0usize)
+    (while ((let go (< i 3usize))) go ((<= (lift i) 3) (== (len (view s)) (len (view (old s))))) ((- 3 (lift i)))
+      (call _ main::put ((&mut s) i 1i32)) (let t (+ i 1usize)) (store i t))
+    (return)))
+; Recursion with a measure that names the length, shared and exclusive.
+(fn main::walk ((s & (Slice i32)) (i usize)) usize pub (requires (<= (lift i) (len (view s)))) (ensures (== (lift result) (len (view s)))) (decreases (- (len (view s)) (lift i)))
+  (temp n usize) (temp k usize) (temp j usize) (temp x usize) (temp c bool)
+  (do (let n (len s)) (let c (== i n)) (if c ((return n)) ()) (check k i s) (let j (+ i 1usize)) (call x main::walk ((& s) j)) (return x)))
+(fn main::wipe ((s &mut (Slice i32)) (i usize)) usize pub (requires (<= (lift i) (len (view s)))) (ensures (== (lift result) (len (view s)))) (decreases (- (len (view s)) (lift i)))
+  (temp n usize) (temp k usize) (temp j usize) (temp x usize) (temp c bool)
+  (do (let n (len s)) (let c (== i n)) (if c ((return n)) ()) (check k i s) (store (s [k]) 0i32) (let j (+ i 1usize)) (call x main::wipe ((&mut s) j)) (return x)))
+
+; ---- Contracts -------------------------------------------------------------
+
+; Contracts that call specification functions, match, and take subranges.
+= worded contracts
+; As a formula, as data and under each other. The result of a call is a
+; fact for what follows it, except behind `&&`, `||` and `==>`.
+(fn main::spoken ((a i32) (c bool)) i32 pub
+  (requires (main::small (lift a)))
+  (requires (main::both (main::small (main::twice (lift a))) c))
+  (requires (== (/ 5 (main::twice (lift a))) (main::base)))
+  (requires (==> (< (main::twice (lift a)) 3) (== (% (main::twice 4) (lift a)) 0)))
+  (requires (&& (|| c (main::small 5)) (< (/ 1 (lift a)) 3)))
+  (ensures (== (main::both c true) (main::small (lift result))))
+  (ensures (<= (lift result) (old (main::twice (lift a)))))
+  (temp t i32) (do (let t (+% a 1i32)) (return t)))
+; Sequences as results. What follows such a call knows the range of the bytes.
+(fn main::series ((q main::Nest) (a i32)) i32 pub
+  (requires (== (at (main::row (lift a)) 1) (/ 9 (at (main::row (lift a)) 0))))
+  (requires (== (/ 5 (lift (at (main::bytes q) 2))) (len (main::bytes q))))
+  (ensures (== (lift result) (at (main::row (lift a)) 0)))
+  (ensures (!= (main::bytes q) (empty u8)))
+  (do (return a)))
+(fn main::parts ((q main::Nest)) () pub
+  (requires (== (lift (main::weigh q 2i32)) (/ 9 (lift (main::weigh q 1i32)))))
+  (requires (== (main::maybe q) (some 3u8)))
+  (ensures (match (main::maybe q) ((some (n$0 u8)) (< (/ 8 (lift n$0)) 200)) (none false)))
+  (do (return)))
+; Subranges, their bounds, and a call on one.
+(fn main::ranges ((a (Array i32 4)) (i i32)) i32 pub
+  (requires (&& (<= 0 (lift i)) (< (lift i) 3)))
+  (requires (== (len (sub (view a) (lift i) 4)) (- 4 (lift i))))
+  (requires (== (lift (at (sub (sub (view a) (lift i) 4) 0 1) 0)) 5))
+  (ensures (== result (main::first (sub (view a) (lift i) (+ (lift i) 1)))))
+  (do (return 5i32)))
+; Matches on numbers and `Bool`, with and without a wildcard, as formula and as data.
+(fn main::numbers ((a i32) (c bool)) i32 pub
+  (requires (match a (0 true) (-3 c) (_ (< (/ 9 (lift a)) 4))))
+  (requires (<= (match (lift a) (5 (/ 1 (lift a))) (_ (lift a))) 9))
+  (requires (match c (true (< (lift a) 8)) (false (< (/ 3 (lift a)) 8))))
+  (requires (match c (false true) (_ (< (lift a) 8))))
+  (requires (== (match (main::small (lift a)) (false 1) (true (/ 2 (lift a)))) 1))
+  (requires (match a (_ (main::small (lift a)))))
+  (ensures (== (match result (1 c) (2 (main::small (lift a))) (_ true)) true))
+  (do (return a)))
+; Matches on `Option` and an enum without payloads are those of Lean.
+(fn main::choices ((o (Option main::Pair)) (z main::Color)) () pub
+  (requires (match o (none true) ((some (x$0 main::Pair)) (< (/ 7 (lift (field x$0 0 i32))) 2))))
+  (requires (match o ((some _) (main::small 1)) (_ (== (/ 1 1) 1))))
+  (requires (match z ((v 0) true) ((v 2) (main::small 2)) ((v 1) (== (/ 1 1) 1))))
+  (requires (== (match z ((v 1) (variant main::Color 2)) (_ z)) (variant main::Color 0)))
+  (ensures (match o ((some (v$1 main::Pair)) (match (some (field v$1 1 bool)) (none false) ((some (u$2 bool)) (|| u$2 (< (lift (field v$1 0 i32)) 1))))) (none true)))
+  (do (return)))
+(fn main::moved ((o (Option main::Own))) () pub
+  (requires (== (match o ((some (y$0 main::Own)) (/ 8 (lift (field y$0 1 i32)))) (none 4)) 4))
+  (do (drop o) (return)))
+; An enum with payloads is a tree of tests on its tag.
+(fn main::shapes ((s main::Shape)) i32 pub
+  (requires (match s ((v 0) true) ((bind 1 (l$0 i32)) (< (lift l$0) (/ 9 (lift l$0)))) ((bind 2 (r$1 i32) (k$2 u8)) (< (lift r$1) (% 9 (lift k$2))))
+    ((bind 3 (q$3 main::Pair) (o$4 (Option u8))) (match o$4 (none (field q$3 1 bool)) ((some _) (== (/ 1 1) 1))))))
+  (ensures (== (lift result) (match s ((bind 2 _ (h$5 u8)) (lift h$5)) (_ 0))))
+  (ensures (== (match s ((v 1) result) (_ 3i32)) result))
+  (do (return 0i32)))
+; Assertions are claims, and facts for what follows them.
+(fn main::asserted ((a i32)) i32 pub (requires (main::small (lift a))) (ensures (< (lift result) 4)) (mut x i32) (temp c bool) (temp r i32)
+  (do (store x a) (assert (== (lift x) (lift (old a)))) (assert (==> (< 0 (lift x)) (< (/ 9 (lift x)) 10))) (let c (< x 3i32))
+    (if c ((assert (main::small (lift x))) (store x 3i32)) ((assert (not (< (lift x) 3))))) (assert (<= 3 (lift x))) (let r (/ 9i32 x)) (return r)))
+; In a loop, under quantifiers, in a measure and at a call.
+(fn main::step ((n i32)) i32 pub (requires (main::small (lift n))) (ensures (== (lift result) (match n (8 8) (_ (+ (lift n) 1))))) (temp t i32)
+  (do (let t (+% n 1i32)) (return t)))
+(fn main::around ((a i32)) i32 pub
+  (requires (forall ((j$0 0 (main::twice (lift a)))) (|| (main::small j$0) (< (main::twice j$0) 50)))) (ensures (main::small (lift result)))
+  (mut i i32) (temp c bool) (temp r i32)
+  (do (store i 0i32)
+    (while ((let c (< i 8i32))) c ((&& (<= 0 (lift i)) (main::small (lift i))) (match i (9 false) (_ true))) ((- (main::twice 9) (main::twice (lift i))))
+      (call r main::step (i)) (store i r))
+    (return i)))
+
+; ---- Limits ----------------------------------------------------------------
+
+; Small packages with a slice and one more construct each. The largest length
+; of a slice depends on whether any part of the package is of version 0.2.
+= limits
+(fn main::words ((s & (Slice i32))) () pub (ensures (== (/ 6 2) 3)) (do (return)))
+(fn main::bytes ((s & (Slice u8))) () pub (ensures (== (/ 6 2) 3)) (do (return)))
+= limit
+= limit
+(fn main::other ((x u128)) () pub (do (return)))
+= limit
+(fn main::other ((x (Option i32))) () pub (do (return)))
+= limit
+(fn main::other ((x (Array (Option bool) 2))) () pub (do (return)))
+= limit
+(fn main::other ((x (Option i128))) () pub (do (return)))
+= limit
+(fn main::other ((x & (Array (Box i32) 1))) () pub (do (return)))
+= limit
+(fn main::other () i32 pub (temp t i32) (do (let t 3i32) (return t)))
+= limit
+(fn main::other () u64 pub (temp t u64) (do (let t (cast 3i32 u64)) (return t)))
+= limit
+(fn main::other () i128 pub (temp t i128) (do (let t (cast 3i32 i128)) (return t)))
+= limit
+(fn main::other () (Option i32) pub (temp t (Option i32)) (do (let t (some 1i32)) (return t)))
+= limit
+(fn main::other () (Array i32 2) pub (temp t (Array i32 2)) (do (let t (repeat 1i32 2)) (return t)))
+= limit
+(struct main::Pair copy (a i32) (b bool))
+= limit
+(struct main::Own (v (Box i32)))
+= limit
+(struct main::Place copy (0 i32))
+= limit
+(enum main::Color Red Green)
+= limit
+(enum main::Shape Dot (Line i32))
+= limit
+(fn main::other ((x i32)) () pub (requires (< (lift x) (lift (max i64)))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (< (lift x) (lift (max i128)))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (< (lift x) (lift (min u128)))) (do (return)))
+= limit
+(fn main::other ((x (Option i32))) () pub (requires (== (tag x) 1)) (do (return)))
+= limit
+(fn main::other ((x (Option i32))) () pub (requires (match x ((some (k$0 i32)) (< (lift k$0) 5)) (none true))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (exists ((k$0 i32)) (== k$0 x))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (forall ((k$0 u128)) (<= 0 (lift k$0)))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (where (k$0 int) (lift x) (<= k$0 9))) (do (return)))
+= limit
+(fn main::other ((x u32)) () pub (requires (== (machine BitNot u32 x) 4u32)) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (== (machine CastWrap i128 4) (machine CastWrap i128 5))) (do (return)))
+= limit
+(fn main::other ((x i32)) () pub (requires (== (some x) (none i32))) (do (return)))
+= limit
+(fn main::other ((x (Array i32 3))) () pub (requires (== (len (sub (view x) 0 2)) 2)) (do (return)))
+= limit
+(fn main::other ((c bool)) () pub (temp go bool) (do (while ((let go (< 1i32 0i32))) go () (1) (if c ((break 0)) ())) (return)))
+= limit
+(fn main::other ((c bool)) () pub (temp go bool) (do (while ((let go (< 1i32 0i32))) go () (1) (if c ((continue 0)) ())) (return)))
+= limit
+(fn main::other ((c bool)) () pub (temp go bool) (do (while ((let go (< 1i32 0i32))) go () (1) (if c ((return)) ())) (return)))
+= limit
+(fn main::other ((c bool)) () pub (temp go bool) (do (while ((let go (< 1i32 0i32))) go () (1) (if c ((unreachable)) ())) (return)))
+= limit
+(fn main::other ((c bool)) () pub (temp go bool) (do (while ((let go (< 1i32 0i32))) go () (1) (if c ((assert true)) ())) (return)))
+= limit
+(fn main::other () () pub partial (do (return)))
+= limit
+(fn main::other ((o (Option i32))) i32 pub (temp x i32) (do (variant-check o 1) (let x (load (o ?1 .0))) (return x)))
+= limit
+(fn main::other ((o (Option i32)) (c bool)) () pub (do (switch c (true) (_)) (switch o (none) (_)) (return)))
+= limit
+(fn main::other ((v & (Array i32 3))) usize pub (temp t usize) (do (let t (len v)) (return t)))
+= limit
+(fn main::other ((v (Box i32))) () pub (do (drop v) (return)))
+= limit
+(spec main::half ((n int)) int pub (is (/ n 2)))
+= limit
+(spec main::wide ((n u128)) int pub (is (lift n)))
+= limit
+(spec main::wide ((n int)) int pub (is (+ n (lift (max u128)))))
+
+; ---- Outside ---------------------------------------------------------------
+
+; Accepted programs outside the fragment. Lean must give no obligations.
+= outside-typed assertion_by
+(fn main::f ((a i32)) () pub (do (assert-by (<= (lift a) (lift a))) (return)))
+= outside-typed push
+(fn main::f ((a (Array i32 4))) () pub (ensures (== (len (push (view a) 1i32)) 5)) (do (return)))
+= outside-typed concat
+(fn main::f ((a (Array i32 4))) () pub (ensures (== (len (concat (view a) (view a))) 8)) (do (return)))
+= outside-typed sequence_binder
+(fn main::f () () pub (ensures (exists ((s$0 (Seq i32))) (== (len s$0) 1))) (do (return)))
+; Two exclusive loans of one local. Their places would have to be compared.
+= outside-typed loan
+(fn main::g ((a &mut i32) (c &mut bool)) () pub (do (return)))
+(fn main::f ((q main::Pair)) () pub (mut x main::Pair) (do (store x q) (call _ main::g ((&mut x .0) (&mut x .1))) (return)))
+= outside refined
+(refine main::Small i32 (< (lift self) 9))
+(fn main::f ((a main::Small)) main::Small pub (do (return a)))

@@ -1,0 +1,323 @@
+; The marker scan at the head of run, over the numeric counter and the
+; three physical cells of stops. The Dr values are read from the emitted
+; C by runread. Cells hold zero until the filling loop writes them.
+; DsScan has the signature mode s len n x y z, where n is the final
+; markers value and x, y, z are stops[0], stops[1] and stops[2].
+(type DsCells (-> BiI BiI BiI Prop))
+(type DsState (-> BiI DsCells))
+; stops[n] = p. The check n < 3 leaves exactly these cases, and each
+; one preserves the two other cells.
+(def DsWrite (-> BiI BiI BiI BiI BiI DsCells)
+  (fn n BiI p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (Pi Q DsState (-> (Q BiZ p y z) (Q Pk1 x p z) (Q Pk2 x y p) (Q n u v w)))))
+; for j in 0..3 { stops[j] = s.len(); }
+(def DsFill (-> BiI DsCells)
+  (fn len BiI x BiI y BiI z BiI
+    (Pi R DsCells F DsState
+      (-> (F BiZ BiZ BiZ BiZ)
+          (Pi j BiI a BiI b BiI c BiI u BiI v BiI w BiI
+            (-> (F j a b c) (BiLt j DrLimit) (DsWrite j (DrFill len) a b c u v w)
+                (F (BiS j) u v w)))
+          (Pi j BiI a BiI b BiI c BiI (-> (F j a b c) (BiLe DrLimit j) (R a b c)))
+          (R x y z)))))
+; A zero byte is passed only in certificate mode with n < DrMax. The
+; count is tested once, after the last byte. Every other path returns.
+; As in PyDispatch the steps carry no i < len premise. Leaving it out
+; only admits more runs, so the conclusions cover the emitted loop.
+(def DsScan (-> Prop ByteStream BiI DsState)
+  (fn mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI
+    (Pi R DsState S (-> BiI DsState)
+      (-> (Pi a BiI b BiI c BiI (-> (DsFill len a b c) (S DrStart DrInit a b c)))
+          (Pi i BiI m BiI a BiI b BiI c BiI
+            (-> (S i m a b c) (BiNe (s i) DrByte) (S (BiS i) m a b c)))
+          (Pi i BiI m BiI a BiI b BiI c BiI u BiI v BiI w BiI
+            (-> (S i m a b c) (BiEq (s i) DrByte) (DrMark mode) (BiLt m DrMax)
+                (DsWrite m (DrPosition i) a b c u v w)
+                (S (BiS i) (DrIncrement m) u v w)))
+          (Pi m BiI a BiI b BiI c BiI
+            (-> (S len m a b c) (DrCount mode m) (R m a b c)))
+          (R n x y z)))))
+
+(thm DsWrite0
+  (-> BiSep (Pi p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (-> (DsWrite BiZ p x y z u v w) (Pi R DsCells (-> (R p y z) (R u v w))))))
+  (fn sep BiSep p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+      put (DsWrite BiZ p x y z u v w) R DsCells keep (R p y z)
+    (put (fn k BiI a BiI b BiI c BiI (-> (BiEq k BiZ) (R a b c)))
+      (fn eq (BiEq BiZ BiZ) keep)
+      (fn eq (BiEq Pk1 BiZ) (sep BiZ eq (R x p z)))
+      (fn eq (BiEq Pk2 BiZ) (sep Pk1 eq (R x y p)))
+      (BiRefl BiZ))))
+(thm DsWrite1
+  (-> BiInj BiSep (Pi p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (-> (DsWrite Pk1 p x y z u v w) (Pi R DsCells (-> (R x p z) (R u v w))))))
+  (fn inj BiInj sep BiSep p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+      put (DsWrite Pk1 p x y z u v w) R DsCells keep (R x p z)
+    (put (fn k BiI a BiI b BiI c BiI (-> (BiEq k Pk1) (R a b c)))
+      (fn eq (BiEq BiZ Pk1) (sep BiZ (BiSym BiZ Pk1 eq) (R p y z)))
+      (fn eq (BiEq Pk1 Pk1) keep)
+      (fn eq (BiEq Pk2 Pk1) (sep BiZ (inj Pk1 BiZ eq) (R x y p)))
+      (BiRefl Pk1))))
+(thm DsWrite2
+  (-> BiInj BiSep (Pi p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (-> (DsWrite Pk2 p x y z u v w) (Pi R DsCells (-> (R x y p) (R u v w))))))
+  (fn inj BiInj sep BiSep p BiI x BiI y BiI z BiI u BiI v BiI w BiI
+      put (DsWrite Pk2 p x y z u v w) R DsCells keep (R x y p)
+    (put (fn k BiI a BiI b BiI c BiI (-> (BiEq k Pk2) (R a b c)))
+      (fn eq (BiEq BiZ Pk2) (sep Pk1 (BiSym BiZ Pk2 eq) (R p y z)))
+      (fn eq (BiEq Pk1 Pk2) (sep BiZ (BiSym BiZ Pk1 (inj BiZ Pk1 eq)) (R x p z)))
+      (fn eq (BiEq Pk2 Pk2) keep)
+      (BiRefl Pk2))))
+
+; The filling loop reaches its exit only after all three writes.
+(def DsPart (-> BiI DsState)
+  (fn len BiI j BiI x BiI y BiI z BiI
+    (Pi Q DsState
+      (-> (Q BiZ BiZ BiZ BiZ) (Q Pk1 len BiZ BiZ) (Q Pk2 len len BiZ) (Q Pk3 len len len)
+          (Q j x y z)))))
+(thm DsFillStep
+  (-> BiInj BiSep (Pi len BiI j BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (-> (DsPart len j x y z) (BiLt j DrLimit) (DsWrite j (DrFill len) x y z u v w)
+        (DsPart len (BiS j) u v w))))
+  (fn inj BiInj sep BiSep len BiI j BiI x BiI y BiI z BiI u BiI v BiI w BiI
+      part (DsPart len j x y z)
+    (part (fn k BiI a BiI b BiI c BiI
+        (-> (BiLt k DrLimit) (DsWrite k (DrFill len) a b c u v w) (DsPart len (BiS k) u v w)))
+      (fn lt (BiLt BiZ DrLimit) put (DsWrite BiZ (DrFill len) BiZ BiZ BiZ u v w)
+        (DsWrite0 sep (DrFill len) BiZ BiZ BiZ u v w put (DsPart len Pk1)
+          (fn Q DsState a (Q BiZ BiZ BiZ BiZ) b (Q Pk1 len BiZ BiZ)
+              c (Q Pk2 len len BiZ) d (Q Pk3 len len len) b)))
+      (fn lt (BiLt Pk1 DrLimit) put (DsWrite Pk1 (DrFill len) len BiZ BiZ u v w)
+        (DsWrite1 inj sep (DrFill len) len BiZ BiZ u v w put (DsPart len Pk2)
+          (fn Q DsState a (Q BiZ BiZ BiZ BiZ) b (Q Pk1 len BiZ BiZ)
+              c (Q Pk2 len len BiZ) d (Q Pk3 len len len) c)))
+      (fn lt (BiLt Pk2 DrLimit) put (DsWrite Pk2 (DrFill len) len len BiZ u v w)
+        (DsWrite2 inj sep (DrFill len) len len BiZ u v w put (DsPart len Pk3)
+          (fn Q DsState a (Q BiZ BiZ BiZ BiZ) b (Q Pk1 len BiZ BiZ)
+              c (Q Pk2 len len BiZ) d (Q Pk3 len len len) d)))
+      (fn lt (BiLt Pk3 DrLimit) put (DsWrite Pk3 (DrFill len) len len len u v w)
+        (BiStrict inj sep Pk3 (BiNext BiZ Pk2 (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ))))
+          lt (DsPart len Pk4 u v w))))))
+(thm DsFilled
+  (-> BiInj BiSep (Pi len BiI x BiI y BiI z BiI
+    (-> (DsFill len x y z) (Pi R DsCells (-> (R len len len) (R x y z))))))
+  (fn inj BiInj sep BiSep len BiI x BiI y BiI z BiI fill (DsFill len x y z)
+      R DsCells full (R len len len)
+    (fill R (DsPart len)
+      (fn Q DsState a (Q BiZ BiZ BiZ BiZ) b (Q Pk1 len BiZ BiZ)
+          c (Q Pk2 len len BiZ) d (Q Pk3 len len len) a)
+      (DsFillStep inj sep len)
+      (fn j BiI a BiI b BiI c BiI part (DsPart len j a b c)
+        (part (fn k BiI u BiI v BiI w BiI (-> (BiLe DrLimit k) (R u v w)))
+          (fn le (BiLe DrLimit BiZ)
+            (sep Pk2 (BiZeroOnly sep Pk3 le) (R BiZ BiZ BiZ)))
+          (fn le (BiLe DrLimit Pk1)
+            (sep Pk1 (BiZeroOnly sep Pk2 (BiDown inj Pk2 BiZ le)) (R len BiZ BiZ)))
+          (fn le (BiLe DrLimit Pk2)
+            (sep BiZ (BiZeroOnly sep Pk1 (BiDown inj Pk1 BiZ (BiDown inj Pk2 Pk1 le)))
+              (R len len BiZ)))
+          (fn le (BiLe DrLimit Pk3) full))))))
+
+; Before position i the counter fixes which cells still hold len. A, B
+; and C are the three stages of PyDispatch, taken at the same position.
+(def DsForm (-> BiI Prop (-> BiI Prop) (-> BiI BiI Prop) DsState)
+  (fn len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop) n BiI x BiI y BiI z BiI
+    (Pi Q DsState
+      (-> (-> A (Q BiZ len len len))
+          (Pi a BiI (-> (B a) (Q Pk1 a len len)))
+          (Pi a BiI b BiI (-> (C a b) (Q Pk2 a b len)))
+          (Q n x y z)))))
+(thm DsKeep
+  (Pi len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop) A1 Prop B1 (-> BiI Prop)
+      C1 (-> BiI BiI Prop) n BiI x BiI y BiI z BiI
+    (-> (DsForm len A B C n x y z) (-> A A1) (Pi a BiI (-> (B a) (B1 a)))
+        (Pi a BiI b BiI (-> (C a b) (C1 a b))) (DsForm len A1 B1 C1 n x y z)))
+  (fn len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop) A1 Prop B1 (-> BiI Prop)
+      C1 (-> BiI BiI Prop) n BiI x BiI y BiI z BiI form (DsForm len A B C n x y z)
+      f (-> A A1) g (Pi a BiI (-> (B a) (B1 a))) h (Pi a BiI b BiI (-> (C a b) (C1 a b)))
+      Q DsState none (-> A1 (Q BiZ len len len))
+      one (Pi a BiI (-> (B1 a) (Q Pk1 a len len)))
+      two (Pi a BiI b BiI (-> (C1 a b) (Q Pk2 a b len)))
+    (form Q (fn p A (none (f p))) (fn a BiI p (B a) (one a (g a p)))
+      (fn a BiI b BiI p (C a b) (two a b (h a b p))))))
+; A marker at position p is stored in the first unused cell. No write is
+; possible with the counter already at DrMax.
+(thm DsMarked
+  (-> BiInj BiSep (Pi len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop) A1 Prop
+      B1 (-> BiI Prop) C1 (-> BiI BiI Prop) p BiI n BiI x BiI y BiI z BiI u BiI v BiI w BiI
+    (-> (DsForm len A B C n x y z) (-> A (B1 p)) (Pi a BiI (-> (B a) (C1 a p)))
+        (BiLt n DrMax) (DsWrite n p x y z u v w) (DsForm len A1 B1 C1 (DrIncrement n) u v w))))
+  (fn inj BiInj sep BiSep len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop) A1 Prop
+      B1 (-> BiI Prop) C1 (-> BiI BiI Prop) p BiI n BiI x BiI y BiI z BiI u BiI v BiI w BiI
+      form (DsForm len A B C n x y z) f (-> A (B1 p)) g (Pi a BiI (-> (B a) (C1 a p)))
+    (form (fn k BiI a BiI b BiI c BiI
+        (-> (BiLt k DrMax) (DsWrite k p a b c u v w) (DsForm len A1 B1 C1 (DrIncrement k) u v w)))
+      (fn h A lt (BiLt BiZ DrMax) put (DsWrite BiZ p len len len u v w)
+        (DsWrite0 sep p len len len u v w put (DsForm len A1 B1 C1 Pk1)
+          (fn Q DsState none (-> A1 (Q BiZ len len len))
+              one (Pi a BiI (-> (B1 a) (Q Pk1 a len len)))
+              two (Pi a BiI b BiI (-> (C1 a b) (Q Pk2 a b len)))
+            (one p (f h)))))
+      (fn a BiI h (B a) lt (BiLt Pk1 DrMax) put (DsWrite Pk1 p a len len u v w)
+        (DsWrite1 inj sep p a len len u v w put (DsForm len A1 B1 C1 Pk2)
+          (fn Q DsState none (-> A1 (Q BiZ len len len))
+              one (Pi a BiI (-> (B1 a) (Q Pk1 a len len)))
+              two (Pi a BiI b BiI (-> (C1 a b) (Q Pk2 a b len)))
+            (two a p (g a h)))))
+      (fn a BiI b BiI h (C a b) lt (BiLt Pk2 DrMax) put (DsWrite Pk2 p a b len u v w)
+        (BiStrict inj sep Pk2 (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ)))
+          lt (DsForm len A1 B1 C1 Pk3 u v w))))))
+
+; Carry the numeric state and any three stages closed under the byte
+; rules of PyDispatch through one accepted scan.
+(thm DsWalk
+  (-> BiInj BiSep (Pi mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI
+      A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+    (-> (DsScan mode s len n x y z)
+        (A BiZ)
+        (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+        (Pi i BiI (-> (A i) (PyByte (s i)) (PyMark mode) (B (BiS i) (PyPosition i))))
+        (Pi i BiI a BiI (-> (B i a) (PyOther (s i)) (B (BiS i) a)))
+        (Pi i BiI a BiI (-> (B i a) (PyByte (s i)) (PyMark mode) (C (BiS i) a (PyPosition i))))
+        (Pi i BiI a BiI b BiI (-> (C i a b) (PyOther (s i)) (C (BiS i) a b)))
+        (And (DsForm len (A len) (B len) (C len) n x y z) (DrCount mode n)))))
+  (fn inj BiInj sep BiSep mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI
+      A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+      scan (DsScan mode s len n x y z)
+      start (A BiZ)
+      skipA (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+      markA (Pi i BiI (-> (A i) (PyByte (s i)) (PyMark mode) (B (BiS i) (PyPosition i))))
+      skipB (Pi i BiI a BiI (-> (B i a) (PyOther (s i)) (B (BiS i) a)))
+      markB (Pi i BiI a BiI (-> (B i a) (PyByte (s i)) (PyMark mode) (C (BiS i) a (PyPosition i))))
+      skipC (Pi i BiI a BiI b BiI (-> (C i a b) (PyOther (s i)) (C (BiS i) a b)))
+    (scan (fn m BiI a BiI b BiI c BiI
+        (And (DsForm len (A len) (B len) (C len) m a b c) (DrCount mode m)))
+      (fn i BiI (DsForm len (A i) (B i) (C i)))
+      (fn a BiI b BiI c BiI fill (DsFill len a b c)
+        (DsFilled inj sep len a b c fill (DsForm len (A BiZ) (B BiZ) (C BiZ) BiZ)
+          (fn Q DsState none (-> (A BiZ) (Q BiZ len len len))
+              one (Pi a BiI (-> (B BiZ a) (Q Pk1 a len len)))
+              two (Pi a BiI b BiI (-> (C BiZ a b) (Q Pk2 a b len)))
+            (none start))))
+      (fn i BiI m BiI a BiI b BiI c BiI form (DsForm len (A i) (B i) (C i) m a b c)
+          nz (BiNe (s i) DrByte)
+        (DsKeep len (A i) (B i) (C i) (A (BiS i)) (B (BiS i)) (C (BiS i)) m a b c form
+          (fn h (A i) (skipA i h nz))
+          (fn u BiI h (B i u) (skipB i u h nz))
+          (fn u BiI v BiI h (C i u v) (skipC i u v h nz))))
+      (fn i BiI m BiI a BiI b BiI c BiI u BiI v BiI w BiI
+          form (DsForm len (A i) (B i) (C i) m a b c) zero (BiEq (s i) DrByte)
+          cert (DrMark mode)
+        (DsMarked inj sep len (A i) (B i) (C i) (A (BiS i)) (B (BiS i)) (C (BiS i))
+          (DrPosition i) m a b c u v w form
+          (fn h (A i) (markA i h zero cert))
+          (fn d BiI h (B i d) (markB i d h zero cert))))
+      (fn m BiI a BiI b BiI c BiI form (DsForm len (A len) (B len) (C len) m a b c)
+          done (DrCount mode m)
+        (pair (DsForm len (A len) (B len) (C len) m a b c) (DrCount mode m) form done)))))
+
+; Plain input cannot take the marker branch, so the later stages are
+; empty and both reported cells still hold len.
+(thm DsPlainWalk
+  (-> BiInj BiSep (Pi s ByteStream len BiI n BiI x BiI y BiI z BiI A (-> BiI Prop)
+    (-> (DsScan False s len n x y z) (A BiZ)
+        (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+        (Pi R DsState (-> (-> (A len) (R BiZ len len len)) (R n x y z))))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI n BiI x BiI y BiI z BiI A (-> BiI Prop)
+      scan (DsScan False s len n x y z) start (A BiZ)
+      skip (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+      R DsState plain (-> (A len) (R BiZ len len len))
+    (let B (fn i BiI a BiI False)
+    (let C (fn i BiI a BiI b BiI False)
+      (left (DsForm len (A len) (B len) (C len) n x y z) (DrCount False n)
+        (DsWalk inj sep False s len n x y z A B C scan start skip
+          (fn i BiI h (A i) zero (PyByte (s i)) cert (PyMark False) cert)
+          (fn i BiI a BiI bad False nz (PyOther (s i)) bad)
+          (fn i BiI a BiI bad False zero (PyByte (s i)) cert (PyMark False) bad)
+          (fn i BiI a BiI b BiI bad False nz (PyOther (s i)) bad))
+        R plain
+        (fn a BiI bad False (bad (R Pk1 a len len)))
+        (fn a BiI b BiI bad False (bad (R Pk2 a b len))))))))
+(thm DsPlain
+  (-> BiInj BiSep (Pi s ByteStream len BiI n BiI x BiI y BiI z BiI
+    (-> (DsScan False s len n x y z)
+        (And (BiEq n BiZ) (And (BiEq x len) (PyDispatch False s len MjLibrary x y))))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI n BiI x BiI y BiI z BiI
+      scan (DsScan False s len n x y z)
+    (let N (BiEq n BiZ) (let X (BiEq x len) (let D (PyDispatch False s len MjLibrary x y)
+      (DsPlainWalk inj sep s len n x y z (fn i BiI MdTrue) scan (fn f False f)
+        (fn i BiI h MdTrue nz (PyOther (s i)) h)
+        (fn m BiI a BiI b BiI c BiI
+          (-> D (And (BiEq m BiZ) (And (BiEq a len) D))))
+        (fn h MdTrue d D
+          (pair (BiEq BiZ BiZ) (And (BiEq len len) D) (BiRefl BiZ)
+            (pair (BiEq len len) D (BiRefl len) d)))
+        (fn R PyMarks A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+            start (A BiZ)
+            skipA (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+            markA (Pi i BiI (-> (A i) (PyByte (s i)) (PyMark False) (B (BiS i) (PyPosition i))))
+            skipB (Pi i BiI a BiI (-> (B i a) (PyOther (s i)) (B (BiS i) a)))
+            markB (Pi i BiI a BiI (-> (B i a) (PyByte (s i)) (PyMark False)
+              (C (BiS i) a (PyPosition i))))
+            skipC (Pi i BiI a BiI b BiI (-> (C i a b) (PyOther (s i)) (C (BiS i) a b)))
+            none (-> (A len) (PyDone False MjLibrary) (R MjLibrary (PyStop len) (PyStop len)))
+            one (Pi a BiI (-> (B len a) (PyDone False MjProof) (R MjProof a (PyStop len))))
+            two (Pi a BiI b BiI (-> (C len a b) (PyDone False MjRequest) (R MjRequest a b)))
+          (DsPlainWalk inj sep s len n x y z A scan start skipA
+            (fn m BiI a BiI b BiI c BiI (R MjLibrary a b))
+            (fn h (A len) (none h (fn f False (f (MjLibrary False False MdTrue)))))))))))))
+
+; In certificate mode the final count excludes the first two forms. The
+; third cell was never written and still holds len.
+(thm DsCertWalk
+  (-> BiInj BiSep (Pi len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop)
+      n BiI x BiI y BiI z BiI
+    (-> (And (DsForm len A B C n x y z) (DrCount MdTrue n))
+        (Pi R DsState (-> (Pi a BiI b BiI (-> (C a b) (R Pk2 a b len))) (R n x y z))))))
+  (fn inj BiInj sep BiSep len BiI A Prop B (-> BiI Prop) C (-> BiI BiI Prop)
+      n BiI x BiI y BiI z BiI h (And (DsForm len A B C n x y z) (DrCount MdTrue n))
+      R DsState two (Pi a BiI b BiI (-> (C a b) (R Pk2 a b len)))
+    (left (DsForm len A B C n x y z) (DrCount MdTrue n) h
+      (fn m BiI a BiI b BiI c BiI (-> (DrCount MdTrue m) (R m a b c)))
+      (fn p A count (DrCount MdTrue BiZ)
+        (sep Pk1 (BiSym BiZ Pk2 (count (fn f False f))) (R BiZ len len len)))
+      (fn a BiI p (B a) count (DrCount MdTrue Pk1)
+        (sep BiZ (BiSym BiZ Pk1 (inj BiZ Pk1 (count (fn f False f)))) (R Pk1 a len len)))
+      (fn a BiI b BiI p (C a b) count (DrCount MdTrue Pk2) (two a b p))
+      (right (DsForm len A B C n x y z) (DrCount MdTrue n) h))))
+(thm DsCert
+  (-> BiInj BiSep (Pi s ByteStream len BiI n BiI x BiI y BiI z BiI
+    (-> (DsScan MdTrue s len n x y z)
+        (And (BiEq n Pk2) (And (BiEq z len) (PyDispatch MdTrue s len MjRequest x y))))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI n BiI x BiI y BiI z BiI
+      scan (DsScan MdTrue s len n x y z)
+    (let T (fn i BiI MdTrue)
+    (let U (fn i BiI a BiI MdTrue)
+    (let V (fn i BiI a BiI b BiI MdTrue)
+    (let D (PyDispatch MdTrue s len MjRequest x y)
+      (DsCertWalk inj sep len (T len) (U len) (V len) n x y z
+        (DsWalk inj sep MdTrue s len n x y z T U V scan (fn f False f)
+          (fn i BiI h MdTrue nz (PyOther (s i)) h)
+          (fn i BiI h MdTrue zero (PyByte (s i)) cert (PyMark MdTrue) h)
+          (fn i BiI a BiI h MdTrue nz (PyOther (s i)) h)
+          (fn i BiI a BiI h MdTrue zero (PyByte (s i)) cert (PyMark MdTrue) h)
+          (fn i BiI a BiI b BiI h MdTrue nz (PyOther (s i)) h))
+        (fn m BiI a BiI b BiI c BiI (-> D (And (BiEq m Pk2) (And (BiEq c len) D))))
+        (fn a BiI b BiI h MdTrue d D
+          (pair (BiEq Pk2 Pk2) (And (BiEq len len) D) (BiRefl Pk2)
+            (pair (BiEq len len) D (BiRefl len) d)))
+        (fn R PyMarks A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+            start (A BiZ)
+            skipA (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+            markA (Pi i BiI (-> (A i) (PyByte (s i)) (PyMark MdTrue) (B (BiS i) (PyPosition i))))
+            skipB (Pi i BiI a BiI (-> (B i a) (PyOther (s i)) (B (BiS i) a)))
+            markB (Pi i BiI a BiI (-> (B i a) (PyByte (s i)) (PyMark MdTrue)
+              (C (BiS i) a (PyPosition i))))
+            skipC (Pi i BiI a BiI b BiI (-> (C i a b) (PyOther (s i)) (C (BiS i) a b)))
+            none (-> (A len) (PyDone MdTrue MjLibrary) (R MjLibrary (PyStop len) (PyStop len)))
+            one (Pi a BiI (-> (B len a) (PyDone MdTrue MjProof) (R MjProof a (PyStop len))))
+            two (Pi a BiI b BiI (-> (C len a b) (PyDone MdTrue MjRequest) (R MjRequest a b)))
+          (DsCertWalk inj sep len (A len) (B len) (C len) n x y z
+            (DsWalk inj sep MdTrue s len n x y z A B C scan start skipA markA skipB markB skipC)
+            (fn m BiI a BiI b BiI c BiI (R MjRequest a b))
+            (fn a BiI b BiI h (C len a b) (two a b h (fn yes MdTrue yes))))))))))))

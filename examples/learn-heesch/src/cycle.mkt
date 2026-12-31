@@ -15,7 +15,9 @@ pub struct Cycle {
     pub b: usize,
     pub d: usize,
     cells: usize,
-    // Classes of those offsets and anchors, as column + a*row.
+    // The same offsets and anchors as split coordinates, and their classes.
+    cell_at: Vec<usize>,
+    clash_at: Vec<usize>,
     cell_class: Vec<usize>,
     clash_class: Vec<usize>,
     full: Vec<usize>,
@@ -52,52 +54,55 @@ pub fn new(kinds: usize, n: usize, side: usize, off: &[usize], from: &[usize], c
     let starts = copied(&from, kinds*kinds+1);
     let ends = starts[kinds*kinds];
     let pairs = copied(&clash, ends);
+    let mut cell_at = filled(kinds*n, 0);
+    for i in 0usize..kinds*n { cell_at[i] = split(off[i], side); }
+    let mut clash_at = filled(ends, 0);
+    for i in 0usize..ends { clash_at[i] = split(clash[i], side); }
     let cell_class = filled(kinds*n, 0);
     let clash_class = filled(ends, 0);
     Cycle { n: n, kinds: kinds, side: side, off: own, from: starts, clash: pairs, a: 1, b: 0, d: 1,
-            cells: 0, cell_class: cell_class, clash_class: clash_class, full: vec_new(),
+            cells: 0, cell_at: cell_at, clash_at: clash_at, cell_class: cell_class, clash_class: clash_class, full: vec_new(),
             blocked: vec_new(), left: vec_new(), chosen: [0usize; 64], used: 0, limit: limit,
             steps: 0, tried: 0, cut: 0, total: 0 }
 }
 
-// Class of a signed offset with both coordinates between -64 and 63.
-fn class(s: &Cycle, x: usize) -> usize {
-    let shifted = x +% 64*s.side + 64;
-    let r = shifted / s.side + 64*s.d - 64;
-    let turns = r / s.d;
-    // The rows went up by 64 periods, which moved the column by 64*b.
-    let q = shifted % s.side + 64*(s.a-1) + 64*s.b + (s.a - s.b)*turns;
-    q % s.a + s.a*(r % s.d)
-}
+// A class of the lattice is kept as column + ROW*row while searching, and
+// as column + a*row where it numbers a cell.
+const ROW: usize = 65536;
+
+fn index(s: &Cycle, x: usize) -> usize { x % ROW + s.a*(x / ROW) }
 
 fn plus(s: &Cycle, x: usize, y: usize) -> usize {
-    let mut column = x % s.a + y % s.a;
-    let mut row = x / s.a + y / s.a;
-    if row >= s.d { row -= s.d; column += s.a - s.b; }
-    column % s.a + s.a*row
+    let mut z = x+y;
+    if z / ROW >= s.d { z = z - ROW*s.d + s.a - s.b; }
+    while z % ROW >= s.a { z -= s.a; }
+    z
 }
 
 fn minus(s: &Cycle, x: usize, y: usize) -> usize {
-    let mut column = x % s.a + s.a - y % s.a;
-    let mut row = x / s.a + s.d - y / s.a;
+    let mut column = x % ROW + s.a - y % ROW;
+    let mut row = x / ROW + s.d - y / ROW;
     if row >= s.d { row -= s.d; } else { column += s.b; }
-    column % s.a + s.a*row
+    while column >= s.a { column -= s.a; }
+    column + ROW*row
 }
 
 // Place or remove a tile and count what it rules out.
 fn stand(s: &mut Cycle, o: usize, anchor: usize, add: bool) {
     for i in o*s.n..(o+1)*s.n {
         let y = plus(&s, anchor, s.cell_class[i]);
-        s.full[y] = if add { 1usize } else { 0usize };
+        let at = index(&s, y);
+        s.full[at] = if add { 1usize } else { 0usize };
     }
     for p in 0usize..s.kinds {
         for c in s.from[o*s.kinds+p]..s.from[o*s.kinds+p+1] {
             let base = plus(&s, anchor, s.clash_class[c]);
-            let id = p*s.cells + base;
+            let id = p*s.cells + index(&s, base);
             if !add { s.blocked[id] -= 1; }
             if s.blocked[id] == 0 {
                 for e in p*s.n..(p+1)*s.n {
-                    let x = plus(&s, base, s.cell_class[e]);
+                    let y = plus(&s, base, s.cell_class[e]);
+                    let x = index(&s, y);
                     if add { s.left[x] -= 1; } else { s.left[x] += 1; }
                 }
             }
@@ -118,12 +123,14 @@ fn cover(s: &mut Cycle) -> bool {
         if fewest == 0 { return false; }
     }
     if pick == s.cells { return true; }
+    let cell = pick % s.a + ROW*(pick / s.a);
     for o in 0usize..s.kinds {
         for j in 0usize..s.n {
-            let base = minus(&s, pick, s.cell_class[o*s.n+j]);
-            if s.blocked[o*s.cells+base] != 0 { continue; }
+            let base = minus(&s, cell, s.cell_class[o*s.n+j]);
+            let at = index(&s, base);
+            if s.blocked[o*s.cells+at] != 0 { continue; }
             s.chosen[2*s.used] = o;
-            s.chosen[2*s.used+1] = base;
+            s.chosen[2*s.used+1] = at;
             s.used += 1;
             stand(&mut s, o, base, true);
             if cover(&mut s) { return true; }
@@ -134,13 +141,40 @@ fn cover(s: &mut Cycle) -> bool {
     false
 }
 
+// A signed offset with both coordinates between -64 and 63, moved by 64 in
+// each direction.
+fn split(x: usize, side: usize) -> usize {
+    let moved = x +% 64*side + 64;
+    assert moved % side < 128 && moved / side < 128;
+    moved % side + ROW*(moved / side)
+}
+
 fn attempt(s: &mut Cycle) -> bool {
-    for i in 0usize..s.kinds*s.n { s.cell_class[i] = class(&s, s.off[i]); }
+    // Classes of all columns and rows such an offset can have. The rows go
+    // up by 64 periods, which moves the column by 64*b.
+    let mut columns = [0usize; 128];
+    let mut rows = [0usize; 128];
+    for i in 0usize..128 {
+        columns[i] = (i + 64*(s.a-1)) % s.a;
+        let r = i + 64*s.d - 64;
+        rows[i] = (64*s.b + (s.a - s.b)*(r / s.d)) % s.a + ROW*(r % s.d);
+    }
     // Orientation zero may meet its own translates. Then no lattice works.
     for c in s.from[0]..s.from[1] {
-        if s.clash[c] != 0 && class(&s, s.clash[c]) == 0 { return false; }
+        let mut z = columns[s.clash_at[c] % ROW] + rows[s.clash_at[c] / ROW];
+        if z % ROW >= s.a { z -= s.a; }
+        if z == 0 && s.clash[c] != 0 { return false; }
     }
-    for c in 0usize..s.clash.len() { s.clash_class[c] = class(&s, s.clash[c]); }
+    for i in 0usize..s.kinds*s.n {
+        let mut z = columns[s.cell_at[i] % ROW] + rows[s.cell_at[i] / ROW];
+        if z % ROW >= s.a { z -= s.a; }
+        s.cell_class[i] = z;
+    }
+    for c in 0usize..s.clash.len() {
+        let mut z = columns[s.clash_at[c] % ROW] + rows[s.clash_at[c] / ROW];
+        if z % ROW >= s.a { z -= s.a; }
+        s.clash_class[c] = z;
+    }
     let size = s.cells;
     for x in 0usize..size { s.full[x] = 0; s.left[x] = 0; }
     for o in 0usize..s.kinds {

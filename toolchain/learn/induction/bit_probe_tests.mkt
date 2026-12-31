@@ -1,0 +1,434 @@
+// Direct probes see every attempt, including repeated requests. Keep the
+// oracle and the request log independent of the learner's label cache.
+use opaque_tests::Requests;
+
+const LIMIT: usize = 65536;
+
+fn parity(x: u64, points: &[u64]) -> bool {
+    let mut value = false;
+    for i in 0usize..points.len() {
+        if x < points[i] { value = !value; }
+    }
+    value
+}
+
+fn size(seen: &Requests) -> usize { seen.records.len()/3 }
+
+fn has(seen: &Requests, x: u64) -> bool { opaque_tests::contains(&seen,x,0) }
+
+#[test]
+fn flat_mixed_widths_reserve_the_full_grid_before_trimming() uses alloc {
+    // The byte axis stops after its initial 192 proposals. The 16-bit
+    // axis loses high-edge points, but still reserves each full level.
+    let widths = [8usize,16,32];
+    let limits = [4096usize,5119,5120,6142,6144,10240,14336];
+    let attempts = [2493usize,2493,3515,3515,4539,8627,12723];
+    for i in 0usize..limits.len() {
+        let mut s = bit_probe::start(&widths,limits[i],false);
+        let mut row = [0u64;3];
+        for j in 0usize..attempts[i] {
+            assert bit_probe::next(&mut s,&mut row) == bank::OPEN;
+            assert row[0] < 256 && row[1] < 65536 && row[2] <= 4294967295u64;
+            assert bit_probe::answer(&mut s,Some(false),false);
+        }
+        assert bit_probe::next(&mut s,&mut row) == bank::FOUND;
+    }
+}
+
+#[test]
+fn one_reply_per_request_and_exact_record_shape() uses alloc {
+    let widths = [16usize,64];
+    let mut row = [0u64;2];
+    let mut s = bit_probe::start(&widths,4096,false);
+    assert !bit_probe::answer(&mut s,Some(false),false);
+    assert bit_probe::next(&mut s,&mut row) == bank::OPEN;
+    assert bit_probe::answer(&mut s,Some(true),false);
+    assert !bit_probe::answer(&mut s,Some(true),false);
+    assert bit_probe::next(&mut s,&mut row) == bank::OPEN;
+    assert bit_probe::next(&mut s,&mut row) == bank::INVALID;
+    assert !bit_probe::answer(&mut s,Some(false),false);
+    let mut short = [0u64];
+    let mut fresh = bit_probe::start(&widths,4096,false);
+    assert bit_probe::next(&mut fresh,&mut short) == bank::INVALID;
+    let unsupported = [12usize];
+    let mut invalid = bit_probe::start(&unsupported,4096,false);
+    assert bit_probe::next(&mut invalid,&mut short) == bank::INVALID;
+}
+
+fn bracketed(seen: &Requests, points: &[u64]) {
+    for i in 0usize..points.len() {
+        assert has(&seen,points[i]-1) && has(&seen,points[i]);
+    }
+}
+
+// Store scalar requests as (x,0). Only a cached label without a bit
+// may be revisited in the observed-gap cases.
+fn scalar(width: usize, points: &[u64], limit: usize, absent: Option<u64>) -> Requests uses alloc {
+    let widths = [width];
+    let mut row = [0u64];
+    let mut seen = opaque_tests::observations(&row[0..0]);
+    let mut s = bit_probe::start(&widths,limit,false);
+    let mut attempts = 0usize;
+    while true {
+        let status = bit_probe::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && attempts < limit;
+        attempts += 1;
+        let x = row[0];
+        let missing = absent == Some(x);
+        if !missing || !has(&seen,x) { opaque_tests::record(&mut seen,x,0); }
+        let bit: Option<bool> = if missing { None } else { Some(parity(x,&points)) };
+        assert bit_probe::answer(&mut s,bit,false);
+    }
+    seen
+}
+
+#[test]
+fn one_bit_staggers_flat_cuts_in_opposite_blocks() uses alloc {
+    let widths = [16usize,32,64];
+    let cells = [1209u64,838,1201,846];
+    let parts = [21u64,11,25,7];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-11) as u32);
+        let radius = if step < 256 { 1u64 } else { step/256 };
+        for i in 0usize..cells.len() {
+            let center = cells[i]*step+parts[i]*(step/32);
+            let points = [center-radius,center+radius];
+            let seen = scalar(w,&points,LIMIT,None);
+            bracketed(&seen,&points);
+            assert size(&seen) <= 34816;
+        }
+    }
+}
+
+// Observe each change from both sides on the chosen axis. The flat retry
+// counts all proposals, while the two edge tests require distinct records.
+fn axes(axis: usize, points: &[u64], distinct: bool, sparse: bool) -> usize uses alloc {
+    let widths = [32usize;2];
+    let mut row = [0u64;2];
+    let mut seen = opaque_tests::observations(&row[0..0]);
+    let mut before = [false;4];
+    let mut after = [false;4];
+    let mut attempts = 0usize;
+    let mut s = bit_probe::start(&widths,LIMIT,false);
+    while true {
+        let status = bit_probe::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && attempts < LIMIT;
+        if distinct { opaque_tests::record(&mut seen,row[0],row[1]); }
+        if sparse { assert row[1-axis] != 2; }
+        attempts += 1;
+        let x = row[axis];
+        for i in 0usize..points.len() {
+            if x == points[i]-1 { before[i] = true; }
+            if x == points[i] { after[i] = true; }
+        }
+        assert bit_probe::answer(&mut s,Some(parity(x,&points)),false);
+    }
+    for i in 0usize..points.len() { assert before[i] && after[i]; }
+    attempts
+}
+
+#[test]
+fn one_bit_stops_a_flat_retry_after_two_distinct_brackets() uses alloc {
+    let step = 1u64 << 21;
+    let xs = [201*step+step/4, 201*step+3*step/4, 421*step+10*step/16, 421*step+12*step/16];
+    for axis in 0usize..2 { assert axes(axis,&xs,false,false) < 10000; }
+}
+
+// Each outer equality adds one inner comparison. A matching pair is
+// also an actual label disagreement. A cached row can lack its bit.
+fn nested(width: usize, axis: usize, xs: &[u64], ys: &[u64], absent: Option<u64>,
+          cached_edges: bool) -> Requests uses alloc {
+    let widths = [width,width];
+    let max = u64::MAX >> ((64-width) as u32);
+    let mut row = [0u64;2];
+    let mut seen = opaque_tests::observations(&row[0..0]);
+    let mut found = 0usize;
+    let mut inner = 0usize;
+    let mut s = bit_probe::start(&widths,LIMIT,false);
+    while true {
+        let status = bit_probe::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        opaque_tests::record(&mut seen,row[0],row[1]);
+        let x = row[axis];
+        let y = row[1-axis];
+        let mut bit = false;
+        let mut wrong = false;
+        for i in 0usize..xs.len() {
+            if x < xs[i] || (x == xs[i] && y < ys[i]) { bit = !bit; }
+            if x == xs[i] && y == ys[i] { wrong = true; }
+        }
+        if wrong { found += 1; }
+        let inside = x != max/7 && y != max/7;
+        if inside { inner += 1; }
+        let missing = absent == Some(x) || (cached_edges && inside && (y == 0 || y == max));
+        let response: Option<bool> = if missing { None } else { Some(bit) };
+        assert bit_probe::answer(&mut s,response,wrong);
+    }
+    assert found == xs.len();
+    if xs.len() == 4 {
+        let overhead = if cached_edges { 8usize } else { 4usize };
+        assert inner <= 4*(width+overhead);
+    }
+    seen
+}
+
+#[test]
+fn one_bit_resumes_outer_search_before_refining_a_single_inner_change() uses alloc {
+    let step = 1u64 << 25;
+    let xs = [70*step+13,101*step-7,101*step+11];
+    let ys = [11*step+5,50*step+11,91*step+5];
+    let cached = [0u64,69*step,70*step+step/2];
+    for axis in 0usize..2 {
+        for i in 0usize..3 {
+            let absent: Option<u64> = if i == 0 { None } else { Some(cached[i]) };
+            let seen = nested(32,axis,&xs,&ys,absent,false);
+            assert size(&seen) <= 512;
+        }
+    }
+}
+
+#[test]
+fn one_bit_limits_the_cost_of_a_single_nested_change() uses alloc {
+    let xs = [0x64198221u64];
+    let ys = [0x3476fabeu64];
+    let seen = nested(32,0,&xs,&ys,None,false);
+    assert opaque_tests::contains(&seen,xs[0],ys[0]);
+    assert opaque_tests::contains(&seen,xs[0],ys[0]-1);
+    assert size(&seen) <= 1792;
+}
+
+fn levels(limit: usize, reserve: usize, block: usize) -> usize {
+    if limit <= reserve { return 0; }
+    let count = (limit-reserve)/block;
+    if count < 2 { count } else { 2usize }
+}
+
+#[test]
+fn one_bit_flat_retry_reuses_the_grid_and_respects_remaining_attempts() uses alloc {
+    let widths = [32usize,64];
+    let limits = [511usize,656,1800,4096,5119,5120,6144,10239,10240,14335,14336,LIMIT];
+    for i in 0usize..limits.len() {
+        let limit = limits[i];
+        let mut row = [0u64;2];
+        let mut seen = opaque_tests::observations(&row[0..0]);
+        let mut s = bit_probe::start(&widths,limit,false);
+        while true {
+            let status = bit_probe::next(&mut s,&mut row);
+            if status == bank::FOUND { break; }
+            assert status == bank::OPEN;
+            opaque_tests::record(&mut seen,row[0],row[1]);
+            assert bit_probe::answer(&mut s,Some(false),false);
+        }
+        let base = 2usize*(128+1023);
+        let initial = if limit < base { limit } else { base };
+        let first = levels(limit,4096,1024);
+        let last = levels(limit,6144,4096);
+        assert size(&seen) == initial+first*1024+last*4096;
+    }
+}
+
+#[test]
+fn one_bit_fills_the_word_edges_on_flat_and_boundary_changes() uses alloc {
+    // The first two crossings flip the bit only at five.
+    let points = [5u64,6,0x38123456,4294967295u64-37];
+    for i in 1usize..3 {
+        let seen = scalar(32,&points[0..2*i],LIMIT,None);
+        for x in 4u64..7 { assert has(&seen,x); }
+    }
+}
+
+#[test]
+fn one_bit_resolves_three_edge_changes_before_interior_refinement() uses alloc {
+    let xs = [6u64,9,12];
+    let seen = scalar(32,&xs,LIMIT,None);
+    for x in 0u64..64 { assert has(&seen,x); }
+    assert size(&seen) <= 160;
+}
+
+#[test]
+fn one_bit_bisects_three_visible_changes_without_filling_both_edges() uses alloc {
+    let points = [6u64,19,35, 6,0x24100000,0x29100000];
+    for i in 0usize..2 {
+        let seen = scalar(32,&points[3*i..3*i+3],LIMIT,None);
+        bracketed(&seen,&points[3*i..3*i+3]);
+        assert size(&seen) < 112;
+    }
+}
+
+#[test]
+fn one_bit_skips_flat_edge_fill_when_another_field_changes() uses alloc {
+    let points = [0x64198221u64];
+    for axis in 0usize..2 { assert axes(axis,&points,true,false) <= 210; }
+}
+
+#[test]
+fn one_bit_checks_flat_midpoints_before_filling_edges() uses alloc {
+    let points = [0x24123456u64,0x29123456];
+    for axis in 0usize..2 { assert axes(axis,&points,true,true) <= 2480; }
+}
+
+#[test]
+fn one_bit_bisects_four_inner_guards_from_their_endpoints() uses alloc {
+    let widths = [16usize,32,64];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-3) as u32);
+        let xs = [step+17,3*step+17,5*step+17,7*step+17];
+        let ys = [4*step+3,2*step+3,6*step+3,step+3];
+        for i in 0usize..2 {
+            let seen = nested(w,0,&xs,&ys,None,i == 1);
+            for j in 0usize..4 {
+                assert opaque_tests::contains(&seen,xs[j],ys[j]);
+                assert opaque_tests::contains(&seen,xs[j],ys[j]-1);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_bit_skips_redundant_quarters_between_close_landmarks() uses alloc {
+    let widths = [16usize,32,64];
+    let lanes = [2u64,4];
+    let lows = [348u64,352];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-7) as u32);
+        let unit = step/512;
+        let points = [7*step+3,55*step+5];
+        let seen = scalar(w,&points,LIMIT,None);
+        for block in 0u64..8 {
+            for i in 0usize..lanes.len() {
+                let start = (16*block+lanes[i])*step;
+                let end = (16*block+16-lanes[i])*step;
+                let parts = [lows[i],384u64,410];
+                for j in 0usize..parts.len() {
+                    let expected = parts[j] != 384;
+                    assert has(&seen,start+parts[j]*unit) == expected;
+                    assert has(&seen,end-parts[j]*unit) == expected;
+                }
+            }
+        }
+        assert size(&seen) <= 1768;
+    }
+}
+
+#[test]
+fn one_bit_checks_both_short_edge_offsets_in_reflected_blocks() uses alloc {
+    let widths = [16usize,32,64];
+    let cells = [3u64,12,19,28,35,108,51,60];
+    let parts = [13u64,3,14,2,14,2,13,3];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-7) as u32);
+        let radius = if step < 4096 { 1u64 } else { step/4096 };
+        for i in 0usize..cells.len() {
+            let center = cells[i]*step+parts[i]*(step/16);
+            let xs = [7*step+3,71*step+7,center-radius,center+radius];
+            let seen = scalar(w,&xs,LIMIT,None);
+            bracketed(&seen,&xs);
+            assert size(&seen) <= 1768;
+        }
+    }
+}
+
+#[test]
+fn one_bit_alternates_quarter_splits_across_short_groups() uses alloc {
+    let widths = [16usize,32,64];
+    let lanes = [4u64,20,36,52];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-7) as u32);
+        let points = [7*step+3,55*step+5];
+        let seen = scalar(w,&points,LIMIT,None);
+        let unit = step/512;
+        let from_low = 128*unit+77*unit/4;
+        let from_high = 205*unit-77*unit/4;
+        for block in 0u64..2 {
+            for i in 0usize..lanes.len() {
+                let offset = if i < 2 { from_low } else { from_high };
+                assert has(&seen,(64*block+lanes[i])*step+offset);
+                // Subtract the lane first. The exclusive upper end of
+                // the second block would overflow a 64-bit word.
+                assert has(&seen,(64*block+64-lanes[i])*step-offset);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_bit_subdivides_the_observed_gap_with_label_only_rows() uses alloc {
+    let widths = [16usize,32,64];
+    let cells = [114u64,114,13,13,82,82,82,83,83];
+    let missing = [0u64,476,0,36,0,476,443,0,307];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-7) as u32);
+        let unit = step/512;
+        // Scale before rounding. A missing comparison changes which
+        // endpoints determine the quarter, midpoint or third.
+        let splits = [410*unit+66*unit/4,410*unit+78*unit/4,
+                      102*unit-66*unit/4,102*unit-78*unit/4,
+                      443*unit,449*unit,443*unit,
+                      307*unit+77*unit/3,284*unit+100*unit/3];
+        for i in 0usize..cells.len() {
+            let start = cells[i]*step;
+            let center = start+splits[i];
+            let radius = 4*unit;
+            let xs = [12*step+3,31*step+7,center-radius,center+radius];
+            let cached = start+missing[i]*unit;
+            let absent: Option<u64> = if missing[i] == 0 { None } else { Some(cached) };
+            let seen = scalar(w,&xs,LIMIT,absent);
+            if missing[i] != 0 { assert has(&seen,cached); }
+            assert has(&seen,center);
+            if missing[i] == 443 { assert has(&seen,center-1); }
+            bracketed(&seen,&xs);
+        }
+    }
+}
+
+fn check_pair_budget(width: usize, points: &[u64], max_attempts: usize) uses alloc {
+    let limits = [4096usize,4099,12000,LIMIT];
+    let mut counts = [0usize;4];
+    for i in 0usize..limits.len() {
+        let seen = scalar(width,&points,limits[i],None);
+        bracketed(&seen,&points);
+        counts[i] = size(&seen);
+        assert counts[i] <= limits[i] && counts[i] <= max_attempts;
+    }
+    assert counts[1] == counts[0]+3;
+    if max_attempts > 4096 { assert counts[3] > 4096; }
+    else {
+        // 352 optional landmarks and up to 160 additional gap splits.
+        assert counts[3] >= counts[0]+504 && counts[3] <= counts[0]+512;
+    }
+    assert (counts[2] == counts[3]) == (max_attempts <= 12000);
+}
+
+#[test]
+fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() uses alloc {
+    let wide = [0x28123456u64,0x93abcdef];
+    let short = [0x2812u64,0x93ab];
+    check_pair_budget(32,&wide,1656);
+    check_pair_budget(16,&short,1624);
+}
+
+#[test]
+fn one_bit_cancelled_pair_keeps_the_bisection_reserve() uses alloc {
+    let points = [0x28123456u64,0x29abcdef];
+    check_pair_budget(32,&points,34816);
+}
+
+#[test]
+fn one_bit_fine_grid_uses_distinct_cuts_on_short_words() uses alloc {
+    let first = [0x2812u64,0x29ab];
+    let second = [0x2812u64,0x2895];
+    check_pair_budget(16,&first,34816);
+    check_pair_budget(16,&second,34816);
+    let last = [0x2807u64,0x280b];
+    let seen = scalar(16,&last,LIMIT,None);
+    assert has(&seen,0x2807) && has(&seen,0x280b) && size(&seen) <= 34816;
+}

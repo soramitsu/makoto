@@ -1,0 +1,196 @@
+// Project the two loops of the generated kernel.mkt::skip. As in runread,
+// shape binds every numbered _skip token in the translation unit to Xskip.
+// Check the prototype, definition and record layout before emitting rules.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::eat;
+use cpattern::number;
+use cpattern::shape;
+use cpattern::keep;
+use cpattern::line;
+use cpattern::once;
+use cpattern::mentions;
+use cpattern::hygiene;
+
+struct Skip {
+    more: bool, semi: usize, inner: bool, lf: usize, step: usize,
+    white: [usize;4], next: usize,
+}
+fn limit(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<bool> {
+    if eat(&s,&mut p,&mut n,b"<") { return Some(true); }
+    if eat(&s,&mut p,&mut n,b"<=") { return Some(false); }
+    None
+}
+fn constant(s: &[u8], p: &mut Scan, max: usize) -> Option<usize> {
+    let k = number(&s,&mut p,b"ULL")?;
+    if k > max { return None; }
+    Some(k)
+}
+fn comment(s: &[u8], p: &mut Scan, n: &mut Names, g: &mut Skip) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rreader prior_v_p = *v_p; { m_bool entered = 0; m_z previous = {0}; for (;;) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D1 = v_p->field_cursor; m_usize D2 = v_s.len; m_bool D3 = (m_int)T1") {
+        return None;
+    }
+    g.more = limit(&s,&mut p,&mut n)?;
+    if !eat(&s,&mut p,&mut n,b"(m_int)T2; if (!T3) break; m_usize D4 = v_p->field_cursor; m_u8 D5 = get(v_s,T4);")
+        || !eat(&s,&mut p,&mut n,b"m_u8 v_v = T5; m_u8 D6 = v_v; m_u8 D7 =") { return None; }
+    g.semi = constant(&s,&mut p,255)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D8 = (m_int)T6==(m_int)T7; if (T8) {")
+        || !eat(&s,&mut p,&mut n,b"{ m_bool entered = 0; m_z previous = {0}; for (;;) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D9 = v_p->field_cursor; m_usize D10 = v_s.len; m_bool D11 = (m_int)T9") {
+        return None;
+    }
+    g.inner = limit(&s,&mut p,&mut n)?;
+    if !eat(&s,&mut p,&mut n,b"(m_int)T10; m_bool D12 = T11; if (T12) { m_usize D13 = v_p->field_cursor;")
+        || !eat(&s,&mut p,&mut n,b"m_u8 D14 = get(v_s,T13); m_u8 D15 =") { return None; }
+    g.lf = constant(&s,&mut p,255)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D16 = (m_int)T14!=(m_int)T15; T12 = T16; } if (!T12) break;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D17 = v_p->field_cursor; m_usize D18 =") { return None; }
+    g.step = constant(&s,&mut p,6)?;
+    if !eat(&s,&mut p,&mut n,b"; v_p->field_cursor = add(T17,T18,UINT64_MAX); } } } else {") { return None; }
+    Some(())
+}
+fn blanks(s: &[u8], p: &mut Scan, n: &mut Names, g: &mut Skip) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_u8 D19 = v_v; m_u8 D20 =") { return None; }
+    let first = constant(&s,&mut p,255)?;
+    g.white[0] = first;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D21 = (m_int)T19==(m_int)T20; m_bool D22 = T21; if (!T22) { m_u8 D23 = v_v; m_u8 D24 =") {
+        return None;
+    }
+    let second = constant(&s,&mut p,255)?;
+    g.white[1] = second;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D25 = (m_int)T23==(m_int)T24; T22 = T25; } m_bool D26 = T22;")
+        || !eat(&s,&mut p,&mut n,b"if (!T26) { m_u8 D27 = v_v; m_u8 D28 =") { return None; }
+    let third = constant(&s,&mut p,255)?;
+    g.white[2] = third;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D29 = (m_int)T27==(m_int)T28; T26 = T29; } m_bool D30 = T26;")
+        || !eat(&s,&mut p,&mut n,b"if (!T30) { m_u8 D31 = v_v; m_u8 D32 =") { return None; }
+    let fourth = constant(&s,&mut p,255)?;
+    g.white[3] = fourth;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D33 = (m_int)T31==(m_int)T32; T30 = T33; } if (T30) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D34 = v_p->field_cursor; m_usize D35 =") { return None; }
+    g.next = constant(&s,&mut p,6)?;
+    if !eat(&s,&mut p,&mut n,b"; v_p->field_cursor = add(T34,T35,UINT64_MAX); } else { break; } } } } }") {
+        return None;
+    }
+    Some(())
+}
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint8_t m_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_u128 mag; m_bool neg; const zstore *big; } m_z;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { const m_u8 *data; m_usize len; } m_slice;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_usize *data; m_usize len,cap; } m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize field_cursor; m_slots field_names; m_usize field_used; m_usize field_globals; m_usize field_declarations; m_usize field_proofs; m_usize field_checks; m_usize field_offset; m_usize field_limit;} Rreader;")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    once(&s,&mut n,&mut a,b"static m_u8 get(m_slice s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 add(m_u64 a,m_u64 b,m_u64 max){check(b<=max && a<=max-b);return a+b;}")?;
+    Some(())
+}
+fn read(s: &[u8], g: &mut Skip) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    let proto = once(&s,&mut n,&mut a,b"void Xskip(m_slice v_s,Rreader *v_p);")?;
+    let body = once(&s,&mut n,&mut a,b"void Xskip(m_slice v_s,Rreader *v_p){")?;
+    if proto >= body || mentions(&s,n.at[244],n.end[244])? != 2 { return None; }
+    let mut p = Scan { at: body };
+    comment(&s,&mut p,&mut n,&mut g)?;
+    blanks(&s,&mut p,&mut n,&mut g)?;
+    runtime(&s,&mut n,&mut a)?;
+    for k in 0usize..a.count { if a.to[k] > body { return None; } }
+    keep(&mut a,body,p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+// Match the numeric spelling used by lexread. Each value comes from
+// the C literal and is independent of the source's token predicates.
+fn numeral(x: usize) uses io {
+    let mut k = x;
+    let mut count = 0usize;
+    while k > 0 {
+        if k >= 64 { print_str("(BlP64 "); k -= 64; }
+        else if k >= 8 { print_str("(BlP8 "); k -= 8; }
+        else { print_str("(BiS "); k -= 1; }
+        count += 1;
+    }
+    print_str("BiZ");
+    for i in 0usize..count { print_str(")"); }
+}
+fn compare(strict: bool) uses io {
+    if strict { print_str("BiLt)\n"); } else { print_str("BiLe)\n"); }
+}
+fn increment(k: usize) uses io {
+    if k == 1 { print_str("BiS)\n"); }
+    else {
+        print_str("(fn i BiI ");
+        for j in 0usize..k { print_str("(BiS "); }
+        print_str("i");
+        for j in 0usize..k { print_str(")"); }
+        print_str("))\n");
+    }
+}
+fn emit(g: &Skip) uses io {
+    print_str("(def DgMore (-> BiI BiI Prop) "); compare(g.more);
+    print_str("(def DgSemi BiI "); numeral(g.semi); print_str(")\n");
+    print_str("(def DgInner (-> BiI BiI Prop) "); compare(g.inner);
+    print_str("(def DgLF BiI "); numeral(g.lf); print_str(")\n");
+    print_str("(def DgStep (-> BiI BiI) "); increment(g.step);
+    print_str("(def DgWhite (-> BiI Prop) (fn v BiI ");
+    for i in 0usize..4 {
+        if i < 3 { print_str("(Or "); }
+        print_str("(BiEq v "); numeral(g.white[i]); print_str(") ");
+    }
+    print_str(")))))\n(def DgNext (-> BiI BiI) "); increment(g.next);
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut g = Skip { more: false, semi: 0, inner: false, lf: 0, step: 0, white: [0usize;4], next: 0 };
+    if read(&s,&mut g) == None { return 1; }
+    emit(&g);
+    0
+}
+
+#[test]
+fn guards() {
+    let mut p = Scan { at: 0 };
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    assert limit(b"<",&mut p,&mut n) == Some(true);
+    p.at = 0;
+    assert limit(b"<=",&mut p,&mut n) == Some(false);
+    p.at = 0;
+    assert limit(b"<<",&mut p,&mut n) == None;
+    p.at = 0;
+    assert constant(b"255ULL",&mut p,255) == Some(255usize);
+    p.at = 0;
+    assert constant(b"256ULL",&mut p,255) == None;
+    p.at = 0;
+    assert constant(b"010ULL",&mut p,255) == None;
+}
+#[test]
+fn identity() {
+    let s = b"void f_23_skip(m_slice v_s,m_record_45 *v_p); f_24_skip f_23_skip m_record_45 m_record_67";
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut p = Scan { at: 0 };
+    assert eat(&s,&mut p,&mut n,b"void Xskip(m_slice v_s,Rreader *v_p);");
+    assert !eat(&s,&mut p,&mut n,b"Xskip");
+    assert eat(&s,&mut p,&mut n,b"f_24_skip Xskip Rreader");
+    assert !eat(&s,&mut p,&mut n,b"Rreader");
+}

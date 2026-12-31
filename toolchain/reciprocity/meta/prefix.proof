@@ -1,0 +1,125 @@
+; The two declaration sections. Only the active prefix of the reader
+; matters. In particular, the body starts with the table returned by
+; parsing the type, including any stale writes under its binders.
+(type PyCodec (-> MsState PtRead))
+(def PyParse (-> ByteStream BiI PyCodec PaNode MsState PtTree)
+  (fn s ByteStream z BiI atom PyCodec node PaNode S MsState
+    (PtCall s z PlSmallBind PkSmallBuiltin (atom S) node)))
+(def PyReturn (-> ByteStream PyCodec PaNode BdReturn)
+  (fn s ByteStream atom PyCodec node PaNode i BiI j BiI x MsWord
+    (Pi g Prop (-> (Pi z BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+      (-> (PyParse s z atom node S BiZ BiZ i j A size S x B used U) g)) g))))
+(def PyHistory (-> PlTable BiI MdNames Prop)
+  (fn A PlTable size BiI N MdNames (Pi g Prop
+    (-> (Pi H PlStack (-> (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty) g)) g))))
+(def PyInstall (-> PlTable BiI ByteStream BiI BiI MsWord Prop PlTable)
+  (fn C PlTable used BiI s ByteStream b BiI c BiI value MsWord role Prop
+    (PlWrite C used (PlSmallGlobal s (PyLo b c) (PyHi b c) value role))))
+(def PyRaw (-> ByteStream BiI PyCodec PaNode MdName BiI BiI PlTable BiI MsState PlTable BiI
+               MsState MdName BiI BiI MsWord MsWord MsState MsState Prop)
+  (fn s ByteStream z BiI atom PyCodec node PaNode tag MdName u BiI v BiI A PlTable size BiI S MsState
+      C PlTable used BiI w MsState n MdName b BiI c BiI a MsWord x MsWord U MsState V MsState
+    (Pi g Prop (-> (Pi i BiI j BiI h BiI k BiI L PlStack e BiI f BiI B PlTable mid BiI
+      (-> (BlSkip s z u i) (BiNe i z) (BlAccept s z i PyOpen j)
+          (BlWord s z j h k) (BnSlice s h k tag)
+          (BlWord s z k b c) (BnSlice s b c n) (Not (PkSmallBuiltin n))
+          (PlRows A size L) (PlGlobal L s b c McZero False False False)
+          (PyParse s z atom node S PyDepth PyMode c e A size S a B mid U)
+          (PyParse s z atom node V PyBodyDepth PyBodyMode e f B mid V x C used w)
+          (BlAccept s z f PyClose v) g)) g))))
+(def PyForm (-> ByteStream BiI PyCodec PaNode MdName BcOp)
+  (fn s ByteStream z BiI atom PyCodec node PaNode tag MdName
+    (let R (PyReturn s atom node) (BdForm s z R tag (BdTerm s z R)))))
+(def PyResult (-> ByteStream BiI PyCodec PaNode MdName BiI BiI MdNames PlTable BiI
+                  MdName BiI BiI MsWord MsWord Prop)
+  (fn s ByteStream z BiI atom PyCodec node PaNode tag MdName u BiI v BiI N MdNames
+      C PlTable used BiI n MdName b BiI c BiI a MsWord x MsWord
+    (Pi g Prop (-> (-> (PyForm s z atom node tag u v n a x) (MnFree N n)
+      (Pi value MsWord role Prop
+        (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role))) g) g))))
+
+(thm PyTerm
+  (-> BiInj (Pi s ByteStream z BiI atom PyCodec node PaNode i BiI j BiI
+      A PlTable size BiI S MsState x MsWord B PlTable used BiI U MsState
+    (-> (PyParse s z atom node S BiZ BiZ i j A size S x B used U)
+        (PtFrame A size B used (BdTerm s z (PyReturn s atom node) i j x)))))
+  (fn inj BiInj s ByteStream z BiI atom PyCodec node PaNode i BiI j BiI
+      A PlTable size BiI S MsState x MsWord B PlTable used BiI U MsState
+      run (PyParse s z atom node S BiZ BiZ i j A size S x B used U)
+    (let R (PyReturn s atom node)
+      (PtRetain A size B used (BpParse s z i j) (BdTerm s z R i j x)
+        (PtCursorFrame inj s z PlSmallBind PkSmallBuiltin (atom S) node BiZ BiZ i j A size S x B used U run)
+        (fn term (BpParse s z i j)
+          (pair (BpParse s z i j) (R i j x) term
+            (fn g Prop give (Pi k BiI D PlTable u BiI P MsState E PlTable v BiI Q MsState
+                  (-> (PyParse s k atom node P BiZ BiZ i j D u P x E v Q) g))
+              (give z A size S B used U run))))))))
+
+(thm PyMiss
+  (-> BiInj BiSep BiKeys (Pi A PlTable size BiI H PlStack N MdNames L PlStack
+      s ByteStream b BiI c BiI n MdName
+    (-> (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty) (PlRows A size L)
+        (BiNat b) (BnSlice s b c n) (PlGlobal L s b c McZero False False False)
+        (MnFree N n))))
+  (fn inj BiInj sep BiSep keys BiKeys A PlTable size BiI H PlStack N MdNames L PlStack
+      s ByteStream b BiI c BiI n MdName packed (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+      rows (PlRows A size L) nat (BiNat b) bytes (BnSlice s b c n)
+      raw (PlGlobal L s b c McZero False False False)
+    (right (PlAbsent PaEmpty n) (MnFree N n)
+      (PlFallback H N PaEmpty s b c n McZero False False False (PqPacked inj sep keys A size H N packed)
+        nat bytes (PtUnique inj sep PlSmallGlobal PlSmallBind A size H N PaEmpty L packed rows
+          (fn stack PlStack (PlGlobal stack s b c McZero False False False)) raw)))))
+(thm PySave
+  (Pi A PlTable size BiI H PlStack N MdNames C PlTable used BiI s ByteStream b BiI c BiI
+      n MdName value MsWord role Prop
+    (-> (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+        (BiEq size used) (PlUpdates size A C) (BiNat b) (BnSlice s b c n)
+        (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role))))
+  (fn A PlTable size BiI H PlStack N MdNames C PlTable used BiI s ByteStream b BiI c BiI
+      n MdName value MsWord role Prop packed (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+      eq (BiEq size used) write (PlUpdates size A C) nat (BiNat b) name (BnSlice s b c n)
+      g Prop give (Pi J PlStack
+        (-> (PzPacked PlSmallGlobal PlSmallBind (PyInstall C used s b c value role)
+              (PyNext used) J (MdNew N n value role) PaEmpty) g))
+    (give (PlSmallGlobal s b c value role H)
+      (PtDeclare PlSmallGlobal PlSmallBind C used H N s b c n value role
+        (eq (fn k BiI (PzPacked PlSmallGlobal PlSmallBind C k H N PaEmpty))
+            (PtStale PlSmallGlobal PlSmallBind A size H N PaEmpty C packed write)) nat name))))
+(thm PyRead
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI atom PyCodec node PaNode tag MdName u BiI v BiI
+      A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+      a MsWord x MsWord U MsState V MsState N MdNames
+    (-> (BiNat z) (PyHistory A size N)
+        (PyRaw s z atom node tag u v A size S C used w n b c a x U V)
+        (PyResult s z atom node tag u v N C used n b c a x))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI atom PyCodec node PaNode tag MdName u BiI v BiI
+      A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+      a MsWord x MsWord U MsState V MsState N MdNames nz (BiNat z) begin (PyHistory A size N)
+      raw (PyRaw s z atom node tag u v A size S C used w n b c a x U V)
+      g Prop give (-> (PyForm s z atom node tag u v n a x) (MnFree N n)
+        (Pi value MsWord role Prop
+          (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role))) g)
+    (begin g (fn H PlStack packed (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+    (raw g (fn i BiI j BiI h BiI k BiI L PlStack e BiI f BiI B PlTable mid BiI
+        skip (BlSkip s z u i) more (BiNe i z) open (BlAccept s z i PyOpen j)
+        first (BlWord s z j h k) kind (BnSlice s h k tag)
+        second (BlWord s z k b c) name (BnSlice s b c n) reserved (Not (PkSmallBuiltin n))
+        rows (PlRows A size L) miss (PlGlobal L s b c McZero False False False)
+        typeRun (PyParse s z atom node S PyDepth PyMode c e A size S a B mid U)
+        bodyRun (PyParse s z atom node V PyBodyDepth PyBodyMode e f B mid V x C used w)
+        close (BlAccept s z f PyClose v)
+      (let R (PyReturn s atom node) (let nat (PtOffset inj sep s z k b c nz second)
+      (PtCompose A size B mid C used (BdTerm s z R c e a) (BdTerm s z R e f x)
+        (PyForm s z atom node tag u v n a x)
+        (PyTerm inj s z atom node c e A size S a B mid U typeRun)
+        (PyTerm inj s z atom node e f B mid V x C used w bodyRun)
+        (fn ty (BdTerm s z R c e a) body (BdTerm s z R e f x)
+            p Prop put (Pi i1 BiI j1 BiI h1 BiI k1 BiI b1 BiI c1 BiI e1 BiI f1 BiI
+              (-> (BlSkip s z u i1) (BiNe i1 z) (BlAccept s z i1 BlOpen j1)
+                (BlWord s z j1 h1 k1) (BnSlice s h1 k1 tag)
+                (BlWord s z k1 b1 c1) (BnSlice s b1 c1 n)
+                (BdTerm s z R c1 e1 a) (BdTerm s z R e1 f1 x) (BlAccept s z f1 BlClose v) p))
+          (put i j h k b c e f skip more open first kind second name ty body close))
+        g (fn eq (BiEq size used) writes (PlUpdates size A C) form (PyForm s z atom node tag u v n a x)
+          (give form (PyMiss inj sep keys A size H N L s b c n packed rows nat name miss)
+            (fn value MsWord role Prop (PySave A size H N C used s b c n value role packed eq writes nat name)))))))))))))

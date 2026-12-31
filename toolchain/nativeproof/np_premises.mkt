@@ -1,0 +1,215 @@
+// Keep the premises of a large context that bear on the claim. A
+// counterexample of all premises satisfies any selection of them.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::get;
+use np_map::pop;
+use np_map::sort;
+use np_term::NO_SLOT;
+use np_term::is_op;
+use np_term::left;
+use np_term::slot;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::INT;
+use ob_term::LIST;
+use ob_term::NAT;
+use ob_term::NONE;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+const MAX_INPUT: usize = 4096;
+const MAX_VISITS: usize = 131072;
+const MAX_TERM: usize = 512;
+const BATCH: usize = 8;
+
+struct Uses {
+    // Positions of the goal variables of each premise, and where each list
+    // starts and ends. A start above its end stands for no answer.
+    cells: Vec<u64>,
+    from: Vec<u64>,
+    to: Vec<u64>,
+    left: usize,
+}
+
+// Append the positions of the goal variables of a term in ascending order.
+// Without an answer nothing is appended.
+fn dependencies(u: &mut Uses, a: u64, outer: &Table, t: &Terms) -> bool uses alloc {
+    let mut stack: Vec<u64> = vec_new();
+    let mut found: Vec<u64> = vec_new();
+    let mut left = MAX_TERM;
+    push(&mut stack,a);
+    while stack.len() > 0 {
+        let x = pop(&mut stack);
+        if left == 0 || u.left == 0 { return false; }
+        left -= 1;
+        u.left -= 1;
+        let k = kind(&t,x);
+        if k == VAR { let at = get(&outer,arg(&t,x,0)); if at != 0 { push(&mut found,at-1); } }
+        let n = count(&t,x);
+        let mut i = 0usize;
+        while slot(k,n,i) != NO_SLOT {
+            if i > left { return false; }
+            push(&mut stack,arg(&t,x,slot(k,n,i)));
+            i += 1;
+        }
+        if stack.len() > left { return false; }
+    }
+    sort(&mut found);
+    for i in 0usize..found.len() { if i == 0 || found[i] != found[i-1] { push(&mut u.cells,found[i]); } }
+    true
+}
+
+pub fn focus(g: &mut Goal, t: &mut Terms) -> bool uses alloc { select(&mut g,128,40,&mut t) }
+
+// With more than `trigger` premises keep at most `most` of them.
+pub fn select(g: &mut Goal, trigger: usize, most: usize, t: &mut Terms) -> bool uses alloc {
+    let n = g.hyps.len();
+    if n <= trigger { return true; }
+    let binders = g.binders.len()/BIND;
+    if n > MAX_INPUT || binders > MAX_INPUT { return fail(&mut g,b"native proof limit: large premise context",&mut t); }
+    let outer = outer_table(&g);
+    let mut u = Uses { cells: vec_new(), from: vec_new(), to: vec_new(), left: MAX_VISITS };
+    let mut relevant: Vec<u64> = vec_new();
+    let mut keep: Vec<u64> = vec_new();
+    for i in 0usize..binders { push(&mut relevant,0); }
+    for i in 0usize..n { push(&mut keep,0); push(&mut u.from,1); push(&mut u.to,0); }
+    let initial = dependencies(&mut u,g.claim,&outer,&t);
+    for i in 0usize..u.cells.len() { relevant[u.cells[i] as usize] = 1; }
+    let mut i = n;
+    while i > 0 && u.left > 0 {
+        i -= 1;
+        let start = u.cells.len() as u64;
+        if dependencies(&mut u,g.hyps[i],&outer,&t) { u.from[i] = start; u.to[i] = u.cells.len() as u64; }
+    }
+    let mut kept = 0usize;
+    while kept < most {
+        // One number orders the candidates: first a premise that decides the
+        // claim, then a definition of a relevant variable, then the most
+        // shared and the fewest variables, then the last premise.
+        let mut candidates: Vec<u64> = vec_new();
+        for j in 0usize..n {
+            if keep[j] == 1 || u.from[j] > u.to[j] { continue; }
+            let h = g.hyps[j];
+            let direct = kind(&t,h) == FALSE || (initial && h == g.claim);
+            let mut overlap = 0u64;
+            for k in (u.from[j] as usize)..(u.to[j] as usize) { overlap += relevant[u.cells[k] as usize]; }
+            if !direct && overlap == 0 { continue; }
+            let mut defining = false;
+            if is_op(&t,h,EQ) {
+                let x = left(&t,h);
+                if kind(&t,x) == VAR { let at = get(&outer,arg(&t,x,0)) as usize; if at != 0 { defining = relevant[at-1] == 1; } }
+            }
+            let mut key = if direct { 0u64 } else { 1u64 };
+            key = key*2+(if defining { 0u64 } else { 1u64 });
+            key = key*8192+(8191-overlap);
+            key = key*8192+(u.to[j]-u.from[j]);
+            key = key*8192+(8191-(j as u64));
+            push(&mut candidates,key);
+        }
+        if candidates.len() == 0 { break; }
+        sort(&mut candidates);
+        let batch = if most-kept < BATCH { most-kept } else { BATCH };
+        for j in 0usize..candidates.len() {
+            if j == batch { break; }
+            let at = (8191-candidates[j]%8192) as usize;
+            keep[at] = 1;
+            kept += 1;
+            for k in (u.from[at] as usize)..(u.to[at] as usize) { relevant[u.cells[k] as usize] = 1; }
+        }
+    }
+    let mut hyps: Vec<u64> = vec_new();
+    for j in 0usize..n { if keep[j] == 1 { push(&mut hyps,g.hyps[j]); } }
+    g.hyps = hyps;
+    true
+}
+
+// ---- The part of a context that is connected to the claim ------------------------
+
+// Whether a term is a value, given the variables that have one.
+fn literal(a: u64, outer: &Table, pure: &[u64], left: &mut usize, t: &Terms) -> bool {
+    if left == 0 { return false; }
+    left -= 1;
+    let k = kind(&t,a);
+    if k == INT || k == NAT || k == BTRUE || k == BFALSE || k == TRUE || k == FALSE || k == UNIT || k == CTOR || k == NONE { return true; }
+    if k == VAR { let at = get(&outer,arg(&t,a,0)) as usize; return at != 0 && pure[at-1] != 0; }
+    if k == APP {
+        let f = np_term::constant(&t,arg(&t,a,0));
+        if f != np_term::F_SOME && f != np_term::F_REPLICATE { return false; }
+    } else if k != LIST && k != STRUCT { return false; }
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,count(&t,a),i) != NO_SLOT {
+        if !literal(arg(&t,a,slot(k,count(&t,a),i)),&outer,&pure,&mut left,&t) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Drop the premises that share no variable with the claim, directly or
+// through other premises. A variable with a known value connects nothing.
+pub fn slice(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = outer_table(&g);
+    let binders = g.binders.len()/BIND;
+    let n = g.hyps.len();
+    if binders > MAX_INPUT || n > MAX_INPUT { return fail(&mut g,b"native proof limit: context component",&mut t); }
+    let mut pure: Vec<u64> = vec_new();
+    let mut required: Vec<u64> = vec_new();
+    let mut keep: Vec<u64> = vec_new();
+    for i in 0usize..binders { push(&mut pure,0); push(&mut required,0); }
+    for i in 0usize..n {
+        push(&mut keep,0);
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        if kind(&t,x) != VAR { continue; }
+        let at = get(&outer,arg(&t,x,0)) as usize;
+        let mut room = 256usize;
+        if at != 0 && literal(np_term::right(&t,h),&outer,&pure,&mut room,&t) { pure[at-1] = 1; keep[i] = 1; }
+    }
+    let mut u = Uses { cells: vec_new(), from: vec_new(), to: vec_new(), left: 1000000 };
+    if !dependencies(&mut u,g.claim,&outer,&t) { return fail(&mut g,b"uninspectable component conclusion",&mut t); }
+    for i in 0usize..u.cells.len() { required[u.cells[i] as usize] = 1; }
+    for i in 0usize..n {
+        let start = u.cells.len() as u64;
+        if dependencies(&mut u,g.hyps[i],&outer,&t) { push(&mut u.from,start); push(&mut u.to,u.cells.len() as u64); }
+        else { push(&mut u.from,1); push(&mut u.to,0); }
+    }
+    for pass in 0usize..64 {
+        let mut changed = false;
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            if keep[i] == 1 || u.from[i] > u.to[i] { continue; }
+            let mut connected = false;
+            for k in (u.from[i] as usize)..(u.to[i] as usize) {
+                let v = u.cells[k] as usize;
+                if required[v] == 1 && pure[v] == 0 { connected = true; }
+            }
+            if !connected { continue; }
+            keep[i] = 1;
+            for k in (u.from[i] as usize)..(u.to[i] as usize) {
+                let v = u.cells[k] as usize;
+                if required[v] == 0 { required[v] = 1; changed = true; }
+            }
+        }
+        if !changed { break; }
+    }
+    let mut hyps: Vec<u64> = vec_new();
+    for i in 0usize..n { if keep[i] == 1 { push(&mut hyps,g.hyps[i]); } }
+    g.hyps = hyps;
+    true
+}

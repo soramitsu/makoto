@@ -1,0 +1,196 @@
+// Train eight-hop graph models and measure iterative byte-tree inference.
+mod real;
+mod data;
+mod readout;
+mod affine;
+mod attributes;
+mod attribute_checks;
+mod beam;
+mod scalar;
+mod scalar_checks;
+mod fold;
+mod timing;
+
+const HOPS: usize = 8;
+
+// Eight edges lead to the root. Every later vertex has just a self-loop.
+fn path(graphs: &mut Vec<u64>, n: usize, first: u64, offset: u64, edge: usize) uses alloc {
+    assert vec_try_reserve(&mut graphs, 4 + n + 2*(n-1));
+    vec_push(&mut graphs, n as u64);
+    vec_push(&mut graphs, (n-1) as u64);
+    vec_push(&mut graphs, HOPS as u64);
+    vec_push(&mut graphs, 0u64);
+    vec_push(&mut graphs, first);
+    for i in 1usize..n { vec_push(&mut graphs, 0u64); }
+    for i in 0usize..HOPS {
+        vec_push(&mut graphs, (i + 65536*(i+1)) as u64);
+        let value = if i == edge { offset } else { 0u64 };
+        vec_push(&mut graphs, value);
+    }
+    for i in 9usize..n {
+        vec_push(&mut graphs, (i*65537) as u64);
+        vec_push(&mut graphs, 0u64);
+    }
+}
+
+fn same_models(a: &[u64], b: &[u64]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { assert a[i] == b[i]; }
+}
+
+fn sparse(n: usize) -> Option<()> uses alloc, time, io {
+    let mut graphs: Vec<u64> = vec_new();
+    for i in 0usize..48 {
+        let label = graphs.len()+3;
+        let value = (5*i) as u64;
+        path(&mut graphs, n, value, 0, 0);
+        graphs[label] = value;
+    }
+    let models = scalar::fit(&graphs, HOPS)?;
+    let mut times = [0u64;9];
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let actual = scalar::fit(&graphs, HOPS)?;
+        timing::record(&mut times, i, start);
+        same_models(&actual, &models);
+    }
+    print_str("Fit 48 eight-hop graphs of ");
+    print_uint(n as u64);
+    print_str(" vertices");
+    timing::finish(36 + timing::digits(n as u64), 44, times[4]);
+    assert models.len() >= scalar::WORDS && models.len()%scalar::WORDS == 0;
+    let last = models.len()-scalar::WORDS;
+    assert models[last] == HOPS as u64;
+    let mut at = 0usize;
+    for i in 0usize..48 {
+        let end = at + data::length(&graphs, at);
+        graphs[at+3] = 0;
+        let y = scalar::predict(&graphs[at..end], &models[last..models.len()])?;
+        assert y == (5*i) as u8;
+        at = end;
+    }
+    assert at == graphs.len();
+    Some(())
+}
+
+// Two feature bytes at the first vertex and two more at one edge.
+// The expected value uses the original channels directly.
+fn attributed(graphs: &mut Vec<u64>, i: usize) -> u8 uses alloc {
+    let a = 40 + (7*i)%41;
+    let b = (11*i)%30;
+    let c = (13*i)%21;
+    let d = (17*i)%31;
+    path(&mut graphs, 9, (a + 256*b) as u64, (c + 256*d) as u64, i%HOPS);
+    (a + 2*b + 2*c - d) as u8
+}
+
+fn channels() -> Option<()> uses alloc, time, io {
+    let mut graphs: Vec<u64> = vec_new();
+    for i in 0usize..48 {
+        let label = graphs.len()+3;
+        let y = attributed(&mut graphs, i);
+        graphs[label] = y as u64;
+    }
+    let models = attributes::fit(&graphs, 2, 2, HOPS)?;
+    let mut times = [0u64;9];
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let actual = attributes::fit(&graphs, 2, 2, HOPS)?;
+        timing::record(&mut times, i, start);
+        same_models(&actual, &models);
+    }
+    print_str("Fit 48 eight-hop graphs with attributes");
+    timing::finish(39, 44, times[4]);
+    assert models.len() == HOPS*attributes::WORDS && models[models.len()-1] == HOPS as u64;
+    let last = models.len()-attributes::WORDS;
+    for i in 48usize..128 {
+        let mut g: Vec<u64> = vec_new();
+        let y = attributed(&mut g, i);
+        assert attributes::predict(&g, &models[last..models.len()]) == Some(y);
+    }
+    Some(())
+}
+
+fn rule() -> Option<Vec<u64>> uses alloc {
+    let none = u64::MAX;
+    let nodes = [
+        4u64,none,none, 13,none,none, 7,none,none,
+        2,0,none, 5,none,1, 9,1,none, 18,none,2,
+        3,2,0, 241,1,0
+    ];
+    let labels = [4u8,13,7,6,18,22,25,14,255];
+    fold::fit(&nodes, &labels)
+}
+
+fn linked() -> Option<()> uses alloc, time, io {
+    let model = rule()?;
+    let mut nodes: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut nodes, 3*262144);
+    for i in 0usize..262144 {
+        let value = if i == 0 { 137u64 } else { 0u64 };
+        let left = if i != 0 && i%2 == 0 { (i-1) as u64 } else { u64::MAX };
+        let right = if i%2 == 1 { (i-1) as u64 } else { u64::MAX };
+        vec_push(&mut nodes, value);
+        vec_push(&mut nodes, left);
+        vec_push(&mut nodes, right);
+    }
+    let scores = fold::predict(&nodes, &model)?;
+    let mut times = [0u64;9];
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let actual = fold::predict(&nodes, &model)?;
+        timing::record(&mut times, i, start);
+        assert actual.len() == scores.len();
+        for j in 0usize..actual.len() { assert actual[j] == scores[j]; }
+    }
+    print_str("Predict 262144 linked tree nodes");
+    timing::finish(32, 44, times[4]);
+    assert scores.len() == 262144;
+    for i in 0usize..scores.len() { assert scores[i] == 137; }
+    Some(())
+}
+
+fn main() uses alloc, time, io {
+    assert sparse(9) == Some(());
+    assert sparse(1024) == Some(());
+    assert sparse(4096) == Some(());
+    assert channels() == Some(());
+    assert linked() == Some(());
+}
+
+fn clipped() -> Option<()> uses alloc {
+    let model = rule()?;
+    let mut nodes: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut nodes, 3*10001);
+    for i in 0usize..10001 {
+        let value = if i == 0 { 0u64 } else { 1u64 };
+        let left = if i == 0 { u64::MAX } else { (i-1) as u64 };
+        vec_push(&mut nodes, value);
+        vec_push(&mut nodes, left);
+        vec_push(&mut nodes, u64::MAX);
+    }
+    let scores = fold::predict(&nodes, &model)?;
+    assert scores.len() == 10001;
+    for i in 0usize..scores.len() {
+        let expected = if i < 255 { i as u8 } else { 255u8 };
+        assert scores[i] == expected;
+    }
+    Some(())
+}
+
+#[test]
+fn extrapolate_clipped_sum() uses alloc {
+    assert clipped() == Some(());
+}
+
+#[test]
+fn path_layout() uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    path(&mut graphs, 10, 45, 0, 0);
+    assert data::valid(&graphs, 1, 0) && graphs[2] == 8 && graphs[4] == 45;
+    assert graphs[28] == 7 + 8*65536 && graphs[30] == 9*65537;
+    let mut test: Vec<u64> = vec_new();
+    assert attributed(&mut test, 51) == 105;
+    assert data::valid(&test, 2, 2) && test[3] == 0 && test[4] == 5445;
+    assert test[19] == 3 + 4*65536 && test[20] == 7692;
+}

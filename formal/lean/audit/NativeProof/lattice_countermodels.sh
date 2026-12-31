@@ -12,7 +12,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-countermodels.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 root=$kit/libraries/module_lattice
-pin=selfhost/source-pinned/observed_lattice.pin
+pin=toolchain/source-pinned/observed_lattice.pin
 "$derive" export-model-v1 "$root" "$pin" --ordinary > "$work/ordinary"
 digest=c9635c256cf32c23255caa01954ddcc05ea8d6c969e1e51ed2e90b459713bc6d
 if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum < "$work/ordinary")

@@ -1,0 +1,244 @@
+; Nested calls can leave writes in storage above used. Compose the
+; actual writes, including the one performed by add_name before a pop.
+(thm PtStay
+  (Pi u BiI A PlTable (PlUpdates u A A))
+  (fn u BiI A PlTable P (-> PlTable Prop) init (P A)
+      step (Pi C PlTable i BiI c PlCell (-> (P C) (BiLe u i) (P (PlWrite C i c))))
+    init))
+(thm PtJoin
+  (Pi u BiI A PlTable B PlTable C PlTable
+    (-> (PlUpdates u A B) (PlUpdates u B C) (PlUpdates u A C)))
+  (fn u BiI A PlTable B PlTable C PlTable first (PlUpdates u A B) last (PlUpdates u B C)
+      P (-> PlTable Prop) init (P A)
+      step (Pi D PlTable i BiI c PlCell (-> (P D) (BiLe u i) (P (PlWrite D i c))))
+    (last P (first P init step) step)))
+(thm PtPop
+  (Pi u BiI A PlTable c PlCell B PlTable
+    (-> (PlUpdates (BiS u) (PlWrite A u c) B) (PlUpdates u A B)))
+  (fn u BiI A PlTable c PlCell B PlTable body (PlUpdates (BiS u) (PlWrite A u c) B)
+      P (-> PlTable Prop) init (P A)
+      step (Pi C PlTable i BiI d PlCell (-> (P C) (BiLe u i) (P (PlWrite C i d))))
+    (body P (step A u c init (BiSelf u))
+      (fn C PlTable i BiI d PlCell prev (P C) high (BiLe (BiS u) i)
+        (step C i d prev (BbWeak u i high))))))
+
+; Constructors for the packed history have no assumptions about
+; uninitialized or stale slots, even at the first use of a table.
+(thm PtStart
+  (Pi decl PzGlobal bind PzBind A PlTable (PzPacked decl bind A BiZ PlEmpty MdEmpty PaEmpty))
+  (fn decl PzGlobal bind PzBind A PlTable R PzHistory
+      init (Pi B PlTable (R B BiZ PlEmpty MdEmpty PaEmpty))
+      define (PzDeclare decl R) push (PzPush bind R) update (PzStale R)
+    (init A)))
+(thm PtDeclare
+  (Pi decl PzGlobal bind PzBind (PzDeclare decl (PzPacked decl bind)))
+  (fn decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames s ByteStream
+      a BiI b BiI m MdName x MsWord role Prop
+      prev (PzPacked decl bind A u T N PaEmpty) nat (BiNat a) slice (BnSlice s a b m)
+      R PzHistory init (Pi B PlTable (R B BiZ PlEmpty MdEmpty PaEmpty))
+      define (PzDeclare decl R) push (PzPush bind R) update (PzStale R)
+    (define A u T N s a b m x role (prev R init define push update) nat slice)))
+(thm PtPush
+  (Pi decl PzGlobal bind PzBind (PzPush bind (PzPacked decl bind)))
+  (fn decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx s ByteStream
+      a BiI b BiI m MdName prev (PzPacked decl bind A u T N L)
+      nat (BiNat a) slice (BnSlice s a b m)
+      R PzHistory init (Pi B PlTable (R B BiZ PlEmpty MdEmpty PaEmpty))
+      define (PzDeclare decl R) push (PzPush bind R) update (PzStale R)
+    (push A u T N L s a b m (prev R init define push update) nat slice)))
+(thm PtStale
+  (Pi decl PzGlobal bind PzBind (PzStale (PzPacked decl bind)))
+  (fn decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx B PlTable
+      prev (PzPacked decl bind A u T N L) writes (PlUpdates u A B)
+      R PzHistory init (Pi C PlTable (R C BiZ PlEmpty MdEmpty PaEmpty))
+      define (PzDeclare decl R) push (PzPush bind R) update (PzStale R)
+    (update A u T N L B (prev R init define push update) writes)))
+
+; PlKeep A B u alone permits extra active rows. Prove the reverse
+; inclusion from the write trace to rule out any such new choice.
+(thm PtUndo
+  (-> BiInj BiSep (Pi A PlTable u BiI c PlCell
+    (-> (BiNat u) (PlKeep (PlWrite A u c) A u))))
+  (fn inj BiInj sep BiSep A PlTable u BiI c PlCell nat (BiNat u) i BiI d PlCell lt (BiLt i u)
+      hit (PlWrite A u c i d)
+    (hit (A i d)
+      (fn fresh (And (BiEq u i) (PlCellEq c d))
+        (BiDifferent inj sep i u nat lt
+          (BiSym u i (left (BiEq u i) (PlCellEq c d) fresh)) (A i d)))
+      (right (BiNe u i) (A i d)))))
+(thm PtBefore
+  (-> BiInj BiSep (Pi u BiI A PlTable B PlTable
+    (-> (BiNat u) (PlUpdates u A B) (PlKeep B A u))))
+  (fn inj BiInj sep BiSep u BiI A PlTable B PlTable nat (BiNat u) writes (PlUpdates u A B)
+    (writes (fn C PlTable (PlKeep C A u))
+      (fn i BiI d PlCell lt (BiLt i u) row (A i d) row)
+      (fn C PlTable k BiI c PlCell prev (PlKeep C A u) le (BiLe u k)
+          i BiI d PlCell lt (BiLt i u) row (PlWrite C k c i d)
+        (prev i d lt (PtUndo inj sep C k c (BiTrans BiZ u k nat le)
+          i d (BiTrans (BiS i) u k lt le) row))))))
+(thm PtWritten
+  (Pi A PlTable u BiI c PlCell d PlCell (-> (PlWrite A u c u d) (PlCellEq c d)))
+  (fn A PlTable u BiI c PlCell d PlCell hit (PlWrite A u c u d)
+    (hit (PlCellEq c d)
+      (right (BiEq u u) (PlCellEq c d))
+      (fn stale (And (BiNe u u) (A u d))
+        (left (BiNe u u) (A u d) stale (BiRefl u) (PlCellEq c d))))))
+
+; A cell is determined at every active index. At the top use the
+; overwrite branch, and below it use the previous prefix.
+(def PtCells (-> PlTable BiI Prop)
+  (fn A PlTable u BiI
+    (Pi i BiI c PlCell d PlCell (-> (BiLt i u) (A i c) (A i d) (PlCellEq c d)))))
+(thm PtBlank
+  (-> BiSep (Pi A PlTable (PtCells A BiZ)))
+  (fn sep BiSep A PlTable i BiI c PlCell d PlCell lt (BiLt i BiZ) x (A i c) y (A i d)
+    (BiPredStep i BiZ lt (PlCellEq c d)
+      (fn k BiI le (BiLe i k) eq (BiEq BiZ (BiS k))
+        (sep k (BiSym BiZ (BiS k) eq) (PlCellEq c d))))))
+(thm PtTop
+  (Pi A PlTable u BiI c PlCell x PlCell y PlCell
+    (-> (PlWrite A u c u x) (PlWrite A u c u y) (PlCellEq x y)))
+  (fn A PlTable u BiI c PlCell x PlCell y PlCell a (PlWrite A u c u x) b (PlWrite A u c u y)
+    (PtWritten A u c x a (fn d PlCell (PlCellEq d y)) (PtWritten A u c y b))))
+(thm PtNext
+  (-> BiInj BiSep (Pi A PlTable u BiI c PlCell
+    (-> (BiNat u) (PtCells A u) (PtCells (PlWrite A u c) (BiS u)))))
+  (fn inj BiInj sep BiSep A PlTable u BiI c PlCell nat (BiNat u) old (PtCells A u)
+      i BiI x PlCell y PlCell lt (BiLt i (BiS u)) a (PlWrite A u c i x) b (PlWrite A u c i y)
+    (let B (PlWrite A u c)
+      (MtSplit i u (BiDown inj i u lt) (PlCellEq x y)
+        (fn eq (BiEq i u)
+          (PtTop A u c x y (eq (fn k BiI (B k x)) a) (eq (fn k BiI (B k y)) b)))
+        (fn low (BiLt i u)
+          (let keep (PtUndo inj sep A u c nat)
+            (old i x y low (keep i x low a) (keep i y low b))))))))
+
+(def PtActive (-> PlTable BiI PlStack Prop)
+  (fn A PlTable u BiI T PlStack (And (PlRows A u T) (PtCells A u))))
+(thm PtInstall
+  (-> BiInj BiSep (Pi A PlTable u BiI T PlStack c PlCell
+    (-> (PtActive A u T) (PtActive (PlWrite A u c) (BiS u) (c T)))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack c PlCell prev (PtActive A u T)
+    (let B (PlWrite A u c)
+      (prev (PtActive B (BiS u) (c T))
+        (fn rows (PlRows A u T) cells (PtCells A u)
+          (pair (PlRows B (BiS u) (c T)) (PtCells B (BiS u))
+            (PlInstall inj sep A u T c rows)
+            (PtNext inj sep A u c (PlRowsNat A u T rows) cells)))))))
+(thm PtNested
+  (-> BiInj BiSep (Pi A PlTable u BiI T PlStack B PlTable
+    (-> (PtActive A u T) (PlUpdates u A B) (PtActive B u T))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack B PlTable prev (PtActive A u T)
+      writes (PlUpdates u A B)
+    (prev (PtActive B u T) (fn rows (PlRows A u T) cells (PtCells A u)
+      (let nat (PlRowsNat A u T rows)
+      (let back (PtBefore inj sep u A B nat writes)
+        (pair (PlRows B u T) (PtCells B u)
+          (PlPreserve A B u T rows (PlNested inj sep u A B nat writes))
+          (fn i BiI c PlCell d PlCell lt (BiLt i u) a (B i c) b (B i d)
+            (cells i c d lt (back i c lt a) (back i d lt b))))))))))
+(thm PtHistory
+  (-> BiInj BiSep (Pi decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+    (-> (PzPacked decl bind A u T N L) (PtActive A u T))))
+  (fn inj BiInj sep BiSep decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+      packed (PzPacked decl bind A u T N L)
+    (packed (fn B PlTable i BiI S PlStack M MdNames K PaCtx (PtActive B i S))
+      (fn B PlTable
+        (pair (PlRows B BiZ PlEmpty) (PtCells B BiZ) (PlRowsStart B) (PtBlank sep B)))
+      (fn B PlTable i BiI S PlStack M MdNames s ByteStream a BiI b BiI m MdName x MsWord role Prop
+          prev (PtActive B i S) nat (BiNat a) slice (BnSlice s a b m)
+        (PtInstall inj sep B i S (decl s a b x role) prev))
+      (fn B PlTable i BiI S PlStack M MdNames K PaCtx s ByteStream a BiI b BiI m MdName
+          prev (PtActive B i S) nat (BiNat a) slice (BnSlice s a b m)
+        (PtInstall inj sep B i S (bind s a b) prev))
+      (fn B PlTable i BiI S PlStack M MdNames K PaCtx C PlTable
+        (PtNested inj sep B i S C)))))
+
+; A fold ending at an arbitrary length has either just begun at
+; zero or consumed one more cell of a shorter fold.
+(thm PtLast
+  (Pi A PlTable u BiI T PlStack P PlFold
+    (-> (PlRows A u T) (P BiZ PlEmpty)
+        (Pi i BiI S PlStack c PlCell (-> (PlRows A i S) (A i c) (P (BiS i) (c S))))
+        (P u T)))
+  (fn A PlTable u BiI T PlStack P PlFold rows (PlRows A u T) nil (P BiZ PlEmpty)
+      push (Pi i BiI S PlStack c PlCell (-> (PlRows A i S) (A i c) (P (BiS i) (c S))))
+    (right (PlRows A u T) (P u T)
+      (rows (fn i BiI S PlStack (And (PlRows A i S) (P i S)))
+        (pair (PlRows A BiZ PlEmpty) (P BiZ PlEmpty) (PlRowsStart A) nil)
+        (fn i BiI S PlStack c PlCell prev (And (PlRows A i S) (P i S)) hit (A i c)
+          (let old (left (PlRows A i S) (P i S) prev)
+            (pair (PlRows A (BiS i) (c S)) (P (BiS i) (c S))
+              (PlRowsNext A i S c old hit) (push i S c old hit))))))))
+(def PtEq (-> PlStack PlStack Prop)
+  (fn V PlStack T PlStack (Pi P (-> PlStack Prop) (-> (P V) (P T)))))
+(def PtOnly (-> PlTable PlFold)
+  (fn A PlTable u BiI T PlStack
+    (Pi V PlStack (-> (PtCells A u) (PlRows A u V) (PtEq V T)))))
+(thm PtZero
+  (-> BiSep (Pi A PlTable (PtOnly A BiZ PlEmpty)))
+  (fn sep BiSep A PlTable V PlStack cells (PtCells A BiZ) rows (PlRows A BiZ V)
+    (PtLast A BiZ V (fn i BiI S PlStack (-> (BiEq i BiZ) (PtEq S PlEmpty))) rows
+      (fn eq (BiEq BiZ BiZ) P (-> PlStack Prop) init (P PlEmpty) init)
+      (fn i BiI S PlStack c PlCell prev (PlRows A i S) hit (A i c) eq (BiEq (BiS i) BiZ)
+        (sep i eq (PtEq (c S) PlEmpty)))
+      (BiRefl BiZ))))
+(thm PtStep
+  (-> BiInj BiSep (Pi A PlTable (PlExtend A (PtOnly A))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack c PlCell prev (PtOnly A u T) hit (A u c)
+      V PlStack cells (PtCells A (BiS u)) rows (PlRows A (BiS u) V)
+    (let prefix (fn i BiI x PlCell y PlCell lt (BiLt i u)
+                    (cells i x y (BiNext (BiS i) u lt)))
+      (PtLast A (BiS u) V (fn i BiI S PlStack (-> (BiEq i (BiS u)) (PtEq S (c T)))) rows
+        (fn eq (BiEq BiZ (BiS u)) (sep u (BiSym BiZ (BiS u) eq) (PtEq PlEmpty (c T))))
+        (fn i BiI S PlStack d PlCell before (PlRows A i S) old (A i d) eq (BiEq (BiS i) (BiS u))
+            P (-> PlStack Prop) value (P (d S))
+          (let le (inj i u eq)
+          (let stack (prev S prefix (le (fn k BiI (PlRows A k S)) before))
+          (let cell (cells u d c (BiSelf (BiS u)) (le (fn k BiI (A k d)) old) hit)
+            (cell (fn f PlCell (P (f T))) (stack (fn W PlStack (P (d W))) value))))))
+        (BiRefl (BiS u))))))
+(thm PtDeterministic
+  (-> BiInj BiSep (Pi A PlTable u BiI T PlStack V PlStack
+    (-> (PtActive A u T) (PlRows A u V) (PtEq V T))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack V PlStack active (PtActive A u T)
+      other (PlRows A u V)
+    (active (PtEq V T) (fn rows (PlRows A u T) cells (PtCells A u)
+      (rows (PtOnly A) (PtZero sep A) (PtStep inj sep A) V cells other)))))
+(thm PtUnique
+  (-> BiInj BiSep (Pi decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx V PlStack
+    (-> (PzPacked decl bind A u T N L) (PlRows A u V)
+        (Pi P (-> PlStack Prop) (-> (P V) (P T))))))
+  (fn inj BiInj sep BiSep decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+      V PlStack packed (PzPacked decl bind A u T N L)
+    (PtDeterministic inj sep A u T V (PtHistory inj sep decl bind A u T N L packed))))
+
+; Every active index has a cell. This supplies an actual witness in
+; the uniqueness statement even if the backing table is partial.
+(def PtDomain (-> PlTable BiI Prop)
+  (fn A PlTable u BiI (Pi i BiI (-> (BiLt i u)
+    (Pi p Prop (-> (Pi c PlCell (-> (A i c) p)) p))))))
+(thm PtTotal
+  (-> BiInj BiSep (Pi A PlTable u BiI T PlStack (-> (PlRows A u T) (PtDomain A u))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack rows (PlRows A u T)
+    (rows (fn k BiI S PlStack (PtDomain A k))
+      (fn i BiI lt (BiLt i BiZ) p Prop give (Pi c PlCell (-> (A i c) p))
+        (BiPredStep i BiZ lt p (fn k BiI le (BiLe i k) eq (BiEq BiZ (BiS k))
+          (sep k (BiSym BiZ (BiS k) eq) p))))
+      (fn k BiI S PlStack c PlCell prev (PtDomain A k) hit (A k c)
+          i BiI lt (BiLt i (BiS k)) p Prop give (Pi x PlCell (-> (A i x) p))
+        (MtSplit i k (BiDown inj i k lt) p
+          (fn eq (BiEq i k) (give c (BiSym i k eq (fn j BiI (A j c)) hit)))
+          (fn low (BiLt i k) (prev i low p give)))))))
+(thm PtFunctional
+  (-> BiInj BiSep (Pi decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+    (-> (PzPacked decl bind A u T N L)
+      (Pi i BiI (-> (BiLt i u)
+        (Pi p Prop (-> (Pi c PlCell (-> (A i c) (Pi d PlCell (-> (A i d) (PlCellEq c d))) p)) p)))))))
+  (fn inj BiInj sep BiSep decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+      packed (PzPacked decl bind A u T N L)
+      i BiI lt (BiLt i u) p Prop give (Pi c PlCell (-> (A i c) (Pi d PlCell (-> (A i d) (PlCellEq c d))) p))
+    (PtHistory inj sep decl bind A u T N L packed p
+      (fn rows (PlRows A u T) cells (PtCells A u)
+        (PtTotal inj sep A u T rows i lt p (fn c PlCell hit (A i c)
+          (give c hit (fn d PlCell (cells i c d lt hit)))))))))

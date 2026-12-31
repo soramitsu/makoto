@@ -1,0 +1,309 @@
+// Keep the original arguments and their identity apart from the training
+// features. Different inputs can have the same row of reductions.
+use element::Kind;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::bytes::equal;
+use std::json::element;
+use std::decimal::parse_u64;
+
+const MAX_ROWS: usize = 4096;
+const MAX_LEN: usize = 4096;
+const MAX_VALUES: usize = 262144;
+
+pub struct Table {
+    pub values: Vec<i64>,
+    // End offsets are exclusive. Graph endpoints are local to their row.
+    pub ends: Vec<usize>,
+    pub src: Vec<usize>,
+    pub dst: Vec<usize>,
+    pub edge_ends: Vec<usize>,
+    pub roots: Vec<usize>,
+    pub width: usize,
+    pub rows: Vec<u64>,
+    pub input_digest: Vec<u8>,
+}
+
+fn valid(k: Kind) -> bool {
+    if k.low > k.high || k.low < -2147483648 || k.high > 4294967295 { return false; }
+    if k.boolean && (k.low != 0 || k.high != 1) { return false; }
+    k.sum == (k.low >= -524288 && k.high <= 524287)
+}
+
+fn draw(state: &mut [u64], limit: u64) -> u64 {
+    let mut x = state[0];
+    x ^= x <<% 13;
+    x ^= x >> 7;
+    x ^= x <<% 17;
+    state[0] = x;
+    x % limit
+}
+
+fn scalar(k: Kind, state: &mut [u64]) -> i64 {
+    k.low + (draw(&mut state,(k.high-k.low+1) as u64) as i64)
+}
+
+fn sample_sequence(out: &mut Writer, k: Kind, i: usize, state: &mut [u64]) uses alloc {
+    put(&mut out,b"[");
+    if i == 1 { integer(&mut out,k.low); }
+    if i == 2 { integer(&mut out,k.high); }
+    if i > 2 {
+        let n = 2usize + (draw(&mut state,62) as usize);
+        for j in 0usize..n {
+            if j != 0 { put(&mut out,b","); }
+            integer(&mut out,scalar(k,&mut state));
+        }
+    }
+    put(&mut out,b"]");
+}
+
+// Draw nodes before choosing the root and edges. Print the graph in
+// sorted key order so its bytes are ready for the source digest.
+fn sample_graph(out: &mut Writer, k: Kind, i: usize, state: &mut [u64]) uses alloc {
+    let n = if i == 0 { 1u64 } else { 2u64+draw(&mut state,14) };
+    let mut nodes = [0i64;15];
+    for j in 0usize..(n as usize) { nodes[j] = scalar(k,&mut state); }
+    let root = draw(&mut state,n);
+    let count = if i == 0 { 0usize } else { draw(&mut state,2*n+1) as usize };
+    put(&mut out,b"{\"edges\":[");
+    for j in 0usize..count {
+        if j != 0 { put(&mut out,b","); }
+        let u = if j%4 == 0 { root } else { draw(&mut state,n) };
+        let v = if j%4 == 1 { root } else { draw(&mut state,n) };
+        put(&mut out,b"[");
+        number(&mut out,u);
+        put(&mut out,b",");
+        number(&mut out,v);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"nodes\":[");
+    for j in 0usize..(n as usize) {
+        if j != 0 { put(&mut out,b","); }
+        integer(&mut out,nodes[j]);
+    }
+    put(&mut out,b"],\"root\":");
+    number(&mut out,root);
+    put(&mut out,b"}");
+}
+
+// Keep byte_writer's prefix checks local to one row. Copy the completed
+// bytes into the output only after both writing and reservation succeed.
+pub fn append_row(batch: &mut Vec<u8>, row: &mut Writer) -> Option<()> uses alloc {
+    let data = std::byte_writer::take(&mut row)?;
+    if !vec_try_reserve(&mut batch,data.len()) { return None; }
+    vec_extend_from_slice(&mut batch,&data);
+    Some(())
+}
+
+pub fn examples(k: Kind, graph: bool, count: usize) -> Option<Vec<u8>> uses alloc {
+    if !valid(k) || count < 2 || count > MAX_ROWS { return None; }
+    let mut state = [0x6d616b6f746fu64];
+    let mut batch: Vec<u8> = vec_new();
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if i != 0 { put(&mut out,b","); }
+        if graph { sample_graph(&mut out,k,i,&mut state); }
+        else { sample_sequence(&mut out,k,i,&mut state); }
+        append_row(&mut batch,&mut out)?;
+    }
+    if !vec_try_reserve(&mut batch,1) { return None; }
+    vec_push(&mut batch,93u8);
+    Some(batch)
+}
+
+fn value(k: Kind, raw: &[u8]) -> Option<i64> {
+    if k.boolean {
+        if equal(&raw,b"false") { return Some(0i64); }
+        if equal(&raw,b"true") { return Some(1i64); }
+    }
+    let x = std::decimal::parse_i64(&raw)?;
+    // A negative zero is a floating-point value in the original JSON reader.
+    if x < k.low || x > k.high || (x == 0 && raw[0] == 45) { return None; }
+    Some(x)
+}
+
+fn values(k: Kind, doc: &[u8], t: &mut Table) -> Option<()> uses alloc {
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let start = t.values.len();
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if t.values.len()-start >= MAX_LEN || t.values.len()+2*t.src.len() >= MAX_VALUES { return None; }
+        let cell = element(&doc,p)?;
+        let x = value(k,&doc[p..cell.limit])?;
+        if !vec_try_reserve(&mut t.values,1) { return None; }
+        vec_push(&mut t.values,x);
+        p = cell.next;
+    }
+    if p+1 != doc.len() { return None; }
+    Some(())
+}
+
+// Store signed features as words in the same representation as general/search.
+fn sequence(k: Kind, xs: &[i64], folds: bool, rows: &mut Vec<u64>) uses alloc {
+    let mut first = 0i64;
+    let mut last = 0i64;
+    if xs.len() > 0 { first = xs[0]; last = xs[xs.len()-1]; }
+    let mut low = first;
+    let mut high = first;
+    let mut nonzero = 0u64;
+    let mut sum = 0i64;
+    for i in 0usize..xs.len() {
+        if xs[i] < low { low = xs[i]; }
+        if xs[i] > high { high = xs[i]; }
+        if xs[i] != 0 { nonzero += 1; }
+        sum += xs[i];
+    }
+    vec_push(&mut rows,xs.len() as u64);
+    vec_push(&mut rows,first as% u64);
+    vec_push(&mut rows,last as% u64);
+    vec_push(&mut rows,low as% u64);
+    vec_push(&mut rows,high as% u64);
+    vec_push(&mut rows,nonzero);
+    if k.sum { vec_push(&mut rows,sum as% u64); }
+    if folds {
+        let mut counts = [0i64;9];
+        ordered::summarize(&xs,&mut counts);
+        for i in 0usize..9 { vec_push(&mut rows,counts[i] as u64); }
+    }
+}
+
+fn edges(k: Kind, doc: &[u8], first: usize, root: usize, t: &mut Table) -> Option<()> uses alloc {
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let n = t.values.len()-first;
+    let before = t.src.len();
+    let mut outgoing = 0u64;
+    let mut incoming = 0u64;
+    let mut loops = 0u64;
+    let mut out_sum = 0i64;
+    let mut in_sum = 0i64;
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if doc[p] != 91 || t.src.len()-before >= MAX_LEN || t.values.len()+2*t.src.len() > MAX_VALUES-2 {
+            return None;
+        }
+        let a = element(&doc,p+1)?;
+        let b = element(&doc,a.next)?;
+        if doc[b.limit] != 93 { return None; }
+        let u = parse_u64(&doc[a.start..a.limit])? as usize;
+        let v = parse_u64(&doc[b.start..b.limit])? as usize;
+        if u >= n || v >= n || !vec_try_reserve(&mut t.src,1) || !vec_try_reserve(&mut t.dst,1) { return None; }
+        vec_push(&mut t.src,u);
+        vec_push(&mut t.dst,v);
+        // Parallel edges contribute separately. Loops count both ways.
+        if u == root {
+            outgoing += 1;
+            out_sum += t.values[first+v];
+            if v == root { loops += 1; }
+        }
+        if v == root {
+            incoming += 1;
+            in_sum += t.values[first+u];
+        }
+        p = b.limit+1;
+        if p < doc.len() && doc[p] == 44 { p += 1; }
+    }
+    if p+1 != doc.len() || !vec_try_reserve(&mut t.roots,1) || !vec_try_reserve(&mut t.edge_ends,1) { return None; }
+    let stop = t.src.len();
+    vec_push(&mut t.roots,root);
+    vec_push(&mut t.edge_ends,stop);
+    vec_push(&mut t.rows,n as u64);
+    vec_push(&mut t.rows,(stop-before) as u64);
+    vec_push(&mut t.rows,t.values[first+root] as% u64);
+    vec_push(&mut t.rows,outgoing);
+    vec_push(&mut t.rows,incoming);
+    vec_push(&mut t.rows,loops);
+    if k.sum {
+        vec_push(&mut t.rows,out_sum as% u64);
+        vec_push(&mut t.rows,in_sum as% u64);
+    }
+    Some(())
+}
+
+// Only these three keys are accepted, including escaped JSON spellings.
+// Preserve boolean literals and numeric 0/1 separately in the source digest.
+fn graph_row(k: Kind, doc: &[u8], t: &mut Table, canonical: &mut Writer) -> Option<()> uses alloc {
+    if doc.len() < 2 || doc[0] != 123 { return None; }
+    let mut starts = [0usize;3];
+    let mut limits = [0usize;3];
+    let mut p = 1usize;
+    for j in 0usize..3 {
+        let m = std::json::member(&doc,p)?;
+        if m.value-m.key > 33 { return None; }
+        let name = std::json_value::string(&doc,m.key)?;
+        let i = if equal(&name,b"edges") { 0usize } else if equal(&name,b"nodes") { 1usize }
+                else if equal(&name,b"root") { 2usize } else { return None; };
+        if starts[i] != 0 { return None; }
+        starts[i] = m.value;
+        limits[i] = m.limit;
+        p = m.next;
+    }
+    if p+1 != doc.len() { return None; }
+    let first = t.values.len();
+    values(k,&doc[starts[1]..limits[1]],&mut t)?;
+    let root = parse_u64(&doc[starts[2]..limits[2]])? as usize;
+    if root >= t.values.len()-first { return None; }
+    edges(k,&doc[starts[0]..limits[0]],first,root,&mut t)?;
+    put(&mut canonical,b"{\"edges\":");
+    put(&mut canonical,&doc[starts[0]..limits[0]]);
+    put(&mut canonical,b",\"nodes\":");
+    put(&mut canonical,&doc[starts[1]..limits[1]]);
+    put(&mut canonical,b",\"root\":");
+    put(&mut canonical,&doc[starts[2]..limits[2]]);
+    put(&mut canonical,b"}");
+    Some(())
+}
+
+pub fn load(k: Kind, graph: bool, data: &[u8], folds: bool) -> Option<Table> uses alloc {
+    if !valid(k) || data.len() > 16777216 { return None; }
+    let doc = std::json_text::compact(&data)?;
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let width = layout::width(k,graph,folds);
+    let mut t = Table { values: vec_new(), ends: vec_new(), src: vec_new(), dst: vec_new(),
+                        edge_ends: vec_new(), roots: vec_new(), width: width, rows: vec_new(), input_digest: vec_new() };
+    let mut json: Vec<u8> = vec_new();
+    let mut canonical = std::byte_writer::writer();
+    if graph { put(&mut canonical,b"["); }
+    // The seed can borrow a signed array as a slice, but cannot borrow
+    // the signed vector field. Reuse one bounded row across the batch.
+    let mut scratch = [0i64;4096];
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if t.ends.len() >= MAX_ROWS || !vec_try_reserve(&mut t.ends,1) || !vec_try_reserve(&mut t.rows,width) {
+            return None;
+        }
+        let row = element(&doc,p)?;
+        if graph {
+            if t.ends.len() > 0 { put(&mut canonical,b","); }
+            graph_row(k,&doc[p..row.limit],&mut t,&mut canonical)?;
+            append_row(&mut json,&mut canonical)?;
+        } else {
+            let first = t.values.len();
+            values(k,&doc[p..row.limit],&mut t)?;
+            let n = t.values.len()-first;
+            for i in 0usize..n { scratch[i] = t.values[first+i]; }
+            sequence(k,&scratch[0..n],folds,&mut t.rows);
+        }
+        let stop = t.values.len();
+        vec_push(&mut t.ends,stop);
+        p = row.next;
+    }
+    if p+1 != doc.len() || t.ends.len() < 2 || t.rows.len() != width*t.ends.len() { return None; }
+    if graph {
+        if !vec_try_reserve(&mut json,1) { return None; }
+        vec_push(&mut json,93u8);
+        let digest = std::makoto_digest::v1(b"source",&json)?;
+        if !std::bytes::append(&mut t.input_digest,&digest) { return None; }
+    } else {
+        let digest = std::makoto_digest::v1(b"source",&doc)?;
+        if !std::bytes::append(&mut t.input_digest,&digest) { return None; }
+    }
+    Some(t)
+}
+
+pub fn generated(k: Kind, graph: bool, count: usize, folds: bool) -> Option<Table> uses alloc {
+    let data = examples(k,graph,count)?;
+    load(k,graph,&data,folds)
+}

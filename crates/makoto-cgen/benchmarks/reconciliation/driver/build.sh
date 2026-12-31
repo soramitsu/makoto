@@ -31,8 +31,8 @@ kernel=$2
 shift 2
 [ -f "$kernel" ] || { echo "missing $kernel" >&2; exit 2; }
 if [ -e "$out" ] || [ -L "$out" ]; then echo "$out already exists" >&2; exit 2; fi
-compiler=${MAKOTO_TOOLS:-$root/target/selfhost}/makoto-seed
-[ -x "$compiler" ] || { echo "missing $compiler; run sh selfhost/bootstrap.sh --snapshot" >&2; exit 2; }
+compiler=${MAKOTO_TOOLS:-$root/target/toolchain}/makoto-seed
+[ -x "$compiler" ] || { echo "missing $compiler; run sh toolchain/bootstrap.sh --snapshot" >&2; exit 2; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/reconciliation-driver.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -62,7 +62,7 @@ esac
 
 # The module list and flags are fixed words.
 # shellcheck disable=SC2086
-sh "$root/selfhost/maintainer/reference-input.sh" "$work/src/main.mkt" "$work/stage" \
+sh "$root/toolchain/maintainer/reference-input.sh" "$work/src/main.mkt" "$work/stage" \
     bytes hex json little_endian byte_writer fs sha256 file_args decimal -- oracle $modules > "$work/input"
 "$compiler" < "$work/input" > "$work/unbound.c"
 awk -f "$here/bind.awk" "$work/unbound.c" > "$work/driver.c"

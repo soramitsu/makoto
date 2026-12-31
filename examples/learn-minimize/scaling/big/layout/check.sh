@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 cp "$here/sample.mkt" "$here/sample.spec.mkt" "$tmp/"
 printf 'mod sample;\nfn main() {}\n' > "$tmp/main.mkt"
-sh "$root/selfhost/input.sh" "$tmp" sample > "$tmp/source"
+sh "$root/toolchain/input.sh" "$tmp" sample > "$tmp/source"
 "$layout" sample::read sample::last sample::second < "$tmp/source" > "$tmp/good"
 grep -Fq 'sample::read(&' "$tmp/good"
 grep -Fq 'x[255] as u8' "$tmp/good"
@@ -22,7 +22,7 @@ grep -Fq 'sample::second(&x)' "$tmp/good"
 cp "$here/sample.mkt" "$tmp/mirror.mkt"
 cp "$here/sample.spec.mkt" "$tmp/mirror.spec.mkt"
 printf 'mod sample;\nmod mirror;\nfn main() {}\n' > "$tmp/main.mkt"
-sh "$root/selfhost/input.sh" "$tmp" sample mirror > "$tmp/pair"
+sh "$root/toolchain/input.sh" "$tmp" sample mirror > "$tmp/pair"
 "$layout" sample::read sample::second sample::last --guides mirror::outline mirror::length mirror::last \
     sample::outline sample::owned sample::direct sample::hidden < "$tmp/pair" > "$tmp/guided"
 sed -n '/^pub fn attach(/,/^}/p' "$tmp/guided" > "$tmp/pairs"
@@ -38,7 +38,7 @@ fi
 for ext in mkt spec.mkt; do
     sed 's/\[u8; 256\]/[u8; 255]/g;s/data\[255\]/data[254]/g' "$here/sample.$ext" > "$tmp/mirror.$ext"
 done
-sh "$root/selfhost/input.sh" "$tmp" sample mirror > "$tmp/narrow"
+sh "$root/toolchain/input.sh" "$tmp" sample mirror > "$tmp/narrow"
 "$layout" sample::last --guides mirror::last < "$tmp/narrow" > "$tmp/guided"
 sed -n '/^pub fn attach(/,/^}/p' "$tmp/guided" > "$tmp/pairs"
 if grep -Fq 'b"mirror::last"' "$tmp/pairs"; then
@@ -88,7 +88,7 @@ for ext in mkt spec.mkt; do
         "$tmp/network.$ext" > "$tmp/alternate.$ext"
 done
 printf 'mod network;\nmod alternate;\nmod sample;\nfn main() {}\n' > "$tmp/main.mkt"
-sh "$root/selfhost/input.sh" "$tmp" network alternate sample > "$tmp/graph"
+sh "$root/toolchain/input.sh" "$tmp" network alternate sample > "$tmp/graph"
 "$layout" network::influence --guides network::preview alternate::influence sample::length \
     < "$tmp/graph" > "$tmp/calls"
 grep -Fq 'exact::graph(b"u32",&mut axes)' "$tmp/calls"
@@ -126,7 +126,7 @@ GRAPHS
 # byte slice and a preview that calls drift are both ineligible guides.
 cp "$root/examples/learn-recursive/src/window.mkt" "$root/examples/learn-recursive/src/window.spec.mkt" "$tmp/"
 printf 'mod window;\nmod sample;\nfn main() {}\n' > "$tmp/main.mkt"
-sh "$root/selfhost/input.sh" "$tmp" window sample > "$tmp/window"
+sh "$root/toolchain/input.sh" "$tmp" window sample > "$tmp/window"
 "$layout" window::drift --guides window::preview sample::length < "$tmp/window" > "$tmp/calls"
 grep -Fq 'exact::signed_sequence(b"i16",&mut axes)' "$tmp/calls"
 grep -Fq 'encoding: SIGNED' "$tmp/calls"

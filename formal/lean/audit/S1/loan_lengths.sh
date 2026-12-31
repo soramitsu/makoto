@@ -22,31 +22,35 @@ refuse() { echo "$*" >&2; exit 1; }
 
 # Keep the original relative paths in the driver fingerprint.
 driver_hash() {
-    local base=$s1/../NativeProof f
+    local base=$s1/observers f
     local -a fields=()
-    for f in "$base/interpreter_driver.sh" "$base/probe.sh" "$base/probes/Kamotsu.toml"; do
-        fields+=(digest "${f#"$base/"}" "$f")
-    done
-    find "$base/probes/src" -type f -name '*.mkt' -print0 >"$job/probes"
-    while IFS= read -r -d '' f; do fields+=(digest "${f#"$base/"}" "$f"); done <"$job/probes"
+    for f in build.sh runs.mkt s1_rows.mkt s1_vm.mkt; do fields+=(digest "$f" "$base/$f"); done
     record "${fields[@]}" >"$job/driver"
     record digest hash "$job/driver" >"$job/driver-hash"
     label "$job/driver-hash" /hash
 }
 
-archived_driver() {
-    local rel=formal/lean/audit/NativeProof/interpreter_driver.py revision expected actual
-    actual=$(driver_hash)
-    [[ $actual == "$(label "$config" /driver/replay)" ]] || refuse 'Forwarding probe or link command changed'
+# One of the two files that made the archived trace, from its revision.
+historical() {
+    local rel=$1 out=$2 key=$3 revision expected
     revision=$(label "$config" /driver/revision)
-    expected=$(label "$config" /driver/archived)
+    expected=$(label "$config" "/driver/$key")
     if [[ ${S1_HISTORICAL_SOURCE:-} ]]; then
-        [[ -f $S1_HISTORICAL_SOURCE/$rel && ! -L $S1_HISTORICAL_SOURCE/$rel ]] || refuse 'Missing archived driver'
-        cp "$S1_HISTORICAL_SOURCE/$rel" "$job/historical"
+        [[ -f $S1_HISTORICAL_SOURCE/$rel && ! -L $S1_HISTORICAL_SOURCE/$rel ]] || refuse "Missing archived $rel"
+        cp "$S1_HISTORICAL_SOURCE/$rel" "$out"
     else
-        git -C "$s1" --no-replace-objects show "$revision:$rel" >"$job/historical"
+        git -C "$s1" --no-replace-objects show "$revision:$rel" >"$out"
     fi
-    joint guard "$job/historical" "$expected"
+    joint guard "$out" "$expected"
+}
+
+# The observer of this tree reproduces the archived trace, so a change of it
+# needs another comparison with the pinned runs.
+archived_driver() {
+    local actual
+    actual=$(driver_hash)
+    [[ $actual == "$(label "$config" /driver/observer)" ]] || refuse 'Forwarding observer changed'
+    historical formal/lean/audit/NativeProof/interpreter_driver.py "$job/historical" archived
 }
 
 # The native release host checks the frozen compiler and observer. Each
@@ -83,9 +87,9 @@ capture_lengths() {
         capture_sample Forward "$dir/Forward" 3
         cp "$job/capture-Forward/traces" "$job/traces"
         mkdir "$job/vm"
-        (cd "$s1/../../../.." && CARGO_BUILD_JOBS=1 sh "$s1/../NativeProof/interpreter_driver.sh" \
-            "$job/vm" "$s1/loan_forward.rs" "$job/vm/observe")
-        "$job/vm/observe" "$dir/Forward/core.json" >"$job/effects"
+        sh "$s1/observers/build.sh" "${MAKOTO_SEED:-$s1/../../../../target/toolchain/makoto-seed}" \
+            "$job/vm/observe" runs
+        "$job/vm/observe" forward "$dir/Forward/core.json" >"$job/effects"
         gzip -n -9 -c "$job/effects" >"$dir/interpreter.json.gz"
         after=$(driver_hash)
         [[ $before == "$after" ]] || refuse 'Forwarding driver changed during capture'
@@ -252,8 +256,13 @@ forward_projection() {
     gzip -cd "$folder/interpreter.json.gz" >"$dir/operations"
     joint guard "$dir/operations" "$(label "$config" /runs)" >/dev/null
     loan effects "$dir/operations" >"$dir/rows"
-    if [[ ! $driver ]]; then driver=$(archived_driver); fi
-    record digest trace "$dir/operations" digest source "$s1/loan_forward.rs" string driver "$driver" \
+    local source=$s1/observers/s1_vm.mkt
+    if [[ ! $driver ]]; then
+        driver=$(archived_driver)
+        source=$job/historical-source
+        historical formal/lean/audit/S1/loan_forward.rs "$source" source >/dev/null
+    fi
+    record digest trace "$dir/operations" digest source "$source" string driver "$driver" \
         count count "$dir/rows" digest evaluation "$models/Evaluate.lean.in" digest rows "$dir/rows" >"$dir/vm"
     record json release "$dir/Forward/release" json selectors "$dir/Forward/selectors" \
         json interpreter "$dir/vm" >"$dir/release-inputs"

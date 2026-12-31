@@ -1,0 +1,1028 @@
+// Exact evaluation of closed terms from the emitted definitions.
+//
+// A value is a term of the arena in normal form, so equal values have equal
+// addresses. Integers and long integer lists with few changes have kinds of
+// their own, which never leave this module except through `term_of`.
+// Every evaluation is bounded by fuel, depth and the size of its values. An
+// evaluation without a result returns 0 and proves nothing.
+use np_goal::Goal;
+use np_map::Table;
+use np_num::Num;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_CONCAT;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_OTHER;
+use np_term::F_POW2;
+use np_term::F_PUSH;
+use np_term::F_REPLICATE;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::constant;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_bodies::Bodies;
+use ob_bodies::arity;
+use ob_bodies::body;
+use ob_bodies::body_term;
+use ob_bodies::param;
+use ob_bodies::param_carrier;
+use ob_bodies::result_carrier;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CTOR;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::call2;
+use ob_term::call3;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::mk;
+use ob_term::name;
+use ob_term::natural;
+use ob_term::num;
+use ob_term::push;
+
+// The low and the high half of a 128-bit integer.
+pub const V_INT: u64 = 70;
+// A replicated integer with changes: the length, the common value, then
+// positions in ascending order with their values. At most 64 changes, so
+// the common value has a strict majority and the form is unique.
+pub const V_SPARSE: u64 = 71;
+
+pub const MAX_SIZE: usize = 4096;
+const MAX_CHANGES: usize = 64;
+const MAX_DEPTH: usize = 192;
+
+pub struct Eval {
+    pub fuel: usize,
+    pub cache_room: usize,
+    // From a call with evaluated arguments to its value.
+    cache: Table,
+    sizes: Table,
+    // A deferred evaluation records the first call it needs instead of
+    // entering it, so recursion does not use the stack.
+    pub deferred: bool,
+    request: u64,
+    // The last variable without a value.
+    pub missing: u64,
+    // Pairs of a binder and a value. The frame of the current definition
+    // starts at `base`.
+    pub env: Vec<u64>,
+    base: usize,
+}
+
+pub fn new_eval(fuel: usize, cache_room: usize) -> Eval uses alloc {
+    let e = Eval { fuel: fuel, cache_room: cache_room, cache: np_map::new_table(), sizes: np_map::new_table(), deferred: false, request: 0, missing: 0, env: vec_new(), base: 0 };
+    e
+}
+
+// ---- Values -----------------------------------------------------------------------
+
+pub fn number(v: i128, t: &mut Terms) -> u64 uses alloc { mk2(V_INT,np_num::low(v),np_num::high(v),&mut t) }
+pub fn is_number(v: u64, t: &Terms) -> bool { v != 0 && kind(&t,v) == V_INT }
+pub fn int_of(v: u64, t: &Terms) -> i128 { np_num::join(arg(&t,v,0),arg(&t,v,1)) }
+fn checked(n: Num, t: &mut Terms) -> u64 uses alloc { if n.good { return number(n.v,&mut t); } 0 }
+pub fn truth(v: bool, t: &mut Terms) -> u64 uses alloc { leaf(if v { TRUE } else { FALSE },&mut t) }
+pub fn flag(v: bool, t: &mut Terms) -> u64 uses alloc { leaf(if v { BTRUE } else { BFALSE },&mut t) }
+pub fn holds(v: u64, t: &Terms) -> bool { v != 0 && kind(&t,v) == TRUE }
+pub fn is_truth(v: u64, t: &Terms) -> bool { v != 0 && (kind(&t,v) == TRUE || kind(&t,v) == FALSE) }
+pub fn is_flag(v: u64, t: &Terms) -> bool { v != 0 && (kind(&t,v) == BTRUE || kind(&t,v) == BFALSE) }
+pub fn is_repeat(v: u64, t: &Terms) -> bool { v != 0 && applies(&t,v,2) == F_REPLICATE }
+pub fn is_list(v: u64, t: &Terms) -> bool { v != 0 && kind(&t,v) == LIST }
+pub fn is_sparse(v: u64, t: &Terms) -> bool { v != 0 && kind(&t,v) == V_SPARSE }
+pub fn is_present(v: u64, t: &Terms) -> bool { v != 0 && applies(&t,v,1) == F_SOME }
+
+// The carrier of a value, or 0 for a natural number.
+pub fn carrier(v: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,v);
+    if k == V_INT { return leaf(INT_C,&mut t); }
+    if k == TRUE || k == FALSE { return leaf(PROP_C,&mut t); }
+    if k == BTRUE || k == BFALSE { return leaf(BOOL_C,&mut t); }
+    if k == UNIT { return leaf(UNIT_C,&mut t); }
+    if k == LIST { let arg_part = arg(&t,v,0); return mk1(LIST_C,arg_part,&mut t); }
+    if k == V_SPARSE { let c = leaf(INT_C,&mut t); return mk1(LIST_C,c,&mut t); }
+    if k == NONE { let arg_part_2 = arg(&t,v,0); return mk1(OPTION_C,arg_part_2,&mut t); }
+    if k == STRUCT { return arg(&t,v,0); }
+    if k == CTOR { let arg_part_3 = arg(&t,v,0); let arg_part_4 = arg(&t,v,1); return mk2(NAMED_C,arg_part_3,arg_part_4,&mut t); }
+    if is_repeat(v,&t) { let arg_part_5 = arg(&t,v,2); let c = carrier(arg_part_5,&mut t); return mk1(LIST_C,c,&mut t); }
+    if is_present(v,&t) { let arg_part_6 = arg(&t,v,1); let c = carrier(arg_part_6,&mut t); return mk1(OPTION_C,c,&mut t); }
+    0
+}
+
+pub fn total(e: &mut Eval, v: u64, t: &Terms) -> usize uses alloc {
+    let k = kind(&t,v);
+    if k == V_SPARSE { return 2+3*changes(v,&t); }
+    if k == LIST {
+        let c = kind(&t,arg(&t,v,0));
+        if c == INT_C || c == BOOL_C || c == PROP_C || c == UNIT_C { return count(&t,v); }
+    } else if k != STRUCT && k != APP { return 1; }
+    let known = np_map::get(&e.sizes,v);
+    if known != 0 { return known as usize; }
+    let mut n = 1usize;
+    if k == LIST { for i in 1usize..count(&t,v) { n += total(&mut e,arg(&t,v,i),&t); } }
+    else if k == STRUCT { let mut i = 2usize; while i < count(&t,v) { n += total(&mut e,arg(&t,v,i),&t); i += 2; } }
+    else { n += total(&mut e,arg(&t,v,count(&t,v)-1),&t); }
+    np_map::set(&mut e.sizes,v,n as u64);
+    n
+}
+
+pub fn term_of(v: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,v);
+    if k == V_INT { let int_of_part = int_of(v,&t); return np_num::lit(int_of_part,&mut t); }
+    if k == V_SPARSE {
+        let arg_part = arg(&t,v,0);
+        let n = natural(arg_part,&mut t);
+        let arg_part_2 = arg(&t,v,1);
+        let fill = term_of(arg_part_2,&mut t);
+        let mut out = call2(b"List.replicate",n,fill,&mut t);
+        let mut i = 2usize;
+        while i < count(&t,v) {
+            let arg_part_3 = arg(&t,v,i);
+            let at = num(arg_part_3,&mut t);
+            let arg_part_4 = arg(&t,v,i+1);
+            let x = term_of(arg_part_4,&mut t);
+            out = call3(b"Makoto.Seq.update",out,at,x,&mut t);
+            i += 2;
+        }
+        return out;
+    }
+    if k != LIST && k != STRUCT && k != APP { return v; }
+    let mut xs = operands(&t,v);
+    for i in 0usize..xs.len() {
+        let mut inner = i > 0;
+        if k == STRUCT { inner = i > 0 && i % 2 == 0; }
+        if k == APP && kind(&t,xs[i]) == NAT { inner = false; }
+        if inner { xs[i] = term_of(xs[i],&mut t); }
+    }
+    mk(k,&xs,&mut t)
+}
+
+// ---- Long lists -------------------------------------------------------------------
+
+pub fn list_size(v: u64, t: &Terms) -> i128 {
+    if kind(&t,v) == LIST { return (count(&t,v)-1) as i128; }
+    if kind(&t,v) == V_SPARSE { return arg(&t,v,0) as i128; }
+    np_num::value(&t,arg(&t,v,1)).v
+}
+fn changes(v: u64, t: &Terms) -> usize { if kind(&t,v) == V_SPARSE { (count(&t,v)-2)/2 } else { 0 } }
+fn fill_of(v: u64, t: &Terms) -> u64 { if kind(&t,v) == V_SPARSE { arg(&t,v,1) } else { arg(&t,v,2) } }
+
+fn make_repeat(n: u64, v: u64, t: &mut Terms) -> u64 uses alloc { let size = natural(n,&mut t); call2(b"List.replicate",size,v,&mut t) }
+
+fn repeat(e: &mut Eval, n: u64, v: u64, t: &mut Terms) -> u64 uses alloc {
+    let c = carrier(v,&mut t);
+    if c == 0 { return 0; }
+    if n >= MAX_SIZE as u64 { return make_repeat(n,v,&mut t); }
+    let each = total(&mut e,v,&t);
+    if each > MAX_SIZE || (n as usize)*each >= MAX_SIZE { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    for i in 0u64..n { push(&mut xs,v); }
+    mk(LIST,&xs,&mut t)
+}
+
+// The changes of a long list with positions from `lo` up to `hi`.
+fn finish(n: u64, fill: u64, edits: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if edits.len() == 0 { return make_repeat(n,fill,&mut t); }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,n);
+    push(&mut xs,fill);
+    np_map::append(&mut xs,&edits);
+    mk(V_SPARSE,&xs,&mut t)
+}
+fn edits_of(v: u64, lo: u64, hi: u64, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if kind(&t,v) != V_SPARSE { return out; }
+    let mut i = 2usize;
+    while i < count(&t,v) {
+        let at = arg(&t,v,i);
+        if at >= lo && at < hi { push(&mut out,at-lo); push(&mut out,arg(&t,v,i+1)); }
+        i += 2;
+    }
+    out
+}
+
+fn update_long(v: u64, i: i128, x: u64, t: &mut Terms) -> u64 uses alloc {
+    let n = list_size(v,&t);
+    if i < 0 || i >= n { return v; }
+    let at = i as u64;
+    let fill = fill_of(v,&t);
+    let before = edits_of(v,0,at,&t);
+    let after = edits_of(v,at+1,n as u64,&t);
+    let known = (before.len()+after.len())/2 < changes(v,&t);
+    if x != fill && !known && changes(v,&t) == MAX_CHANGES { return 0; }
+    let mut out = np_goal::duplicate(&before);
+    if x != fill { push(&mut out,at); push(&mut out,x); }
+    let mut k = 0usize;
+    while k < after.len() { push(&mut out,after[k]+at+1); push(&mut out,after[k+1]); k += 2; }
+    finish(n as u64,fill,&out,&mut t)
+}
+
+fn get_long(v: u64, i: i128, t: &mut Terms) -> u64 uses alloc {
+    if i < 0 || i >= list_size(v,&t) { return number(0,&mut t); }
+    let at = i as u64;
+    let mut k = 2usize;
+    while k < count(&t,v) { if arg(&t,v,k) == at { return arg(&t,v,k+1); } k += 2; }
+    arg(&t,v,1)
+}
+
+pub fn clamp(x: i128, lo: i128, hi: i128) -> i128 { if x < lo { return lo; } if x > hi { return hi; } x }
+
+fn subrange_long(v: u64, a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {
+    let n = list_size(v,&t);
+    let lo = clamp(a,0,n);
+    let hi = clamp(b,lo,n);
+    let edits = edits_of(v,lo as u64,hi as u64,&t);
+    let fill = fill_of(v,&t);
+    let size = (hi-lo) as u64;
+    if size >= MAX_SIZE as u64 { return finish(size,fill,&edits,&mut t); }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,leaf(INT_C,&mut t));
+    for i in 0u64..size { push(&mut xs,fill); }
+    let mut k = 0usize;
+    while k < edits.len() { xs[(edits[k] as usize)+1] = edits[k+1]; k += 2; }
+    mk(LIST,&xs,&mut t)
+}
+
+pub fn within(v: u64, lo: i128, hi: i128, t: &Terms) -> bool {
+    let x = int_of(v,&t);
+    lo <= x && x <= hi
+}
+fn within_long(v: u64, lo: i128, hi: i128, t: &Terms) -> bool {
+    if !within(arg(&t,v,1),lo,hi,&t) { return false; }
+    let mut k = 3usize;
+    while k < count(&t,v) { if !within(arg(&t,v,k),lo,hi,&t) { return false; } k += 2; }
+    true
+}
+
+// ---- Operations -------------------------------------------------------------------
+
+pub fn default_value(b: &Bodies, c: u64, depth: usize, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    if depth > 64 { return 0; }
+    let k = kind(&t,c);
+    if k == INT_C { return number(0,&mut t); }
+    if k == BOOL_C { return leaf(BFALSE,&mut t); }
+    if k == UNIT_C { return leaf(UNIT,&mut t); }
+    if k == LIST_C { let arg_part = arg(&t,c,0); return mk1(LIST,arg_part,&mut t); }
+    if k == OPTION_C { let arg_part_2 = arg(&t,c,0); return mk1(NONE,arg_part_2,&mut t); }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    if k == VECTOR_C {
+        push(&mut xs,name(b"elems",&mut t));
+        let arg_part_3 = arg(&t,c,0);
+        push(&mut xs,mk1(LIST,arg_part_3,&mut t));
+        push(&mut xs,name(b"cap",&mut t));
+        push(&mut xs,number(0,&mut t));
+        return mk(STRUCT,&xs,&mut t);
+    }
+    if k != NAMED_C { return 0; }
+    let vs = ob_datatypes::variants(&b.types,c);
+    if vs != 0 { if ob_datatypes::size(&b.types,vs) == 0 { return 0; } return ob_datatypes::at(&b.types,vs,0); }
+    let fields = ob_datatypes::record(&b.types,c);
+    if fields == 0 { return 0; }
+    for i in 0usize..ob_datatypes::size(&b.types,fields) {
+        let v = default_value(&b,ob_datatypes::at(&b.types,fields,2*i+1),depth+1,&mut room,&mut t);
+        if v == 0 { return 0; }
+        push(&mut xs,ob_datatypes::at(&b.types,fields,2*i));
+        push(&mut xs,v);
+    }
+    mk(STRUCT,&xs,&mut t)
+}
+fn outside(b: &Bodies, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut room = MAX_SIZE;
+    default_value(&b,c,0,&mut room,&mut t)
+}
+
+fn quotient(a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {
+    if b == 0 { return number(0,&mut t); }
+    let q = (np_num::magnitude(a)/np_num::magnitude(b)) as% i128;
+    if (a < 0) != (b < 0) { return number(-q,&mut t); }
+    // Only the smallest integer over -1 leaves the range.
+    if q < 0 { return 0; }
+    number(q,&mut t)
+}
+fn remainder(a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {
+    if b == 0 { return number(a,&mut t); }
+    if a == np_num::MIN && b == -1 { return 0; }
+    let r = (np_num::magnitude(a) % np_num::magnitude(b)) as% i128;
+    number(if a < 0 { -r } else { r },&mut t)
+}
+
+fn bitwise(f: u64, width: u64, sign: bool, a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {
+    let x = a as% u128;
+    let y = b as% u128;
+    let modulus = 1u128 << (width as u32);
+    let mut bits = x ^ y;
+    if f == F_BAND { bits = x & y; }
+    if f == F_BOR { bits = x | y; }
+    bits &= modulus-1;
+    if sign && width > 0 && bits >= modulus/2 { return number((bits as i128)-(modulus as i128),&mut t); }
+    number(bits as i128,&mut t)
+}
+
+fn update_list(v: u64, i: i128, x: u64, t: &mut Terms) -> u64 uses alloc {
+    if carrier(x,&mut t) != arg(&t,v,0) { return 0; }
+    if i < 0 || i >= list_size(v,&t) { return v; }
+    let mut xs = operands(&t,v);
+    xs[(i as usize)+1] = x;
+    mk(LIST,&xs,&mut t)
+}
+
+fn subrange_list(v: u64, a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {
+    let n = list_size(v,&t);
+    let lo = clamp(a,0,n);
+    let hi = clamp(b,lo,n);
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,arg(&t,v,0));
+    for i in lo as usize..hi as usize { push(&mut xs,arg(&t,v,i+1)); }
+    mk(LIST,&xs,&mut t)
+}
+
+fn spend(e: &mut Eval, n: usize) -> bool {
+    if e.fuel < n { return false; }
+    e.fuel -= n;
+    true
+}
+
+fn on_list(e: &mut Eval, b: &Bodies, f: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let v = xs[0];
+    let long = is_sparse(v,&t);
+    let same = is_repeat(v,&t);
+    let plain = is_list(v,&t);
+    if !long && !same && !plain { return 0; }
+    if f == F_LEN && xs.len() == 1 { let list_size_part = list_size(v,&t); return number(list_size_part,&mut t); }
+    if f == F_GET && xs.len() == 2 && is_number(xs[1],&t) {
+        let i = int_of(xs[1],&t);
+        if long { return get_long(v,i,&mut t); }
+        if i >= 0 && i < list_size(v,&t) { return if plain { arg(&t,v,(i as usize)+1) } else { arg(&t,v,2) }; }
+        let mut c = arg(&t,v,0);
+        if !plain { let each = arg(&t,v,2); c = carrier(each,&mut t); }
+        return outside(&b,c,&mut t);
+    }
+    if f == F_UPDATE && xs.len() == 3 && is_number(xs[1],&t) {
+        let i = int_of(xs[1],&t);
+        if plain { return update_list(v,i,xs[2],&mut t); }
+        if !is_number(xs[2],&t) || !is_number(fill_of(v,&t),&t) { return 0; }
+        if long && !spend(&mut e,changes(v,&t)) { return 0; }
+        return update_long(v,i,xs[2],&mut t);
+    }
+    if f == F_SUBRANGE && xs.len() == 3 && is_number(xs[1],&t) && is_number(xs[2],&t) {
+        let lo = int_of(xs[1],&t);
+        let hi = int_of(xs[2],&t);
+        if plain { return subrange_list(v,lo,hi,&mut t); }
+        if long { if !spend(&mut e,changes(v,&t)) { return 0; } return subrange_long(v,lo,hi,&mut t); }
+        let n = list_size(v,&t);
+        let from = clamp(lo,0,n);
+        let arg_part_2 = arg(&t,v,2);
+        return repeat(&mut e,(clamp(hi,from,n)-from) as u64,arg_part_2,&mut t);
+    }
+    if !plain || xs.len() != 2 { return 0; }
+    let c = arg(&t,v,0);
+    if f == F_PUSH {
+        if count(&t,v) >= MAX_SIZE || carrier(xs[1],&mut t) != c { return 0; }
+        let mut out = operands(&t,v);
+        push(&mut out,xs[1]);
+        return mk(LIST,&out,&mut t);
+    }
+    if f == F_CONCAT && is_list(xs[1],&t) && arg(&t,xs[1],0) == c && count(&t,v)+count(&t,xs[1])-2 < MAX_SIZE {
+        let mut out = operands(&t,v);
+        for i in 1usize..count(&t,xs[1]) { push(&mut out,arg(&t,xs[1],i)); }
+        return mk(LIST,&out,&mut t);
+    }
+    0
+}
+
+pub fn builtin(e: &mut Eval, b: &Bodies, head: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let f = constant(&t,head);
+    if f == F_OTHER || xs.len() == 0 { return 0; }
+    if (f == F_DECIDE || f == F_TOBOOL) && xs.len() == 1 && is_truth(xs[0],&t) { let holds_part = holds(xs[0],&t); return flag(holds_part,&mut t); }
+    if f == F_ISSOME && xs.len() == 1 {
+        if is_present(xs[0],&t) { return flag(true,&mut t); }
+        return if kind(&t,xs[0]) == NONE { flag(false,&mut t) } else { 0 };
+    }
+    if f == F_SOME && xs.len() == 1 {
+        if carrier(xs[0],&mut t) == 0 { return 0; }
+        return app(head,&xs,&mut t);
+    }
+    if f == F_REPLICATE && xs.len() == 2 && kind(&t,xs[0]) == NAT { let value_part = np_num::value(&t,xs[0]).v as u64; return repeat(&mut e,value_part,xs[1],&mut t); }
+    if f == F_POW2 && xs.len() == 1 && is_number(xs[0],&t) {
+        let k = int_of(xs[0],&t);
+        if k > 126 { return 0; }
+        return number((1u128 << (clamp(k,0,126) as u32)) as i128,&mut t);
+    }
+    if (f == F_TDIV || f == F_TMOD) && xs.len() == 2 && is_number(xs[0],&t) && is_number(xs[1],&t) {
+        let x = int_of(xs[0],&t);
+        let y = int_of(xs[1],&t);
+        return if f == F_TDIV { quotient(x,y,&mut t) } else { remainder(x,y,&mut t) };
+    }
+    if (f == F_BAND || f == F_BOR || f == F_BXOR) && xs.len() == 4 {
+        if kind(&t,xs[0]) != NAT || !is_flag(xs[1],&t) || !is_number(xs[2],&t) || !is_number(xs[3],&t) { return 0; }
+        let width = np_num::value(&t,xs[0]).v;
+        if width > 64 { return 0; }
+        let kind_part = kind(&t,xs[1]) == BTRUE;
+        let int_of_part = int_of(xs[2],&t);
+        let int_of_part_2 = int_of(xs[3],&t);
+        return bitwise(f,width as u64,kind_part,int_of_part,int_of_part_2,&mut t);
+    }
+    if f >= F_LEN && f <= F_SUBRANGE { return on_list(&mut e,&b,f,&xs,&mut t); }
+    0
+}
+
+pub fn binary(op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    if (op == EQ || op == NE) && carrier(x,&mut t) == carrier(y,&mut t) { return truth((x == y) == (op == EQ),&mut t); }
+    if is_truth(x,&t) && is_truth(y,&t) {
+        let p = holds(x,&t);
+        let q = holds(y,&t);
+        if op == AND { return truth(p && q,&mut t); }
+        if op == OR { return truth(p || q,&mut t); }
+        if op == IMP { return truth(!p || q,&mut t); }
+        if op == IFF { return truth(p == q,&mut t); }
+        return 0;
+    }
+    if !is_number(x,&t) || !is_number(y,&t) { return 0; }
+    let a = int_of(x,&t);
+    let b = int_of(y,&t);
+    if op == ADD { return checked(np_num::add(a,b),&mut t); }
+    if op == SUB { return checked(np_num::sub(a,b),&mut t); }
+    if op == MUL { return checked(np_num::mul(a,b),&mut t); }
+    if op == DIV { if b == 0 { return number(0,&mut t); } return checked(np_num::div(a,b),&mut t); }
+    if op == MOD {
+        if b == 0 { return x; }
+        if a == np_num::MIN && b == -1 { return 0; }
+        return number(np_num::rem(a,b),&mut t);
+    }
+    if op == LT { return truth(a < b,&mut t); }
+    if op == LE { return truth(a <= b,&mut t); }
+    if op == GT { return truth(a > b,&mut t); }
+    if op == GE { return truth(a >= b,&mut t); }
+    0
+}
+
+// ---- Evaluation -------------------------------------------------------------------
+
+pub fn lookup(e: &Eval, id: u64) -> u64 {
+    let mut i = e.env.len();
+    while i > e.base { i -= 2; if e.env[i] == id { return e.env[i+1]; } }
+    0
+}
+pub fn learned(e: &mut Eval, id: u64, v: u64) uses alloc { push(&mut e.env,id); push(&mut e.env,v); }
+pub fn forget(e: &mut Eval, mark: usize) { while e.env.len() > mark { let gone = np_map::pop(&mut e.env); } }
+
+fn scoped(e: &mut Eval, b: &Bodies, id: u64, v: u64, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if lookup(&e,id) != 0 { return 0; }
+    let mark = e.env.len();
+    learned(&mut e,id,v);
+    let out = eval(&mut e,&b,a,depth,&mut t);
+    forget(&mut e,mark);
+    out
+}
+
+fn enter(e: &mut Eval, b: &Bodies, row: u64, xs: &[u64]) uses alloc {
+    e.base = e.env.len();
+    for i in 0usize..xs.len() { learned(&mut e,param(&b,row,i),xs[i]); }
+}
+
+fn call_function(e: &mut Eval, b: &Bodies, f: u64, xs: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let row = body(&b,f);
+    if row == 0 || arity(&b,row) != xs.len() { return 0; }
+    let key = app(f,&xs,&mut t);
+    let known = np_map::get(&e.cache,key);
+    if known != 0 { return known; }
+    let mut used = 0usize;
+    for i in 0usize..xs.len() {
+        if carrier(xs[i],&mut t) != param_carrier(&b,row,i) { return 0; }
+        used += total(&mut e,xs[i],&t);
+        if used > MAX_SIZE { return 0; }
+    }
+    if e.deferred { e.request = key; return 0; }
+    let base = e.base;
+    let mark = e.env.len();
+    enter(&mut e,&b,row,&xs);
+    let v = eval(&mut e,&b,body_term(&b,row),depth,&mut t);
+    forget(&mut e,mark);
+    e.base = base;
+    if v == 0 || carrier(v,&mut t) != result_carrier(&b,row) { return 0; }
+    used += total(&mut e,v,&t);
+    if used <= MAX_SIZE && e.cache_room >= used+1 {
+        e.cache_room -= used+1;
+        np_map::set(&mut e.cache,key,v);
+    }
+    v
+}
+
+// Evaluate `a` with calls on a list of pending jobs instead of the stack.
+pub fn run(e: &mut Eval, b: &Bodies, a: u64, t: &mut Terms) -> u64 uses alloc {
+    e.deferred = true;
+    e.missing = 0;
+    let v = run_jobs(&mut e,&b,a,&mut t);
+    e.deferred = false;
+    v
+}
+// The same without the values of the variables.
+pub fn run_closed(e: &mut Eval, b: &Bodies, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let base = e.base;
+    e.base = e.env.len();
+    let v = run(&mut e,&b,a,&mut t);
+    e.base = base;
+    v
+}
+fn run_jobs(e: &mut Eval, b: &Bodies, root: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut jobs: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    let mark = e.env.len();
+    while true {
+        let mut v = 0u64;
+        let mut row = 0u64;
+        let mut key = 0u64;
+        if jobs.len() == 0 { v = eval(&mut e,&b,root,0,&mut t); }
+        else {
+            key = jobs[jobs.len()-1];
+            let xs = operands(&t,key);
+            row = body(&b,xs[0]);
+            let base = e.base;
+            enter(&mut e,&b,row,&xs[1..xs.len()]);
+            v = eval(&mut e,&b,body_term(&b,row),0,&mut t);
+            forget(&mut e,mark);
+            e.base = base;
+        }
+        if e.request != 0 {
+            let next = e.request;
+            e.request = 0;
+            if jobs.len() >= 2048 || e.fuel == 0 { return 0; }
+            push(&mut jobs,next);
+            continue;
+        }
+        if v == 0 || jobs.len() == 0 { return v; }
+        if carrier(v,&mut t) != result_carrier(&b,row) { return 0; }
+        let mut used = total(&mut e,v,&t);
+        for i in 1usize..count(&t,key) {
+            let x = arg(&t,key,i);
+            // An integer list that several calls share is counted once.
+            let integers = kind(&t,x) == LIST && kind(&t,arg(&t,x,0)) == INT_C;
+            if integers && x == last { used += 1; } else { used += total(&mut e,x,&t); }
+            if integers { last = x; }
+        }
+        if used >= e.cache_room { return 0; }
+        e.cache_room -= used+1;
+        np_map::set(&mut e.cache,key,v);
+        let done = np_map::pop(&mut jobs);
+    }
+    0
+}
+
+// Bounds on every element of a list, the form that well-formedness gives:
+// forall i, 0 <= i -> i < n -> lo <= get list i & get list i <= hi. For
+// a fixed array n is a numeral, which the user of this form must compare
+// with the actual length.
+#[derive(Copy)]
+pub struct Guard { pub list: u64, pub fixed: bool, pub bound: i128, pub lo: i128, pub hi: i128 }
+
+pub fn element_guard(a: u64, t: &Terms) -> Guard {
+    let miss = Guard { list: 0, fixed: false, bound: 0, lo: 0, hi: 0 };
+    if kind(&t,a) != FORALL || kind(&t,arg(&t,a,1)) != INT_C { return miss; }
+    let id = arg(&t,a,0);
+    let outer = arg(&t,a,2);
+    if !is_op(&t,outer,IMP) || !is_op(&t,right(&t,outer),IMP) { return miss; }
+    let low = left(&t,outer);
+    let high = left(&t,right(&t,outer));
+    let claim = right(&t,right(&t,outer));
+    if !is_op(&t,low,LE) || !np_num::is_int(&t,left(&t,low),0) || !is_var(&t,right(&t,low),id) { return miss; }
+    let j = right(&t,low);
+    if !is_op(&t,high,LT) || !is_op(&t,claim,AND) { return miss; }
+    let lower = left(&t,claim);
+    let upper = right(&t,claim);
+    if !is_op(&t,lower,LE) || !is_op(&t,upper,LE) { return miss; }
+    let element = right(&t,lower);
+    if applies(&t,element,2) != F_GET || left(&t,high) != j || left(&t,upper) != element || arg(&t,element,2) != j { return miss; }
+    let list = arg(&t,element,1);
+    let n = right(&t,high);
+    let fixed = applies(&t,n,1) != F_LEN || arg(&t,n,1) != list;
+    let size = np_num::int_value(&t,n);
+    let lo = np_num::int_value(&t,left(&t,lower));
+    let hi = np_num::int_value(&t,right(&t,upper));
+    if (fixed && !size.good) || !lo.good || !hi.good { return miss; }
+    Guard { list: list, fixed: fixed, bound: size.v, lo: lo.v, hi: hi.v }
+}
+
+// The truth of element bounds on a list with a value, 0 when this form does
+// not apply, or SPENT.
+const SPENT: u64 = 18446744073709551615;
+fn guarded(e: &mut Eval, b: &Bodies, g: Guard, id: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut root = g.list;
+    while kind(&t,root) == PROJ { root = arg(&t,root,0); }
+    if kind(&t,root) != VAR || arg(&t,root,0) == id || lookup(&e,id) != 0 { return 0; }
+    let v = eval(&mut e,&b,g.list,depth,&mut t);
+    if v == 0 || (!is_list(v,&t) && !is_repeat(v,&t) && !is_sparse(v,&t)) { return 0; }
+    if g.fixed && g.bound != list_size(v,&t) { return 0; }
+    if is_sparse(v,&t) {
+        if !spend(&mut e,1+changes(v,&t)) { return SPENT; }
+        let within_long_part = within_long(v,g.lo,g.hi,&t);
+        return truth(within_long_part,&mut t);
+    }
+    if is_repeat(v,&t) {
+        if !is_number(arg(&t,v,2),&t) { return 0; }
+        let within_part = within(arg(&t,v,2),g.lo,g.hi,&t);
+        return truth(within_part,&mut t);
+    }
+    if kind(&t,arg(&t,v,0)) != INT_C { return 0; }
+    if !spend(&mut e,count(&t,v)-1) { return SPENT; }
+    for i in 1usize..count(&t,v) { if !within(arg(&t,v,i),g.lo,g.hi,&t) { return truth(false,&mut t); } }
+    truth(true,&mut t)
+}
+
+fn quantified(e: &mut Eval, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let every = kind(&t,a) == FORALL;
+    let id = arg(&t,a,0);
+    let c = arg(&t,a,1);
+    let inner = arg(&t,a,2);
+    let mut guard = 0u64;
+    let mut tail = 0u64;
+    let nested = every && is_op(&t,inner,IMP);
+    if nested || (!every && is_op(&t,inner,AND)) { guard = left(&t,inner); tail = right(&t,inner); }
+    let at = np_term::conditional(kind(&t,inner));
+    if at != np_term::NO_SLOT {
+        let typed = kind(&t,inner) == CITE || kind(&t,inner) == CDITE;
+        if typed && kind(&t,arg(&t,inner,0)) != PROP_C { return 0; }
+        if kind(&t,arg(&t,inner,at+2)) != (if every { TRUE } else { FALSE }) { return 0; }
+        guard = arg(&t,inner,at);
+        tail = arg(&t,inner,at+1);
+    }
+    if guard == 0 || lookup(&e,id) != 0 { return 0; }
+    if is_op(&t,guard,EQ) && applies(&t,right(&t,guard),1) == F_SOME && is_var(&t,arg(&t,right(&t,guard),1),id) {
+        let left_part = left(&t,guard);
+        let v = eval(&mut e,&b,left_part,depth,&mut t);
+        if v == 0 { return 0; }
+        let vc = carrier(v,&mut t);
+        if vc == 0 || kind(&t,vc) != OPTION_C || arg(&t,vc,0) != c { return 0; }
+        if kind(&t,v) == NONE { return truth(every,&mut t); }
+        let arg_part = arg(&t,v,1);
+        let r = scoped(&mut e,&b,id,arg_part,tail,depth,&mut t);
+        return if is_truth(r,&t) { r } else { 0 };
+    }
+    if kind(&t,c) != INT_C { return 0; }
+    let mut low = 0u64;
+    let mut high = 0u64;
+    let mut p = tail;
+    if is_op(&t,guard,AND) { low = left(&t,guard); high = right(&t,guard); }
+    else if nested && is_op(&t,tail,IMP) { low = guard; high = left(&t,tail); p = right(&t,tail); }
+    else { return 0; }
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) || !is_var(&t,right(&t,low),id) || !is_var(&t,left(&t,high),id) { return 0; }
+    let left_part_2 = left(&t,low);
+    let x = eval(&mut e,&b,left_part_2,depth,&mut t);
+    if !is_number(x,&t) { return 0; }
+    let right_part = right(&t,high);
+    let y = eval(&mut e,&b,right_part,depth,&mut t);
+    if !is_number(y,&t) { return 0; }
+    let lo = int_of(x,&t);
+    let hi = int_of(y,&t);
+    if hi <= lo { return truth(every,&mut t); }
+    let gap = np_num::sub(hi,lo);
+    if !gap.good || gap.v > MAX_SIZE as i128 { return 0; }
+    let mut i = lo;
+    while i < hi {
+        let n = number(i,&mut t);
+        let r = scoped(&mut e,&b,id,n,p,depth,&mut t);
+        if !is_truth(r,&t) { return 0; }
+        if holds(r,&t) != every { return truth(!every,&mut t); }
+        i += 1;
+    }
+    truth(every,&mut t)
+}
+
+fn record_value(e: &mut Eval, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let c = arg(&t,a,0);
+    let fields = ob_datatypes::record(&b.types,c);
+    let n = ob_datatypes::size(&b.types,fields);
+    if fields == 0 || count(&t,a) != 1+2*n { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    for i in 0usize..n {
+        let label = ob_datatypes::at(&b.types,fields,2*i);
+        let at = field_slot(a,label,&t);
+        if at == 0 { return 0; }
+        let arg_part = arg(&t,a,at);
+        let v = eval(&mut e,&b,arg_part,depth,&mut t);
+        if v == 0 || carrier(v,&mut t) != ob_datatypes::at(&b.types,fields,2*i+1) { return 0; }
+        push(&mut xs,label);
+        push(&mut xs,v);
+    }
+    mk(STRUCT,&xs,&mut t)
+}
+// The operand that holds a field of a record literal, or 0.
+pub fn field_slot(a: u64, label: u64, t: &Terms) -> usize {
+    let mut i = 1usize;
+    while i < count(&t,a) { if arg(&t,a,i) == label { return i+1; } i += 2; }
+    0
+}
+
+fn matched(e: &mut Eval, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let arg_part = arg(&t,a,0);
+    let v = eval(&mut e,&b,arg_part,depth,&mut t);
+    if v == 0 { return 0; }
+    let absent = kind(&t,v) == NONE;
+    let present = is_present(v,&t);
+    let mut i = 1usize;
+    while i < count(&t,a) {
+        let p = arg(&t,a,i);
+        let k = kind(&t,p);
+        let arm = arg(&t,a,i+1);
+        let id = np_term::pattern_binder(&t,p);
+        if k == P_SOME && present && id != 0 { let arg_part_2 = arg(&t,v,1); return scoped(&mut e,&b,id,arg_part_2,arm,depth,&mut t); }
+        let same = k == P_CTOR && kind(&t,v) == CTOR && arg(&t,p,0) == arg(&t,v,0) && arg(&t,p,1) == arg(&t,v,1) && arg(&t,p,2) == arg(&t,v,2);
+        if k == P_WILD || (k == P_NONE && absent) || (k == P_SOME && present) || same { return eval(&mut e,&b,arm,depth,&mut t); }
+        i += 2;
+    }
+    0
+}
+
+pub fn bounded(e: &mut Eval, v: u64, t: &Terms) -> u64 uses alloc {
+    if v == 0 || total(&mut e,v,&t) > MAX_SIZE { return 0; }
+    v
+}
+
+pub fn eval(e: &mut Eval, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH || e.fuel == 0 { return 0; }
+    e.fuel -= 1;
+    let n = depth+1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let v = lookup(&e,arg(&t,a,0));
+        if v == 0 { e.missing = arg(&t,a,0); return 0; }
+        return bounded(&mut e,v,&t);
+    }
+    if k == INT { let int_value_part = np_num::int_value(&t,a); return checked(int_value_part,&mut t); }
+    if k == NAT { let x = np_num::value(&t,a); return if x.good && x.v <= 4294967295 { a } else { 0 }; }
+    if k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == UNIT || k == NONE { return a; }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let arg_part = arg(&t,a,1);
+        let x = eval(&mut e,&b,arg_part,n,&mut t);
+        if x == 0 { return 0; }
+        if kind(&t,x) == FALSE && op == AND { return x; }
+        if (kind(&t,x) == FALSE && op == IMP) || (kind(&t,x) == TRUE && op == OR) { return truth(true,&mut t); }
+        let arg_part_2 = arg(&t,a,2);
+        let y = eval(&mut e,&b,arg_part_2,n,&mut t);
+        return if y == 0 { 0 } else { binary(op,x,y,&mut t) };
+    }
+    if k == NOT || k == BNOT || k == NEG {
+        let arg_part_3 = arg(&t,a,0);
+        let x = eval(&mut e,&b,arg_part_3,n,&mut t);
+        if k == NOT { return if is_truth(x,&t) { let part = !holds(x,&t); truth(part,&mut t) } else { 0 }; }
+        if k == BNOT { return if is_flag(x,&t) { let kind_part = kind(&t,x) == BFALSE; flag(kind_part,&mut t) } else { 0 }; }
+        return if is_number(x,&t) { let neg_part = np_num::neg(int_of(x,&t)); checked(neg_part,&mut t) } else { 0 };
+    }
+    let at = np_term::conditional(k);
+    if at != np_term::NO_SLOT {
+        let arg_part_4 = arg(&t,a,at);
+        let c = eval(&mut e,&b,arg_part_4,n,&mut t);
+        if !is_truth(c,&t) { return 0; }
+        let arg_part_5 = arg(&t,a,if holds(c,&t) { at+1 } else { at+2 });
+        let v = eval(&mut e,&b,arg_part_5,n,&mut t);
+        if v != 0 && (k == CITE || k == CDITE) && carrier(v,&mut t) != arg(&t,a,0) { return 0; }
+        return v;
+    }
+    if k == LET {
+        let arg_part_6 = arg(&t,a,2);
+        let v = eval(&mut e,&b,arg_part_6,n,&mut t);
+        if v == 0 || carrier(v,&mut t) != arg(&t,a,1) { return 0; }
+        let arg_part_7 = arg(&t,a,0);
+        let arg_part_8 = arg(&t,a,3);
+        return scoped(&mut e,&b,arg_part_7,v,arg_part_8,n,&mut t);
+    }
+    if k == MATCH { return matched(&mut e,&b,a,n,&mut t); }
+    if k == FORALL || k == EXISTS {
+        let g = element_guard(a,&t);
+        if g.list != 0 {
+            let arg_part_9 = arg(&t,a,0);
+            let r = guarded(&mut e,&b,g,arg_part_9,n,&mut t);
+            if r == SPENT { return 0; }
+            if r != 0 { return r; }
+        }
+        return quantified(&mut e,&b,a,n,&mut t);
+    }
+    if k == SPECFN { let none: Vec<u64> = vec_new(); return call_function(&mut e,&b,a,&none,n,&mut t); }
+    if k == CTOR {
+        let c = carrier(a,&mut t);
+        let row = ob_datatypes::variants(&b.types,c);
+        for i in 0usize..ob_datatypes::size(&b.types,row) { if ob_datatypes::at(&b.types,row,i) == a { return a; } }
+        return 0;
+    }
+    let mut v = 0u64;
+    if k == PROJ || k == UPDATE {
+        let arg_part_10 = arg(&t,a,0);
+        let s = eval(&mut e,&b,arg_part_10,n,&mut t);
+        if s == 0 || kind(&t,s) != STRUCT { return 0; }
+        let field = field_slot(s,arg(&t,a,1),&t);
+        if field == 0 { return 0; }
+        v = arg(&t,s,field);
+        if k == UPDATE {
+            let arg_part_11 = arg(&t,a,2);
+            let x = eval(&mut e,&b,arg_part_11,n,&mut t);
+            if x == 0 || carrier(x,&mut t) != carrier(v,&mut t) { return 0; }
+            let mut xs = operands(&t,s);
+            xs[field] = x;
+            v = mk(STRUCT,&xs,&mut t);
+        }
+        return bounded(&mut e,v,&t);
+    }
+    if k == STRUCT { v = record_value(&mut e,&b,a,n,&mut t); return bounded(&mut e,v,&t); }
+    if k != LIST && k != APP { return 0; }
+    if k == LIST && count(&t,a) > MAX_SIZE+1 { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) {
+        let arg_part_12 = arg(&t,a,i);
+        let x = eval(&mut e,&b,arg_part_12,n,&mut t);
+        if x == 0 { return 0; }
+        push(&mut xs,x);
+    }
+    let head = arg(&t,a,0);
+    if k == LIST {
+        let mut all: Vec<u64> = vec_new();
+        push(&mut all,head);
+        for i in 0usize..xs.len() { if carrier(xs[i],&mut t) != head { return 0; } push(&mut all,xs[i]); }
+        v = mk(LIST,&all,&mut t);
+    } else if kind(&t,head) == SPECFN { return call_function(&mut e,&b,head,&xs,n,&mut t); }
+    else { v = builtin(&mut e,&b,head,&xs,&mut t); }
+    bounded(&mut e,v,&t)
+}
+
+// ---- Goals ------------------------------------------------------------------------
+
+// Take the value of a goal variable from an equation with a closed side.
+fn learn(e: &mut Eval, b: &Bodies, a: u64, outer: &Table, t: &mut Terms) uses alloc {
+    if is_op(&t,a,AND) {
+        let left_part = left(&t,a);
+        learn(&mut e,&b,left_part,&outer,&mut t);
+        let right_part = right(&t,a);
+        learn(&mut e,&b,right_part,&outer,&mut t);
+    }
+    if !is_op(&t,a,EQ) { return; }
+    for side in 0usize..2 {
+        let x = arg(&t,a,1+side);
+        let r = arg(&t,a,2-side);
+        if kind(&t,x) != VAR { continue; }
+        let id = arg(&t,x,0);
+        let c = np_map::get(&outer,id);
+        if c == 0 || lookup(&e,id) != 0 { continue; }
+        let v = eval(&mut e,&b,r,0,&mut t);
+        if v != 0 && carrier(v,&mut t) == c { learned(&mut e,id,v); }
+    }
+}
+
+pub fn rewrite(e: &mut Eval, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if e.fuel == 0 || depth > MAX_DEPTH { return a; }
+    let v = eval(&mut e,&b,a,depth,&mut t);
+    if v != 0 {
+        let size = total(&mut e,v,&t);
+        if size > e.fuel || size > MAX_SIZE { return a; }
+        e.fuel -= size;
+        return term_of(v,&mut t);
+    }
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != np_term::NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = rewrite(&mut e,&b,xs[at],depth+1,&mut t);
+        i += 1;
+    }
+    if i == 0 { return a; }
+    mk(k,&xs,&mut t)
+}
+
+// Compute the closed subterms of a goal. An equation of a hypothesis gives
+// its variable a value in later hypotheses and in the claim.
+pub fn reduce(b: &Bodies, g: &mut Goal, t: &mut Terms) uses alloc {
+    let mut e = new_eval(180000,32768);
+    if g.binders.len() == 0 && g.hyps.len() == 0 {
+        e.fuel = 10000000;
+        e.cache_room = 500000;
+        let v = run(&mut e,&b,g.claim,&mut t);
+        if is_truth(v,&t) { g.claim = v; return; }
+        e.fuel = 180000;
+    }
+    let mut outer = np_map::new_table();
+    let mut i = 0usize;
+    while i < g.binders.len() { np_map::set(&mut outer,g.binders[i],g.binders[i+1]); i += np_goal::BIND; }
+    for h in 0usize..g.hyps.len() {
+        let next = rewrite(&mut e,&b,g.hyps[h],0,&mut t);
+        g.hyps[h] = next;
+        learn(&mut e,&b,next,&outer,&mut t);
+    }
+    g.claim = rewrite(&mut e,&b,g.claim,0,&mut t);
+}
+
+// Decide a claim for every case of a last hypothesis that is a disjunction
+// of complete assignments. The caller checks where the hypothesis is from.
+pub fn projected_contract(b: &Bodies, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() == 0 { return false; }
+    let mut outer = np_map::new_table();
+    let mut i = 0usize;
+    while i < g.binders.len() { np_map::set(&mut outer,g.binders[i],g.binders[i+1]); i += np_goal::BIND; }
+    let mut e = new_eval(10000000,500000);
+    let mut rows: Vec<u64> = vec_new();
+    push(&mut rows,g.hyps[g.hyps.len()-1]);
+    while rows.len() > 0 {
+        let row = np_map::pop(&mut rows);
+        if kind(&t,row) == FALSE { continue; }
+        if is_op(&t,row,OR) { push(&mut rows,left(&t,row)); push(&mut rows,right(&t,row)); continue; }
+        let mut values: Vec<u64> = vec_new();
+        if !assignment(&mut e,&b,row,&outer,&mut values,&mut t) { return false; }
+        np_map::append(&mut e.env,&values);
+        let v = run(&mut e,&b,g.claim,&mut t);
+        forget(&mut e,0);
+        if !holds(v,&t) { return false; }
+    }
+    true
+}
+fn assignment(e: &mut Eval, b: &Bodies, row: u64, outer: &Table, values: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let mut parts: Vec<u64> = vec_new();
+    push(&mut parts,row);
+    while parts.len() > 0 {
+        let a = np_map::pop(&mut parts);
+        if kind(&t,a) == TRUE { continue; }
+        if is_op(&t,a,AND) { push(&mut parts,right(&t,a)); push(&mut parts,left(&t,a)); continue; }
+        if !is_op(&t,a,EQ) || kind(&t,left(&t,a)) != VAR { return false; }
+        let id = arg(&t,left(&t,a),0);
+        let c = np_map::get(&outer,id);
+        if c == 0 { return false; }
+        let right_part = right(&t,a);
+        let v = run(&mut e,&b,right_part,&mut t);
+        if v == 0 || carrier(v,&mut t) != c { return false; }
+        let mut i = 0usize;
+        while i < values.len() { if values[i] == id { return false; } i += 2; }
+        push(&mut values,id);
+        push(&mut values,v);
+    }
+    true
+}

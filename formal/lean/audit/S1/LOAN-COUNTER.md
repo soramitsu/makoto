@@ -74,15 +74,15 @@ of pair one. Both flags become 9, both initial bytes take the original
 right flag of pair zero, left byte two and right byte one become 8.
 The last dispatch runs even for zero.
 
-The [Rust harness](loan_counter.rs) and [Lean exercise](LoanCounterDifferential.lean)
+The [interpreter harness](observers/s1_vm.mkt) and [Lean exercise](LoanCounterDifferential.lean)
 ran all 256 `count` arguments and all 255 admitted `step` arguments.
 Each trial used one array with byte `i` equal to `(n + 89*i) mod 256`.
 The comparison checked the procedure, input byte, input array, return
-value and 14,308 output bytes. Rust reported 1,622,357 interpreter
+value and 14,308 output bytes. The harness reported 1,622,357 interpreter
 steps and 264,186 satisfied checks. No checks failed or remained
 unknown. The VM also refused four invalid runs. Nine comparison
 mutations were rejected. These runs test the correspondence to the
-Rust implementation. The Lean proof quantifies over every well-shaped
+production interpreter. The Lean proof quantifies over every well-shaped
 input array.
 
 ## Reproduction
@@ -104,9 +104,10 @@ The archive and full runs below use the actual Lean observations.
 sh formal/lean/audit/S1/loan_cases/check.sh
 ```
 
-Add `--rust` to rebuild the [observer](production.rs) and [interpreter
-harness](loan_counter.rs) from the locked offline Cargo dependencies in a
-disposable target directory. This mode compares the three fresh Rust traces
+Add `--live` to build the [observer](observers/production.mkt) and [interpreter
+harness](observers/runs.mkt) with the self-hosted compiler. `MAKOTO_SEED`
+names it. The default is `target/toolchain/makoto-seed`. This mode compares
+the three fresh traces
 with the fixtures. For the original counter’s 24-goal inventory it also
 checks the literal proofs and the transport to a representative scalar
 inventory against the original source hashes. It regenerates the two

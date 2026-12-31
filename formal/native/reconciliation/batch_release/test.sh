@@ -32,15 +32,22 @@ printf 'clang\000a b\000\000' >expected
 read_result clang >actual
 cmp actual expected
 echo '{"thread_cpu":true}' >manifest
-printf 'rustc\000--cfg\000thread_cpu\000' >expected
-read_result rustc >actual
+printf 'clang\000' >expected
+read_result clang >actual
 cmp actual expected
+# The caller's compiler is only a recorded name. Nobody gets its command.
+for mode in rustc rebuild; do
+    reject "$mode"
+    grep -q 'the archived Rust caller cannot be built again' error
+done
 echo '{"thread_cpu":"true"}' >manifest
 reject clang
 echo '{"thread_cpu":true}' >manifest
-echo '{"thread":[["rustc"],["rustc","a\u0000b"]]}' >recipe
-reject clang
-reject rustc
+for commands in '["rustc"],["rustc"]' '["clang"],["clang"]' '["clang"]' '["clang","a\u0000b"],["rustc"]' \
+                '["clang"],["rustc"],["clang"]'; do
+    printf '{"thread":[%s]}' "$commands" >recipe
+    reject clang
+done
 
 echo '{"core":"source","ofuda_sha256":"receipt","summary":{"proved":2,"open":0}}' >projection
 cp projection restored
@@ -89,17 +96,57 @@ reject source
 echo object >archive/kernel.o
 cp archive/kernel.o build/
 echo link >archive/measure
-echo fresh >build/measure
+for name in main.rs oracles.rs selfcheck.rs timing.rs; do echo "$name" >"archive/$name"; done
 hash() { shasum -a 256 <"$1" | cut -d ' ' -f1; }
-printf '{"image_sha256":"%s","rebuild_sha256":"%s","function_sha256":"body"}\n' \
-    "$(hash archive/measure)" "$(hash build/measure)" >comparison
-read_result rebuild >actual
-mv actual rebuild
+record() {
+    printf '{"thread_cpu":true,"files":{"extra":"kept"'
+    for name in main.rs oracles.rs selfcheck.rs timing.rs kernel.c kernel.o measure; do
+        printf ',"%s":"%s"' "$name" "$(hash "archive/$name")"
+    done
+    printf '}}\n'
+}
+compared() {
+    printf '{"image_sha256":"%s","rebuild_sha256":"%s","whole_file_identical":true,"function_sha256":"body"}\n' "$1" "$2"
+}
+record >manifest
+compared "$(hash archive/measure)" "$(hash archive/measure)" >comparison
+read_result image >actual
+jq -e --arg o "$(hash archive/kernel.o)" --arg i "$(hash archive/measure)" --arg s "$(hash archive/timing.rs)" \
+    '.object_sha256 == $o and .image_sha256 == $i and .function_sha256 == "body" and .caller_rebuilt == false and
+     .caller_sources["timing.rs"] == $s and (.caller_sources|length) == 5 and
+     (has("rebuild_sha256") or has("whole_file_identical") | not)' actual >/dev/null
+mv actual image
 echo changed >>build/kernel.o
-reject rebuild
+reject image
+grep -q 'changed C object' error
 cp archive/kernel.o build/
-echo changed >>build/measure
-reject rebuild
+# Every file of the archived caller stays tied to its record, and the
+# comparison must be about the archived image itself.
+for name in main.rs oracles.rs selfcheck.rs timing.rs kernel.c kernel.o measure; do
+    cp "archive/$name" saved
+    echo changed >>"archive/$name"
+    cp archive/kernel.o build/
+    compared "$(hash archive/measure)" "$(hash archive/measure)" >comparison
+    reject image
+    grep -q 'archived caller or image differs from its record' error
+    mv saved "archive/$name"
+    cp archive/kernel.o build/
+    sed "s/,\"$name\":\"[0-9a-f]*\"//" manifest >shorter
+    cp manifest saved
+    mv shorter manifest
+    compared "$(hash archive/measure)" "$(hash archive/measure)" >comparison
+    reject image
+    mv saved manifest
+done
+compared "$(hash archive/measure)" "$(hash archive/kernel.o)" >comparison
+reject image
+grep -q 'changed archived image' error
+compared "$(hash archive/kernel.o)" "$(hash archive/kernel.o)" >comparison
+reject image
+echo '{"thread_cpu":true}' >manifest
+compared "$(hash archive/measure)" "$(hash archive/measure)" >comparison
+reject image
+record >manifest
 
 cp manifest archive/manifest.json
 echo '{}' >base/manifest.json
@@ -107,7 +154,8 @@ echo '{"count":1}' >previous/manifest.json
 echo '{"cycles":1,"median":1.6}' >timing
 echo '{"function_sha256":"body","object_sha256":"o","c_sha256":"c","image_sha256":"i"}' >fixture
 read_result report >actual
-jq -e '.source.locked_files == 3 and .timing.median == 1.6 and (.baseline_manifest_sha256|length) == 64' actual >/dev/null
+jq -e '.source.locked_files == 3 and .timing.median == 1.6 and .image.caller_rebuilt == false and
+    (.baseline_manifest_sha256|length) == 64' actual >/dev/null
 for pair in room:payment grouped:capacity count:grouped delta:count; do
     read_result report "${pair%:*}" >actual
     jq -e --arg k "${pair#*:}_manifest_sha256" '.[$k] | length == 64' actual >/dev/null

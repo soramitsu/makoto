@@ -1,0 +1,445 @@
+// Recognize the input helpers in the C emitted by emit.mkt.
+// This is a reader for the generated dialect, not a C preprocessor.
+// The C ABI, system headers and library functions remain assumptions.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::alpha;
+use prooflex::space;
+use prooflex::same;
+
+// The emitter never uses line splicing or trigraphs. Refuse these
+// before lexing since they can change where comments and tokens end.
+fn plain(s: &[u8]) -> bool {
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if (c < 32 && !space(c)) || c > 126 { return false; }
+        if i+1 < s.len() {
+            if c == 92 && (s[i+1] == 10 || s[i+1] == 13) { return false; }
+            if c == 63 && s[i+1] == 63 { return false; }
+        }
+    }
+    true
+}
+
+fn compound(a: u8, b: u8) -> bool {
+    if b == 61 {
+        return a == 33 || a == 37 || a == 38 || a == 42 || a == 43 || a == 45
+            || a == 47 || a == 60 || a == 61 || a == 62 || a == 94 || a == 124;
+    }
+    if a == 45 && b == 62 { return true; }
+    return a == b && (a == 38 || a == 43 || a == 45 || a == 60 || a == 62 || a == 124);
+}
+
+// Return the start of the next token. The length is a valid EOF
+// position. None means the file ended in a token or is unsupported.
+fn scan(s: &[u8], p: &mut Scan) -> Option<usize> {
+    while p.at < s.len() {
+        let i = p.at;
+        let c = s[i];
+        p.at += 1;
+        if space(c) { continue; }
+        if c == 47 && p.at < s.len() && s[p.at] == 47 {
+            while p.at < s.len() && s[p.at] != 10 && s[p.at] != 13 { p.at += 1; }
+            continue;
+        }
+        if c == 47 && p.at < s.len() && s[p.at] == 42 {
+            p.at += 1;
+            while p.at+1 < s.len() && (s[p.at] != 42 || s[p.at+1] != 47) { p.at += 1; }
+            if p.at+1 >= s.len() { return None; }
+            p.at += 2;
+            continue;
+        }
+        if c == 34 || c == 39 {
+            while p.at < s.len() {
+                let b = s[p.at];
+                p.at += 1;
+                if b == c {
+                    if c == 39 && p.at == i+2 { return None; }
+                    return Some(i);
+                }
+                if b == 10 || b == 13 { return None; }
+                if b == 92 {
+                    if p.at == s.len() { return None; }
+                    p.at += 1;
+                }
+            }
+            return None;
+        }
+        if alpha(c) {
+            while p.at < s.len() && alpha(s[p.at]) { p.at += 1; }
+        } else if c == 92 || c == 64 || c == 96 || c == 36 { return None; }
+        else if p.at < s.len() {
+            let b = s[p.at];
+            // Alternate spellings of brackets and # are never emitted.
+            if (c == 60 && (b == 58 || b == 37)) || (c == 58 && b == 62)
+                || (c == 37 && (b == 58 || b == 62)) { return None; }
+            if compound(c,b) { p.at += 1; }
+        }
+        return Some(i);
+    }
+    Some(s.len())
+}
+
+fn eat(s: &[u8], p: &mut Scan, pattern: &[u8]) -> bool {
+    let mut q = Scan { at: p.at };
+    let mut t = Scan { at: 0 };
+    while t.at < pattern.len() {
+        let mut a = 0usize;
+        let mut b = 0usize;
+        match scan(&s,&mut q) { Some(i) => { a = i; }, None => { return false; }, }
+        match scan(&pattern,&mut t) { Some(i) => { b = i; }, None => { return false; }, }
+        if !same(&s[a..q.at],&pattern[b..t.at]) { return false; }
+    }
+    p.at = q.at;
+    true
+}
+fn pick(s: &[u8], p: &mut Scan, normal: &[u8], other: &[u8]) -> Option<bool> {
+    if eat(&s,&mut p,&normal) { return Some(true); }
+    if eat(&s,&mut p,&other) { return Some(false); }
+    None
+}
+
+struct Host {
+    reserve: bool, push: bool, input: bool, read: bool, arg: bool,
+    guard: bool, view: bool, length: bool,
+    fits: bool, expand: bool, room: bool, index: bool, next: bool, put: bool,
+    end: bool, some: bool, get: bool, absent: bool, long: bool, copy: bool,
+}
+fn empty() -> Host {
+    Host { reserve: false, push: false, input: false, read: false, arg: false,
+        guard: false, view: false, length: false,
+        fits: false, expand: false, room: false, index: false, next: false, put: false,
+        end: false, some: false, get: false, absent: false, long: false, copy: false }
+}
+
+fn guard(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.guard || !eat(&s,&mut p,b"(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}") {
+        return None;
+    }
+    h.guard = true;
+    Some(())
+}
+fn view(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.view || !eat(&s,&mut p,b"(m_vec v){if(!v.len)return LIT(\"\");return (m_slice){v.data,") {
+        return None;
+    }
+    h.length = pick(&s,&mut p,b"v.len",b"0")?;
+    if !eat(&s,&mut p,b"};}") { return None; }
+    h.view = true;
+    Some(())
+}
+
+fn reserve(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.reserve || !eat(&s,&mut p,b"(m_vec *v,m_usize n){if(n>SIZE_MAX-v->len)return 0;")
+        || !eat(&s,&mut p,b"m_usize needed=v->len+n;if(needed") { return None; }
+    h.fits = pick(&s,&mut p,b"<=",b"<")?;
+    if !eat(&s,&mut p,b"v->cap)return 1;if(v->cap<=SIZE_MAX/2 && needed") { return None; }
+    h.expand = pick(&s,&mut p,b"<",b"<=")?;
+    if !eat(&s,&mut p,b"v->cap*2)needed=v->cap*2;m_u8 *p=realloc(v->data,needed);")
+        || !eat(&s,&mut p,b"if(!p)return 0;v->data=p;v->cap=needed;return 1;}") { return None; }
+    h.reserve = true;
+    Some(())
+}
+fn push(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.push || !eat(&s,&mut p,b"(m_vec *v,m_u8 x){check(v->len") { return None; }
+    h.room = pick(&s,&mut p,b"<",b"<=")?;
+    if !eat(&s,&mut p,b"v->cap);v->data[") { return None; }
+    h.index = !eat(&s,&mut p,b"++");
+    if !eat(&s,&mut p,b"v->len") { return None; }
+    h.next = !h.index || eat(&s,&mut p,b"++");
+    if !eat(&s,&mut p,b"]=") { return None; }
+    h.put = pick(&s,&mut p,b"x",b"0")?;
+    if !eat(&s,&mut p,b";}") { return None; }
+    h.push = true;
+    Some(())
+}
+fn input(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.input || !eat(&s,&mut p,b"(void){int c=getchar();check(c!=EOF ||") { return None; }
+    h.end = eat(&s,&mut p,b"!");
+    if !eat(&s,&mut p,b"ferror(stdin));return c;}") { return None; }
+    h.input = true;
+    Some(())
+}
+fn read(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.read || !eat(&s,&mut p,b"(void){int c=input();return (m_opt_u8){c") { return None; }
+    h.some = pick(&s,&mut p,b"!=",b"==")?;
+    if !eat(&s,&mut p,b"EOF,c==EOF?0:") { return None; }
+    h.get = pick(&s,&mut p,b"(m_u8)c",b"0")?;
+    if !eat(&s,&mut p,b"};}") { return None; }
+    h.read = true;
+    Some(())
+}
+fn argument(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<()> {
+    if h.arg || !eat(&s,&mut p,b"(m_usize i,m_bytes out){if(i") { return None; }
+    h.absent = pick(&s,&mut p,b">=",b">")?;
+    if !eat(&s,&mut p,b"(m_usize)m_argc)return -ENOENT;size_t n=strlen(m_argv[i]);if(n") { return None; }
+    h.long = pick(&s,&mut p,b">",b">=")?;
+    if !eat(&s,&mut p,b"out.len)return -ENOBUFS;if(n)memcpy(out.data,m_argv[i],") { return None; }
+    h.copy = pick(&s,&mut p,b"n",b"0")?;
+    if !eat(&s,&mut p,b");return (m_i64)n;}") { return None; }
+    h.arg = true;
+    Some(())
+}
+
+fn target(name: &[u8]) -> bool {
+    return same(&name,b"check") || same(&name,b"view")
+        || same(&name,b"f_vec_try_reserve") || same(&name,b"f_vec_push")
+        || same(&name,b"input") || same(&name,b"f_read_byte") || same(&name,b"f_os_arg");
+}
+fn header(s: &[u8], p: &mut Scan, h: &mut Host) -> Option<bool> {
+    if eat(&s,&mut p,b"void check") { guard(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"m_slice view") { view(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"m_bool f_vec_try_reserve") { reserve(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"void f_vec_push") { push(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"int input") { input(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"m_opt_u8 f_read_byte") { read(&s,&mut p,&mut h)?; }
+    else if eat(&s,&mut p,b"m_i64 f_os_arg") { argument(&s,&mut p,&mut h)?; }
+    else { return Some(false); }
+    Some(true)
+}
+
+// Generated directives occupy one physical line. Only permit macro
+// names used by the emitter, never a redefinition of a helper token.
+fn listed(name: &[u8], list: &[u8]) -> bool {
+    let mut start = 0usize;
+    for i in 0usize..list.len() {
+        if list[i] == 32 {
+            if same(&name,&list[start..i]) { return true; }
+            start = i+1;
+        }
+    }
+    same(&name,&list[start..list.len()])
+}
+fn macro_name(name: &[u8]) -> bool {
+    if listed(&name,b"MAKOTO_MODEL_INTEGER _DARWIN_C_SOURCE _DEFAULT_SOURCE _POSIX_C_SOURCE") ||
+        listed(&name,b"WORDS LIT SAVE_ROWS RECORD_SERIES f_slice_swap INLINE_SERIES OWNED_SERIES") ||
+        listed(&name,b"U32S SEQ64 BYTES M_U128_MAX M_I128_MAX M_I128_MIN FLAGS I64S U16S f_main") ||
+        listed(&name,b"Z zcmp zfit_signed zfit zneg zadd zsub zmul zquot zremu") ||
+        listed(&name,b"bigadd bigmul bigsub bigusub bigand bigor bigxor bignot bigshl bigshr bigquot bigremu") {
+        return true;
+    }
+    // Bootstrap integer helpers have source positions in their names.
+    if name.len() < 10 || !same(&name[0..2],b"f_") { return false; }
+    let mut j = 2usize;
+    while j < name.len() && name[j] >= 48 && name[j] <= 57 { j += 1; }
+    return j > 2 && j+6 < name.len() && same(&name[j..j+6],b"_zmag_");
+}
+fn balance(c: u8, close: &mut [u8], depth: usize, floor: usize) -> Option<usize> {
+    if c == 40 || c == 91 || c == 123 {
+        if depth == close.len() { return None; }
+        if c == 40 { close[depth] = 41; }
+        else if c == 91 { close[depth] = 93; }
+        else { close[depth] = 125; }
+        return Some(depth+1);
+    }
+    if c == 41 || c == 93 || c == 125 {
+        if depth <= floor || close[depth-1] != c { return None; }
+        return Some(depth-1);
+    }
+    Some(depth)
+}
+// f_main is an alias only for the auxiliary integer program. It must
+// cover its prototype and definition, and end before the kernel entry.
+struct Directive { level: usize, branch: bool, depth: usize, alias: usize, literal: bool }
+fn directive(s: &[u8], start: usize, p: &mut Scan, d: &mut Directive, depth: usize) -> Option<()> {
+    let mut i = start;
+    while i > 0 && s[i-1] != 10 && s[i-1] != 13 {
+        if !space(s[i-1]) { return None; }
+        i -= 1;
+    }
+    let a = p.at;
+    while p.at < s.len() && s[p.at] != 10 && s[p.at] != 13 { p.at += 1; }
+    line_directive(&s[a..p.at],&mut d,depth)
+}
+fn line_directive(line: &[u8], d: &mut Directive, depth: usize) -> Option<()> {
+    let mut q = Scan { at: 0 };
+    if eat(&line,&mut q,b"ifdef MAKOTO_TEST") || eat(&line,&mut q,b"ifdef MAKOTO_MODEL_INTEGER")
+        || eat(&line,&mut q,b"ifdef M_TASK_PERMITS") || eat(&line,&mut q,b"if defined(__APPLE__)") {
+        if d.level != 0 { return None; }
+        d.level = 1;
+        d.branch = false;
+        d.depth = depth;
+    } else if eat(&line,&mut q,b"else") {
+        if d.level == 0 || d.branch || depth != d.depth { return None; }
+        d.branch = true;
+    } else if eat(&line,&mut q,b"endif") {
+        if d.level == 0 || depth != d.depth { return None; }
+        d.level = 0;
+    } else if eat(&line,&mut q,b"include <") {
+        if depth != 0 { return None; }
+        let first = q.at;
+        while q.at < line.len() && (alpha(line[q.at]) || line[q.at] == 46 || line[q.at] == 47) {
+            q.at += 1;
+        }
+        if !listed(&line[first..q.at],b"sys/stat.h sys/file.h fcntl.h unistd.h stdint.h stdio.h stdlib.h string.h errno.h dirent.h time.h sys/random.h stdatomic.h")
+            || !eat(&line,&mut q,b">") { return None; }
+    } else {
+        let define = eat(&line,&mut q,b"define");
+        if !define && !eat(&line,&mut q,b"undef") { return None; }
+        let j = scan(&line,&mut q)?;
+        if depth != 0 || !macro_name(&line[j..q.at]) { return None; }
+        if same(&line[j..q.at],b"f_main") {
+            if d.level != 0 { return None; }
+            if define {
+                if d.alias != 0 || !eat(&line,&mut q,b"mk_main") { return None; }
+                d.alias = 1;
+            } else {
+                if d.alias != 3 { return None; }
+                d.alias = 4;
+            }
+        } else if same(&line[j..q.at],b"LIT") {
+            if !define || d.literal || d.level != 0 || q.at == line.len() || line[q.at] != 40
+                || !eat(&line,&mut q,b"(s) ((m_slice){(const m_u8 *)(s),sizeof(s)-1})") { return None; }
+            d.literal = true;
+        } else if define {
+            let mut close = [0u8;512];
+            let mut inner = 0usize;
+            while q.at < line.len() {
+                let k = scan(&line,&mut q)?;
+                if k == line.len() { break; }
+                if same(&line[k..q.at],b"f_main") || same(&line[k..q.at],b"mk_main")
+                    || (target(&line[k..q.at]) && !same(&line[k..q.at],b"check")) { return None; }
+                inner = balance(line[k],&mut close,inner,0)?;
+            }
+            if inner != 0 { return None; }
+        }
+    }
+    if scan(&line,&mut q)? != line.len() { return None; }
+    Some(())
+}
+
+fn parse(s: &[u8]) -> Option<Host> {
+    if !plain(&s) { return None; }
+    let mut p = Scan { at: 0 };
+    let mut h = empty();
+    let mut d = Directive { level: 0, branch: false, depth: 0, alias: 0, literal: false };
+    let mut close = [0u8;512];
+    let mut depth = 0usize;
+    let mut boundary = true;
+    while p.at < s.len() {
+        let i = scan(&s,&mut p)?;
+        if i == s.len() { break; }
+        let c = s[i];
+        if c == 35 {
+            directive(&s,i,&mut p,&mut d,depth)?;
+            continue;
+        }
+        if same(&s[i..p.at],b"mk_main") { return None; }
+        if same(&s[i..p.at],b"f_main") && d.alias != 4 {
+            if depth != 0 || d.level != 0 { return None; }
+            let mut tail = Scan { at: p.at };
+            if d.alias == 1 && eat(&s,&mut tail,b"(void);") { d.alias = 2; }
+            else if d.alias == 2 && eat(&s,&mut tail,b"(void){") { d.alias = 3; }
+            else { return None; }
+        }
+        if same(&s[i..p.at],b"static") {
+            let found = header(&s,&mut p,&mut h)?;
+            if found {
+                if !boundary || depth != 0 || d.level != 0 || (h.view && !d.literal) { return None; }
+                continue;
+            }
+        }
+        if depth == 0 && target(&s[i..p.at]) { return None; }
+        let floor = if d.level == 0 { 0usize } else { d.depth };
+        depth = balance(c,&mut close,depth,floor)?;
+        boundary = c == 59 || c == 125;
+    }
+    if depth != 0 || d.level != 0 || !boundary || d.alias != 4 || !h.guard || !h.view { return None; }
+    if !h.reserve || !h.push || !h.input || !h.read || !h.arg { return None; }
+    Some(h)
+}
+
+fn less(strict: bool) uses io {
+    if strict { print_str("BiLt"); } else { print_str("BiLe"); }
+}
+fn byte(copy: bool) uses io {
+    if copy { print_str("c"); } else { print_str("BiZ"); }
+}
+fn negate(negative: bool) uses io {
+    if negative { print_str("Not"); } else { print_str("(fn p Prop p)"); }
+}
+fn emit(h: &Host) uses io {
+    print_str("(def HcFits (-> BiI BiI Prop) "); less(!h.fits); print_str(")\n");
+    print_str("(def HcExpand (-> BiI BiI Prop) "); less(h.expand); print_str(")\n");
+    print_str("(def HcRoom (-> BiI BiI Prop) "); less(h.room); print_str(")\n");
+    print_str("(def HcAt (-> BiI BiI) ");
+    if h.index { print_str("(fn n BiI n)"); } else { print_str("BiS"); }
+    print_str(")\n(def HcNext (-> BiI BiI) ");
+    if h.next { print_str("BiS"); } else { print_str("(fn n BiI n)"); }
+    print_str(")\n(def HcPut (-> BiI BiI) (fn c BiI "); byte(h.put); print_str("))\n");
+    print_str("(def HcEnd (-> Prop Prop) "); negate(h.end); print_str(")\n");
+    print_str("(def HcSome (-> Prop Prop) "); negate(h.some); print_str(")\n");
+    print_str("(def HcGet (-> BiI BiI) (fn c BiI "); byte(h.get); print_str("))\n");
+    print_str("(def HcAbsent (-> BiI BiI Prop) (fn i BiI argc BiI (");
+    less(!h.absent); print_str(" argc i)))\n");
+    print_str("(def HcLong (-> BiI BiI Prop) (fn n BiI size BiI (");
+    less(h.long); print_str(" size n)))\n");
+    print_str("(def HcCopy (-> BiI BiI) (fn n BiI ");
+    if h.copy { print_str("n"); } else { print_str("BiZ"); }
+    print_str("))\n(def HcLength (-> BiI BiI) (fn n BiI ");
+    if h.length { print_str("n"); } else { print_str("BiZ"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(h) => { emit(&h); 0 },
+    }
+}
+
+#[test]
+fn tokens() {
+    let mut p = Scan { at: 0 };
+    let s = b"/* fake static int input(){} */ x/* */++ // tail\n ->";
+    assert eat(&s,&mut p,b"x++ ->");
+    assert p.at == s.len();
+    p.at = 0;
+    assert !eat(b"x+ +",&mut p,b"x++");
+    assert !eat(b"i> =n",&mut p,b"i>=n");
+    assert scan(b"/* unclosed",&mut p) == None;
+    p.at = 0;
+    assert scan(b"\"bad\n",&mut p) == None;
+    assert !plain(b"// splice\\\nx");
+}
+#[test]
+fn byte_push() {
+    let mut p = Scan { at: 0 };
+    let mut h = empty();
+    let s = b"(m_vec *v,m_u8 x){check(v->len<v->cap);v->data[v->len++]=x;}";
+    assert push(&s,&mut p,&mut h) != None;
+    assert h.room && h.index && h.next && h.put;
+    p.at = 0;
+    assert push(&s,&mut p,&mut h) == None;
+    let mut alt = empty();
+    assert push(b"(m_vec*v,m_u8 x){check(v->len<=v->cap);v->data[++v->len]=0;}",&mut p,&mut alt) != None;
+    assert !alt.room && !alt.index && alt.next && !alt.put;
+}
+#[test]
+fn check_and_view() {
+    let mut p = Scan { at: 0 };
+    let mut h = empty();
+    assert guard(b"(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(0);}}",&mut p,&mut h) == None;
+    p.at = 0;
+    assert view(b"(m_vec v){if(!v.len)return LIT(\"\");return (m_slice){v.data,v.cap};}",&mut p,&mut h) == None;
+    p.at = 0;
+    assert view(b"(m_vec v){if(!v.len)return LIT(\"\");return (m_slice){v.data,v.len};}",&mut p,&mut h) != None;
+    assert h.view && h.length;
+}
+#[test]
+fn auxiliary_main() {
+    let mut d = Directive { level: 0, branch: false, depth: 0, alias: 0, literal: false };
+    assert line_directive(b"define f_main main",&mut d,0) == None;
+    assert line_directive(b"define f_main mk_main",&mut d,0) != None;
+    assert line_directive(b"define f_main mk_main",&mut d,0) == None;
+    assert line_directive(b"undef f_main",&mut d,0) == None;
+}

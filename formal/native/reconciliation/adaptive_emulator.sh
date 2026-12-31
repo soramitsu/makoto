@@ -41,7 +41,7 @@ trap 'exit 1' HUP INT TERM
 tool() {
     src=$here/$1
     if [ "$1" = image ]; then src=$here/../image; fi
-    sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$work/$1" >&2 || return 1
+    sh "$here/../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$work/$1" >&2 || return 1
     echo "$work/$1"
 }
 reader=${MACHO_IMAGE:-$(tool image)}

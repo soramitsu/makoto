@@ -1,0 +1,81 @@
+; Consecutive loads form one load. Every rule of the second trace
+; extends the invariant already established by the first.
+(thm IlSelf
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag s MsState (IaLoad d m key flag s s))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag s MsState
+      P McInv start (P s)
+      copy (Pi u MsState v MsState (-> (P u) (McPrefix u v)
+        (Pi x MsWord (-> (McLive v x) (McLive u x))) (RwLinks m Rw7 v) (McDecode d v) (P v)))
+      make (Pi u MsState v MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+        (-> (P u) (BiNat n) (RwNoWrap addr n) (RwLayout u addr n) (RwLayout v addr (BiS n))
+            (RwView m (RwCompact key) u) (RwView m (RwCompact key) v)
+            (RwMemos m Rw5 Rw6 flag u) (RwMemos m Rw5 Rw6 flag v) (RwPointer u p)
+            (RwWrite m u v (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+            (McOlder u (key k x y McZero)) (McDecode d v) (P v)))
+    start))
+(thm IlJoin
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState u MsState
+    (-> (IaLoad d m key flag s t) (IaLoad d m key flag t u) (IaLoad d m key flag s u)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState u MsState
+      first (IaLoad d m key flag s t) second (IaLoad d m key flag t u)
+      P McInv start (P s)
+      copy (Pi v MsState w MsState (-> (P v) (McPrefix v w)
+        (Pi x MsWord (-> (McLive w x) (McLive v x))) (RwLinks m Rw7 w) (McDecode d w) (P w)))
+      make (Pi v MsState w MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+        (-> (P v) (BiNat n) (RwNoWrap addr n) (RwLayout v addr n) (RwLayout w addr (BiS n))
+            (RwView m (RwCompact key) v) (RwView m (RwCompact key) w)
+            (RwMemos m Rw5 Rw6 flag v) (RwMemos m Rw5 Rw6 flag w) (RwPointer v p)
+            (RwWrite m v w (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+            (McOlder v (key k x y McZero)) (McDecode d w) (P w)))
+    (second P (first P start copy make) copy make)))
+; Retention needs the initial state in the invariant: each step keeps
+; every address that was live before the first load began.
+(def IlKept (-> MsDecode RwMemory MsState MsState Prop)
+  (fn d MsDecode m RwMemory s MsState u MsState (And (IaGood d m u) (McPrefix s u))))
+(thm IlKeepStep
+  (Pi d MsDecode m RwMemory s MsState u MsState v MsState
+    (-> (IlKept d m s u) (McExtend u v) (RwLinks m Rw7 v) (McDecode d v) (IlKept d m s v)))
+  (fn d MsDecode m RwMemory s MsState u MsState v MsState
+      old (IlKept d m s u) grow (McExtend u v) links (RwLinks m Rw7 v) read (McDecode d v)
+    (pair (IaGood d m v) (McPrefix s v)
+      (IaGrow d m u v (left (IaGood d m u) (McPrefix s u) old) grow links read)
+      (McPrefixes s u v (right (IaGood d m u) (McPrefix s u) old) (McOld u v grow)))))
+(thm IlPrefix
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState
+    (-> (RwZero flag) (IaGood d m s) (IaLoad d m key flag s t) (IlKept d m s t))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState
+      zero (RwZero flag) start (IaGood d m s) load (IaLoad d m key flag s t)
+    (load (IlKept d m s) (pair (IaGood d m s) (McPrefix s s) start (PnIdentity s))
+      (fn u MsState v MsState old (IlKept d m s u) prefix (McPrefix u v)
+          same (Pi x MsWord (-> (McLive v x) (McLive u x)))
+        (IlKeepStep d m s u v old (McInPlace u v prefix same)))
+      (fn u MsState v MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+          old (IlKept d m s u) nat (BiNat n) safe (RwNoWrap addr n)
+          before (RwLayout u addr n) after (RwLayout v addr (BiS n))
+          pre (RwView m (RwCompact key) u) post (RwView m (RwCompact key) v)
+          mem (RwMemos m Rw5 Rw6 flag u) written (RwMemos m Rw5 Rw6 flag v) ptr (RwPointer u p)
+          write (RwWrite m u v (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+          older (McOlder u (key k x y McZero)) read (McDecode d v)
+        (RwNodeNew inj sep m key flag u v addr n k x y l f p McZero McZero McZero
+          nat safe before after pre post mem written zero
+          (right (PnReach d u) (RwLinks m Rw7 u) (left (IaGood d m u) (McPrefix s u) old))
+          ptr write older (IlKept d m s v)
+          (fn fresh (McFresh u v (addr n)) hit (RwHit v (addr n) (key k x y McZero))
+              blank (RwBlank v (addr n)) edit (McEdit u v McNone) links (RwLinks m Rw7 v)
+              new (RwPointer v (addr n))
+            (IlKeepStep d m s u v old (McAllocate u v (addr n) fresh) links read)))))))
+(thm IlRetain
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState x MsWord
+    (-> (RwZero flag) (IaGood d m s) (IaLoad d m key flag s t) (McLive s x)
+        (And (McLive t x) (McSame (d s x) (d t x))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag s MsState t MsState x MsWord
+      zero (RwZero flag) start (IaGood d m s) load (IaLoad d m key flag s t) live (McLive s x)
+    (let kept (IlPrefix inj sep d m key flag s t zero start load)
+    (let prefix (right (IaGood d m t) (McPrefix s t) kept)
+    (let end (left (PnReach d t) (RwLinks m Rw7 t) (left (IaGood d m t) (McPrefix s t) kept))
+    (let read (left (McDecode d t) (McStable d t) (PnStable d t end))
+    (let stable (right (McDecode d s) (McStable d s)
+          (PnStable d s (left (PnReach d s) (RwLinks m Rw7 s) start)))
+      (pair (McLive t x) (McSame (d s x) (d t x))
+        (McKeep s t prefix x live)
+        (McReverse (d t x) (d s x) (stable t prefix read x live))))))))))

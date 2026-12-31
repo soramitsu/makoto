@@ -1,0 +1,162 @@
+// Each axis occupies a consecutive range in scales. A factor names a
+// place relative to its axis. Terms do not have a fixed degree.
+#[derive(Copy)]
+pub struct Axis { pub column: usize, pub start: usize, pub end: usize }
+
+#[derive(Copy)]
+pub struct Factor { pub axis: usize, pub place: usize }
+
+#[derive(Copy)]
+pub struct Term { pub coefficient: i128, pub start: usize, pub end: usize }
+
+pub struct Model {
+    pub axes: Vec<Axis>, pub scales: Vec<u64>,
+    pub terms: Vec<Term>, pub factors: Vec<Factor>,
+    pub intercept: i128, pub output: usize, pub queries: usize,
+}
+
+pub fn empty(output: usize) -> Model uses alloc {
+    let axes: Vec<Axis> = vec_new();
+    let terms: Vec<Term> = vec_new();
+    let factors: Vec<Factor> = vec_new();
+    let m = Model { axes: axes, scales: vec_new(), terms: terms, factors: factors,
+        intercept: 0, output: output, queries: 0 };
+    m
+}
+
+pub fn limit(width: usize) -> u64 {
+    assert width > 0 && width <= 64;
+    u64::MAX >> ((64-width) as u32)
+}
+
+pub fn minus(a: i128, b: i128) -> Option<i128> {
+    if (b > 0 && a < i128::MIN + b) || (b < 0 && a > i128::MAX + b) { return None; }
+    Some(a-b)
+}
+
+pub fn times(a: i128, b: u64) -> Option<i128> {
+    if b == 0 { return Some(0i128); }
+    let n = b as i128;
+    if a > i128::MAX/n || a < i128::MIN/n { return None; }
+    Some(a*n)
+}
+
+fn plus(a: i128, b: i128) -> Option<i128> {
+    if (b > 0 && a > i128::MAX-b) || (b < 0 && a < i128::MIN-b) { return None; }
+    Some(a+b)
+}
+
+pub fn valid(m: &Model, widths: &[usize]) -> bool {
+    if widths.len() == 0 || m.output == 0 || m.output > 64
+        || m.intercept < 0 || m.intercept > limit(m.output) as i128 { return false; }
+    for j in 0usize..widths.len() {
+        if widths[j] == 0 || widths[j] > 64 { return false; }
+    }
+    let mut cursor = 0usize;
+    for j in 0usize..m.axes.len() {
+        let a = m.axes[j];
+        if a.column >= widths.len() || (j > 0 && a.column <= m.axes[j-1].column)
+            || a.start != cursor || a.end <= a.start || a.end > m.scales.len()
+            || m.scales[a.start] != 1 || m.scales[a.end-1] > limit(widths[a.column]) { return false; }
+        for k in a.start+1..a.end {
+            if m.scales[k] <= m.scales[k-1] || m.scales[k]%m.scales[k-1] != 0 { return false; }
+        }
+        cursor = a.end;
+    }
+    if cursor != m.scales.len() { return false; }
+    cursor = 0;
+    for j in 0usize..m.terms.len() {
+        let t = m.terms[j];
+        if t.coefficient == 0 || t.start != cursor || t.end <= t.start || t.end > m.factors.len() { return false; }
+        for k in t.start..t.end {
+            let f = m.factors[k];
+            if f.axis >= m.axes.len() { return false; }
+            let a = m.axes[f.axis];
+            if f.place >= a.end-a.start { return false; }
+            if k != t.start {
+                let prev = m.factors[k-1];
+                if f.axis < prev.axis || (f.axis == prev.axis && f.place <= prev.place) { return false; }
+            }
+        }
+        cursor = t.end;
+    }
+    cursor == m.factors.len()
+}
+
+pub fn digit(scales: &[u64], a: Axis, place: usize, x: u64) -> u64 {
+    let i = a.start+place;
+    let q = x/scales[i];
+    if i+1 == a.end { q } else { q % (scales[i+1]/scales[i]) }
+}
+
+// Residuals and intermediate predictions need the signed range even
+// when the observed result and all of the inputs are unsigned.
+pub fn value(axes: &[Axis], scales: &[u64], terms: &[Term], factors: &[Factor], intercept: i128,
+              row: &[u64]) -> Option<i128> {
+    let mut sum = intercept;
+    for j in 0usize..terms.len() {
+        let t = terms[j];
+        let mut v = t.coefficient;
+        for k in t.start..t.end {
+            let f = factors[k];
+            let a = axes[f.axis];
+            if a.column >= row.len() { return None; }
+            let x = digit(&scales,a,f.place,row[a.column]);
+            let product = times(v,x)?;
+            v = product;
+            if v == 0 { break; }
+        }
+        let next = plus(sum,v)?;
+        sum = next;
+    }
+    Some(sum)
+}
+
+pub fn predict(m: &Model, row: &[u64]) -> Option<u64> {
+    // The seed can index a record vector inside a model but cannot
+    // borrow it as a slice. Walk the frozen terms in their stored order.
+    let mut sum = m.intercept;
+    for j in 0usize..m.terms.len() {
+        let t = m.terms[j];
+        let mut v = t.coefficient;
+        for k in t.start..t.end {
+            let f = m.factors[k];
+            let a = m.axes[f.axis];
+            if a.column >= row.len() { return None; }
+            let x = digit(&m.scales,a,f.place,row[a.column]);
+            let product = times(v,x)?;
+            v = product;
+            if v == 0 { break; }
+        }
+        let next = plus(sum,v)?;
+        sum = next;
+    }
+    if sum < 0 || sum > limit(m.output) as i128 { return None; }
+    Some(sum as u64)
+}
+
+pub fn same(a: &Model, b: &Model) -> bool {
+    if a.intercept != b.intercept || a.output != b.output || a.axes.len() != b.axes.len()
+        || a.terms.len() != b.terms.len() || a.scales.len() != b.scales.len()
+        || a.factors.len() != b.factors.len() { return false; }
+    for j in 0usize..a.axes.len() {
+        if a.axes[j].column != b.axes[j].column || a.axes[j].end != b.axes[j].end { return false; }
+    }
+    for j in 0usize..a.scales.len() { if a.scales[j] != b.scales[j] { return false; } }
+    for j in 0usize..a.terms.len() {
+        if a.terms[j].coefficient != b.terms[j].coefficient || a.terms[j].end != b.terms[j].end { return false; }
+    }
+    for j in 0usize..a.factors.len() {
+        if a.factors[j].axis != b.factors[j].axis || a.factors[j].place != b.factors[j].place { return false; }
+    }
+    true
+}
+
+#[test]
+fn signed_boundaries() {
+    assert times(i128::MIN,1) == Some(i128::MIN) && times(i128::MAX,1) == Some(i128::MAX);
+    assert times(i128::MIN,2) == None && times(i128::MAX,2) == None;
+    assert times(i128::MIN/2,2) == Some(i128::MIN);
+    assert minus(i128::MIN,1) == None && minus(i128::MAX,-1) == None;
+    assert minus(i128::MIN,i128::MIN) == Some(0i128);
+}

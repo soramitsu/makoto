@@ -1,0 +1,414 @@
+// Run the stored cases of the front end: fr_test_main FILE [print | core | mutants]
+//
+// A case is a line `# NAME 0.1` or `# NAME 0.2`, its source files, each
+// after a line `== PATH`, and after a line `--` the diagnostics that are
+// expected, one JSON object on each line. For an accepted package a line
+// `core sha256:DIGEST` of its canonical Core follows. A line `== std NAME`
+// links that module of the repository's std/, and with a directory, as in
+// `text/src/string`, its proof file too. A file of the case takes the place of
+// the module's own. The package is named `a`. `core *` stands for any digest:
+// the test it comes from asks only that the package is accepted.
+//
+// With the word `references` after the version, the references that are
+// written in the source are expected instead of the digest (fr_facts). With
+// `effects` it is the effects of the functions and of the program, and with
+// `review` the public functions without a contract in a specification file
+// and the digest of the trait implementations (fr_review). `denied` lists
+// the messages about effects when the manifest grants none, and `interfaces`
+// the modules with their specification files and the modules that these use.
+// With `some` as the last word each expected line is part of one of the lines,
+// in their order, and a line `no TEXT` stands for a text that is in none.
+//
+// `print` writes what this front end reports instead of comparing it. `core`
+// does the same and writes the canonical Core itself. `mutants` changes the
+// files of every case in the ways of tests/robust.rs in crates/makoto-front:
+// each result must be accepted, or refused with an error that is not E0890.
+use fr_state::Env;
+use diag::Diagnostics;
+use std::file_args::path_argument;
+
+fn line_end(t: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while j < t.len() && t[j] != 10 { j += 1; }
+    j
+}
+fn begins(t: &[u8], i: usize, head: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < head.len() {
+        if i + k >= t.len() || t[i + k] != head[k] { return false; }
+        k += 1;
+    }
+    true
+}
+fn next_mark(t: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < t.len() {
+        if begins(&t, i, b"== ") || begins(&t, i, b"--\n") || begins(&t, i, b"# ") { return i; }
+        i = line_end(&t, i) + 1;
+    }
+    t.len()
+}
+
+fn report(e: &Env, out: &mut Vec<u8>) uses alloc {
+    let list = fr_declare::sorted(&e.diags);
+    let mut i = 0usize;
+    while i < diag::count(&list) {
+        diag::write_json(&mut out, &list, i, &e.src, b"makoto.kamotsu.message.v0");
+        fr_state::put(&mut out, b"\n");
+        i += 1;
+    }
+}
+
+// Whether a line of `t` from `from` on has the text. The place after that
+// line, or 0.
+fn after_line_with(t: &[u8], from: usize, text: &[u8]) -> usize {
+    let mut i = from;
+    while i < t.len() {
+        if begins(&t, i, &text) { return line_end(&t, i) + 1; }
+        i += 1;
+    }
+    0
+}
+fn has_parts(said: &[u8], wanted: &[u8]) -> bool {
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i < wanted.len() {
+        let end = line_end(&wanted, i);
+        if begins(&wanted, i, b"no ") {
+            if after_line_with(&said, 0, &wanted[i + 3..end]) != 0 { return false; }
+        } else {
+            from = after_line_with(&said, from, &wanted[i..end]);
+            if from == 0 { return false; }
+        }
+        i = end + 1;
+    }
+    wanted.len() > 0
+}
+
+fn last_part(name: &[u8]) -> usize {
+    let mut i = name.len();
+    while i > 0 && name[i - 1] != 47 { i -= 1; }
+    i
+}
+
+// Whether the case has a file of this path itself.
+fn given(t: &[u8], first: usize, path: &[u8]) -> bool {
+    let mut i = first;
+    while begins(&t, i, b"== ") {
+        let end = line_end(&t, i);
+        if end - i - 3 == path.len() && begins(&t, i + 3, &path) { return true; }
+        i = next_mark(&t, end + 1);
+    }
+    false
+}
+
+// Add one file of a standard module to the case whose files begin at
+// `first`. False when there is none.
+fn standard_file(input: &mut diag::Sources, t: &[u8], first: usize, name: &[u8], tail: &[u8]) -> bool uses alloc, fs {
+    let mut path: Vec<u8> = vec_new();
+    fr_state::put(&mut path, b"src/");
+    fr_state::put(&mut path, &name[last_part(&name)..]);
+    fr_state::put(&mut path, &tail);
+    if given(&t, first, &path) { return true; }
+    let mut from: Vec<u8> = vec_new();
+    fr_state::put(&mut from, b"std/");
+    fr_state::put(&mut from, &name);
+    fr_state::put(&mut from, &tail);
+    let data = match std::file_snapshot::read(&from, 1048576) { Ok(data) => data, Err(_) => { return false; }, };
+    let f = diag::add_source(&mut input, &path, &data);
+    true
+}
+
+fn put_effects(out: &mut Vec<u8>, title: &[u8], set: u64) uses alloc {
+    fr_state::put(&mut out, &title);
+    let mut k = 0u64;
+    while k < 8 {
+        if set & core_types::effect_bit(k) != 0 { fr_state::put(&mut out, b" "); core_types::effect_name(k, &mut out); }
+        k += 1;
+    }
+    fr_state::put(&mut out, b"\n");
+}
+fn effects(e: &Env, std: &[u8], out: &mut Vec<u8>) uses alloc {
+    let facts = fr_facts::effects(&e, &std);
+    let fns = fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let mut i = 0usize;
+    while i < facts.listed.len() {
+        let f = fr_core::item(&e, fns, facts.listed[i] as usize);
+        core_types::put_name(&e.img, fr_core::at(&e, f, core_ids::FUNC_NAME), &mut out);
+        put_effects(&mut out, b" uses", facts.listed[i + 1]);
+        put_effects(&mut out, b"  calls use", facts.listed[i + 2]);
+        i += 3;
+    }
+    put_effects(&mut out, b"used", facts.used);
+    put_effects(&mut out, b"reachable", facts.reachable);
+}
+
+fn denied(e: &mut Env, std: &[u8], out: &mut Vec<u8>) uses alloc {
+    let facts = fr_facts::effects(&e, &std);
+    let before = diag::count(&e.diags);
+    let good = fr_facts::capabilities(&mut e, &facts, 0);
+    let mut i = before;
+    while i < diag::count(&e.diags) {
+        assert !good && diag::has_code(&e.diags, i, b"E0701");
+        diag::put_message(&mut out, &e.diags, i);
+        fr_state::put(&mut out, b"\n");
+        i += 1;
+    }
+}
+
+fn put_path(out: &mut Vec<u8>, files: &diag::Sources, f: usize) uses alloc { fr_state::put(&mut out, &files.paths[f]); }
+fn interfaces(e: &Env, out: &mut Vec<u8>) uses alloc {
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, m));
+        let f = fr_state::module_file(&e, m, syn_ast::ROLE_SPEC);
+        if f != 0 {
+            fr_state::put(&mut out, b" ");
+            put_path(&mut out, &e.src, f - 1);
+            let used = fr_facts::uses_of(&e, m);
+            let mut i = 0usize;
+            if used.len() > 0 { fr_state::put(&mut out, b" uses"); }
+            while i < used.len() {
+                fr_state::put(&mut out, b" ");
+                fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, used[i]));
+                i += 1;
+            }
+        }
+        fr_state::put(&mut out, b"\n");
+        m += 1;
+    }
+}
+
+fn review(e: &mut Env, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let open_ones = fr_review::undeclared(&e);
+    let fns = fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let mut i = 0usize;
+    while i < open_ones.len() {
+        let f = fr_core::item(&e, fns, fr_state::fn_id(open_ones[i]) as usize);
+        fr_state::put(&mut out, b"undeclared ");
+        core_types::put_name(&e.img, fr_core::at(&e, f, core_ids::FUNC_NAME), &mut out);
+        fr_state::put(&mut out, b"\n");
+        i += 1;
+    }
+    let found = fr_review::trait_review(&mut e)?;
+    fr_state::put(&mut out, b"traits ");
+    if found.state == fr_review::REVIEW_NONE { fr_state::put(&mut out, b"none"); }
+    else if found.state == fr_review::REVIEW_DIGEST { fr_state::put(&mut out, b"sha256:"); fr_state::put(&mut out, &found.digest); }
+    else { fr_state::put(&mut out, b"missing "); fr_state::put(&mut out, &found.missing); }
+    fr_state::put(&mut out, b"\n");
+    Some(())
+}
+
+// What is written for an accepted case.
+const SHOW_DIGEST: u8 = 0;
+const SHOW_CORE: u8 = 1;
+const SHOW_REFERENCES: u8 = 2;
+const SHOW_EFFECTS: u8 = 3;
+const SHOW_REVIEW: u8 = 4;
+const SHOW_DENIED: u8 = 5;
+const SHOW_INTERFACES: u8 = 6;
+
+fn check(input: &diag::Sources, std: &[u8], contracts: &[u8], v02: bool, show: u8, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut e = fr_state::env(v02)?;
+    let mut linked: Vec<u8> = vec_new();
+    fr_state::put(&mut linked, &std);
+    let mut standard: Vec<u8> = vec_new();
+    fr_state::put(&mut standard, &std);
+    let names = fr_load::Names { linked: linked, std: standard, legacy: vec_new() };
+    let accepted = fr_load::load(&mut e, &input, &names) && fr_program::check(&mut e, b"a", &contracts);
+    report(&e, &mut out);
+    if accepted {
+        if show == SHOW_REFERENCES { fr_facts::list_references(&mut e, &mut out); return Some(()); }
+        if show == SHOW_EFFECTS { effects(&e, &std, &mut out); return Some(()); }
+        if show == SHOW_DENIED { denied(&mut e, &std, &mut out); return Some(()); }
+        if show == SHOW_INTERFACES { interfaces(&e, &mut out); return Some(()); }
+        if show == SHOW_REVIEW { return review(&mut e, &mut out); }
+        let json = fr_program::core_json(&e)?;
+        if show == SHOW_CORE { fr_state::put(&mut out, &json); }
+        else {
+            let digest = image::core_digest(&json)?;
+            fr_state::put(&mut out, b"core sha256:");
+            fr_state::put(&mut out, &digest);
+        }
+        fr_state::put(&mut out, b"\n");
+    }
+    Some(())
+}
+
+// The replacements of tests/robust.rs, one on each line: the text, a tab and
+// the new text. The second list is for the 0.2 language only.
+fn replacements(second: bool, out: &mut Vec<u8>) uses alloc {
+    fr_state::put(&mut out, b"u64\tu32\nusize\tu64\n&mut \t&\n&\t\nold(\t(\n+=\t-=\n<\t<=\n==\t!=\nlet mut\tlet\nresult\t0\nghost let\tlet\nreturn\treturn;\n as int\t\n");
+    fr_state::put(&mut out, b" as u64\t\npub \t\ndecreases\tinvariant\n[\t(\nSome(\t(\nint\tnat\ntrue\t1\n");
+    if !second { return; }
+    fr_state::put(&mut out, b"v[i]\tv[j]\no[i]\to[j]\nw\tv\nv\tw\n1\t{ v = vec_new(); 1 }\n2\t{ o[j] = None; 2 }\n3\t{ return; }\nbreak\tcontinue\nbreak;\t\nreturn;\t\n&mut \t\n&mut \t&\n&\t&mut \n");
+    fr_state::put(&mut out, b"move \t\nNone\tSome(Cell { v: w, n: 0 })\nvec_new()\tw\n..\t..=\nelse\telse if c {} else\nSome(x)\t_\n=>\tif c =>\nself\tv\nif \twhile \nwhile \tif \nmut \t\n= \t^= \n<\t>\n");
+}
+
+struct Tally { accepted: i64, refused: i64, wrong: i64 }
+
+fn put_range(out: &mut Vec<u8>, text: &[u8], from: usize, to: usize) uses alloc {
+    fr_state::put(&mut out, &text[from..to]);
+}
+
+// Check the package with one part of file `f` replaced.
+fn mutant(input: &diag::Sources, f: usize, from: usize, to: usize, new: &[u8], std: &[u8], contracts: &[u8], v02: bool, sum: &mut Tally) uses alloc, io {
+    let mut changed = diag::sources();
+    let mut k = 0usize;
+    while k < input.texts.len() {
+        if k != f { let same = diag::add_source(&mut changed, &input.paths[k], &input.texts[k]); }
+        else {
+            let mut text: Vec<u8> = vec_new();
+            put_range(&mut text, &input.texts[f], 0, from);
+            fr_state::put(&mut text, &new);
+            put_range(&mut text, &input.texts[f], to, input.texts[f].len());
+            let other = diag::add_source(&mut changed, &input.paths[f], &text);
+        }
+        k += 1;
+    }
+    let mut said: Vec<u8> = vec_new();
+    let known = match check(&changed, &std, &contracts, v02, SHOW_DIGEST, &mut said) { Some(_) => true, None => false, };
+    let mut last = 0usize;
+    let mut wrong = !known;
+    let mut errors = false;
+    let mut i = 0usize;
+    while i < said.len() {
+        last = i;
+        if begins(&said, i, b"{\"code\":\"E0890\"") { wrong = true; }
+        i = line_end(&said, i);
+        if i >= 20 && begins(&said, i - 20, b"\"severity\":\"error\"}") { errors = true; }
+        i += 1;
+    }
+    let accepted = begins(&said, last, b"core sha256:");
+    if accepted == errors { wrong = true; }
+    if wrong {
+        sum.wrong += 1;
+        print_bytes(&input.paths[f]); print_bytes(b" with bytes "); print_int(from as i64); print_bytes(b".."); print_int(to as i64);
+        print_bytes(b" replaced by `"); print_bytes(&new); print_bytes(b"`:\n"); print_bytes(&said);
+    }
+    if accepted { sum.accepted += 1; } else { sum.refused += 1; }
+}
+
+fn mutants(input: &diag::Sources, f: usize, text: &[u8], list: &[u8], std: &[u8], contracts: &[u8], v02: bool, sum: &mut Tally) uses alloc, io {
+    // Without each line, and with each line twice.
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut next = line_end(&text, i);
+        if next < text.len() { next += 1; }
+        mutant(&input, f, i, next, b"", &std, &contracts, v02, &mut sum);
+        mutant(&input, f, i, i, &text[i..next], &std, &contracts, v02, &mut sum);
+        i = next;
+    }
+    let mut at = 0usize;
+    while at < list.len() {
+        let mut tab = at;
+        while list[tab] != 9 { tab += 1; }
+        let end = line_end(&list, tab);
+        let mut j = 0usize;
+        while j < text.len() {
+            if begins(&text, j, &list[at..tab]) {
+                mutant(&input, f, j, j + tab - at, &list[tab + 1..end], &std, &contracts, v02, &mut sum);
+                j += tab - at;
+            } else { j += 1; }
+        }
+        at = end + 1;
+    }
+}
+
+fn every_mutant(input: &diag::Sources, std: &[u8], contracts: &[u8], v02: bool, sum: &mut Tally) uses alloc, io {
+    let mut list: Vec<u8> = vec_new();
+    replacements(v02, &mut list);
+    let mut f = 0usize;
+    while f < input.texts.len() {
+        mutants(&input, f, &input.texts[f], &list, &std, &contracts, v02, &mut sum);
+        f += 1;
+    }
+}
+
+fn run() -> Option<bool> uses alloc, env, fs, io {
+    let path = path_argument(1)?;
+    let mut mode = [0u8; 16];
+    let printing = os_arg(2, &mut mode) != -2;
+    let whole = printing && mode[0] == 99;
+    let mutating = printing && mode[0] == 109;
+    let mut sum = Tally { accepted: 0, refused: 0, wrong: 0 };
+    let t = match std::file_snapshot::read(&path, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let contracts = match std::file_snapshot::read(b"std/intrinsics.spec.mkt", 1048576) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut i = 0usize;
+    let mut good = true;
+    let mut cases = 0i64;
+    while i < t.len() {
+        if !begins(&t, i, b"# ") { return None; }
+        let title = line_end(&t, i);
+        // The version is the word after the name.
+        let mut at = i + 2;
+        while at < title && t[at] != 32 { at += 1; }
+        if !begins(&t, at, b" 0.1") && !begins(&t, at, b" 0.2") { return None; }
+        let v02 = t[at + 3] == 50;
+        let mut show = SHOW_DIGEST;
+        if whole { show = SHOW_CORE; }
+        let part = title > 5 && begins(&t, title - 5, b" some");
+        if begins(&t, at + 4, b" references") { show = SHOW_REFERENCES; }
+        else if begins(&t, at + 4, b" effects") { show = SHOW_EFFECTS; }
+        else if begins(&t, at + 4, b" review") { show = SHOW_REVIEW; }
+        else if begins(&t, at + 4, b" denied") { show = SHOW_DENIED; }
+        else if begins(&t, at + 4, b" interfaces") { show = SHOW_INTERFACES; }
+        else if title != at + 4 { return None; }
+        let mut input = diag::sources();
+        let mut standard: Vec<u8> = vec_new();
+        let head = i;
+        i = next_mark(&t, title + 1);
+        let first = i;
+        while begins(&t, i, b"== ") {
+            let end = line_end(&t, i);
+            let next = next_mark(&t, end + 1);
+            if begins(&t, i, b"== std ") {
+                let known = standard_file(&mut input, &t, first, &t[i + 7..end], b".mkt");
+                if !known { return None; }
+                let companion = standard_file(&mut input, &t, first, &t[i + 7..end], b".spec.mkt");
+                let base = i + 7 + last_part(&t[i + 7..end]);
+                if base != i + 7 { let proofs = standard_file(&mut input, &t, first, &t[i + 7..end], b".proof.mkt"); }
+                fr_state::put(&mut standard, &t[base..end + 1]);
+            } else { let f = diag::add_source(&mut input, &t[i + 3..end], &t[end + 1..next]); }
+            i = next;
+        }
+        if !begins(&t, i, b"--\n") { return None; }
+        let next = next_mark(&t, i + 3);
+        cases += 1;
+        if mutating {
+            print_bytes(&t[head..title]);
+            print_bytes(b"\n");
+            every_mutant(&input, &standard, &contracts, v02, &mut sum);
+            i = next;
+            continue;
+        }
+        let mut said: Vec<u8> = vec_new();
+        check(&input, &standard, &contracts, v02, show, &mut said)?;
+        let mut same = std::byte_index::compare(&said, &t[i + 3..next]) == 0;
+        if next - i == 10 && begins(&t, i + 3, b"core *\n") { same = begins(&said, 0, b"core sha256:"); }
+        if part { same = has_parts(&said, &t[i + 3..next]) && after_line_with(&said, 0, b"\"severity\":\"error\"") == 0; }
+        if printing { print_bytes(&t[head..i + 3]); print_bytes(&said); }
+        else if !same {
+            good = false;
+            print_bytes(&t[head..title]);
+            print_bytes(b": expected\n");
+            print_bytes(&t[i + 3..next]);
+            print_bytes(b"but found\n");
+            print_bytes(&said);
+        }
+        i = next;
+    }
+    if mutating {
+        print_int(sum.accepted); print_bytes(b" changed packages accepted, "); print_int(sum.refused); print_bytes(b" refused\n");
+        good = sum.wrong == 0 && sum.accepted > 10 && sum.refused > 100;
+    }
+    if !printing { print_int(cases); print_bytes(b" cases\n"); }
+    Some(good)
+}
+
+fn main() uses alloc, env, fs, io {
+    match run() {
+        Some(good) => { assert good; },
+        None => { eprint_bytes(b"fr_test_main: the case file cannot be read\n"); assert false; },
+    }
+}

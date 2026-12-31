@@ -1,0 +1,200 @@
+// One normal form for affine integer expressions inside of reads and calls,
+// so that congruence sees equal arguments. A rewrite never crosses a binder.
+use np_cases::is_closed;
+use np_cases::plain;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_term::NO_SLOT;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::push;
+
+struct Pass {
+    outer: Table,
+    // The number of each opaque term plus one, in the order of their finding.
+    ids: Table,
+    terms: Vec<u64>,
+    fuel: usize,
+}
+
+// A sum of opaque terms with their numbers in ascending order. Each factor
+// takes two words.
+struct Form { constant: i128, ids: Vec<u64>, factors: Vec<u64> }
+
+fn factor(f: &Form, i: usize) -> i128 { np_num::join(f.factors[2*i],f.factors[2*i+1]) }
+
+fn add_term(f: &mut Form, id: u64, w: i128) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < f.ids.len() && f.ids[i] < id { i += 1; }
+    let mut known = false;
+    if i < f.ids.len() { known = f.ids[i] == id; }
+    if known {
+        let v = np_num::add(factor(&f,i),w);
+        if !v.good { return false; }
+        f.factors[2*i] = np_num::low(v.v);
+        f.factors[2*i+1] = np_num::high(v.v);
+        return true;
+    }
+    push(&mut f.ids,0);
+    push(&mut f.factors,0);
+    push(&mut f.factors,0);
+    let mut j = f.ids.len()-1;
+    while j > i {
+        f.ids[j] = f.ids[j-1];
+        f.factors[2*j] = f.factors[2*j-2];
+        f.factors[2*j+1] = f.factors[2*j-1];
+        j -= 1;
+    }
+    f.ids[i] = id;
+    f.factors[2*i] = np_num::low(w);
+    f.factors[2*i+1] = np_num::high(w);
+    true
+}
+
+// Add w times a term. Answer false for a term outside of the fragment.
+fn flatten(p: &mut Pass, a: u64, w: i128, f: &mut Form, depth: usize, t: &Terms) -> bool uses alloc {
+    if depth > 24 || f.ids.len() > 24 || p.fuel == 0 { return false; }
+    p.fuel -= 1;
+    let k = kind(&t,a);
+    if k == INT {
+        let n = int_value(&t,a);
+        if !n.good { return false; }
+        let m = np_num::mul(w,n.v);
+        if !m.good { return false; }
+        let c = np_num::add(f.constant,m.v);
+        if c.good { f.constant = c.v; }
+        return c.good;
+    }
+    if k == NAT { return false; }
+    let minus = np_num::neg(w);
+    if k == NEG { if !minus.good { return false; } return flatten(&mut p,arg(&t,a,0),minus.v,&mut f,depth+1,&t); }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if op == ADD || op == SUB {
+            if !flatten(&mut p,x,w,&mut f,depth+1,&t) { return false; }
+            if op == ADD { return flatten(&mut p,y,w,&mut f,depth+1,&t); }
+            if !minus.good { return false; }
+            return flatten(&mut p,y,minus.v,&mut f,depth+1,&t);
+        }
+        if op == MUL && (kind(&t,x) == INT || kind(&t,y) == INT) {
+            let first = kind(&t,x) == INT;
+            let n = int_value(&t,if first { x } else { y });
+            if !n.good { return false; }
+            let m = np_num::mul(w,n.v);
+            if !m.good { return false; }
+            return flatten(&mut p,if first { y } else { x },m.v,&mut f,depth+1,&t);
+        }
+    }
+    if !is_closed(a,&p.outer,64,&t) { return false; }
+    let mut id = get(&p.ids,a);
+    if id == 0 {
+        if p.terms.len() >= 512 { return false; }
+        push(&mut p.terms,a);
+        id = p.terms.len() as u64;
+        set(&mut p.ids,a,id);
+    }
+    add_term(&mut f,id,w)
+}
+
+fn expression(p: &Pass, f: &Form, t: &mut Terms) -> u64 uses alloc {
+    let mut sum = 0u64;
+    for i in 0usize..f.ids.len() {
+        let k = factor(&f,i);
+        if k == 0 { continue; }
+        let mut part = p.terms[(f.ids[i]-1) as usize];
+        if k == -1 { part = mk1(NEG,part,&mut t); }
+        else if k != 1 { let n = lit(k,&mut t); part = infix(MUL,n,part,&mut t); }
+        sum = if sum == 0 { part } else { infix(ADD,sum,part,&mut t) };
+    }
+    if sum != 0 && f.constant == 0 { return sum; }
+    let c = lit(f.constant,&mut t);
+    if sum == 0 { return c; }
+    infix(ADD,sum,c,&mut t)
+}
+
+// (a + sign*b)/k when k divides every factor and the constant, or 0.
+pub fn multiple(g: &Goal, a: u64, b: u64, sign: i128, k: i128, t: &mut Terms) -> u64 uses alloc {
+    if k <= 0 { return 0; }
+    let outer = outer_table(&g);
+    let ids = new_table();
+    let mut p = Pass { outer: outer, ids: ids, terms: vec_new(), fuel: 512 };
+    let mut f = Form { constant: 0, ids: vec_new(), factors: vec_new() };
+    if !flatten(&mut p,a,1,&mut f,0,&t) || !flatten(&mut p,b,sign,&mut f,0,&t) { return 0; }
+    if np_num::rem(f.constant,k) != 0 { return 0; }
+    for i in 0usize..f.ids.len() { if np_num::rem(factor(&f,i),k) != 0 { return 0; } }
+    for i in 0usize..f.ids.len() {
+        let v = np_num::div(factor(&f,i),k).v;
+        f.factors[2*i] = np_num::low(v);
+        f.factors[2*i+1] = np_num::high(v);
+    }
+    f.constant = np_num::div(f.constant,k).v;
+    expression(&p,&f,&mut t)
+}
+
+// The normal form of a term, or 0 at a limit.
+fn walk(p: &mut Pass, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth >= 128 || p.fuel == 0 { return 0; }
+    p.fuel -= 1;
+    let k = kind(&t,a);
+    if !plain(k) { return a; }
+    let mut xs = operands(&t,a);
+    // The head of a call stays.
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let x = walk(&mut p,xs[at],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    let b = mk(k,&xs,&mut t);
+    let mut arithmetic = k == NEG;
+    if k == INFIX { arithmetic = arg(&t,b,0) <= MUL; }
+    if !arithmetic { return b; }
+    let mut f = Form { constant: 0, ids: vec_new(), factors: vec_new() };
+    // An expression outside of the fragment stays as it is.
+    if !flatten(&mut p,b,1,&mut f,0,&t) { return if p.fuel != 0 { b } else { 0u64 }; }
+    expression(&p,&f,&mut t)
+}
+
+// Whether the goal follows after this rewriting. The goal is changed.
+pub fn establish(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let ids = new_table();
+    let mut p = Pass { outer: outer, ids: ids, terms: vec_new(), fuel: 100000 };
+    let claim = walk(&mut p,g.claim,0,&mut t);
+    if claim == 0 { return false; }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let h = walk(&mut p,g.hyps[i],0,&mut t);
+        if h == 0 { return false; }
+        g.hyps[i] = h;
+    }
+    if np_congruence::ordered(&g,&mut t) { return true; }
+    np_integers::establish(&r,&mut g,&mut t)
+}

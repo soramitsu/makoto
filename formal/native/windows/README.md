@@ -16,7 +16,7 @@ Its export and proof are separate from the ten packages.
 ## Portable self-hosted controls
 
 Run these controls from the checkout root on a POSIX host with a C11
-compiler, jq, shasum, unzip and xxd. The [package driver](../selfhost.sh)
+compiler, jq, shasum, unzip and xxd. The [package driver](../toolchain.sh)
 checks the bootstrap snapshot digest and embeds this checkout's standard
 library. Use one driver for all tests in a run. Prepare a fresh driver
 after changing the standard library.
@@ -27,7 +27,7 @@ after changing the standard library.
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   export MAKOTO_DRIVER="$work/driver"
-  sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+  sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
   for test in bundle_reader bundle_zip entry_sources projection pe_reader report_checks comparison; do
     sh "formal/native/windows/$test/test.sh"
   done
@@ -64,7 +64,7 @@ following loop in the same subshell after preparing the driver.
 ```sh
 for observer in provider_cases sdk_cases; do
   package="formal/native/windows/$observer"
-  sh formal/native/selfhost.sh "$MAKOTO_DRIVER" "$package" "$work/$observer"
+  sh formal/native/toolchain.sh "$MAKOTO_DRIVER" "$package" "$work/$observer"
   sh "$package/test.sh" "$work/$observer"
 done
 ```
@@ -104,8 +104,9 @@ on PATH. The Linux CI job verifies the toolchain archive against
 [its SHA-256](../../lean/lean-toolchain.sha256). Use fresh proof directories.
 
 ```sh
-cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/windows-tools
+sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-tools/pair-audit
+export KAMOTSU="$PWD/target/windows-tools/bin/kamotsu" MAKOTOC="$PWD/target/windows-tools/bin/makotoc"
 python3 -m pip install --only-binary=:all: cryptography
 REFINEMENT_LEAN=required sh formal/native/windows/refinement/test.sh
 PE_LEAN=required sh formal/native/windows/pe_reader/test.sh
@@ -114,10 +115,10 @@ for check in core_links receipt_checks qualification_cases bundle_zip bundle_rea
 done
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
-    --kamotsu target/debug/kamotsu --inputs "target/windows-inputs/$arch" \
+    --kamotsu "$KAMOTSU" --inputs "target/windows-inputs/$arch" \
     --output "target/windows-proofs/$arch"
   python3 -B formal/native/windows/refine.py pair-sweep "$arch" "target/windows-inputs/$arch/pair.exe" \
-    --core-runner target/debug/examples/windows_pair_audit \
+    --core-runner target/windows-tools/pair-audit \
     --statuses "target/windows-proofs/$arch/pair.status" \
     --report "target/windows-proofs/$arch/results.json"
   python3 -B formal/native/windows/refine.py writes "$arch" --inputs "target/windows-inputs/$arch" \
@@ -402,7 +403,7 @@ sh formal/native/windows/byte_order.sh --windows x86_64
 
 Windows uses a [generated snapshot](byte_order.inc) containing the test
 and the portable subset of the seed runtime it needs. After
-[bootstrapping](../../../selfhost/README.md#start-without-rust) on POSIX,
+[bootstrapping](../../../toolchain/README.md#start-without-rust) on POSIX,
 run `sh formal/native/windows/byte_order.sh` to compare the snapshot byte for
 byte, reject an unbound identity function and test the host instruction.
 Set `SEED` to use another compiler. After changing the Makoto control,
@@ -664,11 +665,14 @@ files. Use the matching source revision to compare older archives.
 
 ### Full interpreter checks
 
-With `--core-runner`, [`refine.py pair-sweep`](refine.py) passes the entry
-report to the [Rust interpreter audit](../../../crates/kamotsu/examples/windows_pair_audit.rs)
-as `--suite results.json`. The audit replays the proofs and matches the
-Core digest for each of the ten programs. It checks the live streams and
-recorded output, status, contract results, read count and unread bytes.
+With `--core-runner`, [`refine.py pair-sweep`](refine.py) first has
+`makotoc emit-core` print each of the ten programs. `makotoc` proves a
+package, or replays its stored proofs, before it prints Core. The script
+then passes the programs and the entry report to the
+[interpreter audit](pair_audit/main.mkt) as `--suite results.json CORES`.
+The audit does not look at proofs. It requires well-formed Core with the
+digest of the report, and checks the output, status, contract results, read
+count and unread bytes of each run.
 Reading at EOF counts as a request even when it consumes no byte.
 
 | Programs | Inputs through the last read | Repeated with unread bytes `00 ff` |
@@ -736,12 +740,13 @@ The [Makoto checker](pair_checks/src/main.mkt) computes the digest and
 renders the Lean source directly from the PE bytes. The [driver](refine.py)
 checks the digest against the supplied report, checks local model hashes
 and compiles the model. With `--core-runner` the checker compares all
-65,793 exit statuses with the [reference interpreter](../../../crates/kamotsu/examples/windows_pair_audit.rs).
-That runner replays the source proofs, requires the released Core digest
-and checks for exactly two one-byte reads, empty output and no failed or
-unknown contract checks on each input. The saved `pair.status` contains one
-byte per case, ordered by two-byte inputs in lexicographic order, then
-one-byte inputs in increasing order, then empty input. The sweep is a regression test.
+65,793 exit statuses with the [reference interpreter](pair_audit/main.mkt).
+`makotoc` proves the package before it prints Core for that runner, which
+requires the released Core digest and checks for exactly two one-byte
+reads, empty output and no failed or unknown contract checks on each input.
+The saved `pair.status` contains one byte per case, ordered by two-byte
+inputs in lexicographic order, then one-byte inputs in increasing order,
+then empty input. The sweep is a regression test.
 The kernel proofs use no premise from either evaluator's status sequence.
 
 ## Write schedules

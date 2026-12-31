@@ -1,0 +1,92 @@
+; A live compact handle addresses the first word of an eight-word
+; record. The view need only expose a live row's offset, its alignment
+; and the three fields used by the key. No converse or injectivity of
+; unbounded word encodings is required.
+(def IaAligned (-> BiI Prop)
+  (fn i BiI (Pi P (-> BiI Prop)
+    (-> (P BiZ) (Pi k BiI (-> (P k) (P (BlP8 k)))) (P i)))))
+(thm IaWide
+  (Pi i BiI (-> (IaAligned i) (Or (BiEq BiZ i) (BiLe (BlP8 BiZ) i))))
+  (fn i BiI aligned (IaAligned i)
+    (let eight (BlP8 BiZ)
+    (let Q (fn j BiI (Or (BiEq BiZ j) (BiLe eight j)))
+      (aligned Q (inl (BiEq BiZ BiZ) (BiLe eight BiZ) (BiRefl BiZ))
+        (fn k BiI old (Q k)
+          (inr (BiEq BiZ (BlP8 k)) (BiLe eight (BlP8 k))
+            (old (BiLe eight (BlP8 k))
+              (fn zero (BiEq BiZ k) (zero (fn j BiI (BiLe eight (BlP8 j))) (BiSelf eight)))
+              (fn le (BiLe eight k)
+                (BiTrans eight k (BlP8 k) le
+                  (BiNext k (BiS (BiS (BiS (BiS (BiS (BiS (BiS k)))))))
+                    (BiNext k (BiS (BiS (BiS (BiS (BiS (BiS k))))))
+                      (BiNext k (BiS (BiS (BiS (BiS (BiS k)))))
+                        (BiNext k (BiS (BiS (BiS (BiS k))))
+                          (BiNext k (BiS (BiS (BiS k)))
+                            (BiNext k (BiS (BiS k)) (BiNext k (BiS k)
+                              (BiNext k k (BiSelf k)))))))))))))))))))
+(def IaEight BiI (BlP8 BiZ))
+(thm IaNatural (BiNat IaEight)
+  (BiNext BiZ (BiS Pk6) (BiNext BiZ Pk6 (BiNext BiZ Pk5 (BiNext BiZ Pk4
+    (BiNext BiZ Pk3 (BiNext BiZ Pk2 (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ))))))))))
+(thm IaOffset
+  (-> BiInj BiSep (Pi i BiI (-> (IaAligned i) (BiLt i IaEight) (BiEq BiZ i))))
+  (fn inj BiInj sep BiSep i BiI aligned (IaAligned i) lt (BiLt i IaEight)
+    (IaWide i aligned (BiEq BiZ i) (fn eq (BiEq BiZ i) eq)
+      (fn le (BiLe IaEight i)
+        (BiStrict inj sep IaEight IaNatural (BiEarlier IaEight i IaEight le lt) (BiEq BiZ i))))))
+(def IaLayout (-> RwAddr MsState BiI Prop)
+  (fn word RwAddr s MsState n BiI
+    (Pi x MsWord (-> (McLive s x) (Pi g Prop (-> (Pi i BiI
+      (-> (IaAligned i) (BiLt i n) (McWordEq (word i) x) g)) g))))))
+(def IaOnly (-> MsState Prop)
+  (fn s MsState (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))))
+(thm IaSingle
+  (-> BiInj BiSep (Pi word RwAddr s MsState
+    (-> (McWordEq (word BiZ) McZero) (IaLayout word s IaEight) (IaOnly s))))
+  (fn inj BiInj sep BiSep word RwAddr s MsState zero (McWordEq (word BiZ) McZero)
+      layout (IaLayout word s IaEight) x MsWord live (McLive s x)
+    (layout x live (McWordEq McZero x) (fn i BiI aligned (IaAligned i) lt (BiLt i IaEight)
+        eq (McWordEq (word i) x)
+      (RwTrans McZero (word i) x
+        (IaOffset inj sep i aligned lt (fn j BiI (McWordEq McZero (word j))) (McBack (word BiZ) McZero zero))
+        eq)))))
+; Each initially empty vector gets its own reserve and fill. The
+; bucket argument is universal so the result applies at the emitted
+; count 2097169 without iterating the proof checker that many times.
+(def IaInit (-> BiI BiI BiI BiI ByteStream BiI BiI ByteStream Prop)
+  (fn buckets BiI max BiI bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+    (DdFour (IaReserve buckets max bc) (IaReserve IaStride max dc)
+      (IaFill IaBucketStart IaBucketValue buckets bc bn B)
+      (IaFill IaDataStart IaDataValue IaStride dc dn D))))
+(thm IaBoth
+  (-> BiInj BiSep (Pi buckets BiI max BiI bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+    (-> (BiNat buckets) (IaInit buckets max bc bn B dc dn D)
+        (And (IaDone buckets max bc bn B) (IaDone IaEight max dc dn D)))))
+  (fn inj BiInj sep BiSep buckets BiI max BiI bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+      nat (BiNat buckets) run (IaInit buckets max bc bn B dc dn D)
+    (let bucket (IaDone buckets max bc bn B) (let data (IaDone IaEight max dc dn D)
+      (run (And bucket data)
+        (fn br (IaReserve buckets max bc) dr (IaReserve IaStride max dc)
+            bf (IaFill IaBucketStart IaBucketValue buckets bc bn B)
+            df (IaFill IaDataStart IaDataValue IaStride dc dn D)
+          (pair bucket data (IaFilled inj sep buckets max bc bn B nat br bf)
+            (IaFilled inj sep IaEight max dc dn D IaNatural dr df))))))))
+(thm IaClear
+  (Pi bound BiI max BiI cap BiI n BiI B ByteStream word RwAddr
+    (-> (IaDone bound max cap n B) (McWordEq (word BiZ) McZero)
+        (Pi i BiI (-> (BiLt i bound) (McWordEq (word (B i)) McZero)))))
+  (fn bound BiI max BiI cap BiI n BiI B ByteStream word RwAddr
+      done (IaDone bound max cap n B) zero (McWordEq (word BiZ) McZero)
+      i BiI lt (BiLt i bound)
+    (done (McWordEq (word (B i)) McZero)
+      (fn eq (BiEq n bound) rest (And (HvValid n cap max) (IaZeros B n))
+        (right (HvValid n cap max) (IaZeros B n) rest i (BiSym n bound eq (BiLt i) lt)
+          (fn j BiI (McWordEq (word j) McZero)) zero)))))
+(thm IaPointers
+  (Pi buckets BiI max BiI cap BiI n BiI B ByteStream word RwAddr s MsState
+    (-> (IaDone buckets max cap n B) (McWordEq (word BiZ) McZero)
+        (Pi i BiI (-> (BiLt i buckets) (RwPointer s (word (B i)))))))
+  (fn buckets BiI max BiI cap BiI n BiI B ByteStream word RwAddr s MsState
+      filled (IaDone buckets max cap n B) zero (McWordEq (word BiZ) McZero)
+      i BiI lt (BiLt i buckets) nz (Not (McWordEq (word (B i)) McZero))
+    (nz (IaClear buckets max cap n B word filled zero i lt) (McLive s (word (B i))))))

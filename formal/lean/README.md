@@ -205,9 +205,10 @@ with `leanchecker`.
 Run `formal/lean/audit/parallel_lanes.sh --work-dir /path/to/new-directory`
 to retain the emitted C, Ukehi declarations, observed buffers, control
 diagnostics and Lean modules. The launcher needs Kamotsu from this checkout,
-jq, a C compiler and the pinned Lean toolchain. It builds the compiler and
-publication observer with Cargo offline unless you supply `--makotoc FILE`
-and `--observer FILE`. Use matching revisions of both executables.
+jq, a C compiler and the pinned Lean toolchain. It takes `makotoc` from
+`MAKOTOC` or PATH unless you supply `--makotoc FILE`, and builds the
+publication observer with Cargo offline unless you supply `--observer FILE`.
+Use matching revisions of both executables.
 
 Each retained `runtime/inputs1`, `runtime/inputs2`, `fixed/inputs1` and
 `fixed/inputs2` directory has a `Stores.lean` proof and a

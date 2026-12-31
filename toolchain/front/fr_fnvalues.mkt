@@ -1,0 +1,990 @@
+// Function values and callbacks (kotowari/01, 8.8 and 8.12, kotowari/03, 6.1
+// and kotowari/04, 9.5) become ordinary items before any name is resolved, so
+// the later passes check their contracts, ownership, calls and effects like
+// those of written ones. What this pass cannot rewrite stays in the tree, and
+// fr_gate refuses it.
+//
+// FUNCTION TYPES. A private `type Op = fn(..) -> R ..;` with at least one
+// coercion `let x: Op = f;` or `let x: Op = move |..| ..;` turns into
+//
+//   type Op = {fn#0123456789abcdef};          the clauses of the alias are gone
+//   enum {fn#..} { Target0, Target1(A, B), }  one variant for each function
+//   fn {fn#..}::call(r: &{fn#..}, params) -> R  with the clauses of the alias
+//   {
+//       match r {
+//           {fn#..}::Target0 => { return f(params); },
+//           {fn#..}::Target1(a, b) => { return g(&a, &b, params); },
+//       }
+//   }
+//
+// and the value into `{fn#..}::Target0` or `{fn#..}::Target1(a, b)`. The
+// number is from the digest of the alias as the debug printer writes it. A
+// parameter without a name, the receiver and the captures are called
+// mkDispatchArg0 and so on. A call `x(args)` stays as it is. The pass that
+// knows the type of x adds the receiver.
+//
+// CLOSURES. The k-th closure lifted from `f` is the function `f::{closure#k}`.
+// Its first parameters are the captures in the order of their first use, each
+// `name: &T`, and then come the parameters of the closure.
+//
+// CALLBACKS. A closure that is the only argument of `with_lock` or `spawn` is
+// lifted in the same way, and the call around it becomes a CALL at the same
+// place whose callee is the PATH
+//
+//   {with_lock}::f::{closure#k}   the prefix is the IDENT `{with_lock}`
+//   {spawn}::f::{closure#k}       the prefix is the IDENT `{spawn}`
+//
+// Its arguments are, for `m.with_lock(|v: &mut T| ..)`, the receiver `m` with
+// BORROW_SHARED, and then the captures. The parameters of the lifted function
+// are `v: &mut T` and the captures. With `move` a capture is passed by value
+// and its parameter has the type T. Without, it is passed with BORROW_SHARED
+// and the parameter is `name: &T`. A task has no receiver and always `move`.
+//
+// COERCIONS. For each variant `expand` appends three cells to `coercions`: the
+// text id of the name of the dispatch function, the IDENT of the function in
+// the variant, and the number of its captures. The IDENT has the place of the
+// first coercion. Compare the parameters of the dispatch function after the
+// first with those of the function after its captures.
+//
+// Generated names cannot be written in a source file.
+use diag::Diagnostics;
+use diag::Span;
+use fr_state::cell;
+use fr_state::cut;
+use fr_state::put;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+use syn_ast::span;
+
+// One row of `families`: the text id of the alias, the IDENT of the enum, the
+// function type, the clauses, and whether the alias was rewritten.
+const FAMILY: usize = 5;
+// One row of `targets`: the family, the IDENT of the function, its first
+// capture and the number of captures.
+const TARGET: usize = 4;
+// One row of `captures`: the IDENT and the type.
+const CAPTURE: usize = 2;
+// One row of `functions`: the text id, the result and the `uses` clause.
+const FUNCTION: usize = 3;
+
+struct Work {
+    families: Vec<usize>, targets: Vec<usize>, captures: Vec<usize>, functions: Vec<usize>,
+    // `use std::task;`
+    task: bool,
+    lifted: Vec<usize>,
+    // The locals in scope by text id and their types, 0 when not written.
+    names: Vec<usize>, types: Vec<usize>,
+    // The names that the closure at hand binds.
+    bound: Vec<usize>,
+    // The enclosing function by text id and the number of its closures.
+    inside: usize, closures: usize,
+}
+
+fn begins(name: &[u8], head: &[u8]) -> bool {
+    if name.len() < head.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() { if name[i] != head[i] { return false; } i += 1; }
+    true
+}
+fn holds(text: &[u8], part: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + part.len() <= text.len() {
+        if text[i] == part[0] && begins(&text[i..text.len()], &part) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// The generated enum of a function type.
+pub fn is_fn_enum(name: &[u8]) -> bool { begins(&name, b"{fn#") }
+
+// Its dispatch function.
+pub fn is_dispatch(name: &[u8]) -> bool {
+    begins(&name, b"{fn#") && name.len() >= 7 && begins(&name[name.len() - 7..name.len()], b"}::call")
+}
+
+// ---- Nodes -----------------------------------------------------------------
+
+fn word(a: &mut Ast, name: &[u8], place: Span) -> usize uses alloc {
+    let id = syn_ast::intern(&mut a, &name);
+    syn_ast::node1(&mut a, syn_ast::IDENT, place, id)
+}
+fn path(a: &mut Ast, ident: usize) -> usize uses alloc {
+    let place = span(&a, ident);
+    syn_ast::node2(&mut a, syn_ast::PATH, place, 0, ident)
+}
+fn one(a: &mut Ast, n: usize) -> usize uses alloc { let alone = [n]; syn_ast::list(&mut a, &alone, 0) }
+fn argument(a: &mut Ast, x: usize, borrow: usize) -> usize uses alloc {
+    let place = span(&a, x);
+    syn_ast::node2(&mut a, syn_ast::ARG, place, x, borrow)
+}
+fn parameter(a: &mut Ast, ident: usize, ty: usize) -> usize uses alloc {
+    let place = span(&a, ident);
+    syn_ast::node3(&mut a, syn_ast::PARAM, place, 0, ident, ty)
+}
+fn reference(a: &mut Ast, ty: usize) -> usize uses alloc {
+    let place = span(&a, ty);
+    syn_ast::node2(&mut a, syn_ast::TY_REF, place, ty, 0)
+}
+fn block(a: &mut Ast, statements: usize, tail: usize, place: Span) -> usize uses alloc {
+    syn_ast::node2(&mut a, syn_ast::BLOCK, place, statements, tail)
+}
+fn call(a: &mut Ast, callee: usize, args: &[usize], place: Span) -> usize uses alloc {
+    let all = syn_ast::list(&mut a, &args, 0);
+    syn_ast::node3(&mut a, syn_ast::CALL, place, callee, 0, all)
+}
+fn function(a: &mut Ast, name: usize, params: &[usize], ret: usize, clauses: usize, body: usize, stoppable: usize, place: Span) -> usize
+    uses alloc
+{
+    let all = syn_ast::list(&mut a, &params, 0);
+    let f = syn_ast::node5(&mut a, syn_ast::FN_ITEM, place, 0, 0, 0, name, 0);
+    let rest = [0usize, all, ret, clauses, body, 0, stoppable];
+    let mut i = 0usize;
+    while i < 7 { syn_ast::field(&mut a, rest[i]); i += 1; }
+    f
+}
+
+fn copy_list(a: &mut Ast, list: usize) -> usize uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < len(&a, list) { let n = item(&a, list, i); let m = copy(&mut a, n); cell(&mut out, m); i += 1; }
+    syn_ast::list(&mut a, &out, 0)
+}
+
+// The same tree in new nodes. What is needed twice is copied, because later
+// passes keep what they find out about a node by its number.
+fn copy(a: &mut Ast, n: usize) -> usize uses alloc {
+    if n == 0 { return 0; }
+    let k = kind(&a, n);
+    let mut fields: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while syn_ast::layout(k, i) != 0 {
+        let form = syn_ast::layout(k, i);
+        let mut v = get(&a, n, syn_ast::HEADER + i);
+        // The letters n and o are nodes, l is a list.
+        if form == 110 || form == 111 { v = copy(&mut a, v); }
+        if form == 108 { v = copy_list(&mut a, v); }
+        cell(&mut fields, v);
+        i += 1;
+    }
+    let place = span(&a, n);
+    let m = syn_ast::node(&mut a, k, place);
+    i = 0;
+    while i < fields.len() { syn_ast::field(&mut a, fields[i]); i += 1; }
+    m
+}
+
+// How an argument is passed to a parameter of this type.
+fn borrow_of(a: &Ast, ty: usize) -> usize {
+    let k = kind(&a, ty);
+    if k != syn_ast::TY_REF && k != syn_ast::TY_SLICE { return syn_ast::BORROW_NONE; }
+    if get(&a, ty, syn_ast::TY_MUTABLE) == 1 { syn_ast::BORROW_MUT } else { syn_ast::BORROW_SHARED }
+}
+
+// ---- Scopes and captures ---------------------------------------------------
+
+fn bind(w: &mut Work, a: &Ast, ident: usize, ty: usize) uses alloc {
+    cell(&mut w.names, syn_ast::name(&a, ident));
+    cell(&mut w.types, ty);
+}
+fn leave(w: &mut Work, count: usize) uses alloc { cut(&mut w.names, count); cut(&mut w.types, count); }
+
+// One more than the place of the latest local with this name, or 0.
+fn local(w: &Work, id: usize) -> usize {
+    let mut i = w.names.len();
+    while i > 0 { if w.names[i - 1] == id { return i; } i -= 1; }
+    0
+}
+// The same for a function without type parameters.
+fn known_function(w: &Work, id: usize) -> usize {
+    let mut i = w.functions.len() / FUNCTION;
+    while i > 0 { if w.functions[(i - 1) * FUNCTION] == id { return i; } i -= 1; }
+    0
+}
+
+// The name of a path without a prefix, or 0.
+fn plain_name(a: &Ast, p: usize) -> usize {
+    if get(&a, p, syn_ast::PATH_PREFIX) != 0 { return 0; }
+    syn_ast::name(&a, get(&a, p, syn_ast::PATH_NAME))
+}
+
+// The functions below walk the names of values in the order of the text. A
+// field, variant, type or method that is spelled like a local does not capture
+// it. They answer false for a form they do not know, and the closure is then
+// left alone rather than lifted with a guessed environment.
+fn use_path(w: &mut Work, a: &Ast, p: usize, first: usize) -> bool uses alloc {
+    let id = plain_name(&a, p);
+    if id == 0 { return true; }
+    let mut i = 0usize;
+    while i < w.bound.len() { if w.bound[i] == id { return true; } i += 1; }
+    i = first;
+    while i < w.captures.len() { if syn_ast::name(&a, w.captures[i]) == id { return true; } i += CAPTURE; }
+    let at = local(&w, id);
+    if at == 0 { return true; }
+    let ty = w.types[at - 1];
+    if ty == 0 { return false; }
+    cell(&mut w.captures, get(&a, p, syn_ast::PATH_NAME));
+    cell(&mut w.captures, ty);
+    true
+}
+
+fn use_all(w: &mut Work, a: &Ast, list: usize, first: usize) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < len(&a, list) {
+        let mut n = item(&a, list, i);
+        if kind(&a, n) == syn_ast::ARG { n = get(&a, n, syn_ast::ARG_EXPR); }
+        else if kind(&a, n) == syn_ast::FIELD_INIT { n = get(&a, n, syn_ast::FIELD_INIT_VALUE); }
+        else if kind(&a, n) == syn_ast::CHAIN_LINK { n = get(&a, n, syn_ast::CHAIN_LINK_OPERAND); }
+        if !use_expression(&mut w, &a, n, first) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn has_one_operand(k: usize) -> bool {
+    (k >= syn_ast::PAREN && k <= syn_ast::VIEW) || k == syn_ast::FIELD || k == syn_ast::TUPLE_FIELD
+        || k == syn_ast::CAST || k == syn_ast::UNARY
+}
+
+fn use_expression(w: &mut Work, a: &Ast, n: usize, first: usize) -> bool uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::PATH { return use_path(&mut w, &a, n, first); }
+    if k == syn_ast::CALL {
+        return use_path(&mut w, &a, get(&a, n, syn_ast::CALL_CALLEE), first)
+            && use_all(&mut w, &a, get(&a, n, syn_ast::CALL_ARGS), first);
+    }
+    if k == syn_ast::METHOD_CALL {
+        return use_expression(&mut w, &a, get(&a, n, syn_ast::BASE), first)
+            && use_all(&mut w, &a, get(&a, n, syn_ast::METHOD_ARGS), first);
+    }
+    if k == syn_ast::ARRAY || k == syn_ast::TUPLE { return use_all(&mut w, &a, get(&a, n, syn_ast::ARRAY_ELEMENTS), first); }
+    if k == syn_ast::STRUCT_LIT {
+        if !use_all(&mut w, &a, get(&a, n, syn_ast::STRUCT_LIT_FIELDS), first) { return false; }
+        let base = get(&a, n, syn_ast::STRUCT_LIT_BASE);
+        return base == 0 || use_expression(&mut w, &a, base, first);
+    }
+    // All of these keep the operand, the base or the left side in one place.
+    if has_one_operand(k) { return use_expression(&mut w, &a, get(&a, n, syn_ast::OPERAND), first); }
+    if k == syn_ast::BINARY || k == syn_ast::INDEX {
+        return use_expression(&mut w, &a, get(&a, n, syn_ast::BINARY_LEFT), first)
+            && use_expression(&mut w, &a, get(&a, n, syn_ast::BINARY_RIGHT), first);
+    }
+    if k == syn_ast::CHAIN {
+        return use_expression(&mut w, &a, get(&a, n, syn_ast::CHAIN_FIRST), first)
+            && use_all(&mut w, &a, get(&a, n, syn_ast::CHAIN_LINKS), first);
+    }
+    if k == syn_ast::BLOCK { return use_block(&mut w, &a, n, first); }
+    if k == syn_ast::IF {
+        if get(&a, n, syn_ast::IF_PATTERN) != 0 { return false; }
+        if !use_expression(&mut w, &a, get(&a, n, syn_ast::IF_COND), first) { return false; }
+        if !use_block(&mut w, &a, get(&a, n, syn_ast::IF_THEN), first) { return false; }
+        let other = get(&a, n, syn_ast::IF_ELSE);
+        return other == 0 || use_expression(&mut w, &a, other, first);
+    }
+    k == syn_ast::INT || k == syn_ast::INT_BOUND || k == syn_ast::BOOL || k == syn_ast::STR || k == syn_ast::BYTE_STR
+        || k == syn_ast::UNIT || k == syn_ast::NONE || k == syn_ast::RESULT || k == syn_ast::UNREACHABLE
+}
+
+fn use_block(w: &mut Work, a: &Ast, b: usize, first: usize) -> bool uses alloc {
+    let outer = w.bound.len();
+    let statements = get(&a, b, syn_ast::BLOCK_STATEMENTS);
+    let mut i = 0usize;
+    while i < len(&a, statements) {
+        let s = item(&a, statements, i);
+        let k = kind(&a, s);
+        i += 1;
+        if k == syn_ast::LET {
+            if !use_expression(&mut w, &a, get(&a, s, syn_ast::LET_VALUE), first) { return false; }
+            cell(&mut w.bound, syn_ast::name(&a, get(&a, s, syn_ast::LET_NAME)));
+        } else if k == syn_ast::ASSIGN {
+            if !use_expression(&mut w, &a, get(&a, s, syn_ast::ASSIGN_PLACE), first) { return false; }
+            if !use_expression(&mut w, &a, get(&a, s, syn_ast::ASSIGN_VALUE), first) { return false; }
+        } else if k == syn_ast::EXPR_STATEMENT {
+            if !use_expression(&mut w, &a, get(&a, s, syn_ast::EXPR_STATEMENT_EXPR), first) { return false; }
+        } else if k == syn_ast::RETURN {
+            let value = get(&a, s, syn_ast::RETURN_VALUE);
+            if value != 0 && !use_expression(&mut w, &a, value, first) { return false; }
+        } else if k == syn_ast::ASSERT && get(&a, s, syn_ast::ASSERT_HINT) == 0 {
+            if !use_expression(&mut w, &a, get(&a, s, syn_ast::ASSERT_EXPR), first) { return false; }
+        } else { return false; }
+    }
+    let tail = get(&a, b, syn_ast::BLOCK_TAIL);
+    if tail != 0 && !use_expression(&mut w, &a, tail, first) { return false; }
+    cut(&mut w.bound, outer);
+    true
+}
+
+fn use_closure(w: &mut Work, a: &Ast, c: usize, first: usize) -> bool uses alloc {
+    cut(&mut w.bound, 0);
+    let params = get(&a, c, syn_ast::CLOSURE_PARAMS);
+    let mut i = 0usize;
+    while i < len(&a, params) {
+        cell(&mut w.bound, syn_ast::name(&a, get(&a, item(&a, params, i), syn_ast::CLOSURE_PARAM_NAME)));
+        i += 1;
+    }
+    let clauses = get(&a, c, syn_ast::CLOSURE_CLAUSES);
+    i = 0;
+    while i < len(&a, clauses) {
+        let clause = item(&a, clauses, i);
+        let k = kind(&a, clause);
+        if k == syn_ast::REQUIRES || k == syn_ast::ENSURES {
+            if !use_expression(&mut w, &a, get(&a, clause, syn_ast::CLAUSE_EXPR), first) { return false; }
+        } else if k != syn_ast::USES { return false; }
+        i += 1;
+    }
+    use_expression(&mut w, &a, get(&a, c, syn_ast::CLOSURE_BODY), first)
+}
+
+// Append the captures of a closure to `w.captures`. False when they cannot be
+// told, and then there are none.
+fn capture(w: &mut Work, a: &Ast, c: usize) -> bool uses alloc {
+    let first = w.captures.len();
+    if use_closure(&mut w, &a, c, first) { return true; }
+    cut(&mut w.captures, first);
+    false
+}
+fn captures_a_loan(w: &Work, a: &Ast, first: usize) -> bool {
+    let mut i = first;
+    while i < w.captures.len() {
+        if borrow_of(&a, w.captures[i + 1]) != syn_ast::BORROW_NONE { return true; }
+        i += CAPTURE;
+    }
+    false
+}
+
+// ---- Closures --------------------------------------------------------------
+
+fn closure_name(w: &mut Work, a: &mut Ast, place: Span) -> usize uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let of = w.inside;
+    let k = w.closures as u64;
+    core_types::closure_name(&a.texts[of], k, &mut name);
+    w.closures += 1;
+    word(&mut a, &name, place)
+}
+
+fn closure_block(a: &mut Ast, c: usize, place: Span) -> usize uses alloc {
+    let body = get(&a, c, syn_ast::CLOSURE_BODY);
+    if kind(&a, body) == syn_ast::BLOCK { return body; }
+    block(&mut a, 0, body, place)
+}
+
+// Whether a result can be stated as it is written. Such a closure promises its
+// value without a clause, and the promise is proved like a written one.
+fn simple(a: &Ast, n: usize) -> bool {
+    let k = kind(&a, n);
+    if k == syn_ast::PATH || k == syn_ast::BOOL || k == syn_ast::INT || k == syn_ast::INT_BOUND { return true; }
+    if k == syn_ast::PAREN || k == syn_ast::UNARY || k == syn_ast::FIELD { return simple(&a, get(&a, n, syn_ast::OPERAND)); }
+    k == syn_ast::BINARY && simple(&a, get(&a, n, syn_ast::BINARY_LEFT)) && simple(&a, get(&a, n, syn_ast::BINARY_RIGHT))
+}
+
+fn result_is(a: &mut Ast, e: usize) -> usize uses alloc {
+    let at = span(&a, e);
+    let left = syn_ast::node(&mut a, syn_ast::RESULT, at);
+    let right = copy(&mut a, e);
+    let equal = syn_ast::node4(&mut a, syn_ast::BINARY, at, left, right, syn_ast::OP_EQ, syn_ast::pack(at.lo, at.hi));
+    syn_ast::node1(&mut a, syn_ast::ENSURES, at, equal)
+}
+
+// The function for a closure that is stored with the function type `sig`. Its
+// captures are the rows of w.captures from `first` on.
+fn lift(w: &mut Work, a: &mut Ast, c: usize, name: usize, sig: usize, first: usize) uses alloc {
+    let place = span(&a, name);
+    let mut params: Vec<usize> = vec_new();
+    let mut i = first;
+    while i < w.captures.len() {
+        let ty = copy(&mut a, w.captures[i + 1]);
+        let lent = reference(&mut a, ty);
+        let p = parameter(&mut a, w.captures[i], lent);
+        cell(&mut params, p);
+        i += CAPTURE;
+    }
+    let own = get(&a, c, syn_ast::CLOSURE_PARAMS);
+    let expected = get(&a, sig, syn_ast::TY_FN_PARAMS);
+    i = 0;
+    while i < len(&a, own) {
+        let given = item(&a, own, i);
+        let mut ty = get(&a, given, syn_ast::CLOSURE_PARAM_TYPE);
+        if ty == 0 { ty = get(&a, item(&a, expected, i), syn_ast::FN_TYPE_PARAM_TYPE); ty = copy(&mut a, ty); }
+        let ident = get(&a, given, syn_ast::CLOSURE_PARAM_NAME);
+        let p = parameter(&mut a, ident, ty);
+        cell(&mut params, p);
+        i += 1;
+    }
+    let mut ret = get(&a, c, syn_ast::CLOSURE_RET);
+    if ret == 0 { ret = get(&a, sig, syn_ast::TY_FN_RET); ret = copy(&mut a, ret); }
+    let body = closure_block(&mut a, c, place);
+    let mut clauses = get(&a, c, syn_ast::CLOSURE_CLAUSES);
+    let tail = get(&a, body, syn_ast::BLOCK_TAIL);
+    let bare = len(&a, clauses) == 0 && len(&a, get(&a, body, syn_ast::BLOCK_STATEMENTS)) == 0 && tail != 0;
+    if bare && ret != 0 && kind(&a, ret) != syn_ast::TY_UNIT && simple(&a, tail) {
+        let promise = result_is(&mut a, tail);
+        clauses = one(&mut a, promise);
+    }
+    let f = function(&mut a, name, &params, ret, clauses, body, 0, place);
+    cell(&mut w.lifted, f);
+}
+
+// ---- Callbacks -------------------------------------------------------------
+
+fn callbacks_in_block(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, b: usize, expected: usize) uses alloc {
+    let outer = w.names.len();
+    let statements = get(&a, b, syn_ast::BLOCK_STATEMENTS);
+    let mut i = 0usize;
+    while i < len(&a, statements) {
+        let s = item(&a, statements, i);
+        let k = kind(&a, s);
+        callbacks_in_statement(&mut w, &mut a, &mut list, s);
+        // The names of a pattern are not followed.
+        if k == syn_ast::LET_PATTERN { leave(&mut w, outer); return; }
+        if k == syn_ast::LET { bind(&mut w, &a, get(&a, s, syn_ast::LET_NAME), get(&a, s, syn_ast::LET_TYPE)); }
+        if k == syn_ast::GHOST_LET { bind(&mut w, &a, get(&a, s, syn_ast::LET_NAME), 0); }
+        i += 1;
+    }
+    callback_field(&mut w, &mut a, &mut list, b, syn_ast::BLOCK_TAIL, expected);
+    leave(&mut w, outer);
+}
+
+fn callbacks_in_statement(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, s: usize) uses alloc {
+    let k = kind(&a, s);
+    if k == syn_ast::EXPR_STATEMENT { callback_field(&mut w, &mut a, &mut list, s, syn_ast::EXPR_STATEMENT_EXPR, 0); }
+    if k == syn_ast::LET {
+        let expected = get(&a, s, syn_ast::LET_TYPE);
+        callback_field(&mut w, &mut a, &mut list, s, syn_ast::LET_VALUE, expected);
+    }
+    if k == syn_ast::RETURN {
+        let own = known_function(&w, w.inside);
+        let expected = if own == 0 { 0usize } else { w.functions[(own - 1) * FUNCTION + 1] };
+        callback_field(&mut w, &mut a, &mut list, s, syn_ast::RETURN_VALUE, expected);
+    }
+    if k == syn_ast::LOOP || (k == syn_ast::WHILE && get(&a, s, syn_ast::WHILE_PATTERN) == 0) {
+        let body = get(&a, s, syn_ast::LOOP_BODY);
+        callbacks_in_block(&mut w, &mut a, &mut list, body, 0);
+    }
+}
+
+// Rewrite the expression in an optional field of a node. `expected` is its
+// type, or 0 when it is not written nearby.
+fn callback_field(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, n: usize, at: usize, expected: usize) uses alloc {
+    let e = get(&a, n, at);
+    if e == 0 { return; }
+    let k = kind(&a, e);
+    if k == syn_ast::MATCH { callback_field(&mut w, &mut a, &mut list, e, syn_ast::MATCH_VALUE, 0); return; }
+    if k == syn_ast::BLOCK { callbacks_in_block(&mut w, &mut a, &mut list, e, expected); return; }
+    if k == syn_ast::IF {
+        if get(&a, e, syn_ast::IF_PATTERN) != 0 { return; }
+        let then = get(&a, e, syn_ast::IF_THEN);
+        callbacks_in_block(&mut w, &mut a, &mut list, then, expected);
+        let other = get(&a, e, syn_ast::IF_ELSE);
+        if other != 0 && kind(&a, other) == syn_ast::BLOCK { callbacks_in_block(&mut w, &mut a, &mut list, other, expected); }
+        return;
+    }
+    let made = callback(&mut w, &mut a, &mut list, e, expected);
+    if made != 0 { syn_ast::set(&mut a, n, at, made); }
+}
+
+fn is_spawn(w: &Work, a: &Ast, e: usize) -> bool {
+    if get(&a, e, syn_ast::CALL_GENERICS) != 0 { return false; }
+    let callee = get(&a, e, syn_ast::CALL_CALLEE);
+    if !syn_ast::named(&a, get(&a, callee, syn_ast::PATH_NAME), b"spawn") { return false; }
+    let prefix = get(&a, callee, syn_ast::PATH_PREFIX);
+    if prefix == 0 { return false; }
+    syn_ast::named(&a, prefix, b"std:\x3atask") || (w.task && syn_ast::named(&a, prefix, b"task"))
+}
+
+// The call that replaces a `with_lock` or `spawn` with a closure, or 0.
+fn callback(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, e: usize, expected: usize) -> usize uses alloc {
+    let k = kind(&a, e);
+    let mut receiver = 0usize;
+    let mut given = 0usize;
+    if k == syn_ast::METHOD_CALL {
+        if !syn_ast::named(&a, get(&a, e, syn_ast::METHOD_NAME), b"with_lock") { return 0; }
+        if get(&a, e, syn_ast::METHOD_GENERICS) != 0 { return 0; }
+        receiver = get(&a, e, syn_ast::BASE);
+        given = get(&a, e, syn_ast::METHOD_ARGS);
+    } else if k == syn_ast::CALL && is_spawn(&w, &a, e) { given = get(&a, e, syn_ast::CALL_ARGS); } else { return 0; }
+    if len(&a, given) != 1 || get(&a, item(&a, given, 0), syn_ast::ARG_BORROW) != syn_ast::BORROW_NONE { return 0; }
+    let c = get(&a, item(&a, given, 0), syn_ast::ARG_EXPR);
+    if kind(&a, c) != syn_ast::CLOSURE { return 0; }
+    let task = receiver == 0;
+    let moves = get(&a, c, syn_ast::CLOSURE_MOVE) != 0;
+    let whole = span(&a, e);
+    if task && !moves {
+        diag::error(&mut list, b"E0703", whole, b"a spawned callback must own its captures");
+        return 0;
+    }
+    let own = get(&a, c, syn_ast::CLOSURE_PARAMS);
+    let arity = if task { 0usize } else { 1usize };
+    if len(&a, own) != arity { return 0; }
+    let first = w.captures.len();
+    if !capture(&mut w, &a, c) { return 0; }
+    if captures_a_loan(&w, &a, first) {
+        cut(&mut w.captures, first);
+        if task { diag::error(&mut list, b"E0703", whole, b"a spawned callback cannot capture a reference parameter"); }
+        return 0;
+    }
+    let mut params: Vec<usize> = vec_new();
+    let mut args: Vec<usize> = vec_new();
+    if !task {
+        let content = item(&a, own, 0);
+        let ty = get(&a, content, syn_ast::CLOSURE_PARAM_TYPE);
+        if ty == 0 || kind(&a, ty) != syn_ast::TY_REF || get(&a, ty, syn_ast::TY_MUTABLE) == 0 {
+            cut(&mut w.captures, first);
+            return 0;
+        }
+        let ident = get(&a, content, syn_ast::CLOSURE_PARAM_NAME);
+        let p = parameter(&mut a, ident, ty);
+        cell(&mut params, p);
+        let lent = argument(&mut a, receiver, syn_ast::BORROW_SHARED);
+        cell(&mut args, lent);
+    }
+    let way = if moves { syn_ast::BORROW_NONE } else { syn_ast::BORROW_SHARED };
+    let mut i = first;
+    while i < w.captures.len() {
+        let ident = w.captures[i];
+        let mut ty = copy(&mut a, w.captures[i + 1]);
+        if !moves { ty = reference(&mut a, ty); }
+        let x = path(&mut a, ident);
+        let passed = argument(&mut a, x, way);
+        cell(&mut args, passed);
+        let p = parameter(&mut a, ident, ty);
+        cell(&mut params, p);
+        i += CAPTURE;
+    }
+    cut(&mut w.captures, first);
+    let hint = if task { 0usize } else { expected };
+    lift_callback(&mut w, &mut a, c, &params, hint);
+    let place = span(&a, c);
+    let name = get(&a, w.lifted[w.lifted.len() - 1], syn_ast::ITEM_NAME);
+    let prefix = if task { word(&mut a, b"{spawn}", place) } else { word(&mut a, b"{with_lock}", place) };
+    let callee = syn_ast::node2(&mut a, syn_ast::PATH, place, prefix, name);
+    call(&mut a, callee, &args, whole)
+}
+
+// The function for a callback. Its result is written, or that of the local or
+// the function that the body names, or for a lock the type that is expected
+// of the whole call. The function checker still compares it with the body.
+fn lift_callback(w: &mut Work, a: &mut Ast, c: usize, params: &[usize], expected: usize) uses alloc {
+    let place = span(&a, c);
+    let body = get(&a, c, syn_ast::CLOSURE_BODY);
+    let own = get(&a, c, syn_ast::CLOSURE_PARAMS);
+    let mut ret = get(&a, c, syn_ast::CLOSURE_RET);
+    let mut clauses = get(&a, c, syn_ast::CLOSURE_CLAUSES);
+    if kind(&a, body) == syn_ast::PATH && ret == 0 {
+        let id = plain_name(&a, body);
+        let at = local(&w, id);
+        let shadowed = len(&a, own) > 0 && syn_ast::name(&a, get(&a, item(&a, own, 0), syn_ast::CLOSURE_PARAM_NAME)) == id;
+        if id != 0 && at != 0 && !shadowed { ret = copy(&mut a, w.types[at - 1]); }
+    }
+    if kind(&a, body) == syn_ast::CALL && ret == 0 {
+        let id = plain_name(&a, get(&a, body, syn_ast::CALL_CALLEE));
+        let at = known_function(&w, id);
+        if id != 0 && at != 0 && local(&w, id) == 0 {
+            ret = copy(&mut a, w.functions[(at - 1) * FUNCTION + 1]);
+            let effects = w.functions[(at - 1) * FUNCTION + 2];
+            if effects != 0 {
+                let mut all: Vec<usize> = vec_new();
+                let mut i = 0usize;
+                while i < len(&a, clauses) { cell(&mut all, item(&a, clauses, i)); i += 1; }
+                let more = copy(&mut a, effects);
+                cell(&mut all, more);
+                clauses = syn_ast::list(&mut a, &all, 0);
+            }
+        }
+    }
+    if ret == 0 { ret = copy(&mut a, expected); }
+    let name = closure_name(&mut w, &mut a, place);
+    let whole = closure_block(&mut a, c, place);
+    let f = function(&mut a, name, &params, ret, clauses, whole, 0, place);
+    cell(&mut w.lifted, f);
+}
+
+// ---- Function types --------------------------------------------------------
+
+// Hash the alias alone, without its documentation, as the printer writes it.
+fn enum_name(a: &mut Ast, text: &[u8], alias: usize, role: usize) -> usize uses alloc {
+    let place = span(&a, alias);
+    let ident = get(&a, alias, syn_ast::ITEM_NAME);
+    let ty = get(&a, alias, syn_ast::ALIAS_TYPE);
+    let clauses = get(&a, alias, syn_ast::ALIAS_CLAUSES);
+    let bare = syn_ast::node5(&mut a, syn_ast::TYPE_ITEM, place, 0, 0, 0, ident, 0);
+    syn_ast::field(&mut a, ty);
+    syn_ast::field(&mut a, 0);
+    syn_ast::field(&mut a, clauses);
+    let items = one(&mut a, bare);
+    let alone = syn_ast::node2(&mut a, syn_ast::FILE, place, role, items);
+    let mut shown: Vec<u8> = vec_new();
+    put(&mut shown, b"makoto.definitions.v1\x00");
+    syn_debug::print_file(&mut shown, &a, &text, alone, false);
+    let hash = std::sha256::hex(&shown);
+    let mut name: Vec<u8> = vec_new();
+    core_types::fn_type_name(&hash, &mut name);
+    let at = span(&a, ident);
+    word(&mut a, &name, at)
+}
+
+// The latest family of this alias that is not rewritten yet, or 0. The value
+// is one more than its row.
+fn family_of(w: &Work, id: usize) -> usize {
+    let mut i = w.families.len() / FAMILY;
+    while i > 0 {
+        if w.families[(i - 1) * FAMILY] == id {
+            if w.families[(i - 1) * FAMILY + 4] != 0 { return 0; }
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+fn variant(a: &mut Ast, own: usize, n: usize, place: Span) -> usize uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name, b"Target");
+    fr_state::put_number(&mut name, n);
+    let ident = word(&mut a, &name, place);
+    syn_ast::node2(&mut a, syn_ast::PATH, place, own, ident)
+}
+
+// The value of a function type: the variant of `ident`, a new one unless the
+// function has been stored before. The captures are the rows from `first` on.
+fn construct(w: &mut Work, a: &mut Ast, family: usize, ident: usize, first: usize) -> usize uses alloc {
+    let place = span(&a, ident);
+    let id = syn_ast::name(&a, ident);
+    let mut n = 0usize;
+    let mut row = w.targets.len();
+    let mut i = 0usize;
+    while i < w.targets.len() && row == w.targets.len() {
+        if w.targets[i] == family {
+            if syn_ast::name(&a, w.targets[i + 1]) == id { row = i; } else { n += 1; }
+        }
+        i += TARGET;
+    }
+    if row == w.targets.len() {
+        let count = (w.captures.len() - first) / CAPTURE;
+        cell(&mut w.targets, family);
+        cell(&mut w.targets, ident);
+        cell(&mut w.targets, first);
+        cell(&mut w.targets, count);
+    }
+    let of = variant(&mut a, w.families[family * FAMILY + 1], n, place);
+    let mut args: Vec<usize> = vec_new();
+    i = 0;
+    while i < w.targets[row + 3] {
+        let x = path(&mut a, w.captures[w.targets[row + 2] + i * CAPTURE]);
+        let given = argument(&mut a, x, syn_ast::BORROW_NONE);
+        cell(&mut args, given);
+        i += 1;
+    }
+    if args.len() == 0 { return of; }
+    call(&mut a, of, &args, place)
+}
+
+// Names for the parameters of a dispatch function. They have to be valid
+// logic identifiers, so they are only kept apart from those of the source.
+struct Fresh { taken: Vec<Vec<u8>>, serial: usize }
+
+fn same(x: &[u8], y: &[u8]) -> bool { x.len() == y.len() && begins(&x, &y) }
+
+fn reserved(text: &[u8], file: usize) -> Fresh uses alloc {
+    let mut f = Fresh { taken: vec_new(), serial: 0 };
+    if !holds(&text, b"mkDispatchArg") { return f; }
+    let mut words = syn_ast::ast();
+    let mut ignored = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut words, &mut ignored, &text, file);
+    let mut i = 0usize;
+    while i < syn_lex::count(&tokens) {
+        if syn_lex::kind(&tokens, i) == syn_lex::NAME {
+            let id = syn_lex::text(&tokens, i);
+            let mut kept: Vec<u8> = vec_new();
+            fr_state::put_text(&mut kept, &words, id);
+            if begins(&kept, b"mkDispatchArg") {
+                let room = vec_try_reserve(&mut f.taken, 1);
+                assert room;
+                vec_push(&mut f.taken, kept);
+            }
+        }
+        i += 1;
+    }
+    f
+}
+
+fn fresh(f: &mut Fresh, a: &mut Ast, place: Span) -> usize uses alloc {
+    let mut found = 0usize;
+    while found == 0 {
+        let mut name: Vec<u8> = vec_new();
+        put(&mut name, b"mkDispatchArg");
+        fr_state::put_number(&mut name, f.serial);
+        f.serial += 1;
+        let mut free = true;
+        let mut i = 0usize;
+        while i < f.taken.len() { if same(&f.taken[i], &name) { free = false; } i += 1; }
+        if free { found = word(&mut a, &name, place); }
+    }
+    found
+}
+
+// Append the enum and the dispatch function of a family.
+fn emit(w: &Work, a: &mut Ast, family: usize, f: &mut Fresh, items: &mut Vec<usize>, coercions: &mut Vec<usize>) uses alloc {
+    let own = w.families[family * FAMILY + 1];
+    let sig = w.families[family * FAMILY + 2];
+    let place = span(&a, own);
+    f.serial = 0;
+    let receiver = fresh(&mut f, &mut a, place);
+    let mut params: Vec<usize> = vec_new();
+    let of = path(&mut a, own);
+    let lent = reference(&mut a, of);
+    let first = parameter(&mut a, receiver, lent);
+    cell(&mut params, first);
+    let expected = get(&a, sig, syn_ast::TY_FN_PARAMS);
+    let mut i = 0usize;
+    while i < len(&a, expected) {
+        let x = item(&a, expected, i);
+        let mut ident = get(&a, x, syn_ast::FN_TYPE_PARAM_NAME);
+        let at = span(&a, x);
+        if ident == 0 { ident = fresh(&mut f, &mut a, at); }
+        let ty = get(&a, x, syn_ast::FN_TYPE_PARAM_TYPE);
+        let p = parameter(&mut a, ident, ty);
+        cell(&mut params, p);
+        i += 1;
+    }
+    let mut full: Vec<u8> = vec_new();
+    let id = syn_ast::name(&a, own);
+    put(&mut full, &a.texts[id]);
+    put(&mut full, b"::call");
+    let name = word(&mut a, &full, place);
+    let mut variants: Vec<usize> = vec_new();
+    let mut arms: Vec<usize> = vec_new();
+    let mut row = 0usize;
+    while row < w.targets.len() {
+        if w.targets[row] == family {
+            let n = variants.len();
+            cell(&mut coercions, syn_ast::name(&a, name));
+            cell(&mut coercions, w.targets[row + 1]);
+            cell(&mut coercions, w.targets[row + 3]);
+            dispatch_arm(&w, &mut a, own, row, n, &params, &mut f, &mut variants, &mut arms);
+        }
+        row += TARGET;
+    }
+    let value = path(&mut a, receiver);
+    let all_arms = syn_ast::list(&mut a, &arms, 0);
+    let choice = syn_ast::node2(&mut a, syn_ast::MATCH, place, value, all_arms);
+    let body = block(&mut a, 0, choice, place);
+    let all = syn_ast::list(&mut a, &variants, 0);
+    let made = syn_ast::node5(&mut a, syn_ast::ENUM_ITEM, place, 0, 0, 0, own, 0);
+    syn_ast::field(&mut a, all);
+    cell(&mut items, made);
+    let ret = get(&a, sig, syn_ast::TY_FN_RET);
+    let stoppable = get(&a, sig, syn_ast::TY_FN_PARTIAL);
+    let dispatch = function(&mut a, name, &params, ret, w.families[family * FAMILY + 3], body, stoppable, place);
+    cell(&mut items, dispatch);
+}
+
+// The variant of one target and its arm. Every arm is a call and a return of
+// its own at the place of the first coercion.
+fn dispatch_arm(w: &Work, a: &mut Ast, own: usize, row: usize, n: usize, params: &[usize], f: &mut Fresh,
+    variants: &mut Vec<usize>, arms: &mut Vec<usize>) uses alloc
+{
+    let target = w.targets[row + 1];
+    let count = w.targets[row + 3];
+    let place = span(&a, target);
+    let of = variant(&mut a, own, n, place);
+    let ident = get(&a, of, syn_ast::PATH_NAME);
+    let mut args: Vec<usize> = vec_new();
+    let mut taken: Vec<usize> = vec_new();
+    let mut fields: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count {
+        let held = fresh(&mut f, &mut a, place);
+        let x = path(&mut a, held);
+        let given = argument(&mut a, x, syn_ast::BORROW_SHARED);
+        cell(&mut args, given);
+        let binding = syn_ast::node2(&mut a, syn_ast::PAT_BINDING, place, 0, held);
+        cell(&mut taken, binding);
+        let ty = copy(&mut a, w.captures[w.targets[row + 2] + i * CAPTURE + 1]);
+        cell(&mut fields, ty);
+        i += 1;
+    }
+    let mut pattern = 0usize;
+    if count == 0 { pattern = syn_ast::node2(&mut a, syn_ast::PAT_VARIANT, place, own, ident); } else {
+        let all = syn_ast::list(&mut a, &taken, 0);
+        pattern = syn_ast::node2(&mut a, syn_ast::PAT_TUPLE_STRUCT, place, of, all);
+    }
+    let shape = if count == 0 { syn_ast::SHAPE_UNIT } else { syn_ast::SHAPE_TUPLE };
+    let types = syn_ast::list(&mut a, &fields, 0);
+    let v = syn_ast::node3(&mut a, syn_ast::VARIANT, place, ident, shape, types);
+    cell(&mut variants, v);
+    i = 1;
+    while i < params.len() {
+        let named = get(&a, params[i], syn_ast::PARAM_NAME);
+        let way = borrow_of(&a, get(&a, params[i], syn_ast::PARAM_TYPE));
+        let x = path(&mut a, named);
+        let given = argument(&mut a, x, way);
+        cell(&mut args, given);
+        i += 1;
+    }
+    let callee = path(&mut a, target);
+    let made = call(&mut a, callee, &args, place);
+    let back = syn_ast::node1(&mut a, syn_ast::RETURN, place, made);
+    let alone = one(&mut a, back);
+    let body = block(&mut a, alone, 0, place);
+    let arm = syn_ast::node3(&mut a, syn_ast::ARM, place, pattern, body, 1);
+    cell(&mut arms, arm);
+}
+
+// ---- The file --------------------------------------------------------------
+
+// Collect the function types and the signatures of a file.
+fn survey(w: &mut Work, a: &mut Ast, text: &[u8], items: usize, role: usize) uses alloc {
+    let mut i = 0usize;
+    while i < len(&a, items) {
+        let n = item(&a, items, i);
+        let k = kind(&a, n);
+        i += 1;
+        if k == syn_ast::USE_ITEM && syn_ast::named(&a, get(&a, n, syn_ast::USE_MODULE), b"std") {
+            let names = get(&a, n, syn_ast::USE_NAMES);
+            let mut j = 0usize;
+            while j < len(&a, names) { if syn_ast::named(&a, item(&a, names, j), b"task") { w.task = true; } j += 1; }
+        }
+        if k == syn_ast::FN_ITEM && get(&a, n, syn_ast::ITEM_GENERICS) == 0 {
+            let clauses = get(&a, n, syn_ast::FN_CLAUSES);
+            let mut effects = 0usize;
+            let mut j = len(&a, clauses);
+            while j > 0 { j -= 1; if kind(&a, item(&a, clauses, j)) == syn_ast::USES { effects = item(&a, clauses, j); } }
+            cell(&mut w.functions, syn_ast::name(&a, get(&a, n, syn_ast::ITEM_NAME)));
+            cell(&mut w.functions, get(&a, n, syn_ast::FN_RET));
+            cell(&mut w.functions, effects);
+        }
+        if k != syn_ast::TYPE_ITEM || get(&a, n, syn_ast::ITEM_PUB) != 0 || get(&a, n, syn_ast::ITEM_GENERICS) != 0 { continue; }
+        let sig = get(&a, n, syn_ast::ALIAS_TYPE);
+        if get(&a, n, syn_ast::ALIAS_WHERE) != 0 || kind(&a, sig) != syn_ast::TY_FN { continue; }
+        let name = enum_name(&mut a, &text, n, role);
+        cell(&mut w.families, syn_ast::name(&a, get(&a, n, syn_ast::ITEM_NAME)));
+        cell(&mut w.families, name);
+        cell(&mut w.families, sig);
+        cell(&mut w.families, get(&a, n, syn_ast::ALIAS_CLAUSES));
+        cell(&mut w.families, 0);
+    }
+}
+
+// Rewrite the value of a `let` whose type is the function type `family`.
+// False when the closure is left alone and the name stays unknown.
+fn coerce(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, s: usize, family: usize, generic: bool) -> bool uses alloc {
+    let value = get(&a, s, syn_ast::LET_VALUE);
+    let place = span(&a, value);
+    let first = w.captures.len();
+    if kind(&a, value) == syn_ast::PATH {
+        let id = plain_name(&a, value);
+        if id == 0 || local(&w, id) != 0 || known_function(&w, id) == 0 { return true; }
+        let ident = get(&a, value, syn_ast::PATH_NAME);
+        let made = construct(&mut w, &mut a, family, ident, first);
+        syn_ast::set(&mut a, s, syn_ast::LET_VALUE, made);
+        return true;
+    }
+    if kind(&a, value) != syn_ast::CLOSURE { return true; }
+    if get(&a, value, syn_ast::CLOSURE_MOVE) == 0 {
+        diag::error(&mut list, b"E0527", place, b"a stored closure must own its captures; use `move`");
+        return true;
+    }
+    let sig = w.families[family * FAMILY + 2];
+    if len(&a, get(&a, value, syn_ast::CLOSURE_PARAMS)) != len(&a, get(&a, sig, syn_ast::TY_FN_PARAMS)) {
+        diag::error(&mut list, b"E0526", place, b"closure arity differs from the function type");
+        return true;
+    }
+    if generic { return true; }
+    if !capture(&mut w, &a, value) { return false; }
+    if captures_a_loan(&w, &a, first) { cut(&mut w.captures, first); return false; }
+    let name = closure_name(&mut w, &mut a, place);
+    lift(&mut w, &mut a, value, name, sig, first);
+    let made = construct(&mut w, &mut a, family, name, first);
+    syn_ast::set(&mut a, s, syn_ast::LET_VALUE, made);
+    true
+}
+
+fn values_in_function(w: &mut Work, a: &mut Ast, list: &mut Diagnostics, f: usize) uses alloc {
+    let body = get(&a, f, syn_ast::FN_BODY);
+    let generic = get(&a, f, syn_ast::ITEM_GENERICS) != 0;
+    leave(&mut w, 0);
+    w.inside = syn_ast::name(&a, get(&a, f, syn_ast::ITEM_NAME));
+    w.closures = 0;
+    let params = get(&a, f, syn_ast::FN_PARAMS);
+    let mut i = 0usize;
+    while i < len(&a, params) {
+        let p = item(&a, params, i);
+        bind(&mut w, &a, get(&a, p, syn_ast::PARAM_NAME), get(&a, p, syn_ast::PARAM_TYPE));
+        i += 1;
+    }
+    let statements = get(&a, body, syn_ast::BLOCK_STATEMENTS);
+    i = 0;
+    let mut followed = true;
+    while followed && i < len(&a, statements) {
+        let s = item(&a, statements, i);
+        let k = kind(&a, s);
+        i += 1;
+        if !generic { callbacks_in_statement(&mut w, &mut a, &mut list, s); }
+        // The names of a pattern are not followed. The rest of the block is
+        // left to the gate.
+        if k == syn_ast::LET_PATTERN { followed = false; }
+        if k == syn_ast::GHOST_LET { bind(&mut w, &a, get(&a, s, syn_ast::LET_NAME), 0); }
+        if k != syn_ast::LET { continue; }
+        let ty = get(&a, s, syn_ast::LET_TYPE);
+        let mut family = 0usize;
+        if ty != 0 && kind(&a, ty) == syn_ast::PATH {
+            let id = plain_name(&a, ty);
+            if id != 0 { family = family_of(&w, id); }
+        }
+        if family != 0 && !coerce(&mut w, &mut a, &mut list, s, family - 1, generic) { continue; }
+        bind(&mut w, &a, get(&a, s, syn_ast::LET_NAME), ty);
+    }
+    if !generic {
+        let ret = get(&a, f, syn_ast::FN_RET);
+        callback_field(&mut w, &mut a, &mut list, body, syn_ast::BLOCK_TAIL, ret);
+    }
+}
+
+// Expand the function values and callbacks of a FILE with the source `text`.
+pub fn expand(a: &mut Ast, file: usize, text: &[u8], list: &mut Diagnostics, coercions: &mut Vec<usize>) uses alloc {
+    let role = get(&a, file, syn_ast::FILE_ROLE);
+    if role != syn_ast::ROLE_IMPL { return; }
+    let items = get(&a, file, syn_ast::FILE_ITEMS);
+    let mut w = Work {
+        families: vec_new(), targets: vec_new(), captures: vec_new(), functions: vec_new(), task: false,
+        lifted: vec_new(), names: vec_new(), types: vec_new(), bound: vec_new(), inside: 0, closures: 0,
+    };
+    survey(&mut w, &mut a, &text, items, role);
+    if w.families.len() == 0 && !holds(&text, b"with_lock") && !holds(&text, b"spawn") { return; }
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < len(&a, items) {
+        let n = item(&a, items, i);
+        if kind(&a, n) == syn_ast::FN_ITEM && get(&a, n, syn_ast::FN_BODY) != 0 { values_in_function(&mut w, &mut a, &mut list, n); }
+        cell(&mut out, n);
+        i += 1;
+    }
+    i = 0;
+    while i < w.lifted.len() { cell(&mut out, w.lifted[i]); i += 1; }
+    let whole = span(&a, file);
+    let mut names = reserved(&text, whole.file);
+    i = 0;
+    while i < len(&a, items) {
+        let n = item(&a, items, i);
+        i += 1;
+        if kind(&a, n) != syn_ast::TYPE_ITEM { continue; }
+        let family = family_of(&w, syn_ast::name(&a, get(&a, n, syn_ast::ITEM_NAME)));
+        if family == 0 { continue; }
+        w.families[(family - 1) * FAMILY + 4] = 1;
+        let mut used = false;
+        let mut row = 0usize;
+        while row < w.targets.len() { if w.targets[row] == family - 1 { used = true; } row += TARGET; }
+        if !used { continue; }
+        let own = path(&mut a, w.families[(family - 1) * FAMILY + 1]);
+        syn_ast::set(&mut a, n, syn_ast::ALIAS_TYPE, own);
+        syn_ast::set(&mut a, n, syn_ast::ALIAS_CLAUSES, 0);
+        emit(&w, &mut a, family - 1, &mut names, &mut out, &mut coercions);
+    }
+    if out.len() == len(&a, items) { return; }
+    let all = syn_ast::list(&mut a, &out, 0);
+    syn_ast::set(&mut a, file, syn_ast::FILE_ITEMS, all);
+}

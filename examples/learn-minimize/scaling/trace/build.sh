@@ -16,11 +16,11 @@ trace_build() {
         return
     fi
     root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-    seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+    seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
     mkdir "$tmp/trace"
     cp "$here"/trace/src/*.mkt "$root"/libraries/serde_json/src/json_float*.mkt "$tmp/trace/"
     { echo 'mod json_float;'; cat "$here/trace/src/main.mkt"; } > "$tmp/trace/main.mkt"
-    sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/trace/main.mkt" "$tmp/src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/trace/main.mkt" "$tmp/src" \
         binary64 bytes csv decimal float_parse fs little_endian sha256 -- \
         json_float display measure probes > "$tmp/trace.input"
     "$seed" < "$tmp/trace.input" > "$tmp/trace.c"

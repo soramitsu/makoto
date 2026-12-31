@@ -1,0 +1,108 @@
+// Reads the files that a release and a verification compare byte for byte.
+//
+// Interface
+//   built(path, size, problem) -> bytes     a new output of the backend: a
+//                                           regular file and no link, of the
+//                                           size that the backend measured
+//   given(path, limit, problem) -> bytes    a file that the user names. Links
+//                                           lead to published releases, so
+//                                           they are followed. Anything but a
+//                                           regular file is refused, and no
+//                                           read waits for a writer
+//   difference(path, bytes, problem) -> note
+//                                           how a given file differs from the
+//                                           rebuilt bytes, or nothing. At most
+//                                           one byte more than those is read
+//   programs(first, second, size, problem) -> bool
+//                                           whether two builds are equal
+//
+// problem gets a reason and stays empty after success.
+
+use cert_text::fill;
+use cert_text::put;
+
+pub const ANY: usize = 1099511627776;
+
+fn system(problem: &mut Vec<u8>, code: i64) uses alloc, env {
+    let words = host::message(code);
+    put(&mut problem,&words);
+}
+
+fn regular(path: &[u8], problem: &mut Vec<u8>) -> u64 uses alloc, env, fs {
+    match host::look(&path,false) {
+        Ok(f) => {
+            if f.kind == host::REGULAR { return f.size; }
+            put(&mut problem,b"expected a regular file");
+        },
+        Err(e) => { system(&mut problem,e); },
+    }
+    0
+}
+
+pub fn built(path: &[u8], size: u64, problem: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    let found = regular(&path,&mut problem);
+    if problem.len() > 0 { return vec_new(); }
+    if found != size { put(&mut problem,b"built artifact changed size"); return vec_new(); }
+    let bytes = match std::file_snapshot::read(&path,ANY) { Ok(b) => b, Err(e) => { system(&mut problem,e); return vec_new(); }, };
+    if bytes.len() as u64 != size { put(&mut problem,b"built artifact changed size"); }
+    bytes
+}
+
+// The file that a path leads to, without a link in it.
+fn resolve(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(e) => { system(&mut problem,e); return vec_new(); }, };
+    let size = regular(&whole,&mut problem);
+    whole
+}
+
+pub fn given(path: &[u8], limit: usize, problem: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    let whole = resolve(&path,&mut problem);
+    if problem.len() > 0 { return vec_new(); }
+    let bytes = match std::file_snapshot::read(&whole,limit) { Ok(b) => b, Err(e) => { system(&mut problem,e); return vec_new(); }, };
+    bytes
+}
+
+fn compare(h: i64, bytes: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    let mut block = [0u8;32768];
+    let mut at = 0usize;
+    while true {
+        let left = bytes.len()-at;
+        let want = if left < 32768 { left+1 } else { 32768 };
+        let n = os_read(h,&mut block,0,want);
+        if n < 0 { system(&mut problem,n); return vec_new(); }
+        let got = n as usize;
+        let common = if got < left { got } else { left };
+        if std::byte_index::compare(&block[0..common],&bytes[at..at+common]) != 0 {
+            let mut i = 0usize;
+            while block[i] == bytes[at+i] { i += 1; }
+            let mut out = cert_text::copy(b"first differing byte at offset ");
+            cert_text::number(&mut out,(at+i) as u64);
+            return out;
+        }
+        if got == 0 && left == 0 { break; }
+        if got == 0 || got > left { return cert_text::copy(b"the lengths differ"); }
+        at += got;
+    }
+    vec_new()
+}
+
+pub fn difference(path: &[u8], bytes: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    let whole = resolve(&path,&mut problem);
+    if problem.len() > 0 { return vec_new(); }
+    let h = os_open(&whole,whole.len(),0);
+    if h < 0 { system(&mut problem,h); return vec_new(); }
+    let note = compare(h,&bytes,&mut problem);
+    let closed = os_close(h);
+    note
+}
+
+pub fn programs(first: &[u8], second: &[u8], size: u64, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let bytes = built(&first,size,&mut problem);
+    if problem.len() > 0 { return false; }
+    // An unreadable second build reproduces nothing.
+    let mut other: Vec<u8> = vec_new();
+    let found = regular(&second,&mut other);
+    if other.len() > 0 || found != size { return false; }
+    let note = difference(&second,&bytes,&mut other);
+    note.len() == 0 && other.len() == 0
+}

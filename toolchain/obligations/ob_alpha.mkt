@@ -1,0 +1,116 @@
+// Equality of terms up to the identities of their binders. Only a fixed set
+// of forms is compared. Printed names play no part.
+use np_term::pattern_binder;
+use np_term::slot;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::ITE;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::P_CTOR;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+const NODES: usize = 32768;
+const DEPTH: usize = 128;
+
+pub struct Scope {
+    // Pairs of identities, one of each side.
+    pub ids: Vec<u64>,
+    pub left_over: usize,
+}
+
+pub fn new_scope(nodes: usize) -> Scope uses alloc { let s = Scope { ids: vec_new(), left_over: nodes }; s }
+
+// Both identities must be new, so the relation stays one to one.
+pub fn relate(s: &mut Scope, a: u64, b: u64) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < s.ids.len() { if s.ids[i] == a || s.ids[i+1] == b { return false; } i += 2; }
+    push(&mut s.ids,a);
+    push(&mut s.ids,b);
+    true
+}
+fn drop_to(s: &mut Scope, mark: usize) { while s.ids.len() > mark { let gone = np_map::pop(&mut s.ids); } }
+
+fn same_arm(s: &mut Scope, a: u64, b: u64, i: usize, depth: usize, t: &Terms) -> bool uses alloc {
+    let p = arg(&t,a,i);
+    let q = arg(&t,b,i);
+    if kind(&t,p) != kind(&t,q) || kind(&t,p) == P_CTOR { return false; }
+    let x = pattern_binder(&t,p);
+    let y = pattern_binder(&t,q);
+    if (x == 0) != (y == 0) { return false; }
+    let mark = s.ids.len();
+    if x != 0 && !relate(&mut s,x,y) { return false; }
+    let ok = same(&mut s,arg(&t,a,i+1),arg(&t,b,i+1),depth,&t);
+    drop_to(&mut s,mark);
+    ok
+}
+
+pub fn same(s: &mut Scope, a: u64, b: u64, depth: usize, t: &Terms) -> bool uses alloc {
+    if s.left_over == 0 || depth > DEPTH { return false; }
+    s.left_over -= 1;
+    let d = depth+1;
+    let k = kind(&t,a);
+    if k == SPECFN || k == CONST || k == TYPE || k == INT || k == NAT || k == BTRUE || k == BFALSE || k == UNIT
+        || k == TRUE || k == FALSE || k == NONE || k == CTOR { return a == b; }
+    if k != kind(&t,b) || count(&t,a) != count(&t,b) { return false; }
+    if k == VAR {
+        let mut i = 0usize;
+        while i < s.ids.len() { if s.ids[i] == arg(&t,a,0) && s.ids[i+1] == arg(&t,b,0) { return true; } i += 2; }
+        return false;
+    }
+    if k == MATCH {
+        if !same(&mut s,arg(&t,a,0),arg(&t,b,0),d,&t) { return false; }
+        let mut i = 1usize;
+        while i < count(&t,a) { if !same_arm(&mut s,a,b,i,d,&t) { return false; } i += 2; }
+        return true;
+    }
+    if k == FORALL {
+        if arg(&t,a,1) != arg(&t,b,1) || !relate(&mut s,arg(&t,a,0),arg(&t,b,0)) { return false; }
+        let mark = s.ids.len()-2;
+        let ok = same(&mut s,arg(&t,a,2),arg(&t,b,2),d,&t);
+        drop_to(&mut s,mark);
+        return ok;
+    }
+    let plain = k == APP || k == INFIX || k == PROJ || k == NOT || k == NEG || k == BNOT || k == ITE || k == CITE || k == STRUCT || k == LIST;
+    if !plain { return false; }
+    // Every operand that is not a subterm must be equal.
+    let n = count(&t,a);
+    let mut next = 0usize;
+    for at in 0usize..n {
+        if slot(k,n,next) == at { next += 1; if !same(&mut s,arg(&t,a,at),arg(&t,b,at),d,&t) { return false; } }
+        else if arg(&t,a,at) != arg(&t,b,at) { return false; }
+    }
+    true
+}
+
+// Equality with only the given pairs of outer variables in scope.
+pub fn same_under(a: u64, b: u64, outer: &[u64], t: &Terms) -> bool uses alloc {
+    let mut s = new_scope(NODES);
+    let mut i = 0usize;
+    while i < outer.len() { if !relate(&mut s,outer[i],outer[i+1]) { return false; } i += 2; }
+    same(&mut s,a,b,0,&t)
+}

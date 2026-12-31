@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LIBRARIES = HERE.parents[1]
-SELFHOST = LIBRARIES.parent / "selfhost"
+TOOLCHAIN = LIBRARIES.parent / "toolchain"
 REFERENCE = "0fecc9374a461da88734055fba33c895d07ab7be0d4ba0fdf8671b0ab10a8c44"
 
 
@@ -90,7 +90,7 @@ def check_seed(seed, work, name, modules, cases):
     # Only these sources reach the compiler. The reference stays outside.
     root = work / name
     root.mkdir()
-    driver = SELFHOST / "maintainer/hashes" / (name + ".mkt")
+    driver = TOOLCHAIN / "maintainer/hashes" / (name + ".mkt")
     declarations = "".join(f"mod {module};\n" for module in modules)
     (root / "main.mkt").write_text(declarations + driver.read_text())
     for module in modules:
@@ -106,7 +106,7 @@ def check_seed(seed, work, name, modules, cases):
     if name == "sha3":
         shutil.copyfile(HERE / "sponge.mkt", root / "sponge.mkt")
         inputs.append("sponge")
-    source = subprocess.check_output(["sh", SELFHOST / "input.sh", root, *inputs])
+    source = subprocess.check_output(["sh", TOOLCHAIN / "input.sh", root, *inputs])
     generated = subprocess.check_output([seed], input=source)
     exe = root / "observe"
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Werror=return-type",
@@ -116,7 +116,7 @@ def check_seed(seed, work, name, modules, cases):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=LIBRARIES.parent / "target/selfhost/makoto-seed")
+    parser.add_argument("--seed", type=Path, default=LIBRARIES.parent / "target/toolchain/makoto-seed")
     parser.add_argument("--kamotsu", type=Path, help="also compare an existing Kamotsu executable")
     parser.add_argument("--backend", choices=["both", "native", "interpreter"],
                         help="select a legacy Kamotsu comparison")

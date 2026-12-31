@@ -1,0 +1,155 @@
+// The monomials that stand for products of named expressions. A column for a
+// monomial takes the product of the values of its atoms.
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::join;
+use np_num::lit;
+use np_polynomial::NONE;
+use np_polynomial::Polys;
+use np_polynomial::TERM;
+use np_polynomial::atom_at;
+use np_polynomial::coordinate;
+use np_polynomial::degree;
+use np_polynomial::end_of;
+use np_polynomial::no_polys;
+use np_polynomial::start;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::INT;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_FACTORS: usize = 24;
+
+pub struct Products {
+    pub on: bool,
+    // The variable of each atom, and its number plus one by the variable.
+    pub atoms: Vec<u64>,
+    numbers: Table,
+    // The variable of each monomial and the monomial of each variable.
+    names: Table,
+    monomials: Table,
+    pub named: usize,
+    // The two factors of each product, as polynomials.
+    pub factors: Vec<u64>,
+    pub p: Polys,
+}
+
+fn products(on: bool) -> Products uses alloc {
+    let numbers = new_table();
+    let names = new_table();
+    let monomials = new_table();
+    let p = no_polys();
+    let q = Products { on: on, atoms: vec_new(), numbers: numbers, names: names, monomials: monomials, named: 0, factors: vec_new(), p: p };
+    q
+}
+pub fn no_products() -> Products uses alloc { products(false) }
+pub fn new_products() -> Products uses alloc { products(true) }
+
+// The monomial of a variable. A new variable is a new atom.
+pub fn monomial(q: &mut Products, id: u64) -> u64 uses alloc {
+    let m = get(&q.monomials,id);
+    if m != 0 { return m; }
+    let mut n = get(&q.numbers,id);
+    if n == 0 {
+        push(&mut q.atoms,id);
+        n = q.atoms.len() as u64;
+        set(&mut q.numbers,id,n);
+    }
+    np_polynomial::atom(n)
+}
+
+// A linear form over variables as a polynomial, or NONE.
+pub fn linear(q: &mut Products, a: u64, t: &Terms) -> usize uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { let m = monomial(&mut q,arg(&t,a,0)); return coordinate(&mut q.p,m,1); }
+    if k == INT {
+        let n = int_value(&t,a);
+        if !n.good { return NONE; }
+        return coordinate(&mut q.p,0,n.v);
+    }
+    if k == NEG {
+        let x = linear(&mut q,arg(&t,a,0),&t);
+        if x == NONE { return NONE; }
+        return np_polynomial::negative(&mut q.p,x);
+    }
+    let times = is_op(&t,a,MUL);
+    if !times && !is_op(&t,a,ADD) && !is_op(&t,a,SUB) { return NONE; }
+    if times && kind(&t,left(&t,a)) != INT && kind(&t,right(&t,a)) != INT { return NONE; }
+    let x = linear(&mut q,left(&t,a),&t);
+    if x == NONE { return NONE; }
+    let y = linear(&mut q,right(&t,a),&t);
+    if y == NONE { return NONE; }
+    if times { return multiplied(&mut q.p,x,y); }
+    np_polynomial::sum(&mut q.p,x,y,if is_op(&t,a,ADD) { 1i128 } else { -1i128 })
+}
+
+pub fn multiplied(p: &mut Polys, a: usize, b: usize) -> usize uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    if !np_polynomial::product(&p,a,b,&mut v) { return NONE; }
+    np_polynomial::keep(&mut p,&v)
+}
+pub fn same(p: &Polys, a: usize, b: usize) -> bool {
+    let n = end_of(&p,a)-start(&p,a);
+    if end_of(&p,b)-start(&p,b) != n { return false; }
+    for i in 0usize..n { if p.cells[start(&p,a)+i] != p.cells[start(&p,b)+i] { return false; } }
+    true
+}
+
+// The product of two linear forms as a sum of named monomials, or 0. The new
+// names are added to `fresh`.
+pub fn multiply(q: &mut Products, a: u64, b: u64, fresh: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    let x = linear(&mut q,a,&t);
+    if x == NONE { return 0; }
+    let y = linear(&mut q,b,&t);
+    if y == NONE { return 0; }
+    let r = multiplied(&mut q.p,x,y);
+    if r == NONE { return 0; }
+    let mut out = 0u64;
+    let mut i = start(&q.p,r);
+    while i < end_of(&q.p,r) {
+        let m = q.p.cells[i];
+        let c = lit(join(q.p.cells[i+1],q.p.cells[i+2]),&mut t);
+        let mut part = c;
+        if degree(m) > 0 {
+            let mut id = 0u64;
+            if degree(m) == 1 { id = q.atoms[atom_at(m,0) as usize-1]; }
+            else {
+                id = get(&q.names,m);
+                if id == 0 {
+                    id = ob_term::binder(b"monomial",&mut t);
+                    set(&mut q.names,m,id);
+                    set(&mut q.monomials,id,m);
+                    q.named += 1;
+                    push(&mut fresh,id);
+                }
+            }
+            let v = var(id,&mut t);
+            part = infix(MUL,c,v,&mut t);
+        }
+        out = if out == 0 { part } else { infix(ADD,out,part,&mut t) };
+        i += TERM;
+    }
+    let mut met = q.factors.len() >= 2*MAX_FACTORS;
+    let mut j = 0usize;
+    while j < q.factors.len() {
+        if same(&q.p,q.factors[j] as usize,x) && same(&q.p,q.factors[j+1] as usize,y) { met = true; }
+        j += 2;
+    }
+    if !met { push(&mut q.factors,x as u64); push(&mut q.factors,y as u64); }
+    if out == 0 { out = lit(0,&mut t); }
+    out
+}

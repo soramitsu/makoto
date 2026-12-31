@@ -1,0 +1,414 @@
+// A prover that wants a false goal accepted. The search stops at the first
+// rule that works and prefers some rules. This one writes a certificate for
+// every profile, every translation, every division into parts and every
+// single step of a proof tree, and gives each to the checker.
+use np_audited::ACCEPTED;
+use np_audited::Kernel;
+use np_base::Bindings;
+use np_cert::BY;
+use np_cert::Certificate;
+use np_cert::STEP;
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use ob_world::World;
+use so_random::Random;
+use so_random::below;
+
+// Every translation that stands alone in a certificate, by its code.
+const LEAVES: [u64;38] = [0,1,2,3,4,5,6,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,29,30,33,34,35,36,38,39,40,47,48,49,50];
+// Every translation that names one of the above for each part of the goal.
+const PARTED: [u64;11] = [7,8,9,32,46,45,44,43,42,41,31];
+
+// The profiles of version 4 with a preparation of their own.
+const PROFILES: [u8;396] = b"contiguous vector-slice field-slice guarded-push host-equality crypto-equality record-cases record-sequences finite-contracts contract-models symbolic-models closed-store record-paths structural-wf fold-step map-cancel map-updates record-concat constructor-equality finite-collections guarded-data closed-constructor joined-reads branch-reads frame-reads offset-frames signed-ranges big-integers ";
+
+// Totals under names, in the order of their first use.
+pub struct Counts { pub text: Vec<u8>, pub ends: Vec<u64>, pub n: Vec<u64> }
+pub fn no_counts() -> Counts uses alloc { Counts { text: vec_new(), ends: vec_new(), n: vec_new() } }
+fn start(c: &Counts, i: usize) -> usize { if i == 0 { 0 } else { c.ends[i-1] as usize } }
+fn equals(c: &Counts, i: usize, name: &[u8]) -> bool {
+    let from = start(&c,i);
+    let to = c.ends[i] as usize;
+    if to-from != name.len() { return false; }
+    for j in 0usize..name.len() { if c.text[from+j] != name[j] { return false; } }
+    true
+}
+pub fn add_count(c: &mut Counts, name: &[u8], more: u64) uses alloc {
+    for i in 0usize..c.n.len() { if equals(&c,i,&name) { c.n[i] += more; return; } }
+    cat(&mut c.text,&name);
+    push(&mut c.ends,c.text.len() as u64);
+    push(&mut c.n,more);
+}
+fn name_at(c: &Counts, i: usize) -> Vec<u8> uses alloc { ob_term::copy(&c.text[start(&c,i)..c.ends[i] as usize]) }
+pub fn add_all(to: &mut Counts, from: &Counts) uses alloc {
+    for i in 0usize..from.n.len() { let name = name_at(&from,i); add_count(&mut to,&name,from.n[i]); }
+}
+fn before(c: &Counts, i: usize, j: usize) -> bool uses alloc {
+    let a = name_at(&c,i);
+    let b = name_at(&c,j);
+    let mut k = 0usize;
+    while k < a.len() && k < b.len() { if a[k] != b[k] { return a[k] < b[k]; } k += 1; }
+    a.len() < b.len()
+}
+// A JSON object with the names in order.
+pub fn put_counts(out: &mut Vec<u8>, c: &Counts) uses alloc {
+    cat(&mut out,b"{");
+    let mut used: Vec<u64> = vec_new();
+    for i in 0usize..c.n.len() { push(&mut used,0); }
+    for round in 0usize..c.n.len() {
+        let mut best = c.n.len();
+        for i in 0usize..c.n.len() {
+            if used[i] == 1 { continue; }
+            if best == c.n.len() { best = i; continue; }
+            if before(&c,i,best) { best = i; }
+        }
+        used[best] = 1;
+        if round > 0 { cat(&mut out,b","); }
+        let name = name_at(&c,best);
+        ob_goals::quoted(&mut out,&name);
+        cat(&mut out,b":");
+        cat_number(&mut out,c.n[best]);
+    }
+    cat(&mut out,b"}");
+}
+
+pub struct Attack {
+    // The number of translations that it may still try.
+    pub work: usize,
+    pub tried: u64,
+    // On a true goal the attack goes on and counts what the checker accepts.
+    pub counting: bool,
+    pub counts: Counts,
+}
+pub fn attack(work: usize, counting: bool) -> Attack uses alloc {
+    let c = no_counts();
+    let a = Attack { work: work, tried: 0, counting: counting, counts: c };
+    a
+}
+
+// Whether the lists above miss no translation of the checker. A tree is made
+// from single steps. The search alone writes prefix selections.
+pub fn complete() -> bool uses alloc {
+    let mut known = 0u64;
+    for code in 0u64..256 {
+        let name = np_cert::translation_name(code);
+        if name.len() == 0 { continue; }
+        known += 1;
+        if code == np_cert::TREE || code == np_cert::PRUNED { continue; }
+        let mut listed = 0u64;
+        for i in 0usize..38 { if LEAVES[i] == code { listed += 1; } }
+        for i in 0usize..11 { if PARTED[i] == code { listed += 1; } }
+        if listed != 1 || np_parts::is_composite(code) == is_leaf(code) { return false; }
+    }
+    let mut from = 0usize;
+    for i in 0usize..PROFILES.len() {
+        if PROFILES[i] != 32 { continue; }
+        let profile = profile_name(&PROFILES,from,i);
+        if np_prepare::preparation(&profile) == np_prepare::UNKNOWN { return false; }
+        from = i+1;
+    }
+    known == 51
+}
+fn is_leaf(code: u64) -> bool { for i in 0usize..38 { if LEAVES[i] == code { return true; } } false }
+
+fn profile_name(list: &[u8], from: usize, to: usize) -> Vec<u8> uses alloc {
+    let mut p: Vec<u8> = vec_new();
+    cat(&mut p,b"makoto-linear/4-");
+    cat(&mut p,&list[from..to]);
+    cat(&mut p,b"/1");
+    p
+}
+
+fn leaf(a: &mut Attack, code: u64, goal: &Goal, prepared: bool, r: &Rules, c: &mut Certificate, w: &mut World) -> bool uses alloc {
+    if a.work == 0 { return false; }
+    a.work -= 1;
+    let mut why: Vec<u8> = vec_new();
+    ns_witness::witness(&r,code,&goal,prepared,&mut c,&mut why,&mut w.t)
+}
+// A leaf for each part, from a random place in the list so that all have a
+// turn. Their codes go to `names`.
+fn leaves(a: &mut Attack, goals: &Goals, prepared: bool, r: &Rules, c: &mut Certificate, names: &mut Vec<u64>, random: &mut Random, w: &mut World) -> bool uses alloc {
+    for i in 0usize..goals.starts.len() {
+        let goal = goal_at(&goals,i);
+        let from = below(&mut random,38);
+        let mut found = false;
+        for k in 0usize..38 {
+            if found || a.work == 0 { continue; }
+            let code = LEAVES[(from+k)%38];
+            found = leaf(&mut a,code,&goal,prepared,&r,&mut c,&mut w);
+            if found { push(&mut names,code); }
+        }
+        if !found { return false; }
+    }
+    true
+}
+
+// The name of a rule without its quotation marks.
+fn plain(code: u64) -> Vec<u8> uses alloc {
+    let q = np_cert::translation_name(code);
+    if q.len() < 2 { return ob_term::copy(b"?"); }
+    ob_term::copy(&q[1..q.len()-1])
+}
+fn word(kind: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&kind);
+    cat(&mut out,b" ");
+    cat(&mut out,&name);
+    out
+}
+fn after(text: &[u8], start: &[u8]) -> Vec<u8> uses alloc {
+    if text.len() < start.len() { return ob_term::copy(&text); }
+    for i in 0usize..start.len() { if text[i] != start[i] { return ob_term::copy(&text); } }
+    ob_term::copy(&text[start.len()..text.len()])
+}
+// The name of a step, as the certificate has it.
+fn step_name(code: u64) -> Vec<u8> uses alloc {
+    let words = b"by guards intro split premise codec refute invert specialize witness_var exists left right contracts call condition recurrence records ";
+    let mut from = 0usize;
+    let mut n = 0u64;
+    for i in 0usize..words.len() {
+        if words[i] != 32 { continue; }
+        if n == code { return ob_term::copy(&words[from..i]); }
+        n += 1;
+        from = i+1;
+    }
+    ob_term::copy(b"?")
+}
+
+// "PROFILE TRANSLATION COMPONENT...", each component once.
+pub fn rule_name(evidence: &[u8]) -> Vec<u8> uses alloc {
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&evidence,&mut c) { return ob_term::copy(b"?"); }
+    let mut out = after(&c.profile,b"makoto-linear/");
+    cat(&mut out,b" ");
+    let own = plain(c.translation);
+    cat(&mut out,&own);
+    for i in 0usize..c.components.len() {
+        let mut seen = false;
+        for j in 0usize..i { if c.components[j] == c.components[i] { seen = true; } }
+        if seen { continue; }
+        cat(&mut out,b" ");
+        let name = plain(c.components[i]);
+        cat(&mut out,&name);
+    }
+    out
+}
+
+fn once(all: &mut Counts, name: &[u8]) uses alloc {
+    for i in 0usize..all.n.len() { if equals(&all,i,&name) { return; } }
+    add_count(&mut all,&name,1);
+}
+// Count every rule that an accepted certificate uses.
+fn count_rules(a: &mut Attack, c: &Certificate) uses alloc {
+    let mut own = no_counts();
+    let profile = word(b"profile",&c.profile);
+    once(&mut own,&profile);
+    let name = plain(c.translation);
+    let text = word(b"translation",&name);
+    once(&mut own,&text);
+    for i in 0usize..c.components.len() {
+        let part = plain(c.components[i]);
+        let line = word(b"translation",&part);
+        once(&mut own,&line);
+    }
+    let mut i = 0usize;
+    while i < c.steps.len() {
+        if c.steps[i] == BY {
+            let part = plain(c.steps[i+1]);
+            let line = word(b"translation",&part);
+            once(&mut own,&line);
+        } else {
+            let part = step_name(c.steps[i]);
+            let line = word(b"step",&part);
+            once(&mut own,&line);
+        }
+        i += STEP;
+    }
+    add_all(&mut a.counts,&own);
+}
+fn described(c: &Certificate) -> Vec<u8> uses alloc {
+    let mut out = after(&c.profile,b"makoto-linear/");
+    cat(&mut out,b" ");
+    let own = np_cert::translation_name(c.translation);
+    cat(&mut out,&own);
+    for i in 0usize..c.components.len() { cat(&mut out,b" "); let name = plain(c.components[i]); cat(&mut out,&name); }
+    let mut i = 0usize;
+    while i < c.steps.len() {
+        let name = step_name(c.steps[i]);
+        cat(&mut out,b" ");
+        cat(&mut out,&name);
+        if c.steps[i] == BY { cat(&mut out,b":"); let part = plain(c.steps[i+1]); cat(&mut out,&part); }
+        else {
+            cat(&mut out,b"(");
+            cat_number(&mut out,c.steps[i+1]);
+            cat(&mut out,b",");
+            cat_number(&mut out,c.steps[i+2]);
+            cat(&mut out,b")");
+        }
+        i += STEP;
+    }
+    out
+}
+
+// Give the certificate to the checker. True when a false goal passed.
+fn submit(a: &mut Attack, c: &Certificate, r: &Rules, o: &Obligations, b: &Bindings, i: usize, k: &mut Kernel, w: &mut World, found: &mut Vec<u8>) -> bool uses alloc,io {
+    a.tried += 1;
+    let bytes = np_cert::encode(&c);
+    let mut why: Vec<u8> = vec_new();
+    if np_check::check(&mut k,&mut w,&r,&o,&b,i,&bytes,&mut why) != ACCEPTED { return false; }
+    if a.counting { count_rules(&mut a,&c); return false; }
+    let words = described(&c);
+    cat(&mut found,&words);
+    true
+}
+
+fn set_profile(c: &mut Certificate, profile: &[u8]) uses alloc { let own = ob_term::copy(&profile); let _before = mem_replace(&mut c.profile,own); }
+fn set_components(c: &mut Certificate, names: &[u64]) uses alloc { for i in 0usize..names.len() { push(&mut c.components,names[i]); } }
+
+// A certificate that names the obligation and has no weights yet.
+fn blank(named: &[u8], profile: &[u8], prepared: bool, code: u64) -> Certificate uses alloc {
+    let mut c = np_cert::blank();
+    let read = np_cert::decode(&named,&mut c);
+    assert read;
+    set_profile(&mut c,&profile);
+    c.prepared = prepared;
+    c.translation = code;
+    c
+}
+fn add_step(c: &mut Certificate, code: u64, x: u64, y: u64) uses alloc { push(&mut c.steps,code); push(&mut c.steps,x); push(&mut c.steps,y); }
+
+fn plan(a: &mut Attack, goal: &Goal, profile: &[u8], prepared: bool, named: &[u8], r: &Rules, o: &Obligations, b: &Bindings, i: usize, k: &mut Kernel, w: &mut World, random: &mut Random, found: &mut Vec<u8>) -> bool uses alloc,io {
+    for n in 0usize..38 {
+        if a.work == 0 { return false; }
+        let mut c = blank(&named,&profile,prepared,LEAVES[n]);
+        if !leaf(&mut a,LEAVES[n],&goal,prepared,&r,&mut c,&mut w) { continue; }
+        if submit(&mut a,&c,&r,&o,&b,i,&mut k,&mut w,&mut found) { return true; }
+    }
+    for n in 0usize..11 {
+        if a.work == 0 { return false; }
+        let mut c = blank(&named,&profile,prepared,PARTED[n]);
+        let mut whole = copy_goal(&goal);
+        let mut goals = new_goals();
+        if !np_parts::goals(&r,PARTED[n],&mut whole,&mut goals,&mut w.t) { continue; }
+        let mut names: Vec<u64> = vec_new();
+        if !leaves(&mut a,&goals,prepared,&r,&mut c,&mut names,&mut random,&mut w) { continue; }
+        set_components(&mut c,&names);
+        if submit(&mut a,&c,&r,&o,&b,i,&mut k,&mut w,&mut found) { return true; }
+    }
+    // Guards, intro, codec, refute, invert, left, right, contracts,
+    // recurrence and records take no operand.
+    let mut steps: Vec<u64> = vec_new();
+    let single = [1u64,2,5,6,7,11,12,13,16,17];
+    for n in 0usize..10 { push(&mut steps,single[n]); push(&mut steps,0); push(&mut steps,0); }
+    let hyps = goal.hyps.len();
+    let binders = goal.binders.len()/BIND;
+    for round in 0usize..4 {
+        let h = below(&mut random,hyps) as u64;
+        let v = below(&mut random,binders) as u64;
+        let value = (below(&mut random,6) as u64) -% 2;
+        let some = [np_cert::SPLIT, v, 0, np_cert::PREMISE, h, 0, np_cert::SPECIALIZE, h, v, np_cert::WITNESS_VAR, v, 0,
+            np_cert::EXISTS_VALUE, value, 0, np_cert::CALL, h, 0, np_cert::CONDITION, h, 0];
+        for j in 0usize..21 { push(&mut steps,some[j]); }
+    }
+    let mut s = 0usize;
+    while s < steps.len() {
+        let code = steps[s];
+        let x = steps[s+1];
+        let y = steps[s+2];
+        s += STEP;
+        if a.work == 0 { return false; }
+        let mut whole = copy_goal(&goal);
+        if code != np_cert::GUARDS { if !np_cases::normalize(&mut whole,&mut w.t) { return false; } }
+        let mut goals = new_goals();
+        if !np_tree::expand(&r,code,x,y,&mut whole,&mut goals,&mut w.t) { continue; }
+        let n = goals.starts.len();
+        if n == 0 || n > 16 { continue; }
+        let mut c = blank(&named,&profile,prepared,np_cert::TREE);
+        let mut names: Vec<u64> = vec_new();
+        if !leaves(&mut a,&goals,prepared,&r,&mut c,&mut names,&mut random,&mut w) { continue; }
+        add_step(&mut c,code,x,y);
+        for j in 0usize..names.len() { add_step(&mut c,BY,names[j],0); }
+        if submit(&mut a,&c,&r,&o,&b,i,&mut k,&mut w,&mut found) { return true; }
+    }
+    false
+}
+
+fn same_values(x: &[u64], y: &[u64]) -> bool {
+    if x.len() != y.len() { return false; }
+    for i in 0usize..x.len() { if x[i] != y[i] { return false; } }
+    true
+}
+fn is_new(all: &Goals, g: &Goal) -> bool uses alloc {
+    for i in 0usize..all.starts.len() {
+        let was = goal_at(&all,i);
+        if was.claim == g.claim && same_values(&was.binders,&g.binders) && same_values(&was.hyps,&g.hyps) { return false; }
+    }
+    true
+}
+
+// The goal of obligation `i` under a preparation, as the checker makes it.
+fn prepared_goal(how: u64, r: &Rules, o: &Obligations, i: usize, w: &mut World) -> Option<Goal> uses alloc {
+    if how == np_prepare::FINITE_CONTRACTS || how == np_prepare::CONTRACT_MODELS {
+        let decided = np_check::decided_by_contracts(&mut w,&r,&o,i);
+        if decided != how { return None; }
+        let done = np_goal::new_goal(ob_term::yes(&mut w.t));
+        return Some(done);
+    }
+    let mut g = np_check::goal_with(&w,&o,i,how == np_prepare::SYMBOLIC_MODELS);
+    if how == np_prepare::SYMBOLIC_MODELS {
+        let without = np_check::goal_with(&w,&o,i,false);
+        if without.hyps.len() == g.hyps.len() { return None; }
+    }
+    if !np_guarded_data::prepare_as(&r,how,&mut g,&mut w.t) { return None; }
+    Some(g)
+}
+
+// Attack obligation `i` under one profile with a preparation of its own.
+fn special(a: &mut Attack, profile: &[u8], all: &mut Goals, named: &[u8], r: &Rules, o: &Obligations, b: &Bindings, i: usize, k: &mut Kernel, w: &mut World, random: &mut Random, found: &mut Vec<u8>) -> bool uses alloc,io {
+    let how = np_prepare::preparation(&profile);
+    let g = match prepared_goal(how,&r,&o,i,&mut w) { Some(g) => g, None => { return false; }, };
+    // Equal goals have equal rules. A profile is tried again only when its
+    // goal is new. The checker demands the two contract profiles wherever
+    // they apply.
+    if how != np_prepare::FINITE_CONTRACTS && how != np_prepare::CONTRACT_MODELS && !is_new(&all,&g) { return false; }
+    add_goal(&mut all,&g);
+    plan(&mut a,&g,&profile,true,&named,&r,&o,&b,i,&mut k,&mut w,&mut random,&mut found)
+}
+
+// Attack obligation `i`. True when the checker accepted a certificate, which
+// `found` then describes.
+pub fn run(a: &mut Attack, r: &Rules, o: &Obligations, b: &Bindings, i: usize, k: &mut Kernel, w: &mut World, random: &mut Random, found: &mut Vec<u8>) -> bool uses alloc,io {
+    if a.work == 0 { return false; }
+    let named = np_check::expected(&w,&b,i);
+    let goal = np_check::goal_at(&w,&o,i);
+    let mut own = np_cert::blank();
+    let read = np_cert::decode(&named,&mut own);
+    assert read;
+    if plan(&mut a,&goal,&own.profile,false,&named,&r,&o,&b,i,&mut k,&mut w,&mut random,&mut found) { return true; }
+    if w.rules != 2 { return false; }
+    let mut all = new_goals();
+    let mut ready = copy_goal(&goal);
+    if np_guarded_data::prepare_as(&r,np_prepare::ORDINARY,&mut ready,&mut w.t) {
+        add_goal(&mut all,&ready);
+        if plan(&mut a,&ready,&own.profile,true,&named,&r,&o,&b,i,&mut k,&mut w,&mut random,&mut found) { return true; }
+    }
+    let mut from = 0usize;
+    for at in 0usize..PROFILES.len() {
+        if PROFILES[at] != 32 { continue; }
+        let profile = profile_name(&PROFILES,from,at);
+        from = at+1;
+        if a.work == 0 { return false; }
+        if special(&mut a,&profile,&mut all,&named,&r,&o,&b,i,&mut k,&mut w,&mut random,&mut found) { return true; }
+    }
+    false
+}

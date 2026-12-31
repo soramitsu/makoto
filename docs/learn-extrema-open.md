@@ -1,10 +1,10 @@
 # Searching scientific recordings in their original units
 
 A search can optimize any scalar computed from a record. The Makoto
-[example](../selfhost/learn/extrema/open.mkt) and
-[benchmark](../selfhost/learn/extrema/open_policies.mkt) use three small,
+[example](../toolchain/learn/extrema/open.mkt) and
+[benchmark](../toolchain/learn/extrema/open_policies.mkt) use three small,
 pinned extracts. Both run offline from the repository root with a
-[bootstrapped seed](../selfhost/README.md#start-without-rust). They rank the
+[bootstrapped seed](../toolchain/README.md#start-without-rust). They rank the
 measurements first and search the ranks. This preserves every comparison
 and tie of the original values. Gaps and cutoffs are reported in the
 original units.
@@ -14,11 +14,11 @@ For a comparison across 16 additional stars, 17 earthquake stations and
 ```sh
 work=$(mktemp -d)
 data=crates/makoto-learn/examples/extrema/data
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/open" open
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/open_policies" open_policies
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/open" open
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/open_policies" open_policies
 "$work/open" "$data"
 "$work/open_policies" "$data" > open.csv
-sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/check.sh target/toolchain/makoto-seed
 for file in crates/makoto-learn/examples/extrema/data/*/refresh.py
 do
     python3 -B "$file" --check || exit 1

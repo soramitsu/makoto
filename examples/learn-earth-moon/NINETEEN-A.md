@@ -547,7 +547,7 @@ set -eu
 umask 077
 w=$(mktemp -d)
 src=examples/learn-earth-moon/nineteen-a/main.mkt
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$src" > "$w/check.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$src" > "$w/check.c"
 for mode in normal san; do
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing
     if [ "$mode" = san ]; then

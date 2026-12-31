@@ -1,0 +1,1786 @@
+// Symbolic execution of statements and proof steps. It raises the
+// obligations of a body in the order fixed by kotowari/04-verification.md.
+//
+// A block changes the state it is given and returns whether it completes
+// normally. States that leave a loop by `break` are kept in its frame.
+use core_ids::ARG_MUT;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CLAUSEORIGIN_REFINEMENT;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::GHOSTARM_PATTERN;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSERT_HINT;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTFORALL_BINDERS;
+use core_ids::GHOSTFORALL_GUARD;
+use core_ids::GHOSTFORALL_PROP;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTIF_COND;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTLET_DST;
+use core_ids::GHOSTLET_VALUE;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTMATCH_SCRUTINEE;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SITE;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::MACHINEOP_ADDWRAP;
+use core_ids::MACHINEOP_BITAND;
+use core_ids::MACHINEOP_BITNOT;
+use core_ids::MACHINEOP_BITOR;
+use core_ids::MACHINEOP_BITXOR;
+use core_ids::MACHINEOP_MULWRAP;
+use core_ids::MACHINEOP_SHL;
+use core_ids::MACHINEOP_SHLWRAP;
+use core_ids::MACHINEOP_SHR;
+use core_ids::MACHINEOP_SUBWRAP;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_MOVE;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_BOOL;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_FIELD;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVSTRUCT_TY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::RVVARIANT_TY;
+use core_ids::SPEC_TY;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTVARIANTCHECK_VARIANT;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_ENUM;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::UNOP_BITNOT;
+use core_ids::UNOP_NOT;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_call::Call;
+use ob_place::int_ty;
+use ob_place::moved;
+use ob_place::operand;
+use ob_place::operand_ty;
+use ob_place::place;
+use ob_place::project;
+use ob_place::rebuild;
+use ob_place::root_value;
+use ob_render::FUEL;
+use ob_render::aggregate_with_refinement;
+use ob_render::big_bits_facts;
+use ob_render::big_bits_value;
+use ob_render::carrier_of;
+use ob_render::close_quantifier;
+use ob_render::const_count;
+use ob_render::datum;
+use ob_render::elements;
+use ob_render::has_opaque_bits;
+use ob_render::has_variant;
+use ob_render::open_binders;
+use ob_render::payload_of;
+use ob_render::proposition;
+use ob_render::range_claim;
+use ob_render::tag_of;
+use ob_render::variant_count;
+use ob_render::variant_term;
+use ob_render::variant_value;
+use ob_render::wf;
+use ob_render::word_value;
+use ob_class::ASSERT;
+use ob_class::BOUNDS;
+use ob_class::DIV_ZERO;
+use ob_state::CASE_STATES;
+use ob_state::Exec;
+use ob_class::INVARIANT_ENTRY;
+use ob_class::INVARIANT_PRESERVED;
+use ob_class::OVERFLOW;
+use ob_class::POSTCONDITION;
+use ob_class::REFINEMENT;
+use ob_class::SHIFT;
+use ob_state::MODEL_STATES;
+use ob_state::SYMBOLIC_MODEL;
+use ob_state::State;
+use ob_class::TERMINATION;
+use ob_state::THIS_FN;
+use ob_class::UNREACHABLE;
+use ob_class::VARIANT_CLASS;
+use ob_state::again;
+use ob_state::alloc_next;
+use ob_state::bound_list;
+use ob_state::descent_claim;
+use ob_state::env_of;
+use ob_state::fact;
+use ob_state::fork;
+use ob_state::is_partial;
+use ob_state::local_ty;
+use ob_state::new_exec;
+use ob_state::raise;
+use ob_state::raise_hint;
+use ob_state::say0;
+use ob_state::say1;
+use ob_state::say2;
+use ob_state::say3;
+use ob_state::this_func;
+use ob_state::wf_fact;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::OR;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::binder_named;
+use ob_term::call1;
+use ob_term::conj_keep;
+use ob_term::disj;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::is_true;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk1;
+use ob_term::mk;
+use ob_term::name;
+use ob_term::natural;
+use ob_term::no;
+use ob_term::not;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::t4;
+use ob_term::var;
+use ob_wd::coerce;
+use ob_wd::open_spec_binders;
+use ob_wd::spec_binds;
+use ob_wd::spec_tag;
+use ob_wd::wd_top;
+use ob_world::World;
+use ob_world::cell;
+use ob_world::copy_table;
+use ob_world::field_name;
+use ob_world::min_term;
+use ob_world::numeral;
+use ob_world::shape;
+use ob_world::struct_def;
+use ob_world::table;
+
+// The previous frame, the site, the invariants, the measure, the measure
+// at the pre-head, whether the head is running, and the kept states.
+const FRAME_OUTER: usize = 0;
+const FRAME_SITE: usize = 1;
+const FRAME_INVS: usize = 2;
+const FRAME_MEASURE: usize = 3;
+const FRAME_BEFORE: usize = 4;
+const FRAME_IN_HEAD: usize = 5;
+const FRAME_BREAKS: usize = 6;
+
+// An arm of a join: its guard, the facts at its start, then its binders,
+// facts and values at the end.
+const ARM: usize = 5;
+
+fn add_arm(arms: &mut Vec<u64>, guard: u64, mark: u64, st: &State) uses alloc {
+    push(&mut arms,guard);
+    push(&mut arms,mark);
+    push(&mut arms,st.binders);
+    push(&mut arms,st.facts);
+    push(&mut arms,st.cur as u64);
+}
+
+fn become(st: &mut State, from: &State) {
+    st.binders = from.binders;
+    st.facts = from.facts;
+    st.cur = from.cur;
+    st.bound = from.bound;
+    st.seen = from.seen;
+}
+
+// Merge ascending lists of binder cells and drop repeated binders.
+fn merge(w: &World, a: &[u64], newest: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    let mut j = newest.len();
+    while i < a.len() || j > 0 {
+        let mut take = 0u64;
+        if i == a.len() { j -= 1; take = newest[j]; }
+        else if j == 0 { take = a[i]; i += 1; }
+        else {
+            let x = w.heap[(a[i] as usize)+1];
+            let y = w.heap[(newest[j-1] as usize)+1];
+            if x <= y { take = a[i]; i += 1; if x == y { j -= 1; } }
+            else { j -= 1; take = newest[j]; }
+        }
+        push(&mut out,take);
+    }
+    out
+}
+
+// The state after the arms that complete normally. `selector` is a binder
+// cell created before the join, or 0.
+fn join(w: &mut World, x: &mut Exec, from: &State, arms: &[u64], selector: u64, at: u64, span: u64) -> Option<State> uses alloc {
+    let mut merged: Vec<u64> = vec_new();
+    let mut k = 0usize;
+    while k < arms.len() {
+        let mut own: Vec<u64> = vec_new();
+        let mut b = arms[k+2];
+        while b != from.binders && b != 0 { push(&mut own,b); b = w.heap[b as usize]; }
+        let next = merge(&w,&merged,&own);
+        merged = next;
+        k += ARM;
+    }
+    if selector != 0 { push(&mut merged,selector); }
+    let mut out = again(&from);
+    for i in 0usize..merged.len() {
+        let c = merged[i] as usize;
+        let xs = [out.binders, w.heap[c+1], w.heap[c+2], w.heap[c+3]];
+        out.binders = cell(&mut w,&xs);
+    }
+    out.cur = table(&mut w,x.size);
+    let first = arms[4] as usize;
+    let mut differ: Vec<u64> = vec_new();
+    for l in 0usize..x.size {
+        let v = w.heap[first+l];
+        let mut all = v != 0;
+        let mut equal = true;
+        k = 0;
+        while k < arms.len() {
+            let other = w.heap[(arms[k+4] as usize)+l];
+            if other == 0 { all = false; }
+            if other != v { equal = false; }
+            k += ARM;
+        }
+        if !all { continue; }
+        if equal { w.heap[out.cur+l] = v; } else { push(&mut differ,l as u64); }
+    }
+    let mut joined: Vec<u64> = vec_new();
+    let why = say1(&mut w,&x,b"join after %n",at);
+    for i in 0usize..differ.len() {
+        let v = alloc_next(&mut w,&mut x,&mut out,differ[i],why,span)?;
+        push(&mut joined,v);
+    }
+    let mut guards: Vec<u64> = vec_new();
+    k = 0;
+    while k < arms.len() { push(&mut guards,arms[k]); k += ARM; }
+    let some_arm = disj(&guards,&mut w.t);
+    let normal = say1(&mut w,&x,b"%n: an arm completed normally",at);
+    let model = say0(&mut w,&SYMBOLIC_MODEL);
+    fact(&mut w,&mut out,some_arm,normal);
+    k = 0;
+    while k < arms.len() {
+        let mut own: Vec<u64> = vec_new();
+        let mut h = arms[k+3];
+        while h != arms[k+1] && h != 0 { push(&mut own,h); h = w.heap[h as usize]; }
+        let mut i = own.len();
+        while i > 0 {
+            i -= 1;
+            let c = own[i] as usize;
+            let term = w.heap[c+1];
+            let origin = w.heap[c+2];
+            let guarded = imp(arms[k],term,&mut w.t);
+            // The origin of a model fact stays, so that it can be dropped.
+            let mut text = origin;
+            if origin != model { text = say2(&mut w,&x,b"%n, guarded by its arm: %n",at,origin); }
+            fact(&mut w,&mut out,guarded,text);
+        }
+        k += ARM;
+    }
+    let equation = say1(&mut w,&x,b"%n: join equation",at);
+    for i in 0usize..joined.len() {
+        k = 0;
+        while k < arms.len() {
+            let vi = w.heap[(arms[k+4] as usize)+(differ[i] as usize)];
+            let same_value = eq(joined[i],vi,&mut w.t);
+            let term = imp(arms[k],same_value,&mut w.t);
+            fact(&mut w,&mut out,term,equation);
+            k += ARM;
+        }
+    }
+    Some(out)
+}
+
+fn site_text(w: &mut World, x: &Exec, site: u64) -> u64 uses alloc { say1(&mut w,&x,b"s%d",site) }
+
+pub fn block(w: &mut World, x: &mut Exec, st: &mut State, b: u64, fuel: usize) -> Option<bool> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    for i in 0usize..len(&w.p,b) {
+        let s = item(&w.p,b,i);
+        let outer = x.dispatch;
+        if outer != 0 { x.dispatch = get(&w.p,s,STMT_SPAN)+2; }
+        let live = stmt(&mut w,&mut x,&mut st,s,fuel-1)?;
+        x.dispatch = outer;
+        if !live { return Some(false); }
+    }
+    Some(true)
+}
+
+// A check that defines a local equal to a checked operand.
+fn checked(w: &mut World, x: &mut Exec, st: &mut State, dst: u64, v: u64, why: u64, origin: u64, span: u64) -> Option<u64> uses alloc {
+    let d = alloc_next(&mut w,&mut x,&mut st,dst,why,span)?;
+    let same_value = eq(d,v,&mut w.t);
+    fact(&mut w,&mut st,same_value,origin);
+    let ty = local_ty(&mut w,&x,dst,span)?;
+    wf_fact(&mut w,&mut st,ty,d,origin,span)?;
+    Some(d)
+}
+
+// ---- Checked contract models ----------------------------------------------------------
+//
+// At a call of a function with a checked model the body is executed at the
+// arguments of the call. Every returning path, with its result and its final
+// referents, becomes a fact about the call. A function that is too large,
+// recursive or not supported adds nothing, and never a part of its returns.
+const MODEL_DEPTH: usize = 8;
+const MODEL_STATEMENTS: u64 = 256;
+const MODEL_NODES: u64 = 8192;
+const MODEL_RETURNS: usize = 16;
+const MODEL_CALLS: usize = 16;
+const MODEL_PARAMS: usize = 64;
+const RETURN: usize = 4;
+
+pub fn enable_models(x: &mut Exec) {
+    x.models = true;
+    x.statements = MODEL_STATEMENTS;
+    x.nodes = MODEL_NODES;
+    x.compared = MODEL_NODES;
+}
+
+// Take the nodes of a term from `left`, each occurrence once. Without enough
+// of them nothing is left.
+fn charge(t: &Terms, term: u64, left: &mut u64) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,term);
+    while todo.len() > 0 {
+        let end = todo.len()-1;
+        let a = vec_remove(&mut todo,end);
+        if left == 0 { return false; }
+        left = left-1;
+        ob_term::children(&t,a,&mut todo);
+    }
+    true
+}
+
+fn equalities(a: &[u64], b: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..a.len() {
+        if a[i] == b[i] { continue; }
+        let e = eq(a[i],b[i],&mut t);
+        push(&mut out,e);
+    }
+    out
+}
+
+// A balanced conjunction or disjunction. The empty one is `True` or `False`.
+fn balanced(op: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if xs.len() == 0 && op == AND { return ob_term::yes(&mut t); }
+    if xs.len() == 0 { return no(&mut t); }
+    halves(op,&xs,0,xs.len(),&mut t,64)
+}
+fn halves(op: u64, xs: &[u64], from: usize, to: usize, t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    // The halving of a length of 64 bits ends before the fuel does.
+    if to-from == 1 || fuel == 0 { return xs[from]; }
+    let half = from+(to-from)/2;
+    let a = halves(op,&xs,from,half,&mut t,fuel-1);
+    let b = halves(op,&xs,half,to,&mut t,fuel-1);
+    infix(op,a,b,&mut t)
+}
+
+// The cells of a list, the oldest first.
+fn oldest(w: &World, newest: u64) -> Vec<u64> uses alloc {
+    let mut rev: Vec<u64> = vec_new();
+    let mut at = newest;
+    while at != 0 { push(&mut rev,at); at = w.heap[at as usize]; }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = rev.len();
+    while i > 0 { i -= 1; push(&mut out,rev[i]); }
+    out
+}
+fn table_of(w: &mut World, xs: &[u64]) -> u64 uses alloc {
+    let at = table(&mut w,xs.len());
+    for i in 0usize..xs.len() { w.heap[at+i] = xs[i]; }
+    at as u64
+}
+fn table_at(w: &World, at: u64, n: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..(n as usize) { push(&mut out,w.heap[(at as usize)+i]); }
+    out
+}
+
+// At the boundary only a model authorizes the expansion. Within it the model
+// covers the functions that it calls.
+fn has_model(w: &World, f: u64) -> bool {
+    let list = get(&w.p,f,FUNC_CONTRACT_CASES);
+    if len(&w.p,list) != 1 { return false; }
+    let text = item(&w.p,list,0) as usize;
+    let a = w.p.starts[text];
+    let b = w.p.starts[text+1];
+    if b-a < 6 { return false; }
+    std::byte_index::compare(&w.p.bytes[a..a+6],b"model:") == 0
+}
+
+fn apply_model(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { return; }
+    let root = x.inside.len() == 0;
+    if root && !has_model(&w,c.f) { return; }
+    let mut outputs: Vec<u64> = vec_new();
+    if c.answer != 0 { push(&mut outputs,c.answer); }
+    for i in 0usize..c.finals.len() { push(&mut outputs,c.finals[i]); }
+    if outputs.len() == 0 || len(&w.p,get(&w.p,c.f,FUNC_PARAMS)) > MODEL_PARAMS { return; }
+    if root { observe(&mut w,&mut x,&mut st,&c,&outputs); }
+    // Without a complete set of returns the ordinary summary is all there is.
+    let _known = expand(&mut w,&mut x,&mut st,&c,&outputs,fuel-1);
+}
+
+// Equal arguments give equal results, also for a model that is too large to
+// expand. Only the calls that completed on every path to this one count.
+fn observe(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, outputs: &[u64]) uses alloc {
+    let params = get(&w.p,c.f,FUNC_PARAMS);
+    let mut inputs: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,params) {
+        let v = w.heap[c.snap+(get(&w.p,item(&w.p,params,i),PARAM_LOCAL) as usize)];
+        if v == 0 { return; }
+        push(&mut inputs,v);
+    }
+    let mut left = x.compared;
+    let mut good = true;
+    for i in 0usize..inputs.len() { if good { good = charge(&w.t,inputs[i],&mut left); } }
+    x.compared = left;
+    if !good { return; }
+    let origin = say0(&mut w,&SYMBOLIC_MODEL);
+    let known = oldest(&w,st.seen);
+    for i in 0usize..known.len() {
+        let k = known[i] as usize;
+        if w.heap[k+1] != c.id { continue; }
+        let before = table_at(&w,w.heap[k+2],w.heap[k+4]);
+        let after = table_at(&w,w.heap[k+3],w.heap[k+5]);
+        let premises = equalities(&before,&inputs,&mut w.t);
+        let results = equalities(&after,&outputs,&mut w.t);
+        let mut term = conj_keep(&results,&mut w.t);
+        if premises.len() > 0 {
+            let guard = conj_keep(&premises,&mut w.t);
+            term = imp(guard,term,&mut w.t);
+        }
+        good = charge(&w.t,term,&mut left);
+        x.compared = left;
+        if !good { break; }
+        fact(&mut w,&mut st,term,origin);
+    }
+    if known.len() >= MODEL_CALLS { return; }
+    let a = table_of(&mut w,&inputs);
+    let b = table_of(&mut w,&outputs);
+    let row = [st.seen, c.id, a, b, inputs.len() as u64, outputs.len() as u64];
+    st.seen = cell(&mut w,&row);
+}
+
+// Take the statements of a body, in every branch, from what is left.
+fn take_statements(w: &World, x: &mut Exec, body: u64) -> bool uses alloc {
+    let mut blocks: Vec<u64> = vec_new();
+    push(&mut blocks,body);
+    while blocks.len() > 0 {
+        let end = blocks.len()-1;
+        let b = vec_remove(&mut blocks,end);
+        let n = len(&w.p,b);
+        if n as u64 > x.statements { return false; }
+        x.statements -= n as u64;
+        for i in 0usize..n {
+            let node = get(&w.p,item(&w.p,b,i),STMT_KIND);
+            let k = tag(&w.p,node);
+            let v = payload(&w.p,node);
+            if k == STMTKIND_IF { push(&mut blocks,get(&w.p,v,STMTIF_THEN_BLOCK)); push(&mut blocks,get(&w.p,v,STMTIF_ELSE_BLOCK)); }
+            if k == STMTKIND_WHILE { push(&mut blocks,get(&w.p,v,STMTWHILE_HEAD)); push(&mut blocks,get(&w.p,v,STMTWHILE_BODY)); }
+            if k == STMTKIND_SWITCH {
+                let arms = get(&w.p,v,STMTSWITCH_ARMS);
+                for j in 0usize..len(&w.p,arms) { push(&mut blocks,get(&w.p,item(&w.p,arms,j),SWITCHARM_BODY)); }
+            }
+        }
+    }
+    true
+}
+
+// Execute a body within a model. A refusal only ends the expansion.
+fn returns_always(w: &mut World, x: &mut Exec, st: &mut State, body: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let open = w.expanding.len();
+    let mut good = false;
+    match block(&mut w,&mut x,&mut st,body,fuel-1) { Some(live) => { good = !live; } None => {} }
+    if !good {
+        w.failed = false;
+        w.code = 0;
+        w.message = 0;
+        w.span = 0;
+        while w.expanding.len() > open { let end = w.expanding.len()-1; let _gone = vec_remove(&mut w.expanding,end); }
+    }
+    good
+}
+
+fn expand(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, outputs: &[u64], fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || x.inside.len() >= MODEL_DEPTH { return false; }
+    for i in 0usize..x.inside.len() { if x.inside[i] == c.id { return false; } }
+    let locals = get(&w.p,c.f,FUNC_LOCALS);
+    let size = len(&w.p,locals);
+    let body = get(&w.p,c.f,FUNC_BODY);
+    if size as u64 > MODEL_STATEMENTS || x.nodes == 0 || body == 0 { return false; }
+    if !take_statements(&w,&mut x,body-1) { return false; }
+    let mut inner = new_exec(&mut w,locals,THIS_FN,c.id);
+    for i in 0usize..x.inside.len() { push(&mut inner.inside,x.inside[i]); }
+    push(&mut inner.inside,c.id);
+    inner.models = true;
+    inner.statements = x.statements;
+    inner.nodes = x.nodes;
+    inner.entry = c.snap;
+    let mut entry = ob_state::new_state(&mut w,size);
+    entry.cur = copy_table(&mut w,c.snap,size);
+    let good = returns_always(&mut w,&mut inner,&mut entry,body-1,fuel-1);
+    x.statements = inner.statements;
+    x.nodes = inner.nodes;
+    let n = inner.returns.len()/RETURN;
+    if !good || n == 0 { return false; }
+    // Equal prefixes of two paths have the same binders. A variable of
+    // another path stays without a premise on this one.
+    let mut merged: Vec<u64> = vec_new();
+    let mut paths: Vec<u64> = vec_new();
+    let mut only: Vec<u64> = vec_new();
+    for r in 0usize..n {
+        let at = RETURN*r;
+        if inner.returns[at+3] != outputs.len() as u64 { return false; }
+        let mut own: Vec<u64> = vec_new();
+        let mut b = inner.returns[at];
+        while b != 0 { push(&mut own,b); b = w.heap[b as usize]; }
+        let next = merge(&w,&merged,&own);
+        merged = next;
+        let mut facts: Vec<u64> = vec_new();
+        let cells = oldest(&w,inner.returns[at+1]);
+        for i in 0usize..cells.len() { push(&mut facts,w.heap[(cells[i] as usize)+1]); }
+        let actual = table_at(&w,inner.returns[at+2],inner.returns[at+3]);
+        let same_values = equalities(&outputs,&actual,&mut w.t);
+        for i in 0usize..same_values.len() { push(&mut facts,same_values[i]); }
+        if n == 1 { for i in 0usize..facts.len() { push(&mut only,facts[i]); } }
+        else { let all = balanced(AND,&facts,&mut w.t); push(&mut paths,all); }
+    }
+    if n > 1 { let any = disj(&paths,&mut w.t); push(&mut only,any); }
+    let origin = say0(&mut w,&SYMBOLIC_MODEL);
+    for i in 0usize..merged.len() {
+        let k = merged[i] as usize;
+        let row = [st.binders, w.heap[k+1], w.heap[k+2], origin];
+        st.binders = cell(&mut w,&row);
+    }
+    for i in 0usize..only.len() { fact(&mut w,&mut st,only[i],origin); }
+    true
+}
+
+// Keep a return of a model.
+fn model_return(w: &mut World, x: &mut Exec, st: &State, v: u64, span: u64) -> Option<()> uses alloc {
+    let f = this_func(&w,&x);
+    let mut outputs: Vec<u64> = vec_new();
+    if tag(&w.p,get(&w.p,f,FUNC_RET)) != TY_UNIT {
+        if v == 0 { shape(&mut w,span,b"missing model result"); return None; }
+        push(&mut outputs,v);
+    }
+    let params = get(&w.p,f,FUNC_PARAMS);
+    for i in 0usize..len(&w.p,params) {
+        let a = item(&w.p,params,i);
+        if get(&w.p,a,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let cur = w.heap[st.cur+(get(&w.p,a,PARAM_LOCAL) as usize)];
+        if cur == 0 { shape(&mut w,span,b"missing model output"); return None; }
+        push(&mut outputs,cur);
+    }
+    let binders = oldest(&w,st.binders);
+    let facts = oldest(&w,st.facts);
+    let mut good = x.returns.len()/RETURN < MODEL_RETURNS && binders.len() as u64 <= 2*MODEL_STATEMENTS;
+    let mut left = x.nodes;
+    for i in 0usize..facts.len() { let one = w.heap[(facts[i] as usize)+1]; if good { good = charge(&w.t,one,&mut left); } }
+    for i in 0usize..outputs.len() { if good { good = charge(&w.t,outputs[i],&mut left); } }
+    x.nodes = left;
+    // The equations of the outputs and the connectives between the facts.
+    let more = (3*outputs.len()+facts.len()) as u64;
+    if !good || x.nodes < more { shape(&mut w,span,b"symbolic model expansion limit"); return None; }
+    x.nodes -= more;
+    let values = table_of(&mut w,&outputs);
+    let row = [st.binders, st.facts, values, outputs.len() as u64];
+    for i in 0usize..RETURN { push(&mut x.returns,row[i]); }
+    Some(())
+}
+
+// ---- States of closed tests from checked contracts -------------------------------------
+//
+// ob_contract runs a closed test on the contracts of the functions that it
+// calls. Every reached state of an assertion is one alternative of a fact
+// before it, and an assertion that is never reached has the fact `False`.
+
+// An entry of the projected states: its size, the function, the site, whether
+// a model took part, the numbers of states and of locals, the locals, and the
+// value of each local in every state.
+pub const STATES: usize = 6;
+
+fn projection(w: &mut World, x: &Exec, st: &mut State, site: u64, span: u64) -> Option<()> uses alloc {
+    if x.this != THIS_FN { return Some(()); }
+    let mut at = 0usize;
+    while at < w.projected.len() && (w.projected[at+1] != x.id || w.projected[at+2] != site) { at += w.projected[at] as usize; }
+    if at >= w.projected.len() { return Some(()); }
+    let states = w.projected[at+4] as usize;
+    let n = w.projected[at+5] as usize;
+    let mut alternatives: Vec<u64> = vec_new();
+    for k in 0usize..states {
+        let mut parts: Vec<u64> = vec_new();
+        for i in 0usize..n {
+            let now = w.heap[st.cur+(w.projected[at+STATES+i] as usize)];
+            if now == 0 { shape(&mut w,span,b"unbound contract case local"); return None; }
+            let value = w.projected[at+STATES+n+k*n+i];
+            let e = eq(now,value,&mut w.t);
+            push(&mut parts,e);
+        }
+        let all = conj_keep(&parts,&mut w.t);
+        push(&mut alternatives,all);
+    }
+    let term = balanced(OR,&alternatives,&mut w.t);
+    if is_true(&w.t,term) { return Some(()); }
+    let origin = if w.projected[at+3] != 0 { say0(&mut w,&MODEL_STATES) } else { say0(&mut w,&CASE_STATES) };
+    fact(&mut w,&mut st,term,origin);
+    Some(())
+}
+
+fn stmt(w: &mut World, x: &mut Exec, st: &mut State, s: u64, fuel: usize) -> Option<bool> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let site = get(&w.p,s,STMT_SITE);
+    let key = site+1;
+    let span = get(&w.p,s,STMT_SPAN);
+    let node = get(&w.p,s,STMT_KIND);
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if k == STMTKIND_LET { let_statement(&mut w,&mut x,&mut st,v,site,span)?; return Some(true); }
+    if k == STMTKIND_BOUNDSCHECK {
+        let index = get(&w.p,v,STMTBOUNDSCHECK_INDEX);
+        let pl = get(&w.p,v,STMTBOUNDSCHECK_PLACE);
+        let dst = get(&w.p,v,STMTBOUNDSCHECK_DST);
+        let idx = operand(&mut w,&x,&st,index,span)?;
+        let whole = place(&mut w,&x,&st,pl,span)?;
+        let xs = elements(&mut w,whole.b,whole.a);
+        let size = seq_len(xs,&mut w.t);
+        let what = say2(&mut w,&x,b"index `%o` is below the length of `%p`",index,pl);
+        let claim = lt(idx,size,&mut w.t);
+        raise(&mut w,&x,&st,key,BOUNDS,span,what,claim);
+        moved(&mut w,&x,&st,index);
+        let why = say1(&mut w,&x,b"checked index at s%d",site);
+        let origin = say1(&mut w,&x,b"s%d: bounds check",site);
+        let d = checked(&mut w,&mut x,&mut st,dst,idx,why,origin,span)?;
+        let below = lt(d,size,&mut w.t);
+        fact(&mut w,&mut st,below,origin);
+        return Some(true);
+    }
+    if k == STMTKIND_ASSIGN {
+        let pl = get(&w.p,v,STMTASSIGN_PLACE);
+        let src = get(&w.p,v,STMTASSIGN_SRC);
+        let l = get(&w.p,pl,PLACE_LOCAL);
+        let list = get(&w.p,pl,PLACE_PROJ);
+        let value = operand(&mut w,&x,&st,src,span)?;
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let mut changed = value;
+        if len(&w.p,list) > 0 {
+            let root = root_value(&mut w,&x,&st,l,span)?;
+            changed = rebuild(&mut w,&x,&st,root,ty,list,0,value,span,false,256)?;
+        }
+        moved(&mut w,&x,&st,src);
+        let why = say1(&mut w,&x,b"assigned at s%d",site);
+        let d = alloc_next(&mut w,&mut x,&mut st,l,why,span)?;
+        let origin = say1(&mut w,&x,b"s%d: assignment",site);
+        let same_value = eq(d,changed,&mut w.t);
+        fact(&mut w,&mut st,same_value,origin);
+        let paths = [list];
+        ob_call::refined_prefixes(&mut w,&x,&st,d,ty,&paths,key,span,l,b"this store")?;
+        wf_fact(&mut w,&mut st,ty,d,origin,span)?;
+        return Some(true);
+    }
+    if k == STMTKIND_CALL {
+        let mut c = ob_call::begin(&mut w,&mut x,&mut st,v,site,span)?;
+        if x.models { apply_model(&mut w,&mut x,&mut st,&c,fuel-1); }
+        ob_call::finish(&mut w,&x,&mut st,&mut c)?;
+        return Some(true);
+    }
+    if k == STMTKIND_IF {
+        let cond = get(&w.p,v,STMTIF_COND);
+        let ct = operand(&mut w,&x,&st,cond,span)?;
+        let test = say1(&mut w,&x,b"s%d: branch test",site);
+        let mut arms: Vec<u64> = vec_new();
+        for side in 0usize..2 {
+            let mut guard = t1(b"(= $0 true)",ct,&mut w.t);
+            let mut body = get(&w.p,v,STMTIF_THEN_BLOCK);
+            if side == 1 { guard = t1(b"(= $0 false)",ct,&mut w.t); body = get(&w.p,v,STMTIF_ELSE_BLOCK); }
+            let start = again(&st);
+            let mut a = fork(&mut w,&x,start);
+            fact(&mut w,&mut a,guard,test);
+            let mark = a.facts;
+            let live = block(&mut w,&mut x,&mut a,body,fuel-1)?;
+            if live { add_arm(&mut arms,guard,mark,&a); }
+        }
+        return finish(&mut w,&mut x,&mut st,&arms,site,span);
+    }
+    if k == STMTKIND_SWITCH { return switch(&mut w,&mut x,&mut st,v,site,span,fuel-1); }
+    if k == STMTKIND_WHILE { return while_loop(&mut w,&mut x,&mut st,v,site,span,fuel-1); }
+    if k == STMTKIND_RETURN { leave(&mut w,&mut x,&st,v,site,span)?; return Some(false); }
+    if k == STMTKIND_UNREACHABLE {
+        let what = say0(&mut w,b"this statement is unreachable");
+        let claim = no(&mut w.t);
+        raise(&mut w,&x,&st,key,UNREACHABLE,span,what,claim);
+        return Some(false);
+    }
+    if k == STMTKIND_GHOST && x.inside.len() > 0 { return Some(true); }
+    if k == STMTKIND_GHOST { ghost_step(&mut w,&mut x,&mut st,v,site,span,fuel-1)?; return Some(true); }
+    if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+        let depth = get(&w.p,v,LOOPJUMP_DEPTH);
+        let f = target(&mut w,&x,depth,k == STMTKIND_BREAK,span)?;
+        if k == STMTKIND_CONTINUE { back_edge(&mut w,&x,&mut st,f,key,span,false)?; return Some(false); }
+        let xs = [w.heap[f+FRAME_BREAKS], st.binders, st.facts, st.cur as u64];
+        let kept = cell(&mut w,&xs);
+        w.heap[f+FRAME_BREAKS] = kept;
+        return Some(false);
+    }
+    if k == STMTKIND_VARIANTCHECK {
+        let pl = get(&w.p,v,STMTVARIANTCHECK_PLACE);
+        let n = get(&w.p,v,STMTVARIANTCHECK_VARIANT);
+        let whole = place(&mut w,&x,&st,pl,span)?;
+        let claim = has_variant(&mut w,whole.b,whole.a,n,span)?;
+        let what = say2(&mut w,&x,b"`%p` holds variant #%d",pl,n);
+        raise(&mut w,&x,&st,key,VARIANT_CLASS,span,what,claim);
+        let origin = say1(&mut w,&x,b"s%d: variant check",site);
+        fact(&mut w,&mut st,claim,origin);
+        return Some(true);
+    }
+    if k == STMTKIND_DROP {
+        let pl = get(&w.p,v,STMTDROP_PLACE);
+        let l = get(&w.p,pl,PLACE_LOCAL) as usize;
+        if len(&w.p,get(&w.p,pl,PLACE_PROJ)) == 0 && l < x.size { w.heap[st.cur+l] = 0; }
+        return Some(true);
+    }
+    if k == STMTKIND_RANGECHECK {
+        let lo = get(&w.p,v,STMTRANGECHECK_LO);
+        let hi = get(&w.p,v,STMTRANGECHECK_HI);
+        let pl = get(&w.p,v,STMTRANGECHECK_PLACE);
+        let lo_dst = get(&w.p,v,STMTRANGECHECK_LO_DST);
+        let hi_dst = get(&w.p,v,STMTRANGECHECK_HI_DST);
+        let lv = operand(&mut w,&x,&st,lo,span)?;
+        let hv = operand(&mut w,&x,&st,hi,span)?;
+        let whole = place(&mut w,&x,&st,pl,span)?;
+        let xs = elements(&mut w,whole.b,whole.a);
+        let size = seq_len(xs,&mut w.t);
+        let order = say2(&mut w,&x,b"range start `%o` is at most its end `%o`",lo,hi);
+        let first = le(lv,hv,&mut w.t);
+        raise(&mut w,&x,&st,key,BOUNDS,span,order,first);
+        let fits = say2(&mut w,&x,b"range end `%o` is at most the length of `%p`",hi,pl);
+        let second = le(hv,size,&mut w.t);
+        raise(&mut w,&x,&st,key,BOUNDS,span,fits,second);
+        moved(&mut w,&x,&st,lo);
+        moved(&mut w,&x,&st,hi);
+        let origin = say1(&mut w,&x,b"s%d: range check",site);
+        let start_text = say1(&mut w,&x,b"checked range start at s%d",site);
+        let a = checked(&mut w,&mut x,&mut st,lo_dst,lv,start_text,origin,span)?;
+        let end_text = say1(&mut w,&x,b"checked range end at s%d",site);
+        let b = checked(&mut w,&mut x,&mut st,hi_dst,hv,end_text,origin,span)?;
+        let low = le(a,b,&mut w.t);
+        fact(&mut w,&mut st,low,origin);
+        let high = le(b,size,&mut w.t);
+        fact(&mut w,&mut st,high,origin);
+        return Some(true);
+    }
+    if k == STMTKIND_SPAWN { ob_call::spawn_call(&mut w,&mut x,&mut st,v,site,span)?; return Some(true); }
+    if k == STMTKIND_WITHLOCK { ob_call::locked_call(&mut w,&mut x,&mut st,v,site,span)?; return Some(true); }
+    shape(&mut w,span,b"unknown statement");
+    None
+}
+
+// Continue after the arms of a statement. False when none completes.
+fn finish(w: &mut World, x: &mut Exec, st: &mut State, arms: &[u64], site: u64, span: u64) -> Option<bool> uses alloc {
+    if arms.len() == 0 { return Some(false); }
+    let at = site_text(&mut w,&x,site);
+    let start = again(&st);
+    let out = join(&mut w,&mut x,&start,&arms,0,at,span)?;
+    become(&mut st,&out);
+    Some(true)
+}
+
+fn switch(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64, fuel: usize) -> Option<bool> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let scrutinee = get(&w.p,v,STMTSWITCH_SCRUTINEE);
+    let list = get(&w.p,v,STMTSWITCH_ARMS);
+    let sv = operand(&mut w,&x,&st,scrutinee,span)?;
+    let sty = operand_ty(&mut w,&x,scrutinee,span)?;
+    let own = core_types::base(&w.p,sty);
+    moved(&mut w,&x,&st,scrutinee);
+    let origin = say1(&mut w,&x,b"s%d: arm test",site);
+    let why = say1(&mut w,&x,b"payload bound at s%d",site);
+    let mut tests: Vec<u64> = vec_new();
+    let mut arms: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,list) {
+        let arm = item(&w.p,list,i);
+        let pat = get(&w.p,arm,SWITCHARM_PATTERN);
+        let pk = tag(&w.p,pat);
+        let pv = payload(&w.p,pat);
+        let mut test = 0u64;
+        if pk == PATTERN_SOME { test = t1(b"(= (Option.isSome $0) true)",sv,&mut w.t); }
+        if pk == PATTERN_NONE { test = t1(b"(= (Option.isSome $0) false)",sv,&mut w.t); }
+        if pk == PATTERN_VARIANT {
+            if tag(&w.p,own) != TY_ENUM { shape(&mut w,span,b"variant pattern on a non-enum"); return None; }
+            test = has_variant(&mut w,sty,sv,pv,span)?;
+        }
+        if pk == PATTERN_INT { let n = numeral(&mut w,pv,span)?; test = eq(sv,n,&mut w.t); }
+        if pk == PATTERN_BOOL { let b = leaf(if pv == 1 { BTRUE } else { BFALSE },&mut w.t); test = eq(sv,b,&mut w.t); }
+        if pk == PATTERN_WILDCARD {
+            let mut parts: Vec<u64> = vec_new();
+            for j in 0usize..tests.len() { push(&mut parts,not(tests[j],&mut w.t)); }
+            test = conj_keep(&parts,&mut w.t);
+        }
+        if pk == PATTERN_BIND { let n = get(&w.p,pv,PATTERNBIND_VARIANT); test = has_variant(&mut w,sty,sv,n,span)?; }
+        push(&mut tests,test);
+        let start = again(&st);
+        let mut a = fork(&mut w,&x,start);
+        fact(&mut w,&mut a,test,origin);
+        let mark = a.facts;
+        if pk == PATTERN_SOME && pv != 0 {
+            let d = alloc_next(&mut w,&mut x,&mut a,pv-1,why,span)?;
+            let fits = t2(b"(= $0 (some $1))",sv,d,&mut w.t);
+            fact(&mut w,&mut a,fits,origin);
+            let ty = local_ty(&mut w,&x,pv-1,span)?;
+            wf_fact(&mut w,&mut a,ty,d,origin,span)?;
+        }
+        if pk == PATTERN_BIND {
+            let n = get(&w.p,pv,PATTERNBIND_VARIANT);
+            let binds = get(&w.p,pv,PATTERNBIND_BINDS);
+            for j in 0usize..len(&w.p,binds) {
+                let slot = item(&w.p,binds,j);
+                if slot == 0 { continue; }
+                let part = payload_of(&mut w,sty,sv,n,j as u64,span)?;
+                let d = alloc_next(&mut w,&mut x,&mut a,slot-1,why,span)?;
+                let mut fits = eq(d,part.a,&mut w.t);
+                if tag(&w.p,own) == TY_OPTION { fits = t2(b"(= $0 (some $1))",sv,d,&mut w.t); }
+                fact(&mut w,&mut a,fits,origin);
+                let ty = local_ty(&mut w,&x,slot-1,span)?;
+                wf_fact(&mut w,&mut a,ty,d,origin,span)?;
+            }
+        }
+        let body = get(&w.p,arm,SWITCHARM_BODY);
+        let live = block(&mut w,&mut x,&mut a,body,fuel-1)?;
+        if live { add_arm(&mut arms,test,mark,&a); }
+    }
+    finish(&mut w,&mut x,&mut st,&arms,site,span)
+}
+
+fn bit_op(op: u64) -> u64 {
+    if op == BINOP_BITAND { return MACHINEOP_BITAND; }
+    if op == BINOP_BITOR { return MACHINEOP_BITOR; }
+    if op == BINOP_BITXOR { return MACHINEOP_BITXOR; }
+    if op == BINOP_SHL { return MACHINEOP_SHL; }
+    if op == BINOP_SHR { return MACHINEOP_SHR; }
+    if op == BINOP_ADDWRAP { return MACHINEOP_ADDWRAP; }
+    if op == BINOP_SUBWRAP { return MACHINEOP_SUBWRAP; }
+    if op == BINOP_MULWRAP { return MACHINEOP_MULWRAP; }
+    if op == BINOP_SHLWRAP { return MACHINEOP_SHLWRAP; }
+    99
+}
+fn is_big_bit(op: u64) -> bool { op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR || op == BINOP_SHL || op == BINOP_SHR }
+
+fn quotient(w: &mut World, op: u64, signed: bool, a: u64, b: u64) -> u64 uses alloc {
+    if signed {
+        if op == BINOP_DIV { return t2(b"(Int.tdiv $0 $1)",a,b,&mut w.t); }
+        return t2(b"(Int.tmod $0 $1)",a,b,&mut w.t);
+    }
+    infix(if op == BINOP_DIV { DIV } else { MOD },a,b,&mut w.t)
+}
+
+fn arithmetic(op: u64) -> u64 {
+    if op == BINOP_ADD { return ADD; }
+    if op == BINOP_SUB { return SUB; }
+    MUL
+}
+
+fn binary(w: &mut World, x: &Exec, st: &State, key: u64, span: u64, op: u64, lhs: u64, rhs: u64) -> Option<u64> uses alloc {
+    let a = operand(&mut w,&x,&st,lhs,span)?;
+    let b = operand(&mut w,&x,&st,rhs,span)?;
+    if op >= BINOP_EQ {
+        let c = infix(EQ+(op-BINOP_EQ),a,b,&mut w.t);
+        return Some(call1(b"decide",c,&mut w.t));
+    }
+    let mut spelled: Vec<u8> = vec_new();
+    core_types::put_word(b"Add Sub Mul AddWrap SubWrap MulWrap Div Rem Shl ShlWrap Shr BitAnd BitOr BitXor",op,&mut spelled);
+    let op_name = name(&spelled,&mut w.t);
+    let shown = say3(&mut w,&x,b"%o %n %o",lhs,op_name,rhs);
+    let ty = operand_ty(&mut w,&x,lhs,span)?;
+    let own = core_types::base(&w.p,ty);
+    let zero = num(0,&mut w.t);
+    if core_types::is_big(&w.p,own) {
+        let unsigned = tag(&w.p,own) == TY_BIGUINT;
+        if op == BINOP_ADD || op == BINOP_MUL { return Some(infix(arithmetic(op),a,b,&mut w.t)); }
+        if op == BINOP_SUB {
+            if unsigned {
+                let what = say1(&mut w,&x,b"`%n` fits in `BigUint`",shown);
+                let claim = le(b,a,&mut w.t);
+                raise(&mut w,&x,&st,key,OVERFLOW,span,what,claim);
+            }
+            return Some(infix(SUB,a,b,&mut w.t));
+        }
+        if op == BINOP_DIV || op == BINOP_REM {
+            let what = say1(&mut w,&x,b"`%n` has a divisor in its domain",shown);
+            let claim = infix(NE,b,zero,&mut w.t);
+            raise(&mut w,&x,&st,key,DIV_ZERO,span,what,claim);
+            return Some(quotient(&mut w,op,!unsigned,a,b));
+        }
+        if is_big_bit(op) { let xs = [a, b]; return big_bits_value(&mut w,bit_op(op),&xs,span); }
+        shape(&mut w,span,b"invalid arbitrary-precision integer operation");
+        return None;
+    }
+    let t = int_ty(&mut w,&x,lhs,span)?;
+    if op == BINOP_ADD || op == BINOP_SUB || op == BINOP_MUL {
+        let v = infix(arithmetic(op),a,b,&mut w.t);
+        let what = say2(&mut w,&x,b"`%n` fits in `%i`",shown,t);
+        let claim = range_claim(&mut w,v,t);
+        raise(&mut w,&x,&st,key,OVERFLOW,span,what,claim);
+        return Some(v);
+    }
+    if op == BINOP_DIV || op == BINOP_REM {
+        let mut claim = infix(NE,b,zero,&mut w.t);
+        if core_types::int_signed(t) {
+            let least = min_term(t,&mut w);
+            let minus = int_text(b"-1",&mut w.t);
+            claim = t4(b"(& (!= $1 0) (! (& (= $0 $2) (= $1 $3))))",a,b,least,minus,&mut w.t);
+        }
+        let what = say1(&mut w,&x,b"`%n` has a divisor in its domain",shown);
+        raise(&mut w,&x,&st,key,DIV_ZERO,span,what,claim);
+        return Some(quotient(&mut w,op,core_types::int_signed(t),a,b));
+    }
+    let xs = [a, b];
+    if op != BINOP_SHL && op != BINOP_SHLWRAP && op != BINOP_SHR { return word_value(&mut w,bit_op(op),t,&xs,0,span); }
+    let bits = core_types::int_bits(t) as u64;
+    let what = say2(&mut w,&x,b"shift count of `%n` is below %d",shown,bits);
+    let limit = num(bits,&mut w.t);
+    let claim = lt(b,limit,&mut w.t);
+    raise(&mut w,&x,&st,key,SHIFT,span,what,claim);
+    let mut known = 0u64;
+    if tag(&w.p,rhs) == OPERAND_CONST { known = const_count(&w,b,t); }
+    let v = word_value(&mut w,bit_op(op),t,&xs,known,span)?;
+    if op == BINOP_SHL {
+        let fits = say2(&mut w,&x,b"`%n` fits in `%i`",shown,t);
+        let in_range = range_claim(&mut w,v,t);
+        raise(&mut w,&x,&st,key,OVERFLOW,span,fits,in_range);
+    }
+    Some(v)
+}
+
+fn unary(w: &mut World, x: &Exec, st: &State, key: u64, span: u64, op: u64, arg: u64) -> Option<u64> uses alloc {
+    let a = operand(&mut w,&x,&st,arg,span)?;
+    if op == UNOP_NOT { return Some(mk1(BNOT,a,&mut w.t)); }
+    let ty = operand_ty(&mut w,&x,arg,span)?;
+    let big = tag(&w.p,core_types::base(&w.p,ty)) == TY_BIGINT;
+    let xs = [a];
+    if op == UNOP_BITNOT {
+        if big { return big_bits_value(&mut w,MACHINEOP_BITNOT,&xs,span); }
+        let t = int_ty(&mut w,&x,arg,span)?;
+        return word_value(&mut w,MACHINEOP_BITNOT,t,&xs,0,span);
+    }
+    let v = mk1(NEG,a,&mut w.t);
+    if big { return Some(v); }
+    let t = int_ty(&mut w,&x,arg,span)?;
+    let what = say2(&mut w,&x,b"`-%o` fits in `%i`",arg,t);
+    let claim = range_claim(&mut w,v,t);
+    raise(&mut w,&x,&st,key,OVERFLOW,span,what,claim);
+    Some(v)
+}
+
+fn operand_values(w: &mut World, x: &Exec, st: &State, list: u64, span: u64) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,list) {
+        let o = item(&w.p,list,i);
+        let t = operand(&mut w,&x,&st,o,span)?;
+        push(&mut out,t);
+    }
+    Some(out)
+}
+
+fn let_statement(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    let dst = get(&w.p,v,STMTLET_DST);
+    let rv = get(&w.p,v,STMTLET_RV);
+    let dty = local_ty(&mut w,&x,dst,span)?;
+    let k = tag(&w.p,rv);
+    let o = payload(&w.p,rv);
+    let mut value = 0u64;
+    let mut variants = 0u64;
+    let mut bit_facts = false;
+    let mut left = 0u64;
+    let mut right = 0u64;
+    if k == RVALUE_USE || k == RVALUE_UNBOX { value = operand(&mut w,&x,&st,o,span)?; }
+    if k == RVALUE_COERCE {
+        value = operand(&mut w,&x,&st,o,span)?;
+        let src = operand_ty(&mut w,&x,o,span)?;
+        let what = say2(&mut w,&x,b"`%o` has type `%t`",o,dty);
+        if tag(&w.p,dty) == TY_BIGUINT && tag(&w.p,core_types::base(&w.p,src)) != TY_BIGUINT {
+            let claim = t1(b"(<= 0 $0)",value,&mut w.t);
+            raise(&mut w,&x,&st,key,OVERFLOW,span,what,claim);
+        } else {
+            coerce(&mut w,&x,&mut st,src,dty,value,key,span,what)?;
+        }
+    }
+    if k == RVALUE_UNARY {
+        let op = get(&w.p,o,RVUNARY_OP);
+        let arg_operand = get(&w.p,o,RVUNARY_ARG);
+        value = unary(&mut w,&x,&st,key,span,op,arg_operand)?;
+    }
+    if k == RVALUE_BINARY {
+        let op = get(&w.p,o,RVBINARY_OP);
+        let lhs = get(&w.p,o,RVBINARY_LHS);
+        let rhs = get(&w.p,o,RVBINARY_RHS);
+        value = binary(&mut w,&x,&st,key,span,op,lhs,rhs)?;
+        let ty = operand_ty(&mut w,&x,lhs,span)?;
+        if is_big_bit(op) && core_types::is_big(&w.p,core_types::base(&w.p,ty)) && has_opaque_bits(&w.t,value) {
+            bit_facts = true;
+            left = operand(&mut w,&x,&st,lhs,span)?;
+            right = operand(&mut w,&x,&st,rhs,span)?;
+        }
+    }
+    if k == RVALUE_CAST {
+        let arg_operand = get(&w.p,o,RVCAST_ARG);
+        let to = get(&w.p,o,RVCAST_TO);
+        value = operand(&mut w,&x,&st,arg_operand,span)?;
+        if get(&w.p,o,RVCAST_WRAPPING) == 1 { value = ob_render::wrap(&mut w,value,to); }
+        else {
+            let what = say2(&mut w,&x,b"`%o` fits in `%i`",arg_operand,to);
+            let claim = range_claim(&mut w,value,to);
+            raise(&mut w,&x,&st,key,OVERFLOW,span,what,claim);
+        }
+    }
+    if k == RVALUE_LOAD || k == RVALUE_LEN || k == RVALUE_TAG {
+        let whole = place(&mut w,&x,&st,o,span)?;
+        value = whole.a;
+        if k == RVALUE_LEN { let xs = elements(&mut w,whole.b,whole.a); value = seq_len(xs,&mut w.t); }
+        if k == RVALUE_TAG {
+            let own = core_types::base(&w.p,whole.b);
+            if tag(&w.p,own) == TY_ENUM { let id = payload(&w.p,own); let known = variant_count(&mut w,id,span)?; variants = known as u64; }
+            else if tag(&w.p,own) == TY_OPTION { variants = 2; }
+            else { shape(&mut w,span,b"`Tag` of a place that is neither an enum nor an Option"); return None; }
+            value = tag_of(&mut w,whole.b,whole.a,span)?;
+        }
+    }
+    if k == RVALUE_STRUCT {
+        let id = get(&w.p,o,RVSTRUCT_TY);
+        let fields = get(&w.p,o,RVSTRUCT_FIELDS);
+        let d = struct_def(&mut w,id,span)?;
+        if len(&w.p,get(&w.p,d,STRUCTDEF_FIELDS)) != len(&w.p,fields) { shape(&mut w,span,b"struct construction with the wrong number of fields"); return None; }
+        let ts = operand_values(&mut w,&x,&st,fields,span)?;
+        let ty = core_types::ty_one(&mut w.p,TY_STRUCT,id);
+        let mut parts: Vec<u64> = vec_new();
+        let c = carrier_of(&mut w,ty,span)?;
+        push(&mut parts,c);
+        for i in 0usize..ts.len() {
+            let label = field_name(&mut w,id,i,span)?;
+            push(&mut parts,label);
+            push(&mut parts,ts[i]);
+        }
+        value = mk(STRUCT,&parts,&mut w.t);
+    }
+    if k == RVALUE_ARRAY {
+        if tag(&w.p,dty) != TY_ARRAY { shape(&mut w,span,b"array construction of a non-array destination"); return None; }
+        let el = get(&w.p,payload(&w.p,dty),ARRAYTY_0);
+        let mut parts: Vec<u64> = vec_new();
+        let c = carrier_of(&mut w,el,span)?;
+        push(&mut parts,c);
+        let ts = operand_values(&mut w,&x,&st,o,span)?;
+        for i in 0usize..ts.len() { push(&mut parts,ts[i]); }
+        value = mk(LIST,&parts,&mut w.t);
+    }
+    if k == RVALUE_REPEAT {
+        let elem = get(&w.p,o,RVREPEAT_ELEM);
+        let count = get(&w.p,o,RVREPEAT_LEN);
+        let e = operand(&mut w,&x,&st,elem,span)?;
+        let n = natural(count,&mut w.t);
+        value = t2(b"(List.replicate $0 $1)",n,e,&mut w.t);
+    }
+    if k == RVALUE_SOME { let e = operand(&mut w,&x,&st,o,span)?; value = t1(b"(some $0)",e,&mut w.t); }
+    if k == RVALUE_NONE {
+        if tag(&w.p,dty) != TY_OPTION { shape(&mut w,span,b"`None` of a non-Option destination"); return None; }
+        let inner = payload(&w.p,dty);
+        let c = carrier_of(&mut w,inner,span)?;
+        value = mk1(NONE,c,&mut w.t);
+    }
+    if k == RVALUE_VARIANT {
+        let id = get(&w.p,o,RVVARIANT_TY);
+        let n = get(&w.p,o,RVVARIANT_INDEX);
+        let fields = get(&w.p,o,RVVARIANT_FIELDS);
+        if len(&w.p,fields) == 0 { value = variant_term(&mut w,id,n,span)?; }
+        else {
+            let ts = operand_values(&mut w,&x,&st,fields,span)?;
+            value = variant_value(&mut w,id,n,&ts,span)?;
+        }
+    }
+    if k == RVALUE_UNPACK {
+        let t = operand(&mut w,&x,&st,o,span)?;
+        let ty = operand_ty(&mut w,&x,o,span)?;
+        let first = first_field(&mut w);
+        let part = project(&mut w,&x,&st,t,ty,first,1,span)?;
+        value = part.a;
+    }
+    let mut ops: Vec<u64> = vec_new();
+    ob_init::rvalue_operands(&w.p,rv,&mut ops);
+    for i in 0usize..ops.len() { moved(&mut w,&x,&st,ops[i]); }
+    let why = say1(&mut w,&x,b"let at s%d",site);
+    let d = alloc_next(&mut w,&mut x,&mut st,dst,why,span)?;
+    let origin = say3(&mut w,&x,b"s%d: `%l = %r`",site,dst,rv);
+    let same_value = eq(d,value,&mut w.t);
+    fact(&mut w,&mut st,same_value,origin);
+    wf_fact(&mut w,&mut st,dty,d,origin,span)?;
+    if bit_facts {
+        let op = bit_op(get(&w.p,o,RVBINARY_OP));
+        let fs = big_bits_facts(&mut w,op,left,right,d);
+        for i in 0usize..fs.len() { fact(&mut w,&mut st,fs[i],origin); }
+    }
+    if variants != 0 {
+        let n = num(variants,&mut w.t);
+        let bounds = t2(b"(& (<= 0 $0) (< $0 $1))",d,n,&mut w.t);
+        fact(&mut w,&mut st,bounds,origin);
+    }
+    Some(())
+}
+
+// The projection list of the first field.
+fn first_field(w: &mut World) -> u64 uses alloc {
+    let pr = core_types::ty_one(&mut w.p,PROJ_FIELD,0);
+    let xs = [1u64, pr];
+    let at = w.p.cells.len() as u64;
+    let ok = vec_try_reserve(&mut w.p.cells,2);
+    assert ok;
+    vec_extend_from_slice(&mut w.p.cells,&xs);
+    at
+}
+
+fn target(w: &mut World, x: &Exec, depth: u64, leaving: bool, span: u64) -> Option<usize> uses alloc {
+    let mut f = x.frame;
+    for i in 0u64..depth { if f != 0 { f = w.heap[f+FRAME_OUTER] as usize; } }
+    if f == 0 {
+        if leaving { shape(&mut w,span,b"`Break` names no enclosing loop"); } else { shape(&mut w,span,b"`Continue` names no enclosing loop"); }
+        return None;
+    }
+    if w.heap[f+FRAME_IN_HEAD] == 1 {
+        if leaving { shape(&mut w,span,b"`Break` in the head of the loop it names"); } else { shape(&mut w,span,b"`Continue` in the head of the loop it names"); }
+        return None;
+    }
+    Some(f)
+}
+
+fn note(w: &mut World, mask: usize, l: u64) { w.heap[mask+(l as usize)] = 1; }
+fn note_operand(w: &mut World, mask: usize, o: u64) { if tag(&w.p,o) == OPERAND_MOVE { let l = payload(&w.p,o); note(&mut w,mask,l); } }
+
+fn modified_ghost(w: &mut World, mask: usize, node: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { return; }
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if k == GHOSTKIND_LET { let l = get(&w.p,v,GHOSTLET_DST); note(&mut w,mask,l); }
+    let mut lists: Vec<u64> = vec_new();
+    if k == GHOSTKIND_ASSERTBY { push(&mut lists,get(&w.p,v,GHOSTBY_STEPS)); }
+    if k == GHOSTKIND_ASSERTFORALL { push(&mut lists,get(&w.p,v,GHOSTFORALL_STEPS)); }
+    if k == GHOSTKIND_IF { push(&mut lists,get(&w.p,v,GHOSTIF_THEN_STEPS)); push(&mut lists,get(&w.p,v,GHOSTIF_ELSE_STEPS)); }
+    if k == GHOSTKIND_MATCH {
+        let arms = get(&w.p,v,GHOSTMATCH_ARMS);
+        for i in 0usize..len(&w.p,arms) { push(&mut lists,get(&w.p,item(&w.p,arms,i),GHOSTARM_STEPS)); }
+    }
+    for i in 0usize..lists.len() {
+        for j in 0usize..len(&w.p,lists[i]) {
+            let g = get(&w.p,item(&w.p,lists[i],j),GHOSTSTMT_KIND);
+            modified_ghost(&mut w,mask,g,fuel-1);
+        }
+    }
+}
+
+fn modified_args(w: &mut World, mask: usize, args: u64) {
+    for i in 0usize..len(&w.p,args) {
+        let a = item(&w.p,args,i);
+        let v = payload(&w.p,a);
+        if tag(&w.p,a) == ARG_VALUE { note_operand(&mut w,mask,v); }
+        if tag(&w.p,a) == ARG_MUT { let l = get(&w.p,v,PLACE_LOCAL); note(&mut w,mask,l); }
+    }
+}
+
+// Mark every local that a block may change.
+pub fn modified_set(w: &mut World, mask: usize, b: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { return; }
+    for i in 0usize..len(&w.p,b) {
+        let node = get(&w.p,item(&w.p,b,i),STMT_KIND);
+        let k = tag(&w.p,node);
+        let v = payload(&w.p,node);
+        let mut ops: Vec<u64> = vec_new();
+        let mut locals: Vec<u64> = vec_new();
+        let mut blocks: Vec<u64> = vec_new();
+        if k == STMTKIND_LET { push(&mut locals,get(&w.p,v,STMTLET_DST)); ob_init::rvalue_operands(&w.p,get(&w.p,v,STMTLET_RV),&mut ops); }
+        if k == STMTKIND_BOUNDSCHECK { push(&mut locals,get(&w.p,v,STMTBOUNDSCHECK_DST)); push(&mut ops,get(&w.p,v,STMTBOUNDSCHECK_INDEX)); }
+        if k == STMTKIND_ASSIGN { push(&mut locals,get(&w.p,get(&w.p,v,STMTASSIGN_PLACE),PLACE_LOCAL)); push(&mut ops,get(&w.p,v,STMTASSIGN_SRC)); }
+        if k == STMTKIND_CALL {
+            let d = get(&w.p,v,STMTCALL_DST);
+            let args = get(&w.p,v,STMTCALL_ARGS);
+            if d != 0 { push(&mut locals,d-1); }
+            modified_args(&mut w,mask,args);
+        }
+        if k == STMTKIND_IF {
+            push(&mut ops,get(&w.p,v,STMTIF_COND));
+            push(&mut blocks,get(&w.p,v,STMTIF_THEN_BLOCK));
+            push(&mut blocks,get(&w.p,v,STMTIF_ELSE_BLOCK));
+        }
+        if k == STMTKIND_SWITCH {
+            push(&mut ops,get(&w.p,v,STMTSWITCH_SCRUTINEE));
+            let arms = get(&w.p,v,STMTSWITCH_ARMS);
+            for j in 0usize..len(&w.p,arms) {
+                let arm = item(&w.p,arms,j);
+                let pat = get(&w.p,arm,SWITCHARM_PATTERN);
+                let pv = payload(&w.p,pat);
+                if tag(&w.p,pat) == PATTERN_SOME && pv != 0 { push(&mut locals,pv-1); }
+                if tag(&w.p,pat) == PATTERN_BIND {
+                    let binds = get(&w.p,pv,PATTERNBIND_BINDS);
+                    for n in 0usize..len(&w.p,binds) { let slot = item(&w.p,binds,n); if slot != 0 { push(&mut locals,slot-1); } }
+                }
+                push(&mut blocks,get(&w.p,arm,SWITCHARM_BODY));
+            }
+        }
+        if k == STMTKIND_WHILE {
+            push(&mut ops,get(&w.p,v,STMTWHILE_COND));
+            push(&mut blocks,get(&w.p,v,STMTWHILE_HEAD));
+            push(&mut blocks,get(&w.p,v,STMTWHILE_BODY));
+        }
+        if k == STMTKIND_RETURN { let o = get(&w.p,v,STMTRETURN_VALUE); if o != 0 { push(&mut ops,o-1); } }
+        if k == STMTKIND_GHOST { modified_ghost(&mut w,mask,v,fuel-1); }
+        if k == STMTKIND_RANGECHECK {
+            push(&mut ops,get(&w.p,v,STMTRANGECHECK_LO));
+            push(&mut ops,get(&w.p,v,STMTRANGECHECK_HI));
+            push(&mut locals,get(&w.p,v,STMTRANGECHECK_LO_DST));
+            push(&mut locals,get(&w.p,v,STMTRANGECHECK_HI_DST));
+        }
+        if k == STMTKIND_DROP { push(&mut locals,get(&w.p,get(&w.p,v,STMTDROP_PLACE),PLACE_LOCAL)); }
+        if k == STMTKIND_SPAWN {
+            let args = get(&w.p,v,STMTSPAWN_ARGS);
+            for j in 0usize..len(&w.p,args) { push(&mut ops,item(&w.p,args,j)); }
+            push(&mut locals,get(&w.p,v,STMTSPAWN_DST));
+        }
+        if k == STMTKIND_WITHLOCK {
+            let d = get(&w.p,v,STMTWITHLOCK_DST);
+            let args = get(&w.p,v,STMTWITHLOCK_ARGS);
+            push(&mut locals,get(&w.p,get(&w.p,v,STMTWITHLOCK_MUTEX),PLACE_LOCAL));
+            if d != 0 { push(&mut locals,d-1); }
+            modified_args(&mut w,mask,args);
+        }
+        for j in 0usize..ops.len() { note_operand(&mut w,mask,ops[j]); }
+        for j in 0usize..locals.len() { note(&mut w,mask,locals[j]); }
+        for j in 0usize..blocks.len() { modified_set(&mut w,mask,blocks[j],fuel-1); }
+    }
+}
+
+fn while_loop(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64, fuel: usize) -> Option<bool> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let key = site+1;
+    let head = get(&w.p,v,STMTWHILE_HEAD);
+    let body = get(&w.p,v,STMTWHILE_BODY);
+    let cond = get(&w.p,v,STMTWHILE_COND);
+    let invs = get(&w.p,v,STMTWHILE_INVARIANTS);
+    let measure = get(&w.p,v,STMTWHILE_DECREASES);
+    let mut entry = again(&st);
+    for j in 0usize..len(&w.p,invs) {
+        let inv = item(&w.p,invs,j);
+        let prop = get(&w.p,inv,CLAUSE_PROP);
+        let at = get(&w.p,inv,CLAUSE_SPAN);
+        let mut env = env_of(&w,&x,&entry);
+        wd_top(&mut w,&x,&mut entry,&mut env,prop,key)?;
+        let claim = proposition(&mut w,&mut env,prop)?;
+        let what = say2(&mut w,&x,b"invariant %d holds on entry: `%e`",(j+1) as u64,prop);
+        raise(&mut w,&x,&entry,key,INVARIANT_ENTRY,at,what,claim);
+        let origin = say1(&mut w,&x,b"invariant %d on entry",(j+1) as u64);
+        fact(&mut w,&mut entry,claim,origin);
+    }
+    let changed = table(&mut w,x.size);
+    modified_set(&mut w,changed,head,FUEL);
+    modified_set(&mut w,changed,body,FUEL);
+    let mask = ob_init::pre_head(&mut w,x.size,head,body);
+    let mut cut: Vec<u64> = vec_new();
+    for l in 0usize..x.size {
+        if w.heap[changed+l] == 0 { continue; }
+        if ob_init::keeps(&w,mask,l as u64) && w.heap[st.cur+l] != 0 { push(&mut cut,l as u64); } else { w.heap[st.cur+l] = 0; }
+    }
+    // The replaced value and the arbitrary one of each cut local.
+    let mut before: Vec<u64> = vec_new();
+    let mut fresh: Vec<u64> = vec_new();
+    let why = say1(&mut w,&x,b"arbitrary pre-head state of the loop at s%d",site);
+    for i in 0usize..cut.len() {
+        push(&mut before,w.heap[st.cur+(cut[i] as usize)]);
+        let d = alloc_next(&mut w,&mut x,&mut st,cut[i],why,span)?;
+        push(&mut fresh,d);
+    }
+    for i in 0usize..cut.len() {
+        let ty = local_ty(&mut w,&x,cut[i],span)?;
+        let origin = say2(&mut w,&x,b"s%d: loop-cut version of `%l`",site,cut[i]);
+        wf_fact(&mut w,&mut st,ty,fresh[i],origin,span)?;
+    }
+    for i in 0usize..cut.len() {
+        let ty = local_ty(&mut w,&x,cut[i],span)?;
+        if tag(&w.p,ty) != TY_SLICE { continue; }
+        let origin = say2(&mut w,&x,b"s%d: the loop-cut version of `%l` keeps its length",site,cut[i]);
+        let kept = t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",fresh[i],before[i],&mut w.t);
+        fact(&mut w,&mut st,kept,origin);
+    }
+    for j in 0usize..len(&w.p,invs) {
+        let prop = get(&w.p,item(&w.p,invs,j),CLAUSE_PROP);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,prop,key)?;
+        let t = proposition(&mut w,&mut env,prop)?;
+        let origin = say2(&mut w,&x,b"s%d: invariant %d at the pre-head",site,(j+1) as u64);
+        fact(&mut w,&mut st,t,origin);
+    }
+    let count = len(&w.p,measure);
+    let start = table(&mut w,count);
+    if !is_partial(&w,&x) {
+        let mut env = env_of(&w,&x,&st);
+        for j in 0usize..count {
+            let m = item(&w.p,measure,j);
+            wd_top(&mut w,&x,&mut st,&mut env,m,key)?;
+            let t = datum(&mut w,&mut env,m)?;
+            w.heap[start+j] = t;
+        }
+    }
+    let outer = x.frame;
+    let xs = [outer as u64, site, invs, measure, start as u64, 1u64, 0u64];
+    let me = cell(&mut w,&xs) as usize;
+    x.frame = me;
+    let entered = block(&mut w,&mut x,&mut st,head,fuel-1)?;
+    if !entered { x.frame = outer; return Some(false); }
+    w.heap[me+FRAME_IN_HEAD] = 0;
+    let ct = operand(&mut w,&x,&st,cond,span)?;
+    let from = again(&st);
+    let mut t = fork(&mut w,&x,from);
+    let holds = t1(b"(= $0 true)",ct,&mut w.t);
+    let holds_text = say1(&mut w,&x,b"s%d: loop condition holds",site);
+    fact(&mut w,&mut t,holds,holds_text);
+    let live = block(&mut w,&mut x,&mut t,body,fuel-1)?;
+    if live { back_edge(&mut w,&x,&mut t,me,key,span,true)?; }
+    let fails = t1(b"(= $0 false)",ct,&mut w.t);
+    let fails_text = say1(&mut w,&x,b"s%d: loop condition fails",site);
+    fact(&mut w,&mut st,fails,fails_text);
+    x.frame = outer;
+    let mut kept: Vec<u64> = vec_new();
+    let mut b = w.heap[me+FRAME_BREAKS];
+    while b != 0 { push(&mut kept,b); b = w.heap[b as usize]; }
+    if kept.len() == 0 { return Some(true); }
+    let label = say1(&mut w,&x,b"ex%d",site);
+    let sel = binder_named(label,&mut w.t);
+    let source = say1(&mut w,&x,b"the exit edge taken from the loop at s%d (0: its condition failed; k: its k-th `break`)",site);
+    let ints = leaf(INT_C,&mut w.t);
+    let sel_cell = [0u64, sel, ints, source];
+    let selector = cell(&mut w,&sel_cell);
+    let which = var(sel,&mut w.t);
+    let mut arms: Vec<u64> = vec_new();
+    let first = t1(b"(= $0 0)",which,&mut w.t);
+    add_arm(&mut arms,first,from.facts,&st);
+    for j in 0usize..kept.len() {
+        let c = kept[kept.len()-1-j] as usize;
+        let n = num((j+1) as u64,&mut w.t);
+        push(&mut arms,eq(which,n,&mut w.t));
+        push(&mut arms,from.facts);
+        push(&mut arms,w.heap[c+1]);
+        push(&mut arms,w.heap[c+2]);
+        push(&mut arms,w.heap[c+3]);
+    }
+    let at = say1(&mut w,&x,b"the exit of the loop at s%d",site);
+    let out = join(&mut w,&mut x,&from,&arms,selector,at,span)?;
+    become(&mut st,&out);
+    Some(true)
+}
+
+// The end of an iteration, at the back edge or at a `continue`.
+fn back_edge(w: &mut World, x: &Exec, st: &mut State, f: usize, key: u64, span: u64, own_edge: bool) -> Option<()> uses alloc {
+    let site = w.heap[f+FRAME_SITE];
+    let invs = w.heap[f+FRAME_INVS];
+    let measure = w.heap[f+FRAME_MEASURE];
+    for j in 0usize..len(&w.p,invs) {
+        let inv = item(&w.p,invs,j);
+        let prop = get(&w.p,inv,CLAUSE_PROP);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,prop,key)?;
+        let claim = proposition(&mut w,&mut env,prop)?;
+        let mut what = 0u64;
+        if own_edge { what = say2(&mut w,&x,b"invariant %d is preserved: `%e`",(j+1) as u64,prop); }
+        else { what = say3(&mut w,&x,b"invariant %d of the loop at s%d is preserved at this `continue`: `%e`",(j+1) as u64,site,prop); }
+        let mut at = span;
+        if key == site+1 { at = get(&w.p,inv,CLAUSE_SPAN); }
+        raise(&mut w,&x,&st,key,INVARIANT_PRESERVED,at,what,claim);
+        let origin = say1(&mut w,&x,b"invariant %d re-established",(j+1) as u64);
+        fact(&mut w,&mut st,claim,origin);
+    }
+    if is_partial(&w,&x) { return Some(()); }
+    let mut env = env_of(&w,&x,&st);
+    let mut now: Vec<u64> = vec_new();
+    let mut before: Vec<u64> = vec_new();
+    let start = w.heap[f+FRAME_BEFORE] as usize;
+    for j in 0usize..len(&w.p,measure) {
+        let m = item(&w.p,measure,j);
+        wd_top(&mut w,&x,&mut st,&mut env,m,key)?;
+        let t = datum(&mut w,&mut env,m)?;
+        push(&mut now,t);
+        push(&mut before,w.heap[start+j]);
+    }
+    let mut what = 0u64;
+    if own_edge { what = say0(&mut w,b"the loop measure decreases on the back edge"); }
+    else { what = say1(&mut w,&x,b"the measure of the loop at s%d decreases at this `continue`",site); }
+    let claim = descent_claim(&mut w,&now,&before);
+    raise(&mut w,&x,&st,key,TERMINATION,span,what,claim);
+    Some(())
+}
+
+fn leave(w: &mut World, x: &mut Exec, st: &State, stmt_value: u64, site: u64, span: u64) -> Option<()> uses alloc {
+    let key = site+1;
+    if x.this != THIS_FN { shape(&mut w,span,b"`return` outside a function"); return None; }
+    let f = this_func(&w,&x);
+    let slot = get(&w.p,stmt_value,STMTRETURN_VALUE);
+    let mut v = 0u64;
+    if slot != 0 { v = operand(&mut w,&x,&st,slot-1,span)?; }
+    if x.inside.len() > 0 { return model_return(&mut w,&mut x,&st,v,span); }
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    let ret = get(&w.p,f,FUNC_RET);
+    let now = copy_table(&mut w,x.entry,x.size);
+    for i in 0usize..len(&w.p,params) {
+        let a = item(&w.p,params,i);
+        let l = get(&w.p,a,PARAM_LOCAL) as usize;
+        if get(&w.p,a,PARAM_MODE) == PARAMMODE_REFMUT { w.heap[now+l] = w.heap[st.cur+l]; }
+    }
+    let mut env = ob_render::scope(now,x.entry,x.size);
+    env.answer = v;
+    let mut seen: Vec<u64> = vec_new();
+    for j in 0usize..len(&w.p,gives) {
+        let c = item(&w.p,gives,j);
+        let prop = get(&w.p,c,CLAUSE_PROP);
+        let mut class = POSTCONDITION;
+        if get(&w.p,c,CLAUSE_ORIGIN) == CLAUSEORIGIN_REFINEMENT {
+            let mut repeated = false;
+            for i in 0usize..seen.len() { if !repeated && ob_same::same(&w.p,seen[i],prop) { repeated = true; } }
+            if repeated { continue; }
+            push(&mut seen,prop);
+            class = REFINEMENT;
+        }
+        let claim = proposition(&mut w,&mut env,prop)?;
+        let what = say2(&mut w,&x,b"ensures clause %d holds at this return: `%e`",(j+1) as u64,prop);
+        let at = get(&w.p,c,CLAUSE_SPAN);
+        raise(&mut w,&x,&st,key,class,at,what,claim);
+    }
+    if v != 0 {
+        let deep = aggregate_with_refinement(&mut w,ret,span)?;
+        if deep {
+            let claim = wf(&mut w,ret,v,0,span,FUEL)?;
+            let what = say1(&mut w,&x,b"the returned value is well-formed at `%t`",ret);
+            raise(&mut w,&x,&st,key,REFINEMENT,span,what,claim);
+        }
+    }
+    for i in 0usize..len(&w.p,params) {
+        let a = item(&w.p,params,i);
+        if get(&w.p,a,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let l = get(&w.p,a,PARAM_LOCAL);
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let deep = aggregate_with_refinement(&mut w,ty,span)?;
+        if !deep { continue; }
+        let cur = w.heap[st.cur+(l as usize)];
+        if cur == 0 { shape(&mut w,span,b"`&mut` parameter without a value at return"); return None; }
+        let claim = wf(&mut w,ty,cur,0,span,FUEL)?;
+        let what = say2(&mut w,&x,b"`%l` is well-formed at `%t` at this return",l,ty);
+        raise(&mut w,&x,&st,key,REFINEMENT,span,what,claim);
+    }
+    Some(())
+}
+
+pub fn steps(w: &mut World, x: &mut Exec, st: &mut State, list: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    for i in 0usize..len(&w.p,list) {
+        let g = item(&w.p,list,i);
+        let node = get(&w.p,g,GHOSTSTMT_KIND);
+        let site = get(&w.p,g,GHOSTSTMT_SITE);
+        let span = get(&w.p,g,GHOSTSTMT_SPAN);
+        ghost_step(&mut w,&mut x,&mut st,node,site,span,fuel-1)?;
+    }
+    Some(())
+}
+
+fn ghost_step(w: &mut World, x: &mut Exec, st: &mut State, node: u64, site: u64, span: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let key = site+1;
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if k == GHOSTKIND_ASSERT || k == GHOSTKIND_ASSUME {
+        let prop = if k == GHOSTKIND_ASSERT { get(&w.p,v,GHOSTASSERT_PROP) } else { get(&w.p,v,GHOSTASSUME_PROP) };
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,prop,key)?;
+        let claim = proposition(&mut w,&mut env,prop)?;
+        let mut origin = 0u64;
+        if k == GHOSTKIND_ASSERT {
+            let what = say1(&mut w,&x,b"assertion `%e`",prop);
+            let hint = get(&w.p,v,GHOSTASSERT_HINT);
+            let before = st.facts;
+            projection(&mut w,&x,&mut st,site,span)?;
+            raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint,claim);
+            st.facts = before;
+            origin = say1(&mut w,&x,b"s%d: assertion",site);
+        } else {
+            origin = say1(&mut w,&x,b"s%d: assume (assumption ledger)",site);
+        }
+        fact(&mut w,&mut st,claim,origin);
+        return Some(());
+    }
+    if k == GHOSTKIND_ASSERTBY {
+        let prop = get(&w.p,v,GHOSTBY_PROP);
+        let list = get(&w.p,v,GHOSTBY_STEPS);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,prop,key)?;
+        let start = again(&st);
+        let mut inner = fork(&mut w,&x,start);
+        steps(&mut w,&mut x,&mut inner,list,fuel-1)?;
+        let mut ienv = env_of(&w,&x,&inner);
+        let claim = proposition(&mut w,&mut ienv,prop)?;
+        let what = say1(&mut w,&x,b"assertion `%e`",prop);
+        raise(&mut w,&x,&inner,key,ASSERT,span,what,claim);
+        let t = proposition(&mut w,&mut env,prop)?;
+        let origin = say1(&mut w,&x,b"s%d: assertion",site);
+        fact(&mut w,&mut st,t,origin);
+        return Some(());
+    }
+    if k == GHOSTKIND_ASSERTFORALL {
+        let binders = get(&w.p,v,GHOSTFORALL_BINDERS);
+        let guard = get(&w.p,v,GHOSTFORALL_GUARD);
+        let prop = get(&w.p,v,GHOSTFORALL_PROP);
+        let list = get(&w.p,v,GHOSTFORALL_STEPS);
+        let start = again(&st);
+        let mut c = fork(&mut w,&x,start);
+        let mut env = env_of(&w,&x,&c);
+        open_spec_binders(&mut w,&x,&mut c,&mut env,binders,key,span,FUEL)?;
+        if guard != 0 {
+            wd_top(&mut w,&x,&mut c,&mut env,guard-1,key)?;
+            let g = proposition(&mut w,&mut env,guard-1)?;
+            let text = say1(&mut w,&x,b"s%d: guard of the `assert forall`",site);
+            fact(&mut w,&mut c,g,text);
+        }
+        wd_top(&mut w,&x,&mut c,&mut env,prop,key)?;
+        c.bound = bound_list(&mut w,&env);
+        steps(&mut w,&mut x,&mut c,list,fuel-1)?;
+        let mut ienv = env_of(&w,&x,&c);
+        let claim = proposition(&mut w,&mut ienv,prop)?;
+        let what = say1(&mut w,&x,b"`assert forall` conclusion `%e`",prop);
+        raise(&mut w,&x,&c,key,ASSERT,span,what,claim);
+        let mut oenv = env_of(&w,&x,&st);
+        let mut opened: Vec<u64> = vec_new();
+        open_binders(&mut w,&mut oenv,binders,span,&mut opened,FUEL)?;
+        let mut body = proposition(&mut w,&mut oenv,prop)?;
+        if guard != 0 {
+            let g = proposition(&mut w,&mut oenv,guard-1)?;
+            body = imp(g,body,&mut w.t);
+        }
+        let t = close_quantifier(&mut w,false,&opened,body);
+        let origin = say1(&mut w,&x,b"s%d: `assert forall`",site);
+        fact(&mut w,&mut st,t,origin);
+        return Some(());
+    }
+    if k == GHOSTKIND_LET {
+        let dst = get(&w.p,v,GHOSTLET_DST);
+        let value = get(&w.p,v,GHOSTLET_VALUE);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,value,key)?;
+        let t = datum(&mut w,&mut env,value)?;
+        let why = say1(&mut w,&x,b"ghost let at s%d",site);
+        let origin = say3(&mut w,&x,b"s%d: ghost `%l = %e`",site,dst,value);
+        let d = checked(&mut w,&mut x,&mut st,dst,t,why,origin,span)?;
+        return Some(());
+    }
+    if k == GHOSTKIND_LEMMACALL { return ob_call::lemma_call(&mut w,&x,&mut st,v,site,span); }
+    if k == GHOSTKIND_IF {
+        let cond = get(&w.p,v,GHOSTIF_COND);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,cond,key)?;
+        let c = proposition(&mut w,&mut env,cond)?;
+        let test = say1(&mut w,&x,b"s%d: ghost branch test",site);
+        let mut arms: Vec<u64> = vec_new();
+        for side in 0usize..2 {
+            let mut guard = c;
+            let mut list = get(&w.p,v,GHOSTIF_THEN_STEPS);
+            if side == 1 { guard = not(c,&mut w.t); list = get(&w.p,v,GHOSTIF_ELSE_STEPS); }
+            let start = again(&st);
+            let mut a = fork(&mut w,&x,start);
+            fact(&mut w,&mut a,guard,test);
+            let mark = a.facts;
+            steps(&mut w,&mut x,&mut a,list,fuel-1)?;
+            add_arm(&mut arms,guard,mark,&a);
+        }
+        let live = finish(&mut w,&mut x,&mut st,&arms,site,span)?;
+        return Some(());
+    }
+    let scrutinee = get(&w.p,v,GHOSTMATCH_SCRUTINEE);
+    let list = get(&w.p,v,GHOSTMATCH_ARMS);
+    let sty = get(&w.p,scrutinee,SPEC_TY);
+    let mut env = env_of(&w,&x,&st);
+    wd_top(&mut w,&x,&mut st,&mut env,scrutinee,key)?;
+    let sv = datum(&mut w,&mut env,scrutinee)?;
+    let origin = say1(&mut w,&x,b"s%d: ghost arm test",site);
+    let mut tests: Vec<u64> = vec_new();
+    let mut arms: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,list) {
+        let arm = item(&w.p,list,i);
+        let pat = get(&w.p,arm,GHOSTARM_PATTERN);
+        let test = spec_tag(&mut w,sv,sty,pat,&tests,span)?;
+        push(&mut tests,test);
+        let start = again(&st);
+        let mut a = fork(&mut w,&x,start);
+        fact(&mut w,&mut a,test,origin);
+        let mark = a.facts;
+        let mut inner = env_of(&w,&x,&a);
+        spec_binds(&mut w,&x,&mut a,&mut inner,sv,sty,pat,origin,false,span)?;
+        a.bound = bound_list(&mut w,&inner);
+        let own_steps = get(&w.p,arm,GHOSTARM_STEPS);
+        steps(&mut w,&mut x,&mut a,own_steps,fuel-1)?;
+        add_arm(&mut arms,test,mark,&a);
+    }
+    if arms.len() == 0 { shape(&mut w,span,b"ghost `match` without a successor"); return None; }
+    let live = finish(&mut w,&mut x,&mut st,&arms,site,span)?;
+    Some(())
+}

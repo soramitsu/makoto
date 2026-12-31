@@ -1,0 +1,523 @@
+# Modules for makoto-wasm-cases. wasm_case.mkt describes the notation.
+# The outcomes follow from the WebAssembly 2.0 specification and from the
+# limits in crates/kamotsu/src/generator/wasm.rs. Every one was compared with
+# kamotsu from revision 48cecfbf, which ran the same module on wasmi 0.40.0.
+# The outcomes agree, except where a comment says that wasmi fails.
+
+let magic = 00 "asm" 01 00 00 00
+let void = 60 00 00
+let host = 60 04 7f 7f 7f 7f 01 7f
+let types = 01 ( 02 void host )
+let from = ("kamotsu") (@) 00 01
+let imports = 02 ( 02 from{"read"} from{"write"} )
+let functions = 03 ( 01 00 )
+let memory = 05 ( 01 00 01 )
+let exports = 07 ( 02 ("memory") 02 00 ("generate") 00 02 )
+let body = ( 00 @ 0b )
+let code = 0a ( 01 body{ @ } )
+let paths = 0b ( 01 00 41 00 0b ( "src/out.mktinput.txt" ) )
+let program = magic types imports functions memory exports code{ @ } paths
+# Write the bytes at the address and of the size that @ leaves.
+let write = 41 00 41 0b @ 10 01 1a
+let word = 41 %+256 @ 36 02 00 write{ 41 %+256 41 04 }
+let long = 41 %+256 @ 37 03 00 write{ 41 %+256 41 08 }
+# Programs that write one i32 or i64.
+let i32 = program{ word{ @ } }
+let i64 = program{ long{ @ } }
+let max32 = 41 %+2147483647
+let min32 = 41 %-2147483648
+let max64 = 42 %+9223372036854775807
+let min64 = 42 %-9223372036854775808
+
+# Integers of 32 bits
+case i32.add | writes 00 00 00 80 | i32{ max32 41 01 6a }
+case i32.sub | writes ff ff ff ff | i32{ 41 00 41 01 6b }
+case i32.mul | writes eb ff ff ff | i32{ 41 7d 41 07 6c }
+case i32.mul wraps | writes 00 00 00 00 | i32{ 41 %+65536 41 %+65536 6c }
+case i32.div_s | writes fd ff ff ff | i32{ 41 79 41 02 6d }
+case i32.div_s by zero | fails generator stopped: integer divide by zero | i32{ 41 01 41 00 6d }
+case i32.div_s overflows | fails generator stopped: integer overflow | i32{ min32 41 7f 6d }
+case i32.div_u | writes fc ff ff 7f | i32{ 41 79 41 02 6e }
+case i32.div_u by zero | fails integer divide by zero | i32{ 41 01 41 00 6e }
+case i32.div_u of the smallest | writes 00 00 00 00 | i32{ min32 41 7f 6e }
+case i32.rem_s | writes ff ff ff ff | i32{ 41 79 41 02 6f }
+case i32.rem_s of the smallest | writes 00 00 00 00 | i32{ min32 41 7f 6f }
+case i32.rem_s by zero | fails integer divide by zero | i32{ 41 01 41 00 6f }
+case i32.rem_u | writes 09 00 00 00 | i32{ 41 79 41 0a 70 }
+case i32.rem_u by zero | fails integer divide by zero | i32{ 41 01 41 00 70 }
+case i32.and | writes 0c 00 00 00 | i32{ 41 1c 41 2d 71 }
+case i32.or | writes 3d 00 00 00 | i32{ 41 1c 41 2d 72 }
+case i32.xor | writes 31 00 00 00 | i32{ 41 1c 41 2d 73 }
+case i32.shl takes the count modulo 32 | writes 02 00 00 00 | i32{ 41 01 41 21 74 }
+case i32.shr_s | writes fc ff ff ff | i32{ 41 78 41 01 75 }
+case i32.shr_u | writes fc ff ff 7f | i32{ 41 78 41 01 76 }
+case i32.rotl | writes 03 00 00 00 | i32{ 41 %-2147483647 41 01 77 }
+case i32.rotr | writes 00 00 00 80 | i32{ 41 01 41 21 78 }
+case i32.clz of zero | writes 20 00 00 00 | i32{ 41 00 67 }
+case i32.clz | writes 1f 00 00 00 | i32{ 41 01 67 }
+case i32.ctz of zero | writes 20 00 00 00 | i32{ 41 00 68 }
+case i32.ctz | writes 1f 00 00 00 | i32{ min32 68 }
+case i32.popcnt | writes 20 00 00 00 | i32{ 41 7f 69 }
+case i32.eqz | writes 01 00 00 00 | i32{ 41 00 45 }
+case i32.eqz of one | writes 00 00 00 00 | i32{ 41 01 45 }
+case i32.eq | writes 01 00 00 00 | i32{ 41 7f 41 7f 46 }
+case i32.ne | writes 00 00 00 00 | i32{ 41 7f 41 7f 47 }
+case i32.lt_s | writes 01 00 00 00 | i32{ 41 7f 41 00 48 }
+case i32.lt_u | writes 00 00 00 00 | i32{ 41 7f 41 00 49 }
+case i32.gt_s | writes 00 00 00 00 | i32{ 41 7f 41 00 4a }
+case i32.gt_u | writes 01 00 00 00 | i32{ 41 7f 41 00 4b }
+case i32.le_s | writes 01 00 00 00 | i32{ 41 7f 41 00 4c }
+case i32.le_u | writes 00 00 00 00 | i32{ 41 7f 41 00 4d }
+case i32.ge_s | writes 00 00 00 00 | i32{ 41 7f 41 00 4e }
+case i32.ge_u | writes 01 00 00 00 | i32{ 41 7f 41 00 4f }
+case i32.extend8_s | writes 80 ff ff ff | i32{ 41 %+384 c0 }
+case i32.extend16_s | writes 00 80 ff ff | i32{ 41 %+32768 c1 }
+case i32.wrap_i64 | writes 02 00 00 00 | i32{ 42 %+4294967298 a7 }
+
+# Integers of 64 bits
+case i64.add | writes 00 00 00 00 00 00 00 80 | i64{ max64 42 01 7c }
+case i64.sub | writes ff ff ff ff ff ff ff ff | i64{ 42 00 42 01 7d }
+case i64.mul wraps | writes 00 00 00 00 00 00 00 00 | i64{ 42 %+4294967296 42 %+4294967296 7e }
+case i64.div_s | writes fd ff ff ff ff ff ff ff | i64{ 42 79 42 02 7f }
+case i64.div_s by zero | fails integer divide by zero | i64{ 42 01 42 00 7f }
+case i64.div_s overflows | fails integer overflow | i64{ min64 42 7f 7f }
+case i64.div_u | writes fc ff ff ff ff ff ff 7f | i64{ 42 79 42 02 80 }
+case i64.div_u by zero | fails integer divide by zero | i64{ 42 01 42 00 80 }
+case i64.rem_s | writes ff ff ff ff ff ff ff ff | i64{ 42 79 42 02 81 }
+case i64.rem_s of the smallest | writes 00 00 00 00 00 00 00 00 | i64{ min64 42 7f 81 }
+case i64.rem_s by zero | fails integer divide by zero | i64{ 42 01 42 00 81 }
+case i64.rem_u | writes 09 00 00 00 00 00 00 00 | i64{ 42 79 42 0a 82 }
+case i64.rem_u by zero | fails integer divide by zero | i64{ 42 01 42 00 82 }
+case i64.and | writes 0c 00 00 00 00 00 00 00 | i64{ 42 1c 42 2d 83 }
+case i64.or | writes 3d 00 00 00 00 00 00 00 | i64{ 42 1c 42 2d 84 }
+case i64.xor | writes 31 00 00 00 00 00 00 00 | i64{ 42 1c 42 2d 85 }
+case i64.shl takes the count modulo 64 | writes 02 00 00 00 00 00 00 00 | i64{ 42 01 42 %+65 86 }
+case i64.shr_s | writes fc ff ff ff ff ff ff ff | i64{ 42 78 42 01 87 }
+case i64.shr_u | writes fc ff ff ff ff ff ff 7f | i64{ 42 78 42 01 88 }
+case i64.rotl | writes 01 00 00 00 00 00 00 00 | i64{ min64 42 01 89 }
+case i64.rotr | writes 00 00 00 00 00 00 00 80 | i64{ 42 01 42 01 8a }
+case i64.clz of zero | writes 40 00 00 00 00 00 00 00 | i64{ 42 00 79 }
+case i64.ctz | writes 3f 00 00 00 00 00 00 00 | i64{ min64 7a }
+case i64.popcnt | writes 40 00 00 00 00 00 00 00 | i64{ 42 7f 7b }
+case i64.eqz | writes 01 00 00 00 | i32{ 42 00 50 }
+case i64.eq | writes 00 00 00 00 | i32{ 42 01 42 %+4294967297 51 }
+case i64.ne | writes 01 00 00 00 | i32{ 42 01 42 %+4294967297 52 }
+case i64.lt_s | writes 01 00 00 00 | i32{ 42 7f 42 00 53 }
+case i64.lt_u | writes 00 00 00 00 | i32{ 42 7f 42 00 54 }
+case i64.gt_s | writes 00 00 00 00 | i32{ 42 7f 42 00 55 }
+case i64.gt_u | writes 01 00 00 00 | i32{ 42 7f 42 00 56 }
+case i64.le_s | writes 01 00 00 00 | i32{ 42 7f 42 00 57 }
+case i64.le_u | writes 00 00 00 00 | i32{ 42 7f 42 00 58 }
+case i64.ge_s | writes 00 00 00 00 | i32{ 42 7f 42 00 59 }
+case i64.ge_u | writes 01 00 00 00 | i32{ 42 7f 42 00 5a }
+case i64.extend_i32_s | writes 00 00 00 80 ff ff ff ff | i64{ min32 ac }
+case i64.extend_i32_u | writes 00 00 00 80 00 00 00 00 | i64{ min32 ad }
+case i64.extend8_s | writes 80 ff ff ff ff ff ff ff | i64{ 42 %+384 c2 }
+case i64.extend16_s | writes 00 80 ff ff ff ff ff ff | i64{ 42 %+32768 c3 }
+case i64.extend32_s | writes 00 00 00 80 ff ff ff ff | i64{ 42 %+2147483648 c4 }
+
+# Memory. The page ends at 65536.
+let bytes = 41 %+16 42 %-506097522914230529 37 03 00
+case i64.store and i64.load are little-endian | writes ff fe fd fc fb fa f9 f8 | i64{ bytes 41 %+16 29 03 00 }
+case i32.load | writes fb fa f9 f8 | i32{ bytes 41 0c 28 02 08 }
+case i32.load8_s | writes ff ff ff ff | i32{ bytes 41 10 2c 00 00 }
+case i32.load8_u | writes fe 00 00 00 | i32{ bytes 41 11 2d 00 00 }
+case i32.load16_s | writes ff fe ff ff | i32{ bytes 41 10 2e 01 00 }
+case i32.load16_u | writes fe fd 00 00 | i32{ bytes 41 11 2f 00 00 }
+case i64.load8_s | writes f8 ff ff ff ff ff ff ff | i64{ bytes 41 17 30 00 00 }
+case i64.load8_u | writes f8 00 00 00 00 00 00 00 | i64{ bytes 41 17 31 00 00 }
+case i64.load16_s | writes f9 f8 ff ff ff ff ff ff | i64{ bytes 41 16 32 01 00 }
+case i64.load16_u | writes f9 f8 00 00 00 00 00 00 | i64{ bytes 41 16 33 01 00 }
+case i64.load32_s | writes fb fa f9 f8 ff ff ff ff | i64{ bytes 41 14 34 02 00 }
+case i64.load32_u | writes fb fa f9 f8 00 00 00 00 | i64{ bytes 41 14 35 02 00 }
+let around = write{ 41 %+256 41 08 }
+case i32.store8 | writes 02 00 00 00 00 00 00 00 | program{ 41 %+256 41 %+258 3a 00 00 around }
+case i32.store16 | writes 00 02 01 00 00 00 00 00 | program{ 41 %+257 41 %+65794 3b 00 00 around }
+case i64.store8 | writes 02 00 00 00 00 00 00 00 | program{ 41 %+256 42 %+258 3c 00 00 around }
+case i64.store16 | writes 02 01 00 00 00 00 00 00 | program{ 41 %+256 42 %+65794 3d 01 00 around }
+case i64.store32 | writes 01 00 00 00 00 00 00 00 | program{ 41 %+256 42 %+4294967297 3e 02 00 around }
+case load at the end | writes 00 00 00 00 | i32{ 41 %+65532 28 02 00 }
+case load past the end | fails generator stopped: out of bounds memory access | i32{ 41 %+65533 28 00 00 }
+case load with an offset past the end | fails out of bounds memory access | i32{ 41 00 28 00 %65533 }
+case the address does not wrap | fails out of bounds memory access | i32{ 41 7f 28 02 01 }
+case the largest address and offset | fails out of bounds memory access | i32{ 41 7f 28 02 %4294967295 }
+case store at the end | size 4 | program{ 41 %+65528 42 01 37 03 00 write{ 41 00 41 04 } }
+case store past the end | fails out of bounds memory access | program{ 41 %+65529 42 01 37 03 00 }
+case store8 at the end | size 4 | program{ 41 %+65535 41 01 3a 00 00 write{ 41 00 41 04 } }
+case store8 past the end | fails out of bounds memory access | program{ 41 %+65536 41 01 3a 00 00 }
+case memory.size | writes 01 00 00 00 | i32{ 3f 00 }
+case memory.grow gives the old size | writes 01 00 00 00 | i32{ 41 02 40 00 }
+case memory.size after memory.grow | writes 03 00 00 00 | i32{ 41 02 40 00 1a 3f 00 }
+case new pages are zero | writes 00 00 00 00 | i32{ 41 01 40 00 1a 41 %+131068 28 02 00 }
+case memory.grow to 512 pages | writes 00 02 00 00 | i32{ 41 %+511 40 00 1a 3f 00 }
+case memory.grow to 513 pages | fails generator stopped: growth operation limited | i32{ 41 %+512 40 00 }
+case memory.grow by zero at the limit | writes 00 02 00 00 | i32{ 41 %+511 40 00 1a 41 00 40 00 }
+let limited = magic types imports functions 05 ( 01 01 01 02 ) exports code{ @ } paths
+case memory.grow to its own maximum | writes 02 00 00 00 | limited{ word{ 41 01 40 00 1a 3f 00 } }
+case memory.grow past its own maximum | fails generator stopped: growth operation limited | limited{ word{ 41 02 40 00 } }
+case memory.fill | writes 00 61 61 00 00 00 00 00 | program{ 41 %+257 41 %+353 41 02 fc 0b 00 around }
+case memory.fill of nothing at the end | size 8 | program{ 41 %+65536 41 01 41 00 fc 0b 00 around }
+case memory.fill of nothing past the end | fails out of bounds memory access | program{ 41 %+65537 41 01 41 00 fc 0b 00 }
+case memory.fill past the end | fails out of bounds memory access | program{ 41 %+65535 41 01 41 02 fc 0b 00 }
+case memory.copy forward over itself | writes ff ff fe fd fc fb fa f9 | program{ bytes 41 11 41 10 41 07 fc 0a 00 00 write{ 41 10 41 08 } }
+case memory.copy backward over itself | writes fe fd fc fb fa f9 f8 f8 | program{ bytes 41 10 41 11 41 07 fc 0a 00 00 write{ 41 10 41 08 } }
+case memory.copy of nothing past the end | fails out of bounds memory access | program{ 41 00 41 %+65537 41 00 fc 0a 00 00 }
+case memory.copy past the end | fails out of bounds memory access | program{ 41 00 41 %+65530 41 07 fc 0a 00 00 }
+let segments = magic types imports functions memory exports 0c ( 02 ) code{ @ }
+  0b ( 02 00 41 00 0b ( "src/out.mktinput.txt" ) 01 ( "passive" ) )
+case memory.init | writes "passive" 00 | segments{ 41 %+256 41 00 41 07 fc 08 01 00 around }
+case memory.init of a part | writes "ass" 00 00 00 00 00 | segments{ 41 %+256 41 01 41 03 fc 08 01 00 around }
+case memory.init past the segment | fails out of bounds memory access | segments{ 41 %+256 41 01 41 07 fc 08 01 00 }
+case memory.init past the memory | fails out of bounds memory access | segments{ 41 %+65530 41 00 41 07 fc 08 01 00 }
+case data.drop | size 8 | segments{ fc 09 01 41 %+256 41 00 41 00 fc 08 01 00 around }
+case memory.init after data.drop | fails out of bounds memory access | segments{ fc 09 01 41 %+256 41 00 41 01 fc 08 01 00 }
+case an active segment is dropped | fails out of bounds memory access | segments{ 41 %+256 41 00 41 01 fc 08 00 00 }
+
+# Control. Local 0 is an i32, local 1 an i64.
+let locals = 02 01 7f 01 7e
+let counted = magic types imports functions memory exports 0a ( 01 ( locals @ 0b ) ) paths
+case locals start at zero | writes 00 00 00 00 00 00 00 00 | counted{ long{ 20 01 20 00 ad 7c } }
+case local.tee | writes 0a 00 00 00 | counted{ word{ 41 05 22 00 20 00 6a } }
+case loop | writes 2d 00 00 00 00 00 00 00 | counted{ 41 09 21 00
+  03 40 20 01 20 00 ad 7c 21 01 20 00 41 01 6b 22 00 0d 00 0b long{ 20 01 } }
+case if with a true condition | writes 01 00 00 00 | i32{ 41 07 04 7f 41 01 05 41 02 0b }
+case if with a false condition | writes 02 00 00 00 | i32{ 41 00 04 7f 41 01 05 41 02 0b }
+case if without else | writes 03 00 00 00 | counted{ 41 03 21 00 41 00 04 40 41 04 21 00 0b word{ 20 00 } }
+case br keeps the value on top | writes 07 00 00 00 | i32{ 02 7f 41 05 41 06 41 07 0c 00 0b }
+case br_if keeps its value | writes 0c 00 00 00 | i32{ 02 7f 41 05 41 00 0d 00 41 07 6a 0b }
+case br_table chooses | writes 01 00 00 00 | i32{ 02 7f 02 40 02 40 02 40 41 01 0e 02 00 01 02 0b 41 00 0c 02 0b 41 01 0c 01 0b 41 02 0b }
+case br_table has a default | writes 02 00 00 00 | i32{ 02 7f 02 40 02 40 02 40 41 7f 0e 02 00 01 02 0b 41 00 0c 02 0b 41 01 0c 01 0b 41 02 0b }
+case return leaves every block | size 4 | program{ 02 40 03 40 write{ 41 00 41 04 } 0f 0b 0b 00 }
+case unreachable | fails generator stopped: wasm `unreachable` instruction executed | program{ 00 }
+case code after a branch is not run | size 4 | program{ write{ 41 00 41 04 } 02 40 0c 00 00 0b }
+case select | writes 05 00 00 00 | i32{ 41 05 41 06 41 01 1b }
+case select the second | writes 06 00 00 00 | i32{ 41 05 41 06 41 00 1b }
+case select with a type | writes 06 00 00 00 00 00 00 00 | i64{ 42 05 42 06 41 00 1c 01 7e }
+case drop and nop | writes 01 00 00 00 | i32{ 41 01 41 02 01 1a }
+case nested blocks | writes 01 00 00 00 | i32{ [5000 02 7f ] 41 01 [5000 0b ] }
+
+# Functions. Type 2 is [i64 i64] -> [i64], type 3 [] -> [i32 i32], type 4
+# [i32] -> [i32 i64].
+let pair = 60 02 7e 7e 01 7e
+let more = 01 ( 05 void host pair 60 00 02 7f 7f 60 01 7f 02 7f 7e )
+let three = magic more imports 03 ( 04 00 02 03 04 ) memory exports
+  0a ( 04 body{ @ }
+    ( 00 20 00 50 04 7e 20 01 05 20 00 42 01 7d 20 00 20 01 7e 10 03 0b 0b )
+    ( 00 41 05 41 03 0b )
+    ( 00 20 00 41 01 6a 20 00 ac 0b ) ) paths
+case a recursive factorial | writes 00 00 b4 82 7c 67 c3 21 | three{ long{ 42 14 42 01 10 03 } }
+case two results | writes 02 00 00 00 | three{ word{ 10 04 6b } }
+case results of two types | writes 09 00 00 00 | three{ word{ 41 04 10 05 a7 6a } }
+case a block with parameters | writes 09 00 00 00 | three{ word{ 41 04 02 04 42 05 0b a7 6a } }
+case a loop with parameters | writes 06 00 00 00 00 00 00 00 | three{ long{ 42 01 42 05 03 02 7c 0b } }
+case an if with parameters | writes 04 00 00 00 00 00 00 00 | three{ long{ 42 05 42 01 41 01 04 02 7d 05 7c 0b } }
+
+# Tail calls do not use up the stack. Function 3 counts down a million.
+let tail = magic 01 ( 03 void host 60 01 7f 01 7f ) imports 03 ( 02 00 02 ) memory exports
+  0a ( 02 body{ @ } ( 00 20 00 45 04 7f 41 2a 05 20 00 41 01 6b 12 03 0b 0b ) ) paths
+case return_call | writes 2a 00 00 00 | tail{ word{ 41 %+1000000 10 03 } }
+
+# Recursion. Function 3 calls itself as often as its argument says. The
+# engine allows 1024 calls at once, and generate is the first.
+let deep = magic 01 ( 03 void host 60 01 7f 00 ) imports 03 ( 02 00 02 ) memory exports
+  0a ( 02 body{ @ 10 03 write{ 41 00 41 01 } } ( 00 20 00 04 40 20 00 41 01 6b 10 03 0b 0b ) ) paths
+case 1024 calls at once | writes "s" | deep{ 41 %+1022 }
+case 1025 calls at once | fails generator stopped: call stack exhausted | deep{ 41 %+1023 }
+case endless recursion | fails call stack exhausted | deep{ 41 7f }
+
+# Tables. Functions 3 to 5 give 3, 4 and (as an i64) 5.
+let giving = 01 ( 04 void host 60 00 01 7f 60 00 01 7e )
+let givers = ( 00 41 03 0b ) ( 00 41 04 0b ) ( 00 42 05 0b )
+let table = magic giving imports 03 ( 04 00 02 02 03 ) 04 ( 01 70 01 04 06 ) memory exports
+  09 ( 03 00 41 00 0b 03 03 04 05 01 00 02 04 03 03 00 01 05 ) 0a ( 04 body{ @ } givers ) paths
+case call_indirect | writes 04 00 00 00 | table{ word{ 41 01 11 02 00 } }
+case call_indirect of another type | fails generator stopped: indirect call type mismatch | table{ word{ 41 02 11 02 00 } }
+case call_indirect of null | fails generator stopped: uninitialized element | table{ word{ 41 03 11 02 00 } }
+case call_indirect past the end | fails generator stopped: undefined element: out of bounds table access | table{ word{ 41 04 11 02 00 } }
+case call_indirect far past the end | fails undefined element | table{ word{ 41 7f 11 02 00 } }
+case table.size | writes 04 00 00 00 | table{ word{ fc 10 00 } }
+case table.get | writes 00 00 00 00 | table{ word{ 41 02 25 00 d1 } }
+case table.get of null | writes 01 00 00 00 | table{ word{ 41 03 25 00 d1 } }
+case table.get past the end | fails out of bounds table access | table{ 41 04 25 00 1a }
+case table.set | writes 03 00 00 00 | table{ 41 03 d2 03 26 00 word{ 41 03 11 02 00 } }
+case table.set past the end | fails out of bounds table access | table{ 41 04 d0 70 26 00 }
+case table.grow gives the old size | writes 04 00 00 00 | table{ word{ d0 70 41 02 fc 0f 00 } }
+case table.grow sets the new elements | writes 04 00 00 00 | table{ d2 04 41 02 fc 0f 00 1a word{ 41 05 11 02 00 } }
+case table.grow past its own maximum | fails growth operation limited | table{ word{ d0 70 41 03 fc 0f 00 } }
+case table.fill | writes 03 00 00 00 | table{ 41 01 d2 03 41 03 fc 11 00 word{ 41 03 11 02 00 } }
+case table.fill past the end | fails out of bounds table access | table{ 41 02 d2 03 41 03 fc 11 00 }
+case table.copy | writes 03 00 00 00 | table{ 41 01 41 00 41 02 fc 0e 00 00 word{ 41 01 11 02 00 } }
+case table.copy past the end | fails out of bounds table access | table{ 41 01 41 00 41 04 fc 0e 00 00 }
+case table.init | writes 03 00 00 00 | table{ 41 02 41 01 41 01 fc 0c 01 00 word{ 41 02 11 02 00 } }
+case table.init past the segment | fails out of bounds table access | table{ 41 00 41 01 41 02 fc 0c 01 00 }
+case table.init after elem.drop | fails out of bounds table access | table{ fc 0d 01 41 00 41 00 41 01 fc 0c 01 00 }
+case table.init of a declared segment | fails out of bounds table access | table{ 41 00 41 00 41 01 fc 0c 02 00 }
+case ref.func and ref.is_null | writes 00 00 00 00 | table{ word{ d2 05 d1 } }
+
+# Globals
+let global = magic types imports functions memory 06 ( 05 7f 00 41 05 0b 7e 01 42 07 0b 7f 00 41 05 41 03 6c 0b 70 00 d0 70 0b 70 01 d2 02 0b )
+  exports code{ @ } paths
+case a constant global | writes 05 00 00 00 | global{ word{ 23 00 } }
+case a mutable global | writes 08 00 00 00 00 00 00 00 | global{ 23 01 42 01 7c 24 01 long{ 23 01 } }
+case an extended constant expression | writes 0f 00 00 00 | global{ word{ 23 02 } }
+case a null global | writes 01 00 00 00 | global{ word{ 23 03 d1 } }
+case a function in a global | writes 00 00 00 00 | global{ word{ 23 04 d1 } }
+case an immutable global | fails invalid generator Wasm: | global{ 41 01 24 00 }
+
+# The two functions of the host. input.txt holds "copied" and its name is at
+# address 11.
+let read = 41 0b 41 09 @ 10 00
+case read gives the size | writes 06 00 00 00 | i32{ read{ 41 00 41 00 } }
+case read copies | writes "copied" 00 00 | program{ read{ 41 %+256 41 %+4096 } 1a around }
+case read copies what fits | writes "cop" 00 00 00 00 00 | program{ read{ 41 %+256 41 03 } 1a around }
+case read of nothing at the end | writes 06 00 00 00 | i32{ read{ 41 %+65536 41 00 } }
+case read to the end | writes 06 00 00 00 | i32{ read{ 41 %+65530 41 06 } }
+case read past the end | fails generator stopped: generator buffer is outside its linear memory | program{ read{ 41 %+65531 41 06 } 1a }
+case read with room past the end | writes 06 00 00 00 | i32{ read{ 41 %+65530 41 07 } }
+case read with a negative capacity | fails negative generator buffer length | program{ read{ 41 00 41 7f } 1a }
+case write gives the size | writes 03 00 00 00 | program{ 41 %+256 41 00 41 0b 41 00 41 03 10 01 36 02 00 write{ 41 %+256 41 04 } }
+case the last write counts | writes "src" | program{ write{ 41 00 41 05 } write{ 41 00 41 03 } }
+case write of nothing | writes | program{ write{ 41 00 41 00 } }
+case write past the end | fails generator buffer is outside its linear memory | program{ write{ 41 %+65535 41 02 } }
+case write with a negative size | fails negative generator buffer length | program{ write{ 41 00 41 7f } }
+case an output is missing | fails generator did not write declared output "src/out.mkt" | program{ }
+case read of an output | fails generator stopped: undeclared generator read: "src/out.mkt" | program{ 41 00 41 0b 41 00 41 00 10 00 1a }
+case read of another file | fails undeclared generator read: "input" | program{ 41 0b 41 05 41 00 41 00 10 00 1a }
+case write of an input | fails undeclared generator write: "input.txt" | program{ 41 0b 41 09 41 00 41 00 10 01 1a }
+case write above the package | fails undeclared generator write: "../out.mkt" | program{ 41 01 41 %+11822 3b 00 00 41 01 41 0a 41 00 41 00 10 01 1a }
+case names are escaped | fails undeclared generator read: "\n\"\"\\" | program{ 41 00 41 %+1545740810 36 00 00 41 00 41 04 41 00 41 00 10 00 1a }
+case an empty name | fails generator path must be 1 to 4096 UTF-8 bytes | program{ 41 00 41 00 41 00 41 00 10 00 1a }
+case a name of 4096 bytes | fails undeclared generator read: | program{ 41 00 41 e1 00 41 %+4096 fc 0b 00 41 00 41 %+4096 41 00 41 00 10 00 1a }
+case a name of 4097 bytes | fails generator path must be 1 to 4096 UTF-8 bytes | program{ 41 00 41 %+4097 41 00 41 00 10 00 1a }
+case a negative name length | fails negative generator buffer length | program{ 41 00 41 7f 41 00 41 00 10 00 1a }
+case a name outside the memory | fails generator buffer is outside its linear memory | program{ 41 %+65535 41 02 41 00 41 00 10 00 1a }
+case a name that is not UTF-8 | fails generator path is not UTF-8 | program{ 41 00 41 %+255 3a 00 00 41 00 41 03 41 00 41 00 10 00 1a }
+
+# Fuel. The loop takes 2 units each time, so the first pair ends on the
+# limit and one instruction past it.
+case an endless loop | fails generator stopped: all fuel consumed by WebAssembly | program{ 03 40 0c 00 0b }
+
+# What a generator must have
+let without = magic types imports functions
+case no memory | fails generator must export memory | without 07 ( 01 ("generate") 00 02 ) code{ }
+case memory that is not exported | fails generator must export memory | without memory 07 ( 01 ("generate") 00 02 ) code{ }
+case memory of another name | fails generator must export memory | without memory 07 ( 02 ("Memory") 02 00 ("generate") 00 02 ) code{ }
+case a function named memory | fails generator must export memory | without memory 07 ( 02 ("memory") 00 02 ("generate") 00 02 ) code{ }
+case no generate | fails generator must export generate() with no result | without memory 07 ( 01 ("memory") 02 00 ) code{ }
+case generate with a result | fails generator must export generate() with no result
+  | magic 01 ( 01 60 00 01 7f ) functions memory 07 ( 02 ("memory") 02 00 ("generate") 00 00 ) code{ 41 00 }
+case generate with a parameter | fails generator must export generate() with no result
+  | magic 01 ( 01 60 01 7f 00 ) functions memory 07 ( 02 ("memory") 02 00 ("generate") 00 00 ) code{ }
+case generate that is an import | fails generator must export generate() with no result
+  | without memory 07 ( 02 ("memory") 02 00 ("generate") 00 00 ) code{ }
+case a start function | fails invalid generator entry point: | without memory exports 08 ( 02 ) code{ } paths
+case another function of the host | fails cannot instantiate generator: | magic types 02 ( 02 from{"open"} from{"write"} ) functions memory exports code{ } paths
+case another module of the host | fails cannot instantiate generator: | magic types 02 ( 02 ("env") ("read") 00 01 from{"write"} ) functions memory exports code{ } paths
+case read with another type | fails cannot instantiate generator: | magic types 02 ( 02 ("kamotsu") ("read") 00 00 from{"write"} ) functions memory exports code{ } paths
+case an imported memory | fails cannot instantiate generator: | magic types 02 ( 01 ("kamotsu") ("memory") 02 00 01 ) 03 ( 01 00 ) 07 ( 02 ("memory") 02 00 ("generate") 00 00 ) code{ }
+case an imported global | fails cannot instantiate generator: | magic types 02 ( 01 ("kamotsu") ("global") 03 7f 00 ) 03 ( 01 00 ) memory 07 ( 02 ("memory") 02 00 ("generate") 00 00 ) code{ }
+case an active segment past the memory | fails cannot instantiate generator: | without memory exports code{ } 0b ( 01 00 41 %+65535 0b ( "ab" ) )
+case an active segment up to the end | size 1 | without memory exports code{ write{ 41 00 41 01 } } 0b ( 02 00 41 00 0b ( "src/out.mkt" ) 00 41 %+65534 0b ( "ab" ) )
+case an active segment of functions past the table | fails cannot instantiate generator: | without 04 ( 01 70 00 01 ) memory exports 09 ( 01 00 41 01 0b 01 02 ) code{ }
+
+# Modules that are not valid
+let bad = without memory exports
+case an empty file | fails invalid generator Wasm: |
+case another magic number | fails invalid generator Wasm: | 00 "asn" 01 00 00 00
+case version 2 | fails invalid generator Wasm: | 00 "asm" 02 00 00 00
+case a component | fails invalid generator Wasm: | 00 "asm" 0d 00 01 00
+case half a header | fails invalid generator Wasm: | 00 "asm" 01 00
+case only a header | fails generator must export memory | magic
+case an unknown section | fails invalid generator Wasm: | magic 0e ( 00 )
+case tags | fails invalid generator Wasm: | magic types 0d ( 01 00 00 )
+case sections out of order | fails invalid generator Wasm: | magic types functions imports memory exports code{ }
+case a section twice | fails invalid generator Wasm: | magic types types imports functions memory exports code{ }
+case a section that is too long | fails invalid generator Wasm: | magic 01 05 01 60 00 00 00
+case a section that is too short | fails invalid generator Wasm: | magic 01 03 01 60 00 00
+case a section past the end | fails invalid generator Wasm: | magic 01 7f 01
+case a function without code | fails invalid generator Wasm: | without memory exports
+case code without a function | fails invalid generator Wasm: | magic types imports memory 07 ( 01 ("memory") 02 00 ) code{ }
+case more code than functions | fails invalid generator Wasm: | bad 0a ( 02 body{ } body{ } )
+case custom sections are ignored | size 1 | magic 00 ( ("name") ff ff ) types 00 ( ("x") ) imports functions memory exports code{ write{ 41 00 41 01 } } paths 00 ( ("y") 00 )
+case a custom section without a name | fails invalid generator Wasm: | magic 00 ( )
+case a name that is not UTF-8 in the module | fails invalid generator Wasm: | without memory 07 ( 01 ( ff ) 02 00 ) code{ }
+case the same export twice | fails invalid generator Wasm: | without memory 07 ( 02 ("memory") 02 00 ("memory") 00 02 ) code{ }
+case an export of no function | fails invalid generator Wasm: | without memory 07 ( 02 ("memory") 02 00 ("generate") 00 03 ) code{ }
+case a number that is too long | fails invalid generator Wasm: | program{ 41 80 80 80 80 80 00 1a }
+case a number with unused bits | fails invalid generator Wasm: | program{ 41 ff ff ff ff 0f 1a }
+case a padded number | writes 01 00 00 00 | i32{ 41 81 80 80 80 00 }
+case an index with unused bits | fails invalid generator Wasm: | program{ 20 80 80 80 80 10 1a }
+case an f32 constant | fails invalid generator Wasm: | program{ 43 00 00 00 00 1a }
+case an f64 constant | fails invalid generator Wasm: | program{ 44 00 00 00 00 00 00 00 00 1a }
+case a conversion to f32 | fails invalid generator Wasm: | program{ 00 b2 1a }
+case a conversion from f32 that is never reached | size 1 | program{ write{ 41 00 41 01 } 0f a8 1a af 1a bc 1a bd 1a fc 03 1a fc 07 1a }
+case a conversion from i32 as f32 | fails invalid generator Wasm: | program{ 00 41 00 a8 1a }
+case a saturating conversion from i64 as f64 | fails invalid generator Wasm: | program{ 00 42 00 fc 06 1a }
+case an f32 parameter | fails invalid generator Wasm: | magic 01 ( 03 void host 60 01 7d 00 ) imports functions memory exports code{ } paths
+case an f64 result | fails invalid generator Wasm: | magic 01 ( 03 void host 60 00 01 7c ) imports functions memory exports code{ } paths
+case an f32 local | fails invalid generator Wasm: | bad 0a ( 01 ( 01 01 7d 0b ) ) paths
+case an f32 global | fails invalid generator Wasm: | without memory 06 ( 01 7d 00 43 00 00 00 00 0b ) exports code{ } paths
+case a vector | fails invalid generator Wasm: | program{ 00 fd 0c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1a }
+case an atomic instruction | fails invalid generator Wasm: | program{ 00 fe 03 00 }
+case an unknown instruction | fails invalid generator Wasm: | program{ 00 27 }
+case a structure type | fails invalid generator Wasm: | magic 01 ( 03 void host 5f 00 ) imports functions memory exports code{ } paths
+case a call through a reference | fails invalid generator Wasm: | program{ 00 14 00 }
+case throw | fails invalid generator Wasm: | program{ 00 08 00 }
+case two memories | fails invalid generator Wasm: | without 05 ( 02 00 01 00 01 ) exports code{ } paths
+case a shared memory | fails invalid generator Wasm: | without 05 ( 01 03 01 01 ) exports code{ } paths
+case a memory of 64 bits | fails invalid generator Wasm: | without 05 ( 01 04 01 ) exports code{ } paths
+case a memory with its limits reversed | fails invalid generator Wasm: | without 05 ( 01 01 02 01 ) exports code{ } paths
+case a table with its limits reversed | fails invalid generator Wasm: | without 04 ( 01 70 01 02 01 ) memory exports code{ } paths
+case an unknown type | fails invalid generator Wasm: | magic types imports 03 ( 01 02 ) memory exports code{ } paths
+case an unknown function | fails invalid generator Wasm: | program{ 10 03 }
+case an unknown local | fails invalid generator Wasm: | program{ 20 00 1a }
+case an unknown global | fails invalid generator Wasm: | program{ 23 00 1a }
+case an unknown table | fails invalid generator Wasm: | program{ 41 00 11 00 00 }
+case an unknown label | fails invalid generator Wasm: | program{ 0c 01 }
+case an unknown data segment | fails invalid generator Wasm: | segments{ fc 09 02 }
+case an unknown element segment | fails invalid generator Wasm: | program{ fc 0d 00 }
+case a value that is missing | fails invalid generator Wasm: | program{ 6a }
+case a value of another type | fails invalid generator Wasm: | program{ 41 00 42 00 6a 1a }
+case a value that is left over | fails invalid generator Wasm: | program{ 41 00 }
+case a value from outside of the block | fails invalid generator Wasm: | program{ 41 00 02 40 1a 0b }
+case a block without its result | fails invalid generator Wasm: | program{ 02 7f 0b 1a }
+case an if without else that has a result | fails invalid generator Wasm: | program{ 41 01 04 7f 41 01 0b 1a }
+case else without if | fails invalid generator Wasm: | program{ 02 40 05 0b }
+case br_table of different sizes | fails invalid generator Wasm: | program{ 02 7f 02 40 41 01 41 00 0e 01 00 01 0b 41 00 0b 1a }
+case select of references without a type | fails invalid generator Wasm: | program{ d0 70 d0 70 41 00 1b 1a }
+case select with two types | fails invalid generator Wasm: | program{ 41 00 41 00 41 00 1c 02 7f 7f 1a }
+case an alignment that is too large | fails invalid generator Wasm: | program{ 41 00 28 03 00 1a }
+case a load without a memory | fails invalid generator Wasm: | without 07 ( 01 ("generate") 00 02 ) code{ 41 00 28 02 00 1a }
+case an offset of 33 bits | fails invalid generator Wasm: | program{ 41 00 28 02 %4294967296 1a }
+case a function that ends early | fails invalid generator Wasm: | bad 0a ( 01 ( 00 01 ) ) paths
+case a function that goes on after its end | fails invalid generator Wasm: | bad 0a ( 01 ( 00 0b 01 ) ) paths
+case unreachable code is checked | fails invalid generator Wasm: | program{ 00 41 00 42 00 6a 1a }
+case a reference that is not declared | fails invalid generator Wasm: | without memory 07 ( 01 ("memory") 02 00 ) code{ d2 02 1a }
+case memory.init without a data count | fails invalid generator Wasm: | program{ 41 00 41 00 41 00 fc 08 00 00 }
+case a wrong data count | fails invalid generator Wasm: | bad 0c ( 02 ) code{ } paths
+case an initializer that is not constant | fails invalid generator Wasm: | without memory 06 ( 01 7f 00 41 00 45 0b ) exports code{ } paths
+case an initializer of another type | fails invalid generator Wasm: | without memory 06 ( 01 7f 00 42 00 0b ) exports code{ } paths
+case an initializer that reads another global | fails invalid generator Wasm: | without memory 06 ( 02 7f 00 41 00 0b 7f 00 23 00 0b ) exports code{ } paths
+case an initializer that reads a mutable global | fails invalid generator Wasm: | without memory 06 ( 02 7f 01 41 00 0b 7f 00 23 00 0b ) exports code{ } paths
+case an initializer that reads a later global | fails invalid generator Wasm: | without memory 06 ( 02 7f 00 23 01 0b 7f 00 41 00 0b ) exports code{ } paths
+case a start function with a parameter | fails invalid generator Wasm: | without memory exports 08 ( 00 ) code{ } paths
+
+# Limits, each at its boundary and one past it
+let done = write{ 41 00 41 01 }
+case 32 parameters | size 1 | magic 01 ( 03 void host 60 20 [32 7f ] 00 ) imports functions memory exports code{ done } paths
+case 33 parameters | fails invalid generator Wasm: | magic 01 ( 03 void host 60 21 [33 7f ] 00 ) imports functions memory exports code{ done } paths
+case 32 results | size 1 | magic 01 ( 03 void host 60 00 20 [32 7f ] ) imports functions memory exports code{ done } paths
+case 33 results | fails invalid generator Wasm: | magic 01 ( 03 void host 60 00 21 [33 7f ] ) imports functions memory exports code{ done } paths
+case 1000 globals | size 1 | without memory 06 ( %1000 [1000 7f 00 41 00 0b ] ) exports code{ done } paths
+case 1001 globals | fails invalid generator Wasm: | without memory 06 ( %1001 [1001 7f 00 41 00 0b ] ) exports code{ done } paths
+case 1000 element segments | size 1 | without memory exports 09 ( %1000 [1000 01 00 00 ] ) code{ done } paths
+case 1001 element segments | fails invalid generator Wasm: | without memory exports 09 ( %1001 [1001 01 00 00 ] ) code{ done } paths
+let named = 00 41 00 0b ( "src/out.mkt" )
+case 1000 data segments | size 1 | bad code{ done } 0b ( %1000 named [999 01 00 ] )
+case 1001 data segments | fails invalid generator Wasm: | bad code{ done } 0b ( %1001 named [1000 01 00 ] )
+case 10000 functions | size 1 | magic types imports 03 ( %9998 [9998 00 ] ) memory exports 0a ( %9998 ( 00 done [23 01 ] 0b ) [9997 ( 00 [38 01 ] 0b ) ] ) paths
+case 10001 functions | fails invalid generator Wasm: | magic types imports 03 ( %10001 [10001 00 ] ) memory exports 0a ( %10001 ( 00 done [23 01 ] 0b ) [10000 ( 00 [38 01 ] 0b ) ] ) paths
+case 40 bytes for a function | size 1 | magic types imports 03 ( 19 [25 00 ] ) memory exports 0a ( 19 ( 00 done [26 01 ] 0b ) [24 ( 00 [37 01 ] 0b ) ] ) paths
+case less than 40 bytes for a function | fails invalid generator Wasm: | magic types imports 03 ( 1a [26 00 ] ) memory exports 0a ( 1a ( 00 done [26 01 ] 0b ) [25 ( 00 [36 01 ] 0b ) ] ) paths
+case one table | size 1 | without 04 ( 01 70 00 01 ) memory exports code{ done } paths
+case two tables | fails cannot instantiate generator: | without 04 ( 02 70 00 01 70 00 01 ) memory exports code{ done } paths
+case 512 pages | size 1 | without 05 ( 01 00 %512 ) exports code{ done } paths
+case 513 pages | fails cannot instantiate generator: | without 05 ( 01 00 %513 ) exports code{ done } paths
+case 65536 pages at most | size 1 | without 05 ( 01 01 01 %65536 ) exports code{ done } paths
+case 65537 pages at most | fails invalid generator Wasm: | without 05 ( 01 01 01 %65537 ) exports code{ done } paths
+let elements = without 04 ( 01 70 00 @ ) memory exports
+case 16384 elements | size 1 | elements{ %16384 } code{ done } paths
+case 16385 elements | fails cannot instantiate generator: | elements{ %16385 } code{ done } paths
+case a table grows to 16384 elements | size 1 | elements{ 01 } code{ d0 70 41 %+16383 fc 0f 00 1a done } paths
+case a table grows to 16385 elements | fails generator stopped: growth operation limited | elements{ 01 } code{ d0 70 41 %+16384 fc 0f 00 1a done } paths
+case 50001 locals | fails invalid generator Wasm: | bad 0a ( 01 ( 01 %50001 7f done 0b ) ) paths
+case 32764 locals | size 1 | bad 0a ( 01 ( 01 %32764 7f done 0b ) ) paths
+case 32765 locals | fails invalid generator Wasm: | bad 0a ( 01 ( 01 %32765 7f done 0b ) ) paths
+case 131072 branches of a table | size 1 | program{ done 02 40 41 00 0e %131072 [131072 00 ] 00 0b }
+case 131073 branches of a table | fails invalid generator Wasm: | program{ done 02 40 41 00 0e %131073 [131073 00 ] 00 0b }
+case an export name of 100000 bytes | size 1 | without memory 07 ( 03 ("memory") 02 00 ("generate") 00 02 ( [100000 "a" ] ) 00 02 ) code{ done } paths
+case an export name of 100001 bytes | fails invalid generator Wasm: | without memory 07 ( 03 ("memory") 02 00 ("generate") 00 02 ( [100001 "a" ] ) 00 02 ) code{ done } paths
+case a module of 8 MiB | size 1 | program{ done } 00 ( ("") [8388469 00 ] )
+case a module of more than 8 MiB | fails generator exceeds the Wasm module size limit | program{ done } 00 ( ("") [8388470 00 ] )
+# On disk a file of more than 32 MiB is refused before this limit.
+case an input of 32 MiB | writes 00 00 00 02 | i32{ read{ 41 00 41 00 } } | 33554432
+case an input of more than 32 MiB | fails generator exceeds the input size limit | program{ done } | 33554433
+let large = without 05 ( 01 00 %400 ) exports code{ @ } paths
+case an output of 16 MiB | size 16777216 | large{ write{ 41 00 41 %+16777216 } }
+case an output of more than 16 MiB | fails generator exceeded its output size limit | large{ write{ 41 00 41 %+16777217 } }
+# A name counts too: 4 times 16777205 and 11 bytes are 64 MiB.
+case 64 MiB of file operations | size 16777205 | large{ [4 write{ 41 00 41 %+16777205 } ] }
+case more than 64 MiB of file operations | fails generator exceeded its file IO budget | large{ [3 write{ 41 00 41 %+16777205 } ] write{ 41 00 41 %+16777206 } }
+case the name alone exceeds the budget | fails generator exceeded its file IO budget | large{ [4 write{ 41 00 41 %+16777205 } ] read{ 41 00 41 00 } 1a }
+
+# Fuel, in the units of wasmi 0.40.0. Each pair has the same code, then calls
+# and some single units that end on 50,000,000, and then one unit more.
+# Function 3 calls function 6 as often as its argument says. That one is
+# expensive because its frame has 30,000 registers, for a branch that never
+# runs. Function 4 has 2000 locals and is in the table.
+let expensive = ( 00 20 00 04 40 [30000 41 00 28 02 00 ] [30000 1a ] 0b 0b )
+let measured = magic
+  01 ( 05 void host 60 01 7f 00 60 05 [5 7f ] 04 [4 7f ] 60 05 [5 7f ] 05 [5 7f ] )
+  imports 03 ( 05 00 02 00 03 02 ) 04 ( 01 70 01 01 64 ) memory exports 09 ( 01 00 41 00 0b 01 04 )
+  0a ( 05 ( 01 02 7f done @ 0b ) ( 00 03 40 41 00 10 06 20 00 41 01 6b 22 00 0d 00 0b 0b ) ( 01 %2000 7f 20 00 1a 0b )
+    ( 00 20 04 20 03 20 02 20 01 0b ) expensive ) paths
+let unit = 41 00 28 02 00 1a
+case fuel for plain loops | writes "s"
+  | measured{ 41 %+13315 10 03 [2169 unit ] }
+case fuel for plain loops, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 %+13315 10 03 [2170 unit ] }
+case fuel for bulk memory | writes "s"
+  | measured{ [3 41 %+4096 41 07 41 %+60000 fc 0b 00 ] 41 %+4096 41 %+9000 41 %+5000 fc 0a 00 00 41 01 40 00 1a 41 %+13314 10 03 [2006 unit ] }
+case fuel for bulk memory, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ [3 41 %+4096 41 07 41 %+60000 fc 0b 00 ] 41 %+4096 41 %+9000 41 %+5000 fc 0a 00 00 41 01 40 00 1a 41 %+13314 10 03 [2007 unit ] }
+case fuel for copies of results | writes "s"
+  | measured{ 41 01 41 02 41 03 41 04 41 05 02 04 20 00 0d 00 0b [5 1a ] 20 00 20 00 20 00 20 00 41 05 10 05 [4 1a ] 41 %+13315 10 03 [2162 unit ] }
+case fuel for copies of results, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 01 41 02 41 03 41 04 41 05 02 04 20 00 0d 00 0b [5 1a ] 20 00 20 00 20 00 20 00 41 05 10 05 [4 1a ] 41 %+13315 10 03 [2163 unit ] }
+case fuel for comparisons that join a branch | writes "s"
+  | measured{ 41 05 21 00 03 40 20 00 41 01 6b 22 00 45 45 0d 00 0b 03 40 20 00 41 03 6a 22 00 41 07 71 0d 00 0b 02 40 20 00 41 28 4d 0d 00 00 0b 41 %+13315 10 03 [2127 unit ] }
+case fuel for comparisons that join a branch, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 05 21 00 03 40 20 00 41 01 6b 22 00 45 45 0d 00 0b 03 40 20 00 41 03 6a 22 00 41 07 71 0d 00 0b 02 40 20 00 41 28 4d 0d 00 00 0b 41 %+13315 10 03 [2128 unit ] }
+case fuel for saved locals | writes "s"
+  | measured{ 20 00 20 01 41 09 21 00 02 40 41 08 21 00 20 00 41 03 4a 0d 00 41 01 21 01 0b 20 01 6a 6a 21 00 41 %+13315 10 03 [2160 unit ] }
+case fuel for saved locals, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 20 00 20 01 41 09 21 00 02 40 41 08 21 00 20 00 41 03 4a 0d 00 41 01 21 01 0b 20 01 6a 6a 21 00 41 %+13315 10 03 [2161 unit ] }
+case fuel for both branches | writes "s"
+  | measured{ 41 03 21 00 03 40 20 00 41 01 71 04 7f 20 01 41 05 6a 05 20 01 41 07 6c 41 01 6a 0b 21 01 20 00 41 01 6b 22 00 0d 00 0b 41 %+13315 10 03 [2146 unit ] }
+case fuel for both branches, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 03 21 00 03 40 20 00 41 01 71 04 7f 20 01 41 05 6a 05 20 01 41 07 6c 41 01 6a 0b 21 01 20 00 41 01 6b 22 00 0d 00 0b 41 %+13315 10 03 [2147 unit ] }
+case fuel for br_table | writes "s"
+  | measured{ 41 04 21 00 03 40 02 40 02 40 02 40 20 00 0e 03 00 01 02 01 0b 20 01 41 02 6a 21 01 0b 20 01 41 03 73 21 01 0b 20 00 41 01 6b 22 00 0d 00 0b 02 7f 41 09 20 00 0e 02 00 00 00 0b 21 01 41 %+13315 10 03 [2145 unit ] }
+case fuel for br_table, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 04 21 00 03 40 02 40 02 40 02 40 20 00 0e 03 00 01 02 01 0b 20 01 41 02 6a 21 01 0b 20 01 41 03 73 21 01 0b 20 00 41 01 6b 22 00 0d 00 0b 02 7f 41 09 20 00 0e 02 00 00 00 0b 21 01 41 %+13315 10 03 [2146 unit ] }
+case fuel for constants in registers | writes "s"
+  | measured{ 20 00 41 %+1000000 6a 41 %+2000000 6a 41 %+3000000 73 41 %+4000000 6a 41 %+5000000 6c 41 %+6000000 6a 41 %+7000000 6a 41 %+8000000 6a 41 %+9000000 6a 21 00 41 %+13315 10 03 [2158 unit ] }
+case fuel for constants in registers, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 20 00 41 %+1000000 6a 41 %+2000000 6a 41 %+3000000 73 41 %+4000000 6a 41 %+5000000 6c 41 %+6000000 6a 41 %+7000000 6a 41 %+8000000 6a 41 %+9000000 6a 21 00 41 %+13315 10 03 [2159 unit ] }
+case fuel for many locals | writes "s"
+  | measured{ 10 04 41 %+13315 10 03 [1916 unit ] }
+case fuel for many locals, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 10 04 41 %+13315 10 03 [1917 unit ] }
+case fuel for tables | writes "s"
+  | measured{ d0 70 41 28 fc 0f 00 1a 41 01 d0 70 41 28 fc 11 00 41 01 41 00 41 1f fc 0e 00 00 41 00 11 00 00 41 %+13315 10 03 [1900 unit ] }
+case fuel for tables, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ d0 70 41 28 fc 0f 00 1a 41 01 d0 70 41 28 fc 11 00 41 01 41 00 41 1f fc 0e 00 00 41 00 11 00 00 41 %+13315 10 03 [1901 unit ] }
+case fuel for calls of the host | writes "s"
+  | measured{ 41 0b 41 09 41 %+256 41 %+4096 10 00 1a [3 write{ 41 00 41 05 } ] done 41 %+13315 10 03 [2163 unit ] }
+case fuel for calls of the host, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 0b 41 09 41 %+256 41 %+4096 10 00 1a [3 write{ 41 00 41 05 } ] done 41 %+13315 10 03 [2164 unit ] }
+case fuel for select and constant conditions | writes "s"
+  | measured{ 41 01 04 40 20 00 41 05 6a 21 00 05 20 00 21 01 0b 41 00 04 40 41 05 21 01 05 20 00 20 01 20 00 1b 21 01 0b 20 00 20 01 41 00 1b 21 00 41 05 41 06 20 01 1b 21 00 41 %+13315 10 03 [2165 unit ] }
+case fuel for select and constant conditions, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 01 04 40 20 00 41 05 6a 21 00 05 20 00 21 01 0b 41 00 04 40 41 05 21 01 05 20 00 20 01 20 00 1b 21 01 0b 20 00 20 01 41 00 1b 21 00 41 05 41 06 20 01 1b 21 00 41 %+13315 10 03 [2166 unit ] }
+
+# Conditional branches over 33,000 instructions. For the last two wasmi stops
+# with a panic or repeats the branch for ever, so they are refused. It also
+# crashes in a tail call to the host.
+let far = [33000 unit ]
+case a distant branch ahead | writes "s" | measured{ 20 01 41 07 49 04 40 far 0b }
+case a distant branch after and | writes "s" | measured{ 20 01 20 00 71 04 40 far 0b }
+case a distant branch back | fails function is too long for a conditional branch | measured{ 41 05 21 00 03 40 far 20 00 41 01 6b 22 00 0d 00 0b }
+case a distant branch after and with a constant | fails function is too long for a conditional branch | measured{ 20 01 41 07 71 04 40 far 0b }
+case a tail call to the host | fails tail call to a host function | magic 01 ( 03 void host 60 00 01 7f ) imports 03 ( 02 00 02 ) memory exports
+  0a ( 02 body{ 10 03 1a } body{ 41 00 41 0b 41 00 41 01 12 01 } ) paths

@@ -5,21 +5,6 @@
 //! byte. The same learned projections apply at every position. A fresh set
 //! of shared weights mixes the incoming sum with the old state each round.
 //! Training needs only the desired final byte at the root.
-//!
-//! ```
-//! use makoto_learn::{feature_graph::{Graph, Network}, graph::Layer};
-//! let graph = Graph {
-//!     nodes: vec![vec![4, 1], vec![2, 0]],
-//!     edges: vec![[0, 1]], edge_features: vec![vec![3, 8]], root: 1,
-//! };
-//! let model = Network {
-//!     node_weights: vec![1, 2],
-//!     edge_weights: vec![2, -1],
-//!     layers: vec![Layer { own: 1, incoming: 1, bias: 0 }],
-//! };
-//! // The sender starts at 6. The edge contributes −2 and the root adds 2.
-//! assert_eq!(model.predict(&graph), Some(6));
-//! ```
 use crate::graph::{Layer, MAX_HOPS, MAX_LEN};
 use std::borrow::Cow;
 
@@ -509,6 +494,3 @@ pub fn fit(
     }
     Ok(models)
 }
-
-#[cfg(test)]
-mod tests;

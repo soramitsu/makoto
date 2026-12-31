@@ -1,0 +1,72 @@
+// Only the first construction can call the teacher. Regenerate the
+// entire query sequence from the frozen model on the second pass.
+use oracle::Teacher;
+use model::Model;
+
+pub struct Tape { pub answers: Vec<u64>, pub replay: bool, pub index: usize }
+
+pub fn ask(t: &mut Teacher, log: &mut Tape, frozen: &Model, row: &[u64]) -> Option<i128> uses alloc {
+    if log.replay {
+        if log.index >= log.answers.len() { return None; }
+        let y = model::predict(&frozen,&row)?;
+        if y != log.answers[log.index] { return None; }
+        log.index += 1;
+        return Some(y as i128);
+    }
+    if log.answers.len() >= 65536 || !vec_try_reserve(&mut log.answers,1) { return None; }
+    let value = oracle::query(&mut t,&row)?;
+    if value > model::limit(frozen.output) { return None; }
+    vec_push(&mut log.answers,value);
+    Some(value as i128)
+}
+
+// Isolate one additional coordinate by bisecting the difference between
+// a training row and its projection. Repeat the sweep when new columns
+// can expose effects that previously cancelled each other out.
+pub fn fields(rows: &[u64], labels: &[u64], row: &mut [u64], origin: i128,
+              t: &mut Teacher, log: &mut Tape, frozen: &Model) -> Option<Vec<u8>> uses alloc {
+    let n = row.len();
+    let mut active: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut active,n) { return None; }
+    for j in 0usize..n { vec_push(&mut active,0u8); }
+    let mut count = 0usize;
+    while count < n {
+        let before = count;
+        for i in 0usize..labels.len() {
+            let start = i*n;
+            while count < n {
+                let mut same = true;
+                for j in 0usize..n {
+                    let x = rows[start+j];
+                    row[j] = if active[j] == 0 { 0u64 } else { x };
+                    if row[j] != x { same = false; }
+                }
+                if same { break; }
+                let mut left = origin;
+                if count != 0 {
+                    let observed = ask(&mut t,&mut log,&frozen,&row)?;
+                    left = observed;
+                }
+                if left == labels[i] as i128 { break; }
+                let mut lo = 0usize;
+                let mut hi = n;
+                while hi-lo > 1 {
+                    let mid = lo+(hi-lo)/2;
+                    for j in lo..mid { row[j] = rows[start+j]; }
+                    let y = ask(&mut t,&mut log,&frozen,&row)?;
+                    if y == left { lo = mid; }
+                    else {
+                        for j in lo..mid { if active[j] == 0 { row[j] = 0; } }
+                        hi = mid;
+                    }
+                }
+                if active[lo] != 0 || rows[start+lo] == 0 { return None; }
+                active[lo] = 1;
+                count += 1;
+            }
+        }
+        if count == before { break; }
+    }
+    for j in 0usize..n { row[j] = 0; }
+    Some(active)
+}

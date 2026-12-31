@@ -1,0 +1,147 @@
+// Adapt a linked machine-integer objective to the fixed-width solvers.
+// Coordinates are relative to the box lower bound or the parameter's
+// type minimum. Costs are always relative to the result type minimum.
+use domain::Axis;
+use std::byte_writer::Writer;
+use score::Source;
+
+pub struct Found {
+    pub calls: usize,
+    pub stop: usize,
+    pub value: BigInt,
+    pub index: Option<usize>,
+}
+
+struct Measurements {
+    high: u128,
+    low: u128,
+    best: usize,
+    target: Option<u128>,
+    stop: usize,
+}
+
+// Check the declared types before applying user bounds. A narrow interval
+// on an arbitrary-precision parameter must still use the exact solver.
+pub fn eligible(s: &Source, axes: &[Axis], output: &Axis, resume: &[u8], save: &[u8]) -> bool {
+    if score::guided(&s) || resume.len() != 0 || save.len() != 0 || !output.upper || !output.lower {
+        return false;
+    }
+    for j in 0usize..axes.len() {
+        if !axes[j].upper || !axes[j].lower { return false; }
+    }
+    true
+}
+
+fn offset(a: &Axis, x: BigInt) -> Option<u128> uses alloc {
+    if !saved::within(&a,x) { return None; }
+    Some((x-a.lo) as u128)
+}
+
+fn begin(output: &Axis, target: Option<BigInt>) -> Option<Measurements> uses alloc {
+    let mut ceiling: Option<u128> = None;
+    match target {
+        Some(t) => {
+            let amount = offset(&output,t)?;
+            ceiling = Some(amount);
+        },
+        None => {},
+    }
+    Some(Measurements { low: 0, high: 0, best: 0, target: ceiling, stop: run::ACTIVE })
+}
+
+fn record(m: &mut Measurements, cost: u128, i: usize, budget: usize) {
+    if i == 0 || cost < m.low { m.best = i; m.low = cost; }
+    if cost > m.high { m.high = cost; }
+    let reason = minimize::stop(cost,i+1,budget,m.target);
+    if reason == 1 { m.stop = run::TARGET; }
+    else if reason == 2 { m.stop = run::LOWER_BOUND; }
+    else if reason == 3 { m.stop = run::BUDGET; }
+}
+
+fn finish(m: &Measurements, calls: usize, output: &Axis, index: Option<usize>) -> Option<Found> uses alloc {
+    let stop = if m.stop == run::ACTIVE { run::EXHAUSTED } else { m.stop };
+    Some(Found { calls: calls, stop: stop, value: output.lo+(m.low as BigInt), index: index })
+}
+
+pub fn search(s: &mut Source, bounds: &[Axis], output: &Axis, budget: usize, target: Option<BigInt>,
+              data: &[BigInt], winner: &mut Vec<BigInt>, detailed: bool,
+              out: &mut Writer) -> Option<Found> uses alloc, time, io {
+    let d = bounds.len();
+    if d == 0 || budget == 0 || d > usize::MAX/2 || budget > usize::MAX/d || winner.len() != 0 {
+        return None;
+    }
+    let mut m = begin(&output,target)?;
+    let mut costs: Vec<u128> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut words: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut costs,budget) || !vec_try_reserve(&mut spans,d) || !vec_try_reserve(&mut points,d*budget)
+        || !vec_try_reserve(&mut words,d*2) || !vec_try_reserve(&mut winner,d) { return None; }
+    for j in 0usize..d {
+        vec_push(&mut spans,(bounds[j].hi-bounds[j].lo) as u128);
+        vec_push(&mut words,0u64);
+        vec_push(&mut words,0u64);
+        vec_push(&mut winner,bounds[j].lo);
+    }
+    let mut solver = minimize::new(&spans);
+    for i in 0usize..budget {
+        if !minimize::next(&mut solver,&spans,&points,&costs,&mut words) { break; }
+        for j in 0usize..d {
+            let x = point::get(&words,j);
+            if x > spans[j] { return None; }
+            vec_push(&mut points,x);
+            winner[j] = bounds[j].lo+(x as BigInt);
+        }
+        let prefix = s.prefix;
+        let y = score::observe(&mut s,&bounds,&data,&winner,prefix)?;
+        let cost = offset(&output,y)?;
+        if detailed { model::row(&mut out,i,None,false,&winner,y)?; }
+        vec_push(&mut costs,cost);
+        record(&mut m,cost,i,budget);
+        if m.stop != run::ACTIVE { break; }
+    }
+    if costs.len() == 0 { return None; }
+    for j in 0usize..d { winner[j] = bounds[j].lo+(points[m.best*d+j] as BigInt); }
+    finish(&m,costs.len(),&output,None)
+}
+
+pub fn pool(s: &mut Source, axes: &[Axis], output: &Axis, rows: &[BigInt], d: usize,
+            table: &score::Inputs, budget: usize, target: Option<BigInt>,
+            data: &[BigInt], winner: &mut Vec<BigInt>, detailed: bool,
+            out: &mut Writer) -> Option<Found> uses alloc, time, io {
+    // Reject ragged or mismatched candidates before computing axis offsets.
+    if d == 0 || rows.len() == 0 || rows.len()%d != 0 || (axes.len() != 0 && axes.len() != d)
+        || budget == 0 || winner.len() != 0 { return None; }
+    let mut m = begin(&output,target)?;
+    let mut costs: Vec<u128> = vec_new();
+    let mut features: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut costs,budget) || !vec_try_reserve(&mut features,rows.len()) { return None; }
+    // Encoders already subtract their declared feature minima.
+    for i in 0usize..rows.len() {
+        if axes.len() == 0 {
+            if rows[i] < 0 || rows[i] > (u128::MAX as BigInt) { return None; }
+            vec_push(&mut features,rows[i] as u128);
+        } else {
+            let axis = axes[i%d];
+            let feature = offset(&axis,rows[i])?;
+            vec_push(&mut features,feature);
+        }
+    }
+    let mut solver = fixed_pool::new(&features,d);
+    for i in 0usize..budget {
+        let k = match fixed_pool::next(&mut solver,&features,&costs,m.best,m.high) {
+            Some(index) => index,
+            None => { break; },
+        };
+        let y = score::measure(&mut s,&axes,&data,&rows[k*d..k*d+d],&table,k)?;
+        let cost = offset(&output,y)?;
+        if detailed { model::row(&mut out,i,Some(k),axes.len()==0,&rows[k*d..k*d+d],y)?; }
+        vec_push(&mut costs,cost);
+        record(&mut m,cost,i,budget);
+        if m.stop != run::ACTIVE { break; }
+    }
+    if costs.len() == 0 || !vec_try_reserve(&mut winner,axes.len()) { return None; }
+    let best = solver.indices[m.best];
+    for j in 0usize..axes.len() { vec_push(&mut winner,rows[best*d+j]); }
+    finish(&m,costs.len(),&output,Some(best))
+}

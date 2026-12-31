@@ -1,0 +1,530 @@
+// Prove bounds of integer expressions in the source logic. A missing bound
+// is infinite, and an overflow drops a bound.
+use np_goal::Goal;
+use np_instances::cell_interval;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::pop;
+use np_map::set;
+use np_num::high;
+use np_num::int_value;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use np_num::Num;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_POW2;
+use np_term::F_REPLICATE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+const MAX_DEPTH: usize = 96;
+const FUEL: usize = 110000;
+
+#[derive(Copy)]
+pub struct Bounds { pub low: bool, pub lo: i128, pub high: bool, pub hi: i128 }
+
+fn all() -> Bounds { Bounds { low: false, lo: 0, high: false, hi: 0 } }
+fn exact(n: i128) -> Bounds { Bounds { low: true, lo: n, high: true, hi: n } }
+fn both(a: i128, b: i128) -> Bounds { Bounds { low: true, lo: a, high: true, hi: b } }
+fn least(a: i128, b: i128) -> i128 { if a < b { a } else { b } }
+fn most(a: i128, b: i128) -> i128 { if a > b { a } else { b } }
+fn is_exact(a: Bounds, n: i128) -> bool { a.low && a.high && a.lo == n && a.hi == n }
+fn from_zero(a: Bounds) -> bool { a.low && a.lo >= 0 }
+
+fn intersect(a: Bounds, b: Bounds) -> Bounds {
+    let lo = if a.low && b.low { most(a.lo,b.lo) } else if a.low { a.lo } else { b.lo };
+    let hi = if a.high && b.high { least(a.hi,b.hi) } else if a.high { a.hi } else { b.hi };
+    Bounds { low: a.low || b.low, lo: lo, high: a.high || b.high, hi: hi }
+}
+fn negate(a: Bounds) -> Bounds {
+    let lo = np_num::neg(a.hi);
+    let hi = np_num::neg(a.lo);
+    Bounds { low: a.high && lo.good, lo: lo.v, high: a.low && hi.good, hi: hi.v }
+}
+fn sum(a: Bounds, b: Bounds) -> Bounds {
+    let lo = np_num::add(a.lo,b.lo);
+    let hi = np_num::add(a.hi,b.hi);
+    Bounds { low: a.low && b.low && lo.good, lo: lo.v, high: a.high && b.high && hi.good, hi: hi.v }
+}
+fn product(a: Bounds, b: Bounds) -> Bounds {
+    if is_exact(a,0) || is_exact(b,0) { return exact(0); }
+    if a.low && a.high && b.low && b.high {
+        let p = np_num::mul(a.lo,b.lo);
+        let q = np_num::mul(a.lo,b.hi);
+        let r = np_num::mul(a.hi,b.lo);
+        let s = np_num::mul(a.hi,b.hi);
+        if p.good && q.good && r.good && s.good {
+            return both(least(least(p.v,q.v),least(r.v,s.v)),most(most(p.v,q.v),most(r.v,s.v)));
+        }
+    }
+    if !from_zero(a) || !from_zero(b) { return all(); }
+    let lo = np_num::mul(a.lo,b.lo);
+    Bounds { low: true, lo: if lo.good { lo.v } else { 0i128 }, high: false, hi: 0 }
+}
+fn hull(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { low: a.low && b.low, lo: least(a.lo,b.lo), high: a.high && b.high, hi: most(a.hi,b.hi) }
+}
+
+struct Range {
+    // From a term, or from a pair of a list and an index, to a row of
+    // `cells` plus one. Index zero stands for the length of the list.
+    known: Table,
+    cells: Vec<u64>,
+    // From a list to its first rule and its last rule. A rule holds the next
+    // one, 1 if it holds below a literal, that literal and the interval.
+    first: Table,
+    last: Table,
+    rules: Vec<u64>,
+    aliases: Table,
+    facts: Table,
+    // Pairs of a term and a list with a longer length.
+    strict: Table,
+    fuel: usize,
+}
+
+const ROW: usize = 6;
+fn put(v: &mut Vec<u64>, b: Bounds) uses alloc {
+    push(&mut v,if b.low { 1u64 } else { 0u64 });
+    push(&mut v,low(b.lo));
+    push(&mut v,high(b.lo));
+    push(&mut v,if b.high { 1u64 } else { 0u64 });
+    push(&mut v,low(b.hi));
+    push(&mut v,high(b.hi));
+}
+fn bounds_at(v: &[u64], i: usize) -> Bounds { Bounds { low: v[i] == 1, lo: join(v[i+1],v[i+2]), high: v[i+3] == 1, hi: join(v[i+4],v[i+5]) } }
+
+fn known(r: &Range, key: u64) -> Bounds {
+    let at = get(&r.known,key) as usize;
+    if at == 0 { return all(); }
+    bounds_at(&r.cells,ROW*(at-1))
+}
+fn restrict(r: &mut Range, key: u64, b: Bounds) uses alloc {
+    let at = get(&r.known,key) as usize;
+    if at == 0 {
+        put(&mut r.cells,b);
+        set(&mut r.known,key,(r.cells.len()/ROW) as u64);
+        return;
+    }
+    let from = ROW*(at-1);
+    let c = intersect(bounds_at(&r.cells,from),b);
+    let mut row: Vec<u64> = vec_new();
+    put(&mut row,c);
+    for i in 0usize..ROW { r.cells[from+i] = row[i]; }
+}
+
+// Lengths and reads have the key of their list and index.
+fn key(a: u64, t: &Terms) -> u64 {
+    if applies(&t,a,1) == F_LEN { return pair(arg(&t,a,1),0); }
+    if applies(&t,a,2) == F_GET { return pair(arg(&t,a,1),arg(&t,a,2)); }
+    a
+}
+
+fn quotient(n: i128, k: i128) -> i128 {
+    let q = (magnitude(n)/magnitude(k)) as% i128;
+    if n < 0 { 0i128 -% q } else { q }
+}
+fn power(n: i128) -> Num {
+    if n > 126 { return np_num::none(); }
+    if n <= 0 { return np_num::some(1); }
+    np_num::some(np_words::two_to(n as u64))
+}
+// The number of bits of a value that is not negative.
+fn size(v: i128) -> u64 {
+    let mut n = 0u64;
+    let mut m = v as% u128;
+    while m > 0 { m = m >> 1; n += 1; }
+    n
+}
+
+fn word(r: &mut Range, a: u64, f: u64, depth: usize, t: &Terms) -> Bounds uses alloc {
+    if kind(&t,arg(&t,a,1)) != NAT { return all(); }
+    let sign = kind(&t,arg(&t,a,2));
+    let width = np_num::value(&t,arg(&t,a,1));
+    if !width.good || width.v < 1 || width.v > 64 || (sign != BTRUE && sign != BFALSE) { return all(); }
+    let signed = sign == BTRUE;
+    let w = width.v as u64;
+    let mut top = np_words::greatest(w,signed);
+    if !signed && f != F_BXOR {
+        let x = bounds(&mut r,arg(&t,a,3),depth,&t);
+        let y = bounds(&mut r,arg(&t,a,4),depth,&t);
+        if f == F_BAND {
+            // An intersection is at most each operand that is not negative.
+            if from_zero(x) && x.high { top = least(top,x.hi); }
+            if from_zero(y) && y.high { top = least(top,y.hi); }
+        } else if from_zero(x) && from_zero(y) && x.high && y.high {
+            // Neither operand has a bit above the highest one of the bounds.
+            let hi = most(x.hi,y.hi);
+            if hi >= 0 { let n = size(hi); if n < 127 { top = least(top,np_words::two_to(n)-1); } }
+        }
+    }
+    both(np_words::least(w,signed),top)
+}
+
+fn bounds(r: &mut Range, a: u64, depth: usize, t: &Terms) -> Bounds uses alloc {
+    if r.fuel == 0 || depth >= MAX_DEPTH { return all(); }
+    r.fuel -= 1;
+    let next = depth+1;
+    let k = kind(&t,a);
+    let mut out = all();
+    if k == INT { let n = int_value(&t,a); if n.good { out = exact(n.v); } }
+    else if k == NEG { let x = bounds(&mut r,arg(&t,a,0),next,&t); out = negate(x); }
+    else if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = bounds(&mut r,left(&t,a),next,&t);
+        let y = bounds(&mut r,right(&t,a),next,&t);
+        if op == ADD { out = sum(x,y); }
+        else if op == SUB { out = sum(x,negate(y)); }
+        else if op == MUL { out = product(x,y); }
+        else if op == MOD && y.low && y.lo > 0 { let n = np_num::sub(y.hi,1); out = Bounds { low: true, lo: 0, high: y.high && n.good, hi: n.v }; }
+        else if op == DIV && from_zero(x) && y.low && y.lo >= 1 { out = Bounds { low: true, lo: 0, high: x.high, hi: quotient(x.hi,y.lo) }; }
+    }
+    else if choice(k) != NO_SLOT {
+        let from = choice(k);
+        let integral = k != CITE || kind(&t,arg(&t,a,0)) == INT_C;
+        if integral {
+            let x = bounds(&mut r,arg(&t,a,from+1),next,&t);
+            let y = bounds(&mut r,arg(&t,a,from+2),next,&t);
+            out = hull(x,y);
+        }
+    }
+    else if k == APP {
+        let n = count(&t,a)-1;
+        let f = applies(&t,a,n);
+        if n == 4 && (f == F_BOR || f == F_BAND || f == F_BXOR) { out = word(&mut r,a,f,next,&t); }
+        else if n == 1 && f == F_POW2 {
+            let x = bounds(&mut r,arg(&t,a,1),next,&t);
+            let lo = power(x.lo);
+            let hi = power(x.hi);
+            out = Bounds { low: true, lo: if x.low && lo.good { lo.v } else { 1i128 }, high: x.high && hi.good, hi: hi.v };
+        }
+        else if n == 1 && f == F_LEN { out = list(&mut r,arg(&t,a,1),0,next,&t); }
+        else if n == 2 && f == F_GET { out = list(&mut r,arg(&t,a,1),arg(&t,a,2),next,&t); }
+    }
+    let at = get(&r.known,key(a,&t)) as usize;
+    if at != 0 { out = intersect(out,bounds_at(&r.cells,ROW*(at-1))); }
+    out
+}
+
+// Follow the equalities of variables with their definitions and the fields
+// of record literals. Zero is a term without a value here.
+fn resolve(r: &Range, a: u64, depth: usize, t: &Terms) -> u64 {
+    if depth >= 24 { return 0; }
+    if kind(&t,a) == VAR {
+        let v = get(&r.aliases,arg(&t,a,0));
+        return if v == 0 { a } else { resolve(&r,v,depth+1,&t) };
+    }
+    if kind(&t,a) != PROJ { return a; }
+    let base = arg(&t,a,0);
+    let mut record = resolve(&r,base,depth+1,&t);
+    if record == 0 { record = base; }
+    if kind(&t,record) != STRUCT { return 0; }
+    let mut value = 0u64;
+    let mut i = 1usize;
+    while i+1 < count(&t,record) {
+        if arg(&t,record,i) == arg(&t,a,1) { if value != 0 { return 0; } value = arg(&t,record,i+1); }
+        i += 2;
+    }
+    if value == 0 { return 0; }
+    let v = resolve(&r,value,depth+1,&t);
+    if v != 0 { v } else { value }
+}
+
+fn list_call(r: &mut Range, s: u64, i: u64, depth: usize, t: &Terms) -> Bounds uses alloc {
+    if applies(&t,s,3) == F_UPDATE {
+        // An update keeps the length. A read is the read of the base or the
+        // written value, at any index.
+        let before = list(&mut r,arg(&t,s,1),i,depth,&t);
+        if i == 0 { return before; }
+        let v = bounds(&mut r,arg(&t,s,3),depth,&t);
+        return hull(before,v);
+    }
+    if applies(&t,s,2) != F_REPLICATE { return all(); }
+    if kind(&t,arg(&t,s,1)) != NAT { return all(); }
+    let n = np_num::value(&t,arg(&t,s,1));
+    if i == 0 { return if n.good { exact(n.v) } else { all() }; }
+    let at = bounds(&mut r,i,depth,&t);
+    let v = bounds(&mut r,arg(&t,s,2),depth,&t);
+    if from_zero(at) && at.high && n.good && at.hi < n.v { return v; }
+    hull(v,exact(0))
+}
+
+fn clamp(v: i128, n: i128) -> usize {
+    if v < 0 { return 0; }
+    if v > n { return n as usize; }
+    v as usize
+}
+
+fn literal(r: &mut Range, s: u64, i: u64, depth: usize, t: &Terms) -> Bounds uses alloc {
+    let n = (count(&t,s)-1) as i128;
+    if i == 0 { return exact(n); }
+    if kind(&t,arg(&t,s,0)) != INT_C || n == 0 { return all(); }
+    let at = bounds(&mut r,i,depth,&t);
+    let from = if at.low { clamp(at.lo,n) } else { 0usize };
+    let after = np_num::add(at.hi,1);
+    let end = if at.high && after.good { clamp(after.v,n) } else { n as usize };
+    // The first value is zero if the index can be outside.
+    let mut some = !at.low || at.lo < 0 || !at.high || at.hi >= n;
+    let mut out = if some { exact(0) } else { all() };
+    if from <= end {
+        for j in from..end {
+            let b = bounds(&mut r,arg(&t,s,j+1),depth,&t);
+            if some { out = hull(out,b); } else { out = b; }
+            some = true;
+        }
+    }
+    out
+}
+
+// The bounds of the length of a list, or of its element at an index.
+fn list(r: &mut Range, s: u64, i: u64, depth: usize, t: &Terms) -> Bounds uses alloc {
+    if r.fuel == 0 || depth >= MAX_DEPTH { return all(); }
+    r.fuel -= 1;
+    let next = depth+1;
+    let v = resolve(&r,s,0,&t);
+    let k = kind(&t,s);
+    let mut out = all();
+    if v != 0 && v != s { out = list(&mut r,v,i,next,&t); }
+    else if choice(k) != NO_SLOT {
+        let from = choice(k);
+        let lists = k != CITE || kind(&t,arg(&t,s,0)) == LIST_C;
+        if lists {
+            let x = list(&mut r,arg(&t,s,from+1),i,next,&t);
+            let y = list(&mut r,arg(&t,s,from+2),i,next,&t);
+            out = hull(x,y);
+        }
+    }
+    else if k == APP { out = list_call(&mut r,s,i,next,&t); }
+    else if k == LIST { out = literal(&mut r,s,i,next,&t); }
+    if i == 0 { out = intersect(out,Bounds { low: true, lo: 0, high: false, hi: 0 }); }
+    else if get(&r.first,s) != 0 { out = elements(&mut r,s,i,out,next,&t); }
+    let at = get(&r.known,pair(s,i)) as usize;
+    if at != 0 { out = intersect(out,bounds_at(&r.cells,ROW*(at-1))); }
+    out
+}
+
+const RULE: usize = 10;
+fn elements(r: &mut Range, s: u64, i: u64, before: Bounds, depth: usize, t: &Terms) -> Bounds uses alloc {
+    let index = bounds(&mut r,i,depth,&t);
+    let length = list(&mut r,s,0,depth,&t);
+    let mut out = before;
+    let mut at = get(&r.first,s) as usize;
+    while at != 0 && r.fuel > 0 {
+        r.fuel -= 1;
+        let from = RULE*(at-1);
+        let below = r.rules[from+1] == 1;
+        let n = join(r.rules[from+2],r.rules[from+3]);
+        let interval = bounds_at(&r.rules,from+4);
+        at = r.rules[from] as usize;
+        let mut within = from_zero(index);
+        if below { within = within && index.high && index.hi < n; }
+        else { within = within && (get(&r.strict,pair(i,s)) != 0 || (index.high && length.low && index.hi < length.lo)); }
+        if within { out = intersect(out,interval); }
+        else if !below || (length.high && length.hi <= n) { out = intersect(out,hull(interval,exact(0))); }
+    }
+    out
+}
+
+fn learn(r: &mut Range, a: u64, t: &Terms) uses alloc {
+    let negative = kind(&t,a) == NOT;
+    let f = if negative { arg(&t,a,0) } else { a };
+    if kind(&t,f) != INFIX { return; }
+    let mut op = arg(&t,f,0);
+    if negative { if op != NE { return; } op = EQ; }
+    if op != LE && op != LT && op != EQ && op != GE && op != GT { return; }
+    let swapped = op == GE || op == GT;
+    let x = if swapped { right(&t,f) } else { left(&t,f) };
+    let y = if swapped { left(&t,f) } else { right(&t,f) };
+    let delta = if op == LT || op == GT { 1i128 } else { 0i128 };
+    let u = bounds(&mut r,x,0,&t);
+    let v = bounds(&mut r,y,0,&t);
+    let hi = np_num::sub(v.hi,delta);
+    let lo = np_num::add(u.lo,delta);
+    restrict(&mut r,key(x,&t),Bounds { low: op == EQ && v.low, lo: v.lo, high: v.high && hi.good, hi: hi.v });
+    restrict(&mut r,key(y,&t),Bounds { low: u.low && lo.good, lo: lo.v, high: op == EQ && u.high, hi: u.hi });
+}
+
+fn proves(r: &mut Range, a: u64, depth: usize, t: &Terms) -> bool uses alloc {
+    if r.fuel == 0 || depth >= MAX_DEPTH { return false; }
+    r.fuel -= 1;
+    if kind(&t,a) == TRUE || get(&r.facts,a) != 0 { return true; }
+    if kind(&t,a) != INFIX { return false; }
+    let op = arg(&t,a,0);
+    let l = left(&t,a);
+    let m = right(&t,a);
+    if op == AND || op == OR {
+        let first = proves(&mut r,l,depth+1,&t);
+        if first == (op == OR) { return first; }
+        return proves(&mut r,m,depth+1,&t);
+    }
+    if l == m { return op == LE || op == GE || op == EQ || op == IFF || op == IMP; }
+    let x = bounds(&mut r,l,depth+1,&t);
+    let y = bounds(&mut r,m,depth+1,&t);
+    let xy = x.high && y.low;
+    let yx = y.high && x.low;
+    if op == LE { return xy && x.hi <= y.lo; }
+    if op == LT { return xy && x.hi < y.lo; }
+    if op == GE { return yx && y.hi <= x.lo; }
+    if op == GT { return yx && y.hi < x.lo; }
+    if op == EQ { return x.low && x.high && x.lo == x.hi && is_exact(y,x.lo); }
+    op == NE && ((xy && x.hi < y.lo) || (yx && y.hi < x.lo))
+}
+
+// The invariant (forall i, 0 <= i -> i < n -> lo <= s[i] and s[i] <= hi) for
+// a goal variable or a projection of one. The end is its length or a literal.
+fn element_rule(r: &mut Range, a: u64, t: &Terms) uses alloc {
+    if kind(&t,a) != FORALL { return; }
+    if kind(&t,arg(&t,a,1)) != INT_C { return; }
+    let b = arg(&t,a,0);
+    let c = cell_interval(b,arg(&t,a,2),&t);
+    if c.list == 0 { return; }
+    let mut base = c.list;
+    let mut steps = 0usize;
+    while kind(&t,base) == PROJ { if steps == 32 { return; } steps += 1; base = arg(&t,base,0); }
+    if kind(&t,base) != VAR { return; }
+    if arg(&t,base,0) == b { return; }
+    let below = kind(&t,c.end) == INT;
+    let n = if below { int_value(&t,c.end) } else { np_num::some(0) };
+    if !n.good { return; }
+    if !below { if applies(&t,c.end,1) != F_LEN { return; } if arg(&t,c.end,1) != c.list { return; } }
+    push(&mut r.rules,0);
+    push(&mut r.rules,if below { 1u64 } else { 0u64 });
+    push(&mut r.rules,low(n.v));
+    push(&mut r.rules,high(n.v));
+    put(&mut r.rules,both(c.lo,c.hi));
+    let at = (r.rules.len()/RULE) as u64;
+    let before = get(&r.last,c.list) as usize;
+    if before == 0 { set(&mut r.first,c.list,at); } else { r.rules[RULE*(before-1)] = at; }
+    set(&mut r.last,c.list,at);
+}
+
+fn new_range() -> Range uses alloc {
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let d = new_table();
+    let e = new_table();
+    let f = new_table();
+    let r = Range { known: a, cells: vec_new(), first: b, last: c, rules: vec_new(), aliases: d, facts: e, strict: f, fuel: FUEL };
+    r
+}
+
+fn alias(r: &mut Range, x: u64, value: u64, t: &Terms) uses alloc {
+    let id = arg(&t,x,0);
+    if get(&r.aliases,id) == 0 { set(&mut r.aliases,id,value); }
+}
+
+const COLLECTED: u64 = 0;
+const TOO_LARGE: u64 = 1;
+// The context holds False.
+const ABSURD: u64 = 2;
+
+fn collect(r: &mut Range, g: &Goal, facts: &mut Vec<u64>, t: &Terms) -> u64 uses alloc {
+    let mut pending = np_goal::duplicate(&g.hyps);
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        if facts.len()+pending.len() > 4096 { return TOO_LARGE; }
+        if kind(&t,a) == FALSE { return ABSURD; }
+        if is_op(&t,a,AND) { push(&mut pending,left(&t,a)); push(&mut pending,right(&t,a)); continue; }
+        push(&mut facts,a);
+        set(&mut r.facts,a,1);
+        if is_op(&t,a,EQ) {
+            let x = left(&t,a);
+            let y = right(&t,a);
+            let first = kind(&t,x) == VAR;
+            let second = kind(&t,y) == VAR;
+            // Of two variables the later one gets the value.
+            if first && second && x != y { if arg(&t,x,0) > arg(&t,y,0) { alias(&mut r,x,y,&t); } else { alias(&mut r,y,x,&t); } }
+            else if first { alias(&mut r,x,y,&t); }
+            else if second { alias(&mut r,y,x,&t); }
+        }
+        if is_op(&t,a,LT) { if applies(&t,right(&t,a),1) == F_LEN { set(&mut r.strict,pair(left(&t,a),arg(&t,right(&t,a),1)),1); } }
+        if is_op(&t,a,GT) { if applies(&t,left(&t,a),1) == F_LEN { set(&mut r.strict,pair(right(&t,a),arg(&t,left(&t,a),1)),1); } }
+        element_rule(&mut r,a,&t);
+    }
+    COLLECTED
+}
+
+fn learn_all(r: &mut Range, facts: &[u64], t: &Terms) uses alloc {
+    let mut i = facts.len();
+    while i > 0 { i -= 1; learn(&mut r,facts[i],&t); }
+}
+
+// Finite bounds of every term as two numbers each, or no answer.
+pub fn argument_box(g: &Goal, terms: &[u64], t: &Terms, out: &mut Vec<u64>) -> bool uses alloc {
+    let mut r = new_range();
+    let mut facts: Vec<u64> = vec_new();
+    if collect(&mut r,&g,&mut facts,&t) != COLLECTED { return false; }
+    for i in 0usize..3 { learn_all(&mut r,&facts,&t); }
+    for i in 0usize..terms.len() {
+        let b = bounds(&mut r,terms[i],0,&t);
+        if !b.low || !b.high || b.lo > b.hi { return false; }
+        push(&mut out,low(b.lo));
+        push(&mut out,high(b.lo));
+        push(&mut out,low(b.hi));
+        push(&mut out,high(b.hi));
+    }
+    true
+}
+
+// Whether the bounds that follow from the premises give the claim.
+pub fn establish(g: &Goal, t: &Terms) -> bool uses alloc {
+    let mut r = new_range();
+    let mut facts: Vec<u64> = vec_new();
+    let state = collect(&mut r,&g,&mut facts,&t);
+    if state != COLLECTED { return state == ABSURD; }
+    for i in 0usize..3 {
+        learn_all(&mut r,&facts,&t);
+        if proves(&mut r,g.claim,0,&t) { return true; }
+    }
+    false
+}

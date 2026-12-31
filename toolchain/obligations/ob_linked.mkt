@@ -1,0 +1,439 @@
+// Countdown along a recursive record. The emitted definition carries its
+// own termination script when the source and the generated terms both have
+// the one accepted form. Any other definition keeps the general tactic.
+use core_ids::BINDER_ID;
+use core_ids::BINDER_RANGE;
+use core_ids::BINDER_TY;
+use core_ids::FIELDDEF_TY;
+use core_ids::INTTY_U64;
+use core_ids::LOCALDECL_TY;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_PRED;
+use core_ids::SPECARM_BODY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_SELFVALUE;
+use core_ids::SPECMATCH_0;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TY_BOX;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_STRUCT;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_render::new_env;
+use ob_render::spec_fn_term;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CDITE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT_C;
+use ob_term::LET;
+use ob_term::NAMED_C;
+use ob_term::OPTION_C;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::children;
+use ob_term::count;
+use ob_term::is_true;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::num;
+use ob_term::proj;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::var;
+use ob_world::Pair;
+use ob_world::World;
+use ob_world::field_name;
+use ob_world::spec_fn;
+
+pub struct Linked {
+    pub found: bool,
+    // The applied measure function and the termination component.
+    pub measure: u64,
+    pub component: u64,
+    // Field names, with their prefix.
+    pub tail: u64,
+    pub depth: u64,
+    // Whether the premise about links is the second half of the domain.
+    pub second: bool,
+    // Projections from the link premise to the bound on the depth.
+    pub bound: Vec<u8>,
+}
+
+fn missing() -> Linked uses alloc {
+    let mut l = Linked { found: false, measure: 0, component: 0, tail: 0, depth: 0, second: false, bound: vec_new() };
+    l
+}
+
+struct Budget { left: usize }
+const MAX_NODES: usize = 32768;
+const MAX_DEPTH: usize = 128;
+
+fn spec_tag(p: &Image, e: u64) -> u64 { tag(&p,get(&p,e,SPEC_KIND)) }
+fn spec_value(p: &Image, e: u64) -> u64 { payload(&p,get(&p,e,SPEC_KIND)) }
+fn is_local(p: &Image, e: u64, id: u64) -> bool { spec_tag(&p,e) == SPECKIND_LOCAL && spec_value(&p,e) == id }
+fn is_bound(p: &Image, e: u64, id: u64) -> bool { spec_tag(&p,e) == SPECKIND_BOUND && spec_value(&p,e) == id }
+fn is_math(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_MATHINT }
+fn is_number(p: &Image, e: u64, n: &[u8]) -> bool {
+    if !is_math(&p,get(&p,e,SPEC_TY)) || spec_tag(&p,e) != SPECKIND_INT { return false; }
+    let i = spec_value(&p,e) as usize;
+    std::bytes::equal(&p.bytes[p.starts[i]..p.starts[i+1]],&n)
+}
+fn same_name(p: &Image, a: u64, b: u64) -> bool {
+    get(&p,a,QNAME_MODULE) == get(&p,b,QNAME_MODULE) && get(&p,a,QNAME_NAME) == get(&p,b,QNAME_NAME)
+}
+
+// The lifted u64 field: its record expression and index.
+fn lifted_field(p: &Image, e: u64) -> Option<Pair> {
+    if spec_tag(&p,e) != SPECKIND_LIFT || !is_math(&p,get(&p,e,SPEC_TY)) { return None; }
+    let x = spec_value(&p,e);
+    if spec_tag(&p,x) != SPECKIND_FIELD || !core_types::is_int(&p,get(&p,x,SPEC_TY),INTTY_U64) { return None; }
+    let v = spec_value(&p,x);
+    let out = Pair { a: get(&p,v,SPECFIELD_0), b: get(&p,v,SPECFIELD_1) };
+    Some(out)
+}
+
+fn accumulator(p: &Image, own: u64, first: u64, e: u64, node: u64, b: &mut Budget, depth: usize, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 || depth > MAX_DEPTH || b.left == 0 { return false; }
+    b.left -= 1;
+    let k = spec_tag(&p,e);
+    let v = spec_value(&p,e);
+    if k == SPECKIND_LOCAL { return v == first; }
+    if k == SPECKIND_FIELD { return is_bound(&p,get(&p,v,SPECFIELD_0),node); }
+    if k != SPECKIND_CALL { return false; }
+    let fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+    let id = get(&p,v,SPECCALL_0);
+    let args = get(&p,v,SPECCALL_1);
+    if id >= len(&p,fns) as u64 { return false; }
+    let callee = item(&p,fns,id as usize);
+    if same_name(&p,get(&p,callee,SPECFN_NAME),get(&p,own,SPECFN_NAME)) { return false; }
+    if len(&p,args) != len(&p,get(&p,callee,SPECFN_PARAMS)) { return false; }
+    for i in 0usize..len(&p,args) {
+        if !accumulator(&p,own,first,item(&p,args,i),node,&mut b,depth+1,fuel-1) { return false; }
+    }
+    true
+}
+
+// The binder of a `Some(x)` pattern without a range, or 0.
+fn some_binder(p: &Image, arm: u64, ty: u64) -> u64 {
+    let pat = get(&p,arm,SPECARM_PATTERN);
+    if tag(&p,pat) != SPECPATTERN_SOME || payload(&p,pat) == 0 { return 0; }
+    let b = payload(&p,pat)-1;
+    if get(&p,b,BINDER_RANGE) != 0 || !core_types::same_type(&p,get(&p,b,BINDER_TY),ty) { return 0; }
+    b
+}
+fn is_none(p: &Image, arm: u64) -> bool { tag(&p,get(&p,arm,SPECARM_PATTERN)) == SPECPATTERN_NONE }
+
+#[derive(Copy)]
+struct Source { helper: u64, record: u64, tail: u64, depth: u64 }
+
+fn source(p: &Image, f: u64) -> Option<Source> {
+    let ps = get(&p,f,SPECFN_PARAMS);
+    let steps = get(&p,f,SPECFN_DECREASES);
+    let fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+    let locals = get(&p,f,SPECFN_LOCALS);
+    if len(&p,ps) != 2 || len(&p,steps) != 1 { return None; }
+    let acc = item(&p,ps,0);
+    let history = item(&p,ps,1);
+    let m = item(&p,steps,0);
+    if spec_tag(&p,m) != SPECKIND_CALL { return None; }
+    let id = get(&p,spec_value(&p,m),SPECCALL_0);
+    let args = get(&p,spec_value(&p,m),SPECCALL_1);
+    if len(&p,args) != 1 { return None; }
+    let ret = get(&p,f,SPECFN_RET);
+    if get(&p,f,SPECFN_RECURSIVE) == 0 || len(&p,get(&p,f,SPECFN_REQUIRES)) > 0 || acc == history
+        || !is_math(&p,get(&p,m,SPEC_TY)) || (!is_math(&p,ret) && tag(&p,ret) != TY_MATHMAP) { return None; }
+    if acc >= len(&p,locals) as u64 || history >= len(&p,locals) as u64 { return None; }
+    if !core_types::same_type(&p,get(&p,item(&p,locals,acc as usize),LOCALDECL_TY),ret) { return None; }
+    if !is_local(&p,item(&p,args,0),history) { return None; }
+    let input = get(&p,item(&p,locals,history as usize),LOCALDECL_TY);
+    if tag(&p,input) != TY_OPTION { return None; }
+    let boxed = payload(&p,input);
+    if tag(&p,boxed) != TY_BOX || tag(&p,payload(&p,boxed)) != TY_REFINED { return None; }
+    let r = core_types::type_def(&p,payload(&p,payload(&p,boxed)));
+    if tag(&p,r) != TYPEDEF_REFINE { return None; }
+    let refinement = payload(&p,r);
+    let inner = get(&p,refinement,REFINEDEF_BASE);
+    if tag(&p,inner) != TY_STRUCT { return None; }
+    let sid = payload(&p,inner);
+    let fields = get(&p,payload(&p,core_types::type_def(&p,sid)),STRUCTDEF_FIELDS);
+
+    if id >= len(&p,fns) as u64 { return None; }
+    let helper = item(&p,fns,id as usize);
+    let us = get(&p,helper,SPECFN_PARAMS);
+    let ul = get(&p,helper,SPECFN_LOCALS);
+    if len(&p,us) != 1 { return None; }
+    let u = item(&p,us,0);
+    if get(&p,helper,SPECFN_RECURSIVE) == 1 || same_name(&p,get(&p,helper,SPECFN_NAME),get(&p,f,SPECFN_NAME))
+        || len(&p,get(&p,helper,SPECFN_REQUIRES)) > 0 || len(&p,get(&p,helper,SPECFN_DECREASES)) > 0
+        || !is_math(&p,get(&p,helper,SPECFN_RET)) || u >= len(&p,ul) as u64 { return None; }
+    if !core_types::same_type(&p,get(&p,item(&p,ul,u as usize),LOCALDECL_TY),input) { return None; }
+    let hb = get(&p,helper,SPECFN_BODY);
+    if spec_tag(&p,hb) != SPECKIND_MATCH { return None; }
+    let hm = spec_value(&p,hb);
+    let ha = get(&p,hm,SPECMATCH_1);
+    if len(&p,ha) != 2 { return None; }
+    let n = some_binder(&p,item(&p,ha,0),boxed);
+    if n == 0 { return None; }
+    let sum = get(&p,item(&p,ha,0),SPECARM_BODY);
+    if spec_tag(&p,sum) != SPECKIND_BINARY { return None; }
+    let sv = spec_value(&p,sum);
+    if get(&p,sv,SPECBINARY_0) != SPECBINOP_ADD { return None; }
+    let owner = lifted_field(&p,get(&p,sv,SPECBINARY_1))?;
+    if !is_local(&p,get(&p,hm,SPECMATCH_0),u) || !is_bound(&p,owner.a,get(&p,n,BINDER_ID))
+        || !is_number(&p,get(&p,sv,SPECBINARY_2),b"1") || !is_none(&p,item(&p,ha,1))
+        || !is_number(&p,get(&p,item(&p,ha,1),SPECARM_BODY),b"0") || owner.b >= len(&p,fields) as u64 { return None; }
+    if !core_types::is_int(&p,get(&p,item(&p,fields,owner.b as usize),FIELDDEF_TY),INTTY_U64) { return None; }
+
+    let pred = get(&p,refinement,REFINEDEF_PRED);
+    if spec_tag(&p,pred) != SPECKIND_MATCH { return None; }
+    let pm = spec_value(&p,pred);
+    let link = get(&p,pm,SPECMATCH_0);
+    let pa = get(&p,pm,SPECMATCH_1);
+    if spec_tag(&p,link) != SPECKIND_FIELD || len(&p,pa) != 2 { return None; }
+    let tail = get(&p,spec_value(&p,link),SPECFIELD_1);
+    let child = some_binder(&p,item(&p,pa,0),boxed);
+    if child == 0 || tail >= len(&p,fields) as u64 { return None; }
+    let less = get(&p,item(&p,pa,0),SPECARM_BODY);
+    if spec_tag(&p,less) != SPECKIND_BINARY || get(&p,spec_value(&p,less),SPECBINARY_0) != SPECBINOP_LT { return None; }
+    let lo = lifted_field(&p,get(&p,spec_value(&p,less),SPECBINARY_1))?;
+    let hi = lifted_field(&p,get(&p,spec_value(&p,less),SPECBINARY_2))?;
+    let other = get(&p,item(&p,pa,1),SPECARM_BODY);
+    if spec_tag(&p,get(&p,spec_value(&p,link),SPECFIELD_0)) != SPECKIND_SELFVALUE
+        || !core_types::same_type(&p,get(&p,item(&p,fields,tail as usize),FIELDDEF_TY),input)
+        || !is_bound(&p,lo.a,get(&p,child,BINDER_ID)) || spec_tag(&p,hi.a) != SPECKIND_SELFVALUE
+        || lo.b != owner.b || hi.b != owner.b || !is_none(&p,item(&p,pa,1))
+        || spec_tag(&p,other) != SPECKIND_BOOL || spec_value(&p,other) != 1 { return None; }
+
+    let body = get(&p,f,SPECFN_BODY);
+    if spec_tag(&p,body) != SPECKIND_MATCH { return None; }
+    let bm = spec_value(&p,body);
+    let ba = get(&p,bm,SPECMATCH_1);
+    if len(&p,ba) != 2 { return None; }
+    let node = some_binder(&p,item(&p,ba,1),boxed);
+    let call = get(&p,item(&p,ba,1),SPECARM_BODY);
+    if node == 0 || spec_tag(&p,call) != SPECKIND_CALL { return None; }
+    let recur = get(&p,spec_value(&p,call),SPECCALL_0);
+    let next = get(&p,spec_value(&p,call),SPECCALL_1);
+    if len(&p,next) != 2 || recur >= len(&p,fns) as u64 { return None; }
+    let step = item(&p,next,1);
+    if spec_tag(&p,step) != SPECKIND_FIELD { return None; }
+    if !is_local(&p,get(&p,bm,SPECMATCH_0),history) || !is_none(&p,item(&p,ba,0))
+        || !is_local(&p,get(&p,item(&p,ba,0),SPECARM_BODY),acc)
+        || !is_bound(&p,get(&p,spec_value(&p,step),SPECFIELD_0),get(&p,node,BINDER_ID))
+        || !same_name(&p,get(&p,item(&p,fns,recur as usize),SPECFN_NAME),get(&p,f,SPECFN_NAME))
+        || get(&p,spec_value(&p,step),SPECFIELD_1) != tail || !core_types::same_type(&p,get(&p,step,SPEC_TY),input) { return None; }
+    let mut b = Budget { left: MAX_NODES };
+    if !accumulator(&p,f,acc,item(&p,next,0),get(&p,node,BINDER_ID),&mut b,0,256) { return None; }
+    let out = Source { helper: id, record: sid, tail: tail, depth: owner.b };
+    Some(out)
+}
+
+// Occurrences of spec functions. `own` selects one function, 0 any.
+fn calls(t: &Terms, a: u64, own: u64, b: &mut Budget, depth: usize, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 || depth > MAX_DEPTH || b.left == 0 { return None; }
+    b.left -= 1;
+    if kind(&t,a) == ob_term::SPECFN {
+        if own == 0 || own == a { return Some(1); }
+        return Some(0);
+    }
+    let mut xs: Vec<u64> = vec_new();
+    children(&t,a,&mut xs);
+    let mut n = 0u64;
+    for i in 0usize..xs.len() {
+        let m = calls(&t,xs[i],own,&mut b,depth+1,fuel-1)?;
+        n += m;
+    }
+    Some(n)
+}
+
+fn is_infix(t: &Terms, a: u64, op: u64) -> bool { kind(&t,a) == INFIX && arg(&t,a,0) == op }
+
+fn path(t: &Terms, a: u64, target: u64, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if a == target { return true; }
+    if fuel == 0 || !is_infix(&t,a,AND) { return false; }
+    let mut l: Vec<u8> = vec_new();
+    if path(&t,arg(&t,a,1),target,&mut l,fuel-1) { cat(&mut out,b".1"); cat(&mut out,&l); return true; }
+    let mut r: Vec<u8> = vec_new();
+    if path(&t,arg(&t,a,2),target,&mut r,fuel-1) { cat(&mut out,b".2"); cat(&mut out,&r); return true; }
+    false
+}
+
+// A match with two arms of the given patterns. `some` is a pattern with a
+// binder.
+fn two_arms(t: &Terms, a: u64, first: u64, second: u64) -> bool {
+    if kind(&t,a) != ob_term::MATCH || count(&t,a) != 5 { return false; }
+    let x = arg(&t,a,1);
+    let y = arg(&t,a,3);
+    if kind(&t,x) != first || kind(&t,y) != second { return false; }
+    if first == P_SOME && arg(&t,x,0) == 0 { return false; }
+    second != P_SOME || arg(&t,y,0) != 0
+}
+
+// What the source of an accepted function selects, with the emitted
+// definition of its measure function.
+pub struct Site { pub own: u64, pub measure: u64, pub tail: u64, pub depth: u64, pub params: Vec<u64>, pub rank: u64, pub sort: u64 }
+
+// The site has no function when the source has another form.
+pub fn site(w: &mut World, id: u64) -> Option<Site> uses alloc {
+    let f = spec_fn(&mut w,id,0)?;
+    let mut ranked: Vec<u64> = vec_new();
+    let mut s = Source { helper: 0, record: 0, tail: 0, depth: 0 };
+    let mut found = false;
+    match source(&w.p,f) { Some(x) => { s = x; found = true; }, None => {}, }
+    if !found {
+        let mut empty: Vec<u64> = vec_new();
+        let mut none = Site { own: 0, measure: 0, tail: 0, depth: 0, params: empty, rank: 0, sort: 0 };
+        return Some(none);
+    }
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let tail = field_name(&mut w,s.record,s.tail as usize,span)?;
+    let depth = field_name(&mut w,s.record,s.depth as usize,span)?;
+    let helper = spec_fn(&mut w,s.helper,span)?;
+    let mut env = new_env();
+    let rank = ob_spec::definition(&mut w,helper,&mut env,&mut ranked)?;
+    let own = spec_fn_term(&mut w,id,span)?;
+    let measure = spec_fn_term(&mut w,s.helper,span)?;
+    let mut out = Site { own: own, measure: measure, tail: tail, depth: depth, params: ranked, rank: rank.b, sort: rank.a };
+    Some(out)
+}
+
+pub fn recognize(w: &mut World, id: u64, params: &[u64], d: Pair, steps: &[u64]) -> Option<Linked> uses alloc {
+    let s = site(&mut w,id)?;
+    emitted(&s,&params,d,&steps,&mut w.t)
+}
+
+// The emitted definition `d` of the function has the accepted form too.
+pub fn emitted(s: &Site, params: &[u64], d: Pair, steps: &[u64], t: &mut Terms) -> Option<Linked> uses alloc {
+    let mut no = missing();
+    if s.own == 0 { return Some(no); }
+    let own = s.own;
+    let measure = s.measure;
+    let tail = s.tail;
+    let depth = s.depth;
+    if params.len() != 6 || s.params.len() != 3 || steps.len() != 1 { return Some(no); }
+    let acc = params[0];
+    let output = params[1];
+    let history = params[3];
+    let option = params[4];
+    let input = s.params[0];
+    if kind(&t,option) != OPTION_C || kind(&t,d.b) != CDITE { return Some(no); }
+    let record = arg(&t,option,0);
+    let guard = arg(&t,d.b,1);
+    let domain = arg(&t,d.b,2);
+    let body = arg(&t,d.b,3);
+    let mut b = Budget { left: MAX_NODES-1 };
+    let mut a = 1u64;
+    let mut own_calls = 0u64;
+    let mut c = 1u64;
+    match calls(&t,domain,0,&mut b,1,256) { Some(n) => { a = n; }, None => {}, }
+    if a != 0 { return Some(no); }
+    match calls(&t,body,own,&mut b,1,256) { Some(n) => { own_calls = n; }, None => {}, }
+    if own_calls != 1 { return Some(no); }
+    match calls(&t,arg(&t,d.b,4),0,&mut b,1,256) { Some(n) => { c = n; }, None => {}, }
+    if c != 0 { return Some(no); }
+    if arg(&t,d.b,0) != output || s.params[1] != option || kind(&t,record) != NAMED_C
+        || kind(&t,s.sort) != INT_C || d.a != output || acc == history { return Some(no); }
+
+    let h = var(history,&mut t);
+    let expected = t2(b"(. (+ ($0 $1) 1) toNat)",measure,h,&mut t);
+    if steps[0] != expected || !two_arms(&t,s.rank,P_SOME,P_NONE) { return Some(no); }
+    let n = arg(&t,arg(&t,s.rank,1),0)-1;
+    let nv = var(n,&mut t);
+    let nd = proj(nv,depth,&mut t);
+    let add = t1(b"(+ $0 1)",nd,&mut t);
+    let zero = num(0,&mut t);
+    let iv = var(input,&mut t);
+    if arg(&t,s.rank,0) != iv || n == input || arg(&t,s.rank,2) != add || arg(&t,s.rank,4) != zero { return Some(no); }
+
+    let mut premise = domain;
+    let second = is_infix(&t,domain,AND);
+    if second { premise = arg(&t,domain,2); }
+    if kind(&t,premise) != FORALL { return Some(no); }
+    let link = arg(&t,premise,0);
+    let implication = arg(&t,premise,2);
+    if !is_infix(&t,implication,IMP) { return Some(no); }
+    let facts = arg(&t,implication,2);
+    if !is_infix(&t,facts,AND) { return Some(no); }
+    let kept_claim = arg(&t,facts,2);
+    let lv = var(link,&mut t);
+    let holds = t2(b"(= $0 (some $1))",h,lv,&mut t);
+    if arg(&t,premise,1) != record || arg(&t,implication,1) != holds { return Some(no); }
+    let ld = proj(lv,depth,&mut t);
+    let target = le(zero,ld,&mut t);
+    let mut bound: Vec<u8> = vec_new();
+    cat(&mut bound,b".1");
+    if !path(&t,arg(&t,facts,1),target,&mut bound,256) || !two_arms(&t,kept_claim,P_SOME,P_NONE) { return Some(no); }
+    let child = arg(&t,arg(&t,kept_claim,1),0)-1;
+    let cv = var(child,&mut t);
+    let cd = proj(cv,depth,&mut t);
+    let strict = lt(cd,ld,&mut t);
+    let lt_tail = proj(lv,tail,&mut t);
+    if arg(&t,kept_claim,0) != lt_tail || arg(&t,kept_claim,2) != strict || !is_true(&t,arg(&t,kept_claim,4)) { return Some(no); }
+
+    if kind(&t,body) != LET || !two_arms(&t,arg(&t,body,3),P_NONE,P_SOME) { return Some(no); }
+    let m = arg(&t,body,0);
+    let arms = arg(&t,body,3);
+    let node = arg(&t,arg(&t,arms,3),0)-1;
+    let call = arg(&t,arms,4);
+    let av = var(acc,&mut t);
+    let mv = var(m,&mut t);
+    let node_v = var(node,&mut t);
+    let node_tail = proj(node_v,tail,&mut t);
+    if kind(&t,call) != APP || count(&t,call) != 3 { return Some(no); }
+    let ids = [acc, history, guard, m, node, link, child];
+    for i in 0usize..7 { for k in 0usize..i { if ids[k] == ids[i] { return Some(no); } } }
+    if arg(&t,body,1) != option || arg(&t,body,2) != h || arg(&t,arms,0) != mv || arg(&t,arms,2) != av
+        || arg(&t,call,0) != own || arg(&t,call,2) != node_tail { return Some(no); }
+    let mut l = Linked { found: true, measure: measure, component: expected, tail: tail, depth: depth, second: second, bound: bound };
+    Some(l)
+}

@@ -1,0 +1,119 @@
+// Facts that follow from an equation of vectors or enum values: equal lengths
+// or equal tags. The length after a push is one more than the old length. The
+// condition of an equation stays, and neither the claim nor a condition
+// changes. So every counterexample satisfies the new premises too.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::fail;
+use np_map::get;
+use np_prep::MAX_FACTS;
+use np_prep::Prep;
+use np_prep::calls;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::right;
+use ob_datatypes::Datatypes;
+use ob_datatypes::constructor_tag;
+use ob_datatypes::enum_tag;
+use ob_term::ADD;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::IMP;
+use ob_term::PROJ;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::num;
+use ob_term::seq_len;
+
+// The carrier of a vector variable, or 0.
+fn vector(p: &Prep, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != VAR { return 0; }
+    let c = get(&p.vars,arg(&t,a,0));
+    if c == 0 { return 0; }
+    if kind(&t,c) == VECTOR_C { c } else { 0 }
+}
+fn elements(p: &Prep, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != PROJ { return 0; }
+    if named(&t,arg(&t,a,1),b"elems") { vector(&p,arg(&t,a,0),&t) } else { 0 }
+}
+fn length(v: u64, t: &mut Terms) -> u64 uses alloc {
+    let field = ob_term::name(b"elems",&mut t);
+    let list = ob_term::proj(v,field,&mut t);
+    seq_len(list,&mut t)
+}
+
+// The fact that a = b gives, or 0.
+fn projection(p: &Prep, d: &Datatypes, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let list = elements(&p,a,&t);
+    if list != 0 {
+        if !calls(&t,b,b"Makoto.Seq.push",2) { return 0; }
+        let prior = arg(&t,b,1);
+        if elements(&p,prior,&t) != list { return 0; }
+        let before = seq_len(prior,&mut t);
+        let one = num(1,&mut t);
+        let more = infix(ADD,before,one,&mut t);
+        let size = seq_len(a,&mut t);
+        return eq(size,more,&mut t);
+    }
+    let v = vector(&p,a,&t);
+    if v != 0 {
+        if vector(&p,b,&t) != v { return 0; }
+        let x = length(a,&mut t);
+        let y = length(b,&mut t);
+        return eq(x,y,&mut t);
+    }
+    if kind(&t,a) != VAR { return 0; }
+    let c = get(&p.vars,arg(&t,a,0));
+    if c == 0 { return 0; }
+    let helper = enum_tag(&d,c);
+    if helper == 0 { return 0; }
+    let f = mk1(CONST,helper,&mut t);
+    let mut tag = 0u64;
+    if kind(&t,b) == VAR {
+        if get(&p.vars,arg(&t,b,0)) != c { return 0; }
+        let xs = [b];
+        tag = ob_term::app(f,&xs,&mut t);
+    } else {
+        let k = constructor_tag(&d,c,b,&t);
+        if k == 0 { return 0; }
+        tag = num(k-1,&mut t);
+    }
+    let xs = [a];
+    let own = ob_term::app(f,&xs,&mut t);
+    eq(own,tag,&mut t)
+}
+
+// Whether the goal has a vector before its claim is opened.
+pub fn has_vector(g: &Goal, t: &Terms) -> bool {
+    for i in 0usize..binder_count(&g) { if kind(&t,g.binders[BIND*i+1]) == VECTOR_C { return true; } }
+    false
+}
+
+pub fn normalize(p: &mut Prep, d: &Datatypes, t: &mut Terms) -> bool uses alloc {
+    if p.g.hyps.len() > MAX_FACTS { return false; }
+    let mut guarded = false;
+    for i in 0usize..p.g.hyps.len() {
+        let h = p.g.hyps[i];
+        let under = is_op(&t,h,IMP);
+        let body = if under { right(&t,h) } else { h };
+        if !is_op(&t,body,EQ) { continue; }
+        let a = left(&t,body);
+        let b = right(&t,body);
+        let x = projection(&p,&d,a,b,&mut t);
+        if x == 0 { continue; }
+        if under && elements(&p,a,&t) != 0 { guarded = true; }
+        if under { let guard = left(&t,h); p.g.hyps[i] = imp(guard,x,&mut t); } else { p.g.hyps[i] = x; }
+    }
+    if !guarded { return fail(&mut p.g,b"no guarded vector push",&mut t); }
+    p.changed = true;
+    true
+}

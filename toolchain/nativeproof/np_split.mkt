@@ -1,0 +1,278 @@
+// Split a goal on the constructors of an observed option or enumeration, on
+// the alternatives of a premise, or on both truth values of a condition.
+// A payload gets a new variable.
+use np_cases::children;
+use np_cases::is_closed;
+use np_cases::propagate;
+use np_cases::simplify;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_compute::compute;
+use np_defs::variant;
+use np_defs::variant_count;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::append;
+use np_map::pop;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::INT;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::not;
+use ob_term::push;
+use ob_term::var;
+
+// Alternatives as triples: a new binder or 0, its carrier and the premise.
+const CASE: usize = 3;
+
+fn add_case(out: &mut Vec<u64>, id: u64, c: u64, premise: u64) uses alloc {
+    push(&mut out,id);
+    push(&mut out,c);
+    push(&mut out,premise);
+}
+
+// The position of a goal variable by its identity, or NONE.
+pub fn place(g: &Goal, id: u64) -> usize {
+    for i in 0usize..g.binders.len()/BIND { if g.binders[BIND*i] == id { return i; } }
+    np_defs::NONE
+}
+pub fn carrier_at(g: &Goal, i: usize) -> u64 { g.binders[BIND*i+1] }
+
+fn option_cases(g: &Goal, i: usize, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let c = arg(&t,carrier_at(&g,i),0);
+    let own = binder(b"case_value",&mut t);
+    let v = var(own,&mut t);
+    let some = call1(b"some",v,&mut t);
+    let x = var(g.binders[BIND*i],&mut t);
+    let yes = eq(x,some,&mut t);
+    let absent = mk1(ob_term::NONE,c,&mut t);
+    let no = eq(x,absent,&mut t);
+    add_case(&mut out,own,c,yes);
+    add_case(&mut out,0,0,no);
+}
+// The constructors of an enumeration with at most `most`. False for another
+// carrier.
+fn enum_cases(r: &Rules, g: &Goal, i: usize, most: usize, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let c = carrier_at(&g,i);
+    if kind(&t,c) != NAMED_C { return false; }
+    let n = variant_count(&r.d,c);
+    if n == np_defs::NONE || n == 0 || n > most { return false; }
+    let x = var(g.binders[BIND*i],&mut t);
+    for k in 0usize..n { let e = eq(x,variant(&r.d,c,k),&mut t); add_case(&mut out,0,0,e); }
+    true
+}
+
+// The variable that a premise compares with a literal, or 0.
+fn literal_case(a: u64, t: &Terms) -> u64 {
+    if !is_op(&t,a,EQ) || kind(&t,left(&t,a)) != VAR { return 0; }
+    let k = kind(&t,right(&t,a));
+    if k != INT && k != CTOR && k != BTRUE && k != BFALSE { return 0; }
+    arg(&t,left(&t,a),0)
+}
+
+// Whether a premise fixes the constructor of a variable.
+fn is_fixed(g: &Goal, id: u64, t: &Terms) -> bool {
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            if np_term::is_var(&t,arg(&t,h,side),id) && kind(&t,arg(&t,h,3-side)) == CTOR { return true; }
+        }
+    }
+    false
+}
+
+// Choose the case distinction. False when there is none.
+fn split(r: &Rules, g: &Goal, context: bool, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    let mut condition = 0u64;
+    let mut observed: Vec<u64> = vec_new();
+    let mut nodes = 0usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        nodes += 1;
+        if nodes > 4096 { break; }
+        let k = kind(&t,a);
+        if k == VAR {
+            let i = place(&g,arg(&t,a,0));
+            if i == np_defs::NONE { continue; }
+            if observed.len() == 0 { let found = enum_cases(&r,&g,i,6,&mut observed,&mut t); }
+            if context && kind(&t,carrier_at(&g,i)) == OPTION_C { option_cases(&g,i,&mut out,&mut t); return true; }
+            continue;
+        }
+        if k == MATCH {
+            let s = arg(&t,a,0);
+            if kind(&t,s) == VAR {
+                let i = place(&g,arg(&t,s,0));
+                if i == np_defs::NONE { return false; }
+                if kind(&t,carrier_at(&g,i)) == OPTION_C { option_cases(&g,i,&mut out,&mut t); return true; }
+                if enum_cases(&r,&g,i,8,&mut out,&mut t) { return true; }
+            }
+            let mut j = 2usize;
+            while j < count(&t,a) { push(&mut todo,arg(&t,a,j)); j += 2; }
+            push(&mut todo,s);
+            continue;
+        }
+        if choice(k) != np_term::NO_SLOT && condition == 0 {
+            let c = arg(&t,a,choice(k));
+            if is_closed(c,&outer,48,&t) && kind(&t,c) != TRUE && kind(&t,c) != FALSE { condition = c; }
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    if observed.len() > 0 { append(&mut out,&observed); return true; }
+    // The goal can depend on an enumeration only through the contract of an
+    // earlier call.
+    for i in 0usize..g.binders.len()/BIND {
+        if is_fixed(&g,g.binders[BIND*i],&t) { continue; }
+        if enum_cases(&r,&g,i,6,&mut out,&mut t) { return true; }
+    }
+    // A premise that lists literal values of one variable.
+    for i in 0usize..g.hyps.len() {
+        if !is_op(&t,g.hyps[i],OR) { continue; }
+        let mut found: Vec<u64> = vec_new();
+        let mut rest: Vec<u64> = vec_new();
+        push(&mut rest,left(&t,g.hyps[i]));
+        push(&mut rest,right(&t,g.hyps[i]));
+        while rest.len() > 0 {
+            let x = pop(&mut rest);
+            if is_op(&t,x,OR) { push(&mut rest,left(&t,x)); push(&mut rest,right(&t,x)); } else { push(&mut found,x); }
+            if found.len()+rest.len() > 6 { break; }
+        }
+        if found.len() == 0 || rest.len() > 0 { continue; }
+        let id = literal_case(found[0],&t);
+        if id == 0 || np_map::get(&outer,id) == 0 { continue; }
+        let mut same = true;
+        for j in 0usize..found.len() { if literal_case(found[j],&t) != id { same = false; } }
+        if !same { continue; }
+        for j in 0usize..found.len() { add_case(&mut out,0,0,found[j]); }
+        return true;
+    }
+    if condition == 0 { return false; }
+    add_case(&mut out,0,0,condition);
+    let no = not(condition,&mut t);
+    add_case(&mut out,0,0,no);
+    true
+}
+
+fn derive(r: &Rules, g: &mut Goal, context: bool, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let mut why = 0u64;
+    let body = ob_unfold::unfold_head(&r.d,g.claim,&mut why,&mut t);
+    if why != 0 { if g.why == 0 { g.why = why; } return false; }
+    if body != 0 { g.claim = body; }
+    if !tidy(&mut g,&mut t) { return false; }
+    if context { if !propagate(&mut g,&mut t) { return false; } }
+    let most = if context { 1u64 } else { 3u64 };
+    let mut all = new_goals();
+    let mut todo: Vec<u64> = vec_new();
+    let mut depths: Vec<u64> = vec_new();
+    np_sequent::stack(&mut all,&mut todo,&g);
+    push(&mut depths,0);
+    let mut leaves = 0usize;
+    while todo.len() > 0 {
+        let at = pop(&mut todo) as usize;
+        let depth = pop(&mut depths);
+        let p = goal_at(&all,at);
+        let mut cases: Vec<u64> = vec_new();
+        let mut found = false;
+        if depth < most { found = split(&r,&p,context,&mut cases,&mut t); }
+        if !found { leaves += 1; add_goal(&mut out,&p); continue; }
+        let n = cases.len()/CASE;
+        if leaves+todo.len()+n > 16 { return fail(&mut g,b"native proof limit: case specialization",&mut t); }
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut part = copy_goal(&p);
+            if cases[CASE*i] != 0 { add_binder(&mut part,cases[CASE*i],cases[CASE*i+1],PLAIN); }
+            let mut ok = simplify(&mut part,&cases[CASE*i+2..CASE*i+3],&mut t);
+            if ok { compute(&r,&mut part,&mut t); ok = tidy(&mut part,&mut t); }
+            if ok && context { ok = propagate(&mut part,&mut t); }
+            if !ok { g.why = part.why; return false; }
+            np_sequent::stack(&mut all,&mut todo,&part);
+            push(&mut depths,depth+1);
+        }
+    }
+    true
+}
+
+pub fn goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc { derive(&r,&mut g,false,&mut out,&mut t) }
+
+pub fn components(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let mut parts = new_goals();
+    if !derive(&r,&mut g,true,&mut parts,&mut t) { return false; }
+    let before = out.starts.len();
+    for i in 0usize..parts.starts.len() {
+        let mut p = goal_at(&parts,i);
+        if !np_sequent::components(&r,&mut p,&mut out,&mut t) { g.why = p.why; return false; }
+        if out.starts.len()-before > 96 { return fail(&mut g,b"native proof limit: case specialization",&mut t); }
+    }
+    true
+}
+
+// Split on an enumeration before the assignments of the control flow are
+// replaced. A stride can depend on a layout although the claim has only the
+// index and the length.
+pub fn control(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    np_guards::simplify(&mut g,&mut t);
+    let mut inputs = new_goals();
+    let mut chosen = np_defs::NONE;
+    for i in 0usize..g.binders.len()/BIND {
+        let n = variant_count(&r.d,carrier_at(&g,i));
+        if chosen == np_defs::NONE && n != np_defs::NONE && n > 1 && n <= 8 { chosen = i; }
+    }
+    if chosen == np_defs::NONE { add_goal(&mut inputs,&g); }
+    else {
+        let mut cases: Vec<u64> = vec_new();
+        if !enum_cases(&r,&g,chosen,8,&mut cases,&mut t) { return fail(&mut g,b"native proof limit: case specialization",&mut t); }
+        for i in 0usize..cases.len()/CASE {
+            let mut part = copy_goal(&g);
+            if !simplify(&mut part,&cases[CASE*i+2..CASE*i+3],&mut t) { g.why = part.why; return false; }
+            add_goal(&mut inputs,&part);
+        }
+    }
+    let before = out.starts.len();
+    for i in 0usize..inputs.starts.len() {
+        let mut p = goal_at(&inputs,i);
+        for pass in 0usize..2 {
+            compute(&r,&mut p,&mut t);
+            np_guards::simplify(&mut p,&mut t);
+            let mut ok = np_context::simplify(&mut p,&mut t);
+            if ok { ok = propagate(&mut p,&mut t); }
+            if !ok { g.why = p.why; return false; }
+            np_context::apply_implications(&mut p,&t);
+        }
+        if !np_sequent::components(&r,&mut p,&mut out,&mut t) { g.why = p.why; return false; }
+        if out.starts.len()-before > 128 { return fail(&mut g,b"native proof limit: case specialization",&mut t); }
+    }
+    true
+}

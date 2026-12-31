@@ -1,37 +1,31 @@
 """Check all local client cases and RFC 8032 key derivation, signing and verification."""
 import argparse
 from pathlib import Path
-import re
-import subprocess
 import tempfile
 
 if __package__:
-    from .check import compile_driver
+    from .check import compile_driver, run_driver
 else:
-    from check import compile_driver
-from libraries.studies.qualification import isolated_env, require
+    from check import compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 
 
 def validate(kind, output):
     lines = output.splitlines()
     if kind == "queries":
-        require(len(lines) == 1 and re.fullmatch(r"12 tests, 60 examples and [1-9]\d* checks held", lines[0]),
-                f"Expected all linked query tests and examples, got {lines}")
+        require(lines == ["12 tests, 60 examples"], f"Expected all linked query tests and examples, got {lines}")
     else:
         methods = ["public_key", "sign", "verify_strict", "verify_prime_order_range"]
-        require(len(lines) == len(methods), "Expected all four RFC 8032 checks")
-        for line, method in zip(lines, methods, strict=True):
-            require(re.fullmatch(rf"ed25519_dalek::{method} matched, "
-                                 r"[1-9]\d* steps, [1-9]\d* held, 0 unknown", line),
-                    f"Expected successful {method}, got {line}")
+        expected = ["5 tests, 12 examples", *(f"ed25519_dalek::{method} matched 1 calls" for method in methods)]
+        require(lines == expected, f"Expected all four RFC 8032 checks, got {lines}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--queries", type=Path, help="previously built queries.rs")
-    parser.add_argument("--ed-rfc", type=Path, help="previously built ed_rfc.rs")
+    parser.add_argument("--queries", type=Path, help="program built by driver.sh with queries.mkt")
+    parser.add_argument("--ed-rfc", type=Path, help="program built by driver.sh with ed_rfc.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -43,9 +37,8 @@ def main():
         if name == "iroha":
             cases.append(("queries", args.queries))
         for kind, prebuilt in cases:
-            driver = prebuilt.resolve() if prebuilt else compile_driver(work, kind)
-            output = subprocess.check_output([driver, source / name, tree], cwd=work, input=b"",
-                                             env=isolated_env(work)).decode()
+            driver = prebuilt.resolve() if prebuilt else compile_driver(work, kind, source / name, tree)
+            output = run_driver(driver, kind, tree, b"", work)
             validate(kind, output)
             print(output, end="")
 

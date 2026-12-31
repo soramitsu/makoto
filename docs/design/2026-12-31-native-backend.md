@@ -4,23 +4,23 @@
 
 Makoto programs reach machine code through generated C and the host's C compiler. This document proposes a second route that goes from Core straight to an ARM64 object file, says what stays in C, and gives the order of work. The C route stays. Nothing here changes a release until the owner accepts the decision in section 1.
 
-Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `selfhost/README.md` had uncommitted edits when read, so their lines refer to the working tree. The plan itself rests on reading and on small probe programs run through a seed built earlier. The states of the stages were added after their checks had run.
+Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `toolchain/README.md` had uncommitted edits when read, so their lines refer to the working tree. The plan itself rests on reading and on small probe programs run through a seed built earlier. The states of the stages were added after their checks had run.
 
 ## Where things stand
 
 **Exists today**
 
 - The production compiler is written in Rust. It lowers source to Core and emits C from it, through one recipe per target (`05-toolchain.md:2078-2084`, `2421-2464`). All releases are stage S0, and the back end is trusted (`00-charter.md:124`, `132-133`).
-- The self-hosted compiler, called the seed here, has no Core. It scans the source text twice and prints C as it goes (`selfhost/src/compiler.mkt:5181`). It keeps its checks at run time, accepts a subset of the language and is experimental (`selfhost/README.md:12-14`).
-- The seed starts from generated C and needs only a C compiler. Two generations must then agree byte for byte in C and in the executable (`selfhost/bootstrap.sh:28-47`, `79-92`).
+- The self-hosted compiler, called the seed here, has no Core. It scans the source text twice and prints C as it goes (`toolchain/src/compiler.mkt:5181`). It keeps its checks at run time, accepts a subset of the language and is experimental (`toolchain/README.md:12-14`).
+- The seed starts from generated C and needs only a C compiler. Two generations must then agree byte for byte in C and in the executable (`toolchain/bootstrap.sh:28-47`, `79-92`).
 - [Chapter 05 §7.2](../../kotowari/05-toolchain.md#72-path-to-verified-code-generation-future) already names this route as the future path to verified code: Core, then a small control-flow IR, then a limited AArch64 subset, checked against each other (`05-toolchain.md:2413-2419`).
 
-**Built on the same day, experimental**, under the [contract](../../selfhost/native/CONTRACT.md) between the parts ([overview](../../selfhost/native/README.md))
+**Built on the same day, experimental**, under the [contract](../../toolchain/native/CONTRACT.md) between the parts ([overview](../../toolchain/native/README.md))
 
-- Typed Core in Makoto, with a C emitter whose output equals the seed's ([core](../../selfhost/native/core/README.md)). This holds for the whole of `selfhost/src`: its C, written from Core, is the pinned snapshot.
-- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS ([arm64](../../selfhost/native/arm64/README.md)).
-- The lowering between them. A Makoto program in the subset becomes an executable without generated C for the program. `sh selfhost/native/check.sh SEED` compares such programs with the seed's C build.
-- One runtime object in C and scripts that link and verify an executable ([runtime](../../selfhost/native/runtime/README.md)).
+- Typed Core in Makoto, with a C emitter whose output equals the seed's ([core](../../toolchain/native/core/README.md)). This holds for the whole of `toolchain/src`: its C, written from Core, is the pinned snapshot.
+- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS ([arm64](../../toolchain/native/arm64/README.md)).
+- The lowering between them. A Makoto program in the subset becomes an executable without generated C for the program. `sh toolchain/native/check.sh SEED` compares such programs with the seed's C build.
+- One runtime object in C and scripts that link and verify an executable ([runtime](../../toolchain/native/runtime/README.md)).
 
 None of it is part of the qualified toolchain.
 
@@ -65,9 +65,13 @@ The stages are numbered N1 to N8 to keep them apart from the assurance stages S0
 
 The first Makoto program compiled without C comes at N2. The compiler itself comes at N5.
 
-### N1. Typed Core and identical C (scalar subset built)
+### N1. Typed Core and identical C (built for the compiler and the native tools)
 
-Still open: the canonical JSON writer with its comparison to `makotoc emit-core`, and everything outside the scalar subset.
+The builder and the C emitter cover `toolchain/src` and the sources of the native tools, with their structs, enums with payloads, options, vectors, `for`, `match` and `?`. The C that they write for the compiler is the pinned snapshot, byte for byte. For the native tools it is what the seed writes.
+
+The writer of canonical JSON is in `toolchain/native/json` ([what it covers](../../toolchain/native/json/README.md)). It covers language 0.1 without companion files.
+
+A program that the seed refuses is refused here too. That needs its own tests, because a builder on typed data accepts more by nature than a translator of text. A sweep over 19 operations and 10 element types found 17 combinations that the builder took and the seed does not.
 
 - **Entry.** The contract settles what byte identity means for facts that Core does not hold. The seed names temporaries after source offsets, copies parenthesised values and chooses its runtime text by scanning tokens (`emit.mkt:427-432`, `compiler.mkt:5083-5099`).
 - **Deliver.** The Core data model, a builder from source, a C emitter, and a writer for the canonical JSON of chapter 03 §5.
@@ -80,26 +84,34 @@ Still open: the canonical JSON writer with its comparison to `makotoc emit-core`
 
 Every fault carries a class and a source position. The runtime ignores both, because the seed prints one message for all faults. A test runtime prints them, and `tests/classes.sh` checks 20 kinds of fault.
 
-Loops with `decreases` run with the same check as the seed's C. It needed no new Flow instruction. A measure that could need more than 1024 bits is refused. The Core builder still refuses measures with division, conditionals, `as int` or a cast of a sum. Of about 6,900 `decreases` clauses in this repository that use only variables and literals, 21 have one of these forms or list two measures. Clauses with `len()`, fields or calls come with N3.
+Loops and recursive functions with `decreases` run with the same check as the seed's C. It needed no new Flow instruction. A measure that could need more than 1024 bits is refused. So are measures with division, conditionals, `as int` or a cast of a sum. Of about 6,900 `decreases` clauses in this repository that use only variables and literals, 21 have one of these forms or list two measures.
 
-The generated code is simple: every value lives on the stack. On this Mac a recursive function ran about 3 times slower than the seed's C at `-O2`, and a loop of shifts and exclusive ors about 10 times slower. Both were at least as fast as that C at `-O0`. These are two small programs, the best of five runs each, on a loaded machine.
-
-The check of a measure `n - i` raised a loop of 100 million short rounds from 0.93 to 0.99 seconds of processor time. The same loop with `n * 3 - i`, a product of 64-bit values, took 2.6 seconds. The seed's C at `-O2` took 0.14 seconds or less for all of them.
+Within a block, values stay in machine registers. Between blocks and across calls they are in the frame. There is no other optimization. On this Mac a loop of Collatz steps took about twice the processor time of the seed's C at `-O2`, and the whole compiler 2.7 times as much (N5). A first version kept every value on the stack and was 3 to 10 times slower than that C.
 
 - **Entry.** A fixed Flow 1 text format, including the site and class of each fault, and a fixed C prototype for every shim function.
 - **Deliver.** A Flow reader and validator, an ARM64 encoder, a Mach-O object writer, the shim, and the lowering from Core.
 - **Test.** Each corpus program gives the same standard output, standard error and status as the seed's build. Operations the seed refuses are checked against `01-language.md` §6.1 at the edges of every type. An independent disassembler must read back every instruction form as intended. Malformed Flow is refused. Dropping an overflow check, swapping the targets of a branch, or zero-extending a signed value must each fail a case.
 - **Can remove.** Nothing. For scalar programs the C compiler no longer sees user code. It still builds the shim.
 
-### N3. Memory and data
+### N3. Memory and data (built for what the compiler and the native tools use)
+
+Flow 2 has slots, addresses, loads, stores and bounds checks, arguments on the stack, and a class and position for each fault. The [contract](../../toolchain/native/CONTRACT.md) holds the one layout for slices, arrays, vectors and options that both back ends use. Large frames touch every page in order. The largest frame in the compiler has 590,160 bytes, of which 589,824 are arrays in its source.
+
+One detail of the layout comes from the seed. A vector of any scalar other than `u8` keeps each element in eight bytes, also a `Vec<u32>` or `Vec<bool>`. The native code does the same, because the requested sizes are compared with those of the C build.
+
+Of the second half, records, enums with payloads, options, vectors, scalars and records passed by reference, and releases on every path are built. Shared values, wide integers, vectors of structs and `#[clear_registers]` are not, and are refused.
+
+Native code releases what a `match` takes out of an option at the end of the arm. The seed's C releases it at the end of the enclosing scope. The set of releases is the same, and the tests compare it for every program, also when an allocation fails.
 
 - **Entry.** N1 and N2 pass. Layouts are written down once, in Makoto, for both back ends. Chapter 05 §11.6 gives the production layouts (`05-toolchain.md:2768-2781`).
-- **Deliver, first half: what the compiler uses.** Slices, fixed arrays, `Vec<u8>`, the `Option<u8>` returned by `read_byte`, bounds checks, `eprint_*`, stack-passed arguments and stack probes. The compiler has 84 functions with more than eight parameters, the longest with 16 (`statements.mkt:5366`), and a 128 KiB local array (`compiler.mkt:5138`). Its source in `selfhost/src` defines no `struct` or `enum` and spawns no task.
+- **Deliver, first half: what the compiler uses.** Slices, fixed arrays, `Vec<u8>`, the `Option<u8>` returned by `read_byte`, bounds checks, `eprint_*`, stack-passed arguments and stack probes. The compiler has 84 functions with more than eight parameters, the longest with 16 (`statements.mkt:5366`), and a 128 KiB local array (`compiler.mkt:5138`). Its source in `toolchain/src` defines no `struct` or `enum` and spawns no task.
 - **Deliver, second half.** Records, enums with payloads, general options and vectors, drops, shared values, wide integers, and `#[clear_registers]` (D-212). Until a function carrying that attribute can be compiled correctly, it is refused.
 - **Test.** The feature suites that `bootstrap.sh:93-110` already runs against a compiler given as an argument. For every type that crosses into C, sizes and field offsets are asserted by the C compiler. An index at the length, an empty slice, a failed allocation and an early return that must release storage are each covered. Unbounded recursion and an oversized frame must stop on the guard page and corrupt nothing (`E-STACK`, `00-charter.md:177`). Allocations are counted, and none may be left over.
 - **Can remove.** Per program, the generated C for supported code. The C path stays available.
 
-### N4. The runtime
+### N4. The runtime (built for what the compiler and the native tools use)
+
+The native build links one object, made from `runtime/runtime.c`. It holds the entry with its 256 MiB stack, the streams, reallocation and the fault message. Arithmetic, conversions, vectors and slices are instructions or Flow. Its imports have to equal a list of names, and an object that imports anything else does not link.
 
 The seed prints its runtime as C text. The parts differ in how far they can move.
 
@@ -124,14 +136,22 @@ The seed prints its runtime as C text. The parts differ in how far they can move
 
 The compiler build I inspected on this Mac imports 20 symbols, all from `libSystem`, and no pthread or OpenSSL function. The first test of N5 therefore needs only the first five rows of the table, and of those only what the compiler calls.
 
-### N5. The compiler compiles itself
+### N5. The compiler compiles itself (built)
 
-Two programs matter here. The existing compiler in `selfhost/src` needs only the first half of N3. The native tools need more: the ARM64 back end uses `struct`, `Option`, `Vec<usize>` and `for`.
+The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,519 bytes with the digest `01acac01`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
+
+The snapshot took 40 seconds of processor time natively and 15 seconds with the C build at `-O2`, both on a loaded machine. That is fast enough for the tests, so nothing was optimized.
+
+The pin has to belong to the source. If it does not, the script fails, and with the C build as a third argument it says so, and whether the two builds agree. `TOOLCHAIN` selects another copy of the source and its pin.
+
+The native tools compile themselves as well. Built through C, they turn their 1,121,497 bytes of source into an object of 1,174,167 bytes. The executable made from that object writes the same object, and the two executables are identical. `sh toolchain/native/twice.sh TOOLS` repeats this.
+
+Two programs matter here. The existing compiler in `toolchain/src` needs only the first half of N3. The native tools need more: the ARM64 back end uses `struct`, `Option`, `Vec<usize>` and `for`.
 
 - **Entry.** N1 covers every construct in the program being compiled. For the first test below, the first half of N3 is done. For the second, records, options and vectors are done too.
 - **Deliver.** A native build of both programs and a script that repeats the tests.
 - **Test.** All must hold.
-  1. The existing compiler, built natively, emits the pinned snapshot (`selfhost/seed.sha256`) byte for byte, passes the suites in `bootstrap.sh:93-110`, and gives the same diagnostics and status on refused programs as the C build.
+  1. The existing compiler, built natively, emits the pinned snapshot (`toolchain/seed.sha256`) byte for byte, passes the suites in `bootstrap.sh:93-110`, and gives the same diagnostics and status on refused programs as the C build.
   2. The native tools, built through C, compile their own source to object O1. The executable made from O1 compiles the same source to O2. O1 and O2 are identical, and so are the executables.
 
   A deliberate lowering fault in an operation the compiler uses must break at least one of them.
@@ -139,7 +159,9 @@ Two programs matter here. The existing compiler in `selfhost/src` needs only the
 
 The first test changes neither the compiler nor its snapshot, so it can run as soon as the first half of N3 works. Keep it permanently. It makes a C build and a native build of one large program agree on its complete output. When the native files join the compiler package, the snapshot changes once, through the documented process.
 
-### N6. Linking and signing on macOS
+### N6. Linking and signing on macOS (built)
+
+`runtime/link.sh` writes the digests of both objects into the executable, and `runtime/verify.sh` links again and compares every byte. `runtime/check.sh` tries 90 changes to an executable or its objects, and all are refused.
 
 Recommendation: keep the system linker. An existing compiler build links `/usr/lib/libSystem.B.dylib` and carries an ad-hoc signature written by the linker, and the recipe already counts that signature as part of the artifact (`05-toolchain.md:2439-2440`). A linker of our own would have to write the load commands, the imports from `libSystem` and that signature.
 
@@ -189,7 +211,7 @@ Chapter 03 allows one Core, read by the interpreter, the obligation generator an
 - **Same bytes.** The canonical form is defined as the serialization of the Rust crate's data model (`03-core.md:477-479`), and builds of one version must produce identical bytes (`03-core.md:504-506`). The Makoto writer meets the same rule and gives the same Core digest.
 - **Seed details stay outside.** Token offsets, parentheses and the runtime selection flags go in a separate table that only the C emitter reads. It is not part of Core or its digest. It disappears when the seed's output is next allowed to change and names can follow Core.
 - **Capture before deletion.** Before the crates go, store the production Core of the seven acceptance packages and `libraries/norito`, whose Core digests chapter 03 requires to stay fixed (`03-core.md:573-576`), as golden files. After that, chapter 03 has to define the encoding itself instead of pointing at a crate.
-- **Checker next.** The self-hosted source checker is "a separate source interpretation" that does not regenerate production Core or statements (`selfhost/README.md:641-643`). Moving its goal generation onto the Makoto Core lets proofs and code speak about the same object. This has more value than any optimization in the native back end and should follow N1.
+- **Checker next.** The self-hosted source checker is "a separate source interpretation" that does not regenerate production Core or statements (`toolchain/README.md:641-643`). Moving its goal generation onto the Makoto Core lets proofs and code speak about the same object. This has more value than any optimization in the native back end and should follow N1.
 
 | Rust crate | Replaced by |
 | --- | --- |
@@ -227,7 +249,7 @@ Verification step 7 (`05-toolchain.md:2053-2063`) becomes: regenerate Core, rege
 
 ## 5. Why the C path stays
 
-- **Bootstrap.** A new host needs only a C compiler to start (`selfhost/README.md:6-10`). A native-only compiler would need a trusted binary for each platform, and nobody can inspect one as they can inspect C.
+- **Bootstrap.** A new host needs only a C compiler to start (`toolchain/README.md:6-10`). A native-only compiler would need a trusted binary for each platform, and nobody can inspect one as they can inspect C.
 - **Optimized releases.** The recipe compiles at `-O3` (`05-toolchain.md:2440`) and the production emitter adds loop, slice and kernel transformations (`05-toolchain.md:2122-2290`, `2354-2382`). The native back end has none of this and plans none before N5.
 - **Reach.** Host targets include five operating system and processor pairs (`DECISIONS.md:1392`), and C and Rust programs call Makoto kernels through the emitted C (`DECISIONS.md:1452-1461`).
 - **A reference.** Without it, a native code-generation fault has nothing to disagree with.

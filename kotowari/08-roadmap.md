@@ -32,7 +32,7 @@ The three ways it is most likely to fail technically, and what addresses each:
 The [qualification record](../docs/native-proof-tasks.md#self-hosted-qualification-on-30-december-2026)
 identifies the compiler, comparison inputs and reproduction commands.
 Keep the [retirement inventory](../docs/rust-retirement.md) and the
-[bootstrap instructions](../selfhost/README.md) together when switching
+[bootstrap instructions](../toolchain/README.md) together when switching
 a caller. Each row below records a partial result.
 
 | Workstream | Measured result | Remaining qualification |
@@ -61,11 +61,11 @@ The word/11 translation also requires a previously proved local callee
 and the same recursive model in the caller. Keep all experimental
 profiles out of production pending independent review.
 
-The [compiler proposal](../selfhost/src/compiler.mkt) supports signed
+The [compiler proposal](../toolchain/src/compiler.mkt) supports signed
 vectors, owned errors and moving an active match field. Two concrete
 receiver types implement one imported trait. Table and Always exercise
 their original measure bodies with a specialized helper. Both compiler
-modes passed the [receiver checks](../selfhost/scalar-traits-test.sh),
+modes passed the [receiver checks](../toolchain/scalar-traits-test.sh),
 including the separate error paths. The full Bit and general programs
 still need generic dispatch and broader trait support. All twelve
 comparisons of the earlier full inputs retained their rejection
@@ -82,7 +82,7 @@ these results separate from the 64-row benchmark and from evidence
 of parity with interpreted and native Makoto.
 
 A shared comparator now accepts one indexed operand on either side.
-The [record tests](../selfhost/scalar-traits-test.sh) include 20,739
+The [record tests](../toolchain/scalar-traits-test.sh) include 20,739
 pairs, 18,705 searches on duplicate keys, nine gap and empty queries
 and five high-bit or endpoint pairs. A missing membership comparison
 must fail even if the lower bound is in range. Generic provider calls,
@@ -110,7 +110,7 @@ tests. A limited compiler extension permits signed finite literal
 returns and explicit bit observations. Both modes returned 716 exact
 encodings and the validator accepted the same corpus. All three tools
 rejected 61 unsupported, malformed or overflowing examples. The
-combined build passed the [number tests](../selfhost/number-test.sh).
+combined build passed the [number tests](../toolchain/number-test.sh).
 Complete floating-point arithmetic, full source proofs and regenerating
 the gallery remain open.
 

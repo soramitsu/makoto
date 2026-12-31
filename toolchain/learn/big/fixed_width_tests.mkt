@@ -1,0 +1,144 @@
+#[test]
+fn interrupted_projection_preserves_the_callback_error() uses alloc, time, io {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,640);
+    for j in 0usize..320 {
+        vec_push(&mut spans,u128::MAX);
+        vec_push(&mut spans,0u128);
+    }
+    assert fixed_checks::reject(&spans,score::PROBE,100,&spans[0..0],75,b"probe failed");
+}
+
+// Independently count changes between adjacent bits in each bit plane.
+// Near u128::MAX even distinct measurements can round to the same binary64.
+fn texture(row: &[u64]) -> u128 {
+    let mut value = u128::MAX;
+    for j in 1usize..row.len()/2 {
+        let mut a = point::get(&row,j-1);
+        let mut b = point::get(&row,j);
+        while a != b {
+            if (a & 1) != (b & 1) { value -= 1; }
+            a = a >> 1;
+            b = b >> 1;
+        }
+    }
+    value
+}
+
+fn prefixes(spans: &[u128]) -> Option<()> uses alloc, time, io {
+    let d = spans.len();
+    let full = fixed_checks::search(&spans,score::TEXTURE,37,None,&spans[0..0])?;
+    assert full.stop == run::BUDGET && full.costs.len() == 2*37 && full.points.len() == 2*37*d;
+    assert full.winner.len() == 2*d;
+    let mut best = 0usize;
+    for i in 0usize..37 {
+        let cost = texture(&full.points[2*i*d..2*(i+1)*d]);
+        assert point::get(&full.costs,i) == cost;
+        if cost < point::get(&full.costs,best) { best = i; }
+    }
+    assert full.best == best && texture(&full.winner) == point::get(&full.costs,best);
+    for j in 0usize..d { assert point::get(&full.winner,j) == point::get(&full.points,best*d+j); }
+
+    let lengths = [7usize,19];
+    for k in 0usize..lengths.len() {
+        let n = lengths[k];
+        let short = fixed_checks::search(&spans,score::TEXTURE,n,None,&spans[0..0])?;
+        assert short.stop == run::BUDGET && short.costs.len() == 2*n && short.points.len() == 2*n*d;
+        for i in 0usize..short.costs.len() { assert short.costs[i] == full.costs[i]; }
+        for j in 0usize..short.points.len() { assert short.points[j] == full.points[j]; }
+    }
+    Some(())
+}
+
+#[test]
+fn wide_boxes_keep_the_exact_measured_prefix_and_winner() uses alloc, time, io {
+    let widths = [17usize,65,96];
+    let pattern = [0u128,1,2,0,7,u128::MAX-1,0,u128::MAX];
+    for i in 0usize..widths.len() {
+        let mut spans: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut spans,widths[i]);
+        for j in 0usize..widths[i] {
+            let span = if i == 0 { u128::MAX } else if i == 1 { 1u128 } else { pattern[j%8] };
+            vec_push(&mut spans,span);
+        }
+        assert prefixes(&spans) == Some(());
+    }
+}
+
+fn late(spans: &[u128], points: &[u64], trigger: &[u128]) -> Option<()> uses alloc, time, io {
+    for k in 0usize..2 {
+        let kind = if k == 0 { score::HIT } else { score::ZERO };
+        let limit = if k == 0 { Some(u128::MAX-1) } else { None };
+        let value = if k == 0 { u128::MAX-1 } else { 0u128 };
+        let reason = if k == 0 { run::TARGET } else { run::LOWER_BOUND };
+        let hit = fixed_checks::search(&spans,kind,37,limit,&trigger)?;
+        assert hit.stop == reason && hit.costs.len() == 2*19 && hit.best == 18;
+        assert hit.points.len() == points.len() && point::get(&hit.costs,18) == value;
+        assert hit.winner.len() == 2*spans.len();
+        for i in 0usize..18 { assert point::get(&hit.costs,i) == u128::MAX; }
+        for j in 0usize..points.len() { assert hit.points[j] == points[j]; }
+        for j in 0usize..spans.len() { assert point::get(&hit.winner,j) == trigger[j]; }
+    }
+    assert fixed_checks::reject(&spans,score::FAIL,37,&trigger,19,b"measurement failed");
+    Some(())
+}
+
+fn trigger_run(spans: &[u128]) -> Option<()> uses alloc, time, io {
+    let flat = fixed_checks::search(&spans,score::FLAT,19,None,&spans[0..0])?;
+    assert flat.stop == run::BUDGET && flat.costs.len() == 2*19 && flat.best == 0;
+    for i in 0usize..19 { assert point::get(&flat.costs,i) == u128::MAX; }
+    // Derive the trigger from the measured prefix, independent of proposal order.
+    let d = spans.len();
+    assert flat.points.len() == 2*19*d;
+    let mut trigger: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut trigger,d);
+    for j in 0usize..d { vec_push(&mut trigger,point::get(&flat.points,18*d+j)); }
+    late(&spans,&flat.points,&trigger)
+}
+
+#[test]
+fn wide_boxes_stop_immediately_on_a_late_hit_or_failure() uses alloc, time, io {
+    let pattern = [0u128,u128::MAX,1,3];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,32);
+    for j in 0usize..32 { vec_push(&mut spans,pattern[j%4]); }
+    assert trigger_run(&spans) == Some(());
+}
+
+fn coupled(spans: &[u128]) -> Option<()> uses alloc, time, io {
+    let t = fixed_checks::search(&spans,score::COUPLED,40,None,&spans[0..0])?;
+    assert t.stop == run::EXHAUSTED && t.costs.len() == 2*36 && t.points.len() == 2*36*96;
+    assert t.winner.len() == 2*96;
+    // Enumerate the 3 x 2 x 2 x 3 box independently of the visited table.
+    let mut seen = [false;36];
+    for i in 0usize..36 {
+        let start = i*96;
+        let a = point::get(&t.points,start);
+        let b = point::get(&t.points,start+16);
+        let c = point::get(&t.points,start+32);
+        let d = point::get(&t.points,start+95);
+        let index = (((a*2+b)*2+c)*3+d) as usize;
+        assert !seen[index];
+        seen[index] = true;
+        let expected = if a != d || b != c { 4u128 } else if a == 1 { 1+b } else { 2+b };
+        assert point::get(&t.costs,i) == expected;
+    }
+    for i in 0usize..36 { assert seen[i]; }
+    assert point::get(&t.costs,t.best) == 1;
+    for j in 0usize..96 {
+        let value = if j == 0 || j == 95 { 1u128 } else { 0u128 };
+        assert point::get(&t.winner,j) == value;
+    }
+    Some(())
+}
+
+#[test]
+fn coupled_pairs_exhaust_the_box_across_pinned_fields() uses alloc, time, io {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,96);
+    for j in 0usize..96 {
+        let span = if j == 0 || j == 95 { 2u128 } else if j == 16 || j == 32 { 1u128 } else { 0u128 };
+        vec_push(&mut spans,span);
+    }
+    assert coupled(&spans) == Some(());
+}

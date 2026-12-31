@@ -1,0 +1,73 @@
+// The --plain-more mode. --matched-more lists one tile with three coronas, a
+// row of five hexagons with bumps and dents. Search it again with more steps,
+// then study its plain shapes from scratch as --plain does.
+const CELLS: usize = 5;
+const STEPS: usize = 100000;
+
+// The marks as --matched-more prints them, six per cell.
+fn tile(text: &[u8], marks: &mut [usize]) -> u128 {
+    assert text.len() == 6*CELLS;
+    let mut key = 0u128;
+    for i in 0usize..CELLS { key = key | ((i as u128) << ((8*i) as u32)); }
+    for i in 0usize..6*CELLS {
+        marks[i] = if text[i] == 98 { marked::BUMP } else if text[i] == 100 { marked::DENT }
+                   else { marked::INNER };
+    }
+    key
+}
+
+pub fn listed(marks: &mut [usize]) -> u128 { tile(b".ddddb.dd.bb.dd.bb.dd.bbbdd.bb", &mut marks) }
+
+pub fn report() uses io, alloc {
+    let mut f = marked::new();
+    let mut given = [0usize; 60];
+    let mut marks = [0usize; 60];
+    let key = listed(&mut given);
+    let p = edges::probe(&mut f, key, CELLS, &given, edges::PAIRS, STEPS, matching::CAP);
+    let mut bumps = 0usize;
+    let mut dents = 0usize;
+    for e in 0usize..6*CELLS {
+        if given[e] == marked::BUMP { bumps += 1; }
+        if given[e] == marked::DENT { dents += 1; }
+    }
+    print_str("family,cells,coronas,next_depth,tile\n");
+    matching::title(edges::PAIRS);
+    matching::comma(CELLS); matching::comma(p.depth); matching::name(p.outcome); print_str(",");
+    matching::draw(key, CELLS, &given);
+    print_str("\nsteps"); matching::comma(p.steps);
+    if f.loose { print_str(",loose_cover,yes"); } else { print_str(",loose_cover,no"); }
+    print_str(",bumps"); matching::comma(bumps);
+    print_str(",dents"); matching::comma(dents);
+    print_str("\nkind,scale,swapped,replayed_coronas,");
+    plain::heading();
+    println();
+    let mut list: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut open: Vec<usize> = vec_new();
+    for swap in 0usize..2 {
+        for e in 0usize..6*CELLS { marks[e] = if swap == 1 { plain::swapped(given[e]) } else { given[e] }; }
+        let turned = marked::described(key, CELLS, &marks);
+        for scale in 0usize..realize::SCALES {
+            if !realize::fits(scale, edges::PAIRS) { continue; }
+            let shape = realize::plain(&turned, scale);
+            print_str("plain");
+            plain::scale_name(scale);
+            matching::comma(swap);
+            if !wide::allowed(&shape) { print_str(",outside_limits\n"); continue; }
+            if plain::stored(&list, &ends, &shape) { print_str(",repeated\n"); continue; }
+            plain::store(&mut list, &mut ends, &shape);
+            assert plain::converted(&mut f, key, CELLS, &marks, edges::PAIRS, p.depth, scale, &shape);
+            matching::comma(p.depth);
+            print_str(",");
+            let r = plain::study(&shape, 1, plain::COPIES, matching::CAP);
+            plain::line(&shape, &r);
+            println();
+            plain::shown(&shape, &r);
+            if r.copies == 0 && !r.refuted {
+                assert vec_try_reserve(&mut open, 1);
+                vec_push(&mut open, ends.len()-1);
+            }
+        }
+    }
+    plain::rounds(&list, &ends, &open);
+}

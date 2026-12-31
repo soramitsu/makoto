@@ -1,0 +1,162 @@
+// Learn numerical coordinates by interventions. The budget counts every
+// teacher call including repeated rows. Verification consumes only the tape.
+use model::Model;
+use model::Factor;
+use model::Axis;
+use model::Term;
+use probes::Tape;
+use probes::ask;
+use oracle::Teacher;
+
+fn residual(axes: &[Axis], scales: &[u64], terms: &[Term], factors: &[Factor], origin: i128,
+             row: &[u64], y: i128) -> Option<i128> {
+    let value = model::value(&axes,&scales,&terms,&factors,origin,&row)?;
+    model::minus(y,value)
+}
+
+fn append(terms: &mut Vec<Term>, saved: &mut Vec<Factor>, coefficient: i128, factors: &[Factor]) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut terms,1) || !vec_try_reserve(&mut saved,factors.len()) { return None; }
+    let first = saved.len();
+    for k in 0usize..factors.len() { vec_push(&mut saved,factors[k]); }
+    let term = Term { coefficient: coefficient, start: first, end: saved.len() };
+    vec_push(&mut terms,term);
+    Some(())
+}
+
+fn seen(terms: &[Term], saved: &[Factor], factors: &[Factor]) -> bool {
+    for i in 0usize..terms.len() {
+        let term = terms[i];
+        if term.end-term.start != factors.len() { continue; }
+        let mut same = true;
+        for j in 0usize..factors.len() {
+            let f = saved[term.start+j];
+            if f.axis != factors[j].axis || f.place != factors[j].place { same = false; break; }
+        }
+        if same { return true; }
+    }
+    false
+}
+
+// Remove a nonzero digit if its removal still leaves a discrepancy.
+// Iterate to a minimal witness, then measure its unit product.
+fn interaction(axes: &[Axis], scales: &[u64], terms: &mut Vec<Term>, saved: &mut Vec<Factor>,
+               origin: i128, row: &[u64], probe: &mut [u64], t: &mut Teacher,
+               log: &mut Tape, frozen: &Model) -> Option<()> uses alloc {
+    let mut factors: Vec<Factor> = vec_new();
+    for j in 0usize..axes.len() {
+        let a = axes[j];
+        let x = row[a.column];
+        probe[a.column] = x;
+        for i in 0usize..a.end-a.start {
+            if model::digit(&scales,a,i,x) != 0 {
+                if !vec_try_reserve(&mut factors,1) { return None; }
+                vec_push(&mut factors,Factor { axis: j, place: i });
+            }
+        }
+    }
+    let mut n = factors.len();
+    while n != 0 {
+        let mut kept = 0usize;
+        for i in 0usize..n {
+            let f = factors[i];
+            let a = axes[f.axis];
+            let x = probe[a.column];
+            probe[a.column] = x-model::digit(&scales,a,f.place,x)*scales[a.start+f.place];
+            let y = ask(&mut t,&mut log,&frozen,&probe)?;
+            let gap = residual(&axes,&scales,&terms,&saved,origin,&probe,y)?;
+            if gap == 0 {
+                probe[a.column] = x;
+                factors[kept] = f;
+                kept += 1;
+            }
+        }
+        if kept == n { break; }
+        n = kept;
+    }
+    if n == 0 || seen(&terms,&saved,&factors[0..n]) { return None; }
+    for j in 0usize..axes.len() { probe[axes[j].column] = 0; }
+    for i in 0usize..n {
+        let f = factors[i];
+        let a = axes[f.axis];
+        probe[a.column] += scales[a.start+f.place];
+    }
+    let unit = ask(&mut t,&mut log,&frozen,&probe)?;
+    let coefficient = residual(&axes,&scales,&terms,&saved,origin,&probe,unit)?;
+    if coefficient == 0 { return None; }
+    append(&mut terms,&mut saved,coefficient,&factors[0..n])
+}
+
+fn construct(rows: &[u64], widths: &[usize], labels: &[u64],
+             t: &mut Teacher, log: &mut Tape, frozen: &Model) -> Option<Model> uses alloc {
+    let n = widths.len();
+    let mut probe: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut probe,n) { return None; }
+    for j in 0usize..n { vec_push(&mut probe,0u64); }
+    let origin = ask(&mut t,&mut log,&frozen,&probe)?;
+    let active = probes::fields(&rows,&labels,&mut probe,origin,&mut t,&mut log,&frozen)?;
+    let mut axes: Vec<Axis> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut saved: Vec<Factor> = vec_new();
+    let contexts = if labels.len() > 32 { 32usize } else { labels.len() };
+    for j in 0usize..n {
+        if active[j] == 0 { continue; }
+        let scales = places::infer(j,model::limit(widths[j]),&rows[0..contexts*n],n,&mut t,&mut log,&frozen)?;
+        if !vec_try_reserve(&mut axes,1) || !vec_try_reserve(&mut values,scales.len()) { return None; }
+        let start = values.len();
+        let axis = axes.len();
+        for i in 0usize..scales.len() {
+            let p = scales[i];
+            vec_push(&mut values,p);
+            probe[j] = p;
+            let y = ask(&mut t,&mut log,&frozen,&probe)?;
+            if y != origin {
+                let mut unit: Vec<Factor> = vec_new();
+                if !vec_try_reserve(&mut unit,1) { return None; }
+                vec_push(&mut unit,Factor { axis: axis, place: i });
+                append(&mut terms,&mut saved,y-origin,&unit)?;
+            }
+        }
+        probe[j] = 0;
+        let a = Axis { column: j, start: start, end: values.len() };
+        vec_push(&mut axes,a);
+    }
+    while true {
+        let before = terms.len();
+        for i in 0usize..labels.len() {
+            while true {
+                let gap = residual(&axes,&values,&terms,&saved,origin,&rows[i*n..i*n+n],labels[i] as i128)?;
+                if gap == 0 { break; }
+                interaction(&axes,&values,&mut terms,&mut saved,origin,
+                            &rows[i*n..i*n+n],&mut probe,&mut t,&mut log,&frozen)?;
+            }
+        }
+        if before == terms.len() { break; }
+    }
+    let m = Model { axes: axes, scales: values, terms: terms, factors: saved,
+        intercept: origin, output: frozen.output, queries: 0 };
+    Some(m)
+}
+
+pub fn learn(rows: &[u64], widths: &[usize], labels: &[u64], output: usize, t: &mut Teacher)
+    -> Option<Model> uses alloc {
+    let n = widths.len();
+    if n == 0 || output == 0 || output > 64 || labels.len() < 2
+        || rows.len()%n != 0 || rows.len()/n != labels.len() { return None; }
+    for j in 0usize..n {
+        if widths[j] == 0 || widths[j] > 64 { return None; }
+        let bound = model::limit(widths[j]);
+        for i in 0usize..labels.len() { if rows[i*n+j] > bound { return None; } }
+    }
+    let high = model::limit(output);
+    for i in 0usize..labels.len() { if labels[i] > high { return None; } }
+    let mut tape = Tape { answers: vec_new(), replay: false, index: 0 };
+    let blank = model::empty(output);
+    let mut m = construct(&rows,&widths,&labels,&mut t,&mut tape,&blank)?;
+    if !model::valid(&m,&widths) { return None; }
+    tape.replay = true;
+    let again = construct(&rows,&widths,&labels,&mut t,&mut tape,&m)?;
+    if tape.index != tape.answers.len() || !model::same(&m,&again) { return None; }
+    m.queries = tape.index;
+    Some(m)
+}

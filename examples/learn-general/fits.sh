@@ -1,8 +1,8 @@
 # shellcheck shell=sh
 # Shared by benchmark.sh and probes.sh, which set `example` to this
-# directory. Uses the tools in target/selfhost or MAKOTO_TOOLS.
+# directory. Uses the tools in target/toolchain or MAKOTO_TOOLS.
 root=$(CDPATH='' cd "$example/../.." && pwd -P)
-MAKOTO_TOOLS=${MAKOTO_TOOLS:-$root/target/selfhost}
+MAKOTO_TOOLS=${MAKOTO_TOOLS:-$root/target/toolchain}
 export MAKOTO_TOOLS
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-photometry.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -13,7 +13,7 @@ if [ -z "${LEARN_PARTS:-}" ]; then
     LEARN_PARTS=$tmp/parts
     mkdir "$LEARN_PARTS"
     for name in link general-learn-input exam-input general-digests; do
-        sh "$root/selfhost/learn/plane/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$LEARN_PARTS/$name" "$name" & jobs="$jobs $!"
+        sh "$root/toolchain/learn/plane/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$LEARN_PARTS/$name" "$name" & jobs="$jobs $!"
     done
     finish
 fi
@@ -30,7 +30,7 @@ fit() {
         meter) item=score ;;
         calibration) item=corrected error=1 ;;
     esac
-    sh "$root/selfhost/learn/general/learn.sh" "$example" --item "$module::$item" --as "$module::preview" \
+    sh "$root/toolchain/learn/general/learn.sh" "$example" --item "$module::$item" --as "$module::preview" \
         --max-error "$error" --compare --out "$tmp/$name" "$@" > "$tmp/$name.log" 2>&1
 }
 # The kind of model, the number of exact inputs and all inputs.

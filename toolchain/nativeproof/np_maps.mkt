@@ -1,0 +1,217 @@
+// Equations of whole maps, for two preparations of makoto-linear/4. Both
+// match the regenerated goal exactly, and only a whole premise counts.
+//
+// cancel    a write of a key and the write that takes it back: the value of
+//           the key in a premise, or its absence. A specification function
+//           with the two writes as its cases needs the premise for each case.
+// updates   writes of two different keys in either order, two writes of one
+//           key, and the removal of an absent key.
+use np_goal::Goal;
+use np_goal::carriers;
+use np_goal::fail;
+use np_goal::repeats_binder;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_term::F_MAP_INSERT;
+use np_term::F_MAP_REMOVE;
+use np_term::applies;
+use np_term::constant;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::APP;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::LIST_C;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NE;
+use ob_term::NONE;
+use ob_term::OPTION_C;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::SPECFN;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::call2;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_unfold::Definitions;
+
+const MAX_FACTS: usize = 96;
+
+// The carrier of a goal variable, or 0 for another term.
+fn carrier(vars: &Table, a: u64, t: &Terms) -> u64 { if kind(&t,a) == VAR { get(&vars,arg(&t,a,0)) } else { 0 } }
+
+fn absent(m: u64, key: u64, t: &mut Terms) -> u64 uses alloc {
+    let dom = call1(b"Makoto.V2.Map.dom",m,&mut t);
+    let member = call2(b"Makoto.V2.Set.contains",dom,key,&mut t);
+    let yes = leaf(BTRUE,&mut t);
+    let present = eq(member,yes,&mut t);
+    ob_term::not(present,&mut t)
+}
+
+// The two cases of a match on the option `saved`: the elements of the vector
+// in the first case, the first case and the second. False for another term.
+fn cases(vars: &Table, a: u64, saved: u64, out: &mut [u64], t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) != MATCH || count(&t,a) != 5 { return false; }
+    let some = arg(&t,a,1);
+    if arg(&t,a,0) != saved || kind(&t,some) != P_SOME || kind(&t,arg(&t,a,3)) != P_NONE { return false; }
+    let b = arg(&t,some,0);
+    if b == 0 || get(&vars,b-1) != 0 { return false; }
+    let x = ob_term::var(b-1,&mut t);
+    let elems = ob_term::name(b"elems",&mut t);
+    out[0] = ob_term::proj(x,elems,&mut t);
+    out[1] = arg(&t,a,2);
+    out[2] = arg(&t,a,4);
+    true
+}
+
+fn is_none_of(a: u64, c: u64, t: &Terms) -> bool { kind(&t,a) == NONE && arg(&t,a,0) == c }
+
+// The premise for both cases of a function that writes a map back.
+fn restores(d: &Definitions, vars: &Table, g: &Goal, call: u64, m: u64, lookup: u64, missing: u64, t: &mut Terms) -> bool uses alloc {
+    let map = carrier(&vars,m,&t);
+    let first = arg(&t,call,1);
+    let key = arg(&t,call,2);
+    let saved = arg(&t,call,3);
+    let option = carrier(&vars,saved,&t);
+    let item = arg(&t,map,1);
+    if option == 0 { return false; }
+    if kind(&t,option) != OPTION_C || kind(&t,item) != LIST_C { return false; }
+    let payload = arg(&t,option,0);
+    if kind(&t,payload) != VECTOR_C { return false; }
+    if arg(&t,payload,0) != arg(&t,item,0) { return false; }
+    let row = ob_bodies::body(&d.bodies,arg(&t,call,0));
+    if row == 0 { return false; }
+    if ob_bodies::arity(&d.bodies,row) != 3 || ob_bodies::result_carrier(&d.bodies,row) != map { return false; }
+    if ob_bodies::param_carrier(&d.bodies,row,0) != map || ob_bodies::param_carrier(&d.bodies,row,1) != arg(&t,map,0) || ob_bodies::param_carrier(&d.bodies,row,2) != option { return false; }
+    // The body for these arguments, never the name of the function.
+    let body = ob_copy::observed_body(&d.bodies,call,&vars,&mut t);
+    if body == 0 { return false; }
+    let mut own = [0u64;3];
+    if !cases(&vars,body,saved,&mut own,&mut t) { return false; }
+    let write = ob_term::call3(b"Makoto.V2.Map.insert",first,key,own[0],&mut t);
+    let remove = call2(b"Makoto.V2.Map.remove",first,key,&mut t);
+    if own[1] != write || own[2] != remove { return false; }
+    for i in 0usize..g.hyps.len() {
+        let mut fact = [0u64;3];
+        if !cases(&vars,g.hyps[i],saved,&mut fact,&mut t) { continue; }
+        let present = call1(b"some",fact[0],&mut t);
+        let known = eq(lookup,present,&mut t);
+        if fact[1] == known && fact[2] == missing { return true; }
+    }
+    false
+}
+
+fn cancels(d: &Definitions, vars: &Table, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    if !is_op(&t,g.claim,EQ) { return false; }
+    let call = left(&t,g.claim);
+    let m = right(&t,g.claim);
+    let map = carrier(&vars,m,&t);
+    if map == 0 { return false; }
+    if kind(&t,map) != MAP_C || kind(&t,call) != APP || count(&t,call) < 3 { return false; }
+    let first = arg(&t,call,1);
+    let key = arg(&t,call,2);
+    let value = arg(&t,map,1);
+    if carrier(&vars,key,&t) != arg(&t,map,0) { return false; }
+    // One write of any value, to this map and this key.
+    if applies(&t,first,3) == F_MAP_INSERT { if carrier(&vars,arg(&t,first,3),&t) != value { return false; } }
+    else if applies(&t,first,2) != F_MAP_REMOVE { return false; }
+    if arg(&t,first,1) != m || arg(&t,first,2) != key { return false; }
+    let lookup = call2(b"Makoto.V2.Map.get",m,key,&mut t);
+    let missing = absent(m,key,&mut t);
+    let n = count(&t,call)-1;
+    let head = arg(&t,call,0);
+    if kind(&t,head) == SPECFN { return if n == 3 { restores(&d,&vars,&g,call,m,lookup,missing,&mut t) } else { false }; }
+    let h = constant(&t,head);
+    if h == F_MAP_INSERT && n == 3 {
+        let saved = arg(&t,call,3);
+        if carrier(&vars,saved,&t) != value { return false; }
+        let present = call1(b"some",saved,&mut t);
+        let known = eq(lookup,present,&mut t);
+        return contains(&g.hyps,known);
+    }
+    if h != F_MAP_REMOVE || n != 2 { return false; }
+    if contains(&g.hyps,missing) { return true; }
+    for i in 0usize..g.hyps.len() {
+        let p = g.hyps[i];
+        if is_op(&t,p,EQ) { if left(&t,p) == lookup && is_none_of(right(&t,p),value,&t) { return true; } }
+    }
+    false
+}
+
+// Replace a goal that one of the rules proves.
+fn decide(good: bool, text: &[u8], g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !good { return fail(&mut g,&text,&mut t); }
+    let next = np_goal::new_goal(ob_term::yes(&mut t));
+    np_goal::replace_goal(&mut g,&next);
+    true
+}
+
+pub fn cancel(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if np_goal::binder_count(&g) > MAX_FACTS || g.hyps.len() > MAX_FACTS { return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t); }
+    let vars = carriers(&g);
+    let mut good = !repeats_binder(&g);
+    if good { good = cancels(&d,&vars,&g,&mut t); }
+    decide(good,b"no inverse map update",&mut g,&mut t)
+}
+
+// ---- Laws of two writes ---------------------------------------------------------------
+
+fn is_write(a: u64, t: &Terms) -> bool { applies(&t,a,3) == F_MAP_INSERT || applies(&t,a,2) == F_MAP_REMOVE }
+
+// Whether a write has the key and the value of the map variable `base`.
+fn typed(vars: &Table, base: u64, a: u64, t: &Terms) -> bool {
+    let map = carrier(&vars,base,&t);
+    if map == 0 { return false; }
+    if kind(&t,map) != MAP_C || carrier(&vars,arg(&t,a,2),&t) != arg(&t,map,0) { return false; }
+    count(&t,a) == 3 || carrier(&vars,arg(&t,a,3),&t) == arg(&t,map,1)
+}
+// Whether two writes are the same up to the map that they change.
+fn same_write(a: u64, b: u64, t: &Terms) -> bool {
+    let n = count(&t,a);
+    if arg(&t,a,0) != arg(&t,b,0) || n != count(&t,b) || arg(&t,a,2) != arg(&t,b,2) { return false; }
+    n == 3 || arg(&t,a,3) == arg(&t,b,3)
+}
+
+fn law(vars: &Table, g: &Goal, a: u64, b: u64, t: &mut Terms) -> bool uses alloc {
+    if !is_write(a,&t) { return false; }
+    let prefix = arg(&t,a,1);
+    let key = arg(&t,a,2);
+    if !is_write(prefix,&t) {
+        if prefix != b || count(&t,a) != 3 || !typed(&vars,prefix,a,&t) { return false; }
+        let missing = absent(prefix,key,&mut t);
+        return contains(&g.hyps,missing);
+    }
+    let base = arg(&t,prefix,1);
+    if !typed(&vars,base,prefix,&t) || !typed(&vars,base,a,&t) || !is_write(b,&t) { return false; }
+    let next = arg(&t,b,1);
+    let first = arg(&t,prefix,2);
+    if first == key { return next == base && same_write(b,a,&t); }
+    if !is_write(next,&t) { return false; }
+    if arg(&t,next,1) != base || !same_write(next,a,&t) || !same_write(b,prefix,&t) { return false; }
+    // Two names of keys say nothing about their values.
+    let apart = ob_term::infix(NE,first,key,&mut t);
+    let turned = ob_term::infix(NE,key,first,&mut t);
+    contains(&g.hyps,apart) || contains(&g.hyps,turned)
+}
+
+pub fn updates(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if np_goal::binder_count(&g) > MAX_FACTS || g.hyps.len() > MAX_FACTS { return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t); }
+    if !is_op(&t,g.claim,EQ) { return fail(&mut g,b"no map equation",&mut t); }
+    let a = left(&t,g.claim);
+    let b = right(&t,g.claim);
+    let vars = carriers(&g);
+    let mut good = !repeats_binder(&g);
+    if good { good = law(&vars,&g,a,b,&mut t); if !good { good = law(&vars,&g,b,a,&mut t); } }
+    decide(good,b"no checked map update law",&mut g,&mut t)
+}

@@ -1,0 +1,288 @@
+// Run every #[test] function and example of a Core program and require each
+// specification check on the way to be decided. `kamotsu test` accepts a
+// check that ran out of budget. This program does not, and it does not accept
+// an undefined check, an unexplored ghost branch or a dropped record either.
+//
+//   cases run CORE [ITEMS]     print "all cases", then the numbers of tests,
+//                              examples, steps and checks held, with tabs in
+//                              between. ITEMS names a file with one function
+//                              a line. A line "open items" then comes first,
+//                              for the tests among them. An item that is not
+//                              a test is an error.
+//   cases paths CORE           call the two readers of operator_profile with
+//                              no scratch space, over 7 sizes and 8 lengths
+//
+// CORE is the output of `makotoc emit-core`. The limits are the defaults of
+// the reference interpreter. Status 0 when everything held, 1 for a case that
+// did not, 2 for a wrong command line or an unreadable program.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_types::put;
+use core_types::put_name;
+use int_heap::V;
+use int_heap::put_word;
+use int_state::Exec;
+use std::file_args::path_argument;
+
+const NO_FUNCTION: u64 = 18446744073709551615;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn complain(a: &[u8], b: &[u8]) uses io {
+    eprint_bytes(b"cases: ");
+    eprint_bytes(&a);
+    eprint_bytes(&b);
+    eprint_bytes(b"\n");
+}
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path, 4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    image::decode(&s, ty, &input)
+}
+
+// Whether no check of the last run is left open.
+fn decided(x: &Exec) -> bool {
+    x.failed == 0 && x.unknown == 0 && x.ill_defined == 0 && x.unexplored == 0 && x.dropped == 0 && x.conformance.len() == 0
+}
+
+fn count(out: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    put(&mut out, b" ");
+    put_word(&mut out, n);
+    put(&mut out, b" ");
+    put(&mut out, &name);
+}
+
+fn first_check(x: &Exec, p: &Image, list: &Vec<u64>, title: &[u8], out: &mut Vec<u8>) uses alloc {
+    if list.len() < int_state::RECORD || list[int_state::R_CHECKED] == 0 { return; }
+    put(&mut out, &title);
+    int_run::put_check(&p, &list[0..int_state::RECORD], &mut out);
+    if list[int_state::R_REASON] != 0 { put(&mut out, b": "); int_heap::put_text(&x.h, list[int_state::R_REASON], &mut out); }
+}
+
+// Say why a case was not accepted.
+fn explain(x: &Exec, p: &Image, name: &[u8]) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b" stopped with code ");
+    put_word(&mut out, x.stop);
+    put(&mut out, b" after");
+    count(&mut out, b"held", x.held);
+    count(&mut out, b"failed", x.failed);
+    count(&mut out, b"unknown", x.unknown);
+    count(&mut out, b"undefined", x.ill_defined);
+    count(&mut out, b"unexplored", x.unexplored);
+    count(&mut out, b"dropped", x.dropped);
+    first_check(&x, &p, &x.violations, b", first failure ", &mut out);
+    first_check(&x, &p, &x.undecided, b", first unknown ", &mut out);
+    complain(&name, &out);
+}
+
+fn function_name(p: &Image, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_name(&p, get(&p, item(&p, get(&p, p.root, core_ids::PROGRAM_FNS), i), core_ids::FUNC_NAME), &mut out);
+    out
+}
+
+// The line of `text` that is `name`, counted from 0, or the number of lines.
+fn line_of(text: &[u8], name: &[u8]) -> usize {
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && text[end] != 10 { end += 1; }
+        if is(&text[at..end], &name) { return n; }
+        n += 1;
+        at = end + 1;
+    }
+    n
+}
+
+fn lines(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() { if text[i] == 10 { n += 1; } }
+    n
+}
+
+struct Totals { tests: u64, examples: u64, steps: u64, held: u64, chosen: u64, chosen_held: u64 }
+
+fn tests(x: &mut Exec, p: &Image, items: &[u8], t: &mut Totals) -> bool uses alloc, io {
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        if get(&p, item(&p, fns, i), core_ids::FUNC_TEST) == 0 { continue; }
+        int_state::reset(&mut x);
+        let frame = int_state::new_frame(&mut x, &p, i as u64);
+        let returned = int_run::call(&mut x, &p, frame, false);
+        let name = function_name(&p, i);
+        if !returned || !int_run::passed(&x) || !decided(&x) { explain(&x, &p, &name); return false; }
+        t.tests += 1;
+        t.steps += x.steps;
+        t.held += x.held;
+        if line_of(&items, &name) < lines(&items) { t.chosen += 1; t.chosen_held += x.held; }
+    }
+    true
+}
+
+fn examples(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
+    let list = get(&p, p.root, core_ids::PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p, list) {
+        int_state::reset(&mut x);
+        let e = int_run::run_example(&mut x, &p, i);
+        // An example whose arguments cannot be executed did not run at all.
+        let good = e.ran && int_run::example_passed(&x, &e) && decided(&x);
+        if !good {
+            let mut name: Vec<u8> = vec_new();
+            put_name(&p, get(&p, item(&p, list, i), core_ids::EXAMPLE_NAME), &mut name);
+            explain(&x, &p, &name);
+            return false;
+        }
+        t.examples += 1;
+        t.steps += x.steps;
+        t.held += x.held;
+        int_run::release_example(&mut x, &e);
+    }
+    true
+}
+
+fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    int_state::reset(&mut x);
+    let constants = int_run::check_constants(&mut x, &p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 {
+        if constants.bad.len() != 0 { complain(b"a constant is not decided: ", &constants.text); }
+        else { complain(b"a constant is not decided: ", &constants.reasons); }
+        return false;
+    }
+    let mut t = Totals { tests: 0, examples: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
+    if !tests(&mut x, &p, &items, &mut t) { return false; }
+    let mut out: Vec<u8> = vec_new();
+    if chosen {
+        if t.chosen != lines(&items) as u64 { complain(b"an open item is not a test", b""); return false; }
+        put(&mut out, b"open items\t");
+        put_word(&mut out, t.chosen);
+        put(&mut out, b" original tests\t");
+        put_word(&mut out, t.chosen_held);
+        put(&mut out, b" checks held\n");
+    }
+    if !examples(&mut x, &p, &mut t) { return false; }
+    put(&mut out, b"all cases\t");
+    put_word(&mut out, t.tests);
+    put(&mut out, b" tests\t");
+    put_word(&mut out, t.examples);
+    put(&mut out, b" examples\t");
+    put_word(&mut out, t.steps);
+    put(&mut out, b" steps\t");
+    put_word(&mut out, t.held);
+    put(&mut out, b" checks held\n");
+    print_bytes(&out);
+    true
+}
+
+// ---- Readers without scratch space ------------------------------------------
+
+fn function(p: &Image, name: &[u8]) -> u64 uses alloc {
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        let own = function_name(&p, i);
+        if is(&own, &name) { return i as u64; }
+    }
+    NO_FUNCTION
+}
+
+// `size` bytes of 97, the length and 48 bytes of 1, as int_cases writes them.
+fn arguments(size: u64, length: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"([");
+    if size > 0 { put(&mut out, b"97"); }
+    if size > 1 { put(&mut out, b";"); put_word(&mut out, size); }
+    put(&mut out, b"],");
+    put_word(&mut out, length);
+    put(&mut out, b",[1;48])");
+    out
+}
+
+// Make the first scratch request observable without reading any host file. A
+// valid prefix reaches the allocation even if the slice behind it is longer.
+fn reader(x: &mut Exec, p: &Image, name: &[u8]) -> bool uses alloc, io {
+    let f = function(&p, &name);
+    if f == NO_FUNCTION { complain(b"no function ", &name); return false; }
+    let func = item(&p, get(&p, p.root, core_ids::PROGRAM_FNS), f as usize);
+    let params = get(&p, func, core_ids::FUNC_PARAMS);
+    let locals = get(&p, func, core_ids::FUNC_LOCALS);
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..len(&p, params) {
+        let local = get(&p, item(&p, params, i), core_ids::PARAM_LOCAL) as usize;
+        let ty = get(&p, item(&p, locals, local), core_ids::LOCALDECL_TY);
+        int_heap::widen(&mut types, i + 1);
+        types[i] = ty;
+    }
+    let sizes = [0u64, 1, 2, 4094, 4095, 4096, 4097];
+    let lengths = [0u64, 1, 2, 4094, 4095, 4096, 4097, 18446744073709551615];
+    let mut refused = 0u64;
+    let mut reached = 0u64;
+    for i in 0usize..7 {
+        for j in 0usize..8 {
+            let text = arguments(sizes[i], lengths[j]);
+            int_state::reset(&mut x);
+            let args = int_cases::decode(&mut x.h, &p, &types, &text);
+            let n = 2 * int_heap::len(&x.h, args.d);
+            if n != 6 { complain(b"unreadable arguments for ", &name); return false; }
+            let mut cells = [0u64; 6];
+            for k in 0usize..6 { cells[k] = x.h.cells[(args.d as usize) + int_heap::HEAD + k]; }
+            let mut message: Vec<u8> = vec_new();
+            let frame = int_run::prepare(&mut x, &p, f, &cells, &cells[0..0], &mut message);
+            if frame == 0 { complain(b"", &message); return false; }
+            let returned = int_run::call(&mut x, &p, frame, true);
+            let valid = lengths[j] >= 1 && lengths[j] <= 4095 && lengths[j] <= sizes[i];
+            let expected = if valid { !returned && x.stop == int_state::WORKSPACE }
+                else { returned && x.returned.t & 31 == int_heap::NONE };
+            if !expected || !decided(&x) { explain(&x, &p, &name); complain(b"with ", &text); return false; }
+            if valid { reached += 1; } else { refused += 1; }
+            int_heap::release(&mut x.h, args);
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &name);
+    put(&mut out, b" rejected ");
+    put_word(&mut out, refused);
+    put(&mut out, b" malformed lengths without scratch, ");
+    put_word(&mut out, reached);
+    put(&mut out, b" reached allocation\n");
+    print_bytes(&out);
+    true
+}
+
+fn paths(p: &Image) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    x.max_workspace = 0;
+    reader(&mut x, &p, b"operator_profile::read") && reader(&mut x, &p, b"operator_profile::read_policy")
+}
+
+fn work() -> Option<bool> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let file = path_argument(2)?;
+    let mut tail = [0u8; 1];
+    let more = os_arg(3, &mut tail) != -2;
+    let mut items: Vec<u8> = vec_new();
+    if more {
+        if !is(&mode, b"run") || os_arg(4, &mut tail) != -2 { return None; }
+        let name = path_argument(3)?;
+        items = match std::file_snapshot::read(&name, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
+        if items.len() > 0 && items[items.len() - 1] != 10 { return None; }
+    }
+    let p = load(&file)?;
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p, &mut ill) { complain(b"", &ill); return Some(false); }
+    if is(&mode, b"run") { return Some(run(&p, &items, more)); }
+    if is(&mode, b"paths") { return Some(paths(&p)); }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match work() {
+        Some(good) => { return if good { 0u8 } else { 1u8 }; }
+        None => { complain(b"usage: cases run CORE [ITEMS] | paths CORE", b""); return 2; }
+    }
+}

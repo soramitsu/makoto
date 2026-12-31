@@ -328,7 +328,7 @@ no imports.
 ```sh
 src=examples/learn-earth-moon/split-a
 out=$(mktemp -d)
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$src/main.mkt" > "$out/study.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$src/main.mkt" > "$out/study.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$out/study.c" -o "$out/test"
 "$out/test"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$out/study.c" -o "$out/run"

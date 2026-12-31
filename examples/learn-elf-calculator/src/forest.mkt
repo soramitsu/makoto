@@ -1,5 +1,5 @@
 fn empty() -> chain::Forest {
-    chain::Forest { step: [0u64;4], count: 0,
+    chain::Forest { step: [0u64;4], div: [0u64;4], count: 0,
         left: [0usize;128], right: [0usize;128], channel: [0usize;128],
         hops: [0usize;128], links: 0, group: [0usize;128], cap: 0, value: 0 }
 }
@@ -34,18 +34,35 @@ fn shortlist(xs: &[u64], steps: &mut [u64]) -> usize {
 // Kruskal in hop order. Each merge saves one estimated ten-instruction
 // start at the cost of its hops. No target is charged twice in a cycle.
 fn connect(xs: &[u64], steps: &[u64]) -> chain::Forest {
+    let div = [0u64;4];
+    joint(&xs,&steps,&div)
+}
+
+// Edge priority equals the number of instructions after the two
+// constants have been pinned. A nonintegral ratio costs two per hop.
+fn joint(xs: &[u64], steps: &[u64], div: &[u64]) -> chain::Forest {
     let mut s = empty();
     let mut degree = [0usize;128];
     for i in 0usize..xs.len() { s.group[i] = i; }
     s.count = steps.len();
-    for i in 0usize..s.count { s.step[i] = steps[i]; }
-    for hops in 1usize..5 {
+    let mut need = s.count;
+    for i in 0usize..s.count {
+        s.step[i] = steps[i]; s.div[i] = div[i];
+        if div[i] > 1 { need += 1; }
+    }
+    if need > 4 { return empty(); }
+    for price in 1usize..5 {
         for k in 0usize..s.count {
-            let delta = steps[k]*(hops as u64);
-            let mut i = 0usize;
-            for j in 1usize..xs.len() {
-                while i < j && xs[i]+delta < xs[j] { i += 1; }
-                if i == j || xs[i]+delta != xs[j] || s.group[i] == s.group[j] { continue; }
+            if div[k] > 1 && price%2 != 0 { continue; }
+            let hops = if div[k] > 1 { price/2 } else { price };
+            let mut j = 1usize;
+            for i in 0usize..xs.len() {
+                let y = if div[k] == 0 { xs[i]+steps[k]*(hops as u64) }
+                    else { chain::scaled(xs[i],steps[k],div[k],hops,xs[xs.len()-1]) };
+                if y == 0 { continue; }
+                while j < xs.len() && xs[j] < y { j += 1; }
+                if j == xs.len() { break; }
+                if xs[j] != y || s.group[i] == s.group[j] { continue; }
                 let u = s.group[i];
                 let v = s.group[j];
                 for m in 0usize..xs.len() { if s.group[m] == v { s.group[m] = u; } }
@@ -53,7 +70,7 @@ fn connect(xs: &[u64], steps: &[u64]) -> chain::Forest {
                 s.channel[s.links] = k; s.hops[s.links] = hops;
                 degree[i] += 1; degree[j] += 1;
                 s.links += 1;
-                s.value += 10-hops;
+                s.value += 10-price;
             }
         }
     }
@@ -65,32 +82,64 @@ fn connect(xs: &[u64], steps: &[u64]) -> chain::Forest {
     let mut branches = 1usize;
     for i in 0usize..xs.len() { if degree[i] >= 3 { branches += 1; } }
     if branches < peak { peak = branches; }
-    s.cap = 47-s.count-peak;
+    s.cap = 47-need-peak;
     if s.cap > 43 { s.cap = 43; }
     s
 }
 
 fn plan(xs: &[u64], budget: usize) -> chain::Forest {
+    layout(&xs,budget,false)
+}
+
+// Reduced ratios with at least three hits supplement the original
+// difference list. Keep the 24 most common, lexicographic on ties.
+fn ratios(xs: &[u64], steps: &mut [u64], div: &mut [u64], from: usize) -> usize {
+    let mut hits = [0usize;4225];
+    for j in 1usize..xs.len() {
+        for i in 0usize..j {
+            let g = basis::gcd(xs[i],xs[j]);
+            let a = xs[j]/g;
+            if a <= 64 { hits[(65*a+xs[i]/g) as usize] += 1; }
+        }
+    }
+    let mut n = from;
+    for k in 0usize..24 {
+        let mut top = 2usize;
+        let mut at = 0usize;
+        for i in 0usize..4225 {
+            if hits[i] > top { top = hits[i]; at = i; }
+        }
+        if at == 0 { break; }
+        steps[n] = (at/65) as u64; div[n] = (at%65) as u64;
+        hits[at] = 0; n += 1;
+    }
+    n
+}
+
+fn layout(xs: &[u64], budget: usize, mixed: bool) -> chain::Forest {
     let mut s = empty();
     if xs.len() < 16 || xs.len() > 128 || xs[0] <= 4096 || budget == 0 || budget > 4 {
         return s;
     }
-    let mut steps = [0u64;32];
-    let n = shortlist(&xs,&mut steps);
+    let mut steps = [0u64;56];
+    let mut denom = [0u64;56];
+    let mut n = shortlist(&xs,&mut steps);
+    if mixed { n = ratios(&xs,&mut steps,&mut denom,n); }
     let mut active = [0u64;4];
+    let mut div = [0u64;4];
     for k in 0usize..budget {
-        let mut pick = 0u64;
+        let mut pick = n;
         let mut best = s.value;
         for i in 0usize..n {
             if steps[i] == 0 { continue; }
-            active[k] = steps[i];
-            let alt = connect(&xs,&active[0..k+1]);
-            if alt.value > best { pick = steps[i]; best = alt.value; }
+            active[k] = steps[i]; div[k] = denom[i];
+            let alt = joint(&xs,&active[0..k+1],&div);
+            if alt.value > best { pick = i; best = alt.value; }
         }
-        if pick == 0 || best < s.value+16 { break; }
-        active[k] = pick;
-        s = connect(&xs,&active[0..k+1]);
-        for i in 0usize..n { if steps[i] == pick { steps[i] = 0; } }
+        if pick == n || best < s.value+16 { break; }
+        active[k] = steps[pick]; div[k] = denom[pick];
+        s = joint(&xs,&active[0..k+1],&div);
+        steps[pick] = 0;
     }
     if s.links < 5 || s.links*6 < xs.len() { return empty(); }
     s
@@ -187,6 +236,102 @@ pub fn assess(start: &[u64], goals: &[u64], limit: u64, policy: usize, id: usize
     if s.count > 0 { return measure(&start,&goals,limit,&s,policy,id,&mut trace,&mut out); }
     let reply = scatter::solve(&start,&goals,limit,3,&mut out)?;
     Some(reply[0])
+}
+
+// A fractional edge can displace two single-operand differences.
+// Reconsider the all-additive plan before building any program.
+// Retain the mixed graph on ties. A ratio-free greedy path already
+// made exactly the same choices as the additive path.
+fn scout(xs: &[u64]) -> chain::Forest {
+    let mixed = layout(&xs,4,true);
+    for k in 0usize..mixed.count {
+        if mixed.div[k] != 0 {
+            let plain = plan(&xs,4);
+            if plain.value > mixed.value { return plain; }
+            return mixed;
+        }
+    }
+    if mixed.count == 0 { return plan(&xs,4); }
+    mixed
+}
+
+// Consider replacing one channel and optionally adding one unused
+// channel. Retain the original layout on a tie. The list of operand
+// pairs is the same as in the first pass. No programs are built here.
+fn improve(xs:&[u64])->chain::Forest {
+    let s=scout(&xs);
+    if s.count==0 {return empty();}
+    let mut steps=[0u64;56];let mut div=[0u64;56];
+    let offsets=shortlist(&xs,&mut steps);
+    let end=ratios(&xs,&mut steps,&mut div,offsets);
+    let mut best=joint(&xs,&s.step[0..s.count],&s.div);
+    for skip in 0usize..s.count {
+        let mut trial=[0u64;4];let mut den=[0u64;4];
+        let mut count=0usize;
+        for k in 0usize..s.count {
+            if k!=skip {trial[count]=s.step[k];den[count]=s.div[k];count+=1;}
+        }
+        let mut first=0usize;
+        let mut pick=end;
+        for k in 0usize..end {
+            let mut held=false;
+            for j in 0usize..s.count {
+                if steps[k]==s.step[j] && div[k]==s.div[j] {held=true;}
+            }
+            if held {continue;}
+            trial[count]=steps[k];den[count]=div[k];
+            let next=joint(&xs,&trial[0..count+1],&den);
+            if next.value>first {first=next.value;pick=k;}
+        }
+        if pick==end {continue;}
+        trial[count]=steps[pick];den[count]=div[pick];
+        if first>best.value {best=joint(&xs,&trial[0..count+1],&den);}
+        if count>=3 || s.div[skip]<=1 || div[pick]>1 {continue;}
+        count+=1;
+        for k in 0usize..offsets {
+            let mut held=false;
+            for j in 0usize..count {if trial[j]==steps[k] && den[j]==0 {held=true;}}
+            if held {continue;}
+            trial[count]=steps[k];den[count]=0;
+            let next=joint(&xs,&trial[0..count+1],&den);
+            if next.value>best.value {best=joint(&xs,&trial[0..count+1],&den);}
+        }
+    }
+    best
+}
+
+pub fn pivot(start:&[u64], goals:&[u64], limit:u64, out:&mut [u8])->Option<usize> uses alloc {
+    let mut points:Vec<u64> = vec_new();
+    let mut savings:Vec<u64> = vec_new();
+    let mut trace=[0usize;28];
+    refine(&start,&goals,limit,14,1,&mut points,&mut savings,&mut trace,&mut out)
+}
+
+pub fn compare(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8]) -> Option<usize> uses alloc {
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
+    let mut trace = [0usize;28];
+    refine(&start,&goals,limit,13,1,&mut points,&mut savings,&mut trace,&mut out)
+}
+
+pub fn refine(start: &[u64], goals: &[u64], limit: u64, policy: usize, id: usize,
+              points: &mut Vec<u64>, savings: &mut Vec<u64>, trace: &mut [usize], out: &mut [u8])
+              -> Option<usize> uses alloc {
+    if !replay::valid(&start,&goals,limit) { return None; }
+    if policy == 13 || policy == 14 {
+        let mut chosen = empty();
+        if policy == 14 {chosen = improve(&goals);} else {chosen=scout(&goals);}
+        return finalists::run(&start,&goals,limit,&chosen,11,id,&mut points,&mut savings,&mut trace,&mut out);
+    }
+    let s = layout(&goals,4,policy >= 11);
+    finalists::run(&start,&goals,limit,&s,policy,id,&mut points,&mut savings,&mut trace,&mut out)
+}
+
+pub fn orbit(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8]) -> Option<usize> uses alloc {
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
+    let mut trace = [0usize;28];
+    refine(&start,&goals,limit,11,1,&mut points,&mut savings,&mut trace,&mut out)
 }
 
 pub fn solve(start: &[u64], goals: &[u64], limit: u64, budget: usize, out: &mut [u8])
@@ -294,4 +439,91 @@ fn branched_rejections_and_probe_order() uses alloc {
             assert found;
         }
     }
+}
+
+#[test]
+fn rational_edge_reversal_and_selective_controls() uses alloc {
+    assert chain::scaled(8,3,2,2,18) == 18;
+    assert chain::scaled(8,3,2,2,17) == 0;
+    assert chain::scaled(7,3,2,1,20) == 0;
+    assert chain::scaled(6,3,2,2,50) == 0;
+    assert chain::scaled(1000000000000000000,64,1,1,1000000000000000000) == 0;
+    let mut xs = [0u64;16];
+    xs[0] = 65536;
+    for i in 1usize..16 { xs[i] = xs[i-1]/2*3; }
+    let start = [1u64,2,3,xs[8]];
+    let mut g = layout(&xs,4,true);
+    assert g.count == 1 && g.step[0] == 3 && g.div[0] == 2;
+    assert g.links == 15 && g.value == 120;
+    assert layout(&xs,4,false).count == 0;
+    let hits = coverage::factors(&xs);
+    let mut code = [0u8;16384];
+    let limit = xs[15];
+    match chain::branched(&start,&xs,limit,0,&hits,&g,&mut code) {
+        None => { assert false; },
+        Some(n) => { assert replay::score(&start,&xs,limit,&code[0..n]) == Some(n/4); }
+    }
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
+    let mut t = [0usize;28];
+    let mut costs = [0usize;6];
+    for k in 0usize..6 {
+        match finalists::run(&start,&xs,limit,&g,k+7,1,&mut points,&mut savings,&mut t,&mut code) {
+            None => { assert false; },
+            Some(n) => {
+                costs[k] = n;
+                assert replay::score(&start,&xs,limit,&code[0..4*n]) == Some(n);
+                let want = if k == 0 { 1usize } else { if k == 4 { 8usize } else { 2usize } };
+                assert t[0] == want;
+                let mut used = 0usize;
+                for i in 0usize..8 { if t[6+3*i] <= 4096 { used += 1; } }
+                assert used == want;
+            }
+        }
+    }
+    for i in 0usize..6 { assert costs[4] <= costs[i] && costs[i] <= costs[0]; }
+    assert costs[1] == costs[5];
+    assert savings.len() == 2;
+    assert refine(&start,&xs,limit,13,1,&mut points,&mut savings,&mut t,&mut code) == Some(costs[4]);
+    assert replay::score(&start,&xs,limit,&code[0..4*costs[4]]) == Some(costs[4]);
+    assert refine(&start,&xs,limit,15,1,&mut points,&mut savings,&mut t,&mut code) == None;
+    assert refine(&start,&xs,limit,11,1,&mut points,&mut savings,&mut t[0..27],&mut code) == None;
+    g.div[0] = 1;
+    assert chain::branched(&start,&xs,limit,0,&hits,&g,&mut code) == None;
+    g.div[0] = 3;
+    assert chain::branched(&start,&xs,limit,0,&hits,&g,&mut code) == None;
+}
+
+#[test]
+fn choose_before_generation() {
+    // In each five-target block the two centers are in ratio 7/4.
+    // Three of four distinct additive spokes are present. The leading
+    // ratio wins the first greedy step but uses two of the four slots.
+    let delta = [11u64,23,79,187];
+    let mut xs = [0u64;60];
+    for i in 0usize..12 {
+        let q = (1u64 << ((2*i+13) as u32)) + 971*(i as u64);
+        let mut pos = 5*i;
+        for j in 0usize..2 {
+            let x = if j==0 {4*q} else {7*q};
+            xs[pos]=x; pos+=1;
+            for r in 0usize..2 {
+                let k=2*r+j;
+                if k==i%4 {continue;}
+                xs[pos]=x+delta[k];pos+=1;
+            }
+        }
+        assert pos==5*i+5;
+    }
+    let additive=plan(&xs,4);
+    let mixed=layout(&xs,4,true);
+    let better=scout(&xs);
+    assert additive.links==36 && mixed.links==30;
+    assert better.value==additive.value && better.value>mixed.value && better.count==4;
+    let mut ys=[0u64;24];
+    for i in 0usize..12 {ys[2*i]=xs[5*i];ys[2*i+1]=xs[5*i]*7/4;}
+    let ratios_only=scout(&ys);
+    assert improve(&ys).value==ratios_only.value;
+    assert ratios_only.count==1 && ratios_only.links==12 && ratios_only.div[0]==4;
+    assert scout(&ys[0..8]).count==0;
 }

@@ -7,6 +7,7 @@ from io import StringIO
 import json
 import lzma
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -277,17 +278,19 @@ class InterfaceCases(unittest.TestCase):
                     arithmetic.validate(data | {name: data[name] + b" edit"})
 
     def test_interface_probes_reject_partial_or_undecided_runs(self):
-        queries = "12 tests, 60 examples and 60869 checks held\n"
-        signed = "".join(f"ed25519_dalek::{method} matched, 5 steps, 2 held, 0 unknown\n"
-                         for method in ("public_key", "sign", "verify_strict", "verify_prime_order_range"))
+        queries = "12 tests, 60 examples\n"
+        signed = "5 tests, 12 examples\n" + "".join(
+            f"ed25519_dalek::{method} matched 1 calls\n"
+            for method in ("public_key", "sign", "verify_strict", "verify_prime_order_range"))
         interface_cases.validate("queries", queries)
         interface_cases.validate("ed_rfc", signed)
-        for bad in ("", signed.splitlines()[0], signed.replace("0 unknown", "1 unknown"),
+        for bad in ("", signed.splitlines()[0], signed.replace("1 calls", "0 calls"),
                     signed.replace("matched", "failed"), signed.replace("verify_prime_order_range", "verify_strict"),
-                    signed.replace("2 held", "0 held"), "\n".join(signed.splitlines()[2:])):
+                    signed.replace("12 examples", "0 examples"), "\n".join(signed.splitlines()[1:]),
+                    "\n".join(signed.splitlines()[2:])):
             with self.assertRaises(RuntimeError):
                 interface_cases.validate("ed_rfc", bad)
-        for bad in ("", queries.replace("60", "59"), queries.replace("60869", "0")):
+        for bad in ("", queries.replace("60", "59"), queries.replace("12", "0"), queries * 2):
             with self.assertRaises(RuntimeError):
                 interface_cases.validate("queries", bad)
 
@@ -499,25 +502,25 @@ class ReferenceCases(unittest.TestCase):
             from diagnostics import consensus
 
         lines = [
-            "10 tests, 58 examples and 52101 checks held",
-            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted, 120232 checks held)",
-            "sumeragi::global_authority_prefix matched 261 cases (10 accepted, 83854 checks held)",
-            "sumeragi::qc_shape matched 615 cases (21 accepted, 6589 checks held)",
-            "sumeragi::timeout_shape matched 1131 cases (100 accepted, 36383 checks held)",
-            "qc_wire::decode matched 354 cases (8 accepted, 151623 checks held)",
-            "epoch_boundary::authenticated_body matched 55 cases (6 accepted, 214921 checks held)",
-            "Matched 24 vote digests and rejected 10 malformed frames (250082 checks held)",
+            "10 tests, 58 examples",
+            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted)",
+            "sumeragi::global_authority_prefix matched 261 cases (10 accepted)",
+            "sumeragi::qc_shape matched 615 cases (21 accepted)",
+            "sumeragi::timeout_shape matched 1131 cases (100 accepted)",
+            "qc_wire::decode matched 354 cases (8 accepted)",
+            "epoch_boundary::authenticated_body matched 55 cases (6 accepted)",
+            "Matched 24 vote digests and rejected 10 malformed frames",
         ]
         output = "\n".join(lines) + "\n"
         consensus.check_transcript(output)
         for broken in ("", output + lines[-1], "\n".join(lines[:-1]), output.replace(lines[1], lines[2]),
                        output.replace("58 examples", "44 examples"), output.replace("2275 cases", "2274 cases"),
-                       output.replace("10 accepted", "9 accepted"), output.replace("151623 checks", "0 checks"),
-                       output.replace("6589 checks", "0 checks"), output.replace("36383 checks", "0 checks"),
+                       output.replace("10 accepted", "9 accepted"), output.replace("(8 accepted)", "(7 accepted)"),
+                       output.replace("(6 accepted)", "(5 accepted)"), output.replace("354 cases", "353 cases"),
                        output.replace("615 cases", "614 cases"), output.replace("21 accepted", "20 accepted"),
                        output.replace("1131 cases", "1130 cases"), output.replace("100 accepted", "99 accepted"),
                        output.replace("55 cases", "54 cases"), output.replace("24 vote", "23 vote"),
-                       output.replace("10 malformed", "0 malformed"), output.replace("250082 checks", "0 checks")):
+                       output.replace("10 malformed", "0 malformed")):
             with self.subTest(transcript=broken), self.assertRaisesRegex(ValueError, "consensus"):
                 consensus.check_transcript(broken)
 
@@ -587,8 +590,8 @@ class ReferenceCases(unittest.TestCase):
             ((6, 30), subscription.EXPECTED, "torii_http::block_subscription"),
             ((6, 30), subscription.EXPECTED, "torii_http::height_path"),
         ]:
-            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
-            rows = {op: f"{op} matched {n} calls (100 checks held)" for op, n in expected.items()}
+            summary = f"{cases[0]} tests, {cases[1]} examples"
+            rows = {op: f"{op} matched {n} calls" for op, n in expected.items()}
             check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
             del rows[operation]
             with self.assertRaises(ValueError):
@@ -599,8 +602,8 @@ class ReferenceCases(unittest.TestCase):
     def test_shared_comparisons_reject_the_previous_short_header_suite(self):
         for peer, cases in ((True, (20, 68)), (False, (15, 48))):
             expected = shared.comparisons(peer)
-            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
-            rows = [f"{op} matched {n} cases (100 checks held)" for op, n in expected.items()]
+            summary = f"{cases[0]} tests, {cases[1]} examples"
+            rows = [f"{op} matched {n} cases" for op, n in expected.items()]
             output = "\n".join([summary, *rows])
             check_comparisons(output, expected, cases=cases)
             if not peer:
@@ -775,32 +778,33 @@ class ReferenceCases(unittest.TestCase):
                     list(read(root))
 
     def test_record_driver_must_check_contracts_on_every_case(self):
-        expected = "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts, "
-        checked = expected + "10589186 checks held)"
+        checked = expected = "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts)"
         check_record_comparisons(checked + "\n", expected)
         for broken in ("", checked.replace("1232", "65"), checked.replace("6 accepted", "0 accepted"),
-                       checked.replace("10589186", "0"), checked + " trailing text"):
+                       checked + " trailing text", checked + "\n6 accepted"):
             with self.assertRaisesRegex(ValueError, "full record comparison"):
                 check_record_comparisons(broken, expected)
 
     def test_prebuilt_driver_must_report_every_operation_once(self):
-        output = "read matched 2 calls (6 checks held)\nwrite matched 1 case (7 checks held)\n"
+        output = "3 tests, 4 examples\nread matched 2 calls\nwrite matched 1 case\n"
         expected = {"read": 2, "write": 1}
         check_comparisons(output, expected)
-        check_comparisons("1248 calls matched with 8 checks held", {"total": 1248})
+        check_comparisons("5 tests, 14 examples\ntotal matched 1248 calls\n", {"total": 1248})
         for broken in ("", output * 2, output.splitlines()[0], output.replace("2 calls", "1 calls"),
-                       output.replace("6 checks", "0 checks"), output.replace("read", "digest")):
+                       output.replace("2 calls", "0 calls"), output.replace("read", "digest"),
+                       output.partition("\n")[2], output + "write matched 1 case\n", output + "read stopped\n",
+                       "\n".join(output.splitlines()[:2])):
             with self.assertRaises(ValueError):
                 check_comparisons(broken, expected)
 
     def test_stream_examples_and_comparisons_must_both_run(self):
-        header = "19 tests, 60 examples and 811713 checks held\n"
-        body = "sm4_ccm::verify_tag matched 175 calls (6657 checks held)\n"
+        header = "19 tests, 60 examples\n"
+        body = "sm4_ccm::verify_tag matched 175 calls\n"
         expected = {"sm4_ccm::verify_tag": 175}
         check_comparisons(header + body, expected, cases=(19, 60))
         for broken in (body, header, header * 2 + body, header + body + header,
                        header.replace("19", "20") + body, header.replace("60", "59") + body,
-                       header.replace("811713", "0") + body, header + body.replace("175", "98")):
+                       header.replace("60 examples", "60") + body, header + body.replace("175", "98")):
             with self.subTest(broken=broken), self.assertRaises(ValueError):
                 check_comparisons(broken, expected, cases=(19, 60))
 
@@ -1169,14 +1173,32 @@ class TrialReport(unittest.TestCase):
             check_baseline({key: item | {"replayed": key == first} for key, item in rows.items()},
                            ["inventory"], baseline)
 
-    def test_blake3_driver_can_be_built_beside_the_exported_package(self):
+    def test_driver_can_be_built_beside_an_exported_package_of_the_same_name(self):
         (self.root / "blake3").mkdir()
-        (self.root / "target/release").mkdir(parents=True)
         with patch("subprocess.run") as run:
-            driver = compile_driver(self.root, "blake3")
-        rustc = run.call_args.args[0]
-        self.assertEqual(rustc[rustc.index("-o") + 1], driver)
+            driver = compile_driver(self.root, "blake3", self.root / "iroha_p2p", TREE)
+        self.assertEqual(run.call_args.args[0],
+                         ["sh", check.HERE / "driver.sh", self.root / "iroha_p2p", TREE, driver, "blake3"])
         driver.touch(exist_ok=False)
+
+    def test_driver_without_runtime_contracts_or_passing_tests_is_refused(self):
+        driver = self.root / "answers"
+        tests = self.root / "answers-tests"
+        good = "echo Makoto runtime check failed; exit 101"
+        for control, suite, error in [(good, "exit 0", None), ("exit 0", "exit 0", ValueError),
+                                      ("echo another error; exit 101", "exit 0", ValueError),
+                                      (good, "exit 101", subprocess.CalledProcessError)]:
+            driver.write_text(f'#!/bin/sh\nif [ "$1" = --contract-control ]; then {control}; fi\necho "$2" && cat\n')
+            tests.write_text(f"#!/bin/sh\n{suite}\n")
+            for path in (driver, tests):
+                path.chmod(0o755)
+            with self.subTest(control=control, suite=suite):
+                if error:
+                    with self.assertRaises(error):
+                        check.run_driver(driver, "bytes", TREE, b"cases\n", self.root)
+                else:
+                    self.assertEqual(check.run_driver(driver, "bytes", TREE, b"cases\n", self.root),
+                                     "bytes\ncases\n")
 
     def test_blake3_external_outputs_and_bundled_vectors_must_both_match(self):
         path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"
@@ -1194,7 +1216,7 @@ class TrialReport(unittest.TestCase):
     def test_blake3_rejects_partial_generator_output_before_export(self):
         seed = self.root / "private seed"
         with (
-            patch("sys.argv", ["blake3.py", "--seed", str(seed), "--driver", "unused"]),
+            patch("sys.argv", ["blake3.py", "--seed", str(seed)]),
             patch("subprocess.check_output", return_value=b"") as generate,
             patch.object(blake3.checkout, "load_export_sources") as load,
             self.assertRaisesRegex(RuntimeError, "outputs differ"),
@@ -1202,18 +1224,6 @@ class TrialReport(unittest.TestCase):
             blake3.main()
         generate.assert_called_once_with(["sh", blake3.HERE / "blake3-reference.sh", seed.resolve()])
         load.assert_not_called()
-
-    def test_blake3_requires_a_driver_unless_checking_controls(self):
-        for options in ([], ["--seed", "seed"], ["--seed", "seed", "--controls"]):
-            with (
-                self.subTest(options=options),
-                patch("sys.argv", ["blake3.py", *options]),
-                patch("subprocess.check_output") as generate,
-                patch("sys.stderr"),
-                self.assertRaises(SystemExit),
-            ):
-                blake3.main()
-            generate.assert_not_called()
 
     def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
         keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]

@@ -1,0 +1,318 @@
+// Assemble actual Core function signatures independently of the reader.
+use image::Image;
+use core_types::put;
+use int_heap::V;
+use int_heap::at;
+
+fn fixture() -> Option<Image> uses alloc {
+    let mut src: Vec<u8> = vec_new();
+    put(&mut src,b"(bare)(package study)");
+    put(&mut src,b"(struct model::Node (l (Option (Box model::Node))) (x u8) (r (Option (Box model::Node))) (flag bool) (y i32) (z u32))");
+    put(&mut src,b"(struct model::List (x u8) (tail (Option (Box model::List))))");
+    put(&mut src,b"(fn model::root ((a & model::Node)) (Array u8 2) (temp x u8) (temp out (Array u8 2))");
+    put(&mut src,b" (do (let x (load (a .1))) (let out (array x 99u8)) (return out)))");
+    put(&mut src,b"(fn model::values ((a & model::List)) (Vec u8) (uses Alloc)");
+    put(&mut src,b" (temp x u8) (temp ok bool) (var v (Vec u8)) (do (let x (load (a .0)))");
+    put(&mut src,b" (call v @builtin::vec_new<u8> ()) (call ok @builtin::vec_try_reserve<u8> ((&mut v) 2usize))");
+    put(&mut src,b" (if ok ((call _ @builtin::vec_push<u8> ((&mut v) 42u8)) (call _ @builtin::vec_push<u8> ((&mut v) x))) ())");
+    put(&mut src,b" (return (move v))))");
+    put(&mut src,b"(fn model::empty ((a & model::List) (steps usize)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))");
+    put(&mut src,b"(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (x u8)) () pub (op Heap VecPush))");
+    put(&mut src,b"(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&a.out)?;
+    let bytes = image::encode(&schema,ty,&p,p.root)?;
+    if !std::bytes::equal(&bytes,&a.out) { return None; }
+    Some(p)
+}
+
+fn arguments() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let tree = tree_input::read(&p,0)?;
+    let list = tree_input::read(&p,1)?;
+    let steps = tree_input::read(&p,2)?;
+    assert tree.fields == 4 && tree.links == 2 && !tree.steps && !tree.output.owned;
+    assert list.fields == 1 && list.links == 1 && !list.steps && list.output.owned;
+    assert steps.steps && steps.output.owned;
+    let mut h = int_heap::heap();
+    let nil = u64::MAX;
+    let nodes = [5u64,1,(-2147483648i64) as% u64,4294967295,nil,nil,
+                 6,0,3,0,nil,nil, 7,1,0,1,0,1];
+    let args = tree_input::arguments(&mut h,&p,tree,&nodes,None)?;
+    assert args.len() == 2;
+    let root = V { t: args[0], d: args[1] };
+    assert h.live == 7 && int_heap::kind(root) == int_heap::STRUCT;
+    assert at(&h,root.d,1).d == 7 && at(&h,root.d,3).t == int_heap::BOOL;
+    for i in 0usize..2 {
+        let some = at(&h,root.d,i*2);
+        let boxed = at(&h,some.d,0);
+        let child = at(&h,boxed.d,0);
+        assert some.t == int_heap::SOME && boxed.t == int_heap::BOXED && child.t == root.t;
+        assert at(&h,child.d,1).d == (5+i) as u64;
+        if i == 0 {
+            assert int_heap::small(at(&h,child.d,4)) == -2147483648i128;
+            assert at(&h,child.d,5).d == 4294967295;
+        }
+    }
+    tree_input::release(&mut h,&args);
+    assert h.live == 0;
+    let chain = [9u64,nil,8,0];
+    let limited = tree_input::arguments(&mut h,&p,steps,&chain,Some(u64::MAX))?;
+    assert limited.len() == 4 && limited[3] == nil && h.live == 4;
+    tree_input::release(&mut h,&limited);
+    assert h.live == 0;
+    Some(())
+}
+
+#[test]
+fn build_interleaved_links_and_payloads() uses alloc {
+    assert arguments() == Some(());
+}
+
+fn observations() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let mut x = observe::session(&p)?;
+    let before = x.h.live;
+    let pair = b"[ {\"x\":7,\"tail\":{\"x\":42,\"tail\":null}}, {\"ta\\u0069l\":{\"tail\":null,\"x\":42},\"x\":9} ]";
+    let b = tree_input::collect(&mut x,&p,1,&pair,observe::ALIGNED)?;
+    assert x.h.live == before;
+    let expected = [42u8,7,42,9];
+    assert std::bytes::equal(&b.labels,&expected);
+    assert b.lengths.len() == 2 && b.lengths[0] == 2 && b.lengths[1] == 2;
+    assert b.roots.len() == 2 && b.roots[0] == 1 && b.roots[1] == 3;
+    let nodes = [42u64,u64::MAX,7,0,42,u64::MAX,9,2];
+    assert b.nodes.len() == nodes.len();
+    for i in 0usize..nodes.len() { assert b.nodes[i] == nodes[i]; }
+
+    let mut input: Vec<u8> = vec_new();
+    put(&mut input,b"[{\"x\":1,\"y\":0,\"z\":0,\"r\":null,\"flag\":false,\"l\":null},");
+    put(&mut input,b"{\"r\":{\"l\":null,\"r\":null,\"x\":3,\"y\":0,\"flag\":false,\"z\":0},");
+    put(&mut input,b"\"l\":{\"l\":null,\"r\":null,\"x\":2,\"flag\":true,\"y\":-2147483648,\"z\":4294967295},");
+    put(&mut input,b"\"x\":4,\"y\":1,\"flag\":false,\"z\":2}]");
+    let a = tree_input::collect(&mut x,&p,0,&input,observe::ALIGNED)?;
+    let fixed = [1u8,99,2,99,3,99,4,99];
+    assert std::bytes::equal(&a.labels,&fixed);
+    assert a.lengths[0] == 1 && a.lengths[1] == 3 && a.roots[1] == 3;
+    assert a.nodes[7] == 1 && a.nodes[8] == (-2147483648i64) as% u64;
+    assert a.nodes[9] == 4294967295 && a.nodes[22] == 1 && a.nodes[23] == 2;
+    assert x.h.live == before;
+    Some(())
+}
+
+#[test]
+fn observe_root_and_owned_teachers_on_uneven_trees() uses alloc, io {
+    assert observations() == Some(());
+}
+
+fn prepare(h: &mut int_heap::Heap, p: &Image, t: tree_input::Tree, nodes: &[u64], steps: Option<u64>)
+    -> Option<()> uses alloc {
+    let args = tree_input::arguments(&mut h,&p,t,&nodes,steps)?;
+    tree_input::release(&mut h,&args);
+    Some(())
+}
+
+fn bad_tree(h: &mut int_heap::Heap, p: &Image, t: tree_input::Tree, nodes: &[u64], steps: Option<u64>) uses alloc {
+    assert prepare(&mut h,&p,t,&nodes,steps) == None && h.live == 0;
+}
+
+fn malformed() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let t = tree_input::read(&p,0)?;
+    let list = tree_input::read(&p,1)?;
+    let limited = tree_input::read(&p,2)?;
+    let mut h = int_heap::heap();
+    let nil = u64::MAX;
+    let mut data = [5u64,1,0,0,nil,nil, 6,0,3,0,nil,nil, 7,1,0,1,0,1];
+    bad_tree(&mut h,&p,t,&data[0..0],None);
+    bad_tree(&mut h,&p,t,&data[0..12],None);
+    bad_tree(&mut h,&p,t,&data[0..17],None);
+    let bad = [256u64,2,2147483648,4294967296,0,2];
+    for i in 0usize..6 {
+        let saved = data[i];
+        data[i] = bad[i];
+        bad_tree(&mut h,&p,t,&data,None);
+        data[i] = saved;
+    }
+    data[16] = 1;
+    bad_tree(&mut h,&p,t,&data,None);
+    data[17] = 0;
+    bad_tree(&mut h,&p,t,&data,None);
+    let leaf = [1u64,nil];
+    bad_tree(&mut h,&p,list,&leaf,Some(0u64));
+    bad_tree(&mut h,&p,limited,&leaf,None);
+    Some(())
+}
+
+#[test]
+fn refuse_out_of_range_payloads_and_invalid_postorder_before_heap_allocation() uses alloc {
+    assert malformed() == Some(());
+}
+
+fn rejected(p: &Image, t: tree_input::Tree, data: &[u8]) uses alloc {
+    match tree_input::decode(&p,t,&data) { Some(_) => { assert false; }, None => {}, }
+}
+
+fn inputs() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let t = tree_input::read(&p,1)?;
+    let capped = tree_input::read(&p,2)?;
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null}]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},null]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},{\"x\":1}]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},{\"x\":1,\"tail\":null,\"y\":2}]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},{\"x\":1,\"tail\":null,\"\\u0078\":1}]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},{\"x\":1,\"tail\":{\"x\":256,\"tail\":null}}]");
+    rejected(&p,t,b"[{\"x\":0,\"tail\":null},{\"x\":false,\"tail\":null}]");
+    rejected(&p,capped,b"[{\"tree\":{\"x\":0,\"tail\":null},\"steps\":-1},{\"tree\":{\"x\":1,\"tail\":null},\"steps\":0}]");
+    rejected(&p,capped,b"[{\"tree\":{\"x\":0,\"tail\":null},\"steps\":1,\"extra\":1},{\"tree\":{\"x\":1,\"tail\":null},\"steps\":0}]");
+    Some(())
+}
+
+#[test]
+fn require_an_exact_object_at_every_depth() uses alloc {
+    assert inputs() == Some(());
+}
+
+fn failed(x: &mut int_state::Exec, p: &Image, index: usize, data: &[u8], mode: u64) uses alloc, io {
+    let before = x.h.live;
+    match tree_input::collect(&mut x,&p,index,&data,mode) {
+        Some(_) => { assert false; },
+        None => { assert x.h.live == before; },
+    }
+}
+
+fn modes() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let mut x = observe::session(&p)?;
+    let before = x.h.live;
+    // A three-node tree and a leaf need four rows total. Two results
+    // of two rows each give the right total and both wrong lengths.
+    let uneven = b"[{\"x\":4,\"tail\":{\"x\":2,\"tail\":{\"x\":5,\"tail\":null}}},{\"x\":3,\"tail\":null}]";
+    failed(&mut x,&p,1,&uneven,observe::ALIGNED);
+    let b = tree_input::collect(&mut x,&p,1,&uneven,observe::LEARNED)?;
+    assert b.roots[0] == 2 && b.roots[1] == 3;
+    assert b.lengths[0] == 2 && b.lengths[1] == 2;
+    let wrapped = b"[{\"tree\":{\"x\":7,\"tail\":null},\"steps\":0},{\"steps\":18446744073709551615,\"tree\":{\"tail\":null,\"x\":1}}]";
+    failed(&mut x,&p,2,&wrapped,observe::ALIGNED);
+    failed(&mut x,&p,2,&wrapped,observe::LEARNED);
+    let z = tree_input::collect(&mut x,&p,2,&wrapped,observe::SEQUENCE)?;
+    assert z.steps[0] == 0 && z.steps[1] == u64::MAX;
+    assert z.labels.len() == 0 && z.lengths.len() == 2 && z.lengths[0] == 0 && z.lengths[1] == 0;
+    x.check = false;
+    failed(&mut x,&p,1,&uneven,observe::LEARNED);
+    x.check = true;
+    x.alloc_mode = int_state::FAILS_AT;
+    failed(&mut x,&p,1,&uneven,observe::LEARNED);
+    x.alloc_mode = int_state::NEVER_FAILS;
+    x.max_steps = 0;
+    failed(&mut x,&p,1,&uneven,observe::LEARNED);
+    assert x.h.live == before;
+    Some(())
+}
+
+#[test]
+fn compare_each_record_count_and_release_even_on_failure() uses alloc, io {
+    assert modes() == Some(());
+}
+
+// A valid return alone cannot admit a non-tree teacher. Mutate one
+// decoded declaration at a time, restoring it before the next check.
+fn reject(p: &mut Image, index: usize, place: u64, offset: usize, value: u64) {
+    let saved = image::get(&p,place,offset);
+    image::set(&mut p,place,offset,value);
+    match tree_input::read(&p,index) { Some(_) => { assert false; }, None => {}, }
+    image::set(&mut p,place,offset,saved);
+}
+
+fn signatures() -> Option<()> uses alloc {
+    let mut p = fixture()?;
+    let funcs = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+    let f = image::item(&p,funcs,2);
+    let params = image::get(&p,f,core_ids::FUNC_PARAMS);
+    let first = image::item(&p,params,0);
+    let last = image::item(&p,params,1);
+    let locals = image::get(&p,f,core_ids::FUNC_LOCALS);
+    let arg = image::item(&p,locals,0);
+    let count = image::item(&p,locals,1);
+    reject(&mut p,2,first,core_ids::PARAM_MODE,core_ids::PARAMMODE_REFMUT);
+    reject(&mut p,2,first,core_ids::PARAM_MODE,core_ids::PARAMMODE_VALUE);
+    reject(&mut p,2,last,core_ids::PARAM_MODE,core_ids::PARAMMODE_REF);
+    reject(&mut p,2,last,core_ids::PARAM_LOCAL,0);
+    let direct = image::get(&p,arg,core_ids::LOCALDECL_TY);
+    let boxed = core_types::ty_one(&mut p,core_ids::TY_BOX,direct);
+    let optional = core_types::ty_one(&mut p,core_ids::TY_OPTION,boxed);
+    reject(&mut p,2,arg,core_ids::LOCALDECL_TY,boxed);
+    reject(&mut p,2,arg,core_ids::LOCALDECL_TY,optional);
+    let wide = core_types::ty_int(&mut p,core_ids::INTTY_U64);
+    reject(&mut p,2,count,core_ids::LOCALDECL_TY,wide);
+    let zero = image::item(&p,funcs,0);
+    let fixed = image::get(&p,zero,core_ids::FUNC_RET);
+    reject(&mut p,2,f,core_ids::FUNC_RET,fixed);
+    let def = core_types::type_def(&p,image::payload(&p,direct));
+    let members = image::get(&p,image::payload(&p,def),core_ids::STRUCTDEF_FIELDS);
+    let value = image::item(&p,members,0);
+    let tail = image::item(&p,members,1);
+    let byte = image::get(&p,value,core_ids::FIELDDEF_TY);
+    reject(&mut p,2,value,core_ids::FIELDDEF_TY,wide);
+    reject(&mut p,2,value,core_ids::FIELDDEF_TY,optional);
+    reject(&mut p,2,tail,core_ids::FIELDDEF_TY,byte);
+    reject(&mut p,2,tail,core_ids::FIELDDEF_TY,boxed);
+    let other = core_types::ty_one(&mut p,core_ids::TY_STRUCT,0);
+    let other_box = core_types::ty_one(&mut p,core_ids::TY_BOX,other);
+    let wrong = core_types::ty_one(&mut p,core_ids::TY_OPTION,other_box);
+    reject(&mut p,2,tail,core_ids::FIELDDEF_TY,wrong);
+    let valid = tree_input::read(&p,2)?;
+    assert valid.steps && valid.fields == 1 && valid.links == 1;
+    Some(())
+}
+
+#[test]
+fn only_accept_shared_direct_roots_and_links_to_the_same_declaration() uses alloc {
+    assert signatures() == Some(());
+}
+
+fn chains(count: usize, depth: usize, binary: bool) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    put(&mut data,b"[");
+    for i in 0usize..count {
+        if i > 0 { put(&mut data,b","); }
+        for j in 0usize..depth {
+            if binary { put(&mut data,b"{\"x\":0,\"y\":0,\"z\":0,\"flag\":false,\"r\":null,\"l\":"); }
+            else { put(&mut data,b"{\"x\":1,\"tail\":"); }
+        }
+        put(&mut data,b"null");
+        for j in 0usize..depth { put(&mut data,b"}"); }
+    }
+    put(&mut data,b"]");
+    data
+}
+
+fn bounds() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let list = tree_input::read(&p,1)?;
+    let fixed = tree_input::read(&p,0)?;
+    let full = chains(4096,2,false);
+    let forest = tree_input::decode(&p,list,&full)?;
+    assert forest.roots.len() == 4096 && forest.roots[4095] == 8191;
+    let excess = chains(4097,1,false);
+    rejected(&p,list,&excess);
+    let large = chains(2731,3,false);
+    rejected(&p,list,&large);
+    // Repeating a 125-node chain 17 times visits 133875 subtree nodes.
+    let repeated = chains(17,125,true);
+    rejected(&p,fixed,&repeated);
+    let allowed = chains(16,125,true);
+    let few = tree_input::decode(&p,fixed,&allowed)?;
+    assert few.roots[15] == 1999;
+    Some(())
+}
+
+#[test]
+fn bound_inputs_nodes_and_total_subtree_work_independently() uses alloc {
+    assert bounds() == Some(());
+}

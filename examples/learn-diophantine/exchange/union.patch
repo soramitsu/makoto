@@ -1,0 +1,79 @@
+--- examples/learn-diophantine/src/exchange.mkt
++++ examples/learn-diophantine/src/exchange.mkt
+@@ -191,7 +191,19 @@
+     }
+ }
+ 
++// Check every signed proposal, including those previously meeting
++// fewer than three original anchors. Keep one magnitude by exact equality.
++fn absorb(index: &mut quartic::Index, merged: &mut Vec<BigInt>, vals: &[BigInt]) uses alloc {
++    for i in 0usize..vals.len()/2 {
++        let mut tmp: Vec<BigInt> = vec_new();
++        arrivals::insert(&mut tmp,arrivals::unsigned(sixths::get(&vals,i)));
++        let added=quartic::record(&mut index,&mut merged,&tmp);
++    }
++}
++
+ fn study(params: &[BigInt], archive: &[BigInt]) uses alloc,io {
++    let mut index=quartic::empty();
++    let mut merged: Vec<BigInt> = vec_new();
+     let mut used=[false;2805];
+     let mut direct_stats=[0usize;6];
+     let mut graph=[0usize;6];
+@@ -200,7 +212,7 @@
+     let mut rng=[42u64];
+     let mut data=[0usize;45100];
+     let mut baseline=[0usize;3];
+-    print_str("# case,rank,input_index,parameter,regular,nineteen,vertices,edges");println();
++    print_str("# case,rank,input_index,parameter,regular,nineteen,original_graph_vertices,added_magnitudes");println();
+     for h in 0usize..LIMIT {
+         let mut top=params.len()/2;
+         for i in 0usize..params.len()/2 {
+@@ -225,35 +237,28 @@
+         }
+         baseline[0]+=prior.len()/2;
+         baseline[1]+=centers.len()/2;
+-        direct(&six,100000000,&mut data,&mut pool,&mut direct_stats);
++        absorb(&mut index,&mut merged,&six);
++        absorb(&mut index,&mut merged,&prior);
+         for j in 0usize..centers.len()/2 {
+-            branch(&six,&prior,sixths::get(&centers,j),&mut pool,&mut rng,&mut bench,&mut stats);
++            let mut path: Vec<BigInt> = vec_new();
++            partition(&six,sixths::get(&centers,j),&mut path);
++            let mut vals: Vec<BigInt> = vec_new();
++            let mut tags=[0usize;60];
++            proposals(&path,&prior,&mut vals,&mut tags,&mut stats[0..5]);
++            absorb(&mut index,&mut merged,&vals);
+         }
+         let edges=graph[2];
+-        join(h+1,&pool,&mut graph,true);
++        graph[2]=merged.len()/2;
+         print_str("case,");print_uint((h+1) as u64);print_str(",");print_uint((top+1) as u64);print_str(",");
+         sixths::show(sixths::get(&params,top));print_str(",");print_uint((prior.len()/2) as u64);
+         print_str(",");print_uint((centers.len()/2) as u64);print_str(",");print_uint((pool.len()/2) as u64);
+         print_str(",");print_uint((graph[2]-edges) as u64);println();
+     }
++    pooled::report(&merged,true);
+     print_str("# baseline,regular,nineteen,twenty_plus");println();
+     print_str("baseline,");triangles::show(&baseline);
+-    print_str("# direct,classes,probes,primitive,hits,restored,other");println();
+-    print_str("direct,");triangles::show(&direct_stats);
+-    print_str("# generated,p6,p5,p4,quartic,cubic,original_edges_0_to_6");println();
+-    print_str("generated,");triangles::show(&stats);
+-    print_str("# graph,vertices,pairs,edges,oriented_triangles,twenty,perfect");println();
+-    print_str("graph,");triangles::show(&graph);
+-    print_str("# rank,policy,pools,edges,at_least_18,at_least_19,at_least_20");println();
+-    for i in 0usize..5 {
+-        print_str("rank,");
+-        if i==0 {print_str("learn,");}
+-        if i==1 {print_str("shuffle,");}
+-        if i==2 {print_str("height,");}
+-        if i==3 {print_str("width,");}
+-        if i==4 {print_str("square,");}
+-        print_uint(bench[0] as u64);print_str(",");triangles::show(&bench[1+4*i..5+4*i]);
+-    }
++    print_str("# generated,p6,p5,p4,quartic,cubic");println();
++    print_str("generated,");triangles::show(&stats[0..5]);
+ }
+ 
+ pub fn run() -> u8 uses io,alloc {

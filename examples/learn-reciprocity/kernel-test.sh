@@ -123,6 +123,70 @@ printf '%s\n' '(check identity (Pi Q Prop Q))' > false-request
 } > identity-cert
 ./dependent cert < identity-cert > checked
 grep -q '^makoto-dependent/1: 1 theorems, 0 definitions, 2 checked conclusions$' checked
+# In plain mode checks can be interleaved with declarations. An alias
+# shares the handle of the proof but is still a definition.
+./dependent < identity > checked
+grep -q '^makoto-dependent/1: 1 theorems, 0 definitions, 0 checked conclusions$' checked
+# Exercise the generated main with otherwise valid data. Distinguish
+# usage rejection, an ordinary proof refusal and the I/O check exit.
+entry_status() {
+    expected=$1
+    shift
+    rc=0
+    ./dependent "$@" > entry-out 2> entry-err || rc=$?
+    if [ "$rc" != "$expected" ] || [ -s entry-out ]; then
+        echo "Entry returned $rc for [$*], expected $expected and no output" >&2
+        exit 1
+    fi
+}
+for option in '' cer cere certx cert0000 cert00000; do
+    entry_status 2 "$option" < identity
+done
+entry_status 2 cert '' < identity-cert
+entry_status 2 cert 123456789 < identity-cert
+entry_status 1 < /dev/null
+entry_status 101 <&-
+grep -q 'Makoto runtime check failed' entry-err
+# The input size comparison precedes reservation. Whitespace keeps
+# the same theorem valid all the way to the last permitted byte.
+dd if=/dev/zero bs=1048576 count=32 2>/dev/null | tr '\000' ' ' > at-limit
+dd if=identity of=at-limit conv=notrunc 2>/dev/null
+test "$(wc -c < at-limit)" -eq 33554432
+./dependent < at-limit > entry-out
+cmp checked entry-out
+printf ' ' >> at-limit
+entry_status 1 < at-limit
+echo 'Dependent entry checked option handling, read errors and the 33554432 byte limit'
+printf '%s\n' '(def alias (Pi P Prop p P P) identity)' > plain-alias
+printf '%s\n' '(thm later (Pi P Prop p P P) alias)' > plain-later
+printf '%s\n' '(check later (Pi P Prop (-> P P)))' > plain-check
+cat identity request plain-alias plain-later plain-check request > plain
+./dependent < plain > checked
+grep -q '^makoto-dependent/1: 2 theorems, 1 definitions, 3 checked conclusions$' checked
+plain_count=0
+reject_plain() {
+    code=0
+    ./dependent < broken > out 2> err || code=$?
+    if [ "$code" != 1 ] || [ -s out ]; then
+        echo "Unexpected plain result $code for $1" >&2
+        exit 1
+    fi
+    plain_count=$((plain_count+1))
+}
+cat identity-cert > broken
+reject_plain framed-input
+printf '%s\n' '(def identity (Pi P Prop p P P) (fn P Prop p P p))' > broken
+reject_plain no-theorem
+cat identity request plain-alias plain-check plain-later > broken
+reject_plain forward-reference
+cat plain false-request > broken
+reject_plain false-after-insertion
+cat identity request identity > broken
+reject_plain duplicate-after-check
+cat identity plain-alias > broken
+printf '%s\n' '(check alias (Pi Q Prop (-> Q Q)))' >> broken
+reject_plain definition-at-sealed-handle
+echo "Dependent kernel rejected $plain_count invalid plain streams"
 for order in first last; do
     {
         printf '\000'

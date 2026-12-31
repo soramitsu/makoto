@@ -1,0 +1,263 @@
+// Learned models as lists of whole numbers, and what they predict. The
+// linker reads the same lists. D is the number of inputs. Lists hold signed
+// numbers by their bits, because only unsigned vectors can become slices.
+//
+//   1 VALUE
+//   5 D DIVISOR UNITS BIAS w[D] {WEIGHT BIAS w[D]}...
+//   6 D DIVISOR LAYERS BIAS w[D + LAYERS] {BIAS w[D + LAYER]}...
+//   7 D TREES BIAS {TREE}...
+//   8 D TREE
+//
+// A unit is max(0, w*x + BIAS). In a deep network it also reads the units of
+// the layers before it. A tree lists {INPUT + 1 THRESHOLD} before the branch
+// for inputs up to the threshold and the other branch, and {0 VALUE} for a
+// leaf. Division drops the fraction. The result stops at the ends of the
+// output range.
+pub const CONSTANT: i64 = 1;
+pub const NETWORK: i64 = 5;
+pub const DEEP: i64 = 6;
+pub const SUM: i64 = 7;
+pub const TREE: i64 = 8;
+// Where the bias of a network or a sum of trees starts, and one tree.
+pub const START: usize = 4;
+pub const NODES: usize = 2;
+
+pub fn signed(v: u64) -> i64 { v as% i64 }
+pub fn bits(v: i64) -> u64 { v as% u64 }
+
+// Any number of models. An empty one stands for a fit that failed.
+pub struct Models { pub cells: Vec<u64>, pub ends: Vec<usize> }
+
+pub fn empty() -> Models uses alloc {
+    let cells: Vec<u64> = vec_new();
+    let ends: Vec<usize> = vec_new();
+    Models { cells: cells, ends: ends }
+}
+
+pub fn push(s: &mut Models, m: &[u64]) uses alloc {
+    assert vec_try_reserve(&mut s.cells, m.len()) && vec_try_reserve(&mut s.ends, 1);
+    for i in 0usize..m.len() { vec_push(&mut s.cells, m[i]); }
+    vec_push(&mut s.ends, s.cells.len());
+}
+
+pub fn count(s: &Models) -> usize { s.ends.len() }
+pub fn first(s: &Models, i: usize) -> usize { if i == 0 { 0 } else { s.ends[i - 1] } }
+pub fn size(s: &Models, i: usize) -> usize { s.ends[i] - first(&s, i) }
+
+pub fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn fits(v: i128) -> bool { v >= (i64::MIN as i128) && v <= (i64::MAX as i128) }
+
+// Add a product, unless it or the sum overflows.
+fn plus(sum: i64, weight: i64, x: i64) -> Option<i64> {
+    let product = (weight as i128) * (x as i128);
+    let out = (sum as i128) + product;
+    if fits(product) && fits(out) { Some(out as i64) } else { None }
+}
+
+fn linear(m: &[u64], at: usize, x: &[u64]) -> Option<i64> {
+    let mut sum = signed(m[at]);
+    for j in 0usize..x.len() { sum = plus(sum, signed(m[at + 1 + j]), signed(x[j]))?; }
+    Some(sum)
+}
+
+// The position after the tree at `at`.
+pub fn skip(m: &[u64], at: usize) -> usize {
+    let mut p = at;
+    let mut open = 1usize;
+    while open > 0 {
+        if m[p] == 0 { open -= 1; } else { open += 1; }
+        p += 2;
+    }
+    p
+}
+
+// The end of the tree at `at`, or zero if it is not a whole tree of depth
+// eight over this many inputs. `open` holds a one for each split whose first
+// half is finished.
+fn whole(m: &[u64], at: usize, features: usize) -> usize {
+    let mut open = [0usize; 8];
+    let mut depth = 0usize;
+    let mut p = at;
+    while p + 1 < m.len() {
+        let id = m[p];
+        p += 2;
+        if id > (features as u64) { return 0; }
+        if id != 0 {
+            if depth == 8 { return 0; }
+            open[depth] = 0;
+            depth += 1;
+        } else {
+            while depth > 0 && open[depth - 1] == 1 { depth -= 1; }
+            if depth == 0 { return p; }
+            open[depth - 1] = 1;
+        }
+    }
+    0
+}
+
+// Whether a list is one complete model of this many inputs.
+pub fn complete(m: &[u64], features: usize) -> bool {
+    let n = m.len();
+    if n < 2 { return false; }
+    let kind = signed(m[0]);
+    if kind == CONSTANT { return n == 2; }
+    if m[1] != (features as u64) { return false; }
+    if kind == TREE { return whole(&m, NODES, features) == n; }
+    if n < START || m[3 - (if kind == SUM { 1 } else { 0 })] > 8 { return false; }
+    if kind == SUM {
+        let mut p = START;
+        for k in 0usize..m[2] as usize {
+            p = whole(&m, p, features);
+            if p == 0 { return false; }
+        }
+        return p == n;
+    }
+    let units = m[3] as usize;
+    if signed(m[2]) < 1 { return false; }
+    if kind == NETWORK { return n == START + 1 + features + units * (2 + features); }
+    let mut size = START + 1 + features + units;
+    for k in 0usize..units { size += 1 + features + k; }
+    kind == DEEP && units >= 2 && units <= 4 && n == size
+}
+
+fn weighed(m: &[u64], from: usize, count: usize, used: &mut [usize]) {
+    for j in 0usize..count { if m[from + j] != 0 { used[j] = 1; } }
+}
+
+// Mark the inputs that a complete model reads.
+pub fn mark(m: &[u64], used: &mut [usize]) {
+    let kind = signed(m[0]);
+    if kind == CONSTANT { return; }
+    let d = m[1] as usize;
+    if kind == TREE || kind == SUM {
+        let mut p = if kind == TREE { NODES } else { START };
+        while p < m.len() {
+            if m[p] != 0 { used[(m[p] - 1) as usize] = 1; }
+            p += 2;
+        }
+        return;
+    }
+    weighed(&m, START + 1, d, &mut used);
+    let units = m[3] as usize;
+    let mut p = START + 1 + d + (if kind == DEEP { units } else { 0 });
+    for k in 0usize..units {
+        if kind == DEEP { weighed(&m, p + 1, d, &mut used); p += 1 + d + k; }
+        else { weighed(&m, p + 2, d, &mut used); p += 2 + d; }
+    }
+}
+
+pub fn leaf(m: &[u64], at: usize, x: &[u64]) -> i64 {
+    let mut p = at;
+    while m[p] != 0 {
+        if signed(x[(m[p] - 1) as usize]) <= signed(m[p + 1]) { p += 2; } else { p = skip(&m, p + 2); }
+    }
+    signed(m[p + 1])
+}
+
+fn raw(m: &[u64], x: &[u64]) -> Option<i64> {
+    let d = x.len();
+    let kind = signed(m[0]);
+    if kind == CONSTANT { return Some(signed(m[1])); }
+    if kind == TREE { return Some(leaf(&m, NODES, &x)); }
+    if kind == SUM {
+        let mut sum = signed(m[3]);
+        let mut p = START;
+        for k in 0usize..m[2] as usize {
+            sum = plus(sum, 1, leaf(&m, p, &x))?;
+            p = skip(&m, p);
+        }
+        return Some(sum);
+    }
+    let units = m[3] as usize;
+    if kind == DEEP {
+        let mut values = [0u64; 20];
+        for j in 0usize..d { values[j] = x[j]; }
+        let mut p = START + 1 + d + units;
+        for k in 0usize..units {
+            let v = linear(&m, p, &values[0..d + k])?;
+            values[d + k] = if v > 0 { v as u64 } else { 0 };
+            p += 1 + d + k;
+        }
+        let sum = linear(&m, START, &values[0..d + units])?;
+        return Some(sum / signed(m[2]));
+    }
+    let mut sum = linear(&m, START, &x)?;
+    let mut p = START + 1 + d;
+    for k in 0usize..units {
+        let v = linear(&m, p + 1, &x)?;
+        sum = plus(sum, signed(m[p]), if v > 0 { v } else { 0 })?;
+        p += 2 + d;
+    }
+    Some(sum / signed(m[2]))
+}
+
+// Nothing, when a sum on the way leaves the signed 64-bit range.
+pub fn predict(m: &[u64], x: &[u64], low: i64, high: i64) -> Option<i64> {
+    // The caller has checked the model once. Check each row before a tree
+    // can index it or a network can use its length to find the weights.
+    if low > high || m.len() < 2 || (signed(m[0]) != CONSTANT && m[1] != (x.len() as u64)) { return None; }
+    let v = raw(&m, &x)?;
+    Some(if v < low { low } else if v > high { high } else { v })
+}
+
+// The largest error, all errors together, and how many rows have none.
+#[derive(Copy)]
+pub struct Score { pub valid: bool, pub most: u64, pub total: u64, pub exact: usize }
+
+pub fn score(m: &[u64], x: &[u64], y: &[u64], features: usize, low: i64, high: i64) -> Score {
+    let mut out = Score { valid: true, most: 0, total: 0, exact: 0 };
+    for i in 0usize..y.len() {
+        match predict(&m, &x[i * features..(i + 1) * features], low, high) {
+            Some(v) => {
+                let label = signed(y[i]);
+                let error = if v < label { (label - v) as u64 } else { (v - label) as u64 };
+                if error > out.most { out.most = error; }
+                out.total += error;
+                if error == 0 { out.exact += 1; }
+            },
+            None => { out.valid = false; return out; },
+        }
+    }
+    out
+}
+
+// A list for tests.
+pub fn listed(values: &[i64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut out, bits(values[i])); }
+    out
+}
+
+fn gives(m: &[i64], x: i64, low: i64, high: i64, y: i64) -> bool uses alloc {
+    let one = listed(&m);
+    let row = [bits(x)];
+    predict(&one, &row, low, high) == Some(y)
+}
+
+#[test]
+fn division_drops_the_fraction_and_the_range_ends_the_result() uses alloc {
+    // (4 - 3x) / 2.
+    let line = [5i64, 1, 2, 0, 4, -3];
+    assert gives(&line, -1, -128, 127, 3) && gives(&line, 1, -128, 127, 0);
+    assert gives(&line, 3, -128, 127, -2) && gives(&line, 90, -128, 127, -128);
+    // The second unit reads the first, which is max(0, x - 2).
+    let deep = [6i64, 1, 1, 2, 5, 0, 1, 2, -2, 1, -1, 1, 1];
+    assert gives(&deep, 2, 0, 99, 7) && gives(&deep, 4, 0, 99, 17);
+    let sum = [7i64, 1, 2, 5, 1, 0, 0, -1, 0, 1, 1, 2, 0, 10, 0, 20];
+    assert gives(&sum, -1, 0, 99, 14) && gives(&sum, 3, 0, 99, 26) && gives(&sum, 3, 0, 25, 25);
+}
+
+#[test]
+fn overflow_on_the_way_gives_no_prediction() uses alloc {
+    let wide = [5i64, 1, 1, 0, 1, 9223372036854775807];
+    assert gives(&wide, 0, 0, 9, 1);
+    let one = listed(&wide);
+    let x = [1u64];
+    assert predict(&one, &x, 0, 9) == None;
+}

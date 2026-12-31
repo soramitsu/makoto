@@ -1,0 +1,143 @@
+// Replay native evidence against the obligations of a Core program.
+//
+//   native-proof [--rules=1|2] [--closed-tests] [--list | --expected] KERNEL EVIDENCE CORE
+//
+// KERNEL holds the Core of the audited arithmetic checker (np_audited).
+// CORE is a program that the validator accepted. --closed-tests selects the
+// goals of makoto-linear/5 and needs --rules=2. Give it only when the manifest
+// of the root package names that profile, never because evidence names it.
+// The first line of EVIDENCE holds the digest of the build that the evidence
+// names, as 64 hexadecimal digits. Each further line holds the evidence of
+// one obligation, in the order of the obligations. The answer is a line for
+// each refusal, or for each obligation with --list, and a line of totals.
+// A program with a recursive definition that the rules cannot admit is
+// refused. The program aborts after its answer unless every obligation has accepted
+// evidence. With --expected the answer is what the evidence of each obligation
+// has to name, and nothing is replayed.
+use np_audited::ACCEPTED;
+use np_audited::INCONCLUSIVE;
+use np_audited::Kernel;
+use ob_items::OB;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_world::World;
+use ob_world::name_text;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Options { rules: u64, closed: bool, list: bool, expected: bool, kernel: Vec<u8>, evidence: Vec<u8>, core: Vec<u8> }
+
+fn options() -> Option<Options> uses alloc,env {
+    let mut o = Options { rules: 1, closed: false, list: false, expected: false, kernel: vec_new(), evidence: vec_new(), core: vec_new() };
+    for i in 1usize..8 {
+        let a = path_argument(i)?;
+        if equal(&a,b"--rules=1") { o.rules = 1; continue; }
+        if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if equal(&a,b"--closed-tests") { o.closed = true; continue; }
+        if equal(&a,b"--list") { o.list = true; continue; }
+        if equal(&a,b"--expected") { o.expected = true; continue; }
+        if a[0] == 45 { return None; }
+        if o.kernel.len() == 0 { cat(&mut o.kernel,&a); continue; }
+        if o.evidence.len() == 0 { cat(&mut o.evidence,&a); continue; }
+        let mut tail = [0u8;1];
+        if os_arg(i+1,&mut tail) != -2 { return None; }
+        cat(&mut o.core,&a);
+        if o.closed && o.rules != 2 { return None; }
+        return Some(o);
+    }
+    None
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+// The end of the line that starts at `from`.
+fn line_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 10 { i += 1; }
+    i
+}
+
+// The number of refused obligations.
+fn replay(k: &mut Kernel, w: &mut World, evidence: &[u8], o: &Options, out: &mut Vec<u8>) -> Option<u64> uses alloc,io {
+    ob_contract::check(&mut w)?;
+    let obligations = ob_items::enumerate(&mut w)?;
+    let text = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&text)?;
+    let mut at = line_end(&evidence,0);
+    if at != 64 { return None; }
+    let r = np_compute::rules(&mut w,&obligations)?;
+    let mut tests = np_receipts::tests(&mut w,&obligations,o.closed)?;
+    let bound = np_base::closed_bindings(&mut w,&obligations,&seal,&evidence[0..64],&tests.core,&tests.rows)?;
+    let n = obligations.list.len()/OB;
+    if o.expected {
+        for i in 0usize..n { let line = np_check::expected(&w,&bound,i); cat(&mut out,&line); cat(&mut out,b"\n"); }
+        return Some(0);
+    }
+    if np_compute::unadmitted(&w,&r,&mut out) > 0 { return None; }
+    let mut refused = 0u64;
+    let mut unclear = 0u64;
+    for i in 0usize..n {
+        let from = if at < evidence.len() { at+1 } else { at };
+        at = line_end(&evidence,from);
+        let mut why: Vec<u8> = vec_new();
+        let v = np_check::check_closed(&mut k,&mut w,&r,&obligations,&bound,&mut tests,i,&evidence[from..at],&mut why);
+        if v == INCONCLUSIVE { unclear += 1; }
+        if v != ACCEPTED { refused += 1; }
+        if v == ACCEPTED && !o.list { continue; }
+        let id = np_base::id_of(&bound,i);
+        if v == ACCEPTED { cat(&mut out,b"accepted "); } else { cat(&mut out,b"refused  "); }
+        cat(&mut out,&id);
+        if why.len() > 0 { cat(&mut out,b": "); cat(&mut out,&why); }
+        cat(&mut out,b"\n");
+    }
+    // Evidence without an obligation is an error, never ignored.
+    if at+1 < evidence.len() { cat(&mut out,b"native-proof: there is evidence without an obligation\n"); return None; }
+    cat_number(&mut out,n as u64);
+    cat(&mut out,b" obligations, ");
+    cat_number(&mut out,(n as u64)-refused);
+    cat(&mut out,b" accepted, ");
+    cat_number(&mut out,refused);
+    cat(&mut out,b" refused, ");
+    cat_number(&mut out,unclear);
+    cat(&mut out,b" of them without a verdict\n");
+    Some(refused)
+}
+
+fn run(out: &mut Vec<u8>) -> Option<u64> uses alloc,env,fs,io {
+    let o = options()?;
+    let program = read_file(&o.kernel)?;
+    if !np_audited::is_audited(&program) { cat(&mut out,b"native-proof: the arithmetic checker is not the audited one\n"); return None; }
+    let mut k = np_audited::kernel(&program)?;
+    let evidence = read_file(&o.evidence)?;
+    let core = read_file(&o.core)?;
+    let mut w = ob_world::load(&core,o.rules)?;
+    let mut refused: Option<u64> = None;
+    match replay(&mut k,&mut w,&evidence,&o,&mut out) { Some(n) => { refused = Some(n); }, None => {}, }
+    if w.failed {
+        let code = name_text(&w,w.code);
+        let text = name_text(&w,w.message);
+        cat(&mut out,b"native-proof: the program is refused: ");
+        if code.len() > 0 { cat(&mut out,&code); cat(&mut out,b": "); }
+        cat(&mut out,&text);
+        cat(&mut out,b"\n");
+        return None;
+    }
+    refused
+}
+
+fn main() uses alloc,env,fs,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut complete = false;
+    match run(&mut out) {
+        Some(refused) => { complete = refused == 0; },
+        None => { if out.len() == 0 { cat(&mut out,b"native-proof: the arguments, the program or the evidence are not valid\n"); } },
+    }
+    print_bytes(&out);
+    assert complete;
+}

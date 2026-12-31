@@ -1,0 +1,131 @@
+; The two branches of add_name (append and reuse) have the same
+; single-slot update law JfPush. Keep track of the untouched prefix
+; of the flat vector, without requiring a logical view of any row.
+(def NfBefore (-> RwAddr RwAddr BiI Prop)
+  (fn F RwAddr G RwAddr pos BiI (Pi u BiI
+    (-> (BiLt u pos) (McWordEq (F u) (G u))))))
+(thm NfStore
+  (-> BiInj BiSep (Pi at JfAddr w BiI n BiI i BiI F RwAddr G RwAddr x MsWord
+    (-> (JfStride at w) (BiNat n) (BiNat i) (JfPush F (at n i) x G)
+        (And (McWordEq (G (at n i)) x) (NfBefore F G (at n i))))))
+  (fn inj BiInj sep BiSep at JfAddr w BiI n BiI i BiI F RwAddr G RwAddr x MsWord
+      stride (JfStride at w) nn (BiNat n) ni (BiNat i) write (JfPush F (at n i) x G)
+    (let pos (at n i) (let hit (McWordEq (G pos) x) (let before (NfBefore F G pos)
+      (write (And hit before)
+        (fn value hit frame (Pi u BiI (-> (BiNe u pos) (McWordEq (F u) (G u))))
+          (pair hit before value
+            (fn u BiI lt (BiLt u pos)
+              (frame u (BiDifferent inj sep u pos (JfNat at w n i stride nn ni) lt)))))))))))
+(thm NfCarry
+  (Pi at JfAddr n BiI j BiI i BiI F RwAddr G RwAddr x MsWord
+    (-> (JfCols at) (BiLt j i) (NfBefore F G (at n i)) (McWordEq (F (at n j)) x)
+        (McWordEq (G (at n j)) x)))
+  (fn at JfAddr n BiI j BiI i BiI F RwAddr G RwAddr x MsWord col (JfCols at)
+      small (BiLt j i) keep (NfBefore F G (at n i)) hit (McWordEq (F (at n j)) x)
+    (let u (at n j)
+      (RwTrans (G u) (F u) x
+        (McBack (F u) (G u) (keep u (JfColumn at n j i col small))) hit))))
+(thm NfJoin
+  (Pi at JfAddr n BiI i BiI F RwAddr G RwAddr H RwAddr
+    (-> (JfCols at) (BiNat i) (NfBefore F G (at n BiZ)) (NfBefore G H (at n i))
+        (NfBefore F H (at n BiZ))))
+  (fn at JfAddr n BiI i BiI F RwAddr G RwAddr H RwAddr col (JfCols at)
+      ni (BiNat i) leftPart (NfBefore F G (at n BiZ)) rightPart (NfBefore G H (at n i))
+      u BiI lt (BiLt u (at n BiZ))
+    (RwTrans (F u) (G u) (H u) (leftPart u lt)
+      (rightPart u (BiTrans (BiS u) (at n BiZ) (at n i) lt (JfWithin at n BiZ i col ni))))))
+
+; The start, end and handle are common to both layouts. No fourth
+; field is read by the joint reader.
+(def NfTriple (-> JfAddr BiI RwAddr RwAddr MsWord MsWord MsWord Prop Prop)
+  (fn at JfAddr n BiI F RwAddr G RwAddr a MsWord b MsWord x MsWord p Prop
+    (-> (NfBefore F G (at n BiZ)) (McWordEq (G (at n BiZ)) a)
+        (McWordEq (G (at n MaOne)) b) (McWordEq (G (at n Pk2)) x) p)))
+(thm NfFirst
+  (-> BiInj BiSep (Pi at JfAddr w BiI n BiI F RwAddr A RwAddr B RwAddr G RwAddr
+      a MsWord b MsWord x MsWord
+    (-> (JfStride at w) (BiNat n)
+        (JfPush F (at n BiZ) a A) (JfPush A (at n MaOne) b B) (JfPush B (at n Pk2) x G)
+        (Pi p Prop (-> (NfTriple at n F G a b x p) p)))))
+  (fn inj BiInj sep BiSep at JfAddr w BiI n BiI F RwAddr A RwAddr B RwAddr G RwAddr
+      a MsWord b MsWord x MsWord stride (JfStride at w) nn (BiNat n)
+      first (JfPush F (at n BiZ) a A) second (JfPush A (at n MaOne) b B)
+      third (JfPush B (at n Pk2) x G) p Prop use (NfTriple at n F G a b x p)
+    (stride p (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+      (let put (NfStore inj sep at w n)
+      (let one (BiNext BiZ BiZ (BiSelf BiZ)) (let two (BiNext BiZ MaOne one)
+        (put BiZ F A a stride nn (BiSelf BiZ) first p
+          (fn ha (McWordEq (A (at n BiZ)) a) fa (NfBefore F A (at n BiZ))
+        (put MaOne A B b stride nn one second p
+          (fn hb (McWordEq (B (at n MaOne)) b) ab (NfBefore A B (at n MaOne))
+        (put Pk2 B G x stride nn two third p
+          (fn hx (McWordEq (G (at n Pk2)) x) bg (NfBefore B G (at n Pk2))
+            (let lo (BiSelf MaOne)
+            (let start (NfCarry at n BiZ MaOne A B a col lo ab ha)
+            (let earlier (NfJoin at n MaOne F A B col one fa ab)
+              (use (NfJoin at n Pk2 F B G col two earlier bg)
+                   (NfCarry at n BiZ Pk2 B G a col (BiNext MaOne MaOne lo) bg start)
+                   (NfCarry at n MaOne Pk2 B G b col (BiSelf Pk2) bg hb)
+                   hx)))))))))))))))))
+
+; A prefix below the row base covers every in-bounds column of every
+; earlier row. This includes the fourth field of old kernel entries.
+(thm NfPrior
+  (Pi at JfAddr w BiI F RwAddr n BiI G RwAddr
+    (-> (JfStride at w) (NfBefore F G (at n BiZ)) (NrKeep at w F n G)))
+  (fn at JfAddr w BiI F RwAddr n BiI G RwAddr stride (JfStride at w)
+      prefix (NfBefore F G (at n BiZ)) i BiI j BiI lt (BiLt i n) bound (BiLt j w)
+    (prefix (at i j) (JfEarlier at w i j n BiZ stride lt bound (BiSelf BiZ)))))
+(thm NfFields
+  (Pi at JfAddr G RwAddr n BiI a MsWord b MsWord x MsWord
+    (-> (McWordEq (G (at n BiZ)) a) (McWordEq (G (at n MaOne)) b)
+        (McWordEq (G (at n Pk2)) x) (NrFields at G n a b x)))
+  (fn at JfAddr G RwAddr n BiI a MsWord b MsWord x MsWord
+      ha (McWordEq (G (at n BiZ)) a) hb (McWordEq (G (at n MaOne)) b) hx (McWordEq (G (at n Pk2)) x)
+    (let end (McWordEq (G (at n MaOne)) b) (let value (McWordEq (G (at n Pk2)) x)
+      (pair (McWordEq (G (at n BiZ)) a) (And end value) ha (pair end value hb hx))))))
+(thm NfThree
+  (-> BiInj BiSep (Pi at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord G RwAddr
+    (-> (JfStride at MaThree) (BiNat n) (NrWrite3 at F n a b x G)
+        (And (NrKeep at MaThree F n G) (NrFields at G n a b x)))))
+  (fn inj BiInj sep BiSep at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord G RwAddr
+      stride (JfStride at MaThree) nn (BiNat n) write (NrWrite3 at F n a b x G)
+    (let old (NrKeep at MaThree F n G) (let new (NrFields at G n a b x)
+      (write (And old new)
+        (fn H RwAddr I RwAddr first (JfPush F (at n BiZ) a H)
+            second (JfPush H (at n MaOne) b I) third (JfPush I (at n Pk2) x G)
+          (NfFirst inj sep at MaThree n F H I G a b x stride nn first second third (And old new)
+            (fn fg (NfBefore F G (at n BiZ)) ha (McWordEq (G (at n BiZ)) a)
+                hb (McWordEq (G (at n MaOne)) b) hx (McWordEq (G (at n Pk2)) x)
+              (pair old new (NfPrior at MaThree F n G stride fg)
+                            (NfFields at G n a b x ha hb hx))))))))))
+(thm NfFour
+  (-> BiInj BiSep (Pi at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord flag MsWord G RwAddr
+    (-> (JfStride at MaFour) (BiNat n) (NrWrite4 at F n a b x flag G)
+        (And (NrKeep at MaFour F n G)
+             (And (NrFields at G n a b x) (McWordEq (G (at n MaThree)) flag))))))
+  (fn inj BiInj sep BiSep at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord flag MsWord G RwAddr
+      stride (JfStride at MaFour) nn (BiNat n) write (NrWrite4 at F n a b x flag G)
+    (let old (NrKeep at MaFour F n G) (let new (NrFields at G n a b x)
+    (let bit (McWordEq (G (at n MaThree)) flag) (let goal (And old (And new bit))
+      (write goal (fn H RwAddr I RwAddr J RwAddr first (JfPush F (at n BiZ) a H)
+          second (JfPush H (at n MaOne) b I) third (JfPush I (at n Pk2) x J)
+          fourth (JfPush J (at n MaThree) flag G)
+        (NfFirst inj sep at MaFour n F H I J a b x stride nn first second third goal
+          (fn fj (NfBefore F J (at n BiZ)) ha (McWordEq (J (at n BiZ)) a)
+              hb (McWordEq (J (at n MaOne)) b) hx (McWordEq (J (at n Pk2)) x)
+            (stride goal (fn nw (BiNat MaFour) init (BiEq BiZ (at BiZ BiZ))
+                col (JfCols at) row (JfRows at MaFour)
+              (let three (BiNext BiZ Pk2 (BiNext BiZ MaOne (BiNext BiZ BiZ (BiSelf BiZ))))
+                (NfStore inj sep at MaFour n MaThree J G flag stride nn three fourth goal
+                  (fn hit bit jg (NfBefore J G (at n MaThree))
+                    (let start (BiNext MaOne Pk2 (BiNext MaOne MaOne (BiSelf MaOne)))
+                    (let end (BiNext Pk2 Pk2 (BiSelf Pk2))
+                    (let fg (NfJoin at n MaThree F J G col three fj jg)
+                      (pair old (And new bit) (NfPrior at MaFour F n G stride fg)
+                        (pair new bit
+                          (NfFields at G n a b x
+                            (NfCarry at n BiZ MaThree J G a col start jg ha)
+                            (NfCarry at n MaOne MaThree J G b col end jg hb)
+                            (NfCarry at n Pk2 MaThree J G x col (BiSelf MaThree) jg hx))
+                          hit))))))))))))))))))))

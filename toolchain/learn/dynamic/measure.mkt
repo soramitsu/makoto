@@ -1,0 +1,225 @@
+// record CORE TEACHER TARGET (--inputs FILE | --samples N) MAX_ERROR
+// replay CORE TEACHER TARGET (--inputs FILE | --samples N) MAX_ERROR RECORD
+// Only the fitter sees the reductions. Here every checked call receives
+// the original arguments, including repeats and empty inputs.
+// probe CORE ITEM INPUTS runs the independent recursive emission fixtures.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use std::file_args::path_argument;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+fn scalar(p: &Image, ty: u64) -> Option<Vec<u8>> uses alloc {
+    if image::tag(&p,ty) == core_ids::TY_BOOL { return std::bytes::copy(b"bool"); }
+    if image::tag(&p,ty) != core_ids::TY_INT { return None; }
+    let mut name: Vec<u8> = vec_new();
+    core_types::int_name(core_types::ty_ordinal(&p,ty),&mut name);
+    let _known = element::kind(&name)?;
+    Some(name)
+}
+
+fn eligible(p: &Image, f: u64) -> bool {
+    if get(&p,f,core_ids::FUNC_PUBLIC) != 1 || get(&p,f,core_ids::FUNC_INTRINSIC) != 0
+        || get(&p,f,core_ids::FUNC_PARTIAL) != 0 || get(&p,f,core_ids::FUNC_TEST) != 0
+        || core_types::effect_set(&p,get(&p,f,core_ids::FUNC_EFFECTS)) != 0
+        || len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) != 0 { return false; }
+    let posts = get(&p,f,core_ids::FUNC_ENSURES);
+    for j in 0usize..len(&p,posts) {
+        if get(&p,item(&p,posts,j),core_ids::CLAUSE_ORIGIN) == core_ids::CLAUSEORIGIN_SPECFILE {
+            return true;
+        }
+    }
+    false
+}
+
+fn answer(v: int_heap::V, output: element::Kind) -> Option<i64> {
+    if output.boolean {
+        if int_heap::kind(v) != int_heap::BOOL || v.d > 1 { return None; }
+        return Some(v.d as i64);
+    }
+    if int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != run_columns::integer(output) { return None; }
+    let y = int_heap::small(v);
+    if y < output.low as i128 || y > output.high as i128 { return None; }
+    Some(y as i64)
+}
+
+fn complete(x: &int_state::Exec) -> bool {
+    x.unknown == 0 && x.unexplored == 0 && x.dropped == 0 && x.undecided.len() == 0
+}
+
+// Use the interpreter's example semantics, including the distinction
+// between an admitted outcome and the value returned by the function.
+fn package_checks(p: &Image) -> Option<usize> uses alloc, io {
+    let mut x = observe::session(&p)?;
+    let functions = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let examples = len(&p,get(&p,p.root,core_ids::PROGRAM_EXAMPLES));
+    let mut count = examples;
+    for i in 0usize..len(&p,functions) {
+        let f = item(&p,functions,i);
+        if get(&p,f,core_ids::FUNC_TEST) == 0 { continue; }
+        int_state::reset(&mut x);
+        let frame = int_state::new_frame(&mut x,&p,i as u64);
+        if frame == 0 || !int_run::call(&mut x,&p,frame,false) || !int_run::passed(&x)
+            || !complete(&x) { return None; }
+        count += 1;
+    }
+    for i in 0usize..examples {
+        int_state::reset(&mut x);
+        let e = int_run::run_example(&mut x,&p,i);
+        let good = int_run::example_passed(&x,&e) && complete(&x);
+        int_run::release_example(&mut x,&e);
+        if !good { return None; }
+    }
+    Some(count)
+}
+
+struct Score {
+    count: usize,
+    exact: u64,
+    worst: u64,
+    digest: Vec<u8>,
+}
+
+fn begin(score: &mut Score, record: &mut std::byte_writer::Writer, input: &[u8], output: &[u8], digest: &[u8], n: usize) -> Option<()> uses alloc {
+    score.count = n;
+    if !std::bytes::append(&mut score.digest,&digest) { return None; }
+    put(&mut record,&input);
+    put(&mut record,b"\n");
+    put(&mut record,&output);
+    put(&mut record,b"\n");
+    Some(())
+}
+
+fn observe_pair(score: &mut Score, record: &mut std::byte_writer::Writer, y: i64, z: i64, error: u64) -> Option<()> uses alloc {
+    std::byte_writer::integer(&mut record,y);
+    put(&mut record,b"\n");
+    let gap = if y >= z { (y-z) as u64 } else { (z-y) as u64 };
+    if gap > error { return None; }
+    if gap > score.worst { score.worst = gap; }
+    if gap == 0 { score.exact += 1; }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let replay = equal(&mode,b"replay");
+    let probe = equal(&mode,b"probe");
+    if !probe && !replay && !equal(&mode,b"record") { return None; }
+    let mut tail = [0u8;1];
+    let end = if probe { 5usize } else if replay { 9usize } else { 8usize };
+    if os_arg(end,&mut tail) != -2 { return None; }
+    let raw = batch::read(2,16777216)?;
+    let doc = std::json_text::compact(&raw)?;
+    let p = checked_core::checked(&doc)?;
+    let teacher = path_argument(3)?;
+    if probe {
+        let id = checked_core::resolve(&p,&teacher)?;
+        let data = batch::read(4,16777216)?;
+        let observed = record_core::probe(&p,id,&data)?;
+        print_bytes(&observed);
+        return Some(());
+    }
+    let target = path_argument(4)?;
+    let left = checked_core::resolve(&p,&teacher)?;
+    let right = checked_core::resolve(&p,&target)?;
+    let funcs = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let f = item(&p,funcs,left);
+    let g = item(&p,funcs,right);
+    if left == right || !eligible(&p,f) || !eligible(&p,g)
+        || !core_types::same_type(&p,get(&p,f,core_ids::FUNC_RET),get(&p,g,core_ids::FUNC_RET)) { return None; }
+    let output = scalar(&p,get(&p,f,core_ids::FUNC_RET))?;
+    let ret = element::kind(&output)?;
+    let error = batch::limit(ret.boolean)?;
+    let mut score = Score { count: 0, exact: 0, worst: 0, digest: vec_new() };
+    let mut record = std::byte_writer::writer();
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    if len(&p,locals) == 0 { return None; }
+    let ty = get(&p,item(&p,locals,0),core_ids::LOCALDECL_TY);
+    let kind = image::tag(&p,ty);
+    if kind == core_ids::TY_SLICE || kind == core_ids::TY_VEC {
+        let vector = kind == core_ids::TY_VEC;
+        let graph = len(&p,get(&p,f,core_ids::FUNC_PARAMS)) == 4;
+        let input = scalar(&p,core_types::ty_child(&p,ty))?;
+        let k = element::kind(&input)?;
+        if (vector && graph) || !run_columns::accepts(&p,f,k,graph,vector)
+            || !run_columns::accepts(&p,g,k,graph,vector) { return None; }
+        let t = batch::table(k,graph)?;
+        begin(&mut score,&mut record,&input,&output,&t.input_digest,t.ends.len())?;
+        if graph { put(&mut record,b"graph\n"); }
+        else if vector { put(&mut record,b"vector\n"); }
+        else { put(&mut record,b"slice\n"); }
+        put(&mut record,&t.input_digest);
+        put(&mut record,b"\n");
+        let mut x = observe::session(&p)?;
+        for i in 0usize..t.ends.len() {
+            if !run_columns::run(&mut x,&p,left,&t,i,k,graph,vector) { return None; }
+            let y = answer(x.returned,ret)?;
+            let mut z = y;
+            if replay {
+                if !run_columns::run(&mut x,&p,right,&t,i,k,graph,vector) { return None; }
+                z = answer(x.returned,ret)?;
+            }
+            observe_pair(&mut score,&mut record,y,z,error)?;
+        }
+    } else {
+        let source = path_argument(5)?;
+        if !equal(&source,b"--inputs") { return None; }
+        let first = record_core::parameter(&p,f)?;
+        let second = record_core::parameter(&p,g)?;
+        if !core_types::same_type(&p,first,second) { return None; }
+        let mut schema = branches::start(branches::DIRECT);
+        let record_id = record_core::resolve(&p,first,&mut schema)?;
+        let input = branches::encode(&schema)?;
+        let data = batch::read(6,16777216)?;
+        let t = panel::training(&schema,&data)?;
+        begin(&mut score,&mut record,&input,&output,&t.input_digest,t.ends.len())?;
+        put(&mut record,b"recursive\n");
+        put(&mut record,&t.input_digest);
+        put(&mut record,b"\n");
+        let mut x = observe::session(&p)?;
+        for i in 0usize..t.ends.len() {
+            let original = record_core::run(&mut x,&p,left,schema.root,record_id,&t,i)?;
+            let y = answer(original,ret)?;
+            let mut z = y;
+            if replay {
+                let proposed = record_core::run(&mut x,&p,right,schema.root,record_id,&t,i)?;
+                z = answer(proposed,ret)?;
+            }
+            observe_pair(&mut score,&mut record,y,z,error)?;
+        }
+    }
+    let rows = std::byte_writer::take(&mut record)?;
+    if !replay { print_bytes(&rows); return Some(()); }
+    let original = batch::read(8,65536)?;
+    if std::byte_index::compare(&original,&rows) != 0 { return None; }
+    let checks = package_checks(&p)?;
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"\"validation\":{\"inputs_digest\":\"");
+    put(&mut out,&score.digest);
+    put(&mut out,b"\",\"inputs\":");
+    number(&mut out,score.count as u64);
+    put(&mut out,b",\"exact\":");
+    number(&mut out,score.exact);
+    put(&mut out,b",\"max_error\":");
+    number(&mut out,score.worst);
+    put(&mut out,b",\"exhaustive\":false,\"sampling\":\"");
+    let sampling = path_argument(5)?;
+    if equal(&sampling,b"--inputs") { put(&mut out,b"provided"); }
+    else { put(&mut out,b"generated"); }
+    put(&mut out,b"\",\"package_checks\":");
+    number(&mut out,checks as u64);
+    put(&mut out,b"}");
+    let fields = std::byte_writer::finish(out)?;
+    print_bytes(&fields);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"learn: invalid dynamic inputs, incompatible functions or failed checked replay\n"); 1 },
+    }
+}

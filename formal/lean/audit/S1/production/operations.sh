@@ -32,19 +32,15 @@ freeze_compiler() {
     [[ $digest =~ ^[a-f0-9]{64}$ ]]
 }
 
+# Build one of the observers of the production modules in observers/. The
+# compiler is the self-hosted one. Without a release build the C compiler
+# does not optimize the program.
 compile_observer() {
-    local source=$1 output=$2 cargo_root=$3 release=$4 mode=$5
-    local flags=(-p makoto-front -p ukehi)
-    case "$mode" in
-        linked) flags+=(-p makoto-interp -p makoto-cgen) ;;
-        production) ;;
-        *) return 2 ;;
-    esac
-    if [[ $release == 1 ]]; then flags+=(--release); fi
-    (cd "$cargo_root" && cargo build --locked --offline --message-format=json "${flags[@]}") \
-        > "$work/artifacts"
-    (cd "$cargo_root" && sh "$s1/../NativeProof/interpreter_driver.sh" \
-        "--$mode" "$work/artifacts" "$source" "$output")
+    local name=$1 output=$2 release=$3
+    local level=-O2
+    if [[ $release != 1 ]]; then level=-O0; fi
+    OPTIMIZE=${OPTIMIZE:-$level} sh "$s1/observers/build.sh" \
+        "${MAKOTO_SEED:-$s1/../../../../target/toolchain/makoto-seed}" "$output" "$name"
 }
 
 observe_case() {

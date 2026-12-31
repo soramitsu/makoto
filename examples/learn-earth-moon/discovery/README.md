@@ -12,15 +12,15 @@ Run from the repository root with the self-hosted seed.
 umask 077
 work=$(mktemp -d)
 src=examples/learn-earth-moon/discovery
-export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/selfhost/makoto-seed}"
-sh selfhost/maintainer/reference-input.sh "$src/main.mkt" "$work/first" -- > "$work/first.in"
+export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/toolchain/makoto-seed}"
+sh toolchain/maintainer/reference-input.sh "$src/main.mkt" "$work/first" -- > "$work/first.in"
 "$MAKOTO_SEED" < "$work/first.in" > "$work/first.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/first.c" -o "$work/census"
 "$work/census" > "$work/patches.txt"
 cmp "$work/patches.txt" "$src/patches.txt"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$work/first.c" -o "$work/tests"
 "$work/tests"
-sh selfhost/maintainer/reference-input.sh "$src/find.mkt" "$work/second" -- > "$work/second.in"
+sh toolchain/maintainer/reference-input.sh "$src/find.mkt" "$work/second" -- > "$work/second.in"
 "$MAKOTO_SEED" < "$work/second.in" > "$work/second.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/second.c" -o "$work/search-host"
 "$work/search-host" > "$work/host.txt"

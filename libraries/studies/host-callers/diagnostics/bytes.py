@@ -13,7 +13,7 @@ from report import inventory
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built bytes.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with bytes.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -26,7 +26,7 @@ def main():
         "arrayvec::pop": 120, "arrayvec::truncate": 140, "arrayvec::try_extend_from_slice": 5880,
         "ed25519::from_components": 256, "ed25519::from_bytes": 256,
         "ed25519::from_slice": 384, "ed25519::to_bytes": 256,
-    })
+    }, cases=(6, 32))
 
 
 if __name__ == "__main__":

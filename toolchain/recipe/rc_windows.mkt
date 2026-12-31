@@ -1,0 +1,533 @@
+// The Windows recipes: clang and lld-link of LLVM 21 make a program from
+// headers, a runtime and import definitions that this toolchain carries. The
+// tools run on Windows, macOS or Linux, and no SDK is read.
+//
+// A program object may name only the functions of its kind of recipe, and
+// the loader must find nothing else in the finished program. rc_pe checks
+// both.
+//
+// Interface, as in rc_macos and rc_linux
+//   measure(d, target, carried, list)
+//   attach(d, r, h, carried, list)
+//   inventory(d, h, part, carried, list)
+//   build(d, r, h, part, source, carried, out, sanitizer, list)
+//
+// A recipe is a table: id, target, digest, build_host (see rc_win_tools),
+// tools {cc, linker, sdk} with {version, digest} each, inspector,
+// tool_libraries (path to digest), compiler_libraries and linker_libraries
+// (paths) and, after attach, host.
+//
+// A measurement of rc_host for Windows has the member `windows` {headers,
+// services}: the digest of the headers that its programs may read, and of
+// those without a provider.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::BUILD;
+use rc_base::Bytes;
+use rc_base::CLOSURE;
+use rc_base::ENV;
+use rc_base::IO;
+use rc_base::fail;
+use rc_base::is;
+use rc_base::member;
+use rc_linux::pair;
+use rc_linux::put_words;
+use rc_macos::Artifact;
+use src_object::Object;
+
+const COMMON: [u8; 62] = b"--no-default-config -fintegrated-cc1 -fintegrated-as -nostdinc";
+const C_FLAGS: [u8; 248] = b"-std=c11 -O3 -ffreestanding -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror -Wdate-time -Wno-infinite-recursion -fno-stack-protector -fno-builtin -fno-modules -fno-autolink -fno-gnu-inline-asm -ffunction-sections -fdata-sections -isystem include";
+const PROGRAM_FLAGS: [u8; 68] = b"-Dmain=makoto_main -DMK_CRC64_TEST_PORTABLE -DMK_CCITT_TEST_PORTABLE";
+// A program that takes arguments starts with exactly this line.
+const HARNESS: [u8; 33] = b"int main(int argc, char **argv) {";
+const HARNESS_FLAG: [u8; 16] = b"-DMAKOTO_HARNESS";
+const RUNTIME_FLAG: [u8; 19] = b"-DMAKOTO_SERVICES=1";
+const COMPILE_SERVICES: [u8; 62] = b"-MD -MF services.d -MT program.o -c services.c -o services.obj";
+const PREPROCESS: [u8; 67] = b"-MD -MF stack.d -MT program.o -E -P stack.S -o stack-preprocessed.s";
+const ASSEMBLE: [u8; 83] = b"-Wno-unused-command-line-argument -c -x assembler stack-preprocessed.s -o stack.obj";
+const ONLY_SERVICES: [u8; 51] = b"expected only the measured Windows services runtime";
+const NOT_STAGED: [u8; 38] = b"could not stage a Windows native input";
+const NO_SERVICES: [u8; 39] = b"could not stage Windows services inputs";
+
+fn is_arm(target: usize) -> bool { target == rc_target::WINDOWS_ARM64 }
+
+fn known(target: usize) -> bool { is_arm(target) || target == rc_target::WINDOWS_X86_64 }
+
+fn march(target: usize) -> Vec<u8> uses alloc { rc_base::either(is_arm(target),b"armv8-a",b"x86-64") }
+
+fn machine(target: usize) -> usize { if is_arm(target) { rc_pe::ARM64 } else { rc_pe::X86_64 } }
+
+fn link_machine(target: usize) -> Vec<u8> uses alloc { rc_base::either(is_arm(target),b"/machine:arm64",b"/machine:x64") }
+
+fn name_of(target: usize, version: &[u8]) -> Vec<u8> uses alloc {
+    let own = rc_base::either(is_arm(target),b"arm64",b"x86_64");
+    fill(b"cc-windows-{}/{}",&own,&version,b"")
+}
+
+fn target_of(d: &Doc, r: usize) -> usize uses alloc {
+    if cert_value::text_is(&d,find(&d,r,b"target"),b"aarch64-pc-windows-msvc") { return rc_target::WINDOWS_ARM64; }
+    rc_target::WINDOWS_X86_64
+}
+
+fn provider_of(d: &Doc, h: usize) -> usize { find(&d,find(&d,h,b"libraries"),&rc_win_provider::ID) }
+
+// Which kind of program a recipe makes, as rc_pe names it.
+fn kind_of(d: &Doc, r: usize) -> usize {
+    let h = find(&d,r,b"host");
+    if h == NONE { return rc_pe::PLAIN; }
+    if provider_of(&d,h) == NONE { rc_pe::SERVICES } else { rc_pe::PROVIDER }
+}
+
+// `NAME=VALUE` as a pair.
+fn setting(o: &mut Doc, rows: usize, text: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < text.len() && text[at] != 61 decreases text.len()-at { at += 1; }
+    pair(&mut o,rows,&text[0..at],&text[at+1..text.len()]);
+}
+
+// The digest of the record that commits to all tools, inputs and commands.
+fn identity(d: &Doc, r: usize, target: usize, o: &mut Doc, carried: &Object) -> Vec<u8> uses alloc {
+    let t = find(&d,r,b"build_host");
+    let root = cert_value::table(&mut o);
+    let id = member(&d,r,b"id");
+    let name = member(&d,r,b"target");
+    cert_value::put_text(&mut o,root,b"id",&id);
+    cert_value::put_text(&mut o,root,b"target",&name);
+    cert_value::put_text(&mut o,root,b"stage",b"S0");
+    let tools = find(&d,r,b"tools");
+    let rows = cert_value::put_array(&mut o,root,b"tools");
+    let compiler = member(&d,t,b"compiler");
+    let linker = member(&d,t,b"linker");
+    rc_linux::tool_row(&mut o,rows,&compiler,&d,find(&d,tools,b"cc"));
+    rc_linux::tool_row(&mut o,rows,&linker,&d,find(&d,tools,b"linker"));
+    rc_linux::tool_row(&mut o,rows,b"embedded-runtime",&d,find(&d,tools,b"sdk"));
+    let inspector = member(&d,r,b"inspector");
+    cert_value::put_text(&mut o,root,b"pe_inspector",&inspector);
+    let all = find(&d,r,b"tool_libraries");
+    let names = rc_linux::keys(&d,all);
+    let loads = cert_value::put_array(&mut o,root,b"tool_libraries");
+    for i in 0usize..cert_text::entries(&names) { let path = cert_text::entry(&names,i); let made = member(&d,all,&path); pair(&mut o,loads,&path,&made); }
+    let own = cert_value::graft(&mut o,&d,find(&d,r,b"compiler_libraries"));
+    cert_value::member(&mut o,root,b"compiler_libraries",own);
+    let others = cert_value::graft(&mut o,&d,find(&d,r,b"linker_libraries"));
+    cert_value::member(&mut o,root,b"linker_libraries",others);
+    let settings = cert_value::put_array(&mut o,root,b"environment");
+    for i in 0usize..2 { let one = cert_text::word(&rc_win_tools::ENVIRONMENT,i); setting(&mut o,settings,&one); }
+    if rc_win_tools::is_system(&d,t,b"Darwin") { setting(&mut o,settings,&rc_win_tools::MACOS_SETTING); }
+    if rc_win_tools::is_system(&d,t,b"Windows") {
+        setting(&mut o,settings,&rc_win_tools::WINDOWS_SETTING);
+        let places = cert_value::put_array(&mut o,root,b"stage_environment");
+        pair(&mut o,places,b"TEMP",b"{private_stage}");
+        pair(&mut o,places,b"TMP",b"{private_stage}");
+    }
+    if rc_win_tools::has_loader(&d,t) {
+        let start = cert_value::put_array(&mut o,root,b"tool_loader");
+        let loader = member(&d,t,b"loader");
+        cert_value::push_text(&mut o,start,&loader);
+        cert_value::push_text(&mut o,start,&rc_win_tools::LOADER_ARGUMENT);
+        put_words(&mut o,root,b"stack_preprocess",&PREPROCESS);
+        put_words(&mut o,root,b"stack_assemble",&ASSEMBLE);
+    }
+    // The record has the processor as two words and the command as one.
+    let architecture = march(target);
+    let mut compile = fill(b"{} -target {} -march {} ",&COMMON,&name,&architecture);
+    let flags = fill(b"{} {}",&C_FLAGS,&PROGRAM_FLAGS,b"");
+    put(&mut compile,&flags);
+    put_words(&mut o,root,b"compile",&compile);
+    let harness = cert_value::put_array(&mut o,root,b"harness");
+    cert_value::push_text(&mut o,harness,&HARNESS);
+    cert_value::push_text(&mut o,harness,&HARNESS_FLAG);
+    let chosen = link_machine(target);
+    let library = rc_win_services::library_words(b"kernel32");
+    let import = fill(b"{} {}",&chosen,&library,b"");
+    put_words(&mut o,root,b"import_library",&import);
+    let program = rc_win_services::link_words(rc_pe::PLAIN,&carried);
+    let link = fill(b"{} {}",&chosen,&program,b"");
+    put_words(&mut o,root,b"link",&link);
+    cert_value::canonical(&o,root)
+}
+
+// A recipe of the tools in `t` before anything about them is known.
+pub fn empty(d: &mut Doc, t: usize, target: usize) -> usize uses alloc {
+    let r = cert_value::table(&mut d);
+    let id = name_of(target,b"1");
+    let name = rc_target::name_of(target);
+    cert_value::put_text(&mut d,r,b"id",&id);
+    cert_value::put_text(&mut d,r,b"target",&name);
+    cert_value::member(&mut d,r,b"build_host",t);
+    cert_value::put_table(&mut d,r,b"tools");
+    r
+}
+
+// Add the carried inputs and the digest of the whole record.
+pub fn seal(d: &mut Doc, r: usize, carried: &Object, record: &mut Vec<u8>) uses alloc {
+    let made = rc_win_services::sdk(&carried);
+    let tools = find(&d,r,b"tools");
+    let sdk = cert_value::put_table(&mut d,tools,b"sdk");
+    cert_value::put_text(&mut d,sdk,b"version",b"embedded-kernel32-runtime/1");
+    cert_value::put_text(&mut d,sdk,b"digest",&made);
+    let source = rc_archive::file(&carried,b"recipe/rc_pe.mkt");
+    let inspector = rc_base::text_digest(&source);
+    cert_value::put_text(&mut d,r,b"inspector",&inspector);
+    let target = target_of(&d,r);
+    let mut o = cert_value::new();
+    let text = identity(&d,r,target,&mut o,&carried);
+    put(&mut record,&text);
+    let whole = cert_digest::of(b"recipe",&text);
+    cert_value::put_text(&mut d,r,b"digest",&whole);
+}
+
+// The recipe of these tools, which rc_win_tools::select chose, and its
+// record. The inspector is the text of rc_pe, which this toolchain carries.
+pub fn measure_with(d: &mut Doc, t: usize, target: usize, carried: &Object, record: &mut Vec<u8>, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    let source = rc_archive::file(&carried,b"recipe/rc_pe.mkt");
+    if source.len() == 0 || !rc_win_services::carries(&carried) { fail(&mut list,&ENV,b"this toolchain does not carry the files of its Windows recipes"); return NONE; }
+    if rc_win_tools::has_loader(&d,t) && !rc_linux::empty_preload(&mut list) { return NONE; }
+    let r = empty(&mut d,t,target);
+    let tools = find(&d,r,b"tools");
+    let own = rc_win_tools::identify(&mut d,t,tools,true,&mut list);
+    if !own.good { return NONE; }
+    let others = rc_win_tools::identify(&mut d,t,tools,false,&mut list);
+    if !others.good { return NONE; }
+    rc_linux::put_paths(&mut d,r,b"compiler_libraries",&own.paths);
+    rc_linux::put_paths(&mut d,r,b"linker_libraries",&others.paths);
+    let loads = cert_value::put_table(&mut d,r,b"tool_libraries");
+    let mut all = cert_text::list();
+    for i in 0usize..cert_text::entries(&own.paths) { let path = cert_text::entry(&own.paths,i); rc_linux::include(&mut all,&path); }
+    for i in 0usize..cert_text::entries(&others.paths) { let path = cert_text::entry(&others.paths,i); rc_linux::include(&mut all,&path); }
+    let sorted = rc_linux::by_components(&all);
+    for i in 0usize..cert_text::entries(&sorted) {
+        let path = cert_text::entry(&sorted,i);
+        let made = rc_win_tools::digest(&path,&mut list);
+        if made.len() == 0 { return NONE; }
+        cert_value::put_text(&mut d,loads,&path,&made);
+    }
+    seal(&mut d,r,&carried,&mut record);
+    r
+}
+
+pub fn measure(d: &mut Doc, target: usize, carried: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    if !known(target) { fail(&mut list,&ENV,b"unknown Windows native target"); return NONE; }
+    let mut system = [0u8;64];
+    let mut machine = [0u8;64];
+    let a = host_calls::sys_system(0,&mut system);
+    let b = host_calls::sys_system(2,&mut machine);
+    let known_system = if a > 0 { a as usize } else { 0 };
+    let known_machine = if b > 0 { b as usize } else { 0 };
+    let t = rc_win_tools::select(&mut d,&system[0..known_system],&machine[0..known_machine],&mut list);
+    if t == NONE { return NONE; }
+    let mut record: Vec<u8> = vec_new();
+    measure_with(&mut d,t,target,&carried,&mut record,&mut list)
+}
+
+// The digest of the headers that a measurement binds, or nothing.
+fn bound(d: &Doc, h: usize) -> Vec<u8> uses alloc { let own = find(&d,h,b"windows"); if own == NONE { cert_text::copy(b"") } else { member(&d,own,b"headers") } }
+
+// Extend a recipe on a system of the target `native`. `record` receives the
+// record that the new digest commits to.
+pub fn attach_on(d: &mut Doc, r: usize, h: usize, native: usize, carried: &Object, record: &mut Vec<u8>, list: &mut Diagnostics) -> bool uses alloc {
+    let target = target_of(&d,r);
+    let needs = rc_host::needs(&d,h);
+    let external = needs & (rc_target::TLS | rc_target::CRYPTO) != 0;
+    let mut headers: Vec<u8> = vec_new();
+    if external { let own = rc_win_provider::headers(&carried); put(&mut headers,&own); } else { let own = rc_win_services::headers(&carried); put(&mut headers,&own); }
+    let measured = bound(&d,h);
+    let libraries = cert_value::members(&d,find(&d,h,b"libraries"));
+    if find(&d,r,b"host") != NONE || !is(&measured,&headers) || (!external && (needs != rc_target::RUNTIME || libraries.len() > 0)) {
+        return fail(&mut list,&BUILD,&ONLY_SERVICES);
+    }
+    if external {
+        if libraries.len() != 1 { return fail(&mut list,&ENV,b"invalid Windows services recipe identity"); }
+        if target != native || provider_of(&d,h) == NONE { return fail(&mut list,&BUILD,b"expected the measured native Windows provider"); }
+    }
+    let kind = if external { rc_pe::PROVIDER } else { rc_pe::SERVICES };
+    let version = rc_base::either(external,b"3",b"2");
+    let id = name_of(target,&version);
+    let mut o = cert_value::new();
+    let root = cert_value::table(&mut o);
+    cert_value::put_text(&mut o,root,b"id",&id);
+    let base = member(&d,r,b"digest");
+    cert_value::put_text(&mut o,root,b"base",&base);
+    cert_value::put_text(&mut o,root,b"runtime_flag",&RUNTIME_FLAG);
+    cert_value::put_text(&mut o,root,b"headers",&headers);
+    // The components in the order of their names.
+    let mut parts = cert_value::new();
+    let table = cert_value::table(&mut parts);
+    let own = rc_win_services::component(&carried);
+    cert_value::put_text(&mut parts,table,&rc_win_services::COMPONENT,&own);
+    if external { let made = member(&d,provider_of(&d,h),b"headers"); cert_value::put_text(&mut parts,table,&rc_win_provider::ID,&made); }
+    let rows = cert_value::put_array(&mut o,root,b"components");
+    let all = cert_value::members(&parts,table);
+    for i in 0usize..all.len() { let name = cert_value::key(&parts,all[i]); let made = cert_value::text(&parts,all[i]); pair(&mut o,rows,&name,&made); }
+    put_words(&mut o,root,b"compile",&COMPILE_SERVICES);
+    let names = rc_base::either(external,&rc_win_services::PROVIDER_LIBRARIES,&rc_win_services::LIBRARIES);
+    let imports = cert_value::put_array(&mut o,root,b"imports");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let row = cert_value::array(&mut o);
+        cert_value::push(&mut o,imports,row);
+        let words = rc_win_services::library_words(&name);
+        rc_linux::words(&mut o,row,&words);
+        i += 1;
+    }
+    let link = rc_win_services::link_words(kind,&carried);
+    put_words(&mut o,root,b"link",&link);
+    if external {
+        let remap = rc_win_provider::remap();
+        put_words(&mut o,root,b"remap",&remap);
+        put_words(&mut o,root,b"service_flags",&rc_win_provider::FLAGS);
+        let allowed = rc_win_services::text(&carried,b"provider-imports.txt");
+        let policy = rc_base::text_digest(&allowed);
+        cert_value::put_text(&mut o,root,b"imports_policy",&policy);
+    }
+    let text = cert_value::canonical(&o,root);
+    put(&mut record,&text);
+    let made = cert_digest::of(b"recipe",&text);
+    let node = cert_value::string(&mut d,&made);
+    cert_value::set(&mut d,r,b"digest",node);
+    let named = cert_value::string(&mut d,&id);
+    cert_value::set(&mut d,r,b"id",named);
+    let mut other = cert_value::new();
+    let copy = cert_value::graft(&mut other,&d,h);
+    let kept = cert_value::graft(&mut d,&other,copy);
+    cert_value::member(&mut d,r,b"host",kept);
+    true
+}
+
+pub fn attach(d: &mut Doc, r: usize, h: usize, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env {
+    let mut record: Vec<u8> = vec_new();
+    let native = rc_target::native();
+    attach_on(&mut d,r,h,native,&carried,&mut record,&mut list)
+}
+
+// The embedded services read only carried headers, so no tool runs here. A
+// provider is measured by rc_win_provider and never extends this.
+pub fn inventory(d: &mut Doc, h: usize, part: u64, carried: &Object, list: &mut Diagnostics) -> bool uses alloc {
+    let all = rc_host::needs(&d,h);
+    if part & rc_target::RUNTIME == 0 {
+        if !rc_host::covers(all,part) { return fail(&mut list,&BUILD,b"the host runtime can be inventoried only against host libraries that were measured"); }
+        return true;
+    }
+    if part != rc_target::RUNTIME || all != part || cert_value::size(&d,find(&d,h,b"libraries")) > 0 {
+        return fail(&mut list,&BUILD,b"Windows services exclude external TLS and crypto libraries");
+    }
+    let made = rc_win_services::headers(&carried);
+    let own = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,own,b"headers",&made);
+    cert_value::put_text(&mut d,own,b"services",&made);
+    cert_value::set(&mut d,h,b"windows",own);
+    true
+}
+
+fn driver(target: usize) -> Vec<u8> uses alloc {
+    let name = rc_target::name_of(target);
+    let architecture = march(target);
+    fill(b"{} -target {} -march={}",&COMMON,&name,&architecture)
+}
+
+fn nothing() -> Bytes uses alloc { Bytes { good: false, data: vec_new() } }
+
+// Compile NAME.c, or NAME.S without the flags of C, to NAME.obj.
+fn compile(d: &Doc, r: usize, stage: &[u8], name: &[u8], flags: &[u8], c: bool, list: &mut Diagnostics) -> Bytes uses alloc,env,fs,time {
+    let mut words = driver(target_of(&d,r));
+    if c {
+        let more = fill(b" {} {}",&C_FLAGS,&flags,b"");
+        put(&mut words,&more);
+        if kind_of(&d,r) == rc_pe::PROVIDER { let remap = rc_win_provider::remap(); byte(&mut words,32); put(&mut words,&remap); }
+    }
+    let end = rc_base::either(c,b"c",b"S");
+    let source = fill(b"{}.{}",&name,&end,b"");
+    let tail = fill(b" -MD -MF {}.d -MT program.o -c {} -o {}.obj",&name,&source,&name);
+    put(&mut words,&tail);
+    if !rc_win_tools::run(&d,r,true,&words,&stage,b"Clang did not produce the selected Windows COFF object",&mut list) { return nothing(); }
+    let made = fill(b"{}.d",&name,b"",b"");
+    let place = src_object::below(&stage,&made);
+    let report = rc_base::read(&place,b"could not read Windows compiler dependencies",&mut list);
+    if !report.good || !inputs(&report.data,&source,&mut list) { return nothing(); }
+    let object = fill(b"{}.obj",&name,b"",b"");
+    let path = src_object::below(&stage,&object);
+    rc_base::read(&path,b"could not read a Windows COFF object",&mut list)
+}
+
+fn inputs(report: &[u8], source: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    if rc_win_tools::compile_inputs(&report,&source) { return true; }
+    fail(&mut list,&BUILD,b"unrecognized or unmeasured Windows compiler input")
+}
+
+// A driver that preprocesses and assembles starts itself again. Below an
+// explicit loader that would start the loader as the compiler, so there each
+// step is a command of its own.
+fn compile_stack(d: &Doc, r: usize, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    if !rc_win_tools::has_loader(&d,find(&d,r,b"build_host")) {
+        let made = compile(&d,r,&stage,b"stack",b"",false,&mut list);
+        return made.good;
+    }
+    let own = driver(target_of(&d,r));
+    let first = fill(b"{} {}",&own,&PREPROCESS,b"");
+    if !rc_win_tools::run(&d,r,true,&first,&stage,b"Clang did not preprocess the Windows stack probe",&mut list) { return false; }
+    let place = src_object::below(&stage,b"stack.d");
+    let report = rc_base::read(&place,b"could not read Windows stack probe dependencies",&mut list);
+    if !report.good || !inputs(&report.data,b"stack.S",&mut list) { return false; }
+    let second = fill(b"{} {}",&own,&ASSEMBLE,b"");
+    rc_win_tools::run(&d,r,true,&second,&stage,b"Clang did not assemble the Windows stack probe",&mut list)
+}
+
+fn import_library(d: &Doc, r: usize, stage: &[u8], library: &[u8], message: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let chosen = link_machine(target_of(&d,r));
+    let words = rc_win_services::library_words(&library);
+    let all = fill(b"{} {}",&chosen,&words,b"");
+    rc_win_tools::run(&d,r,false,&all,&stage,&message,&mut list)
+}
+
+fn stage_kernel32(d: &Doc, r: usize, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    if !import_library(&d,r,&stage,b"kernel32",b"LLD did not produce the Kernel32 import library",&mut list) { return false; }
+    let path = src_object::below(&stage,b"kernel32.lib");
+    let made = rc_base::read(&path,b"could not read the generated import library",&mut list);
+    if !made.good { return false; }
+    if !rc_base::starts(&made.data,b"!<arch>\n") { return fail(&mut list,&BUILD,b"the generated Windows import library is not a regular archive"); }
+    true
+}
+
+fn stage_files(carried: &Object, names: &[u8], stage: &[u8], words: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let text = rc_win_services::text(&carried,&name);
+        let path = src_object::below(&stage,&name);
+        if text.len() == 0 { return fail(&mut list,&IO,&words); }
+        if !rc_base::write(&path,&text,&words,&mut list) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Compile the services and make the import libraries that the linker reads.
+fn stage_services(d: &Doc, r: usize, carried: &Object, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let external = kind_of(&d,r) == rc_pe::PROVIDER;
+    if !stage_files(&carried,&rc_win_services::SERVICE_HEADERS,&stage,&NO_SERVICES,&mut list) { return false; }
+    let own = rc_base::either(external,b"services.c include/tls.h",b"services.c");
+    if !stage_files(&carried,&own,&stage,&NO_SERVICES,&mut list) { return false; }
+    let flags = rc_base::either(external,&rc_win_provider::FLAGS,b"");
+    let object = compile(&d,r,&stage,b"services",&flags,true,&mut list);
+    if !object.good { return false; }
+    let names = rc_base::either(external,&rc_win_services::PROVIDER_LIBRARIES,&rc_win_services::LIBRARIES);
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        i += 1;
+        let mut text = rc_win_services::definition(&carried,&name);
+        if external && is(&name,b"ws2_32") { let more = rc_win_provider::winsock(&carried); put(&mut text,&more); }
+        let file = fill(b"{}.def",&name,b"",b"");
+        let path = src_object::below(&stage,&file);
+        if !rc_base::write(&path,&text,&NO_SERVICES,&mut list) { return false; }
+        if !import_library(&d,r,&stage,&name,b"LLD could not create a Windows services import library",&mut list) { return false; }
+    }
+    true
+}
+
+// Whether a program takes arguments: one of its lines is the entry with
+// arguments.
+pub fn is_harness(source: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < source.len() decreases source.len()-at {
+        let mut end = at;
+        while end < source.len() && source[end] != 10 decreases source.len()-end { end += 1; }
+        let last = if end < source.len() && end > at && source[end-1] == 13 { end-1 } else { end };
+        if is(&source[at..last],&HARNESS) { return true; }
+        at = end+1;
+    }
+    false
+}
+
+fn staged_build(d: &Doc, r: usize, source: &[u8], carried: &Object, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let target = target_of(&d,r);
+    let kind = kind_of(&d,r);
+    let include = src_object::below(&stage,b"include");
+    if host::create_directories(&include) < 0 { return fail(&mut list,&IO,b"could not stage the Windows header directory"); }
+    if !stage_files(&carried,&rc_win_services::PLAIN_HEADERS,&stage,&NOT_STAGED,&mut list) { return false; }
+    if !stage_files(&carried,&rc_win_services::PLAIN_RUNTIME,&stage,&NOT_STAGED,&mut list) { return false; }
+    let program = src_object::below(&stage,b"program.c");
+    if !rc_base::write(&program,&source,&NOT_STAGED,&mut list) { return false; }
+    let object = compile(&d,r,&stage,b"program",&PROGRAM_FLAGS,true,&mut list);
+    if !object.good { return false; }
+    let wrong = rc_pe::object(&object.data,machine(target),kind);
+    if wrong.len() > 0 { return fail(&mut list,&CLOSURE,&wrong); }
+    let entry = rc_base::either(is_harness(&source),&HARNESS_FLAG,b"");
+    let flags = rc_base::either(kind == rc_pe::PLAIN,&entry,&RUNTIME_FLAG);
+    let runtime = compile(&d,r,&stage,b"runtime",&flags,true,&mut list);
+    if !runtime.good { return false; }
+    if kind != rc_pe::PROVIDER && (!compile_stack(&d,r,&stage,&mut list) || !stage_kernel32(&d,r,&stage,&mut list)) { return false; }
+    if kind != rc_pe::PLAIN && !stage_services(&d,r,&carried,&stage,&mut list) { return false; }
+    if kind == rc_pe::PROVIDER {
+        let l = provider_of(&d,find(&d,r,b"host"));
+        if !rc_win_provider::stage(&d,l,&carried,&stage,&mut list) { return false; }
+    }
+    let chosen = link_machine(target);
+    let words = rc_win_services::link_words(kind,&carried);
+    let link = fill(b"{} {}",&chosen,&words,b"");
+    if !rc_win_tools::run(&d,r,false,&link,&stage,b"LLD did not link the selected Windows executable",&mut list) { return false; }
+    let place = src_object::below(&stage,b"program.exe");
+    let image = rc_base::read(&place,b"could not read the linked Windows executable",&mut list);
+    if !image.good { return false; }
+    let imports = rc_win_services::imports(kind,&carried);
+    let fault = rc_pe::program(&image.data,machine(target),kind,&imports);
+    if fault.len() > 0 { return fail(&mut list,&CLOSURE,&fault); }
+    true
+}
+
+fn no_artifact() -> Artifact uses alloc { Artifact { good: false, path: vec_new(), digest: vec_new(), size: 0, generated_c: vec_new() } }
+
+// Move the program of a stage to a name made from its own digest. Windows
+// refuses that while the same program runs, which is no fault when the bytes
+// there are equal.
+fn publish(stage: &[u8], out: &[u8], source: &[u8], list: &mut Diagnostics) -> Artifact uses alloc,env,fs {
+    let from = src_object::below(&stage,b"program.exe");
+    let bytes = rc_base::read(&from,b"could not read the linked Windows executable",&mut list);
+    if !bytes.good { return no_artifact(); }
+    let made = cert_digest::of(b"artifact",&bytes.data);
+    let name = fill(b"program-{}.exe",&made[7..made.len()],b"",b"");
+    let to = src_object::below(&out,&name);
+    if host_calls::sys_rename(&from,&to,false) < 0 && !rc_win_tools::holds(&to,&bytes.data) {
+        fail(&mut list,&IO,b"could not publish the generated Windows executable");
+        return no_artifact();
+    }
+    let unit = cert_digest::of(b"generated-c",&source);
+    let size = bytes.data.len();
+    Artifact { good: true, path: to, digest: made, size: size, generated_c: unit }
+}
+
+fn finish(d: &Doc, r: usize, source: &[u8], carried: &Object, out: &[u8], list: &mut Diagnostics) -> Artifact uses alloc,env,fs,time {
+    if !rc_screen::check(&source,&mut list) || !rc_win_tools::check(&d,r,&mut list) { return no_artifact(); }
+    let stage = rc_base::stage(&out,&mut list);
+    if stage.len() == 0 { return no_artifact(); }
+    if !staged_build(&d,r,&source,&carried,&stage,&mut list) { rc_base::unstage(&stage); return no_artifact(); }
+    let made = publish(&stage,&out,&source,&mut list);
+    rc_base::unstage(&stage);
+    made
+}
+
+// Compile generated C, inspect the program and publish its bytes.
+//   h      the measured host inputs of a checked build, or NONE. A recipe
+//          with an attached runtime brings its own
+//   part   the needs of this very program, which `h` must have exactly
+pub fn build(d: &Doc, r: usize, h: usize, part: u64, source: &[u8], carried: &Object, out: &[u8], sanitizer: usize, list: &mut Diagnostics) -> Artifact uses alloc,env,fs,time {
+    let own = find(&d,r,b"host") != NONE;
+    if sanitizer != rc_macos::NO_SANITIZER || (own && h != NONE) { fail(&mut list,&BUILD,b"the Windows checked recipe requires an unextended recipe without sanitizers"); return no_artifact(); }
+    if h == NONE || part & rc_target::RUNTIME == 0 { return finish(&d,r,&source,&carried,&out,&mut list); }
+    if rc_host::needs(&d,h) != part { fail(&mut list,&BUILD,b"Windows services differ from the measured inputs"); return no_artifact(); }
+    // A checked build extends a copy of the recipe.
+    let mut copy = cert_value::new();
+    let recipe = cert_value::graft(&mut copy,&d,r);
+    let inputs = cert_value::graft(&mut copy,&d,h);
+    if !attach(&mut copy,recipe,inputs,&carried,&mut list) { return no_artifact(); }
+    finish(&copy,recipe,&source,&carried,&out,&mut list)
+}

@@ -1,0 +1,126 @@
+// The Lean proof driver for prove/lean-check.sh.
+//   prove-lean library                          the proof library's identity
+//   prove-lean key LIBRARY BASE GOAL_ID SCRIPT_FILE
+//   prove-lean build WORK_DIRECTORY DEFS GOALS GOAL_ID ...
+//   prove-lean attempt BASE_DIRECTORY STORE AGAIN PROCESSES OUT [GOAL_ID SCRIPT_FILE] ...
+// `STORE` is `-` for none and `AGAIN` is 1 to replay new objects once more.
+// OUT.<n> receives the object of the nth goal.
+use cert_text::copy;
+use cert_text::put;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+fn has(i: usize) -> bool uses env { let mut words = [0u8;4096]; os_arg(i,&mut words) >= 0 }
+
+fn stop(status: i32) uses env,io { let _end = host_calls::sys_exit(status); }
+
+fn say(name: &[u8], words: &[u8]) uses io { print_bytes(&name); print_str(" "); print_bytes(&words); println(); }
+
+fn read(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let _wrong = ln_process::read_regular(&path,ln_evidence::LARGEST,&mut out);
+    out
+}
+
+fn show(list: &diag::Diagnostics) uses alloc,io {
+    for i in 0usize..diag::count(&list) {
+        let mut words: Vec<u8> = vec_new();
+        diag::put_code(&mut words,&list,i);
+        put(&mut words,b" ");
+        diag::put_message(&mut words,&list,i);
+        print_bytes(&words);
+        println();
+    }
+}
+
+fn answers(r: &pv_lean::Results, out: &[u8]) -> bool uses alloc,fs,io {
+    for i in 0usize..pv_lean::count(&r) {
+        if r.kinds[i] != pv_lean::ACCEPTED {
+            let words = cert_text::entry(&r.problems,i);
+            let kind = pv_lean::reason(r.kinds[i]);
+            say(&kind,&words);
+            continue;
+        }
+        let axioms = cert_text::entry(&r.axioms,i);
+        if r.cached[i] == 1 { say(b"stored",&axioms); } else { say(b"accepted",&axioms); }
+        let mut path = copy(&out);
+        put(&mut path,b".");
+        cert_text::number(&mut path,(i+1) as u64);
+        let object = cert_text::entry(&r.objects,i);
+        if host::write_new(&path,&object,0o644) < 0 { return false; }
+    }
+    true
+}
+
+fn build(t: &ln_toolchain::Toolchain, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let work = argument(2);
+    let defs_path = argument(3);
+    let goals_path = argument(4);
+    let defs = read(&defs_path);
+    let goals = read(&goals_path);
+    let mut ids = cert_text::list();
+    let mut i = 5usize;
+    while has(i) { let id = argument(i); cert_text::push(&mut ids,&id); i += 1; }
+    let b = ln_base::build(&t,&work,&defs,&goals,&ids,ln_base::RECEIPT,&mut list);
+    if !b.good { return false; }
+    say(b"directory",&b.directory);
+    say(b"base",&b.digest);
+    true
+}
+
+fn attempt(t: &ln_toolchain::Toolchain, library: &[u8], list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let directory = argument(2);
+    let place = argument(3);
+    let store = rc_base::either(rc_base::is(&place,b"-"),b"",&place);
+    let again = argument(4);
+    let words = argument(5);
+    let processes = match cert_names::parse_decimal(&words) { Some(n) => n as usize, None => 0, };
+    let out = argument(6);
+    let b = ln_base::open(&t,&directory,&mut list);
+    if !b.good { return false; }
+    let own = copy(&library);
+    let mut jobs = pv_lean::Jobs { library: own, ids: cert_text::list(), scripts: cert_text::list() };
+    let mut i = 7usize;
+    while has(i+1) {
+        let id = argument(i);
+        let path = argument(i+1);
+        let script = read(&path);
+        cert_text::push(&mut jobs.ids,&id);
+        cert_text::push(&mut jobs.scripts,&script);
+        i += 2;
+    }
+    let r = pv_lean::attempt_all(&t,&b,&jobs,&store,rc_base::is(&again,b"1"),processes);
+    answers(&r,&out)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let first = argument(1);
+    if rc_base::is(&first,&ln_measure::CHILD) { let good = ln_measure::child(); stop(if good { 0i32 } else { 1i32 }); return; }
+    if rc_base::is(&first,b"key") {
+        let library = argument(2);
+        let base = argument(3);
+        let id = argument(4);
+        let path = argument(5);
+        let script = read(&path);
+        let name = pv_lean::key(&library,&base,&id,&script);
+        say(b"key",&name);
+        return;
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    let library = pv_lean::library_digest(&carried);
+    if rc_base::is(&first,b"library") { say(b"library",&library); return; }
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::locate(&carried,&mut list);
+    if !t.good { show(&list); stop(1); return; }
+    if rc_base::is(&first,&pv_lean::WORKER) { let good = pv_lean::worker(&t); stop(if good { 0i32 } else { 1i32 }); return; }
+    let mut good = false;
+    if rc_base::is(&first,b"build") { good = build(&t,&mut list); }
+    if rc_base::is(&first,b"attempt") { good = attempt(&t,&library,&mut list); }
+    if !good { show(&list); stop(1); }
+}

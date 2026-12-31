@@ -1,0 +1,419 @@
+// Exact definitions that a release library replaces by a shorter one:
+// checked addition, a checked power-of-ten style scale, the width of a word
+// and the order of two byte slices. The whole executable body has to match.
+// Neither the name of the function nor its contracts are used.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::line;
+use cg_unit::text;
+use cg_unit::begin_text;
+use cg_unit::end;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_SUB;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_USE;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+
+// ---- Statements ------------------------------------------------------------
+
+fn copies(p: &Image, o: u64, id: u64) -> bool { cg_core::copies(&p,o,id) }
+
+// `let dst = a op b` for two locals.
+fn is_pair(p: &Image, s: u64, dst: u64, op: u64, a: u64, b: u64) -> bool {
+    cg_core::is_binary(&p,s,op) && cg_core::dst(&p,s) == dst && copies(&p,cg_core::lhs(&p,s),a) && copies(&p,cg_core::rhs(&p,s),b)
+}
+// `let dst = a op n` for a local and a constant.
+fn is_scaled(p: &Image, s: u64, dst: u64, op: u64, a: u64, n: i128, ty: u64) -> bool {
+    cg_core::is_binary(&p,s,op) && cg_core::dst(&p,s) == dst && copies(&p,cg_core::lhs(&p,s),a) && cg_core::is_value(&p,cg_core::rhs(&p,s),n,ty)
+}
+fn is_use(p: &Image, s: u64, dst: u64) -> bool { cg_core::is_let(&p,s,RVALUE_USE) && cg_core::dst(&p,s) == dst }
+fn is_move(p: &Image, s: u64, dst: u64, a: u64) -> bool { is_use(&p,s,dst) && copies(&p,cg_core::rv(&p,s),a) }
+fn is_set(p: &Image, s: u64, dst: u64, n: i128, ty: u64) -> bool { is_use(&p,s,dst) && cg_core::is_value(&p,cg_core::rv(&p,s),n,ty) }
+fn is_flag(p: &Image, s: u64, dst: u64, value: u64) -> bool { is_use(&p,s,dst) && is_bool(&p,cg_core::rv(&p,s),value) }
+fn is_bool(p: &Image, o: u64, value: u64) -> bool {
+    cg_core::is_const(&p,o) && tag(&p,payload(&p,o)) == CONSTVAL_BOOL && payload(&p,payload(&p,o)) == value
+}
+fn is_store(p: &Image, s: u64, id: u64, from: u64) -> bool {
+    if cg_core::kind(&p,s) != STMTKIND_ASSIGN { return false; }
+    let r = cg_core::part(&p,s);
+    cg_core::is_root(&p,get(&p,r,STMTASSIGN_PLACE),id) && copies(&p,get(&p,r,STMTASSIGN_SRC),from)
+}
+fn is_reload(p: &Image, s: u64, dst: u64, id: u64) -> bool {
+    cg_core::is_let(&p,s,RVALUE_LOAD) && cg_core::dst(&p,s) == dst && cg_core::is_root(&p,cg_core::rv(&p,s),id)
+}
+
+// The returned operand plus one, or 0.
+fn returned(p: &Image, s: u64) -> u64 {
+    if cg_core::kind(&p,s) != STMTKIND_RETURN { 0 } else { get(&p,cg_core::part(&p,s),STMTRETURN_VALUE) }
+}
+fn returns(p: &Image, s: u64, n: i128, ty: u64) -> bool { let o = returned(&p,s); o != 0 && cg_core::is_value(&p,o-1,n,ty) }
+fn returns_local(p: &Image, s: u64, id: u64) -> bool { let o = returned(&p,s); o != 0 && copies(&p,o-1,id) }
+
+fn is_if(p: &Image, s: u64) -> bool { cg_core::kind(&p,s) == STMTKIND_IF }
+fn condition(p: &Image, s: u64) -> u64 { get(&p,cg_core::part(&p,s),STMTIF_COND) }
+fn then_block(p: &Image, s: u64) -> u64 { get(&p,cg_core::part(&p,s),STMTIF_THEN_BLOCK) }
+fn else_block(p: &Image, s: u64) -> u64 { get(&p,cg_core::part(&p,s),STMTIF_ELSE_BLOCK) }
+// `if flag { return n; }`
+fn leaves(p: &Image, s: u64, flag: u64, n: i128, ty: u64) -> bool {
+    is_if(&p,s) && copies(&p,condition(&p,s),flag) && len(&p,then_block(&p,s)) == 1 && len(&p,else_block(&p,s)) == 0
+        && returns(&p,item(&p,then_block(&p,s),0),n,ty)
+}
+
+fn integer(p: &Image, f: u64, id: u64) -> u64 {
+    let ty = cg_core::local_type(&p,f,id);
+    if tag(&p,ty) == TY_INT { payload(&p,ty) } else { 99 }
+}
+fn has_param(p: &Image, f: u64, i: usize, mode: u64) -> bool { cg_core::param_local(&p,f,i) == i as u64 && cg_core::param_mode(&p,f,i) == mode }
+// Two values and an output, with a u32 status and no effects.
+fn has_status(p: &Image, f: u64, locals: usize) -> bool {
+    cg_core::param_count(&p,f) == 3 && cg_core::local_count(&p,f) == locals && len(&p,get(&p,f,FUNC_EFFECTS)) == 0
+        && has_param(&p,f,0,PARAMMODE_VALUE) && has_param(&p,f,1,PARAMMODE_VALUE) && has_param(&p,f,2,PARAMMODE_REFMUT)
+        && cg_core::is_int_type(&p,get(&p,f,FUNC_RET),INTTY_U32)
+        && integer(&p,f,0) != 99 && integer(&p,f,2) == integer(&p,f,0) && cg_types::signed(integer(&p,f,0))
+}
+
+// ---- Checked addition ------------------------------------------------------
+
+// For b > 0 the upper limit MAX-b is representable, and the only possible
+// overflow is above it. For b < 0 the lower limit gives the symmetric test.
+fn guard(p: &Image, body: u64, at: usize, base: u64, ty: u64, op: u64, bound: i128) -> bool {
+    let sign = item(&p,body,at);
+    let test = item(&p,body,at+1);
+    if !is_scaled(&p,sign,base,op,1,0,ty) || !is_if(&p,test) || !copies(&p,condition(&p,test),base) { return false; }
+    let yes = then_block(&p,test);
+    let no = else_block(&p,test);
+    if len(&p,yes) != 3 || len(&p,no) != 1 { return false; }
+    let limit = item(&p,yes,0);
+    cg_core::is_binary(&p,limit,BINOP_SUB) && cg_core::dst(&p,limit) == base+2 && cg_core::is_value(&p,cg_core::lhs(&p,limit),bound,ty)
+        && copies(&p,cg_core::rhs(&p,limit),1) && is_pair(&p,item(&p,yes,1),base+3,op,0,base+2)
+        && is_move(&p,item(&p,yes,2),base+1,base+3) && is_flag(&p,item(&p,no,0),base+1,0)
+        && leaves(&p,item(&p,body,at+2),base+1,0,INTTY_U32)
+}
+
+fn is_add(p: &Image, f: u64, body: u64) -> bool {
+    if len(&p,body) != 9 || !has_status(&p,f,12) || integer(&p,f,1) != integer(&p,f,0) { return false; }
+    // The canonical numbering makes the intermediates distinct.
+    for i in 3u64..12 { if cg_core::is_mutable(&p,f,i) || cg_core::is_ghost(&p,f,i) { return false; } }
+    let ty = integer(&p,f,0);
+    let top = cg_types::max(ty) as i128;
+    let bottom = (0u128 -% cg_types::min_magnitude(ty)) as% i128;
+    guard(&p,body,0,3,ty,BINOP_GT,top) && guard(&p,body,3,7,ty,BINOP_LT,bottom)
+        && is_pair(&p,item(&p,body,6),11,BINOP_ADD,0,1) && is_store(&p,item(&p,body,7),2,11)
+        && returns(&p,item(&p,body,8),1,INTTY_U32)
+}
+
+// Unsigned addition is defined modulo the carrier width. It overflows when
+// the sign of the sum differs from both input signs. Narrow operands are
+// widened before the addition to avoid signed C promotions.
+fn emit_add(p: &Image, u: &mut Unit, f: u64) uses alloc {
+    let ty = integer(&p,f,0);
+    let carrier = cg_text::either(&mut u.t,cg_types::is_wide(ty),b"mk_u128",b"uint64_t");
+    let sum = f3(&mut u.t,b"# sum = (#)v0 + (#)v1;",carrier,carrier,carrier);
+    line(&mut u,sum);
+    let shift = num(&mut u.t,cg_types::bits(ty)-1);
+    let test = f1(&mut u.t,b"if ((((sum ^ v0) & (sum ^ v1)) >> #) & 1U) return 0;",shift);
+    line(&mut u,test);
+    text(&mut u,b"*v2 = sum;");
+    text(&mut u,b"return 1;");
+}
+
+// ---- Checked scale ---------------------------------------------------------
+
+// The value of the right constant of a binary operation, or minus one.
+fn factor(p: &Image, s: u64, ty: u64) -> i128 {
+    if !cg_core::is_let(&p,s,RVALUE_BINARY) || !cg_core::is_int(&p,cg_core::rhs(&p,s)) || cg_core::int_type(&p,cg_core::rhs(&p,s)) != ty { return -1; }
+    match cg_core::int_value(&p,cg_core::rhs(&p,s)) { Some(n) => n, None => -1, }
+}
+
+// The loop multiplies v0 by the base v1 times. It keeps both exact division
+// bounds and stores the output only at the end. Returns the base, or 0.
+fn scale_base(p: &Image, f: u64, body: u64) -> u128 {
+    if len(&p,body) != 7 || !has_status(&p,f,13) { return 0; }
+    let ty = integer(&p,f,0);
+    let count = integer(&p,f,1);
+    if count == 99 || cg_types::signed(count) || cg_types::is_wide(count) { return 0; }
+    let scan = item(&p,body,4);
+    if cg_core::kind(&p,scan) != STMTKIND_WHILE { return 0; }
+    let head = cg_core::head(&p,scan);
+    let list = cg_core::loop_body(&p,scan);
+    if len(&p,head) != 1 || len(&p,list) != 8 { return 0; }
+    let either = item(&p,list,1);
+    if !is_if(&p,either) || len(&p,then_block(&p,either)) != 1 || len(&p,else_block(&p,either)) != 2 { return 0; }
+    let cap = factor(&p,item(&p,body,0),count);
+    let base = factor(&p,item(&p,list,3),ty);
+    // A base of two or more leaves the signed carrier after at most width-1
+    // products.
+    if cap < 0 || base < 2 || cap >= cg_types::bits(ty) as i128 { return 0; }
+    let b = base as u128;
+    let bottom = 0-((cg_types::min_magnitude(ty)/b) as i128);
+    let top = (cg_types::max(ty)/b) as i128;
+    let below = is_scaled(&p,item(&p,list,0),7,BINOP_LT,4,bottom,ty) && copies(&p,condition(&p,either),7)
+        && is_flag(&p,item(&p,then_block(&p,either),0),8,1)
+        && is_scaled(&p,item(&p,else_block(&p,either),0),9,BINOP_GT,4,top,ty)
+        && is_move(&p,item(&p,else_block(&p,either),1),8,9) && leaves(&p,item(&p,list,2),8,0,INTTY_U32);
+    if !below { return 0; }
+    let good = is_scaled(&p,item(&p,body,0),3,BINOP_GT,1,cap,count) && leaves(&p,item(&p,body,1),3,0,INTTY_U32)
+        && is_move(&p,item(&p,body,2),4,0) && is_set(&p,item(&p,body,3),5,0,count)
+        && is_pair(&p,item(&p,head,0),6,BINOP_LT,5,1) && copies(&p,cg_core::cond(&p,scan),6)
+        && is_scaled(&p,item(&p,list,3),10,BINOP_MUL,4,base,ty) && is_store(&p,item(&p,list,4),4,10)
+        && is_reload(&p,item(&p,list,5),11,5) && is_scaled(&p,item(&p,list,6),12,BINOP_ADD,11,1,count)
+        && is_store(&p,item(&p,list,7),5,12) && is_store(&p,item(&p,body,5),2,4) && returns(&p,item(&p,body,6),1,INTTY_U32);
+    if !good { return 0; }
+    // Every factor has to fit.
+    let mut power = 1u128;
+    for _e in 0u64..cap as u64 {
+        if power > cg_types::max(ty)/b { return 0; }
+        power = power*b;
+    }
+    b
+}
+
+// The magnitude never shrinks and the sign never changes, so the last
+// product fits exactly when every intermediate one fits. In the ring of
+// words the range from low to high becomes 0 to high-low.
+fn emit_scale(p: &Image, u: &mut Unit, f: u64, body: u64, base: u128) uses alloc {
+    let ty = integer(&p,f,0);
+    let width = cg_types::bits(ty);
+    let wide = cg_text::either(&mut u.t,width == 128,b"mk_u128",b"uint64_t");
+    let bits = num(&mut u.t,width);
+    let word = if width == 128 { wide } else { f1(&mut u.t,b"uint#_t",bits) };
+    let span_ty = if width == 128 { INTTY_U128 } else { INTTY_U64 };
+    let head = f1(&mut u.t,b"static const struct { # low, span, factor; } powers[] = {",word);
+    line(&mut u,head);
+    let cap = factor(&p,item(&p,body,0),integer(&p,f,1)) as u64;
+    let mask = if width == 128 { 340282366920938463463374607431768211455u128 } else { (1u128 << (width as u32))-1 };
+    let mut power = 1u128;
+    for e in 0u64..cap+1 {
+        if e > 0 { power = power*base; }
+        let below = cg_types::min_magnitude(ty)/power;
+        let low = cg_int::constant(&mut u.t,ty,(0u128 -% below) & mask);
+        let span = cg_int::constant(&mut u.t,span_ty,cg_types::max(ty)/power+below);
+        let by_power = cg_int::constant(&mut u.t,ty,power);
+        let row = f3(&mut u.t,b"    { #, #, # },",low,span,by_power);
+        line(&mut u,row);
+    }
+    text(&mut u,b"};");
+    let last = num(&mut u.t,cap);
+    let test = f1(&mut u.t,b"if (v1 > #) return 0;",last);
+    line(&mut u,test);
+    let range = f2(&mut u.t,b"if ((#)((#)v0 - powers[v1].low) > powers[v1].span) return 0;",word,wide);
+    line(&mut u,range);
+    let store = f2(&mut u.t,b"*v2 = (#)((#)v0 * powers[v1].factor);",word,wide);
+    line(&mut u,store);
+    text(&mut u,b"return 1;");
+}
+
+// ---- Bit width -------------------------------------------------------------
+
+// Halving counts the bits. The cap is unreachable: each round removes one
+// bit first, so even the largest word reaches zero after width rounds.
+fn is_width(p: &Image, f: u64, body: u64) -> bool {
+    let ret = get(&p,f,FUNC_RET);
+    if tag(&p,ret) != TY_INT || cg_core::param_count(&p,f) != 1 || cg_core::local_count(&p,f) != 8 || len(&p,get(&p,f,FUNC_EFFECTS)) != 0
+        || len(&p,body) != 4 { return false; }
+    let ty = payload(&p,ret);
+    if cg_types::signed(ty) || cg_types::is_wide(ty) || !has_param(&p,f,0,PARAMMODE_VALUE) || integer(&p,f,0) != ty { return false; }
+    let scan = item(&p,body,2);
+    if cg_core::kind(&p,scan) != STMTKIND_WHILE { return false; }
+    let head = cg_core::head(&p,scan);
+    let list = cg_core::loop_body(&p,scan);
+    if len(&p,head) != 1 || len(&p,list) != 7 { return false; }
+    let width = cg_types::bits(ty) as i128;
+    is_move(&p,item(&p,body,0),1,0) && is_set(&p,item(&p,body,1),2,0,ty)
+        && is_scaled(&p,item(&p,head,0),3,BINOP_GT,1,0,ty) && copies(&p,cg_core::cond(&p,scan),3)
+        && is_scaled(&p,item(&p,list,0),4,BINOP_EQ,2,width,ty) && leaves(&p,item(&p,list,1),4,width,ty)
+        && is_scaled(&p,item(&p,list,2),5,BINOP_DIV,1,2,ty) && is_store(&p,item(&p,list,3),1,5)
+        && is_reload(&p,item(&p,list,4),6,2) && is_scaled(&p,item(&p,list,5),7,BINOP_ADD,6,1,ty)
+        && is_store(&p,item(&p,list,6),2,7) && returns_local(&p,item(&p,body,3),2)
+}
+
+// clz has no defined zero case. The fallback also serves a host whose
+// unsigned long long is wider than the input carrier.
+fn emit_width(u: &mut Unit) uses alloc {
+    text(&mut u,b"#if (defined(__GNUC__) || defined(__clang__)) && ULLONG_MAX == UINT64_MAX");
+    text(&mut u,b"return v0 ? 64 - __builtin_clzll(v0) : 0;");
+    text(&mut u,b"#else");
+    text(&mut u,b"uint64_t count = 0;");
+    text(&mut u,b"while (v0) { v0 >>= 1; ++count; }");
+    text(&mut u,b"return count;");
+    text(&mut u,b"#endif");
+}
+
+// ---- The order of two slices -----------------------------------------------
+
+// The local plus one that `if i < slice.len` tests, from two statements.
+fn in_bounds(p: &Image, list: u64, at: usize, i: u64, slice: u64) -> u64 {
+    let size = item(&p,list,at);
+    let test = item(&p,list,at+1);
+    if !cg_core::is_let(&p,size,RVALUE_LEN) || !cg_core::is_root(&p,cg_core::rv(&p,size),slice) || !cg_core::is_binary(&p,test,BINOP_LT)
+        || !copies(&p,cg_core::lhs(&p,test),i) || !copies(&p,cg_core::rhs(&p,test),cg_core::dst(&p,size)) { return 0; }
+    cg_core::dst(&p,test)+1
+}
+// The local plus one that holds the byte `slice[i]`, from two statements.
+fn byte(p: &Image, list: u64, at: usize, i: u64, slice: u64) -> u64 {
+    let check = item(&p,list,at);
+    let load = item(&p,list,at+1);
+    if cg_core::kind(&p,check) != STMTKIND_BOUNDSCHECK || !cg_core::is_let(&p,load,RVALUE_LOAD) { return 0; }
+    let r = cg_core::part(&p,check);
+    if !copies(&p,get(&p,r,STMTBOUNDSCHECK_INDEX),i) || !cg_core::is_root(&p,get(&p,r,STMTBOUNDSCHECK_PLACE),slice)
+        || cg_core::place_local(&p,cg_core::rv(&p,load)) != slice || !cg_core::is_element(&p,cg_core::rv(&p,load),get(&p,r,STMTBOUNDSCHECK_DST)) { return 0; }
+    cg_core::dst(&p,load)+1
+}
+
+fn is_bytes(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_SLICE && cg_core::is_int_type(&p,payload(&p,ty),INTTY_U8) }
+
+// Record the destination of a binding. It has to be new and immutable, so
+// no temporary overwrites the cursor, a descriptor or a pending comparison.
+fn binds_once(p: &Image, f: u64, list: u64, from: usize, seen: &mut Vec<u64>) -> bool uses alloc {
+    for k in from..len(&p,list) {
+        let s = item(&p,list,k);
+        let mut id = 0u64;
+        if cg_core::kind(&p,s) == STMTKIND_LET { id = cg_core::dst(&p,s); }
+        else if cg_core::kind(&p,s) == STMTKIND_BOUNDSCHECK { id = get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST); }
+        else { continue; }
+        if cg_core::is_mutable(&p,f,id) || cg_unit::has(&seen,id) { return false; }
+        push(&mut seen,id);
+    }
+    true
+}
+
+// Less is 0, equal is 1 and greater is 2, including both prefix cases.
+fn is_order(p: &Image, f: u64, body: u64) -> bool uses alloc {
+    if cg_core::param_count(&p,f) != 2 || len(&p,get(&p,f,FUNC_EFFECTS)) != 0 || !cg_core::is_int_type(&p,get(&p,f,FUNC_RET),INTTY_U8) || len(&p,body) != 9 { return false; }
+    let a = cg_core::param_local(&p,f,0);
+    let b = cg_core::param_local(&p,f,1);
+    if a == b || cg_core::param_mode(&p,f,0) != PARAMMODE_REF || cg_core::param_mode(&p,f,1) != PARAMMODE_REF
+        || !is_bytes(&p,cg_core::local_type(&p,f,a)) || !is_bytes(&p,cg_core::local_type(&p,f,b)) { return false; }
+    let start = item(&p,body,0);
+    let scan = item(&p,body,1);
+    if !cg_core::is_let(&p,start,RVALUE_USE) || !cg_core::is_value(&p,cg_core::rv(&p,start),0,INTTY_USIZE) || cg_core::kind(&p,scan) != STMTKIND_WHILE { return false; }
+    let i = cg_core::dst(&p,start);
+    if integer(&p,f,i) != INTTY_USIZE || !cg_core::is_mutable(&p,f,i) { return false; }
+    let head = cg_core::head(&p,scan);
+    let list = cg_core::loop_body(&p,scan);
+    if len(&p,head) != 3 || !is_if(&p,item(&p,head,2)) { return false; }
+    let branch = item(&p,head,2);
+    let yes = then_block(&p,branch);
+    let no = else_block(&p,branch);
+    if len(&p,yes) != 3 || len(&p,no) != 1 { return false; }
+    let first = in_bounds(&p,head,0,i,a);
+    let second = in_bounds(&p,yes,0,i,b);
+    if first == 0 || second == 0 || !copies(&p,condition(&p,branch),first-1) { return false; }
+    let active = cg_core::cond(&p,scan);
+    if !cg_core::is_copy(&p,active) || !is_move(&p,item(&p,yes,2),payload(&p,active),second-1) || !is_flag(&p,item(&p,no,0),payload(&p,active),0) { return false; }
+    let mut seen: Vec<u64> = vec_new();
+    push(&mut seen,a);
+    push(&mut seen,b);
+    push(&mut seen,i);
+    if !binds_once(&p,f,head,0,&mut seen) || !binds_once(&p,f,yes,0,&mut seen) { return false; }
+    if !binds_once(&p,f,list,0,&mut seen) || !binds_once(&p,f,body,2,&mut seen) { return false; }
+    // The two guards keep every access and the unit step in range.
+    if cg_range::before_step(&p,list,0,len(&p,list),i,0,BINOP_ADD) != 12+1 { return false; }
+    for turn in 0usize..2 {
+        let at = 6*turn;
+        let x = byte(&p,list,at,i,a);
+        let y = byte(&p,list,at+2,i,b);
+        let test = item(&p,list,at+4);
+        if x == 0 || y == 0 || !cg_core::is_let(&p,test,RVALUE_BINARY) { return false; }
+        if !is_pair(&p,test,cg_core::dst(&p,test),if turn == 0 { BINOP_LT } else { BINOP_GT },x-1,y-1) { return false; }
+        if !leaves(&p,item(&p,list,at+5),cg_core::dst(&p,test),if turn == 0 { 0 } else { 2 },INTTY_U8) { return false; }
+    }
+    let longer = in_bounds(&p,body,2,i,a);
+    let shorter = in_bounds(&p,body,5,i,b);
+    longer != 0 && shorter != 0 && leaves(&p,item(&p,body,4),longer-1,2,INTTY_U8)
+        && leaves(&p,item(&p,body,7),shorter-1,0,INTTY_U8) && returns(&p,item(&p,body,8),1,INTTY_U8)
+}
+
+fn emit_order(p: &Image, u: &mut Unit, f: u64) uses alloc {
+    let a = num(&mut u.t,cg_core::param_local(&p,f,0));
+    let b = num(&mut u.t,cg_core::param_local(&p,f,1));
+    let sizes = f2(&mut u.t,b"uint64_t na = v#->len, nb = v#->len;",a,b);
+    line(&mut u,sizes);
+    text(&mut u,b"size_t n = na < nb ? na : nb;");
+    let data = f2(&mut u.t,b"const uint8_t *a = v#->data, *b = v#->data;",a,b);
+    line(&mut u,data);
+    text(&mut u,b"int order = 0;");
+    begin_text(&mut u,b"if (n > 16)");
+    text(&mut u,b"order = memcmp(a, b, n);");
+    end(&mut u);
+    // Constant lengths let the C compiler use unaligned word loads. The
+    // second block can overlap the first, but only after it compared equal.
+    for k in 0usize..2 {
+        let width = cg_text::either(&mut u.t,k == 0,b"8",b"4");
+        let head = f1(&mut u.t,b"else if (n >= #)",width);
+        cg_unit::begin(&mut u,head);
+        let first = f1(&mut u.t,b"order = memcmp(a, b, #);",width);
+        line(&mut u,first);
+        let rest = f3(&mut u.t,b"if (!order) order = memcmp(a + (n - #), b + (n - #), #);",width,width,width);
+        line(&mut u,rest);
+        end(&mut u);
+    }
+    begin_text(&mut u,b"else if (n >= 2)");
+    text(&mut u,b"order = memcmp(a, b, 2);");
+    text(&mut u,b"if (!order) order = (int)a[n - 1] - (int)b[n - 1];");
+    end(&mut u);
+    text(&mut u,b"else if (n) order = (int)a[0] - (int)b[0];");
+    // C specifies only the sign of memcmp, also for the smallest int.
+    text(&mut u,b"int sign = order ? (order > 0) - (order < 0) : (na > nb) - (na < nb);");
+    text(&mut u,b"return (uint8_t)(1 + sign);");
+}
+
+// Emit the body of the current function if it is one of these definitions.
+// The arithmetic ones apply to every program, the order only to a function
+// without services.
+pub fn replace(p: &Image, u: &mut Unit, services: bool) -> bool uses alloc {
+    let f = u.cur.f;
+    let body = cg_core::body(&p,f);
+    if is_add(&p,f,body) { emit_add(&p,&mut u,f); return true; }
+    let base = scale_base(&p,f,body);
+    if base != 0 { emit_scale(&p,&mut u,f,body,base); return true; }
+    if is_width(&p,f,body) { emit_width(&mut u); return true; }
+    if services { return false; }
+    let found = is_order(&p,f,body);
+    if found { emit_order(&p,&mut u,f); }
+    found
+}

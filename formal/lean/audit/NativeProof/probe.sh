@@ -1,5 +1,5 @@
-# Sourced by the standalone probes. Run each compiler on files from the
-# same private directory and use only the artifacts of this Cargo invocation.
+# Sourced by the standalone probes. Every check works in its own private
+# directory.
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 formal=$(CDPATH='' cd "$here/../.." && pwd -P)
 root=$(CDPATH='' cd "$formal/../.." && pwd -P)
@@ -7,28 +7,13 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/proof-probe.XXXXXXXX")
 work=$(CDPATH='' cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
-cp -R "$here/probes/src" "$here/probes/Kamotsu.toml" "$work/"
-"${KAMOTSU:-kamotsu}" --package "$work" build >&2
-probe=$work/target/debug/proof_probe
-lower=$root/crates/kamotsu/src/native_proof/lower.rs
-
-library() {
-    "$probe" library "$work/cargo.jsonl" "$1"
-}
-
-translator() {
-    (cd "$root" && cargo build --locked --offline -p ukehi --message-format=json) > "$work/cargo.jsonl"
-    ukehi=$(library ukehi)
-    base=$(library makoto_base)
-    cp "$lower" "$work/lower.rs"
-    lower=$work/lower.rs
-}
-
-observe() {
-    rustc --edition=2021 -Dwarnings "$work/observe.rs" --extern "ukehi=$ukehi" \
-        -L "dependency=${base%/*}" -o "$work/observe"
-    "$work/observe"
-}
+# PROOF_PROBE names a finished program of the probes package.
+probe=${PROOF_PROBE:-}
+if [ -z "$probe" ]; then
+    cp -R "$here/probes/src" "$here/probes/Kamotsu.toml" "$work/"
+    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
+    probe=$work/target/debug/proof_probe
+fi
 
 compile_defs() {
     "$lean" -Dlinter.unusedVariables=false -o MakotoPkg/Defs.olean MakotoPkg/Defs.lean

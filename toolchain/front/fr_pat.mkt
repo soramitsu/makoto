@@ -1,0 +1,1104 @@
+// Patterns of the 0.2 profile (kotowari/01, 8.4): their types, the bindings
+// they make, unreachable arms and exhaustiveness. Code and specifications use
+// them. The scalar patterns of 0.1 and of constants are in fr_sema.
+//
+// A resolved pattern is a record in the heap of the state: [kind, a, b,
+// fields]. Pattern 0 is `_`. Numbers are text ids of canonical decimals.
+//
+// Usefulness and witnesses follow Maranget, "Warnings for pattern matching"
+// (2007). Integer ranges are cut at the ends that the patterns mention, so
+// that a segment lies wholly inside or wholly outside every pattern.
+//
+// A rule of fr_sema can leave a want open here (see fr_state). `resolve` and
+// `check_match` then return None. Code above fr_spec calls the functions of
+// the same names there, which lower the predicate and call these again.
+use diag::Span;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::h;
+use fr_state::item;
+use fr_state::len;
+use fr_state::list;
+use fr_state::part;
+use fr_state::put;
+use fr_state::put_text;
+use fr_state::say;
+use fr_state::say_num;
+use fr_state::say_text;
+use fr_state::say_ty;
+use fr_state::set;
+use fr_state::tag;
+use fr_state::text;
+use fr_state::word;
+
+pub const PT_WILD: usize = 0;
+pub const PT_BIND: usize = 1; // a is the IDENT node, b is 1 for `mut`
+pub const PT_BOOL: usize = 2; // a is 0 or 1
+pub const PT_INT: usize = 3; // a is the number
+pub const PT_RANGE: usize = 4; // from a to b, both included
+// a is the index: None 0 and Some 1, Ok 0 and Err 1. One pattern for each
+// field of the payload.
+pub const PT_VARIANT: usize = 5;
+pub const PT_FIELDS: usize = 6; // a struct or tuple, one pattern for each field
+pub const PT_OR: usize = 7; // two or more alternatives, which bind nothing
+
+pub const P_KIND: usize = 0;
+pub const P_A: usize = 1;
+pub const P_B: usize = 2;
+pub const P_FIELDS: usize = 3;
+const P_CELLS: usize = 4;
+
+// Cell 0 of the heap is 0, which is PT_WILD.
+pub fn kind(e: &Env, p: usize) -> usize { h(&e, p, P_KIND) }
+pub fn fields(e: &Env, p: usize) -> usize { if p == 0 { 0 } else { h(&e, p, P_FIELDS) } }
+
+fn pattern(e: &mut Env, k: usize, a: usize, b: usize, below: usize) -> usize uses alloc {
+    let p = fr_state::record(&mut e, P_CELLS);
+    set(&mut e, p, P_KIND, k);
+    set(&mut e, p, P_A, a);
+    set(&mut e, p, P_B, b);
+    set(&mut e, p, P_FIELDS, below);
+    p
+}
+
+// Whether a pattern matches every value of its type.
+pub fn irrefutable(e: &Env, p: usize) -> bool {
+    let k = kind(&e, p);
+    if k == PT_WILD || k == PT_BIND { return true; }
+    if k != PT_FIELDS && k != PT_OR { return false; }
+    let below = fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) {
+        let whole = irrefutable(&e, item(&e, below, i));
+        if k == PT_FIELDS && !whole { return false; }
+        if k == PT_OR && whole { return true; }
+        i += 1;
+    }
+    k == PT_FIELDS
+}
+
+// Whether a pattern binds a name anywhere.
+pub fn binds(e: &Env, p: usize) -> bool {
+    if kind(&e, p) == PT_BIND { return true; }
+    let below = fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) {
+        if binds(&e, item(&e, below, i)) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// ---- Numbers ---------------------------------------------------------------
+
+fn ordered(a: &[u8], b: &[u8]) -> bool {
+    let minus = a.len() > 0 && a[0] == 45;
+    if minus != (b.len() > 0 && b[0] == 45) { return minus; }
+    if a.len() != b.len() { return (a.len() < b.len()) != minus; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return (a[i] < b[i]) != minus; }
+        i += 1;
+    }
+    true
+}
+fn ordered_text(tree: &syn_ast::Ast, a: usize, b: usize) -> bool { ordered(&tree.texts[a], &tree.texts[b]) }
+// Whether a <= b for canonical decimals.
+fn at_most(e: &Env, a: usize, b: usize) -> bool { a == b || ordered_text(&e.tree, a, b) }
+
+fn shifted(e: &mut Env, n: usize, up: bool) -> usize uses alloc {
+    let v = fr_big::value(&e, n);
+    if up { fr_big::keep(&mut e, v + 1) } else { fr_big::keep(&mut e, v - 1) }
+}
+
+// The number of a PAT_INT node.
+pub fn number(e: &mut Env, p: usize) -> usize uses alloc {
+    let lit = syn_ast::get(&e.tree, p, syn_ast::PAT_INT_LITERAL);
+    let digits = syn_ast::get(&e.tree, lit, syn_ast::INT_VALUE);
+    if syn_ast::get(&e.tree, p, syn_ast::PAT_INT_NEGATIVE) == 0 || fr_state::is(&e, digits, b"0") { return digits; }
+    let mut words: Vec<u8> = vec_new();
+    put(&mut words, b"-");
+    put_text(&mut words, &e.tree, digits);
+    text(&mut e, &words)
+}
+
+// ---- How a type is taken apart ---------------------------------------------
+
+// A shape is a record [kind, lo, hi, types]. The ends of SHAPE_INT are plus
+// one, or 0 for no end. `types` has one list of field types for each variant
+// of SHAPE_VARIANTS and one list for SHAPE_FIELDS.
+pub const SHAPE_OPAQUE: usize = 0; // only `_` and bindings
+pub const SHAPE_BOOL: usize = 1;
+pub const SHAPE_INT: usize = 2;
+pub const SHAPE_VARIANTS: usize = 3;
+pub const SHAPE_FIELDS: usize = 4;
+pub const SH_KIND: usize = 0;
+pub const SH_LO: usize = 1;
+pub const SH_HI: usize = 2;
+pub const SH_TYPES: usize = 3;
+const SH_CELLS: usize = 4;
+
+fn shape_of(e: &mut Env, k: usize, lo: usize, hi: usize, types: usize) -> usize uses alloc {
+    let s = fr_state::record(&mut e, SH_CELLS);
+    set(&mut e, s, SH_KIND, k);
+    set(&mut e, s, SH_LO, lo);
+    set(&mut e, s, SH_HI, hi);
+    set(&mut e, s, SH_TYPES, types);
+    s
+}
+
+// The types of an FI list.
+fn types_of(e: &mut Env, rows: usize) -> usize uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, rows) { cell(&mut out, h(&e, item(&e, rows, i), fr_state::FI_TY)); i += 1; }
+    list(&mut e, &out)
+}
+
+pub fn shape(e: &mut Env, ty: u64) -> usize uses alloc {
+    let bare = fr_sema::strip(&mut e, ty);
+    let t = tag(&e, bare);
+    if t == core_ids::TY_BOOL { return shape_of(&mut e, SHAPE_BOOL, 0, 0, 0); }
+    if t == core_ids::TY_MATHINT || t == core_ids::TY_BIGINT { return shape_of(&mut e, SHAPE_INT, 0, 0, 0); }
+    if t == core_ids::TY_MATHNAT || t == core_ids::TY_BIGUINT {
+        let zero = text(&mut e, b"0");
+        return shape_of(&mut e, SHAPE_INT, zero + 1, 0, 0);
+    }
+    if t == core_ids::TY_INT {
+        let w = part(&e, bare);
+        let least = fr_big::keep(&mut e, fr_big::least(w));
+        let greatest = fr_big::keep(&mut e, fr_big::greatest(w));
+        return shape_of(&mut e, SHAPE_INT, least + 1, greatest + 1, 0);
+    }
+    if t == core_ids::TY_OPTION {
+        let one = [part(&e, bare) as usize];
+        let payload = list(&mut e, &one);
+        let both = [0usize, payload];
+        let types = list(&mut e, &both);
+        return shape_of(&mut e, SHAPE_VARIANTS, 0, 0, types);
+    }
+    if t == core_ids::TY_ENUM {
+        let id = part(&e, bare);
+        let rows = fr_sema::enum_variants(&mut e, id);
+        let mut all: Vec<usize> = vec_new();
+        let mut i = 0usize;
+        while i < len(&e, rows) {
+            let payload = h(&e, item(&e, rows, i), fr_state::VI_FIELDS);
+            let types = types_of(&mut e, payload);
+            cell(&mut all, types);
+            i += 1;
+        }
+        let types = list(&mut e, &all);
+        return shape_of(&mut e, SHAPE_VARIANTS, 0, 0, types);
+    }
+    if t == core_ids::TY_STRUCT {
+        let id = part(&e, bare);
+        let rows = fr_sema::struct_fields(&mut e, id);
+        let found = types_of(&mut e, rows);
+        let one = [found];
+        let types = list(&mut e, &one);
+        return shape_of(&mut e, SHAPE_FIELDS, 0, 0, types);
+    }
+    shape_of(&mut e, SHAPE_OPAQUE, 0, 0, 0)
+}
+
+// A constructor is a record [kind, a, b].
+pub const CTOR_BOOL: usize = 1; // a is 0 or 1
+pub const CTOR_RANGE: usize = 2; // from a to b, each plus one or 0 for no end
+pub const CTOR_VARIANT: usize = 3; // a is the index
+pub const CTOR_SINGLE: usize = 4; // of a struct or tuple
+pub const C_KIND: usize = 0;
+pub const C_A: usize = 1;
+pub const C_B: usize = 2;
+fn ctor(e: &mut Env, k: usize, a: usize, b: usize) -> usize uses alloc {
+    let c = fr_state::record(&mut e, 3);
+    set(&mut e, c, C_KIND, k);
+    set(&mut e, c, C_A, a);
+    set(&mut e, c, C_B, b);
+    c
+}
+
+// The list of the types of the values below a constructor.
+pub fn constructor_types(e: &Env, s: usize, c: usize) -> usize {
+    let k = h(&e, c, C_KIND);
+    if k == CTOR_VARIANT { return item(&e, h(&e, s, SH_TYPES), h(&e, c, C_A)); }
+    if k == CTOR_SINGLE { return item(&e, h(&e, s, SH_TYPES), 0); }
+    0
+}
+
+// Add a number to an ascending list without repetition.
+fn add_cut(e: &Env, cuts: &mut Vec<usize>, n: usize) uses alloc {
+    let mut i = cuts.len();
+    while i > 0 && !at_most(&e, cuts[i - 1], n) { i -= 1; }
+    if i > 0 && cuts[i - 1] == n { return; }
+    cell(&mut cuts, n);
+    let mut k = cuts.len() - 1;
+    while k > i { let x = cuts[k - 1]; cuts[k] = x; k -= 1; }
+    cuts[i] = n;
+}
+// Whether a segment can begin at n inside lo..=hi, after its first number.
+fn inside(e: &Env, n: usize, lo: usize, hi: usize) -> bool { (lo == 0 || !at_most(&e, n, lo - 1)) && (hi == 0 || at_most(&e, n, hi - 1)) }
+
+// The segments of lo..=hi, cut at the ends of the patterns `heads`.
+fn segments(e: &mut Env, lo: usize, hi: usize, heads: &[usize], out: &mut Vec<usize>) uses alloc {
+    let mut cuts: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < heads.len() {
+        let p = heads[i];
+        i += 1;
+        let k = kind(&e, p);
+        if k != PT_INT && k != PT_RANGE { continue; }
+        let first = h(&e, p, P_A);
+        let last = if k == PT_INT { first } else { h(&e, p, P_B) };
+        let after = shifted(&mut e, last, true);
+        if inside(&e, first, lo, hi) { add_cut(&e, &mut cuts, first); }
+        if inside(&e, after, lo, hi) { add_cut(&e, &mut cuts, after); }
+    }
+    let mut start = lo;
+    i = 0;
+    while i < cuts.len() {
+        let c = cuts[i];
+        let before = shifted(&mut e, c, false);
+        let one = ctor(&mut e, CTOR_RANGE, start, before + 1);
+        cell(&mut out, one);
+        start = c + 1;
+        i += 1;
+    }
+    let one = ctor(&mut e, CTOR_RANGE, start, hi);
+    cell(&mut out, one);
+}
+
+// All constructors of a shape, for a column with the patterns `heads`. Empty
+// for a type that only `_` and a binding match.
+pub fn constructors(e: &mut Env, s: usize, heads: &[usize]) -> usize uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let k = h(&e, s, SH_KIND);
+    if k == SHAPE_INT { let lo = h(&e, s, SH_LO); let hi = h(&e, s, SH_HI); segments(&mut e, lo, hi, &heads, &mut out); }
+    let mut form = CTOR_BOOL;
+    let mut n = 0usize;
+    if k == SHAPE_BOOL { n = 2; }
+    if k == SHAPE_VARIANTS { form = CTOR_VARIANT; n = len(&e, h(&e, s, SH_TYPES)); }
+    if k == SHAPE_FIELDS { form = CTOR_SINGLE; n = 1; }
+    let mut i = 0usize;
+    while i < n { let c = ctor(&mut e, form, i, 0); cell(&mut out, c); i += 1; }
+    list(&mut e, &out)
+}
+// The constructors that the pattern `head` matches, cut in the same way.
+fn constructors_of(e: &mut Env, heads: &[usize], head: usize) -> usize uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let k = kind(&e, head);
+    let a = h(&e, head, P_A);
+    if k == PT_RANGE { let b = h(&e, head, P_B); segments(&mut e, a + 1, b + 1, &heads, &mut out); return list(&mut e, &out); }
+    let mut c = 0usize;
+    if k == PT_BOOL { c = ctor(&mut e, CTOR_BOOL, a, 0); }
+    if k == PT_INT { c = ctor(&mut e, CTOR_RANGE, a + 1, a + 1); }
+    if k == PT_VARIANT { c = ctor(&mut e, CTOR_VARIANT, a, 0); }
+    if k == PT_FIELDS { c = ctor(&mut e, CTOR_SINGLE, 0, 0); }
+    if c != 0 { cell(&mut out, c); }
+    list(&mut e, &out)
+}
+
+// Whether a pattern matches every value of a constructor.
+pub fn covers(e: &Env, p: usize, c: usize) -> bool {
+    let k = kind(&e, p);
+    if k == PT_WILD || k == PT_BIND { return true; }
+    let form = h(&e, c, C_KIND);
+    let a = h(&e, c, C_A);
+    if k == PT_BOOL { return form == CTOR_BOOL && h(&e, p, P_A) == a; }
+    if k == PT_VARIANT { return form == CTOR_VARIANT && h(&e, p, P_A) == a; }
+    if k == PT_FIELDS { return form == CTOR_SINGLE; }
+    if k == PT_INT || k == PT_RANGE {
+        let b = h(&e, c, C_B);
+        if form != CTOR_RANGE || a == 0 || b == 0 { return false; }
+        let first = h(&e, p, P_A);
+        let last = if k == PT_INT { first } else { h(&e, p, P_B) };
+        return at_most(&e, first, a - 1) && at_most(&e, b - 1, last);
+    }
+    let below = fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) {
+        if covers(&e, item(&e, below, i), c) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Add the row that remains when the first value of `row` is made by `c`, which
+// has n values below it. False, with nothing added, when the row does not
+// match, or when it begins with an or-pattern.
+pub fn specialize(e: &Env, row: &[usize], c: usize, n: usize, out: &mut Vec<usize>) -> bool uses alloc {
+    let p = row[0];
+    let k = kind(&e, p);
+    if k == PT_OR || !covers(&e, p, c) { return false; }
+    let mut i = 0usize;
+    if k == PT_WILD || k == PT_BIND { while i < n { cell(&mut out, 0); i += 1; } }
+    if k == PT_VARIANT || k == PT_FIELDS {
+        let below = fields(&e, p);
+        while i < len(&e, below) { cell(&mut out, item(&e, below, i)); i += 1; }
+    }
+    i = 1;
+    while i < row.len() { cell(&mut out, row[i]); i += 1; }
+    true
+}
+
+// ---- Usefulness ------------------------------------------------------------
+
+struct Rows { cells: Vec<usize>, width: usize, count: usize }
+fn rows(width: usize) -> Rows { Rows { cells: vec_new(), width: width, count: 0 } }
+
+// Add a row, or one row for each alternative of its first pattern.
+fn add_row(e: &Env, out: &mut Rows, row: &[usize]) uses alloc {
+    let mut i = 0usize;
+    if row.len() > 0 && kind(&e, row[0]) == PT_OR {
+        let below = fields(&e, row[0]);
+        while i < len(&e, below) {
+            let mut one: Vec<usize> = vec_new();
+            cell(&mut one, item(&e, below, i));
+            let mut k = 1usize;
+            while k < row.len() { cell(&mut one, row[k]); k += 1; }
+            add_row(&e, &mut out, &one);
+            i += 1;
+        }
+        return;
+    }
+    while i < row.len() { cell(&mut out.cells, row[i]); i += 1; }
+    out.count += 1;
+}
+fn expand(e: &Env, from: &Rows) -> Rows uses alloc {
+    let w = from.width;
+    let mut out = rows(w);
+    let mut i = 0usize;
+    while i < from.count { add_row(&e, &mut out, &from.cells[i * w..i * w + w]); i += 1; }
+    out
+}
+
+fn is_wild(e: &Env, p: usize) -> bool { kind(&e, p) <= PT_BIND }
+// The patterns of the first column that are not `_` or bindings.
+fn heads_of(e: &Env, m: &Rows) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < m.count {
+        let p = m.cells[i * m.width];
+        if !is_wild(&e, p) { cell(&mut out, p); }
+        i += 1;
+    }
+    out
+}
+// The rows that match values made by `c`.
+fn matching(e: &Env, m: &Rows, c: usize, n: usize) -> Rows uses alloc {
+    let w = m.width;
+    let mut out = rows(n + w - 1);
+    let mut i = 0usize;
+    while i < m.count {
+        let found = specialize(&e, &m.cells[i * w..i * w + w], c, n, &mut out.cells);
+        if found { out.count += 1; }
+        i += 1;
+    }
+    out
+}
+// The rows that match whatever the first value is, without that column.
+fn others(e: &Env, m: &Rows) -> Rows uses alloc {
+    let w = m.width;
+    let mut out = rows(w - 1);
+    let mut i = 0usize;
+    while i < m.count {
+        if is_wild(&e, m.cells[i * w]) {
+            let mut k = 1usize;
+            while k < w { cell(&mut out.cells, m.cells[i * w + k]); k += 1; }
+            out.count += 1;
+        }
+        i += 1;
+    }
+    out
+}
+fn types_below(e: &Env, types: usize, tys: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, types) { word(&mut out, item(&e, types, i) as u64); i += 1; }
+    i = 1;
+    while i < tys.len() { word(&mut out, tys[i]); i += 1; }
+    out
+}
+
+fn useful_case(e: &mut Env, m: &Rows, q: &[usize], tys: &[u64], s: usize, c: usize) -> bool uses alloc {
+    let types = constructor_types(&e, s, c);
+    let n = len(&e, types);
+    let mut row: Vec<usize> = vec_new();
+    let found = specialize(&e, &q, c, n, &mut row);
+    if !found { return false; }
+    let left = matching(&e, &m, c, n);
+    let below = types_below(&e, types, &tys);
+    useful(&mut e, &left, &row, &below)
+}
+
+// Whether row q matches a value that no row of `from` matches.
+fn useful(e: &mut Env, from: &Rows, q: &[usize], tys: &[u64]) -> bool uses alloc {
+    if q.len() == 0 { return from.count == 0; }
+    let head = q[0];
+    let mut i = 0usize;
+    if kind(&e, head) == PT_OR {
+        let below = fields(&e, head);
+        let mut row: Vec<usize> = vec_new();
+        while i < q.len() { cell(&mut row, q[i]); i += 1; }
+        i = 0;
+        while i < len(&e, below) {
+            row[0] = item(&e, below, i);
+            if useful(&mut e, &from, &row, &tys) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    let m = expand(&e, &from);
+    let s = shape(&mut e, tys[0]);
+    if fr_state::waiting(&e) { return false; }
+    let heads = heads_of(&e, &m);
+    let wild = is_wild(&e, head);
+    let all = if wild { constructors(&mut e, s, &heads) } else { constructors_of(&mut e, &heads, head) };
+    if wild {
+        let mut complete = all != 0;
+        while complete && i < len(&e, all) {
+            let c = item(&e, all, i);
+            let mut k = 0usize;
+            while k < heads.len() && !covers(&e, heads[k], c) { k += 1; }
+            complete = k < heads.len();
+            i += 1;
+        }
+        if !complete {
+            let rest = others(&e, &m);
+            return useful(&mut e, &rest, &q[1..q.len()], &tys[1..tys.len()]);
+        }
+        i = 0;
+    }
+    while i < len(&e, all) {
+        let c = item(&e, all, i);
+        if useful_case(&mut e, &m, &q, &tys, s, c) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn zeros(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < n { cell(&mut out, 0); i += 1; }
+    out
+}
+
+// ---- Witnesses -------------------------------------------------------------
+
+// Text ids of one value for each column that together no row matches.
+fn witness(e: &mut Env, from: &Rows, tys: &[u64]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if tys.len() == 0 { return out; }
+    let m = expand(&e, &from);
+    let s = shape(&mut e, tys[0]);
+    let heads = heads_of(&e, &m);
+    let all = constructors(&mut e, s, &heads);
+    let mut i = 0usize;
+    while i < len(&e, all) {
+        let c = item(&e, all, i);
+        i += 1;
+        let types = constructor_types(&e, s, c);
+        let n = len(&e, types);
+        let left = matching(&e, &m, c, n);
+        let below = types_below(&e, types, &tys);
+        let q = zeros(below.len());
+        if !useful(&mut e, &left, &q, &below) { continue; }
+        let inner = witness(&mut e, &left, &below);
+        let first = shown(&mut e, tys[0], c, &inner, n);
+        cell(&mut out, first);
+        let mut k = n;
+        while k < inner.len() { cell(&mut out, inner[k]); k += 1; }
+        return out;
+    }
+    // A value outside every pattern of the first column.
+    let rest = others(&e, &m);
+    let first = text(&mut e, b"_");
+    cell(&mut out, first);
+    let inner = witness(&mut e, &rest, &tys[1..tys.len()]);
+    i = 0;
+    while i < inner.len() { cell(&mut out, inner[i]); i += 1; }
+    out
+}
+
+fn put_all(e: &Env, out: &mut Vec<u8>, texts: &[usize], n: usize) uses alloc {
+    let mut i = 0usize;
+    while i < n && i < texts.len() {
+        if i > 0 { put(&mut out, b", "); }
+        put_text(&mut out, &e.tree, texts[i]);
+        i += 1;
+    }
+}
+// The last part of a name with `::` in it.
+fn put_last(out: &mut Vec<u8>, name: &[u8]) uses alloc {
+    let mut from = name.len();
+    while from > 0 && !(from > 1 && name[from - 1] == 58 && name[from - 2] == 58) { from -= 1; }
+    put(&mut out, &name[from..name.len()]);
+}
+
+// The text of a value made by `c` from the first n texts.
+fn shown(e: &mut Env, ty: u64, c: usize, texts: &[usize], n: usize) -> usize uses alloc {
+    let bare = fr_sema::strip(&mut e, ty);
+    let t = tag(&e, bare);
+    let form = h(&e, c, C_KIND);
+    let a = h(&e, c, C_A);
+    if form == CTOR_BOOL { if a == 0 { return text(&mut e, b"false"); } return text(&mut e, b"true"); }
+    if form == CTOR_RANGE {
+        let b = h(&e, c, C_B);
+        if a != 0 { return a - 1; }
+        if b != 0 { return b - 1; }
+        return text(&mut e, b"_");
+    }
+    let mut out: Vec<u8> = vec_new();
+    if form == CTOR_SINGLE {
+        if fr_state::tuple_parts(&e, bare) != 0 {
+            put(&mut out, b"(");
+            put_all(&e, &mut out, &texts, n);
+            put(&mut out, b")");
+        } else {
+            fr_state::put_ty(&e, &mut out, bare);
+            put(&mut out, b" { .. }");
+        }
+        return text(&mut e, &out);
+    }
+    if t == core_ids::TY_OPTION {
+        if a == 0 { return text(&mut e, b"None"); }
+        put(&mut out, b"Some(");
+        put_all(&e, &mut out, &texts, n);
+        put(&mut out, b")");
+        return text(&mut e, &out);
+    }
+    if t != core_ids::TY_ENUM { return text(&mut e, b"_"); }
+    let id = part(&e, bare);
+    let all = fr_sema::enum_variants(&mut e, id);
+    if fr_state::waiting(&e) { return text(&mut e, b"_"); }
+    let v = item(&e, all, a);
+    if fr_state::result_parts(&e, bare) == 0 {
+        let mut whole: Vec<u8> = vec_new();
+        fr_state::put_ty(&e, &mut whole, bare);
+        put_last(&mut out, &whole);
+        put(&mut out, b"::");
+    }
+    put_text(&mut out, &e.tree, h(&e, v, fr_state::VI_NAME));
+    if h(&e, v, fr_state::VI_FIELDS) != 0 {
+        put(&mut out, b"(");
+        put_all(&e, &mut out, &texts, n);
+        put(&mut out, b")");
+    }
+    text(&mut e, &out)
+}
+
+// ---- Resolution ------------------------------------------------------------
+
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+fn place_of(e: &Env, n: usize) -> Span { syn_ast::span(&e.tree, n) }
+
+// A variant `E::V`: the Core id of the enum and the index.
+#[derive(Copy)]
+pub struct Chosen { pub id: u64, pub index: usize }
+
+// `E::V`, or `Self::V` in an impl of E. Both are IDENT nodes and `owner` may
+// be 0.
+pub fn variant_path(e: &mut Env, cx: Ctx, owner: usize, ident: usize) -> Option<Chosen> uses alloc {
+    let name = syn_ast::name(&e.tree, ident);
+    if owner == 0 {
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` is not a variant: write `Enum::");
+        say_text(&mut e, name);
+        say(&mut e, b"`");
+        let place = place_of(&e, ident);
+        fr_state::fail(&mut e, fr_codes::UNKNOWN_NAME, place);
+        return None;
+    }
+    let from = syn_ast::name(&e.tree, owner);
+    let place = place_of(&e, owner);
+    let mut ty = 0u64;
+    if fr_state::is(&e, from, b"Self") { ty = fr_sema::impl_self_ty(&mut e, cx); } else {
+        let d = fr_env::resolve_word(&mut e, cx, owner, place)?;
+        if fr_state::def_kind(d) == fr_state::DEF_TYPE { ty = fr_sema::type_of(&mut e, fr_state::def_index(d), place)?; }
+    }
+    if ty == 0 || tag(&e, ty) != core_ids::TY_ENUM {
+        say(&mut e, b"`");
+        say_text(&mut e, from);
+        say(&mut e, b"` is not an enum");
+        fr_state::fail(&mut e, fr_codes::WRONG_KIND, place);
+        return None;
+    }
+    let id = part(&e, ty);
+    let all = fr_sema::enum_variants(&mut e, id);
+    let k = fr_sema::index_named(&e, all, name);
+    if k == 0 {
+        say(&mut e, b"enum `");
+        say_text(&mut e, from);
+        say(&mut e, b"` has no variant `");
+        say_text(&mut e, name);
+        say(&mut e, b"`");
+        let place = place_of(&e, ident);
+        fr_state::fail(&mut e, fr_codes::UNKNOWN_MEMBER, place);
+        return None;
+    }
+    Some(Chosen { id: id, index: k - 1 })
+}
+
+pub fn say_path(e: &mut Env, path: usize) uses alloc {
+    let prefix = node(&e, path, syn_ast::PATH_PREFIX);
+    if prefix != 0 {
+        let from = syn_ast::name(&e.tree, prefix);
+        say_text(&mut e, from);
+        say(&mut e, b"::");
+    }
+    let name = syn_ast::name(&e.tree, node(&e, path, syn_ast::PATH_NAME));
+    say_text(&mut e, name);
+}
+
+// What the path of a pattern names at a scrutinee of type `base`, with the FI
+// list of its payload or fields.
+const NOTHING: usize = 0; // a constructor of another type
+const A_RESULT: usize = 1; // `Ok` or `Err`
+const A_VARIANT: usize = 2;
+const A_STRUCT: usize = 3;
+#[derive(Copy)]
+struct Named { form: usize, index: usize, rows: usize }
+
+fn say_named(e: &mut Env, what: Named, path: usize) uses alloc {
+    if what.form == A_VARIANT { say(&mut e, b"variant "); }
+    if what.form == A_STRUCT { say(&mut e, b"struct "); }
+    say(&mut e, b"`");
+    say_path(&mut e, path);
+    say(&mut e, b"`");
+}
+
+fn payload(e: &mut Env, id: u64, index: usize) -> usize uses alloc {
+    let all = fr_sema::enum_variants(&mut e, id);
+    if fr_state::waiting(&e) { return 0; }
+    h(&e, item(&e, all, index), fr_state::VI_FIELDS)
+}
+
+fn constructor(e: &mut Env, cx: Ctx, base: u64, path: usize, place: Span) -> Option<Named> uses alloc {
+    let prefix = node(&e, path, syn_ast::PATH_PREFIX);
+    let ident = node(&e, path, syn_ast::PATH_NAME);
+    let name = syn_ast::name(&e.tree, ident);
+    let other = Named { form: NOTHING, index: 0, rows: 0 };
+    let is_err = fr_state::is(&e, name, b"Err");
+    if prefix == 0 && (is_err || fr_state::is(&e, name, b"Ok")) {
+        if fr_state::result_parts(&e, base) == 0 { return Some(other); }
+        let index = if is_err { 1usize } else { 0usize };
+        let id = part(&e, base);
+        let below = payload(&mut e, id, index);
+        return Some(Named { form: A_RESULT, index: index, rows: below });
+    }
+    if prefix != 0 && fr_env::module_of(&e, syn_ast::name(&e.tree, prefix)) == 0 {
+        let c = variant_path(&mut e, cx, prefix, ident)?;
+        if tag(&e, base) != core_ids::TY_ENUM || part(&e, base) != c.id { return Some(other); }
+        let below = payload(&mut e, c.id, c.index);
+        return Some(Named { form: A_VARIANT, index: c.index, rows: below });
+    }
+    let mut ty = 0u64;
+    if prefix == 0 && fr_state::is(&e, name, b"Self") { ty = fr_sema::impl_self_ty(&mut e, cx); } else {
+        let d = fr_env::resolve(&mut e, cx, path)?;
+        if fr_state::def_kind(d) == fr_state::DEF_TYPE { ty = fr_sema::type_of(&mut e, fr_state::def_index(d), place)?; }
+    }
+    if ty == 0 {
+        say(&mut e, b"`");
+        say_path(&mut e, path);
+        say(&mut e, b"` is not a struct, variant, `Ok` or `Err`");
+        let at = place_of(&e, path);
+        fr_state::fail(&mut e, fr_codes::WRONG_KIND, at);
+        return None;
+    }
+    if tag(&e, ty) != core_ids::TY_STRUCT || ty != base { return Some(other); }
+    let id = part(&e, ty);
+    let below = fr_sema::struct_fields(&mut e, id);
+    Some(Named { form: A_STRUCT, index: 0, rows: below })
+}
+
+// End the message `.. does not fit a value of type T`.
+fn misfit(e: &mut Env, ty: u64, place: Span) uses alloc {
+    say(&mut e, b" does not fit a value of type `");
+    say_ty(&mut e, ty);
+    say(&mut e, b"`");
+    fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+}
+
+fn known(names: &[usize], name: usize) -> bool {
+    let mut i = 0usize;
+    while i < names.len() {
+        if names[i] == name { return true; }
+        i += 1;
+    }
+    false
+}
+// The binding of an IDENT, whose name must be new in the pattern.
+fn binding(e: &mut Env, ident: usize, mutable: bool, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let name = syn_ast::name(&e.tree, ident);
+    if known(&names, name) {
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` is bound more than once in this pattern");
+        let place = place_of(&e, ident);
+        fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+        return None;
+    }
+    cell(&mut names, name);
+    Some(pattern(&mut e, PT_BIND, ident, if mutable { 1usize } else { 0usize }, 0))
+}
+
+// Whether a number is in the range of `ty`, whose shape is s.
+fn in_range(e: &mut Env, n: usize, s: usize, ty: u64, what: &[u8], place: Span) -> bool uses alloc {
+    let lo = h(&e, s, SH_LO);
+    let hi = h(&e, s, SH_HI);
+    if (lo == 0 || at_most(&e, lo - 1, n)) && (hi == 0 || at_most(&e, n, hi - 1)) { return true; }
+    say(&mut e, &what);
+    say(&mut e, b" `");
+    say_text(&mut e, n);
+    say(&mut e, b"` is out of the range of `");
+    say_ty(&mut e, ty);
+    say(&mut e, b"`");
+    fr_state::fail(&mut e, fr_codes::LITERAL_RANGE, place);
+    false
+}
+
+// The first field that code in module `cx.module` cannot name, plus one, or 0.
+fn hidden_field(e: &Env, cx: Ctx, base: u64, below: usize) -> usize {
+    let m = fr_sema::type_module(&e, part(&e, base));
+    if m == 0 || m == cx.module + 1 { return 0; }
+    let mut i = 0usize;
+    while i < len(&e, below) {
+        if h(&e, item(&e, below, i), fr_state::FI_PUBLIC) == 0 { return i + 1; }
+        i += 1;
+    }
+    0
+}
+
+// The patterns of a node list against the types of an FI list of that length.
+fn each(e: &mut Env, cx: Ctx, below: usize, nodes: usize, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, nodes) {
+        let ty = fr_state::h_core(&e, item(&e, below, i), fr_state::FI_TY);
+        let one = syn_ast::item(&e.tree, nodes, i);
+        let p = resolve(&mut e, cx, ty, one, &mut names)?;
+        cell(&mut out, p);
+        i += 1;
+    }
+    Some(list(&mut e, &out))
+}
+
+fn made(e: &mut Env, what: Named, below: usize) -> usize uses alloc {
+    if what.form == A_STRUCT { pattern(&mut e, PT_FIELDS, 0, 0, below) } else { pattern(&mut e, PT_VARIANT, what.index, 0, below) }
+}
+
+fn tuple_struct(e: &mut Env, cx: Ctx, ty: u64, base: u64, p: usize, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    let path = node(&e, p, syn_ast::PAT_PATH);
+    let what = constructor(&mut e, cx, base, path, place)?;
+    let nodes = node(&e, p, syn_ast::PAT_FIELDS);
+    let count = len(&e, what.rows);
+    let mut fits = what.form != NOTHING;
+    if what.form == A_STRUCT { fits = count > 0 && fr_state::is(&e, h(&e, item(&e, what.rows, 0), fr_state::FI_NAME), b"0"); }
+    if !fits {
+        say(&mut e, b"`");
+        say_path(&mut e, path);
+        say(&mut e, b"(..)`");
+        misfit(&mut e, ty, place);
+        return None;
+    }
+    if what.form == A_STRUCT && hidden_field(&e, cx, base, what.rows) != 0 {
+        say_named(&mut e, what, path);
+        say(&mut e, b" has private fields and cannot be destructured outside its module");
+        fr_state::fail(&mut e, fr_codes::PRIVATE_FIELD, place);
+        return None;
+    }
+    let given = syn_ast::len(&e.tree, nodes);
+    if given != count {
+        say_named(&mut e, what, path);
+        say(&mut e, b" has ");
+        say_num(&mut e, count);
+        if count == 1 { say(&mut e, b" field, the pattern "); } else { say(&mut e, b" fields, the pattern "); }
+        say_num(&mut e, given);
+        fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+        return None;
+    }
+    let below = each(&mut e, cx, what.rows, nodes, &mut names)?;
+    Some(made(&mut e, what, below))
+}
+
+fn struct_pattern(e: &mut Env, cx: Ctx, ty: u64, base: u64, p: usize, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    let path = node(&e, p, syn_ast::PAT_PATH);
+    let what = constructor(&mut e, cx, base, path, place)?;
+    if what.form == NOTHING {
+        say(&mut e, b"`");
+        say_path(&mut e, path);
+        say(&mut e, b" { .. }`");
+        misfit(&mut e, ty, place);
+        return None;
+    }
+    let mut hidden = 0usize;
+    if what.form == A_STRUCT { hidden = hidden_field(&e, cx, base, what.rows); }
+    if hidden != 0 {
+        say(&mut e, b"field `");
+        let name = h(&e, item(&e, what.rows, hidden - 1), fr_state::FI_NAME);
+        say_text(&mut e, name);
+        say(&mut e, b"` of `");
+        say_type_name(&mut e, base);
+        say(&mut e, b"` is private to its module");
+        fr_state::fail(&mut e, fr_codes::PRIVATE_FIELD, place);
+        return None;
+    }
+    let count = len(&e, what.rows);
+    // The pattern plus one of each field that is mentioned.
+    let mut found = zeros(count);
+    let nodes = node(&e, p, syn_ast::PAT_FIELDS);
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, nodes) {
+        let one = syn_ast::item(&e.tree, nodes, i);
+        i += 1;
+        let ident = node(&e, one, syn_ast::FIELD_PATTERN_NAME);
+        let name = syn_ast::name(&e.tree, ident);
+        let at = place_of(&e, ident);
+        let k = fr_sema::index_named(&e, what.rows, name);
+        if k == 0 {
+            say_named(&mut e, what, path);
+            say(&mut e, b" has no field `");
+            say_text(&mut e, name);
+            say(&mut e, b"`");
+            fr_state::fail(&mut e, fr_codes::UNKNOWN_MEMBER, at);
+            return None;
+        }
+        if found[k - 1] != 0 {
+            say(&mut e, b"field `");
+            say_text(&mut e, name);
+            say(&mut e, b"` is matched twice");
+            fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, at);
+            return None;
+        }
+        let inner = node(&e, one, syn_ast::FIELD_PATTERN_PATTERN);
+        let mut x = 0usize;
+        if inner == 0 { x = binding(&mut e, ident, false, &mut names)?; } else {
+            let field_ty = fr_state::h_core(&e, item(&e, what.rows, k - 1), fr_state::FI_TY);
+            x = resolve(&mut e, cx, field_ty, inner, &mut names)?;
+        }
+        found[k - 1] = x + 1;
+    }
+    i = 0;
+    while i < count {
+        if found[i] == 0 && node(&e, p, syn_ast::PAT_REST) == 0 {
+            say(&mut e, b"the pattern does not mention field `");
+            let name = h(&e, item(&e, what.rows, i), fr_state::FI_NAME);
+            say_text(&mut e, name);
+            say(&mut e, b"` of ");
+            say_named(&mut e, what, path);
+            say(&mut e, b"; add it or `..`");
+            fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+            return None;
+        }
+        if found[i] != 0 { found[i] -= 1; }
+        i += 1;
+    }
+    let below = list(&mut e, &found);
+    Some(made(&mut e, what, below))
+}
+// `module::name` of a struct or enum.
+pub fn say_type_name(e: &mut Env, ty: u64) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    fr_state::put_type_name(&e, &mut words, part(&e, ty));
+    say(&mut e, &words);
+}
+
+fn unit_variant(e: &mut Env, cx: Ctx, ty: u64, base: u64, p: usize) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    let owner = node(&e, p, syn_ast::PAT_VARIANT_ENUM);
+    let ident = node(&e, p, syn_ast::PAT_VARIANT_NAME);
+    let c = variant_path(&mut e, cx, owner, ident)?;
+    let from = syn_ast::name(&e.tree, owner);
+    if tag(&e, base) != core_ids::TY_ENUM || part(&e, base) != c.id {
+        say(&mut e, b"a variant of `");
+        say_text(&mut e, from);
+        say(&mut e, b"`");
+        misfit(&mut e, ty, place);
+        return None;
+    }
+    if payload(&mut e, c.id, c.index) != 0 {
+        let name = syn_ast::name(&e.tree, ident);
+        say(&mut e, b"variant `");
+        say_text(&mut e, from);
+        say(&mut e, b"::");
+        say_text(&mut e, name);
+        say(&mut e, b"` has a payload: match it with `");
+        say_text(&mut e, from);
+        say(&mut e, b"::");
+        say_text(&mut e, name);
+        say(&mut e, b"(..)` or `{ .. }`");
+        fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+        return None;
+    }
+    Some(pattern(&mut e, PT_VARIANT, c.index, 0, 0))
+}
+
+fn integer(e: &mut Env, ty: u64, base: u64, p: usize) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    let s = shape(&mut e, ty);
+    if h(&e, s, SH_KIND) != SHAPE_INT { say(&mut e, b"an integer literal"); misfit(&mut e, ty, place); return None; }
+    let suffix = node(&e, node(&e, p, syn_ast::PAT_INT_LITERAL), syn_ast::INT_SUFFIX);
+    if suffix != 0 && (fr_state::is_int(&e, base) || fr_state::is_big(&e, base)) {
+        let own = fr_sema::suffix_ty(&mut e, suffix);
+        if own != base { say(&mut e, b"a `"); say_ty(&mut e, own); say(&mut e, b"` literal"); misfit(&mut e, ty, place); return None; }
+    }
+    let n = number(&mut e, p);
+    if !in_range(&mut e, n, s, ty, b"pattern", place) { return None; }
+    Some(pattern(&mut e, PT_INT, n, 0, 0))
+}
+
+fn range(e: &mut Env, ty: u64, p: usize) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    let s = shape(&mut e, ty);
+    if h(&e, s, SH_KIND) != SHAPE_INT { say(&mut e, b"a range pattern"); misfit(&mut e, ty, place); return None; }
+    let first = node(&e, p, syn_ast::PAT_RANGE_LO);
+    let last = node(&e, p, syn_ast::PAT_RANGE_HI);
+    let a = number(&mut e, first);
+    let b = number(&mut e, last);
+    let at = place_of(&e, first);
+    if !in_range(&mut e, a, s, ty, b"range end", at) { return None; }
+    let at = place_of(&e, last);
+    if !in_range(&mut e, b, s, ty, b"range end", at) { return None; }
+    if !at_most(&e, a, b) {
+        say(&mut e, b"the range `");
+        say_text(&mut e, a);
+        say(&mut e, b"..=");
+        say_text(&mut e, b);
+        say(&mut e, b"` is empty");
+        fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+        return None;
+    }
+    Some(pattern(&mut e, PT_RANGE, a, b, 0))
+}
+
+fn tuple(e: &mut Env, cx: Ctx, ty: u64, base: u64, p: usize, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let place = place_of(&e, p);
+    if fr_state::tuple_parts(&e, base) == 0 { say(&mut e, b"a tuple pattern"); misfit(&mut e, ty, place); return None; }
+    let id = part(&e, base);
+    let below = fr_sema::struct_fields(&mut e, id);
+    let nodes = node(&e, p, syn_ast::PAT_LIST);
+    let given = syn_ast::len(&e.tree, nodes);
+    let count = len(&e, below);
+    if given != count {
+        say(&mut e, b"a tuple of ");
+        say_num(&mut e, count);
+        say(&mut e, b" elements is matched by a pattern of ");
+        say_num(&mut e, given);
+        fr_state::fail(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place);
+        return None;
+    }
+    let found = each(&mut e, cx, below, nodes, &mut names)?;
+    Some(pattern(&mut e, PT_FIELDS, 0, 0, found))
+}
+
+fn alternatives(e: &mut Env, cx: Ctx, ty: u64, p: usize) -> Option<usize> uses alloc {
+    let nodes = node(&e, p, syn_ast::PAT_LIST);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, nodes) {
+        let one = syn_ast::item(&e.tree, nodes, i);
+        let mut own: Vec<usize> = vec_new();
+        let x = resolve(&mut e, cx, ty, one, &mut own)?;
+        if binds(&e, x) {
+            let place = place_of(&e, one);
+            fr_state::err(&mut e, fr_codes::PATTERN_TYPE_MISMATCH, place, b"the alternatives of an or-pattern bind nothing (ch. 01 \xc2\xa78.4); use `_`");
+            return None;
+        }
+        cell(&mut out, x);
+        i += 1;
+    }
+    let below = list(&mut e, &out);
+    Some(pattern(&mut e, PT_OR, 0, 0, below))
+}
+
+// The pattern of a node against type `ty`. `names` collects the text ids of
+// the bindings, which must be distinct.
+pub fn resolve(e: &mut Env, cx: Ctx, ty: u64, p: usize, names: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let k = syn_ast::kind(&e.tree, p);
+    let place = place_of(&e, p);
+    let base = fr_sema::strip(&mut e, ty);
+    if fr_state::waiting(&e) { return None; }
+    if k == syn_ast::PAT_WILDCARD { return Some(0); }
+    if k == syn_ast::PAT_BINDING {
+        let mutable = node(&e, p, syn_ast::PAT_BINDING_MUT) != 0;
+        let ident = node(&e, p, syn_ast::PAT_BINDING_NAME);
+        return binding(&mut e, ident, mutable, &mut names);
+    }
+    if k == syn_ast::PAT_BOOL {
+        if tag(&e, base) != core_ids::TY_BOOL { say(&mut e, b"a Boolean literal"); misfit(&mut e, ty, place); return None; }
+        let v = node(&e, p, syn_ast::PAT_BOOL_VALUE);
+        return Some(pattern(&mut e, PT_BOOL, v, 0, 0));
+    }
+    if k == syn_ast::PAT_INT { return integer(&mut e, ty, base, p); }
+    if k == syn_ast::PAT_RANGE { return range(&mut e, ty, p); }
+    if k == syn_ast::PAT_NONE {
+        if tag(&e, base) != core_ids::TY_OPTION { say(&mut e, b"`None`"); misfit(&mut e, ty, place); return None; }
+        return Some(pattern(&mut e, PT_VARIANT, 0, 0, 0));
+    }
+    if k == syn_ast::PAT_SOME {
+        if tag(&e, base) != core_ids::TY_OPTION { say(&mut e, b"`Some(..)`"); misfit(&mut e, ty, place); return None; }
+        let inner = part(&e, base);
+        let inside_node = node(&e, p, syn_ast::PAT_SOME_PAYLOAD);
+        // `Some(x)` has the IDENT itself.
+        let mut x = 0usize;
+        if syn_ast::kind(&e.tree, inside_node) == syn_ast::IDENT { x = binding(&mut e, inside_node, false, &mut names)?; }
+        else { x = resolve(&mut e, cx, inner, inside_node, &mut names)?; }
+        let one = [x];
+        let below = list(&mut e, &one);
+        return Some(pattern(&mut e, PT_VARIANT, 1, 0, below));
+    }
+    if k == syn_ast::PAT_VARIANT { return unit_variant(&mut e, cx, ty, base, p); }
+    if k == syn_ast::PAT_TUPLE_STRUCT { return tuple_struct(&mut e, cx, ty, base, p, &mut names); }
+    if k == syn_ast::PAT_STRUCT { return struct_pattern(&mut e, cx, ty, base, p, &mut names); }
+    if k == syn_ast::PAT_TUPLE { return tuple(&mut e, cx, ty, base, p, &mut names); }
+    assert k == syn_ast::PAT_OR;
+    alternatives(&mut e, cx, ty, p)
+}
+
+// Resolve and check the patterns of one match on a value of type `scrut`, or
+// of `if let`, `while let` and `let .. else` when `refutable_ok`. Every arm
+// must be reachable and, unless `refutable_ok`, the arms must match every
+// value. The result is the list of the patterns.
+pub fn check_match(e: &mut Env, cx: Ctx, scrut: u64, pats: &[usize], place: Span, refutable_ok: bool) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut good = true;
+    let mut i = 0usize;
+    while i < pats.len() {
+        let mut names: Vec<usize> = vec_new();
+        let one = resolve(&mut e, cx, scrut, pats[i], &mut names);
+        match one { Some(p) => { cell(&mut out, p); }, None => { good = false; }, }
+        i += 1;
+    }
+    if !good { return None; }
+    let tys = [scrut];
+    let mut m = rows(1);
+    i = 0;
+    while i < out.len() {
+        if !useful(&mut e, &m, &out[i..i + 1], &tys) {
+            let at = place_of(&e, pats[i]);
+            fr_state::err(&mut e, fr_codes::UNREACHABLE_PATTERN, at, b"unreachable pattern: the earlier arms already match every value it matches");
+            return None;
+        }
+        cell(&mut m.cells, out[i]);
+        m.count += 1;
+        i += 1;
+    }
+    let any = [0usize];
+    if !refutable_ok && useful(&mut e, &m, &any, &tys) {
+        let w = witness(&mut e, &m, &tys);
+        say(&mut e, b"non-exhaustive patterns on a value of type `");
+        say_ty(&mut e, scrut);
+        say(&mut e, b"`: `");
+        say_text(&mut e, w[0]);
+        say(&mut e, b"` is not matched (add an arm, or a final `_` arm)");
+        fr_state::fail(&mut e, fr_codes::NON_EXHAUSTIVE_PATTERNS, place);
+        return None;
+    }
+    if fr_state::waiting(&e) { return None; }
+    Some(list(&mut e, &out))
+}

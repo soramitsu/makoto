@@ -1,0 +1,15 @@
+#!/bin/sh
+# Build a generated program for macOS as if it were for Windows, with
+# stand_in.c for the Windows API. It takes the arguments of `cc`.
+set -eu
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-stand-in.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+real=${STAND_IN_CC:-cc}
+# The system's wcslen counts characters of four bytes, so no loop may
+# become a call of it.
+wide='-fshort-wchar -fno-builtin-wcslen'
+"$real" -std=c11 -O1 -Wall -Wextra -Wno-deprecated-declarations $wide -c "$here/stand_in.c" -o "$tmp/stand_in.o"
+"$real" $wide -D_WIN32 -DMAKOTO_WINDOWS_STAND_IN '-D__declspec(x)=' -Dst_mtimespec=st_mtim -Dst_ctimespec=st_ctim \
+    -I "$here/.." -I "$here" "$@" "$here/../posix.c" "$tmp/stand_in.o"

@@ -1,0 +1,438 @@
+// Cheaper forms of straight-line integer masks. Every bit of a word goes
+// through the same Boolean operation, so the truth table of six independent
+// inputs fits one u64 for every width. The table is an exact test of
+// equality, never a hash or a sample.
+use image::Image;
+use image::get;
+use image::payload;
+use cg_unit::Masks;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::line;
+use cg_text::f2;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTKIND_LET;
+use core_ids::TY_INT;
+use core_ids::UNOP_BITNOT;
+
+const INPUTS: u64 = 6;
+pub fn stripe(i: u64) -> u64 {
+    if i == 0 { return 12297829382473034410; }
+    if i == 1 { return 14757395258967641292; }
+    if i == 2 { return 17361641481138401520; }
+    if i == 3 { return 18374966859414961920; }
+    if i == 4 { return 18446462603027742720; }
+    18446744069414584320
+}
+const ONES: u64 = 18446744073709551615;
+
+fn bit(i: u64) -> u64 { 1u64 << (i as u32) }
+fn count(mask: u64) -> u64 {
+    let mut n = 0u64;
+    for i in 0u64..INPUTS { if mask & bit(i) != 0 { n += 1; } }
+    n
+}
+// The lowest input in a nonempty set.
+fn lowest(mask: u64) -> u64 {
+    let mut i = 0u64;
+    while i < INPUTS && mask & bit(i) == 0 { i += 1; }
+    i
+}
+
+fn apply(op: u64, a: u64, b: u64) -> u64 {
+    if op == BINOP_BITAND { return a & b; }
+    if op == BINOP_BITOR { return a | b; }
+    a ^ b
+}
+
+// ---- Cost ------------------------------------------------------------------
+
+// Operations, depth, registers of the tree (Sethi and Ullman) and whether
+// an input is shared, one byte each. The largest replacement has six leaves
+// and a final complement. One more operation tells a saving from a tie.
+pub const LEAF: u64 = 65536;
+const COST_LIMIT: u64 = 7;
+pub fn cost(ops: u64, depth: u64, registers: u64, shared: u64) -> u64 {
+    let capped = if ops > COST_LIMIT { COST_LIMIT } else { ops };
+    capped + depth*256 + registers*65536 + shared*16777216
+}
+pub fn ops_of(c: u64) -> u64 { c & 255 }
+pub fn depth_of(c: u64) -> u64 { (c >> 8) & 255 }
+pub fn registers_of(c: u64) -> u64 { (c >> 16) & 255 }
+fn shared_of(c: u64) -> u64 { c >> 24 }
+fn inverted(c: u64) -> u64 { cost(ops_of(c)+1,depth_of(c)+1,registers_of(c),shared_of(c)) }
+// Evaluate the larger part first. Equal parts need one more live value.
+fn combine(a: u64, b: u64) -> u64 {
+    let deep = if depth_of(a) > depth_of(b) { depth_of(a) } else { depth_of(b) };
+    let mut wide = if registers_of(a) > registers_of(b) { registers_of(a) } else { registers_of(b) };
+    if registers_of(a) == registers_of(b) { wide += 1; }
+    cost(ops_of(a)+ops_of(b)+1,deep+1,wide,shared_of(a) | shared_of(b))
+}
+pub fn improves(c: u64, prior: u64, tune: u64) -> bool {
+    ops_of(c) < ops_of(prior) || (tune != cg_unit::PORTABLE && shared_of(prior) == 0 && ops_of(c) == ops_of(prior)
+        && depth_of(c) < depth_of(prior) && registers_of(c) <= 3 && registers_of(c) <= registers_of(prior)+1)
+}
+
+// ---- Formulas --------------------------------------------------------------
+
+// Steps are triples a, op, b, and each writes its result to input a. A
+// read-once tree has at most five. A select or a majority reads one input
+// again.
+fn step(f: &mut Vec<u64>, a: u64, op: u64, b: u64) uses alloc { push(&mut f,a); push(&mut f,op); push(&mut f,b); }
+
+pub fn is_table(f: &[u64], bits: u64) -> bool {
+    let mut slots = [0u64;6];
+    for i in 0usize..6 { slots[i] = stripe(i as u64); }
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < f.len() {
+        last = f[i] as usize;
+        slots[last] = apply(f[i+1],slots[last],slots[f[i+2] as usize]);
+        i += 3;
+    }
+    slots[last] == bits
+}
+
+pub fn formula_cost(f: &[u64]) -> u64 {
+    let mut slots = [65536u64;6];
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < f.len() {
+        last = f[i] as usize;
+        slots[last] = combine(slots[last],slots[f[i+2] as usize]);
+        i += 3;
+    }
+    slots[last]
+}
+
+// Pair neighbors at each level of an associative reduction. Return the tree
+// when it has the same table and costs less, or an empty list.
+pub fn balanced(f: &[u64], bits: u64, inputs: u64, tune: u64) -> Vec<u64> uses alloc {
+    let mut tree: Vec<u64> = vec_new();
+    if count(inputs) < 4 { return tree; }
+    let op = f[1];
+    let mut i = 0usize;
+    while i < f.len() { if f[i+1] != op { return tree; } i += 3; }
+    let mut live = inputs;
+    while count(live) > 1 {
+        let mut level = live;
+        live = 0;
+        while level != 0 {
+            let a = lowest(level);
+            level = level ^ bit(a);
+            live = live | bit(a);
+            if level != 0 {
+                let b = lowest(level);
+                level = level ^ bit(b);
+                step(&mut tree,a,op,b);
+            }
+        }
+    }
+    if !is_table(&tree,bits) || !improves(formula_cost(&tree),formula_cost(&f),tune) { cg_text::cut(&mut tree,0); }
+    tree
+}
+
+// Whether inputs i and j join in one operation that no other input sees. In
+// every row of the others, 01 and 10 have to agree. AND when they also agree
+// with 00, OR with 11, and XOR when the equal pairs agree.
+struct Merge { ok: bool, op: u64, table: u64 }
+fn merge(table: u64, i: u64, j: u64) -> Merge {
+    let rows = ONES ^ (stripe(i) | stripe(j));
+    let a = bit(i) as u32;
+    let b = bit(j) as u32;
+    let mut m = Merge { ok: false, op: BINOP_BITXOR, table: 0 };
+    let mixed = (table >> a) & rows;
+    if mixed != (table >> b) & rows { return m; }
+    let zero = table & rows;
+    let both = (table >> (a+b)) & rows;
+    let mut one = both;
+    if mixed == zero { m.op = BINOP_BITAND; }
+    else if mixed == both { m.op = BINOP_BITOR; }
+    else if zero == both { one = mixed; }
+    else { return m; }
+    // The reduced table has the joined value in input i, for both values of
+    // the unused input j.
+    let half = zero | (one <<% a);
+    m.table = half | (half <<% b);
+    m.ok = true;
+    m
+}
+
+// A read-once formula, without backtracking, or an empty list.
+pub fn factor(bits: u64, inputs: u64) -> Vec<u64> uses alloc {
+    let mut f: Vec<u64> = vec_new();
+    let mut none: Vec<u64> = vec_new();
+    let mut live = inputs;
+    let mut table = bits;
+    while count(live) > 1 {
+        let mut found = false;
+        let mut i = 0u64;
+        while i < INPUTS && !found {
+            let mut j = i+1;
+            while j < INPUTS && !found && live & bit(i) != 0 {
+                if live & bit(j) != 0 {
+                    let m = merge(table,i,j);
+                    if m.ok {
+                        step(&mut f,i,m.op,j);
+                        table = m.table;
+                        live = live ^ bit(j);
+                        found = true;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        if !found { return none; }
+    }
+    // These operators cannot give a final complement of one input.
+    if is_table(&f,bits) { f } else { none }
+}
+
+// The kinds of a replacement. SAME and NOT have an input or slot.
+pub const NOTHING: u64 = 0;
+pub const ZERO: u64 = 1;
+pub const ALL: u64 = 2;
+pub const SAME: u64 = 3;
+pub const NOT: u64 = 4;
+pub const SELECT: u64 = 5;
+pub const BINARY: u64 = 6;
+pub struct Form { pub kind: u64, pub slot: u64, pub invert: bool, pub steps: Vec<u64> }
+
+fn form(kind: u64, slot: u64) -> Form uses alloc { Form { kind: kind, slot: slot, invert: false, steps: vec_new() } }
+
+// Try ((x ^ z) & y) ^ z in all six orders and then the majority. Only z is
+// read twice. ARM64 can issue AND and BIC side by side before ORR.
+fn three_inputs(bits: u64, live: u64, budget: u64, invert: bool, arm: bool) -> Form uses alloc {
+    let mut out = form(NOTHING,0);
+    if count(live) != 3 || budget < 3 { return out; }
+    let a = lowest(live);
+    let b = lowest(live ^ bit(a));
+    let c = lowest(live ^ bit(a) ^ bit(b));
+    for order in 0usize..6 {
+        let y = if order < 2 { a } else { if order < 4 { b } else { c } };
+        let p = if order < 2 { b } else { if order < 4 { c } else { a } };
+        let q = if order < 2 { c } else { if order < 4 { a } else { b } };
+        let x = if order%2 == 0 { p } else { q };
+        let z = if order%2 == 0 { q } else { p };
+        cg_text::cut(&mut out.steps,0);
+        if arm && !invert && (stripe(x) & stripe(y)) | (stripe(z) & (ONES ^ stripe(y))) == bits {
+            out.kind = SELECT;
+            step(&mut out.steps,x,y,z);
+            return out;
+        }
+        step(&mut out.steps,x,BINOP_BITXOR,z);
+        step(&mut out.steps,x,BINOP_BITAND,y);
+        step(&mut out.steps,x,BINOP_BITXOR,z);
+        if is_table(&out.steps,bits) { out.kind = BINARY; out.invert = invert; return out; }
+    }
+    if budget < 4 { return out; }
+    cg_text::cut(&mut out.steps,0);
+    step(&mut out.steps,a,BINOP_BITXOR,b);
+    step(&mut out.steps,c,BINOP_BITXOR,b);
+    step(&mut out.steps,a,BINOP_BITAND,c);
+    step(&mut out.steps,a,BINOP_BITXOR,b);
+    if is_table(&out.steps,bits) { out.kind = BINARY; out.invert = invert; }
+    out
+}
+
+fn form_cost(r: &Form) -> u64 {
+    if r.kind == NOT { return inverted(LEAF); }
+    if r.kind == SELECT { let pair = combine(LEAF,LEAF); return combine(pair,pair); }
+    if r.kind == BINARY { let c = formula_cost(&r.steps); if r.invert { return inverted(c); } return c; }
+    LEAF
+}
+
+// ---- Window ----------------------------------------------------------------
+
+pub fn clear(u: &mut Unit) uses alloc {
+    cg_text::cut(&mut u.mask.inputs,0);
+    cg_text::cut(&mut u.mask.values,0);
+    u.mask.ty = 0;
+}
+
+// Keep the window only when this is the next statement of the same block.
+pub fn enter(u: &mut Unit, list: u64, i: usize) uses alloc {
+    if i == 0 || u.mask.list != list || u.mask.next != i { clear(&mut u); }
+    u.mask.list = list;
+    u.mask.next = i+1;
+}
+
+// Values are triples of a slot, a table and a cost. Return the position of
+// the value that a slot has, or none for a seventh input and for slots that
+// are not direct integers.
+fn read(p: &Image, u: &mut Unit, id: u64) -> Option<usize> uses alloc {
+    let mut i = 0usize;
+    while i < u.mask.values.len() { if u.mask.values[i] == id { return Some(i); } i += 3; }
+    let f = u.cur.f;
+    let mode = cg_core::mode_of(&p,f,id);
+    if cg_core::is_ghost(&p,f,id) || !cg_core::is_int_type(&p,cg_core::local_type(&p,f,id),u.mask.ty-1)
+        || (mode != cg_core::NOT_PARAM && mode != PARAMMODE_VALUE) || u.mask.inputs.len() >= 6 { return None; }
+    let table = stripe(u.mask.inputs.len() as u64);
+    push(&mut u.mask.inputs,id);
+    push(&mut u.mask.values,id);
+    push(&mut u.mask.values,table);
+    push(&mut u.mask.values,LEAF);
+    Some(i)
+}
+
+pub struct Value { pub bits: u64, pub cost: u64 }
+
+// None for every barrier. The next operation can still use the result of
+// this one as an input.
+fn evaluate(p: &Image, u: &mut Unit, s: u64) -> Option<Value> uses alloc {
+    if cg_core::kind(&p,s) != STMTKIND_LET { return None; }
+    let f = u.cur.f;
+    let id = cg_core::dst(&p,s);
+    let slot = cg_core::local_type(&p,f,id);
+    if image::tag(&p,slot) != TY_INT || cg_core::is_ghost(&p,f,id) || (id as usize) < cg_core::param_count(&p,f) { return None; }
+    let ty = payload(&p,slot)+1;
+    if u.mask.ty != ty || u.mask.values.len() >= 96 { clear(&mut u); u.mask.ty = ty; }
+    let mut v = Value { bits: 0, cost: LEAF };
+    if cg_core::is_let(&p,s,RVALUE_UNARY) {
+        let arg = get(&p,cg_core::rv(&p,s),RVUNARY_ARG);
+        if get(&p,cg_core::rv(&p,s),RVUNARY_OP) != UNOP_BITNOT || !cg_core::is_copy(&p,arg) { return None; }
+        let a = read(&p,&mut u,payload(&p,arg))?;
+        v.bits = ONES ^ u.mask.values[a+1];
+        v.cost = inverted(u.mask.values[a+2]);
+    } else if cg_core::is_let(&p,s,RVALUE_BINARY) {
+        let op = cg_core::binop(&p,s);
+        let x = cg_core::lhs(&p,s);
+        let y = cg_core::rhs(&p,s);
+        if (op != BINOP_BITAND && op != BINOP_BITOR && op != BINOP_BITXOR) || !cg_core::is_copy(&p,x) || !cg_core::is_copy(&p,y) { return None; }
+        let a = read(&p,&mut u,payload(&p,x))?;
+        let b = read(&p,&mut u,payload(&p,y))?;
+        v.bits = apply(op,u.mask.values[a+1],u.mask.values[b+1]);
+        v.cost = combine(u.mask.values[a+2],u.mask.values[b+2]);
+    } else { return None; }
+    let mut i = 0usize;
+    while i < u.mask.values.len() { if u.mask.values[i] == id { return None; } i += 3; }
+    Some(v)
+}
+
+// The cheaper form of a value for the masks seen so far, or NOTHING.
+pub fn cheaper(m: &Masks, tune: u64, v: &Value) -> Form uses alloc {
+    if v.bits == 0 { return form(ZERO,0); }
+    if v.bits == ONES { return form(ALL,0); }
+    let mut i = 0usize;
+    while i < m.values.len() {
+        if m.values[i+1] == v.bits { return form(SAME,m.values[i]); }
+        i += 3;
+    }
+    if ops_of(v.cost) < 2 { return form(NOTHING,0); }
+    // An input matters when changing it can change the table.
+    let mut live = 0u64;
+    for k in 0usize..m.inputs.len() {
+        let n = k as u64;
+        if (v.bits ^ (v.bits >> (bit(n) as u32))) & (ONES ^ stripe(n)) != 0 { live = live | bit(n); }
+    }
+    if count(live) == 1 {
+        let n = lowest(live);
+        if v.bits == ONES ^ stripe(n) { return form(NOT,m.inputs[n as usize]); }
+        return form(NOTHING,0);
+    }
+    // The three operators map the row of zeros to zero. When that row is
+    // one, find the complement and pay for it.
+    let invert = v.bits & 1 != 0;
+    let bits = if invert { ONES ^ v.bits } else { v.bits };
+    let arm = tune == cg_unit::ARM64 && cg_types::bits(m.ty-1) != 128;
+    let schedule = tune != cg_unit::PORTABLE && shared_of(v.cost) == 0 && depth_of(v.cost) >= 3
+        && (count(live) >= 4 || (arm && count(live) == 3));
+    let mut budget = ops_of(v.cost);
+    if !schedule { budget -= 1; }
+    if invert { budget -= 1; }
+    // Joining n inputs takes n-1 operations.
+    if live == 0 || count(live) > budget+1 { return form(NOTHING,0); }
+    let mut steps = factor(bits,live);
+    if steps.len() == 0 {
+        let r = three_inputs(bits,live,budget,invert,arm);
+        if r.kind == NOTHING || !improves(form_cost(&r),v.cost,tune) { return form(NOTHING,0); }
+        return r;
+    }
+    if tune != cg_unit::PORTABLE {
+        let tree = balanced(&steps,bits,live,tune);
+        if tree.len() != 0 { steps = tree; }
+    }
+    let r = Form { kind: BINARY, slot: 0, invert: invert, steps: steps };
+    if improves(form_cost(&r),v.cost,tune) { r } else { form(NOTHING,0) }
+}
+
+fn slot_text(p: &Image, u: &mut Unit, id: u64) -> Option<u64> uses alloc {
+    let v = cg_expr::slot(&p,&mut u,id)?;
+    Some(v.text)
+}
+fn input_text(p: &Image, u: &mut Unit, i: u64) -> Option<u64> uses alloc {
+    let id = u.mask.inputs[i as usize];
+    slot_text(&p,&mut u,id)
+}
+fn pair(u: &mut Unit, op: u64, ty: u64, a: u64, b: u64) -> u64 uses alloc {
+    let r = cg_int::binary(&mut u.t,op,ty,a,b);
+    r.value
+}
+fn complement(u: &mut Unit, ty: u64, a: u64) -> u64 uses alloc {
+    let r = cg_int::bit_not(&mut u.t,ty,a);
+    r.value
+}
+
+fn expression(p: &Image, u: &mut Unit, r: &Form, ty: u64) -> Option<u64> uses alloc {
+    let zero = cg_text::lit(&mut u.t,b"0");
+    if r.kind == ZERO { return Some(zero); }
+    if r.kind == ALL { let all = complement(&mut u,ty,zero); return Some(all); }
+    if r.kind == SAME { return slot_text(&p,&mut u,r.slot); }
+    if r.kind == NOT { let a = slot_text(&p,&mut u,r.slot)?; let b = complement(&mut u,ty,a); return Some(b); }
+    if r.kind == SELECT {
+        let yes = input_text(&p,&mut u,r.steps[0])?;
+        let m = input_text(&p,&mut u,r.steps[1])?;
+        let no = input_text(&p,&mut u,r.steps[2])?;
+        let left = pair(&mut u,BINOP_BITAND,ty,yes,m);
+        let flipped = complement(&mut u,ty,m);
+        let right = pair(&mut u,BINOP_BITAND,ty,no,flipped);
+        let both = pair(&mut u,BINOP_BITOR,ty,left,right);
+        return Some(both);
+    }
+    let mut names = [0u64;6];
+    for i in 0usize..u.mask.inputs.len() { let name = input_text(&p,&mut u,i as u64)?; names[i] = name; }
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < r.steps.len() {
+        last = r.steps[i] as usize;
+        let joined = pair(&mut u,r.steps[i+1],ty,names[last],names[r.steps[i+2] as usize]);
+        names[last] = joined;
+        i += 3;
+    }
+    let text = names[last];
+    if !r.invert { return Some(text); }
+    let flipped = complement(&mut u,ty,text);
+    Some(flipped)
+}
+
+// Emit a cheaper form of this statement. False leaves it to the caller.
+pub fn emit(p: &Image, u: &mut Unit, s: u64) -> Option<bool> uses alloc {
+    let mut v = Value { bits: 0, cost: 0 };
+    match evaluate(&p,&mut u,s) {
+        Some(found) => { v.bits = found.bits; v.cost = found.cost; },
+        None => { clear(&mut u); return Some(false); },
+    }
+    let r = cheaper(&u.mask,u.tune,&v);
+    let id = cg_core::dst(&p,s);
+    // A value with several uses usually stays, even if one use gets simpler.
+    if u.cur.reads[id as usize] > 1 { v.cost = cost(0,0,1,1); }
+    else if r.kind != NOTHING { v.cost = form_cost(&r); }
+    push(&mut u.mask.values,id);
+    push(&mut u.mask.values,v.bits);
+    push(&mut u.mask.values,v.cost);
+    if r.kind == NOTHING { return Some(false); }
+    let ty = u.mask.ty-1;
+    let e = expression(&p,&mut u,&r,ty)?;
+    let to = slot_text(&p,&mut u,id)?;
+    let out = f2(&mut u.t,b"# = #;",to,e);
+    line(&mut u,out);
+    Some(true)
+}

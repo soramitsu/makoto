@@ -1,0 +1,906 @@
+// Values of the logic terms and their evaluator, for the search of false
+// goals. It follows formal/lean/Makoto/Prelude.lean and shares no code with
+// the rules of the checker. It reads terms with the accessors of their arena
+// and takes the definitions of a program from the obligation generator.
+//
+// A value is the address of a block [kind, count, operands...]. Address 0
+// says that a value is not known, never that it is false.
+use core_ids::ARRAYTY_0;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::name;
+use ob_term::push;
+use ob_unfold::Definitions;
+use ob_world::World;
+use sg_number::Num;
+
+// The two halves of a number.
+pub const V_INT: u64 = 1;
+// 1 is false and 2 is true.
+pub const V_TRUTH: u64 = 2;
+pub const V_UNIT: u64 = 3;
+// The carrier of the elements, then the elements.
+pub const V_LIST: u64 = 4;
+// Nothing, or the payload.
+pub const V_OPT: u64 = 5;
+// A field name and a value for each field.
+pub const V_REC: u64 = 6;
+// The name of a variant, then its payload.
+pub const V_CASE: u64 = 7;
+
+pub const NO: u64 = 1;
+pub const YES: u64 = 2;
+
+// The functions of the prelude, by their place in FUNCTIONS.
+pub const DECIDE: u64 = 1;
+pub const TO_BOOL: u64 = 2;
+pub const SOME: u64 = 3;
+pub const IS_SOME: u64 = 4;
+pub const GET_OR: u64 = 5;
+pub const LEN: u64 = 6;
+pub const GET: u64 = 7;
+pub const UPDATE: u64 = 8;
+pub const SUBRANGE: u64 = 9;
+pub const PUSH: u64 = 10;
+pub const CONCAT: u64 = 11;
+pub const CAP: u64 = 12;
+pub const TDIV: u64 = 13;
+pub const TMOD: u64 = 14;
+pub const POW2: u64 = 15;
+pub const BAND: u64 = 16;
+pub const BOR: u64 = 17;
+pub const BXOR: u64 = 18;
+pub const REPLICATE: u64 = 19;
+// The tag function and the payload functions of an enum come after them.
+const HELPERS: u64 = 64;
+
+// The visits of one question, and its depth.
+pub const FUEL: usize = 60000;
+pub const DEPTH: usize = 221;
+
+pub struct Eval {
+    cells: Vec<u64>,
+    top: usize,
+    // The value of each binder by its identity.
+    vals: Vec<u64>,
+    pub fuel: usize,
+    // What a constant means, by the identity of its name.
+    roles: Vec<u64>,
+    // For each helper the block of its enum in `rows`, then 0 for the tag, or
+    // the variant plus one, and the place in its payload.
+    helpers: Vec<u64>,
+    // An enum of the package: its carrier, n, and a block for each variant.
+    // A variant: its name, n, and the carriers of its payload.
+    enums: Vec<u64>,
+    rows: Vec<u64>,
+    elems: u64,
+    cap: u64,
+}
+
+// ---- Blocks ------------------------------------------------------------------
+
+fn put(e: &mut Eval, x: u64) uses alloc {
+    let at = e.top;
+    if at < e.cells.len() { e.cells[at] = x; } else { push(&mut e.cells,x); }
+    e.top = at+1;
+}
+pub fn make(e: &mut Eval, what: u64, xs: &[u64]) -> u64 uses alloc {
+    let a = e.top as u64;
+    put(&mut e,what);
+    put(&mut e,xs.len() as u64);
+    for i in 0usize..xs.len() { put(&mut e,xs[i]); }
+    a
+}
+// Give back the blocks made since `top`, when no binder has one of them.
+pub fn made(e: &Eval) -> usize { e.top }
+pub fn release(e: &mut Eval, top: usize) { e.top = top; }
+
+pub fn what(e: &Eval, v: u64) -> u64 { if v == 0 { 0 } else { e.cells[v as usize] } }
+pub fn size(e: &Eval, v: u64) -> usize { e.cells[(v as usize)+1] as usize }
+pub fn part(e: &Eval, v: u64, i: usize) -> u64 { e.cells[(v as usize)+2+i] }
+
+pub fn number(e: &mut Eval, v: i128) -> u64 uses alloc {
+    let xs = [sg_number::low(v), sg_number::high(v)];
+    make(&mut e,V_INT,&xs)
+}
+fn given(e: &mut Eval, n: Num) -> u64 uses alloc { if n.good { number(&mut e,n.v) } else { 0 } }
+pub fn int_of(e: &Eval, v: u64) -> Num {
+    if what(&e,v) != V_INT { return sg_number::unknown(); }
+    sg_number::known(sg_number::joined(part(&e,v,0),part(&e,v,1)))
+}
+pub fn truth(e: &mut Eval, yes: bool) -> u64 uses alloc {
+    let x = if yes { YES } else { NO };
+    let xs = [x];
+    make(&mut e,V_TRUTH,&xs)
+}
+// NO, YES, or 0 when it is not known.
+pub fn truth_of(e: &Eval, v: u64) -> u64 { if what(&e,v) == V_TRUTH { part(&e,v,0) } else { 0 } }
+
+fn raw(k: u64, i: usize) -> bool { k == V_INT || k == V_TRUTH || (k == V_LIST || k == V_CASE) && i == 0 || k == V_REC && i % 2 == 0 }
+pub fn same(e: &Eval, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    let k = what(&e,a);
+    if k != what(&e,b) || size(&e,a) != size(&e,b) { return false; }
+    for i in 0usize..size(&e,a) {
+        let x = part(&e,a,i);
+        let y = part(&e,b,i);
+        if x == y { continue; }
+        if raw(k,i) || !same(&e,x,y) { return false; }
+    }
+    true
+}
+
+// The value of a field, or 0.
+pub fn field(e: &Eval, v: u64, label: u64) -> u64 {
+    if what(&e,v) != V_REC { return 0; }
+    let mut i = 0usize;
+    while i < size(&e,v) { if part(&e,v,i) == label { return part(&e,v,i+1); } i += 2; }
+    0
+}
+
+// ---- Binders -----------------------------------------------------------------
+
+pub fn value_of(e: &Eval, id: u64) -> u64 { if (id as usize) < e.vals.len() { e.vals[id as usize] } else { 0 } }
+// Give a binder a value and return the one that it had.
+pub fn bind(e: &mut Eval, id: u64, v: u64) -> u64 uses alloc {
+    let i = id as usize;
+    while e.vals.len() <= i { push(&mut e.vals,0); }
+    let was = e.vals[i];
+    e.vals[i] = v;
+    was
+}
+// Forget every value. The binders in `ids` are the only ones that have one,
+// each `step` places apart.
+pub fn reset(e: &mut Eval, ids: &[u64], step: usize) uses alloc {
+    e.top = 2;
+    let mut i = 0usize;
+    while i < ids.len() { let was = bind(&mut e,ids[i],0); i += step; }
+}
+
+// ---- The program -------------------------------------------------------------
+
+fn text_name(p: &Image, id: u64, t: &mut Terms) -> u64 uses alloc {
+    let i = id as usize;
+    name(&p.bytes[p.starts[i]..p.starts[i+1]],&mut t)
+}
+fn named_carrier(p: &Image, label: u64, t: &mut Terms) -> u64 uses alloc {
+    let module = text_name(&p,get(&p,label,QNAME_MODULE),&mut t);
+    let own = text_name(&p,get(&p,label,QNAME_NAME),&mut t);
+    mk2(ob_term::NAMED_C,module,own,&mut t)
+}
+
+// The carrier of a type, or 0 for one without values here.
+fn simple(p: &Image, ty: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = tag(&p,ty);
+    let v = payload(&p,ty);
+    if k == core_ids::TY_UNIT || k == core_ids::TY_MUTEX || k == core_ids::TY_ATOMIC || k == core_ids::TY_TASK { return leaf(ob_term::UNIT_C,&mut t); }
+    if k == core_ids::TY_BOOL { return leaf(ob_term::BOOL_C,&mut t); }
+    if k == core_ids::TY_INT || k == core_ids::TY_BIGINT || k == core_ids::TY_BIGUINT || k == core_ids::TY_MATHINT || k == core_ids::TY_MATHNAT {
+        return leaf(ob_term::INT_C,&mut t);
+    }
+    if k == core_ids::TY_BOX || k == core_ids::TY_SHARED { return simple(&p,v,&mut t); }
+    if k == core_ids::TY_REFINED || k == core_ids::TY_ENUM || k == core_ids::TY_STRUCT {
+        let def = item(&p,get(&p,p.root,PROGRAM_TYPES),v as usize);
+        let body = payload(&p,def);
+        if k == core_ids::TY_REFINED {
+            if tag(&p,def) != TYPEDEF_REFINE { return 0; }
+            return simple(&p,get(&p,body,REFINEDEF_BASE),&mut t);
+        }
+        if tag(&p,def) == TYPEDEF_STRUCT && get(&p,body,STRUCTDEF_ORIGIN) == 0 { return named_carrier(&p,get(&p,body,STRUCTDEF_NAME),&mut t); }
+        if tag(&p,def) == TYPEDEF_ENUM && get(&p,body,ENUMDEF_ORIGIN) == 0 { return named_carrier(&p,get(&p,body,ENUMDEF_NAME),&mut t); }
+        return 0;
+    }
+    let mut head = 0u64;
+    let mut of = v;
+    if k == core_ids::TY_ARRAY { head = ob_term::LIST_C; of = get(&p,v,ARRAYTY_0); }
+    if k == core_ids::TY_SLICE || k == core_ids::TY_SEQ { head = ob_term::LIST_C; }
+    if k == core_ids::TY_OPTION { head = ob_term::OPTION_C; }
+    if k == core_ids::TY_VEC { head = ob_term::VECTOR_C; }
+    if head == 0 { return 0; }
+    let c = simple(&p,of,&mut t);
+    if c == 0 { return 0; }
+    mk1(head,c,&mut t)
+}
+
+fn give_role(e: &mut Eval, id: u64, role: u64) uses alloc {
+    let i = id as usize;
+    while e.roles.len() <= i { push(&mut e.roles,0); }
+    e.roles[i] = role;
+}
+fn helper(e: &mut Eval, text: &[u8], row: u64, variant: u64, i: u64, t: &mut Terms) uses alloc {
+    let role = HELPERS+(e.helpers.len()/3) as u64;
+    push(&mut e.helpers,row);
+    push(&mut e.helpers,variant);
+    push(&mut e.helpers,i);
+    let id = name(&text,&mut t);
+    give_role(&mut e,id,role);
+}
+// `MakotoPkg.m_MODULE.tag_NAME` and `MakotoPkg.m_MODULE.field_NAME_K_I`.
+fn helper_text(p: &Image, label: u64, word: &[u8]) -> Vec<u8> uses alloc {
+    let m = get(&p,label,QNAME_MODULE) as usize;
+    let n = get(&p,label,QNAME_NAME) as usize;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"MakotoPkg.m_");
+    cat(&mut out,&p.bytes[p.starts[m]..p.starts[m+1]]);
+    cat(&mut out,&word);
+    cat(&mut out,&p.bytes[p.starts[n]..p.starts[n+1]]);
+    out
+}
+
+fn add_enum(e: &mut Eval, p: &Image, def: u64, t: &mut Terms) uses alloc {
+    let label = get(&p,def,ENUMDEF_NAME);
+    let variants = get(&p,def,ENUMDEF_VARIANTS);
+    let payloads = get(&p,def,ENUMDEF_PAYLOADS);
+    let n = len(&p,variants);
+    let mut blocks: Vec<u64> = vec_new();
+    let mut cells: Vec<u64> = vec_new();
+    for k in 0usize..n {
+        push(&mut blocks,(e.rows.len()+cells.len()) as u64);
+        push(&mut cells,text_name(&p,item(&p,variants,k),&mut t));
+        let types = if k < len(&p,payloads) { item(&p,payloads,k) } else { 0 };
+        push(&mut cells,len(&p,types) as u64);
+        for i in 0usize..len(&p,types) {
+            let c = simple(&p,item(&p,types,i),&mut t);
+            if c == 0 { return; }
+            push(&mut cells,c);
+        }
+    }
+    for i in 0usize..cells.len() { push(&mut e.rows,cells[i]); }
+    let row = e.rows.len() as u64;
+    let c = named_carrier(&p,label,&mut t);
+    push(&mut e.rows,c);
+    push(&mut e.rows,n as u64);
+    for k in 0usize..n { push(&mut e.rows,blocks[k]); }
+    push(&mut e.enums,row);
+    let tag_name = helper_text(&p,label,b".tag_");
+    helper(&mut e,&tag_name,row,0,0,&mut t);
+    for k in 0usize..n {
+        for i in 0usize..e.rows[(blocks[k] as usize)+1] as usize {
+            let mut text = helper_text(&p,label,b".field_");
+            cat(&mut text,b"_");
+            ob_term::cat_number(&mut text,k as u64);
+            cat(&mut text,b"_");
+            ob_term::cat_number(&mut text,i as u64);
+            helper(&mut e,&text,row,(k as u64)+1,i as u64,&mut t);
+        }
+    }
+}
+
+pub fn evaluator(w: &mut World) -> Eval uses alloc {
+    let mut e = Eval { cells: vec_new(), top: 0, vals: vec_new(), fuel: 0, roles: vec_new(), helpers: vec_new(), enums: vec_new(), rows: vec_new(), elems: 0, cap: 0 };
+    put(&mut e,0);
+    put(&mut e,0);
+    e.elems = name(b"elems",&mut w.t);
+    e.cap = name(b"cap",&mut w.t);
+    let functions = b"decide Makoto.toBool some Option.isSome Option.getD Makoto.Seq.len Makoto.Seq.get Makoto.Seq.update Makoto.Seq.subrange Makoto.Seq.push Makoto.Seq.concat Makoto.V2.cap Int.tdiv Int.tmod Makoto.pow2 Makoto.band Makoto.bor Makoto.bxor List.replicate ";
+    let mut from = 0usize;
+    let mut role = 1u64;
+    for i in 0usize..functions.len() {
+        if functions[i] != 32 { continue; }
+        let id = name(&functions[from..i],&mut w.t);
+        give_role(&mut e,id,role);
+        role += 1;
+        from = i+1;
+    }
+    let types = get(&w.p,w.p.root,PROGRAM_TYPES);
+    for i in 0usize..len(&w.p,types) {
+        let def = item(&w.p,types,i);
+        if tag(&w.p,def) != TYPEDEF_ENUM { continue; }
+        let body = payload(&w.p,def);
+        if get(&w.p,body,ENUMDEF_ORIGIN) != 0 { continue; }
+        add_enum(&mut e,&w.p,body,&mut w.t);
+    }
+    e
+}
+
+// The enum of a carrier in `rows`, or 0.
+pub fn enum_of(e: &Eval, c: u64) -> u64 {
+    for i in 0usize..e.enums.len() { if e.rows[e.enums[i] as usize] == c { return e.enums[i]; } }
+    0
+}
+pub fn variants(e: &Eval, row: u64) -> usize { e.rows[(row as usize)+1] as usize }
+pub fn variant(e: &Eval, row: u64, k: usize) -> u64 { e.rows[(row as usize)+2+k] }
+pub fn variant_name(e: &Eval, block: u64) -> u64 { e.rows[block as usize] }
+pub fn variant_size(e: &Eval, block: u64) -> usize { e.rows[(block as usize)+1] as usize }
+pub fn variant_carrier(e: &Eval, block: u64, i: usize) -> u64 { e.rows[(block as usize)+2+i] }
+
+// The fields of a record in `d`, or 0.
+pub fn record_of(d: &Definitions, c: u64) -> u64 { ob_datatypes::record(&d.bodies.types,c) }
+pub fn record_size(d: &Definitions, row: u64) -> usize { ob_datatypes::size(&d.bodies.types,row) }
+pub fn record_name(d: &Definitions, row: u64, i: usize) -> u64 { ob_datatypes::at(&d.bodies.types,row,2*i) }
+pub fn record_carrier(d: &Definitions, row: u64, i: usize) -> u64 { ob_datatypes::at(&d.bodies.types,row,2*i+1) }
+
+// What the head of an application or a constant means, or 0.
+pub fn role_of(e: &Eval, t: &Terms, a: u64) -> u64 {
+    let f = if kind(&t,a) == ob_term::APP { arg(&t,a,0) } else { a };
+    if kind(&t,f) != ob_term::CONST { return 0; }
+    let id = arg(&t,f,0) as usize;
+    if id < e.roles.len() { e.roles[id] } else { 0 }
+}
+
+// ---- Terms -------------------------------------------------------------------
+
+// The operand that holds direct subterm `i` in the order of every walk here,
+// or `n`, the number of operands, when there is no such subterm. The head of
+// an application, patterns, carriers and names are no subterms.
+pub fn place(k: u64, n: usize, i: usize) -> usize {
+    let mut at = n;
+    if k == ob_term::APP || k == ob_term::LIST { at = i+1; }
+    if k == ob_term::INFIX && i < 2 { at = i+1; }
+    if k == ob_term::LET && i < 2 { at = i+2; }
+    if k == ob_term::UPDATE && i < 2 { at = 2*i; }
+    if (k == ob_term::NOT || k == ob_term::NEG || k == ob_term::BNOT || k == ob_term::PROJ) && i == 0 { at = 0; }
+    if (k == ob_term::FORALL || k == ob_term::EXISTS) && i == 0 { at = 2; }
+    if k == ob_term::ITE && i < 3 { at = i; }
+    if (k == ob_term::DITE || k == ob_term::CITE) && i < 3 { at = i+1; }
+    if k == ob_term::CDITE && i < 3 { at = i+2; }
+    if k == ob_term::MATCH { at = 2*i; }
+    if k == ob_term::STRUCT { at = 2*i+2; }
+    if at < n { at } else { n }
+}
+pub fn child(t: &Terms, a: u64, i: usize) -> u64 {
+    let n = count(&t,a);
+    let at = place(kind(&t,a),n,i);
+    if at == n { 0 } else { arg(&t,a,at) }
+}
+// The number of subterms with their repetitions.
+pub fn term_size(t: &Terms, a: u64) -> usize {
+    let mut n = 1usize;
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { n += term_size(&t,child(&t,a,i)); i += 1; }
+    n
+}
+pub fn mentions(t: &Terms, a: u64, id: u64) -> bool {
+    if kind(&t,a) == ob_term::VAR { return arg(&t,a,0) == id; }
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { if mentions(&t,child(&t,a,i),id) { return true; } i += 1; }
+    false
+}
+pub fn is_op(t: &Terms, a: u64, op: u64) -> bool { kind(&t,a) == ob_term::INFIX && arg(&t,a,0) == op }
+// The place of the condition of a conditional, or 9.
+fn condition(k: u64) -> usize {
+    if k == ob_term::ITE { return 0; }
+    if k == ob_term::DITE || k == ob_term::CITE { return 1; }
+    if k == ob_term::CDITE { return 2; }
+    9
+}
+pub fn conjuncts(t: &Terms, a: u64, out: &mut Vec<u64>) uses alloc {
+    if !is_op(&t,a,ob_term::AND) { push(&mut out,a); return; }
+    conjuncts(&t,arg(&t,a,1),&mut out);
+    conjuncts(&t,arg(&t,a,2),&mut out);
+}
+// The conditions that a value must meet before the body says anything about it.
+pub fn guards(t: &Terms, a: u64, all: bool, out: &mut Vec<u64>) uses alloc {
+    if all && is_op(&t,a,ob_term::IMP) {
+        conjuncts(&t,arg(&t,a,1),&mut out);
+        guards(&t,arg(&t,a,2),all,&mut out);
+        return;
+    }
+    if !all && is_op(&t,a,ob_term::AND) { conjuncts(&t,a,&mut out); return; }
+    let at = condition(kind(&t,a));
+    if at == 9 { return; }
+    if kind(&t,arg(&t,a,at+2)) != (if all { ob_term::TRUE } else { ob_term::FALSE }) { return; }
+    conjuncts(&t,arg(&t,a,at),&mut out);
+    guards(&t,arg(&t,a,at+1),all,&mut out);
+}
+// The comparison with its sides exchanged.
+pub fn flip(op: u64) -> u64 {
+    if op == ob_term::LE { return ob_term::GE; }
+    if op == ob_term::LT { return ob_term::GT; }
+    if op == ob_term::GE { return ob_term::LE; }
+    if op == ob_term::GT { return ob_term::LT; }
+    op
+}
+
+// ---- Evaluation --------------------------------------------------------------
+
+// The value of a type that Lean calls its default.
+pub fn default_of(e: &mut Eval, d: &Definitions, c: u64, depth: usize, t: &Terms) -> u64 uses alloc {
+    if depth > 24 { return 0; }
+    let k = kind(&t,c);
+    let mut xs: Vec<u64> = vec_new();
+    if k == ob_term::UNIT_C { return make(&mut e,V_UNIT,&xs); }
+    if k == ob_term::BOOL_C || k == ob_term::PROP_C { return truth(&mut e,false); }
+    if k == ob_term::INT_C { return number(&mut e,0); }
+    if k == ob_term::OPTION_C { return make(&mut e,V_OPT,&xs); }
+    if k == ob_term::LIST_C { push(&mut xs,arg(&t,c,0)); return make(&mut e,V_LIST,&xs); }
+    if k == ob_term::VECTOR_C {
+        push(&mut xs,arg(&t,c,0));
+        let list = make(&mut e,V_LIST,&xs);
+        let zero = number(&mut e,0);
+        let fields = [e.elems, list, e.cap, zero];
+        return make(&mut e,V_REC,&fields);
+    }
+    if k != ob_term::NAMED_C { return 0; }
+    let row = enum_of(&e,c);
+    if row != 0 {
+        if variants(&e,row) == 0 { return 0; }
+        let block = variant(&e,row,0);
+        push(&mut xs,variant_name(&e,block));
+        for i in 0usize..variant_size(&e,block) {
+            let of = variant_carrier(&e,block,i);
+            let v = default_of(&mut e,&d,of,depth+1,&t);
+            if v == 0 { return 0; }
+            push(&mut xs,v);
+        }
+        return make(&mut e,V_CASE,&xs);
+    }
+    let fields = record_of(&d,c);
+    if fields == 0 { return 0; }
+    for i in 0usize..record_size(&d,fields) {
+        let v = default_of(&mut e,&d,record_carrier(&d,fields,i),depth+1,&t);
+        if v == 0 { return 0; }
+        push(&mut xs,record_name(&d,fields,i));
+        push(&mut xs,v);
+    }
+    make(&mut e,V_REC,&xs)
+}
+
+fn numeral(e: &mut Eval, t: &Terms, id: u64) -> u64 uses alloc {
+    let i = id as usize;
+    let n = sg_number::parsed(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+    given(&mut e,n)
+}
+
+// Both sides of an operator that needs them.
+fn operate(e: &mut Eval, op: u64, a: u64, b: u64) -> u64 uses alloc {
+    if op == ob_term::EQ || op == ob_term::IFF || op == ob_term::NE {
+        let equal = same(&e,a,b);
+        return truth(&mut e,equal == (op != ob_term::NE));
+    }
+    let m = int_of(&e,a);
+    let n = int_of(&e,b);
+    if !m.good || !n.good { return 0; }
+    let x = m.v;
+    let y = n.v;
+    if op == ob_term::LT { return truth(&mut e,x < y); }
+    if op == ob_term::LE { return truth(&mut e,x <= y); }
+    if op == ob_term::GT { return truth(&mut e,x > y); }
+    if op == ob_term::GE { return truth(&mut e,x >= y); }
+    let mut r = sg_number::unknown();
+    if op == ob_term::ADD { r = sg_number::plus(x,y); }
+    if op == ob_term::SUB { r = sg_number::minus(x,y); }
+    if op == ob_term::MUL { r = sg_number::times(x,y); }
+    if op == ob_term::DIV { r = if y == 0 { sg_number::known(0) } else { sg_number::quotient(x,y) }; }
+    if op == ob_term::MOD { r = if y == 0 { sg_number::known(x) } else { sg_number::rest(x,y) }; }
+    given(&mut e,r)
+}
+
+fn connect(e: &mut Eval, d: &Definitions, op: u64, a: u64, b: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let first = eval(&mut e,&d,a,left,&mut t);
+    let x = truth_of(&e,first);
+    if op == ob_term::IMP && x == NO { return truth(&mut e,true); }
+    if op == ob_term::AND && x == NO { return truth(&mut e,false); }
+    if op == ob_term::OR && x == YES { return truth(&mut e,true); }
+    let second = eval(&mut e,&d,b,left,&mut t);
+    let y = truth_of(&e,second);
+    if op == ob_term::AND && y == NO { return truth(&mut e,false); }
+    if op != ob_term::AND && y == YES { return truth(&mut e,true); }
+    if x != 0 && y != 0 { return truth(&mut e,y == YES); }
+    0
+}
+
+fn conditional(e: &mut Eval, d: &Definitions, a: u64, at: usize, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let h1 = arg(&t,a,at);
+    let test = eval(&mut e,&d,h1,left,&mut t);
+    let c = truth_of(&e,test);
+    if c == YES { let h2 = arg(&t,a,at+1); return eval(&mut e,&d,h2,left,&mut t); }
+    if c == NO { let h3 = arg(&t,a,at+2); return eval(&mut e,&d,h3,left,&mut t); }
+    let h4 = arg(&t,a,at+1);
+    let x = eval(&mut e,&d,h4,left,&mut t);
+    if x == 0 { return 0; }
+    let h5 = arg(&t,a,at+2);
+    let y = eval(&mut e,&d,h5,left,&mut t);
+    if y == 0 || !same(&e,x,y) { return 0; }
+    x
+}
+
+fn within(e: &mut Eval, d: &Definitions, id: u64, v: u64, body: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let was = bind(&mut e,id,v);
+    let out = eval(&mut e,&d,body,left,&mut t);
+    let mine = bind(&mut e,id,was);
+    out
+}
+
+fn matched(e: &mut Eval, d: &Definitions, a: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let h6 = arg(&t,a,0);
+    let v = eval(&mut e,&d,h6,left,&mut t);
+    if v == 0 { return 0; }
+    let k = what(&e,v);
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let p = arg(&t,a,i);
+        let body = arg(&t,a,i+1);
+        let shape = kind(&t,p);
+        i += 2;
+        if shape == ob_term::P_WILD || shape == ob_term::P_NONE && k == V_OPT && size(&e,v) == 0
+            || shape == ob_term::P_CTOR && k == V_CASE && part(&e,v,0) == arg(&t,p,2) { return eval(&mut e,&d,body,left,&mut t); }
+        if shape == ob_term::P_SOME && k == V_OPT && size(&e,v) == 1 {
+            if arg(&t,p,0) == 0 { return eval(&mut e,&d,body,left,&mut t); }
+            let x = part(&e,v,0);
+            let h7 = arg(&t,p,0)-1;
+            return within(&mut e,&d,h7,x,body,left,&mut t);
+        }
+    }
+    0
+}
+
+// The fields of a literal in the order of their declaration, after those
+// that the record does not have.
+fn literal(e: &mut Eval, d: &Definitions, a: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut given: Vec<u64> = vec_new();
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let h8 = arg(&t,a,i+1);
+        let v = eval(&mut e,&d,h8,left,&mut t);
+        if v == 0 { return 0; }
+        push(&mut given,arg(&t,a,i));
+        push(&mut given,v);
+        i += 2;
+    }
+    let row = record_of(&d,arg(&t,a,0));
+    if row == 0 { return make(&mut e,V_REC,&given); }
+    let mut out: Vec<u64> = vec_new();
+    let n = record_size(&d,row);
+    for pass in 0usize..n+1 {
+        let mut j = 0usize;
+        while j < given.len() {
+            let mut at = 0usize;
+            for f in 0usize..n { if at == 0 && record_name(&d,row,f) == given[j] { at = f+1; } }
+            if at == pass { push(&mut out,given[j]); push(&mut out,given[j+1]); }
+            j += 2;
+        }
+    }
+    make(&mut e,V_REC,&out)
+}
+
+fn updated(e: &mut Eval, d: &Definitions, a: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let h9 = arg(&t,a,0);
+    let v = eval(&mut e,&d,h9,left,&mut t);
+    if what(&e,v) != V_REC { return 0; }
+    let h10 = arg(&t,a,2);
+    let x = eval(&mut e,&d,h10,left,&mut t);
+    if x == 0 { return 0; }
+    let mut out: Vec<u64> = vec_new();
+    let mut found = false;
+    let mut i = 0usize;
+    while i < size(&e,v) {
+        let label = part(&e,v,i);
+        let here = !found && label == arg(&t,a,1);
+        push(&mut out,label);
+        push(&mut out,if here { x } else { part(&e,v,i+1) });
+        if here { found = true; }
+        i += 2;
+    }
+    if !found { return 0; }
+    make(&mut e,V_REC,&out)
+}
+
+fn call(e: &mut Eval, d: &Definitions, f: u64, xs: &[u64], left: usize, t: &mut Terms) -> u64 uses alloc {
+    let row = ob_bodies::body(&d.bodies,f);
+    if row == 0 { return 0; }
+    if ob_bodies::arity(&d.bodies,row) != xs.len() { return 0; }
+    let mut was: Vec<u64> = vec_new();
+    for i in 0usize..xs.len() {
+        let before = bind(&mut e,ob_bodies::param(&d.bodies,row,i),xs[i]);
+        push(&mut was,before);
+    }
+    let out = eval(&mut e,&d,ob_bodies::body_term(&d.bodies,row),left,&mut t);
+    let mut i = xs.len();
+    while i > 0 { i -= 1; let mine = bind(&mut e,ob_bodies::param(&d.bodies,row,i),was[i]); }
+    out
+}
+
+pub fn eval(e: &mut Eval, d: &Definitions, a: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    if e.fuel == 0 { return 0; }
+    e.fuel -= 1;
+    if left == 0 { return 0; }
+    let n = left-1;
+    let k = kind(&t,a);
+    let mut xs: Vec<u64> = vec_new();
+    if k == ob_term::VAR { return value_of(&e,arg(&t,a,0)); }
+    if k == ob_term::INT || k == ob_term::NAT { return numeral(&mut e,&t,arg(&t,a,0)); }
+    if k == ob_term::TRUE || k == ob_term::BTRUE { return truth(&mut e,true); }
+    if k == ob_term::FALSE || k == ob_term::BFALSE { return truth(&mut e,false); }
+    if k == ob_term::UNIT { return make(&mut e,V_UNIT,&xs); }
+    if k == ob_term::NONE { return make(&mut e,V_OPT,&xs); }
+    if k == ob_term::CTOR { push(&mut xs,arg(&t,a,2)); return make(&mut e,V_CASE,&xs); }
+    if k == ob_term::SPECFN { return call(&mut e,&d,a,&xs,n,&mut t); }
+    if k == ob_term::NOT || k == ob_term::BNOT {
+        let h11 = arg(&t,a,0);
+        let v = eval(&mut e,&d,h11,n,&mut t);
+        let x = truth_of(&e,v);
+        if x == 0 { return 0; }
+        return truth(&mut e,x == NO);
+    }
+    if k == ob_term::NEG {
+        let h12 = arg(&t,a,0);
+        let v = eval(&mut e,&d,h12,n,&mut t);
+        let x = int_of(&e,v);
+        if !x.good { return 0; }
+        return given(&mut e,sg_number::minus(0,x.v));
+    }
+    if k == ob_term::INFIX {
+        let op = arg(&t,a,0);
+        if op == ob_term::AND || op == ob_term::OR || op == ob_term::IMP { let h13 = arg(&t,a,1); let h14 = arg(&t,a,2); return connect(&mut e,&d,op,h13,h14,n,&mut t); }
+        let h15 = arg(&t,a,1);
+        let x = eval(&mut e,&d,h15,n,&mut t);
+        if x == 0 { return 0; }
+        let h16 = arg(&t,a,2);
+        let y = eval(&mut e,&d,h16,n,&mut t);
+        if y == 0 { return 0; }
+        return operate(&mut e,op,x,y);
+    }
+    if condition(k) != 9 { return conditional(&mut e,&d,a,condition(k),n,&mut t); }
+    if k == ob_term::LET {
+        let h17 = arg(&t,a,2);
+        let v = eval(&mut e,&d,h17,n,&mut t);
+        if v == 0 { return 0; }
+        let h18 = arg(&t,a,0);
+        let h19 = arg(&t,a,3);
+        return within(&mut e,&d,h18,v,h19,n,&mut t);
+    }
+    if k == ob_term::MATCH { return matched(&mut e,&d,a,n,&mut t); }
+    if k == ob_term::PROJ {
+        let h20 = arg(&t,a,0);
+        let v = eval(&mut e,&d,h20,n,&mut t);
+        return field(&e,v,arg(&t,a,1));
+    }
+    if k == ob_term::STRUCT { return literal(&mut e,&d,a,n,&mut t); }
+    if k == ob_term::UPDATE { return updated(&mut e,&d,a,n,&mut t); }
+    if k == ob_term::FORALL || k == ob_term::EXISTS { return quantified(&mut e,&d,a,n,&mut t); }
+    if k != ob_term::LIST && k != ob_term::APP { return 0; }
+    let head = arg(&t,a,0);
+    let constructor = k == ob_term::APP && kind(&t,head) == ob_term::CTOR;
+    if k == ob_term::LIST { push(&mut xs,head); }
+    if constructor { push(&mut xs,arg(&t,head,2)); }
+    for i in 1usize..count(&t,a) {
+        let h21 = arg(&t,a,i);
+        let v = eval(&mut e,&d,h21,n,&mut t);
+        if v == 0 { return 0; }
+        push(&mut xs,v);
+    }
+    if k == ob_term::LIST { return make(&mut e,V_LIST,&xs); }
+    if constructor { return make(&mut e,V_CASE,&xs); }
+    if kind(&t,head) == ob_term::SPECFN { return call(&mut e,&d,head,&xs,n,&mut t); }
+    if kind(&t,head) != ob_term::CONST { return 0; }
+    let role = role_of(&e,&t,head);
+    if role >= HELPERS { return projected(&mut e,&d,role,&xs,&t); }
+    constant(&mut e,&d,role,&xs,&mut t)
+}
+
+// The tag or a payload of an enum value. Another variant than the one of the
+// function gives the default.
+fn projected(e: &mut Eval, d: &Definitions, role: u64, xs: &[u64], t: &Terms) -> u64 uses alloc {
+    if xs.len() != 1 { return 0; }
+    if what(&e,xs[0]) != V_CASE { return 0; }
+    let at = 3*((role-HELPERS) as usize);
+    let row = e.helpers[at];
+    let own = part(&e,xs[0],0);
+    if e.helpers[at+1] == 0 {
+        for k in 0usize..variants(&e,row) { if variant_name(&e,variant(&e,row,k)) == own { return number(&mut e,k as i128); } }
+        return 0;
+    }
+    let block = variant(&e,row,(e.helpers[at+1]-1) as usize);
+    let i = e.helpers[at+2] as usize;
+    if variant_name(&e,block) == own { return if i+1 < size(&e,xs[0]) { part(&e,xs[0],i+1) } else { 0 }; }
+    let c = variant_carrier(&e,block,i);
+    default_of(&mut e,&d,c,0,&t)
+}
+
+fn copied(e: &Eval, v: u64, from: usize, to: usize, out: &mut Vec<u64>) uses alloc { for i in from..to { push(&mut out,part(&e,v,i)); } }
+
+fn bits(e: &mut Eval, role: u64, xs: &[u64]) -> u64 uses alloc {
+    if xs.len() != 4 { return 0; }
+    let w = int_of(&e,xs[0]);
+    let sign = truth_of(&e,xs[1]);
+    let m = int_of(&e,xs[2]);
+    let n = int_of(&e,xs[3]);
+    if !w.good || sign == 0 || !m.good || !n.good { return 0; }
+    if w.v < 0 || w.v > 64 { return 0; }
+    let x = m.v as% u128;
+    let y = n.v as% u128;
+    let mut r = x ^ y;
+    if role == BAND { r = x & y; }
+    if role == BOR { r = x | y; }
+    let modulus = 1u128 << (w.v as u32);
+    r = r & (modulus-1);
+    let v = r as i128;
+    if sign == YES && w.v > 0 && r >= modulus/2 { return number(&mut e,v-(modulus as i128)); }
+    number(&mut e,v)
+}
+
+fn limited(x: i128, lo: i128, hi: i128) -> i128 { if x < lo { return lo; } if x > hi { return hi; } x }
+
+fn constant(e: &mut Eval, d: &Definitions, role: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let n = xs.len();
+    if n == 0 || role == 0 { return 0; }
+    if role == BAND || role == BOR || role == BXOR { return bits(&mut e,role,&xs); }
+    let a = xs[0];
+    let k = what(&e,a);
+    let mut out: Vec<u64> = vec_new();
+    if n == 1 {
+        if role == DECIDE || role == TO_BOOL { return if k == V_TRUTH { a } else { 0 }; }
+        if role == SOME { return make(&mut e,V_OPT,&xs); }
+        if role == IS_SOME { if k != V_OPT { return 0; } let some = size(&e,a) == 1; return truth(&mut e,some); }
+        if role == LEN { if k != V_LIST { return 0; } let m = size(&e,a)-1; return number(&mut e,m as i128); }
+        if role == CAP { return field(&e,a,e.cap); }
+        if role != POW2 { return 0; }
+        let x = int_of(&e,a);
+        if !x.good || x.v >= 120 { return 0; }
+        return number(&mut e,(1u128 << (limited(x.v,0,120) as u32)) as i128);
+    }
+    let b = xs[1];
+    let i = int_of(&e,b);
+    if n == 2 {
+        if role == GET_OR { if k != V_OPT { return 0; } return if size(&e,a) == 1 { part(&e,a,0) } else { b }; }
+        if role == GET {
+            if k != V_LIST || !i.good { return 0; }
+            if i.v >= 0 && i.v < (size(&e,a)-1) as i128 { return part(&e,a,(i.v as usize)+1); }
+            let c = part(&e,a,0);
+            return default_of(&mut e,&d,c,0,&t);
+        }
+        if role == PUSH {
+            if k != V_LIST { return 0; }
+            copied(&e,a,0,size(&e,a),&mut out);
+            push(&mut out,b);
+            return make(&mut e,V_LIST,&out);
+        }
+        if role == CONCAT {
+            if k != V_LIST || what(&e,b) != V_LIST { return 0; }
+            copied(&e,a,0,size(&e,a),&mut out);
+            copied(&e,b,1,size(&e,b),&mut out);
+            return make(&mut e,V_LIST,&out);
+        }
+        let x = int_of(&e,a);
+        if role == TDIV || role == TMOD {
+            if !x.good || !i.good { return 0; }
+            if i.v == 0 { return number(&mut e,if role == TDIV { 0 } else { x.v }); }
+            return given(&mut e,if role == TDIV { sg_number::cut(x.v,i.v) } else { sg_number::cut_rest(x.v,i.v) });
+        }
+        if role != REPLICATE || !x.good || x.v > 2048 { return 0; }
+        let c = carrier_of(&e,b,&mut t);
+        if c == 0 { return 0; }
+        push(&mut out,c);
+        for j in 0usize..limited(x.v,0,2048) as usize { push(&mut out,b); }
+        return make(&mut e,V_LIST,&out);
+    }
+    if n != 3 || k != V_LIST || !i.good { return 0; }
+    let last = (size(&e,a)-1) as i128;
+    if role == UPDATE {
+        copied(&e,a,0,size(&e,a),&mut out);
+        if i.v >= 0 && i.v < last { out[(i.v as usize)+1] = xs[2]; }
+        return make(&mut e,V_LIST,&out);
+    }
+    let j = int_of(&e,xs[2]);
+    if role != SUBRANGE || !j.good { return 0; }
+    let lo = limited(i.v,0,last);
+    let hi = limited(j.v,lo,last);
+    copied(&e,a,0,1,&mut out);
+    copied(&e,a,(lo as usize)+1,(hi as usize)+1,&mut out);
+    make(&mut e,V_LIST,&out)
+}
+
+fn carrier_of(e: &Eval, v: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = what(&e,v);
+    if k == V_INT { return leaf(ob_term::INT_C,&mut t); }
+    if k == V_TRUTH { return leaf(ob_term::BOOL_C,&mut t); }
+    if k == V_UNIT { return leaf(ob_term::UNIT_C,&mut t); }
+    if k == V_LIST { return mk1(ob_term::LIST_C,part(&e,v,0),&mut t); }
+    0
+}
+
+// The bounds that the guards of a quantifier give to its integer.
+struct Interval { low: bool, lo: i128, high: bool, hi: i128 }
+fn at_least(r: &mut Interval, n: i128) { if !r.low || n > r.lo { r.lo = n; } r.low = true; }
+fn at_most(r: &mut Interval, n: i128) { if !r.high || n < r.hi { r.hi = n; } r.high = true; }
+
+fn interval(e: &mut Eval, d: &Definitions, id: u64, list: &[u64], left: usize, t: &mut Terms) -> Interval uses alloc {
+    let mut r = Interval { low: false, lo: 0, high: false, hi: 0 };
+    for i in 0usize..list.len() {
+        let g = list[i];
+        if kind(&t,g) != ob_term::INFIX { continue; }
+        let mut op = arg(&t,g,0);
+        let x = arg(&t,g,1);
+        let y = arg(&t,g,2);
+        let mut bound = 0u64;
+        if kind(&t,x) == ob_term::VAR { if arg(&t,x,0) == id { bound = y; } }
+        if bound == 0 && kind(&t,y) == ob_term::VAR { if arg(&t,y,0) == id { bound = x; op = flip(op); } }
+        if bound == 0 { continue; }
+        if mentions(&t,bound,id) { continue; }
+        let v = eval(&mut e,&d,bound,left,&mut t);
+        let n = int_of(&e,v);
+        if !n.good { continue; }
+        if op == ob_term::LE { at_most(&mut r,n.v); }
+        if op == ob_term::LT { at_most(&mut r,n.v -% 1); }
+        if op == ob_term::GE { at_least(&mut r,n.v); }
+        if op == ob_term::GT { at_least(&mut r,n.v +% 1); }
+        if op == ob_term::EQ { at_least(&mut r,n.v); at_most(&mut r,n.v); }
+    }
+    r
+}
+
+// The values of a binder that `some binder = e` names, when e is known.
+fn payload_of(e: &mut Eval, d: &Definitions, id: u64, list: &[u64], values: &mut Vec<u64>, left: usize, t: &mut Terms) -> bool uses alloc {
+    let mut found = false;
+    for i in 0usize..list.len() {
+        let g = list[i];
+        if !is_op(&t,g,ob_term::EQ) { continue; }
+        for side in 1usize..3 {
+            let other = arg(&t,g,side);
+            let s = arg(&t,g,3-side);
+            if kind(&t,s) != ob_term::APP || role_of(&e,&t,s) != SOME || count(&t,s) != 2 { continue; }
+            let x = arg(&t,s,1);
+            if kind(&t,x) != ob_term::VAR { continue; }
+            if arg(&t,x,0) != id || mentions(&t,other,id) { continue; }
+            let v = eval(&mut e,&d,other,left,&mut t);
+            if what(&e,v) != V_OPT { continue; }
+            while values.len() > 0 { let gone = vec_remove(&mut values,0); }
+            if size(&e,v) == 1 { push(&mut values,part(&e,v,0)); }
+            found = true;
+        }
+    }
+    found
+}
+
+fn quantified(e: &mut Eval, d: &Definitions, a: u64, left: usize, t: &mut Terms) -> u64 uses alloc {
+    let all = kind(&t,a) == ob_term::FORALL;
+    let id = arg(&t,a,0);
+    let c = kind(&t,arg(&t,a,1));
+    let body = arg(&t,a,2);
+    let mut list: Vec<u64> = vec_new();
+    guards(&t,body,all,&mut list);
+    let mut whole = false;
+    let mut values: Vec<u64> = vec_new();
+    if c == ob_term::BOOL_C {
+        push(&mut values,truth(&mut e,false));
+        push(&mut values,truth(&mut e,true));
+        whole = true;
+    }
+    if c == ob_term::INT_C {
+        let r = interval(&mut e,&d,id,&list,left,&mut t);
+        let mut from = r.lo;
+        let mut n = 0i128;
+        if r.low && r.high {
+            let far = sg_number::minus(r.hi,r.lo);
+            if r.hi < r.lo { whole = true; } else if far.good && far.v <= 300 { whole = true; n = far.v+1; }
+        }
+        if !whole { n = 6; if !r.low { from = -3; } }
+        for i in 0usize..n as usize { push(&mut values,number(&mut e,from +% (i as i128))); }
+        if !whole && r.high { push(&mut values,number(&mut e,r.hi)); }
+    }
+    if !whole { whole = payload_of(&mut e,&d,id,&list,&mut values,left,&mut t); }
+    for i in 0usize..values.len() {
+        let out = within(&mut e,&d,id,values[i],body,left,&mut t);
+        let x = truth_of(&e,out);
+        if x == 0 { whole = false; }
+        else if (x == YES) != all { return truth(&mut e,!all); }
+    }
+    if !whole { return 0; }
+    truth(&mut e,all)
+}

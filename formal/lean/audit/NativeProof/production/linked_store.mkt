@@ -1,0 +1,269 @@
+// The statements that the obligation generator writes for a linked package.
+//   linked_store package CORE DIR   write Defs.lean, inventory.tsv and
+//                                   statements into DIR
+//   linked_store store CORE DIR     write Defs.lean, inventory.tsv and the
+//                                   selected NAME.goal files into DIR
+//   linked_store refused CORE       a store whose `replay` has a changed
+//                                   measure, which must have no equation
+// An inventory row is the identity, the class and the digest of a goal.
+// `statements` holds every statement, each ended by a NUL, and a goal file
+// the digest, a line feed and the statement. `store` counts each selection:
+// a new return site must be added to the independent Lean check first.
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::copy;
+use ob_world::World;
+use ob_world::name_text;
+use std::file_args::path_argument;
+
+const REASON: [u8; 29] = b"unsupported recursive measure";
+const EDGE: [u8; 64] = b"f70705bf9e2681487281b1eceaea82d397642849b9d85e2867d605701b06469c";
+const METHODS: [u8; 59] = b"collections::collections::HashMap<string::String,Vec<u8>>::";
+
+// Identities up to `#`, separated by spaces.
+const LAWS: [u8; 296] = b"insert_commute insert_overwrite remove_commute remove_override remove_absent insert_here insert_unrelated empty_has_no_key other_key_stays_absent remove_new concat_length concat_before concat_after last_after_push prefix_after_push sub_length sub_index same_entry other_entry same_cell other_cell";
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn starts(s: &[u8], prefix: &[u8]) -> bool { s.len() >= prefix.len() && is(&s[0..prefix.len()], &prefix) }
+
+// The first place of `part` from `from` on, or the length of the text.
+fn place(s: &[u8], part: &[u8], from: usize) -> usize { std::bytes::find(&s, &part, from) }
+
+fn holds(s: &[u8], part: &[u8]) -> bool { place(&s, &part, 0) < s.len() }
+
+fn listed(words: &[u8], word: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < words.len() {
+        let mut end = at;
+        while end < words.len() && words[end] != 32 { end += 1; }
+        if end > at && is(&words[at..end], &word) { return true; }
+        at = end + 1;
+    }
+    false
+}
+
+fn complain(what: &[u8], subject: &[u8]) uses io {
+    eprint_bytes(b"linked_store: ");
+    eprint_bytes(&what);
+    if subject.len() > 0 { eprint_bytes(b": "); eprint_bytes(&subject); }
+    eprint_bytes(b"\n");
+}
+
+fn save(directory: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut path = copy(&directory);
+    cat(&mut path, b"/");
+    cat(&mut path, &name);
+    let written = std::fs::write_new(&path, &data);
+    let good = match written { Ok(_) => true, Err(_) => false, };
+    if !good { complain(b"cannot write", &path); return None; }
+    Some(())
+}
+
+// ---- Definitions -----------------------------------------------------------------
+
+fn spec_function(module: &[u8], own: &[u8], w: &mut World) -> u64 uses alloc {
+    let first = ob_term::name(&module, &mut w.t);
+    let second = ob_term::name(&own, &mut w.t);
+    ob_term::mk2(ob_term::SPECFN, first, second, &mut w.t)
+}
+
+// The countdown decision and the equation that follows from it.
+fn decided(w: &mut World, d: &ob_unfold::Definitions, module: &[u8], own: &[u8], admitted: bool) -> Option<()> uses alloc, io {
+    let f = spec_function(&module, &own, &mut w);
+    let why = ob_unfold::recursive_refusal(&d, f, &mut w.t);
+    let counted = ob_unfold::is_countdown(&d, f);
+    if admitted {
+        if why == 0 && counted && ob_unfold::recursive_body(&d, f) != 0 { return Some(()); }
+    } else if why != 0 && !counted && ob_unfold::recursive_body(&d, f) == 0 {
+        let text = name_text(&w, why);
+        if is(&text, &REASON) { return Some(()); }
+    }
+    complain(b"another decision on a recursive function", &own);
+    None
+}
+
+fn definitions(w: &mut World, admitted: bool) -> Option<Vec<u8>> uses alloc, io {
+    let d = ob_unfold::definitions(&mut w)?;
+    decided(&mut w, &d, b"collections", b"include_entries", true)?;
+    decided(&mut w, &d, b"collections", b"chain_valid", true)?;
+    decided(&mut w, &d, b"kvstore", b"replay", admitted)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    let from = place(&defs, b"def m_kvstore.sf_replay ", 0);
+    if from == defs.len() { complain(b"replay has no definition", b""); return None; }
+    let end = place(&defs, b"\n\n", from);
+    let replay = copy(&defs[from..end]);
+    let branch = holds(&replay, b"match hbranch : ");
+    let embedded = holds(&replay, b"refine Makoto.Termination.embedLast");
+    let plain = holds(&replay, b"decreasing_by makoto_decreasing");
+    if branch != admitted || embedded != admitted || plain == admitted { complain(b"another form of replay", b""); return None; }
+    Some(defs)
+}
+
+// ---- Goals -------------------------------------------------------------------------
+
+struct Counts { history: u64, exits: Vec<u8>, sites: u64, lookups: u64, updates: u64, laws: u64, results: u64, examples: u64 }
+
+fn is_history(id: &[u8]) -> bool {
+    starts(&id, b"kvstore::push_node#") || starts(&id, b"kvstore::next_depth#") ||
+        is(&id, b"kvstore::replay#d.termination.1") || is(&id, b"kvstore::replay_one#d.lemma.1") ||
+        is(&id, b"kvstore::rollback_insert#d.lemma.1") || is(&id, b"kvstore::rollback_delete#d.lemma.1")
+}
+
+fn is_law(id: &[u8]) -> bool {
+    let mark = place(&id, b"#", 0);
+    mark < id.len() && starts(&id, b"collections::") && mark > 13 && listed(&LAWS, &id[13..mark])
+}
+
+fn is_method(id: &[u8]) -> bool { starts(&id, &METHODS) }
+
+fn returns(id: &[u8], name: &[u8]) -> bool {
+    is_method(&id) && starts(&id[METHODS.len()..id.len()], &name) && holds(&id, b".postcondition.")
+}
+
+fn is_lookup(id: &[u8]) -> bool {
+    is(&id, b"collections::table_hit#d.lemma.1") || is(&id, b"collections::table_miss#d.lemma.1") || returns(&id, b"try_get_clone#")
+}
+
+fn is_update(id: &[u8]) -> bool {
+    returns(&id, b"try_insert#") || returns(&id, b"remove#") ||
+        starts(&id, b"collections::table_equal#d.lemma.") || starts(&id, b"collections::pushed_table#d.lemma.") ||
+        starts(&id, b"collections::replaced_table#d.lemma.") || starts(&id, b"collections::erase_table#d.lemma.")
+}
+
+fn is_result(id: &[u8], exits: &[u8]) -> bool {
+    if starts(&id, b"kvstore::failed_put#") || starts(&id, b"kvstore::successful_put#") || starts(&id, b"kvstore::delete_result#") { return true; }
+    if starts(&id, b"kvstore::put#s62.precondition.") || starts(&id, b"kvstore::put#s69.assert.") || starts(&id, b"kvstore::put#s71.precondition.") { return true; }
+    if starts(&id, b"kvstore::delete#s43.assert.") || starts(&id, b"kvstore::delete#s52.precondition.") { return true; }
+    let dot = place(&id, b".", 0);
+    dot < id.len() && listed(&exits, &id[0..dot])
+}
+
+fn goal_file(directory: &[u8], name: &[u8], digest: &[u8], text: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut file = copy(&name);
+    cat(&mut file, b".goal");
+    let mut data = copy(b"sha256:");
+    cat(&mut data, &digest);
+    cat(&mut data, b"\n");
+    cat(&mut data, &text);
+    save(&directory, &file, &data)
+}
+
+// Every return of the two writers, each site once.
+fn collect_exits(w: &World, o: &ob_items::Obligations, c: &mut Counts) uses alloc {
+    for k in 0usize..o.list.len() / OB {
+        let id = name_text(&w, o.list[OB * k + OB_ID]);
+        if !starts(&id, b"kvstore::put#") && !starts(&id, b"kvstore::delete#") { continue; }
+        let mark = place(&id, b".postcondition.", 0);
+        if mark == id.len() || listed(&c.exits, &id[0..mark]) { continue; }
+        cat(&mut c.exits, &id[0..mark]);
+        cat(&mut c.exits, b" ");
+        c.sites += 1;
+    }
+}
+
+fn select(c: &mut Counts, directory: &[u8], id: &[u8], digest: &[u8], text: &[u8]) -> Option<()> uses alloc, fs, io {
+    if is_history(&id) {
+        goal_file(&directory, &id[9..id.len()], &digest, &text)?;
+        c.history += 1;
+    }
+    let refined = is(&id, b"kvstore::view#d.refinement.1") || is(&id, b"kvstore::restore#d.refinement.1") ||
+        is(&id, b"kvstore::replay#d.refinement.1") || is(&id, b"kvstore::origin#d.refinement.1");
+    if refined { goal_file(&directory, &id[9..place(&id, b"#", 0)], &digest, &text)?; c.history += 1; }
+    let lookup = is_lookup(&id);
+    let update = is_update(&id);
+    let law = is_law(&id);
+    let sample = starts(&id, b"collections::@example");
+    // Both local modules and all HashMap operations are included, even when a
+    // call or a branch precedes a separately checked return site.
+    let local = starts(&id, b"kvstore::") || starts(&id, b"main::");
+    if !local && !is_method(&id) && !lookup && !update && !law && !sample { return Some(()); }
+    goal_file(&directory, &id, &digest, &text)?;
+    if lookup { c.lookups += 1; }
+    if update { c.updates += 1; }
+    if law { c.laws += 1; }
+    if sample { c.examples += 1; }
+    if is_result(&id, &c.exits) { c.results += 1; }
+    Some(())
+}
+
+fn counted(n: u64, wanted: u64, what: &[u8]) -> Option<()> uses alloc, io {
+    if n == wanted { return Some(()); }
+    let mut line = copy(b"");
+    cat_number(&mut line, n);
+    complain(&what, &line);
+    None
+}
+
+fn goals(w: &mut World, defs: &[u8], store: bool, directory: &[u8]) -> Option<()> uses alloc, fs, io {
+    let o = ob_items::enumerate(&mut w)?;
+    let seal = ob_report::seal(&defs)?;
+    let mut rows: Vec<u8> = vec_new();
+    let mut statements: Vec<u8> = vec_new();
+    let mut c = Counts { history: 0, exits: vec_new(), sites: 0, lookups: 0, updates: 0, laws: 0, results: 0, examples: 0 };
+    if store { collect_exits(&w, &o, &mut c); }
+    let count = o.list.len() / OB;
+    let mut edge = false;
+    for k in 0usize..count {
+        let text = ob_goals::goal_statement(&mut w, &o, k)?;
+        let digest = ob_goals::goal_digest(w.rules, &seal.prelude, &seal.definitions, &text)?;
+        let id = name_text(&w, o.list[OB * k + OB_ID]);
+        cat(&mut rows, &id);
+        cat(&mut rows, b"\t");
+        ob_class::class_name(o.list[OB * k + OB_CLASS], &mut rows);
+        cat(&mut rows, b"\tsha256:");
+        cat(&mut rows, &digest);
+        cat(&mut rows, b"\n");
+        if !store {
+            if holds(&text, b"\0") { complain(b"a statement has a NUL", &id); return None; }
+            cat(&mut statements, &text);
+            cat(&mut statements, b"\0");
+            continue;
+        }
+        // The admission of a definition cannot discharge or replace the
+        // ordinary termination obligation of the recursive edge.
+        if is(&id, b"kvstore::replay#d.termination.1") { edge = is(&digest, &EDGE); }
+        select(&mut c, &directory, &id, &digest, &text)?;
+    }
+    save(&directory, b"Defs.lean", &defs)?;
+    save(&directory, b"inventory.tsv", &rows)?;
+    if !store { return save(&directory, b"statements", &statements); }
+    if !edge { complain(b"another termination obligation of replay", b""); return None; }
+    counted(count as u64, 2031, b"another number of obligations")?;
+    // 16 parts of the history and four refinements.
+    counted(c.history, 20, b"another number of history goals")?;
+    counted(c.sites, 13, b"another number of return sites")?;
+    counted(c.lookups, 4, b"another number of lookups")?;
+    counted(c.updates, 16, b"another number of updates")?;
+    counted(c.laws, 49, b"another number of laws")?;
+    counted(c.results, 92, b"another number of results")?;
+    counted(c.examples, 42, b"another number of examples")
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let data = match std::file_snapshot::read(&path, 268435456) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+    let mut w = ob_world::load(&data, 2)?;
+    ob_contract::check(&mut w)?;
+    if is(&mode, b"refused") { let changed = definitions(&mut w, false)?; return Some(()); }
+    let directory = path_argument(3)?;
+    if is(&mode, b"store") {
+        let defs = definitions(&mut w, true)?;
+        return goals(&mut w, &defs, true, &directory);
+    }
+    if !is(&mode, b"package") { return None; }
+    let defs = ob_defs::defs_text(&mut w)?;
+    goals(&mut w, &defs, false, &directory)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let done = run();
+    match done {
+        Some(_) => 0,
+        None => { complain(b"no statements", b""); 1 },
+    }
+}

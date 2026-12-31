@@ -1,0 +1,149 @@
+// makoto-lint: run Harae over a program that the front end already checked.
+//
+//   makoto-lint [--deny-division] [--message-format human|json] CORE ROOT ...
+//
+// CORE holds the canonical JSON of the linked program, as `makotoc emit-core`
+// prints it. Its `files` are looked up in each ROOT in turn, the package first
+// and then its dependencies, and a file found in none is an error. The
+// messages are those of `kamotsu lint`, which also exits with 1 when there is
+// any finding. The status is 2 when nothing could be checked.
+use diag::Diagnostics;
+use diag::Sources;
+use image::Image;
+use std::byte_index::compare;
+use std::file_args::path_argument;
+use core_types::put;
+
+const LARGEST: usize = 1073741824;
+
+fn has_argument(i: usize) -> bool uses env {
+    let mut probe = [0u8; 1];
+    os_arg(i, &mut probe) != -2
+}
+
+fn refuse(message: &[u8], about: &[u8]) -> u8 uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"makoto-lint: ");
+    put(&mut out, &message);
+    put(&mut out, &about);
+    put(&mut out, b"\n");
+    eprint_bytes(&out);
+    2
+}
+
+fn usage() -> u8 uses alloc, io {
+    refuse(b"usage: makoto-lint [--deny-division] [--message-format human|json] CORE ROOT ...", b"")
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let word = match path_argument(i) { Some(w) => w, None => { return vec_new(); }, };
+    word
+}
+
+fn contents(path: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let text = match std::file_snapshot::read(&path, LARGEST) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    Some(text)
+}
+
+fn program(path: &[u8]) -> Option<Image> uses alloc, env, fs, io {
+    let text = contents(&path)?;
+    // `emit-core` ends the text with a line feed.
+    let mut end = text.len();
+    if end > 0 && text[end - 1] == 10 { end -= 1; }
+    let schema = image::schema()?;
+    let root = wire::named(&schema, b"Program")?;
+    image::decode(&schema, root, &text[0..end])
+}
+
+// The first of the roots that has the file decides.
+fn load(files: &mut Sources, name: &[u8], first: usize) -> bool uses alloc, env, fs, io {
+    let mut at = first;
+    while has_argument(at) {
+        let mut path = argument(at);
+        put(&mut path, b"/");
+        put(&mut path, &name);
+        at += 1;
+        let found = contents(&path);
+        match found {
+            Some(text) => {
+                let _id = diag::add_source(&mut files, &name, &text);
+                return true;
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+fn show(list: &Diagnostics, files: &Sources, json: bool) uses alloc, io {
+    for i in 0usize..diag::count(&list) {
+        let mut out: Vec<u8> = vec_new();
+        if json {
+            diag::write_json(&mut out, &list, i, &files, b"makoto.kamotsu.message.v0");
+            put(&mut out, b"\n");
+            print_bytes(&out);
+        } else {
+            diag::render(&mut out, &list, i, &files);
+            eprint_bytes(&out);
+        }
+    }
+    let mut last: Vec<u8> = vec_new();
+    if json { put(&mut last, b"{\"component\":\"Harae\",\"kind\":\"status\",\"message\":\""); }
+    else { put(&mut last, b"       Harae  "); }
+    core_types::put_number(diag::count(&list) as u64, &mut last);
+    if json {
+        put(&mut last, b" lints\",\"schema\":\"makoto.kamotsu.message.v0\"}\n");
+        print_bytes(&last);
+    } else {
+        put(&mut last, b" lints\n");
+        eprint_bytes(&last);
+    }
+}
+
+// None when the program cannot be read.
+fn run(path: &[u8], first: usize, json: bool, deny_division: bool) -> Option<u8> uses alloc, env, fs, io {
+    let core = program(&path)?;
+    let mut files = diag::sources();
+    let names = image::get(&core, core.root, core_ids::PROGRAM_FILES);
+    for k in 0usize..image::len(&core, names) {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&core, image::item(&core, names, k), &mut name);
+        if !load(&mut files, &name, first) { return Some(refuse(b"no such source file in any root: ", &name)); }
+    }
+    let mut list = diag::diagnostics();
+    lint::lint(&core, &files, deny_division, &mut list);
+    show(&list, &files, json);
+    if diag::count(&list) == 0 { Some(0) } else { Some(1) }
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut json = false;
+    let mut deny_division = false;
+    let mut i = 1usize;
+    let mut options = true;
+    while options {
+        let word = argument(i);
+        if compare(&word, b"--deny-division") == 0 {
+            deny_division = true;
+            i += 1;
+        } else if compare(&word, b"--message-format") == 0 {
+            let form = argument(i + 1);
+            if compare(&form, b"json") == 0 { json = true; }
+            else if compare(&form, b"human") == 0 { json = false; }
+            else { return usage(); }
+            i += 2;
+        } else {
+            if word.len() == 0 || word[0] == 45 { return usage(); }
+            options = false;
+        }
+    }
+    if !has_argument(i + 1) { return usage(); }
+    let path = argument(i);
+    match run(&path, i + 1, json, deny_division) {
+        Some(status) => status,
+        None => refuse(b"not a readable Core program: ", &path),
+    }
+}

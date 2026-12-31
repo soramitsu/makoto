@@ -1,0 +1,210 @@
+use program::Step;
+
+const WORK: usize = 16777216;
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+#[test]
+fn a_malformed_or_unrequested_trace_stops_the_session() uses alloc {
+    let widths = [32usize];
+    let rows = [123u64,127];
+    let labels = [0u64;2];
+    let orders = [1u8,3,2,4];
+    let mut row = [0u64];
+    let mut code: Vec<Step> = vec_new();
+    for i in 0usize..2 {
+        let mut s = checked::feedback(&widths,&rows,&labels,8,0,WORK,&widths[0..0],&widths[0..0],65536);
+        assert checked::next(&mut s,&mut row) == bank::OPEN;
+        if i == 0 {
+            assert !checked::answer(&mut s,0);
+            assert equal(&s.error,b"expected a comparison teacher response");
+        } else {
+            assert !checked::answer_orders(&mut s,0,&orders);
+            assert equal(&s.error,b"invalid comparison ordering");
+        }
+        assert checked::next(&mut s,&mut row) == bank::INVALID;
+        assert s.stats.queries == 1 && !checked::publish(&s,&mut code);
+    }
+    let mut plain = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                  checked::AUTO,&widths[0..0]);
+    assert checked::next(&mut plain,&mut row) == bank::OPEN;
+    assert !checked::answer_orders(&mut plain,0,&orders[0..3]);
+    assert equal(&plain.error,b"unexpected comparison teacher response");
+    assert checked::next(&mut plain,&mut row) == bank::INVALID;
+    assert plain.stats.queries == 1 && !checked::publish(&plain,&mut code);
+}
+
+#[test]
+fn exhaustive_requests_and_bad_teacher_answers_fail_closed() uses alloc {
+    let rows = [2u64,3];
+    let widths = [32usize,8];
+    let mut row = [0u64;1];
+    let mut code: Vec<Step> = vec_new();
+    let mut wide = checked::start(&widths[0..1],&rows,&rows,8,0,WORK,&widths[0..0],
+                                  checked::EXHAUSTIVE,&widths[0..0]);
+    assert checked::next(&mut wide,&mut row) == bank::INVALID;
+    assert equal(&wide.error,b"exhaustive counterexamples require at most 16 input bits");
+    assert wide.stats.queries == 0 && wide.stats.selected == 0 && wide.stats.work == 0;
+    assert wide.coverage.checked == 0 && wide.coverage.queries == 0 && !wide.coverage.exhaustive;
+    assert !checked::publish(&wide,&mut code);
+
+    for i in 0usize..2 {
+        let mut s = checked::start(&widths[1..2],&rows,&rows,8,0,WORK,&widths[0..0],
+                                   checked::AUTO,&widths[0..0]);
+        let mut calls = 0usize;
+        while true {
+            assert checked::next(&mut s,&mut row) == bank::OPEN && calls < 256;
+            calls += 1;
+            if row[0] == 13 { break; }
+            assert checked::answer(&mut s,row[0]);
+        }
+        assert !checked::publish(&s,&mut code);
+        if i == 0 {
+            assert checked::reject(&mut s,b"failed probe");
+            assert equal(&s.error,b"failed probe");
+        } else {
+            assert !checked::answer(&mut s,256);
+            assert equal(&s.error,b"counterexample exceeded the result type");
+        }
+        assert checked::next(&mut s,&mut row) == bank::INVALID && !checked::answer(&mut s,13);
+        assert !s.coverage.exhaustive && s.coverage.queries > 0 && s.coverage.checked == 0;
+        assert s.stats.queries == calls && s.stats.selected == 0;
+        assert !checked::publish(&s,&mut code) && code.len() == 0;
+    }
+}
+
+#[test]
+fn absent_option_payloads_have_one_canonical_teacher_answer() uses alloc {
+    let widths = [1usize,8];
+    let options = [0usize,2];
+    let rows = [0u64,0, 1,12, 1,1];
+    let labels = [0u64,12,1];
+    let mut s = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                               checked::EXHAUSTIVE,&options);
+    let mut seen = [false;256];
+    seen[12] = true;
+    seen[1] = true;
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && row[0] == 1 && row[1] < 256;
+        assert !seen[row[1] as usize];
+        seen[row[1] as usize] = true;
+        calls += 1;
+        assert checked::answer(&mut s,row[1]);
+    }
+    assert s.coverage.checked == 257 && s.coverage.exhaustive && s.coverage.found == 0;
+    assert s.stats.queries == 254 && calls == 254;
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code) && !checked::publish(&s,&mut code);
+    assert program::predict(&code,&rows[0..2]) == 0;
+    for i in 0usize..256 {
+        row[0] = 1;
+        row[1] = i as u64;
+        assert seen[i] && program::predict(&code,&row) == i as u128;
+    }
+    let bad = [2usize,4, 0,1, 1,2];
+    for i in 0usize..3 {
+        let mut invalid = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                         checked::AUTO,&bad[2*i..2*i+2]);
+        assert checked::next(&mut invalid,&mut row) == bank::INVALID;
+        assert equal(&invalid.error,b"invalid optional input layout") && invalid.stats.queries == 0;
+    }
+}
+
+#[test]
+fn invalid_observations_and_unanswered_requests_cannot_publish_a_fit() uses alloc {
+    let widths = [1usize,8];
+    let rows = [0u64,9, 1,1];
+    let labels = [0u64,1];
+    let options = [0usize,2];
+    let mut row = [0u64;2];
+    let mut invalid = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                     checked::AUTO,&options);
+    assert checked::next(&mut invalid,&mut row) == bank::INVALID;
+    assert equal(&invalid.error,b"invalid or unpadded input record") && invalid.stats.queries == 0;
+    let same = [12u64;2];
+    let mut conflict = checked::start(&widths[1..2],&same,&labels,8,0,WORK,&widths[0..0],
+                                      checked::AUTO,&widths[0..0]);
+    assert checked::next(&mut conflict,&mut row[0..1]) == bank::INVALID;
+    assert equal(&conflict.error,b"inconsistent whole-value observations") && conflict.stats.queries == 0;
+    let mut pending = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                     checked::BOUNDARY,&widths[0..0]);
+    assert !checked::answer(&mut pending,0) && !checked::reject(&mut pending,b"unexpected");
+    assert checked::next(&mut pending,&mut row) == bank::OPEN;
+    assert checked::next(&mut pending,&mut row) == bank::INVALID;
+    assert pending.stats.queries == 1 && !checked::answer(&mut pending,0);
+    let mut code: Vec<Step> = vec_new();
+    assert !checked::publish(&pending,&mut code);
+}
+
+#[test]
+fn failed_wide_probes_do_not_publish_a_partial_grid() uses alloc {
+    let widths = [32usize];
+    let rows = [2u64,3];
+    let policies = [checked::BOUNDARY,checked::AUTO];
+    for i in 0usize..2 {
+        let mut s = checked::start(&widths,&rows,&rows,32,0,WORK,&widths[0..0],
+                                   policies[i],&widths[0..0]);
+        let mut row = [0u64;1];
+        let mut calls = 0usize;
+        while true {
+            assert checked::next(&mut s,&mut row) == bank::OPEN && calls < 65536;
+            calls += 1;
+            if (i == 0 && s.coverage.queries == 23) || (i == 1 && row[0] == 12345) {
+                assert checked::reject(&mut s,b"stop");
+                break;
+            }
+            assert checked::answer(&mut s,row[0]);
+        }
+        assert checked::next(&mut s,&mut row) == bank::INVALID && equal(&s.error,b"stop");
+        assert s.stats.queries == calls && s.stats.selected == 0 && s.coverage.grid_side == 0;
+        assert s.coverage.checked == 0 && !s.coverage.exhaustive;
+        if i == 1 { assert s.coverage.queries > 12000; }
+        let mut code: Vec<Step> = vec_new();
+        assert !checked::publish(&s,&mut code);
+    }
+}
+
+#[test]
+fn the_fifth_exception_requires_a_refit_even_with_a_complete_grid() uses alloc {
+    let widths = [8usize];
+    let rows = [2u64,3];
+    let labels = [0u64;2];
+    for points in 4usize..6 {
+        let mut s = checked::start(&widths,&rows,&labels,8,0,1,&widths[0..0],
+                                   checked::AUTO,&widths[0..0]);
+        let mut row = [0u64;1];
+        let mut code: Vec<Step> = vec_new();
+        let mut calls = 0usize;
+        while true {
+            let status = checked::next(&mut s,&mut row);
+            if status != bank::OPEN {
+                if points == 4 {
+                    assert status == bank::FOUND && checked::publish(&s,&mut code);
+                    assert s.coverage.corrections == points && s.coverage.refits == 0;
+                    for x in 0usize..256 {
+                        row[0] = x as u64;
+                        let expected = if x >= 100 && x < 104 { 1u128 } else { 0u128 };
+                        assert program::predict(&code,&row) == expected;
+                    }
+                } else {
+                    assert status == bank::WORK && !checked::publish(&s,&mut code);
+                    assert s.coverage.corrections == 0 && s.coverage.refits == 1;
+                }
+                break;
+            }
+            calls += 1;
+            let label = if row[0] >= 100 && row[0] < (100+points) as u64 { 1u64 } else { 0u64 };
+            assert checked::answer(&mut s,label);
+        }
+        assert calls == 254 && s.stats.queries == calls && s.stats.work == 1;
+        assert s.coverage.checked == 256 && s.coverage.exhaustive && s.coverage.found == points;
+    }
+}

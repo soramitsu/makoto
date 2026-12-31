@@ -1,0 +1,274 @@
+// Compare discovery policies on the same teachers. All policies begin
+// with a fresh cache. Keep the panel and the reference out of fitting.
+mod program;
+mod costs;
+mod grammar;
+mod bank;
+mod search;
+mod fixtures;
+mod schedule;
+mod interventions;
+mod corpus;
+mod pairs;
+mod wide;
+mod comparisons;
+mod queries;
+mod probes;
+mod hints;
+mod exploration;
+mod explore;
+mod patches;
+mod opaque;
+mod guards;
+mod ordered;
+mod feedback;
+mod refit;
+mod cuts;
+mod bit_spacing;
+mod bit_coarse;
+mod bit_detail;
+mod bit_axis;
+mod bit_probe;
+mod bit_state;
+mod bit_refine;
+mod bit_sweep;
+mod bit;
+mod counterexamples;
+mod archive;
+mod sweeps;
+
+use pairs::Pair;
+use program::Step;
+use counterexamples::Trial;
+
+fn field(value: usize) uses io {
+    print_str(",");
+    print_uint(value as u64);
+}
+
+fn name(mode: usize) uses io {
+    if mode == counterexamples::OFF { print_str(",off"); }
+    else if mode == counterexamples::BOUNDARY { print_str(",boundary"); }
+    else if mode == counterexamples::AUTO { print_str(",auto"); }
+    else if mode == counterexamples::GUIDED { print_str(",guided"); }
+    else if mode == counterexamples::OPAQUE { print_str(",opaque"); }
+    else if mode == counterexamples::DOUBLE { print_str(",opaque2x"); }
+    else if mode == counterexamples::UNRELATED { print_str(",unrelated"); }
+    else if mode == counterexamples::VALUES { print_str(",values"); }
+    else if mode == counterexamples::VALUES_DOUBLE { print_str(",values2x"); }
+    else if mode == counterexamples::FEEDBACK { print_str(",feedback"); }
+    else if mode == counterexamples::CONSTANT { print_str(",constant"); }
+    else if mode == counterexamples::ANY_EQUAL { print_str(",any_equal"); }
+    else if mode == counterexamples::FIRST_LESS { print_str(",first_less"); }
+    else { assert mode == counterexamples::BIT; print_str(",bit"); }
+}
+
+fn report(p: Pair, mode: usize, t: &Trial, checks: usize, misses: usize,
+          bits: usize, orders: usize, extra: bool) uses io {
+    if p.kind == 0 { print_str("multi_wide"); }
+    else if p.kind == 1 { print_str("shared"); }
+    else if p.kind == 2 { print_str("mixed"); }
+    else if p.kind == 3 { print_str("multi_tail"); }
+    else if p.kind == 4 { print_str("equal"); }
+    else if p.kind == 5 { print_str("one"); }
+    else if p.kind == 6 { print_str("max"); }
+    else if p.kind == 7 { print_str("interior"); }
+    else if p.kind == 8 { print_str("small_pair"); }
+    else if p.kind == 9 { print_str("wide_pair"); }
+    else if p.kind == 10 { print_str("quarter"); }
+    else if p.kind == 11 { print_str("shift"); }
+    else if p.kind == 12 { print_str("power_pair"); }
+    else if p.kind == 13 { print_str("max_pair"); }
+    else if p.kind == 14 { print_str("threshold"); }
+    else { assert p.kind == 15; print_str("band"); }
+    field(p.width);
+    field(p.seed as usize);
+    name(mode);
+    if misses == 0 { print_str(",exact"); }
+    else if misses <= checks { print_str(",mismatch"); }
+    else { print_str(",exhausted"); }
+    field(checks);
+    if misses <= checks { field(misses); } else { print_str(","); }
+    field(t.stats.queries);
+    field(t.found);
+    field(t.refits);
+    field(t.stats.work);
+    field(t.corrections);
+    field(t.checked);
+    field(t.grid);
+    field(t.guidance);
+    field(t.guided);
+    field(t.guided_found);
+    field(t.opaque);
+    field(t.opaque_found);
+    field(t.ranges);
+    field(t.shifts);
+    field(counterexamples::limit(mode));
+    field(t.values);
+    field(t.value_queries);
+    field(t.value_found);
+    field(t.feedback);
+    field(t.feedback_found);
+    if extra { field(bits); field(orders); }
+    println();
+}
+
+// Check each policy against the wide study's controls independently of
+// the aggregate report. In particular, unrelated IDs must not disclose
+// an arbitrary pair, even when a blind search doubles its budget.
+fn check_wide(kind: usize, mode: usize, t: &Trial, exact: bool, exhausted: bool) {
+    let arbitrary = kind == 9;
+    if mode >= counterexamples::FEEDBACK {
+        assert exact && t.values == 0 && t.value_queries == 0 && t.value_found == 0;
+        if arbitrary { assert t.feedback_found == 1 && t.found == 1 && t.corrections == 1; }
+        return;
+    }
+    if mode >= counterexamples::OPAQUE {
+        if mode == counterexamples::VALUES_DOUBLE || (mode == counterexamples::DOUBLE && !arbitrary) {
+            assert exact;
+        }
+        if arbitrary {
+            if mode == counterexamples::VALUES || mode == counterexamples::VALUES_DOUBLE {
+                assert exact && t.value_found == 1 && t.corrections == 1;
+            } else {
+                assert !exact && !exhausted && t.found == 0 && t.corrections == 0;
+            }
+        }
+        if kind >= 11 {
+            assert exact && t.found > 0;
+            assert t.ranges == if kind >= 14 { 1usize } else { 0usize };
+            assert t.shifts == if kind == 11 { 1usize } else { 0usize };
+        }
+        return;
+    }
+    assert t.opaque == 0 && t.opaque_found == 0 && t.ranges == 0 && t.shifts == 0;
+    if kind > 10 { return; }
+    let expected = mode != counterexamples::OFF && (mode != counterexamples::BOUNDARY || kind <= 6)
+        && (mode != counterexamples::AUTO || !arbitrary);
+    assert exact == expected && !exhausted;
+    if mode == counterexamples::AUTO && kind == 10 { assert t.refits == 1 && t.grid == 0; }
+    if mode == counterexamples::AUTO && (kind == 7 || kind == 8) {
+        assert t.corrections == 1 && t.grid*t.grid <= t.checked;
+    }
+    if mode == counterexamples::GUIDED && arbitrary {
+        assert t.guidance > 0 && t.guided > 0 && t.guided_found == 1 && t.corrections == 1;
+    }
+}
+
+fn compare(p: Pair, mode: usize, table: &[usize], rows: &[u64], panel: &[u64],
+           expected: &[u64], extra: bool) uses alloc, io {
+    let limit = counterexamples::limit(mode);
+    let mut c = queries::checked(p,counterexamples::access(mode),64+limit);
+    let mut t = counterexamples::start();
+    let mut code: Vec<Step> = vec_new();
+    let mut values = [0u64;64];
+    let mut n = 0usize;
+    if counterexamples::vocabulary(mode) {
+        wide::roster(p.width,mode == counterexamples::UNRELATED,&mut values);
+        n = 64;
+    }
+    let status = counterexamples::fit(&mut c,mode,&rows,&table,&values[0..n],&mut t,&mut code);
+    assert t.values == n && t.value_found <= t.value_queries;
+    assert t.stats.queries == c.calls && c.calls <= limit && t.stats.work <= 16777216;
+    assert t.interventions+t.guided+t.opaque+t.value_queries+t.feedback <= c.calls;
+    assert t.guided_found <= t.guided && t.opaque_found <= t.opaque;
+    assert t.feedback_found <= t.feedback;
+    assert t.guided_found+t.opaque_found+t.value_found+t.feedback_found <= t.found;
+    if mode != counterexamples::GUIDED { assert t.guidance == 0 && t.guided == 0; }
+    if mode < counterexamples::FEEDBACK { assert t.feedback == 0; }
+    if mode != counterexamples::FEEDBACK { assert c.orders == 0; }
+    if mode >= counterexamples::CONSTANT { assert c.bits == t.feedback; }
+    else { assert c.bits == 0; }
+    if mode == counterexamples::OFF { assert t.checked == 0; }
+    else { assert t.checked == 64+c.calls; }
+
+    let checks = panel.len()/2;
+    let mut misses = 0usize;
+    if status == bank::FOUND {
+        assert code.len() > 0 && t.stats.selected != 0;
+        misses = match program::mismatches(&code,&panel,2,&expected) {
+            Some(n) => n,
+            None => { assert false; 0usize },
+        };
+    } else {
+        assert (status == bank::WORK || status == bank::SPACE) && code.len() == 0;
+        misses = checks+1;
+    }
+    if p.kind >= 4 { check_wide(p.kind,mode,&t,misses == 0,misses > checks); }
+    report(p,mode,&t,checks,misses,c.bits,c.orders,extra);
+}
+
+fn study(p: Pair, table: &[usize], extra: bool, only_comparisons: bool) uses alloc, io {
+    let mut rows = [0u64;128];
+    pairs::training(&p,&mut rows);
+    let mut panel = [0u64;14400];
+    let n = if p.kind < 4 { pairs::panel(&p,&mut panel) } else { wide::panel(&p,&mut panel) };
+    // Include checks untouched by any search. Compare the executable
+    // graph to both the typed function and the coordinate lookup.
+    let graph = comparisons::build(&p);
+    let mut labels = [0u64;7200];
+    for i in 0usize..n {
+        let x = panel[2*i];
+        let y = panel[2*i+1];
+        let mut trace = 0u64;
+        let answer = comparisons::run(&graph,x,y,&mut trace);
+        labels[i] = pairs::reference(&p,x,y);
+        assert answer == pairs::teacher(&p,x,y) && answer == labels[i];
+    }
+    let end = if extra { counterexamples::BIT+1 } else { counterexamples::FEEDBACK+1 };
+    for mode in 0usize..end {
+        if p.kind < 4 && counterexamples::vocabulary(mode) { continue; }
+        if p.kind >= 4 && mode >= counterexamples::CONSTANT && mode != counterexamples::BIT { continue; }
+        if only_comparisons && mode != counterexamples::FEEDBACK && mode != counterexamples::BIT {
+            continue;
+        }
+        compare(p,mode,&table,&rows,&panel[0..2*n],&labels[0..n],extra);
+    }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: counterexamples [--bit] | --multiple [--bit] | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --random-two | --tight | --tight-stress | --tight-held | ARCHIVE_FLAG\n");
+    return 2;
+}
+
+fn header(extra: bool) uses io {
+    print_str("case,width,seed,mode,status,checks,mismatches,queries,found,refits,work,");
+    print_str("corrections,checked,grid_side,guidance_values,guided_queries,guided_found,");
+    print_str("opaque_queries,opaque_found,range_guards,shift_guards,query_limit,");
+    print_str("probe_values,value_queries,value_found,feedback_queries,feedback_found");
+    if extra { print_str(",feedback_bits,orderings"); }
+    println();
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut arg = [0u8;32];
+    let n = os_arg(1,&mut arg);
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    if n == -2 || (n == 5 && archive::same(&arg[0..5],b"--bit")) {
+        if os_arg(2,&mut arg) != -2 { return usage(); }
+        let bit = n == 5;
+        header(bit);
+        for i in 0usize..96 { study(wide::fixture(i),&table,bit,false); }
+        return 0;
+    }
+    if n <= 0 || n > arg.len() as i64 { return usage(); }
+    let run = match sweeps::lookup(&arg[0..n as usize]) {
+        Some(r) => r,
+        None => return usage(),
+    };
+    let k = os_arg(2,&mut arg);
+    let extra = run.first != 0 || k != -2;
+    if k != -2 {
+        if run.first != 0 || k != 5 || !archive::same(&arg[0..5],b"--bit")
+            || os_arg(3,&mut arg) != -2 { return usage(); }
+    }
+    header(extra);
+    // All focused replays, the original suite and the separated
+    // two-guard controls include every policy.
+    let only_comparisons = run.count == 0 && run.first != 0 && run.first != 8000;
+    let mut set: Vec<Pair> = vec_new();
+    sweeps::teachers(run,&mut set);
+    for i in 0usize..set.len() { study(set[i],&table,extra,only_comparisons); }
+    0
+}

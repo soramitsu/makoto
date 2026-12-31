@@ -1,0 +1,1077 @@
+// Search for models of known functions and print every trial, for a
+// comparison with an independent implementation.
+//
+//   study SEED COUNT
+//
+// Each case starts with its question: FAMILY OBJECTIVE ERROR INPUTS ROWS LOW
+// HIGH, the range of each input, then the rows. A line for each trial
+// follows, then the order of the usable ones. The tests below hold results
+// that were published for the first version of these fitters.
+mod heap;
+mod real;
+mod fit;
+mod network;
+mod model;
+mod tree;
+mod bounded;
+mod boosted;
+mod write;
+mod search;
+mod distinct;
+mod ordered;
+mod ordered_tests;
+mod parameters;
+mod parameter_tests;
+use model::Models;
+use model::bits;
+use model::signed;
+use search::Config;
+use search::Trial;
+use write::Box;
+
+fn next(seed: &mut [u64]) -> u64 {
+    seed[0] = seed[0] +% 0x9e3779b97f4a7c15;
+    distinct::scrambled(seed[0])
+}
+
+fn below(seed: &mut [u64], n: u64) -> i64 { (next(&mut seed) % n) as i64 }
+
+fn larger(a: i64, b: i64) -> i64 { if a < b { b } else { a } }
+fn size(a: i64) -> i64 { if a < 0 { -a } else { a } }
+
+// One of ten kinds of functions of a row.
+fn truth(kind: usize, w: &[i64], x: &[i64]) -> i64 {
+    let n = x.len();
+    let a = x[0];
+    let b = x[n - 1];
+    if kind == 0 { return w[0]; }
+    if kind == 1 {
+        let mut sum = w[0];
+        for j in 0usize..n { sum += w[j + 1] * x[j]; }
+        return sum / 3;
+    }
+    if kind == 2 { return size(a - b) + w[1]; }
+    if kind == 3 {
+        let mut most = x[0];
+        for j in 0usize..n { most = larger(most, x[j]); }
+        return most;
+    }
+    if kind == 4 { return if a < w[0] { w[1] } else if b < w[2] { w[3] } else { w[4] }; }
+    if kind == 5 { return size(size(a) - 60) + b / 2; }
+    if kind == 6 { return a * a / 97 - b; }
+    if kind == 7 {
+        let mut count = 0i64;
+        for j in 0usize..n { if x[j] >= w[j] { count += w[j + 1]; } }
+        return count;
+    }
+    if kind == 8 { return if (a > 20) == (b > 5) { 40 } else { 7 }; }
+    // Nothing explains these.
+    (size(a * 73 + b * 41 + w[2]) % 17) - 3
+}
+
+fn show(values: &[i64]) uses io {
+    for i in 0usize..values.len() { print_str(" "); print_int(values[i]); }
+}
+
+fn trial(t: &Trial, m: &[u64]) uses io {
+    let counts = [t.family as u64, t.capacity as u64, t.limit as u64, t.refit as u64, t.outcome as u64, if t.validated { 1u64 } else { 0u64 },
+        t.before_most, t.before_total, t.before_exact as u64, t.most, t.total, t.exact as u64, t.cost as u64, t.size as u64];
+    for i in 0usize..14 { print_uint(counts[i]); print_str(" "); }
+    print_str("|");
+    for i in 0usize..m.len() { print_str(" "); print_int(signed(m[i])); }
+    print_str("\n");
+}
+
+fn study(seed: &mut [u64], number: usize) uses io, alloc {
+    let family = number % 9;
+    let mut d = 1 + (below(&mut seed, 4) as usize);
+    let mut lows = [0i64; 16];
+    let mut highs = [0i64; 16];
+    for j in 0usize..d {
+        let kind = below(&mut seed, 4);
+        if kind == 0 { highs[j] = 1; }
+        else if kind == 1 { lows[j] = -128; highs[j] = 127; }
+        else { highs[j] = 255; }
+    }
+    let mut low = 0i64;
+    let mut high = 255i64;
+    if family == search::SCALE { d = 1; lows[0] = 0; highs[0] = 65535; }
+    else if below(&mut seed, 3) == 0 { low = -32768; high = 32767; }
+    let count = 2 + (below(&mut seed, 90) as usize);
+    let kind = below(&mut seed, 10) as usize;
+    let mut w = [0i64; 8];
+    for j in 0usize..8 { w[j] = below(&mut seed, 41) - 12; }
+    let c = Config { family: family, objective: (number / 9) % 3, error: below(&mut seed, 3) * below(&mut seed, 5) };
+    let scale = 256 + below(&mut seed, 300);
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x, count * d) && vec_try_reserve(&mut y, count);
+    let head = [family as i64, c.objective as i64, c.error, d as i64, count as i64, low, high];
+    print_str("case");
+    show(&head);
+    for j in 0usize..d { print_str(" "); print_int(lows[j]); print_str(" "); print_int(highs[j]); }
+    for i in 0usize..count {
+        let mut row = [0i64; 4];
+        for j in 0usize..d { row[j] = lows[j] + below(&mut seed, (highs[j] - lows[j] + 1) as u64); }
+        let mut v = if family == search::SCALE { row[0] / scale } else { truth(kind, &w, &row[0..d]) };
+        if v < low { v = low; }
+        if v > high { v = high; }
+        for j in 0usize..d { vec_push(&mut x, bits(row[j])); }
+        vec_push(&mut y, bits(v));
+        show(&row[0..d]);
+        print_str(" ");
+        print_int(v);
+    }
+    print_str("\n");
+    let b = Box { count: d, lows: lows, highs: highs, low: low, high: high };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    for k in 0usize..trials.len() {
+        let one = trials[k];
+        trial(&one, &kept.cells[model::first(&kept, k)..kept.ends[k]]);
+    }
+    print_str("order");
+    for k in 0usize..s.ranked.len() { print_str(" "); print_uint(s.ranked[k] as u64); }
+    print_str("\n");
+}
+
+fn whole(text: &[u8]) -> usize {
+    let mut out = 0usize;
+    if text.len() == 0 { return 1000000; }
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return 1000000; }
+        out = out * 10 + ((text[i] - 48) as usize);
+    }
+    out
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let mut from = [0u8; 6];
+    let mut most = [0u8; 6];
+    let mut extra = [0u8; 1];
+    let a = os_arg(1, &mut from);
+    let b = os_arg(2, &mut most);
+    let first = if a > 0 { whole(&from[0..a as usize]) } else { 1000000 };
+    let count = if b > 0 { whole(&most[0..b as usize]) } else { 1000000 };
+    if first == 1000000 || count == 1000000 || os_arg(3, &mut extra) != -2 {
+        eprint_bytes(b"usage: study SEED COUNT\n");
+        return 2;
+    }
+    for i in 0usize..count {
+        let mut seed = [((first + i) as u64) *% 0xd1342543de82ef95];
+        study(&mut seed, first + i);
+    }
+    0
+}
+
+fn same_range(d: usize, least: i64, most: i64, low: i64, high: i64) -> Box {
+    let mut lows = [0i64; 16];
+    let mut highs = [0i64; 16];
+    for j in 0usize..d { lows[j] = least; highs[j] = most; }
+    Box { count: d, lows: lows, highs: highs, low: low, high: high }
+}
+
+fn bytes(d: usize) -> Box { same_range(d, 0, 255, 0, 255) }
+
+fn add(x: &mut Vec<u64>, y: &mut Vec<u64>, row: &[i64], v: i64) uses alloc {
+    assert vec_try_reserve(&mut x, row.len()) && vec_try_reserve(&mut y, 1);
+    for j in 0usize..row.len() { vec_push(&mut x, bits(row[j])); }
+    vec_push(&mut y, bits(v));
+}
+
+fn gives(all: &Models, i: usize, row: &[i64], low: i64, high: i64, v: i64) -> bool {
+    let mut x = [0u64; 16];
+    for j in 0usize..row.len() { x[j] = bits(row[j]); }
+    model::predict(&all.cells[model::first(&all, i)..all.ends[i]], &x[0..row.len()], low, high) == Some(v)
+}
+
+fn fits(all: &Models, i: usize, x: &[u64], y: &[u64], d: usize) -> bool {
+    let one = model::score(&all.cells[model::first(&all, i)..all.ends[i]], &x, &y, d, -9223372036854775807, 9223372036854775807);
+    one.valid && one.exact == y.len()
+}
+
+fn cell(all: &Models, i: usize, at: usize) -> i64 { signed(all.cells[model::first(&all, i) + at]) }
+
+fn equal(a: &Models, i: usize, b: &Models, k: usize) -> bool {
+    model::same(&a.cells[model::first(&a, i)..a.ends[i]], &b.cells[model::first(&b, k)..b.ends[k]])
+}
+
+#[test]
+fn signed_division_and_repeated_inputs() uses alloc {
+    let divisors = [1i64, 3, 17];
+    for k in 0usize..3 {
+        let d = divisors[k];
+        let mut x: Vec<u64> = vec_new();
+        let mut y: Vec<u64> = vec_new();
+        for ii in 0usize..625 {
+            let i = ii as i64;
+            let a = i / 25 - 12;
+            let b = i % 25 - 12;
+            let row = [a, b, a + b, 42];
+            add(&mut x, &mut y, &row, (3 * a + 5 * b + 7) / d);
+        }
+        let mut m: Vec<u64> = vec_new();
+        network::affine(&x, &y, 4, -32768, 32767, &mut m);
+        for ii in 0usize..65536 {
+            let i = ii as i64;
+            let a = i / 256 - 128;
+            let b = i % 256 - 128;
+            let row = [bits(a), bits(b), bits(a + b), 42u64];
+            assert model::predict(&m, &row, -32768, 32767) == Some((3 * a + 5 * b + 7) / d);
+        }
+    }
+}
+
+fn paired(kind: usize, a: i64, b: i64) -> i64 {
+    if kind == 0 { size(a - b) } else if kind == 1 { a + b - larger(a, b) } else { larger(a, b) }
+}
+
+#[test]
+fn one_unit_covers_every_pair_of_bytes() uses alloc {
+    for kind in 0usize..3 {
+        // No row has equal inputs, so the best threshold lies in a gap.
+        let mut x: Vec<u64> = vec_new();
+        let mut y: Vec<u64> = vec_new();
+        for ii in 0usize..19 {
+            let i = ii as i64;
+            for jj in 0usize..26 {
+                let j = jj as i64;
+                let row = [i * 14, 1 + 10 * j];
+                add(&mut x, &mut y, &row, paired(kind, row[0], row[1]));
+            }
+        }
+        let mut path = model::empty();
+        network::shallow(&x, &y, 2, 0, 255, &mut path);
+        assert model::count(&path) == 4 && equal(&path, 0, &path, 1);
+        for ii in 0usize..65536 {
+            let i = ii as i64;
+            let row = [i / 256, i % 256];
+            assert gives(&path, 0, &row, 0, 255, paired(kind, row[0], row[1]));
+        }
+    }
+}
+
+#[test]
+fn close_thresholds_near_the_largest_input() uses alloc {
+    let max = 4294967295i64;
+    let a = [0i64, 1, 99, 4096, 1431655765, 2147483647, 4294967294, 4294967295];
+    let b = [0i64, 2000, 1073741823, 2147483647, 4294967195];
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for i in 0usize..8 {
+        for j in 0usize..5 {
+            let row = [a[i], b[j]];
+            add(&mut x, &mut y, &row, size(a[i] - b[j] - 7));
+        }
+    }
+    let mut path = model::empty();
+    network::shallow(&x, &y, 2, 0, max, &mut path);
+    let c = [0i64, 6, 7, 8, 65, 4294967294, 4294967295];
+    let e = [0i64, 5, 7, 65536, 4294967295];
+    for i in 0usize..7 {
+        for j in 0usize..5 {
+            let v = size(c[i] - e[j] - 7);
+            let row = [c[i], e[j]];
+            assert gives(&path, 0, &row, 0, max, if v > max { max } else { v });
+        }
+    }
+}
+
+fn furthest(m: &[u64]) -> i64 {
+    let mut out = 0i64;
+    for ii in 0usize..52 {
+        let i = ii as i64;
+        let v = 5 * i;
+        let row = [bits(v)];
+        match model::predict(&m, &row, 0, 255) {
+            Some(p) => { out = larger(out, size(p - v * v / 255)); },
+            None => { assert false; },
+        }
+    }
+    out
+}
+
+#[test]
+fn more_units_follow_a_curve_more_closely() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for vv in 0usize..256 {
+        let v = vv as i64; if v % 5 != 0 { let row = [v]; add(&mut x, &mut y, &row, v * v / 255); } }
+    let mut path = model::empty();
+    network::shallow(&x, &y, 1, 0, 255, &mut path);
+    let mut line: Vec<u64> = vec_new();
+    network::affine(&x, &y, 1, 0, 255, &mut line);
+    let one = furthest(&path.cells[0..path.ends[0]]);
+    let eight = furthest(&path.cells[path.ends[2]..path.ends[3]]);
+    assert one < furthest(&line) && eight < one && eight <= 2;
+}
+
+#[test]
+fn equal_rows_need_no_unit() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    let row = [1i64, 2];
+    for i in 0usize..4 { add(&mut x, &mut y, &row, 82); }
+    let mut line: Vec<u64> = vec_new();
+    network::affine(&x, &y, 2, 0, 255, &mut line);
+    let one = [1u64, 2];
+    assert model::predict(&line, &one, 0, 255) == Some(82);
+    let mut path = model::empty();
+    network::shallow(&x, &y, 2, 0, 255, &mut path);
+    for i in 0usize..model::count(&path) { assert model::size(&path, i) == 0; }
+}
+
+// 1,024 random rows of bytes with their largest or smallest value.
+fn extremes(d: usize, smallest: bool, x: &mut Vec<u64>, y: &mut Vec<u64>) uses alloc {
+    let mut state = 42u64;
+    for i in 0usize..1024 {
+        let mut row = [0i64; 8];
+        let mut v = 0i64;
+        for j in 0usize..d {
+            state = state ^ (state <<% 13);
+            state = state ^ (state >> 7);
+            state = state ^ (state <<% 17);
+            row[j] = (state >> 56) as i64;
+            if j == 0 || (row[j] < v) == smallest { v = row[j]; }
+        }
+        add(&mut x, &mut y, &row[0..d], v);
+    }
+}
+
+#[test]
+fn the_largest_of_three_needs_a_second_layer() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    extremes(3, false, &mut x, &mut y);
+    let b = bytes(3);
+    let c = Config { family: search::AUTO, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    let best = s.ranked[0];
+    assert trials[best].family == search::DEEP;
+    for i in 0usize..trials.len() { if trials[i].family == search::RELU { assert trials[i].outcome != search::RANKED; } }
+    // The second unit reads the first, and the output reads the second.
+    assert cell(&kept, best, 0) == model::DEEP && cell(&kept, best, 3) == 2;
+    assert cell(&kept, best, 5 + 4) != 0 && cell(&kept, best, 5 + 5 + 4 + 1 + 3) != 0;
+    let c2 = [0i64, 1, 0, 0, 64, 127, 128, 254, 255];
+    for ii in 0usize..4096 {
+        let i = ii as i64;
+        let p = i / 16;
+        let q = 17 * (i % 16);
+        for j in 0usize..9 {
+            let row = [p, q, if j == 2 { p } else if j == 3 { q } else { c2[j] }];
+            assert gives(&kept, best, &row, 0, 255, larger(larger(p, q), row[2]));
+        }
+    }
+}
+
+fn times(text: &[u8], word: &[u8]) -> usize {
+    let mut out = 0usize;
+    for i in 0usize..text.len() {
+        let mut j = 0usize;
+        while j < word.len() && i + j < text.len() && text[i + j] == word[j] { j += 1; }
+        if j == word.len() { out += 1; }
+    }
+    out
+}
+
+fn written(m: &[u64], b: &Box) -> Option<Vec<u8>> uses alloc {
+    let p = write::plan(&m, &b);
+    if !p.fits { return None; }
+    let names = search::plain(b.count);
+    let mut out = std::byte_writer::writer();
+    write::code(&mut out, &m, &names, &b, &p, b"v");
+    std::byte_writer::finish(out)
+}
+
+fn compares(m: &[u64], b: &Box) -> usize uses alloc {
+    let text = written(&m, &b);
+    match text { Some(t) => times(&t, b"if "), None => 1000 }
+}
+
+#[test]
+fn depth_follows_the_number_of_comparisons() uses alloc {
+    for k in 0usize..3 {
+        let d = 3 + k;
+        let mut x: Vec<u64> = vec_new();
+        let mut y: Vec<u64> = vec_new();
+        extremes(d, k == 0, &mut x, &mut y);
+        let b = bytes(d);
+        let c = Config { family: search::DEEP, objective: search::LATENCY, error: 0 };
+        let mut s = search::start();
+        let mut kept = model::empty();
+        let mut trials: Vec<Trial> = vec_new();
+        search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        let best = s.ranked[0];
+        assert trials[best].capacity == d - 1;
+        assert compares(&kept.cells[model::first(&kept, best)..kept.ends[best]], &b) == d - 1;
+    }
+}
+
+#[test]
+fn a_second_turn_on_a_folded_input() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for ii in 0usize..128 {
+        let i = ii as i64; let row = [i * 2]; add(&mut x, &mut y, &row, size(size(2 * i - 128) - 51)); }
+    let b = bytes(1);
+    let c = Config { family: search::DEEP, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    let best = s.ranked[0];
+    // The bias of the second unit, after the output's and the first unit's.
+    assert cell(&kept, best, 4 + 2 + (cell(&kept, best, 3) as usize) + 2) == 77;
+    for vv in 0usize..256 {
+        let v = vv as i64; let row = [v]; assert gives(&kept, best, &row, 0, 255, size(size(v - 128) - 51)); }
+}
+
+#[test]
+fn later_layers_read_earlier_ones_within_range() uses alloc {
+    // max(0, x), max(0, -x) and their sum, divided by minus three.
+    let folded = [6i64, 1, 3, 3, 0, 0, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, 1, 1];
+    let one = model::listed(&folded);
+    let b = same_range(1, -128, 127, -128, 127);
+    assert model::complete(&one, 1) && write::plan(&one, &b).fits;
+    for vv in 0usize..256 {
+        let v = vv as i64 - 128;
+        let row = [bits(v)];
+        assert model::predict(&one, &row, -128, 127) == Some(-(size(v) / 3));
+    }
+    assert !model::complete(&one[0..17], 1);
+    let mut wide = model::listed(&folded);
+    wide[17] = bits(9223372036854775807);
+    let zero = [0u64];
+    let two = [bits(-2)];
+    assert model::predict(&wide, &zero, -128, 127) == Some(0);
+    assert model::predict(&wide, &two, -128, 127) == None;
+    assert !write::plan(&wide, &b).fits;
+}
+
+#[test]
+fn an_error_limit_needs_fewer_comparisons() uses alloc {
+    let labels = [0i64, 0, 0, 2, 3, 5];
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for i in 0usize..6 { let row = [i as i64]; add(&mut x, &mut y, &row, labels[i]); }
+    let b = bytes(1);
+    let c = Config { family: search::TREE, objective: search::LATENCY, error: 1 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    let best = s.ranked[0];
+    assert trials[best].family == search::ERROR_TREE && trials[best].capacity == 1 && trials[best].most == 1;
+    assert trials[0].family == search::TREE && trials[0].most == 2;
+    let tree = [8i64, 1, 1, 3, 0, 1, 0, 4];
+    let wanted = model::listed(&tree);
+    let at = trials[best].model;
+    assert model::same(&wanted, &kept.cells[model::first(&kept, at)..kept.ends[at]]);
+    let plan = write::plan(&wanted, &b);
+    assert plan.fits && plan.cost == 3;
+    let emitted = written(&kept.cells[model::first(&kept, at)..kept.ends[at]], &b);
+    match emitted {
+        Some(text) => {
+            assert std::bytes::equal(&text, b"\n    let mut vt = 4i64;\n    if x0 <= 3i64 {\n        vt = 1i64;\n    }");
+        },
+        None => { assert false; },
+    }
+    for i in 0usize..256 {
+        let row = [i as u64];
+        let expected = if i <= 3 { 1i64 } else { 4i64 };
+        assert model::predict(&wanted, &row, 0, 255) == Some(expected);
+    }
+}
+
+fn leaves(m: &[u64]) -> usize {
+    let mut out = 0usize;
+    let mut p = model::NODES;
+    while p < m.len() { if m[p] == 0 { out += 1; } p += 2; }
+    out
+}
+
+// Whether one value stays within the error of all labels.
+fn feasible(y: &[i64], from: usize, to: usize, error: i64) -> bool {
+    for vv in 0usize..4 {
+        let v = vv as i64 - 1;
+        let mut near = true;
+        for i in from..to { if size(y[i] - v) > error { near = false; } }
+        if near { return true; }
+    }
+    false
+}
+
+#[test]
+fn no_partition_of_five_rows_has_fewer_leaves() uses alloc {
+    for codecode in 0usize..1024 { let code = (codecode as i64);
+        let mut labels = [0i64; 5];
+        let mut x: Vec<u64> = vec_new();
+        let mut y: Vec<u64> = vec_new();
+        let mut rest = code;
+        for i in 0usize..5 {
+            labels[i] = rest % 4 - 1;
+            rest = rest / 4;
+            let row = [i as i64];
+            add(&mut x, &mut y, &row, labels[i]);
+        }
+        for errorerror in 0usize..3 { let error = (errorerror as i64);
+            // Try every set of cuts.
+            let mut fewest = 6usize;
+            for cuts in 0u32..16 {
+                let mut start = 0usize;
+                let mut count = 1usize;
+                let mut good = true;
+                for end in 1usize..5 {
+                    if (cuts >> ((end - 1) as u32)) % 2 == 1 {
+                        if !feasible(&labels, start, end, error) { good = false; }
+                        start = end;
+                        count += 1;
+                    }
+                }
+                if good && feasible(&labels, start, 5, error) && count < fewest { fewest = count; }
+            }
+            let mut out = model::empty();
+            bounded::fit(&x, &y, 1, error, &mut out);
+            assert leaves(&out.cells) == fewest;
+            assert model::score(&out.cells, &x, &y, 1, -9, 9).most <= (error as u64);
+        }
+    }
+}
+
+#[test]
+fn equal_inputs_stay_together_at_the_ends_of_the_range() uses alloc {
+    let x_cells = [-4i64, 4, 4];
+    let mut x = model::listed(&x_cells);
+    let y_cells = [0i64, 2, 4];
+    let mut y = model::listed(&y_cells);
+    let mut out = model::empty();
+    bounded::fit(&x, &y, 1, 1, &mut out);
+    let a = [-4i64];
+    let b = [4i64];
+    assert gives(&out, 0, &a, -9, 9, 0) && gives(&out, 0, &b, -9, 9, 3);
+    x[0] = 4u64;
+    x[2] = bits(-4);
+    y[0] = 4u64;
+    y[2] = 0u64;
+    bounded::fit(&x, &y, 1, 1, &mut out);
+    assert equal(&out, 0, &out, 1);
+    bounded::fit(&x, &y, 1, 0, &mut out);
+    assert model::size(&out, 2) == 0;
+
+    let low = -2147483648i64;
+    let high = 4294967295i64;
+    let tied = [0u64, 0];
+    let ends_cells = [-2147483648i64, 4294967295];
+    let ends = model::listed(&ends_cells);
+    let mut wide = model::empty();
+    bounded::fit(&tied, &ends, 1, 4294967295, &mut wide);
+    assert leaves(&wide.cells) == 1 && gives(&wide, 0, &a, low, high, 1073741823);
+    bounded::fit(&tied, &ends, 1, 3221225471, &mut wide);
+    assert model::size(&wide, 1) == 0;
+    let other_cells = [4294967295i64, -2147483648];
+    let other = model::listed(&other_cells);
+    bounded::fit(&ends, &other, 1, 0, &mut wide);
+    let below_gap = [1073741823i64];
+    let above_gap = [1073741824i64];
+    assert gives(&wide, 2, &below_gap, low, high, high) && gives(&wide, 2, &above_gap, low, high, low);
+}
+
+#[test]
+fn an_exception_outside_the_first_rows_is_found_again() uses alloc {
+    let order = search::shuffled(4097);
+    let odd = order[4096];
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for i in 0usize..4097 { let row = [i as i64]; add(&mut x, &mut y, &row, if i == odd { 1 } else { 0 }); }
+    let b = same_range(1, 0, 4096, 0, 255);
+    let kinds = [search::TREE + 0, search::ERROR_TREE + 0];
+    for k in 0usize..2 {
+        let c = Config { family: kinds[k], objective: search::LATENCY, error: 0 };
+        let mut s = search::start();
+        let mut kept = model::empty();
+        let mut trials: Vec<Trial> = vec_new();
+        search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        let t = trials[s.ranked[0]];
+        assert t.family == search::ERROR_TREE && t.refit == 4097 && t.exact == 4097;
+        assert t.validated && t.before_exact == s.validation;
+        if k == 1 { assert trials.len() == 1; }
+    }
+}
+
+#[test]
+fn two_levels_find_xor_behind_other_inputs() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for i in 0u32..512 {
+        let mut row = [0i64; 9];
+        for j in 0u32..9 { row[j as usize] = ((i >> j) % 2) as i64; }
+        add(&mut x, &mut y, &row, if row[7] == row[8] { 0 } else { 1 });
+    }
+    let b = bytes(9);
+    let c = Config { family: search::TREE, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    assert s.ranked.len() == 1;
+    let t = trials[s.ranked[0]];
+    assert t.family == search::ERROR_TREE && t.capacity == 2 && t.exact == 512;
+}
+
+#[test]
+fn a_search_beyond_its_limits_gives_nothing() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for ii in 0usize..257 {
+        let i = ii as i64; let row = [i]; add(&mut x, &mut y, &row, i % 2); }
+    let mut out = model::empty();
+    bounded::fit(&x[0..256], &y[0..256], 1, 0, &mut out);
+    assert bounded::depth(&out.cells) == 8;
+    bounded::fit(&x, &y, 1, 0, &mut out);
+    assert model::size(&out, 1) == 0;
+    // No input explains the labels alone. Trying every first cut of the
+    // input that does not matter would take too long.
+    let mut u: Vec<u64> = vec_new();
+    let mut v: Vec<u64> = vec_new();
+    for ii in 0usize..4096 {
+        let i = ii as i64; let row = [i / 4, (i / 2) % 2, i % 2]; add(&mut u, &mut v, &row, if row[1] == row[2] { 0 } else { 1 }); }
+    let mut more = model::empty();
+    bounded::fit(&u, &v, 3, 0, &mut more);
+    assert model::size(&more, 0) == 0;
+    bounded::fit(&u[0..48], &v[0..16], 3, 0, &mut more);
+    assert bounded::depth(&more.cells) == 2;
+}
+
+// Rows of six bits. `kind` is their sum, only the even ones, or products.
+fn bit_rows(kind: usize, x: &mut Vec<u64>, y: &mut Vec<u64>) uses alloc {
+    for ii in 0usize..64 {
+        let i = ii as i64;
+        let r = [i % 2, (i / 2) % 2, (i / 4) % 2, (i / 8) % 2, (i / 16) % 2, i / 32];
+        let sum = r[0] + r[1] + r[2] + r[3] + r[4] + r[5];
+        if kind == 2 { add(&mut x, &mut y, &r, 6 + 2 * r[0] * r[1] - 5 * r[2] * r[3] + 7 * r[4] * r[5]); }
+        else if kind == 0 || sum % 2 == 0 { add(&mut x, &mut y, &r, sum); }
+    }
+}
+
+#[test]
+fn small_corrections_add_up_on_unseen_rows() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    bit_rows(0, &mut x, &mut y);
+    let mut u: Vec<u64> = vec_new();
+    let mut v: Vec<u64> = vec_new();
+    bit_rows(1, &mut u, &mut v);
+    let mut out = model::empty();
+    boosted::fit(&u, &v, 6, 1, &mut out);
+    let trees = [2i64, 4, 6];
+    for i in 0usize..3 {
+        assert cell(&out, i, 2) == trees[i];
+        // A tree of depth one takes six cells.
+        assert model::size(&out, i) == 4 + 6 * (trees[i] as usize);
+        assert fits(&out, i, &x, &y, 6) == (i == 2);
+    }
+}
+
+#[test]
+fn products_of_two_inputs_need_depth_two() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    bit_rows(2, &mut x, &mut y);
+    let mut flat = model::empty();
+    boosted::fit(&x, &y, 6, 1, &mut flat);
+    assert !fits(&flat, 2, &x, &y, 6);
+    let mut out = model::empty();
+    boosted::fit(&x, &y, 6, 2, &mut out);
+    assert !fits(&out, 0, &x, &y, 6) && fits(&out, 1, &x, &y, 6) && equal(&out, 1, &out, 2);
+    assert cell(&out, 1, 2) == 3 && cell(&out, 1, 3) == 6;
+    // Each depth-two tree has one or two split children. A leaf
+    // occupies two cells, a split between leaves occupies six.
+    let mut at = model::first(&out, 1) + model::START;
+    for i in 0usize..3 {
+        assert out.cells[at] != 0;
+        let right = model::skip(&out.cells, at + 2);
+        let end = model::skip(&out.cells, right);
+        let a = right - (at + 2);
+        let b = end - right;
+        assert (a == 2 || a == 6) && (b == 2 || b == 6) && (a == 6 || b == 6);
+        at = end;
+    }
+    assert at == out.ends[1];
+}
+
+#[test]
+fn a_second_tree_revises_the_first() uses alloc {
+    // The inputs are usually equal, so a tree for one alone is off by four.
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    let mut u: Vec<u64> = vec_new();
+    let mut v: Vec<u64> = vec_new();
+    let rows = [0i64, 0, 0, 1, 2, 3, 3, 3];
+    for i in 0usize..8 {
+        let a = rows[i];
+        let b = rows[7 - i];
+        let row = [a / 2, a % 2];
+        let back = [b / 2, b % 2];
+        add(&mut x, &mut y, &row, 12 * row[0] + 8 * row[1] - 3);
+        add(&mut u, &mut v, &back, 12 * back[0] + 8 * back[1] - 3);
+    }
+    let mut out = model::empty();
+    boosted::fit(&x, &y, 2, 1, &mut out);
+    let mut other = model::empty();
+    boosted::fit(&u, &v, 2, 1, &mut other);
+    assert fits(&out, 0, &x, &y, 2) && equal(&out, 0, &other, 0);
+}
+
+#[test]
+fn corrections_reach_both_ends_of_the_range() uses alloc {
+    let low = -2147483648i64;
+    let high = 4294967295i64;
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for i in 0usize..4096 {
+        let row = [if i == 0 { high } else { low }];
+        add(&mut x, &mut y, &row, if i == 0 { low } else { high });
+    }
+    let mut out = model::empty();
+    boosted::fit(&x, &y, 1, 2, &mut out);
+    assert fits(&out, 2, &x, &y, 1) && cell(&out, 2, 2) == 1 && cell(&out, 2, 3) == high;
+    let one = [bits(high)];
+    let from = model::first(&out, 2) + model::START;
+    assert model::leaf(&out.cells, from, &one) == low - high;
+}
+
+#[test]
+fn contradictions_leave_the_middle_value() uses alloc {
+    let x = [0u64, 0, 1, 1];
+    let y_cells = [-5i64, 2, -5, 2];
+    let y = model::listed(&y_cells);
+    let mut out = model::empty();
+    boosted::fit(&x, &y, 1, 2, &mut out);
+    assert cell(&out, 2, 2) == 0 && cell(&out, 2, 3) == -2 && model::size(&out, 2) == 4;
+}
+
+fn divides(x: &[u64], y: &[u64], error: i64, wanted: i64) -> bool uses alloc { search::divisor(&x, &y, error) == wanted }
+
+#[test]
+fn published_divisors() uses alloc {
+    let top = [65535u64];
+    let middle = [200u64];
+    assert divides(&top[0..0], &middle[0..0], 255, 0);
+    assert divides(&top[0..0], &middle, 1, 0) && divides(&top, &middle[0..0], 1, 0);
+    assert divides(&top, &middle, -1, 0) && divides(&top, &top, 255, 0);
+    let wide = [65536u64];
+    assert divides(&wide, &middle, 255, 0);
+    assert divides(&top, &middle, 55, 256) && divides(&top, &middle, 54, 327) && divides(&top, &middle, 0, 327);
+    let zero = [0u64];
+    assert divides(&top, &zero, 0, 0) && divides(&zero, &zero, 255, 256);
+    let one = [1u64];
+    assert divides(&zero, &one, 0, 0);
+    let last = [65534u64, 65535];
+    let bit = [0u64, 1];
+    assert divides(&last, &bit, 0, 65535);
+    let page = [256u64, 256];
+    let back = [1u64, 0];
+    assert divides(&page, &back, 0, 0);
+    let same = [4096u64, 4096, 4096];
+    let eight = [8u64, 16, 8];
+    assert divides(&same[0..2], &eight[0..2], 8, 256) && divides(&same, &eight, 8, 512);
+    // No power of two is close enough, and several divisors are as good.
+    let ends = [65535u64, 65535, 65535];
+    let pair = [200u64, 204, 200];
+    assert divides(&ends[0..2], &pair[0..2], 5, 320) && divides(&ends, &pair, 5, 327);
+}
+
+#[test]
+fn all_channel_values() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x,65536) && vec_try_reserve(&mut y,65536);
+    for i in 0usize..65536 {
+        let v = i as u64;
+        vec_push(&mut x,v);
+        vec_push(&mut y,(v+128)/257);
+    }
+    assert divides(&x,&y,1,256) && divides(&x,&y,0,0);
+}
+
+// Try every divisor.
+fn tried(x: &[u64], y: &[u64], error: i64) -> i64 {
+    let mut best = 0i64;
+    let mut least = 0i64;
+    let mut shift = false;
+    for dd in 0usize..65280 {
+        let d = dd as i64 + 256;
+        let mut total = 0i64;
+        let mut most = 0i64;
+        for i in 0usize..x.len() {
+            let far = size((x[i] as i64) / d - (y[i] as i64));
+            total += far;
+            most = larger(most, far);
+        }
+        let power = d == 256 || d == 512 || d == 1024 || d == 2048 || d == 4096 || d == 8192 || d == 16384 || d == 32768;
+        if most <= error && (best == 0 || (power && !shift) || (power == shift && total < least)) { best = d; least = total; shift = power; }
+    }
+    best
+}
+
+#[test]
+fn divisors_match_a_full_enumeration() uses alloc {
+    let scales = [256u64, 257, 314, 511, 900, 3011, 5500, 22222, 32769, 65535];
+    let errors = [0i64, 1, 7, 255];
+    let mut state = 371u32;
+    for k in 0usize..10 {
+        let scale = scales[k];
+        let mut x = [65535u64; 13];
+        let mut y = [0u64; 13];
+        y[0] = 65535 / scale;
+        for i in 1usize..13 {
+            state = (state *% 1664525) +% 1013904223;
+            x[i] = (state >> 16) as u64;
+            y[i] = x[i] / scale;
+        }
+        for e in 0usize..4 {
+            let expected = tried(&x, &y, errors[e]);
+            assert divides(&x, &y, errors[e], expected);
+            for i in 0usize..6 {
+                let a = x[i];
+                let b = y[i];
+                x[i] = x[12-i];
+                y[i] = y[12-i];
+                x[12-i] = a;
+                y[12-i] = b;
+            }
+            assert divides(&x, &y, errors[e], expected);
+        }
+    }
+}
+
+// Use the same structural check as the package linker before naming inputs.
+fn emits(m: &[u64], b: &Box, expected: &[u8]) -> bool uses alloc {
+    if !model::complete(&m, b.count) { return false; }
+    let text = written(&m, &b);
+    match text { Some(t) => std::bytes::equal(&t, &expected), None => false }
+}
+
+#[test]
+fn code_costs_count_splits_and_sums() uses alloc {
+    let b = bytes(2);
+    // x <= 3 gives 8, else y <= 3 gives 5, else 9.
+    let tree_cells = [8i64, 2, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9];
+    let tree = model::listed(&tree_cells);
+    assert write::plan(&tree, &b).fits && write::plan(&tree, &b).cost == 6;
+    // The last leaf supplies the default. The second split belongs only
+    // to the right branch of the first one.
+    assert emits(&tree, &b, b"\n    let mut vt = 9i64;\n    if x0 <= 3i64 {\n        vt = 8i64;\n    } else {\n        if x1 <= 3i64 {\n            vt = 5i64;\n        }\n    }");
+    let sum_cells = [7i64, 2, 2, 0, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9, 0, -2];
+    let sum = model::listed(&sum_cells);
+    assert write::plan(&sum, &b).fits && write::plan(&sum, &b).cost == 7;
+    assert emits(&sum, &b, b"\n    let mut vt = 0i64;\n    if x0 <= 3i64 {\n        vt += 8i64;\n    } else {\n        if x1 <= 3i64 {\n            vt += 5i64;\n        } else {\n            vt += 9i64;\n        }\n    }\n    vt -= 2i64;");
+    let missing_cells = [8i64, 2, 3, 3, 0, 1, 0, 2];
+    let missing = model::listed(&missing_cells);
+    assert !model::complete(&missing, 2) && model::complete(&tree, 2) && model::complete(&sum, 2);
+    // A complete left subtree cannot hide a missing feature on the right.
+    let nested_cells = [8i64, 2, 1, 3, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9, 3, 3, 0, 1, 0, 2];
+    let nested = model::listed(&nested_cells);
+    assert !model::complete(&nested, 2);
+}
+
+#[test]
+fn only_the_final_sum_stops_at_the_range() uses alloc {
+    let b = bytes(2);
+    let mut all = model::empty();
+    let sum_cells = [7i64, 2, 2, 10, 1, 1, 0, 0, 0, 300, 2, 1, 0, 0, 0, -120];
+    let sum = model::listed(&sum_cells);
+    model::push(&mut all, &sum);
+    let p = [2i64, 2];
+    let q = [0i64, 2];
+    let r = [2i64, 0];
+    assert gives(&all, 0, &p, 0, 255, 190) && gives(&all, 0, &q, 0, 255, 0) && gives(&all, 0, &r, 0, 255, 255);
+    let row = [0u64, 2, 1];
+    assert model::predict(&sum, &row[0..1], 0, 255) == None;
+    assert model::predict(&sum, &row, 0, 255) == None;
+    assert model::predict(&sum, &row[0..2], 1, 0) == None;
+    let plan = write::plan(&sum, &b);
+    assert plan.fits && plan.cost == 12;
+    let text = written(&sum, &b);
+    match text { Some(t) => { assert times(&t, b"if ") == 4; }, None => { assert false; }, }
+    for kk in 0usize..2 {
+        let k = kk as i64;
+        let sign = 1 - 2 * k;
+        let bias = if k == 0 { 9223372036854775807i64 } else { -9223372036854775807 - 1 };
+        let bad_cells = [7i64, 2, 2, bias, 1, 1, 0, 0, 0, sign, 1, 1, 0, 0, 0, -sign];
+        let bad = model::listed(&bad_cells);
+        let row = [2u64, 0];
+        assert model::predict(&bad, &row, 0, 255) == None && !write::plan(&bad, &b).fits;
+    }
+}
+
+#[test]
+fn small_code_prefers_a_sum_of_steps() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for ii in 0usize..256 {
+        let i = ii as i64;
+        let row = [i % 4, (i / 4) % 4, (i / 16) % 4, i / 64];
+        add(&mut x, &mut y, &row, row[0] / 2 + row[1] / 2 + row[2] / 2 + row[3] / 2);
+    }
+    let b = bytes(4);
+    let c = Config { family: search::AUTO, objective: search::SIZE, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    let t = trials[s.ranked[0]];
+    assert t.family == search::BOOSTED && t.exact == 256 && t.validated;
+    let mut tree = false;
+    let mut twice = false;
+    for i in 0usize..trials.len() {
+        let u = trials[i];
+        if u.family == search::TREE && u.outcome == search::RANKED && u.most == 0 && u.size > t.size { tree = true; }
+        if u.family == search::BOOSTED && u.outcome == search::DUPLICATE { twice = true; }
+    }
+    assert tree && twice;
+}
+
+fn refuses_rows(x: &[u64], y: &[u64], b: &Box) uses alloc {
+    let c = Config { family: search::AUTO, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    assert s.training == 0 && s.validation == 0 && s.ranked.len() == 0;
+    assert s.trial_ends.len() == 0 && s.ranked_ends.len() == 0;
+    assert trials.len() == 0 && model::count(&kept) == 0;
+}
+
+#[test]
+fn search_refuses_malformed_rows_before_partitioning() uses alloc {
+    let b = bytes(1);
+    let x = [0u64, 256];
+    let y = [1u64, bits(-1)];
+    refuses_rows(&x[0..0], &y[0..0], &b);
+    refuses_rows(&x[0..0], &y[0..1], &b);
+    refuses_rows(&x[0..1], &y[1..2], &b);
+    refuses_rows(&x[1..2], &x[0..1], &b);
+    let pair = [1u64, 2];
+    let three = [3u64];
+    refuses_rows(&pair, &three, &b);
+    refuses_rows(&pair, &y, &b);
+    refuses_rows(&x, &pair, &b);
+    let reversed = same_range(1, 2, 1, 0, 255);
+    let below = same_range(1, -2147483649, 1, 0, 255);
+    let above = same_range(1, 0, 255, 0, 4294967296);
+    refuses_rows(&x[0..1], &three, &reversed);
+    refuses_rows(&x[0..1], &three, &below);
+    refuses_rows(&x[0..1], &three, &above);
+}
+
+fn same_trial(a: Trial, b: Trial) -> bool {
+    a.family == b.family && a.capacity == b.capacity && a.limit == b.limit && a.refit == b.refit
+        && a.model == b.model && a.outcome == b.outcome && a.validated == b.validated
+        && a.before_most == b.before_most && a.before_total == b.before_total && a.before_exact == b.before_exact
+        && a.most == b.most && a.total == b.total && a.exact == b.exact && a.cost == b.cost && a.size == b.size
+}
+
+#[test]
+fn the_goal_decides_between_a_constant_and_a_step() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for vv in 0usize..256 {
+        let v = vv as i64; let row = [v]; add(&mut x, &mut y, &row, if v < 100 { 5 } else { 7 }); }
+    let b = bytes(1);
+    for goal in 0usize..3 {
+        let c = Config { family: search::AUTO, objective: goal, error: 1 };
+        let mut s = search::start();
+        let mut kept = model::empty();
+        let mut trials: Vec<Trial> = vec_new();
+        search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        let best = s.ranked[0];
+        let t = trials[best];
+        if goal == search::ACCURACY {
+            assert t.exact == 256 && t.validated && s.training + s.validation == 256;
+            let mut tree = false;
+            for i in 0usize..trials.len() {
+                let u = trials[i];
+                if u.family == search::TREE && u.exact == 256 && u.most == 0 { tree = true; }
+            }
+            assert tree;
+        } else { assert cell(&kept, best, 0) == model::CONSTANT && cell(&kept, best, 1) == 6; }
+        if goal == search::LATENCY {
+            let mut again = search::start();
+            let mut models = model::empty();
+            let mut other: Vec<Trial> = vec_new();
+            search::run(&x, &y, &b, &c, &mut again, &mut other, &mut models);
+            assert again.training == s.training && again.validation == s.validation;
+            assert s.ranked.len() == again.ranked.len() && trials.len() == other.len();
+            assert model::count(&kept) == model::count(&models);
+            for i in 0usize..s.ranked.len() { assert s.ranked[i] == again.ranked[i]; }
+            for i in 0usize..trials.len() {
+                assert same_trial(trials[i], other[i]) && equal(&kept, i, &models, i);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tree_holds_any_map_of_bytes() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    for vv in 0usize..256 {
+        let v = vv as i64; let row = [v]; add(&mut x, &mut y, &row, (v * 73 + 41) % 256); }
+    let b = bytes(1);
+    let c = Config { family: search::TREE, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    assert fits(&kept, s.ranked[0], &x, &y, 1);
+
+    let u = [0u64, 0, 0, 1, 1, 0, 1, 1];
+    let v = [0u64, 1, 1, 0];
+    let bit = same_range(2, 0, 1, 0, 1);
+    let first = s.ranked.len();
+    search::run(&u, &v, &bit, &c, &mut s, &mut trials, &mut kept);
+    assert trials[s.ranked[first]].capacity == 2;
+}
+
+#[test]
+fn one_unit_becomes_one_comparison() uses alloc {
+    for kk in 0usize..2 {
+        let k = kk as i64;
+        let sign = 2 * k - 1;
+        let m_cells = [5i64, 2, 1, 1, 0, -sign, sign, 2 * sign, 0, 1, -1];
+        let m = model::listed(&m_cells);
+        let b = if k == 1 { bytes(2) } else { same_range(2, 0, 255, -255, 0) };
+        assert compares(&m, &b) == 1;
+        if sign > 0 {
+            assert emits(&m, &b, b"\n    let mut vt = x1 - x0;\n    if x0 >= x1 { vt = x0 - x1; }");
+        } else {
+            assert emits(&m, &b, b"\n    let mut vt = x0 - x1;\n    if x0 >= x1 { vt = x1 - x0; }");
+        }
+        for ii in 0usize..65536 {
+            let i = ii as i64;
+            let row = [(i / 256) as u64, (i % 256) as u64];
+            assert model::predict(&m, &row, b.low, b.high) == Some(sign * size(i / 256 - i % 256));
+        }
+    }
+    let wide_cells = [5i64, 1, 9223372036854775807, 0, 9223372036854775807, 1];
+    let wide = model::listed(&wide_cells);
+    let one = bytes(1);
+    let x = [0u64, 1, 255, 4];
+    assert model::predict(&wide, &x[0..1], 0, 255) == Some(1i64);
+    assert model::predict(&wide, &x[1..2], 0, 255) == None;
+    assert !write::plan(&wide, &one).fits;
+    // (7x - 20) / 3 leaves the bytes at both ends.
+    let line_cells = [5i64, 1, 3, 0, -20, 7];
+    let line = model::listed(&line_cells);
+    assert model::predict(&line, &x[0..1], 0, 255) == Some(0i64);
+    assert model::predict(&line, &x[2..3], 0, 255) == Some(255i64);
+    assert model::predict(&line, &x[3..4], 0, 255) == Some(2i64);
+    assert compares(&line, &one) == 2;
+    assert emits(&line, &one, b"\n    let mut vt = -20i64 + x0 * 7i64;\n    vt = vt / 3i64;\n    if vt < 0i64 { vt = 0i64; }\n    if vt > 255i64 { vt = 255i64; }");
+}

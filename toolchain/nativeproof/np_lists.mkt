@@ -1,0 +1,309 @@
+// Equality of integer lists. Equal concrete lists get the same integer
+// identity and distinct lists different ones. For every compared pair of
+// equal length that differs, one index stands for a difference. So a
+// concrete counterexample extends to the new formula.
+use np_context::elementwise;
+use np_context::integers;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::set;
+use np_num::lit;
+use np_term::F_CONCAT;
+use np_term::F_PUSH;
+use np_term::F_REPLICATE;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::IFF;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::not;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+const MAX_TERMS: usize = 64;
+const MAX_PAIRS: usize = 32;
+const MAX_WORK: usize = 16384;
+
+struct Lists {
+    lists: Table,
+    integers: Table,
+    outer: Table,
+    identities: Table,
+    known: usize,
+    pairs: Table,
+    compared: usize,
+    fresh: Vec<u64>,
+    differences: Vec<u64>,
+    facts: Vec<u64>,
+    work: usize,
+    failed: bool,
+    // Whether `rewrite` has replaced an equality.
+    changed: bool,
+}
+
+fn eligible(p: &Lists, a: u64, depth: usize, t: &Terms) -> bool {
+    if depth > 32 { return false; }
+    let k = kind(&t,a);
+    if k == VAR { return get(&p.lists,arg(&t,a,0)) != 0; }
+    if k == LIST { return integers(a,&t); }
+    if k == ITE { return eligible(&p,arg(&t,a,1),depth+1,&t) && eligible(&p,arg(&t,a,2),depth+1,&t); }
+    if k == CITE {
+        let c = arg(&t,a,0);
+        if kind(&t,c) != LIST_C { return false; }
+        if kind(&t,arg(&t,c,0)) != INT_C { return false; }
+        return eligible(&p,arg(&t,a,2),depth+1,&t) && eligible(&p,arg(&t,a,3),depth+1,&t);
+    }
+    if k != APP { return false; }
+    let n = count(&t,a)-1;
+    let f = applies(&t,a,n);
+    if n == 2 && f == F_REPLICATE {
+        if kind(&t,arg(&t,a,1)) != NAT { return false; }
+        if !np_num::value(&t,arg(&t,a,1)).good { return false; }
+        let v = arg(&t,a,2);
+        return kind(&t,v) == INT || (kind(&t,v) == VAR && get(&p.integers,arg(&t,v,0)) != 0);
+    }
+    if n == 2 && f == F_CONCAT { return eligible(&p,arg(&t,a,1),depth+1,&t) && eligible(&p,arg(&t,a,2),depth+1,&t); }
+    if (n == 3 && (f == F_UPDATE || f == F_SUBRANGE)) || (n == 2 && f == F_PUSH) { return eligible(&p,arg(&t,a,1),depth+1,&t); }
+    false
+}
+
+fn small(p: &Lists, a: u64, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return np_context::DEAD; }
+    let k = kind(&t,a);
+    if k == VAR { return if get(&p.outer,arg(&t,a,0)) != 0 { budget-1 } else { np_context::DEAD }; }
+    if k == INT || k == NAT || k == CONST || k == BTRUE || k == BFALSE || k == TRUE || k == FALSE { return budget-1; }
+    if k != CITE && k != ITE && k != NOT && k != BNOT && k != INFIX && k != NEG && k != APP && k != LIST { return np_context::DEAD; }
+    let mut rest = budget-1;
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        rest = small(&p,arg(&t,a,slot(k,n,i)),rest,&t);
+        if rest == np_context::DEAD { return rest; }
+        i += 1;
+    }
+    rest
+}
+fn is_small(p: &Lists, a: u64, t: &Terms) -> bool { small(&p,a,192,&t) != np_context::DEAD }
+
+fn identity(p: &mut Lists, s: u64, t: &mut Terms) -> u64 uses alloc {
+    let known = get(&p.identities,s);
+    if known != 0 { return known; }
+    if p.known >= MAX_TERMS { p.failed = true; return 0; }
+    let b = ob_term::binder(b"list_identity",&mut t);
+    push(&mut p.fresh,b);
+    let v = var(b,&mut t);
+    set(&mut p.identities,s,v);
+    p.known += 1;
+    v
+}
+
+fn repeated(a: u64, t: &Terms) -> bool { applies(&t,a,2) == F_REPLICATE && kind(&t,arg(&t,a,1)) == NAT }
+
+// A repeated element against a literal list, or a conditional against any
+// list. Zero is another shape.
+fn by_shape(p: &mut Lists, fixed: u64, other: u64, claim: bool, t: &mut Terms) -> u64 uses alloc {
+    if repeated(fixed,&t) && kind(&t,other) == LIST {
+        let size = np_num::value(&t,arg(&t,fixed,1));
+        let v = arg(&t,fixed,2);
+        if !size.good || size.v != (count(&t,other)-1) as i128 { return ob_term::no(&mut t); }
+        let mut parts: Vec<u64> = vec_new();
+        for i in 1usize..count(&t,other) {
+            let x = arg(&t,other,i);
+            let e = eq(x,v,&mut t);
+            push(&mut parts,e);
+        }
+        return ob_term::conj(&parts,&mut t);
+    }
+    let from = choice(kind(&t,fixed));
+    if from == NO_SLOT { return 0; }
+    let c = arg(&t,fixed,from);
+    let yes = arg(&t,fixed,from+1);
+    let no = arg(&t,fixed,from+2);
+    let x = equal(&mut p,yes,other,claim,&mut t);
+    if p.failed { return 0; }
+    let y = equal(&mut p,no,other,claim,&mut t);
+    if x == 0 || y == 0 { return 0; }
+    let first = imp(c,x,&mut t);
+    let negated = not(c,&mut t);
+    let second = imp(negated,y,&mut t);
+    and(first,second,&mut t)
+}
+
+// A list against its own point update, with the three cases of List.set.
+fn own_update(s: u64, w: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,w,3) != F_UPDATE { return 0; }
+    if arg(&t,w,1) != s { return 0; }
+    let i = arg(&t,w,2);
+    let v = arg(&t,w,3);
+    let zero = lit(0,&mut t);
+    let below = lt(i,zero,&mut t);
+    let size = seq_len(s,&mut t);
+    let above = le(size,i,&mut t);
+    let cell = seq_get(s,i,&mut t);
+    let there = eq(cell,v,&mut t);
+    let parts = [below,above,there];
+    ob_term::disj(&parts,&mut t)
+}
+
+// The equality of two lists as a formula over integers, or zero.
+fn equal(p: &mut Lists, a: u64, b: u64, claim: bool, t: &mut Terms) -> u64 uses alloc {
+    if !eligible(&p,a,0,&t) || !eligible(&p,b,0,&t) || !is_small(&p,a,&t) || !is_small(&p,b,&t) { return 0; }
+    if a == b { return ob_term::yes(&mut t); }
+    if p.work == 0 { p.failed = true; return 0; }
+    p.work -= 1;
+    // At length zero the repeated element is not observed.
+    if repeated(a,&t) && repeated(b,&t) {
+        let n = arg(&t,a,1);
+        if n != arg(&t,b,1) { return ob_term::no(&mut t); }
+        if np_num::value(&t,n).v == 0 { return ob_term::yes(&mut t); }
+        let x = arg(&t,a,2);
+        let y = arg(&t,b,2);
+        return eq(x,y,&mut t);
+    }
+    let mut e = by_shape(&mut p,a,b,claim,&mut t);
+    if e != 0 || p.failed { return e; }
+    e = by_shape(&mut p,b,a,claim,&mut t);
+    if e != 0 || p.failed { return e; }
+    e = own_update(a,b,&mut t);
+    if e != 0 { return e; }
+    e = own_update(b,a,&mut t);
+    if e != 0 { return e; }
+    if kind(&t,a) == LIST && kind(&t,b) == LIST {
+        if count(&t,a) != count(&t,b) { return ob_term::no(&mut t); }
+        return elementwise(a,b,&mut t);
+    }
+    let x = identity(&mut p,a,&mut t);
+    if x == 0 { return 0; }
+    let y = identity(&mut p,b,&mut t);
+    if y == 0 { return 0; }
+    let same = eq(x,y,&mut t);
+    let i = arg(&t,x,0);
+    let j = arg(&t,y,0);
+    let key = if i < j { pair(i,j) } else { pair(j,i) };
+    if get(&p.pairs,key) != 0 { return same; }
+    set(&mut p.pairs,key,1);
+    p.compared += 1;
+    if p.compared > MAX_PAIRS { p.failed = true; return 0; }
+    let n = seq_len(a,&mut t);
+    let m = seq_len(b,&mut t);
+    let lengths = eq(n,m,&mut t);
+    let mut fact = 0u64;
+    if claim {
+        let d = ob_term::binder(b"list_difference",&mut t);
+        push(&mut p.fresh,d);
+        push(&mut p.differences,d);
+        let at = var(d,&mut t);
+        let zero = lit(0,&mut t);
+        let low = le(zero,at,&mut t);
+        let high = lt(at,n,&mut t);
+        let inside = and(low,high,&mut t);
+        let cell = seq_get(a,at,&mut t);
+        let other = seq_get(b,at,&mut t);
+        let agree = eq(cell,other,&mut t);
+        let pointwise = imp(inside,agree,&mut t);
+        let both = and(lengths,pointwise,&mut t);
+        fact = infix(IFF,same,both,&mut t);
+    } else { fact = imp(same,lengths,&mut t); }
+    push(&mut p.facts,fact);
+    same
+}
+
+fn rewrite(p: &mut Lists, a: u64, claim: bool, positive: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if p.work == 0 || depth > 128 { p.failed = true; return 0; }
+    p.work -= 1;
+    if kind(&t,a) == NOT {
+        let inner = arg(&t,a,0);
+        let x = rewrite(&mut p,inner,claim,false,depth+1,&mut t);
+        if x == 0 { return 0; }
+        return not(x,&mut t);
+    }
+    if kind(&t,a) != INFIX { return a; }
+    let op = arg(&t,a,0);
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if op == EQ || op == NE {
+        let e = equal(&mut p,x,y,claim,&mut t);
+        if p.failed { return 0; }
+        if e == 0 { return a; }
+        // Keep an assignment to a list for the rules that read aliases.
+        if positive && op == EQ && (kind(&t,x) == VAR || kind(&t,y) == VAR) { push(&mut p.facts,a); }
+        p.changed = true;
+        return if op == NE { not(e,&mut t) } else { e };
+    }
+    let v = rewrite(&mut p,x,claim,positive && op == AND,depth+1,&mut t);
+    if v == 0 { return 0; }
+    let w = rewrite(&mut p,y,claim,positive && op == AND,depth+1,&mut t);
+    if w == 0 { return 0; }
+    infix(op,v,w,&mut t)
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: sequence equality",&mut t) }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let lists = np_prefixes::integer_lists(&g,&t);
+    let numbers = outer_of(&g,&t,INT_C);
+    let outer = outer_table(&g);
+    let a = new_table();
+    let b = new_table();
+    let mut p = Lists { lists: lists, integers: numbers, outer: outer, identities: a, known: 0, pairs: b, compared: 0, fresh: vec_new(), differences: vec_new(), facts: vec_new(), work: MAX_WORK, failed: false, changed: false };
+    let claim = rewrite(&mut p,g.claim,true,false,0,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    if !p.changed { return true; }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],false,true,0,&mut t);
+        if x == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = x;
+    }
+    let of = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    append(&mut g.hyps,&p.facts);
+    np_instantiate::at_list_differences(&mut g,&p.differences,&mut t)
+}

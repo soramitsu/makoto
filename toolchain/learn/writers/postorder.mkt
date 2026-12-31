@@ -1,0 +1,124 @@
+// Validate even when the count predicts no rows. A position-only
+// readout needs the child indices but no hidden states.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+// A single unary tree must be one chain. Its only leaf is record zero.
+fn unary(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
+    append(&mut out,b"let expected = if i == 0 { u64::MAX } else { (i - 1) as u64 };\n")
+        && append(&mut out,b"if input[first_link] != expected") && blocks::failure(&mut out,fallible)
+}
+
+// Consume right before left. Only the next completed subtree can be
+// claimed by a present link, and only the last record can be the root.
+fn children(out: &mut Vec<u8>, states: bool, fallible: bool) -> bool uses alloc {
+    if states && !append(&mut out,b"let mut left = 0u64;\nlet mut right = 0u64;\n") { return false; }
+    append(&mut out,b"let mut slot = first_link + 2;\nwhile slot > first_link\n")
+        && append(&mut out,b"invariant slot <= first_link + 2\ninvariant top <= pending.len()\n")
+        && (!states || append(&mut out,b"invariant pending.len() == saved.len()\n"))
+        && append(&mut out,b"decreases slot - first_link {\nslot -= 1;\nlet child = input[slot];\n")
+        && append(&mut out,b"if child != u64::MAX {\nif top == 0 || child != pending[top - 1] as u64")
+        && blocks::failure(&mut out,fallible)
+        && append(&mut out,b"top -= 1;\n")
+        && (!states || append(&mut out,b"if slot == first_link { left = saved[top]; } else { right = saved[top]; }\n"))
+        && append(&mut out,b"}\n}\nif i + 1 == rows && top != 0")
+        && blocks::failure(&mut out,fallible)
+}
+
+fn push(out: &mut Vec<u8>, states: bool, fallible: bool) -> bool uses alloc {
+    append(&mut out,b"if i + 1 < rows {\nif top == pending.len() {\nif !vec_try_reserve(&mut pending, 1)")
+        && (!states || append(&mut out,b" || !vec_try_reserve(&mut saved, 1)"))
+        && blocks::failure(&mut out,fallible)
+        && append(&mut out,b"vec_push(&mut pending, i);\n")
+        && (!states || append(&mut out,b"vec_push(&mut saved, root);\n"))
+        && append(&mut out,b"} else {\npending[top] = i;\n")
+        && (!states || append(&mut out,b"saved[top] = root;\n"))
+        && append(&mut out,b"}\ntop += 1;\n}\n")
+}
+
+// Each live state occupies one byte of a word. Preserve the original
+// channel numbers, including gaps in the dependency mask.
+fn pack(out: &mut Vec<u8>, live: usize) -> bool uses alloc {
+    if !append(&mut out,b"root = 0u64") { return false; }
+    for c in 0usize..4 {
+        if (live & (1usize << (c as u32))) == 0 { continue; }
+        if !append(&mut out,b" | ((h") || !append_decimal(&mut out,c as u64)
+            || !append(&mut out,b" as u64) << ") || !append_decimal(&mut out,(8*c) as u64)
+            || !append(&mut out,b"u32)") { return false; }
+    }
+    append(&mut out,b";\n")
+}
+
+pub fn check(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool) -> bool uses alloc {
+    let empty = [0u64];
+    traverse(&mut out,fields,links,fallible,&empty[0..0],0)
+}
+
+// The caller supplies the validated model and a closed dependency mask.
+pub fn traverse(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
+                model: &[u64], live: usize) -> bool uses alloc {
+    begin(&mut out,fields,links,fallible,&model,live,false)
+        && end(&mut out,links,fallible,live)
+}
+
+// Node readouts go between begin and end. At that point all links
+// are valid and the hidden bytes are ready, even for silent children.
+pub fn begin(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
+             model: &[u64], live: usize, reserved: bool) -> bool uses alloc {
+    if fields == 0 || fields > 16 || links == 0 || links > 2 { return false; }
+    if !append(&mut out,b"let stride = ") || !append_decimal(&mut out,(fields+links) as u64)
+        || !append(&mut out,b"usize;\nlet rows = input.len() / stride;\n") { return false; }
+    if live != 0 && !append(&mut out,b"let mut root = 0u64;\n") { return false; }
+    if links == 2 && !append(&mut out,b"let mut pending: Vec<usize> = vec_new();\nlet mut top = 0usize;\n") {
+        return false;
+    }
+    if links == 2 && live != 0 && !append(&mut out,b"let mut saved: Vec<u64> = vec_new();\n") { return false; }
+    if !append(&mut out,b"let mut i = 0usize;\nwhile i < rows\ninvariant i <= rows\n")
+        || (reserved && !append(&mut out,b"invariant size <= capacity(out)\n"))
+        || (links == 2 && !append(&mut out,b"invariant top <= pending.len()\n"))
+        || (links == 2 && live != 0 && !append(&mut out,b"invariant pending.len() == saved.len()\n"))
+        || !append(&mut out,b"decreases rows - i {\nlet start = i * stride;\nlet first_link = start + ")
+        || !append_decimal(&mut out,fields as u64) || !append(&mut out,b"usize;\n")
+        || !append(&mut out,b"let mut j = start;\nwhile j < first_link\ninvariant j <= first_link\n")
+        || !append(&mut out,b"decreases first_link - j {\nlet value = input[j] as% i64;\n")
+        || !append(&mut out,b"if value < -2147483648i64 || value > 4294967295i64")
+        || !blocks::failure(&mut out,fallible) || !append(&mut out,b"j += 1;\n}\n") { return false; }
+    if links == 1 {
+        if !unary(&mut out,fallible) || (live != 0 && !append(&mut out,b"let left = root;\n")) {
+            return false;
+        }
+    } else if !children(&mut out,live != 0,fallible) { return false; }
+    if live != 0 && (!fold_math::states(&mut out,&model,live) || !pack(&mut out,live)) { return false; }
+    true
+}
+
+pub fn end(out: &mut Vec<u8>, links: usize, fallible: bool, live: usize) -> bool uses alloc {
+    if links == 2 && !push(&mut out,live != 0,fallible) { return false; }
+    append(&mut out,b"i += 1;\n}\n")
+}
+
+#[test]
+fn validate_dimensions_and_emit_a_constant_space_chain() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert !check(&mut text,0,1,true) && !check(&mut text,17,1,false);
+    assert !check(&mut text,1,0,false) && !check(&mut text,1,3,true);
+    assert text.len() == 0 && check(&mut text,16,1,true);
+    assert std::bytes::starts_with(&text,b"let stride = 17usize;");
+    assert std::bytes::occurrences(&text,b"let first_link = start + 16usize;") == 1;
+    assert std::bytes::occurrences(&text,b"if i == 0 { u64::MAX } else { (i - 1) as u64 }") == 1;
+    assert std::bytes::occurrences(&text,b"return Err(AllocError);") == 2;
+    assert std::bytes::occurrences(&text,b"pending") == 0;
+}
+
+#[test]
+fn binary_roots_pop_in_reverse_and_reuse_slots() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert check(&mut text,1,2,false);
+    assert std::bytes::starts_with(&text,b"let stride = 3usize;");
+    assert std::bytes::occurrences(&text,b"if value < -2147483648i64 || value > 4294967295i64") == 1;
+    assert std::bytes::occurrences(&text,b"slot -= 1;\nlet child = input[slot];") == 1;
+    assert std::bytes::occurrences(&text,b"if top == 0 || child != pending[top - 1] as u64") == 1;
+    assert std::bytes::occurrences(&text,b"if i + 1 == rows && top != 0 { return vec_new(); }") == 1;
+    assert std::bytes::occurrences(&text,b"pending[top] = i;") == 1;
+    assert std::bytes::occurrences(&text,b"return vec_new();") == 4;
+}

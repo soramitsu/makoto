@@ -1,0 +1,325 @@
+; Syntax memory at the parser boundary. A state records the row
+; array. The counter and bucket choices are irrelevant once a
+; complete-key lookup returns. An unchanged hit returns the same
+; syntax memory. Appends can also represent intervening leaf rows.
+(def PnReach (-> MsDecode McInv)
+  (fn d MsDecode t MsState (Pi P McInv
+    (-> (Pi s MsState (-> (McDecode d s)
+          (Pi x MsWord (-> (McLive s x) (McWordEq McZero x))) (P s)))
+        (Pi s MsState u MsState (-> (P s) (McExtend s u) (McDecode d u) (P u))) (P t)))))
+(thm PnStable
+  (Pi d MsDecode s MsState (-> (PnReach d s) (And (McDecode d s) (McStable d s))))
+  (fn d MsDecode s MsState reach (PnReach d s)
+    (reach (fn t MsState (And (McDecode d t) (McStable d t)))
+      (fn t MsState read (McDecode d t) only (Pi x MsWord (-> (McLive t x) (McWordEq McZero x)))
+        (pair (McDecode d t) (McStable d t) read (McInitial d t read only)))
+      (fn t MsState u MsState prev (And (McDecode d t) (McStable d t))
+          step (McExtend t u) read (McDecode d u)
+        (pair (McDecode d u) (McStable d u) read
+          (McPreserve d t u (right (McDecode d t) (McStable d t) prev) step read))))))
+(thm PnReachable
+  (Pi D MxBasis g KG d MsDecode t MsState (-> (MxReach D g d t) (PnReach d t)))
+  (fn D MxBasis g KG d MsDecode t MsState reach (MxReach D g d t)
+      P McInv init (Pi s MsState (-> (McDecode d s)
+        (Pi x MsWord (-> (McLive s x) (McWordEq McZero x))) (P s)))
+      step (Pi s MsState u MsState (-> (P s) (McExtend s u) (McDecode d u) (P u)))
+    (reach P
+      (fn s MsState start (McInit d s)
+        (start (P s) (fn read (McDecode d s)
+            only (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+            empty (McAll s (fn k McTag x MsWord y MsWord False))
+          (init s read only))))
+      (fn s MsState u MsState prev (P s) run (MxStep D g d s u)
+        (run (P u) (fn grow (McExtend s u) read (McDecode d u)
+            writes (McWrites s u (MxComplete D g d s))
+          (step s u prev grow read)))))))
+
+; Constructor representation laws are independent of addresses and
+; execution. L and R select the first and second child. The unused
+; edge is the reserved zero row. The builder ignores that edge.
+(def PnShape (-> McKey MsWord MsWord PaCtor Prop)
+  (fn key McKey x MsWord y MsWord F PaCtor
+    (Pi p Prop (-> (-> (McWordEq (McL key) x) (McWordEq (McR key) y)
+      (McWordEq (McB key) McZero)
+      (Pi a KT b KT c KT (McSame (McBuild key a b c) (F a b))) p) p))))
+(def PnCode (-> RwKey MsWord PaCtor Prop)
+  (fn key RwKey k MsWord F PaCtor
+    (Pi x MsWord y MsWord (PnShape (key k x y McZero) x y F))))
+(thm PnOlder
+  (Pi s MsState key McKey x MsWord y MsWord F PaCtor
+    (-> (PnShape key x y F) (McLive s x) (McLive s y) (McLive s McZero) (McOlder s key)))
+  (fn s MsState key McKey x MsWord y MsWord F PaCtor shape (PnShape key x y F)
+      a (McLive s x) b (McLive s y) z (McLive s McZero)
+    (shape (McOlder s key)
+      (fn l (McWordEq (McL key) x) r (McWordEq (McR key) y)
+          q (McWordEq (McB key) McZero)
+          build (Pi u KT v KT w KT (McSame (McBuild key u v w) (F u v)))
+        (pair (McLive s (McL key)) (And (McLive s (McR key)) (McLive s (McB key)))
+          (McBack (McL key) x l (McLive s) a)
+          (pair (McLive s (McR key)) (McLive s (McB key))
+            (McBack (McR key) y r (McLive s) b)
+            (McBack (McB key) McZero q (McLive s) z)))))))
+(def PnResult (-> MsDecode PaCtor MsWord MsWord MsState MsWord MsState Prop)
+  (fn d MsDecode F PaCtor x MsWord y MsWord s MsState z MsWord t MsState
+    (And (PaExt d s t) (And (McLive t z) (McSame (d t z) (F (d s x) (d s y)))))))
+(thm PnRead
+  (Pi d MsDecode F PaCtor key McKey x MsWord y MsWord s MsState z MsWord t MsState
+    (-> (PnShape key x y F) (McLive s x) (McLive s y)
+        (PnReach d s) (McPrefix s t) (McDecode d t) (RwHit t z key)
+        (PnResult d F x y s z t)))
+  (fn d MsDecode F PaCtor key McKey x MsWord y MsWord s MsState z MsWord t MsState
+      shape (PnShape key x y F) lx (McLive s x) ly (McLive s y)
+      reach (PnReach d s) keep (McPrefix s t) read (McDecode d t) hit (RwHit t z key)
+    (let stable (right (McDecode d s) (McStable d s) (PnStable d s reach) t keep read)
+    (let live (left (McLive t z) (RwEqual (McRow t z) key) hit)
+    (let eq (right (McLive t z) (RwEqual (McRow t z) key) hit)
+    (let goal (McSame (d t z) (F (d s x) (d s y)))
+      (pair (PaExt d s t) (And (McLive t z) goal)
+        (fn a MsWord l (McLive s a)
+          (pair (McLive t a) (McSame (d t a) (d s a)) (McKeep s t keep a l) (stable a l)))
+        (pair (McLive t z) goal live
+          (shape goal
+            (fn l (McWordEq (McL key) x) r (McWordEq (McR key) y)
+                q (McWordEq (McB key) McZero)
+                build (Pi a KT b KT c KT (McSame (McBuild key a b c) (F a b)))
+                P (-> KT Prop) value (P (d t z))
+              (stable y ly (fn b KT (P (F (d s x) b)))
+                (stable x lx (fn a KT (P (F a (d t y))))
+                  (r (fn j MsWord (P (F (d t x) (d t j))))
+                    (l (fn i MsWord (P (F (d t i) (d t (McR key)))))
+                      (build (d t (McL key)) (d t (McR key)) (d t (McB key)) P
+                        (eq (fn k McKey (P (McView d t k)))
+                          (McUnfold d t z read live P value)))))))))))))))))
+
+; Each successful small-node observation contains either a traversal of
+; a bucket chain to a complete match or a fresh eight-word write. Old
+; scratch words are irrelevant to RwSStore. The allocation branch does
+; not require hash injectivity, uniqueness, or correctness of misses.
+(type PnOut (-> MsWord MsState Prop))
+(def PnSmallHit (-> RwMemory MsState MsWord MsWord MsWord PnOut Prop)
+  (fn m RwMemory s MsState k MsWord x MsWord y MsWord P PnOut
+    (Pi first MsWord z MsWord (-> (RwPointer s first)
+      (RwSeek (m s) Rw7 (RwGateAt RwSGate k x y McZero) first z) (P z s)))))
+(def PnSmallNew (-> MsDecode RwMemory RwKey RwFlag MsState MsWord MsWord MsWord PnOut Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag s MsState k MsWord x MsWord y MsWord P PnOut
+    (Pi t MsState addr RwAddr n BiI l MsWord f MsWord p MsWord
+      (-> (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout t addr (BiS n))
+          (RwView m (RwCompact key) t) (RwMemos m Rw5 Rw6 flag s) (RwMemos m Rw5 Rw6 flag t)
+          (RwPointer s p) (RwWrite m s t (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+          (McDecode d t) (P (addr n) t)))))
+(def PnArena (-> MsDecode RwMemory RwKey RwFlag RwAddr PaNode)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      i BiI x MsWord y MsWord s MsState z MsWord t MsState
+    (Pi goal Prop (-> (-> (PnReach d s) (McLive s McZero)
+      (RwView m (RwCompact key) s) (RwLinks m Rw7 s)
+      (Pi P PnOut (-> (PnSmallHit m s (word i) x y P)
+        (PnSmallNew d m key flag s (word i) x y P) (P z t))) goal) goal))))
+(thm PnIdentity (Pi s MsState (McPrefix s s))
+  (fn s MsState x MsWord live (McLive s x)
+    (pair (McLive s x) (RwEqual (McRow s x) (McRow s x)) live (RwRefl (McRow s x)))))
+(def PnCorrect (-> MsDecode PaNode BiI PaCtor Prop)
+  (fn d MsDecode run PaNode i BiI F PaCtor
+    (Pi x MsWord y MsWord s MsState z MsWord t MsState
+      (-> (McLive s x) (McLive s y) (run i x y s z t) (PnResult d F x y s z t)))))
+(thm PnArenaCorrect
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI F PaCtor
+    (-> (RwZero flag) (PnCode key (word i) F)
+        (PnCorrect d (PnArena d m key flag word) i F))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI F PaCtor
+      zero (RwZero flag) code (PnCode key (word i) F)
+      x MsWord y MsWord s MsState z MsWord t MsState lx (McLive s x) ly (McLive s y)
+      run (PnArena d m key flag word i x y s z t)
+    (let k (word i) (let term (key k x y McZero)
+    (let result (PnResult d F x y s)
+      (run (result z t)
+        (fn reach (PnReach d s) reserved (McLive s McZero)
+            pre (RwView m (RwCompact key) s) links (RwLinks m Rw7 s)
+            call (Pi P PnOut (-> (PnSmallHit m s k x y P)
+                        (PnSmallNew d m key flag s k x y P) (P z t)))
+          (call result
+            (fn first MsWord a MsWord ptr (RwPointer s first)
+                seek (RwSeek (m s) Rw7 (RwGateAt RwSGate k x y McZero) first a)
+              (PnRead d F term x y s a s (code x y) lx ly reach (PnIdentity s)
+                (left (McDecode d s) (McStable d s) (PnStable d s reach))
+                (RwNodeHit m key s k x y first a pre links ptr seek)))
+            (fn u MsState addr RwAddr n BiI l MsWord f MsWord p MsWord
+                size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+                end (RwLayout u addr (BiS n)) post (RwView m (RwCompact key) u)
+                before (RwMemos m Rw5 Rw6 flag s) after (RwMemos m Rw5 Rw6 flag u)
+                ptr (RwPointer s p) write (RwWrite m s u (addr n)
+                  (RwSStore k x y McZero l f p McZero McZero McZero)) read (McDecode d u)
+              (let a (addr n)
+                (RwNodeNew inj sep m key flag s u addr n k x y l f p McZero McZero McZero
+                  size safe start end pre post before after zero links ptr write
+                  (PnOlder s term x y F (code x y) lx ly reserved)
+                  (result a u)
+                  (fn fresh (McFresh s u a) hit (RwHit u a term) blank (RwBlank u a)
+                      edit (McEdit s u McNone) next (RwLinks m Rw7 u) pointer (RwPointer u a)
+                    (PnRead d F term x y s a u (code x y) lx ly reach
+                      (McOld s u (McAllocate s u a fresh)) read hit)))))))))))))
+
+; The joint graph does not intern syntax. Four pushes append one
+; term. The returned address is the old term count, not a byte offset.
+; Extra selector positions are virtual zero cells in the row view.
+(thm PnGraphFields
+  (Pi k MsWord x MsWord y MsWord f RwSlot
+    (McWordEq (PnGraphRow k x y f)
+      (f k x y McZero McZero McZero McZero McZero McZero McZero McZero)))
+  (fn k MsWord x MsWord y MsWord f RwSlot
+    (RwId (f k x y McZero McZero McZero McZero McZero McZero McZero McZero))))
+(def PnGraph (-> MsDecode RwMemory RwKey RwAddr PaNode)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr
+      i BiI x MsWord y MsWord s MsState z MsWord t MsState
+    (Pi P PnOut (-> (Pi addr RwAddr n BiI u MsState
+      (-> (PnReach d s) (McLive s McZero)
+          (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout u addr (BiS n))
+          (RwView m (RwArchive key) s) (RwView m (RwArchive key) u)
+          (RwWrite m s u (addr n) (PnGraphRow (word i) x y)) (McDecode d u)
+          (P (addr n) u))) (P z t)))))
+(thm PnGraphCorrect
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr i BiI F PaCtor
+    (-> (PnCode key (word i) F) (PnCorrect d (PnGraph d m key word) i F))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr i BiI F PaCtor
+      code (PnCode key (word i) F)
+      x MsWord y MsWord s MsState z MsWord t MsState lx (McLive s x) ly (McLive s y)
+      run (PnGraph d m key word i x y s z t)
+    (let k (word i) (let term (key k x y McZero) (let row (PnGraphRow k x y)
+    (let result (PnResult d F x y s)
+      (run result
+        (fn addr RwAddr n BiI u MsState reach (PnReach d s) reserved (McLive s McZero)
+            size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+            end (RwLayout u addr (BiS n)) pre (RwView m (RwArchive key) s)
+            post (RwView m (RwArchive key) u)
+            write (RwWrite m s u (addr n) row) read (McDecode d u)
+          (let a (addr n)
+          (let grow (RwLength inj sep s u addr n size safe start end)
+          (let fresh (RwNew m (RwArchive key) s u a row grow pre post write
+                          (PnOlder s term x y F (code x y) lx ly reserved))
+            (grow (result a u)
+              (fn keep (Pi j MsWord (-> (McLive s j) (McLive u j))) unused (Not (McLive s a))
+                  live (McLive u a) range (Pi j MsWord (-> (McLive u j) (Or (McLive s j) (McWordEq a j))))
+                (PnRead d F term x y s a u (code x y) lx ly reach
+                  (McOld s u (McAllocate s u a fresh)) read
+                  (pair (McLive u a) (RwEqual (McRow u a) term) live
+                    (RwKeyStore m (RwArchive key) u a row post live
+                      (RwWritten m s u a row write)))))))))))))))))
+
+; Invert a mode even when its number was obtained by transport.
+; Distinguishing the four tag numbers only uses successor injectivity
+; and separation from zero. No tag decoding is a typing judgment.
+(def PnChoice (-> (-> PaCtor Prop) BiI Prop)
+  (fn P (-> PaCtor Prop) i BiI (Pi F PaCtor (-> (PaKind i F) (P F)))))
+(thm PnPiNat (BiNat BpPi)
+  (BiNext BiZ (BiS (BiS MaFive))
+    (BiNext BiZ (BiS MaFive)
+      (BiNext BiZ MaFive
+        (BiNext BiZ MaFour
+          (BiNext BiZ MaThree
+            (BiNext BiZ (BiS MaOne)
+              (BiNext BiZ MaOne (BiNext BiZ BiZ (BiSelf BiZ))))))))))
+(thm PnChoices
+  (-> BiInj BiSep (Pi P (-> PaCtor Prop) goal Prop
+    (-> (-> (-> (P KPi) (PnChoice P BpPi))
+            (-> (P KLam) (PnChoice P BpLam))
+            (-> (P KLet) (PnChoice P BpLet))
+            (-> (P KApp) (PnChoice P PaApp)) goal) goal)))
+  (fn inj BiInj sep BiSep P (-> PaCtor Prop) goal Prop
+      give (-> (-> (P KPi) (PnChoice P BpPi)) (-> (P KLam) (PnChoice P BpLam))
+               (-> (P KLet) (PnChoice P BpLet)) (-> (P KApp) (PnChoice P PaApp)) goal)
+    (let nl (BiNext BiZ BpPi PnPiNat)
+    (let na (BiNext BiZ BpLam nl)
+    (let nz (BiNext BiZ PaApp na)
+    (let pl (BiDifferent inj sep BpPi BpLam nl (BiSelf BpLam))
+    (let pa (BiDifferent inj sep BpPi PaApp na (BiNext BpLam BpLam (BiSelf BpLam)))
+    (let pz (BiDifferent inj sep BpPi BpLet nz
+          (BiNext BpLam PaApp (BiNext BpLam BpLam (BiSelf BpLam))))
+    (let la (BiDifferent inj sep BpLam PaApp na (BiSelf PaApp))
+    (let lz (BiDifferent inj sep BpLam BpLet nz (BiNext PaApp PaApp (BiSelf PaApp)))
+    (let az (BiDifferent inj sep PaApp BpLet nz (BiSelf BpLet))
+    (let test (fn i BiI j BiI F PaCtor (-> (BiEq j i) (P F)))
+      (give
+        (fn h (P KPi) F PaCtor kind (PaKind BpPi F)
+          (kind (test BpPi)
+            (fn e (BiEq BpPi BpPi) h)
+            (fn e (BiEq BpLam BpPi) (pl (BiSym BpLam BpPi e) (P KLam)))
+            (fn e (BiEq BpLet BpPi) (pz (BiSym BpLet BpPi e) (P KLet)))
+            (fn e (BiEq PaApp BpPi) (pa (BiSym PaApp BpPi e) (P KApp))) (BiRefl BpPi)))
+        (fn h (P KLam) F PaCtor kind (PaKind BpLam F)
+          (kind (test BpLam)
+            (fn e (BiEq BpPi BpLam) (pl e (P KPi)))
+            (fn e (BiEq BpLam BpLam) h)
+            (fn e (BiEq BpLet BpLam) (lz (BiSym BpLet BpLam e) (P KLet)))
+            (fn e (BiEq PaApp BpLam) (la (BiSym PaApp BpLam e) (P KApp))) (BiRefl BpLam)))
+        (fn h (P KLet) F PaCtor kind (PaKind BpLet F)
+          (kind (test BpLet)
+            (fn e (BiEq BpPi BpLet) (pz e (P KPi)))
+            (fn e (BiEq BpLam BpLet) (lz e (P KLam)))
+            (fn e (BiEq BpLet BpLet) h)
+            (fn e (BiEq PaApp BpLet) (az e (P KApp))) (BiRefl BpLet)))
+        (fn h (P KApp) F PaCtor kind (PaKind PaApp F)
+          (kind (test PaApp)
+            (fn e (BiEq BpPi PaApp) (pa e (P KPi)))
+            (fn e (BiEq BpLam PaApp) (la e (P KLam)))
+            (fn e (BiEq BpLet PaApp) (az (BiSym BpLet PaApp e) (P KLet)))
+            (fn e (BiEq PaApp PaApp) h) (BiRefl PaApp))))))))))))))))
+
+(def PnRoute (-> BiI BiI BiI BiI PaNode PaNode)
+  (fn pi BiI lam BiI local BiI app BiI call PaNode
+      k BiI x MsWord y MsWord s MsState z MsWord t MsState
+    (Pi P (-> BiI Prop)
+      (-> (-> (call pi x y s z t) (P BpPi)) (-> (call lam x y s z t) (P BpLam))
+          (-> (call local x y s z t) (P BpLet)) (-> (call app x y s z t) (P PaApp))
+          (P k)))))
+(thm PnDispatch
+  (-> BiInj BiSep (Pi d MsDecode call PaNode pi BiI lam BiI local BiI app BiI
+    (-> (PnCorrect d call pi KPi) (PnCorrect d call lam KLam)
+        (PnCorrect d call local KLet) (PnCorrect d call app KApp)
+        (PaNodeOk d (PnRoute pi lam local app call)))))
+  (fn inj BiInj sep BiSep d MsDecode call PaNode pi BiI lam BiI local BiI app BiI
+      product (PnCorrect d call pi KPi) function (PnCorrect d call lam KLam)
+      binding (PnCorrect d call local KLet) apply (PnCorrect d call app KApp)
+      k BiI F PaCtor x MsWord y MsWord s MsState z MsWord t MsState
+      kind (PaKind k F) lx (McLive s x) ly (McLive s y)
+      run (PnRoute pi lam local app call k x y s z t)
+    (let P (fn G PaCtor (PnResult d G x y s z t))
+      (PnChoices inj sep P (P F)
+        (fn p (-> (P KPi) (PnChoice P BpPi)) l (-> (P KLam) (PnChoice P BpLam))
+            b (-> (P KLet) (PnChoice P BpLet)) a (-> (P KApp) (PnChoice P PaApp))
+          (run (PnChoice P)
+            (fn h (call pi x y s z t) (p (product x y s z t lx ly h)))
+            (fn h (call lam x y s z t) (l (function x y s z t lx ly h)))
+            (fn h (call local x y s z t) (b (binding x y s z t lx ly h)))
+            (fn h (call app x y s z t) (a (apply x y s z t lx ly h)))
+            F kind))))))
+
+; The tag dictionaries below are independent of the generated Pn*Call
+; dispatchers. Joint LET uses tag 17. The archive also has a
+; separate ternary let form.
+(def PnLet BiI (BiS (BlP8 BpPi)))
+(def PnApp BiI (BiS MaFive))
+(thm PnSmall
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+    (-> (RwZero flag)
+        (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PaNodeOk d (PnArenaCall (PnArena d m key flag word))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      zero (RwZero flag)
+      p (PnCode key (word BpPi) KPi) l (PnCode key (word BpLam) KLam)
+      b (PnCode key (word BpLet) KLet) a (PnCode key (word PaApp) KApp)
+    (let correct (PnArenaCorrect inj sep d m key flag word)
+      (PnDispatch inj sep d (PnArena d m key flag word) BpPi BpLam BpLet PaApp
+        (correct BpPi KPi zero p) (correct BpLam KLam zero l)
+        (correct BpLet KLet zero b) (correct PaApp KApp zero a)))))
+(thm PnJoint
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr
+    (-> (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+        (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+        (PaNodeOk d (PnGraphCall (PnGraph d m key word))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr
+      p (PnCode key (word MaFour) KPi) l (PnCode key (word MaFive) KLam)
+      b (PnCode key (word PnLet) KLet) a (PnCode key (word PnApp) KApp)
+    (let correct (PnGraphCorrect inj sep d m key word)
+      (PnDispatch inj sep d (PnGraph d m key word) MaFour MaFive PnLet PnApp
+        (correct MaFour KPi p) (correct MaFive KLam l)
+        (correct PnLet KLet b) (correct PnApp KApp a)))))

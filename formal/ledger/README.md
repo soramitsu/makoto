@@ -1,8 +1,8 @@
 # Proof-obligation ledger
 
 Build the self-hosted Makoto tools once from the repository root with
-`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot`. The ledger scripts
-look for `makoto-package` in `target/selfhost`. Set `BIN` to use a different
+`PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot`. The ledger scripts
+look for `makoto-package` in `target/toolchain`. Set `BIN` to use a different
 tool directory.
 
 After editing [ledger.toml](ledger.toml), run the first command below to

@@ -1,0 +1,64 @@
+// Keep raw column order identical in signatures and teacher calls.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use counts::Layout;
+
+pub fn args(out: &mut Vec<u8>, shape: &Layout, steps: bool, rooted: bool, declaration: bool)
+              -> bool uses alloc {
+    if !counts::columns(&mut out,shape.fields,false,declaration) { return false; }
+    if declaration {
+        if !append(&mut out,b", dst: &[u32]") { return false; }
+    } else if !append(&mut out,b", &dst") { return false; }
+    for i in 0usize..shape.edges {
+        if declaration {
+            if !append(&mut out,b", e") { return false; }
+        } else if !append(&mut out,b", &e") { return false; }
+        if !append_decimal(&mut out,i as u64) || (declaration && !append(&mut out,b": &[u8]")) {
+            return false;
+        }
+    }
+    if rooted {
+        if declaration { return append(&mut out,b", root: u32"); }
+        return append(&mut out,b", root");
+    }
+    if !steps { return true; }
+    if declaration { return append(&mut out,b", steps: usize"); }
+    append(&mut out,b", steps")
+}
+
+pub fn invalid(out: &mut Vec<u8>, shape: &Layout, teacher: &[u8], steps: bool, rooted: bool, fallible: bool)
+           -> bool uses alloc {
+    if teacher.len() == 0 { return blocks::failure(&mut out,fallible); }
+    append(&mut out,b" { return ") && append(&mut out,&teacher) && append(&mut out,b"(")
+        && args(&mut out,&shape,steps,rooted,false) && append(&mut out,b"); }\n")
+}
+
+// Validate every endpoint before using isolation, a short gather,
+// direct pooling or a decoder that ignores the graph entirely.
+pub fn guards(out: &mut Vec<u8>, shape: &Layout, teacher: &[u8], steps: bool, rooted: bool,
+              capacity: usize, fallible: bool, isolated: Option<u8>) -> bool uses alloc {
+    if capacity == 0 || capacity > 4096 || (rooted && (steps || teacher.len() == 0)) { return false; }
+    if !append(&mut out,b"if v0.len() == 0 || v0.len() > ") || !append_decimal(&mut out,capacity as u64)
+        || !append(&mut out,b" || src.len() > 4096 || src.len() != dst.len()")
+        || (rooted && !append(&mut out,b" || (root as usize) >= v0.len()")) { return false; }
+    for i in 1usize..shape.fields {
+        if !append(&mut out,b" || v") || !append_decimal(&mut out,i as u64)
+            || !append(&mut out,b".len() != v0.len()") { return false; }
+    }
+    for i in 0usize..shape.edges {
+        if !append(&mut out,b" || e") || !append_decimal(&mut out,i as u64)
+            || !append(&mut out,b".len() != src.len()") { return false; }
+    }
+    if !invalid(&mut out,&shape,&teacher,steps,rooted,fallible)
+        || (isolated != None && !append(&mut out,b"let mut alone = true;\n"))
+        || !append(&mut out,b"let mut j = 0usize;\nwhile j < src.len()\ninvariant j <= src.len()\ndecreases src.len() - j {\n")
+        || !append(&mut out,b"if (src[j] as usize) >= v0.len() || (dst[j] as usize) >= v0.len()")
+        || !invalid(&mut out,&shape,&teacher,steps,rooted,fallible)
+        || (isolated != None && !append(&mut out,b"if dst[j] == root { alone = false; }\n"))
+        || !append(&mut out,b"j += 1;\n}\n") { return false; }
+    match isolated {
+        Some(value) => rooted && append(&mut out,b"if alone { return ")
+            && append_decimal(&mut out,value as u64) && append(&mut out,b"u8; }\n"),
+        None => true,
+    }
+}

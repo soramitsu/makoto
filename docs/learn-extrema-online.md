@@ -93,7 +93,7 @@ The strongest fixed schedule at that budget was 128 with 0.2109% error.
 
 ## How the updates work
 
-The [search](../selfhost/learn/extrema/feedback.mkt)
+The [search](../toolchain/learn/extrema/feedback.mkt)
 keeps the original uniform quarter-budget pilot. It spends 16, 64 or
 128 reads on that pilot and 48, 192 or 384 on refinement. The
 [paired pilot](learn-extrema-paired.md) spent some of the initial reads
@@ -135,7 +135,7 @@ length available on these recordings.
 
 ## Protocol and reproduction
 
-The [benchmark](../selfhost/learn/extrema/online.mkt) uses
+The [benchmark](../toolchain/learn/extrema/online.mkt) uses
 the [open data and attribution notices](learn-extrema-cross-domain.md#sources-and-attribution)
 and the [existing splits](learn-extrema-cross-domain.md#experimental-design).
 We hold out one of four folds of Kepler stars or EEG participants, or
@@ -152,7 +152,7 @@ This gives 699,930 training searches and 1,027,170 test searches.
 These cohorts informed earlier experiments, so results are exploratory.
 Repeated seeds do not add independent subjects or events.
 
-Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust).
+Run from the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 The decision file must be new.
 
 ```sh
@@ -160,7 +160,7 @@ set -e
 mkdir -p target/extrema
 work=$(mktemp -d)
 data=crates/makoto-learn/examples/extrema/data
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/online" online
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/online" online
 "$work/online" "$data" --train > target/extrema/online-train.csv
 "$work/online" "$data" --decisions target/extrema/online-decisions.csv \
     > target/extrema/online.csv
@@ -169,7 +169,7 @@ python3 -B crates/makoto-learn/examples/extrema/online.py \
 python3 -B crates/makoto-learn/examples/extrema/online_fit.py target/extrema/online-train.csv \
     --choices target/extrema/online-choices.csv \
     < target/extrema/online.csv > target/extrema/online-fit.csv
-sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/pilot-check.sh target/toolchain/makoto-seed
 ```
 
 The [summary](../crates/makoto-learn/examples/extrema/online.py) accepts

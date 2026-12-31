@@ -1,0 +1,197 @@
+use model::Model;
+use model::predict;
+
+fn fit(rows: &[u64], widths: &[usize], kind: usize) -> Option<Model> uses alloc {
+    let n = widths.len();
+    assert n > 0 && rows.len()%n == 0;
+    let mut labels: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut labels,rows.len()/n);
+    for i in 0usize..rows.len()/n {
+        vec_push(&mut labels,oracle::label(kind,&rows[i*n..i*n+n]));
+    }
+    let mut teacher = oracle::make(kind);
+    let m = expansion::learn(&rows,&widths,&labels,32,&mut teacher)?;
+    assert m.queries == teacher.calls && teacher.calls > 0 && teacher.calls <= 65536;
+    Some(m)
+}
+
+fn scales(m: &Model, column: usize, expected: &[u64]) {
+    let a = m.axes[column];
+    assert a.column == column && a.end-a.start == expected.len();
+    for i in 0usize..expected.len() { assert m.scales[a.start+i] == expected[i]; }
+}
+
+fn coordinates() -> Option<()> uses alloc {
+    let mut rows = [0u64;128];
+    for i in 0usize..128 { rows[i] = i as u64; }
+    let widths = [32usize];
+    let whole = fit(&rows,&widths,oracle::WHOLE)?;
+    let ternary = fit(&rows,&widths,oracle::TERNARY)?;
+    let places = [1u64,3];
+    scales(&whole,0,&places[0..1]);
+    scales(&ternary,0,&places);
+    let values = [0u64,1,128,10000,4294967295];
+    for i in 0usize..values.len() {
+        assert predict(&whole,&values[i..i+1]) == Some(values[i]);
+        assert predict(&ternary,&values[i..i+1]) == Some(values[i]%3);
+    }
+    Some(())
+}
+
+#[test]
+fn whole_and_ternary_coordinates_from_the_same_inputs() uses alloc {
+    assert coordinates() == Some(());
+}
+
+fn product() -> Option<()> uses alloc {
+    let mut rows = [1u64;600];
+    for j in 0usize..24 { rows[(j+1)*24+j] = 0; }
+    let widths = [1usize;24];
+    let m = fit(&rows,&widths,oracle::PRODUCT)?;
+    assert m.terms.len() == 1 && m.terms[0].end-m.terms[0].start == 24;
+    let zeros = [0u64;24];
+    assert predict(&m,&zeros) == Some(0u64);
+    assert predict(&m,&rows[0..24]) == Some(1u64);
+    Some(())
+}
+
+#[test]
+fn one_interaction_can_span_twenty_four_fields() uses alloc {
+    assert product() == Some(());
+}
+
+fn sum() -> Option<()> uses alloc {
+    let mut rows = [0u64;768];
+    for i in 0usize..32 {
+        for j in 0usize..24 { rows[i*24+j] = ((i+3*j)%256) as u64; }
+    }
+    let widths = [8usize;24];
+    let m = fit(&rows,&widths,oracle::SUM)?;
+    assert m.axes.len() == 24;
+    let unit = [1u64];
+    for j in 0usize..24 {
+        scales(&m,j,&unit);
+        let mut row = [0u64;24];
+        row[j] = 1;
+        assert predict(&m,&row) == Some(1u64);
+    }
+    let maximum = [255u64;24];
+    assert predict(&m,&maximum) == Some(6120u64);
+    Some(())
+}
+
+#[test]
+fn many_fields_can_affect_the_same_output_position() uses alloc {
+    assert sum() == Some(());
+}
+
+fn mixed() -> Option<()> uses alloc {
+    let mut rows = [0u64;384];
+    for j in 0usize..128 {
+        let x = (j+1) as u64;
+        rows[3*j] = x;
+        rows[3*j+1] = (x*29)%256;
+        rows[3*j+2] = x*3;
+    }
+    let widths = [8usize,8,16];
+    let m = fit(&rows,&widths,oracle::MIXED)?;
+    let ternary = [1u64,3];
+    let decimal = [1u64,10];
+    scales(&m,0,&ternary);
+    scales(&m,1,&decimal);
+    scales(&m,2,&decimal[0..1]);
+    let row = [200u64,255,999];
+    assert predict(&m,&row) == Some(1049u64);
+    Some(())
+}
+
+#[test]
+fn coefficients_mix_places_and_radices() uses alloc {
+    assert mixed() == Some(());
+}
+
+fn refuse(rows: &[u64], width: usize, kind: usize, fail_at: usize) -> usize uses alloc {
+    let widths = [width];
+    let labels = [0u64,1];
+    let mut teacher = oracle::make(kind);
+    teacher.fail_at = fail_at;
+    let attempt = expansion::learn(&rows,&widths,&labels,width,&mut teacher);
+    match attempt { Some(_) => { assert false; }, None => {}, }
+    teacher.calls
+}
+
+#[test]
+fn conflicting_interventions_and_invalid_coordinates() uses alloc {
+    let rows = [0u64,1];
+    assert refuse(&rows,8,oracle::ZERO,0) > 0;
+    let invalid = [0u64,2];
+    assert refuse(&invalid,1,oracle::ZERO,0) == 0;
+}
+
+#[test]
+fn a_failed_query_or_oversize_answer_stops_the_fit() uses alloc {
+    let rows = [0u64,1];
+    assert refuse(&rows,8,oracle::WHOLE,3) == 3;
+    assert refuse(&rows,8,oracle::TOO_LARGE,0) == 1;
+}
+
+// The two fits share one training panel. Continue the same stream
+// through both held-out panels, drawing three words per row.
+fn draw(state: &mut [u64], rows: &mut [u64]) {
+    let mut x = state[0];
+    for i in 0usize..rows.len() {
+        x ^= x <<% 13;
+        x ^= x >> 7;
+        x ^= x <<% 17;
+        rows[i] = if i%3 == 2 { x & 1 } else { x & 4294967295 };
+    }
+    state[0] = x;
+}
+
+fn packed() -> Option<()> uses alloc {
+    let mut state = [1987u64];
+    let mut rows = [0u64;3072];
+    draw(&mut state,&mut rows);
+    let widths = [32usize,32,1];
+    let ends = [0usize,1,2,3];
+    for swap in 0usize..2 {
+        let kind = if swap == 0 { oracle::RIGHT } else { oracle::LEFT };
+        let m = fit(&rows,&widths,kind)?;
+        assert m.terms.len() == 64;
+        let text = if swap == 0 { render::expression(&m,&widths,b"yxq",&ends)? }
+                   else { render::expression(&m,&widths,b"xyq",&ends)? };
+        assert std::bytes::equal(&text,b"if q { (x & (!y)) } else { x }");
+        let mut row = [0u64;3];
+        for i in 0usize..512 {
+            draw(&mut state,&mut row);
+            let expected = oracle::label(kind,&row);
+            assert predict(&m,&row) == Some(expected);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn pack_aligned_integer_terms_after_fitting() uses alloc {
+    assert packed() == Some(());
+}
+
+#[test]
+fn budget_counts_repeated_rows_and_replay_never_queries() uses alloc {
+    let mut t = oracle::make(oracle::WHOLE);
+    let mut tape = probes::Tape { answers: vec_new(), replay: false, index: 0 };
+    let m = model::empty(8);
+    let row = [0u64];
+    for i in 0usize..65536 {
+        assert probes::ask(&mut t,&mut tape,&m,&row) == Some(0i128);
+    }
+    assert probes::ask(&mut t,&mut tape,&m,&row) == None;
+    assert t.calls == 65536 && tape.answers.len() == 65536;
+    tape.replay = true;
+    assert probes::ask(&mut t,&mut tape,&m,&row) == Some(0i128);
+    tape.answers[1] = 1;
+    assert probes::ask(&mut t,&mut tape,&m,&row) == None;
+    tape.index = tape.answers.len();
+    assert probes::ask(&mut t,&mut tape,&m,&row) == None;
+    assert t.calls == 65536;
+}

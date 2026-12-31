@@ -1,0 +1,69 @@
+// What the rules use of the program: its definitions, the claims of its big
+// integer examples and the result properties of its functions. Computation
+// evaluates the closed subterms of a goal.
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_RECURSIVE;
+use image::get;
+use image::item;
+use image::len;
+use np_goal::Goal;
+use np_map::Table;
+use ob_items::Obligations;
+use ob_induction::Properties;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_unfold::Definitions;
+use ob_world::World;
+use ob_world::name_text;
+use ob_world::program_text;
+
+pub struct Rules {
+    pub d: Definitions,
+    pub claims: Table,
+    // The result properties for induction.
+    pub induction: Properties,
+    // The ranges that follow from the definitions.
+    pub ranges: ob_range::Rules,
+}
+
+pub fn rules(w: &mut World, o: &Obligations) -> Option<Rules> uses alloc {
+    let d = ob_unfold::definitions(&mut w)?;
+    let claims = ob_big::big_claims(&mut w,&o)?;
+    let induction = ob_induction::properties(&mut w,&d)?;
+    let ranges = ob_range::structural_rules(&mut w,&d);
+    let r = Rules { d: d, claims: claims, induction: induction, ranges: ranges };
+    Some(r)
+}
+
+// Write a line for each recursive definition that no schema admits, and give
+// their number. Nothing shows that such a definition is well founded, so no
+// evidence for a program with one of them is accepted.
+pub fn unadmitted(w: &World, r: &Rules, out: &mut Vec<u8>) -> u64 uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    let mut n = 0u64;
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        if get(&w.p,f,SPECFN_RECURSIVE) == 0 || ob_schemas::is_admitted(&r.d.schemas,i) { continue; }
+        let label = get(&w.p,f,SPECFN_NAME);
+        let module = program_text(&w,get(&w.p,label,QNAME_MODULE));
+        let own = program_text(&w,get(&w.p,label,QNAME_NAME));
+        cat(&mut out,b"native-proof: cannot admit the recursive specification definition `");
+        cat(&mut out,&module);
+        cat(&mut out,b"::");
+        cat(&mut out,&own);
+        cat(&mut out,b"`: ");
+        let why = r.d.schemas.why[i];
+        if why > 1 { let text = name_text(&w,why-2); cat(&mut out,&text); }
+        cat(&mut out,b"\n");
+        n += 1;
+    }
+    n
+}
+
+pub fn compute(r: &Rules, g: &mut Goal, t: &mut Terms) uses alloc {
+    ob_big::fold_example(&r.claims,&mut g,&mut t);
+    ob_ground::reduce(&r.d.bodies,&mut g,&mut t);
+}

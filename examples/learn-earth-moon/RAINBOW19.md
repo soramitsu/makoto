@@ -303,7 +303,7 @@ set -eu
 umask 077
 d=$(mktemp -d)
 p=examples/learn-earth-moon/rainbow19
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$p/main.mkt" > "$d/study.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$p/main.mkt" > "$d/study.c"
 for mode in normal sanitized; do
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing
     if [ "$mode" = sanitized ]; then

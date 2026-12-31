@@ -1,0 +1,257 @@
+// Weights that refute a branch, by elimination of one variable after the
+// other. Every inequality of a system is a nonnegative combination of the
+// rows of the branch, so a negative constant alone gives the weights.
+//
+// The answer proves nothing by itself: np_kernel checks the weights. The
+// rules for equality classes also call this search, because it decides where
+// they stop to split. They emit the same branches only with the same limits
+// and the same order of combinations as here.
+use np_grid::gcd;
+use np_num::Num;
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use np_num::none;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use ob_term::push;
+
+const MAX_ROWS: usize = 256;
+const MAX_VARIABLES: usize = 128;
+const MAX_LIVE: usize = 512;
+const MAX_PAIRS: usize = 4096;
+// The largest weight of the evidence format.
+const MAX_WEIGHT: u128 = 9223372036854775807;
+
+const FOUND: u64 = 1;
+const OPEN: u64 = 0;
+const STOPPED: u64 = 2;
+
+// Rows with their coefficients, their constant and their weights. The first
+// two take two words for each number. `order` lists the live rows by their
+// coefficients, and no two of them have the same coefficients.
+struct System { variables: usize, weights: usize, cells: Vec<u64>, order: Vec<u64> }
+
+fn stride(s: &System) -> usize { 2*(s.variables+1)+s.weights }
+fn number(v: &[u64], i: usize) -> i128 { join(v[2*i],v[2*i+1]) }
+fn put(v: &mut Vec<u64>, x: i128) uses alloc { push(&mut v,low(x)); push(&mut v,high(x)); }
+fn at(s: &System, row: usize, i: usize) -> i128 { let k = row*stride(&s)+2*i; join(s.cells[k],s.cells[k+1]) }
+
+struct Place { at: usize, found: bool }
+
+// The place of coefficients in the order of the system.
+fn place(s: &System, r: &[u64]) -> Place {
+    let mut lo = 0usize;
+    let mut hi = s.order.len();
+    while lo < hi {
+        let mid = lo+(hi-lo)/2;
+        let row = s.order[mid] as usize;
+        let mut i = 0usize;
+        while i < s.variables && at(&s,row,i) == number(&r,i) { i += 1; }
+        if i == s.variables { return Place { at: mid, found: true }; }
+        if at(&s,row,i) < number(&r,i) { lo = mid+1; } else { hi = mid; }
+    }
+    Place { at: lo, found: false }
+}
+
+// Add a row. Answer whether it is a refutation by itself. Without room for
+// another row the system goes on without it.
+fn insert(s: &mut System, r: &[u64], most: usize) -> bool uses alloc {
+    let mut zero = true;
+    for i in 0usize..2*s.variables { if r[i] != 0 { zero = false; } }
+    let constant = number(&r,s.variables);
+    if zero { return constant < 0; }
+    let p = place(&s,&r);
+    let n = s.order.len();
+    if p.found {
+        let row = s.order[p.at] as usize;
+        if constant < at(&s,row,s.variables) {
+            let from = row*stride(&s);
+            for i in 2*s.variables..r.len() { s.cells[from+i] = r[i]; }
+        }
+        return false;
+    }
+    if n >= most { return false; }
+    let id = (s.cells.len()/stride(&s)) as u64;
+    np_map::append(&mut s.cells,&r);
+    push(&mut s.order,id);
+    let mut i = n;
+    while i > p.at { s.order[i] = s.order[i-1]; i -= 1; }
+    s.order[p.at] = id;
+    false
+}
+
+fn scaled(p: i128, f: i128, n: i128, g: i128) -> Num {
+    let x = np_num::mul(p,f);
+    let y = np_num::mul(n,g);
+    if !x.good || !y.good { return none(); }
+    np_num::add(x.v,y.v)
+}
+
+// Cancel a variable in a row where it is positive and one where it is
+// negative. Answer false if a number has no room.
+fn combine(s: &System, a: usize, b: usize, column: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let x = magnitude(at(&s,a,column));
+    let y = magnitude(at(&s,b,column));
+    let common = gcd(x,y);
+    let f = y/common;
+    let g = x/common;
+    if f > 18446744073709551615 || g > 18446744073709551615 { return false; }
+    for i in 0usize..s.variables+1 {
+        let v = scaled(at(&s,a,i),f as i128,at(&s,b,i),g as i128);
+        if !v.good { return false; }
+        put(&mut out,v.v);
+    }
+    let from = 2*(s.variables+1);
+    let p = a*stride(&s)+from;
+    let q = b*stride(&s)+from;
+    for i in 0usize..s.weights {
+        let w = (s.cells[p+i] as u128)*f+(s.cells[q+i] as u128)*g;
+        if w > MAX_WEIGHT { return false; }
+        push(&mut out,w as u64);
+    }
+    true
+}
+
+// The variable with the fewest pairs, the first one of them, or the number
+// of variables if none is left.
+fn choose(s: &System) -> usize {
+    let mut best = s.variables;
+    let mut least = 0usize;
+    for j in 0usize..s.variables {
+        let mut above = 0usize;
+        let mut below = 0usize;
+        for i in 0usize..s.order.len() {
+            let v = at(&s,s.order[i] as usize,j);
+            if v > 0 { above += 1; } else if v < 0 { below += 1; }
+        }
+        if above+below == 0 { continue; }
+        if best == s.variables || above*below < least { best = j; least = above*below; }
+    }
+    best
+}
+
+fn blank(variables: usize, weights: usize) -> System uses alloc {
+    let s = System { variables: variables, weights: weights, cells: vec_new(), order: vec_new() };
+    s
+}
+
+// Replace the system by one without the variable.
+fn eliminate(s: &mut System, column: usize, pairs: &mut usize, out: &mut Vec<u64>) -> u64 uses alloc {
+    let mut next = blank(s.variables,s.weights);
+    let size = stride(&s);
+    let from = 2*(s.variables+1);
+    let n = s.order.len();
+    for i in 0usize..n {
+        let row = s.order[i] as usize;
+        if at(&s,row,column) != 0 { continue; }
+        // These rows are in order and distinct already.
+        let id = next.order.len() as u64;
+        np_map::append(&mut next.cells,&s.cells[row*size..(row+1)*size]);
+        push(&mut next.order,id);
+    }
+    for i in 0usize..n {
+        let a = s.order[i] as usize;
+        if at(&s,a,column) <= 0 { continue; }
+        for j in 0usize..n {
+            let b = s.order[j] as usize;
+            if at(&s,b,column) >= 0 { continue; }
+            if pairs == 0 { return STOPPED; }
+            pairs -= 1;
+            let mut r: Vec<u64> = vec_new();
+            if !combine(&s,a,b,column,&mut r) { continue; }
+            if insert(&mut next,&r,MAX_LIVE) { np_map::append(&mut out,&r[from..size]); return FOUND; }
+        }
+    }
+    let cells = np_goal::duplicate(&next.cells);
+    let order = np_goal::duplicate(&next.order);
+    s.cells = cells;
+    s.order = order;
+    OPEN
+}
+
+// The weights of a contradiction between the rows of branch `i`. The answer
+// is false if there is none within the limits.
+pub fn refute(b: &Branches, i: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let rows = b.list[BRANCH*i+1] as usize;
+    let width = b.list[BRANCH*i+2] as usize;
+    if rows == 0 || rows > MAX_ROWS || width < 1 || width > MAX_VARIABLES+1 { return false; }
+    let mut s = blank(width-1,rows);
+    for k in 0usize..rows {
+        let constant = np_rows::cell(&b,i,k,0);
+        // Two opposite rows often contradict each other at once.
+        let mut other: Vec<u64> = vec_new();
+        let mut good = true;
+        for j in 1usize..width {
+            let v = np_num::neg(np_rows::cell(&b,i,k,j));
+            if !v.good { good = false; }
+            put(&mut other,v.v);
+        }
+        if good {
+            let p = place(&s,&other);
+            if p.found {
+                let row = s.order[p.at] as usize;
+                let sum = np_num::add(constant,at(&s,row,width-1));
+                if sum.good && sum.v < 0 {
+                    let from = row*stride(&s)+2*width;
+                    for j in 0usize..rows { push(&mut out,if j == k { 1u64 } else { s.cells[from+j] }); }
+                    return true;
+                }
+            }
+        }
+        let mut r: Vec<u64> = vec_new();
+        for j in 1usize..width { put(&mut r,np_rows::cell(&b,i,k,j)); }
+        put(&mut r,constant);
+        for j in 0usize..rows { push(&mut r,if j == k { 1u64 } else { 0u64 }); }
+        if insert(&mut s,&r,MAX_LIVE) { np_map::append(&mut out,&r[2*width..2*width+rows]); return true; }
+    }
+    let mut pairs = MAX_PAIRS;
+    let mut column = choose(&s);
+    while column < s.variables {
+        let state = eliminate(&mut s,column,&mut pairs,&mut out);
+        if state == FOUND { return true; }
+        if state == STOPPED { return false; }
+        column = choose(&s);
+    }
+    false
+}
+
+#[test]
+fn eliminations_keep_the_weights_of_the_rows() uses alloc {
+    // 2x >= 3y, y >= 1 and x <= 1, with a second bound and another variable.
+    // Each cell stands for its value plus 90.
+    let rows = [90u64,92,87,90, 90,90,91,90, 89,90,91,90, 91,89,90,90, 0,90,90,91];
+    let mut b = np_rows::no_branches();
+    np_rows::open_branch(&mut b,5,4);
+    for i in 0usize..20 { np_rows::add_cell(&mut b,(rows[i] as i128)-90); }
+    let mut w: Vec<u64> = vec_new();
+    assert refute(&b,0,&mut w);
+    assert w.len() == 5;
+    for j in 0usize..4 {
+        let mut sum = 0i128;
+        for i in 0usize..5 { sum = sum+(w[i] as i128)*((rows[4*i+j] as i128)-90); }
+        if j == 0 { assert sum < 0; } else { assert sum == 0; }
+    }
+}
+fn pair(c: i128, x: i128, d: i128, y: i128, out: &mut Vec<u64>) -> bool uses alloc {
+    let mut b = np_rows::no_branches();
+    np_rows::open_branch(&mut b,2,2);
+    np_rows::add_cell(&mut b,c);
+    np_rows::add_cell(&mut b,x);
+    np_rows::add_cell(&mut b,d);
+    np_rows::add_cell(&mut b,y);
+    refute(&b,0,&mut out)
+}
+#[test]
+fn a_weight_past_the_evidence_format_leaves_the_branch_open() uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    assert pair(-1,1,0,-9223372036854775807,&mut w);
+    assert w[0] == 9223372036854775807 && w[1] == 1;
+    let mut v: Vec<u64> = vec_new();
+    assert !pair(-1,1,0,-9223372036854775808,&mut v);
+    assert !pair(-1,1,1,-1,&mut v);
+    assert !pair(-1,1,0,-170141183460469231731687303715884105728,&mut v);
+    // 3x >= 2^126 + 1 and 2x <= 2^125 need a constant past i128.
+    assert !pair(-85070591730234615865843651857942052865,3,42535295865117307932921825928971026432,-2,&mut v);
+}

@@ -1,0 +1,394 @@
+// Infer one constant interval from a disagreement. Context and transition
+// probes extend the caller's cache. Only the initial hits constrain a
+// singleton, and the caller must still compare the guard with every label.
+use program::Step;
+
+pub const NO_RANGE: usize = 5;
+const BEGIN: usize = 0;
+const CONTEXT: usize = 1;
+const LOWER: usize = 2;
+const UPPER: usize = 3;
+const CHECK: usize = 4;
+
+pub struct Probe {
+    status: usize,
+    pending: bool,
+    phase: usize,
+    fields: usize,
+    widths: [usize;6],
+    output: usize,
+    label: u64,
+    // First miss followed by up to eight training records.
+    seeds: [u64;54],
+    saved: usize,
+    shared: [bool;6],
+    axis: usize,
+    contexts: [usize;8],
+    count: usize,
+    cursor: usize,
+    sample: usize,
+    inside: u64,
+    outside: u64,
+    x: u64,
+    lo: u64,
+    hi: u64,
+}
+
+pub fn empty() -> Probe {
+    Probe { status: NO_RANGE, pending: false, phase: BEGIN, fields: 0,
+            widths: [0usize;6], output: 0, label: 0, seeds: [0u64;54],
+            saved: 0, shared: [true;6], axis: 0, contexts: [0usize;8],
+            count: 0, cursor: 0, sample: 0, inside: 0, outside: 0,
+            x: 0, lo: 0, hi: 0 }
+}
+
+fn maximum(width: usize) -> u64 { u64::MAX >> ((64-width) as u32) }
+
+pub fn start(widths: &[usize], rows: &[u64], output: usize,
+             misses: &[u64], first_label: u64) -> Probe {
+    let mut p = empty();
+    let n = widths.len();
+    if n > 6 || misses.len() == 0 { return p; }
+    p.status = bank::INVALID;
+    if n == 0 || rows.len()%n != 0 || misses.len()%n != 0 || misses.len()/n > 5
+        || !program::supported(output) || output == 1 || first_label > maximum(output) {
+        return p;
+    }
+    for j in 0usize..n {
+        if !program::supported(widths[j]) { return p; }
+        if widths[j] == 1 { p.status = NO_RANGE; return p; }
+        p.widths[j] = widths[j];
+        p.seeds[j] = misses[j];
+    }
+    for i in 0usize..misses.len() {
+        let j = i%n;
+        if misses[i] > maximum(widths[j]) { return p; }
+        if misses[i] != p.seeds[j] { p.shared[j] = false; }
+    }
+    p.saved = rows.len()/n;
+    if p.saved > 8 { p.saved = 8; }
+    for i in 0usize..p.saved*n {
+        if rows[i] > maximum(widths[i%n]) { return p; }
+        p.seeds[n+i] = rows[i];
+    }
+    p.fields = n;
+    p.output = output;
+    p.label = first_label;
+    p.status = bank::OPEN;
+    p
+}
+
+fn known(p: &Probe, offset: usize) -> bool {
+    for i in 0usize..p.count {
+        let mut same = true;
+        for j in 0usize..p.fields {
+            if j != p.axis && p.seeds[p.contexts[i]+j] != p.seeds[offset+j] {
+                same = false;
+                break;
+            }
+        }
+        if same { return true; }
+    }
+    false
+}
+
+fn advance(p: &mut Probe) {
+    p.axis += 1;
+    p.phase = BEGIN;
+}
+
+// Reserve both bisections, endpoint probes and all eight contexts before
+// starting each axis. A cache hit need not consume a teacher call.
+fn begin(p: &mut Probe, remaining: usize) {
+    if p.axis == p.fields || remaining < 8+2*(1+p.widths[p.axis])+5*8 {
+        p.status = NO_RANGE;
+        return;
+    }
+    p.count = 1;
+    for i in 0usize..p.saved {
+        let offset = (i+1)*p.fields;
+        if !known(&p,offset) {
+            p.contexts[p.count] = offset;
+            p.count += 1;
+            if p.count == 8 { break; }
+        }
+    }
+    if p.count == 1 && p.fields > 1 { advance(&mut p); return; }
+    p.cursor = 1;
+    p.phase = CONTEXT;
+}
+
+fn edge(p: &mut Probe, phase: usize, outside: u64) {
+    p.phase = phase;
+    p.inside = p.seeds[p.axis];
+    p.outside = outside;
+    p.x = outside;
+}
+
+fn bisect(p: &mut Probe, matches: bool) {
+    if matches { p.inside = p.x; } else { p.outside = p.x; }
+    let low = if p.inside < p.outside { p.inside } else { p.outside };
+    let high = if p.inside > p.outside { p.inside } else { p.outside };
+    if high-low > 1 { p.x = low+(high-low)/2; return; }
+    if p.phase == LOWER {
+        p.lo = p.inside;
+        let max = maximum(p.widths[p.axis]);
+        edge(&mut p,UPPER,max);
+    } else {
+        p.hi = p.inside;
+        p.phase = CHECK;
+        p.sample = 0;
+        p.cursor = 0;
+    }
+}
+
+// Repeat endpoints even for a singleton. Inside, the label matters.
+// Immediately outside, the original prediction has to agree.
+fn transition(p: &mut Probe) -> bool {
+    if p.sample == 3 && p.lo == 0 { p.sample += 1; }
+    if p.sample == 4 && p.hi == maximum(p.widths[p.axis]) { p.sample += 1; }
+    if p.sample == 5 {
+        p.sample = 0;
+        p.cursor += 1;
+    }
+    if p.cursor == p.count {
+        if p.lo == p.hi && !p.shared[p.axis] { advance(&mut p); }
+        else { p.status = bank::FOUND; }
+        return false;
+    }
+    p.x = match p.sample {
+        0 => p.lo,
+        1 => p.lo+(p.hi-p.lo)/2,
+        2 => p.hi,
+        3 => p.lo-1,
+        _ => p.hi+1,
+    };
+    true
+}
+
+pub fn next(p: &mut Probe, remaining: usize, row: &mut [u64]) -> usize {
+    if p.status != bank::OPEN { return p.status; }
+    if p.pending || row.len() != p.fields { p.status = bank::INVALID; return p.status; }
+    while p.status == bank::OPEN {
+        let mut offset = 0usize;
+        if p.phase == BEGIN { begin(&mut p,remaining); continue; }
+        if p.phase == CONTEXT {
+            if p.cursor == p.count { edge(&mut p,LOWER,0); continue; }
+            offset = p.contexts[p.cursor];
+            p.x = p.seeds[p.axis];
+        } else if p.phase == CHECK {
+            if !transition(&mut p) { continue; }
+            offset = p.contexts[p.cursor];
+        }
+        if remaining == 0 { p.status = NO_RANGE; break; }
+        for j in 0usize..p.fields { row[j] = p.seeds[offset+j]; }
+        row[p.axis] = p.x;
+        p.pending = true;
+        break;
+    }
+    p.status
+}
+
+pub fn answer(p: &mut Probe, value: u64, wrong: bool) -> bool {
+    if p.status != bank::OPEN || !p.pending { return false; }
+    p.pending = false;
+    if value > maximum(p.output) { p.status = bank::INVALID; return false; }
+    if p.phase == CONTEXT {
+        if value != p.label || !wrong { advance(&mut p); }
+        else { p.cursor += 1; }
+    } else if p.phase == CHECK {
+        if (p.sample < 3 && value != p.label) || (p.sample >= 3 && wrong) { advance(&mut p); }
+        else { p.sample += 1; }
+    } else {
+        let matches = value == p.label && wrong;
+        bisect(&mut p,matches);
+    }
+    true
+}
+
+fn push(out: &mut Vec<Step>, op: usize, width: usize,
+        a: usize, b: usize, c: usize) -> usize uses alloc {
+    let i = out.len();
+    vec_push(&mut out,Step { op: op, width: width, a: a, b: b, c: c });
+    i
+}
+
+fn compare(out: &mut Vec<Step>, field: usize, width: usize,
+           op: usize, x: u64) -> usize uses alloc {
+    let bound = push(&mut out,program::LITERAL,width,x as usize,0,0);
+    push(&mut out,op,1,field,bound,0)
+}
+
+// Keep the old graph untouched until the caller has checked all cached
+// observations. Comparison bounds and the answer may have different types.
+pub fn candidate(p: &Probe, base: &[Step], out: &mut Vec<Step>) -> bool uses alloc {
+    let n = base.len();
+    if p.status != bank::FOUND || out.len() != 0 || !program::valid(&base)
+        || n > usize::MAX-9 || base[n-1].width != p.output { return false; }
+    for i in 0usize..n {
+        let s = base[i];
+        if s.op == program::FIELD && (s.a >= p.fields || s.width != p.widths[s.a]) {
+            return false;
+        }
+    }
+    if !vec_try_reserve(&mut out,n+9) { return false; }
+    for i in 0usize..n { vec_push(&mut out,base[i]); }
+    let w = p.widths[p.axis];
+    let field = push(&mut out,program::FIELD,w,p.axis,0,0);
+    let guard = if p.lo == p.hi {
+        compare(&mut out,field,w,program::EQ,p.lo)
+    } else if p.lo == 0 {
+        compare(&mut out,field,w,program::LE,p.hi)
+    } else if p.hi == maximum(w) {
+        compare(&mut out,field,w,program::GE,p.lo)
+    } else {
+        let lower = compare(&mut out,field,w,program::GE,p.lo);
+        let upper = compare(&mut out,field,w,program::LE,p.hi);
+        let no = push(&mut out,program::LITERAL,1,0,0,0);
+        push(&mut out,program::IF,1,lower,upper,no)
+    };
+    let yes = push(&mut out,program::LITERAL,p.output,p.label as usize,0,0);
+    let root = push(&mut out,program::IF,p.output,guard,yes,n-1);
+    true
+}
+
+#[test]
+fn bisections_use_opposite_endpoints_then_check_both_transitions() uses alloc {
+    let widths = [8usize];
+    let point = [100u64];
+    let expected = [0u64,50,75,87,81,78,79,80, 255,177,138,119,128,123,121,120,
+                    80,100,120,79,121];
+    let mut row = [0u64];
+    let mut short = start(&widths,&point[0..0],8,&point,7);
+    assert next(&mut short,65,&mut row) == NO_RANGE;
+    for mode in 0usize..3 {
+        let mut p = start(&widths,&point[0..0],8,&point,7);
+        for i in 0usize..expected.len() {
+            assert next(&mut p,66-i,&mut row) == bank::OPEN && row[0] == expected[i];
+            let inside = row[0] >= 80 && row[0] <= 120;
+            let mut label = if inside { 7u64 } else { 0u64 };
+            // At the interior check even an already correct prediction
+            // is allowed. A changed label or a wrong exterior is fatal.
+            if mode == 1 && i == 17 { label = 8; }
+            let wrong = (inside && i != 17) || (mode == 2 && i == 20);
+            assert answer(&mut p,label,wrong);
+            if mode == 1 && i == 17 { break; }
+        }
+        let status = next(&mut p,40,&mut row);
+        let base = [Step { op: program::LITERAL, width: 8, a: 0, b: 0, c: 0 }];
+        let mut out: Vec<Step> = vec_new();
+        if mode != 0 {
+            assert status == NO_RANGE && !candidate(&p,&base,&mut out);
+            assert out.len() == 0;
+        } else {
+            assert status == bank::FOUND && candidate(&p,&base,&mut out);
+            // An unchecked hole in the interior defeats this proposal.
+            let unseen = [99u64];
+            let actual = [0u64];
+            assert program::mismatches(&out,&unseen,1,&actual) == Some(1usize);
+            assert program::predict(&base,&unseen) == 0;
+        }
+    }
+}
+
+#[test]
+fn mixed_width_contexts_recheck_allowance_before_each_axis() uses alloc {
+    let widths = [16usize,64];
+    let rows = [35u64,101, 18,207, 18,207, 9,633];
+    let lo = (1u64 << 63)-57;
+    let hi = (1u64 << 63)+91;
+    let point = [35u64,lo+5];
+    let base = [Step { op: program::LITERAL, width: 8, a: 0, b: 0, c: 0 }];
+    let mut row = [0u64;2];
+    for k in 0usize..2 {
+        let mut p = start(&widths,&rows,8,&point,53);
+        let mut calls = 0usize;
+        let mut out: Vec<Step> = vec_new();
+        while true {
+            let status = next(&mut p,178+k-calls,&mut row);
+            if status != bank::OPEN {
+                if k == 0 { assert status == NO_RANGE && calls == 1; }
+                else { assert status == bank::FOUND && candidate(&p,&base,&mut out); }
+                break;
+            }
+            if calls == 0 { assert row[0] == 35 && row[1] == 101; }
+            if calls == 1 { assert row[0] == 18 && row[1] == point[1]; }
+            if calls == 2 { assert row[0] == 9 && row[1] == point[1]; }
+            if calls == 3 { assert row[0] == 35 && row[1] == 0; }
+            let hit = row[1] >= lo && row[1] <= hi;
+            let label = if hit { 53u64 } else { 0u64 };
+            assert answer(&mut p,label,hit);
+            calls += 1;
+        }
+        if k == 1 {
+            assert out.len() == 10 && program::valid(&out);
+            assert out[1].a == 1 && out[1].width == 64 && out[8].width == 8;
+            assert out[2].a == lo as usize && out[4].a == hi as usize;
+            let probes = [0u64,lo-1,lo,lo+5,hi,hi+1,u64::MAX];
+            row[0] = 452;
+            for i in 0usize..probes.len() {
+                row[1] = probes[i];
+                let expected = if i >= 2 && i <= 4 { 53u128 } else { 0u128 };
+                assert program::predict(&out,&row) == expected;
+            }
+        }
+    }
+}
+
+#[test]
+fn every_byte_agrees_with_the_typed_endpoint_and_singleton_guards() uses alloc {
+    let widths = [8usize];
+    let lower = [0u64,0,173,120,255,0];
+    let upper = [0u64,145,255,200,255,255];
+    let ops = [program::EQ,program::LE,program::GE,program::GE,program::EQ,program::LE];
+    let base = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    for k in 0usize..lower.len() {
+        let point = [(lower[k]+upper[k])/2];
+        let mut p = start(&widths,&point[0..0],64,&point,u64::MAX);
+        let mut row = [0u64];
+        let mut calls = 0usize;
+        while true {
+            let status = next(&mut p,66-calls,&mut row);
+            if status == bank::FOUND { break; }
+            assert status == bank::OPEN;
+            let hit = row[0] >= lower[k] && row[0] <= upper[k];
+            let label = if hit { u64::MAX } else { 0u64 };
+            assert answer(&mut p,label,hit);
+            calls += 1;
+        }
+        let mut out: Vec<Step> = vec_new();
+        assert candidate(&p,&base,&mut out) && out[3].op == ops[k];
+        assert out.len() == if k == 3 { 10usize } else { 6usize };
+        for x in 0usize..256 {
+            row[0] = x as u64;
+            let hit = row[0] >= lower[k] && row[0] <= upper[k];
+            let expected = if hit { u64::MAX } else { 0u64 };
+            assert program::predict(&out,&row) == expected as u128;
+        }
+    }
+}
+
+#[test]
+fn an_unwitnessed_context_or_incompatible_singleton_cannot_produce_a_guard() {
+    let widths = [8usize,8];
+    let points = [40u64,53, 41,53];
+    let mut row = [0u64;2];
+    let mut alone = start(&widths,&points[0..2],8,&points[0..2],7);
+    assert next(&mut alone,1000,&mut row) == NO_RANGE;
+    let mut p = start(&widths[0..1],&points[0..0],8,&points[0..2],7);
+    while true {
+        let status = next(&mut p,1000,&mut row[0..1]);
+        if status == NO_RANGE { break; }
+        assert status == bank::OPEN;
+        let label = if row[0] == 40 { 7u64 } else { 0u64 };
+        assert answer(&mut p,label,label == 7);
+    }
+    let mut bad = start(&widths,&points,8,&points[0..2],256);
+    assert next(&mut bad,1000,&mut row) == bank::INVALID;
+    let mut invalid = start(&widths,&points,8,&points[0..2],7);
+    assert next(&mut invalid,1000,&mut row) == bank::OPEN && !answer(&mut invalid,256,true);
+    assert next(&mut invalid,1000,&mut row) == bank::INVALID;
+    let mut unanswered = start(&widths,&points,8,&points[0..2],7);
+    assert next(&mut unanswered,1000,&mut row) == bank::OPEN;
+    assert next(&mut unanswered,1000,&mut row) == bank::INVALID;
+}

@@ -1,0 +1,76 @@
+use probes::Tape;
+use oracle::Teacher;
+use model::Model;
+
+fn same(field: usize, high: u64, rows: &[u64], width: usize, expected: &[u64],
+        t: &mut Teacher, log: &mut Tape, frozen: &Model) -> Option<()> uses alloc {
+    let scales = places::infer(field,high,&rows,width,&mut t,&mut log,&frozen)?;
+    assert scales.len() == expected.len();
+    for i in 0usize..expected.len() { assert scales[i] == expected[i]; }
+    Some(())
+}
+
+fn check(kind: usize, field: usize, high: u64, rows: &[u64], width: usize,
+         expected: &[u64], calls: usize) uses alloc {
+    let mut t = oracle::make(0);
+    let mut log = Tape { kind: kind, fail: 0 };
+    let frozen = model::empty(64);
+    assert same(field,high,&rows,width,&expected,&mut t,&mut log,&frozen) == Some(());
+    assert t.calls == calls;
+}
+
+#[test]
+fn affine_whole_fields_include_the_full_unsigned_domain() uses alloc {
+    let rows = [0u64,17,u64::MAX,23];
+    let expected = [1u64];
+    check(0,0,u64::MAX,&rows,2,&expected,12);
+}
+
+#[test]
+fn scales_are_contextual_and_can_differ_by_field() uses alloc {
+    let rows = [4u64,2,0,50,56,1];
+    let ternary = [1u64,3];
+    let decimal = [1u64,10];
+    let whole = [1u64];
+    check(1,0,255,&rows,3,&ternary,21);
+    check(1,1,255,&rows,3,&decimal,31);
+    check(1,2,1,&rows,3,&whole,0);
+}
+
+#[test]
+fn mixed_radices_and_large_breakpoints() uses alloc {
+    let rows = [17u64];
+    let mixed = [1u64,3,15];
+    let large = [1u64,1000003];
+    check(2,0,255,&rows,1,&mixed,14);
+    check(3,0,u64::MAX,&rows,1,&large,76);
+}
+
+fn refused(field: usize, rows: &[u64], width: usize, fail: usize) uses alloc {
+    let mut t = oracle::make(0);
+    let mut log = Tape { kind: 3, fail: fail };
+    let frozen = model::empty(64);
+    assert same(field,255,&rows,width,&rows[0..0],&mut t,&mut log,&frozen) == None;
+    assert t.calls == fail;
+}
+
+#[test]
+fn invalid_contexts_and_failed_interventions_stop_immediately() uses alloc {
+    let rows = [17u64,256,3];
+    refused(0,&rows,0,0);
+    refused(0,&rows[0..0],1,0);
+    refused(1,&rows,1,0);
+    refused(0,&rows,2,0);
+    refused(0,&rows,1,0);
+    let too_many = [0u64;33];
+    refused(0,&too_many,1,0);
+    for i in 1usize..8 { refused(0,&rows[0..1],1,i); }
+}
+
+#[test]
+fn overflow_is_a_break_even_when_both_differences_are_unrepresentable() uses alloc {
+    let rows = [1u64];
+    let expected = [1u64,2,4];
+    check(4,0,4,&rows,1,&expected,5);
+    check(5,0,2,&rows,1,&expected[0..2],3);
+}

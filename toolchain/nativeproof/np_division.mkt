@@ -1,0 +1,165 @@
+// Euclidean division by a positive literal. The quotient of n by d is the
+// only integer q with d*q <= n < d*q + d. It becomes a new variable with
+// these bounds as a premise, and every valuation extends to it.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_LEN;
+use np_term::applies;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::DIV;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_QUOTIENTS: usize = 32;
+const MAX_VISITS: usize = 4096;
+const MAX_DEPTH: usize = 128;
+
+struct Division {
+    integers: Table,
+    lists: Table,
+    // From the division of a term by a literal to its variable.
+    quotients: Table,
+    fresh: Vec<u64>,
+    facts: Vec<u64>,
+    visits: usize,
+    // Whether the last term is an integer expression that the linear
+    // translation reads.
+    linear: bool,
+    why: u64,
+}
+
+fn stop(p: &mut Division, text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if p.why == 0 { p.why = ob_term::name(&text,&mut t); }
+    0
+}
+
+fn quotient(p: &mut Division, n: u64, divisor: u64, t: &mut Terms) -> u64 uses alloc {
+    let key = infix(DIV,n,divisor,&mut t);
+    let known = get(&p.quotients,key);
+    if known != 0 { return known; }
+    if p.fresh.len() >= MAX_QUOTIENTS { return stop(&mut p,b"native proof limit: Euclidean quotients",&mut t); }
+    let b = ob_term::binder(b"quotient",&mut t);
+    let q = var(b,&mut t);
+    let product = infix(MUL,divisor,q,&mut t);
+    let low = ob_term::le(product,n,&mut t);
+    let end = infix(ADD,product,divisor,&mut t);
+    let high = ob_term::lt(n,end,&mut t);
+    let range = ob_term::and(low,high,&mut t);
+    push(&mut p.facts,range);
+    push(&mut p.fresh,b);
+    set(&mut p.integers,b,1);
+    set(&mut p.quotients,key,q);
+    q
+}
+
+fn divide(p: &mut Division, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let op = arg(&t,a,0);
+    let divisor = right(&t,a);
+    if kind(&t,divisor) != INT { p.linear = false; return a; }
+    let d = int_value(&t,divisor);
+    if !d.good { return stop(&mut p,b"positive literal divisor outside the native integer range",&mut t); }
+    if d.v <= 0 { p.linear = false; return a; }
+    let before = left(&t,a);
+    let n = rewrite(&mut p,before,depth+1,&mut t);
+    if n == 0 { return 0; }
+    if !p.linear { return infix(op,n,divisor,&mut t); }
+    if kind(&t,n) == INT {
+        let v = int_value(&t,n);
+        if op == MOD { return lit(np_num::rem(v.v,d.v),&mut t); }
+        let q = np_num::div(v.v,d.v);
+        return lit(q.v,&mut t);
+    }
+    if d.v == 1 { return if op == DIV { n } else { lit(0,&mut t) }; }
+    let q = quotient(&mut p,n,divisor,&mut t);
+    if q == 0 || op == DIV { return q; }
+    // The literal has one spelling, so it can serve as the factor.
+    let product = infix(MUL,divisor,q,&mut t);
+    infix(SUB,n,product,&mut t)
+}
+
+// Nothing is lifted out of a local scope, an arm or a conditional.
+fn rewrite(p: &mut Division, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    p.visits += 1;
+    if depth > MAX_DEPTH || p.visits > MAX_VISITS { return stop(&mut p,b"native proof limit: Euclidean division traversal",&mut t); }
+    let k = kind(&t,a);
+    p.linear = false;
+    if k == VAR { p.linear = get(&p.integers,arg(&t,a,0)) != 0; return a; }
+    if k == INT { p.linear = int_value(&t,a).good; return a; }
+    if k != INFIX && k != NEG && k != NOT && k != BNOT && k != APP { return a; }
+    let mut xs = operands(&t,a);
+    if k == INFIX {
+        let op = xs[0];
+        if op == DIV || op == MOD { return divide(&mut p,a,depth,&mut t); }
+        let x = rewrite(&mut p,xs[1],depth+1,&mut t);
+        if x == 0 { return 0; }
+        let first = p.linear;
+        let y = rewrite(&mut p,xs[2],depth+1,&mut t);
+        if y == 0 { return 0; }
+        let second = p.linear;
+        let product = op == MUL && (kind(&t,x) == INT || kind(&t,y) == INT);
+        p.linear = first && second && (op == ADD || op == SUB || product);
+        return infix(op,x,y,&mut t);
+    }
+    let from = if k == APP { 1usize } else { 0usize };
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if k == NEG { return b; }
+    p.linear = false;
+    if applies(&t,b,1) == F_LEN { if kind(&t,xs[1]) == VAR { p.linear = get(&p.lists,arg(&t,xs[1],0)) != 0; } }
+    b
+}
+
+fn refuse(g: &mut Goal, p: &Division) -> bool { if g.why == 0 { g.why = p.why; } false }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let integers = outer_of(&g,&t,INT_C);
+    let lists = outer_of(&g,&t,LIST_C);
+    let quotients = new_table();
+    let mut p = Division { integers: integers, lists: lists, quotients: quotients, fresh: vec_new(), facts: vec_new(), visits: 0, linear: false, why: 0 };
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return refuse(&mut g,&p); }
+        g.hyps[i] = x;
+    }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x == 0 { return refuse(&mut g,&p); }
+    g.claim = x;
+    let of = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    append(&mut g.hyps,&p.facts);
+    true
+}

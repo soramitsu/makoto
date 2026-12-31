@@ -51,7 +51,7 @@ optimum to set and score the target.
 
 ## The seven 640D cases
 
-The [search rules](../../../../selfhost/learn/early.mkt)
+The [search rules](../../../../toolchain/learn/early.mkt)
 reuse measured points and the existing 16-probe schedule. No extra
 evaluations are reserved for deciding when to change direction.
 
@@ -72,7 +72,7 @@ evaluations are reserved for deciding when to change direction.
   keeps the record fourth center after confirming the third center
   strictly beat its probes, the partial fit improved on it and the
   full fourth fit improved again. The strict comparison protects
-  [an existing test](../../../../selfhost/learn/early.mkt)
+  [an existing test](../../../../toolchain/learn/early.mkt)
   where the third center ties its probe.
 * **20648** had no probe below the midpoint in the first three
   batches, even as its second and third fitted centers set records.
@@ -193,7 +193,7 @@ had slowed by 0.9%, then by 1.8% on repeat. We separated the cost
 of generating candidate inputs from the time spent evaluating
 Weierstrass.
 
-The [probe code](../../../../selfhost/learn/projection.mkt)
+The [probe code](../../../../toolchain/learn/projection.mkt)
 uses the existing packed representation on eligible equal-span boxes.
 At the original midpoint, every coordinate has the same high and
 low endpoint. We compute both once. For the key that identifies an
@@ -324,7 +324,7 @@ gzip -dc bend8/paths.csv.gz | cmp - "$work/paths.csv"
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `trough7` and `bend8`.

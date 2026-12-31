@@ -75,57 +75,6 @@ fn string(s: &[u8], p: usize, name: &[u8]) -> Option<Vec<u8>>
     decode(&quoted)
 }
 
-fn visit_inputs(kind: usize, cases: &[u8], template: &[u8]) -> Option<bool>
-    uses alloc, io
-{
-    let mark = find(&template, b"@", 0);
-    if mark >= template.len() || !unique(&template, b"@") {
-        return None;
-    }
-    print_bytes(&template[0..mark]);
-    let mut cursor = [0usize];
-    if kind != 1 {
-        print_str("[");
-    }
-    let count = if kind == 1 { 12usize } else if kind == 2 { 57usize } else { 10usize };
-    for i in 0usize..count {
-        let line = row(&cases, &mut cursor);
-        let s = line?;
-        if i > 0 {
-            print_str(",");
-            if kind == 2 {
-                println();
-            }
-        }
-        if kind == 3 {
-            print_str("vec!");
-            print_bytes(&s);
-        } else {
-            let tab = find(&s, b"\t", 0);
-            if tab == 0 || tab >= s.len() {
-                return None;
-            }
-            if kind == 1 {
-                print_str("(vec!");
-            }
-            print_bytes(&s[0..tab]);
-            if kind == 1 {
-                print_str(",vec!");
-                print_bytes(&s[tab + 1..s.len()]);
-                print_str(")");
-            }
-        }
-    }
-    if cursor[0] != cases.len() {
-        return None;
-    }
-    if kind != 1 {
-        print_str("]");
-    }
-    print_bytes(&template[mark + 1..template.len()]);
-    Some(true)
-}
-
 fn comparison(pair: &[u8], j: usize, observed: &[u8]) -> Option<bool>
     uses io
 {
@@ -155,15 +104,11 @@ fn comparison(pair: &[u8], j: usize, observed: &[u8]) -> Option<bool>
 fn scalar(s: &[u8], index: usize, observed: &[u8]) -> Option<bool>
     uses io, alloc
 {
-    let a = find(&s, b"\t", 0);
-    if a >= s.len() {
+    let b = find(&s, b"\t", 0);
+    if b == 0 || b >= s.len() {
         return None;
     }
-    let b = find(&s, b"\t", a + 1);
-    if b <= a + 1 || b >= s.len() {
-        return None;
-    }
-    let reject = equal(&s[a + 1..b], b"none");
+    let reject = equal(&s[0..b], b"none");
     if reject != equal(&observed, b"none") {
         return None;
     }
@@ -174,7 +119,7 @@ fn scalar(s: &[u8], index: usize, observed: &[u8]) -> Option<bool>
         print_str("none");
     } else {
         let c = find(&observed, b" ", 0);
-        if c >= observed.len() || !equal(&s[a + 1..b], &observed[0..c]) {
+        if c >= observed.len() || !equal(&s[0..b], &observed[0..c]) {
             return None;
         }
         let d = find(&observed, b" ", c + 1);
@@ -309,29 +254,37 @@ fn run() -> Option<bool>
         print_str("}\n");
         return Some(true);
     }
-    if equal(&action, b"typed-source") || equal(&action, b"typed-checks") {
+    if equal(&action, b"variant") {
+        let rules = input(3)?;
+        let changed = variant(&data, &rules, argument(4, 11)? as usize)?;
+        print_bytes(&changed);
+        return Some(true);
+    }
+    if equal(&action, b"instrument") {
+        let hooks = input(3)?;
+        return instrument(&data, &hooks);
+    }
+    if equal(&action, b"visits") {
+        return visits(&data);
+    }
+    if equal(&action, b"limits") {
+        let model = input(3)?;
+        return limits(&data, &model);
+    }
+    if equal(&action, b"forms") {
+        let reviewed = input(3)?;
+        return forms(&data, &reviewed);
+    }
+    if equal(&action, b"typed-checks") {
         let rules = input(3)?;
         let cases = input(4)?;
         let n = argument(5, 12)? as usize;
         let scoped = argument(6, 1)? == 1;
-        if equal(&action, b"typed-source") {
-            let probe = input(7)?;
-            return typed_source(&data, &rules, &cases, &probe, n, scoped);
-        }
         return typed_checks(&data, &rules, &cases, n, scoped);
-    }
-    if equal(&action, b"integer-rust") {
-        let forms = input(3)?;
-        scalar_forms(&data, &forms)?;
-        let controls = input(4)?;
-        let cases = input(5)?;
-        let template = input(6)?;
-        let driver = integer_cases(&cases, &template, true)?;
-        return integer_source(&data, &controls, &driver);
     }
     if equal(&action, b"integer-lean") {
         let template = input(3)?;
-        let code = integer_cases(&data, &template, false)?;
+        let code = integer_cases(&data, &template)?;
         print_bytes(&code);
         return Some(true);
     }
@@ -339,24 +292,9 @@ fn run() -> Option<bool>
         let model = input(3)?;
         return integer_checks(&data, &model);
     }
-    if equal(&action, b"instrument") {
-        return instrument(&data);
-    }
     if equal(&action, b"boundary") {
         let goals = input(3)?;
         return boundary(&data, &goals);
-    }
-    if equal(&action, b"scoped-source") || equal(&action, b"sparse-source") {
-        let rules = input(3)?;
-        let n = argument(4, 9)? as usize;
-        let aux = input(5)?;
-        if equal(&action, b"scoped-source") {
-            return scoped_source(&data, &rules, n, &aux);
-        }
-        return sparse_source(&data, &rules, n, &aux);
-    }
-    if equal(&action, b"scoped-driver") {
-        return scoped_driver(&data, argument(3, 7)? as usize);
     }
     if equal(&action, b"scoped-checks") {
         return scoped_checks(&data, argument(3, 7)? as usize);
@@ -366,10 +304,6 @@ fn run() -> Option<bool>
     }
     if equal(&action, b"products") {
         return sparse_checks(&data, true);
-    }
-    if equal(&action, b"pruned") {
-        let cases = input(3)?;
-        return pruned(&data, &cases);
     }
     if equal(&action, b"fixture") {
         if data.len() < 1 || data[data.len() - 1] != 10 {
@@ -395,21 +329,6 @@ fn run() -> Option<bool>
         print_bytes(&label);
         return Some(true);
     }
-    if equal(&action, b"visitor") {
-        let cut = find(&data, b"fn directions(", 0);
-        if cut >= data.len() {
-            return None;
-        }
-        let body = replace_all(&data[0..cut], b"//!", b"//")?;
-        print_str("#![allow(dead_code,unused_imports)]\nmod visitor {\n");
-        print_bytes(&body);
-        let cases = input(3)?;
-        let template = input(4)?;
-        let k = argument(5, 3)?;
-        visit_inputs(k as usize, &cases, &template)?;
-        print_str("\n}\nfn main(){visitor::run()}\n");
-        return Some(true);
-    }
     if equal(&action, b"cases") {
         let cases = input(3)?;
         let k = argument(4, 3)?;
@@ -428,110 +347,6 @@ fn main() -> u8
             1
         },
     }
-}
-
-// Track every self.visit and self.term call in source order. The live
-// instrumentation also verifies the increment on every attempted visit.
-fn calls(body: &[u8], expected: &[u8]) -> Option<bool>
-    uses alloc
-{
-    let mut pos = 0usize;
-    let mut out: Vec<u8> = vec_new();
-    while pos < body.len()
-        decreases body.len() - pos
-    {
-        let a = find(&body, b"self.visit(", pos);
-        let b = find(&body, b"self.term(", pos);
-        let start = if a < b { a } else { b };
-        if start >= body.len() {
-            break;
-        }
-        let stop = find(&body, b")", start);
-        if start < pos || stop < start || stop >= body.len() {
-            return None;
-        }
-        let ok = append(&mut out, &body[start..stop + 1]);
-        if !ok {
-            return None;
-        }
-        pos = stop + 1;
-    }
-    if !equal(&out, &expected) {
-        return None;
-    }
-    Some(true)
-}
-
-fn guard(data: &[u8]) -> Option<bool>
-    uses alloc
-{
-    if !unique(&data, b"const MAX_TERMS: usize = 4096;")
-        || !unique(&data, b"const MAX_DEPTH: usize = 128;") {
-        return None;
-    }
-    let visit = section(&data, b"fn visit(", b"fn hypothesis(")?;
-    let checked = words(&visit)?;
-    if !equal(
-        &checked,
-        b"fn visit(&mut self, depth: usize) -> Result<()> { self.terms += 1; if self.terms > MAX_TERMS || depth > MAX_DEPTH { return Err(\"native proof limit: term count or depth\".into()); } Ok(()) }",
-    ) {
-        return None;
-    }
-    let entry = section(&data, b"fn term(", b"match t {")?;
-    let start = words(&entry)?;
-    if !equal(
-        &start,
-        b"fn term(&mut self, t: &Term, depth: usize) -> Result<Value> { self.visit(depth)?; let child = depth + 1;",
-    ) {
-        return None;
-    }
-    Some(true)
-}
-
-fn instrument(data: &[u8]) -> Option<bool>
-    uses io, alloc
-{
-    guard(&data)?;
-    let body = words(&data)?;
-    let hyps = section(&body, b"fn hypothesis(", b"fn term(")?;
-    if !unique(&hyps, b"if let Term::Infix(Op::Eq, left, right) = t {") {
-        return None;
-    }
-    calls(&hyps, b"self.visit(0)self.term(left, 1)self.term(right, 1)self.term(t, 0)")?;
-    let scalars = section(&body, b"fn term(", b"\"Makoto.Seq.len\"")?;
-    calls(
-        &scalars,
-        b"self.visit(depth)self.term(a, child)self.term(a, child)self.term(a, child)self.term(left, child)self.term(right, child)self.term(&args[0], child)",
-    )?;
-    let scoped = section(&body, b"Term::Let(binder, carrier, value, body) => {", b"Term::Forall(")?;
-    calls(&scoped, b"self.term(value, child)self.term(body, child)")?;
-    let goal = section(&body, b"fn translate(goal: &Goal", b"pending.reverse();")?;
-    if !unique(&goal, b"terms: 0,")
-        || find(&goal, b"ctx.term(&goal.claim, 0)", 0) >= find(&goal, b"for hyp in &goal.hyps", 0)
-        || find(&goal, b"for hyp in &goal.hyps", 0) >= find(&goal, b"ctx.hypothesis(&hyp.term)", 0)
-        || !unique(&goal, b"ctx.hypothesis(&hyp.term)") {
-        return None;
-    }
-    let lower = production(&data)?;
-    let traced = replace_unique(
-        &lower,
-        b"        self.terms += 1;",
-        b"        self.terms += 1;\n        super::VISITS.with_borrow_mut(|v| v.push((self.terms,depth)));",
-    )?;
-    print_str("#![allow(unused_imports,dead_code)]\nmod lower {\n");
-    print_bytes(&traced);
-    print_str("\n}\nmod lower_prefix;\n");
-    Some(true)
-}
-
-fn production(data: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let n = find(&data, b"\n#[cfg(test)]\nmod tests {", 0);
-    if n >= data.len() {
-        return None;
-    }
-    replace_all(&data[0..n], b"//!", b"//")
 }
 
 // Zero starts a new root. Collapse only adjacent identical depth traces.
@@ -592,6 +407,147 @@ fn repeat_trace(count: usize, trace: &[u8])
     print_str("]).flatten");
 }
 
+// The reviewed text of the visitors. The comparisons below cover the
+// expressions of the tables only, so a change of these lines needs a review
+// of the model and of the tables first.
+fn guard(data: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if !unique(&data, b"const MAX_TERMS: usize = 4096;")
+        || !unique(&data, b"const MAX_DEPTH: usize = 128;") {
+        return None;
+    }
+    let visit = section(&data, b"fn visit(", b"fn truth_value(")?;
+    let checked = words(&visit)?;
+    if !equal(
+        &checked,
+        b"fn visit(s: &mut Lower, depth: usize, t: &mut Terms) -> bool uses alloc { s.terms += 1; if s.terms > MAX_TERMS || depth > MAX_DEPTH { let v = invalid(&mut s,b\"native proof limit: term count or depth\",&mut t); return false; } true }",
+    ) {
+        return None;
+    }
+    let entry = section(&data, b"fn term(", b"let k = kind(&t,a);")?;
+    let start = words(&entry)?;
+    if !equal(
+        &start,
+        b"fn term(s: &mut Lower, g: &Goal, a: u64, depth: usize, t: &mut Terms) -> Value uses alloc { if !visit(&mut s,depth,&mut t) { return no_value(); } let child = depth+1;",
+    ) {
+        return None;
+    }
+    Some(true)
+}
+
+fn limits(data: &[u8], model: &[u8]) -> Option<bool>
+    uses alloc
+{
+    guard(&data)?;
+    if !unique(&model, b"def maxTerms : Nat := 4096\n")
+        || !unique(&model, b"def maxDepth : Nat := 128\n") {
+        return None;
+    }
+    Some(true)
+}
+
+// Every call that visits an operand, in source order. The instrumented copy
+// also verifies the increment on every attempted visit.
+fn calls(body: &[u8], expected: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let mut pos = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    while pos < body.len()
+        decreases body.len() - pos
+    {
+        let a = find(&body, b"part(&mut s,&g,", pos);
+        let b = find(&body, b"operand_value(&mut s,&g,", pos);
+        let start = if a < b { a } else { b };
+        if start >= body.len() {
+            break;
+        }
+        let stop = find(&body, b")", start);
+        if start < pos || stop < start || stop >= body.len() {
+            return None;
+        }
+        let ok = append(&mut out, &body[start..stop + 1]);
+        if !ok {
+            return None;
+        }
+        pos = stop + 1;
+    }
+    if !equal(&out, &expected) {
+        return None;
+    }
+    Some(true)
+}
+
+fn visits(data: &[u8]) -> Option<bool>
+    uses alloc
+{
+    guard(&data)?;
+    let body = words(&data)?;
+    let premise = section(&body, b"fn hypothesis(", b"if x.kind == SEQUENCE && y.kind == SEQUENCE {")?;
+    if !unique(&premise, b"if kind(&t,a) != INFIX || arg(&t,a,0) != EQ { return sorted(&mut s,&g,a,0,PROPOSITION,&mut t); } if !visit(&mut s,0,&mut t) { return no_value(); }") {
+        return None;
+    }
+    calls(&premise, b"operand_value(&mut s,&g,a,1,1,&mut t)operand_value(&mut s,&g,a,2,1,&mut t)")?;
+    let scalars = section(&body, b"fn term(", b"if k == LET {")?;
+    calls(
+        &scalars,
+        b"part(&mut s,&g,a,0,child,want,&mut t)part(&mut s,&g,a,0,child,INTEGER,&mut t)operand_value(&mut s,&g,a,1,child,&mut t)operand_value(&mut s,&g,a,2,child,&mut t)part(&mut s,&g,a,1,child,PROPOSITION,&mut t)",
+    )?;
+    let scoped = section(&body, b"if k == LET {", b"if k == LIST {")?;
+    calls(&scoped, b"operand_value(&mut s,&g,a,2,child,&mut t)operand_value(&mut s,&g,a,3,child,&mut t)")?;
+    let goal = section(&body, b"fn translate(g: &Goal", b"let mut pending: Vec<u64> = vec_new();")?;
+    if !unique(&goal, b"terms: 0,")
+        || find(&goal, b"sorted(&mut s,&g,g.claim,0,PROPOSITION,&mut t)", 0) >= find(&goal, b"for i in 0usize..g.hyps.len()", 0)
+        || find(&goal, b"for i in 0usize..g.hyps.len()", 0) >= find(&goal, b"hypothesis(&mut s,&g,g.hyps[i],&mut t)", 0)
+        || !unique(&goal, b"hypothesis(&mut s,&g,g.hyps[i],&mut t)") {
+        return None;
+    }
+    Some(true)
+}
+
+// Every hook applies at exactly one place.
+fn instrument(data: &[u8], hooks: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let rules = compact(&hooks)?;
+    let mut text = part(&data, 0, data.len())?;
+    let mut i = 0usize;
+    while item(&rules, 0, i) < rules.len() && i < 16
+        decreases 16 - i
+    {
+        text = variant(&text, &hooks, i + 1)?;
+        i += 1;
+    }
+    if i == 0 || i == 16 {
+        return None;
+    }
+    print_bytes(&text);
+    Some(true)
+}
+
+// The methods that the integer model covers, word for word.
+fn forms(data: &[u8], reviewed: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let table = compact(&reviewed)?;
+    for i in 0usize..6 {
+        let rule = item(&table, 0, i);
+        let first = string(&table, rule, b"start")?;
+        let last = string(&table, rule, b"stop")?;
+        let expected = string(&table, rule, b"expected")?;
+        let text = section(&data, &first, &last)?;
+        let method = words(&text)?;
+        if !equal(&method, &expected) {
+            return None;
+        }
+    }
+    if item(&table, 0, 6) < table.len() {
+        return None;
+    }
+    Some(true)
+}
+
 fn boundary(records: &[u8], goals: &[u8]) -> Option<bool>
     uses io, alloc
 {
@@ -629,20 +585,6 @@ fn variant(data: &[u8], table: &[u8], index: usize) -> Option<Vec<u8>>
     let before = string(&rules, rule, b"old")?;
     let after = string(&rules, rule, b"new")?;
     replace_unique(&data, &before, &after)
-}
-
-fn scoped_source(data: &[u8], table: &[u8], index: usize, model: &[u8]) -> Option<bool>
-    uses io, alloc
-{
-    guard(&data)?;
-    if !unique(&model, b"def maxTerms : Nat := 4096\n")
-        || !unique(&model, b"def maxDepth : Nat := 128\n") {
-        return None;
-    }
-    let changed = variant(&data, &table, index)?;
-    print_bytes(&changed);
-    println();
-    Some(true)
 }
 
 // A near-full count distinguishes refusal at entry, inside an initializer,
@@ -683,43 +625,6 @@ fn scoped_cases(rust: bool, records: &[u8], pos: &mut [usize; 1]) -> Option<bool
     Some(true)
 }
 
-fn scoped_driver(table: &[u8], n: usize) -> Option<bool>
-    uses io, alloc
-{
-    let rules = compact(&table)?;
-    if (n != 1 && n != 7) || item(&rules, 0, 6) < rules.len() {
-        return None;
-    }
-    print_str("#![allow(dead_code, unused_imports)]\n");
-    let mut pos = [0usize];
-    for j in 0usize..2 {
-        if j == 1 {
-            print_str("fn main() {\n");
-        }
-        for i in 0usize..n {
-            if j == 0 {
-                print_str("mod ");
-            }
-            if i == 0 {
-                print_str("baseline");
-            } else {
-                let name = string(&rules, item(&rules, 0, i - 1), b"name")?;
-                print_bytes(&name);
-            }
-            if j == 0 {
-                print_str(" { pub mod lower; mod lower_prefix; mod search; }\n");
-            } else {
-                print_str("::lower::exercise(&[");
-                let emitted = scoped_cases(true, b"", &mut pos);
-                emitted?;
-                print_str("]);\n");
-            }
-        }
-    }
-    print_str("}");
-    Some(true)
-}
-
 fn scoped_checks(records: &[u8], n: usize) -> Option<bool>
     uses io, alloc
 {
@@ -757,25 +662,6 @@ fn scoped_checks(records: &[u8], n: usize) -> Option<bool>
     if pos[0] != records.len() {
         return None;
     }
-    Some(true)
-}
-
-fn sparse_source(data: &[u8], table: &[u8], index: usize, prefix: &[u8]) -> Option<bool>
-    uses io, alloc
-{
-    let lower = production(&data)?;
-    let hooked = replace_unique(
-        &lower,
-        b"ctx.columns.keys().copied(), &branches);",
-        b"ctx.columns.keys().copied(), &branches, ctx.terms);",
-    )?;
-    let changed = variant(&hooked, &table, index)?;
-    let helper = replace_all(&prefix, b"//!", b"//")?;
-    print_str("mod lower {\n");
-    print_bytes(&changed);
-    print_str("\n}\nmod lower_prefix {\n");
-    print_bytes(&helper);
-    print_str("\n}\n");
     Some(true)
 }
 
@@ -920,28 +806,6 @@ fn sparse_checks(data: &[u8], products: bool) -> Option<bool>
     Some(true)
 }
 
-fn pruned(linear: &[u8], cases: &[u8]) -> Option<bool>
-    uses io, alloc
-{
-    let code = section(
-        &linear,
-        b"pub(super) fn variables(t: &Term, out: &mut BTreeSet<Bid>) {",
-        b"\n}\n",
-    )?;
-    let stop = find(&cases, b"pub(super) fn control(", 0);
-    if stop == 0 || stop >= cases.len() {
-        return None;
-    }
-    print_str(
-        "mod linear4 {\nuse std::collections::BTreeSet;\nuse ukehi::term::{Bid, Pat, Term};\n",
-    );
-    print_bytes(&code);
-    print_str("\n}\n}\ntype Branches = Vec<Vec<Vec<i128>>>;\nmod cases {\n");
-    print_bytes(&cases[0..stop]);
-    print_str("\n}\n");
-    Some(true)
-}
-
 // The checked and counterfactual observers compile in distinct modules.
 fn op_name(table: &[u8], index: usize) -> Option<Vec<u8>>
     uses alloc
@@ -950,99 +814,6 @@ fn op_name(table: &[u8], index: usize) -> Option<Vec<u8>>
         return part(b"original", 0, 8);
     }
     string(&table, item(&table, 0, index - 1), b"name")
-}
-
-fn typed_source(
-    data: &[u8],
-    table: &[u8],
-    cases: &[u8],
-    probe: &[u8],
-    n: usize,
-    scoped: bool,
-) -> Option<bool>
-    uses io, alloc
-{
-    let cut = find(&data, b"fn directions(", 0);
-    if cut >= data.len() || (n != 1 && n != if scoped { 12usize } else { 7usize }) {
-        return None;
-    }
-    let source = replace_all(&data[0..cut], b"//!", b"//")?;
-    let rules = compact(&table)?;
-    if scoped {
-        print_str("#![allow(unused_imports, dead_code)]\n");
-    } else {
-        print_str(
-            "#![allow(dead_code, unused_imports)]\nuse ukehi::term::{Op, Term, infix, not};\n",
-        );
-    }
-    for i in 0usize..n {
-        let name = op_name(&rules, i)?;
-        let body = variant(&source, &table, i)?;
-        print_str("mod ");
-        print_bytes(&name);
-        print_str(" {\n");
-        print_bytes(&body);
-        println();
-        print_bytes(&probe);
-        if scoped {
-            print_str("\npub fn run() {\n");
-            let mut at = [0usize];
-            for j in 0usize..16 {
-                let line = row(&cases, &mut at);
-                let s = line?;
-                let a = find(&s, b"\t", 0);
-                if a >= s.len() {
-                    return None;
-                }
-                let b = find(&s, b"\t", a + 1);
-                if b <= a || b >= s.len() {
-                    return None;
-                }
-                print_str("println!(\"{}\", observe(|ids| vec![");
-                print_bytes(&s[a + 1..b]);
-                print_str("]));\n");
-            }
-            print_str("}");
-        }
-        print_str("\n}\n");
-    }
-    if scoped {
-        print_str("mod lower;\nmod lower_prefix;\nmod search;\nmod matrices;\n");
-    }
-    print_str("fn main() {\n");
-    for i in 0usize..n {
-        let name = op_name(&rules, i)?;
-        if scoped {
-            print_bytes(&name);
-            print_str("::run();\n");
-        } else {
-            let mut at = [0usize];
-            for j in 0usize..16 {
-                let line = row(&cases, &mut at);
-                let s = line?;
-                let tab = find(&s, b"\t", 0);
-                if tab >= s.len() {
-                    return None;
-                }
-                print_str("println!(\"{}\", ");
-                print_bytes(&name);
-                print_str("::observe(|");
-                if find(&s[0..tab], b"v[", 0) < tab {
-                    print_str("v");
-                } else {
-                    print_str("_");
-                }
-                print_str("| ");
-                print_bytes(&s[0..tab]);
-                print_str("));\n");
-            }
-        }
-    }
-    if scoped {
-        print_str("println!(\"{}\", matrices::observe());\n");
-    }
-    print_str("}");
-    Some(true)
 }
 
 fn typed_checks(data: &[u8], table: &[u8], cases: &[u8], n: usize, scoped: bool) -> Option<bool>
@@ -1059,14 +830,10 @@ fn typed_checks(data: &[u8], table: &[u8], cases: &[u8], n: usize, scoped: bool)
             if a >= s.len() {
                 return None;
             }
-            let b = find(&s, b"\t", a + 1);
-            if b >= s.len() {
-                return None;
-            }
             print_str("def case_");
             print_bytes(&s[0..a]);
             print_str(" := trace locals (BinderTrace.initial 6 64) [");
-            print_bytes(&s[b + 1..s.len()]);
+            print_bytes(&s[a + 1..s.len()]);
             print_str("]\n");
         }
     }
@@ -1080,7 +847,7 @@ fn typed_checks(data: &[u8], table: &[u8], cases: &[u8], n: usize, scoped: bool)
             let line = row(&cases, &mut at);
             let s = line?;
             let tab = find(&s, b"\t", 0);
-            if tab >= s.len() {
+            if (tab < s.len()) != scoped {
                 return None;
             }
             let r = row(&data, &mut pos);
@@ -1108,7 +875,7 @@ fn typed_checks(data: &[u8], table: &[u8], cases: &[u8], n: usize, scoped: bool)
             } else {
                 print_uint(j as u64);
                 print_str(" : observed ");
-                print_bytes(&s[tab + 1..s.len()]);
+                print_bytes(&s);
             }
             if i == 0 {
                 print_str(" = ");
@@ -1173,7 +940,7 @@ fn scalar_forms(data: &[u8], reviewed: &[u8]) -> Option<bool>
     Some(true)
 }
 
-fn integer_cases(cases: &[u8], template: &[u8], rust: bool) -> Option<Vec<u8>>
+fn integer_cases(cases: &[u8], template: &[u8]) -> Option<Vec<u8>>
     uses alloc
 {
     let mut expr: Vec<u8> = vec_new();
@@ -1181,61 +948,21 @@ fn integer_cases(cases: &[u8], template: &[u8], rust: bool) -> Option<Vec<u8>>
     for i in 0usize..24 {
         let line = row(&cases, &mut cursor);
         let s = line?;
-        let t = find(&s, b"\t", 0);
-        if t >= s.len() {
-            return None;
-        }
         if i > 0 {
             let ok = append(&mut expr, b",\n");
             if !ok {
                 return None;
             }
         }
-        if rust {
-            let ok = append(&mut expr, &s[0..t]);
-            if !ok {
-                return None;
-            }
-        } else {
-            let ok = append(&mut expr, &s[t + 1..s.len()]);
-            if !ok {
-                return None;
-            }
+        let ok = append(&mut expr, &s);
+        if !ok {
+            return None;
         }
     }
     if cursor[0] != cases.len() {
         return None;
     }
     replace_unique(&template, b"@", &expr)
-}
-
-fn integer_source(data: &[u8], controls: &[u8], driver: &[u8]) -> Option<bool>
-    uses io, alloc
-{
-    let cut = find(&data, b"fn directions(", 0);
-    if cut >= data.len() {
-        return None;
-    }
-    let source = replace_all(&data[0..cut], b"//!", b"//")?;
-    print_str("#![allow(unused_imports, dead_code)]\n");
-    for i in 0usize..8 {
-        let code = variant(&source, &controls, i)?;
-        print_str("mod m");
-        print_uint(i as u64);
-        print_str(" {\n");
-        print_bytes(&code);
-        println();
-        print_bytes(&driver);
-        print_str("\n}\n");
-    }
-    print_str("fn main(){\n");
-    for i in 0usize..8 {
-        print_str("m");
-        print_uint(i as u64);
-        print_str("::observe();\n");
-    }
-    print_str("}\n");
-    Some(true)
 }
 
 fn integer_checks(data: &[u8], model: &[u8]) -> Option<bool>

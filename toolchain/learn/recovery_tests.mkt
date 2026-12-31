@@ -1,0 +1,322 @@
+// The score schedules number calls from one. The observation log numbers
+// rows from zero, so a review at call n is followed by probes at row n.
+use probe_log::at;
+use probe_log::uniform;
+use sparse_tests::span;
+use sparse_tests::radius;
+use sparse_tests::clipped;
+
+fn prefix(short: &[u64], full: &[u64], d: usize, n: usize) {
+    assert short.len() == 2*d*n && full.len() == 2*d*(n+16);
+    for i in 0usize..short.len() { assert short[i] == full[i]; }
+}
+
+fn check_axis(log: &[u64], d: usize, start: usize, j: usize, center: u128, step: u128) {
+    for row in start..start+16 {
+        let x = at(&log,d,row,j);
+        let gap = if x >= center { x-center } else { center-x };
+        assert gap == step;
+    }
+}
+
+fn sparse(preview: bool, wins: usize, high: u128, budget: usize) -> Vec<u64> uses alloc {
+    let second = if preview { 97usize } else { 98usize };
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,budget);
+    for call in 1usize..budget+1 {
+        let mut y = 1001u128;
+        if call == 1 { y = 1000; }
+        else if call == 14 { y = 990; }
+        else if call == 15 { y = high; }
+        else if call == 65 { y = if preview { 991u128 } else { 989u128 }; }
+        else if call >= second-16 && call < second-16+wins { y = 988; }
+        else if call == second { y = 994; }
+        else if call == second+1 { y = 987; }
+        else if call == second+17 { y = 992; }
+        else if preview && call == 115 { y = 980; }
+        else if call == 132 { y = 982; }
+        vec_push(&mut costs,y);
+    }
+    uniform(640,span(),0,&costs)
+}
+
+#[test]
+fn sparse_probe_wins_keep_the_preview_and_blend_with_the_incumbent() uses alloc {
+    for i in 0usize..2 {
+        let preview = i == 1;
+        let count = if preview { 132usize } else { 115usize };
+        let winner = if preview { 115usize } else { 99usize };
+        let full = sparse(preview,4,1017,count+16);
+        let short = sparse(preview,4,1017,count);
+        prefix(&short,&full,640,count);
+        let step = radius(640,35,(3+i)*17,4);
+        for j in 0usize..640 {
+            let center = (at(&full,640,count-1,j) + at(&full,640,winner-1,j))/2;
+            check_axis(&full,640,count,j,center,step);
+        }
+        // A fifth win or a gain of exactly half the range keeps the old fit.
+        for k in 0usize..2 {
+            let control = sparse(preview,5-k,1017-(k as u128),count+1);
+            let mut different = false;
+            for j in 0usize..640 {
+                if at(&control,640,count,j) != at(&full,640,count,j) { different = true; }
+            }
+            assert different;
+        }
+    }
+}
+
+fn baseline(call: usize) -> u128 {
+    if call == 1 { return 1000; }
+    if call <= 11 { return 1001; }
+    if call <= 13 { return 997; }
+    980 + ((call%10) as u128)
+}
+
+fn slowing(wins: usize, last: u128, budget: usize) -> Vec<u64> uses alloc {
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,budget);
+    for call in 1usize..budget+1 {
+        let mut y = baseline(call);
+        if call >= 129 && call < 129+wins { y = 980-((call-128) as u128); }
+        else if call == 256 { y = 975; }
+        else if call == 383 { y = last; }
+        vec_push(&mut costs,y);
+    }
+    uniform(640,span(),0,&costs)
+}
+
+#[test]
+fn delayed_sweep_blends_only_after_sustained_then_slowing_progress() uses alloc {
+    let full = slowing(4,971,400);
+    let short = slowing(4,971,384);
+    prefix(&short,&full,640,384);
+    for j in 0usize..640 {
+        let center = (at(&full,640,0,j)+at(&full,640,382,j))/2;
+        check_axis(&full,640,384,j,center,radius(640,45,0,0));
+    }
+    for k in 0usize..2 {
+        let control = slowing(3+k,971-(k as u128),385);
+        let step = radius(640,35,0,0);
+        for j in 0usize..640 {
+            let x = at(&control,640,384,j);
+            assert x == span()/2-step || x == span()/2+step;
+        }
+    }
+}
+
+#[test]
+fn fading_and_renewed_sweeps_keep_different_fractions_of_the_winning_move() uses alloc {
+    let gains = [2u128,4,2,3,4];
+    let quarters = [2usize,2,0,0,3];
+    for k in 0usize..gains.len() {
+        let gain = gains[k];
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,400);
+        for call in 1usize..401 {
+            let mut y = 980u128 + ((call%11) as u128);
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1002; }
+            else if call <= 13 { y = 994; }
+            else if call == 129 { y = 976; }
+            else if call == 193 { y = 975; }
+            else if call == 257 { y = 974; }
+            else if call == 258 { y = 975-gain; }
+            else if call == 321 { y = 974-gain; }
+            else if call == 322 && k >= 2 { y = 973-gain; }
+            vec_push(&mut costs,y);
+        }
+        let rate = if quarters[k] == 0 { 35usize } else { 50usize };
+        sparse_tests::check_delayed(544,&costs,quarters[k],rate,false);
+    }
+}
+
+#[test]
+fn a_late_burst_requires_a_full_window_without_a_new_record() uses alloc {
+    let quarters = [3usize,0,0,2];
+    for k in 0usize..quarters.len() {
+        let early = k == 3;
+        let wins = if k == 2 { 3usize } else { 4usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,400);
+        for call in 1usize..401 {
+            let mut y = baseline(call);
+            if early && call >= 129 && call <= 132 { y = 979-((call-129) as u128); }
+            else if call >= 197-wins && call < 197 { y = 972+((196-call) as u128); }
+            else if call == 320 { y = 971; }
+            else if call == 321 { y = if k == 1 { 970u128 } else { 971u128 }; }
+            vec_push(&mut costs,y);
+        }
+        // The earlier sustained sweep takes priority when both are present.
+        let rate = if early { 45usize } else { 35usize };
+        sparse_tests::check_delayed(544,&costs,quarters[k],rate,false);
+    }
+}
+
+fn burst_probes(log: &[u64], start: usize, rate: usize) {
+    let decay = if rate == 35 { 2usize } else { 4usize };
+    let step = radius(545,rate,start-384,decay);
+    clipped(&log,545,start,start-1,step);
+}
+
+#[test]
+fn a_reversed_burst_regroups_when_progress_slows_or_after_one_more_window() uses alloc {
+    let review = 384usize+18*17;
+    let extended = review+4*17;
+    let burst = [987u128,987,987,988,987];
+    let following = [988u128,988,988,989,987];
+    let recent = [966u128,965,965,966,966];
+    let last = [964u128,964,965,964,964];
+    let first_rate = [40usize,35,35,35,35];
+    let later_rate = [40usize,60,40,35,35];
+    for k in 0usize..burst.len() {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,extended+16);
+        for call in 1usize..extended+17 {
+            let mut y = 1001u128+((call%17) as u128);
+            if call <= 384 { y = baseline(call); }
+            else if call == 486 { y = 990; }
+            else if call == 503 { y = burst[k]; }
+            else if call == 520 { y = following[k]; }
+            else if call == review-4*17 { y = 970; }
+            else if call == review { y = recent[k]; }
+            else if call == extended { y = last[k]; }
+            vec_push(&mut costs,y);
+        }
+        let full = uniform(545,span(),0,&costs);
+        burst_probes(&full,review,first_rate[k]);
+        burst_probes(&full,extended,later_rate[k]);
+    }
+}
+
+#[test]
+fn rough_joint_fits_recover_around_a_measured_winner() uses alloc {
+    let widths = [320usize,640,640,640];
+    let gains = [90u128,90,10,11];
+    let starts = [64usize,64,96,128];
+    for k in 0usize..widths.len() {
+        let d = widths[k];
+        let start = starts[k];
+        let gain = gains[k];
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,start+16);
+        for call in 1usize..start+17 {
+            let mut y = 995u128;
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1010; }
+            else if call == 12 { y = 1000-gain; }
+            else if call == 20 && gain > 80 { y = 900; }
+            else if call == 21 { y = 975; }
+            else if call == 31 || call == 68 { y = 1006; }
+            else if call == 85 { y = 950; }
+            vec_push(&mut costs,y);
+        }
+        let full = uniform(d,span(),0,&costs);
+        let winner = sparse_tests::winner(&costs[0..start]);
+        let mut moved = false;
+        for j in 0usize..d {
+            if at(&full,d,winner,j) != at(&full,d,0,j) { moved = true; }
+        }
+        assert moved;
+        let rate = if d == 320 { 15usize } else { 50usize };
+        clipped(&full,d,start,winner,radius(d,rate,0,0));
+    }
+}
+
+fn opposing(second: u128, third: u128, count: usize, budget: usize) -> Vec<u64> uses alloc {
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,budget);
+    for call in 1usize..budget+1 {
+        let mut y = 1001u128+((call%7) as u128);
+        if call == 1 { y = 1000; }
+        else if call <= 11 { y = 1001; }
+        else if call == 12 { y = 998; }
+        else if call == 14 { y = 980; }
+        else if call == 65 { y = 990; }
+        else if call == 81 { y = if count == 1 { 992u128 } else { 989u128 }; }
+        else if call >= 82 && call < 81+count { y = 997; }
+        else if call == 97 { y = second; }
+        else if call == 98 { y = 995; }
+        else if call >= 99 && call < 98+count { y = 998; }
+        else if call == 114 { y = third; }
+        vec_push(&mut costs,y);
+    }
+    uniform(640,span(),0,&costs)
+}
+
+#[test]
+fn after_a_preview_recheck_opposing_centers_and_probe_winners() uses alloc {
+    let second = [985u128,985,990,990,990];
+    let third = [997u128,995,987,987,987];
+    let counts = [1usize,1,1,8,9];
+    let starts = [166usize,166,404,404,404];
+    // A tied third winner and exactly half improving both keep the old decay.
+    let decay = [4usize,2,4,2,4];
+    for k in 0usize..counts.len() {
+        let start = starts[k];
+        let full = opposing(second[k],third[k],counts[k],start+16);
+        let short = opposing(second[k],third[k],counts[k],start);
+        prefix(&short,&full,640,start);
+        clipped(&full,640,start,start-1,radius(640,35,start-64,decay[k]));
+    }
+}
+
+#[test]
+fn a_weak_joint_fit_waits_for_three_strict_center_losses() uses alloc {
+    let review = 64usize+17*17;
+    let centers = [980u128,981,982,983, 981,981,982,983, 980,981,982,981, 980,981,982,983];
+    for k in 0usize..4 {
+        let wins = if k == 3 { 4usize } else { 3usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,review+16);
+        for call in 1usize..review+17 {
+            let mut y = 1001u128+((call%7) as u128);
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if call == 12 { y = 999; }
+            else if call == 14 { y = 980; }
+            else if call >= 65 && call < 65+wins { y = 990; }
+            else if (call >= 81 && call <= 84) || call == 97 { y = 989; }
+            else if call == 98 { y = 992; }
+            else if call == 114 { y = 988; }
+            else if call >= 302 && call <= review && (call-302)%17 == 0 {
+                y = centers[4*k+(call-302)/17];
+            }
+            vec_push(&mut costs,y);
+        }
+        let full = uniform(544,span(),0,&costs);
+        let decay = if k == 0 { 4usize } else { 2usize };
+        let step = radius(544,35,review-64,decay);
+        for j in 0usize..544 {
+            check_axis(&full,544,review,j,at(&full,544,review-1,j),step);
+        }
+    }
+}
+
+#[test]
+fn uniform_word_probes_match_the_full_width_path() uses alloc {
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,165);
+    for call in 1usize..166 {
+        let mut y = 995u128+((call%17) as u128);
+        if call == 1 { y = 1000; }
+        else if call <= 11 { y = 1010; }
+        else if call == 12 { y = 910; }
+        else if call == 20 { y = 900; }
+        else if call == 21 { y = 975; }
+        else if call == 31 { y = 1006; }
+        vec_push(&mut costs,y);
+    }
+    // A trailing fixed field changes the layout without adding a movable axis.
+    for k in 0usize..2 {
+        let limit = if k == 0 { span()-1 } else { u64::MAX as u128 };
+        let narrow = uniform(320,limit,0,&costs);
+        let wide = uniform(320,limit,1,&costs);
+        for row in 0usize..165 {
+            for j in 0usize..320 {
+                assert at(&narrow,320,row,j) == at(&wide,321,row,j);
+            }
+            assert at(&wide,321,row,320) == 0;
+        }
+    }
+}

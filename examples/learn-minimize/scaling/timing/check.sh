@@ -23,7 +23,7 @@ reject sh "$here/target_time.sh" --study plateau --previous stalls --out "$tmp/d
 grep -q '^refusing to overwrite' "$tmp/error"
 [ ! -e "$tmp/wrong.csv" ]
 if [ "${1:-}" = --live ]; then
-    seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+    seed=${MAKOTO_SEED:-$here/../../../target/toolchain/makoto-seed}
     . "$here/coco/build.sh"
     coco_compile "$here" "$tmp"
     previous=stalls

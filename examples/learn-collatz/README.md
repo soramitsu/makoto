@@ -27,7 +27,7 @@ most 16, only the classes of 0 and 1 need `m >= 1`.
 
 The rows are the 8,192 integers 3 mod 4 below `2^15`, and a larger first
 index `j` means a harder class. Four seeded partitions each give 16 pools
-of 512. [Learn](../../selfhost/learn/pool.mkt) measures 32 rows per pool
+of 512. [Learn](../../toolchain/learn/pool.mkt) measures 32 rows per pool
 from three features: trailing ones, binary digit sum and odd steps among
 the first 8. The controls measure the first 32 shuffled rows, or the top 32
 by one feature. The pools reuse integers across partitions, so the 64

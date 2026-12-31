@@ -178,7 +178,7 @@ different functions and are reported separately.
 
 Run from `examples/learn-minimize/scaling`. The archived comparison
 uses Kamotsu, gzip and shell utilities. For live runs, build the
-[self-hosted compiler](../../../../selfhost/README.md) or set `MAKOTO_SEED`
+[self-hosted compiler](../../../../toolchain/README.md) or set `MAKOTO_SEED`
 to its absolute path. Use C11, C++17, Python 3.12 with development headers
 and the [pinned packages](../requirements.txt). The search and callback timers exclude
 problem construction, compilation and imports. For long selections,

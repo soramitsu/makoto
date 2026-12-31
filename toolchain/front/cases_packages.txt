@@ -1,0 +1,634 @@
+# package-codec 0.1
+== src/codec.mkt
+pub fn encode(x: u16) -> [u8; 2] {
+    [(x & 0xFF) as u8, (x >> 8) as u8]
+}
+
+pub fn decode(b: [u8; 2]) -> u16 {
+    (b[0] as u16) | ((b[1] as u16) << 8)
+}
+== src/codec.proof.mkt
+/// Decoding the bytes of a 16-bit value gives the value back.
+pub lemma decode_encode(x: int)
+    requires 0 <= x < 65536
+    ensures decode_spec(encode_spec(x)[0], encode_spec(x)[1]) == x
+{
+    assert x % 256 + 256 * (x / 256) == x by arith;
+}
+
+/// Encoding the value of a byte pair gives the pair back.
+pub lemma encode_decode(lo: int, hi: int)
+    requires 0 <= lo < 256 && 0 <= hi < 256
+    ensures encode_spec(decode_spec(lo, hi)) == [lo, hi]
+{
+    assert (lo + 256 * hi) % 256 == lo by arith;
+    assert (lo + 256 * hi) / 256 == hi by arith;
+}
+== src/codec.spec.mkt
+// Acceptance package 3: a little-endian u16 codec, with the caller in a separate module.
+
+/// The bytes of a 16-bit value `x`, least significant first: the pure model of `encode`.
+pub spec fn encode_spec(x: int) -> Seq<int> {
+    Seq::empty().push(x % 256).push(x / 256)
+}
+
+/// The value of the little-endian byte pair `lo`, `hi`: the pure model of `decode`.
+pub spec fn decode_spec(lo: int, hi: int) -> int {
+    lo + 256 * hi
+}
+
+pub fn encode(x: u16) -> [u8; 2]
+    ensures result[0] == encode_spec(x as int)[0]
+    ensures result[1] == encode_spec(x as int)[1];
+
+pub fn decode(b: [u8; 2]) -> u16
+    ensures result == decode_spec(b[0] as int, b[1] as int);
+
+example encode(0x1234) == [0x34, 0x12];
+example encode(0x1234) != [0x12, 0x34];
+example decode([0x34, 0x12]) == 0x1234;
+example decode([0x34, 0x12]) != 0x3412;
+== src/main.mkt
+mod codec;
+mod wire;
+
+use codec::encode;
+use wire::round_trip;
+
+fn main()
+    uses io
+{
+    let y = round_trip(0xBEEF);
+    print_uint(y as u64);
+    println();
+    let b = encode(0x1234);
+    print_uint(b[0] as u64);
+    print_str(" ");
+    print_uint(b[1] as u64);
+    println();
+}
+
+#[test]
+fn round_trip_of_zero() {
+    let y = round_trip(0);
+    assert y == 0;
+}
+
+#[test]
+fn round_trip_of_max() {
+    let y = round_trip(u16::MAX);
+    assert y == u16::MAX;
+}
+== src/wire.mkt
+use codec::encode;
+use codec::decode;
+use codec::decode_encode;
+
+pub fn round_trip(x: u16) -> u16 {
+    let bytes = encode(x);
+    let y = decode(bytes);
+    proof {
+        decode_encode(x as int);
+    }
+    y
+}
+== src/wire.spec.mkt
+/// Encodes and decodes a word: the caller's round trip.
+pub fn round_trip(x: u16) -> u16
+    ensures result == x;
+
+example round_trip(7) == 7;
+example round_trip(7) != 8;
+--
+core sha256:c41043d83f25f850f9fd71fdfa3751567b57b0145ee89e9d36446240cb0d17f8
+# package-divrem 0.1
+== src/divrem.mkt
+pub fn quot(x: i32, y: i32) -> Option<i32> {
+    if y == 0 {
+        return None;
+    }
+    if x == i32::MIN && y == -1 {
+        return None;
+    }
+    Some(x / y)
+}
+
+pub fn rem(x: i32, y: i32) -> Option<i32> {
+    if y == 0 || (x == i32::MIN && y == -1) { None } else { Some(x % y) }
+}
+== src/divrem.proof.mkt
+/// The model is truncated division: `x == q * y + r`, `|r| < |y|`, and `r` is zero or has
+/// the sign of `x`.
+pub lemma truncation(x: i32, y: i32)
+    requires y != 0
+    ensures x == tquot(x, y) * y + trem(x, y)
+    ensures abs(trem(x, y)) < abs(y as int)
+    ensures trem(x, y) == 0 || (trem(x, y) < 0) == (x < 0)
+{
+    if x >= 0 {
+        assert tquot(x, y) == x / y;
+    } else {
+        assert tquot(x, y) == -(-x / y);
+    }
+}
+== src/divrem.spec.mkt
+// Acceptance package 5: checked truncated division and remainder.
+
+/// Truncated division of `x` by `y` is defined: a non-zero divisor and a representable
+/// quotient.
+pub spec fn defined(x: i32, y: i32) -> bool {
+    y != 0 && !(x == i32::MIN && y == -1)
+}
+
+/// The absolute value.
+pub spec fn abs(v: int) -> int {
+    if v < 0 { -v } else { v }
+}
+
+/// The truncated quotient, from the Euclidean operators of specifications.
+pub spec fn tquot(x: i32, y: i32) -> int
+    requires y != 0
+{
+    if x >= 0 { x / y } else { -(-x / y) }
+}
+
+/// The truncated remainder.
+pub spec fn trem(x: i32, y: i32) -> int
+    requires y != 0
+{
+    x - tquot(x, y) * y
+}
+
+pub fn quot(x: i32, y: i32) -> Option<i32>
+    ensures match result {
+        Some(q) => defined(x, y) && q == tquot(x, y),
+        None => !defined(x, y),
+    };
+
+pub fn rem(x: i32, y: i32) -> Option<i32>
+    ensures match result {
+        Some(r) => defined(x, y) && r == trem(x, y),
+        None => !defined(x, y),
+    };
+
+example quot(-7, 2) == Some(-3);
+example quot(-7, 2) != Some(-4);
+example quot(1, 0) == None;
+example quot(i32::MIN, -1) == None;
+example rem(-7, 2) == Some(-1);
+example rem(-7, 2) != Some(1);
+example rem(7, 0) == None;
+== src/main.mkt
+mod divrem;
+
+use divrem::quot;
+use divrem::rem;
+
+fn show(r: Option<i32>)
+    uses io
+{
+    match r {
+        Some(v) => print_int(v as i64),
+        None => print_str("undefined"),
+    }
+    println();
+}
+
+fn main()
+    uses io
+{
+    show(quot(-7, 2));
+    show(rem(-7, 2));
+    show(quot(7, -2));
+    show(rem(7, -2));
+    show(quot(1, 0));
+    show(quot(i32::MIN, -1));
+    show(rem(i32::MIN, -1));
+}
+
+#[test]
+fn min_by_minus_one_is_undefined() {
+    let q = quot(i32::MIN, -1);
+    assert q == None;
+}
+
+#[test]
+fn remainder_has_the_sign_of_the_dividend() {
+    let r = rem(-7, 2);
+    assert r == Some(-1);
+}
+--
+core sha256:719ecc1167474e966daf3635027ea24e78499eba06e2f575bbf289c39b254a52
+# package-fill 0.1
+== src/buffer.mkt
+pub fn fill(a: &mut [u32], lo: usize, hi: usize, v: u32) {
+    let mut i = lo;
+    while i < hi
+        invariant lo <= i <= hi && hi <= a.len()
+        invariant forall |k in lo..i| a[k] == v
+        invariant forall |k in 0..a.len()| (k < lo || i <= k) ==> a[k] == old(a)[k]
+        decreases hi - i
+    {
+        a[i] = v;
+        i += 1;
+    }
+}
+== src/buffer.spec.mkt
+// Acceptance package 4: in-place range fill.
+
+/// Sets every element in `lo..hi` to `v` and leaves the others unchanged.
+pub fn fill(a: &mut [u32], lo: usize, hi: usize, v: u32)
+    requires lo <= hi <= a.len()
+    ensures forall |i in lo..hi| a[i] == v
+    ensures forall |i in 0..a.len()| (i < lo || hi <= i) ==> a[i] == old(a)[i];
+
+example fill([1, 2, 3] => [1, 9, 9], 1, 3, 9);
+example fill([1, 2, 3] => [1, 2, 3], 2, 2, 9);
+example fill([1, 2, 3] => [9, 2, 3], 1, 3, 9) != ();
+example fill([1, 2, 3] => [1, 9, 3], 1, 3, 9) != ();
+== src/main.mkt
+mod buffer;
+
+use buffer::fill;
+
+fn print_all(buf: &[u32])
+    uses io
+{
+    let mut i: usize = 0;
+    while i < buf.len()
+        invariant i <= buf.len()
+        decreases buf.len() - i
+    {
+        print_uint(buf[i] as u64);
+        print_str(" ");
+        i += 1;
+    }
+    println();
+}
+
+fn main()
+    uses io
+{
+    let mut buf: [u32; 4] = [0; 4];
+    fill(&mut buf, 1, 4, 7);
+    print_all(&buf);
+    fill(&mut buf, 0, 0, 9);
+    print_all(&buf);
+    fill(&mut buf, 0, 2, 3);
+    print_all(&buf);
+}
+
+#[test]
+fn empty_range_changes_nothing() {
+    let mut buf: [u32; 3] = [1, 2, 3];
+    fill(&mut buf, 3, 3, 0);
+    assert buf[0] == 1 && buf[1] == 2 && buf[2] == 3;
+}
+
+#[test]
+fn range_ending_at_len() {
+    let mut buf: [u32; 3] = [1, 2, 3];
+    fill(&mut buf, 1, 3, 0);
+    assert buf[0] == 1 && buf[1] == 0 && buf[2] == 0;
+}
+--
+core sha256:f10c934fbbda2d412aa0d51e461441856ae758f917246b8e65b8b89e918740da
+# package-ledger 0.1
+== src/ledger.mkt
+pub fn transfer(ledger: &mut [u64], from: usize, to: usize, amount: u64) -> bool {
+    if ledger[from] < amount {
+        return false;
+    }
+    if ledger[to] > u64::MAX - amount {
+        return false;
+    }
+    ghost let before = ledger;
+    ledger[from] -= amount;
+    ghost let middle = ledger;
+    ledger[to] += amount;
+    proof {
+        sum_update(before, from as int, middle[from]);
+        sum_update(middle, to as int, ledger[to]);
+    }
+    true
+}
+== src/ledger.proof.mkt
+/// Replacing one element changes the sum by exactly the difference. By induction on the
+/// length.
+pub lemma sum_update(s: Seq<u64>, i: int, v: u64)
+    requires 0 <= i < s.len()
+    ensures sum(s.update(i, v)) == sum(s) - s[i] + v
+    decreases s.len()
+{
+    let init = s.subrange(0, s.len() - 1);
+    if i == s.len() - 1 {
+        assert s.update(i, v).subrange(0, s.len() - 1) == init;
+    } else {
+        sum_update(init, i, v);
+        assert s.update(i, v).subrange(0, s.len() - 1) == init.update(i, v);
+    }
+}
+== src/ledger.spec.mkt
+// Acceptance package 7: a transfer between two slots of a ledger.
+
+/// The total of all balances.
+pub spec fn sum(s: Seq<u64>) -> int
+    decreases s.len()
+{
+    if s.len() == 0 { 0 } else { sum(s.subrange(0, s.len() - 1)) + s[s.len() - 1] }
+}
+
+/// Moves `amount` from slot `from` to slot `to` if the funds suffice and the credit fits.
+pub fn transfer(ledger: &mut [u64], from: usize, to: usize, amount: u64) -> bool
+    requires from < ledger.len() && to < ledger.len() && from != to
+    ensures result ==> ledger[from] == old(ledger[from]) - amount
+    ensures result ==> ledger[to] == old(ledger[to]) + amount
+    ensures !result ==> ledger == old(ledger)
+    ensures result <==> old(ledger[from]) >= amount && old(ledger[to]) + amount <= u64::MAX
+    ensures forall |i in 0..ledger.len()| i != from && i != to ==> ledger[i] == old(ledger[i])
+    ensures sum(ledger) == sum(old(ledger));
+
+example transfer([10, 0] => [7, 3], 0, 1, 3) == true;
+example transfer([1, 0] => [1, 0], 0, 1, 3) == false;
+example transfer([10, 0] => [7, 4], 0, 1, 3) != true;
+== src/main.mkt
+mod ledger;
+
+use ledger::transfer;
+
+fn main() -> u8
+    uses io
+{
+    let mut accounts: [u64; 3] = [100, 50, 0];
+    let ok = transfer(&mut accounts, 0, 2, 30);
+    print_bool(ok);
+    println();
+    let mut i: usize = 0;
+    while i < accounts.len()
+        invariant i <= accounts.len()
+        decreases accounts.len() - i
+    {
+        print_uint(accounts[i]);
+        println();
+        i += 1;
+    }
+    let refused = transfer(&mut accounts, 1, 0, 51);
+    print_bool(refused);
+    println();
+    if ok { 0 } else { 1 }
+}
+
+#[test]
+fn transfer_leaves_other_slots() {
+    let mut accounts: [u64; 3] = [5, 6, 7];
+    let ok = transfer(&mut accounts, 0, 1, 5);
+    assert ok;
+    assert accounts[2] == 7;
+}
+
+#[test]
+fn overflowing_credit_is_refused() {
+    let mut accounts: [u64; 2] = [5, u64::MAX];
+    let ok = transfer(&mut accounts, 0, 1, 1);
+    assert !ok;
+    assert accounts[0] == 5;
+}
+--
+core sha256:dbeb4e29061a6fe0c0c47fdee7c2cc97d371c406ecc6e2bfb2df4558054bda16
+# package-mask 0.1
+== src/main.mkt
+mod mask;
+
+use mask::toggle;
+use mask::toggle_twice;
+
+fn main() -> u8
+    uses io
+{
+    let w: u32 = 0xF0F0;
+    let t = toggle(toggle(w, 0xFF), 0xFF);
+    proof {
+        toggle_twice(w, 0xFF);
+    }
+    print_uint(toggle(w, 0xFF) as u64);
+    println();
+    print_uint(t as u64);
+    println();
+    if t == w { 0 } else { 1 }
+}
+
+#[test]
+fn toggle_twice_restores() {
+    let x: u32 = 12345;
+    let y = toggle(toggle(x, 0b101), 0b101);
+    proof {
+        toggle_twice(x, 0b101);
+    }
+    assert y == x;
+}
+== src/mask.mkt
+pub fn toggle(x: u32, m: u32) -> u32 {
+    x ^ m
+}
+== src/mask.proof.mkt
+/// Toggling twice with the same mask restores the word.
+pub lemma toggle_twice(x: u32, m: u32)
+    ensures toggled(toggled(x, m), m) == x
+{
+    assert (x ^ m) ^ m == x by bits;
+}
+== src/mask.spec.mkt
+// Acceptance package 6: toggling a bit mask.
+
+/// The word `x` with the bits of `m` flipped.
+pub spec fn toggled(x: u32, m: u32) -> u32 {
+    x ^ m
+}
+
+pub fn toggle(x: u32, m: u32) -> u32
+    ensures result == toggled(x, m);
+
+example toggle(0b1010, 0b0110) == 0b1100;
+example toggle(0b1010, 0b0110) != 0b1110;
+--
+core sha256:5152fb00e38098819e4eabafb7945b6305e257bca68ecf4cc942af2201639def
+# package-search 0.1
+== src/main.mkt
+mod search;
+
+use search::binary_search;
+
+fn print_result(r: Option<usize>)
+    uses io
+{
+    match r {
+        Some(k) => print_uint(k as u64),
+        None => print_str("none"),
+    }
+    println();
+}
+
+fn main() -> u8
+    uses io
+{
+    let data: [u32; 6] = [1, 3, 5, 7, 9, 11];
+    print_result(binary_search(&data, 7));
+    print_result(binary_search(&data, 4));
+    print_result(binary_search(&data, 1));
+    print_result(binary_search(&data, 11));
+    let empty: [u32; 0] = [];
+    print_result(binary_search(&empty, 4));
+    match binary_search(&data, 9) {
+        Some(k) => {
+            print_str("found at ");
+            print_uint(k as u64);
+            println();
+            0
+        }
+        None => 1,
+    }
+}
+
+#[test]
+fn finds_a_present_element() {
+    let data: [u32; 3] = [2, 4, 6];
+    let r = binary_search(&data, 4);
+    assert r == Some(1);
+}
+
+#[test]
+fn reports_an_absent_element() {
+    let data: [u32; 3] = [2, 4, 6];
+    let r = binary_search(&data, 5);
+    assert r == None;
+}
+
+#[test]
+fn handles_duplicates() {
+    let data: [u32; 4] = [2, 2, 2, 2];
+    let r = binary_search(&data, 2);
+    assert r != None;
+}
+== src/search.mkt
+pub fn binary_search(data: &[u32], target: u32) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = data.len();
+    while lo < hi
+        invariant lo <= hi <= data.len()
+        invariant forall |i in 0..lo| data[i] < target
+        invariant forall |i in hi..data.len()| data[i] > target
+        decreases hi - lo
+    {
+        // The midpoint never overflows: `hi - lo` is at most `data.len()`.
+        let mid = lo + (hi - lo) / 2;
+        let v = data[mid];
+        if v < target {
+            lo = mid + 1;
+        } else if v > target {
+            hi = mid;
+        } else {
+            return Some(mid);
+        }
+    }
+    None
+}
+== src/search.spec.mkt
+// Acceptance package 1: binary search on a sorted slice (kotowari/06-bootstrap.md §4).
+
+/// `a` is sorted in non-decreasing order. Bounded quantifiers, so that the reference
+/// interpreter can check it by enumeration.
+pub spec fn sorted(a: Seq<u32>) -> bool {
+    forall |i in 0..a.len(), j in i..a.len()| a[i] <= a[j]
+}
+
+/// Finds an index of `target` in the sorted slice `data`, if there is one.
+pub fn binary_search(data: &[u32], target: u32) -> Option<usize>
+    requires sorted(data)
+    ensures match result {
+        Some(k) => k < data.len() && data[k] == target,
+        None => forall |i in 0..data.len()| data[i] != target,
+    };
+
+example binary_search([1, 3, 5], 3) == Some(1);
+example binary_search([1, 3, 5], 4) == None;
+example binary_search([], 7) == None;
+example binary_search([2, 2, 2], 2) != None;
+example binary_search([1, 3, 5], 4) != Some(0);
+--
+core sha256:031c717c44e446a7c00c54dbd46b0d1547f5b4829566b94e89873b99abc5eb07
+# package-transfer 0.1
+== src/bank.mkt
+pub fn transfer(from: &mut u64, to: &mut u64, amount: u64) -> bool {
+    if from < amount {
+        return false;
+    }
+    if to > u64::MAX - amount {
+        return false;
+    }
+    from -= amount;
+    to += amount;
+    true
+}
+== src/bank.spec.mkt
+// Acceptance package 2: a transfer between two balances.
+
+/// Moves `amount` from `from` to `to` if the funds suffice and the credit fits.
+pub fn transfer(from: &mut u64, to: &mut u64, amount: u64) -> bool
+    ensures result ==> from == old(from) - amount && to == old(to) + amount
+    ensures !result ==> from == old(from) && to == old(to)
+    ensures result <==> old(from) >= amount && old(to) + amount <= u64::MAX
+    ensures from + to == old(from) + old(to);
+
+example transfer(10 => 7, 5 => 8, 3) == true;
+example transfer(2 => 2, 5 => 5, 3) == false;
+example transfer(10 => 10, 5 => 5, 3) != true;
+example transfer(10 => 7, u64::MAX => u64::MAX, 3) != true;
+== src/main.mkt
+mod bank;
+
+use bank::transfer;
+
+fn report(ok: bool, a: u64, b: u64)
+    uses io
+{
+    print_bool(ok);
+    print_str(" ");
+    print_uint(a);
+    print_str(" ");
+    print_uint(b);
+    println();
+}
+
+fn main()
+    uses io
+{
+    let mut a: u64 = 100;
+    let mut b: u64 = 20;
+    let ok = transfer(&mut a, &mut b, 30);
+    report(ok, a, b);
+    let ok2 = transfer(&mut a, &mut b, 1000);
+    report(ok2, a, b);
+    let mut c: u64 = u64::MAX - 1;
+    let ok3 = transfer(&mut a, &mut c, 10);
+    report(ok3, a, c);
+}
+
+#[test]
+fn insufficient_funds_change_nothing() {
+    let mut a: u64 = 1;
+    let mut b: u64 = 2;
+    let ok = transfer(&mut a, &mut b, 5);
+    assert !ok;
+    assert a == 1 && b == 2;
+}
+
+#[test]
+fn success_conserves_the_sum() {
+    let mut a: u64 = 50;
+    let mut b: u64 = 50;
+    let ok = transfer(&mut a, &mut b, 20);
+    assert ok;
+    assert a + b == 100;
+}
+--
+core sha256:88ad8f6ec4e125e4adc93f18da0e0ae423f9f35d011b3030dd26249a50204387

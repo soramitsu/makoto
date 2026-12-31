@@ -1,0 +1,162 @@
+; getchar has a byte case and two EOF cases. ferror can be set at an
+; early EOF. Checking the flag is essential before deriving i = len.
+; The successful cast from int preserves each unsigned byte.
+(def HiChar (-> ByteStream BiI BiI BiI Prop Prop Prop)
+  (fn input ByteStream len BiI i BiI c BiI eof Prop err Prop
+    (Or (And (Not eof) (And (BiLt i len) (BiEq (input i) c)))
+        (And eof (Or (BiEq i len) err)))))
+(def HiInput (-> ByteStream BiI BiI BiI Prop Prop Prop)
+  (fn input ByteStream len BiI i BiI c BiI eof Prop err Prop
+    (And (HiChar input len i c eof err) (Or (Not eof) (HcEnd err)))))
+(thm HiError
+  (Pi input ByteStream len BiI i BiI c BiI eof Prop err Prop
+    (-> (HiInput input len i c eof err) eof err False))
+  (fn input ByteStream len BiI i BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) end eof failed err
+    (right (HiChar input len i c eof err) (Or (Not eof) (HcEnd err)) rd False
+      (fn more (Not eof) (more end)) (fn ok (HcEnd err) (ok failed)))))
+(thm HiByte
+  (Pi input ByteStream len BiI i BiI c BiI eof Prop err Prop
+    (-> (HiInput input len i c eof err) (HcSome eof)
+      (And (BiLt i len) (BiEq (input i) (HmByte (HcGet c))))))
+  (fn input ByteStream len BiI i BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) more (HcSome eof)
+    (let byte (And (BiLt i len) (BiEq (input i) c))
+    (let stop (Or (BiEq i len) err)
+      (left (HiChar input len i c eof err) (Or (Not eof) (HcEnd err)) rd byte
+        (fn yes (And (Not eof) byte) (right (Not eof) byte yes))
+        (fn no (And eof stop) (more (left eof stop no) byte)))))))
+(thm HiEOF
+  (Pi input ByteStream len BiI i BiI c BiI eof Prop err Prop
+    (-> (HiInput input len i c eof err) (Not (HcSome eof)) (BiEq i len)))
+  (fn input ByteStream len BiI i BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) done (Not (HcSome eof))
+    (let byte (And (BiLt i len) (BiEq (input i) c))
+    (let stop (Or (BiEq i len) err)
+      (left (HiChar input len i c eof err) (Or (Not eof) (HcEnd err)) rd (BiEq i len)
+        (fn yes (And (Not eof) byte) (done (left (Not eof) byte yes) (BiEq i len)))
+        (fn no (And eof stop)
+          (no (BiEq i len) (fn end eof reason stop
+            (reason (BiEq i len) (fn exact (BiEq i len) exact)
+              (fn failure err (HiError input len i c eof err rd end failure (BiEq i len))))))))))))
+
+; Finite returns of the emitted entry loop. The host cursor, vector length
+; and allocation size are separate. The only transition reads through
+; the input helper, tests the source limit and completes a reservation
+; and a byte push. It does not presume any relationship to EcRead.
+(type HiState (-> BiI HvCont))
+(def HiStep (-> ByteStream BiI BiI BiI HiState Prop)
+  (fn input ByteStream len BiI limit BiI max BiI P HiState
+    (Pi i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      (-> (HiInput input len i c eof err) (HcSome eof) (HmRoom n limit)
+          (HvReserve B n cap max (HvPush n (HmByte (HcGet c)) (P (BiS i))))
+          (P i B n cap)))))
+(type HiRun (-> ByteStream BiI BiI Prop))
+; An empty view uses a separate zero-length literal. Its backing bytes
+; need not agree with the vector outside the observed range.
+(def HiView (-> ByteStream BiI HiRun BiI Prop)
+  (fn B ByteStream n BiI run HiRun code BiI
+    (Or (And (BiEq n BiZ)
+          (Pi p Prop (-> (Pi empty ByteStream (-> (run empty BiZ code) p)) p)))
+        (And (BiNe n BiZ) (run B (HcLength n) code)))))
+(def HiExit (-> ByteStream BiI HiRun BiI HiState Prop)
+  (fn input ByteStream len BiI run HiRun code BiI P HiState
+    (Pi i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      (-> (HiInput input len i c eof err) (Not (HcSome eof))
+          (HiView B n run code) (P i B n cap)))))
+; Include overflow and all possible failures of a needed allocation.
+; Failure of check() is nonreturning. There is no rule for it.
+(def HiFail (-> ByteStream BiI BiI BiI BiI HiState Prop)
+  (fn input ByteStream len BiI limit BiI max BiI code BiI P HiState
+    (Pi i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      (-> (HiInput input len i c eof err) (HcSome eof)
+          (Or (Not (HmRoom n limit)) (Or (BiLe max n) (BiLt cap (BiS n))))
+          (BiEq code MaOne) (P i B n cap)))))
+(def HiLoop (-> ByteStream BiI BiI BiI HiRun BiI HiState)
+  (fn input ByteStream len BiI limit BiI max BiI run HiRun code BiI
+      i BiI B ByteStream n BiI cap BiI
+    (Pi P HiState
+      (-> (HiExit input len run code P) (HiFail input len limit max code P)
+          (HiStep input len limit max P) (P i B n cap)))))
+(def HiFinish (-> ByteStream BiI BiI HiRun Prop)
+  (fn input ByteStream len BiI limit BiI run HiRun
+    (EcDrain input len limit (fn B ByteStream n BiI (run B n BiZ)))))
+(def HiSafe (-> ByteStream BiI BiI BiI HiRun HiState)
+  (fn input ByteStream len BiI limit BiI max BiI run HiRun
+      i BiI B ByteStream n BiI cap BiI
+    (-> (BiNat n) (HvValid n cap max) (EcRead input len limit i B n)
+        (HiFinish input len limit run))))
+(thm HiEmpty
+  (-> BiSep (Pi input ByteStream len BiI limit BiI i BiI B ByteStream n BiI
+    (-> (EcRead input len limit i B n) (BiEq n BiZ) (BiEq i BiZ))))
+  (fn sep BiSep input ByteStream len BiI limit BiI i BiI B ByteStream n BiI
+      trace (EcRead input len limit i B n)
+    (trace (fn j BiI buf ByteStream m BiI (-> (BiEq m BiZ) (BiEq j BiZ)))
+      (fn A ByteStream eq (BiEq BiZ BiZ) eq)
+      (fn j BiI buf ByteStream m BiI x BiI out ByteStream
+          prev (-> (BiEq m BiZ) (BiEq j BiZ)) more (BiLt j len) read (BiEq (input j) x)
+          room (EcRoom m limit) write (EcStore buf m (EcValue x) out)
+          eq (BiEq (BiS m) BiZ)
+        (sep m eq (BiEq (BiS j) BiZ))))))
+(thm HiBreak
+  (-> BiSep (Pi input ByteStream len BiI limit BiI max BiI run HiRun
+    (HiExit input len run BiZ (HiSafe input len limit max run))))
+  (fn sep BiSep input ByteStream len BiI limit BiI max BiI run HiRun
+      i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) end (Not (HcSome eof)) called (HiView B n run BiZ)
+      nat (BiNat n) valid (HvValid n cap max) trace (EcRead input len limit i B n)
+      p Prop use (Pi j BiI buf ByteStream size BiI
+        (-> (EcRead input len limit j buf size) (BiEq j len) (run buf size BiZ) p))
+    (let last (HiEOF input len i c eof err rd end)
+    (let empty (Pi q Prop (-> (Pi buf ByteStream (-> (run buf BiZ BiZ) q)) q))
+      (called p
+        (fn blank (And (BiEq n BiZ) empty)
+          (blank p (fn eq (BiEq n BiZ) get empty
+            (get p (fn buf ByteStream ok (run buf BiZ BiZ)
+              (use BiZ buf BiZ
+                (fn P EcState start (Pi A ByteStream (P BiZ A BiZ))
+                    step (EcSome input len limit P) (start buf))
+                (HiEmpty sep input len limit i B n trace eq (fn j BiI (BiEq j len)) last)
+                ok))))))
+        (fn live (And (BiNe n BiZ) (run B (HcLength n) BiZ))
+          (use i B n trace last (right (BiNe n BiZ) (run B n BiZ) live))))))))
+(thm HiRefuse
+  (-> BiSep (Pi input ByteStream len BiI limit BiI max BiI P HiState
+    (HiFail input len limit max BiZ P)))
+  (fn sep BiSep input ByteStream len BiI limit BiI max BiI P HiState
+      i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) more (HcSome eof)
+      fail (Or (Not (HmRoom n limit)) (Or (BiLe max n) (BiLt cap (BiS n))))
+      code (BiEq BiZ MaOne)
+    (sep BiZ (BiSym BiZ MaOne code) (P i B n cap))))
+(thm HiContinue
+  (-> BiInj BiSep (Pi input ByteStream len BiI limit BiI max BiI run HiRun
+    (HiStep input len limit max (HiSafe input len limit max run))))
+  (fn inj BiInj sep BiSep input ByteStream len BiI limit BiI max BiI run HiRun
+      i BiI B ByteStream n BiI cap BiI c BiI eof Prop err Prop
+      rd (HiInput input len i c eof err) more (HcSome eof) room (HmRoom n limit)
+      body (HvReserve B n cap max
+        (HvPush n (HmByte (HcGet c)) (HiSafe input len limit max run (BiS i))))
+      nat (BiNat n) valid (HvValid n cap max) trace (EcRead input len limit i B n)
+    (let x (HmByte (HcGet c)) (let done (HiFinish input len limit run)
+    (let K (HiSafe input len limit max run (BiS i))
+      (HiByte input len i c eof err rd more done
+        (fn lt (BiLt i len) eq (BiEq (input i) x)
+          (HvAppend inj sep B n cap max x K nat valid body done
+            (fn C ByteStream size BiI bound (HvValid (BiS n) size max)
+                push (EcStore B n x C) next (K C (BiS n) size)
+              (next (BiNext BiZ n nat) bound
+                (fn P EcState start (Pi A ByteStream (P BiZ A BiZ)) step (EcSome input len limit P)
+                  (step i B n x C (trace P start step) lt eq room push))))))))))))
+(thm HiDrain
+  (-> BiInj BiSep (Pi input ByteStream len BiI limit BiI max BiI run HiRun B ByteStream
+    (-> (BiNat max) (HiLoop input len limit max run BiZ BiZ B BiZ BiZ)
+        (EcDrain input len limit (fn s ByteStream n BiI (run s n BiZ))))))
+  (fn inj BiInj sep BiSep input ByteStream len BiI limit BiI max BiI run HiRun B ByteStream
+      nat (BiNat max) loop (HiLoop input len limit max run BiZ BiZ B BiZ BiZ)
+    (let P (HiSafe input len limit max run)
+      (loop P (HiBreak sep input len limit max run) (HiRefuse sep input len limit max P)
+        (HiContinue inj sep input len limit max run) (BiSelf BiZ)
+        (pair (BiLe BiZ BiZ) (BiLe BiZ max) (BiSelf BiZ) nat)
+        (fn R EcState start (Pi A ByteStream (R BiZ A BiZ)) step (EcSome input len limit R)
+          (start B))))))

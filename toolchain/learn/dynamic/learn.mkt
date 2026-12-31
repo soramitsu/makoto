@@ -1,0 +1,79 @@
+// (fold|affine|auto) RECORD TEACHER TARGET (--inputs FILE | --samples N) ERROR MODULE MODEL
+// Bind the checked labels to the same observations before searching. An
+// independent interpreter invocation checks the rewritten package later.
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+
+fn labels(rows: &[u8], start: usize, output: element::Kind, n: usize) -> Option<Vec<u64>> uses alloc {
+    let mut y: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut y,n) { return None; }
+    let mut p = start;
+    for i in 0usize..n {
+        let stop = find(&rows,b"\n",p);
+        if stop == rows.len() { return None; }
+        let value = std::decimal::parse_i64(&rows[p..stop])?;
+        if value < output.low || value > output.high { return None; }
+        vec_push(&mut y,value as% u64);
+        p = stop+1;
+    }
+    if p != rows.len() { return None; }
+    Some(y)
+}
+
+fn train(rows: &[u8], off: &[usize], output: element::Kind, site: &splice::Site, teacher: &[u8],
+         mode: &[u8], error: u64) -> Option<readout::Fit> uses alloc, env, fs, io {
+    if equal(&rows[off[2]..off[3]-1],b"recursive") {
+        let schema = branches::decode(&rows[0..off[1]-1])?;
+        let sampling = path_argument(5)?;
+        if !equal(&sampling,b"--inputs") { return None; }
+        let data = batch::read(6,16777216)?;
+        let t = panel::training(&schema,&data)?;
+        if !equal(&rows[off[3]..off[4]-1],&t.input_digest) { return None; }
+        let y = labels(&rows,off[4],output,t.ends.len())?;
+        return readout::records(&t,&y,&schema,&rows[off[1]..off[2]-1],&site.params,&site.prefix,&teacher,&mode,error);
+    }
+    let k = element::kind(&rows[0..off[1]-1])?;
+    let graph = equal(&rows[off[2]..off[3]-1],b"graph");
+    if !graph && !equal(&rows[off[2]..off[3]-1],b"vector")
+        && !equal(&rows[off[2]..off[3]-1],b"slice") { return None; }
+    let t = batch::table(k,graph)?;
+    if !equal(&rows[off[3]..off[4]-1],&t.input_digest) { return None; }
+    let y = labels(&rows,off[4],output,t.ends.len())?;
+    readout::fit(&t,&y,k,&rows[off[1]..off[2]-1],graph,&site.params,&site.prefix,&teacher,&mode,error)
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mut tail = [0u8;1];
+    if os_arg(10,&mut tail) != -2 { return None; }
+    let mode = path_argument(1)?;
+    let rows = batch::read(2,65536)?;
+    let mut off = [0usize;5];
+    for i in 0usize..4 {
+        let p = find(&rows,b"\n",off[i]);
+        if p == rows.len() { return None; }
+        off[i+1] = p+1;
+    }
+    let output = element::kind(&rows[off[1]..off[2]-1])?;
+    let error = batch::limit(output.boolean)?;
+    let teacher = path_argument(3)?;
+    let target = path_argument(4)?;
+    let source = batch::read(8,16777216)?;
+    let site = splice::inspect(&source,&teacher,&target)?;
+    let fitted = train(&rows,&off,output,&site,&teacher,&mode,error)?;
+    let module = splice::replace(&source,&site,&fitted.body)?;
+    let model_path = path_argument(9)?;
+    match std::fs::write_new(&model_path,&fitted.model) {
+        Ok(_) => {},
+        Err(_) => { return None; },
+    }
+    print_bytes(&module);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"learn: incompatible dynamic model, labels or module\n"); 1 },
+    }
+}

@@ -7,16 +7,16 @@ integer arithmetic and branches. The new package needs no learner or table
 of labels when it runs.
 
 The learner is written in Makoto. It needs the
-[self-hosted tools](../../selfhost/README.md) and a C11 compiler.
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler.
 
 ## Try it
 
 Run from the Makoto repository root.
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/geometry/learn.sh examples/learn-geometry \
+sh toolchain/learn/geometry/learn.sh examples/learn-geometry \
   --item band::classify --as band::preview --probes 19 --out "$out/band"
 cat "$out/band/src/band.mkt" "$out/band/learn.json"
 ```
@@ -75,13 +75,13 @@ examples. It is specific to these functions and this pool order. The first
 exact fit can be temporary. For `tilt`, the fit at 11 queries was exact,
 the next three each missed 128 inputs and the fit at 15 was exact again.
 
-A [study program](../../selfhost/learn/geometry/study.mkt) compares the
+A [study program](../../toolchain/learn/geometry/study.mkt) compares the
 original sampler and tree, the original sampler with the new fitter and
 the full geometry method.
 
 ```sh
 study="$out/study"
-sh selfhost/learn/geometry/build.sh target/selfhost/makoto-seed "$study" study
+sh toolchain/learn/geometry/build.sh target/toolchain/makoto-seed "$study" study
 "$study" > "$out/families.csv"
 "$study" --prefixes > "$out/prefixes.csv"
 ```

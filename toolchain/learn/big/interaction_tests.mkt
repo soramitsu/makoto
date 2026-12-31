@@ -1,0 +1,81 @@
+use domain::Axis;
+use score::Source;
+
+#[test]
+fn cross_terms_need_one_call_per_pair() uses alloc, time, io {
+    let bounds = [box_checks::open(),box_checks::open(),box_checks::open(),box_checks::open()];
+    let mut obs: Vec<BigInt> = vec_new();
+    let floor = 1BigInt << 900;
+    let r = box_checks::exercise(score::new(score::CROSS),&bounds,64,Some(floor),None,&mut obs);
+    // There are 15 coefficients, including six off-diagonal terms.
+    assert r.stop == run::TARGET && r.calls <= 22;
+    assert run::value(&r,&obs,r.best) == floor;
+}
+
+fn target(s: Source, budget: usize, goal: BigInt) uses alloc, time, io {
+    let bounds = [box_checks::open(),box_checks::open()];
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(s,&bounds,budget,Some(goal),None,&mut obs);
+    assert r.stop == run::TARGET && r.calls <= budget;
+    assert run::value(&r,&obs,r.best) <= goal;
+    if s.kind == score::RIDGE || s.kind == score::KINK { assert r.evaluations > 0; }
+}
+
+#[test]
+fn sharp_ridges_need_joint_moves() uses alloc, time, io {
+    target(score::new(score::SHARP),40,0);
+}
+
+#[test]
+fn a_ridge_is_followed_when_unit_moves_and_diagonals_fail() uses alloc, time, io {
+    // The descent along x = 3y - 40 requires a move of (3,1).
+    let along = [1000i64,1000,17];
+    let across = [0i64,40,-4];
+    for i in 0usize..3 {
+        let mut s = score::new(score::RIDGE);
+        s.a = along[i] as BigInt;
+        s.b = across[i] as BigInt;
+        target(s,64,0);
+    }
+}
+
+#[test]
+fn a_kink_between_two_coordinates_is_not_mistaken_for_independence() uses alloc, time, io {
+    let offsets = [2i64,5,13,100,-7];
+    for i in 0usize..offsets.len() {
+        let mut s = score::new(score::KINK);
+        s.a = offsets[i] as BigInt;
+        target(s,64,0);
+    }
+}
+
+#[test]
+fn rounded_costs_need_few_more_calls_than_exact_ones() uses alloc, time, io {
+    let sizes = [200usize,4096];
+    let dimensions = [2usize,3,5];
+    let budgets = [25usize,45,85];
+    for k in 0usize..sizes.len() {
+        let bits = sizes[k];
+        for i in 0usize..dimensions.len() {
+            let mut bounds: Vec<Axis> = vec_new();
+            assert vec_try_reserve(&mut bounds,dimensions[i]);
+            for j in 0usize..dimensions[i] { vec_push(&mut bounds,box_checks::open()); }
+            for scale in 0usize..3 {
+                let mut s = score::new(score::ROUNDED);
+                s.power = bits;
+                s.a = 1000;
+                if scale == 1 { s.a = (1BigInt << 30)+7; }
+                if scale == 2 { s.a = 1BigInt << ((bits-20) as u32); }
+                let mut obs: Vec<BigInt> = vec_new();
+                let r = box_checks::exercise(s,&bounds,budgets[i],None,Some(0BigInt),&mut obs);
+                assert r.stop == run::LOWER_BOUND && r.calls <= budgets[i];
+                assert run::value(&r,&obs,r.best) == 0;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fine_texture_does_not_hide_a_bowl() uses alloc, time, io {
+    target(score::new(score::TEXTURE),40,1BigInt << 40);
+}

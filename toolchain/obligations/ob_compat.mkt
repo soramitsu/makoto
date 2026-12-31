@@ -1,0 +1,1575 @@
+// The goals that compare two versions of an interface (kotowari chapter 07).
+// The definitions of both programs are put side by side in one comparison
+// program, and every goal is stated about it. Bodies and proofs are not part
+// of the comparison.
+use std::bytes::equal;
+use core_ids::CLAUSE_PROP;
+use core_ids::CONSTDEF_NAME;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::EXAMPLE_POSITIVE;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U8;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::REFINEDEF_PRED;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_types::base;
+use core_types::base_tag;
+use core_types::put_word;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_goals::oldest_first;
+use ob_items::AXIOM_ITEM;
+use ob_items::EXAMPLE_ITEM;
+use ob_items::FUNCTION_ITEM;
+use ob_items::LEMMA_ITEM;
+use ob_items::OB;
+use ob_items::Obligations;
+use ob_items::REFINEMENT_ITEM;
+use ob_items::SPEC_ITEM;
+use ob_render::Env;
+use ob_render::carrier_of;
+use ob_render::has_payloads;
+use ob_render::is_bool;
+use ob_render::quant_guarded;
+use ob_render::spec_fn_term;
+use ob_render::variant_term;
+use ob_render::wf;
+use ob_state::DECL;
+use ob_state::DRAFT;
+use ob_state::THIS_OTHER;
+use ob_state::new_exec;
+use ob_state::new_state;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::INT_C;
+use ob_term::MATCH;
+use ob_term::NONE;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::STRUCT;
+use ob_term::UNIT;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::conj;
+use ob_term::eq;
+use ob_term::imp_chain;
+use ob_term::infix;
+use ob_term::is_true;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::var;
+use ob_wd::wd_top;
+use ob_world::World;
+use ob_world::cell;
+use ob_world::copy_table;
+use ob_world::enum_def;
+use ob_world::field_name;
+use ob_world::name_text;
+use ob_world::refine_def;
+use ob_world::shape;
+use ob_world::struct_def;
+use ob_world::table;
+use wire::Layout;
+use wire::Type;
+
+// The two sides and the roles of a goal variable.
+pub const OLD: u64 = 0;
+pub const NEW: u64 = 1;
+pub const ENTRY: u64 = 0;
+pub const RESULT: u64 = 1;
+pub const FINAL: u64 = 2;
+pub const BASE: u64 = 3;
+
+// The rules in the order of their names in `rule_name`.
+pub const R_PRECONDITION: u64 = 0;
+pub const R_OUTCOME: u64 = 1;
+pub const R_ENSURES: u64 = 2;
+pub const R_DOMAIN: u64 = 3;
+pub const R_EQUALITY: u64 = 4;
+pub const R_RESULT: u64 = 5;
+pub const R_TYPE: u64 = 6;
+pub const R_EXAMPLE: u64 = 7;
+pub const R_DEFINED: u64 = 8;
+pub const R_REFUTATION: u64 = 9;
+pub fn rule_name(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"precondition outcome ensures_equivalence spec_domain spec_equality spec_result type_correspondence sealed_example definedness refutation",k,&mut out);
+}
+// A counterexample to one of these rules breaks the interface.
+pub fn is_preservation(k: u64) -> bool { k == R_PRECONDITION || k == R_OUTCOME || k == R_DOMAIN || k == R_EQUALITY || k == R_TYPE || k == R_EXAMPLE }
+
+// ---- The comparison program -------------------------------------------------------
+
+// A module of one side: its name there, its name in the comparison program,
+// its owner and its name as strings of the comparison program.
+const MOD: usize = 4;
+
+pub struct Part { p: Image, types: u64, specs: u64, modules: Vec<u64> }
+
+// The rules of the schema where a copy differs from its source.
+struct Kinds { ty: usize, variant: usize, record: usize, call: usize, qname: usize, span: usize }
+
+fn kind_of(s: &Layout, label: &[u8]) -> Option<usize> { let ty = wire::named(&s,&label)?; Some(ty.id) }
+fn kinds(s: &Layout) -> Option<Kinds> {
+    let a = kind_of(&s,b"Ty")?;
+    let b = kind_of(&s,b"SpecVariant")?;
+    let c = kind_of(&s,b"SpecStruct")?;
+    let d = kind_of(&s,b"SpecCall")?;
+    let e = kind_of(&s,b"QName")?;
+    let f = kind_of(&s,b"Span")?;
+    Some(Kinds { ty: a, variant: b, record: c, call: d, qname: e, span: f })
+}
+
+struct Schema { s: Layout, plain: Vec<u8>, k: Kinds }
+
+fn schema() -> Option<Schema> uses alloc {
+    let s = image::schema()?;
+    let plain = image::plain_choices(&s)?;
+    let k = kinds(&s)?;
+    let c = Schema { s: s, plain: plain, k: k };
+    Some(c)
+}
+
+fn moved_text(from: &Image, id: u64, into: &mut Image) -> Option<u64> uses alloc {
+    image::intern(&mut into,&from.bytes[from.starts[id as usize]..from.starts[(id as usize)+1]])
+}
+fn moved_module(part: &Part, id: u64) -> u64 {
+    for i in 0usize..part.modules.len()/MOD { if part.modules[MOD*i] == id { return part.modules[MOD*i+1]+1; } }
+    0
+}
+fn inner(ty: Type) -> Type { Type { id: ty.id, wrappers: ty.wrappers >> 2 } }
+
+// Copy a value of type `ty` from one side into the comparison program. Types
+// and specification functions get their new numbers, modules their new names
+// and every span becomes the dummy span.
+fn carry(c: &Schema, part: &Part, ty: Type, v: u64, into: &mut Image, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let r = c.s.rules[ty.id];
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if v == 0 { return Some(0); }
+        let x = carry(&c,&part,inner(ty),v-1,&mut into,fuel-1)?;
+        return Some(x+1);
+    }
+    if (ty.wrappers & 3) == wire::LIST {
+        let n = len(&part.p,v);
+        if n == 0 { return Some(0); }
+        let base = image::block(&mut into,n+1)?;
+        into.cells[base] = n as u64;
+        for i in 0usize..n {
+            let x = carry(&c,&part,inner(ty),item(&part.p,v,i),&mut into,fuel-1)?;
+            into.cells[base+1+i] = x;
+        }
+        return Some(base as u64);
+    }
+    if r.form == wire::STRING { return moved_text(&part.p,v,&mut into); }
+    if r.form == wire::CHOICE {
+        if c.plain[ty.id] == 1 { return Some(v); }
+        let k = tag(&part.p,v);
+        let base = image::block(&mut into,2)?;
+        into.cells[base] = k;
+        let slot = c.s.slots[r.first+(k as usize)];
+        if slot.id == 0 { return Some(base as u64); }
+        let mut x = payload(&part.p,v);
+        if ty.id == c.k.ty && (k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED) { x += part.types; }
+        else { x = carry(&c,&part,wire::child(slot),x,&mut into,fuel-1)?; }
+        into.cells[base+1] = x;
+        return Some(base as u64);
+    }
+    if r.form != wire::RECORD && r.form != wire::TUPLE { return Some(v); }
+    let base = image::block(&mut into,r.end-r.first)?;
+    if ty.id == c.k.span { into.cells[base] = 4294967295; return Some(base as u64); }
+    for i in r.first..r.end {
+        let at = i-r.first;
+        let own = get(&part.p,v,at);
+        let mut x = 0u64;
+        if at == 0 && (ty.id == c.k.variant || ty.id == c.k.record) { x = own+part.types; }
+        else if at == 0 && ty.id == c.k.call { x = own+part.specs; }
+        else if at == 0 && ty.id == c.k.qname {
+            let id = moved_module(&part,own);
+            if id == 0 { return None; }
+            x = id-1;
+        }
+        else { x = carry(&c,&part,wire::child(c.s.slots[i]),own,&mut into,fuel-1)?; }
+        into.cells[base+at] = x;
+    }
+    Some(base as u64)
+}
+const DEPTH: usize = 512;
+
+// One field of a record, copied.
+fn carry_field(c: &Schema, part: &Part, rule: &[u8], v: u64, field: usize, into: &mut Image) -> Option<u64> uses alloc {
+    let ty = wire::named(&c.s,&rule)?;
+    let slot = c.s.slots[c.s.rules[ty.id].first+field];
+    carry(&c,&part,wire::child(slot),get(&part.p,v,field),&mut into,DEPTH)
+}
+
+// The program with only the function `main`, as the reference builds it.
+fn empty_program() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"@EMPTY@");
+    out
+}
+
+fn text_at(p: &Image, id: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&p.bytes[p.starts[id as usize]..p.starts[(id as usize)+1]]);
+    out
+}
+fn add_module(p: &Image, id: u64, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..out.len() { if out[i] == id { return; } }
+    push(&mut out,id);
+}
+fn add_modules(p: &Image, list: u64, field: usize, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..len(&p,list) { add_module(&p,get(&p,get(&p,item(&p,list,i),field),QNAME_MODULE),&mut out); }
+}
+// The module of the file `src/NAME.mkt`, or an empty text.
+fn file_module(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = path.len();
+    if n <= 8 { return out; }
+    if !equal(&path[0..4],b"src/") || !equal(&path[n-4..n],b".mkt") { return out; }
+    for i in 4usize..n-4 { if path[i] == 47 || path[i] == 46 { return out; } }
+    cat(&mut out,&path[4..n-4]);
+    out
+}
+
+// The owner of a module in lines `MODULE OWNER`, as a range, or 0..0.
+fn owner_of(owners: &[u8], module: &[u8]) -> Range2 {
+    let mut at = 0usize;
+    while at < owners.len() {
+        let mut end = at;
+        while end < owners.len() && owners[end] != 10 { end += 1; }
+        let mut gap = at;
+        while gap < end && owners[gap] != 32 { gap += 1; }
+        if gap < end && equal(&owners[at..gap],&module) { return Range2 { a: gap+1, b: end }; }
+        at = end+1;
+    }
+    Range2 { a: 0, b: 0 }
+}
+#[derive(Copy)]
+struct Range2 { a: usize, b: usize }
+
+// One side of the comparison. The modules get the names compat_SIDE_K in the
+// order of their own names.
+fn side(input: &[u8], owners: &[u8], label: &[u8], types: u64, specs: u64, into: &mut World, why: &mut Vec<u8>) -> Option<Part> uses alloc {
+    let s = image::schema()?;
+    let root = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,root,&input)?;
+    let mut found: Vec<u64> = vec_new();
+    let own = get(&p,p.root,PROGRAM_TYPES);
+    for i in 0usize..len(&p,own) {
+        let d = item(&p,own,i);
+        let body = payload(&p,d);
+        let k = tag(&p,d);
+        let mut q = 0u64;
+        if k == TYPEDEF_STRUCT { q = get(&p,body,STRUCTDEF_NAME); }
+        if k == TYPEDEF_ENUM { q = get(&p,body,ENUMDEF_NAME); }
+        if k == TYPEDEF_REFINE { q = get(&p,body,REFINEDEF_NAME); }
+        add_module(&p,get(&p,q,QNAME_MODULE),&mut found);
+    }
+    add_modules(&p,get(&p,p.root,PROGRAM_CONSTS),CONSTDEF_NAME,&mut found);
+    add_modules(&p,get(&p,p.root,PROGRAM_SPEC_FNS),SPECFN_NAME,&mut found);
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        if get(&p,f,FUNC_INTRINSIC) == 0 { add_module(&p,get(&p,get(&p,f,FUNC_NAME),QNAME_MODULE),&mut found); }
+    }
+    add_modules(&p,get(&p,p.root,PROGRAM_LEMMAS),LEMMA_NAME,&mut found);
+    add_modules(&p,get(&p,p.root,PROGRAM_EXAMPLES),EXAMPLE_NAME,&mut found);
+    // An empty module or one with only aliases has no item, but its file
+    // still gives it a place in the order.
+    let files = get(&p,p.root,PROGRAM_FILES);
+    for i in 0usize..len(&p,files) {
+        let path = text_at(&p,item(&p,files,i));
+        let module = file_module(&path);
+        if module.len() == 0 { continue; }
+        let id = image::intern(&mut p,&module)?;
+        add_module(&p,id,&mut found);
+    }
+    // In the order of the names.
+    for i in 1usize..found.len() {
+        let mut j = i;
+        while j > 0 && image::compare_strings(&p,found[j-1],found[j]) > 0 {
+            let x = found[j-1];
+            found[j-1] = found[j];
+            found[j] = x;
+            j -= 1;
+        }
+    }
+    let mut modules: Vec<u64> = vec_new();
+    for i in 0usize..found.len() {
+        let module = text_at(&p,found[i]);
+        let r = owner_of(&owners,&module);
+        if r.b == 0 {
+            say(&mut why,b"missing ");
+            cat(&mut why,&label);
+            cat(&mut why,b" owner for module ");
+            cat(&mut why,&module);
+            return None;
+        }
+        let mut renamed: Vec<u8> = vec_new();
+        cat(&mut renamed,b"compat_");
+        cat(&mut renamed,&label);
+        cat(&mut renamed,b"_");
+        cat_number(&mut renamed,i as u64);
+        let a = image::intern(&mut into.p,&renamed)?;
+        let b = image::intern(&mut into.p,&owners[r.a..r.b])?;
+        let d = image::intern(&mut into.p,&module)?;
+        push(&mut modules,found[i]);
+        push(&mut modules,a);
+        push(&mut modules,b);
+        push(&mut modules,d);
+    }
+    let part = Part { p: p, types: types, specs: specs, modules: modules };
+    Some(part)
+}
+
+// Copy a list of the program root and add it to `out`.
+fn carry_list(c: &Schema, part: &Part, field: usize, into: &mut Image, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let all = carry_field(&c,&part,b"Program",part.p.root,field,&mut into)?;
+    for i in 0usize..len(&into,all) { push(&mut out,item(&into,all,i)); }
+    Some(())
+}
+fn put_list(w: &mut World, field: usize, items: &[u64]) -> Option<()> uses alloc {
+    let all = image::list(&mut w.p,&items)?;
+    let root = w.p.root;
+    image::set(&mut w.p,root,field,all);
+    Some(())
+}
+
+// ---- Contracts --------------------------------------------------------------------
+
+// The context of a comparison. An entry of `entries` describes the goal at
+// the same place in `goals`.
+pub struct Context {
+    pub w: World,
+    older: Part,
+    newer: Part,
+    schema: Schema,
+    pub goals: Obligations,
+    pub entries: Vec<u64>,
+    // The number of a request and the reason why it has no goals.
+    pub unknown: Vec<u64>,
+}
+// The number of the request, the rule and the list of goal variables:
+// previous, type, side, role, position, two guards.
+pub const ROW: usize = 3;
+pub const ROW_REQUEST: usize = 0;
+pub const ROW_RULE: usize = 1;
+pub const ROW_BINDERS: usize = 2;
+pub const V_TYPE: usize = 1;
+pub const V_SIDE: usize = 2;
+pub const V_ROLE: usize = 3;
+pub const V_AT: usize = 4;
+pub const V_GUARD: usize = 5;
+
+struct Contract { params: Vec<u64>, modes: Vec<u64>, locals: u64, size: usize, ret: u64, needs: u64, gives: u64 }
+
+fn unit_type(w: &mut World) -> Option<u64> uses alloc { let xs = [TY_UNIT, 0u64]; image::node(&mut w.p,&xs) }
+
+fn function_contract(c: &mut Context, new: bool, id: u64) -> Option<Contract> uses alloc {
+    let mut params = 0u64;
+    let mut locals = 0u64;
+    let mut ret = 0u64;
+    let mut needs = 0u64;
+    let mut gives = 0u64;
+    if new {
+        let f = item(&c.newer.p,get(&c.newer.p,c.newer.p.root,PROGRAM_FNS),id as usize);
+        params = carry_field(&c.schema,&c.newer,b"Func",f,FUNC_PARAMS,&mut c.w.p)?;
+        locals = carry_field(&c.schema,&c.newer,b"Func",f,FUNC_LOCALS,&mut c.w.p)?;
+        ret = carry_field(&c.schema,&c.newer,b"Func",f,FUNC_RET,&mut c.w.p)?;
+        needs = carry_field(&c.schema,&c.newer,b"Func",f,FUNC_REQUIRES,&mut c.w.p)?;
+        gives = carry_field(&c.schema,&c.newer,b"Func",f,FUNC_ENSURES,&mut c.w.p)?;
+    } else {
+        let f = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_FNS),id as usize);
+        params = carry_field(&c.schema,&c.older,b"Func",f,FUNC_PARAMS,&mut c.w.p)?;
+        locals = carry_field(&c.schema,&c.older,b"Func",f,FUNC_LOCALS,&mut c.w.p)?;
+        ret = carry_field(&c.schema,&c.older,b"Func",f,FUNC_RET,&mut c.w.p)?;
+        needs = carry_field(&c.schema,&c.older,b"Func",f,FUNC_REQUIRES,&mut c.w.p)?;
+        gives = carry_field(&c.schema,&c.older,b"Func",f,FUNC_ENSURES,&mut c.w.p)?;
+    }
+    let mut ids: Vec<u64> = vec_new();
+    let mut modes: Vec<u64> = vec_new();
+    for i in 0usize..len(&c.w.p,params) {
+        let one = item(&c.w.p,params,i);
+        push(&mut ids,get(&c.w.p,one,PARAM_LOCAL));
+        push(&mut modes,get(&c.w.p,one,PARAM_MODE));
+    }
+    let size = len(&c.w.p,locals);
+    let k = Contract { params: ids, modes: modes, locals: locals, size: size, ret: ret, needs: needs, gives: gives };
+    Some(k)
+}
+
+fn logical(w: &World, params: u64, locals: u64, ret: u64, needs: u64, gives: u64) -> Contract uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    let mut modes: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,params) { push(&mut ids,item(&w.p,params,i)); push(&mut modes,PARAMMODE_VALUE); }
+    let size = len(&w.p,locals);
+    let k = Contract { params: ids, modes: modes, locals: locals, size: size, ret: ret, needs: needs, gives: gives };
+    k
+}
+fn lemma_contract(c: &mut Context, new: bool, id: u64) -> Option<Contract> uses alloc {
+    let ret = unit_type(&mut c.w)?;
+    let mut params = 0u64;
+    let mut locals = 0u64;
+    let mut needs = 0u64;
+    let mut gives = 0u64;
+    if new {
+        let l = item(&c.newer.p,get(&c.newer.p,c.newer.p.root,PROGRAM_LEMMAS),id as usize);
+        params = carry_field(&c.schema,&c.newer,b"Lemma",l,LEMMA_PARAMS,&mut c.w.p)?;
+        locals = carry_field(&c.schema,&c.newer,b"Lemma",l,LEMMA_LOCALS,&mut c.w.p)?;
+        needs = carry_field(&c.schema,&c.newer,b"Lemma",l,LEMMA_REQUIRES,&mut c.w.p)?;
+        gives = carry_field(&c.schema,&c.newer,b"Lemma",l,LEMMA_ENSURES,&mut c.w.p)?;
+    } else {
+        let l = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_LEMMAS),id as usize);
+        params = carry_field(&c.schema,&c.older,b"Lemma",l,LEMMA_PARAMS,&mut c.w.p)?;
+        locals = carry_field(&c.schema,&c.older,b"Lemma",l,LEMMA_LOCALS,&mut c.w.p)?;
+        needs = carry_field(&c.schema,&c.older,b"Lemma",l,LEMMA_REQUIRES,&mut c.w.p)?;
+        gives = carry_field(&c.schema,&c.older,b"Lemma",l,LEMMA_ENSURES,&mut c.w.p)?;
+    }
+    let k = logical(&c.w,params,locals,ret,needs,gives);
+    Some(k)
+}
+fn spec_contract(w: &World, f: u64) -> Contract uses alloc { logical(&w,get(&w.p,f,SPECFN_PARAMS),get(&w.p,f,SPECFN_LOCALS),get(&w.p,f,SPECFN_RET),get(&w.p,f,SPECFN_REQUIRES),0) }
+
+fn param_type(w: &World, c: &Contract, i: usize) -> u64 { get(&w.p,item(&w.p,c.locals,c.params[i] as usize),LOCALDECL_TY) }
+
+// The scope of a contract whose parameters have the given values.
+fn scope_of(w: &mut World, c: &Contract, before: &[u64]) -> Env uses alloc {
+    let cur = table(&mut w,c.size);
+    for i in 0usize..c.params.len() { w.heap[cur+(c.params[i] as usize)] = before[i]; }
+    let prior = copy_table(&mut w,cur,c.size);
+    ob_render::scope(cur,prior,c.size)
+}
+// An independent copy of a scope.
+fn scope_copy(w: &mut World, e: &Env) -> Env uses alloc {
+    let cur = copy_table(&mut w,e.cur,e.size);
+    let mut out = ob_render::scope(cur,e.prior,e.size);
+    out.answer = e.answer;
+    out.self_val = e.self_val;
+    for i in 0usize..e.ids.len() { ob_render::bind(&mut out,e.ids[i],e.vals[i]); }
+    out
+}
+
+fn wrong(w: &mut World, message: &[u8]) -> Option<()> uses alloc { shape(&mut w,0,&message); None }
+
+// ---- Values of one side in the other ----------------------------------------------
+
+// Whether two types have the same name, module and owner before the renaming.
+fn module_row(c: &Context, id: u64) -> Row {
+    for i in 0usize..c.older.modules.len()/MOD { if c.older.modules[MOD*i+1] == id { return Row { good: true, owner: c.older.modules[MOD*i+2], module: c.older.modules[MOD*i+3] }; } }
+    for i in 0usize..c.newer.modules.len()/MOD { if c.newer.modules[MOD*i+1] == id { return Row { good: true, owner: c.newer.modules[MOD*i+2], module: c.newer.modules[MOD*i+3] }; } }
+    Row { good: false, owner: 0, module: 0 }
+}
+#[derive(Copy)]
+struct Row { good: bool, owner: u64, module: u64 }
+fn type_qname(p: &Image, id: u64) -> u64 {
+    let d = item(&p,get(&p,p.root,PROGRAM_TYPES),id as usize);
+    let body = payload(&p,d);
+    let k = tag(&p,d);
+    if k == TYPEDEF_STRUCT { return get(&p,body,STRUCTDEF_NAME); }
+    if k == TYPEDEF_ENUM { return get(&p,body,ENUMDEF_NAME); }
+    get(&p,body,REFINEDEF_NAME)
+}
+fn same_name(c: &Context, a: u64, b: u64) -> bool {
+    let x = type_qname(&c.w.p,a);
+    let y = type_qname(&c.w.p,b);
+    let r = module_row(&c,get(&c.w.p,x,QNAME_MODULE));
+    let s = module_row(&c,get(&c.w.p,y,QNAME_MODULE));
+    get(&c.w.p,x,QNAME_NAME) == get(&c.w.p,y,QNAME_NAME) && r.good && s.good && r.owner == s.owner && r.module == s.module
+}
+// The nominal type of a value in a certificate: OWNER/MODULE::NAME.
+pub fn qualified_type(c: &Context, id: u64) -> Vec<u8> uses alloc {
+    let q = type_qname(&c.w.p,id);
+    let r = module_row(&c,get(&c.w.p,q,QNAME_MODULE));
+    let mut out = text_at(&c.w.p,r.owner);
+    let module = text_at(&c.w.p,r.module);
+    let own = text_at(&c.w.p,get(&c.w.p,q,QNAME_NAME));
+    cat(&mut out,b"/");
+    cat(&mut out,&module);
+    cat(&mut out,b"::");
+    cat(&mut out,&own);
+    out
+}
+
+fn position(p: &Image, list: u64, x: u64) -> usize {
+    let n = len(&p,list);
+    for i in 0usize..n { if item(&p,list,i) == x { return i; } }
+    n
+}
+fn field_position(p: &Image, fields: u64, x: u64) -> usize {
+    let n = len(&p,fields);
+    for i in 0usize..n { if get(&p,item(&p,fields,i),FIELDDEF_NAME) == x { return i; } }
+    n
+}
+
+// The whole layout of a named type must agree, hidden fields included,
+// before a value of one side stands for a value of the other.
+fn corresponds(c: &mut Context, a: u64, b: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let k = tag(&c.w.p,a);
+    let x = payload(&c.w.p,a);
+    let y = payload(&c.w.p,b);
+    if k == tag(&c.w.p,b) {
+        if k == TY_UNIT || k == TY_BOOL || k == TY_MATHNAT || k == TY_MATHINT || k == TY_BIGINT || k == TY_BIGUINT { return Some(()); }
+        if k == TY_INT && x == y { return Some(()); }
+        if k == TY_OPTION || k == TY_SEQ || k == TY_SLICE { return corresponds(&mut c,x,y,fuel-1); }
+        if k == TY_ARRAY && get(&c.w.p,x,1) == get(&c.w.p,y,1) {
+            let el = get(&c.w.p,x,0);
+            let other = get(&c.w.p,y,0);
+            return corresponds(&mut c,el,other,fuel-1);
+        }
+        if k == TY_REFINED && same_name(&c,x,y) {
+            let r = refine_def(&mut c.w,x,0)?;
+            let s = refine_def(&mut c.w,y,0)?;
+            let inner_a = get(&c.w.p,r,REFINEDEF_BASE);
+            let inner_b = get(&c.w.p,s,REFINEDEF_BASE);
+            return corresponds(&mut c,inner_a,inner_b,fuel-1);
+        }
+        if k == TY_STRUCT && same_name(&c,x,y) {
+            let r = struct_def(&mut c.w,x,0)?;
+            let s = struct_def(&mut c.w,y,0)?;
+            let fs = get(&c.w.p,r,STRUCTDEF_FIELDS);
+            let gs = get(&c.w.p,s,STRUCTDEF_FIELDS);
+            if len(&c.w.p,fs) != len(&c.w.p,gs) { return wrong(&mut c.w,b"different struct layouts"); }
+            for i in 0usize..len(&c.w.p,fs) {
+                let f = item(&c.w.p,fs,i);
+                let label = get(&c.w.p,f,FIELDDEF_NAME);
+                let j = field_position(&c.w.p,gs,label);
+                if j == len(&c.w.p,gs) {
+                    let own = text_at(&c.w.p,label);
+                    let mut m: Vec<u8> = vec_new();
+                    cat(&mut m,b"missing corresponding field `");
+                    cat(&mut m,&own);
+                    cat(&mut m,b"`");
+                    return wrong(&mut c.w,&m);
+                }
+                let ft = get(&c.w.p,f,FIELDDEF_TY);
+                let gt = get(&c.w.p,item(&c.w.p,gs,j),FIELDDEF_TY);
+                corresponds(&mut c,ft,gt,fuel-1)?;
+            }
+            return Some(());
+        }
+        if k == TY_ENUM && same_name(&c,x,y) {
+            let first = has_payloads(&mut c.w,x,0)?;
+            let second = has_payloads(&mut c.w,y,0)?;
+            if first || second { return wrong(&mut c.w,b"enum payload correspondence is not established"); }
+            let r = enum_def(&mut c.w,x,0)?;
+            let s = enum_def(&mut c.w,y,0)?;
+            let vs = get(&c.w.p,r,ENUMDEF_VARIANTS);
+            let us = get(&c.w.p,s,ENUMDEF_VARIANTS);
+            let mut all = len(&c.w.p,vs) == len(&c.w.p,us);
+            for i in 0usize..len(&c.w.p,vs) { if position(&c.w.p,us,item(&c.w.p,vs,i)) == len(&c.w.p,us) { all = false; } }
+            if !all { return wrong(&mut c.w,b"different enum layouts"); }
+            return Some(());
+        }
+    }
+    wrong(&mut c.w,b"source types have no established cross-version correspondence")
+}
+
+fn transported(c: &mut Context, from: u64, to: u64, v: u64) -> Option<u64> uses alloc {
+    corresponds(&mut c,from,to,DEPTH)?;
+    convert(&mut c.w,from,to,v,DEPTH)
+}
+
+fn convert(w: &mut World, from: u64, to: u64, v: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let target = carrier_of(&mut w,to,0)?;
+    let source = carrier_of(&mut w,from,0)?;
+    if source == target { return Some(v); }
+    let k = tag(&w.p,from);
+    let x = payload(&w.p,from);
+    let y = payload(&w.p,to);
+    if k == tag(&w.p,to) && k == TY_REFINED {
+        let r = refine_def(&mut w,x,0)?;
+        let s = refine_def(&mut w,y,0)?;
+        let inner_a = get(&w.p,r,REFINEDEF_BASE);
+        let inner_b = get(&w.p,s,REFINEDEF_BASE);
+        return convert(&mut w,inner_a,inner_b,v,fuel-1);
+    }
+    if k == tag(&w.p,to) && k == TY_STRUCT {
+        let r = struct_def(&mut w,x,0)?;
+        let s = struct_def(&mut w,y,0)?;
+        let fs = get(&w.p,r,STRUCTDEF_FIELDS);
+        let gs = get(&w.p,s,STRUCTDEF_FIELDS);
+        let mut cells: Vec<u64> = vec_new();
+        push(&mut cells,target);
+        for i in 0usize..len(&w.p,gs) {
+            let g = item(&w.p,gs,i);
+            let j = field_position(&w.p,fs,get(&w.p,g,FIELDDEF_NAME));
+            if j == len(&w.p,fs) { shape(&mut w,0,b"missing corresponding field"); return None; }
+            let label = field_name(&mut w,x,j,0)?;
+            let ft = get(&w.p,item(&w.p,fs,j),FIELDDEF_TY);
+            let gt = get(&w.p,g,FIELDDEF_TY);
+            let part = ob_term::proj(v,label,&mut w.t);
+            let moved = convert(&mut w,ft,gt,part,fuel-1)?;
+            push(&mut cells,label);
+            push(&mut cells,moved);
+        }
+        return Some(mk(STRUCT,&cells,&mut w.t));
+    }
+    if k == tag(&w.p,to) && k == TY_ENUM {
+        let r = enum_def(&mut w,x,0)?;
+        let s = enum_def(&mut w,y,0)?;
+        let vs = get(&w.p,r,ENUMDEF_VARIANTS);
+        let us = get(&w.p,s,ENUMDEF_VARIANTS);
+        let mut cells: Vec<u64> = vec_new();
+        push(&mut cells,v);
+        for i in 0usize..len(&w.p,vs) {
+            let j = position(&w.p,us,item(&w.p,vs,i));
+            if j == len(&w.p,us) { shape(&mut w,0,b"missing corresponding variant"); return None; }
+            let own = variant_term(&mut w,x,i as u64,0)?;
+            let module = arg(&w.t,own,0);
+            let label = arg(&w.t,own,1);
+            let variant = arg(&w.t,own,2);
+            push(&mut cells,mk3(P_CTOR,module,label,variant,&mut w.t));
+            let other = variant_term(&mut w,y,j as u64,0)?;
+            push(&mut cells,other);
+        }
+        return Some(mk(MATCH,&cells,&mut w.t));
+    }
+    if k == tag(&w.p,to) && k == TY_OPTION {
+        let b = ob_term::binder(b"payload",&mut w.t);
+        let own = var(b,&mut w.t);
+        let moved = convert(&mut w,x,y,own,fuel-1)?;
+        let some = ob_term::call1(b"some",moved,&mut w.t);
+        let el = carrier_of(&mut w,y,0)?;
+        let none = mk1(NONE,el,&mut w.t);
+        let first = ob_term::leaf(P_NONE,&mut w.t);
+        let second = mk1(P_SOME,b+1,&mut w.t);
+        let cells = [v, first, none, second, some];
+        return Some(mk(MATCH,&cells,&mut w.t));
+    }
+    // A list of elements with different names would need a definition of its
+    // own to be moved.
+    shape(&mut w,0,b"native profile cannot transport this aggregate carrier");
+    None
+}
+
+// ---- Membership -------------------------------------------------------------------
+
+// The shape and the ranges of a value without its refinements, or, with
+// `defined`, when the operations in the predicates of its type are defined.
+fn membership_part(w: &mut World, ty: u64, v: u64, depth: u64, defined: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let k = tag(&w.p,ty);
+    let x = payload(&w.p,ty);
+    if k == TY_REFINED {
+        let r = refine_def(&mut w,x,0)?;
+        let under = get(&w.p,r,REFINEDEF_BASE);
+        let pred = get(&w.p,r,REFINEDEF_PRED);
+        let own = membership_part(&mut w,under,v,depth,defined,fuel-1)?;
+        if !defined { return Some(own); }
+        let mut env = ob_render::new_env();
+        env.self_val = v;
+        let parts = definedness(&mut w,0,&env,pred)?;
+        let guards = conj(&parts,&mut w.t);
+        if is_true(&w.t,guards) { return Some(own); }
+        let member = wf(&mut w,under,v,depth,0,ob_render::FUEL)?;
+        let before = [member];
+        let when = imp_chain(&before,guards,&mut w.t);
+        let both = [own, when];
+        return Some(conj(&both,&mut w.t));
+    }
+    if k == TY_STRUCT {
+        let r = struct_def(&mut w,x,0)?;
+        let fs = get(&w.p,r,STRUCTDEF_FIELDS);
+        let mut parts: Vec<u64> = vec_new();
+        for i in 0usize..len(&w.p,fs) {
+            let label = field_name(&mut w,x,i,0)?;
+            let ft = get(&w.p,item(&w.p,fs,i),FIELDDEF_TY);
+            let one = ob_term::proj(v,label,&mut w.t);
+            push(&mut parts,membership_part(&mut w,ft,one,depth,defined,fuel-1)?);
+        }
+        return Some(conj(&parts,&mut w.t));
+    }
+    if k == TY_OPTION {
+        let b = ob_world::numbered_binder(&mut w,b"w",depth);
+        let own = var(b,&mut w.t);
+        let body = membership_part(&mut w,x,own,depth+1,defined,fuel-1)?;
+        let el = carrier_of(&mut w,x,0)?;
+        let some = [t2(b"(= $0 (some $1))",v,own,&mut w.t)];
+        return Some(quant_guarded(&mut w,b,el,&some,body));
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_SEQ {
+        let mut el = x;
+        let mut size = 0u64;
+        if k == TY_ARRAY { el = get(&w.p,x,0); let get_part = get(&w.p,x,1); size = num(get_part,&mut w.t); }
+        let b = ob_world::numbered_binder(&mut w,b"w",depth);
+        let own = var(b,&mut w.t);
+        let n = seq_len(v,&mut w.t);
+        let mut limit = n;
+        if k == TY_ARRAY && !defined { limit = size; }
+        let read = seq_get(v,own,&mut w.t);
+        let body = membership_part(&mut w,el,read,depth+1,defined,fuel-1)?;
+        let c = ob_term::leaf(INT_C,&mut w.t);
+        let bounds = [t1(b"(<= 0 $0)",own,&mut w.t), ob_term::lt(own,limit,&mut w.t)];
+        let elements = quant_guarded(&mut w,b,c,&bounds,body);
+        if defined || k == TY_SEQ { return Some(elements); }
+        if k == TY_ARRAY {
+            let both = [eq(n,size,&mut w.t), elements];
+            return Some(conj(&both,&mut w.t));
+        }
+        let mut cap = 65535u64;
+        if tag(&w.p,el) == TY_INT && payload(&w.p,el) == INTTY_U8 { cap = 67108864; }
+        let most = num(cap,&mut w.t);
+        let all = [t1(b"(<= 0 $0)",n,&mut w.t), ob_term::le(n,most,&mut w.t), elements];
+        return Some(conj(&all,&mut w.t));
+    }
+    if !defined { let under = base(&w.p,ty); return wf(&mut w,under,v,depth,0,ob_render::FUEL); }
+    Some(ob_term::yes(&mut w.t))
+}
+
+// The conditions under which the operations of a clause are defined, each
+// closed over its own variables.
+fn definedness(w: &mut World, locals: u64, e: &Env, s: u64) -> Option<Vec<u64>> uses alloc {
+    let mark = w.drafts.len();
+    let mut x = new_exec(&mut w,locals,THIS_OTHER,0);
+    let mut st = new_state(&mut w,x.size);
+    let mut env = scope_copy(&mut w,&e);
+    wd_top(&mut w,&x,&mut st,&mut env,s,DECL)?;
+    let mut out: Vec<u64> = vec_new();
+    let mut at = mark;
+    while at < w.drafts.len() {
+        let hs = oldest_first(&w,w.drafts[at+6]);
+        let mut guards: Vec<u64> = vec_new();
+        for i in 0usize..hs.len() { push(&mut guards,w.heap[(hs[i] as usize)+1]); }
+        let part = w.drafts[at+7];
+        let mut one = imp_chain(&guards,part,&mut w.t);
+        // The innermost variable is closed first.
+        let mut b = w.drafts[at+5];
+        while b != 0 {
+            let id = w.heap[(b as usize)+1];
+            let c = w.heap[(b as usize)+2];
+            one = mk3(FORALL,id,c,one,&mut w.t);
+            b = w.heap[b as usize];
+        }
+        push(&mut out,one);
+        at += DRAFT;
+    }
+    clear_drafts(&mut w,mark);
+    Some(out)
+}
+fn clear_drafts(w: &mut World, mark: usize) { while w.drafts.len() > mark { let gone = np_map::pop(&mut w.drafts); } }
+
+// ---- Goals ------------------------------------------------------------------------
+
+// The variables, the facts and the types of the variables of one goal.
+#[derive(Copy)]
+struct Frame { binders: u64, facts: u64, vars: u64 }
+fn no_frame() -> Frame { Frame { binders: 0, facts: 0, vars: 0 } }
+
+// How the parts of a contract are used: as facts, as facts of the domain
+// that detects a narrowed guarantee, or as goals of a rule and class that
+// become facts for the parts after them.
+#[derive(Copy)]
+struct Use { mode: u64, rule: u64, class: u64 }
+const ASSUME: u64 = 0;
+const NARROWING: u64 = 1;
+const PROVE: u64 = 2;
+fn assumed() -> Use { Use { mode: ASSUME, rule: 0, class: 0 } }
+fn proved(rule: u64, class: u64) -> Use { Use { mode: PROVE, rule: rule, class: class } }
+
+// A goal before it has an identity: rule, class, description, frame, claim.
+struct Pending { rows: Vec<u64> }
+const PEND: usize = 7;
+
+fn text(w: &mut World, s: &[u8], xs: &[u64]) -> u64 uses alloc {
+    let made = ob_state::text_of(&w,0,&s,&xs);
+    ob_term::name(&made,&mut w.t)
+}
+fn note(w: &mut World, s: &[u8]) -> u64 uses alloc { ob_term::name(&s,&mut w.t) }
+
+fn emit(out: &mut Pending, st: Frame, rule: u64, class: u64, what: u64, claim: u64) uses alloc {
+    let row = [rule, class, what, st.binders, st.facts, st.vars, claim];
+    for i in 0usize..PEND { push(&mut out.rows,row[i]); }
+}
+fn assume_fact(w: &mut World, st: &mut Frame, term: u64, origin: u64) uses alloc {
+    if is_true(&w.t,term) { return; }
+    let mut at = st.facts;
+    while at != 0 {
+        if w.heap[(at as usize)+1] == term { return; }
+        at = w.heap[at as usize];
+    }
+    let xs = [st.facts, term, origin];
+    st.facts = cell(&mut w,&xs);
+}
+fn establish(w: &mut World, out: &mut Pending, st: &mut Frame, u: Use, what: u64, part: u64) uses alloc {
+    if u.mode == PROVE { let now = Frame { binders: st.binders, facts: st.facts, vars: st.vars }; emit(&mut out,now,u.rule,u.class,what,part); }
+    assume_fact(&mut w,&mut st,part,what);
+}
+fn frozen(st: &Frame) -> Frame { Frame { binders: st.binders, facts: st.facts, vars: st.vars } }
+
+// A new variable of the goal for a value of one side.
+fn open_value(w: &mut World, st: &mut Frame, ty: u64, which: u64, role: u64, at: usize) -> Option<u64> uses alloc {
+    let mut b = 0u64;
+    if role == ENTRY { b = ob_world::numbered_binder(&mut w,b"x",at as u64); }
+    else if role == RESULT { b = ob_term::binder(b"r0",&mut w.t); }
+    else if role == FINAL { b = ob_world::numbered_binder(&mut w,b"y",at as u64); }
+    else { b = ob_term::binder(b"self0",&mut w.t); }
+    let v = var(b,&mut w.t);
+    let member = wf(&mut w,ty,v,0,0,ob_render::FUEL)?;
+    let c = carrier_of(&mut w,ty,0)?;
+    let mut source = 0u64;
+    if which == OLD { source = note(&mut w,b"a value of the old version"); } else { source = note(&mut w,b"a value of the new version"); }
+    let xs = [st.binders, b, c, source];
+    st.binders = cell(&mut w,&xs);
+    let ys = [st.vars, ty, which, role, at as u64, if is_true(&w.t,member) { 0u64 } else { member }, 0u64];
+    st.vars = cell(&mut w,&ys);
+    Some(v)
+}
+
+fn clause_defined(w: &mut World, out: &mut Pending, st: &mut Frame, locals: u64, e: &Env, s: u64, before: &[u64], rule: u64, class: u64) -> Option<()> uses alloc {
+    let guards = definedness(&mut w,locals,&e,s)?;
+    for i in 0usize..guards.len() {
+        let one = imp_chain(&before,guards[i],&mut w.t);
+        let what = note(&mut w,b"clause operand is defined");
+        let origin = note(&mut w,b"definedness of the clause operand");
+        let now = frozen(&st);
+        emit(&mut out,now,rule,class,what,one);
+        assume_fact(&mut w,&mut st,one,origin);
+    }
+    Some(())
+}
+fn clause_term(w: &mut World, e: &Env, s: u64) -> Option<u64> uses alloc {
+    let mut own = scope_copy(&mut w,&e);
+    ob_render::proposition(&mut w,&mut own,s)
+}
+
+fn clauses(w: &mut World, out: &mut Pending, st: &mut Frame, locals: u64, list: u64, e: &Env, u: Use, label: &[u8], class: u64) -> Option<()> uses alloc {
+    let none: Vec<u64> = vec_new();
+    for j in 0usize..len(&w.p,list) {
+        let s = get(&w.p,item(&w.p,list,j),CLAUSE_PROP);
+        clause_defined(&mut w,&mut out,&mut st,locals,&e,s,&none,R_DEFINED,class)?;
+        let part = clause_term(&mut w,&e,s)?;
+        let mut spelled: Vec<u8> = vec_new();
+        cat(&mut spelled,&label);
+        cat(&mut spelled,b" ");
+        cat_number(&mut spelled,(j+1) as u64);
+        let what = note(&mut w,&spelled);
+        establish(&mut w,&mut out,&mut st,u,what,part);
+    }
+    Some(())
+}
+
+// The guarantees as one proposition. Its operands are defined where the
+// guarantees before them hold. The proposition itself is not assumed.
+fn conjunction(w: &mut World, out: &mut Pending, st: &mut Frame, c: &Contract, e: &Env, rule: u64, class: u64) -> Option<u64> uses alloc {
+    let mut terms: Vec<u64> = vec_new();
+    for j in 0usize..len(&w.p,c.gives) {
+        let s = get(&w.p,item(&w.p,c.gives,j),CLAUSE_PROP);
+        clause_defined(&mut w,&mut out,&mut st,c.locals,&e,s,&terms,rule,class)?;
+        push(&mut terms,clause_term(&mut w,&e,s)?);
+    }
+    Some(conj(&terms,&mut w.t))
+}
+
+fn type_defined(w: &mut World, out: &mut Pending, st: &mut Frame, ty: u64, v: u64, class: u64, rule: u64) -> Option<()> uses alloc {
+    let guard = membership_part(&mut w,ty,v,0,true,DEPTH)?;
+    if is_true(&w.t,guard) { return Some(()); }
+    let what = note(&mut w,b"membership predicates are defined");
+    let origin = note(&mut w,b"definedness of membership predicates");
+    let now = frozen(&st);
+    emit(&mut out,now,rule,class,what,guard);
+    assume_fact(&mut w,&mut st,guard,origin);
+    Some(())
+}
+fn member(w: &mut World, out: &mut Pending, st: &mut Frame, ty: u64, v: u64, what: u64, u: Use, class: u64) -> Option<()> uses alloc {
+    type_defined(&mut w,&mut out,&mut st,ty,v,class,if u.mode == NARROWING { R_ENSURES } else { R_DEFINED })?;
+    let own = wf(&mut w,ty,v,0,0,ob_render::FUEL)?;
+    if !is_true(&w.t,own) { establish(&mut w,&mut out,&mut st,u,what,own); }
+    Some(())
+}
+
+// The conditions for a call.
+fn domain(w: &mut World, out: &mut Pending, st: &mut Frame, c: &Contract, before: &[u64], e: &Env, u: Use, class: u64, which: &[u8]) -> Option<()> uses alloc {
+    let n = out.rows.len();
+    let own = note(&mut w,&which);
+    for i in 0usize..before.len() {
+        let xs = [own, (i+1) as u64];
+        let what = text(&mut w,b"%n parameter %d is well-formed",&xs);
+        let ty = param_type(&w,&c,i);
+        member(&mut w,&mut out,&mut st,ty,before[i],what,u,class)?;
+    }
+    let mut label: Vec<u8> = vec_new();
+    cat(&mut label,&which);
+    cat(&mut label,b" requires");
+    clauses(&mut w,&mut out,&mut st,c.locals,c.needs,&e,u,&label,class)?;
+    if out.rows.len() == n && u.mode == PROVE {
+        let xs = [own];
+        let what = text(&mut w,b"%n entry is admissible",&xs);
+        let yes = ob_term::yes(&mut w.t);
+        let now = frozen(&st);
+        emit(&mut out,now,u.rule,u.class,what,yes);
+    }
+    Some(())
+}
+
+fn check_slots(c: &mut Context, a: &Contract, b: &Contract) -> Option<()> uses alloc {
+    if a.params.len() != b.params.len() { return wrong(&mut c.w,b"different arity"); }
+    for i in 0usize..a.params.len() {
+        if a.modes[i] != b.modes[i] { return wrong(&mut c.w,b"different parameter modes"); }
+        let x = param_type(&c.w,&a,i);
+        let y = param_type(&c.w,&b,i);
+        corresponds(&mut c,x,y,DEPTH)?;
+    }
+    corresponds(&mut c,a.ret,b.ret,DEPTH)
+}
+
+// The entry of a call in both versions. The first frame has the conditions
+// of the old version and the second those of both.
+struct Entries { first: Frame, both: Frame, older: Env, newer: Env }
+
+fn entries(c: &mut Context, out: &mut Pending, a: &Contract, b: &Contract, class: u64, rule: u64) -> Option<Entries> uses alloc {
+    check_slots(&mut c,&a,&b)?;
+    let mut st = no_frame();
+    let mut before: Vec<u64> = vec_new();
+    let mut after: Vec<u64> = vec_new();
+    for i in 0usize..a.params.len() {
+        let from = param_type(&c.w,&a,i);
+        let to = param_type(&c.w,&b,i);
+        let x = open_value(&mut c.w,&mut st,from,OLD,ENTRY,i)?;
+        push(&mut after,transported(&mut c,from,to,x)?);
+        push(&mut before,x);
+    }
+    let ae = scope_of(&mut c.w,&a,&before);
+    let be = scope_of(&mut c.w,&b,&after);
+    domain(&mut c.w,&mut out,&mut st,&a,&before,&ae,assumed(),class,b"OLD")?;
+    let first = frozen(&st);
+    domain(&mut c.w,&mut out,&mut st,&b,&after,&be,proved(rule,class),class,b"NEW")?;
+    let made = Entries { first: first, both: st, older: ae, newer: be };
+    Some(made)
+}
+
+fn keeps_length(w: &World, ty: u64) -> bool { let k = base_tag(&w.p,ty); k == TY_ARRAY || k == TY_SLICE }
+fn same_length(w: &mut World, y: u64, x: u64) -> u64 uses alloc {
+    let a = seq_len(y,&mut w.t);
+    let b = seq_len(x,&mut w.t);
+    eq(a,b,&mut w.t)
+}
+
+fn outcome_member(w: &mut World, out: &mut Pending, st: &mut Frame, c: &Contract, e: &Env, u: Use, which: &[u8], class: u64) -> Option<()> uses alloc {
+    let own = note(&mut w,&which);
+    let xs = [own];
+    let what = text(&mut w,b"%n result is well-formed",&xs);
+    member(&mut w,&mut out,&mut st,c.ret,e.answer,what,u,class)?;
+    for i in 0usize..c.params.len() {
+        if c.modes[i] != PARAMMODE_REFMUT { continue; }
+        let l = c.params[i] as usize;
+        let y = w.heap[e.cur+l];
+        let x = w.heap[e.prior+l];
+        let ty = param_type(&w,&c,i);
+        let ys = [own, (i+1) as u64];
+        let formed = text(&mut w,b"%n final referent %d is well-formed",&ys);
+        member(&mut w,&mut out,&mut st,ty,y,formed,u,class)?;
+        if keeps_length(&w,ty) {
+            let kept = text(&mut w,b"%n referent %d keeps its length",&ys);
+            let part = same_length(&mut w,y,x);
+            establish(&mut w,&mut out,&mut st,u,kept,part);
+        }
+    }
+    Some(())
+}
+
+// Open the outcome in one version and carry it to the other. Both versions
+// keep the same entry.
+fn outcomes(c: &mut Context, st: &mut Frame, a: &Contract, b: &Contract, from: &mut Env, to: &mut Env, which: u64) -> Option<()> uses alloc {
+    let y = open_value(&mut c.w,&mut st,a.ret,which,RESULT,0)?;
+    to.answer = transported(&mut c,a.ret,b.ret,y)?;
+    from.answer = y;
+    for i in 0usize..a.params.len() {
+        if a.modes[i] != PARAMMODE_REFMUT { continue; }
+        let ty = param_type(&c.w,&a,i);
+        let other = param_type(&c.w,&b,i);
+        let last = open_value(&mut c.w,&mut st,ty,which,FINAL,i)?;
+        let l = a.params[i] as usize;
+        if keeps_length(&c.w,ty) {
+            let x = c.w.heap[from.prior+l];
+            let kept = same_length(&mut c.w,last,x);
+            c.w.heap[(st.vars as usize)+V_GUARD+1] = kept;
+        }
+        let moved = transported(&mut c,ty,other,last)?;
+        c.w.heap[to.cur+(b.params[i] as usize)] = moved;
+        c.w.heap[from.cur+l] = last;
+    }
+    Some(())
+}
+
+fn callable(c: &mut Context, out: &mut Pending, a: &Contract, b: &Contract, runs: bool) -> Option<()> uses alloc {
+    let en = entries(&mut c,&mut out,&a,&b,ob_class::PRECONDITION,R_PRECONDITION)?;
+    let post = ob_class::POSTCONDITION;
+    let mut st = frozen(&en.both);
+    let mut ae = scope_copy(&mut c.w,&en.older);
+    let mut be = scope_copy(&mut c.w,&en.newer);
+    outcomes(&mut c,&mut st,&b,&a,&mut be,&mut ae,NEW)?;
+    outcome_member(&mut c.w,&mut out,&mut st,&b,&be,assumed(),b"NEW",post)?;
+    clauses(&mut c.w,&mut out,&mut st,b.locals,b.gives,&be,assumed(),b"NEW ensures",post)?;
+    let n = out.rows.len();
+    let u = proved(R_OUTCOME,post);
+    outcome_member(&mut c.w,&mut out,&mut st,&a,&ae,u,b"OLD",post)?;
+    clauses(&mut c.w,&mut out,&mut st,a.locals,a.gives,&ae,u,b"OLD ensures",post)?;
+    if out.rows.len() == n {
+        let what = note(&mut c.w,b"OLD admits the outcome");
+        let yes = ob_term::yes(&mut c.w.t);
+        let now = frozen(&st);
+        emit(&mut out,now,R_OUTCOME,post,what,yes);
+    }
+    if !runs { return Some(()); }
+    // An old example already gives an outcome of the old type at an old
+    // entry. Nothing of the new version may exclude a counterexample here.
+    let mut own = frozen(&en.first);
+    let mut af = scope_copy(&mut c.w,&en.older);
+    let mut bf = scope_copy(&mut c.w,&en.newer);
+    outcomes(&mut c,&mut own,&a,&b,&mut af,&mut bf,OLD)?;
+    outcome_member(&mut c.w,&mut out,&mut own,&a,&af,Use { mode: NARROWING, rule: 0, class: 0 },b"OLD",post)?;
+    let ea = conjunction(&mut c.w,&mut out,&mut own,&a,&af,R_ENSURES,post)?;
+    let eb = conjunction(&mut c.w,&mut out,&mut own,&b,&bf,R_ENSURES,post)?;
+    let what = note(&mut c.w,b"ensures conjunctions agree on OLD-admissible entries");
+    let claim = infix(IFF,ea,eb,&mut c.w.t);
+    let now = frozen(&own);
+    emit(&mut out,now,R_ENSURES,post,what,claim);
+    Some(())
+}
+
+fn applied(w: &mut World, id: u64, c: &Contract, e: &Env) -> Option<u64> uses alloc {
+    let head = spec_fn_term(&mut w,id,0)?;
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..c.params.len() { push(&mut xs,w.heap[e.cur+(c.params[i] as usize)]); }
+    Some(ob_term::app(head,&xs,&mut w.t))
+}
+fn result_member(w: &mut World, out: &mut Pending, st: &mut Frame, ret: u64, v: u64) -> Option<()> uses alloc {
+    let mut own = v;
+    if is_bool(&w,ret) { own = ob_term::call1(b"Makoto.toBool",v,&mut w.t); }
+    type_defined(&mut w,&mut out,&mut st,ret,own,ob_class::SPEC_WF,R_DEFINED)?;
+    let claim = wf(&mut w,ret,own,0,0,ob_render::FUEL)?;
+    if is_true(&w.t,claim) { return Some(()); }
+    let what = note(&mut w,b"specification result is well-formed");
+    let now = frozen(&st);
+    emit(&mut out,now,R_RESULT,ob_class::SPEC_WF,what,claim);
+    Some(())
+}
+// The two calls are read with the two definitions of the comparison program.
+fn specification(c: &mut Context, out: &mut Pending, first: u64, second: u64) -> Option<()> uses alloc {
+    let fns = get(&c.w.p,c.w.p.root,PROGRAM_SPEC_FNS);
+    let a = spec_contract(&c.w,item(&c.w.p,fns,first as usize));
+    let b = spec_contract(&c.w,item(&c.w.p,fns,second as usize));
+    let en = entries(&mut c,&mut out,&a,&b,ob_class::SPEC_WF,R_DOMAIN)?;
+    let mut st = frozen(&en.both);
+    let x = applied(&mut c.w,first,&a,&en.older)?;
+    let y = applied(&mut c.w,second,&b,&en.newer)?;
+    let mut same = 0u64;
+    if is_bool(&c.w,a.ret) { same = infix(IFF,x,y,&mut c.w.t); }
+    else { let moved = transported(&mut c,b.ret,a.ret,y)?; same = eq(x,moved,&mut c.w.t); }
+    result_member(&mut c.w,&mut out,&mut st,a.ret,x)?;
+    result_member(&mut c.w,&mut out,&mut st,b.ret,y)?;
+    let what = note(&mut c.w,b"unfolded specification results agree");
+    let now = frozen(&st);
+    emit(&mut out,now,R_EQUALITY,ob_class::SPEC_WF,what,same);
+    Some(())
+}
+
+// An example of the old version, read as an observation of the new one.
+fn observation(c: &mut Context, out: &mut Pending, x: u64, a: &Contract, b: &Contract) -> Option<()> uses alloc {
+    check_slots(&mut c,&a,&b)?;
+    let list = get(&c.w.p,x,EXAMPLE_ARGS);
+    if len(&c.w.p,list) != b.params.len() { return wrong(&mut c.w,b"example arity mismatch"); }
+    let class = ob_class::EXAMPLE_CLASS;
+    let u = proved(R_EXAMPLE,class);
+    let none: Vec<u64> = vec_new();
+    let mut st = no_frame();
+    let closed = ob_render::new_env();
+    let mut args: Vec<u64> = vec_new();
+    let mut finals: Vec<u64> = vec_new();
+    for i in 0usize..b.params.len() {
+        let one = item(&c.w.p,list,i);
+        let from = param_type(&c.w,&a,i);
+        let to = param_type(&c.w,&b,i);
+        let s = get(&c.w.p,one,EXAMPLEARG_BEFORE);
+        clause_defined(&mut c.w,&mut out,&mut st,0,&closed,s,&none,R_DEFINED,class)?;
+        let mut own = scope_copy(&mut c.w,&closed);
+        let v = ob_render::datum(&mut c.w,&mut own,s)?;
+        push(&mut args,transported(&mut c,from,to,v)?);
+        let last = get(&c.w.p,one,EXAMPLEARG_AFTER);
+        if last != 0 {
+            clause_defined(&mut c.w,&mut out,&mut st,0,&closed,last-1,&none,R_DEFINED,class)?;
+            let y = ob_render::datum(&mut c.w,&mut own,last-1)?;
+            push(&mut finals,b.params[i]);
+            push(&mut finals,transported(&mut c,from,to,y)?);
+        }
+    }
+    let pre = scope_of(&mut c.w,&b,&args);
+    let mut env = scope_copy(&mut c.w,&pre);
+    let mut r = ob_term::leaf(UNIT,&mut c.w.t);
+    let outcome = get(&c.w.p,x,EXAMPLE_OUTCOME);
+    if outcome != 0 {
+        clause_defined(&mut c.w,&mut out,&mut st,0,&closed,outcome-1,&none,R_DEFINED,class)?;
+        let mut own = scope_copy(&mut c.w,&closed);
+        r = ob_render::datum(&mut c.w,&mut own,outcome-1)?;
+    }
+    for i in 0usize..args.len() {
+        let xs = [(i+1) as u64];
+        let what = text(&mut c.w,b"NEW parameter %d is well-formed",&xs);
+        let ty = param_type(&c.w,&b,i);
+        member(&mut c.w,&mut out,&mut st,ty,args[i],what,u,class)?;
+    }
+    env.answer = transported(&mut c,a.ret,b.ret,r)?;
+    let mut i = 0usize;
+    while i < finals.len() { c.w.heap[env.cur+(finals[i] as usize)] = finals[i+1]; i += 2; }
+    outcome_member(&mut c.w,&mut out,&mut st,&b,&env,u,b"NEW",class)?;
+    clauses(&mut c.w,&mut out,&mut st,b.locals,b.needs,&pre,u,b"NEW requires",class)?;
+    let all = conjunction(&mut c.w,&mut out,&mut st,&b,&env,R_DEFINED,class)?;
+    let positive = get(&c.w.p,x,EXAMPLE_POSITIVE) != 0;
+    let mut what = 0u64;
+    if positive { what = note(&mut c.w,b"NEW admits OLD observation"); } else { what = note(&mut c.w,b"NEW forbids OLD observation"); }
+    let mut claim = all;
+    if !positive { claim = not(all,&mut c.w.t); }
+    let now = frozen(&st);
+    emit(&mut out,now,R_EXAMPLE,class,what,claim);
+    Some(())
+}
+
+// Two refinements of one common base have the same members.
+fn type_correspondence(c: &mut Context, out: &mut Pending, a: u64, b: u64) -> Option<()> uses alloc {
+    corresponds(&mut c,a,b,DEPTH)?;
+    let class = ob_class::REFINEMENT;
+    let mut st = no_frame();
+    let under = base(&c.w.p,a);
+    let x = open_value(&mut c.w,&mut st,under,OLD,BASE,0)?;
+    let shaped = membership_part(&mut c.w,a,x,0,false,DEPTH)?;
+    c.w.heap[(st.vars as usize)+V_GUARD] = if is_true(&c.w.t,shaped) { 0u64 } else { shaped };
+    let origin = note(&mut c.w,b"well-formed common base");
+    assume_fact(&mut c.w,&mut st,shaped,origin);
+    let y = transported(&mut c,a,b,x)?;
+    type_defined(&mut c.w,&mut out,&mut st,a,x,class,R_DEFINED)?;
+    type_defined(&mut c.w,&mut out,&mut st,b,y,class,R_DEFINED)?;
+    let first = wf(&mut c.w,a,x,0,0,ob_render::FUEL)?;
+    let second = wf(&mut c.w,b,y,0,0,ob_render::FUEL)?;
+    let what = note(&mut c.w,b"OLD and NEW membership agree");
+    let claim = infix(IFF,first,second,&mut c.w.t);
+    let now = frozen(&st);
+    emit(&mut out,now,R_TYPE,class,what,claim);
+    Some(())
+}
+
+// ---- Requests ---------------------------------------------------------------------
+
+// A request is one line of seven fields with a tab between them: the owner,
+// the module, the name and the kind of the declaration, a path within it or
+// nothing, then the old and the new subject. A subject is `fn N`, `spec N`,
+// `lemma N`, `example N` or `type JSON` with the numbers of its own program.
+// The new subject of an old example is its function.
+const FIELDS: usize = 7;
+const F_OWNER: usize = 0;
+const F_MODULE: usize = 1;
+const F_NAME: usize = 2;
+const F_KIND: usize = 3;
+const F_SLOT: usize = 4;
+const F_OLD: usize = 5;
+const F_NEW: usize = 6;
+
+const S_FN: u64 = 1;
+const S_SPEC: u64 = 2;
+const S_LEMMA: u64 = 3;
+const S_EXAMPLE: u64 = 4;
+const S_TYPE: u64 = 5;
+#[derive(Copy)]
+struct Subject { kind: u64, id: u64 }
+
+// The ends of the fields of each line, or None for another number of fields.
+fn split(lines: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    while at < lines.len() {
+        let mut n = 0usize;
+        let mut from = at;
+        let mut i = at;
+        while true {
+            let end = i == lines.len() || lines[i] == 10;
+            if end || lines[i] == 9 {
+                if !vec_try_reserve(&mut out,2) { return None; }
+                vec_push(&mut out,from);
+                vec_push(&mut out,i);
+                n += 1;
+                from = i+1;
+            }
+            i += 1;
+            if end { break; }
+        }
+        if n != FIELDS { return None; }
+        at = i;
+    }
+    Some(out)
+}
+// The order of two requests: their fields up to the path within them.
+fn compare_requests(lines: &[u8], f: &[usize], a: usize, b: usize) -> i32 {
+    for k in F_OWNER..F_OLD {
+        let x = 2*(FIELDS*a+k);
+        let y = 2*(FIELDS*b+k);
+        let o = std::byte_index::compare(&lines[f[x]..f[x+1]],&lines[f[y]..f[y+1]]);
+        if o < 0 { return -1; }
+        if o > 0 { return 1; }
+    }
+    0
+}
+
+fn has_prefix(s: &[u8], head: &[u8]) -> bool { s.len() > head.len() && equal(&s[0..head.len()],&head) }
+fn index_text(s: &[u8]) -> Option<u64> {
+    if s.len() == 0 || s.len() > 10 || (s.len() > 1 && s[0] == 48) { return None; }
+    let mut n = 0u64;
+    for i in 0usize..s.len() { if s[i] < 48 || s[i] > 57 { return None; } n = n*10+((s[i]-48) as u64); }
+    Some(n)
+}
+
+// Whether each named type in `v` exists in the program with its own form.
+fn valid_type(q: &Image, v: u64, p: &Image, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    let k = tag(&q,v);
+    let x = payload(&q,v);
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
+        let types = get(&p,p.root,PROGRAM_TYPES);
+        if x >= len(&p,types) as u64 { return false; }
+        let form = tag(&p,item(&p,types,x as usize));
+        return (k == TY_STRUCT && form == TYPEDEF_STRUCT) || (k == TY_ENUM && form == TYPEDEF_ENUM) || (k == TY_REFINED && form == TYPEDEF_REFINE);
+    }
+    if k == TY_SEQ || k == TY_SLICE || k == TY_OPTION { return valid_type(&q,x,&p,fuel-1); }
+    if k == TY_ARRAY { return valid_type(&q,get(&q,x,0),&p,fuel-1); }
+    true
+}
+
+// A subject read in its own program. A type is copied into the comparison
+// program and `id` is its address there.
+fn subject(c: &mut Context, new: bool, s: &[u8]) -> Option<Subject> uses alloc {
+    if has_prefix(&s,b"type ") {
+        let ty = wire::named(&c.schema.s,b"Ty")?;
+        let q = image::decode(&c.schema.s,ty,&s[5..s.len()])?;
+        let mut good = false;
+        if new { good = valid_type(&q,q.root,&c.newer.p,DEPTH); } else { good = valid_type(&q,q.root,&c.older.p,DEPTH); }
+        if !good { return None; }
+        let mut none: Vec<u64> = vec_new();
+        let root = q.root;
+        let part = Part { p: q, types: if new { c.newer.types } else { 0u64 }, specs: 0, modules: none };
+        let at = carry(&c.schema,&part,ty,root,&mut c.w.p,DEPTH)?;
+        return Some(Subject { kind: S_TYPE, id: at });
+    }
+    let mut kind = 0u64;
+    let mut from = 0usize;
+    let mut field = 0usize;
+    if has_prefix(&s,b"fn ") { kind = S_FN; from = 3; field = PROGRAM_FNS; }
+    if has_prefix(&s,b"spec ") { kind = S_SPEC; from = 5; field = PROGRAM_SPEC_FNS; }
+    if has_prefix(&s,b"lemma ") { kind = S_LEMMA; from = 6; field = PROGRAM_LEMMAS; }
+    if has_prefix(&s,b"example ") { kind = S_EXAMPLE; from = 8; field = PROGRAM_EXAMPLES; }
+    if kind == 0 { return None; }
+    let id = index_text(&s[from..s.len()])?;
+    let mut good = false;
+    if new { good = has_item(&c.newer.p,field,id); } else { good = has_item(&c.older.p,field,id); }
+    if !good { return None; }
+    Some(Subject { kind: kind, id: id })
+}
+fn has_item(p: &Image, field: usize, id: u64) -> bool {
+    let list = get(&p,p.root,field);
+    if id >= len(&p,list) as u64 { return false; }
+    field != PROGRAM_FNS || get(&p,item(&p,list,id as usize),FUNC_INTRINSIC) == 0
+}
+fn subject_name(p: &Image, s: Subject) -> u64 {
+    let mut field = PROGRAM_FNS;
+    let mut own = FUNC_NAME;
+    if s.kind == S_SPEC { field = PROGRAM_SPEC_FNS; own = SPECFN_NAME; }
+    if s.kind == S_LEMMA { field = PROGRAM_LEMMAS; own = LEMMA_NAME; }
+    if s.kind == S_EXAMPLE { field = PROGRAM_EXAMPLES; own = EXAMPLE_NAME; }
+    get(&p,item(&p,get(&p,p.root,field),s.id as usize),own)
+}
+fn invalid(w: &mut World, s: &[u8]) -> Option<u64> uses alloc {
+    let mut m: Vec<u8> = vec_new();
+    cat(&mut m,b"invalid comparison subject ");
+    cat(&mut m,&s);
+    shape(&mut w,0,&m);
+    None
+}
+
+// The goals of one request. The result is the kind of its item.
+fn request(c: &mut Context, out: &mut Pending, module: &[u8], label: &[u8], before: &[u8], after: &[u8]) -> Option<u64> uses alloc {
+    let mut a = Subject { kind: 0, id: 0 };
+    let mut b = Subject { kind: 0, id: 0 };
+    match subject(&mut c,false,&before) { Some(s) => { a = s; }, None => { return invalid(&mut c.w,&before); }, }
+    match subject(&mut c,true,&after) { Some(s) => { b = s; }, None => { return invalid(&mut c.w,&after); }, }
+    if a.kind != S_TYPE {
+        let q = subject_name(&c.older.p,a);
+        let own_module = text_at(&c.older.p,get(&c.older.p,q,QNAME_MODULE));
+        let own_name = text_at(&c.older.p,get(&c.older.p,q,QNAME_NAME));
+        if !equal(&own_module,&module) || !equal(&own_name,&label) { shape(&mut c.w,0,b"OLD item does not match its comparison key"); return None; }
+    }
+    if b.kind != S_TYPE {
+        let mut fits = a.kind != S_TYPE;
+        if fits {
+            let mut q = subject_name(&c.older.p,a);
+            if a.kind == S_EXAMPLE {
+                let x = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_EXAMPLES),a.id as usize);
+                q = subject_name(&c.older.p,Subject { kind: S_FN, id: get(&c.older.p,x,EXAMPLE_CALLEE) });
+            }
+            let r = subject_name(&c.newer.p,b);
+            let m1 = text_at(&c.older.p,get(&c.older.p,q,QNAME_MODULE));
+            let m2 = text_at(&c.newer.p,get(&c.newer.p,r,QNAME_MODULE));
+            let n1 = text_at(&c.older.p,get(&c.older.p,q,QNAME_NAME));
+            let n2 = text_at(&c.newer.p,get(&c.newer.p,r,QNAME_NAME));
+            fits = equal(&m1,&m2) && equal(&n1,&n2);
+            if fits {
+                let first = module_row(&c,moved_module(&c.older,get(&c.older.p,q,QNAME_MODULE))-1);
+                let second = module_row(&c,moved_module(&c.newer,get(&c.newer.p,r,QNAME_MODULE))-1);
+                fits = first.owner == second.owner && first.module == second.module;
+            }
+        }
+        if !fits { shape(&mut c.w,0,b"NEW item does not correspond to the OLD declaration"); return None; }
+    }
+    if a.kind == S_FN && b.kind == S_FN {
+        let x = function_contract(&mut c,false,a.id)?;
+        let y = function_contract(&mut c,true,b.id)?;
+        callable(&mut c,&mut out,&x,&y,true)?;
+        return Some(FUNCTION_ITEM);
+    }
+    if a.kind == S_LEMMA && b.kind == S_LEMMA {
+        let x = lemma_contract(&mut c,false,a.id)?;
+        let y = lemma_contract(&mut c,true,b.id)?;
+        callable(&mut c,&mut out,&x,&y,false)?;
+        let l = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_LEMMAS),a.id as usize);
+        return Some(if get(&c.older.p,l,LEMMA_BODY) == 0 { AXIOM_ITEM } else { LEMMA_ITEM });
+    }
+    if a.kind == S_SPEC && b.kind == S_SPEC {
+        let part = b.id+c.newer.specs;
+        specification(&mut c,&mut out,a.id,part)?;
+        return Some(SPEC_ITEM);
+    }
+    if a.kind == S_TYPE && b.kind == S_TYPE {
+        type_correspondence(&mut c,&mut out,a.id,b.id)?;
+        return Some(REFINEMENT_ITEM);
+    }
+    if a.kind == S_EXAMPLE && b.kind == S_FN {
+        let x = item(&c.older.p,get(&c.older.p,c.older.p.root,PROGRAM_EXAMPLES),a.id as usize);
+        let callee = get(&c.older.p,x,EXAMPLE_CALLEE);
+        let ty = wire::named(&c.schema.s,b"Example")?;
+        let e = carry(&c.schema,&c.older,ty,x,&mut c.w.p,DEPTH)?;
+        let f = function_contract(&mut c,false,callee)?;
+        let g = function_contract(&mut c,true,b.id)?;
+        observation(&mut c,&mut out,e,&f,&g)?;
+        return Some(EXAMPLE_ITEM);
+    }
+    shape(&mut c.w,0,b"mismatched comparison subjects");
+    None
+}
+
+// ---- The context ------------------------------------------------------------------
+
+// Read both programs and build the comparison program. The owners are lines
+// `MODULE OWNER` and must name every module.
+fn context(before: &[u8], before_owners: &[u8], after: &[u8], after_owners: &[u8], rules: u64, why: &mut Vec<u8>) -> Option<Context> uses alloc {
+    let start = empty_program();
+    let mut w = ob_world::load(&start,rules)?;
+    let c = schema()?;
+    let a = side(&before,&before_owners,b"old",0,0,&mut w,&mut why)?;
+    let types = len(&a.p,get(&a.p,a.p.root,PROGRAM_TYPES)) as u64;
+    let specs = len(&a.p,get(&a.p,a.p.root,PROGRAM_SPEC_FNS)) as u64;
+    let b = side(&after,&after_owners,b"new",types,specs,&mut w,&mut why)?;
+    let mut all: Vec<u64> = vec_new();
+    carry_list(&c,&a,PROGRAM_TYPES,&mut w.p,&mut all)?;
+    carry_list(&c,&b,PROGRAM_TYPES,&mut w.p,&mut all)?;
+    put_list(&mut w,PROGRAM_TYPES,&all)?;
+    let mut consts: Vec<u64> = vec_new();
+    carry_list(&c,&a,PROGRAM_CONSTS,&mut w.p,&mut consts)?;
+    carry_list(&c,&b,PROGRAM_CONSTS,&mut w.p,&mut consts)?;
+    put_list(&mut w,PROGRAM_CONSTS,&consts)?;
+    let mut fns: Vec<u64> = vec_new();
+    carry_list(&c,&a,PROGRAM_SPEC_FNS,&mut w.p,&mut fns)?;
+    carry_list(&c,&b,PROGRAM_SPEC_FNS,&mut w.p,&mut fns)?;
+    put_list(&mut w,PROGRAM_SPEC_FNS,&fns)?;
+    let used = ob_profile::first_02(&w.p);
+    w.wide = used.hit;
+    let list = Obligations { list: vec_new() };
+    let made = Context { w: w, older: a, newer: b, schema: c, goals: list, entries: vec_new(), unknown: vec_new() };
+    Some(made)
+}
+
+// The comparison program as canonical Core. Its validity is checked with
+// toolchain/validate like that of any other program.
+pub fn program(c: &Context) -> Option<Vec<u8>> uses alloc {
+    let ty = wire::named(&c.schema.s,b"Program")?;
+    image::encode(&c.schema.s,ty,&c.w.p,c.w.p.root)
+}
+
+// Build the goals of all requests in the order of their keys. An invalid
+// program, owner or key fails the whole comparison. A type without a
+// correspondence only fails its own request and is listed in `unknown`.
+pub fn build(before: &[u8], before_owners: &[u8], after: &[u8], after_owners: &[u8], lines: &[u8], rules: u64, why: &mut Vec<u8>) -> Option<Context> uses alloc {
+    say(&mut why,b"a request has seven fields with tabs between them");
+    let f = split(&lines)?;
+    say(&mut why,b"a program that is not canonical Core");
+    let mut c = context(&before,&before_owners,&after,&after_owners,rules,&mut why)?;
+    say(&mut why,b"");
+    if !fill(&mut c,&before_owners,&lines,&f,&mut why) { return None; }
+    Some(c)
+}
+// Replace the message.
+fn say(why: &mut Vec<u8>, message: &[u8]) uses alloc {
+    while why.len() > 0 { let last = why.len()-1; let gone = vec_remove(&mut why,last); }
+    cat(&mut why,&message);
+}
+
+fn fill(c: &mut Context, owners: &[u8], lines: &[u8], f: &[usize], why: &mut Vec<u8>) -> bool uses alloc {
+    let n = f.len()/(2*FIELDS);
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        if !vec_try_reserve(&mut order,1) { return false; }
+        vec_push(&mut order,i);
+        let mut j = i;
+        while j > 0 && compare_requests(&lines,&f,order[j-1],i) > 0 { order[j] = order[j-1]; j -= 1; }
+        order[j] = i;
+        if j > 0 && compare_requests(&lines,&f,order[j-1],i) == 0 { cat(&mut why,b"duplicate compatibility request key"); return false; }
+    }
+    // For each item and class the number of goals.
+    let mut counts: Vec<u64> = vec_new();
+    for k in 0usize..n {
+        let i = order[k];
+        let at = 2*FIELDS*i;
+        let module = 2*F_MODULE+at;
+        let label = 2*F_NAME+at;
+        let owner = 2*F_OWNER+at;
+        let r = owner_of(&owners,&lines[f[module]..f[module+1]]);
+        let id = image::find(&c.older.p,&lines[f[module]..f[module+1]]);
+        let mut renamed = 0u64;
+        match id { Some(x) => { renamed = moved_module(&c.older,x); }, None => {}, }
+        if renamed == 0 || r.b == 0 || !equal(&owners[r.a..r.b],&lines[f[owner]..f[owner+1]]) {
+            cat(&mut why,b"invalid owner of comparison key ");
+            cat(&mut why,&lines[f[at]..f[2*F_KIND+at+1]]);
+            return false;
+        }
+        let mut named = text_at(&c.w.p,renamed-1);
+        cat(&mut named,b"::");
+        cat(&mut named,&lines[f[label]..f[label+1]]);
+        let mut pending = Pending { rows: vec_new() };
+        let mut kind = 0u64;
+        let mut done = false;
+        let first = 2*F_OLD+at;
+        let second = 2*F_NEW+at;
+        match request(&mut c,&mut pending,&lines[f[module]..f[module+1]],&lines[f[label]..f[label+1]],&lines[f[first]..f[first+1]],&lines[f[second]..f[second+1]]) {
+            Some(x) => { kind = x; done = true; },
+            None => {},
+        }
+        if !done {
+            let slot = 2*F_SLOT+at;
+            let mut reason: Vec<u8> = vec_new();
+            if f[slot+1] > f[slot] { cat(&mut reason,&lines[f[slot]..f[slot+1]]); cat(&mut reason,b": "); }
+            let m = name_text(&c.w,c.w.message);
+            cat(&mut reason,&m);
+            push(&mut c.unknown,i as u64);
+            let name_part = ob_term::name(&reason,&mut c.w.t);
+            push(&mut c.unknown,name_part);
+            c.w.failed = false;
+            c.w.code = 0;
+            c.w.message = 0;
+            c.w.span = 0;
+            clear_drafts(&mut c.w,0);
+            while c.w.expanding.len() > 0 { let gone = np_map::pop(&mut c.w.expanding); }
+            continue;
+        }
+        let own = ob_term::name(&named,&mut c.w.t);
+        if !add_goals(&mut c,&pending,own,&named,kind,i as u64,&mut counts,&mut why) { return false; }
+    }
+    true
+}
+
+fn add_goals(c: &mut Context, pending: &Pending, own: u64, named: &[u8], kind: u64, number: u64, counts: &mut Vec<u64>, why: &mut Vec<u8>) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < pending.rows.len() {
+        let class = pending.rows[at+1];
+        let mut j = 0usize;
+        while j < counts.len() && (counts[j] != own || counts[j+1] != class) { j += 3; }
+        if j == counts.len() { push(&mut counts,own); push(&mut counts,class); push(&mut counts,0); }
+        counts[j+2] += 1;
+        let mut id: Vec<u8> = vec_new();
+        cat(&mut id,&named);
+        cat(&mut id,b"#d.");
+        ob_class::class_name(class,&mut id);
+        cat(&mut id,b".");
+        cat_number(&mut id,counts[j+2]);
+        let parsed = ob_scripts::parse_id(&id);
+        if !parsed.good { cat(&mut why,b"invalid comparison goal id "); cat(&mut why,&id); return false; }
+        let label = ob_term::name(&id,&mut c.w.t);
+        let row = [label, class, kind, 0u64, 0u64, pending.rows[at+2], 0u64, pending.rows[at+3], pending.rows[at+4], pending.rows[at+6], 0u64];
+        for i in 0usize..OB { push(&mut c.goals.list,row[i]); }
+        push(&mut c.entries,number);
+        push(&mut c.entries,pending.rows[at]);
+        push(&mut c.entries,pending.rows[at+5]);
+        at += PEND;
+    }
+    true
+}

@@ -76,7 +76,7 @@ def check_control(binary, narrow, wrapping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=ROOT / "target/selfhost/makoto-seed",
+    parser.add_argument("--seed", type=Path, default=ROOT / "target/toolchain/makoto-seed",
                         help="self-hosted Makoto compiler")
     parser.add_argument("--tool", type=Path, help="also run legacy source-proof tests with this Kamotsu executable")
     args = parser.parse_args()

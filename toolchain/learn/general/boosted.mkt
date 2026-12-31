@@ -1,0 +1,208 @@
+// Sums of small trees. Each new tree follows what the others leave over, in
+// steps of 1/64, and then all of them settle again. Whole steps remain in
+// the model, with everything constant moved into its bias.
+use model::Models;
+use model::bits;
+use model::signed;
+use tree::Cells;
+
+const SCALE: i64 = 64;
+const SWEEPS: usize = 8;
+const TREES: usize = 8;
+const LEAVES: usize = 4;
+
+// Every tree keeps the leaf of each row and the number of rows in each leaf.
+// The leaves are numbered from zero in the order in which its layout, kept
+// apart, lists them.
+struct Stages { rows: usize, count: usize, leaf: Vec<usize>, sizes: Vec<i64> }
+
+fn grow(order: &mut [usize], keys: &mut [u64], from: usize, to: usize, x: &[u64], y: &[u64], features: usize, levels: usize, next: &mut [i64], out: &mut Cells) uses alloc
+    decreases levels
+{
+    let mut equal = true;
+    for i in from..to { if y[order[i]] != y[order[from]] { equal = false; } }
+    if levels > 0 && !equal {
+        let cut = tree::split(&mut order, &mut keys, from, to, &x, &y, features);
+        if cut.found {
+            tree::put(&mut out, (cut.input as i64) + 1, cut.threshold);
+            grow(&mut order, &mut keys, from, from + cut.count, &x, &y, features, levels - 1, &mut next, &mut out);
+            grow(&mut order, &mut keys, from + cut.count, to, &x, &y, features, levels - 1, &mut next, &mut out);
+            return;
+        }
+    }
+    tree::put(&mut out, 0, next[0]);
+    next[0] += 1;
+}
+
+// Add a tree for the errors, unless one leaf has to serve all of them.
+fn stage(s: &mut Stages, layouts: &mut Models, x: &[u64], errors: &[u64], features: usize, depth: usize) -> bool uses alloc {
+    let mut order = tree::numbered(s.rows);
+    let mut keys = tree::room(s.rows);
+    let mut out = tree::cells();
+    let mut next = [0i64; 1];
+    grow(&mut order, &mut keys, 0, s.rows, &x, &errors, features, depth, &mut next, &mut out);
+    if out.size == 2 { return false; }
+    model::push(&mut layouts, &out.data[0..out.size]);
+    let base = s.sizes.len();
+    assert vec_try_reserve(&mut s.sizes, LEAVES) && vec_try_reserve(&mut s.leaf, s.rows);
+    for k in 0usize..LEAVES { vec_push(&mut s.sizes, 0); }
+    for i in 0usize..s.rows {
+        let k = model::leaf(&out.data[0..out.size], 0, &x[i * features..(i + 1) * features]) as usize;
+        vec_push(&mut s.leaf, k);
+        s.sizes[base + k] = s.sizes[base + k] + 1;
+    }
+    s.count += 1;
+    true
+}
+
+// Round to nearest. Half a step changes nothing, and neither does an
+// unused leaf.
+fn nearest(sum: i64, count: i64) -> i64 {
+    if count == 0 { return 0; }
+    let size = if sum < 0 { -sum } else { sum };
+    let steps = (size + (count - 1) / 2) / count;
+    if sum < 0 { -steps } else { steps }
+}
+
+// Move every leaf to the mean of what the other trees leave over, newest
+// tree first, until nothing changes. False when nothing changed at all.
+fn settle(s: &Stages, values: &mut [i64], errors: &mut [u64]) -> bool {
+    for sweep in 0usize..SWEEPS {
+        let mut changed = false;
+        let mut t = s.count;
+        while t > 0 {
+            t -= 1;
+            let mut delta = [0i64; 4];
+            for i in 0usize..s.rows { delta[s.leaf[t * s.rows + i]] += signed(errors[i]); }
+            let mut moved = false;
+            for k in 0usize..LEAVES {
+                delta[k] = nearest(delta[k], s.sizes[t * LEAVES + k]);
+                values[t * LEAVES + k] += delta[k];
+                if delta[k] != 0 { moved = true; }
+            }
+            if moved {
+                changed = true;
+                for i in 0usize..s.rows { errors[i] = bits(signed(errors[i]) - delta[s.leaf[t * s.rows + i]]); }
+            }
+        }
+        if !changed { return sweep != 0; }
+    }
+    true
+}
+
+// Write a tree with its leaf values and merge equal branches. The result is
+// the position after it in the layout.
+fn fill(layout: &[u64], at: usize, values: &[i64], levels: usize, out: &mut Cells) -> usize uses alloc
+    decreases levels
+{
+    if layout[at] == 0 || levels == 0 { tree::put(&mut out, 0, values[layout[at + 1] as usize]); return at + 2; }
+    let start = out.size;
+    tree::put(&mut out, signed(layout[at]), signed(layout[at + 1]));
+    let middle = fill(&layout, at + 2, &values, levels - 1, &mut out);
+    let second = out.size;
+    let end = fill(&layout, middle, &values, levels - 1, &mut out);
+    tree::merge(&mut out, start, second);
+    end
+}
+
+fn finish(s: &Stages, layouts: &Models, values: &[i64], y: &[u64], features: usize, out: &mut Models) uses alloc {
+    let mut errors: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut errors, s.rows);
+    for i in 0usize..s.rows { vec_push(&mut errors, y[i]); }
+    // Only differences from the first leaf matter. The bias has the rest.
+    let mut steps = [0i64; 32];
+    for t in 0usize..s.count {
+        for k in 0usize..LEAVES { steps[t * LEAVES + k] = nearest(values[t * LEAVES + k] - values[t * LEAVES], SCALE); }
+        for i in 0usize..s.rows { errors[i] = bits(signed(errors[i]) - steps[t * LEAVES + s.leaf[t * s.rows + i]]); }
+    }
+    let moved = settle(&s, &mut steps, &mut errors);
+    let mut low = signed(errors[0]);
+    let mut high = low;
+    for i in 0usize..s.rows {
+        let one = signed(errors[i]);
+        if one < low { low = one; }
+        if one > high { high = one; }
+    }
+    let mut bias = low + (high - low) / 2;
+    let mut trees = tree::cells();
+    let mut count = 0u64;
+    for t in 0usize..s.count {
+        let first = steps[t * LEAVES];
+        bias += first;
+        for k in 0usize..LEAVES { steps[t * LEAVES + k] -= first; }
+        let start = trees.size;
+        let end = fill(&layouts.cells[model::first(&layouts, t)..layouts.ends[t]], 0, &steps[t * LEAVES..(t + 1) * LEAVES], 2, &mut trees);
+        // One leaf of zero is no tree.
+        if trees.size == start + 2 && trees.data[start + 1] == 0 { trees.size = start; } else { count += 1; }
+    }
+    let mut one: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut one, 4 + trees.size);
+    vec_push(&mut one, bits(model::SUM));
+    vec_push(&mut one, features as u64);
+    vec_push(&mut one, count);
+    vec_push(&mut one, bits(bias));
+    for i in 0usize..trees.size { vec_push(&mut one, trees.data[i]); }
+    model::push(&mut out, &one);
+}
+
+// Take a snapshot at each requested budget. The errors never grow, so
+// the sums of any rows stay below 2^54.
+fn path(x: &[u64], y: &[u64], features: usize, depth: usize, limits: &[usize], out: &mut Models) uses alloc {
+    assert depth == 1 || depth == 2;
+    let rows = y.len();
+    let mut errors: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut errors, rows);
+    for i in 0usize..rows { vec_push(&mut errors, bits(signed(y[i]) * SCALE)); }
+    let leaf: Vec<usize> = vec_new();
+    let sizes: Vec<i64> = vec_new();
+    let mut layouts = model::empty();
+    let mut s = Stages { rows: rows, count: 0, leaf: leaf, sizes: sizes };
+    let mut values = [0i64; 32];
+    let mut stopped = false;
+    for step in 0usize..limits.len() {
+        let limit = limits[step];
+        assert limit <= TREES && (step == 0 || limits[step - 1] <= limit);
+        while !stopped && s.count < limit {
+            stopped = !stage(&mut s, &mut layouts, &x, &errors, features, depth);
+            if !stopped { stopped = !settle(&s, &mut values, &mut errors); }
+        }
+        finish(&s, &layouts, &values, &y, features, &mut out);
+    }
+}
+
+pub fn fit(x: &[u64], y: &[u64], features: usize, depth: usize, out: &mut Models) uses alloc {
+    let limits = [2usize, 4, 8];
+    path(&x, &y, features, depth, &limits, &mut out);
+}
+
+#[test]
+fn half_steps_stay_and_unused_leaves_do_not_move() {
+    assert nearest(32, 64) == 0 && nearest(33, 64) == 1 && nearest(-32, 64) == 0 && nearest(-33, 64) == -1;
+    assert nearest(5, 0) == 0 && nearest(3, 2) == 1 && nearest(-3, 1) == -3;
+}
+
+// A later refit can revise a contrast but must never rewrite either
+// earlier snapshot. Use the even half of the six-bit cube for training.
+#[test]
+fn half_steps_survive_later_refits() uses alloc {
+    let mut x = [0u64; 192];
+    let mut y = [0u64; 32];
+    for i in 0usize..32 {
+        let mut sum = 0u64;
+        for j in 0usize..5 {
+            let bit = ((i >> (j as u32)) & 1) as u64;
+            x[6*i+j] = bit;
+            sum += bit;
+        }
+        x[6*i+5] = sum % 2;
+        y[i] = sum + sum % 2;
+    }
+    let mut full = model::empty();
+    fit(&x, &y, 6, 1, &mut full);
+    let mut prefix = model::empty();
+    let limits = [2usize, 4];
+    path(&x, &y, 6, 1, &limits, &mut prefix);
+    assert model::count(&full) == 3 && model::count(&prefix) == 2;
+    assert full.ends[0] == prefix.ends[0] && full.ends[1] == prefix.ends[1];
+    assert model::same(&full.cells[0..full.ends[1]], &prefix.cells);
+}

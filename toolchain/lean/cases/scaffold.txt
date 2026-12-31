@@ -1,0 +1,18 @@
+run_tac
+  let failures ← IO.mkRef (#[] : Array String)
+  let fail (s : String) : IO Unit := failures.modify (·.push s)
+  let denied (what : String) (act : IO Unit) : IO Unit := do
+    match ← act.toBaseIO with
+    | .error (.permissionDenied ..) => pure ()
+    | .error err => fail s!"{what}: failed for another reason: {err}"
+    | .ok _ => fail s!"{what}: NOT CONFINED"
+  let allowed (what : String) (act : IO Unit) : IO Unit := do
+    match ← act.toBaseIO with
+    | .ok _ => pure ()
+    | .error err => fail s!"{what}: failed inside the sandbox: {err}"
+@CHECKS@
+  let found ← failures.get
+  for f in found do
+    Lean.Elab.Tactic.evalTactic (← `(tactic| have failure : $(Lean.quote f) = $(Lean.quote f) := rfl))
+  if found.isEmpty then
+    Lean.Elab.Tactic.evalTactic (← `(tactic| exact True.intro))

@@ -1,0 +1,79 @@
+// The messages about a rejected generated module, for prove/rejected-check.sh.
+//   rejected-cases CORE defs|goals|spans     the module, or the goals' places
+//   rejected-cases CORE MESSAGE [NOTE ...]   what the user is told
+// CORE is a program in Core JSON. A place is `FILE FROM TO`, and `-` for none.
+use cert_text::copy;
+use cert_text::put;
+use ob_items::OB;
+use ob_items::OB_ID;
+use ob_items::OB_SPAN;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+fn has(i: usize) -> bool uses env { let mut words = [0u8;4096]; os_arg(i,&mut words) >= 0 }
+
+fn put_place(out: &mut Vec<u8>, at: diag::Span) uses alloc {
+    if diag::is_generated(at) { put(&mut out,b"-"); return; }
+    cert_text::number(&mut out,at.file as u64);
+    put(&mut out,b" ");
+    cert_text::number(&mut out,at.lo as u64);
+    put(&mut out,b" ");
+    cert_text::number(&mut out,at.hi as u64);
+}
+
+fn spans(w: &ob_world::World, o: &ob_items::Obligations) uses alloc,io {
+    for i in 0usize..o.list.len()/OB {
+        let mut line = ob_world::name_text(&w,o.list[OB*i+OB_ID]);
+        put(&mut line,b" ");
+        put_place(&mut line,pv_open::place(&w,o.list[OB*i+OB_SPAN]));
+        print_bytes(&line);
+        println();
+    }
+}
+
+fn told(list: &diag::Diagnostics) uses alloc,io {
+    for i in 0usize..diag::count(&list) {
+        let mut line = copy(b"place ");
+        put_place(&mut line,diag::place(&list,i));
+        print_bytes(&line);
+        println();
+        for k in 0usize..diag::part_count(&list,i) {
+            let mut note: Vec<u8> = vec_new();
+            diag::put_part(&mut note,&list,i,k);
+            print_bytes(&note);
+            println();
+        }
+    }
+}
+
+fn cases(core: &[u8]) -> Option<bool> uses alloc,env,io {
+    let mut w = ob_world::load(&core,2u64)?;
+    ob_contract::check(&mut w)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let definitions = ob_defs::defs_text(&mut w)?;
+    let m = pv_kernel::modules(&mut w,&o,&definitions,b"")?;
+    let what = argument(2);
+    if rc_base::is(&what,b"defs") { print_bytes(&m.definitions); return Some(true); }
+    if rc_base::is(&what,b"goals") { print_bytes(&m.goals); return Some(true); }
+    if rc_base::is(&what,b"spans") { spans(&w,&o); return Some(true); }
+    let mut from = diag::diagnostics();
+    diag::error(&mut from,b"W0003",diag::generated(),&what);
+    let mut i = 3usize;
+    while has(i) { let note = argument(i); diag::note(&mut from,&note); i += 1; }
+    let mut out = diag::diagnostics();
+    pv_kernel::explained(&mut w,&o,&m,&from,&mut out);
+    told(&out);
+    Some(true)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let path = argument(1);
+    let mut core: Vec<u8> = vec_new();
+    let _wrong = ln_process::read_regular(&path,268435456,&mut core);
+    match cases(&core) { Some(_) => 0u8, None => 1u8, }
+}

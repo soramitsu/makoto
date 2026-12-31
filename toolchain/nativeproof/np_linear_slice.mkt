@@ -1,0 +1,119 @@
+// A small implication between comparisons of integer variables, without the
+// lists and records around it. The choice of the premises affects only which
+// rows are shown. Every branch still needs its weights.
+use np_context::integers;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::binder_count;
+use np_goal::new_goal;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_prefix_copy::small;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::cell;
+use np_rows::no_branches;
+use np_term::is_op;
+use ob_term::ADD;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::push;
+
+fn variables(a: u64, ints: &Table, out: &mut Vec<u64>, room: &mut usize, t: &Terms) -> bool uses alloc {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == INT { return true; }
+    if k == VAR {
+        let id = arg(&t,a,0);
+        if get(&ints,id) == 0 { return false; }
+        if !contains(&out,id) { push(&mut out,id); }
+        return true;
+    }
+    if k == NEG { return variables(arg(&t,a,0),&ints,&mut out,&mut room,&t); }
+    if !is_op(&t,a,ADD) && !is_op(&t,a,SUB) { return false; }
+    if !variables(arg(&t,a,1),&ints,&mut out,&mut room,&t) { return false; }
+    variables(arg(&t,a,2),&ints,&mut out,&mut room,&t)
+}
+
+fn comparison(from: u64, ints: &Table, out: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    let a = if kind(&t,from) == NOT { arg(&t,from,0) } else { from };
+    if kind(&t,a) != INFIX { return false; }
+    let op = arg(&t,a,0);
+    if op != LT && op != LE && op != GT && op != GE && op != EQ && op != NE { return false; }
+    let mut room = 48usize;
+    if !variables(arg(&t,a,1),&ints,&mut out,&mut room,&t) { return false; }
+    variables(arg(&t,a,2),&ints,&mut out,&mut room,&t)
+}
+
+// Whether a branch has a row without columns that is negative, or two
+// opposite rows whose sum is.
+fn opposed(b: &Branches, i: usize) -> bool {
+    let rows = b.list[np_rows::BRANCH*i+1] as usize;
+    let columns = b.list[np_rows::BRANCH*i+2] as usize;
+    for x in 0usize..rows {
+        let bound = cell(&b,i,x,0);
+        let mut plain = bound < 0;
+        for k in 1usize..columns { if plain && cell(&b,i,x,k) != 0 { plain = false; } }
+        if plain { return true; }
+        for y in 0usize..x {
+            let most = np_num::sub(-1,cell(&b,i,y,0));
+            if !most.good { continue; }
+            let mut fits = bound <= most.v;
+            for k in 1usize..columns {
+                if !fits { continue; }
+                let n = np_num::neg(cell(&b,i,x,k));
+                fits = n.good && n.v == cell(&b,i,y,k);
+            }
+            if fits { return true; }
+        }
+    }
+    false
+}
+
+// Add the branches of the small implication. False, without a branch, when
+// the claim is another one or its rows have no direct contradiction.
+pub fn branches(g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let ints = outer_of(&g,&t,INT_C);
+    let mut relevant: Vec<u64> = vec_new();
+    if !comparison(g.claim,&ints,&mut relevant,&t) || relevant.len() > 8 { return false; }
+    let mut sub = new_goal(g.claim);
+    for i in 0usize..binder_count(&g) {
+        if contains(&relevant,g.binders[BIND*i]) { add_binder(&mut sub,g.binders[BIND*i],g.binders[BIND*i+1],g.binders[BIND*i+2]); }
+    }
+    for i in 0usize..g.hyps.len() {
+        let mut room = 64usize;
+        if !small(g.hyps[i],&mut room,&t) { continue; }
+        let p = np_frames::tested(g.hyps[i],&mut t);
+        let a = if p == 0 { g.hyps[i] } else { p };
+        let mut used: Vec<u64> = vec_new();
+        if !comparison(a,&ints,&mut used,&t) || sub.hyps.len() >= 64 { continue; }
+        let mut inside = true;
+        for k in 0usize..used.len() { if !contains(&relevant,used[k]) { inside = false; } }
+        if inside { push(&mut sub.hyps,a); }
+    }
+    let mut own = no_branches();
+    if !np_lower::lower(&sub,&mut own,&mut t) { return false; }
+    for i in 0usize..branch_count(&own) { if !opposed(&own,i) { return false; } }
+    add_branches(&mut out,&own);
+    true
+}

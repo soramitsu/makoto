@@ -1,0 +1,265 @@
+// A predicate with a known small count, against a premise with the count
+// before it. The count only limits how often the definition is opened. No
+// assumption of an induction is used.
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::pop;
+use np_num::Num;
+use np_num::int_value;
+use np_num::lit;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::settled;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+fn computed(op: u64, x: i128, y: i128) -> Num {
+    if op == ADD { return np_num::add(x,y); }
+    if op == SUB { return np_num::sub(x,y); }
+    if op == MUL { return np_num::mul(x,y); }
+    if op == DIV && y > 0 { return np_num::div(x,y); }
+    if op == MOD && y > 0 { return np_num::some(np_num::rem(x,y)); }
+    np_num::none()
+}
+fn compares(op: u64) -> bool { op == EQ || op == NE || op == LE || op == LT || op == GT || op == GE }
+fn holds(op: u64, x: i128, y: i128) -> bool {
+    if op == EQ { return x == y; }
+    if op == NE { return x != y; }
+    if op == LE { return x <= y; }
+    if op == LT { return x < y; }
+    if op == GT { return x > y; }
+    x >= y
+}
+
+// One step of arithmetic with numerals, or of a condition with a constant.
+pub fn simple(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let l = left(&t,a);
+        let x = int_value(&t,l);
+        let y = int_value(&t,right(&t,a));
+        if x.good && y.good {
+            let z = computed(op,x.v,y.v);
+            if z.good { return lit(z.v,&mut t); }
+            if compares(op) { return leaf(if holds(op,x.v,y.v) { TRUE } else { FALSE },&mut t); }
+        }
+        if op == DIV && y.good && y.v == 1 { return l; }
+        if op == DIV && y.good && is_op(&t,l,DIV) {
+            let d = int_value(&t,right(&t,l));
+            if d.good && d.v > 0 && y.v > 0 {
+                let v = np_num::mul(d.v,y.v);
+                if v.good { let n = lit(v.v,&mut t); let base = left(&t,l); return infix(DIV,base,n,&mut t); }
+            }
+        }
+        if op == ADD && y.good && is_op(&t,l,ADD) {
+            let i = int_value(&t,right(&t,l));
+            if i.good {
+                let v = np_num::add(i.v,y.v);
+                if v.good { let n = lit(v.v,&mut t); let base = left(&t,l); return infix(ADD,base,n,&mut t); }
+            }
+        }
+        return a;
+    }
+    if k != ITE && k != CITE { return a; }
+    let at = np_term::choice(k);
+    if k == CITE && kind(&t,arg(&t,a,0)) != PROP_C { return a; }
+    let c = arg(&t,a,at);
+    let y = arg(&t,a,at+1);
+    let n = arg(&t,a,at+2);
+    if kind(&t,c) == TRUE { return y; }
+    if kind(&t,c) == FALSE { return n; }
+    if kind(&t,n) == FALSE { return infix(AND,c,y,&mut t); }
+    if kind(&t,n) == TRUE { return imp(c,y,&mut t); }
+    if kind(&t,y) == TRUE { return infix(OR,c,n,&mut t); }
+    if kind(&t,y) == FALSE { let without = not(c,&mut t); return infix(AND,without,n,&mut t); }
+    a
+}
+
+struct Expand { outer: Table, f: u64, place: usize, room: usize, calls: usize }
+
+// Open the calls whose count is a numeral below `most`. 0 for another count
+// or at a limit.
+fn write(p: &mut Expand, d: &Definitions, a: u64, most: i128, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 160 || p.room == 0 { return 0; }
+    p.room -= 1;
+    let k = kind(&t,a);
+    let mut out = a;
+    if k == ITE || k == CITE {
+        let at = np_term::choice(k);
+        let test = arg(&t,a,at);
+        let c = write(&mut p,&d,test,most,depth+1,&mut t);
+        if c == 0 { return 0; }
+        if kind(&t,c) == TRUE || kind(&t,c) == FALSE {
+            let taken = arg(&t,a,if kind(&t,c) == TRUE { at+1 } else { at+2 });
+            return write(&mut p,&d,taken,most,depth+1,&mut t);
+        }
+        let mut y = arg(&t,a,at+1);
+        y = write(&mut p,&d,y,most,depth+1,&mut t);
+        if y == 0 { return 0; }
+        let mut n = arg(&t,a,at+2);
+        n = write(&mut p,&d,n,most,depth+1,&mut t);
+        if n == 0 { return 0; }
+        let mut xs = np_term::operands(&t,a);
+        xs[at] = c;
+        xs[at+1] = y;
+        xs[at+2] = n;
+        out = mk(k,&xs,&mut t);
+    } else if k == INFIX || k == APP || k == NOT || k == NEG {
+        let mut xs = np_term::operands(&t,a);
+        let from = if k == INFIX || k == APP { 1usize } else { 0usize };
+        for i in from..xs.len() {
+            let x = write(&mut p,&d,xs[i],most,depth+1,&mut t);
+            if x == 0 { return 0; }
+            xs[i] = x;
+        }
+        out = mk(k,&xs,&mut t);
+        if k == APP && xs[0] == p.f {
+            if p.place+1 >= xs.len() { return 0; }
+            let n = int_value(&t,xs[p.place+1]);
+            if !n.good || n.v < 0 || n.v >= most || p.calls >= 24 { return 0; }
+            p.calls += 1;
+            let body = ob_copy::observed_body(&d.bodies,out,&p.outer,&mut t);
+            if body == 0 { return 0; }
+            return write(&mut p,&d,body,n.v,depth+1,&mut t);
+        }
+    }
+    simple(out,&mut t)
+}
+
+fn flatten(a: u64, out: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    let mut pending: Vec<u64> = vec_new();
+    push(&mut pending,a);
+    while pending.len() > 0 {
+        let x = pop(&mut pending);
+        if out.len()+pending.len() > 100 { return false; }
+        if is_op(&t,x,AND) { push(&mut pending,right(&t,x)); push(&mut pending,left(&t,x)); }
+        else if kind(&t,x) != TRUE && !contains(&out,x) { push(&mut out,x); }
+    }
+    true
+}
+
+// A premise with the same predicate and a count that is one less. The place
+// of the count is set.
+fn before(g: &Goal, place: &mut usize, t: &Terms) -> u64 uses alloc {
+    let a = g.claim;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if kind(&t,h) != APP { continue; }
+        if arg(&t,h,0) != arg(&t,a,0) || count(&t,h) != count(&t,a) { continue; }
+        for j in 1usize..count(&t,a) {
+            let n = int_value(&t,arg(&t,a,j));
+            let k = int_value(&t,arg(&t,h,j));
+            if n.good && k.good && n.v >= 1 && n.v <= 10 && k.v == n.v-1 { place = j-1; return h; }
+        }
+    }
+    0
+}
+
+// The claim with only the new premises that are equations.
+fn equations(from: &Goal, split: usize, t: &Terms) -> Goal uses alloc {
+    let mut out = new_goal(from.claim);
+    append(&mut out.binders,&from.binders);
+    for i in split..from.hyps.len() { if is_op(&t,from.hyps[i],EQ) { push(&mut out.hyps,from.hyps[i]); } }
+    out
+}
+
+pub fn matrices(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let a = from.claim;
+    if kind(&t,a) != APP { return false; }
+    let f = arg(&t,a,0);
+    if kind(&t,f) != SPECFN || binder_count(&from) > 384 || from.hyps.len() > 256 || count(&t,a) > 13 { return false; }
+    if ob_unfold::recursive_refusal(&d,f,&mut t) != 0 || np_defs::arity(&d,f) == np_defs::NONE { return false; }
+    if kind(&t,np_defs::result_carrier(&d,f)) != PROP_C { return false; }
+    let mut place = 0usize;
+    let known = before(&from,&mut place,&t);
+    if known == 0 { return false; }
+    let outer = outer_table(&from);
+    let mut p = Expand { outer: outer, f: f, place: place, room: 65536, calls: 0 };
+    let claim = write(&mut p,&d,a,11,0,&mut t);
+    if claim == 0 { return false; }
+    let prior = write(&mut p,&d,known,11,0,&mut t);
+    if prior == 0 { return false; }
+    let mut parts: Vec<u64> = vec_new();
+    let mut facts: Vec<u64> = vec_new();
+    if !flatten(claim,&mut parts,&t) || !flatten(prior,&mut facts,&t) { return false; }
+    // The premises of the goal come first. This many are left of them after
+    // the context rules.
+    let mut only = copy_goal(&from);
+    only.claim = leaf(TRUE,&mut t);
+    if !np_context::simplify(&mut only,&mut t) { return false; }
+    let split = only.hyps.len();
+    let mut g = copy_goal(&from);
+    append(&mut g.hyps,&facts);
+    let mut rows = no_branches();
+    for i in 0usize..parts.len() {
+        let mut part = copy_goal(&g);
+        part.claim = parts[i];
+        if !np_context::simplify(&mut part,&mut t) { return false; }
+        let mut equal = equations(&part,split,&t);
+        let digits = np_word_fields::facts(part.claim,&mut t);
+        for j in 0usize..digits.len() {
+            let mut fact = digits[j];
+            if is_op(&t,fact,IMP) {
+                let mut scope = copy_goal(&part);
+                scope.claim = left(&t,fact);
+                if np_ranges::establish(&scope,&t) { fact = right(&t,fact); }
+            }
+            if is_op(&t,fact,EQ) { push(&mut equal.hyps,fact); }
+            push(&mut part.hyps,fact);
+        }
+        if np_congruence::establish(&equal,&mut t) || np_ranges::establish(&part,&t) || np_congruence::ordered(&part,&mut t) {
+            // One contradiction is enough for all parts that follow at once.
+            if branch_count(&rows) == 0 { let done = settled(&mut rows); }
+        } else if !np_linear_slice::branches(&part,&mut rows,&mut t) {
+            if !np_arithmetic_classes::matrices(&d,&part,false,&mut rows,&mut t) { return false; }
+        }
+        if branch_count(&rows) > 128 { return false; }
+    }
+    add_branches(&mut out,&rows);
+    true
+}

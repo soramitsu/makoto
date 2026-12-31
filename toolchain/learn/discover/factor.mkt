@@ -1,0 +1,73 @@
+// A subset of pins can be replaced by one wire exactly when its
+// assignments give two distinct rows across the remaining assignments.
+// Keep row zero as the first representative, so the polarity is stable.
+
+// Enumerate submasks in ascending order without enumerating the holes.
+fn positions(mask: usize, indices: &mut [usize]) {
+    let mut x = 0usize;
+    for j in 0usize..indices.len() {
+        indices[j] = x;
+        x = (x -% mask) & mask;
+    }
+}
+
+fn equal(table: &[u8], a: usize, b: usize, columns: &[usize]) -> bool {
+    for j in 0usize..columns.len() {
+        let c = columns[j];
+        if table[a | c] != table[b | c] { return false; }
+    }
+    true
+}
+
+fn split(table: &[u8], mask: usize, inner: &mut [u8], outer: &mut [u8]) -> bool {
+    let n = table.len()/inner.len();
+    let mut cols = [0usize;512];
+    positions((table.len()-1) ^ mask,&mut cols[0..n]);
+    let mut other = 0usize;
+    let mut row = 0usize;
+    for i in 0usize..inner.len() {
+        if equal(&table,row,0,&cols[0..n]) {
+            inner[i] = 0;
+        } else {
+            if other == 0 { other = row; }
+            else if !equal(&table,row,other,&cols[0..n]) { return false; }
+            inner[i] = 1;
+        }
+        row = (row -% mask) & mask;
+    }
+    if other == 0 { return false; }
+    for i in 0usize..n {
+        outer[i] = table[cols[i]];
+        outer[n+i] = table[other | cols[i]];
+    }
+    true
+}
+
+// Arity is at most ten. Search by combined storage, then mask, with
+// no sort or allocation per partition. At least two pins must collapse
+// and at least one must remain. Both recursive maps therefore shrink.
+pub fn find(table: &[u8], inner: &mut [u8], outer: &mut [u8]) -> usize {
+    let size = table.len();
+    if size < 8 { return 0; }
+    let mut last = 0usize;
+    while last < size {
+        let mut next = size+1;
+        let mut n = 4usize;
+        while n < size {
+            let cost = n + 2*size/n;
+            if cost > last && cost < next { next = cost; }
+            n *= 2;
+        }
+        if next > size { break; }
+        for mask in 1usize..size-1 {
+            let count = forest::ones(mask as u64);
+            if count < 2 { continue; }
+            let m = 1usize << (count as u32);
+            if m + 2*size/m == next && split(&table,mask,&mut inner[0..m],&mut outer[0..2*size/m]) {
+                return mask;
+            }
+        }
+        last = next;
+    }
+    0
+}

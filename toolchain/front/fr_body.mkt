@@ -1,0 +1,492 @@
+// The elaboration of one item: a function, specification function, lemma,
+// refinement predicate or example. It holds the locals, temporaries, shadow
+// numbers and bound variables in lowering order (kotowari/03, 5), the scope,
+// the block under construction and the accesses that the loan rules inspect.
+//
+// Rules take the shared state and the body: `fn expr(e: &mut Env, b: &mut
+// Body, n: usize, ..)`. A nested item, such as a predicate that is lowered
+// while a function is, has a Body of its own.
+//
+// Rows are cells of flat vectors. Read and write them with the functions
+// below. A local and a bound variable are their Core numbers.
+//
+// SCOPE. `scope_mark`, `bind_..` and `scope_reset` open, fill and close one.
+//
+//   let mark = scope_mark(&b);
+//   bind_local(&mut b, name, l);
+//   ..
+//   scope_reset(&mut b, mark);
+//
+// BLOCKS. `emit` adds a statement to the block under construction. A nested
+// block is built between `open` and `close`. Close it also when the inside
+// failed, so call the inside through a function that returns an Option:
+//
+//   let from = open(&mut b);
+//   let r = arm(&mut e, &mut b, node);
+//   let inner = close(&mut e, &mut b, from);
+//   let v = r?;
+//   // inner.block is the list of statements, inner.reachable its end
+use diag::Span;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::cut;
+use fr_state::cut_words;
+use fr_state::word;
+
+// What kind of item is elaborated.
+pub const KIND_FN: usize = 1;
+pub const KIND_SPEC: usize = 2;
+pub const KIND_LEMMA: usize = 3;
+pub const KIND_PRED: usize = 4; // `self` or the binder has type `self_ty`
+pub const KIND_EXAMPLE: usize = 5; // closed expressions
+
+// What a name in scope denotes.
+pub const VAR_LOCAL: usize = 1; // local
+pub const VAR_BOUND: usize = 2; // bound variable, with its type
+pub const VAR_POISONED: usize = 3; // its initializer failed: uses fail silently
+pub const VAR_SYNTH: usize = 4; // seen while only a type is computed, 0 if unknown
+pub const VAR_ALIAS: usize = 5; // an in-place binding, index of an alias
+
+// What an access does to its root (kotowari/01, 4.3, rule 4).
+pub const ACC_READ: usize = 0;
+pub const ACC_MOVE: usize = 1;
+pub const ACC_WRITE: usize = 2;
+pub const ACC_SHARED: usize = 3;
+pub const ACC_MUT: usize = 4;
+// A local mentioned by a ghost argument outside `old`. Ghost arguments are
+// evaluated at call entry, after every value argument, so this acts like a
+// shared borrow.
+pub const ACC_GHOST: usize = 5;
+
+const SCOPE_CELLS: usize = 4; // name, variable, number, type
+const LOCAL_CELLS: usize = 10; // the constants from L_NAME on
+const L_NAME: usize = 0; // name + 1, or 0 for a temporary
+const L_NUMBER: usize = 1; // shadow or temporary number
+const L_TY: usize = 2;
+const L_GHOST: usize = 3;
+const L_MUTABLE: usize = 4;
+const L_SPAN: usize = 5; // three cells
+const L_MODE: usize = 8; // mode + 1 of a parameter
+const L_UTF8: usize = 9;
+const LOG_CELLS: usize = 7; // root, access, span, path + 1, index read
+const ALIAS_CELLS: usize = 5; // place, type, writable, checks, valid + 1
+const LOOP_CELLS: usize = 3; // label, targetable, broken
+const LENT_CELLS: usize = 4; // local, span
+
+pub struct Body {
+    // Where names are resolved. It switches between the contract declaration
+    // in a spec file and the body in the implementation file.
+    pub cx: Ctx,
+    pub kind: usize,
+    // KIND_FN: result type, declared effects as a set, `partial fn`.
+    pub ret: u64,
+    pub effects: usize,
+    pub may_diverge: bool,
+    // KIND_PRED: the type of the value and the text id of its binder, or 0.
+    pub self_ty: u64,
+    pub binder: usize,
+    // The effects that the calls of a function body need, as a set.
+    pub charged: usize,
+    // Inside the body of a lock: the span record of the with_lock call.
+    pub lock_call: usize,
+    // Whether the end of the block under construction can be reached.
+    pub reachable: bool,
+    pub params: usize,
+    temps: usize,
+    bound: usize,
+    locals: Vec<usize>,
+    shadows: Vec<usize>,
+    scope: Vec<usize>,
+    // The blocks under construction, one after the other.
+    stmts: Vec<u64>,
+    base: usize,
+    marks: Vec<usize>,
+    log: Vec<usize>,
+    aliases: Vec<usize>,
+    loops: Vec<usize>,
+    lent: Vec<usize>,
+}
+
+pub fn body(cx: Ctx, kind: usize) -> Body {
+    Body {
+        cx: cx, kind: kind, ret: 0, effects: 0, may_diverge: false, self_ty: 0, binder: 0,
+        charged: 0, lock_call: 0, reachable: true, params: 0, temps: 0, bound: 0,
+        locals: vec_new(), shadows: vec_new(), scope: vec_new(), stmts: vec_new(), base: 0, marks: vec_new(),
+        log: vec_new(), aliases: vec_new(), loops: vec_new(), lent: vec_new(),
+    }
+}
+
+fn put_span(out: &mut Vec<usize>, place: Span) uses alloc {
+    cell(&mut out, place.file);
+    cell(&mut out, place.lo);
+    cell(&mut out, place.hi);
+}
+fn span_at(items: &[usize], at: usize) -> Span { diag::span(items[at], items[at + 1], items[at + 2]) }
+fn flag(x: bool) -> usize { if x { 1 } else { 0 } }
+
+// ---- Locals ----------------------------------------------------------------
+
+fn shadow(b: &mut Body, name: usize) -> usize uses alloc {
+    let mut i = 0usize;
+    while i < b.shadows.len() {
+        if b.shadows[i] == name {
+            let n = b.shadows[i + 1];
+            b.shadows[i + 1] = n + 1;
+            return n;
+        }
+        i += 2;
+    }
+    cell(&mut b.shadows, name);
+    cell(&mut b.shadows, 1);
+    0
+}
+
+fn declare(b: &mut Body, name: usize, number: usize, ty: u64, hidden: bool, mutable: bool, place: Span, mode: usize) -> u64 uses alloc {
+    let l = b.locals.len() / LOCAL_CELLS;
+    cell(&mut b.locals, name);
+    cell(&mut b.locals, number);
+    cell(&mut b.locals, ty as usize);
+    cell(&mut b.locals, flag(hidden));
+    cell(&mut b.locals, flag(mutable));
+    put_span(&mut b.locals, place);
+    cell(&mut b.locals, mode);
+    cell(&mut b.locals, 0);
+    l as u64
+}
+
+// A parameter with a PARAMMODE_ number, also bound in the scope. Add every
+// parameter before the first other local.
+pub fn add_param(b: &mut Body, name: usize, ty: u64, mode: usize, place: Span) -> u64 uses alloc {
+    let n = shadow(&mut b, name);
+    let hidden = mode as u64 == core_ids::PARAMMODE_GHOST;
+    let l = declare(&mut b, name + 1, n, ty, hidden, false, place, mode + 1);
+    b.params += 1;
+    bind_local(&mut b, name, l);
+    l
+}
+pub fn add_local(b: &mut Body, name: usize, ty: u64, hidden: bool, mutable: bool, place: Span) -> u64 uses alloc {
+    let n = shadow(&mut b, name);
+    declare(&mut b, name + 1, n, ty, hidden, mutable, place, 0)
+}
+pub fn temp(b: &mut Body, ty: u64, place: Span) -> u64 uses alloc {
+    let n = b.temps;
+    b.temps += 1;
+    declare(&mut b, 0, n, ty, false, false, place, 0)
+}
+// The number of a new bound variable. Build its record with `fr_core::binder`.
+pub fn new_bound(b: &mut Body) -> u64 {
+    let n = b.bound;
+    b.bound += 1;
+    n as u64
+}
+
+fn local(b: &Body, l: u64, field: usize) -> usize { b.locals[(l as usize) * LOCAL_CELLS + field] }
+pub fn local_count(b: &Body) -> usize { b.locals.len() / LOCAL_CELLS }
+pub fn local_ty(b: &Body, l: u64) -> u64 { local(&b, l, L_TY) as u64 }
+pub fn local_ghost(b: &Body, l: u64) -> bool { local(&b, l, L_GHOST) != 0 }
+pub fn local_mutable(b: &Body, l: u64) -> bool { local(&b, l, L_MUTABLE) != 0 }
+pub fn local_place(b: &Body, l: u64) -> Span { span_at(&b.locals, (l as usize) * LOCAL_CELLS + L_SPAN) }
+pub fn is_temp(b: &Body, l: u64) -> bool { local(&b, l, L_NAME) == 0 }
+// The mode of a parameter plus one, or 0 for another local.
+pub fn mode_of(b: &Body, l: u64) -> usize { local(&b, l, L_MODE) }
+pub fn has_mode(b: &Body, l: u64, mode: u64) -> bool { mode_of(&b, l) == mode as usize + 1 }
+// A `&str` parameter: bytes whose text rule holds at entry.
+pub fn is_utf8(b: &Body, l: u64) -> bool { local(&b, l, L_UTF8) != 0 }
+pub fn set_utf8(b: &mut Body, l: u64) { b.locals[(l as usize) * LOCAL_CELLS + L_UTF8] = 1; }
+pub fn set_local_ty(b: &mut Body, l: u64, ty: u64) { b.locals[(l as usize) * LOCAL_CELLS + L_TY] = ty as usize; }
+
+// The name of a local for a message: `x`, or `%t3`.
+pub fn say_local(e: &mut Env, b: &Body, l: u64) uses alloc {
+    let name = local(&b, l, L_NAME);
+    if name != 0 { fr_state::say_text(&mut e, name - 1); return; }
+    fr_state::say(&mut e, b"%t");
+    fr_state::say_num(&mut e, local(&b, l, L_NUMBER));
+}
+
+// The locals as a list of LocalDecl, for the finished item.
+pub fn local_list(e: &mut Env, b: &Body) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut l = 0u64;
+    while (l as usize) < local_count(&b) {
+        let name = local(&b, l, L_NAME);
+        let number = local(&b, l, L_NUMBER) as u64;
+        let origin = if name == 0 {
+            fr_core::pick(&mut e, core_ids::LOCALORIGIN_TEMP, number)
+        } else {
+            let s = fr_state::string(&mut e, name - 1);
+            let source = fr_core::pair(&mut e, s, number);
+            fr_core::pick(&mut e, core_ids::LOCALORIGIN_SOURCE, source)
+        };
+        let place = fr_state::core_span(&mut e, local_place(&b, l));
+        let fields = [local(&b, l, L_GHOST) as u64, local(&b, l, L_MUTABLE) as u64, origin, place, local_ty(&b, l)];
+        let row = fr_state::node(&mut e, &fields);
+        word(&mut out, row);
+        l += 1;
+    }
+    fr_state::core_list(&mut e, &out)
+}
+
+// ---- Scope -----------------------------------------------------------------
+
+fn bind(b: &mut Body, name: usize, what: usize, number: usize, ty: u64) uses alloc {
+    cell(&mut b.scope, name);
+    cell(&mut b.scope, what);
+    cell(&mut b.scope, number);
+    cell(&mut b.scope, ty as usize);
+}
+pub fn bind_local(b: &mut Body, name: usize, l: u64) uses alloc { bind(&mut b, name, VAR_LOCAL, l as usize, 0); }
+pub fn bind_bound(b: &mut Body, name: usize, id: u64, ty: u64) uses alloc { bind(&mut b, name, VAR_BOUND, id as usize, ty); }
+pub fn bind_poisoned(b: &mut Body, name: usize) uses alloc { bind(&mut b, name, VAR_POISONED, 0, 0); }
+pub fn bind_synth(b: &mut Body, name: usize, ty: u64) uses alloc { bind(&mut b, name, VAR_SYNTH, 0, ty); }
+pub fn bind_alias(b: &mut Body, name: usize, alias: usize) uses alloc { bind(&mut b, name, VAR_ALIAS, alias, 0); }
+
+// The innermost variable of a name plus one, or 0. `var_kind` and the others
+// take the variable itself.
+pub fn lookup(b: &Body, name: usize) -> usize {
+    let mut i = b.scope.len();
+    while i > 0 {
+        i -= SCOPE_CELLS;
+        if b.scope[i] == name { return i + 1; }
+    }
+    0
+}
+pub fn var_kind(b: &Body, v: usize) -> usize { b.scope[v + 1] }
+pub fn var_number(b: &Body, v: usize) -> usize { b.scope[v + 2] }
+pub fn var_ty(b: &Body, v: usize) -> u64 { b.scope[v + 3] as u64 }
+
+pub fn scope_mark(b: &Body) -> usize { b.scope.len() }
+pub fn scope_reset(b: &mut Body, mark: usize) uses alloc { cut(&mut b.scope, mark); }
+// An empty scope for a contract with parameter names of its own. Give the
+// result to `return_scope` afterwards.
+pub fn take_scope(b: &mut Body) -> Vec<usize> uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < b.scope.len() { cell(&mut all, b.scope[i]); i += 1; }
+    cut(&mut b.scope, 0);
+    all
+}
+pub fn return_scope(b: &mut Body, all: &[usize]) uses alloc {
+    cut(&mut b.scope, 0);
+    let mut i = 0usize;
+    while i < all.len() { cell(&mut b.scope, all[i]); i += 1; }
+}
+
+// ---- Blocks ----------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct Block { pub block: u64, pub reachable: bool }
+
+pub fn emit(b: &mut Body, statement: u64) uses alloc { word(&mut b.stmts, statement); }
+// The number of statements of the block under construction.
+pub fn emitted(b: &Body) -> usize { b.stmts.len() - b.base }
+// Take back the last statement of the block under construction.
+pub fn take_last(b: &mut Body) -> u64 uses alloc {
+    let last = b.stmts.len() - 1;
+    assert last >= b.base;
+    let s = b.stmts[last];
+    cut_words(&mut b.stmts, last);
+    s
+}
+
+// Begin a nested block, which starts reachable.
+pub fn open(b: &mut Body) -> usize uses alloc {
+    let from = b.marks.len();
+    cell(&mut b.marks, b.base);
+    cell(&mut b.marks, flag(b.reachable));
+    let n = b.aliases.len() / ALIAS_CELLS;
+    cell(&mut b.marks, n);
+    let mut i = 0usize;
+    while i < n {
+        let valid = b.aliases[i * ALIAS_CELLS + 4];
+        cell(&mut b.marks, valid);
+        i += 1;
+    }
+    b.base = b.stmts.len();
+    b.reachable = true;
+    from
+}
+
+// End the block that `open` began and go back to the one around it. A
+// variant check that was repeated inside does not hold after the block.
+pub fn close(e: &mut Env, b: &mut Body, from: usize) -> Block uses alloc {
+    let mut items: Vec<u64> = vec_new();
+    let start = b.base;
+    let mut i = start;
+    while i < b.stmts.len() { word(&mut items, b.stmts[i]); i += 1; }
+    let list = fr_state::core_list(&mut e, &items);
+    let reach = b.reachable;
+    cut_words(&mut b.stmts, start);
+    b.base = b.marks[from];
+    b.reachable = b.marks[from + 1] != 0;
+    let n = b.marks[from + 2];
+    i = 0;
+    while i < n {
+        let valid = i * ALIAS_CELLS + 4;
+        if b.aliases[valid] != b.marks[from + 3 + i] { b.aliases[valid] = 0; }
+        i += 1;
+    }
+    cut(&mut b.marks, from);
+    Block { block: list, reachable: reach }
+}
+
+// ---- Accesses --------------------------------------------------------------
+
+pub fn log_len(b: &Body) -> usize { b.log.len() / LOG_CELLS }
+pub fn access(b: &mut Body, root: u64, what: usize, place: Span) uses alloc {
+    cell(&mut b.log, root as usize);
+    cell(&mut b.log, what);
+    put_span(&mut b.log, place);
+    cell(&mut b.log, 0);
+    cell(&mut b.log, 0);
+}
+// The same for a place whose projections matter for path exclusion
+// (kotowari/01, 8.10). An access without a path covers its whole root.
+pub fn access_path(b: &mut Body, root: u64, what: usize, place: Span, path: u64) uses alloc {
+    access(&mut b, root, what, place);
+    let at = b.log.len() - 2;
+    b.log[at] = path as usize + 1;
+}
+pub fn log_root(b: &Body, i: usize) -> u64 { b.log[i * LOG_CELLS] as u64 }
+pub fn log_kind(b: &Body, i: usize) -> usize { b.log[i * LOG_CELLS + 1] }
+pub fn log_place(b: &Body, i: usize) -> Span { span_at(&b.log, i * LOG_CELLS + 2) }
+// The projection list of the access. The whole root is the empty list.
+pub fn log_path(b: &Body, i: usize) -> u64 {
+    let p = b.log[i * LOG_CELLS + 5];
+    if p == 0 { 0 } else { (p - 1) as u64 }
+}
+pub fn set_log_kind(b: &mut Body, i: usize, what: usize) { b.log[i * LOG_CELLS + 1] = what; }
+// Mark the accesses from `first` on as reads of an index or a bound. They
+// happen before any loan of an argument list.
+pub fn mark_index_reads(b: &mut Body, first: usize) {
+    let mut i = first;
+    while i < b.log.len() / LOG_CELLS { b.log[i * LOG_CELLS + 6] = 1; i += 1; }
+}
+pub fn is_index_read(b: &Body, i: usize) -> bool { b.log[i * LOG_CELLS + 6] != 0 }
+
+// ---- In-place bindings (kotowari/01, 8.4) ----------------------------------
+
+// A payload, field or element of a matched place that is not moved. Its
+// Variant projections need a dominating VariantCheck without a write to the
+// root after it, so a later use repeats `checks`, a list of [place, variant]
+// pairs of the image, outermost first. The checks hold for the log from
+// `valid - 1` on. 0 means that they must be repeated before the next use.
+pub fn add_alias(b: &mut Body, place: u64, ty: u64, writable: bool, checks: u64, valid: usize) -> usize uses alloc {
+    cell(&mut b.aliases, place as usize);
+    cell(&mut b.aliases, ty as usize);
+    cell(&mut b.aliases, flag(writable));
+    cell(&mut b.aliases, checks as usize);
+    cell(&mut b.aliases, valid);
+    b.aliases.len() / ALIAS_CELLS - 1
+}
+pub fn alias_count(b: &Body) -> usize { b.aliases.len() / ALIAS_CELLS }
+pub fn alias_place(b: &Body, k: usize) -> u64 { b.aliases[k * ALIAS_CELLS] as u64 }
+pub fn alias_ty(b: &Body, k: usize) -> u64 { b.aliases[k * ALIAS_CELLS + 1] as u64 }
+pub fn alias_writable(b: &Body, k: usize) -> bool { b.aliases[k * ALIAS_CELLS + 2] != 0 }
+pub fn alias_checks(b: &Body, k: usize) -> u64 { b.aliases[k * ALIAS_CELLS + 3] as u64 }
+pub fn alias_valid(b: &Body, k: usize) -> usize { b.aliases[k * ALIAS_CELLS + 4] }
+pub fn set_alias_valid(b: &mut Body, k: usize, valid: usize) { b.aliases[k * ALIAS_CELLS + 4] = valid; }
+// At the head of a loop every check must be repeated.
+pub fn forget_checks(b: &mut Body) {
+    let mut k = 0usize;
+    while k < b.aliases.len() / ALIAS_CELLS { b.aliases[k * ALIAS_CELLS + 4] = 0; k += 1; }
+}
+
+// ---- Loops -----------------------------------------------------------------
+
+// An enclosing loop. `label` is a text id, or 0. While the head of the loop
+// is lowered, `break` and `continue` cannot name it.
+pub fn push_loop(b: &mut Body, label: usize, targetable: bool) uses alloc {
+    cell(&mut b.loops, label);
+    cell(&mut b.loops, flag(targetable));
+    cell(&mut b.loops, 0);
+}
+// Whether a `break` named the loop, so that its exit can be reached.
+pub fn pop_loop(b: &mut Body) -> bool uses alloc {
+    let at = b.loops.len() - LOOP_CELLS;
+    let broken = b.loops[at + 2] != 0;
+    cut(&mut b.loops, at);
+    broken
+}
+pub fn loop_count(b: &Body) -> usize { b.loops.len() / LOOP_CELLS }
+pub fn loop_label(b: &Body, i: usize) -> usize { b.loops[i * LOOP_CELLS] }
+pub fn loop_targetable(b: &Body, i: usize) -> bool { b.loops[i * LOOP_CELLS + 1] != 0 }
+pub fn set_targetable(b: &mut Body, i: usize) { b.loops[i * LOOP_CELLS + 1] = 1; }
+pub fn set_broken(b: &mut Body, i: usize) { b.loops[i * LOOP_CELLS + 2] = 1; }
+
+// Roots lent for the whole of an enclosing `for x in &v`. The body reaches
+// them only through the binding of the loop.
+pub fn push_lent(b: &mut Body, l: u64, place: Span) uses alloc {
+    cell(&mut b.lent, l as usize);
+    put_span(&mut b.lent, place);
+}
+pub fn lent_mark(b: &Body) -> usize { b.lent.len() }
+pub fn lent_reset(b: &mut Body, mark: usize) uses alloc { cut(&mut b.lent, mark); }
+pub fn lent_count(b: &Body) -> usize { b.lent.len() / LENT_CELLS }
+pub fn lent_local(b: &Body, i: usize) -> u64 { b.lent[i * LENT_CELLS] as u64 }
+pub fn lent_place(b: &Body, i: usize) -> Span { span_at(&b.lent, i * LENT_CELLS + 1) }
+
+// ---- Effects ---------------------------------------------------------------
+
+pub fn charge(b: &mut Body, effect: u64) { b.charged = b.charged | (core_types::effect_bit(effect) as usize); }
+
+// ---- A question about the source -------------------------------------------
+
+// Whether an expression may write a local or lend one `&mut`. It says yes
+// too often. It decides when an earlier operand that reads a local later
+// must be copied first, so that evaluation stays from left to right.
+pub fn may_write(e: &Env, n: usize) -> bool {
+    writes(&e.tree, n)
+}
+
+fn any(a: &syn_ast::Ast, list: usize) -> bool {
+    let mut i = 0usize;
+    while i < syn_ast::len(&a, list) {
+        if writes(&a, syn_ast::item(&a, list, i)) { return true; }
+        i += 1;
+    }
+    false
+}
+fn child(a: &syn_ast::Ast, n: usize, field: usize) -> bool {
+    let c = syn_ast::get(&a, n, field);
+    c != 0 && writes(&a, c)
+}
+
+fn writes(a: &syn_ast::Ast, n: usize) -> bool {
+    let k = syn_ast::kind(&a, n);
+    if k == syn_ast::TUPLE || k == syn_ast::TUPLE_FIELD || k == syn_ast::METHOD_CALL || k == syn_ast::TRY { return true; }
+    if k == syn_ast::CLOSURE || k == syn_ast::DEREF || k == syn_ast::VIEW || k == syn_ast::SUBSLICE { return true; }
+    if k == syn_ast::CALL { return any(&a, syn_ast::get(&a, n, syn_ast::CALL_ARGS)); }
+    if k == syn_ast::ARG {
+        return syn_ast::get(&a, n, syn_ast::ARG_BORROW) == syn_ast::BORROW_MUT || child(&a, n, syn_ast::ARG_EXPR);
+    }
+    if k == syn_ast::PAREN || k == syn_ast::SOME || k == syn_ast::OLD || k == syn_ast::LEN { return child(&a, n, syn_ast::OPERAND); }
+    if k == syn_ast::ARRAY { return any(&a, syn_ast::get(&a, n, syn_ast::ARRAY_ELEMENTS)); }
+    if k == syn_ast::REPEAT { return child(&a, n, syn_ast::REPEAT_ELEMENT) || child(&a, n, syn_ast::REPEAT_LEN); }
+    if k == syn_ast::STRUCT_LIT { return any(&a, syn_ast::get(&a, n, syn_ast::STRUCT_LIT_FIELDS)); }
+    if k == syn_ast::FIELD_INIT { return child(&a, n, syn_ast::FIELD_INIT_VALUE); }
+    if k == syn_ast::IF { return child(&a, n, syn_ast::IF_COND) || child(&a, n, syn_ast::IF_THEN) || child(&a, n, syn_ast::IF_ELSE); }
+    if k == syn_ast::MATCH { return child(&a, n, syn_ast::MATCH_VALUE) || any(&a, syn_ast::get(&a, n, syn_ast::MATCH_ARMS)); }
+    if k == syn_ast::ARM { return child(&a, n, syn_ast::ARM_BODY); }
+    if k == syn_ast::BLOCK { return any(&a, syn_ast::get(&a, n, syn_ast::BLOCK_STATEMENTS)) || child(&a, n, syn_ast::BLOCK_TAIL); }
+    if k == syn_ast::FIELD { return child(&a, n, syn_ast::BASE); }
+    if k == syn_ast::INDEX { return child(&a, n, syn_ast::BASE) || child(&a, n, syn_ast::INDEX_VALUE); }
+    if k == syn_ast::SEQ_PUSH || k == syn_ast::SEQ_CONCAT { return child(&a, n, syn_ast::BASE) || child(&a, n, syn_ast::SEQ_OTHER); }
+    if k == syn_ast::SEQ_UPDATE || k == syn_ast::SEQ_SUBRANGE {
+        return child(&a, n, syn_ast::BASE) || child(&a, n, syn_ast::SEQ_UPDATE_INDEX) || child(&a, n, syn_ast::SEQ_UPDATE_VALUE);
+    }
+    if k == syn_ast::UNARY { return child(&a, n, syn_ast::UNARY_OPERAND); }
+    if k == syn_ast::BINARY { return child(&a, n, syn_ast::BINARY_LEFT) || child(&a, n, syn_ast::BINARY_RIGHT); }
+    if k == syn_ast::CHAIN { return child(&a, n, syn_ast::CHAIN_FIRST) || any(&a, syn_ast::get(&a, n, syn_ast::CHAIN_LINKS)); }
+    if k == syn_ast::CHAIN_LINK { return child(&a, n, syn_ast::CHAIN_LINK_OPERAND); }
+    if k == syn_ast::CAST { return child(&a, n, syn_ast::CAST_EXPR); }
+    if k == syn_ast::QUANT { return child(&a, n, syn_ast::QUANT_BODY); }
+    // Statements. The others, such as a loop of 0.2, count as harmless in
+    // the reference.
+    if k == syn_ast::ASSIGN { return true; }
+    if k == syn_ast::LET { return child(&a, n, syn_ast::LET_VALUE); }
+    if k == syn_ast::EXPR_STATEMENT { return child(&a, n, syn_ast::EXPR_STATEMENT_EXPR); }
+    if k == syn_ast::WHILE { return child(&a, n, syn_ast::WHILE_COND) || child(&a, n, syn_ast::LOOP_BODY); }
+    if k == syn_ast::RETURN { return child(&a, n, syn_ast::RETURN_VALUE); }
+    false
+}

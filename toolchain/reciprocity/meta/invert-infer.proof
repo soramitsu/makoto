@@ -1,0 +1,282 @@
+; A primitive's signature row justifies the inference directly.
+; The derivation of the row uses no cached answers.
+(thm IcOpen
+  (Pi D KSig d MsDecode S MsState t MsWord v MsWord
+    (-> (D (d S t) (d S v)) (MmOpen D KNil d S McI t v)))
+  (fn D KSig d MsDecode S MsState t MsWord v MsWord hit (D (d S t) (d S v))
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+      hits (McAll S (McEval KNil d S I W C))
+    (MbCall D KNil (d S t) (d S v) (MbInfer D (d S t) (d S v) hit) I W C Q rules)))
+(thm IcInfer
+  (Pi D KSig d MsDecode S MsState t MsWord v MsWord
+    (-> (McLive S t) (McLive S v) (D (d S t) (d S v)) (MmInfer D KNil d t S v S)))
+  (fn D KSig d MsDecode S MsState t MsWord v MsWord
+      input (McLive S t) value (McLive S v) hit (D (d S t) (d S v))
+      p Prop done (-> (McLive S t) (MmPath D KNil d S S) (McLive S v)
+        (MxOpen (MmBasis D) KNil d S McI t v) p)
+    (done input (fn P McInv yes (P S) step (MxInductive (MmBasis D) KNil d P) yes) value
+      (MmProject D KNil d S McI t v (IcOpen D d S t v hit)))))
+
+; Compact rows have eight words and three virtual zero fields. RwWrite
+; preserves all live rows during allocation. Here the target is live
+; already, and the only word written is the type pointer at offset six.
+(def Ic4 RwSlot
+  (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord
+      h MsWord i MsWord j MsWord k MsWord e))
+(def IcPut (-> RwRow MsWord RwRow)
+  (fn r RwRow v MsWord slot RwSlot
+    (slot (r Rw0) (r Rw1) (r Rw2) (r Rw3) (r Ic4) (r Rw5) v (r Rw7)
+          McZero McZero McZero)))
+(def IcWrite (-> RwMemory MsState MsState MsWord MsWord Prop)
+  (fn m RwMemory S MsState U MsState t MsWord v MsWord
+    (And (RwSame (m U t) (IcPut (m S t) v))
+      (Pi j MsWord (-> (McLive S j) (Or (McWordEq t j) (RwSame (m U j) (m S j))))))))
+(def IcDomain (-> MsState MsState Prop)
+  (fn S MsState U MsState (Pi j MsWord (Iff (McLive S j) (McLive U j)))))
+(thm IcLayout
+  (Pi S MsState U MsState addr RwAddr n BiI
+    (-> (RwLayout S addr n) (RwLayout U addr n) (IcDomain S U)))
+  (fn S MsState U MsState addr RwAddr n BiI before (RwLayout S addr n) after (RwLayout U addr n)
+      j MsWord
+    (let L (McLive S j)
+    (let R (McLive U j)
+    (let in (RwBefore addr n j)
+      (pair (-> L R) (-> R L)
+        (fn l L (mpr R in (after j) (mp L in (before j) l)))
+        (fn r R (mpr L in (before j) (mp R in (after j) r)))))))))
+(thm IcStored
+  (Pi m RwMemory S MsState U MsState t MsWord v MsWord
+    (-> (IcWrite m S U t v) (RwSame (m U t) (IcPut (m S t) v))))
+  (fn m RwMemory S MsState U MsState t MsWord v MsWord
+    (left (RwSame (m U t) (IcPut (m S t) v))
+      (Pi j MsWord (-> (McLive S j) (Or (McWordEq t j) (RwSame (m U j) (m S j))))))))
+(thm IcRow
+  (Pi m RwMemory S MsState U MsState t MsWord v MsWord j MsWord
+    (-> (IcWrite m S U t v) (McLive S j)
+      (Pi P (-> RwRow Prop)
+        (-> (P (m S j)) (-> (McWordEq t j) (P (IcPut (m S j) v))) (P (m U j))))))
+  (fn m RwMemory S MsState U MsState t MsWord v MsWord j MsWord
+      write (IcWrite m S U t v) live (McLive S j) P (-> RwRow Prop) old (P (m S j))
+      new (-> (McWordEq t j) (P (IcPut (m S j) v)))
+    (let changed (fn x MsWord (RwSame (m U x) (IcPut (m S x) v)))
+    (let same (fn x MsWord (-> (McLive S x) (Or (McWordEq t x) (RwSame (m U x) (m S x)))))
+    (let back (fn r RwRow (-> (P r) (P (m U j))))
+    (let id (fn yes (P (m U j)) yes)
+      (right (changed t) (Pi x MsWord (same x)) write j live (P (m U j))
+        (fn eq (McWordEq t j)
+          (eq changed (IcStored m S U t v write) back id (new eq)))
+        (fn eq (RwSame (m U j) (m S j)) (eq back id old)))))))))
+(thm IcPrefix
+  (Pi m RwMemory key RwKey S MsState U MsState t MsWord v MsWord
+    (-> (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+        (IcWrite m S U t v) (McPrefix S U)))
+  (fn m RwMemory key RwKey S MsState U MsState t MsWord v MsWord
+      domain (IcDomain S U) before (RwView m (RwCompact key) S) after (RwView m (RwCompact key) U)
+      write (IcWrite m S U t v) j MsWord live (McLive S j)
+    (let next (mp (McLive S j) (McLive U j) (domain j) live)
+    (let prior (RwBack (McRow S j) (RwCompact key (m S j)) (before j live))
+    (let keep (fn r RwRow (RwEqual (RwCompact key r) (McRow S j)))
+      (pair (McLive U j) (RwEqual (McRow U j) (McRow S j)) next
+        (RwAcross (McRow U j) (RwCompact key (m U j)) (McRow S j) (after j next)
+          (IcRow m S U t v j write live keep prior (fn eq (McWordEq t j) prior)))))))))
+
+; Decode the type, head and comparison fields from the physical row.
+; The only new answer is the one at t, with the value v.
+(def IcType (-> MsState MsState MsWord MsWord MsWord Prop)
+  (fn S MsState U MsState t MsWord v MsWord j MsWord
+    (Or (McWordEq (McTypeAt U j) (McTypeAt S j)) (McOne McI t v McI j (McTypeAt U j)))))
+(def IcHead (-> MsState MsState MsWord Prop)
+  (fn S MsState U MsState j MsWord (McWordEq (McHeadAt U j) (McHeadAt S j))))
+(def IcFlag (-> MsState MsState MsWord Prop)
+  (fn S MsState U MsState j MsWord (McFlagEq (McStateOf U j) (McStateOf S j))))
+(def IcDelta (-> MsState MsState MsWord MsWord MsWord Prop)
+  (fn S MsState U MsState t MsWord v MsWord j MsWord
+    (Pi p Prop (-> (-> (IcType S U t v j) (IcHead S U j) (IcFlag S U j) p) p))))
+(thm IcMemo
+  (Pi m RwMemory flag RwFlag S MsState U MsState t MsWord v MsWord j MsWord
+    (-> (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag U)
+        (IcWrite m S U t v) (McLive S j) (McLive U j) (IcDelta S U t v j)))
+  (fn m RwMemory flag RwFlag S MsState U MsState t MsWord v MsWord j MsWord
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U)
+      write (IcWrite m S U t v) live (McLive S j) next (McLive U j)
+      p Prop done (-> (IcType S U t v j) (IcHead S U j) (IcFlag S U j) p)
+    (let r (m S j)
+    (let saved (RwMemo Rw5 Rw6 flag U j)
+    (let F (flag (r Rw0) (r Rw5))
+    (let old (McWordEq (McTypeAt U j) (McTypeAt S j))
+    (let new (McOne McI t v McI j (McTypeAt U j))
+      (IcRow m S U t v j write live (fn c RwRow (-> (saved c) p))
+        (fn same (saved r)
+          (RwKeep Rw5 Rw6 flag S U j r (before j live) same p
+            (fn eq old (done (inl old new eq)))))
+        (fn here (McWordEq t j) changed (saved (IcPut r v))
+          (before j live p
+            (fn ts (McWordEq (McTypeAt S j) (r Rw6)) hs (McWordEq (McHeadAt S j) (r Rw5))
+                fs (McFlagEq (McStateOf S j) F)
+              (changed p
+                (fn stored (McWordEq (McTypeAt U j) v) hu (McWordEq (McHeadAt U j) (r Rw5))
+                    fu (McFlagEq (McStateOf U j) F)
+                  (done
+                    (inr old new
+                      (fn P McRel yes (P McI t v)
+                        (McBack (McTypeAt U j) v stored (P McI j)
+                          (here (fn a MsWord (P McI a v)) yes))))
+                    (McBack (McHeadAt S j) (r Rw5) hs (McWordEq (McHeadAt U j)) hu)
+                    (RwFlagBack (McStateOf S j) F fs (McFlagEq (McStateOf U j)) fu)))))))
+        (after j next)))))))))
+(thm IcEdit
+  (Pi m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+    (-> (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+        (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag U)
+        (IcWrite m S U t v) (McEdit S U (McOne McI t v))))
+  (fn m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+      domain (IcDomain S U) pre (RwView m (RwCompact key) S) post (RwView m (RwCompact key) U)
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U)
+      write (IcWrite m S U t v)
+    (let put (McOne McI t v)
+    (let prior (fn j MsWord (mpr (McLive S j) (McLive U j) (domain j)))
+    (let delta (fn j MsWord live (McLive U j)
+          (IcMemo m flag S U t v j before after write (prior j live) live))
+    (fn p Prop done (-> (McExtend S U) (McSet S U McTypeAt (put McI))
+                         (McSet S U McHeadAt (put McW)) (McMark S U (put McC)) p)
+      (done (McInPlace S U (IcPrefix m key S U t v domain pre post write) prior)
+        (fn j MsWord live (McLive U j)
+          (let keep (McWordEq (McTypeAt U j) (McTypeAt S j))
+          (let L (And (McLive S j) keep)
+          (let zero (McWordEq (McTypeAt U j) McZero)
+          (let set (put McI j (McTypeAt U j))
+          (let R (Or zero set)
+            (delta j live (Or L R)
+              (fn change (IcType S U t v j) head (IcHead S U j) status (IcFlag S U j)
+                (change (Or L R)
+                  (fn eq keep (inl L R (pair (McLive S j) keep (prior j live) eq)))
+                  (fn wrote set (inr L R (inr zero set wrote))))))))))))
+        (fn j MsWord live (McLive U j)
+          (let L (And (McLive S j) (IcHead S U j))
+          (let R (Or (McWordEq (McHeadAt U j) McZero) (put McW j (McHeadAt U j)))
+            (delta j live (Or L R)
+              (fn change (IcType S U t v j) head (IcHead S U j) status (IcFlag S U j)
+                (inl L R (pair (McLive S j) (IcHead S U j) (prior j live) head)))))))
+        (fn j MsWord live (McLive U j)
+          (let L (And (McLive S j) (IcFlag S U j))
+          (let R (Or (McNonproof (McStateOf U j))
+                       (put McC (McFirst (McRow U j)) (McSecond (McRow U j))))
+            (delta j live (Or L R)
+              (fn change (IcType S U t v j) head (IcHead S U j) status (IcFlag S U j)
+                (inl L R (pair (McLive S j) (IcFlag S U j) (prior j live) status))))))))))))))
+
+; The transition is justified before the write. A post-state
+; computation is used solely to identify the returned answer.
+(thm IcReturn
+  (Pi D KSig d MsDecode S MsState U MsState t MsWord v MsWord
+    (-> (McLive S t) (McLive S v) (D (d S t) (d S v)) (McDecode d U)
+        (McEdit S U (McOne McI t v)) (MxOpen (MmBasis D) KNil d U McI t v)
+        (MmInfer D KNil d t S v U)))
+  (fn D KSig d MsDecode S MsState U MsState t MsWord v MsWord
+      input (McLive S t) value (McLive S v) hit (D (d S t) (d S v)) dec (McDecode d U)
+      edit (McEdit S U (McOne McI t v)) result (MxOpen (MmBasis D) KNil d U McI t v)
+      p Prop done (-> (McLive S t) (MmPath D KNil d S U) (McLive U v)
+        (MxOpen (MmBasis D) KNil d U McI t v) p)
+    (let step (MmStore D KNil d S U McI t v dec edit input value (IcOpen D d S t v hit))
+    (let path (fn P McInv init (P S) next (MxInductive (MmBasis D) KNil d P) (next S U init step))
+      (done input path (McKeep S U (MxPrefixPath (MmBasis D) KNil d S U path) v value) result)))))
+(thm IcPointer
+  (Pi m RwMemory flag RwFlag S MsState U MsState t MsWord v MsWord
+    (-> (McLive S t) (McSyntax (McRow S t)) (Not (McWordEq v McZero))
+        (McPrefix S U) (RwMemos m Rw5 Rw6 flag U) (IcWrite m S U t v)
+        (McPointer McTypeAt U t v)))
+  (fn m RwMemory flag RwFlag S MsState U MsState t MsWord v MsWord
+      input (McLive S t) syn (McSyntax (McRow S t)) nonzero (Not (McWordEq v McZero))
+      prefix (McPrefix S U) after (RwMemos m Rw5 Rw6 flag U) write (IcWrite m S U t v)
+      p Prop done (-> (McLive U t) (McSyntax (McRow U t)) (McWordEq (McTypeAt U t) v)
+        (Not (McWordEq v McZero)) p)
+    (let live (McKeep S U prefix t input)
+    (let syntax (RwBack (McRow U t) (McRow S t) (McKeyKeep S U prefix t input) McSyntax syn)
+    (let r (IcPut (m S t) v)
+      (RwMemoAt m Rw5 Rw6 flag U t r after live (IcStored m S U t v write) p
+        (fn stored (McWordEq (McTypeAt U t) v) head (McWordEq (McHeadAt U t) (r Rw5))
+            status (McFlagEq (McStateOf U t) (flag (r Rw0) (r Rw5)))
+          (done live syntax stored nonzero))))))))
+(thm IcCache
+  (Pi D KSig d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+    (-> (McLive S t) (McLive S v) (D (d S t) (d S v))
+        (McSyntax (McRow S t)) (Not (McWordEq v McZero)) (McDecode d U)
+        (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+        (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag U)
+        (IcWrite m S U t v) (MmInfer D KNil d t S v U)))
+  (fn D KSig d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+      input (McLive S t) value (McLive S v) hit (D (d S t) (d S v))
+      syn (McSyntax (McRow S t)) nonzero (Not (McWordEq v McZero)) dec (McDecode d U)
+      domain (IcDomain S U) pre (RwView m (RwCompact key) S) post (RwView m (RwCompact key) U)
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U) write (IcWrite m S U t v)
+    (let prefix (IcPrefix m key S U t v domain pre post write)
+    (let ptr (IcPointer m flag S U t v input syn nonzero prefix after write)
+      (IcReturn D d S U t v input value hit dec
+        (IcEdit m key flag S U t v domain pre post before after write)
+        (MxUse (MmBasis D) KNil d U McI t v (McTypeLookup U t v ptr)))))))
+
+; A reachable syntax arena gives a second proof that does not use
+; even the post-state cache. The unchanged keys preserve both terms.
+(thm IcStableCache
+  (Pi D KSig d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+    (-> (McLive S t) (McLive S v) (D (d S t) (d S v)) (PnReach d S) (McDecode d U)
+        (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+        (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag U)
+        (IcWrite m S U t v) (MmInfer D KNil d t S v U)))
+  (fn D KSig d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+      input (McLive S t) value (McLive S v) hit (D (d S t) (d S v))
+      reached (PnReach d S) dec (McDecode d U)
+      domain (IcDomain S U) pre (RwView m (RwCompact key) S) post (RwView m (RwCompact key) U)
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U) write (IcWrite m S U t v)
+    (let prefix (IcPrefix m key S U t v domain pre post write)
+    (let keep (right (McDecode d S) (McStable d S) (PnStable d S reached) U prefix dec)
+    (let left (McReverse (d U t) (d S t) (keep t input))
+    (let right (McReverse (d U v) (d S v) (keep v value))
+    (let row (right (D (d U t)) (left (fn a KT (D a (d S v))) hit))
+      (IcReturn D d S U t v input value hit dec
+        (IcEdit m key flag S U t v domain pre post before after write)
+        (MmProject D KNil d U McI t v (IcOpen D d U t v row))))))))))
+
+; The collision link is separate from both answer fields. This edit
+; can also be replayed by the loader's in-place transition.
+(thm IcSlots
+  (Pi m RwMemory S MsState U MsState t MsWord v MsWord slot RwSlot
+    (-> (IcWrite m S U t v)
+      (McWordEq (m U t slot)
+        (slot (m S t Rw0) (m S t Rw1) (m S t Rw2) (m S t Rw3)
+              (m S t Ic4) (m S t Rw5) v (m S t Rw7) McZero McZero McZero))))
+  (fn m RwMemory S MsState U MsState t MsWord v MsWord slot RwSlot write (IcWrite m S U t v)
+    (IcStored m S U t v write (fn r RwRow (McWordEq (m U t slot) (r slot)))
+      (RwId (m U t slot)))))
+(thm IcLinks
+  (Pi m RwMemory S MsState U MsState t MsWord v MsWord
+    (-> (IcDomain S U) (RwLinks m Rw7 S) (IcWrite m S U t v) (RwLinks m Rw7 U)))
+  (fn m RwMemory S MsState U MsState t MsWord v MsWord
+      domain (IcDomain S U) links (RwLinks m Rw7 S) write (IcWrite m S U t v)
+      j MsWord live (McLive U j) nz (Not (McWordEq j McZero))
+    (let old (mpr (McLive S j) (McLive U j) (domain j) live)
+    (let link (m S j Rw7)
+    (let valid (fn ne (Not (McWordEq link McZero))
+          (mp (McLive S link) (McLive U link) (domain link) (links j old nz ne)))
+      (IcRow m S U t v j write old (fn r RwRow (RwPointer U (r Rw7)))
+        valid (fn eq (McWordEq t j) valid)))))))
+(thm IcLoad
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+    (-> (McDecode d U) (IcDomain S U) (RwView m (RwCompact key) S)
+        (RwView m (RwCompact key) U) (RwLinks m Rw7 S) (IcWrite m S U t v)
+        (IaLoad d m key flag S U)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord v MsWord
+      read (McDecode d U) domain (IcDomain S U) pre (RwView m (RwCompact key) S)
+      post (RwView m (RwCompact key) U) links (RwLinks m Rw7 S) write (IcWrite m S U t v)
+      P McInv start (P S)
+      copy (Pi a MsState b MsState (-> (P a) (McPrefix a b)
+        (Pi x MsWord (-> (McLive b x) (McLive a x))) (RwLinks m Rw7 b) (McDecode d b) (P b)))
+      make (Pi a MsState b MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+        (-> (P a) (BiNat n) (RwNoWrap addr n) (RwLayout a addr n) (RwLayout b addr (BiS n))
+            (RwView m (RwCompact key) a) (RwView m (RwCompact key) b)
+            (RwMemos m Rw5 Rw6 flag a) (RwMemos m Rw5 Rw6 flag b) (RwPointer a p)
+            (RwWrite m a b (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+            (McOlder a (key k x y McZero)) (McDecode d b) (P b)))
+    (copy S U start (IcPrefix m key S U t v domain pre post write)
+      (fn j MsWord (mpr (McLive S j) (McLive U j) (domain j)))
+      (IcLinks m S U t v domain links write) read)))

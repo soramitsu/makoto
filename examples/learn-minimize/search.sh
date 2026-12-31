@@ -3,7 +3,7 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-search.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -25,7 +25,7 @@ if [ "${1:-}" = --locked ]; then
         previous=$arg
     done
     if [ -z "$item" ]; then echo 'A locked search requires --item MODULE::FN' >&2; exit 2; fi
-    sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search-locked \
+    sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/search" search-locked \
         "$dir" "$lock" "$item" ${guide:+"$guide"}
     "$tmp/search" "$@"
     exit
@@ -36,5 +36,5 @@ mode=search-basic
 for arg do
     if [ "$arg" = window::drift ]; then mode=search; fi
 done
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" "$mode"
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/search" "$mode"
 "$tmp/search" "$@"

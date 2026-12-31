@@ -1,0 +1,266 @@
+// A single suspended word sweep. The scheduler owns the other fields,
+// anchor queue and saved root cuts. Keep this frame across teacher calls
+// so even a 30,720-attempt fine search visits each proposal just once.
+use cuts::Cuts;
+
+pub const KEEP: usize = 6;
+pub const HALT: usize = 7;
+const COARSE: usize = 0;
+const LEVEL: usize = 1;
+const FINE: usize = 2;
+const DETAIL: usize = 3;
+const SCAN: usize = 4;
+const PIVOT: usize = 5;
+const MIDDLE: usize = 6;
+const LOWER: usize = 7;
+const UPPER: usize = 8;
+const DONE: usize = 9;
+
+pub struct Axis {
+    pub x: u64,
+    pub left: usize,
+    pub extra: usize,
+    pub refined: bool,
+    pub deferred: bool,
+    pub lower: u64,
+    pub upper: u64,
+    width: usize,
+    max: u64,
+    root: bool,
+    single: bool,
+    edge_anchor: bool,
+    pass: usize,
+    edge: u64,
+    depth: usize,
+    phase: usize,
+    coarse: bit_coarse::Coarse,
+    detail: bit_detail::Detail,
+    optional: bool,
+    short: bool,
+    level: usize,
+    last: usize,
+    sorted: usize,
+    revealed: usize,
+    index: usize,
+    start_bit: bool,
+    lo: u64,
+    hi: u64,
+    attempt: usize,
+}
+
+pub fn empty(limit: usize) -> Axis {
+    let left = if limit < 4096 { limit } else { 4096usize };
+    let extra = if limit-left < 30720 { limit-left } else { 30720usize };
+    Axis { x: 0, left: left, extra: extra, refined: false,
+        deferred: false, lower: 0, upper: 0, width: 0, max: 0, root: false,
+        single: false, edge_anchor: false, pass: 0, edge: 0, depth: 0,
+        phase: DONE, coarse: bit_coarse::empty(), detail: bit_detail::empty(),
+        optional: false, short: false, level: 0, last: 0, sorted: 0, revealed: 0,
+        index: 0, start_bit: false, lo: 0, hi: 0, attempt: 0 }
+}
+
+pub fn begin(a: &mut Axis, width: usize, root: bool, single: bool,
+             edge_anchor: bool, four: bool, pass: usize, level: usize,
+             can_defer: bool, existing: usize) {
+    a.width = width;
+    a.max = u64::MAX >> ((64-width) as u32);
+    a.root = root;
+    a.single = single;
+    a.edge_anchor = edge_anchor && width >= 16;
+    a.pass = pass;
+    a.edge = 2;
+    a.depth = 2;
+    if root {
+        a.edge = 64;
+        a.depth = if pass == bit_spacing::RETRY { level } else { 7usize };
+    } else if single {
+        a.depth = 3;
+    } else if four && width >= 16 && !edge_anchor {
+        a.edge = 1;
+        a.depth = 0;
+    }
+    a.phase = COARSE;
+    a.coarse = bit_coarse::start(width,root,a.edge,a.depth,pass,level,can_defer,
+                                 a.lower,a.upper,existing);
+}
+
+fn scan(a: &mut Axis) {
+    a.index = 1;
+    a.phase = SCAN;
+}
+
+// Optional levels reserve all their attempts before the first proposal.
+// Ordinary bisections and later guards keep a separate allowance.
+fn refine(a: &mut Axis, d: &Cuts) {
+    if a.coarse.deferred {
+        a.deferred = true;
+        a.lower = a.coarse.lo;
+        a.upper = a.coarse.hi;
+    }
+    if !a.root && a.deferred && a.single && cuts::transitions(&d) == 1 {
+        a.phase = DONE;
+        return;
+    }
+    if a.refined || a.width < 16 { scan(&mut a); return; }
+    let retry = a.root && a.depth > 7;
+    a.optional = retry && a.depth >= 11;
+    if a.optional {
+        let cost = if a.depth == 12 { 4096usize } else { 1024usize };
+        if a.extra < cost { a.phase = DONE; return; }
+        a.extra -= cost;
+    }
+    a.short = a.root && !retry && cuts::transitions(&d) == 2;
+    let target = if a.short { 9usize } else { 11usize };
+    a.last = if a.depth > target { a.depth } else { target };
+    a.level = if retry { a.depth } else { a.depth+1 };
+    a.phase = LEVEL;
+}
+
+fn level(a: &mut Axis, d: &Cuts) {
+    let changes = cuts::transitions(&d);
+    let active = changes == 2 || (a.single && changes == 1);
+    if a.level > a.last || (a.level != a.depth && !active) {
+        if a.root && (a.refined || a.optional) && active {
+            a.refined = true;
+            a.detail = bit_detail::reveal(a.width,a.edge,a.depth,changes == 1,a.extra,d.n);
+            a.phase = DETAIL;
+        } else { scan(&mut a); }
+        return;
+    }
+    if a.level != a.depth {
+        a.refined = true;
+        if !a.root && changes == 1 && a.level > 7 {
+            a.detail = bit_detail::inner(a.width,d.n);
+            a.phase = DETAIL;
+            return;
+        }
+    }
+    a.sorted = d.n;
+    a.revealed = 0;
+    a.index = 0;
+    a.phase = FINE;
+}
+
+fn fine(a: &mut Axis, d: &mut Cuts) -> bool {
+    let step = 1u64 << ((a.width-a.level+1) as u32);
+    let count = if a.level == 12 { 2usize } else { 1usize };
+    let total = count << ((a.level-1) as u32);
+    while a.index < total {
+        let cell = a.index/count;
+        let part = bit_spacing::part(cell,a.level,a.short,a.index%count == 1);
+        a.index += 1;
+        if part == 0 { continue; }
+        let x = (cell as u64)*step+(step/32)*part;
+        if x < a.edge || x > a.max-a.edge { continue; }
+        a.x = x;
+        return true;
+    }
+    cuts::sort(&mut d);
+    a.level += 1;
+    a.phase = LEVEL;
+    false
+}
+
+fn added(a: &mut Axis, d: &mut Cuts, reply: usize) uses alloc {
+    if reply == 0 { return; }
+    let gap = cuts::bracket(&d,a.sorted,a.x);
+    let bit = reply == 2;
+    cuts::push(&mut d,a.x,bit);
+    if gap != 0 && cuts::bit(&d,gap) != bit {
+        // Two probes in one flat bracket can reveal the same pair.
+        if a.level != a.depth || (a.revealed != 0 && a.revealed != gap) {
+            cuts::sort(&mut d);
+            a.level += 1;
+            a.phase = LEVEL;
+        }
+        a.revealed = gap;
+    }
+}
+
+// Skip a deferred interval that has already been bisected. Near word
+// edges try the fixed offset once before ordinary midpoint bisection.
+fn interval(a: &mut Axis, d: &Cuts) {
+    while a.index < d.n {
+        let i = a.index;
+        a.index += 1;
+        if cuts::bit(&d,i-1) == cuts::bit(&d,i) { continue; }
+        let lo = cuts::x(&d,i-1);
+        let hi = cuts::x(&d,i);
+        if a.root && a.pass == bit_spacing::DEFERRED && lo >= a.lower && hi <= a.upper {
+            continue;
+        }
+        a.start_bit = cuts::bit(&d,i-1);
+        a.lo = lo;
+        a.hi = hi;
+        a.attempt = 0;
+        a.phase = MIDDLE;
+        if a.edge_anchor {
+            let pivot = if lo < 65 { 65u64 } else { a.max-65 };
+            if pivot > lo && pivot < hi { a.x = pivot; a.phase = PIVOT; }
+        }
+        return;
+    }
+    a.phase = DONE;
+}
+
+fn middle(a: &mut Axis) -> bool {
+    if a.hi-a.lo > 1 {
+        let mid = a.lo+(a.hi-a.lo)/2;
+        while a.attempt < 3 {
+            let x = if a.attempt == 0 { mid } else if a.attempt == 1 { mid-1 } else { mid+1 };
+            a.attempt += 1;
+            if x > a.lo && x < a.hi { a.x = x; return true; }
+        }
+    }
+    a.phase = LOWER;
+    false
+}
+
+// OPEN requests a bit. KEEP passes an equality candidate to the anchor
+// queue without issuing a teacher call. HALT stops the entire search.
+pub fn next(a: &mut Axis, d: &mut Cuts) -> usize uses alloc {
+    while true {
+        let mut optional = false;
+        if a.phase == COARSE {
+            if !bit_coarse::next(&mut a.coarse,&mut d) { refine(&mut a,&d); continue; }
+            a.x = a.coarse.x;
+        } else if a.phase == LEVEL { level(&mut a,&d); continue; }
+        else if a.phase == FINE {
+            if !fine(&mut a,&mut d) { continue; }
+            optional = a.optional;
+        } else if a.phase == DETAIL {
+            if !bit_detail::next(&mut a.detail,&mut d) { scan(&mut a); continue; }
+            a.x = a.detail.x;
+            optional = a.detail.optional;
+        } else if a.phase == SCAN { interval(&mut a,&d); continue; }
+        else if a.phase == MIDDLE {
+            if !middle(&mut a) { continue; }
+        } else if a.phase == LOWER { a.x = a.lo; a.phase = UPPER; return KEEP; }
+        else if a.phase == UPPER { a.x = a.hi; a.phase = SCAN; return KEEP; }
+        else if a.phase == DONE { return bank::FOUND; }
+        else { assert a.phase == PIVOT; }
+        if !optional {
+            if a.left == 0 { return HALT; }
+            a.left -= 1;
+        }
+        return bank::OPEN;
+    }
+    bank::INVALID
+}
+
+// A label-only midpoint might be the equality itself. Keep it, then
+// try the two adjacent coordinates before abandoning this bracket.
+pub fn answer(a: &mut Axis, d: &mut Cuts, reply: usize) -> bool uses alloc {
+    if a.phase == COARSE { bit_coarse::answer(&mut a.coarse,&mut d,reply); }
+    else if a.phase == FINE { added(&mut a,&mut d,reply); }
+    else if a.phase == DETAIL { bit_detail::answer(&mut a.detail,&mut d,reply); }
+    else {
+        let pivot = a.phase == PIVOT;
+        assert pivot || a.phase == MIDDLE;
+        a.phase = MIDDLE;
+        if reply == 0 { return !pivot; }
+        if (reply == 2) == a.start_bit { a.lo = a.x; } else { a.hi = a.x; }
+        a.attempt = 0;
+    }
+    false
+}

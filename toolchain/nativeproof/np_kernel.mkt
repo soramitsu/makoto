@@ -1,0 +1,41 @@
+// Pass one linear contradiction to the arithmetic checker.
+//
+// np_audited runs the checker of the reference, which is a Core program with
+// an audited digest. The coefficients are written without a sum or a
+// product. cases/kernel.cases holds the cases of kernel.rs.
+use np_audited::INCONCLUSIVE;
+use np_audited::Kernel;
+use np_audited::REJECTED;
+use np_audited::contradiction;
+use np_num::join;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use ob_term::push;
+
+const MAX_CELLS: usize = 65536;
+
+pub fn check(k: &mut Kernel, b: &Branches, i: usize, weights: &[u64]) -> u64 uses alloc,io {
+    let from = b.list[BRANCH*i] as usize;
+    let rows = b.list[BRANCH*i+1] as usize;
+    let columns = b.list[BRANCH*i+2] as usize;
+    if rows == 0 || columns == 0 || rows != weights.len() { return REJECTED; }
+    if rows > MAX_CELLS/columns { return INCONCLUSIVE; }
+    // Leave out the rows with weight zero. Every column and every weight of
+    // the other rows stay.
+    let mut cells: Vec<u64> = vec_new();
+    let mut selected: Vec<u64> = vec_new();
+    for r in 0usize..rows {
+        if weights[r] == 0 { continue; }
+        push(&mut selected,weights[r]);
+        for c in 0usize..columns {
+            let at = 2*(from+r*columns+c);
+            let v = join(b.cells[at],b.cells[at+1]);
+            let m = magnitude(v);
+            push(&mut cells,if v < 0 { 1u64 } else { 0u64 });
+            push(&mut cells,m as% u64);
+            push(&mut cells,(m >> 64) as% u64);
+        }
+    }
+    contradiction(&mut k,&cells,&selected,columns)
+}

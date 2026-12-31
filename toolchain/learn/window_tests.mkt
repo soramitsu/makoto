@@ -1,0 +1,475 @@
+// Fixtures prescribe one cost per call. Probe ranges start at the
+// zero-based row immediately following the last measured center.
+use probe_log::at;
+use probe_log::uniform;
+use sparse_tests::span;
+use sparse_tests::radius;
+use sparse_tests::full_step;
+use sparse_tests::middle;
+use sparse_tests::winner;
+use sparse_tests::sides;
+use sparse_tests::clipped;
+use sparse_tests::check_delayed;
+
+pub fn delayed(costs: &[u128], quarters: usize, rate: usize) uses alloc {
+    check_delayed(545,&costs,quarters,rate,false);
+}
+
+// Each window supplies the number of records and their total gain.
+// The first record takes the residual after all one-unit improvements.
+fn check_windows(records: &[usize], gains: &[usize], quarters: usize, rate: usize, balanced: bool) uses alloc {
+    assert records.len() == gains.len();
+    let mut costs: Vec<u128> = vec_new();
+    let end = (records.len()+1)*64;
+    let mut best = 930usize;
+    assert vec_try_reserve(&mut costs,end+16);
+    for call in 1usize..end+17 {
+        let mut y = 1000usize;
+        if call == 1 { y = 1000; }
+        else if call <= 11 { y = 1005; }
+        else if call <= 13 { y = 989; }
+        else if call <= 64 { y = 930+call%25; }
+        else if call <= end {
+            let window = (call-65)/64;
+            let offset = (call-65)%64;
+            if offset < records[window] {
+                if offset == 0 { best -= gains[window]-records[window]+1; }
+                else { best -= 1; }
+            }
+            y = best;
+        }
+        vec_push(&mut costs,y as u128);
+    }
+    if end == 256 {
+        let full = uniform(545,span(),0,&costs);
+        let index = winner(&costs);
+        let step = radius(545,rate,0,0);
+        let mut matched = true;
+        for j in 0usize..545 {
+            let center = middle(span()/2,at(&full,545,index,j));
+            if sides(&full,545,256,j,center,step,span()) != 8 { matched = false; }
+        }
+        assert matched == balanced;
+    } else {
+        check_delayed(545,&costs,quarters,rate,balanced);
+    }
+}
+
+pub fn delayed_windows(records: &[usize], gains: &[usize], quarters: usize, rate: usize) uses alloc {
+    check_windows(&records,&gains,quarters,rate,false);
+}
+
+#[test]
+fn strong_fit_crossing_half_the_corner_spread_allows_one_more_block() uses alloc {
+    let late = [989usize,990,989];
+    let setback = [1002usize,1002,1001];
+    for k in 0usize..3 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,88);
+        for call in 1usize..89 {
+            let mut y = 995usize;
+            if call == 1 { y = 1020; }
+            else if call == 3 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if call == 12 { y = 991; }
+            else if call == 13 { y = 992; }
+            else if call == 24 { y = setback[k]; }
+            else if call == 61 { y = late[k]; }
+            else if call == 69 { y = 988; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(544,span(),0,&costs);
+        assert winner(&costs) == 68;
+        let step = radius(544,35,0,0);
+        let mut balanced = true;
+        for j in 0usize..544 {
+            let center = middle(at(&full,544,0,j),at(&full,544,68,j));
+            for row in 72usize..88 {
+                let x = at(&full,544,row,j);
+                let gap = if x >= center { x-center } else { center-x };
+                if gap != step { balanced = false; }
+            }
+        }
+        assert balanced == (k == 0);
+    }
+}
+
+#[test]
+fn keep_a_winning_preview_only_after_the_third_batch_retreats() uses alloc {
+    let third = [971usize,971,970,971,971];
+    let fit = [950usize,950,950,960,939];
+    for k in 0usize..5 {
+        let flat = k == 1;
+        let end = if flat { 131usize } else { 132usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,end+16);
+        for call in 1usize..end+17 {
+            let mut y = 1001usize+call%7;
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if call == 12 { y = 998; }
+            else if call == 14 { y = 980; }
+            else if call == 65 || call == 66 { y = 990; }
+            else if call == 81 { y = 960; }
+            else if call == 97 { y = 970; }
+            else if call == 98 { y = third[k]; }
+            else if call == 114 { y = 965; }
+            else if flat && call >= 115 && call <= 127 { y = 1001; }
+            else if call == 128 { y = 940; }
+            else if (flat && call == 131) || call == 132 { y = fit[k]; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(544,span(),0,&costs);
+        if k == 0 { clipped(&full,544,end,127,radius(544,40,68,4)); }
+        else { clipped(&full,544,end,end-1,radius(544,35,68,2)); }
+    }
+}
+
+#[test]
+fn delayed_sweeps_distinguish_a_complete_stop_from_small_records() uses alloc {
+    // Four (record count, gain) pairs, then quarters and rate.
+    let cases = [0usize,0, 1,5, 1,5, 0,0, 3,35,
+                 0,0, 1,4, 1,5, 0,0, 0,35,
+                 0,0, 1,5, 1,4, 0,0, 0,35,
+                 0,0, 1,5, 1,5, 1,1, 0,35,
+                 4,10, 1,5, 1,5, 0,0, 3,35,
+                 0,0, 4,9, 1,1, 2,2, 3,35,
+                 0,0, 4,9, 1,2, 1,1, 3,40,
+                 0,0, 4,9, 1,1, 1,1, 0,35,
+                 0,0, 4,8, 1,1, 2,2, 0,35,
+                 0,0, 4,9, 1,1, 2,4, 0,35,
+                 2,2, 1,4, 0,0, 2,2, 3,35,
+                 2,2, 1,6, 0,0, 2,2, 0,35,
+                 2,2, 1,4, 0,0, 2,4, 0,35,
+                 1,2, 1,4, 0,0, 2,2, 0,35];
+    for k in 0usize..14 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,400);
+        let mut low = 930usize;
+        for call in 1usize..401 {
+            let mut y = 930usize+call%20;
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1004; }
+            else if call <= 13 { y = 990; }
+            else if call >= 129 && call <= 384 {
+                let i = 10*k+2*((call-129)/64);
+                let offset = (call-129)%64;
+                y = 930;
+                if offset < cases[i] {
+                    if offset == 0 { low -= cases[i+1]-cases[i]+1; }
+                    else { low -= 1; }
+                    y = low;
+                }
+            }
+            vec_push(&mut costs,y as u128);
+        }
+        check_delayed(544,&costs,cases[10*k+8],cases[10*k+9],false);
+    }
+}
+
+#[test]
+fn equally_sparse_batches_wait_for_three_measured_fits() uses alloc {
+    let local = [57usize,56,57,57,64,64,64,64];
+    let third = [990usize,990,990,995,960,960,960,965];
+    for k in 0usize..8 {
+        let preview = k >= 4;
+        let flat = k == 6;
+        let regroup = k == 0 || k == 4;
+        let end = if flat { 131usize } else if preview { 132usize } else { 115usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,end+16);
+        for call in 1usize..end+17 {
+            let mut y = 1001usize+call%7;
+            if call == 1 { y = 1000; }
+            else if call <= 13 { y = 1001; }
+            else if call == 14 { y = 990; }
+            else if call == local[k] { y = 980; }
+            else if call == 65 && preview { y = 990; }
+            else if call == 82 && (preview || k == 2) { y = 997; }
+            else if call == 97 && preview { y = 970; }
+            else if call == 98 && !preview { y = 995; }
+            else if call == 99 && preview { y = 965; }
+            else if (call == 114 && preview) || (call == 115 && !preview) { y = third[k]; }
+            else if flat && call >= 115 && call <= 127 { y = 1005; }
+            else if call == 128 && preview && !flat { y = 955; }
+            else if call == end && preview { y = if k == 5 { 960usize } else { 950usize }; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(544,span(),0,&costs);
+        let origin = if regroup && !preview { local[k]-1 } else { end-1 };
+        let elapsed = if preview { 68usize } else { 51usize };
+        let decay = if regroup { 4usize } else { 2usize };
+        clipped(&full,544,end,origin,radius(544,35,elapsed,decay));
+    }
+}
+
+#[test]
+fn a_corner_probe_that_holds_until_progress_resumes_recenters_at_128() uses alloc {
+    // Width, joint cost, initial high and last costs, recent cost, setback.
+    let cases = [513usize,973,1002,970,960,981, 544,973,1002,990,960,981,
+                 544,973,1002,990,956,991, 512,973,1002,990,960,981,
+                 544,970,1002,990,960,981, 544,973,1000,990,958,981,
+                 544,973,1002,969,960,981, 544,973,1002,990,970,981,
+                 544,973,1002,990,962,981];
+    for k in 0usize..9 {
+        let i = 6*k;
+        let d = cases[i];
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,145);
+        for call in 1usize..146 {
+            let mut y = 986usize;
+            if call == 1 { y = 1000; }
+            else if call == 2 { y = 1010; }
+            else if call == 3 { y = 980; }
+            else if call == 4 { y = 970; }
+            else if call <= 11 { y = cases[i+5]; }
+            else if call <= 13 { y = cases[i+1]; }
+            else if call == 63 { y = cases[i+2]; }
+            else if call == 64 { y = cases[i+3]; }
+            else if call == 98 { y = cases[i+4]; }
+            else if call == 110 && cases[i+4] == 970 { y = 1011; }
+            else if call == 129 { y = 987; }
+            vec_push(&mut costs,y as u128);
+        }
+        let ceiling = if d == 513 { u128::MAX } else { span() };
+        let full = uniform(d,ceiling,4,&costs);
+        let step = if d == 513 { full_step(35) } else { radius(d,35,0,0) };
+        // One nonzero contrast. Binary64 stride is round(span * 0.14 / sqrt(d/16)).
+        let stride = if d == 513 { 0x6545a05948f588u128 << 68 } else { 6758158436246u128 };
+        let mut balanced = true;
+        for j in 0usize..d {
+            let center = middle(at(&full,d+4,97,j),at(&full,d+4,0,j));
+            if sides(&full,d+4,128,j,center,step,ceiling) != 8 { balanced = false; }
+            if k < 2 {
+                let x = if at(&full,d+4,128,j) < center { center+stride } else { center-stride };
+                assert at(&full,d+4,144,j) == x;
+            }
+        }
+        assert balanced == (k < 2);
+        sparse_tests::check_pinned(&full,d,d+4);
+    }
+}
+
+fn crossing_cost(end: usize, call: usize) -> usize {
+    if call == 1 { return 1000; }
+    if call <= 11 { return 1001; }
+    if end == 520 {
+        if call <= 13 { return 997; }
+        if call == 346 { return 960; }
+        if call <= 384 { return 980+call%10; }
+        if call == 385 { return 990; }
+        if call == 401 { return 994; }
+        if call == 402 { return 985; }
+        if call == 418 { return 988; }
+        if call == 419 { return 975; }
+        if call == 435 { return 984; }
+        if call == 436 { return 974; }
+        if call == 487 { return 973; }
+        if call == 503 || call == 504 { return 972; }
+        if call == 520 { return 971; }
+    } else {
+        if call <= 13 { return 1001; }
+        if call == 14 { return 980; }
+        if call == 65 { return 995; }
+        if call == 81 { return 990; }
+        if end == 131 {
+            if call == 66 { return 998; }
+            if call == 97 { return 985; }
+            if call == 113 { return 988; }
+            if call == 131 { return 989; }
+        } else {
+            if call == 82 { return 997; }
+            if call == 97 { return 986; }
+            if call == 98 { return 993; }
+            if call == 114 { return 976; }
+            if call == 200 { return 970; }
+        }
+    }
+    1001+call%7
+}
+
+fn crossing(end: usize, batches: usize, rate: usize, controls: &[usize]) uses alloc {
+    let step = radius(576,rate,batches*17,4);
+    for k in 0usize..controls.len()/2+1 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,end+16);
+        for call in 1usize..end+17 {
+            let mut y = crossing_cost(end,call);
+            if k > 0 && call == controls[2*k-2] { y = controls[2*k-1]; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(576,span(),0,&costs);
+        let mut balanced = true;
+        for j in 0usize..576 {
+            let mut center = at(&full,576,end-1,j);
+            if end == 131 { center = middle(center,at(&full,576,13,j)); }
+            if sides(&full,576,end,j,center,step,span()) != 8 { balanced = false; }
+        }
+        assert balanced == (k == 0);
+    }
+}
+
+#[test]
+fn deferred_fits_and_a_delayed_halfway_crossing_change_the_next_batch_only() uses alloc {
+    let both = [81usize,995, 113,985, 113,990, 131,988, 131,979];
+    let first = [98usize,990, 99,994, 97,980, 114,980, 200,976];
+    let later = [385usize,985, 402,980, 419,980, 418,985, 503,973, 520,972, 470,959];
+    crossing(131,4,35,&both);
+    crossing(200,8,35,&first);
+    crossing(520,8,40,&later);
+}
+
+#[test]
+fn a_small_third_gain_then_a_flat_window_can_end_the_wait_early() uses alloc {
+    let records = [4usize,2,0, 3,2,0, 4,1,0, 4,2,0, 4,2,1];
+    let gains = [4usize,4,0, 4,4,0, 4,4,0, 4,5,0, 4,4,1];
+    for k in 0usize..5 {
+        check_windows(&records[3*k..3*k+3],&gains[3*k..3*k+3],2,40,k == 0);
+    }
+}
+
+#[test]
+fn accelerating_records_after_a_slow_start_keep_half_the_displacement() uses alloc {
+    // Second and fifth record counts, fifth gain, sixth records, quarters.
+    let cases = [3usize,8,10,9,2, 3,7,10,9,3, 3,8,10,8,3, 3,8,9,9,0, 4,8,10,9,0];
+    for k in 0usize..5 {
+        let i = k*5;
+        let records = [cases[i],0usize,0, cases[i+1],cases[i+3]];
+        let gains = [4usize,0,0,cases[i+2],9];
+        let quarters = cases[i+4];
+        let rate = if quarters == 0 { 35usize } else { 50usize };
+        delayed_windows(&records,&gains,quarters,rate);
+    }
+}
+
+#[test]
+fn a_strong_second_window_requires_small_gains_and_frequent_late_records() uses alloc {
+    // Second and fourth gains, fifth and sixth records, sixth gain.
+    let cases = [21usize,5,4,4,5, 20,5,4,4,5, 21,6,4,4,5,
+                 21,5,4,4,6, 21,5,3,4,5, 21,5,4,3,5];
+    for k in 0usize..6 {
+        let i = k*5;
+        let records = [4usize,1,1,cases[i+2],cases[i+3]];
+        let gains = [cases[i],4usize,cases[i+1],4,cases[i+4]];
+        if k == 0 { delayed_windows(&records,&gains,3,40); }
+        else { delayed_windows(&records,&gains,0,35); }
+    }
+}
+
+#[test]
+fn a_lone_probe_winner_needs_two_record_fits_at_the_quarter_review() uses alloc {
+    let end = 64usize+10*17;
+    let changed = [0usize,65,66,82,end-18,end-17,end];
+    let values = [0usize,980,999,970,960,970,960];
+    let step = radius(577,40,170,4);
+    for k in 0usize..changed.len() {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,end+16);
+        for call in 1usize..end+17 {
+            let mut y = 1001usize+call%7;
+            if call == changed[k] { y = values[k]; }
+            else if call == 1 { y = 1000; }
+            else if call <= 13 { y = 1001; }
+            else if call == 14 { y = 980; }
+            else if call == 65 { y = 970; }
+            else if call == 82 { y = 975; }
+            else if call == end-17 { y = 960; }
+            else if call == end { y = 950; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(577,span(),0,&costs);
+        let mut balanced = true;
+        for j in 0usize..577 {
+            let center = at(&full,577,end-1,j);
+            if sides(&full,577,end,j,center,step,span()) != 8 { balanced = false; }
+        }
+        assert balanced == (k == 0);
+    }
+}
+
+#[test]
+fn a_productive_joint_step_rechecks_a_setback_after_a_narrow_start() uses alloc {
+    // Width, gain, setback and wins.
+    let cases = [288usize,9,5,0, 320,9,5,1, 384,9,5,1, 385,9,5,1,
+                 320,8,5,1, 320,9,4,1, 320,9,5,2];
+    for k in 0usize..7 {
+        let i = 4*k;
+        let d = cases[i];
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,144);
+        for call in 1usize..145 {
+            let mut y = 1001usize;
+            if call == 1 { y = 1000; }
+            else if call >= 4 && call <= 11 { y = 1004; }
+            else if call == 13 { y = 1000-cases[i+1]; }
+            else if call == 40 { y = 988; }
+            else if call == 65 { y = 1000+cases[i+2]; }
+            else if call == 87 && cases[i+3] > 0 { y = 987; }
+            else if call == 99 && cases[i+3] > 1 { y = 987; }
+            vec_push(&mut costs,y as u128);
+        }
+        let ceiling = if d == 384 { u128::MAX } else { span() };
+        let full = uniform(d,ceiling,0,&costs);
+        let best = winner(&costs[0..128]);
+        let step = if d == 384 { full_step(35) } else { radius(d,35,0,0) };
+        let mut balanced = true;
+        for j in 0usize..d {
+            let center = at(&full,d,best,j);
+            if sides(&full,d,128,j,center,step,ceiling) != 8 { balanced = false; }
+        }
+        assert balanced == (k < 3);
+    }
+}
+
+#[test]
+fn a_sparse_sweep_can_stall_after_a_weak_joint_fit() uses alloc {
+    // Width, fit, setback, low and last.
+    let cases = [544usize,995,1041,979,979, 512,995,1041,979,979, 544,994,1041,979,979,
+                 544,995,1040,979,979, 544,995,1041,980,980, 544,995,1041,979,978];
+    for k in 0usize..6 {
+        let i = 5*k;
+        let d = cases[i];
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,272);
+        for call in 1usize..273 {
+            let mut y = 1000usize;
+            if call >= 2 && call <= 11 { y = 1010; }
+            else if call == 12 { y = cases[i+1]; }
+            else if call == 80 { y = cases[i+2]; }
+            else if call == 165 { y = cases[i+3]; }
+            else if call == 256 { y = cases[i+4]; }
+            vec_push(&mut costs,y as u128);
+        }
+        let full = uniform(d,span(),0,&costs);
+        let best = winner(&costs);
+        let step = radius(d,40,0,0);
+        let mut balanced = true;
+        for j in 0usize..d {
+            let center = middle(span()/2,at(&full,d,best,j));
+            if sides(&full,d,256,j,center,step,span()) != 8 { balanced = false; }
+        }
+        assert balanced == (k == 0);
+    }
+}
+
+#[test]
+fn midpoint_probes_use_the_rate_of_records_before_a_delayed_start() uses alloc {
+    let records = [1usize,0,2,2,2, 1,1,1,2,2, 1,0,2,2,2, 1,0,2,2,2,
+                   1,0,2,2,1, 4,4,4,4,4, 4,3,4,4,4];
+    let gains = [6usize,0,2,4,5, 6,1,1,4,5, 6,0,3,4,5, 6,0,2,4,6,
+                 6,0,2,4,5, 11,11,11,11,11, 11,11,11,11,11];
+    let rates = [40usize,35,35,35,35,50,35];
+    for k in 0usize..rates.len() {
+        check_windows(&records[5*k..5*k+5],&gains[5*k..5*k+5],0,rates[k],rates[k] != 35);
+    }
+}
+
+#[test]
+fn rising_records_after_two_flat_windows_keep_half_the_displacement() uses alloc {
+    let records = [0usize,0,0,3,4, 0,0,1,3,4, 0,0,0,3,3, 1,0,0,3,4, 0,1,0,3,4];
+    let gains = [1usize,1,1,5,6];
+    for k in 0usize..5 {
+        if k < 2 { delayed_windows(&records[5*k..5*k+5],&gains,2,45); }
+        else { delayed_windows(&records[5*k..5*k+5],&gains,0,35); }
+    }
+}

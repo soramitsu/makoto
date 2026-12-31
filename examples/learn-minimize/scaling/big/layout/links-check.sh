@@ -14,7 +14,7 @@ fail() { printf 'History link check failed (%s)\n' "$1" >&2; exit 1; }
 mkdir "$tmp/src" "$tmp/linked"
 cp "$root/examples/learn-recursive/src/history.mkt" "$root/examples/learn-recursive/src/history.spec.mkt" "$tmp/src/"
 printf 'mod history;\nfn main() {}\n' > "$tmp/src/main.mkt"
-sh "$root/selfhost/input.sh" "$tmp/src" history > "$tmp/source"
+sh "$root/toolchain/input.sh" "$tmp/src" history > "$tmp/source"
 
 # Use the entire public representation. Only the first two readings
 # contribute to the result, even when later nodes have different values.
@@ -51,7 +51,7 @@ MKT
 link_history() {
     "$layout" --link-body < "$1" > "$tmp/linked/history.mkt"
     "$layout" --link-spec < "$1" > "$tmp/linked/history.spec.mkt"
-    sh "$root/selfhost/input.sh" "$tmp/linked" history > "$2"
+    sh "$root/toolchain/input.sh" "$tmp/linked" history > "$2"
 }
 build() {
     set -- -std=c11 -O1 -Werror=return-type -Werror=incompatible-pointer-types "$@"

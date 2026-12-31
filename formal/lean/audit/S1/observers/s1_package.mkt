@@ -1,0 +1,60 @@
+// The package that the generated proofs are about: one module and its spec
+// file, checked as version 0.2 of the language.
+use s1_rows::contents;
+use s1_rows::failed;
+use s1_rows::put;
+
+// The contracts of the built-in functions, which build.sh puts into this
+// program. The front end takes them from no other place.
+fn contracts() -> Option<Vec<u8>> uses alloc,env {
+    let mut all: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    let mut size = host_calls::sys_embedded(0,&mut part);
+    while size > 0 {
+        put(&mut all,&part[0..size as usize]);
+        size = host_calls::sys_embedded(all.len() as u64,&mut part);
+    }
+    if size < 0 || all.len() == 0 { return None; }
+    Some(all)
+}
+fn say(e: &fr_state::Env) uses alloc,io {
+    let list = fr_declare::sorted(&e.diags);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..diag::count(&list) {
+        diag::put_code(&mut out,&list,i);
+        put(&mut out,b" ");
+        diag::put_message(&mut out,&list,i);
+        put(&mut out,b"\n");
+    }
+    eprint_bytes(&out);
+}
+fn member(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = match std::path::join(&dir,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    let text = match contents(&path) { Some(text) => text, None => { failed(&path); return None; }, };
+    Some(text)
+}
+
+// The canonical Core of DIR/main.mkt and DIR/main.spec.mkt as the package
+// `arith` without linked packages. Validation is part of the check.
+pub fn core(dir: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let given = contracts()?;
+    let source = member(&dir,b"main.mkt")?;
+    let promises = member(&dir,b"main.spec.mkt")?;
+    let mut e = fr_state::env(true)?;
+    let mut input = diag::sources();
+    let one = diag::add_source(&mut input,b"src/main.mkt",&source);
+    let two = diag::add_source(&mut input,b"src/main.spec.mkt",&promises);
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if !fr_load::load(&mut e,&input,&names) || !fr_program::check(&mut e,b"arith",&given) { say(&e); return None; }
+    let text = fr_program::core_json(&e)?;
+    let s = image::schema()?;
+    let p = s1_rows::program(&s,&text)?;
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PLAIN);
+    if !val_diag::clean(&v) {
+        let words = val_diag::render(&p,&v);
+        failed(&words);
+        return None;
+    }
+    Some(text)
+}

@@ -6,10 +6,11 @@ From the repository root, run
 bash formal/lean/audit/NativeProof/wide_division.sh --mutations
 ```
 
-The driver builds the [Rust observer](../wide_division.rs) against the
-exact locked, offline Cargo artifacts. It emits sixteen complete C units
-covering checked and release builds of signed and unsigned 128-bit probes
+The driver runs the compiler front end and the C emitter of this checkout.
+It emits sixteen complete C units covering checked and release builds of signed and unsigned 128-bit probes
 with division, remainder, both or neither. The driver never executes this C.
+`MAKOTOC` and `CORE_EMIT_C` select prebuilt programs. Otherwise
+[tools.sh](../production/tools.sh) builds them with `MAKOTO_SEED`.
 Set `KAMOTSU` to a compiler carrying this checkout's standard library or
 `WIDE_DIVISION` to a prebuilt reader. Use `--lean-bin PATH` to select the
 directory containing the pinned Lean executable.

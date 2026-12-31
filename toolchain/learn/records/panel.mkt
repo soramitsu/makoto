@@ -1,0 +1,195 @@
+// Decode the original arguments before constructing training rows. Children
+// are numbered locally, in postorder. The feature paths use a separate
+// preorder traversal of the union across all samples.
+use branches::Schema;
+
+pub struct Table {
+    pub nodes: Vec<u64>,
+    pub ends: Vec<usize>,
+    pub routes: Vec<u64>,
+    pub width: usize,
+    pub rows: Vec<u64>,
+    pub input_digest: Vec<u8>,
+}
+
+fn scalar(tag: u64, doc: &[u8], at: usize) -> Option<u64> {
+    let k = branches::kind(tag)?;
+    if k.boolean {
+        let value = std::json_value::boolean(&doc,at)?;
+        return Some(if value { 1u64 } else { 0u64 });
+    }
+    let x = std::json_value::signed(&doc,at)?;
+    // The original reader classified -0 as floating point.
+    if x < k.low || x > k.high || (x == 0 && doc[at] == 45) { return None; }
+    Some(x as% u64)
+}
+
+fn find(routes: &[u64], path: u64) -> usize {
+    for i in 0usize..routes.len() {
+        if routes[i] == path { return i; }
+    }
+    routes.len()
+}
+
+// Path 0 disables feature collection for independent held-out inputs.
+// In training mode reserve each path before descending, so a single deep
+// branch and a pair of disjoint shallow branches share the same budget.
+fn node(s: &Schema, doc: &[u8], at: usize, path: u64, base: usize, fuel: usize,
+        observed: &mut Vec<u64>, nodes: &mut Vec<u64>, reason: &mut Vec<u8>) -> Option<u64> uses alloc
+    decreases fuel
+{
+    if at >= doc.len() { return None; }
+    if std::json::is_value(&doc,at,b"null") { return Some(u64::MAX); }
+    if fuel == 0 || doc[at] != 123 { return None; }
+    if path != 0 && find(&observed,path) == observed.len() {
+        if branches::width(&s,observed.len()+1) == None {
+            let _detail = std::bytes::append(&mut reason,b"recursive records exceed 16 coordinates across their observed paths");
+            return None;
+        }
+        if !vec_try_reserve(&mut observed,1) { return None; }
+        vec_push(&mut observed,path);
+    }
+    // Bound the number of keys before allocating the sorted index. Indexing
+    // decodes escapes and rejects two spellings of the same key.
+    let stride = s.tags.len();
+    if std::json::count(&doc,at)? != stride { return None; }
+    let fields = std::json_object::index(&doc,at)?;
+    let mut words = [0u64;18];
+    let payload = stride-branches::links(&s);
+    let mut data = 0usize;
+    let mut link = 0usize;
+    let mut first = 0usize;
+    for i in 0usize..stride {
+        let pos = std::json_object::get(&fields,&s.names[first..s.ends[i]])?;
+        first = s.ends[i];
+        if s.tags[i] == branches::LINK {
+            let child = if path == 0 { 0u64 } else { 2*path+(link as u64) };
+            let id = node(&s,&doc,pos,child,base,fuel-1,&mut observed,&mut nodes,&mut reason)?;
+            words[payload+link] = id;
+            link += 1;
+        } else {
+            let value = scalar(s.tags[i],&doc,pos)?;
+            words[data] = value;
+            data += 1;
+        }
+    }
+    let index = (nodes.len()-base)/stride;
+    if index >= 8192 || !vec_try_reserve(&mut nodes,stride) { return None; }
+    for i in 0usize..stride { vec_push(&mut nodes,words[i]); }
+    Some(index as u64)
+}
+
+// The order in which examples introduced a path cannot affect the model.
+// Visit a parent before either subtree and the first declared link first.
+fn preorder(seen: &[u64], path: u64, fuel: usize, routes: &mut Vec<u64>) uses alloc
+    decreases fuel
+{
+    if fuel == 0 || find(&seen,path) == seen.len() { return; }
+    vec_push(&mut routes,path);
+    preorder(&seen,2*path,fuel-1,&mut routes);
+    preorder(&seen,2*path+1,fuel-1,&mut routes);
+}
+
+fn project(s: &Schema, t: &mut Table, seen: &[u64]) -> Option<()> uses alloc {
+    let width = branches::width(&s,seen.len())?;
+    if width == 0 || !vec_try_reserve(&mut t.routes,seen.len())
+        || !vec_try_reserve(&mut t.rows,width*t.ends.len()) { return None; }
+    t.width = width;
+    preorder(&seen,1,seen.len(),&mut t.routes);
+    if t.routes.len() != seen.len() { return None; }
+    let mut parents = [0usize;17];
+    for i in 1usize..t.routes.len() {
+        let parent = find(&t.routes,t.routes[i]/2);
+        if parent >= i { return None; }
+        parents[i] = parent;
+    }
+    let stride = s.tags.len();
+    let payload = stride-branches::links(&s);
+    let mut start = 0usize;
+    for i in 0usize..t.ends.len() {
+        let end = t.ends[i];
+        let mut local = [u64::MAX;17];
+        if end > start { local[0] = ((end-start)/stride-1) as u64; }
+        for j in 0usize..t.routes.len() {
+            if j > 0 {
+                let parent = local[parents[j]];
+                if parent != u64::MAX {
+                    let link = (t.routes[j]%2) as usize;
+                    local[j] = t.nodes[start+(parent as usize)*stride+payload+link];
+                }
+            }
+            let present = local[j] != u64::MAX;
+            if j != 0 || s.root == branches::OPTIONAL {
+                vec_push(&mut t.rows,if present { 1u64 } else { 0u64 });
+            }
+            for k in 0usize..payload {
+                let value = if present { t.nodes[start+(local[j] as usize)*stride+k] } else { 0u64 };
+                vec_push(&mut t.rows,value);
+            }
+        }
+        start = end;
+    }
+    Some(())
+}
+
+fn parse(s: &Schema, raw: &[u8], training: bool, reason: &mut Vec<u8>) -> Option<Table> uses alloc {
+    if !branches::valid(&s) || raw.len() > 16777216 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let mut t = Table { nodes: vec_new(), ends: vec_new(), routes: vec_new(), width: 0,
+                        rows: vec_new(), input_digest: vec_new() };
+    let mut seen: Vec<u64> = vec_new();
+    let mut canonical: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut canonical,doc.len()) { return None; }
+    vec_push(&mut canonical,91);
+    let mut pos = 1usize;
+    while pos < doc.len() && doc[pos] != 93 {
+        if t.ends.len() >= 4096 || !vec_try_reserve(&mut t.ends,1) { return None; }
+        let item = std::json::element(&doc,pos)?;
+        let path = if training { 1u64 } else { 0u64 };
+        let base = t.nodes.len();
+        let root = node(&s,&doc,pos,path,base,512,&mut seen,&mut t.nodes,&mut reason)?;
+        if root == u64::MAX && s.root != branches::OPTIONAL { return None; }
+        vec_push(&mut t.ends,t.nodes.len());
+        // Keep the argument identity independent of the path union, with
+        // sorted keys and the original ordering and multiplicity of rows.
+        let sorted = std::json_order::sorted_utf8(&doc[pos..item.limit])?;
+        if !vec_try_reserve(&mut canonical,sorted.len()+2) { return None; }
+        if pos != 1 { vec_push(&mut canonical,44); }
+        vec_extend_from_slice(&mut canonical,&sorted);
+        pos = item.next;
+    }
+    if pos+1 != doc.len() || t.ends.len() == 0 { return None; }
+    if training {
+        if t.ends.len() < 2 { return None; }
+        project(&s,&mut t,&seen)?;
+    }
+    vec_push(&mut canonical,93);
+    let digest = std::makoto_digest::v1(b"source",&canonical)?;
+    if !std::bytes::append(&mut t.input_digest,&digest) { return None; }
+    Some(t)
+}
+
+pub fn load(s: &Schema, raw: &[u8]) -> Option<Table> uses alloc {
+    let mut reason: Vec<u8> = vec_new();
+    parse(&s,&raw,true,&mut reason)
+}
+
+pub fn diagnosed(s: &Schema, raw: &[u8], reason: &mut Vec<u8>) -> Option<Table> uses alloc {
+    parse(&s,&raw,true,&mut reason)
+}
+
+// The two command-line readers report the same union limit. Keep parsing
+// independent of output so a caller can check the exact failure reason.
+pub fn training(s: &Schema, raw: &[u8]) -> Option<Table> uses alloc, io {
+    let mut reason: Vec<u8> = vec_new();
+    let loaded = diagnosed(&s,&raw,&mut reason);
+    if reason.len() != 0 { eprint_bytes(&reason); eprint_bytes(b"\n"); }
+    loaded
+}
+
+// Held-out arguments can include paths outside the training union.
+pub fn arguments(s: &Schema, raw: &[u8]) -> Option<Table> uses alloc {
+    let mut reason: Vec<u8> = vec_new();
+    parse(&s,&raw,false,&mut reason)
+}

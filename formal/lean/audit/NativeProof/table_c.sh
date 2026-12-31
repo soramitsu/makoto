@@ -137,7 +137,7 @@ complete=0
 while IFS='|' read -r action name notice <&3; do
     case $action in
         calls)
-            "$observer" "$history/core.json" > "$work/cases"
+            "$observer" table "$history/core.json" > "$work/cases"
             invoke table_replay/observe.sh cases "$work/cases" "$work/process.c" > "$work/requests"
             "$TABLE_REPLAY" replay "$work/cases" "$work/requests" "$here/$name.lean.inc" > "$work/body"
             cp "$work/cases" "$history/table_cases.json"

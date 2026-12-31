@@ -26,7 +26,7 @@ core_observe() {
     count=$(<"$work/count")
     if [[ ! $observer ]]; then
         observer="$work/observe"
-        compile_observer "$s1/production.rs" "$observer" "$root" "$release" production
+        compile_observer production "$observer" "$release"
     fi
     : > "$work/records"
     while read -r name module; do

@@ -1,0 +1,153 @@
+// Relaxed cuts in the k=5,6 edge cases at sixteen triples.
+// Low six bits represent the blanks of an independent eight.
+fn size(mask:usize)->usize {
+    let mut m=mask;
+    let mut n=0usize;
+    while m>0 {m=m&(m-1);n+=1;}
+    n
+}
+
+// Try to construct a bijection, with the unrestricted rows first.
+fn match_all(cut:&[usize],i:usize,unused:usize)->bool {
+    if i==6 {return unused==0;}
+    let mut a=cut[i]&unused;
+    while a>0 {
+        let b=a&(a-1);
+        if match_all(&cut,i+1,unused^(a^b)) {return true;}
+        a=b;
+    }
+    false
+}
+
+fn hall(cut:&[usize])->bool {
+    for s in 1usize..64 {
+        let mut a=0usize;
+        for i in 0usize..6 {
+            if (s&(1usize<<(i as u32)))!=0 {a=a|cut[i];}
+        }
+        if size(a)<size(s) {return false;}
+    }
+    true
+}
+
+// Check every deletion of up to budget edges in the dense part.
+// Record total, matching, deficient, maximum edge bound if deficient,
+// retained (bound at least 50), and retained without a matching.
+fn dense(cut:&mut [usize],first:usize,budget:usize,bound:usize,out:&mut [usize]) {
+    let ok=match_all(&cut,0,63);
+    assert ok==hall(&cut);
+    out[0]+=1;
+    if ok {out[1]+=1;} else {
+        out[2]+=1;
+        if out[3]<bound {out[3]=bound;}
+    }
+    if bound>=50 {
+        out[4]+=1;
+        if !ok {out[5]+=1;}
+    }
+    if budget==0 {return;}
+    for edge in first..36 {
+        let i=edge/6;
+        let bit=1usize<<((edge%6) as u32);
+        cut[i]=cut[i]^bit;
+        dense(&mut cut,edge+1,budget-1,bound,&mut out);
+        cut[i]=cut[i]^bit;
+    }
+}
+
+// Test the relaxed independent-eight inequality over d doubles, u
+// singles, b edges among rows outside I, and m missing blank contacts
+// of the M vertices outside I. Use the individual seven-edge cap too.
+fn count_bounds() {
+    let mut seen=0usize;
+    for d in 0usize..4 {
+        for u in 0usize..9-d {
+            if 2*d+u<3 {continue;}
+            let blanks=8-d-u;
+            let columns=7-d;
+            for b in 0usize..1+d*(d+1)/2 {
+                for m in 0usize..1+columns*blanks {
+                    let by_degree=4*blanks+7*(3-d);
+                    let by_cut=columns*blanks+(3-d)*u-m;
+                    let cap=if by_cut<by_degree {by_cut} else {by_degree};
+                    if 8*(d+1)+cap+u<53+b {continue;}
+                    assert d==1 || d==2;
+                    assert blanks==6 && b<=1 && m<=3-d;
+                    assert u+(d+1)<=3;
+                    if m==3-d {seen=seen|(1usize<<(d as u32));}
+                }
+            }
+        }
+    }
+    assert seen==6;
+}
+
+// d counts doubles in I and t counts M endpoints of the removed edge.
+// Y contributes 6-k further rows outside I, each seeing just one vertex in I.
+fn check(k:usize,d:usize,t:usize,out:&mut [usize])->usize {
+    let used=2-t+(6-k);
+    if d+1<used {return 0;}
+    let r=d+1-used;
+    assert r<=2;
+    let budget=3-d;
+    let end=if t==0 {8usize} else {2+budget};
+    let base=7*(7-d)+1+end+(6-k)+2*r;
+    let mut peak=0usize;
+    let mut cut=[63usize;6];
+    for packed in 0usize..(1usize<<((6*r) as u32)) {
+        for i in 0usize..r {cut[i]=(packed>>((6*i) as u32))&63;}
+        let bound=base+size(packed);
+        if bound>peak {peak=bound;}
+        if k==5 {
+            out[0]+=1;
+            if bound>=50 {out[4]+=1;out[5]+=1;}
+        } else {
+            dense(&mut cut,6*r,budget,bound,&mut out);
+        }
+    }
+    peak
+}
+
+fn main()->u8 uses io {
+    count_bounds();
+    print_str("# k d t peak cases matched deficient peak_deficient retained open");println();
+    for k in 5usize..7 {
+        for d in 1usize..3 {
+            for t in 0usize..2 {
+                let mut out=[0usize;6];
+                let peak=check(k,d,t,&mut out);
+                print_uint(k as u64);print_str(" ");print_uint(d as u64);
+                print_str(" ");print_uint(t as u64);print_str(" ");print_uint(peak as u64);
+                for i in 0usize..6 {print_str(" ");print_uint(out[i] as u64);}
+                println();
+                assert out[5]==0;
+                if k==5 {assert peak<50;} else {
+                    assert out[0]==out[1]+out[2] && out[4]>0;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[test]
+fn direct_controls() {
+    let good=[3usize,1,6,12,24,48];
+    let bad=[3usize,3,3,63,63,63];
+    assert match_all(&good,0,63) && hall(&good);
+    assert !match_all(&bad,0,63) && !hall(&bad);
+}
+
+#[test]
+fn weakened_edge_threshold() {
+    // The relaxed d=2, t=1 model with no blank for its first row
+    // and all six for the second has edge bound 49. Give it an extra
+    // edge to ensure the open counter catches the resulting failure.
+    let mut cut=[0usize,63,63,63,63,63];
+    let mut out=[0usize;6];
+    dense(&mut cut,12,1,49,&mut out);
+    assert out[0]==25 && out[2]==25 && out[3]==49 && out[5]==0;
+    dense(&mut cut,12,1,50,&mut out);
+    assert out[4]==25 && out[5]==25;
+    assert cut[2]==63 && cut[5]==63;
+}

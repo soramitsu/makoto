@@ -45,13 +45,13 @@ change the digest. A matching definition alone cannot establish compliance
 with a separate protocol or cryptographic standard.
 
 To review an already validated Core image, use the self-hosted
-[model writer](../../../../selfhost/learn/identity/src/graph.mkt).
+[model writer](../../../../toolchain/learn/identity/src/graph.mkt).
 This example checks the 11 pins present in the Norito fixture. Run it
 from the repository root after bootstrapping.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/identity/build.sh target/selfhost/makoto-seed "$work/identity"
+sh toolchain/learn/identity/build.sh target/toolchain/makoto-seed "$work/identity"
 mkdir "$work/graphs"
 pins=libraries/studies/host-callers/contracts/models.tsv
 core=crates/makoto-core/tests/golden/norito.core.json
@@ -68,29 +68,21 @@ Use `"$work/identity" model "$core" 44` for the canonical bytes of
 This review assumes the supplied image came from the checked program.
 It cannot validate a source tree or verify a release.
 
-To inspect all three source exports, use a fresh release build directory
-with exactly one `makoto_core` library. From the repository root, after
-exporting all three packages to `$work`, run
+To inspect all three source exports from the repository root, export
+the packages to `$work` and run
 
 ```sh
 study=libraries/studies/host-callers
-lib=target/release
-rustc --edition=2021 -L "dependency=$lib/deps" \
-  --extern "kamotsu=$lib/libkamotsu.rlib" \
-  --extern makoto_core=$(echo "$lib"/deps/libmakoto_core-*.rlib) \
-  "$study/contracts/models.rs" -o "$work/models"
-mkdir "$work/graphs"
-for name in iroha iroha_config iroha_p2p
-do
-  cut -f1 "$study/contracts/models.tsv" | "$work/models" "$work/$name/$name" \
-    "$work/graphs" > "$work/$name.tsv"
-done
-LC_ALL=C sort -u "$work"/iroha*.tsv | diff -u "$study/contracts/models.tsv" -
+sh "$study/contracts/models.sh" "$work" "$work/models"
 ```
 
-The [inspector](models.rs) emits canonical JSON under each digest.
-Function zero is the root. Compare the old and proposed graphs before
-changing a pin. The inspector leaves the source and pins unchanged.
+The [inspector](models.sh) has the Makoto front end check each package,
+then runs `review` on the Core program it prints. The union of the rows
+has to equal the 182 reviewed pins. It writes canonical JSON under each
+digest in `$work/models/graphs`. Function zero is the root. Compare the
+old and proposed graphs before changing a pin. The inspector leaves the
+source and pins unchanged. Set `TOOLS` to reuse the programs that
+[core.sh](../../core.sh) builds.
 Use the [release procedure](../README.md#modular-contract-verification)
 to check actual source and evidence.
 

@@ -1,0 +1,163 @@
+// The options about reviews, plans and replacements, which several commands
+// share and which may stand anywhere after the command.
+//
+// `separate` takes them out of the arguments and leaves the others in
+// `rest`. `check` refuses the options that a command does not have. Both
+// give the usage message of a refusal, or nothing.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use std::byte_index::compare;
+
+pub struct Flags {
+    // {expected?, plan_file?, emit?, class?, expected_review?, reviews?,
+    //  policy?} and an array of replacements
+    pub d: Doc, pub at: usize, pub ask: usize,
+    pub unreviewed: bool, pub resolve_tools: bool,
+    pub rest: List
+}
+
+pub fn flags() -> Flags uses alloc {
+    let mut d = cert_value::new();
+    let at = cert_value::table(&mut d);
+    let ask = cert_value::array(&mut d);
+    let rest = cert_text::list();
+    Flags { d: d, at: at, ask: ask, unreviewed: false, resolve_tools: false, rest: rest }
+}
+
+fn is(words: &[u8], other: &[u8]) -> bool { compare(&words,&other) == 0 }
+
+fn is_double(words: &[u8]) -> bool { words.len() > 1 && words[0] == 45 && words[1] == 45 }
+
+// The options with a value: the flag, the member that holds the value and
+// whether it must be a digest.
+const VALUED: [u8; 172] = b"--expect-review expected_review yes\n--reviews reviews no\n--policy policy no\n--expect-plan expected yes\n--plan-file plan_file no\n--emit emit no\n--for class no\n--replace - no";
+
+pub fn has(f: &Flags, name: &[u8]) -> bool { find(&f.d,f.at,&name) != NONE }
+
+pub fn value(f: &Flags, name: &[u8]) -> Vec<u8> uses alloc {
+    let n = find(&f.d,f.at,&name);
+    if n == NONE { return cert_text::copy(b""); }
+    cert_value::text(&f.d,n)
+}
+
+pub fn separate(f: &mut Flags, command: &[u8], args: &List) -> Vec<u8> uses alloc,env {
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        i += 1;
+        if is(&arg,b"--unreviewed") {
+            if f.unreviewed { return cert_text::copy(b"supply --unreviewed once"); }
+            f.unreviewed = true;
+            continue;
+        }
+        if is(&arg,b"--resolve-tools") { f.resolve_tools = true; continue; }
+        let mut row = 0usize;
+        let mut found = 8usize;
+        while row < 8 decreases 8-row {
+            let line = cert_text::line(&VALUED,row);
+            let flag = cert_text::word(&line,0);
+            if is(&flag,&arg) { found = row; }
+            row += 1;
+        }
+        // Only build takes the policy of a release here.
+        if found == 8 || (found == 2 && !is(&command,b"build")) { cert_text::push(&mut f.rest,&arg); continue; }
+        let mut words: Vec<u8> = vec_new();
+        if i < count { let given = cert_text::entry(&args,i); put(&mut words,&given); }
+        i += 1;
+        if words.len() == 0 || is_double(&words) { return fill(b"{} takes a value",&arg,b"",b""); }
+        if found == 7 {
+            let list = f.ask;
+            let why = cmd_replace::parse(&words,&mut f.d,list);
+            if why.len() > 0 { return why; }
+            continue;
+        }
+        let line = cert_text::line(&VALUED,found);
+        let name = cert_text::word(&line,1);
+        let digest = cert_text::word(&line,2);
+        if is(&digest,b"yes") && !cert_digest::is_digest(&words) { return fill(b"{} requires a sha256 digest",&arg,b"",b""); }
+        if found == 6 {
+            let known = match cert_text::word_index(b"check build test-native release",&words) { Some(_) => true, None => false, };
+            if !known { return cert_text::copy(b"--for takes one of check, build, test-native, release"); }
+        }
+        if has(&f,&name) { return fill(b"supply {} once",&arg,b"",b""); }
+        let at = f.at;
+        cert_value::put_text(&mut f.d,at,&name,&words);
+    }
+    if has(&f,b"plan_file") && !has(&f,b"expected") { return cert_text::copy(b"--plan-file requires --expect-plan"); }
+    cert_text::copy(b"")
+}
+
+fn holds(args: &List, flag: &[u8]) -> bool uses alloc {
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let words = cert_text::entry(&args,i);
+        if is(&words,&flag) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn one_of(names: &[u8], command: &[u8]) -> bool uses alloc {
+    match cert_text::word_index(&names,&command) { Some(_) => true, None => false, }
+}
+
+// A command that would record, publish or acquire sources with a
+// replacement. This refusal has its own code instead of the usage text.
+pub fn publishes(f: &Flags, command: &[u8]) -> Vec<u8> uses alloc {
+    if cert_value::size(&f.d,f.ask) == 0 { return cert_text::copy(b""); }
+    let release = is(&command,b"build") && holds(&f.rest,b"--release");
+    if !release && !one_of(b"prove fetch update bundle",&command) { return cert_text::copy(b""); }
+    let mut name = cert_text::copy(&command);
+    if release { put(&mut name,b" --release"); }
+    fill(b"error[K0006]: --replace cannot be used with `kamotsu {}`: a replaced plan is never proved into Kamotsu.lock, released, fetched, updated or bundled. Use --replace with plan, why, check, build, test or run, and make the change in the source selection instead.\n",&name,b"",b"")
+}
+
+fn review_problem(f: &Flags, command: &[u8], workspace: bool, release: bool) -> Vec<u8> uses alloc {
+    let gated = is(&command,b"verify") || release;
+    if has(&f,b"expected_review") && (workspace || !one_of(b"review check build verify learn",&command)) {
+        return cert_text::copy(b"--expect-review applies to review, check, build, verify or learn for one package");
+    }
+    if f.unreviewed && (has(&f,b"reviews") || !gated) {
+        return cert_text::copy(b"--unreviewed applies only to build --release or verify without --reviews");
+    }
+    if (has(&f,b"reviews") || has(&f,b"policy")) && !gated {
+        return cert_text::copy(b"supply review signatures and policy to build --release or verify");
+    }
+    cert_text::copy(b"")
+}
+
+pub fn check(f: &Flags, command: &[u8]) -> Vec<u8> uses alloc {
+    let workspace = holds(&f.rest,b"--workspace");
+    let release = holds(&f.rest,b"--release");
+    let why = review_problem(&f,&command,workspace,release && is(&command,b"build"));
+    if why.len() > 0 { return why; }
+    if cert_value::size(&f.d,f.ask) > 0 {
+        if is(&command,b"why") && holds(&f.rest,b"--rebuild") {
+            return cert_text::copy(b"--replace does not apply to `why --rebuild`, which explains a recorded build");
+        }
+        // `publishes` refuses the other commands that know the option.
+        if !one_of(b"plan check test run why build",&command) { return fill(b"--replace does not apply to `kamotsu {}`",&command,b"",b""); }
+        if workspace { return cert_text::copy(b"--replace selects packages within one root and cannot be used with --workspace"); }
+    }
+    if has(&f,b"expected") {
+        if !one_of(b"plan check build test run",&command) { return fill(b"--expect-plan does not apply to `kamotsu {}`",&command,b"",b""); }
+        if workspace { return cert_text::copy(b"--expect-plan approves the plan of one root and cannot be used with --workspace"); }
+    }
+    let class = value(&f,b"class");
+    if (has(&f,b"emit") || class.len() > 0 || f.resolve_tools) && !is(&command,b"plan") {
+        return cert_text::copy(b"--emit, --for and --resolve-tools are options of `kamotsu plan`");
+    }
+    if class.len() > 0 && !has(&f,b"emit") { return cert_text::copy(b"--for selects the command class of --emit"); }
+    if has(&f,b"emit") && workspace { return cert_text::copy(b"--emit writes the plan of one root and cannot be used with --workspace"); }
+    if is(&class,b"release") && !release { return cert_text::copy(b"--for release requires --release"); }
+    if class.len() > 0 && !is(&class,b"release") && release {
+        return fill(b"a --release plan approves only `build --release`; use --for release, not --for {}",&class,b"",b"");
+    }
+    cert_text::copy(b"")
+}

@@ -1,0 +1,200 @@
+// Bind the existing target by declaration. Only its braced body is replaced.
+// All positions are offsets into either the module or its sealed companion.
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use std::bytes::equal;
+
+#[derive(Copy)]
+struct Signature {
+    data: usize,
+    key: usize,
+    after: usize,
+}
+
+pub fn module(name: &[u8]) -> Option<usize> {
+    if !ident(&name,0) { return None; }
+    let n = end(&name,0);
+    if n+2 >= name.len() || name[n] != 58 || name[n+1] != 58
+        || !ident(&name,n+2) || end(&name,n+2) != name.len() { return None; }
+    Some(n)
+}
+
+fn take(s: &[u8], start: usize, pattern: &[u8]) -> Option<usize> {
+    let mut pos = start;
+    let mut i = 0usize;
+    while i < pattern.len() {
+        if !at(&s,pos,&pattern[i..end(&pattern,i)]) { return None; }
+        pos = next(&s,pos);
+        i = next(&pattern,i);
+    }
+    Some(pos)
+}
+
+// Do not match a comment, a call, a nested declaration or an attributed
+// function. A same-named second definition is ambiguous even if private.
+fn find(s: &[u8], name: &[u8], predicate: bool) -> Option<usize> {
+    let mut pos = lex::skip(&s,0);
+    let mut prior = s.len();
+    let mut previous = s.len();
+    let mut before = s.len();
+    let mut found = s.len();
+    while pos < s.len() {
+        if at(&s,pos,b"fn") {
+            let id = next(&s,pos);
+            if at(&s,id,&name) {
+                if found != s.len() { return None; }
+                if predicate {
+                    if !at(&s,prior,b"spec") || !at(&s,previous,b"pub") || at(&s,before,b"]") { return None; }
+                } else if !at(&s,prior,b"pub") || at(&s,previous,b"]") { return None; }
+                found = next(&s,id);
+            }
+        }
+        if tokens::opener(&s,pos) {
+            pos = tokens::closing(&s,pos);
+            if pos == s.len() { return None; }
+        }
+        before = previous;
+        previous = prior;
+        prior = pos;
+        pos = next(&s,pos);
+        if pos <= prior { return None; }
+    }
+    if found == s.len() { return None; }
+    Some(found)
+}
+
+fn signature(s: &[u8], name: &[u8]) -> Option<Signature> {
+    let open = find(&s,&name,false)?;
+    let first = take(&s,open,b"(")?;
+    if !ident(&s,first) { return None; }
+    let second = take(&s,next(&s,first),b": &[u32],")?;
+    if !ident(&s,second) || lex::same_token(&s,first,second) { return None; }
+    let after = take(&s,next(&s,second),b": u32) -> Option<usize>")?;
+    Some(Signature { data:first, key:second, after:after })
+}
+
+// X and Y bind the parameters, I and J the local indices. Compare
+// repeated occurrences of each name without depending on trivia.
+fn formula(s: &[u8], start: usize, pattern: &[u8], x: usize, y: usize) -> bool {
+    let mut names = [x,y,s.len(),s.len()];
+    let mut i = 0usize;
+    let mut p = start;
+    while i < pattern.len() {
+        let slot = if at(&pattern,i,b"X") { 0usize }
+            else if at(&pattern,i,b"Y") { 1usize }
+            else if at(&pattern,i,b"I") { 2usize }
+            else if at(&pattern,i,b"J") { 3usize }
+            else { 4usize };
+        if slot == 4 {
+            if !at(&s,p,&pattern[i..end(&pattern,i)]) { return false; }
+        } else if names[slot] == s.len() {
+            if !ident(&s,p) { return false; }
+            for j in 0usize..4 {
+                if names[j] != s.len() && lex::same_token(&s,p,names[j]) { return false; }
+            }
+            names[slot] = p;
+        } else if !lex::same_token(&s,p,names[slot]) { return false; }
+        p = next(&s,p);
+        i = next(&pattern,i);
+    }
+    true
+}
+
+fn contract(s: &[u8], name: &[u8]) -> Option<usize> {
+    let f = signature(&s,&name)?;
+    let order = take(&s,f.after,b"requires")?;
+    if !ident(&s,order) { return None; }
+    let def = find(&s,&s[order..end(&s,order)],true)?;
+    let predicate = b"(X: Seq<u32>) -> bool { forall |I in 0..X.len(), J in I..X.len()| X[I] <= X[J] }";
+    if !formula(&s,def,&predicate,s.len(),s.len()) { return None; }
+    let rule = b"(X) ensures match result { Some(I) => I < X.len() && X[I] == Y, None => forall |J in 0..X.len()| X[J] != Y, };";
+    if !formula(&s,next(&s,order),&rule,f.data,f.key) { return None; }
+    Some(order)
+}
+
+// Accept direct searches. A helper could call back into the target.
+fn teacher(s: &[u8], f: Signature) -> bool {
+    if !at(&s,f.after,b"{") { return false; }
+    let stop = tokens::closing(&s,f.after);
+    if stop >= s.len() { return false; }
+    let mut p = next(&s,f.after);
+    let mut last = f.after;
+    while p < stop {
+        let after = next(&s,p);
+        if ident(&s,p) && at(&s,after,b"(")
+            && !(at(&s,last,b".") && at(&s,p,b"len")) { return false; }
+        if after <= p || at(&s,p,b"::") || at(&s,p,b"assume") || at(&s,p,b"unreachable") { return false; }
+        last = p;
+        p = after;
+    }
+    true
+}
+
+pub fn replace(s: &[u8], sealed: &[u8], source: &[u8], target: &[u8], divisor: u64)
+    -> Option<Vec<u8>> uses alloc {
+    let m = module(&source)?;
+    let n = module(&target)?;
+    if !equal(&source[0..m],&target[0..n]) || equal(&source,&target) { return None; }
+    let a = signature(&s,&source[m+2..source.len()])?;
+    let b = signature(&s,&target[n+2..target.len()])?;
+    if !teacher(&s,a) || !at(&s,b.after,b"{") { return None; }
+    let left = contract(&sealed,&source[m+2..source.len()])?;
+    let right = contract(&sealed,&target[n+2..target.len()])?;
+    if !lex::same_token(&sealed,left,right) { return None; }
+    let close = tokens::closing(&s,b.after);
+    if close >= s.len() { return None; }
+    let body = guard::body(&s[b.data..end(&s,b.data)],&s[b.key..end(&s,b.key)],&source[m+2..source.len()],divisor)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&s[0..b.after]);
+    std::byte_writer::put(&mut out,&body);
+    std::byte_writer::put(&mut out,&s[close+1..s.len()]);
+    std::byte_writer::finish(out)
+}
+
+// Replace only the package driver's empty library entry. Keep the module,
+// specification and proof frames exactly as returned by the locked reader.
+pub fn exam(s: &[u8], main: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut p = lex::skip(&s,0);
+    while at(&s,p,b"mod") {
+        let id = next(&s,p);
+        if !ident(&s,id) { return None; }
+        let stop = take(&s,next(&s,id),b";")?;
+        p = stop;
+    }
+    let tail = take(&s,p,b"fn main() {}")?;
+    if !at(&s,tail,b"#") || !at(&s,next(&s,tail),b"file") { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&s[0..p]);
+    std::byte_writer::put(&mut out,&main);
+    std::byte_writer::put(&mut out,b"\n");
+    std::byte_writer::put(&mut out,&s[tail..s.len()]);
+    std::byte_writer::finish(out)
+}
+
+#[test]
+fn unambiguous_public_declarations_only() {
+    assert module(b"search::lookup") == Some(6usize);
+    assert module(b"search::x::y") == None && module(b"bad::fn") == None;
+    assert module(b"search::x\n") == None && module(b"search::x()") == None;
+    assert find(b"// pub fn run() {}\nfn run() {}",b"run",false) == None;
+    assert find(b"#[test] pub fn run() {}",b"run",false) == None;
+    assert find(b"pub fn a() { pub fn run() {} }",b"run",false) == None;
+    assert find(b"pub fn run() {} pub fn run() {}",b"run",false) == None;
+    assert find(b"pub fn run() {",b"run",false) == None;
+}
+
+fn direct(s: &[u8]) -> Option<bool> {
+    let f = signature(&s,b"original")?;
+    Some(teacher(&s,f))
+}
+
+#[test]
+fn teacher_cannot_delegate_to_the_replacement() {
+    assert direct(b"pub fn original(a: &[u32], n: u32) -> Option<usize> { None }") == Some(true);
+    assert direct(b"pub fn original(a: &[u32], n: u32) -> Option<usize> { other(&a,n) }") == Some(false);
+    assert direct(b"pub fn original(a: &[u32], n: u32) -> Option<usize> { mod_a::lookup(&a,n) }") == Some(false);
+    assert direct(b"pub fn original(a: &[u16], n: u32) -> Option<usize> { None }") == None;
+    assert direct(b"pub fn original(a: &[u32], a: u32) -> Option<usize> { None }") == None;
+}

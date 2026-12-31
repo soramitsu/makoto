@@ -17,8 +17,9 @@ done
 setup
 "$GROUND_EVAL" raw "$root" "$data" > "$work/RawGroundSource.lean"
 if (( cases )); then
-    artifacts
-    probe raw > "$work/RawGroundCases.lean"
+    ground_observer raw
+    observe_ground raw > "$work/RawGroundCases.lean"
+    changed_grounds raw "$work/RawGroundCases.lean" 7
 fi
 publish RawGroundSource.lean
 if (( cases )); then

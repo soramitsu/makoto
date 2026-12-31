@@ -1,0 +1,49 @@
+; Convert the equations at physical row numbers to observations
+; at arbitrary live handles, using the layout in the forward direction.
+(def DzObserve (-> RwMemory RwKey RwFlag MsState MsWord Prop)
+  (fn m RwMemory key RwKey flag RwFlag S MsState x MsWord
+    (And (RwEqual (McRow S x) (RwCompact key (m S x)))
+         (RwMemo Rw5 Rw6 flag S x (m S x)))))
+(thm DzHandles
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ))
+        (DzRange raw key flag word at N out S)
+        (Pi x MsWord (-> (McLive S x) (DzObserve (DzMemory raw idx) key flag S x)))))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState
+      stride (JfStride at IaEight) range (JwRange word idx (at N BiZ))
+      rep (DzRange raw key flag word at N out S) x MsWord live (McLive S x)
+    (let addr (FvAddr word at) (let m (DzMemory raw idx)
+    (let obs (DzObserve m key flag S)
+      (rep (obs x)
+        (fn layout (RwLayout S addr N)
+            reads (Pi q BiI (-> (BiLt q (at N BiZ)) (McWordEq (raw S q) (out q))))
+            fields (Pi i BiI (-> (BiLt i N) (DzFields key flag word at out S i)))
+          (mp (McLive S x) (RwBefore addr N x) (layout x) live (obs x)
+            (fn i BiI lt (BiLt i N) same (McWordEq (addr i) x)
+              (let t (addr i)
+              (let P (fn r RwRow (And (RwEqual (McRow S t) (RwCompact key r))
+                                   (RwMemo Rw5 Rw6 flag S t r)))
+                (same obs
+                  (IcReadBack P (m S t) (FwPack (FvSlice at out i))
+                    (DzPacked raw idx word at N S out i stride range lt reads)
+                    (fields i lt))))))))))))))
+(thm DzViews
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ))
+        (DzRange raw key flag word at N out S)
+        (let m (DzMemory raw idx)
+          (And (RwView m (RwCompact key) S) (RwMemos m Rw5 Rw6 flag S)))))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState
+      stride (JfStride at IaEight) range (JwRange word idx (at N BiZ))
+      rep (DzRange raw key flag word at N out S)
+    (let m (DzMemory raw idx)
+    (let read (DzHandles raw key flag word idx at N out S stride range rep)
+    (let known (fn x MsWord (RwEqual (McRow S x) (RwCompact key (m S x))))
+    (let memo (fn x MsWord (RwMemo Rw5 Rw6 flag S x (m S x)))
+      (pair (RwView m (RwCompact key) S) (RwMemos m Rw5 Rw6 flag S)
+        (fn x MsWord live (McLive S x) (left (known x) (memo x) (read x live)))
+        (fn x MsWord live (McLive S x) (right (known x) (memo x) (read x live))))))))))

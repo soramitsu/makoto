@@ -8,7 +8,7 @@ trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     bin="$dir/path_schedule"
-    sh "$here/../../selfhost.sh" "$MAKOTO_DRIVER" "$here" "$bin"
+    sh "$here/../../toolchain.sh" "$MAKOTO_DRIVER" "$here" "$bin"
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi

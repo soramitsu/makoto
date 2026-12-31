@@ -1,0 +1,111 @@
+(type NrTest (-> ByteStream BiI BiI ByteStream BiI BiI Prop))
+(def NrMatch (-> NrTest JwIndex JfAddr RwAddr ByteStream ByteStream BiI BiI BiI Prop)
+  (fn test NrTest idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI n BiI
+    (test s (idx (F (at n BiZ))) (idx (F (at n MaOne))) t i j)))
+(def NrResult (-> (-> BiI Prop) BiI BiI Prop)
+  (fn test (-> BiI Prop) used BiI id BiI
+    (Or (And (BiEq id used) (Pi i BiI (-> (BiLt i used) (Not (test i)))))
+        (And (BiLt id used)
+          (And (test id) (Pi j BiI (-> (BiLt id j) (BiLt j used) (Not (test j)))))))))
+(def NrBit (-> RwAddr Prop MsWord Prop)
+  (fn word RwAddr role Prop flag MsWord
+    (Or (And role (McWordEq flag (word MaOne)))
+        (And (Not role) (McWordEq flag (word BiZ))))))
+(def NrWrite3 (-> JfAddr RwAddr BiI MsWord MsWord MsWord RwAddr Prop)
+  (fn at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord G RwAddr
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr
+      (-> (JfPush F (at n BiZ) a H) (JfPush H (at n MaOne) b I)
+          (JfPush I (at n Pk2) x G) p)) p))))
+(def NrWrite4 (-> JfAddr RwAddr BiI MsWord MsWord MsWord MsWord RwAddr Prop)
+  (fn at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord flag MsWord G RwAddr
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr J RwAddr
+      (-> (JfPush F (at n BiZ) a H) (JfPush H (at n MaOne) b I)
+          (JfPush I (at n Pk2) x J) (JfPush J (at n MaThree) flag G) p)) p))))
+(def NrKeep (-> JfAddr BiI RwAddr BiI RwAddr Prop)
+  (fn at JfAddr w BiI F RwAddr n BiI G RwAddr
+    (Pi i BiI j BiI (-> (BiLt i n) (BiLt j w) (McWordEq (F (at i j)) (G (at i j)))))))
+(def NrFields (-> JfAddr RwAddr BiI MsWord MsWord MsWord Prop)
+  (fn at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord
+    (And (McWordEq (F (at n BiZ)) a)
+      (And (McWordEq (F (at n MaOne)) b) (McWordEq (F (at n Pk2)) x)))))
+
+; A backwards scan selects the last matching row or the length sentinel.
+(def NrAbsent (-> (-> BiI Prop) BiI Prop)
+  (fn test (-> BiI Prop) n BiI (Pi k BiI (-> (BiLt k n) (Not (test k))))))
+(def NrHit (-> (-> BiI Prop) BiI BiI Prop)
+  (fn test (-> BiI Prop) n BiI id BiI
+    (And (BiLt id n) (And (test id)
+      (Pi k BiI (-> (BiLt id k) (BiLt k n) (Not (test k))))))))
+(thm NrPresent
+  (-> BiInj BiSep (Pi test (-> BiI Prop) n BiI id BiI
+    (-> (BiNat n) (NrResult test n id) (BiLt id n) (NrHit test n id))))
+  (fn inj BiInj sep BiSep test (-> BiI Prop) n BiI id BiI nn (BiNat n)
+      run (NrResult test n id) lt (BiLt id n)
+    (let H (NrHit test n id)
+      (run H (fn miss (And (BiEq id n) (NrAbsent test n))
+        (BiDifferent inj sep id n nn lt (left (BiEq id n) (NrAbsent test n) miss) H))
+        (fn found H found)))))
+(thm NrSentinel
+  (-> BiInj BiSep (Pi test (-> BiI Prop) n BiI
+    (-> (BiNat n) (NrResult test n n) (NrAbsent test n))))
+  (fn inj BiInj sep BiSep test (-> BiI Prop) n BiI nn (BiNat n) run (NrResult test n n)
+    (let A (NrAbsent test n)
+      (run A (right (BiEq n n) A)
+        (fn hit (NrHit test n n)
+          (hit A (fn lt (BiLt n n) rest (And (test n)
+            (Pi k BiI (-> (BiLt n k) (BiLt k n) (Not (test k)))))
+            (BiStrict inj sep n nn lt A))))))))
+(thm NrLast
+  (-> BiInj (Pi test (-> BiI Prop) n BiI id BiI
+    (-> (NrHit test (BiS n) id)
+      (Pi p Prop (-> (-> (BiEq n id) (test n) p) (-> (Not (test n)) (NrHit test n id) p) p)))))
+  (fn inj BiInj test (-> BiI Prop) n BiI id BiI run (NrHit test (BiS n) id)
+      p Prop top (-> (BiEq n id) (test n) p) back (-> (Not (test n)) (NrHit test n id) p)
+    (let tail (fn m BiI (Pi k BiI (-> (BiLt id k) (BiLt k m) (Not (test k)))))
+      (run p (fn lt (BiLt id (BiS n)) row (And (test id) (tail (BiS n)))
+        (row p (fn yes (test id) no (tail (BiS n))
+          (RwSplit id n (BiDown inj id n lt) p
+            (fn eq (BiEq id n) (top (BiSym id n eq) (eq test yes)))
+            (fn old (BiLt id n)
+              (back (no n old (BiSelf (BiS n)))
+                (pair (BiLt id n) (And (test id) (tail n)) old
+                  (pair (test id) (tail n) yes
+                    (fn k BiI l (BiLt id k) h (BiLt k n)
+                      (no k l (BiNext (BiS k) n h)))))))))))))))
+
+
+
+
+; Cancel the common offset of two subtraction witnesses. The output
+; distance is a theorem even for the oldest binder in a nonempty scope.
+(thm NrOffsetZero
+  (Pi d BiI u BiI (-> (PdPlus BiZ d u) (BiEq d u)))
+  (fn d BiI u BiI plus (PdPlus BiZ d u) (plus BiEq (BiRefl BiZ) BiSuccEq)))
+(def NrOffset (-> BiI BiI BiI Prop)
+  (fn a BiI d BiI u BiI
+    (Pi p Prop (-> (Pi k BiI (-> (BiEq u (BiS k)) (PdPlus a d k) p)) p))))
+(thm NrRemove
+  (Pi a BiI d BiI u BiI (-> (PdPlus (BiS a) d u) (NrOffset a d u)))
+  (fn a BiI d BiI u BiI plus (PdPlus (BiS a) d u)
+    (plus (NrOffset a)
+      (fn p Prop use (Pi k BiI (-> (BiEq (BiS a) (BiS k)) (PdPlus a BiZ k) p))
+        (use a (BiRefl (BiS a)) (PdBase BiS a)))
+      (fn e BiI z BiI ih (NrOffset a e z) p Prop
+          use (Pi k BiI (-> (BiEq (BiS z) (BiS k)) (PdPlus a (BiS e) k) p))
+        (ih p (fn k BiI eq (BiEq z (BiS k)) prev (PdPlus a e k)
+          (use (BiS k) (BiSuccEq z (BiS k) eq) (PdNext BiS a e k prev))))))))
+(def NrCancelAt (-> BiI Prop)
+  (fn a BiI (Pi d BiI e BiI u BiI (-> (PdPlus a d u) (PdPlus a e u) (BiEq d e)))))
+(thm NrCancel
+  (-> BiInj (Pi a BiI (-> (BiNat a) (NrCancelAt a))))
+  (fn inj BiInj a BiI na (BiNat a)
+    (na NrCancelAt
+      (fn d BiI e BiI u BiI x (PdPlus BiZ d u) y (PdPlus BiZ e u)
+        (BiSym e u (NrOffsetZero e u y) (BiEq d) (NrOffsetZero d u x)))
+      (fn b BiI ih (NrCancelAt b) d BiI e BiI u BiI x (PdPlus (BiS b) d u) y (PdPlus (BiS b) e u)
+        (NrRemove b d u x (BiEq d e) (fn k BiI ek (BiEq u (BiS k)) pk (PdPlus b d k)
+          (NrRemove b e u y (BiEq d e) (fn m BiI em (BiEq u (BiS m)) pm (PdPlus b e m)
+            (ih d e m (inj k m (ek (fn v BiI (BiEq v (BiS m))) em) (PdPlus b d) pk) pm)))))))))
+
+
+

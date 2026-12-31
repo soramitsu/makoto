@@ -79,6 +79,55 @@ fn keep(out: &mut Vec<usize>, state: &[usize]) uses alloc {
     for i in 0usize..WIDTH { vec_push(&mut out, state[i]); }
 }
 
+// Whether some marking of a set keeps exactly half of its outer edge halves.
+// Every contact pairs a kept half with a missing one, and in a periodic
+// tiling every half has a contact, so no other marking can have one.
+pub fn balanced(state: &[usize], n: usize) -> bool {
+    let mut weight = [0i64; 128];
+    for i in 0usize..12*n {
+        if state[i] == NOTHING { continue; }
+        weight[state[i]/2] += if state[i]%2 == 0 { 1i64 } else { 0i64-1 };
+    }
+    // Sums that some choice of sides reaches, shifted by 128.
+    let mut sums = [0usize; 257];
+    sums[128] = 1;
+    for g in 0usize..128 {
+        let size = if weight[g] < 0 { 0-weight[g] } else { weight[g] };
+        let w = size as usize;
+        if w == 0 { continue; }
+        let mut next = [0usize; 257];
+        for x in 0usize..257 {
+            if sums[x] == 0 { continue; }
+            next[x+w] = 1;
+            next[x-w] = 1;
+        }
+        for x in 0usize..257 { sums[x] = next[x]; }
+    }
+    sums[128] == 1
+}
+
+// Turn the numbers of halves in a list of cells into the marks that one
+// marking of the set gives them.
+fn settle(given: &[usize], n: usize, marks: &[usize], cells: &mut [usize]) {
+    let mut kept = [2usize; 128];
+    for i in 0usize..12*n {
+        if given[i] == NOTHING { continue; }
+        let m = marks[i/2];
+        let side = if m == marked::BUMP || (m == marked::LEFT && i%2 == 0) ||
+                      (m == marked::RIGHT && i%2 == 1) { 1usize } else { 0usize };
+        kept[given[i]] = side;
+        kept[flip(given[i])] = 1-side;
+    }
+    for i in 0usize..cells.len() {
+        if i % 8 < 2 || cells[i] < marked::OWN { continue; }
+        let l = kept[(cells[i]-marked::OWN) % marked::HALF];
+        let r = kept[(cells[i]-marked::OWN) / marked::HALF];
+        assert l < 2 && r < 2;
+        cells[i] = if l == 1 && r == 1 { marked::BUMP } else if l == 0 && r == 0 { marked::DENT }
+                   else if l == 1 { marked::LEFT } else { marked::RIGHT };
+    }
+}
+
 pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc {
     if t.nodes >= t.budget { t.missed += 1; return; }
     t.nodes += 1;
@@ -113,11 +162,19 @@ pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc 
     let mut tiles = false;
     let mut c = marked::cycles(&f, t.lattice);
     // Without a patch in hand, a few copies are enough to learn from.
-    let most = if settled || outcome == corona::REACHED || t.copies < FEW { t.copies } else { FEW };
+    let most = if !balanced(&state, n) { 0usize }
+               else if settled || outcome == corona::REACHED || t.copies < FEW { t.copies } else { FEW };
     for copies in 1usize..most+1 {
         if cycle::find(&mut c, copies) { tiles = true; break; }
     }
-    if tiles { marked::repeated_contacts(&f, &c, &mut pairs); }
+    let mut cells: Vec<usize> = vec_new();
+    if tiles {
+        marked::repeated_contacts(&f, &c, &mut pairs);
+        let place = cycle::tiles(&c);
+        let period = marked::repeated(&f, &place);
+        assert vec_try_reserve(&mut cells, period.len());
+        for i in 0usize..period.len() { vec_push(&mut cells, period[i]); }
+    }
     else {
         // At a limit, learn from the last patch that was reached.
         if outcome == corona::LIMIT && reached > 0 {
@@ -155,7 +212,16 @@ pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc 
         explore(&mut t, &mut f, &next);
         join(&mut state, a, b, false);
     }
-    if tiles { t.tilers += 1; return; }
+    if tiles {
+        // Every contact works for what is left. The checker replays the tiling
+        // for one marking, and the others only meet along the same halves.
+        t.tilers += 1;
+        choose(&state, n, 0, &mut marks);
+        settle(&given, n, &marks, &mut cells);
+        let tile = marked::described(t.key, n, &marks);
+        assert check::matched_periodic(&tile, mirror, &cells, c.a, c.b, c.d);
+        return;
+    }
     if outcome != corona::REACHED { explore(&mut t, &mut f, &state); return; }
     keep(&mut t.out, &state);
 }

@@ -210,6 +210,9 @@ const unsigned char mk_constants[] = {42,17,19};
 __attribute__((noinline)) void copy_bytes(unsigned char *dst, const unsigned char *src, size_t n) {
     memcpy(dst, src, n);
 }
+/* Four words in the code give the linker one literal range to record. */
+__asm__(".text\n.p2align 2\n_literal_words:\n ret\n"
+        ".data_region\n .long 1,2,3,4\n.end_data_region\n ret\n");
 void (*const makoto_core_entries[])(unsigned char *,const unsigned char *,size_t) = {copy_bytes};
 C
 cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_uuid -Wl,-adhoc_codesign \
@@ -259,6 +262,34 @@ cp "$b" damaged
 printf '\000' | dd of=damaged bs=1 seek="$pos" conv=notrunc 2>/dev/null
 reject compare "$a" damaged
 echo "Darwin loader comparison and all six altered images checked"
+
+# Shorten the literal range, then move its start while keeping its end.
+# The number of ranges stays the same. Every copy is signed again, so an
+# unchanged one must still pass and the range is the only other difference.
+pos=$(otool -l "$b" | awk '$2=="LC_DATA_IN_CODE" {data=1} data && $1=="dataoff" {print $2;exit}')
+size=$(otool -l "$b" | awk '$2=="LC_DATA_IN_CODE" {data=1} data && $1=="datasize" {print $2;exit}')
+[ "$size" = 8 ]
+start=$(od -An -tu4 -j "$pos" -N 4 "$b" | tr -d ' ')
+length=$(od -An -tu2 -j "$((pos+4))" -N 2 "$b" | tr -d ' ')
+[ "$length" = 16 ]
+for change in '0 0' '0 4' '4 4'; do
+    lo=$((start + ${change% *}))
+    n=$((length - ${change#* }))
+    cp "$b" damaged
+    printf '%02x%02x%02x%02x%02x%02x' "$((lo & 255))" "$((lo >> 8 & 255))" \
+        "$((lo >> 16 & 255))" "$((lo >> 24 & 255))" "$((n & 255))" "$((n >> 8))" |
+        xxd -r -p | dd of=damaged bs=1 seek="$pos" conv=notrunc 2>/dev/null
+    codesign --force --sign - --identifier library.dylib --pagesize 16384 --signature-size 8 \
+        --timestamp=none damaged 2>err || { cat err >&2; exit 1; }
+    "$check" index damaged >/dev/null
+    if [ "$change" = '0 0' ]; then
+        "$check" compare "$a" damaged >/dev/null
+    else
+        reject compare "$a" damaged
+        grep -q 'changed dynamic bindings, fixups, exports or instruction ranges' err
+    fi
+done
+echo 'Literal range start and length changes refused'
 
 # A timing image has three separately named entries. Compare the
 # projection with the linker names and the complete decoded index.

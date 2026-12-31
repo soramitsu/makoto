@@ -1,0 +1,963 @@
+// Installed libraries, the static provider and the inventory of the runtime,
+// over stand-ins. As for rc_linux_test, the fixed places of the libraries are
+// below one directory. Every file has its own name as its text, so each
+// expected digest is made here from a name.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use rc_stand_in_test::at;
+use rc_stand_in_test::clear;
+use rc_stand_in_test::gone;
+use rc_stand_in_test::load;
+use rc_stand_in_test::once;
+use rc_stand_in_test::once_about;
+use rc_stand_in_test::save;
+use rc_target::LINUX_ARM64;
+use rc_target::LINUX_X86_64;
+use rc_target::MACOS_ARM64;
+use src_object::Object;
+
+const OPENSSL: [u8; 26] = b"opt/homebrew/opt/openssl@3";
+const BLST: [u8; 21] = b"opt/homebrew/opt/blst";
+const SSL_HEADERS: [u8; 65] = b"include/openssl/err.h include/openssl/evp.h include/openssl/ssl.h";
+const BLST_HEADERS: [u8; 33] = b"include/blst.h include/blst_aux.h";
+const SETS: [u64; 7] = [0,1,3,5,7,13,15];
+
+fn install(prefix: &[u8], names: &[u8]) -> bool uses alloc,fs {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let path = src_object::below(&prefix,&name);
+        if !save(&path,&name,0o644) { return false; }
+        i += 1;
+    }
+    i > 0
+}
+
+fn openssl(prefix: &[u8]) -> bool uses alloc,fs { install(&prefix,&SSL_HEADERS) && install(&prefix,b"lib/libcrypto.a lib/libssl.a") }
+
+fn blst(prefix: &[u8]) -> bool uses alloc,fs { install(&prefix,&BLST_HEADERS) && install(&prefix,b"lib/libblst.a") }
+
+fn both() -> bool uses alloc,fs { clear() && openssl(&OPENSSL) && blst(&BLST) }
+
+// {"NAME":"DIGEST",...} of files with their names as their text.
+fn rows(names: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(b"{");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        if i > 0 { put(&mut out,b","); }
+        let made = rc_base::text_digest(&name);
+        let line = fill(b"\"{}\":\"{}\"",&name,&made,b"");
+        put(&mut out,&line);
+        i += 1;
+    }
+    put(&mut out,b"}");
+    out
+}
+
+fn headers_of(names: &[u8]) -> Vec<u8> uses alloc {
+    let mut text = copy(b"makoto.host-library.headers.v1\n");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let made = rc_base::text_digest(&name);
+        let line = fill(b"{} {}\n",&name,&made,b"");
+        put(&mut text,&line);
+        i += 1;
+    }
+    rc_base::text_digest(&text)
+}
+
+fn library(name: &[u8], prefix: &[u8], headers: &[u8], archives: &[u8]) -> Vec<u8> uses alloc {
+    let first = rows(&archives);
+    let second = rows(&headers);
+    let made = headers_of(&headers);
+    let path = at(&prefix);
+    let mut out = fill(b"\"{}\":{\"archives\":{},\"files\":{},",&name,&first,&second);
+    let rest = fill(b"\"headers\":\"{}\",\"location\":\"{}\"}",&made,&path,b"");
+    put(&mut out,&rest);
+    out
+}
+
+fn measurement(libraries: &[u8], needs: u64) -> Vec<u8> uses alloc {
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::number(&mut shown,needs);
+    fill(b"{\"libraries\":{{}},\"needs\":{},\"units\":{}}",&libraries,&shown,b"{}")
+}
+
+fn measured(d: &mut Doc, needs: u64) -> usize uses alloc,env,fs {
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    if !rc_host::extend(&mut d,h,needs,&mut list) || diag::count(&list) > 0 { return NONE; }
+    h
+}
+
+fn shows(d: &Doc, h: usize, expected: &[u8]) -> bool uses alloc { let text = cert_value::canonical(&d,h); is(&text,&expected) }
+
+// An installed library that cannot be measured, with its only diagnostic.
+// The words name the library's directory once.
+fn unmeasured(needs: u64, words: &[u8], prefix: &[u8]) -> bool uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    if rc_host::extend(&mut d,h,needs,&mut list) { return false; }
+    // Nothing of a failed measurement counts as measured.
+    rc_host::needs(&d,h) == 0 && once_about(&list,b"C0712",&words,&prefix)
+}
+
+#[test]
+fn needs_are_sets_of_host_features() uses alloc {
+    assert rc_host::covers(15,2) && !rc_host::covers(13,2) && rc_host::covers(3,0) && rc_host::covers(3,1) && !rc_host::covers(1,3);
+    for n in 0usize..16 {
+        // The runtime with TLS or cryptography, and no BLS.
+        let expected = n == 3 || n == 5 || n == 7;
+        assert rc_host::within_provider(n as u64) == expected;
+    }
+    let none = rc_host::linked(1);
+    let tls = rc_host::linked(3);
+    let crypto = rc_host::linked(5);
+    let all = rc_host::linked(15);
+    assert none.len() == 0 && is(&tls,b"host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a ") && is(&crypto,b"host-libs/openssl/lib/libcrypto.a ");
+    assert is(&all,b"host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a host-libs/blst/lib/libblst.a");
+}
+
+#[test]
+fn a_library_is_its_content_and_never_its_prefix() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    // A program without TLS links libcrypto alone.
+    let h = measured(&mut d,13);
+    let mut one = library(b"blst",&BLST,&BLST_HEADERS,b"lib/libblst.a");
+    let two = library(b"openssl",&OPENSSL,&SSL_HEADERS,b"lib/libcrypto.a");
+    put(&mut one,b",");
+    put(&mut one,&two);
+    let expected = measurement(&one,13);
+    assert h != NONE && shows(&d,h,&expected);
+    let tls = measured(&mut d,3);
+    let own = library(b"openssl",&OPENSSL,&SSL_HEADERS,b"lib/libcrypto.a lib/libssl.a");
+    let alone = measurement(&own,3);
+    assert tls != NONE && shows(&d,tls,&alone);
+    // The same bytes in the second place for blst, and behind a link.
+    assert gone(&BLST) && blst(b"usr/local") && gone(&OPENSSL) && openssl(b"opt/homebrew/Cellar/openssl@3/3.5");
+    let link = at(&OPENSSL);
+    assert host_calls::sys_symlink(b"../Cellar/openssl@3/3.5",&link) == 0;
+    let other = measured(&mut d,13);
+    let mut first = library(b"blst",b"usr/local",&BLST_HEADERS,b"lib/libblst.a");
+    let second = library(b"openssl",b"opt/homebrew/Cellar/openssl@3/3.5",&SSL_HEADERS,b"lib/libcrypto.a");
+    put(&mut first,b",");
+    put(&mut first,&second);
+    let moved = measurement(&first,13);
+    assert other != NONE && shows(&d,other,&moved);
+    let o = rc_stand_in_test::carried();
+    assert same_components(&d,h,other,&o);
+    // Another archive is another library with the same headers. A header more
+    // is a change of the headers.
+    assert save(b"usr/local/lib/libblst.a",b"archive two",0o644);
+    let changed = measured(&mut d,13);
+    let mine = find(&d,find(&d,h,b"libraries"),b"blst");
+    let theirs = find(&d,find(&d,changed,b"libraries"),b"blst");
+    let was = member(&d,mine,b"headers");
+    let now = member(&d,theirs,b"headers");
+    assert is(&was,&now) && !same_components(&d,h,changed,&o);
+    let archive = member(&d,find(&d,theirs,b"archives"),b"lib/libblst.a");
+    let want = rc_base::text_digest(b"archive two");
+    assert is(&archive,&want);
+    assert save(b"opt/homebrew/opt/openssl@3/include/openssl/sub/more.h",b"include/openssl/sub/more.h",0o644);
+    let more = measured(&mut d,5);
+    let longer = library(b"openssl",b"opt/homebrew/Cellar/openssl@3/3.5",b"include/openssl/err.h include/openssl/evp.h include/openssl/ssl.h include/openssl/sub/more.h",b"lib/libcrypto.a");
+    let whole = measurement(&longer,5);
+    assert more != NONE && shows(&d,more,&whole) && !same_components(&d,other,more,&o);
+    let _swept = clear();
+}
+
+fn component_table(d: &Doc, h: usize, o: &Object, target: usize) -> Vec<u8> uses alloc {
+    let mut parts = cert_value::new();
+    let table = cert_value::table(&mut parts);
+    rc_host::components(&d,h,&o,target,&mut parts,table);
+    cert_value::canonical(&parts,table)
+}
+
+fn same_components(d: &Doc, a: usize, b: usize, o: &Object) -> bool uses alloc {
+    let one = component_table(&d,a,&o,MACOS_ARM64);
+    let two = component_table(&d,b,&o,MACOS_ARM64);
+    one.len() > 2 && is(&one,&two)
+}
+
+#[test]
+fn a_missing_library_is_never_an_empty_measurement() uses alloc,env,fs {
+    assert clear();
+    let mut d = cert_value::new();
+    let none = measured(&mut d,0);
+    let runtime = measured(&mut d,1);
+    let nothing = measurement(b"",0);
+    let bare = measurement(b"",1);
+    assert shows(&d,none,&nothing) && shows(&d,runtime,&bare);
+    assert unmeasured(3,b"the checked host build needs the openssl headers and static archive (include/openssl/ssl.h, include/openssl/evp.h, lib/libcrypto.a), found in none of: {}",&OPENSSL);
+    assert openssl(&OPENSSL);
+    let mut list = diag::diagnostics();
+    let h = rc_host::empty(&mut d);
+    assert !rc_host::extend(&mut d,h,13,&mut list);
+    let first = at(&BLST);
+    let second = at(b"usr/local");
+    let words = fill(b"the checked host build needs the blst headers and static archive (include/blst.h, include/blst_aux.h, lib/libblst.a), found in none of: {}, {}",&first,&second,b"");
+    assert once(&list,b"C0712",&words) && diag::part_count(&list,0) == 1;
+    let mut note: Vec<u8> = vec_new();
+    diag::put_part(&mut note,&list,0,0);
+    assert is(&note,b"MAKOTO_BLST_PREFIX names the blst prefix");
+    // A prefix without the archive, or with a directory in its place, does not
+    // supply the library.
+    assert blst(&BLST) && gone(b"opt/homebrew/opt/blst/lib/libblst.a");
+    let mut why = diag::diagnostics();
+    assert !rc_host::extend(&mut d,h,13,&mut why) && once(&why,b"C0712",&words);
+    assert save(b"opt/homebrew/opt/blst/lib/libblst.a/x",b"",0o644);
+    let mut again = diag::diagnostics();
+    assert !rc_host::extend(&mut d,h,13,&mut again) && once(&again,b"C0712",&words);
+    // TLS needs libssl of the same directory.
+    assert gone(b"opt/homebrew/opt/openssl@3/lib/libssl.a") && unmeasured(3,b"the checked host build needs lib/libssl.a of the openssl library in {}, and it cannot be read",&OPENSSL);
+    let _swept = clear();
+}
+
+// Change the mode of a directory below the root.
+fn mode(name: &[u8], bits: u32) -> bool uses alloc,fs {
+    let path = at(&name);
+    let h = os_open(&path,path.len(),2);
+    if h < 0 { return false; }
+    let changed = host_calls::sys_chmod(h,bits);
+    let closed = os_close(h);
+    changed == 0 && closed == 0
+}
+
+// A file that its owner cannot read. The administrator can read any file.
+fn hidden(name: &[u8]) -> bool uses alloc,fs {
+    if !save(&name,b"hidden",0) { return false; }
+    let text = load(&name);
+    text.len() == 0
+}
+
+#[test]
+fn a_header_tree_holds_only_plain_files() uses alloc,env,fs {
+    let words = b"cannot measure the openssl library in {}: include/openssl";
+    for i in 0usize..4 {
+        assert clear() && openssl(&OPENSSL);
+        let name = cert_text::line(b".hidden.h\na b.h\na+b.h\nsub/.x",i);
+        let path = fill(b"{}/include/openssl/{}",&OPENSSL,&name,b"");
+        let shown = cert_text::line(b" holds an entry with an unexpected name (.hidden.h)\n holds an entry with an unexpected name (a b.h)\n holds an entry with an unexpected name (a+b.h)\n/sub holds an entry with an unexpected name (.x)",i);
+        let whole = fill(b"{}{}",&words,&shown,b"");
+        assert save(&path,b"",0o644) && unmeasured(3,&whole,&OPENSSL);
+    }
+    // 63 directories are followed, one more is not.
+    assert clear() && openssl(&OPENSSL);
+    let mut deep = copy(b"include/openssl");
+    for i in 0usize..64 {
+        put(&mut deep,b"/d");
+        if i == 62 {
+            let file = fill(b"{}/{}/x.h",&OPENSSL,&deep,b"");
+            let mut d = cert_value::new();
+            assert save(&file,b"",0o644) && measured(&mut d,5) != NONE;
+        }
+    }
+    let last = fill(b"{}/{}/x.h",&OPENSSL,&deep,b"");
+    let level = fill(b"cannot measure the openssl library in {}: {} holds an entry with an unexpected name (x.h)",b"{}",&deep,b"");
+    assert save(&last,b"",0o644) && unmeasured(3,&level,&OPENSSL);
+    // A device, a link to nothing, and what cannot be read.
+    assert clear() && openssl(&OPENSSL);
+    let link = at(b"opt/homebrew/opt/openssl@3/include/openssl/null.h");
+    assert host_calls::sys_symlink(b"/dev/null",&link) == 0;
+    assert unmeasured(3,b"cannot measure the openssl library in {}: include/openssl/null.h is neither a file nor a directory",&OPENSSL);
+    assert os_unlink(&link,link.len()) == 0 && host_calls::sys_symlink(b"nowhere",&link) == 0;
+    let what = host::message(-2);
+    let dangling = fill(b"cannot measure the openssl library in {}: cannot inspect include/openssl/null.h: {}",b"{}",&what,b"");
+    assert unmeasured(3,&dangling,&OPENSSL) && os_unlink(&link,link.len()) == 0;
+    if hidden(b"opt/homebrew/opt/openssl@3/include/openssl/err.h") {
+        assert unmeasured(3,b"cannot measure the openssl library in {}: cannot read include/openssl/err.h",&OPENSSL);
+        assert save(b"opt/homebrew/opt/openssl@3/include/openssl/err.h",b"",0o644) && mode(b"opt/homebrew/opt/openssl@3/include/openssl",0o311);
+        let denied = host::message(-13);
+        let closed = fill(b"cannot measure the openssl library in {}: cannot list include/openssl: {}",b"{}",&denied,b"");
+        let refused = unmeasured(3,&closed,&OPENSSL);
+        let path = at(b"opt/homebrew/opt/openssl@3");
+        assert refused;
+        // The directory cannot be opened to give it its mode back, so it moves
+        // away with its files, which it still lets go one by one.
+        for i in 0usize..3 { let file = cert_text::word(&SSL_HEADERS,i); let own = src_object::below(&path,&file); assert os_unlink(&own,own.len()) == 0; }
+        let empty = src_object::below(&path,b"include/openssl");
+        assert host_calls::sys_rmdir(&empty) == 0;
+        assert clear() && blst(&BLST) && openssl(&OPENSSL) && hidden(b"opt/homebrew/opt/blst/include/blst_aux.h");
+        assert unmeasured(9,b"cannot measure the blst library in {}: cannot read include/blst_aux.h",&BLST);
+    }
+    let _swept = clear();
+}
+
+#[test]
+fn an_extension_keeps_what_was_measured() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    let h = measured(&mut d,5);
+    // The files change on the disk and the measurement does not follow them.
+    assert save(b"opt/homebrew/opt/openssl@3/lib/libcrypto.a",b"another archive",0o644) && save(b"opt/homebrew/opt/openssl@3/include/openssl/err.h",b"another header",0o644);
+    let mut list = diag::diagnostics();
+    assert rc_host::extend(&mut d,h,0,&mut list);
+    let own = library(b"openssl",&OPENSSL,&SSL_HEADERS,b"lib/libcrypto.a");
+    let before = measurement(&own,5);
+    assert shows(&d,h,&before) && rc_host::extend(&mut d,h,15,&mut list) && diag::count(&list) == 0;
+    let mut first = library(b"blst",&BLST,&BLST_HEADERS,b"lib/libblst.a");
+    let second = library(b"openssl",&OPENSSL,&SSL_HEADERS,b"lib/libcrypto.a lib/libssl.a");
+    put(&mut first,b",");
+    put(&mut first,&second);
+    let after = measurement(&first,15);
+    assert shows(&d,h,&after);
+    let _swept = clear();
+}
+
+// What each unit reads: the name of a unit and, on the next line, NAME=TEXT
+// for a header and +NAME for one of a library.
+const TABLE: [u8; 521] = b"host.c\nusr/include/stdio.h=stdio usr/include/sys/socket.h=socket\nhost.c -DMK_OPENSSL\nusr/include/stdio.h=stdio usr/include/sys/socket.h=socket usr/include/pthread.h=pthread\nhost_net.c\nusr/include/netdb.h=netdb\nhost_net.c -DMK_TLS\nusr/include/sys/socket.h=socket usr/include/inttypes.h=inttypes\nrt_sched.c\nusr/include/pthread.h=pthread\nrt_switch_arm64.S\nSDKSettings.json=settings\nhost_crypto.c\nusr/include/errno.h=errno\nhost_crypto.c -DMK_BLS\nusr/include/errno.h=errno usr/include/stddef.h=stddef\nstatic.c\nsys/mman.h=mmap\n";
+
+// The table with other words for one unit.
+fn instead(name: &[u8], words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while true {
+        let unit = cert_text::line(&TABLE,i);
+        if unit.len() == 0 { break; }
+        let own = cert_text::line(&TABLE,i+1);
+        let chosen = rc_base::either(is(&unit,&name),&words,&own);
+        let part = fill(b"{}\n{}\n",&unit,&chosen,b"");
+        put(&mut out,&part);
+        i += 2;
+    }
+    out
+}
+
+fn unit_table(d: &mut Doc, u: usize, words: &[u8]) uses alloc {
+    let files = cert_value::put_table(&mut d,u,b"files");
+    let logical = cert_value::put_table(&mut d,u,b"logical");
+    let staged = cert_value::put_table(&mut d,u,b"staged");
+    let mut i = 0usize;
+    while true {
+        let word = cert_text::word(&words,i);
+        if word.len() == 0 { break; }
+        i += 1;
+        if word[0] == 43 { cert_value::put_flag(&mut d,staged,&word[1..word.len()],true); continue; }
+        let mut cut = 0usize;
+        while word[cut] != 61 decreases word.len()-cut { cut += 1; }
+        let made = rc_base::text_digest(&word[cut+1..word.len()]);
+        let path = fill(b"/sdk/{}",&word[0..cut],b"",b"");
+        let name = fill(b"sdk/{}",&word[0..cut],b"",b"");
+        cert_value::put_text(&mut d,files,&path,&made);
+        cert_value::put_text(&mut d,logical,&name,&made);
+    }
+}
+
+// Inventory the units of these needs that have none yet. The answer is how
+// many there were.
+fn inventoried(d: &mut Doc, h: usize, needs: u64, target: usize, table: &[u8]) -> usize uses alloc {
+    let units = rc_host::missing(&d,h,needs,target);
+    for i in 0usize..units.len() {
+        let name = rc_units::name(units[i],target);
+        let mut k = 0usize;
+        while true {
+            let own = cert_text::line(&table,k);
+            assert own.len() > 0;
+            if is(&own,&name) { break; }
+            k += 2;
+        }
+        let words = cert_text::line(&table,k+1);
+        let all = find(&d,h,b"units");
+        let u = cert_value::put_table(&mut d,all,&name);
+        unit_table(&mut d,u,&words);
+    }
+    units.len()
+}
+
+fn read_by(d: &mut Doc, needs: u64, table: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let h = measured(&mut d,needs);
+    let _count = inventoried(&mut d,h,needs,MACOS_ARM64,&table);
+    rc_host::runtime_headers(&d,h,MACOS_ARM64)
+}
+
+#[test]
+fn a_restriction_is_what_its_needs_alone_measure() uses alloc,env,fs {
+    assert both();
+    for t in 0usize..2 {
+        let target = if t == 0 { MACOS_ARM64 } else { LINUX_ARM64 };
+        let mut d = cert_value::new();
+        let all = measured(&mut d,15);
+        let units = if t == 0 { 8usize } else { 9usize };
+        assert inventoried(&mut d,all,15,target,&TABLE) == units;
+        // What is there is not inventoried again.
+        assert inventoried(&mut d,all,3,target,b"") == 0;
+        for i in 0usize..7 {
+            let needs = SETS[i];
+            let alone = measured(&mut d,needs);
+            let _count = inventoried(&mut d,alone,needs,target,&TABLE);
+            let part = rc_host::restricted(&mut d,all,needs,target);
+            let text = cert_value::canonical(&d,alone);
+            assert part != NONE && shows(&d,part,&text) && rc_host::binds_runtime(&d,part,target);
+            let headers = rc_host::runtime_headers(&d,part,target);
+            assert (headers.len() == 0) == (i == 0);
+        }
+        let crypto = measured(&mut d,5);
+        let tls = measured(&mut d,3);
+        assert rc_host::restricted(&mut d,crypto,3,target) == NONE && rc_host::restricted(&mut d,tls,13,target) == NONE;
+    }
+    let _swept = clear();
+}
+
+#[test]
+fn the_runtime_is_the_content_of_what_its_units_read() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    // Libraries alone bind no header of the runtime.
+    let h = measured(&mut d,15);
+    let nothing = rc_host::empty(&mut d);
+    let unread = rc_host::runtime_headers(&d,h,MACOS_ARM64);
+    let unneeded = rc_host::runtime_headers(&d,nothing,MACOS_ARM64);
+    assert unread.len() == 0 && !rc_host::binds_runtime(&d,h,MACOS_ARM64) && rc_host::binds_runtime(&d,nothing,MACOS_ARM64) && unneeded.len() == 0;
+    let files = read_by(&mut d,1,&TABLE);
+    let net = rc_base::text_digest(b"netdb");
+    let stdio = rc_base::text_digest(b"stdio");
+    let socket = rc_base::text_digest(b"socket");
+    let thread = rc_base::text_digest(b"pthread");
+    let settings = rc_base::text_digest(b"settings");
+    let head = b"makoto.host-runtime.headers.v1\nunit host.c\n";
+    let first = fill(b"sdk/usr/include/stdio.h {}\nsdk/usr/include/sys/socket.h {}\nunit host_net.c\nsdk/usr/include/netdb.h {}\n",&stdio,&socket,&net);
+    let second = fill(b"unit rt_sched.c\nsdk/usr/include/pthread.h {}\nunit rt_switch_arm64.S\nsdk/SDKSettings.json {}\n",&thread,&settings,b"");
+    let text = fill(b"{}{}{}",&head,&first,&second);
+    let want = rc_base::text_digest(&text);
+    assert is(&files,&want);
+    // Other bytes, or one header more, are other inputs.
+    let other = instead(b"host.c",b"usr/include/stdio.h=stdio usr/include/sys/socket.h=another");
+    let more = instead(b"host.c",b"usr/include/stdio.h=stdio usr/include/sys/socket.h=socket usr/include/netdb.h=netdb");
+    let changed = read_by(&mut d,1,&other);
+    let longer = read_by(&mut d,1,&more);
+    assert !is(&changed,&files) && !is(&longer,&files) && !is(&changed,&longer);
+    // So is the same header in another unit.
+    let tls = read_by(&mut d,3,&TABLE);
+    let without = instead(b"host_net.c -DMK_TLS",b"usr/include/sys/socket.h=socket");
+    let mut moved: Vec<u8> = vec_new();
+    let words = b"host.c\nusr/include/stdio.h=stdio usr/include/sys/socket.h=socket usr/include/inttypes.h=inttypes\n";
+    put(&mut moved,&words);
+    put(&mut moved,&without);
+    let elsewhere = read_by(&mut d,3,&moved);
+    assert !is(&tls,&files) && !is(&elsewhere,&tls);
+    // The headers of a library are read under the names of a stage.
+    let exact = instead(b"host_net.c -DMK_TLS",b"usr/include/sys/socket.h=socket usr/include/inttypes.h=inttypes +host-libs/openssl/include/openssl/ssl.h");
+    let folded = instead(b"host_net.c -DMK_TLS",b"usr/include/sys/socket.h=socket usr/include/inttypes.h=inttypes +host-libs/openssl/include/openssl/BuildConfig.h +host-libs/openssl/include/openssl/ssl.h");
+    let one = read_by(&mut d,3,&exact);
+    let two = read_by(&mut d,3,&folded);
+    let again = read_by(&mut d,3,&exact);
+    assert !is(&one,&tls) && !is(&one,&two) && is(&one,&again);
+    let crypto = read_by(&mut d,5,&TABLE);
+    assert !is(&crypto,&tls) && !is(&crypto,&files);
+    let _swept = clear();
+}
+
+#[test]
+fn one_header_has_one_content() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    let good = measured(&mut d,3);
+    let mut list = diag::diagnostics();
+    assert inventoried(&mut d,good,3,MACOS_ARM64,&TABLE) == 6 && rc_host::consistent(&d,good,&mut list) && diag::count(&list) == 0;
+    // A unit that is inventoried after the header changed.
+    let h = measured(&mut d,3);
+    let later = instead(b"host_net.c -DMK_TLS",b"usr/include/sys/socket.h=another usr/include/inttypes.h=inttypes");
+    assert inventoried(&mut d,h,1,MACOS_ARM64,&TABLE) == 4 && inventoried(&mut d,h,3,MACOS_ARM64,&later) == 2;
+    assert !rc_host::consistent(&d,h,&mut list) && once(&list,b"C0712",b"sdk/usr/include/sys/socket.h, a header of the host runtime, changed while the runtime was inventoried");
+    let _swept = clear();
+}
+
+#[test]
+fn components_are_the_sources_and_the_linked_libraries() uses alloc,env,fs {
+    assert both();
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let none = measured(&mut d,0);
+    let empty = component_table(&d,none,&o,MACOS_ARM64);
+    assert is(&empty,b"{}");
+    let arm = rc_stand_in_test::component(b"context-switch-arm64/1",b"rt_switch_arm64.S");
+    let intel = rc_stand_in_test::component(b"context-switch-x86_64/1",b"rt_switch_x86_64.S");
+    let task = rc_stand_in_test::component(b"scheduler/1",b"rt_sched.c");
+    let apple = rc_stand_in_test::component(b"host-runtime/2",b"rt_abi.h rt_internal.h host_io.c host_net.c host_crypto.c");
+    let musl = rc_stand_in_test::component(b"host-runtime/2",b"rt_abi.h rt_internal.h mimalloc.h host_io.c host_net.c host_crypto.c");
+    let mut names = rc_units::headers(rc_units::ALLOCATOR,LINUX_ARM64);
+    put(&mut names,b" static.c");
+    let memory = rc_stand_in_test::component(b"mimalloc/3.0.1",&names);
+    for i in 0usize..5 {
+        let set = if i < 3 { i+1 } else { 5usize };
+        let needs = SETS[set];
+        let target = if i < 4 { MACOS_ARM64 } else { LINUX_X86_64 };
+        let h = measured(&mut d,needs);
+        let made = component_table(&d,h,&o,target);
+        let mut want = copy(b"{");
+        if i > 2 {
+            let headers = headers_of(&BLST_HEADERS);
+            let archive = rc_base::text_digest(b"lib/libblst.a");
+            let text = fill(b"makoto.runtime-component.v1\nblst\nheaders {}\nlib/libblst.a {}\n",&headers,&archive,b"");
+            let own = rc_base::text_digest(&text);
+            let line = fill(b"\"blst\":\"{}\",",&own,b"",b"");
+            put(&mut want,&line);
+        }
+        if i < 4 { let line = fill(b"\"context-switch-arm64/1\":\"{}\",\"host-runtime/2\":\"{}\",",&arm,&apple,b""); put(&mut want,&line); }
+        else { let line = fill(b"\"context-switch-x86_64/1\":\"{}\",\"host-runtime/2\":\"{}\",\"mimalloc/3.0.1\":\"{}\",",&intel,&musl,&memory); put(&mut want,&line); }
+        if i > 0 {
+            let headers = headers_of(&SSL_HEADERS);
+            let archive = rc_base::text_digest(b"lib/libcrypto.a");
+            let mut text = fill(b"makoto.runtime-component.v1\nopenssl\nheaders {}\nlib/libcrypto.a {}\n",&headers,&archive,b"");
+            if i == 1 { let second = rc_base::text_digest(b"lib/libssl.a"); let line = fill(b"lib/libssl.a {}\n",&second,b"",b""); put(&mut text,&line); }
+            let own = rc_base::text_digest(&text);
+            let line = fill(b"\"openssl\":\"{}\",",&own,b"",b"");
+            put(&mut want,&line);
+        }
+        let last = fill(b"\"scheduler/1\":\"{}\"}",&task,b"",b"");
+        put(&mut want,&last);
+        assert is(&made,&want);
+    }
+    let _swept = clear();
+}
+
+fn staged_is(name: &[u8], text: &[u8]) -> bool uses alloc,fs { let made = load(&name); is(&made,&text) }
+
+fn absent(name: &[u8]) -> bool uses alloc,fs { let path = at(&name); !host::present(&path) }
+
+const UNKNOWN_LIBRARY: [u8; 82] = b"the checked host build needs a host library that was not measured for this command";
+
+#[test]
+fn a_stage_holds_verified_copies() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    let h = measured(&mut d,13);
+    let mut list = diag::diagnostics();
+    let stage = at(b"stage");
+    let crypto = at(b"crypto");
+    let headers = at(b"headers");
+    let tls = at(b"tls");
+    let plain = at(b"plain");
+    // A link reads the archives of its needs and nothing else.
+    assert rc_host::stage_archives(&d,h,13,&stage,&mut list) && rc_host::stage_archives(&d,h,5,&crypto,&mut list);
+    assert staged_is(b"stage/host-libs/blst/lib/libblst.a",b"lib/libblst.a") && staged_is(b"stage/host-libs/openssl/lib/libcrypto.a",b"lib/libcrypto.a");
+    assert absent(b"stage/host-libs/blst/include") && absent(b"stage/host-libs/openssl/include") && absent(b"crypto/host-libs/blst") && absent(b"crypto/host-libs/openssl/lib/libssl.a");
+    // A unit reads the headers of its own libraries.
+    assert rc_host::stage_headers(&d,h,rc_units::CRYPTO_BLS,&headers,&mut list) && rc_host::stage_headers(&d,h,rc_units::HOST_OPENSSL,&tls,&mut list) && rc_host::stage_headers(&d,h,rc_units::HOST,&plain,&mut list);
+    assert staged_is(b"headers/host-libs/blst/include/blst_aux.h",b"include/blst_aux.h") && staged_is(b"headers/host-libs/openssl/include/openssl/evp.h",b"include/openssl/evp.h");
+    assert absent(b"headers/host-libs/blst/lib") && absent(b"headers/host-libs/openssl/lib") && absent(b"tls/host-libs/blst") && absent(b"plain");
+    assert staged_is(b"tls/host-libs/openssl/include/openssl/evp.h",b"include/openssl/evp.h") && diag::count(&list) == 0;
+    // A stage is never filled twice.
+    assert !rc_host::stage_archives(&d,h,13,&stage,&mut list) && once(&list,b"C0712",b"lib/libblst.a of the blst library has the name of another staged file in the build stage");
+    let _swept = clear();
+}
+
+// Staging archives (part > 0) or the headers of the BLS unit is refused.
+fn unstaged(d: &Doc, h: usize, part: u64, code: &[u8], words: &[u8], prefix: &[u8]) -> bool uses alloc,fs {
+    let mut list = diag::diagnostics();
+    let _gone = gone(b"stage");
+    let stage = at(b"stage/x");
+    let mut good = false;
+    if part > 0 { good = rc_host::stage_archives(&d,h,part,&stage,&mut list); }
+    else { good = rc_host::stage_headers(&d,h,rc_units::CRYPTO_BLS,&stage,&mut list); }
+    if prefix.len() == 0 { return !good && once(&list,&code,&words); }
+    !good && once_about(&list,&code,&words,&prefix)
+}
+
+#[test]
+fn a_changed_library_is_not_staged() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    let h = measured(&mut d,13);
+    let runtime = measured(&mut d,1);
+    assert unstaged(&d,h,3,b"C0712",&UNKNOWN_LIBRARY,b"") && unstaged(&d,runtime,0,b"C0712",&UNKNOWN_LIBRARY,b"");
+    let archive = b"opt/homebrew/opt/blst/lib/libblst.a";
+    assert save(&archive,b"replaced",0o644) && unstaged(&d,h,13,b"C0712",b"lib/libblst.a of the blst library in {} changed after it was measured",&BLST);
+    assert save(&archive,b"lib/libblst.a",0o644) && unstaged(&d,h,3,b"C0712",&UNKNOWN_LIBRARY,b"");
+    let header = b"opt/homebrew/opt/openssl@3/include/openssl/err.h";
+    assert save(&header,b"replaced",0o644) && unstaged(&d,h,0,b"C0712",b"include/openssl/err.h of the openssl library in {} changed after it was measured",&OPENSSL);
+    assert gone(&header) && unstaged(&d,h,0,b"C0712",b"include/openssl/err.h of the openssl library is no longer readable in {}",&OPENSSL);
+    assert save(&header,b"include/openssl/err.h",0o644);
+    // A stage below a file.
+    let mut list = diag::diagnostics();
+    let nowhere = at(b"opt/homebrew/opt/blst/lib/libblst.a/x");
+    assert !rc_host::stage_archives(&d,h,13,&nowhere,&mut list) && once(&list,b"C0711",b"could not stage a host library");
+    let _swept = clear();
+}
+
+#[test]
+fn names_that_differ_in_case_never_replace_each_other() uses alloc,env,fs {
+    assert both();
+    let mut d = cert_value::new();
+    let h = measured(&mut d,13);
+    let l = find(&d,find(&d,h,b"libraries"),b"blst");
+    let files = find(&d,l,b"files");
+    // On a volume that ignores case the second name finds the first file.
+    let upper = b"opt/homebrew/opt/blst/include/BLST.h";
+    let folds = !absent(&upper);
+    let text = rc_base::either(folds,b"include/blst.h",b"other bytes");
+    if !folds { assert save(&upper,&text,0o644); }
+    let made = rc_base::text_digest(&text);
+    cert_value::put_text(&mut d,files,b"include/BLST.h",&made);
+    let mut list = diag::diagnostics();
+    let stage = at(b"stage");
+    let good = rc_host::stage_headers(&d,h,rc_units::CRYPTO_BLS,&stage,&mut list);
+    assert good != folds;
+    if folds { assert once(&list,b"C0712",b"include/blst.h of the blst library has the name of another staged file in the build stage"); }
+    else { assert staged_is(b"stage/host-libs/blst/include/BLST.h",b"other bytes") && staged_is(b"stage/host-libs/blst/include/blst.h",b"include/blst.h"); }
+    let _swept = clear();
+}
+
+fn unit_list(units: &[usize], target: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..units.len() { let name = rc_units::name(units[i],target); put(&mut out,&name); put(&mut out,b";"); }
+    out
+}
+
+fn holds(units: &[usize], unit: usize) -> bool { for i in 0usize..units.len() { if units[i] == unit { return true; } } false }
+
+fn within(part: &[usize], all: &[usize], more: &[usize]) -> bool {
+    for i in 0usize..part.len() { if !holds(&all,part[i]) && !holds(&more,part[i]) { return false; } }
+    true
+}
+
+// For needs 1, 3, 5, 13 and 15: what a program compiles, then what a plan
+// binds, without the switch and the allocator.
+const COMPILED: [u8; 225] = b"host.c;host_net.c;\nhost.c -DMK_OPENSSL;host_net.c -DMK_TLS;\nhost.c -DMK_OPENSSL;host_net.c;host_crypto.c;\nhost.c -DMK_OPENSSL;host_net.c;host_crypto.c -DMK_BLS;\nhost.c -DMK_OPENSSL;host_net.c -DMK_TLS;host_crypto.c -DMK_BLS;\n";
+const REACHABLE: [u8; 303] = b"host.c;host_net.c;\nhost.c;host.c -DMK_OPENSSL;host_net.c;host_net.c -DMK_TLS;\nhost.c;host.c -DMK_OPENSSL;host_crypto.c;host_net.c;\nhost.c;host.c -DMK_OPENSSL;host_crypto.c;host_crypto.c -DMK_BLS;host_net.c;\nhost.c;host.c -DMK_OPENSSL;host_crypto.c;host_crypto.c -DMK_BLS;host_net.c;host_net.c -DMK_TLS;\n";
+
+fn without_core(units: &[usize], target: usize) -> Vec<u8> uses alloc {
+    let mut rest: Vec<usize> = vec_new();
+    for i in 0usize..units.len() { let u = units[i]; if u != rc_units::SCHEDULER && u != rc_units::SWITCH && u != rc_units::ALLOCATOR { cert_text::cell(&mut rest,u); } }
+    unit_list(&rest,target)
+}
+
+#[test]
+fn a_plan_binds_every_unit_within_its_needs() uses alloc {
+    for target in 0usize..3 {
+        let linux = target != MACOS_ARM64;
+        let none = rc_units::compiled(0,target);
+        let unbound = rc_units::reachable(0,target);
+        assert none.len() == 0 && unbound.len() == 0;
+        let first = rc_units::compiled(1,target);
+        let shown = unit_list(&first,target);
+        if target == MACOS_ARM64 { assert is(&shown,b"host.c;host_net.c;rt_sched.c;rt_switch_arm64.S;"); }
+        if target == LINUX_ARM64 { assert is(&shown,b"host.c;host_net.c;rt_sched.c;rt_switch_arm64.S;static.c;"); }
+        if target == LINUX_X86_64 { assert is(&shown,b"host.c;host_net.c;rt_sched.c;rt_switch_x86_64.S;static.c;"); }
+        for i in 0usize..5 {
+            let set = if i < 3 { i+1 } else { i+2 };
+            let needs = SETS[set];
+            let program = rc_units::compiled(needs,target);
+            let plan = rc_units::reachable(needs,target);
+            let own = without_core(&program,target);
+            let all = without_core(&plan,target);
+            let want = cert_text::line(&COMPILED,i);
+            let bound = cert_text::line(&REACHABLE,i);
+            assert is(&own,&want) && is(&all,&bound);
+            assert holds(&program,rc_units::SCHEDULER) && holds(&program,rc_units::SWITCH) && holds(&program,rc_units::ALLOCATOR) == linux && holds(&plan,rc_units::ALLOCATOR) == linux;
+        }
+        for a in 0usize..7 {
+            let plan = rc_units::reachable(SETS[a],target);
+            for b in 0usize..7 {
+                let other = rc_units::reachable(SETS[b],target);
+                let program = rc_units::compiled(SETS[b],target);
+                if rc_host::covers(SETS[a],SETS[b]) { assert within(&program,&plan,&plan) && within(&other,&plan,&plan); }
+                // Two plans together bind every unit of a plan of both.
+                let union = rc_units::reachable(SETS[a] | SETS[b],target);
+                assert within(&union,&plan,&other);
+            }
+        }
+        // A unit is compiled against the libraries of its definitions only.
+        for unit in 0usize..9 {
+            let names = rc_units::includes(unit);
+            let define = rc_units::define(unit);
+            let crypto = unit == rc_units::CRYPTO || unit == rc_units::CRYPTO_BLS;
+            let ssl = crypto || is(&define,b"MK_OPENSSL") || is(&define,b"MK_TLS");
+            let want = rc_base::either(is(&define,b"MK_BLS"),b"openssl blst",b"openssl");
+            assert is(&names,&want) == ssl && (ssl || names.len() == 0);
+            let headers = rc_units::headers(unit,target);
+            let own = rc_base::either(linux,b"rt_abi.h rt_internal.h mimalloc.h",b"rt_abi.h rt_internal.h");
+            assert is(&headers,&own) == (unit != rc_units::SWITCH && unit != rc_units::ALLOCATOR);
+        }
+    }
+}
+
+#[test]
+fn a_unit_has_its_own_directory() uses alloc,env,fs {
+    assert both();
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let h = measured(&mut d,3);
+    let mut list = diag::diagnostics();
+    let stage = at(b"unit");
+    assert rc_host::stage_unit(&d,h,rc_units::HOST_OPENSSL,&o,LINUX_ARM64,&stage,&mut list) && diag::count(&list) == 0;
+    // The source is staged as host.c and carried as host_io.c.
+    assert staged_is(b"unit/host.c",b"host_io.c") && staged_is(b"unit/mimalloc.h",b"mimalloc.h") && staged_is(b"unit/rt_abi.h",&rc_stand_in_test::ABI);
+    assert staged_is(b"unit/host-libs/openssl/include/openssl/ssl.h",b"include/openssl/ssl.h") && rc_stand_in_test::entries(b"unit") == 5;
+    assert !rc_host::stage_unit(&d,h,rc_units::HOST_OPENSSL,&o,LINUX_ARM64,&stage,&mut list) && once(&list,b"C0711",b"could not stage a host runtime source");
+    let missing = rc_stand_in_test::carried_but(b"runtime/host_net.c");
+    let mut why = diag::diagnostics();
+    let other = at(b"other");
+    assert !rc_host::stage_unit(&d,h,rc_units::NET,&missing,MACOS_ARM64,&other,&mut why) && once(&why,b"C0711",b"could not stage a host runtime source");
+    let mut none = diag::diagnostics();
+    let last = at(b"last");
+    assert !rc_host::stage_unit(&d,h,rc_units::CRYPTO_BLS,&o,MACOS_ARM64,&last,&mut none) && once(&none,b"C0712",&UNKNOWN_LIBRARY);
+    assert rc_host::own_header(b"rt_abi.h",rc_units::HOST,MACOS_ARM64) && !rc_host::own_header(b"mimalloc.h",rc_units::HOST,MACOS_ARM64) && rc_host::own_header(b"mimalloc.h",rc_units::HOST,LINUX_ARM64);
+    assert !rc_host::own_header(b"host.c",rc_units::HOST,MACOS_ARM64) && !rc_host::own_header(b"rt_abi.h",rc_units::SWITCH,MACOS_ARM64);
+    let _swept = clear();
+}
+
+#[test]
+fn a_staged_header_has_a_plain_name() uses alloc {
+    let good = b"host-libs/openssl/include/openssl/ssl.h";
+    let name = rc_host::staged_header(&good);
+    assert is(&name,&good);
+    for i in 0usize..9 {
+        let bad = cert_text::line(b"other/ssl.h\nhost-libs/\nhost-libs//ssl.h\nhost-libs/./ssl.h\nhost-libs/../ssl.h\nhost-libs/a b.h\nhost-libs/a+b.h\nhost-libs/ssl.h/\n/host-libs/ssl.h",i);
+        let made = rc_host::staged_header(&bad);
+        assert bad.len() > 0 && made.len() == 0;
+    }
+}
+
+const PROVIDER_HEADERS: [u8; 68] = b"include/openssl/crypto.h include/openssl/evp.h include/openssl/ssl.h";
+
+// The measurement of the stand-in provider of rc_stand_in_test, whose files
+// have other texts than their paths.
+fn provider_text(name: &[u8], target: usize, qualified: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut files: Vec<u8> = vec_new();
+    let mut text = copy(b"makoto.host-library.headers.v1\n");
+    for i in 0usize..3 {
+        let own = cert_text::word(b"crypto.h evp.h ssl.h",i);
+        let made = rc_base::text_digest(&own);
+        let row = fill(b"\"include/openssl/{}\":\"{}\"",&own,&made,b"");
+        let line = fill(b"include/openssl/{} {}\n",&own,&made,b"");
+        if i > 0 { put(&mut files,b","); }
+        put(&mut files,&row);
+        put(&mut text,&line);
+    }
+    let headers = rc_base::text_digest(&text);
+    let crypto = rc_base::text_digest(b"!<arch>\none");
+    let ssl = rc_base::text_digest(b"!<arch>\nssl");
+    let archives = fill(b"\"lib/libcrypto.a\":\"{}\",\"lib/libssl.a\":\"{}\"",&crypto,&ssl,b"");
+    let shown = rc_target::name_of(target);
+    // The lock, from the options and the pins of the carried files.
+    let option = cert_text::word(b"darwin64 linux-a linux-x",target);
+    let mut lock = fill(b"{\"files\":{{},{}},\"options\":[\"no-shared\",\"{}\"],",&files,&archives,&option);
+    let rest = fill(b"\"schema\":\"makoto.unix-provider.v1\",\"sources\":{\"openssl\":{\"sha256\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\",\"version\":\"3.5.10\"}},\"target\":\"{}\"}",&shown,b"",b"");
+    put(&mut lock,&rest);
+    let file = fill(b"{}/provider.lock",&name,b"",b"");
+    assert staged_is(&file,&lock);
+    let made = rc_base::text_digest(&lock);
+    let path = at(&name);
+    let mut out = fill(b"{\"libraries\":{\"openssl\":{\"archives\":{{}},\"files\":{{}},\"headers\":\"{}\",",&archives,&files,&headers);
+    let place = fill(b"\"location\":\"{}\"}},\"needs\":7,",&path,b"",b"");
+    let last = fill(b"\"provider\":{\"lock\":\"{}\",\"qualified\":{},\"target\":\"{}\"},",&made,&qualified,&shown);
+    put(&mut out,&place);
+    put(&mut out,&last);
+    put(&mut out,b"\"units\":{}}");
+    out
+}
+
+#[test]
+fn a_provider_is_its_lock_and_its_files() uses alloc,env,fs {
+    assert clear();
+    let o = rc_stand_in_test::carried();
+    for target in 0usize..3 {
+        assert rc_stand_in_test::provider(b"own",target,b"one");
+        let place = at(b"own");
+        let named = rc_stand_in_test::naming(b"own",target);
+        // The entry counts among others and without a line end of its own.
+        let later = fill(b"{} sha256:00\n  {}",b"arm64-apple-macos",&named,b"");
+        for i in 0usize..3 {
+            let mut d = cert_value::new();
+            let h = rc_host::empty(&mut d);
+            let mut list = diag::diagnostics();
+            let some = rc_base::either(i == 1,&later,&named);
+            let listing = rc_base::either(i == 2,b"# none\n",&some);
+            assert rc_provider::measure_at(&mut d,h,&place,target,&listing,&o,&mut list) && diag::count(&list) == 0;
+            let flag = rc_base::either(i == 2,b"false",b"true");
+            let want = provider_text(b"own",target,&flag);
+            assert shows(&d,h,&want);
+        }
+        assert gone(b"own");
+    }
+    let names = rc_provider::imports(&o);
+    let bare = src_object::empty();
+    let none = rc_provider::imports(&bare);
+    assert is(&names,b"_qsort _time") && none.len() == 0;
+    let _swept = clear();
+}
+
+// A provider directory that is refused. `file` gets this text, or goes away
+// without one.
+fn no_provider(file: &[u8], text: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs {
+    if !clear() || !rc_stand_in_test::provider(b"own",MACOS_ARM64,b"one") { return false; }
+    let path = src_object::below(b"own",&file);
+    let bits = if is(&text,b"hidden") { 0u32 } else { 0o644u32 };
+    let _gone = gone(&path);
+    if text.len() > 0 && !save(&path,&text,bits) { return false; }
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    let o = rc_stand_in_test::carried();
+    let place = at(b"own");
+    if rc_provider::measure_at(&mut d,h,&place,MACOS_ARM64,b"",&o,&mut list) { return false; }
+    // A refused provider leaves nothing in the measurement.
+    let nothing = measurement(b"",0);
+    shows(&d,h,&nothing) && once_about(&list,&code,&words,b"own")
+}
+
+#[test]
+fn every_fault_of_a_provider_is_refused() uses alloc,env,fs {
+    let outside = b"the static OpenSSL provider in {} holds NAME, which is not one of its files";
+    let names = b"bin\nlib/other.a\ninclude/zlib.h\ninclude/openssl/sub\ninclude/openssl/.a.h\ninclude/openssl/a b.h\ninclude/openssl/a.hpp\ninclude/openssl/.h\ninclude/openssl/a+.h";
+    for i in 0usize..9 {
+        let name = cert_text::line(&names,i);
+        let shown = rc_base::either(i == 0,b"./bin",&name);
+        let words = fill(b"{}{}{}",&outside[0..40],&shown,&outside[44..outside.len()]);
+        // An entry that is a directory is refused by the same words.
+        let file = rc_base::either(i == 3,b"include/openssl/sub/x.h",&name);
+        assert no_provider(&file,b"x",b"C0712",&words);
+    }
+    for i in 0usize..6 {
+        let name = cert_text::word(b"provider.lock lib/libssl.a include/openssl/ssl.h include/openssl/evp.h lib/libcrypto.a include",i);
+        let shown = rc_base::either(i == 0 || i == 5,b"./",b"");
+        let words = fill(b"the static OpenSSL provider in {} lacks {}{}",b"{}",&shown,&name);
+        assert no_provider(&name,b"",b"C0712",&words);
+        // A directory in the place of a file and the other way round.
+        let inner = src_object::below(&name,b"x");
+        let kind = fill(b"the static OpenSSL provider in {} holds {}{}, which is not one of its files",b"{}",&shown,&name);
+        let place = rc_base::either(i == 5,&name,&inner);
+        assert no_provider(&place,b"x",b"C0712",&kind);
+    }
+    assert no_provider(b"lib/libcrypto.a",b"!<arch>",b"C0712",b"lib/libcrypto.a of the static OpenSSL provider in {} is not a static archive");
+    let differs = b"provider.lock in {} differs from the target, the pinned OpenSSL source, the configure options or the files beside it";
+    assert no_provider(b"lib/libcrypto.a",b"!<arch>\ntwo",b"C0712",&differs) && no_provider(b"provider.lock",b"x",b"C0712",&differs);
+    if hidden(b"x") {
+        for i in 0usize..3 {
+            let name = cert_text::word(b"provider.lock lib/libssl.a include/openssl/evp.h",i);
+            let words = fill(b"cannot read {} of the static OpenSSL provider in {}",&name,b"{}",b"");
+            assert no_provider(&name,b"hidden",b"C0711",&words);
+        }
+    }
+    let _swept = clear();
+}
+
+#[test]
+fn a_provider_belongs_to_one_target() uses alloc,env,fs {
+    assert clear();
+    let o = rc_stand_in_test::carried();
+    let place = at(b"own");
+    for target in 0usize..3 {
+        assert rc_stand_in_test::provider(b"own",target,b"one");
+        for other in 0usize..3 {
+            let mut d = cert_value::new();
+            let h = rc_host::empty(&mut d);
+            let mut list = diag::diagnostics();
+            let good = rc_provider::measure_at(&mut d,h,&place,other,b"",&o,&mut list);
+            assert good == (other == target);
+            if good { continue; }
+            let named = rc_target::name_of(target);
+            let wanted = rc_target::name_of(other);
+            let words = fill(b"the static OpenSSL provider in {} is for {}, not for {}",&place,&named,&wanted);
+            assert once(&list,b"C0721",&words);
+        }
+        assert gone(b"own");
+    }
+    // Without the pins no lock can be compared, and without the directory
+    // there is nothing to read.
+    assert rc_stand_in_test::provider(b"own",0,b"one");
+    let unpinned = rc_stand_in_test::carried_but(b"recipe/providers.json");
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    assert !rc_provider::measure_at(&mut d,h,&place,0,b"",&unpinned,&mut list) && once(&list,b"C0710",b"invalid record of the static OpenSSL provider");
+    let nowhere = at(b"nowhere");
+    let mut why = diag::diagnostics();
+    assert !rc_provider::measure_at(&mut d,h,&nowhere,0,b"",&o,&mut why) && once_about(&why,b"C0711",b"cannot read . of the static OpenSSL provider in {}",b"nowhere");
+    let _swept = clear();
+}
+
+// check.sh runs the tests with MAKOTO_UNIX_CRYPTO naming this directory.
+const NAMED: [u8; 11] = b"unix-crypto";
+
+#[test]
+fn the_environment_names_the_provider() uses alloc,env,fs {
+    let target = rc_target::native();
+    if target > LINUX_X86_64 { return; }
+    let mut given: Vec<u8> = vec_new();
+    let place = at(&NAMED);
+    assert host::variable(b"MAKOTO_UNIX_CRYPTO",&mut given) && is(&given,&place);
+    assert both();
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    let name = rc_target::name_of(target);
+    let words = fill(b"TLS and cryptography need a static OpenSSL here: set MAKOTO_UNIX_CRYPTO to the absolute path of a provider provisioned for {}",&name,b"",b"");
+    assert !rc_provider::measure(&mut d,h,&o,&mut list) && once(&list,b"C0721",&words);
+    assert rc_stand_in_test::provider(&NAMED,target,b"one");
+    let mut none = diag::diagnostics();
+    assert rc_provider::measure(&mut d,h,&o,&mut none) && diag::count(&none) == 0;
+    // The carried list names no provider.
+    let want = provider_text(&NAMED,target,b"false");
+    assert shows(&d,h,&want);
+    let installed = measured(&mut d,3);
+    let mut why = diag::diagnostics();
+    assert !rc_provider::measure(&mut d,installed,&o,&mut why) && once(&why,b"C0712",b"the static OpenSSL provider cannot extend a measurement that holds another library");
+    let _swept = clear();
+}
+
+fn admits(d: &Doc, h: usize, target: usize, release: bool, expected: usize) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let kind = rc_provider::admitted(&d,h,target,release,b"not this one",&mut list);
+    if expected == rc_provider::REFUSED { return kind == expected && once(&list,b"C0712",b"not this one"); }
+    kind == expected && diag::count(&list) == 0
+}
+
+#[test]
+fn only_the_runtime_or_the_provider_extends_a_recipe() uses alloc,env,fs {
+    assert both() && rc_stand_in_test::provider(b"own",LINUX_ARM64,b"one");
+    let mut d = cert_value::new();
+    let runtime = measured(&mut d,1);
+    assert admits(&d,runtime,LINUX_ARM64,true,rc_provider::EMBEDDED) && admits(&d,runtime,MACOS_ARM64,false,rc_provider::EMBEDDED);
+    // Without a provider nothing but the runtime passes, needed or linked.
+    let none = measured(&mut d,0);
+    let installed = measured(&mut d,3);
+    let linked = rc_stand_in_test::copied(&mut d,installed);
+    rc_stand_in_test::set_needs(&mut d,linked,1);
+    let claimed = measured(&mut d,1);
+    rc_stand_in_test::set_needs(&mut d,claimed,3);
+    for i in 0usize..4 {
+        let h = if i == 0 { none } else if i == 1 { installed } else if i == 2 { linked } else { claimed };
+        assert admits(&d,h,LINUX_ARM64,false,rc_provider::REFUSED) && admits(&d,h,LINUX_ARM64,true,rc_provider::REFUSED);
+    }
+    let list = rc_stand_in_test::naming(b"own",LINUX_ARM64);
+    let h = rc_stand_in_test::provided(&mut d,b"own",LINUX_ARM64,&list,7);
+    assert admits(&d,h,LINUX_ARM64,true,rc_provider::PROVIDED) && admits(&d,h,LINUX_ARM64,false,rc_provider::PROVIDED);
+    assert admits(&d,h,LINUX_X86_64,false,rc_provider::REFUSED);
+    // Another library beside it or in its place, and needs that it does not
+    // supply.
+    let beside = rc_stand_in_test::copied(&mut d,h);
+    let own = find(&d,find(&d,h,b"libraries"),b"openssl");
+    let other = rc_stand_in_test::copied(&mut d,own);
+    let to = find(&d,beside,b"libraries");
+    cert_value::member(&mut d,to,b"blst",other);
+    let instead_of = rc_stand_in_test::copied(&mut d,beside);
+    let from = find(&d,instead_of,b"libraries");
+    rc_stand_in_test::drop_member(&mut d,from,b"openssl");
+    let signing = rc_stand_in_test::copied(&mut d,h);
+    rc_stand_in_test::set_needs(&mut d,signing,15);
+    let unused = rc_stand_in_test::copied(&mut d,h);
+    rc_stand_in_test::set_needs(&mut d,unused,1);
+    for i in 0usize..4 {
+        let x = if i == 0 { beside } else if i == 1 { instead_of } else if i == 2 { signing } else { unused };
+        assert admits(&d,x,LINUX_ARM64,false,rc_provider::REFUSED);
+    }
+    let _swept = clear();
+}

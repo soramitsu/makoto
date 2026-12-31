@@ -1,0 +1,514 @@
+// The inputs of a build with the host runtime beyond the recipe's own: the
+// libraries it links and the headers that the runtime's units read.
+//
+// A library is identified by the digests of its headers and archives. The
+// directory that supplied them is kept for display and never enters an
+// identity. A build copies the measured files into its stage, checks each
+// copy and uses only the copies.
+//
+// A measurement is a table in a Doc:
+//   needs      integer, see cmd_needs
+//   libraries  NAME -> {location, headers, files, archives}, where `files`
+//              and `archives` go from a path below the location to a digest
+//   units      UNIT -> {files, logical, staged}: the headers one unit reads,
+//              by the path the compiler reports, by a name that does not
+//              depend on the host, and the staged copies of library headers
+//   provider   {target, lock, qualified} when OpenSSL is the static provider
+//   windows    {headers, services} on Windows, whose programs read only
+//              headers that the toolchain carries, see rc_windows
+use cert_text::List;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use rc_base::member;
+use diag::Diagnostics;
+use rc_base::BUILD;
+use rc_base::fail;
+use rc_base::is;
+use src_object::Object;
+
+const REQUIRED_OPENSSL: [u8; 59] = b"include/openssl/ssl.h include/openssl/evp.h lib/libcrypto.a";
+const REQUIRED_BLST: [u8; 47] = b"include/blst.h include/blst_aux.h lib/libblst.a";
+// The only installed OpenSSL that a checked build uses, and where blst is
+// looked for when MAKOTO_BLST_PREFIX does not name it.
+const OPENSSL_ROOT: [u8; 27] = b"/opt/homebrew/opt/openssl@3";
+const BLST_ROOTS: [u8; 33] = b"/opt/homebrew/opt/blst /usr/local";
+const NOT_STAGED: [u8; 37] = b"could not stage a host runtime source";
+const NOT_MEASURED: [u8; 82] = b"the checked host build needs a host library that was not measured for this command";
+
+fn has(needs: u64, bit: u64) -> bool { needs & bit != 0 }
+
+pub fn covers(all: u64, part: u64) -> bool { all & part == part }
+
+pub fn empty(d: &mut Doc) -> usize uses alloc {
+    let h = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,h,b"needs",0);
+    cert_value::put_table(&mut d,h,b"libraries");
+    cert_value::put_table(&mut d,h,b"units");
+    h
+}
+
+pub fn needs(d: &Doc, h: usize) -> u64 { cert_value::value(&d,find(&d,h,b"needs")) as u64 }
+
+fn set_needs(d: &mut Doc, h: usize, all: u64) uses alloc {
+    let made = cert_value::integer(&mut d,all as i64);
+    cert_value::set(&mut d,h,b"needs",made);
+}
+
+// Whether the static provider supplies what is needed beyond the runtime.
+pub fn within_provider(all: u64) -> bool {
+    has(all,rc_target::RUNTIME) && has(all,rc_target::TLS | rc_target::CRYPTO) && !has(all,rc_target::BLS)
+}
+
+// The archives of a library that a build with these needs links, separated
+// by spaces. Nothing when it does not use the library.
+fn archives(name: &[u8], all: u64) -> Vec<u8> uses alloc {
+    if is(&name,b"openssl") {
+        if has(all,rc_target::TLS) { return cert_text::copy(b"lib/libcrypto.a lib/libssl.a"); }
+        if has(all,rc_target::CRYPTO) { return cert_text::copy(b"lib/libcrypto.a"); }
+    } else if has(all,rc_target::BLS) { return cert_text::copy(b"lib/libblst.a"); }
+    cert_text::copy(b"")
+}
+
+// The staged archives in link order: libssl before the libcrypto it calls.
+pub fn linked(all: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if has(all,rc_target::TLS) { put(&mut out,b"host-libs/openssl/lib/libssl.a "); }
+    if has(all,rc_target::TLS | rc_target::CRYPTO) { put(&mut out,b"host-libs/openssl/lib/libcrypto.a "); }
+    if has(all,rc_target::BLS) { put(&mut out,b"host-libs/blst/lib/libblst.a"); }
+    out
+}
+
+// A name that cannot be confused in an inventory or leave a stage.
+fn plain(name: &[u8]) -> bool {
+    if name.len() == 0 || name[0] == 46 { return false; }
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if !cert_text::is_letter(b) && !cert_text::is_digit(b) && b != 46 && b != 95 && b != 45 { return false; }
+    }
+    true
+}
+
+// The digest of the headers of a library, by path.
+pub fn headers_digest(d: &Doc, files: usize) -> Vec<u8> uses alloc {
+    let mut text = cert_text::copy(b"makoto.host-library.headers.v1\n");
+    put_rows(&mut text,&d,files);
+    rc_base::text_digest(&text)
+}
+
+// `PATH DIGEST` for each member in the order of paths.
+fn put_rows(out: &mut Vec<u8>, d: &Doc, files: usize) uses alloc {
+    let rows = cert_value::members(&d,files);
+    for i in 0usize..rows.len() {
+        let path = cert_value::key(&d,rows[i]);
+        let made = cert_value::text(&d,rows[i]);
+        let line = fill(b"{} {}\n",&path,&made,b"");
+        put(&mut out,&line);
+    }
+}
+
+fn reason(words: &[u8], name: &[u8], code: i64) -> Vec<u8> uses alloc,env {
+    let what = host::message(code);
+    fill(&words,&name,&what,b"")
+}
+
+// Every file below root/directory with its digest. The answer says why it
+// failed and is empty after success.
+fn header_tree(d: &mut Doc, files: usize, root: &[u8], directory: &[u8], depth: usize) -> Vec<u8> uses alloc,env,fs decreases depth {
+    let whole = src_object::below(&root,&directory);
+    let names = match std::directory::names(&whole,1048576) {
+        Ok(list) => list,
+        Err(code) => { return reason(b"cannot list {}: {}",&directory,code); },
+    };
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let name = cert_text::copy(&names[i]);
+        i += 1;
+        if !plain(&name) || depth == 0 {
+            let mut shown: Vec<u8> = vec_new();
+            cert_text::put_escaped(&mut shown,&name);
+            return fill(b"{} holds an entry with an unexpected name ({})",&directory,&shown,b"");
+        }
+        let path = src_object::below(&directory,&name);
+        let full = src_object::below(&root,&path);
+        let kind = match host::look(&full,true) { Ok(f) => f.kind, Err(code) => { return reason(b"cannot inspect {}: {}",&path,code); }, };
+        if kind == host::DIRECTORY {
+            let inner = header_tree(&mut d,files,&root,&path,depth-1);
+            if inner.len() > 0 { return inner; }
+        } else if kind == host::REGULAR {
+            let made = rc_base::tool_digest(&full);
+            if made.len() == 0 { return fill(b"cannot read {}",&path,b"",b""); }
+            cert_value::put_text(&mut d,files,&path,&made);
+        } else { return fill(b"{} is neither a file nor a directory",&path,b"",b""); }
+    }
+    cert_text::copy(b"")
+}
+
+// The first of some directories that holds every required file.
+fn chosen(roots: &[u8], required: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut i = 0usize;
+    while true {
+        let root = cert_text::line(&roots,i);
+        if root.len() == 0 { break; }
+        let mut all = true;
+        for k in 0usize..3 {
+            let file = cert_text::word(&required,k);
+            let path = src_object::below(&root,&file);
+            let there = match host::look(&path,true) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, };
+            if !there { all = false; }
+        }
+        if all { return root; }
+        i += 1;
+    }
+    cert_text::copy(b"")
+}
+
+// Replace each separator of a list by a comma.
+fn commas(list: &[u8], mark: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..list.len() { if list[i] == mark { put(&mut out,b", "); } else { byte(&mut out,list[i]); } }
+    out
+}
+
+// The directories where a library may be, one on each line.
+fn roots(name: &[u8]) -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    if is(&name,b"openssl") { put(&mut out,&OPENSSL_ROOT); return out; }
+    if host::variable(b"MAKOTO_BLST_PREFIX",&mut out) { return out; }
+    let first = cert_text::word(&BLST_ROOTS,0);
+    let second = cert_text::word(&BLST_ROOTS,1);
+    fill(b"{}\n{}",&first,&second,b"")
+}
+
+// Find an installed library and measure its headers. NONE after a refusal.
+fn locate(d: &mut Doc, name: &[u8], list: &mut Diagnostics) -> usize uses alloc,env,fs {
+    let openssl = is(&name,b"openssl");
+    let required = rc_base::either(openssl,&REQUIRED_OPENSSL,&REQUIRED_BLST);
+    let places = roots(&name);
+    let found = chosen(&places,&required);
+    if found.len() == 0 {
+        let files = commas(&required,32);
+        let searched = commas(&places,10);
+        let words = fill(b"the checked host build needs the {} headers and static archive ({}), found in none of: {}",&name,&files,&searched);
+        fail(&mut list,&BUILD,&words);
+        if !openssl { diag::note(&mut list,b"MAKOTO_BLST_PREFIX names the blst prefix"); }
+        return NONE;
+    }
+    let location = match host::canonical(&found) {
+        Ok(path) => path,
+        Err(code) => { let words = reason(b"cannot locate {}: {}",&found,code); fail(&mut list,&BUILD,&words); return NONE; },
+    };
+    let l = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,l,b"location",&location);
+    let files = cert_value::put_table(&mut d,l,b"files");
+    let mut why: Vec<u8> = vec_new();
+    if openssl {
+        let problem = header_tree(&mut d,files,&location,b"include/openssl",rc_base::DEPTH);
+        put(&mut why,&problem);
+    } else {
+        for k in 0usize..2 {
+            let path = cert_text::word(&REQUIRED_BLST,k);
+            let full = src_object::below(&location,&path);
+            let made = rc_base::tool_digest(&full);
+            if made.len() == 0 && why.len() == 0 { let words = fill(b"cannot read {}",&path,b"",b""); put(&mut why,&words); }
+            cert_value::put_text(&mut d,files,&path,&made);
+        }
+    }
+    if why.len() > 0 {
+        let words = fill(b"cannot measure the {} library in {}: {}",&name,&location,&why);
+        fail(&mut list,&BUILD,&words);
+        return NONE;
+    }
+    let made = headers_digest(&d,files);
+    cert_value::put_text(&mut d,l,b"headers",&made);
+    cert_value::put_table(&mut d,l,b"archives");
+    l
+}
+
+// Measure the installed libraries that `more` needs. What is measured
+// already is kept and never read again.
+pub fn extend(d: &mut Doc, h: usize, more: u64, list: &mut Diagnostics) -> bool uses alloc,env,fs {
+    let all = needs(&d,h) | more;
+    for k in 0usize..2 {
+        let name = rc_base::either(k == 0,b"openssl",b"blst");
+        let wanted = archives(&name,all);
+        if wanted.len() == 0 { continue; }
+        let libraries = find(&d,h,b"libraries");
+        let mut l = find(&d,libraries,&name);
+        if l == NONE {
+            l = locate(&mut d,&name,&mut list);
+            if l == NONE { return false; }
+            cert_value::member(&mut d,libraries,&name,l);
+        }
+        let linked = find(&d,l,b"archives");
+        for i in 0usize..2 {
+            let path = cert_text::word(&wanted,i);
+            if path.len() == 0 || find(&d,linked,&path) != NONE { continue; }
+            let location = member(&d,l,b"location");
+            let full = src_object::below(&location,&path);
+            let made = rc_base::tool_digest(&full);
+            if made.len() == 0 {
+                let words = fill(b"the checked host build needs {} of the {} library in {}, and it cannot be read",&path,&name,&location);
+                return fail(&mut list,&BUILD,&words);
+            }
+            cert_value::put_text(&mut d,linked,&path,&made);
+        }
+    }
+    set_needs(&mut d,h,all);
+    true
+}
+
+// The part of a measurement that a build with these needs uses, so that its
+// identity does not depend on what else was measured. NONE when a needed
+// library was not measured.
+pub fn restricted(d: &mut Doc, h: usize, part: u64, target: usize) -> usize uses alloc {
+    if !covers(needs(&d,h),part) { return NONE; }
+    let windows = find(&d,h,b"windows");
+    if windows != NONE {
+        if !has(part,rc_target::RUNTIME) { return empty(&mut d); }
+        let mut own = copied(&mut d,h);
+        if part == rc_target::RUNTIME {
+            // The services alone, without a provider measured for others.
+            own = empty(&mut d);
+            let headers = member(&d,windows,b"services");
+            let table = cert_value::put_table(&mut d,own,b"windows");
+            cert_value::put_text(&mut d,table,b"headers",&headers);
+            cert_value::put_text(&mut d,table,b"services",&headers);
+        }
+        set_needs(&mut d,own,part);
+        return own;
+    }
+    let out = empty(&mut d);
+    set_needs(&mut d,out,part);
+    let from = cert_value::members(&d,find(&d,h,b"libraries"));
+    let mut any = false;
+    for i in 0usize..from.len() {
+        let name = cert_value::key(&d,from[i]);
+        let wanted = archives(&name,part);
+        if wanted.len() == 0 { continue; }
+        any = true;
+        let l = copied(&mut d,from[i]);
+        let to = find(&d,out,b"libraries");
+        cert_value::member(&mut d,to,&name,l);
+        let all = cert_value::members(&d,find(&d,l,b"archives"));
+        for k in 0usize..all.len() {
+            let path = cert_value::key(&d,all[k]);
+            let kept = match cert_text::word_index(&wanted,&path) { Some(_) => true, None => false, };
+            if !kept { let parent = find(&d,l,b"archives"); cert_value::remove(&mut d,parent,all[k]); }
+        }
+    }
+    let units = rc_units::reachable(part,target);
+    for i in 0usize..units.len() {
+        let name = rc_units::name(units[i],target);
+        let u = find(&d,find(&d,h,b"units"),&name);
+        if u == NONE { continue; }
+        let made = copied(&mut d,u);
+        let to = find(&d,out,b"units");
+        cert_value::member(&mut d,to,&name,made);
+    }
+    // A build that links no library is the same with or without a provider.
+    let provider = find(&d,h,b"provider");
+    if any && provider != NONE { let made = copied(&mut d,provider); cert_value::member(&mut d,out,b"provider",made); }
+    out
+}
+
+// A copy of a value within one Doc.
+fn copied(d: &mut Doc, n: usize) -> usize uses alloc {
+    let mut other = cert_value::new();
+    let from = cert_value::graft(&mut other,&d,n);
+    cert_value::graft(&mut d,&other,from)
+}
+
+pub fn binds_runtime(d: &Doc, h: usize, target: usize) -> bool uses alloc {
+    if find(&d,h,b"windows") != NONE { return true; }
+    let units = rc_units::reachable(needs(&d,h),target);
+    let table = find(&d,h,b"units");
+    for i in 0usize..units.len() { let name = rc_units::name(units[i],target); if find(&d,table,&name) == NONE { return false; } }
+    true
+}
+
+// The digest of what the runtime's units read, or nothing when no unit is
+// needed or one is not inventoried. Each unit has its own list.
+pub fn runtime_headers(d: &Doc, h: usize, target: usize) -> Vec<u8> uses alloc {
+    let windows = find(&d,h,b"windows");
+    if windows != NONE { return member(&d,windows,b"headers"); }
+    let units = rc_units::reachable(needs(&d,h),target);
+    if units.len() == 0 { return cert_text::copy(b""); }
+    let mut text = cert_text::copy(b"makoto.host-runtime.headers.v1\n");
+    let table = find(&d,h,b"units");
+    for i in 0usize..units.len() {
+        let name = rc_units::name(units[i],target);
+        let u = find(&d,table,&name);
+        if u == NONE { return cert_text::copy(b""); }
+        let head = fill(b"unit {}\n",&name,b"",b"");
+        put(&mut text,&head);
+        let staged = cert_value::members(&d,find(&d,u,b"staged"));
+        for k in 0usize..staged.len() { let path = cert_value::key(&d,staged[k]); let line = fill(b"library {}\n",&path,b"",b""); put(&mut text,&line); }
+        put_rows(&mut text,&d,find(&d,u,b"logical"));
+    }
+    rc_base::text_digest(&text)
+}
+
+// One name has one content: a header that two units read with different
+// bytes changed while the runtime was inventoried.
+pub fn consistent(d: &Doc, h: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut seen = cert_value::new();
+    let all = cert_value::table(&mut seen);
+    let units = cert_value::members(&d,find(&d,h,b"units"));
+    for i in 0usize..units.len() {
+        let rows = cert_value::members(&d,find(&d,units[i],b"logical"));
+        for k in 0usize..rows.len() {
+            let name = cert_value::key(&d,rows[k]);
+            let made = cert_value::text(&d,rows[k]);
+            let was = find(&seen,all,&name);
+            if was == NONE { cert_value::put_text(&mut seen,all,&name,&made); continue; }
+            if !cert_value::text_is(&seen,was,&made) {
+                let words = fill(b"{}, a header of the host runtime, changed while the runtime was inventoried",&name,b"",b"");
+                return fail(&mut list,&BUILD,&words);
+            }
+        }
+    }
+    true
+}
+
+// The runtime inputs that a build links, component to digest: the runtime's
+// own sources and each library.
+pub fn components(d: &Doc, h: usize, carried: &Object, target: usize, out: &mut Doc, table: usize) uses alloc {
+    if !has(needs(&d,h),rc_target::RUNTIME) { return; }
+    rc_units::components(&mut out,table,&carried,target);
+    let provider = find(&d,h,b"provider");
+    if provider != NONE { let lock = member(&d,provider,b"lock"); cert_value::put_text(&mut out,table,b"unix-static-crypto/1",&lock); }
+    let all = cert_value::members(&d,find(&d,h,b"libraries"));
+    for i in 0usize..all.len() {
+        let name = cert_value::key(&d,all[i]);
+        if provider != NONE && is(&name,b"openssl") { continue; }
+        let headers = member(&d,all[i],b"headers");
+        // The lock of a Windows provider names every file already.
+        if find(&d,h,b"windows") != NONE { cert_value::put_text(&mut out,table,&name,&headers); continue; }
+        let mut text = fill(b"makoto.runtime-component.v1\n{}\nheaders {}\n",&name,&headers,b"");
+        put_rows(&mut text,&d,find(&d,all[i],b"archives"));
+        let made = rc_base::text_digest(&text);
+        cert_value::put_text(&mut out,table,&name,&made);
+    }
+}
+
+// Copy measured files of a library into stage/host-libs/NAME. Each copy is a
+// new file, so two names that differ only in case cannot replace each other.
+fn copy_files(d: &Doc, l: usize, name: &[u8], files: usize, wanted: &[u8], stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let location = member(&d,l,b"location");
+    let own = fill(b"host-libs/{}",&name,b"",b"");
+    let to = src_object::below(&stage,&own);
+    let rows = cert_value::members(&d,files);
+    for i in 0usize..rows.len() {
+        let path = cert_value::key(&d,rows[i]);
+        let chosen = wanted.len() == 0 || match cert_text::word_index(&wanted,&path) { Some(_) => true, None => false, };
+        if !chosen { continue; }
+        let full = src_object::below(&location,&path);
+        let bytes = match std::fs::read(&full,2147483648) {
+            Ok(data) => data,
+            Err(_) => {
+                let words = fill(b"{} of the {} library is no longer readable in {}",&path,&name,&location);
+                return fail(&mut list,&BUILD,&words);
+            },
+        };
+        let made = rc_base::text_digest(&bytes);
+        if !cert_value::text_is(&d,rows[i],&made) {
+            let words = fill(b"{} of the {} library in {} changed after it was measured",&path,&name,&location);
+            return fail(&mut list,&BUILD,&words);
+        }
+        let copy = src_object::below(&to,&path);
+        let directory = rc_base::parent(&copy);
+        let ready = host::create_directories(&directory);
+        let rc = if ready < 0 { ready } else { host::write_new(&copy,&bytes,0o666) };
+        if rc == -17 {
+            let words = fill(b"{} of the {} library has the name of another staged file in the build stage",&path,&name,b"");
+            return fail(&mut list,&BUILD,&words);
+        }
+        if rc < 0 { return fail(&mut list,&rc_base::IO,b"could not stage a host library"); }
+    }
+    true
+}
+
+// Stage the archives that a build with these needs links.
+pub fn stage_archives(d: &Doc, h: usize, part: u64, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    if !covers(needs(&d,h),part) { return fail(&mut list,&BUILD,&NOT_MEASURED); }
+    let all = cert_value::members(&d,find(&d,h,b"libraries"));
+    for i in 0usize..all.len() {
+        let name = cert_value::key(&d,all[i]);
+        let wanted = archives(&name,part);
+        if wanted.len() == 0 { continue; }
+        if !copy_files(&d,all[i],&name,find(&d,all[i],b"archives"),&wanted,&stage,&mut list) { return false; }
+    }
+    true
+}
+
+// Stage the headers of the libraries that one unit is compiled against.
+pub fn stage_headers(d: &Doc, h: usize, unit: usize, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let names = rc_units::includes(unit);
+    for i in 0usize..2 {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { continue; }
+        let l = find(&d,find(&d,h,b"libraries"),&name);
+        if l == NONE { return fail(&mut list,&BUILD,&NOT_MEASURED); }
+        if !copy_files(&d,l,&name,find(&d,l,b"files"),b"",&stage,&mut list) { return false; }
+    }
+    true
+}
+
+// The name of a staged library header in a unit's dependency report, or
+// nothing. A unit's directory holds nothing else below host-libs.
+pub fn staged_header(path: &[u8]) -> Vec<u8> uses alloc {
+    if !rc_base::starts(&path,b"host-libs/") { return cert_text::copy(b""); }
+    let mut start = 0usize;
+    for i in 0usize..path.len()+1 {
+        if i < path.len() && path[i] != 47 { continue; }
+        let part = cert_text::copy(&path[start..i]);
+        if part.len() == 0 || is(&part,b".") || is(&part,b"..") { return cert_text::copy(b""); }
+        for k in 0usize..part.len() {
+            let b = part[k];
+            if !cert_text::is_letter(b) && !cert_text::is_digit(b) && b != 46 && b != 95 && b != 45 { return cert_text::copy(b""); }
+        }
+        start = i+1;
+    }
+    cert_text::copy(&path)
+}
+
+// Write a unit's source, the runtime's headers and the library headers into
+// a new directory.
+pub fn stage_unit(d: &Doc, h: usize, unit: usize, carried: &Object, target: usize, directory: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let source = rc_units::source(unit,target);
+    let mut names = rc_units::headers(unit,target);
+    if names.len() > 0 { byte(&mut names,32); }
+    put(&mut names,&source);
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let text = rc_units::text(&carried,&name);
+        let path = src_object::below(&directory,&name);
+        if text.len() == 0 { return fail(&mut list,&rc_base::IO,&NOT_STAGED); }
+        if !rc_base::write(&path,&text,&NOT_STAGED,&mut list) { return false; }
+        i += 1;
+    }
+    stage_headers(&d,h,unit,&directory,&mut list)
+}
+
+// Whether a path is one of the runtime's own headers beside a unit.
+pub fn own_header(path: &[u8], unit: usize, target: usize) -> bool uses alloc {
+    let names = rc_units::headers(unit,target);
+    match cert_text::word_index(&names,&path) { Some(_) => true, None => false, }
+}
+
+// The units of a graph with these needs that are not inventoried yet.
+pub fn missing(d: &Doc, h: usize, part: u64, target: usize) -> Vec<usize> uses alloc {
+    let units = rc_units::reachable(part,target);
+    let table = find(&d,h,b"units");
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..units.len() { let name = rc_units::name(units[i],target); if find(&d,table,&name) == NONE { cert_text::cell(&mut out,units[i]); } }
+    out
+}

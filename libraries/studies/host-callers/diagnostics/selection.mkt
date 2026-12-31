@@ -1,0 +1,305 @@
+// Modules: keyed_lookup state_rows_query?
+// Search bits and packed row selection against positions, byte comparisons
+// and JSON text formed here. The client also writes the selected rows.
+use keyed_lookup::Requests;
+
+#[derive(Copy)]
+struct Counts {
+    rows: usize,
+    batches: usize,
+    singles: usize,
+}
+
+// One leading 1 per octet, followed by its bits from high to low. The zero
+// byte between table and key is itself a complete group.
+fn expected_bit(table: &[u8], key: &[u8], bit: usize) -> bool {
+    let group: usize = bit / 9;
+    if group > table.len() + key.len() { return false; }
+    let place: usize = bit % 9;
+    if place == 0 { return true; }
+    let mut byte: u8 = 0;
+    if group < table.len() { byte = table[group]; }
+    if group > table.len() { byte = key[group - table.len() - 1]; }
+    let mut shift: usize = 8 - place;
+    while shift > 0
+        decreases shift
+    {
+        byte = byte / 2;
+        shift -= 1;
+    }
+    return byte % 2 == 1;
+}
+
+fn bits() uses io {
+    let mut table: [u8; 256] = [0; 256];
+    let mut key: [u8; 256] = [0; 256];
+    for i in 0usize..256 {
+        table[i] = i as u8;
+        key[i] = (255 - i) as u8;
+    }
+    let tables: [usize; 5] = [0, 1, 0, 1, 256];
+    let keys: [usize; 5] = [0, 0, 1, 1, 256];
+    let mut n: usize = 0;
+    for k in 0usize..5 {
+        let tn: usize = tables[k];
+        let kn: usize = keys[k];
+        // Each slice holds one more byte than it declares, if it can.
+        let mut ts: usize = tn + 1;
+        if ts > 256 { ts = 256; }
+        let mut ks: usize = kn + 1;
+        if ks > 256 { ks = 256; }
+        let total: usize = 9 * (tn + 1 + kn) + 9;
+        for bit in 0..total {
+            let answer: bool = keyed_lookup::trial_right(&table[0..ts], tn, &key[0..ks], kn, bit as u32);
+            trial::check(answer == expected_bit(&table[0..tn], &key[0..kn], bit), b"keyed_lookup::right", &mut n);
+        }
+        let last: bool = keyed_lookup::trial_right(&table[0..ts], tn, &key[0..ks], kn, 4294967295);
+        trial::check(!last, b"keyed_lookup::right", &mut n);
+    }
+    trial::matched(b"keyed_lookup::right", n);
+}
+
+// Compare the table first, then the unmodified binary key.
+fn before(a: &[u8], b: &[u8]) -> i32 {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len()
+        decreases a.len() - i
+    {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+        i += 1;
+    }
+    if a.len() < b.len() { return -1; }
+    if a.len() > b.len() { return 1; }
+    return 0;
+}
+
+fn table_name(text: &[u8]) -> bool {
+    if text.len() < 1 || text.len() > 256 { return false; }
+    for i in 0usize..text.len() {
+        let c: u8 = text[i];
+        let letter: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if !letter && !(c >= 48 && c <= 57) && c != 46 && c != 95 { return false; }
+    }
+    return true;
+}
+
+// Decode every window with checked positions, then write the fixed JSON.
+// Return false for a selection that the library must refuse.
+fn model(data: &[u8], used: usize, mids: &[usize], ends: &[usize], n: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if used > data.len() || n < 1 || n > 32 || n > mids.len() { return false; }
+    trial::append(&mut out, b"{\"rows\":[");
+    let mut at: usize = 0;
+    let mut start: usize = 0;
+    let mut middle: usize = 0;
+    for i in 0..n {
+        let mid: usize = mids[i];
+        let end: usize = ends[i];
+        if at > mid || mid > end || end > used { return false; }
+        if end - mid > 4096 || !table_name(&data[at..mid]) { return false; }
+        if i > 0 {
+            let first: i32 = before(&data[start..middle], &data[at..mid]);
+            if first > 0 || (first == 0 && before(&data[middle..at], &data[mid..end]) >= 0) { return false; }
+            trial::append(&mut out, b",");
+        }
+        trial::append(&mut out, b"{\"table\":\"");
+        trial::append(&mut out, &data[at..mid]);
+        trial::append(&mut out, b"\",\"key_hex\":\"");
+        let room: bool = vec_try_reserve(&mut out, 2 * (end - mid));
+        assert room;
+        for k in mid..end {
+            vec_push(&mut out, trial::digit(data[k] / 16));
+            vec_push(&mut out, trial::digit(data[k] % 16));
+        }
+        trial::append(&mut out, b"\"}");
+        start = at;
+        middle = mid;
+        at = end;
+    }
+    trial::append(&mut out, b"]}");
+    return at == used;
+}
+
+// With state_rows_query
+fn single(table: &[u8], tn: usize, key: &[u8], kn: usize, some: bool, want: &[u8], capacity: usize, n: &mut Counts) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    trial::fill(&mut out, capacity, 0xa5);
+    let mut good: bool = false;
+    match state_rows_query::selection(&table, tn, &key, kn, &mut out) {
+        Some(size) => { good = some && size == want.len(); }
+        None => { good = !some; }
+    }
+    if some { good = good && trial::starts(&out, &want, 0xa5); }
+    else { good = good && trial::starts(&out, b"", 0xa5); }
+    trial::agree(good, b"state_rows_query::selection", n.singles);
+    n.singles += 1;
+}
+
+fn batch(data: &[u8], used: usize, request: &Requests, some: bool, want: &[u8], capacity: usize, n: &mut Counts) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    trial::fill(&mut out, capacity, 0xa5);
+    let fits: bool = some && want.len() <= capacity && want.len() <= 65536;
+    let mut good: bool = false;
+    match state_rows_query::selection_batch(&data, used, &request, &mut out) {
+        Some(size) => { good = fits && size == want.len(); }
+        None => { good = !fits; }
+    }
+    if fits { good = good && trial::starts(&out, &want, 0xa5); }
+    else { good = good && trial::starts(&out, b"", 0xa5); }
+    trial::agree(good, b"state_rows_query::selection_batch", n.batches);
+    n.batches += 1;
+    // Compare both entry points against the same JSON, including the exact
+    // limit and the original bytes on refusal.
+    if request.count == 1 {
+        let mid: usize = request.table_ends[0];
+        assert request.key_ends[0] == used;
+        single(&data[0..mid], mid, &data[mid..used], used - mid, some && want.len() <= capacity, &want, capacity, &mut n);
+    }
+}
+// End
+
+fn check(data: &[u8], used: usize, mids: &[usize], ends: &[usize], count: usize, n: &mut Counts) uses io, alloc {
+    let mut request: Requests = Requests { count: count, table_ends: [0usize; 32], key_ends: [0usize; 32] };
+    for i in 0usize..mids.len() {
+        request.table_ends[i] = mids[i];
+        request.key_ends[i] = ends[i];
+    }
+    let mut want: Vec<u8> = vec_new();
+    let some: bool = model(&data, used, &mids, &ends, count, &mut want);
+    let answer: bool = keyed_lookup::valid_requests(&data, used, &request);
+    trial::agree(answer == some, b"keyed_lookup::valid_requests", n.rows);
+    n.rows += 1;
+    // With state_rows_query
+    // Exercise refusal without modifying a single byte, then exact capacity
+    // and a larger buffer with an unwritten suffix.
+    if some {
+        batch(&data, used, &request, true, &want, want.len() - 1, &mut n);
+        batch(&data, used, &request, true, &want, want.len(), &mut n);
+        batch(&data, used, &request, true, &want, want.len() + 5, &mut n);
+    } else {
+        batch(&data, used, &request, false, b"", 128, &mut n);
+    }
+    // End
+}
+
+fn rows(n: &mut Counts) uses io, alloc {
+    for b in 0usize..256 {
+        // Exercise the alphabet independently of the cross-row order test.
+        let one: [u8; 1] = [b as u8];
+        let single: [usize; 1] = [1];
+        check(&one, 1, &single, &single, 1, &mut n);
+        let two: [u8; 4] = [97, 0, b as u8, 255];
+        let mids: [usize; 2] = [1, 3];
+        let ends: [usize; 2] = [2, 4];
+        check(&two, 4, &mids, &ends, 2, &mut n);
+    }
+    let extents: [usize; 7] = [0, 1, 2, 3, 4, 5, 18446744073709551615];
+    for i in 0usize..7 {
+        for j in 0usize..7 {
+            let mids: [usize; 2] = [1, extents[i]];
+            let ends: [usize; 2] = [2, extents[j]];
+            check(b"a\x00b\xff", 4, &mids, &ends, 2, &mut n);
+        }
+    }
+    let mut mids: [usize; 32] = [0; 32];
+    let mut ends: [usize; 32] = [0; 32];
+    let mut packed: [u8; 64] = [0; 64];
+    for i in 0usize..32 {
+        mids[i] = 2 * i + 1;
+        ends[i] = 2 * i + 2;
+        packed[2 * i] = 97;
+        packed[2 * i + 1] = i as u8;
+    }
+    let counts: [usize; 7] = [0, 1, 2, 31, 32, 33, 18446744073709551615];
+    for i in 0usize..7 {
+        let mut used: usize = 64;
+        if counts[i] < 32 { used = 2 * counts[i]; }
+        check(&packed, used, &mids, &ends, counts[i], &mut n);
+    }
+    let two_mids: [usize; 2] = [1, 3];
+    let two_ends: [usize; 2] = [2, 4];
+    for i in 0usize..7 { check(b"a\x00b\xff", extents[i], &two_mids, &two_ends, 2, &mut n); }
+    check(b"a\x01a\x01", 4, &two_mids, &two_ends, 2, &mut n);
+    check(b"a\x02a\x01", 4, &two_mids, &two_ends, 2, &mut n);
+    check(b"a\x01a\x02", 4, &two_mids, &two_ends, 2, &mut n);
+    check(b"b\x00a\x01", 4, &two_mids, &two_ends, 2, &mut n);
+    let names: [usize; 5] = [0, 1, 255, 256, 257];
+    let widths: [usize; 5] = [0, 1, 4095, 4096, 4097];
+    for i in 0usize..5 {
+        for j in 0usize..5 {
+            let end: usize = names[i] + widths[j];
+            let mut data: Vec<u8> = vec_new();
+            trial::fill(&mut data, end, 97);
+            let mid: [usize; 1] = [names[i]];
+            let stop: [usize; 1] = [end];
+            check(&data, end, &mid, &stop, 1, &mut n);
+        }
+    }
+}
+
+// With state_rows_query
+fn limits(n: &mut Counts) uses io, alloc {
+    // Eight sorted, one-byte table names. The fixed JSON framing costs 226
+    // bytes including those names. Each key byte contributes two.
+    let sizes: [usize; 3] = [65534, 65536, 65538];
+    for k in 0usize..3 {
+        let mut data: Vec<u8> = vec_new();
+        let mut mids: [usize; 8] = [0; 8];
+        let mut ends: [usize; 8] = [0; 8];
+        let mut left: usize = (sizes[k] - 226) / 2;
+        for i in 0usize..8 {
+            trial::fill(&mut data, 1, 97 + i as u8);
+            mids[i] = data.len();
+            let mut width: usize = 4096;
+            if left < 4096 { width = left; }
+            trial::fill(&mut data, width, 0xec);
+            ends[i] = data.len();
+            left -= width;
+        }
+        assert left == 0;
+        check(&data, data.len(), &mids, &ends, 8, &mut n);
+    }
+}
+
+fn singles(n: &mut Counts) uses io, alloc {
+    // Both declared lengths can be shorter than their slices. An invalid
+    // table suffix must be ignored, just like any extra binary key byte.
+    for b in 0usize..256 {
+        let mut want: Vec<u8> = vec_new();
+        trial::append(&mut want, b"{\"rows\":[{\"table\":\"A._9\",\"key_hex\":\"");
+        let room: bool = vec_try_reserve(&mut want, 2);
+        assert room;
+        vec_push(&mut want, trial::digit((b / 16) as u8));
+        vec_push(&mut want, trial::digit((b % 16) as u8));
+        trial::append(&mut want, b"\"}]}");
+        let key: [u8; 2] = [b as u8, 255];
+        single(b"A._9/", 4, &key, 1, true, &want, want.len() + 5, &mut n);
+    }
+    single(b"a", 2, b"\x00", 1, false, b"", 128, &mut n);
+    single(b"a", 1, b"\x00", 2, false, b"", 128, &mut n);
+    single(b"a", 18446744073709551615, b"\x00", 0, false, b"", 128, &mut n);
+    single(b"a", 1, b"\x00", 18446744073709551615, false, b"", 128, &mut n);
+    // Enough space for the encoding, but the declared extent is illegal.
+    let long: [u8; 257] = [97; 257];
+    single(&long, 257, b"", 0, false, b"", 293, &mut n);
+    let wide: [u8; 4097] = [0; 4097];
+    single(b"a", 1, &wide, 4097, false, b"", 8231, &mut n);
+    single(b"a/b", 3, b"", 0, false, b"", 39, &mut n);
+    single(b"a", 1, b"", 0, false, b"", 0, &mut n);
+}
+// End
+
+pub fn run() uses io, alloc {
+    bits();
+    let mut n: Counts = Counts { rows: 0, batches: 0, singles: 0 };
+    rows(&mut n);
+    // With state_rows_query
+    limits(&mut n);
+    // End
+    trial::matched(b"keyed_lookup::valid_requests", n.rows);
+    // With state_rows_query
+    singles(&mut n);
+    trial::matched(b"state_rows_query::selection", n.singles);
+    trial::matched(b"state_rows_query::selection_batch", n.batches);
+    // End
+}

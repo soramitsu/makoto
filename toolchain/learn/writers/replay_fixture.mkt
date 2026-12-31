@@ -1,0 +1,50 @@
+// Each pair of graph or tree functions reserves different capacities.
+// A failed reservation returns an empty vector. The third graph function
+// changes the successful byte.
+use core_types::put;
+
+fn entry(src: &mut Vec<u8>, name: &[u8], capacity: &[u8], value: &[u8], tree: bool) uses alloc {
+    put(&mut src,b"(fn model::");
+    put(&mut src,&name);
+    if tree {
+        put(&mut src,b" ((node & model::Node) (steps usize))");
+    } else {
+        put(&mut src,b" ((nodes & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32)))");
+    }
+    put(&mut src,b" (Vec u8) (uses Alloc) (mut v (Vec u8)) (temp empty (Vec u8)) (temp ok bool)");
+    put(&mut src,b" (do (call empty @builtin::vec_new<u8> ()) (let v (move empty))");
+    put(&mut src,b" (call ok @builtin::vec_try_reserve<u8> ((&mut v) ");
+    put(&mut src,&capacity);
+    put(&mut src,b")) (if ok ((call _ @builtin::vec_push<u8> ((&mut v) ");
+    put(&mut src,&value);
+    put(&mut src,b"))) ()) (return (move v))))");
+}
+
+fn emit() -> Option<()> uses alloc, io {
+    let mut src: Vec<u8> = vec_new();
+    put(&mut src,b"(package study)");
+    entry(&mut src,b"teacher",b"1usize",b"42u8",false);
+    entry(&mut src,b"candidate",b"20usize",b"42u8",false);
+    entry(&mut src,b"wrong",b"1usize",b"23u8",false);
+    put(&mut src,b"(struct model::Node (x i8) (left (Option (Box model::Node))) (flag bool) (right (Option (Box model::Node))))");
+    entry(&mut src,b"tree",b"1usize",b"42u8",true);
+    entry(&mut src,b"wide",b"8usize",b"42u8",true);
+    put(&mut src,b"(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))");
+    put(&mut src,b"(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (x u8)) () pub (op Heap VecPush))");
+    put(&mut src,b"(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&a.out)?;
+    let bytes = image::encode(&s,ty,&p,p.root)?;
+    print_bytes(&bytes);
+    Some(())
+}
+
+fn main() uses alloc, io {
+    match emit() {
+        Some(_) => {},
+        None => { assert false; },
+    }
+}

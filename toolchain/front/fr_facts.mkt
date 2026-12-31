@@ -1,0 +1,449 @@
+// Facts about an accepted package for the package tools: effects, module
+// interfaces, contracts of public functions, examples and the references that
+// are written in the source (kotowari/05, 3.2 and 6.2).
+//
+// Nothing here changes what is accepted, except `capabilities`, which refuses
+// effects that the manifest does not grant.
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::def;
+use fr_state::h;
+use fr_state::say;
+use fr_state::word;
+
+// ---- Effects ---------------------------------------------------------------
+
+// A set of effects has bit k for effect k (core_types::effect_bit).
+pub struct Effects {
+    // Three words for each listed function: its number, the effects it
+    // declares and the effects its calls have.
+    pub listed: Vec<u64>,
+    // All effects of the listed functions.
+    pub used: u64,
+    // All effects of the functions that the entry point reaches.
+    pub reachable: u64,
+}
+
+fn function_of(e: &Env, k: usize) -> u64 { fr_core::item(&e, fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS), k) }
+fn effects_of(e: &Env, k: usize) -> u64 { core_types::effect_set(&e.img, fr_core::at(&e, function_of(&e, k), core_ids::FUNC_EFFECTS)) }
+
+// The functions reached from the ones in `pending`, a bit for each.
+fn reach(e: &Env, pending: &mut Vec<usize>) -> Vec<usize> uses alloc {
+    let mut seen: Vec<usize> = vec_new();
+    let n = fr_core::size(&e, fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS));
+    let mut i = 0usize;
+    while i < n { cell(&mut seen, 0); i += 1; }
+    while pending.len() > 0 {
+        let k = pending[pending.len() - 1];
+        let count = pending.len() - 1;
+        fr_state::cut(&mut pending, count);
+        if k >= n || seen[k] != 0 { continue; }
+        seen[k] = 1;
+        let body = fr_core::at(&e, function_of(&e, k), core_ids::FUNC_BODY);
+        if body != 0 { fr_calls::functions(&e, body - 1, &mut pending); }
+    }
+    seen
+}
+// Whether a line of `names` is the module of function k.
+fn carried(e: &Env, names: &[u8], k: usize) -> bool {
+    let q = fr_core::at(&e, function_of(&e, k), core_ids::FUNC_NAME);
+    let module = fr_core::at(&e, q, core_ids::QNAME_MODULE);
+    let mut i = 0usize;
+    while i < names.len() {
+        let mut j = i;
+        while j < names.len() && names[j] != 10 { j += 1; }
+        if image::is_text(&e.img, module, &names[i..j]) { return true; }
+        i = j + 1;
+    }
+    false
+}
+
+// `standard` has the names of the linked modules of the carried std, each on
+// a line. A function of one of them counts only when a function outside of
+// them reaches it by calls. Calls through closures are direct calls in Core,
+// so the graph is complete.
+pub fn effects(e: &Env, standard: &[u8]) -> Effects uses alloc {
+    let first = fr_state::FIRST_USER_FN as usize;
+    let mut out = Effects { listed: vec_new(), used: 0, reachable: 0 };
+    let mut pending: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < e.charged.len() {
+        if !carried(&e, &standard, first + i) { cell(&mut pending, first + i); }
+        i += 1;
+    }
+    let seen = reach(&e, &mut pending);
+    i = 0;
+    while i < e.charged.len() {
+        let k = first + i;
+        i += 1;
+        if seen[k] == 0 && carried(&e, &standard, k) { continue; }
+        let declared = effects_of(&e, k);
+        out.used = out.used | declared;
+        word(&mut out.listed, k as u64);
+        word(&mut out.listed, declared);
+        word(&mut out.listed, e.charged[k - first] as u64);
+    }
+    let entry = fr_core::at(&e, e.img.root, core_ids::PROGRAM_ENTRY);
+    if entry != 0 {
+        let mut from: Vec<usize> = vec_new();
+        cell(&mut from, entry as usize - 1);
+        let live = reach(&e, &mut from);
+        i = 0;
+        while i < live.len() {
+            if live[i] != 0 { out.reachable = out.reachable | effects_of(&e, i); }
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn function_name(e: &Env, k: usize) -> Vec<u8> uses alloc {
+    let q = fr_core::at(&e, function_of(&e, k), core_ids::FUNC_NAME);
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_core(&mut out, &e.img, fr_core::at(&e, q, core_ids::QNAME_MODULE) as usize);
+    fr_state::put(&mut out, b"::");
+    fr_state::put_core(&mut out, &e.img, fr_core::at(&e, q, core_ids::QNAME_NAME) as usize);
+    out
+}
+
+// Report each function whose effects the manifest does not grant.
+pub fn capabilities(e: &mut Env, facts: &Effects, granted: u64) -> bool uses alloc {
+    let mut good = true;
+    let mut i = 0usize;
+    while i < facts.listed.len() {
+        let f = function_of(&e, facts.listed[i] as usize);
+        let declared = facts.listed[i + 1];
+        i += 3;
+        let mut k = 0u64;
+        while k < 8 {
+            let bit = core_types::effect_bit(k);
+            if declared & bit != 0 && granted & bit == 0 {
+                good = false;
+                say(&mut e, b"`");
+                let q = fr_core::at(&e, f, core_ids::FUNC_NAME);
+                let module = fr_core::at(&e, q, core_ids::QNAME_MODULE);
+                fr_state::say_core(&mut e, module);
+                say(&mut e, b"::");
+                let word_of = fr_core::at(&e, q, core_ids::QNAME_NAME);
+                fr_state::say_core(&mut e, word_of);
+                say(&mut e, b"` uses `");
+                let mut name: Vec<u8> = vec_new();
+                core_types::effect_name(k, &mut name);
+                say(&mut e, &name);
+                say(&mut e, b"`, which the package's `[capabilities]` do not grant");
+                let place = fr_core::place_of(&e, fr_core::at(&e, f, core_ids::FUNC_SPAN));
+                fr_state::fail(&mut e, fr_codes::CAPABILITY_DENIED, place);
+            }
+            k += 1;
+        }
+    }
+    good
+}
+
+// ---- Interfaces ------------------------------------------------------------
+
+// The other modules whose specification items the specification file of a
+// module uses, ascending.
+pub fn uses_of(e: &Env, module: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        if fr_state::find(&e, fr_state::MAP_SPEC_DEP, module, m, 0) != 0 { cell(&mut out, m); }
+        m += 1;
+    }
+    out
+}
+
+// The impl blocks of an accepted package, four cells for each: its module,
+// the module of the trait plus one or 0, the module of the type, and the node
+// of the written type. Only the package tools know which package owns a
+// module.
+pub fn implementations(e: &Env) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut k = 0usize;
+    while k < e.impls.len() {
+        let row = e.impls[k];
+        let src = h(&e, row, fr_state::IMPL_SRC);
+        let ty = h(&e, row, fr_state::IMPL_SELF) as u64;
+        let t = h(&e, row, fr_state::IMPL_OF);
+        k += 1;
+        let mut home = 0usize;
+        if t != 0 { home = h(&e, h(&e, e.traits[t - 1], fr_state::TRAIT_SRC), fr_state::SRC_MODULE) + 1; }
+        // An integer belongs to the module of the trait, which fr_sema has
+        // checked.
+        let mut own = home;
+        if ty != 0 && !fr_state::is_int(&e, ty) {
+            let i = fr_state::user_type(&e, fr_state::part(&e, ty));
+            if i != 0 { own = h(&e, h(&e, e.types[i - 1], fr_state::TYPE_SRC), fr_state::SRC_MODULE) + 1; }
+        }
+        assert own != 0;
+        cell(&mut out, h(&e, src, fr_state::SRC_MODULE));
+        cell(&mut out, home);
+        cell(&mut out, own - 1);
+        cell(&mut out, syn_ast::get(&e.tree, h(&e, src, fr_state::SRC_ITEM), syn_ast::IMPL_TYPE));
+    }
+    out
+}
+
+// ---- References ------------------------------------------------------------
+
+pub const SITE_USE: usize = 0;
+pub const SITE_EXAMPLE: usize = 1;
+// The declaration of an item: all but the body of an executable function and
+// the proof of a lemma.
+pub const SITE_DECLARATION: usize = 2;
+pub const SITE_BODY: usize = 3;
+pub const SITE_OTHER: usize = 4;
+
+// One written name that resolved to an item.
+pub const REF_MODULE: usize = 0;
+pub const REF_ROLE: usize = 1;
+pub const REF_FILE: usize = 2;
+pub const REF_LO: usize = 3;
+pub const REF_HI: usize = 4;
+// The item it is written in, or its own place for SITE_OTHER.
+pub const REF_ITEM_LO: usize = 5;
+pub const REF_ITEM_HI: usize = 6;
+pub const REF_SITE: usize = 7;
+pub const REF_OWNER: usize = 8; // the definition it is written in, or 0
+pub const REF_TARGET: usize = 9; // the definition it denotes
+pub const REF_CELLS: usize = 10;
+
+// The definition that a source item declares. A function has two items when
+// its contract is in the specification file.
+struct Owners { files: Vec<usize>, places: Vec<usize>, defs: Vec<usize> }
+
+fn owner(o: &mut Owners, e: &Env, item: usize, d: usize) uses alloc {
+    let s = syn_ast::span(&e.tree, item);
+    cell(&mut o.files, s.file);
+    cell(&mut o.places, syn_ast::pack(s.hi, s.lo));
+    cell(&mut o.defs, d);
+}
+fn item_of(e: &Env, src: usize) -> usize { h(&e, src, fr_state::SRC_ITEM) }
+
+fn owners(e: &Env) -> Owners uses alloc {
+    let mut o = Owners { files: vec_new(), places: vec_new(), defs: vec_new() };
+    let mut i = 0usize;
+    while i < e.fn_count {
+        let f = e.fns[i];
+        let d = h(&e, f, fr_state::FN_DECL);
+        let b = h(&e, f, fr_state::FN_IMPL);
+        if d != 0 { owner(&mut o, &e, item_of(&e, d), def(fr_state::DEF_FN, i)); }
+        if b != 0 { owner(&mut o, &e, item_of(&e, b), def(fr_state::DEF_FN, i)); }
+        i += 1;
+    }
+    i = 0;
+    while i < e.spec_count { owner(&mut o, &e, item_of(&e, h(&e, e.specs[i], fr_state::LOGIC_SRC)), def(fr_state::DEF_SPEC, i)); i += 1; }
+    i = 0;
+    while i < e.lemma_count { owner(&mut o, &e, item_of(&e, h(&e, e.lemmas[i], fr_state::LOGIC_SRC)), def(fr_state::DEF_LEMMA, i)); i += 1; }
+    i = 0;
+    while i < e.types.len() {
+        // The hidden fields of an invariant share the item of its type.
+        if !fr_state::hidden_fields(&e, i) {
+            owner(&mut o, &e, item_of(&e, h(&e, e.types[i], fr_state::TYPE_SRC)), def(fr_state::DEF_TYPE, i));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < e.consts.len() { owner(&mut o, &e, item_of(&e, h(&e, e.consts[i], fr_state::CONST_SRC)), def(fr_state::DEF_CONST, i)); i += 1; }
+    i = 0;
+    while i < e.const_fns.len() { owner(&mut o, &e, item_of(&e, e.const_fns[i]), def(fr_state::DEF_CONST_FN, i)); i += 1; }
+    i = 0;
+    while i < e.traits.len() { owner(&mut o, &e, item_of(&e, h(&e, e.traits[i], fr_state::TRAIT_SRC)), def(fr_state::DEF_TRAIT, i)); i += 1; }
+    o
+}
+
+// The definition of the item at a place, or 0. A type and the function that
+// a derive made for it can share a place, and the last one counts.
+fn owner_at(o: &Owners, file: usize, lo: usize, hi: usize) -> usize {
+    let place = syn_ast::pack(hi, lo);
+    let mut i = o.places.len();
+    while i > 0 {
+        i -= 1;
+        if o.places[i] == place && o.files[i] == file { return o.defs[i]; }
+    }
+    0
+}
+
+fn contains(outer: diag::Span, lo: usize, hi: usize) -> bool { outer.lo <= lo && hi <= outer.hi }
+
+fn items_of(e: &Env, file: usize) -> usize {
+    let root = e.files[file];
+    if root == 0 { 0 } else { syn_ast::get(&e.tree, root, syn_ast::FILE_ITEMS) }
+}
+// The first item of the file from `i` on that ends at a place or after it.
+// Places are asked for in order, so the search goes on where it stopped.
+fn first_after(e: &Env, file: usize, lo: usize, from: usize) -> usize {
+    let items = items_of(&e, file);
+    let n = syn_ast::len(&e.tree, items);
+    let mut i = from;
+    while i < n && syn_ast::span(&e.tree, syn_ast::item(&e.tree, items, i)).hi < lo { i += 1; }
+    i
+}
+// The item from the position `from` on that contains a place, or 0. A member
+// of an impl block is an item of its own.
+fn enclosing(e: &Env, file: usize, lo: usize, hi: usize, from: usize) -> usize {
+    let items = items_of(&e, file);
+    let n = syn_ast::len(&e.tree, items);
+    let mut i = from;
+    while i < n {
+        let x = syn_ast::item(&e.tree, items, i);
+        if contains(syn_ast::span(&e.tree, x), lo, hi) {
+            if syn_ast::kind(&e.tree, x) != syn_ast::IMPL_ITEM { return x; }
+            let members = syn_ast::get(&e.tree, x, syn_ast::IMPL_ITEMS);
+            let mut k = 0usize;
+            while k < syn_ast::len(&e.tree, members) {
+                let m = syn_ast::item(&e.tree, members, k);
+                if contains(syn_ast::span(&e.tree, m), lo, hi) { return m; }
+                k += 1;
+            }
+            return x;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn body_of(e: &Env, item: usize) -> usize {
+    let k = syn_ast::kind(&e.tree, item);
+    if k == syn_ast::FN_ITEM || k == syn_ast::LEMMA_ITEM { syn_ast::get(&e.tree, item, syn_ast::FN_BODY) } else { 0 }
+}
+
+fn before(e: &Env, a: usize, b: usize) -> bool {
+    let mut i = 0usize;
+    while i < 3 {
+        let x = fr_state::key(&e, a, i);
+        let y = fr_state::key(&e, b, i);
+        if i == 1 {
+            // A packed place orders by its end first.
+            let low = 4294967295usize;
+            let x_end = x & low;
+            let y_end = y & low;
+            if x_end != y_end { return x_end < y_end; }
+        }
+        if i == 2 && fr_state::def_kind(x) != fr_state::def_kind(y) { return fr_state::def_kind(x) < fr_state::def_kind(y); }
+        if x != y { return x < y; }
+        i += 1;
+    }
+    false
+}
+fn sift(e: &Env, rows: &mut Vec<usize>, start: usize, n: usize) {
+    let mut i = start;
+    while 2 * i + 1 < n {
+        let mut k = 2 * i + 1;
+        if k + 1 < n && before(&e, rows[k], rows[k + 1]) { k += 1; }
+        if !before(&e, rows[i], rows[k]) { return; }
+        let x = rows[i];
+        rows[i] = rows[k];
+        rows[k] = x;
+        i = k;
+    }
+}
+fn sorted(e: &Env) -> Vec<usize> uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let mut r = fr_state::next(&e, fr_state::MAP_SEEN, 0);
+    while r != 0 { cell(&mut rows, r); r = fr_state::next(&e, fr_state::MAP_SEEN, r); }
+    let mut n = rows.len();
+    let mut i = n / 2;
+    while i > 0 { i -= 1; sift(&e, &mut rows, i, n); }
+    while n > 1 {
+        n -= 1;
+        let x = rows[0];
+        rows[0] = rows[n];
+        rows[n] = x;
+        sift(&e, &mut rows, 0, n);
+    }
+    rows
+}
+
+// Every written name that resolved to an item, REF_CELLS cells for each, in
+// the order of their places. A name that is resolved again counts once.
+pub fn references(e: &Env) -> Vec<usize> uses alloc {
+    let o = owners(&e);
+    let rows = sorted(&e);
+    let mut out: Vec<usize> = vec_new();
+    let mut file = 0usize;
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i < rows.len() {
+        let r = rows[i];
+        let f = fr_state::key(&e, r, 0);
+        let lo = fr_state::key(&e, r, 1) & 4294967295;
+        let hi = fr_state::key(&e, r, 1) >> 32;
+        let c = fr_state::src_ctx(&e, fr_state::value(&e, r));
+        if i == 0 || f != file { file = f; from = 0; }
+        i += 1;
+        from = first_after(&e, f, lo, from);
+        let item = enclosing(&e, f, lo, hi, from);
+        let mut first = lo;
+        let mut last = hi;
+        let mut site = SITE_OTHER;
+        let mut whose = 0usize;
+        if item != 0 {
+            let whole = syn_ast::span(&e.tree, item);
+            first = whole.lo;
+            last = whole.hi;
+            let k = syn_ast::kind(&e.tree, item);
+            if k == syn_ast::USE_ITEM { site = SITE_USE; }
+            else if k == syn_ast::EXAMPLE_ITEM { site = SITE_EXAMPLE; }
+            else {
+                whose = owner_at(&o, f, first, last);
+                let body = body_of(&e, item);
+                if whose != 0 {
+                    site = SITE_DECLARATION;
+                    if body != 0 && contains(syn_ast::span(&e.tree, body), lo, hi) { site = SITE_BODY; }
+                }
+            }
+        }
+        cell(&mut out, c.module);
+        cell(&mut out, c.role);
+        cell(&mut out, f);
+        cell(&mut out, lo);
+        cell(&mut out, hi);
+        cell(&mut out, first);
+        cell(&mut out, last);
+        cell(&mut out, site);
+        cell(&mut out, whose);
+        cell(&mut out, fr_state::key(&e, r, 2));
+    }
+    out
+}
+
+// The full name of a definition: its module and its name in the program.
+pub fn put_name(e: &mut Env, d: usize, out: &mut Vec<u8>) uses alloc {
+    let k = fr_state::def_kind(d);
+    let mut name = fr_state::def_name(&e, d);
+    if k == fr_state::DEF_FN || k == fr_state::DEF_SPEC || k == fr_state::DEF_LEMMA {
+        let imp = h(&e, fr_state::def_src(&e, d), fr_state::SRC_IMPL);
+        name = fr_sema::member_name(&mut e, imp, name);
+    }
+    fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, fr_state::def_module(&e, d)));
+    fr_state::put(&mut out, b"::");
+    fr_state::put_text(&mut out, &e.tree, name);
+}
+
+fn path_of(out: &mut Vec<u8>, src: &diag::Sources, i: usize) uses alloc { fr_state::put(&mut out, &src.paths[i]); }
+// One line for each reference: `module path:offset site -> target`.
+pub fn list_references(e: &mut Env, out: &mut Vec<u8>) uses alloc {
+    let all = references(&e);
+    let mut i = 0usize;
+    while i < all.len() {
+        fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, all[i + REF_MODULE]));
+        fr_state::put(&mut out, b" ");
+        path_of(&mut out, &e.src, all[i + REF_FILE]);
+        fr_state::put(&mut out, b":");
+        core_types::put_number(all[i + REF_LO] as u64, &mut out);
+        let site = all[i + REF_SITE];
+        if site == SITE_USE { fr_state::put(&mut out, b" use"); }
+        else if site == SITE_EXAMPLE { fr_state::put(&mut out, b" example"); }
+        else if site == SITE_OTHER { fr_state::put(&mut out, b" other"); }
+        else {
+            if site == SITE_BODY { fr_state::put(&mut out, b" body "); } else { fr_state::put(&mut out, b" decl "); }
+            put_name(&mut e, all[i + REF_OWNER], &mut out);
+        }
+        fr_state::put(&mut out, b" -> ");
+        put_name(&mut e, all[i + REF_TARGET], &mut out);
+        fr_state::put(&mut out, b"\n");
+        i += REF_CELLS;
+    }
+}

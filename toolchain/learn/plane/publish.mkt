@@ -1,0 +1,128 @@
+// Check the resolved destination before staging, and again when publishing.
+// A missing leaf must stay missing until the kernel's exclusive rename.
+// check PACKAGE OUTPUT
+// commit PACKAGE OUTPUT STAGE
+// PACKAGE is empty when a table fit creates a new package from scratch.
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::byte_index::compare;
+
+fn folded(name: &[u8], lowercase: &[u8]) -> bool {
+    if name.len() != lowercase.len() { return false; }
+    for i in 0usize..name.len() {
+        let mut c = name[i];
+        if c >= 65 && c <= 90 { c += 32; }
+        if c != lowercase[i] { return false; }
+    }
+    true
+}
+
+fn protected(root: &[u8], dest: &[u8]) -> bool {
+    let n = root.len();
+    if n == 0 || n > dest.len() || compare(&root,&dest[0..n]) != 0 { return false; }
+    if n == dest.len() { return true; }
+    let mut start = n;
+    if root[n-1] != 47 {
+        if dest[n] != 47 { return false; }
+        start += 1;
+    }
+    let mut end = start;
+    while end < dest.len() && dest[end] != 47 { end += 1; }
+    reserved(&dest[start..end])
+}
+
+fn reserved(name: &[u8]) -> bool {
+    folded(&name,b"src") || folded(&name,b"proofs") || folded(&name,b"kamotsu.toml")
+        || folded(&name,b"kotowari.toml") || folded(&name,b"kamotsu.lock")
+        || folded(&name,b"kamotsu.sources.lock")
+}
+
+fn directory(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let full = match host::canonical(&path) { Ok(p) => p, Err(_) => { return None; }, };
+    match host::look(&full,false) {
+        Ok(info) => { if info.kind != host::DIRECTORY { return None; } },
+        Err(_) => { return None; },
+    }
+    Some(full)
+}
+
+// Resolve only the parent. Looking through the last component would turn
+// a dangling link into an apparently vacant destination.
+fn absolute(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let mut end = path.len();
+    while end > 0 && path[end-1] == 47 { end -= 1; }
+    if end == 0 { return None; }
+    let mut start = end;
+    while start > 0 && path[start-1] != 47 { start -= 1; }
+    if equal(&path[start..end],b".") || equal(&path[start..end],b"..") { return None; }
+    let parent = if start == 0 { directory(b".")? } else { directory(&path[0..start])? };
+    match std::path::join(&parent,&path[start..end]) {
+        Ok(p) => Some(p),
+        Err(_) => None,
+    }
+}
+
+fn sibling(a: &[u8], b: &[u8]) -> bool {
+    let mut p = a.len();
+    while p > 0 && a[p-1] != 47 { p -= 1; }
+    if p == 0 || b.len() <= p || compare(&a[0..p],&b[0..p]) != 0 { return false; }
+    for j in p..b.len() { if b[j] == 47 { return false; } }
+    true
+}
+
+fn run() -> Option<()> uses alloc, env, fs {
+    let mode = path_argument(1)?;
+    let commit = equal(&mode,b"commit");
+    if !commit && !equal(&mode,b"check") { return None; }
+    let mut extra = [0u8;1];
+    let stop = if commit { 5usize } else { 4usize };
+    if os_arg(stop,&mut extra) != -2 { return None; }
+    let mut base = [0u8;4096];
+    let size = os_arg(2,&mut base);
+    if size < 0 || size > 4096 { return None; }
+    let output = path_argument(3)?;
+    let dest = absolute(&output)?;
+    let mut root: Vec<u8> = vec_new();
+    if size > 0 {
+        let package = directory(&base[0..size as usize])?;
+        if protected(&package,&dest) { return None; }
+        if !std::bytes::append(&mut root,&package) { return None; }
+    }
+    match host::look(&dest,false) {
+        Ok(_) => { return None; },
+        Err(code) => { if code != -2 { return None; } },
+    }
+    if !commit { return Some(()); }
+    let path = path_argument(4)?;
+    let stage = absolute(&path)?;
+    if !sibling(&dest,&stage) || protected(&root,&stage) { return None; }
+    match host::look(&stage,false) {
+        Ok(info) => { if info.kind != host::DIRECTORY { return None; } },
+        Err(_) => { return None; },
+    }
+    if host_calls::sys_rename(&stage,&dest,true) != 0 { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"learn: expected a new output directory outside package inputs\n"); 1 },
+    }
+}
+
+#[test]
+fn reserved_components_are_case_insensitive_and_local_to_the_package() {
+    assert protected(b"/pkg",b"/pkg/SrC/hidden");
+    assert protected(b"/pkg",b"/pkg/proofs/new");
+    assert protected(b"/pkg",b"/pkg/Kamotsu.lock");
+    assert protected(b"/pkg",b"/pkg/Kamotsu.sources.lock");
+    assert protected(b"/pkg",b"/pkg/kotowari.TOML");
+    assert protected(b"/",b"/Kamotsu.toml");
+    assert !protected(b"/pkg",b"/pkg/output/src");
+    assert !protected(b"/pkg",b"/pkg/src-copy");
+    assert !protected(b"/pkg",b"/pkg2/src");
+    assert sibling(b"/pkg/new",b"/pkg/temporary");
+    assert !sibling(b"/pkg/new",b"/pkg2/temporary");
+    assert !sibling(b"/pkg/new",b"/pkg/sub/temporary");
+}

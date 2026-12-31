@@ -1,0 +1,235 @@
+// The functions of the arithmetic checker, run one at a time by the
+// production interpreter with concrete unsigned arguments.
+//   kernel_runner CORE REQUESTS [--max-steps N] [--max-depth N]
+// CORE is the canonical Core of the checker, whose digest is the caller's
+// question. REQUESTS holds one JSON object to a line, as kernel_cases writes
+// them. The answer has the verdict, the final value of the first parameter
+// when it is mutable, and the number of steps. No contract is checked. A run
+// that returns no Boolean ends the program with status 1.
+use core_ids::FUNC_NAME;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use image::Image;
+use image::get;
+use image::is_text;
+use image::item;
+use image::len;
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::number;
+use int_state::Exec;
+use ob_term::cat;
+use ob_term::cat_number;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn position(p: &Image, wanted: &[u8]) -> Option<u64> {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let name = get(&p,item(&p,fns,i),FUNC_NAME);
+        if is_text(&p,get(&p,name,QNAME_MODULE),b"main") && is_text(&p,get(&p,name,QNAME_NAME),&wanted) { return Some(i as u64); }
+    }
+    None
+}
+
+// The value of a field in a request that holds `count` fields.
+fn field(d: &[u8], count: usize, wanted: &[u8]) -> Option<usize> uses alloc {
+    let members = std::json_value::member_offsets(&d,0)?;
+    if members.len() != count { return None; }
+    let at = std::json::field(&d,0,&wanted);
+    if at >= d.len() { return None; }
+    Some(at)
+}
+
+fn word(d: &[u8], count: usize, wanted: &[u8]) -> Option<u64> uses alloc {
+    let at = field(&d,count,&wanted)?;
+    std::json_value::unsigned(&d,at)
+}
+
+// An array of words. `size` is its length, or 0 for any length.
+fn words(d: &[u8], count: usize, wanted: &[u8], size: usize) -> Option<Vec<u64>> uses alloc {
+    let at = field(&d,count,&wanted)?;
+    let offsets = std::json_value::array_offsets(&d,at)?;
+    if size != 0 && offsets.len() != size { return None; }
+    let mut list: Vec<u64> = vec_new();
+    let ok = vec_try_reserve(&mut list,offsets.len());
+    if !ok { return None; }
+    for i in 0usize..offsets.len() {
+        let v = std::json_value::unsigned(&d,offsets[i])?;
+        vec_push(&mut list,v);
+    }
+    Some(list)
+}
+
+fn push(args: &mut Vec<u64>, v: V) uses alloc {
+    let ok = vec_try_reserve(&mut args,2);
+    assert ok;
+    vec_push(&mut args,v.t);
+    vec_push(&mut args,v.d);
+}
+
+fn push_words(h: &mut Heap, args: &mut Vec<u64>, list: &[u64]) uses alloc {
+    let at = int_heap::block(&mut h,2*list.len(),list.len() as u64);
+    for i in 0usize..list.len() { int_heap::set(&mut h,at,i,number(INTTY_U64,list[i])); }
+    push(&mut args,V { t: int_heap::ARRAY, d: at });
+}
+
+// The arguments of a request, two cells each. None for a request of another
+// form.
+fn arguments(h: &mut Heap, op: &[u8], d: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut args: Vec<u64> = vec_new();
+    if equal(&op,b"add_at") {
+        let digits = words(&d,4,b"digits",7)?;
+        let offset = word(&d,4,b"offset")?;
+        let value = word(&d,4,b"value")?;
+        push_words(&mut h,&mut args,&digits);
+        push(&mut args,number(INTTY_USIZE,offset));
+        push(&mut args,number(INTTY_U64,value));
+        return Some(args);
+    }
+    if equal(&op,b"add_product") {
+        let digits = words(&d,5,b"digits",7)?;
+        let lo = word(&d,5,b"lo")?;
+        let hi = word(&d,5,b"hi")?;
+        let weight = word(&d,5,b"weight")?;
+        push_words(&mut h,&mut args,&digits);
+        push(&mut args,number(INTTY_U64,lo));
+        push(&mut args,number(INTTY_U64,hi));
+        push(&mut args,number(INTTY_U64,weight));
+        return Some(args);
+    }
+    if equal(&op,b"greater") {
+        let left = words(&d,3,b"left",7)?;
+        let right = words(&d,3,b"right",7)?;
+        push_words(&mut h,&mut args,&left);
+        push_words(&mut h,&mut args,&right);
+        return Some(args);
+    }
+    if equal(&op,b"contradiction") {
+        let cells = words(&d,4,b"cells",0)?;
+        let weights = words(&d,4,b"weights",0)?;
+        let columns = word(&d,4,b"columns")?;
+        push_words(&mut h,&mut args,&cells);
+        push_words(&mut h,&mut args,&weights);
+        push(&mut args,number(INTTY_USIZE,columns));
+        return Some(args);
+    }
+    None
+}
+
+fn complain(what: &[u8]) uses io {
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+}
+
+// Why the run returned nothing.
+fn stopped(x: &Exec) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    if x.stop == int_state::STEPS {
+        cat(&mut out,b"ResourceLimit(Steps(");
+        cat_number(&mut out,x.max_steps);
+        cat(&mut out,b"))");
+    } else if x.stop == int_state::CALL_DEPTH {
+        cat(&mut out,b"ResourceLimit(CallDepth(");
+        cat_number(&mut out,x.max_call_depth);
+        cat(&mut out,b"))");
+    } else {
+        cat(&mut out,b"no result, reason ");
+        cat_number(&mut out,x.stop);
+        cat(&mut out,b" ");
+        cat(&mut out,&x.stop_text);
+    }
+    complain(&out);
+}
+
+fn report(x: &Exec, p: &Image, verdict: V, out: &mut Vec<u8>) -> bool uses alloc {
+    let digits = int_run::referent(&x,&p,0);
+    let nothing = int_state::NOTHING;
+    cat(&mut out,b"{\"digits\":");
+    if digits.t == nothing.t { cat(&mut out,b"null"); }
+    else {
+        if int_heap::kind(digits) != int_heap::ARRAY { return false; }
+        for i in 0usize..int_heap::len(&x.h,digits.d) {
+            let v = int_heap::at(&x.h,digits.d,i);
+            if v.t != number(INTTY_U64,0).t { return false; }
+            if i == 0 { cat(&mut out,b"["); } else { cat(&mut out,b","); }
+            cat_number(&mut out,v.d);
+        }
+        cat(&mut out,b"]");
+    }
+    if verdict.d == 1 { cat(&mut out,b",\"ok\":true,\"steps\":"); } else { cat(&mut out,b",\"ok\":false,\"steps\":"); }
+    cat_number(&mut out,x.steps);
+    cat(&mut out,b"}\n");
+    true
+}
+
+fn answer(x: &mut Exec, p: &Image, raw: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc, io {
+    let d = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&d) { return None; }
+    let at = std::json::field(&d,0,b"op");
+    if at >= d.len() { return None; }
+    let op = std::json_value::string(&d,at)?;
+    int_state::reset(&mut x);
+    let args = arguments(&mut x.h,&op,&d)?;
+    let f = position(&p,&op)?;
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,f,&args,&none,&mut message);
+    if frame == 0 { complain(&message); return None; }
+    let returned = int_run::call(&mut x,&p,frame,false);
+    if !returned { stopped(&x); return None; }
+    let v = x.returned;
+    if int_heap::kind(v) != int_heap::BOOL || !report(&x,&p,v,&mut out) { return None; }
+    let mut k = 0usize;
+    while k < args.len() {
+        int_heap::release(&mut x.h,V { t: args[k], d: args[k+1] });
+        k += 2;
+    }
+    Some(())
+}
+
+fn limits(x: &mut Exec) -> Option<()> uses alloc, env {
+    let mut i = 3usize;
+    while i < 8 {
+        let name = match path_argument(i) { Some(a) => a, None => { return Some(()); }, };
+        let text = path_argument(i+1)?;
+        let n = std::decimal::canonical_u64(&text)?;
+        if equal(&name,b"--max-steps") { x.max_steps = n; }
+        else if equal(&name,b"--max-depth") && n <= 4294967295 { x.max_call_depth = n; x.explicit_depth = true; }
+        else { return None; }
+        i += 2;
+    }
+    None
+}
+
+fn run() -> Option<bool> uses alloc, env, fs, io {
+    let core = read_argument(1,16777216)?;
+    let requests = read_argument(2,134217728)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let n = core.len();
+    let end = if n > 0 && core[n-1] == 10 { n-1 } else { n };
+    let p = image::decode(&s,ty,&core[0..end])?;
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    limits(&mut x)?;
+    let mut start = 0usize;
+    for i in 0usize..requests.len() {
+        if requests[i] != 10 { continue; }
+        let mut out: Vec<u8> = vec_new();
+        match answer(&mut x,&p,&requests[start..i],&mut out) { Some(_) => { print_bytes(&out); }, None => { return Some(false); }, }
+        start = i+1;
+    }
+    Some(start == requests.len())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(ok) => { if ok { 0 } else { complain(b"kernel_runner: a request without an answer"); 1 } },
+        None => { complain(b"usage: kernel_runner CORE REQUESTS [--max-steps N] [--max-depth N]"); 2 },
+    }
+}

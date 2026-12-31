@@ -1,0 +1,70 @@
+
+; The same recursive edges, cursor restoration, argument loop and node
+; operations as the source reader. At each edge pass the name vector,
+; its physical length, and p.used. The declaration count is fixed.
+(def NeAtom (-> ByteStream BiI BiI NeRead NeTree Prop)
+  (fn s ByteStream z BiI g BiI read NeRead R NeTree
+    (Pi d BiI i BiI k BiI f BiI a BiI j BiI n MdName F RwAddr len BiI u BiI S MsState x MsWord T MsState
+      (-> (PsEntry s z d i k) (BlReject s z k BlOpen f) (BlWord s z f a j)
+          (BnSlice s a j n) (read s a j n F g u S x T) (R d BiZ i j F len u S x F len u T)))))
+(def NeKey (-> ByteStream BiI NeTree Prop)
+  (fn s ByteStream z BiI R NeTree
+    (Pi d BiI i BiI k BiI f BiI h BiI a BiI b BiI n MdName tag BiI e BiI j BiI
+        F RwAddr len BiI u BiI S MsState x MsWord G RwAddr after BiI v BiI T MsState
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen f) (BlSkip s z f h)
+          (BiLt h z) (BiNe (s h) BlOpen) (BlWord s z h a b) (BnSlice s a b n) (PkKey n tag)
+          (R (PtChild d) tag b e F len u S x G after v T) (BlAccept s z e BlClose j)
+          (R d BiZ i j F len u S x G after v T)))))
+(def NeFinal (-> ByteStream BiI NeTree Prop)
+  (fn s ByteStream z BiI R NeTree
+    (Pi d BiI i BiI k BiI e BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+        G RwAddr after BiI v BiI T MsState
+      (-> (PsEntry s z d i k) (R (PtChild d) BiZ k e F len u S x G after v T)
+          (BlSkip s z e j) (BpHit s z j BlClose) (R d BpTail i j F len u S x G after v T)))))
+(def NeMore (-> ByteStream BiI NvPut PaNode NeTree Prop)
+  (fn s ByteStream z BiI op NvPut node PaNode R NeTree
+    (Pi d BiI m BiI i BiI k BiI e BiI f BiI j BiI
+        F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+        K RwAddr inner BiI count BiI y MsWord G RwAddr after BiI t BiI U MsState r BiI h MsWord V MsState
+      (-> (PsEntry s z d i k) (R (PtChild d) BiZ k e F len u S x H mid v T)
+          (BlSkip s z e f) (PsContinue s z m f)
+          (op H mid v PtArrowLo PtArrowHi McZero False K inner count)
+          (R (PtChild d) BpTail f j K inner count T y G after t U)
+          (PtDrop PtArrowLeave t r) (PrArrowNode node m x y U h V)
+          (R d m i j F len u S h G after r V)))))
+(def NeNamedArm (-> ByteStream BiI NvPut (-> MdName Prop) PaNode NeTree Prop)
+  (fn s ByteStream z BiI op NvPut reserved (-> MdName Prop) node PaNode R NeTree
+    (Pi d BiI m BiI i BiI k BiI a BiI b BiI n MdName e BiI f BiI next BiI resume BiI j BiI
+        F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+        K RwAddr inner BiI count BiI y MsWord G RwAddr after BiI t BiI U MsState r BiI h MsWord V MsState
+      (-> (PsEntry s z d i k) (BpBind m) (BlWord s z k a b) (BnSlice s a b n) (Not (reserved n))
+          (R (PtChild d) BiZ b e F len u S x H mid v T)
+          (op H mid v (PtNamedLo a b) (PtNamedHi a b) McZero False K inner count)
+          (BlSkip s z e f) (BiLt f z) (PtPick s z m f next resume)
+          (R (PtChild d) next resume j K inner count T y G after t U)
+          (PtDrop PtLeave t r) (PrNamedNode node m x y U h V)
+          (R d m i j F len u S h G after r V)))))
+(def NeRules (-> ByteStream BiI BiI NvPut (-> MdName Prop) NeRead PaNode NeTree Prop)
+  (fn s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode R NeTree
+    (Pi p Prop (-> (-> (NeAtom s z g read R) (NeKey s z R) (NeApply s z node R)
+      (NeFinal s z R) (NeMore s z op node R) (NeNamedArm s z op reserved node R) p) p))))
+(def NeCall (-> ByteStream BiI BiI NvPut (-> MdName Prop) NeRead PaNode NeTree)
+  (fn s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode
+      d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord G RwAddr after BiI v BiI T MsState
+    (Pi R NeTree (-> (NeRules s z g op reserved read node R) (R d m i j F len u S x G after v T)))))
+
+
+; The counter supplied by add_name and the counter used by the abstract
+; child are related by the increment extracted from the two bodies.
+(thm NeCount
+  (Pi op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI u BiI a BiI b BiI
+      G RwAddr after BiI v BiI
+    (-> (NvGood op put at w) (op F len u a b McZero False G after v) (BiEq v (PtEnter u))))
+  (fn op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI u BiI a BiI b BiI
+      G RwAddr after BiI v BiI good (NvGood op put at w)
+      raw (op F len u a b McZero False G after v)
+    (let size (NyChange (at u BiZ) len w after)
+      (good F len u a b McZero False G after v raw (BiEq v (PtEnter u))
+        (fn row (put F u a b McZero False G v) sizes (And (BiEq v (BiS u)) size)
+          (left (BiEq v (BiS u)) size sizes))))))
+

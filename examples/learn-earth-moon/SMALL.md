@@ -66,8 +66,8 @@ edge count.
 ```sh
 umask 077
 work=$(mktemp -d)
-export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/selfhost/makoto-seed}"
-sh selfhost/maintainer/reference-input.sh examples/learn-earth-moon/small/main.mkt "$work/src" -- > "$work/input"
+export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/toolchain/makoto-seed}"
+sh toolchain/maintainer/reference-input.sh examples/learn-earth-moon/small/main.mkt "$work/src" -- > "$work/input"
 "$MAKOTO_SEED" < "$work/input" > "$work/check.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/check.c" -o "$work/check"
 "$work/check" > "$work/output"

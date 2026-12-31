@@ -1,0 +1,193 @@
+// The count object in a stream readout. Only a feature sum carries
+// a column index, relative to the first feature of the input.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn source(out: &mut Vec<u8>, kind: u64) -> bool uses alloc {
+    if kind == count::HORIZON { return append(&mut out,b"steps"); }
+    if kind == count::NODES { return append(&mut out,b"nodes"); }
+    if kind == count::EDGES { return append(&mut out,b"edges"); }
+    if kind == count::CONSTANT { return append(&mut out,b"constant"); }
+    append(&mut out,b"feature-sum")
+}
+
+// A learned threshold can be i64::MIN. Take its magnitude in u64.
+pub fn integer(out: &mut Vec<u8>, value: i64) -> bool uses alloc {
+    if value < 0 { return append(&mut out,b"-") && append_decimal(&mut out,(-(value+1) as u64)+1); }
+    append_decimal(&mut out,value as u64)
+}
+
+// These fields describe how many rows a graph vertex or tree node
+// emits. Keep the signed threshold even for a constant byte decision.
+pub fn emission(rule: &[u64], fields: usize, graph: bool) -> Option<Vec<u8>> uses alloc {
+    if fields > 16 || (graph && fields > 8) || !gate::valid(&rule,fields) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"{\"emission\":{\"above\":") || !append_decimal(&mut out,rule[3])
+        || !append(&mut out,b",\"below\":") || !append_decimal(&mut out,rule[2])
+        || !append(&mut out,b",\"feature\":") || !append_decimal(&mut out,rule[0])
+        || !append(&mut out,b",\"threshold\":") || !integer(&mut out,rule[1] as% i64)
+        || !append(&mut out,b"},\"output_length\":\"learned\"}") { return None; }
+    Some(out)
+}
+
+fn length(out: &mut Vec<u8>, rule: &[u64], fields: usize, graph: bool) -> bool uses alloc {
+    if !count::valid(&rule,fields,graph) || !append(&mut out,b"{\"bias\":")
+        || !integer(&mut out,rule[2] as% i64) { return false; }
+    if rule[0] >= count::FEATURE {
+        if !append(&mut out,b",\"feature\":") || !append_decimal(&mut out,rule[0]-count::FEATURE) {
+            return false;
+        }
+    }
+    append(&mut out,b",\"scale\":") && append_decimal(&mut out,rule[1])
+        && append(&mut out,b",\"source\":\"") && source(&mut out,rule[0])
+        && append(&mut out,b"\"}")
+}
+
+pub fn record(rule: &[u64], fields: usize, graph: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if !length(&mut out,&rule,fields,graph) { return None; }
+    Some(out)
+}
+
+// The thirteen weight slots and bias of each validated head use offset
+// 255. Serialize only the weights that belong to its actual inputs.
+fn heads(out: &mut Vec<u8>, model: &[u64], start: usize, terms: usize) -> bool uses alloc {
+    if !append(&mut out,b"[") { return false; }
+    for c in 0usize..(model[1] as usize) {
+        let at = start+14*c;
+        if c > 0 && !append(&mut out,b",") { return false; }
+        if !append(&mut out,b"{\"bias\":") || !integer(&mut out,(model[at+13] as i64)-255)
+            || !append(&mut out,b",\"weights\":[") { return false; }
+        for j in 0usize..terms {
+            if j > 0 && !append(&mut out,b",") { return false; }
+            if !integer(&mut out,(model[at+j] as i64)-255) { return false; }
+        }
+        if !append(&mut out,b"]}") { return false; }
+    }
+    append(&mut out,b"]")
+}
+
+// Stream lengths bypass the decoder's byte-length head. The position
+// input still wraps at 256 even when the count is machine-sized.
+pub fn readout(model: &[u64], rule: &[u64], fields: usize, graph: bool)
+               -> Option<Vec<u8>> uses alloc {
+    if fields == 0 || fields > 16 || (graph && fields > 8)
+        || model.len() != decoder::WORDS || model[0] == 0 || model[0] > 4 { return None; }
+    let width = model[0] as usize;
+    if !decoder::valid_readouts(&model,width) { return None; }
+    let channels = model[1] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"{\"count\":") || !length(&mut out,&rule,fields,graph)
+        || !append(&mut out,b",\"decoder\":{\"index\":\"low-byte\",\"initial\":")
+        || !heads(&mut out,&model,16,width)
+        || !append(&mut out,b",\"kind\":\"autoregressive\",\"limit\":null,\"transition\":")
+        || !heads(&mut out,&model,128,width+channels+1)
+        || !append(&mut out,b",\"transition_inputs\":[\"context\",\"previous_row\",\"index\"]}")
+        || !append(&mut out,b",\"output_length\":\"stream\",\"output_scope\":\"sequence\",\"pooling\":") {
+        return None;
+    }
+    if graph {
+        if !append(&mut out,b"\"clipped-sum\"}") { return None; }
+    } else if !append(&mut out,b"\"root\"}") { return None; }
+    Some(out)
+}
+
+fn check(rule: &[u64], fields: usize, graph: bool, expected: &[u8]) uses alloc {
+    let actual = record(&rule,fields,graph);
+    match actual {
+        Some(bytes) => { assert std::bytes::equal(&bytes,&expected); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn stream_sources_preserve_signed_offsets_and_feature_numbers() uses alloc {
+    let steps = [count::HORIZON,4,(-i64::MAX) as% u64];
+    let nodes = [count::NODES,1,0];
+    let edges = [count::EDGES,2,5];
+    let fixed = [count::CONSTANT,0,i64::MAX as u64];
+    let column = [count::FEATURE+2,3,(-7i64) as% u64];
+    let first = [count::FEATURE,1,0];
+    check(&steps,1,false,b"{\"bias\":-9223372036854775807,\"scale\":4,\"source\":\"steps\"}");
+    check(&nodes,1,false,b"{\"bias\":0,\"scale\":1,\"source\":\"nodes\"}");
+    check(&edges,1,true,b"{\"bias\":5,\"scale\":2,\"source\":\"edges\"}");
+    check(&fixed,1,true,b"{\"bias\":9223372036854775807,\"scale\":0,\"source\":\"constant\"}");
+    check(&column,3,true,b"{\"bias\":-7,\"feature\":2,\"scale\":3,\"source\":\"feature-sum\"}");
+    check(&first,1,false,b"{\"bias\":0,\"feature\":0,\"scale\":1,\"source\":\"feature-sum\"}");
+}
+
+fn rejected(rule: &[u64], graph: bool) -> bool uses alloc {
+    let actual = record(&rule,1,graph);
+    match actual { Some(_) => false, None => true, }
+}
+
+#[test]
+fn malformed_counts_produce_no_record() uses alloc {
+    let edges = [count::EDGES,1,0];
+    let missing = [count::FEATURE+1,1,0];
+    let bad_bias = [count::HORIZON,1,i64::MIN as% u64];
+    let bad_scale = [count::NODES,5,0];
+    let negative = [count::CONSTANT,0,u64::MAX];
+    assert rejected(&edges,false) && rejected(&edges[0..2],true);
+    assert rejected(&missing,true) && rejected(&bad_bias,true);
+    assert rejected(&bad_scale,false) && rejected(&negative,false);
+}
+
+fn two_channels() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 2;
+    m[2] = u64::MAX;
+    m[16] = 253;
+    m[17] = 257;
+    m[29] = 0;
+    m[31] = 254;
+    m[43] = 510;
+    m[128] = 257;
+    m[130] = 254;
+    m[132] = 253;
+    m[141] = 256;
+    m[143] = 256;
+    m[145] = 257;
+    m[155] = 253;
+    let column = [count::FEATURE+15,4,0];
+    let tree = readout(&m,&column,16,false)?;
+    assert std::bytes::equal(&tree,b"{\"count\":{\"bias\":0,\"feature\":15,\"scale\":4,\"source\":\"feature-sum\"},\"decoder\":{\"index\":\"low-byte\",\"initial\":[{\"bias\":-255,\"weights\":[-2,2]},{\"bias\":255,\"weights\":[0,-1]}],\"kind\":\"autoregressive\",\"limit\":null,\"transition\":[{\"bias\":1,\"weights\":[2,0,-1,0,-2]},{\"bias\":-2,\"weights\":[0,1,0,2,0]}],\"transition_inputs\":[\"context\",\"previous_row\",\"index\"]},\"output_length\":\"stream\",\"output_scope\":\"sequence\",\"pooling\":\"root\"}");
+    let edges = [count::EDGES,1,0];
+    let graph = readout(&m,&edges,8,true)?;
+    assert std::bytes::ends_with(&graph,b"\"pooling\":\"clipped-sum\"}");
+    Some(())
+}
+
+#[test]
+fn stream_heads_omit_padding_and_the_unused_length_head() uses alloc {
+    assert two_channels() == Some(());
+}
+
+fn invalid(model: &[u64], rule: &[u64], fields: usize, graph: bool) -> bool uses alloc {
+    let actual = readout(&model,&rule,fields,graph);
+    match actual { Some(_) => false, None => true, }
+}
+
+#[test]
+fn stream_readout_validates_dimensions_and_all_active_heads() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 4;
+    m[1] = 8;
+    let nodes = [count::NODES,1,0];
+    let edges = [count::EDGES,1,0];
+    assert !invalid(&m,&nodes,1,false) && invalid(&m,&edges,1,false);
+    assert invalid(&m,&nodes,0,true) && invalid(&m,&nodes,9,true) && invalid(&m,&nodes,17,false);
+    assert invalid(&m[0..0],&nodes,1,true) && invalid(&m[0..239],&nodes,1,true);
+    m[239] = 511;
+    assert invalid(&m,&nodes,1,true);
+    m[239] = 255;
+    m[20] = 256;
+    assert invalid(&m,&nodes,1,true);
+    m[20] = 255;
+    m[1] = 9;
+    assert invalid(&m,&nodes,1,true);
+    m[1] = 1;
+    m[0] = u64::MAX;
+    assert invalid(&m,&nodes,1,true);
+}

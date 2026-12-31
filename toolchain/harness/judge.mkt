@@ -1,0 +1,75 @@
+// Judge the cases of a compiled suite, for harness/check.sh. It prints what
+// `kamotsu test --native` prints for them.
+//   native-judge CASES PROGRAM DIRECTORY MODE MILLISECONDS SOURCES human|json
+// CASES is the file of core-tests, PROGRAM the compiled suite and DIRECTORY
+// where the cases run. MODE is native, asan or tsan. A case that runs longer
+// than the time given is stopped. SOURCES is the package directory.
+// Status: 0 when every case with a harness agrees, 1 when one disagrees, 2
+// for a wrong command line or file, 3 when a case could not run.
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn stop(words: &[u8], more: &[u8]) uses io {
+    eprint_bytes(b"native-judge: ");
+    eprint_bytes(&words);
+    eprint_bytes(&more);
+    eprint_bytes(b"\n");
+}
+
+fn add(root: &[u8], name: &[u8], files: &mut diag::Sources) uses alloc, fs {
+    let path = cert_text::fill(b"{}/{}",&root,&name,b"");
+    let bytes = match std::file_snapshot::read(&path,67108864) { Ok(b) => b, Err(_) => { return; }, };
+    let row = diag::add_source(&mut files,&name,&bytes);
+}
+
+// The sources that the cases name, as far as they are there.
+fn sources(text: &[u8], root: &[u8], files: &mut diag::Sources) uses alloc, fs {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let top = cert_json::read(&text,&mut d,&mut problem);
+    if top == cert_value::NONE { return; }
+    let mut n = cert_value::first(&d,cert_value::find(&d,top,b"files"));
+    while n != cert_value::NONE {
+        let name = cert_value::text(&d,n);
+        add(&root,&name,&mut files);
+        n = cert_value::next(&d,n);
+    }
+}
+
+fn digits(text: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..text.len() { if text[i] < 48 || text[i] > 57 || n > 1000000000 { return 0; } n = n*10+(text[i]-48) as u64; }
+    n
+}
+
+fn work() -> Option<u8> uses alloc, env, fs, io, time {
+    let cases = path_argument(1)?;
+    let program = path_argument(2)?;
+    let dir = path_argument(3)?;
+    let mode = path_argument(4)?;
+    let limit = path_argument(5)?;
+    let root = path_argument(6)?;
+    let form = path_argument(7)?;
+    if !is(&mode,b"native") && !is(&mode,b"asan") && !is(&mode,b"tsan") || digits(&limit) == 0 { return None; }
+    let text = match std::file_snapshot::read(&cases,1073741824) { Ok(t) => t, Err(_) => { stop(b"cannot read ",&cases); return Some(2); }, };
+    let mut c = dr_native_judge::read(&text);
+    if c.problem.len() > 0 { stop(b"not the cases of core-tests: ",&c.problem); return Some(2); }
+    let mut files = diag::sources();
+    sources(&text,&root,&mut files);
+    let mut r = cmd_report::reporter(is(&form,b"json"),false);
+    dr_native_judge::skips(&mut r,&mut c,&mode,&files);
+    if c.built > 0 {
+        let good = dr_native_judge::judge(&mut r,&mut c,&program,&dir,&mode,digits(&limit),&files);
+        if !good { return Some(3); }
+    }
+    dr_native_judge::total(&r,&c);
+    if c.disagreed > 0 { Some(1) } else { Some(0) }
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    match work() {
+        Some(status) => status,
+        None => { stop(b"usage: native-judge CASES PROGRAM DIRECTORY MODE MILLISECONDS SOURCES human|json",b""); 2 },
+    }
+}

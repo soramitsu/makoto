@@ -1,0 +1,127 @@
+// Exercise the search on finite products and on flat coordinate slices.
+use domain::Axis;
+
+#[test]
+fn finite_products_exhaust_exactly_even_with_ties() uses alloc, time, io {
+    let x = -(1BigInt << 360);
+    let y = 1BigInt << 202;
+    for w in 0usize..5 {
+        for h in 0usize..6 {
+            let bounds = [box_checks::closed(x,x+(w as BigInt)), box_checks::closed(y,y+(h as BigInt))];
+            let mut obs: Vec<BigInt> = vec_new();
+            let r = box_checks::exercise(score::new(score::FLAT),&bounds,100,None,None,&mut obs);
+            assert r.stop == run::EXHAUSTED && r.best == 0;
+            assert r.calls == (w+1)*(h+1);
+            let mut seen = [false; 30];
+            for i in 0usize..r.calls {
+                let a = run::input(&r,&obs,i,0)-x;
+                let b = run::input(&r,&obs,i,1)-y;
+                assert a >= 0 && a <= (w as BigInt) && b >= 0 && b <= (h as BigInt);
+                let id = (a as usize)+(w+1)*(b as usize);
+                assert !seen[id] && run::value(&r,&obs,i) == 0;
+                seen[id] = true;
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_slices_use_the_cursor_until_a_new_best_reopens_search() uses alloc, time, io {
+    let mut bounds: Vec<Axis> = vec_new();
+    assert vec_try_reserve(&mut bounds,48);
+    for j in 0usize..48 { vec_push(&mut bounds,box_checks::closed(0,1)); }
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(score::new(score::CURSOR),&bounds,300,None,None,&mut obs);
+    assert r.stop == run::BUDGET && r.calls == 300;
+    assert run::value(&r,&obs,r.best) == -1 && r.best+1 < r.calls;
+    // Cursor point 3 improves on the flat starting point. Restarting its
+    // local search changes one bit. Continuing to point 4 changes three.
+    let mut changed = 0usize;
+    for j in 0usize..48 {
+        let bit = run::input(&r,&obs,r.best,j);
+        if j < 2 { assert bit == 1; } else { assert bit == 0; }
+        if run::input(&r,&obs,r.best+1,j) != bit { changed += 1; }
+    }
+    assert changed == 1;
+}
+
+#[test]
+fn open_queries_can_leave_flat_coordinate_slices() uses alloc, time, io {
+    let axis = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let bounds = [axis,axis];
+    let mut obs: Vec<BigInt> = vec_new();
+    let mut prefix: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(score::new(score::JOINT),&bounds,32,Some(0BigInt),None,&mut obs);
+    let short = box_checks::exercise(score::new(score::JOINT),&bounds,3,Some(0BigInt),None,&mut prefix);
+    assert r.stop == run::TARGET && r.calls >= 3 && short.calls == 3;
+    for i in 0usize..3 {
+        for j in 0usize..2 {
+            assert run::input(&r,&obs,i,j) == run::input(&short,&prefix,i,j);
+        }
+        assert run::value(&r,&obs,i) == run::value(&short,&prefix,i);
+    }
+    assert run::input(&r,&obs,r.best,0) == 1 && run::input(&r,&obs,r.best,1) == 1;
+}
+
+// Derive each expected cost from the point's ordinal, independently of
+// the objective callback, search order and solver's duplicate index.
+fn mix(z: u64) -> u64 {
+    let a = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+fn reference(seed: u64, widths: &[usize], ordinal: usize) -> BigInt {
+    let mut row = seed;
+    let mut remaining = ordinal;
+    for j in 0usize..widths.len() {
+        // The first two coordinates on each axis encode -2 and -1.
+        let word = ((remaining%widths[j]) as u64) -% 2;
+        row = mix(row ^ word);
+        remaining /= widths[j];
+    }
+    ((row%97) as BigInt)-40
+}
+
+#[test]
+fn small_boxes_match_brute_force() uses alloc, time, io {
+    for seed in 0usize..60 {
+        let d = 1+seed%3;
+        let mut bounds: Vec<Axis> = vec_new();
+        assert vec_try_reserve(&mut bounds,d);
+        let mut widths = [0usize; 3];
+        let mut size = 1usize;
+        for j in 0usize..d {
+            let side = mix((seed*7+j) as u64) & 7;
+            widths[j] = (side as usize)+1;
+            size *= widths[j];
+            vec_push(&mut bounds,box_checks::closed(-2,(side as BigInt)-2));
+        }
+        let mut low = reference(seed as u64,&widths[0..d],0);
+        for i in 1usize..size {
+            let value = reference(seed as u64,&widths[0..d],i);
+            if value < low { low = value; }
+        }
+        for mode in 0usize..2 {
+            let mut source = score::new(score::GRID);
+            source.seed = seed as u64;
+            let mut obs: Vec<BigInt> = vec_new();
+            let r = box_checks::exercise(source,&bounds,size+9*mode,None,None,&mut obs);
+            assert r.stop == run::EXHAUSTED && r.calls == size;
+            assert run::value(&r,&obs,r.best) == low;
+            let mut seen = [false; 512];
+            for i in 0usize..size {
+                let mut id = 0usize;
+                let mut stride = 1usize;
+                for j in 0usize..d {
+                    let x = run::input(&r,&obs,i,j)+2;
+                    assert x >= 0 && x < (widths[j] as BigInt);
+                    id += stride*(x as usize);
+                    stride *= widths[j];
+                }
+                assert !seen[id] && run::value(&r,&obs,i) == reference(seed as u64,&widths[0..d],id);
+                seen[id] = true;
+            }
+        }
+    }
+}

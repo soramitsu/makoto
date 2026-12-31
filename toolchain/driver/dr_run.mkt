@@ -1,0 +1,244 @@
+// `kamotsu run`, `kamotsu test` and `kamotsu lint`. The first two prove the
+// package first. The interpreter and the linter are programs of their own.
+//
+// Interface
+//   run(r, root, f, carried)      `kamotsu run`
+//   test(r, root, f, carried)     `kamotsu test` without --bounds
+//   case(r, root, p, carried, stage, reason)
+//                                 the same without options for a package that
+//                                 is loaded: where it ended (check, test or
+//                                 done) and why
+//   lint(r, root, f, carried)     `kamotsu lint`
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use int_options::Options;
+use src_object::Object;
+
+const INTERPRETER: [u8; 8] = b"core-run";
+const LINTER: [u8; 11] = b"makoto-lint";
+const USAGE: i32 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn usage(message: &[u8]) -> i32 uses alloc,io { cmd_help::usage(&message); USAGE }
+
+struct Asked {
+    options: Options,
+    // The flags of the interpreter as they were given, with their values.
+    words: List,
+    native: bool, sanitize: bool, coverage: Vec<u8>, problem: Vec<u8>,
+    // Where the interpreter writes why it failed.
+    reason: Vec<u8>
+}
+
+// `testing` admits the options of `kamotsu test`.
+fn asked(root: &[u8], args: &List, testing: bool) -> Asked uses alloc,fs {
+    let options = int_options::options();
+    let words = cert_text::list();
+    let mut a = Asked { options: options, words: words, native: false, sanitize: false, coverage: vec_new(), problem: vec_new(), reason: vec_new() };
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count && a.problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        let mut value: Vec<u8> = vec_new();
+        if i+1 < count { let next = cert_text::entry(&args,i+1); put(&mut value,&next); }
+        i += 1;
+        let how = int_options::accept(&mut a.options,&arg,&value);
+        if how == int_options::REFUSED { put(&mut a.problem,&a.options.message); continue; }
+        if how == int_options::ACCEPTED {
+            cert_text::push(&mut a.words,&arg);
+            cert_text::push(&mut a.words,&value);
+            i += 1;
+            continue;
+        }
+        if !testing { let why = fill(b"unexpected argument `{}` for `kamotsu run`",&arg,b"",b""); put(&mut a.problem,&why); continue; }
+        if is(&arg,b"--native") { a.native = true; continue; }
+        if is(&arg,b"--sanitize") { a.sanitize = true; continue; }
+        let plain = is(&arg,b"--coverage");
+        if !plain && !is(&arg,b"--coverage-report") { let why = fill(b"unexpected argument `{}` for `kamotsu test`",&arg,b"",b""); put(&mut a.problem,&why); continue; }
+        if a.coverage.len() > 0 { put(&mut a.problem,b"supply one coverage output"); continue; }
+        if plain { let path = src_object::below(&root,b"target/coverage/lcov.info"); put(&mut a.coverage,&path); continue; }
+        i += 1;
+        if value.len() == 0 || value[0] == 45 { put(&mut a.problem,b"--coverage-report requires a file"); continue; }
+        put(&mut a.coverage,&value);
+    }
+    if a.problem.len() == 0 && a.sanitize && !a.native { put(&mut a.problem,b"--sanitize builds the native tests and needs --native"); }
+    a
+}
+
+fn told(r: &Reporter, o: &Options) uses alloc,io {
+    if !r.json || int_options::is_default(&o) { return; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    if o.alloc_mode == int_state::NEVER_FAILS { let none = cert_value::null(&mut d); cert_value::member(&mut d,t,b"alloc_fail",none); }
+    else {
+        let part = cert_value::put_table(&mut d,t,b"alloc_fail");
+        // An allocation is counted from 1 on the command line.
+        if o.alloc_mode == int_state::FAILS_AT { cert_value::put_integer(&mut d,part,b"at",(o.alloc_number+1) as i64); }
+        else { cert_value::put_integer(&mut d,part,b"seed",o.alloc_number as i64); }
+    }
+    cert_value::put_integer(&mut d,t,b"sched_seed",o.sched_seed as i64);
+    if o.world_path.len() > 0 { cert_value::put_text(&mut d,t,b"world",&o.world_path); }
+    else { let none = cert_value::null(&mut d); cert_value::member(&mut d,t,b"world",none); }
+    cmd_report::record(&r,b"interpreter-options",&mut d,t);
+}
+
+// The program files that belong to the package itself.
+fn owned(p: &Package, c: &mut host::Command) uses alloc {
+    let mut mine = cert_text::list();
+    let node = p.node;
+    let mut n = cert_value::first(&p.t.g.d,find(&p.t.g.d,node,b"paths"));
+    while n != NONE {
+        let path = cert_value::text(&p.t.g.d,n);
+        let module = src_graph::source_module(&path);
+        if module.len() > 0 { cert_text::push(&mut mine,&path); }
+        n = cert_value::next(&p.t.g.d,n);
+    }
+    for i in 0usize..cert_text::entries(&mine) {
+        let path = cert_text::entry(&mine,i);
+        host::arg(&mut c,b"--coverage-file");
+        host::arg(&mut c,&path);
+    }
+}
+
+// Paths of one report must stay apart when several packages are joined. A
+// package that the source lock pins is tested from a control directory.
+fn prefix(p: &Package, root: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    if cmd_graph::pin(&p.t,&p.i.root) != NONE { return out; }
+    let here = match host::canonical(b".") { Ok(path) => path, Err(_) => { return out; }, };
+    if root.len() <= here.len()+1 || !is(&root[0..here.len()],&here) || root[here.len()] != 47 { return out; }
+    put(&mut out,&root[here.len()+1..root.len()]);
+    put(&mut out,b"/");
+    out
+}
+
+fn interpreted(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], a: &Asked, testing: bool) -> i32 uses alloc,env,fs,io {
+    let mut c = dr_stage::command(&s,&INTERPRETER);
+    let core = src_object::below(&dir,b"core.json");
+    let sources = src_object::below(&dir,b"sources");
+    if testing { host::arg(&mut c,b"test"); } else { host::arg(&mut c,b"run"); }
+    host::arg(&mut c,&core);
+    host::arg(&mut c,b"--sources");
+    host::arg(&mut c,&sources);
+    host::arg(&mut c,b"--message-format");
+    if r.json { host::arg(&mut c,b"json"); } else { host::arg(&mut c,b"human"); }
+    for i in 0usize..cert_text::entries(&a.words) { let word = cert_text::entry(&a.words,i); host::arg(&mut c,&word); }
+    if !int_options::is_default(&a.options) { host::arg(&mut c,b"--options-told"); }
+    if a.reason.len() > 0 { host::arg(&mut c,b"--reason"); host::arg(&mut c,&a.reason); }
+    if a.coverage.len() > 0 {
+        host::arg(&mut c,b"--coverage-report");
+        host::arg(&mut c,&a.coverage);
+        let before = prefix(&p,&root);
+        if before.len() > 0 { host::arg(&mut c,b"--coverage-prefix"); host::arg(&mut c,&before); }
+        owned(&p,&mut c);
+    }
+    dr_stage::pass(&mut r,&s,&c,&INTERPRETER)
+}
+
+fn proved(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, a: &Asked, testing: bool) -> i32 uses alloc,env,fs,io,time {
+    let s = dr_stage::stages(&carried);
+    let mut what = cert_text::copy(b"run");
+    if testing { cert_text::reset(&mut what,b"test"); }
+    if testing && a.native { cert_text::reset(&mut what,b"test --native"); }
+    let o = cmd_approval::operation(&what,cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    let mut p = match dr_load::load(&mut r,&root,&f,&o,true,&carried,&mut unused) { Some(made) => made, None => { return 1; }, };
+    if !testing && p.i.library {
+        cmd_report::refuse(&mut r,b"K0003",b"a source library has no entry point; run a binary consumer or use kamotsu test");
+        return 1;
+    }
+    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    if dir.len() == 0 { return 1; }
+    let mut code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
+    if code == 0 {
+        code = interpreted(&mut r,&p,&s,&dir,&root,&a,testing);
+        // A failed test is still compared, a run without a verdict is not.
+        if testing && a.native && (code == 0 || code == 1) {
+            code = dr_native::compare(&mut r,&mut p,&s,&dir,&root,&carried,&a.words,&a.options,a.sanitize,code);
+        }
+    }
+    dr_stage::remove(&dir);
+    code
+}
+
+// What the interpreter wrote about a failure.
+fn failure(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let words = match std::file_snapshot::read(&path,65536) { Ok(data) => data, Err(_) => { return cert_text::copy(b"the interpreter did not finish"); }, };
+    words
+}
+
+pub fn case(r: &mut Reporter, root: &[u8], p: &Package, carried: &Object, stage: &mut Vec<u8>, reason: &mut Vec<u8>) -> i32 uses alloc,env,fs,io,time {
+    let s = dr_stage::stages(&carried);
+    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    let mut code = 1i32;
+    if dir.len() > 0 { code = dr_prove::compile(&mut r,&p,&s,&dir,&root); }
+    if code != 0 {
+        dr_stage::remove(&dir);
+        put(&mut stage,b"check");
+        put(&mut reason,b"the compiler did not admit the package");
+        return code;
+    }
+    let none = cert_text::list();
+    let mut a = asked(&root,&none,true);
+    let path = src_object::below(&dir,b"reason");
+    put(&mut a.reason,&path);
+    code = interpreted(&mut r,&p,&s,&dir,&root,&a,true);
+    if code == 0 { put(&mut stage,b"done"); } else { put(&mut stage,b"test"); }
+    if code != 0 {
+        let words = failure(&path);
+        put(&mut reason,&words);
+    }
+    dr_stage::remove(&dir);
+    code
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let a = asked(&root,&f.rest,false);
+    if a.problem.len() > 0 { return usage(&a.problem); }
+    told(&r,&a.options);
+    proved(&mut r,&root,&f,&carried,&a,false)
+}
+
+pub fn test(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let a = asked(&root,&f.rest,true);
+    if a.problem.len() > 0 { return usage(&a.problem); }
+    if a.sanitize && cmd_flags::has(&f,b"expected") {
+        cmd_report::refuse(&mut r,b"K0001",b"sanitizers require --native and cannot use a test-native approval that omits the sanitizer runtimes");
+        return USAGE;
+    }
+    told(&r,&a.options);
+    proved(&mut r,&root,&f,&carried,&a,true)
+}
+
+pub fn lint(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let count = cert_text::entries(&f.rest);
+    let mut deny = false;
+    if count > 0 { let word = cert_text::entry(&f.rest,0); deny = is(&word,b"--deny-division"); }
+    if count > 1 || count == 1 && !deny { return usage(b"`kamotsu lint` takes only --deny-division"); }
+    let s = dr_stage::stages(&carried);
+    let o = cmd_approval::operation(b"lint",cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    let p = match dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused) { Some(made) => made, None => { return 1; }, };
+    if s.problem.len() > 0 { cmd_report::refuse(&mut r,b"K0101",&s.problem); return dr_stage::INFRASTRUCTURE; }
+    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    if dir.len() == 0 { return 1; }
+    let mut c = dr_stage::command(&s,&LINTER);
+    if deny { host::arg(&mut c,b"--deny-division"); }
+    host::arg(&mut c,b"--message-format");
+    if r.json { host::arg(&mut c,b"json"); } else { host::arg(&mut c,b"human"); }
+    let core = src_object::below(&dir,b"core.json");
+    let sources = src_object::below(&dir,b"sources");
+    host::arg(&mut c,&core);
+    host::arg(&mut c,&sources);
+    let code = dr_stage::pass(&mut r,&s,&c,&LINTER);
+    dr_stage::remove(&dir);
+    code
+}

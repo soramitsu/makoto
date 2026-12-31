@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
     checker=$tmp/report_checks
-    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+    sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
         "$here" "$checker" >&2
 else
     checker=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")

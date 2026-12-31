@@ -1,0 +1,563 @@
+// The release of owned values (kotowari/03, 6.2). It runs over the bodies of
+// the finished program, so that written returns, the returns of `?` and the
+// ends of loops are treated alike. The validator checks its result on its own.
+//
+// The live owners at a point are a set of locals, one bit for each.
+use diag::Span;
+use fr_core::at;
+use fr_core::content;
+use fr_core::item;
+use fr_core::size;
+use fr_core::variant;
+use fr_state::Env;
+use fr_state::err;
+use fr_state::part;
+use fr_state::tag;
+use fr_state::word;
+
+// How a value is owned. Its release is nothing, a Drop, or an error.
+const PLAIN: u8 = 0;
+const AFFINE: u8 = 1;
+const LINEAR: u8 = 2;
+
+struct Pass {
+    // One cell for each type: its ownership, and whether a move of the enum is
+    // written as a copy.
+    classes: Vec<u8>,
+    copies: Vec<u8>,
+    // The locals of the function at hand, the LOCALDECL list, and its owners.
+    locals: u64,
+    owned: Vec<u64>,
+    // The live owners at the start of each enclosing loop, one set after the
+    // other.
+    loops: Vec<u64>,
+}
+// The new block, and whether control reaches its end.
+#[derive(Copy)]
+struct Out { block: u64, falls: bool }
+
+fn larger(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+// A wrapper makes a value at least affine. Go on below it, because a linear
+// value can be inside a container.
+fn ownership(e: &Env, classes: &[u8], ty: u64) -> u8 {
+    let mut least = PLAIN;
+    let mut t = ty;
+    while true {
+        let k = tag(&e, t);
+        if k == core_ids::TY_TASK { return LINEAR; }
+        if k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED { return larger(least, classes[part(&e, t) as usize]); }
+        if k == core_ids::TY_BOX || k == core_ids::TY_VEC || k == core_ids::TY_MUTEX || k == core_ids::TY_SHARED || k == core_ids::TY_ATOMIC { least = AFFINE; }
+        else if k != core_ids::TY_OPTION && k != core_ids::TY_ARRAY { return least; }
+        t = part(&e, t);
+    }
+    least
+}
+fn of_type(e: &Env, classes: &[u8], def: u64) -> u8 {
+    let k = variant(&e, def);
+    let d = content(&e, def);
+    if k == core_ids::TYPEDEF_REFINE { return ownership(&e, &classes, at(&e, d, core_ids::REFINEDEF_BASE)); }
+    let mut class = PLAIN;
+    let mut i = 0usize;
+    if k == core_ids::TYPEDEF_STRUCT {
+        if at(&e, d, core_ids::STRUCTDEF_LINEAR) != 0 { return LINEAR; }
+        let fields = at(&e, d, core_ids::STRUCTDEF_FIELDS);
+        while i < size(&e, fields) { class = larger(class, ownership(&e, &classes, at(&e, item(&e, fields, i), core_ids::FIELDDEF_TY))); i += 1; }
+        return class;
+    }
+    let rows = at(&e, d, core_ids::ENUMDEF_PAYLOADS);
+    while i < size(&e, rows) {
+        let types = item(&e, rows, i);
+        let mut j = 0usize;
+        while j < size(&e, types) { class = larger(class, ownership(&e, &classes, item(&e, types, j))); j += 1; }
+        i += 1;
+    }
+    class
+}
+// The least solution: a type can reach itself through Box or Vec.
+fn classify(e: &Env, types: u64) -> Vec<u8> uses alloc {
+    let mut classes: Vec<u8> = vec_new();
+    let n = size(&e, types);
+    let ok = vec_try_reserve(&mut classes, n);
+    assert ok;
+    let mut i = 0usize;
+    while i < n { vec_push(&mut classes, PLAIN); i += 1; }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        i = 0;
+        while i < n {
+            let class = of_type(&e, &classes, item(&e, types, i));
+            if class != classes[i] { classes[i] = class; changed = true; }
+            i += 1;
+        }
+    }
+    classes
+}
+fn has_payload(e: &Env, rows: u64) -> bool {
+    let mut i = 0usize;
+    while i < size(&e, rows) { if size(&e, item(&e, rows, i)) != 0 { return true; } i += 1; }
+    false
+}
+// The enums whose moves become copies. The source needs ownership of an enum
+// without `derive(Copy)` even when all its payloads are Copy, and Core has no
+// such mark.
+fn copied_enums(e: &mut Env, types: u64, classes: &[u8]) -> Vec<u8> uses alloc {
+    let v = val_types::start(&e.img);
+    let mut out: Vec<u8> = vec_new();
+    let n = size(&e, types);
+    let ok = vec_try_reserve(&mut out, n);
+    assert ok;
+    let mut i = 0usize;
+    while i < n {
+        let def = item(&e, types, i);
+        let mut found = 0u8;
+        if classes[i] == PLAIN && variant(&e, def) == core_ids::TYPEDEF_ENUM && has_payload(&e, at(&e, content(&e, def), core_ids::ENUMDEF_PAYLOADS)) {
+            let ty = fr_state::ty1(&mut e, core_ids::TY_ENUM, i as u64);
+            if !fr_sema::is_copy(&e, ty) && val_types::is_copy(&e.img, &v, ty) { found = 1; }
+        }
+        vec_push(&mut out, found);
+        i += 1;
+    }
+    out
+}
+
+fn check_elements(e: &mut Env, classes: &[u8], ty: u64, place: Span) uses alloc {
+    let mut t = ty;
+    while true {
+        let k = tag(&e, t);
+        let holds = k == core_ids::TY_VEC || k == core_ids::TY_SHARED;
+        if !holds && k != core_ids::TY_OPTION && k != core_ids::TY_ARRAY && k != core_ids::TY_SLICE && k != core_ids::TY_BOX
+            && k != core_ids::TY_TASK && k != core_ids::TY_MUTEX && k != core_ids::TY_ATOMIC { return; }
+        t = part(&e, t);
+        if holds && ownership(&e, &classes, t) == LINEAR { err(&mut e, fr_codes::LINEAR_ELEMENT, place, b"Vec and Shared cannot contain a linear value"); return; }
+    }
+}
+fn check_type(e: &mut Env, classes: &[u8], def: u64) uses alloc {
+    let k = variant(&e, def);
+    let d = content(&e, def);
+    if k == core_ids::TYPEDEF_REFINE {
+        let place = fr_core::place_of(&e, at(&e, d, core_ids::REFINEDEF_SPAN));
+        let base = at(&e, d, core_ids::REFINEDEF_BASE);
+        check_elements(&mut e, &classes, base, place);
+        return;
+    }
+    let mut i = 0usize;
+    if k == core_ids::TYPEDEF_STRUCT {
+        let place = fr_core::place_of(&e, at(&e, d, core_ids::STRUCTDEF_SPAN));
+        let fields = at(&e, d, core_ids::STRUCTDEF_FIELDS);
+        while i < size(&e, fields) { let ty = at(&e, item(&e, fields, i), core_ids::FIELDDEF_TY); check_elements(&mut e, &classes, ty, place); i += 1; }
+        return;
+    }
+    let place = fr_core::place_of(&e, at(&e, d, core_ids::ENUMDEF_SPAN));
+    let rows = at(&e, d, core_ids::ENUMDEF_PAYLOADS);
+    while i < size(&e, rows) {
+        let types = item(&e, rows, i);
+        let mut j = 0usize;
+        while j < size(&e, types) { let ty = item(&e, types, j); check_elements(&mut e, &classes, ty, place); j += 1; }
+        i += 1;
+    }
+}
+// Operations that release what they are given cannot get a linear value.
+fn check_operation(e: &mut Env, classes: &[u8], f: u64) uses alloc {
+    let made = at(&e, f, core_ids::FUNC_INTRINSIC);
+    if made == 0 { return; }
+    let k = variant(&e, made - 1);
+    let op = content(&e, made - 1);
+    let detaches = k == core_ids::INTRINSIC_SYNC && op == core_ids::SYNCOP_TASKDETACH;
+    if !detaches && (k != core_ids::INTRINSIC_HEAP || (op != core_ids::HEAPOP_BOXTRYNEW && op != core_ids::HEAPOP_SHAREDTRYNEW)) { return; }
+    let locals = at(&e, f, core_ids::FUNC_LOCALS);
+    if size(&e, locals) == 0 { return; }
+    let mut ty = at(&e, item(&e, locals, 0), core_ids::LOCALDECL_TY);
+    if detaches && tag(&e, ty) == core_ids::TY_TASK { ty = part(&e, ty); }
+    if ownership(&e, &classes, ty) != LINEAR { return; }
+    let mut called: Vec<u8> = vec_new();
+    core_types::put_name(&e.img, at(&e, f, core_ids::FUNC_NAME), &mut called);
+    let place = fr_core::place_of(&e, at(&e, f, core_ids::FUNC_SPAN));
+    fr_state::say(&mut e, &called);
+    fr_state::say(&mut e, b" may discard a linear value");
+    fr_state::fail(&mut e, fr_codes::LINEAR_ELEMENT, place);
+}
+
+// ---- Sets of locals --------------------------------------------------------
+
+fn no_locals(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < n / 64 + 1 { word(&mut out, 0); i += 1; }
+    out
+}
+fn has(live: &[u64], l: u64) -> bool { (live[(l / 64) as usize] >> (l % 64) as u32) & 1 != 0 }
+fn add(live: &mut [u64], l: u64) { let k = (l / 64) as usize; live[k] = live[k] | (1u64 << (l % 64) as u32); }
+fn take_out(live: &mut [u64], l: u64) { let k = (l / 64) as usize; live[k] = live[k] & !(1u64 << (l % 64) as u32); }
+fn copy_of(live: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < live.len() { word(&mut out, live[i]); i += 1; }
+    out
+}
+fn put_set(dst: &mut [u64], src: &[u64]) requires dst.len() == src.len() {
+    let mut i = 0usize;
+    while i < src.len() { dst[i] = src[i]; i += 1; }
+}
+fn meet(dst: &mut [u64], src: &[u64]) requires dst.len() == src.len() {
+    let mut i = 0usize;
+    while i < src.len() { dst[i] = dst[i] & src[i]; i += 1; }
+}
+fn same(a: &[u64], b: &[u64]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() { if a[i] != b[i] { return false; } i += 1; }
+    true
+}
+fn within(a: &[u64], b: &[u64]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() { if a[i] & !b[i] != 0 { return false; } i += 1; }
+    true
+}
+fn append(out: &mut Vec<u64>, live: &[u64]) uses alloc { let mut i = 0usize; while i < live.len() { word(&mut out, live[i]); i += 1; } }
+
+// ---- One body --------------------------------------------------------------
+
+fn type_of(e: &Env, p: &Pass, l: u64) -> u64 { at(&e, item(&e, p.locals, l as usize), core_ids::LOCALDECL_TY) }
+fn class_of(e: &Env, p: &Pass, l: u64) -> u8 { ownership(&e, &p.classes, type_of(&e, &p, l)) }
+
+// Read an operand. A move ends the owner, and becomes a copy for an enum of
+// copied_enums. Each move has its own operand node.
+fn consume(e: &mut Env, p: &Pass, o: u64, live: &mut [u64]) {
+    if variant(&e, o) != core_ids::OPERAND_MOVE { return; }
+    let l = content(&e, o);
+    take_out(&mut live, l);
+    let mut ty = type_of(&e, &p, l);
+    while tag(&e, ty) == core_ids::TY_OPTION || tag(&e, ty) == core_ids::TY_ARRAY { ty = part(&e, ty); }
+    if tag(&e, ty) == core_ids::TY_ENUM && p.copies[part(&e, ty) as usize] != 0 { image::set(&mut e.img, o, 0, core_ids::OPERAND_COPY); }
+}
+fn consume_all(e: &mut Env, p: &Pass, list: u64, live: &mut [u64]) {
+    let mut i = 0usize;
+    while i < size(&e, list) { let o = item(&e, list, i); consume(&mut e, &p, o, &mut live); i += 1; }
+}
+fn consume_args(e: &mut Env, p: &Pass, list: u64, live: &mut [u64]) {
+    let mut i = 0usize;
+    while i < size(&e, list) {
+        let a = item(&e, list, i);
+        if variant(&e, a) == core_ids::ARG_VALUE { let o = content(&e, a); consume(&mut e, &p, o, &mut live); }
+        i += 1;
+    }
+}
+fn read_value(e: &mut Env, p: &Pass, rv: u64, live: &mut [u64]) {
+    let k = variant(&e, rv);
+    let x = content(&e, rv);
+    if k == core_ids::RVALUE_USE || k == core_ids::RVALUE_COERCE || k == core_ids::RVALUE_SOME || k == core_ids::RVALUE_UNBOX || k == core_ids::RVALUE_UNPACK { consume(&mut e, &p, x, &mut live); }
+    if k == core_ids::RVALUE_CAST { let o = at(&e, x, core_ids::RVCAST_ARG); consume(&mut e, &p, o, &mut live); }
+    if k == core_ids::RVALUE_UNARY { let o = at(&e, x, core_ids::RVUNARY_ARG); consume(&mut e, &p, o, &mut live); }
+    if k == core_ids::RVALUE_REPEAT { let o = at(&e, x, core_ids::RVREPEAT_ELEM); consume(&mut e, &p, o, &mut live); }
+    if k == core_ids::RVALUE_BINARY {
+        let o = at(&e, x, core_ids::RVBINARY_LHS);
+        consume(&mut e, &p, o, &mut live);
+        let q = at(&e, x, core_ids::RVBINARY_RHS);
+        consume(&mut e, &p, q, &mut live);
+    }
+    if k == core_ids::RVALUE_ARRAY { consume_all(&mut e, &p, x, &mut live); }
+    if k == core_ids::RVALUE_STRUCT { let list = at(&e, x, core_ids::RVSTRUCT_FIELDS); consume_all(&mut e, &p, list, &mut live); }
+    if k == core_ids::RVALUE_VARIANT { let list = at(&e, x, core_ids::RVVARIANT_FIELDS); consume_all(&mut e, &p, list, &mut live); }
+}
+fn begin(p: &Pass, l: u64, live: &mut [u64]) { if has(&p.owned, l) { add(&mut live, l); } }
+
+fn release(e: &mut Env, p: &Pass, out: &mut Vec<u64>, target: u64, class: u8, place: Span) uses alloc {
+    if class == PLAIN { return; }
+    if class == LINEAR {
+        let owner = fr_core::place_of(&e, at(&e, item(&e, p.locals, fr_core::root(&e, target) as usize), core_ids::LOCALDECL_SPAN));
+        err(&mut e, fr_codes::LINEAR_NOT_CONSUMED, place, b"a linear value must be consumed on this path");
+        fr_state::label(&mut e, owner, b"the value is owned here");
+        return;
+    }
+    let body = fr_core::single_field(&mut e, target);
+    let s = fr_core::stmt(&mut e, core_ids::STMTKIND_DROP, body, place);
+    word(&mut out, s);
+}
+// Release what is live and not kept, the last declaration first.
+fn trim(e: &mut Env, p: &Pass, out: &mut Vec<u64>, live: &[u64], keep: &[u64], place: Span) uses alloc {
+    let mut k = live.len();
+    while k > 0 {
+        k -= 1;
+        let rest = live[k] & !keep[k];
+        let mut bit = if rest == 0 { 0u64 } else { 64u64 };
+        while bit > 0 {
+            bit -= 1;
+            if (rest >> bit as u32) & 1 == 0 { continue; }
+            let l = k as u64 * 64 + bit;
+            let target = fr_core::local(&mut e, l);
+            let class_of = class_of(&e, &p, l);
+            release(&mut e, &p, &mut out, target, class_of, place);
+        }
+    }
+}
+// The same at the end of a finished block. Returns the block to use.
+fn trimmed(e: &mut Env, p: &Pass, block: u64, live: &[u64], keep: &[u64], place: Span) -> u64 uses alloc {
+    let mut more: Vec<u64> = vec_new();
+    trim(&mut e, &p, &mut more, &live, &keep, place);
+    if more.len() == 0 { return block; }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < size(&e, block) { word(&mut out, item(&e, block, i)); i += 1; }
+    append(&mut out, &more);
+    fr_state::core_list(&mut e, &out)
+}
+// What a jump to the loop `depth` levels out releases.
+fn loop_edge(e: &mut Env, p: &Pass, out: &mut Vec<u64>, live: &[u64], depth: usize, place: Span) uses alloc {
+    let n = live.len();
+    let first = p.loops.len() - (depth + 1) * n;
+    let keep = copy_of(&p.loops[first..first + n]);
+    if !within(&keep, &live) { err(&mut e, fr_codes::USE_AFTER_MOVE, place, b"an outer owner moved in a loop must be restored before this edge"); }
+    trim(&mut e, &p, &mut out, &live, &keep, place);
+}
+
+// A pattern that takes a linear value apart must name every linear part.
+fn check_pattern(e: &mut Env, p: &Pass, scrutinee: u64, pattern: u64, place: Span) uses alloc {
+    if variant(&e, scrutinee) != core_ids::OPERAND_MOVE { return; }
+    let ty = type_of(&e, &p, content(&e, scrutinee));
+    if ownership(&e, &p.classes, ty) != LINEAR { return; }
+    let k = variant(&e, pattern);
+    let mut lost = k == core_ids::PATTERN_WILDCARD;
+    if k == core_ids::PATTERN_BIND {
+        let binds = at(&e, content(&e, pattern), core_ids::PATTERNBIND_BINDS);
+        let which = at(&e, content(&e, pattern), core_ids::PATTERNBIND_VARIANT) as usize;
+        if tag(&e, ty) == core_ids::TY_OPTION { lost = size(&e, binds) != 0 && item(&e, binds, 0) == 0 && ownership(&e, &p.classes, part(&e, ty)) == LINEAR; }
+        if tag(&e, ty) == core_ids::TY_ENUM {
+            let types = at(&e, e.img.root, core_ids::PROGRAM_TYPES);
+            let rows = at(&e, content(&e, item(&e, types, part(&e, ty) as usize)), core_ids::ENUMDEF_PAYLOADS);
+            let mut i = 0usize;
+            while which < size(&e, rows) && i < size(&e, binds) && i < size(&e, item(&e, rows, which)) {
+                if item(&e, binds, i) == 0 && ownership(&e, &p.classes, item(&e, item(&e, rows, which), i)) == LINEAR { lost = true; }
+                i += 1;
+            }
+        }
+    }
+    if lost { err(&mut e, fr_codes::LINEAR_NOT_CONSUMED, place, b"a linear payload needs a binding"); }
+}
+
+// Whether a pattern moves the payload of an Option into one binding, which
+// Core writes as Some when the payload is copied.
+fn one_binding(e: &Env, pattern: u64) -> bool {
+    if variant(&e, pattern) != core_ids::PATTERN_BIND { return false; }
+    let b = content(&e, pattern);
+    at(&e, b, core_ids::PATTERNBIND_VARIANT) == 1 && size(&e, at(&e, b, core_ids::PATTERNBIND_BINDS)) == 1
+}
+fn switch(e: &mut Env, p: &mut Pass, body: u64, live: &mut [u64], place: Span) -> bool uses alloc {
+    let scrutinee = at(&e, body, core_ids::STMTSWITCH_SCRUTINEE);
+    let moved = variant(&e, scrutinee) == core_ids::OPERAND_MOVE && tag(&e, type_of(&e, &p, content(&e, scrutinee))) == core_ids::TY_OPTION;
+    consume(&mut e, &p, scrutinee, &mut live);
+    let rewrites = moved && variant(&e, scrutinee) == core_ids::OPERAND_COPY;
+    let arms = at(&e, body, core_ids::STMTSWITCH_ARMS);
+    // The live sets at the ends of the arms, one after the other.
+    let mut ends: Vec<u64> = vec_new();
+    let mut falls: Vec<u8> = vec_new();
+    let mut keep = copy_of(&live);
+    let mut any = false;
+    let mut i = 0usize;
+    while i < size(&e, arms) {
+        let arm = item(&e, arms, i);
+        let mut pattern = at(&e, arm, core_ids::SWITCHARM_PATTERN);
+        if rewrites && one_binding(&e, pattern) {
+            let bound = item(&e, at(&e, content(&e, pattern), core_ids::PATTERNBIND_BINDS), 0);
+            pattern = fr_core::pick(&mut e, core_ids::PATTERN_SOME, bound);
+            image::set(&mut e.img, arm, core_ids::SWITCHARM_PATTERN, pattern);
+        }
+        check_pattern(&mut e, &p, scrutinee, pattern, place);
+        let mut own = copy_of(&live);
+        if variant(&e, pattern) == core_ids::PATTERN_BIND {
+            let binds = at(&e, content(&e, pattern), core_ids::PATTERNBIND_BINDS);
+            let mut j = 0usize;
+            while j < size(&e, binds) { let l = item(&e, binds, j); if l != 0 { begin(&p, l - 1, &mut own); } j += 1; }
+        }
+        let inner = at(&e, arm, core_ids::SWITCHARM_BODY);
+        let r = block(&mut e, &mut p, inner, &mut own);
+        image::set(&mut e.img, arm, core_ids::SWITCHARM_BODY, r.block);
+        append(&mut ends, &own);
+        put_flag(&mut falls, r.falls);
+        if r.falls {
+            if any { meet(&mut keep, &own); } else { put_set(&mut keep, &own); any = true; }
+        }
+        i += 1;
+    }
+    if !any { return false; }
+    let n = live.len();
+    i = 0;
+    while i < size(&e, arms) {
+        if falls[i] != 0 {
+            let arm = item(&e, arms, i);
+            let inner = at(&e, arm, core_ids::SWITCHARM_BODY);
+            let whole = trimmed(&mut e, &p, inner, &ends[i * n..i * n + n], &keep, place);
+            image::set(&mut e.img, arm, core_ids::SWITCHARM_BODY, whole);
+        }
+        i += 1;
+    }
+    put_set(&mut live, &keep);
+    true
+}
+fn put_flag(v: &mut Vec<u8>, b: bool) uses alloc { let ok = vec_try_reserve(&mut v, 1); assert ok; vec_push(&mut v, if b { 1u8 } else { 0u8 }); }
+
+fn branch(e: &mut Env, p: &mut Pass, body: u64, live: &mut [u64], place: Span) -> bool uses alloc {
+    let mut left = copy_of(&live);
+    let mut right = copy_of(&live);
+    let first = at(&e, body, core_ids::STMTIF_THEN_BLOCK);
+    let one = block(&mut e, &mut p, first, &mut left);
+    let second = at(&e, body, core_ids::STMTIF_ELSE_BLOCK);
+    let two = block(&mut e, &mut p, second, &mut right);
+    let mut yes = one.block;
+    let mut no = two.block;
+    if one.falls { put_set(&mut live, &left); if two.falls { meet(&mut live, &right); } }
+    else if two.falls { put_set(&mut live, &right); }
+    if one.falls { yes = trimmed(&mut e, &p, yes, &left, &live, place); }
+    if two.falls { no = trimmed(&mut e, &p, no, &right, &live, place); }
+    image::set(&mut e.img, body, core_ids::STMTIF_THEN_BLOCK, yes);
+    image::set(&mut e.img, body, core_ids::STMTIF_ELSE_BLOCK, no);
+    one.falls || two.falls
+}
+fn repeat(e: &mut Env, p: &mut Pass, body: u64, live: &[u64], place: Span) -> bool uses alloc {
+    let before = p.loops.len();
+    append(&mut p.loops, &live);
+    let mut now = copy_of(&live);
+    let head = at(&e, body, core_ids::STMTWHILE_HEAD);
+    let test = block(&mut e, &mut p, head, &mut now);
+    image::set(&mut e.img, body, core_ids::STMTWHILE_HEAD, test.block);
+    if test.falls {
+        if !same(&now, &live) { err(&mut e, fr_codes::USE_AFTER_MOVE, place, b"a loop condition must preserve its live owners"); }
+        let inner = at(&e, body, core_ids::STMTWHILE_BODY);
+        let round = block(&mut e, &mut p, inner, &mut now);
+        let mut whole = round.block;
+        if round.falls {
+            let mut out: Vec<u64> = vec_new();
+            let mut i = 0usize;
+            while i < size(&e, whole) { word(&mut out, item(&e, whole, i)); i += 1; }
+            loop_edge(&mut e, &p, &mut out, &now, 0, place);
+            whole = fr_state::core_list(&mut e, &out);
+        }
+        image::set(&mut e.img, body, core_ids::STMTWHILE_BODY, whole);
+    }
+    fr_state::cut_words(&mut p.loops, before);
+    test.falls
+}
+
+// Rewrite a block. `live` is the set at its start and then at its end.
+fn block(e: &mut Env, p: &mut Pass, body: u64, live: &mut [u64]) -> Out uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    let mut falls = true;
+    while i < size(&e, body) {
+        let s = item(&e, body, i);
+        i += 1;
+        if !falls { word(&mut out, s); continue; }
+        let place = fr_core::place_of(&e, at(&e, s, core_ids::STMT_SPAN));
+        let k = variant(&e, at(&e, s, core_ids::STMT_KIND));
+        let x = content(&e, at(&e, s, core_ids::STMT_KIND));
+        if k == core_ids::STMTKIND_LET {
+            let rv = at(&e, x, core_ids::STMTLET_RV);
+            read_value(&mut e, &p, rv, &mut live);
+            begin(&p, at(&e, x, core_ids::STMTLET_DST), &mut live);
+        }
+        if k == core_ids::STMTKIND_ASSIGN { assign(&mut e, &p, x, &mut out, &mut live, place); }
+        if k == core_ids::STMTKIND_CALL || k == core_ids::STMTKIND_WITHLOCK {
+            let calls = k == core_ids::STMTKIND_CALL;
+            let args = at(&e, x, if calls { core_ids::STMTCALL_ARGS } else { core_ids::STMTWITHLOCK_ARGS });
+            consume_args(&mut e, &p, args, &mut live);
+            let dst = at(&e, x, if calls { core_ids::STMTCALL_DST } else { core_ids::STMTWITHLOCK_DST });
+            if dst != 0 { begin(&p, dst - 1, &mut live); }
+        }
+        if k == core_ids::STMTKIND_SPAWN {
+            let args = at(&e, x, core_ids::STMTSPAWN_ARGS);
+            consume_all(&mut e, &p, args, &mut live);
+            begin(&p, at(&e, x, core_ids::STMTSPAWN_DST), &mut live);
+        }
+        if k == core_ids::STMTKIND_IF { falls = branch(&mut e, &mut p, x, &mut live, place); }
+        if k == core_ids::STMTKIND_SWITCH { falls = switch(&mut e, &mut p, x, &mut live, place); }
+        if k == core_ids::STMTKIND_WHILE { falls = repeat(&mut e, &mut p, x, &live, place); }
+        if k == core_ids::STMTKIND_BREAK || k == core_ids::STMTKIND_CONTINUE {
+            let depth = at(&e, x, 0) as usize;
+            loop_edge(&mut e, &p, &mut out, &live, depth, place);
+            falls = false;
+        }
+        if k == core_ids::STMTKIND_RETURN {
+            let o = at(&e, x, core_ids::STMTRETURN_VALUE);
+            if o != 0 { consume(&mut e, &p, o - 1, &mut live); }
+            let none = no_locals(live.len() * 64 - 64);
+            trim(&mut e, &p, &mut out, &live, &none, place);
+            falls = false;
+        }
+        if k == core_ids::STMTKIND_UNREACHABLE { falls = false; }
+        if k == core_ids::STMTKIND_DROP {
+            // The end of a scope is conditional: the owner may be gone.
+            let target = at(&e, x, core_ids::STMTDROP_PLACE);
+            if size(&e, fr_core::projections(&e, target)) == 0 {
+                let l = fr_core::root(&e, target);
+                if has(&live, l) {
+                    take_out(&mut live, l);
+                    let class = class_of(&e, &p, l);
+                    release(&mut e, &p, &mut out, target, class, place);
+                }
+                continue;
+            }
+        }
+        word(&mut out, s);
+    }
+    Out { block: fr_state::core_list(&mut e, &out), falls: falls }
+}
+fn assign(e: &mut Env, p: &Pass, x: u64, out: &mut Vec<u64>, live: &mut [u64], place: Span) uses alloc {
+    // The new value is evaluated already. In `x = x` the move ends the owner
+    // before its former value is looked at.
+    let target = at(&e, x, core_ids::STMTASSIGN_PLACE);
+    let o = at(&e, x, core_ids::STMTASSIGN_SRC);
+    consume(&mut e, &p, o, &mut live);
+    let l = fr_core::root(&e, target);
+    let whole = size(&e, fr_core::projections(&e, target)) == 0;
+    if variant(&e, o) == core_ids::OPERAND_MOVE && (!whole || !has(&p.owned, l) || has(&live, l)) {
+        let class = class_of(&e, &p, content(&e, o));
+        release(&mut e, &p, &mut out, target, class, place);
+    }
+    if whole { begin(&p, l, &mut live); }
+}
+
+fn function(e: &mut Env, p: &mut Pass, f: u64) uses alloc {
+    let body = at(&e, f, core_ids::FUNC_BODY);
+    if body == 0 { check_operation(&mut e, &p.classes, f); return; }
+    let ret = at(&e, f, core_ids::FUNC_RET);
+    let place = fr_core::place_of(&e, at(&e, f, core_ids::FUNC_SPAN));
+    check_elements(&mut e, &p.classes, ret, place);
+    let locals = at(&e, f, core_ids::FUNC_LOCALS);
+    let params = at(&e, f, core_ids::FUNC_PARAMS);
+    let n = size(&e, locals);
+    let mut live = no_locals(n);
+    p.locals = locals;
+    let none = no_locals(n);
+    let former = mem_replace(&mut p.owned, none);
+    let mut i = 0usize;
+    while i < n {
+        let l = item(&e, locals, i);
+        let ty = at(&e, l, core_ids::LOCALDECL_TY);
+        let at_local = fr_core::place_of(&e, at(&e, l, core_ids::LOCALDECL_SPAN));
+        check_elements(&mut e, &p.classes, ty, at_local);
+        let given = i < size(&e, params);
+        let by_value = !given || at(&e, item(&e, params, i), core_ids::PARAM_MODE) == core_ids::PARAMMODE_VALUE;
+        if at(&e, l, core_ids::LOCALDECL_GHOST) == 0 && by_value && ownership(&e, &p.classes, ty) != PLAIN {
+            add(&mut p.owned, i as u64);
+            if given { add(&mut live, i as u64); }
+        }
+        i += 1;
+    }
+    let r = block(&mut e, &mut p, body - 1, &mut live);
+    image::set(&mut e.img, f, core_ids::FUNC_BODY, r.block + 1);
+    let sites = fr_core::number_block(&mut e, r.block, 0);
+}
+
+// Insert the releases into every body of the program at the root of the image.
+pub fn insert_drops(e: &mut Env) -> bool uses alloc {
+    let before = diag::error_count(&e.diags);
+    let types = at(&e, e.img.root, core_ids::PROGRAM_TYPES);
+    let classes = classify(&e, types);
+    let copies = copied_enums(&mut e, types, &classes);
+    let mut p = Pass { classes: classes, copies: copies, locals: 0, owned: vec_new(), loops: vec_new() };
+    let mut i = 0usize;
+    while i < size(&e, types) { let def = item(&e, types, i); check_type(&mut e, &p.classes, def); i += 1; }
+    let fns = at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    i = 0;
+    while i < size(&e, fns) { let f = item(&e, fns, i); function(&mut e, &mut p, f); i += 1; }
+    diag::error_count(&e.diags) == before
+}

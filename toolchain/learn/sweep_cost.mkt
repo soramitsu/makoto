@@ -1,0 +1,169 @@
+// Objectives for the block and sweep regressions. A query is scored from
+// its coordinates alone, including the cases too close to MAX for a float.
+use history::gap;
+
+pub const RIDGE: usize = 1;
+pub const PLATEAU: usize = 2;
+pub const STEEP: usize = 3;
+pub const BALANCED: usize = 4;
+pub const FLAT: usize = 5;
+pub const GROUPS: usize = 6;
+pub const ROUGH: usize = 7;
+pub const JOINT: usize = 8;
+pub const BITS: usize = 9;
+pub const BOWL: usize = 10;
+pub const OFFSET: usize = 11;
+pub const GREEDY: usize = 12;
+pub const LOW: usize = 13;
+pub const HIGH: usize = 14;
+pub const FINE: usize = 15;
+pub const PRODUCTIVE: usize = 16;
+
+fn barrier(kind: usize, x: &[u128]) -> u128 {
+    let mut moved = 0usize;
+    let mut distance = 0u128;
+    for j in 0usize..x.len() {
+        if x[j] != 60 { moved += 1; distance = gap(x[j],60); }
+    }
+    if kind == STEEP { return if moved == 0 { 1u128 } else { 101u128 }; }
+    if moved == 0 { return 100; }
+    if moved == 1 {
+        if distance == (if kind == RIDGE { 40u128 } else { 15u128 }) { return 1; }
+        if distance == 6 { return if kind == RIDGE { 101u128 } else { 100u128 }; }
+    }
+    200
+}
+
+fn mixed(x: &[u128]) -> u128 {
+    let base = u128::MAX-100;
+    let mut total = 0u128;
+    let mut at_end = false;
+    let mut broad = 0usize;
+    let mut wrong = 0u128;
+    let mut hit = true;
+    for j in 0usize..x.len() {
+        if j%3 == 1 { assert x[j] == 0; continue; }
+        let delta = gap(x[j],64);
+        let goal = if j%3 == 0 { 48u128 } else { 80u128 };
+        if x[j] != goal { hit = false; }
+        if delta == 64 { at_end = true; }
+        if delta == 32 { broad += 1; }
+        if gap(x[j],goal) > 16 { wrong += 1; }
+        total += delta;
+    }
+    if hit { return base-1; }
+    if total == 0 { return base; }
+    if at_end { return base+80; }
+    if broad == 40 { return base+1+wrong; }
+    if total == 6 { return base+1; }
+    base+10
+}
+
+fn full_width(kind: usize, x: &[u128]) -> u128 {
+    let center = 1u128 << 127;
+    let goal = center+(1u128 << 126);
+    let mut reached = 0usize;
+    let mut ends = 0u128;
+    let mut other = false;
+    let mut corner = true;
+    for j in 0usize..x.len() {
+        let v = x[j];
+        if v == goal { reached += 1; }
+        else if v != center { other = true; }
+        if v != 0 && v != u128::MAX { corner = false; }
+        if v == 1 || v == u128::MAX { ends += 1; }
+    }
+    if kind == ROUGH {
+        if reached == 0 && !other { return 10; }
+        if ends >= 1 && ends <= 3 { return 10-ends; }
+        return 11;
+    }
+    let penalty = if corner { x.len() } else if other { 1usize } else { 0usize };
+    (1+x.len()-reached+penalty) as u128
+}
+
+fn alternating(kind: usize, x: &[u128]) -> u128 {
+    let center = 1u128 << 39;
+    let mut error = 0u128;
+    let mut hit = true;
+    let mut moved = 0usize;
+    let mut axis = 0usize;
+    for j in 0usize..x.len() {
+        if j%2 == 1 { assert x[j] == 0; continue; }
+        if kind == BOWL {
+            if x[j] != center+center/4 { hit = false; }
+            let delta = gap(x[j],center+center/80);
+            error += delta*delta;
+        } else if x[j] != 10 { moved += 1; axis = j; }
+    }
+    if kind == BOWL { return if hit { 1u128 } else { 2+error }; }
+    let penalty = if moved == 0 { 0usize } else if moved == 1 { 10+axis%4 } else { 100usize };
+    u128::MAX-1000+(penalty as u128)
+}
+
+fn offset(x: &[u128]) -> u128 {
+    let mut centered = 0usize;
+    let mut ends = 0usize;
+    let mut small = 0usize;
+    let mut contrast = false;
+    let mut lower = 0u128;
+    for j in 0usize..x.len() {
+        let delta = gap(x[j],40000);
+        if delta == 0 { centered += 1; }
+        if delta == 40000 { ends += 1; }
+        if delta == 4000 { small += 1; }
+        if delta == 36000 { contrast = true; }
+        if x[j] == 4000 { lower += 1; }
+    }
+    if centered == 132 { return 10000; }
+    if ends == 132 { return 11000; }
+    if small == 1 && centered == 131 { return 9990; }
+    if contrast { return 11000+lower; }
+    10100
+}
+
+fn sweep(kind: usize, span: u128, x: &[u128]) -> u128 {
+    let mut ends = 0u128;
+    let mut zero = false;
+    let mut center = true;
+    for j in 0usize..x.len() {
+        if x[j] == 0 || x[j] == span { ends += 1; }
+        if x[j] == 0 { zero = true; }
+        if x[j] != span/2 { center = false; }
+    }
+    if center { return 10; }
+    if kind == GREEDY && ends == 1 { return 9; }
+    if kind == HIGH && ends == 1 { return if zero { 20u128 } else { 30u128 }; }
+    if kind == PRODUCTIVE {
+        if ends >= 1 && ends <= 6 { return 10-ends; }
+        if ends == 7 { return 9; }
+    }
+    11
+}
+
+pub fn evaluate(kind: usize, span: u128, x: &[u128]) -> u128 {
+    if kind <= STEEP { return barrier(kind,&x); }
+    if kind == BALANCED { return mixed(&x); }
+    if kind == FLAT {
+        let mut far = 0u128;
+        for j in 0usize..x.len() {
+            let delta = gap(x[j],64);
+            if delta > far { far = delta; }
+        }
+        if far == 0 { return 100; }
+        if far == 6 { return 101; }
+        if far == 64 { return 180; }
+        return 110;
+    }
+    if kind == GROUPS || kind == ROUGH { return full_width(kind,&x); }
+    if kind == JOINT {
+        let mut cost = u128::MAX-2000;
+        for j in 0usize..x.len() { cost += gap(x[j],if j%2 == 0 { 20u128 } else { 80u128 }); }
+        return cost;
+    }
+    if kind == BITS { return 1; }
+    if kind == BOWL || kind == FINE { return alternating(kind,&x); }
+    if kind == OFFSET { return offset(&x); }
+    assert kind == GREEDY || kind == LOW || kind == HIGH || kind == PRODUCTIVE;
+    sweep(kind,span,&x)
+}

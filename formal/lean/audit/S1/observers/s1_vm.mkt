@@ -1,0 +1,387 @@
+// Runs of the production interpreter on the Core of a release and on the
+// control programs of the frame proofs. Each run has to return without a
+// failed, undecided or unexplored check and without output, allocations or
+// tasks. The reports are compact JSON on one line, or one row per line.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_ids::INTTY_U16;
+use core_ids::INTTY_U8;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use s1_rows::contents;
+use s1_rows::failed;
+use s1_rows::put;
+use s1_rows::put_number;
+use s1_rows::same_text;
+
+// ---- Programs ----------------------------------------------------------------
+
+// The program in a file, which has to be canonical and complete Core.
+pub fn release(path: &[u8]) -> Option<Image> uses alloc,fs,io {
+    let core = contents(&path)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&core)?;
+    let again = image::encode(&s,ty,&p,p.root)?;
+    if !same_text(&core,&again) { failed(b"the program is not in canonical form"); return None; }
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PLAIN);
+    if !val_diag::clean(&v) { let words = val_diag::render(&p,&v); failed(&words); return None; }
+    if !admitted(&p) { return None; }
+    Some(p)
+}
+fn admitted(p: &Image) -> bool uses alloc,io {
+    let mut said: Vec<u8> = vec_new();
+    let good = int_admit::admitted(&p,&mut said);
+    if !good { failed(&said); }
+    good
+}
+
+// ---- Values ------------------------------------------------------------------
+
+fn bytes(h: &mut Heap, data: &[u8]) -> V uses alloc {
+    let d = int_heap::block(&mut h,2*data.len(),data.len() as u64);
+    for i in 0usize..data.len() { int_heap::set(&mut h,d,i,int_heap::number(INTTY_U8,data[i] as u64)); }
+    V { t: int_heap::ARRAY, d: d }
+}
+// A block of up to two values as an array or as a value of struct `id`.
+fn pack(h: &mut Heap, form: u64, a: V, b: V, count: usize) -> V uses alloc {
+    let d = int_heap::block(&mut h,2*count,count as u64);
+    int_heap::set(&mut h,d,0,a);
+    if count > 1 { int_heap::set(&mut h,d,1,b); }
+    V { t: form, d: d }
+}
+fn structure(id: u64) -> u64 { int_heap::STRUCT | (id << 32) }
+
+// The bytes in a value of arrays and structs, in order.
+fn flatten(h: &Heap, v: V, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    if int_heap::is_int(v) {
+        if int_heap::int_type(v) != INTTY_U8 || v.d > 255 { return false; }
+        core_types::append_byte(&mut out,v.d as u8);
+        return true;
+    }
+    let k = int_heap::kind(v);
+    if k != int_heap::ARRAY && k != int_heap::STRUCT { return false; }
+    for i in 0usize..int_heap::len(&h,v.d) { if !flatten(&h,int_heap::at(&h,v.d,i),&mut out,fuel-1) { return false; } }
+    true
+}
+
+// ---- Runs --------------------------------------------------------------------
+
+// Run function `id` with the arguments in `args`. The answer is its frame, or
+// 0 when the run is not as clean as every run of these reports has to be.
+fn run(x: &mut Exec, p: &Image, id: u64, args: &[u64]) -> u64 uses alloc,io {
+    int_state::reset(&mut x);
+    let mut said: Vec<u8> = vec_new();
+    let none = [0u64;1];
+    let frame = int_run::prepare(&mut x,&p,id,&args,&none[0..0],&mut said);
+    if frame == 0 { failed(&said); return 0; }
+    if !int_run::call(&mut x,&p,frame,true) { failed(b"a run that does not return"); return 0; }
+    if x.failed+x.unknown+x.ill_defined+x.unexplored != 0 || x.violations.len() != 0 || x.undecided.len() != 0
+        || x.domain.len() != 0 || x.conformance.len() != 0 || x.dropped != 0 { failed(b"a check did not hold"); return 0; }
+    if x.out.len() != 0 || x.err.len() != 0 || x.allocations != 0 || x.s.spawned != 0 { failed(b"output, storage or a task"); return 0; }
+    frame
+}
+fn put_bytes(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..data.len() { if i > 0 { put(&mut out,b","); } put_number(&mut out,data[i] as u64); }
+    put(&mut out,b"]");
+}
+fn put_cost(out: &mut Vec<u8>, x: &Exec) uses alloc {
+    put(&mut out,b",");
+    put_number(&mut out,x.steps);
+    put(&mut out,b",");
+    put_number(&mut out,x.held);
+    put(&mut out,b",");
+}
+// The final value of parameter k, which has the type of the parameter. Its
+// bytes follow each other.
+fn written(x: &Exec, p: &Image, k: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let v = int_run::referent(&x,&p,k);
+    let local = get(&p,item(&p,get(&p,x.func,core_ids::FUNC_LOCALS),k),core_ids::LOCALDECL_TY);
+    int_run::fits(&x.h,&p,v,local) && flatten(&x.h,v,&mut out,8)
+}
+
+// ---- The loan counter --------------------------------------------------------
+
+fn pair_row(h: &mut Heap, data: &[u8], from: usize) -> V uses alloc {
+    let head = bytes(&mut h,&data[from..from+6]);
+    pack(&mut h,structure(0),head,int_heap::number(INTTY_U8,data[from+6] as u64),2)
+}
+fn pair(h: &mut Heap, data: &[u8], from: usize) -> V uses alloc {
+    let a = pair_row(&mut h,&data,from);
+    let b = pair_row(&mut h,&data,from+7);
+    pack(&mut h,structure(1),a,b,2)
+}
+fn pairs(h: &mut Heap, data: &[u8]) -> V uses alloc {
+    let a = pair(&mut h,&data,0);
+    let b = pair(&mut h,&data,14);
+    pack(&mut h,int_heap::ARRAY,a,b,2)
+}
+
+// The two calls to fan sandwich the copy of the other pair's right flag. The
+// final operation copies left.bytes[2] to right.bytes[1]. The complete update
+// is idempotent, so the final dispatch of count suffices even at zero.
+fn expected(data: &[u8]) -> [u8;28] {
+    let mut out = [0u8;28];
+    for i in 0usize..28 { out[i] = data[i]; }
+    out[14] = data[13];
+    out[16] = 8;
+    out[20] = 9;
+    out[21] = data[13];
+    out[22] = 8;
+    out[27] = 9;
+    out
+}
+// Distinct inputs whose bytes are x plus multiples of 89.
+fn input(x: usize, out: &mut [u8]) { for i in 0usize..out.len() { out[i] = ((x+i*89)%256) as u8; } }
+
+fn counted(x: &mut Exec, p: &Image, id: u64, n: usize, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut data = [0u8;28];
+    input(n,&mut data);
+    let value = pairs(&mut x.h,&data);
+    let first = int_heap::number(INTTY_U8,n as u64);
+    let args = [first.t, first.d, value.t, value.d];
+    let frame = run(&mut x,&p,id,&args);
+    if frame == 0 { return None; }
+    let answer = x.returned;
+    let ty = if id == 9 { INTTY_U16 } else { INTTY_U8 };
+    let mut wanted = n as u64;
+    if id != 9 { wanted -= 1; }
+    if !int_heap::is_int(answer) || int_heap::int_type(answer) != ty || answer.d != wanted { failed(b"another scalar return"); return None; }
+    let mut after: Vec<u8> = vec_new();
+    let after_all = expected(&data);
+    if !written(&x,&p,1,&mut after) { failed(b"another type of the final value"); return None; }
+    if !same_text(&after,&after_all) { failed(b"another final value"); return None; }
+    put(&mut out,b"[");
+    put_number(&mut out,id);
+    put(&mut out,b",");
+    put_number(&mut out,n as u64);
+    put_cost(&mut out,&x);
+    put_bytes(&mut out,&data);
+    put(&mut out,b",");
+    put_number(&mut out,answer.d);
+    put(&mut out,b",");
+    put_bytes(&mut out,&after);
+    put(&mut out,b"]");
+    int_heap::release(&mut x.h,value);
+    Some(())
+}
+// Rows of function, input, steps, held checks, bytes before, answer and bytes
+// after.
+pub fn counter(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let p = release(&path)?;
+    let mut x = int_state::exec(&p);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    for k in 0usize..511 {
+        if k > 0 { put(&mut out,b","); }
+        let mut id = 9u64;
+        let mut n = k;
+        if k > 255 { id = 10; n = k-255; }
+        let done = counted(&mut x,&p,id,n,&mut out)?;
+    }
+    put(&mut out,b"]\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// ---- Forwarded loans ---------------------------------------------------------
+
+fn strip(h: &mut Heap, data: &[u8]) -> V uses alloc {
+    let cells = bytes(&mut h,&data);
+    pack(&mut h,structure(0),cells,cells,1)
+}
+fn device(h: &mut Heap, data: &[u8]) -> V uses alloc {
+    let a = strip(&mut h,&data[0..11]);
+    let b = strip(&mut h,&data[11..22]);
+    pack(&mut h,structure(1),a,b,2)
+}
+fn forwarded(x: &mut Exec, p: &Image, id: u64, n: usize, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut data = [0u8;22];
+    input(n,&mut data);
+    let value = device(&mut x.h,&data);
+    let args = [value.t, value.d];
+    let frame = run(&mut x,&p,id,&args);
+    if frame == 0 { return None; }
+    if int_heap::kind(x.returned) != int_heap::UNIT { failed(b"a return other than unit"); return None; }
+    let mut after: Vec<u8> = vec_new();
+    if !written(&x,&p,0,&mut after) || after.len() != 22 { failed(b"another type of the final value"); return None; }
+    put(&mut out,b"[");
+    put_number(&mut out,id);
+    put_cost(&mut out,&x);
+    put_bytes(&mut out,&data);
+    put(&mut out,b",");
+    put_bytes(&mut out,&after);
+    put(&mut out,b"]");
+    int_heap::release(&mut x.h,value);
+    Some(())
+}
+// Rows of function, steps, held checks, bytes before and bytes after, for
+// every borrower and 256 distinct devices.
+pub fn forward(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let p = release(&path)?;
+    let mut x = int_state::exec(&p);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    for id in 5usize..10 {
+        for n in 0usize..256 {
+            if id > 5 || n > 0 { put(&mut out,b","); }
+            let done = forwarded(&mut x,&p,id as u64,n,&mut out)?;
+        }
+    }
+    put(&mut out,b"]\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// ---- Frame controls ----------------------------------------------------------
+
+// Core text without a location. `%s` stands for the span and `%n` for the
+// number of the statement.
+fn say(out: &mut Vec<u8>, form: &[u8], site: u64) uses alloc {
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i+1 < form.len() {
+        if form[i] == 37 && (form[i+1] == 115 || form[i+1] == 110) {
+            put(&mut out,&form[from..i]);
+            if form[i+1] == 115 { put(&mut out,b"{\"file\":4294967295,\"hi\":0,\"lo\":0}"); }
+            else { put_number(&mut out,site); }
+            i += 2;
+            from = i;
+        } else { i += 1; }
+    }
+    put(&mut out,&form[from..form.len()]);
+}
+fn printer(out: &mut Vec<u8>, op: &[u8], name: &[u8], ty: &[u8]) uses alloc {
+    put(&mut out,b"{\"body\":null,\"decreases\":[],\"effects\":[\"Io\"],\"ensures\":[],\"intrinsic\":\"");
+    put(&mut out,&op);
+    put(&mut out,b"\",\"locals\":[");
+    if ty.len() > 0 { put(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}},"); say(&mut out,b"\"span\":%s,\"ty\":",0); put(&mut out,&ty); put(&mut out,b"}"); }
+    put(&mut out,b"],\"name\":{\"module\":\"@builtin\",\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"},\"params\":[");
+    if ty.len() > 0 { put(&mut out,b"{\"local\":0,\"mode\":\"Value\"}"); }
+    say(&mut out,b"],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":%s,\"test\":false},",0);
+}
+fn boolean(out: &mut Vec<u8>, b: bool) uses alloc { put(&mut out,b"{\"Const\":{\"Bool\":"); if b { put(&mut out,b"true}}"); } else { put(&mut out,b"false}}"); } }
+fn returns(out: &mut Vec<u8>, b: bool, site: u64) uses alloc {
+    put(&mut out,b"{\"kind\":{\"Return\":{\"value\":");
+    boolean(&mut out,b);
+    say(&mut out,b"}},\"site\":%n,\"span\":%s}",site);
+}
+
+// `clear` sets its flag to false and returns `answer`, in the second shape
+// after a branch on it. `root` calls it while its own flag is set and returns
+// `out`, or in the bad program the result of a call that may not happen. The
+// locals have the numbers of FrameEventControls: on, the temporary and out.
+fn control(branch: bool, answer: bool, bad: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[],\"fns\":[");
+    printer(&mut out,b"PrintInt",b"print_int",b"{\"Int\":\"I64\"}");
+    printer(&mut out,b"PrintUint",b"print_uint",b"{\"Int\":\"U64\"}");
+    printer(&mut out,b"PrintBool",b"print_bool",b"\"Bool\"");
+    printer(&mut out,b"PrintStr",b"print_str",b"");
+    printer(&mut out,b"Println",b"println",b"");
+    say(&mut out,b"{\"body\":[{\"kind\":{\"Assign\":{\"place\":{\"local\":0,\"proj\":[]},\"src\":{\"Const\":{\"Bool\":false}}}},\"site\":%n,\"span\":%s},",0);
+    if branch {
+        put(&mut out,b"{\"kind\":{\"If\":{\"cond\":");
+        boolean(&mut out,answer);
+        put(&mut out,b",\"else_block\":[");
+        returns(&mut out,false,3);
+        put(&mut out,b"],\"then_block\":[");
+        returns(&mut out,true,2);
+        say(&mut out,b"]}},\"site\":%n,\"span\":%s}",1);
+    } else { returns(&mut out,answer,1); }
+    put(&mut out,b"],\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[");
+    say(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"on\",\"shadow\":0}},\"span\":%s,\"ty\":\"Bool\"}",0);
+    say(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"clear\"},\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"public\":false,\"requires\":[],\"ret\":\"Bool\",\"span\":%s,\"test\":false},",0);
+    say(&mut out,b"{\"body\":[{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Use\":{\"Const\":{\"Bool\":false}}}}},\"site\":%n,\"span\":%s},",0);
+    say(&mut out,b"{\"kind\":{\"While\":{\"body\":[{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":0,\"proj\":[]}}],\"callee\":{\"Fn\":5},\"dst\":1,\"ghost_args\":[]}},\"site\":%n,\"span\":%s},",2);
+    say(&mut out,b"{\"kind\":{\"Assign\":{\"place\":{\"local\":2,\"proj\":[]},\"src\":{\"Copy\":1}}},\"site\":%n,\"span\":%s}],",3);
+    say(&mut out,b"\"cond\":{\"Copy\":0},\"decreases\":[],\"head\":[],\"invariants\":[]}},\"site\":%n,\"span\":%s},{\"kind\":{\"Return\":{\"value\":{\"Copy\":",1);
+    put_number(&mut out,if bad { 1u64 } else { 2u64 });
+    say(&mut out,b"}}},\"site\":%n,\"span\":%s}],\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[",4);
+    say(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"on\",\"shadow\":0}},\"span\":%s,\"ty\":\"Bool\"},",0);
+    say(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Temp\":0},\"span\":%s,\"ty\":\"Bool\"},",0);
+    say(&mut out,b"{\"ghost\":false,\"mutable\":true,\"origin\":{\"Source\":{\"name\":\"out\",\"shadow\":0}},\"span\":%s,\"ty\":\"Bool\"}",0);
+    say(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"root\"},\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"partial\":true,\"public\":false,\"requires\":[],\"ret\":\"Bool\",\"span\":%s,\"test\":false}",0);
+    put(&mut out,b"],\"lemmas\":[],\"package\":\"frame_events\",\"spec_fns\":[],\"types\":[]}");
+    out
+}
+fn control_program(branch: bool, answer: bool, bad: bool) -> Option<Image> uses alloc,io {
+    let text = control(branch,answer,bad);
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&text)?;
+    let again = image::encode(&s,ty,&p,p.root)?;
+    if !same_text(&text,&again) { failed(b"the control program is not in canonical form"); return None; }
+    Some(p)
+}
+// Whether the validator refuses the program and names E0904.
+fn uninitialized(p: &Image) -> bool uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PARTIAL);
+    let mut i = 0usize;
+    while i < v.diags.len() { if v.diags[i] == 904 { return true; } i += 5; }
+    false
+}
+// Run `root` without contract checks. The answer is how it stopped.
+fn execute(x: &mut Exec, p: &Image, on: bool, steps: u64, depth: u64) -> Option<u64> uses alloc,io {
+    int_state::reset(&mut x);
+    x.max_steps = steps;
+    x.max_call_depth = depth;
+    x.check = false;
+    let v = int_heap::boolean(on);
+    let args = [v.t, v.d];
+    let none = [0u64;1];
+    let mut said: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,6,&args,&none[0..0],&mut said);
+    if frame == 0 { failed(&said); return None; }
+    let done = int_run::call(&mut x,&p,frame,true);
+    if done != (x.stop == int_state::RUNNING) { failed(b"a stop that the run does not report"); return None; }
+    Some(x.stop)
+}
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+fn frame_row(x: &mut Exec, p: &Image, branch: bool, answer: bool, on: bool, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let first = execute(&mut x,&p,on,10,2)?;
+    if first != int_state::RUNNING || int_heap::kind(x.returned) != int_heap::BOOL { failed(b"unexpected outcome"); return None; }
+    let saved = int_run::referent(&x,&p,0);
+    if int_heap::kind(saved) != int_heap::BOOL { failed(b"missing mutable parameter"); return None; }
+    let steps = x.steps;
+    let row = [bit(branch), bit(answer), bit(on), steps, x.returned.d, len(&p,get(&p,x.func,core_ids::FUNC_PARAMS)) as u64, saved.d];
+    let second = execute(&mut x,&p,on,steps-1,2)?;
+    if second != int_state::STEPS { failed(b"a run past its step limit"); return None; }
+    if on {
+        let third = execute(&mut x,&p,on,10,1)?;
+        if third != int_state::CALL_DEPTH { failed(b"a run past its depth limit"); return None; }
+    }
+    put(&mut out,b"[");
+    for i in 0usize..7 { if i > 0 { put(&mut out,b", "); } put_number(&mut out,row[i]); }
+    put(&mut out,b"]\n");
+    Some(())
+}
+// Rows of shape, answer, flag, steps, result, number of referents and final
+// flag, for each shape, answer and flag.
+pub fn frames() -> Option<()> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..4 {
+        let branch = k > 1;
+        let answer = k%2 == 1;
+        let bad = control_program(branch,answer,true)?;
+        if !uninitialized(&bad) { failed(b"accepted an uninitialized call result"); return None; }
+        let p = control_program(branch,answer,false)?;
+        if !admitted(&p) { return None; }
+        let mut x = int_state::exec(&p);
+        let off = frame_row(&mut x,&p,branch,answer,false,&mut out)?;
+        let set = frame_row(&mut x,&p,branch,answer,true,&mut out)?;
+    }
+    print_bytes(&out);
+    Some(())
+}

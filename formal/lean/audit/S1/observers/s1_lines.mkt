@@ -1,0 +1,319 @@
+// The generated obligations as lines for the readers of data_goal.md. A
+// variable is the position of its binder: `v` and a number for the binders of
+// the goal, `q` and a number for the quantifiers around it. An inner binder is
+// written with the class of its spelling, the part before the first `_`. A
+// form that the readers do not know refuses the observation.
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::Obligations;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::PROJ;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+
+// Deeper terms than this are refused.
+const DEPTH: usize = 20000;
+
+fn refused(what: &[u8], k: u64) -> Option<()> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"outside the fragment: ");
+    cat(&mut out,&what);
+    cat(&mut out,b" ");
+    cat_number(&mut out,k);
+    cat(&mut out,b"\n");
+    eprint_bytes(&out);
+    None
+}
+fn put_name(out: &mut Vec<u8>, t: &Terms, id: u64) uses alloc {
+    let i = id as usize;
+    cat(&mut out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+}
+fn put_binder(out: &mut Vec<u8>, t: &Terms, b: u64) uses alloc {
+    let how = t.spelling[b as usize];
+    if how == 0 { cat(&mut out,b"c?"); }
+    else if how == 1 { cat(&mut out,b"m?"); }
+    else { put_name(&mut out,&t,how-2); }
+}
+// The class of an inner binder.
+fn put_class(out: &mut Vec<u8>, t: &Terms, b: u64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put_binder(&mut text,&t,b);
+    let mut end = 0usize;
+    while end < text.len() && text[end] != 95 { end += 1; }
+    cat(&mut out,&text[0..end]);
+}
+
+fn put_carrier(out: &mut Vec<u8>, t: &Terms, c: u64, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a carrier",0); }
+    let k = kind(&t,c);
+    if k == UNIT_C { cat(&mut out,b"Unit"); return Some(()); }
+    if k == BOOL_C { cat(&mut out,b"Bool"); return Some(()); }
+    if k == INT_C { cat(&mut out,b"Int"); return Some(()); }
+    if k == NAMED_C {
+        put_name(&mut out,&t,arg(&t,c,0));
+        cat(&mut out,b".");
+        put_name(&mut out,&t,arg(&t,c,1));
+        return Some(());
+    }
+    if k == LIST_C { cat(&mut out,b"(List "); }
+    else if k == OPTION_C { cat(&mut out,b"(Option "); }
+    else { return refused(b"carrier",k); }
+    let inner = put_carrier(&mut out,&t,arg(&t,c,0),fuel-1)?;
+    cat(&mut out,b")");
+    Some(())
+}
+
+// The binders around a term: the first `free` belong to the goal.
+struct Scope { ids: Vec<u64>, free: usize }
+
+fn put_variable(out: &mut Vec<u8>, s: &Scope, b: u64) -> Option<()> uses alloc,io {
+    let mut i = s.ids.len();
+    while i > s.free {
+        i -= 1;
+        if s.ids[i] == b { cat(&mut out,b"q"); cat_number(&mut out,(i-s.free) as u64); return Some(()); }
+    }
+    for j in 0usize..s.free {
+        if s.ids[j] == b { cat(&mut out,b"v"); cat_number(&mut out,j as u64); return Some(()); }
+    }
+    refused(b"free variable",b)
+}
+fn inside(s: &Scope, b: u64) -> Scope uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..s.ids.len() { push(&mut ids,s.ids[i]); }
+    push(&mut ids,b);
+    Scope { ids: ids, free: s.free }
+}
+fn put_operator(out: &mut Vec<u8>, k: u64) uses alloc {
+    let words = b"add sub mul div mod eq ne lt le gt ge and or imp iff ";
+    let mut from = 0usize;
+    let mut left = k;
+    while left > 0 { if words[from] == 32 { left -= 1; } from += 1; }
+    let mut to = from;
+    while words[to] != 32 { to += 1; }
+    cat(&mut out,&words[from..to]);
+}
+// The operands from number `from` on, each after a blank, and `)`.
+fn rest(out: &mut Vec<u8>, t: &Terms, a: u64, from: usize, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    for i in from..count(&t,a) {
+        cat(&mut out,b" ");
+        let one = put_term(&mut out,&t,arg(&t,a,i),&s,fuel-1)?;
+    }
+    cat(&mut out,b")");
+    Some(())
+}
+fn put_member(out: &mut Vec<u8>, t: &Terms, a: u64) uses alloc {
+    put_name(&mut out,&t,arg(&t,a,0));
+    cat(&mut out,b".");
+    put_name(&mut out,&t,arg(&t,a,1));
+}
+fn put_ctor(out: &mut Vec<u8>, t: &Terms, a: u64) uses alloc {
+    put_member(&mut out,&t,a);
+    cat(&mut out,b".");
+    put_name(&mut out,&t,arg(&t,a,2));
+}
+
+fn put_term(out: &mut Vec<u8>, t: &Terms, a: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let k = kind(&t,a);
+    if k == VAR { return put_variable(&mut out,&s,arg(&t,a,0)); }
+    if k == INT { cat(&mut out,b"i"); put_name(&mut out,&t,arg(&t,a,0)); return Some(()); }
+    if k == NAT { cat(&mut out,b"n"); put_name(&mut out,&t,arg(&t,a,0)); return Some(()); }
+    if k == TRUE { cat(&mut out,b"T"); return Some(()); }
+    if k == FALSE { cat(&mut out,b"F"); return Some(()); }
+    if k == BTRUE { cat(&mut out,b"t"); return Some(()); }
+    if k == BFALSE { cat(&mut out,b"f"); return Some(()); }
+    if k == UNIT { cat(&mut out,b"u"); return Some(()); }
+    if k == CTOR { put_ctor(&mut out,&t,a); return Some(()); }
+    if k == SPECFN { cat(&mut out,b"(fn "); put_member(&mut out,&t,a); cat(&mut out,b")"); return Some(()); }
+    if k == NONE {
+        cat(&mut out,b"(none ");
+        let typed = put_carrier(&mut out,&t,arg(&t,a,0),fuel-1)?;
+        cat(&mut out,b")");
+        return Some(());
+    }
+    if k == NOT { cat(&mut out,b"(not"); return rest(&mut out,&t,a,0,&s,fuel-1); }
+    if k == NEG { cat(&mut out,b"(neg"); return rest(&mut out,&t,a,0,&s,fuel-1); }
+    if k == BNOT { cat(&mut out,b"(bnot"); return rest(&mut out,&t,a,0,&s,fuel-1); }
+    if k == ITE { cat(&mut out,b"(ite"); return rest(&mut out,&t,a,0,&s,fuel-1); }
+    if k == CITE { cat(&mut out,b"(cite"); return rest(&mut out,&t,a,1,&s,fuel-1); }
+    if k == INFIX {
+        if arg(&t,a,0) > 14 { return refused(b"operator",arg(&t,a,0)); }
+        cat(&mut out,b"(");
+        put_operator(&mut out,arg(&t,a,0));
+        return rest(&mut out,&t,a,1,&s,fuel-1);
+    }
+    if k == APP { return applied(&mut out,&t,a,&s,fuel-1); }
+    if k == FORALL || k == EXISTS { return quantified(&mut out,&t,a,&s,fuel-1); }
+    if k == MATCH { return choice(&mut out,&t,a,&s,fuel-1); }
+    record(&mut out,&t,a,&s,fuel-1)
+}
+fn quantified(out: &mut Vec<u8>, t: &Terms, a: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    if kind(&t,a) == FORALL { cat(&mut out,b"(all "); } else { cat(&mut out,b"(any "); }
+    put_class(&mut out,&t,arg(&t,a,0));
+    cat(&mut out,b":");
+    let typed = put_carrier(&mut out,&t,arg(&t,a,1),fuel-1)?;
+    let inner = inside(&s,arg(&t,a,0));
+    rest(&mut out,&t,a,2,&inner,fuel-1)
+}
+fn applied(out: &mut Vec<u8>, t: &Terms, a: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let f = arg(&t,a,0);
+    let k = kind(&t,f);
+    cat(&mut out,b"(");
+    if k == CONST { put_name(&mut out,&t,arg(&t,f,0)); }
+    else if k == CTOR || k == SPECFN { let head = put_term(&mut out,&t,f,&s,fuel-1)?; }
+    else { return refused(b"function",k); }
+    // A call without arguments has the blank all the same.
+    if count(&t,a) == 1 { cat(&mut out,b" "); }
+    rest(&mut out,&t,a,1,&s,fuel-1)
+}
+fn choice(out: &mut Vec<u8>, t: &Terms, a: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    cat(&mut out,b"(match ");
+    let subject = put_term(&mut out,&t,arg(&t,a,0),&s,fuel-1)?;
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let pat = arg(&t,a,i);
+        let k = kind(&t,pat);
+        let mut b = 0u64;
+        cat(&mut out,b" (");
+        if k == P_SOME {
+            b = arg(&t,pat,0);
+            cat(&mut out,b"some");
+            if b != 0 { cat(&mut out,b":"); put_class(&mut out,&t,b-1); }
+        }
+        else if k == P_NONE { cat(&mut out,b"none"); }
+        else if k == P_CTOR { put_ctor(&mut out,&t,pat); }
+        else if k == P_WILD { cat(&mut out,b"_"); }
+        else { return refused(b"match pattern",k); }
+        cat(&mut out,b" ");
+        let arm = put_arm(&mut out,&t,arg(&t,a,i+1),b,&s,fuel-1)?;
+        cat(&mut out,b")");
+        i += 2;
+    }
+    cat(&mut out,b")");
+    Some(())
+}
+// The body of an arm whose pattern has binder b-1, or none for 0.
+fn put_arm(out: &mut Vec<u8>, t: &Terms, a: u64, b: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    if b == 0 { return put_term(&mut out,&t,a,&s,fuel-1); }
+    let inner = inside(&s,b-1);
+    put_term(&mut out,&t,a,&inner,fuel-1)
+}
+// Fields, structs and lists.
+fn record(out: &mut Vec<u8>, t: &Terms, a: u64, s: &Scope, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let k = kind(&t,a);
+    if k == PROJ {
+        cat(&mut out,b"(proj ");
+        put_name(&mut out,&t,arg(&t,a,1));
+        cat(&mut out,b" ");
+        let base = put_term(&mut out,&t,arg(&t,a,0),&s,fuel-1)?;
+        cat(&mut out,b")");
+        return Some(());
+    }
+    if k == UPDATE {
+        cat(&mut out,b"(with ");
+        let whole = put_term(&mut out,&t,arg(&t,a,0),&s,fuel-1)?;
+        cat(&mut out,b" ");
+        put_name(&mut out,&t,arg(&t,a,1));
+        return rest(&mut out,&t,a,2,&s,fuel-1);
+    }
+    if k == LIST {
+        cat(&mut out,b"(list ");
+        let element = put_carrier(&mut out,&t,arg(&t,a,0),fuel-1)?;
+        return rest(&mut out,&t,a,1,&s,fuel-1);
+    }
+    if k != STRUCT { return refused(b"term",k); }
+    cat(&mut out,b"(struct ");
+    let typed = put_carrier(&mut out,&t,arg(&t,a,0),fuel-1)?;
+    if count(&t,a) == 1 { cat(&mut out,b" "); }
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        cat(&mut out,b" (");
+        put_name(&mut out,&t,arg(&t,a,i));
+        cat(&mut out,b" ");
+        let one = put_term(&mut out,&t,arg(&t,a,i+1),&s,fuel-1)?;
+        cat(&mut out,b")");
+        i += 2;
+    }
+    cat(&mut out,b")");
+    Some(())
+}
+
+// `ID [BINDER ...] [HYPOTHESIS ...] CLAIM` of obligation k without a line end.
+// ID leaves out the name of its item.
+pub fn goal(w: &World, o: &Obligations, k: usize, item: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let id = name_text(&w,o.list[OB*k+OB_ID]);
+    if id.len() < item.len() || !std::bytes::equal(&id[0..item.len()],&item) { let no = refused(b"identity of obligation",k as u64); return None; }
+    let bs = ob_goals::oldest_first(&w,o.list[OB*k+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&id[item.len()..id.len()]);
+    cat(&mut out,b" [");
+    let mut s = Scope { ids: vec_new(), free: bs.len() };
+    for i in 0usize..bs.len() {
+        let b = w.heap[(bs[i] as usize)+1];
+        for j in 0usize..s.ids.len() { if s.ids[j] == b { let no = refused(b"repeated binder",b); return None; } }
+        push(&mut s.ids,b);
+        if i > 0 { cat(&mut out,b" "); }
+        put_binder(&mut out,&w.t,b);
+        cat(&mut out,b":");
+        let typed = put_carrier(&mut out,&w.t,w.heap[(bs[i] as usize)+2],DEPTH)?;
+    }
+    cat(&mut out,b"] [");
+    for i in 0usize..hs.len() {
+        if i > 0 { cat(&mut out,b" "); }
+        let one = put_term(&mut out,&w.t,w.heap[(hs[i] as usize)+1],&s,DEPTH)?;
+    }
+    cat(&mut out,b"] ");
+    let claim = put_term(&mut out,&w.t,o.list[OB*k+OB_CLAIM],&s,DEPTH)?;
+    Some(out)
+}

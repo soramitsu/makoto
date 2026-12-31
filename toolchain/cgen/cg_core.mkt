@@ -1,0 +1,190 @@
+// Typed reads of a Core program image. The image holds the validated
+// program, so a missing item is a defect that stops the emitter.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+pub fn fn_count(p: &Image) -> usize { len(&p,get(&p,p.root,core_ids::PROGRAM_FNS)) }
+pub fn func(p: &Image, i: u64) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),i as usize) }
+pub fn type_count(p: &Image) -> usize { len(&p,get(&p,p.root,core_ids::PROGRAM_TYPES)) }
+pub fn type_def(p: &Image, i: u64) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_TYPES),i as usize) }
+
+pub fn has_body(p: &Image, f: u64) -> bool { get(&p,f,core_ids::FUNC_BODY) != 0 }
+// The statements of a function that has a body.
+pub fn body(p: &Image, f: u64) -> u64 { get(&p,f,core_ids::FUNC_BODY)-1 }
+pub fn intrinsic(p: &Image, f: u64) -> u64 { get(&p,f,core_ids::FUNC_INTRINSIC) }
+pub fn is_intrinsic(p: &Image, f: u64, k: u64) -> bool {
+    let v = get(&p,f,core_ids::FUNC_INTRINSIC);
+    v != 0 && tag(&p,v-1) == k
+}
+pub fn is_operation(p: &Image, f: u64, k: u64, op: u64) -> bool {
+    is_intrinsic(&p,f,k) && payload(&p,get(&p,f,core_ids::FUNC_INTRINSIC)-1) == op
+}
+pub fn effects(p: &Image, f: u64) -> u64 { get(&p,f,core_ids::FUNC_EFFECTS) }
+pub fn has_effect(p: &Image, f: u64, e: u64) -> bool {
+    let list = effects(&p,f);
+    for i in 0usize..len(&p,list) { if item(&p,list,i) == e { return true; } }
+    false
+}
+
+pub fn local_count(p: &Image, f: u64) -> usize { len(&p,get(&p,f,core_ids::FUNC_LOCALS)) }
+pub fn local(p: &Image, f: u64, id: u64) -> u64 { item(&p,get(&p,f,core_ids::FUNC_LOCALS),id as usize) }
+pub fn local_type(p: &Image, f: u64, id: u64) -> u64 { get(&p,local(&p,f,id),core_ids::LOCALDECL_TY) }
+pub fn is_ghost(p: &Image, f: u64, id: u64) -> bool { get(&p,local(&p,f,id),core_ids::LOCALDECL_GHOST) == 1 }
+pub fn is_mutable(p: &Image, f: u64, id: u64) -> bool { get(&p,local(&p,f,id),core_ids::LOCALDECL_MUTABLE) == 1 }
+
+pub fn param_count(p: &Image, f: u64) -> usize { len(&p,get(&p,f,core_ids::FUNC_PARAMS)) }
+pub fn param_local(p: &Image, f: u64, i: usize) -> u64 {
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_PARAMS),i),core_ids::PARAM_LOCAL)
+}
+pub fn param_mode(p: &Image, f: u64, i: usize) -> u64 {
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_PARAMS),i),core_ids::PARAM_MODE)
+}
+pub const NOT_PARAM: u64 = 9;
+// The mode of the parameter stored in a local, or NOT_PARAM.
+pub fn mode_of(p: &Image, f: u64, id: u64) -> u64 {
+    for i in 0usize..param_count(&p,f) { if param_local(&p,f,i) == id { return param_mode(&p,f,i); } }
+    NOT_PARAM
+}
+pub fn is_param(p: &Image, f: u64, id: u64) -> bool { mode_of(&p,f,id) != NOT_PARAM }
+// Parameters that exist at run time, and the i-th of them.
+pub fn real_params(p: &Image, f: u64) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..param_count(&p,f) { if param_mode(&p,f,i) != core_ids::PARAMMODE_GHOST { n += 1; } }
+    n
+}
+pub fn real_param(p: &Image, f: u64, k: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..param_count(&p,f) {
+        if param_mode(&p,f,i) != core_ids::PARAMMODE_GHOST {
+            if n == k { return i; }
+            n += 1;
+        }
+    }
+    assert false;
+    0
+}
+
+pub fn kind(p: &Image, s: u64) -> u64 { tag(&p,get(&p,s,core_ids::STMT_KIND)) }
+// The payload record of a statement.
+pub fn part(p: &Image, s: u64) -> u64 { payload(&p,get(&p,s,core_ids::STMT_KIND)) }
+pub fn site(p: &Image, s: u64) -> u64 { get(&p,s,core_ids::STMT_SITE) }
+pub fn span(p: &Image, s: u64) -> u64 { get(&p,s,core_ids::STMT_SPAN) }
+pub fn is_ghost_stmt(p: &Image, s: u64) -> bool { kind(&p,s) == core_ids::STMTKIND_GHOST }
+
+// A Let statement with this kind of right-hand side.
+pub fn is_let(p: &Image, s: u64, rvalue: u64) -> bool {
+    kind(&p,s) == core_ids::STMTKIND_LET && tag(&p,get(&p,part(&p,s),core_ids::STMTLET_RV)) == rvalue
+}
+pub fn dst(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTLET_DST) }
+pub fn rv(p: &Image, s: u64) -> u64 { payload(&p,get(&p,part(&p,s),core_ids::STMTLET_RV)) }
+// A Let of a binary operation. The accessors take the statement.
+pub fn is_binary(p: &Image, s: u64, op: u64) -> bool { is_let(&p,s,core_ids::RVALUE_BINARY) && binop(&p,s) == op }
+pub fn binop(p: &Image, s: u64) -> u64 { get(&p,rv(&p,s),core_ids::RVBINARY_OP) }
+pub fn lhs(p: &Image, s: u64) -> u64 { get(&p,rv(&p,s),core_ids::RVBINARY_LHS) }
+pub fn rhs(p: &Image, s: u64) -> u64 { get(&p,rv(&p,s),core_ids::RVBINARY_RHS) }
+
+pub fn is_copy(p: &Image, o: u64) -> bool { tag(&p,o) == core_ids::OPERAND_COPY }
+pub fn is_const(p: &Image, o: u64) -> bool { tag(&p,o) == core_ids::OPERAND_CONST }
+pub fn copies(p: &Image, o: u64, id: u64) -> bool { is_copy(&p,o) && payload(&p,o) == id }
+pub fn is_read(p: &Image, o: u64) -> bool { tag(&p,o) != core_ids::OPERAND_CONST }
+
+pub fn is_int(p: &Image, o: u64) -> bool {
+    is_const(&p,o) && tag(&p,payload(&p,o)) == core_ids::CONSTVAL_INT
+}
+pub fn int_type(p: &Image, o: u64) -> u64 { get(&p,payload(&p,payload(&p,o)),core_ids::CONSTINT_TY) }
+pub fn int_text(p: &Image, o: u64) -> u64 { get(&p,payload(&p,payload(&p,o)),core_ids::CONSTINT_VALUE) }
+
+// Decimal text with an optional sign, as Rust's i128 parser reads it.
+pub fn parse(p: &Image, id: u64) -> Option<i128> {
+    let a = p.starts[id as usize];
+    let b = p.starts[(id as usize)+1];
+    if a == b { return None; }
+    let negative = p.bytes[a] == 45;
+    let mut i = if negative || p.bytes[a] == 43 { a+1 } else { a };
+    if i == b { return None; }
+    let mut n = 0u128;
+    let limit = 170141183460469231731687303715884105728u128;
+    while i < b {
+        let c = p.bytes[i];
+        if c < 48 || c > 57 { return None; }
+        let d = (c-48) as u128;
+        if n > (limit-d)/10 { return None; }
+        n = n*10+d;
+        i += 1;
+    }
+    if negative { return Some((0u128 -% n) as% i128); }
+    if n == limit { return None; }
+    Some(n as i128)
+}
+// The value of an integer constant that fits i128.
+pub fn int_value(p: &Image, o: u64) -> Option<i128> {
+    if !is_int(&p,o) { return None; }
+    parse(&p,int_text(&p,o))
+}
+pub fn is_value(p: &Image, o: u64, n: i128, ty: u64) -> bool {
+    if !is_int(&p,o) || int_type(&p,o) != ty { return false; }
+    match parse(&p,int_text(&p,o)) { Some(v) => v == n, None => false, }
+}
+// Whether a type is this integer type.
+pub fn is_int_type(p: &Image, ty: u64, name: u64) -> bool { tag(&p,ty) == core_ids::TY_INT && payload(&p,ty) == name }
+pub fn is_one(p: &Image, o: u64) -> bool { is_value(&p,o,1,core_ids::INTTY_USIZE) }
+
+pub fn place_local(p: &Image, place: u64) -> u64 { get(&p,place,core_ids::PLACE_LOCAL) }
+pub fn projections(p: &Image, place: u64) -> u64 { get(&p,place,core_ids::PLACE_PROJ) }
+pub fn is_whole(p: &Image, place: u64) -> bool { get(&p,place,core_ids::PLACE_PROJ) == 0 }
+pub fn is_root(p: &Image, place: u64, id: u64) -> bool { is_whole(&p,place) && place_local(&p,place) == id }
+// A place with one projection, an index held in local `id`.
+pub fn is_element(p: &Image, place: u64, id: u64) -> bool {
+    if !is_indexed(&p,place) { return false; }
+    payload(&p,item(&p,projections(&p,place),0)) == id
+}
+pub fn is_indexed(p: &Image, place: u64) -> bool {
+    let list = projections(&p,place);
+    len(&p,list) == 1 && tag(&p,item(&p,list,0)) == core_ids::PROJ_INDEX
+}
+
+// Structural equality of two places.
+pub fn same_place(p: &Image, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    if place_local(&p,a) != place_local(&p,b) { return false; }
+    let x = projections(&p,a);
+    let y = projections(&p,b);
+    len(&p,x) == len(&p,y) && same_steps(&p,x,y,len(&p,x))
+}
+// Whether `a` is an element of the sequence `b`.
+pub fn is_element_of(p: &Image, a: u64, b: u64) -> bool {
+    let n = len(&p,projections(&p,b));
+    place_local(&p,a) == place_local(&p,b) && len(&p,projections(&p,a)) == n+1 && same_steps(&p,projections(&p,a),projections(&p,b),n)
+}
+// Whether two projection lists have the same first n steps.
+fn same_steps(p: &Image, x: u64, y: u64, count: usize) -> bool {
+    for i in 0usize..count {
+        let m = item(&p,x,i);
+        let n = item(&p,y,i);
+        if tag(&p,m) != tag(&p,n) { return false; }
+        if tag(&p,m) == core_ids::PROJ_RANGE {
+            let u = payload(&p,m);
+            let v = payload(&p,n);
+            if get(&p,u,0) != get(&p,v,0) || get(&p,u,1) != get(&p,v,1) { return false; }
+        } else if tag(&p,m) != core_ids::PROJ_DEREF && payload(&p,m) != payload(&p,n) { return false; }
+    }
+    true
+}
+
+pub fn is_call(p: &Image, s: u64) -> bool { kind(&p,s) == core_ids::STMTKIND_CALL }
+pub fn callee(p: &Image, s: u64) -> u64 { payload(&p,get(&p,part(&p,s),core_ids::STMTCALL_CALLEE)) }
+pub fn args(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTCALL_ARGS) }
+// The destination plus one, or 0.
+pub fn call_dst(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTCALL_DST) }
+
+pub fn is_loan(p: &Image, arg: u64) -> bool {
+    tag(&p,arg) == core_ids::ARG_SHARED || tag(&p,arg) == core_ids::ARG_MUT
+}
+
+pub fn head(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTWHILE_HEAD) }
+pub fn cond(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTWHILE_COND) }
+pub fn loop_body(p: &Image, s: u64) -> u64 { get(&p,part(&p,s),core_ids::STMTWHILE_BODY) }

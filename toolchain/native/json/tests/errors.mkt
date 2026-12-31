@@ -1,0 +1,369 @@
+// The writer, with one error put into the Core that it receives. The first
+// line of the input is
+//   #error KIND FIRST
+// with two numbers, and the input of the writer follows. This writes the
+// program once for each place where an error of this kind can be, from the
+// place FIRST. Place 0 has no error. For each place standard error gets
+//   place N
+// then "sound" or "faulty", the verdict of the checker of Core on the
+// error, and then the digest or the refusal of the writer. The writer sees
+// the error even if the checker rejects it.
+use core::Core;
+use core::NONE;
+
+// The kinds.
+const OPERATOR: usize = 1;
+const CONSTANT: usize = 2;
+const VARIABLE: usize = 3;
+const BRANCHES: usize = 4;
+const STATEMENT_SPAN: usize = 5;
+const LOCAL_SPAN: usize = 6;
+const SHADOW: usize = 7;
+const MUTABLE: usize = 8;
+const CALLEE: usize = 9;
+const TYPE: usize = 10;
+const CLAUSE: usize = 11;
+const ARMS: usize = 12;
+const WRAPS: usize = 13;
+const LOST: usize = 14;
+const FIELD: usize = 15;
+const VARIANT: usize = 16;
+
+// Whether an error of this kind can be at statement x.
+fn fits(c: &Core, what: usize, x: usize) -> bool {
+    let k = core::kind(&c, x);
+    if what == OPERATOR { return k == core::LET && core::rvalue(&c, x) == core::BINARY; }
+    if what == BRANCHES { return k == core::IF || k == core::WHILE; }
+    if what == STATEMENT_SPAN { return k == core::IF || k == core::WHILE || k == core::CALL; }
+    if what == CALLEE { return k == core::CALL && core::callee(&c, x) >= core::INTRINSICS; }
+    if what == ARMS { return k == core::SWITCH; }
+    if what == WRAPS { return k == core::LET && core::rvalue(&c, x) == core::CAST; }
+    if what == LOST { return k == core::ASSIGN; }
+    if what == VARIANT { return k == core::LET && core::rvalue(&c, x) == core::NEW_VARIANT; }
+    return false;
+}
+
+// Another operator with operands and a result of the same types.
+fn other(op: usize) -> usize {
+    if op == core::EQ { return core::NE; }
+    if op == core::LT { return core::LE; }
+    if op == core::GE { return core::GT; }
+    if op > core::EQ { return op - 1; }
+    if op == core::BIT_XOR || op == core::SHR { return op - 1; }
+    return op + 1;
+}
+
+// Another number that is as small.
+fn near(n: u64) -> u64 { return if n == 0 { 1 } else { n - 1 }; }
+
+// Take a statement out of its block. Blocks have two words, the first and
+// the last statement.
+fn lose(c: &mut Core, x: usize) {
+    let after = core::next(&c, x) as u64;
+    let mut prior = NONE;
+    let mut y: usize = 0;
+    while y < x
+        decreases x - y
+    {
+        if core::next(&c, y) == x {
+            prior = y;
+            c.stmts[y * 14 + 4] = after;
+        }
+        y += 1;
+    }
+    let mut k = core::block_count(&c);
+    while k > 0
+        decreases k
+    {
+        k -= 1;
+        if core::block_first(&c, k) == x { c.blocks[k * 2] = after; }
+        if core::block_last(&c, k) == x { c.blocks[k * 2 + 1] = prior as u64; }
+    }
+}
+
+// Take the whole source statement of an assignment out. The statements that
+// compute its value come before it and lie in its span.
+fn lose_all(c: &mut Core, x: usize) {
+    let first = core::first(&c, x);
+    let limit = core::limit(&c, x);
+    lose(&mut c, x);
+    let mut y = x;
+    while y > 0
+        decreases y
+    {
+        y -= 1;
+        if core::first(&c, y) >= first && core::limit(&c, y) <= limit { lose(&mut c, y); }
+    }
+}
+
+// Statements have 14 words. core.mkt says what they hold.
+fn spoil(c: &mut Core, what: usize, x: usize) {
+    let row = x * 14;
+    if what == OPERATOR { c.stmts[row + 7] = other(core::op(&c, x)) as u64; }
+    if what == BRANCHES {
+        let a = c.stmts[row + 11];
+        c.stmts[row + 11] = c.stmts[row + 12];
+        c.stmts[row + 12] = a;
+    }
+    if what == STATEMENT_SPAN { c.stmts[row + 2] += 1; }
+    if what == CALLEE {
+        let f = core::callee(&c, x) + 1;
+        c.stmts[row + 13] = if f < core::func_count(&c) { f as u64 } else { core::INTRINSICS as u64 };
+    }
+    if what == ARMS {
+        let r = core::arms_first(&c, x) * 5 + 1;
+        c.arms[r] = near(c.arms[r]);
+    }
+    if what == VARIANT { c.stmts[row + 10] = near(c.stmts[row + 10]); }
+    if what == WRAPS { c.stmts[row + 8] = 1 - c.stmts[row + 8]; }
+    if what == LOST { lose(&mut c, x); }
+}
+
+// Locals have five words. The first ones are those of the intrinsics.
+fn local_error(c: &mut Core, what: usize, place: usize) -> bool {
+    let total = c.locals.len() / 5;
+    let mut left = place;
+    let mut l = core::local_row(&c, core::INTRINSICS, 0);
+    while l < total
+        decreases total - l
+    {
+        let row = l * 5;
+        let named = c.locals[row + 4] != NONE as u64;
+        if named || what == TYPE {
+            if left == 0 {
+                if what == LOCAL_SPAN { c.locals[row + 3] += 1; }
+                if what == SHADOW { c.locals[row + 4] += 1; }
+                if what == MUTABLE { c.locals[row + 1] = 1 - c.locals[row + 1]; }
+                if what == TYPE { c.locals[row] = if c.locals[row] == core::U8 as u64 { core::U16 as u64 } else { core::U8 as u64 }; }
+                return true;
+            }
+            left -= 1;
+        }
+        l += 1;
+    }
+    return false;
+}
+
+// Operands have three words.
+fn operand_error(c: &mut Core, what: usize, place: usize) -> bool {
+    let total = core::operand_count(&c);
+    let mut left = place;
+    let mut o: usize = 0;
+    while o < total
+        decreases total - o
+    {
+        let k = core::operand_kind(&c, o);
+        let fit = if what == CONSTANT { k == core::CONST_INT || k == core::CONST_BOOL } else { k == core::COPY || k == core::MOVE };
+        if fit {
+            if left == 0 {
+                let row = o * 3 + 1;
+                if k == core::CONST_BOOL || c.operands[row] > 0 { c.operands[row] = near(c.operands[row]); }
+                else { c.operands[row] += 1; }
+                return true;
+            }
+            left -= 1;
+        }
+        o += 1;
+    }
+    return false;
+}
+
+// Whether a statement refers to the place q. While it reads a place the
+// builder also makes records for the parts of it, which nothing uses.
+fn referred(c: &Core, q: usize) -> bool {
+    let mut x = core::stmt_count(&c);
+    while x > 0
+        decreases x
+    {
+        x -= 1;
+        let k = core::kind(&c, x);
+        if k == core::CALL {
+            let mut i = core::arg_count(&c, x);
+            while i > 0
+                decreases i
+            {
+                i -= 1;
+                if core::arg_mode(&c, x, i) != core::BY_VALUE && core::arg(&c, x, i) == q { return true; }
+            }
+        } else if (k == core::LET || k == core::ASSIGN || k == core::BOUNDS) && core::place(&c, x) == q { return true; }
+    }
+    return false;
+}
+
+// The field that a place names. Places have three words, of which the
+// second is the first of its projections, and projections have three.
+fn field_error(c: &mut Core, place: usize) -> bool {
+    let total = core::place_count(&c);
+    let mut left = place;
+    let mut q: usize = 0;
+    while q < total
+        decreases total - q
+    {
+        let mut i = if referred(&c, q) { core::step_count(&c, q) } else { 0 };
+        while i > 0
+            decreases i
+        {
+            i -= 1;
+            if core::step_kind(&c, q, i) == core::FIELD {
+                if left == 0 {
+                    let row = (c.places[q * 3 + 1] as usize + i) * 3 + 1;
+                    c.projections[row] = near(c.projections[row]);
+                    return true;
+                }
+                left -= 1;
+            }
+        }
+        q += 1;
+    }
+    return false;
+}
+
+// The operator of a clause. Specifications have seven words.
+fn clause_error(c: &mut Core, place: usize) -> bool {
+    let total = core::spec_count(&c);
+    let mut left = place;
+    let mut e: usize = 0;
+    while e < total
+        decreases total - e
+    {
+        if core::spec_kind(&c, e) == core::SPEC_BINARY {
+            if left == 0 {
+                let op = core::spec_op(&c, e);
+                c.specs[e * 7 + 4] = if op == core::AND { core::OR as u64 } else if op == core::OR { core::AND as u64 } else { other(op) as u64 };
+                return true;
+            }
+            left -= 1;
+        }
+        e += 1;
+    }
+    return false;
+}
+
+fn put(c: &mut Core, what: usize, place: usize) -> bool {
+    if what == CLAUSE { return clause_error(&mut c, place); }
+    if what == FIELD { return field_error(&mut c, place); }
+    if what == CONSTANT || what == VARIABLE { return operand_error(&mut c, what, place); }
+    if what == LOCAL_SPAN || what == SHADOW || what == MUTABLE || what == TYPE { return local_error(&mut c, what, place); }
+    let total = core::stmt_count(&c);
+    let mut left = place;
+    let mut x: usize = 0;
+    while x < total
+        decreases total - x
+    {
+        if fits(&c, what, x) {
+            if left == 0 {
+                spoil(&mut c, what, x);
+                return true;
+            }
+            left -= 1;
+        }
+        x += 1;
+    }
+    if what != LOST { return false; }
+    // Without its assignment alone, a value is never read, which the writer
+    // refuses. Lose each assignment again with its value.
+    x = 0;
+    while x < total
+        decreases total - x
+    {
+        if fits(&c, what, x) {
+            if left == 0 {
+                lose_all(&mut c, x);
+                return true;
+            }
+            left -= 1;
+        }
+        x += 1;
+    }
+    return false;
+}
+
+// A copy of the tables, so that a source is built only once.
+fn twin(c: &Core) -> Core uses alloc {
+    let mut d = core::empty();
+    canon::copy_words(&c.funcs, &mut d.funcs);
+    canon::copy_words(&c.params, &mut d.params);
+    canon::copy_words(&c.locals, &mut d.locals);
+    canon::copy_words(&c.stmts, &mut d.stmts);
+    canon::copy_words(&c.blocks, &mut d.blocks);
+    canon::copy_words(&c.operands, &mut d.operands);
+    canon::copy_words(&c.args, &mut d.args);
+    canon::copy_words(&c.specs, &mut d.specs);
+    canon::copy_words(&c.types, &mut d.types);
+    canon::copy_words(&c.defs, &mut d.defs);
+    canon::copy_words(&c.members, &mut d.members);
+    canon::copy_words(&c.payloads, &mut d.payloads);
+    canon::copy_words(&c.places, &mut d.places);
+    canon::copy_words(&c.projections, &mut d.projections);
+    canon::copy_words(&c.arms, &mut d.arms);
+    canon::copy_words(&c.binds, &mut d.binds);
+    canon::copy_words(&c.clauses, &mut d.clauses);
+    d.entry = c.entry;
+    return d;
+}
+
+fn report(place: usize) uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    print::append_count(&mut text, place);
+    eprint_bytes(b"place ");
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+}
+
+fn run(source: &[u8], package: &[u8], what: usize, from: usize) -> u8 uses io, alloc {
+    let mut c = core::empty();
+    let mut b = scope::open_scope(&source);
+    if writer::prepare(&mut c, &mut b, &source) != 0 { return 2; }
+    let limit = source.len();
+    let mut place = from;
+    let mut more = true;
+    while more && place < limit
+        decreases limit - place
+    {
+        let mut d = twin(&c);
+        if place > 0 { more = put(&mut d, what, place - 1); }
+        if more {
+            report(place);
+            if wellformed::check(&d, limit) == 0 { eprint_bytes(b"sound\n"); } else { eprint_bytes(b"faulty\n"); }
+            let _ = writer::write(&d, &b, &source, &package);
+        }
+        place += 1;
+    }
+    return 0;
+}
+
+// The number at p, which ends at the next byte that is not a digit.
+fn number_at(s: &[u8], p: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i = p;
+    while i < s.len() && s[i] >= 48 && s[i] <= 57
+        decreases s.len() - i
+    {
+        n = n * 10 + (s[i] - 48) as usize;
+        i += 1;
+    }
+    return n;
+}
+
+// The length of the first line with its end.
+fn first_line(s: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 10 { return i + 1; }
+        i += 1;
+    }
+    return s.len();
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut input: Vec<u8> = vec_new();
+    if !writer::read(&mut input) { return 2; }
+    let line = first_line(&input);
+    let start = writer::heading(&input[line..input.len()]);
+    if start == 0 { return 2; }
+    let what = number_at(&input, 7);
+    let space = lex::next(&input, 7);
+    return run(&input[line + start..input.len()], &input[line + 9..line + start - 1], what, number_at(&input, space));
+}

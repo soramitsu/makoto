@@ -1,0 +1,160 @@
+; All physical command inputs and updates from append are retained.
+; No live result, decoder reachability or future arena is a step premise.
+(def GiDecl (-> ByteStream BiI MjSlot RwAddr BiI MsDecode MsState PtRead PaNode JaState Prop)
+  (fn s ByteStream z BiI k MjSlot word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode R JaState
+    (Pi u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+        L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+      (-> (R u A n D r C size S cnt) (Iff False (JaMode k))
+          (JpRaw s z atom graph u v C size S L used W b c name role a x)
+          (JgWrite word cap A n D r B E (MjSeal role False) a x)
+          (R v B (BiS n) E (BiS r)
+            (JpInstall L used s b c x (JwId word n r) role) (JyNext used) W cnt)))))
+(def GiAsk (-> ByteStream BiI MjSlot JwIndex RwAddr BiI MsDecode MsState PtRead PaNode JaState Prop)
+  (fn s ByteStream z BiI k MjSlot idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode R JaState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI name MdName cnt BiI
+        A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+        x MsWord W MsState B JwMem E JwMem
+      (-> (R u A n D r C size S cnt) (Iff MdTrue (JaMode k))
+          (PqReadHeader s z u h b c name) (Not (PkJointBuiltin name))
+          (PlRows C size V) (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+          (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+          (BiLt (idx id) n) (BiEq (JgTags idx A D id) MaFive)
+          (PzCst graph id U x W) (BlAccept s z e PfClose v)
+          (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x)
+          (R v B (BiS n) E (BiS r) L used W (BiS cnt))))))
+(def GiEach (-> ByteStream JwIndex RwAddr BiI MsDecode MsState PtRead PaNode JaBody)
+  (fn s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode k MjSlot z BiI done JaState
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI
+    (Pi R JaState
+      (-> (R low I i K j P used0 S0 start)
+          (GiDecl s z k word cap d Y atom graph R)
+          (GiAsk s z k idx word cap d Y atom graph R)
+          (Pi g Prop (-> (Pi last BiI F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI end BiI
+            (-> (R last F nf G rf X sizef Z checks) (BlSkip s z last end) (JaBreak end z)
+                (done (JaAdvance end) F nf G rf X sizef Z checks) g)) g))))))
+
+(def GiRun (-> ByteStream BiI BiI BiI JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+      JwMem BiI JwMem BiI JwMem BiI JwMem BiI Prop)
+  (fn s ByteStream len BiI l BiI r BiI idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+    (Pi g Prop (-> (Pi C PlTable S MsState (-> (BfJoint s len l r)
+      (JaFor l r len (GiEach s idx word cap d Y atom graph) (JaPost F n G t Y)
+        JaCursor I i K j C JaUsed S JaChecks) g)) g))))
+; A nonzero count is possible only in the request section, whose
+; final node is a constant. No declaration can follow that node.
+(def GaLast (-> MsDecode MjSlot JaState)
+  (fn d MsDecode k MjSlot u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+    (-> (BiNe cnt BiZ) (And (JaMode k) (PnReach d S)))))
+(thm GaLastDecl
+  (Pi s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot z BiI
+    (GiDecl s z k word cap d Y atom graph (GaLast d k)))
+  (fn s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot z BiI
+      u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+      L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+      old (GaLast d k u A n D r C size S cnt) phase (Iff False (JaMode k))
+      raw (JpRaw s z atom graph u v C size S L used W b c name role a x)
+      write (JgWrite word cap A n D r B E (MjSeal role False) a x)
+      nz (BiNe cnt BiZ)
+    (mpr False (JaMode k) phase (left (JaMode k) (PnReach d S) (old nz))
+      (And (JaMode k) (PnReach d W)))))
+
+(thm GaLastAsk
+  (Pi s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot z BiI
+    (-> (GaCstEnd d graph) (GiAsk s z k idx word cap d Y atom graph (GaLast d k))))
+  (fn s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot z BiI end (GaCstEnd d graph)
+      u BiI h BiI b BiI c BiI e BiI v BiI name MdName cnt BiI
+      A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+      V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+      x MsWord W MsState B JwMem E JwMem
+      old (GaLast d k u A n D r C size S cnt) phase (Iff MdTrue (JaMode k))
+      header (PqReadHeader s z u h b c name) fresh (Not (PkJointBuiltin name))
+      rows (PlRows C size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+      call (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+      bound (BiLt (idx id) n) tag (BiEq (JgTags idx A D id) MaFive)
+      node (PzCst graph id U x W) close (BlAccept s z e PfClose v)
+      write (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x)
+      nz (BiNe (BiS cnt) BiZ)
+    (pair (JaMode k) (PnReach d W) (mp MdTrue (JaMode k) phase KtTrue)
+      (end id U x W node))))
+
+(def GaEnd (-> MsDecode MsState MjSlot JaState Prop)
+  (fn d MsDecode Y MsState k MjSlot done JaState
+    (Pi u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+      (-> (GaLast d k u A n D r C size S cnt) (done u A n D r C size S cnt) (PnReach d Y)))))
+(thm GaLoop
+  (Pi s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      k MjSlot z BiI done JaState
+    (-> (GaCstEnd d graph) (GaEnd d Y k done)
+        (GaEnd d Y k (GiEach s idx word cap d Y atom graph k z done))))
+  (fn s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      k MjSlot z BiI done JaState end (GaCstEnd d graph) post (GaEnd d Y k done)
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+      before (GaLast d k u A n D r C size S cnt)
+      loop (GiEach s idx word cap d Y atom graph k z done u A n D r C size S cnt)
+    (loop (GaLast d k) before
+      (GaLastDecl s idx word cap d Y atom graph k z)
+      (GaLastAsk s idx word cap d Y atom graph k z end)
+      (PnReach d Y)
+      (fn last BiI F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI mark BiI
+          after (GaLast d k last F nf G rf X sizef Z checks)
+          skip (BlSkip s z last mark) at (JaBreak mark z)
+          tail (done (JaAdvance mark) F nf G rf X sizef Z checks)
+        (post (JaAdvance mark) F nf G rf X sizef Z checks after tail)))))
+
+(thm GaMove
+  (Pi d MsDecode Y MsState k MjSlot next MjSlot done JaState
+    (-> (Not (JaMode k)) (GaEnd d Y next done) (GaEnd d Y k done)))
+  (fn d MsDecode Y MsState k MjSlot next MjSlot done JaState
+      early (Not (JaMode k)) post (GaEnd d Y next done)
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+      before (GaLast d k u A n D r C size S cnt)
+      run (done u A n D r C size S cnt)
+    (post u A n D r C size S cnt
+      (fn nz (BiNe cnt BiZ)
+        (early (left (JaMode k) (PnReach d S) (before nz)) (And (JaMode next) (PnReach d S))))
+      run)))
+
+(thm GaEndRun
+  (Pi d MsDecode Y MsState F JwMem nf BiI G JwMem rf BiI
+    (GaEnd d Y MjRequest (JaPost F nf G rf Y)))
+  (fn d MsDecode Y MsState F JwMem nf BiI G JwMem rf BiI
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+      before (GaLast d MjRequest u A n D r C size S cnt)
+      ok (JaPost F nf G rf Y u A n D r C size S cnt)
+    (ok (PnReach d Y)
+      (fn yes (JaExit cnt) eq (Pi R JaEnd (-> (R A n D r S) (R F nf G rf Y)))
+        (eq (fn B JwMem i BiI E JwMem j BiI U MsState (PnReach d U))
+          (right (JaMode MjRequest) (PnReach d S) (before yes)))))))
+
+(thm GaFinal
+  (Pi s ByteStream len BiI l BiI r BiI idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+    (-> (GaCstEnd d graph) (GiRun s len l r idx word cap d Y atom graph I i K j F n G t) (PnReach d Y)))
+  (fn s ByteStream len BiI l BiI r BiI idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+      end (GaCstEnd d graph) run (GiRun s len l r idx word cap d Y atom graph I i K j F n G t)
+    (let body (GiEach s idx word cap d Y atom graph)
+    (let done (JaPost F n G t Y)
+    (let queries (body MjRequest len done)
+    (let proof (body MjProof r queries)
+    (let finish (GaLoop s idx word cap d Y atom graph MjRequest len done end
+                    (GaEndRun d Y F n G t))
+    (let mid (GaLoop s idx word cap d Y atom graph MjProof r queries end
+                 (GaMove d Y MjProof MjRequest queries KtTrue finish))
+    (let begin (GaLoop s idx word cap d Y atom graph MjLibrary l proof end
+                  (GaMove d Y MjLibrary MjProof proof KtTrue mid))
+      (run (PnReach d Y)
+        (fn C PlTable S MsState split (BfJoint s len l r)
+            loops (JaFor l r len body done JaCursor I i K j C JaUsed S JaChecks)
+          (begin JaCursor I i K j C JaUsed S JaChecks
+            (fn bad (BiNe JaChecks BiZ)
+              (bad (BiRefl BiZ) (And (JaMode MjLibrary) (PnReach d S))))
+            loops))))))))))))
+

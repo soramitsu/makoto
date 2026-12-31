@@ -22,7 +22,7 @@ loan_observer() {
     observer=${S1_PRODUCTION_OBSERVER:-}
     if [[ ! $observer ]]; then
         observer="$work/observe"
-        compile_observer "$s1/production.rs" "$observer" "$root" "$release" production
+        compile_observer production "$observer" "$release"
     fi
 }
 

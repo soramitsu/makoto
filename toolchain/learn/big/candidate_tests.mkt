@@ -1,0 +1,360 @@
+// Exercise the public candidate search, including the distinction between
+// saved observations and fresh proposals made by a sparse guide.
+fn mix(i: u64) -> u64 {
+    let a = (i ^ (i >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+fn bumpy(rows: &[BigInt], d: usize, i: usize) -> BigInt {
+    let mut sum = 0BigInt;
+    for j in 0usize..d {
+        let center = if j == 0 { 1BigInt << 70 } else { -(1BigInt << 41) };
+        let v = rows[i*d+j]-center;
+        let wave = v & ((1BigInt << 30)-1);
+        sum += ((v*v) >> 9) + (wave << 24);
+    }
+    sum
+}
+
+fn replay(rows: &[BigInt], d: usize, values: &[BigInt], guided: bool,
+          prior: &[usize], budget: usize, ids: &mut Vec<usize>) uses alloc {
+    let mut costs: Vec<BigInt> = vec_new();
+    let mut saved: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut saved, prior.len());
+    for k in 0usize..prior.len() { vec_push(&mut saved, values[prior[k]]); }
+    let mut c = candidates::new(&rows, d, budget, None, None);
+    assert c.stop == run::ACTIVE;
+
+    let mut ranked: Vec<usize> = vec_new();
+    let mut scores: Vec<BigInt> = vec_new();
+    if guided {
+        assert vec_try_reserve(&mut ranked, 200) && vec_try_reserve(&mut scores, 200);
+        for i in 0usize..200 {
+            if i%5 == 0 { continue; }
+            vec_push(&mut ranked, i);
+            vec_push(&mut scores, values[i] >> 90);
+        }
+        assert candidates::guide(&mut c, &ranked, &scores);
+    }
+    assert candidates::resume(&mut c,&rows,&prior,&saved,&mut ids,&mut costs);
+    let mut fresh = 0usize;
+    while c.stop == run::ACTIVE {
+        let i = match candidates::next(&mut c, &rows, &ids, &costs) {
+            Some(k) => k,
+            None => { break; },
+        };
+        assert i < 200 && fresh < budget;
+        for h in 0usize..prior.len() { assert i != prior[h]; }
+        assert candidates::record(&mut c, &mut ids, &mut costs, i, Some(values[i]));
+        fresh += 1;
+    }
+    let total = prior.len()+budget;
+    if total >= 200 { assert c.stop == run::EXHAUSTED && c.calls == 200; }
+    else { assert c.stop == run::BUDGET && c.calls == total; }
+    assert c.reused == prior.len() && c.calls == fresh+c.reused;
+    assert ids.len() == c.calls && costs.len() == c.calls;
+
+    // Recompute guide choices independently by scanning the unsorted
+    // scores. Refusals count as evaluations but cannot make proposals.
+    let mut used = [false; 200];
+    let mut best = 0usize;
+    let mut proposals = 0usize;
+    let mut improvements = 0usize;
+    for turn in 0usize..ids.len() {
+        let i = ids[turn];
+        assert i < 200 && !used[i] && costs[turn] == values[i];
+        let better = turn > 0 && costs[turn] < costs[best];
+        if guided && turn%2 == 0 {
+            let mut pick = ranked.len();
+            for j in 0usize..ranked.len() {
+                if !used[ranked[j]] && (pick == ranked.len() || scores[j] < scores[pick]) { pick = j; }
+            }
+            if pick != ranked.len() {
+                assert i == ranked[pick];
+                if turn >= prior.len() { proposals += 1; }
+                if better { improvements += 1; }
+            }
+        }
+        if better { best = turn; }
+        used[i] = true;
+    }
+    for h in 0usize..prior.len() { assert used[prior[h]]; }
+    if guided { assert c.evaluations == 200 && c.start == Some(ids[0]); }
+    else { assert c.evaluations == 0 && c.start == None; }
+    assert c.best == best && c.proposals == proposals && c.improvements == improvements;
+}
+
+#[test]
+fn saved_pool_prefixes_reproduce_the_same_queries() uses alloc {
+    for d in 1usize..3 {
+        let mut rows: Vec<BigInt> = vec_new();
+        let mut values: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut rows, d*200) && vec_try_reserve(&mut values, 200);
+        for i in 0usize..200 {
+            vec_push(&mut rows, mix(i as u64) as BigInt);
+            if d == 2 { vec_push(&mut rows, (mix((i+999) as u64) >> 20) as BigInt); }
+            vec_push(&mut values, bumpy(&rows, d, i));
+        }
+        for mode in 0usize..2 {
+            let guided = mode == 1;
+            let empty: Vec<usize> = vec_new();
+            let mut full: Vec<usize> = vec_new();
+            replay(&rows, d, &values, guided, &empty, 60, &mut full);
+            let cuts = [1usize, 13, 59];
+            for k in 0usize..cuts.len() {
+                let n = cuts[k];
+                let mut resumed: Vec<usize> = vec_new();
+                replay(&rows, d, &values, guided, &full[0..n], 60-n, &mut resumed);
+                for i in 0usize..60 { assert resumed[i] == full[i]; }
+                let mut reverse: Vec<usize> = vec_new();
+                assert vec_try_reserve(&mut reverse, n);
+                for i in 0usize..n { vec_push(&mut reverse, full[n-1-i]); }
+                let mut reordered: Vec<usize> = vec_new();
+                replay(&rows, d, &values, guided, &reverse, 60-n, &mut reordered);
+            }
+            let mut all: Vec<usize> = vec_new();
+            replay(&rows, d, &values, guided, &empty, 999, &mut all);
+            for i in 0usize..60 { assert all[i] == full[i]; }
+        }
+        // A duplicate or a one-past-the-end index must fail before a query.
+        let mut saved: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut saved,2);
+        vec_push(&mut saved,1BigInt);
+        vec_push(&mut saved,1BigInt);
+        for mode in 0usize..2 {
+            let mut prior = [0usize,0];
+            if mode == 1 { prior[0] = 200; }
+            let n = 2usize-mode;
+            let mut c = candidates::new(&rows,d,1,None,None);
+            let mut ids: Vec<usize> = vec_new();
+            let mut costs: Vec<BigInt> = vec_new();
+            assert !candidates::resume(&mut c,&rows,&prior[0..n],&saved[0..n],&mut ids,&mut costs);
+            assert c.stop == run::INVALID && c.calls == 0 && ids.len() == 0 && costs.len() == 0;
+        }
+    }
+}
+
+#[test]
+fn a_new_goal_reads_all_prior_candidates_before_stopping() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut saved: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows, 9) && vec_try_reserve(&mut saved, 4);
+    for i in 0usize..9 { vec_push(&mut rows, i as BigInt); }
+    let prior = [3usize, 4, 5, 6];
+    let values = [9usize, 7, 2, 8];
+    for i in 0usize..4 { vec_push(&mut saved, values[i] as BigInt); }
+    for mode in 0usize..4 {
+        let mut target: Option<BigInt> = None;
+        let mut floor: Option<BigInt> = None;
+        if mode == 0 || mode == 2 { target = Some(8BigInt); }
+        if mode == 1 || mode == 2 { floor = Some(2BigInt); }
+        let budget = if mode == 0 { 5usize } else { 1usize };
+        let mut c = candidates::new(&rows,1,budget,target,floor);
+        assert c.stop == run::ACTIVE;
+        let mut ids: Vec<usize> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        assert candidates::resume(&mut c,&rows,&prior,&saved,&mut ids,&mut costs);
+        let next = candidates::next(&mut c, &rows, &ids, &costs);
+        assert ids.len() == 4 && costs.len() == 4;
+        for i in 0usize..4 { assert ids[i] == prior[i] && costs[i] == saved[i]; }
+        assert c.best == 2 && c.reused == 4 && c.calls == 4;
+        if mode == 3 {
+            // The default first index (zero) was absent. Drain the saved
+            // order before spending the single fresh measurement.
+            let i = match next { Some(k) => k, None => 9usize };
+            assert i < 9 && (i < 3 || i > 6);
+            assert candidates::record(&mut c, &mut ids, &mut costs, i, Some(3BigInt));
+            if c.stop == run::ACTIVE {
+                assert candidates::next(&mut c, &rows, &ids, &costs) == None;
+            }
+            assert c.stop == run::BUDGET && c.calls == 5 && c.best == 2;
+        } else {
+            assert next == None;
+            if mode == 1 { assert c.stop == run::LOWER_BOUND; }
+            else { assert c.stop == run::TARGET; }
+        }
+    }
+}
+
+#[test]
+fn guide_ties_use_indices_and_observed_ties_keep_the_earlier_winner() uses alloc {
+    // All features collide. On unguided turns the first unused index
+    // wins. The guide ranks 3, 5 and 6 equally, then 4.
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows, 14);
+    for i in 0usize..14 { vec_push(&mut rows, 0BigInt); }
+    let ranked = [6usize, 5, 4, 3];
+    let expected = [3usize, 0, 5, 1, 6, 2, 4];
+    let values = [7usize, 5, 4, 4, 1, 3, 1];
+    let mut scores: Vec<BigInt> = vec_new();
+    let mut prior: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut scores, 4) && vec_try_reserve(&mut prior, 3);
+    let large = -(1BigInt << 400);
+    for k in 0usize..4 {
+        let cost = if k == 2 { large+1 } else { large };
+        vec_push(&mut scores, cost);
+    }
+    for k in 0usize..3 { vec_push(&mut prior, values[k] as BigInt); }
+    for mode in 0usize..3 {
+        let n = if mode == 1 { 3usize } else { 0usize };
+        let mut c = candidates::new(&rows, 2, 7, None, None);
+        assert c.stop == run::ACTIVE;
+        let mut ids: Vec<usize> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        if mode == 2 { assert candidates::guide(&mut c, &ranked[0..0], &scores[0..0]); }
+        else { assert candidates::guide(&mut c, &ranked, &scores); }
+        assert candidates::resume(&mut c,&rows,&expected[0..n],&prior[0..n],&mut ids,&mut costs);
+        while c.stop == run::ACTIVE {
+            let i = match candidates::next(&mut c, &rows, &ids, &costs) {
+                Some(k) => k,
+                None => { break; },
+            };
+            let cost = values[ids.len()] as BigInt;
+            assert candidates::record(&mut c, &mut ids, &mut costs, i, Some(cost));
+        }
+        assert c.stop == run::EXHAUSTED && c.calls == 7 && c.evaluations == 7;
+        assert c.best == 4;
+        if mode == 2 {
+            for k in 0usize..7 { assert ids[k] == k; }
+            assert c.start == None && c.proposals == 0 && c.improvements == 0;
+        } else {
+            for k in 0usize..7 { assert ids[k] == expected[k]; }
+            assert c.start == Some(3usize) && c.improvements == 2;
+            if mode == 1 { assert c.reused == 3 && c.proposals == 2; }
+            else { assert c.reused == 0 && c.proposals == 4; }
+        }
+    }
+}
+
+#[test]
+fn malformed_saved_and_ranked_rows_are_refused() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows, 2);
+    vec_push(&mut rows, 4BigInt);
+    vec_push(&mut rows, 8BigInt);
+    for mode in 0usize..4 {
+        let mut ids = [0usize, 1];
+        if mode == 0 { ids[1] = 0; }
+        if mode == 1 { ids[1] = 2; }
+        let n = if mode == 2 { 1usize } else { 2usize };
+        let m = if mode == 3 { 1usize } else { 2usize };
+        let mut c = candidates::new(&rows,1,1,None,None);
+        let mut found: Vec<usize> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        assert !candidates::resume(&mut c,&rows,&ids[0..n],&rows[0..m],&mut found,&mut costs);
+        assert found.len() == 0 && costs.len() == 0;
+        assert c.stop == run::INVALID && c.calls == 0;
+        let mut g = candidates::new(&rows, 1, 1, None, None);
+        assert !candidates::guide(&mut g, &ids[0..n], &rows[0..m]);
+        assert g.stop == run::INVALID && g.calls == 0;
+    }
+}
+
+#[test]
+fn invalid_shapes_and_stale_responses_do_not_publish_rows() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    let empty = candidates::new(&rows,1,1,None,None);
+    assert empty.stop == run::INVALID;
+    assert vec_try_reserve(&mut rows,3);
+    for i in 0usize..3 { vec_push(&mut rows,i as BigInt); }
+    let width = candidates::new(&rows,0,1,None,None);
+    let ragged = candidates::new(&rows,2,1,None,None);
+    let zero = candidates::new(&rows,1,0,None,None);
+    assert width.stop == run::INVALID && ragged.stop == run::INVALID && zero.stop == run::INVALID;
+    for mode in 0usize..5 {
+        let mut c = candidates::new(&rows,1,2,None,None);
+        if mode != 0 {
+            assert candidates::next(&mut c,&rows,&ids,&costs) == Some(0usize);
+        }
+        if mode == 1 {
+            assert !candidates::record(&mut c,&mut ids,&mut costs,0,None);
+            assert c.stop == run::FAILED;
+        } else {
+            if mode == 2 {
+                assert candidates::next(&mut c,&rows,&ids,&costs) == None;
+            } else if mode == 3 {
+                assert !candidates::guide(&mut c,&ids,&costs);
+            } else {
+                assert !candidates::record(&mut c,&mut ids,&mut costs,1,Some(5BigInt));
+            }
+            assert c.stop == run::INVALID;
+        }
+        assert c.calls == 0 && ids.len() == 0 && costs.len() == 0;
+    }
+}
+
+#[test]
+fn unguided_pool_uses_original_indices_and_exact_costs() uses alloc {
+    let big = 1BigInt << 2000;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,4);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,big-1);
+    vec_push(&mut rows,big);
+    let offsets = [2u64,0,1,3];
+    let mut c = candidates::new(&rows,1,10,None,None);
+    for j in 0usize..4 {
+        let i = match candidates::next(&mut c,&rows,&ids,&costs) {
+            Some(k) => k, None => 4usize,
+        };
+        assert i < 4;
+        for k in 0usize..j { assert ids[k] != i; }
+        assert candidates::record(&mut c,&mut ids,&mut costs,i,Some(big+(offsets[i] as BigInt)));
+    }
+    assert c.stop == run::EXHAUSTED && c.calls == 4;
+    assert ids[c.best] == 1 && costs[c.best] == big;
+}
+
+#[test]
+fn unguided_pool_stops_at_the_measured_target() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,3000);
+    for i in 0usize..3000 {
+        vec_push(&mut rows,((mix(i as u64) as BigInt) << 400)+(i as BigInt));
+    }
+    let mut c = candidates::new(&rows,1,12,Some(0BigInt),None);
+    for j in 0usize..12 {
+        let i = match candidates::next(&mut c,&rows,&ids,&costs) {
+            Some(k) => k, None => 3000usize,
+        };
+        assert i < 3000;
+        for k in 0usize..j { assert ids[k] != i; }
+        let diff = rows[i]-rows[1234];
+        let cost = if diff < 0 { -diff } else { diff };
+        assert candidates::record(&mut c,&mut ids,&mut costs,i,Some(cost));
+        if c.stop != run::ACTIVE { break; }
+    }
+    assert c.stop == run::TARGET && c.calls <= 12;
+    assert ids[c.best] == 1234 && costs[c.best] == 0;
+}
+
+#[test]
+fn last_measurement_reports_the_strongest_stop() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,1);
+    vec_push(&mut rows,0BigInt);
+    for mode in 0usize..3 {
+        let mut target: Option<BigInt> = None;
+        let mut floor: Option<BigInt> = None;
+        if mode == 0 { target = Some(1BigInt); }
+        if mode != 2 { floor = Some(0BigInt); }
+        let mut c = candidates::new(&rows,1,1,target,floor);
+        let mut ids: Vec<usize> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        assert candidates::next(&mut c,&rows,&ids,&costs) == Some(0usize);
+        assert candidates::record(&mut c,&mut ids,&mut costs,0,Some(0BigInt));
+        if mode == 0 { assert c.stop == run::TARGET; }
+        if mode == 1 { assert c.stop == run::LOWER_BOUND; }
+        if mode == 2 { assert c.stop == run::EXHAUSTED; }
+        assert !candidates::record(&mut c,&mut ids,&mut costs,0,Some(1BigInt));
+        assert c.calls == 1 && costs.len() == 1 && costs[0] == 0;
+    }
+}

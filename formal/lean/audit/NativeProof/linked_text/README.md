@@ -9,8 +9,11 @@ lake env bash audit/NativeProof/kvstore_decrease.sh --release
 bash audit/NativeProof/kvstore_controls.sh
 ```
 
-The first audit builds the Rust observer and the Makoto binder in a
-temporary directory. Pass `--release` to use optimized Rust libraries.
+The first audit builds the [observer](../production/linked_store.mkt) of
+the production front end and obligation generator and the binder in a
+temporary directory. `MAKOTO_SEED` names the compiler that builds the
+observers. `MAKOTOC`, `CORE_EMIT_C`, `LINKED_STORE` and
+`EXECUTION_OBSERVER` select prebuilt programs.
 The observer regenerates the raw declarations and propositions from
 source. The binder verifies the reviewed declaration hashes, the
 standalone inventory and every goal digest, including the linked goals
@@ -29,8 +32,8 @@ for the text, collections and kvstore modules when given `--prove-all`.
 
 ## Store descent and return statements
 
-The [store driver](../kvstore_decrease.sh) uses a separate Rust export
-with both one and twelve workers. The [reviewed pins](store.json) cover
+The [store driver](../kvstore_decrease.sh) uses the `store` mode of the
+same observer on the linked store. The [reviewed pins](store.json) cover
 the full ordered inventories of kvstore (340), main (74) and the public
 HashMap operations (95). The binder first accounts for individually
 reviewed statements and all ten early exits. Every other slot consumes

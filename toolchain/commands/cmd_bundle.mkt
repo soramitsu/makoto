@@ -1,0 +1,190 @@
+// Portable source bundles: a new directory with a source lock and exactly
+// the objects that it names. A check reads nothing outside the bundle.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cmd_report::Reporter;
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let words = fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+}
+
+fn is_directory(path: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    match host::look(&path,false) {
+        Ok(f) => {
+            if f.kind == host::DIRECTORY { return true; }
+            say(&mut problem,b"expected a source bundle directory at {}",&path,b"",b"");
+            false
+        },
+        Err(code) => {
+            let words = host::message(code);
+            say(&mut problem,b"cannot inspect {}: {}",&path,&words,b"");
+            false
+        },
+    }
+}
+
+fn is_pinned(d: &Doc, lock: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !src_lock::is_editable(&d,lock) { return true; }
+    say(&mut problem,b"source bundles require a fully pinned root (lock format 1 or 2); format 3 contains editable packages",b"",b"",b"");
+    false
+}
+
+// The lock of a directory whose root is pinned too, or NONE.
+fn pinned_lock(dir: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let lock = src_control::read_at(&dir,&mut d,&mut problem);
+    if lock == NONE {
+        let path = src_object::below(&dir,&src_lock::FILE);
+        say(&mut problem,b"missing {}",&path,b"",b"");
+        return NONE;
+    }
+    let whole = is_pinned(&d,lock,&mut problem);
+    if !whole { return NONE; }
+    let good = src_control::layout(&d,lock,&dir,&mut problem);
+    if good { lock } else { NONE }
+}
+
+// The lock of a bundle that holds exactly the objects that it names.
+pub fn read(dir: &[u8], expected: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let there = is_directory(&dir,&mut problem);
+    if !there { return NONE; }
+    let lock = pinned_lock(&dir,&mut d,&mut problem);
+    if lock == NONE { return NONE; }
+    let digest = src_lock::digest(&d,lock);
+    if expected.len() > 0 && std::byte_index::compare(&expected,&digest) != 0 {
+        say(&mut problem,b"source lock mismatch: expected {}, found {}",&expected,&digest,b"");
+        return NONE;
+    }
+    let objects = src_graph::store(&dir);
+    let stored = is_directory(&objects,&mut problem);
+    if !stored { return NONE; }
+    let mut wanted = cert_value::new();
+    let names = cert_value::table(&mut wanted);
+    let mut p = first(&d,find(&d,lock,b"packages"));
+    while p != NONE {
+        let pin = src_lock::pin(&d,p);
+        if find(&wanted,names,&pin.sha256) == NONE { cert_value::put_flag(&mut wanted,names,&pin.sha256,false); }
+        p = next(&d,p);
+    }
+    src_strict::sort_names(&mut wanted,names);
+    let listed = cert_files::open(&objects,false);
+    let rc = cert_files::problem(&listed);
+    if rc < 0 { let words = host::message(rc); say(&mut problem,b"{}",&words,b"",b""); return NONE; }
+    let count = cert_files::count(&listed);
+    let mut found = cert_text::list();
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let name = cert_files::name(&listed,i);
+        cert_text::push(&mut found,&name);
+        if find(&wanted,names,&name) == NONE {
+            let path = src_object::below(&objects,&name);
+            say(&mut problem,b"unexpected source object {}",&path,b"",b"");
+            return NONE;
+        }
+        i += 1;
+    }
+    let have = cert_text::sorted(&found);
+    let mut w = first(&wanted,names);
+    while w != NONE {
+        let name = key(&wanted,w);
+        match cert_text::locate(&have,&name) {
+            Some(_) => { w = next(&wanted,w); },
+            None => { say(&mut problem,b"missing bundled source object {}",&name,b"",b""); return NONE; },
+        }
+    }
+    lock
+}
+
+// Fill the staged bundle and check its declared edges against its lock.
+fn fill_stage(d: &Doc, lock: usize, store: &[u8], bundle: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let objects = src_graph::store(&bundle);
+    let made = host::create_directories(&objects);
+    if made < 0 { let words = host::message(made); say(&mut problem,b"{}",&words,b"",b""); return false; }
+    let mut p = first(&d,find(&d,lock,b"packages"));
+    while p != NONE {
+        let name = key(&d,p);
+        let pin = src_lock::pin(&d,p);
+        let o = src_object::load(&store,&name,&pin,&mut problem);
+        if !o.good { return false; }
+        let place = src_object::below(&objects,&pin.sha256);
+        if !host::present(&place) {
+            let wrote = src_object::write_to(&o,&place,&mut problem);
+            if !wrote { return false; }
+        }
+        p = next(&d,p);
+    }
+    let path = src_object::below(&bundle,&src_lock::FILE);
+    let data = src_lock::bytes(&d,lock);
+    let rc = host::write_new(&path,&data,0o666);
+    if rc < 0 { let words = host::message(rc); say(&mut problem,b"{}",&words,b"",b""); return false; }
+    let mut g = src_graph::graph();
+    src_control::check(&d,lock,&objects,&bundle,&mut g,&mut problem)
+}
+
+fn publish(parent: &[u8], bundle: &[u8], dest: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs {
+    let held = host_calls::sys_lock(&parent,true);
+    if held < 0 { let words = host::message(held); say(&mut problem,b"{}",&words,b"",b""); return; }
+    if host::present(&dest) { say(&mut problem,b"bundle destination already exists: {}",&dest,b"",b""); }
+    else {
+        let rc = host_calls::sys_rename(&bundle,&dest,false);
+        if rc < 0 { let words = host::message(rc); say(&mut problem,b"cannot publish bundle {}: {}",&dest,&words,b""); }
+    }
+    let _closed = os_close(held);
+}
+
+// Prepare a complete new directory and publish it in one rename.
+pub fn write(d: &Doc, lock: usize, store: &[u8], dest: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let whole = is_pinned(&d,lock,&mut problem);
+    if !whole { return; }
+    let parent = src_fetch::parent(&dest);
+    let stage = match host::work_directory(&parent,b".kamotsu-") {
+        Ok(p) => p,
+        Err(code) => { let words = host::message(code); say(&mut problem,b"cannot stage {}: {}",&dest,&words,b""); return; },
+    };
+    let bundle = src_object::below(&stage,b"bundle");
+    let good = fill_stage(&d,lock,&store,&bundle,&mut problem);
+    if good { publish(&parent,&bundle,&dest,&mut problem); }
+    let _gone = host::remove_tree(&stage,128);
+}
+
+pub fn export(r: &Reporter, control: &[u8], dest: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io,time {
+    let mut d = cert_value::new();
+    let lock = pinned_lock(&control,&mut d,&mut problem);
+    if lock == NONE { return; }
+    let store = src_graph::store(&control);
+    write(&d,lock,&store,&dest,&mut problem);
+    if problem.len() > 0 { return; }
+    let digest = src_lock::digest(&d,lock);
+    let root = src_lock::root(&d,lock);
+    let packages = cert_value::size(&d,find(&d,lock,b"packages"));
+    let mut line = cert_text::copy(b"exported ");
+    cert_text::number(&mut line,packages as u64);
+    let words = fill(b" source packages for {} to {} ({})",&root,&dest,&digest);
+    put(&mut line,&words);
+    cmd_report::status(&r,b"Kamotsu",&line);
+    let mut out = cert_value::new();
+    let t = cert_value::table(&mut out);
+    cert_value::put_text(&mut out,t,b"root",&root);
+    cert_value::put_text(&mut out,t,b"directory",&dest);
+    cert_value::put_text(&mut out,t,b"source_lock",&digest);
+    cert_value::put_integer(&mut out,t,b"packages",packages as i64);
+    cmd_report::record(&r,b"source-bundle",&mut out,t);
+}
+
+// Check a bundle as far as its sources go: its lock, its objects and the
+// declared edges. dr_load::bundled compiles them after this.
+pub fn check(dir: &[u8], expected: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut d = cert_value::new();
+    let lock = read(&dir,&expected,&mut d,&mut problem);
+    if lock == NONE { return false; }
+    let store = src_graph::store(&dir);
+    let mut g = src_graph::graph();
+    src_control::check(&d,lock,&store,&dir,&mut g,&mut problem)
+}

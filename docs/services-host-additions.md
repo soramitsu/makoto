@@ -284,7 +284,7 @@ every mode 6 and mode 7 result there must agree with it on whether the open succ
    families are numbered ones such as `mk_s{N}` and `mk_bulk_map{N}_{i}`,
    `mk_bulk_{kind}{bits}`, type-named ones such as `mk_vec_{ctype}`, and closed sets such as
    `mk_{op}`. Only `mk_s128` was reachable before the fix, and none is after it.
-   `crates/makoto-cgen/tests/fixed_names.rs` checks this by scanning `src/`. It fails as
+   `crates/makoto-cgen/tests/fixed_names.sh` checks this by scanning `src/`. It fails as
    well on a name template that belongs to no listed family, and it carries a negative
    control. Reproduction: `repro/s128` (140
    structs and a `u128`): the frozen compiler stops with `C0712`, the fixed one builds, and

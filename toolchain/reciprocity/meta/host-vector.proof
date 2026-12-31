@@ -1,0 +1,147 @@
+; Byte-vector reservation with additional count one. Arithmetic is over
+; successor indices. max denotes SIZE_MAX. cap <= max / 2 is tested by
+; comparing the mathematical double to max before using it as a size.
+(def HvValid (-> BiI BiI BiI Prop)
+  (fn n BiI cap BiI max BiI (And (BiLe n cap) (BiLe cap max))))
+(def HvPick (-> BiI BiI BiI (-> BiI Prop) Prop)
+  (fn need BiI twice BiI max BiI K (-> BiI Prop)
+    (Or (And (BiLt max twice) (K need))
+        (And (BiLe twice max)
+          (Or (And (HcExpand need twice) (K twice))
+              (And (Not (HcExpand need twice)) (K need)))))))
+(thm HvChoice
+  (Pi need BiI twice BiI max BiI K (-> BiI Prop)
+    (-> (BiLe need max) (HvPick need twice max K)
+      (Pi p Prop (-> (Pi size BiI (-> (HvValid need size max) (K size) p)) p))))
+  (fn need BiI twice BiI max BiI K (-> BiI Prop)
+      fits (BiLe need max) pick (HvPick need twice max K)
+      p Prop use (Pi size BiI (-> (HvValid need size max) (K size) p))
+    (let exact (use need (pair (BiLe need need) (BiLe need max) (BiSelf need) fits))
+    (let grow (And (HcExpand need twice) (K twice))
+    (let stay (And (Not (HcExpand need twice)) (K need))
+      (pick p
+        (fn big (And (BiLt max twice) (K need))
+          (exact (right (BiLt max twice) (K need) big)))
+        (fn small (And (BiLe twice max) (Or grow stay))
+          (small p (fn ok (BiLe twice max) choose (Or grow stay)
+            (choose p
+              (fn yes grow (yes p (fn lt (HcExpand need twice) k (K twice)
+                (use twice (pair (BiLe need twice) (BiLe twice max)
+                  (BbWeak need twice lt) ok) k))))
+              (fn no stay (exact (right (Not (HcExpand need twice)) (K need) no)))))))))))))
+
+; Only initialized cells in the intersection of the two allocations
+; have observable values. No assumption about the rest of moved.
+(def HvCopy (-> ByteStream BiI BiI ByteStream BiI Prop)
+  (fn B ByteStream n BiI cap BiI moved ByteStream size BiI
+    (Pi i BiI (-> (BiLt i n) (BiLt i cap) (BiLt i size) (BiEq (B i) (moved i))))))
+(type HvReady (-> ByteStream BiI Prop))
+(def HvRealloc (-> ByteStream BiI BiI HvReady BiI Prop)
+  (fn B ByteStream n BiI cap BiI K HvReady size BiI
+    (Pi p Prop (-> (Pi moved ByteStream
+      (-> (HvCopy B n cap moved size) (K moved size) p)) p))))
+(def HvGrow (-> ByteStream BiI BiI BiI HvReady Prop)
+  (fn B ByteStream n BiI cap BiI max BiI K HvReady
+    (Pi p Prop (-> (Pi twice BiI
+      (-> (PdPlus cap cap twice)
+          (HvPick (BiS n) twice max (HvRealloc B n cap K)) p)) p))))
+(def HvReserve (-> ByteStream BiI BiI BiI HvReady Prop)
+  (fn B ByteStream n BiI cap BiI max BiI K HvReady
+    (And (BiLt n max)
+      (Or (And (HcFits (BiS n) cap) (K B cap))
+          (And (BiLt cap (BiS n)) (HvGrow B n cap max K))))))
+(thm HvReadyAfter
+  (Pi B ByteStream n BiI cap BiI max BiI K HvReady
+    (-> (HvValid n cap max) (HvReserve B n cap max K)
+      (Pi p Prop (-> (Pi moved ByteStream size BiI
+        (-> (HvValid (BiS n) size max) (EcBytes B moved n) (K moved size) p)) p))))
+  (fn B ByteStream n BiI cap BiI max BiI K HvReady
+      valid (HvValid n cap max) reserve (HvReserve B n cap max K)
+      p Prop use (Pi moved ByteStream size BiI
+        (-> (HvValid (BiS n) size max) (EcBytes B moved n) (K moved size) p))
+    (let need (BiS n)
+    (let reuse (And (HcFits need cap) (K B cap))
+    (let grow (And (BiLt cap need) (HvGrow B n cap max K))
+      (reserve p (fn fits (BiLt n max) choice (Or reuse grow)
+        (choice p
+          (fn same reuse (same p (fn enough (HcFits need cap) ready (K B cap)
+            (use B cap (pair (BiLe need cap) (BiLe cap max) enough
+                (right (BiLe n cap) (BiLe cap max) valid))
+              (fn i BiI lt (BiLt i n) (BiRefl (B i))) ready))))
+          (fn realloc grow
+            (right (BiLt cap need) (HvGrow B n cap max K) realloc p
+              (fn twice BiI twiceCap (PdPlus cap cap twice)
+                  picked (HvPick need twice max (HvRealloc B n cap K))
+                (HvChoice need twice max (HvRealloc B n cap K) fits picked p
+                  (fn size BiI bound (HvValid need size max) ok (HvRealloc B n cap K size)
+                    (ok p (fn moved ByteStream copy (HvCopy B n cap moved size) ready (K moved size)
+                      (use moved size bound
+                        (fn i BiI lt (BiLt i n)
+                          (copy i lt
+                            (BiTrans (BiS i) n cap lt (left (BiLe n cap) (BiLe cap max) valid))
+                            (BiTrans (BiS i) need size (BiNext (BiS i) n lt)
+                              (left (BiLe need size) (BiLe size max) bound))))
+                        ready))))))))))))))))
+
+; The guard is a consequence of the reserve result, even when the
+; allocator changed addresses. This also justifies the post-increment.
+(thm HvCanPush
+  (Pi B ByteStream n BiI cap BiI max BiI K HvReady
+    (-> (HvValid n cap max) (HvReserve B n cap max K)
+      (Pi p Prop (-> (Pi moved ByteStream size BiI
+        (-> (HcRoom n size) (BiLe (HcNext n) size) (BiLe size max)
+            (EcBytes B moved n) (K moved size) p)) p))))
+  (fn B ByteStream n BiI cap BiI max BiI K HvReady
+      valid (HvValid n cap max) reserve (HvReserve B n cap max K)
+      p Prop use (Pi moved ByteStream size BiI
+        (-> (HcRoom n size) (BiLe (HcNext n) size) (BiLe size max)
+            (EcBytes B moved n) (K moved size) p))
+    (HvReadyAfter B n cap max K valid reserve p
+      (fn moved ByteStream size BiI room (HvValid (BiS n) size max)
+        (let ok (left (BiLe (BiS n) size) (BiLe size max) room)
+          (use moved size ok ok (right (BiLe (BiS n) size) (BiLe size max) room)))))))
+
+; A single successful unsigned byte store. The equalities refer to the
+; new cell and to distinct initialized cells inside this allocation.
+(def HvWrite (-> ByteStream BiI BiI BiI BiI ByteStream Prop)
+  (fn moved ByteStream size BiI n BiI pos BiI x BiI C ByteStream
+    (And (BiLt pos size)
+      (And (BiEq (C pos) x)
+        (Pi i BiI (-> (BiLt i n) (BiLt i size) (BiNe i pos) (BiEq (moved i) (C i))))))))
+(type HvCont (-> ByteStream BiI BiI Prop))
+(def HvPush (-> BiI BiI HvCont HvReady)
+  (fn n BiI c BiI K HvCont moved ByteStream size BiI
+    (Pi p Prop (-> (Pi C ByteStream
+      (-> (HcRoom n size) (HvWrite moved size n (HcAt n) (HcPut c) C)
+          (K C (HcNext n) size) p)) p))))
+(thm HvStored
+  (-> BiInj BiSep (Pi B ByteStream n BiI c BiI moved ByteStream size BiI C ByteStream
+    (-> (BiNat n) (EcBytes B moved n) (HvWrite moved size n (HcAt n) (HcPut c) C)
+        (EcStore B n c C))))
+  (fn inj BiInj sep BiSep B ByteStream n BiI c BiI moved ByteStream size BiI C ByteStream
+      nat (BiNat n) copy (EcBytes B moved n) store (HvWrite moved size n (HcAt n) (HcPut c) C)
+    (let keep (Pi i BiI (-> (BiLt i n) (BiLt i size) (BiNe i n) (BiEq (moved i) (C i))))
+    (let result (EcStore B n c C)
+      (store result (fn at (BiLt n size) written (And (BiEq (C n) c) keep)
+        (written result (fn eq (BiEq (C n) c) prev keep
+          (pair (BiEq c (C n)) (EcBytes B C n) (BiSym (C n) c eq)
+            (fn i BiI lt (BiLt i n)
+              (prev i lt (BbAdvance i n size lt at) (BiDifferent inj sep i n nat lt)
+                (BiEq (B i)) (copy i lt))))))))))))
+(thm HvAppend
+  (-> BiInj BiSep (Pi B ByteStream n BiI cap BiI max BiI c BiI K HvCont
+    (-> (BiNat n) (HvValid n cap max) (HvReserve B n cap max (HvPush n c K))
+      (Pi p Prop (-> (Pi C ByteStream size BiI
+        (-> (HvValid (BiS n) size max) (EcStore B n c C) (K C (BiS n) size) p)) p)))))
+  (fn inj BiInj sep BiSep B ByteStream n BiI cap BiI max BiI c BiI K HvCont
+      nat (BiNat n) valid (HvValid n cap max) reserve (HvReserve B n cap max (HvPush n c K))
+      p Prop use (Pi C ByteStream size BiI
+        (-> (HvValid (BiS n) size max) (EcStore B n c C) (K C (BiS n) size) p))
+    (HvCanPush B n cap max (HvPush n c K) valid reserve p
+      (fn moved ByteStream size BiI fits (HcRoom n size)
+          le (BiLe (HcNext n) size) top (BiLe size max) copy (EcBytes B moved n)
+          push (HvPush n c K moved size)
+        (push p (fn C ByteStream ok (HcRoom n size)
+            store (HvWrite moved size n (HcAt n) (HcPut c) C)
+          (use C size (pair (BiLe (BiS n) size) (BiLe size max) le top)
+            (HvStored inj sep B n c moved size C nat copy store))))))))

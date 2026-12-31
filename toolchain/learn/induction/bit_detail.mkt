@@ -1,0 +1,350 @@
+// A proposed cut may suspend the sweep. Keep its pass's sorted prefix
+// unchanged until every answer for that pass has been appended.
+use cuts::Cuts;
+use bit_spacing::Gap;
+
+const STOP: usize = 0;
+const INNER: usize = 1;
+const COARSE: usize = 2;
+const GAPS: usize = 3;
+const FINE: usize = 4;
+
+pub struct Detail {
+    pub x: u64,
+    pub optional: bool,
+    phase: usize,
+    pending: bool,
+    step: u64,
+    max: u64,
+    edge: u64,
+    depth: usize,
+    single: bool,
+    pass: usize,
+    cell: usize,
+    list: usize,
+    index: usize,
+    sorted: usize,
+    left: usize,
+    offsets: [u64;8],
+    expected: bool,
+    // Each retained gap is wider than an eighth of a root cell. Splits
+    // preserve disjointness, so 128 cells hold fewer than 1024 gaps.
+    count: usize,
+    heap: [u64;3072],
+}
+
+pub fn empty() -> Detail {
+    Detail { x: 0, optional: false, phase: STOP, pending: false, step: 0, max: 0,
+             edge: 0, depth: 0, single: false, pass: 0, cell: 0, list: 0, index: 0,
+             sorted: 0, left: 0, offsets: [0u64;8], expected: false,
+             count: 0, heap: [0u64;3072] }
+}
+
+pub fn inner(width: usize, sorted: usize) -> Detail {
+    let mut s = empty();
+    s.phase = INNER;
+    s.step = 1u64 << ((width-7) as u32);
+    s.sorted = sorted;
+    s
+}
+
+pub fn reveal(width: usize, edge: u64, depth: usize, single: bool,
+              extra: usize, sorted: usize) -> Detail {
+    let mut s = empty();
+    s.max = u64::MAX >> ((64-width) as u32);
+    s.sorted = sorted;
+    s.left = extra;
+    if !single && depth == 7 {
+        s.phase = COARSE;
+        s.step = 1u64 << ((width-7) as u32);
+        s.edge = 64;
+        if s.left > 512 { s.left = 512; }
+    } else {
+        s.phase = FINE;
+        s.step = 1u64 << ((width-11) as u32);
+        s.depth = depth;
+        s.single = single;
+        s.edge = edge;
+        s.optional = true;
+    }
+    s
+}
+
+fn next_inner(s: &mut Detail, d: &mut Cuts) -> bool {
+    let parts = [24u64,8,6,16,25,23,1,4,12,19,28,36];
+    let starts = [0usize,1,2,3,4,6,7,12];
+    while s.pass < 8 {
+        while s.cell < 128 {
+            let i = s.cell;
+            if s.pass < 7 {
+                let at = starts[s.pass]+s.index;
+                if at == starts[s.pass+1] {
+                    s.index = 0;
+                    s.cell += 1;
+                    continue;
+                }
+                s.index += 1;
+                s.x = bit_spacing::position(s.step,i,parts[at]);
+            } else {
+                s.cell += 1;
+                if i%8 != 3 && i%8 != 4 { continue; }
+                s.x = bit_spacing::split_third(&d,s.sorted,(i as u64)*s.step,s.step,i%2 == 1);
+            }
+            if s.x != 0 { return true; }
+        }
+        cuts::sort(&mut d);
+        if cuts::transitions(&d) != 1 { break; }
+        s.sorted = d.n;
+        s.pass += 1;
+        s.cell = 0;
+        s.index = 0;
+    }
+    false
+}
+
+fn gap(s: &Detail, at: usize) -> Gap {
+    Gap { span: s.heap[3*at], lo: s.heap[3*at+1], bit: s.heap[3*at+2] != 0 }
+}
+
+fn put(s: &mut Detail, at: usize, g: Gap) {
+    s.heap[3*at] = g.span;
+    s.heap[3*at+1] = g.lo;
+    s.heap[3*at+2] = if g.bit { 1u64 } else { 0u64 };
+}
+
+fn queue(s: &mut Detail, lo: u64, span: u64, bit: bool) {
+    if !bit_spacing::wide(s.step,lo,span) { return; }
+    let item = Gap { span: span, lo: lo, bit: bit };
+    let mut at = s.count;
+    s.count += 1;
+    while at > 0 {
+        let parent = (at-1)/2;
+        let up = gap(&s,parent);
+        if !bit_spacing::higher(item,up) { break; }
+        put(&mut s,at,up);
+        at = parent;
+    }
+    put(&mut s,at,item);
+}
+
+fn pop(s: &mut Detail) -> Gap {
+    let top = gap(&s,0);
+    s.count -= 1;
+    let last = gap(&s,s.count);
+    let mut at = 0usize;
+    while 2*at+1 < s.count {
+        let mut child = 2*at+1;
+        if child+1 < s.count && bit_spacing::higher(gap(&s,child+1),gap(&s,child)) { child += 1; }
+        let down = gap(&s,child);
+        if !bit_spacing::higher(down,last) { break; }
+        put(&mut s,at,down);
+        at = child;
+    }
+    put(&mut s,at,last);
+    top
+}
+
+// Leave the widest gap at the root while a reply is pending. A missing
+// bit spends an attempt and tries the left neighbor, then the right.
+fn next_gap(s: &mut Detail) -> bool {
+    if s.left == 0 { return false; }
+    if s.index == 3 {
+        let _old = pop(&mut s);
+        s.index = 0;
+    }
+    if s.count == 0 { return false; }
+    let middle = bit_spacing::split_gap(s.step,gap(&s,0));
+    s.x = if s.index == 0 { middle } else if s.index == 1 { middle-1 } else { middle+1 };
+    s.index += 1;
+    s.left -= 1;
+    true
+}
+
+fn next_coarse(s: &mut Detail, d: &mut Cuts) -> bool {
+    while s.pass < 2 {
+        while s.cell < 128 {
+            let lane = s.cell%16;
+            let index = if lane < 8 { lane } else { 15-lane };
+            let column = bit_spacing::group(s.cell as u64);
+            let list = if s.list == 0 { bit_spacing::landmarks(index,column,s.optional) }
+                       else { 18+4*index+column };
+            let point = bit_spacing::landmark(list,s.index);
+            if point == 0 {
+                s.index = 0;
+                s.list += 1;
+                if s.list == 2-s.pass { s.list = 0; s.cell += 1; }
+                continue;
+            }
+            s.index += 1;
+            let part = if lane < 8 { point } else { 512-point };
+            let x = (s.cell as u64)*s.step+part*(s.step/512);
+            if x < s.edge || x > s.max-s.edge { continue; }
+            if s.optional {
+                if s.left == 0 { return false; }
+                s.left -= 1;
+            }
+            s.x = x;
+            return true;
+        }
+        cuts::sort(&mut d);
+        if cuts::transitions(&d) != 2 { return false; }
+        s.sorted = d.n;
+        s.pass += 1;
+        s.cell = 0;
+        s.optional = true;
+    }
+    s.phase = GAPS;
+    if s.left == 0 { return false; }
+    for i in 1usize..d.n {
+        let bit = cuts::bit(&d,i);
+        if cuts::bit(&d,i-1) == bit {
+            let lo = cuts::x(&d,i-1);
+            queue(&mut s,lo,cuts::x(&d,i)-lo,bit);
+        }
+    }
+    next_gap(&mut s)
+}
+
+fn next_fine(s: &mut Detail, d: &mut Cuts) -> bool {
+    let passes = if s.single { 1usize } else if s.depth == 8 { 15usize }
+                 else if s.depth == 12 { 7usize } else { 14usize };
+    while s.pass < passes && s.left > 0 {
+        let thirds = s.depth == 8 && s.pass >= 13;
+        let high = s.pass == 14;
+        if s.cell == 0 {
+            // The two final offset passes share a new sorted prefix.
+            if thirds && !high { cuts::sort(&mut d); s.sorted = d.n; }
+            for lane in 0usize..8 {
+                if s.single { s.offsets[lane] = s.step/2; }
+                else if thirds {
+                    let third = (s.step*21+32)/64;
+                    s.offsets[lane] = if high { s.step-third } else { third };
+                } else { s.offsets[lane] = bit_spacing::offset(s.step,s.depth,s.pass,lane); }
+            }
+        }
+        while s.cell < 2048 {
+            let i = s.cell;
+            s.cell += 1;
+            let start = (i as u64)*s.step;
+            let mut x = start+s.offsets[i%8];
+            if thirds && (i%4 == 1 || i%4 == 2) {
+                x = bit_spacing::split_third(&d,s.sorted,start,s.step,high);
+                if x == 0 { continue; }
+            }
+            if x < s.edge || x > s.max-s.edge { continue; }
+            let j = cuts::bracket(&d,s.sorted,x);
+            if j == 0 { continue; }
+            s.expected = cuts::bit(&d,j);
+            s.x = x;
+            s.left -= 1;
+            return true;
+        }
+        s.cell = 0;
+        s.pass += 1;
+    }
+    false
+}
+
+pub fn next(s: &mut Detail, d: &mut Cuts) -> bool uses alloc {
+    if s.phase == STOP { return false; }
+    assert !s.pending;
+    let found = if s.phase == INNER { next_inner(&mut s,&mut d) }
+                else if s.phase == COARSE { next_coarse(&mut s,&mut d) }
+                else if s.phase == GAPS { next_gap(&mut s) }
+                else { next_fine(&mut s,&mut d) };
+    if !found {
+        cuts::sort(&mut d);
+        s.phase = STOP;
+    }
+    s.pending = found;
+    found
+}
+
+pub fn answer(s: &mut Detail, d: &mut Cuts, reply: usize) uses alloc {
+    assert s.pending && reply <= 2;
+    s.pending = false;
+    if reply == 0 { return; }
+    let bit = reply == 2;
+    let x = s.x;
+    if s.phase == INNER || s.phase == COARSE {
+        if !bit_spacing::changed(&mut d,s.sorted,x,bit) { return; }
+        if s.phase == INNER {
+            // A hit ends this pass. Only the new transition count
+            // determines whether to start another one.
+            s.cell = 128;
+            return;
+        }
+    } else {
+        cuts::push(&mut d,x,bit);
+        if s.phase == GAPS {
+            let g = pop(&mut s);
+            s.index = 0;
+            if g.bit == bit {
+                let first = x-g.lo;
+                queue(&mut s,g.lo,first,bit);
+                queue(&mut s,x,g.span-first,bit);
+                return;
+            }
+        } else if bit == s.expected { return; }
+    }
+    cuts::sort(&mut d);
+    s.phase = STOP;
+}
+
+#[test]
+fn gap_retries_keep_their_order_and_charge_absent_bits() uses alloc {
+    let mut s = reveal(17,64,7,false,5,0);
+    s.phase = GAPS;
+    s.optional = true;
+    let mut d = cuts::new();
+    queue(&mut s,1024,160,true);
+    assert s.count == 0;
+    queue(&mut s,0,192,true);
+    queue(&mut s,2048,192,false);
+    queue(&mut s,12288,288,true);
+    assert next(&mut s,&mut d) && s.x == 12480;
+    answer(&mut s,&mut d,0);
+    assert next(&mut s,&mut d) && s.x == 12479;
+    answer(&mut s,&mut d,0);
+    assert next(&mut s,&mut d) && s.x == 12481;
+    answer(&mut s,&mut d,0);
+    assert next(&mut s,&mut d) && s.x == 2132;
+    answer(&mut s,&mut d,1);
+    assert next(&mut s,&mut d) && s.x == 96;
+    answer(&mut s,&mut d,2);
+    assert !next(&mut s,&mut d) && s.left == 0;
+    assert d.n == 2 && cuts::x(&d,0) == 96 && cuts::x(&d,1) == 2132;
+}
+
+#[test]
+fn coarse_landmarks_share_the_optional_budget_with_splits() uses alloc {
+    let mut d = cuts::new();
+    cuts::push(&mut d,0,false);
+    cuts::push(&mut d,1,true);
+    cuts::push(&mut d,2,false);
+    cuts::push(&mut d,0xffffffff,false);
+    let mut s = reveal(32,64,7,false,1024,d.n);
+    let mut ordinary = 0usize;
+    let mut extra = 0usize;
+    while next(&mut s,&mut d) {
+        if s.optional { extra += 1; } else { ordinary += 1; }
+        answer(&mut s,&mut d,1);
+    }
+    assert ordinary == 608 && extra == 512;
+    assert cuts::transitions(&d) == 2;
+}
+
+#[test]
+fn fine_hit_stops_after_a_missing_midpoint() uses alloc {
+    let mut d = cuts::new();
+    cuts::push(&mut d,0,true);
+    cuts::push(&mut d,0xffffffff,true);
+    let mut s = reveal(32,64,8,false,512,d.n);
+    let half = 1u64 << 20;
+    assert next(&mut s,&mut d) && s.x == half && s.optional;
+    answer(&mut s,&mut d,0);
+    assert next(&mut s,&mut d) && s.x == 3*half;
+    answer(&mut s,&mut d,1);
+    assert !next(&mut s,&mut d) && s.left == 510;
+    assert cuts::transitions(&d) == 2 && cuts::x(&d,1) == 3*half;
+}

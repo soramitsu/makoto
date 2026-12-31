@@ -208,9 +208,12 @@ def output_controls(arch, inputs, entries):
     return entry_source("outputs", arch=arch, outputs=rows)
 
 
+def package_root(name):
+    return (HERE / "fixtures" if name in ("octet", "workspace", "pair") else ROOT / "examples") / name
+
+
 def reference(kamotsu, name, core):
-    source = HERE / "fixtures" if name in ("octet", "workspace", "pair") else ROOT / "examples"
-    package = source / name
+    package = package_root(name)
     inputs = json.loads(entry_source("inputs", name=name, pairs=PAIR_INPUTS, runs=[]))
     runs = []
     for data in inputs:
@@ -304,13 +307,31 @@ def compare_statuses(reference, actual):
     return digest.decode("ascii")
 
 
+def core_statuses(runner, makotoc, report):
+    """Run the interpreter audit on fresh Core of all ten entries."""
+    compiler = shutil.which(makotoc)
+    if compiler is None:
+        raise ValueError(f"missing {makotoc}, see --makotoc")
+    # makotoc prints Core only after it has proved the package or replayed
+    # its stored proofs. The audit compares the digest with the report.
+    env = dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off")
+    with tempfile.TemporaryDirectory(prefix="windows-core-") as tmp:
+        for name in FIXTURES:
+            package = package_root(name)
+            core = subprocess.check_output([os.path.abspath(compiler), "emit-core", package], cwd=package, env=env)
+            (Path(tmp) / f"{name}.json").write_bytes(core)
+        return subprocess.check_output([runner.resolve(), "--suite", report.resolve(), tmp], env=env)
+
+
 def pair_sweep(argv):
     """Exercise the compiled Lean model on every input of length zero, one or two."""
     parser = argparse.ArgumentParser(prog="refine.py pair-sweep", description=pair_sweep.__doc__)
     parser.add_argument("arch", choices=receipt.MACHINES)
     parser.add_argument("binary", type=Path, help="pair.exe from the Windows gate")
     parser.add_argument("--report", type=Path, help="require the artifact digest in this refinement report")
-    parser.add_argument("--core-runner", type=Path, help="check all ten entries with the local windows_pair_audit")
+    parser.add_argument("--core-runner", type=Path, help="check all ten entries with this build of pair_audit")
+    parser.add_argument("--makotoc", default=os.environ.get("MAKOTOC") or "makotoc",
+                        help="checked Core exporter for --core-runner (default: MAKOTOC, or makotoc on PATH)")
     parser.add_argument("--statuses", type=Path, help="new file for exit statuses agreed by both evaluators")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args(argv)
@@ -332,8 +353,7 @@ def pair_sweep(argv):
             raise ValueError("pair projection differs from the refinement report")
         check_model(report)
         if args.core_runner:
-            reference = subprocess.check_output([args.core_runner.resolve(), "--suite", args.report.resolve()],
-                                                env=dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off"))
+            reference = core_statuses(args.core_runner, args.makotoc, args.report)
     with tempfile.TemporaryDirectory(prefix="windows-pair-") as tmp:
         tool = compile_sweep(Path(tmp), source)
 

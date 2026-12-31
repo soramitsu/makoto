@@ -1,0 +1,251 @@
+// The rewritten tree of a file against the tree of a text written by hand.
+// The text spells the generated names as FNENUM, FNENUM_call, f_closure_0 and
+// the prefixes WITHLOCK and SPAWN. The digits of the enums are those that the
+// Rust front end of revision 48cecfbf puts into its Core. In a string `std:\x3a`
+// keeps the build tool from renaming the module.
+use fr_state::put;
+
+fn begins(t: &[u8], i: usize, word: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < word.len() {
+        if i + k >= t.len() || t[i + k] != word[k] { return false; }
+        k += 1;
+    }
+    true
+}
+
+fn put_all(out: &mut Vec<u8>, text: &[u8], from: &[u8], to: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while i < text.len() {
+        if begins(&text, i, &from) { put(&mut out, &to); i += from.len(); }
+        else { put(&mut out, &text[i..i + 1]); i += 1; }
+    }
+}
+
+// The tree of `text` on one line, expanded first when `list` is wanted.
+fn tree_of(text: &[u8], expanded: bool, coercions: &mut Vec<usize>, list: &mut diag::Diagnostics) -> Vec<u8> uses alloc {
+    let mut p = syn_parse::parser();
+    let file = syn_parse::parse(&mut p, &text, 0, syn_ast::ROLE_IMPL);
+    assert diag::count(&p.diags) == 0;
+    if expanded { fr_fnvalues::expand(&mut p.tree, file, &text, &mut list, &mut coercions); }
+    let mut out: Vec<u8> = vec_new();
+    syn_debug::print_file_line(&mut out, &p.tree, &text, file, false);
+    out
+}
+
+fn check(text: &[u8], hash: &[u8], expected: &[u8], variants: usize) uses alloc, io {
+    let mut list = diag::diagnostics();
+    let mut coercions: Vec<usize> = vec_new();
+    let got = tree_of(&text, true, &mut coercions, &mut list);
+    let mut none: Vec<usize> = vec_new();
+    let plain = tree_of(&expected, false, &mut none, &mut list);
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name, b"{fn#");
+    put(&mut name, &hash);
+    put(&mut name, b"}");
+    let mut dispatch: Vec<u8> = vec_new();
+    put(&mut dispatch, &name);
+    put(&mut dispatch, b"::call");
+    let mut a: Vec<u8> = vec_new();
+    put_all(&mut a, &plain, b"FNENUM_call", &dispatch);
+    let mut b: Vec<u8> = vec_new();
+    put_all(&mut b, &a, b"FNENUM", &name);
+    let mut c: Vec<u8> = vec_new();
+    put_all(&mut c, &b, b"_closure_0", b"::{closure#0}");
+    let mut d: Vec<u8> = vec_new();
+    put_all(&mut d, &c, b"_closure_1", b"::{closure#1}");
+    let mut e: Vec<u8> = vec_new();
+    put_all(&mut e, &d, b"_closure_2", b"::{closure#2}");
+    let mut f: Vec<u8> = vec_new();
+    put_all(&mut f, &e, b"WITHLOCK", b"{with_lock}");
+    let mut wanted: Vec<u8> = vec_new();
+    put_all(&mut wanted, &f, b"SPAWN", b"{spawn}");
+    let same = std::byte_index::compare(&got, &wanted) == 0;
+    if !same {
+        print_bytes(b"found    ");
+        print_bytes(&got);
+        print_bytes(b"\nexpected ");
+        print_bytes(&wanted);
+        print_bytes(b"\n");
+    }
+    assert same;
+    assert diag::count(&list) == 0;
+    assert coercions.len() == 3 * variants;
+}
+
+// The tree stays as it is, with one diagnostic or none.
+fn left_alone(text: &[u8], code: &[u8], lo: usize) uses alloc {
+    let mut list = diag::diagnostics();
+    let mut coercions: Vec<usize> = vec_new();
+    let got = tree_of(&text, true, &mut coercions, &mut list);
+    let mut none: Vec<usize> = vec_new();
+    let mut other = diag::diagnostics();
+    let plain = tree_of(&text, false, &mut none, &mut other);
+    let same = std::byte_index::compare(&got, &plain) == 0;
+    assert same;
+    assert coercions.len() == 0;
+    if code.len() == 0 { assert diag::count(&list) == 0; return; }
+    assert diag::count(&list) == 1;
+    let found = diag::has_code(&list, 0, &code);
+    assert found;
+    let at = diag::place(&list, 0);
+    assert at.lo == lo;
+}
+
+#[test]
+fn one_arm_per_function_at_its_first_use() uses alloc, io {
+    check(b"type Op = fn(x: u8) -> u8 ensures result > 0;
+fn one(x: u8) -> u8 ensures result == 1 { 1 }
+fn ident(x: u8) -> u8 { x }
+fn main() -> u8 { let a: Op = one; let b: Op = ident; let c: Op = ident; b(17) }
+", b"01bfc6fd6d3fc8cf", b"type Op = FNENUM;
+fn one(x: u8) -> u8 ensures result == 1 { 1 }
+fn ident(x: u8) -> u8 { x }
+fn main() -> u8 { let a: Op = FNENUM::Target0; let b: Op = FNENUM::Target1; let c: Op = FNENUM::Target1; b(17) }
+enum FNENUM { Target0, Target1, }
+fn FNENUM_call(mkDispatchArg0: &FNENUM, x: u8) -> u8 ensures result > 0 {
+    match mkDispatchArg0 {
+        FNENUM::Target0 => { return one(x); },
+        FNENUM::Target1 => { return ident(x); },
+    }
+}
+", 2);
+}
+
+#[test]
+fn closures_keep_their_contract_or_promise_their_value() uses alloc, io {
+    check(b"type Op = fn(x: u8) -> u8;
+fn main() -> u8 {
+    let a: Op = move |x: u8| -> u8 requires x > 0 ensures result <= x { x - 1 };
+    let offset: u8 = 5;
+    let b: Op = move |x| x + offset;
+    b(a(3))
+}
+", b"080daf5bf6d7e9ec", b"type Op = FNENUM;
+fn main() -> u8 {
+    let a: Op = FNENUM::Target0;
+    let offset: u8 = 5;
+    let b: Op = FNENUM::Target1(offset);
+    b(a(3))
+}
+fn main_closure_0(x: u8) -> u8 requires x > 0 ensures result <= x { x - 1 }
+fn main_closure_1(offset: &u8, x: u8) -> u8 ensures result == x + offset { x + offset }
+enum FNENUM { Target0, Target1(u8), }
+fn FNENUM_call(mkDispatchArg0: &FNENUM, x: u8) -> u8 {
+    match mkDispatchArg0 {
+        FNENUM::Target0 => { return main_closure_0(x); },
+        FNENUM::Target1(mkDispatchArg1) => { return main_closure_1(&mkDispatchArg1, x); },
+    }
+}
+", 2);
+}
+
+#[test]
+fn parameters_without_names_stay_apart_from_the_source() uses alloc, io {
+    // The comment and the string do not take a name, the variable does.
+    check(b"type Op = fn(u8, &[u8]) -> u8; // mkDispatchArg0
+fn count(n: u8, data: &[u8]) -> u8 { n }
+fn main() -> u8 { let mkDispatchArg1: u8 = 3; let f: Op = count; f(mkDispatchArg1, b\"mkDispatchArg2\") }
+", b"b8195d2cffd7330b", b"type Op = FNENUM;
+fn count(n: u8, data: &[u8]) -> u8 { n }
+fn main() -> u8 { let mkDispatchArg1: u8 = 3; let f: Op = FNENUM::Target0; f(mkDispatchArg1, b\"mkDispatchArg2\") }
+enum FNENUM { Target0, }
+fn FNENUM_call(mkDispatchArg0: &FNENUM, mkDispatchArg2: u8, mkDispatchArg3: &[u8]) -> u8 {
+    match mkDispatchArg0 { FNENUM::Target0 => { return count(mkDispatchArg2, &mkDispatchArg3); }, }
+}
+", 1);
+}
+
+#[test]
+fn the_alias_gives_its_effects_and_clauses_to_the_dispatch() uses alloc, io {
+    check(b"/// Documentation is not part of the name.
+type Op = partial fn(first: &mut [u32; 4], Option<bool>) uses io, alloc requires first[0] > 2;
+partial fn fill(v: &mut [u32; 4], b: Option<bool>) uses io { }
+fn main() { let a: Op = fill; }
+", b"d97990c3ad16c569", b"/// Documentation is not part of the name.
+type Op = FNENUM;
+partial fn fill(v: &mut [u32; 4], b: Option<bool>) uses io { }
+fn main() { let a: Op = FNENUM::Target0; }
+enum FNENUM { Target0, }
+partial fn FNENUM_call(mkDispatchArg0: &FNENUM, first: &mut [u32; 4], mkDispatchArg1: Option<bool>) uses io, alloc requires first[0] > 2 {
+    match mkDispatchArg0 { FNENUM::Target0 => { return fill(&mut first, mkDispatchArg1); }, }
+}
+", 1);
+}
+
+#[test]
+fn lock_callbacks_become_calls_with_the_receiver_first() uses alloc, io {
+    check(b"fn bump(m: &Mutex<u32>, step: u32) -> u32 {
+    m.with_lock(|v: &mut u32| -> u32 { v = step; step })
+}
+fn peek(m: &Mutex<u32>) -> u32 {
+    let extra: u32 = 7;
+    let got: u32 = m.with_lock(|v: &mut u32| { v + 0 });
+    if got > 3 { return m.with_lock(|v: &mut u32| extra); }
+    m.with_lock(move |v: &mut u32| { v = extra; v })
+}
+", b"", b"fn bump(m: &Mutex<u32>, step: u32) -> u32 {
+    WITHLOCK::bump_closure_0(&m, &step)
+}
+fn peek(m: &Mutex<u32>) -> u32 {
+    let extra: u32 = 7;
+    let got: u32 = WITHLOCK::peek_closure_0(&m);
+    if got > 3 { return WITHLOCK::peek_closure_1(&m, &extra); }
+    WITHLOCK::peek_closure_2(&m, extra)
+}
+fn bump_closure_0(v: &mut u32, step: &u32) -> u32 { v = step; step }
+fn peek_closure_0(v: &mut u32) -> u32 { v + 0 }
+fn peek_closure_1(v: &mut u32, extra: &u32) -> u32 { extra }
+fn peek_closure_2(v: &mut u32, extra: u32) -> u32 { v = extra; v }
+", 0);
+}
+
+#[test]
+fn spawned_callbacks_own_their_captures() uses alloc, io {
+    check(b"use std:\x3atask;
+fn step(n: u32) -> u32 uses thread { n }
+fn start(n: u32) {
+    match task::spawn(move || step(n)) { Ok(h) => {}, Err(_) => {}, }
+    let t = std:\x3atask::spawn(move || n);
+}
+", b"", b"use std:\x3atask;
+fn step(n: u32) -> u32 uses thread { n }
+fn start(n: u32) {
+    match SPAWN::start_closure_0(n) { Ok(h) => {}, Err(_) => {}, }
+    let t = SPAWN::start_closure_1(n);
+}
+fn start_closure_0(n: u32) -> u32 uses thread { step(n) }
+fn start_closure_1(n: u32) -> u32 { n }
+", 0);
+}
+
+#[test]
+fn refusals_name_the_closure() uses alloc {
+    left_alone(b"type Op = fn(u8) -> u8; fn main() { let h: Op = |x| x; }", b"E0527", 48);
+    left_alone(b"type Op = fn(u8) -> u8; fn main() { let h: Op = move |x, y| x; }", b"E0526", 48);
+    left_alone(b"fn main() { let n: u8 = 1; let t = std:\x3atask::spawn(|| -> u8 { n }); }", b"E0703", 35);
+    left_alone(b"fn go(n: &u8) { let t = std:\x3atask::spawn(move || -> u8 { n }); }", b"E0703", 24);
+}
+
+#[test]
+fn what_is_not_understood_stays() uses alloc {
+    // An unknown type, a loan, a match, a pattern before it, an inner block, a
+    // public or generic alias, a local with the name of a function.
+    left_alone(b"type Op = fn(u8) -> u8; fn main() { let n = 3u8; let h: Op = move |x| x + n; }", b"", 0);
+    left_alone(b"type Op = fn(u8) -> u8; fn go(n: &u8) { let h: Op = move |x| x + n; }", b"", 0);
+    left_alone(b"type Op = fn(u8) -> u8; fn main() { let n: u8 = 3; let h: Op = move |x| match n { 0 => x, _ => n, }; }", b"", 0);
+    left_alone(b"type Op = fn(u8) -> u8; fn f(x: u8) -> u8 { x } fn main() { let (a, b) = (1u8, 2u8); let h: Op = f; }", b"", 0);
+    left_alone(b"type Op = fn(u8) -> u8; fn f(x: u8) -> u8 { x } fn main() { if true { let h: Op = f; } }", b"", 0);
+    left_alone(b"pub type Op = fn(u8) -> u8; fn f(x: u8) -> u8 { x } fn main() { let h: Op = f; }", b"", 0);
+    left_alone(b"type Op = fn(u8) -> u8; fn f(x: u8) -> u8 { x } fn go(f: Op) { let h: Op = f; }", b"", 0);
+    left_alone(b"fn main() { let t = task::spawn(move || -> u8 { 1 }); }", b"", 0);
+}
+
+#[test]
+fn generated_names_are_recognized() uses alloc {
+    assert fr_fnvalues::is_fn_enum(b"{fn#0123456789abcdef}");
+    assert fr_fnvalues::is_dispatch(b"{fn#0123456789abcdef}::call");
+    assert !fr_fnvalues::is_dispatch(b"{fn#0123456789abcdef}");
+    assert !fr_fnvalues::is_fn_enum(b"fn");
+    assert !fr_fnvalues::is_dispatch(b"main::{closure#0}");
+}

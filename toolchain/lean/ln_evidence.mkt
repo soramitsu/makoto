@@ -1,0 +1,861 @@
+// One evidence object of the replay profile saniwa/0.1 (kotowari/A2
+// sections 2 to 6): the canonical JSON of a Lean proof term with its names,
+// universes, expressions and auxiliary declarations in tables. References
+// are table indices, and an entry refers only to earlier ones of its table.
+//
+// The bytes are hostile. They must be canonical, within the limits of the
+// profile, well scoped and free of entries that the term does not reach.
+// Work grows with the encoded tables, never with the term that they share.
+// Nothing here says that the term proves its goal: only the kernel does.
+//
+// Interface
+//   check(bytes, base, id, goal)   for the goal that the verifier selected
+//   decode(bytes)                  without a selected goal
+//   LARGEST                        bytes in an object
+// Both return an empty text, or a code and a message such as `W0103
+// evidence goal differs from the selected goal`.
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::copy;
+use std::byte_index::compare;
+
+pub const LARGEST: usize = 134217728;
+const NAMES: usize = 262144;
+const COMPONENT: usize = 1024;
+const LEVELS: usize = 262144;
+const EXPRESSIONS: usize = 2097152;
+const DECLARATIONS: usize = 16384;
+const UNIVERSES: usize = 32;
+const BINDERS: usize = 4096;
+const HEIGHT: usize = 16384;
+const DIGITS: usize = 4096;
+const TEXT: usize = 65536;
+
+// W0100 malformed, not canonical or not supported. W0101 over a limit.
+// W0102 references, scopes or entries that are not used. W0103 made for
+// another base or goal.
+const PROBLEMS: [u8; 1526] = b"\nW0101 evidence exceeds the byte limit\nW0100 evidence must be UTF-8\nW0100 unexpected token or noncanonical evidence encoding\nW0100 evidence version not supported in 0.1\nW0100 replay profile not supported in 0.1\nW0100 trailing bytes after evidence\nW0100 invalid digest\nW0101 table or universe list exceeds the profile limit\nW0100 expected a nonnegative canonical JSON integer\nW0100 index or UInt32 is out of range\nW0100 missing tag\nW0100 unterminated string\nW0100 unterminated escape\nW0100 incomplete Unicode escape\nW0100 noncanonical Unicode escape\nW0100 noncanonical escape\nW0100 unescaped control character\nW0101 evidence string exceeds its byte limit\nW0100 unknown name constructor\nW0100 unknown universe constructor\nW0100 unknown expression constructor\nW0100 unknown reducibility hint\nW0100 declaration kind or members not supported in 0.1\nW0100 invalid natural literal\nW0103 evidence base digest differs from the generated base\nW0103 evidence goal differs from the selected goal\nW0101 evidence exceeds a structural profile limit\nW0102 out-of-range or forward table reference\nW0102 out-of-range or forward expression reference\nW0102 name zero must be anonymous\nW0102 repeated anonymous name\nW0102 duplicate declaration universe parameter\nW0102 a term uses more universe parameters than a root can bind\nW0102 loose bound variable at declaration or proof root\nW0102 forward or cyclic auxiliary reference\nW0102 unbound universe parameter at declaration or proof root\nW0102 evidence contains entries unreachable from the proof";
+
+const GOOD: usize = 0;
+const BYTES: usize = 1;
+const UTF8: usize = 2;
+const TOKEN: usize = 3;
+const VERSION: usize = 4;
+const PROFILE: usize = 5;
+const TRAILING: usize = 6;
+const DIGEST: usize = 7;
+const ROWS: usize = 8;
+const INTEGER: usize = 9;
+const RANGE: usize = 10;
+const TAG: usize = 11;
+const OPEN_STRING: usize = 12;
+const OPEN_ESCAPE: usize = 13;
+const SHORT_UNICODE: usize = 14;
+const UNICODE: usize = 15;
+const ESCAPE: usize = 16;
+const CONTROL: usize = 17;
+const LONG: usize = 18;
+const NAME: usize = 19;
+const LEVEL: usize = 20;
+const EXPRESSION: usize = 21;
+const HINT: usize = 22;
+const DECLARATION: usize = 23;
+const NATURAL: usize = 24;
+const OTHER_BASE: usize = 25;
+const OTHER_GOAL: usize = 26;
+const SIZE: usize = 27;
+const FORWARD: usize = 28;
+const CHILD: usize = 29;
+const ZERO: usize = 30;
+const AGAIN: usize = 31;
+const DUPLICATE: usize = 32;
+const PARAMETERS: usize = 33;
+const LOOSE: usize = 34;
+const CYCLE: usize = 35;
+const UNBOUND: usize = 36;
+const UNUSED: usize = 37;
+
+const NONE: usize = 18446744073709551615;
+
+fn pair(a: usize, b: usize) -> usize { (a << 32) | b }
+fn high(w: usize) -> usize { w >> 32 }
+fn low(w: usize) -> usize { w & 4294967295 }
+
+// The place in the text and the first problem. After one, every read does
+// nothing. `natural` keeps a bad natural literal, which a problem in the
+// rest of the encoding goes before.
+struct Reader { at: usize, why: usize, natural: bool }
+
+// A name has two words: its kind and parent, then its number or the range
+// of its text. A universe has its kind and first reference, then its second.
+// An expression has a tag and two words with up to four references, where a
+// constant keeps the range of its universes in the second. `shape` holds the
+// height of an expression and the most binders on a path. A declaration has
+// the range of its parameters, then its type and value.
+struct Tables {
+    base: usize,
+    goal: usize,
+    id: usize,
+    root: usize,
+    names: Vec<usize>,
+    levels: Vec<usize>,
+    tags: Vec<u8>,
+    first: Vec<usize>,
+    second: Vec<usize>,
+    shape: Vec<usize>,
+    declarations: Vec<usize>,
+    lists: Vec<usize>,
+}
+
+fn stop(r: &mut Reader, why: usize) { if r.why == GOOD { r.why = why; } }
+
+fn eat(text: &[u8], r: &mut Reader, token: &[u8]) -> bool {
+    if r.why != GOOD || text.len()-r.at < token.len() { return false; }
+    let mut i = 0usize;
+    while i < token.len() decreases token.len()-i {
+        if text[r.at+i] != token[i] { return false; }
+        i += 1;
+    }
+    r.at += token.len();
+    true
+}
+
+fn require(text: &[u8], r: &mut Reader, token: &[u8]) {
+    let there = eat(&text,&mut r,&token);
+    if !there { stop(&mut r,TOKEN); }
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+// A canonical integer from 0 to the largest i64. What follows it catches a
+// digit after a leading zero.
+fn integer(text: &[u8], r: &mut Reader) -> usize {
+    if r.why != GOOD { return 0; }
+    let zero = eat(&text,&mut r,b"0");
+    if zero { return 0; }
+    let start = r.at;
+    let mut value = 0usize;
+    while r.at < text.len() && is_digit(text[r.at]) decreases text.len()-r.at {
+        let digit = (text[r.at]-48) as usize;
+        if value > (9223372036854775807-digit)/10 { stop(&mut r,INTEGER); return 0; }
+        value = value*10+digit;
+        r.at += 1;
+    }
+    if r.at == start { stop(&mut r,INTEGER); }
+    value
+}
+
+fn index(text: &[u8], r: &mut Reader) -> usize {
+    let value = integer(&text,&mut r);
+    if value > 4294967295 { stop(&mut r,RANGE); return 0; }
+    value
+}
+
+fn next_index(text: &[u8], r: &mut Reader) -> usize {
+    require(&text,&mut r,b",");
+    index(&text,&mut r)
+}
+
+fn tag(text: &[u8], r: &mut Reader) -> u8 {
+    require(&text,&mut r,b"[\"");
+    if r.why != GOOD { return 0; }
+    if r.at == text.len() { stop(&mut r,TAG); return 0; }
+    let out = text[r.at];
+    r.at += 1;
+    require(&text,&mut r,b"\"");
+    out
+}
+
+// The offset of 71 bytes `sha256:` and 64 digits.
+fn digest(text: &[u8], r: &mut Reader) -> usize {
+    require(&text,&mut r,b"\"");
+    let start = r.at;
+    if r.why != GOOD { return 0; }
+    if text.len()-start < 71 || !cert_digest::is_digest(&text[start..start+71]) { stop(&mut r,DIGEST); return 0; }
+    r.at += 71;
+    require(&text,&mut r,b"\"");
+    start
+}
+
+// The escape after a backslash. A canonical string escapes only the quote,
+// the backslash and control characters, each in one form.
+fn escape(text: &[u8], r: &mut Reader) {
+    if r.at == text.len() { stop(&mut r,OPEN_ESCAPE); return; }
+    let b = text[r.at];
+    r.at += 1;
+    if b == 98 || b == 102 || b == 110 || b == 114 || b == 116 || b == 34 || b == 92 { return; }
+    if b != 117 { stop(&mut r,ESCAPE); return; }
+    require(&text,&mut r,b"00");
+    if r.why != GOOD { return; }
+    if text.len()-r.at < 2 { stop(&mut r,SHORT_UNICODE); return; }
+    let a = text[r.at];
+    let c = text[r.at+1];
+    if !is_digit(c) && !(c >= 97 && c <= 102) { stop(&mut r,UNICODE); return; }
+    let last = if is_digit(c) { c-48 } else { c-87 };
+    let short = last == 8 || last == 9 || last == 10 || last == 12 || last == 13;
+    if a < 48 || a > 49 || (a == 48 && short) { stop(&mut r,UNICODE); return; }
+    r.at += 2;
+}
+
+// The range of a string without its quotes, of at most `limit` bytes once
+// it is unescaped.
+fn string(text: &[u8], r: &mut Reader, limit: usize) -> usize {
+    require(&text,&mut r,b"\"");
+    let start = r.at;
+    let mut size = 0usize;
+    while r.why == GOOD {
+        if r.at == text.len() { stop(&mut r,OPEN_STRING); return 0; }
+        let b = text[r.at];
+        r.at += 1;
+        if b == 34 { return pair(start,r.at-1); }
+        if b < 32 { stop(&mut r,CONTROL); return 0; }
+        if b == 92 { escape(&text,&mut r); }
+        if r.why != GOOD { return 0; }
+        size += 1;
+        if size > limit { stop(&mut r,LONG); }
+    }
+    0
+}
+
+// Whether another row follows. `count` rows came before.
+fn row(text: &[u8], r: &mut Reader, count: usize, limit: usize) -> bool {
+    if r.why != GOOD { return false; }
+    let done = eat(&text,&mut r,b"]");
+    if done { return false; }
+    if count > 0 { require(&text,&mut r,b","); }
+    if r.why == GOOD && count == limit { stop(&mut r,ROWS); }
+    r.why == GOOD
+}
+
+// The range of a list of references in `lists`.
+fn list(text: &[u8], r: &mut Reader, t: &mut Tables) -> usize uses alloc {
+    let start = t.lists.len();
+    require(&text,&mut r,b"[");
+    let mut count = 0usize;
+    while true {
+        let more = row(&text,&mut r,count,UNIVERSES);
+        if !more { break; }
+        let value = index(&text,&mut r);
+        cell(&mut t.lists,value);
+        count += 1;
+    }
+    pair(start,count)
+}
+
+fn name_row(text: &[u8], r: &mut Reader, t: &mut Tables) uses alloc {
+    let kind = tag(&text,&mut r);
+    if r.why != GOOD { return; }
+    if kind == 97 { cell(&mut t.names,0); cell(&mut t.names,0); }
+    else if kind == 115 {
+        let parent = next_index(&text,&mut r);
+        require(&text,&mut r,b",");
+        let part = string(&text,&mut r,COMPONENT);
+        cell(&mut t.names,pair(1,parent));
+        cell(&mut t.names,part);
+    }
+    else if kind == 110 {
+        let parent = next_index(&text,&mut r);
+        let number = next_index(&text,&mut r);
+        cell(&mut t.names,pair(2,parent));
+        cell(&mut t.names,number);
+    }
+    else { stop(&mut r,NAME); }
+    require(&text,&mut r,b"]");
+}
+
+const LEVEL_TAGS: [u8; 5] = b"zsmip";
+
+fn level_row(text: &[u8], r: &mut Reader, t: &mut Tables) uses alloc {
+    let kind = tag(&text,&mut r);
+    if r.why != GOOD { return; }
+    let mut k = 0usize;
+    while k < 5 && LEVEL_TAGS[k] != kind decreases 5-k { k += 1; }
+    if k == 5 { stop(&mut r,LEVEL); return; }
+    let a = if k == 0 { 0usize } else { next_index(&text,&mut r) };
+    let b = if k == 2 || k == 3 { next_index(&text,&mut r) } else { 0usize };
+    cell(&mut t.levels,pair(k,a));
+    cell(&mut t.levels,b);
+    require(&text,&mut r,b"]");
+}
+
+fn natural(text: &[u8], range: usize) -> bool {
+    let start = high(range);
+    let end = low(range);
+    if start == end || (end-start > 1 && text[start] == 48) { return false; }
+    for i in start..end { if !is_digit(text[i]) { return false; } }
+    true
+}
+
+// A child of an expression, in the order of the encoding, or NONE.
+fn child(t: &Tables, i: usize, k: usize) -> usize {
+    let kind = t.tags[i];
+    if kind == 97 { if k == 0 { return high(t.first[i]); } if k == 1 { return low(t.first[i]); } return NONE; }
+    if kind == 106 { if k == 0 { return low(t.first[i]); } return NONE; }
+    if kind == 108 || kind == 112 { if k == 0 { return low(t.first[i]); } if k == 1 { return high(t.second[i]); } return NONE; }
+    if kind == 122 {
+        if k == 0 { return low(t.first[i]); }
+        if k == 1 { return high(t.second[i]); }
+        return low(t.second[i]);
+    }
+    NONE
+}
+
+// Whether that child is below the binder of the expression.
+fn is_body(kind: u8, k: usize) -> bool { ((kind == 108 || kind == 112) && k == 1) || (kind == 122 && k == 2) }
+
+// The shape of the last expression. A child that is missing has none, and is
+// reported when references are checked.
+fn measure(r: &mut Reader, t: &mut Tables) uses alloc {
+    let i = t.shape.len();
+    let mut height = 1usize;
+    let mut binders = 0usize;
+    for k in 0usize..3 {
+        let c = child(&t,i,k);
+        if c < i {
+            if high(t.shape[c])+1 > height { height = high(t.shape[c])+1; }
+            let below = if is_body(t.tags[i],k) { low(t.shape[c])+1 } else { low(t.shape[c]) };
+            if below > binders { binders = below; }
+        }
+        // A missing child of a binder still counts the binder.
+        if c != NONE && c >= i {
+            if height < 1 { height = 1; }
+            if is_body(t.tags[i],k) && binders < 1 { binders = 1; }
+        }
+    }
+    if height > HEIGHT || binders > BINDERS { stop(&mut r,SIZE); }
+    cell(&mut t.shape,pair(height,binders));
+}
+
+fn expression_row(text: &[u8], r: &mut Reader, t: &mut Tables) uses alloc {
+    let kind = tag(&text,&mut r);
+    require(&text,&mut r,b",");
+    if r.why != GOOD { return; }
+    let mut a = 0usize;
+    let mut b = 0usize;
+    if kind == 98 { a = integer(&text,&mut r); }
+    else if kind == 117 { let n = index(&text,&mut r); a = pair(n,0); }
+    else if kind == 99 || kind == 120 {
+        let n = index(&text,&mut r);
+        require(&text,&mut r,b",");
+        a = pair(n,0);
+        b = list(&text,&mut r,&mut t);
+    }
+    else if kind == 97 || kind == 108 || kind == 112 || kind == 122 {
+        let x = index(&text,&mut r);
+        let y = next_index(&text,&mut r);
+        a = pair(x,y);
+        if kind != 97 {
+            let c = next_index(&text,&mut r);
+            let d = if kind == 122 { next_index(&text,&mut r) } else { 0usize };
+            b = pair(c,d);
+        }
+    }
+    else if kind == 110 {
+        let part = string(&text,&mut r,DIGITS);
+        if r.why == GOOD && !natural(&text,part) { r.natural = true; }
+    }
+    else if kind == 116 { let _part = string(&text,&mut r,TEXT); }
+    else if kind == 106 {
+        let n = index(&text,&mut r);
+        require(&text,&mut r,b",");
+        let _field = integer(&text,&mut r);
+        let c = next_index(&text,&mut r);
+        a = pair(n,c);
+    }
+    else { stop(&mut r,EXPRESSION); }
+    require(&text,&mut r,b"]");
+    if r.why != GOOD { return; }
+    byte(&mut t.tags,kind);
+    cell(&mut t.first,a);
+    cell(&mut t.second,b);
+    measure(&mut r,&mut t);
+}
+
+fn declaration_row(text: &[u8], r: &mut Reader, t: &mut Tables) uses alloc {
+    require(&text,&mut r,b"{");
+    let definition = eat(&text,&mut r,b"\"hint\":");
+    if definition {
+        let kind = tag(&text,&mut r);
+        if kind == 114 { let _height = next_index(&text,&mut r); }
+        else if kind != 97 && kind != 111 { stop(&mut r,HINT); }
+        require(&text,&mut r,b"],\"k\":\"def\"");
+    }
+    else {
+        let theorem = eat(&text,&mut r,b"\"k\":\"thm\"");
+        if !theorem { stop(&mut r,DECLARATION); }
+    }
+    require(&text,&mut r,b",\"lp\":");
+    let parameters = list(&text,&mut r,&mut t);
+    require(&text,&mut r,b",\"ty\":");
+    let kind = index(&text,&mut r);
+    require(&text,&mut r,b",\"val\":");
+    let value = index(&text,&mut r);
+    require(&text,&mut r,b"}");
+    cell(&mut t.declarations,parameters);
+    cell(&mut t.declarations,pair(kind,value));
+}
+
+fn tables() -> Tables uses alloc {
+    Tables { base: 0, goal: 0, id: 0, root: 0, names: vec_new(), levels: vec_new(), tags: vec_new(), first: vec_new(),
+        second: vec_new(), shape: vec_new(), declarations: vec_new(), lists: vec_new() }
+}
+
+fn parse(text: &[u8], r: &mut Reader, t: &mut Tables) uses alloc {
+    require(&text,&mut r,b"{\"base\":");
+    t.base = digest(&text,&mut r);
+    require(&text,&mut r,b",\"decls\":[");
+    let mut n = 0usize;
+    while true {
+        let more = row(&text,&mut r,n,DECLARATIONS);
+        if !more { break; }
+        declaration_row(&text,&mut r,&mut t);
+        n += 1;
+    }
+    require(&text,&mut r,b",\"evidence\":");
+    let version = integer(&text,&mut r);
+    if version != 1 { stop(&mut r,VERSION); }
+    require(&text,&mut r,b",\"exprs\":[");
+    n = 0;
+    while true {
+        let more = row(&text,&mut r,n,EXPRESSIONS);
+        if !more { break; }
+        expression_row(&text,&mut r,&mut t);
+        n += 1;
+    }
+    require(&text,&mut r,b",\"goal\":{\"digest\":");
+    t.goal = digest(&text,&mut r);
+    require(&text,&mut r,b",\"id\":");
+    t.id = string(&text,&mut r,LARGEST);
+    require(&text,&mut r,b"},\"levels\":[");
+    n = 0;
+    while true {
+        let more = row(&text,&mut r,n,LEVELS);
+        if !more { break; }
+        level_row(&text,&mut r,&mut t);
+        n += 1;
+    }
+    require(&text,&mut r,b",\"names\":[");
+    n = 0;
+    while true {
+        let more = row(&text,&mut r,n,NAMES);
+        if !more { break; }
+        name_row(&text,&mut r,&mut t);
+        n += 1;
+    }
+    require(&text,&mut r,b",\"profile\":");
+    let profile = eat(&text,&mut r,b"\"saniwa/0.1\"");
+    if !profile { stop(&mut r,PROFILE); }
+    require(&text,&mut r,b",\"proof\":");
+    t.root = index(&text,&mut r);
+    require(&text,&mut r,b"}");
+    if r.at != text.len() { stop(&mut r,TRAILING); }
+    if r.natural { stop(&mut r,NATURAL); }
+}
+
+// The text of a string range.
+fn unescaped(text: &[u8], range: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = low(range);
+    let mut i = high(range);
+    while i < end decreases end-i {
+        let mut b = text[i];
+        i += 1;
+        if b == 92 {
+            b = text[i];
+            i += 1;
+            if b == 98 { b = 8; }
+            else if b == 102 { b = 12; }
+            else if b == 110 { b = 10; }
+            else if b == 114 { b = 13; }
+            else if b == 116 { b = 9; }
+            else if b == 117 {
+                let last = text[i+3];
+                b = (text[i+2]-48)*16+(if is_digit(last) { last-48 } else { last-87 });
+                i += 4;
+            }
+        }
+        byte(&mut out,b);
+    }
+    out
+}
+
+// Two names with one parent, by their kind and then by what they add.
+// Canonical strings are equal exactly when their encodings are.
+fn before(text: &[u8], names: &[usize], a: usize, b: usize) -> i32 {
+    let x = high(names[2*a]);
+    let y = high(names[2*b]);
+    if x != y { return if x < y { 0-1 } else { 1 }; }
+    let p = names[2*a+1];
+    let q = names[2*b+1];
+    if x == 1 { return compare(&text[high(p)..low(p)],&text[high(q)..low(q)]); }
+    if p == q { 0 } else { if p < q { 0-1 } else { 1 } }
+}
+
+fn order(text: &[u8], names: &[usize], same: &[usize], a: usize, b: usize) -> i32 {
+    let p = same[low(names[2*a])];
+    let q = same[low(names[2*b])];
+    if p != q { return if p < q { 0-1 } else { 1 }; }
+    before(&text,&names,a,b)
+}
+
+// Sort a part of `items` and keep the order of equal names.
+fn sort(text: &[u8], names: &[usize], same: &[usize], items: &mut [usize]) uses alloc {
+    let n = items.len();
+    let mut spare: Vec<usize> = vec_new();
+    for i in 0usize..n { cell(&mut spare,items[i]); }
+    let mut width = 1usize;
+    while width < n {
+        let mut at = 0usize;
+        while at < n decreases n-at {
+            let middle = if n-at < width { n } else { at+width };
+            let end = if n-middle < width { n } else { middle+width };
+            let mut i = at;
+            let mut j = middle;
+            while at < end decreases end-at {
+                let mut left = j == end;
+                if !left && i < middle { left = order(&text,&names,&same,items[i],items[j]) <= 0; }
+                if left { spare[at] = items[i]; i += 1; } else { spare[at] = items[j]; j += 1; }
+                at += 1;
+            }
+        }
+        for i in 0usize..n { items[i] = spare[i]; }
+        width *= 2;
+    }
+}
+
+// The first index of the same name for every entry. A table can spell one
+// name twice, so indices alone do not tell two universe parameters apart.
+// Names of one depth are sorted at a time, when the identities of their
+// parents are known.
+fn identities(text: &[u8], names: &[usize], why: &mut Reader) -> Vec<usize> uses alloc {
+    let n = names.len()/2;
+    let mut same: Vec<usize> = vec_new();
+    let mut depth: Vec<usize> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    if n == 0 || high(names[0]) != 0 { stop(&mut why,ZERO); return same; }
+    cell(&mut same,0);
+    cell(&mut depth,0);
+    cell(&mut starts,0);
+    cell(&mut starts,0);
+    for i in 1usize..n {
+        if high(names[2*i]) == 0 { stop(&mut why,AGAIN); return same; }
+        let parent = low(names[2*i]);
+        if parent >= i { stop(&mut why,FORWARD); return same; }
+        let d = depth[parent]+1;
+        cell(&mut depth,d);
+        cell(&mut same,i);
+        if d+1 == starts.len() { cell(&mut starts,0); }
+        starts[d+1] += 1;
+    }
+    // starts[d] is where the names of depth d begin in `items`.
+    for d in 1usize..starts.len() { starts[d] += starts[d-1]; }
+    let mut items: Vec<usize> = vec_new();
+    let mut filled: Vec<usize> = vec_new();
+    for d in 0usize..starts.len() { cell(&mut filled,starts[d]); }
+    for _i in 1usize..n { cell(&mut items,0); }
+    for i in 1usize..n {
+        let d = depth[i];
+        items[filled[d]] = i;
+        filled[d] += 1;
+    }
+    for d in 1usize..starts.len()-1 {
+        let from = starts[d];
+        let end = starts[d+1];
+        if end-from > 1 {
+            sort(&text,&names,&same,&mut items[from..end]);
+            for k in from+1..end {
+                if order(&text,&names,&same,items[k-1],items[k]) == 0 { same[items[k]] = same[items[k-1]]; }
+            }
+        }
+    }
+    same
+}
+
+// Sets of universe parameters, each a sorted range of `pool`. Most entries
+// share the set of a child. `used` lets go of sets that no entry kept.
+struct Sets { pool: Vec<usize>, used: usize }
+
+fn add(s: &mut Sets, value: usize) uses alloc {
+    if s.used == s.pool.len() { cell(&mut s.pool,value); } else { let at = s.used; s.pool[at] = value; }
+    s.used += 1;
+}
+
+fn within(pool: &[usize], a: usize, b: usize) -> bool {
+    let mut j = high(b);
+    let end = high(b)+low(b);
+    for i in high(a)..high(a)+low(a) {
+        while j < end && pool[j] < pool[i] decreases end-j { j += 1; }
+        if j == end || pool[j] != pool[i] { return false; }
+    }
+    true
+}
+
+fn join(s: &mut Sets, r: &mut Reader, a: usize, b: usize) -> usize uses alloc {
+    if low(b) == 0 || a == b || r.why != GOOD { return a; }
+    if within(&s.pool,a,b) { return b; }
+    if within(&s.pool,b,a) { return a; }
+    let start = s.used;
+    let mut i = high(a);
+    let mut j = high(b);
+    let end = high(a)+low(a);
+    let last = high(b)+low(b);
+    while i < end || j < last decreases (end-i)+(last-j) {
+        let mut take = 0usize;
+        if j == last || (i < end && s.pool[i] < s.pool[j]) { take = s.pool[i]; i += 1; }
+        else if i == end || s.pool[j] < s.pool[i] { take = s.pool[j]; j += 1; }
+        else { take = s.pool[i]; i += 1; j += 1; }
+        add(&mut s,take);
+    }
+    if s.used-start > UNIVERSES { stop(&mut r,PARAMETERS); }
+    pair(start,s.used-start)
+}
+
+// Keep only this set of those made since `mark`.
+fn settle(s: &mut Sets, mark: usize, set: usize) -> usize {
+    let start = high(set);
+    if low(set) == 0 { s.used = mark; return 0; }
+    if start < mark { s.used = mark; return set; }
+    for i in 0usize..low(set) { let value = s.pool[start+i]; s.pool[mark+i] = value; }
+    s.used = mark+low(set);
+    pair(mark,low(set))
+}
+
+fn level_sets(levels: &[usize], same: &[usize], s: &mut Sets, r: &mut Reader) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..levels.len()/2 {
+        let kind = high(levels[2*i]);
+        let a = low(levels[2*i]);
+        let b = levels[2*i+1];
+        let mark = s.used;
+        let mut set = 0usize;
+        if kind == 4 {
+            if a >= same.len() { stop(&mut r,FORWARD); return out; }
+            add(&mut s,same[a]);
+            set = pair(mark,1);
+        }
+        else if kind > 0 {
+            if a >= i || (kind > 1 && b >= i) { stop(&mut r,FORWARD); return out; }
+            set = out[a];
+            if kind > 1 { set = join(&mut s,&mut r,set,out[b]); }
+        }
+        if r.why != GOOD { return out; }
+        let kept = settle(&mut s,mark,set);
+        cell(&mut out,kept);
+    }
+    out
+}
+
+// What an expression needs around it: binders, the first declarations and
+// universe parameters.
+struct Needs { binders: Vec<usize>, declarations: Vec<usize>, parameters: Vec<usize> }
+
+fn name_of(t: &Tables, i: usize) -> usize {
+    let kind = t.tags[i];
+    if kind == 99 || kind == 108 || kind == 112 || kind == 122 || kind == 106 { return high(t.first[i]); }
+    NONE
+}
+
+// The number of universes that an expression names, and one of them.
+fn level_count(t: &Tables, i: usize) -> usize {
+    let kind = t.tags[i];
+    if kind == 117 { return 1; }
+    if kind == 99 || kind == 120 { return low(t.second[i]); }
+    0
+}
+
+fn level_at(t: &Tables, i: usize, k: usize) -> usize {
+    if t.tags[i] == 117 { return high(t.first[i]); }
+    t.lists[high(t.second[i])+k]
+}
+
+fn expression_needs(t: &Tables, levels: &[usize], s: &mut Sets, r: &mut Reader) -> Needs uses alloc {
+    let mut out = Needs { binders: vec_new(), declarations: vec_new(), parameters: vec_new() };
+    for i in 0usize..t.tags.len() {
+        for k in 0usize..3 {
+            let c = child(&t,i,k);
+            if c != NONE && c >= i { stop(&mut r,CHILD); return out; }
+        }
+        let kind = t.tags[i];
+        let mark = s.used;
+        let mut binders = if kind == 98 { t.first[i]+1 } else { 0usize };
+        let mut first = 0usize;
+        let mut set = 0usize;
+        if kind == 120 {
+            if high(t.first[i]) >= t.declarations.len()/2 { stop(&mut r,FORWARD); return out; }
+            first = high(t.first[i])+1;
+        }
+        let name = name_of(&t,i);
+        if name != NONE && name >= t.names.len()/2 { stop(&mut r,FORWARD); return out; }
+        for k in 0usize..level_count(&t,i) {
+            let l = level_at(&t,i,k);
+            if l >= levels.len() { stop(&mut r,FORWARD); return out; }
+            set = join(&mut s,&mut r,set,levels[l]);
+            if r.why != GOOD { return out; }
+        }
+        for k in 0usize..3 {
+            let c = child(&t,i,k);
+            if c != NONE {
+                let mut outside = out.binders[c];
+                if is_body(kind,k) && outside > 0 { outside -= 1; }
+                if outside > binders { binders = outside; }
+                if out.declarations[c] > first { first = out.declarations[c]; }
+                set = join(&mut s,&mut r,set,out.parameters[c]);
+                if r.why != GOOD { return out; }
+            }
+        }
+        let kept = settle(&mut s,mark,set);
+        cell(&mut out.binders,binders);
+        cell(&mut out.declarations,first);
+        cell(&mut out.parameters,kept);
+    }
+    out
+}
+
+// A declaration's type or value, or the proof itself: nothing is loose, only
+// declarations before it are used, and `scope` binds every parameter.
+fn closed(n: &Needs, s: &Sets, i: usize, before_it: usize, scope: usize) -> usize {
+    if i >= n.binders.len() { return FORWARD; }
+    if n.binders[i] != 0 { return LOOSE; }
+    if n.declarations[i] > before_it { return CYCLE; }
+    if !within(&s.pool,n.parameters[i],scope) { return UNBOUND; }
+    GOOD
+}
+
+fn check_declarations(t: &Tables, same: &[usize], n: &Needs, s: &mut Sets, r: &mut Reader) uses alloc {
+    for d in 0usize..t.declarations.len()/2 {
+        let range = t.declarations[2*d];
+        let mark = s.used;
+        for k in 0usize..low(range) {
+            let name = t.lists[high(range)+k];
+            if name >= same.len() { stop(&mut r,FORWARD); return; }
+            // Insert in order.
+            add(&mut s,same[name]);
+            let mut at = s.used-1;
+            while at > mark && s.pool[at-1] > s.pool[at] decreases at {
+                let value = s.pool[at];
+                let other = s.pool[at-1];
+                s.pool[at] = other;
+                s.pool[at-1] = value;
+                at -= 1;
+            }
+        }
+        for k in mark+1..s.used { if s.pool[k-1] == s.pool[k] { stop(&mut r,DUPLICATE); return; } }
+        let scope = pair(mark,low(range));
+        let types = t.declarations[2*d+1];
+        let a = closed(&n,&s,high(types),d,scope);
+        if a != GOOD { stop(&mut r,a); return; }
+        let b = closed(&n,&s,low(types),d,scope);
+        if b != GOOD { stop(&mut r,b); return; }
+        s.used = mark;
+    }
+    let last = closed(&n,&s,t.root,t.declarations.len()/2,0);
+    if last != GOOD { stop(&mut r,last); }
+}
+
+// Entries that still have to be followed. Each enters once, so the list is
+// never longer than all tables together. The kinds of its entries are 0 for
+// names, 1 for universes, 2 for expressions and 3 for declarations.
+struct Reached { names: Vec<u8>, levels: Vec<u8>, expressions: Vec<u8>, declarations: Vec<u8>, open: Vec<usize>, count: usize }
+
+fn unmarked(count: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for _i in 0usize..count { byte(&mut out,0); }
+    out
+}
+
+fn visit(v: &mut Reached, kind: usize, i: usize) uses alloc {
+    if kind == 0 { if v.names[i] != 0 { return; } v.names[i] = 1; }
+    else if kind == 1 { if v.levels[i] != 0 { return; } v.levels[i] = 1; }
+    else if kind == 2 { if v.expressions[i] != 0 { return; } v.expressions[i] = 1; }
+    else { if v.declarations[i] != 0 { return; } v.declarations[i] = 1; }
+    let entry = pair(kind,i);
+    if v.count == v.open.len() { cell(&mut v.open,entry); } else { let at = v.count; v.open[at] = entry; }
+    v.count += 1;
+}
+
+fn follow(t: &Tables, v: &mut Reached, kind: usize, i: usize) uses alloc {
+    if kind == 0 {
+        if high(t.names[2*i]) != 0 { visit(&mut v,0,low(t.names[2*i])); }
+        return;
+    }
+    if kind == 1 {
+        let form = high(t.levels[2*i]);
+        if form == 4 { visit(&mut v,0,low(t.levels[2*i])); }
+        else if form > 0 {
+            visit(&mut v,1,low(t.levels[2*i]));
+            if form > 1 { visit(&mut v,1,t.levels[2*i+1]); }
+        }
+        return;
+    }
+    if kind == 3 {
+        let range = t.declarations[2*i];
+        for k in 0usize..low(range) { visit(&mut v,0,t.lists[high(range)+k]); }
+        visit(&mut v,2,high(t.declarations[2*i+1]));
+        visit(&mut v,2,low(t.declarations[2*i+1]));
+        return;
+    }
+    let name = name_of(&t,i);
+    if name != NONE { visit(&mut v,0,name); }
+    if t.tags[i] == 120 { visit(&mut v,3,high(t.first[i])); }
+    for k in 0usize..level_count(&t,i) { visit(&mut v,1,level_at(&t,i,k)); }
+    for k in 0usize..3 { let c = child(&t,i,k); if c != NONE { visit(&mut v,2,c); } }
+}
+
+fn all_marked(marks: &[u8]) -> bool {
+    for i in 0usize..marks.len() { if marks[i] == 0 { return false; } }
+    true
+}
+
+fn all_reached(t: &Tables) -> bool uses alloc {
+    let names = unmarked(t.names.len()/2);
+    let levels = unmarked(t.levels.len()/2);
+    let expressions = unmarked(t.tags.len());
+    let declarations = unmarked(t.declarations.len()/2);
+    let mut v = Reached { names: names, levels: levels, expressions: expressions, declarations: declarations, open: vec_new(), count: 0 };
+    visit(&mut v,2,t.root);
+    while v.count > 0 {
+        v.count -= 1;
+        let entry = v.open[v.count];
+        follow(&t,&mut v,high(entry),low(entry));
+    }
+    all_marked(&v.names) && all_marked(&v.levels) && all_marked(&v.expressions) && all_marked(&v.declarations)
+}
+
+fn structure(text: &[u8], t: &Tables, r: &mut Reader) uses alloc {
+    let same = identities(&text,&t.names,&mut r);
+    if r.why != GOOD { return; }
+    let mut s = Sets { pool: vec_new(), used: 0 };
+    let levels = level_sets(&t.levels,&same,&mut s,&mut r);
+    if r.why != GOOD { return; }
+    let needs = expression_needs(&t,&levels,&mut s,&mut r);
+    if r.why != GOOD { return; }
+    check_declarations(&t,&same,&needs,&mut s,&mut r);
+    if r.why == GOOD && !all_reached(&t) { stop(&mut r,UNUSED); }
+}
+
+fn problem(why: usize) -> Vec<u8> uses alloc {
+    if why == GOOD { return copy(b""); }
+    cert_text::line(&PROBLEMS,why)
+}
+
+// With `selected` the object must name this base and goal. That is checked
+// before the references inside it.
+fn read(text: &[u8], selected: bool, base: &[u8], id: &[u8], goal: &[u8]) -> usize uses alloc {
+    if text.len() > LARGEST { return BYTES; }
+    if !std::utf8::valid(&text) { return UTF8; }
+    let mut r = Reader { at: 0, why: GOOD, natural: false };
+    let mut t = tables();
+    parse(&text,&mut r,&mut t);
+    if r.why != GOOD { return r.why; }
+    if selected {
+        if compare(&text[t.base..t.base+71],&base) != 0 { return OTHER_BASE; }
+        let named = unescaped(&text,t.id);
+        if compare(&named,&id) != 0 || compare(&text[t.goal..t.goal+71],&goal) != 0 { return OTHER_GOAL; }
+    }
+    structure(&text,&t,&mut r);
+    r.why
+}
+
+pub fn check(text: &[u8], base: &[u8], id: &[u8], goal: &[u8]) -> Vec<u8> uses alloc { problem(read(&text,true,&base,&id,&goal)) }
+
+pub fn decode(text: &[u8]) -> Vec<u8> uses alloc { problem(read(&text,false,b"",b"",b"")) }

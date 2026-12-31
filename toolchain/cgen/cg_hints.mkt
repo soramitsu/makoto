@@ -1,0 +1,536 @@
+// Release hints for calls: small counting loops to unroll, updates of a
+// record that stay in registers when inlined, and producers of an array of
+// which one element is used. Each analysis is a closed bound on code growth.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_types::Types;
+use cg_memo::Hints;
+use cg_unit::push;
+use cg_unit::zeros;
+use core_ids::ARG_MUT;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_LT;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INLINE_ALWAYS;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_TEST;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_INT;
+use core_ids::TY_STRUCT;
+
+fn empty(p: &Image, f: u64, field: usize) -> bool { len(&p,get(&p,f,field)) == 0 }
+fn callee_of(p: &Image, s: u64) -> u64 { payload(&p,get(&p,cg_core::part(&p,s),STMTCALL_CALLEE)) }
+
+// Count ordinary callees as if they were inlined. A loop, a recursive call
+// or an operation without a body disqualifies the caller.
+fn charge(p: &Image, list: u64, budget: &mut u64, fuel: u64) -> bool
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    let flat = cg_walk::flatten(&p,list);
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_GHOST { continue; }
+        if k == STMTKIND_WHILE { return false; }
+        let mut cost = 1u64;
+        if cg_core::is_let(&p,s,RVALUE_ARRAY) { cost += len(&p,cg_core::rv(&p,s)) as u64; }
+        else if cg_core::is_let(&p,s,RVALUE_STRUCT) { cost += len(&p,get(&p,cg_core::rv(&p,s),RVSTRUCT_FIELDS)) as u64; }
+        else if cg_core::is_let(&p,s,RVALUE_REPEAT) { cost += get(&p,cg_core::rv(&p,s),RVREPEAT_LEN); }
+        else if k == STMTKIND_SWITCH { cost += len(&p,get(&p,cg_core::part(&p,s),STMTSWITCH_ARMS)) as u64; }
+        if cost > budget { return false; }
+        budget -= cost;
+        if k == STMTKIND_CALL {
+            let f = cg_core::func(&p,callee_of(&p,s));
+            if !empty(&p,f,FUNC_EFFECTS) || !empty(&p,f,FUNC_DECREASES) || !cg_core::has_body(&p,f) { return false; }
+            if !charge(&p,cg_core::body(&p,f),&mut budget,fuel-1) { return false; }
+        }
+    }
+    true
+}
+
+// ---- Counting loops --------------------------------------------------------
+
+// Cells of a candidate: loop site plus one or 0, the two bounds, the cost of
+// the body, the calls and their trips together. A bound is a kind and a
+// value: 1 a literal, 2 a parameter.
+const START: usize = 1;
+const END: usize = 3;
+const COST: usize = 5;
+const CALLS: usize = 6;
+const TRIPS: usize = 7;
+const CANDIDATE: usize = 8;
+
+fn bound(p: &Image, f: u64, o: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    if cg_core::is_int(&p,o) {
+        match cg_core::int_value(&p,o) {
+            Some(n) => { if n < 0 || n > 18446744073709551615 { return false; } push(&mut out,1); push(&mut out,n as u64); return true; },
+            None => { return false; },
+        }
+    }
+    if !cg_core::is_copy(&p,o) { return false; }
+    for i in 0usize..cg_core::real_params(&p,f) {
+        let at = cg_core::real_param(&p,f,i);
+        if cg_core::param_local(&p,f,at) == payload(&p,o) && cg_core::param_mode(&p,f,at) == PARAMMODE_VALUE {
+            push(&mut out,2);
+            push(&mut out,i as u64);
+            return true;
+        }
+    }
+    false
+}
+
+// The cursor and the slots of its bounds keep their values until the step.
+fn protected(p: &Image, id: u64, index: u64, start: u64, end: u64) -> bool {
+    id == index || cg_core::copies(&p,start,id) || cg_core::copies(&p,end,id)
+}
+
+fn keeps(p: &Image, list: u64, to: usize, index: u64, start: u64, end: u64) -> bool uses alloc {
+    let flat = cg_walk::flatten(&p,list);
+    for i in 0usize..flat.stmt.len() {
+        // Nested statements follow the statement that holds them.
+        if flat.block[i] == list && flat.at[i] >= to { return true; }
+        let s = flat.stmt[i];
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_LET { if protected(&p,cg_core::dst(&p,s),index,start,end) { return false; } }
+        else if k == STMTKIND_BOUNDSCHECK {
+            if protected(&p,get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST),index,start,end) { return false; }
+        } else if k == STMTKIND_ASSIGN {
+            let to_slot = cg_core::place_local(&p,get(&p,cg_core::part(&p,s),STMTASSIGN_PLACE));
+            if protected(&p,to_slot,index,start,end) { return false; }
+        } else if k == STMTKIND_CALL {
+            let to_slot = cg_core::call_dst(&p,s);
+            if to_slot != 0 && protected(&p,to_slot-1,index,start,end) { return false; }
+            let args = cg_core::args(&p,s);
+            for j in 0usize..len(&p,args) {
+                let arg = item(&p,args,j);
+                if cg_core::is_loan(&p,arg) && protected(&p,cg_core::place_local(&p,payload(&p,arg)),index,start,end) { return false; }
+            }
+        } else if k != STMTKIND_IF && k != STMTKIND_GHOST { return false; }
+    }
+    true
+}
+
+fn span_cost(p: &Image, list: u64, from: usize, to: usize, budget: &mut u64) -> bool uses alloc {
+    // The setup holds only lets, ghosts and a return.
+    for i in from..to {
+        let s = item(&p,list,i);
+        if cg_core::kind(&p,s) == STMTKIND_GHOST { continue; }
+        let mut cost = 1u64;
+        if cg_core::is_let(&p,s,RVALUE_ARRAY) { cost += len(&p,cg_core::rv(&p,s)) as u64; }
+        else if cg_core::is_let(&p,s,RVALUE_STRUCT) { cost += len(&p,get(&p,cg_core::rv(&p,s),RVSTRUCT_FIELDS)) as u64; }
+        else if cg_core::is_let(&p,s,RVALUE_REPEAT) { cost += get(&p,cg_core::rv(&p,s),RVREPEAT_LEN); }
+        if cost > budget { return false; }
+        budget -= cost;
+    }
+    true
+}
+
+// Append the candidate of a function to `out`. False leaves it unusable.
+fn counting(p: &Image, f: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    if !empty(&p,f,FUNC_EFFECTS) || !empty(&p,f,FUNC_DECREASES) || !cg_core::has_body(&p,f) { return false; }
+    let list = cg_core::body(&p,f);
+    let size = len(&p,list);
+    let mut at = 0usize;
+    while at < size && cg_core::kind(&p,item(&p,list,at)) != STMTKIND_WHILE { at += 1; }
+    if at == size || size-1 > 16 { return false; }
+    for i in 0usize..size {
+        let k = cg_core::kind(&p,item(&p,list,i));
+        if i != at && k != STMTKIND_LET && k != STMTKIND_GHOST && (k != STMTKIND_RETURN || i < at) { return false; }
+    }
+    let mut setup = 128u64;
+    if !span_cost(&p,list,0,at,&mut setup) || !span_cost(&p,list,at+1,size,&mut setup) { return false; }
+    let repeat = item(&p,list,at);
+    let head = cg_core::head(&p,repeat);
+    if len(&p,head) != 1 { return false; }
+    let test = item(&p,head,0);
+    if !cg_core::is_binary(&p,test,BINOP_LT) || !cg_core::is_copy(&p,cg_core::lhs(&p,test))
+        || !cg_core::copies(&p,cg_core::cond(&p,repeat),cg_core::dst(&p,test)) { return false; }
+    let index = payload(&p,cg_core::lhs(&p,test));
+    let limit = cg_core::rhs(&p,test);
+    let slot = cg_core::local_type(&p,f,index);
+    if tag(&p,slot) != TY_INT || cg_types::signed(payload(&p,slot)) { return false; }
+    let mut init = 0u64;
+    let mut init_site = 0u64;
+    for i in 0usize..at {
+        let s = item(&p,list,i);
+        if init == 0 && cg_core::is_let(&p,s,RVALUE_USE) && cg_core::dst(&p,s) == index { init = cg_core::rv(&p,s); init_site = cg_core::site(&p,s); }
+    }
+    if init == 0 { return false; }
+    push(&mut out,cg_core::site(&p,repeat)+1);
+    if !bound(&p,f,init,&mut out) || !bound(&p,f,limit,&mut out) { return false; }
+    let body = cg_core::loop_body(&p,repeat);
+    let stop = cg_range::before_unit(&p,body,len(&p,body),index,payload(&p,slot));
+    if stop == 0 { return false; }
+    // Only the initializer may define a protected slot before the loop.
+    for i in 0usize..at {
+        let s = item(&p,list,i);
+        if cg_core::site(&p,s) != init_site && cg_core::kind(&p,s) == STMTKIND_LET && protected(&p,cg_core::dst(&p,s),index,init,limit) { return false; }
+    }
+    if !keeps(&p,body,stop-1,index,init,limit) { return false; }
+    let first = out.len()-5;
+    let closed = out[first+START] == 1 && out[first+END] == 1;
+    if closed {
+        if out[first+END+1] < out[first+START+1] { return false; }
+        let trips = out[first+END+1]-out[first+START+1];
+        if trips < 1 || trips > 64 { return false; }
+    } else if get(&p,f,FUNC_PUBLIC) == 1 || get(&p,f,FUNC_TEST) == 1 { return false; }
+    let most = if closed { 32u64 } else { 192u64 };
+    let mut budget = most;
+    if !charge(&p,body,&mut budget,most+2) { return false; }
+    push(&mut out,most-budget);
+    push(&mut out,0);
+    push(&mut out,0);
+    true
+}
+
+fn at_call(p: &Image, f: u64, defs: &[u64], args: u64, kind: u64, value: u64) -> Option<u64> {
+    if kind == 1 { return Some(value); }
+    if value as usize >= len(&p,args) || tag(&p,item(&p,args,value as usize)) != ARG_VALUE { return None; }
+    cg_const::literal(&p,f,&defs,payload(&p,item(&p,args,value as usize)))
+}
+
+fn observe(p: &Image, f: u64, defs: &[u64], args: u64, c: &mut Vec<u64>, at: usize) -> bool uses alloc {
+    let mut trips = 0u64;
+    match at_call(&p,f,&defs,args,c[at+END],c[at+END+1]) { Some(n) => { trips = n; }, None => { return false; }, }
+    match at_call(&p,f,&defs,args,c[at+START],c[at+START+1]) { Some(n) => { if n > trips { return false; } trips -= n; }, None => { return false; }, }
+    if trips > 64 { return false; }
+    c[at+CALLS] += 1;
+    c[at+TRIPS] += trips;
+    c[at+CALLS] <= 4 && c[at+TRIPS] <= 128 && c[at+TRIPS]*c[at+COST] <= 16384
+}
+
+fn counted(p: &Image, h: &mut Hints) uses alloc {
+    let mut c: Vec<u64> = vec_new();
+    let count = cg_core::fn_count(&p);
+    let mut open = false;
+    for i in 0usize..count {
+        let at = c.len();
+        if !counting(&p,cg_core::func(&p,i as u64),&mut c) {
+            cg_text::cut(&mut c,at);
+            for _k in 0usize..CANDIDATE { push(&mut c,0); }
+        } else if c[at+START] != 1 || c[at+END] != 1 { open = true; }
+    }
+    if open {
+        for i in 0usize..count {
+            let f = cg_core::func(&p,i as u64);
+            if !cg_core::has_body(&p,f) { continue; }
+            let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+            let defs = cg_const::producers(&p,f,&flat);
+            for j in 0usize..flat.stmt.len() {
+                let s = flat.stmt[j];
+                if cg_core::kind(&p,s) != STMTKIND_CALL { continue; }
+                let at = (callee_of(&p,s) as usize)*CANDIDATE;
+                if c[at] == 0 || (c[at+START] == 1 && c[at+END] == 1) { continue; }
+                if !observe(&p,f,&defs,cg_core::args(&p,s),&mut c,at) { c[at] = 0; }
+            }
+        }
+    }
+    for i in 0usize..count {
+        let at = i*CANDIDATE;
+        if c[at] == 0 { continue; }
+        let inline = c[at+START] != 1 || c[at+END] != 1;
+        if inline && (c[at+CALLS] == 0 || c[at+TRIPS] == 0) { continue; }
+        h.site[i] = c[at];
+        if inline { h.inline[i] = 1; }
+    }
+}
+
+// ---- Updates of a loop-local record ----------------------------------------
+
+fn is_update(p: &Image, ts: &mut Types, f: u64) -> bool uses alloc {
+    if get(&p,f,FUNC_INLINE_ALWAYS) == 1 || !empty(&p,f,FUNC_EFFECTS) || !empty(&p,f,FUNC_DECREASES) || !cg_core::has_body(&p,f) { return false; }
+    let ret = cg_types::at(&mut ts,&p,get(&p,f,FUNC_RET));
+    let n = cg_core::real_params(&p,f);
+    if !cg_types::is_scalar(&mut ts,&p,ret) || n < 2 { return false; }
+    for i in 0usize..n {
+        let at = cg_core::real_param(&p,f,i);
+        let id = cg_core::param_local(&p,f,at);
+        let mode = cg_core::param_mode(&p,f,at);
+        if i == 0 { if mode != PARAMMODE_REFMUT || tag(&p,cg_core::local_type(&p,f,id)) != TY_STRUCT { return false; } continue; }
+        let ty = cg_types::local(&mut ts,&p,f,id);
+        if mode != PARAMMODE_VALUE || !cg_types::is_scalar(&mut ts,&p,ty) { return false; }
+    }
+    let mut budget = 512u64;
+    charge(&p,cg_core::body(&p,f),&mut budget,514)
+}
+
+// Count the calls in Core, before a guard makes two copies of a loop. Tests
+// count toward the growth.
+fn updates(p: &Image, ts: &mut Types, h: &mut Hints) uses alloc {
+    let count = cg_core::fn_count(&p);
+    let mut total: Vec<u64> = vec_new();
+    let mut used: Vec<u64> = vec_new();
+    let mut local: Vec<u64> = vec_new();
+    zeros(&mut total,count);
+    zeros(&mut used,count);
+    zeros(&mut local,count);
+    for i in 0usize..count {
+        let f = cg_core::func(&p,i as u64);
+        if !cg_core::has_body(&p,f) { continue; }
+        let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+        for j in 0usize..flat.stmt.len() {
+            let s = flat.stmt[j];
+            if cg_core::kind(&p,s) != STMTKIND_CALL { continue; }
+            let id = callee_of(&p,s) as usize;
+            total[id] += 1;
+            if get(&p,f,FUNC_TEST) == 1 { continue; }
+            used[id] += 1;
+            let args = cg_core::args(&p,s);
+            local[id] = 0;
+            if flat.looped[j] == 1 && len(&p,args) != 0 && tag(&p,item(&p,args,0)) == ARG_MUT {
+                let place = payload(&p,item(&p,args,0));
+                if cg_core::is_whole(&p,place) && cg_core::place_local(&p,place) as usize >= cg_core::param_count(&p,f) { local[id] = 1; }
+            }
+        }
+    }
+    for i in 0usize..count {
+        if used[i] == 1 && local[i] == 1 && total[i] <= 12 && is_update(&p,&mut ts,cg_core::func(&p,i as u64)) { h.inline[i] = 1; }
+    }
+}
+
+// ---- One element of a produced array ---------------------------------------
+
+const MAX_LANES: u64 = 8;
+const NO_COST: u64 = 18446744073709551615;
+
+fn expression_cost(p: &Image, s: u64) -> u64 {
+    if cg_core::is_let(&p,s,RVALUE_USE) || cg_core::is_let(&p,s,RVALUE_COERCE) { return 0; }
+    if cg_core::is_let(&p,s,RVALUE_UNARY) || cg_core::is_let(&p,s,RVALUE_BINARY) || cg_core::is_let(&p,s,RVALUE_CAST) { return 1; }
+    NO_COST
+}
+
+fn scalar_slot(p: &Image, ts: &mut Types, f: u64, id: u64) -> bool uses alloc {
+    let ty = cg_types::local(&mut ts,&p,f,id);
+    cg_types::is_scalar(&mut ts,&p,ty)
+}
+fn scalar_result(p: &Image, ts: &mut Types, f: u64) -> bool uses alloc {
+    let ty = cg_types::at(&mut ts,&p,get(&p,f,FUNC_RET));
+    cg_types::is_scalar(&mut ts,&p,ty)
+}
+
+// The operations of a small leaf function of scalars, or NO_COST. Any other
+// call could copy a loop or visible work.
+fn leaf_cost(p: &Image, ts: &mut Types, f: u64) -> u64 uses alloc {
+    if !cg_core::has_body(&p,f) || !empty(&p,f,FUNC_EFFECTS) || !scalar_result(&p,&mut ts,f) { return NO_COST; }
+    let list = cg_core::body(&p,f);
+    let n = len(&p,list);
+    if n == 0 || n > 32 { return NO_COST; }
+    for i in 0usize..cg_core::param_count(&p,f) {
+        let mode = cg_core::param_mode(&p,f,i);
+        if mode == PARAMMODE_GHOST { continue; }
+        if mode != PARAMMODE_VALUE || !scalar_slot(&p,&mut ts,f,cg_core::param_local(&p,f,i)) { return NO_COST; }
+    }
+    let leave = item(&p,list,n-1);
+    if cg_core::kind(&p,leave) != STMTKIND_RETURN || get(&p,cg_core::part(&p,leave),STMTRETURN_VALUE) == 0 { return NO_COST; }
+    let mut cost = 0u64;
+    for i in 0usize..n-1 {
+        let s = item(&p,list,i);
+        if cg_core::kind(&p,s) == STMTKIND_GHOST { continue; }
+        if cg_core::kind(&p,s) != STMTKIND_LET || expression_cost(&p,s) == NO_COST { return NO_COST; }
+        cost += expression_cost(&p,s);
+    }
+    cost
+}
+
+// The lanes worth an own copy as a mask, and the statements of that copy.
+struct Producer { lanes: u64, expansion: u64 }
+
+fn producer(p: &Image, ts: &mut Types, f: u64, leaves: &[u64]) -> Producer uses alloc {
+    let mut out = Producer { lanes: 0, expansion: 0 };
+    let ret = get(&p,f,FUNC_RET);
+    if tag(&p,ret) != TY_ARRAY || !empty(&p,f,FUNC_EFFECTS) || get(&p,f,FUNC_INLINE_ALWAYS) == 1 || !cg_core::has_body(&p,f) { return out; }
+    let lanes = get(&p,payload(&p,ret),ARRAYTY_1);
+    let element = cg_types::at(&mut ts,&p,get(&p,payload(&p,ret),ARRAYTY_0));
+    if lanes < 2 || lanes > MAX_LANES || !cg_types::is_scalar(&mut ts,&p,element) { return out; }
+    for i in 0usize..cg_core::param_count(&p,f) { if cg_core::param_mode(&p,f,i) == PARAMMODE_REFMUT { return out; } }
+    let list = cg_core::body(&p,f);
+    let n = len(&p,list);
+    if n < 2 || n > 8192 { return out; }
+    let make = item(&p,list,n-2);
+    let leave = item(&p,list,n-1);
+    if !cg_core::is_let(&p,make,RVALUE_ARRAY) || cg_core::kind(&p,leave) != STMTKIND_RETURN { return out; }
+    let value = get(&p,cg_core::part(&p,leave),STMTRETURN_VALUE);
+    if value == 0 || !cg_core::is_read(&p,value-1) || payload(&p,value-1) != cg_core::dst(&p,make) { return out; }
+    let mut needed: Vec<u64> = vec_new();
+    zeros(&mut needed,cg_core::local_count(&p,f));
+    let values = cg_core::rv(&p,make);
+    for i in 0usize..len(&p,values) {
+        let o = item(&p,values,i);
+        if cg_core::is_read(&p,o) { let id = payload(&p,o) as usize; needed[id] = needed[id] | (1u64 << (i as u32)); }
+    }
+    let mut saved = [0u64;8];
+    let mut work = 0u64;
+    let mut expansion = n as u64;
+    let mut reads: Vec<u64> = vec_new();
+    let mut i = n-2;
+    while i > 0 {
+        i -= 1;
+        let s = item(&p,list,i);
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_GHOST { continue; }
+        let mut dst = 0u64;
+        let mut cost = 0u64;
+        if k == STMTKIND_BOUNDSCHECK { dst = get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST); }
+        else if k == STMTKIND_LET {
+            dst = cg_core::dst(&p,s);
+            if !scalar_slot(&p,&mut ts,f,dst) { return out; }
+            if !cg_core::is_let(&p,s,RVALUE_LOAD) && !cg_core::is_let(&p,s,RVALUE_LEN) { cost = expression_cost(&p,s); }
+        } else if k == STMTKIND_CALL {
+            if cg_core::call_dst(&p,s) == 0 { return out; }
+            dst = cg_core::call_dst(&p,s)-1;
+            let id = callee_of(&p,s);
+            cost = leaves[id as usize];
+            if cost != NO_COST { expansion += len(&p,cg_core::body(&p,cg_core::func(&p,id))) as u64; }
+            if expansion > 32768 { return out; }
+        } else { return out; }
+        if cost == NO_COST { return out; }
+        let mask = needed[dst as usize];
+        needed[dst as usize] = 0;
+        if mask == 0 { continue; }
+        cg_walk::inputs(&p,s,&mut reads);
+        for j in 0usize..reads.len() { let id = (reads[j]/2) as usize; needed[id] = needed[id] | mask; }
+        work += cost;
+        for lane in 0usize..lanes as usize { if mask & (1u64 << (lane as u32)) == 0 { saved[lane] += cost; } }
+    }
+    for lane in 0usize..lanes as usize {
+        if saved[lane] >= 8 && saved[lane]*4 >= work { out.lanes = out.lanes | (1u64 << (lane as u32)); }
+    }
+    out.expansion = expansion;
+    out
+}
+
+// The one element that the statements after a call read, plus one, or 0. A
+// binding often copies the temporary of the call before the check.
+fn projection(p: &Image, list: u64, from: usize, dst: u64, reads: &[u64]) -> u64 {
+    let mut root = dst;
+    let mut i = from;
+    while i < len(&p,list) && cg_core::is_let(&p,item(&p,list,i),RVALUE_USE) {
+        let s = item(&p,list,i);
+        let o = cg_core::rv(&p,s);
+        if !cg_core::is_read(&p,o) { return 0; }
+        if payload(&p,o) != root || reads[root as usize] != 1 { return 0; }
+        root = cg_core::dst(&p,s);
+        i += 1;
+    }
+    if i+2 > len(&p,list) { return 0; }
+    let check = item(&p,list,i);
+    let load = item(&p,list,i+1);
+    if cg_core::kind(&p,check) != STMTKIND_BOUNDSCHECK || !cg_core::is_let(&p,load,RVALUE_LOAD) || reads[root as usize] != 2 { return 0; }
+    let r = cg_core::part(&p,check);
+    let from_place = cg_core::rv(&p,load);
+    if !cg_core::is_root(&p,get(&p,r,STMTBOUNDSCHECK_PLACE),root) || cg_core::place_local(&p,from_place) != root
+        || !cg_core::is_element(&p,from_place,get(&p,r,STMTBOUNDSCHECK_DST)) { return 0; }
+    match cg_core::int_value(&p,get(&p,r,STMTBOUNDSCHECK_INDEX)) {
+        Some(n) => { if n >= 0 && n < MAX_LANES as i128 { return n as u64+1; } return 0; },
+        None => 0,
+    }
+}
+
+fn projections(p: &Image, ts: &mut Types, memo: &cg_memo::Reuse, h: &mut Hints) uses alloc {
+    let count = cg_core::fn_count(&p);
+    let mut leaves: Vec<u64> = vec_new();
+    for i in 0usize..count { let c = leaf_cost(&p,&mut ts,cg_core::func(&p,i as u64)); push(&mut leaves,c); }
+    let mut lanes: Vec<u64> = vec_new();
+    let mut growth: Vec<u64> = vec_new();
+    let mut any = false;
+    for i in 0usize..count {
+        let r = if cg_memo::count(&memo,i as u64) == 0 { producer(&p,&mut ts,cg_core::func(&p,i as u64),&leaves) } else { Producer { lanes: 0, expansion: 0 } };
+        push(&mut lanes,r.lanes);
+        push(&mut growth,r.expansion);
+        if r.lanes != 0 { any = true; }
+    }
+    if !any { return; }
+    // Triples of a callee, a caller and a site.
+    let mut calls: Vec<u64> = vec_new();
+    let mut sizes: Vec<u64> = vec_new();
+    zeros(&mut sizes,count);
+    let mut slots: Vec<u64> = vec_new();
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let f = cg_core::func(&p,i as u64);
+        if !cg_core::has_body(&p,f) { continue; }
+        let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+        let mut counted_reads = false;
+        for j in 0usize..flat.stmt.len() {
+            let s = flat.stmt[j];
+            if cg_core::kind(&p,s) != STMTKIND_CALL || cg_core::call_dst(&p,s) == 0 { continue; }
+            let id = callee_of(&p,s);
+            if lanes[id as usize] == 0 { continue; }
+            if !counted_reads {
+                counted_reads = true;
+                zeros(&mut reads,cg_core::local_count(&p,f));
+                for k in 0usize..flat.stmt.len() {
+                    cg_walk::inputs(&p,flat.stmt[k],&mut slots);
+                    for m in 0usize..slots.len() { reads[(slots[m]/2) as usize] += 1; }
+                }
+            }
+            let lane = projection(&p,flat.block[j],flat.at[j]+1,cg_core::call_dst(&p,s)-1,&reads);
+            if lane == 0 || lanes[id as usize] & (1u64 << ((lane-1) as u32)) == 0 { continue; }
+            sizes[id as usize] += 1;
+            push(&mut calls,id);
+            push(&mut calls,i as u64);
+            push(&mut calls,cg_core::site(&p,s));
+        }
+    }
+    for i in 0usize..count {
+        if sizes[i] != 0 && sizes[i] <= 4 && sizes[i]*growth[i] <= 32768 { h.projected[i] = 1; }
+    }
+    let mut at = 0usize;
+    while at < calls.len() {
+        if h.projected[calls[at] as usize] == 1 { push(&mut h.direct,calls[at+1]); push(&mut h.direct,calls[at+2]); }
+        at += 3;
+    }
+}
+
+pub fn analyze(p: &Image, ts: &mut Types, memo: &cg_memo::Reuse) -> Hints uses alloc {
+    let mut h = cg_memo::no_hints();
+    let count = cg_core::fn_count(&p);
+    zeros(&mut h.site,count);
+    zeros(&mut h.inline,count);
+    zeros(&mut h.projected,count);
+    counted(&p,&mut h);
+    updates(&p,&mut ts,&mut h);
+    projections(&p,&mut ts,&memo,&mut h);
+    h
+}

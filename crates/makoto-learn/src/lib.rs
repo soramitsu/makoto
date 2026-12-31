@@ -190,6 +190,3 @@ pub fn lookup_body(data: &str, target: &str, teacher: &str, stride: u32) -> Stri
 }}"
     )
 }
-
-#[cfg(test)]
-mod tests;

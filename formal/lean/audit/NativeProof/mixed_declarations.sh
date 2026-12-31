@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compare the initialization prefix of translate with the Lean binder table.
+# Compare the declarations of translate with the Lean binder table.
 set -eu
 case "$#:${1-}" in
     0:) variants=1 ;;
@@ -7,9 +7,19 @@ case "$#:${1-}" in
     *) echo "usage: $0 [--mutations]" >&2; exit 2 ;;
 esac
 . "$(dirname "$0")/probe.sh"
-translator
-"$probe" declarations "$lower" "$here/mixed_declarations.rs" "$variants" > "$work/observe.rs"
-observe > "$work/observed"
+. "$here/production/tools.sh"
+i=0
+while [ "$i" -lt "$variants" ]; do
+    "$probe" declared "$root/toolchain/nativeproof/np_lower.mkt" "$i" > "$work/edited"
+    # The copy records its state after the declarations and stops there.
+    production_change "$work/edited" '    // The conclusion must translate in full.' \
+        '    if s.terms == 0 { see_state(&s,&g,&mut t); return false; } // The conclusion must translate in full.' \
+        > "$work/lower_$i.mkt"
+    i=$((i+1))
+done
+production_visitors "$work/lowerer" "$variants" probe_visitors visitors probes
+: > "$work/none"
+"$work/lowerer" declarations "$work/none" > "$work/observed"
 cp "$here/probes/mixed_declarations.lean.in" "$work/Observed.lean"
 cd "$formal"
 lean=$(lake env which lean)

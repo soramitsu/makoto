@@ -1,0 +1,102 @@
+; Cases for the proof rules, moved from the tests in instantiate.rs of crates/kamotsu/src/native_proof.
+; A case starts with == and a title, then a program in the notation of
+; toolchain/validate/val_asm.mkt, then these lines after a line --. A case
+; without a program uses the one before it. Terms are written as described in
+; toolchain/nativeproof/np_text.mkt.
+;   var x CARRIER         a variable of the goal
+;   free x CARRIER        a variable that the goal does not declare
+;   def NAME TERM         a name for a term
+;   hyp TERM              one more hypothesis
+;   no-hyp                drop the last hypothesis
+;   claim TERM            the claim; the goal starts again without any rule
+;   again                 start again
+;   run RULE...           apply rules, none of which refuses the goal
+;   refused RULE TEXT     the rule refuses the goal, and the reason holds TEXT
+;   settled RULE yes|no   whether a rule proves the goal alone
+;   proves yes|no         whether every branch of the arithmetic has weights
+;   proves refused        the arithmetic refuses the goal
+;   lowering TEXT         the arithmetic refuses the goal for this reason
+;   model N... yes|no     whether the values of the columns are a counterexample
+;   cuts N... yes|no      the same as proves, with selected prefixes
+;   by TRANSLATION ...    yes, no or refused TEXT for a whole translation
+;   branches N hyps N vars N changed unchanged claims T has T lacks T
+== a read selects its index and keeps guard and binding
+(package p)
+--
+var a (List Int)
+var i Int
+hyp (all i$2 Int (-> (<= 0 i$2) (= (get a i$2) i)))
+claim (= (get a i) 9)
+run instantiate
+hyps 2
+has (-> (<= 0 i) (= (get a i) i))
+
+== a counterexample outside the guard survives
+--
+var x Int
+hyp (all k Int (-> (<= k (- k 1)) (<= 0 x)))
+claim (<= 0 x)
+run instantiate
+proves no
+
+== a literal of the claim can fulfil a guard
+--
+var x Int
+hyp (all k Int (-> (= k 7) (<= k x)))
+claim (<= 7 x)
+proves no
+run instantiate
+proves yes
+
+== ordered reads take both indices and keep all guards
+--
+var a (List Int)
+hyp (all index Int (-> (<= 0 index) (all index$2 Int (-> (<= index index$2) (-> (< index$2 4) (<= (get a index) (get a index$2)))))))
+hyp (< (get a 2) 9)
+claim (< (get a 1) 9)
+run instantiate
+hyps 3
+has (-> (<= 0 1) (-> (<= 1 2) (-> (< 2 4) (<= (get a 1) (get a 2)))))
+run reads
+proves yes
+no-hyp
+hyp (> (get a 1) 9)
+claim (> (get a 2) 9)
+run instantiate
+hyps 3
+has (-> (<= 0 1) (-> (<= 1 2) (-> (< 2 4) (<= (get a 1) (get a 2)))))
+run reads
+proves yes
+no-hyp
+hyp (< (get a 2) 9)
+claim (< (get a 3) 9)
+run instantiate
+hyps 3
+has (-> (<= 0 3) (-> (<= 3 2) (-> (< 2 4) (<= (get a 3) (get a 2)))))
+run reads
+proves no
+no-hyp
+hyp (< (get a 2) 0)
+claim (< (get a -1) 0)
+run instantiate
+hyps 3
+has (-> (<= 0 -1) (-> (<= -1 2) (-> (< 2 4) (<= (get a -1) (get a 2)))))
+run reads
+proves no
+no-hyp
+hyp (> (get a 1) 9)
+claim (> (get a 4) 9)
+run instantiate
+hyps 3
+has (-> (<= 0 1) (-> (<= 1 4) (-> (< 4 4) (<= (get a 1) (get a 4)))))
+run reads
+proves no
+no-hyp
+
+== negations and nested templates are not used
+--
+hyp (! (all k Int (= k 0)))
+hyp (all k Int (all k$2 Int (= k$2 k)))
+claim (= 1 0)
+run instantiate
+hyps 2

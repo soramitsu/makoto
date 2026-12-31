@@ -1,0 +1,148 @@
+; The call into run is still a parameter. Retain its successful
+; traces and overapproximate all nonzero returns. No premise about
+; input bytes or names is introduced by the failure alternative.
+(def HkReturn (-> EcRun Prop HiRun)
+  (fn run EcRun mode Prop B ByteStream n BiI code BiI
+    (Or (BiNe code BiZ) (run mode B n))))
+(def HkLoop (-> ByteStream BiI BiI BiI EcRun BiI Prop Prop)
+  (fn input ByteStream len BiI limit BiI max BiI run EcRun code BiI mode Prop
+    (Pi p Prop (-> (Pi B ByteStream
+      (-> (HiLoop input len limit max (HkReturn run mode) code BiZ B BiZ BiZ) p)) p))))
+(thm HkDrain
+  (-> BiInj BiSep (Pi input ByteStream len BiI limit BiI max BiI run EcRun mode Prop
+    (-> (BiNat max) (HkLoop input len limit max run BiZ mode)
+        (EcDrain input len limit (run mode)))))
+  (fn inj BiInj sep BiSep input ByteStream len BiI limit BiI max BiI run EcRun mode Prop
+      nat (BiNat max) start (HkLoop input len limit max run BiZ mode)
+      p Prop use (Pi i BiI s ByteStream n BiI
+        (-> (EcRead input len limit i s n) (BiEq i len) (run mode s n) p))
+    (let ret (HkReturn run mode)
+      (start p (fn B ByteStream loop (HiLoop input len limit max ret BiZ BiZ B BiZ BiZ)
+        (HiDrain inj sep input len limit max ret B nat loop p
+          (fn i BiI s ByteStream n BiI trace (EcRead input len limit i s n) end (BiEq i len)
+              result (ret s n BiZ)
+            (result p (fn fail (BiNe BiZ BiZ) (fail (BiRefl BiZ) p))
+              (use i s n trace end)))))))))
+
+; The first rejection can skip the second lookup entirely. In this
+; case the second snapshot can be arbitrary. Each remaining normally
+; returning branch reads argv[2] before deciding whether to run.
+(def HkGate (-> BiI BiI ByteStream EcArg EcArg BiI (-> Prop Prop) Prop Prop)
+  (fn argc BiI m BiI other ByteStream a EcArg b EcArg code BiI go (-> Prop Prop) mode Prop
+    (Or (And (And (Not mode) (Not (EcAbsent a))) (BiEq code Pk2))
+        (And (HaCall HmSecond argc m other b)
+          (Or (And (Not (HmAllow a b mode)) (BiEq code Pk2))
+              (And (HmAllow a b mode) (go (HmPass mode))))))))
+(def HkSelect (-> BiI BiI ByteStream EcArg EcArg BiI (-> Prop Prop) Prop)
+  (fn argc BiI m BiI other ByteStream a EcArg b EcArg code BiI go (-> Prop Prop)
+    (let arm (HkGate argc m other a b code go)
+      (Or (And (HmTest a) (arm MdTrue))
+          (And (Not (HmTest a)) (arm False))))))
+(def HkPass (-> EcArg EcArg (-> Prop Prop) Prop Prop)
+  (fn a EcArg b EcArg go (-> Prop Prop) mode Prop
+    (And (EcAllow a b mode) (go (EcPass mode)))))
+(thm HkSecond
+  (-> BiSep (Pi argc BiI m BiI other ByteStream a EcArg b EcArg go (-> Prop Prop) mode Prop
+    (-> (HkGate argc m other a b BiZ go mode)
+        (And (HaCall Pk2 argc m other b) (HkPass a b go mode)))))
+  (fn sep BiSep argc BiI m BiI other ByteStream a EcArg b EcArg go (-> Prop Prop) mode Prop
+      gate (HkGate argc m other a b BiZ go mode)
+    (let fail (BiEq BiZ Pk2)
+    (let early (And (Not mode) (Not (EcAbsent a)))
+    (let late (Not (HmAllow a b mode))
+    (let got (HaCall Pk2 argc m other b)
+    (let ok (HkPass a b go mode)
+    (let goal (And got ok)
+    (let reject (fn eq fail (sep Pk1 (BiSym BiZ Pk2 eq) goal))
+      (gate goal
+        (fn bad (And early fail) (reject (right early fail bad)))
+        (fn next (And got (Or (And late fail) ok))
+          (next goal (fn arg got choice (Or (And late fail) ok)
+            (choice goal
+              (fn bad (And late fail) (reject (right late fail bad)))
+              (pair got ok arg)))))))))))))))
+(thm HkDispatch
+  (-> BiSep (Pi argc BiI m BiI other ByteStream a EcArg b EcArg go (-> Prop Prop) call (-> Prop Prop)
+    (-> (HkSelect argc m other a b BiZ go)
+        (Pi mode Prop (-> (go mode) (call mode)))
+        (And (HaCall Pk2 argc m other b) (EcSelect a b call)))))
+  (fn sep BiSep argc BiI m BiI other ByteStream a EcArg b EcArg go (-> Prop Prop) call (-> Prop Prop)
+      select (HkSelect argc m other a b BiZ go) map (Pi mode Prop (-> (go mode) (call mode)))
+    (let got (HaCall Pk2 argc m other b)
+    (let gate (HkGate argc m other a b BiZ go)
+    (let body (HkPass a b go)
+    (let yes (And (EcTest a) (HkPass a b call MdTrue))
+    (let no (And (Not (EcTest a)) (HkPass a b call False))
+    (let goal (And got (EcSelect a b call))
+    (let accept (fn mode Prop branch (gate mode) put (-> (HkPass a b call mode) (EcSelect a b call))
+      (HkSecond sep argc m other a b go mode branch goal
+        (fn arg got ok (body mode)
+          (ok goal (fn allow (EcAllow a b mode) start (go (EcPass mode))
+            (pair got (EcSelect a b call) arg
+              (put (pair (EcAllow a b mode) (call (EcPass mode)) allow
+                (map (EcPass mode) start)))))))))
+      (select goal
+        (fn cert (And (HmTest a) (gate MdTrue))
+          (cert goal (fn test (HmTest a) branch (gate MdTrue)
+            (accept MdTrue branch (fn use (HkPass a b call MdTrue)
+              (inl yes no (pair (EcTest a) (HkPass a b call MdTrue) test use)))))))
+        (fn plain (And (Not (HmTest a)) (gate False))
+          (plain goal (fn test (Not (HmTest a)) branch (gate False)
+            (accept False branch (fn use (HkPass a b call False)
+              (inr yes no (pair (Not (EcTest a)) (HkPass a b call False) test use)))))))))))))))))
+
+; The first two arguments are raw zero-based strings and their lengths.
+; The mutable option array is observed at the two program points. Do
+; not identify the second snapshot with the first, or use it to decide
+; which mode was selected.
+(def HkMain (-> BiI BiI ByteStream BiI ByteStream ByteStream BiI BiI EcRun BiI Prop)
+  (fn argc BiI n BiI arg ByteStream m BiI other ByteStream input ByteStream len BiI max BiI
+      run EcRun code BiI
+    (Pi p Prop (-> (Pi a EcArg b EcArg limit BiI
+      (-> (HaCall HmFirst argc n arg a)
+          (HmLimit limit)
+          (HkSelect argc m other a b code (HkLoop input len limit max run code)) p)) p))))
+(thm HkProject
+  (-> BiInj BiSep (Pi argc BiI n BiI arg ByteStream m BiI other ByteStream
+      input ByteStream len BiI max BiI run EcRun
+    (-> (BiNat max) (HkMain argc n arg m other input len max run BiZ)
+      (Pi p Prop (-> (Pi a EcArg b EcArg
+        (-> (HaCall Pk1 argc n arg a) (HaCall Pk2 argc m other b)
+            (EcMain a b input len run) p)) p)))))
+  (fn inj BiInj sep BiSep argc BiI n BiI arg ByteStream m BiI other ByteStream
+      input ByteStream len BiI max BiI run EcRun nat (BiNat max)
+      entry (HkMain argc n arg m other input len max run BiZ)
+      p Prop use (Pi a EcArg b EcArg
+        (-> (HaCall Pk1 argc n arg a) (HaCall Pk2 argc m other b)
+            (EcMain a b input len run) p))
+    (entry p (fn a EcArg b EcArg limit BiI first (HaCall HmFirst argc n arg a)
+        ceiling (HmLimit limit)
+        select (HkSelect argc m other a b BiZ (HkLoop input len limit max run BiZ))
+      (let go (HkLoop input len limit max run BiZ)
+      (let call (fn mode Prop (EcDrain input len limit (run mode)))
+        (HkDispatch sep argc m other a b go call select
+          (fn mode Prop (HkDrain inj sep input len limit max run mode nat))
+          p (fn second (HaCall Pk2 argc m other b) choose (EcSelect a b call)
+            (use a b first second
+              (fn q Prop k (Pi cap BiI (-> (EcCeiling cap)
+                    (EcSelect a b (fn mode Prop (EcDrain input len cap (run mode)))) q))
+                (k limit ceiling choose)))))))))))
+(thm HkTwo
+  (-> BiInj BiSep (Pi argc BiI
+    (-> (BiLt Pk1 argc) (BiLe argc Pk2) (BiEq argc Pk2))))
+  (fn inj BiInj sep BiSep argc BiI lo (BiLt Pk1 argc) hi (BiLe argc Pk2)
+    (RwSplit argc Pk2 hi (BiEq argc Pk2)
+      (fn eq (BiEq argc Pk2) eq)
+      (fn lt (BiLt argc Pk2)
+        (BiStrict inj sep Pk2 (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ)))
+          (BiEarlier Pk2 argc Pk2 lo lt) (BiEq argc Pk2))))))
+(def HkArgs (-> BiI BiI ByteStream Prop)
+  (fn argc BiI n BiI arg ByteStream (And (BiEq argc Pk2) (HaCert n arg))))
+(thm HkKeyword
+  (-> BiInj BiSep (Pi argc BiI n BiI arg ByteStream a EcArg
+    (-> (HaCall Pk1 argc n arg a) (BiLe argc Pk2) (EcCert a) (HkArgs argc n arg))))
+  (fn inj BiInj sep BiSep argc BiI n BiI arg ByteStream a EcArg
+      first (HaCall Pk1 argc n arg a) hi (BiLe argc Pk2) cert (EcCert a)
+    (HaKeyword inj sep Pk1 argc n arg a first cert (HkArgs argc n arg)
+      (fn lo (BiLt Pk1 argc) name (HaCert n arg)
+        (pair (BiEq argc Pk2) (HaCert n arg) (HkTwo inj sep argc lo hi) name)))))

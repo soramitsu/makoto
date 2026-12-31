@@ -17,11 +17,9 @@ mod newton;
 mod planes;
 mod pool;
 mod solve;
-#[cfg(test)]
-mod tests;
 mod wander;
 
-pub use pool::{minimize_pool, Candidates, IndexGuide};
+pub use pool::{Candidates, IndexGuide};
 
 use line::{Knot, Line};
 
@@ -98,26 +96,6 @@ pub struct Search<'a> {
 }
 
 pub type Guide<'a> = Box<dyn FnMut(&[BigInt]) -> Option<BigInt> + 'a>;
-
-/// Minimize over a product of inclusive intervals, each possibly unbounded.
-/// `floor` is the output type's true minimum, or `None` for a signed BigInt.
-/// No finite search on an unbounded domain can exhaust the domain.
-pub fn minimize(
-    bounds: &[Bound],
-    budget: usize,
-    target: Option<&BigInt>,
-    floor: Option<&BigInt>,
-    measure: impl FnMut(&[BigInt]) -> Result<BigInt, String>,
-) -> Result<Minimum, String> {
-    let search = Search {
-        bounds,
-        budget,
-        target,
-        floor,
-        ..Search::default()
-    };
-    search.run(measure)
-}
 
 // Unwinds the search from any depth once a call settles it.
 enum Halt {

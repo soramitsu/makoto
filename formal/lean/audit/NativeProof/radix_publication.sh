@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The observer supplies the actual Ukehi equations. Lean checks recognition,
+# The observer supplies the production equations. Lean checks recognition,
 # publication and the allowed assumptions for every observed declaration.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -32,8 +32,9 @@ elif [[ $RADIX_PUBLICATION != /* ]]; then
     RADIX_PUBLICATION=$PWD/$RADIX_PUBLICATION
 fi
 mkdir "$work/MakotoPkg"
-sh "$here/norito_radix.sh" --build-observer "$work"
-(cd "$repo" && "$work/radix-adapter" "$package" "$work/MakotoPkg/Defs.lean" "$work/observed.json")
+root=$repo
+. "$here/production/tools.sh"
+production_radix "$package" publish "$work/MakotoPkg/Defs.lean" "$work/observed.json"
 if [[ -n ${LEAN_PATH:-} ]]; then
     lean=$(command -v lean)
     checker=$(command -v leanchecker)

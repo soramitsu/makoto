@@ -1,0 +1,460 @@
+// First try a Boolean polynomial shared by all word lanes. The fallback
+// uses the checked numeric places and bounds every intermediate result.
+use model::Model;
+use model::Axis;
+use model::Factor;
+use model::Term;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+
+pub const SOURCE: usize = 262144;
+const WORK: usize = 1048576;
+
+fn word(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn append(out: &mut Vec<u8>, data: &[u8]) -> bool uses alloc {
+    if out.len() > SOURCE || data.len() > SOURCE-out.len() { return false; }
+    std::bytes::append(&mut out,&data)
+}
+
+fn add(a: i128, b: i128) -> Option<i128> {
+    if b > 0 && a > i128::MAX-b { return None; }
+    if b < 0 && a < i128::MIN-b { return None; }
+    Some(a+b)
+}
+
+// A sorted key is a slice of variable IDs. For arithmetic the tag is
+// the original term number, for packing it is a lane or the word width
+// for a term containing only scalar Booleans.
+#[derive(Copy)]
+struct Part { start: usize, end: usize, tag: usize, value: i128 }
+
+fn compare(keys: &[usize], a: Part, b: Part) -> i32 {
+    let mut i = a.start;
+    let mut j = b.start;
+    while i < a.end && j < b.end {
+        if keys[i] < keys[j] { return -1; }
+        if keys[i] > keys[j] { return 1; }
+        i += 1;
+        j += 1;
+    }
+    if i < a.end { return 1; }
+    if j < b.end { return -1; }
+    0
+}
+
+// Stable order also fixes the order of checked additions of equal terms.
+fn sort(keys: &[usize], parts: &mut [Part]) -> bool uses alloc {
+    let n = parts.len();
+    let mut work: Vec<Part> = vec_new();
+    if !vec_try_reserve(&mut work,n) { return false; }
+    for i in 0usize..n { vec_push(&mut work,parts[i]); }
+    let mut size = 1usize;
+    while size < n {
+        let mut start = 0usize;
+        while start+size < n {
+            let mid = start+size;
+            let stop = if mid+size < n { mid+size } else { n };
+            let mut a = start;
+            let mut b = mid;
+            for j in start..stop {
+                let mut left = b == stop;
+                if !left && a < mid {
+                    let order = compare(&keys,parts[a],parts[b]);
+                    left = order < 0 || (order == 0 && parts[a].tag <= parts[b].tag);
+                }
+                if left { work[j] = parts[a]; a += 1; }
+                else { work[j] = parts[b]; b += 1; }
+            }
+            for j in start..stop { parts[j] = work[j]; }
+            start = stop;
+        }
+        size *= 2;
+    }
+    true
+}
+
+// Model validation orders factors by (column, place). Put Booleans
+// first so a split always consumes the first variable in a product.
+fn normalized(m: &Model, widths: &[usize], keys: &mut Vec<usize>, poly: &mut Vec<Part>)
+    -> Option<()> uses alloc {
+    let n = widths.len();
+    for j in 0usize..m.axes.len() {
+        let a = m.axes[j];
+        if widths[a.column] == 1 { continue; }
+        if widths[a.column] != m.output || a.end-a.start != m.output { return None; }
+        for k in 0usize..m.output {
+            if m.scales[a.start+k] != 1u64 << (k as u32) { return None; }
+        }
+    }
+    let unit = model::limit(m.output) as i128;
+    if m.intercept % unit != 0 { return None; }
+    let mut terms: Vec<Part> = vec_new();
+    if !vec_try_reserve(&mut terms,m.terms.len()+1) || !vec_try_reserve(&mut keys,m.factors.len()) {
+        return None;
+    }
+    vec_push(&mut terms,Part { start:0, end:0, tag:m.output, value:m.intercept/unit });
+    for i in 0usize..m.terms.len() {
+        let t = m.terms[i];
+        let start = keys.len();
+        let mut lane = m.output;
+        let mut weight = unit;
+        for k in t.start..t.end {
+            let col = m.axes[m.factors[k].axis].column;
+            if widths[col] == 1 { vec_push(&mut keys,col); }
+        }
+        for k in t.start..t.end {
+            let f = m.factors[k];
+            let col = m.axes[f.axis].column;
+            if widths[col] == 1 { continue; }
+            if lane != m.output && lane != f.place { return None; }
+            lane = f.place;
+            weight = (1u64 << (lane as u32)) as i128;
+            vec_push(&mut keys,n+col);
+        }
+        if t.coefficient % weight != 0 { return None; }
+        vec_push(&mut terms,Part { start:start,end:keys.len(),tag:lane,value:t.coefficient/weight });
+    }
+    if !sort(&keys,&mut terms) || !vec_try_reserve(&mut poly,terms.len()) { return None; }
+
+    // Sum equal products in each lane. A missing lane is zero, so each
+    // nonzero word product must appear in all lanes with the same weight.
+    let mut i = 0usize;
+    let mut any = false;
+    while i < terms.len() {
+        let mut term = terms[i];
+        let mut count = 0usize;
+        while i < terms.len() && compare(&keys,term,terms[i]) == 0 {
+            let lane = terms[i].tag;
+            let mut sum = 0i128;
+            while i < terms.len() && terms[i].tag == lane && compare(&keys,term,terms[i]) == 0 {
+                sum = add(sum,terms[i].value)?;
+                i += 1;
+            }
+            if sum == 0 { continue; }
+            if lane == m.output {
+                term.value = sum;
+                vec_push(&mut poly,term);
+            } else {
+                if lane != count || (count != 0 && term.value != sum) { return None; }
+                term.value = sum;
+                count += 1;
+            }
+        }
+        if count != 0 {
+            if count != m.output { return None; }
+            vec_push(&mut poly,term);
+            any = true;
+        }
+    }
+    if !any { return None; }
+    Some(())
+}
+
+#[derive(Copy)]
+struct Node { first: usize, end: usize, child: usize, column: usize }
+
+fn leaf(first: usize, end: usize) -> Node {
+    Node { first:first, end:end, child:0, column:0 }
+}
+
+// The products starting with the chosen variable form one sorted run
+// just after the optional constant. At zero discard that run. At one
+// remove its first variable and merge it back into the zero polynomial.
+fn split(poly: &mut Vec<Part>, keys: &[usize], nodes: &mut Vec<Node>,
+         index: usize, cols: usize, left: &mut usize) -> Option<()> uses alloc {
+    let mut node = nodes[index];
+    let mut start = node.first;
+    if start == node.end { return Some(()); }
+    if poly[start].start == poly[start].end { start += 1; }
+    if start == node.end {
+        if poly[node.first].value != 1 { return None; }
+        return Some(());
+    }
+    let key = keys[poly[start].start];
+    let mut stop = start;
+    for i in node.first..node.end {
+        let t = poly[i];
+        let size = 1+(t.end-t.start);
+        if size > left { return None; }
+        left -= size;
+        if t.start != t.end && keys[t.start] == key { stop = i+1; }
+    }
+    if !vec_try_reserve(&mut poly,2*(node.end-node.first)) || !vec_try_reserve(&mut nodes,2) {
+        return None;
+    }
+    let lo = poly.len();
+    for i in node.first..node.end {
+        if i < start || i >= stop {
+            let t = poly[i];
+            vec_push(&mut poly,t);
+        }
+    }
+    let hi = poly.len();
+    let mut i = lo;
+    let mut j = start;
+    while i < hi || j < stop {
+        if j == stop {
+            let t = poly[i];
+            vec_push(&mut poly,t);
+            i += 1;
+            continue;
+        }
+        let mut t = poly[j];
+        t.start += 1;
+        let order = if i == hi { -1i32 } else { compare(&keys,t,poly[i]) };
+        if order > 0 {
+            let prior = poly[i];
+            vec_push(&mut poly,prior);
+            i += 1;
+        } else {
+            if order == 0 {
+                t.value = add(t.value,poly[i].value)?;
+                i += 1;
+            }
+            if t.value != 0 { vec_push(&mut poly,t); }
+            j += 1;
+        }
+    }
+    node.child = nodes.len();
+    node.column = if key < cols { key } else { key-cols };
+    nodes[index] = node;
+    vec_push(&mut nodes,leaf(lo,hi));
+    vec_push(&mut nodes,leaf(hi,poly.len()));
+    Some(())
+}
+
+fn select(x: &[u8], lo: &[u8], hi: &[u8], zero: &[u8], ones: &[u8], flag: bool)
+    -> Option<Vec<u8>> uses alloc {
+    if equal(&lo,&hi) { return std::bytes::copy(&lo); }
+    let mut out: Vec<u8> = vec_new();
+    if flag {
+        if !append(&mut out,b"if ") || !append(&mut out,&x) || !append(&mut out,b" { ")
+            || !append(&mut out,&hi) || !append(&mut out,b" } else { ")
+            || !append(&mut out,&lo) || !append(&mut out,b" }") { return None; }
+    } else if equal(&lo,&zero) {
+        if equal(&hi,&ones) { return std::bytes::copy(&x); }
+        if !append(&mut out,b"(") || !append(&mut out,&x) || !append(&mut out,b" & ")
+            || !append(&mut out,&hi) || !append(&mut out,b")") { return None; }
+    } else if equal(&hi,&zero) {
+        if equal(&lo,&ones) {
+            if !append(&mut out,b"(!") || !append(&mut out,&x) || !append(&mut out,b")") { return None; }
+        } else if !append(&mut out,b"(") || !append(&mut out,&lo) || !append(&mut out,b" & (!")
+            || !append(&mut out,&x) || !append(&mut out,b"))") { return None; }
+    } else if !append(&mut out,b"((") || !append(&mut out,&x) || !append(&mut out,b" & ")
+        || !append(&mut out,&hi) || !append(&mut out,b") | ((!") || !append(&mut out,&x)
+        || !append(&mut out,b") & ") || !append(&mut out,&lo) || !append(&mut out,b"))") {
+        return None;
+    }
+    Some(out)
+}
+
+fn packed(m: &Model, widths: &[usize], names: &[u8], ends: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut keys: Vec<usize> = vec_new();
+    let mut poly: Vec<Part> = vec_new();
+    normalized(&m,&widths,&mut keys,&mut poly)?;
+    let mut nodes: Vec<Node> = vec_new();
+    if !vec_try_reserve(&mut nodes,1) { return None; }
+    vec_push(&mut nodes,leaf(0,poly.len()));
+    let mut left = WORK;
+    let mut i = 0usize;
+    while i < nodes.len() {
+        split(&mut poly,&keys,&mut nodes,i,widths.len(),&mut left)?;
+        i += 1;
+    }
+
+    // Every terminal has value zero or one. No carries can escape a
+    // lane. Render children before parents, reusing their range slots.
+    let mut zero: Vec<u8> = vec_new();
+    let mut ones: Vec<u8> = vec_new();
+    if !append(&mut zero,b"0u") || !append_decimal(&mut zero,m.output as u64)
+        || !append(&mut ones,b"u") || !append_decimal(&mut ones,m.output as u64)
+        || !append(&mut ones,b"::MAX") { return None; }
+    let mut text: Vec<u8> = vec_new();
+    while i > 0 {
+        i -= 1;
+        let mut node = nodes[i];
+        let start = text.len();
+        if node.child == 0 {
+            if node.first == node.end {
+                if !std::bytes::append(&mut text,&zero) { return None; }
+            } else if !std::bytes::append(&mut text,&ones) { return None; }
+        } else {
+            let lo = nodes[node.child];
+            let hi = nodes[node.child+1];
+            let c = node.column;
+            let part = select(&names[ends[c]..ends[c+1]],&text[lo.first..lo.end],
+                &text[hi.first..hi.end],&zero,&ones,widths[c] == 1)?;
+            if part.len() > left || !std::bytes::append(&mut text,&part) { return None; }
+        }
+        let cost = text.len()-start;
+        if cost > left { return None; }
+        left -= cost;
+        node.first = start;
+        node.end = text.len();
+        nodes[i] = node;
+    }
+    std::bytes::copy(&text[nodes[0].first..text.len()])
+}
+
+fn literal(out: &mut Vec<u8>, v: u64, width: usize) -> bool uses alloc {
+    append_decimal(&mut out,v) && append(&mut out,b"u") && append_decimal(&mut out,width as u64)
+}
+
+fn factor(out: &mut Vec<u8>, name: &[u8], width: usize, out_width: usize,
+          scale: u64, radix: u64, product: bool) -> bool uses alloc {
+    if width == 1 {
+        return append(&mut out,b"(if ") && append(&mut out,&name) && append(&mut out,b" { ")
+            && literal(&mut out,1,out_width) && append(&mut out,b" } else { ")
+            && literal(&mut out,0,out_width) && append(&mut out,b" })");
+    }
+    let cast = width != out_width;
+    let wrap = (scale > 1 || radix != 0) && (cast || product);
+    if cast && !append(&mut out,b"(") { return false; }
+    if wrap && !append(&mut out,b"(") { return false; }
+    if !append(&mut out,&name) { return false; }
+    if scale > 1 && (!append(&mut out,b" / ") || !append_decimal(&mut out,scale)) { return false; }
+    if radix != 0 && (!append(&mut out,b" % ") || !append_decimal(&mut out,radix)) { return false; }
+    if wrap && !append(&mut out,b")") { return false; }
+    if cast && (!append(&mut out,b" as u") || !append_decimal(&mut out,out_width as u64)
+        || !append(&mut out,b")")) { return false; }
+    out.len() <= SOURCE
+}
+
+// Every possible place maximum is positive. Reject a product as soon
+// as it exceeds the available headroom, before multiplying or narrowing.
+fn arithmetic(m: &Model, widths: &[usize], names: &[u8], ends: &[usize])
+    -> Option<Vec<u8>> uses alloc {
+    let limit = model::limit(m.output) as i128;
+    if m.intercept < 0 || m.intercept > limit { return None; }
+    let mut low = m.intercept;
+    let mut high = m.intercept;
+    let mut text: Vec<u8> = vec_new();
+    if low != 0 && !literal(&mut text,low as u64,m.output) { return None; }
+    let mut keys: Vec<usize> = vec_new();
+    let mut terms: Vec<Part> = vec_new();
+    if !vec_try_reserve(&mut keys,m.factors.len()) || !vec_try_reserve(&mut terms,m.terms.len()) {
+        return None;
+    }
+    for i in 0usize..m.terms.len() {
+        let t = m.terms[i];
+        if t.coefficient == 0 { continue; }
+        let start = keys.len();
+        for j in t.start..t.end {
+            let f = m.factors[j];
+            vec_push(&mut keys,64*m.axes[f.axis].column+f.place);
+        }
+        vec_push(&mut terms,Part { start:start,end:keys.len(),tag:i,value:t.coefficient });
+    }
+    if !sort(&keys,&mut terms) { return None; }
+    for i in 0usize..terms.len() {
+        let t = m.terms[terms[i].tag];
+        if t.coefficient < -low || t.coefficient > limit-high { return None; }
+        let negative = t.coefficient < 0;
+        let room = if negative { low } else { limit-high };
+        if negative {
+            if !append(&mut text,b" - ") { return None; }
+        } else if text.len() != 0 && !append(&mut text,b" + ") { return None; }
+        let mut bound = if negative { -t.coefficient } else { t.coefficient };
+        let coefficient = bound != 1 || t.start == t.end;
+        if coefficient && !literal(&mut text,bound as u64,m.output) { return None; }
+        for j in t.start..t.end {
+            let f = m.factors[j];
+            let a = m.axes[f.axis];
+            let col = a.column;
+            let w = widths[col];
+            let scale = m.scales[a.start+f.place];
+            let mut radix = 0u64;
+            let mut upper = model::limit(w)/scale;
+            if a.start+f.place+1 < a.end {
+                radix = m.scales[a.start+f.place+1]/scale;
+                upper = radix-1;
+            }
+            if bound > room/(upper as i128) { return None; }
+            bound *= upper as i128;
+            if (coefficient || j != t.start) && !append(&mut text,b" * ") { return None; }
+            if !factor(&mut text,&names[ends[col]..ends[col+1]],w,m.output,scale,radix,
+                       coefficient || t.end-t.start > 1) { return None; }
+        }
+        if negative { low -= bound; }
+        else { high += bound; }
+    }
+    if text.len() == 0 && !literal(&mut text,0,m.output) { return None; }
+    if text.len() > SOURCE { return None; }
+    Some(text)
+}
+
+pub fn expression(m: &Model, widths: &[usize], names: &[u8], ends: &[usize])
+    -> Option<Vec<u8>> uses alloc {
+    let n = widths.len();
+    if !word(m.output) || ends.len() != n+1 || ends[0] != 0 || ends[n] != names.len()
+        || !model::valid(&m,&widths) { return None; }
+    for i in 0usize..n {
+        if ends[i] > ends[i+1] || (widths[i] != 1 && !word(widths[i])) { return None; }
+    }
+    for i in 0usize..m.axes.len() {
+        let col = m.axes[i].column;
+        if ends[col+1] == ends[col] || ends[col+1]-ends[col] > SOURCE { return None; }
+    }
+    let whole = packed(&m,&widths,&names,&ends);
+    match whole {
+        Some(text) => { return std::bytes::copy(&text); },
+        None => {},
+    }
+    arithmetic(&m,&widths,&names,&ends)
+}
+
+fn unrenderable(m: &Model, widths: &[usize], ends: &[usize]) -> bool uses alloc {
+    let body = expression(&m,&widths,b"x",&ends);
+    match body { Some(_) => false, None => true, }
+}
+
+fn unary(bits: usize, scale: i128, base: i128, whole: bool) -> Model uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    let mut scales: Vec<u64> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut factors: Vec<Factor> = vec_new();
+    let n = if whole { 1usize } else { bits };
+    assert vec_try_reserve(&mut axes,1) && vec_try_reserve(&mut scales,n)
+        && vec_try_reserve(&mut terms,n) && vec_try_reserve(&mut factors,n);
+    vec_push(&mut axes,Axis { column:0, start:0, end:n });
+    for j in 0usize..n {
+        let p = 1u64 << (j as u32);
+        vec_push(&mut scales,p);
+        vec_push(&mut factors,Factor { axis:0, place:j });
+        let v = scale*(p as i128);
+        vec_push(&mut terms,Term { coefficient:v, start:j, end:j+1 });
+    }
+    let m = Model { axes:axes, scales:scales, terms:terms, factors:factors,
+                    intercept:base, output:bits, queries:0 };
+    m
+}
+
+#[test]
+fn normalized_lanes_must_never_borrow_or_carry() uses alloc {
+    let widths = [64usize];
+    let ends = [0usize,1];
+    let complement = unary(64,-1,u64::MAX as i128,false);
+    let text = expression(&complement,&widths,b"x",&ends);
+    match text { Some(t) => { assert equal(&t,b"(!x)"); }, None => { assert false; }, }
+    let invalid = unary(64,-2,u64::MAX as i128,false);
+    assert unrenderable(&invalid,&widths,&ends);
+    let doubled = unary(64,2,0,false);
+    assert unrenderable(&doubled,&widths,&ends);
+}
+
+#[test]
+fn arithmetic_bounds_the_full_width_and_refuses_bad_paths() uses alloc {
+    let widths = [8usize];
+    let ends = [0usize,1];
+    let complement = unary(8,-1,255,true);
+    let text = expression(&complement,&widths,b"x",&ends);
+    match text { Some(t) => { assert equal(&t,b"255u8 - x"); }, None => { assert false; }, }
+    let low = unary(8,-1,254,true);
+    let huge = unary(8,i128::MIN,255,true);
+    let empty = [0usize,0];
+    assert unrenderable(&low,&widths,&ends) && unrenderable(&huge,&widths,&ends);
+    assert unrenderable(&complement,&widths,&empty);
+}

@@ -1,0 +1,194 @@
+// Small changes to the text of a program: another operator, name or number.
+// A byte outside ASCII counts as a letter here.
+use core_types::put;
+use so_input::push;
+use so_random::Random;
+use so_random::below;
+use so_random::chance;
+
+fn letter(c: u8) -> bool { c == 95 || c >= 128 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+// Whether a list with a space around each word has this one.
+fn listed(list: &[u8], word: &[u8]) -> bool uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    put(&mut key,b" ");
+    put(&mut key,&word);
+    put(&mut key,b" ");
+    cg_text::contains(&list,&key)
+}
+
+// Where the token that starts at `i` ends.
+fn token(t: &[u8], from: usize) -> usize uses alloc {
+    let mut i = from;
+    if t[i] == 47 && i+1 < t.len() && t[i+1] == 47 {
+        while i < t.len() && t[i] != 10 { i += 1; }
+        return i;
+    }
+    if letter(t[i]) { while i < t.len() && letter(t[i]) { i += 1; } return i; }
+    if space(t[i]) { while i < t.len() && space(t[i]) { i += 1; } return i; }
+    if i+3 <= t.len() && listed(b" <<% ==> ",&t[i..i+3]) { return i+3; }
+    if i+2 <= t.len() && listed(b" <= >= == != && || +% -% *% >> -> => .. += -= /= *= ^= |= &= ",&t[i..i+2]) { return i+2; }
+    i+1
+}
+
+// Texts one after the other in `d`. Two words for each place: start and end.
+struct Tokens { d: Vec<u8>, at: Vec<u64> }
+
+fn split(text: &[u8]) -> Tokens uses alloc {
+    let mut s = Tokens { d: vec_new(), at: vec_new() };
+    put(&mut s.d,&text);
+    let mut i = 0usize;
+    while i < text.len() {
+        push(&mut s.at,i as u64);
+        i = token(&text,i);
+        push(&mut s.at,i as u64);
+    }
+    s
+}
+
+fn word(s: &Tokens, k: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&s.d[s.at[2*k] as usize..s.at[2*k+1] as usize]);
+    out
+}
+
+fn change_token(s: &mut Tokens, k: usize, new: &[u8]) uses alloc {
+    let from = s.d.len();
+    put(&mut s.d,&new);
+    s.at[2*k] = from as u64;
+    s.at[2*k+1] = s.d.len() as u64;
+}
+
+// A short word that is no keyword and no name of a type.
+fn is_name(t: &[u8]) -> bool uses alloc {
+    if t.len() == 0 || t.len() > 8 || t[0] < 97 || t[0] > 122 { return false; }
+    let kept = b" fn let mut if else while for in return as u8 u16 u32 u64 i32 i64 usize bool match pub struct enum true false break continue invariant decreases requires ensures spec const result ";
+    !listed(&kept,&t)
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// Part `k` of a list with one `mark` between its parts, or nothing.
+pub fn part(list: &[u8], mark: u8, k: usize) -> Vec<u8> uses alloc {
+    let mut i = 0usize;
+    let mut left = k;
+    while left > 0 && i < list.len() { if list[i] == mark { left -= 1; } i += 1; }
+    let from = i;
+    while i < list.len() && list[i] != mark { i += 1; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&list[from..i]);
+    out
+}
+
+fn parts(list: &[u8]) -> usize {
+    let mut n = 1usize;
+    for i in 0usize..list.len() { if list[i] == 32 { n += 1; } }
+    n
+}
+
+// The operators and other tokens that may take the place of `t`, behind it,
+// or nothing.
+fn change(t: &[u8]) -> Vec<u8> uses alloc {
+    let table = b"<= < >= ==\n< <= > !=\n>= > <=\n> >= < !=\n== != <=\n!= == <\n&& ||\n|| &&\n+% -% ^\n-% +%\n+ - +%\n- +\n* +\n^ & |\n& | ^\n| & ^\n>> <<%\n<<% >>\n+= -=\n-= +=\ntrue false\nfalse true\n0 1 2\n1 0 2\n2 1 3\n4 3 8\n8 7 4\nbreak continue\ncontinue break\n/ %\n% /";
+    let mut k = 0usize;
+    while k < 64 {
+        let row = part(&table,10,k);
+        let first = part(&row,32,0);
+        if row.len() == 0 || same(&first,&t) { return row; }
+        k += 1;
+    }
+    vec_new()
+}
+
+// A number of at most 64 bits, and whether it is hexadecimal.
+struct Number { good: bool, hex: bool, value: u64 }
+
+fn number(t: &[u8]) -> Number {
+    let hex = t.len() > 2 && t[0] == 48 && t[1] == 120;
+    let mut n = Number { good: false, hex: hex, value: 0 };
+    let mut value = 0u128;
+    let radix = if hex { 16u128 } else { 10u128 };
+    let first = if hex { 2usize } else { 0usize };
+    for i in first..t.len() {
+        let c = t[i];
+        let mut digit = 99u128;
+        if c >= 48 && c <= 57 { digit = (c-48) as u128; }
+        if hex && c >= 97 && c <= 102 { digit = (c-87) as u128; }
+        if hex && c >= 65 && c <= 70 { digit = (c-55) as u128; }
+        if digit >= radix { return n; }
+        value = value*radix+digit;
+        if value > 18446744073709551615 { return n; }
+    }
+    n.good = true;
+    n.value = value as u64;
+    n
+}
+
+fn near(r: &mut Random, n: &Number) -> Vec<u8> uses alloc {
+    let how = below(&mut r,4);
+    let mut v = n.value;
+    if how == 0 { let bit = below(&mut r,8); v = v ^ (1u64 << (bit as u32)); }
+    else if how == 1 { v = v +% 1; }
+    else if how == 2 { if v > 0 { v -= 1; } }
+    else { v = v/2; }
+    let mut out: Vec<u8> = vec_new();
+    if n.hex { put(&mut out,b"0x"); so_text::put_hex(&mut out,v as u128); }
+    else { cg_text::put_num(&mut out,v); }
+    out
+}
+
+// Another token for `t`, or nothing. `names` has the places of the names.
+fn relative(r: &mut Random, s: &Tokens, names: &[u64], t: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let row = change(&t);
+    if row.len() > 0 && chance(&mut r,80) {
+        let k = below(&mut r,parts(&row)-1);
+        return part(&row,32,k+1);
+    }
+    if t.len() > 0 && t.len() < 12 && t[0] >= 48 && t[0] <= 57 {
+        let n = number(&t);
+        if !n.good { return out; }
+        return near(&mut r,&n);
+    }
+    if !is_name(&t) { return out; }
+    // A changed name may have left the list of the first names.
+    let mut known = false;
+    for i in 0usize..names.len() {
+        let from = names[2*(i/2)] as usize;
+        let to = names[2*(i/2)+1] as usize;
+        if same(&s.d[from..to],&t) { known = true; break; }
+    }
+    if !known { return out; }
+    let k = below(&mut r,names.len()/2);
+    put(&mut out,&s.d[names[2*k] as usize..names[2*k+1] as usize]);
+    out
+}
+
+// The text with up to `n` tokens replaced.
+pub fn mutate(r: &mut Random, text: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut s = split(&text);
+    let count = s.at.len()/2;
+    let mut names: Vec<u64> = vec_new();
+    for k in 0usize..count {
+        let from = s.at[2*k];
+        let to = s.at[2*k+1];
+        if is_name(&s.d[from as usize..to as usize]) { push(&mut names,from); push(&mut names,to); }
+    }
+    for i in 0usize..n {
+        let mut tries = 50usize;
+        while tries > 0 && count > 0 {
+            tries -= 1;
+            let k = below(&mut r,count);
+            let t = word(&s,k);
+            let new = relative(&mut r,&s,&names,&t);
+            if new.len() == 0 || same(&new,&t) { continue; }
+            change_token(&mut s,k,&new);
+            break;
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..count { put(&mut out,&s.d[s.at[2*k] as usize..s.at[2*k+1] as usize]); }
+    out
+}

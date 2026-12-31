@@ -1,0 +1,244 @@
+// Successful add_name in kernel.mkt and joint.mkt. Project physical
+// addresses before identifying the two branches. Each vec_push writes at
+// the old length plus its ordinal, each assignment at i plus its subscript.
+// Reservation success has no effect on the vector's contents or length.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+fn locate(s: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn add_name") {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+
+struct Plan {
+    small: bool, strict: bool, leading: usize, width: usize, reserve: usize,
+    yes: usize, no: usize, equal: bool, append: [usize;4], reuse: [usize;4],
+    offset: [usize;4], step: usize,
+}
+
+fn digit(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at != i+1 || s[i] < 48 || s[i] > 57 { return None; }
+    Some((s[i]-48) as usize)
+}
+fn bit(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"1usize") { return Some(1usize); }
+    if matches(&s,&mut p,b"0usize") { return Some(0usize); }
+    None
+}
+fn field(s: &[u8], p: &mut Scan, small: bool) -> Option<usize> {
+    if matches(&s,&mut p,b"start") { return Some(0usize); }
+    if matches(&s,&mut p,b"end") { return Some(1usize); }
+    if matches(&s,&mut p,b"t") { return Some(2usize); }
+    if small && matches(&s,&mut p,b"flag") { return Some(3usize); }
+    None
+}
+fn read(s: &[u8], plan: &mut Plan) -> Option<()> {
+    let start = locate(&s)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(p:&mut Reader,start:usize,end:usize,t:usize") { return None; }
+    let small = matches(&s,&mut p,b",theorem:bool");
+    if !matches(&s,&mut p,b")->Option<()> uses alloc{if p.used") { return None; }
+    let strict = matches(&s,&mut p,b">=");
+    if !strict && !matches(&s,&mut p,b">") { return None; }
+    let k = token(&s,&mut p)?;
+    if p.at != k+6 || s[k] < 49 || s[k] > 57 { return None; }
+    for j in k+1..p.at { if s[j] != 48 { return None; } }
+    if !matches(&s,&mut p,b"{return None;}let i=") { return None; }
+    let width = digit(&s,&mut p)?;
+    if !matches(&s,&mut p,b"*p.used;") { return None; }
+    let mut yes = 0usize;
+    let mut no = 0usize;
+    let mut count = 3usize;
+    if small {
+        count = 4;
+        if !matches(&s,&mut p,b"let flag=if theorem{") { return None; }
+        yes = bit(&s,&mut p)?;
+        if !matches(&s,&mut p,b"}else{") { return None; }
+        no = bit(&s,&mut p)?;
+        if !matches(&s,&mut p,b"};") { return None; }
+    }
+    if !matches(&s,&mut p,b"if i") { return None; }
+    let equal = matches(&s,&mut p,b"==");
+    if !equal && !matches(&s,&mut p,b"!=") { return None; }
+    if !matches(&s,&mut p,b"p.names.len(){if !vec_try_reserve(&mut p.names,") { return None; }
+    let reserve = digit(&s,&mut p)?;
+    if !matches(&s,&mut p,b"){return None;}") { return None; }
+    for j in 0usize..count {
+        if !matches(&s,&mut p,b"vec_push(&mut p.names,") { return None; }
+        let x = field(&s,&mut p,small)?;
+        plan.append[j] = x;
+        if !matches(&s,&mut p,b");") { return None; }
+    }
+    if !matches(&s,&mut p,b"}else{") { return None; }
+    for j in 0usize..count {
+        if !matches(&s,&mut p,b"p.names[i") { return None; }
+        if matches(&s,&mut p,b"+") {
+            let off = digit(&s,&mut p)?;
+            plan.offset[j] = off;
+        }
+        if !matches(&s,&mut p,b"]=") { return None; }
+        let x = field(&s,&mut p,small)?;
+        plan.reuse[j] = x;
+        if !matches(&s,&mut p,b";") { return None; }
+    }
+    if !matches(&s,&mut p,b"}p.used+=") { return None; }
+    let step = digit(&s,&mut p)?;
+    if !matches(&s,&mut p,b";Some(())}") { return None; }
+    plan.small = small;
+    plan.strict = strict;
+    plan.leading = (s[k]-48) as usize;
+    plan.width = width;
+    plan.reserve = reserve;
+    plan.yes = yes;
+    plan.no = no;
+    plan.equal = equal;
+    plan.step = step;
+    Some(())
+}
+
+fn name(small: bool) uses io {
+    if small { print_str("NwSmall"); } else { print_str("NwJoint"); }
+}
+fn plus(base: &[u8], n: usize) uses io {
+    for i in 0usize..n { print_str("(BiS "); }
+    print_bytes(&base);
+    for i in 0usize..n { print_str(")"); }
+}
+fn word(x: usize) uses io {
+    if x == 0 { print_str("a"); }
+    else if x == 1 { print_str("b"); }
+    else if x == 2 { print_str("x"); }
+    else { print_str("flag"); }
+}
+fn state(j: usize) uses io {
+    if j == 0 { print_str("F"); } else { print_str("T"); print_uint(j as u64); }
+}
+// Make all intermediate arrays explicit, in source order. The length
+// of each source sequence was checked separately from stride and reserve.
+fn trace(a: &Plan, append: bool) uses io {
+    let mut count = 3usize;
+    if a.small { count = 4; }
+    print_str("(def "); name(a.small);
+    if append { print_str("Append"); } else { print_str("Reuse"); }
+    print_str(" (-> MsWord MsWord MsWord ");
+    if a.small { print_str("MsWord "); }
+    print_str("BiI RwAddr RwAddr Prop)\n  (fn a MsWord b MsWord x MsWord ");
+    if a.small { print_str("flag MsWord "); }
+    print_str("pos BiI F RwAddr G RwAddr\n    (Pi p Prop (-> (Pi ");
+    for j in 1usize..count { state(j); print_str(" RwAddr "); }
+    print_str("(->");
+    for i in 0usize..count {
+        print_str("\n      (JfPush "); state(i); print_str(" ");
+        if append { plus(b"pos",i); print_str(" "); word(a.append[i]); }
+        else { plus(b"pos",a.offset[i]); print_str(" "); word(a.reuse[i]); }
+        print_str(" ");
+        if i+1 == count { print_str("G"); } else { state(i+1); }
+        print_str(")");
+    }
+    print_str(" p)) p))))\n");
+}
+fn arguments(small: bool) uses io {
+    print_str(" (word b) (word c) x ");
+    if small { print_str("flag "); }
+}
+fn emit(a: &Plan) uses io {
+    print_str("(def "); name(a.small); print_str("Width BiI "); plus(b"BiZ",a.width); print_str(")\n");
+    print_str("(def "); name(a.small); print_str("Reserve BiI "); plus(b"BiZ",a.reserve); print_str(")\n");
+    print_str("(def "); name(a.small); print_str("Gate (-> BiI Prop)\n");
+    print_str("  (fn n BiI (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI cap BiI\n");
+    print_str("    (-> (PdScale Pk"); print_uint(a.leading as u64);
+    print_str(" a) (PdScale a b) (PdScale b c) (PdScale c d) (PdScale d cap)\n");
+    if a.strict { print_str("        (BiLt"); } else { print_str("        (BiLe"); }
+    print_str(" n cap) p)) p))))\n");
+    print_str("(def "); name(a.small); print_str("Guard (-> BiI BiI Prop) ");
+    if a.equal { print_str("BiEq"); } else { print_str("BiNe"); }
+    print_str(")\n");
+    if a.small {
+        print_str("(def NwSmallRole (-> RwAddr Prop MsWord Prop)\n");
+        print_str("  (fn word RwAddr role Prop flag MsWord\n");
+        print_str("    (Or (And role (McWordEq flag (word "); plus(b"BiZ",a.yes);
+        print_str("))) (And (Not role) (McWordEq flag (word "); plus(b"BiZ",a.no);
+        print_str("))))))\n");
+    }
+    trace(&a,true);
+    trace(&a,false);
+    print_str("(def "); name(a.small); print_str(" (-> RwAddr JfAddr RwAddr BiI BiI BiI BiI MsWord ");
+    if a.small { print_str("Prop "); }
+    print_str("RwAddr BiI Prop)\n  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord ");
+    if a.small { print_str("role Prop "); }
+    print_str("G RwAddr next BiI\n    (Pi p Prop (-> ");
+    if a.small { print_str("(Pi flag MsWord "); }
+    print_str("(-> (JfStride at "); name(a.small); print_str("Width) ("); name(a.small);
+    print_str("Gate n)\n      (BiEq next "); plus(b"n",a.step); print_str(")\n");
+    if a.small { print_str("      (NwSmallRole word role flag)\n"); }
+    print_str("      (Or (And ("); name(a.small); print_str("Guard (at n BiZ) len)\n");
+    print_str("               ("); name(a.small); print_str("Append"); arguments(a.small);
+    print_str("len F G))\n          (And (Not ("); name(a.small); print_str("Guard (at n BiZ) len))\n");
+    print_str("               ("); name(a.small); print_str("Reuse"); arguments(a.small);
+    print_str("(at n BiZ) F G))) p)");
+    if a.small { print_str(")"); }
+    print_str(" p))))\n");
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut a = Plan { small: false, strict: false, leading: 0, width: 0, reserve: 0,
+        yes: 0, no: 0, equal: false, append: [0usize;4], reuse: [0usize;4],
+        offset: [0usize;4], step: 0 };
+    if read(&s,&mut a) == None { return 1; }
+    emit(&a);
+    0
+}
+
+#[test]
+fn unique() {
+    assert locate(b"fn add_name() {} fn add_name() {}") == None;
+    assert locate(b"fn x() {fn add_name() {}}") == None;
+    assert locate(b"// fn add_name\nfn add_name() {} \"") == None;
+    assert locate(b"fn add_name() {} }") == None;
+}
+#[test]
+fn operands() {
+    let s = b"start end t flag 4 11 1usize 0usize";
+    let mut p = Scan { at: 0 };
+    assert field(&s,&mut p,false) == Some(0usize);
+    assert field(&s,&mut p,false) == Some(1usize);
+    assert field(&s,&mut p,false) == Some(2usize);
+    assert field(&s,&mut p,false) == None;
+    assert field(&s,&mut p,true) == Some(3usize);
+    assert digit(&s,&mut p) == Some(4usize);
+    assert digit(&s,&mut p) == None;
+    assert bit(&s,&mut p) == Some(1usize);
+    assert bit(&s,&mut p) == Some(0usize);
+}

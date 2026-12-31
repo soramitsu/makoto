@@ -1,0 +1,114 @@
+// One step of a recursive result on a prefix of a list, compared with the
+// state of a loop before it. The laws of prefixes keep their conditions.
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_num::is_int;
+use np_num::lit;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::no_branches;
+use np_rows::settled;
+use np_term::F_SUBRANGE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::subrange;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+pub fn laws(g: &mut Goal, xs: u64, end: u64, t: &mut Terms) uses alloc {
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    let now = subrange(xs,zero,end,&mut t);
+    let last = infix(SUB,end,one,&mut t);
+    let n = seq_len(xs,&mut t);
+    let m = seq_len(now,&mut t);
+    let low = le(zero,end,&mut t);
+    let above = lt(zero,end,&mut t);
+    let high = le(end,n,&mut t);
+    let inside = and(low,high,&mut t);
+    let some = and(above,high,&mut t);
+    let size = eq(m,end,&mut t);
+    let u = seq_get(now,last,&mut t);
+    let v = seq_get(xs,last,&mut t);
+    let cell = eq(u,v,&mut t);
+    let p = subrange(now,zero,last,&mut t);
+    let q = subrange(xs,zero,last,&mut t);
+    let rest = eq(p,q,&mut t);
+    let known = g.hyps.len();
+    push(&mut g.hyps,imp(inside,size,&mut t));
+    push(&mut g.hyps,imp(some,cell,&mut t));
+    push(&mut g.hyps,imp(some,rest,&mut t));
+    // A prefix has only cells of the list, also when its end is cut off.
+    for i in 0usize..known {
+        if i >= 384 { break; }
+        let h = g.hyps[i];
+        if kind(&t,h) != FORALL || kind(&t,arg(&t,h,1)) != INT_C { continue; }
+        let c = np_instances::cell_interval(arg(&t,h,0),arg(&t,h,2),&t);
+        if c.list != xs || c.end != n { continue; }
+        let b = ob_term::binder(b"i",&mut t);
+        let j = var(b,&mut t);
+        let read = seq_get(now,j,&mut t);
+        let lo = lit(c.lo,&mut t);
+        let hi = lit(c.hi,&mut t);
+        let least = le(lo,read,&mut t);
+        let most = le(read,hi,&mut t);
+        let both = and(least,most,&mut t);
+        let before = lt(j,m,&mut t);
+        let tail = imp(before,both,&mut t);
+        let from = le(zero,j,&mut t);
+        let whole = imp(from,tail,&mut t);
+        let ty = leaf(INT_C,&mut t);
+        push(&mut g.hyps,mk3(FORALL,b,ty,whole,&mut t));
+        break;
+    }
+}
+
+pub fn matrices(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !is_op(&t,from.claim,EQ) || binder_count(&from) > 4096 || from.hyps.len() > 384 { return false; }
+    for side in 0usize..2 {
+        let call = arg(&t,from.claim,2-side);
+        let other = arg(&t,from.claim,1+side);
+        if !np_frame_parts::is_spec(call,&t) || count(&t,call) != 2 { continue; }
+        let f = arg(&t,call,0);
+        if ob_unfold::recursive_refusal(&d,f,&mut t) != 0 { continue; }
+        let s = arg(&t,call,1);
+        if applies(&t,s,3) != F_SUBRANGE || !is_int(&t,arg(&t,s,2),0) || np_defs::arity(&d,f) != 1 { continue; }
+        let c = np_defs::param_carrier(&d,f,0);
+        if kind(&t,c) != LIST_C || kind(&t,arg(&t,c,0)) != INT_C { continue; }
+        let outer = outer_table(&from);
+        let body = ob_copy::observed_body(&d.bodies,call,&outer,&mut t);
+        if body == 0 { return false; }
+        let mut g = copy_goal(&from);
+        g.claim = eq(other,body,&mut t);
+        let xs = arg(&t,s,1);
+        let end = arg(&t,s,3);
+        laws(&mut g,xs,end,&mut t);
+        if np_congruence::ordered(&g,&mut t) { return settled(&mut out); }
+        let mut own = no_branches();
+        if np_arithmetic_classes::matrices(&d,&g,false,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+    }
+    false
+}

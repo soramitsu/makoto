@@ -26,7 +26,7 @@ coco_plan() (
     here=$1
     if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
     root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-    seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+    seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
     tmp=$2
     plan=$3
     case $plan in
@@ -34,7 +34,7 @@ coco_plan() (
         bench) set -- bytes decimal mt19937 ;;
         *) exit 2 ;;
     esac
-    sh "$root/selfhost/maintainer/reference-input.sh" "$here/$plan/src/main.mkt" "$tmp/$plan-src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$here/$plan/src/main.mkt" "$tmp/$plan-src" \
         "$@" -- > "$tmp/$plan.input"
     "$seed" < "$tmp/$plan.input" > "$tmp/$plan.c"
     "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
@@ -56,7 +56,7 @@ coco_costs() (
 coco_solver() (
     set -eu
     [ "$#" = 4 ] || exit 2
-    seed=${MAKOTO_SEED:-$1/../../../target/selfhost/makoto-seed}
+    seed=${MAKOTO_SEED:-$1/../../../target/toolchain/makoto-seed}
     mkdir "$2/$3"
     COCO_BUILD_LABEL=$3 sh "$1/coco/solver.sh" "$seed" "$2/$3/learn.so" "$4"
 )

@@ -1,0 +1,466 @@
+// Function boundary contracts. Every declaration of a program is checked
+// before any caller uses one. A case states the result and the final &mut
+// arguments of one call. A model pins the whole executable closure of a
+// function (int_model). Only an exact case or a checked model can supply the
+// result of a call, and no proposition of an assertion is ever looked at.
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use int_heap::V;
+use int_state::Exec;
+use int_state::NOTHING;
+
+// Statements that all cases of a program may execute together, and that the
+// models of one caller may execute together.
+const BUDGET: u64 = 500000000;
+const CALLER_STEPS: u64 = 2000000;
+const CALLS: u64 = 65536;
+const ROWS: u64 = 4096;
+const ROOM: usize = 2000000;
+
+// One row per case: the function, the text, and the end of its input.
+const CASE: usize = 3;
+const ARROW: usize = 4;
+
+pub struct Cases {
+    rows: Vec<u64>,
+    // Open addressing over row numbers plus one.
+    buckets: Vec<u64>,
+    // One bit per function with a checked model.
+    models: Vec<u64>,
+    pub declared: bool,
+    // Empty when every contract holds.
+    pub message: Vec<u8>,
+    pub span: u64,
+}
+
+// States of a caller at its assertions: the site, the number of locals, then
+// the local and its value for each. The values belong to the reader. There
+// are none unless `known`, whether or not a model took part.
+pub struct States { pub rows: Vec<u64>, pub known: bool, pub modeled: bool }
+
+fn eligible(p: &Image, id: u64, f: u64) -> bool uses alloc {
+    if get(&p,f,FUNC_TEST) == 1 { return false; }
+    let params = get(&p,f,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) { if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_GHOST { return false; } }
+    int_normal::pure_closure(&p,id)
+}
+
+// The result and the final &mut arguments of a finished frame, as the
+// elements of one block. Takes the result.
+fn outputs(x: &mut Exec, p: &Image, frame: u64, answer: V) -> V uses alloc {
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),int_state::meta(&x,frame,int_state::CALLEE) as usize);
+    let mut good = int_run::fits(&x.h,&p,answer,get(&p,func,FUNC_RET));
+    let mut out = int_heap::push(&mut x.h,int_heap::plain(int_heap::ARRAY),answer);
+    let params = get(&p,func,FUNC_PARAMS);
+    let locals = get(&p,func,FUNC_LOCALS);
+    let slots = int_state::slots_of(frame);
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let v = V { t: x.h.cells[slots+2*i], d: x.h.cells[slots+2*i+1] };
+        if v.t & 31 == 0 || !int_run::fits(&x.h,&p,v,get(&p,item(&p,locals,i),LOCALDECL_TY)) { good = false; break; }
+        int_heap::retain(&mut x.h,v);
+        out = int_heap::push(&mut x.h,out,v);
+    }
+    if good { return out; }
+    int_heap::release(&mut x.h,out);
+    NOTHING
+}
+
+fn add(out: &mut Vec<u64>, v: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,v);
+}
+
+fn input_types(p: &Image, f: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let locals = get(&p,f,FUNC_LOCALS);
+    for i in 0usize..len(&p,get(&p,f,FUNC_PARAMS)) { add(&mut out,get(&p,item(&p,locals,i),LOCALDECL_TY)); }
+    out
+}
+
+fn output_types(p: &Image, f: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    add(&mut out,get(&p,f,FUNC_RET));
+    let params = get(&p,f,FUNC_PARAMS);
+    let locals = get(&p,f,FUNC_LOCALS);
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_REFMUT { add(&mut out,get(&p,item(&p,locals,i),LOCALDECL_TY)); }
+    }
+    out
+}
+
+// ---- The table --------------------------------------------------------------------------------
+
+fn hash(func: u64, s: &[u8]) -> u64 {
+    let mut h = 14695981039346656037u64 ^ func;
+    for i in 0usize..s.len() { h = (h ^ (s[i] as u64)) *% 1099511628211; }
+    h
+}
+
+fn same(p: &Image, text: u64, size: usize, s: &[u8]) -> bool {
+    let a = p.starts[text as usize];
+    if size != s.len() { return false; }
+    for i in 0usize..size { if p.bytes[a+i] != s[i] { return false; } }
+    true
+}
+
+// The bucket of a case, or the free one where it belongs.
+fn bucket(t: &Cases, p: &Image, func: u64, input: &[u8]) -> usize {
+    let mask = t.buckets.len()-1;
+    let mut k = (hash(func,&input) & (mask as u64)) as usize;
+    while t.buckets[k] != 0 {
+        let r = CASE*((t.buckets[k]-1) as usize);
+        if t.rows[r] == func && same(&p,t.rows[r+1],t.rows[r+2] as usize,&input) { return k; }
+        k = (k+1) & mask;
+    }
+    k
+}
+
+fn arrow(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i+ARROW <= s.len() {
+        if s[i] == 32 && s[i+1] == 61 && s[i+2] == 62 && s[i+3] == 32 { return i; }
+        i += 1;
+    }
+    s.len()
+}
+
+fn number(out: &mut Vec<u8>, n: usize) uses alloc { int_heap::put_word(&mut out,n as u64); }
+
+fn refuse(t: &mut Cases, p: &Image, f: u64, before: &[u8], after: &[u8]) uses alloc {
+    t.span = get(&p,f,FUNC_SPAN);
+    put(&mut t.message,&before);
+    int_state::item_name(&p,f,&mut t.message);
+    put(&mut t.message,&after);
+}
+
+fn refuse_case(t: &mut Cases, p: &Image, f: u64, i: usize, reason: &[u8]) uses alloc {
+    let mut before: Vec<u8> = vec_new();
+    put(&mut before,b"contract case ");
+    number(&mut before,i+1);
+    put(&mut before,b" of ");
+    let mut after: Vec<u8> = vec_new();
+    put(&mut after,b" ");
+    put(&mut after,&reason);
+    refuse(&mut t,&p,f,&before,&after);
+}
+
+// Compare a pinned model with the function. The text is `model:` and a pin.
+fn model(t: &mut Cases, p: &Image, id: u64, f: u64, pin: &[u8]) -> bool uses alloc {
+    let digest = match int_model::digest(&p,id) { Some(d) => d, None => {
+        refuse(&mut t,&p,f,b"unsupported contract model for ",b"");
+        return false;
+    } };
+    let mut stated: Vec<u8> = vec_new();
+    put(&mut stated,b"sha256:");
+    put(&mut stated,&digest);
+    if std::byte_index::compare(&stated,&pin) == 0 {
+        int_heap::grow(&mut t.models,(id/64) as usize+1);
+        t.models[(id/64) as usize] = t.models[(id/64) as usize] | (1u64 << ((id%64) as u32));
+        return true;
+    }
+    let mut after: Vec<u8> = vec_new();
+    put(&mut after,b": expected ");
+    put(&mut after,&pin);
+    put(&mut after,b", computed ");
+    put(&mut after,&stated);
+    refuse(&mut t,&p,f,b"contract model mismatch for ",&after);
+    false
+}
+
+// Evaluate one case. The answer tells which part of it is wrong.
+fn evaluate(x: &mut Exec, p: &Image, id: u64, types: &[u64], input: &[u8], expected: &[u8], budget: &mut u64) -> u64 uses alloc, io {
+    let args = int_cases::decode(&mut x.h,&p,&types,&input);
+    if args.t == int_heap::EMPTY { return 1; }
+    int_state::reset(&mut x);
+    x.max_steps = if budget < int_normal::MAX_STEPS { budget } else { int_normal::MAX_STEPS };
+    let mut cells: Vec<u64> = vec_new();
+    for i in 0usize..types.len() {
+        let v = int_heap::at(&x.h,args.d,i);
+        add(&mut cells,v.t);
+        add(&mut cells,v.d);
+    }
+    let nothing: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id,&cells,&nothing,&mut message);
+    int_heap::release(&mut x.h,args);
+    if frame == 0 || !int_exec::run(&mut x,&p,frame) { return 2; }
+    budget = budget-x.steps;
+    let answer = x.returned;
+    int_heap::retain(&mut x.h,answer);
+    let all = outputs(&mut x,&p,frame,answer);
+    if all.t == 0 || x.conformance.len() > 0 || x.dropped > 0 { return 2; }
+    let mut text: Vec<u8> = vec_new();
+    let written = int_cases::encode(&mut x.h,all,&mut text);
+    int_heap::release(&mut x.h,all);
+    if !written || std::byte_index::compare(&text,&expected) != 0 { return 3; }
+    0
+}
+
+// Check the contracts of every function, used or not. Sets the bounds of
+// proofs in `x`.
+pub fn check(x: &mut Exec, p: &Image) -> Cases uses alloc, io {
+    int_normal::bounds(&mut x,int_normal::MAX_STEPS,int_normal::MAX_SPEC_STEPS);
+    let mut t = Cases { rows: vec_new(), buckets: vec_new(), models: vec_new(), declared: false, message: vec_new(), span: 0 };
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let mut total = 0usize;
+    for k in 0usize..len(&p,fns) { total += len(&p,get(&p,item(&p,fns,k),FUNC_CONTRACT_CASES)); }
+    if total == 0 { return t; }
+    let mut size = 16usize;
+    while size < 2*total { size = 2*size; }
+    int_heap::grow(&mut t.buckets,size);
+    let mut budget = BUDGET;
+    for k in 0usize..len(&p,fns) {
+        let f = item(&p,fns,k);
+        let cases = get(&p,f,FUNC_CONTRACT_CASES);
+        let n = len(&p,cases);
+        if n == 0 { continue; }
+        t.declared = true;
+        let id = k as u64;
+        if !eligible(&p,id,f) { refuse(&mut t,&p,f,b"unsupported function for contract cases: ",b""); return t; }
+        if n == 1 {
+            let text = item(&p,cases,0) as usize;
+            let a = p.starts[text];
+            let b = p.starts[text+1];
+            if b-a >= 6 && std::byte_index::compare(&p.bytes[a..a+6],b"model:") == 0 {
+                if !model(&mut t,&p,id,f,&p.bytes[a+6..b]) { return t; }
+                continue;
+            }
+        }
+        let types = input_types(&p,f);
+        for i in 0usize..n {
+            let text = item(&p,cases,i);
+            let a = p.starts[text as usize];
+            let b = p.starts[(text as usize)+1];
+            let split = arrow(&p.bytes[a..b]);
+            if a+split == b {
+                refuse_case(&mut t,&p,f,i,b"requires an input tuple, ` => ` and a result tuple");
+                return t;
+            }
+            let place = bucket(&t,&p,id,&p.bytes[a..a+split]);
+            let repeated = t.buckets[place] != 0;
+            let mut wrong = 0u64;
+            if !repeated { wrong = evaluate(&mut x,&p,id,&types,&p.bytes[a..a+split],&p.bytes[a+split+ARROW..b],&mut budget); }
+            if wrong == 1 { refuse_case(&mut t,&p,f,i,b"has a malformed or noncanonical input tuple"); return t; }
+            if repeated { refuse_case(&mut t,&p,f,i,b"repeats an input tuple"); return t; }
+            if wrong == 2 { refuse_case(&mut t,&p,f,i,b"could not be evaluated within the permitted types and limits"); return t; }
+            if wrong == 3 { refuse_case(&mut t,&p,f,i,b"does not match the computed result and mutable outputs"); return t; }
+            let row = (t.rows.len()/CASE) as u64;
+            add(&mut t.rows,id);
+            add(&mut t.rows,text);
+            add(&mut t.rows,split as u64);
+            t.buckets[place] = row+1;
+        }
+    }
+    t
+}
+
+// ---- Projection onto a caller -----------------------------------------------------------------
+
+// Count the parts of a value against the room, every occurrence each time.
+fn charge(x: &Exec, v: V, room: &mut usize) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    add(&mut todo,v.t);
+    add(&mut todo,v.d);
+    let mut n = 2usize;
+    while n > 0 {
+        n -= 2;
+        let d = vec_remove(&mut todo,n+1);
+        let one = V { t: vec_remove(&mut todo,n), d: d };
+        if room == 0 { return false; }
+        room = room-1;
+        let k = one.t & 31;
+        if k != int_heap::SOME && k != int_heap::ARRAY && k != int_heap::STRUCT && k != int_heap::VARIANT { continue; }
+        let size = int_heap::len(&x.h,one.d);
+        if size > room { return false; }
+        for i in 0usize..size {
+            let part = int_heap::at(&x.h,one.d,i);
+            add(&mut todo,part.t);
+            add(&mut todo,part.d);
+        }
+        n += 2*size;
+    }
+    true
+}
+
+// Record the requested locals at an assertion. `wanted` has rows of a site,
+// a number of locals and the locals.
+fn observe(x: &mut Exec, p: &Image, wanted: &[u64], out: &mut States, seen: &mut Vec<u64>, room: &mut usize) -> bool uses alloc {
+    let site = get(&p,x.pause,STMT_SITE);
+    let mut k = 0usize;
+    let mut row = 0usize;
+    while k < wanted.len() && wanted[k] != site { k += 2+(wanted[k+1] as usize); row += 1; }
+    if k >= wanted.len() { return true; }
+    int_heap::grow(&mut seen,row+1);
+    let n = wanted[k+1] as usize;
+    for i in 0usize..n {
+        let v = int_state::slot_value(&x,wanted[k+2+i]);
+        if v.t & 31 == 0 || !charge(&x,v,&mut room) { return false; }
+    }
+    if seen[row] >= ROWS { return false; }
+    seen[row] = seen[row]+1;
+    add(&mut out.rows,site);
+    add(&mut out.rows,n as u64);
+    for i in 0usize..n {
+        let v = int_state::slot_value(&x,wanted[k+2+i]);
+        int_heap::retain(&mut x.h,v);
+        add(&mut out.rows,wanted[k+2+i]);
+        add(&mut out.rows,v.t);
+        add(&mut out.rows,v.d);
+    }
+    true
+}
+
+fn forget_frame(x: &mut Exec, frame: u64) uses alloc { int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame }); }
+
+fn finish(x: &mut Exec, p: &Image, frame: u64, answer: V) -> bool uses alloc {
+    if int_exec::complete(&mut x,&p,frame,answer) { return true; }
+    forget_frame(&mut x,frame);
+    false
+}
+
+// Answer a call from the model of its function: run it on this exact state.
+fn from_model(x: &mut Exec, p: &Image, frame: u64, s: u64, budget: &mut u64) -> bool uses alloc, io {
+    let steps = x.steps;
+    x.steps = 0;
+    x.max_steps = if budget < int_normal::MAX_STEPS { budget } else { int_normal::MAX_STEPS };
+    x.depth = 0;
+    if !int_exec::push_frame(&mut x,&p,frame,s,true) || int_exec::run_frames(&mut x,&p) != int_exec::ANSWERED { return false; }
+    budget = budget-x.steps;
+    x.steps = steps;
+    x.max_steps = CALLER_STEPS;
+    x.depth = 1;
+    let answer = x.returned;
+    int_heap::retain(&mut x.h,answer);
+    let all = outputs(&mut x,&p,frame,answer);
+    if all.t == 0 { forget_frame(&mut x,frame); return false; }
+    int_heap::release(&mut x.h,all);
+    x.returned = NOTHING;
+    finish(&mut x,&p,frame,answer)
+}
+
+// Answer a call from the case with exactly these arguments.
+fn from_case(x: &mut Exec, p: &Image, t: &Cases, frame: u64, id: u64) -> bool uses alloc {
+    if t.buckets.len() == 0 { forget_frame(&mut x,frame); return false; }
+    let f = item(&p,get(&p,p.root,PROGRAM_FNS),id as usize);
+    let params = get(&p,f,FUNC_PARAMS);
+    let slots = int_state::slots_of(frame);
+    let mut args = int_heap::plain(int_heap::ARRAY);
+    for i in 0usize..len(&p,params) {
+        let v = V { t: x.h.cells[slots+2*i], d: x.h.cells[slots+2*i+1] };
+        int_heap::retain(&mut x.h,v);
+        args = int_heap::push(&mut x.h,args,v);
+    }
+    let mut input: Vec<u8> = vec_new();
+    let written = int_cases::encode(&mut x.h,args,&mut input);
+    int_heap::release(&mut x.h,args);
+    let mut place = 0usize;
+    if written { place = bucket(&t,&p,id,&input); }
+    if !written || t.buckets[place] == 0 { forget_frame(&mut x,frame); return false; }
+    let r = CASE*((t.buckets[place]-1) as usize);
+    let text = t.rows[r+1] as usize;
+    let types = output_types(&p,f);
+    let all = int_cases::decode(&mut x.h,&p,&types,&p.bytes[p.starts[text]+input.len()+ARROW..p.starts[text+1]]);
+    if all.t == int_heap::EMPTY { forget_frame(&mut x,frame); return false; }
+    let mut next = 1usize;
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let v = int_heap::at(&x.h,all.d,next);
+        next += 1;
+        int_heap::retain(&mut x.h,v);
+        int_state::put_slot(&mut x,frame,i,v);
+    }
+    let answer = int_heap::at(&x.h,all.d,0);
+    int_heap::retain(&mut x.h,answer);
+    int_heap::release(&mut x.h,all);
+    finish(&mut x,&p,frame,answer)
+}
+
+// Run a closed test on the checked contracts alone and collect its states at
+// the wanted assertions. They stay unknown when a call has no matching
+// contract, when a bound is met or when no call takes place. A stuck prefix
+// never counts as unreachable code.
+pub fn project(x: &mut Exec, p: &Image, t: &Cases, caller: u64, wanted: &[u64]) -> States uses alloc, io {
+    let mut sites: Vec<u64> = vec_new();
+    let mut out = States { rows: vec_new(), known: false, modeled: false };
+    if !t.declared || t.message.len() > 0 || !int_normal::closed_assertions(&p,caller,&mut sites) { return out; }
+    int_normal::bounds(&mut x,CALLER_STEPS,int_normal::MAX_SPEC_STEPS);
+    int_state::reset(&mut x);
+    out.known = collect(&mut x,&p,&t,caller,&wanted,&mut out);
+    if out.known { return out; }
+    release(&mut x,&out);
+    int_heap::drain(&mut out.rows);
+    // The frames of an interrupted model run belong to the entry task, so
+    // that the next reset releases them.
+    let me = int_sched::find(&x.s,x.s.current);
+    let top = x.frame;
+    if me != int_sched::MISSING && top != 0 { x.s.tasks[me+int_sched::FRAME] = top; }
+    out
+}
+
+pub fn release(x: &mut Exec, s: &States) uses alloc {
+    let mut k = 0usize;
+    while k < s.rows.len() {
+        let n = s.rows[k+1] as usize;
+        k += 2;
+        for i in 0usize..n { int_heap::release(&mut x.h,V { t: s.rows[k+3*i+1], d: s.rows[k+3*i+2] }); }
+        k += 3*n;
+    }
+}
+
+fn collect(x: &mut Exec, p: &Image, t: &Cases, caller: u64, wanted: &[u64], out: &mut States) -> bool uses alloc, io {
+    let mut seen: Vec<u64> = vec_new();
+    let mut room = ROOM;
+    let mut budget = BUDGET;
+    let mut calls = 0u64;
+    let nothing: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,caller,&nothing,&nothing,&mut message);
+    if frame == 0 || !int_exec::begin(&mut x,&p,frame) { return false; }
+    while true {
+        x.watch = frame;
+        let how = int_exec::run_frames(&mut x,&p);
+        if how == int_exec::RETURNS { return calls > 0 && x.returned.t & 31 == int_heap::UNIT; }
+        if how != int_exec::PAUSED { return false; }
+        let s = x.pause;
+        let kind = get(&p,s,STMT_KIND);
+        if tag(&p,kind) == STMTKIND_GHOST {
+            if !observe(&mut x,&p,&wanted,&mut out,&mut seen,&mut room) { return false; }
+            continue;
+        }
+        let a = payload(&p,kind);
+        if len(&p,get(&p,a,STMTCALL_GHOST_ARGS)) > 0 || calls >= CALLS { return false; }
+        let id = payload(&p,get(&p,a,STMTCALL_CALLEE));
+        let callee = int_exec::callee_frame(&mut x,&p,s);
+        if callee == 0 { return false; }
+        if id/64 < t.models.len() as u64 && (t.models[(id/64) as usize] >> ((id%64) as u32)) & 1 == 1 {
+            out.modeled = true;
+            if !from_model(&mut x,&p,callee,s,&mut budget) { return false; }
+        }
+        else if !from_case(&mut x,&p,&t,callee,id) { return false; }
+        calls += 1;
+    }
+    false
+}

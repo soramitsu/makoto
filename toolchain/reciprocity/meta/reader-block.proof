@@ -1,0 +1,81 @@
+
+; A branch chooses the same operation for each field. On a push the
+; current end follows the field address. On assignment it is fixed.
+(type NwVCell (-> RwAddr BiI MsWord RwAddr Prop))
+(def NwVExtend NwVCell
+  (fn F RwAddr i BiI x MsWord G RwAddr (NwVWrite F i i x G (BiS i))))
+(def NwVReplace (-> BiI NwVCell)
+  (fn len BiI F RwAddr i BiI x MsWord G RwAddr (And (BiLt i len) (NwVWrite F len i x G len))))
+(def NwVCellOk (-> NwVCell Prop)
+  (fn op NwVCell (Pi F RwAddr i BiI x MsWord G RwAddr (-> (op F i x G) (JfPush F i x G)))))
+(thm NwVSet
+  (Pi len BiI (NwVCellOk (NwVReplace len)))
+  (fn len BiI F RwAddr i BiI x MsWord G RwAddr op (NwVReplace len F i x G)
+    (op (JfPush F i x G) (NwVAssign F len i x G))))
+(type NwVOps (-> NwVCell BiI Prop))
+(def NwVThree (-> RwAddr MsWord MsWord MsWord RwAddr NwVOps)
+  (fn F RwAddr a MsWord b MsWord x MsWord G RwAddr op NwVCell i BiI
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr
+      (-> (op F i a H) (op H (BiS i) b I) (op I (BiS (BiS i)) x G) p)) p))))
+(def NwVFour (-> RwAddr MsWord MsWord MsWord MsWord RwAddr NwVOps)
+  (fn F RwAddr a MsWord b MsWord x MsWord flag MsWord G RwAddr op NwVCell i BiI
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr J RwAddr
+      (-> (op F i a H) (op H (BiS i) b I) (op I (BiS (BiS i)) x J)
+          (op J (BiS (BiS (BiS i))) flag G) p)) p))))
+(def NwVBlock (-> NwVOps Prop)
+  (fn fields NwVOps
+    (Pi op NwVCell i BiI (-> (NwVCellOk op) (fields op i) (fields JfPush i)))))
+(thm NwVTriple
+  (Pi F RwAddr a MsWord b MsWord x MsWord G RwAddr (NwVBlock (NwVThree F a b x G)))
+  (fn F RwAddr a MsWord b MsWord x MsWord G RwAddr op NwVCell i BiI
+      ok (NwVCellOk op) run (NwVThree F a b x G op i) p Prop
+      give (Pi H RwAddr I RwAddr (-> (JfPush F i a H) (JfPush H (BiS i) b I)
+            (JfPush I (BiS (BiS i)) x G) p))
+    (run p (fn H RwAddr I RwAddr first (op F i a H) last (op H (BiS i) b I)
+               value (op I (BiS (BiS i)) x G)
+      (give H I (ok F i a H first) (ok H (BiS i) b I last) (ok I (BiS (BiS i)) x G value))))))
+(thm NwVQuad
+  (Pi F RwAddr a MsWord b MsWord x MsWord flag MsWord G RwAddr (NwVBlock (NwVFour F a b x flag G)))
+  (fn F RwAddr a MsWord b MsWord x MsWord flag MsWord G RwAddr op NwVCell i BiI
+      ok (NwVCellOk op) run (NwVFour F a b x flag G op i) p Prop
+      give (Pi H RwAddr I RwAddr J RwAddr (-> (JfPush F i a H) (JfPush H (BiS i) b I)
+            (JfPush I (BiS (BiS i)) x J) (JfPush J (BiS (BiS (BiS i))) flag G) p))
+    (run p (fn H RwAddr I RwAddr J RwAddr first (op F i a H) last (op H (BiS i) b I)
+               value (op I (BiS (BiS i)) x J) bit (op J (BiS (BiS (BiS i))) flag G)
+      (give H I J (ok F i a H first) (ok H (BiS i) b I last) (ok I (BiS (BiS i)) x J value)
+        (ok J (BiS (BiS (BiS i))) flag G bit))))))
+
+
+; Each append ends at the successor of its last field. Overwrites
+; finish at the input length. Neither branch assumes a length law
+; for a complete row or any preservation outside the finite buffer.
+(def NwVBranch (-> NwVOps BiI BiI BiI BiI Prop)
+  (fn fields NwVOps pos BiI len BiI stop BiI after BiI
+    (Or (And (BiEq pos len) (And (fields NwVExtend len) (BiEq stop after)))
+        (And (BiNe pos len) (And (fields (NwVReplace len) pos) (BiEq after len))))))
+(thm NwVBranchOk
+  (-> BiInj (Pi fields NwVOps pos BiI len BiI stop BiI after BiI w BiI
+    (-> (NwVBlock fields) (PdPlus len w stop) (NwVBranch fields pos len stop after)
+        (And (NwChoice pos len (fields JfPush)) (NvLength (BiEq pos len) len w after)))))
+  (fn inj BiInj fields NwVOps pos BiI len BiI stop BiI after BiI w BiI
+      block (NwVBlock fields) width (PdPlus len w stop) raw (NwVBranch fields pos len stop after)
+    (let guard (BiEq pos len) (let no (BiNe pos len)
+    (let yes (And guard (fields JfPush len)) (let reuse (And no (fields JfPush pos))
+    (let chosen (Or yes reuse) (let large (-> guard (PdPlus len w after))
+    (let same (-> no (BiEq after len)) (let size (And large same)
+    (let out (And chosen size)
+      (raw out
+        (fn push (And guard (And (fields NwVExtend len) (BiEq stop after)))
+          (push out (fn eq guard step (And (fields NwVExtend len) (BiEq stop after))
+            (step out (fn run (fields NwVExtend len) end (BiEq stop after)
+              (pair chosen size
+                (inl yes reuse (pair guard (fields JfPush len) eq (block NwVExtend len (NwVPush inj) run)))
+                (pair large same (fn hit guard (end (PdPlus len w) width))
+                  (fn miss no (miss eq (BiEq after len))))))))))
+        (fn assign (And no (And (fields (NwVReplace len) pos) (BiEq after len)))
+          (assign out (fn ne no step (And (fields (NwVReplace len) pos) (BiEq after len))
+            (step out (fn run (fields (NwVReplace len) pos) end (BiEq after len)
+              (pair chosen size
+                (inr yes reuse (pair no (fields JfPush pos) ne (block (NwVReplace len) pos (NwVSet len) run)))
+                (pair large same (fn hit guard (ne hit (PdPlus len w after))) (fn miss no end))))))))))))))))))))
+

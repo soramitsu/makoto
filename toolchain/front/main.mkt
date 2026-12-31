@@ -1,0 +1,162 @@
+// makotoc: check a package with the front end and print its Core program.
+//   makotoc emit-core [--message-format human|json] [--std DIRECTORY] [PACKAGE]
+// The canonical JSON of the Core program goes to standard output when every
+// package of the graph passes. Nothing is proved here: `kamotsu check` does
+// that with the same Core. --std reads the standard library from a directory
+// instead of the files that the program carries.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use src_object::Object;
+use std::file_args::path_argument;
+
+const MAKOTOC: [u8; 7] = b"Makotoc";
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+struct Options { json: bool, std: Vec<u8>, root: Vec<u8> }
+
+// Read the arguments. None when they are not as the usage says.
+fn options(o: &mut Options) -> Option<()> uses alloc, env {
+    let command = path_argument(1)?;
+    if !is(&command, b"emit-core") { return None; }
+    let mut last = [0u8; 1];
+    let mut i = 2usize;
+    while os_arg(i, &mut last) != -2 {
+        let word = path_argument(i)?;
+        i += 1;
+        if is(&word, b"--message-format") {
+            let form = path_argument(i)?;
+            i += 1;
+            if is(&form, b"json") { o.json = true; } else if !is(&form, b"human") { return None; }
+        } else if is(&word, b"--std") {
+            let place = path_argument(i)?;
+            i += 1;
+            if o.std.len() > 0 { return None; }
+            put(&mut o.std, &place);
+        } else {
+            if o.root.len() > 0 || word[0] == 45 { return None; }
+            put(&mut o.root, &word);
+        }
+    }
+    if o.root.len() == 0 { put(&mut o.root, b"."); }
+    Some(())
+}
+
+// The files of the standard library under the names of rc_archive.
+fn library(from: &[u8], problem: &mut Vec<u8>) -> Object uses alloc, env, fs {
+    if from.len() == 0 { return rc_archive::load(&mut problem); }
+    let mut out = src_object::empty();
+    let found = src_object::read_tree(&from, &mut problem);
+    let mut i = 0usize;
+    while i < src_object::files(&found) {
+        let name = src_object::name(&found, i);
+        let data = src_object::contents(&found, i);
+        let path = src_object::below(b"std", &name);
+        src_object::add(&mut out, &path, &data, false);
+        i += 1;
+    }
+    out
+}
+
+fn refuse(r: &mut Reporter, words: &[u8]) -> bool uses alloc, io { cmd_report::refuse(&mut r, b"K0003", &words); false }
+
+// Check one package of the graph, and print its program if it is the last.
+// `findings` counts what the strict packages before it did wrong. They do not
+// stop the graph, so that one run shows all of them, and their files have
+// paths that name the package. So have those of an error that follows.
+fn package(r: &mut Reporter, t: &Loaded, name: &[u8], carried: &Object, needed: &List, last: bool, findings: &mut [usize]) -> Option<bool> uses alloc, io {
+    let n = src_graph::node(&t.g, &name);
+    let problem = cmd_generate::check_node(&t, n, &name);
+    if problem.len() > 0 { return Some(refuse(&mut r, &problem)); }
+    let mut e = fr_state::env(fr_package::language_02(&t.g, n))?;
+    let mut list = diag::diagnostics();
+    let mut kept = fr_package::kept();
+    let good = fr_package::check_kept(&t.g, n, &carried, &needed, &mut e, &mut list, &mut kept);
+    if !good {
+        if findings[0] == 0 { cmd_report::diagnostics(&mut r, &list, &e.src); return Some(false); }
+        let files = fr_strict::logical(&t.g, &name, &e.src);
+        cmd_report::diagnostics(&mut r, &list, &files);
+        return Some(false);
+    }
+    if cert_value::is_true(&t.g.d, cmd_graph::of_manifest(&t, n, b"strict_dependencies")) {
+        let mut own = diag::diagnostics();
+        let count = fr_strict::check(&t.g, n, cmd_graph::pin(&t, &name) != NONE, &mut e, &mut own);
+        if count > 0 {
+            findings[0] += count;
+            let files = fr_strict::logical(&t.g, &name, &e.src);
+            cmd_report::diagnostics(&mut r, &own, &files);
+        }
+    }
+    if !last { return Some(true); }
+    if findings[0] > 0 { return Some(false); }
+    let json = fr_program::core_json(&e)?;
+    let digest = image::core_digest(&json)?;
+    let version = cmd_graph::version(&t, n);
+    let mut records = cert_value::new();
+    let files = fr_package::certified(&t.g, n, &needed, &kept, &mut records);
+    let mut told = fill(b"{} {} (", &name, &version, b"");
+    let rows = cert_value::children(&records, files);
+    cert_text::number(&mut told, rows.len() as u64);
+    let words = fill(b"front end checked {} source files; Core sha256:{})", &told, &digest, b"");
+    cmd_report::status(&r, &MAKOTOC, &words);
+    print_bytes(&json);
+    print_bytes(b"\n");
+    Some(true)
+}
+
+fn run(r: &mut Reporter, o: &Options) -> Option<bool> uses alloc, env, fs, io, time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = library(&o.std, &mut problem);
+    if problem.len() > 0 { return Some(refuse(&mut r, &problem)); }
+    let mut t = cmd_graph::loaded();
+    let mut asked = cert_value::new();
+    let none = cert_value::array(&mut asked);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&o.root, &asked, none, &mut t, &mut list, &mut files);
+    cmd_report::diagnostics(&mut r, &list, &files);
+    if !known { return Some(false); }
+    let needed = cmd_needs::carried_modules(&t.g, &carried);
+    // Dependencies come before the packages that use them.
+    let mut findings = [0usize; 1];
+    let mut c = first(&t.g.d, t.g.order);
+    while c != NONE {
+        let name = text(&t.g.d, c);
+        c = next(&t.g.d, c);
+        let good = package(&mut r, &t, &name, &carried, &needed, c == NONE, &mut findings)?;
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+fn leave(status: i32) uses env, io { let _never = host_calls::sys_exit(status); }
+
+fn finished(r: &mut Reporter, o: &Options) -> bool uses alloc, env, fs, io, time {
+    match run(&mut r, &o) {
+        Some(good) => good,
+        None => refuse(&mut r, b"the front end ran out of memory"),
+    }
+}
+
+fn main() uses alloc, env, fs, io, time {
+    let mut o = Options { json: false, std: vec_new(), root: vec_new() };
+    let known = match options(&mut o) { Some(_) => true, None => false, };
+    if !known {
+        eprint_bytes(b"usage: makotoc emit-core [--message-format human|json] [--std DIRECTORY] [PACKAGE]\n");
+        leave(2);
+        return;
+    }
+    let mut r = cmd_report::reporter(o.json, false);
+    let done = finished(&mut r, &o);
+    if !done {
+        cmd_report::status(&r, &MAKOTOC, b"the package did not pass the checks");
+        leave(1);
+    }
+}

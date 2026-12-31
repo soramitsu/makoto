@@ -1,0 +1,142 @@
+// The observation text of every shape that a value can have.
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::boolean;
+use int_heap::plain;
+use int_heap::push;
+use int_heap::wrap_one;
+use core_ids::INTTY_I8;
+use core_ids::INTTY_I128;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U8;
+
+fn shows(h: &mut Heap, v: V, want: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    th_text::render(&mut h,v,&mut out);
+    std::byte_index::compare(&out,&want) == 0
+}
+
+fn empty(kind: u64) -> V { V { t: kind, d: 0 } }
+fn byte(n: u64) -> V { int_heap::number(INTTY_U8,n) }
+
+#[test]
+fn plain_values() uses alloc {
+    let mut h = int_heap::heap();
+    assert shows(&mut h,plain(int_heap::UNIT),b"()");
+    assert shows(&mut h,boolean(true),b"true");
+    assert shows(&mut h,boolean(false),b"false");
+    assert shows(&mut h,plain(int_heap::NONE),b"None");
+    assert shows(&mut h,plain(int_heap::MUTEX),b"<mutex>");
+    assert shows(&mut h,plain(int_heap::ATOMIC),b"<atomic>");
+    assert shows(&mut h,plain(int_heap::TASK),b"<task>");
+    let two = V { t: int_heap::ENUM, d: 2 };
+    assert shows(&mut h,two,b"v2");
+}
+
+#[test]
+fn integers_at_the_ends_of_their_types() uses alloc {
+    let mut h = int_heap::heap();
+    let small = int_heap::integer(&mut h,INTTY_I8,-128);
+    assert shows(&mut h,small,b"-128");
+    let zero = int_heap::integer(&mut h,INTTY_I128,0);
+    assert shows(&mut h,zero,b"0");
+    let word = int_heap::integer(&mut h,INTTY_U128,18446744073709551615);
+    assert shows(&mut h,word,b"18446744073709551615");
+    let more = int_heap::integer(&mut h,INTTY_U128,18446744073709551616);
+    assert shows(&mut h,more,b"18446744073709551616");
+    let top = int_heap::from_magnitude(&mut h,INTTY_U128,false,340282366920938463463374607431768211455);
+    assert shows(&mut h,top,b"340282366920938463463374607431768211455");
+    let low = int_heap::from_magnitude(&mut h,INTTY_I128,true,170141183460469231731687303715884105728);
+    assert shows(&mut h,low,b"-170141183460469231731687303715884105728");
+    let high = int_heap::from_magnitude(&mut h,INTTY_I128,false,170141183460469231731687303715884105727);
+    assert shows(&mut h,high,b"170141183460469231731687303715884105727");
+}
+
+#[test]
+fn big_integers() uses alloc {
+    let mut h = int_heap::heap();
+    let digits = b"-123456789012345678901234567890123456789012345678901234567890";
+    let read = int_heap::parse(&mut h,int_heap::BIGINT,&digits);
+    let v = match read { Some(v) => v, None => plain(int_heap::UNIT), };
+    assert shows(&mut h,v,&digits);
+    let power = b"115792089237316195423570985008687907853269984665640564039457584007913129639936";
+    let again = int_heap::parse(&mut h,int_heap::BIGUINT,&power);
+    let w = match again { Some(v) => v, None => plain(int_heap::UNIT), };
+    assert shows(&mut h,w,&power);
+}
+
+// The value of the original's own test.
+#[test]
+fn a_sequence_of_every_kind() uses alloc {
+    let mut h = int_heap::heap();
+    let mut v = empty(int_heap::ARRAY);
+    let n = int_heap::integer(&mut h,INTTY_I8,-3);
+    v = push(&mut h,v,n);
+    let some = wrap_one(&mut h,int_heap::SOME,boolean(true));
+    v = push(&mut h,v,some);
+    v = push(&mut h,v,plain(int_heap::NONE));
+    v = push(&mut h,v,plain(int_heap::UNIT));
+    v = push(&mut h,v,V { t: int_heap::ENUM, d: 2 });
+    assert shows(&mut h,v,b"[-3,Some(true),None,(),v2]");
+}
+
+#[test]
+fn empty_and_nested_parts() uses alloc {
+    let mut h = int_heap::heap();
+    assert shows(&mut h,empty(int_heap::ARRAY),b"[]");
+    assert shows(&mut h,empty(int_heap::VECTOR),b"[]");
+    assert shows(&mut h,empty(int_heap::STRUCT),b"{}");
+    let inner = wrap_one(&mut h,int_heap::SOME,plain(int_heap::NONE));
+    let outer = wrap_one(&mut h,int_heap::SOME,inner);
+    assert shows(&mut h,outer,b"Some(Some(None))");
+    let mut row = push(&mut h,empty(int_heap::VECTOR),byte(1));
+    row = push(&mut h,row,byte(2));
+    let mut all = push(&mut h,empty(int_heap::VECTOR),row);
+    all = push(&mut h,all,empty(int_heap::VECTOR));
+    let mut whole = push(&mut h,empty(int_heap::STRUCT),all);
+    whole = push(&mut h,whole,boolean(false));
+    assert shows(&mut h,whole,b"{[[1,2],[]],false}");
+}
+
+#[test]
+fn a_payload_follows_its_variant() uses alloc {
+    let mut h = int_heap::heap();
+    let mut v = push(&mut h,empty(int_heap::VARIANT),byte(7));
+    v = push(&mut h,v,plain(int_heap::UNIT));
+    h.cells[(v.d as usize)+int_heap::EXTRA] = 3;
+    assert shows(&mut h,v,b"v3(7,())");
+}
+
+#[test]
+fn owners_show_their_content() uses alloc {
+    let mut h = int_heap::heap();
+    let a = wrap_one(&mut h,int_heap::BOXED,byte(9));
+    assert shows(&mut h,a,b"9");
+    let b = wrap_one(&mut h,int_heap::SHARED,plain(int_heap::MUTEX));
+    let c = wrap_one(&mut h,int_heap::SOME,b);
+    assert shows(&mut h,c,b"Some(<mutex>)");
+}
+
+// A list {n,Some({n-1,...})} longer than any stack of calls.
+#[test]
+fn a_long_list() uses alloc {
+    let mut h = int_heap::heap();
+    let mut rest = plain(int_heap::NONE);
+    for i in 0usize..100000 {
+        let mut node = push(&mut h,empty(int_heap::STRUCT),byte(0));
+        node = push(&mut h,node,rest);
+        let owner = wrap_one(&mut h,int_heap::BOXED,node);
+        rest = wrap_one(&mut h,int_heap::SOME,owner);
+    }
+    let mut out: Vec<u8> = vec_new();
+    th_text::render(&mut h,rest,&mut out);
+    // Some({0, and }) around each link, and the last None.
+    assert out.len() == 100000*10+4;
+}
+
+#[test]
+fn bytes_as_digits() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    th_text::put_hex(b"\0\x7f\xff",&mut out);
+    assert std::byte_index::compare(&out,b"007fff") == 0;
+}

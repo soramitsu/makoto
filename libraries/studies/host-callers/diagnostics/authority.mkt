@@ -1,0 +1,47 @@
+// Modules: credit_record
+// Ordered peer authority frames against rows of seven inputs, the binding
+// flag, the written size or a dash, and the whole output buffer afterwards.
+fn key48(text: &[u8]) -> [u8; 48] {
+    assert text.len() == 96;
+    let mut out: [u8; 48] = [0; 48];
+    for i in 0usize..48 { out[i] = trial::nibble(text[2 * i]) * 16 + trial::nibble(text[2 * i + 1]); }
+    return out;
+}
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        assert row.count == 10 && row.stop[7] - row.start[7] == 1;
+        let mut out: Vec<u8> = vec_new();
+        trial::decode(&data[row.start[0]..row.stop[0]], &mut out);
+        let network: [u8; 32] = trial::decode32(&data[row.start[1]..row.stop[1]]);
+        let sender: [u8; 48] = key48(&data[row.start[2]..row.stop[2]]);
+        let receiver: [u8; 48] = key48(&data[row.start[3]..row.stop[3]]);
+        let session: [u8; 32] = trial::decode32(&data[row.start[4]..row.stop[4]]);
+        let transport: [u8; 32] = trial::decode32(&data[row.start[5]..row.stop[5]]);
+        let geometry: [u8; 32] = trial::decode32(&data[row.start[6]..row.stop[6]]);
+        let bind: u8 = data[row.start[7]];
+        assert bind == 48 || bind == 49;
+        let refused: bool = trial::same(&data[row.start[8]..row.stop[8]], b"-");
+        let mut size: u64 = 0;
+        if !refused {
+            size = trial::number(&data[row.start[8]..row.stop[8]]);
+            assert size == 465 || size == 531;
+        }
+        let mut good: bool = false;
+        match credit_record::authority(&mut out, &network, &sender, &receiver, &session, &transport, &geometry, bind == 49) {
+            Some(count) => { good = !refused && count as u64 == size; }
+            None => { good = refused; }
+        }
+        trial::check(good && trial::shows(&data[row.start[9]..row.stop[9]], &out), b"credit_record::authority", &mut n);
+        at = stop + 1;
+    }
+    trial::matched(b"credit_record::authority", n);
+}

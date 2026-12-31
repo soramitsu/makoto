@@ -104,7 +104,7 @@ regressions. Proof and release qualification are separate gates under §4.
 | native profile | `makoto-linear/4` (appendix A3 §5), with its qualification |
 | `makoto-interp` | the semantics of ch. 03 §6.4: tasks with a seeded scheduler, the allocation oracle, the world file |
 | `makoto-cgen` | the layouts and lowering of ch. 05 §11.6; the host runtime with scheduler and context switch; recipes `/2` |
-| `ofuda`, `kamotsu` | manifest, policy and Ofuda fields of ch. 05 §11; the commands of §11.3; `emit-rust` |
+| `ofuda`, `kamotsu` | manifest, policy and Ofuda fields of ch. 05 §11; the commands of §11.3 |
 | `std` | the toolchain library, including `std::intrinsics` with every intrinsic contract |
 | frameworks | makoto-tokio, makoto-actix-web and makoto-serde-json at the acceptance level of §5 |
 

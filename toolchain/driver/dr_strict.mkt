@@ -1,0 +1,354 @@
+// `kamotsu check --strict-dependencies`: apply rule R14 (kotowari/05, 3.2)
+// to every package of the graph as if each had opted in, and then check the
+// root as usual. A finding does not stop the measurement, and neither does a
+// package that is refused. Only what depends on that package is left out.
+//
+// Interface
+//   check(r, root, f, carried)    the exit status. It is 0 when there is no
+//                                 finding, every package was measured and the
+//                                 ordinary check passes
+//
+// A package that did opt in and has findings is refused before any proof.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use src_object::Object;
+
+const ARROW: [u8; 5] = b" \xe2\x86\x92 ";
+const UNDECLARED: [u8; 20] = b"undeclared-reference";
+const EXPOSED: [u8; 16] = b"private-exposure";
+
+struct Measured {
+    d: Doc,
+    // The findings, the packages that were not measured with the reason, and
+    // the number of proof scripts of each package.
+    rows: Vec<usize>, blocked: usize, scripts: usize,
+    enumerated: usize, measured: usize,
+    // The packages that opted in and have findings.
+    refused: List
+}
+
+fn measurement() -> Measured uses alloc {
+    let mut d = cert_value::new();
+    let blocked = cert_value::array(&mut d);
+    let scripts = cert_value::table(&mut d);
+    let refused = cert_text::list();
+    Measured { d: d, rows: vec_new(), blocked: blocked, scripts: scripts, enumerated: 0, measured: 0, refused: refused }
+}
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+fn leave_out(m: &mut Measured, name: &[u8], reason: &[u8]) uses alloc {
+    let row = cert_value::table(&mut m.d);
+    cert_value::put_text(&mut m.d,row,b"package",&name);
+    cert_value::put_text(&mut m.d,row,b"reason",&reason);
+    let list = m.blocked;
+    cert_value::push(&mut m.d,list,row);
+}
+
+fn ends(s: &[u8], tail: &[u8]) -> bool { s.len() >= tail.len() && std::bytes::equal(&s[s.len()-tail.len()..s.len()],&tail) }
+
+// Stored proof scripts are not examined. The report says how many there are.
+fn count_scripts(m: &mut Measured, t: &Loaded) uses alloc {
+    let mut n = first(&t.g.d,t.g.nodes);
+    while n != NONE {
+        let name = member(&t.g.d,n,b"name");
+        let mut count = 0i64;
+        let mut c = first(&t.g.d,find(&t.g.d,n,b"paths"));
+        while c != NONE {
+            let path = text(&t.g.d,c);
+            if path.len() > 7 && std::bytes::equal(&path[0..7],b"proofs/") && ends(&path,b".proof") { count += 1; }
+            c = next(&t.g.d,c);
+        }
+        let table = m.scripts;
+        cert_value::put_integer(&mut m.d,table,&name,count);
+        n = next(&t.g.d,n);
+    }
+}
+
+// The first dependency of a package that did not pass, or nothing.
+fn missing(t: &Loaded, n: usize, passed: &List) -> Vec<u8> uses alloc {
+    let mut c = first(&t.g.d,find(&t.g.d,n,b"edges"));
+    while c != NONE {
+        let name = member(&t.g.d,c,b"package");
+        let mut known = false;
+        for i in 0usize..cert_text::entries(&passed) { if cert_text::compare_entry(&passed,i,&name) == 0 { known = true; } }
+        if !known { return name; }
+        c = next(&t.g.d,c);
+    }
+    vec_new()
+}
+
+// Keep the findings of a package that passed.
+fn keep(m: &mut Measured, t: &Loaded, n: usize, name: &[u8], found: usize) uses alloc {
+    let own = cert_value::children(&m.d,found);
+    for i in 0usize..own.len() { cert_text::cell(&mut m.rows,own[i]); }
+    m.measured += 1;
+    if own.len() > 0 && cert_value::is_true(&t.g.d,cmd_graph::of_manifest(&t,n,b"strict_dependencies")) { cert_text::push(&mut m.refused,&name); }
+}
+
+const FAILED: [u8; 50] = b"it did not pass the ordinary checks reported above";
+
+// Whether everything that a package depends on passed.
+fn is_ready(m: &mut Measured, t: &Loaded, n: usize, name: &[u8], passed: &List) -> bool uses alloc {
+    let lacks = missing(&t,n,&passed);
+    if lacks.len() == 0 { return true; }
+    let why = fill(b"its dependency `{}` could not be checked",&lacks,b"",b"");
+    leave_out(&mut m,&name,&why);
+    false
+}
+
+fn dependency(r: &mut Reporter, m: &mut Measured, t: &Loaded, n: usize, name: &[u8], needed: &List, carried: &Object) -> bool uses alloc,io {
+    let mut own = fr_package::kept();
+    let mut e = match dr_load::node(&mut r,0,&t,&name,&carried,&needed,&mut own,false) { Some(made) => made, None => {
+        leave_out(&mut m,&name,&FAILED);
+        return false;
+    }, };
+    let found = cert_value::array(&mut m.d);
+    let _count = fr_strict::measured(&t.g,n,&mut e,&mut m.d,found);
+    keep(&mut m,&t,n,&name,found);
+    true
+}
+
+// Measure the packages in the order of the graph. The root is the last one.
+// None when it did not pass.
+fn measure(r: &mut Reporter, m: &mut Measured, t: &mut Loaded, i: &mut cmd_inputs::Inputs, tools: &mut cmd_tools::Tools, carried: &Object) -> Option<Package> uses alloc,io {
+    let needed = cmd_needs::carried_modules(&t.g,&carried);
+    let mut passed = cert_text::list();
+    m.enumerated = cert_value::size(&t.g.d,t.g.order);
+    count_scripts(&mut m,&t);
+    let mut c = first(&t.g.d,t.g.order);
+    while c != NONE && next(&t.g.d,c) != NONE {
+        let name = text(&t.g.d,c);
+        c = next(&t.g.d,c);
+        let n = src_graph::node(&t.g,&name);
+        let ready = is_ready(&mut m,&t,n,&name,&passed);
+        if !ready { continue; }
+        let good = dependency(&mut r,&mut m,&t,n,&name,&needed,&carried);
+        if good { cert_text::push(&mut passed,&name); }
+    }
+    let name = text(&t.g.d,c);
+    let n = src_graph::node(&t.g,&name);
+    let ready = is_ready(&mut m,&t,n,&name,&passed);
+    if !ready { return None; }
+    let mut none = [0usize;1];
+    let mut p = match dr_load::last(&mut r,0,&mut t,&mut i,&mut tools,&carried,&needed,&mut none,true) { Some(made) => made, None => {
+        leave_out(&mut m,&name,&FAILED);
+        return None;
+    }, };
+    let found = cert_value::array(&mut m.d);
+    let _count = fr_strict::measured(&p.t.g,n,&mut p.e,&mut m.d,found);
+    keep(&mut m,&p.t,n,&name,found);
+    Some(p)
+}
+
+fn is_undeclared(d: &Doc, row: usize) -> bool { cert_value::text_is(&d,find(&d,row,b"rule"),&UNDECLARED) }
+
+// By rule, package, module and target package. No two rows have all four in
+// common.
+fn is_before(d: &Doc, a: usize, b: usize) -> bool uses alloc {
+    let x = is_undeclared(&d,a);
+    if x != is_undeclared(&d,b) { return x; }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"package module target",i);
+        let order = cert_value::compare_text(&d,find(&d,a,&name),&d,find(&d,b,&name));
+        if order != 0 { return order < 0; }
+    }
+    false
+}
+
+fn sort(m: &mut Measured) uses alloc {
+    let size = m.rows.len();
+    if size < 2 { return; }
+    for i in 1usize..size {
+        let mut j = i;
+        while j > 0 && is_before(&m.d,m.rows[j],m.rows[j-1]) decreases j {
+            let row = m.rows[j];
+            m.rows[j] = m.rows[j-1];
+            m.rows[j-1] = row;
+            j -= 1;
+        }
+    }
+}
+
+fn put_route(out: &mut Vec<u8>, d: &Doc, row: usize) uses alloc {
+    let start = first(&d,find(&d,row,b"route"));
+    let mut c = start;
+    while c != NONE {
+        if c != start { put(&mut out,&ARROW); }
+        let step = text(&d,c);
+        put(&mut out,&step);
+        c = next(&d,c);
+    }
+}
+
+fn show_row(r: &Reporter, d: &Doc, row: usize) uses alloc,io {
+    let rule = member(&d,row,b"rule");
+    if r.json {
+        let mut o = cert_value::new();
+        let t = cert_value::graft(&mut o,&d,row);
+        let part = cert_value::table(&mut o);
+        for i in 0usize..3 {
+            let name = cert_text::word(b"file line column",i);
+            let n = cert_value::graft(&mut o,&d,find(&d,row,&name));
+            cert_value::member(&mut o,part,&name,n);
+            let gone = find(&o,t,&name);
+            cert_value::remove(&mut o,t,gone);
+        }
+        let gone = find(&o,t,b"rule");
+        cert_value::remove(&mut o,t,gone);
+        cert_value::member(&mut o,t,b"location",part);
+        cmd_report::record(&r,&rule,&mut o,t);
+        return;
+    }
+    let package = member(&d,row,b"package");
+    let module = member(&d,row,b"module");
+    let target = member(&d,row,b"target");
+    let item = member(&d,row,b"item");
+    let file = member(&d,row,b"file");
+    let mut out = fill(b"{}: package `{}`, module `{}`, ",&rule,&package,&module);
+    if is_undeclared(&d,row) { let what = fill(b"names `{}`",&item,b"",b""); put(&mut out,&what); }
+    else { let declaration = member(&d,row,b"declaration"); let what = fill(b"exposes `{}` in `{}`",&item,&declaration,b""); put(&mut out,&what); }
+    let place = fill(b" of package `{}` at {}:",&target,&file,b"");
+    put(&mut out,&place);
+    number(&mut out,cert_value::value(&d,find(&d,row,b"line")) as u64);
+    put(&mut out,b":");
+    number(&mut out,cert_value::value(&d,find(&d,row,b"column")) as u64);
+    put(&mut out,b" (");
+    let count = cert_value::value(&d,find(&d,row,b"occurrences"));
+    number(&mut out,count as u64);
+    put(&mut out,b" occurrence");
+    if count != 1 { put(&mut out,b"s"); }
+    put(&mut out,b"); ");
+    if is_undeclared(&d,row) { let what = fill(b"declare `{}` in [dependencies] (linked today through ",&target,b"",b""); put(&mut out,&what); }
+    else { let what = fill(b"declare `{}` with `visibility = \"public\"`, or take it out of the public surface (route ",&target,b"",b""); put(&mut out,&what); }
+    put_route(&mut out,&d,row);
+    put(&mut out,b")\n");
+    cmd_report::text(&r,&out);
+}
+
+// The findings in their order and then the summary.
+fn show(r: &Reporter, m: &mut Measured) uses alloc,io {
+    let mut undeclared = 0usize;
+    for i in 0usize..m.rows.len() {
+        show_row(&r,&m.d,m.rows[i]);
+        if is_undeclared(&m.d,m.rows[i]) { undeclared += 1; }
+    }
+    let exposed = m.rows.len()-undeclared;
+    let blocked = cert_value::size(&m.d,m.blocked);
+    if r.json {
+        let mut o = cert_value::new();
+        let t = cert_value::table(&mut o);
+        cert_value::put_integer(&mut o,t,b"packages_enumerated",m.enumerated as i64);
+        cert_value::put_integer(&mut o,t,b"packages_measured",m.measured as i64);
+        let left = cert_value::graft(&mut o,&m.d,m.blocked);
+        cert_value::member(&mut o,t,b"packages_blocked",left);
+        let counts = cert_value::put_table(&mut o,t,b"findings");
+        cert_value::put_integer(&mut o,counts,&UNDECLARED,undeclared as i64);
+        cert_value::put_integer(&mut o,counts,&EXPOSED,exposed as i64);
+        let scripts = cert_value::graft(&mut o,&m.d,m.scripts);
+        cert_value::member(&mut o,t,b"unexamined_proof_scripts",scripts);
+        cmd_report::record(&r,b"strict-dependencies",&mut o,t);
+        return;
+    }
+    let mut out = cert_text::copy(b"strict dependencies: ");
+    number(&mut out,m.enumerated as u64);
+    put(&mut out,b" packages enumerated, ");
+    number(&mut out,m.measured as u64);
+    put(&mut out,b" measured, ");
+    number(&mut out,blocked as u64);
+    put(&mut out,b" not measured; ");
+    number(&mut out,undeclared as u64);
+    let middle = fill(b" {} and ",&UNDECLARED,b"",b"");
+    put(&mut out,&middle);
+    number(&mut out,exposed as u64);
+    let end = fill(b" {} findings\n",&EXPOSED,b"",b"");
+    put(&mut out,&end);
+    let mut c = first(&m.d,m.blocked);
+    while c != NONE {
+        let name = member(&m.d,c,b"package");
+        let reason = member(&m.d,c,b"reason");
+        let line = fill(b"  not measured: `{}`: {}\n",&name,&reason,b"");
+        put(&mut out,&line);
+        c = next(&m.d,c);
+    }
+    c = first(&m.d,m.scripts);
+    if c != NONE {
+        put(&mut out,b"  stored proof scripts not examined, per package: ");
+        while c != NONE {
+            let name = cert_value::key(&m.d,c);
+            put(&mut out,&name);
+            put(&mut out,b" ");
+            number(&mut out,cert_value::value(&m.d,c) as u64);
+            c = next(&m.d,c);
+            if c != NONE { put(&mut out,b", "); }
+        }
+        put(&mut out,b"\n");
+    }
+    cmd_report::text(&r,&out);
+}
+
+fn last_name(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..path.len() { if path[i] == 47 { from = i+1; } }
+    cert_text::copy(&path[from..path.len()])
+}
+
+// Report the measurement. False when a package that opted in has findings,
+// which the ordinary check refuses.
+fn told(r: &Reporter, m: &mut Measured) -> bool uses alloc,io {
+    sort(&mut m);
+    show(&r,&mut m);
+    let count = cert_text::entries(&m.refused);
+    if count == 0 { return true; }
+    let mut words = cert_text::copy(b"check refused: ");
+    for i in 0usize..count {
+        let name = cert_text::entry(&m.refused,i);
+        let shown = fill(b"`{}`",&name,b"",b"");
+        if i > 0 { put(&mut words,b", "); }
+        put(&mut words,&shown);
+    }
+    put(&mut words,b" opted in to R14 and the findings above apply");
+    cmd_report::status(&r,b"Kamotsu",&words);
+    false
+}
+
+pub fn check(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut m = measurement();
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known {
+        dr_load::unplanned(&mut r,&f);
+        let name = last_name(&root);
+        leave_out(&mut m,&name,b"its package graph could not be discovered (reported above)");
+        show(&r,&mut m);
+        return 1;
+    }
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    if cmd_flags::has(&f,b"expected") {
+        let o = cmd_approval::operation(b"check",cmd_inputs::ANY,false);
+        let g = cmd_approval::gate(&mut r,&f,&root,&i,&o,&mut tools,&carried);
+        if !g.good { return 1; }
+    }
+    let mut p = match measure(&mut r,&mut m,&mut t,&mut i,&mut tools,&carried) { Some(made) => made, None => { let _told = told(&r,&mut m); return 1; }, };
+    if !told(&r,&mut m) { return 1; }
+    if !dr_load::accepted(&mut r,&f,&p) { return 1; }
+    let code = dr_build::admitted(&mut r,&root,&mut p,&carried);
+    if m.rows.len() > 0 || cert_value::size(&m.d,m.blocked) > 0 { return 1; }
+    code
+}

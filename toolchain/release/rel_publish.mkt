@@ -1,0 +1,630 @@
+// Installs a finished release below target/ and switches the public link
+// (kotowari/05-toolchain.md section 2). A generation is the directory
+// target/releases/HEX, where HEX is the digest of its Ofuda, and
+// target/release is a link to the current one. An existing generation is
+// compared and never rewritten. The preceding one stays, older ones go.
+//
+// Interface
+//   stage(path, problem) -> Stage     the identity of a stage directory that
+//                                     its creator records at once
+//   session(target, stage) -> Session, or aim(s, target, stage) for a session
+//                                     that empty() made
+//   begin(s, stage, problem) -> bool  locks the store, refuses everything but
+//                                     directories and files with one name, and
+//                                     sets the published modes: 0755 for
+//                                     directories and programs, else 0644
+//   install(s, hex, r) -> bool        hex is the digest of the Ofuda. Moves
+//                                     the stage into the store or, when the
+//                                     generation exists, compares it and
+//                                     discards the stage, then switches the
+//                                     link and prunes. r.place is the
+//                                     generation, or r says why not
+//   finish(s)                         always, after begin: gives up the lock
+//   publish(target, path, hex, r) -> bool
+//                                     all of these for a release without
+//                                     pinned sources
+//   refusal(r)                        its words
+//   shown(path, hex)                  a path for people, and its bytes in
+//                                     hexadecimal when it is not UTF-8
+//
+// Between begin and install the caller checks NAME.sources of a pinned
+// release (that is the work of the source modules), under the lock and with
+// the final modes. A failed begin or check leaves the store untouched.
+//
+// Every file is opened without following a link in any part of its path, and
+// inspected and changed through that handle. A directory is opened again for
+// the change of its mode, and is changed only if the second handle is the
+// same directory. The stage root gets its mode last, so a private stage stays
+// private until every entry below it is final.
+
+use cert_text::List;
+use cert_text::cell;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use std::little_endian::load64;
+
+const DEPTH: usize = 64;
+const COUNT: usize = 1048576;
+const BLOCK: usize = 32768;
+
+pub const NOTHING: usize = 0;
+pub const CONTENT: usize = 1;
+pub const PERMISSIONS: usize = 2;
+
+pub struct Stage { pub path: Vec<u8>, pub device: u64, pub inode: u64 }
+
+// lock is the handle of the store, or -1.
+pub struct Session { target: Vec<u8>, store: Vec<u8>, stage: Vec<u8>, entries: Tree, lock: i64 }
+
+// The entries below a directory. An entry is known by its relative path with
+// a zero byte between the parts, so that the order of the bytes is the order
+// of the parts. The root is the empty path.
+pub struct Tree { keys: List, facts: Vec<u64>, order: Vec<usize> }
+
+/// difference is NOTHING, CONTENT or PERMISSIONS. For a difference, place is
+/// the existing generation and path the first entry that differs.
+pub struct Refusal { pub place: Vec<u8>, pub path: Vec<u8>, pub difference: usize, pub words: Vec<u8> }
+
+pub fn refusal_record() -> Refusal uses alloc { Refusal { place: vec_new(), path: vec_new(), difference: NOTHING, words: vec_new() } }
+
+const FACTS: usize = 6;
+const KIND: usize = 0;
+const MODE: usize = 1;
+const DEVICE: usize = 2;
+const INODE: usize = 3;
+const LINKS: usize = 4;
+const LENGTH: usize = 5;
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() > 0 { return; }
+    let words = fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+}
+
+fn system(problem: &mut Vec<u8>, template: &[u8], a: &[u8], code: i64) uses alloc, env {
+    let why = host::message(code);
+    say(&mut problem,&template,&a,&why,b"");
+}
+
+fn below(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    if name.len() == 0 { return cert_text::copy(&dir); }
+    let mut out = cert_text::copy(&dir);
+    if dir.len() > 0 && dir[dir.len()-1] != 47 { cert_text::byte(&mut out,47); }
+    put(&mut out,&name);
+    out
+}
+
+fn spelled(key: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&key);
+    for i in 0usize..out.len() { if out[i] == 0 { out[i] = 47; } }
+    out
+}
+
+/// Text that JSON can hold. Bytes outside ASCII become \xNN in a path that is
+/// not UTF-8, whose exact bytes hex then has.
+pub fn shown(path: &[u8], hex: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let problem = cert_json::utf8_problem(&path);
+    if problem.len() == 0 { return cert_text::copy(&path); }
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..path.len() {
+        let b = path[i];
+        let high = digits[(b/16) as usize];
+        let low = digits[(b%16) as usize];
+        cert_text::byte(&mut hex,high);
+        cert_text::byte(&mut hex,low);
+        if b == 9 { put(&mut out,b"\\t"); }
+        else if b == 10 { put(&mut out,b"\\n"); }
+        else if b == 13 { put(&mut out,b"\\r"); }
+        else if b == 34 || b == 39 || b == 92 { cert_text::byte(&mut out,92); cert_text::byte(&mut out,b); }
+        else if b >= 32 && b < 127 { cert_text::byte(&mut out,b); }
+        else { put(&mut out,b"\\x"); cert_text::byte(&mut out,high); cert_text::byte(&mut out,low); }
+    }
+    out
+}
+
+pub fn refusal(r: &Refusal) -> Vec<u8> uses alloc {
+    if r.difference == NOTHING { return cert_text::copy(&r.words); }
+    let mut hex: Vec<u8> = vec_new();
+    let path = shown(&r.path,&mut hex);
+    if r.difference == CONTENT {
+        return fill(b"generation {} does not hold the bytes its name certifies (first differing path: {}). To recover, remove that directory and release again",&r.place,&path,b"");
+    }
+    fill(b"generation {} does not have the permissions a release publishes: an execute or search bit differs (first differing path: {}). It is not rewritten. To recover, remove that directory and release again",&r.place,&path,b"")
+}
+
+fn tree() -> Tree uses alloc {
+    let keys = cert_text::list();
+    Tree { keys: keys, facts: vec_new(), order: vec_new() }
+}
+
+fn fact(t: &Tree, i: usize, k: usize) -> u64 { t.facts[i*FACTS+k] }
+
+fn give(facts: &mut Vec<u64>, value: u64) uses alloc {
+    let room = vec_try_reserve(&mut facts,1);
+    assert room;
+    vec_push(&mut facts,value);
+}
+
+fn inspect(path: &[u8], facts: &mut Vec<u64>) -> i64 uses alloc, fs {
+    let mut words = [0u8;80];
+    let n = host_calls::sys_stat(&path,false,&mut words);
+    if n < 0 { return n; }
+    if n != 80 { return -5; }
+    let mode = load64(&words,0);
+    give(&mut facts,mode & 0o170000);
+    give(&mut facts,mode & 0o7777);
+    give(&mut facts,load64(&words,24));
+    give(&mut facts,load64(&words,32));
+    give(&mut facts,load64(&words,40));
+    give(&mut facts,load64(&words,48));
+    0
+}
+
+fn children(path: &[u8], key: &[u8], keys: &mut List) -> i64 uses alloc, fs {
+    let names = match std::directory::names(&path,COUNT) { Ok(l) => l, Err(e) => { return e; }, };
+    for j in 0usize..names.len() {
+        let mut child = cert_text::copy(&key);
+        if key.len() > 0 { cert_text::byte(&mut child,0); }
+        put(&mut child,&names[j]);
+        cert_text::push(&mut keys,&child);
+    }
+    0
+}
+
+// Every entry of a directory, links included and not followed. After an error
+// at has the relative path of the entry that could not be read.
+fn entries(root: &[u8], t: &mut Tree, at: &mut Vec<u8>) -> i64 uses alloc, fs {
+    cert_text::push(&mut t.keys,b"");
+    let mut i = 0usize;
+    while i < cert_text::entries(&t.keys) {
+        let key = entry(&t.keys,i);
+        let name = spelled(&key);
+        let path = below(&root,&name);
+        let mut rc = inspect(&path,&mut t.facts);
+        if rc == 0 && fact(&t,i,KIND) == host::DIRECTORY { rc = children(&path,&key,&mut t.keys); }
+        if rc < 0 { put(&mut at,&name); return rc; }
+        i += 1;
+    }
+    let order = cert_text::order(&t.keys);
+    for k in 0usize..order.len() { cell(&mut t.order,order[k]); }
+    0
+}
+
+// The mode that an entry is published with follows from the entry alone, so
+// that the umask of the publisher never reaches a generation.
+fn published(t: &Tree, i: usize) -> u64 {
+    if fact(&t,i,KIND) == host::DIRECTORY || fact(&t,i,MODE) & 0o111 != 0 { 0o755 } else { 0o644 }
+}
+
+fn ordinary(t: &Tree, root: &[u8], done: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    for k in 0usize..t.order.len() {
+        let i = t.order[k];
+        if fact(&t,i,KIND) != host::DIRECTORY && fact(&t,i,KIND) != host::REGULAR {
+            let key = entry_key(&t,i);
+            let name = spelled(&key);
+            say(&mut problem,b"unexpected file type in staged generation at {}",&name,b"",b"");
+            return false;
+        }
+    }
+    for k in 0usize..t.order.len() {
+        let i = t.order[k];
+        if fact(&t,i,KIND) == host::REGULAR && fact(&t,i,LINKS) != 1 {
+            let key = entry_key(&t,i);
+            let name = spelled(&key);
+            let path = below(&root,&name);
+            say(&mut problem,b"staged file {} has another hard link",&path,b"",b"");
+            return false;
+        }
+    }
+    if !done { return true; }
+    for k in 0usize..t.order.len() {
+        let i = t.order[k];
+        if fact(&t,i,MODE) != published(&t,i) {
+            let key = entry_key(&t,i);
+            let name = spelled(&key);
+            let path = below(&root,&name);
+            say(&mut problem,b"staged entry {} does not have its published mode; the stage changed while it was published",&path,b"",b"");
+            return false;
+        }
+    }
+    true
+}
+
+fn entry_key(t: &Tree, i: usize) -> Vec<u8> uses alloc { entry(&t.keys,i) }
+
+// The directory of a stage, which must not be a link.
+pub fn stage(path: &[u8], problem: &mut Vec<u8>) -> Stage uses alloc, env, fs {
+    let mut facts: Vec<u64> = vec_new();
+    let own = cert_text::copy(&path);
+    let rc = inspect(&path,&mut facts);
+    if rc < 0 { system(&mut problem,b"cannot open staged {}: {}",&path,rc); return Stage { path: own, device: 0, inode: 0 }; }
+    if facts[KIND] != host::DIRECTORY { say(&mut problem,b"expected a staged directory at {}",&path,b"",b""); }
+    Stage { path: own, device: facts[DEVICE], inode: facts[INODE] }
+}
+
+fn is_stage(t: &Tree, s: &Stage) -> bool {
+    fact(&t,0,KIND) == host::DIRECTORY && fact(&t,0,DEVICE) == s.device && fact(&t,0,INODE) == s.inode
+}
+
+// Set the mode of one entry through a handle that was opened without
+// following a link. whole is a canonical path. A handle and the inventory
+// must agree on what the entry is.
+fn change(whole: &[u8], t: &Tree, i: usize) -> i64 uses fs {
+    let mut words = [0u8;64];
+    let directory = fact(&t,i,KIND) == host::DIRECTORY;
+    let h = os_open(&whole,whole.len(),if directory { 7 } else { 6 });
+    if h < 0 { return h; }
+    let mut rc = os_file_stat(h,&mut words);
+    let same = rc >= 0 && load64(&words,40) == fact(&t,i,DEVICE) && load64(&words,48) == fact(&t,i,INODE);
+    let alone = load64(&words,56) == 1;
+    let mode = published(&t,i) as u32;
+    if !same { if rc >= 0 { rc = -5; } }
+    else if !directory {
+        rc = if alone { host_calls::sys_chmod(h,mode) } else { -22 };
+    } else {
+        // Only a handle for reading can change a mode. The first handle keeps
+        // the directory, so its number cannot be given to another one.
+        let again = host_calls::sys_lock(&whole,false);
+        rc = again;
+        if again >= 0 {
+            rc = os_file_stat(again,&mut words);
+            if rc >= 0 {
+                let twice = load64(&words,40) == fact(&t,i,DEVICE) && load64(&words,48) == fact(&t,i,INODE);
+                rc = if twice { host_calls::sys_chmod(again,mode) } else { -5 };
+            }
+            let gone = os_close(again);
+            if rc >= 0 && gone < 0 { rc = gone; }
+        }
+    }
+    let closed = os_close(h);
+    if rc >= 0 && closed < 0 { rc = closed; }
+    rc
+}
+
+// Directories come after their entries: the reverse of the order in which a
+// parent precedes everything below it.
+fn set_modes(root: &[u8], whole: &[u8], t: &Tree, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let mut k = t.order.len();
+    while k > 0 {
+        k -= 1;
+        let i = t.order[k];
+        if fact(&t,i,MODE) == published(&t,i) { continue; }
+        let key = entry_key(&t,i);
+        let name = spelled(&key);
+        let path = below(&whole,&name);
+        let rc = change(&path,&t,i);
+        if rc < 0 {
+            let place = below(&root,&name);
+            let why = host::message(rc);
+            say(&mut problem,b"cannot set the modes of staged {}: {}: {}",&root,&place,&why);
+            return false;
+        }
+    }
+    true
+}
+
+fn inside(path: &[u8], dir: &[u8]) -> bool {
+    if path.len() < dir.len() || std::byte_index::compare(&path[0..dir.len()],&dir) != 0 { return false; }
+    path.len() == dir.len() || path[dir.len()] == 47 || dir.len() == 1
+}
+
+fn read_stage(root: &[u8], t: &mut Tree, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let mut at: Vec<u8> = vec_new();
+    let rc = entries(&root,&mut t,&mut at);
+    if rc == 0 { return true; }
+    let path = below(&root,&at);
+    system(&mut problem,b"cannot inspect staged {}: {}",&path,rc);
+    false
+}
+
+/// Read what the stage holds now.
+pub fn survey(s: &mut Session, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let root = cert_text::copy(&s.stage);
+    read_stage(&root,&mut s.entries,&mut problem)
+}
+
+/// Give the entries that were surveyed their published modes. An entry whose
+/// place was taken since then is left alone and refused.
+pub fn settle(s: &Session, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let whole = match host::canonical(&s.stage) { Ok(p) => p, Err(e) => { system(&mut problem,b"cannot locate {}: {}",&s.stage,e); return false; }, };
+    set_modes(&s.stage,&whole,&s.entries,&mut problem)
+}
+
+fn prepare(s: &mut Session, from: &Stage, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let store = cert_text::copy(&s.store);
+    let made = host::create_directories(&store);
+    if made < 0 { system(&mut problem,b"cannot create {}: {}",&store,made); return false; }
+    let lock = host_calls::sys_lock(&store,true);
+    if lock < 0 { system(&mut problem,b"cannot lock {}: {}",&store,lock); return false; }
+    s.lock = lock;
+    let root = cert_text::copy(&s.stage);
+    let mut before = tree();
+    if !read_stage(&root,&mut before,&mut problem) { return false; }
+    if fact(&before,0,KIND) != host::DIRECTORY { say(&mut problem,b"expected a staged directory at {}",&root,b"",b""); return false; }
+    // To discard or move a stage must never touch published evidence.
+    let held = match host::canonical(&store) { Ok(p) => p, Err(e) => { system(&mut problem,b"cannot locate {}: {}",&store,e); return false; }, };
+    let whole = match host::canonical(&root) { Ok(p) => p, Err(e) => { system(&mut problem,b"cannot locate {}: {}",&root,e); return false; }, };
+    if inside(&whole,&held) || inside(&held,&whole) {
+        say(&mut problem,b"staging directory {} overlaps release store {}",&root,&store,b"");
+        return false;
+    }
+    if !ordinary(&before,&root,false,&mut problem) { return false; }
+    if !is_stage(&before,&from) {
+        say(&mut problem,b"staging directory {} was replaced while the release was prepared; nothing was published",&root,b"",b"");
+        return false;
+    }
+    if !set_modes(&root,&whole,&before,&mut problem) { return false; }
+    // What is published is what is read now.
+    if !survey(&mut s,&mut problem) { return false; }
+    final_tree(&s.entries,&root,&from,&mut problem)
+}
+
+fn final_tree(t: &Tree, root: &[u8], from: &Stage, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_stage(&t,&from) {
+        say(&mut problem,b"staging directory {} was replaced while the release was prepared; nothing was published",&root,b"",b"");
+        return false;
+    }
+    ordinary(&t,&root,true,&mut problem)
+}
+
+/// Whether the stage still has only entries with their published modes.
+pub fn current(s: &Session, from: &Stage, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let mut t = tree();
+    read_stage(&s.stage,&mut t,&mut problem) && final_tree(&t,&s.stage,&from,&mut problem)
+}
+
+pub fn nowhere() -> Stage uses alloc { Stage { path: vec_new(), device: 0, inode: 0 } }
+
+pub fn empty() -> Session uses alloc {
+    let none = tree();
+    Session { target: vec_new(), store: vec_new(), stage: vec_new(), entries: none, lock: -1 }
+}
+
+/// Give an empty session its store and its stage.
+pub fn aim(s: &mut Session, target: &[u8], from: &Stage) uses alloc {
+    let store = below(&target,b"releases");
+    put(&mut s.target,&target);
+    put(&mut s.store,&store);
+    put(&mut s.stage,&from.path);
+}
+
+pub fn session(target: &[u8], from: &Stage) -> Session uses alloc {
+    let mut s = empty();
+    aim(&mut s,&target,&from);
+    s
+}
+
+pub fn begin(s: &mut Session, from: &Stage, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    if problem.len() > 0 { return false; }
+    prepare(&mut s,&from,&mut problem)
+}
+
+pub fn finish(s: &mut Session) uses fs {
+    if s.lock >= 0 { let closed = os_close(s.lock); }
+    s.lock = -1;
+}
+
+fn fault(problem: &mut Vec<u8>, path: &[u8], code: i64) -> i32 uses alloc, env {
+    system(&mut problem,b"{}: {}",&path,code);
+    -1
+}
+
+// 1 for the same bytes, 0 for others and -1 when a file cannot be read. A
+// file whose bytes are unknown does not differ. That is an error of its own.
+fn same_bytes(a: &[u8], b: &[u8], problem: &mut Vec<u8>) -> i32 uses alloc, env, fs {
+    let x = os_open(&a,a.len(),0);
+    if x < 0 { return fault(&mut problem,&a,x); }
+    let y = os_open(&b,b.len(),0);
+    if y < 0 {
+        let closed = os_close(x);
+        if y == -2 { return 0; }
+        return fault(&mut problem,&b,y);
+    }
+    let mut left = [0u8;32768];
+    let mut right = [0u8;32768];
+    let mut answer = 1i32;
+    while true {
+        let n = match std::file_buffer::refill(x,&mut left,0,0) { Ok(n) => n, Err(e) => { answer = fault(&mut problem,&a,e); break; }, };
+        let m = match std::file_buffer::refill(y,&mut right,0,0) { Ok(n) => n, Err(e) => { answer = fault(&mut problem,&b,e); break; }, };
+        if n != m || std::byte_index::compare(&left[0..n],&right[0..m]) != 0 { answer = 0; break; }
+        if n < BLOCK { break; }
+    }
+    let one = os_close(x);
+    let two = os_close(y);
+    answer
+}
+
+fn differs(r: &mut Refusal, key: &[u8], what: usize) uses alloc {
+    let name = spelled(&key);
+    if name.len() == 0 { put(&mut r.path,b"."); } else { put(&mut r.path,&name); }
+    r.difference = what;
+}
+
+// The first entry in which the generation at dest differs from the stage.
+fn compare(s: &Session, dest: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    let mut held = tree();
+    let mut at: Vec<u8> = vec_new();
+    let rc = entries(&dest,&mut held,&mut at);
+    if rc == -2 { differs(&mut r,&at,CONTENT); return true; }
+    if rc < 0 {
+        let path = below(&dest,&at);
+        let why = host::message(rc);
+        say(&mut r.words,b"cannot compare staged release: {}: {}",&path,&why,b"");
+        return false;
+    }
+    for k in 0usize..s.entries.order.len() {
+        let i = s.entries.order[k];
+        let key = entry(&s.entries.keys,i);
+        if k >= held.order.len() { differs(&mut r,&key,CONTENT); return true; }
+        let j = held.order[k];
+        let other = entry(&held.keys,j);
+        let c = std::byte_index::compare(&key,&other);
+        if c != 0 { if c < 0 { differs(&mut r,&key,CONTENT); } else { differs(&mut r,&other,CONTENT); } return true; }
+        let mut equal = fact(&s.entries,i,KIND) == fact(&held,j,KIND);
+        if equal && fact(&held,j,KIND) != host::DIRECTORY {
+            equal = fact(&s.entries,i,LENGTH) == fact(&held,j,LENGTH);
+            if equal {
+                let name = spelled(&key);
+                let a = below(&s.stage,&name);
+                let b = below(&dest,&name);
+                let mut problem: Vec<u8> = vec_new();
+                let same = same_bytes(&a,&b,&mut problem);
+                if same < 0 { say(&mut r.words,b"cannot compare staged release: {}",&problem,b"",b""); return false; }
+                equal = same == 1;
+            }
+        }
+        if !equal { differs(&mut r,&key,CONTENT); return true; }
+        if (fact(&s.entries,i,MODE) ^ fact(&held,j,MODE)) & 0o111 != 0 { differs(&mut r,&key,PERMISSIONS); return true; }
+    }
+    if held.order.len() > s.entries.order.len() {
+        let more = entry(&held.keys,held.order[s.entries.order.len()]);
+        differs(&mut r,&more,CONTENT);
+    }
+    true
+}
+
+/// Whether the store may remove an entry with this name.
+pub fn is_generation(name: &[u8]) -> bool {
+    if name.len() == 64 {
+        for i in 0usize..64 { if !cert_text::is_digit(name[i]) && (name[i] < 97 || name[i] > 102) { return false; } }
+        return true;
+    }
+    if name.len() < 10 || std::byte_index::compare(&name[0..9],b"previous-") != 0 { return false; }
+    for i in 9usize..name.len() { if !cert_text::is_digit(name[i]) { return false; } }
+    true
+}
+
+fn cut(path: &[u8]) -> usize {
+    let mut end = path.len();
+    while end > 0 && path[end-1] != 47 { end -= 1; }
+    end
+}
+
+// The entry of the store that a link names, also through another spelling of
+// the store. Empty when the link leads elsewhere.
+fn preceding(store: &[u8], path: &[u8]) -> Vec<u8> uses alloc, fs {
+    let at = cut(&path);
+    if at > 0 && at-1 == store.len() && std::byte_index::compare(&path[0..at-1],&store) == 0 { return cert_text::copy(&path[at..path.len()]); }
+    let held = match host::canonical(&store) { Ok(p) => p, Err(e) => { return vec_new(); }, };
+    if at > 1 {
+        let parent = match host::canonical(&path[0..at-1]) { Ok(p) => p, Err(e) => { return vec_new(); }, };
+        if std::byte_index::compare(&parent,&held) == 0 { return cert_text::copy(&path[at..path.len()]); }
+    }
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(e) => { return vec_new(); }, };
+    let last = cut(&whole);
+    if last > 1 && std::byte_index::compare(&whole[0..last-1],&held) == 0 { return cert_text::copy(&whole[last..whole.len()]); }
+    vec_new()
+}
+
+fn process(prefix: &[u8]) -> Vec<u8> uses alloc, env {
+    let mut out = cert_text::copy(&prefix);
+    cert_text::number(&mut out,host_calls::sys_process_id() as u64);
+    out
+}
+
+// The name in the store that the public link had before. An older layout has
+// a directory in its place, which moves into the store.
+fn displace(s: &Session, link: &[u8], r: &mut Refusal) -> Vec<u8> uses alloc, env, fs {
+    let kind = match host::look(&link,false) {
+        Ok(f) => f.kind,
+        Err(e) => {
+            if e != -2 { system(&mut r.words,b"cannot inspect {}: {}",&link,e); }
+            return vec_new();
+        },
+    };
+    if kind == host::LINK {
+        let mut out = [0u8;4096];
+        let n = host_calls::sys_readlink(&link,&mut out);
+        if n < 0 { system(&mut r.words,b"cannot read {}: {}",&link,n); return vec_new(); }
+        let to = cert_text::copy(&out[0..n as usize]);
+        if to.len() > 0 && to[0] == 47 { return preceding(&s.store,&to); }
+        let path = below(&s.target,&to);
+        return preceding(&s.store,&path);
+    }
+    let aside = process(b"previous-");
+    let path = below(&s.store,&aside);
+    let rc = host_calls::sys_rename(&link,&path,true);
+    if rc < 0 { let why = host::message(rc); say(&mut r.words,b"cannot move the old target/release aside: {}",&why,b"",b""); }
+    aside
+}
+
+fn switch_link(s: &Session, link: &[u8], hex: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    let own = process(b".release.");
+    let new = below(&s.target,&own);
+    let gone = os_unlink(&new,new.len());
+    let to = below(b"releases",&hex);
+    let mut rc = host_calls::sys_symlink(&to,&new);
+    if rc < 0 { let why = host::message(rc); say(&mut r.words,b"cannot create the release link: {}",&why,b"",b""); return false; }
+    rc = host_calls::sys_rename(&new,&link,false);
+    if rc < 0 {
+        let left = os_unlink(&new,new.len());
+        let why = host::message(rc);
+        say(&mut r.words,b"cannot publish target/release: {}",&why,b"",b"");
+        return false;
+    }
+    true
+}
+
+fn remove_others(store: &[u8], hex: &[u8], previous: &[u8]) -> i64 uses alloc, fs {
+    let names = match std::directory::names(&store,COUNT) { Ok(l) => l, Err(e) => { return e; }, };
+    for i in 0usize..names.len() {
+        if !is_generation(&names[i]) { continue; }
+        if std::byte_index::compare(&names[i],&hex) == 0 || std::byte_index::compare(&names[i],&previous) == 0 { continue; }
+        let path = below(&store,&names[i]);
+        let rc = host::remove_tree(&path,DEPTH);
+        if rc < 0 { return rc; }
+    }
+    0
+}
+
+// A reader can still open files of the preceding generation, so it stays.
+fn prune(s: &Session, link: &[u8], hex: &[u8], previous: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    let rc = remove_others(&s.store,&hex,&previous);
+    if rc >= 0 { return true; }
+    let dest = below(&s.store,&hex);
+    let why = host::message(rc);
+    say(&mut r.words,b"published {} to {}, but could not prune older generations: {}",&link,&dest,&why);
+    false
+}
+
+/// hex names the generation: the 64 digits of the digest of its Ofuda.
+pub fn install(s: &Session, hex: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    if s.lock < 0 { say(&mut r.words,b"the release store is not locked",b"",b"",b""); return false; }
+    let dest = below(&s.store,&hex);
+    let link = below(&s.target,b"release");
+    let mut there = true;
+    match host::look(&dest,false) {
+        Ok(f) => {},
+        Err(e) => { there = false; if e != -2 { system(&mut r.words,b"cannot inspect {}: {}",&dest,e); return false; } },
+    }
+    if there {
+        if !compare(&s,&dest,&mut r) { return false; }
+        let rc = host::remove_tree(&s.stage,DEPTH);
+        if rc < 0 { let why = host::message(rc); say(&mut r.words,b"cannot discard staged release: {}",&why,b"",b""); r.difference = NOTHING; return false; }
+        if r.difference != NOTHING { put(&mut r.place,&dest); return false; }
+    } else {
+        let rc = host_calls::sys_rename(&s.stage,&dest,true);
+        if rc < 0 { let why = host::message(rc); say(&mut r.words,b"cannot move the staged release: {}",&why,b"",b""); return false; }
+    }
+    let previous = displace(&s,&link,&mut r);
+    if r.words.len() > 0 { return false; }
+    if std::byte_index::compare(&previous,&hex) != 0 {
+        if !switch_link(&s,&link,&hex,&mut r) { return false; }
+        if !prune(&s,&link,&hex,&previous,&mut r) { return false; }
+    }
+    put(&mut r.place,&dest);
+    true
+}
+
+/// The whole publication of a stage without pinned sources.
+pub fn publish(target: &[u8], path: &[u8], hex: &[u8], r: &mut Refusal) -> bool uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    let from = stage(&path,&mut problem);
+    let mut s = session(&target,&from);
+    let mut done = begin(&mut s,&from,&mut problem);
+    if done { done = install(&s,&hex,&mut r); } else { put(&mut r.words,&problem); }
+    finish(&mut s);
+    done
+}

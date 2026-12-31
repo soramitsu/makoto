@@ -1,0 +1,145 @@
+// Equations of lists of records, for two preparations of makoto-linear/4.
+// One arbitrary function to the integers, which gives 0 for the default
+// record, stands for every record. Length, slices, a replaced element, a read
+// and a concatenation go through it. If two records or lists differ, such a
+// function shows it. This says nothing for an equation of records below a
+// negation or among the premises, so those are not used.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::F_CONCAT;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::constant;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+const MAX_FACTS: usize = 96;
+const MAX_VISITS: usize = 262144;
+const MAX_DEPTH: usize = 48;
+
+// The sorts of the fragment. 0 is a term outside of it.
+const INDEX: u64 = 1;
+const ELEMENT: u64 = 2;
+const SEQUENCE: u64 = 3;
+const PREDICATE: u64 = 4;
+
+struct Fragment {
+    vars: Table,
+    fuel: usize,
+    joins: bool,
+    joined: bool,
+}
+
+fn application(f: &mut Fragment, a: u64, depth: usize, t: &Terms) -> u64 {
+    let h = constant(&t,arg(&t,a,0));
+    let n = count(&t,a)-1;
+    let mut want = [0u64;3];
+    let mut out = 0u64;
+    if h == F_LEN && n == 1 { want[0] = SEQUENCE; out = INDEX; }
+    if h == F_GET && n == 2 { want[0] = SEQUENCE; want[1] = INDEX; out = ELEMENT; }
+    if h == F_CONCAT && n == 2 && f.joins { want[0] = SEQUENCE; want[1] = SEQUENCE; out = SEQUENCE; }
+    if h == F_SUBRANGE && n == 3 { want[0] = SEQUENCE; want[1] = INDEX; want[2] = INDEX; out = SEQUENCE; }
+    if h == F_UPDATE && n == 3 { want[0] = SEQUENCE; want[1] = INDEX; want[2] = ELEMENT; out = SEQUENCE; }
+    if out == 0 { return 0; }
+    for i in 0usize..n { if sort(&mut f,arg(&t,a,i+1),depth,&t) != want[i] { return 0; } }
+    if h == F_CONCAT { f.joined = true; }
+    out
+}
+
+fn sort(f: &mut Fragment, a: u64, depth: usize, t: &Terms) -> u64 {
+    if depth >= MAX_DEPTH || f.fuel == 0 { return 0; }
+    f.fuel -= 1;
+    let k = kind(&t,a);
+    if k == VAR { return get(&f.vars,arg(&t,a,0)); }
+    if k == INT { return INDEX; }
+    if k == NOT { return if sort(&mut f,arg(&t,a,0),depth+1,&t) == PREDICATE { PREDICATE } else { 0 }; }
+    if k == APP { return application(&mut f,a,depth+1,&t); }
+    if k != INFIX { return 0; }
+    let op = arg(&t,a,0);
+    let x = sort(&mut f,left(&t,a),depth+1,&t);
+    if x == 0 { return 0; }
+    let y = sort(&mut f,right(&t,a),depth+1,&t);
+    if x == PREDICATE && y == PREDICATE && op == AND { return PREDICATE; }
+    if x != INDEX || y != INDEX { return 0; }
+    if op == ADD || op == SUB { return INDEX; }
+    if op == EQ || op == NE || op == LE || op == LT || op == GE || op == GT { PREDICATE } else { 0 }
+}
+
+fn supports(f: &mut Fragment, claim: u64, t: &Terms) -> bool {
+    if sort(&mut f,claim,0,&t) == PREDICATE { return true; }
+    if !is_op(&t,claim,EQ) { return false; }
+    let x = sort(&mut f,left(&t,claim),0,&t);
+    let y = sort(&mut f,right(&t,claim),0,&t);
+    x == y && (x == ELEMENT || x == SEQUENCE)
+}
+
+// `joins` is the preparation with concatenation, which needs one.
+pub fn prepare(d: &Definitions, joins: bool, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_FACTS || binder_count(&g) > MAX_FACTS { return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t); }
+    let mut record = 0u64;
+    for i in 0usize..binder_count(&g) {
+        let c = g.binders[BIND*i+1];
+        if record != 0 || kind(&t,c) != LIST_C { continue; }
+        if ob_datatypes::record(&d.bodies.types,arg(&t,c,0)) != 0 { record = arg(&t,c,0); }
+    }
+    if record == 0 { return fail(&mut g,b"expected a list of records",&mut t); }
+    let mut f = Fragment { vars: new_table(), fuel: MAX_VISITS, joins: joins, joined: false };
+    let mut own = copy_goal(&g);
+    let number = leaf(INT_C,&mut t);
+    let list = mk1(LIST_C,record,&mut t);
+    let numbers = mk1(LIST_C,number,&mut t);
+    for i in 0usize..binder_count(&own) {
+        let id = own.binders[BIND*i];
+        let c = own.binders[BIND*i+1];
+        let mut s = 0u64;
+        if c == number { s = INDEX; }
+        if c == record { s = ELEMENT; own.binders[BIND*i+1] = number; }
+        if c == list { s = SEQUENCE; own.binders[BIND*i+1] = numbers; }
+        if s == 0 { return fail(&mut g,b"mixed sequence carriers",&mut t); }
+        if get(&f.vars,id) != 0 { return fail(&mut g,b"duplicate sequence binder",&mut t); }
+        set(&mut f.vars,id,s);
+    }
+    if !supports(&mut f,own.claim,&t) || (joins && !f.joined) { return fail(&mut g,b"unsupported record sequence claim",&mut t); }
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() { if sort(&mut f,g.hyps[i],0,&t) == PREDICATE { push(&mut kept,g.hyps[i]); } }
+    if f.fuel == 0 { return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t); }
+    replace_goal(&mut g,&own);
+    while g.hyps.len() > 0 { let _gone = np_map::pop(&mut g.hyps); }
+    np_map::append(&mut g.hyps,&kept);
+    true
+}

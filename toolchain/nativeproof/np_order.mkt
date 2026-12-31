@@ -1,0 +1,200 @@
+// Close the integer differences between classes. An edge from y to x of cost
+// c means x <= y + c. A path adds upper bounds, so a negative cycle excludes
+// every valuation. Opposite bounds of zero join two classes.
+use np_classes::Arena;
+use np_classes::Classes;
+use np_classes::NO;
+use np_classes::NO_NODE;
+use np_classes::YES;
+use np_classes::kid;
+use np_classes::merge;
+use np_classes::node_count;
+use np_classes::root;
+use np_classes::truth;
+use np_num::high;
+use np_num::int_value;
+use np_num::join;
+use np_num::low;
+use ob_term::ADD;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::kind;
+use ob_term::push;
+
+pub struct OrderWork { pub left: usize }
+
+struct Matrix {
+    size: usize,
+    // A cell is 1 if there is a bound, and the two words of the bound.
+    cells: Vec<u64>,
+    // From a class to its row plus one, and back.
+    rows: Vec<u64>,
+    classes: Vec<u64>,
+    // The literal of each class: 1, then its two words.
+    literals: Vec<u64>,
+}
+
+fn at_most(m: &Matrix, from: usize, to: usize, v: i128) -> bool {
+    let at = 3*(from*m.size+to);
+    m.cells[at] == 1 && join(m.cells[at+1],m.cells[at+2]) <= v
+}
+fn bound(m: &mut Matrix, from: usize, to: usize, v: i128) {
+    let at = 3*(from*m.size+to);
+    if m.cells[at] == 1 && join(m.cells[at+1],m.cells[at+2]) <= v { return; }
+    m.cells[at] = 1;
+    m.cells[at+1] = low(v);
+    m.cells[at+2] = high(v);
+}
+fn edge(m: &mut Matrix, from: usize, to: usize, v: i128) {
+    let x = m.rows[from]-1;
+    let y = m.rows[to]-1;
+    bound(&mut m,x as usize,y as usize,v);
+}
+fn literal(m: &Matrix, r: usize) -> np_num::Num {
+    if m.literals[3*r] == 0 { return np_num::none(); }
+    np_num::some(join(m.literals[3*r+1],m.literals[3*r+2]))
+}
+
+fn collect(a: &Arena, c: &mut Classes, m: &mut Matrix, t: &Terms) uses alloc {
+    let n = node_count(&a);
+    for i in 0usize..n+1 { push(&mut m.rows,0); push(&mut m.literals,0); push(&mut m.literals,0); push(&mut m.literals,0); }
+    m.rows[n] = 1;
+    for i in 0usize..n {
+        if a.heads[i] == np_classes::ATOM && kind(&t,a.data[i]) == INT {
+            let v = int_value(&t,a.data[i]);
+            if !v.good { continue; }
+            let r = root(&mut c,i);
+            m.rows[r] = 1;
+            m.literals[3*r] = 1;
+            m.literals[3*r+1] = low(v.v);
+            m.literals[3*r+2] = high(v.v);
+        }
+        if a.heads[i] != INFIX { continue; }
+        let op = a.data[i];
+        if op > MOD && op != LE && op != LT && op != GE && op != GT { continue; }
+        let x = root(&mut c,kid(&a,i,0));
+        let y = root(&mut c,kid(&a,i,1));
+        m.rows[x] = 1;
+        m.rows[y] = 1;
+        if op <= MOD { let r = root(&mut c,i); m.rows[r] = 1; }
+    }
+    for i in 0usize..n+1 {
+        if m.rows[i] == 0 { continue; }
+        push(&mut m.classes,i as u64);
+        m.rows[i] = m.classes.len() as u64;
+    }
+    m.size = m.classes.len();
+}
+
+fn edges(a: &Arena, c: &mut Classes, m: &mut Matrix) {
+    let n = node_count(&a);
+    for i in 0usize..n {
+        let v = literal(&m,i);
+        if !v.good { continue; }
+        edge(&mut m,n,i,v.v);
+        let w = np_num::neg(v.v);
+        if w.good { edge(&mut m,i,n,w.v); }
+    }
+    for i in 0usize..n {
+        if a.heads[i] != INFIX { continue; }
+        let op = a.data[i];
+        let x = root(&mut c,kid(&a,i,0));
+        let y = root(&mut c,kid(&a,i,1));
+        if op == LE || op == LT || op == GT || op == GE {
+            let state = truth(&mut c,i);
+            if state == NO_NODE { continue; }
+            let holds = state == YES;
+            let strict = op == LT || op == GT;
+            let swapped = (op == GT || op == GE) == holds;
+            let cost = if strict == holds { -1i128 } else { 0i128 };
+            if swapped { edge(&mut m,x,y,cost); } else { edge(&mut m,y,x,cost); }
+        }
+        if op != ADD && op != SUB { continue; }
+        let r = root(&mut c,i);
+        let u = literal(&m,x);
+        let v = literal(&m,y);
+        let mut base = x;
+        let mut offset = v;
+        if op == SUB { if v.good { offset = np_num::neg(v.v); } }
+        else if !v.good { base = y; offset = u; }
+        if !offset.good { continue; }
+        edge(&mut m,base,r,offset.v);
+        let back = np_num::neg(offset.v);
+        if back.good { edge(&mut m,r,base,back.v); }
+    }
+}
+
+// Shortest paths. Answer whether there is no negative cycle.
+fn close(m: &mut Matrix) -> bool {
+    for k in 0usize..m.size {
+        for i in 0usize..m.size {
+            let at = 3*(i*m.size+k);
+            if m.cells[at] == 0 { continue; }
+            let first = join(m.cells[at+1],m.cells[at+2]);
+            for j in 0usize..m.size {
+                let to = 3*(k*m.size+j);
+                if m.cells[to] == 0 { continue; }
+                let s = np_num::add(first,join(m.cells[to+1],m.cells[to+2]));
+                if s.good { bound(&mut m,i,j,s.v); }
+            }
+            if at_most(&m,i,i,-1) { return false; }
+        }
+    }
+    true
+}
+
+// Answer false if the order excludes every valuation.
+pub fn propagate(a: &Arena, c: &mut Classes, work: &mut OrderWork, t: &Terms) -> bool uses alloc {
+    let mut m = Matrix { size: 0, cells: vec_new(), rows: vec_new(), classes: vec_new(), literals: vec_new() };
+    collect(&a,&mut c,&mut m,&t);
+    let size = m.size;
+    if size > 64 || size < 2 || work.left < size*size*size { return true; }
+    work.left -= size*size*size;
+    for i in 0usize..3*size*size { push(&mut m.cells,0); }
+    for i in 0usize..size { bound(&mut m,i,i,0); }
+    edges(&a,&mut c,&mut m);
+    if !close(&mut m) { return false; }
+    // Collect what follows with the classes unchanged, and then join them.
+    let mut joins: Vec<u64> = vec_new();
+    for i in 0usize..size-1 {
+        for j in 0usize..i {
+            if at_most(&m,j,i,0) && at_most(&m,i,j,0) { push(&mut joins,m.classes[i]); push(&mut joins,m.classes[j]); }
+        }
+    }
+    for i in 0usize..node_count(&a) {
+        if a.heads[i] != INFIX { continue; }
+        let op = a.data[i];
+        if op < EQ || op > GE { continue; }
+        let p = m.rows[root(&mut c,kid(&a,i,0))] as usize;
+        let q = m.rows[root(&mut c,kid(&a,i,1))] as usize;
+        if p == 0 || q == 0 { continue; }
+        let swapped = op == GT || op == GE;
+        let x = if swapped { q-1 } else { p-1 };
+        let y = if swapped { p-1 } else { q-1 };
+        let mut holds = false;
+        let mut fails = false;
+        if op == LE || op == GE { holds = at_most(&m,y,x,0); fails = at_most(&m,x,y,-1); }
+        else if op == LT || op == GT { holds = at_most(&m,y,x,-1); fails = at_most(&m,x,y,0); }
+        else {
+            let same = at_most(&m,y,x,0) && at_most(&m,x,y,0);
+            let apart = at_most(&m,x,y,-1) || at_most(&m,y,x,-1);
+            holds = if op == EQ { same } else { apart };
+            fails = if op == EQ { apart } else { same };
+        }
+        if holds || fails { push(&mut joins,i as u64); push(&mut joins,if holds { 0u64 } else { 1u64 }); }
+    }
+    let mut j = 0usize;
+    while j < joins.len() { merge(&mut c,joins[j] as usize,joins[j+1] as usize); j += 2; }
+    true
+}

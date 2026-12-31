@@ -110,7 +110,7 @@ sequentially. Omit 26 from the loop for a smaller check at about 2.5 GB.
 set -eu
 work=$(mktemp -d)
 for tool in main check; do
-  "${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "examples/learn-rule30/strip/$tool.mkt" > "$work/$tool.c"
+  "${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "examples/learn-rule30/strip/$tool.mkt" > "$work/$tool.c"
   cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$work/$tool.c" -o "$work/tests"
   "$work/tests"
   cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/$tool.c" -o "$work/$tool"

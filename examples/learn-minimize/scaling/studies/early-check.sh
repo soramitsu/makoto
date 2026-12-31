@@ -11,7 +11,7 @@ unset PYTHONPATH
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-early-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT

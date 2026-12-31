@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The Rust example exports only validated Core. Echo's two checks share
-# the same bounded interpreter, with either a scripted or a TCP host.
+# The front end exports only validated Core. Echo's two checks share the
+# same bounded interpreter, with either a scripted or a TCP host.
 set -euo pipefail
 audit=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 here=$(CDPATH='' cd "$audit/.." && pwd -P)
@@ -71,13 +71,14 @@ check_lean() {
     fi
 }
 
-if [[ -z $observer ]]; then
-    target=${CARGO_TARGET_DIR:-$root/target}
-    case $target in /*) ;; *) target=$root/$target ;; esac
-    (cd "$root" && cargo build --locked --offline --target-dir "$target" -p kamotsu --example echo_core)
-    observer=$target/debug/examples/echo_core
+if [[ -n $observer ]]; then
+    "$observer" "$package" > "$work/core.json"
+else
+    . "$here/production/tools.sh"
+    production_makotoc
+    "$MAKOTOC" emit-core --std "$root/std" "$package" > "$work/emitted"
+    printf %s "$(cat "$work/emitted")" > "$work/core.json"
 fi
-"$observer" "$package" > "$work/core.json"
 if [[ -z ${ECHO_AUDIT:-} ]]; then
     build echo_audit
     ECHO_AUDIT=$work/echo_audit/target/debug/echo_audit

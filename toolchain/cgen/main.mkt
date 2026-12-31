@@ -1,0 +1,233 @@
+// Print the C translation of a checked Core program.
+//   core-emit-c FILE [--release] [--tune portable|arm64|metal]
+//       [--library|--header|--library-json|--kernels] [--module NAME]...
+//       [--workers N] [--stack-kib N] [--handles N]
+//       [--case FUNCTION]... [--platform macos|linux|windows] [--world FILE]
+// Ill-formed Core is refused before anything is written.
+//
+// A library output needs the modules of the manifest's [library] table, one
+// --module each. The three counts are the manifest's [runtime] table.
+// --kernels adds the device helpers to --library-json --release.
+// --tune selects instruction scheduling for a release and is portable by
+// default. The drivers pass arm64 for a release on an ARM64 host.
+//
+// --case makes a test suite that runs the harness whose position its only
+// argument gives. FUNCTION is an index in the program, and --platform names
+// where the suite runs. --world gives the arguments, environment, clock
+// readings and random bytes of kotowari/05-toolchain.md section 11.3.
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+const PROGRAM: u64 = 0;
+const LIBRARY: u64 = 1;
+const HEADER: u64 = 2;
+const BUNDLE: u64 = 3;
+const KERNELS: u64 = 4;
+
+struct Options {
+    release: bool,
+    tune: u64,
+    mode: u64,
+    // Module names, each after its length.
+    modules: Vec<u8>,
+    workers: u64,
+    stack: u64,
+    handles: u64,
+    cases: Vec<u64>,
+    platform: u64,
+    world: Vec<u8>,
+}
+
+fn number(i: usize) -> Option<u64> uses env,alloc {
+    let word = path_argument(i)?;
+    if word.len() == 0 || word.len() > 9 { return None; }
+    let mut n = 0u64;
+    for k in 0usize..word.len() {
+        if word[k] < 48 || word[k] > 57 { return None; }
+        n = n*10+(word[k]-48) as u64;
+    }
+    Some(n)
+}
+
+fn present(i: usize) -> bool uses env {
+    let mut byte = [0u8;1];
+    os_arg(i,&mut byte) != -2
+}
+
+fn select(o: &mut Options, mode: u64) -> bool {
+    if o.mode != PROGRAM && !(o.mode == BUNDLE && mode == KERNELS) && !(o.mode == KERNELS && mode == BUNDLE) { return false; }
+    if o.mode != KERNELS { o.mode = mode; }
+    true
+}
+
+fn options() -> Option<Options> uses env,alloc {
+    let mut o = Options { release: false, tune: 9, mode: PROGRAM, modules: vec_new(), workers: 0, stack: 256, handles: 65536,
+        cases: vec_new(), platform: 0, world: vec_new() };
+    let mut i = 2usize;
+    let mut valid = true;
+    while valid && present(i) {
+        let word = path_argument(i)?;
+        i += 1;
+        if equal(&word,b"--release") { valid = !o.release; o.release = true; continue; }
+        if equal(&word,b"--library") { valid = select(&mut o,LIBRARY); continue; }
+        if equal(&word,b"--header") { valid = select(&mut o,HEADER); continue; }
+        if equal(&word,b"--library-json") { valid = select(&mut o,BUNDLE); continue; }
+        if equal(&word,b"--kernels") { valid = select(&mut o,KERNELS); continue; }
+        if !present(i) { return None; }
+        if equal(&word,b"--module") {
+            let name = path_argument(i)?;
+            if name.len() == 0 || name.len() > 255 { return None; }
+            let size = [name.len() as u8];
+            cg_text::put(&mut o.modules,&size);
+            cg_text::put(&mut o.modules,&name);
+        } else if equal(&word,b"--tune") {
+            let name = path_argument(i)?;
+            if o.tune != 9 { return None; }
+            if equal(&name,b"portable") { o.tune = cg_unit::PORTABLE; }
+            else if equal(&name,b"arm64") { o.tune = cg_unit::ARM64; }
+            else if equal(&name,b"metal") { o.tune = cg_unit::METAL; }
+            else { return None; }
+        } else if equal(&word,b"--workers") { let n = number(i)?; o.workers = n; }
+        else if equal(&word,b"--stack-kib") { let n = number(i)?; o.stack = n; }
+        else if equal(&word,b"--handles") { let n = number(i)?; o.handles = n; }
+        else if equal(&word,b"--case") { let n = number(i)?; cg_unit::push(&mut o.cases,n); }
+        else if equal(&word,b"--platform") {
+            let name = path_argument(i)?;
+            if o.platform != 0 { return None; }
+            if equal(&name,b"macos") { o.platform = cg_unit::MACOS; }
+            else if equal(&name,b"linux") { o.platform = cg_unit::LINUX; }
+            else if equal(&name,b"windows") { o.platform = cg_unit::WINDOWS; }
+            else { return None; }
+        } else if equal(&word,b"--world") {
+            if o.world.len() != 0 { return None; }
+            let name = path_argument(i)?;
+            if name.len() == 0 { return None; }
+            cg_text::put(&mut o.world,&name);
+        } else { return None; }
+        i += 1;
+    }
+    // A suite is a development build of a program.
+    let suite = o.cases.len() != 0;
+    if suite != (o.platform != 0) || (o.world.len() != 0 && !suite) || (suite && (o.release || o.mode != PROGRAM)) { return None; }
+    // A header has no execution mode, and the kernels belong to a release.
+    if !valid || (o.tune != 9 && !o.release) || (o.mode == HEADER && o.release) || (o.mode == KERNELS && !o.release) { return None; }
+    if (o.mode == PROGRAM) != (o.modules.len() == 0) { return None; }
+    if o.tune == 9 { o.tune = cg_unit::PORTABLE; }
+    Some(o)
+}
+
+fn refuse(p: &image::Image, u: &cg_unit::Unit) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cg_text::put(&mut out,b"error[C0");
+    cg_text::put_num(&mut out,u.code_number);
+    cg_text::put(&mut out,b"]: ");
+    cg_text::puts(&mut out,&u.t,u.message);
+    if u.span != 0 {
+        cg_text::put(&mut out,b" at ");
+        let known = cg_expr::location(&p,u.span,&mut out);
+        if !known { cg_text::put(&mut out,b"an unknown file"); }
+    }
+    cg_text::put(&mut out,b"\n");
+    eprint_bytes(&out);
+}
+
+// The identities of the selected module names in the program.
+fn modules(p: &mut image::Image, names: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < names.len() {
+        let n = names[i] as usize;
+        let id = image::intern(&mut p,&names[i+1..i+1+n])?;
+        cg_unit::push(&mut out,id);
+        i += n+1;
+    }
+    Some(out)
+}
+
+fn emit(p: &image::Image, o: &Options, w: &int_world::World, known: &[u64], chosen: &[u64], out: &mut Vec<u8>) -> bool uses alloc,io {
+    let runtime = cg_program::Runtime { workers: o.workers, stack: o.stack, handles: o.handles };
+    let mut u = cg_unit::unit(&p,o.release,o.mode != PROGRAM);
+    u.tune = o.tune;
+    for i in 0usize..known.len() { cg_unit::push(&mut u.known,known[i]); }
+    if o.mode == PROGRAM {
+        if o.cases.len() != 0 {
+            u.platform = o.platform;
+            u.world_given = o.world.len() != 0;
+            for i in 0usize..o.cases.len() { cg_unit::push(&mut u.cases,o.cases[i]); }
+            cg_suite::tables(&w,o.platform,&mut u.world);
+        }
+        let done = cg_program::translate(&p,&mut u,&runtime,&mut out);
+        if !done { refuse(&p,&u); }
+        return done;
+    }
+    // The interface has its own type table.
+    let mut h = cg_unit::unit(&p,false,true);
+    let mut header: Vec<u8> = vec_new();
+    let big = match cg_abi::header(&p,&mut h,&chosen,&mut header) { Some(big) => big, None => { refuse(&p,&h); return false; }, };
+    if o.mode == HEADER { cg_text::put(&mut out,&header); return true; }
+    let mut source: Vec<u8> = vec_new();
+    let done = cg_program::library(&p,&mut u,&chosen,big,&mut source);
+    if !done { refuse(&p,&u); return false; }
+    if o.mode == LIBRARY { cg_text::put(&mut out,&source); return true; }
+    cg_text::put(&mut out,b"{\"header\":");
+    cg_text::quote(&header,&mut out);
+    if o.mode == KERNELS {
+        // A program with services keeps its own compressor.
+        let available = !u.profile_02 && cg_unit::has(&u.known,cg_identity::SHA_WORDS);
+        cg_text::put(&mut out,b",\"sha256_kernels\":");
+        cg_abi::kernels(available,&mut out);
+    }
+    cg_text::put(&mut out,b",\"source\":");
+    cg_text::quote(&source,&mut out);
+    cg_text::put(&mut out,b"}\n");
+    true
+}
+
+// Whether the program is well formed. Prints what is wrong with it.
+fn well_formed(p: &image::Image) -> bool uses alloc,io {
+    let mut checks = val_types::start(&p);
+    val_items::validate(&p,&mut checks,val_items::PLAIN);
+    if val_diag::clean(&checks) { return true; }
+    let text = val_diag::render(&p,&checks);
+    eprint_bytes(&text);
+    if cg_text::contains(&text,b"error[E0901]") { eprint_bytes(b"note: this type in this position is not supported in 0.1\n"); }
+    if cg_text::contains(&text,b"error[E0910]") { eprint_bytes(b"note: this call structure is not supported in 0.1\n"); }
+    false
+}
+
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let o = options()?;
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&input)?;
+    // A package without an entry point has no program to emit.
+    if (o.mode != PROGRAM || image::get(&p,p.root,core_ids::PROGRAM_ENTRY) != 0) && !well_formed(&p) { return Some(1); }
+    let mut w = int_world::world();
+    if o.world.len() != 0 {
+        let answers = match std::file_snapshot::read(&o.world,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+        let mut message: Vec<u8> = vec_new();
+        let fine = int_world::parse(&answers,&mut w,&mut message);
+        if !fine {
+            eprint_bytes(b"error: ");
+            eprint_bytes(&message);
+            eprint_bytes(b"\n");
+            return Some(1);
+        }
+    }
+    let known = cg_known::recognize(&mut p,&s);
+    let chosen = modules(&mut p,&o.modules)?;
+    let mut out: Vec<u8> = vec_new();
+    let done = emit(&p,&o,&w,&known,&chosen,&mut out);
+    if !done { return Some(1); }
+    print_bytes(&out);
+    Some(0)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(status) => status,
+        None => { eprint_bytes(b"core-emit-c: cannot read the arguments or the program\n"); 2 },
+    }
+}

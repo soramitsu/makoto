@@ -1,0 +1,152 @@
+// Skip the common prefix of two byte streams before the loop that compares
+// them. The skip reads whole words. The original loop follows and still runs
+// every iteration that the skip did not prove.
+use image::Image;
+use cg_unit::Unit;
+use cg_unit::line;
+use cg_unit::begin;
+use cg_unit::end;
+use cg_sym::Pool;
+use cg_sym::Plan;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use core_ids::TY_VEC;
+
+// Whether one of the limits already keeps this subscript in bounds.
+fn within(p: &Image, q: &mut Pool, plan: &Plan, access: u64) -> bool uses alloc {
+    let place = cg_sym::access_place(&q,access);
+    let index = cg_sym::access_index(&q,access);
+    let t = cg_sym::term(&p,&mut q,cg_sym::LENGTH,place,0);
+    let size = cg_sym::term_sum(&mut q,t);
+    let whole = cg_sym::limit(&mut q,index,size,true);
+    for i in 0usize..plan.limits.len() { if cg_sym::same_limit(&q,plan.limits[i],whole) { return true; } }
+    false
+}
+
+fn answer(p: &Image, u: &mut Unit, v: u64) -> Option<u64> uses alloc {
+    let part = cg_sym::value_part(v);
+    if cg_sym::value_kind(v) == cg_sym::TRUTH { return Some(num(&mut u.t,part)); }
+    cg_expr::operand_text(&p,&mut u,part)
+}
+
+fn also(u: &mut Unit, guard: u64, condition: u64) -> u64 uses alloc { f2(&mut u.t,b"# && #",guard,condition) }
+
+struct Stream { data: u64, guard: u64 }
+// Declare where a stream starts, and test that it holds the shared bytes.
+fn stream(p: &Image, u: &mut Unit, q: &mut Pool, plan: &Plan, name: u64, access: u64, guard: u64) -> Option<Stream> uses alloc {
+    let start = cg_sym::sum_text(&p,&mut u,&q,cg_sym::access_index(&q,access))?;
+    let s = f2(&mut u.t,b"const uint64_t # = #;",name,start);
+    line(&mut u,s);
+    let place = cg_sym::access_place(&q,access);
+    let size = cg_expr::length(&p,&mut u,place)?;
+    let mut all = guard;
+    let known = within(&p,&mut q,&plan,access);
+    if !known { all = inside(&mut u,guard,name,size.text); }
+    let v = cg_expr::place(&p,&mut u,place)?;
+    let data = if cg_types::is(&u.ty,v.ty,TY_VEC) { f2(&mut u.t,b"#.ptr + #",v.text,name) } else { f2(&mut u.t,b"#.data + #",v.text,name) };
+    Some(Stream { data: data, guard: all })
+}
+fn inside(u: &mut Unit, guard: u64, name: u64, size: u64) -> u64 uses alloc {
+    let begins = f2(&mut u.t,b"# <= #",name,size);
+    let first = also(&mut u,guard,begins);
+    let fits = f2(&mut u.t,b"shared <= # - #",size,name);
+    also(&mut u,first,fits)
+}
+
+// Emit the skip in front of a loop, if it has one.
+pub fn prefix(p: &Image, u: &mut Unit, s: u64) -> Option<bool> uses alloc {
+    let mut q = cg_sym::pool(&p,u.cur.f);
+    let plan = cg_sym::analyze(&p,&mut q,s);
+    if !plan.ok { return Some(false); }
+    cg_unit::text(&mut u,b"{");
+    u.depth += 1;
+    for i in 0usize..plan.limits.len() {
+        let l = plan.limits[i];
+        let low = cg_sym::sum_text(&p,&mut u,&q,cg_sym::low(&q,l))?;
+        let high = cg_sym::sum_text(&p,&mut u,&q,cg_sym::high(&q,l))?;
+        let mut distance = f2(&mut u.t,b"# - #",high,low);
+        if cg_sym::ordered(&q,l) { distance = f3(&mut u.t,b"# < # ? # : 0",low,high,distance); }
+        if i == 0 {
+            let first = f1(&mut u.t,b"uint64_t shared = #;",distance);
+            line(&mut u,first);
+            continue;
+        }
+        let n = num(&mut u.t,i as u64);
+        let next = f2(&mut u.t,b"const uint64_t limit# = #;",n,distance);
+        line(&mut u,next);
+        let least = f2(&mut u.t,b"if (limit# < shared) shared = limit#;",n,n);
+        line(&mut u,least);
+    }
+    let left = lit(&mut u.t,b"left");
+    let right = lit(&mut u.t,b"right");
+    let none = lit(&mut u.t,b"shared");
+    let a = stream(&p,&mut u,&mut q,&plan,left,plan.left,none)?;
+    let b = stream(&p,&mut u,&mut q,&plan,right,plan.right,a.guard)?;
+    let mut guard = b.guard;
+    let mut i = 0usize;
+    while i < plan.reads.len() {
+        let read = plan.reads[i];
+        let known = within(&p,&mut q,&plan,read);
+        if !known {
+            let start = cg_sym::sum_text(&p,&mut u,&q,cg_sym::access_index(&q,read))?;
+            let size = cg_expr::length(&p,&mut u,cg_sym::access_place(&q,read))?;
+            if plan.reads[i+1] == 0 {
+                let one = f2(&mut u.t,b"# < #",start,size.text);
+                guard = also(&mut u,guard,one);
+            } else {
+                let n = num(&mut u.t,(i/2) as u64);
+                let name = f1(&mut u.t,b"read#",n);
+                let set = f2(&mut u.t,b"const uint64_t # = #;",name,start);
+                line(&mut u,set);
+                guard = inside(&mut u,guard,name,size.text);
+            }
+        }
+        i += 2;
+    }
+    let streams = f2(&mut u.t,b"#, #",a.data,b.data);
+    let head = f1(&mut u.t,b"if (#)",guard);
+    begin(&mut u,head);
+    // A function that releases values at its exit leaves the return to the
+    // loop.
+    let exit = if u.cur.owned.len() == 0 { plan.exit } else { cg_sym::RESUME };
+    // Under the guard both ranges hold `shared` bytes and no limit ends the
+    // loop within them. A difference returns what the loop would return at
+    // it. Without one, the loop goes on after the ranges.
+    let mut skipped = none;
+    if exit == cg_sym::VALUES_EXIT {
+        let less = answer(&p,&mut u,plan.less)?;
+        let greater = answer(&p,&mut u,plan.greater)?;
+        if cg_text::same(&u.t,less,greater) {
+            let one = f2(&mut u.t,b"if (!mk_same_bytes(#, shared)) return #;",streams,less);
+            line(&mut u,one);
+        } else {
+            let order = f1(&mut u.t,b"const int order = mk_order_bytes(#, shared);",streams);
+            line(&mut u,order);
+            let leave = f2(&mut u.t,b"if (order) return order < 0 ? # : #;",less,greater);
+            line(&mut u,leave);
+        }
+    } else {
+        skipped = lit(&mut u.t,b"skipped");
+        let count = f1(&mut u.t,b"const uint64_t skipped = mk_shared_bytes(#, shared);",streams);
+        line(&mut u,count);
+    }
+    let mut k = 0usize;
+    while k < plan.cursors.len() {
+        let name = cg_expr::text_of(&p,&mut u,plan.cursors[k])?;
+        let sign = cg_text::either(&mut u.t,plan.cursors[k+1] == 1,b"+",b"-");
+        let advance = f3(&mut u.t,b"# #= #;",name,sign,skipped);
+        line(&mut u,advance);
+        k += 2;
+    }
+    if exit == cg_sym::POSITION {
+        let at = cg_sym::sum_text(&p,&mut u,&q,cg_sym::value_part(plan.less))?;
+        let leave = f1(&mut u.t,b"if (skipped < shared) return #;",at);
+        line(&mut u,leave);
+    }
+    end(&mut u);
+    end(&mut u);
+    Some(true)
+}

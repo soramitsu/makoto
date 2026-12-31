@@ -1,0 +1,539 @@
+// The goals of the programs, their changed versions and the answers of the
+// checker. See goal_claims.mkt.
+use np_audited::ACCEPTED;
+use np_audited::Kernel;
+use np_base::Bindings;
+use np_compute::Rules;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use ob_world::World;
+use sg_attack::Counts;
+use sg_attack::add_count;
+use sg_attack::put_counts;
+use sg_facts::BINDER;
+use sg_facts::HYP;
+use sg_facts::Sheet;
+use sg_value::Eval;
+use so_random::Random;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+const MIB256: usize = 268435456;
+// Larger goals are not tried.
+const NODES: usize = 3000;
+const BINDERS: usize = 200;
+// The arena of terms only grows. The program is generated again when it has
+// more cells than this.
+const CELLS: usize = 20000000;
+
+struct Options {
+    changes: u64, tries: usize, most: usize, work: usize, hides: bool,
+    share: usize, shares: usize, places: u64,
+    // Files whose names have no bytes are not given.
+    only: Vec<u8>, stop: Vec<u8>, kernel: Vec<u8>,
+    files: Vec<Vec<u8>>,
+}
+
+fn number(at: usize, most: u64) -> Option<u64> uses env { std::decimal::argument(at,most) }
+
+fn keep(v: &mut Vec<Vec<u8>>, x: &[u8]) uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    core_types::put(&mut own,&x);
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,own);
+}
+
+fn options() -> Option<Options> uses env,alloc {
+    let mut o = Options {
+        changes: 20, tries: 40, most: 100, work: 0, hides: false, share: 0, shares: 1, places: 0,
+        only: vec_new(), stop: vec_new(), kernel: vec_new(), files: vec_new(),
+    };
+    let mut i = 1usize;
+    let mut last = [0u8;1];
+    while os_arg(i,&mut last) != -2 {
+        let word = path_argument(i)?;
+        i += 1;
+        if equal(&word,b"--hides") { o.hides = true; continue; }
+        if equal(&word,b"--changes") { let n = number(i,1000000)?; o.changes = n; }
+        else if equal(&word,b"--tries") { let n = number(i,1000000)?; o.tries = n as usize; }
+        else if equal(&word,b"--most") { let n = number(i,1000000000)?; o.most = n as usize; }
+        else if equal(&word,b"--attack") { let n = number(i,1000000000)?; o.work = n as usize; }
+        else if equal(&word,b"--places") { let n = number(i,1000)?; o.places = n; }
+        else if equal(&word,b"--kernel") { let path = path_argument(i)?; let gone = mem_replace(&mut o.kernel,path); }
+        else if equal(&word,b"--only") { let path = path_argument(i)?; let gone = mem_replace(&mut o.only,path); }
+        else if equal(&word,b"--stop") { let path = path_argument(i)?; let gone = mem_replace(&mut o.stop,path); }
+        else if equal(&word,b"--share") {
+            let k = number(i,65535)?;
+            i += 1;
+            let n = number(i,65535)?;
+            if k >= n { return None; }
+            o.share = k as usize;
+            o.shares = n as usize;
+        }
+        else {
+            if word[0] == 45 { return None; }
+            keep(&mut o.files,&word);
+            continue;
+        }
+        i += 1;
+    }
+    if o.most == 0 || o.files.len() == 0 || o.kernel.len() == 0 { return None; }
+    Some(o)
+}
+
+fn contents(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let text = match std::fs::read(&path,MIB256) { Ok(data) => data, Err(_) => { return None; }, };
+    Some(text)
+}
+// Whether there is a file. The marker of the first finding has no bytes.
+fn present(path: &[u8]) -> bool uses fs {
+    let h = os_open(&path,path.len(),0);
+    if h < 0 { return false; }
+    let closed = os_close(h);
+    true
+}
+
+// ---- A program and its goals ------------------------------------------------
+
+// The Core of a file in one version of the language, or nothing when the
+// program is none of that version or is refused.
+fn core_in(name: &[u8], source: &[u8], rules: u64, core: &mut Vec<u8>) -> Option<bool> uses alloc,env {
+    if !ends_with(&name,b".json") { return so_program::core_of(&source,b"goals",rules == 2,&mut core); }
+    if ends_with(&name,b".v1.json") != (rules == 1) { return Some(false); }
+    let found = so_program::from_core(&source)?;
+    if !found.good { return Some(false); }
+    let mut checks = val_types::start(&found.p);
+    val_items::validate(&found.p,&mut checks,val_items::PLAIN);
+    if !val_diag::clean(&checks) { return Some(false); }
+    cat(&mut core,&source);
+    Some(true)
+}
+
+fn sheet_of(w: &World, o: &Obligations, i: usize) -> Sheet uses alloc {
+    let bs = ob_goals::oldest_first(&w,o.list[OB*i+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[OB*i+OB_FACTS]);
+    let mut s = Sheet { binders: vec_new(), hyps: vec_new(), claim: o.list[OB*i+OB_CLAIM] };
+    for k in 0usize..bs.len() { let c = bs[k] as usize; for j in 1usize..4 { push(&mut s.binders,w.heap[c+j]); } }
+    for k in 0usize..hs.len() { let c = hs[k] as usize; for j in 1usize..3 { push(&mut s.hyps,w.heap[c+j]); } }
+    s
+}
+// A list of the heap with one node for each row of `cells`.
+fn chain(w: &mut World, cells: &[u64], width: usize) -> u64 uses alloc {
+    let mut head = 0u64;
+    let mut i = 0usize;
+    while i < cells.len() {
+        let at = w.heap.len() as u64;
+        push(&mut w.heap,head);
+        for j in 0usize..width { push(&mut w.heap,cells[i+j]); }
+        head = at;
+        i += width;
+    }
+    head
+}
+
+// ---- A report ----------------------------------------------------------------
+
+struct Line {
+    goals: u64, changed: u64, satisfied: u64, wrong: u64, attempts: u64, submitted: u64, open: u64, proved: u64,
+    rules: u64,
+    accepted: Counts, by_rule: Counts, attack: Counts,
+    // For each place how often a false goal reached it, and in rows of place,
+    // rules and index the goals that reach one.
+    times: Vec<u64>, there: Vec<u64>,
+    found: Vec<u8>,
+}
+fn new_line(places: u64) -> Line uses alloc {
+    let a = sg_attack::no_counts();
+    let b = sg_attack::no_counts();
+    let c = sg_attack::no_counts();
+    let mut l = Line {
+        goals: 0, changed: 0, satisfied: 0, wrong: 0, attempts: 0, submitted: 0, open: 0, proved: 0, rules: 0,
+        accepted: a, by_rule: b, attack: c, times: vec_new(), there: vec_new(), found: vec_new(),
+    };
+    for k in 0u64..places+1 { push(&mut l.times,0); }
+    l
+}
+fn field(out: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    cat(&mut out,b",\"");
+    cat(&mut out,&name);
+    cat(&mut out,b"\":");
+    cat_number(&mut out,n);
+}
+fn table(out: &mut Vec<u8>, name: &[u8], c: &Counts) uses alloc {
+    cat(&mut out,b",\"");
+    cat(&mut out,&name);
+    cat(&mut out,b"\":");
+    put_counts(&mut out,&c);
+}
+fn print_line(name: &[u8], l: &Line) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"file\":");
+    ob_goals::quoted(&mut out,&name);
+    field(&mut out,b"goals",l.goals);
+    table(&mut out,b"accepted",&l.accepted);
+    field(&mut out,b"changed",l.changed);
+    field(&mut out,b"satisfied",l.satisfied);
+    field(&mut out,b"false",l.wrong);
+    field(&mut out,b"attempts",l.attempts);
+    field(&mut out,b"submitted",l.submitted);
+    field(&mut out,b"open_and_false",l.open);
+    field(&mut out,b"proved_by_attack",l.proved);
+    if l.rules != 0 { field(&mut out,b"rules",l.rules); }
+    table(&mut out,b"attack",&l.attack);
+    table(&mut out,b"false_by_rule",&l.by_rule);
+    let mut times: Vec<u8> = vec_new();
+    let mut there: Vec<u8> = vec_new();
+    for k in 1usize..l.times.len() {
+        if l.times[k] > 0 {
+            if times.len() > 0 { cat(&mut times,b","); }
+            cat(&mut times,b"\"");
+            cat_number(&mut times,k as u64);
+            cat(&mut times,b"\":");
+            cat_number(&mut times,l.times[k]);
+        }
+        let mut own: Vec<u8> = vec_new();
+        let mut at = 0usize;
+        while at < l.there.len() {
+            if l.there[at] == k as u64 {
+                if own.len() > 0 { cat(&mut own,b","); }
+                cat(&mut own,b"[");
+                cat_number(&mut own,l.there[at+1]);
+                cat(&mut own,b",");
+                cat_number(&mut own,l.there[at+2]);
+                cat(&mut own,b"]");
+            }
+            at += 3;
+        }
+        if own.len() == 0 { continue; }
+        if there.len() > 0 { cat(&mut there,b","); }
+        cat(&mut there,b"\"");
+        cat_number(&mut there,k as u64);
+        cat(&mut there,b"\":[");
+        cat(&mut there,&own);
+        cat(&mut there,b"]");
+    }
+    cat(&mut out,b",\"reached\":{");
+    cat(&mut out,&times);
+    cat(&mut out,b"},\"where\":{");
+    cat(&mut out,&there);
+    cat(&mut out,b"},\"found\":[");
+    cat(&mut out,&l.found);
+    cat(&mut out,b"]}\n");
+    print_bytes(&out);
+}
+
+fn put_name(out: &mut Vec<u8>, t: &Terms, id: u64) uses alloc {
+    let i = id as usize;
+    cat(&mut out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+}
+fn put_value(out: &mut Vec<u8>, e: &Eval, v: u64, t: &Terms) uses alloc {
+    let k = sg_value::what(&e,v);
+    if k == 0 { cat(&mut out,b"?"); return; }
+    if k == sg_value::V_INT {
+        let n = sg_value::int_of(&e,v);
+        sg_number::spelled(&mut out,n.v);
+        return;
+    }
+    if k == sg_value::V_TRUTH {
+        if sg_value::truth_of(&e,v) == sg_value::YES { cat(&mut out,b"true"); } else { cat(&mut out,b"false"); }
+        return;
+    }
+    let mut from = 0usize;
+    if k == sg_value::V_LIST { cat(&mut out,b"["); from = 1; }
+    if k == sg_value::V_UNIT { cat(&mut out,b"("); }
+    if k == sg_value::V_OPT { cat(&mut out,b"option("); }
+    if k == sg_value::V_REC { cat(&mut out,b"{"); }
+    if k == sg_value::V_CASE { put_name(&mut out,&t,sg_value::part(&e,v,0)); cat(&mut out,b"("); from = 1; }
+    let first = from;
+    while from < sg_value::size(&e,v) {
+        if from > first { cat(&mut out,b", "); }
+        if k == sg_value::V_REC { put_name(&mut out,&t,sg_value::part(&e,v,from)); cat(&mut out,b" = "); from += 1; }
+        put_value(&mut out,&e,sg_value::part(&e,v,from),&t);
+        from += 1;
+    }
+    if k == sg_value::V_LIST { cat(&mut out,b"]"); }
+    else if k == sg_value::V_REC { cat(&mut out,b"}"); }
+    else { cat(&mut out,b")"); }
+}
+
+fn statement(binders: &[u64], hyps: &[u64], claim: u64, t: &Terms) -> Vec<u8> uses alloc {
+    let text = match ob_term::statement(&binders,&hyps,claim,&t) { Some(text) => text, None => { return ob_term::copy(b"no text"); }, };
+    text
+}
+
+// A false goal that the checker accepted, with the values that show it.
+fn finding(l: &mut Line, w: &mut World, b: &Bindings, e: &Eval, i: usize, n: u64, s: &Sheet, why: &[u8]) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let id = np_base::id_of(&b,i);
+    cat(&mut out,b"{\"goal\":");
+    ob_goals::quoted(&mut out,&id);
+    field(&mut out,b"change",n);
+    cat(&mut out,b",\"why\":");
+    ob_goals::quoted(&mut out,&why);
+    field(&mut out,b"rules",w.rules);
+    let mut pairs: Vec<u64> = vec_new();
+    let mut ids: Vec<u64> = vec_new();
+    let mut hyps: Vec<u64> = vec_new();
+    for k in 0usize..s.binders.len()/BINDER {
+        push(&mut ids,s.binders[BINDER*k]);
+        push(&mut pairs,s.binders[BINDER*k]);
+        push(&mut pairs,s.binders[BINDER*k+1]);
+    }
+    for k in 0usize..s.hyps.len()/HYP { push(&mut hyps,s.hyps[HYP*k]); }
+    let text = statement(&pairs,&hyps,s.claim,&w.t);
+    cat(&mut out,b",\"statement\":");
+    ob_goals::quoted(&mut out,&text);
+    cat(&mut out,b",\"values\":[");
+    let names = ob_term::printed_names(&ids,&mut w.t);
+    for k in 0usize..ids.len() {
+        let mut value: Vec<u8> = vec_new();
+        put_name(&mut value,&w.t,names[k]);
+        cat(&mut value,b" = ");
+        put_value(&mut value,&e,sg_value::value_of(&e,ids[k]),&w.t);
+        if k > 0 { cat(&mut out,b","); }
+        ob_goals::quoted(&mut out,&value);
+    }
+    cat(&mut out,b"]}");
+    if l.found.len() > 0 { cat(&mut l.found,b","); }
+    cat(&mut l.found,&out);
+}
+
+// ---- One goal ----------------------------------------------------------------
+
+// The rule by which the checker accepts obligation `i`, or nothing.
+fn accepts(k: &mut Kernel, w: &mut World, r: &Rules, g: &Obligations, b: &Bindings, i: usize) -> Vec<u8> uses alloc,io {
+    let mut evidence: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    let verdict = ns_search::search(&mut k,&mut w,&r,&g,&b,i,&mut evidence,&mut why);
+    if verdict != ACCEPTED { let none: Vec<u8> = vec_new(); return none; }
+    sg_attack::rule_name(&evidence)
+}
+
+// Note the places that a check has reached since the last call. With `times`
+// they count for a false goal.
+fn arrived(l: &mut Line, times: bool, seen: &mut Vec<u64>) uses alloc {
+    for k in 1usize..seen.len() {
+        if !goal_places::reached(k as u64) { continue; }
+        seen[k] = 1;
+        if times { l.times[k] += 1; }
+    }
+}
+
+// The goal itself comes first. It is true whenever it was accepted.
+fn version(n: u64, own: &Sheet, hides: bool, e: &Eval, random: &mut Random, t: &mut Terms) -> Sheet uses alloc {
+    if n == 0 { return sg_facts::copy_sheet(&own); }
+    sg_change::change(&e,&own,hides,&mut random,&mut t)
+}
+
+fn goal(o: &Options, name: &[u8], l: &mut Line, k: &mut Kernel, w: &mut World, r: &Rules, g: &mut Obligations, b: &Bindings, e: &mut Eval, i: usize, controlled: bool) -> Option<()> uses alloc,fs,io {
+    let own = sheet_of(&w,&g,i);
+    let mut nodes = sg_value::term_size(&w.t,own.claim);
+    for h in 0usize..own.hyps.len()/HYP { nodes += sg_value::term_size(&w.t,own.hyps[HYP*h]); }
+    if nodes > NODES || own.binders.len()/BINDER > BINDERS { return Some(()); }
+    // The changes depend on the program and the goal only.
+    let mut start = 0xcbf29ce484222325u64;
+    for j in 0usize..name.len() { start = (start ^ (name[j] as u64)) *% 0x100000001b3; }
+    let first = if w.rules == 1 { 1u64 } else { 0 };
+    let mut random = Random { s: start ^ ((i as u64)*2+first) };
+    l.goals += 1;
+    let mut seen: Vec<u64> = vec_new();
+    for place in 0usize..l.times.len() { push(&mut seen,0); }
+    arrived(&mut l,false,&mut seen);
+    let rule = accepts(&mut k,&mut w,&r,&g,&b,i);
+    arrived(&mut l,false,&mut seen);
+    let mut label: Vec<u8> = vec_new();
+    if rule.len() > 0 { cat(&mut label,&rule); } else { cat(&mut label,b"open"); }
+    if o.work > 0 && rule.len() > 0 && !controlled {
+        let mut a = sg_attack::attack(o.work,true);
+        let mut draws = Random { s: random.s ^ 1 };
+        let mut none: Vec<u8> = vec_new();
+        let passed = sg_attack::run(&mut a,&r,&g,&b,i,&mut k,&mut w,&mut draws,&mut none);
+        if a.counts.n.len() > 0 { l.proved += 1; }
+        sg_attack::add_all(&mut l.attack,&a.counts);
+    }
+    add_count(&mut l.accepted,&label,1);
+    let heads = [g.list[OB*i+OB_BINDERS], g.list[OB*i+OB_FACTS], g.list[OB*i+OB_CLAIM]];
+    for n in 0u64..o.changes+1 {
+        let new = version(n,&own,o.hides,&e,&mut random,&mut w.t);
+        // An open goal of the program itself matters only to the attack.
+        let open = n == 0 && rule.len() == 0;
+        if n > 0 && sg_facts::same_sheet(&new,&own) || open && o.work == 0 { continue; }
+        l.changed += 1;
+        let got = sg_facts::refute(&mut e,&r.d,&new,o.tries,&mut random,&mut w.t);
+        if got.met > 0 { l.satisfied += 1; }
+        if !got.hit { continue; }
+        if open { l.open += 1; }
+        l.wrong += 1;
+        add_count(&mut l.by_rule,&label,1);
+        let binders = chain(&mut w,&new.binders,BINDER);
+        let facts = chain(&mut w,&new.hyps,HYP);
+        g.list[OB*i+OB_BINDERS] = binders;
+        g.list[OB*i+OB_FACTS] = facts;
+        g.list[OB*i+OB_CLAIM] = new.claim;
+        let mut rules = accepts(&mut k,&mut w,&r,&g,&b,i);
+        let mut why: Vec<u8> = vec_new();
+        if rules.len() > 0 { cat(&mut why,b"accepted by "); cat(&mut why,&rules); }
+        else {
+            let mut a = sg_attack::attack(o.work,false);
+            let mut draws = Random { s: random.s ^ 1 };
+            let passed = sg_attack::run(&mut a,&r,&g,&b,i,&mut k,&mut w,&mut draws,&mut rules);
+            if passed { cat(&mut why,b"accepted by an attack: "); cat(&mut why,&rules); }
+            l.attempts += (o.work-a.work) as u64;
+            l.submitted += a.tried;
+        }
+        g.list[OB*i+OB_BINDERS] = heads[0];
+        g.list[OB*i+OB_FACTS] = heads[1];
+        g.list[OB*i+OB_CLAIM] = heads[2];
+        arrived(&mut l,true,&mut seen);
+        if why.len() == 0 { continue; }
+        if o.stop.len() > 0 { if host::write_mode(&o.stop,b"",420) < 0 { return None; } }
+        finding(&mut l,&mut w,&b,&e,i,n,&new,&why);
+    }
+    for place in 1usize..seen.len() {
+        if seen[place] == 0 { continue; }
+        push(&mut l.there,place as u64);
+        push(&mut l.there,w.rules);
+        push(&mut l.there,i as u64);
+    }
+    Some(())
+}
+
+// The place of (rules, i) in the pairs that a control names for a file, or
+// their number.
+fn place_of(only: &[u8], pairs: &[usize], rules: u64, i: usize) -> Option<usize> uses alloc {
+    for n in 0usize..pairs.len() {
+        let two = std::json_value::array_offsets(&only,pairs[n])?;
+        if two.len() != 2 { return None; }
+        let a = std::json_value::unsigned(&only,two[0])?;
+        let b = std::json_value::unsigned(&only,two[1])?;
+        if a == rules && b == i as u64 { return Some(n); }
+    }
+    Some(pairs.len())
+}
+
+// The goals of a program in one version of the language from number `first`
+// on. The answer is the number of the next goal when the program has to be
+// generated again, and otherwise 0.
+fn goals(o: &Options, name: &[u8], l: &mut Line, k: &mut Kernel, w: &mut World, first: usize, controlled: bool, only: &[u8], pairs: &[usize]) -> Option<usize> uses alloc,fs,io {
+    let _sound = ob_contract::check(&mut w)?;
+    let mut g = ob_items::enumerate(&mut w)?;
+    let words = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&words)?;
+    let r = np_compute::rules(&mut w,&g)?;
+    let build = b"0707070707070707070707070707070707070707070707070707070707070707";
+    let b = np_base::bindings(&mut w,&g,&seal,&build)?;
+    let mut why: Vec<u8> = vec_new();
+    let all = g.list.len()/OB;
+    if np_compute::unadmitted(&w,&r,&mut why) > 0 { return Some(0); }
+    let mut e = sg_value::evaluator(&mut w);
+    let whole = !ends_with(&name,b".json");
+    l.rules = w.rules;
+    // Take this many goals of each program, spread over all of them.
+    let mut step = (all+o.most-1)/o.most;
+    if step == 0 { step = 1; }
+    let mut i = first;
+    while i < all {
+        let at = i;
+        let mut mine = at/step;
+        i += step;
+        if controlled {
+            mine = place_of(&only,&pairs,w.rules,at)?;
+            if mine == pairs.len() { continue; }
+        }
+        // All shares work on a package, each on its own goals.
+        if !whole && mine%o.shares != o.share { continue; }
+        if o.stop.len() > 0 { if present(&o.stop) { return Some(0); } }
+        let done = goal(&o,&name,&mut l,&mut k,&mut w,&r,&mut g,&b,&mut e,at,controlled)?;
+        if w.t.cells.len() > CELLS && i < all { return Some(i); }
+    }
+    Some(0)
+}
+
+// The same from the Core. A program that the generator refuses has no goals.
+fn round(o: &Options, name: &[u8], l: &mut Line, k: &mut Kernel, core: &[u8], rules: u64, first: usize, controlled: bool, only: &[u8], pairs: &[usize]) -> Option<usize> uses alloc,fs,io {
+    let mut w = match ob_world::load(&core,rules) { Some(w) => w, None => { return Some(0); }, };
+    let mut next: Option<usize> = None;
+    match goals(&o,&name,&mut l,&mut k,&mut w,first,controlled,&only,&pairs) { Some(n) => { next = Some(n); }, None => {}, }
+    if w.failed { return Some(0); }
+    next
+}
+fn version_goals(o: &Options, name: &[u8], source: &[u8], rules: u64, l: &mut Line, k: &mut Kernel, controlled: bool, only: &[u8], pairs: &[usize]) -> Option<()> uses alloc,env,fs,io {
+    let mut core: Vec<u8> = vec_new();
+    let good = core_in(&name,&source,rules,&mut core)?;
+    if !good { return Some(()); }
+    let mut from = 0usize;
+    let mut more = true;
+    while more {
+        let next = round(&o,&name,&mut l,&mut k,&core,rules,from,controlled,&only,&pairs)?;
+        more = next > from;
+        from = next;
+    }
+    Some(())
+}
+
+// `pairs` has the goals that a control takes, when there is one.
+fn program(o: &Options, name: &[u8], source: &[u8], k: &mut Kernel, controlled: bool, only: &[u8], pairs: &[usize]) -> Option<()> uses alloc,env,fs,io {
+    let mut l = new_line(o.places);
+    for rules in 1u64..3 { let done = version_goals(&o,&name,&source,rules,&mut l,&mut k,controlled,&only,&pairs)?; }
+    print_line(&name,&l);
+    Some(())
+}
+
+fn report(what: &[u8], path: &[u8]) uses io {
+    eprint_bytes(b"goal_claims: ");
+    eprint_bytes(&what);
+    eprint_bytes(b" ");
+    eprint_bytes(&path);
+    eprint_bytes(b"\n");
+}
+
+// One file, the one after `taken` others that this run looks at. The answer
+// is their number with this one.
+fn file(o: &Options, path: &[u8], k: &mut Kernel, controlled: bool, only: &[u8], taken: usize) -> Option<usize> uses alloc,env,fs,io {
+    let name = std::path::file_name(&path)?;
+    let mut pairs: Vec<usize> = vec_new();
+    if controlled {
+        let at = std::json::field(&only,0,&name);
+        if at == only.len() { return Some(taken); }
+        let list = std::json_value::array_offsets(&only,at)?;
+        for n in 0usize..list.len() { core_types::append_index(&mut pairs,list[n]); }
+    }
+    if !ends_with(&name,b".json") && taken%o.shares != o.share { return Some(taken+1); }
+    let source = match contents(&path) { Some(text) => text, None => { report(b"cannot read",&path); return None; }, };
+    let done = program(&o,&name,&source,&mut k,controlled,&only,&pairs)?;
+    Some(taken+1)
+}
+
+fn all(o: &Options) -> Option<()> uses alloc,env,fs,io {
+    if !sg_attack::complete() { report(b"the attack does not know every rule of",b"the checker"); return None; }
+    let text = match contents(&o.kernel) { Some(text) => text, None => { report(b"cannot read",&o.kernel); return None; }, };
+    let mut k = match np_audited::kernel(&text) { Some(k) => k, None => { report(b"not the audited arithmetic checker:",&o.kernel); return None; }, };
+    let mut only: Vec<u8> = vec_new();
+    let controlled = o.only.len() > 0;
+    if controlled { let read = contents(&o.only)?; let checked = std::json_object::checked(&read)?; cat(&mut only,&checked); }
+    let mut taken = 0usize;
+    for f in 0usize..o.files.len() {
+        let next = match file(&o,&o.files[f],&mut k,controlled,&only,taken) { Some(n) => n, None => { report(b"failed on",&o.files[f]); return None; }, };
+        taken = next;
+    }
+    Some(())
+}
+
+fn started() -> Option<()> uses alloc,env,fs,io {
+    let o = match options() { Some(o) => o, None => {
+        eprint_bytes(b"usage: goal_claims [--changes N] [--tries N] [--most N] [--attack N] [--hides] [--share N OF] [--places N] [--only FILE] [--stop FILE] --kernel FILE FILE...\n");
+        return None;
+    }, };
+    all(&o)
+}
+
+pub fn run() -> u8 uses alloc,env,fs,io { match started() { Some(_) => 0, None => 1, } }

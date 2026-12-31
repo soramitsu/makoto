@@ -1,0 +1,1193 @@
+// The logic terms of appendix A1 section 8.1 and their printer.
+//
+// A term is the address of a block [kind, count, operands...] in `cells`.
+// Equal terms share one address, so equality is a comparison of addresses.
+// Operands are term addresses, except where the kind says otherwise:
+//   VAR     a binder identity
+//   CONST, INT, NAT and names of modules, types and fields are identities
+//           in the string table `names`
+// A binder identity is an index into `spelling`. Identities grow in the
+// order of creation, and joins sort goal binders by them.
+//
+// Running out of memory stops the program. Every other refusal is an error
+// of the caller, so the constructors return plain values.
+use image::Image;
+use image::intern;
+
+pub const UNIT_C: u64 = 1;
+pub const BOOL_C: u64 = 2;
+pub const INT_C: u64 = 3;
+pub const PROP_C: u64 = 4;
+pub const LIST_C: u64 = 5;
+pub const VECTOR_C: u64 = 6;
+pub const MAP_C: u64 = 7;
+pub const SET_C: u64 = 8;
+pub const OPTION_C: u64 = 9;
+pub const NAMED_C: u64 = 10;
+
+pub const VAR: u64 = 20;
+pub const CONST: u64 = 21;
+pub const HOLE: u64 = 22;
+pub const CTOR: u64 = 23;
+pub const SPECFN: u64 = 24;
+pub const INT: u64 = 25;
+pub const NAT: u64 = 26;
+pub const TRUE: u64 = 27;
+pub const FALSE: u64 = 28;
+pub const BTRUE: u64 = 29;
+pub const BFALSE: u64 = 30;
+pub const UNIT: u64 = 31;
+pub const TYPE: u64 = 32;
+pub const APP: u64 = 33;
+pub const INFIX: u64 = 34;
+pub const NOT: u64 = 35;
+pub const NEG: u64 = 36;
+pub const BNOT: u64 = 37;
+pub const FORALL: u64 = 38;
+pub const EXISTS: u64 = 39;
+pub const LET: u64 = 40;
+pub const ITE: u64 = 41;
+pub const DITE: u64 = 42;
+pub const CITE: u64 = 43;
+pub const CDITE: u64 = 44;
+// The scrutinee, then a pattern and a body for each arm.
+pub const MATCH: u64 = 45;
+pub const PROJ: u64 = 46;
+// The carrier, then a field name and a value for each field.
+pub const STRUCT: u64 = 47;
+pub const UPDATE: u64 = 48;
+// The element carrier, then the elements.
+pub const LIST: u64 = 49;
+pub const NONE: u64 = 50;
+
+// The operand of P_SOME is a binder identity plus one, or 0 for `_`.
+pub const P_SOME: u64 = 60;
+pub const P_NONE: u64 = 61;
+pub const P_CTOR: u64 = 62;
+pub const P_WILD: u64 = 63;
+
+pub const ADD: u64 = 0;
+pub const SUB: u64 = 1;
+pub const MUL: u64 = 2;
+pub const DIV: u64 = 3;
+pub const MOD: u64 = 4;
+pub const EQ: u64 = 5;
+pub const NE: u64 = 6;
+pub const LT: u64 = 7;
+pub const LE: u64 = 8;
+pub const GT: u64 = 9;
+pub const GE: u64 = 10;
+pub const AND: u64 = 11;
+pub const OR: u64 = 12;
+pub const IMP: u64 = 13;
+pub const IFF: u64 = 14;
+
+pub struct Terms {
+    pub cells: Vec<u64>,
+    // Open addressing over addresses. Zero is free.
+    buckets: Vec<usize>,
+    count: usize,
+    pub names: Image,
+    // 0 is a conditional witness, 1 a synthetic let of a recursive
+    // definition, and otherwise a string identity plus 2.
+    pub spelling: Vec<u64>,
+}
+
+pub fn push(v: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,x);
+}
+
+pub fn cat(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = vec_try_reserve(&mut out,text.len());
+    assert ok;
+    vec_extend_from_slice(&mut out,&text);
+}
+
+pub fn cat_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut size = 1usize;
+    let mut top = 1u64;
+    while n / top >= 10 { top *= 10; size += 1; }
+    let ok = vec_try_reserve(&mut out,size);
+    assert ok;
+    while size > 0 {
+        vec_push(&mut out,(48 + (n / top) % 10) as u8);
+        if top >= 10 { top /= 10; }
+        size -= 1;
+    }
+}
+
+pub fn copy(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&text);
+    out
+}
+
+fn zeros(size: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut v,size);
+    assert ok;
+    let mut left = size;
+    while left > 0 { vec_push(&mut v,0usize); left -= 1; }
+    v
+}
+
+pub fn new_terms() -> Option<Terms> uses alloc {
+    let names = image::empty()?;
+    let buckets = zeros(4096);
+    let mut t = Terms { cells: vec_new(), buckets: buckets, count: 0, names: names, spelling: vec_new() };
+    push(&mut t.cells,0);
+    // Identity 0 is never used, so a zero cell cannot name a binder.
+    push(&mut t.spelling,0);
+    Some(t)
+}
+
+pub fn name(text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    match intern(&mut t.names,&text) {
+        Some(id) => id,
+        None => { assert false; 0u64 },
+    }
+}
+
+pub fn kind(t: &Terms, a: u64) -> u64 { t.cells[a as usize] }
+pub fn count(t: &Terms, a: u64) -> usize { t.cells[(a as usize)+1] as usize }
+pub fn arg(t: &Terms, a: u64, i: usize) -> u64 {
+    assert i < t.cells[(a as usize)+1] as usize;
+    t.cells[(a as usize)+2+i]
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    let low = ((h ^ (x & 4294967295)) * 2654435761) & 4294967295;
+    (low ^ (low >> 15) ^ (x >> 32)) & 4294967295
+}
+
+fn node_hash(t: &Terms, a: usize) -> u64 {
+    let mut h = mix(2166136261,t.cells[a]);
+    let n = t.cells[a+1] as usize;
+    for i in 0usize..n { h = mix(h,t.cells[a+2+i]); }
+    h
+}
+
+fn grow(t: &mut Terms) uses alloc {
+    let size = t.buckets.len()*2;
+    let mut next = zeros(size);
+    for i in 0usize..t.buckets.len() {
+        let a = t.buckets[i];
+        if a == 0 { continue; }
+        let mut at = (node_hash(&t,a) % (size as u64)) as usize;
+        while next[at] != 0 { at = if at+1 == size { 0usize } else { at+1 }; }
+        next[at] = a;
+    }
+    t.buckets = next;
+}
+
+pub fn mk(kind: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut h = mix(2166136261,kind);
+    for i in 0usize..xs.len() { h = mix(h,xs[i]); }
+    if (t.count+1)*2 > t.buckets.len() { grow(&mut t); }
+    let size = t.buckets.len();
+    let mut at = (h % (size as u64)) as usize;
+    while t.buckets[at] != 0 {
+        let a = t.buckets[at];
+        if t.cells[a] == kind && t.cells[a+1] == xs.len() as u64 {
+            let mut same = true;
+            let mut i = 0usize;
+            while same && i < xs.len() {
+                if t.cells[a+2+i] != xs[i] { same = false; }
+                i += 1;
+            }
+            if same { return a as u64; }
+        }
+        at = if at+1 == size { 0usize } else { at+1 };
+    }
+    let a = t.cells.len();
+    let ok = vec_try_reserve(&mut t.cells,xs.len()+2);
+    assert ok;
+    vec_push(&mut t.cells,kind);
+    vec_push(&mut t.cells,xs.len() as u64);
+    for i in 0usize..xs.len() { vec_push(&mut t.cells,xs[i]); }
+    t.buckets[at] = a;
+    t.count += 1;
+    a as u64
+}
+
+pub fn mk1(kind: u64, a: u64, t: &mut Terms) -> u64 uses alloc { let xs = [a]; mk(kind,&xs,&mut t) }
+pub fn mk2(kind: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { let xs = [a, b]; mk(kind,&xs,&mut t) }
+pub fn mk3(kind: u64, a: u64, b: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c];
+    mk(kind,&xs,&mut t)
+}
+pub fn mk4(kind: u64, a: u64, b: u64, c: u64, d: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c, d];
+    mk(kind,&xs,&mut t)
+}
+pub fn mk5(kind: u64, a: u64, b: u64, c: u64, d: u64, e: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c, d, e];
+    mk(kind,&xs,&mut t)
+}
+
+// Binders.
+fn new_binder(spelling: u64, t: &mut Terms) -> u64 uses alloc {
+    let id = t.spelling.len() as u64;
+    push(&mut t.spelling,spelling);
+    id
+}
+pub fn binder_named(id: u64, t: &mut Terms) -> u64 uses alloc { new_binder(id+2,&mut t) }
+pub fn binder(text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let id = name(&text,&mut t);
+    new_binder(id+2,&mut t)
+}
+pub fn witness(t: &mut Terms) -> u64 uses alloc { new_binder(0,&mut t) }
+pub fn match_let(t: &mut Terms) -> u64 uses alloc { new_binder(1,&mut t) }
+pub fn var(b: u64, t: &mut Terms) -> u64 uses alloc { mk1(VAR,b,&mut t) }
+
+// Constructors.
+pub fn leaf(kind: u64, t: &mut Terms) -> u64 uses alloc {
+    let none: Vec<u64> = vec_new();
+    mk(kind,&none,&mut t)
+}
+pub fn yes(t: &mut Terms) -> u64 uses alloc { leaf(TRUE,&mut t) }
+pub fn no(t: &mut Terms) -> u64 uses alloc { leaf(FALSE,&mut t) }
+pub fn cst(text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let id = name(&text,&mut t);
+    mk1(CONST,id,&mut t)
+}
+pub fn app(head: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    push(&mut all,head);
+    for i in 0usize..xs.len() { push(&mut all,xs[i]); }
+    mk(APP,&all,&mut t)
+}
+pub fn call(text: &[u8], xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let head = cst(&text,&mut t);
+    app(head,&xs,&mut t)
+}
+pub fn call1(text: &[u8], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a];
+    call(&text,&xs,&mut t)
+}
+pub fn call2(text: &[u8], a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b];
+    call(&text,&xs,&mut t)
+}
+pub fn call3(text: &[u8], a: u64, b: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c];
+    call(&text,&xs,&mut t)
+}
+pub fn call4(text: &[u8], a: u64, b: u64, c: u64, d: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c, d];
+    call(&text,&xs,&mut t)
+}
+pub fn infix(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { mk3(INFIX,op,a,b,&mut t) }
+pub fn eq(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { infix(EQ,a,b,&mut t) }
+pub fn le(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { infix(LE,a,b,&mut t) }
+pub fn lt(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { infix(LT,a,b,&mut t) }
+pub fn and(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { infix(AND,a,b,&mut t) }
+pub fn imp(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { infix(IMP,a,b,&mut t) }
+pub fn not(a: u64, t: &mut Terms) -> u64 uses alloc { mk1(NOT,a,&mut t) }
+// A numeral is its canonical decimal text.
+pub fn int_text(text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let id = name(&text,&mut t);
+    mk1(INT,id,&mut t)
+}
+pub fn num(n: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cat_number(&mut text,n);
+    int_text(&text,&mut t)
+}
+pub fn natural(n: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cat_number(&mut text,n);
+    let id = name(&text,&mut t);
+    mk1(NAT,id,&mut t)
+}
+pub fn type_arg(c: u64, t: &mut Terms) -> u64 uses alloc { mk1(TYPE,c,&mut t) }
+pub fn seq_len(e: u64, t: &mut Terms) -> u64 uses alloc { call1(b"Makoto.Seq.len",e,&mut t) }
+pub fn seq_get(e: u64, i: u64, t: &mut Terms) -> u64 uses alloc {
+    call2(b"Makoto.Seq.get",e,i,&mut t)
+}
+pub fn proj(e: u64, field: u64, t: &mut Terms) -> u64 uses alloc { mk2(PROJ,e,field,&mut t) }
+
+pub fn is_true(t: &Terms, a: u64) -> bool { t.cells[a as usize] == TRUE }
+
+// A right-associated conjunction. Its identity is `True`.
+pub fn conj_keep(parts: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if parts.len() == 0 { return yes(&mut t); }
+    let mut i = parts.len()-1;
+    let mut out = parts[i];
+    while i > 0 {
+        i -= 1;
+        out = and(parts[i],out,&mut t);
+    }
+    out
+}
+
+// Only well-formedness facts drop their `True` components.
+pub fn conj(parts: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..parts.len() { if !is_true(&t,parts[i]) { push(&mut kept,parts[i]); } }
+    conj_keep(&kept,&mut t)
+}
+
+pub fn disj(parts: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if parts.len() == 0 { return no(&mut t); }
+    let mut i = parts.len()-1;
+    let mut out = parts[i];
+    while i > 0 {
+        i -= 1;
+        out = infix(OR,parts[i],out,&mut t);
+    }
+    out
+}
+
+// The chain g1 -> (g2 -> ... -> body). A `True` body erases the guards.
+pub fn imp_chain(guards: &[u64], body: u64, t: &mut Terms) -> u64 uses alloc {
+    if is_true(&t,body) { return body; }
+    let mut out = body;
+    let mut i = guards.len();
+    while i > 0 {
+        i -= 1;
+        out = imp(guards[i],out,&mut t);
+    }
+    out
+}
+
+// Built only from truth values, connectives and comparisons (A1 section 7).
+pub fn decidable(t: &Terms, a: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&t,a);
+    if k == TRUE || k == FALSE { return true; }
+    if k == NOT { return decidable(&t,arg(&t,a,0),fuel-1); }
+    if k != INFIX { return false; }
+    let op = arg(&t,a,0);
+    if op == AND || op == OR || op == IMP || op == IFF {
+        return decidable(&t,arg(&t,a,1),fuel-1) && decidable(&t,arg(&t,a,2),fuel-1);
+    }
+    op >= EQ && op <= GE
+}
+
+// Templates. `tm(b"(-> (<= 0 $0) (= $1 $2))",&xs,&mut t)` builds a term from
+// a prefix form, where $k is operand k of `xs`. Nested constructor calls
+// would lend the arena twice, and named steps hide the shape of a goal.
+//   12 #12      an integer and a natural numeral
+//   (= a b)     an infix operator: + - * / % = != < <= > >= & | -> <->
+//   (! a) (neg a) (~ a)    logical, integer and Boolean negation
+//   (if c a b)  a decidable conditional
+//   (all $b $c a) (ex $b $c a)    binder identity, carrier and body
+//   (. a f)     the projection a.f
+//   (f a b)     an application. Any other word is a constant.
+struct Reader { at: usize }
+
+fn word_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 32 && s[i] != 40 && s[i] != 41 { i += 1; }
+    i
+}
+
+fn is_word(s: &[u8], a: usize, b: usize, word: &[u8]) -> bool {
+    if b-a != word.len() { return false; }
+    for i in 0usize..word.len() { if s[a+i] != word[i] { return false; } }
+    true
+}
+
+fn infix_op(s: &[u8], a: usize, b: usize) -> u64 {
+    if is_word(&s,a,b,b"+") { return ADD; }
+    if is_word(&s,a,b,b"-") { return SUB; }
+    if is_word(&s,a,b,b"*") { return MUL; }
+    if is_word(&s,a,b,b"/") { return DIV; }
+    if is_word(&s,a,b,b"%") { return MOD; }
+    if is_word(&s,a,b,b"=") { return EQ; }
+    if is_word(&s,a,b,b"!=") { return NE; }
+    if is_word(&s,a,b,b"<") { return LT; }
+    if is_word(&s,a,b,b"<=") { return LE; }
+    if is_word(&s,a,b,b">") { return GT; }
+    if is_word(&s,a,b,b">=") { return GE; }
+    if is_word(&s,a,b,b"&") { return AND; }
+    if is_word(&s,a,b,b"|") { return OR; }
+    if is_word(&s,a,b,b"->") { return IMP; }
+    if is_word(&s,a,b,b"<->") { return IFF; }
+    99
+}
+
+fn atom(s: &[u8], a: usize, b: usize, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if s[a] == 36 {
+        let mut k = 0usize;
+        for i in a+1..b { k = k*10 + (s[i]-48) as usize; }
+        return xs[k];
+    }
+    if s[a] >= 48 && s[a] <= 57 { return int_text(&s[a..b],&mut t); }
+    if s[a] == 35 {
+        let id = name(&s[a+1..b],&mut t);
+        return mk1(NAT,id,&mut t);
+    }
+    if is_word(&s,a,b,b"True") { return leaf(TRUE,&mut t); }
+    if is_word(&s,a,b,b"False") { return leaf(FALSE,&mut t); }
+    if is_word(&s,a,b,b"true") { return leaf(BTRUE,&mut t); }
+    if is_word(&s,a,b,b"false") { return leaf(BFALSE,&mut t); }
+    if is_word(&s,a,b,b"_") { return leaf(HOLE,&mut t); }
+    cst(&s[a..b],&mut t)
+}
+
+fn form(s: &[u8], r: &mut Reader, xs: &[u64], t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    assert fuel > 0;
+    while s[r.at] == 32 { r.at += 1; }
+    let a = r.at;
+    if s[a] != 40 {
+        let b = word_end(&s,a);
+        r.at = b;
+        return atom(&s,a,b,&xs,&mut t);
+    }
+    let b = word_end(&s,a+1);
+    r.at = b;
+    let mut parts: Vec<u64> = vec_new();
+    let op = infix_op(&s,a+1,b);
+    if op != 99 { push(&mut parts,op); }
+    let projection = is_word(&s,a+1,b,b".");
+    while s[r.at] == 32 { r.at += 1; }
+    while s[r.at] != 41 {
+        if projection && parts.len() == 1 {
+            let c = word_end(&s,r.at);
+            let id = name(&s[r.at..c],&mut t);
+            push(&mut parts,id);
+            r.at = c;
+        } else {
+            let x = form(&s,&mut r,&xs,&mut t,fuel-1);
+            push(&mut parts,x);
+        }
+        while s[r.at] == 32 { r.at += 1; }
+    }
+    r.at += 1;
+    if op != 99 { assert parts.len() == 3; return mk(INFIX,&parts,&mut t); }
+    if projection { assert parts.len() == 2; return mk(PROJ,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"!") { return mk(NOT,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"neg") { return mk(NEG,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"~") { return mk(BNOT,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"if") { assert parts.len() == 3; return mk(ITE,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"all") { assert parts.len() == 3; return mk(FORALL,&parts,&mut t); }
+    if is_word(&s,a+1,b,b"ex") { assert parts.len() == 3; return mk(EXISTS,&parts,&mut t); }
+    let head = atom(&s,a+1,b,&xs,&mut t);
+    app(head,&parts,&mut t)
+}
+
+pub fn tm(s: &[u8], xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut r = Reader { at: 0 };
+    let out = form(&s,&mut r,&xs,&mut t,32);
+    assert r.at == s.len();
+    out
+}
+pub fn t1(s: &[u8], a: u64, t: &mut Terms) -> u64 uses alloc { let xs = [a]; tm(&s,&xs,&mut t) }
+pub fn t2(s: &[u8], a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { let xs = [a, b]; tm(&s,&xs,&mut t) }
+pub fn t3(s: &[u8], a: u64, b: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c];
+    tm(&s,&xs,&mut t)
+}
+pub fn t4(s: &[u8], a: u64, b: u64, c: u64, d: u64, t: &mut Terms) -> u64 uses alloc {
+    let xs = [a, b, c, d];
+    tm(&s,&xs,&mut t)
+}
+
+// The subterms of a term, in order. Binders, carriers and names are not terms.
+pub fn children(t: &Terms, a: u64, out: &mut Vec<u64>) uses alloc {
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    if k == APP { for i in 0usize..n { push(&mut out,arg(&t,a,i)); } }
+    if k == NOT || k == NEG || k == BNOT || k == PROJ { push(&mut out,arg(&t,a,0)); }
+    if k == INFIX { push(&mut out,arg(&t,a,1)); push(&mut out,arg(&t,a,2)); }
+    if k == FORALL || k == EXISTS { push(&mut out,arg(&t,a,2)); }
+    if k == LET { push(&mut out,arg(&t,a,2)); push(&mut out,arg(&t,a,3)); }
+    if k == ITE { for i in 0usize..3 { push(&mut out,arg(&t,a,i)); } }
+    if k == DITE || k == CITE { for i in 1usize..4 { push(&mut out,arg(&t,a,i)); } }
+    if k == CDITE { for i in 2usize..5 { push(&mut out,arg(&t,a,i)); } }
+    if k == UPDATE { push(&mut out,arg(&t,a,0)); push(&mut out,arg(&t,a,2)); }
+    if k == LIST { for i in 1usize..n { push(&mut out,arg(&t,a,i)); } }
+    if k == MATCH || k == STRUCT {
+        if k == MATCH { push(&mut out,arg(&t,a,0)); }
+        let mut i = 2usize;
+        while i < n { push(&mut out,arg(&t,a,i)); i += 2; }
+    }
+}
+
+// Printer. Names are chosen while a whole declaration is printed.
+pub struct Printer {
+    pub out: Vec<u8>,
+    // Active binders, innermost last. Name k occupies
+    // chosen[starts[k]..starts[k + 1]].
+    ids: Vec<u64>,
+    starts: Vec<usize>,
+    chosen: Vec<u8>,
+    used: usize,
+    next_z: u64,
+    next_witness: u64,
+    next_let: u64,
+    failed: bool,
+}
+
+pub fn printer() -> Printer uses alloc {
+    let starts = zeros(1);
+    let mut p = Printer { out: vec_new(), ids: vec_new(), starts: starts, chosen: vec_new(), used: 0, next_z: 0, next_witness: 1, next_let: 0, failed: false };
+    p
+}
+
+// A false answer reports an occurrence without a binder.
+pub fn printed(p: &Printer) -> bool { !p.failed }
+
+pub fn put(p: &mut Printer, text: &[u8]) uses alloc { cat(&mut p.out,&text); }
+
+fn put_name(p: &mut Printer, t: &Terms, id: u64) uses alloc {
+    let i = id as usize;
+    cat(&mut p.out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+}
+
+fn active(p: &Printer, name: &[u8]) -> bool {
+    for k in 0usize..p.ids.len() {
+        let a = p.starts[k];
+        let n = p.starts[k+1]-a;
+        if n != name.len() { continue; }
+        let mut same = true;
+        for i in 0usize..n { if p.chosen[a+i] != name[i] { same = false; break; } }
+        if same { return true; }
+    }
+    false
+}
+
+// Write behind the names in use. Bytes past `used` are left over.
+fn append(p: &mut Printer, text: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        let at = p.used;
+        if at < p.chosen.len() { p.chosen[at] = text[i]; }
+        else {
+            let ok = vec_try_reserve(&mut p.chosen,1);
+            assert ok;
+            vec_push(&mut p.chosen,text[i]);
+        }
+        p.used = at+1;
+    }
+}
+
+fn numbered(p: &mut Printer, base: usize, prefix: &[u8], n: u64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cat_number(&mut text,n);
+    p.used = base;
+    append(&mut p,&prefix);
+    append(&mut p,&text);
+}
+
+fn choose(p: &mut Printer, b: u64, t: &Terms) -> Vec<u8> uses alloc {
+    let wanted = t.spelling[b as usize];
+    let base = p.used;
+    if wanted == 0 {
+        let n = p.next_witness;
+        numbered(&mut p,base,b"c",n);
+        p.next_witness += 1;
+    } else if wanted == 1 {
+        let n = p.next_let;
+        numbered(&mut p,base,b"m",n);
+        p.next_let += 1;
+    } else {
+        let i = (wanted-2) as usize;
+        append(&mut p,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+    }
+    while active(&p,&p.chosen[base..p.used]) {
+        let n = p.next_z;
+        numbered(&mut p,base,b"z",n);
+        p.next_z += 1;
+    }
+    let name = copy(&p.chosen[base..p.used]);
+    p.used = base;
+    name
+}
+
+fn enter(p: &mut Printer, b: u64, name: &[u8]) uses alloc {
+    push(&mut p.ids,b);
+    append(&mut p,&name);
+    let end = p.used;
+    let ok = vec_try_reserve(&mut p.starts,1);
+    assert ok;
+    vec_push(&mut p.starts,end);
+}
+
+pub fn open(p: &mut Printer, b: u64, t: &Terms) uses alloc {
+    let name = choose(&mut p,b,&t);
+    enter(&mut p,b,&name);
+}
+
+pub fn open_put(p: &mut Printer, b: u64, t: &Terms) uses alloc {
+    let name = choose(&mut p,b,&t);
+    enter(&mut p,b,&name);
+    put(&mut p,&name);
+}
+
+pub fn close(p: &mut Printer) {
+    let last = p.ids.len()-1;
+    let id = vec_remove(&mut p.ids,last);
+    let end = vec_remove(&mut p.starts,last+1);
+    p.used = p.starts[last];
+}
+
+fn carrier_atomic(t: &Terms, c: u64) -> bool {
+    let k = kind(&t,c);
+    k <= PROP_C || k == NAMED_C
+}
+
+fn put_type_name(p: &mut Printer, t: &Terms, module: u64, ty: u64) uses alloc {
+    put(&mut p,b"MakotoPkg.m_");
+    put_name(&mut p,&t,module);
+    put(&mut p,b".T_");
+    put_name(&mut p,&t,ty);
+}
+
+pub fn put_carrier(p: &mut Printer, t: &Terms, c: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    let k = kind(&t,c);
+    if k == UNIT_C { put(&mut p,b"Unit"); }
+    else if k == BOOL_C { put(&mut p,b"Bool"); }
+    else if k == INT_C { put(&mut p,b"Int"); }
+    else if k == PROP_C { put(&mut p,b"Prop"); }
+    else if k == LIST_C { put(&mut p,b"List "); put_carrier_atomic(&mut p,&t,arg(&t,c,0),fuel-1); }
+    else if k == VECTOR_C { put(&mut p,b"Makoto.V2.Vec "); put_carrier_atomic(&mut p,&t,arg(&t,c,0),fuel-1); }
+    else if k == OPTION_C { put(&mut p,b"Option "); put_carrier_atomic(&mut p,&t,arg(&t,c,0),fuel-1); }
+    else if k == MAP_C {
+        put_carrier_atomic(&mut p,&t,arg(&t,c,0),fuel-1);
+        put(&mut p,b" → Option ");
+        put_carrier_atomic(&mut p,&t,arg(&t,c,1),fuel-1);
+    } else if k == SET_C {
+        put_carrier_atomic(&mut p,&t,arg(&t,c,0),fuel-1);
+        put(&mut p,b" → Bool");
+    } else { put_type_name(&mut p,&t,arg(&t,c,0),arg(&t,c,1)); }
+}
+
+fn put_carrier_atomic(p: &mut Printer, t: &Terms, c: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    if carrier_atomic(&t,c) { put_carrier(&mut p,&t,c,fuel-1); return; }
+    put(&mut p,b"(");
+    put_carrier(&mut p,&t,c,fuel-1);
+    put(&mut p,b")");
+}
+
+fn name_like(t: &Terms, a: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&t,a);
+    if k == VAR || k == CONST || k == CTOR || k == SPECFN { return true; }
+    k == PROJ && name_like(&t,arg(&t,a,0),fuel-1)
+}
+
+// An identifier, a literal, or text with its own parentheses.
+fn atomic(t: &Terms, a: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&t,a);
+    if k <= UNIT || k == STRUCT || k == LIST || k == NONE { return true; }
+    if k == TYPE { return carrier_atomic(&t,arg(&t,a,0)); }
+    if k == APP { return count(&t,a) == 1 && atomic(&t,arg(&t,a,0),fuel-1); }
+    k == PROJ && name_like(&t,arg(&t,a,0),fuel-1)
+}
+
+pub fn put_atomic(p: &mut Printer, a: u64, t: &Terms, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    if atomic(&t,a,fuel) { put_term(&mut p,a,&t,fuel-1); return; }
+    put(&mut p,b"(");
+    put_term(&mut p,a,&t,fuel-1);
+    put(&mut p,b")");
+}
+
+fn put_ctor(p: &mut Printer, t: &Terms, module: u64, ty: u64, variant: u64) uses alloc {
+    put_type_name(&mut p,&t,module,ty);
+    put(&mut p,b".v_");
+    put_name(&mut p,&t,variant);
+}
+
+// Specification instances contain punctuation and are spelled in hex.
+pub fn spec_spelling(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut coded = false;
+    for i in 0usize..text.len() { if text[i] == 60 { coded = true; } }
+    if text.len() >= 6 && std::bytes::equal(&text[text.len()-6..text.len()],b"::view") { coded = true; }
+    if coded { return encoded(&text); }
+    copy(&text)
+}
+
+pub fn encoded(text: &[u8]) -> Vec<u8> uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut out,1+2*text.len());
+    assert ok;
+    vec_push(&mut out,48u8);
+    for i in 0usize..text.len() {
+        vec_push(&mut out,digits[(text[i] >> 4) as usize]);
+        vec_push(&mut out,digits[(text[i] & 15) as usize]);
+    }
+    out
+}
+
+fn put_op(p: &mut Printer, op: u64) uses alloc {
+    if op == ADD { put(&mut p,b"+"); }
+    else if op == SUB { put(&mut p,b"-"); }
+    else if op == MUL { put(&mut p,b"*"); }
+    else if op == DIV { put(&mut p,b"/"); }
+    else if op == MOD { put(&mut p,b"%"); }
+    else if op == EQ { put(&mut p,b"="); }
+    else if op == NE { put(&mut p,b"≠"); }
+    else if op == LT { put(&mut p,b"<"); }
+    else if op == LE { put(&mut p,b"≤"); }
+    else if op == GT { put(&mut p,b">"); }
+    else if op == GE { put(&mut p,b"≥"); }
+    else if op == AND { put(&mut p,b"∧"); }
+    else if op == OR { put(&mut p,b"∨"); }
+    else if op == IMP { put(&mut p,b"→"); }
+    else { put(&mut p,b"↔"); }
+}
+
+fn put_var(p: &mut Printer, b: u64) uses alloc {
+    let mut i = p.ids.len();
+    while i > 0 {
+        i -= 1;
+        if p.ids[i] == b {
+            let name = copy(&p.chosen[p.starts[i]..p.starts[i+1]]);
+            put(&mut p,&name);
+            return;
+        }
+    }
+    p.failed = true;
+}
+
+pub fn put_term(p: &mut Printer, a: u64, t: &Terms, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    let k = kind(&t,a);
+    if k == VAR { put_var(&mut p,arg(&t,a,0)); }
+    else if k == CONST { put_name(&mut p,&t,arg(&t,a,0)); }
+    else if k == HOLE { put(&mut p,b"_"); }
+    else if k == CTOR { put_ctor(&mut p,&t,arg(&t,a,0),arg(&t,a,1),arg(&t,a,2)); }
+    else if k == SPECFN {
+        put(&mut p,b"MakotoPkg.m_");
+        put_name(&mut p,&t,arg(&t,a,0));
+        put(&mut p,b".sf_");
+        let id = arg(&t,a,1) as usize;
+        let text = spec_spelling(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]);
+        put(&mut p,&text);
+    }
+    else if k == INT { put(&mut p,b"("); put_name(&mut p,&t,arg(&t,a,0)); put(&mut p,b" : Int)"); }
+    else if k == NAT { put(&mut p,b"("); put_name(&mut p,&t,arg(&t,a,0)); put(&mut p,b" : Nat)"); }
+    else if k == TRUE { put(&mut p,b"True"); }
+    else if k == FALSE { put(&mut p,b"False"); }
+    else if k == BTRUE { put(&mut p,b"true"); }
+    else if k == BFALSE { put(&mut p,b"false"); }
+    else if k == UNIT { put(&mut p,b"()"); }
+    else if k == TYPE { put_carrier(&mut p,&t,arg(&t,a,0),fuel-1); }
+    else if k == APP {
+        put_term(&mut p,arg(&t,a,0),&t,fuel-1);
+        for i in 1usize..count(&t,a) {
+            put(&mut p,b" ");
+            put_atomic(&mut p,arg(&t,a,i),&t,fuel-1);
+        }
+    }
+    else if k == INFIX {
+        put_atomic(&mut p,arg(&t,a,1),&t,fuel-1);
+        put(&mut p,b" ");
+        put_op(&mut p,arg(&t,a,0));
+        put(&mut p,b" ");
+        put_atomic(&mut p,arg(&t,a,2),&t,fuel-1);
+    }
+    else if k == NOT { put(&mut p,b"¬"); put_atomic(&mut p,arg(&t,a,0),&t,fuel-1); }
+    else if k == NEG { put(&mut p,b"-"); put_atomic(&mut p,arg(&t,a,0),&t,fuel-1); }
+    else if k == BNOT { put(&mut p,b"!"); put_atomic(&mut p,arg(&t,a,0),&t,fuel-1); }
+    else if k == PROJ {
+        put_atomic(&mut p,arg(&t,a,0),&t,fuel-1);
+        put(&mut p,b".");
+        put_name(&mut p,&t,arg(&t,a,1));
+    }
+    else if k >= FORALL && k <= CDITE { put_binding(&mut p,a,&t,fuel-1); }
+    else if k == MATCH { put_match(&mut p,a,&t,fuel-1); }
+    else { put_record(&mut p,a,&t,fuel-1); }
+}
+
+fn put_binding(p: &mut Printer, a: u64, t: &Terms, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    let k = kind(&t,a);
+    if k == FORALL || k == EXISTS {
+        if k == FORALL { put(&mut p,b"∀ "); } else { put(&mut p,b"∃ "); }
+        open_put(&mut p,arg(&t,a,0),&t);
+        put(&mut p,b" : ");
+        put_carrier(&mut p,&t,arg(&t,a,1),fuel-1);
+        put(&mut p,b", ");
+        put_term(&mut p,arg(&t,a,2),&t,fuel-1);
+        close(&mut p);
+        return;
+    }
+    if k == LET {
+        // The name comes first. The value lies outside the binder's scope.
+        let id = choose(&mut p,arg(&t,a,0),&t);
+        put(&mut p,b"let ");
+        put(&mut p,&id);
+        put(&mut p,b" : ");
+        put_carrier(&mut p,&t,arg(&t,a,1),fuel-1);
+        put(&mut p,b" := ");
+        put_term(&mut p,arg(&t,a,2),&t,fuel-1);
+        put(&mut p,b"; ");
+        enter(&mut p,arg(&t,a,0),&id);
+        put_term(&mut p,arg(&t,a,3),&t,fuel-1);
+        close(&mut p);
+        return;
+    }
+    if k == ITE {
+        put(&mut p,b"if ");
+        put_term(&mut p,arg(&t,a,0),&t,fuel-1);
+        put(&mut p,b" then ");
+        put_atomic(&mut p,arg(&t,a,1),&t,fuel-1);
+        put(&mut p,b" else ");
+        put_atomic(&mut p,arg(&t,a,2),&t,fuel-1);
+        return;
+    }
+    if k == DITE {
+        let id = choose(&mut p,arg(&t,a,0),&t);
+        put(&mut p,b"if ");
+        put(&mut p,&id);
+        put(&mut p,b" : ");
+        put_term(&mut p,arg(&t,a,1),&t,fuel-1);
+        put(&mut p,b" then ");
+        enter(&mut p,arg(&t,a,0),&id);
+        put_atomic(&mut p,arg(&t,a,2),&t,fuel-1);
+        close(&mut p);
+        put(&mut p,b" else ");
+        enter(&mut p,arg(&t,a,0),&id);
+        put_atomic(&mut p,arg(&t,a,3),&t,fuel-1);
+        close(&mut p);
+        return;
+    }
+    if k == CITE {
+        put(&mut p,b"@ite ");
+        put_carrier_atomic(&mut p,&t,arg(&t,a,0),fuel-1);
+        put(&mut p,b" ");
+        put_atomic(&mut p,arg(&t,a,1),&t,fuel-1);
+        put(&mut p,b" (Classical.propDecidable _) ");
+        put_atomic(&mut p,arg(&t,a,2),&t,fuel-1);
+        put(&mut p,b" ");
+        put_atomic(&mut p,arg(&t,a,3),&t,fuel-1);
+        return;
+    }
+    let id = choose(&mut p,arg(&t,a,1),&t);
+    put(&mut p,b"@dite ");
+    put_carrier_atomic(&mut p,&t,arg(&t,a,0),fuel-1);
+    put(&mut p,b" ");
+    put_atomic(&mut p,arg(&t,a,2),&t,fuel-1);
+    put(&mut p,b" (Classical.propDecidable _) (fun ");
+    put(&mut p,&id);
+    put(&mut p,b" => ");
+    enter(&mut p,arg(&t,a,1),&id);
+    put_term(&mut p,arg(&t,a,3),&t,fuel-1);
+    close(&mut p);
+    put(&mut p,b") (fun ");
+    put(&mut p,&id);
+    put(&mut p,b" => ");
+    enter(&mut p,arg(&t,a,1),&id);
+    put_term(&mut p,arg(&t,a,4),&t,fuel-1);
+    close(&mut p);
+    put(&mut p,b")");
+}
+
+fn put_match(p: &mut Printer, a: u64, t: &Terms, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    put(&mut p,b"match ");
+    put_atomic(&mut p,arg(&t,a,0),&t,fuel-1);
+    put(&mut p,b" with");
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let pat = arg(&t,a,i);
+        let k = kind(&t,pat);
+        let mut opened = false;
+        put(&mut p,b" | ");
+        if k == P_SOME && arg(&t,pat,0) != 0 {
+            put(&mut p,b"some ");
+            open_put(&mut p,arg(&t,pat,0)-1,&t);
+            opened = true;
+        }
+        else if k == P_SOME { put(&mut p,b"some _"); }
+        else if k == P_NONE { put(&mut p,b"none"); }
+        else if k == P_CTOR { put_ctor(&mut p,&t,arg(&t,pat,0),arg(&t,pat,1),arg(&t,pat,2)); }
+        else { put(&mut p,b"_"); }
+        put(&mut p,b" => ");
+        put_atomic(&mut p,arg(&t,a,i+1),&t,fuel-1);
+        if opened { close(&mut p); }
+        i += 2;
+    }
+}
+
+fn put_record(p: &mut Printer, a: u64, t: &Terms, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { p.failed = true; return; }
+    let k = kind(&t,a);
+    if k == STRUCT {
+        put(&mut p,b"(");
+        if count(&t,a) == 1 { put(&mut p,b"{}"); }
+        else {
+            put(&mut p,b"{ ");
+            let mut i = 1usize;
+            while i+1 < count(&t,a) {
+                if i > 1 { put(&mut p,b", "); }
+                put_name(&mut p,&t,arg(&t,a,i));
+                put(&mut p,b" := ");
+                put_term(&mut p,arg(&t,a,i+1),&t,fuel-1);
+                i += 2;
+            }
+            put(&mut p,b" }");
+        }
+        put(&mut p,b" : ");
+        put_carrier(&mut p,&t,arg(&t,a,0),fuel-1);
+        put(&mut p,b")");
+    }
+    else if k == UPDATE {
+        put(&mut p,b"{ ");
+        put_atomic(&mut p,arg(&t,a,0),&t,fuel-1);
+        put(&mut p,b" with ");
+        put_name(&mut p,&t,arg(&t,a,1));
+        put(&mut p,b" := ");
+        put_term(&mut p,arg(&t,a,2),&t,fuel-1);
+        put(&mut p,b" }");
+    }
+    else if k == LIST {
+        put(&mut p,b"([");
+        for i in 1usize..count(&t,a) {
+            if i > 1 { put(&mut p,b", "); }
+            put_term(&mut p,arg(&t,a,i),&t,fuel-1);
+        }
+        put(&mut p,b"] : List ");
+        put_carrier_atomic(&mut p,&t,arg(&t,a,0),fuel-1);
+        put(&mut p,b")");
+    }
+    else if k == NONE {
+        put(&mut p,b"(none : Option ");
+        put_carrier_atomic(&mut p,&t,arg(&t,a,0),fuel-1);
+        put(&mut p,b")");
+    }
+    else { p.failed = true; }
+}
+
+// Nesting that exceeds this limit is refused by the printer.
+pub const DEPTH: usize = 20000;
+
+// The proposition of one goal, without its `def` line and indentation.
+// `binders` holds an identity and a carrier for each binder.
+pub fn statement(binders: &[u64], hyps: &[u64], claim: u64, t: &Terms) -> Option<Vec<u8>> uses alloc {
+    let mut p = printer();
+    let bound = binders.len() > 0;
+    if bound {
+        put(&mut p,b"∀");
+        let mut i = 0usize;
+        while i+1 < binders.len() {
+            put(&mut p,b" (");
+            open_put(&mut p,binders[i],&t);
+            put(&mut p,b" : ");
+            put_carrier(&mut p,&t,binders[i+1],DEPTH);
+            put(&mut p,b")");
+            i += 2;
+        }
+        put(&mut p,b",\n");
+    }
+    for k in 0usize..hyps.len() {
+        if bound { put(&mut p,b"  "); }
+        put(&mut p,b"(h");
+        cat_number(&mut p.out,(k+1) as u64);
+        put(&mut p,b" : ");
+        put_term(&mut p,hyps[k],&t,DEPTH);
+        put(&mut p,b") \xe2\x86\x92\n");
+    }
+    if bound { put(&mut p,b"  "); }
+    put_term(&mut p,claim,&t,DEPTH);
+    if p.failed { return None; }
+    let out = copy(&p.out);
+    Some(out)
+}
+
+// The names the printer gives to the binders of a goal, in order.
+pub fn printed_names(binders: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut p = printer();
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..binders.len() {
+        let id = choose(&mut p,binders[i],&t);
+        enter(&mut p,binders[i],&id);
+        push(&mut out,name(&id,&mut t));
+    }
+    out
+}
+
+pub fn carrier_text(c: u64, t: &Terms) -> Option<Vec<u8>> uses alloc {
+    let mut p = printer();
+    put_carrier(&mut p,&t,c,DEPTH);
+    if p.failed { return None; }
+    let out = copy(&p.out);
+    Some(out)
+}
+
+pub fn text(a: u64, t: &Terms) -> Option<Vec<u8>> uses alloc {
+    let mut p = printer();
+    put_term(&mut p,a,&t,DEPTH);
+    if p.failed { return None; }
+    let out = copy(&p.out);
+    Some(out)
+}
+
+fn printer_cases() -> Option<()> uses alloc {
+    let mut t = new_terms()?;
+    let outer = binder(b"b0_i",&mut t);
+    let inner = binder(b"b0_i",&mut t);
+    let a = var(outer,&mut t);
+    let b = var(inner,&mut t);
+    let e = eq(a,b,&mut t);
+    let n = leaf(INT_C,&mut t);
+    let f = mk3(FORALL,inner,n,e,&mut t);
+    let g = mk3(FORALL,outer,n,f,&mut t);
+    let again = eq(a,b,&mut t);
+    assert again == e;
+    let s = text(g,&t)?;
+    assert std::bytes::equal(&s,b"∀ b0_i : Int, ∀ z0 : Int, b0_i = z0");
+    let size = seq_len(a,&mut t);
+    let five = num(5,&mut t);
+    let bound = le(five,size,&mut t);
+    let claim = not(bound,&mut t);
+    let binders = [outer, n];
+    let hyps = [bound];
+    let whole = statement(&binders,&hyps,claim,&t)?;
+    assert std::bytes::equal(&whole,b"∀ (b0_i : Int),\n  (h1 : (5 : Int) ≤ (Makoto.Seq.len b0_i)) →\n  ¬((5 : Int) ≤ (Makoto.Seq.len b0_i))");
+    let low = t3(b"(-> (<= 0 $0) (= (Makoto.Seq.get $1 $2) (. $1 f_x)))",a,b,five,&mut t);
+    let zero = num(0,&mut t);
+    let first = le(zero,a,&mut t);
+    let at = seq_get(b,five,&mut t);
+    let field = name(b"f_x",&mut t);
+    let part = proj(b,field,&mut t);
+    let same = eq(at,part,&mut t);
+    let chain = imp(first,same,&mut t);
+    assert low == chain;
+    // An occurrence without a binder is refused.
+    let mut p = printer();
+    put_term(&mut p,e,&t,DEPTH);
+    assert !printed(&p);
+    Some(())
+}
+
+#[test]
+fn printer_test() uses alloc {
+    match printer_cases() { Some(_) => {}, None => { assert false; }, }
+}
+
+// The texts that crates/ukehi/src/term.rs expects.
+fn is_text(a: u64, want: &[u8], t: &Terms) -> bool uses alloc {
+    match text(a,&t) { Some(s) => std::bytes::equal(&s,&want), None => false, }
+}
+fn text_cases() -> Option<()> uses alloc {
+    let mut t = new_terms()?;
+    let n = leaf(INT_C,&mut t);
+    let list = mk1(LIST_C,n,&mut t);
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    let two = num(2,&mut t);
+    let three = num(3,&mut t);
+    let yes = leaf(TRUE,&mut t);
+    let no = leaf(FALSE,&mut t);
+    // Literals have their type.
+    let five = num(5,&mut t);
+    assert is_text(five,b"(5 : Int)",&t);
+    let low = int_text(b"-5",&mut t);
+    assert is_text(low,b"(-5 : Int)",&t);
+    let four = natural(4,&mut t);
+    assert is_text(four,b"(4 : Nat)",&t);
+    let none = mk1(NONE,n,&mut t);
+    assert is_text(none,b"(none : Option Int)",&t);
+    let empty = mk1(LIST,list,&mut t);
+    assert is_text(empty,b"([] : List (List Int))",&t);
+    // An operand is atomic.
+    let a = binder(b"x0_a",&mut t);
+    let x = var(a,&mut t);
+    let size = seq_len(x,&mut t);
+    let bound = le(zero,size,&mut t);
+    let all = mk3(FORALL,a,list,bound,&mut t);
+    assert is_text(all,b"∀ x0_a : List Int, (0 : Int) ≤ (Makoto.Seq.len x0_a)",&t);
+    let minus = mk1(NEG,x,&mut t);
+    let same = eq(x,minus,&mut t);
+    let differ = not(same,&mut t);
+    let every = mk3(FORALL,a,n,differ,&mut t);
+    assert is_text(every,b"∀ x0_a : Int, ¬(x0_a = (-x0_a))",&t);
+    assert !is_text(x,b"x0_a",&t);
+    // Connectives of a list nest to the right.
+    let parts = [no, yes, no, no];
+    let c = conj(&parts,&mut t);
+    assert is_text(c,b"False ∧ (False ∧ False)",&t);
+    let nothing: Vec<u64> = vec_new();
+    assert conj(&nothing,&mut t) == yes;
+    assert disj(&nothing,&mut t) == no;
+    let either = [yes, no, yes];
+    let d = disj(&either,&mut t);
+    assert is_text(d,b"True ∨ (False ∨ True)",&t);
+    // Two scopes beside each other do not collide.
+    let b = binder(b"w0",&mut t);
+    let e = binder(b"w0",&mut t);
+    let u = var(b,&mut t);
+    let v = var(e,&mut t);
+    let uu = eq(u,u,&mut t);
+    let vv = eq(v,v,&mut t);
+    let first = mk3(FORALL,b,n,uu,&mut t);
+    let second = mk3(FORALL,e,n,vv,&mut t);
+    let both = and(first,second,&mut t);
+    assert is_text(both,b"(∀ w0 : Int, w0 = w0) ∧ (∀ w0 : Int, w0 = w0)",&t);
+    // Witnesses have numbers in the order of the text.
+    let m = binder(b"x0_n",&mut t);
+    let y = var(m,&mut t);
+    let w1 = witness(&mut t);
+    let w2 = witness(&mut t);
+    let y1 = lt(y,one,&mut t);
+    let y0 = lt(y,zero,&mut t);
+    let inner = mk4(DITE,w2,y1,one,two,&mut t);
+    let outer = mk4(DITE,w1,y0,inner,three,&mut t);
+    let whole = eq(outer,zero,&mut t);
+    let closed = mk3(FORALL,m,n,whole,&mut t);
+    assert is_text(closed,b"∀ x0_n : Int, (if c1 : x0_n < (0 : Int) then (if c2 : x0_n < (1 : Int) then (1 : Int) else (2 : Int)) else (3 : Int)) = (0 : Int)",&t);
+    // A projection of a name is atomic.
+    let geo = name(b"geo",&mut t);
+    let point = name(b"Point",&mut t);
+    let ty = mk2(NAMED_C,geo,point,&mut t);
+    let p = binder(b"x0_p",&mut t);
+    let q = var(p,&mut t);
+    let fx = name(b"f_x",&mut t);
+    let fy = name(b"f_y",&mut t);
+    let px = proj(q,fx,&mut t);
+    let at = seq_get(q,zero,&mut t);
+    let py = proj(at,fy,&mut t);
+    let order = le(px,py,&mut t);
+    let points = mk3(FORALL,p,ty,order,&mut t);
+    assert is_text(points,b"∀ x0_p : MakotoPkg.m_geo.T_Point, x0_p.f_x ≤ ((Makoto.Seq.get x0_p (0 : Int)).f_y)",&t);
+    // A new name skips the names that the goal has.
+    let z0 = binder(b"z0",&mut t);
+    let x1 = binder(b"x",&mut t);
+    let z1 = binder(b"z1",&mut t);
+    let x2 = binder(b"x",&mut t);
+    let l = var(z0,&mut t);
+    let r = var(x2,&mut t);
+    let claim = eq(l,r,&mut t);
+    let binders = [z0, n, x1, n, z1, n, x2, n];
+    let long = statement(&binders,&nothing,claim,&t)?;
+    assert long.len() > 9;
+    let from = long.len()-9;
+    let end = copy(&long[from..long.len()]);
+    assert std::bytes::equal(&end,b"  z0 = z2");
+    Some(())
+}
+
+#[test]
+fn text_test() uses alloc {
+    match text_cases() { Some(_) => {}, None => { assert false; }, }
+}
+
+// The spellings of names of specification functions in names.rs.
+#[test]
+fn spelling_test() uses alloc {
+    let s = spec_spelling(b"count");
+    assert std::bytes::equal(&s,b"count");
+    let s1 = spec_spelling(b"view");
+    assert std::bytes::equal(&s1,b"view");
+    let s2 = spec_spelling(b"count<key::Key>");
+    assert std::bytes::equal(&s2,b"0636f756e743c6b65793a3a4b65793e");
+    let s3 = spec_spelling(b"main::S::view");
+    assert std::bytes::equal(&s3,b"06d61696e3a3a533a3a76696577");
+    let s4 = spec_spelling(b"main::S<u8>::view");
+    assert std::bytes::equal(&s4,b"06d61696e3a3a533c75383e3a3a76696577");
+    let s5 = spec_spelling(b"string::String::view");
+    assert std::bytes::equal(&s5,b"0737472696e673a3a537472696e673a3a76696577");
+    let s6 = spec_spelling(b"collections::HashMap<string::String,Vec<u8>>::view");
+    assert std::bytes::equal(&s6,b"0636f6c6c656374696f6e733a3a486173684d61703c737472696e673a3a537472696e672c5665633c75383e3e3a3a76696577");
+}

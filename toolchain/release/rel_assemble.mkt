@@ -1,0 +1,595 @@
+// Assembles a certificate (kotowari/05-toolchain.md sections 6.2 and 11.5)
+// from what was regenerated. A release and an independent verification call
+// the same functions on their own regeneration, in this order:
+//
+//   source(k, p, s, c, t, tool, g, goals, name, d, list) -> root
+//                                    every field that the sources and the
+//                                    running toolchain determine. NONE after
+//                                    a report. Statuses are open, and native
+//                                    and policy fields are not yet valid
+//   replay(d, root, g, outcomes)     statuses, evidence, axioms, summary
+//   rebuild(d, root, bytes, n, native, reproduced)
+//                                    the artifact and its build record
+//   policy(d, root, digest, pass)    the package policy record
+//
+// and the rules that use the package beside its certificate:
+//   facts(k, p, rebuild, signed, f)  the facts of cert_verdict
+//   verdict(k, p, o, root, f, facts, out)
+//                                    the package policy with the policy of
+//                                    each dependency for its own modules
+//   specification(k, p, d, examples, proved, out)
+//                                    the same for contracts and examples only
+//   examples(s, c, g, goals, merged, d)
+//                                    the example records of a program
+//   merge(d, list)                   one record for all instances of a function
+//
+// k and p are the package of rel_package, s and c its Core, t and tool the
+// toolchain of rel_profile. goals is a table of g that the generator of proof
+// obligations makes:
+//   definitions   the digest of the specification definitions
+//   obligations   a row for each goal in order: id, goal (its digest), span
+//                 and place, description (what it states, for messages) and
+//                 depends_on, the ids of the assumptions that the goal uses
+//   ledger        a row for each assumption in order: id, kind (`axiom` or
+//                 `assume`), statement, span and place
+//   closed_tests  whether test assertions were bound for makoto-linear/5
+// span is diag::location of the source text, `path:line:column` or
+// `<generated>`, and place says the same for a diagnostic: null, or {file, lo,
+// hi} in the diag::Sources of the front end.
+//
+// outcomes is a list with one element for each goal, from the proof checker:
+//   null          not attempted
+//   {evidence, axioms}         accepted: the digest of the evidence, and the
+//                              axioms in ascending order
+//   {reason, code, message}    not accepted. reason is `no_evidence`,
+//                              `rejected` or `inconclusive`
+// native is null for a library, or the record of the backend: target,
+// generated_c, recipe {id, digest} and tools {cc, linker, sdk}, each with
+// version and digest.
+
+use cert_text::List;
+use cert_text::fill;
+use cert_text::word;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cert_verdict::Reasons;
+use diag::Diagnostics;
+use rel_core::Core;
+
+const GOALS: [u8; 51] = b"closed_tests f\ndefinitions d\nledger a\nobligations a";
+const GOAL: [u8; 54] = b"depends_on a\ndescription s\ngoal d\nid s\nplace nt\nspan s";
+const ASSUMPTION: [u8; 39] = b"id s\nkind s\nplace nt\nspan s\nstatement s";
+const PLACE: [u8; 16] = b"file i\nhi i\nlo i";
+const ACCEPTED: [u8; 19] = b"axioms w\nevidence d";
+const OPEN: [u8; 25] = b"code s\nmessage s\nreason s";
+const REASONS: [u8; 33] = b"no_evidence rejected inconclusive";
+const NATIVE: [u8; 39] = b"generated_c d\nrecipe t\ntarget s\ntools t";
+const RECIPE: [u8; 13] = b"digest d\nid s";
+const TOOLS: [u8; 19] = b"cc t\nlinker t\nsdk t";
+const PROGRAM: [u8; 18] = b"digest d\nversion s";
+const UNSET: [u8; 71] = b"sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+fn placed(g: &Doc, row: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let place = find(&g,row,b"place");
+    cert_value::kind(&g,place) == cert_value::NULL || rel_package::shaped(&g,place,&PLACE,b"goals.place.",&mut problem)
+}
+
+/// Where a goal or an assumption is, for a diagnostic.
+pub fn place_of(g: &Doc, row: usize) -> diag::Span {
+    let place = find(&g,row,b"place");
+    if place == NONE || cert_value::kind(&g,place) != cert_value::TABLE { return diag::generated(); }
+    diag::span(cert_value::value(&g,find(&g,place,b"file")) as usize,cert_value::value(&g,find(&g,place,b"lo")) as usize,cert_value::value(&g,find(&g,place,b"hi")) as usize)
+}
+
+pub fn check_goals(g: &Doc, goals: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !rel_package::shaped(&g,goals,&GOALS,b"goals.",&mut problem) { return false; }
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        if !rel_package::shaped(&g,n,&GOAL,b"goals.obligations.",&mut problem) || !placed(&g,n,&mut problem) { return false; }
+        n = next(&g,n);
+    }
+    n = first(&g,find(&g,goals,b"ledger"));
+    while n != NONE {
+        if !rel_package::shaped(&g,n,&ASSUMPTION,b"goals.ledger.",&mut problem) || !placed(&g,n,&mut problem) { return false; }
+        n = next(&g,n);
+    }
+    true
+}
+
+pub fn check_outcomes(g: &Doc, goals: usize, r: &Doc, outcomes: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if cert_value::kind(&r,outcomes) != cert_value::ARRAY || cert_value::size(&r,outcomes) != cert_value::size(&g,find(&g,goals,b"obligations")) {
+        cert_text::put(&mut problem,b"proof replay returned a different number of verdicts than the compiler generated goals");
+        return false;
+    }
+    let mut n = first(&r,outcomes);
+    while n != NONE {
+        let mut good = cert_value::kind(&r,n) == cert_value::NULL;
+        if !good && find(&r,n,b"evidence") != NONE { good = rel_package::shaped(&r,n,&ACCEPTED,b"outcomes.",&mut problem); }
+        else if !good {
+            good = rel_package::shaped(&r,n,&OPEN,b"outcomes.",&mut problem);
+            if good {
+                let why = text(&r,find(&r,n,b"reason"));
+                match cert_text::word_index(&REASONS,&why) { Some(i) => {}, None => { cert_text::put(&mut problem,b"an outcome has an unknown reason"); good = false; }, }
+            }
+        }
+        if !good { return false; }
+        n = next(&r,n);
+    }
+    true
+}
+
+pub fn check_native(n: &Doc, native: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !rel_package::shaped(&n,native,&NATIVE,b"native.",&mut problem) { return false; }
+    if !rel_package::shaped(&n,find(&n,native,b"recipe"),&RECIPE,b"native.recipe.",&mut problem) { return false; }
+    let tools = find(&n,native,b"tools");
+    if !rel_package::shaped(&n,tools,&TOOLS,b"native.tools.",&mut problem) { return false; }
+    let mut m = first(&n,tools);
+    while m != NONE {
+        if !rel_package::shaped(&n,m,&PROGRAM,b"native.tools.",&mut problem) { return false; }
+        m = next(&n,m);
+    }
+    true
+}
+
+/// Whether a goal was accepted, or stayed open for want of time or memory.
+pub fn accepted(r: &Doc, n: usize) -> bool { cert_value::kind(&r,n) == cert_value::TABLE && find(&r,n,b"evidence") != NONE }
+pub fn inconclusive(r: &Doc, n: usize) -> bool {
+    cert_value::kind(&r,n) == cert_value::TABLE && cert_value::text_is(&r,find(&r,n,b"reason"),b"inconclusive")
+}
+
+fn give(d: &mut Doc, to: usize, name: &[u8], from: &Doc, n: usize) uses alloc {
+    let made = cert_value::graft(&mut d,&from,n);
+    cert_value::member(&mut d,to,&name,made);
+}
+
+// The goals with one example as their item, in goal order. rows lists the
+// goals of class example, ordered by item, and items has all items.
+fn goals_of(d: &mut Doc, to: usize, g: &Doc, items: &List, rows: &[usize], ids: &[usize], shown: &[u8]) uses alloc {
+    let mut lo = 0usize;
+    let mut hi = rows.len();
+    while lo < hi {
+        let mid = lo+(hi-lo)/2;
+        if cert_text::compare_entry(&items,rows[mid],&shown) < 0 { lo = mid+1; } else { hi = mid; }
+    }
+    while lo < rows.len() {
+        let row = rows[lo];
+        if cert_text::compare_entry(&items,row,&shown) != 0 { break; }
+        let id = text(&g,ids[row]);
+        cert_value::push_text(&mut d,to,&id);
+        lo += 1;
+    }
+}
+
+// The length of `module::name` when a function is an instance name<A,B>. The
+// methods of an implementation keep one record for each implementation.
+fn source_name(s: &[u8]) -> usize {
+    let mut angle = 0usize;
+    while angle < s.len() && s[angle] != 60 { angle += 1; }
+    if angle == s.len() { return 0; }
+    let mut i = 0usize;
+    while i+1 < angle && (s[i] != 58 || s[i+1] != 58) { i += 1; }
+    if i+1 >= angle || !cert_names::is_identifier(&s[i+2..angle]) { return 0; }
+    angle
+}
+
+fn take(d: &mut Doc, into: usize, from: usize, name: &[u8]) {
+    let to = find(&d,into,&name);
+    let source = find(&d,from,&name);
+    let mut n = first(&d,source);
+    while n != NONE {
+        let after = next(&d,n);
+        cert_value::push(&mut d,to,n);
+        n = after;
+    }
+}
+
+/// Examples of any instance count for the generic function. The merged record
+/// is exempt when every instance is. The records keep their order.
+pub fn merge(d: &mut Doc, list: usize) uses alloc {
+    let rows = cert_value::children(&d,list);
+    // Records in the order of the names that they are merged under. Equal
+    // names stay in the order of the list.
+    let names = cert_text::list();
+    let mut m = names;
+    for i in 0usize..rows.len() {
+        let name = text(&d,find(&d,rows[i],b"function"));
+        let end = source_name(&name);
+        if end > 0 { cert_text::push(&mut m,&name[0..end]); } else { cert_text::push(&mut m,&name); }
+    }
+    let order = cert_text::order(&m);
+    let mut into: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() { cert_text::cell(&mut into,NONE); }
+    for i in 1usize..order.len() {
+        let name = cert_text::entry(&m,order[i]);
+        if cert_text::compare_entry(&m,order[i-1],&name) != 0 { continue; }
+        let earlier = order[i-1];
+        into[order[i]] = if into[earlier] == NONE { earlier } else { into[earlier] };
+    }
+    let mut kept: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        let to = into[i];
+        let whole = text(&d,find(&d,rows[i],b"function"));
+        let instance = source_name(&whole) > 0;
+        if to == NONE || !instance {
+            cert_text::cell(&mut kept,rows[i]);
+            if instance {
+                let name = cert_text::entry(&m,i);
+                let shorter = cert_value::string(&mut d,&name);
+                cert_value::set(&mut d,rows[i],b"function",shorter);
+            }
+            continue;
+        }
+        let r = rows[to];
+        take(&mut d,r,rows[i],b"positive");
+        take(&mut d,r,rows[i],b"negative");
+        let both = cert_value::kind(&d,find(&d,r,b"exempt")) == cert_value::STRING
+            && cert_value::kind(&d,find(&d,rows[i],b"exempt")) == cert_value::STRING
+            && cert_value::size(&d,find(&d,r,b"negative")) == 0;
+        if !both { let none = cert_value::null(&mut d); cert_value::set(&mut d,r,b"exempt",none); }
+    }
+    cert_value::refill(&mut d,list,&kept);
+}
+
+/// One record for each public executable function that is no test, by name:
+/// its positive and negative examples, each with its goals, and whether it
+/// needs no negative example because its outcome is always the same.
+pub fn examples(s: &[u8], c: &Core, g: &Doc, goals: usize, merged: bool, d: &mut Doc) -> usize uses alloc {
+    // The items of the goals of class example.
+    let mut items = cert_text::list();
+    let mut ids: Vec<usize> = vec_new();
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        let at = find(&g,n,b"id");
+        let id = text(&g,at);
+        if cert_names::id_class(&id) == cert_names::EXAMPLE {
+            cert_text::push(&mut items,&id[0..cert_names::id_item(&id)]);
+            cert_text::cell(&mut ids,at);
+        }
+        n = next(&g,n);
+    }
+    let rows = cert_text::order(&items);
+    let count = rel_core::functions(&c);
+    let mut records: Vec<usize> = vec_new();
+    let mut known = rel_core::singletons(&c);
+    let list = cert_value::array(&mut d);
+    for i in 0usize..count {
+        if rel_core::has(&c,i,rel_core::INTRINSIC) || rel_core::has(&c,i,rel_core::TEST) || !rel_core::has(&c,i,rel_core::PUBLIC) {
+            cert_text::cell(&mut records,NONE);
+            continue;
+        }
+        let r = cert_value::table(&mut d);
+        let name = rel_core::name(&s,&c,i);
+        cert_value::put_text(&mut d,r,b"function",&name);
+        let positive = cert_value::put_array(&mut d,r,b"positive");
+        let negative = cert_value::put_array(&mut d,r,b"negative");
+        cert_value::push(&mut d,list,r);
+        cert_text::cell(&mut records,r);
+    }
+    for i in 0usize..rel_core::examples(&c) {
+        let callee = rel_core::callee(&s,&c,i);
+        if callee >= count || records[callee] == NONE { continue; }
+        let to = if rel_core::is_positive(&s,&c,i) { find(&d,records[callee],b"positive") } else { find(&d,records[callee],b"negative") };
+        let name = rel_core::example_name(&s,&c,i);
+        let u = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,u,b"example",&name);
+        let its = cert_value::put_array(&mut d,u,b"goals");
+        goals_of(&mut d,its,&g,&items,&rows,&ids,&name);
+        cert_value::push(&mut d,to,u);
+    }
+    for i in 0usize..count {
+        let r = records[i];
+        if r == NONE { continue; }
+        let none = cert_value::size(&d,find(&d,r,b"negative")) == 0;
+        if none && rel_core::is_singleton(&s,&c,&mut known,i) { cert_value::put_text(&mut d,r,b"exempt",b"singleton_outcome"); }
+        else { let absent = cert_value::null(&mut d); cert_value::member(&mut d,r,b"exempt",absent); }
+    }
+    if merged { merge(&mut d,list); }
+    let left = cert_value::children(&d,list);
+    let mut functions: Vec<usize> = vec_new();
+    for i in 0usize..left.len() { cert_text::cell(&mut functions,find(&d,left[i],b"function")); }
+    let order = cert_value::text_order(&d,&functions);
+    let mut sorted: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { cert_text::cell(&mut sorted,left[order[i]]); }
+    cert_value::refill(&mut d,list,&sorted);
+    list
+}
+
+// The records of a 0.2 certificate that come from Core and the runtime.
+fn services(k: &Doc, p: usize, s: &[u8], c: &Core, d: &mut Doc, root: usize) uses alloc {
+    let reached = rel_core::reachable(&s,&c,rel_package::is_library(&k,p));
+    let mut names = cert_text::list();
+    let mut which: Vec<usize> = vec_new();
+    let open_ended = cert_value::put_array(&mut d,root,b"partial");
+    for i in 0usize..reached.len() {
+        let f = reached[i];
+        if rel_core::has(&c,f,rel_core::INTRINSIC) {
+            let own = rel_core::own_name(&s,&c,f);
+            cert_text::push(&mut names,&own);
+            cert_text::cell(&mut which,f);
+        }
+        if rel_core::has(&c,f,rel_core::PARTIAL) {
+            let whole = rel_core::name(&s,&c,f);
+            cert_value::push_text(&mut d,open_ended,&whole);
+        }
+    }
+    let list = cert_value::put_array(&mut d,root,b"intrinsics");
+    let order = cert_text::order(&names);
+    let mut i = 0usize;
+    while i < order.len() {
+        let name = cert_text::entry(&names,order[i]);
+        // One record stands for a name, that with the least digest.
+        let mut least = which[order[i]];
+        i += 1;
+        while i < order.len() && cert_text::compare_entry(&names,order[i],&name) == 0 {
+            let known = rel_core::contract(&s,&c,least);
+            let other = rel_core::contract(&s,&c,which[order[i]]);
+            if std::byte_index::compare(&other,&known) < 0 { least = which[order[i]]; }
+            i += 1;
+        }
+        let contract = rel_core::contract(&s,&c,least);
+        let row = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,row,b"name",&name);
+        cert_value::put_text(&mut d,row,b"contract",&contract);
+        cert_value::push(&mut d,list,row);
+    }
+    let runtime = find(&k,p,b"runtime");
+    if cert_value::kind(&k,runtime) == cert_value::TABLE {
+        let made = cert_value::graft(&mut d,&k,runtime);
+        give(&mut d,made,b"components",&k,find(&k,p,b"components"));
+        cert_value::member(&mut d,root,b"runtime",made);
+    }
+}
+
+fn put_obligations(d: &mut Doc, root: usize, g: &Doc, goals: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let to = cert_value::put_array(&mut d,root,b"obligations");
+    let mut good = true;
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        let id = text(&g,find(&g,n,b"id"));
+        let problem = cert_names::id_problem(&id);
+        if problem.len() > 0 {
+            let words = fill(b"Ukehi produced the obligation id `{}`, which the Ofuda schema rejects: {}",&id,&problem,b"");
+            let place = place_of(&g,n);
+            diag::error(&mut list,b"K0104",place,&words);
+            good = false;
+            n = next(&g,n);
+            continue;
+        }
+        let row = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,row,b"id",&id);
+        let class = word(&cert_names::CLASSES,cert_names::id_class(&id));
+        cert_value::put_text(&mut d,row,b"class",&class);
+        give(&mut d,row,b"span",&g,find(&g,n,b"span"));
+        give(&mut d,row,b"goal",&g,find(&g,n,b"goal"));
+        cert_value::put_text(&mut d,row,b"status",b"open");
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,row,b"evidence",none);
+        let axioms = cert_value::put_array(&mut d,row,b"axioms");
+        // The assumptions form a set.
+        let uses_of = cert_value::put_array(&mut d,row,b"depends_on");
+        let given = cert_value::children(&g,find(&g,n,b"depends_on"));
+        let order = cert_value::text_order(&g,&given);
+        for i in 0usize..order.len() {
+            if i > 0 && cert_value::compare_text(&g,given[order[i-1]],&g,given[order[i]]) == 0 { continue; }
+            let one = text(&g,given[order[i]]);
+            cert_value::push_text(&mut d,uses_of,&one);
+        }
+        cert_value::push(&mut d,to,row);
+        n = next(&g,n);
+    }
+    good
+}
+
+fn put_assumptions(d: &mut Doc, root: usize, g: &Doc, goals: usize) uses alloc {
+    let to = cert_value::put_array(&mut d,root,b"assumptions");
+    let mut n = first(&g,find(&g,goals,b"ledger"));
+    while n != NONE {
+        let row = cert_value::table(&mut d);
+        give(&mut d,row,b"id",&g,find(&g,n,b"id"));
+        give(&mut d,row,b"kind",&g,find(&g,n,b"kind"));
+        give(&mut d,row,b"span",&g,find(&g,n,b"span"));
+        give(&mut d,row,b"statement",&g,find(&g,n,b"statement"));
+        cert_value::push(&mut d,to,row);
+        n = next(&g,n);
+    }
+}
+
+fn put_environment(d: &mut Doc, root: usize, library: bool, s: &[u8], c: &Core) uses alloc {
+    let list = cert_value::put_array(&mut d,root,b"environment");
+    for i in 0usize..7 {
+        let mut holds = i < 5;
+        // A library has no C compiler and linker inputs.
+        if i == 4 && library { holds = false; }
+        if i == 5 { holds = rel_core::reads_input(&s,&c); }
+        if i == 6 { holds = rel_core::uses_scratch(&s,&c); }
+        if holds { let name = word(&cert_ofuda::ENVIRONMENT,i); cert_value::push_text(&mut d,list,&name); }
+    }
+}
+
+fn put_sources(d: &mut Doc, root: usize, k: &Doc, p: usize) uses alloc {
+    let sources = cert_value::put_table(&mut d,root,b"sources");
+    give(&mut d,sources,b"tree",&k,find(&k,p,b"tree"));
+    give(&mut d,sources,b"files",&k,find(&k,p,b"files"));
+    let lock = find(&k,p,b"source_lock");
+    let mut mode = cert_ofuda::EDITABLE;
+    if cert_value::kind(&k,lock) == cert_value::TABLE {
+        mode = if cert_value::is_true(&k,find(&k,lock,b"editable")) { cert_ofuda::EDITABLE_REGISTRY } else { cert_ofuda::PINNED };
+        give(&mut d,sources,b"lock",&k,find(&k,lock,b"digest"));
+    }
+    cert_value::put_integer(&mut d,root,b"ofuda",mode);
+}
+
+fn blank_program(d: &mut Doc, tools: usize, name: &[u8]) uses alloc {
+    let t = cert_value::put_table(&mut d,tools,&name);
+    cert_value::put_text(&mut d,t,b"version",b"");
+    cert_value::put_text(&mut d,t,b"digest",&UNSET);
+}
+
+// The target is that of the running toolchain, so that a certificate for
+// another platform is refused before its proofs are replayed.
+fn put_blank_build(d: &mut Doc, root: usize, k: &Doc, p: usize, t: &Doc, tool: usize) uses alloc {
+    let codegen = cert_value::put_table(&mut d,root,b"codegen");
+    cert_value::put_flag(&mut d,codegen,b"reproducible",false);
+    if rel_package::is_library(&k,p) { cert_value::put_text(&mut d,codegen,b"evidence_kind",b"canonical-core-rebuild"); }
+    else {
+        cert_value::put_text(&mut d,codegen,b"evidence_kind",b"trusted-native-rebuild");
+        cert_value::put_text(&mut d,codegen,b"generated_c",&UNSET);
+        give(&mut d,codegen,b"target",&t,find(&t,tool,b"target"));
+        let recipe = cert_value::put_table(&mut d,codegen,b"recipe");
+        cert_value::put_text(&mut d,recipe,b"id",b"");
+        cert_value::put_text(&mut d,recipe,b"digest",&UNSET);
+        let tools = cert_value::put_table(&mut d,codegen,b"tools");
+        blank_program(&mut d,tools,b"cc");
+        blank_program(&mut d,tools,b"linker");
+        blank_program(&mut d,tools,b"sdk");
+    }
+    let artifact = cert_value::put_table(&mut d,root,b"artifact");
+    give(&mut d,artifact,b"name",&k,find(&k,p,b"name"));
+    cert_value::put_integer(&mut d,artifact,b"size",0);
+    cert_value::put_text(&mut d,artifact,b"digest",&UNSET);
+}
+
+/// name is the exact proof profile, rel_profile::name.
+pub fn source(k: &Doc, p: usize, s: &[u8], c: &Core, t: &Doc, tool: usize, g: &Doc, goals: usize, name: &[u8], d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc {
+    let library = rel_package::is_library(&k,p);
+    let root = cert_value::table(&mut d);
+    if !put_obligations(&mut d,root,&g,goals,&mut list) { return NONE; }
+    let record = rel_profile::identity(&t,tool,&name,&mut d,&mut list);
+    if record == NONE { return NONE; }
+    rel_profile::certified(&k,p,&t,tool,&mut d,record);
+    cert_value::member(&mut d,root,b"toolchain",record);
+    cert_value::put_text(&mut d,root,b"edition",&cert_names::EDITION);
+    let stage = word(&cert_names::STAGES,cert_names::TOOLCHAIN_STAGE);
+    cert_value::put_text(&mut d,root,b"stage",&stage);
+    let package = cert_value::put_table(&mut d,root,b"package");
+    give(&mut d,package,b"name",&k,find(&k,p,b"name"));
+    give(&mut d,package,b"version",&k,find(&k,p,b"version"));
+    give(&mut d,package,b"kind",&k,find(&k,p,b"kind"));
+    let entries = cert_value::put_array(&mut d,root,b"entry_points");
+    if !library && rel_core::entry(&c) != NONE {
+        let entry = rel_core::name(&s,&c,rel_core::entry(&c));
+        cert_value::push_text(&mut d,entries,&entry);
+    }
+    put_sources(&mut d,root,&k,p);
+    give(&mut d,root,b"interfaces",&k,find(&k,p,b"interfaces"));
+    let core = cert_digest::of(b"core",&s);
+    cert_value::put_text(&mut d,root,b"core",&core);
+    give(&mut d,root,b"definitions",&g,find(&g,goals,b"definitions"));
+    let base = rel_profile::base(&d,record,&t,tool,&g,goals);
+    cert_value::put_text(&mut d,root,b"base",&base);
+    give(&mut d,root,b"capabilities",&k,find(&k,p,b"capabilities"));
+    put_assumptions(&mut d,root,&g,goals);
+    let shown = examples(&s,&c,&g,goals,rel_package::is_02(&k,p),&mut d);
+    cert_value::member(&mut d,root,b"examples",shown);
+    put_environment(&mut d,root,library,&s,&c);
+    put_blank_build(&mut d,root,&k,p,&t,tool);
+    let own = cert_policy::digest(&k,find(&k,p,b"policy"));
+    policy(&mut d,root,&own,false);
+    if rel_package::is_02(&k,p) { services(&k,p,&s,&c,&mut d,root); }
+    cert_ofuda::summarize(&mut d,root);
+    root
+}
+
+/// A goal that rests on assumptions is assumed, not proved.
+pub fn replay(d: &mut Doc, root: usize, r: &Doc, outcomes: usize) uses alloc {
+    let mut row = first(&d,find(&d,root,b"obligations"));
+    let mut n = first(&r,outcomes);
+    while row != NONE && n != NONE {
+        let good = accepted(&r,n);
+        let mut status = 2usize;
+        if good { status = if cert_value::size(&d,find(&d,row,b"depends_on")) == 0 { 0 } else { 1 }; }
+        let words = word(&cert_ofuda::STATUSES,status);
+        let made = cert_value::string(&mut d,&words);
+        cert_value::set(&mut d,row,b"status",made);
+        let evidence = if good { cert_value::graft(&mut d,&r,find(&r,n,b"evidence")) } else { cert_value::null(&mut d) };
+        cert_value::set(&mut d,row,b"evidence",evidence);
+        let axioms = if good { cert_value::graft(&mut d,&r,find(&r,n,b"axioms")) } else { cert_value::array(&mut d) };
+        cert_value::set(&mut d,row,b"axioms",axioms);
+        row = next(&d,row);
+        n = next(&r,n);
+    }
+    cert_ofuda::summarize(&mut d,root);
+}
+
+pub fn rebuild(d: &mut Doc, root: usize, bytes: &[u8], n: &Doc, native: usize, reproduced: bool) uses alloc {
+    let codegen = cert_value::table(&mut d);
+    let library = cert_value::kind(&n,native) == cert_value::NULL;
+    if library { cert_value::put_text(&mut d,codegen,b"evidence_kind",b"canonical-core-rebuild"); }
+    else {
+        cert_value::put_text(&mut d,codegen,b"evidence_kind",b"trusted-native-rebuild");
+        give(&mut d,codegen,b"target",&n,find(&n,native,b"target"));
+        give(&mut d,codegen,b"generated_c",&n,find(&n,native,b"generated_c"));
+        give(&mut d,codegen,b"recipe",&n,find(&n,native,b"recipe"));
+        give(&mut d,codegen,b"tools",&n,find(&n,native,b"tools"));
+    }
+    cert_value::put_flag(&mut d,codegen,b"reproducible",reproduced);
+    cert_value::set(&mut d,root,b"codegen",codegen);
+    let artifact = find(&d,root,b"artifact");
+    let size = cert_value::integer(&mut d,bytes.len() as i64);
+    cert_value::set(&mut d,artifact,b"size",size);
+    let sum = cert_digest::of(b"artifact",&bytes);
+    let made = cert_value::string(&mut d,&sum);
+    cert_value::set(&mut d,artifact,b"digest",made);
+}
+
+pub fn reproduced(d: &mut Doc, root: usize, good: bool) uses alloc {
+    let codegen = find(&d,root,b"codegen");
+    let made = cert_value::boolean(&mut d,good);
+    cert_value::set(&mut d,codegen,b"reproducible",made);
+}
+
+pub fn policy(d: &mut Doc, root: usize, digest: &[u8], pass: bool) uses alloc {
+    let record = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,record,b"digest",&digest);
+    if pass { cert_value::put_text(&mut d,record,b"verdict",b"pass"); } else { cert_value::put_text(&mut d,record,b"verdict",b"fail"); }
+    cert_value::set(&mut d,root,b"package_policy",record);
+}
+
+/// rebuild is "pending", "reproduced" or "differed". signed has the keys of
+/// the reviewers whose signatures are valid.
+pub fn facts(k: &Doc, p: usize, rebuild: &[u8], signed: &List, f: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut f);
+    give(&mut f,made,b"outside",&k,find(&k,p,b"unsealed"));
+    cert_value::put_text(&mut f,made,b"rebuild",&rebuild);
+    let keys = cert_value::put_array(&mut f,made,b"signed");
+    for i in 0usize..cert_text::entries(&signed) {
+        let key = cert_text::entry(&signed,i);
+        cert_value::push_text(&mut f,keys,&key);
+    }
+    made
+}
+
+// The reasons of a dependency get its name in front of their message.
+fn append(to: &mut Reasons, from: &Reasons, name: &[u8]) uses alloc {
+    let prefix = fill(b"dependency `{}`: ",&name,b"",b"");
+    for i in 0usize..cert_verdict::count(&from) { cert_verdict::add(&mut to,&from,i,&prefix); }
+}
+
+pub fn verdict(k: &Doc, p: usize, o: &Doc, root: usize, f: &Doc, facts: usize, out: &mut Reasons) uses alloc {
+    cert_verdict::evaluate(&k,find(&k,p,b"policy"),&o,root,&f,facts,&mut out);
+    let mut n = first(&k,find(&k,p,b"dependencies"));
+    while n != NONE {
+        let mut own = cert_verdict::reasons();
+        cert_verdict::dependency(&k,find(&k,n,b"policy"),&o,root,&f,facts,&k,find(&k,n,b"capabilities"),find(&k,n,b"modules"),&mut own);
+        let name = text(&k,find(&k,n,b"name"));
+        append(&mut out,&own,&name);
+        n = next(&k,n);
+    }
+}
+
+pub fn specification(k: &Doc, p: usize, d: &Doc, examples: usize, proved: &List, out: &mut Reasons) uses alloc {
+    let outside = find(&k,p,b"unsealed");
+    cert_verdict::specification(&k,find(&k,p,b"policy"),&k,outside,&d,examples,&proved,&k,NONE,&mut out);
+    let mut n = first(&k,find(&k,p,b"dependencies"));
+    while n != NONE {
+        let mut own = cert_verdict::reasons();
+        cert_verdict::specification(&k,find(&k,n,b"policy"),&k,outside,&d,examples,&proved,&k,find(&k,n,b"modules"),&mut own);
+        let name = text(&k,find(&k,n,b"name"));
+        append(&mut out,&own,&name);
+        n = next(&k,n);
+    }
+}

@@ -1,0 +1,198 @@
+; The binder modes end at let. The two arrow modes are 98 and 99.
+(thm IoBindMax (Pi m BiI (-> (BpBind m) (BiLe m BpLet)))
+  (fn m BiI bind (BpBind m)
+    (let before (BiLe m BpLet)
+    (let use (fn tag BiI le (BiLe tag BpLet) eq (BiEq m tag)
+      ((BiSym m tag eq) (fn k BiI (BiLe k BpLet)) le))
+      (bind before
+        (use BpPi (IyTwo BpPi BpLam (BiNext BpPi BpPi (BiSelf BpPi))))
+        (fn other (Or (BiEq m BpLam) (BiEq m BpLet))
+          (other before (use BpLam (IyTwo BpLam BpLam (BiSelf BpLam)))
+                        (use BpLet (BiSelf BpLet)))))))))
+(thm IoPlus64 (Pi a BiI b BiI (-> (BiLe a b) (BiLe a (BlP64 b))))
+  (fn a BiI b BiI ab (BiLe a b)
+    (let twice (fn i BiI h (BiLe a i) (IySixteen a (BlP8 (BlP8 i)) (IySixteen a i h)))
+      (twice (BlP8 (BlP8 (BlP8 (BlP8 b)))) (twice b ab)))))
+(thm IoGap (BiLt BpLet BpTail)
+  (let a (BiS BpLet)
+    (IoPlus64 a (BiS (BiS BlSpace))
+      (IySixteen a (BiS (BiS Iy16)) (IyTwo a Iy16 (IyFour a a (BiSelf a)))))))
+(thm IoLetNat (BiNat BpLet) (IyTwo BiZ BpLam (BiNext BiZ BpPi PnPiNat)))
+(thm IoNoTail (-> BiInj BiSep (Not (BpBind BpTail)))
+  (fn inj BiInj sep BiSep bind (BpBind BpTail)
+    (IyNoLe inj sep BpLet BpTail IoLetNat IoGap (IoBindMax BpTail bind))))
+(thm IoNoArrow (-> BiInj BiSep (Not (BpBind BpArrow)))
+  (fn inj BiInj sep BiSep bind (BpBind BpArrow)
+    (IyNoLe inj sep BpLet BpArrow IoLetNat (BiNext (BiS BpLet) BpTail IoGap) (IoBindMax BpArrow bind))))
+(thm IoDistinct (-> BiInj BiSep (BiNe BpTail BpArrow))
+  (fn inj BiInj sep BiSep
+    (let nat (BiTrans BiZ BpLet BpTail IoLetNat (BlBefore BpLet BpTail IoGap))
+      (BiDifferent inj sep BpTail BpArrow (BiNext BiZ BpTail nat) (BiSelf BpArrow)))))
+(thm IoPiBind (BpBind BpPi)
+  (inl (BiEq BpPi BpPi) (Or (BiEq BpPi BpLam) (BiEq BpPi BpLet)) (BiRefl BpPi)))
+(thm IoChosen
+  (-> BiInj BiSep (Pi F PaCtor t KT y KT (-> (PaKind BpPi F) (McSame (KPi t y) (F t y)))))
+  (fn inj BiInj sep BiSep F PaCtor t KT y KT kind (PaKind BpPi F)
+    (let P (fn H PaCtor (McSame (KPi t y) (H t y)))
+      (PnChoices inj sep P (P F)
+        (fn pi (-> (P KPi) (PnChoice P BpPi)) lam (-> (P KLam) (PnChoice P BpLam))
+            local (-> (P KLet) (PnChoice P BpLet)) app (-> (P KApp) (PnChoice P PaApp))
+          (pi (PrId (KPi t y)) F kind))))))
+
+; Unroll one grammar layer at a fixed nonzero mode. The three
+; mode-zero rules cannot contribute, regardless of their children.
+(type IoMotive (-> BiI PaCtx BiI BiI KT Prop))
+(def IoAt (-> BiI IoMotive PsTree)
+  (fn q BiI Y IoMotive d BiI L PaCtx m BiI i BiI j BiI x KT
+    (-> (BiEq m q) (Y d L i j x))))
+(thm IoNonzero
+  (Pi s ByteStream z BiI K PsKeywords A PaLeaf q BiI Y IoMotive
+    (-> (BiNe q BiZ)
+        (IxFinal s z (PsSyntax s z K A) (IoAt q Y))
+        (IxMore s z (PsSyntax s z K A) (IoAt q Y))
+        (IxNamed s z (PsSyntax s z K A) (IoAt q Y))
+        (Pi d BiI L PaCtx i BiI j BiI x KT
+          (-> (PsSyntax s z K A d L q i j x) (Y d L i j x)))))
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf q BiI Y IoMotive
+    (let R (PsSyntax s z K A)
+    (let X (IoAt q Y)
+    (fn nz (BiNe q BiZ) last (IxFinal s z R X) more (IxMore s z R X) named (IxNamed s z R X)
+        depth BiI scope PaCtx begin BiI end BiI term KT parse (R depth scope q begin end term)
+      (let no (fn d BiI L PaCtx i BiI j BiI x KT eq (BiEq BiZ q)
+                (nz (BiSym BiZ q eq) (Y d L i j x)))
+        (IxUnroll s z K A depth scope q begin end term parse X
+          (fn g Prop build (-> (PsAtom s z A X) (IxKey s z K R X) (IxApply s z K R X)
+              (IxFinal s z R X) (IxMore s z R X) (IxNamed s z R X) g)
+            (build
+              (fn d BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName x KT
+                  start (PsEntry s z d i k) miss (BlReject s z k BlOpen u)
+                  word (BlWord s z u a j) text (BnSlice s a j n) leaf (A L n x)
+                (no d L i j x))
+              (fn d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI x KT
+                  start (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v)
+                  lt (BiLt v z) bare (BiNe (s v) BlOpen) word (BlWord s z v a b)
+                  text (BnSlice s a b n) hit (K n tag) body (R (BiS d) L tag b w x)
+                  close (BlAccept s z w BlClose j)
+                (no d L i j x))
+              (fn d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI x KT y KT
+                  start (PsEntry s z d i k) open (BlAccept s z k BlOpen u)
+                  skip (BlSkip s z u v) lt (BiLt v z) first (PsHead s z K v f)
+                  child (R (BiS d) L BiZ f w x) args (PsArgs s z R d L BiZ w x j y)
+                (no d L i j y))
+              last more named))
+          (BiRefl q))))))))
+(thm IoNoFinal
+  (Pi s ByteStream z BiI R PsTree q BiI Y IoMotive
+    (-> (BiNe BpTail q) (IxFinal s z R (IoAt q Y))))
+  (fn s ByteStream z BiI R PsTree q BiI Y IoMotive ne (BiNe BpTail q)
+      d BiI L PaCtx i BiI k BiI u BiI j BiI x KT start (PsEntry s z d i k)
+      child (R (BiS d) L BiZ k u x) skip (BlSkip s z u j) hit (BpHit s z j BlClose) eq (BiEq BpTail q)
+    (ne eq (Y d L i j x))))
+(thm IoNoNamed
+  (Pi s ByteStream z BiI R PsTree q BiI Y IoMotive
+    (-> (Not (BpBind q)) (IxNamed s z R (IoAt q Y))))
+  (fn s ByteStream z BiI R PsTree q BiI Y IoMotive no (Not (BpBind q))
+      d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+      F PaCtor t KT y KT start (PsEntry s z d i k) bind (BpBind m)
+      word (BlWord s z k a b) text (BnSlice s a b n) child (R (BiS d) L BiZ b u t)
+      skip (BlSkip s z u v) lt (BiLt v z) mode (BpNext s z m v next)
+      body (R (BiS d) (PaPush L n) next v j y) kind (PaKind m F) eq (BiEq m q)
+    (no (eq BpBind bind) (Y d L i j (F t y)))))
+
+; Continuations expose the exact child ranges and the constructor
+; returned by each of the three modes.
+(type IoUse (-> BiI PaCtx BiI BiI KT Prop Prop))
+(def IoSingle (-> IoUse IoMotive)
+  (fn use IoUse d BiI L PaCtx i BiI j BiI x KT
+    (Pi p Prop (-> (use d L i j x p) p))))
+(def IoEither (-> IoUse IoUse IoMotive)
+  (fn one IoUse two IoUse d BiI L PaCtx i BiI j BiI x KT
+    (Pi p Prop (-> (one d L i j x p) (two d L i j x p) p))))
+(def IoPiUse (-> ByteStream BiI PsTree IoUse)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI a BiI b BiI n MdName u BiI v BiI next BiI t KT y KT
+      (-> (PsEntry s z d i k) (BlWord s z k a b) (BnSlice s a b n)
+          (R (BiS d) L BiZ b u t) (BlSkip s z u v) (BiLt v z) (BpNext s z BpPi v next)
+          (R (BiS d) (PaPush L n) next v j y) (McSame (KPi t y) x) p))))
+(def IoArrowUse (-> ByteStream BiI PsTree IoUse)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI v BiI t KT y KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u t) (BlSkip s z u v)
+          (R (BiS d) (PaPush L BnNil) BpTail v j y) (McSame (KPi t y) x) p))))
+(def IoStopUse (-> ByteStream BiI PsTree IoUse)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u x) (BlSkip s z u j) (BpHit s z j BlClose) p))))
+(def IoMoreUse (-> ByteStream BiI PsTree IoUse)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI v BiI t KT y KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u t) (BlSkip s z u v) (BpMiss s z v BlClose)
+          (R (BiS d) (PaPush L BnNil) BpTail v j y) (McSame (KPi t y) x) p))))
+
+(thm IoPi
+  (-> BiInj BiSep (Pi s ByteStream z BiI K PsKeywords A PaLeaf d BiI L PaCtx i BiI j BiI x KT
+    (-> (PsSyntax s z K A d L BpPi i j x)
+        (IoSingle (IoPiUse s z (PsSyntax s z K A)) d L i j x))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI K PsKeywords A PaLeaf
+    (let R (PsSyntax s z K A)
+    (let Y (IoSingle (IoPiUse s z R))
+      (IoNonzero s z K A BpPi Y (sep Pk7)
+        (IoNoFinal s z R BpPi Y
+          (fn eq (BiEq BpTail BpPi) (IoNoTail inj sep ((BiSym BpTail BpPi eq) BpBind IoPiBind))))
+        (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI t KT y KT
+            start (PsEntry s z d i k) child (R (BiS d) L BiZ k u t) skip (BlSkip s z u v)
+            more (PsContinue s z m v) body (R (BiS d) (PaPush L BnNil) BpTail v j y) eq (BiEq m BpPi)
+          (let bind ((BiSym m BpPi eq) BpBind IoPiBind)
+            (more False
+              (fn arrow (BiEq m BpArrow) (IoNoArrow inj sep (arrow BpBind bind)))
+              (fn both (And (BiEq m BpTail) (BpMiss s z v BlClose))
+                (IoNoTail inj sep ((left (BiEq m BpTail) (BpMiss s z v BlClose) both) BpBind bind)))
+              (Y d L i j (KPi t y)))))
+        (fn d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+            F PaCtor t KT y KT start (PsEntry s z d i k) bind (BpBind m)
+            word (BlWord s z k a b) text (BnSlice s a b n) child (R (BiS d) L BiZ b u t)
+            skip (BlSkip s z u v) lt (BiLt v z) mode (BpNext s z m v next)
+            body (R (BiS d) (PaPush L n) next v j y) kind (PaKind m F) eq (BiEq m BpPi)
+            p Prop take (IoPiUse s z R d L i j (F t y) p)
+          (take k a b n u v next t y start word text child skip lt
+            (eq (fn q BiI (BpNext s z q v next)) mode) body
+            (IoChosen inj sep F t y (eq (fn q BiI (PaKind q F)) kind)))))))))
+(thm IoArrow
+  (-> BiInj BiSep (Pi s ByteStream z BiI K PsKeywords A PaLeaf d BiI L PaCtx i BiI j BiI x KT
+    (-> (PsSyntax s z K A d L BpArrow i j x)
+        (IoSingle (IoArrowUse s z (PsSyntax s z K A)) d L i j x))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI K PsKeywords A PaLeaf
+    (let R (PsSyntax s z K A)
+    (let Y (IoSingle (IoArrowUse s z R))
+      (IoNonzero s z K A BpArrow Y (sep BpTail)
+        (IoNoFinal s z R BpArrow Y (IoDistinct inj sep))
+        (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI t KT y KT
+            start (PsEntry s z d i k) child (R (BiS d) L BiZ k u t) skip (BlSkip s z u v)
+            more (PsContinue s z m v) body (R (BiS d) (PaPush L BnNil) BpTail v j y) eq (BiEq m BpArrow)
+            p Prop take (IoArrowUse s z R d L i j (KPi t y) p)
+          (take k u v t y start child skip body (PrId (KPi t y))))
+        (IoNoNamed s z R BpArrow Y (IoNoArrow inj sep)))))))
+(thm IoTail
+  (-> BiInj BiSep (Pi s ByteStream z BiI K PsKeywords A PaLeaf d BiI L PaCtx i BiI j BiI x KT
+    (-> (PsSyntax s z K A d L BpTail i j x)
+        (IoEither (IoStopUse s z (PsSyntax s z K A)) (IoMoreUse s z (PsSyntax s z K A)) d L i j x))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI K PsKeywords A PaLeaf
+    (let R (PsSyntax s z K A)
+    (let Y (IoEither (IoStopUse s z R) (IoMoreUse s z R))
+      (IoNonzero s z K A BpTail Y (sep (BiS (BlP64 BlSpace)))
+        (fn d BiI L PaCtx i BiI k BiI u BiI j BiI x KT start (PsEntry s z d i k)
+            child (R (BiS d) L BiZ k u x) skip (BlSkip s z u j) hit (BpHit s z j BlClose)
+            eq (BiEq BpTail BpTail) p Prop stop (IoStopUse s z R d L i j x p) take (IoMoreUse s z R d L i j x p)
+          (stop k u start child skip hit))
+        (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI t KT y KT
+            start (PsEntry s z d i k) child (R (BiS d) L BiZ k u t) skip (BlSkip s z u v)
+            more (PsContinue s z m v) body (R (BiS d) (PaPush L BnNil) BpTail v j y) eq (BiEq m BpTail)
+            p Prop stop (IoStopUse s z R d L i j (KPi t y) p) take (IoMoreUse s z R d L i j (KPi t y) p)
+          (more p
+            (fn arrow (BiEq m BpArrow)
+              (IoDistinct inj sep (eq (fn q BiI (BiEq q BpArrow)) arrow) p))
+            (fn both (And (BiEq m BpTail) (BpMiss s z v BlClose))
+              (take k u v t y start child skip
+                (right (BiEq m BpTail) (BpMiss s z v BlClose) both)
+                body (PrId (KPi t y))))))
+        (IoNoNamed s z R BpTail Y (IoNoTail inj sep)))))))

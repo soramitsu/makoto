@@ -1,0 +1,94 @@
+; The reader and the archive execute at different times. A segment
+; advances the graph without any intermediate typing judgments. The
+; invariant can later be applied to any final pair of vectors retaining
+; this prefix, and any walk of the corresponding declaration interval.
+(type GfClaim (-> JwMem JwMem KsTable KsTable Prop))
+(def GfLater (-> JwIndex MsDecode MsState BiI JwMem BiI JwMem BiI GfClaim Prop)
+  (fn idx JwIndex d MsDecode Y MsState j BiI A JwMem n BiI D JwMem r BiI R GfClaim
+    (Pi F JwMem G JwMem H KsTable T KsTable
+      (-> (JgCarry A n D r F G) (JwWalk (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) j r H T) (R F G H T)))))
+(def GfTrack (-> RwAddr JwIndex MsDecode MsState JwMem BiI JwMem BiI
+                 JwMem BiI JwMem BiI GfClaim Prop)
+  (fn word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      A JwMem n BiI D JwMem r BiI R GfClaim
+    (Pi g Prop (-> (-> (JgLayout word idx A n r) (BiLe i n) (BiLe j r)
+        (JgCarry I i K j A D) (GfLater idx d Y j A n D r R) g) g))))
+(thm GfStart
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI R GfClaim
+    (-> (JgLayout word idx I i j)
+        (Pi F JwMem G JwMem H KsTable (R F G H H))
+        (GfTrack word idx d Y I i K j I i K j R))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      R GfClaim init (JgLayout word idx I i j) begin (Pi F JwMem G JwMem H KsTable (R F G H H))
+      g Prop give (-> (JgLayout word idx I i j) (BiLe i i) (BiLe j j)
+        (JgCarry I i K j I K) (GfLater idx d Y j I i K j R) g)
+    (give init (BiSelf i) (BiSelf j) (JgSelf I i K j)
+      (fn F JwMem G JwMem H KsTable T KsTable tail (JgCarry I i K j F G)
+          walk (JwWalk (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) j j H T)
+        (init (R F G H T)
+          (fn ni (BiNat i) nj (BiNat j) pos (BiLt BiZ j) names (JwRange word idx i)
+              rows (JwRange word idx j) links (JgLinks idx I i j)
+            (JwEmpty inj sep (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) j H T nj walk
+              (R F G H) (begin F G H))))))))
+(thm GfMap
+  (Pi word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      A JwMem n BiI D JwMem r BiI R GfClaim P GfClaim
+    (-> (GfTrack word idx d Y I i K j A n D r R)
+        (Pi F JwMem G JwMem H KsTable T KsTable (-> (R F G H T) (P F G H T)))
+        (GfTrack word idx d Y I i K j A n D r P)))
+  (fn word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      A JwMem n BiI D JwMem r BiI R GfClaim P GfClaim
+      prev (GfTrack word idx d Y I i K j A n D r R)
+      lift (Pi F JwMem G JwMem H KsTable T KsTable (-> (R F G H T) (P F G H T)))
+      g Prop give (-> (JgLayout word idx A n r) (BiLe i n) (BiLe j r)
+        (JgCarry I i K j A D) (GfLater idx d Y j A n D r P) g)
+    (prev g (fn ready (JgLayout word idx A n r) ln (BiLe i n) lr (BiLe j r)
+                keep (JgCarry I i K j A D) replay (GfLater idx d Y j A n D r R)
+      (give ready ln lr keep
+        (fn F JwMem G JwMem H KsTable T KsTable tail (JgCarry A n D r F G)
+            walk (JwWalk (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) j r H T)
+          (lift F G H T (replay F G H T tail walk))))))))
+
+; One command extends the vectors now. Later use inversion of the
+; independent walk at r+1 to recover its predecessor signature and
+; its check on row r.
+(thm GfAdvance
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      A JwMem n BiI D JwMem r BiI B JwMem E JwMem cap BiI flag Prop a MsWord x MsWord W MsState
+      R GfClaim P GfClaim
+    (-> (BiNat j) (JgRoom word idx cap) (McDecode d Y)
+        (GfTrack word idx d Y I i K j A n D r R)
+        (JgWrite word cap A n D r B E flag a x) (JgPayload d W Y a x)
+        (Pi F JwMem G JwMem H KsTable S KsTable T KsTable
+          (-> (JgLayout word idx A n r) (JgCarry A n D r F G) (R F G H S)
+              (JpRecord S flag (d W) a x T (JgTags idx F G (JwId word n r))) (P F G H T)))
+        (GfTrack word idx d Y I i K j B (BiS n) E (BiS r) P))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex d MsDecode Y MsState I JwMem i BiI K JwMem j BiI
+      A JwMem n BiI D JwMem r BiI B JwMem E JwMem cap BiI flag Prop a MsWord x MsWord W MsState
+      R GfClaim P GfClaim nj (BiNat j) room (JgRoom word idx cap) dec (McDecode d Y)
+      prev (GfTrack word idx d Y I i K j A n D r R)
+      write (JgWrite word cap A n D r B E flag a x) payload (JgPayload d W Y a x)
+      step (Pi F JwMem G JwMem H KsTable S KsTable T KsTable
+          (-> (JgLayout word idx A n r) (JgCarry A n D r F G) (R F G H S)
+              (JpRecord S flag (d W) a x T (JgTags idx F G (JwId word n r))) (P F G H T)))
+      g Prop give (-> (JgLayout word idx B (BiS n) (BiS r)) (BiLe i (BiS n)) (BiLe j (BiS r))
+          (JgCarry I i K j B E) (GfLater idx d Y j B (BiS n) E (BiS r) P) g)
+    (prev g (fn ready (JgLayout word idx A n r) ln (BiLe i n) lr (BiLe j r)
+                keep (JgCarry I i K j A D) replay (GfLater idx d Y j A n D r R)
+      (JgForward inj sep word idx A n D r B E cap flag a x room ready write g
+        (fn grow (JgCarry A n D r B E) next (JgLayout word idx B (BiS n) (BiS r))
+            fresh (Not (RwBefore word n (JwId word n r))) new (Not (RwBefore word r (JwLink B n)))
+          (give next (BiNext i n ln) (BiNext j r lr)
+            (JgChain I i K j A n D r B E ln lr keep grow)
+            (fn F JwMem G JwMem H KsTable T KsTable tail (JgCarry B (BiS n) E (BiS r) F G)
+                walk (JwWalk (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) j (BiS r) H T)
+              (let tag (JgTag idx G) (let val (JgValues (d Y) G) (let ty (JgTypes (d Y) G)
+              (let all (JgChain A n D r B (BiS n) E (BiS r) F G
+                         (BiNext n n (BiSelf n)) (BiNext r r (BiSelf r)) grow tail)
+                (JwUndo inj sep tag val ty j r H T nj lr walk (P F G H T)
+                  (fn S KsTable prior (JwWalk tag val ty j r H S)
+                      call (MaCall tag val ty r S) update (MaUpdate tag val ty r S T)
+                    (step F G H S T ready all (replay F G H S all prior)
+                      (JgRead inj sep word idx A n D r B E cap flag a x F G d W Y S T
+                        room ready write tail dec payload
+                        (pair (MaCall tag val ty r S) (MaUpdate tag val ty r S T) call update)))))))))))))))))

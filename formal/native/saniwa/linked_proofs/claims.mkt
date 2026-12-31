@@ -1,0 +1,400 @@
+// The statements about linked Norito routines, and a script that may prove
+// each of them. The goal programs beside this directory derive the records
+// from the Mach-O image and Core. A script is only a candidate: what it
+// makes is replayed in the Lean kernel against the statement.
+//
+// Interface
+//   linked(text, image, templates)   the claims of one family, by address
+//   ranks(text)                      the batches of the call graph
+//   modules(statements)              the text of MakotoPkg.Goals
+//   Claims, Graph                    `problem` is empty when they are usable
+use cert_text::List;
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::push;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use std::byte_index::compare;
+
+pub struct Claims { pub problem: Vec<u8>, pub names: List, pub addresses: Vec<usize>, pub statements: List, pub scripts: List }
+
+pub struct Graph {
+    pub problem: Vec<u8>,
+    pub image: Vec<u8>,
+    pub definitions: Vec<u8>,
+    pub checks: List,
+    // The record itself, for the numbers that the report repeats.
+    pub doc: Doc,
+    pub root: usize,
+}
+
+const SPAN_TRANSFER: usize = 0;
+const SPAN: usize = 1;
+const TAIL: usize = 2;
+const PADDING: usize = 3;
+const LENGTH_LOOP: usize = 4;
+const GUARD: usize = 5;
+const UNIT: usize = 6;
+const EQUIVALENT: usize = 7;
+const KINDS: [u8; 63] = b"SpanTransfer Span Tail Padding LengthLoop Guard Unit Equivalent";
+// The other members of each kind. Every one but the last is required.
+const STATED: [u8; 24] = b"kind address proposition";
+const COUNTED: [u8; 30] = b"kind address proposition value";
+const PLACED: [u8; 19] = b"kind address offset";
+const EQUATED: [u8; 45] = b"kind address proposition binders rotate_width";
+const LIFTED: [u8; 87] = b"image_sha256 definitions checks imports routines instructions transfers max_rank probes";
+// No entry of the pinned ABI has more inputs.
+const MOST_BINDERS: i64 = 4096;
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn claims() -> Claims uses alloc {
+    Claims { problem: vec_new(), names: cert_text::list(), addresses: vec_new(), statements: cert_text::list(), scripts: cert_text::list() }
+}
+
+// Every name of a list occurs once and nothing else does.
+fn members_problem(d: &Doc, n: usize, names: &[u8], optional: &[u8]) -> Vec<u8> uses alloc {
+    if cert_value::kind(&d,n) != cert_value::TABLE { return copy(b"expected an object"); }
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        let name = cert_value::key(&d,c);
+        let known = match cert_text::word_index(&names,&name) { Some(_) => true, None => false, };
+        if !known { return fill(b"unknown field `{}`",&name,b"",b""); }
+        c = cert_value::next(&d,c);
+    }
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        if cert_value::find(&d,n,&name) == NONE && !is(&name,&optional) { return fill(b"missing field `{}`",&name,b"",b""); }
+        i += 1;
+    }
+    copy(b"")
+}
+
+// The value of a natural number, or -1.
+fn natural(d: &Doc, n: usize) -> i64 {
+    if n == NONE || cert_value::kind(&d,n) != cert_value::INTEGER { return -1; }
+    let v = cert_value::value(&d,n);
+    if v < 0 { return -1; }
+    v
+}
+
+fn is_text(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::STRING }
+
+fn are_texts(d: &Doc, n: usize) -> bool {
+    if n == NONE || cert_value::kind(&d,n) != cert_value::ARRAY { return false; }
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        if cert_value::kind(&d,c) != cert_value::STRING { return false; }
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn replaced(text: &[u8], mark: &[u8], words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i+mark.len() <= text.len() {
+        if text[i] == mark[0] && is(&text[i..i+mark.len()],&mark) {
+            put(&mut out,&text[start..i]);
+            put(&mut out,&words);
+            i += mark.len();
+            start = i;
+        } else { i += 1; }
+    }
+    put(&mut out,&text[start..text.len()]);
+    out
+}
+
+fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n as u64);
+    out
+}
+
+fn template(folder: &[u8], name: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let file = fill(b"{}.lean.inc",&name,b"",b"");
+    let path = src_object::below(&folder,&file);
+    let mut data: Vec<u8> = vec_new();
+    let wrong = ln_process::read_regular(&path,1048576,&mut data);
+    if wrong.len() > 0 { let words = fill(b"proof template {}: {}",&path,&wrong,b""); put(&mut problem,&words); }
+    data
+}
+
+fn spaces(out: &mut Vec<u8>, n: usize) uses alloc { for i in 0usize..n { byte(&mut out,32); } }
+
+const ONE_BIT: [u8; 194] = b"by_cases typed : x0.setWidth 32 = (x0.setWidth 1).setWidth 32\n· have bit : x0.setWidth 1 = 0 ∨ x0.setWidth 1 = 1 := by bv_omega\n  rcases bit with h|h <;> rw [typed,h] <;> try rfl\n  all_goals\n";
+const NO_BIT: [u8; 137] = b"· have invalid : (x0.setWidth 32 == (x0.setWidth 1).setWidth 32) = false := beq_eq_false_iff_ne.mpr typed\n  simp only [invalid] <;> rfl\n";
+const THREE_TAGS: [u8; 203] = b"by_cases typed : x0.setWidth 32 < (3 : BitVec 32)\n· have tag : x0.setWidth 32 = 0 ∨ x0.setWidth 32 = 1 ∨ x0.setWidth 32 = 2 := by bv_omega\n  rcases tag with h|h|h <;> rw [h] <;> try rfl\n  all_goals\n";
+const NO_TAG: [u8; 42] = b"· simp only [typed,decide_false] <;> rfl\n";
+
+// The first argument of a width entry is its value, or a tag before it.
+fn width_script(name: &[u8], text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&text);
+    let mut indent = 4usize;
+    let mut value = 49u8;
+    if is(&name,b"payload::varint_width") { indent = 0; value = 48; }
+    else if is(&name,b"payload::prefix_width") { put(&mut out,&ONE_BIT); }
+    else { put(&mut out,&THREE_TAGS); }
+    spaces(&mut out,indent);
+    put(&mut out,b"simp only [mask7,mask14,rawTest,asBool]\n");
+    // A 64-bit value has at most ten base-128 digits. Split at each of the
+    // nine continuation predicates, in the shape of the source and the
+    // linked program.
+    for i in 0usize..9 {
+        spaces(&mut out,indent);
+        if i > 0 { spaces(&mut out,2*(i-1)); put(&mut out,b"· "); }
+        put(&mut out,b"by_cases h");
+        number(&mut out,i as u64);
+        put(&mut out,b" : (128 : BitVec 64) ≤ ");
+        for k in 0usize..i { byte(&mut out,40); }
+        byte(&mut out,120);
+        byte(&mut out,value);
+        for k in 0usize..i { put(&mut out,b" >>> (7 : BitVec 64))"); }
+        byte(&mut out,10);
+    }
+    // Close the last taken branch, then each exit from deepest to shallowest.
+    for i in 0usize..10 {
+        spaces(&mut out,indent);
+        spaces(&mut out,if i == 0 { 16usize } else { 2*(9-i) });
+        put(&mut out,b"· simp only [*] <;> first | rfl | decide +kernel\n");
+    }
+    if is(&name,b"payload::prefix_width") { put(&mut out,&NO_BIT); }
+    if is(&name,b"payload::length_size") { put(&mut out,&NO_TAG); }
+    out
+}
+
+fn rotate_script(width: i64, text: &[u8]) -> Vec<u8> uses alloc {
+    let narrow = width == 32;
+    let words = decimal(width as usize);
+    let mask = decimal(width as usize-1);
+    let power = decimal(if narrow { 5usize } else { 6usize });
+    let count = rc_base::either(narrow,b"k",b"x1");
+    let extended = rc_base::either(narrow,b"k",b"k.setWidth 64");
+    let inverse = rc_base::either(narrow,b"(32 : BitVec 32) - k",b"((64 : BitVec 32) - k).setWidth 64");
+    let shrink = rc_base::either(narrow,b", BitVec.setWidth_setWidth_of_le _ (by decide : 32 ≤ 64), BitVec.setWidth_eq",b"");
+    let a = replaced(&text,b"@width",&words);
+    let b = replaced(&a,b"@mask",&mask);
+    let c = replaced(&b,b"@power",&power);
+    let d = replaced(&c,b"@count",&count);
+    let e = replaced(&d,b"@extended",&extended);
+    let f = replaced(&e,b"@inverse",&inverse);
+    replaced(&f,b"@shrink",&shrink)
+}
+
+fn is_width(name: &[u8]) -> bool {
+    is(&name,b"payload::varint_width") || is(&name,b"payload::prefix_width") || is(&name,b"payload::length_size")
+}
+
+// Introduce the inputs of the entry and keep the let-bound definitions for
+// reduction and simplification.
+fn equivalent_script(name: &[u8], binders: i64, width: i64, folder: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let mut out = copy(b"intro ");
+    for i in 0usize..binders as usize {
+        if i > 0 { byte(&mut out,32); }
+        byte(&mut out,120);
+        number(&mut out,i as u64);
+    }
+    byte(&mut out,10);
+    if width >= 0 {
+        if width != 32 && width != 64 { put(&mut problem,b"unsupported SHA rotation width"); return out; }
+        let text = template(&folder,b"rotate",&mut problem);
+        let script = rotate_script(width,&text);
+        put(&mut out,&script);
+        return out;
+    }
+    if is_width(&name) {
+        let text = template(&folder,b"width",&mut problem);
+        let script = width_script(&name,&text);
+        put(&mut out,&script);
+        return out;
+    }
+    if is(&name,b"encoder::start") || is(&name,b"frame::payload_start") {
+        let text = template(&folder,b"frame_offset",&mut problem);
+        let mut projection: Vec<u8> = vec_new();
+        if is(&name,b"encoder::start") {
+            let start = template(&folder,b"encoder_start",&mut problem);
+            put(&mut projection,&start);
+        } else { put(&mut projection,b"dsimp only\nsimp only [asBool]"); }
+        let script = replaced(&text,b"@resultProjection",&projection);
+        put(&mut out,&script);
+        return out;
+    }
+    let file = if is(&name,b"frame::extend_crc") { 1usize } else if is(&name,b"payload::read_bool") { 2usize }
+        else if is(&name,b"literal::digit") { 3usize } else { 0usize };
+    if file == 0 { put(&mut out,b"first | rfl | (simp +zetaDelta <;> grind)"); return out; }
+    let own = cert_text::word(b"crc_step read_bool digit",file-1);
+    let script = template(&folder,&own,&mut problem);
+    put(&mut out,&script);
+    out
+}
+
+// MOVZ into W0 zero-extends into X0. RET X30 preserves SP and memory.
+fn unit_statement(image: &[u8], at: i64, problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let start = at as usize;
+    if start > image.len() || image.len()-start < 8 { put(&mut problem,b"truncated routine"); return out; }
+    let mov = decimal(std::little_endian::load32(&image,start) as usize);
+    let ret = decimal(std::little_endian::load32(&image,start+4) as usize);
+    put(&mut out,b"∀ (regs : Fin 31 → BitVec 64) (sp : BitVec 64) (mem : BitVec 64 → BitVec 8),\n");
+    let words = fill(b"  let mov : BitVec 32 := {}\n  let ret : BitVec 32 := {}\n",&mov,&ret,b"");
+    put(&mut out,&words);
+    put(&mut out,b"  let after := fun (i : Fin 31) => if i = 0 then (((mov >>> 5) &&& 65535).zeroExtend 64) else regs i\n");
+    put(&mut out,b"  (if mov &&& 0xffe0001f == 0x52800000 && ret == 0xd65f03c0 then some (after 30, after, sp, mem) else none) =\n");
+    put(&mut out,b"  some (regs 30, (fun i => if i = 0 then 0 else regs i), sp, mem)");
+    out
+}
+
+fn fields(kind: usize) -> Vec<u8> uses alloc {
+    if kind == LENGTH_LOOP { return copy(&COUNTED); }
+    if kind == UNIT { return copy(&PLACED); }
+    if kind == EQUIVALENT { return copy(&EQUATED); }
+    copy(&STATED)
+}
+
+fn add(out: &mut Claims, d: &Doc, n: usize, image: &[u8], templates: &[u8], problem: &mut Vec<u8>) uses alloc,fs {
+    if cert_value::kind(&d,n) != cert_value::TABLE { put(&mut problem,b"expected an object"); return; }
+    let tag = cert_value::find(&d,n,b"kind");
+    if !is_text(&d,tag) { put(&mut problem,b"missing kind"); return; }
+    let label = cert_value::text(&d,tag);
+    let kind = match cert_text::word_index(&KINDS,&label) { Some(i) => i, None => NONE, };
+    if kind == NONE { put(&mut problem,b"unknown kind"); return; }
+    let names = fields(kind);
+    let wrong = members_problem(&d,n,&names,b"rotate_width");
+    if wrong.len() > 0 { put(&mut problem,&wrong); return; }
+    let address = natural(&d,cert_value::find(&d,n,b"address"));
+    if address < 0 { put(&mut problem,b"invalid address"); return; }
+    let name = cert_value::key(&d,n);
+    let mut statement: Vec<u8> = vec_new();
+    let mut script: Vec<u8> = vec_new();
+    if kind == UNIT {
+        let offset = natural(&d,cert_value::find(&d,n,b"offset"));
+        if offset < 0 { put(&mut problem,b"invalid file offset"); return; }
+        let words = unit_statement(&image,offset,&mut problem);
+        put(&mut statement,&words);
+        put(&mut script,b"intro regs sp mem\nrfl");
+    } else {
+        let node = cert_value::find(&d,n,b"proposition");
+        if !is_text(&d,node) { put(&mut problem,b"invalid proposition"); return; }
+        let words = cert_value::text(&d,node);
+        put(&mut statement,&words);
+    }
+    if kind == SPAN { put(&mut script,b"decide +kernel"); }
+    if kind == GUARD { put(&mut script,b"intro regs slide mem\ndsimp only\nsimp [BitVec.add_assoc]"); }
+    if kind == SPAN_TRANSFER || kind == TAIL || kind == PADDING {
+        let own = cert_text::word(b"span_transfer - tail padding",kind);
+        let text = template(&templates,&own,&mut problem);
+        put(&mut script,&text);
+    }
+    if kind == LENGTH_LOOP {
+        let value = natural(&d,cert_value::find(&d,n,b"value"));
+        if value < 0 || value > 255 { put(&mut problem,b"invalid register"); return; }
+        let text = template(&templates,b"length_loop",&mut problem);
+        let register = decimal(value as usize);
+        let words = replaced(&text,b"@value",&register);
+        put(&mut script,&words);
+    }
+    if kind == EQUIVALENT {
+        let binders = natural(&d,cert_value::find(&d,n,b"binders"));
+        if binders < 0 || binders > MOST_BINDERS { put(&mut problem,b"invalid number of inputs"); return; }
+        let node = cert_value::find(&d,n,b"rotate_width");
+        let absent = node == NONE || cert_value::kind(&d,node) == cert_value::NULL;
+        let width = natural(&d,node);
+        if !absent && (width < 0 || width > 255) { put(&mut problem,b"invalid rotation width"); return; }
+        let words = equivalent_script(&name,binders,width,&templates,&mut problem);
+        put(&mut script,&words);
+    }
+    push(&mut out.names,&name);
+    cell(&mut out.addresses,address as usize);
+    push(&mut out.statements,&statement);
+    push(&mut out.scripts,&script);
+}
+
+/// The claims of one family in the order of their addresses.
+pub fn linked(text: &[u8], image: &[u8], templates: &[u8]) -> Claims uses alloc,fs {
+    let mut out = claims();
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&text,&mut d,&mut out.problem);
+    if out.problem.len() > 0 { return out; }
+    if root == NONE || cert_value::kind(&d,root) != cert_value::TABLE { put(&mut out.problem,b"expected an object of native goals"); return out; }
+    // Few enough routines to choose the next address from all of them.
+    let nodes = cert_value::children(&d,root);
+    let mut last = -1i64;
+    for i in 0usize..nodes.len() {
+        let mut best = NONE;
+        let mut least = 0i64;
+        for k in 0usize..nodes.len() {
+            let n = nodes[k];
+            let a = if cert_value::kind(&d,n) == cert_value::TABLE { natural(&d,cert_value::find(&d,n,b"address")) } else { -1i64 };
+            if a < 0 {
+                let name = cert_value::key(&d,n);
+                let words = fill(b"{}: invalid native goal",&name,b"",b"");
+                put(&mut out.problem,&words);
+                return out;
+            }
+            if a > last && (best == NONE || a < least) { best = n; least = a; }
+        }
+        if best == NONE { break; }
+        last = least;
+        let mut wrong: Vec<u8> = vec_new();
+        add(&mut out,&d,best,&image,&templates,&mut wrong);
+        if wrong.len() > 0 {
+            let name = cert_value::key(&d,best);
+            let words = fill(b"{}: {}",&name,&wrong,b"");
+            put(&mut out.problem,&words);
+            return out;
+        }
+    }
+    if out.addresses.len() == 0 || out.addresses.len() != nodes.len() { put(&mut out.problem,b"missing or duplicate native locations"); }
+    out
+}
+
+pub fn ranks(text: &[u8]) -> Graph uses alloc {
+    let mut out = Graph { problem: vec_new(), image: vec_new(), definitions: vec_new(), checks: cert_text::list(), doc: cert_value::new(), root: NONE };
+    let root = cert_json::parse(&text,&mut out.doc,&mut out.problem);
+    if out.problem.len() > 0 { return out; }
+    out.root = root;
+    if root == NONE { put(&mut out.problem,b"expected a call graph"); return out; }
+    let wrong = members_problem(&out.doc,root,&LIFTED,b"");
+    if wrong.len() > 0 { put(&mut out.problem,&wrong); return out; }
+    for i in 0usize..9 {
+        let name = cert_text::word(&LIFTED,i);
+        let n = cert_value::find(&out.doc,root,&name);
+        let good = if i < 2 { is_text(&out.doc,n) } else if i < 4 { are_texts(&out.doc,n) } else { natural(&out.doc,n) >= 0 };
+        if !good { let words = fill(b"invalid field `{}`",&name,b"",b""); put(&mut out.problem,&words); return out; }
+    }
+    let image = cert_value::text(&out.doc,cert_value::find(&out.doc,root,b"image_sha256"));
+    put(&mut out.image,&image);
+    let definitions = cert_value::text(&out.doc,cert_value::find(&out.doc,root,b"definitions"));
+    put(&mut out.definitions,&definitions);
+    let mut c = cert_value::first(&out.doc,cert_value::find(&out.doc,root,b"checks"));
+    while c != NONE {
+        let words = cert_value::text(&out.doc,c);
+        push(&mut out.checks,&words);
+        c = cert_value::next(&out.doc,c);
+    }
+    if cert_text::entries(&out.checks) == 0 || natural(&out.doc,cert_value::find(&out.doc,root,b"routines")) == 0 {
+        put(&mut out.problem,b"empty call-graph image");
+    }
+    out
+}
+
+pub fn modules(statements: &List) -> Vec<u8> uses alloc {
+    let mut out = copy(b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\n");
+    for i in 0usize..cert_text::entries(&statements) {
+        put(&mut out,b"def G");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b" : Prop :=\n  ");
+        let words = cert_text::entry(&statements,i);
+        put(&mut out,&words);
+        put(&mut out,b"\n\n");
+    }
+    put(&mut out,b"end MakotoPkg.Goals\n");
+    out
+}

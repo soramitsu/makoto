@@ -56,14 +56,18 @@ no specification approval.
 ## Check the interpreter budget
 
 The ordinary test command allows a specification check to return
-`unknown`. The [diagnostic run](diagnostics.rs) checks every test and
+`unknown`. The [diagnostic run](diagnostics.sh) checks every test and
 example with the default limits. It rejects unknown results, failed or
 ill-defined checks and unexplored ghost branches. It also pins the case
 and check counts for each export. This measures the interpreter on the
 current corpus. The proof and release checks above remain separate.
 
-Run with Rust, the locked Cargo dependencies and Python 3.11 or newer.
-Set `PYTHON` when the default `python3` is older.
+The script has the Makoto front end check each exported library and runs
+the resulting Core program in the [Makoto interpreter](../cases.mkt). It
+needs a [bootstrapped toolchain](../../../toolchain/README.md#start-without-rust)
+and Python 3.11 or newer for the export. Set `PYTHON` when the default
+`python3` is older and `BIN` when the toolchain is not in `target/toolchain`.
+`TOOLS` can name a directory that [core.sh](../core.sh) has already filled.
 
 ```sh
 bash libraries/studies/configuration/diagnostics.sh

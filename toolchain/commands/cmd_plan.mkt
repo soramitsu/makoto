@@ -1,0 +1,786 @@
+// `kamotsu plan`: the selected sources, their dependencies, the steps of a
+// build and the digests that approve it. No step is run. Tools are only
+// identified, and only when an approval digest needs them.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_inputs::Inputs;
+use cmd_report::Reporter;
+use cmd_tools::Tools;
+use rc_base::is;
+use rc_base::member;
+use src_object::Object;
+
+const KERNEL: [u8; 6] = b"4.30.0";
+
+pub struct Options { pub release: bool, pub locked: bool, pub asked: usize }
+
+fn operation(o: &Options) -> Vec<u8> uses alloc { if o.release { cert_text::copy(b"release") } else { cert_text::copy(b"build") } }
+
+fn refuse(r: &mut Reporter, code: &[u8], words: &[u8]) uses alloc,io { cmd_report::refuse(&mut r,&code,&words); }
+
+// The parts of a plan that several sections show.
+struct Plan {
+    // The records: `base` without tools and `classes`, a list of {names,
+    // commands, native, kernel, record, missing, status}. `record` is a
+    // node of `full`, or -1.
+    d: Doc, base: usize, classes: usize, full: Doc,
+    digest: Vec<u8>,
+    // Whether a class runs native tools, and whether they read host files.
+    native: bool, host: bool,
+    first: usize, lean: bool
+}
+
+fn needs(p: &Plan, class: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if cert_value::is_true(&p.d,find(&p.d,class,b"native")) {
+        put(&mut out,&cmd_tools::COMPILER);
+        if p.host { put(&mut out,b" and "); put(&mut out,&cmd_tools::HOST_INPUTS); }
+    }
+    if cert_value::is_true(&p.d,find(&p.d,class,b"kernel")) {
+        if out.len() > 0 { put(&mut out,b" and "); }
+        put(&mut out,&cmd_tools::LEAN_KERNEL);
+    }
+    if out.len() == 0 { put(&mut out,b"no tool"); }
+    out
+}
+
+fn record_of(p: &Plan, class: usize) -> i64 { cert_value::value(&p.d,find(&p.d,class,b"record")) }
+
+fn approval(p: &Plan, class: usize) -> Vec<u8> uses alloc {
+    let at = record_of(&p,class);
+    if at < 0 { return cert_text::copy(b""); }
+    cmd_record::bound_digest(&p.full,at as usize,&p.digest)
+}
+
+// Complete the record of each class, or say why it has none.
+fn approve(p: &mut Plan, t: &mut Tools, measure: bool, emit: usize, carried: &Object) uses alloc,env,fs,time {
+    let mut c = first(&p.d,p.classes);
+    while c != NONE {
+        let class = c;
+        c = next(&p.d,c);
+        let runs_native = cert_value::is_true(&p.d,find(&p.d,class,b"native"));
+        let runs_kernel = cert_value::is_true(&p.d,find(&p.d,class,b"kernel"));
+        let mut at = NONE;
+        let mut missing: Vec<u8> = vec_new();
+        let mut status = cert_text::copy(b"");
+        if (!runs_native && !runs_kernel) || measure || class == emit {
+            at = cmd_tools::complete(&mut t,&p.d,p.base,runs_native,runs_kernel,&carried,&mut p.full,&mut missing);
+            if at == NONE { put(&mut status,b"unavailable"); } else { put(&mut status,b"measured"); }
+        } else {
+            let words = needs(&p,class);
+            put(&mut missing,&words);
+            put(&mut status,b"not-measured");
+        }
+        let mut place = -1i64;
+        if at != NONE { place = at as i64; }
+        cert_value::put_integer(&mut p.d,class,b"record",place);
+        cert_value::put_text(&mut p.d,class,b"missing",&missing);
+        cert_value::put_text(&mut p.d,class,b"status",&status);
+    }
+}
+
+fn put_null(d: &mut Doc, t: usize, name: &[u8]) uses alloc { let none = cert_value::null(&mut d); cert_value::member(&mut d,t,&name,none); }
+
+fn put_optional(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,t,&name,&words); } else { put_null(&mut d,t,&name); }
+}
+
+fn put_words(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&name);
+    for i in 0usize..64 {
+        let word = cert_text::word(&words,i);
+        if word.len() == 0 { return; }
+        cert_value::push_text(&mut d,list,&word);
+    }
+}
+
+fn state(d: &mut Doc, t: usize, words: &[u8]) uses alloc { cert_value::put_text(&mut d,t,b"status",&words); }
+
+// The parts of the JSON message about approvals and tools.
+
+fn put_approvals(p: &Plan, d: &mut Doc, t: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,t,b"approvals");
+    let mut c = first(&p.d,p.classes);
+    while c != NONE {
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        for i in 0usize..5 {
+            let name = cert_text::word(b"commands for native_required kernel_required status",i);
+            let own = cert_text::word(b"commands names native kernel status",i);
+            let copy = cert_value::graft(&mut d,&p.d,find(&p.d,c,&own));
+            cert_value::member(&mut d,row,&name,copy);
+        }
+        let digest = approval(&p,c);
+        put_optional(&mut d,row,b"approval_digest",&digest);
+        let missing = member(&p.d,c,b"missing");
+        put_optional(&mut d,row,b"unmeasured",&missing);
+        c = next(&p.d,c);
+    }
+}
+
+fn put_native(p: &Plan, t: &Tools, d: &mut Doc, table: usize) uses alloc {
+    let row = cert_value::put_table(&mut d,table,b"native_tools");
+    if !p.native { state(&mut d,row,b"not-applicable"); return; }
+    if t.native == cmd_tools::UNMEASURED { state(&mut d,row,b"not-measured"); return; }
+    if t.native == cmd_tools::FAILED {
+        state(&mut d,row,b"unresolved");
+        let why = cmd_tools::messages(&t.native_why);
+        cert_value::put_text(&mut d,row,b"reason",&why);
+        put_words(&mut d,row,b"unresolved",b"compiler linker sdk inspector");
+        return;
+    }
+    state(&mut d,row,b"resolved");
+    let digest = member(&t.d,t.recipe,b"digest");
+    cert_value::put_text(&mut d,row,b"recipe_digest",&digest);
+    let tools = find(&t.d,t.recipe,b"tools");
+    for i in 0usize..3 {
+        let name = cert_text::word(b"compiler linker sdk",i);
+        let own = cert_text::word(b"cc linker sdk",i);
+        let copy = cert_value::graft(&mut d,&t.d,find(&t.d,tools,&own));
+        cert_value::member(&mut d,row,&name,copy);
+    }
+    let inspector = cert_value::put_table(&mut d,row,b"inspector");
+    let made = member(&t.d,t.recipe,b"inspector");
+    cert_value::put_text(&mut d,inspector,b"digest",&made);
+}
+
+fn put_host(p: &Plan, t: &Tools, d: &mut Doc, table: usize) uses alloc {
+    let row = cert_value::put_table(&mut d,table,b"host_libraries");
+    if !p.host || !p.native { state(&mut d,row,b"not-applicable"); return; }
+    let kinds = cert_value::put_array(&mut d,row,b"operations");
+    for i in 0usize..4 {
+        if (t.needs >> i as u32) & 1 == 0 { continue; }
+        let mut name: Vec<u8> = vec_new();
+        cmd_needs::put_names(&mut name,1u64 << i as u32);
+        cert_value::push_text(&mut d,kinds,&name);
+    }
+    if t.host == cmd_tools::UNMEASURED { state(&mut d,row,b"not-measured"); return; }
+    if t.host == cmd_tools::FAILED {
+        state(&mut d,row,b"unresolved");
+        let why = cmd_tools::messages(&t.host_why);
+        cert_value::put_text(&mut d,row,b"reason",&why);
+        return;
+    }
+    state(&mut d,row,b"resolved");
+    let headers = member(&t.d,t.runtime,b"runtime_headers");
+    cert_value::put_text(&mut d,row,b"runtime_headers",&headers);
+    let list = cert_value::put_array(&mut d,row,b"libraries");
+    let all = cert_value::members(&t.d,find(&t.d,t.runtime,b"libraries"));
+    for i in 0usize..all.len() {
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,one);
+        let name = cert_value::key(&t.d,all[i]);
+        // Where the files were read is part of no digest.
+        let location = member(&t.d,all[i],b"location");
+        let read = member(&t.d,all[i],b"headers");
+        cert_value::put_text(&mut d,one,b"name",&name);
+        cert_value::put_text(&mut d,one,b"location",&location);
+        cert_value::put_text(&mut d,one,b"headers",&read);
+        let archives = cert_value::graft(&mut d,&t.d,find(&t.d,all[i],b"archives"));
+        cert_value::member(&mut d,one,b"libraries",archives);
+    }
+    let provider = find(&t.d,t.runtime,b"provider");
+    if provider != NONE { let lock = member(&t.d,provider,b"lock"); cert_value::put_text(&mut d,row,b"provider_lock",&lock); }
+}
+
+// The recipe that the record names. It has no digest before the tools are
+// measured.
+fn put_recipe(p: &Plan, t: &Tools, library: bool, d: &mut Doc, table: usize) uses alloc,env {
+    let row = cert_value::put_table(&mut d,table,b"recipe");
+    if library { state(&mut d,row,b"not-applicable"); return; }
+    if t.native == cmd_tools::MEASURED {
+        for i in 0usize..3 {
+            let name = cert_text::word(b"id target digest",i);
+            let words = member(&t.d,t.recipe,&name);
+            cert_value::put_text(&mut d,row,&name,&words);
+        }
+        state(&mut d,row,b"resolved");
+        return;
+    }
+    let id = cert_value::text(&p.d,first(&p.d,find(&p.d,p.base,b"recipe")));
+    let target = rc_target::name();
+    cert_value::put_text(&mut d,row,b"id",&id);
+    cert_value::put_text(&mut d,row,b"target",&target);
+    state(&mut d,row,b"unresolved");
+    put_words(&mut d,row,b"unresolved",b"compiler linker sdk inspector");
+}
+
+fn put_kernels(p: &Plan, t: &Tools, i: &Inputs, d: &mut Doc, table: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,table,b"kernels");
+    if p.first == cmd_inputs::LINEAR {
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        let name = cmd_inputs::profile_name(&i,p.first);
+        cert_value::put_text(&mut d,row,b"profile",&name);
+        state(&mut d,row,b"embedded");
+        cert_value::put_text(&mut d,row,b"build",&i.toolchain);
+    }
+    if !p.lean { return; }
+    let row = cert_value::table(&mut d);
+    cert_value::push(&mut d,list,row);
+    cert_value::put_text(&mut d,row,b"profile",b"saniwa/0.1");
+    if t.kernel == cmd_tools::MEASURED {
+        state(&mut d,row,b"resolved");
+        for k in 0usize..3 {
+            let name = cert_text::word(b"name version build",k);
+            let words = member(&t.d,t.lean,&name);
+            cert_value::put_text(&mut d,row,&name,&words);
+        }
+        return;
+    }
+    cert_value::put_text(&mut d,row,b"required_version",&KERNEL);
+    if t.kernel == cmd_tools::FAILED {
+        state(&mut d,row,b"unavailable");
+        let why = cmd_tools::messages(&t.kernel_why);
+        cert_value::put_text(&mut d,row,b"reason",&why);
+    } else { state(&mut d,row,b"unresolved"); }
+}
+
+const CHECKING: [u8; 151] = b"check linked sources and capability grants\ngenerate proof obligations and check the assumption ledger\nproduce and replay evidence\ncheck source policies";
+
+fn put_steps(t: &Loaded, release: bool, library: bool, d: &mut Doc, table: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,table,b"steps");
+    let mut made = false;
+    let mut n = first(&t.g.d,t.g.nodes);
+    while n != NONE {
+        if cert_value::kind(&t.g.d,cmd_graph::of_manifest(&t,n,b"generator")) == cert_value::TABLE { made = true; }
+        n = next(&t.g.d,n);
+    }
+    if made { cert_value::push_text(&mut d,list,b"reproduce declared generated sources from pinned tools and inputs"); }
+    for i in 0usize..4 { let words = cert_text::line(&CHECKING,i); cert_value::push_text(&mut d,list,&words); }
+    if library && release { cert_value::push_text(&mut d,list,b"regenerate the canonical Core library artifact and compare bytes"); }
+    if !library && release { cert_value::push_text(&mut d,list,b"emit release C, build in two fresh directories and compare executables"); }
+    if !library && !release { cert_value::push_text(&mut d,list,b"emit checked code and link the debug executable"); }
+    if release {
+        cert_value::push_text(&mut d,list,b"evaluate the bootstrap floor and package policies");
+        cert_value::push_text(&mut d,list,b"publish artifact, Ofuda and evidence");
+    }
+}
+
+// One setting {value, origin}. An empty value is null.
+fn setting(d: &mut Doc, table: usize, name: &[u8], value: &[u8], origin: &[u8]) uses alloc {
+    let row = cert_value::put_table(&mut d,table,&name);
+    put_optional(&mut d,row,b"value",&value);
+    cert_value::put_text(&mut d,row,b"origin",&origin);
+}
+
+// A count beyond the signed range is shown as the largest signed number.
+fn number(d: &mut Doc, table: usize, name: &[u8], value: u64, origin: &[u8]) uses alloc {
+    let row = cert_value::put_table(&mut d,table,&name);
+    let mut n = 9223372036854775807i64;
+    if value < n as u64 { n = value as i64; }
+    cert_value::put_integer(&mut d,row,b"value",n);
+    cert_value::put_text(&mut d,row,b"origin",&origin);
+}
+
+fn put_settings(root: &[u8], lean: bool, d: &mut Doc, table: usize) uses alloc,env {
+    let row = cert_value::put_table(&mut d,table,b"settings");
+    let mut origin: Vec<u8> = vec_new();
+    let jobs = cmd_settings::jobs(&mut origin);
+    number(&mut d,row,b"jobs",jobs,&origin);
+    let mut place: Vec<u8> = vec_new();
+    let mut from: Vec<u8> = vec_new();
+    cmd_settings::witness_root(&mut place,&mut from);
+    let store = cmd_settings::witness_store(&place);
+    setting(&mut d,row,b"native_witness_store",&store,&from);
+    let mut limit: Vec<u8> = vec_new();
+    let bytes = cmd_settings::witness_bytes(&mut limit);
+    number(&mut d,row,b"witness_store_bytes",bytes,&limit);
+    if !lean { return; }
+    let mut cache: Vec<u8> = vec_new();
+    let mut origin_2: Vec<u8> = vec_new();
+    cmd_settings::lean_root(&root,&mut cache,&mut origin_2);
+    setting(&mut d,row,b"lean_evidence_cache",&cache,&origin_2);
+}
+
+// A file that a generator of the package reads.
+fn captured(t: &Loaded, name: &[u8], path: &[u8]) -> Vec<u8> uses alloc {
+    let full = src_object::below(&name,&path);
+    match src_object::find(&t.g.files,&full) { Some(at) => { return src_object::contents(&t.g.files,at); }, None => {}, }
+    cert_text::copy(b"")
+}
+
+fn plain_sha256(data: &[u8]) -> Vec<u8> uses alloc {
+    let hex = std::sha256::hex(&data);
+    cert_text::copy(&hex)
+}
+
+// The digest that pins the inputs of a generator: the name and content of
+// each, in the order of their names.
+pub fn generator_inputs(t: &Loaded, name: &[u8], g: usize) -> Vec<u8> uses alloc {
+    let mut text = cert_text::copy(b"kamotsu.generator.inputs.v1\0");
+    let mut names = cert_value::new();
+    let set = cert_value::table(&mut names);
+    let mut p = first(&t.g.d,find(&t.g.d,g,b"inputs"));
+    while p != NONE {
+        let path = cert_value::text(&t.g.d,p);
+        if find(&names,set,&path) == NONE { cert_value::put_flag(&mut names,set,&path,true); }
+        p = next(&t.g.d,p);
+    }
+    let all = cert_value::members(&names,set);
+    for i in 0usize..all.len() {
+        let path = cert_value::key(&names,all[i]);
+        let data = captured(&t,&name,&path);
+        put(&mut text,&path);
+        cert_text::byte(&mut text,0);
+        match std::sha256::digest(&data) { Some(digest) => { put(&mut text,&digest); }, None => { assert false; }, }
+    }
+    plain_sha256(&text)
+}
+
+fn put_generator(t: &Loaded, name: &[u8], g: usize, d: &mut Doc, row: usize) uses alloc {
+    let one = cert_value::put_table(&mut d,row,b"generator");
+    for i in 0usize..5 {
+        let part = cert_text::word(b"tool tool_sha256 inputs inputs_sha256 outputs",i);
+        let copy = cert_value::graft(&mut d,&t.g.d,find(&t.g.d,g,&part));
+        cert_value::member(&mut d,one,&part,copy);
+    }
+    let path = member(&t.g.d,g,b"tool");
+    let tool = captured(&t,&name,&path);
+    let seen = plain_sha256(&tool);
+    cert_value::put_text(&mut d,one,b"actual_tool_sha256",&seen);
+    let inputs = generator_inputs(&t,&name,g);
+    cert_value::put_text(&mut d,one,b"actual_inputs_sha256",&inputs);
+}
+
+// Every selected package, by name.
+fn put_packages(t: &Loaded, i: &Inputs, d: &mut Doc, table: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,table,b"packages");
+    let all = cert_value::last_members(&t.g.d,t.g.nodes);
+    for k in 0usize..all.len() {
+        let n = all[k];
+        let name = member(&t.g.d,n,b"name");
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        let version = cmd_graph::version(&t,n);
+        let dir = member(&t.g.d,n,b"directory");
+        let source = member(&i.d,i.sources,&name);
+        let replaced = cmd_graph::is_replaced(&t,&name);
+        cert_value::put_text(&mut d,row,b"name",&name);
+        cert_value::put_text(&mut d,row,b"version",&version);
+        if src_graph::is_library(&t.g,n) { cert_value::put_text(&mut d,row,b"kind",b"library"); } else { cert_value::put_text(&mut d,row,b"kind",b"binary"); }
+        cert_value::put_text(&mut d,row,b"directory",&dir);
+        cert_value::put_text(&mut d,row,b"source_digest",&source);
+        let mut known = NONE;
+        if !replaced { known = cmd_graph::pin(&t,&name); }
+        cmd_graph::put_pin(&t,known,&mut d,row,b"pin");
+        cert_value::put_flag(&mut d,row,b"replaced",replaced);
+        cert_value::put_integer(&mut d,row,b"source_files",cert_value::size(&t.g.d,find(&t.g.d,n,b"paths")) as i64);
+        let policy = find(&t.g.d,n,b"policy");
+        let copy = cert_value::graft(&mut d,&t.g.d,policy);
+        cert_value::member(&mut d,row,b"policy",copy);
+        let digest = cert_policy::digest(&t.g.d,policy);
+        cert_value::put_text(&mut d,row,b"policy_digest",&digest);
+        let origins = cert_value::put_array(&mut d,row,b"policy_origins");
+        cert_value::push_text(&mut d,origins,b"source specification defaults");
+        cert_value::push_text(&mut d,origins,b"Kamotsu.toml");
+        if cert_value::has_text(&t.g.d,find(&t.g.d,n,b"paths"),b"Kotowari.toml") { cert_value::push_text(&mut d,origins,b"Kotowari.toml"); }
+        let grants = cert_value::graft(&mut d,&t.g.d,cmd_graph::of_manifest(&t,n,b"capabilities"));
+        cert_value::member(&mut d,row,b"capabilities",grants);
+        let g = cmd_graph::of_manifest(&t,n,b"generator");
+        if cert_value::kind(&t.g.d,g) == cert_value::TABLE { put_generator(&t,&name,g,&mut d,row); }
+    }
+}
+
+fn put_edges(t: &Loaded, i: &Inputs, d: &mut Doc, table: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,table,b"edges");
+    let all = cert_value::last_members(&t.g.d,t.g.nodes);
+    for k in 0usize..all.len() {
+        // The declarations of one package in the order of what they select.
+        let mut order = cert_value::new();
+        let names = cert_value::table(&mut order);
+        let mut e = first(&t.g.d,find(&t.g.d,all[k],b"edges"));
+        while e != NONE {
+            let to = member(&t.g.d,e,b"package");
+            cert_value::put_integer(&mut order,names,&to,e as i64);
+            e = next(&t.g.d,e);
+        }
+        let rows = cert_value::members(&order,names);
+        for j in 0usize..rows.len() {
+            let to = cert_value::key(&order,rows[j]);
+            let source = member(&i.d,i.sources,&to);
+            let row = cmd_graph::edge(&t,all[k],cert_value::value(&order,rows[j]) as usize,&source,&mut d);
+            cert_value::push(&mut d,list,row);
+        }
+    }
+}
+
+// The whole plan as the JSON message, from which the text for people is
+// written too.
+fn message(root: &[u8], o: &Options, t: &Loaded, i: &Inputs, p: &Plan, tools: &Tools, d: &mut Doc) -> usize uses alloc,env {
+    let m = cert_value::table(&mut d);
+    let name = operation(&o);
+    cert_value::put_text(&mut d,m,b"root",&i.root);
+    cert_value::put_text(&mut d,m,b"plan_digest",&p.digest);
+    put_approvals(&p,&mut d,m);
+    put_optional(&mut d,m,b"source_lock",&i.lock);
+    cert_value::put_flag(&mut d,m,b"locked",o.locked);
+    cert_value::put_text(&mut d,m,b"operation",&name);
+    put_packages(&t,&i,&mut d,m);
+    put_edges(&t,&i,&mut d,m);
+    let proving = cert_value::put_table(&mut d,m,b"proof_profile");
+    let mut wanted = i.profile;
+    if o.asked != cmd_inputs::ANY { wanted = o.asked; }
+    let profile = cmd_inputs::profile_name(&i,wanted);
+    cert_value::put_text(&mut d,proving,b"name",&profile);
+    if o.asked == cmd_inputs::ANY { cert_value::put_text(&mut d,proving,b"origin",&i.origin); } else { cert_value::put_text(&mut d,proving,b"origin",b"command line"); }
+    let producer = cmd_inputs::profile_name(&i,p.first);
+    cert_value::put_text(&mut d,proving,b"first",&producer);
+    if !o.release && p.lean { cert_value::put_text(&mut d,proving,b"fallback",&profile); } else { put_null(&mut d,proving,b"fallback"); }
+    put_kernels(&p,&tools,&i,&mut d,proving);
+    put_recipe(&p,&tools,i.library,&mut d,m);
+    put_native(&p,&tools,&mut d,m);
+    put_host(&p,&tools,&mut d,m);
+    put_steps(&t,o.release,i.library,&mut d,m);
+    let own = cert_value::put_table(&mut d,m,b"toolchain");
+    cert_value::put_text(&mut d,own,b"makoto",&i.language);
+    cert_value::put_text(&mut d,own,b"build",&i.toolchain);
+    put_settings(&root,p.lean,&mut d,m);
+    m
+}
+
+// The text for people.
+
+fn say(r: &Reporter, words: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc,io {
+    let line = fill(&words,&a,&b,&c);
+    cmd_report::text(&r,&line);
+}
+
+fn decimal(n: usize) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); cert_text::number(&mut out,n as u64); out }
+
+fn show_head(r: &Reporter, d: &Doc, m: usize, version: &[u8], p: &Plan, t: &Loaded, i: &Inputs) uses alloc,io {
+    let name = member(&d,m,b"operation");
+    say(&r,b"{} plan for {} {}",&name,&i.root,&version);
+    let packages = decimal(cert_value::size(&d,find(&d,m,b"packages")));
+    let edges = decimal(cert_value::size(&d,find(&d,m,b"edges")));
+    say(&r,b"  ({} packages, {} dependency declarations)\nPlan digest  {}\n",&packages,&edges,&p.digest);
+    cmd_report::text(&r,b"Approval digests (--expect-plan)\n");
+    let mut c = first(&p.d,p.classes);
+    while c != NONE {
+        let shown = cmd_approval::commands(&p.d,c);
+        let digest = approval(&p,c);
+        let missing = member(&p.d,c,b"missing");
+        if digest.len() > 0 { say(&r,b"  {}  {}\n",&shown,&digest,b""); }
+        else if cert_value::text_is(&p.d,find(&p.d,c,b"status"),b"unavailable") {
+            say(&r,b"  {}  unavailable: the identity of the {} cannot be measured on this host\n",&shown,&missing,b"");
+        } else { say(&r,b"  {}  not measured: requires the identity of the {} (pass --resolve-tools)\n",&shown,&missing,b""); }
+        c = next(&p.d,c);
+    }
+    say(&r,b"Makoto {}  {}\n",&i.language,&i.toolchain,b"");
+    if i.lock.len() > 0 { say(&r,b"Source lock  {}\n",&i.lock,b"",b""); }
+    if t.lock != NONE {
+        let registry = find(&t.d,t.lock,b"registry");
+        if registry != NONE && cert_value::kind(&t.d,registry) == cert_value::TABLE {
+            let index = member(&t.d,registry,b"index_digest");
+            let own = member(&t.d,registry,b"name");
+            let asked = member(&t.d,registry,b"root_requirement");
+            say(&r,b"Registry  {} (index {}",&own,&index,b"");
+            if asked.len() > 0 { say(&r,b", root requirement {}",&asked,b"",b""); }
+            cmd_report::text(&r,b")\n");
+        }
+    }
+}
+
+fn show_packages(r: &Reporter, d: &Doc, m: usize) uses alloc,io {
+    cmd_report::text(&r,b"\nPackages\n");
+    let mut c = first(&d,find(&d,m,b"packages"));
+    while c != NONE {
+        let name = member(&d,c,b"name");
+        let version = member(&d,c,b"version");
+        let kind = member(&d,c,b"kind");
+        say(&r,b"  {} {} ({})",&name,&version,&kind);
+        let dir = member(&d,c,b"directory");
+        let source = member(&d,c,b"source_digest");
+        let grants = cmd_inputs::joined(&d,find(&d,c,b"capabilities"),b", ");
+        let allowed = rc_base::either(grants.len() == 0,b"none",&grants);
+        say(&r,b"  {}\n    source snapshot  {}\n    capability grants  {}\n",&dir,&source,&allowed);
+        let policy = member(&d,c,b"policy_digest");
+        let origins = cmd_inputs::joined(&d,find(&d,c,b"policy_origins"),b" + ");
+        say(&r,b"    policy  {}  ({})\n",&policy,&origins,b"");
+        if cert_value::is_true(&d,find(&d,c,b"replaced")) { cmd_report::text(&r,b"    replaced  local checkout selected by --replace\n"); }
+        let pin = find(&d,c,b"pin");
+        if cert_value::kind(&d,pin) == cert_value::TABLE {
+            let url = member(&d,pin,b"url");
+            let revision = member(&d,pin,b"revision");
+            let files = member(&d,pin,b"sha256");
+            say(&r,b"    git  {} at {}\n    tracked files  sha256:{}\n",&url,&revision,&files);
+        }
+        let g = find(&d,c,b"generator");
+        if g != NONE {
+            for k in 0usize..2 {
+                let part = rc_base::either(k == 0,b"tool",b"inputs");
+                let pinned = fill(b"{}_sha256",&part,b"",b"");
+                let seen = fill(b"actual_{}_sha256",&part,b"",b"");
+                let want = member(&d,g,&pinned);
+                let got = member(&d,g,&seen);
+                let value = find(&d,g,&part);
+                if k == 0 { let path = cert_value::text(&d,value); say(&r,b"    generator  {} (pin {}, observed {})\n",&path,&want,&got); }
+                else { let paths = cmd_inputs::joined(&d,value,b", "); say(&r,b"    inputs  {} (pin {}, observed {})\n",&paths,&want,&got); }
+            }
+            let outputs = cmd_inputs::joined(&d,find(&d,g,b"outputs"),b", ");
+            say(&r,b"    outputs  {}\n",&outputs,b"",b"");
+        }
+        c = next(&d,c);
+    }
+}
+
+// Each different policy once, by digest.
+fn show_policies(r: &Reporter, d: &Doc, m: usize) uses alloc,io {
+    cmd_report::text(&r,b"\nEffective package policies\n");
+    let mut seen = cert_value::new();
+    let set = cert_value::table(&mut seen);
+    let mut c = first(&d,find(&d,m,b"packages"));
+    while c != NONE {
+        let digest = member(&d,c,b"policy_digest");
+        if find(&seen,set,&digest) == NONE { cert_value::put_integer(&mut seen,set,&digest,find(&d,c,b"policy") as i64); }
+        c = next(&d,c);
+    }
+    let all = cert_value::members(&seen,set);
+    for i in 0usize..all.len() {
+        let digest = cert_value::key(&seen,all[i]);
+        say(&r,b"  {}\n",&digest,b"",b"");
+        let fields = cert_value::members(&d,cert_value::value(&seen,all[i]) as usize);
+        for k in 0usize..fields.len() {
+            let name = cert_value::key(&d,fields[k]);
+            let value = cert_value::canonical(&d,fields[k]);
+            say(&r,b"    {} = {}\n",&name,&value,b"");
+        }
+    }
+}
+
+fn show_edges(r: &Reporter, d: &Doc, m: usize) uses alloc,io {
+    let list = find(&d,m,b"edges");
+    let count = decimal(cert_value::size(&d,list));
+    say(&r,b"\nDependency declarations ({})\n",&count,b"",b"");
+    let mut e = first(&d,list);
+    while e != NONE { cmd_graph::show_edge(&r,&d,e); e = next(&d,e); }
+}
+
+fn show_proofs(r: &Reporter, d: &Doc, m: usize, p: &Plan, t: &Tools) uses alloc,io {
+    let proving = find(&d,m,b"proof_profile");
+    let name = member(&d,proving,b"name");
+    let origin = member(&d,proving,b"origin");
+    let producer = member(&d,proving,b"first");
+    say(&r,b"\nProof profile  {} (from {})\nFirst producer  {}\n",&name,&origin,&producer);
+    let fallback = member(&d,proving,b"fallback");
+    if fallback.len() > 0 { say(&r,b"Fallback for remaining obligations  {}\n",&fallback,b"",b""); }
+    if !p.lean { return; }
+    if t.kernel == cmd_tools::MEASURED {
+        let own = member(&t.d,t.lean,b"name");
+        let version = member(&t.d,t.lean,b"version");
+        let build = member(&t.d,t.lean,b"build");
+        say(&r,b"Lean kernel  {} {}  {}\n",&own,&version,&build);
+    } else if t.kernel == cmd_tools::FAILED { say(&r,b"Lean kernel  {} (unavailable on this host)\n",&KERNEL,b"",b""); }
+    else { say(&r,b"Lean kernel  {} (installed identity not measured; pass --resolve-tools)\n",&KERNEL,b"",b""); }
+}
+
+fn show_tools(r: &Reporter, d: &Doc, m: usize, i: &Inputs, p: &Plan, t: &Tools) uses alloc,io {
+    let row = find(&d,m,b"recipe");
+    if t.native == cmd_tools::MEASURED {
+        let id = member(&t.d,t.recipe,b"id");
+        let target = member(&t.d,t.recipe,b"target");
+        let digest = member(&t.d,t.recipe,b"digest");
+        say(&r,b"Native recipe  {} for {}  {}\n",&id,&target,&digest);
+        let tools = find(&t.d,t.recipe,b"tools");
+        for k in 0usize..3 {
+            let label = cert_text::word(b"compiler linker SDK",k);
+            let own = cert_text::word(b"cc linker sdk",k);
+            let version = member(&t.d,find(&t.d,tools,&own),b"version");
+            let made = member(&t.d,find(&t.d,tools,&own),b"digest");
+            say(&r,b"  {}  {}  {}\n",&label,&version,&made);
+        }
+        let inspector = member(&t.d,t.recipe,b"inspector");
+        say(&r,b"  import inspector  {}\n",&inspector,b"",b"");
+    } else if i.library { cmd_report::text(&r,b"Native recipe  source library\n"); }
+    else {
+        let id = member(&d,row,b"id");
+        let target = member(&d,row,b"target");
+        say(&r,b"Native recipe  {} for {} (compiler, linker, SDK and inspector identities unresolved)\n",&id,&target,b"");
+    }
+    if !p.host || !p.native { return; }
+    let mut kinds: Vec<u8> = vec_new();
+    cmd_needs::put_names(&mut kinds,t.needs);
+    if t.host != cmd_tools::MEASURED {
+        if t.host == cmd_tools::FAILED { say(&r,b"Host inputs of checked native builds  unavailable on this host (sources name {} host operations)\n",&kinds,b"",b""); }
+        else { say(&r,b"Host inputs of checked native builds  not measured; pass --resolve-tools (sources name {} host operations)\n",&kinds,b"",b""); }
+        return;
+    }
+    let services = cmd_tools::is_services(&p.d,p.base);
+    let builds = rc_base::either(services,b"services releases",b"checked native builds");
+    say(&r,b"Host inputs of {}  (sources name {} host operations)\n",&builds,&kinds,b"");
+    let headers = member(&t.d,t.runtime,b"runtime_headers");
+    say(&r,b"  host runtime headers  {}\n",&headers,b"",b"");
+    let all = cert_value::members(&t.d,find(&t.d,t.runtime,b"libraries"));
+    for k in 0usize..all.len() {
+        let name = cert_value::key(&t.d,all[k]);
+        let location = member(&t.d,all[k],b"location");
+        let read = member(&t.d,all[k],b"headers");
+        say(&r,b"  {}  read from {}\n    headers  {}\n",&name,&location,&read);
+        let archives = cert_value::members(&t.d,find(&t.d,all[k],b"archives"));
+        for j in 0usize..archives.len() {
+            let path = cert_value::key(&t.d,archives[j]);
+            let made = cert_value::text(&t.d,archives[j]);
+            say(&r,b"    {}  {}\n",&path,&made,b"");
+        }
+    }
+}
+
+// The value of a setting for people.
+fn shown(d: &Doc, row: usize) -> Vec<u8> uses alloc {
+    let value = find(&d,row,b"value");
+    if cert_value::kind(&d,value) == cert_value::NULL { return cert_text::copy(b"disabled"); }
+    if cert_value::kind(&d,value) == cert_value::STRING { return cert_value::text(&d,value); }
+    cert_value::canonical(&d,value)
+}
+
+fn show_settings(r: &Reporter, d: &Doc, m: usize) uses alloc,io {
+    cmd_report::text(&r,b"\nRequired steps\n");
+    let mut c = first(&d,find(&d,m,b"steps"));
+    while c != NONE { let words = cert_value::text(&d,c); say(&r,b"  {}\n",&words,b"",b""); c = next(&d,c); }
+    cmd_report::text(&r,b"\nSettings outside the plan (host environment; in neither digest)\n");
+    let rows = find(&d,m,b"settings");
+    for i in 0usize..4 {
+        let name = cert_text::word(b"jobs native_witness_store witness_store_bytes lean_evidence_cache",i);
+        let row = find(&d,rows,&name);
+        if row == NONE { continue; }
+        let label = cert_text::line(b"producer jobs\nnative witness store\nwitness store budget\nLean evidence cache",i);
+        let value = shown(&d,row);
+        let origin = member(&d,row,b"origin");
+        say(&r,b"  {}  {}",&label,&value,b"");
+        if i == 2 { cmd_report::text(&r,b" bytes"); }
+        say(&r,b"  ({})\n",&origin,b"",b"");
+    }
+}
+
+// Whether the last part of a path is a name. `a/`, `a/.` and `a/..` name a
+// directory, even when `a` is a file.
+fn names_file(path: &[u8]) -> bool {
+    let mut cut = path.len();
+    while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+    let n = path.len()-cut;
+    if n == 0 || n > 2 { return n > 0; }
+    path[cut] != 46 || path[path.len()-1] != 46
+}
+
+// The class that --emit writes, NONE without that option. False after a
+// usage error.
+fn emitted(r: &mut Reporter, f: &Flags, o: &Options, p: &Plan, emit: &mut [usize]) -> bool uses alloc,io {
+    emit[0] = NONE;
+    if !cmd_flags::has(&f,b"emit") { return true; }
+    let mut name = cmd_flags::value(&f,b"class");
+    if name.len() == 0 { let own = operation(&o); put(&mut name,&own); }
+    let mut all: Vec<u8> = vec_new();
+    let mut c = first(&p.d,p.classes);
+    while c != NONE {
+        let names = find(&p.d,c,b"names");
+        if cert_value::has_text(&p.d,names,&name) { emit[0] = c; return true; }
+        if all.len() > 0 { put(&mut all,b", "); }
+        let words = cmd_inputs::joined(&p.d,names,b", ");
+        put(&mut all,&words);
+        c = next(&p.d,c);
+    }
+    let own = operation(&o);
+    let words = fill(b"--for {} names no command of the {} plan; use {}",&name,&own,&all);
+    refuse(&mut r,b"K0001",&words);
+    false
+}
+
+fn write_record(r: &mut Reporter, f: &Flags, p: &Plan, t: &Tools, class: usize) -> i32 uses alloc,env,fs,io {
+    let shown = cmd_approval::commands(&p.d,class);
+    let at = record_of(&p,class);
+    if at < 0 {
+        let mut why = diag::diagnostics();
+        cmd_tools::reasons(&t,cert_value::is_true(&p.d,find(&p.d,class,b"native")),cert_value::is_true(&p.d,find(&p.d,class,b"kernel")),&mut why);
+        let files = diag::sources();
+        cmd_report::diagnostics(&mut r,&why,&files);
+        let missing = member(&p.d,class,b"missing");
+        let words = fill(b"no plan record was written for `{}`: the identity of the {} cannot be measured on this host",&shown,&missing,b"");
+        refuse(&mut r,&rc_kept::NOT_APPROVED,&words);
+        return cmd_graph::status_of(&why);
+    }
+    let path = cmd_flags::value(&f,b"emit");
+    let bytes = cert_value::canonical(&p.full,at as usize);
+    let mut why: Vec<u8> = vec_new();
+    if !names_file(&path) { put(&mut why,b"expected a file name"); }
+    else {
+        let rc = host::publish(&path,&bytes);
+        if rc < 0 { let text = host::message(rc); put(&mut why,&text); }
+    }
+    if why.len() > 0 {
+        let words = fill(b"cannot write plan record {}: {}",&path,&why,b"");
+        refuse(&mut r,b"K0002",&words);
+        return 1;
+    }
+    let digest = approval(&p,class);
+    let words = fill(b"wrote plan record {} for `{}` (approval digest {})",&path,&shown,&digest);
+    cmd_report::status(&r,b"Kamotsu",&words);
+    0
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, o: &Options, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let expects = cmd_flags::has(&f,b"expected");
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    if !good {
+        cmd_report::diagnostics(&mut r,&list,&files);
+        if expects { refuse(&mut r,&rc_kept::NOT_APPROVED,b"the plan of this root is incomplete, so it cannot satisfy --expect-plan"); }
+        return cmd_graph::status_of(&list);
+    }
+    let i = cmd_inputs::inputs(&t,&carried);
+    let mut wanted = i.profile;
+    if o.asked != cmd_inputs::ANY { wanted = o.asked; }
+    let lean = wanted == cmd_inputs::LEAN;
+    let mut producer = cmd_inputs::LINEAR;
+    if o.release { producer = wanted; }
+    let mut d = cert_value::new();
+    let base = cmd_inputs::record(&i,o.release,o.asked,o.locked,&mut d);
+    let classes = cert_value::array(&mut d);
+    cmd_inputs::classes(o.release,i.library,lean,&mut d,classes);
+    let digest = cmd_record::plan_digest(&d,base);
+    let mut native = false;
+    let mut c = first(&d,classes);
+    while c != NONE { if cert_value::is_true(&d,find(&d,c,b"native")) { native = true; } c = next(&d,c); }
+    let host = cmd_tools::binds_host(&d,base,i.needs);
+    let full = cert_value::new();
+    let mut p = Plan { d: d, base: base, classes: classes, full: full, digest: digest, native: native, host: host, first: producer, lean: lean };
+    let mut emit = [0usize;1];
+    let named = emitted(&mut r,&f,&o,&p,&mut emit);
+    if !named { return 2; }
+    let mut tools = cmd_tools::tools(i.needs);
+    approve(&mut p,&mut tools,f.resolve_tools || expects,emit[0],&carried);
+    let mut out = cert_value::new();
+    let m = message(&root,&o,&t,&i,&p,&tools,&mut out);
+    let swaps = cert_value::put_array(&mut out,m,b"replacements");
+    if r.json {
+        cmd_graph::replacements(&r,&t,&mut out,swaps);
+        cmd_report::record(&r,b"plan",&mut out,m);
+    } else {
+        let version = cmd_graph::version(&t,src_graph::node(&t.g,&i.root));
+        show_head(&r,&out,m,&version,&p,&t,&i);
+        show_packages(&r,&out,m);
+        cmd_graph::replacements(&r,&t,&mut out,swaps);
+        show_policies(&r,&out,m);
+        show_edges(&r,&out,m);
+        show_proofs(&r,&out,m,&p,&tools);
+        show_tools(&r,&out,m,&i,&p,&tools);
+        show_settings(&r,&out,m);
+    }
+    if emit[0] != NONE {
+        let status = write_record(&mut r,&f,&p,&tools,emit[0]);
+        if status != 0 { return status; }
+    }
+    if expects {
+        let approved = cmd_approval::inspect(&mut r,&f,&root,&i,o.release,o.locked,o.asked,&p.d,p.base,p.classes,&p.full);
+        if !approved { return 1; }
+    }
+    0
+}

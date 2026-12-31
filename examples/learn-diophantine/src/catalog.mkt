@@ -1,0 +1,311 @@
+// Join all catalog members by magnitude. The signed graph is also
+// traversed before admitting any extra values from the reference rows.
+fn magnitudes(src: &[BigInt], index: &mut quartic::Index, pool: &mut Vec<BigInt>) uses alloc {
+    for i in 0usize..src.len()/2 {
+        let x=arrivals::unsigned(sixths::get(&src,i));
+        assert x.n>0 && x.d>0;
+        let mut item: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut item,2);
+        vec_push(&mut item,x.n);
+        vec_push(&mut item,x.d);
+        let added=quartic::record(&mut index,&mut pool,&item);
+    }
+}
+
+fn load(source: &mut Vec<BigInt>) -> Option<usize> uses alloc,io {
+    let mut prior: Vec<BigInt> = vec_new();
+    let n=wedges::catalog_rows(&mut prior)?;
+    if n!=2223 {return None;}
+    let mut index=quartic::empty();
+    wedges::prior(&prior,&mut index,&mut source);
+    if source.len()!=2857*12 {return None;}
+    let mut params: Vec<BigInt> = vec_new();
+    let mut sixes: Vec<BigInt> = vec_new();
+    let k=exchange::read(&mut params,&mut sixes)?;
+    if k!=2805 || sixes.len()!=2805*12 {return None;}
+    for i in 0usize..k {
+        if !quartic::record(&mut index,&mut source,&sixes[12*i..12*i+12]) {return None;}
+    }
+    Some(source.len()/12)
+}
+
+fn report(pool: &[BigInt], bits: &[u64], words: usize, n: usize, id: usize, emit: bool, counts: &mut [usize]) uses alloc,io {
+    pooled::prefix(&pool,&bits,words,n,&mut counts,emit);
+    print_str("scan,");print_uint(id as u64);print_str(",");
+    print_uint(n as u64);print_str(",");triangles::show(&counts);
+}
+
+// At depth five search every signed common neighbor, including those
+// whose index exceeds the smallest member. A clique without one is a
+// target for a sixth outside the entire graph. Keep just one sign.
+fn loose(pool: &[BigInt], bits: &[u64], words: usize, path: &[usize], outside: &mut Vec<BigInt>) uses alloc {
+    let mut j=0usize;
+    while j<4 && path[j]/2==path[j+1]/2 {j+=2;}
+    if path[j]%2!=0 {return;}
+    let v=path[0];
+    for k in 0usize..words {
+        if bits[(v/2)*words+k]==0 {continue;}
+        for i in (64*k)..(64*k+64) {
+            if i>=pool.len() || !pooled::edge(&bits,words,v,i) {continue;}
+            let mut common=true;
+            for h in 1usize..5 {
+                if !pooled::edge(&bits,words,path[h],i) {common=false;break;}
+            }
+            if common {return;}
+        }
+    }
+    assert vec_try_reserve(&mut outside,10);
+    for h in 0usize..5 {
+        let x=pooled::value(&pool,path[h]);
+        vec_push(&mut outside,x.n);vec_push(&mut outside,x.d);
+    }
+}
+
+fn extend(five: &[BigInt], cap: usize, data: &mut [usize], values: &mut Vec<BigInt>, counts: &mut [usize]) uses alloc {
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&five,cap,&mut data,&mut direct,&mut counts[0..4]);
+    let mut check: Vec<BigInt> = vec_new();
+    projective::search(&five,1000000,&mut data,&mut check,&mut counts[4..8]);
+    for i in 0usize..check.len()/2 {assert arrivals::same(&direct,sixths::get(&check,i));}
+    for i in 0usize..direct.len()/2 {
+        let x=sixths::get(&direct,i);
+        assert sixths::audit(&five,x)==15;
+        if triangles::height(x)<=1000000 {assert arrivals::same(&check,x);}
+        arrivals::insert(&mut values,x);
+    }
+    let mut proposals: Vec<BigInt> = vec_new();
+    for i in 3usize..6 {sixths::propose(&five,i,&mut proposals);}
+    counts[8]=proposals.len()/2;
+    for i in 0usize..proposals.len()/2 {
+        let x=sixths::get(&proposals,i);
+        if sixths::audit(&five,x)!=15 {continue;}
+        counts[9]+=1;
+        if triangles::height(x)<=cap as BigInt {assert arrivals::same(&direct,x);}
+        arrivals::insert(&mut values,x);
+    }
+}
+
+fn extras(outside: &[BigInt]) uses alloc,io {
+    let mut data=[0usize;45100];
+    for j in 0usize..outside.len()/10 {
+        let mut five: Vec<BigInt> = vec_new();
+        triangles::merge(&mut five,&outside[10*j..10*j+10]);
+        let mut counts=[0usize;10];
+        let mut vals: Vec<BigInt> = vec_new();
+        print_str("loose");
+        for h in 0usize..5 {print_str(",");sixths::show(sixths::get(&five,h));}
+        println();
+        extend(&five,10000000000,&mut data,&mut vals,&mut counts);
+        print_str("extend,");triangles::show(&counts);
+        for i in 0usize..vals.len()/2 {
+            let x=sixths::get(&vals,i);
+            print_str("sixth,");sixths::show(x);println();
+            let mut six: Vec<BigInt> = vec_new();
+            triangles::merge(&mut six,&five);arrivals::insert(&mut six,x);
+            for k in 0usize..i {
+                let y=sixths::get(&vals,k);
+                let score=sixths::audit(&six,y);
+                assert score>=20;
+                print_str("set,0,0,");
+                if score==20 {sixths::witness(&six,y,score);}
+                else {
+                    print_str("21");
+                    for h in 0usize..6 {print_str(",");sixths::show(sixths::get(&six,h));}
+                    print_str(",");sixths::show(y);print_str(",0");println();
+                }
+            }
+        }
+    }
+}
+
+// Descending six-cliques independently of the five-plus-two scan.
+// The vertex with the largest index fixes the earliest prefix that
+// could contain a clique. Deduplicate by exact simultaneous negation.
+fn descend(pool: &[BigInt], bits: &[u64], words: usize, path: &mut [usize], depth: usize, list: &[usize], index: &mut quartic::Index, found: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, count: &mut [usize]) uses alloc {
+    if depth==6 {
+        let mut row: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut row,12);
+        for i in 0usize..6 {
+            let x=pooled::value(&pool,path[i]);
+            vec_push(&mut row,x.n);
+            vec_push(&mut row,x.d);
+        }
+        count[0]+=1;
+        if quartic::record(&mut index,&mut found,&row) {count[1]+=1;}
+        return;
+    }
+    let mut start=0usize;
+    if depth==5 {loose(&pool,&bits,words,&path,&mut outside);}
+    else {start=4-depth;}
+    if depth+list.len()<5 {return;}
+    for k in start..list.len() {
+        let v=list[k];
+        path[depth]=v;
+        let mut next: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut next,k);
+        for j in 0usize..k {
+            if pooled::edge(&bits,words,v,list[j]) {vec_push(&mut next,list[j]);}
+        }
+        descend(&pool,&bits,words,&mut path,depth+1,&next,&mut index,&mut found,&mut outside,&mut count);
+    }
+}
+
+fn review(pool: &[BigInt], bits: &[u64], words: usize, limits: &[usize], totals: &[usize], source: &[BigInt]) uses alloc,io {
+    let mut found: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut index=quartic::empty();
+    let mut path=[0usize;6];let mut count=[0usize;2];
+    let mut lo=0usize;let mut base=0usize;
+    let sizes=[2857usize,3791,5662,5662];
+    print_str("# recover,stage,oriented,classes,source_rows,additional");println();
+    for stage in 0usize..4 {
+        for i in lo..limits[stage] {
+            path[0]=i;
+            let mut prev: Vec<usize> = vec_new();
+            for t in 0usize..(i+63)/64 {
+                if bits[(i/2)*words+t]==0 {continue;}
+                for j in (64*t)..(64*t+64) {
+                    if j<i && pooled::edge(&bits,words,i,j) {
+                        assert vec_try_reserve(&mut prev,1);
+                        vec_push(&mut prev,j);
+                    }
+                }
+            }
+            descend(&pool,&bits,words,&mut path,1,&prev,&mut index,&mut found,&mut outside,&mut count);
+        }
+        assert count[0]==totals[stage] && count[1]*12==found.len();
+        for j in base..sizes[stage] {
+            assert !quartic::record(&mut index,&mut found,&source[12*j..12*j+12]);
+        }
+        lo=limits[stage];base=sizes[stage];
+        print_str("recover,");print_uint((stage+1) as u64);print_str(",");
+        print_uint(count[0] as u64);print_str(",");print_uint(count[1] as u64);
+        print_str(",");print_uint(base as u64);print_str(",");print_uint((count[1]-base) as u64);println();
+    }
+    // List every additional class, including controls. Directly
+    // verify the fifteen rational products before printing.
+    let mut known=quartic::empty();
+    let mut existing: Vec<BigInt> = vec_new();
+    for i in 0usize..base {
+        assert quartic::record(&mut known,&mut existing,&source[12*i..12*i+12]);
+    }
+    let mut fresh=0usize;
+    for i in 0usize..count[1] {
+        if quartic::record(&mut known,&mut existing,&found[12*i..12*i+12]) {
+            assert sixths::audit(&found[12*i..12*i+10],sixths::get(&found,6*i+5))==15;
+            print_str("extra");
+            for j in 0usize..6 {print_str(",");sixths::show(sixths::get(&found,6*i+j));}
+            println();
+            fresh+=1;
+        }
+    }
+    assert base+fresh==count[1];
+    extras(&outside);
+}
+
+fn study(source: &[BigInt]) uses alloc,io {
+    let mut pool: Vec<BigInt> = vec_new();
+    let mut index=quartic::empty();
+    magnitudes(&source[0..2857*12],&mut index,&mut pool);
+    let first=pool.len();
+    magnitudes(&source[2857*12..3791*12],&mut index,&mut pool);
+    let second=pool.len();
+    magnitudes(&source[3791*12..source.len()],&mut index,&mut pool);
+    let third=pool.len();
+    for k in 0usize..27 {
+        let mut row: Vec<BigInt> = vec_new();
+        triangles::reference(k,&mut row);
+        magnitudes(&row,&mut index,&mut pool);
+    }
+    let words=(pool.len()+63)/64;
+    let mut bits: Vec<u64> = vec_new();
+    let mut stats=[0usize;4];
+    pooled::build(&pool,words,&mut bits,&mut stats);
+    print_str("# graph,signed,pair_orbits,passes,edges");println();
+    print_str("graph,");triangles::show(&stats);
+    print_str("# scan,stage,signed,oriented_fives,oriented_sixes,t20,t21,known20");println();
+    let mut limits=[0usize;4];
+    limits[0]=first;limits[1]=second;limits[2]=third;limits[3]=pool.len();
+    let mut totals=[0usize;4];
+    for j in 0usize..4 {
+        let mut counts=[0usize;5];
+        report(&pool,&bits,words,limits[j],j+1,j==3,&mut counts);
+        totals[j]=counts[1];
+        if j==3 {assert counts[4]==27;}
+    }
+    review(&pool,&bits,words,&limits,&totals,&source);
+}
+
+pub fn run() -> u8 uses alloc,io {
+    let mut source: Vec<BigInt> = vec_new();
+    match load(&mut source) {
+        Some(n)=>{assert n==5662;study(&source);0}
+        None=>{eprint_bytes(b"invalid catalog rows\n");1}
+    }
+}
+
+#[test]
+fn magnitude_collision_and_sign() uses alloc {
+    let mut pool: Vec<BigInt> = vec_new();
+    let mut index=quartic::empty();
+    let mut row: Vec<BigInt> = vec_new();
+    parabola::put(&mut row,1,2);parabola::put(&mut row,2,1);
+    parabola::put(&mut row,-1,2);parabola::put(&mut row,1,65539);
+    parabola::put(&mut row,2,1);
+    magnitudes(&row,&mut index,&mut pool);
+    assert pool.len()==6 && pool[0]==1 && pool[2]==2 && pool[5]==65539;
+}
+
+#[test]
+fn induced_prefix_at_last_value() uses alloc,io {
+    let mut pool: Vec<BigInt> = vec_new();
+    let mut index=quartic::empty();
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(0,&mut row);
+    magnitudes(&row,&mut index,&mut pool);
+    let mut bits: Vec<u64> = vec_new();
+    let mut stats=[0usize;4];
+    pooled::build(&pool,1,&mut bits,&mut stats);
+    let mut small=[0usize;5];
+    pooled::prefix(&pool,&bits,1,12,&mut small,false);
+    let mut full=[0usize;5];
+    pooled::prefix(&pool,&bits,1,14,&mut full,false);
+    assert small[2]==0 && small[3]==0 && small[4]==0;
+    assert full[2]==1 && full[3]==0 && full[4]==1;
+}
+
+#[test]
+fn withheld_five_and_controls() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(23,&mut row);
+    let mut index=quartic::empty();
+    let mut pool: Vec<BigInt> = vec_new();
+    magnitudes(&row[0..10],&mut index,&mut pool);
+    let mut bits: Vec<u64> = vec_new();
+    let mut stats=[0usize;4];
+    pooled::build(&pool,1,&mut bits,&mut stats);
+    let mut previous: Vec<usize> = vec_new();
+    let mut path=[0usize;6];
+    let mut found: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut seen=quartic::empty();
+    let mut count=[0usize;2];
+    assert vec_try_reserve(&mut previous,4);
+    for i in 0usize..5 {
+        let id=2*i;
+        let j=if row[id]<0 {id+1} else {id};
+        if i<4 {vec_push(&mut previous,j);}
+        else {path[0]=j;}
+    }
+    if path[0]%2==1 {
+        path[0]=path[0]^1;
+        for i in 0usize..4 {previous[i]=previous[i]^1;}
+    }
+    descend(&pool,&bits,1,&mut path,1,&previous,&mut seen,&mut found,&mut outside,&mut count);
+    assert count[0]==0 && outside.len()==10;
+    let mut data=[0usize;45100];
+    let mut counts=[0usize;10];
+    let mut vals: Vec<BigInt> = vec_new();
+    extend(&row[0..10],1000000,&mut data,&mut vals,&mut counts);
+    assert arrivals::same(&vals,sixths::get(&row,5)) && arrivals::same(&vals,sixths::get(&row,6));
+}

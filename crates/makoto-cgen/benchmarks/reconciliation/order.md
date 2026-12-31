@@ -175,7 +175,8 @@ python3.12 -OB "$b/order_gate.py" "$run" "$run-rebuild" --samples 120 --require-
 ```
 
 For fresh blocks in both orders use the [Makoto driver](README.md#reproduce-locally).
-Its reader reports both orders of every block.
+Each trial records the position of every arm, and the reader below weights
+all positions equally.
 
 ```sh
 work=$(mktemp -d)

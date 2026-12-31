@@ -1,0 +1,199 @@
+#[test]
+fn strata_cover_each_axis_and_balance_narrow_fields() uses alloc {
+    let widths = [1usize,8,32,64];
+    let mut row = [0u64;4];
+    let mut s = exploration::start(&widths,&row[0..0],46000);
+    let mut bins = [false;8192];
+    let mut bytes = [0usize;256];
+    let mut calls = 0usize;
+    let mut flags = 0usize;
+    while true {
+        let status = exploration::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        assert row[0] <= 1 && row[1] <= 255 && row[2] <= 4294967295;
+        if s.shift == 0 {
+            if calls == 0 { assert row[0] == 0 && row[1] == 0x89; }
+            flags += row[0] as usize;
+            bytes[row[1] as usize] += 1;
+            bins[(row[2] >> 20) as usize] = true;
+            bins[4096+((row[3] >> 52) as usize)] = true;
+            calls += 1;
+        }
+        assert exploration::answer(&mut s,calls == 4096);
+    }
+    assert calls == 4096 && flags == 2048;
+    for i in 0usize..bins.len() { assert bins[i]; }
+    for i in 0usize..bytes.len() { assert bytes[i] == 16; }
+}
+
+#[test]
+fn wide_pairs_fit_and_include_both_ends() uses alloc {
+    let widths = [64usize;2];
+    let m = u64::MAX;
+    let rows = [m,m-1, m,m-1, m,m-1];
+    let targets = [m-64,m-63, (1u64 << 63)+1,(1u64 << 47)-1,
+                   (1u64 << 59)-1,(1u64 << 58)+1, 0,0];
+    let mut seen = [false;4];
+    let mut s = exploration::start(&widths,&rows,131072);
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    while true {
+        let status = exploration::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        for i in 0usize..4 {
+            if row[0] == targets[2*i] && row[1] == targets[2*i+1] { seen[i] = true; }
+        }
+        if calls == 909 { assert row[0] == 0x61d7ab40e090f363 && row[1] == 0x89752ead7e36ea7f; }
+        if calls == 909+4096+1 { assert row[0] == m && row[1] == m-1; }
+        if calls == 909+4096+2 { assert row[0] == m-1 && row[1] == m; }
+        calls += 1;
+        assert exploration::answer(&mut s,false);
+    }
+    for i in 0usize..4 { assert seen[i]; }
+    // All 57 distances, both directions on both fields and four bases,
+    // minus three left shifts of the even input that give zero at 63.
+    assert calls == 57*2*2*4-3+4096+65*65+189*189 && calls < 46000;
+    assert row[0] == 0 && row[1] == 0;
+}
+
+#[test]
+fn shift_hit_tries_more_anchors_within_budget() uses alloc {
+    let sizes = [64usize,64,8];
+    let limits = [4usize,100,100];
+    let expected = [2usize,9,9];
+    for i in 0usize..3 {
+        let fields = [sizes[i],sizes[i]];
+        let max = if sizes[i] == 64 { u64::MAX } else { 255u64 };
+        let base = [max,1u64];
+        let mut sweep = exploration::start(&fields,&base,limits[i]);
+        let mut pair = [0u64;2];
+        let mut seen = [0u64;9];
+        for j in 0usize..expected[i] {
+            assert exploration::next(&mut sweep,&mut pair) == bank::OPEN;
+            assert sweep.shift == 3 && pair[0] <= max && pair[1] == pair[0] >> 3;
+            for k in 0usize..j { assert pair[0] != seen[k]; }
+            seen[j] = pair[0];
+            assert exploration::answer(&mut sweep,true);
+        }
+        assert exploration::next(&mut sweep,&mut pair) == bank::FOUND;
+    }
+    let widths = [64usize;2];
+    let rows = [0u64;2];
+    let mut row = [0u64;2];
+    let mut shifts = [false;64];
+    let mut s = exploration::start(&widths,&rows,5000);
+    while true {
+        let status = exploration::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        let k = s.shift;
+        if k != 0 {
+            assert k >= 3 && k < 64 && (k & (k-1)) != 0;
+            if row[0] >> (k as u32) == row[1] { shifts[k] = true; }
+        }
+        assert exploration::answer(&mut s,k == 0);
+    }
+    for k in 3usize..64 { assert (k & (k-1)) == 0 || shifts[k]; }
+}
+
+#[test]
+fn prefixes_are_deterministic_and_errors_propagate() uses alloc {
+    let widths = [1usize,16,64];
+    let rows = [0u64,1234,5];
+    let mut row = [0u64;3];
+    let mut all = exploration::start(&widths,&rows,5000);
+    let mut trace: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut trace,20000);
+    for i in 0usize..5000 {
+        assert exploration::next(&mut all,&mut row) == bank::OPEN;
+        for j in 0usize..3 { vec_push(&mut trace,row[j]); }
+        vec_push(&mut trace,all.shift as u64);
+        assert exploration::answer(&mut all,false);
+    }
+    assert exploration::next(&mut all,&mut row) == bank::FOUND;
+    let limits = [0usize,1,64,4900];
+    for k in 0usize..limits.len() {
+        let mut s = exploration::start(&widths,&rows,limits[k]);
+        for i in 0usize..limits[k] {
+            assert exploration::next(&mut s,&mut row) == bank::OPEN;
+            for j in 0usize..3 { assert row[j] == trace[4*i+j]; }
+            assert s.shift as u64 == trace[4*i+3];
+            assert exploration::answer(&mut s,false);
+        }
+        assert exploration::next(&mut s,&mut row) == bank::FOUND;
+    }
+    let mut scalar = exploration::start(&widths[2..3],&rows[0..0],5000);
+    let message = b"teacher failed";
+    assert exploration::next(&mut scalar,&mut row[0..1]) == bank::OPEN;
+    assert exploration::reject(&mut scalar,&message);
+    assert exploration::next(&mut scalar,&mut row[0..1]) == exploration::REJECTED;
+    assert !exploration::answer(&mut scalar,false);
+    assert scalar.error.len() == message.len();
+    for i in 0usize..message.len() { assert scalar.error[i] == message[i]; }
+}
+
+#[test]
+fn lossless_inverse_requires_equal_widths_and_retains_surrounding_fields() uses alloc {
+    let mut rows = [0u64;24];
+    for i in 0usize..8 {
+        rows[3*i] = (i%2) as u64;
+        rows[3*i+1] = 80;
+        rows[3*i+2] = 1;
+    }
+    let sizes = [8usize,64];
+    let counts = [9usize,17];
+    for k in 0usize..2 {
+        let widths = [1usize,64,sizes[k]];
+        let mut s = exploration::start(&widths,&rows,100);
+        let mut row = [0u64;3];
+        for i in 0usize..counts[k] {
+            assert exploration::next(&mut s,&mut row) == bank::OPEN && s.shift == 3;
+            if i == 0 { assert row[1] == 80 && row[2] == 10; }
+            else { assert row[0] == ((i-1)%2) as u64; }
+            if i < 9 {
+                let mask = if k == 0 { 255u64 } else { u64::MAX };
+                assert row[2] == ((row[1] >> 3) & mask);
+            } else {
+                assert row[1] == (row[2] <<% 3);
+                if i == 9 { assert row[2] == 0x9e3779b97f4a7c16; }
+            }
+            assert exploration::answer(&mut s,i == 0);
+        }
+        assert exploration::next(&mut s,&mut row) == bank::FOUND;
+    }
+}
+
+#[test]
+fn pair_disagreements_release_the_reserve_once_and_stop_at_five() uses alloc {
+    let widths = [64usize;3];
+    let empty = [0u64];
+    // With just the synthetic base every non-power shift yields four
+    // proposals. A clean sweep leaves two fifths for the caller's grid.
+    let before = 57usize*4+4096+65*65;
+    let totals = [39321usize,before+189*189,before+5];
+    let errors = [0usize,1,5];
+    let top = 1u64 << 63;
+    for k in 0usize..3 {
+        let mut s = exploration::start(&widths[0..2],&empty[0..0],65536);
+        let mut row = [0u64;2];
+        for i in 0usize..totals[k] {
+            assert exploration::next(&mut s,&mut row) == bank::OPEN;
+            if i == before { assert row[0] == top && row[1] == top; }
+            assert exploration::answer(&mut s,i >= before && i < before+errors[k]);
+        }
+        assert exploration::next(&mut s,&mut row) == bank::FOUND;
+    }
+    // Three fields have more high pairs than the 8192-proposal slice.
+    let mut many = exploration::start(&widths,&empty[0..0],131072);
+    let mut triple = [0u64;3];
+    for i in 0usize..46000 {
+        assert exploration::next(&mut many,&mut triple) == bank::OPEN;
+        if i == 57*12+4096+8192 {
+            assert triple[0] == top && triple[1] == top && triple[2] == 0;
+        }
+        assert exploration::answer(&mut many,false);
+    }
+    assert exploration::next(&mut many,&mut triple) == bank::FOUND;
+}

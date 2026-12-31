@@ -1,0 +1,217 @@
+// Shared input, result and refusal handling for the host trial drivers.
+// driver.sh supplies trial_source. It names the exported source tree and
+// counts the original tests and examples in the modules under comparison.
+
+// Return the next input byte, or 256 at the end of the input.
+pub fn octet() -> usize uses io {
+    match read_byte() {
+        Some(b) => { return b as usize; }
+        None => { return 256; }
+    }
+}
+
+// Every vector file is below 256 MiB. A longer input stops the driver.
+pub fn read_all(out: &mut Vec<u8>) uses io, alloc {
+    let mut left: usize = 268435456;
+    while left > 0
+        decreases left
+    {
+        let b: usize = octet();
+        if b == 256 { return; }
+        let room: bool = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, b as u8);
+        left -= 1;
+    }
+    assert false;
+}
+
+// Find a separator at or after the start. Without one, return the stop.
+pub fn find(data: &[u8], start: usize, stop: usize, byte: u8) -> usize {
+    assert start <= stop && stop <= data.len();
+    let mut i: usize = start;
+    while i < stop
+        decreases stop - i
+    {
+        if data[i] == byte { return i; }
+        i += 1;
+    }
+    return stop;
+}
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    return a == b;
+}
+
+pub fn nibble(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    assert b >= 97 && b <= 102;
+    return b - 87;
+}
+
+// Append the bytes of one lowercase field. A single dash names no bytes.
+pub fn decode(text: &[u8], out: &mut Vec<u8>) uses alloc {
+    if text.len() == 1 && text[0] == 45 { return; }
+    assert text.len() % 2 == 0;
+    let count: usize = text.len() / 2;
+    let room: bool = vec_try_reserve(&mut out, count);
+    assert room;
+    for i in 0usize..count {
+        vec_push(&mut out, nibble(text[2 * i]) * 16 + nibble(text[2 * i + 1]));
+    }
+}
+
+// Read one canonical decimal integer. Overflow is a checked failure.
+pub fn number(text: &[u8]) -> u64 {
+    assert text.len() > 0 && (text.len() == 1 || text[0] != 48);
+    let mut value: u64 = 0;
+    for i in 0usize..text.len() {
+        assert text[i] >= 48 && text[i] <= 57;
+        value = value * 10 + (text[i] - 48) as u64;
+    }
+    return value;
+}
+
+// Text fields of one row, split at single spaces.
+#[derive(Copy)]
+pub struct Row {
+    pub count: usize,
+    pub start: [usize; 32],
+    pub stop: [usize; 32],
+}
+
+pub fn row(data: &[u8], start: usize, stop: usize) -> Row {
+    let mut out: Row = Row { count: 0, start: [0; 32], stop: [0; 32] };
+    let mut at: usize = start;
+    let mut left: usize = 32;
+    while left > 0
+        decreases left
+    {
+        let next: usize = find(&data, at, stop, 32);
+        assert next > at;
+        out.start[32 - left] = at;
+        out.stop[32 - left] = next;
+        left -= 1;
+        out.count = 32 - left;
+        if next == stop { return out; }
+        at = next + 1;
+    }
+    assert false;
+    return out;
+}
+
+// Compare bytes with one lowercase field without storing the decoded bytes.
+pub fn shows(text: &[u8], bytes: &[u8]) -> bool {
+    if text.len() == 1 && text[0] == 45 { return bytes.len() == 0; }
+    if text.len() != 2 * bytes.len() { return false; }
+    for i in 0usize..bytes.len() {
+        if nibble(text[2 * i]) * 16 + nibble(text[2 * i + 1]) != bytes[i] { return false; }
+    }
+    return true;
+}
+
+// Whole buffers with one initial byte, for destinations of any size.
+pub fn fill(out: &mut Vec<u8>, count: usize, byte: u8) uses alloc {
+    let room: bool = vec_try_reserve(&mut out, count);
+    assert room;
+    for i in 0..count { vec_push(&mut out, byte); }
+}
+
+pub fn append(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let room: bool = vec_try_reserve(&mut out, data.len());
+    assert room;
+    for i in 0usize..data.len() { vec_push(&mut out, data[i]); }
+}
+
+// The bytes start with these bytes, and the rest keep the initial byte.
+pub fn starts(out: &[u8], want: &[u8], rest: u8) -> bool {
+    if out.len() < want.len() { return false; }
+    for i in 0usize..out.len() {
+        if i < want.len() {
+            if out[i] != want[i] { return false; }
+        } else if out[i] != rest { return false; }
+    }
+    return true;
+}
+
+pub fn digit(value: u8) -> u8 {
+    if value < 10 { return 48 + value; }
+    return 87 + value;
+}
+
+pub fn decode32(text: &[u8]) -> [u8; 32] {
+    assert text.len() == 64;
+    let mut out: [u8; 32] = [0; 32];
+    for i in 0usize..32 { out[i] = nibble(text[2 * i]) * 16 + nibble(text[2 * i + 1]); }
+    return out;
+}
+
+// Name the operation and the case before stopping at the first difference.
+pub fn agree(good: bool, name: &[u8], count: usize) uses io {
+    if !good {
+        print_bytes(&name);
+        print_str(" differs after ");
+        print_uint(count as u64);
+        print_str(" matching calls\n");
+    }
+    assert good;
+}
+
+pub fn check(good: bool, name: &[u8], count: &mut usize) uses io {
+    agree(good, &name, count);
+    count += 1;
+}
+
+pub fn matched(name: &[u8], count: usize) uses io {
+    print_bytes(&name);
+    print_str(" matched ");
+    print_uint(count as u64);
+    print_str(" calls\n");
+}
+
+// The companion states the identity function. This body differs from it at
+// 128, so a program built without contract checks can be told apart.
+pub fn control(x: u8) -> u8 {
+    return x ^ (x / 128);
+}
+
+fn argument(at: usize, out: &mut [u8; 128]) -> usize uses env {
+    let n: i64 = os_arg(at, &mut out);
+    if n < 0 || n > 128 { return 0; }
+    return n as usize;
+}
+
+// Read the source tree and the driver name. Return the length of the name,
+// or 129 and more to end the program with the status above 129.
+// Accept exactly the digest of the exported tree this program was built from.
+// The control argument must end in a failed contract instead of a status.
+pub fn begin(name: &mut [u8; 128]) -> usize uses env, io {
+    let mut tree: [u8; 128] = [0; 128];
+    let n: usize = argument(1, &mut tree);
+    if same(&tree[0..n], b"--contract-control") {
+        let _x: u8 = control(128);
+        print_str("runtime contracts are not enforced\n");
+        return 129;
+    }
+    let size: usize = argument(2, &mut name);
+    let mut spare: [u8; 128] = [0; 128];
+    let more: i64 = os_arg(3, &mut spare);
+    if n == 0 || size == 0 || more != -2 {
+        print_str("usage: driver (SOURCE_TREE NAME | --contract-control)\n");
+        return 131;
+    }
+    if !trial_source::tree(&tree[0..n]) {
+        print_str("This driver was built from another source tree\n");
+        return 130;
+    }
+    return size;
+}
+
+// The original tests and examples of the modules under comparison. They run
+// in the test program that the build puts beside this one.
+pub fn original(tests: usize, examples: usize) uses io {
+    print_uint(tests as u64);
+    print_str(" tests, ");
+    print_uint(examples as u64);
+    print_str(" examples\n");
+}

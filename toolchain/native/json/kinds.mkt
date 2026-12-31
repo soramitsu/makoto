@@ -1,0 +1,110 @@
+// The declared types of a program. The builder numbers them as it meets
+// them, and canonical Core in the order of the source.
+use core::Core;
+use core::NONE;
+use lex::at;
+use scope::Scope;
+
+// The canonical number of the definition k.
+pub fn rank(d: &Core, k: usize) -> usize {
+    let name = core::def_name_first(&d, k);
+    let total = core::def_count(&d);
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        if core::def_name_first(&d, i) < name { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+// The definition whose canonical number is n.
+pub fn ranked(d: &Core, n: usize) -> usize {
+    let total = core::def_count(&d);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        if rank(&d, i) == n { return i; }
+        i += 1;
+    }
+    return 0;
+}
+
+// The start of the declaration of the type at name, with its attribute.
+pub fn start(b: &Scope, s: &[u8], name: usize) -> usize {
+    let mut i = scope::token_at(&b, name);
+    if i > 0 { i -= 1; }
+    if i > 0 && at(&s, b.tokens[i - 1] as usize, b"pub") { i -= 1; }
+    if i == 0 || !at(&s, b.tokens[i - 1] as usize, b"]") { return b.tokens[i] as usize; }
+    while i > 0 && !at(&s, b.tokens[i] as usize, b"#")
+        decreases i
+    {
+        i -= 1;
+    }
+    return b.tokens[i] as usize;
+}
+
+fn scalar(ty: usize) -> bool { return ty == core::BOOL || core::integer(ty); }
+
+// Whether language 0.1 has a type. Its arrays hold scalars, its options
+// scalars, enums and structs that are Copy, and its enums have no payload.
+fn known(d: &Core, ty: usize) -> bool {
+    if !core::composite(ty) { return true; }
+    let what = core::shape(&d, ty);
+    if what == core::STRUCT || what == core::ENUM { return true; }
+    let inner = core::element(&d, ty);
+    if what == core::ARRAY || what == core::SLICE { return scalar(inner); }
+    if what != core::OPTION { return false; }
+    let part = core::shape(&d, inner);
+    return scalar(inner) || part == core::ENUM || (part == core::STRUCT && items::copied(&d, inner));
+}
+
+// Whether a struct can have a field of this type.
+fn field(d: &Core, ty: usize) -> bool {
+    let what = core::shape(&d, ty);
+    return scalar(ty) || what == core::STRUCT || (what == core::ARRAY && scalar(core::element(&d, ty)));
+}
+
+fn defined(d: &Core, k: usize) -> bool {
+    let fields = core::def_kind(&d, k) == core::STRUCT;
+    let mut i = core::member_count(&d, k);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if fields && !field(&d, core::field_type(&d, k, i)) { return false; }
+        if !fields && core::payload_count(&d, k, i) != 0 { return false; }
+    }
+    return true;
+}
+
+// The position of a name with a type that language 0.1 does not have, or
+// NONE.
+pub fn unknown(d: &Core) -> usize {
+    let mut k = core::def_count(&d);
+    while k > 0
+        decreases k
+    {
+        k -= 1;
+        if !defined(&d, k) { return core::def_name_first(&d, k); }
+    }
+    let total = core::func_count(&d);
+    let mut f: usize = core::INTRINSICS;
+    while f < total
+        decreases total - f
+    {
+        if !known(&d, core::func_ret(&d, f)) { return core::func_name_first(&d, f); }
+        let mut l = core::local_count(&d, f);
+        while l > 0
+            decreases l
+        {
+            l -= 1;
+            if !known(&d, core::local_type(&d, f, l)) { return core::local_first(&d, f, l); }
+        }
+        f += 1;
+    }
+    return NONE;
+}

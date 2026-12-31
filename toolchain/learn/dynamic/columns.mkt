@@ -1,0 +1,393 @@
+// Emit a checked feature vector for a sequence or rooted directed graph.
+// Expressions remain in training-column order. Only selected expressions
+// may be used by a readout. The teacher handles out-of-domain calls.
+use element::Kind;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+
+pub struct Columns {
+    pub code: Vec<u8>,
+    pub expressions: Vec<u8>,
+    pub ends: Vec<usize>,
+}
+
+fn identifier(name: &[u8]) -> bool {
+    lex::ident(&name,0) && lex::end(&name,0) == name.len()
+}
+
+fn parameter(name: &[u8], p: &[u8], teacher: &[u8]) -> bool {
+    identifier(&name) && !equal(&name,&teacher)
+        && (name.len() < p.len() || !equal(&name[0..p.len()],&p))
+}
+
+fn end(text: &Writer, ends: &mut Vec<usize>) -> Option<()> uses alloc {
+    let n = std::byte_writer::length(&text)?;
+    if !vec_try_reserve(&mut ends,1) { return None; }
+    vec_push(&mut ends,n);
+    Some(())
+}
+
+fn accumulator(p: &[u8], index: usize, fused: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&p);
+    if fused { put(&mut out,b"total"); }
+    else {
+        put(&mut out,b"f");
+        number(&mut out,index as u64);
+    }
+    finish(out)
+}
+
+// Substitute the two names for @ and $ without rescanning either name.
+// In the reduction loop these are the fresh prefix and the accumulator.
+fn statement(out: &mut Writer, text: &[u8], p: &[u8], acc: &[u8]) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] == 64 || text[i] == 36 {
+            put(&mut out,&text[start..i]);
+            if text[i] == 64 { put(&mut out,&p); } else { put(&mut out,&acc); }
+            start = i+1;
+        }
+    }
+    put(&mut out,&text[start..text.len()]);
+}
+
+fn read_start(out: &mut Writer, k: Kind, x: &[u8]) uses alloc {
+    if k.boolean { put(&mut out,b"(if "); } else { put(&mut out,b"("); }
+    put(&mut out,&x);
+    put(&mut out,b"[");
+}
+
+fn read_end(out: &mut Writer, k: Kind) uses alloc {
+    if k.boolean { put(&mut out,b"] { 1i64 } else { 0i64 })"); }
+    else { put(&mut out,b"] as i64)"); }
+}
+
+fn length(out: &mut Writer, x: &[u8]) uses alloc {
+    put(&mut out,b"(");
+    put(&mut out,&x);
+    put(&mut out,b".len() as i64)");
+}
+
+fn endpoint(out: &mut Writer, k: Kind, x: &[u8], last: bool) uses alloc {
+    put(&mut out,b"(if ");
+    put(&mut out,&x);
+    put(&mut out,b".len() == 0 { 0i64 } else { ");
+    read_start(&mut out,k,&x);
+    if last { put(&mut out,&x); put(&mut out,b".len() - 1"); }
+    else { put(&mut out,b"0"); }
+    read_end(&mut out,k);
+    put(&mut out,b" })");
+}
+
+fn range(out: &mut Writer, k: Kind, p: &[u8], acc: &[u8], sum: bool) uses alloc {
+    put(&mut out,b"invariant ");
+    if sum { statement(&mut out,b"@i * (",&p,&acc); }
+    integer(&mut out,k.low);
+    if sum { put(&mut out,b")"); }
+    statement(&mut out,b" <= $ <= ",&p,&acc);
+    if sum { statement(&mut out,b"@i * ",&p,&acc); }
+    integer(&mut out,k.high);
+    put(&mut out,b"\n");
+}
+
+fn condition(out: &mut Writer, p: &[u8], acc: &[u8], fold: usize) uses alloc {
+    if fold == 6 {
+        statement(&mut out,b"if @prev == 0 && @v != 0",&p,&acc);
+    } else {
+        statement(&mut out,b"if @i > 0 && @prev ",&p,&acc);
+        if fold == 0 { put(&mut out,b"<"); }
+        if fold == 1 { put(&mut out,b">"); }
+        if fold == 2 { put(&mut out,b"!="); }
+        if fold == 3 { put(&mut out,b"=="); }
+        if fold == 4 { put(&mut out,b"<="); }
+        if fold == 5 { put(&mut out,b">="); }
+        statement(&mut out,b" @v",&p,&acc);
+    }
+    statement(&mut out,b" { $ = $ + 1; }\n",&p,&acc);
+}
+
+fn loop_start(code: &mut Writer, p: &[u8], x: &[u8], invariants: &[u8]) uses alloc {
+    statement(&mut code,b"let mut @i: usize = 0;\nwhile @i < $.len()\ninvariant @i <= $.len()\n",&p,&x);
+    put(&mut code,&invariants);
+    statement(&mut code,b"decreases $.len() - @i\n{\n",&p,&x);
+}
+
+fn loop_end(code: &mut Writer, p: &[u8], updates: &[u8]) uses alloc {
+    put(&mut code,&updates);
+    statement(&mut code,b"@i = @i + 1;\n}\n",&p,b"");
+}
+
+// Direct lowering requires an exact teacher contract. The caller checks
+// that contract. Here only first and last may bypass the length guard.
+pub fn sequence(k: Kind, x: &[u8], prefix: &[u8], used: &[bool], teacher: &[u8], direct: bool)
+    -> Option<Columns> uses alloc {
+    let first_fold = if k.sum { 7usize } else { 6usize };
+    if (used.len() != first_fold && used.len() != first_fold+9)
+        || !identifier(&prefix) || !identifier(&teacher) || !parameter(&x,&prefix,&teacher) { return None; }
+    if direct {
+        if used[0] { return None; }
+        for j in 3usize..used.len() { if used[j] { return None; } }
+    }
+    let mut code = writer();
+    let mut expressions = writer();
+    let mut ends: Vec<usize> = vec_new();
+    if !direct {
+        statement(&mut code,b"if $.len() > 4096 { return @(&$); }\n",&teacher,&x);
+    }
+    length(&mut expressions,&x);
+    end(&expressions,&mut ends)?;
+    endpoint(&mut expressions,k,&x,false);
+    end(&expressions,&mut ends)?;
+    endpoint(&mut expressions,k,&x,true);
+    end(&expressions,&mut ends)?;
+
+    let mut inv = writer();
+    let mut body = writer();
+    let mut previous = false;
+    for j in 3usize..used.len() {
+        let a = accumulator(&prefix,j,false)?;
+        if j < 5 { put(&mut expressions,&a); }
+        else { statement(&mut expressions,b"($ as i64)",&prefix,&a); }
+        end(&expressions,&mut ends)?;
+        if !used[j] { continue; }
+        if j < 5 {
+            statement(&mut code,b"let mut $ = ",&prefix,&a);
+            endpoint(&mut code,k,&x,false);
+            put(&mut code,b";\n");
+            range(&mut inv,k,&prefix,&a,false);
+            if j == 3 { statement(&mut body,b"if @v < $ { $ = @v; }\n",&prefix,&a); }
+            else { statement(&mut body,b"if @v > $ { $ = @v; }\n",&prefix,&a); }
+            continue;
+        }
+        statement(&mut code,b"let mut $ = 0i32;\n",&prefix,&a);
+        if j == 6 && k.sum {
+            range(&mut inv,k,&prefix,&a,true);
+            statement(&mut body,b"$ = $ + (@v as i32);\n",&prefix,&a);
+            continue;
+        }
+        statement(&mut inv,b"invariant 0 <= $ <= @i\n",&prefix,&a);
+        if j == 5 {
+            statement(&mut body,b"if @v != 0 { $ = $ + 1; }\n",&prefix,&a);
+            continue;
+        }
+        let fold = j-first_fold;
+        if fold != 7 { previous = true; }
+        if fold < 7 { condition(&mut body,&prefix,&a,fold); }
+        else {
+            statement(&mut code,b"let mut $run = 0i32;\n",&prefix,&a);
+            statement(&mut inv,b"invariant 0 <= $run <= @i\n",&prefix,&a);
+            if fold == 7 {
+                statement(&mut body,b"if @v != 0 { $run = $run + 1; } else { $run = 0; }\n",&prefix,&a);
+            } else {
+                // The first element starts a run even when it equals zero.
+                statement(&mut body,b"if @v == @prev { $run = $run + 1; } else { $run = 1; }\n",&prefix,&a);
+            }
+            statement(&mut body,b"if $run > $ { $ = $run; }\n",&prefix,&a);
+        }
+    }
+    if previous {
+        statement(&mut code,b"let mut @prev = 0i64;\n",&prefix,b"");
+        statement(&mut body,b"@prev = @v;\n",&prefix,b"");
+    }
+    let updates = finish(body)?;
+    let invariants = finish(inv)?;
+    if updates.len() != 0 {
+        loop_start(&mut code,&prefix,&x,&invariants);
+        statement(&mut code,b"let @v = ",&prefix,b"");
+        read_start(&mut code,k,&x);
+        statement(&mut code,b"@i",&prefix,b"");
+        read_end(&mut code,k);
+        put(&mut code,b";\n");
+        loop_end(&mut code,&prefix,&updates);
+    }
+    let text = finish(code)?;
+    let cells = finish(expressions)?;
+    Some(Columns { code: text, expressions: cells, ends: ends })
+}
+
+// Fuse only a pair of nonnegative reductions whose readout coefficients
+// the caller has proved equal. The second contribution becomes zero.
+fn fusion(k: Kind, used: &[bool]) -> Option<i64> {
+    if k.low < 0 { return None; }
+    let mut reductions = 0usize;
+    let mut limit = 0i64;
+    for j in 3usize..used.len() {
+        if used[j] {
+            reductions += 1;
+            if j < 6 { limit += 1; } else { limit += k.high; }
+        }
+    }
+    if reductions != 2 || limit > 524287 { return None; }
+    Some(limit)
+}
+
+pub fn graph(k: Kind, nodes: &[u8], src: &[u8], dst: &[u8], root: &[u8], prefix: &[u8],
+             used: &[bool], teacher: &[u8], fused: bool) -> Option<Columns> uses alloc {
+    let width = if k.sum { 8usize } else { 6usize };
+    if used.len() != width || !identifier(&prefix) || !identifier(&teacher)
+        || !parameter(&nodes,&prefix,&teacher) || !parameter(&src,&prefix,&teacher)
+        || !parameter(&dst,&prefix,&teacher) || !parameter(&root,&prefix,&teacher)
+        || equal(&nodes,&src) || equal(&nodes,&dst) || equal(&nodes,&root)
+        || equal(&src,&dst) || equal(&src,&root) || equal(&dst,&root) { return None; }
+    let mut limit = 0i64;
+    if fused { limit = fusion(k,&used)?; }
+    let mut guard = writer();
+    statement(&mut guard,b"return @(&$",&teacher,&nodes);
+    statement(&mut guard,b", &@, &$, ",&src,&dst);
+    put(&mut guard,&root);
+    put(&mut guard,b");");
+    let fallback = finish(guard)?;
+    let mut code = writer();
+    statement(&mut code,b"if @.len() > 4096 || $.len() > 4096",&nodes,&src);
+    statement(&mut code,b" || @.len() != $.len()",&src,&dst);
+    statement(&mut code,b" || (@ as usize) >= $.len() { ",&root,&nodes);
+    put(&mut code,&fallback);
+    put(&mut code,b" }\n");
+
+    let mut expressions = writer();
+    let mut ends: Vec<usize> = vec_new();
+    length(&mut expressions,&nodes);
+    end(&expressions,&mut ends)?;
+    length(&mut expressions,&src);
+    end(&expressions,&mut ends)?;
+    read_start(&mut expressions,k,&nodes);
+    put(&mut expressions,&root);
+    put(&mut expressions,b" as usize");
+    read_end(&mut expressions,k);
+    end(&expressions,&mut ends)?;
+
+    let mut inv = writer();
+    let mut body = writer();
+    let mut shared = false;
+    for j in 3usize..width {
+        let a = accumulator(&prefix,j,fused)?;
+        if shared { put(&mut expressions,b"0i64"); }
+        else { statement(&mut expressions,b"($ as i64)",&prefix,&a); }
+        end(&expressions,&mut ends)?;
+        if !used[j] { continue; }
+        if !shared { statement(&mut code,b"let mut $ = 0i32;\n",&prefix,&a); }
+        if fused { shared = true; }
+        else if j < 6 { statement(&mut inv,b"invariant 0 <= $ <= @i\n",&prefix,&a); }
+        else { range(&mut inv,k,&prefix,&a,true); }
+
+        if j == 3 || j == 6 { statement(&mut body,b"if @u == $",&prefix,&root); }
+        else if j == 4 || j == 7 { statement(&mut body,b"if @v == $",&prefix,&root); }
+        else { statement(&mut body,b"if @u == $ && @v == $",&prefix,&root); }
+        statement(&mut body,b" { $ = $ + ",&prefix,&a);
+        if j < 6 { put(&mut body,b"1i32"); }
+        else {
+            put(&mut body,b"(");
+            read_start(&mut body,k,&nodes);
+            if j == 6 { statement(&mut body,b"@v as usize",&prefix,b""); }
+            else { statement(&mut body,b"@u as usize",&prefix,b""); }
+            read_end(&mut body,k);
+            put(&mut body,b" as i32)");
+        }
+        put(&mut body,b"; }\n");
+    }
+    if fused {
+        statement(&mut inv,b"invariant 0 <= @total <= @i * ",&prefix,b"");
+        integer(&mut inv,limit);
+        put(&mut inv,b"\n");
+    }
+    // Validate every edge even if the readout only needs a size or root.
+    let invariants = finish(inv)?;
+    let updates = finish(body)?;
+    loop_start(&mut code,&prefix,&src,&invariants);
+    statement(&mut code,b"let @u = $[@i];\n",&prefix,&src);
+    statement(&mut code,b"let @v = $[@i];\n",&prefix,&dst);
+    statement(&mut code,b"if (@u as usize) >= $.len() || (@v as usize) >= $.len() { ",&prefix,&nodes);
+    put(&mut code,&fallback);
+    put(&mut code,b" }\n");
+    loop_end(&mut code,&prefix,&updates);
+    let text = finish(code)?;
+    let cells = finish(expressions)?;
+    Some(Columns { code: text, expressions: cells, ends: ends })
+}
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    std::bytes::find(&text,&part,0) != text.len()
+}
+
+fn sequence_checks() -> Option<()> uses alloc {
+    let k = element::kind(b"i8")?;
+    let mut mask = [false;16];
+    mask[1] = true;
+    mask[2] = true;
+    let direct = sequence(k,b"xs",b"learn",&mask,b"exact",true)?;
+    assert direct.ends.len() == 16 && direct.code.len() == 0;
+    assert has(&direct.expressions,b"if xs.len() == 0 { 0i64 }");
+    assert has(&direct.expressions,b"xs[xs.len() - 1]");
+    let guarded = sequence(k,b"xs",b"learn",&mask[0..7],b"exact",false)?;
+    assert equal(&guarded.code,b"if xs.len() > 4096 { return exact(&xs); }\n");
+
+    mask[14] = true;
+    let longest = sequence(k,b"xs",b"learn",&mask,b"exact",false)?;
+    assert has(&longest.code,b"if learnv != 0 { learnf14run = learnf14run + 1; }");
+    assert !has(&longest.code,b"learnprev") && !has(&longest.code,b"learnf15");
+    mask[8] = true;
+    let pair = sequence(k,b"xs",b"learn",&mask,b"exact",false)?;
+    assert has(&pair.code,b"if learni > 0 && learnprev > learnv");
+    assert has(&pair.code,b"learnprev = learnv;");
+    assert !has(&pair.code,b"learnf7") && !has(&pair.code,b"learnf9");
+
+    let wide = element::kind(b"u32")?;
+    let all = [true;16];
+    let cols = sequence(wide,b"xs",b"learn",&all[0..15],b"exact",false)?;
+    assert cols.ends.len() == 15 && has(&cols.code,b"learnprev < learnv { learnf6 = learnf6 + 1;");
+    assert !has(&cols.code,b"learnv as i32");
+    let invalid = sequence(wide,b"xs",b"learn",&all,b"exact",false);
+    match invalid { Some(_) => { return None; }, None => {}, }
+    let unguarded = sequence(k,b"xs",b"learn",&mask,b"exact",true);
+    match unguarded { Some(_) => { return None; }, None => {}, }
+    let captured = sequence(k,b"learni",b"learn",&mask,b"exact",false);
+    match captured { Some(_) => { return None; }, None => {}, }
+    let bad = sequence(k,b"xs",b"learn",&mask,b"exact()",false);
+    match bad { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn only_used_folds_require_state() uses alloc {
+    assert sequence_checks() == Some(());
+}
+
+fn graph_checks() -> Option<()> uses alloc {
+    let k = element::kind(b"u16")?;
+    let mut mask = [false;8];
+    mask[2] = true;
+    let root = graph(k,b"xs",b"src",b"dst",b"r",b"p",&mask,b"reference",false)?;
+    assert root.ends.len() == 8;
+    assert has(&root.code,b"src.len() != dst.len() || (r as usize) >= xs.len()");
+    assert has(&root.code,b"(pv as usize) >= xs.len() { return reference(&xs, &src, &dst, r); }");
+    assert !has(&root.code,b"pf3") && !has(&root.code,b"pf6");
+    mask[6] = true;
+    mask[7] = true;
+    let fused = graph(k,b"xs",b"src",b"dst",b"r",b"p",&mask,b"reference",true)?;
+    assert has(&fused.code,b"invariant 0 <= ptotal <= pi * 131070");
+    assert has(&fused.code,b"if pu == r { ptotal = ptotal + ((xs[pv as usize] as i64) as i32); }");
+    assert has(&fused.code,b"if pv == r { ptotal = ptotal + ((xs[pu as usize] as i64) as i32); }");
+    assert equal(&fused.expressions[fused.ends[5]..fused.ends[6]],b"(ptotal as i64)");
+    assert equal(&fused.expressions[fused.ends[6]..fused.ends[7]],b"0i64");
+
+    let signed = element::kind(b"i8")?;
+    let negative = graph(signed,b"xs",b"src",b"dst",b"r",b"p",&mask,b"reference",true);
+    match negative { Some(_) => { return None; }, None => {}, }
+    let aliases = graph(k,b"xs",b"src",b"src",b"r",b"p",&mask,b"reference",false);
+    match aliases { Some(_) => { return None; }, None => {}, }
+    mask[3] = true;
+    let three = graph(k,b"xs",b"src",b"dst",b"r",b"p",&mask,b"reference",true);
+    match three { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn graph_guards_and_shared_neighbor_sum() uses alloc {
+    assert graph_checks() == Some(());
+}

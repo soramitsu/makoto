@@ -1,0 +1,89 @@
+// What a release or a verification says it has established
+// (kotowari/05-toolchain.md section 11.5). Call it only after publication or
+// full acceptance.
+//
+// Interface
+//   assurance(o, root, s, c, l)    one status line for each statement. o is
+//                                  the certificate that was made here from
+//                                  the checked Core s, c. Nothing for 0.1
+
+use cert_text::fill;
+use cert_text::number;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use rel_log::Log;
+
+fn say(l: &mut Log, words: &[u8]) uses alloc { rel_log::status(&mut l,b"Kotowari",&words); }
+
+fn contracts(s: &[u8], c: &rel_core::Core, l: &mut Log) uses alloc {
+    let mut models = 0u64;
+    let mut equations = 0u64;
+    let mut functions = 0u64;
+    for i in 0usize..rel_core::functions(&c) {
+        let n = rel_core::equations(&s,&c,i);
+        if n == 0 { continue; }
+        if rel_core::is_model(&s,&c,i) { models += 1; continue; }
+        functions += 1;
+        equations += n as u64;
+    }
+    if models > 0 {
+        let mut a: Vec<u8> = vec_new();
+        number(&mut a,models);
+        let words = fill(b"Checked {} pure contract models by definition identity. Their use also trusts Core normalization, the interpreter, contract propagation and ground evaluation.",&a,b"",b"");
+        say(&mut l,&words);
+    }
+    if equations > 0 {
+        let mut a: Vec<u8> = vec_new();
+        number(&mut a,equations);
+        let mut b: Vec<u8> = vec_new();
+        number(&mut b,functions);
+        let words = fill(b"Finite contracts checked {} equations on {} functions. They also trust the Core interpreter, contract propagation and ground evaluator.",&a,&b,b"");
+        say(&mut l,&words);
+    }
+}
+
+pub fn assurance(o: &Doc, root: usize, s: &[u8], c: &rel_core::Core, l: &mut Log) uses alloc {
+    if !cert_ofuda::is_02(&o,root) { return; }
+    let name = text(&o,at(&o,root,b"package.name"));
+    let stage = text(&o,find(&o,root,b"stage"));
+    let one = fill(b"{} checked against its specification at stage {} under the trusted base and assumptions recorded in the Ofuda.",&name,&stage,b"");
+    say(&mut l,&one);
+    let mut rules: Vec<u8> = vec_new();
+    cert_text::signed(&mut rules,cert_value::value(&o,at(&o,root,b"toolchain.ukehi_rules")));
+    let two = fill(b"The trusted base includes the front end, monomorphiser, closure conversion, drop elaboration, Ukehi rules {}, proof checker and intrinsic contracts.",&rules,b"",b"");
+    say(&mut l,&two);
+    if cert_value::text_is(&o,at(&o,root,b"toolchain.saniwa_profile"),&rel_profile::LINEAR_5) {
+        say(&mut l,b"Closed test assertions also trust the Core interpreter and specification evaluator.");
+    }
+    contracts(&s,&c,&mut l);
+    let runtime = find(&o,root,b"runtime");
+    if runtime != NONE {
+        let mut ids: Vec<u8> = vec_new();
+        let mut n = first(&o,find(&o,runtime,b"components"));
+        while n != NONE {
+            if ids.len() > 0 { cert_text::put(&mut ids,b", "); }
+            let id = text(&o,find(&o,n,b"id"));
+            cert_text::put(&mut ids,&id);
+            n = next(&o,n);
+        }
+        if ids.len() > 0 {
+            let words = fill(b"Trusted runtime components include {}.",&ids,b"",b"");
+            say(&mut l,&words);
+        }
+    }
+    let open = find(&o,root,b"partial");
+    let mut n = first(&o,find(&o,root,b"entry_points"));
+    while n != NONE {
+        let id = text(&o,n);
+        if cert_value::has_text(&o,open,&id) {
+            let words = fill(b"Entry point {} is partially correct: termination not proved.",&id,b"",b"");
+            say(&mut l,&words);
+        }
+        n = next(&o,n);
+    }
+}

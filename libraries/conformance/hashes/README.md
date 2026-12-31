@@ -1,11 +1,11 @@
 # Hash and permutation comparisons
 
 Run `python3 libraries/conformance/hashes/compare.py` from the repository root
-after [bootstrapping Makoto](../../../selfhost/README.md#start-without-rust).
-The launcher uses `target/selfhost/makoto-seed` or `--seed PATH`, a C11
+after [bootstrapping Makoto](../../../toolchain/README.md#start-without-rust).
+The launcher uses `target/toolchain/makoto-seed` or `--seed PATH`, a C11
 compiler and the local `sha2`, `sha3`, `blake2` and `keccak` source packages.
 
-The [four Makoto drivers](../../../selfhost/maintainer/hashes) construct their
+The [four Makoto drivers](../../../toolchain/maintainer/hashes) construct their
 inputs independently of the [expected records](reference.txt). The launcher
 checks the reference digest and case counts, then compares every output byte
 and permutation lane. The fixture preserves the complete output of the
@@ -23,8 +23,8 @@ when extending coverage. Never regenerate it from the code under test.
 | 25 | Keccak-p[1600] with every round count from 0 through 24 on a nonuniform 25-lane state |
 
 For the separate locked export test with both compiler modes, run
-`sh selfhost/maintainer/hashes.sh "$CATALOG"` against a prepared
-[library catalog](../../../selfhost/maintainer/README.md). Supply
+`sh toolchain/maintainer/hashes.sh "$CATALOG"` against a prepared
+[library catalog](../../../toolchain/maintainer/README.md). Supply
 `--kamotsu PATH` to the Python launcher for an additional legacy comparison.
 Use `--backend interpreter` or `--backend native` to select one legacy path.
 Each temporary package handles one algorithm family to stay within the

@@ -1,0 +1,182 @@
+// The distinction of the constructors of one goal variable, and the search
+// for a variable that decides which value a control flow join has.
+use np_cases::children;
+use np_cases::normalize;
+use np_cases::simplify;
+use np_compute::Rules;
+use np_compute::compute;
+use np_defs::variant;
+use np_defs::variant_count;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::single_scope;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_split::carrier_at;
+use np_split::place;
+use np_term::F_ISSOME;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::OPTION_C;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::push;
+use ob_term::var;
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: derivation tree",&mut t) }
+
+// Append one goal for each constructor of variable `i`.
+pub fn split_at(r: &Rules, g: &mut Goal, i: usize, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if !single_scope(&mut g,&mut t) { return false; }
+    if i >= g.binders.len()/BIND { return fail(&mut g,b"invalid constructor binder",&mut t); }
+    let c = carrier_at(&g,i);
+    let k = kind(&t,c);
+    let mut values: Vec<u64> = vec_new();
+    let mut payload = 0u64;
+    if k == BOOL_C { push(&mut values,leaf(BTRUE,&mut t)); push(&mut values,leaf(BFALSE,&mut t)); }
+    else if k == NAMED_C {
+        let n = variant_count(&r.d,c);
+        if n == np_defs::NONE || n == 0 || n > 8 { return limit(&mut g,&mut t); }
+        for j in 0usize..n { push(&mut values,variant(&r.d,c,j)); }
+    } else if k == OPTION_C {
+        payload = binder(b"payload",&mut t);
+        let x = var(payload,&mut t);
+        push(&mut values,call1(b"some",x,&mut t));
+        let own = arg(&t,c,0);
+        push(&mut values,mk1(ob_term::NONE,own,&mut t));
+    } else { return fail(&mut g,b"non-finite constructor split",&mut t); }
+    let v = var(g.binders[BIND*i],&mut t);
+    for j in 0usize..values.len() {
+        let mut part = copy_goal(&g);
+        if j == 0 && payload != 0 { add_binder(&mut part,payload,arg(&t,c,0),PLAIN); }
+        let mut first: Vec<u64> = vec_new();
+        push(&mut first,eq(v,values[j],&mut t));
+        let mut ok = simplify(&mut part,&first,&mut t);
+        if ok { compute(&r,&mut part,&mut t); ok = normalize(&mut part,&mut t); }
+        if !ok { g.why = part.why; return false; }
+        add_goal(&mut out,&part);
+    }
+    true
+}
+
+// The cases of an enumeration that some premise matches to numbers.
+pub fn numeric_match(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let mut todo = np_goal::duplicate(&g.hyps);
+    let mut budget = 8192usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if budget == 0 { return limit(&mut g,&mut t); }
+        budget -= 1;
+        if kind(&t,a) == MATCH && kind(&t,arg(&t,a,0)) == VAR && count(&t,a) >= 5 {
+            let mut numeric = true;
+            let mut j = 2usize;
+            while j < count(&t,a) { if kind(&t,arg(&t,a,j)) != INT { numeric = false; } j += 2; }
+            let i = place(&g,arg(&t,arg(&t,a,0),0));
+            if numeric && i != np_defs::NONE {
+                if variant_count(&r.d,carrier_at(&g,i)) != np_defs::NONE {
+                    if i > 65535 { return limit(&mut g,&mut t); }
+                    return split_at(&r,&mut g,i,&mut out,&mut t);
+                }
+            }
+        }
+        let parts = children(a,&t);
+        np_map::append(&mut todo,&parts);
+    }
+    fail(&mut g,b"no observed numeric enumeration match",&mut t)
+}
+
+// Note that a guard has one value of a test. Answer whether both are seen.
+fn both(seen: &mut Table, id: u64, value: u64, t: &Terms) -> bool uses alloc {
+    let k = kind(&t,value);
+    if k != BTRUE && k != BFALSE { return false; }
+    let before = get(&seen,id);
+    let mut now = before;
+    if k == BTRUE { if before%2 == 0 { now = before+1; } } else if before < 2 { now = before+2; }
+    set(&mut seen,id,now);
+    now == 3
+}
+
+// The option whose presence decides the matched result, as an identity or 0.
+pub fn joined_option(g: &Goal, t: &Terms) -> u64 uses alloc {
+    if kind(&t,g.claim) != MATCH { return 0; }
+    let s = arg(&t,g.claim,0);
+    if kind(&t,s) != VAR { return 0; }
+    let own = arg(&t,s,0);
+    let mut seen = new_table();
+    let mut i = g.hyps.len();
+    let last = if i > 256 { i-256 } else { 0usize };
+    while i > last {
+        i -= 1;
+        let h = g.hyps[i];
+        if !is_op(&t,h,IMP) { continue; }
+        let assigned = right(&t,h);
+        let guard = left(&t,h);
+        if !is_op(&t,assigned,EQ) || !is_op(&t,guard,EQ) { continue; }
+        if !is_var(&t,left(&t,assigned),own) && !is_var(&t,right(&t,assigned),own) { continue; }
+        for side in 1usize..3 {
+            let test = arg(&t,guard,side);
+            if applies(&t,test,1) != F_ISSOME { continue; }
+            let x = arg(&t,test,1);
+            if kind(&t,x) != VAR { continue; }
+            let id = arg(&t,x,0);
+            if id == own { continue; }
+            if !both(&mut seen,id,arg(&t,guard,3-side),&t) { continue; }
+            let at = place(&g,id);
+            if at == np_defs::NONE { continue; }
+            if kind(&t,carrier_at(&g,at)) == OPTION_C { return id; }
+        }
+    }
+    0
+}
+
+// The position of a boolean that decides the matched result, or NONE.
+pub fn joined_flag(g: &Goal, t: &Terms) -> usize uses alloc {
+    if kind(&t,g.claim) != MATCH { return np_defs::NONE; }
+    let s = arg(&t,g.claim,0);
+    let mut seen = new_table();
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,IMP) { continue; }
+        let assigned = right(&t,h);
+        let guard = left(&t,h);
+        if !is_op(&t,assigned,EQ) || !is_op(&t,guard,EQ) { continue; }
+        if left(&t,assigned) != s && right(&t,assigned) != s { continue; }
+        for side in 1usize..3 {
+            let x = arg(&t,guard,side);
+            if kind(&t,x) != VAR { continue; }
+            if !both(&mut seen,arg(&t,x,0),arg(&t,guard,3-side),&t) { continue; }
+            let at = place(&g,arg(&t,x,0));
+            if at == np_defs::NONE { return at; }
+            return if kind(&t,carrier_at(&g,at)) == BOOL_C { at } else { np_defs::NONE };
+        }
+    }
+    np_defs::NONE
+}

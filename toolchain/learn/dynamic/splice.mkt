@@ -1,0 +1,169 @@
+// Locate the two definitions in an already checked module. Core decides
+// whether their types and contracts qualify. Only the bytes between the
+// target's braces are replaceable.
+use lex::at;
+use lex::end;
+use lex::next;
+use std::bytes::equal;
+use std::byte_writer::put;
+
+pub struct Site {
+    pub params: Vec<u8>,
+    pub prefix: Vec<u8>,
+    open: usize,
+    close: usize,
+    digest: [u8;64],
+}
+
+fn identifier(name: &[u8]) -> bool {
+    lex::ident(&name,0) && end(&name,0) == name.len()
+}
+
+// Step over attributes, argument lists and bodies as single units. Never
+// interpret a nested name, comment or literal as a top-level declaration.
+fn declarations(s: &[u8], teacher: &[u8], target: &[u8]) -> Option<[usize;2]> {
+    let mut found = [0usize;2];
+    found[0] = s.len();
+    found[1] = s.len();
+    let mut banned = false;
+    let mut p = lex::skip(&s,0);
+    while p < s.len() {
+        if at(&s,p,b"partial") || at(&s,p,b"spec") || at(&s,p,b"ghost")
+            || (at(&s,p,b"[") && at(&s,next(&s,p),b"test")) { banned = true; }
+        if at(&s,p,b"fn") {
+            let name = next(&s,p);
+            if at(&s,name,&teacher) || at(&s,name,&target) {
+                let j = if at(&s,name,&teacher) { 0usize } else { 1usize };
+                if banned || found[j] != s.len() { return None; }
+                found[j] = name;
+            }
+            banned = false;
+        }
+        if tokens::opener(&s,p) {
+            p = tokens::closing(&s,p);
+            if p == s.len() { return None; }
+        } else if at(&s,p,b")") || at(&s,p,b"]") || at(&s,p,b"}") { return None; }
+        p = next(&s,p);
+    }
+    if found[0] == s.len() || found[1] == s.len() { return None; }
+    Some(found)
+}
+
+// A plain scalar definition has a single return token before its body.
+// Its companion specification, if present, lives in a separate file.
+fn body_open(s: &[u8], name: usize) -> Option<usize> {
+    let open = next(&s,name);
+    if !at(&s,open,b"(") { return None; }
+    let arrow = next(&s,tokens::closing(&s,open));
+    if !at(&s,arrow,b"->") { return None; }
+    let brace = next(&s,next(&s,arrow));
+    if !at(&s,brace,b"{") { return None; }
+    Some(brace)
+}
+
+// At most four parameters and two item names can rule out prefixes.
+// Bounded names avoid amplifying an especially long user identifier.
+fn fresh(s: &[u8], names: &[usize]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..7 {
+        let mut prefix = [118u8,48,95];
+        prefix[1] += i as u8;
+        let mut used = false;
+        for j in 0usize..names.len() {
+            let p = names[j];
+            if std::bytes::starts_with(&s[p..end(&s,p)],&prefix) { used = true; }
+        }
+        if !used { return std::bytes::copy(&prefix); }
+    }
+    None
+}
+
+pub fn inspect(source: &[u8], teacher: &[u8], target: &[u8]) -> Option<Site> uses alloc {
+    if !identifier(&teacher) || !identifier(&target) || equal(&teacher,&target)
+        || !lex::valid_source(&source) { return None; }
+    let found = declarations(&source,&teacher,&target)?;
+    let _teacher_body = body_open(&source,found[0])?;
+    let open = body_open(&source,found[1])?;
+    let close = tokens::closing(&source,open);
+    let mut p = next(&source,next(&source,found[1]));
+    let mut names = [0usize;6];
+    names[0] = found[0];
+    names[1] = found[1];
+    let mut n = 2usize;
+    let mut out = std::byte_writer::writer();
+    while !at(&source,p,b")") {
+        if n == 6 || !lex::ident(&source,p) || !at(&source,next(&source,p),b":") { return None; }
+        for j in 0usize..n {
+            if lex::same_token(&source,p,names[j]) { return None; }
+        }
+        if n > 2 { put(&mut out,b" "); }
+        put(&mut out,&source[p..end(&source,p)]);
+        names[n] = p;
+        n += 1;
+        // The supported arguments are slices, vectors and a scalar root.
+        // None of their type spellings contains a comma or parenthesis.
+        p = next(&source,next(&source,p));
+        if at(&source,p,b",") || at(&source,p,b")") { return None; }
+        while p < open && !at(&source,p,b",") && !at(&source,p,b")") { p = next(&source,p); }
+        if p >= open { return None; }
+        if at(&source,p,b",") { p = next(&source,p); }
+    }
+    if n != 3 && n != 6 { return None; }
+    let params = std::byte_writer::finish(out)?;
+    let prefix = fresh(&source,&names[0..n])?;
+    Some(Site { params: params, prefix: prefix, open: open, close: close, digest: std::sha256::hex(&source) })
+}
+
+pub fn replace(source: &[u8], site: &Site, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let digest = std::sha256::hex(&source);
+    if !equal(&digest,&site.digest) || !lex::valid_source(&body) { return None; }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,&source[0..site.open+1]);
+    put(&mut out,&body);
+    put(&mut out,&source[site.close..source.len()]);
+    let text = std::byte_writer::finish(out)?;
+    // A stray closing brace or an unterminated line comment must not
+    // allow generated code to consume or insert a top-level declaration.
+    if tokens::closing(&text,site.open) != site.open+1+body.len() { return None; }
+    Some(text)
+}
+
+fn rejected(source: &[u8]) -> bool uses alloc {
+    let parsed = inspect(&source,b"f",b"g");
+    match parsed { Some(_) => false, None => true, }
+}
+
+#[test]
+fn refuse_ambiguous_or_unsafe_definitions() uses alloc {
+    assert rejected(b"fn f(x:&[u8])->u8{0} fn g(y:&[u8])->u8{0} fn g(z:&[u8])->u8{1}");
+    assert rejected(b"fn f(x:&[u8])->u8{0} fn g(f:&[u8])->u8{0}");
+    assert rejected(b"fn f(x:&[u8])->u8{0} fn g(a:&[u8],b:&[u32],b:&[u32],c:u32)->u8{0}");
+    assert rejected(b"fn f(x:&[u8])->u8{0} #[test] fn g(y:&[u8])->u8{0}");
+    assert rejected(b"partial fn f(x:&[u8])->u8{0} fn g(y:&[u8])->u8{0}");
+    assert rejected(b"fn f(x:&[u8])->u8{0} fn g(y:&[u8])->u8 uses io {0}");
+    assert rejected(b"fn f(x:&[u8])->u8{0} fn g(y:&[u8])->u8{0");
+    assert rejected(b"fn f(x:&[u8])->u8{0} // fn g(y:&[u8])->u8{0}");
+}
+
+fn refuses_body(s: &[u8], site: &Site, body: &[u8]) -> bool uses alloc {
+    let changed = replace(&s,&site,&body);
+    match changed { Some(_) => false, None => true, }
+}
+
+fn exercise() -> Option<()> uses alloc {
+    let s = b"/* fn g */ fn f(x:&Vec<u8>)->u8{0}\nfn g(v0_t:&Vec<u8>,)->u8 /* { */ { let a=b\"}\"; { f(&v0_t) } }\nfn z() {}";
+    let site = inspect(&s,b"f",b"g")?;
+    assert equal(&site.params,b"v0_t") && equal(&site.prefix,b"v1_");
+    let out = replace(&s,&site,b" 3 ")?;
+    assert equal(&out,b"/* fn g */ fn f(x:&Vec<u8>)->u8{0}\nfn g(v0_t:&Vec<u8>,)->u8 /* { */ { 3 }\nfn z() {}");
+    assert refuses_body(&out,&site,b" 4 ");
+    assert refuses_body(&s,&site,b" 4 } fn other() { ");
+    assert refuses_body(&s,&site,b" 4 // ");
+    let graph = inspect(b"fn g(a:&[i8], b:&[u32], c:&[u32], r:u32) -> bool { true } fn f(n:&[i8], u:&[u32], v:&[u32], root:u32) -> bool { false }",b"f",b"g")?;
+    assert equal(&graph.params,b"a b c r");
+    Some(())
+}
+
+#[test]
+fn splice_only_the_selected_body() uses alloc {
+    assert exercise() == Some(());
+}

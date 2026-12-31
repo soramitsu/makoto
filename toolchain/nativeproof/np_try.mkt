@@ -1,0 +1,144 @@
+// Look for weights that refute a branch, for the case files only. The
+// checker does not use this module, and an answer counts only after
+// np_kernel has accepted the weights.
+//
+// The rows are eliminated one variable at a time. Without a limit in the
+// way this decides whether a branch has a rational solution.
+use np_audited::Kernel;
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::cell;
+use ob_term::push;
+
+pub const FOUND: u64 = 0;
+pub const NONE: u64 = 1;
+// A limit or a number without room. This is never an answer to a case.
+pub const LIMIT: u64 = 2;
+
+const ROWS: usize = 6000;
+
+// Rows of `width` numbers of two words each: the cells and then the weights.
+struct System { width: usize, columns: usize, cells: Vec<u64>, bad: bool }
+
+fn at(s: &System, row: usize, i: usize) -> i128 { let k = 2*(row*s.width+i); join(s.cells[k],s.cells[k+1]) }
+fn rows(s: &System) -> usize { s.cells.len()/(2*s.width) }
+
+fn gcd(a: u128, b: u128) -> u128 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let r = x % y; x = y; y = r; }
+    x
+}
+
+// Add x*a + y*b unless it says nothing. Answer whether it is a refutation.
+fn combine(s: &System, a: usize, x: i128, b: usize, y: i128, out: &mut System) -> bool uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    let mut g = 0u128;
+    let mut zero = true;
+    let mut constant = 0i128;
+    for i in 0usize..s.width {
+        let p = np_num::mul(x,at(&s,a,i));
+        let q = np_num::mul(y,at(&s,b,i));
+        let v = np_num::add(p.v,q.v);
+        if !p.good || !q.good || !v.good { out.bad = true; return false; }
+        if i == 0 { constant = v.v; }
+        else if i < s.columns && v.v != 0 { zero = false; }
+        g = gcd(g,magnitude(v.v));
+        push(&mut cells,low(v.v));
+        push(&mut cells,high(v.v));
+    }
+    if zero && constant >= 0 { return false; }
+    for i in 0usize..s.width {
+        let v = join(cells[2*i],cells[2*i+1]);
+        let q = (magnitude(v)/g) as% i128;
+        let w = if v < 0 { 0i128 -% q } else { q };
+        push(&mut out.cells,low(w));
+        push(&mut out.cells,high(w));
+    }
+    zero
+}
+
+// The variable with the fewest combinations, or zero.
+fn choose(s: &System) -> usize {
+    let mut best = 0usize;
+    let mut least = 0usize;
+    for j in 1usize..s.columns {
+        let mut above = 0usize;
+        let mut below = 0usize;
+        for i in 0usize..rows(&s) { let v = at(&s,i,j); if v > 0 { above += 1; } if v < 0 { below += 1; } }
+        if above+below == 0 { continue; }
+        if best == 0 || above*below < least { best = j; least = above*below; }
+    }
+    best
+}
+
+fn eliminate(s: &System, j: usize, out: &mut System) -> bool uses alloc {
+    let n = rows(&s);
+    for a in 0usize..n {
+        let x = at(&s,a,j);
+        if x == 0 { if combine(&s,a,1,a,0,&mut out) { return true; } }
+        if x <= 0 { continue; }
+        for b in 0usize..n {
+            let y = at(&s,b,j);
+            if y >= 0 { continue; }
+            if combine(&s,a,0i128 -% y,b,x,&mut out) { return true; }
+            if out.bad || rows(&out) > ROWS { out.bad = true; return false; }
+        }
+    }
+    false
+}
+
+fn blank(s: &System) -> System uses alloc { let r = System { width: s.width, columns: s.columns, cells: vec_new(), bad: false }; r }
+
+fn weights_of(s: &System, out: &mut Vec<u64>) -> u64 uses alloc {
+    let last = rows(&s)-1;
+    for i in s.columns..s.width {
+        let w = at(&s,last,i);
+        if w < 0 || high(w) != 0 { return LIMIT; }
+        push(&mut out,low(w));
+    }
+    FOUND
+}
+
+fn solve(s: &System, depth: usize, out: &mut Vec<u64>) -> u64 uses alloc {
+    if depth > 128 { return LIMIT; }
+    let j = choose(&s);
+    if j == 0 { return NONE; }
+    let mut next = blank(&s);
+    if eliminate(&s,j,&mut next) { return weights_of(&next,&mut out); }
+    if next.bad { return LIMIT; }
+    if next.cells.len() == 0 { return NONE; }
+    solve(&next,depth+1,&mut out)
+}
+
+fn system(b: &Branches, i: usize) -> System uses alloc {
+    let n = b.list[BRANCH*i+1] as usize;
+    let columns = b.list[BRANCH*i+2] as usize;
+    let mut s = System { width: columns+n, columns: columns, cells: vec_new(), bad: false };
+    for r in 0usize..n {
+        for j in 0usize..columns { let v = cell(&b,i,r,j); push(&mut s.cells,low(v)); push(&mut s.cells,high(v)); }
+        for j in 0usize..n { push(&mut s.cells,if j == r { 1u64 } else { 0u64 }); push(&mut s.cells,0); }
+    }
+    s
+}
+
+// Whether every branch has weights that the arithmetic checker accepts.
+pub fn refute(k: &mut Kernel, b: &Branches) -> u64 uses alloc,io {
+    if branch_count(&b) == 0 { return LIMIT; }
+    for i in 0usize..branch_count(&b) {
+        let first = system(&b,i);
+        let mut s = blank(&first);
+        let mut weights: Vec<u64> = vec_new();
+        let mut state = NONE;
+        for r in 0usize..rows(&first) { if state == NONE { if combine(&first,r,1,r,0,&mut s) { state = weights_of(&s,&mut weights); } } }
+        if state == NONE && s.cells.len() > 0 { state = solve(&s,0,&mut weights); }
+        if state != FOUND { return state; }
+        if np_kernel::check(&mut k,&b,i,&weights) != np_audited::ACCEPTED { return LIMIT; }
+    }
+    FOUND
+}

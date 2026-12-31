@@ -1,0 +1,122 @@
+// Truth of formulas at sample values of the variables, for the case files.
+// The evaluation follows the definitions and uses no proof rule. The checker
+// does not use this module.
+use ob_ground::new_eval;
+use ob_ground::run;
+use ob_bodies::Bodies;
+use np_goal::Goal;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::push;
+use ob_term::yes;
+
+// The values of variable i end at ends[i].
+pub struct Samples { pub ids: Vec<u64>, pub ends: Vec<usize>, pub values: Vec<u64> }
+pub fn no_samples() -> Samples uses alloc { let s = Samples { ids: vec_new(), ends: vec_new(), values: vec_new() }; s }
+
+fn start(s: &Samples, i: usize) -> usize { if i == 0 { 0 } else { s.ends[i-1] } }
+
+// The place of a variable, or the number of variables.
+fn place_of(s: &Samples, id: u64) -> usize {
+    for i in 0usize..s.ids.len() { if s.ids[i] == id { return i; } }
+    s.ids.len()
+}
+
+// Add the values of a variable, each a closed term. The values that it had
+// before no longer count. False for a term without a value.
+pub fn add(s: &mut Samples, b: &Bodies, id: u64, terms: &[u64], t: &mut Terms) -> bool uses alloc {
+    let earlier = place_of(&s,id);
+    if earlier < s.ids.len() { s.ids[earlier] = 0; }
+    push(&mut s.ids,id);
+    for i in 0usize..terms.len() {
+        let mut e = new_eval(100000,1000);
+        let v = run(&mut e,&b,terms[i],&mut t);
+        if v == 0 { return false; }
+        push(&mut s.values,v);
+    }
+    vec_push(&mut s.ends,s.values.len());
+    terms.len() > 0
+}
+// Both values for each Boolean variable of the goal without samples.
+fn complete(s: &mut Samples, g: &Goal, t: &mut Terms) uses alloc {
+    for i in 0usize..np_goal::binder_count(&g) {
+        let id = g.binders[np_goal::BIND*i];
+        if kind(&t,g.binders[np_goal::BIND*i+1]) != BOOL_C || np_map::contains(&s.ids,id) { continue; }
+        push(&mut s.ids,id);
+        push(&mut s.values,leaf(BFALSE,&mut t));
+        push(&mut s.values,leaf(BTRUE,&mut t));
+        vec_push(&mut s.ends,s.values.len());
+    }
+}
+
+// The first assignment, and the next one. The place of a variable without
+// effect stays.
+fn first(s: &Samples) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..s.ids.len() { vec_push(&mut out,start(&s,i)); }
+    out
+}
+fn next(s: &Samples, place: &mut Vec<usize>) -> bool {
+    for i in 0usize..s.ids.len() {
+        if s.ids[i] == 0 { continue; }
+        place[i] += 1;
+        if place[i] < s.ends[i] { return true; }
+        place[i] = start(&s,i);
+    }
+    false
+}
+fn value(s: &Samples, place: &[usize], b: &Bodies, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut e = new_eval(1000000,10000);
+    for i in 0usize..s.ids.len() { if s.ids[i] != 0 { ob_ground::learned(&mut e,s.ids[i],s.values[place[i]]); } }
+    run(&mut e,&b,a,&mut t)
+}
+
+pub const ALWAYS: u64 = 0;
+pub const SOMETIMES: u64 = 1;
+// A formula has no value.
+pub const STUCK: u64 = 2;
+
+// Whether a formula is true for all samples.
+pub fn check(s: &mut Samples, b: &Bodies, g: &Goal, a: u64, t: &mut Terms) -> u64 uses alloc {
+    complete(&mut s,&g,&mut t);
+    let mut place = first(&s);
+    let mut answer = ALWAYS;
+    let mut more = true;
+    while more {
+        let v = value(&s,&place,&b,a,&mut t);
+        if !ob_ground::is_truth(v,&t) { return STUCK; }
+        if kind(&t,v) != TRUE { answer = SOMETIMES; }
+        more = next(&s,&mut place);
+    }
+    answer
+}
+
+// Whether two terms have the same value for all samples.
+pub fn same(s: &mut Samples, b: &Bodies, g: &Goal, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    complete(&mut s,&g,&mut t);
+    let mut place = first(&s);
+    let mut answer = ALWAYS;
+    let mut more = true;
+    while more {
+        let v = value(&s,&place,&b,x,&mut t);
+        let w = value(&s,&place,&b,y,&mut t);
+        if v == 0 || w == 0 { return STUCK; }
+        if v != w { answer = SOMETIMES; }
+        more = next(&s,&mut place);
+    }
+    answer
+}
+
+// A goal as one formula.
+pub fn formula(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let mut a = yes(&mut t);
+    for i in 0usize..g.hyps.len() { a = and(a,g.hyps[i],&mut t); }
+    imp(a,g.claim,&mut t)
+}

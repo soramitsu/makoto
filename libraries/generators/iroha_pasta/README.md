@@ -10,7 +10,7 @@ Use a writable scratch directory in `WORK` and set `pkg` to the
 
 ```sh
 src=libraries/generators/iroha_pasta
-driver=target/selfhost/makoto-package
+driver=target/toolchain/makoto-package
 "$driver" freeze "$src" "$WORK/vesta.lock"
 "$driver" build-locked "$src" "$WORK/vesta.lock" > "$WORK/vesta.c"
 cc -std=c11 -O1 "$WORK/vesta.c" -o "$WORK/vesta"

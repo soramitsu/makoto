@@ -1,0 +1,222 @@
+// Fit one scalar output on the typed rows. The emitted guard sends every
+// input outside the encoder's domain back to the original teacher.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use element::Kind;
+use inputs::Table;
+use write::Box;
+use search::Trial;
+
+pub struct Fit { pub body: Vec<u8>, pub model: Vec<u8> }
+
+fn bounds(k: Kind, output: Kind, graph: bool, width: usize) -> Box {
+    let mut lows = [0i64;16];
+    let mut highs = [0i64;16];
+    for j in 0usize..width {
+        lows[j] = layout::low(k,graph,j);
+        highs[j] = layout::high(k,graph,j);
+    }
+    Box { count: width, lows: lows, highs: highs, low: output.low, high: output.high }
+}
+
+// Parameter names come from the target, whose spelling can differ from the
+// teacher's. The column writers check each identifier before emitting it.
+fn reductions(k: Kind, graph: bool, params: &[u8], prefix: &[u8], used: &[bool], teacher: &[u8])
+    -> Option<columns::Columns> uses alloc {
+    if !graph { return columns::sequence(k,&params,&prefix,&used,&teacher,false); }
+    let a = std::bytes::find(&params,b" ",0);
+    if a == params.len() { return None; }
+    let b = std::bytes::find(&params,b" ",a+1);
+    if b == params.len() { return None; }
+    let c = std::bytes::find(&params,b" ",b+1);
+    if c == params.len() { return None; }
+    columns::graph(k,&params[0..a],&params[a+1..b],&params[b+1..c],&params[c+1..params.len()],
+                   &prefix,&used,&teacher,false)
+}
+
+// The column emitter writes one statement per line. The only multiline
+// block is the shared reduction loop, with its braces on separate lines.
+fn statements(out: &mut Writer, code: &[u8]) uses alloc {
+    let mut inside = false;
+    let mut start = 0usize;
+    while start < code.len() {
+        let stop = std::bytes::find(&code,b"\n",start);
+        if std::bytes::equal(&code[start..stop],b"}") { inside = false; }
+        put(&mut out,b"\n    ");
+        if inside || std::bytes::starts_with(&code[start..stop],b"invariant ")
+            || std::bytes::starts_with(&code[start..stop],b"decreases ") { put(&mut out,b"    "); }
+        put(&mut out,&code[start..stop]);
+        if std::bytes::equal(&code[start..stop],b"{") { inside = true; }
+        start = stop+1;
+    }
+}
+
+fn body(cols: &columns::Columns, m: &[u64], b: &Box, prefix: &[u8], output: &[u8], nested: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let plan = write::plan(&m,&b);
+    if !plan.fits || cols.ends.len() != b.count { return None; }
+    let text = std::bytes::copy(&cols.expressions)?;
+    let mut ends: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ends,b.count) { return None; }
+    for i in 0usize..b.count { vec_push(&mut ends,cols.ends[i]); }
+    let names = write::Names { text: text, ends: ends };
+    let mut out = writer();
+    if nested {
+        let n = cols.code.len();
+        if n == 0 || cols.code[n-1] != 10 { return None; }
+        put(&mut out,b"\n");
+        put(&mut out,&cols.code[0..n-1]);
+    } else { statements(&mut out,&cols.code); }
+    write::code(&mut out,&m,&names,&b,&plan,&prefix);
+    put(&mut out,b"\n    ");
+    put(&mut out,&prefix);
+    if std::bytes::equal(&output,b"bool") { put(&mut out,b"t != 0"); }
+    else { put(&mut out,b"t as "); put(&mut out,&output); }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn add_label(names: &mut write::Names, label: &[u8]) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut names.ends,1) || !std::bytes::append(&mut names.text,&label) { return None; }
+    let stop = names.text.len();
+    vec_push(&mut names.ends,stop);
+    Some(())
+}
+
+fn features(out: &mut Writer, names: &write::Names, used: &[bool], active: bool) -> Option<()> uses alloc {
+    let mut comma = false;
+    put(&mut out,b"[");
+    for j in 0usize..used.len() {
+        if active && !used[j] { continue; }
+        let first = if j == 0 { 0usize } else { names.ends[j-1] };
+        if comma { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&names.text[first..names.ends[j]]);
+        put(&mut out,b"\"");
+        comma = true;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn describe(m: &[u64], encoder: &[u8], names: &write::Names, used: &[bool], architecture: &[u8], error: u64, count: usize,
+            s: &search::Search, trial: search::Trial) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"architecture\":\"");
+    put(&mut out,&architecture);
+    put(&mut out,b"\",\"family\":\"");
+    if trial.family == search::CONSTANT { put(&mut out,b"constant"); }
+    else if trial.family == search::AFFINE { put(&mut out,b"affine"); }
+    else if trial.family == search::TREE { put(&mut out,b"tree"); }
+    else if trial.family == search::RELU { put(&mut out,b"relu"); }
+    else if trial.family == search::DEEP { put(&mut out,b"deep"); }
+    else if trial.family == search::ERROR_TREE { put(&mut out,b"error-tree"); }
+    else if trial.family == search::BOOSTED { put(&mut out,b"boosted"); }
+    else { return None; }
+    put(&mut out,b"\",\"encoder\":\"");
+    put(&mut out,&encoder);
+    put(&mut out,b"\",\"features\":");
+    features(&mut out,&names,&used,false)?;
+    put(&mut out,b",\"active_features\":");
+    features(&mut out,&names,&used,true)?;
+    put(&mut out,b",\"max_error\":");
+    number(&mut out,error);
+    put(&mut out,b",\"observations\":");
+    number(&mut out,count as u64);
+    put(&mut out,b",\"training_rows\":");
+    number(&mut out,s.training as u64);
+    put(&mut out,b",\"validation_rows\":");
+    number(&mut out,s.validation as u64);
+    put(&mut out,b",\"refit_rows\":");
+    number(&mut out,trial.refit as u64);
+    let fields = parameters::fields(&m,used.len())?;
+    put(&mut out,b",");
+    put(&mut out,&fields);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Share the same validation split, search, bounds and model check for all
+// three encoders. Only ordered sequences may use the prefix reductions.
+fn choose(rows: &[u64], y: &[u64], b: &Box, ordered: bool, architecture: &[u8], error: u64,
+          s: &mut search::Search, kept: &mut model::Models, marked: &mut [usize]) -> Option<Trial> uses alloc {
+    let auto = std::bytes::equal(&architecture,b"auto");
+    if !auto && !std::bytes::equal(&architecture,b"affine")
+        && !(ordered && std::bytes::equal(&architecture,b"fold")) { return None; }
+    if error > 4294967295 || y.len() < 2 || y.len() > 4096 || b.count == 0 || b.count > 16
+        || marked.len() < b.count || rows.len() != y.len()*b.count { return None; }
+    let family = if auto { search::AUTO } else { search::AFFINE };
+    let c = search::Config { family: family, objective: search::LATENCY, error: error as i64 };
+    let mut trials: Vec<Trial> = vec_new();
+    if ordered { search::ordered(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
+    else { search::run(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
+    if s.ranked.len() == 0 { return None; }
+    let trial = trials[s.ranked[0]];
+    let start = model::first(&kept,trial.model);
+    let end = kept.ends[trial.model];
+    if !model::complete(&kept.cells[start..end],b.count) { return None; }
+    model::mark(&kept.cells[start..end],&mut marked);
+    Some(trial)
+}
+
+pub fn fit(t: &Table, y: &[u64], k: Kind, output: &[u8], graph: bool, params: &[u8], prefix: &[u8],
+           teacher: &[u8], architecture: &[u8], error: u64) -> Option<Fit> uses alloc {
+    let fold = std::bytes::equal(&architecture,b"fold");
+    let target = element::kind(&output)?;
+    if (target.boolean && error != 0) || y.len() != t.ends.len()
+        || k.low < -2147483648 || k.low > k.high || k.high > 4294967295
+        || k.sum != (k.low >= -524288 && k.high <= 524287) || (fold && graph) { return None; }
+    let graphs = if graph { y.len() } else { 0usize };
+    if t.roots.len() != graphs || t.edge_ends.len() != graphs { return None; }
+    if t.width != layout::width(k,graph,true) && (fold || t.width != layout::width(k,graph,false)) { return None; }
+    let b = bounds(k,target,graph,t.width);
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut marked = [0usize;16];
+    let trial = choose(&t.rows,&y,&b,!graph,&architecture,error,&mut s,&mut kept,&mut marked)?;
+    let mut used = [false;16];
+    for i in 0usize..b.count { used[i] = marked[i] != 0; }
+    let start = model::first(&kept,trial.model);
+    let end = kept.ends[trial.model];
+    let mut names = write::Names { text: vec_new(), ends: vec_new() };
+    for j in 0usize..t.width {
+        let label = layout::name(k,graph,j)?;
+        add_label(&mut names,&label)?;
+    }
+    let cols = reductions(k,graph,&params,&prefix,&used[0..t.width],&teacher)?;
+    let code = body(&cols,&kept.cells[start..end],&b,&prefix,&output,false)?;
+    let encoder = if graph { b"graph" } else { b"sequence" };
+    let info = describe(&kept.cells[start..end],&encoder,&names,&used[0..t.width],&architecture,error,y.len(),&s,trial)?;
+    Some(Fit { body: code, model: info })
+}
+
+pub fn records(t: &panel::Table, y: &[u64], schema: &branches::Schema, output: &[u8], params: &[u8],
+               prefix: &[u8], teacher: &[u8], architecture: &[u8], error: u64) -> Option<Fit> uses alloc {
+    let target = element::kind(&output)?;
+    if (target.boolean && error != 0) || y.len() != t.ends.len()
+        || branches::width(&schema,t.routes.len())? != t.width { return None; }
+    let mut b = Box { count: t.width, lows: [0i64;16], highs: [0i64;16], low: target.low, high: target.high };
+    let mut names = write::Names { text: vec_new(), ends: vec_new() };
+    for j in 0usize..t.width {
+        let kind = emit::bounds(&schema,&t.routes,j)?;
+        b.lows[j] = kind.low;
+        b.highs[j] = kind.high;
+        let label = emit::column(&schema,&t.routes,j)?;
+        add_label(&mut names,&label)?;
+    }
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut marked = [0usize;16];
+    let trial = choose(&t.rows,&y,&b,false,&architecture,error,&mut s,&mut kept,&mut marked)?;
+    let mut used = [false;16];
+    for i in 0usize..b.count { used[i] = marked[i] != 0; }
+    let start = model::first(&kept,trial.model);
+    let end = kept.ends[trial.model];
+    let cols = emit::record(&schema,&t.routes,&params,&prefix,&used[0..t.width],&teacher,false)?;
+    let code = body(&cols,&kept.cells[start..end],&b,&prefix,&output,true)?;
+    let info = describe(&kept.cells[start..end],b"recursive",&names,&used[0..t.width],&architecture,error,y.len(),&s,trial)?;
+    Some(Fit { body: code, model: info })
+}

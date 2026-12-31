@@ -1,0 +1,65 @@
+// Generate both scalar observers with the production record emitter.
+// Their routes describe only the training cases. The last input in each
+// fixture exercises an unseen path and must reach the teacher.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn sum(out: &mut Writer, cols: &columns::Columns, weights: &[u64]) -> Option<()> uses alloc {
+    if cols.ends.len() != weights.len() { return None; }
+    put(&mut out,&cols.code);
+    put(&mut out,b"    ");
+    let mut start = 0usize;
+    let mut first = true;
+    for i in 0usize..weights.len() {
+        let stop = cols.ends[i];
+        if weights[i] != 0 {
+            if !first { put(&mut out,b" + "); }
+            put(&mut out,&cols.expressions[start..stop]);
+            if weights[i] != 1 {
+                put(&mut out,b" * ");
+                number(&mut out,weights[i]);
+                put(&mut out,b"i64");
+            }
+            first = false;
+        }
+        start = stop;
+    }
+    put(&mut out,b"\n}\n");
+    Some(())
+}
+
+fn source() -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    let mut node = branches::start(branches::OPTIONAL);
+    if !branches::add(&mut node,b"next",branches::LINK)
+        || !branches::add(&mut node,b"sample",branches::I8)
+        || !branches::add(&mut node,b"active",branches::BOOL) { return None; }
+    let chain = [1u64,2];
+    let all = [true;6];
+    let ones = [1u64;6];
+    let history = emit::record(&node,&chain,b"arg",b"learn",&all,b"history",false)?;
+    put(&mut out,b"\nfn fitted(arg: &Option<Box<Node>>) -> i64 {\n");
+    sum(&mut out,&history,&ones)?;
+
+    let mut tree = branches::start(branches::BOXED);
+    if !branches::add(&mut tree,b"left",branches::LINK)
+        || !branches::add(&mut tree,b"sample",branches::U8)
+        || !branches::add(&mut tree,b"right",branches::LINK) { return None; }
+    let routes = [1u64,2,4,3];
+    let payloads = [true,false,true,false,true,false,true];
+    let weights = [1u64,0,2,0,3,0,4];
+    let binary = emit::record(&tree,&routes,b"x",b"learn",&payloads,b"branch",false)?;
+    put(&mut out,b"\nfn fitted_tree(x: &Box<Tree>) -> i64 {\n");
+    sum(&mut out,&binary,&weights)?;
+    std::byte_writer::finish(out)
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut extra = [0u8;1];
+    if os_arg(1,&mut extra) != -2 { return 2; }
+    match source() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => 1,
+    }
+}

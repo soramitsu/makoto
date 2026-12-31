@@ -1,0 +1,336 @@
+
+(def NrFlag (-> Prop JwIndex JfAddr RwAddr BiI Prop Prop)
+  (fn small Prop idx JwIndex at JfAddr F RwAddr n BiI role Prop
+    (-> small (Iff (BiEq (idx (F (at n MaThree))) MaOne) (MdWrite role)))))
+(def NrCell (-> Prop JwIndex JfAddr RwAddr BiI BiI BiI MsWord Prop Prop)
+  (fn small Prop idx JwIndex at JfAddr F RwAddr n BiI a BiI b BiI x MsWord role Prop
+    (Pi p Prop (-> (-> (BiEq (idx (F (at n BiZ))) a) (BiEq (idx (F (at n MaOne))) b)
+      (McWordEq (F (at n Pk2)) x) (NrFlag small idx at F n role) p) p))))
+(def NrInstall (-> Prop JwIndex JfAddr BiI RwAddr BiI BiI BiI MsWord Prop RwAddr Prop)
+  (fn small Prop idx JwIndex at JfAddr w BiI F RwAddr n BiI a BiI b BiI x MsWord role Prop H RwAddr
+    (And (NrKeep at w F n H) (Pi G RwAddr (-> (NrKeep at w H (BiS n) G)
+      (NrCell small idx at G n a b x role))))))
+
+
+(def NrGlobal (-> NrTest PzGlobal)
+  (fn test NrTest s ByteStream a BiI b BiI x MsWord role Prop old PlStack
+      t ByteStream i BiI j BiI local PlBound global PlFound
+    (let q (test s a b t i j)
+      (Or (And q (global x role (MdWrite role) MdTrue))
+          (And (Not q) (old t i j local global))))))
+(def NrBind (-> NrTest PzBind)
+  (fn test NrTest s ByteStream a BiI b BiI old PlStack
+      t ByteStream i BiI j BiI local PlBound global PlFound
+    (let q (test s a b t i j)
+      (Or (And q (local BiZ))
+          (And (Not q) (old t i j (fn d BiI (local (BiS d))) global))))))
+(def NrBound (-> BiI BiI BiI PlBound Prop)
+  (fn g BiI n BiI id BiI local PlBound
+    (Pi d BiI (-> (Not (BiLt id g)) (PdPlus (BiS id) d n) (local d)))))
+(def NrFree (-> Prop JwIndex JfAddr RwAddr BiI BiI PlFound Prop)
+  (fn small Prop idx JwIndex at JfAddr G RwAddr g BiI id BiI global PlFound
+    (Pi r Prop (-> (BiLt id g) (NrFlag small idx at G id r)
+      (global (G (at id Pk2)) r (MdWrite r) MdTrue)))))
+
+
+; A view describes all queries into the active prefix, even after
+; any number of overwrites in the unused suffix. The flag implication
+; is vacuous in the joint reader, whose triples have no role column.
+(def NrImage (-> NrTest Prop JwIndex JfAddr BiI ByteStream RwAddr BiI BiI PlStack Prop)
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream F RwAddr g BiI n BiI V PlStack
+    (Pi G RwAddr t ByteStream i BiI j BiI local PlBound global PlFound
+      (-> (NrKeep at w F n G)
+        (let M (NrMatch test idx at G s t i j)
+        (let out (V t i j local global)
+          (And (-> (NrAbsent M n) (global McZero False False False) out)
+            (Pi id BiI (-> (NrHit M n id) (NrBound g n id local)
+              (NrFree small idx at G g id global) out)))))))))
+; An arbitrary predicate on continuations could require all roles.
+; Actual stacks select a single witness for each successful fallback.
+(def NrChoose (-> PlStack Prop)
+  (fn V PlStack (Pi t ByteStream i BiI j BiI G PlFound
+    (-> (V t i j (fn k BiI False) G)
+      (Pi p Prop (-> (Pi x MsWord a Prop b Prop f Prop
+        (-> (G x a b f) (PlGlobal V t i j x a b f) p)) p))))))
+(def NrView (-> NrTest Prop JwIndex JfAddr BiI ByteStream RwAddr BiI BiI PlTable PlStack Prop)
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream F RwAddr g BiI n BiI A PlTable V PlStack
+    (Pi p Prop (-> (-> (BiLe g n) (PlRows A n V) (NrChoose V)
+      (NrImage test small idx at w s F g n V) p) p))))
+
+(thm NrSame
+  (Pi at JfAddr w BiI F RwAddr n BiI (NrKeep at w F n F))
+  (fn at JfAddr w BiI F RwAddr n BiI i BiI j BiI lo (BiLt i n) col (BiLt j w)
+    (RwId (F (at i j)))))
+
+
+(thm NrChain
+  (Pi at JfAddr w BiI F RwAddr n BiI H RwAddr m BiI G RwAddr
+    (-> (BiLe n m) (NrKeep at w F n H) (NrKeep at w H m G) (NrKeep at w F n G)))
+  (fn at JfAddr w BiI F RwAddr n BiI H RwAddr m BiI G RwAddr
+      le (BiLe n m) first (NrKeep at w F n H) second (NrKeep at w H m G)
+      i BiI j BiI lo (BiLt i n) col (BiLt j w)
+    (RwTrans (F (at i j)) (H (at i j)) (G (at i j)) (first i j lo col)
+      (second i j (BiTrans (BiS i) n m lo le) col))))
+(def NrFail (-> (-> BiI Prop) BiI PlFound Prop Prop)
+  (fn M (-> BiI Prop) n BiI global PlFound out Prop
+    (-> (NrAbsent M n) (global McZero False False False) out)))
+(def NrWin (-> (-> BiI Prop) Prop JwIndex JfAddr RwAddr BiI BiI PlBound PlFound Prop Prop)
+  (fn M (-> BiI Prop) small Prop idx JwIndex at JfAddr G RwAddr g BiI n BiI
+      local PlBound global PlFound out Prop
+    (Pi id BiI (-> (NrHit M n id) (NrBound g n id local) (NrFree small idx at G g id global) out))))
+
+
+(def NrAt (-> MsWord Prop Prop Prop PlFound)
+  (fn x MsWord a Prop b Prop f Prop y MsWord c Prop e Prop g Prop
+    (Pi P PlFound (-> (P y c e g) (P x a b f)))))
+(def NrGive (-> PlStack ByteStream BiI BiI PlFound Prop Prop)
+  (fn V PlStack t ByteStream i BiI j BiI G PlFound p Prop
+    (Pi x MsWord a Prop b Prop f Prop (-> (G x a b f) (PlGlobal V t i j x a b f) p))))
+(thm NrExact
+  (Pi x MsWord a Prop b Prop f Prop (NrAt x a b f x a b f))
+  (fn x MsWord a Prop b Prop f Prop P PlFound h (P x a b f) h))
+(thm NrEmptyChoice
+  (NrChoose PlEmpty)
+  (fn t ByteStream i BiI j BiI G PlFound run (PlEmpty t i j (fn k BiI False) G)
+      p Prop use (NrGive PlEmpty t i j G p)
+    (run p (fn x MsWord a Prop b Prop h (G x a b False)
+      (use x a b False h (fn q Prop give (Pi y MsWord c Prop e Prop (-> (NrAt x a b False y c e False) q))
+        (give x a b (NrExact x a b False))))))))
+(thm NrBindChoice
+  (Pi test NrTest s ByteStream a BiI b BiI V PlStack
+    (-> (NrChoose V) (NrChoose (NrBind test s a b V))))
+  (fn test NrTest s ByteStream a BiI b BiI V PlStack prev (NrChoose V)
+      t ByteStream i BiI j BiI G PlFound run (NrBind test s a b V t i j (fn k BiI False) G)
+      p Prop use (NrGive (NrBind test s a b V) t i j G p)
+    (let q (test s a b t i j)
+    (let old (V t i j (fn k BiI False))
+      (run p
+        (fn yes (And q False) (right q False yes p))
+        (fn no (And (Not q) (old G))
+          (no p (fn miss (Not q) back (old G)
+            (prev t i j G back p (fn x MsWord r Prop c Prop f Prop h (G x r c f)
+                v (PlGlobal V t i j x r c f)
+              (use x r c f h (inr (And q False) (And (Not q) (old (NrAt x r c f)))
+                (pair (Not q) (old (NrAt x r c f)) miss v)))))))))))))
+
+
+
+
+(thm NrDeclareChoice
+  (Pi test NrTest s ByteStream a BiI b BiI x MsWord role Prop V PlStack
+    (-> (NrChoose V) (NrChoose (NrGlobal test s a b x role V))))
+  (fn test NrTest s ByteStream a BiI b BiI x MsWord role Prop V PlStack prev (NrChoose V)
+      t ByteStream i BiI j BiI G PlFound run (NrGlobal test s a b x role V t i j (fn k BiI False) G)
+      p Prop use (NrGive (NrGlobal test s a b x role V) t i j G p)
+    (let q (test s a b t i j)
+    (let old (V t i j (fn k BiI False))
+    (let top (fn H PlFound (H x role (MdWrite role) MdTrue))
+      (run p
+        (fn yes (And q (top G))
+          (yes p (fn match q found (top G)
+            (let eq (NrAt x role (MdWrite role) MdTrue)
+              (use x role (MdWrite role) MdTrue found
+                (inl (And q (top eq)) (And (Not q) (old eq))
+                  (pair q (top eq) match (NrExact x role (MdWrite role) MdTrue))))))))
+        (fn no (And (Not q) (old G))
+          (no p (fn miss (Not q) back (old G)
+            (prev t i j G back p (fn y MsWord r Prop c Prop f Prop h (G y r c f)
+                v (PlGlobal V t i j y r c f)
+              (let eq (NrAt y r c f)
+                (use y r c f h (inr (And q (top eq)) (And (Not q) (old eq))
+                  (pair (Not q) (old eq) miss v)))))))))))))))
+
+(thm NrBegin
+  (-> BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream F RwAddr A PlTable
+    (NrView test small idx at w s F BiZ BiZ A PlEmpty)))
+  (fn sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream F RwAddr A PlTable
+      p Prop use (-> (BiLe BiZ BiZ) (PlRows A BiZ PlEmpty) (NrChoose PlEmpty)
+        (NrImage test small idx at w s F BiZ BiZ PlEmpty) p)
+    (use (BiSelf BiZ) (PlRowsStart A) NrEmptyChoice
+      (fn G RwAddr t ByteStream i BiI j BiI local PlBound global PlFound keep (NrKeep at w F BiZ G)
+        (let M (NrMatch test idx at G s t i j)
+        (let out (PlEmpty t i j local global)
+          (pair (NrFail M BiZ global out) (NrWin M small idx at G BiZ BiZ local global out)
+            (fn miss (NrAbsent M BiZ) empty (global McZero False False False)
+                q Prop ret (Pi x MsWord a Prop b Prop (-> (global x a b False) q))
+              (ret McZero False False empty))
+            (fn id BiI hit (NrHit M BiZ id) bound (NrBound BiZ BiZ id local)
+                free (NrFree small idx at G BiZ id global)
+              (hit out (fn lt (BiLt id BiZ) rest (And (M id)
+                (Pi k BiI (-> (BiLt id k) (BiLt k BiZ) (Not (M k)))))
+                (sep id (BiZeroOnly sep (BiS id) lt) out)))))))))))
+
+(thm NrPop
+  (-> BiInj BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack H RwAddr B PlTable
+    (-> (NrView test small idx at w s F g n A V) (PlUpdates n A B) (NrKeep at w F n H)
+        (NrView test small idx at w s H g n B V))))
+  (fn inj BiInj sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack H RwAddr B PlTable
+      view (NrView test small idx at w s F g n A V) updates (PlUpdates n A B) keep (NrKeep at w F n H)
+      p Prop use (-> (BiLe g n) (PlRows B n V) (NrChoose V) (NrImage test small idx at w s H g n V) p)
+    (view p (fn le (BiLe g n) rows (PlRows A n V) choose (NrChoose V)
+                image (NrImage test small idx at w s F g n V)
+      (use le (PlPreserve A B n V rows (PlNested inj sep n A B (PlRowsNat A n V rows) updates)) choose
+        (fn G RwAddr t ByteStream i BiI j BiI local PlBound global PlFound more (NrKeep at w H n G)
+          (image G t i j local global (NrChain at w F n H n G (BiSelf n) keep more))))))))
+
+
+; Split a scan at the newly installed row. A miss descends with the
+; original selected index. A hit must discharge the top continuation.
+(def NrBranch (-> Prop Prop Prop Prop)
+  (fn q Prop head Prop old Prop (Or (And q head) (And (Not q) old))))
+(def NrAnswers (-> (-> BiI Prop) Prop JwIndex JfAddr RwAddr BiI BiI PlBound PlFound Prop Prop)
+  (fn M (-> BiI Prop) small Prop idx JwIndex at JfAddr G RwAddr g BiI n BiI
+      local PlBound global PlFound out Prop
+    (And (NrFail M n global out) (NrWin M small idx at G g n local global out))))
+(def NrOlder (-> Prop JwIndex JfAddr RwAddr BiI BiI BiI PlBound PlBound PlFound Prop)
+  (fn small Prop idx JwIndex at JfAddr G RwAddr g BiI n BiI h BiI L PlBound local PlBound global PlFound
+    (Pi id BiI (-> (BiLt id n) (NrBound h (BiS n) id local) (NrFree small idx at G h id global)
+      (And (NrBound g n id L) (NrFree small idx at G g id global))))))
+(thm NrHitBound
+  (Pi M (-> BiI Prop) n BiI id BiI (-> (NrHit M n id) (BiLt id n)))
+  (fn M (-> BiI Prop) n BiI id BiI
+    (left (BiLt id n) (And (M id) (Pi k BiI (-> (BiLt id k) (BiLt k n) (Not (M k))))))))
+
+(thm NrLayer
+  (-> BiInj (Pi M (-> BiI Prop) small Prop idx JwIndex at JfAddr G RwAddr g BiI n BiI h BiI
+      L PlBound local PlBound global PlFound old Prop head Prop
+    (-> (NrAnswers M small idx at G g n L global old)
+        (NrOlder small idx at G g n h L local global)
+        (-> (NrBound h (BiS n) n local) (NrFree small idx at G h n global) head)
+        (NrAnswers M small idx at G h (BiS n) local global (NrBranch (M n) head old)))))
+  (fn inj BiInj M (-> BiI Prop) small Prop idx JwIndex at JfAddr G RwAddr g BiI n BiI h BiI
+      L PlBound local PlBound global PlFound old Prop head Prop
+      prev (NrAnswers M small idx at G g n L global old)
+      shift (NrOlder small idx at G g n h L local global)
+      top (-> (NrBound h (BiS n) n local) (NrFree small idx at G h n global) head)
+    (let B (NrBranch (M n) head old)
+    (let bound (fn id BiI (NrBound h (BiS n) id local))
+    (let free (fn id BiI (NrFree small idx at G h id global))
+    (let back (fn no (Not (M n)) v old
+      (inr (And (M n) head) (And (Not (M n)) old) (pair (Not (M n)) old no v)))
+    (let ans (NrAnswers M small idx at G h (BiS n) local global B)
+      (prev ans (fn fail (NrFail M n global old) win (NrWin M small idx at G g n L global old)
+        (pair (NrFail M (BiS n) global B) (NrWin M small idx at G h (BiS n) local global B)
+          (fn miss (NrAbsent M (BiS n)) nil (global McZero False False False)
+            (back (miss n (BiSelf (BiS n)))
+              (fail (fn k BiI lt (BiLt k n) (miss k (BiNext (BiS k) n lt))) nil)))
+          (fn id BiI hit (NrHit M (BiS n) id) b (bound id) f (free id)
+            (NrLast inj M n id hit B
+              (fn eq (BiEq n id) yes (M n)
+                (let rev (BiSym n id eq)
+                  (inl (And (M n) head) (And (Not (M n)) old)
+                    (pair (M n) head yes (top (rev bound b) (rev free f))))))
+              (fn no (Not (M n)) low (NrHit M n id)
+                (back no (shift id (NrHitBound M n id low) b f old (win id low))))))))))))))))
+
+
+(type NrDown (-> PlBound PlBound))
+(type NrHead (-> PlBound PlFound Prop))
+(def NrExtend (-> NrTest ByteStream BiI BiI NrDown NrHead PlCell)
+  (fn test NrTest s ByteStream a BiI b BiI down NrDown head NrHead V PlStack
+      t ByteStream i BiI j BiI local PlBound global PlFound
+    (NrBranch (test s a b t i j) (head local global) (V t i j (down local) global))))
+(def NrDescend (-> Prop JwIndex JfAddr BiI BiI BiI NrDown Prop)
+  (fn small Prop idx JwIndex at JfAddr g BiI n BiI h BiI down NrDown
+    (Pi G RwAddr local PlBound global PlFound
+      (NrOlder small idx at G g n h (down local) local global))))
+(def NrTake (-> Prop JwIndex JfAddr BiI BiI MsWord Prop NrHead Prop)
+  (fn small Prop idx JwIndex at JfAddr n BiI h BiI x MsWord role Prop head NrHead
+    (Pi G RwAddr local PlBound global PlFound
+      (-> (McWordEq (G (at n Pk2)) x) (NrFlag small idx at G n role)
+          (NrBound h (BiS n) n local) (NrFree small idx at G h n global) (head local global)))))
+
+(thm NrAdvance
+  (-> BiInj BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+      h BiI down NrDown head NrHead
+    (-> (NrView test small idx at w s F g n A V) (NrInstall small idx at w F n a b x role H)
+        (BiLe h (BiS n)) (-> (NrChoose V) (NrChoose (NrExtend test s a b down head V)))
+        (NrDescend small idx at g n h down) (NrTake small idx at n h x role head)
+        (let cell (NrExtend test s a b down head)
+          (NrView test small idx at w s H h (BiS n) (PlWrite A n cell) (cell V))))))
+  (fn inj BiInj sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+      h BiI down NrDown head NrHead
+      view (NrView test small idx at w s F g n A V) install (NrInstall small idx at w F n a b x role H)
+      hi (BiLe h (BiS n)) choice (-> (NrChoose V) (NrChoose (NrExtend test s a b down head V)))
+      shift (NrDescend small idx at g n h down) take (NrTake small idx at n h x role head)
+    (let cell (NrExtend test s a b down head)
+      (fn p Prop use (-> (BiLe h (BiS n)) (PlRows (PlWrite A n cell) (BiS n) (cell V))
+          (NrChoose (cell V)) (NrImage test small idx at w s H h (BiS n) (cell V)) p)
+        (view p (fn le (BiLe g n) rows (PlRows A n V) choose (NrChoose V)
+                    image (NrImage test small idx at w s F g n V)
+          (install p (fn frame (NrKeep at w F n H)
+              newest (Pi G RwAddr (-> (NrKeep at w H (BiS n) G) (NrCell small idx at G n a b x role)))
+            (use hi (PlInstall inj sep A n V cell rows) (choice choose)
+              (fn G RwAddr t ByteStream i BiI j BiI local PlBound global PlFound keep (NrKeep at w H (BiS n) G)
+                (let M (NrMatch test idx at G s t i j)
+                (let old (V t i j (down local) global)
+                (let Q (fn l BiI r BiI (NrAnswers M small idx at G h (BiS n) local global
+                        (NrBranch (test s l r t i j) (head local global) old)))
+                  (newest G keep (Q a b)
+                    (fn start (BiEq (idx (G (at n BiZ))) a) end (BiEq (idx (G (at n MaOne))) b)
+                        value (McWordEq (G (at n Pk2)) x) flag (NrFlag small idx at G n role)
+                      (end (Q a)
+                        (start (fn l BiI (Q l (idx (G (at n MaOne)))))
+                          (NrLayer inj M small idx at G g n h (down local) local global old (head local global)
+                            (image G t i j (down local) global
+                              (NrChain at w F n H (BiS n) G (BiNext n n (BiSelf n)) frame keep))
+                            (shift G local global) (take G local global value flag)))))))))))))))))))
+
+; Every older local is one binder farther away. The old global
+; partition does not change, even if the new slice is empty.
+(thm NrPush
+  (-> BiInj BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+    (-> (NrView test small idx at w s F g n A V) (NrInstall small idx at w F n a b x role H)
+        (NrView test small idx at w s H g (BiS n)
+          (PlWrite A n (NrBind test s a b)) (NrBind test s a b V)))))
+  (fn inj BiInj sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+      view (NrView test small idx at w s F g n A V) install (NrInstall small idx at w F n a b x role H)
+    (let c (NrBind test s a b)
+    (let down (fn L PlBound k BiI (L (BiS k)))
+      (view (NrView test small idx at w s H g (BiS n) (PlWrite A n c) (c V))
+        (fn le (BiLe g n) rows (PlRows A n V) choose (NrChoose V) image (NrImage test small idx at w s F g n V)
+          (NrAdvance inj sep test small idx at w s F g n A V a b x role H
+            g down (fn L PlBound D PlFound (L BiZ))
+            view install (BiNext g n le) (NrBindChoice test s a b V)
+            (fn G RwAddr local PlBound global PlFound id BiI lt (BiLt id n)
+                bound (NrBound g (BiS n) id local) free (NrFree small idx at G g id global)
+              (pair (NrBound g n id (down local)) (NrFree small idx at G g id global)
+                (fn d BiI outer (Not (BiLt id g)) plus (PdPlus (BiS id) d n)
+                  (bound (BiS d) outer (PdNext BiS (BiS id) d n plus))) free))
+            (fn G RwAddr local PlBound global PlFound eq (McWordEq (G (at n Pk2)) x)
+                flag (NrFlag small idx at G n role) bound (NrBound g (BiS n) n local)
+                free (NrFree small idx at G g n global)
+              (bound BiZ (fn below (BiLt n g)
+                (BiStrict inj sep n (PlRowsNat A n V rows) (BiTrans (BiS n) g n below le)))
+                (PdBase BiS (BiS n)))))))))))
+
+; Declaration insertion is possible only when no local rows remain.
+(thm NrDeclare
+  (-> BiInj BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+    (-> (NrView test small idx at w s F n n A V) (NrInstall small idx at w F n a b x role H)
+        (NrView test small idx at w s H (BiS n) (BiS n)
+          (PlWrite A n (NrGlobal test s a b x role)) (NrGlobal test s a b x role V)))))
+  (fn inj BiInj sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable V PlStack a BiI b BiI x MsWord role Prop H RwAddr
+      view (NrView test small idx at w s F n n A V) install (NrInstall small idx at w F n a b x role H)
+    (let result (fn G PlFound y MsWord (G y role (MdWrite role) MdTrue))
+      (NrAdvance inj sep test small idx at w s F n n A V a b x role H
+        (BiS n) (fn L PlBound L) (fn L PlBound D PlFound (result D x))
+        view install (BiSelf (BiS n)) (NrDeclareChoice test s a b x role V)
+        (fn G RwAddr local PlBound global PlFound id BiI lt (BiLt id n)
+            bound (NrBound (BiS n) (BiS n) id local) free (NrFree small idx at G (BiS n) id global)
+          (pair (NrBound n n id local) (NrFree small idx at G n id global)
+            (fn d BiI outer (Not (BiLt id n)) plus (PdPlus (BiS id) d n) (outer lt (local d)))
+            (fn r Prop prev (BiLt id n) (free r (BiNext (BiS id) n prev)))))
+        (fn G RwAddr local PlBound global PlFound eq (McWordEq (G (at n Pk2)) x)
+            flag (NrFlag small idx at G n role) bound (NrBound (BiS n) (BiS n) n local)
+            free (NrFree small idx at G (BiS n) n global)
+          (eq (result global) (free role (BiSelf (BiS n)) flag)))))))
+

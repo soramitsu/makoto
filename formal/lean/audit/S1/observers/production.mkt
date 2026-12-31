@@ -1,0 +1,280 @@
+// Write what production makes of one package.
+//   production OUT DIR [--flow | --aggregate | --heap-missing]
+//   production --hosts OUT     write hosts.json only
+// DIR has main.mkt and main.spec.mkt. OUT gets
+//   hosts.json       the table of host operations
+//   core.json        the canonical Core
+//   definitions.txt  the generated Lean definitions
+//   inventory.json   each obligation: its goal as a tree, its statement as
+//                    text and its digest
+// Without an option every binder has to be an Int. --flow also takes Bool and
+// --aggregate every carrier of the readers. --heap-missing expects a refusal
+// by the rules for the contracts of built-in functions and prints it.
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_SPAN;
+use core_ids::INTRINSIC_HOST;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_LO;
+use image::get;
+use image::item;
+use image::len;
+use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_CLASS;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::Obligations;
+use ob_term::BOOL_C;
+use ob_term::INT_C;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_world::World;
+use ob_world::name_text;
+use s1_rows::failed;
+use s1_terms::DEPTH;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+const PLAIN: usize = 0;
+const FLOW: usize = 1;
+const AGGREGATE: usize = 2;
+const MISSING: usize = 3;
+
+fn write(dir: &[u8], name: &[u8], text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let path = match std::path::join(&dir,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    // A file of an earlier observation makes room for the new one.
+    let gone = os_unlink(&path,path.len());
+    match std::fs::write_new(&path,&text) { Ok(_) => { return Some(()); }, Err(_) => {}, }
+    failed(&path);
+    None
+}
+
+// ---- Host operations ---------------------------------------------------------
+
+fn host(s: &wire::Layout, p: &mut image::Image, k: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let choice = wire::named(&s,b"HostOp")?;
+    let mode = wire::named(&s,b"ParamMode")?;
+    let ty = wire::named(&s,b"Ty")?;
+    let pair = [INTRINSIC_HOST, k];
+    let op = image::node(&mut p,&pair)?;
+    let form = core_types::signature(&mut p,op,0)?;
+    cat(&mut out,b"{\"effect\":");
+    let set = core_types::host_effects(k);
+    if set == 0 { cat(&mut out,b"null"); }
+    else {
+        let mut e = 0u64;
+        while core_types::effect_bit(e) != set { e += 1; if e == 64 { return None; } }
+        cat(&mut out,b"\"");
+        core_types::effect_name(e,&mut out);
+        cat(&mut out,b"\"");
+    }
+    cat(&mut out,b",\"name\":\"");
+    core_types::host_name(k,&mut out);
+    cat(&mut out,b"\",\"params\":[");
+    for i in 0usize..form.types.len() {
+        if i > 0 { cat(&mut out,b","); }
+        let how = image::encode(&s,mode,&p,form.modes[i])?;
+        let what = image::encode(&s,ty,&p,form.types[i])?;
+        cat(&mut out,b"[");
+        cat(&mut out,&how);
+        cat(&mut out,b",");
+        cat(&mut out,&what);
+        cat(&mut out,b"]");
+    }
+    let back = image::encode(&s,ty,&p,form.ret)?;
+    let variant = image::encode(&s,choice,&p,k)?;
+    cat(&mut out,b"],\"result\":");
+    cat(&mut out,&back);
+    cat(&mut out,b",\"variant\":");
+    cat(&mut out,&variant);
+    cat(&mut out,b"}");
+    Some(())
+}
+fn hosts() -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let mut p = image::empty()?;
+    let all = wire::named(&s,b"HostOp")?;
+    let n = s.rules[all.id].end-s.rules[all.id].first;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"[");
+    for k in 0usize..n {
+        if k > 0 { cat(&mut out,b","); }
+        let one = host(&s,&mut p,k as u64,&mut out)?;
+    }
+    cat(&mut out,b"]");
+    Some(out)
+}
+
+// ---- Obligations -------------------------------------------------------------
+
+fn put_digest(out: &mut Vec<u8>, digest: &[u8]) uses alloc {
+    cat(&mut out,b"\"sha256:");
+    cat(&mut out,&digest);
+    cat(&mut out,b"\"");
+}
+// The names, carriers, hypotheses and claim of obligation k.
+fn goal(w: &World, o: &Obligations, k: usize, form: usize, out: &mut Vec<u8>, claim: &mut Vec<u8>, hyps: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let bs = ob_goals::oldest_first(&w,o.list[OB*k+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    let mut ids: Vec<u64> = vec_new();
+    let mut carriers: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"binders\":[");
+    for i in 0usize..bs.len() {
+        let b = w.heap[(bs[i] as usize)+1];
+        let c = w.heap[(bs[i] as usize)+2];
+        let sort = ob_term::kind(&w.t,c);
+        if sort != INT_C && (form != FLOW || sort != BOOL_C) && form != AGGREGATE { failed(b"unsupported carrier of a binder"); return None; }
+        for j in 0usize..ids.len() { if ids[j] == b { failed(b"repeated binder"); return None; } }
+        if i > 0 { cat(&mut out,b","); cat(&mut carriers,b","); }
+        ob_term::push(&mut ids,b);
+        let spelled = s1_terms::put_binder(&mut out,&w.t,b)?;
+        let typed = s1_terms::put_carrier(&mut carriers,&w.t,c,DEPTH)?;
+    }
+    cat(&mut out,b"],\"carriers\":[");
+    cat(&mut out,&carriers);
+    cat(&mut out,b"]");
+    for i in 0usize..hs.len() {
+        if i > 0 { cat(&mut hyps,b","); }
+        let one = s1_terms::put_term(&mut hyps,&w.t,w.heap[(hs[i] as usize)+1],&ids,DEPTH)?;
+    }
+    s1_terms::put_term(&mut claim,&w.t,o.list[OB*k+OB_CLAIM],&ids,DEPTH)
+}
+fn record(w: &mut World, o: &Obligations, c: &ob_report::Seal, k: usize, form: usize, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut claim: Vec<u8> = vec_new();
+    let mut hyps: Vec<u8> = vec_new();
+    let parts = goal(&w,&o,k,form,&mut out,&mut claim,&mut hyps)?;
+    let text = ob_goals::goal_statement(&mut w,&o,k)?;
+    let rules = w.rules;
+    let digest = ob_goals::goal_digest(rules,&c.prelude,&c.definitions,&text)?;
+    let id = name_text(&w,o.list[OB*k+OB_ID]);
+    cat(&mut out,b",\"claim\":");
+    cat(&mut out,&claim);
+    cat(&mut out,b",\"class\":\"");
+    ob_class::class_name(o.list[OB*k+OB_CLASS],&mut out);
+    cat(&mut out,b"\",\"digest\":");
+    put_digest(&mut out,&digest);
+    cat(&mut out,b",\"hyps\":[");
+    cat(&mut out,&hyps);
+    cat(&mut out,b"],\"id\":");
+    quoted(&mut out,&id);
+    cat(&mut out,b",\"statement\":");
+    quoted(&mut out,&text);
+    cat(&mut out,b"}");
+    Some(())
+}
+fn inventory(w: &mut World, o: &Obligations, core: &[u8], defs: &[u8], form: usize) -> Option<Vec<u8>> uses alloc,io {
+    let c = ob_report::seal(&defs)?;
+    let digest = image::core_digest(&core)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"core\":");
+    put_digest(&mut out,&digest);
+    cat(&mut out,b",\"goals\":[");
+    for k in 0usize..o.list.len()/OB {
+        if k > 0 { cat(&mut out,b","); }
+        let one = record(&mut w,&o,&c,k,form,&mut out)?;
+    }
+    cat(&mut out,b"],\"rules\":");
+    cat_number(&mut out,w.rules);
+    cat(&mut out,b"}");
+    Some(out)
+}
+
+// ---- Refusals ----------------------------------------------------------------
+
+// The function whose source has the place of the refusal.
+fn caller(w: &World) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let mut best = 0u64;
+    let mut from = 0u64;
+    if w.span == 0 { return out; }
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let own = get(&w.p,f,FUNC_SPAN);
+        if own == 0 || val_diag::is_dummy(&w.p,own) || get(&w.p,own,SPAN_FILE) != get(&w.p,w.span,SPAN_FILE) { continue; }
+        let lo = get(&w.p,own,SPAN_LO);
+        if lo > get(&w.p,w.span,SPAN_LO) || (best != 0 && lo < from) { continue; }
+        best = f;
+        from = lo;
+    }
+    if best != 0 { core_types::put_name(&w.p,get(&w.p,best,FUNC_NAME),&mut out); }
+    out
+}
+fn refusal(w: &World) -> Vec<u8> uses alloc {
+    let code = name_text(&w,w.code);
+    let message = name_text(&w,w.message);
+    let who = caller(&w);
+    let mut note: Vec<u8> = vec_new();
+    cat(&mut note,b"first called by `");
+    cat(&mut note,&who);
+    cat(&mut note,b"`");
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"[");
+    quoted(&mut out,&code);
+    cat(&mut out,b",");
+    quoted(&mut out,&message);
+    cat(&mut out,b",[");
+    quoted(&mut out,&note);
+    cat(&mut out,b"]]\n");
+    out
+}
+
+fn enumerated(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc,io {
+    let good = ob_contract::check(&mut w)?;
+    ob_items::fill(&mut w,&mut o)
+}
+fn observe(out: &[u8], dir: &[u8], form: usize) -> Option<()> uses alloc,env,fs,io {
+    let table = hosts()?;
+    let first = write(&out,b"hosts.json",&table)?;
+    let core = s1_package::core(&dir)?;
+    let mut w = ob_world::load(&core,2)?;
+    let mut o = Obligations { list: vec_new() };
+    let found = enumerated(&mut w,&mut o);
+    if form == MISSING {
+        if !w.failed { failed(b"an undeclared heap operation passed rules 2"); return None; }
+        let words = refusal(&w);
+        print_bytes(&words);
+        return Some(());
+    }
+    if w.failed { let words = refusal(&w); eprint_bytes(&words); return None; }
+    let l = ob_ledger::ledger(&mut w);
+    if w.rules != 2 || l.width != 0 { failed(b"obligations that depend on assumptions"); return None; }
+    let defs = ob_defs::defs_text(&mut w)?;
+    let goals = inventory(&mut w,&o,&core,&defs,form)?;
+    let one = write(&out,b"core.json",&core)?;
+    let two = write(&out,b"definitions.txt",&defs)?;
+    write(&out,b"inventory.json",&goals)
+}
+fn records(out: &[u8]) -> Option<()> uses alloc,fs,io {
+    let table = hosts()?;
+    write(&out,b"hosts.json",&table)
+}
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let out = path_argument(1)?;
+    if equal(&out,b"--hosts") {
+        let mut more = [0u8;1];
+        if os_arg(3,&mut more) != -2 { return None; }
+        let place = path_argument(2)?;
+        return records(&place);
+    }
+    let dir = path_argument(2)?;
+    let mut one = [0u8;1];
+    let mut form = PLAIN;
+    if os_arg(3,&mut one) != -2 {
+        let flag = path_argument(3)?;
+        if equal(&flag,b"--flow") { form = FLOW; }
+        else if equal(&flag,b"--aggregate") { form = AGGREGATE; }
+        else if equal(&flag,b"--heap-missing") { form = MISSING; }
+        else { return None; }
+        if os_arg(4,&mut one) != -2 { return None; }
+    }
+    observe(&out,&dir,form)
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => { return 0; }, None => {}, }
+    eprint_bytes(b"production: the observation failed\n");
+    1
+}

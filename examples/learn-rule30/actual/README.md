@@ -131,7 +131,7 @@ available for the first reader.
 ```sh
 set -eu
 work=$(mktemp -d)
-seed=${MAKOTO_SEED:-target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-target/toolchain/makoto-seed}
 d=examples/learn-rule30
 cert=evidence/rule30/strip/26.csv
 for unit in strip/check actual/main actual/check; do

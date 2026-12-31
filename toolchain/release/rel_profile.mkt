@@ -1,0 +1,241 @@
+// The proof profiles that this toolchain replays, how one is selected, and
+// the identity that locks and certificates record for it
+// (kotowari/05-toolchain.md section 6.2, 04-verification.md section 7.3).
+//
+// Interface
+//   named(name)                    LEAN, LINEAR or UNKNOWN: the replay that a
+//                                  certificate names
+//   select(k, p, l, lock)          the producer: that of a recognized lock,
+//                                  then of the manifest, then the native one
+//   selected_by(k, p, l, lock)     "Kamotsu.lock", "Kamotsu.toml", "default"
+//   closed_tests(k, p, l, lock)    whether the root opted in to them
+//   name(k, p, profile, closed)    the exact profile of a goal list
+//   portfolio(name)                its proof search
+//   check_tool(t, tool, problem)   whether tool has the shape below
+//   identity(t, tool, name, d, list)
+//                                  the toolchain record of a lock, or NONE
+//                                  when the kernel of the profile is not here
+//   certified(k, p, t, tool, d, record)
+//                                  makes it the record of a certificate, which
+//                                  names the language and its libraries
+//   base(d, record, t, tool, g, goals)
+//                                  the digest of what evidence is bound to
+//   library(paths, texts), std(paths, texts)
+//                                  the digests of a proof library and of the
+//                                  standard library. The files of std are those
+//                                  of std/ itself and of the src folders of its
+//                                  packages text, collections, uint and bigint,
+//                                  each under the path std/NAME
+//
+// l and lock are a lock of cert_lock, or NONE when there is no readable one.
+// A certificate never chooses the closed tests of its verifier.
+//
+// tool describes the running toolchain and never comes from a certificate:
+//   makoto               its version, "0.1.0"
+//   build                the digest of its sources
+//   prelude              the digest of the logic prelude
+//   std                  std(..) of the library that it links
+//   intrinsic_contracts  digest(source, std/intrinsics.spec.mkt)
+//   lean                 null without the pinned Lean kernel, or
+//                          {kernel, proof_library, support}, the digests of
+//                          its files, of the proof library and of the source
+//                          of Makoto.Proof.Termination
+//   target               the platform of its native recipe, "arm64-apple-macos"
+
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+
+pub const UNKNOWN: usize = 0;
+pub const LEAN: usize = 1;
+pub const LINEAR: usize = 2;
+
+pub const LINEAR_3: [u8; 15] = b"makoto-linear/3";
+pub const LINEAR_4: [u8; 15] = b"makoto-linear/4";
+pub const LINEAR_5: [u8; 15] = b"makoto-linear/5";
+pub const SANIWA: [u8; 10] = b"saniwa/0.1";
+pub const SUPPORT: [u8; 24] = b"Makoto.Proof.Termination";
+const NATIVE: [u8; 47] = b"makoto-linear/3 makoto-linear/4 makoto-linear/5";
+const OLDER: [u8; 31] = b"makoto-linear/1 makoto-linear/2";
+const TOOL: [u8; 71] = b"build d\nintrinsic_contracts d\nlean nt\nmakoto s\nprelude d\nstd d\ntarget s";
+const KERNEL: [u8; 34] = b"kernel d\nproof_library d\nsupport d";
+
+fn among(table: &[u8], name: &[u8]) -> bool { match cert_text::word_index(&table,&name) { Some(k) => true, None => false, } }
+
+pub fn named(name: &[u8]) -> usize {
+    if among(&NATIVE,&name) { return LINEAR; }
+    if std::bytes::equal(&name,&SANIWA) { return LEAN; }
+    UNKNOWN
+}
+
+// An older native preference selects the current native producer.
+fn requested(name: &[u8]) -> usize { if among(&OLDER,&name) { LINEAR } else { named(&name) } }
+
+fn locked(l: &Doc, lock: usize) -> Vec<u8> uses alloc {
+    if lock == NONE { return vec_new(); }
+    text(&l,cert_value::at(&l,lock,b"toolchain.saniwa_profile"))
+}
+
+pub fn select(k: &Doc, p: usize, l: &Doc, lock: usize) -> usize uses alloc {
+    let recorded = locked(&l,lock);
+    let first = requested(&recorded);
+    if first != UNKNOWN { return first; }
+    let declared = text(&k,find(&k,p,b"proof_profile"));
+    let second = requested(&declared);
+    if second != UNKNOWN { second } else { LINEAR }
+}
+
+pub fn selected_by(k: &Doc, p: usize, l: &Doc, lock: usize) -> Vec<u8> uses alloc {
+    let recorded = locked(&l,lock);
+    if requested(&recorded) != UNKNOWN { return cert_text::copy(b"Kamotsu.lock"); }
+    let declared = text(&k,find(&k,p,b"proof_profile"));
+    if requested(&declared) != UNKNOWN { return cert_text::copy(b"Kamotsu.toml"); }
+    cert_text::copy(b"default")
+}
+
+fn opted_in(k: &Doc, p: usize) -> bool { cert_value::text_is(&k,find(&k,p,b"proof_profile"),&LINEAR_5) }
+
+/// A dependency, a cache or a certificate cannot opt in, and an older
+/// recognized lock keeps its goals.
+pub fn closed_tests(k: &Doc, p: usize, l: &Doc, lock: usize) -> bool uses alloc {
+    if !opted_in(&k,p) || !rel_package::is_02(&k,p) { return false; }
+    let recorded = locked(&l,lock);
+    requested(&recorded) == UNKNOWN || std::bytes::equal(&recorded,&LINEAR_5)
+}
+
+/// Verification follows the certificate, but only the root can opt in.
+pub fn may_close(k: &Doc, p: usize, list: &mut Diagnostics) -> bool uses alloc {
+    if opted_in(&k,p) { return true; }
+    diag::error(&mut list,b"K0207",diag::generated(),b"closed tests require explicit root profile makoto-linear/5");
+    false
+}
+
+pub fn name(k: &Doc, p: usize, profile: usize, closed: bool) -> Vec<u8> uses alloc {
+    if profile == LEAN { return cert_text::copy(&SANIWA); }
+    if closed { return cert_text::copy(&LINEAR_5); }
+    if rel_package::is_02(&k,p) { cert_text::copy(&LINEAR_4) } else { cert_text::copy(&LINEAR_3) }
+}
+
+pub fn portfolio(name: &[u8]) -> Vec<u8> uses alloc {
+    if named(&name) == LEAN { return cert_text::copy(b"ukehi_auto/1"); }
+    cert_text::fill(b"linear-elimination/{}",&name[name.len()-1..name.len()],b"",b"")
+}
+
+pub fn check_tool(t: &Doc, tool: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !rel_package::shaped(&t,tool,&TOOL,b"toolchain.",&mut problem) { return false; }
+    let lean = find(&t,tool,b"lean");
+    cert_value::kind(&t,lean) == cert_value::NULL || rel_package::shaped(&t,lean,&KERNEL,b"toolchain.lean.",&mut problem)
+}
+
+fn carry(d: &mut Doc, to: usize, name: &[u8], t: &Doc, from: usize, field: &[u8]) uses alloc {
+    let words = text(&t,find(&t,from,&field));
+    cert_value::put_text(&mut d,to,&name,&words);
+}
+
+pub fn identity(t: &Doc, tool: usize, name: &[u8], d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc {
+    let lean = find(&t,tool,b"lean");
+    let is_lean = named(&name) == LEAN;
+    if is_lean && cert_value::kind(&t,lean) == cert_value::NULL {
+        diag::error(&mut list,b"K0101",diag::generated(),b"the pinned kernel toolchain (Lean 4.30.0 and Saniwa's replay tools) is not available on this host");
+        diag::note(&mut list,b"this is an infrastructure condition, not a verdict on the program");
+        return NONE;
+    }
+    let r = cert_value::table(&mut d);
+    let search = portfolio(&name);
+    cert_value::put_text(&mut d,r,b"portfolio",&search);
+    cert_value::put_text(&mut d,r,b"saniwa_profile",&name);
+    carry(&mut d,r,b"build",&t,tool,b"build");
+    carry(&mut d,r,b"prelude",&t,tool,b"prelude");
+    let kernel = cert_value::put_table(&mut d,r,b"kernel");
+    if is_lean {
+        cert_value::put_text(&mut d,kernel,b"name",b"lean4");
+        cert_value::put_text(&mut d,kernel,b"version",b"4.30.0");
+        carry(&mut d,kernel,b"build",&t,lean,b"kernel");
+        carry(&mut d,r,b"proof_library",&t,lean,b"proof_library");
+    } else {
+        // The native checker is part of the sources that build identifies.
+        cert_value::put_text(&mut d,kernel,b"name",b"makoto-linear");
+        cert_value::put_text(&mut d,kernel,b"version",&name[name.len()-1..name.len()]);
+        carry(&mut d,kernel,b"build",&t,tool,b"build");
+        let none = cert_digest::of(b"proof-library",b"[]");
+        cert_value::put_text(&mut d,r,b"proof_library",&none);
+    }
+    carry(&mut d,r,b"makoto",&t,tool,b"makoto");
+    let mut rules = 1i64;
+    if std::bytes::equal(&name,&LINEAR_4) { rules = 2; }
+    if std::bytes::equal(&name,&LINEAR_5) { rules = 3; }
+    cert_value::put_integer(&mut d,r,b"ukehi_rules",rules);
+    r
+}
+
+pub fn certified(k: &Doc, p: usize, t: &Doc, tool: usize, d: &mut Doc, record: usize) uses alloc {
+    if !rel_package::is_02(&k,p) { return; }
+    let language = cert_value::string(&mut d,b"0.2.0");
+    cert_value::set(&mut d,record,b"makoto",language);
+    let closed = cert_value::text_is(&d,find(&d,record,b"saniwa_profile"),&LINEAR_5);
+    let rules = cert_value::integer(&mut d,if closed { 3i64 } else { 2i64 });
+    cert_value::set(&mut d,record,b"ukehi_rules",rules);
+    carry(&mut d,record,b"std",&t,tool,b"std");
+    carry(&mut d,record,b"intrinsic_contracts",&t,tool,b"intrinsic_contracts");
+}
+
+/// goals is the table of rel_assemble with the definitions and the goal list.
+pub fn base(d: &Doc, record: usize, t: &Doc, tool: usize, g: &Doc, goals: usize) -> Vec<u8> uses alloc {
+    let mut b = cert_value::new();
+    let r = cert_value::table(&mut b);
+    carry(&mut b,r,b"kernel",&d,find(&d,record,b"kernel"),b"build");
+    carry(&mut b,r,b"prelude",&d,record,b"prelude");
+    carry(&mut b,r,b"definitions",&g,goals,b"definitions");
+    let support = cert_value::put_array(&mut b,r,b"support");
+    if cert_value::text_is(&d,find(&d,record,b"saniwa_profile"),&SANIWA) {
+        let row = cert_value::array(&mut b);
+        cert_value::push_text(&mut b,row,&SUPPORT);
+        let words = text(&t,cert_value::at(&t,tool,b"lean.support"));
+        cert_value::push_text(&mut b,row,&words);
+        cert_value::push(&mut b,support,row);
+    }
+    let rows = cert_value::put_array(&mut b,r,b"goals");
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        let row = cert_value::array(&mut b);
+        let id = text(&g,find(&g,n,b"id"));
+        cert_value::push_text(&mut b,row,&id);
+        let goal = text(&g,find(&g,n,b"goal"));
+        cert_value::push_text(&mut b,row,&goal);
+        cert_value::push(&mut b,rows,row);
+        n = next(&g,n);
+    }
+    let bytes = cert_value::canonical(&b,r);
+    cert_digest::of(b"base",&bytes)
+}
+
+fn inventory(kind: &[u8], paths: &List, texts: &List, plain: bool) -> Vec<u8> uses alloc {
+    let mut b = cert_value::new();
+    let r = cert_value::array(&mut b);
+    let order = cert_text::order(&paths);
+    for i in 0usize..order.len() {
+        let row = cert_value::array(&mut b);
+        let path = cert_text::entry(&paths,order[i]);
+        let bytes = cert_text::entry(&texts,order[i]);
+        cert_value::push_text(&mut b,row,&path);
+        if plain {
+            let words = std::sha256::hex(&bytes);
+            cert_value::push_text(&mut b,row,&words);
+        } else {
+            let words = cert_digest::of(b"source",&bytes);
+            cert_value::push_text(&mut b,row,&words);
+        }
+        cert_value::push(&mut b,r,row);
+    }
+    let bytes = cert_value::canonical(&b,r);
+    cert_digest::of(&kind,&bytes)
+}
+
+pub fn library(paths: &List, texts: &List) -> Vec<u8> uses alloc { inventory(b"proof-library",&paths,&texts,false) }
+pub fn std(paths: &List, texts: &List) -> Vec<u8> uses alloc { inventory(b"source-tree",&paths,&texts,true) }

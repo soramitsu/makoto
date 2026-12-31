@@ -1,0 +1,646 @@
+// Modules: sumeragi qc_wire da_manifest epoch_boundary
+// Committee bitmaps, rosters, certificate and timeout shapes, compact
+// certificates and vote digests. The rules below restate each requirement
+// without calling the library. consensus.py supplies hashed transcripts.
+use payload::Span;
+use qc_wire::Certificate;
+use sumeragi::Authority;
+use sumeragi::Context;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+
+#[derive(Copy)]
+struct Tally {
+    total: usize,
+    accepted: usize,
+}
+
+fn count(good: bool, want: bool, name: &[u8], t: &mut Tally) uses io {
+    trial::agree(good, &name, t.total);
+    t.total += 1;
+    if want { t.accepted += 1; }
+}
+
+fn report(name: &[u8], t: &Tally) uses io {
+    assert t.accepted > 0 && t.accepted < t.total;
+    print_bytes(&name);
+    print_str(" matched ");
+    print_uint(t.total as u64);
+    print_str(" cases (");
+    print_uint(t.accepted as u64);
+    print_str(" accepted)\n");
+}
+
+fn ones(byte: u8) -> usize {
+    let mut rest: u8 = byte;
+    let mut n: usize = 0;
+    for i in 0usize..8 {
+        n += (rest % 2) as usize;
+        rest = rest / 2;
+    }
+    return n;
+}
+
+fn mask(bit: usize) -> u8 {
+    let mut out: u8 = 1;
+    for i in 0..bit % 8 { out = out * 2; }
+    return out;
+}
+
+fn canonical(n: usize, bitmap: &[u8], used: usize) -> bool {
+    if n < 1 || n > 1024 || used != (n + 7) / 8 || used > bitmap.len() { return false; }
+    let mut set: usize = 0;
+    for i in 0..used { set += ones(bitmap[i]); }
+    for i in n..8 * used { if (bitmap[i / 8] & mask(i)) != 0 { return false; } }
+    return set == 2 * n / 3 + 1;
+}
+
+fn signers(n: usize, bitmap: &[u8], used: usize, t: &mut Tally) uses io {
+    let want: bool = canonical(n, &bitmap, used);
+    count(sumeragi::exact_signers_prefix(n, &bitmap, used) == want, want, b"sumeragi::exact_signers_prefix", &mut t);
+}
+
+fn bitmaps() uses io {
+    let mut t: Tally = Tally { total: 0, accepted: 0 };
+    for n in 1usize..9 {
+        for b in 0usize..256 {
+            let bitmap: [u8; 2] = [b as u8, 255];
+            signers(n, &bitmap, 1, &mut t);
+        }
+    }
+    let wide: [usize; 8] = [63, 64, 65, 127, 128, 129, 1023, 1024];
+    for k in 0usize..32 {
+        let mut n: usize = 9 + k;
+        if k >= 24 { n = wide[k - 24]; }
+        let used: usize = (n + 7) / 8;
+        let mut bitmap: [u8; 129] = [0; 129];
+        bitmap[used] = 255;
+        for bit in 0..2 * n / 3 + 1 { bitmap[bit / 8] = bitmap[bit / 8] | mask(bit); }
+        signers(n, &bitmap[0..used + 1], used - 1, &mut t);
+        signers(n, &bitmap[0..used + 1], used, &mut t);
+        signers(n, &bitmap[0..used + 1], used + 1, &mut t);
+        signers(n, &bitmap[0..used - 1], used, &mut t);
+        let bits: [usize; 3] = [0, n - 1, 8 * used - 1];
+        for j in 0usize..3 {
+            let place: usize = bits[j] / 8;
+            bitmap[place] = bitmap[place] ^ mask(bits[j]);
+            signers(n, &bitmap[0..used + 1], used, &mut t);
+            bitmap[place] = bitmap[place] ^ mask(bits[j]);
+        }
+    }
+    signers(0, b"\xff", 1, &mut t);
+    signers(1025, b"\xff", 1, &mut t);
+    signers(18446744073709551615, b"\xff", 1, &mut t);
+    report(b"sumeragi::exact_signers_prefix", &t);
+}
+
+fn small() -> Context {
+    let one: [u8; 32] = [1; 32];
+    let three: [u8; 32] = [3; 32];
+    return Context { instance: one, epoch: 2, epoch_context: three, height: 4 };
+}
+
+fn committee(data: &[u8], used: usize, n: usize, want: bool, t: &mut Tally) uses io {
+    let mut good: bool = false;
+    match sumeragi::global_authority_prefix(small(), &data, used) {
+        Some(found) => {
+            let expected: Authority = sumeragi::trial_authority(small(), n);
+            good = want && sumeragi::trial_same(&found, &expected);
+        }
+        None => { good = !want; }
+    }
+    count(good, want, b"sumeragi::global_authority_prefix", &mut t);
+}
+
+fn rosters() uses io, alloc {
+    let mut t: Tally = Tally { total: 0, accepted: 0 };
+    for n in 0usize..33 {
+        let mut data: Vec<u8> = vec_new();
+        trial::fill(&mut data, 3, 0);
+        trial::fill(&mut data, 1, n as u8);
+        for i in 0..n {
+            trial::append(&mut data, b"\x00\x30");
+            trial::fill(&mut data, 47, 17);
+            trial::fill(&mut data, 1, i as u8);
+        }
+        let end: usize = data.len();
+        trial::fill(&mut data, 1, 255);
+        let allowed: bool = n >= 4 && n <= 31 && n % 3 == 1;
+        committee(&data, 0, n, false, &mut t);
+        committee(&data, 3, n, false, &mut t);
+        committee(&data, end - 1, n, false, &mut t);
+        committee(&data, end, n, allowed, &mut t);
+        committee(&data, end + 1, n, false, &mut t);
+        committee(&data, end + 2, n, false, &mut t);
+        committee(&data, 18446744073709551615, n, false, &mut t);
+        if n >= 4 && n % 3 == 1 {
+            data[5] = 47;
+            committee(&data, end, n, false, &mut t);
+            data[5] = 48;
+            // Repeat the preceding key, then place the last key below it.
+            data[end - 1] = data[end - 51];
+            committee(&data, end, n, false, &mut t);
+            data[end - 1] = data[end - 1] - 1;
+            committee(&data, end, n, false, &mut t);
+        }
+    }
+    report(b"sumeragi::global_authority_prefix", &t);
+}
+
+// The expected identity stays apart from the certificate and timeout inputs,
+// with distinct bytes across the instance, epoch, context digest and height.
+#[derive(Copy)]
+struct Vote {
+    context: [u8; 80],
+    view: u64,
+    commit: bool,
+}
+
+#[derive(Copy)]
+struct Report {
+    context: [u8; 80],
+    view: u64,
+    signers: [u32; 64],
+    signer_count: usize,
+    present: [bool; 64],
+    present_count: usize,
+    reports: [u64; 64],
+    report_count: usize,
+    aggregate: usize,
+    attached: bool,
+    high: Vote,
+    bitmap: [u8; 16],
+    bitmap_bytes: usize,
+    high_aggregate: usize,
+}
+
+fn context(data: &[u8; 80]) -> Context {
+    let mut instance: [u8; 32] = [0; 32];
+    let mut digest: [u8; 32] = [0; 32];
+    let mut epoch: u64 = 0;
+    let mut height: u64 = 0;
+    for i in 0usize..32 {
+        instance[i] = data[i];
+        digest[i] = data[40 + i];
+    }
+    for i in 0usize..8 {
+        epoch = epoch * 256 + data[32 + i] as u64;
+        height = height * 256 + data[72 + i] as u64;
+    }
+    return Context { instance: instance, epoch: epoch, epoch_context: digest, height: height };
+}
+
+fn kind(commit: bool) -> VoteKind {
+    if commit { return VoteKind::Commit; }
+    return VoteKind::Prepare;
+}
+
+fn certificate(v: &Vote) -> Qc {
+    return Qc { kind: kind(v.commit), context: context(&v.context), view: v.view };
+}
+
+fn certified(v: &Vote, expected: &[u8; 80], n: usize, bitmap: &[u8], size: usize) -> bool {
+    return v.context == expected && size == 96 && canonical(n, &bitmap, bitmap.len());
+}
+
+fn reported(t: &Report, expected: &[u8; 80], n: usize) -> bool {
+    // Enumerating roster order yields the unique canonical seat list.
+    let mut next: usize = 0;
+    let mut ordered: bool = true;
+    for seat in 0..n {
+        let mut found: bool = false;
+        for i in 0..t.signer_count { if t.signers[i] == seat as u32 { found = true; } }
+        if found {
+            if next >= t.signer_count { ordered = false; }
+            else if t.signers[next] != seat as u32 { ordered = false; }
+            next += 1;
+        }
+    }
+    ordered = ordered && next == t.signer_count;
+    // Only reports marked present enter the maximum, including view zero.
+    let mut any: bool = false;
+    let mut maximum: u64 = 0;
+    for i in 0usize..64 {
+        if i < t.present_count && i < t.report_count && t.present[i] {
+            any = true;
+            if t.reports[i] > maximum { maximum = t.reports[i]; }
+        }
+    }
+    let mut fits: bool = !any && !t.attached && t.bitmap_bytes == 0 && t.high_aggregate == 0;
+    if any && t.attached {
+        fits = maximum <= t.view && maximum == t.high.view && !t.high.commit
+            && certified(&t.high, &expected, n, &t.bitmap[0..t.bitmap_bytes], t.high_aggregate);
+    }
+    return t.context == expected && t.aggregate == 96 && fits && t.signer_count == 2 * n / 3 + 1 && ordered
+        && t.present_count == t.signer_count && t.report_count == t.signer_count;
+}
+
+fn quorum(n: usize, v: &Vote, bitmap: &[u8], size: usize, expected: &[u8; 80], t: &mut Tally) uses io, alloc {
+    let want: bool = certified(&v, &expected, n, &bitmap, size);
+    let mut aggregate: Vec<u8> = vec_new();
+    trial::fill(&mut aggregate, size, 0xa5);
+    let ok: bool = sumeragi::qc_shape(sumeragi::trial_authority(context(&expected), n), certificate(&v), &bitmap, &aggregate);
+    count(ok == want, want, b"sumeragi::qc_shape", &mut t);
+}
+
+fn timeout(n: usize, r: &Report, expected: &[u8; 80], t: &mut Tally) uses io, alloc {
+    let want: bool = reported(&r, &expected, n);
+    let mut aggregate: Vec<u8> = vec_new();
+    trial::fill(&mut aggregate, r.aggregate, 0x5a);
+    let mut other: Vec<u8> = vec_new();
+    trial::fill(&mut other, r.high_aggregate, 0xa5);
+    let mut high: Option<Qc> = None;
+    if r.attached { high = Some(certificate(&r.high)); }
+    let ok: bool = sumeragi::timeout_shape(sumeragi::trial_authority(context(&expected), n), context(&r.context), r.view,
+        &r.signers[0..r.signer_count], &r.present[0..r.present_count], &r.reports[0..r.report_count],
+        &aggregate, high, &r.bitmap[0..r.bitmap_bytes], &other);
+    count(ok == want, want, b"sumeragi::timeout_shape", &mut t);
+}
+
+fn shapes() uses io, alloc {
+    let mut q: Tally = Tally { total: 0, accepted: 0 };
+    let mut t: Tally = Tally { total: 0, accepted: 0 };
+    let mut expected: [u8; 80] = [0; 80];
+    for i in 0usize..80 { expected[i] = ((i * 173 + 19) % 256) as u8; }
+    let prepare: Vote = Vote { context: expected, view: 0, commit: false };
+    let commit: Vote = Vote { context: expected, view: 18446744073709551615, commit: true };
+    let mut absent: Report = Report {
+        context: expected, view: 0, signers: [0; 64], signer_count: 3, present: [false; 64], present_count: 3,
+        reports: [0; 64], report_count: 3, aggregate: 96, attached: false, high: prepare, bitmap: [0; 16],
+        bitmap_bytes: 0, high_aggregate: 0,
+    };
+    absent.signers[1] = 1;
+    absent.signers[2] = 3;
+    let mut zero: Report = absent;
+    for i in 0usize..3 { absent.reports[i] = 18446744073709551615; }
+    zero.present[0] = true;
+    zero.reports[1] = 18446744073709551615;
+    zero.reports[2] = 7;
+    zero.attached = true;
+    zero.bitmap[0] = 7;
+    zero.bitmap_bytes = 1;
+    zero.high_aggregate = 96;
+    for i in 0usize..80 {
+        let mut changed: [u8; 80] = expected;
+        changed[i] = changed[i] ^ 128;
+        let mut wrong: Vote = commit;
+        wrong.context = changed;
+        quorum(4, &wrong, b"\x07", 96, &expected, &mut q);
+        let mut one: Report = absent;
+        one.context = changed;
+        timeout(4, &one, &expected, &mut t);
+        let mut two: Report = zero;
+        two.context = changed;
+        timeout(4, &two, &expected, &mut t);
+        let mut other: Report = zero;
+        other.high.context = changed;
+        timeout(4, &other, &expected, &mut t);
+    }
+    // Committees also allow sizes outside the global 3f+1 policy. The highest
+    // seats exercise the last legal index of each roster.
+    let sizes: [usize; 10] = [1, 2, 3, 5, 6, 8, 9, 31, 32, 65];
+    for k in 0usize..10 {
+        let n: usize = sizes[k];
+        let seats: usize = 2 * n / 3 + 1;
+        let mut r: Report = zero;
+        r.signer_count = seats;
+        r.present_count = seats;
+        r.report_count = seats;
+        r.bitmap = [0; 16];
+        r.bitmap_bytes = (n + 7) / 8;
+        for i in 0..seats {
+            let seat: usize = n - seats + i;
+            r.signers[i] = seat as u32;
+            r.present[i] = true;
+            r.reports[i] = 0;
+            r.bitmap[seat / 8] = r.bitmap[seat / 8] | mask(seat);
+        }
+        let bitmap: [u8; 16] = r.bitmap;
+        quorum(n, &prepare, &bitmap[0..r.bitmap_bytes], 96, &expected, &mut q);
+        timeout(n, &r, &expected, &mut t);
+    }
+    // Four seats exercise every spare-bit pattern. Ten seats also require a
+    // second bitmap byte, with a quorum independent of the timeout signers.
+    for b in 0usize..256 {
+        let bitmap: [u8; 1] = [b as u8];
+        quorum(4, &prepare, &bitmap, 96, &expected, &mut q);
+        quorum(4, &commit, &bitmap, 96, &expected, &mut q);
+    }
+    let first: [u8; 8] = [0, 127, 127, 63, 63, 63, 255, 127];
+    let second: [u8; 8] = [0, 0, 0, 2, 4, 0, 0, 0];
+    let widths: [usize; 8] = [0, 1, 2, 2, 2, 2, 2, 3];
+    for k in 0usize..8 {
+        let bitmap: [u8; 3] = [first[k], second[k], 0];
+        quorum(10, &commit, &bitmap[0..widths[k]], 96, &expected, &mut q);
+        let mut r: Report = zero;
+        r.signer_count = 7;
+        r.present_count = 7;
+        r.report_count = 7;
+        for i in 0usize..7 {
+            r.signers[i] = i as u32;
+            r.present[i] = true;
+            r.reports[i] = 0;
+        }
+        r.signers[6] = 9;
+        r.bitmap = [0; 16];
+        for i in 0usize..3 { r.bitmap[i] = bitmap[i]; }
+        r.bitmap_bytes = widths[k];
+        timeout(10, &r, &expected, &mut t);
+    }
+    let lengths: [usize; 5] = [0, 1, 95, 96, 97];
+    for k in 0usize..5 {
+        quorum(4, &commit, b"\x07", lengths[k], &expected, &mut q);
+        let mut r: Report = zero;
+        r.aggregate = lengths[k];
+        timeout(4, &r, &expected, &mut t);
+        let mut one: Report = zero;
+        one.high_aggregate = lengths[k];
+        timeout(4, &one, &expected, &mut t);
+        let mut two: Report = absent;
+        two.high_aggregate = lengths[k];
+        timeout(4, &two, &expected, &mut t);
+    }
+    // Surplus certificate fields with no reports, then independently missing
+    // fields and a Commit where the maximum report requires a Prepare.
+    for k in 0usize..2 {
+        let mut extra: Report = absent;
+        extra.bitmap[0] = 7;
+        extra.bitmap_bytes = 1;
+        extra.high_aggregate = 96 * k;
+        timeout(4, &extra, &expected, &mut t);
+    }
+    let mut missing: Report = zero;
+    missing.attached = false;
+    timeout(4, &missing, &expected, &mut t);
+    missing = zero;
+    missing.bitmap_bytes = 0;
+    timeout(4, &missing, &expected, &mut t);
+    let mut wrong: Report = zero;
+    wrong.high.commit = true;
+    timeout(4, &wrong, &expected, &mut t);
+    orders(&absent, &expected, &mut t);
+    views(&absent, &expected, &mut t);
+    report(b"sumeragi::qc_shape", &q);
+    report(b"sumeragi::timeout_shape", &t);
+}
+
+// Every ordering, duplicate position and position outside the roster, then
+// every combination of three list lengths.
+fn orders(absent: &Report, expected: &[u8; 80], t: &mut Tally) uses io, alloc {
+    let seats: [u32; 6] = [0, 1, 2, 3, 4, 4294967295];
+    for a in 0usize..6 {
+        for b in 0usize..6 {
+            for c in 0usize..6 {
+                let mut r: Report = absent;
+                r.signers[0] = seats[a];
+                r.signers[1] = seats[b];
+                r.signers[2] = seats[c];
+                timeout(4, &r, &expected, &mut t);
+            }
+        }
+    }
+    for n in 0usize..5 {
+        for m in 0usize..5 {
+            for k in 0usize..5 {
+                let mut r: Report = absent;
+                for i in 0usize..4 {
+                    r.signers[i] = i as u32;
+                    r.reports[i] = 0;
+                }
+                r.signer_count = n;
+                r.present_count = m;
+                r.report_count = k;
+                timeout(4, &r, &expected, &mut t);
+            }
+        }
+    }
+}
+
+// Cross every presence mask with missing, stale, exact and future
+// certificates. Move the largest view through each seat, with a tied maximum.
+fn views(absent: &Report, expected: &[u8; 80], t: &mut Tally) uses io, alloc {
+    let last: u64 = 18446744073709551615;
+    let reports: [u64; 12] = [0, 7, last, 7, last, 0, last, 0, 7, 7, 0, 7];
+    let own: [u64; 4] = [0, 7, last - 1, last];
+    let supplied: [u64; 3] = [0, 7, last];
+    for k in 0usize..4 {
+        for bits in 0usize..8 {
+            for v in 0usize..4 {
+                let mut r: Report = absent;
+                for i in 0usize..3 {
+                    r.reports[i] = reports[3 * k + i];
+                    r.present[i] = (bits as u8 & mask(i)) != 0;
+                }
+                r.view = own[v];
+                timeout(4, &r, &expected, &mut t);
+                for s in 0usize..3 {
+                    let mut attached: Report = r;
+                    attached.attached = true;
+                    attached.high.view = supplied[s];
+                    attached.bitmap[0] = 7;
+                    attached.bitmap_bytes = 1;
+                    attached.high_aggregate = 96;
+                    timeout(4, &attached, &expected, &mut t);
+                }
+            }
+        }
+    }
+}
+
+// Every field of these fixtures is shorter than 128 bytes. Compact lengths use
+// one byte, whereas the bitmap count uses a fixed little-endian word.
+fn field(out: &mut Vec<u8>, nested: usize, data: &[u8]) uses alloc {
+    assert data.len() + nested <= 128;
+    for i in 0..nested { trial::fill(&mut out, 1, (data.len() + nested - 1 - i) as u8); }
+    trial::append(&mut out, &data);
+}
+
+fn little(value: u64) -> [u8; 8] {
+    let mut out: [u8; 8] = [0; 8];
+    let mut rest: u64 = value;
+    for i in 0usize..8 {
+        out[i] = (rest % 256) as u8;
+        rest = rest / 256;
+    }
+    return out;
+}
+
+fn decoded(data: &[u8], end: usize, want: bool, tag: usize, bytes: usize, t: &mut Tally) uses io {
+    let mut good: bool = false;
+    match qc_wire::decode(&data, 3, end) {
+        Some(c) => {
+            let block: [u8; 32] = [5; 32];
+            let outcome: [u8; 32] = [6; 32];
+            let signature: [u8; 96] = [8; 96];
+            let one: [u8; 32] = [1; 32];
+            let three: [u8; 32] = [3; 32];
+            let mut stored: [u8; 4] = [0; 4];
+            for i in 0usize..4 { if i < bytes { stored[i] = 7; } }
+            let mut found: usize = 1;
+            match c.subject.kind {
+                VoteKind::Prepare => { found = 0; }
+                VoteKind::Commit => {}
+            }
+            good = want && found == tag && c.subject.context.instance == one && c.subject.context.epoch == 2
+                && c.subject.context.epoch_context == three && c.subject.context.height == 4
+                && c.subject.view == 18446744073709551615 && c.block_hash == block && c.execution_result == outcome
+                && c.bitmap == stored && c.bitmap_bytes == bytes && c.signature == signature;
+        }
+        None => { good = !want; }
+    }
+    count(good, want, b"qc_wire::decode", &mut t);
+}
+
+fn certificates() uses io, alloc {
+    let mut t: Tally = Tally { total: 0, accepted: 0 };
+    let one: [u8; 32] = [1; 32];
+    let three: [u8; 32] = [3; 32];
+    let five: [u8; 32] = [5; 32];
+    let six: [u8; 32] = [6; 32];
+    let eight: [u8; 96] = [8; 96];
+    for tag in 0usize..3 {
+        for bytes in 0usize..6 {
+            let mut epoch: Vec<u8> = vec_new();
+            let two: [u8; 8] = little(2);
+            field(&mut epoch, 1, &two);
+            field(&mut epoch, 2, &three);
+            let mut bitmap: Vec<u8> = vec_new();
+            let size: [u8; 8] = little(bytes as u64);
+            trial::append(&mut bitmap, &size);
+            trial::fill(&mut bitmap, bytes, 7);
+            let mut data: Vec<u8> = vec_new();
+            trial::fill(&mut data, 3, 0xee);
+            let choice: [u8; 4] = [tag as u8, 0, 0, 0];
+            field(&mut data, 1, &choice);
+            field(&mut data, 2, &one);
+            field(&mut data, 1, &epoch);
+            let four: [u8; 8] = little(4);
+            field(&mut data, 1, &four);
+            let last: [u8; 8] = [255; 8];
+            field(&mut data, 1, &last);
+            field(&mut data, 2, &five);
+            field(&mut data, 2, &six);
+            field(&mut data, 2, &bitmap);
+            field(&mut data, 2, &eight);
+            let end: usize = data.len();
+            trial::fill(&mut data, 1, 0x99);
+            let want: bool = tag < 2 && bytes >= 1 && bytes <= 4;
+            decoded(&data, end, want, tag, bytes, &mut t);
+            if want {
+                // Leave both compact lengths and the actual bitmap intact.
+                let at: usize = end - 98 - bitmap.len();
+                assert trial::same(&data[at..end - 98], &bitmap);
+                for k in 0usize..7 {
+                    let mut declared: u64 = k as u64;
+                    if k == 6 { declared = 18446744073709551615; }
+                    if declared != bytes as u64 {
+                        let other: [u8; 8] = little(declared);
+                        for i in 0usize..8 { data[at + i] = other[i]; }
+                        decoded(&data, end, false, tag, bytes, &mut t);
+                    }
+                }
+                for i in 0usize..8 { data[at + i] = size[i]; }
+            }
+            if tag == 0 && bytes == 1 {
+                for stop in 0..end + 3 {
+                    if stop != end { decoded(&data, stop, false, tag, bytes, &mut t); }
+                }
+                let places: [usize; 5] = [3, 8, 9, end - 98, end - 97];
+                for k in 0usize..5 {
+                    data[places[k]] = data[places[k]] ^ 1;
+                    decoded(&data, end, false, tag, bytes, &mut t);
+                    data[places[k]] = data[places[k]] ^ 1;
+                }
+            }
+        }
+    }
+    assert t.total == 354;
+    report(b"qc_wire::decode", &t);
+}
+
+fn body(data: &[u8], start: usize, end: usize, height: u64, digest: &[u8; 32], want: bool, last: usize, t: &mut Tally) uses io {
+    let mut good: bool = false;
+    match epoch_boundary::authenticated_body(&data, Span { start: start, end: end }, height, &digest) {
+        Some(found) => { good = want && found.start == 266 && found.end == last; }
+        None => { good = !want; }
+    }
+    count(good, want, b"epoch_boundary::authenticated_body", &mut t);
+}
+
+fn boundary(input: &[u8], row: &trial::Row, t: &mut Tally) uses io, alloc {
+    assert row.count == 4;
+    let valid: bool = trial::same(&input[row.start[0]..row.stop[0]], b"1");
+    assert valid || trial::same(&input[row.start[0]..row.stop[0]], b"0");
+    let height: u64 = trial::number(&input[row.start[1]..row.stop[1]]);
+    let digest: [u8; 32] = trial::decode32(&input[row.start[2]..row.stop[2]]);
+    let mut data: Vec<u8> = vec_new();
+    trial::fill(&mut data, 5, 255);
+    trial::decode(&input[row.start[3]..row.stop[3]], &mut data);
+    let end: usize = data.len();
+    trial::fill(&mut data, 7, 255);
+    body(&data, 5, end, height, &digest, valid, end, &mut t);
+    if valid {
+        body(&data, end, 5, height, &digest, false, end, &mut t);
+        body(&data, 5, 265, height, &digest, false, end, &mut t);
+        body(&data, 5, data.len() + 1, height, &digest, false, end, &mut t);
+        body(&data, 18446744073709551615, end, height, &digest, false, end, &mut t);
+        body(&data, 5, 18446744073709551615, height, &digest, false, end, &mut t);
+    }
+}
+
+// Return whether the row holds a digest for an accepted frame.
+fn vote(input: &[u8], row: &trial::Row, done: usize) -> bool uses io, alloc {
+    assert row.count == 2;
+    let some: bool = !trial::same(&input[row.start[0]..row.stop[0]], b"-");
+    let mut data: Vec<u8> = vec_new();
+    trial::decode(&input[row.start[1]..row.stop[1]], &mut data);
+    let end: usize = data.len();
+    trial::fill(&mut data, 3, 0xfe);
+    let mut good: bool = false;
+    match qc_wire::decode_frame(&data, end) {
+        Some(c) => {
+            if some {
+                let digest: [u8; 32] = qc_wire::vote_digest(&c);
+                good = trial::shows(&input[row.start[0]..row.stop[0]], &digest);
+            }
+        }
+        None => { good = !some; }
+    }
+    trial::agree(good, b"qc_wire::vote_digest", done);
+    return some;
+}
+
+pub fn run() uses io, alloc {
+    bitmaps();
+    rosters();
+    shapes();
+    certificates();
+    let mut input: Vec<u8> = vec_new();
+    trial::read_all(&mut input);
+    let mut t: Tally = Tally { total: 0, accepted: 0 };
+    let mut accepted: usize = 0;
+    let mut rejected: usize = 0;
+    let mut rows: usize = 0;
+    let mut at: usize = 0;
+    while at < input.len()
+        decreases input.len() - at
+    {
+        let stop: usize = trial::find(&input, at, input.len(), 10);
+        let row: trial::Row = trial::row(&input, at, stop);
+        // The first 25 rows are outer transcripts. Vote frames follow.
+        if rows < 25 {
+            boundary(&input, &row, &mut t);
+            if rows == 24 {
+                assert t.total == 55;
+                report(b"epoch_boundary::authenticated_body", &t);
+            }
+        } else {
+            let some: bool = vote(&input, &row, rows - 25);
+            if some { accepted += 1; } else { rejected += 1; }
+        }
+        rows += 1;
+        at = stop + 1;
+    }
+    assert accepted == 24 && rejected == 10;
+    print_str("Matched 24 vote digests and rejected 10 malformed frames\n");
+}

@@ -1,0 +1,84 @@
+// The kinds of values that the generated functions pass around, and the two
+// definitions of their programs: struct Pair with two boxes, and enum Parcel
+// with the variants Zero, One(box) and Two(box, byte, box).
+use gen_core::Program;
+use gen_values::array_of;
+use gen_values::held;
+use gen_values::nothing;
+use gen_values::small;
+use gen_values::some;
+use gen_values::some_held;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::array;
+use gen_types::boxed;
+use gen_types::maybe;
+
+pub const PAIR: u64 = 0;
+pub const PARCEL: u64 = 1;
+
+pub const K_BYTE: u64 = 0;
+pub const K_FLAG: u64 = 1;
+pub const K_SIZE: u64 = 2;
+pub const K_ROW: u64 = 3;     // two optional bytes
+pub const K_CELL: u64 = 4;
+pub const K_OPT: u64 = 5;
+pub const K_PAIR: u64 = 6;
+pub const K_PARCEL: u64 = 7;
+pub const K_CELLS: u64 = 8;   // two optional boxes
+
+// Whether a value of the kind is copied, not moved.
+pub fn plain(k: u64) -> bool { k < K_CELL }
+
+pub fn type_of(k: u64) -> u64 {
+    if k == K_BYTE { return BYTE; }
+    if k == K_FLAG { return BOOL; }
+    if k == K_SIZE { return SIZE; }
+    if k == K_ROW { return array(maybe(BYTE),2); }
+    let cell = boxed(BYTE);
+    if k == K_CELL { return cell; }
+    if k == K_OPT { return maybe(cell); }
+    if k == K_PAIR { return gen_types::record_type(PAIR); }
+    if k == K_PARCEL { return gen_types::enum_type(PARCEL); }
+    array(maybe(cell),2)
+}
+
+pub fn definitions(q: &mut Program) uses alloc {
+    let cell = boxed(BYTE);
+    let fields = [cell,cell];
+    gen_core::define_struct(&mut q,b"Pair",b"lr",&fields);
+    let counts = [0usize,1usize,3usize];
+    let parts = [cell,cell,BYTE,cell];
+    gen_core::define_enum(&mut q,b"Parcel",b"Zero One Two ",&counts,&parts);
+}
+
+fn maybe_held(out: &mut Vec<u64>, on: bool, n: u64) uses alloc { if on { some_held(&mut out,n); } else { nothing(&mut out); } }
+
+// A value for row r whose boxes start at n.
+pub fn value(out: &mut Vec<u64>, k: u64, r: usize, n: u64) uses alloc {
+    if k == K_BYTE { small(&mut out,(r%6) as u64); }
+    if k == K_FLAG { gen_values::truth(&mut out,r%2 == 1); }
+    if k == K_SIZE { gen_values::size(&mut out,(r/2%2) as u64); }
+    if k == K_ROW {
+        array_of(&mut out,2);
+        some(&mut out);
+        small(&mut out,n);
+        if r%4 == 3 { nothing(&mut out); } else { some(&mut out); small(&mut out,n+1); }
+    }
+    if k == K_CELL { held(&mut out,n); }
+    if k == K_OPT { maybe_held(&mut out,r%3 != 2,n); }
+    if k == K_PAIR { gen_values::struct_of(&mut out,PAIR,2); held(&mut out,n); held(&mut out,n+1); }
+    if k == K_PARCEL {
+        let how = (r+(n as usize))%3;
+        if how == 0 {
+            gen_values::variant_of(&mut out,PARCEL,2,3);
+            held(&mut out,n);
+            small(&mut out,5);
+            held(&mut out,n+1);
+        }
+        if how == 1 { gen_values::variant_of(&mut out,PARCEL,1,1); held(&mut out,n); }
+        if how == 2 { gen_values::variant_of(&mut out,PARCEL,0,0); }
+    }
+    if k == K_CELLS { array_of(&mut out,2); some_held(&mut out,n); maybe_held(&mut out,r%4 != 3,n+1); }
+}

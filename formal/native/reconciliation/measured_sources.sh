@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The archived reports describe observers built with a Rust compiler. A
 # fresh run links the Makoto driver to the same pinned kernel object and
-# must reproduce the transcript behind the archived report. It writes a
-# short record of that run. The archived report itself never changes.
+# must reproduce the transcript behind the archived report. The capture
+# transcript also holds Rust layout and capacity numbers, which the driver
+# reads without a claim. A fresh run writes a short record. The archived
+# report itself never changes.
 # Compiler arguments come from the local Makoto model. Read one argument
 # per line and pass the resulting array directly, without shell expansion.
 set -euo pipefail

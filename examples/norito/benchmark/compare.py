@@ -9,10 +9,10 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from strict_scalar import (SANITIZE, SEED, SELFHOST, bind, bind_observe, compile_objects,
+from strict_scalar import (SANITIZE, SEED, TOOLCHAIN, bind, bind_observe, compile_objects,
                            driver_source, kernel_body, run, run_driver)
 
-CATALOG = SELFHOST / "norito-pinned"
+CATALOG = TOOLCHAIN / "norito-pinned"
 FRAME_HASH = "6f27af3536607abd8d4e94a00733c84d41563b05515128ec086627554443f87b"
 MODULES = ["crc_workload", "dense_kernel", "dense_reference", "entry", "read_entry"]
 LIBRARIES = {"frame": "norito", "payload": "norito", "simdutf8": "simdutf8"}

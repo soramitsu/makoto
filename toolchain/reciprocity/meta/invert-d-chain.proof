@@ -1,0 +1,57 @@
+; No decoder or typing judgment is part of the allocation history.
+; The sentinel is the only initial row. It points inside the initial
+; arena and builds top on three top inputs.
+(def DzSeed (-> MsState Prop)
+  (fn S MsState
+    (And (McLive S McZero) (And (IaOnly S) (And (McOlder S (McRow S McZero))
+      (McSame KTop (McBuild (McRow S McZero) KTop KTop KTop)))))))
+(def DzChain McInv
+  (fn S MsState (Pi P McInv
+    (-> (Pi s MsState (-> (DzSeed s) (P s)))
+        (Pi s MsState u MsState (-> (P s) (McExtend s u) (P u))) (P S)))))
+(thm DzStart
+  (Pi S MsState (-> (DzSeed S) (DzChain S)))
+  (fn S MsState seed (DzSeed S) P McInv init (Pi s MsState (-> (DzSeed s) (P s)))
+      step (Pi s MsState u MsState (-> (P s) (McExtend s u) (P u)))
+    (init S seed)))
+(thm DzStep
+  (Pi S MsState U MsState (-> (DzChain S) (McExtend S U) (DzChain U)))
+  (fn S MsState U MsState chain (DzChain S) more (McExtend S U)
+      P McInv init (Pi s MsState (-> (DzSeed s) (P s)))
+      step (Pi s MsState u MsState (-> (P s) (McExtend s u) (P u)))
+    (step S U (chain P init step) more)))
+(def DzLive McInv (fn S MsState (And (McLive S McZero) (DzClosed S))))
+(thm DzSeedFacts
+  (Pi S MsState (-> (DzSeed S) (And (IaOnly S) (And (DzLive S) (McDecode DzBase S)))))
+  (fn S MsState seed (DzSeed S)
+    (let z (McLive S McZero) (let old (McOlder S (McRow S McZero))
+    (let top (McSame KTop (McBuild (McRow S McZero) KTop KTop KTop))
+    (let eq (fn x MsWord (McSame KTop (McView DzBase S (McRow S x))))
+    (let both (And (DzLive S) (McDecode DzBase S))
+    (let goal (And (IaOnly S) both)
+      (seed goal (fn live z rest (And (IaOnly S) (And old top))
+        (rest goal (fn only (IaOnly S) facts (And old top)
+          (facts goal (fn child old value top
+            (pair (IaOnly S) both only
+              (pair (DzLive S) (McDecode DzBase S)
+                (pair z (DzClosed S) live
+                  (fn x MsWord hit (McLive S x)
+                    (only x hit (fn j MsWord (McOlder S (McRow S j))) child)))
+                (pair (McSame KTop KTop) (Pi x MsWord (-> (McLive S x) (eq x)))
+                  (fn P (-> KT Prop) t (P KTop) t)
+                  (fn x MsWord hit (McLive S x) (only x hit eq value)))))))))))))))))))
+(thm DzLiveStep
+  (Pi S MsState U MsState (-> (DzLive S) (McExtend S U) (DzLive U)))
+  (fn S MsState U MsState facts (DzLive S) step (McExtend S U)
+    (facts (DzLive U)
+      (fn zero (McLive S McZero) closed (DzClosed S)
+        (pair (McLive U McZero) (DzClosed U)
+          (McKeep S U (McOld S U step) McZero zero) (DzGrow S U closed step))))))
+(thm DzLiveChain
+  (Pi S MsState (-> (DzChain S) (DzLive S)))
+  (fn S MsState chain (DzChain S)
+    (chain DzLive
+      (fn s MsState seed (DzSeed s)
+        (left (DzLive s) (McDecode DzBase s)
+          (right (IaOnly s) (And (DzLive s) (McDecode DzBase s)) (DzSeedFacts s seed))))
+      DzLiveStep)))

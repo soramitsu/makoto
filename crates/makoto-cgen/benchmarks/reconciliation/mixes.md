@@ -29,7 +29,7 @@ Supply a fresh output directory.
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 base=target/services-02/7f2d9dfc-batch/run
-out=target/services-02/7f2d9dfc-batch/mixes
+out=DIRECTORY   # the retained trials of these seven distributions
 python3 -B "$bench/mixes.py" "$base" --replay "$out"
 python3 -B "$bench/mixes_controls.py" "$base" "$out"
 sh "$bench/driver/study.sh" --references original "$base/kernel.c" new-mixes

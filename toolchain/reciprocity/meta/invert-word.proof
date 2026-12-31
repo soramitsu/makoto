@@ -1,0 +1,75 @@
+; A spelled word ends at the first delimiter or at the input limit.
+; Any two candidate ends bound each other, so the cursor returned by
+; the word reader is determined by the bytes and the starting position.
+(thm IwAhead
+  (Pi s ByteStream i BiI j BiI p (-> BiI Prop) (-> (BlInterval s i j p) (BiLe i j)))
+  (fn s ByteStream i BiI j BiI p (-> BiI Prop) run (BlInterval s i j p)
+    (run (fn k BiI (BiLe k j)) (BiSelf j)
+      (fn k BiI lt (BiLt k j) byte (p (s k)) next (BiLe (BiS k) j) (BlBefore k j lt)))))
+
+; An end cannot lie strictly inside a run of bytes failing its test.
+; At the input limit there would be no room for the longer run.
+(thm IwInside
+  (-> BiInj BiSep (Pi s ByteStream z BiI k BiI j BiI p (-> BiI Prop)
+    (-> (BiNat z) (BlEnd s z k p) (BiLt k j) (BiLe j z) (Not (p (s k))) False)))
+  (fn inj BiInj sep BiSep s ByteStream z BiI k BiI j BiI p (-> BiI Prop)
+      nat (BiNat z) end (BlEnd s z k p) lt (BiLt k j) bound (BiLe j z) no (Not (p (s k)))
+    (end False
+      (BiDifferent inj sep k z nat (BiTrans (BiS k) j z lt bound))
+      (fn stop (And (BiLt k z) (p (s k))) (no (right (BiLt k z) (p (s k)) stop))))))
+
+; Walk the run while its cursor has not passed the end at b.
+(thm IwReach
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI b BiI p (-> BiI Prop)
+    (-> (BiNat z) (BlInterval s i j (fn v BiI (Not (p v)))) (BiLe j z)
+        (BlEnd s z b p) (BiLe i b) (BiLe j b))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI b BiI p (-> BiI Prop)
+      nat (BiNat z) run (BlInterval s i j (fn v BiI (Not (p v)))) bound (BiLe j z)
+      end (BlEnd s z b p)
+    (run (fn k BiI (-> (BiLe k b) (BiLe j b)))
+      (fn le (BiLe j b) le)
+      (fn k BiI lt (BiLt k j) no (Not (p (s k))) next (-> (BiLe (BiS k) b) (BiLe j b))
+          le (BiLe k b)
+        (RwSplit k b le (BiLe j b)
+          (fn eq (BiEq k b)
+            (IwInside inj sep s z k j p nat
+              (BiSym k b eq (fn m BiI (BlEnd s z m p)) end) lt bound no (BiLe j b)))
+          next)))))
+(thm IwEqual
+  (-> BiInj BiSep (Pi i BiI j BiI
+    (-> (BiNat i) (BiLe i j) (BiLe j i) (BiEq i j))))
+  (fn inj BiInj sep BiSep i BiI j BiI nat (BiNat i) up (BiLe i j) down (BiLe j i)
+    (RwSplit i j up (BiEq i j) (fn eq (BiEq i j) eq)
+      (fn lt (BiLt i j)
+        (BiStrict inj sep i nat (BiTrans (BiS i) j i lt down) (BiEq i j))))))
+
+; The word reader also bounds the byte values. Only its exclusion of
+; delimiters is needed to compare the two ends.
+(def IwPlain (-> BiI Prop) (fn v BiI (Not (BlDelimiter v))))
+(thm IwBytes
+  (Pi s ByteStream z BiI i BiI a BiI b BiI
+    (-> (BlWord s z i a b) (BlInterval s a b IwPlain)))
+  (fn s ByteStream z BiI i BiI a BiI b BiI word (BlWord s z i a b)
+      R (-> BiI Prop) done (R b)
+      step (Pi k BiI (-> (BiLt k b) (IwPlain (s k)) (R (BiS k)) (R k)))
+    (BlWordChars s z i a b word R done
+      (fn k BiI lt (BiLt k b) byte (BlChar (s k))
+        (step k lt (left (IwPlain (s k)) (BiLe (s k) BlTilde) byte))))))
+(thm IwEnd
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI b BiI
+    (-> (BiNat i) (BiNat z)
+        (BlInterval s i j (fn v BiI (Not (BlDelimiter v))))
+        (BlEnd s z j BlDelimiter) (BlWord s z i i b) (BiEq j b))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI b BiI
+      first (BiNat i) nat (BiNat z) run (BlInterval s i j IwPlain)
+      end (BlEnd s z j BlDelimiter) word (BlWord s z i i b)
+    (let stop (BlEnd s z b BlDelimiter) (let spell (BlSpelling s i BiZ b)
+    (let token (right (BlSkipped s z i i) (BlToken s z i b) (BlWordSound s z i i b word))
+    (let before (left (BiLt i b) (And spell stop) token)
+    (let last (right spell stop (right (BiLt i b) (And spell stop) token))
+    (let ahead (IwAhead s i j IwPlain run)
+      (IwEqual inj sep j b (BiTrans BiZ i j first ahead)
+        (IwReach inj sep s z i j b BlDelimiter nat run
+          (BlEndBound s z j BlDelimiter end) last (BlBefore i b before))
+        (IwReach inj sep s z i b j BlDelimiter nat (IwBytes s z i i b word)
+          (BlEndBound s z b BlDelimiter last) end ahead))))))))))

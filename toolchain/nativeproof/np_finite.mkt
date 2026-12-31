@@ -1,0 +1,529 @@
+// The values of an integer in a small interval, each as a goal of its own.
+// Both sides outside of the interval stay goals too.
+use np_cases::children;
+use np_compute::Rules;
+use np_compute::compute;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_DECIDE;
+use np_term::F_POW2;
+use np_term::F_SOME;
+use np_term::F_TOBOOL;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::new_goals;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::num;
+use ob_term::push;
+use ob_term::var;
+
+fn is_spec(a: u64, t: &Terms) -> bool { np_frame_parts::is_spec(a,&t) }
+
+// ---- One variable in a word operation ---------------------------------------------------------------
+
+struct Range { good: bool, id: u64, end: i128 }
+fn no_range() -> Range { Range { good: false, id: 0, end: 0 } }
+
+// The largest numeral from 2 to 64 in the claim, and the only variable of
+// the last word operation.
+fn word_range(g: &Goal, t: &Terms) -> Range uses alloc {
+    let ints = outer_of(&g,&t,INT_C);
+    let mut room = 12000usize;
+    let mut end = 0i128;
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return no_range(); }
+        room -= 1;
+        let n = int_value(&t,a);
+        if n.good && n.v >= 2 && n.v <= 64 && n.v > end { end = n.v; }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    if end == 0 { return no_range(); }
+    append(&mut todo,&g.hyps);
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return no_range(); }
+        room -= 1;
+        let f = applies(&t,a,4);
+        if f == F_BAND || f == F_BOR || f == F_BXOR {
+            let mut vars: Vec<u64> = vec_new();
+            let mut inside: Vec<u64> = vec_new();
+            push(&mut inside,arg(&t,a,3));
+            push(&mut inside,arg(&t,a,4));
+            while inside.len() > 0 {
+                let x = pop(&mut inside);
+                if room == 0 { return no_range(); }
+                room -= 1;
+                if kind(&t,x) == VAR { if !contains(&vars,arg(&t,x,0)) { push(&mut vars,arg(&t,x,0)); } }
+                let parts = children(x,&t);
+                append(&mut inside,&parts);
+            }
+            if vars.len() == 1 { if get(&ints,vars[0]) != 0 { return Range { good: true, id: vars[0], end: end }; } }
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    no_range()
+}
+
+// ---- A multiple as an exponent ----------------------------------------------------------------------
+
+// `x` is `step` times `index`, and at most `max`. x is 0 without such a goal.
+pub struct Stride { pub x: u64, pub index: u64, pub step: i128, pub max: i128 }
+fn no_stride() -> Stride { Stride { x: 0, index: 0, step: 0, max: 0 } }
+
+fn integer(a: u64, ints: &Table, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    if kind(&t,a) == INT { return true; }
+    if kind(&t,a) == VAR { return get(&ints,arg(&t,a,0)) != 0; }
+    if !is_op(&t,a,ADD) && !is_op(&t,a,SUB) { return false; }
+    if !integer(left(&t,a),&ints,&mut room,&t) { return false; }
+    integer(right(&t,a),&ints,&mut room,&t)
+}
+
+// The variable of the first shift, or 0. A bound given by a function can use
+// a shift that the program computed before.
+fn exponent(g: &Goal, t: &Terms) -> u64 uses alloc {
+    let mut wide = false;
+    if is_spec(g.claim,&t) { for i in 0usize..g.hyps.len() { if kind(&t,g.hyps[i]) == APP { if arg(&t,g.hyps[i],0) == arg(&t,g.claim,0) { wide = true; } } } }
+    if is_op(&t,g.claim,LT) { if is_spec(right(&t,g.claim),&t) { wide = true; } }
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    if wide { append(&mut todo,&g.hyps); }
+    let mut room = 8192usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return 0; }
+        room -= 1;
+        if applies(&t,a,1) == F_POW2 { if kind(&t,arg(&t,a,1)) == VAR { return arg(&t,a,1); } }
+        if kind(&t,a) == INFIX { push(&mut todo,left(&t,a)); push(&mut todo,right(&t,a)); }
+    }
+    0
+}
+
+pub fn stride_of(g: &Goal, t: &Terms) -> Stride uses alloc {
+    if binder_count(&g) > 4096 || g.hyps.len() > 384 { return no_stride(); }
+    let x = exponent(&g,&t);
+    if x == 0 { return no_stride(); }
+    let ints = outer_of(&g,&t,INT_C);
+    if get(&ints,arg(&t,x,0)) == 0 { return no_stride(); }
+    let mut out = Stride { x: x, index: 0, step: 0, max: -1 };
+    let mut pending = np_goal::duplicate(&g.hyps);
+    let mut room = 1024usize;
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        if room == 0 { return no_stride(); }
+        room -= 1;
+        if is_op(&t,a,AND) { push(&mut pending,left(&t,a)); push(&mut pending,right(&t,a)); continue; }
+        if is_op(&t,a,LE) {
+            let n = int_value(&t,right(&t,a));
+            if left(&t,a) == x && n.good && n.v >= 0 && n.v <= 127 && (out.max < 0 || n.v < out.max) { out.max = n.v; }
+        }
+        if !is_op(&t,a,EQ) { continue; }
+        for side in 1usize..3 {
+            let b = arg(&t,a,3-side);
+            if arg(&t,a,side) != x || !is_op(&t,b,MUL) { continue; }
+            for place in 1usize..3 {
+                let s = int_value(&t,arg(&t,b,3-place));
+                let mut most = 32usize;
+                if s.good && s.v >= 2 && s.v <= 64 && integer(arg(&t,b,place),&ints,&mut most,&t) { out.step = s.v; out.index = arg(&t,b,place); }
+            }
+        }
+    }
+    if out.index == 0 || out.max < 0 { return no_stride(); }
+    if np_num::div(out.max,out.step).v > 12 { return no_stride(); }
+    out
+}
+
+// A sum of integer variables by their identities, each factor in two words.
+struct Linear { ids: Vec<u64>, factors: Vec<u64>, constant: i128 }
+
+fn add_variable(p: &mut Linear, id: u64, w: i128) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < p.ids.len() && p.ids[i] < id { i += 1; }
+    let mut known = false;
+    if i < p.ids.len() { known = p.ids[i] == id; }
+    if !known {
+        if w == 0 { return true; }
+        push(&mut p.ids,0);
+        push(&mut p.factors,0);
+        push(&mut p.factors,0);
+        let mut j = p.ids.len()-1;
+        while j > i {
+            p.ids[j] = p.ids[j-1];
+            p.factors[2*j] = p.factors[2*j-2];
+            p.factors[2*j+1] = p.factors[2*j-1];
+            j -= 1;
+        }
+        p.ids[i] = id;
+        p.factors[2*i] = np_num::low(w);
+        p.factors[2*i+1] = np_num::high(w);
+        return true;
+    }
+    let v = np_num::add(np_num::join(p.factors[2*i],p.factors[2*i+1]),w);
+    if !v.good { return false; }
+    p.factors[2*i] = np_num::low(v.v);
+    p.factors[2*i+1] = np_num::high(v.v);
+    if v.v != 0 { return true; }
+    let mut j = i;
+    while j+1 < p.ids.len() {
+        p.ids[j] = p.ids[j+1];
+        p.factors[2*j] = p.factors[2*j+2];
+        p.factors[2*j+1] = p.factors[2*j+3];
+        j += 1;
+    }
+    let a = pop(&mut p.ids);
+    let b = pop(&mut p.factors);
+    let c = pop(&mut p.factors);
+    true
+}
+
+fn linear(a: u64, ints: &Table, w: i128, p: &mut Linear, room: &mut usize, t: &Terms) -> bool uses alloc {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR { if get(&ints,arg(&t,a,0)) == 0 { return false; } return add_variable(&mut p,arg(&t,a,0),w); }
+    if k == INT {
+        let n = int_value(&t,a);
+        if !n.good { return false; }
+        let m = np_num::mul(n.v,w);
+        if !m.good { return false; }
+        let c = np_num::add(p.constant,m.v);
+        if c.good { p.constant = c.v; }
+        return c.good;
+    }
+    let minus = np_num::neg(w);
+    if k == NEG { if !minus.good { return false; } return linear(arg(&t,a,0),&ints,minus.v,&mut p,&mut room,&t); }
+    if !is_op(&t,a,ADD) && !is_op(&t,a,SUB) { return false; }
+    if !linear(left(&t,a),&ints,w,&mut p,&mut room,&t) { return false; }
+    if is_op(&t,a,ADD) { return linear(right(&t,a),&ints,w,&mut p,&mut room,&t); }
+    if !minus.good { return false; }
+    linear(right(&t,a),&ints,minus.v,&mut p,&mut room,&t)
+}
+fn same_variables(p: &Linear, q: &Linear) -> bool {
+    if p.ids.len() != q.ids.len() { return false; }
+    for i in 0usize..p.ids.len() { if p.ids[i] != q.ids[i] || p.factors[2*i] != q.factors[2*i] || p.factors[2*i+1] != q.factors[2*i+1] { return false; } }
+    true
+}
+
+// Replace the terms with the variables of the index by their value in this
+// case. 0 at a limit.
+fn placed(a: u64, ints: &Table, base: &Linear, value: i128, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR || k == NEG || is_op(&t,a,ADD) || is_op(&t,a,SUB) {
+        let mut own = Linear { ids: vec_new(), factors: vec_new(), constant: 0 };
+        let mut most = 64usize;
+        if linear(a,&ints,1,&mut own,&mut most,&t) && same_variables(&own,&base) {
+            let d = np_num::sub(own.constant,base.constant);
+            if d.good {
+                let n = np_num::add(d.v,value);
+                if n.good { return lit(n.v,&mut t); }
+            }
+        }
+    }
+    let mut from = 0usize;
+    let mut end = 0usize;
+    if k == APP || k == INFIX { from = 1; end = count(&t,a); }
+    if k == ITE || k == CITE { from = choice(k); end = from+3; }
+    if k == NEG || k == BNOT || k == NOT || k == PROJ { end = 1; }
+    if from == end { return a; }
+    let mut xs = np_term::operands(&t,a);
+    for i in from..end {
+        let x = placed(xs[i],&ints,&base,value,&mut room,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    mk(k,&xs,&mut t)
+}
+pub fn specialize(g: &mut Goal, index: u64, value: i128, t: &mut Terms) -> bool uses alloc {
+    let ints = outer_of(&g,&t,INT_C);
+    let mut base = Linear { ids: vec_new(), factors: vec_new(), constant: 0 };
+    let mut most = 64usize;
+    if !linear(index,&ints,1,&mut base,&mut most,&t) || base.ids.len() == 0 { return true; }
+    let mut room = 8192usize;
+    let claim = placed(g.claim,&ints,&base,value,&mut room,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: fixed stride arithmetic",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let h = placed(g.hyps[i],&ints,&base,value,&mut room,&mut t);
+        if h == 0 { return fail(&mut g,b"native proof limit: fixed stride arithmetic",&mut t); }
+        g.hyps[i] = h;
+    }
+    true
+}
+
+// ---- An argument of calls with an optional result ---------------------------------------------------
+
+// The integer variables that calls in the cases of a premise have as an
+// argument. False at a limit.
+fn referenced(g: &Goal, ints: &Table, out: &mut Vec<u64>, room: &mut usize, t: &Terms) -> bool uses alloc {
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if kind(&t,h) != MATCH { continue; }
+        let mut todo: Vec<u64> = vec_new();
+        let mut j = 2usize;
+        while j < count(&t,h) { push(&mut todo,arg(&t,h,j)); j += 2; }
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if room == 0 { return false; }
+            room -= 1;
+            if is_spec(a,&t) {
+                for k in 1usize..count(&t,a) {
+                    let x = arg(&t,a,k);
+                    if kind(&t,x) != VAR { continue; }
+                    if get(&ints,arg(&t,x,0)) != 0 && !contains(&out,arg(&t,x,0)) { push(&mut out,arg(&t,x,0)); }
+                }
+            }
+            let parts = children(a,&t);
+            append(&mut todo,&parts);
+        }
+    }
+    true
+}
+
+// Bounds of one variable: a flag and two words for each side.
+struct Bound { good: bool, some_low: bool, low: i128, some_high: bool, high: i128 }
+
+// The comparisons with numerals in the premises. `good` is false for a
+// number without room and at a limit.
+fn bounds_of(g: &Goal, id: u64, from: usize, ids: &[u64], t: &Terms) -> Bound uses alloc {
+    let mut out = Bound { good: false, some_low: false, low: 0, some_high: false, high: 0 };
+    let mut room = from;
+    let mut todo = np_goal::duplicate(&g.hyps);
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return out; }
+        room -= 1;
+        if is_op(&t,a,AND) { push(&mut todo,left(&t,a)); push(&mut todo,right(&t,a)); continue; }
+        if is_op(&t,a,EQ) {
+            for side in 1usize..3 {
+                let x = arg(&t,a,3-side);
+                let f = applies(&t,x,1);
+                if kind(&t,arg(&t,a,side)) == BTRUE && (f == F_DECIDE || f == F_TOBOOL) { push(&mut todo,arg(&t,x,1)); }
+            }
+        }
+        let strict = is_op(&t,a,LT) || is_op(&t,a,GT);
+        let above = is_op(&t,a,GE) || is_op(&t,a,GT);
+        if !strict && !above && !is_op(&t,a,LE) { continue; }
+        let l = if above { right(&t,a) } else { left(&t,a) };
+        let r = if above { left(&t,a) } else { right(&t,a) };
+        let step = if strict { 1i128 } else { 0i128 };
+        if kind(&t,l) == VAR && kind(&t,r) == INT {
+            if !contains(&ids,arg(&t,l,0)) { continue; }
+            let n = int_value(&t,r);
+            if !n.good { return out; }
+            let v = np_num::sub(n.v,step);
+            if !v.good { return out; }
+            if arg(&t,l,0) == id && (!out.some_high || v.v < out.high) { out.some_high = true; out.high = v.v; }
+        } else if kind(&t,l) == INT && kind(&t,r) == VAR {
+            if !contains(&ids,arg(&t,r,0)) { continue; }
+            let n = int_value(&t,l);
+            if !n.good { return out; }
+            let v = np_num::add(n.v,step);
+            if !v.good { return out; }
+            if arg(&t,r,0) == id && (!out.some_low || v.v > out.low) { out.some_low = true; out.low = v.v; }
+        }
+    }
+    out.good = true;
+    out
+}
+
+// The first such variable with two to sixteen values between its bounds.
+pub struct Span { pub good: bool, pub id: u64, pub low: i128, pub high: i128 }
+pub fn argument_of(g: &Goal, t: &Terms) -> Span uses alloc {
+    let mut out = Span { good: false, id: 0, low: 0, high: 0 };
+    let ints = outer_of(&g,&t,INT_C);
+    let mut ids: Vec<u64> = vec_new();
+    let mut room = 4096usize;
+    if !referenced(&g,&ints,&mut ids,&mut room,&t) { return out; }
+    np_map::sort(&mut ids);
+    for i in 0usize..ids.len() {
+        let b = bounds_of(&g,ids[i],room,&ids,&t);
+        if !b.good { return out; }
+        if !b.some_low || !b.some_high { continue; }
+        let width = np_num::sub(b.high,b.low);
+        if !width.good || width.v < 1 || width.v > 15 { continue; }
+        out.good = true;
+        out.id = ids[i];
+        out.low = b.low;
+        out.high = b.high;
+        return out;
+    }
+    out
+}
+
+fn add_calls(r: &Rules, g: &Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > 128 || binder_count(&g) > 256 || !is_op(&t,g.claim,EQ) { return false; }
+    let mut matched = false;
+    for i in 0usize..g.hyps.len() { if kind(&t,g.hyps[i]) == MATCH { matched = true; } }
+    if !matched { return false; }
+    let mut own = copy_goal(&g);
+    np_guards::simplify(&mut own,&mut t);
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut own,&none,&mut t) { return false; }
+    if !np_context::simplify(&mut own,&mut t) { return false; }
+    if own.hyps.len() > 128 || binder_count(&own) > 256 || !is_op(&t,own.claim,EQ) { return false; }
+    if applies(&t,left(&t,own.claim),1) != F_SOME && applies(&t,right(&t,own.claim),1) != F_SOME { return false; }
+    let s = argument_of(&own,&t);
+    if !s.good { return false; }
+    let x = var(s.id,&mut t);
+    let lo = lit(s.low,&mut t);
+    let hi = lit(s.high,&mut t);
+    let part1 = lt(x,lo,&mut t); add_call(&r,&g,part1,&mut out,&mut t);
+    let part2 = infix(GT,x,hi,&mut t); add_call(&r,&g,part2,&mut out,&mut t);
+    let mut v = s.low;
+    while v <= s.high { let n = lit(v,&mut t); let h = eq(x,n,&mut t); add_call(&r,&g,h,&mut out,&mut t); v += 1; }
+    true
+}
+// The equations of the program stay as they are for the evaluation. The
+// premise of the case fixes the index.
+fn add_call(r: &Rules, g: &Goal, h: u64, out: &mut Goals, t: &mut Terms) uses alloc {
+    let mut part = copy_goal(&g);
+    push(&mut part.hyps,h);
+    let first = ob_context::evaluate_encodings(&r.d,&mut part,&mut t);
+    let second = ob_context::evaluate_context(&r.d,&mut part,&mut t);
+    add_goal(&mut out,&part);
+}
+
+// ---- Goals --------------------------------------------------------------------------------------------
+
+// The goal of one case. The index is 0 without a multiple.
+fn add_case(r: &Rules, from: &Goal, h: u64, index: u64, value: i128, fixed: bool, out: &mut Goals, t: &mut Terms) -> u64 uses alloc {
+    let mut part = copy_goal(&from);
+    let mut first: Vec<u64> = vec_new();
+    push(&mut first,h);
+    if !np_cases::simplify(&mut part,&first,&mut t) { return part.why; }
+    if index != 0 {
+        if !np_context::simplify(&mut part,&mut t) { return part.why; }
+        if !specialize(&mut part,index,value,&mut t) { return part.why; }
+        let n = lit(value,&mut t);
+        if is_op(&t,index,SUB) {
+            let l = left(&t,index);
+            let start = right(&t,index);
+            if kind(&t,l) == VAR && kind(&t,start) == VAR {
+                let offset = if value == 0 { start } else { infix(ADD,start,n,&mut t) };
+                let mut hyps: Vec<u64> = vec_new();
+                push(&mut hyps,eq(l,offset,&mut t));
+                append(&mut hyps,&part.hyps);
+                part.hyps = hyps;
+            }
+        }
+        push(&mut part.hyps,eq(index,n,&mut t));
+    }
+    compute(&r,&mut part,&mut t);
+    np_guards::simplify(&mut part,&mut t);
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut part,&none,&mut t) { return part.why; }
+    if fixed { if !np_context::simplify(&mut part,&mut t) { return part.why; } }
+    add_goal(&mut out,&part);
+    0
+}
+
+fn refused(g: &mut Goal, why: u64) -> bool { if g.why == 0 { g.why = why; } false }
+
+pub fn goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if add_calls(&r,&g,&mut out,&mut t) { return true; }
+    let mut src = copy_goal(&g);
+    if !np_open::open_frames(&mut src,&mut t) { return refused(&mut g,src.why); }
+    np_guards::simplify(&mut src,&mut t);
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut src,&none,&mut t) { return refused(&mut g,src.why); }
+    let mut why = 0u64;
+    let body = ob_unfold::unfold_head(&r.d,src.claim,&mut why,&mut t);
+    if why != 0 { return refused(&mut g,why); }
+    if body != 0 { src.claim = body; }
+    let s = stride_of(&g,&t);
+    let zero = num(0,&mut t);
+    if s.x != 0 {
+        // The first equation selects the exponent. The other form can have
+        // lost its variable.
+        let hi = lit(s.max,&mut t);
+        let part3 = lt(s.x,zero,&mut t); let mut w = add_case(&r,&g,part3,0,0,true,&mut out,&mut t);
+        if w != 0 { return refused(&mut g,w); }
+        let part4 = infix(GT,s.x,hi,&mut t); w = add_case(&r,&g,part4,0,0,true,&mut out,&mut t);
+        if w != 0 { return refused(&mut g,w); }
+        let most = np_num::div(s.max,s.step).v;
+        let mut i = 0i128;
+        while i <= most {
+            let n = lit(i*s.step,&mut t);
+            let h = eq(s.x,n,&mut t);
+            w = add_case(&r,&g,h,s.index,i,true,&mut out,&mut t);
+            if w != 0 { return refused(&mut g,w); }
+            i += 1;
+        }
+        return true;
+    }
+    let q = word_range(&src,&t);
+    if !q.good { return fail(&mut g,b"no small boundary and single-variable word operation",&mut t); }
+    let x = var(q.id,&mut t);
+    let end = lit(q.end,&mut t);
+    let part5 = lt(x,zero,&mut t); let mut w = add_case(&r,&src,part5,0,0,false,&mut out,&mut t);
+    if w != 0 { return refused(&mut g,w); }
+    let part6 = infix(GE,x,end,&mut t); w = add_case(&r,&src,part6,0,0,false,&mut out,&mut t);
+    if w != 0 { return refused(&mut g,w); }
+    let mut i = 0i128;
+    while i < q.end {
+        let n = lit(i,&mut t);
+        let part7 = eq(x,n,&mut t); w = add_case(&r,&src,part7,0,0,false,&mut out,&mut t);
+        if w != 0 { return refused(&mut g,w); }
+        i += 1;
+    }
+    true
+}

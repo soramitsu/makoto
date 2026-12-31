@@ -33,11 +33,11 @@ apply the experimental changes to a private temporary copy.
 ```sh
 set -eu
 umask 077
-export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/selfhost/makoto-seed}"
+export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/toolchain/makoto-seed}"
 tmp=$(mktemp -d)
 a=examples/learn-diophantine/ablation
 mkdir "$tmp/examples"
-cp -R selfhost std "$tmp/"
+cp -R toolchain std "$tmp/"
 cp -R examples/learn-prizes examples/learn-diophantine "$tmp/examples/"
 (cd "$tmp" && patch -p0 < "$a/changes.patch")
 sh "$tmp/examples/learn-prizes/build.sh" diophantine "$tmp/study"

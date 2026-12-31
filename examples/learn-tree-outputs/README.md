@@ -64,7 +64,7 @@ can grow on the heap with tree depth.
 ```sh
 sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-outputs.json"
-sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed
 cargo test --locked --release -p kamotsu --test learn owned_outputs
 ```
 
@@ -72,6 +72,6 @@ The [native driver](benchmark.sh) compares both functions with an independent
 calculation on two balanced shapes and three alternating chains per fit.
 Each workload includes a 64 KiB stack check, up to depth 262,144. Timed
 batches include constructing and freeing owned results.
-The [self-hosted benchmark](../../selfhost/learn/hidden_fold/study.mkt)
+The [self-hosted benchmark](../../toolchain/learn/hidden_fold/study.mkt)
 separates fitting, root prediction and postorder prediction for widths
 one through four and up to eight output channels.

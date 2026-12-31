@@ -1,0 +1,1481 @@
+// Evaluation of specification expressions over arbitrary-precision integers
+// and sequences (kotowari/02-specification.md, 05-toolchain.md section 8).
+//
+// A proposition is true, false or unknown with a reason. An operation
+// outside its domain is a violation with its own span. Neither turns into
+// a truth value: `false && ?` is false because the unknown operand cannot
+// matter, but a branch is never selected on an unknown condition. The right
+// operand after an unknown left one is evaluated speculatively, and a
+// violation there is unknown too.
+//
+// int_code compiles expressions to units. `run` executes one. Results are
+// heap values owned by the caller, or UNKNOWN and DOMAIN values that hold
+// the reason. The span of a DOMAIN value is in the block's EXTRA word.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_I128;
+use core_ids::TY_UNIT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_REFINED;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_SEQ;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::TY_MUTEX;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_TASK;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHSET;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_PRED;
+use core_ids::FIELDDEF_TY;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_VARIANT;
+use core_ids::SPECPATTERN_INT;
+use core_ids::SPECPATTERN_BOOL;
+use core_ids::SPECPATTERN_WILDCARD;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECBINOP_MUL;
+use core_ids::SPECBINOP_MOD;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_NE;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECBINOP_LE;
+use core_ids::SPECBINOP_GT;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_OR;
+use core_ids::SPECBINOP_IFF;
+use core_ids::MACHINEOP_CAST;
+use core_ids::MACHINEOP_CASTWRAP;
+use core_ids::MACHINEOP_BITAND;
+use core_ids::MACHINEOP_BITXOR;
+use core_ids::MACHINEOP_BITNOT;
+use core_ids::MACHINEOP_SHL;
+use core_ids::MACHINEOP_SHR;
+use core_ids::SPECMATCH_1;
+use core_ids::BINDER_ID;
+use core_ids::BINDER_NAME;
+use core_ids::BINDER_RANGE;
+use core_ids::BINDER_TY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::CLAUSE_PROP;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_types::put;
+use core_types::put_text;
+use core_types::put_number;
+use core_types::put_name;
+use core_types::put_word;
+use core_types::int_name;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use core_types::same_type;
+use core_types::base;
+use core_types::type_def;
+use core_types::type_name;
+use core_types::spec_children;
+use core_types::spec_nodes;
+use core_types::spec_binders;
+use int_code::Code;
+use int_code::STEP;
+use int_code::LOCAL;
+use int_code::LOCAL_OLD;
+use int_code::PICK;
+use int_code::OUTER;
+use int_code::RESULT;
+use int_code::PUSH;
+use int_code::REFUSE;
+use int_code::ENTRY;
+use int_code::NATURAL;
+use int_code::REFINE;
+use int_code::NOT;
+use int_code::NEG;
+use int_code::BINARY;
+use int_code::LEFT;
+use int_code::RIGHT;
+use int_code::JUMP;
+use int_code::BRANCH;
+use int_code::FIELD;
+use int_code::LENGTH;
+use int_code::INDEX;
+use int_code::UPDATE;
+use int_code::SUBRANGE;
+use int_code::APPEND;
+use int_code::CONCAT;
+use int_code::SEQUENCE;
+use int_code::REPEAT;
+use int_code::RECORD;
+use int_code::PRESENT;
+use int_code::CHOICE;
+use int_code::MACHINE;
+use int_code::BITS;
+use int_code::CALL;
+use int_code::REQUIRE;
+use int_code::RETURN;
+use int_code::TRUTH;
+use int_code::ARM;
+use int_code::SLIDE;
+use int_code::RANGE;
+use int_code::HEAD;
+use int_code::NEXT;
+use int_code::MAP_INSERT;
+use int_code::MAP_GET;
+use int_code::MAP_DOMAIN;
+use int_code::SET_INSERT;
+use int_code::SET_CONTAINS;
+use int_code::SET_LENGTH;
+use int_code::TAG;
+use int_code::CAPACITY;
+use int_code::NO_LOCAL;
+use int_code::NO_BINDER;
+use int_code::NO_SELF;
+use int_code::NO_RESULT;
+use int_code::NO_ENTRY;
+use int_code::BAD_INTEGER;
+use int_code::NO_ARM;
+use int_code::UNBOUNDED;
+use int_code::NO_OPERANDS;
+use int_code::NOT_A_REFINEMENT;
+use int_heap::V;
+use int_heap::Heap;
+
+pub const NO_STATE: u64 = 18446744073709551615;
+
+pub struct Eval {
+    pub c: Code,
+    pub max_steps: u64,
+    pub max_depth: u64,
+    pub steps: u64,
+    depth: u64,
+    // The deepest call since the enclosing call started.
+    peak: u64,
+    // Coercion predicates evaluated so far.
+    pub coercions: u64,
+    memo_on: bool,
+    // Stop at the first undecided operand (proof reduction).
+    pub strict: bool,
+    speculative: u64,
+    // Values, two cells each, and call frames.
+    stack: Vec<u64>,
+    top: usize,
+    frames: Vec<u64>,
+    frame: usize,
+    // The state an expression refers to: cell addresses of slot blocks,
+    // the entry state for old(..), and the result of a call.
+    pub now: usize,
+    pub now_len: usize,
+    pub before: u64,
+    pub before_len: usize,
+    pub answer: V,
+    // Whether the result is an executable value.
+    pub executable: bool,
+    // The last local or result read was an executable value.
+    seen: bool,
+    // Binders of enclosing ghost statements: identity and value.
+    pub outer: Vec<u64>,
+    pub outer_len: usize,
+    // The latest result of each recursive specification function: argument
+    // block, value, steps, depth and coercions.
+    memo: Vec<u64>,
+    tasks: Vec<u64>,
+    task: usize,
+}
+
+const FRAME_CELLS: usize = 10;
+const MEMO_CELLS: usize = 6;
+const TASK_CELLS: usize = 5;
+
+const EVALUATION: u64 = 0;
+const CALLED: u64 = 1;
+const PREDICATE: u64 = 2;
+
+// Read a decimal text of the image.
+pub fn number(e: &mut Eval, h: &mut Heap, p: &Image, text: u64) -> V uses alloc { int_code::number(&mut e.c,&mut h,&p,text) }
+
+// Bring the variable of an enclosing binder into scope.
+pub fn push_outer(e: &mut Eval, id: u64, v: V) uses alloc {
+    let k = 3*e.outer_len;
+    int_heap::grow(&mut e.outer,k+3);
+    e.outer[k] = id;
+    e.outer[k+1] = v.t;
+    e.outer[k+2] = v.d;
+    e.outer_len += 1;
+}
+
+pub fn eval(max_steps: u64, max_depth: u64) -> Eval uses alloc {
+    let mut e = Eval { c: int_code::code(), max_steps: max_steps, max_depth: max_depth, steps: 0, depth: 0, peak: 0,
+        coercions: 0, memo_on: false, strict: false, speculative: 0, stack: vec_new(), top: 0, frames: vec_new(), frame: 0,
+        now: 0, now_len: 0, before: NO_STATE, before_len: 0, answer: int_heap::plain(int_heap::EMPTY), executable: false,
+        seen: false, outer: vec_new(), outer_len: 0, memo: vec_new(), tasks: vec_new(), task: 0 };
+    int_heap::widen(&mut e.stack,256);
+    int_heap::widen(&mut e.frames,FRAME_CELLS*16);
+    int_heap::widen(&mut e.tasks,TASK_CELLS*16);
+    e
+}
+
+// Start a check with its own budget.
+pub fn fresh(e: &mut Eval, memo: bool) {
+    e.steps = 0;
+    e.depth = 0;
+    e.peak = 0;
+    e.coercions = 0;
+    e.memo_on = memo;
+    e.speculative = 0;
+}
+
+// Forget remembered results at the start of a run.
+pub fn forget(e: &mut Eval, h: &mut Heap) uses alloc {
+    let mut k = 0usize;
+    while k < e.memo.len() {
+        if e.memo[k+1] != 0 {
+            int_heap::release(&mut h,V { t: int_heap::ARRAY, d: e.memo[k] });
+            int_heap::release(&mut h,V { t: e.memo[k+1], d: e.memo[k+2] });
+            e.memo[k+1] = 0;
+        }
+        k += MEMO_CELLS;
+    }
+}
+
+// The state for the following evaluations: `now` slots at a cell address,
+// and the entry state or NO_STATE.
+pub fn state(e: &mut Eval, now: usize, now_len: usize, before: u64, before_len: usize) {
+    e.now = now;
+    e.now_len = now_len;
+    e.before = before;
+    e.before_len = before_len;
+    e.answer = int_heap::plain(int_heap::EMPTY);
+    e.executable = false;
+}
+
+// ---- Failures --------------------------------------------------------------------
+
+pub fn is_failure(v: V) -> bool { v.t & 31 == int_heap::UNKNOWN || v.t & 31 == int_heap::DOMAIN }
+pub fn is_unknown(v: V) -> bool { v.t & 31 == int_heap::UNKNOWN }
+
+pub fn unknown(h: &mut Heap, reason: &[u8]) -> V uses alloc { int_heap::text(&mut h,int_heap::UNKNOWN,&reason) }
+
+fn domain(e: &Eval, h: &mut Heap, span: u64, reason: &[u8]) -> V uses alloc {
+    if e.speculative > 0 {
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,b"ill-defined under an undecided guard: ");
+        put(&mut text,&reason);
+        return unknown(&mut h,&text);
+    }
+    let v = int_heap::text(&mut h,int_heap::DOMAIN,&reason);
+    h.cells[(v.d as usize)+int_heap::EXTRA] = span;
+    v
+}
+
+fn unexpected(h: &mut Heap, before: &[u8], v: V) -> V uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"internal: ");
+    put(&mut text,&before);
+    put(&mut text,b" evaluated to ");
+    describe(&mut h,v,&mut text,200);
+    unknown(&mut h,&text)
+}
+
+// The debugging form of a specification value in the reference tools. It
+// appears only in messages about malformed Core.
+pub fn describe(h: &mut Heap, value: V, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    if fuel == 0 { put(&mut out,b".."); return; }
+    let v = int_heap::inside(&h,value);
+    let k = v.t & 31;
+    if k == int_heap::UNIT { put(&mut out,b"Unit"); return; }
+    if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"Bool(true)"); } else { put(&mut out,b"Bool(false)"); } return; }
+    if int_heap::is_int(v) { put(&mut out,b"Int("); int_heap::put_int(&mut h,v,&mut out); put(&mut out,b")"); return; }
+    if k == int_heap::NONE { put(&mut out,b"Option(None)"); return; }
+    if k >= int_heap::MUTEX && k <= int_heap::TASK {
+        put(&mut out,b"Opaque(");
+        put_word(b"Mutex Atomic Task",k-int_heap::MUTEX,&mut out);
+        put(&mut out,b", ");
+        int_heap::put_word(&mut out,v.d);
+        put(&mut out,b")");
+        return;
+    }
+    if k == int_heap::STRUCT || k == int_heap::ENUM || k == int_heap::VARIANT {
+        put_word(b"Struct Enum Variant",if k == int_heap::STRUCT { 0u64 } else if k == int_heap::ENUM { 1u64 } else { 2u64 },&mut out);
+        put(&mut out,b"(TypeId(");
+        int_heap::put_word(&mut out,v.t >> 32);
+        put(&mut out,b"), ");
+        if k == int_heap::ENUM { int_heap::put_word(&mut out,v.d); put(&mut out,b")"); return; }
+        if k == int_heap::VARIANT { int_heap::put_word(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]); put(&mut out,b", "); }
+        put(&mut out,b"[");
+    } else if k == int_heap::SOME { put(&mut out,b"Option(Some("); }
+    else if k == int_heap::MAP { put(&mut out,b"Map({"); }
+    else if k == int_heap::SET { put(&mut out,b"Set({"); }
+    else { put(&mut out,b"Seq(["); }
+    for i in 0usize..int_heap::len(&h,v.d) {
+        if k == int_heap::MAP && i%2 == 1 { put(&mut out,b": "); } else if i > 0 { put(&mut out,b", "); }
+        let x = int_heap::at(&h,v.d,i);
+        describe(&mut h,x,&mut out,fuel-1);
+    }
+    if k == int_heap::SOME { put(&mut out,b"))"); }
+    else if k == int_heap::MAP || k == int_heap::SET { put(&mut out,b"})"); }
+    else { put(&mut out,b"])"); }
+}
+
+fn limit(e: &Eval, h: &mut Heap) -> V uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"evaluation step limit (");
+    int_heap::put_word(&mut text,e.max_steps);
+    put(&mut text,b") reached");
+    unknown(&mut h,&text)
+}
+
+fn refusal(h: &mut Heap, p: &Image, message: u64, argument: u64) -> V uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    if message == NO_LOCAL { put(&mut text,b"local #"); put_number(argument,&mut text); put(&mut text,b" has no value here"); }
+    if message == NO_BINDER {
+        put(&mut text,b"internal: bound variable $");
+        put_number(argument,&mut text);
+        put(&mut text,b" not in scope");
+    }
+    if message == NO_SELF { put(&mut text,b"internal: `self` outside a refinement predicate"); }
+    if message == NO_RESULT { put(&mut text,b"internal: `result` without a result"); }
+    if message == NO_ENTRY { put(&mut text,b"no entry snapshot for `old`"); }
+    if message == BAD_INTEGER { put(&mut text,b"internal: bad integer literal "); put_text(&p,argument,&mut text); }
+    if message == NO_ARM { put(&mut text,b"internal: no match arm applies"); }
+    if message == UNBOUNDED { put(&mut text,b"unbounded quantifier over `"); put_text(&p,argument,&mut text); put(&mut text,b"`"); }
+    if message == NO_OPERANDS { put(&mut text,b"internal: bitwise operation without operands"); }
+    if message == NOT_A_REFINEMENT {
+        put(&mut text,b"internal: type #");
+        put_number(argument,&mut text);
+        put(&mut text,b" is not a refinement");
+    }
+    unknown(&mut h,&text)
+}
+
+// ---- Stacks ------------------------------------------------------------------------
+
+fn push(e: &mut Eval, v: V) uses alloc {
+    let k = 2*e.top;
+    if k+2 > e.stack.len() { int_heap::grow(&mut e.stack,k+2); }
+    e.stack[k] = v.t;
+    e.stack[k+1] = v.d;
+    e.top += 1;
+}
+
+fn peek(e: &Eval, below: usize) -> V {
+    let k = 2*(e.top-1-below);
+    V { t: e.stack[k], d: e.stack[k+1] }
+}
+
+fn put_top(e: &mut Eval, below: usize, v: V) {
+    let k = 2*(e.top-1-below);
+    e.stack[k] = v.t;
+    e.stack[k+1] = v.d;
+}
+
+fn drop_to(e: &mut Eval, h: &mut Heap, top: usize) uses alloc {
+    while e.top > top {
+        e.top -= 1;
+        let k = 2*e.top;
+        if e.stack[k] & 16 != 0 { int_heap::release(&mut h,V { t: e.stack[k], d: e.stack[k+1] }); }
+    }
+}
+
+// Replace the top n values by one that does not alias them.
+fn settle(e: &mut Eval, h: &mut Heap, n: usize, v: V) uses alloc {
+    let top = e.top-n;
+    drop_to(&mut e,&mut h,top);
+    push(&mut e,v);
+}
+
+// The top n values become the elements of a block.
+fn gather(e: &mut Eval, h: &mut Heap, n: usize) -> u64 uses alloc {
+    if n == 0 { return 0; }
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    let base = e.top-n;
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: e.stack[2*(base+i)], d: e.stack[2*(base+i)+1] }); }
+    e.top = base;
+    d
+}
+
+fn enter(e: &mut Eval, unit: usize, back: usize, base: usize, kind: u64, id: u64, span: u64) uses alloc {
+    let k = FRAME_CELLS*e.frame;
+    if k+FRAME_CELLS > e.frames.len() { int_heap::grow(&mut e.frames,k+FRAME_CELLS); }
+    e.frames[k] = unit as u64;
+    e.frames[k+1] = back as u64;
+    e.frames[k+2] = base as u64;
+    e.frames[k+3] = kind;
+    e.frames[k+4] = e.steps;
+    e.frames[k+5] = e.coercions;
+    e.frames[k+6] = e.peak;
+    e.frames[k+7] = 0;
+    e.frames[k+8] = id;
+    e.frames[k+9] = span;
+    e.frame += 1;
+}
+
+fn leave_call(e: &mut Eval, k: usize) {
+    e.depth -= 1;
+    if e.peak < e.frames[k+6] { e.peak = e.frames[k+6]; }
+}
+
+// ---- Sequences, maps and sets ----------------------------------------------------------
+
+fn is_sequence(v: V) -> bool { v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR }
+
+// The position of a key in a sorted block, or where it belongs.
+fn search(h: &mut Heap, d: u64, stride: usize, key: V, found: &mut bool) -> usize uses alloc {
+    let mut low = 0usize;
+    let mut high = int_heap::len(&h,d)/stride;
+    found = false;
+    while low < high {
+        let mid = low+(high-low)/2;
+        let x = int_heap::at(&h,d,mid*stride);
+        let c = int_heap::compare(&mut h,x,key);
+        if c == 0 { found = true; return mid; }
+        if c < 0 { low = mid+1; } else { high = mid; }
+    }
+    low
+}
+
+// Insert or replace at a position of a sorted block. The reference to the
+// block passes to the result.
+fn insert(h: &mut Heap, v: V, i: usize, stride: usize, key: V, value: V) -> V uses alloc {
+    let n = int_heap::len(&h,v.d);
+    let mut out = V { t: v.t, d: int_heap::slice(&mut h,v.d,0,i*stride,n-i*stride+stride) };
+    out = int_heap::push(&mut h,out,key);
+    if stride == 2 { out = int_heap::push(&mut h,out,value); }
+    for k in i*stride..n {
+        let x = int_heap::copy_at(&mut h,v.d,k);
+        out = int_heap::push(&mut h,out,x);
+    }
+    int_heap::release(&mut h,v);
+    out
+}
+
+fn erase(h: &mut Heap, v: V, i: usize, stride: usize) -> V uses alloc {
+    let n = int_heap::len(&h,v.d);
+    let mut out = V { t: v.t, d: int_heap::slice(&mut h,v.d,0,i*stride,n-i*stride) };
+    for k in i*stride+stride..n {
+        let x = int_heap::copy_at(&mut h,v.d,k);
+        out = int_heap::push(&mut h,out,x);
+    }
+    int_heap::release(&mut h,v);
+    out
+}
+
+// ---- Operations on the top of the stack ----------------------------------------------------
+//
+// Each returns EMPTY after it replaced its operands by the result, or the
+// failure. The caller unwinds, which releases what is left of the operands.
+
+const FINE: V = V { t: 0, d: 0 };
+
+fn index_message(h: &mut Heap, before: &[u8], i: V, n: usize) -> Vec<u8> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&before);
+    int_heap::put_int(&mut h,i,&mut text);
+    put(&mut text,b" outside 0..");
+    int_heap::put_word(&mut text,n as u64);
+    text
+}
+
+// The index a value names in a sequence of n elements, or n.
+fn index_of(v: V, n: usize) -> usize {
+    match int_heap::to_word(v) { Some(k) => { if k < n as u64 { k as usize } else { n } }, None => n, }
+}
+
+fn sequence_operation(e: &mut Eval, h: &mut Heap, k: u64, span: u64) -> V uses alloc {
+    if k == INDEX {
+        let s = int_heap::inside(&h,peek(&e,1));
+        let i = peek(&e,0);
+        if !is_sequence(s) { return unexpected(&mut h,b"a sequence expression",s); }
+        if !int_heap::is_int(i) { return unexpected(&mut h,b"an integer expression",i); }
+        let n = int_heap::len(&h,s.d);
+        let at = index_of(i,n);
+        if at == n {
+            let text = index_message(&mut h,b"index ",i,n);
+            return domain(&e,&mut h,span,&text);
+        }
+        let x = int_heap::copy_at(&mut h,s.d,at);
+        settle(&mut e,&mut h,2,x);
+        return FINE;
+    }
+    if k == UPDATE {
+        let s = int_heap::inside(&h,peek(&e,2));
+        let i = peek(&e,1);
+        if !is_sequence(s) { return unexpected(&mut h,b"a sequence expression",s); }
+        if !int_heap::is_int(i) { return unexpected(&mut h,b"an integer expression",i); }
+        let n = int_heap::len(&h,s.d);
+        let at = index_of(i,n);
+        if at == n {
+            let text = index_message(&mut h,b"update at ",i,n);
+            return domain(&e,&mut h,span,&text);
+        }
+        let x = peek(&e,0);
+        e.top -= 1;
+        int_heap::retain(&mut h,s);
+        settle(&mut e,&mut h,2,FINE);
+        let out = int_heap::own(&mut h,V { t: int_heap::ARRAY, d: s.d });
+        int_heap::replace(&mut h,out.d,at,x);
+        put_top(&mut e,0,out);
+        return FINE;
+    }
+    if k == SUBRANGE {
+        let s = int_heap::inside(&h,peek(&e,2));
+        let a = peek(&e,1);
+        let b = peek(&e,0);
+        if !is_sequence(s) { return unexpected(&mut h,b"a sequence expression",s); }
+        if !int_heap::is_int(a) { return unexpected(&mut h,b"an integer expression",a); }
+        if !int_heap::is_int(b) { return unexpected(&mut h,b"an integer expression",b); }
+        let n = int_heap::len(&h,s.d);
+        let low = index_of(a,n+1);
+        let high = index_of(b,n+1);
+        if low > n || high > n || low > high {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"subrange(");
+            int_heap::put_int(&mut h,a,&mut text);
+            put(&mut text,b", ");
+            int_heap::put_int(&mut h,b,&mut text);
+            put(&mut text,b") of a sequence of length ");
+            int_heap::put_word(&mut text,n as u64);
+            return domain(&e,&mut h,span,&text);
+        }
+        let d = int_heap::slice(&mut h,s.d,low,high,0);
+        settle(&mut e,&mut h,3,V { t: int_heap::ARRAY, d: d });
+        return FINE;
+    }
+    let s = int_heap::inside(&h,peek(&e,1));
+    if !is_sequence(s) { return unexpected(&mut h,b"a sequence expression",s); }
+    let x = peek(&e,0);
+    if k == APPEND {
+        e.top -= 1;
+        int_heap::retain(&mut h,s);
+        settle(&mut e,&mut h,1,FINE);
+        let out = int_heap::own(&mut h,V { t: int_heap::ARRAY, d: s.d });
+        let done = int_heap::push(&mut h,out,x);
+        put_top(&mut e,0,done);
+        return FINE;
+    }
+    let t = int_heap::inside(&h,x);
+    if !is_sequence(t) { return unexpected(&mut h,b"a sequence expression",t); }
+    let n = int_heap::len(&h,s.d);
+    let m = int_heap::len(&h,t.d);
+    let mut out = V { t: int_heap::ARRAY, d: int_heap::slice(&mut h,s.d,0,n,m) };
+    for i in 0usize..m {
+        let y = int_heap::copy_at(&mut h,t.d,i);
+        out = int_heap::push(&mut h,out,y);
+    }
+    settle(&mut e,&mut h,2,out);
+    FINE
+}
+
+fn collection_operation(e: &mut Eval, h: &mut Heap, k: u64) -> V uses alloc {
+    let below = if k == MAP_INSERT { 2usize } else if k == MAP_DOMAIN || k == SET_LENGTH { 0usize } else { 1usize };
+    let c = int_heap::inside(&h,peek(&e,below));
+    let map = k <= MAP_DOMAIN;
+    if map && c.t & 31 != int_heap::MAP { return unexpected(&mut h,b"a map expression",c); }
+    if !map && c.t & 31 != int_heap::SET { return unexpected(&mut h,b"a set expression",c); }
+    if k == SET_LENGTH {
+        let n = int_heap::len(&h,c.d);
+        settle(&mut e,&mut h,1,int_heap::number(int_heap::MATH,n as u64));
+        return FINE;
+    }
+    if k == MAP_DOMAIN {
+        let n = int_heap::len(&h,c.d)/2;
+        let mut d = 0u64;
+        if n > 0 {
+            d = int_heap::block(&mut h,2*n,n as u64);
+            for i in 0usize..n { let x = int_heap::copy_at(&mut h,c.d,2*i); int_heap::set(&mut h,d,i,x); }
+        }
+        settle(&mut e,&mut h,1,V { t: int_heap::SET, d: d });
+        return FINE;
+    }
+    let key = peek(&e,below-1);
+    let stride = if map { 2usize } else { 1usize };
+    let mut found = false;
+    let at = search(&mut h,c.d,stride,key,&mut found);
+    if k == MAP_GET {
+        let mut r = int_heap::plain(int_heap::NONE);
+        if found { let x = int_heap::copy_at(&mut h,c.d,2*at+1); r = int_heap::wrap_one(&mut h,int_heap::SOME,x); }
+        settle(&mut e,&mut h,2,r);
+        return FINE;
+    }
+    if k == SET_CONTAINS { settle(&mut e,&mut h,2,int_heap::boolean(found)); return FINE; }
+    int_heap::retain(&mut h,c);
+    let mut r = c;
+    if k == MAP_INSERT {
+        let value = peek(&e,0);
+        int_heap::retain(&mut h,value);
+        if found {
+            r = int_heap::own(&mut h,c);
+            int_heap::replace(&mut h,r.d,2*at+1,value);
+        } else {
+            int_heap::retain(&mut h,key);
+            r = insert(&mut h,c,at,2,key,value);
+        }
+        settle(&mut e,&mut h,3,r);
+        return FINE;
+    }
+    if k == SET_INSERT && !found { int_heap::retain(&mut h,key); r = insert(&mut h,c,at,1,key,FINE); }
+    if k != SET_INSERT && found { r = erase(&mut h,c,at,stride); }
+    settle(&mut e,&mut h,2,r);
+    FINE
+}
+
+fn machine_operation(e: &mut Eval, h: &mut Heap, a: u64, span: u64) -> V uses alloc {
+    let op = a & 15;
+    let ty = (a >> 4) & 15;
+    let n = (a >> 8) as usize;
+    for i in 0usize..n {
+        let x = peek(&e,n-1-i);
+        if !int_heap::is_int(x) { return unexpected(&mut h,b"an integer expression",x); }
+        // The word carrier of the narrow types has 128 bits.
+        if int_heap::bits_of(ty) < 128 && op != MACHINEOP_CASTWRAP && !int_heap::contains(&h,INTTY_I128,x) {
+            if op == MACHINEOP_CAST {
+                let mut text: Vec<u8> = vec_new();
+                put(&mut text,b"cast to ");
+                int_name(ty,&mut text);
+                put(&mut text,b" outside its domain");
+                return domain(&e,&mut h,span,&text);
+            }
+            return unknown(&mut h,b"internal: machine operand out of range");
+        }
+    }
+    let mut r = int_heap::fault(0);
+    if n > 0 {
+        let x = peek(&e,n-1);
+        let y: V = if n > 1 { peek(&e,n-2) } else { int_heap::number(ty,0) };
+        if op == MACHINEOP_CAST {
+            if int_heap::contains(&h,ty,x) { int_heap::retain(&mut h,x); r = x; }
+        } else if op == MACHINEOP_CASTWRAP { r = int_heap::wrap(&mut h,ty,x); }
+        else if op == MACHINEOP_BITNOT { r = int_heap::complement_at(&mut h,ty,x); }
+        else {
+            let binary = [0u64,0,BINOP_BITAND,BINOP_BITOR,BINOP_BITXOR,0,BINOP_SHL,BINOP_SHLWRAP,BINOP_SHR,BINOP_ADDWRAP,BINOP_SUBWRAP,BINOP_MULWRAP];
+            r = int_heap::arith(&mut h,binary[op as usize],ty,x,y);
+        }
+    }
+    if int_heap::is_fault(r) {
+        let mut text: Vec<u8> = vec_new();
+        put_word(b"Cast CastWrap BitAnd BitOr BitXor BitNot Shl ShlWrap Shr AddWrap SubWrap MulWrap",op,&mut text);
+        put(&mut text,b" at ");
+        int_name(ty,&mut text);
+        put(&mut text,b" outside its domain");
+        return domain(&e,&mut h,span,&text);
+    }
+    settle(&mut e,&mut h,n,r);
+    FINE
+}
+
+fn bits_operation(e: &mut Eval, h: &mut Heap, op: u64, n: usize) -> V uses alloc {
+    let a = peek(&e,n-1);
+    if !int_heap::is_int(a) { return unexpected(&mut h,b"an integer expression",a); }
+    let mut r = FINE;
+    if op == MACHINEOP_BITNOT { r = int_heap::complement(&mut h,int_heap::MATH,a); }
+    else if n > 1 {
+        let b = peek(&e,n-2);
+        if !int_heap::is_int(b) { return unexpected(&mut h,b"an integer expression",b); }
+        if op >= MACHINEOP_BITAND && op <= MACHINEOP_BITXOR {
+            r = int_heap::bitwise(&mut h,int_heap::MATH,a,b,op-MACHINEOP_BITAND);
+        }
+        let count = match int_heap::to_word(b) { Some(k) => k, None => u64::MAX, };
+        if count <= 4294967295 && op == MACHINEOP_SHL { r = int_heap::shift_left(&mut h,int_heap::MATH,a,count as u32); }
+        if count <= 4294967295 && op == MACHINEOP_SHR { r = int_heap::shift_right(&mut h,int_heap::MATH,a,count as u32); }
+    }
+    if r.t == int_heap::EMPTY { return unknown(&mut h,b"internal: invalid arbitrary-precision bitwise operation"); }
+    settle(&mut e,&mut h,n,r);
+    FINE
+}
+
+// An operator that evaluates both operands before it reports a failure.
+fn binary_operation(e: &mut Eval, h: &mut Heap, o: u64, span: u64) -> V uses alloc {
+    let x = peek(&e,1);
+    let y = peek(&e,0);
+    let equality = o == SPECBINOP_EQ || o == SPECBINOP_NE;
+    let logical = o == SPECBINOP_IFF;
+    for i in 0usize..2 {
+        let v: V = if i == 0 { x } else { y };
+        if is_failure(v) { int_heap::retain(&mut h,v); return v; }
+        if logical && v.t & 31 != int_heap::BOOL { return unexpected(&mut h,b"a proposition",v); }
+        if !equality && !logical && !int_heap::is_int(v) { return unexpected(&mut h,b"an integer expression",v); }
+    }
+    let mut r = FINE;
+    if equality { let eq = int_heap::same(&mut h,x,y); r = int_heap::boolean(eq == (o == SPECBINOP_EQ)); }
+    else if logical { r = int_heap::boolean(x.d == y.d); }
+    else if o >= SPECBINOP_LT {
+        let c = int_heap::compare_int(&h,x,y);
+        r = int_heap::boolean(if o == SPECBINOP_LT { c < 0 } else if o == SPECBINOP_LE { c <= 0 } else if o == SPECBINOP_GT { c > 0 } else { c >= 0 });
+    }
+    else if o == SPECBINOP_ADD { r = int_heap::add(&mut h,int_heap::MATH,x,y); }
+    else if o == SPECBINOP_SUB { r = int_heap::subtract(&mut h,int_heap::MATH,x,y); }
+    else if o == SPECBINOP_MUL { r = int_heap::multiply(&mut h,int_heap::MATH,x,y); }
+    else {
+        if int_heap::is_zero(y) { return domain(&e,&mut h,span,b"division by zero"); }
+        r = int_heap::euclid(&mut h,int_heap::MATH,x,y,o == SPECBINOP_MOD);
+    }
+    settle(&mut e,&mut h,2,r);
+    FINE
+}
+
+// Whether a pattern matches, with its variables pushed.
+fn matches_arm(e: &mut Eval, h: &mut Heap, p: &Image, k: u64, first: u64, second: u64) -> bool uses alloc {
+    let v = int_heap::inside(&h,peek(&e,0));
+    let t = v.t & 31;
+    if k == SPECPATTERN_WILDCARD { return true; }
+    if k == SPECPATTERN_NONE { return t == int_heap::NONE; }
+    if k == SPECPATTERN_SOME {
+        if t != int_heap::SOME { return false; }
+        if first == 1 { let x = int_heap::copy_at(&mut h,v.d,0); push(&mut e,x); }
+        return true;
+    }
+    if k == SPECPATTERN_BOOL { return t == int_heap::BOOL && v.d == first; }
+    if k == SPECPATTERN_INT { return first != 0 && int_heap::is_int(v) && int_heap::compare_int(&h,v,V { t: first, d: second }) == 0; }
+    if k == SPECPATTERN_VARIANT {
+        return t == int_heap::ENUM && v.d == first || t == int_heap::VARIANT && h.cells[(v.d as usize)+int_heap::EXTRA] == first;
+    }
+    let tag = tag_of(&h,v);
+    if tag != first { return false; }
+    let n = if t == int_heap::VARIANT || t == int_heap::SOME { int_heap::len(&h,v.d) } else { 0usize };
+    if len(&p,second) != n { return false; }
+    for i in 0usize..n {
+        if item(&p,second,i) != 0 { let x = int_heap::copy_at(&mut h,v.d,i); push(&mut e,x); }
+    }
+    true
+}
+
+// The variant index of an enum or Option value, or NO_STATE.
+pub fn tag_of(h: &Heap, value: V) -> u64 {
+    let v = int_heap::inside(&h,value);
+    let t = v.t & 31;
+    if t == int_heap::ENUM { return v.d; }
+    if t == int_heap::VARIANT { return h.cells[(v.d as usize)+int_heap::EXTRA]; }
+    if t == int_heap::NONE { return 0; }
+    if t == int_heap::SOME { return 1; }
+    NO_STATE
+}
+
+// Start a call whose arguments are on the stack. Returns the unit to run,
+// or 0 with the result or the failure in `out`.
+fn begin_call(e: &mut Eval, h: &mut Heap, p: &Image, f: u64, n: usize, span: u64, back: usize, out: &mut V) -> usize uses alloc {
+    out = FINE;
+    let functions = get(&p,p.root,PROGRAM_SPEC_FNS);
+    if f >= len(&p,functions) as u64 { out = unknown(&mut h,b"internal: no such spec function"); return 0; }
+    if e.depth >= e.max_depth {
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,b"spec function recursion depth limit (");
+        int_heap::put_word(&mut text,e.max_depth);
+        put(&mut text,b") reached");
+        out = unknown(&mut h,&text);
+        return 0;
+    }
+    let sf = item(&p,functions,f as usize);
+    let recursive = get(&p,sf,SPECFN_RECURSIVE);
+    if e.memo_on && recursive == 1 {
+        let k = MEMO_CELLS*(f as usize);
+        if k+MEMO_CELLS <= e.memo.len() && e.memo[k+1] != 0 {
+            let left = if e.steps >= e.max_steps { 0u64 } else { e.max_steps-e.steps };
+            let args = e.memo[k];
+            let mut hit = e.memo[k+4] <= e.max_depth-e.depth && e.memo[k+3] <= left && int_heap::len(&h,args) == n;
+            let mut i = n;
+            while hit && i > 0 {
+                i -= 1;
+                let x = int_heap::at(&h,args,i);
+                hit = int_heap::same(&mut h,x,peek(&e,n-1-i));
+            }
+            if hit {
+                e.steps += e.memo[k+3];
+                e.coercions += e.memo[k+5];
+                let deep = e.depth+e.memo[k+4];
+                if deep > e.peak { e.peak = deep; }
+                let v = V { t: e.memo[k+1], d: e.memo[k+2] };
+                int_heap::retain(&mut h,v);
+                settle(&mut e,&mut h,n,v);
+                return 0;
+            }
+        }
+    }
+    let unit = int_code::function(&mut e.c,&mut h,&p,sf);
+    let base = e.top-n;
+    enter(&mut e,unit,back,base,CALLED,f,span);
+    e.depth += 1;
+    e.peak = e.depth;
+    unit
+}
+
+// Finish a call with its result on top of its arguments.
+fn end_call(e: &mut Eval, h: &mut Heap, k: usize, v: V) uses alloc {
+    let f = e.frames[k+8] as usize;
+    let base = e.frames[k+2] as usize;
+    e.depth -= 1;
+    if e.memo_on && e.frames[k+7] == 1 {
+        let at = MEMO_CELLS*f;
+        int_heap::grow(&mut e.memo,at+MEMO_CELLS);
+        let n = e.top-base;
+        let args = gather(&mut e,&mut h,n);
+        if e.memo[at+1] != 0 {
+            int_heap::release(&mut h,V { t: int_heap::ARRAY, d: e.memo[at] });
+            int_heap::release(&mut h,V { t: e.memo[at+1], d: e.memo[at+2] });
+        }
+        int_heap::retain(&mut h,v);
+        e.memo[at] = args;
+        e.memo[at+1] = v.t;
+        e.memo[at+2] = v.d;
+        e.memo[at+3] = e.steps-e.frames[k+4];
+        e.memo[at+4] = e.peak-e.depth;
+        e.memo[at+5] = e.coercions-e.frames[k+5];
+    } else { drop_to(&mut e,&mut h,base); }
+    if e.peak < e.frames[k+6] { e.peak = e.frames[k+6]; }
+    push(&mut e,v);
+}
+
+// ---- The machine ------------------------------------------------------------------------------
+
+// Run a unit. `own_value` is `self` for a predicate and EMPTY otherwise.
+fn run(e: &mut Eval, h: &mut Heap, p: &Image, start: usize, own_value: V) -> V uses alloc {
+    let bottom = e.frame;
+    let floor = e.top;
+    enter(&mut e,start,0,floor,EVALUATION,0,0);
+    if own_value.t != 0 { int_heap::retain(&mut h,own_value); push(&mut e,own_value); }
+    let mut unit = start;
+    let mut base = floor;
+    let mut pc = start+2;
+    while true {
+        let at = pc;
+        let w = e.c.words[pc];
+        pc += 1;
+        let k = w & 255;
+        let a = w >> 32;
+        let mut bad = FINE;
+        e.steps += (w >> 8) & 16777215;
+        if e.steps > e.max_steps { bad = limit(&e,&mut h); }
+        else if k == LOCAL || k == LOCAL_OLD {
+            let old_state = k == LOCAL_OLD;
+            let slots: usize = if old_state { e.before as usize } else { e.now };
+            let count: usize = if old_state { e.before_len } else { e.now_len };
+            if a >= count as u64 { bad = refusal(&mut h,&p,NO_LOCAL,a); }
+            else {
+                let c = slots+2*(a as usize);
+                let v = V { t: h.cells[c], d: h.cells[c+1] };
+                let t = v.t & 31;
+                int_heap::retain(&mut h,v);
+                if t == int_heap::EMPTY { bad = refusal(&mut h,&p,NO_LOCAL,a); }
+                else if t == int_heap::UNKNOWN { bad = v; }
+                else {
+                    e.seen = v.t & int_heap::GHOST == 0;
+                    push(&mut e,V { t: v.t & !int_heap::GHOST, d: v.d });
+                }
+            }
+        }
+        else if k == PICK {
+            let c = 2*(base+(a as usize));
+            let v = V { t: e.stack[c], d: e.stack[c+1] };
+            int_heap::retain(&mut h,v);
+            push(&mut e,v);
+        }
+        else if k == PUSH {
+            let v = V { t: e.c.words[pc], d: e.c.words[pc+1] };
+            pc += 2;
+            int_heap::retain(&mut h,v);
+            push(&mut e,v);
+        }
+        else if k == BINARY {
+            let span = e.c.words[pc];
+            pc += 1;
+            bad = binary_operation(&mut e,&mut h,a,span);
+        }
+        else if k == LEFT {
+            let v = peek(&e,0);
+            let end = e.c.words[pc] as usize;
+            pc += 1;
+            if is_failure(v) {
+                if is_unknown(v) && !e.strict { e.memo_on = false; e.speculative += 1; }
+                else { int_heap::retain(&mut h,v); bad = v; }
+            }
+            else if v.t & 31 != int_heap::BOOL { bad = unexpected(&mut h,b"a proposition",v); }
+            else if (v.d == 1) == (a == SPECBINOP_OR) {
+                put_top(&mut e,0,int_heap::boolean(a != SPECBINOP_AND));
+                pc = end;
+            }
+        }
+        else if k == RIGHT {
+            let r = peek(&e,0);
+            let l = peek(&e,1);
+            if is_unknown(l) {
+                e.speculative -= 1;
+                let decisive = a != SPECBINOP_AND;
+                if r.t & 31 == int_heap::BOOL && (r.d == 1) == decisive { settle(&mut e,&mut h,2,int_heap::boolean(decisive)); }
+                else {
+                    bad = if r.t & 31 == int_heap::DOMAIN { r } else { l };
+                    int_heap::retain(&mut h,bad);
+                }
+            }
+            else if is_failure(r) { int_heap::retain(&mut h,r); bad = r; }
+            else { e.top -= 2; push(&mut e,r); }
+        }
+        else if k == FIELD {
+            let v = int_heap::inside(&h,peek(&e,0));
+            if v.t & 31 != int_heap::STRUCT { bad = unknown(&mut h,b"internal: field of a non-struct"); }
+            else if a >= int_heap::len(&h,v.d) as u64 { bad = unknown(&mut h,b"internal: no such field"); }
+            else { let x = int_heap::copy_at(&mut h,v.d,a as usize); settle(&mut e,&mut h,1,x); }
+        }
+        else if k == LENGTH {
+            let v = int_heap::inside(&h,peek(&e,0));
+            if !is_sequence(v) { bad = unexpected(&mut h,b"a sequence expression",v); }
+            else { let n = int_heap::len(&h,v.d); settle(&mut e,&mut h,1,int_heap::number(int_heap::MATH,n as u64)); }
+        }
+        else if k >= INDEX && k <= CONCAT {
+            let mut span = 0u64;
+            if k <= SUBRANGE { span = e.c.words[pc]; pc += 1; }
+            bad = sequence_operation(&mut e,&mut h,k,span);
+        }
+        else if k == HEAD {
+            let end = e.c.words[pc] as usize;
+            pc += 1;
+            let low = peek(&e,2);
+            let high = peek(&e,1);
+            if int_heap::compare_int(&h,low,high) < 0 {
+                e.steps += 1;
+                if e.steps > e.max_steps { bad = limit(&e,&mut h); }
+            } else {
+                let first = peek(&e,0);
+                if first.t != 0 { int_heap::retain(&mut h,first); bad = first; }
+                else { settle(&mut e,&mut h,3,int_heap::boolean(a == 1)); pc = end; }
+            }
+        }
+        else if k == NEXT {
+            let head = e.c.words[pc] as usize;
+            let end = e.c.words[pc+1] as usize;
+            let r = peek(&e,0);
+            pc = head;
+            if r.t & 31 == int_heap::BOOL {
+                if r.d != a { settle(&mut e,&mut h,4,r); pc = end; } else { e.top -= 1; }
+            }
+            else if is_unknown(r) && !e.strict {
+                e.memo_on = false;
+                e.top -= 1;
+                if peek(&e,0).t == 0 { put_top(&mut e,0,r); } else { int_heap::release(&mut h,r); }
+            }
+            else { int_heap::retain(&mut h,r); bad = r; }
+            if pc == head && bad.t == 0 {
+                let i = peek(&e,2);
+                let next = int_heap::add(&mut h,int_heap::MATH,i,int_heap::number(int_heap::MATH,1));
+                put_top(&mut e,2,next);
+                int_heap::release(&mut h,i);
+            }
+        }
+        else if k == RANGE {
+            for i in 0usize..2 {
+                let v = peek(&e,1-i);
+                if bad.t == 0 && !int_heap::is_int(v) { bad = unexpected(&mut h,b"an integer expression",v); }
+            }
+            if bad.t == 0 { push(&mut e,FINE); }
+        }
+        else if k == JUMP { pc = e.c.words[pc] as usize; }
+        else if k == BRANCH || k == TRUTH || k == REQUIRE || k == NOT {
+            let v = peek(&e,0);
+            if v.t & 31 != int_heap::BOOL { bad = unexpected(&mut h,b"a proposition",v); }
+            else if k == NOT { put_top(&mut e,0,int_heap::boolean(v.d == 0)); }
+            else if k == BRANCH {
+                e.top -= 1;
+                if v.d == 1 { pc += 1; } else { pc = e.c.words[pc] as usize; }
+            }
+            else if k == REQUIRE {
+                e.top -= 1;
+                if v.d == 0 {
+                    let c = FRAME_CELLS*(e.frame-1);
+                    let sf = item(&p,get(&p,p.root,PROGRAM_SPEC_FNS),e.frames[c+8] as usize);
+                    let mut text: Vec<u8> = vec_new();
+                    put(&mut text,b"call of ");
+                    put_name(&p,get(&p,sf,SPECFN_NAME),&mut text);
+                    put(&mut text,b" outside requires clause ");
+                    int_heap::put_word(&mut text,a);
+                    let span = e.frames[c+9];
+                    bad = domain(&e,&mut h,span,&text);
+                }
+            }
+        }
+        else if k == ARM {
+            let next = e.c.words[pc] as usize;
+            let first = e.c.words[pc+1];
+            let second = e.c.words[pc+2];
+            pc += 3;
+            if !matches_arm(&mut e,&mut h,&p,a,first,second) { pc = next; }
+        }
+        else if k == SLIDE {
+            let v = peek(&e,0);
+            e.top -= 1;
+            settle(&mut e,&mut h,a as usize,v);
+        }
+        else if k == CALL {
+            let n = e.c.words[pc] as usize;
+            let span = e.c.words[pc+1];
+            pc += 2;
+            let target = begin_call(&mut e,&mut h,&p,a,n,span,pc,&mut bad);
+            if target != 0 {
+                let c = FRAME_CELLS*(e.frame-1);
+                let sf = item(&p,get(&p,p.root,PROGRAM_SPEC_FNS),a as usize);
+                e.frames[c+7] = get(&p,sf,SPECFN_RECURSIVE);
+                unit = target;
+                base = e.top-n;
+                pc = target+2;
+            }
+        }
+        else if k == RETURN {
+            let v = peek(&e,0);
+            e.top -= 1;
+            e.frame -= 1;
+            let c = FRAME_CELLS*e.frame;
+            let kind_of = e.frames[c+3];
+            if kind_of == EVALUATION {
+                assert e.frame == bottom;
+                drop_to(&mut e,&mut h,floor);
+                return v;
+            }
+            let id = e.frames[c+8];
+            let span = e.frames[c+9];
+            pc = e.frames[c+1] as usize;
+            if kind_of == CALLED { end_call(&mut e,&mut h,c,v); }
+            else {
+                drop_to(&mut e,&mut h,base);
+                if v.t & 31 != int_heap::BOOL { bad = unexpected(&mut h,b"a proposition",v); int_heap::release(&mut h,v); }
+                else if v.d == 0 {
+                    let mut text: Vec<u8> = vec_new();
+                    put(&mut text,b"coerced value violates refinement ");
+                    put_name(&p,type_name(&p,id),&mut text);
+                    bad = domain(&e,&mut h,span,&text);
+                }
+            }
+            let outer = FRAME_CELLS*(e.frame-1);
+            unit = e.frames[outer] as usize;
+            base = e.frames[outer+2] as usize;
+        }
+        else if k == RESULT {
+            let v = e.answer;
+            if v.t == 0 { bad = refusal(&mut h,&p,NO_RESULT,0); }
+            else { e.seen = e.executable; int_heap::retain(&mut h,v); push(&mut e,v); }
+        }
+        else if k == REFINE {
+            let span = e.c.words[pc];
+            pc += 1;
+            e.coercions += 1;
+            let def = type_def(&p,a);
+            if tag(&p,def) != TYPEDEF_REFINE { bad = refusal(&mut h,&p,NOT_A_REFINEMENT,a); }
+            else {
+                let target = int_code::unit(&mut e.c,&mut h,&p,get(&p,payload(&p,def),REFINEDEF_PRED),int_code::SELF);
+                let v = peek(&e,0);
+                base = e.top;
+                enter(&mut e,target,pc,base,PREDICATE,a,span);
+                int_heap::retain(&mut h,v);
+                push(&mut e,v);
+                unit = target;
+                pc = target+2;
+            }
+        }
+        else if k == SEQUENCE || k == RECORD || k == CHOICE {
+            let d = gather(&mut e,&mut h,a as usize);
+            let mut t = int_heap::ARRAY;
+            if k != SEQUENCE { t = e.c.words[pc]; pc += 1; }
+            if k == CHOICE { h.cells[(d as usize)+int_heap::EXTRA] = e.c.words[pc]; pc += 1; }
+            push(&mut e,V { t: t, d: d });
+        }
+        else if k == PRESENT { let v = peek(&e,0); let r = int_heap::wrap_one(&mut h,int_heap::SOME,v); put_top(&mut e,0,r); }
+        else if k == MACHINE { let span = e.c.words[pc]; pc += 1; bad = machine_operation(&mut e,&mut h,a,span); }
+        else if k == BITS { bad = bits_operation(&mut e,&mut h,a & 15,(a >> 4) as usize); }
+        else if k >= MAP_INSERT && k <= SET_LENGTH { bad = collection_operation(&mut e,&mut h,k); }
+        else if k == NEG {
+            let v = peek(&e,0);
+            if !int_heap::is_int(v) { bad = unexpected(&mut h,b"an integer expression",v); }
+            else { let r = int_heap::negate(&mut h,int_heap::MATH,v); settle(&mut e,&mut h,1,r); }
+        }
+        else if k == NATURAL {
+            let span = e.c.words[pc];
+            pc += 1;
+            e.coercions += 1;
+            let v = peek(&e,0);
+            if int_heap::is_int(v) && int_heap::is_negative(v) {
+                let mut text: Vec<u8> = vec_new();
+                put(&mut text,b"coercion of ");
+                int_heap::put_int(&mut h,v,&mut text);
+                put(&mut text,b" to nat");
+                bad = domain(&e,&mut h,span,&text);
+            }
+        }
+        else if k == REPEAT {
+            let v = peek(&e,0);
+            let n = a as usize;
+            let mut d = 0u64;
+            if n > 0 {
+                d = int_heap::block(&mut h,2*n,n as u64);
+                for i in 0usize..n { int_heap::retain(&mut h,v); int_heap::set(&mut h,d,i,v); }
+            }
+            settle(&mut e,&mut h,1,V { t: int_heap::ARRAY, d: d });
+        }
+        else if k == ENTRY { if e.before == NO_STATE { bad = refusal(&mut h,&p,NO_ENTRY,0); } }
+        else if k == REFUSE { bad = refusal(&mut h,&p,a,e.c.words[pc]); }
+        else if k == OUTER {
+            let mut i = e.outer_len;
+            while i > 0 && e.outer[3*(i-1)] != a { i -= 1; }
+            if i == 0 { bad = refusal(&mut h,&p,NO_BINDER,a); }
+            else {
+                let v = V { t: e.outer[3*i-2], d: e.outer[3*i-1] };
+                int_heap::retain(&mut h,v);
+                push(&mut e,v);
+            }
+        }
+        else if k == TAG {
+            let n = tag_of(&h,peek(&e,0));
+            if n == NO_STATE { bad = unknown(&mut h,b"internal: the tag of a value that is not an enum or Option"); }
+            else { settle(&mut e,&mut h,1,int_heap::number(int_heap::MATH,n)); }
+        }
+        else if k == CAPACITY {
+            let v = int_heap::inside(&h,peek(&e,0));
+            if a == 0 || !e.seen { bad = unknown(&mut h,b"the capacity of a specification value is not known"); }
+            else if v.t & 31 != int_heap::VECTOR { bad = unknown(&mut h,b"internal: the capacity of a value that is not a Vec"); }
+            else {
+                let n = h.cells[(v.d as usize)+int_heap::EXTRA];
+                settle(&mut e,&mut h,1,int_heap::number(int_heap::MATH,n));
+            }
+        }
+        else { assert k == STEP; }
+
+        if bad.t != 0 {
+            // Unwind to the innermost operand that catches the failure.
+            let mut from = at;
+            let mut caught = false;
+            while !caught {
+                let mut r = e.c.words[unit] as usize;
+                let last = r+3*(e.c.words[unit+1] as usize);
+                while r < last && !(e.c.regions[r] <= from as u64 && (from as u64) < e.c.regions[r+1]) { r += 3; }
+                if r < last {
+                    let keep = base+(e.c.regions[r+2] as usize);
+                    drop_to(&mut e,&mut h,keep);
+                    push(&mut e,bad);
+                    pc = e.c.regions[r+1] as usize;
+                    caught = true;
+                } else {
+                    drop_to(&mut e,&mut h,base);
+                    e.frame -= 1;
+                    if e.frame == bottom { return bad; }
+                    let c = FRAME_CELLS*e.frame;
+                    if e.frames[c+3] == CALLED { leave_call(&mut e,c); }
+                    from = (e.frames[c+1] as usize)-1;
+                    unit = e.frames[c-FRAME_CELLS] as usize;
+                    base = e.frames[c-FRAME_CELLS+2] as usize;
+                }
+            }
+        }
+    }
+    FINE
+}
+
+// ---- Entry points -------------------------------------------------------------------------------
+
+// The value of an expression in the current state, or a failure.
+pub fn evaluate(e: &mut Eval, h: &mut Heap, p: &Image, expr: u64) -> V uses alloc {
+    let unit = int_code::unit(&mut e.c,&mut h,&p,expr,int_code::FRAME);
+    run(&mut e,&mut h,&p,unit,FINE)
+}
+
+fn proposition(h: &mut Heap, v: V) -> V uses alloc {
+    if v.t & 31 == int_heap::BOOL || is_failure(v) { return v; }
+    let r = unexpected(&mut h,b"a proposition",v);
+    int_heap::release(&mut h,v);
+    r
+}
+
+pub fn truth(e: &mut Eval, h: &mut Heap, p: &Image, expr: u64) -> V uses alloc {
+    let v = evaluate(&mut e,&mut h,&p,expr);
+    proposition(&mut h,v)
+}
+
+// The conjunction of clauses from left to right with the meaning of `&&`.
+// The items of the list are Clause records.
+pub fn conjunction(e: &mut Eval, h: &mut Heap, p: &Image, clauses: u64) -> V uses alloc {
+    let mut pending = FINE;
+    for i in 0usize..len(&p,clauses) {
+        let undecided = pending.t != 0;
+        if undecided { e.memo_on = false; e.speculative += 1; }
+        let v = truth(&mut e,&mut h,&p,get(&p,item(&p,clauses,i),CLAUSE_PROP));
+        if undecided { e.speculative -= 1; }
+        if v.t & 31 == int_heap::BOOL {
+            if v.d == 0 { int_heap::release(&mut h,pending); return v; }
+        }
+        else if !is_unknown(v) || !undecided && e.strict { int_heap::release(&mut h,pending); return v; }
+        else if undecided { int_heap::release(&mut h,v); }
+        else { pending = v; }
+    }
+    if pending.t != 0 { return pending; }
+    int_heap::boolean(true)
+}
+
+// Whether a value satisfies the predicate of one refinement.
+pub fn refinement_holds(e: &mut Eval, h: &mut Heap, p: &Image, id: u64, v: V) -> V uses alloc {
+    let def = type_def(&p,id);
+    if tag(&p,def) != TYPEDEF_REFINE { return refusal(&mut h,&p,NOT_A_REFINEMENT,id); }
+    let unit = int_code::unit(&mut e.c,&mut h,&p,get(&p,payload(&p,def),REFINEDEF_PRED),int_code::SELF);
+    let r = run(&mut e,&mut h,&p,unit,v);
+    proposition(&mut h,r)
+}
+
+// ---- Well-formedness --------------------------------------------------------------------------------
+
+const VALUE: u64 = 0;
+const HOLDS: u64 = 1;
+const ELEMENTS: u64 = 2;
+const FIELDS: u64 = 3;
+const PAYLOAD: u64 = 4;
+
+fn task(e: &mut Eval, k: u64, v: V, ty: u64) uses alloc {
+    let at = TASK_CELLS*e.task;
+    if at+TASK_CELLS > e.tasks.len() { int_heap::grow(&mut e.tasks,at+TASK_CELLS); }
+    e.tasks[at] = k;
+    e.tasks[at+1] = v.t;
+    e.tasks[at+2] = v.d;
+    e.tasks[at+3] = ty;
+    e.tasks[at+4] = 0;
+    e.task += 1;
+}
+
+const MAX_ELEMENTS: usize = 65535;
+const MAX_BYTES: usize = 67108864;
+
+// Machine ranges, `nat` and refinement predicates, recursively. The order
+// of the checks is that of a depth-first walk, which decides the reason
+// when a limit is reached.
+pub fn well_formed(e: &mut Eval, h: &mut Heap, p: &Image, v: V, ty: u64) -> V uses alloc {
+    let bottom = e.task;
+    let no = int_heap::boolean(false);
+    task(&mut e,VALUE,v,ty);
+    while e.task > bottom {
+        let at = TASK_CELLS*(e.task-1);
+        let k = e.tasks[at];
+        let mut x = V { t: e.tasks[at+1], d: e.tasks[at+2] };
+        let mut t = e.tasks[at+3];
+        if k == HOLDS {
+            e.task -= 1;
+            let r = refinement_holds(&mut e,&mut h,&p,t,x);
+            if r.t & 31 != int_heap::BOOL || r.d == 0 { e.task = bottom; return r; }
+            continue;
+        }
+        if k != VALUE {
+            let i = e.tasks[at+4] as usize;
+            let n = int_heap::len(&h,x.d);
+            if i == n { e.task -= 1; continue; }
+            if k == ELEMENTS && x.t & 31 != int_heap::MAP && tag(&p,t) == TY_INT {
+                // Machine integers need no nested task.
+                let it = payload(&p,t);
+                e.task -= 1;
+                for j in 0usize..n {
+                    e.steps += 1;
+                    if e.steps > e.max_steps { e.task = bottom; return limit(&e,&mut h); }
+                    let y = int_heap::at(&h,x.d,j);
+                    if !int_heap::is_int(y) || !int_heap::contains(&h,it,y) { e.task = bottom; return no; }
+                }
+                continue;
+            }
+            e.tasks[at+4] = (i+1) as u64;
+            if k == FIELDS { t = get(&p,item(&p,t,i),FIELDDEF_TY); }
+            else if k == PAYLOAD { t = item(&p,t,i); }
+            else if x.t & 31 == int_heap::MAP { t = get(&p,t,if i%2 == 0 { MAPTY_0 } else { MAPTY_1 }); }
+            x = int_heap::at(&h,x.d,i);
+        } else { e.task -= 1; }
+        e.steps += 1;
+        if e.steps > e.max_steps { e.task = bottom; return limit(&e,&mut h); }
+        x = int_heap::inside(&h,x);
+        let c = x.t & 31;
+        let g = tag(&p,t);
+        let a = payload(&p,t);
+        if g == TY_REFINED {
+            let def = type_def(&p,a);
+            if tag(&p,def) != TYPEDEF_REFINE { e.task = bottom; return unknown(&mut h,b"internal: bad refinement"); }
+            task(&mut e,HOLDS,x,a);
+            task(&mut e,VALUE,x,get(&p,payload(&p,def),REFINEDEF_BASE));
+            continue;
+        }
+        let mut good = false;
+        if g == TY_INT { good = int_heap::is_int(x) && int_heap::contains(&h,a,x); }
+        else if g == TY_MATHNAT || g == TY_BIGUINT { good = int_heap::is_int(x) && !int_heap::is_negative(x); }
+        else if g == TY_MATHINT || g == TY_BIGINT { good = int_heap::is_int(x); }
+        else if g == TY_UNIT { good = c == int_heap::UNIT; }
+        else if g == TY_BOOL { good = c == int_heap::BOOL; }
+        else if g == TY_ENUM && c == int_heap::ENUM {
+            good = x.t >> 32 == a && x.d < int_types::variant_count(&p,a) as u64 && len(&p,int_types::variant_types(&p,a,x.d)) == 0;
+        }
+        else if g == TY_ENUM && c == int_heap::VARIANT {
+            let variant = h.cells[(x.d as usize)+int_heap::EXTRA];
+            if x.t >> 32 == a && variant < int_types::variant_count(&p,a) as u64 {
+                let types = int_types::variant_types(&p,a,variant);
+                good = len(&p,types) == int_heap::len(&h,x.d);
+                if good { task(&mut e,PAYLOAD,x,types); }
+            }
+        }
+        else if g == TY_STRUCT && c == int_heap::STRUCT {
+            let fields = int_types::struct_fields(&p,a);
+            good = x.t >> 32 == a && len(&p,fields) == int_heap::len(&h,x.d);
+            if good { task(&mut e,FIELDS,x,fields); }
+        }
+        else if g == TY_BOX || g == TY_SHARED { good = true; task(&mut e,VALUE,x,a); }
+        else if g == TY_MUTEX { good = c == int_heap::MUTEX; }
+        else if g == TY_ATOMIC { good = c == int_heap::ATOMIC; }
+        else if g == TY_TASK { good = c == int_heap::TASK; }
+        else if g == TY_OPTION {
+            good = c == int_heap::NONE || c == int_heap::SOME;
+            if c == int_heap::SOME { task(&mut e,ELEMENTS,x,a); }
+        }
+        else if g == TY_MATHMAP { good = c == int_heap::MAP; if good { task(&mut e,ELEMENTS,x,a); } }
+        else if g == TY_MATHSET { good = c == int_heap::SET; if good { task(&mut e,ELEMENTS,x,a); } }
+        else if is_sequence(x) && (g == TY_ARRAY || g == TY_SLICE || g == TY_SEQ || g == TY_VEC) {
+            let n = int_heap::len(&h,x.d);
+            let inner = ty_child(&p,t);
+            good = true;
+            if g == TY_ARRAY { good = n as u64 == ty_ordinal(&p,t); }
+            if g == TY_SLICE { good = n <= (if tag(&p,inner) == TY_INT && payload(&p,inner) == INTTY_U8 { MAX_BYTES } else { MAX_ELEMENTS }); }
+            if good { task(&mut e,ELEMENTS,x,inner); }
+        }
+        if !good { e.task = bottom; return no; }
+    }
+    int_heap::boolean(true)
+}
+
+// ---- Questions about expressions ----------------------------------------------------------------------
+
+// The number of refinement obligations its coercions raise.
+pub fn coercions_in(p: &Image, expr: u64) -> u64 uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,expr,&mut nodes);
+    let mut n = 0u64;
+    for i in 0usize..nodes.len() {
+        let kind = get(&p,nodes[i],SPEC_KIND);
+        if tag(&p,kind) != SPECKIND_COERCE { continue; }
+        let to = get(&p,nodes[i],SPEC_TY);
+        let from = get(&p,payload(&p,kind),SPEC_TY);
+        let ids = int_types::missing(&p,from,to);
+        n += ids.len() as u64;
+        if tag(&p,to) == TY_MATHNAT && tag(&p,from) != TY_MATHNAT { n += 1; }
+    }
+    n
+}
+
+fn same_binders(p: &Image, a: &Vec<u64>, b: &Vec<u64>) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        let x = a[i];
+        let y = b[i];
+        if get(&p,x,BINDER_ID) != get(&p,y,BINDER_ID) || get(&p,x,BINDER_NAME) != get(&p,y,BINDER_NAME)
+            || (get(&p,x,BINDER_RANGE) == 0) != (get(&p,y,BINDER_RANGE) == 0)
+            || !same_type(&p,get(&p,x,BINDER_TY),get(&p,y,BINDER_TY)) { return false; }
+    }
+    true
+}
+
+// Whether two nodes of one kind agree in everything but their children,
+// binders and spans.
+fn same_node(p: &Image, k: u64, v: u64, w: u64) -> bool {
+    if k == SPECKIND_LOCAL || k == SPECKIND_BOUND || k == SPECKIND_INT || k == SPECKIND_BOOL
+        || k == SPECKIND_INTMIN || k == SPECKIND_INTMAX { return v == w; }
+    if k == SPECKIND_BINARY || k == SPECKIND_BIGBITS || k == SPECKIND_CALL || k == SPECKIND_STRUCT { return get(&p,v,0) == get(&p,w,0); }
+    if k == SPECKIND_MACHINE || k == SPECKIND_VARIANT { return get(&p,v,0) == get(&p,w,0) && get(&p,v,1) == get(&p,w,1); }
+    if k == SPECKIND_FIELD || k == SPECKIND_REPEAT { return get(&p,v,1) == get(&p,w,1); }
+    if k == SPECKIND_MATCH {
+        let a = get(&p,v,SPECMATCH_1);
+        let b = get(&p,w,SPECMATCH_1);
+        if len(&p,a) != len(&p,b) { return false; }
+        for i in 0usize..len(&p,a) {
+            let x = get(&p,item(&p,a,i),SPECARM_PATTERN);
+            let y = get(&p,item(&p,b,i),SPECARM_PATTERN);
+            let t = tag(&p,x);
+            if t != tag(&p,y) { return false; }
+            let m = payload(&p,x);
+            let n = payload(&p,y);
+            if t == SPECPATTERN_SOME && (m == 0) != (n == 0) { return false; }
+            if (t == SPECPATTERN_VARIANT || t == SPECPATTERN_INT || t == SPECPATTERN_BOOL) && m != n { return false; }
+            if t == SPECPATTERN_BIND {
+                if get(&p,m,SPECBIND_VARIANT) != get(&p,n,SPECBIND_VARIANT) { return false; }
+                let u = get(&p,m,SPECBIND_BINDERS);
+                let q = get(&p,n,SPECBIND_BINDERS);
+                if len(&p,u) != len(&p,q) { return false; }
+                for j in 0usize..len(&p,u) { if (item(&p,u,j) == 0) != (item(&p,q,j) == 0) { return false; } }
+            }
+        }
+    }
+    true
+}
+
+// Whether two expressions are identical apart from their spans.
+pub fn same_expression(p: &Image, a: u64, b: u64) -> bool uses alloc {
+    if a == b { return true; }
+    let mut left: Vec<u64> = vec_new();
+    let mut right: Vec<u64> = vec_new();
+    spec_nodes(&p,a,&mut left);
+    spec_nodes(&p,b,&mut right);
+    if left.len() != right.len() { return false; }
+    for i in 0usize..left.len() {
+        let x = left[i];
+        let y = right[i];
+        let u = get(&p,x,SPEC_KIND);
+        let w = get(&p,y,SPEC_KIND);
+        if tag(&p,u) != tag(&p,w) || !same_type(&p,get(&p,x,SPEC_TY),get(&p,y,SPEC_TY)) { return false; }
+        if !same_node(&p,tag(&p,u),payload(&p,u),payload(&p,w)) { return false; }
+        let mut m: Vec<u64> = vec_new();
+        let mut n: Vec<u64> = vec_new();
+        spec_children(&p,x,&mut m);
+        spec_children(&p,y,&mut n);
+        if m.len() != n.len() { return false; }
+        spec_binders(&p,x,&mut m);
+        spec_binders(&p,y,&mut n);
+        if m.len() != n.len() { return false; }
+        let mut c: Vec<u64> = vec_new();
+        let mut d: Vec<u64> = vec_new();
+        spec_binders(&p,x,&mut c);
+        spec_binders(&p,y,&mut d);
+        if !same_binders(&p,&c,&d) { return false; }
+    }
+    true
+}

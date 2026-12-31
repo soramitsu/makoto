@@ -146,7 +146,7 @@ d=formal/native/reconciliation
 bundle=target/services-02/qualification-field-20261220
 work=$(mktemp -d)
 export MAKOTO_DRIVER="$work/driver"
-sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
 sh "$d/branch_operands.sh" --bundle "$bundle" \
   --extension "$bundle/arm64/operands/branch-operands.json" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/replay"

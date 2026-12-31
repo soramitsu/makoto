@@ -74,7 +74,7 @@ def vector_data():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built field_hash.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with field_hash.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -85,7 +85,7 @@ def main():
         expected.update({f"{module}::{op}": 384 for op in ("new", "update", "finalize")})
         expected[f"{module}::update_padded"] = 128
         expected[f"{module}::update_padded_range"] = 272
-    run_comparisons("field_hash", args.driver, source / name, tree, vector_data(), expected)
+    run_comparisons("field_hash", args.driver, source / name, tree, vector_data(), expected, cases=(0, 22))
 
 
 if __name__ == "__main__":

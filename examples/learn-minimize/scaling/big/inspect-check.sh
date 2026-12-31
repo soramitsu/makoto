@@ -3,6 +3,7 @@
 set -eu
 [ "$#" -eq 1 ] && [ -x "$1" ] || { echo "usage: $0 INSPECT_EXECUTABLE" >&2; exit 2; }
 exe=$1
+case $exe in /*) ;; *) exe=$PWD/$exe ;; esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-inspect.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -179,4 +180,57 @@ EOF
 "$exe" --message-format json learn --inspect "$saved" > "$tmp/canonical"
 "$exe" learn --inspect "$saved" --json | cmp "$tmp/canonical" -
 grep -q '"best":{"evaluation":0,"index":18446744073709551614,"value":"4"}' "$tmp/canonical"
+
+# Match the Kamotsu harness and keep the saved path relative to the caller.
+# Neither an absent package nor an invalid manifest can affect inspection.
+(
+    cd "$tmp"
+    mkdir package
+    printf 'invalid manifest\n' > package/Kamotsu.toml
+    file='saved search.json'
+    success() {
+        want=$1
+        shift
+        "$exe" "$@" </dev/null > actual 2> error
+        [ ! -s error ] && cmp "$want" actual && cmp before "$file" || {
+            echo "Unexpected output for $*" >&2
+            cat error >&2
+            exit 1
+        }
+    }
+    success canonical --message-format json --package package learn --inspect "$file"
+    success canonical --classroom learn --package absent --inspect --message-format json "$file"
+    success expected learn --inspect --package absent "$file" --classroom --message-format human
+    success canonical --message-format human learn --inspect "$file" --message-format json
+    success expected --message-format json learn --message-format human --inspect "$file"
+    success canonical --package --classroom learn --classroom --inspect "$file" --json
+    success canonical learn --inspect --json "$file" --package package --package absent
+    [ ! -e absent ]
+    cp "$file" learn
+    success expected learn --inspect learn
+
+    usage() {
+        status=0
+        "$exe" "$@" </dev/null > actual 2> error || status=$?
+        if [ "$status" -ne 2 ] || [ -s actual ] || [ "$(wc -l < error)" -ne 1 ] ||
+           ! grep -q '^usage: learn --inspect ' error; then
+            echo "Expected usage for $*" >&2
+            cat error >&2
+            exit 1
+        fi
+    }
+    usage --classroom learn --inspect "$file" --classroom
+    usage learn --inspect "$file" --package
+    usage learn --inspect --package "$file"
+    usage learn --inspect "$file" --message-format
+    usage learn --message-format xml --inspect "$file"
+    usage --message-format json --package package learn --inspect
+    usage --package learn --inspect "$file"
+    usage --json learn --inspect "$file" --json
+    usage --message-format human learn --inspect "$file" --json
+    usage --json learn --inspect "$file" --message-format json
+    usage learn "$file" --inspect
+    usage learn --inspect --classroom
+    usage --package package learn --inspect "$file" --classroom another
+)
 echo 'Saved search inspection, exact output and refusal checks passed.'

@@ -1,0 +1,81 @@
+// The observation text of a value of the interpreter: integers in decimal,
+// `true` and `false`, `()`, an enum value `v1` or `v1(x,y)`, `None` or
+// `Some(x)`, sequences `[x,y]` and structs `{x,y}`. A Box or Shared value
+// prints as its content, and a cell or task by its kind alone. The native
+// harness prints the same text for the same value (th_observe).
+use core_types::put;
+use int_heap::Heap;
+use int_heap::V;
+
+// Printed between the output of the program and the observations.
+pub const MARKER: [u8; 21] = b"\n#makoto-observations";
+
+fn close(k: u64, out: &mut Vec<u8>) uses alloc {
+    if k == int_heap::STRUCT { put(&mut out,b"}"); }
+    else if k == int_heap::ARRAY || k == int_heap::VECTOR { put(&mut out,b"]"); }
+    else { put(&mut out,b")"); }
+}
+
+// Print a value without parts, or the start of one with parts. Those are
+// left for later as a row of `todo`: the value and the next part.
+fn enter(h: &mut Heap, value: V, todo: &mut Vec<u64>, out: &mut Vec<u8>) uses alloc {
+    let v = int_heap::inside(&h,value);
+    let k = v.t & 31;
+    if int_heap::is_int(v) { int_heap::put_int(&mut h,v,&mut out); return; }
+    if k == int_heap::UNIT { put(&mut out,b"()"); return; }
+    if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } return; }
+    if k == int_heap::NONE { put(&mut out,b"None"); return; }
+    if k == int_heap::MUTEX { put(&mut out,b"<mutex>"); return; }
+    if k == int_heap::ATOMIC { put(&mut out,b"<atomic>"); return; }
+    if k == int_heap::TASK { put(&mut out,b"<task>"); return; }
+    if k == int_heap::ENUM || k == int_heap::VARIANT {
+        put(&mut out,b"v");
+        int_heap::put_word(&mut out,int_eval::tag_of(&h,v));
+        if k == int_heap::ENUM { return; }
+        put(&mut out,b"(");
+    }
+    else if k == int_heap::SOME { put(&mut out,b"Some("); }
+    else if k == int_heap::STRUCT { put(&mut out,b"{"); }
+    else if k == int_heap::ARRAY || k == int_heap::VECTOR { put(&mut out,b"["); }
+    // No executable value is of another kind.
+    else { assert false; }
+    core_types::append(&mut todo,v.t);
+    core_types::append(&mut todo,v.d);
+    core_types::append(&mut todo,0);
+}
+
+// A list may be as long as memory allows, so its links are not followed by
+// recursion.
+pub fn render(h: &mut Heap, value: V, out: &mut Vec<u8>) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    enter(&mut h,value,&mut todo,&mut out);
+    while todo.len() > 0 {
+        let row = todo.len()-3;
+        let k = todo[row] & 31;
+        let i = todo[row+2] as usize;
+        if i == int_heap::len(&h,todo[row+1]) {
+            close(k,&mut out);
+            shorten(&mut todo,row);
+            continue;
+        }
+        if i > 0 { put(&mut out,b","); }
+        todo[row+2] = (i+1) as u64;
+        let part = int_heap::at(&h,todo[row+1],i);
+        enter(&mut h,part,&mut todo,&mut out);
+    }
+}
+
+pub fn shorten(v: &mut Vec<u64>, size: usize) {
+    let mut n = v.len();
+    while n > size { n -= 1; let gone = vec_remove(&mut v,n); }
+}
+
+pub fn put_hex(data: &[u8], out: &mut Vec<u8>) uses alloc {
+    let digits = b"0123456789abcdef";
+    let ok = vec_try_reserve(&mut out,2*data.len());
+    assert ok;
+    for i in 0usize..data.len() {
+        vec_push(&mut out,digits[(data[i] >> 4) as usize]);
+        vec_push(&mut out,digits[(data[i] & 15) as usize]);
+    }
+}

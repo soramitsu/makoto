@@ -1,0 +1,27 @@
+(version 1)
+(deny default)
+; sandbox-exec execs the trusted producer program after applying this profile. Only that
+; image may be executed, and process-fork stays denied, so the producer has no children.
+(allow process-exec (literal (param "EXE")))
+; dyld maps the program, the system libraries and the dyld shared cache.
+(allow file-map-executable (literal (param "EXE")) (subpath (param "SYSROOT"))
+  (subpath "/System/Library") (subpath "/usr/lib") (subpath "/private/var/db/dyld"))
+; dyld, libSystem and Lean's path handling stat and realpath arbitrary paths. File
+; metadata is therefore not hidden; contents are (next rule).
+(allow file-read-metadata)
+; Read-only contents: the program, the pinned Lean distribution (Init/Std/Lean .olean
+; imports), the tool-owned proof library, the verifier's import snapshot, the scratch
+; directory, the system libraries and three character devices.
+(allow file-read* (literal (param "EXE")) (subpath (param "SYSROOT"))
+  (subpath (param "PROOF")) (subpath (param "BASE")) (subpath (param "SCRATCH"))
+  (subpath "/System/Library") (subpath "/usr/lib") (subpath "/private/var/db/dyld")
+  (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
+; dyld on macOS 27 (observed on 27.2.1) opens the root directory itself while it locates
+; the shared cache, before main. When that read is denied, dyld aborts every program,
+; /usr/bin/true included, with SIGABRT. Only "/" itself is readable (its entry names),
+; nothing below it.
+(allow file-read-data (literal "/"))
+(allow file-write* (subpath (param "SCRATCH")))
+; Read-only kernel queries (CPU count, page size, OS version) made by libSystem and the
+; Lean runtime. sysctl-write stays denied.
+(allow sysctl-read)

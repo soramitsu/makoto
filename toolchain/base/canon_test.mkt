@@ -1,0 +1,122 @@
+// The canonical JSON of records and the digests over it, which all formats of
+// the toolchain share (kotowari/05-toolchain.md section 6.1). The cases are
+// those of crates/makoto-base/src/canon.rs and digest.rs. The digests were
+// computed with another program.
+use cert_text::put;
+use cert_value::NONE;
+use std::byte_index::compare;
+
+fn same(a: &[u8], b: &[u8]) -> bool { compare(&a, &b) == 0 }
+
+// The canonical form of a text in any layout.
+fn canonical(source: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&source, &mut d, &mut problem);
+    assert root != NONE && problem.len() == 0;
+    cert_value::canonical(&d, root)
+}
+
+fn kept(source: &[u8]) uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::read(&source, &mut d, &mut problem);
+    assert root != NONE && problem.len() == 0;
+    let again = cert_value::canonical(&d, root);
+    assert same(&again, &source);
+}
+
+fn refused(source: &[u8], why: &[u8]) uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    assert cert_json::read(&source, &mut d, &mut problem) == NONE;
+    assert cert_text::has(&problem, &why);
+}
+
+fn string(words: &[u8], wanted: &[u8]) uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::string(&mut d, &words);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"prefix");
+    cert_value::put_canonical(&mut out, &d, n);
+    assert same(&out[0..6], b"prefix") && same(&out[6..out.len()], &wanted);
+    kept(&wanted);
+}
+
+#[test]
+fn keys_are_sorted_and_whitespace_is_dropped() uses alloc {
+    let got = canonical(b"{ \"b\": 1, \"a\": [true, null, \"x\"], \"ab\": { \"z\": -5, \"y\": 0 } }");
+    assert same(&got, b"{\"a\":[true,null,\"x\"],\"ab\":{\"y\":0,\"z\":-5},\"b\":1}");
+    // By bytes: the empty key, controls, letters, then longer characters.
+    let mixed = canonical(b"{\"\xf0\x90\x80\x80\":1,\"\xc3\xa9\":2,\"aa\":3,\"\":4,\"a\":5,\"\\u0000\":6}");
+    assert same(&mixed, b"{\"\":4,\"\\u0000\":6,\"a\":5,\"aa\":3,\"\xc3\xa9\":2,\"\xf0\x90\x80\x80\":1}");
+}
+
+#[test]
+fn strings_have_one_spelling() uses alloc {
+    string(b"a\"b\\c\n\t\x01/\xc3\xa9\x7f", b"\"a\\\"b\\\\c\\n\\t\\u0001/\xc3\xa9\x7f\"");
+    string(b"\x1f\xe6\x9d\xb1\xe4\xba\xac\xf0\x9f\x8c\xb1\n\t\0\\\"\xc3\xa9\x0b\x10",
+        b"\"\\u001f\xe6\x9d\xb1\xe4\xba\xac\xf0\x9f\x8c\xb1\\n\\t\\u0000\\\\\\\"\xc3\xa9\\u000b\\u0010\"");
+}
+
+#[test]
+fn canonical_text_is_kept() uses alloc {
+    kept(b"{\"a\":[1,2,{\"b\":\"c\"}],\"d\":-9223372036854775808}");
+}
+
+#[test]
+fn other_numbers_are_refused() uses alloc {
+    let whole = b"is not a signed 64-bit integer; canonical JSON has no floats";
+    refused(b"1.5", &whole);
+    refused(b"1e2", &whole);
+    refused(b"1.0", &whole);
+    refused(b"18446744073709551615", &whole);
+    refused(b"[{\"a\":[1,2],\"b\":\"\\n\"},{\"n\":18446744073709551615}]", &whole);
+}
+
+#[test]
+fn other_spellings_are_refused() uses alloc {
+    let form = b"JSON is not in Makoto canonical form";
+    refused(b"{\"b\":1,\"a\":2}", &form);
+    refused(b"{\"a\": 1}", &form);
+    refused(b"{\"a\":1,\"a\":2}", &form);
+    refused(b"{\"a\":1}\n", &form);
+    refused(b"\"\\u0041\"", &form);
+    refused(b"\"\\/\"", &form);
+    refused(b"-0", b"number `-0.0`");
+    refused(b"[1,2,]", b"trailing comma");
+    refused(b"\xef\xbb\xbf1", b"expected value");
+}
+
+#[test]
+fn a_digest_covers_its_kind_and_its_bytes() uses alloc {
+    let goal = cert_digest::of(b"goal", b"hello");
+    assert same(&goal, b"sha256:e0713edf6500936c49ba38a262913b018d4b541b970b11fa33d9a33b26dd1f54");
+    let source = cert_digest::of(b"source", b"x");
+    assert same(&source, b"sha256:4f0fc9d1936db359136c21f73ca59012a10481cba5a961e1983a3a558c9c13b1");
+    let artifact = cert_digest::of(b"artifact", b"x");
+    assert same(&artifact, b"sha256:fa04f1297be624172aaac18b8fd80c1c59d310af46d53ea52a20a19555804829");
+}
+
+// The digests of the 256 texts of one byte have every byte in them.
+#[test]
+fn every_byte_is_written_in_lowercase() uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..256 {
+        let one: [u8; 1] = [i as u8];
+        let words = cert_digest::of(b"core", &one);
+        assert cert_digest::is_digest(&words);
+        put(&mut all, &words);
+    }
+    let whole = cert_digest::of(b"core", &all);
+    assert same(&whole, b"sha256:862d51a3d74a00f42071ab9e9905126d4dcef364f0e2c5794caede1119974a7b");
+}
+
+#[test]
+fn a_digest_has_one_spelling() uses alloc {
+    assert cert_digest::is_digest(b"sha256:e0713edf6500936c49ba38a262913b018d4b541b970b11fa33d9a33b26dd1f54");
+    assert !cert_digest::is_digest(b"SHA256:E0713EDF6500936C49BA38A262913B018D4B541B970B11FA33D9A33B26DD1F54");
+    assert !cert_digest::is_digest(b"sha256:E0713EDF6500936C49BA38A262913B018D4B541B970B11FA33D9A33B26DD1F54");
+    assert !cert_digest::is_digest(b"sha256:abc");
+    assert !cert_digest::is_digest(b"e0713edf6500936c49ba38a262913b018d4b541b970b11fa33d9a33b26dd1f54");
+}

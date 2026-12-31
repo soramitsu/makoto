@@ -1,0 +1,446 @@
+// Build real Core return types and resolve them by function ordinal.
+// Keep the canonical bytes independent of the layout reader.
+use image::Image;
+use core_types::put;
+use int_heap::Heap;
+use int_heap::V;
+
+
+fn fixture() -> Option<Image> uses alloc {
+    let mut source: Vec<u8> = vec_new();
+    put(&mut source,b"(bare)(package study)");
+    put(&mut source,b"(struct model::Columns copy (a (Array u8 3)) (b (Array u8 3)))");
+    put(&mut source,b"(struct model::Root copy (a u8) (b u8))");
+    put(&mut source,b"(fn model::root ((v & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32)) (i u32)) model::Root");
+    put(&mut source,b" (temp t0 model::Root) (do (let t0 (struct model::Root 10u8 3u8)) (return t0)))");
+    put(&mut source,b"(fn model::all ((v & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32))) model::Columns");
+    put(&mut source,b" (temp t0 (Array u8 3)) (temp t1 (Array u8 3)) (temp t2 model::Columns)");
+    put(&mut source,b" (do (let t0 (array 12u8 33u8 0u8)) (let t1 (array 9u8 22u8 0u8))");
+    put(&mut source,b" (let t2 (struct model::Columns t0 t1)) (return t2)))");
+    put(&mut source,b"(fn model::values ((v & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32))) (Array u8 3)");
+    put(&mut source,b" (temp t0 (Array u8 3)) (do (let t0 (array 12u8 33u8 0u8)) (return t0)))");
+    put(&mut source,b"(fn other::root ((x model::Root)) model::Root (do (return x)))");
+    put(&mut source,b"(fn other::all ((x model::Columns)) model::Columns (do (return x)))");
+    program(&source)
+}
+
+fn program(source: &[u8]) -> Option<Image> uses alloc {
+    let mut a = val_asm::parse(&source)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&a.out)?;
+    let canonical = image::encode(&s,ty,&p,p.root)?;
+    if !std::bytes::equal(&canonical,&a.out) { return None; }
+    Some(p)
+}
+
+fn refused(p: &Image, index: usize, rooted: bool, tree: bool) -> bool {
+    match row_layout::teacher(&p,index,rooted,tree) { Some(_) => false, None => true, }
+}
+
+fn shape(p: &Image, index: usize, rooted: bool, tree: bool, width: usize,
+         record: Option<u64>, cap: Option<usize>, batch: usize) -> bool {
+    match row_layout::teacher(&p,index,rooted,tree) {
+        Some(s) => !s.owned && !s.array && s.result_type == None && s.record == record
+            && s.width == width && s.capacity == cap && row_layout::batch_limit(&s) == batch,
+        None => false,
+    }
+}
+
+fn bindings() -> Option<()> uses alloc {
+    let p = fixture()?;
+    assert shape(&p,0,true,false,2,Some(1u64),None,64);
+    assert shape(&p,1,false,false,2,Some(0u64),Some(3usize),64);
+    assert refused(&p,0,false,false) && refused(&p,1,true,false);
+    // An array without a graph root is a single padded output column.
+    assert shape(&p,2,true,false,3,None,None,64);
+    assert shape(&p,2,false,false,1,None,Some(3usize),64);
+    // A tree with either fixed representation yields just its root.
+    assert shape(&p,0,false,true,2,Some(1u64),None,64);
+    assert shape(&p,2,false,true,3,None,None,64);
+    assert refused(&p,1,false,true);
+    // Same definitions, but the teachers are in another module.
+    assert refused(&p,3,true,false) && refused(&p,4,false,false);
+    assert refused(&p,5,false,false) && refused(&p,usize::MAX,true,true);
+    Some(())
+}
+
+#[test]
+fn resolve_fixed_teachers_in_their_declaring_module() uses alloc {
+    assert bindings() == Some(());
+}
+
+fn set_return(p: &mut Image, index: usize, ty: u64) {
+    let functions = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+    let f = image::item(&p,functions,index);
+    image::set(&mut p,f,core_ids::FUNC_RET,ty);
+}
+
+fn sizes() -> Option<()> uses alloc {
+    let mut p = fixture()?;
+    let byte = core_types::ty_int(&mut p,core_ids::INTTY_U8);
+    let sizes = [0usize,1,8,9,1024,1025,4096,4097];
+    let batches = [0usize,64,64,64,64,63,16,0];
+    for i in 0usize..sizes.len() {
+        let n = sizes[i];
+        let ty = core_types::ty_array(&mut p,byte,n as u64);
+        set_return(&mut p,2,ty);
+        if n == 0 || n > 8 { assert refused(&p,2,true,false); }
+        else { assert shape(&p,2,true,false,n,None,None,64); }
+        if batches[i] == 0 { assert refused(&p,2,false,false); }
+        else { assert shape(&p,2,false,false,1,None,Some(n),batches[i]); }
+    }
+    let signed = core_types::ty_int(&mut p,core_ids::INTTY_I8);
+    let wrong = core_types::ty_array(&mut p,signed,2);
+    let row = core_types::ty_array(&mut p,byte,1);
+    let nested = core_types::ty_array(&mut p,row,2);
+    let missing = core_types::ty_one(&mut p,core_ids::TY_STRUCT,2);
+    let bad = [byte,wrong,nested,missing];
+    for i in 0usize..bad.len() {
+        set_return(&mut p,2,bad[i]);
+        assert refused(&p,2,true,false) && refused(&p,2,false,false);
+    }
+    Some(())
+}
+
+#[test]
+fn distinguish_array_width_from_padded_capacity() uses alloc {
+    assert sizes() == Some(());
+}
+
+// Vary one declaration property at a time on the decoded image. The
+// root record and the per-node record have opposite definition ordinals.
+fn properties() -> Option<()> uses alloc {
+    let mut p = fixture()?;
+    for index in 0usize..2 {
+        let rooted = index == 0;
+        let id = (1-index) as u64;
+        let def = core_types::type_def(&p,id);
+        let body = image::payload(&p,def);
+        image::set(&mut p,body,core_ids::STRUCTDEF_COPY,0);
+        assert refused(&p,index,rooted,false);
+        image::set(&mut p,body,core_ids::STRUCTDEF_COPY,1);
+        image::set(&mut p,body,core_ids::STRUCTDEF_LINEAR,1);
+        assert refused(&p,index,rooted,false);
+        image::set(&mut p,body,core_ids::STRUCTDEF_LINEAR,0);
+        for origin in 0usize..4 {
+            image::set(&mut p,body,core_ids::STRUCTDEF_ORIGIN,(origin+1) as u64);
+            assert refused(&p,index,rooted,false);
+        }
+        image::set(&mut p,body,core_ids::STRUCTDEF_ORIGIN,0);
+        image::set(&mut p,def,0,core_ids::TYPEDEF_ENUM);
+        assert refused(&p,index,rooted,false);
+        image::set(&mut p,def,0,core_ids::TYPEDEF_STRUCT);
+        assert !refused(&p,index,rooted,false);
+        let byte = core_types::ty_int(&mut p,core_ids::INTTY_U8);
+        let column = core_types::ty_array(&mut p,byte,4096);
+        let field_type = if rooted { byte } else { column };
+        let mut fields = [0u64;9];
+        for j in 0usize..fields.len() {
+            let letter = [97u8+(j as u8)];
+            let name = image::intern(&mut p,&letter)?;
+            let field = [name,field_type];
+            let member = image::node(&mut p,&field)?;
+            fields[j] = member;
+        }
+        for n in 0usize..10 {
+            let members = image::list(&mut p,&fields[0..n])?;
+            image::set(&mut p,body,core_ids::STRUCTDEF_FIELDS,members);
+            if n == 0 || n == 9 { assert refused(&p,index,rooted,false); }
+            else if rooted { assert shape(&p,index,true,false,n,Some(id),None,64); }
+            else { assert shape(&p,index,false,false,n,Some(id),Some(4096usize),16/n); }
+        }
+    }
+    Some(())
+}
+
+fn mixed_fields() -> Option<()> uses alloc {
+    let mut p = fixture()?;
+    let def = core_types::type_def(&p,0);
+    let fields = image::get(&p,image::payload(&p,def),core_ids::STRUCTDEF_FIELDS);
+    let second = image::item(&p,fields,1);
+    let byte = core_types::ty_int(&mut p,core_ids::INTTY_U8);
+    let wide = core_types::ty_int(&mut p,core_ids::INTTY_U16);
+    let wrong = core_types::ty_array(&mut p,wide,3);
+    let short = core_types::ty_array(&mut p,byte,2);
+    let long = core_types::ty_array(&mut p,byte,4);
+    let bad = [byte,wrong,short,long];
+    for i in 0usize..bad.len() {
+        image::set(&mut p,second,core_ids::FIELDDEF_TY,bad[i]);
+        assert refused(&p,1,false,false);
+    }
+    let root_def = core_types::type_def(&p,1);
+    let root_fields = image::get(&p,image::payload(&p,root_def),core_ids::STRUCTDEF_FIELDS);
+    let last = image::item(&p,root_fields,1);
+    image::set(&mut p,last,core_ids::FIELDDEF_TY,wide);
+    assert refused(&p,0,true,false) && refused(&p,0,false,true);
+    Some(())
+}
+
+#[test]
+fn only_local_copy_records_with_uniform_byte_fields() uses alloc {
+    assert properties() == Some(()) && mixed_fields() == Some(());
+}
+
+fn array(h: &mut Heap, bytes: &[u8]) -> V uses alloc {
+    let d = int_heap::block(&mut h,2*bytes.len(),bytes.len() as u64);
+    for i in 0usize..bytes.len() {
+        int_heap::set(&mut h,d,i,int_heap::number(core_ids::INTTY_U8,bytes[i] as u64));
+    }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+fn pair(h: &mut Heap, id: u64, first: V, second: V) -> V uses alloc {
+    let d = int_heap::block(&mut h,4,2);
+    int_heap::set(&mut h,d,0,first);
+    int_heap::set(&mut h,d,1,second);
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+fn extract() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let root = row_layout::teacher(&p,0,true,false)?;
+    let columns = row_layout::teacher(&p,1,false,false)?;
+    let one = row_layout::teacher(&p,2,false,false)?;
+    let row = row_layout::teacher(&p,2,false,true)?;
+    let mut h = int_heap::heap();
+    let mut out: Vec<u8> = vec_new();
+    let inputs = [4u8,5];
+    let vertices = array(&mut h,&inputs);
+    let v = pair(&mut h,1,int_heap::number(core_ids::INTTY_U8,10),int_heap::number(core_ids::INTTY_U8,3));
+    assert row_layout::fixed(&root,&h,v,None,&mut out) == Some(1usize);
+    assert row_layout::fixed(&root,&h,v,Some(vertices),&mut out) == None;
+    assert row_layout::rows(&root,&h,v,None,false,&mut out) == None;
+    let a = [12u8,33,0];
+    let b = [9u8,22,0];
+    let x = array(&mut h,&a);
+    let y = array(&mut h,&b);
+    let table = pair(&mut h,0,x,y);
+    assert row_layout::fixed(&columns,&h,table,Some(vertices),&mut out) == Some(2usize);
+    assert row_layout::fixed(&columns,&h,table,None,&mut out) == None;
+    assert row_layout::fixed(&root,&h,table,None,&mut out) == None;
+    assert row_layout::fixed(&one,&h,x,Some(vertices),&mut out) == Some(2usize);
+    assert row_layout::fixed(&row,&h,x,None,&mut out) == Some(1usize);
+    // For the same array, the third byte is observed at the root but
+    // is required to be zero outside the active vertex range.
+    int_heap::set(&mut h,x.d,2,int_heap::number(core_ids::INTTY_U8,1));
+    assert row_layout::fixed(&one,&h,x,Some(vertices),&mut out) == None;
+    assert row_layout::fixed(&columns,&h,table,Some(vertices),&mut out) == None;
+    assert row_layout::fixed(&row,&h,x,None,&mut out) == Some(1usize);
+    let expected = [10u8,3, 12,9,33,22, 12,33, 12,33,0, 12,33,1];
+    assert std::bytes::equal(&out,&expected);
+    int_heap::release(&mut h,table);
+    int_heap::release(&mut h,v);
+    int_heap::release(&mut h,vertices);
+    assert h.live == 0;
+    Some(())
+}
+
+#[test]
+fn active_rows_are_transposed_and_rejected_padding_leaves_no_labels() uses alloc {
+    assert extract() == Some(());
+}
+
+// Reuse one interpreter. The same teacher that returns a valid padded
+// column on two vertices has nonzero padding on a one-vertex graph.
+fn observe_graphs() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let mut x = observe::session(&p)?;
+    // The interpreter retains its own diagnostic across calls.
+    let initial = x.h.live;
+    let mut out: Vec<u8> = vec_new();
+    let values = [4u8,5];
+    let v = array(&mut x.h,&values);
+    let small = array(&mut x.h,&values[0..1]);
+    let empty = int_heap::plain(int_heap::ARRAY);
+    let root = int_heap::number(core_ids::INTTY_U32,1);
+    let mut args = [v.t,v.d,empty.t,empty.d,empty.t,empty.d,root.t,root.d];
+    assert observe::graph(&mut x,&p,0,&args,true,observe::ALIGNED,&mut out) == Some(1usize);
+    assert observe::graph(&mut x,&p,1,&args[0..6],false,observe::ALIGNED,&mut out) == Some(2usize);
+    args[1] = small.d;
+    assert observe::graph(&mut x,&p,1,&args[0..6],false,observe::ALIGNED,&mut out) == None;
+    args[1] = v.d;
+    assert observe::graph(&mut x,&p,2,&args,false,observe::ALIGNED,&mut out) == None;
+    assert observe::graph(&mut x,&p,2,&args[0..6],false,observe::LEARNED,&mut out) == None;
+    assert observe::graph(&mut x,&p,2,&args[0..6],false,observe::ALIGNED,&mut out) == Some(2usize);
+    x.max_steps = 0;
+    assert observe::graph(&mut x,&p,2,&args[0..6],false,observe::ALIGNED,&mut out) == None;
+    let expected = [10u8,3,12,9,33,22,12,33];
+    assert std::bytes::equal(&out,&expected);
+    int_state::reset(&mut x);
+    int_heap::release(&mut x.h,v);
+    int_heap::release(&mut x.h,small);
+    assert x.h.live == initial;
+    Some(())
+}
+
+#[test]
+fn interpreter_checks_the_return_before_appending_labels() uses alloc, io {
+    assert observe_graphs() == Some(());
+}
+
+fn rejects(c: graph_args::Channels, first: &[u8]) -> bool uses alloc {
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"[");
+    put(&mut doc,&first);
+    if c.edges == 0 { put(&mut doc,b",{\"nodes\":[[1]],\"edges\":[]}]"); }
+    else { put(&mut doc,b",{\"nodes\":[[1,2]],\"edges\":[],\"edge_features\":[],\"root\":0}]"); }
+    match graph_rows::read(&doc,c) { Some(_) => false, None => true, }
+}
+
+fn samples() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let c = graph_args::read(&p,1)?;
+    assert !c.rooted && !c.steps && c.nodes == 1 && c.edges == 0;
+    let mut x = observe::session(&p)?;
+    let initial = x.h.live;
+    let doc = b"[{\"nodes\": [0, 5],\"edges\":[[1,1]]}, {\"edges\":[],\"n\\u006fdes\":[[6],[9],[255]]}]";
+    let table = graph_rows::read(&doc,c)?;
+    let labels = graph_rows::collect(&mut x,&p,1,&table,observe::ALIGNED)?;
+    assert labels.counts.len() == 2 && labels.counts[0] == 2 && labels.counts[1] == 3;
+    let want = [12u8,9,33,22,12,9,33,22,0,0];
+    assert std::bytes::equal(&labels.bytes,&want);
+    assert x.h.live == initial;
+    let short = graph_rows::read(b"[{\"nodes\":[4,8],\"edges\":[]},{\"nodes\":[1],\"edges\":[]}]",c)?;
+    match graph_rows::collect(&mut x,&p,1,&short,observe::ALIGNED) { Some(_) => { assert false; }, None => {}, }
+    assert x.h.live == initial;
+    assert rejects(c,b"{\"nodes\":[],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[0,1,2,3],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[],\"root\":0}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[],\"steps\":0}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[],\"edge_features\":[]}");
+    assert rejects(c,b"{\"nodes\":[1],\"n\\u006fdes\":[1],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[1,[2]],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[256],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[-1],\"edges\":[]}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[[0,1]]}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[[0,0,0]]}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":[[0]]}");
+    assert rejects(c,b"{\"nodes\":[1],\"edges\":{}}");
+    assert rejects(c,b"{\"nodes\":[1]}");
+    Some(())
+}
+
+#[test]
+fn package_rows_preserve_input_order_and_drop_bad_batches() uses alloc, io {
+    assert samples() == Some(());
+}
+
+fn attributed() -> Option<()> uses alloc, io {
+    let mut source: Vec<u8> = vec_new();
+    put(&mut source,b"(bare)(package study)(fn model::features ((a & (Slice u8)) (b & (Slice u8))");
+    put(&mut source,b" (src & (Slice u32)) (dst & (Slice u32)) (e & (Slice u8)) (i u32))");
+    put(&mut source,b" (Array u8 1) (temp t0 (Array u8 1)) (do (let t0 (array 75u8)) (return t0)))");
+    let p = program(&source)?;
+    let c = graph_args::read(&p,0)?;
+    assert c.rooted && !c.steps && c.nodes == 2 && c.edges == 1;
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"[{\"nodes\":[[1,255],[7,10]],\"edges\":[[1,0],[1,0],[0,1]],");
+    put(&mut doc,b"\"edge_features\":[[5],[7],[9]],\"root\":1},");
+    put(&mut doc,b"{\"nodes\":[[9,1]],\"edges\":[],\"edge_features\":[],\"root\":0}]");
+    let table = graph_rows::read(&doc,c)?;
+    let mut x = observe::session(&p)?;
+    let initial = x.h.live;
+    let args = graph_args::arguments(&mut x.h,c,&table.graphs[0..table.offsets[1]],None)?;
+    assert args.len() == 12;
+    let columns = [1u64,7,255,10,1,1,0,0,0,1,5,7,9];
+    let mut at = 0usize;
+    for j in 0usize..5 {
+        let d = args[2*j+1];
+        let count = if j < 2 { 2usize } else { 3usize };
+        assert args[2*j] == int_heap::ARRAY && int_heap::len(&x.h,d) == count;
+        for i in 0usize..count {
+            let v = int_heap::at(&x.h,d,i);
+            let ty = if j == 2 || j == 3 { core_ids::INTTY_U32 } else { core_ids::INTTY_U8 };
+            assert int_heap::int_type(v) == ty && v.d == columns[at];
+            at += 1;
+        }
+    }
+    let root = int_heap::number(core_ids::INTTY_U32,1);
+    assert args[10] == root.t && args[11] == 1;
+    graph_args::release(&mut x.h,&args);
+    let labels = graph_rows::collect(&mut x,&p,0,&table,observe::ALIGNED)?;
+    let want = [75u8,75];
+    assert std::bytes::equal(&labels.bytes,&want) && x.h.live == initial;
+    assert rejects(c,b"{\"nodes\":[[1,2]],\"edges\":[],\"edge_features\":[],\"root\":1}");
+    assert rejects(c,b"{\"nodes\":[[1,2]],\"edges\":[[0,0]],\"edge_features\":[],\"root\":0}");
+    assert rejects(c,b"{\"nodes\":[[1,2]],\"edges\":[],\"root\":0}");
+    assert rejects(c,b"{\"nodes\":[[1]],\"edges\":[],\"edge_features\":[],\"root\":0}");
+    assert rejects(c,b"{\"nodes\":[[1,2]],\"edges\":[],\"edge_features\":[]}");
+    Some(())
+}
+
+#[test]
+fn attributed_graphs_keep_parallel_edges_paired_with_their_features() uses alloc, io {
+    assert attributed() == Some(());
+}
+
+fn wrong_columns(p: &Image, index: usize) -> bool {
+    match graph_args::read(&p,index) { Some(_) => false, None => true, }
+}
+
+fn signatures() -> Option<()> uses alloc {
+    let mut p = fixture()?;
+    assert wrong_columns(&p,3) && wrong_columns(&p,usize::MAX);
+    let funcs = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+    let f = image::item(&p,funcs,0);
+    let params = image::get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = image::get(&p,f,core_ids::FUNC_LOCALS);
+    let byte = core_types::ty_int(&mut p,core_ids::INTTY_U8);
+    let steps = core_types::ty_int(&mut p,core_ids::INTTY_USIZE);
+    let bytes = core_types::ty_one(&mut p,core_ids::TY_SLICE,byte);
+    for i in 0usize..4 {
+        let param = image::item(&p,params,i);
+        let mode = image::get(&p,param,core_ids::PARAM_MODE);
+        image::set(&mut p,param,core_ids::PARAM_MODE,core_ids::PARAMMODE_REFMUT);
+        assert wrong_columns(&p,0);
+        image::set(&mut p,param,core_ids::PARAM_MODE,mode);
+        image::set(&mut p,param,core_ids::PARAM_LOCAL,4);
+        assert wrong_columns(&p,0);
+        image::set(&mut p,param,core_ids::PARAM_LOCAL,i as u64);
+        let local = image::item(&p,locals,i);
+        let saved = image::get(&p,local,core_ids::LOCALDECL_TY);
+        let bad = [byte,bytes,bytes,steps];
+        image::set(&mut p,local,core_ids::LOCALDECL_TY,bad[i]);
+        assert wrong_columns(&p,0);
+        image::set(&mut p,local,core_ids::LOCALDECL_TY,saved);
+        assert !wrong_columns(&p,0);
+    }
+    Some(())
+}
+
+#[test]
+fn shared_columns_require_two_adjacent_endpoint_slices() uses alloc {
+    assert signatures() == Some(());
+}
+
+fn repeated(c: graph_args::Channels, count: usize, size: usize) -> Option<()> uses alloc {
+    let mut row: Vec<u8> = vec_new();
+    put(&mut row,b"{\"nodes\":[0");
+    for j in 1usize..size { put(&mut row,b",1"); }
+    put(&mut row,b"],\"edges\":[],\"root\":0}");
+    let mut input: Vec<u8> = vec_new();
+    put(&mut input,b"[");
+    for i in 0usize..count {
+        if i != 0 { put(&mut input,b","); }
+        put(&mut input,&row);
+    }
+    put(&mut input,b"]");
+    let t = graph_rows::read(&input,c)?;
+    assert t.offsets.len() == count+1 && t.graphs.len() == count*(size+4);
+    Some(())
+}
+
+fn budgets() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let c = graph_args::read(&p,0)?;
+    assert repeated(c,1,1) == None && repeated(c,4096,1) == Some(()) && repeated(c,4097,1) == None;
+    assert repeated(c,64,4096) == Some(()) && repeated(c,65,4096) == None && repeated(c,2,4097) == None;
+    Some(())
+}
+
+#[test]
+fn graph_and_dataset_limits_are_independent() uses alloc {
+    assert budgets() == Some(());
+}

@@ -1,0 +1,190 @@
+; Word representations can alias outside the interval of allocated IDs.
+; All range conditions apply to identifiers, independently of row stride.
+(type JwIndex (-> MsWord BiI))
+(def JwFits (-> RwAddr JwIndex BiI Prop)
+  (fn word RwAddr idx JwIndex n BiI (BiEq (idx (word n)) n)))
+(def JwRange (-> RwAddr JwIndex BiI Prop)
+  (fn word RwAddr idx JwIndex n BiI (Pi i BiI (-> (BiLt i n) (JwFits word idx i)))))
+(thm JwExtend
+  (-> BiInj (Pi word RwAddr idx JwIndex n BiI
+    (-> (JwRange word idx n) (JwFits word idx n) (JwRange word idx (BiS n)))))
+  (fn inj BiInj word RwAddr idx JwIndex n BiI prev (JwRange word idx n)
+      fit (JwFits word idx n) i BiI lt (BiLt i (BiS n))
+    (RwSplit i n (BiDown inj i n lt) (JwFits word idx i)
+      (fn eq (BiEq i n) (BiSym i n eq (JwFits word idx) fit))
+      (prev i))))
+(thm JwInject
+  (Pi word RwAddr idx JwIndex i BiI j BiI
+    (-> (JwFits word idx i) (JwFits word idx j) (McWordEq (word i) (word j)) (BiEq i j)))
+  (fn word RwAddr idx JwIndex i BiI j BiI a (JwFits word idx i)
+      b (JwFits word idx j) eq (McWordEq (word i) (word j))
+    (b (BiEq i) (eq (fn x MsWord (BiEq i (idx x))) (BiSym (idx (word i)) i a)))))
+(thm JwNoWrap
+  (Pi word RwAddr idx JwIndex n BiI
+    (-> (JwRange word idx n) (JwFits word idx n) (RwNoWrap word n)))
+  (fn word RwAddr idx JwIndex n BiI prev (JwRange word idx n)
+      fit (JwFits word idx n) i BiI lt (BiLt i n)
+    (JwInject word idx i n (prev i lt) fit)))
+(thm JwFresh
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex n BiI
+    (-> (BiNat n) (JwRange word idx n) (JwFits word idx n) (Not (RwBefore word n (word n))))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex n BiI nat (BiNat n)
+      prev (JwRange word idx n) fit (JwFits word idx n) old (RwBefore word n (word n))
+    (old False (fn i BiI lt (BiLt i n) eq (McWordEq (word i) (word n))
+      (BiDifferent inj sep i n nat lt (JwNoWrap word idx n prev fit i lt eq))))))
+(thm JwKeepId
+  (Pi word RwAddr n BiI j MsWord (-> (RwBefore word n j) (RwBefore word (BiS n) j)))
+  (fn word RwAddr n BiI j MsWord prev (RwBefore word n j) p Prop
+      use (Pi i BiI (-> (BiLt i (BiS n)) (McWordEq (word i) j) p))
+    (prev p (fn i BiI lt (BiLt i n) (use i (BiNext (BiS i) n lt))))))
+(thm JwNewId
+  (Pi word RwAddr n BiI (RwBefore word (BiS n) (word n)))
+  (fn word RwAddr n BiI p Prop
+      use (Pi i BiI (-> (BiLt i (BiS n)) (McWordEq (word i) (word n)) p))
+    (use n (BiSelf (BiS n)) (fn P (-> MsWord Prop) h (P (word n)) h))))
+(thm JwCases
+  (-> BiInj (Pi word RwAddr n BiI j MsWord
+    (-> (RwBefore word (BiS n) j) (Or (RwBefore word n j) (McWordEq (word n) j)))))
+  (fn inj BiInj word RwAddr n BiI j MsWord now (RwBefore word (BiS n) j)
+    (let A (RwBefore word n j)
+    (let B (McWordEq (word n) j)
+      (now (Or A B) (fn i BiI lt (BiLt i (BiS n)) id (McWordEq (word i) j)
+        (RwSplit i n (BiDown inj i n lt) (Or A B)
+          (fn eq (BiEq i n) (inr A B (eq (fn k BiI (McWordEq (word k) j)) id)))
+          (fn old (BiLt i n) (inl A B
+            (fn p Prop use (Pi k BiI (-> (BiLt k n) (McWordEq (word k) j) p))
+              (use i old id)))))))))))
+(thm JwDecoded
+  (Pi word RwAddr idx JwIndex i BiI j MsWord
+    (-> (JwFits word idx i) (McWordEq (word i) j) (BiEq (idx j) i)))
+  (fn word RwAddr idx JwIndex i BiI j MsWord fit (JwFits word idx i) id (McWordEq (word i) j)
+    (id (fn x MsWord (BiEq (idx x) i)) fit)))
+(thm JwSame
+  (Pi word RwAddr idx JwIndex n BiI j MsWord
+    (-> (JwRange word idx n) (RwBefore word n j) (McWordEq (word (idx j)) j)))
+  (fn word RwAddr idx JwIndex n BiI j MsWord range (JwRange word idx n) old (RwBefore word n j)
+    (old (McWordEq (word (idx j)) j) (fn i BiI lt (BiLt i n) id (McWordEq (word i) j)
+      (BiSym (idx j) i (JwDecoded word idx i j (range i lt) id)
+        (fn k BiI (McWordEq (word k) j)) id)))))
+(thm JwWithin
+  (Pi word RwAddr idx JwIndex n BiI j MsWord
+    (-> (JwRange word idx n) (RwBefore word n j) (BiLt (idx j) n)))
+  (fn word RwAddr idx JwIndex n BiI j MsWord range (JwRange word idx n) old (RwBefore word n j)
+    (old (BiLt (idx j) n) (fn i BiI lt (BiLt i n) id (McWordEq (word i) j)
+      (BiSym (idx j) i (JwDecoded word idx i j (range i lt) id)
+        (fn k BiI (BiLt k n)) lt)))))
+
+; The two refusal comparisons have different cutoffs. The successful
+; branches both place their new identifier within the same inclusive bound.
+(def JwWidth (-> RwAddr JwIndex BiI Prop)
+  (fn word RwAddr idx JwIndex cap BiI (Pi i BiI (-> (BiLe i cap) (JwFits word idx i)))))
+(thm JwWidthRange
+  (Pi word RwAddr idx JwIndex cap BiI n BiI
+    (-> (JwWidth word idx cap) (BiLe n cap) (JwRange word idx n)))
+  (fn word RwAddr idx JwIndex cap BiI n BiI width (JwWidth word idx cap)
+      bound (BiLe n cap) i BiI lt (BiLt i n)
+    (width i (BiTrans i n cap (BbWeak i n lt) bound))))
+(thm JwNameFit
+  (Pi word RwAddr idx JwIndex cap BiI n BiI
+    (-> (JwWidth word idx cap) (JwNameGate cap n) (JwFits word idx n)))
+  (fn word RwAddr idx JwIndex cap BiI n BiI width (JwWidth word idx cap)
+      gate (JwNameGate cap n) (width n gate)))
+(thm JwDeclFit
+  (-> BiInj (Pi word RwAddr idx JwIndex cap BiI n BiI
+    (-> (JwWidth word idx cap) (JwDeclGate cap n) (JwFits word idx n))))
+  (fn inj BiInj word RwAddr idx JwIndex cap BiI n BiI width (JwWidth word idx cap)
+      gate (JwDeclGate cap n) (width n (BiDown inj n cap gate))))
+
+; Six decimal shifts represent two million without assuming a two-million
+; step successor chain in the proof file. Obtain a witness constructively.
+(def JwTwoMillion (-> BiI Prop)
+  (fn cap BiI (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI e BiI
+    (-> (PdScale (BiS (BiS BiZ)) a) (PdScale a b) (PdScale b c)
+      (PdScale c d) (PdScale d e) (PdScale e cap) p)) p))))
+(thm JwLimit
+  (Pi cap BiI (Iff (JwCeiling cap) (JwTwoMillion cap)))
+  (fn cap BiI
+    (pair (-> (JwCeiling cap) (JwTwoMillion cap))
+          (-> (JwTwoMillion cap) (JwCeiling cap))
+      (fn h (JwCeiling cap) h) (fn h (JwTwoMillion cap) h))))
+(thm JwScaleNat
+  (Pi i BiI j BiI (-> (PdScale i j) (BiNat j)))
+  (fn i BiI j BiI run (PdScale i j)
+    (PdIterNat BnTen BiZ i j (BiSelf BiZ) PdTenNat run)))
+(thm JwAvailable
+  (Pi p Prop (-> (Pi cap BiI (-> (JwCeiling cap) (BiNat cap) p)) p))
+  (fn p Prop use (Pi cap BiI (-> (JwCeiling cap) (BiNat cap) p))
+    (let step (PdTotal BnTen BiZ)
+      (step Pk2 (PdNextNat Pk1 (PdNextNat BiZ (BiSelf BiZ))) p (fn a BiI da (PdScale Pk2 a)
+      (step a (JwScaleNat Pk2 a da) p (fn b BiI db (PdScale a b)
+      (step b (JwScaleNat a b db) p (fn c BiI dc (PdScale b c)
+      (step c (JwScaleNat b c dc) p (fn d BiI dd (PdScale c d)
+      (step d (JwScaleNat c d dd) p (fn e BiI de (PdScale d e)
+      (step e (JwScaleNat d e de) p (fn cap BiI df (PdScale e cap)
+        (use cap (fn g Prop give (Pi u BiI v BiI w BiI x BiI y BiI
+          (-> (PdScale Pk2 u) (PdScale u v) (PdScale v w)
+            (PdScale w x) (PdScale x y) (PdScale y cap) g))
+          (give a b c d e da db dc dd de df)) (JwScaleNat e cap df)))))))))))))))))
+(def JwFinite (-> RwAddr JwIndex Prop)
+  (fn word RwAddr idx JwIndex (Pi cap BiI (-> (JwTwoMillion cap) (JwWidth word idx cap)))))
+(thm JwFitsBoth
+  (-> BiInj (Pi word RwAddr idx JwIndex cap BiI n BiI d BiI
+    (-> (JwFinite word idx) (JwCeiling cap) (JwNameGate cap n) (JwDeclGate cap d)
+      (And (JwFits word idx n) (JwFits word idx d)))))
+  (fn inj BiInj word RwAddr idx JwIndex cap BiI n BiI d BiI finite (JwFinite word idx)
+      exact (JwCeiling cap) name (JwNameGate cap n) decl (JwDeclGate cap d)
+    (let width (finite cap (mp (JwCeiling cap) (JwTwoMillion cap) (JwLimit cap) exact))
+      (pair (JwFits word idx n) (JwFits word idx d)
+        (JwNameFit word idx cap n width name)
+        (JwDeclFit inj word idx cap d width decl)))))
+
+; Single-valuedness of the decimal shift and of the entire literal.
+; This allows the width law to be discharged at just one concrete cap.
+(thm JwScaleCong
+  (-> BiInj BiSep (Pi n BiI x BiI (-> (PdScale n x)
+    (Pi m BiI y BiI (-> (PdScale m y) (BiEq n m) (BiEq x y))))))
+  (fn inj BiInj sep BiSep n BiI x BiI run (PdScale n x)
+    (let A (fn i BiI a BiI (Pi m BiI y BiI (-> (PdScale m y) (BiEq i m) (BiEq a y))))
+      (run A
+        (fn m BiI y BiI alt (PdScale m y)
+          (alt (fn j BiI b BiI (-> (BiEq BiZ j) (BiEq BiZ b)))
+            (fn eq (BiEq BiZ BiZ) eq)
+            (fn j BiI b BiI ih (-> (BiEq BiZ j) (BiEq BiZ b)) eq (BiEq BiZ (BiS j))
+              (sep j (BiSym BiZ (BiS j) eq) (BiEq BiZ (BnTen b))))))
+        (fn i BiI a BiI prev (A i a) m BiI y BiI alt (PdScale m y)
+          (let B (fn j BiI b BiI (-> (BiEq (BiS i) j) (BiEq (BnTen a) b)))
+            (right (PdScale m y) (B m y)
+              (alt (fn j BiI b BiI (And (PdScale j b) (B j b)))
+                (pair (PdScale BiZ BiZ) (B BiZ BiZ) (PdBase BnTen BiZ)
+                  (fn eq (BiEq (BiS i) BiZ) (sep i eq (BiEq (BnTen a) BiZ))))
+                (fn j BiI b BiI ih (And (PdScale j b) (B j b))
+                  (let col (left (PdScale j b) (B j b) ih)
+                    (pair (PdScale (BiS j) (BnTen b)) (B (BiS j) (BnTen b))
+                      (PdNext BnTen BiZ j b col)
+                      (fn eq (BiEq (BiS i) (BiS j))
+                        (prev j b col (inj i j eq)
+                          (fn z BiI (BiEq (BnTen a) (BnTen z))) (BiRefl (BnTen a)))))))))))))))
+(thm JwLimitUnique
+  (-> BiInj BiSep (Pi n BiI m BiI (-> (JwCeiling n) (JwCeiling m) (BiEq n m))))
+  (fn inj BiInj sep BiSep n BiI m BiI first (JwCeiling n) second (JwCeiling m)
+    (let step (JwScaleCong inj sep)
+      (first (BiEq n m) (fn a BiI b BiI c BiI d BiI e BiI
+          da (PdScale Pk2 a) db (PdScale a b) dc (PdScale b c) dd (PdScale c d)
+          de (PdScale d e) dn (PdScale e n)
+        (second (BiEq n m) (fn u BiI v BiI w BiI x BiI y BiI
+            du (PdScale Pk2 u) dv (PdScale u v) dw (PdScale v w) dx (PdScale w x)
+            dy (PdScale x y) dm (PdScale y m)
+          (step e n dn y m dm
+            (step d e de x y dy
+              (step c d dd w x dx
+                (step b c dc v w dw
+                  (step a b db u v dv
+                    (step Pk2 a da Pk2 u du (BiRefl Pk2))))))))))))))
+(thm JwFiniteAt
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex n BiI
+    (-> (JwCeiling n) (JwWidth word idx n) (JwFinite word idx))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex n BiI exact (JwCeiling n)
+      width (JwWidth word idx n) cap BiI decimal (JwTwoMillion cap)
+    (JwLimitUnique inj sep n cap exact
+      (mpr (JwCeiling cap) (JwTwoMillion cap) (JwLimit cap) decimal)
+      (JwWidth word idx) width)))

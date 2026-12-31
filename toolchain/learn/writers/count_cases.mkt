@@ -1,0 +1,332 @@
+// Fit on complete input spans, then compile functions with just the
+// readout and the selected raw statistic. Position wraps after 255.
+fn positions(lengths: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..lengths.len() {
+        if !vec_try_reserve(&mut labels,lengths[i]) { return None; }
+        for k in 0usize..lengths[i] { vec_push(&mut labels,k as% u8); }
+    }
+    Some(labels)
+}
+
+fn graph() -> Option<Vec<u64>> uses alloc {
+    let inputs = [1u64,0,0,0,0, 1,1,0,0,7,0,0, 2,0,0,0,128,131,
+                  3,1,0,0,255,2,11,65538,0];
+    let sizes = [0usize,7,259,268];
+    let labels = positions(&sizes)?;
+    let m = stream::fit_graph(&inputs,&labels,&sizes,1,0,1,1,1,&sizes[0..0])?;
+    if m.len() != 3+sequence::GRAPH+decoder::WORDS || m[0] != count::FEATURE
+        || m[1] != 1 || m[2] != 0 { return None; }
+    Some(m)
+}
+
+fn tree() -> Option<Vec<u64>> uses alloc {
+    let nil = u64::MAX;
+    let inputs = [0u64,0,nil,nil, 1,5,nil,nil, 3,7,nil,nil, 4,3,2,nil, 130,8,nil,nil];
+    let roots = [0usize,1,3,4];
+    let sizes = [1usize,3,15,261];
+    let labels = positions(&sizes)?;
+    let m = stream::fit_tree(&inputs,2,2,&roots,&labels,&sizes,1,1,&sizes[0..0])?;
+    if m.len() != 3+sequence::TREE+decoder::WORDS || m[0] != count::FEATURE
+        || m[1] != 2 || m[2] != 1 { return None; }
+    Some(m)
+}
+
+fn horizon(rule: &mut [u64]) -> bool {
+    let graphs = [1u64,0,0,0,9, 1,0,0,0,9, 1,0,0,0,9, 1,0,0,0,9, 1,0,0,0,9];
+    let starts = [0usize,5,10,15,20];
+    let lengths = [0usize,0,2,11,17];
+    let steps = [0usize,1,2,5,7];
+    count::learn(&graphs,&starts,&lengths,&steps,1,0,&mut rule)
+        && rule[0] == count::HORIZON && rule[1] == 3 && (rule[2] as% i64) == -4
+}
+
+// Keep count::predict out of the emitted code. Only its answers cross
+// the compilation boundary, including None for malformed cases.
+fn sample(name: &[u8], input: &[u64]) uses io {
+    print_str("let ");
+    print_bytes(&name);
+    print_str(" = [");
+    for i in 0usize..input.len() {
+        if i > 0 { print_str(","); }
+        print_uint(input[i]);
+        if i == 0 { print_str("u64"); }
+    }
+    print_str("];\n");
+}
+
+fn compare(label: &[u8], name: &[u8], rule: &[u64], input: &[u64], fields: usize,
+           links: usize, steps: Option<usize>) uses io {
+    print_str("expect_count(");
+    print_bytes(&label);
+    print_str("_count(&");
+    print_bytes(&name);
+    print_str(",");
+    optional(steps);
+    print_str("), ");
+    optional(count::predict(&rule,&input,fields,links,steps));
+    print_str(");\n");
+}
+
+fn optional(value: Option<usize>) uses io {
+    match value {
+        Some(x) => { print_str("Some("); print_uint(x as u64); print_str("usize)"); },
+        None => { print_str("None"); },
+    }
+}
+
+fn emit_graph(m: &[u64]) -> Option<()> uses alloc, io {
+    let start = m.len()-decoder::WORDS;
+    let g = counts::graph_stream(b"g_sum",&m[start..m.len()],&m[0..3],1,false,false)?;
+    let packed = counts::fitted(b"p_sum",&m,false,false)?;
+    let nodes = [count::NODES,1,0];
+    let edges = [count::EDGES,1,(-2i64) as% u64];
+    let multi = [count::FEATURE+2,3,(-7i64) as% u64];
+    let n = counts::graph(b"g_nodes",&nodes,1)?;
+    let e = counts::graph(b"g_edges",&edges,1)?;
+    let v = counts::graph(b"g_multi",&multi,3)?;
+    let packed_multi = counts::packed(b"p_multi",&multi,3,0)?;
+    let packed_edges = counts::packed(b"p_edges",&edges,1,0)?;
+    let mut rule = [0u64;3];
+    if !horizon(&mut rule) { return None; }
+    let steps = counts::packed_stream(b"p_steps",&m[start..m.len()],&rule,1,0,false,true)?;
+    let plus = [count::HORIZON,1,1];
+    let fixed = [count::CONSTANT,0,513];
+    let add = counts::packed(b"p_plus",&plus,1,0)?;
+    let constant = counts::packed(b"p_fixed",&fixed,1,0)?;
+    print_bytes(&g);
+    print_bytes(&packed);
+    print_bytes(&n);
+    print_bytes(&e);
+    print_bytes(&v);
+    print_bytes(&packed_multi);
+    print_bytes(&packed_edges);
+    print_bytes(&steps);
+    print_bytes(&add);
+    print_bytes(&constant);
+    print_str("#[test]\nfn compare_graph_counts() {\n");
+    let input = [2u64,1,0,0,128,131,65536,0];
+    sample(b"input",&input);
+    sample(b"short",&input[0..7]);
+    compare(b"p_sum",b"input",&m[0..3],&input,1,0,None);
+    compare(b"p_sum",b"short",&m[0..3],&input[0..7],1,0,None);
+    compare(b"p_fixed",b"input",&fixed,&input,1,0,None);
+    compare(b"p_edges",b"input",&edges,&input,1,0,None);
+    let columns = [2u64,0,0,0,65535+(129u64<<16),131u64<<16];
+    sample(b"columns",&columns);
+    compare(b"p_multi",b"columns",&multi,&columns,3,0,None);
+    compare(b"p_steps",b"input",&rule,&input,1,0,None);
+    let caps = [0usize,1,2,5,7,256,70000,usize::MAX/3,usize::MAX/3+1,usize::MAX-1,usize::MAX];
+    for i in 0usize..caps.len() {
+        compare(b"p_steps",b"input",&rule,&input,1,0,Some(caps[i]));
+        compare(b"p_plus",b"input",&plus,&input,1,0,Some(caps[i]));
+    }
+    print_str("}\n");
+    Some(())
+}
+
+fn emit_tree(m: &[u64]) -> Option<()> uses alloc, io {
+    let sum = counts::fitted(b"t_sum",&m,false,false)?;
+    let rule = [count::NODES,1,0];
+    let nodes = counts::packed(b"t_nodes",&rule,2,2)?;
+    print_bytes(&sum);
+    print_bytes(&nodes);
+    print_str("#[test]\nfn compare_tree_counts() {\n");
+    let nil = u64::MAX;
+    let input = [0u64,9,nil,nil, 271,4,0,nil, 7,0,nil,1];
+    sample(b"input",&input);
+    sample(b"short",&input[0..7]);
+    compare(b"t_sum",b"input",&m[0..3],&input,2,2,None);
+    compare(b"t_nodes",b"input",&rule,&input,2,2,None);
+    compare(b"t_sum",b"short",&m[0..3],&input[0..7],2,2,None);
+    let bad = [nil,2u64,nil,nil];
+    sample(b"bad",&bad);
+    compare(b"t_sum",b"bad",&m[0..3],&bad,2,2,None);
+    let big = i64::MAX as u64;
+    let combined = [big,0u64,nil,nil, big,0,0,nil, 2,0,1,nil];
+    sample(b"combined",&combined);
+    compare(b"t_sum",b"combined[0..4]",&m[0..3],&combined[0..4],2,2,None);
+    compare(b"t_sum",b"combined[0..8]",&m[0..3],&combined[0..8],2,2,None);
+    compare(b"t_sum",b"combined",&m[0..3],&combined,2,2,None);
+    print_str("}\n");
+    Some(())
+}
+
+fn columns(m: &mut [u64]) -> Option<()> uses alloc, io {
+    if !horizon(&mut m[0..sequence::COUNT]) { return None; }
+    m[sequence::COUNT+357] = 2;
+    m[sequence::COUNT+358] = 1;
+    let timed = direct::graph(b"with_edges",&m,b"alternate",true,false,false,true)?;
+    print_str("fn alternate(v0: &[u8], v1: &[u8], src: &[u32], dst: &[u32], e0: &[u8], steps: usize) -> Vec<u8> uses alloc {\n");
+    print_str("let mut out: Vec<u8> = vec_new();\nif !vec_try_reserve(&mut out,1) { return vec_new(); }\nvec_push(&mut out,steps as% u8);\nout\n}\n");
+    print_bytes(&timed);
+    Some(())
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    let mut g = graph()?;
+    let t = tree()?;
+    print_str("fn expect_count(actual: Option<usize>, expected: Option<usize>) { assert actual == expected; }\n");
+    emit_graph(&g)?;
+    emit_tree(&t)?;
+    let fast = direct::graph(b"from_graph",&g,b"",false,false,true,true)?;
+    let reference = direct::graph(b"from_graph_reference",&g,b"",false,false,true,false)?;
+    let slow = direct::graph(b"from_graph_slow",&g,b"teacher",false,false,false,false)?;
+    let forest = direct::postorder_tree(b"from_nodes",&t,false,true)?;
+    print_str("fn teacher(v0: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> uses alloc {\n");
+    print_str("let mut out: Vec<u8> = vec_new();\nif !vec_try_reserve(&mut out,1) { return vec_new(); }\nvec_push(&mut out,211u8);\nout\n}\n");
+    print_bytes(&fast);
+    print_bytes(&reference);
+    print_bytes(&slow);
+    print_bytes(&forest);
+    columns(&mut g)?;
+    fold_cases::run()?;
+    print_str("fn main() {}\n");
+    Some(())
+}
+
+// Use the same fitted readouts with the original graph column and
+// recursive record signatures. The parser checks these definitions.
+fn layout() -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,4) { return None; }
+    let a = std::bytes::copy(b"amount")?;
+    let b = std::bytes::copy(b"left")?;
+    let c = std::bytes::copy(b"enabled")?;
+    let d = std::bytes::copy(b"right")?;
+    vec_push(&mut names,a);
+    vec_push(&mut names,b);
+    vec_push(&mut names,c);
+    vec_push(&mut names,d);
+    Some(names)
+}
+
+pub fn typed() -> Option<()> uses alloc, io {
+    let g = graph()?;
+    let t = tree()?;
+    let a = g.len()-decoder::WORDS;
+    let b = t.len()-decoder::WORDS;
+    let names = layout()?;
+    let kinds = [2u8,0,1,0];
+    let col = counts::graph_stream(b"column",&g[a..g.len()],&g[0..3],1,true,true)?;
+    let raw = counts::tree_stream(b"raw",&t[b..t.len()],&t[0..3],b"Branch",&names,&kinds,true,true)?;
+    let fast = direct::tree(b"raw_fast",&t,b"Branch",&names,&kinds,false,true,true)?;
+    let flag = [count::FEATURE+1,1,0];
+    let enabled = counts::tree(b"enabled",&flag,b"Branch",&names,&kinds)?;
+    let nodes = [count::NODES,1,0];
+    let size = counts::tree(b"records",&nodes,b"Branch",&names,&kinds)?;
+    let steps = [count::HORIZON,3,(-4i64) as% u64];
+    let external = counts::tree_stream(b"external",&t[b..t.len()],&steps,b"Branch",&names,&kinds,true,false)?;
+    let fixed = [count::CONSTANT,0,0];
+    let constant = counts::tree(b"fixed",&fixed,b"Branch",&names,&kinds)?;
+    print_str("struct Branch { amount: i64, left: Option<Box<Branch>>, enabled: bool, right: Option<Box<Branch>> }\n");
+    print_bytes(&col);
+    print_bytes(&raw);
+    print_bytes(&fast);
+    print_bytes(&enabled);
+    print_bytes(&size);
+    print_bytes(&external);
+    print_bytes(&constant);
+    Some(())
+}
+
+pub fn records() -> Option<()> uses alloc, io {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[16] = 256;
+    m[129] = 256;
+    m[141] = 254;
+    let rule = [count::FEATURE+2,3,(-7i64) as% u64];
+    let column = length_record::readout(&m,&rule,3,true)?;
+    let t = tree()?;
+    let start = t.len()-decoder::WORDS;
+    let raw = length_record::readout(&t[start..t.len()],&t[0..3],2,false)?;
+    print_bytes(&column);
+    println();
+    print_bytes(&raw);
+    println();
+    Some(())
+}
+
+fn rejected(rule: &[u64], fields: usize, links: usize) -> bool uses alloc {
+    let body = counts::packed(b"sample",&rule,fields,links);
+    match body { Some(_) => false, None => true, }
+}
+
+#[test]
+fn invalid_rules_and_dimensions_never_produce_source() uses alloc {
+    let nodes = [count::NODES,1,0];
+    let edges = [count::EDGES,1,0];
+    let past = [count::FEATURE+2,1,0];
+    let bias = [count::NODES,1,i64::MIN as% u64];
+    let scale = [count::HORIZON,5,0];
+    assert rejected(&nodes,0,0) && rejected(&nodes,9,0);
+    assert rejected(&nodes,17,1) && rejected(&nodes,1,3);
+    assert rejected(&edges,1,1) && rejected(&past,2,0);
+    assert rejected(&bias,1,0) && rejected(&scale,1,2);
+    assert rejected(&nodes[0..2],1,1);
+    let injected = counts::graph(b"f()",&nodes,1);
+    match injected { Some(_) => { assert false; }, None => {}, }
+    let invalid = counts::packed_stream(b"f",&nodes,&nodes,1,1,false,true);
+    match invalid { Some(_) => { assert false; }, None => {}, }
+}
+
+fn refused(model: &[u64]) -> bool uses alloc {
+    let src = counts::fitted(b"readout",&model,false,false);
+    match src { Some(_) => false, None => true, }
+}
+
+fn shortcut(model: &[u64], teacher: &[u8], optimize: bool) -> Option<bool> uses alloc {
+    let code = direct::graph(b"sample",&model,&teacher,false,false,true,optimize)?;
+    Some(std::bytes::occurrences(&code,b"let mut x0 = ") == 0)
+}
+
+fn eligibility() -> Option<()> uses alloc {
+    let mut g = graph()?;
+    let start = g.len()-decoder::WORDS;
+    assert shortcut(&g,b"",true) == Some(true) && shortcut(&g,b"teacher",false) == Some(true);
+    assert shortcut(&g,b"",false) == Some(false) && shortcut(&g,b"teacher()",true) == None;
+    assert shortcut(&g,b"sample",true) == None && shortcut(&g,b"sample_count",true) == None;
+    g[start+16] = 256;
+    assert shortcut(&g,b"",true) == Some(false);
+    g[start+16] = 255;
+    g[start+129] = 256;
+    assert shortcut(&g,b"",true) == Some(false);
+    g[start+129] = 255;
+    g[start+29] = 256;
+    assert shortcut(&g,b"",true) == Some(false);
+    g[start+29] = 254;
+    assert shortcut(&g,b"",true) == Some(true);
+    g[0] = count::HORIZON;
+    assert shortcut(&g,b"",true) == None;
+    Some(())
+}
+
+#[test]
+fn only_independent_positions_can_skip_traversal() uses alloc {
+    assert eligibility() == Some(());
+}
+
+fn damaged() -> Option<()> uses alloc {
+    let mut g = graph()?;
+    let mut t = tree()?;
+    assert !refused(&g) && !refused(&t);
+    assert refused(&g[1..g.len()]) && refused(&t[0..0]);
+    g[sequence::COUNT+sequence::GRAPH] = 2;
+    assert refused(&g);
+    g[sequence::COUNT+sequence::GRAPH] = 1;
+    g[sequence::COUNT+360] = 0;
+    assert refused(&g);
+    t[0] = count::EDGES;
+    assert refused(&t);
+    t[0] = count::NODES;
+    t[sequence::COUNT+141] = 3;
+    assert refused(&t);
+    Some(())
+}
+
+#[test]
+fn reject_inconsistent_encoders_before_emitting() uses alloc {
+    assert damaged() == Some(());
+}

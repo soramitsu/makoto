@@ -1,0 +1,95 @@
+// Modules: transfer_rejection proof_attachment proof_input fee_receipt certified_outputs signed_payload transaction
+// Complete receipt and executed-wire hashes against rows of a kind, a
+// length, a digest and the hashed bytes. The private hash paths receive
+// opaque fields. They do not check a block or a signature.
+use payload::Span;
+
+#[derive(Copy)]
+struct Counts {
+    fees: usize,
+    wires: usize,
+}
+
+fn fee(digest: &[u8; 32], start: usize, end: usize, input: &[u8], stop: usize, some: bool, want: u64, n: &mut Counts) uses io {
+    let mut wire: [u8; 35] = [0; 35];
+    wire[0] = 9;
+    wire[1] = 8;
+    for i in 0usize..32 { wire[2 + i] = digest[i]; }
+    wire[34] = 6;
+    let mut good: bool = false;
+    match fee_receipt::trial_source(&wire, Span { start: start, end: end }, &input, Span { start: 3, end: stop }) {
+        Some(v) => { good = some && v == want; }
+        None => { good = !some; }
+    }
+    trial::agree(good, b"fee_receipt::source_matches", n.fees);
+    n.fees += 1;
+}
+
+fn wire(input: &[u8], end: usize, size: u64, digest: &[u8; 32], want: bool, n: &mut Counts) uses io {
+    let answer: bool = certified_outputs::trial_executed(&input, end, size, digest);
+    trial::agree(answer == want, b"certified_outputs::same_executed_wire", n.wires);
+    n.wires += 1;
+}
+
+fn fees(length: u64, digest: &[u8; 32], wrong: &[u8; 32], text: &[u8], n: &mut Counts) uses io, alloc {
+    // Two nonzero offsets, a one-byte signature and unrelated trailing data.
+    let mut input: Vec<u8> = vec_new();
+    trial::append(&mut input, b"\xff\xff\xff\x01\x07");
+    trial::decode(&text, &mut input);
+    let end: usize = input.len();
+    trial::append(&mut input, b"\x01\x00\xee");
+    fee(&digest, 2, 34, &input, end + 2, true, length, &mut n);
+    fee(&wrong, 2, 34, &input, end + 2, false, 0, &mut n);
+    fee(&digest, 2, 34, &input, end - 1, false, 0, &mut n);
+    fee(&digest, 2, 33, &input, end, false, 0, &mut n);
+    fee(&digest, 4, 36, &input, end, false, 0, &mut n);
+    fee(&digest, 34, 2, &input, end, false, 0, &mut n);
+    input[4] = input[4] ^ 1;
+    fee(&digest, 2, 34, &input, end, true, length, &mut n);
+}
+
+fn certificates(length: u64, digest: &[u8; 32], wrong: &[u8; 32], text: &[u8], n: &mut Counts) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::decode(&text, &mut data);
+    let end: usize = data.len();
+    assert length == end as u64 + 2;
+    wire(&data, end, length, &digest, true, &mut n);
+    wire(&data, end, length, &wrong, false, &mut n);
+    wire(&data, end, length - 1, &digest, false, &mut n);
+    wire(&data, end + 1, length + 1, &digest, false, &mut n);
+    wire(&data, 40, 42, &digest, false, &mut n);
+    let mut altered: Vec<u8> = vec_new();
+    trial::append(&mut altered, &data);
+    trial::append(&mut altered, b"\x02\x01\x00");
+    for i in 24usize..40 { altered[i] = 0; }
+    wire(&altered, end, length, &digest, true, &mut n);
+    altered[end - 1] = altered[end - 1] ^ 1;
+    wire(&altered, end, length, &digest, false, &mut n);
+}
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut n: Counts = Counts { fees: 0, wires: 0 };
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        assert row.count == 4;
+        let length: u64 = trial::number(&data[row.start[1]..row.stop[1]]);
+        let digest: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
+        let mut wrong: [u8; 32] = digest;
+        wrong[0] = wrong[0] ^ 1;
+        if trial::same(&data[row.start[0]..row.stop[0]], b"fee") {
+            fees(length, &digest, &wrong, &data[row.start[3]..row.stop[3]], &mut n);
+        } else {
+            assert trial::same(&data[row.start[0]..row.stop[0]], b"certificate");
+            certificates(length, &digest, &wrong, &data[row.start[3]..row.stop[3]], &mut n);
+        }
+        at = stop + 1;
+    }
+    trial::matched(b"fee_receipt::source_matches", n.fees);
+    trial::matched(b"certified_outputs::same_executed_wire", n.wires);
+}

@@ -1,0 +1,1601 @@
+// Execution of Core statements (kotowari/03-core.md sections 4 and 6.4) and
+// the dynamic contract checks. int_body flattens bodies to code, int_state
+// keeps frames and records, int_builtin runs the intrinsics.
+//
+// The machine steps one task statement by statement and can leave it at a
+// switch point deep inside its calls. The scheduler then continues with
+// the frames of another task.
+use image::Image;
+use image::list;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_USIZE;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_U128;
+use core_ids::TY_REFINED;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::LOCALDECL_TY;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_VARIANT;
+use core_ids::SPECPATTERN_INT;
+use core_ids::SPECPATTERN_BOOL;
+use core_ids::SPECPATTERN_WILDCARD;
+use core_ids::CLAUSEORIGIN_REFINEMENT;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::BINDER_ID;
+use core_ids::BINDER_NAME;
+use core_ids::BINDER_RANGE;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::INTRINSIC_PRINTLN;
+use core_ids::INTRINSIC_READBYTE;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_PRINTBIGINT;
+use core_ids::INTRINSIC_PRINTBIGUINT;
+use core_ids::HOSTOP_WIPE;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTVARIANTCHECK_VARIANT;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTIF_COND;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_BOOL;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::ARG_VALUE;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_MUT;
+use core_ids::ARG_CONST;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVSTRUCT_TY;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::RVVARIANT_TY;
+use core_ids::UNOP_NEG;
+use core_ids::UNOP_NOT;
+use core_ids::UNOP_BITNOT;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_GT;
+use core_ids::OPERAND_CONST;
+use core_ids::CONSTVAL_BYTES;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_FIELD;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SITE;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTBY_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTFORALL_BINDERS;
+use core_ids::GHOSTFORALL_GUARD;
+use core_ids::GHOSTFORALL_PROP;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTMATCH_SCRUTINEE;
+use core_ids::GHOSTARM_PATTERN;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTLET_DST;
+use core_ids::GHOSTLET_VALUE;
+use core_ids::GHOSTCALL_ARGS;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::GHOSTIF_COND;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_types::put;
+use core_types::put_text;
+use core_types::base;
+use int_heap::V;
+use int_state::Exec;
+use int_state::NOTHING;
+use int_state::RUNNING;
+use int_state::AT_SITE;
+
+// How a run segment of a task ended.
+pub const ABORTED: u64 = 0;
+pub const RETURNS: u64 = 1;
+const LEAVES: u64 = 2;
+// Only for a watched frame: before a statement, and after a callee.
+pub const PAUSED: u64 = 3;
+pub const ANSWERED: u64 = 4;
+
+// ---- Values of assignments ---------------------------------------------------------
+
+// The operands of an aggregate as the elements of a new block.
+fn collect(x: &mut Exec, p: &Image, items: u64) -> u64 uses alloc {
+    let n = len(&p,items);
+    if n == 0 { return 0; }
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h,d,i,NOTHING); }
+    for i in 0usize..n {
+        let v = int_state::operand(&mut x,&p,item(&p,items,i));
+        if v.t == 0 { int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: d }); return 0; }
+        int_heap::set(&mut x.h,d,i,v);
+    }
+    d
+}
+
+fn drop_value(x: &mut Exec, v: V) uses alloc { if v.t & 16 != 0 { int_heap::release(&mut x.h,v); } }
+
+fn coerce(x: &mut Exec, p: &Image, s: u64, dst: u64, o: u64) -> V uses alloc {
+    let v = int_state::operand(&mut x,&p,o);
+    if v.t == 0 { return v; }
+    let to = get(&p,item(&p,get(&p,x.func,FUNC_LOCALS),dst as usize),LOCALDECL_TY);
+    let k = tag(&p,to);
+    if x.check && k == TY_REFINED {
+        let known = int_state::operand_type(&x,&p,o);
+        let from = if known == 0 { int_types::strip(&p,to) } else { known };
+        let ids = int_types::missing(&p,from,to);
+        let name = name_of(&x,&p);
+        for i in 0usize..ids.len() {
+            int_eval::fresh(&mut x.e,true);
+            let r = int_eval::refinement_holds(&mut x.e,&mut x.h,&p,ids[i],v);
+            int_state::record(&mut x,name,AT_SITE,get(&p,s,STMT_SITE),int_state::REFINEMENT,(i+1) as u64,get(&p,s,STMT_SPAN),r,true);
+        }
+    }
+    if k != TY_BIGINT && k != TY_BIGUINT { return v; }
+    if !int_heap::is_int(v) { return int_state::broken(&mut x,b"an integer operand is not an integer"); }
+    if k == TY_BIGUINT && int_heap::is_negative(v) {
+        drop_value(&mut x,v);
+        int_state::fault(&mut x,int_heap::OVERFLOW,s);
+        return NOTHING;
+    }
+    int_heap::with_type(v,if k == TY_BIGINT { int_heap::BIGINT } else { int_heap::BIGUINT })
+}
+
+fn unary(x: &mut Exec, p: &Image, s: u64, a: u64) -> V uses alloc {
+    let op = get(&p,a,RVUNARY_OP);
+    let v = int_state::operand(&mut x,&p,get(&p,a,RVUNARY_ARG));
+    if v.t == 0 { return v; }
+    if op == UNOP_NOT {
+        if v.t & 31 != int_heap::BOOL { return int_state::broken(&mut x,b"`!` of a non-bool"); }
+        return int_heap::boolean(v.d == 0);
+    }
+    if !int_heap::is_int(v) { return int_state::broken(&mut x,b"an integer operand is not an integer"); }
+    let ty = int_heap::int_type(v);
+    if ty == int_heap::BIGUINT { return int_state::broken(&mut x,b"an integer operand is not an integer"); }
+    if ty == int_heap::BIGINT {
+        let r: V = if op == UNOP_NEG { int_heap::negate(&mut x.h,ty,v) } else { int_heap::complement(&mut x.h,ty,v) };
+        drop_value(&mut x,v);
+        return r;
+    }
+    if op == UNOP_BITNOT {
+        let r = int_heap::complement_at(&mut x.h,ty,v);
+        drop_value(&mut x,v);
+        return r;
+    }
+    let r = int_heap::negate(&mut x.h,ty,v);
+    drop_value(&mut x,v);
+    if int_heap::is_signed(ty) && int_heap::contains(&x.h,ty,r) { return r; }
+    drop_value(&mut x,r);
+    int_state::fault(&mut x,int_heap::OVERFLOW,s);
+    NOTHING
+}
+
+fn compared(op: u64, c: i32) -> V {
+    int_heap::boolean(if op == BINOP_LT { c < 0 } else if op == BINOP_LE { c <= 0 } else if op == BINOP_GT { c > 0 } else { c >= 0 })
+}
+
+// Arithmetic on arbitrary-precision integers. A fault has the tag of
+// int_heap::fault.
+fn big_binary(x: &mut Exec, op: u64, a: V, b: V) -> V uses alloc {
+    let ty = int_heap::int_type(a);
+    let mut r = NOTHING;
+    if op == BINOP_ADD { r = int_heap::add(&mut x.h,ty,a,b); }
+    else if op == BINOP_SUB { r = int_heap::subtract(&mut x.h,ty,a,b); }
+    else if op == BINOP_MUL { r = int_heap::multiply(&mut x.h,ty,a,b); }
+    else if op == BINOP_DIV || op == BINOP_REM {
+        if int_heap::is_zero(b) { return int_heap::fault(int_heap::DIV_ZERO); }
+        r = int_heap::divide(&mut x.h,ty,a,b,op == BINOP_REM);
+    }
+    else if op >= BINOP_BITAND && op <= BINOP_BITXOR { r = int_heap::bitwise(&mut x.h,ty,a,b,op-BINOP_BITAND); }
+    else if op == BINOP_SHL || op == BINOP_SHR {
+        if b.t != int_heap::number(INTTY_U32,0).t { return int_state::broken(&mut x,b"invalid shift count"); }
+        if op == BINOP_SHL { return int_heap::shift_left(&mut x.h,ty,a,b.d as u32); }
+        return int_heap::shift_right(&mut x.h,ty,a,b.d as u32);
+    }
+    else { return int_state::broken(&mut x,b"invalid arbitrary-precision operator"); }
+    if ty == int_heap::BIGUINT && int_heap::is_negative(r) {
+        drop_value(&mut x,r);
+        return int_heap::fault(int_heap::OVERFLOW);
+    }
+    r
+}
+
+fn binary(x: &mut Exec, p: &Image, s: u64, a: u64) -> V uses alloc {
+    let op = get(&p,a,RVBINARY_OP);
+    let l = int_state::operand(&mut x,&p,get(&p,a,RVBINARY_LHS));
+    if l.t == 0 { return l; }
+    let r = int_state::operand(&mut x,&p,get(&p,a,RVBINARY_RHS));
+    if r.t == 0 { return r; }
+    let mut out = NOTHING;
+    if op == BINOP_EQ || op == BINOP_NE {
+        if x.comparing && l.t & 31 == int_heap::INT && r.t & 31 == int_heap::INT && x.orders.len() < 32 {
+            let ty = int_heap::int_type(l);
+            if ty == int_heap::int_type(r) && ty < INTTY_U128 {
+                let c = int_heap::compare_int(&x.h,l,r);
+                let ok = vec_try_reserve(&mut x.orders,1);
+                assert ok;
+                vec_push(&mut x.orders,if c < 0 { 0u64 } else if c == 0 { 1u64 } else { 2u64 });
+            }
+        }
+        let equal = l.t == r.t && l.d == r.d || int_heap::same(&mut x.h,l,r);
+        out = int_heap::boolean(equal == (op == BINOP_EQ));
+    }
+    else if !int_heap::is_int(l) || !int_heap::is_int(r) { return int_state::broken(&mut x,b"an integer operand is not an integer"); }
+    else if op > BINOP_NE { let c = int_heap::compare_int(&x.h,l,r); out = compared(op,c); }
+    else {
+        let ty = int_heap::int_type(l);
+        if ty >= int_heap::BIGINT { out = big_binary(&mut x,op,l,r); }
+        else { out = int_heap::arith(&mut x.h,op,ty,l,r); }
+    }
+    drop_value(&mut x,l);
+    drop_value(&mut x,r);
+    if int_heap::is_fault(out) { int_state::fault(&mut x,out.d,s); return NOTHING; }
+    out
+}
+
+fn cast(x: &mut Exec, p: &Image, s: u64, a: u64) -> V uses alloc {
+    let v = int_state::operand(&mut x,&p,get(&p,a,RVCAST_ARG));
+    if v.t == 0 { return v; }
+    if !int_heap::is_int(v) { return int_state::broken(&mut x,b"an integer operand is not an integer"); }
+    let to = get(&p,a,RVCAST_TO);
+    if get(&p,a,RVCAST_WRAPPING) == 1 {
+        let r = int_heap::wrap(&mut x.h,to,v);
+        drop_value(&mut x,v);
+        return r;
+    }
+    if int_heap::contains(&x.h,to,v) { return int_heap::with_type(v,to); }
+    drop_value(&mut x,v);
+    int_state::fault(&mut x,int_heap::OVERFLOW,s);
+    NOTHING
+}
+
+fn rvalue(x: &mut Exec, p: &Image, s: u64, dst: u64, rv: u64) -> V uses alloc {
+    let k = tag(&p,rv);
+    let a = payload(&p,rv);
+    if k == RVALUE_USE { return int_state::operand(&mut x,&p,a); }
+    if k == RVALUE_BINARY { return binary(&mut x,&p,s,a); }
+    if k == RVALUE_LOAD { return int_state::read_place(&mut x,&p,a); }
+    if k == RVALUE_CAST { return cast(&mut x,&p,s,a); }
+    if k == RVALUE_LEN {
+        let n = int_state::place_length(&mut x,&p,a);
+        if x.stop != RUNNING { return NOTHING; }
+        return int_heap::number(INTTY_USIZE,n as u64);
+    }
+    if k == RVALUE_UNARY { return unary(&mut x,&p,s,a); }
+    if k == RVALUE_COERCE { return coerce(&mut x,&p,s,dst,a); }
+    if k == RVALUE_STRUCT {
+        let d = collect(&mut x,&p,get(&p,a,RVSTRUCT_FIELDS));
+        if x.stop != RUNNING { return NOTHING; }
+        return V { t: int_heap::STRUCT | (get(&p,a,RVSTRUCT_TY) << 32), d: d };
+    }
+    if k == RVALUE_ARRAY {
+        let d = collect(&mut x,&p,a);
+        if x.stop != RUNNING { return NOTHING; }
+        return V { t: int_heap::ARRAY, d: d };
+    }
+    if k == RVALUE_REPEAT {
+        let v = int_state::operand(&mut x,&p,get(&p,a,RVREPEAT_ELEM));
+        if v.t == 0 { return v; }
+        let n = get(&p,a,RVREPEAT_LEN);
+        let r = repeated(&mut x,v,n as usize);
+        drop_value(&mut x,v);
+        return r;
+    }
+    if k == RVALUE_SOME {
+        let v = int_state::operand(&mut x,&p,a);
+        if v.t == 0 { return v; }
+        return int_heap::wrap_one(&mut x.h,int_heap::SOME,v);
+    }
+    if k == RVALUE_NONE { return int_heap::plain(int_heap::NONE); }
+    if k == RVALUE_VARIANT {
+        let ty = get(&p,a,RVVARIANT_TY) << 32;
+        let index = get(&p,a,RVVARIANT_INDEX);
+        let d = collect(&mut x,&p,get(&p,a,RVVARIANT_FIELDS));
+        if x.stop != RUNNING { return NOTHING; }
+        if d == 0 { return V { t: int_heap::ENUM | ty, d: index }; }
+        x.h.cells[(d as usize)+int_heap::EXTRA] = index;
+        return V { t: int_heap::VARIANT | ty, d: d };
+    }
+    if k == RVALUE_TAG {
+        let v = int_state::borrow_place(&mut x,&p,a);
+        if v.t == 0 { return v; }
+        if x.window { return int_state::broken(&mut x,b"the tag of a window"); }
+        let n = tag_of(&x,v);
+        if n == int_eval::NO_STATE { return int_state::broken(&mut x,b"the tag of a value that is not an enum or Option"); }
+        return int_heap::number(INTTY_U32,n);
+    }
+    let v = int_state::operand(&mut x,&p,a);
+    if v.t == 0 { return v; }
+    if k == RVALUE_UNPACK {
+        if v.t & 31 != int_heap::STRUCT || int_heap::len(&x.h,v.d) != 1 { return int_state::broken(&mut x,b"Unpack requires a single-field struct"); }
+    } else if v.t & 31 != int_heap::BOXED { return int_state::broken(&mut x,b"Unbox of a value that is not a Box"); }
+    let r = int_heap::copy_at(&mut x.h,v.d,0);
+    int_heap::release(&mut x.h,v);
+    r
+}
+
+fn repeated(x: &mut Exec, v: V, n: usize) -> V uses alloc {
+    if n == 0 { return int_heap::plain(int_heap::ARRAY); }
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    let mut c = (d as usize)+int_heap::HEAD;
+    let end = c+2*n;
+    while c < end { x.h.cells[c] = v.t; x.h.cells[c+1] = v.d; c += 2; }
+    if v.t & 16 != 0 && v.d != 0 { x.h.cells[v.d as usize] += n as u64; }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+// The variant index of a value itself, not of what a Box in front holds.
+fn tag_of(x: &Exec, v: V) -> u64 {
+    if v.t & 31 == int_heap::BOXED || v.t & 31 == int_heap::SHARED { return int_eval::NO_STATE; }
+    int_eval::tag_of(&x.h,v)
+}
+
+// ---- Contract checks ------------------------------------------------------------------
+
+fn decide(x: &mut Exec, p: &Image, expr: u64) -> V uses alloc {
+    int_eval::fresh(&mut x.e,true);
+    int_eval::truth(&mut x.e,&mut x.h,&p,expr)
+}
+
+fn name_of(x: &Exec, p: &Image) -> u64 { get(&p,x.func,FUNC_NAME) }
+
+// Check clauses in the current specification state. A clause from a
+// refinement has that class and the others `class`, each numbered within
+// its class. Refinements count on from `base`. Binders of an enclosing proof
+// are not in scope.
+fn check_clauses(x: &mut Exec, p: &Image, clauses: u64, name: u64, place: u64, site: u64, class: u64, base: u64) uses alloc {
+    let mut n = 0u64;
+    let mut r = base;
+    let outer = x.e.outer_len;
+    x.e.outer_len = 0;
+    for i in 0usize..len(&p,clauses) {
+        let c = item(&p,clauses,i);
+        let v = decide(&mut x,&p,get(&p,c,CLAUSE_PROP));
+        if get(&p,c,CLAUSE_ORIGIN) == CLAUSEORIGIN_REFINEMENT {
+            r += 1;
+            int_state::record(&mut x,name,place,site,int_state::REFINEMENT,r,get(&p,c,CLAUSE_SPAN),v,true);
+        } else {
+            n += 1;
+            int_state::record(&mut x,name,place,site,class,n,get(&p,c,CLAUSE_SPAN),v,true);
+        }
+    }
+    x.e.outer_len = outer;
+}
+
+// The harness checks the requires clauses of a function it calls.
+pub fn check_entry(x: &mut Exec, p: &Image, frame: u64) uses alloc {
+    let fid = int_state::meta(&x,frame,int_state::CALLEE) as usize;
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid);
+    int_state::look_at_parameters(&mut x,frame,len(&p,get(&p,func,FUNC_PARAMS)));
+    check_clauses(&mut x,&p,get(&p,func,FUNC_REQUIRES),get(&p,func,FUNC_NAME),int_state::AT_ENTRY,0,int_state::PRECONDITION,0);
+}
+
+// The components of a measure as a sequence, or the first failure. They
+// share one step budget.
+fn measure(x: &mut Exec, p: &Image, list: u64) -> V uses alloc {
+    int_eval::fresh(&mut x.e,true);
+    let n = len(&p,list);
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h,d,i,NOTHING); }
+    let all = V { t: int_heap::ARRAY, d: d };
+    for i in 0usize..n {
+        let v = int_eval::evaluate(&mut x.e,&mut x.h,&p,item(&p,list,i));
+        if int_eval::is_failure(v) { int_heap::release(&mut x.h,all); return v; }
+        int_heap::set(&mut x.h,d,i,v);
+        if !int_heap::is_int(v) {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"internal: a measure evaluated to ");
+            int_eval::describe(&mut x.h,v,&mut text,200);
+            int_heap::release(&mut x.h,all);
+            return int_eval::unknown(&mut x.h,&text);
+        }
+    }
+    all
+}
+
+// Whether the second measure is below the first: at the first difference it
+// is smaller, and the first is not negative there. A failure of either is
+// the answer. The caller keeps both.
+fn descends(x: &mut Exec, before: V, now: V) -> V {
+    if int_eval::is_failure(before) { int_heap::retain(&mut x.h,before); return before; }
+    if int_eval::is_failure(now) { int_heap::retain(&mut x.h,now); return now; }
+    let n = int_heap::len(&x.h,before.d);
+    let m = int_heap::len(&x.h,now.d);
+    let mut i = 0usize;
+    while i < n && i < m {
+        let a = int_heap::at(&x.h,before.d,i);
+        let b = int_heap::at(&x.h,now.d,i);
+        let c = int_heap::compare_int(&x.h,b,a);
+        if c != 0 { return int_heap::boolean(c < 0 && !int_heap::is_negative(a)); }
+        i += 1;
+    }
+    int_heap::boolean(false)
+}
+
+fn slot_pair(x: &Exec, c: usize) -> V { V { t: x.h.cells[c], d: x.h.cells[c+1] } }
+
+// The checks before the head of a loop: its invariants, then the measure.
+fn loop_top(x: &mut Exec, p: &Image, s: u64, slot: u64) uses alloc {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let site = get(&p,s,STMT_SITE);
+    let name = name_of(&x,&p);
+    let locals = x.b.info[int_body::INFO*(x.fid as usize)+int_body::LOCALS];
+    let c = x.base+2*((locals+slot) as usize);
+    let before = slot_pair(&x,c);
+    let class = if before.t == 0 { int_state::INVARIANT_ENTRY } else { int_state::INVARIANT_PRESERVED };
+    int_state::look(&mut x);
+    let clauses = get(&p,a,STMTWHILE_INVARIANTS);
+    for i in 0usize..len(&p,clauses) {
+        let q = item(&p,clauses,i);
+        let v = decide(&mut x,&p,get(&p,q,CLAUSE_PROP));
+        int_state::record(&mut x,name,AT_SITE,site,class,(i+1) as u64,get(&p,q,CLAUSE_SPAN),v,true);
+    }
+    let now = measure(&mut x,&p,get(&p,a,STMTWHILE_DECREASES));
+    if before.t != 0 {
+        let r = descends(&mut x,before,now);
+        int_state::record(&mut x,name,AT_SITE,site,int_state::TERMINATION,1,get(&p,s,STMT_SPAN),r,true);
+        int_heap::release(&mut x.h,before);
+    }
+    x.h.cells[c] = now.t;
+    x.h.cells[c+1] = now.d;
+}
+
+// Every ensures clause, then the result and the &mut referents of aggregate
+// types that contain a refinement.
+fn check_return(x: &mut Exec, p: &Image, s: u64, v: V) uses alloc {
+    let row = int_body::INFO*(x.fid as usize);
+    let name = name_of(&x,&p);
+    let site = get(&p,s,STMT_SITE);
+    let codes = x.b.info[row+int_body::CLAUSES] as usize;
+    if codes != 0 {
+        // Value parameters show their entry values, &mut parameters the
+        // final ones.
+        let n = x.b.info[row+int_body::PARAMS] as usize;
+        let params = get(&p,x.func,FUNC_PARAMS);
+        let entry = int_state::meta(&x,x.frame,int_state::ENTRY_STATE);
+        let view = int_heap::block(&mut x.h,2*n,n as u64);
+        for i in 0usize..n {
+            let now = get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_REFMUT;
+            let e: V = if now { slot_pair(&x,x.base+2*i) } else { int_heap::at(&x.h,entry,i) };
+            int_heap::retain(&mut x.h,e);
+            int_heap::set(&mut x.h,view,i,e);
+        }
+        let head = int_heap::HEAD;
+        let known = int_heap::len(&x.h,entry);
+        int_eval::state(&mut x.e,(view as usize)+head,n,entry+(head as u64),known);
+        x.e.answer = v;
+        x.e.executable = true;
+        let clauses = get(&p,x.func,FUNC_ENSURES);
+        for i in 0usize..len(&p,clauses) {
+            let code = x.b.lists[codes+1+i];
+            if code == 0 { continue; }
+            let c = item(&p,clauses,i);
+            let r = decide(&mut x,&p,get(&p,c,CLAUSE_PROP));
+            int_state::record(&mut x,name,AT_SITE,site,code >> 32,code & 4294967295,get(&p,c,CLAUSE_SPAN),r,true);
+        }
+        x.e.answer = NOTHING;
+        x.e.executable = false;
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: view });
+    }
+    let shapes = x.b.info[row+int_body::SHAPES] as usize;
+    if shapes == 0 { return; }
+    let mut r = x.b.info[row+int_body::REFINED];
+    let locals = get(&p,x.func,FUNC_LOCALS);
+    for i in 0usize..x.b.lists[shapes] as usize {
+        let k = x.b.lists[shapes+1+i];
+        let mut value = v;
+        let mut ty = get(&p,x.func,FUNC_RET);
+        if k > 0 {
+            value = int_state::slot_value(&x,k-1);
+            ty = get(&p,item(&p,locals,(k-1) as usize),LOCALDECL_TY);
+            if value.t == 0 { continue; }
+        }
+        r += 1;
+        int_eval::fresh(&mut x.e,true);
+        let good = int_eval::well_formed(&mut x.e,&mut x.h,&p,value,ty);
+        int_state::record(&mut x,name,AT_SITE,site,int_state::REFINEMENT,r,get(&p,s,STMT_SPAN),good,true);
+    }
+}
+
+fn owns_storage(x: &Exec, v: V) -> bool {
+    let k = v.t & 31;
+    if k == int_heap::VECTOR || k == int_heap::BOXED || k == int_heap::SHARED { return true; }
+    if k != int_heap::VARIANT && k != int_heap::ARRAY && k != int_heap::STRUCT && k != int_heap::SOME { return false; }
+    for i in 0usize..int_heap::len(&x.h,v.d) { if owns_storage(&x,int_heap::at(&x.h,v.d,i)) { return true; } }
+    false
+}
+
+// No linear value and no value with heap storage may stay in a local the
+// function owns.
+fn check_consumed(x: &mut Exec, p: &Image, s: u64) uses alloc {
+    let at = x.b.info[int_body::INFO*(x.fid as usize)+int_body::OWNING] as usize;
+    if at == 0 { return; }
+    for i in 0usize..x.b.lists[at] as usize {
+        let code = x.b.lists[at+1+i];
+        let v = int_state::slot_value(&x,code/2);
+        if v.t == 0 { continue; }
+        let mut text: Vec<u8> = vec_new();
+        if code%2 == 1 {
+            put(&mut text,b"linear local #");
+            int_heap::put_word(&mut text,code/2);
+            put(&mut text,b" is not consumed at `Return`");
+        } else if owns_storage(&x,v) {
+            put(&mut text,b"local #");
+            int_heap::put_word(&mut text,code/2);
+            put(&mut text,b" still holds heap storage at `Return` (missing `Drop`)");
+        } else { continue; }
+        int_state::record_conformance(&mut x,&p,s,&text);
+    }
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+// Take a snapshot of the parameters of a frame that is about to start. A
+// &mut aggregate whose entry value nothing observes is left out: sharing it
+// would force a copy at the first write.
+fn enter(x: &mut Exec, p: &Image, frame: u64) uses alloc {
+    if !x.check { return; }
+    let fid = int_state::meta(&x,frame,int_state::CALLEE);
+    let row = int_body::INFO*(fid as usize);
+    let n = x.b.info[row+int_body::PARAMS] as usize;
+    if n == 0 { return; }
+    let needed = x.b.info[row+int_body::SNAPSHOT] == 1;
+    let params = get(&p,x.b.info[row+int_body::FUNC],FUNC_PARAMS);
+    let entry = int_heap::block(&mut x.h,2*n,n as u64);
+    let slots = int_state::slots_of(frame);
+    for i in 0usize..n {
+        let mut v = slot_pair(&x,slots+2*i);
+        let k = v.t & 31;
+        if !needed && (k == int_heap::ARRAY || k == int_heap::STRUCT || k == int_heap::VECTOR) && v.t & int_heap::GHOST == 0
+            && get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_REFMUT { v = NOTHING; }
+        int_heap::retain(&mut x.h,v);
+        int_heap::set(&mut x.h,entry,i,v);
+    }
+    let c = (frame as usize)+int_heap::HEAD+2*int_state::ENTRY_STATE;
+    x.h.cells[c] = int_heap::ARRAY;
+    x.h.cells[c+1] = entry;
+}
+
+// A failure as the reason why a ghost value is unknown. Takes the failure.
+fn explain(x: &mut Exec, before: &[u8], r: V) -> V uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&before);
+    int_heap::put_text(&x.h,r.d,&mut text);
+    int_heap::release(&mut x.h,r);
+    int_eval::unknown(&mut x.h,&text)
+}
+
+// What a ghost slot holds after an evaluation at a site.
+fn ghost_slot(x: &mut Exec, name: u64, site: u64, r: V, before: &[u8]) -> V uses alloc {
+    if !int_eval::is_failure(r) { return V { t: r.t | int_heap::GHOST, d: r.d }; }
+    if int_eval::is_unknown(r) { return r; }
+    int_state::record_domain(&mut x,name,site,r);
+    explain(&mut x,&before,r)
+}
+
+fn no_argument(x: &mut Exec) -> bool uses alloc { int_state::internal(&mut x,b"missing argument") }
+
+// Bind value arguments, loans and scratch buffers to the parameters from
+// `first` on, in source order.
+fn bind(x: &mut Exec, p: &Image, frame: u64, func: u64, first: usize, args: u64) -> bool uses alloc {
+    let params = get(&p,func,FUNC_PARAMS);
+    let mut a = 0usize;
+    for k in first..len(&p,params) {
+        if get(&p,item(&p,params,k),PARAM_MODE) == PARAMMODE_GHOST { continue; }
+        if a == len(&p,args) { return no_argument(&mut x); }
+        let arg = item(&p,args,a);
+        a += 1;
+        let kind = tag(&p,arg);
+        let c = payload(&p,arg);
+        let mut v = NOTHING;
+        if kind == ARG_VALUE { v = int_state::operand(&mut x,&p,c); }
+        else if kind == ARG_SHARED {
+            v = int_state::read_place(&mut x,&p,c);
+            // A subloan of an external record stays valid for the whole run.
+            let root = x.h.cells[x.base+2*(get(&p,c,PLACE_LOCAL) as usize)];
+            if root & int_state::LENT != 0 && !x.window && v.t & 31 == int_heap::STRUCT { v = V { t: v.t | int_state::LENT, d: v.d }; }
+        }
+        else if kind == ARG_MUT {
+            if len(&p,get(&p,c,PLACE_PROJ)) == 0 {
+                let l = get(&p,c,PLACE_LOCAL);
+                v = int_state::slot_value(&x,l);
+                if v.t == 0 { return int_state::no_value(&mut x,&p,l); }
+                x.h.cells[x.base+2*(l as usize)] = 0;
+            } else { v = int_state::take_place(&mut x,&p,c); }
+        }
+        else if kind == ARG_CONST { v = int_state::constant(&mut x,&p,c,get(&p,item(&p,get(&p,func,FUNC_LOCALS),k),LOCALDECL_TY)); }
+        else {
+            x.workspace += c;
+            let before = int_state::meta(&x,frame,int_state::SCRATCH);
+            int_state::set_meta(&mut x,frame,int_state::SCRATCH,before+c);
+            if x.workspace > x.max_workspace { return int_state::halt(&mut x,int_state::WORKSPACE,b""); }
+            v = repeated(&mut x,int_heap::number(INTTY_U8,0),c as usize);
+        }
+        if v.t == 0 { return false; }
+        int_state::put_slot(&mut x,frame,k,v);
+    }
+    true
+}
+
+// Finish a call in the caller, which is the running frame: release scratch,
+// release a lock, write back &mut referents and store the result.
+pub fn complete(x: &mut Exec, p: &Image, frame: u64, v: V) -> bool uses alloc {
+    let s = int_state::meta(&x,frame,int_state::CALLER);
+    let kind = get(&p,s,STMT_KIND);
+    let a = payload(&p,kind);
+    let locking = tag(&p,kind) == STMTKIND_WITHLOCK;
+    let args = if locking { get(&p,a,STMTWITHLOCK_ARGS) } else { get(&p,a,STMTCALL_ARGS) };
+    let dst = if locking { get(&p,a,STMTWITHLOCK_DST) } else { get(&p,a,STMTCALL_DST) };
+    let slots = int_state::slots_of(frame);
+    x.workspace -= int_state::meta(&x,frame,int_state::SCRATCH);
+    if locking {
+        let held = slot_pair(&x,slots);
+        if held.t & 31 == 0 { return int_state::internal(&mut x,b"a lock body left its content uninitialised"); }
+        let id = int_state::meta(&x,frame,int_state::LOCKED)-1;
+        let k = int_sched::cell(&x.s,id);
+        if k == int_sched::MISSING { return int_state::internal(&mut x,b"a lock body consumed its cell"); }
+        if int_sched::content(&x.s,k).t != 0 {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"unlock of mutex cell ");
+            int_heap::put_word(&mut text,id);
+            put(&mut text,b", which is not locked");
+            return int_state::internal(&mut x,&text);
+        }
+        x.h.cells[slots] = 0;
+        int_sched::put_content(&mut x.s,k,held);
+    }
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),int_state::meta(&x,frame,int_state::CALLEE) as usize);
+    let params = get(&p,func,FUNC_PARAMS);
+    let mut i = 0usize;
+    let mut k = if locking { 1usize } else { 0usize };
+    while i < len(&p,args) && k < len(&p,params) {
+        if get(&p,item(&p,params,k),PARAM_MODE) == PARAMMODE_GHOST { k += 1; continue; }
+        let arg = item(&p,args,i);
+        if tag(&p,arg) == ARG_MUT {
+            let r = slot_pair(&x,slots+2*k);
+            if r.t & 31 == 0 || r.t & int_heap::GHOST != 0 { return int_state::internal(&mut x,b"a &mut referent has no value at return"); }
+            x.h.cells[slots+2*k] = 0;
+            if !int_state::write_place(&mut x,&p,payload(&p,arg),r) { return false; }
+        }
+        i += 1;
+        k += 1;
+    }
+    if dst != 0 { int_state::store(&mut x,dst-1,v); } else { drop_value(&mut x,v); }
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+    true
+}
+
+// Console operations and os_wipe, whose arguments are not bound as
+// parameters.
+fn console(x: &mut Exec, p: &Image, intrinsic: u64, dst: u64, args: u64) -> bool uses alloc, io {
+    let k = tag(&p,intrinsic);
+    if k == INTRINSIC_READBYTE {
+        let mut v = int_heap::plain(int_heap::NONE);
+        if x.live {
+            match read_byte() { Some(b) => { v = int_heap::wrap_one(&mut x.h,int_heap::SOME,int_heap::number(INTTY_U8,b as u64)); }, None => {}, }
+        }
+        if dst != 0 { int_state::store(&mut x,dst-1,v); } else { drop_value(&mut x,v); }
+        return true;
+    }
+    if k == INTRINSIC_PRINTLN { return int_state::emit(&mut x,b"\n"); }
+    if len(&p,args) != 1 { return int_state::internal(&mut x,b"a print intrinsic without its argument"); }
+    let arg = item(&p,args,0);
+    let a = payload(&p,arg);
+    if k == INTRINSIC_HOST {
+        if tag(&p,arg) != ARG_MUT { return int_state::internal(&mut x,b"invalid byte wipe argument"); }
+        let n = int_state::place_length(&mut x,&p,a);
+        if x.stop != RUNNING { return false; }
+        let zeros = repeated(&mut x,int_heap::number(INTTY_U8,0),n);
+        let before = int_state::borrow_place(&mut x,&p,a);
+        let vector = !x.window && before.t & 31 == int_heap::VECTOR;
+        if vector {
+            let c = int_state::locate(&mut x,&p,a);
+            let own = int_state::own_at(&mut x,c);
+            for i in 0usize..n { int_heap::set(&mut x.h,own.d,i,int_heap::number(INTTY_U8,0)); }
+            int_heap::release(&mut x.h,zeros);
+        } else if !int_state::write_place(&mut x,&p,a,zeros) { return false; }
+        if dst != 0 { int_state::store(&mut x,dst-1,int_heap::number(INTTY_I64,0)); }
+        return true;
+    }
+    if tag(&p,arg) != ARG_VALUE { return int_state::internal(&mut x,b"a print intrinsic without its argument"); }
+    let mut text: Vec<u8> = vec_new();
+    if k == INTRINSIC_PRINTSTR {
+        if tag(&p,a) != OPERAND_CONST || tag(&p,payload(&p,a)) != CONSTVAL_BYTES { return int_state::internal(&mut x,b"print_str without a byte string"); }
+        let list = payload(&p,payload(&p,a));
+        let n = len(&p,list);
+        let ok = vec_try_reserve(&mut text,n);
+        assert ok;
+        for i in 0usize..n { vec_push(&mut text,item(&p,list,i) as u8); }
+        return int_state::emit(&mut x,&text);
+    }
+    let v = int_state::operand(&mut x,&p,a);
+    if v.t == 0 { return false; }
+    if int_heap::is_int(v) { int_heap::put_int(&mut x.h,v,&mut text); }
+    else if v.t & 31 == int_heap::BOOL { if v.d == 1 { put(&mut text,b"true"); } else { put(&mut text,b"false"); } }
+    else { return int_state::internal(&mut x,b"a print intrinsic with a bad argument"); }
+    drop_value(&mut x,v);
+    int_state::emit(&mut x,&text)
+}
+
+fn is_console(p: &Image, intrinsic: u64) -> bool {
+    let k = tag(&p,intrinsic);
+    k <= INTRINSIC_READBYTE || k == INTRINSIC_PRINTBIGINT || k == INTRINSIC_PRINTBIGUINT
+        || k == INTRINSIC_HOST && payload(&p,intrinsic) == HOSTOP_WIPE
+}
+
+// The descent of a call to the running function itself.
+fn recursive_descent(x: &mut Exec, p: &Image, frame: u64, func: u64, n: usize) -> V uses alloc {
+    let list = get(&p,func,FUNC_DECREASES);
+    let c = (x.frame as usize)+int_heap::HEAD+2*int_state::MEASURE;
+    if x.h.cells[c] == 0 {
+        let entry = int_state::meta(&x,x.frame,int_state::ENTRY_STATE)+(int_heap::HEAD as u64);
+        int_eval::state(&mut x.e,entry as usize,n,entry,n);
+        let m = measure(&mut x,&p,list);
+        x.h.cells[c] = m.t;
+        x.h.cells[c+1] = m.d;
+    }
+    int_state::look_at_parameters(&mut x,frame,n);
+    let now = measure(&mut x,&p,list);
+    if int_eval::is_failure(now) { return now; }
+    let before = slot_pair(&x,c);
+    let r = descends(&mut x,before,now);
+    int_heap::release(&mut x.h,now);
+    r
+}
+
+// Push a prepared frame.
+pub fn push_frame(x: &mut Exec, p: &Image, frame: u64, s: u64, bounded: bool) -> bool uses alloc {
+    let fid = int_state::meta(&x,frame,int_state::CALLEE);
+    let start = x.b.info[int_body::INFO*(fid as usize)+int_body::START];
+    if start == 0 {
+        let mut text: Vec<u8> = vec_new();
+        int_state::item_name(&p,item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize),&mut text);
+        put(&mut text,b" has no body");
+        return int_state::internal(&mut x,&text);
+    }
+    enter(&mut x,&p,frame);
+    if bounded && x.depth >= x.max_call_depth {
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+        return int_state::halt(&mut x,int_state::CALL_DEPTH,b"");
+    }
+    let me = x.frame;
+    let pc = x.pc as u64;
+    int_state::set_meta(&mut x,me,int_state::RESUME,pc);
+    int_state::set_meta(&mut x,frame,int_state::PARENT,me);
+    int_state::set_meta(&mut x,frame,int_state::CALLER,s);
+    int_state::set_meta(&mut x,frame,int_state::RESUME,start);
+    int_state::load(&mut x,frame);
+    x.depth += 1;
+    true
+}
+
+// Execute a call statement. Returns ABORTED, RETURNS to go on with the next
+// statement, which can be the first of the callee, or LEAVES.
+fn call(x: &mut Exec, p: &Image, s: u64) -> u64 uses alloc, io {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let fid = payload(&p,get(&p,a,STMTCALL_CALLEE));
+    let args = get(&p,a,STMTCALL_ARGS);
+    let dst = get(&p,a,STMTCALL_DST);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    let intrinsic = get(&p,func,FUNC_INTRINSIC);
+    if intrinsic != 0 && is_console(&p,intrinsic-1) {
+        return if console(&mut x,&p,intrinsic-1,dst,args) { RETURNS } else { ABORTED };
+    }
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    let name = name_of(&x,&p);
+    let site = get(&p,s,STMT_SITE);
+    let params = get(&p,func,FUNC_PARAMS);
+    let n = len(&p,params);
+    // Ghost arguments are specification expressions evaluated at the call.
+    let ghosts = get(&p,a,STMTCALL_GHOST_ARGS);
+    let mut base = 0u64;
+    if len(&p,ghosts) > 0 {
+        let mut i = 0usize;
+        for k in 0usize..n {
+            if get(&p,item(&p,params,k),PARAM_MODE) != PARAMMODE_GHOST || i == len(&p,ghosts) { continue; }
+            let g = item(&p,ghosts,i);
+            i += 1;
+            if !x.check {
+                let v = x.unchecked;
+                int_heap::retain(&mut x.h,v);
+                int_state::put_slot(&mut x,frame,k,v);
+                continue;
+            }
+            int_state::look(&mut x);
+            int_eval::fresh(&mut x.e,true);
+            let r = int_eval::evaluate(&mut x.e,&mut x.h,&p,g);
+            let v = ghost_slot(&mut x,name,site,r,b"ill-defined ghost argument: ");
+            int_state::put_slot(&mut x,frame,k,v);
+            base += int_eval::coercions_in(&p,g);
+        }
+    }
+    if !bind(&mut x,&p,frame,func,0,args) {
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+        return ABORTED;
+    }
+    let again = fid == x.fid;
+    if x.check {
+        let clauses = get(&p,func,FUNC_REQUIRES);
+        if len(&p,clauses) > 0 {
+            int_state::look_at_parameters(&mut x,frame,n);
+            check_clauses(&mut x,&p,clauses,name,AT_SITE,site,int_state::PRECONDITION,base);
+        }
+        if again {
+            let r = recursive_descent(&mut x,&p,frame,func,n);
+            int_state::record(&mut x,name,AT_SITE,site,int_state::TERMINATION,1,get(&p,s,STMT_SPAN),r,true);
+        }
+    }
+    if intrinsic != 0 {
+        int_state::set_meta(&mut x,frame,int_state::CALLER,s);
+        let how = int_builtin::run(&mut x,&p,frame,func,intrinsic-1);
+        if how == int_builtin::STOPPED {
+            int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+            return ABORTED;
+        }
+        if how == int_builtin::BLOCKED {
+            let k = int_sched::find(&x.s,x.s.current);
+            x.s.tasks[k+int_sched::DST] = dst;
+            int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+            return LEAVES;
+        }
+        let v = x.returned;
+        x.returned = NOTHING;
+        if !complete(&mut x,&p,frame,v) { return ABORTED; }
+        return if how == int_builtin::SWITCHES { LEAVES } else { RETURNS };
+    }
+    let mut bounded = true;
+    if again && !x.explicit_depth && x.h.cells[x.base] & int_state::LENT != 0 {
+        bounded = x.b.info[int_body::INFO*(fid as usize)+int_body::FOLD] == 0;
+    }
+    if push_frame(&mut x,&p,frame,s,bounded) { RETURNS } else { ABORTED }
+}
+
+fn spawn(x: &mut Exec, p: &Image, s: u64) -> bool uses alloc {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let fid = get(&p,a,STMTSPAWN_CALLEE);
+    let args = get(&p,a,STMTSPAWN_ARGS);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    let n = len(&p,args);
+    if n != len(&p,get(&p,func,FUNC_PARAMS)) { return int_state::internal(&mut x,b"a spawn whose arguments do not match the callee's parameters"); }
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    for i in 0usize..n {
+        let v = int_state::operand(&mut x,&p,item(&p,args,i));
+        if v.t == 0 { int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame }); return false; }
+        int_state::put_slot(&mut x,frame,i,v);
+    }
+    if x.check {
+        int_state::look_at_parameters(&mut x,frame,n);
+        let name = name_of(&x,&p);
+        check_clauses(&mut x,&p,get(&p,func,FUNC_REQUIRES),name,AT_SITE,get(&p,s,STMT_SITE),int_state::PRECONDITION,0);
+    }
+    let mut r = int_heap::plain(int_heap::NONE);
+    if int_state::allocate(&mut x) && x.s.live < int_sched::MAX_LIVE {
+        let start = x.b.info[int_body::INFO*(fid as usize)+int_body::START];
+        if start == 0 { return int_state::internal(&mut x,b"a spawned function has no body"); }
+        enter(&mut x,&p,frame);
+        int_state::set_meta(&mut x,frame,int_state::RESUME,start);
+        let id = int_sched::spawn(&mut x.s,frame);
+        r = int_heap::wrap_one(&mut x.h,int_heap::SOME,V { t: int_heap::TASK, d: id });
+    } else { int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame }); }
+    int_state::store(&mut x,get(&p,a,STMTSPAWN_DST),r);
+    true
+}
+
+fn refuse_cell(x: &mut Exec, kind: u64, a: &[u8], id: u64, b: &[u8]) -> bool uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&a);
+    int_heap::put_word(&mut text,id);
+    put(&mut text,&b);
+    int_state::halt(&mut x,kind,&text)
+}
+
+// Lock the cell, call with an exclusive loan of its content, unlock at the
+// return. Nothing inside the body can switch, so it is one atomic step.
+fn run_locked(x: &mut Exec, p: &Image, s: u64) -> bool uses alloc {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let handle = int_state::borrow_place(&mut x,&p,get(&p,a,STMTWITHLOCK_MUTEX));
+    if handle.t == 0 { return false; }
+    if x.window || handle.t & 31 != int_heap::MUTEX { return int_state::internal(&mut x,b"a WithLock place that is not a Mutex"); }
+    let k = int_sched::cell(&x.s,handle.d);
+    if k == int_sched::MISSING { return refuse_cell(&mut x,int_state::INTERNAL,b"no cell ",handle.d,b""); }
+    let held = int_sched::content(&x.s,k);
+    if held.t == 0 { return refuse_cell(&mut x,int_state::INCONCLUSIVE,b"deadlock: mutex cell ",handle.d,b" is already locked"); }
+    int_sched::put_content(&mut x.s,k,NOTHING);
+    let fid = get(&p,a,STMTWITHLOCK_CALLEE);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    int_state::put_slot(&mut x,frame,0,held);
+    int_state::set_meta(&mut x,frame,int_state::LOCKED,handle.d+1);
+    if !bind(&mut x,&p,frame,func,1,get(&p,a,STMTWITHLOCK_ARGS)) {
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+        return false;
+    }
+    if x.check {
+        int_state::look_at_parameters(&mut x,frame,len(&p,get(&p,func,FUNC_PARAMS)));
+        let name = name_of(&x,&p);
+        check_clauses(&mut x,&p,get(&p,func,FUNC_REQUIRES),name,AT_SITE,get(&p,s,STMT_SITE),int_state::PRECONDITION,0);
+    }
+    push_frame(&mut x,&p,frame,s,true)
+}
+
+// ---- Ghost statements: checked, never affecting execution ---------------------------------
+
+fn evaluate(x: &mut Exec, p: &Image, expr: u64) -> V uses alloc {
+    int_state::look(&mut x);
+    int_eval::fresh(&mut x.e,true);
+    int_eval::evaluate(&mut x.e,&mut x.h,&p,expr)
+}
+
+fn judge(x: &mut Exec, p: &Image, expr: u64) -> V uses alloc {
+    int_state::look(&mut x);
+    decide(&mut x,&p,expr)
+}
+
+fn push_binder(x: &mut Exec, id: u64, v: V) uses alloc {
+    int_eval::push_outer(&mut x.e,id,v);
+}
+
+fn pop_binders(x: &mut Exec, n: usize) uses alloc {
+    while x.e.outer_len > n {
+        x.e.outer_len -= 1;
+        let k = 3*x.e.outer_len;
+        let v = V { t: x.e.outer[k+1], d: x.e.outer[k+2] };
+        int_heap::release(&mut x.h,v);
+    }
+}
+
+// Whether a pattern matches, with its variables in scope.
+fn bind_pattern(x: &mut Exec, p: &Image, pattern: u64, value: V) -> bool uses alloc {
+    let k = tag(&p,pattern);
+    let a = payload(&p,pattern);
+    let v = int_heap::inside(&x.h,value);
+    let t = v.t & 31;
+    if k == SPECPATTERN_WILDCARD { return true; }
+    if k == SPECPATTERN_NONE { return t == int_heap::NONE; }
+    if k == SPECPATTERN_BOOL { return t == int_heap::BOOL && v.d == a; }
+    if k == SPECPATTERN_INT {
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,a);
+        return n.t != 0 && int_heap::is_int(v) && int_heap::compare_int(&x.h,v,n) == 0;
+    }
+    if k == SPECPATTERN_VARIANT { return (t == int_heap::ENUM || t == int_heap::VARIANT) && int_eval::tag_of(&x.h,v) == a; }
+    if k == SPECPATTERN_SOME {
+        if t != int_heap::SOME { return false; }
+        if a != 0 { let e = int_heap::copy_at(&mut x.h,v.d,0); push_binder(&mut x,get(&p,a-1,BINDER_ID),e); }
+        return true;
+    }
+    if int_eval::tag_of(&x.h,v) != get(&p,a,SPECBIND_VARIANT) { return false; }
+    let binders = get(&p,a,SPECBIND_BINDERS);
+    let n = if t == int_heap::VARIANT || t == int_heap::SOME { int_heap::len(&x.h,v.d) } else { 0usize };
+    if len(&p,binders) != n { return false; }
+    for i in 0usize..n {
+        let b = item(&p,binders,i);
+        if b != 0 { let e = int_heap::copy_at(&mut x.h,v.d,i); push_binder(&mut x,get(&p,b-1,BINDER_ID),e); }
+    }
+    true
+}
+
+fn ghost_steps(x: &mut Exec, p: &Image, list: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        let g = item(&p,list,i);
+        ghost_step(&mut x,&p,get(&p,g,GHOSTSTMT_SITE),get(&p,g,GHOSTSTMT_SPAN),get(&p,g,GHOSTSTMT_KIND),fuel-1);
+    }
+}
+
+// A branch of a proof that cannot be chosen. Takes the failure.
+fn unexplored(x: &mut Exec, name: u64, site: u64, r: V) uses alloc {
+    if int_eval::is_unknown(r) { x.unexplored += 1; } else { int_state::record_domain(&mut x,name,site,r); }
+    int_heap::release(&mut x.h,r);
+}
+
+fn ghost_step(x: &mut Exec, p: &Image, site: u64, span: u64, kind: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = tag(&p,kind);
+    let a = payload(&p,kind);
+    let name = name_of(&x,&p);
+    if k == GHOSTKIND_ASSERT || k == GHOSTKIND_ASSERTBY {
+        if k == GHOSTKIND_ASSERTBY { ghost_steps(&mut x,&p,get(&p,a,GHOSTBY_STEPS),fuel-1); }
+        let r = judge(&mut x,&p,if k == GHOSTKIND_ASSERT { get(&p,a,GHOSTASSERT_PROP) } else { get(&p,a,GHOSTBY_PROP) });
+        int_state::record(&mut x,name,AT_SITE,site,int_state::ASSERT,1,span,r,true);
+    }
+    else if k == GHOSTKIND_ASSERTFORALL {
+        let mut budget = x.e.max_steps;
+        let r = assert_all(&mut x,&p,a,0,&mut budget,fuel-1);
+        int_state::record(&mut x,name,AT_SITE,site,int_state::ASSERT,1,span,r,true);
+    }
+    else if k == GHOSTKIND_LET {
+        let r = evaluate(&mut x,&p,get(&p,a,GHOSTLET_VALUE));
+        let v = ghost_slot(&mut x,name,site,r,b"ill-defined: ");
+        int_state::store(&mut x,get(&p,a,GHOSTLET_DST),v);
+    }
+    else if k == GHOSTKIND_IF {
+        let r = judge(&mut x,&p,get(&p,a,GHOSTIF_COND));
+        if int_eval::is_failure(r) { unexplored(&mut x,name,site,r); }
+        else { ghost_steps(&mut x,&p,if r.d == 1 { get(&p,a,GHOSTIF_THEN_STEPS) } else { get(&p,a,GHOSTIF_ELSE_STEPS) },fuel-1); }
+    }
+    else if k == GHOSTKIND_MATCH {
+        let v = evaluate(&mut x,&p,get(&p,a,GHOSTMATCH_SCRUTINEE));
+        if int_eval::is_failure(v) { unexplored(&mut x,name,site,v); return; }
+        let arms = get(&p,a,GHOSTMATCH_ARMS);
+        let outer = x.e.outer_len;
+        for i in 0usize..len(&p,arms) {
+            if !bind_pattern(&mut x,&p,get(&p,item(&p,arms,i),GHOSTARM_PATTERN),v) { continue; }
+            ghost_steps(&mut x,&p,get(&p,item(&p,arms,i),GHOSTARM_STEPS),fuel-1);
+            pop_binders(&mut x,outer);
+            break;
+        }
+        int_heap::release(&mut x.h,v);
+    }
+    else if k == GHOSTKIND_LEMMACALL { lemma_call(&mut x,&p,name,site,a); }
+    // An assumption is a ledger entry, not a check.
+    else { assert k == GHOSTKIND_ASSUME; }
+}
+
+fn lemma_call(x: &mut Exec, p: &Image, name: u64, site: u64, a: u64) uses alloc {
+    let l = item(&p,get(&p,p.root,PROGRAM_LEMMAS),get(&p,a,GHOSTCALL_LEMMA) as usize);
+    let args = get(&p,a,GHOSTCALL_ARGS);
+    let n = len(&p,get(&p,l,LEMMA_LOCALS));
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h,d,i,NOTHING); }
+    let params = get(&p,l,LEMMA_PARAMS);
+    let mut base = 0u64;
+    for i in 0usize..len(&p,args) {
+        let r = evaluate(&mut x,&p,item(&p,args,i));
+        let v = ghost_slot(&mut x,name,site,r,b"ill-defined lemma argument: ");
+        int_heap::set(&mut x.h,d,item(&p,params,i) as usize,v);
+        base += int_eval::coercions_in(&p,item(&p,args,i));
+    }
+    let at = (d as usize)+int_heap::HEAD;
+    int_eval::state(&mut x.e,at,n,int_eval::NO_STATE,0);
+    check_clauses(&mut x,&p,get(&p,l,LEMMA_REQUIRES),name,AT_SITE,site,int_state::PRECONDITION,base);
+    if get(&p,l,LEMMA_BODY) != 0 {
+        // The instance of the lemma's conclusions.
+        let outer = x.e.outer_len;
+        x.e.outer_len = 0;
+        let clauses = get(&p,l,LEMMA_ENSURES);
+        for i in 0usize..len(&p,clauses) {
+            let c = item(&p,clauses,i);
+            let r = decide(&mut x,&p,get(&p,c,CLAUSE_PROP));
+            int_state::record(&mut x,get(&p,l,LEMMA_NAME),int_state::AT_DECL,0,int_state::LEMMA_CLASS,(i+1) as u64,get(&p,c,CLAUSE_SPAN),r,true);
+        }
+        x.e.outer_len = outer;
+    }
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: d });
+}
+
+// `assert forall |x| G ==> P by { steps }` with every binder ranged: for each
+// instance where the guard holds, execute the steps and evaluate P.
+fn assert_all(x: &mut Exec, p: &Image, a: u64, i: usize, budget: &mut u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let binders = get(&p,a,GHOSTFORALL_BINDERS);
+    for k in i..len(&p,binders) {
+        let b = item(&p,binders,k);
+        if get(&p,b,BINDER_RANGE) == 0 {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"unbounded `assert forall` over `");
+            put_text(&p,get(&p,b,BINDER_NAME),&mut text);
+            put(&mut text,b"`");
+            return int_eval::unknown(&mut x.h,&text);
+        }
+    }
+    if i == len(&p,binders) {
+        let guard = get(&p,a,GHOSTFORALL_GUARD);
+        if guard != 0 {
+            let r = judge(&mut x,&p,guard-1);
+            if int_eval::is_failure(r) { return r; }
+            if r.d == 0 { return int_heap::boolean(true); }
+        }
+        ghost_steps(&mut x,&p,get(&p,a,GHOSTFORALL_STEPS),fuel-1);
+        return judge(&mut x,&p,get(&p,a,GHOSTFORALL_PROP));
+    }
+    let b = item(&p,binders,i);
+    let ends = get(&p,b,BINDER_RANGE)-1;
+    let low = evaluate(&mut x,&p,get(&p,ends,SPECPAIR_0));
+    if int_eval::is_failure(low) { return low; }
+    let high = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,ends,SPECPAIR_1));
+    if int_eval::is_failure(high) { int_heap::release(&mut x.h,low); return high; }
+    if !int_heap::is_int(low) || !int_heap::is_int(high) { return int_eval::unknown(&mut x.h,b"internal: non-integer endpoint"); }
+    let mut pending = NOTHING;
+    let mut at = low;
+    let mut out = NOTHING;
+    let outer = x.e.outer_len;
+    while out.t == 0 && int_heap::compare_int(&x.h,at,high) < 0 {
+        if budget == 0 { out = int_eval::unknown(&mut x.h,b"enumeration limit of `assert forall` reached"); break; }
+        budget = budget-1;
+        int_heap::retain(&mut x.h,at);
+        push_binder(&mut x,get(&p,b,BINDER_ID),at);
+        let r = assert_all(&mut x,&p,a,i+1,&mut budget,fuel-1);
+        pop_binders(&mut x,outer);
+        if int_eval::is_unknown(r) {
+            if pending.t == 0 { pending = r; } else { int_heap::release(&mut x.h,r); }
+        }
+        else if int_eval::is_failure(r) || r.d == 0 { out = r; }
+        let next = int_heap::add(&mut x.h,int_heap::MATH,at,int_heap::number(int_heap::MATH,1));
+        int_heap::release(&mut x.h,at);
+        at = next;
+    }
+    int_heap::release(&mut x.h,at);
+    int_heap::release(&mut x.h,high);
+    if out.t != 0 { int_heap::release(&mut x.h,pending); return out; }
+    if pending.t != 0 { return pending; }
+    int_heap::boolean(true)
+}
+
+// The assertions of a test under proof reduction must be true. Everything
+// else that is ghost is erased.
+fn reduce(x: &mut Exec, p: &Image, s: u64, kind: u64) -> bool uses alloc {
+    if x.reduce != x.fid+1 { return true; }
+    if tag(&p,kind) != GHOSTKIND_ASSERT { return int_state::internal(&mut x,b"unsupported closed test ghost"); }
+    int_state::look(&mut x);
+    int_eval::fresh(&mut x.e,false);
+    x.e.strict = true;
+    let r = int_eval::truth(&mut x.e,&mut x.h,&p,get(&p,payload(&p,kind),GHOSTASSERT_PROP));
+    x.e.strict = false;
+    if r.t & 31 != int_heap::BOOL || r.d == 0 {
+        int_heap::release(&mut x.h,r);
+        return int_state::halt(&mut x,int_state::INCONCLUSIVE,b"closed test assertion did not reduce to true");
+    }
+    let site = get(&p,s,STMT_SITE) as usize;
+    int_heap::grow(&mut x.visits,site+1);
+    x.visits[site] += 1;
+    true
+}
+
+// ---- Statements ------------------------------------------------------------------------------
+
+// Bind what a switch pattern names, if it matches. Takes the value then.
+fn switch_matches(x: &mut Exec, p: &Image, pattern: u64, v: V) -> bool uses alloc {
+    let k = tag(&p,pattern);
+    let a = payload(&p,pattern);
+    let t = v.t & 31;
+    if k == PATTERN_WILDCARD {}
+    else if k == PATTERN_NONE { if t != int_heap::NONE { return false; } }
+    else if k == PATTERN_BOOL { if t != int_heap::BOOL || v.d != a { return false; } }
+    else if k == PATTERN_INT {
+        if !int_heap::is_int(v) { return false; }
+        let n = int_eval::number(&mut x.e,&mut x.h,&p,a);
+        if n.t == 0 || int_heap::compare_int(&x.h,v,n) != 0 { return false; }
+    }
+    else if k == PATTERN_VARIANT { if t != int_heap::ENUM && t != int_heap::VARIANT || tag_of(&x,v) != a { return false; } }
+    else if k == PATTERN_SOME {
+        if t != int_heap::SOME { return false; }
+        if a != 0 { let e = int_heap::copy_at(&mut x.h,v.d,0); int_state::store(&mut x,a-1,e); }
+    }
+    else {
+        if tag_of(&x,v) != get(&p,a,PATTERNBIND_VARIANT) { return false; }
+        let binds = get(&p,a,PATTERNBIND_BINDS);
+        let n = if t == int_heap::VARIANT || t == int_heap::SOME { int_heap::len(&x.h,v.d) } else { 0usize };
+        if len(&p,binds) != n { return false; }
+        for i in 0usize..n {
+            let b = item(&p,binds,i);
+            if b != 0 { let e = int_heap::copy_at(&mut x.h,v.d,i); int_state::store(&mut x,b-1,e); }
+        }
+    }
+    drop_value(&mut x,v);
+    true
+}
+
+fn bounds_check(x: &mut Exec, p: &Image, s: u64, a: u64) -> bool uses alloc {
+    let v = int_state::operand(&mut x,&p,get(&p,a,STMTBOUNDSCHECK_INDEX));
+    if v.t == 0 { return false; }
+    if !int_heap::is_int(v) { return int_state::internal(&mut x,b"an integer operand is not an integer"); }
+    let n = int_state::place_length(&mut x,&p,get(&p,a,STMTBOUNDSCHECK_PLACE));
+    if x.stop != RUNNING { return false; }
+    if v.t & (31 | int_heap::NEGATIVE) != int_heap::INT || v.d >= n as u64 { return int_state::fault(&mut x,int_heap::BOUNDS,s); }
+    int_state::store(&mut x,get(&p,a,STMTBOUNDSCHECK_DST),int_heap::number(INTTY_USIZE,v.d));
+    true
+}
+
+fn range_check(x: &mut Exec, p: &Image, s: u64, a: u64) -> bool uses alloc {
+    let low = int_state::operand(&mut x,&p,get(&p,a,STMTRANGECHECK_LO));
+    let high = int_state::operand(&mut x,&p,get(&p,a,STMTRANGECHECK_HI));
+    if x.stop != RUNNING { return false; }
+    let n = int_state::place_length(&mut x,&p,get(&p,a,STMTRANGECHECK_PLACE)) as u64;
+    if x.stop != RUNNING { return false; }
+    if low.t & 31 != int_heap::INT || high.t & 31 != int_heap::INT { return int_state::internal(&mut x,b"range ends are not usize values"); }
+    if int_heap::is_negative(low) || int_heap::is_negative(high) || low.d > high.d || high.d > n { return int_state::fault(&mut x,int_heap::BOUNDS,s); }
+    int_state::store(&mut x,get(&p,a,STMTRANGECHECK_LO_DST),int_heap::number(INTTY_USIZE,low.d));
+    int_state::store(&mut x,get(&p,a,STMTRANGECHECK_HI_DST),int_heap::number(INTTY_USIZE,high.d));
+    true
+}
+
+fn drop_place(x: &mut Exec, p: &Image, s: u64, pl: u64, linear: bool) -> bool uses alloc {
+    let l = get(&p,pl,PLACE_LOCAL);
+    let mut text: Vec<u8> = vec_new();
+    if linear {
+        put(&mut text,b"`Drop` of a linear value at local #");
+        int_heap::put_word(&mut text,l);
+        int_state::record_conformance(&mut x,&p,s,&text);
+        text = vec_new();
+    }
+    let list = get(&p,pl,PLACE_PROJ);
+    if len(&p,list) == 0 {
+        if int_state::slot_value(&x,l).t == 0 {
+            put(&mut text,b"`Drop` of uninitialised local #");
+            int_heap::put_word(&mut text,l);
+            int_state::record_conformance(&mut x,&p,s,&text);
+        } else { int_state::store(&mut x,l,NOTHING); }
+        return true;
+    }
+    let mut fields = true;
+    for i in 0usize..len(&p,list) { if tag(&p,item(&p,list,i)) != PROJ_FIELD { fields = false; } }
+    // Dropping every field consumes a struct without a Drop of the root. A
+    // unit value carries no storage, so only live siblings remain visible.
+    if fields { return int_state::write_place(&mut x,&p,pl,int_heap::plain(int_heap::UNIT)); }
+    // Other projected drops precede a replacement or the root's consumption.
+    let seen = int_state::borrow_place(&mut x,&p,pl);
+    x.stop == RUNNING
+}
+
+fn misplaced(x: &mut Exec, target: u64) -> u64 uses alloc {
+    if target == 0 { int_state::internal(&mut x,b"`break`/`continue` in the head of the loop it names"); }
+    else { int_state::internal(&mut x,b"`break`/`continue` outside a loop of its function"); }
+    ABORTED
+}
+
+// Run the frames of the current task until the first one returns or the
+// task reaches a switch point.
+pub fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
+    while true {
+        let w = x.b.words[x.pc];
+        let k = w & 255;
+        let s = w >> 8;
+        if k >= int_body::JUMP {
+            if k == int_body::JUMP { x.pc = s as usize; continue; }
+            if k == int_body::TOP {
+                let slot = x.b.words[x.pc+1];
+                x.pc += 2;
+                if x.check { loop_top(&mut x,&p,s,slot); }
+                x.steps += 1;
+                if x.steps > x.max_steps { int_state::halt(&mut x,int_state::STEPS,b""); return ABORTED; }
+                continue;
+            }
+            if k == int_body::TEST {
+                let v = int_state::operand(&mut x,&p,get(&p,payload(&p,get(&p,s,STMT_KIND)),STMTWHILE_COND));
+                if v.t == 0 { return ABORTED; }
+                if v.t & 31 != int_heap::BOOL { int_state::internal(&mut x,b"a loop condition is not a bool"); return ABORTED; }
+                x.pc = if v.d == 1 { x.pc+2 } else { x.b.words[x.pc+1] as usize };
+                continue;
+            }
+            let mut text: Vec<u8> = vec_new();
+            int_state::item_name(&p,x.func,&mut text);
+            put(&mut text,b" completed without Return");
+            int_state::internal(&mut x,&text);
+            return ABORTED;
+        }
+        // The start of a WithLock is a switch point: leave once before
+        // executing it.
+        if k == STMTKIND_WITHLOCK && int_sched::has_others(&x.s) {
+            let c = (x.frame as usize)+int_heap::HEAD+2*int_state::SWITCHED+1;
+            x.h.cells[c] = 1-x.h.cells[c];
+            if x.h.cells[c] == 1 { return LEAVES; }
+        }
+        x.pc += 1;
+        x.steps += 1;
+        if x.steps > x.max_steps { int_state::halt(&mut x,int_state::STEPS,b""); return ABORTED; }
+        if x.covering { let c = (s >> 6) as usize; let one = 1u64; x.covered[c] = x.covered[c] | (one << ((s & 63) as u32)); }
+        let a = payload(&p,get(&p,s,STMT_KIND));
+        if k == STMTKIND_LET {
+            let dst = get(&p,a,STMTLET_DST);
+            let v = rvalue(&mut x,&p,s,dst,get(&p,a,STMTLET_RV));
+            if v.t == 0 { return ABORTED; }
+            int_state::store(&mut x,dst,v);
+        }
+        else if k == STMTKIND_IF {
+            let v = int_state::operand(&mut x,&p,get(&p,a,STMTIF_COND));
+            if v.t == 0 { return ABORTED; }
+            if v.t & 31 != int_heap::BOOL { int_state::internal(&mut x,b"a condition is not a bool"); return ABORTED; }
+            x.pc = if v.d == 1 { x.pc+1 } else { x.b.words[x.pc] as usize };
+        }
+        else if k == STMTKIND_BOUNDSCHECK { if !bounds_check(&mut x,&p,s,a) { return ABORTED; } }
+        else if k == STMTKIND_ASSIGN {
+            let v = int_state::operand(&mut x,&p,get(&p,a,STMTASSIGN_SRC));
+            if v.t == 0 { return ABORTED; }
+            if !int_state::write_place(&mut x,&p,get(&p,a,STMTASSIGN_PLACE),v) { return ABORTED; }
+        }
+        else if k == STMTKIND_CALL {
+            if x.frame == x.watch { x.pause = s; return PAUSED; }
+            let how = call(&mut x,&p,s);
+            if how != RETURNS { return how; }
+        }
+        else if k == STMTKIND_WHILE {
+            let slot = x.b.words[x.pc+1];
+            let locals = x.b.info[int_body::INFO*(x.fid as usize)+int_body::LOCALS];
+            int_state::store(&mut x,locals+slot,NOTHING);
+        }
+        else if k == STMTKIND_SWITCH {
+            let v = int_state::operand(&mut x,&p,get(&p,a,STMTSWITCH_SCRUTINEE));
+            if v.t == 0 { return ABORTED; }
+            let arms = get(&p,a,STMTSWITCH_ARMS);
+            let n = len(&p,arms);
+            let mut i = 0usize;
+            while i < n && !switch_matches(&mut x,&p,get(&p,item(&p,arms,i),SWITCHARM_PATTERN),v) { i += 1; }
+            if i == n { int_state::internal(&mut x,b"no switch arm matches"); return ABORTED; }
+            x.pc = x.b.words[x.pc+1+i] as usize;
+        }
+        else if k == STMTKIND_RETURN {
+            let o = get(&p,a,STMTRETURN_VALUE);
+            let mut v = int_heap::plain(int_heap::UNIT);
+            if o != 0 { v = int_state::operand(&mut x,&p,o-1); }
+            if v.t == 0 { return ABORTED; }
+            if x.check { check_return(&mut x,&p,s,v); }
+            check_consumed(&mut x,&p,s);
+            let done = x.frame;
+            let parent = int_state::meta(&x,done,int_state::PARENT);
+            if parent == 0 { x.returned = v; return RETURNS; }
+            let lock = int_state::meta(&x,done,int_state::LOCKED);
+            int_state::load(&mut x,parent);
+            x.depth -= 1;
+            if parent == x.watch { x.returned = v; x.pause = done; return ANSWERED; }
+            if !complete(&mut x,&p,done,v) { return ABORTED; }
+            // The end of a WithLock is a switch point.
+            if lock != 0 { return LEAVES; }
+        }
+        else if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+            let target = x.b.words[x.pc];
+            if target < 2 { return misplaced(&mut x,target); }
+            x.pc = target as usize;
+        }
+        else if k == STMTKIND_GHOST {
+            if x.frame == x.watch { x.pause = s; return PAUSED; }
+            if x.check { ghost_step(&mut x,&p,get(&p,s,STMT_SITE),get(&p,s,STMT_SPAN),a,1024); }
+            else if x.reduce != 0 { if !reduce(&mut x,&p,s,a) { return ABORTED; } }
+        }
+        else if k == STMTKIND_VARIANTCHECK {
+            let v = int_state::borrow_place(&mut x,&p,get(&p,a,STMTVARIANTCHECK_PLACE));
+            if v.t == 0 { return ABORTED; }
+            let n = if x.window { int_eval::NO_STATE } else { tag_of(&x,v) };
+            if n == int_eval::NO_STATE { int_state::internal(&mut x,b"a variant check of a value that is not an enum or Option"); return ABORTED; }
+            if n != get(&p,a,STMTVARIANTCHECK_VARIANT) { int_state::fault(&mut x,int_heap::WRONG_VARIANT,s); return ABORTED; }
+        }
+        else if k == STMTKIND_RANGECHECK { if !range_check(&mut x,&p,s,a) { return ABORTED; } }
+        else if k == STMTKIND_DROP {
+            let linear = x.b.words[x.pc] == 1;
+            x.pc += 1;
+            if !drop_place(&mut x,&p,s,get(&p,a,STMTDROP_PLACE),linear) { return ABORTED; }
+        }
+        else if k == STMTKIND_UNREACHABLE { int_state::fault(&mut x,int_heap::UNREACHABLE,s); return ABORTED; }
+        else if k == STMTKIND_SPAWN { if !spawn(&mut x,&p,s) { return ABORTED; } }
+        else if !run_locked(&mut x,&p,s) { return ABORTED; }
+    }
+    ABORTED
+}
+
+// ---- Tasks --------------------------------------------------------------------------------------
+
+// The running task returned: hand its value to the joiner or keep it.
+fn finish_task(x: &mut Exec) uses alloc {
+    let id = x.s.current;
+    let me = int_sched::find(&x.s,id);
+    let v = x.returned;
+    x.returned = NOTHING;
+    let done = x.frame;
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: done });
+    x.frame = 0;
+    x.s.tasks[me+int_sched::FRAME] = 0;
+    x.s.live -= 1;
+    x.s.tasks[me+int_sched::STATE] = int_sched::DONE;
+    let j = int_sched::joiner(&x.s,id);
+    if j != int_sched::MISSING { int_sched::wake(&mut x.s,j,v); int_sched::remove(&mut x.s,me); return; }
+    if x.s.tasks[me+int_sched::DETACHED] == 1 { int_heap::release(&mut x.h,v); int_sched::remove(&mut x.s,me); return; }
+    x.s.tasks[me+int_sched::RETURNED] = v.t;
+    x.s.tasks[me+int_sched::RETURNED+1] = v.d;
+}
+
+// Park the running task and continue with the next one.
+fn reschedule(x: &mut Exec, finished: bool) -> bool uses alloc {
+    if !finished {
+        let me = int_sched::find(&x.s,x.s.current);
+        let frame = x.frame;
+        let pc = x.pc as u64;
+        int_state::set_meta(&mut x,frame,int_state::RESUME,pc);
+        x.s.tasks[me+int_sched::FRAME] = frame;
+        x.s.tasks[me+int_sched::DEPTH] = x.depth;
+    }
+    let code = int_builtin::timed_out(&x);
+    let expired = V { t: int_heap::INT | int_heap::NEGATIVE | (INTTY_I64 << 8), d: 0u64 -% code };
+    let next = int_sched::pick(&mut x.s,expired,int_heap::number(INTTY_I64,0));
+    if next == int_sched::MISSING {
+        let mut text: Vec<u8> = vec_new();
+        int_sched::deadlock(&x.s,&mut text);
+        return int_state::halt(&mut x,int_state::INCONCLUSIVE,&text);
+    }
+    x.s.current = x.s.tasks[next];
+    x.depth = x.s.tasks[next+int_sched::DEPTH];
+    let frame = x.s.tasks[next+int_sched::FRAME];
+    int_state::load(&mut x,frame);
+    let v = V { t: x.s.tasks[next+int_sched::WAKE], d: x.s.tasks[next+int_sched::WAKE+1] };
+    let dst = x.s.tasks[next+int_sched::DST];
+    x.s.tasks[next+int_sched::WAKE] = 0;
+    x.s.tasks[next+int_sched::DST] = 0;
+    if v.t != 0 { if dst != 0 { int_state::store(&mut x,dst-1,v); } else { drop_value(&mut x,v); } }
+    true
+}
+
+// Make a prepared frame the entry task and the running frame.
+pub fn begin(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc {
+    let fid = int_state::meta(&x,frame,int_state::CALLEE);
+    let start = x.b.info[int_body::INFO*(fid as usize)+int_body::START];
+    int_sched::start(&mut x.s,frame);
+    if x.max_call_depth == 0 { return int_state::halt(&mut x,int_state::CALL_DEPTH,b""); }
+    if start == 0 { return int_state::internal(&mut x,b"the function has no body"); }
+    enter(&mut x,&p,frame);
+    int_state::set_meta(&mut x,frame,int_state::RESUME,start);
+    int_state::load(&mut x,frame);
+    x.depth = 1;
+    true
+}
+
+// A frame with the arguments of a call statement of the running frame, or 0.
+pub fn callee_frame(x: &mut Exec, p: &Image, s: u64) -> u64 uses alloc {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let fid = payload(&p,get(&p,a,STMTCALL_CALLEE));
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    if !bind(&mut x,&p,frame,func,0,get(&p,a,STMTCALL_ARGS)) {
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+        return 0;
+    }
+    int_state::set_meta(&mut x,frame,int_state::CALLER,s);
+    frame
+}
+
+// Run a prepared frame as the entry task, and every task it spawns, to the
+// entry's return. On success the result is in `returned` and the frame still
+// holds the final values of its parameters.
+pub fn run(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc, io {
+    if !begin(&mut x,&p,frame) { return false; }
+    while true {
+        let how = run_frames(&mut x,&p);
+        if how == ABORTED {
+            // Every frame belongs to a task, so that a reset can release it.
+            let me = int_sched::find(&x.s,x.s.current);
+            let top = x.frame;
+            if me != int_sched::MISSING { x.s.tasks[me+int_sched::FRAME] = top; }
+            return false;
+        }
+        if how == RETURNS {
+            if x.s.current == int_sched::MAIN { return true; }
+            finish_task(&mut x);
+        }
+        if !reschedule(&mut x,how == RETURNS) { return false; }
+    }
+    false
+}

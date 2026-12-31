@@ -111,23 +111,48 @@ for flags in '' '--run-id 123' '--unsigned --attempt 2'; do
     test "$rc" = 2
     grep -Fq -- '--run-id, --attempt and --commit' error
 done
-cat >runner <<'EOF'
+# Core comes from the compiler, which refuses a package without its proofs.
+cat >exporter <<'EOF'
 #!/bin/sh
 set -eu
 test "$#" = 2
+test "$1" = emit-core
+test "$PATH" = ''
+test "$KAMOTSU_EVIDENCE_CACHE" = off
+test "${2##*/}" != "${unproved:-}" || { echo 'unproved package' >&2; exit 6; }
+echo "${2##*/}"
+EOF
+cat >runner <<'EOF'
+#!/bin/sh
+set -eu
+test "$#" = 3
 test "$1" = --suite
 test "$2" = "$expected"
 test "$PATH" = ''
 test "$KAMOTSU_EVIDENCE_CACHE" = off
+for name in transfer search divrem mask codec fill ledger octet workspace pair; do
+    read -r line <"$3/$name.json"
+    test "$line" = "$name"
+done
 echo 'wrong unread suffix' >&2
 exit 7
 EOF
-chmod +x runner
+chmod +x exporter runner
 expected=$(pwd -P)/report
 export expected
-refuse "${PYTHON:-python3}" -B "$win/refine.py" pair-sweep x86_64 image --report report --core-runner runner
+sweep() {
+    refuse "${PYTHON:-python3}" -B "$win/refine.py" pair-sweep x86_64 image --report report --core-runner runner "$@"
+}
+sweep --makotoc ./exporter
 grep -Fxq 'wrong unread suffix' error
 grep -Fq 'exit status 7' error
+export unproved=ledger
+sweep --makotoc ./exporter
+grep -Fxq 'unproved package' error
+grep -Fq 'exit status 6' error
+sweep --makotoc ./missing
+grep -Fq 'missing ./missing, see --makotoc' error
+unset unproved
 
 jq -n --rawfile prelude prelude '{task:"coverage",prelude:$prelude,controls:{
   pair:"pair_normal",pair_first_read:"pair_first_read_fatal",pair_second_read:"pair_second_read_fatal",

@@ -1,0 +1,90 @@
+// Modules: payload signed_payload asset_amount_isi
+// Every first byte of a signed deployment and truncated batches at extreme
+// counts. Expected states are built field by field, not by the library.
+use payload::Layout;
+use signed_payload::Deployment;
+use signed_payload::Verifier;
+use transfer_input::Batch;
+
+fn lengths() uses io {
+    let mut n: usize = 0;
+    for b in 0usize..256 {
+        let one: [u8; 1] = [b as u8];
+        let mut good: bool = false;
+        match payload::read_length(&one, 0, 1, Layout::Compact) {
+            Some(w) => { good = b < 128 && w.value == b as u64 && w.next == 1; }
+            None => { good = b >= 128; }
+        }
+        trial::check(good, b"payload::read_length", &mut n);
+    }
+    trial::matched(b"payload::read_length", n);
+}
+
+fn truncated(data: &[u8], moved: &mut usize, priced: &mut usize) uses io {
+    let starts: [usize; 3] = [0, 0, 18446744073709551615];
+    let ends: [usize; 3] = [data.len(), 18446744073709551615, 0];
+    let counts: [usize; 3] = [0, 1, 18446744073709551615];
+    for i in 0usize..3 {
+        for j in 0usize..3 {
+            let batch: Batch = transfer_input::trial_batch(counts[j], starts[i], ends[i]);
+            let mut next: Batch = batch;
+            let mut good: bool = false;
+            match asset_amount_isi::next(&data, &mut next) {
+                Some(x) => {}
+                None => { good = true; }
+            }
+            trial::check(good && transfer_input::trial_unmoved(&next, &batch), b"asset_amount_isi::next", &mut moved);
+            good = false;
+            match asset_amount_isi::batch_gas(&data, batch) {
+                Some(gas) => { good = counts[j] == 0 && gas == 0; }
+                None => { good = counts[j] != 0; }
+            }
+            trial::check(good, b"asset_amount_isi::batch_gas", &mut priced);
+        }
+    }
+}
+
+fn deployment(genesis: bool, tag: u8, n: &mut usize) uses io {
+    let mut network: [u8; 32] = [0; 32];
+    network[31] = tag;
+    let init: Verifier = signed_payload::start(Deployment { genesis: genesis, network: network });
+    for b in 0usize..256 {
+        let continuing: bool = b >= 128;
+        let mut accepted: bool = continuing;
+        if genesis && b == 4 { accepted = true; }
+        if !genesis && b == 37 && tag % 2 == 1 { accepted = true; }
+        let mut next: Verifier = init;
+        let answer: bool = signed_payload::push(&mut next, b as u8);
+        let mut used: usize = 0;
+        if continuing { used = 1; }
+        let mut left: u64 = 0;
+        if accepted && !continuing { left = b as u64; }
+        let want: Verifier = signed_payload::trial_first(init, b as u8, used, left, !accepted);
+        trial::check(answer == accepted && signed_payload::trial_same(&next, &want), b"signed_payload::push", &mut n);
+        if !accepted {
+            // A failed verifier refuses even the byte it would have taken.
+            let before: Verifier = next;
+            let mut valid: u8 = 37;
+            if genesis { valid = 4; }
+            let retry: bool = signed_payload::push(&mut next, valid);
+            trial::check(!retry && signed_payload::trial_same(&next, &before), b"signed_payload::push", &mut n);
+        }
+    }
+}
+
+pub fn run() uses io {
+    lengths();
+    let mut moved: usize = 0;
+    let mut priced: usize = 0;
+    truncated(b"", &mut moved, &mut priced);
+    truncated(b"\x01\x00", &mut moved, &mut priced);
+    truncated(b"\xff", &mut moved, &mut priced);
+    trial::matched(b"asset_amount_isi::next", moved);
+    trial::matched(b"asset_amount_isi::batch_gas", priced);
+    let mut n: usize = 0;
+    deployment(true, 0, &mut n);
+    deployment(false, 2, &mut n);
+    deployment(false, 3, &mut n);
+    trial::matched(b"signed_payload::start", 3);
+    trial::matched(b"signed_payload::push", n);
+}

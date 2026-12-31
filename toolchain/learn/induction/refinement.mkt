@@ -1,0 +1,172 @@
+// Observations enter the learner in their original order. Additional
+// labels enter a refit in lexicographic record order, independent of
+// probe order, hash collisions and table growth.
+use ledger::Ledger;
+use program::Step;
+use search::Stats;
+
+pub struct Coverage {
+    pub checked: usize,
+    pub queries: usize,
+    pub exhaustive: bool,
+    pub grid_side: usize,
+    pub found: usize,
+    pub guidance_values: usize,
+    pub guided_queries: usize,
+    pub guided_found: usize,
+    pub probe_values: usize,
+    pub value_queries: usize,
+    pub value_found: usize,
+    pub opaque_queries: usize,
+    pub opaque_found: usize,
+    pub feedback_queries: usize,
+    pub feedback_found: usize,
+    pub feedback_bits: usize,
+    pub range_guards: usize,
+    pub shift_guards: usize,
+    pub corrections: usize,
+    pub refits: usize,
+}
+
+pub fn empty() -> Coverage {
+    Coverage { checked: 0, queries: 0, exhaustive: false, grid_side: 0,
+               guidance_values: 0, guided_queries: 0, guided_found: 0,
+               probe_values: 0, value_queries: 0, value_found: 0,
+               opaque_queries: 0, opaque_found: 0, range_guards: 0, shift_guards: 0,
+               feedback_queries: 0, feedback_found: 0, feedback_bits: 0,
+               found: 0, corrections: 0, refits: 0 }
+}
+
+fn isolated(book: &Ledger, widths: &[usize], side: usize, ids: &[usize]) -> bool {
+    if side < 3 { return false; }
+    let n = widths.len();
+    for i in 0usize..ids.len() {
+        for j in 0usize..n {
+            let x = book.rows[n*ids[i]+j];
+            if widths[j] == 1 || x == 0 || x >= (side-1) as u64 { return false; }
+        }
+        for k in 0usize..i {
+            let mut separate = false;
+            for j in 0usize..n {
+                let x = book.rows[n*ids[i]+j];
+                let y = book.rows[n*ids[k]+j];
+                let distance = if x < y { y-x } else { x-y };
+                if distance > 1 { separate = true; break; }
+            }
+            if !separate { return false; }
+        }
+    }
+    true
+}
+
+fn repair(book: &Ledger, widths: &[usize], output: usize, ids: &mut [usize],
+          code: &mut Vec<Step>) -> bool uses alloc {
+    let n = widths.len();
+    // At most four records need ordering. Avoid sorting a complete grid
+    // just to recover the guard order.
+    for i in 1usize..ids.len() {
+        let id = ids[i];
+        let mut k = i;
+        while k > 0 && ledger::less(&book,id,ids[k-1]) {
+            ids[k] = ids[k-1];
+            k -= 1;
+        }
+        ids[k] = id;
+    }
+    for k in 0usize..ids.len() {
+        let pos = n*ids[k];
+        if !patches::point(&mut code,&widths,output,&book.rows[pos..pos+n],book.labels[ids[k]]) {
+            return false;
+        }
+    }
+    program::mismatches(&code,&book.rows,n,&book.labels) == Some(0usize)
+}
+
+// Reopen every input, including fields dropped by the first fit. The
+// scheduler charges all new work to the original caller's budget.
+fn refit(book: &Ledger, initial: usize, rows: &[u64], labels: &[u64], widths: &[usize],
+         output: usize, ranking: usize, budget: usize, table: &[usize], shifts: &[usize],
+         stats: &mut Stats, code: &mut Vec<Step>) -> usize uses alloc {
+    if stats.work >= budget { return bank::WORK; }
+    let n = widths.len();
+    if n > 3 { return bank::SPACE; }
+    let order = ledger::sorted(&book,initial);
+    if order.len() != book.labels.len()-initial { return bank::SPACE; }
+    let count = labels.len()+order.len();
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    if count > search::MAX_ROWS || !vec_try_reserve(&mut x,n*count)
+        || !vec_try_reserve(&mut y,count) { return bank::SPACE; }
+    for i in 0usize..rows.len() { vec_push(&mut x,rows[i]); }
+    for i in 0usize..labels.len() { vec_push(&mut y,labels[i]); }
+    for k in 0usize..order.len() {
+        let id = order[k];
+        for j in 0usize..n { vec_push(&mut x,book.rows[n*id+j]); }
+        vec_push(&mut y,book.labels[id]);
+    }
+    let status = schedule::seeded(&x,&y,&widths,output,ranking,budget,&table,&shifts,&mut stats,&mut code);
+    if status != bank::FOUND { return status; }
+    if program::mismatches(&code,&x,n,&y) != Some(0usize) { return bank::INVALID; }
+    bank::FOUND
+}
+
+pub fn finish(book: &Ledger, initial: usize, rows: &[u64], labels: &[u64], widths: &[usize],
+              output: usize, ranking: usize, budget: usize, table: &[usize], shifts: &[usize],
+              selected: usize, verified: usize, stats: &mut Stats, coverage: &mut Coverage,
+              code: &mut Vec<Step>, revised: &mut Vec<Step>) -> usize uses alloc {
+    let n = widths.len();
+    if n == 0 || initial > book.labels.len() || labels.len()*n != rows.len()
+        || initial > labels.len() || selected == 0 { return bank::INVALID; }
+    let mut ids = [0usize;4];
+    let count = program::disagreements(&code,&book.rows[n*initial..book.rows.len()],n,
+                                      &book.labels[initial..book.labels.len()],&mut ids);
+    let found = match count { Some(value) => value, None => return bank::INVALID };
+    coverage.found = found;
+    if found == 0 {
+        stats.selected = selected;
+        return bank::FOUND;
+    }
+    let mut bits = 0usize;
+    for j in 0usize..n { bits += widths[j]; }
+    if bits >= 8 && found <= ids.len() {
+        for k in 0usize..found { ids[k] += initial; }
+        // A later context check can expose a previously unseen miss.
+        // Never patch a subset of the observations.
+        if coverage.exhaustive || verified == found
+            || isolated(&book,&widths,coverage.grid_side,&ids[0..found]) {
+            if !repair(&book,&widths,output,&mut ids[0..found],&mut code) { return bank::INVALID; }
+            coverage.corrections = found;
+            stats.selected = selected;
+            return bank::FOUND;
+        }
+    }
+    coverage.refits += 1;
+    refit(&book,initial,&rows,&labels,&widths,output,ranking,budget,&table,&shifts,&mut stats,&mut revised)
+}
+
+#[test]
+fn refit_keeps_all_training_duplicates_and_the_last_opaque_answer() uses alloc {
+    let widths = [64usize;2];
+    let rows = [0u64;512];
+    let labels = [0u64;256];
+    let mut book = ledger::new(&widths);
+    assert ledger::add(&mut book,&rows[0..2],0);
+    // The distinguishing observation sorts last, after the complete
+    // 256-row training prefix and the rest of the opaque allowance.
+    let mut row = [u64::MAX,1u64];
+    assert ledger::add(&mut book,&row,1);
+    row[1] = 0;
+    for i in 1usize..131072 {
+        row[0] = i as u64;
+        assert ledger::add(&mut book,&row,0);
+    }
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    let status = refit(&book,1,&rows,&labels,&widths,64,0,16777216,&widths[0..0],
+                       &widths[0..0],&mut stats,&mut code);
+    assert status == bank::FOUND && stats.selected == 1;
+    row[0] = u64::MAX;
+    assert program::predict(&code,&row) == 0;
+    row[1] = 1;
+    assert program::predict(&code,&row) == 1;
+}

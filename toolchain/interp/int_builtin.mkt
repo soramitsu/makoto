@@ -1,0 +1,840 @@
+// The intrinsics that act on bound parameters: byte output, the heap
+// operations, tasks, locks and atomics, and the host operations a world
+// file answers. File, network and cryptographic operations are refused:
+// such programs run native.
+//
+// An intrinsic called outside its precondition has no defined result. The
+// check of its contract has already recorded the violation, and the run
+// ends inconclusive.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::INTTY_I64;
+use core_ids::TY_UNIT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_REFINED;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::TY_MUTEX;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_TASK;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::LOCALDECL_TY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_RET;
+use core_ids::INTRINSIC_PRINTBYTES;
+use core_ids::INTRINSIC_EPRINTBYTES;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECPOP;
+use core_ids::HEAPOP_VECINSERT;
+use core_ids::HEAPOP_VECREMOVE;
+use core_ids::HEAPOP_VECSWAPREMOVE;
+use core_ids::HEAPOP_VECTRUNCATE;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECREVERSE;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_SLICESWAP;
+use core_ids::HEAPOP_BOXTRYNEW;
+use core_ids::HEAPOP_SHAREDTRYNEW;
+use core_ids::HEAPOP_SHAREDCLONE;
+use core_ids::HEAPOP_MEMREPLACE;
+use core_ids::HEAPOP_MEMSWAP;
+use core_ids::HEAPOP_VECENVCOPY;
+use core_ids::SYNCOP_TASKJOIN;
+use core_ids::SYNCOP_TASKCANCEL;
+use core_ids::SYNCOP_TASKYIELD;
+use core_ids::SYNCOP_TASKPARK;
+use core_ids::SYNCOP_TASKUNPARK;
+use core_ids::SYNCOP_TASKCURRENT;
+use core_ids::SYNCOP_TASKID;
+use core_ids::SYNCOP_RUNTIMEWORKERS;
+use core_ids::SYNCOP_MUTEXNEW;
+use core_ids::SYNCOP_MUTEXINTOINNER;
+use core_ids::SYNCOP_ATOMICNEW;
+use core_ids::SYNCOP_ATOMICLOAD;
+use core_ids::SYNCOP_ATOMICSTORE;
+use core_ids::SYNCOP_ATOMICSWAP;
+use core_ids::SYNCOP_ATOMICCOMPAREEXCHANGE;
+use core_ids::SYNCOP_ATOMICINTOINNER;
+use core_ids::HOSTOP_ARG;
+use core_ids::HOSTOP_SLEEP;
+use core_ids::HOSTOP_STEADYMS;
+use core_ids::HOSTOP_UNIXSECONDS;
+use core_ids::HOSTOP_RANDOM;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::HOSTOP_UNIXMS;
+use core_ids::HOSTOP_SLEEPUNTIL;
+use core_ids::HOSTOP_STEADYNS;
+use core_ids::BINOP_ADDWRAP;
+use core_types::put;
+use core_types::int_bits;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use core_types::host_name;
+use int_heap::V;
+use int_state::Exec;
+use int_state::NOTHING;
+use int_state::RUNNING;
+
+// How an intrinsic ended. The result is in `returned`.
+pub const STOPPED: u64 = 0;
+pub const FINISHED: u64 = 1;
+pub const SWITCHES: u64 = 2;       // finished at a switch point
+pub const BLOCKED: u64 = 3;        // the scheduler delivers the result
+
+// The byte budget of a vector, before division by the element size.
+const RESERVE_LIMIT: u64 = 4611686018427387904;
+
+const ENOENT: i128 = 2;
+const EINVAL: i128 = 22;
+// The three numbers that differ between systems.
+fn too_small(x: &Exec) -> i128 { if x.linux { 105 } else { 55 } }
+pub fn timed_out(x: &Exec) -> u64 { if x.linux { 110 } else { 60 } }
+fn cancelled(x: &Exec) -> i128 { if x.linux { 125 } else { 89 } }
+
+fn breach(x: &mut Exec, what: &[u8]) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"intrinsic precondition violated: ");
+    put(&mut text,&what);
+    int_state::halt(&mut x,int_state::INCONCLUSIVE,&text);
+    STOPPED
+}
+
+fn wrong(x: &mut Exec, what: &[u8]) -> u64 uses alloc {
+    int_state::internal(&mut x,&what);
+    STOPPED
+}
+
+fn finish(x: &mut Exec, v: V) -> u64 {
+    x.returned = v;
+    FINISHED
+}
+
+fn unit(x: &mut Exec) -> u64 { finish(&mut x,int_heap::plain(int_heap::UNIT)) }
+
+// A parameter of the intrinsic, NOTHING after a stop.
+fn value(x: &mut Exec, c: usize, k: usize) -> V uses alloc {
+    let t = x.h.cells[c+2*k];
+    if t & 31 == 0 || t & int_heap::GHOST != 0 || t & 31 == int_heap::UNKNOWN {
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,b"intrinsic parameter ");
+        int_heap::put_word(&mut text,k as u64);
+        put(&mut text,b" has no value");
+        return int_state::broken(&mut x,&text);
+    }
+    V { t: t & !int_state::LENT, d: x.h.cells[c+2*k+1] }
+}
+
+fn take(x: &mut Exec, c: usize, k: usize) -> V uses alloc {
+    let v = value(&mut x,c,k);
+    x.h.cells[c+2*k] = 0;
+    v
+}
+
+fn word(x: &mut Exec, c: usize, k: usize) -> u64 uses alloc {
+    let v = value(&mut x,c,k);
+    if v.t == 0 { return 0; }
+    if v.t & 31 != int_heap::INT { int_state::internal(&mut x,b"an integer parameter is not an integer"); return 0; }
+    if int_heap::is_negative(v) { int_state::internal(&mut x,b"a negative count"); return 0; }
+    v.d
+}
+
+// The vector behind a &mut parameter, in storage of its own.
+fn vector(x: &mut Exec, c: usize, k: usize) -> V uses alloc {
+    let v = value(&mut x,c,k);
+    if v.t == 0 { return v; }
+    if v.t & 31 != int_heap::VECTOR { return int_state::broken(&mut x,b"a Vec parameter is not a Vec"); }
+    int_state::own_at(&mut x,c+2*k)
+}
+
+fn sequence(x: &mut Exec, c: usize, k: usize, message: &[u8]) -> V uses alloc {
+    let v = value(&mut x,c,k);
+    if v.t == 0 { return v; }
+    if v.t & 31 != int_heap::VECTOR && v.t & 31 != int_heap::ARRAY { return int_state::broken(&mut x,&message); }
+    v
+}
+
+fn put_param(x: &mut Exec, c: usize, k: usize, v: V) {
+    x.h.cells[c+2*k] = v.t;
+    x.h.cells[c+2*k+1] = v.d;
+}
+
+fn bytes_of(x: &mut Exec, c: usize, k: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let v = sequence(&mut x,c,k,b"a byte slice parameter is not a sequence");
+    if v.t == 0 { return out; }
+    let n = int_heap::len(&x.h,v.d);
+    let ok = vec_try_reserve(&mut out,n);
+    assert ok;
+    let mut at = (v.d as usize)+int_heap::HEAD;
+    for i in 0usize..n {
+        if x.h.cells[at] != int_heap::INT { int_state::internal(&mut x,b"a byte slice holds a non-byte"); return out; }
+        vec_push(&mut out,x.h.cells[at+1] as u8);
+        at += 2;
+    }
+    out
+}
+
+// Write bytes at the start of a buffer parameter.
+fn fill(x: &mut Exec, c: usize, k: usize, data: &[u8]) -> bool uses alloc {
+    let v = sequence(&mut x,c,k,b"a byte buffer parameter is not a sequence");
+    if v.t == 0 { return false; }
+    if data.len() > int_heap::len(&x.h,v.d) { return int_state::internal(&mut x,b"a write beyond a byte buffer"); }
+    if data.len() == 0 { return true; }
+    let own = int_state::own_at(&mut x,c+2*k);
+    let mut at = (own.d as usize)+int_heap::HEAD;
+    for i in 0usize..data.len() {
+        x.h.cells[at] = int_heap::INT;
+        x.h.cells[at+1] = data[i] as u64;
+        at += 2;
+    }
+    true
+}
+
+// ---- Vectors ------------------------------------------------------------------------
+
+// The storage of one element, by the emitted C representation: twice the size
+// plus the alignment, which divides the size and so is the lowest bit. 0 when
+// it exceeds the byte budget or needs a type that is still missing.
+fn layout(p: &Image, m: &mut int_types::Layouts, ty: u64, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return 0; }
+    let k = tag(&p,ty);
+    let a = payload(&p,ty);
+    if k == TY_UNIT || k == TY_BOOL || k == TY_ARRAY && ty_ordinal(&p,ty) == 0 { return scalar(1); }
+    if k == TY_BIGINT || k == TY_BIGUINT || k == TY_SLICE { return pack(16,8); }
+    if k == TY_INT { return scalar((int_bits(a)/8) as u64); }
+    if k == TY_VEC { return pack(24,8); }
+    if k == TY_BOX || k == TY_SHARED || k == TY_TASK { return scalar(8); }
+    if k == TY_ATOMIC { return layout(&p,&mut m,a,fuel-1); }
+    if k == TY_ARRAY {
+        let e = layout(&p,&mut m,ty_child(&p,ty),fuel-1);
+        if e == 0 || size_of(e) > RESERVE_LIMIT/ty_ordinal(&p,ty) { return 0; }
+        return pack(size_of(e)*ty_ordinal(&p,ty),align_of(e));
+    }
+    if k == TY_MUTEX { return after(scalar(4),layout(&p,&mut m,a,fuel-1)); }
+    if k == TY_OPTION {
+        let inner = tag(&p,int_types::strip(&p,a));
+        if inner == TY_BOX || inner == TY_SHARED { return scalar(8); }
+        return after(scalar(1),layout(&p,&mut m,a,fuel-1));
+    }
+    if k == TY_REFINED { return layout(&p,&mut m,int_types::strip(&p,ty),fuel-1); }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let found = m.known[a as usize];
+        if found == 0 { m.missing = a+1; }
+        return if found < 2 { 0 } else { found };
+    }
+    0
+}
+
+// The layout of a named type, 0 when it lacks another one.
+fn record(p: &Image, m: &mut int_types::Layouts, a: u64) -> u64 uses alloc {
+    let kind = tag(&p,core_types::type_def(&p,a));
+    let fuel = 512usize;
+    if kind == core_ids::TYPEDEF_STRUCT {
+        let fields = int_types::struct_fields(&p,a);
+        let mut r = Record { size: 0, align: 1, fine: true };
+        for i in 0usize..len(&p,fields) { extend(&mut r,layout(&p,&mut m,int_types::field_type(&p,fields,i),fuel-1)); }
+        return close(&r);
+    }
+    if kind == core_ids::TYPEDEF_ENUM {
+        if !int_types::enum_has_payloads(&p,a) { return scalar(4); }
+        // Each variant is a struct. The union of all follows the tag.
+        let mut size = 1u64;
+        let mut align = 1u64;
+        for v in 0usize..int_types::variant_count(&p,a) {
+            let types = int_types::variant_types(&p,a,v as u64);
+            let mut r = Record { size: 0, align: 1, fine: true };
+            for i in 0usize..len(&p,types) { extend(&mut r,layout(&p,&mut m,item(&p,types,i),fuel-1)); }
+            let arm = close(&r);
+            if arm == 0 { return 0; }
+            if size_of(arm) > size { size = size_of(arm); }
+            if align_of(arm) > align { align = align_of(arm); }
+        }
+        let united = Record { size: size, align: align, fine: true };
+        let whole = close(&united);
+        if whole == 0 { return 0; }
+        return after(scalar(4),whole);
+    }
+    0
+}
+
+pub struct Record { size: u64, align: u64, fine: bool }
+
+fn pack(size: u64, align: u64) -> u64 { if size > RESERVE_LIMIT { 0 } else { 2*size+align } }
+fn scalar(n: u64) -> u64 { pack(n,n) }
+fn align_of(e: u64) -> u64 { e & (0u64 -% e) }
+fn size_of(e: u64) -> u64 { if e == 0 { 0 } else { (e-align_of(e))/2 } }
+
+fn extend(r: &mut Record, e: u64) {
+    if e == 0 || !r.fine { r.fine = false; return; }
+    let a = align_of(e);
+    let at = (r.size+a-1)/a*a+size_of(e);
+    if at > RESERVE_LIMIT { r.fine = false; return; }
+    r.size = at;
+    if a > r.align { r.align = a; }
+}
+
+fn close(r: &Record) -> u64 {
+    if !r.fine { return 0; }
+    let n = if r.size == 0 { 1u64 } else { r.size };
+    pack((n+r.align-1)/r.align*r.align,r.align)
+}
+
+fn after(first: u64, second: u64) -> u64 {
+    let mut r = Record { size: 0, align: 1, fine: true };
+    extend(&mut r,first);
+    extend(&mut r,second);
+    close(&r)
+}
+
+// The size of an array element or vector element in the emitted C, 0 when
+// it exceeds what the heap can hold.
+pub fn stride(p: &Image, m: &mut int_types::Layouts, ty: u64) -> u64 uses alloc {
+    // The named types under way, each needed by the one before it.
+    let mut wait: Vec<u64> = vec_new();
+    let mut top = 0usize;
+    while top <= m.known.len() {
+        m.missing = 0;
+        let e = if top == 0 { layout(&p,&mut m,ty,512) } else { record(&p,&mut m,wait[top-1]) };
+        if m.missing != 0 {
+            int_heap::widen(&mut wait,top+1);
+            wait[top] = m.missing-1;
+            top += 1;
+        } else {
+            if top == 0 { return size_of(e); }
+            top -= 1;
+            m.known[wait[top] as usize] = if e == 0 { 1u64 } else { e };
+        }
+    }
+    0
+}
+
+fn reserve(x: &mut Exec, p: &Image, c: usize, func: u64) -> u64 uses alloc {
+    let first = get(&p,item(&p,get(&p,func,FUNC_LOCALS),0),LOCALDECL_TY);
+    let whole = int_types::strip(&p,first);
+    if tag(&p,whole) != TY_VEC { return wrong(&mut x,b"vec_try_reserve expects a vector"); }
+    let n = word(&mut x,c,1);
+    let v = vector(&mut x,c,0);
+    if x.stop != RUNNING { return STOPPED; }
+    let length = int_heap::len(&x.h,v.d) as u64;
+    let capacity = x.h.cells[(v.d as usize)+int_heap::EXTRA];
+    if n > u64::MAX-length { return finish(&mut x,int_heap::boolean(false)); }
+    let want = length+n;
+    if want <= capacity { return finish(&mut x,int_heap::boolean(true)); }
+    // A refusal for the size must not consume an answer of the oracle.
+    let bytes = stride(&p,&mut x.layouts,ty_child(&p,whole));
+    let most = if bytes == 0 { 0u64 } else { RESERVE_LIMIT/bytes };
+    if want > most { return finish(&mut x,int_heap::boolean(false)); }
+    if !int_state::allocate(&mut x) { return finish(&mut x,int_heap::boolean(false)); }
+    // The native growth policy: double, or exactly the request when doubling
+    // is not enough.
+    let next = if capacity <= most/2 && capacity*2 > want { capacity*2 } else { want };
+    let mut d = v.d;
+    if d == 0 {
+        d = int_heap::block(&mut x.h,4,0);
+        x.h.cells[c+1] = d;
+    }
+    x.h.cells[(d as usize)+int_heap::EXTRA] = next;
+    finish(&mut x,int_heap::boolean(true))
+}
+
+fn environment_copy(x: &mut Exec, c: usize) -> u64 uses alloc {
+    let v = vector(&mut x,c,0);
+    if v.t == 0 { return STOPPED; }
+    let mut n = 0u64;
+    let rows = int_world::variables(&x.w);
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..rows {
+        let name = int_world::text(&x.w,x.w.env[3*i],x.w.env[3*i+1]);
+        let value = int_world::text(&x.w,x.w.env[3*i+1],x.w.env[3*i+2]);
+        let mut bad = name.len() == 0;
+        for k in 0usize..name.len() { if name[k] == 0 || name[k] == 61 { bad = true; } }
+        for k in 0usize..value.len() { if value[k] == 0 { bad = true; } }
+        if bad { return finish(&mut x,failure(EINVAL)); }
+        put(&mut data,&name);
+        put(&mut data,b"=");
+        put(&mut data,&value);
+        put(&mut data,b"\0");
+        n = data.len() as u64;
+    }
+    if n <= x.h.cells[(v.d as usize)+int_heap::EXTRA] {
+        let capacity = x.h.cells[(v.d as usize)+int_heap::EXTRA];
+        let mut all = V { t: int_heap::VECTOR, d: int_heap::block(&mut x.h,2*data.len(),0) };
+        for i in 0usize..data.len() { all = int_heap::push(&mut x.h,all,int_heap::number(INTTY_U8,data[i] as u64)); }
+        x.h.cells[(all.d as usize)+int_heap::EXTRA] = capacity;
+        int_heap::release(&mut x.h,v);
+        put_param(&mut x,c,0,all);
+    }
+    finish(&mut x,int_heap::number(INTTY_I64,n))
+}
+
+// A negated errno value as an i64. All of them are small.
+fn failure(code: i128) -> V { V { t: int_heap::INT | int_heap::NEGATIVE | (INTTY_I64 << 8), d: 0u64 -% (code as u64) } }
+
+fn environment_lookup(x: &mut Exec, c: usize) -> u64 uses alloc {
+    let data = bytes_of(&mut x,c,0);
+    let name = bytes_of(&mut x,c,1);
+    if x.stop != RUNNING { return STOPPED; }
+    let mut bad = name.len() == 0;
+    for i in 0usize..name.len() { if name[i] == 61 || name[i] == 0 { bad = true; } }
+    if bad { return finish(&mut x,failure(EINVAL)); }
+    let mut at = 0usize;
+    while at < data.len() {
+        let mut end = at;
+        while end < data.len() && data[end] != 0 { end += 1; }
+        if end == data.len() { break; }
+        if end-at > name.len() && data[at+name.len()] == 61 && std::byte_index::compare(&data[at..at+name.len()],&name) == 0 {
+            let start = at+name.len()+1;
+            let out = value(&mut x,c,2);
+            if out.t == 0 { return STOPPED; }
+            let room: usize = if out.t & 31 == int_heap::ARRAY || out.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,out.d) } else { 0 };
+            let last = if end-start > room { start+room } else { end };
+            if !fill(&mut x,c,2,&data[start..last]) { return STOPPED; }
+            return finish(&mut x,int_heap::number(INTTY_I64,(end-start) as u64));
+        }
+        at = end+1;
+    }
+    finish(&mut x,failure(ENOENT))
+}
+
+fn heap_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 uses alloc {
+    if op == HEAPOP_VECPUSH {
+        let v = vector(&mut x,c,0);
+        let e = take(&mut x,c,1);
+        if x.stop != RUNNING { return STOPPED; }
+        if int_heap::len(&x.h,v.d) as u64 >= x.h.cells[(v.d as usize)+int_heap::EXTRA] {
+            int_heap::release(&mut x.h,e);
+            return breach(&mut x,b"vec_push requires len < cap");
+        }
+        let w = int_heap::push(&mut x.h,v,e);
+        x.h.cells[c+1] = w.d;
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECTRYRESERVE { return reserve(&mut x,&p,c,func); }
+    if op == HEAPOP_VECNEW { return finish(&mut x,int_heap::plain(int_heap::VECTOR)); }
+    if op == HEAPOP_VECEXTENDFROMSLICE {
+        let s = sequence(&mut x,c,1,b"vec_extend_from_slice: the slice is not a sequence");
+        let v = vector(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let n = int_heap::len(&x.h,s.d);
+        let m = int_heap::len(&x.h,v.d);
+        let capacity = x.h.cells[(v.d as usize)+int_heap::EXTRA];
+        if (n+m) as u64 > capacity { return breach(&mut x,b"vec_extend_from_slice requires len + s.len() <= cap"); }
+        if n == 0 { return unit(&mut x); }
+        let mut w = v;
+        if 2*(n+m) > int_heap::room(&x.h,v.d) {
+            // Move once, with room to grow.
+            let most = capacity as usize;
+            let spare = if most-n-m < n+m { most-m } else { 2*n+m };
+            w = V { t: v.t, d: int_heap::slice(&mut x.h,v.d,0,m,spare) };
+            x.h.cells[(w.d as usize)+int_heap::EXTRA] = capacity;
+            int_heap::release(&mut x.h,v);
+            x.h.cells[c+1] = w.d;
+        }
+        for i in 0usize..n {
+            let e = int_heap::copy_at(&mut x.h,s.d,i);
+            int_heap::set(&mut x.h,w.d,m+i,e);
+        }
+        x.h.cells[(w.d as usize)+int_heap::LEN] = (n+m) as u64;
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECPOP {
+        let v = vector(&mut x,c,0);
+        if v.t == 0 { return STOPPED; }
+        let n = int_heap::len(&x.h,v.d);
+        if n == 0 { return finish(&mut x,int_heap::plain(int_heap::NONE)); }
+        let e = int_heap::at(&x.h,v.d,n-1);
+        x.h.cells[(v.d as usize)+int_heap::LEN] = (n-1) as u64;
+        let r = int_heap::wrap_one(&mut x.h,int_heap::SOME,e);
+        return finish(&mut x,r);
+    }
+    if op == HEAPOP_VECINSERT {
+        let i = word(&mut x,c,1);
+        let e = take(&mut x,c,2);
+        let v = vector(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let n = int_heap::len(&x.h,v.d);
+        if i > n as u64 || n as u64 >= x.h.cells[(v.d as usize)+int_heap::EXTRA] {
+            int_heap::release(&mut x.h,e);
+            return breach(&mut x,b"vec_insert requires i <= len < cap");
+        }
+        let w = int_heap::push(&mut x.h,v,e);
+        x.h.cells[c+1] = w.d;
+        let mut k = n;
+        while k > i as usize {
+            let y = int_heap::at(&x.h,w.d,k-1);
+            int_heap::set(&mut x.h,w.d,k,y);
+            k -= 1;
+        }
+        int_heap::set(&mut x.h,w.d,k,e);
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECREMOVE || op == HEAPOP_VECSWAPREMOVE {
+        let i = word(&mut x,c,1);
+        let v = vector(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let n = int_heap::len(&x.h,v.d);
+        if i >= n as u64 { 
+            if op == HEAPOP_VECREMOVE { return breach(&mut x,b"vec_remove requires i < len"); }
+            return breach(&mut x,b"vec_swap_remove requires i < len");
+        }
+        let mut k = i as usize;
+        let e = int_heap::at(&x.h,v.d,k);
+        if op == HEAPOP_VECSWAPREMOVE { let last = int_heap::at(&x.h,v.d,n-1); int_heap::set(&mut x.h,v.d,k,last); }
+        else { while k+1 < n { let y = int_heap::at(&x.h,v.d,k+1); int_heap::set(&mut x.h,v.d,k,y); k += 1; } }
+        x.h.cells[(v.d as usize)+int_heap::LEN] = (n-1) as u64;
+        return finish(&mut x,e);
+    }
+    if op == HEAPOP_VECTRUNCATE {
+        let n = word(&mut x,c,1);
+        let v = vector(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let mut k = int_heap::len(&x.h,v.d);
+        while k as u64 > n {
+            k -= 1;
+            let y = int_heap::at(&x.h,v.d,k);
+            x.h.cells[(v.d as usize)+int_heap::LEN] = k as u64;
+            int_heap::release(&mut x.h,y);
+        }
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECREVERSE || op == HEAPOP_SLICESWAP {
+        let v: V = if op == HEAPOP_VECREVERSE { sequence(&mut x,c,0,b"vec_reverse: not a sequence") } else { sequence(&mut x,c,0,b"slice_swap: not a sequence") };
+        if v.t == 0 { return STOPPED; }
+        let n = int_heap::len(&x.h,v.d);
+        let mut i = 0usize;
+        let mut j = if n == 0 { 0usize } else { n-1 };
+        if op == HEAPOP_SLICESWAP {
+            let a = word(&mut x,c,1);
+            let b = word(&mut x,c,2);
+            if x.stop != RUNNING { return STOPPED; }
+            if a >= n as u64 || b >= n as u64 { return breach(&mut x,b"slice_swap requires i, j < len"); }
+            i = a as usize;
+            j = b as usize;
+        }
+        let w = int_state::own_at(&mut x,c);
+        while n > 0 {
+            let a = int_heap::at(&x.h,w.d,i);
+            let b = int_heap::at(&x.h,w.d,j);
+            int_heap::set(&mut x.h,w.d,i,b);
+            int_heap::set(&mut x.h,w.d,j,a);
+            i += 1;
+            if op == HEAPOP_SLICESWAP || j == 0 { break; }
+            j -= 1;
+            if i >= j { break; }
+        }
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECCAPACITY {
+        let v = value(&mut x,c,0);
+        if v.t & 31 != int_heap::VECTOR { return wrong(&mut x,b"vec_capacity: not a Vec"); }
+        let n = x.h.cells[(v.d as usize)+int_heap::EXTRA];
+        return finish(&mut x,int_heap::number(INTTY_USIZE,n));
+    }
+    if op == HEAPOP_BOXTRYNEW || op == HEAPOP_SHAREDTRYNEW {
+        let v = take(&mut x,c,0);
+        if v.t == 0 { return STOPPED; }
+        if !int_state::allocate(&mut x) {
+            int_heap::release(&mut x.h,v);
+            return finish(&mut x,int_heap::plain(int_heap::NONE));
+        }
+        let b = int_heap::wrap_one(&mut x.h,if op == HEAPOP_BOXTRYNEW { int_heap::BOXED } else { int_heap::SHARED },v);
+        let r = int_heap::wrap_one(&mut x.h,int_heap::SOME,b);
+        return finish(&mut x,r);
+    }
+    if op == HEAPOP_SHAREDCLONE {
+        let v = value(&mut x,c,0);
+        if v.t & 31 != int_heap::SHARED { return wrong(&mut x,b"shared_clone: not a Shared"); }
+        int_heap::retain(&mut x.h,v);
+        return finish(&mut x,v);
+    }
+    if op == HEAPOP_MEMREPLACE || op == HEAPOP_MEMSWAP {
+        let b = take(&mut x,c,1);
+        let a = value(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        put_param(&mut x,c,0,b);
+        if op == HEAPOP_MEMREPLACE { return finish(&mut x,a); }
+        put_param(&mut x,c,1,a);
+        return unit(&mut x);
+    }
+    if op == HEAPOP_VECENVCOPY { return environment_copy(&mut x,c); }
+    environment_lookup(&mut x,c)
+}
+
+// ---- Tasks, locks and atomics --------------------------------------------------------------
+
+fn numbered(x: &mut Exec, before: &[u8], n: u64) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&before);
+    int_heap::put_word(&mut text,n);
+    wrong(&mut x,&text)
+}
+
+fn cell_of(x: &mut Exec, v: V) -> usize uses alloc {
+    if v.t & 31 != int_heap::MUTEX && v.t & 31 != int_heap::ATOMIC {
+        int_state::internal(&mut x,b"a cell parameter is not a mutex or atomic");
+        return int_sched::MISSING;
+    }
+    let k = int_sched::cell(&x.s,v.d);
+    if k == int_sched::MISSING { numbered(&mut x,b"no cell ",v.d); }
+    k
+}
+
+fn block_in(x: &mut Exec, wait: u64, until: u64) -> u64 {
+    let k = int_sched::find(&x.s,x.s.current);
+    x.s.tasks[k+int_sched::WAIT] = wait;
+    x.s.tasks[k+int_sched::UNTIL] = until;
+    BLOCKED
+}
+
+fn switch_with(x: &mut Exec, v: V) -> u64 {
+    x.returned = v;
+    SWITCHES
+}
+
+fn task_operation(x: &mut Exec, c: usize, op: u64) -> u64 uses alloc {
+    let me = int_sched::find(&x.s,x.s.current);
+    if op == SYNCOP_TASKYIELD { return switch_with(&mut x,int_heap::plain(int_heap::UNIT)); }
+    if op == SYNCOP_TASKCURRENT { let id = x.s.current; return finish(&mut x,int_heap::number(INTTY_U64,id)); }
+    if op == SYNCOP_RUNTIMEWORKERS { return finish(&mut x,int_heap::number(INTTY_U32,1)); }
+    if op == SYNCOP_TASKPARK {
+        let deadline = word(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        if x.s.tasks[me+int_sched::CANCELLED] == 1 { let gone = failure(cancelled(&x)); return switch_with(&mut x,gone); }
+        if x.s.tasks[me+int_sched::PERMIT] == 1 {
+            x.s.tasks[me+int_sched::PERMIT] = 0;
+            return switch_with(&mut x,int_heap::number(INTTY_I64,0));
+        }
+        if deadline != int_sched::NEVER && deadline <= x.s.clock { let late = failure(timed_out(&x) as i128); return switch_with(&mut x,late); }
+        return block_in(&mut x,int_sched::PARK,deadline);
+    }
+    if op == SYNCOP_TASKUNPARK {
+        let id = word(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let k = int_sched::find(&x.s,id);
+        if k != int_sched::MISSING && x.s.tasks[k+int_sched::STATE] == int_sched::LIVE {
+            if k != me && x.s.tasks[k+int_sched::WAIT] == int_sched::PARK { int_sched::wake(&mut x.s,k,int_heap::number(INTTY_I64,0)); }
+            else { x.s.tasks[k+int_sched::PERMIT] = 1; }
+        }
+        return unit(&mut x);
+    }
+    let v = value(&mut x,c,0);
+    if v.t & 31 != int_heap::TASK { return wrong(&mut x,b"a task parameter is not a task"); }
+    if op == SYNCOP_TASKID { return finish(&mut x,int_heap::number(INTTY_U64,v.d)); }
+    let k = int_sched::other(&x.s,v.d);
+    if op == SYNCOP_TASKCANCEL {
+        if k != int_sched::MISSING {
+            x.s.tasks[k+int_sched::CANCELLED] = 1;
+            let wait = x.s.tasks[k+int_sched::WAIT];
+            if wait == int_sched::PARK || wait == int_sched::SLEEP { let gone = failure(cancelled(&x)); int_sched::wake(&mut x.s,k,gone); }
+        }
+        return unit(&mut x);
+    }
+    if k == int_sched::MISSING {
+        if op == SYNCOP_TASKJOIN { return numbered(&mut x,b"task_join of unknown task ",v.d); }
+        return numbered(&mut x,b"task_detach of unknown task ",v.d);
+    }
+    let done = x.s.tasks[k+int_sched::STATE] == int_sched::DONE;
+    let r = V { t: x.s.tasks[k+int_sched::RETURNED], d: x.s.tasks[k+int_sched::RETURNED+1] };
+    if op == SYNCOP_TASKJOIN {
+        if !done { return block_in(&mut x,int_sched::JOIN,v.d); }
+        int_sched::remove(&mut x.s,k);
+        return switch_with(&mut x,r);
+    }
+    if done { int_heap::release(&mut x.h,r); int_sched::remove(&mut x.s,k); }
+    else { x.s.tasks[k+int_sched::DETACHED] = 1; }
+    unit(&mut x)
+}
+
+fn sync_operation(x: &mut Exec, c: usize, op: u64) -> u64 uses alloc {
+    if op <= SYNCOP_RUNTIMEWORKERS { return task_operation(&mut x,c,op); }
+    if op == SYNCOP_MUTEXNEW || op == SYNCOP_ATOMICNEW {
+        let v = take(&mut x,c,0);
+        if v.t == 0 { return STOPPED; }
+        let id = int_sched::new_cell(&mut x.s,v);
+        return finish(&mut x,V { t: if op == SYNCOP_MUTEXNEW { int_heap::MUTEX } else { int_heap::ATOMIC }, d: id });
+    }
+    let handle = value(&mut x,c,0);
+    if handle.t == 0 { return STOPPED; }
+    if op == SYNCOP_MUTEXINTOINNER || op == SYNCOP_ATOMICINTOINNER {
+        if handle.t & 31 == int_heap::MUTEX || handle.t & 31 == int_heap::ATOMIC {
+            let k = int_sched::cell(&x.s,handle.d);
+            let mut v = NOTHING;
+            if k != int_sched::MISSING { v = int_sched::content(&x.s,k); }
+            if v.t == 0 {
+                let mut text: Vec<u8> = vec_new();
+                put(&mut text,b"cell ");
+                int_heap::put_word(&mut text,handle.d);
+                put(&mut text,b" is consumed or locked");
+                return wrong(&mut x,&text);
+            }
+            int_sched::remove_cell(&mut x.s,k);
+            return finish(&mut x,v);
+        }
+    }
+    let k = cell_of(&mut x,handle);
+    if k == int_sched::MISSING { return STOPPED; }
+    let before = int_sched::content(&x.s,k);
+    if before.t == 0 { return wrong(&mut x,b"an atomic cell without content"); }
+    if op == SYNCOP_ATOMICLOAD { int_heap::retain(&mut x.h,before); return finish(&mut x,before); }
+    let v = take(&mut x,c,1);
+    if v.t == 0 { return STOPPED; }
+    if op == SYNCOP_ATOMICSTORE || op == SYNCOP_ATOMICSWAP {
+        int_sched::put_content(&mut x.s,k,v);
+        if op == SYNCOP_ATOMICSWAP { return finish(&mut x,before); }
+        int_heap::release(&mut x.h,before);
+        return unit(&mut x);
+    }
+    if op == SYNCOP_ATOMICCOMPAREEXCHANGE {
+        let new = take(&mut x,c,2);
+        if new.t == 0 { return STOPPED; }
+        let equal = int_heap::same(&mut x.h,before,v);
+        int_heap::release(&mut x.h,v);
+        if equal { int_sched::put_content(&mut x.s,k,new); }
+        else { int_heap::release(&mut x.h,new); int_heap::retain(&mut x.h,before); }
+        return finish(&mut x,before);
+    }
+    if !int_heap::is_int(before) || !int_heap::is_int(v) { return wrong(&mut x,b"atomic_fetch_add_wrap on a non-integer"); }
+    let sum = int_heap::arith(&mut x.h,BINOP_ADDWRAP,int_heap::int_type(before),before,v);
+    int_heap::release(&mut x.h,v);
+    int_sched::put_content(&mut x.s,k,sum);
+    finish(&mut x,before)
+}
+
+// ---- The host ---------------------------------------------------------------------------------
+
+fn exhausted(x: &mut Exec, which: &[u8]) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"the world's `");
+    put(&mut text,&which);
+    put(&mut text,b" exhausted");
+    int_state::halt(&mut x,int_state::INCONCLUSIVE,&text);
+    STOPPED
+}
+
+fn signed(x: &mut Exec, ty: u64, bits: u64) -> u64 uses alloc {
+    let v = int_heap::integer(&mut x.h,ty,(bits as% i64) as i128);
+    finish(&mut x,v)
+}
+
+fn errno(x: &mut Exec, ty: u64, code: i128) -> u64 { finish(&mut x,int_heap::with_type(failure(code),ty)) }
+
+fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 uses alloc {
+    let ret = get(&p,func,FUNC_RET);
+    let ty = if tag(&p,ret) == TY_INT { payload(&p,ret) } else { INTTY_I64 };
+    if op == HOSTOP_ARG {
+        let i = word(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        if i >= int_world::arguments(&x.w) as u64 { return errno(&mut x,ty,ENOENT); }
+        let data = int_world::text(&x.w,x.w.args[2*(i as usize)],x.w.args[2*(i as usize)+1]);
+        return answer(&mut x,c,ty,&data,true);
+    }
+    if op == HOSTOP_ENVGET {
+        let name = bytes_of(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let mut bad = name.len() == 0;
+        for i in 0usize..name.len() { if name[i] == 61 || name[i] == 0 { bad = true; } }
+        if bad { return errno(&mut x,ty,EINVAL); }
+        let row = int_world::variable(&x.w,&name);
+        if row == int_world::variables(&x.w) { return errno(&mut x,ty,ENOENT); }
+        let data = int_world::text(&x.w,x.w.env[3*row+1],x.w.env[3*row+2]);
+        return answer(&mut x,c,ty,&data,false);
+    }
+    if op == HOSTOP_STEADYMS || op == HOSTOP_STEADYNS {
+        let v = int_world::next_steady(&mut x.w);
+        if v == int_world::EMPTY { return exhausted(&mut x,b"steady_ms` sequence is"); }
+        if v > x.s.clock { x.s.clock = v; }
+        if op == HOSTOP_STEADYMS { return signed(&mut x,ty,v); }
+        if v > 9223372036854 { return errno(&mut x,ty,34); }
+        return signed(&mut x,ty,v*1000000);
+    }
+    if op == HOSTOP_UNIXMS || op == HOSTOP_UNIXSECONDS {
+        let i = x.w.unix_next;
+        if !int_world::unix_left(&x.w) { return exhausted(&mut x,b"unix_ms` sequence is"); }
+        x.w.unix_next = i+1;
+        let v = x.w.unix[i];
+        if op == HOSTOP_UNIXMS { return signed(&mut x,ty,v); }
+        let n = v as% i64;
+        // Round toward negative infinity.
+        let q = if n >= 0 { n/1000 } else { 0-(999-n)/1000 };
+        return signed(&mut x,ty,q as% u64);
+    }
+    if op == HOSTOP_SLEEP || op == HOSTOP_SLEEPUNTIL {
+        let n = word(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let clock = x.s.clock;
+        let deadline = if op == HOSTOP_SLEEPUNTIL { n } else if n > u64::MAX-clock { u64::MAX } else { clock+n };
+        let me = int_sched::find(&x.s,x.s.current);
+        if x.s.tasks[me+int_sched::CANCELLED] == 1 { let gone = failure(cancelled(&x)); return switch_with(&mut x,int_heap::with_type(gone,ty)); }
+        if deadline <= clock { return switch_with(&mut x,int_heap::number(ty,0)); }
+        return block_in(&mut x,int_sched::SLEEP,deadline);
+    }
+    if op == HOSTOP_RANDOM {
+        let n = word(&mut x,c,1);
+        let v = value(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let room: usize = if v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,v.d) } else { 0 };
+        if n > room as u64 { return errno(&mut x,ty,EINVAL); }
+        if n > int_world::random_left(&x.w) as u64 { return exhausted(&mut x,b"random_hex` bytes are"); }
+        let data = int_world::take_random(&mut x.w,n as usize);
+        if !fill(&mut x,c,0,&data) { return STOPPED; }
+        return finish(&mut x,int_heap::number(ty,0));
+    }
+    let mut text: Vec<u8> = vec_new();
+    host_name(op,&mut text);
+    put(&mut text,b" requires checked native execution");
+    int_state::halt(&mut x,int_state::IO,&text);
+    STOPPED
+}
+
+// Copy bytes to the buffer parameter and return their full length. `whole`
+// refuses a buffer that is too short.
+fn answer(x: &mut Exec, c: usize, ty: u64, data: &[u8], whole: bool) -> u64 uses alloc {
+    let v = value(&mut x,c,1);
+    if v.t == 0 { return STOPPED; }
+    let room: usize = if v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,v.d) } else { 0 };
+    if whole && room < data.len() { let code = too_small(&x); return errno(&mut x,ty,code); }
+    let n = if data.len() < room { data.len() } else { room };
+    if !fill(&mut x,c,1,&data[0..n]) { return STOPPED; }
+    finish(&mut x,int_heap::number(ty,data.len() as u64))
+}
+
+// Execute an intrinsic on the parameters of a prepared frame.
+pub fn run(x: &mut Exec, p: &Image, frame: u64, func: u64, intrinsic: u64) -> u64 uses alloc, io {
+    let c = int_state::slots_of(frame);
+    let k = tag(&p,intrinsic);
+    let op = payload(&p,intrinsic);
+    if k == INTRINSIC_HEAP { return heap_operation(&mut x,&p,c,func,op); }
+    if k == INTRINSIC_SYNC { return sync_operation(&mut x,c,op); }
+    if k == INTRINSIC_HOST { return host_operation(&mut x,&p,c,func,op); }
+    if k == INTRINSIC_PRINTBYTES || k == INTRINSIC_EPRINTBYTES {
+        let data = bytes_of(&mut x,c,0);
+        if x.stop != RUNNING { return STOPPED; }
+        let fine = if k == INTRINSIC_PRINTBYTES { int_state::emit(&mut x,&data) } else { int_state::emit_error(&mut x,&data) };
+        if !fine { return STOPPED; }
+        return unit(&mut x);
+    }
+    wrong(&mut x,b"a console intrinsic with bound parameters")
+}

@@ -1,0 +1,131 @@
+// The checks of the formatter that a case file cannot state.
+use syn_codes::put;
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn find(text: &[u8], part: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i + part.len() <= text.len() {
+        let mut k = 0usize;
+        while k < part.len() && text[i + k] == part[k] { k += 1; }
+        if k == part.len() { return i; }
+        i += 1;
+    }
+    text.len()
+}
+
+// Whether `out` is taken for the canonical form of `text`. If not, the only
+// diagnostic is E0199 at the start of the file and its message has `why`.
+fn accepts(text: &[u8], out: &[u8], why: &[u8]) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    let n = syn_parse::parse(&mut p, &text, 8, syn_parse::ANY_ROLE);
+    assert diag::count(&p.diags) == 0;
+    if syn_format::verify(&mut p, 8, &text, n, &out) { return true; }
+    assert diag::count(&p.diags) == 1 && diag::has_code(&p.diags, 0, b"E0199");
+    let place = diag::place(&p.diags, 0);
+    assert place.file == 8 && place.lo == 0 && place.hi == 0;
+    let mut message: Vec<u8> = vec_new();
+    diag::put_message(&mut message, &p.diags, 0);
+    let at = find(&message, &why);
+    assert at < message.len();
+    false
+}
+
+#[test]
+fn the_check_of_the_result_refuses_changed_programs() uses alloc {
+    let same = accepts(b"fn f() { g(a, b); }\n", b"fn f() {\n    g(a, b);\n}\n", b"");
+    let comma = accepts(b"fn f() { g(a, b); }\n", b"fn f() {\n    g(a, b,);\n}\n", b"");
+    let swapped = accepts(b"fn f() { g(a, b); }\n", b"fn f() { g(b, a); }\n", b"token sequence");
+    let shorter = accepts(b"fn f() { g(a, b); }\n", b"fn f() { g(a, b) }\n", b"token sequence");
+    let comment = accepts(b"fn f() { g(a, b); }\n", b"fn f() { g(a, b); } // new\n", b"comments");
+    let broken = accepts(b"fn f() { g(a, b); }\n", b"fn f( {", b"does not parse");
+    assert same && comma && !swapped && !shorter && !comment && !broken;
+}
+
+#[test]
+fn a_doc_comment_stays_with_its_item() uses alloc {
+    let moved = accepts(
+        b"/// Removes the first element.\nfn pop() {}\nfn clear() {}",
+        b"fn pop() {}\n/// Removes the first element.\nfn clear() {}",
+        b"syntax tree");
+    assert !moved;
+}
+
+#[test]
+fn an_empty_text_stays_empty() uses alloc {
+    let mut p = syn_parse::parser();
+    let mut out: Vec<u8> = vec_new();
+    let none = syn_format::format(&mut p, &mut out, b"", 0);
+    let lines = syn_format::format(&mut p, &mut out, b"\n\n", 0);
+    assert none && lines && out.len() == 0;
+}
+
+#[test]
+fn a_long_quantifier_breaks_after_its_binders() uses alloc {
+    let mut p = syn_parse::parser();
+    let mut out: Vec<u8> = vec_new();
+    let good = syn_format::format(&mut p, &mut out, b"spec fn p(a: Seq<u32>) -> bool { forall |i: int, j: int| 0 <= i <= j < a.len() ==> a[i] <= a[j] && a[j] <= a[a.len() - 1] && a[0] <= a[i] }", 0);
+    assert good;
+    let at = find(&out, b"forall |i: int, j: int|\n        0 <= i <= j < a.len()");
+    assert at < out.len();
+    let mut width = 0usize;
+    for i in 0usize..out.len() {
+        width += 1;
+        if out[i] == 10 { width = 0; }
+        assert width <= syn_format::WIDTH;
+    }
+}
+
+#[test]
+fn diagnostics_name_the_file() uses alloc {
+    let mut p = syn_parse::parser();
+    let mut out: Vec<u8> = vec_new();
+    let good = syn_format::format(&mut p, &mut out, b"struct S;", 7);
+    assert !good && diag::count(&p.diags) > 0;
+    let mut i = 0usize;
+    while i < diag::count(&p.diags) {
+        let place = diag::place(&p.diags, i);
+        assert place.file == 7;
+        i += 1;
+    }
+}
+
+// before open^30 middle close^30 after: no diagnostic, and the canonical form
+// is its own canonical form.
+fn thirty(before: &[u8], open: &[u8], middle: &[u8], close: &[u8], after: &[u8]) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &before);
+    for i in 0usize..30 { put(&mut text, &open); }
+    put(&mut text, &middle);
+    for i in 0usize..30 { put(&mut text, &close); }
+    put(&mut text, &after);
+    let mut p = syn_parse::parser();
+    let mut once: Vec<u8> = vec_new();
+    assert syn_format::format(&mut p, &mut once, &text, 0);
+    assert diag::count(&p.diags) == 0 && once.len() > 0;
+    let mut q = syn_parse::parser();
+    let mut twice: Vec<u8> = vec_new();
+    assert syn_format::format(&mut q, &mut twice, &once, 0);
+    assert equal(&once, &twice);
+}
+
+// Real programs stay far below the limit of 64 levels.
+#[test]
+fn thirty_levels_of_every_shape_are_formatted() uses alloc {
+    thirty(b"fn f() -> u8 { ", b"(", b"1", b")", b" }");
+    thirty(b"fn f() -> u8 { ", b"(1 + ", b"1", b")", b" }");
+    thirty(b"fn f() -> u8 ", b"{ ", b"1", b" }", b"");
+    thirty(b"fn f() -> u8 ", b"{ if c ", b"{ 1 }", b" else { 2 } }", b"");
+    thirty(b"fn f() -> u8 { ", b"g(", b"1", b")", b" }");
+    thirty(b"fn f(x: ", b"Option<", b"u8", b">", b") {}");
+    thirty(b"fn f() { ", b"if c { 1 } else ", b"{ 2 }", b"", b" }");
+    thirty(b"lemma l() ", b"{ assert true by ", b"{}", b"; }", b"");
+}

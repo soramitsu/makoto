@@ -376,17 +376,17 @@ snapshot into a separately allocated `Arc` preserved all 94 tag and
 payload cases but changed 189 ownership rows. These checks cover the
 extracted methods on these examples only.
 
-Pass `--events` for the [full interpreter control](frame_events.rs).
+Pass `--events` for the [full interpreter control](observers/s1_vm.mkt).
 The earlier nine-tick sample is a model example. Its uninitialized
 result on a path with no loop iterations prevents ordinary validation.
 The [validated example](FrameEventControls.lean) initializes a result
 before the loop, uses a fresh call temporary and writes the answer back
 before the next iteration. The helper clears its mutable parameter.
 
-The [comparison](frame_events.sh) builds `makoto-interp` offline in
-a fresh Cargo target. Set `FRAME_EVENT_DEPS` to a trusted matching
-`target/debug/deps` directory to reuse the three libraries instead.
-The eight Rust runs matched Lean on the Boolean, statement count and
+The [comparison](frame_events.sh) builds the observer of the Makoto
+interpreter with the compiler named by `MAKOTO_SEED`. Set `S1_RUNS` to a
+trusted matching observer to reuse it instead. The eight runs of the former
+Rust interpreter matched Lean on the Boolean, statement count and
 final mutable referent. A skipped loop took four statements. A direct
 return took nine and a conditional return took ten. Lower limits
 stopped eight executions at the step bound and four at the depth bound.

@@ -1,0 +1,101 @@
+// The answer of the Lean kernel worker about one proof (kotowari/04
+// section 7). An accepted proof names the axioms it depends on. Every
+// other answer is a problem text, `W0007 reason`.
+//
+// Interface
+//   Verdict, ACCEPTED, REJECTED, INCONCLUSIVE
+//   refused(problem), unfinished(problem)
+//   parsed(line)        one JSON object of the worker
+//   answer(ran)         the same after a clean end of the program
+//   canonical(v)        the JSON object of `saniwa check`
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::put;
+use cert_value::Doc;
+use ln_process::Ran;
+use std::byte_index::compare;
+
+pub const ACCEPTED: usize = 0;
+pub const REJECTED: usize = 1;
+pub const INCONCLUSIVE: usize = 2;
+
+// `axioms` are words, in the order of bytes.
+pub struct Verdict { pub kind: usize, pub problem: Vec<u8>, pub axioms: Vec<u8> }
+
+const AXIOMS: [u8; 35] = b"Classical.choice Quot.sound propext";
+
+fn other(kind: usize, code: &[u8], words: &[u8]) -> Verdict uses alloc {
+    let text = copy(&words);
+    let mut problem = copy(&code);
+    put(&mut problem,&text);
+    Verdict { kind: kind, problem: problem, axioms: vec_new() }
+}
+
+pub fn refused(problem: &[u8]) -> Verdict uses alloc { other(REJECTED,b"",&problem) }
+pub fn unfinished(problem: &[u8]) -> Verdict uses alloc { other(INCONCLUSIVE,b"",&problem) }
+
+fn incomplete() -> Verdict uses alloc { unfinished(b"W0008 kernel worker did not return a complete verdict") }
+
+fn accepted(d: &Doc, list: usize) -> Verdict uses alloc {
+    if list == cert_value::NONE || cert_value::kind(&d,list) != cert_value::ARRAY { return incomplete(); }
+    let mut words: Vec<u8> = vec_new();
+    let mut last = 0usize;
+    let mut n = cert_value::first(&d,list);
+    while n != cert_value::NONE {
+        if cert_value::kind(&d,n) != cert_value::STRING { return incomplete(); }
+        let name = cert_value::text(&d,n);
+        // The table is in the order of bytes, so each index is larger.
+        let index = match cert_text::word_index(&AXIOMS,&name) { Some(i) => i+1, None => 0, };
+        if index <= last { return incomplete(); }
+        last = index;
+        if words.len() > 0 { byte(&mut words,32); }
+        put(&mut words,&name);
+        n = cert_value::next(&d,n);
+    }
+    Verdict { kind: ACCEPTED, problem: vec_new(), axioms: words }
+}
+
+pub fn parsed(line: &[u8]) -> Verdict uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::parse(&line,&mut d,&mut problem);
+    if problem.len() > 0 || n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::TABLE { return incomplete(); }
+    let verdict = cert_value::find(&d,n,b"verdict");
+    if cert_value::size(&d,n) != 2 || verdict == cert_value::NONE || cert_value::kind(&d,verdict) != cert_value::STRING { return incomplete(); }
+    if cert_value::text_is(&d,verdict,b"accepted") { return accepted(&d,cert_value::find(&d,n,b"axioms")); }
+    let reason = cert_value::find(&d,n,b"reason");
+    if reason == cert_value::NONE || cert_value::kind(&d,reason) != cert_value::STRING { return incomplete(); }
+    let words = cert_value::text(&d,reason);
+    if cert_value::text_is(&d,verdict,b"rejected") { return other(REJECTED,b"W0007 ",&words); }
+    if cert_value::text_is(&d,verdict,b"inconclusive") { return other(INCONCLUSIVE,b"W0008 ",&words); }
+    incomplete()
+}
+
+pub fn answer(r: &Ran) -> Verdict uses alloc {
+    if !ln_process::is_good(&r) || r.err.len() > 0 { return incomplete(); }
+    let line = rc_base::trimmed(&r.out);
+    parsed(&line)
+}
+
+pub fn canonical(v: &Verdict) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    if v.kind == ACCEPTED {
+        cert_value::put_text(&mut d,n,b"verdict",b"accepted");
+        let list = cert_value::put_array(&mut d,n,b"axioms");
+        let mut i = 0usize;
+        while true {
+            let name = cert_text::word(&v.axioms,i);
+            if name.len() == 0 { break; }
+            cert_value::push_text(&mut d,list,&name);
+            i += 1;
+        }
+        return cert_value::canonical(&d,n);
+    }
+    let name = rc_base::either(v.kind == REJECTED,b"rejected",b"inconclusive");
+    cert_value::put_text(&mut d,n,b"verdict",&name);
+    let words = ln_process::message(&v.problem);
+    if v.problem.len() >= 5 { cert_value::put_text(&mut d,n,b"code",&v.problem[0..5]); }
+    cert_value::put_text(&mut d,n,b"reason",&words);
+    cert_value::canonical(&d,n)
+}

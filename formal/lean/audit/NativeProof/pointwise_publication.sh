@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lift actual Ukehi observations, then let Lean check the all-input equations.
+# Lift actual observations of the obligation generator, then let Lean check the all-input equations.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 formal=$(CDPATH='' cd "$here/../.." && pwd -P)
@@ -70,8 +70,15 @@ elif "$maps" && [[ $PARALLEL_AUDIT != /* ]]; then
     PARALLEL_AUDIT=$PWD/$PARALLEL_AUDIT
 fi
 if [[ -z $observer ]]; then
-    sh "$here/compile_observer.sh" "$root" "$here/pointwise_publication.rs" observer
-    observer=$root/observer
+    # tools.sh takes the checkout as $root and builds in $work.
+    area=$root
+    root=$repo
+    work=$scratch
+    . "$here/production/tools.sh"
+    production_makotoc
+    production_observer equations EQUATIONS
+    root=$area
+    observer=$here/production/pointwise.sh
 elif [[ $observer != /* ]]; then observer=$PWD/$observer; fi
 if [[ -n ${LEAN_PATH:-} ]]; then
     lean=$(command -v lean)

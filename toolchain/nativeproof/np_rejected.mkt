@@ -1,0 +1,248 @@
+// A buffer that a predicate rejects. If the predicate held, its definition
+// would give the equation of a cell for which the program found another
+// value. Every condition for the use of that equation stays.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frames::bounded;
+use np_frames::case;
+use np_frames::lengths;
+use np_frames::tested;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_instantiate::Work;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_instantiate::stopped;
+use np_instantiate::work_of;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_term::F_GET;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::head;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::CITE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::PROP_C;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::not;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+fn nothing(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"no witnessed contradiction in the rejected predicate",&mut t) }
+
+fn flatten(a: u64, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    if is_op(&t,a,AND) { flatten(left(&t,a),&mut out,&t); flatten(right(&t,a),&mut out,&t); return; }
+    if !contains(&out,a) { push(&mut out,a); }
+}
+
+// Add what the premises say about the case at hand. The consequence of an
+// implication counts only after its condition is known.
+fn enrich(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut known = new_table();
+    for i in 0usize..g.hyps.len() { set(&mut known,g.hyps[i],1); }
+    let mut at = 0usize;
+    let mut left_over = 48usize;
+    for round in 0usize..12 {
+        let end = g.hyps.len();
+        let mut more: Vec<u64> = vec_new();
+        for i in at..end {
+            let h = g.hyps[i];
+            let k = kind(&t,h);
+            let c = choice(k);
+            if is_op(&t,h,AND) { flatten(h,&mut more,&t); }
+            else if is_op(&t,h,IMP) { if kind(&t,right(&t,h)) == FALSE { let x = left(&t,h); push(&mut more,not(x,&mut t)); } }
+            else if c != NO_SLOT {
+                if k != CITE || kind(&t,arg(&t,h,0)) == PROP_C {
+                    let p = arg(&t,h,c);
+                    let x = arg(&t,h,c+1);
+                    let y = arg(&t,h,c+2);
+                    if kind(&t,x) == FALSE { push(&mut more,not(p,&mut t)); push(&mut more,y); }
+                    else if kind(&t,y) == FALSE { push(&mut more,p); push(&mut more,x); }
+                }
+            } else if left_over > 0 && is_spec(h,&t) {
+                let mut why = 0u64;
+                let body = ob_unfold::unfold_head(&d,h,&mut why,&mut t);
+                if why != 0 { return false; }
+                if body != 0 { left_over -= 1; push(&mut more,body); }
+            }
+            let p = tested(h,&mut t);
+            if p != 0 { push(&mut more,p); }
+        }
+        at = end;
+        for i in 0usize..more.len() { if get(&known,more[i]) == 0 { set(&mut known,more[i],1); push(&mut g.hyps,more[i]); } }
+        let mut next: Vec<u64> = vec_new();
+        for i in 0usize..g.hyps.len() {
+            let h = g.hyps[i];
+            if !is_op(&t,h,IMP) { continue; }
+            let x = right(&t,h);
+            if get(&known,left(&t,h)) == 0 || get(&known,x) != 0 { continue; }
+            set(&mut known,x,1);
+            push(&mut next,x);
+        }
+        append(&mut g.hyps,&next);
+        if g.hyps.len() > 768 { return false; }
+        if g.hyps.len() == end { break; }
+    }
+    true
+}
+
+fn is_comparison(a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != INFIX { return false; }
+    let op = arg(&t,a,0);
+    op == EQ || op == NE || op == LT || op == LE || op == GT || op == GE
+}
+
+fn guard_rows(r: &Rules, from: &Goal, conditions: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&from);
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..from.hyps.len() { if is_comparison(from.hyps[i],&t) { push(&mut kept,from.hyps[i]); } }
+    g.hyps = kept;
+    for i in 0usize..conditions.len() {
+        g.claim = conditions[i];
+        if kind(&t,g.claim) == TRUE || contains(&g.hyps,g.claim) { let done = settled(&mut out); continue; }
+        if np_congruence::establish(&g,&mut t) { let done = settled(&mut out); continue; }
+        let mut own = copy_goal(&g);
+        if !case(&r,&mut own,&mut out,&mut t) { return false; }
+    }
+    if conditions.len() == 0 { return settled(&mut out); }
+    true
+}
+
+const NONE: u64 = 0;
+const FOUND: u64 = 1;
+const FAILED: u64 = 2;
+
+// The conditions under which a universal premise gives the equation of two
+// terms at one of the indices.
+fn match_cell(h: u64, x: u64, y: u64, outer: &Table, indices: &[u64], w: &mut Work, guards: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,h) != FORALL || kind(&t,arg(&t,h,1)) != INT_C { return NONE; }
+    let b = arg(&t,h,0);
+    if get(&outer,b) != 0 { return NONE; }
+    let mut body = arg(&t,h,2);
+    let mut pre: Vec<u64> = vec_new();
+    while is_op(&t,body,IMP) {
+        if pre.len() >= 6 { return NONE; }
+        push(&mut pre,left(&t,body));
+        body = right(&t,body);
+    }
+    if !is_op(&t,body,EQ) { return NONE; }
+    let u = left(&t,body);
+    let v = right(&t,body);
+    if head(&t,u) != F_GET && head(&t,v) != F_GET { return NONE; }
+    for i in 0usize..indices.len() {
+        let value = one(b,indices[i]);
+        let mut p = instance(u,value,&outer,0,&mut w,&mut t);
+        if stopped(&w) { return FAILED; }
+        let mut q = instance(v,value,&outer,0,&mut w,&mut t);
+        if stopped(&w) { return FAILED; }
+        if p == 0 || q == 0 { continue; }
+        let mut room = 1024usize;
+        p = lengths(p,&mut room,0,&mut t);
+        room = 1024;
+        q = lengths(q,&mut room,0,&mut t);
+        if p == 0 || q == 0 { return FAILED; }
+        if !(p == x && q == y) && !(p == y && q == x) { continue; }
+        let mut own: Vec<u64> = vec_new();
+        let mut complete = true;
+        for k in 0usize..pre.len() {
+            if !complete { continue; }
+            let c = instance(pre[k],value,&outer,0,&mut w,&mut t);
+            if stopped(&w) { return FAILED; }
+            if c == 0 { complete = false; } else { flatten(c,&mut own,&t); }
+        }
+        for k in 0usize..own.len() {
+            let c = own[k];
+            if kind(&t,c) == FALSE { complete = false; }
+            if (is_op(&t,c,LT) || is_op(&t,c,GT) || is_op(&t,c,NE)) && left(&t,c) == right(&t,c) { complete = false; }
+        }
+        if complete { append(&mut guards,&own); return FOUND; }
+    }
+    NONE
+}
+
+fn fits(g: &Goal, t: &Terms) -> bool {
+    if g.hyps.len() > 384 || binder_count(&g) > 256 || (kind(&t,g.claim) != NOT && kind(&t,g.claim) != MATCH) { return false; }
+    let mut room = 131072usize;
+    if !bounded(g.claim,&mut room,0,&t) { return false; }
+    for i in 0usize..g.hyps.len() { if !bounded(g.hyps[i],&mut room,0,&t) { return false; } }
+    true
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !fits(&g,&t) { return nothing(&mut out,&mut t); }
+    np_guards::simplify(&mut g,&mut t);
+    for i in 0usize..2 {
+        np_context::apply_implications(&mut g,&t);
+        if !np_cases::propagate(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+        if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    }
+    let body = np_frame_parts::negative_return(&r.d,&mut g,&mut t);
+    if g.why != 0 { return refuse_with(&mut out,g.why); }
+    if body == 0 { return nothing(&mut out,&mut t); }
+    if !enrich(&r.d,&mut g,&mut t) { return nothing(&mut out,&mut t); }
+    let outer = outer_table(&g);
+    let mut w = work_of(32768);
+    let mut i = g.hyps.len();
+    while i > 0 {
+        i -= 1;
+        let mut h = g.hyps[i];
+        if kind(&t,h) == NOT { h = arg(&t,h,0); if !is_op(&t,h,EQ) { continue; } }
+        else if !is_op(&t,h,NE) { continue; }
+        if head(&t,left(&t,h)) != F_GET && head(&t,right(&t,h)) != F_GET { continue; }
+        let mut room = 2048usize;
+        let part1 = left(&t,h); let x = lengths(part1,&mut room,0,&mut t);
+        room = 2048;
+        let part2 = right(&t,h); let y = lengths(part2,&mut room,0,&mut t);
+        if x == 0 || y == 0 { return nothing(&mut out,&mut t); }
+        let mut indices: Vec<u64> = vec_new();
+        for side in 0usize..2 {
+            let a = if side == 0 { x } else { y };
+            if applies(&t,a,2) != F_GET { continue; }
+            let mut all: Vec<u64> = vec_new();
+            let complete = nodes(arg(&t,a,2),48,&mut all,&t);
+            for j in 0usize..all.len() { if indices.len() < 12 && is_closed(all[j],&outer,64,&t) && !contains(&indices,all[j]) { push(&mut indices,all[j]); } }
+        }
+        let mut j = g.hyps.len();
+        while j > 0 {
+            j -= 1;
+            let mut guards: Vec<u64> = vec_new();
+            let state = match_cell(g.hyps[j],x,y,&outer,&indices,&mut w,&mut guards,&mut t);
+            if state == FAILED { return nothing(&mut out,&mut t); }
+            if state == FOUND { return guard_rows(&r,&g,&guards,&mut out,&mut t); }
+        }
+    }
+    nothing(&mut out,&mut t)
+}

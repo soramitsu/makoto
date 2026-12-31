@@ -12,8 +12,8 @@ usage() { echo 'usage: parallel_shift_guards.sh [--makotoc FILE]'; }
 if [[ $# == 2 && $1 == --makotoc ]]; then
     tool=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
 elif [[ $# == 0 ]]; then
-    (cd "$formal/../.." && cargo build --locked --offline -p makotoc --message-format=json) > "$work/build.json"
-    tool=$(jq -er 'select(.target.name == "makotoc" and .executable != null) | .executable' "$work/build.json")
+    tool=$(command -v "${MAKOTOC:-makotoc}") || { echo 'missing makotoc' >&2; exit 1; }
+    tool=$(cd "$(dirname "$tool")" && pwd -P)/$(basename "$tool")
 elif [[ $# == 1 && $1 == --help ]]; then
     usage; exit 0
 else

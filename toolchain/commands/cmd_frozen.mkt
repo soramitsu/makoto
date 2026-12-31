@@ -1,0 +1,385 @@
+// The identity of a closure: a package with everything it reaches, as the
+// compiler reads it. No lock, index, registry name, Git pin or path is part
+// of it, so the same sources have one identity wherever they came from.
+//
+// Interface
+//   record(g, root, names, d)    {root, kind, version, nodes} for the
+//                                packages of `names` as a table in `d`
+//   id(d, closure)
+//   reached(g, root, d, table)   the names that a graph reaches from a root
+//   closure(g, d)                the record of a whole graph
+//   project(d, lock, store, subject, g, problem)
+//                                the packages that a pinned one reaches
+//   freeze(dir, subject, t, list)
+//                                read a directory once: a package, a control
+//                                directory or a bundle. With a subject only
+//                                what that pinned package reaches is read,
+//                                without the lock. The reasons of a refusal
+//                                have no place in a file
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use cmd_graph::Loaded;
+use diag::Diagnostics;
+use diag::Sources;
+use src_graph::Graph;
+use src_graph::refuse;
+
+const TAG: [u8; 24] = b"makoto.compat-closure.v1";
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+fn edges(g: &Graph, n: usize, d: &mut Doc, row: usize) uses alloc {
+    let table = cert_value::put_table(&mut d,row,b"edges");
+    let mut e = first(&g.d,find(&g.d,n,b"edges"));
+    while e != NONE {
+        let package = member(&g.d,e,b"package");
+        let pair = cert_value::put_array(&mut d,table,&package);
+        if find(&g.d,e,b"path") != NONE {
+            cert_value::push_text(&mut d,pair,b"path");
+            cert_value::push_text(&mut d,pair,&package);
+        } else {
+            cert_value::push_text(&mut d,pair,b"registry");
+            let range = member(&g.d,e,b"version");
+            cert_value::push_text(&mut d,pair,&range);
+        }
+        e = next(&g.d,e);
+    }
+}
+
+pub fn record(g: &Graph, root: &[u8], names: &Doc, table: usize, d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,made,b"root",&root);
+    let top = src_graph::node(&g,&root);
+    if src_graph::is_library(&g,top) { cert_value::put_text(&mut d,made,b"kind",b"library"); }
+    else { cert_value::put_text(&mut d,made,b"kind",b"binary"); }
+    let release = member(&g.d,find(&g.d,top,b"manifest"),b"version");
+    cert_value::put_text(&mut d,made,b"version",&release);
+    let nodes = cert_value::put_array(&mut d,made,b"nodes");
+    let all = cert_value::members(&names,table);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&names,all[i]);
+        let n = src_graph::node(&g,&name);
+        i += 1;
+        if n == NONE { continue; }
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,nodes,row);
+        cert_value::put_text(&mut d,row,b"name",&name);
+        let version = member(&g.d,find(&g.d,n,b"manifest"),b"version");
+        cert_value::put_text(&mut d,row,b"version",&version);
+        let source = cmd_replace::source_digest(&g,n);
+        cert_value::put_text(&mut d,row,b"source",&source);
+        let policy = cert_policy::digest(&g.d,find(&g.d,n,b"policy"));
+        cert_value::put_text(&mut d,row,b"policy",&policy);
+        let modules = cert_value::put_array(&mut d,row,b"modules");
+        src_graph::put_modules(&g,n,&mut d,modules);
+        edges(&g,n,&mut d,row);
+    }
+    made
+}
+
+pub fn id(d: &Doc, closure: usize) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let pair = cert_value::array(&mut w);
+    cert_value::push_text(&mut w,pair,&TAG);
+    let copy = cert_value::graft(&mut w,&d,closure);
+    cert_value::push(&mut w,pair,copy);
+    let words = cert_value::canonical(&w,pair);
+    cert_digest::of(b"source",&words)
+}
+
+fn add(d: &mut Doc, table: usize, name: &[u8]) uses alloc {
+    if find(&d,table,&name) == NONE { cert_value::put_flag(&mut d,table,&name,true); }
+}
+
+pub fn reached(g: &Graph, root: &[u8], d: &mut Doc, table: usize) uses alloc {
+    add(&mut d,table,&root);
+    // A name is appended once, so this meets each of them.
+    let mut p = first(&d,table);
+    while p != NONE {
+        let name = key(&d,p);
+        let n = src_graph::node(&g,&name);
+        let mut e = NONE;
+        if n != NONE { e = first(&g.d,find(&g.d,n,b"edges")); }
+        while e != NONE {
+            let package = member(&g.d,e,b"package");
+            add(&mut d,table,&package);
+            e = next(&g.d,e);
+        }
+        p = next(&d,p);
+    }
+}
+
+pub fn closure(g: &Graph, d: &mut Doc) -> usize uses alloc {
+    let root = src_graph::root_name(&g);
+    let mut w = cert_value::new();
+    let names = cert_value::table(&mut w);
+    reached(&g,&root,&mut w,names);
+    record(&g,&root,&w,names,&mut d)
+}
+
+// Follow the edges that a lock records from the names in `table`. False
+// with the reason when one of them has none.
+fn recorded(s: &Doc, lock: usize, d: &mut Doc, table: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let edges = find(&s,lock,b"edges");
+    let mut p = first(&d,table);
+    while p != NONE {
+        let name = key(&d,p);
+        let from = find(&s,edges,&name);
+        if from == NONE {
+            let words = fill(b"{} has no edge table for `{}`",&src_lock::FILE,&name,b"");
+            put(&mut problem,&words);
+            return false;
+        }
+        let mut e = first(&s,from);
+        while e != NONE {
+            let package = key(&s,e);
+            add(&mut d,table,&package);
+            e = next(&s,e);
+        }
+        p = next(&d,p);
+    }
+    true
+}
+
+// The part of a registry selection that `names` keeps, rooted at a package
+// with its exact version. NONE with the reason.
+fn restricted(s: &Doc, selection: usize, subject: &[u8], names: &Doc, table: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let versions = find(&s,selection,b"versions");
+    let own = find(&s,versions,&subject);
+    if own == NONE {
+        let words = fill(b"registry selection has no version for `{}`",&subject,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    let made = cert_value::table(&mut d);
+    let name = member(&s,selection,b"name");
+    cert_value::put_text(&mut d,made,b"name",&name);
+    let index = member(&s,selection,b"index_digest");
+    cert_value::put_text(&mut d,made,b"index_digest",&index);
+    let version = text(&s,own);
+    let range = fill(b"={}",&version,b"",b"");
+    cert_value::put_text(&mut d,made,b"root_requirement",&range);
+    let kept = cert_value::put_table(&mut d,made,b"versions");
+    let mut v = first(&s,versions);
+    while v != NONE {
+        let package = key(&s,v);
+        let words = text(&s,v);
+        if find(&names,table,&package) != NONE { cert_value::put_text(&mut d,kept,&package,&words); }
+        v = next(&s,v);
+    }
+    made
+}
+
+// Whether the subject is a pinned package that the root or an editable
+// package of the lock reaches.
+fn is_selected(s: &Doc, lock: usize, subject: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if find(&s,find(&s,lock,b"packages"),&subject) == NONE {
+        let editable = cert_value::has_text(&s,find(&s,lock,b"editable"),&subject);
+        let words = fill(b"`{}` is editable in this selection; a subject names a pinned package",&subject,b"",b"");
+        let other = fill(b"`{}` is not a package of this selection",&subject,b"",b"");
+        if editable { put(&mut problem,&words); } else { put(&mut problem,&other); }
+        return false;
+    }
+    let mut w = cert_value::new();
+    let from = cert_value::table(&mut w);
+    let root = src_lock::root(&s,lock);
+    add(&mut w,from,&root);
+    let editables = find(&s,lock,b"editable");
+    let mut p = NONE;
+    if editables != NONE { p = first(&s,editables); }
+    while p != NONE {
+        let name = text(&s,p);
+        add(&mut w,from,&name);
+        p = next(&s,p);
+    }
+    let good = recorded(&s,lock,&mut w,from,&mut problem);
+    if !good { return false; }
+    if find(&w,from,&subject) != NONE { return true; }
+    let words = fill(b"`{}` is not reachable from the root `{}` of this selection along the edges {} records",&subject,&root,&src_lock::FILE);
+    put(&mut problem,&words);
+    false
+}
+
+// Read what a pinned package reaches. False with the reasons in `list`.
+fn projected(s: &Doc, lock: usize, store: &[u8], subject: &[u8], g: &mut Graph, list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let selected = is_selected(&s,lock,&subject,&mut problem);
+    if !selected { refuse(&mut list,&problem); return false; }
+    let mut w = cert_value::new();
+    let table = cert_value::table(&mut w);
+    add(&mut w,table,&subject);
+    let good = recorded(&s,lock,&mut w,table,&mut problem);
+    if !good { refuse(&mut list,&problem); return false; }
+    // A mixed source without editable packages compares each package with the
+    // lock as it is read.
+    let mut from = src_graph::source(src_graph::MIXED,&store,b"");
+    let held = cert_value::graft(&mut from.d,&s,lock);
+    from.lock = held;
+    from.pins = find(&from.d,held,b"packages");
+    let registry = find(&s,lock,b"registry");
+    if registry != NONE {
+        let made = restricted(&s,registry,&subject,&w,table,&mut from.d,&mut problem);
+        if made == NONE { refuse(&mut list,&problem); return false; }
+        from.registry = made;
+    }
+    let clean = src_graph::inspect_store(&store,true,&mut problem);
+    if !clean { refuse(&mut list,&problem); return false; }
+    let whole = src_graph::discover(&mut g,&from,&subject,&mut list,&mut files);
+    if !whole { return false; }
+    let all = cert_value::members(&g.d,g.nodes);
+    let mut same = all.len() == cert_value::size(&w,table);
+    let mut i = 0usize;
+    while i < all.len() && same decreases all.len()-i {
+        let name = key(&g.d,all[i]);
+        same = find(&w,table,&name) != NONE;
+        i += 1;
+    }
+    if same { return true; }
+    let words = fill(b"the packages reachable from `{}` differ from the edges {} records",&subject,&src_lock::FILE,b"");
+    refuse(&mut list,&words);
+    false
+}
+
+pub fn project(s: &Doc, lock: usize, store: &[u8], subject: &[u8], g: &mut Graph, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = projected(&s,lock,&store,&subject,&mut g,&mut list,&mut files);
+    if good { return true; }
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut problem,b"; "); }
+        diag::put_message(&mut problem,&list,i);
+    }
+    false
+}
+
+fn has_scheme(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i+2 < s.len() decreases s.len()-i {
+        if s[i] == 58 && s[i+1] == 47 && s[i+2] == 47 { return true; }
+        i += 1;
+    }
+    false
+}
+
+// How much of a path leads to the entry of an object store that it is in:
+// `objects/` and 64 hexadecimal digits. The whole path is 0 when it is in
+// none, and the last entry counts.
+fn entry_end(path: &[u8]) -> usize {
+    let mut end = path.len();
+    while end > 0 decreases end {
+        let mut from = end;
+        while from > 0 && path[from-1] != 47 decreases from { from -= 1; }
+        if end-from == 64 && from >= 8 && src_object::hex_id(&path[from..end],64) {
+            let store = std::bytes::equal(&path[from-8..from],b"objects/");
+            if store && (from == 8 || path[from-9] == 47) { return end; }
+        }
+        end = if from == 0 { 0 } else { from-1 };
+    }
+    0
+}
+
+// The canonical directory that an input names. Empty with the reason.
+fn input_directory(dir: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let none: Vec<u8> = vec_new();
+    if has_scheme(&dir) {
+        let words = fill(b"`{}` is a URL; name a local package directory, source bundle or release sidecar",&dir,b"",b"");
+        put(&mut problem,&words);
+        return none;
+    }
+    let kind = match host::look(&dir,true) {
+        Ok(f) => f.kind,
+        Err(code) => {
+            let why = host::message(code);
+            let absent = fill(b"`{}` is not a local directory; bare coordinates and registry ranges are not frozen inputs",&dir,b"",b"");
+            let other = fill(b"cannot inspect {}: {}",&dir,&why,b"");
+            if code == -2 { put(&mut problem,&absent); } else { put(&mut problem,&other); }
+            return none;
+        },
+    };
+    if kind != host::DIRECTORY {
+        let words = fill(b"{} is a file; an artifact or an Ofuda is not a source closure",&dir,b"",b"");
+        put(&mut problem,&words);
+        return none;
+    }
+    let real = match host::canonical(&dir) {
+        Ok(path) => path,
+        Err(code) => {
+            let why = host::message(code);
+            let words = fill(b"cannot open {}: {}",&dir,&why,b"");
+            put(&mut problem,&words);
+            return none;
+        },
+    };
+    let end = entry_end(&real);
+    if end == 0 { return real; }
+    let words = fill(b"{} is in an entry of an object store ({}); name its control directory, source bundle or release sidecar",&real,&real[0..end],b"");
+    put(&mut problem,&words);
+    none
+}
+
+// Diagnostics whose places became notes, for a report without the files.
+fn detached(from: &Diagnostics, files: &Sources, list: &mut Diagnostics) uses alloc {
+    for i in 0usize..diag::count(&from) {
+        let code = cert_report::code(&from,i);
+        let message = cert_report::message(&from,i);
+        diag::begin(&mut list,diag::severity(&from,i),&code,diag::generated(),&message);
+        let at = diag::place(&from,i);
+        if at.file < diag::source_count(&files) {
+            let mut words = cert_text::copy(b"at ");
+            diag::location(&mut words,&files,at);
+            diag::note(&mut list,&words);
+        }
+        // The readers of manifests and locks give notes and no labels.
+        for k in 0usize..diag::part_count(&from,i) {
+            let mut words: Vec<u8> = vec_new();
+            diag::put_part(&mut words,&from,i,k);
+            diag::note(&mut list,&words);
+        }
+    }
+}
+
+fn read(dir: &[u8], subject: &[u8], t: &mut Loaded, list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let real = input_directory(&dir,&mut problem);
+    if problem.len() > 0 { refuse(&mut list,&problem); return false; }
+    let store = src_graph::store(&real);
+    let mut d = cert_value::new();
+    let lock = src_control::read_at(&real,&mut d,&mut problem);
+    if problem.len() > 0 { refuse(&mut list,&problem); return false; }
+    // The pinned part of an editable lock needs no manifest beside it.
+    if lock != NONE && (subject.len() == 0 || !src_lock::is_editable(&d,lock)) {
+        let fits = src_control::layout(&d,lock,&real,&mut problem);
+        if !fits { refuse(&mut list,&problem); return false; }
+    }
+    if subject.len() > 0 {
+        if lock == NONE {
+            let words = fill(b"{} has no {}, so it selects no pinned package `{}`",&real,&src_lock::FILE,&subject);
+            refuse(&mut list,&words);
+            return false;
+        }
+        return projected(&d,lock,&store,&subject,&mut t.g,&mut list,&mut files);
+    }
+    if lock != NONE && cert_value::size(&d,find(&d,lock,b"packages")) > 0 {
+        let clean = src_graph::inspect_store(&store,true,&mut problem);
+        if !clean { refuse(&mut list,&problem); return false; }
+    }
+    let mut none = cert_value::new();
+    let nothing = cert_value::array(&mut none);
+    cmd_graph::load(&real,&none,nothing,&mut t,&mut list,&mut files)
+}
+
+pub fn freeze(dir: &[u8], subject: &[u8], t: &mut Loaded, list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let mut own = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = read(&dir,&subject,&mut t,&mut own,&mut files);
+    detached(&own,&files,&mut list);
+    good
+}

@@ -1,0 +1,1466 @@
+// Connect a learner to two functions of a Makoto package.
+//
+//   link learn TEACHER TARGET RUNNER LIMITS < source
+//   link check TEACHER TARGET RUNNER LIMITS < source
+//   link write TEACHER TARGET MODEL LIMITS < module
+//   link known TEACHER TARGET - LIMITS < source
+//   link route TEACHER TARGET - LIMITS < source
+//   link types TEACHER TARGET - LIMITS < source
+//   link stub TEACHER TARGET - LIMITS < source
+//   link contract TEACHER TARGET ROWS LIMITS ERROR [GOOD BAD] < source
+//
+// All but `write` read the package's resolved source. The first two add the
+// runner's entry point, so the compiler checks every call. `learn` calls the
+// teacher where the sampler asks. `check` calls the target on every input.
+// `write` replaces the target's body in one module file with the learned
+// model. Its input ends with the module's specification, if there is one.
+//
+// `route` recognizes borrowed sequences and recursive records before finite-domain linking.
+// The other modes serve tables and a target that may not exist yet. `known`
+// says whether it does and `types` prints the types of its features and
+// results, such as `u8,bool>u16`. For a new target, `stub` prints a function
+// with the teacher's signature and `contract` prints its specification,
+// after a line that names its kind. GOOD and BAD are the fewest examples
+// that the package's policy allows for each function.
+//
+// Both functions take the same features and give the same results. Each is
+// a bool or an integer, alone, in an array or in a record of the same
+// module, and records may nest. LIMITS is `2` for exactly two features of
+// at most 8 bits, `narrow` for sixteen of at most 16 bits and `wide` for
+// sixteen of at most 32 bits. The first two allow one result, and the last
+// up to eight. The final check runs at most 2^32 different inputs.
+mod tokens;
+mod lex;
+mod model;
+mod write;
+use lex::at;
+use lex::end;
+use lex::ident;
+use lex::next;
+use model::Models;
+use model::bits;
+use model::signed;
+use write::Box;
+use write::Names;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+
+const LARGEST: usize = 16777216;
+const MOST_FEATURES: usize = 16;
+const MOST_OUTPUTS: usize = 8;
+// Inputs that a learner may ask about and that the final check runs.
+const MOST_LEARNED: u64 = 65536;
+const MOST_CHECKED: u64 = 4294967296;
+
+const TWO: usize = 0;
+const NARROW: usize = 1;
+const WIDE: usize = 2;
+
+// How deeply records may nest, and a count that means the type is no match.
+const LEVELS: usize = 4;
+const UNFIT: usize = 100;
+
+// The module and its specification, where records may be declared.
+#[derive(Copy)]
+struct Scope { from: usize, to: usize, first: usize, last: usize }
+
+// Positions of the names and types in the source. A type in `leaves` or
+// `results` is a bool or an integer, in the order of the arguments.
+#[derive(Copy)]
+struct Function {
+    name: usize,
+    scope: Scope,
+    count: usize,
+    names: [usize; 16],
+    types: [usize; 16],
+    borrowed: [usize; 16],
+    features: usize,
+    leaves: [usize; 16],
+    output: usize,
+    outputs: usize,
+    results: [usize; 8],
+    clauses: usize,
+}
+
+fn fail(text: &[u8]) uses io {
+    eprint_bytes(b"learn: ");
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+}
+
+fn byte(s: &[u8], ty: usize) -> bool { at(&s, ty, b"u8") || at(&s, ty, b"i8") || at(&s, ty, b"bool") }
+fn feature(s: &[u8], ty: usize) -> bool { byte(&s, ty) || at(&s, ty, b"u16") || at(&s, ty, b"i16") }
+fn small(s: &[u8], ty: usize) -> bool { feature(&s, ty) || at(&s, ty, b"u32") || at(&s, ty, b"i32") }
+fn width(s: &[u8], ty: usize) -> u64 {
+    if at(&s, ty, b"bool") { 2 } else if byte(&s, ty) { 256 } else if feature(&s, ty) { 65536 } else { 4294967296 }
+}
+fn lowest(s: &[u8], ty: usize) -> i64 {
+    if at(&s, ty, b"i8") { -128 } else if at(&s, ty, b"i16") { -32768 } else if at(&s, ty, b"i32") { -2147483648 } else { 0 }
+}
+fn highest(s: &[u8], ty: usize) -> i64 { lowest(&s, ty) + (width(&s, ty) as i64) - 1 }
+
+// The number of different inputs, or zero when there are too many.
+fn inputs(s: &[u8], f: &Function, most: u64) -> u64 {
+    let mut out = 1u64;
+    for i in 0usize..f.features {
+        if out > most / width(&s, f.leaves[i]) { return 0; }
+        out = out * width(&s, f.leaves[i]);
+    }
+    out
+}
+
+// A frame marker starts a line and names a module. An attribute never does.
+fn marker(s: &[u8], p: usize) -> bool { at(&s, p, b"#") && !at(&s, next(&s, p), b"[") }
+
+fn frame_end(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() && !marker(&s, p) { p = next(&s, p); }
+    p
+}
+
+// Find the frame of a module, or the end of the source.
+fn frame(s: &[u8], kind: &[u8], name: &[u8]) -> usize {
+    let mut p = lex::skip(&s, 0);
+    while p < s.len() {
+        if marker(&s, p) && at(&s, next(&s, p), &kind) && at(&s, next(&s, next(&s, p)), &name) { return p; }
+        p = next(&s, p);
+    }
+    s.len()
+}
+
+// Step over a complete body or argument list, so nested code never looks
+// like a declaration.
+fn step(s: &[u8], p: usize) -> usize {
+    if tokens::opener(&s, p) { next(&s, tokens::closing(&s, p)) } else { next(&s, p) }
+}
+
+// The only declaration of a name after `word` between two positions. Its
+// name is returned, or the end of the source when it is absent, repeated,
+// a test or marked partial.
+fn declared(s: &[u8], from: usize, to: usize, word: &[u8], name: &[u8]) -> usize {
+    let mut found = s.len();
+    let mut banned = false;
+    let mut p = from;
+    while p < to {
+        if at(&s, p, b"partial") || (at(&s, p, b"[") && at(&s, next(&s, p), b"test")) { banned = true; }
+        if at(&s, p, &word) {
+            if at(&s, next(&s, p), &name) {
+                if banned || found != s.len() { return s.len(); }
+                found = next(&s, p);
+            }
+            banned = false;
+        }
+        p = step(&s, p);
+    }
+    found
+}
+
+// This is only a routing hint. The interpreter requires the actual types
+// and modes of every parameter in both checked Core definitions.
+fn dynamic_input(s: &[u8], scope: Scope, name: &[u8]) -> bool {
+    let at_name = declared(&s,scope.from,scope.to,b"fn",&name);
+    if at_name == s.len() { return false; }
+    let open = next(&s,at_name);
+    if !at(&s,open,b"(") { return false; }
+    let colon = next(&s,next(&s,open));
+    let mode = next(&s,colon);
+    if !at(&s,colon,b":") || !at(&s,mode,b"&") { return false; }
+    let ty = next(&s,mode);
+    if at(&s,ty,b"Vec") || at(&s,ty,b"Box") || at(&s,ty,b"Option") {
+        return at(&s,next(&s,ty),b"<");
+    }
+    if at(&s,ty,b"[") { return at(&s,next(&s,next(&s,ty)),b"]"); }
+    let body = record(&s,&scope,ty);
+    if body == s.len() { return false; }
+    let end = tokens::closing(&s,body);
+    let mut p = next(&s,body);
+    while p < end {
+        if at(&s,p,b"Option") && at(&s,next(&s,p),b"<") && at(&s,next(&s,next(&s,p)),b"Box") {
+            return true;
+        }
+        p = next(&s,p);
+    }
+    false
+}
+
+// The length of an array, or zero when it is no small number.
+fn length(s: &[u8], p: usize) -> usize {
+    let mut n = 0usize;
+    for i in p..end(&s, p) {
+        if s[i] < 48 || s[i] > 57 || n > MOST_FEATURES { return 0; }
+        n = n * 10 + ((s[i] - 48) as usize);
+    }
+    if n > MOST_FEATURES { 0 } else { n }
+}
+
+// The body of a record that the module or its specification declares.
+fn record(s: &[u8], scope: &Scope, ty: usize) -> usize {
+    if !ident(&s, ty) { return s.len(); }
+    let mut name = declared(&s, scope.from, scope.to, b"struct", &s[ty..end(&s, ty)]);
+    if name == s.len() { name = declared(&s, scope.first, scope.last, b"struct", &s[ty..end(&s, ty)]); }
+    if name == s.len() { return name; }
+    let body = next(&s, name);
+    if at(&s, body, b"{") { body } else { s.len() }
+}
+
+// The token after a type.
+fn after(s: &[u8], ty: usize) -> usize {
+    if at(&s, ty, b"[") { next(&s, tokens::closing(&s, ty)) } else { next(&s, ty) }
+}
+
+// The type of the record field that starts at `p`, after its name.
+fn field(s: &[u8], p: usize) -> usize {
+    let name = if at(&s, p, b"pub") { next(&s, p) } else { p };
+    if !ident(&s, name) || !at(&s, next(&s, name), b":") { return s.len(); }
+    next(&s, next(&s, name))
+}
+
+// The next field, or the end of the record.
+fn following(s: &[u8], ty: usize) -> usize {
+    let p = after(&s, ty);
+    if at(&s, p, b",") { next(&s, p) } else { p }
+}
+
+// Append the bools and integers inside a type to the first `n` of `out`.
+// The result is their new number, or UNFIT.
+fn collect(s: &[u8], scope: &Scope, ty: usize, out: &mut [usize], n: usize, levels: usize) -> usize
+    decreases levels
+{
+    if small(&s, ty) {
+        if n == out.len() { return UNFIT; }
+        out[n] = ty;
+        return n + 1;
+    }
+    if at(&s, ty, b"[") {
+        let element = next(&s, ty);
+        let size = next(&s, next(&s, element));
+        if !small(&s, element) || !at(&s, next(&s, element), b";") || next(&s, size) != tokens::closing(&s, ty) { return UNFIT; }
+        let count = length(&s, size);
+        if count == 0 || n + count > out.len() { return UNFIT; }
+        for i in 0usize..count { out[n + i] = element; }
+        return n + count;
+    }
+    let body = record(&s, &scope, ty);
+    if body == s.len() || levels == 0 { return UNFIT; }
+    let close = tokens::closing(&s, body);
+    let mut total = n;
+    let mut p = next(&s, body);
+    while p != close {
+        let inner = field(&s, p);
+        if inner == s.len() { return UNFIT; }
+        total = collect(&s, &scope, inner, &mut out, total, levels - 1);
+        if total == UNFIT { return UNFIT; }
+        p = following(&s, inner);
+        if p > close { return UNFIT; }
+    }
+    if total == n { UNFIT } else { total }
+}
+
+// How many bools and integers a supported type holds.
+fn held(s: &[u8], scope: &Scope, ty: usize) -> usize {
+    let mut found = [0usize; 16];
+    collect(&s, &scope, ty, &mut found, 0, LEVELS)
+}
+
+// Read a signature within one module. The name is the end of the source
+// when the learner does not support it.
+fn signature(s: &[u8], scope: Scope, name: &[u8], limits: usize) -> Function {
+    let n = s.len();
+    let none = Function {
+        name: n, scope: scope, count: 0, names: [0usize; 16], types: [0usize; 16], borrowed: [0usize; 16],
+        features: 0, leaves: [0usize; 16], output: n, outputs: 0, results: [0usize; 8], clauses: n,
+    };
+    let mut f = none;
+    let at_name = declared(&s, scope.from, scope.to, b"fn", &name);
+    if at_name == n { return none; }
+    let open = next(&s, at_name);
+    if !at(&s, open, b"(") { return none; }
+    let close = tokens::closing(&s, open);
+    let mut leaves = [0usize; 16];
+    let mut p = next(&s, open);
+    while p != close {
+        if f.count == MOST_FEATURES || !ident(&s, p) || !at(&s, next(&s, p), b":") { return none; }
+        let mut ty = next(&s, next(&s, p));
+        if at(&s, ty, b"&") { f.borrowed[f.count] = 1; ty = next(&s, ty); }
+        f.names[f.count] = p;
+        f.types[f.count] = ty;
+        f.count += 1;
+        f.features = collect(&s, &scope, ty, &mut leaves, f.features, LEVELS);
+        if f.features == UNFIT { return none; }
+        p = after(&s, ty);
+        if at(&s, p, b",") { p = next(&s, p); } else if p != close { return none; }
+    }
+    f.leaves = leaves;
+    for i in 0usize..f.features {
+        if limits != WIDE && !feature(&s, leaves[i]) { return none; }
+        if limits == TWO && !byte(&s, leaves[i]) { return none; }
+    }
+    let arrow = next(&s, close);
+    if !at(&s, arrow, b"->") { return none; }
+    let mut results = [0usize; 8];
+    f.output = next(&s, arrow);
+    f.outputs = collect(&s, &scope, f.output, &mut results, 0, LEVELS);
+    f.results = results;
+    if f.features == 0 || (limits == TWO && f.features != 2) || f.outputs == UNFIT || (limits != WIDE && f.outputs != 1) { return none; }
+    f.clauses = after(&s, f.output);
+    f.name = at_name;
+    f
+}
+
+fn same(s: &[u8], a: &Function, b: &Function) -> bool {
+    if a.features != b.features || a.outputs != b.outputs { return false; }
+    for i in 0usize..a.features { if !lex::same_token(&s, a.leaves[i], b.leaves[i]) { return false; } }
+    for i in 0usize..a.outputs { if !lex::same_token(&s, a.results[i], b.results[i]) { return false; } }
+    true
+}
+
+// Look for a clause word between a signature and its body or semicolon.
+fn clause(s: &[u8], first: usize, word: &[u8]) -> bool {
+    let mut p = first;
+    while p < s.len() && !at(&s, p, b"{") && !at(&s, p, b";") && !marker(&s, p) {
+        if at(&s, p, &word) { return true; }
+        p = step(&s, p);
+    }
+    false
+}
+
+// `MODULE::FUNCTION` split at its separator.
+#[derive(Copy)]
+struct Path { owner: usize, item: usize, size: usize }
+
+fn split(path: &[u8]) -> Path {
+    let owner = end(&path, 0);
+    let item = end(&path, owner);
+    let bad = !ident(&path, 0) || !at(&path, owner, b"::") || !ident(&path, item) || end(&path, item) != path.len();
+    Path { owner: owner, item: item, size: if bad { 0 } else { path.len() } }
+}
+
+fn type_name(out: &mut Writer, s: &[u8], ty: usize) uses alloc { put(&mut out, &s[ty..end(&s, ty)]); }
+
+fn separated(out: &mut Writer, i: usize) uses alloc { if i > 0 { put(&mut out, b", "); } }
+
+// Where value `k` of a type is, after the name of the whole.
+fn place(out: &mut Writer, s: &[u8], scope: &Scope, ty: usize, k: usize, levels: usize) uses alloc
+    decreases levels
+{
+    if small(&s, ty) || levels == 0 { return; }
+    if at(&s, ty, b"[") {
+        put(&mut out, b"[");
+        number(&mut out, k as u64);
+        put(&mut out, b"]");
+        return;
+    }
+    let mut rest = k;
+    let mut p = next(&s, record(&s, &scope, ty));
+    let mut inner = field(&s, p);
+    while rest >= held(&s, &scope, inner) {
+        rest -= held(&s, &scope, inner);
+        p = following(&s, inner);
+        inner = field(&s, p);
+    }
+    put(&mut out, b".");
+    type_name(&mut out, &s, if at(&s, p, b"pub") { next(&s, p) } else { p });
+    place(&mut out, &s, &scope, inner, rest, levels - 1);
+}
+
+// What to build a value from: the row `p` of a bridge, the outputs of the
+// learned code, or numbers that are known.
+const ROW: usize = 0;
+const LEARNED: usize = 1;
+const KNOWN: usize = 2;
+
+#[derive(Copy)]
+struct Source { kind: usize, prefix: usize, several: bool, values: [i64; 24] }
+
+fn value(out: &mut Writer, flag: bool, number: i64) uses alloc {
+    if !flag { integer(&mut out, number); }
+    else if number == 0 { put(&mut out, b"false"); }
+    else { put(&mut out, b"true"); }
+}
+
+fn single(out: &mut Writer, s: &[u8], ty: usize, k: usize, from: &Source) uses alloc {
+    let flag = at(&s, ty, b"bool");
+    if from.kind == KNOWN { value(&mut out, flag, from.values[k]); return; }
+    if from.kind == ROW { put(&mut out, b"p["); number(&mut out, k as u64); put(&mut out, b"]"); }
+    else { result_name(&mut out, from.prefix, from.several, k); put(&mut out, b"t"); }
+    if flag { put(&mut out, b" != 0"); return; }
+    put(&mut out, b" as ");
+    type_name(&mut out, &s, ty);
+}
+
+// Write a value of a type and return the number of the next leaf.
+fn built(out: &mut Writer, s: &[u8], scope: &Scope, ty: usize, first: usize, from: &Source, levels: usize) -> usize uses alloc
+    decreases levels
+{
+    if small(&s, ty) || levels == 0 { single(&mut out, &s, ty, first, &from); return first + 1; }
+    let mut k = first;
+    if at(&s, ty, b"[") {
+        put(&mut out, b"[");
+        for i in 0usize..held(&s, &scope, ty) { separated(&mut out, i); single(&mut out, &s, next(&s, ty), k, &from); k += 1; }
+        put(&mut out, b"]");
+        return k;
+    }
+    let body = record(&s, &scope, ty);
+    let close = tokens::closing(&s, body);
+    type_name(&mut out, &s, ty);
+    put(&mut out, b" { ");
+    let mut p = next(&s, body);
+    while p != close {
+        separated(&mut out, k - first);
+        type_name(&mut out, &s, if at(&s, p, b"pub") { next(&s, p) } else { p });
+        put(&mut out, b": ");
+        let inner = field(&s, p);
+        k = built(&mut out, &s, &scope, inner, k, &from, levels - 1);
+        p = following(&s, inner);
+    }
+    put(&mut out, b" }");
+    k
+}
+
+// Call a function through whole numbers from inside its own module. The
+// original visibility stays as it was.
+fn bridge(out: &mut Writer, s: &[u8], f: &Function, name: &[u8]) uses alloc {
+    let from = Source { kind: ROW, prefix: 0, several: false, values: [0i64; 24] };
+    put(&mut out, b"\npub fn ");
+    put(&mut out, &name);
+    put(&mut out, b"(p: &[i64], q: &mut [i64]) {\n");
+    let mut k = 0usize;
+    for i in 0usize..f.count {
+        put(&mut out, b"    let a");
+        number(&mut out, i as u64);
+        put(&mut out, b" = ");
+        k = built(&mut out, &s, &f.scope, f.types[i], k, &from, LEVELS);
+        put(&mut out, b";\n");
+    }
+    put(&mut out, b"    let r = ");
+    type_name(&mut out, &s, f.name);
+    put(&mut out, b"(");
+    for i in 0usize..f.count {
+        separated(&mut out, i);
+        if f.borrowed[i] == 1 { put(&mut out, b"&a"); } else { put(&mut out, b"a"); }
+        number(&mut out, i as u64);
+    }
+    put(&mut out, b");\n");
+    for i in 0usize..f.outputs {
+        let flag = at(&s, f.results[i], b"bool");
+        put(&mut out, b"    q[");
+        number(&mut out, i as u64);
+        put(&mut out, b"] = ");
+        if flag { put(&mut out, b"if "); }
+        put(&mut out, b"r");
+        place(&mut out, &s, &f.scope, f.output, i, LEVELS);
+        if flag { put(&mut out, b" { 1i64 } else { 0i64 };\n"); } else { put(&mut out, b" as i64;\n"); }
+    }
+    put(&mut out, b"}\n");
+}
+
+// A function that gives the size, lowest or highest value of each type.
+fn listed(out: &mut Writer, s: &[u8], types: &[usize], head: &[u8], what: usize) uses alloc {
+    put(&mut out, b"pub fn ");
+    put(&mut out, &head);
+    put(&mut out, b" {\n");
+    for i in 0usize..types.len() {
+        let last = i + 1 == types.len();
+        put(&mut out, b"    ");
+        if !last {
+            put(&mut out, b"if i == ");
+            number(&mut out, i as u64);
+            put(&mut out, b" { return ");
+        }
+        if what == 0 { number(&mut out, width(&s, types[i])); }
+        else { integer(&mut out, if what == 1 { lowest(&s, types[i]) } else { highest(&s, types[i]) }); }
+        if last { put(&mut out, b"\n}\n"); } else { put(&mut out, b"; }\n"); }
+    }
+}
+
+// Join the runner's modules with the package. The root of a library's
+// resolved source is empty, and a program's own entry point never runs.
+fn join(s: &[u8], runner: &[u8], owner: &[u8], teacher: &Function, target: &Function, permitted: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if permitted { put(&mut out, b"#io01\n"); }
+    // Declarations of the runner, then of the package.
+    let mut root = lex::skip(&runner, 0);
+    while at(&runner, root, b"mod") { root = next(&runner, next(&runner, next(&runner, root))); }
+    let mut first = lex::skip(&s, 0);
+    let from = first;
+    while at(&s, first, b"mod") { first = next(&s, next(&s, next(&s, first))); }
+    let frames = frame_end(&s, first);
+    let modules = frame_end(&runner, root);
+    let mut specs = modules;
+    while specs < runner.len() && at(&runner, next(&runner, specs), b"file") { specs = frame_end(&runner, next(&runner, next(&runner, specs))); }
+    // Frames follow the order of their declarations.
+    put(&mut out, &runner[0..root]);
+    put(&mut out, b"mod plane_input;\n");
+    put(&mut out, &s[from..first]);
+    put(&mut out, b"\n");
+    put(&mut out, &runner[root..specs]);
+    put(&mut out, b"\n#file plane_input\n");
+    put(&mut out, b"pub const FEATURES: usize = ");
+    number(&mut out, teacher.features as u64);
+    put(&mut out, b";\npub const OUTPUTS: usize = ");
+    number(&mut out, teacher.outputs as u64);
+    put(&mut out, b";\n");
+    let leaves = teacher.leaves;
+    let results = teacher.results;
+    listed(&mut out, &s, &leaves[0..teacher.features], b"size(i: usize) -> usize", 0);
+    listed(&mut out, &s, &leaves[0..teacher.features], b"lowest(i: usize) -> i64", 1);
+    listed(&mut out, &s, &results[0..teacher.outputs], b"least(i: usize) -> i64", 1);
+    listed(&mut out, &s, &results[0..teacher.outputs], b"most(i: usize) -> i64", 2);
+    put(&mut out, b"pub fn teacher(p: &[i64], q: &mut [i64]) { ");
+    put(&mut out, &owner);
+    put(&mut out, b"::plane_teacher(&p, &mut q); }\npub fn target(p: &[i64], q: &mut [i64]) { ");
+    put(&mut out, &owner);
+    put(&mut out, b"::plane_target(&p, &mut q); }\n\n");
+    let mut p = frames;
+    while p < s.len() && at(&s, next(&s, p), b"file") {
+        let name = next(&s, next(&s, p));
+        let stop = frame_end(&s, next(&s, p));
+        put(&mut out, &s[p..stop]);
+        if at(&s, name, &owner) {
+            bridge(&mut out, &s, &teacher, b"plane_teacher");
+            bridge(&mut out, &s, &target, b"plane_target");
+        }
+        put(&mut out, b"\n");
+        p = stop;
+    }
+    put(&mut out, &runner[specs..runner.len()]);
+    put(&mut out, b"\n");
+    put(&mut out, &s[p..s.len()]);
+    finish(out)
+}
+
+// A learned model is one line of whole numbers for each output. The first
+// gives its kind.
+//
+//   1 VALUE
+//   2 X Y A B C THRESHOLD BELOW ABOVE
+//   3 X Y DEGREE CUTOFFS cutoff... value...
+//   4 FEATURES COORDINATES {FORM I A J B}... {COORDINATE THRESHOLD | 0 VALUE}...
+//
+// A conic compares A*x*x + B*x*y + C*y*y around (X, Y) with one threshold.
+// The radial kind compares x and y raised to an even degree with up to six
+// rising cutoffs, and has one more value than cutoffs.
+//
+// Kind 4 is a tree. A coordinate is A*x[I] + B*x[J] (form 0), the
+// size of that sum (1) or the larger of its terms (2). The nodes start with
+// the root, and each is followed by the branch for coordinates up to its
+// threshold, then by the other branch. Coordinates are numbered from one.
+//
+// Kinds 5 to 8 and constants for several outputs are in ../general/model.mkt.
+struct Model { values: Vec<i64> }
+
+const CONSTANT: i64 = 1;
+const CONIC: i64 = 2;
+const RADIAL: i64 = 3;
+const TREE: i64 = 4;
+const CENTER_X: usize = 1;
+const WEIGHTS: usize = 3;
+const THRESHOLD: usize = 6;
+const BELOW: usize = 7;
+const ABOVE: usize = 8;
+const DEGREE: usize = 3;
+const COUNT: usize = 4;
+const CUTOFFS: usize = 5;
+const FORMS: usize = 3;
+const DEEPEST: usize = 8;
+// A tree of depth eight has at most 255 coordinates and 511 nodes.
+const LONGEST: usize = 2300;
+
+fn within(value: i64, low: i64, high: i64) -> bool { value >= low && value <= high }
+
+fn forms_fit(m: &Model, features: usize) -> bool {
+    let count = m.values[2] as usize;
+    let last = (features as i64) - 1;
+    for k in 0usize..count {
+        let p = FORMS + 5 * k;
+        let kind = m.values[p];
+        let i = m.values[p + 1];
+        let a = m.values[p + 2];
+        let j = m.values[p + 3];
+        let b = m.values[p + 4];
+        if !within(kind, 0, 2) || !within(i, 0, last) || !within(j, 0, last) { return false; }
+        if !within(a, -64, 64) || !within(b, -64, 64) || (a == 0 && b == 0) { return false; }
+        if kind == 2 && (i == j || a == 0 || b == 0) { return false; }
+    }
+    true
+}
+
+// Whether the nodes form one complete tree. `open` holds a one for each
+// branch whose first half is finished.
+fn tree_fits(m: &Model, features: usize) -> bool {
+    let n = m.values.len();
+    if m.values[1] != (features as i64) || !within(m.values[2], 1, 255) { return false; }
+    let count = m.values[2];
+    let mut p = FORMS + 5 * (count as usize);
+    if n < p || !forms_fit(&m, features) { return false; }
+    let mut open = [0usize; 8];
+    let mut depth = 0usize;
+    while p + 1 < n {
+        let id = m.values[p];
+        p += 2;
+        if !within(id, 0, count) { return false; }
+        if id != 0 {
+            if depth == DEEPEST { return false; }
+            open[depth] = 0;
+            depth += 1;
+        } else {
+            while depth > 0 && open[depth - 1] == 1 { depth -= 1; }
+            if depth == 0 { return p == n; }
+            open[depth - 1] = 1;
+        }
+    }
+    false
+}
+
+fn complete(m: &Model, features: usize) -> bool {
+    let n = m.values.len();
+    for i in 0usize..n { if !within(m.values[i], -100000000000000000, 100000000000000000) { return false; } }
+    if n < 2 { return false; }
+    if m.values[0] == CONSTANT { return n == 2; }
+    if m.values[0] == TREE { return n > FORMS && tree_fits(&m, features); }
+    if features != 2 { return false; }
+    if m.values[0] == CONIC { return n == 9; }
+    if m.values[0] != RADIAL || n < 8 { return false; }
+    let degree = m.values[DEGREE];
+    let count = m.values[COUNT];
+    if (degree != 2 && degree != 4 && degree != 6) || count < 1 || count > 6 { return false; }
+    n == CUTOFFS + 2 * (count as usize) + 1
+}
+
+// Read lines of signed whole numbers. None may be empty.
+fn parse(text: &[u8]) -> Option<Models> uses alloc {
+    let mut out = model::empty();
+    let mut one: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    let mut size = 0usize;
+    while p < text.len() {
+        let negative = text[p] == 45;
+        if negative { p += 1; }
+        let mut n = 0u64;
+        let mut digits = 0usize;
+        while p < text.len() && text[p] >= 48 && text[p] <= 57 {
+            let digit = (text[p] - 48) as u64;
+            if n > (9223372036854775808 - digit) / 10 { return None; }
+            n = n * 10 + digit;
+            digits += 1;
+            p += 1;
+        }
+        if digits == 0 || p == text.len() || (text[p] != 32 && text[p] != 10) || size == LONGEST { return None; }
+        if !negative && n == 9223372036854775808 { return None; }
+        if size == one.len() {
+            if !vec_try_reserve(&mut one, 1) { return None; }
+            vec_push(&mut one, 0u64);
+        }
+        one[size] = if negative { 0u64 -% n } else { n };
+        size += 1;
+        if text[p] == 10 {
+            model::push(&mut out, &one[0..size]);
+            size = 0;
+        }
+        p += 1;
+    }
+    if size != 0 { return None; }
+    Some(out)
+}
+
+// The one model of a family with models of its own.
+fn special(all: &Models, features: usize) -> Option<Model> uses alloc {
+    let mut values: Vec<i64> = vec_new();
+    if model::count(&all) != 1 || !vec_try_reserve(&mut values, all.cells.len()) { return None; }
+    for i in 0usize..all.cells.len() { vec_push(&mut values, signed(all.cells[i])); }
+    let m = Model { values: values };
+    if !complete(&m, features) { return None; }
+    Some(m)
+}
+
+fn literal(out: &mut Writer, value: i64) uses alloc { integer(&mut out, value); put(&mut out, b"i64"); }
+
+// Where the body finds one feature.
+fn access(out: &mut Writer, s: &[u8], f: &Function, i: usize) uses alloc {
+    let mut k = i;
+    let mut n = 0usize;
+    while k >= held(&s, &f.scope, f.types[n]) { k -= held(&s, &f.scope, f.types[n]); n += 1; }
+    type_name(&mut out, &s, f.names[n]);
+    place(&mut out, &s, &f.scope, f.types[n], k, LEVELS);
+}
+
+// The signed distance of a feature from a number.
+fn distance(out: &mut Writer, s: &[u8], f: &Function, i: usize, center: i64) uses alloc {
+    let flag = at(&s, f.leaves[i], b"bool");
+    if flag { put(&mut out, b"if "); } else if center != 0 { put(&mut out, b"("); }
+    access(&mut out, &s, &f, i);
+    if flag {
+        put(&mut out, b" { ");
+        literal(&mut out, 1 - center);
+        put(&mut out, b" } else { ");
+        literal(&mut out, -center);
+        put(&mut out, b" }");
+        return;
+    }
+    put(&mut out, b" as i64");
+    if center != 0 {
+        put(&mut out, b") - (");
+        literal(&mut out, center);
+        put(&mut out, b")");
+    }
+}
+
+// Add one weighted square or product of the two differences to a sum.
+fn product(out: &mut Writer, first: bool, v: usize, term: usize, weight: i64) -> bool uses alloc {
+    if weight == 0 { return first; }
+    let minus = weight == -1 && !first;
+    if minus { put(&mut out, b" - ("); }
+    else if first { put(&mut out, b"("); }
+    else { put(&mut out, b" + ("); }
+    if term == 2 { local(&mut out, v, b"y"); } else { local(&mut out, v, b"x"); }
+    put(&mut out, b" * ");
+    if term == 0 { local(&mut out, v, b"x"); } else { local(&mut out, v, b"y"); }
+    put(&mut out, b")");
+    if weight != 1 && !minus {
+        put(&mut out, b" * (");
+        integer(&mut out, weight);
+        put(&mut out, b"i64)");
+    }
+    false
+}
+
+// Names in the generated body must not hide a parameter.
+fn prefix(s: &[u8], f: &Function) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..f.count {
+        let at_name = f.names[i];
+        let size = end(&s, at_name) - at_name;
+        if s[at_name] == 118 && size > n { n = size; }
+    }
+    n + 1
+}
+
+fn local(out: &mut Writer, count: usize, name: &[u8]) uses alloc {
+    for i in 0usize..count { put(&mut out, b"v"); }
+    put(&mut out, &name);
+}
+
+// `let NAME = `, with the prefix that keeps parameters visible.
+fn bind(out: &mut Writer, v: usize, name: &[u8]) uses alloc {
+    put(&mut out, b"let ");
+    local(&mut out, v, &name);
+    put(&mut out, b" = ");
+}
+
+fn multiply(out: &mut Writer, v: usize, name: &[u8], times: usize) uses alloc {
+    for i in 0usize..times {
+        if i > 0 { put(&mut out, b" * "); }
+        local(&mut out, v, &name);
+    }
+}
+
+fn power(out: &mut Writer, v: usize, name: &[u8], times: usize) uses alloc {
+    put(&mut out, b"(");
+    multiply(&mut out, v, &name, times);
+    put(&mut out, b")");
+}
+
+// Open the case of scores up to a threshold.
+fn compare(out: &mut Writer, v: usize, threshold: i64) uses alloc {
+    put(&mut out, b"if ");
+    local(&mut out, v, b"q");
+    put(&mut out, b" <= ");
+    literal(&mut out, threshold);
+    put(&mut out, b" { ");
+}
+
+fn conic(out: &mut Writer, v: usize, m: &Model) uses alloc {
+    bind(&mut out, v, b"q");
+    let mut first = true;
+    for i in 0usize..3 { first = product(&mut out, first, v, i, m.values[WEIGHTS + i]); }
+    put(&mut out, b";\n    (");
+    compare(&mut out, v, m.values[THRESHOLD]);
+    literal(&mut out, m.values[BELOW]);
+    put(&mut out, b" } else { ");
+    literal(&mut out, m.values[ABOVE]);
+    put(&mut out, b" }");
+}
+
+// One early return per cutoff. The self-hosted compiler limits how deeply
+// expressions nest, and a chain of six would exceed that.
+fn radial(out: &mut Writer, v: usize, m: &Model, flag: bool) uses alloc {
+    let degree = m.values[DEGREE] as usize;
+    let count = m.values[COUNT] as usize;
+    if degree == 2 {
+        bind(&mut out, v, b"q");
+        power(&mut out, v, b"x", 2);
+        put(&mut out, b" + ");
+        power(&mut out, v, b"y", 2);
+    } else {
+        bind(&mut out, v, b"x2");
+        multiply(&mut out, v, b"x", 2);
+        put(&mut out, b";\n    ");
+        bind(&mut out, v, b"y2");
+        multiply(&mut out, v, b"y", 2);
+        put(&mut out, b";\n    ");
+        bind(&mut out, v, b"q");
+        power(&mut out, v, b"x2", degree / 2);
+        put(&mut out, b" + ");
+        power(&mut out, v, b"y2", degree / 2);
+    }
+    put(&mut out, b";\n    ");
+    for i in 0usize..count {
+        compare(&mut out, v, m.values[CUTOFFS + i]);
+        put(&mut out, b"return ");
+        value(&mut out, flag, m.values[CUTOFFS + count + i]);
+        put(&mut out, b"; }\n    ");
+    }
+    value(&mut out, flag, m.values[CUTOFFS + 2 * count]);
+    put(&mut out, b"\n}");
+}
+
+fn numbered(out: &mut Writer, v: usize, name: &[u8], i: usize) uses alloc {
+    local(&mut out, v, &name);
+    number(&mut out, i as u64);
+}
+
+// Add one weighted feature to a sum.
+fn term(out: &mut Writer, first: bool, v: usize, i: i64, weight: i64) -> bool uses alloc {
+    if weight == 0 { return first; }
+    let size = if weight < 0 { -weight } else { weight };
+    if first { if weight < 0 { put(&mut out, b"-"); } }
+    else if weight < 0 { put(&mut out, b" - "); }
+    else { put(&mut out, b" + "); }
+    numbered(&mut out, v, b"x", i as usize);
+    if size != 1 { put(&mut out, b" * "); literal(&mut out, size); }
+    false
+}
+
+// The learned coordinate numbered k, in terms of the features.
+fn coordinate(out: &mut Writer, v: usize, m: &Model, k: usize) uses alloc {
+    let p = FORMS + 5 * k;
+    let i = m.values[p + 1];
+    let a = m.values[p + 2];
+    let j = m.values[p + 3];
+    let b = m.values[p + 4];
+    put(&mut out, b"let ");
+    numbered(&mut out, v, b"p", k);
+    if m.values[p] == 2 {
+        put(&mut out, b" = if ");
+        term(&mut out, true, v, i, a);
+        put(&mut out, b" >= ");
+        term(&mut out, true, v, j, b);
+        put(&mut out, b" { ");
+        term(&mut out, true, v, i, a);
+        put(&mut out, b" } else { ");
+        term(&mut out, true, v, j, b);
+        put(&mut out, b" };\n    ");
+        return;
+    }
+    if m.values[p] == 1 { put(&mut out, b"a"); }
+    put(&mut out, b" = ");
+    let first = term(&mut out, true, v, i, a);
+    term(&mut out, first, v, j, b);
+    put(&mut out, b";\n    ");
+    if m.values[p] == 1 {
+        put(&mut out, b"let ");
+        numbered(&mut out, v, b"p", k);
+        put(&mut out, b" = if ");
+        numbered(&mut out, v, b"p", k);
+        put(&mut out, b"a < 0i64 { -");
+        numbered(&mut out, v, b"p", k);
+        put(&mut out, b"a } else { ");
+        numbered(&mut out, v, b"p", k);
+        put(&mut out, b"a };\n    ");
+    }
+}
+
+fn indent(out: &mut Writer, depth: usize) uses alloc { for i in 0usize..depth { put(&mut out, b"    "); } }
+
+// Write the branch at one position and return the position after it. Each
+// path ends with a return, except the last one.
+fn branch(out: &mut Writer, v: usize, m: &Model, p: usize, depth: usize, last: bool, flag: bool) -> usize uses alloc {
+    let id = m.values[p];
+    if id == 0 {
+        if !last { put(&mut out, b"return "); }
+        value(&mut out, flag, m.values[p + 1]);
+        if !last { put(&mut out, b";"); }
+        put(&mut out, b"\n");
+        return p + 2;
+    }
+    put(&mut out, b"if ");
+    numbered(&mut out, v, b"p", (id - 1) as usize);
+    put(&mut out, b" <= ");
+    literal(&mut out, m.values[p + 1]);
+    put(&mut out, b" {\n");
+    indent(&mut out, depth + 1);
+    let right = branch(&mut out, v, &m, p + 2, depth + 1, false, flag);
+    indent(&mut out, depth);
+    put(&mut out, b"}\n");
+    indent(&mut out, depth);
+    branch(&mut out, v, &m, right, depth, last, flag)
+}
+
+// Features stay below 65,536 and weights within 64, so no sum overflows.
+fn tree(out: &mut Writer, s: &[u8], f: &Function, v: usize, m: &Model, flag: bool) uses alloc {
+    let count = m.values[2] as usize;
+    let mut used = [false; 16];
+    for k in 0usize..count {
+        let p = FORMS + 5 * k;
+        if m.values[p + 2] != 0 { used[m.values[p + 1] as usize] = true; }
+        if m.values[p + 4] != 0 { used[m.values[p + 3] as usize] = true; }
+    }
+    for i in 0usize..f.features {
+        if used[i] {
+            put(&mut out, b"let ");
+            numbered(&mut out, v, b"x", i);
+            put(&mut out, b" = ");
+            distance(&mut out, &s, &f, i, 0);
+            put(&mut out, b";\n    ");
+        }
+    }
+    for k in 0usize..count { coordinate(&mut out, v, &m, k); }
+    branch(&mut out, v, &m, FORMS + 5 * count, 1, true, flag);
+    put(&mut out, b"}");
+}
+
+// The name of an output is `vt`, or `v0t` and so on when there are several.
+fn result_name(out: &mut Writer, v: usize, several: bool, k: usize) uses alloc {
+    if several { numbered(&mut out, v, b"", k); } else { local(&mut out, v, b""); }
+}
+
+// The same kind of name on its own, with a number of at most two digits.
+fn title(v: usize, name: &[u8], several: bool, k: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert k < 100 && vec_try_reserve(&mut out, v + name.len() + 2);
+    for i in 0usize..v { vec_push(&mut out, 118u8); }
+    for i in 0usize..name.len() { vec_push(&mut out, name[i]); }
+    if several && k > 9 { vec_push(&mut out, (48 + k / 10) as u8); }
+    if several { vec_push(&mut out, (48 + k % 10) as u8); }
+    out
+}
+
+fn bounds(s: &[u8], f: &Function, k: usize) -> Box {
+    let mut lows = [0i64; 16];
+    let mut highs = [0i64; 16];
+    for i in 0usize..f.features { lows[i] = lowest(&s, f.leaves[i]); highs[i] = highest(&s, f.leaves[i]); }
+    Box { count: f.features, lows: lows, highs: highs, low: lowest(&s, f.results[k]), high: highest(&s, f.results[k]) }
+}
+
+// The scalar channel model needs only a division. With d >= 256 even
+// 65535/d fits u8. Keep the general writer for any bias or other weight.
+fn channel(s: &[u8], f: &Function, m: &[u64]) -> bool {
+    f.count == 1 && f.borrowed[0] == 0 && at(&s, f.types[0], b"u16") && at(&s, f.output, b"u8")
+        && m.len() == 6 && signed(m[0]) == model::NETWORK && m[1] == 1
+        && m[2] >= 256 && m[2] <= 65535 && m[3] == 0 && m[4] == 0 && m[5] == 1
+}
+
+// One model for each output, over names for the features that they use.
+fn general(out: &mut Writer, s: &[u8], f: &Function, all: &Models) -> Option<usize> uses alloc {
+    let v = prefix(&s, &f);
+    let several = f.outputs > 1;
+    if model::count(&all) != f.outputs { return None; }
+    let mut used = [0usize; 16];
+    for k in 0usize..f.outputs {
+        let from = model::first(&all, k);
+        if !model::complete(&all.cells[from..all.ends[k]], f.features) { return None; }
+        model::mark(&all.cells[from..all.ends[k]], &mut used);
+    }
+    if channel(&s, &f, &all.cells) {
+        put(&mut out, b"{\n    (");
+        type_name(&mut out, &s, f.names[0]);
+        put(&mut out, b" / ");
+        number(&mut out, all.cells[2]);
+        put(&mut out, b") as u8\n}");
+        return Some(1);
+    }
+    put(&mut out, b"{");
+    let mut names: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..f.features {
+        let done = title(v, b"x", true, i);
+        if !vec_try_reserve(&mut names, done.len()) || !vec_try_reserve(&mut ends, 1) { return None; }
+        for j in 0usize..done.len() { vec_push(&mut names, done[j]); }
+        vec_push(&mut ends, names.len());
+        if used[i] == 1 {
+            put(&mut out, b"\n    let ");
+            put(&mut out, &done);
+            put(&mut out, b" = ");
+            distance(&mut out, &s, &f, i, 0);
+            put(&mut out, b";");
+        }
+    }
+    let inputs = Names { text: names, ends: ends };
+    for k in 0usize..f.outputs {
+        let b = bounds(&s, &f, k);
+        let from = model::first(&all, k);
+        let p = write::plan(&all.cells[from..all.ends[k]], &b);
+        if !p.fits { return None; }
+        let done = title(v, b"", several, k);
+        write::code(&mut out, &all.cells[from..all.ends[k]], &inputs, &b, &p, &done);
+    }
+    put(&mut out, b"\n    ");
+    let from = Source { kind: LEARNED, prefix: v, several: several, values: [0i64; 24] };
+    built(&mut out, &s, &f.scope, f.output, 0, &from, LEVELS);
+    put(&mut out, b"\n}");
+    Some(f.outputs)
+}
+
+// Differences from the center stay below 256. The weights of a conic add to
+// at most six and sixth powers stay below 2^48, so no sum here overflows.
+fn body(out: &mut Writer, s: &[u8], f: &Function, m: &Model) uses alloc {
+    let flag = at(&s, f.output, b"bool");
+    let v = prefix(&s, &f);
+    put(&mut out, b"{\n    ");
+    if m.values[0] == CONSTANT {
+        put(&mut out, b"(");
+        literal(&mut out, m.values[1]);
+    } else if m.values[0] == TREE {
+        tree(&mut out, &s, &f, v, &m, flag);
+        return;
+    } else {
+        for i in 0usize..2 {
+            if i == 0 { bind(&mut out, v, b"x"); } else { bind(&mut out, v, b"y"); }
+            distance(&mut out, &s, &f, i, m.values[CENTER_X + i]);
+            put(&mut out, b";\n    ");
+        }
+        if m.values[0] == RADIAL { radial(&mut out, v, &m, flag); return; }
+        conic(&mut out, v, &m);
+    }
+    if flag { put(&mut out, b") != 0\n}"); }
+    else { put(&mut out, b") as "); type_name(&mut out, &s, f.output); put(&mut out, b"\n}"); }
+}
+
+fn read_input() -> Option<Vec<u8>> uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..LARGEST + 1 {
+        match read_byte() {
+            Some(b) => {
+                if i == LARGEST || !vec_try_reserve(&mut data, 1) { return None; }
+                vec_push(&mut data, b);
+            },
+            None => { return Some(data); },
+        }
+    }
+    None
+}
+
+fn is(mode: &[u8], word: &[u8]) -> bool { std::bytes::equal(&mode, &word) }
+
+fn unsupported(limits: usize) uses io {
+    if limits == TWO {
+        fail(b"both functions need the same two features and one result. A feature is a u8, i8 or bool, given as two values, an array of two or a record from the same module. The result has at most 32 bits");
+    } else if limits == NARROW {
+        fail(b"both functions need the same features and one result. There are at most 16 features, given as values, arrays or records from the same module. Each is a bool or an integer of at most 16 bits. The result has at most 32 bits");
+    } else {
+        fail(b"both functions need the same features and results. There are at most 16 features and 8 results, given as values, arrays or records from the same module. Each is a bool or an integer of at most 32 bits");
+    }
+}
+
+fn copied(out: &mut Writer, s: &[u8], from: usize, to: usize) uses alloc { put(&mut out, &s[from..to]); }
+
+fn type_end(s: &[u8], ty: usize) -> usize { if at(&s, ty, b"[") { tokens::closing(&s, ty) + 1 } else { end(&s, ty) } }
+
+// A function's parameters and results under another name.
+fn renamed(out: &mut Writer, s: &[u8], f: &Function, name: &[u8]) uses alloc {
+    put(&mut out, b"\npub fn ");
+    put(&mut out, &name);
+    copied(&mut out, &s, end(&s, f.name), type_end(&s, f.output));
+}
+
+// A function with the teacher's signature that calls the teacher, until
+// `write` replaces its body.
+fn stub(out: &mut Writer, s: &[u8], f: &Function, name: &[u8]) uses alloc {
+    renamed(&mut out, &s, &f, &name);
+    put(&mut out, b" {\n    ");
+    type_name(&mut out, &s, f.name);
+    put(&mut out, b"(");
+    for i in 0usize..f.count { separated(&mut out, i); type_name(&mut out, &s, f.names[i]); }
+    put(&mut out, b")\n}\n");
+}
+
+// The end of a declaration without a body.
+fn semicolon(s: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < s.len() && !at(&s, p, b";") && !marker(&s, p) { p = step(&s, p); }
+    p
+}
+
+// The same promises and examples under another name.
+fn repeated(out: &mut Writer, s: &[u8], f: &Function, declaration: usize, owner: &[u8], name: &[u8]) uses alloc {
+    put(&mut out, b"teacher\n\npub fn ");
+    put(&mut out, &name);
+    copied(&mut out, &s, end(&s, declaration), end(&s, semicolon(&s, declaration)));
+    put(&mut out, b"\n");
+    let mut p = f.scope.first;
+    let mut first = true;
+    while p < f.scope.last {
+        if at(&s, p, b"example") {
+            let mut callee = next(&s, p);
+            if at(&s, callee, &owner) && at(&s, next(&s, callee), b"::") { callee = next(&s, next(&s, callee)); }
+            if lex::same_token(&s, callee, f.name) {
+                if first { put(&mut out, b"\n"); }
+                first = false;
+                put(&mut out, b"example ");
+                put(&mut out, &name);
+                copied(&mut out, &s, end(&s, callee), end(&s, semicolon(&s, callee)));
+                put(&mut out, b"\n");
+            }
+        }
+        p = step(&s, p);
+    }
+}
+
+// Where the only promise `ensures result == FORMULA` has its formula, or
+// zero. A formula with a comparison could be part of a wider condition.
+fn formula(s: &[u8], f: &Function, declaration: usize) -> usize {
+    let first = signature_end(&s, declaration);
+    if f.outputs != 1 || !small(&s, f.output) || at(&s, f.output, b"bool") || !at(&s, first, b"ensures") { return 0; }
+    let equals = next(&s, next(&s, first));
+    if !at(&s, next(&s, first), b"result") || !at(&s, equals, b"==") { return 0; }
+    // The declaration may use other names for the parameters.
+    let mut p = next(&s, next(&s, declaration));
+    for i in 0usize..f.count {
+        if !lex::same_token(&s, p, f.names[i]) { return 0; }
+        let mut ty = next(&s, next(&s, p));
+        if at(&s, ty, b"&") { ty = next(&s, ty); }
+        p = following(&s, ty);
+    }
+    p = next(&s, equals);
+    while !at(&s, p, b";") {
+        if p >= f.scope.last || at(&s, p, b"ensures") || at(&s, p, b"requires") || at(&s, p, b"decreases") { return 0; }
+        if s[p] == 61 || s[p] == 60 || s[p] == 62 || s[p] == 33 || s[p] == 38 || s[p] == 124 { return 0; }
+        let stop = step(&s, p);
+        let mut q = p;
+        while q < stop { if at(&s, q, b"result") { return 0; } q = next(&s, q); }
+        p = stop;
+    }
+    next(&s, equals)
+}
+
+// The token after the result type of a declaration.
+fn signature_end(s: &[u8], declaration: usize) -> usize {
+    let close = tokens::closing(&s, next(&s, declaration));
+    after(&s, next(&s, next(&s, close)))
+}
+
+// The result stays close to the teacher's formula.
+fn near(out: &mut Writer, s: &[u8], start: usize, error: i64) uses alloc {
+    let mut stop = semicolon(&s, start);
+    while s[stop - 1] == 32 || s[stop - 1] == 10 || s[stop - 1] == 13 || s[stop - 1] == 9 { stop -= 1; }
+    put(&mut out, b"\n    ensures result <= (");
+    copied(&mut out, &s, start, stop);
+    put(&mut out, b") + ");
+    integer(&mut out, error);
+    put(&mut out, b"\n    ensures (");
+    copied(&mut out, &s, start, stop);
+    put(&mut out, b") <= result + ");
+    integer(&mut out, error);
+}
+
+// `x == 3 && y == true` for one row of inputs.
+fn guard(out: &mut Writer, s: &[u8], f: &Function, row: &Source) uses alloc {
+    put(&mut out, b"\n    ensures ");
+    for i in 0usize..f.features {
+        if i > 0 { put(&mut out, b" && "); }
+        access(&mut out, &s, &f, i);
+        put(&mut out, b" == ");
+        value(&mut out, at(&s, f.leaves[i], b"bool"), row.values[i]);
+    }
+    put(&mut out, b" ==> ");
+}
+
+fn result_place(out: &mut Writer, s: &[u8], f: &Function, k: usize) uses alloc {
+    put(&mut out, b"result");
+    place(&mut out, &s, &f.scope, f.output, k, LEVELS);
+}
+
+// What the output `k` may be for one row of inputs.
+fn promise(out: &mut Writer, s: &[u8], f: &Function, row: &Source, k: usize, error: i64) uses alloc {
+    let label = row.values[f.features + k];
+    let flag = at(&s, f.results[k], b"bool");
+    guard(&mut out, &s, &f, &row);
+    if flag || error == 0 {
+        result_place(&mut out, &s, &f, k);
+        put(&mut out, b" == ");
+        value(&mut out, flag, label);
+        return;
+    }
+    let low = lowest(&s, f.results[k]);
+    let high = highest(&s, f.results[k]);
+    integer(&mut out, if label - error < low { low } else { label - error });
+    put(&mut out, b" <= ");
+    result_place(&mut out, &s, &f, k);
+    put(&mut out, b" <= ");
+    integer(&mut out, if label + error > high { high } else { label + error });
+}
+
+fn observation(all: &Models, i: usize, width: usize) -> Source {
+    let mut values = [0i64; 24];
+    let at_row = model::first(&all, i + 1);
+    for k in 0usize..width { values[k] = signed(all.cells[at_row + k]); }
+    Source { kind: KNOWN, prefix: 0, several: false, values: values }
+}
+
+fn sample_line(out: &mut Writer, s: &[u8], f: &Function, name: &[u8], row: &Source, word: &[u8]) uses alloc {
+    put(&mut out, b"\nexample ");
+    put(&mut out, &name);
+    put(&mut out, b"(");
+    let mut k = 0usize;
+    for i in 0usize..f.count { separated(&mut out, i); k = built(&mut out, &s, &f.scope, f.types[i], k, &row, LEVELS); }
+    put(&mut out, &word);
+    built(&mut out, &s, &f.scope, f.output, k, &row, LEVELS);
+    put(&mut out, b";");
+}
+
+// What a contract needs: the allowed error, and the fewest examples that
+// admit and forbid an output.
+#[derive(Copy)]
+struct Terms { error: i64, good: usize, bad: usize }
+
+// Promise the teacher's formula within the error at `start`, or without a
+// formula the values at up to four observations. The final check covers all
+// of them. The first line has what the learned model predicts for the first
+// observation, in case the error allows every output there.
+fn observed(out: &mut Writer, s: &[u8], f: &Function, all: &Models, name: &[u8], terms: &Terms, start: usize) -> bool uses io, alloc {
+    let error = terms.error;
+    let width = f.features + f.outputs;
+    let lines = model::count(&all);
+    if lines < 2 || model::size(&all, 0) != f.outputs { return false; }
+    for i in 1usize..lines { if model::size(&all, i) != width { return false; } }
+    let rows = lines - 1;
+    let needed = if terms.good < terms.bad { terms.bad } else { terms.good };
+    if rows < needed { fail(b"the package's policy asks for more examples than there are observations"); return false; }
+    if start > 0 { put(&mut out, b"bounded-formula\n"); } else { put(&mut out, b"observations\n"); }
+    renamed(&mut out, &s, &f, &name);
+    let wanted = if needed < 4 { 4 } else { needed };
+    let count = if rows < wanted { rows } else { wanted };
+    if start > 0 { near(&mut out, &s, start, error); }
+    else {
+        for j in 0usize..count {
+            let row = observation(&all, spread(rows, count, j), width);
+            for k in 0usize..f.outputs { promise(&mut out, &s, &f, &row, k, error); }
+        }
+    }
+    let low = lowest(&s, f.results[0]);
+    let high = highest(&s, f.results[0]);
+    let slack = if at(&s, f.results[0], b"bool") { 0 } else { error };
+    let mut samples = writer();
+    for j in 0usize..needed {
+        let mut good = observation(&all, spread(rows, count, j), width);
+        let first = good.values[f.features];
+        let mut wrong = high;
+        if first - slack > low { wrong = low; }
+        else if first + slack >= high && j < terms.bad {
+            if j > 0 { fail(b"the allowed error covers every output, so the policy's examples cannot forbid one"); return false; }
+            for k in 0usize..f.outputs { good.values[f.features + k] = signed(all.cells[k]); }
+            if good.values[f.features] != low { wrong = low; }
+            promise(&mut out, &s, &f, &good, 0, 0);
+        }
+        let mut bad = good;
+        bad.values[f.features] = wrong;
+        if j < terms.good { sample_line(&mut samples, &s, &f, &name, &good, b") admits "); }
+        if j < terms.bad { sample_line(&mut samples, &s, &f, &name, &bad, b") forbids "); }
+    }
+    put(&mut out, b";\n");
+    let written = finish(samples);
+    match written { Some(text) => { put(&mut out, &text); }, None => { return false; }, }
+    put(&mut out, b"\n");
+    true
+}
+
+// The rows of `count` observations, evenly spaced from the first to the last.
+fn spread(rows: usize, count: usize, j: usize) -> usize { if count == 1 { 0 } else { j * (rows - 1) / (count - 1) } }
+
+fn contract(s: &[u8], f: &Function, all: &Models, owner: &[u8], teacher: &[u8], name: &[u8], terms: &Terms) -> Option<Vec<u8>> uses io, alloc {
+    let mut out = writer();
+    let own = std::bytes::equal(&teacher, &name);
+    let declaration = declared(&s, f.scope.first, f.scope.last, b"fn", &teacher);
+    if !own && (declaration == s.len() || !clause(&s, declaration, b"ensures")) {
+        fail(b"the original needs an ensures clause in its specification file. Without one, name a function that has it with --as");
+        return None;
+    }
+    if !own && terms.error == 0 { repeated(&mut out, &s, &f, declaration, &owner, &name); return finish(out); }
+    let start = if own { 0 } else { formula(&s, &f, declaration) };
+    if !observed(&mut out, &s, &f, &all, &name, &terms, start) { return None; }
+    finish(out)
+}
+
+// Whether both functions accept every input without effects. The target has
+// to promise something if nothing else would check the learned function.
+fn usable(s: &[u8], scope: Scope, f: &Function, g: &Function, teacher: &[u8], target: &[u8], promise: bool) -> bool uses io {
+    let mut limited = clause(&s, f.clauses, b"requires") || clause(&s, g.clauses, b"requires")
+        || clause(&s, f.clauses, b"uses") || clause(&s, g.clauses, b"uses");
+    let mut promised = !promise || clause(&s, g.clauses, b"ensures");
+    let u = declared(&s, scope.first, scope.last, b"fn", &teacher);
+    let v = declared(&s, scope.first, scope.last, b"fn", &target);
+    if u < s.len() { limited = limited || clause(&s, u, b"requires") || clause(&s, u, b"uses"); }
+    if v < s.len() {
+        limited = limited || clause(&s, v, b"requires") || clause(&s, v, b"uses");
+        promised = promised || clause(&s, v, b"ensures");
+    }
+    if limited { fail(b"both functions must accept every input and have no effects"); return false; }
+    if !promised { fail(b"the target needs an ensures clause, or nothing would check the learned function"); return false; }
+    true
+}
+
+fn type_line(out: &mut Writer, s: &[u8], f: &Function) uses alloc {
+    for i in 0usize..f.features {
+        if i > 0 { put(&mut out, b","); }
+        type_name(&mut out, &s, f.leaves[i]);
+    }
+    for k in 0usize..f.outputs {
+        if k > 0 { put(&mut out, b","); } else { put(&mut out, b">"); }
+        type_name(&mut out, &s, f.results[k]);
+    }
+    put(&mut out, b"\n");
+}
+
+fn work(mode: &[u8], teacher: &[u8], target: &[u8], file: &[u8], limits: usize, terms: &Terms, s: &[u8], permitted: bool) -> Option<Vec<u8>> uses io, fs, alloc {
+    let a = split(&teacher);
+    let b = split(&target);
+    if a.size == 0 || b.size == 0 {
+        fail(b"name both functions as MODULE::FUNCTION");
+        return None;
+    }
+    // A function learned from a table has no original, so it is named twice.
+    // So is an original whose learned version does not exist yet.
+    let alone = std::bytes::equal(&teacher, &target) && (limits == WIDE || !is(&mode, b"learn"));
+    if !std::bytes::equal(&teacher[0..a.owner], &target[0..b.owner]) || (std::bytes::equal(&teacher, &target) && !alone) {
+        fail(b"the two functions must be different functions of one module");
+        return None;
+    }
+    if !lex::valid_source(&s) { return None; }
+    let write = is(&mode, b"write");
+    let start = if write { 0 } else { frame(&s, b"file", &teacher[0..a.owner]) };
+    if start == s.len() { fail(b"the package has no such module"); return None; }
+    let from = if write { lex::skip(&s, 0) } else { next(&s, next(&s, next(&s, start))) };
+    let to = frame_end(&s, from);
+    // Contracts live in the companion file, next to any inline clauses.
+    let companion = frame(&s, b"spec", &teacher[0..a.owner]);
+    let inside = if companion == s.len() { companion } else { next(&s, next(&s, next(&s, companion))) };
+    let scope = Scope { from: from, to: to, first: inside, last: frame_end(&s, inside) };
+    if is(&mode,b"route") && dynamic_input(&s,scope,&teacher[a.item..a.size]) {
+        return std::bytes::copy(b"dynamic\n");
+    }
+    if is(&mode, b"known") || is(&mode,b"route") {
+        let mut answer = writer();
+        if declared(&s, scope.from, scope.to, b"fn", &target[b.item..b.size]) == s.len() { put(&mut answer, b"no\n"); } else { put(&mut answer, b"yes\n"); }
+        return finish(answer);
+    }
+    let f = signature(&s, scope, &teacher[a.item..a.size], limits);
+    let fresh = is(&mode, b"stub") || is(&mode, b"contract");
+    let g = if fresh { f } else { signature(&s, scope, &target[b.item..b.size], limits) };
+    if f.name == s.len() || g.name == s.len() || !same(&s, &f, &g) { unsupported(limits); return None; }
+    if limits != WIDE && is(&mode, b"learn") && inputs(&s, &f, MOST_LEARNED) == 0 {
+        fail(b"the functions have more than 65,536 different inputs");
+        return None;
+    }
+    if inputs(&s, &f, MOST_CHECKED) == 0 {
+        fail(b"the functions have more than 4,294,967,296 different inputs, which the final check cannot run");
+        return None;
+    }
+    if is(&mode, b"stub") {
+        let mut out = writer();
+        stub(&mut out, &s, &f, &target[b.item..b.size]);
+        return finish(out);
+    }
+    if is(&mode, b"types") {
+        if !usable(&s, scope, &f, &g, &teacher[a.item..a.size], &target[b.item..b.size], true) { return None; }
+        let mut out = writer();
+        type_line(&mut out, &s, &g);
+        return finish(out);
+    }
+    let text = match std::fs::read(&file, LARGEST) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    if is(&mode, b"contract") {
+        let rows = parse(&text)?;
+        return contract(&s, &f, &rows, &teacher[0..a.owner], &teacher[a.item..a.size], &target[b.item..b.size], &terms);
+    }
+    if write {
+        let all = parse(&text)?;
+        let open = g.clauses;
+        if !at(&s, open, b"{") || model::count(&all) == 0 { return None; }
+        let mut out = writer();
+        put(&mut out, &s[0..open]);
+        if limits == WIDE { let written = general(&mut out, &s, &g, &all)?; }
+        else {
+            let m = special(&all, g.features)?;
+            body(&mut out, &s, &g, &m);
+        }
+        // A line break before the specification is not part of the module.
+        let stop = if to == s.len() { to } else { to - 1 };
+        put(&mut out, &s[tokens::closing(&s, open) + 1..stop]);
+        return finish(out);
+    }
+    let promise = !alone && is(&mode, b"learn");
+    if !usable(&s, scope, &f, &g, &teacher[a.item..a.size], &target[b.item..b.size], promise) { return None; }
+    join(&s, &text, &teacher[0..a.owner], &f, &g, permitted)
+}
+
+fn run(mode: &[u8], teacher: &[u8], target: &[u8], file: &[u8], limits: usize, terms: &Terms) -> Option<Vec<u8>> uses io, fs, alloc {
+    let data = read_input()?;
+    // Source with I/O permission starts with this line. It names no module.
+    let permitted = data.len() >= 6 && std::bytes::equal(&data[0..6], b"#io01\n");
+    let start = if permitted { 6usize } else { 0 };
+    work(&mode, &teacher, &target, &file, limits, &terms, &data[start..data.len()], permitted)
+}
+
+// An allowed error, or a negative number for anything else.
+fn allowed(text: &[u8]) -> i64 {
+    let mut out = 0i64;
+    if text.len() == 0 || text.len() > 10 { return -1; }
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return -1; }
+        out = out * 10 + ((text[i] - 48) as i64);
+    }
+    out
+}
+
+fn named(mode: &[u8]) -> bool {
+    is(&mode, b"learn") || is(&mode, b"check") || is(&mode, b"write") || is(&mode, b"known") || is(&mode,b"route") || is(&mode, b"types") || is(&mode, b"stub") || is(&mode, b"contract")
+}
+
+fn limit_kind(name: &[u8]) -> usize {
+    if is(&name, b"2") { TWO } else if is(&name, b"narrow") { NARROW } else if is(&name, b"wide") { WIDE } else { UNFIT }
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8; 8];
+    let mut teacher = [0u8; 512];
+    let mut target = [0u8; 512];
+    let mut file = [0u8; 4096];
+    let mut limits = [0u8; 6];
+    let mut error = [0u8; 10];
+    let mut least = [0u8; 10];
+    let mut extra = [0u8; 1];
+    let a = os_arg(1, &mut mode);
+    let b = os_arg(2, &mut teacher);
+    let c = os_arg(3, &mut target);
+    let d = os_arg(4, &mut file);
+    let e = os_arg(5, &mut limits);
+    let f = os_arg(6, &mut error);
+    let known = a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && named(&mode[0..a as usize]);
+    let kind = if known { limit_kind(&limits[0..e as usize]) } else { UNFIT };
+    let mut terms = Terms { error: 0, good: 1, bad: 1 };
+    if known && is(&mode[0..a as usize], b"contract") {
+        terms.error = if f > 0 { allowed(&error[0..f as usize]) } else { -1 };
+        let g = os_arg(7, &mut least);
+        if g != -2 {
+            let good = if g > 0 { allowed(&least[0..g as usize]) } else { -1 };
+            let h = os_arg(8, &mut least);
+            let bad = if h > 0 { allowed(&least[0..h as usize]) } else { -1 };
+            if good < 1 || bad < 1 || os_arg(9, &mut extra) != -2 { terms.error = -1; }
+            else { terms.good = good as usize; terms.bad = bad as usize; }
+        }
+    } else if f != -2 { terms.error = -1; }
+    if kind == UNFIT || terms.error < 0 {
+        eprint_bytes(b"usage: link learn|check|write|known|route|types|stub|contract TEACHER TARGET FILE 2|narrow|wide [ERROR [GOOD BAD]] < source\n");
+        return 2;
+    }
+    match run(&mode[0..a as usize], &teacher[0..b as usize], &target[0..c as usize], &file[0..d as usize], kind, &terms) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"learn: the source was not linked\n"); 1 },
+    }
+}

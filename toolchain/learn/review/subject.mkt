@@ -1,0 +1,126 @@
+// Reproduce the canonical specification review subject. The metadata
+// includes every transitive dependency, with its own policy and grants.
+// Approval signatures and verification are separate operations.
+use graph::Graph;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::makoto_digest::v1;
+
+// Package indices increase along each edge. A forward pass therefore
+// covers the reachable set, even for diamonds and indirect imports.
+fn modules(out: &mut Writer, g: &Graph, root: usize) -> Option<()> uses alloc {
+    let mut reachable = std::bytes::repeat(0,g.packages.len())?;
+    let mut names = std::byte_pool::pool();
+    reachable[root] = 1;
+    for i in root..g.packages.len() {
+        if reachable[i] == 0 { continue; }
+        let pkg = g.packages[i];
+        for j in pkg.imports..pkg.imports_end {
+            let edge = g.edges[j];
+            reachable[edge.index] = 1;
+        }
+        for j in pkg.units..pkg.units_end {
+            let name = entry(&g.modules,j)?;
+            let id = std::byte_pool::intern(&mut names,&name)?;
+        }
+    }
+    let order = ordered(&names)?;
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        let name = entry(&names,order[i])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn subject(g: &Graph, log: &[u8], policies: &[u8], api: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&g.names)?;
+    if policies.len() != 71*order.len() || order.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"dependencies\":[");
+    let mut first = true;
+    for i in 0usize..order.len() {
+        let id = order[i];
+        if id == 0 { continue; }
+        let pkg = g.packages[id];
+        let grants = policy::grants(&log[pkg.start..pkg.stop])?;
+        let name = entry(&g.names,id)?;
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"{\"grants\":");
+        put(&mut out,&grants);
+        put(&mut out,b",\"modules\":");
+        modules(&mut out,&g,id)?;
+        put(&mut out,b",\"package\":\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",\"policy\":\"");
+        put(&mut out,&policies[71*id..71*id+71]);
+        put(&mut out,b"\"}");
+    }
+    let root = g.packages[0];
+    let name = entry(&g.names,0)?;
+    let grants = policy::grants(&log[root.start..root.stop])?;
+    put(&mut out,b"],\"edition\":\"2027\",\"grants\":");
+    put(&mut out,&grants);
+    put(&mut out,b",\"interfaces\":");
+    put(&mut out,&api);
+    put(&mut out,b",\"kind\":\"lib\",\"language\":\"");
+    if manifest::manifest_02(&log[root.start..root.stop]) { put(&mut out,b"0.2.0"); }
+    else { put(&mut out,b"0.1.0"); }
+    put(&mut out,b"\",\"package\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"policy\":\"");
+    put(&mut out,&policies[0..71]);
+    put(&mut out,b"\",\"schema\":\"makoto.specification-review.v1\"}");
+    finish(out)
+}
+
+pub fn report(g: &Graph, log: &[u8], data: &inventory::Inventory, api: &interfaces::Interfaces,
+              compact: bool, expected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if expected.len() != 0 && !api.available { return None; }
+    let tree = v1(b"source-tree",&data.files)?;
+    let mut out = writer();
+    if compact {
+        put(&mut out,&tree[7..71]);
+        put(&mut out,b":");
+    } else {
+        put(&mut out,b"{\"files\":");
+        put(&mut out,&data.files);
+        put(&mut out,b",\"interfaces\":");
+        put(&mut out,&api.json);
+        put(&mut out,b",\"review_digest\":");
+    }
+    if api.available {
+        let candidate = subject(&g,&log,&data.policies,&api.json)?;
+        let hash = v1(b"review",&candidate)?;
+        if expected.len() != 0 && !std::bytes::equal(&hash,&expected) { return None; }
+        if compact {
+            put(&mut out,&hash[7..71]);
+            return finish(out);
+        }
+        put(&mut out,b"\"");
+        put(&mut out,&hash);
+        put(&mut out,b"\",\"sources\":\"");
+        put(&mut out,&tree);
+        put(&mut out,b"\",\"subject\":");
+        put(&mut out,&candidate);
+    } else {
+        if compact {
+            put(&mut out,b"-");
+            return finish(out);
+        }
+        put(&mut out,b"null,\"sources\":\"");
+        put(&mut out,&tree);
+        put(&mut out,b"\",\"subject\":null");
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

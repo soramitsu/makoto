@@ -17,8 +17,8 @@ usage: verify.sh --out DIR [--package DIR] [--compiler MAKOTOC] [--kamotsu KAMOT
 HELP
 }
 bad() { usage >&2; exit 2; }
-compiler=$root/target/release/makotoc
-verifier=$root/target/release/kamotsu
+compiler=${MAKOTOC:-makotoc}
+verifier=${KAMOTSU:-kamotsu}
 package=$root/libraries/norito
 out='' candidate='' ofuda='' artifact='' coverage=partial policy='' reviews=''
 effects='' scalar='' encoder='' graph=''
@@ -67,6 +67,7 @@ if [ -n "$policy$reviews" ] && { [ -z "$policy" ] || [ -z "$reviews" ]; }; then
 fi
 [ -n "$ofuda" ] || ofuda=$package/target/release/norito.ofuda
 [ -n "$artifact" ] || artifact=$package/target/release/norito
+case $verifier in */*) verifier=$(realpath "$verifier") ;; esac
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.checking-XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT

@@ -1,0 +1,294 @@
+// `kamotsu verify`: one release against what this program makes of its
+// sources. The steps and their refusals are in rel_verify. This module finds
+// the sources, compiles them, replays the evidence in the proof program and
+// builds the artifact again.
+//
+// Interface
+//   verify(r, root, f, carried)    the exit status
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use rel_verify::Check;
+use rel_verify::Local;
+use src_object::Object;
+
+const REFUSED: i32 = 1;
+const USAGE: i32 = 2;
+
+struct Asked { ofuda: Vec<u8>, artifact: Vec<u8>, policy: Vec<u8>, expected: Vec<u8>, problem: Vec<u8> }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn is_double(word: &[u8]) -> bool { word.len() > 1 && word[0] == 45 && word[1] == 45 }
+
+fn below(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { src_object::below(&dir,&name) }
+
+fn asked(args: &List) -> Asked uses alloc {
+    let mut a = Asked { ofuda: vec_new(), artifact: vec_new(), policy: vec_new(), expected: vec_new(), problem: vec_new() };
+    let count = cert_text::entries(&args);
+    let mut places = 0usize;
+    let mut i = 0usize;
+    while i < count && a.problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        let mut value: Vec<u8> = vec_new();
+        if i+1 < count { let given = cert_text::entry(&args,i+1); put(&mut value,&given); }
+        i += 1;
+        if is(&arg,b"--policy") {
+            i += 1;
+            if value.len() == 0 || is_double(&value) || a.policy.len() > 0 { put(&mut a.problem,b"supply --policy once with a file"); }
+            put(&mut a.policy,&value);
+        } else if is(&arg,b"--expect-source-lock") {
+            i += 1;
+            if !cert_digest::is_digest(&value) { put(&mut a.problem,b"--expect-source-lock requires a sha256 digest"); continue; }
+            if a.expected.len() > 0 { put(&mut a.problem,b"supply --expect-source-lock once"); }
+            put(&mut a.expected,&value);
+        } else if is_double(&arg) {
+            let words = fill(b"unknown option `{}` for `kamotsu verify`",&arg,b"",b"");
+            put(&mut a.problem,&words);
+        } else {
+            if places == 0 { put(&mut a.ofuda,&arg); }
+            if places == 1 { put(&mut a.artifact,&arg); }
+            places += 1;
+        }
+    }
+    if a.problem.len() == 0 && places != 2 { put(&mut a.problem,b"`kamotsu verify` takes <ofuda> <artifact> [--policy <file>]"); }
+    a
+}
+
+fn show(v: &mut Check) uses alloc,io { rel_log::flush(&mut v.log); }
+
+fn refuse(v: &mut Check, step: usize, code: &[u8], words: &[u8]) uses alloc {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,&code,diag::generated(),&words);
+    let none = diag::sources();
+    rel_verify::refuse(&mut v,step,&list,&none);
+}
+
+fn undecided(v: &mut Check, words: &[u8]) uses alloc {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,b"K0101",diag::generated(),&words);
+    diag::note(&mut list,b"this is an infrastructure condition, not a verdict on the program");
+    let none = diag::sources();
+    rel_verify::inconclusive(&mut v,&list,&none);
+}
+
+// The source lock of the invocation directory. For a pinned certificate it
+// must also fit its directory.
+fn local(root: &[u8], pinned: bool) -> Local uses alloc,env,fs {
+    let mut out = Local { file: vec_new(), digest: vec_new(), editable: false, problem: vec_new() };
+    let path = below(&root,&src_lock::FILE);
+    put(&mut out.file,&path);
+    let mut d = cert_value::new();
+    let mut lock = NONE;
+    if pinned { lock = src_control::read(&root,&mut d,&mut out.problem); }
+    else { lock = src_control::read_at(&root,&mut d,&mut out.problem); }
+    if lock == NONE || out.problem.len() > 0 { return out; }
+    let digest = src_lock::digest(&d,lock);
+    put(&mut out.digest,&digest);
+    out.editable = src_lock::is_editable(&d,lock);
+    out
+}
+
+// The directory of the sources that the certificate names. Empty after a
+// refusal. Nothing is compiled before this has passed.
+fn selected(v: &mut Check, root: &[u8], a: &Asked) -> Vec<u8> uses alloc,env,fs {
+    let pinned = rel_verify::mode(&v) == cert_ofuda::PINNED;
+    let own = local(&root,pinned);
+    if !rel_verify::select(&mut v,&a.expected,&own) { return vec_new(); }
+    if !pinned { return copy(&root); }
+    let dir = rel_verify::beside(&a.ofuda,b".sources");
+    let bound = rel_verify::bound(&v);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let lock = cmd_bundle::read(&dir,&bound,&mut d,&mut problem);
+    if lock != NONE && problem.len() == 0 { return dir; }
+    refuse(&mut v,2,b"K0003",&problem);
+    vec_new()
+}
+
+// The regenerated goals and the toolchain of this program.
+struct Goals { g: Doc, goals: usize, t: Doc, tool: usize, core: rel_core::Core }
+
+fn allowed(p: &Package) -> bool uses alloc {
+    let mut unused = diag::diagnostics();
+    rel_profile::may_close(&p.k,p.table,&mut unused)
+}
+
+// Steps 3 and 4. False after a refusal.
+fn compared(r: &mut Reporter, v: &mut Check, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], name: &[u8], carried: &Object, x: &mut Goals) -> bool uses alloc,env,fs,io,time {
+    let which = rel_profile::named(&name);
+    let lean = which == rel_profile::LEAN;
+    // The certificate names its profile, and only the root can allow it.
+    p.i.closed = std::byte_index::compare(&name,&rel_profile::LINEAR_5) == 0 && allowed(&p);
+    show(&mut v);
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",false,lean);
+    if code == dr_stage::INFRASTRUCTURE { return false; }
+    if code != 0 { refuse(&mut v,3,b"K0104",b"the goals of these sources cannot be generated"); return false; }
+    x.goals = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut x.g);
+    if x.goals == NONE { return false; }
+    let mut problem: Vec<u8> = vec_new();
+    let good = rel_assemble::check_goals(&x.g,x.goals,&mut problem) && rel_core::open(&p.core,&mut x.core);
+    if !good { undecided(&mut v,b"the checked program or its goals cannot be read again"); return false; }
+    x.tool = dr_tool::identity(&p,&carried,&mut x.t);
+    if lean && !dr_tool::with_kernel(&mut r,&dir,&mut x.t,x.tool) { return false; }
+    if p.i.runtime {
+        let part = match dr_build::needs(&p.core) { Some(n) => n, None => 0u64, };
+        let mut list = diag::diagnostics();
+        if !dr_tool::components(&mut p,part,&carried,&mut list) { rel_verify::refuse(&mut v,3,&list,&p.e.src); return false; }
+    }
+    rel_verify::regenerated(&mut v,&p.k,p.table,&p.core,&x.core,&x.t,x.tool,&x.g,x.goals,&p.e.src)
+}
+
+// The selected objects as the proof program takes them.
+fn handed(r: &mut Reporter, v: &Check, b: &cert_evidence::Bundle, count: usize, dir: &[u8]) -> bool uses alloc,env,fs,io {
+    let made = host_calls::sys_mkdir(&dir,0o700);
+    if made < 0 {
+        let why = host::message(made);
+        let words = fill(b"cannot create {}: {}",&dir,&why,b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return false;
+    }
+    let mut lines: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        let object = rel_verify::evidence_of(&v,&b,i);
+        if object.len() == 0 { put(&mut lines,b"-\n"); continue; }
+        put(&mut lines,b"object\n");
+        let mut name: Vec<u8> = vec_new();
+        cert_text::number(&mut name,i as u64);
+        let path = below(&dir,&name);
+        if !dr_stage::keep(&mut r,&path,&object) { return false; }
+    }
+    let list = below(&dir,b"list");
+    dr_stage::keep(&mut r,&list,&lines)
+}
+
+// Step 5: the verdicts of the proof program in `q`, or NONE.
+fn replayed(r: &mut Reporter, v: &mut Check, p: &Package, s: &Stages, a: &Asked, dir: &[u8], root: &[u8], name: &[u8], x: &Goals, q: &mut Doc) -> usize uses alloc,env,fs,io {
+    let mut b = cert_evidence::bundle();
+    let lean = rel_profile::named(&name) == rel_profile::LEAN;
+    let limit = if lean { rel_verify::LEAN_EVIDENCE } else { rel_verify::LINEAR_EVIDENCE };
+    if !rel_verify::evidence(&mut v,&a.ofuda,limit,&mut b) { return NONE; }
+    let given = below(&dir,b"given");
+    let count = cert_value::size(&x.g,find(&x.g,x.goals,b"obligations"));
+    show(&mut v);
+    if !handed(&mut r,&v,&b,count,&given) { return NONE; }
+    let mode = fill(b"--replay={}",&given,b"",b"");
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,&mode,b"proofs",false,lean);
+    // The replay base of the regenerated goals was refused, which is a verdict.
+    if code == 1 { refuse(&mut v,5,b"K0104",b"the replay base of these sources cannot be prepared"); }
+    if code != 0 { return NONE; }
+    let outcomes = dr_prove::read(&mut r,&dir,b"proofs/outcomes.json",&mut q);
+    if outcomes == NONE { return NONE; }
+    let mut problem: Vec<u8> = vec_new();
+    if !rel_assemble::check_outcomes(&x.g,x.goals,&q,outcomes,&mut problem) { undecided(&mut v,&problem); return NONE; }
+    if !rel_verify::replayed(&mut v,&x.g,x.goals,&q,outcomes,&p.e.src) { return NONE; }
+    outcomes
+}
+
+// Steps 7 and 8. Only a missing compiler leaves the native checks pending.
+fn rebuilt(r: &mut Reporter, v: &mut Check, p: &mut Package, s: &Stages, a: &Asked, dir: &[u8], root: &[u8], carried: &Object, x: &Goals) uses alloc,env,fs,io,time {
+    let mut n = cert_value::new();
+    if p.i.library {
+        let none = cert_value::null(&mut n);
+        let _good = rel_verify::rebuilt(&mut v,&p.k,p.table,&p.core,&x.core,&p.core,&n,none,b"",&a.artifact);
+        return;
+    }
+    let mut list = diag::diagnostics();
+    if rc_kept::recipe(&mut p.tools.k,&carried,&mut list) == NONE { rel_verify::pending(&mut v); return; }
+    let part = match dr_build::needs(&p.core) { Some(all) => all, None => { undecided(&mut v,b"the checked program cannot be read again"); return; }, };
+    let ready = dr_tool::recipe(&mut p,part,&carried,&mut list);
+    if !ready.good { rel_verify::refuse(&mut v,7,&list,&p.e.src); return; }
+    let source = below(&dir,b"program.c");
+    show(&mut v);
+    let code = dr_build::emitted(&mut r,&mut p,&s,&dir,&source,true);
+    if code != 0 { refuse(&mut v,7,b"K0104",b"the C of the checked program cannot be generated"); return; }
+    let words = match std::file_snapshot::read(&source,1073741824) { Ok(bytes) => bytes, Err(_) => { refuse(&mut v,7,b"K0405",b"the generated C cannot be read"); return; }, };
+    let staging = below(&root,b"target/kamotsu/verify");
+    let work = match host::work_directory(&staging,b"") {
+        Ok(path) => path,
+        Err(e) => {
+            let why = host::message(e);
+            let line = fill(b"cannot stage verifier rebuild: {}",&why,b"",b"");
+            refuse(&mut v,7,b"K0405",&line);
+            return;
+        },
+    };
+    let out = below(&work,b"build");
+    let made = dr_release::compiled(&p,&ready,part,&words,&out,&carried,&mut list);
+    if made.good { judged(&mut v,&p,&ready,&made,&a,&x); } else { rel_verify::refuse(&mut v,7,&list,&p.e.src); }
+    dr_stage::remove(&work);
+}
+
+fn judged(v: &mut Check, p: &Package, ready: &rc_kept::Planned, made: &rc_macos::Artifact, a: &Asked, x: &Goals) uses alloc,env,fs {
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = rel_artifact::built(&made.path,made.size as u64,&mut problem);
+    if problem.len() > 0 {
+        let line = fill(b"cannot read rebuilt artifact: {}",&problem,b"",b"");
+        refuse(&mut v,7,b"K0405",&line);
+        return;
+    }
+    let mut n = cert_value::new();
+    let native = dr_tool::built(&ready,&made.generated_c,&mut n);
+    if !rel_assemble::check_native(&n,native,&mut problem) { undecided(&mut v,&problem); return; }
+    let _good = rel_verify::rebuilt(&mut v,&p.k,p.table,&p.core,&x.core,&bytes,&n,native,&made.digest,&a.artifact);
+}
+
+fn checked(r: &mut Reporter, v: &mut Check, p: &mut Package, s: &Stages, f: &Flags, a: &Asked, dir: &[u8], root: &[u8], name: &[u8], carried: &Object) uses alloc,env,fs,io,time {
+    let g = cert_value::new();
+    let t = cert_value::new();
+    let core = rel_core::empty();
+    let mut x = Goals { g: g, goals: NONE, t: t, tool: NONE, core: core };
+    if !compared(&mut r,&mut v,&mut p,&s,&dir,&root,&name,&carried,&mut x) { return; }
+    let mut q = cert_value::new();
+    let outcomes = replayed(&mut r,&mut v,&p,&s,&a,&dir,&root,&name,&x,&mut q);
+    if outcomes == NONE { return; }
+    let expected = cmd_flags::value(&f,b"expected_review");
+    let reviews = dr_release::request(&f,false);
+    if !rel_verify::policies(&mut v,&p.k,p.table,&expected,&reviews,&x.g,x.goals,&q,outcomes,&p.e.src) { return; }
+    rebuilt(&mut r,&mut v,&mut p,&s,&a,&dir,&root,&carried,&x);
+}
+
+// The exit status of a verification that ended before a certificate of these
+// sources existed, or -1 to ask rel_verify.
+fn sourced(r: &mut Reporter, v: &mut Check, root: &[u8], f: &Flags, a: &Asked, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    if !rel_verify::policy(&mut v,&a.policy) { return -1; }
+    if !rel_verify::decode(&mut v,&a.ofuda) { return -1; }
+    let place = selected(&mut v,&root,&a);
+    if place.len() == 0 { return -1; }
+    show(&mut v);
+    let before = r.errors;
+    let mut p = match dr_load::regenerate(&mut r,&place,&f,&carried) { Some(made) => made, None => {
+        if r.errors > before { return REFUSED; }
+        return dr_stage::INFRASTRUCTURE;
+    }, };
+    let tree = text(&p.k,find(&p.k,p.table,b"tree"));
+    rel_verify::inventoried(&mut v,cert_value::size(&p.k,find(&p.k,p.table,b"files")),&tree);
+    let name = rel_verify::profile(&mut v);
+    if name.len() == 0 { return -1; }
+    let s = dr_stage::stages(&carried);
+    if s.problem.len() > 0 { undecided(&mut v,&s.problem); return -1; }
+    show(&mut v);
+    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    if dir.len() == 0 { return dr_stage::INFRASTRUCTURE; }
+    checked(&mut r,&mut v,&mut p,&s,&f,&a,&dir,&root,&name,&carried);
+    dr_stage::remove(&dir);
+    -1
+}
+
+pub fn verify(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let a = asked(&f.rest);
+    if a.problem.len() > 0 { cmd_help::usage(&a.problem); return USAGE; }
+    let mut v = rel_verify::check(r.json);
+    let code = sourced(&mut r,&mut v,&root,&f,&a,&carried);
+    show(&mut v);
+    if code >= 0 { code } else { rel_verify::status(&v) }
+}

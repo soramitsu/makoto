@@ -1,0 +1,230 @@
+// The --sample mode. Plain polyhexes of 18 cells and more, drawn directly.
+// The shuffled order grows a fresh random shape for every probe. The ranked
+// one mostly moves a single cell of a shape it has measured. Both get the
+// same probes and limits, and shapes with a tiling are dropped.
+const LOW: usize = 18;
+const HIGH: usize = 24;
+const APART: usize = 3;
+const PROBES: usize = 300;
+// Steps per depth, copies per period, steps per lattice, shapes remembered,
+// and one fresh shape in so many probes.
+const QUICK: usize = 300;
+const COPIES: usize = 6;
+const LATTICE: usize = 100;
+const MEMORY: usize = 24;
+const FRESH: usize = 8;
+// Shapes that get the long study afterwards.
+const TAKE: usize = 12;
+const SEED: u64 = 1;
+
+fn pick(rng: &mut [u64], bound: usize) -> usize {
+    (history::word(&mut rng) % (bound as u64)) as usize
+}
+
+fn holds(cells: &[usize], q: usize, r: usize) -> bool {
+    for i in 0usize..cells.len()/2 { if cells[2*i] == q && cells[2*i+1] == r { return true; } }
+    false
+}
+
+// The cell next to cell i in direction k. All coordinates are above zero.
+fn beside(cells: &[usize], i: usize, k: usize, second: bool) -> usize {
+    if second { (cells[2*i+1] as i64 + hex::step_r(k)) as usize }
+    else { (cells[2*i] as i64 + hex::step_q(k)) as usize }
+}
+
+// A random connected shape. Each new cell joins a random side of a random
+// cell, so compact shapes are the most likely ones.
+fn drawn(n: usize, rng: &mut [u64]) -> Vec<usize> uses alloc {
+    let mut cells: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut cells, 2*n);
+    vec_push(&mut cells, n);
+    vec_push(&mut cells, n);
+    while cells.len() < 2*n {
+        let i = pick(&mut rng, cells.len()/2);
+        let k = pick(&mut rng, 6);
+        let q = beside(&cells, i, k, false);
+        let r = beside(&cells, i, k, true);
+        if holds(&cells, q, r) { continue; }
+        vec_push(&mut cells, q);
+        vec_push(&mut cells, r);
+    }
+    cells
+}
+
+// The first drawn shape that is allowed, in normal form.
+pub fn grown(n: usize, rng: &mut [u64]) -> Vec<usize> uses alloc {
+    assert n > 0 && n <= wide::MOST;
+    let mut cells = drawn(n, &mut rng);
+    while !wide::allowed(&cells) { let next = drawn(n, &mut rng); cells = next; }
+    wide::normal(&cells)
+}
+
+// One cell moved to a free side of another cell. The result may fall apart.
+fn shifted(shape: &[usize], rng: &mut [u64]) -> Vec<usize> uses alloc {
+    let n = shape.len()/2;
+    let mut cells: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut cells, 2*n);
+    for i in 0usize..2*n { vec_push(&mut cells, shape[i]+1); }
+    let mut done = false;
+    while !done {
+        let from = pick(&mut rng, n);
+        let i = pick(&mut rng, n);
+        let k = pick(&mut rng, 6);
+        let q = beside(&cells, i, k, false);
+        let r = beside(&cells, i, k, true);
+        if i == from || holds(&cells, q, r) { continue; }
+        cells[2*from] = q;
+        cells[2*from+1] = r;
+        done = true;
+    }
+    cells
+}
+
+// The first such shape that is allowed, in normal form.
+pub fn moved(shape: &[usize], rng: &mut [u64]) -> Vec<usize> uses alloc {
+    assert shape.len() > 2;
+    let mut cells = shifted(&shape, &mut rng);
+    while !wide::allowed(&cells) { let next = shifted(&shape, &mut rng); cells = next; }
+    wide::normal(&cells)
+}
+
+pub struct Trial {
+    pub depth: usize,
+    pub outcome: usize,
+    pub steps: usize,
+    // Most tiles standing at the depth that was not reached.
+    pub most: usize,
+    pub copies: usize,
+}
+
+// Checked coronas and the smallest tiling, both under small limits.
+pub fn trial(shape: &[usize], steps: usize) -> Trial uses alloc {
+    let mut r = Trial { depth: 0, outcome: corona::REACHED, steps: 0, most: 0, copies: 0 };
+    let mut s = wide::new(&shape);
+    for target in 1usize..matching::CAP+1 {
+        r.outcome = wide::run(&mut s, target, steps);
+        r.steps += s.steps;
+        r.most = s.most;
+        if r.outcome != corona::REACHED { break; }
+        r.depth = target;
+    }
+    if r.depth == 0 { return r; }
+    let mut c = wide::cycles(&s, LATTICE);
+    for copies in 1usize..COPIES+1 {
+        if !cycle::find(&mut c, copies) { continue; }
+        let place = cycle::tiles(&c);
+        let cells = wide::repeated(&s, &place);
+        assert check::covered_periodic(&shape, &cells, c.a, c.b, c.d);
+        r.copies = copies;
+        break;
+    }
+    r
+}
+
+// Finds are cells in a row, 2n numbers each, with their coronas.
+pub fn order(n: usize, ranked: bool, probes: usize, rng: &mut [u64], finds: &mut Vec<usize>,
+             depths: &mut Vec<usize>, loud: bool) uses io, alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let mut score: Vec<usize> = vec_new();
+    let mut hist = [0usize; 8];
+    let mut tilers = 0usize;
+    let mut best = 0usize;
+    let mut first = 0usize;
+    let mut steps = 0usize;
+    for done in 0usize..probes {
+        let mut shape: Vec<usize> = vec_new();
+        if !ranked || score.len() < MEMORY || done % FRESH == 0 {
+            let next = grown(n, &mut rng);
+            for i in 0usize..2*n { assert vec_try_reserve(&mut shape, 1); vec_push(&mut shape, next[i]); }
+        } else {
+            // The best of three remembered shapes is the parent.
+            let mut p = 0usize;
+            for i in 0usize..3 {
+                let x = pick(&mut rng, score.len());
+                if i == 0 || score[x] > score[p] { p = x; }
+            }
+            let next = moved(&rows[2*n*p..2*n*(p+1)], &mut rng);
+            for i in 0usize..2*n { assert vec_try_reserve(&mut shape, 1); vec_push(&mut shape, next[i]); }
+        }
+        let mut known = false;
+        for i in 0usize..score.len() {
+            if wide::same(&rows[2*n*i..2*n*(i+1)], &shape) { known = true; }
+        }
+        if known { continue; }
+        let r = trial(&shape, QUICK);
+        steps += r.steps;
+        if r.copies != 0 { tilers += 1; continue; }
+        hist[r.depth] += 1;
+        if r.depth > best || first == 0 { best = r.depth; first = done+1; }
+        if r.depth > 0 {
+            assert vec_try_reserve(&mut finds, 2*n) && vec_try_reserve(&mut depths, 1);
+            for i in 0usize..2*n { vec_push(&mut finds, shape[i]); }
+            vec_push(&mut depths, r.depth);
+        }
+        if !ranked { continue; }
+        let value = 10000*r.depth + r.most;
+        let mut at = score.len();
+        if at == MEMORY {
+            at = 0;
+            for i in 1usize..MEMORY { if score[i] < score[at] { at = i; } }
+            if score[at] > value { continue; }
+        } else {
+            assert vec_try_reserve(&mut score, 1) && vec_try_reserve(&mut rows, 2*n);
+            vec_push(&mut score, 0usize);
+            for i in 0usize..2*n { vec_push(&mut rows, 0usize); }
+        }
+        score[at] = value;
+        for i in 0usize..2*n { rows[2*n*at+i] = shape[i]; }
+    }
+    if !loud { return; }
+    if ranked { print_str("ranked"); } else { print_str("shuffled"); }
+    matching::comma(n); matching::comma(probes); matching::comma(tilers);
+    for i in 0usize..8 { matching::comma(hist[i]); }
+    matching::comma(best); matching::comma(first); matching::comma(steps);
+    println();
+}
+
+pub fn report() uses io, alloc {
+    let mut list: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut depths: Vec<usize> = vec_new();
+    print_str("order,cells,probes,tilers");
+    for i in 0usize..8 { print_str(",depth_"); print_uint(i as u64); }
+    print_str(",best,first_at,steps\n");
+    let mut n = LOW;
+    while n <= HIGH {
+        let mut finds: Vec<usize> = vec_new();
+        let mut found: Vec<usize> = vec_new();
+        let mut rng = [SEED + n as u64];
+        order(n, true, PROBES, &mut rng, &mut finds, &mut found, true);
+        let mut again = [SEED + n as u64];
+        order(n, false, PROBES, &mut again, &mut finds, &mut found, true);
+        for i in 0usize..found.len() {
+            if plain::stored(&list, &ends, &finds[2*n*i..2*n*(i+1)]) { continue; }
+            plain::store(&mut list, &mut ends, &finds[2*n*i..2*n*(i+1)]);
+            assert vec_try_reserve(&mut depths, 1);
+            vec_push(&mut depths, found[i]);
+        }
+        n += APART;
+    }
+    // The deepest shapes once more, from scratch and with larger limits.
+    let mut open: Vec<usize> = vec_new();
+    let mut taken = 0usize;
+    plain::heading();
+    println();
+    for back in 0usize..matching::CAP {
+        for i in 0usize..depths.len() {
+            if depths[i] != matching::CAP-back || taken == TAKE { continue; }
+            taken += 1;
+            let from = if i == 0 { 0usize } else { ends[i-1] };
+            let r = plain::study(&list[from..ends[i]], 1, plain::COPIES, matching::CAP);
+            plain::line(&list[from..ends[i]], &r);
+            println();
+            plain::shown(&list[from..ends[i]], &r);
+            if r.copies != 0 || r.refuted { continue; }
+            assert vec_try_reserve(&mut open, 1);
+            vec_push(&mut open, i);
+        }
+    }
+    plain::rounds(&list, &ends, &open);
+}

@@ -214,4 +214,4 @@ if __name__ == '__main__':
                               HERE / 'wide_division_check.c', '-o', 'check'], cwd=work)
                 print(check_output([work / 'check'], text=True), end='')
             else:
-                print(json.dumps(run(work, args.seed or ROOT / 'target/selfhost/makoto-seed'), indent=2))
+                print(json.dumps(run(work, args.seed or ROOT / 'target/toolchain/makoto-seed'), indent=2))

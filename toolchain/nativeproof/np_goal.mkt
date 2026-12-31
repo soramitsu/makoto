@@ -1,0 +1,315 @@
+// Goals and the rule that one identity stands for one variable in scope.
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::NO_SLOT;
+use np_term::cover;
+use np_term::operands;
+use np_term::slot;
+use ob_term::FORALL;
+use ob_term::INT_C;
+use ob_term::LET;
+use ob_term::MATCH;
+use ob_term::P_SOME;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::binder_named;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::push;
+use ob_term::var;
+
+// The binders come in groups of three: identity, carrier and origin.
+pub const BIND: usize = 3;
+pub const PLAIN: u64 = 0;
+// An existential witness introduced by a derivation step.
+pub const WITNESS: u64 = 1;
+
+pub struct Goal {
+    pub binders: Vec<u64>,
+    pub hyps: Vec<u64>,
+    pub claim: u64,
+    // The message of the first failed rule, a string identity, or zero.
+    pub why: u64,
+}
+
+pub const LIMIT_BINDERS: usize = 4096;
+
+pub fn new_goal(claim: u64) -> Goal uses alloc {
+    let g = Goal { binders: vec_new(), hyps: vec_new(), claim: claim, why: 0 };
+    g
+}
+pub fn duplicate(v: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    append(&mut out,&v);
+    out
+}
+pub fn copy_goal(from: &Goal) -> Goal uses alloc {
+    let b = duplicate(&from.binders);
+    let h = duplicate(&from.hyps);
+    let g = Goal { binders: b, hyps: h, claim: from.claim, why: 0 };
+    g
+}
+// Make `g` equal to `from` and keep its message.
+pub fn replace_goal(g: &mut Goal, from: &Goal) uses alloc {
+    let b = duplicate(&from.binders);
+    let h = duplicate(&from.hyps);
+    g.binders = b;
+    g.hyps = h;
+    g.claim = from.claim;
+}
+pub fn add_binder(g: &mut Goal, id: u64, carrier: u64, origin: u64) uses alloc {
+    push(&mut g.binders,id);
+    push(&mut g.binders,carrier);
+    push(&mut g.binders,origin);
+}
+pub fn binder_count(g: &Goal) -> usize { g.binders.len()/BIND }
+
+// Record the reason of a refusal. The first one stays.
+pub fn fail(g: &mut Goal, message: &[u8], t: &mut Terms) -> bool uses alloc {
+    if g.why == 0 { g.why = name(&message,&mut t); }
+    false
+}
+
+// Whether a table of carriers has every variable of a term, also those that
+// the term binds itself.
+pub fn covered(vars: &Table, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return np_map::get(&vars,arg(&t,a,0)) != 0; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = np_term::slot(k,n,0);
+    while at != np_term::NO_SLOT {
+        if k == ob_term::MATCH {
+            let b = np_term::cover(&t,a,at);
+            if b != 0 { if np_map::get(&vars,b) == 0 { return false; } }
+        }
+        if !covered(&vars,arg(&t,a,at),&t) { return false; }
+        i += 1;
+        at = np_term::slot(k,n,i);
+    }
+    true
+}
+
+// The goal variables: identity to position plus one. A repeated identity
+// keeps its last position, as an ordered map of the reference does.
+pub fn outer_table(g: &Goal) -> Table uses alloc {
+    let mut out = new_table();
+    for i in 0usize..g.binders.len()/BIND { set(&mut out,g.binders[BIND*i],(i as u64)+1); }
+    out
+}
+// The carrier of each goal variable.
+pub fn carriers(g: &Goal) -> Table uses alloc {
+    let mut out = new_table();
+    for i in 0usize..g.binders.len()/BIND { set(&mut out,g.binders[BIND*i],g.binders[BIND*i+1]); }
+    out
+}
+// Whether two goal variables share an identity.
+pub fn repeats_binder(g: &Goal) -> bool uses alloc {
+    let mut seen = new_table();
+    for i in 0usize..g.binders.len()/BIND {
+        if get(&seen,g.binders[BIND*i]) != 0 { return true; }
+        set(&mut seen,g.binders[BIND*i],1);
+    }
+    false
+}
+// The goal variables of one kind of carrier.
+pub fn outer_of(g: &Goal, t: &Terms, carrier: u64) -> Table uses alloc {
+    let mut out = new_table();
+    for i in 0usize..g.binders.len()/BIND {
+        if kind(&t,g.binders[BIND*i+1]) == carrier { set(&mut out,g.binders[BIND*i],1); }
+    }
+    out
+}
+
+fn repeats(t: &Terms, a: u64, scope: &mut Table) -> bool uses alloc {
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        let b = cover(&t,a,at);
+        if b == 0 {
+            if repeats(&t,arg(&t,a,at),&mut scope) { return true; }
+        } else {
+            if get(&scope,b) != 0 { return true; }
+            set(&mut scope,b,1);
+            if repeats(&t,arg(&t,a,at),&mut scope) { return true; }
+            set(&mut scope,b,0);
+        }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+// Whether an identity stands for two variables at some place in the goal.
+// The rules look a variable up by identity, so such a goal would give a fact
+// about the outer variable to the inner one.
+pub fn repeats_identity(g: &Goal, t: &Terms) -> bool uses alloc {
+    let mut scope = new_table();
+    for i in 0usize..g.binders.len()/BIND {
+        if get(&scope,g.binders[BIND*i]) != 0 { return true; }
+        set(&mut scope,g.binders[BIND*i],1);
+    }
+    for i in 0usize..g.hyps.len() { if repeats(&t,g.hyps[i],&mut scope) { return true; } }
+    repeats(&t,g.claim,&mut scope)
+}
+
+pub fn single_scope(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !repeats_identity(&g,&t) { return true; }
+    fail(&mut g,b"a bound variable repeats the identity of a variable in scope",&mut t)
+}
+
+// Rename the free occurrences of a variable. An inner binder with the old
+// identity hides it.
+pub fn rename(a: u64, from: u64, to: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { if arg(&t,a,0) == from { return mk1(VAR,to,&mut t); } return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    if at == NO_SLOT { return a; }
+    while at != NO_SLOT {
+        if cover(&t,a,at) != from { let x = rename(xs[at],from,to,&mut t); xs[at] = x; }
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    mk(k,&xs,&mut t)
+}
+
+// A binder with the spelling of another one.
+pub fn fresh_like(b: u64, t: &mut Terms) -> u64 uses alloc {
+    let s = t.spelling[b as usize];
+    if s == 0 { return ob_term::witness(&mut t); }
+    if s == 1 { return ob_term::match_let(&mut t); }
+    binder_named(s-2,&mut t)
+}
+
+// Give every binder that repeats an identity in scope a new one.
+fn separate(a: u64, scope: &mut Table, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    // A dependent conditional has one binder over two branches.
+    let mut renamed = 0u64;
+    if slot(k,xs.len(),0) == NO_SLOT { return a; }
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        let b = cover(&t,a,at);
+        let mut x = xs[at];
+        if b == 0 { x = separate(x,&mut scope,&mut t); xs[at] = x; continue; }
+        let mut own = b;
+        if get(&scope,b) != 0 || renamed != 0 {
+            if renamed == 0 || k == MATCH { renamed = fresh_like(b,&mut t); }
+            own = renamed;
+            x = rename(x,b,own,&mut t);
+        }
+        set(&mut scope,own,1);
+        x = separate(x,&mut scope,&mut t);
+        set(&mut scope,own,0);
+        xs[at] = x;
+        if own != b {
+            if k == MATCH { let p = mk1(P_SOME,own+1,&mut t); xs[at-1] = p; }
+            else if k == ob_term::CDITE { xs[1] = own; }
+            else { xs[0] = own; }
+        }
+        if k == MATCH { renamed = 0; }
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn goal_scope(g: &Goal) -> Table uses alloc {
+    let mut scope = new_table();
+    for i in 0usize..g.binders.len()/BIND { set(&mut scope,g.binders[BIND*i],1); }
+    scope
+}
+pub fn separate_identities(g: &mut Goal, t: &mut Terms) uses alloc {
+    for i in 0usize..g.hyps.len()+1 {
+        let a = if i < g.hyps.len() { g.hyps[i] } else { g.claim };
+        let mut seen = goal_scope(&g);
+        if !repeats(&t,a,&mut seen) { continue; }
+        let mut scope = goal_scope(&g);
+        let x = separate(a,&mut scope,&mut t);
+        if i < g.hyps.len() { g.hyps[i] = x; } else { g.claim = x; }
+    }
+}
+
+fn scope_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let n = leaf(INT_C,&mut t);
+    let x = binder(b"x",&mut t);
+    let b = binder(b"b",&mut t);
+    let vx = var(x,&mut t);
+    let vb = var(b,&mut t);
+    let less = infix(ob_term::LT,vb,vx,&mut t);
+    let p = mk3(FORALL,b,n,less,&mut t);
+    let both = ob_term::and(p,p,&mut t);
+    let mut g = new_goal(both);
+    add_binder(&mut g,x,n,PLAIN);
+    push(&mut g.hyps,p);
+    // Copies in different places may share an identity.
+    assert !repeats_identity(&g,&t);
+    separate_identities(&mut g,&mut t);
+    assert g.claim == both && g.hyps[0] == p;
+    // Occurrences outside the scope of a binder still name the variable.
+    let body = eq(vx,vb,&mut t);
+    let bad = ob_term::mk4(LET,x,n,vx,body,&mut t);
+    g.claim = bad;
+    assert repeats_identity(&g,&t);
+    separate_identities(&mut g,&mut t);
+    assert !repeats_identity(&g,&t);
+    let own = arg(&t,g.claim,0);
+    assert own != x && arg(&t,g.claim,2) == vx;
+    let vo = var(own,&mut t);
+    assert arg(&t,g.claim,3) == eq(vo,vb,&mut t);
+    // An inner binder keeps its own occurrences.
+    let three = ob_term::num(3,&mut t);
+    let small = ob_term::lt(vb,three,&mut t);
+    let inner = mk3(FORALL,b,n,small,&mut t);
+    let step = ob_term::imp(less,inner,&mut t);
+    let whole = mk3(FORALL,b,n,step,&mut t);
+    g.hyps[0] = whole;
+    assert repeats_identity(&g,&t);
+    separate_identities(&mut g,&mut t);
+    assert !repeats_identity(&g,&t);
+    let h = g.hyps[0];
+    assert arg(&t,h,0) == b;
+    assert arg(&t,arg(&t,h,2),1) == less;
+    let last = arg(&t,arg(&t,h,2),2);
+    let fresh = arg(&t,last,0);
+    assert fresh != b;
+    let vf = var(fresh,&mut t);
+    assert arg(&t,last,2) == ob_term::lt(vf,three,&mut t);
+    // Both branches of a dependent conditional get the same new binder.
+    let split = ob_term::mk5(ob_term::CDITE,n,x,less,vx,vx,&mut t);
+    let same = eq(split,vb,&mut t);
+    let mut d = new_goal(same);
+    add_binder(&mut d,x,n,PLAIN);
+    add_binder(&mut d,b,n,PLAIN);
+    assert repeats_identity(&d,&t);
+    separate_identities(&mut d,&mut t);
+    assert !repeats_identity(&d,&t);
+    let c = arg(&t,d.claim,1);
+    let w = arg(&t,c,1);
+    let vw = var(w,&mut t);
+    assert w != x && arg(&t,c,2) == less && arg(&t,c,3) == vw && arg(&t,c,4) == vw;
+    add_binder(&mut d,x,n,PLAIN);
+    assert repeats_identity(&d,&t);
+    assert !single_scope(&mut d,&mut t) && d.why != 0;
+    Some(())
+}
+#[test]
+fn scope_test() uses alloc { match scope_cases() { Some(_) => {}, None => { assert false; }, } }

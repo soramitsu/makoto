@@ -124,7 +124,7 @@ def vectors(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built lattice.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with lattice.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -137,7 +137,7 @@ def main():
         "mlkem768::encapsulate": 8, "mlkem768::public_key": 3, "mlkem768::transform": 4,
         "polynomial_encoding::decode": 80, "polynomial_encoding::decode12_mod_q": 3,
         "polynomial_encoding::encode": 95,
-    })
+    }, cases=(7, 16))
 
 
 if __name__ == "__main__":

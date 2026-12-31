@@ -1,0 +1,225 @@
+// The terms of the generated obligations as JSON for the independent readers.
+// A variable is the position of its binder: first the binders of the goal and
+// then the inner ones. A position never comes from a printed name. A form that
+// the readers do not know refuses the observation.
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LIST_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::PROJ;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+
+// Deeper terms than this are refused.
+pub const DEPTH: usize = 20000;
+
+fn refused(what: &[u8], k: u64) -> Option<()> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"unsupported ");
+    cat(&mut out,&what);
+    cat(&mut out,b" ");
+    cat_number(&mut out,k);
+    cat(&mut out,b"\n");
+    eprint_bytes(&out);
+    None
+}
+pub fn name(t: &Terms, id: u64) -> Vec<u8> uses alloc {
+    let i = id as usize;
+    ob_term::copy(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]])
+}
+fn put_name(out: &mut Vec<u8>, t: &Terms, id: u64) uses alloc {
+    let text = name(&t,id);
+    ob_goals::quoted(&mut out,&text);
+}
+// The source name of a binder. A name that the printer would have to invent is
+// refused.
+pub fn put_binder(out: &mut Vec<u8>, t: &Terms, b: u64) -> Option<()> uses alloc,io {
+    let wanted = t.spelling[b as usize];
+    if wanted < 2 { return refused(b"binder spelling",wanted); }
+    put_name(&mut out,&t,wanted-2);
+    Some(())
+}
+
+pub fn put_carrier(out: &mut Vec<u8>, t: &Terms, c: u64, fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a carrier",0); }
+    let k = kind(&t,c);
+    if k == INT_C { cat(&mut out,b"\"Int\""); return Some(()); }
+    if k == BOOL_C { cat(&mut out,b"\"Bool\""); return Some(()); }
+    if k == NAMED_C {
+        cat(&mut out,b"[\"named\",");
+        put_name(&mut out,&t,arg(&t,c,0));
+        cat(&mut out,b",");
+        put_name(&mut out,&t,arg(&t,c,1));
+        cat(&mut out,b"]");
+        return Some(());
+    }
+    if k == LIST_C { cat(&mut out,b"[\"list\","); }
+    else if k == VECTOR_C { cat(&mut out,b"[\"vector\","); }
+    else if k == OPTION_C { cat(&mut out,b"[\"option\","); }
+    else { return refused(b"carrier",k); }
+    let inner = put_carrier(&mut out,&t,arg(&t,c,0),fuel-1)?;
+    cat(&mut out,b"]");
+    Some(())
+}
+
+fn position(ids: &[u64], b: u64) -> usize {
+    let mut i = 0usize;
+    while i < ids.len() && ids[i] != b { i += 1; }
+    i
+}
+// The binders around the body of `b`, which must be a new one.
+fn below(ids: &[u64], b: u64) -> Option<Vec<u64>> uses alloc,io {
+    if position(&ids,b) < ids.len() { eprint_bytes(b"repeated binder\n"); return None; }
+    let mut inner: Vec<u64> = vec_new();
+    for i in 0usize..ids.len() { ob_term::push(&mut inner,ids[i]); }
+    ob_term::push(&mut inner,b);
+    Some(inner)
+}
+fn operator(k: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if k > 14 { return out; }
+    let words = b"add sub mul - - eq ne lt le gt ge and or imp iff ";
+    let mut from = 0usize;
+    let mut left = k;
+    while left > 0 { if words[from] == 32 { left -= 1; } from += 1; }
+    let mut to = from;
+    while words[to] != 32 { to += 1; }
+    if words[from] != 45 { cat(&mut out,&words[from..to]); }
+    out
+}
+
+// The operands from number `from` on, each after a comma.
+fn operands(out: &mut Vec<u8>, t: &Terms, a: u64, from: usize, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    for i in from..count(&t,a) {
+        cat(&mut out,b",");
+        let one = put_term(&mut out,&t,arg(&t,a,i),&ids,fuel-1)?;
+    }
+    cat(&mut out,b"]");
+    Some(())
+}
+fn head(out: &mut Vec<u8>, text: &[u8]) uses alloc { cat(&mut out,b"[\""); cat(&mut out,&text); cat(&mut out,b"\""); }
+
+pub fn put_term(out: &mut Vec<u8>, t: &Terms, a: u64, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let k = kind(&t,a);
+    if k == VAR {
+        let at = position(&ids,arg(&t,a,0));
+        if at == ids.len() { return refused(b"free variable",arg(&t,a,0)); }
+        cat(&mut out,b"[\"var\",");
+        cat_number(&mut out,at as u64);
+        cat(&mut out,b"]");
+        return Some(());
+    }
+    if k == INT {
+        cat(&mut out,b"[\"int\",");
+        put_name(&mut out,&t,arg(&t,a,0));
+        cat(&mut out,b"]");
+        return Some(());
+    }
+    if k == TRUE { cat(&mut out,b"[\"truth\",true]"); return Some(()); }
+    if k == FALSE { cat(&mut out,b"[\"truth\",false]"); return Some(()); }
+    if k == BTRUE { cat(&mut out,b"[\"bool\",true]"); return Some(()); }
+    if k == BFALSE { cat(&mut out,b"[\"bool\",false]"); return Some(()); }
+    if k == NOT { head(&mut out,b"not"); return operands(&mut out,&t,a,0,&ids,fuel-1); }
+    if k == BNOT { head(&mut out,b"bnot"); return operands(&mut out,&t,a,0,&ids,fuel-1); }
+    if k == NEG { head(&mut out,b"neg"); return operands(&mut out,&t,a,0,&ids,fuel-1); }
+    if k == ITE { head(&mut out,b"ite"); return operands(&mut out,&t,a,0,&ids,fuel-1); }
+    if k == INFIX {
+        let op = operator(arg(&t,a,0));
+        if op.len() == 0 { return refused(b"operator",arg(&t,a,0)); }
+        head(&mut out,&op);
+        return operands(&mut out,&t,a,1,&ids,fuel-1);
+    }
+    if k == APP { return applied(&mut out,&t,a,&ids,fuel-1); }
+    if k == PROJ || k == UPDATE { return field(&mut out,&t,a,&ids,fuel-1); }
+    if k == FORALL { return quantified(&mut out,&t,a,&ids,fuel-1); }
+    if k == MATCH { return choice(&mut out,&t,a,&ids,fuel-1); }
+    refused(b"term",k)
+}
+// A field of a value, or the value with another content of that field.
+fn field(out: &mut Vec<u8>, t: &Terms, a: u64, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    if kind(&t,a) == PROJ { head(&mut out,b"proj"); } else { head(&mut out,b"update"); }
+    cat(&mut out,b",");
+    let base = put_term(&mut out,&t,arg(&t,a,0),&ids,fuel-1)?;
+    cat(&mut out,b",");
+    put_name(&mut out,&t,arg(&t,a,1));
+    operands(&mut out,&t,a,2,&ids,fuel-1)
+}
+fn quantified(out: &mut Vec<u8>, t: &Terms, a: u64, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let b = arg(&t,a,0);
+    let inner = below(&ids,b)?;
+    head(&mut out,b"forall");
+    cat(&mut out,b",");
+    let spelled = put_binder(&mut out,&t,b)?;
+    cat(&mut out,b",");
+    let typed = put_carrier(&mut out,&t,arg(&t,a,1),fuel-1)?;
+    operands(&mut out,&t,a,2,&inner,fuel-1)
+}
+fn applied(out: &mut Vec<u8>, t: &Terms, a: u64, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    let f = arg(&t,a,0);
+    if kind(&t,f) != CONST { return refused(b"function",kind(&t,f)); }
+    let own = name(&t,arg(&t,f,0));
+    if std::bytes::equal(&own,b"decide") {
+        if count(&t,a) != 2 { return refused(b"number of operands of decide",count(&t,a) as u64); }
+        head(&mut out,b"decide");
+        return operands(&mut out,&t,a,1,&ids,fuel-1);
+    }
+    cat(&mut out,b"[\"app\",");
+    ob_goals::quoted(&mut out,&own);
+    cat(&mut out,b",[");
+    for i in 1usize..count(&t,a) {
+        if i > 1 { cat(&mut out,b","); }
+        let one = put_term(&mut out,&t,arg(&t,a,i),&ids,fuel-1)?;
+    }
+    cat(&mut out,b"]]");
+    Some(())
+}
+// Some x first and then none, with a name for x.
+fn choice(out: &mut Vec<u8>, t: &Terms, a: u64, ids: &[u64], fuel: usize) -> Option<()> uses alloc,io decreases fuel {
+    if fuel == 0 { return refused(b"depth of a term",0); }
+    if count(&t,a) != 5 { return refused(b"match with operands",count(&t,a) as u64); }
+    let one = arg(&t,a,1);
+    let two = arg(&t,a,3);
+    if kind(&t,one) != P_SOME || arg(&t,one,0) == 0 || kind(&t,two) != P_NONE { return refused(b"match pattern",kind(&t,one)); }
+    let b = arg(&t,one,0)-1;
+    let inner = below(&ids,b)?;
+    head(&mut out,b"optionMatch");
+    cat(&mut out,b",");
+    let subject = put_term(&mut out,&t,arg(&t,a,0),&ids,fuel-1)?;
+    cat(&mut out,b",");
+    let spelled = put_binder(&mut out,&t,b)?;
+    cat(&mut out,b",");
+    let yes = put_term(&mut out,&t,arg(&t,a,2),&inner,fuel-1)?;
+    cat(&mut out,b",");
+    let no = put_term(&mut out,&t,arg(&t,a,4),&ids,fuel-1)?;
+    cat(&mut out,b"]");
+    Some(())
+}

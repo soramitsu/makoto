@@ -1,0 +1,388 @@
+// Every integer operation of the interpreter against a second model.
+//
+// The model keeps a sign and a 128-bit size and never calls int_heap or
+// int_big, so an error in the interpreter's numbers cannot hide in both.
+// All pairs of 8-bit operands are checked, and the ends of every other type.
+use image::Image;
+use core_types::put;
+use int_heap::V;
+use int_state::Exec;
+
+// A number. The size is taken modulo 2^128 when `huge` is set.
+struct Exact { negative: bool, size: u128, huge: bool }
+
+pub struct Tally { pub calls: u64, pub failed: u64 }
+pub fn tally() -> Tally { Tally { calls: 0, failed: 0 } }
+
+// Integer types and operators by their place in these lists. The types have
+// the numbers of core_ids.
+const KINDS: usize = 11;
+const MULTIPLY: usize = 2;
+const MULTIPLY_WRAP: usize = 5;
+const DIVIDE: usize = 6;
+const REMAINDER: usize = 7;
+const SHIFT_LEFT: usize = 8;
+const SHIFT_WRAP: usize = 9;
+const SHIFT_RIGHT: usize = 10;
+const EQUAL: usize = 14;
+const NEGATE: usize = 20;
+const INVERT: usize = 21;
+const CAST: usize = 22;
+const CAST_WRAP: usize = 23;
+
+fn put_word_of(out: &mut Vec<u8>, words: &[u8], k: usize) uses alloc {
+    let mut at = 0usize;
+    let mut left = k;
+    while left > 0 && at < words.len() {
+        if words[at] == 32 { left -= 1; }
+        at += 1;
+    }
+    let mut end = at;
+    while end < words.len() && words[end] != 32 { end += 1; }
+    put(&mut out,&words[at..end]);
+}
+
+fn put_kind(out: &mut Vec<u8>, k: usize) uses alloc {
+    put_word_of(&mut out,b"U8 U16 U32 U64 Usize I8 I16 I32 I64 U128 I128",k);
+}
+fn put_name(out: &mut Vec<u8>, k: usize) uses alloc {
+    put_word_of(&mut out,b"Add Sub Mul AddWrap SubWrap MulWrap Div Rem Shl ShlWrap Shr BitAnd BitOr BitXor Eq Ne Lt Le Gt Ge Neg BitNot",k);
+}
+
+fn signed(kind: usize) -> bool { kind >= 5 && kind <= 8 || kind == 10 }
+fn width(kind: usize) -> u32 {
+    if kind >= 9 { return 128; }
+    let k = if kind >= 5 { kind-5 } else { kind };
+    if k == 0 { 8 } else if k == 1 { 16 } else if k == 2 { 32 } else { 64 }
+}
+
+// ---- The model ---------------------------------------------------------------------
+
+fn exact(negative: bool, size: u128) -> Exact { Exact { negative: negative && size != 0, size: size, huge: false } }
+
+// The largest size of a number with this sign.
+fn limit(kind: usize, negative: bool) -> u128 {
+    let one = 1u128;
+    if !signed(kind) { return if negative { 0 } else { (((one << (width(kind)-1))-1) << 1)+1 }; }
+    if negative { one << (width(kind)-1) } else { (one << (width(kind)-1))-1 }
+}
+
+fn holds(kind: usize, x: &Exact) -> bool { !x.huge && x.size <= limit(kind,x.negative) }
+
+// The low bits in two's complement.
+fn bits(kind: usize, x: &Exact) -> u128 {
+    let low = if x.negative { 0u128 -% x.size } else { x.size };
+    low & ((((1u128 << (width(kind)-1))-1) << 1)+1)
+}
+
+fn from_bits(kind: usize, n: u128) -> Exact {
+    if signed(kind) && n >> (width(kind)-1) == 1 {
+        // 2^width - n, which fits because n is at least half of it.
+        let rest = (((1u128 << (width(kind)-1))-1) << 1)+1-n;
+        return exact(true,rest+1);
+    }
+    exact(false,n)
+}
+
+fn wrap(kind: usize, x: &Exact) -> Exact { from_bits(kind,bits(kind,&x)) }
+
+fn sum(a: &Exact, b: &Exact, less: bool) -> Exact {
+    let minus = b.negative != less;
+    if a.negative == minus {
+        let s = a.size +% b.size;
+        return Exact { negative: a.negative, size: s, huge: s < a.size };
+    }
+    if a.size >= b.size { exact(a.negative,a.size-b.size) } else { exact(minus,b.size-a.size) }
+}
+
+fn product(a: &Exact, b: &Exact) -> Exact {
+    let s = a.size *% b.size;
+    let huge = a.size != 0 && s/a.size != b.size || a.size != 0 && s%a.size != 0;
+    Exact { negative: a.negative != b.negative && (s != 0 || huge), size: s, huge: huge }
+}
+
+fn shifted(a: &Exact, n: u32) -> Exact {
+    if n == 0 { return exact(a.negative,a.size); }
+    Exact { negative: a.negative, size: (a.size & ((1u128 << (128-n))-1)) << n, huge: a.size >> (128-n) != 0 }
+}
+
+// The floor of a / 2^n.
+fn halved(a: &Exact, n: u32) -> Exact {
+    if a.negative { exact(true,((a.size-1) >> n)+1) } else { exact(false,a.size >> n) }
+}
+
+// -1, 0 or 1.
+fn order(a: &Exact, b: &Exact) -> i32 {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 }; }
+    if a.size == b.size { return 0; }
+    if (a.size < b.size) != a.negative { -1 } else { 1 }
+}
+
+// What happens: a number, a Boolean or a fault.
+const NUMBER: u8 = 0;
+const FALSE: u8 = 1;
+const TRUE: u8 = 2;
+const OVERFLOW: u8 = 3;
+const DIV_ZERO: u8 = 4;
+const SHIFT: u8 = 5;
+
+fn checked(kind: usize, x: &Exact) -> u8 { if holds(kind,&x) { NUMBER } else { OVERFLOW } }
+fn truth(b: bool) -> u8 { if b { TRUE } else { FALSE } }
+
+// The outcome of an operator. A number is stored in `out`.
+fn model(op: usize, kind: usize, to: usize, a: &Exact, b: &Exact, out: &mut Exact) -> u8 {
+    if op == SHIFT_LEFT || op == SHIFT_WRAP || op == SHIFT_RIGHT {
+        if b.size >= width(kind) as u128 { return SHIFT; }
+        let n = b.size as u32;
+        let r = if op == SHIFT_RIGHT { halved(&a,n) } else { shifted(&a,n) };
+        if op == SHIFT_WRAP { let w = wrap(kind,&r); copy(&mut out,&w); return NUMBER; }
+        copy(&mut out,&r);
+        return checked(kind,&r);
+    }
+    if op == DIVIDE || op == REMAINDER {
+        if b.size == 0 || signed(kind) && a.negative && a.size == limit(kind,true) && b.negative && b.size == 1 { return DIV_ZERO; }
+        if op == DIVIDE { let w = exact(a.negative != b.negative,a.size/b.size); copy(&mut out,&w); }
+        else { let w = exact(a.negative,a.size%b.size); copy(&mut out,&w); }
+        return NUMBER;
+    }
+    if op < DIVIDE {
+        let r = if op == MULTIPLY || op == MULTIPLY_WRAP { product(&a,&b) } else { sum(&a,&b,op == 1 || op == 4) };
+        if op >= 3 { let w = wrap(kind,&r); copy(&mut out,&w); return NUMBER; }
+        copy(&mut out,&r);
+        return checked(kind,&r);
+    }
+    if op < EQUAL {
+        let x = bits(kind,&a);
+        let y = bits(kind,&b);
+        let n = if op == 11 { x & y } else if op == 12 { x | y } else { x ^ y };
+        let w = from_bits(kind,n); copy(&mut out,&w);
+        return NUMBER;
+    }
+    if op < NEGATE {
+        let o = order(&a,&b);
+        if op == EQUAL { return truth(o == 0); }
+        if op == 15 { return truth(o != 0); }
+        if op == 16 { return truth(o < 0); }
+        if op == 17 { return truth(o <= 0); }
+        if op == 18 { return truth(o > 0); }
+        return truth(o >= 0);
+    }
+    if op == NEGATE { let r = exact(!a.negative,a.size); copy(&mut out,&r); return checked(kind,&r); }
+    if op == INVERT { let w = from_bits(kind,bits(kind,&a) ^ limit(all_ones(kind),false)); copy(&mut out,&w); return NUMBER; }
+    if op == CAST_WRAP { let w = wrap(to,&a); copy(&mut out,&w); return NUMBER; }
+    copy(&mut out,&a);
+    checked(to,&a)
+}
+
+fn copy(out: &mut Exact, x: &Exact) { out.negative = x.negative; out.size = x.size; out.huge = x.huge; }
+
+// The unsigned type of the same width.
+fn all_ones(kind: usize) -> usize { if kind == 10 { 9 } else if kind >= 5 && kind <= 8 { kind-5 } else { kind } }
+
+// ---- Programs ----------------------------------------------------------------------
+
+fn put_span(out: &mut Vec<u8>) uses alloc { put(&mut out,b"\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}"); }
+
+fn put_type(out: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == KINDS { put(&mut out,b"\"Bool\""); return; }
+    put(&mut out,b"{\"Int\":\"");
+    put_kind(&mut out,kind);
+    put(&mut out,b"\"}");
+}
+
+fn put_local(out: &mut Vec<u8>, name: &[u8], kind: usize) uses alloc {
+    put(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"shadow\":0}},");
+    put_span(&mut out);
+    put(&mut out,b",\"ty\":");
+    put_type(&mut out,kind);
+    put(&mut out,b"}");
+}
+
+// The Core JSON of `fn op(a, b) -> to` whose body is one operation.
+fn text(op: usize, left: usize, right: usize, to: usize, out: &mut Vec<u8>) uses alloc {
+    let binary = op < NEGATE;
+    put(&mut out,b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[\"src/main.mkt\"],\"fns\":[{\"body\":[{\"kind\":{\"Let\":{\"dst\":2,\"rv\":");
+    if binary {
+        put(&mut out,b"{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"");
+        put_name(&mut out,op);
+        put(&mut out,b"\",\"rhs\":{\"Copy\":1}}}");
+    } else if op < CAST {
+        put(&mut out,b"{\"Unary\":{\"arg\":{\"Copy\":0},\"op\":\"");
+        put_name(&mut out,op);
+        put(&mut out,b"\"}}");
+    } else {
+        put(&mut out,b"{\"Cast\":{\"arg\":{\"Copy\":0},\"to\":\"");
+        put_kind(&mut out,to);
+        put(&mut out,b"\",\"wrapping\":");
+        if op == CAST_WRAP { put(&mut out,b"true}}"); } else { put(&mut out,b"false}}"); }
+    }
+    put(&mut out,b"}},\"site\":0,");
+    put_span(&mut out);
+    put(&mut out,b"},{\"kind\":{\"Return\":{\"value\":{\"Copy\":2}}},\"site\":1,");
+    put_span(&mut out);
+    put(&mut out,b"}],\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[");
+    put_local(&mut out,b"a",left);
+    put(&mut out,b",");
+    put_local(&mut out,b"b",right);
+    put(&mut out,b",");
+    put_local(&mut out,b"r",to);
+    put(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"op\"},\"params\":[{\"local\":0,\"mode\":\"Value\"},{\"local\":1,\"mode\":\"Value\"}],\"public\":false,\"requires\":[],\"ret\":");
+    put_type(&mut out,to);
+    put(&mut out,b",");
+    put_span(&mut out);
+    put(&mut out,b",\"test\":false}],\"lemmas\":[],\"package\":\"operators\",\"spec_fns\":[],\"types\":[]}");
+}
+
+// ---- Comparison --------------------------------------------------------------------
+
+// The size of an integer value of a machine type.
+fn size_of(x: &Exec, v: V) -> u128 {
+    if v.t & 31 == int_heap::INT {
+        if int_heap::is_negative(v) { return 18446744073709551616u128-(v.d as u128); }
+        return v.d as u128;
+    }
+    let at = (v.d as usize)+int_heap::HEAD;
+    (x.h.cells[at] as u128) | ((x.h.cells[at+1] as u128) << 64)
+}
+
+fn agrees(x: &Exec, p: &Image, returned: bool, to: usize, want: u8, number: &Exact) -> bool uses alloc {
+    if !returned {
+        if want < OVERFLOW || x.stop != int_state::FAULTED { return false; }
+        let mut found: Vec<u8> = vec_new();
+        int_run::put_fault(&x,&p,&mut found);
+        if want == OVERFLOW { return std::byte_index::compare(&found,b"main::op#s0.overflow.1") == 0; }
+        if want == DIV_ZERO { return std::byte_index::compare(&found,b"main::op#s0.div_zero.1") == 0; }
+        return std::byte_index::compare(&found,b"main::op#s0.shift.1") == 0;
+    }
+    let v = x.returned;
+    if want == TRUE || want == FALSE { return v.t & 31 == int_heap::BOOL && v.d == (if want == TRUE { 1u64 } else { 0u64 }); }
+    want == NUMBER && int_heap::is_int(v) && int_heap::int_type(v) == to as u64
+        && int_heap::is_negative(v) == number.negative && size_of(&x,v) == number.size
+}
+
+fn put_exact(out: &mut Vec<u8>, a: &Exact) uses alloc {
+    if a.negative { put(&mut out,b"-"); }
+    put(&mut out,b"0x");
+    int_heap::put_word(&mut out,(a.size >> 64) as u64);
+    put(&mut out,b":");
+    int_heap::put_word(&mut out,(a.size & 18446744073709551615) as u64);
+}
+
+fn compare(x: &mut Exec, p: &Image, op: usize, kind: usize, to: usize, a: &Exact, b: &Exact, t: &mut Tally) uses alloc, io {
+    let mut args: Vec<u64> = vec_new();
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    int_state::reset(&mut x);
+    let second = if op == SHIFT_LEFT || op == SHIFT_WRAP || op == SHIFT_RIGHT { core_ids::INTTY_U32 } else { kind as u64 };
+    let u = int_heap::from_magnitude(&mut x.h,kind as u64,a.negative,a.size);
+    let v = int_heap::from_magnitude(&mut x.h,second,b.negative,b.size);
+    let room = vec_try_reserve(&mut args,4);
+    assert room;
+    vec_push(&mut args,u.t);
+    vec_push(&mut args,u.d);
+    vec_push(&mut args,v.t);
+    vec_push(&mut args,v.d);
+    let frame = int_run::prepare(&mut x,&p,0,&args,&none,&mut message);
+    t.calls += 1;
+    let mut good = frame != 0;
+    if good {
+        let mut number = exact(false,0);
+        let want = model(op,kind,to,&a,&b,&mut number);
+        let returned = int_run::call(&mut x,&p,frame,true);
+        good = agrees(&x,&p,returned,to,want,&number);
+    }
+    int_heap::release(&mut x.h,u);
+    int_heap::release(&mut x.h,v);
+    if good { return; }
+    t.failed += 1;
+    if t.failed > 20 { return; }
+    put(&mut message,b"operator ");
+    if op < CAST { put_name(&mut message,op); } else { put(&mut message,b"cast"); }
+    put(&mut message,b" at ");
+    put_kind(&mut message,kind);
+    put(&mut message,b": ");
+    put_exact(&mut message,&a);
+    put(&mut message,b" ");
+    put_exact(&mut message,&b);
+    put(&mut message,b"\n");
+    print_bytes(&message);
+}
+
+// Operand k of a type: the ends, the middle and small numbers.
+const OPERANDS: usize = 20;
+fn operand(kind: usize, k: usize) -> Exact {
+    let top = limit(kind,false);
+    let low = limit(kind,true);
+    if k < 4 { return exact(false,k as u128); }
+    if k == 4 { return exact(false,7); }
+    if k == 5 { return exact(false,top); }
+    if k == 6 { return exact(false,top-1); }
+    if k == 7 { return exact(false,top/2); }
+    if k == 8 { return exact(false,top/2+1); }
+    if k == 9 { return exact(false,1u128 << (width(kind)/2)); }
+    if k == 10 { return exact(false,(1u128 << (width(kind)/2))-1); }
+    if k == 11 { return exact(false,top/4); }
+    if low == 0 { return exact(false,top/((k-8) as u128)); }
+    if k == 12 { return exact(true,1); }
+    if k == 13 { return exact(true,2); }
+    if k == 14 { return exact(true,low); }
+    if k == 15 { return exact(true,low-1); }
+    if k == 16 { return exact(true,low/2); }
+    if k == 17 { return exact(true,low/2+1); }
+    if k == 18 { return exact(true,3); }
+    exact(true,1u128 << (width(kind)/2))
+}
+
+fn distance(kind: usize, k: usize) -> u128 {
+    let n = width(kind) as u128;
+    if k == 0 { 0 } else if k == 1 { 1 } else if k == 2 { n/2 } else if k == 3 { n-2 } else if k == 4 { n-1 } else if k == 5 { n } else if k == 6 { n+1 } else { 4294967295 }
+}
+
+// Run one operation on all of its operands.
+fn sweep(s: &wire::Layout, op: usize, kind: usize, to: usize, every: bool, t: &mut Tally) -> Option<bool> uses alloc, io {
+    let shift = op == SHIFT_LEFT || op == SHIFT_WRAP || op == SHIFT_RIGHT;
+    let mut json: Vec<u8> = vec_new();
+    text(op,kind,if shift { 2 } else { kind },to,&mut json);
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&json)?;
+    let mut x = int_state::exec(&p);
+    let byte = every && width(kind) == 8;
+    let most = if byte { 256usize } else { OPERANDS };
+    let others = if op >= NEGATE { 1usize } else if shift { if byte { 21 } else { 8 } } else { most };
+    for i in 0usize..most {
+        let a = if byte { from_bits(kind,i as u128) } else { operand(kind,i) };
+        for j in 0usize..others {
+            if shift {
+                let b = exact(false,if byte && j < 13 { j as u128 } else if byte { distance(8,j-13) } else { distance(kind,j) });
+                compare(&mut x,&p,op,kind,to,&a,&b,&mut t);
+            } else {
+                let b = if byte { from_bits(kind,j as u128) } else { operand(kind,j) };
+                compare(&mut x,&p,op,kind,to,&a,&b,&mut t);
+            }
+        }
+    }
+    Some(true)
+}
+
+// All operators at the ends of every type, or at every pair of 8-bit values.
+pub fn check(s: &wire::Layout, every: bool, t: &mut Tally) -> bool uses alloc, io {
+    let mut good = true;
+    for kind in 0usize..KINDS {
+        if every && width(kind) != 8 { continue; }
+        for op in 0usize..CAST {
+            if op == NEGATE && !signed(kind) { continue; }
+            let to = if op >= EQUAL && op < NEGATE { KINDS } else { kind };
+            if !done(&s,op,kind,to,every,&mut t) { good = false; }
+        }
+        for to in 0usize..KINDS {
+            if !done(&s,CAST,kind,to,every,&mut t) || !done(&s,CAST_WRAP,kind,to,every,&mut t) { good = false; }
+        }
+    }
+    good
+}
+
+fn done(s: &wire::Layout, op: usize, kind: usize, to: usize, every: bool, t: &mut Tally) -> bool uses alloc, io {
+    match sweep(&s,op,kind,to,every,&mut t) { Some(b) => b, None => false, }
+}

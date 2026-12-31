@@ -1,0 +1,244 @@
+// The declarations of a program as the proof rules see them: fields of
+// records, constructors of enums, the guards of recursive records and the
+// signatures of spec functions. Names and carriers are the emitted ones.
+//
+// Each table maps the address of a carrier or a constant to a row in
+// `cells`. A row starts with its number of entries.
+use core_ids::ENUMDEF_SPAN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::LOCALDECL_TY;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_SPAN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use np_map::append;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use np_map::Table;
+use ob_render::FUEL;
+use ob_render::carrier_of;
+use ob_render::field_helper;
+use ob_render::has_payloads;
+use ob_render::is_bool;
+use ob_render::link_fields;
+use ob_render::links_of;
+use ob_render::payload_types;
+use ob_render::spec_fn_term;
+use ob_render::tag_helper;
+use ob_render::variant_term;
+use ob_term::APP;
+use ob_term::CTOR;
+use ob_term::NAMED_C;
+use ob_term::PROP_C;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk2;
+use ob_term::num;
+use ob_term::push;
+use ob_term::var;
+use ob_world::World;
+use ob_world::field_name;
+use ob_world::named;
+use ob_world::shape;
+
+pub struct Datatypes {
+    // Carrier: n, then a field name and a carrier for each field.
+    records: Table,
+    // Carrier of an enum without payloads: n, then the constructors.
+    enums: Table,
+    // Carrier of an enum with payloads: n, its tag function, then for each
+    // variant the constructor, its arity and the row of its projectors.
+    tagged: Table,
+    // The number of variants plus one under the tag function.
+    tags: Table,
+    // The predicate of a recursive record: 3, binder, carrier, body.
+    guards: Table,
+    // Spec function: n, the parameter carriers, then the result carrier.
+    signatures: Table,
+    pub cells: Vec<u64>,
+}
+
+fn start(d: &mut Datatypes, n: usize) -> u64 uses alloc {
+    if d.cells.len() == 0 { push(&mut d.cells,0); }
+    let at = d.cells.len() as u64;
+    push(&mut d.cells,n as u64);
+    at
+}
+
+fn add_record(w: &mut World, d: &mut Datatypes, id: u64, s: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,s,STRUCTDEF_SPAN);
+    let fields = get(&w.p,s,STRUCTDEF_FIELDS);
+    let n = len(&w.p,fields);
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let label = field_name(&mut w,id,i,span)?;
+        push(&mut xs,label);
+        let fielddef_ty = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
+        let ft = carrier_of(&mut w,fielddef_ty,span)?;
+        push(&mut xs,ft);
+    }
+    let c = named(&mut w,id,span)?;
+    let links = links_of(&mut w,id)?;
+    if links.count > 0 {
+        let b = binder(b"record",&mut w.t);
+        let x = var(b,&mut w.t);
+        let body = link_fields(&mut w,links,id,s,x,0,span,FUEL)?;
+        if np_map::get(&d.guards,links.name) != 0 { shape(&mut w,span,b"duplicate recursive record predicate"); return None; }
+        let at = start(&mut d,3);
+        push(&mut d.cells,b);
+        push(&mut d.cells,c);
+        push(&mut d.cells,body);
+        np_map::set(&mut d.guards,links.name,at);
+    }
+    let at = start(&mut d,n);
+    append(&mut d.cells,&xs);
+    np_map::set(&mut d.records,c,at);
+    Some(())
+}
+
+fn add_enum(w: &mut World, d: &mut Datatypes, id: u64, e: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,e,ENUMDEF_SPAN);
+    let n = len(&w.p,get(&w.p,e,ENUMDEF_VARIANTS));
+    let loaded = has_payloads(&mut w,id,span)?;
+    let mut xs: Vec<u64> = vec_new();
+    let c = named(&mut w,id,span)?;
+    if loaded {
+        let own = tag_helper(&mut w,id,span)?;
+        push(&mut xs,own);
+        for j in 0usize..n {
+            let ctor = variant_term(&mut w,id,j as u64,span)?;
+            push(&mut xs,ctor);
+            let types = payload_types(&mut w,id,j as u64,span)?;
+            let m = len(&w.p,types);
+            let mut fields: Vec<u64> = vec_new();
+            for k in 0usize..m {
+                let field = field_helper(&mut w,id,j as u64,k as u64,span)?;
+                push(&mut fields,field);
+            }
+            let row = start(&mut d,m);
+            append(&mut d.cells,&fields);
+            push(&mut xs,m as u64);
+            push(&mut xs,row);
+        }
+        np_map::set(&mut d.tags,own,(n as u64)+1);
+    } else {
+        for j in 0usize..n {
+            let ctor = variant_term(&mut w,id,j as u64,span)?;
+            push(&mut xs,ctor);
+        }
+    }
+    let at = start(&mut d,n);
+    append(&mut d.cells,&xs);
+    if loaded { np_map::set(&mut d.tagged,c,at); } else { np_map::set(&mut d.enums,c,at); }
+    Some(())
+}
+
+pub fn datatypes(w: &mut World) -> Option<Datatypes> uses alloc {
+    let mut d = Datatypes { records: np_map::new_table(), enums: np_map::new_table(), tagged: np_map::new_table(), tags: np_map::new_table(), guards: np_map::new_table(), signatures: np_map::new_table(), cells: vec_new() };
+    let types = get(&w.p,w.p.root,PROGRAM_TYPES);
+    for i in 0usize..len(&w.p,types) {
+        let def = item(&w.p,types,i);
+        let k = tag(&w.p,def);
+        if k == TYPEDEF_STRUCT { let inner = payload(&w.p,def); add_record(&mut w,&mut d,i as u64,inner)?; }
+        if k == TYPEDEF_ENUM { let inner_2 = payload(&w.p,def); add_enum(&mut w,&mut d,i as u64,inner_2)?; }
+    }
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let span = get(&w.p,f,SPECFN_SPAN);
+        let ps = get(&w.p,f,SPECFN_PARAMS);
+        let locals = get(&w.p,f,SPECFN_LOCALS);
+        let n = len(&w.p,ps);
+        let mut xs: Vec<u64> = vec_new();
+        for j in 0usize..n {
+            let p = item(&w.p,ps,j);
+            if p >= len(&w.p,locals) as u64 { shape(&mut w,span,b"missing spec parameter"); return None; }
+            let localdecl_ty = get(&w.p,item(&w.p,locals,p as usize),LOCALDECL_TY);
+            let param = carrier_of(&mut w,localdecl_ty,span)?;
+            push(&mut xs,param);
+        }
+        let ret = get(&w.p,f,SPECFN_RET);
+        let mut result_type = leaf(PROP_C,&mut w.t);
+        if !is_bool(&w,ret) { result_type = carrier_of(&mut w,ret,span)?; }
+        push(&mut xs,result_type);
+        let own = spec_fn_term(&mut w,i as u64,span)?;
+        let at = start(&mut d,n);
+        append(&mut d.cells,&xs);
+        np_map::set(&mut d.signatures,own,at);
+    }
+    Some(d)
+}
+
+// ---- Questions. A row is an address in `cells`, or 0. ------------------------------
+
+pub fn size(d: &Datatypes, row: u64) -> usize { if row == 0 { 0 } else { d.cells[row as usize] as usize } }
+pub fn at(d: &Datatypes, row: u64, i: usize) -> u64 { d.cells[(row as usize)+1+i] }
+
+pub fn record(d: &Datatypes, c: u64) -> u64 { np_map::get(&d.records,c) }
+pub fn variants(d: &Datatypes, c: u64) -> u64 { np_map::get(&d.enums,c) }
+pub fn recursive_guard(d: &Datatypes, helper: u64) -> u64 { np_map::get(&d.guards,helper) }
+pub fn signature(d: &Datatypes, f: u64) -> u64 { np_map::get(&d.signatures,f) }
+// The number of variants plus one, or 0 for another function.
+pub fn tag_variants(d: &Datatypes, helper: u64) -> u64 { np_map::get(&d.tags,helper) }
+pub fn enum_tag(d: &Datatypes, c: u64) -> u64 {
+    let row = np_map::get(&d.tagged,c);
+    if row == 0 { 0 } else { at(&d,row,0) }
+}
+
+// The position plus one of the constructor that `value` applies in full.
+pub fn constructor_tag(d: &Datatypes, c: u64, value: u64, t: &Terms) -> u64 {
+    let row = np_map::get(&d.tagged,c);
+    let mut head = value;
+    let mut arity = 0usize;
+    if kind(&t,value) == APP { head = arg(&t,value,0); arity = count(&t,value)-1; if arity == 0 { return 0; } }
+    if kind(&t,head) != CTOR { return 0; }
+    for i in 0usize..size(&d,row) {
+        if at(&d,row,1+3*i) == head && at(&d,row,2+3*i) == arity as u64 { return (i as u64)+1; }
+    }
+    0
+}
+
+// The row of the projectors of that constructor, in declaration order.
+pub fn constructor_fields(d: &Datatypes, c: u64, value: u64, t: &Terms) -> u64 {
+    let k = constructor_tag(&d,c,value,&t);
+    if k == 0 { 0 } else { at(&d,np_map::get(&d.tagged,c),3*(k as usize)) }
+}
+
+// Reduce the tag function or a projector of the active variant on an
+// explicit constructor. Other projectors stay, and the result is 0.
+pub fn constructor_observation(d: &Datatypes, helper: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut head = value;
+    if kind(&t,value) == APP { head = arg(&t,value,0); }
+    if kind(&t,head) != CTOR { return 0; }
+    let arg_part = arg(&t,head,0);
+    let arg_part_2 = arg(&t,head,1);
+    let c = mk2(NAMED_C,arg_part,arg_part_2,&mut t);
+    let k = constructor_tag(&d,c,value,&t);
+    if k == 0 { return 0; }
+    let row = np_map::get(&d.tagged,c);
+    if helper == at(&d,row,0) { return num(k-1,&mut t); }
+    let fields = at(&d,row,3*(k as usize));
+    for i in 0usize..size(&d,fields) { if at(&d,fields,i) == helper { return arg(&t,value,i+1); } }
+    0
+}
+
+// The carrier of a field, or 0.
+pub fn field_carrier(d: &Datatypes, c: u64, field: u64) -> u64 {
+    let row = record(&d,c);
+    for i in 0usize..size(&d,row) { if at(&d,row,2*i) == field { return at(&d,row,2*i+1); } }
+    0
+}

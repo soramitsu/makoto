@@ -4,6 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
     echo "usage: $0 [--release] [--coverage REPORT | --coverage-only REPORT] [--kamotsu COMPILER] [--traces FILE]"
+    echo '--release selects optimized Rust libraries for the element layout observers.'
 }
 invalid() { usage >&2; exit 2; }
 report=
@@ -42,7 +43,7 @@ if [[ -z ${LINKED_TEXT:-} ]]; then
     build linked_text
     export LINKED_TEXT="$work/linked_text/target/debug/linked_text"
 fi
-bash "$here/linked_text/observe.sh" "$work" $release > "$work/checked"
+bash "$here/linked_text/observe.sh" "$work" > "$work/checked"
 cmp "$work/Defs.lean" "$work/checked"
 if [[ $report ]]; then
     bash "$here/linked_coverage/check.sh" kvstore "$work" "$compiler" "$report"
@@ -112,4 +113,4 @@ fi
     done
 )
 if [[ $traces ]]; then (set -C; cat "$work/projected" > "$traces"); fi
-echo "Checked native admission of the three store folds, refusal of four source mutations, identical one-worker and twelve-worker emission, production replay descent, weak and inverse controls, the original termination goal and twelve history helper obligations, the emitted replay_one and rollback_insert/delete statements, restoration at every key, conditional origin preservation, incorrect saved values, both table search lemmas, both try_get_clone return sites, all 42 goals of nine collection examples, eight table update lemma conclusions, all 95 HashMap operation goals including the ten return goals, 49 map and sequence obligations from 21 helpers, and all 340 obligations of module kvstore, including all 23 undo obligations and all 71 goals of its 13 examples. Checked all 74 caller obligations in main, including 24 for undo."
+echo "Checked native admission of the three store folds, refusal of four source mutations, production replay descent, weak and inverse controls, the original termination goal and twelve history helper obligations, the emitted replay_one and rollback_insert/delete statements, restoration at every key, conditional origin preservation, incorrect saved values, both table search lemmas, both try_get_clone return sites, all 42 goals of nine collection examples, eight table update lemma conclusions, all 95 HashMap operation goals including the ten return goals, 49 map and sequence obligations from 21 helpers, and all 340 obligations of module kvstore, including all 23 undo obligations and all 71 goals of its 13 examples. Checked all 74 caller obligations in main, including 24 for undo."

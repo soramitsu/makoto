@@ -1,0 +1,322 @@
+; The successful plain run includes the marker scan, branch on the
+; current stop, per-command count updates and the final zero tests.
+; The segment and current slice bound are kept in the loop state.
+; A continued segment can use even an arbitrary new bound and slot.
+; OuNever proves this branch unreachable in plain mode.
+(type OuState (-> BiI BiI MjSlot BiI BiI PoLog BiI PlTable BiI MsState KsTable MdNames Prop))
+(def OuLast (-> BiI MjSlot Prop)
+  (fn k BiI count MjSlot
+    (count (PyLast k BiZ) (PyLast k (BiS BiZ)) (PyLast k (BiS (BiS BiZ))))))
+(def OuAdvance (-> ByteStream MjSlot OuState Prop)
+  (fn s ByteStream count MjSlot P OuState
+    (Pi k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+        u BiI A PlTable size BiI S MsState T KsTable N MdNames j BiI next BiI phase MjSlot
+      (-> (P k z slot p c Q u A size S T N)
+          (BlSkip s z u j) (PyBreak j z) (Not (OuLast k count))
+          (P (PyAdvanceSegment k) next phase p c Q (PyAdvanceCursor j) A size S T N)))))
+
+; PyRaw and PoRaw include the outer trivia scan and non-end branch.
+; The latter is one command, with no initial or final request log.
+(def OuDefine (-> ByteStream MsDecode PyCodec PaNode OuState Prop)
+  (fn s ByteStream d MsDecode atom PyCodec node PaNode P OuState
+    (Pi k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+        u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI e BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames t MsState
+      (-> (P k z slot p c Q u A size S T N)
+          (PyRaw s z atom (PnArenaCall node) PyDef u v A size S C used w n b e a x U V)
+          (PyType (KsLookup T) d a U V) (MdCall (KsLookup T) d x a w t)
+          (PyRoute False slot (BiLt c c))
+          (P k z slot p c Q v (PyInstall C used s b e x False) (PyNext used) t
+            (KsInsert T (d w x) (d w a)) (MdNew N n x False))))))
+(def OuSeal (-> ByteStream MsDecode PyCodec PaNode OuState Prop)
+  (fn s ByteStream d MsDecode atom PyCodec node PaNode P OuState
+    (Pi k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+        u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI e BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames t MsState ty KT
+        id MsWord opaque MsWord out MsState
+      (-> (P k z slot p c Q u A size S T N)
+          (PyRaw s z atom (PnArenaCall node) PySeal u v A size S C used w n b e a x U V)
+          (PyProbe (KsLookup T) d a U V (PyZero ty)) (MdCall (KsLookup T) d x a w t)
+          (node (BiS Pk11) id a t opaque out) (McFresh t out opaque)
+          (PyRoute False slot (BiLt c c))
+          (P k z slot (BiS p) c Q v (PyInstall C used s b e (PyValue x opaque) MdTrue) (PyNext used) out
+            (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue))))))
+(def OuCheck (-> ByteStream MsDecode PyCodec PaNode OuState Prop)
+  (fn s ByteStream d MsDecode atom PyCodec node PaNode P OuState
+    (Pi k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+        u BiI A PlTable size BiI S MsState T KsTable N MdNames
+        v BiI C PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+      (-> (P k z slot p c Q u A size S T N)
+          (PoRaw s z d (atom S) (PnArenaCall node) T u A size S v C used t n role x a w)
+          (PyRoute False slot (BiLt c (BiS c)))
+          (P k z slot p (BiS c) (PoAdd Q T N u A size S v C used t n role x a w)
+            v C used t T N)))))
+(def OuWhile (-> ByteStream MsDecode PyCodec PaNode MjSlot BiI PlTable MsState KsTable
+                 PlTable BiI MsState KsTable MdNames BiI BiI PoLog Prop)
+  (fn s ByteStream d MsDecode atom PyCodec node PaNode count MjSlot low BiI
+      A PlTable S MsState first KsTable B PlTable used BiI U MsState T KsTable N MdNames
+      p BiI c BiI Q PoLog
+    (Pi P OuState (-> (P PySegment low MjLibrary BiZ BiZ PoEmpty PyCursor A PyUsed S first MdEmpty)
+        (OuAdvance s count P) (OuDefine s d atom node P) (OuSeal s d atom node P) (OuCheck s d atom node P)
+      (Pi g Prop (-> (Pi k BiI z BiI slot MjSlot u BiI j BiI
+        (-> (P k z slot p c Q u B used U T N)
+            (BlSkip s z u j) (PyBreak j z) (OuLast k count)
+            (PyExit False (BiNe p BiZ) (BiNe c BiZ)) g)) g))))))
+(def OuRun (-> MsDecode RwMemory RwKey RwFlag RwAddr ByteStream BiI MsState KsTable
+               PlTable BiI MsState KsTable MdNames BiI BiI PoLog Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream len BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+    (Pi g Prop (-> (Pi A PlTable count MjSlot l BiI r BiI
+      (-> (PyDispatch False s len count l r)
+          (OuWhile s d (PtCompact d m key flag word) (PnArena d m key flag word)
+            count l A S first B used U T N p c Q) g)) g))))
+
+; Reconstruct exactly one request by instantiating the raw step at
+; the empty local log. Its real check count is updated separately.
+(thm OuAsk
+  (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI C PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState
+    (-> (PoRaw s z d (atom S) (PnArenaCall node) T u A size S v C used t n role x a w)
+        (PoAsk s z d atom node T u A size S v C used t n role x a w)))
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI C PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState
+      raw (PoRaw s z d (atom S) (PnArenaCall node) T u A size S v C used t n role x a w)
+      P PtState init (P u A size S BiZ MtNil) step (PtRequest s z d (atom S) (PnArenaCall node) T P)
+    (raw (P v C used t (BiS BiZ) (MtAdd MtNil BiZ n role d x a w t))
+      (fn h BiI b BiI e BiI j BiI U MsState bit Prop ty KT V PlStack
+          header (PqReadHeader s z u h b e n) fresh (Not (PkSmallBuiltin n))
+          rows (PlRows A size V) hit (PlGlobal V s (PfStart h b) (PfEnd b e) x role bit MdTrue)
+          call (PtCall s z PlSmallBind PkSmallBuiltin (atom S) (PnArenaCall node)
+                  PfDepth PfMode e j A size S a C used U)
+          probe (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+          close (BlAccept s z j PfClose v) body (MdCall (KsLookup T) d x a w t)
+        (step u h b e j v A size S C used U BiZ MtNil n role x a w t bit ty V
+          init header fresh rows hit call probe flag close body)))))
+
+; Only actual successor counts give positive flags. The proof flag
+; is unchanged at a definition or check. The check flag is unchanged
+; by either kind of declaration.
+(def OuFlag (-> BiI Prop Prop) (fn n BiI bit Prop (Iff (BiNe n BiZ) bit)))
+(thm OuZero
+  (OuFlag BiZ False)
+  (fn g Prop give (-> (-> (BiNe BiZ BiZ) False) (-> False (BiNe BiZ BiZ)) g)
+    (give (fn neq (BiNe BiZ BiZ) (neq (BiRefl BiZ)))
+          (fn f False (f (BiNe BiZ BiZ))))))
+(thm OuPositive
+  (-> BiSep (Pi n BiI (OuFlag (BiS n) MdTrue)))
+  (fn sep BiSep n BiI
+    (pair (-> (BiNe (BiS n) BiZ) MdTrue) (-> MdTrue (BiNe (BiS n) BiZ))
+      (fn pos (BiNe (BiS n) BiZ) f False f) (fn yes MdTrue (sep n)))))
+(def OuHold (-> ByteStream BiI MsDecode PyCodec PaNode PlTable MsState KsTable OuState)
+  (fn s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      k BiI z BiI slot MjSlot p BiI c BiI Q PoLog u BiI A PlTable size BiI S MsState T KsTable N MdNames
+    (Pi g Prop (-> (Pi q Prop checked Prop
+      (-> (PyLast k BiZ) (BiEq z (PyStop len)) (BiNat p) (BiNat c)
+          (OuFlag p q) (OuFlag c checked)
+          (PoLoop s z d atom node I D first checked Q u A size S T N q) g)) g))))
+(thm OuStart
+  (Pi s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+    (OuHold s len d atom node I D first PySegment (PyStop len) MjLibrary BiZ BiZ PoEmpty
+      PyCursor I PyUsed D first MdEmpty))
+  (fn s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      g Prop give (Pi q Prop checked Prop
+        (-> (PyLast PySegment BiZ) (BiEq (PyStop len) (PyStop len)) (BiNat BiZ) (BiNat BiZ)
+            (OuFlag BiZ q) (OuFlag BiZ checked)
+            (PoLoop s (PyStop len) d atom node I D first checked PoEmpty PyCursor I PyUsed D first MdEmpty q) g))
+    (give PyProofs PyChecks (BiRefl BiZ) (BiRefl len) (BiSelf BiZ) (BiSelf BiZ) OuZero OuZero
+      (fn P PoState init (P PyChecks PoEmpty PyCursor I PyUsed D first MdEmpty PyProofs)
+          route (Pi grew Prop (PyRoute False MjLibrary grew))
+          define (Pi bit Prop L PoLog (PyDefine s len d atom node (P bit L)))
+          seal (Pi bit Prop L PoLog (PyTheorem s len d atom node (P bit L)))
+          check (PoQuery s len d atom node P) init))))
+(thm OuNever
+  (Pi s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+    (OuAdvance s MjLibrary (OuHold s len d atom node I D first)))
+  (fn s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+      u BiI A PlTable size BiI S MsState T KsTable N MdNames j BiI next BiI phase MjSlot
+      prev (OuHold s len d atom node I D first k z slot p c Q u A size S T N)
+      skip (BlSkip s z u j) eq (PyBreak j z) more (Not (OuLast k MjLibrary))
+    (let goal (OuHold s len d atom node I D first
+                (PyAdvanceSegment k) next phase p c Q (PyAdvanceCursor j) A size S T N)
+      (prev goal
+        (fn q Prop checked Prop last (PyLast k BiZ) stop (BiEq z (PyStop len)) np (BiNat p) nc (BiNat c)
+            fp (OuFlag p q) fc (OuFlag c checked) old (PoLoop s z d atom node I D first checked Q u A size S T N q)
+          (more last goal))))))
+(thm OuDefineStep
+  (-> BiSep (Pi s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+    (OuDefine s d atom node (OuHold s len d atom node I D first))))
+  (fn sep BiSep s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+      u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI e BiI
+      a MsWord x MsWord U MsState V MsState T KsTable N MdNames t MsState
+      prev (OuHold s len d atom node I D first k z slot p c Q u A size S T N)
+      raw (PyRaw s z atom (PnArenaCall node) PyDef u v A size S C used w n b e a x U V)
+      sort (PyType (KsLookup T) d a U V) body (MdCall (KsLookup T) d x a w t)
+      gate (PyRoute False slot (BiLt c c))
+      g Prop give (Pi post Prop seen Prop
+        (-> (PyLast k BiZ) (BiEq z (PyStop len)) (BiNat p) (BiNat c)
+            (OuFlag p post) (OuFlag c seen)
+            (PoLoop s z d atom node I D first seen Q
+                v (PyInstall C used s b e x False) (PyNext used) t
+            (KsInsert T (d w x) (d w a)) (MdNew N n x False) post) g))
+    (prev g
+      (fn q Prop checked Prop last (PyLast k BiZ) stop (BiEq z (PyStop len)) np (BiNat p) nc (BiNat c)
+          fp (OuFlag p q) fc (OuFlag c checked) old (PoLoop s z d atom node I D first checked Q u A size S T N q)
+        (give q checked last stop np nc fp fc
+          (fn P PoState init (P PyChecks PoEmpty PyCursor I PyUsed D first MdEmpty PyProofs)
+              route (Pi grew Prop (PyRoute False MjLibrary grew))
+              define (Pi bit Prop L PoLog (PyDefine s z d atom node (P bit L)))
+              seal (Pi bit Prop L PoLog (PyTheorem s z d atom node (P bit L)))
+              check (PoQuery s z d atom node P)
+            (define checked Q u v A size S C used w n b e a x U V T N q t
+                  (old P init route define seal check) raw sort body)))))))
+(thm OuSealStep
+  (-> BiSep (Pi s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+    (OuSeal s d atom node (OuHold s len d atom node I D first))))
+  (fn sep BiSep s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+      u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI e BiI
+      a MsWord x MsWord U MsState V MsState T KsTable N MdNames t MsState ty KT id MsWord opaque MsWord out MsState
+      prev (OuHold s len d atom node I D first k z slot p c Q u A size S T N)
+      raw (PyRaw s z atom (PnArenaCall node) PySeal u v A size S C used w n b e a x U V)
+      sort (PyProbe (KsLookup T) d a U V (PyZero ty)) body (MdCall (KsLookup T) d x a w t)
+      save (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+      gate (PyRoute False slot (BiLt c c))
+      g Prop give (Pi post Prop seen Prop
+        (-> (PyLast k BiZ) (BiEq z (PyStop len)) (BiNat (BiS p)) (BiNat c)
+            (OuFlag (BiS p) post) (OuFlag c seen)
+            (PoLoop s z d atom node I D first seen Q
+                v (PyInstall C used s b e (PyValue x opaque) MdTrue) (PyNext used) out
+            (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue) post) g))
+    (prev g
+      (fn q Prop checked Prop last (PyLast k BiZ) stop (BiEq z (PyStop len)) np (BiNat p) nc (BiNat c)
+          fp (OuFlag p q) fc (OuFlag c checked) old (PoLoop s z d atom node I D first checked Q u A size S T N q)
+        (give MdTrue checked last stop (BiNext BiZ p np) nc (OuPositive sep p) fc
+          (fn P PoState init (P PyChecks PoEmpty PyCursor I PyUsed D first MdEmpty PyProofs)
+              route (Pi grew Prop (PyRoute False MjLibrary grew))
+              define (Pi bit Prop L PoLog (PyDefine s z d atom node (P bit L)))
+              seal (Pi bit Prop L PoLog (PyTheorem s z d atom node (P bit L)))
+              check (PoQuery s z d atom node P)
+            (seal checked Q u v A size S C used w n b e a x U V T N q t ty id opaque out
+                  (old P init route define seal check) raw sort body save fresh)))))))
+(thm OuCheckStep
+  (-> BiSep (Pi s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+    (OuCheck s d atom node (OuHold s len d atom node I D first))))
+  (fn sep BiSep s ByteStream len BiI d MsDecode atom PyCodec node PaNode I PlTable D MsState first KsTable
+      k BiI z BiI slot MjSlot p BiI c BiI Q PoLog
+      u BiI A PlTable size BiI S MsState T KsTable N MdNames
+      v BiI C PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+      prev (OuHold s len d atom node I D first k z slot p c Q u A size S T N)
+      raw (PoRaw s z d (atom S) (PnArenaCall node) T u A size S v C used t n role x a w)
+      gate (PyRoute False slot (BiLt c (BiS c)))
+      g Prop give (Pi post Prop seen Prop
+        (-> (PyLast k BiZ) (BiEq z (PyStop len)) (BiNat p) (BiNat (BiS c))
+            (OuFlag p post) (OuFlag (BiS c) seen)
+            (PoLoop s z d atom node I D first seen (PoAdd Q T N u A size S v C used t n role x a w)
+                v C used t T N post) g))
+    (prev g
+      (fn q Prop checked Prop last (PyLast k BiZ) stop (BiEq z (PyStop len)) np (BiNat p) nc (BiNat c)
+          fp (OuFlag p q) fc (OuFlag c checked) old (PoLoop s z d atom node I D first checked Q u A size S T N q)
+        (give q MdTrue last stop np (BiNext BiZ c nc) fp (OuPositive sep c)
+          (fn P PoState init (P PyChecks PoEmpty PyCursor I PyUsed D first MdEmpty PyProofs)
+              route (Pi grew Prop (PyRoute False MjLibrary grew))
+              define (Pi bit Prop L PoLog (PyDefine s z d atom node (P bit L)))
+              seal (Pi bit Prop L PoLog (PyTheorem s z d atom node (P bit L)))
+              check (PoQuery s z d atom node P)
+            (check checked Q T N q u A size S v C used t n role x a w
+                  (old P init route define seal check)
+                  (OuAsk s z d atom node T u A size S v C used t n role x a w raw))))))))
+
+; The marker scan fixes the initial bound to len and the segment count
+; to zero. Hold proves agreement of each count with its boolean flag.
+; At the exit the skip reaches that original bound.
+(thm OuMeasured
+  (-> BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream len BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+    (-> (OuRun d m key flag word s len S first B used U T N p c Q)
+        (And (BiNat p) (And (BiNat c) (And (BiNe p BiZ) (PoRun d m key flag word s len S first B used U T N Q)))))))
+  (fn sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream len BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+      run (OuRun d m key flag word s len S first B used U T N p c Q)
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+    (let good (PoRun d m key flag word s len S first B used U T N Q)
+    (let goal (And (BiNat p) (And (BiNat c) (And (BiNe p BiZ) good)))
+      (run goal (fn I PlTable count MjSlot l BiI r BiI
+          scan (PyDispatch False s len count l r)
+          loop (OuWhile s d atom node count l I S first B used U T N p c Q)
+        (let shape (fn slot MjSlot leftEnd BiI rightEnd BiI
+          (OuWhile s d atom node slot leftEnd I S first B used U T N p c Q))
+        (let fixed (PyPlainStops s len count l r scan
+          (fn slot MjSlot leftEnd BiI rightEnd BiI
+            (-> (shape slot leftEnd rightEnd) (shape MjLibrary len len)))
+          (fn x (shape MjLibrary len len) x) loop)
+        (let keep (OuHold s len d atom node I S first)
+          (fixed keep (OuStart s len d atom node I S first)
+            (OuNever s len d atom node I S first)
+            (OuDefineStep sep s len d atom node I S first)
+            (OuSealStep sep s len d atom node I S first)
+            (OuCheckStep sep s len d atom node I S first)
+            goal (fn k BiI z BiI slot MjSlot u BiI j BiI
+                prior (keep k z slot p c Q u B used U T N)
+                skip (BlSkip s z u j) eq (PyBreak j z) last (OuLast k MjLibrary)
+                exit (PyExit False (BiNe p BiZ) (BiNe c BiZ))
+              (prior goal (fn q Prop checked Prop final (PyLast k BiZ) stop (BiEq z (PyStop len))
+                  np (BiNat p) nc (BiNat c) fp (OuFlag p q) fc (OuFlag c checked)
+                  old (PoLoop s z d atom node I S first checked Q u B used U T N q)
+                (let nz (PyExitPlain (BiNe p BiZ) (BiNe c BiZ) exit)
+                (let end (PyStopPlain s len u j (stop (fn a BiI (BlSkip s a u j)) skip)
+                           (stop (PyBreak j) eq))
+                  (pair (BiNat p) (And (BiNat c) (And (BiNe p BiZ) good)) np
+                    (pair (BiNat c) (And (BiNe p BiZ) good) nc
+                      (pair (BiNe p BiZ) good nz
+                        (fn g Prop give (Pi A PlTable checks Prop cursor BiI flagp Prop
+                          (-> (PyPlain s len)
+                              (PoLoop s (PyStop len) d atom node A S first checks Q cursor B used U T N flagp)
+                              (BdStop s (PyStop len) cursor) (PyExit False flagp checks) g))
+                          (give I checked u q
+                            (fn a Prop out (Pi total MjSlot b BiI e BiI
+                                (-> (PyDispatch False s len total b e) a)) (out count l r scan))
+                            (stop (fn bound BiI (PoLoop s bound d atom node I S first checked Q u B used U T N q)) old)
+                            (left (BdStop s len u) (PyLast PySegment BiZ) end)
+                            (pair q (-> False checked) (mp (BiNe p BiZ) q fp nz)
+                              (fn f False (mp (BiNe c BiZ) checked fc
+                                (right (BiNe p BiZ) (-> False (BiNe c BiZ)) exit f))))))))))))))))))))))))))
+(thm OuProject
+  (-> BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream len BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+    (-> (OuRun d m key flag word s len S first B used U T N p c Q)
+        (PoRun d m key flag word s len S first B used U T N Q))))
+  (fn sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream len BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+      run (OuRun d m key flag word s len S first B used U T N p c Q)
+    (let good (PoRun d m key flag word s len S first B used U T N Q)
+      (right (BiNe p BiZ) good
+        (right (BiNat c) (And (BiNe p BiZ) good)
+          (right (BiNat p) (And (BiNat c) (And (BiNe p BiZ) good))
+            (OuMeasured sep d m key flag word s len S first B used U T N p c Q run)))))))
+
+(thm OuSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI
+        S MsState B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+      (-> (RwZero flag) (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+          (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+          (PzIndices key word) (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+          (PvCompactCode key word) (PnReach d S)
+          (OuRun d m key flag word s z S (MbSmall (KsType h)) B used U T N p c Q)
+          (And (MrValid h T) (And (PoInstalled (MbSmall (KsType h)) T N)
+                (And (PoPublished h T N) (Q (PoValid h s z d))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream z BiI S MsState B PlTable used BiI U MsState T KsTable N MdNames p BiI c BiI Q PoLog
+      zero (RwZero flag) pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      codes (PvCompactCode key word) init (PnReach d S)
+      run (OuRun d m key flag word s z S (MbSmall (KsType h)) B used U T N p c Q)
+    (PoPlainSound th inf inj sep keys h rank bound d m key flag word s z S B used U T N Q
+      zero pi lam bind app indices dictionary codes init
+      (OuProject sep d m key flag word s z S (MbSmall (KsType h)) B used U T N p c Q run))))

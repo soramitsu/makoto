@@ -13,7 +13,7 @@ from report import inventory
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built controllers.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with controllers.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -22,7 +22,7 @@ def main():
     run_comparisons("controllers", args.driver, source / name, tree, b"", {
         "account_id::ed25519_key": 84, "account_id::ed25519_key_at": 32,
         "account_id::secp256k1_key": 18, "account_id::sm2_key": 28, "ctr32_be::block_at": 144,
-    })
+    }, cases=(2, 10))
 
 
 if __name__ == "__main__":

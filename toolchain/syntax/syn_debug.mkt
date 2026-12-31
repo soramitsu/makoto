@@ -1,0 +1,1183 @@
+// Prints a tree as an S-expression, for tests and debugging.
+//
+// A node is `(head child ...)` or an atom. With `spans`, each head and atom of
+// a node ends in `@lo..hi`. A fact of layout alone, like the comma after a
+// match arm, is not printed, so two texts that differ only in layout print
+// alike without spans. The notation, by example:
+//
+//   (fn f (params (param x u8)) (ret u8) (clauses (requires (spec e))) (body b))
+//   (let x (: T) e)  (= place e)  (expr e)  (while c (clauses ...) (block ...))
+//   (call f a (& b) (&mut c))  (+ a b)  (chain a < b <= c)  (as e T)
+//   (if c (block ...) (else ...))  (match e (arm pat body) ...)
+//   (forall (binders (x T) (i in lo hi)) body)
+//
+// The text of a doc comment is quoted. Control characters are escaped in it,
+// and other characters stand for themselves.
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+use syn_codes::put;
+
+// The width of a line of the indented form, in bytes.
+const WIDTH: usize = 100;
+
+const OPEN: usize = 0;
+const CLOSE: usize = 1;
+const ATOM: usize = 2;
+
+// The expression in the order of its text. Two cells an entry: what it is, and
+// the number of children of an OPEN or the packed range in `bytes` of an ATOM.
+struct Out { cells: Vec<usize>, bytes: Vec<u8>, open: Vec<usize>, spans: bool }
+
+fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+fn put_number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut unit = 1usize;
+    while value / unit > 9 { unit *= 10; }
+    while unit > 0 {
+        let room = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, (48 + value / unit % 10) as u8);
+        unit /= 10;
+    }
+}
+
+fn entry(o: &mut Out, what: usize, value: usize) uses alloc {
+    let depth = o.open.len();
+    if depth > 0 && what != CLOSE {
+        let parent = o.open[depth - 1];
+        o.cells[parent + 1] += 1;
+    }
+    cell(&mut o.cells, what);
+    cell(&mut o.cells, value);
+}
+
+fn open(o: &mut Out) uses alloc {
+    let at = o.cells.len();
+    entry(&mut o, OPEN, 0);
+    cell(&mut o.open, at);
+}
+
+fn close(o: &mut Out) uses alloc {
+    let last = o.open.len() - 1;
+    let _ = vec_remove(&mut o.open, last);
+    entry(&mut o, CLOSE, 0);
+}
+
+// The bytes from `from` on become an atom.
+fn done(o: &mut Out, from: usize) uses alloc {
+    let to = o.bytes.len();
+    entry(&mut o, ATOM, from | to << 32);
+}
+
+// The same for a head or atom over the packed range `at` of the source.
+fn placed(o: &mut Out, from: usize, at: usize) uses alloc {
+    if o.spans {
+        put(&mut o.bytes, b"@");
+        put_number(&mut o.bytes, at & 4294967295);
+        put(&mut o.bytes, b"..");
+        put_number(&mut o.bytes, at >> 32);
+    }
+    done(&mut o, from);
+}
+
+fn plain(o: &mut Out, text: &[u8]) uses alloc {
+    let from = o.bytes.len();
+    put(&mut o.bytes, &text);
+    done(&mut o, from);
+}
+
+// `text` over the span of node n.
+fn head(o: &mut Out, a: &Ast, n: usize, text: &[u8]) uses alloc {
+    let from = o.bytes.len();
+    put(&mut o.bytes, &text);
+    placed(&mut o, from, get(&a, n, 1));
+}
+
+// `(text`, with the head over the span of node n.
+fn list(o: &mut Out, a: &Ast, n: usize, text: &[u8]) uses alloc {
+    open(&mut o);
+    head(&mut o, &a, n, &text);
+}
+
+fn bare_list(o: &mut Out, text: &[u8]) uses alloc {
+    open(&mut o);
+    plain(&mut o, &text);
+}
+
+// The source under node n, over its span.
+fn literal(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    head(&mut o, &a, n, &src[syn_ast::lo(&a, n)..syn_ast::hi(&a, n)]);
+}
+
+// The name `ident` over the span of node n.
+fn named(o: &mut Out, a: &Ast, n: usize, ident: usize) uses alloc {
+    head(&mut o, &a, n, &a.texts[syn_ast::name(&a, ident)]);
+}
+
+fn ident(o: &mut Out, a: &Ast, n: usize) uses alloc {
+    named(&mut o, &a, n, n);
+}
+
+fn token(o: &mut Out, a: &Ast, at: usize, k: usize) uses alloc {
+    let from = o.bytes.len();
+    if syn_lex::is_keyword(k) { put(&mut o.bytes, &a.texts[k - syn_lex::KEYWORD]); }
+    else { syn_lex::spell(&mut o.bytes, k); }
+    placed(&mut o, from, at);
+}
+
+// Two names joined by `::` over the span of node n.
+fn joined(o: &mut Out, a: &Ast, n: usize, first: usize, second: usize) uses alloc {
+    let from = o.bytes.len();
+    put(&mut o.bytes, &a.texts[syn_ast::name(&a, first)]);
+    put(&mut o.bytes, b"::");
+    put(&mut o.bytes, &a.texts[syn_ast::name(&a, second)]);
+    placed(&mut o, from, get(&a, n, 1));
+}
+
+fn path(o: &mut Out, a: &Ast, n: usize) uses alloc {
+    let prefix = get(&a, n, syn_ast::PATH_PREFIX);
+    let name = get(&a, n, syn_ast::PATH_NAME);
+    if prefix == 0 { named(&mut o, &a, n, name); } else { joined(&mut o, &a, n, prefix, name); }
+}
+
+// ---- Items -----------------------------------------------------------------
+
+fn put_escaped(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    put(&mut out, b"\"");
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = text[i];
+        if c == 34 { put(&mut out, b"\\\""); }
+        else if c == 92 { put(&mut out, b"\\\\"); }
+        else if c == 9 { put(&mut out, b"\\t"); }
+        else if c == 13 { put(&mut out, b"\\r"); }
+        else if c == 0 { put(&mut out, b"\\0"); }
+        else if c < 32 || c == 127 {
+            put(&mut out, b"\\u{");
+            if c > 15 {
+                let high = [48u8 + c / 16];
+                put(&mut out, &high);
+            }
+            let low = c % 16;
+            let digit = if low < 10 { 48 + low } else { 87 + low };
+            let shown = [digit];
+            put(&mut out, &shown);
+            put(&mut out, b"}");
+        } else {
+            put(&mut out, &text[i..i + 1]);
+        }
+        i += 1;
+    }
+    put(&mut out, b"\"");
+}
+
+fn item_node(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"item");
+    let doc = get(&a, n, syn_ast::ITEM_DOC);
+    if doc > 0 {
+        list(&mut o, &a, doc, b"doc");
+        let lines = get(&a, doc, syn_ast::DOC_LINES);
+        for i in 0usize..len(&a, lines) {
+            let line = item(&a, lines, i);
+            let from = o.bytes.len();
+            put_escaped(&mut o.bytes, &src[syn_ast::lo(&a, line)..syn_ast::hi(&a, line)]);
+            done(&mut o, from);
+        }
+        close(&mut o);
+    }
+    let attrs = get(&a, n, syn_ast::ITEM_ATTRS);
+    for i in 0usize..len(&a, attrs) {
+        let attr = item(&a, attrs, i);
+        list(&mut o, &a, attr, b"attr");
+        ident(&mut o, &a, get(&a, attr, syn_ast::ATTR_NAME));
+        idents(&mut o, &a, get(&a, attr, syn_ast::ATTR_ARGS));
+        close(&mut o);
+    }
+    let shown = get(&a, n, syn_ast::ITEM_PUB);
+    if shown > 0 { head(&mut o, &a, shown, b"pub"); }
+    if kind(&a, n) == syn_ast::SPEC_FN_ITEM {
+        list(&mut o, &a, n, b"spec-fn");
+    } else {
+        let mut word: Vec<u8> = vec_new();
+        syn_check::keyword(&mut word, kind(&a, n));
+        list(&mut o, &a, n, &word);
+    }
+    item_fields(&mut o, &a, &src, n);
+    close(&mut o);
+    close(&mut o);
+}
+
+fn idents(o: &mut Out, a: &Ast, names: usize) uses alloc {
+    for i in 0usize..len(&a, names) { ident(&mut o, &a, item(&a, names, i)); }
+}
+
+fn types(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) { type_node(&mut o, &a, &src, item(&a, all, i)); }
+}
+
+fn expressions(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) { expression(&mut o, &a, &src, item(&a, all, i)); }
+}
+
+fn patterns(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) { pattern(&mut o, &a, &src, item(&a, all, i)); }
+}
+
+fn generics(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    if n == 0 { return; }
+    list(&mut o, &a, n, b"generics");
+    let all = get(&a, n, syn_ast::GENERICS_PARAMS);
+    for i in 0usize..len(&a, all) {
+        let param = item(&a, all, i);
+        let name = get(&a, param, syn_ast::TYPE_PARAM_NAME);
+        if kind(&a, param) == syn_ast::CONST_PARAM {
+            list(&mut o, &a, param, b"const");
+            ident(&mut o, &a, name);
+        } else {
+            open(&mut o);
+            ident(&mut o, &a, name);
+            bounds(&mut o, &a, &src, get(&a, param, syn_ast::TYPE_PARAM_BOUNDS));
+        }
+        close(&mut o);
+    }
+    close(&mut o);
+}
+
+fn bounds(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    if all == 0 { return; }
+    bare_list(&mut o, b"bounds");
+    for i in 0usize..len(&a, all) {
+        let b = item(&a, all, i);
+        if kind(&a, b) == syn_ast::TRAIT_REF {
+            trait_ref(&mut o, &a, &src, b);
+        } else {
+            let which = get(&a, b, syn_ast::FN_BOUND_TRAIT);
+            if which == syn_ast::CLOSURE_FN { list(&mut o, &a, b, b"Fn"); }
+            else if which == syn_ast::CLOSURE_FN_MUT { list(&mut o, &a, b, b"FnMut"); }
+            else { list(&mut o, &a, b, b"FnOnce"); }
+            bare_list(&mut o, b"params");
+            types(&mut o, &a, &src, get(&a, b, syn_ast::FN_BOUND_PARAMS));
+            close(&mut o);
+            returned(&mut o, &a, &src, get(&a, b, syn_ast::FN_BOUND_RET));
+            close(&mut o);
+        }
+    }
+    close(&mut o);
+}
+
+fn trait_ref(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let args = get(&a, n, syn_ast::TRAIT_REF_ARGS);
+    if args == 0 { path(&mut o, &a, get(&a, n, syn_ast::TRAIT_REF_PATH)); return; }
+    list(&mut o, &a, n, b"inst");
+    path(&mut o, &a, get(&a, n, syn_ast::TRAIT_REF_PATH));
+    generic_args(&mut o, &a, &src, args);
+    close(&mut o);
+}
+
+fn generic_args(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    if n == 0 { return; }
+    list(&mut o, &a, n, b"args");
+    let all = get(&a, n, syn_ast::GENERIC_ARGS_LIST);
+    for i in 0usize..len(&a, all) {
+        let x = item(&a, all, i);
+        if syn_ast::is_type(kind(&a, x)) {
+            type_node(&mut o, &a, &src, x);
+        } else {
+            bare_list(&mut o, b"const");
+            expression(&mut o, &a, &src, x);
+            close(&mut o);
+        }
+    }
+    close(&mut o);
+}
+
+// `(word type)` if the type is there.
+fn tagged_type(o: &mut Out, a: &Ast, src: &[u8], word: &[u8], n: usize) uses alloc {
+    if n == 0 { return; }
+    bare_list(&mut o, &word);
+    type_node(&mut o, &a, &src, n);
+    close(&mut o);
+}
+
+fn returned(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    tagged_type(&mut o, &a, &src, b"ret", n);
+}
+
+fn tagged(o: &mut Out, a: &Ast, src: &[u8], word: &[u8], n: usize) uses alloc {
+    if n == 0 { return; }
+    bare_list(&mut o, &word);
+    expression(&mut o, &a, &src, n);
+    close(&mut o);
+}
+
+fn specification(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    tagged(&mut o, &a, &src, b"spec", n);
+}
+
+fn fields(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        let f = item(&a, all, i);
+        if get(&a, f, syn_ast::FIELD_DECL_PUB) > 0 { list(&mut o, &a, f, b"pub-field"); } else { list(&mut o, &a, f, b"field"); }
+        ident(&mut o, &a, get(&a, f, syn_ast::FIELD_DECL_NAME));
+        type_node(&mut o, &a, &src, get(&a, f, syn_ast::FIELD_DECL_TYPE));
+        close(&mut o);
+    }
+}
+
+fn clause(o: &mut Out, a: &Ast, src: &[u8], c: usize) uses alloc {
+    let k = kind(&a, c);
+    if k == syn_ast::DECREASES || k == syn_ast::USES {
+        let all = get(&a, c, syn_ast::CLAUSE_LIST);
+        if k == syn_ast::USES {
+            list(&mut o, &a, c, b"uses");
+            idents(&mut o, &a, all);
+        } else {
+            list(&mut o, &a, c, b"decreases");
+            for i in 0usize..len(&a, all) { specification(&mut o, &a, &src, item(&a, all, i)); }
+        }
+    } else if k == syn_ast::WRITES {
+        list(&mut o, &a, c, b"writes");
+        ident(&mut o, &a, get(&a, c, syn_ast::WRITES_BUFFER));
+        specification(&mut o, &a, &src, get(&a, c, syn_ast::WRITES_LO));
+        specification(&mut o, &a, &src, get(&a, c, syn_ast::WRITES_HI));
+    } else {
+        if k == syn_ast::REQUIRES { list(&mut o, &a, c, b"requires"); }
+        else if k == syn_ast::ENSURES { list(&mut o, &a, c, b"ensures"); }
+        else { list(&mut o, &a, c, b"invariant"); }
+        specification(&mut o, &a, &src, get(&a, c, syn_ast::CLAUSE_EXPR));
+    }
+    close(&mut o);
+}
+
+fn clauses(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    if all == 0 { return; }
+    bare_list(&mut o, b"clauses");
+    for i in 0usize..len(&a, all) { clause(&mut o, &a, &src, item(&a, all, i)); }
+    close(&mut o);
+}
+
+fn function(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let constant = get(&a, n, syn_ast::FN_CONST);
+    if constant > 0 { head(&mut o, &a, constant, b"const"); }
+    let part = get(&a, n, syn_ast::FN_PARTIAL);
+    if part > 0 { head(&mut o, &a, part, b"partial"); }
+    generics(&mut o, &a, &src, get(&a, n, syn_ast::ITEM_GENERICS));
+    let me = get(&a, n, syn_ast::FN_SELF);
+    if me > 0 {
+        list(&mut o, &a, me, b"self");
+        let how = get(&a, me, syn_ast::SELF_PARAM_MODE);
+        if how == syn_ast::SELF_BY_VALUE { plain(&mut o, b"value"); }
+        else if how == syn_ast::SELF_BY_REF { plain(&mut o, b"&"); }
+        else { plain(&mut o, b"&mut"); }
+        close(&mut o);
+    }
+    bare_list(&mut o, b"params");
+    let params = get(&a, n, syn_ast::FN_PARAMS);
+    for i in 0usize..len(&a, params) {
+        let x = item(&a, params, i);
+        if get(&a, x, syn_ast::PARAM_GHOST) > 0 { list(&mut o, &a, x, b"ghost-param"); } else { list(&mut o, &a, x, b"param"); }
+        ident(&mut o, &a, get(&a, x, syn_ast::PARAM_NAME));
+        type_node(&mut o, &a, &src, get(&a, x, syn_ast::PARAM_TYPE));
+        close(&mut o);
+    }
+    close(&mut o);
+    returned(&mut o, &a, &src, get(&a, n, syn_ast::FN_RET));
+    clauses(&mut o, &a, &src, get(&a, n, syn_ast::FN_CLAUSES));
+    let body = get(&a, n, syn_ast::FN_BODY);
+    if body == 0 { return; }
+    bare_list(&mut o, b"body");
+    if kind(&a, n) == syn_ast::FN_ITEM { block(&mut o, &a, &src, body); }
+    else if kind(&a, n) == syn_ast::SPEC_FN_ITEM { specification(&mut o, &a, &src, body); }
+    else { proof_block(&mut o, &a, &src, body); }
+    close(&mut o);
+}
+
+fn struct_fields(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    fields(&mut o, &a, &src, get(&a, n, syn_ast::STRUCT_FIELDS));
+    let tuple = get(&a, n, syn_ast::STRUCT_TUPLE);
+    if tuple > 0 {
+        bare_list(&mut o, b"tuple-struct");
+        types(&mut o, &a, &src, tuple);
+        close(&mut o);
+    }
+    let predicate = get(&a, n, syn_ast::STRUCT_PREDICATE);
+    if predicate > 0 {
+        list(&mut o, &a, predicate, b"invariant");
+        ident(&mut o, &a, get(&a, predicate, syn_ast::STRUCT_INVARIANT_BINDER));
+        specification(&mut o, &a, &src, get(&a, predicate, syn_ast::STRUCT_INVARIANT_PRED));
+        close(&mut o);
+    }
+}
+
+fn variants(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        let v = item(&a, all, i);
+        let shape = get(&a, v, syn_ast::VARIANT_SHAPE);
+        let name = get(&a, v, syn_ast::VARIANT_NAME);
+        if shape == syn_ast::SHAPE_UNIT {
+            ident(&mut o, &a, name);
+        } else {
+            open(&mut o);
+            named(&mut o, &a, v, name);
+            let payload = get(&a, v, syn_ast::VARIANT_FIELDS);
+            if shape == syn_ast::SHAPE_TUPLE { types(&mut o, &a, &src, payload); } else { fields(&mut o, &a, &src, payload); }
+            close(&mut o);
+        }
+    }
+}
+
+fn sample(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    path(&mut o, &a, get(&a, n, syn_ast::EXAMPLE_CALLEE));
+    let args = get(&a, n, syn_ast::EXAMPLE_ARGS);
+    for i in 0usize..len(&a, args) {
+        let x = item(&a, args, i);
+        list(&mut o, &a, x, b"arg");
+        specification(&mut o, &a, &src, get(&a, x, syn_ast::EXAMPLE_ARG_BEFORE));
+        let after = get(&a, x, syn_ast::EXAMPLE_ARG_AFTER);
+        if after > 0 {
+            bare_list(&mut o, b"=>");
+            specification(&mut o, &a, &src, after);
+            close(&mut o);
+        }
+        close(&mut o);
+    }
+    let outcome = get(&a, n, syn_ast::EXAMPLE_RESULT);
+    if outcome == 0 { return; }
+    let test = get(&a, outcome, syn_ast::EXAMPLE_OUTCOME_TEST);
+    if test == syn_ast::ADMITS { list(&mut o, &a, outcome, b"admits"); }
+    else if test == syn_ast::FORBIDS { list(&mut o, &a, outcome, b"forbids"); }
+    else if test == syn_ast::EQUALS { list(&mut o, &a, outcome, b"=="); }
+    else { list(&mut o, &a, outcome, b"!="); }
+    specification(&mut o, &a, &src, get(&a, outcome, syn_ast::EXAMPLE_OUTCOME_VALUE));
+    close(&mut o);
+}
+
+fn item_fields(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    let name = get(&a, n, syn_ast::ITEM_NAME);
+    if name > 0 { ident(&mut o, &a, name); }
+    if k <= syn_ast::AXIOM_ITEM { function(&mut o, &a, &src, n); return; }
+    generics(&mut o, &a, &src, get(&a, n, syn_ast::ITEM_GENERICS));
+    if k == syn_ast::STRUCT_ITEM { struct_fields(&mut o, &a, &src, n); return; }
+    if k == syn_ast::ENUM_ITEM { variants(&mut o, &a, &src, get(&a, n, syn_ast::ENUM_VARIANTS)); return; }
+    if k == syn_ast::TYPE_ITEM {
+        type_node(&mut o, &a, &src, get(&a, n, syn_ast::ALIAS_TYPE));
+        let predicate = get(&a, n, syn_ast::ALIAS_WHERE);
+        if predicate > 0 {
+            bare_list(&mut o, b"where");
+            specification(&mut o, &a, &src, predicate);
+            close(&mut o);
+        }
+        clauses(&mut o, &a, &src, get(&a, n, syn_ast::ALIAS_CLAUSES));
+        return;
+    }
+    if k == syn_ast::CONST_ITEM {
+        type_node(&mut o, &a, &src, get(&a, n, syn_ast::CONST_TYPE));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::CONST_VALUE));
+        return;
+    }
+    if k == syn_ast::EXAMPLE_ITEM { sample(&mut o, &a, &src, n); return; }
+    if k == syn_ast::USE_ITEM {
+        ident(&mut o, &a, get(&a, n, syn_ast::USE_MODULE));
+        let group = get(&a, n, syn_ast::USE_GROUP);
+        if group > 0 { list(&mut o, &a, group, b"group"); }
+        idents(&mut o, &a, get(&a, n, syn_ast::USE_NAMES));
+        if group > 0 { close(&mut o); }
+        return;
+    }
+    if k == syn_ast::TRAIT_ITEM {
+        bounds(&mut o, &a, &src, get(&a, n, syn_ast::TRAIT_BOUNDS));
+        items(&mut o, &a, &src, get(&a, n, syn_ast::TRAIT_ITEMS));
+        return;
+    }
+    if k == syn_ast::IMPL_ITEM {
+        let of = get(&a, n, syn_ast::IMPL_TRAIT);
+        if of > 0 {
+            bare_list(&mut o, b"for");
+            trait_ref(&mut o, &a, &src, of);
+            close(&mut o);
+        }
+        type_node(&mut o, &a, &src, get(&a, n, syn_ast::IMPL_TYPE));
+        items(&mut o, &a, &src, get(&a, n, syn_ast::IMPL_ITEMS));
+    }
+}
+
+fn items(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) { item_node(&mut o, &a, &src, item(&a, all, i)); }
+}
+
+// ---- Types -----------------------------------------------------------------
+
+fn type_node(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::PATH { path(&mut o, &a, n); return; }
+    if k == syn_ast::TY_BOOL { head(&mut o, &a, n, b"bool"); return; }
+    if k == syn_ast::TY_INT { token(&mut o, &a, get(&a, n, 1), syn_lex::int_keyword(get(&a, n, syn_ast::TY_INT_TYPE))); return; }
+    if k == syn_ast::TY_UNIT { head(&mut o, &a, n, b"()"); return; }
+    if k == syn_ast::TY_MATH_INT { head(&mut o, &a, n, b"int"); return; }
+    if k == syn_ast::TY_NAT { head(&mut o, &a, n, b"nat"); return; }
+    if k == syn_ast::TY_SELF { head(&mut o, &a, n, b"Self"); return; }
+    if k == syn_ast::TY_STR { head(&mut o, &a, n, b"str"); return; }
+    if k == syn_ast::TY_TUPLE {
+        list(&mut o, &a, n, b"tuple");
+        types(&mut o, &a, &src, get(&a, n, syn_ast::TY_TUPLE_ELEMENTS));
+    } else if k == syn_ast::TY_INSTANCE {
+        list(&mut o, &a, n, b"inst");
+        path(&mut o, &a, get(&a, n, syn_ast::TY_INSTANCE_PATH));
+        generic_args(&mut o, &a, &src, get(&a, n, syn_ast::TY_INSTANCE_ARGS));
+    } else if k == syn_ast::TY_FN {
+        list(&mut o, &a, n, b"fn-type");
+        let part = get(&a, n, syn_ast::TY_FN_PARTIAL);
+        if part > 0 { head(&mut o, &a, part, b"partial"); }
+        let params = get(&a, n, syn_ast::TY_FN_PARAMS);
+        for i in 0usize..len(&a, params) {
+            let x = item(&a, params, i);
+            let name = get(&a, x, syn_ast::FN_TYPE_PARAM_NAME);
+            if name > 0 {
+                open(&mut o);
+                named(&mut o, &a, x, name);
+            }
+            type_node(&mut o, &a, &src, get(&a, x, syn_ast::FN_TYPE_PARAM_TYPE));
+            if name > 0 { close(&mut o); }
+        }
+        returned(&mut o, &a, &src, get(&a, n, syn_ast::TY_FN_RET));
+    } else {
+        if k == syn_ast::TY_ARRAY { list(&mut o, &a, n, b"array"); }
+        else if k == syn_ast::TY_OPTION { list(&mut o, &a, n, b"Option"); }
+        else if k == syn_ast::TY_SEQ { list(&mut o, &a, n, b"Seq"); }
+        else if k == syn_ast::TY_REF {
+            if get(&a, n, syn_ast::TY_MUTABLE) > 0 { list(&mut o, &a, n, b"ref-mut"); } else { list(&mut o, &a, n, b"ref"); }
+        } else {
+            if get(&a, n, syn_ast::TY_MUTABLE) > 0 { list(&mut o, &a, n, b"slice-mut"); } else { list(&mut o, &a, n, b"slice"); }
+        }
+        type_node(&mut o, &a, &src, get(&a, n, syn_ast::TY_ELEMENT));
+        if k == syn_ast::TY_ARRAY { expression(&mut o, &a, &src, get(&a, n, syn_ast::TY_ARRAY_LEN)); }
+    }
+    close(&mut o);
+}
+
+// ---- Statements and proofs -------------------------------------------------
+
+fn block(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"block");
+    let all = get(&a, n, syn_ast::BLOCK_STATEMENTS);
+    for i in 0usize..len(&a, all) { statement(&mut o, &a, &src, item(&a, all, i)); }
+    tagged(&mut o, &a, &src, b"tail", get(&a, n, syn_ast::BLOCK_TAIL));
+    close(&mut o);
+}
+
+fn label(o: &mut Out, a: &Ast, n: usize, wrapped: bool) uses alloc {
+    if n == 0 { return; }
+    if wrapped { list(&mut o, &a, n, b"label"); }
+    let from = o.bytes.len();
+    put(&mut o.bytes, b"'");
+    put(&mut o.bytes, &a.texts[get(&a, n, syn_ast::LABEL_TEXT)]);
+    if wrapped {
+        done(&mut o, from);
+        close(&mut o);
+    } else {
+        placed(&mut o, from, get(&a, n, 1));
+    }
+}
+
+fn binding(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::GHOST_LET { list(&mut o, &a, n, b"ghost-let"); }
+    else if get(&a, n, syn_ast::LET_MUT) > 0 { list(&mut o, &a, n, b"let-mut"); }
+    else { list(&mut o, &a, n, b"let"); }
+    ident(&mut o, &a, get(&a, n, syn_ast::LET_NAME));
+    tagged_type(&mut o, &a, &src, b":", get(&a, n, syn_ast::LET_TYPE));
+    let value = get(&a, n, syn_ast::LET_VALUE);
+    if k == syn_ast::LET { expression(&mut o, &a, &src, value); } else { specification(&mut o, &a, &src, value); }
+}
+
+fn loop_node(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::LOOP { list(&mut o, &a, n, b"loop"); }
+    else if k == syn_ast::FOR { list(&mut o, &a, n, b"for"); }
+    else if get(&a, n, syn_ast::WHILE_UNROLL) > 0 { list(&mut o, &a, n, b"unroll-while"); }
+    else { list(&mut o, &a, n, b"while"); }
+    label(&mut o, &a, get(&a, n, syn_ast::LOOP_LABEL), true);
+    if k == syn_ast::WHILE {
+        let shape = get(&a, n, syn_ast::WHILE_PATTERN);
+        if shape > 0 { let_pattern(&mut o, &a, &src, shape); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::WHILE_COND));
+    }
+    if k == syn_ast::FOR {
+        let names = get(&a, n, syn_ast::FOR_PATTERN);
+        if kind(&a, names) == syn_ast::IDENT {
+            ident(&mut o, &a, names);
+        } else if kind(&a, names) == syn_ast::FOR_NAMES {
+            list(&mut o, &a, names, b"tuple-pat");
+            idents(&mut o, &a, get(&a, names, syn_ast::FOR_NAMES_LIST));
+            close(&mut o);
+        } else {
+            head(&mut o, &a, names, b"_");
+        }
+        iterated(&mut o, &a, &src, get(&a, n, syn_ast::FOR_ITER));
+    }
+    clauses(&mut o, &a, &src, get(&a, n, syn_ast::LOOP_CLAUSES));
+    block(&mut o, &a, &src, get(&a, n, syn_ast::LOOP_BODY));
+}
+
+fn iterated(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::RANGE_ITER {
+        if get(&a, n, syn_ast::RANGE_ITER_INCLUSIVE) > 0 { bare_list(&mut o, b"..="); } else { bare_list(&mut o, b".."); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::RANGE_ITER_LO));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::RANGE_ITER_HI));
+        close(&mut o);
+    } else if k == syn_ast::BORROW_ITER {
+        if get(&a, n, syn_ast::BORROW_ITER_MUTABLE) > 0 { list(&mut o, &a, n, b"&mut"); } else { list(&mut o, &a, n, b"&"); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BORROW_ITER_PLACE));
+        close(&mut o);
+    } else {
+        expression(&mut o, &a, &src, n);
+    }
+}
+
+fn let_pattern(o: &mut Out, a: &Ast, src: &[u8], shape: usize) uses alloc {
+    bare_list(&mut o, b"let");
+    pattern(&mut o, &a, &src, shape);
+    close(&mut o);
+}
+
+// A statement, or a step of a proof block.
+fn statement(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k <= syn_ast::PROOF_LET {
+        binding(&mut o, &a, &src, n);
+    } else if k == syn_ast::ASSIGN {
+        open(&mut o);
+        token(&mut o, &a, get(&a, n, 1), syn_lex::assignment(get(&a, n, syn_ast::ASSIGN_OP)));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::ASSIGN_PLACE));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::ASSIGN_VALUE));
+    } else if k == syn_ast::EXPR_STATEMENT {
+        if get(&a, n, syn_ast::EXPR_STATEMENT_SEMI) > 0 { list(&mut o, &a, n, b"expr"); } else { list(&mut o, &a, n, b"expr-nosemi"); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::EXPR_STATEMENT_EXPR));
+    } else if k == syn_ast::WHILE || k == syn_ast::LOOP || k == syn_ast::FOR {
+        loop_node(&mut o, &a, &src, n);
+    } else if k == syn_ast::BREAK || k == syn_ast::CONTINUE {
+        if k == syn_ast::BREAK { list(&mut o, &a, n, b"break"); } else { list(&mut o, &a, n, b"continue"); }
+        label(&mut o, &a, get(&a, n, syn_ast::JUMP_LABEL), false);
+    } else if k == syn_ast::LET_PATTERN {
+        list(&mut o, &a, n, b"let-pat");
+        pattern(&mut o, &a, &src, get(&a, n, syn_ast::LET_PATTERN_PATTERN));
+        tagged_type(&mut o, &a, &src, b":", get(&a, n, syn_ast::LET_PATTERN_TYPE));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::LET_PATTERN_VALUE));
+        tagged(&mut o, &a, &src, b"else", get(&a, n, syn_ast::LET_PATTERN_ELSE));
+    } else if k == syn_ast::RETURN {
+        list(&mut o, &a, n, b"return");
+        let value = get(&a, n, syn_ast::RETURN_VALUE);
+        if value > 0 { expression(&mut o, &a, &src, value); }
+    } else if k == syn_ast::ASSERT {
+        list(&mut o, &a, n, b"assert");
+        specification(&mut o, &a, &src, get(&a, n, syn_ast::ASSERT_EXPR));
+        hint(&mut o, &a, &src, get(&a, n, syn_ast::ASSERT_HINT));
+    } else if k == syn_ast::ASSUME {
+        list(&mut o, &a, n, b"assume");
+        specification(&mut o, &a, &src, get(&a, n, syn_ast::ASSUME_EXPR));
+    } else if k == syn_ast::PROOF_STATEMENT {
+        list(&mut o, &a, n, b"proof");
+        proof_block(&mut o, &a, &src, get(&a, n, syn_ast::PROOF_STATEMENT_BLOCK));
+    } else if k == syn_ast::PROOF_CALL {
+        list(&mut o, &a, n, b"lemma-call");
+        path(&mut o, &a, get(&a, n, syn_ast::PROOF_CALL_CALLEE));
+        let args = get(&a, n, syn_ast::PROOF_CALL_ARGS);
+        for i in 0usize..len(&a, args) { specification(&mut o, &a, &src, item(&a, args, i)); }
+    } else if k == syn_ast::PROOF_IF {
+        list(&mut o, &a, n, b"proof-if");
+        specification(&mut o, &a, &src, get(&a, n, syn_ast::PROOF_IF_COND));
+        proof_block(&mut o, &a, &src, get(&a, n, syn_ast::PROOF_IF_THEN));
+        let other = get(&a, n, syn_ast::PROOF_IF_ELSE);
+        if other > 0 {
+            bare_list(&mut o, b"else");
+            if kind(&a, other) == syn_ast::PROOF_IF { statement(&mut o, &a, &src, other); } else { proof_block(&mut o, &a, &src, other); }
+            close(&mut o);
+        }
+    } else {
+        list(&mut o, &a, n, b"proof-match");
+        specification(&mut o, &a, &src, get(&a, n, syn_ast::PROOF_MATCH_VALUE));
+        arms(&mut o, &a, &src, get(&a, n, syn_ast::PROOF_MATCH_ARMS));
+    }
+    close(&mut o);
+}
+
+fn arms(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        let arm = item(&a, all, i);
+        list(&mut o, &a, arm, b"arm");
+        pattern(&mut o, &a, &src, get(&a, arm, syn_ast::ARM_PATTERN));
+        let body = get(&a, arm, syn_ast::ARM_BODY);
+        if kind(&a, body) == syn_ast::PROOF_BLOCK { proof_block(&mut o, &a, &src, body); } else { expression(&mut o, &a, &src, body); }
+        close(&mut o);
+    }
+}
+
+fn hint(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    if n == 0 { return; }
+    bare_list(&mut o, b"by");
+    let k = kind(&a, n);
+    if k == syn_ast::PROOF_BLOCK {
+        proof_block(&mut o, &a, &src, n);
+    } else if k == syn_ast::HINT_UNFOLD {
+        list(&mut o, &a, n, b"unfold");
+        let paths = get(&a, n, syn_ast::HINT_UNFOLD_PATHS);
+        for i in 0usize..len(&a, paths) { path(&mut o, &a, item(&a, paths, i)); }
+        close(&mut o);
+    } else {
+        // The span of the other hints is their word.
+        literal(&mut o, &a, &src, n);
+    }
+    close(&mut o);
+}
+
+fn proof_block(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"proof-block");
+    let steps = get(&a, n, syn_ast::PROOF_BLOCK_STEPS);
+    for i in 0usize..len(&a, steps) { statement(&mut o, &a, &src, item(&a, steps, i)); }
+    close(&mut o);
+}
+
+// ---- Patterns --------------------------------------------------------------
+
+fn signed(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let from = o.bytes.len();
+    let digits = get(&a, n, syn_ast::PAT_INT_LITERAL);
+    if get(&a, n, syn_ast::PAT_INT_NEGATIVE) > 0 { put(&mut o.bytes, b"-"); }
+    put(&mut o.bytes, &src[syn_ast::lo(&a, digits)..syn_ast::hi(&a, digits)]);
+    placed(&mut o, from, get(&a, n, 1));
+}
+
+fn truth(o: &mut Out, a: &Ast, n: usize, value: usize) uses alloc {
+    if value > 0 { head(&mut o, &a, n, b"true"); } else { head(&mut o, &a, n, b"false"); }
+}
+
+fn pattern(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::IDENT { ident(&mut o, &a, n); return; }
+    if k == syn_ast::PAT_WILDCARD { head(&mut o, &a, n, b"_"); return; }
+    if k == syn_ast::PAT_NONE { head(&mut o, &a, n, b"None"); return; }
+    if k == syn_ast::PAT_INT { signed(&mut o, &a, &src, n); return; }
+    if k == syn_ast::PAT_BOOL { truth(&mut o, &a, n, get(&a, n, syn_ast::PAT_BOOL_VALUE)); return; }
+    if k == syn_ast::PAT_VARIANT {
+        joined(&mut o, &a, n, get(&a, n, syn_ast::PAT_VARIANT_ENUM), get(&a, n, syn_ast::PAT_VARIANT_NAME));
+        return;
+    }
+    if k == syn_ast::PAT_BINDING {
+        let changes = get(&a, n, syn_ast::PAT_BINDING_MUT) > 0;
+        if changes { list(&mut o, &a, n, b"mut"); }
+        ident(&mut o, &a, get(&a, n, syn_ast::PAT_BINDING_NAME));
+        if changes { close(&mut o); }
+        return;
+    }
+    if k == syn_ast::PAT_SOME {
+        list(&mut o, &a, n, b"Some");
+        pattern(&mut o, &a, &src, get(&a, n, syn_ast::PAT_SOME_PAYLOAD));
+    } else if k == syn_ast::PAT_TUPLE_STRUCT {
+        list(&mut o, &a, n, b"tuple-struct");
+        path(&mut o, &a, get(&a, n, syn_ast::PAT_PATH));
+        patterns(&mut o, &a, &src, get(&a, n, syn_ast::PAT_FIELDS));
+    } else if k == syn_ast::PAT_STRUCT {
+        list(&mut o, &a, n, b"struct-pat");
+        path(&mut o, &a, get(&a, n, syn_ast::PAT_PATH));
+        let all = get(&a, n, syn_ast::PAT_FIELDS);
+        for i in 0usize..len(&a, all) {
+            let f = item(&a, all, i);
+            open(&mut o);
+            named(&mut o, &a, f, get(&a, f, syn_ast::FIELD_PATTERN_NAME));
+            let inner = get(&a, f, syn_ast::FIELD_PATTERN_PATTERN);
+            if inner > 0 { pattern(&mut o, &a, &src, inner); }
+            close(&mut o);
+        }
+        if get(&a, n, syn_ast::PAT_REST) > 0 { plain(&mut o, b".."); }
+    } else if k == syn_ast::PAT_RANGE {
+        list(&mut o, &a, n, b"range");
+        signed(&mut o, &a, &src, get(&a, n, syn_ast::PAT_RANGE_LO));
+        signed(&mut o, &a, &src, get(&a, n, syn_ast::PAT_RANGE_HI));
+    } else {
+        if k == syn_ast::PAT_TUPLE { list(&mut o, &a, n, b"tuple-pat"); } else { list(&mut o, &a, n, b"or"); }
+        patterns(&mut o, &a, &src, get(&a, n, syn_ast::PAT_LIST));
+    }
+    close(&mut o);
+}
+
+// ---- Expressions -----------------------------------------------------------
+
+// The head of a list with one or more operands in its first fields.
+fn operand_head(o: &mut Out, a: &Ast, n: usize, k: usize) uses alloc {
+    if k == syn_ast::PAREN { list(&mut o, &a, n, b"paren"); }
+    else if k == syn_ast::SOME { list(&mut o, &a, n, b"Some"); }
+    else if k == syn_ast::OLD { list(&mut o, &a, n, b"old"); }
+    else if k == syn_ast::LEN { list(&mut o, &a, n, b"len"); }
+    else if k == syn_ast::TRY { list(&mut o, &a, n, b"?"); }
+    else if k == syn_ast::DEREF { list(&mut o, &a, n, b"deref"); }
+    else if k == syn_ast::VIEW { list(&mut o, &a, n, b"@"); }
+    else if k == syn_ast::REPEAT { list(&mut o, &a, n, b"repeat"); }
+    else if k == syn_ast::INDEX { list(&mut o, &a, n, b"index"); }
+    else if k == syn_ast::SEQ_UPDATE { list(&mut o, &a, n, b"update"); }
+    else if k == syn_ast::SEQ_SUBRANGE { list(&mut o, &a, n, b"subrange"); }
+    else if k == syn_ast::SEQ_PUSH { list(&mut o, &a, n, b"push"); }
+    else { list(&mut o, &a, n, b"concat"); }
+}
+
+fn leaf(o: &mut Out, a: &Ast, src: &[u8], n: usize, k: usize) -> bool uses alloc {
+    if k == syn_ast::PATH { path(&mut o, &a, n); return true; }
+    if k == syn_ast::INT || k == syn_ast::STR || k == syn_ast::BYTE_STR { literal(&mut o, &a, &src, n); return true; }
+    if k == syn_ast::BOOL { truth(&mut o, &a, n, get(&a, n, syn_ast::BOOL_VALUE)); return true; }
+    if k == syn_ast::UNIT { head(&mut o, &a, n, b"()"); return true; }
+    if k == syn_ast::NONE { head(&mut o, &a, n, b"None"); return true; }
+    if k == syn_ast::UNREACHABLE { head(&mut o, &a, n, b"unreachable"); return true; }
+    if k == syn_ast::RESULT { head(&mut o, &a, n, b"result"); return true; }
+    if k == syn_ast::SELF_VALUE { head(&mut o, &a, n, b"self"); return true; }
+    if k == syn_ast::SEQ_EMPTY { head(&mut o, &a, n, b"Seq::empty()"); return true; }
+    if k == syn_ast::INT_BOUND {
+        let from = o.bytes.len();
+        put(&mut o.bytes, &a.texts[syn_lex::int_keyword(get(&a, n, syn_ast::INT_BOUND_TYPE)) - syn_lex::KEYWORD]);
+        if get(&a, n, syn_ast::INT_BOUND_MAX) > 0 { put(&mut o.bytes, b"::MAX"); } else { put(&mut o.bytes, b"::MIN"); }
+        placed(&mut o, from, get(&a, n, 1));
+        return true;
+    }
+    false
+}
+
+fn arguments(o: &mut Out, a: &Ast, src: &[u8], all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        let x = item(&a, all, i);
+        let borrow = get(&a, x, syn_ast::ARG_BORROW);
+        if borrow == syn_ast::BORROW_SHARED { list(&mut o, &a, x, b"&"); }
+        if borrow == syn_ast::BORROW_MUT { list(&mut o, &a, x, b"&mut"); }
+        expression(&mut o, &a, &src, get(&a, x, syn_ast::ARG_EXPR));
+        if borrow != syn_ast::BORROW_NONE { close(&mut o); }
+    }
+}
+
+fn if_node(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"if");
+    let shape = get(&a, n, syn_ast::IF_PATTERN);
+    if shape > 0 { let_pattern(&mut o, &a, &src, shape); }
+    expression(&mut o, &a, &src, get(&a, n, syn_ast::IF_COND));
+    block(&mut o, &a, &src, get(&a, n, syn_ast::IF_THEN));
+    tagged(&mut o, &a, &src, b"else", get(&a, n, syn_ast::IF_ELSE));
+}
+
+fn quantifier(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    if get(&a, n, syn_ast::QUANT_EXISTS) > 0 { list(&mut o, &a, n, b"exists"); } else { list(&mut o, &a, n, b"forall"); }
+    bare_list(&mut o, b"binders");
+    let all = get(&a, n, syn_ast::QUANT_BINDERS);
+    for i in 0usize..len(&a, all) {
+        let b = item(&a, all, i);
+        open(&mut o);
+        named(&mut o, &a, b, get(&a, b, syn_ast::BINDER_NAME));
+        if kind(&a, b) == syn_ast::TYPED_BINDER {
+            type_node(&mut o, &a, &src, get(&a, b, syn_ast::BINDER_TYPE));
+        } else {
+            plain(&mut o, b"in");
+            expression(&mut o, &a, &src, get(&a, b, syn_ast::BINDER_LO));
+            expression(&mut o, &a, &src, get(&a, b, syn_ast::BINDER_HI));
+        }
+        close(&mut o);
+    }
+    close(&mut o);
+    expression(&mut o, &a, &src, get(&a, n, syn_ast::QUANT_BODY));
+}
+
+fn closure(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"closure");
+    let moved = get(&a, n, syn_ast::CLOSURE_MOVE);
+    if moved > 0 { head(&mut o, &a, moved, b"move"); }
+    bare_list(&mut o, b"params");
+    let params = get(&a, n, syn_ast::CLOSURE_PARAMS);
+    for i in 0usize..len(&a, params) {
+        let x = item(&a, params, i);
+        open(&mut o);
+        named(&mut o, &a, x, get(&a, x, syn_ast::CLOSURE_PARAM_NAME));
+        let t = get(&a, x, syn_ast::CLOSURE_PARAM_TYPE);
+        if t > 0 { type_node(&mut o, &a, &src, t); }
+        close(&mut o);
+    }
+    close(&mut o);
+    returned(&mut o, &a, &src, get(&a, n, syn_ast::CLOSURE_RET));
+    clauses(&mut o, &a, &src, get(&a, n, syn_ast::CLOSURE_CLAUSES));
+    expression(&mut o, &a, &src, get(&a, n, syn_ast::CLOSURE_BODY));
+}
+
+fn struct_literal(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"struct-lit");
+    path(&mut o, &a, get(&a, n, syn_ast::STRUCT_LIT_PATH));
+    let all = get(&a, n, syn_ast::STRUCT_LIT_FIELDS);
+    for i in 0usize..len(&a, all) {
+        let f = item(&a, all, i);
+        open(&mut o);
+        named(&mut o, &a, f, get(&a, f, syn_ast::FIELD_INIT_NAME));
+        expression(&mut o, &a, &src, get(&a, f, syn_ast::FIELD_INIT_VALUE));
+        close(&mut o);
+    }
+    tagged(&mut o, &a, &src, b"..", get(&a, n, syn_ast::STRUCT_LIT_BASE));
+}
+
+fn chain(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"chain");
+    expression(&mut o, &a, &src, get(&a, n, syn_ast::CHAIN_FIRST));
+    let all = get(&a, n, syn_ast::CHAIN_LINKS);
+    for i in 0usize..len(&a, all) {
+        let l = item(&a, all, i);
+        token(&mut o, &a, get(&a, l, syn_ast::CHAIN_LINK_AT), syn_lex::operator(get(&a, l, syn_ast::CHAIN_LINK_OP)));
+        expression(&mut o, &a, &src, get(&a, l, syn_ast::CHAIN_LINK_OPERAND));
+    }
+}
+
+fn expression(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    let k = kind(&a, n);
+    if leaf(&mut o, &a, &src, n, k) { return; }
+    if k == syn_ast::BLOCK { block(&mut o, &a, &src, n); return; }
+    if k == syn_ast::CALL {
+        list(&mut o, &a, n, b"call");
+        path(&mut o, &a, get(&a, n, syn_ast::CALL_CALLEE));
+        generic_args(&mut o, &a, &src, get(&a, n, syn_ast::CALL_GENERICS));
+        arguments(&mut o, &a, &src, get(&a, n, syn_ast::CALL_ARGS));
+    } else if k == syn_ast::METHOD_CALL {
+        list(&mut o, &a, n, b"method");
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BASE));
+        ident(&mut o, &a, get(&a, n, syn_ast::METHOD_NAME));
+        generic_args(&mut o, &a, &src, get(&a, n, syn_ast::METHOD_GENERICS));
+        arguments(&mut o, &a, &src, get(&a, n, syn_ast::METHOD_ARGS));
+    } else if k == syn_ast::ARRAY || k == syn_ast::TUPLE {
+        if k == syn_ast::ARRAY { list(&mut o, &a, n, b"array"); } else { list(&mut o, &a, n, b"tuple"); }
+        expressions(&mut o, &a, &src, get(&a, n, syn_ast::ARRAY_ELEMENTS));
+    } else if k == syn_ast::STRUCT_LIT {
+        struct_literal(&mut o, &a, &src, n);
+    } else if k == syn_ast::IF {
+        if_node(&mut o, &a, &src, n);
+    } else if k == syn_ast::MATCH {
+        list(&mut o, &a, n, b"match");
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::MATCH_VALUE));
+        arms(&mut o, &a, &src, get(&a, n, syn_ast::MATCH_ARMS));
+    } else if k == syn_ast::FIELD {
+        list(&mut o, &a, n, b".");
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BASE));
+        ident(&mut o, &a, get(&a, n, syn_ast::FIELD_NAME));
+    } else if k == syn_ast::TUPLE_FIELD {
+        list(&mut o, &a, n, b"tuple-field");
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BASE));
+        let from = o.bytes.len();
+        put_number(&mut o.bytes, get(&a, n, syn_ast::TUPLE_FIELD_INDEX));
+        placed(&mut o, from, get(&a, n, syn_ast::TUPLE_FIELD_AT));
+    } else if k == syn_ast::SUBSLICE {
+        list(&mut o, &a, n, b"subslice");
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BASE));
+        tagged(&mut o, &a, &src, b"lo", get(&a, n, syn_ast::SUBSLICE_LO));
+        tagged(&mut o, &a, &src, b"hi", get(&a, n, syn_ast::SUBSLICE_HI));
+    } else if k == syn_ast::UNARY {
+        if get(&a, n, syn_ast::UNARY_NOT) > 0 { list(&mut o, &a, n, b"not"); } else { list(&mut o, &a, n, b"neg"); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::UNARY_OPERAND));
+    } else if k == syn_ast::BINARY {
+        open(&mut o);
+        token(&mut o, &a, get(&a, n, 1), syn_lex::operator(get(&a, n, syn_ast::BINARY_OP)));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BINARY_LEFT));
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::BINARY_RIGHT));
+    } else if k == syn_ast::CHAIN {
+        chain(&mut o, &a, &src, n);
+    } else if k == syn_ast::CAST {
+        if get(&a, n, syn_ast::CAST_WRAP) > 0 { list(&mut o, &a, n, b"as%"); } else { list(&mut o, &a, n, b"as"); }
+        expression(&mut o, &a, &src, get(&a, n, syn_ast::CAST_EXPR));
+        type_node(&mut o, &a, &src, get(&a, n, syn_ast::CAST_TYPE));
+    } else if k == syn_ast::QUANT {
+        quantifier(&mut o, &a, &src, n);
+    } else if k == syn_ast::CLOSURE {
+        closure(&mut o, &a, &src, n);
+    } else {
+        operand_head(&mut o, &a, n, k);
+        let mut i = 0usize;
+        while syn_ast::layout(k, i) == 110 {
+            expression(&mut o, &a, &src, get(&a, n, syn_ast::OPERAND + i));
+            i += 1;
+        }
+    }
+    close(&mut o);
+}
+
+// ---- Output ----------------------------------------------------------------
+
+fn write_atom(out: &mut Vec<u8>, o: &Out, i: usize) uses alloc {
+    let range = o.cells[i + 1];
+    put(&mut out, &o.bytes[range & 4294967295..range >> 32]);
+}
+
+// The entry or the whole list at cell i on one line. Gives the cell after it.
+fn write_flat(out: &mut Vec<u8>, o: &Out, i: usize) -> usize uses alloc {
+    let mut at = i;
+    let mut depth = 0usize;
+    let mut first = true;
+    let mut more = true;
+    while more {
+        let what = o.cells[at];
+        if what != CLOSE && !first { put(&mut out, b" "); }
+        first = what == OPEN;
+        if what == OPEN { put(&mut out, b"("); depth += 1; }
+        if what == CLOSE { put(&mut out, b")"); depth -= 1; }
+        if what == ATOM { write_atom(&mut out, &o, at); }
+        at += 2;
+        more = depth > 0;
+    }
+    at
+}
+
+// Whether the list at cell i takes at most `room` bytes on one line.
+fn fits(o: &Out, i: usize, room: usize) -> bool {
+    let mut at = i;
+    let mut depth = 0usize;
+    let mut first = true;
+    let mut used = 0usize;
+    let mut more = true;
+    while more {
+        let what = o.cells[at];
+        if what != CLOSE && !first { used += 1; }
+        first = what == OPEN;
+        if what == ATOM {
+            let range = o.cells[at + 1];
+            used += (range >> 32) - (range & 4294967295);
+        } else {
+            used += 1;
+            if what == OPEN { depth += 1; } else { depth -= 1; }
+        }
+        if used > room { return false; }
+        at += 2;
+        more = depth > 0;
+    }
+    true
+}
+
+fn spaces(out: &mut Vec<u8>, n: usize) uses alloc {
+    for i in 0usize..n { put(&mut out, b" "); }
+}
+
+// The same with every child of a list that does not fit on a line of its own.
+fn write_indented(out: &mut Vec<u8>, o: &Out, i: usize, indent: usize) -> usize uses alloc {
+    let room = if indent < WIDTH { WIDTH - indent } else { 0usize };
+    if o.cells[i] != OPEN || o.cells[i + 1] < 2 || fits(&o, i, room) { return write_flat(&mut out, &o, i); }
+    put(&mut out, b"(");
+    let mut at = write_indented(&mut out, &o, i + 2, indent + 1);
+    while o.cells[at] != CLOSE {
+        put(&mut out, b"\n");
+        spaces(&mut out, indent + 2);
+        at = write_indented(&mut out, &o, at, indent + 2);
+    }
+    put(&mut out, b")");
+    at + 2
+}
+
+// The FILE node n of `a`, whose text is `src`.
+fn whole(o: &mut Out, a: &Ast, src: &[u8], n: usize) uses alloc {
+    list(&mut o, &a, n, b"file");
+    let role = get(&a, n, syn_ast::FILE_ROLE);
+    if role == syn_ast::ROLE_IMPL { plain(&mut o, b"impl"); }
+    else if role == syn_ast::ROLE_SPEC { plain(&mut o, b"spec"); }
+    else { plain(&mut o, b"proof"); }
+    items(&mut o, &a, &src, get(&a, n, syn_ast::FILE_ITEMS));
+    close(&mut o);
+}
+
+// The FILE node n, with a list that is too long for one line broken into its
+// children, and a line end.
+pub fn print_file(out: &mut Vec<u8>, a: &Ast, src: &[u8], n: usize, spans: bool) uses alloc {
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: spans };
+    whole(&mut o, &a, &src, n);
+    let end = write_indented(&mut out, &o, 0, 0);
+    assert end == o.cells.len();
+    put(&mut out, b"\n");
+}
+
+// The same on one line, without a line end.
+pub fn print_file_line(out: &mut Vec<u8>, a: &Ast, src: &[u8], n: usize, spans: bool) uses alloc {
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: spans };
+    whole(&mut o, &a, &src, n);
+    let end = write_flat(&mut out, &o, 0);
+    assert end == o.cells.len();
+}
+
+// One expression on one line.
+pub fn print_expression(out: &mut Vec<u8>, a: &Ast, src: &[u8], n: usize, spans: bool) uses alloc {
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: spans };
+    expression(&mut o, &a, &src, n);
+    let end = write_flat(&mut out, &o, 0);
+    assert end == o.cells.len();
+}
+
+// ---- Tests of the layout ---------------------------------------------------
+
+#[test]
+fn a_list_breaks_when_its_bytes_do_not_fit() uses alloc {
+    let mut wide: Vec<u8> = vec_new();
+    for i in 0usize..48 { put(&mut wide, b"\xc3\xa9"); }
+    // 100 bytes fit, although they are 52 characters.
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut o, b"x");
+    plain(&mut o, &wide);
+    close(&mut o);
+    let mut want: Vec<u8> = vec_new();
+    put(&mut want, b"(x ");
+    put(&mut want, &wide);
+    put(&mut want, b")");
+    assert laid_out(&o, &want);
+    // Inside another list they do not.
+    let mut p = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut p, b"root");
+    bare_list(&mut p, b"x");
+    plain(&mut p, &wide);
+    close(&mut p);
+    close(&mut p);
+    let mut nested: Vec<u8> = vec_new();
+    put(&mut nested, b"(root\n  (x\n    ");
+    put(&mut nested, &wide);
+    put(&mut nested, b"))");
+    assert laid_out(&p, &nested);
+    // One byte more is too many.
+    put(&mut wide, b"a");
+    let mut q = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut q, b"x");
+    plain(&mut q, &wide);
+    close(&mut q);
+    let mut broken: Vec<u8> = vec_new();
+    put(&mut broken, b"(x\n  ");
+    put(&mut broken, &wide);
+    put(&mut broken, b")");
+    assert laid_out(&q, &broken);
+}
+
+#[test]
+fn a_list_of_one_or_no_child_never_breaks() uses alloc {
+    let mut long: Vec<u8> = vec_new();
+    for i in 0usize..120 { put(&mut long, b"a"); }
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut o, &long);
+    close(&mut o);
+    let mut want: Vec<u8> = vec_new();
+    put(&mut want, b"(");
+    put(&mut want, &long);
+    put(&mut want, b")");
+    assert laid_out(&o, &want);
+    let mut none = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    open(&mut none);
+    close(&mut none);
+    assert laid_out(&none, b"()");
+}
+
+fn laid_out(o: &Out, want: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = write_indented(&mut out, &o, 0, 0);
+    if end != o.cells.len() || out.len() != want.len() { return false; }
+    let mut i = 0usize;
+    while i < out.len() {
+        if out[i] != want[i] { return false; }
+        i += 1;
+    }
+    true
+}

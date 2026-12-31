@@ -64,7 +64,7 @@ every feature and different second elements.
 
 ## Trees
 
-The [Makoto comparison](../selfhost/learn/trees/study.mkt)
+The [Makoto comparison](../toolchain/learn/trees/study.mkt)
 counts fits of depth at most two. It checks the error-tree
 trial even when the selector discarded it as a duplicate. An independent
 partition search checks feasibility on every eight-input table.
@@ -115,10 +115,10 @@ in this run. Faster inference can cost more during learning.
 ## Reproduce
 
 To reproduce the tree counts from the repository root, use a
-[bootstrapped seed](../selfhost/README.md#start-without-rust).
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
-sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/trees/check.sh target/toolchain/makoto-seed
 ```
 
 The separate CLI comparisons require Cargo, Python 3 and Clang.

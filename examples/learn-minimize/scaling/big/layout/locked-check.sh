@@ -63,7 +63,7 @@ fi
 model="selfhost-source-sha256:${digest%% *}"
 build() {
     MAKOTO_PACKAGE="$package" MAKOTO_CHECKED="$checked" \
-        sh "$root/selfhost/learn/big/build.sh" "$seed" "$1" search-locked "$dir" "$lock" bowl::loss pivot::guess
+        sh "$root/toolchain/learn/big/build.sh" "$seed" "$1" search-locked "$dir" "$lock" bowl::loss pivot::guess
 }
 build "$tmp/search"
 "$package" locked "$dir" "$lock" > "$tmp/after"
@@ -188,7 +188,7 @@ status=0
 # The compiler can start a second thread even for an unused record.
 # Refuse that entry point before checking any of the process hooks.
 printf '%s\n' 'struct Wide { bytes: [u8;16384], }' 'fn main() {}' | "$checked" > "$tmp/wide.c"
-if sh "$root/selfhost/learn/big/bind.sh" "$tmp/wide.c" "$tmp/bound.c" --guide 2> "$tmp/error" ||
+if sh "$root/toolchain/learn/big/bind.sh" "$tmp/wide.c" "$tmp/bound.c" --guide 2> "$tmp/error" ||
    ! grep -q 'single-threaded Makoto entry point' "$tmp/error"; then
     fail 'Expected refusal of a threaded guide runner'
 fi

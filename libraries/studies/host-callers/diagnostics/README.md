@@ -8,10 +8,12 @@ python3 -B libraries/studies/host-callers/diagnostics/check.py \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 ```
 
-The [runner](check.py) builds the Rust libraries together from this
-checkout in a new Cargo target directory using the locked offline graph.
-Use a fixed source revision for the compiler and the diagnostic. The
-optional `--driver FILE` takes an already built copy of [trial.rs](trial.rs).
+The [runner](check.py) builds the Makoto front end, goal generator,
+interpreter and [inspector](inspect.mkt) from this checkout with
+[core.sh](../../core.sh). [Bootstrap the toolchain](../../../../toolchain/README.md#start-without-rust)
+first, and set `BIN` when it is not in `target/toolchain`. Use a fixed
+source revision for the compiler and the diagnostic. The optional
+`--tools DIR` takes a directory that `core.sh` has already filled.
 Pass `--require-complete` to fail when a report has open proof obligations
 or the package specification check has outstanding requirements.
 
@@ -37,8 +39,8 @@ every remaining gap.
 Add `--open-goals "$work/open.tsv"` for a tab-separated inventory of all
 pending goals. Each row gives the trial, root or dependency scope, item
 kind, source location, class, obligation ID, goal digest and open reason.
-The diagnostic looks up test functions in the compiled Core program and
-uses Ukehi's item kind for the other declarations. It checks the order
+The diagnostic looks up the kind of each item in the compiled Core
+program. It checks the order
 against the coverage report. The file includes all modules even when a
 regression check selects only some of them.
 
@@ -67,16 +69,58 @@ the same relative locations for the source links to work.
 
 ## Reading the results
 
-For each export the runner checks the linked inventory on disk. The
-Rust driver loads the original package and regenerates every Ukehi goal.
-It compares the package tree and the ordered IDs, classes and goal digests
-to the report. It uses the recorded replay outcomes for this diagnostic.
-Run `proof-coverage` to reproduce those outcomes. The driver cannot certify
-a release.
+For each export the runner computes the package tree from the files on
+disk. The [inspection script](inspect.sh) compiles the original package to
+Core, regenerates every goal and compares the ordered IDs, classes and
+goal digests to the report. It uses the recorded replay outcomes for this
+diagnostic. Run `proof-coverage` to reproduce those outcomes. The script
+cannot certify a release.
 
-The driver asks the compiler for each public function's example records
-and evaluates the package's specification rules over the complete linked
-program. O0913 concerns a positive example. O0914 concerns a negative
+## The drivers
+
+Each comparison below pairs a Python script, which computes the inputs
+and the expected results on its own, with a Makoto driver of the same
+name. [driver.sh](driver.sh) links the driver with the modules of the
+exported package that it reaches and compiles both with `makoto-checked`.
+No Rust, Cargo or interpreter is involved.
+
+* Every contract of the linked modules becomes a check in the program.
+  A false one stops it with status 101. The script first runs the
+  program with a false contract and requires that stop.
+* NAME`-tests` runs every original test and example of the linked
+  modules, without network access where the system can deny it. The
+  scripts pin the numbers of both.
+* A private function is reached through an accessor that a file in
+  [access](access) adds after its module. The original text stays as it is.
+* The compiler cannot turn some examples into a check, for example one
+  that compares two results of an opaque type. The accessor file of such
+  a module lists each of these examples and calls the function in a test
+  of its own. The build stops when this list differs from the compiler's.
+  For an example with `!=` the call compares the results only. It does
+  not show that the contract rules out the refused value.
+* An accessor file can also restate a contract clause that the compiler
+  does not accept, with an equal one that it does accept. There is one such
+  clause, in [poly1305](access/poly1305.mkt).
+* The peer drivers `shared`, `peer_bytes` and `relay` link code that can
+  sign with BLS and open TLS connections. They need OpenSSL and `blst`,
+  named by `OPENSSL_PREFIX` and `MAKOTO_BLST_PREFIX`. The comparisons do
+  not call either library.
+* `makoto-checked` stops a contract that recurses deeper than 1024. Five
+  probes go deeper, for example through every byte of a frame. Their
+  drivers name the limit in a `Depth` line, with the values that the
+  interpreter used before. It applies to the driver only. The original
+  tests and examples keep the default. The scripts start a driver with
+  the largest stack that the system allows.
+* A single program can hold several drivers. Build it with `sh driver.sh
+  PACKAGE SOURCE_TREE PROGRAM NAME ...` and pass it as `--driver FILE`
+  to each script. It refuses another source tree or an unknown name.
+
+The numbers of checks held in this file were counted by the interpreter
+that the earlier Rust drivers used. A compiled driver has no such count.
+
+The [inspector](inspect.mkt) takes each public function's example records
+from the Core program and evaluates the package's specification rules over
+the complete linked program. O0913 concerns a positive example. O0914 concerns a negative
 example for a function without a singleton exemption. The output
 distinguishes two situations.
 
@@ -143,12 +187,12 @@ integers. It exercises widths through 64 bytes, both sign boundaries,
 scale 28 and rejection of scale 29, redundant sign bytes, negative
 quantities, decimal trailing zeroes, altered schemas, individual changed
 bytes and invalid offsets. Each of the three exports agreed on 3,288
-results with 1,488,239 checks held. A prebuilt [driver](numeric_frame.rs)
-must match the linked tree and execute all 3,288 calls.
+results. A prebuilt [driver](numeric_frame.mkt) must match the linked
+tree and execute all 3,288 calls.
 
-For `iroha_config` the interpreter additionally checks constants, tests
-and examples in the original linked program. The driver refuses an open
-item outside the executed test list. Every test and example must run
+For `iroha_config` the [case runner](../../cases.mkt) additionally
+interprets the constants, tests and examples of the original linked
+program. It refuses an open item outside the executed test list. Every test and example must run
 successfully within the default limits. Failed, unknown or ill-defined
 checks, unexplored ghost branches and dropped records all fail the run.
 
@@ -179,20 +223,18 @@ including the version tag, cursor advance, maximum key length, binary search
 result, output extent, signed remainder and numeric word prefix. Each must
 reopen its recorded obligation and preserve the original ID order.
 
-For the independent tests, point `DEPS` at an Iroha `target/debug/deps`
-containing the Rust data model, Norito and matching dependencies. Use the
-Rust toolchain that produced those libraries. With the tools built from
-different Rust toolchains, supply `--driver FILE` to reuse a diagnostic
-built with Makoto's toolchain. Each command accepts either client or peer.
+The inputs of these two tests come from Iroha's own Rust data model and
+Norito. To regenerate them, point `DEPS` at an Iroha `target/debug/deps`
+containing both libraries and matching dependencies, and use the Rust
+toolchain that produced them. Each command accepts either client or peer.
 
 ```sh
 python3 -B "$study/schema.py" "$work/iroha" --deps "$DEPS"
 python3 -B "$study/lookup.py" "$work/iroha" --deps "$DEPS"
 ```
 
-Both drivers compare the source tree regenerated by the compiler with the
-on-disk inventory. They execute the original linked functions in the Makoto
-interpreter. The pinned inputs include the expected Rust results. For offline
+Both drivers call the original linked functions. The pinned inputs
+include the expected Rust results. For offline
 replay use `--vectors DIR` instead of `--deps` with the corresponding retained
 fixture directory. The runners check its hashes before replay.
 
@@ -208,17 +250,15 @@ fixture directory. The runners check its hashes before replay.
   values and absence. Mutations cover truncation, mismatched pins, corruption
   after resealing and malformed selections.
 
-Both drivers enable dynamic contract checking for every case, including
-the full 32-row reply and the largest initial value. Each export recorded
+Both drivers check the contracts of every case, including the full
+32-row reply and the largest initial value. The interpreter recorded
 1,818,015 successful directory checks and 10,589,186 successful lookup
-checks. An older driver reporting a sample fails the comparison.
+checks per export. A driver reporting a sample fails the comparison.
 
 Norito's checksum specification recurses once per byte. The lookup driver
-allows a depth of 16,384 and 16 million steps per specification check.
-The directory driver allows a depth of 70,000 and 64 million steps per
-check. Both drivers allow 100 million execution steps per call. These
-limits apply to the probes only. Finite comparisons do not close source
-obligations.
+allows a depth of 16,384. The directory driver allows a depth of 70,000.
+These limits apply to the probes only. Finite comparisons do not close
+source obligations.
 
 ## Byte and client interfaces
 
@@ -318,11 +358,9 @@ on the positive single-byte mantissa, empty fee tag, peer key offset,
 attachment end and signature range. The three peer edits change two key
 strides and a fee cursor guard. Each must preserve the ordered item inventory and reopen its recorded IDs.
 
-The drivers compare results and check the dynamic contracts. The
-reader drivers also run tests and examples from the linked programs.
-An unknown check, unexplored ghost branch
-or dropped record fails the run. To reuse a driver from the same
-compiler build, pass `--driver FILE` to its Python script.
+The drivers compare results and check the dynamic contracts. They also
+run the tests and examples of the linked modules. To reuse a driver from
+the same compiler build, pass `--driver FILE` to its Python script.
 
 * [Blocks and identifiers](blocks.py) compare 1,520 calls per program.
   A separate unsigned LEB128 writer generates the nested lengths for
@@ -368,9 +406,9 @@ compiler build, pass `--driver FILE` to its Python script.
   the complete 1,198-, 1,843- and 7,003-byte frames and context digests
   for 4, 7 and 31 members. Each case includes refusal when one byte
   short. Counts of 32 and `usize::MAX` leave a sentinel output unchanged.
-  The 859 comparison calls use a specification depth of 8,192 and ten
-  million steps per check to evaluate the recursive frame checksum.
-  The four tests and 18 examples use the default specification limits.
+  The 859 comparison calls use a specification depth of 8,192 to evaluate
+  the recursive frame checksum. The four tests and 18 examples use the
+  default depth.
 
 ### Client requests and header boundaries
 
@@ -391,7 +429,7 @@ python3 -B "$diag/controls.py" --requests --kamotsu "$bin/kamotsu" "$work/iroha"
 python3 -B "$diag/wire_models.py" --controls
 ```
 
-* [Row selection](selection.rs) checks 700 direct calls and 831 batch
+* [Row selection](selection.mkt) checks 700 direct calls and 831 batch
   calls. For a single row the output takes `36 + table_len + 2 * key_len`
   bytes. The table uses ASCII letters, digits, underscore and dot.
   The key can contain any byte. An empty key selects a cell.
@@ -409,7 +447,7 @@ python3 -B "$diag/wire_models.py" --controls
   `--unreviewed` release verifies 263 obligations and reproduces 266
   files. Changing the row writer's bounds evidence to zero weights and
   updating its address must still fail arithmetic replay.
-* [Subscription frames](subscription.rs) checks a bitwise CRC64-XZ
+* [Subscription frames](subscription.mkt) checks a bitwise CRC64-XZ
   against the published check value and constructs all 49 frame bytes
   separately. It checks 363 subscriptions and 318 height paths across
   105 heights, including every one-bit value and decimal transitions.
@@ -501,7 +539,7 @@ not establish correspondence with the compiler or generated C.
 
 ### Compact signatures and transaction nonces
 
-The [signature driver](signature.rs) runs the linked private decoder
+The [signature driver](signature.mkt) runs the linked private decoder
 against [491 independent inputs](signature.py). It checks the exact
 64 output bytes on success. The canonical field length is 136, encoded
 as `88 01` in hexadecimal. Its body starts with the eight-byte
@@ -510,17 +548,18 @@ length marker and one data byte. The cases include every truncation,
 surplus bytes, noncanonical lengths and changes at every byte position.
 This check stops before cryptographic verification.
 
-The [nonce driver](nonce.rs) makes 3,318 calls across the fixed, compact
+The [nonce driver](nonce.mkt) makes 3,318 calls across the fixed, compact
 and dense layouts. It compares each of the 256 possible values in every
-byte position with Rust's little-endian reader. It checks absent options,
-present zero, malformed extents, extra bytes and the unchanged eight-byte
-TTL path. Both drivers reject undecided dynamic checks.
+byte position with a sum of digits. The driver frames the options itself,
+without the library's encoder. It checks absent options, present zero,
+malformed extents, extra bytes and the unchanged eight-byte TTL path.
+A false contract stops both drivers.
 
 The [independent signature model](CompactSignature.lean) proves that
 the canonical variable-length field and element relation is equivalent
 to the fixed offsets for all byte inputs, lengths and results. It also
 proves uniqueness of the output. This is a theorem about the mathematical
-relations. The interpreter and emitted C checks exercise the actual code.
+relations. The driver and emitted C checks exercise the actual code.
 
 The [nonce model](Nonce.lean) proves the four-byte result equals
 the generic little-endian sum and fits in a `u32`. It distinguishes a
@@ -608,13 +647,12 @@ that function must replay before the edit. The edited item must keep
 the same ordered inventory and reopen exactly the expected IDs with
 K0201. The TSV includes the entire linked program.
 
-Each reference script accepts `--driver FILE` for its own prebuilt Rust
-driver. The driver checks the loaded tree against the export digest.
-The scripts require the expected comparison counts even when a driver
-exits successfully. The stream transcript must also report all 19 tests
-and 60 examples in the client or 20 tests and 70 examples in the peer,
-with a positive count of checks held. These checks use synthetic inputs or published
-test material and need no network services.
+Each reference script accepts `--driver FILE` for a prebuilt driver.
+The driver refuses a source tree other than its own. The scripts require
+the expected comparison counts even when a driver exits successfully. The
+stream transcript must also report all 19 tests and 60 examples in the
+client or 20 tests and 70 examples in the peer. These checks use synthetic
+inputs or published test material and need no network services.
 
 * [Streaming and wire checks](streams.py) compare all 25 lanes of five
   initial states for each of the 25 supported Keccak-p round counts.
@@ -622,7 +660,7 @@ test material and need no network services.
   25 or `usize::MAX` rounds must fail without changing any lane. These
   140 calls are included in the 2,002 client and 2,101 peer comparisons.
   The suite also covers SHA-3, Keccak-256 and SHAKE.
-  The [driver](streams.rs) checks split writes and reads, invalid ranges
+  The [driver](streams.mkt) checks split writes and reads, invalid ranges
   and output preservation. It tries every byte in both positions of a
   hex pair. A separate BLAKE2b model rebuilds all 68 successive Merkle
   roots by reducing whole levels. Inputs include an empty range with a
@@ -637,23 +675,21 @@ test material and need no network services.
   changed at every position and two identical differences that would
   cancel in an XOR reduction.
 * [Argon2 addressing](indices.py) uses unbounded integers and the original
-  rank formula. The [driver](indices.rs) checks 63 ranks, 17,808 block
+  rank formula. The [driver](indices.mkt) checks 63 ranks, 17,808 block
   addresses and 165 little-endian word operations. Large configurations
   exercise address arithmetic without allocating the corresponding memory.
 * [Stream and authenticator vectors](ciphers.py) cover 30 ChaCha20 and
   HChaCha20 cases, including counter exhaustion, and 150 multipart
-  Poly1305 messages. The [driver](ciphers.rs) checks five Argon2id
+  Poly1305 messages. The [driver](ciphers.mkt) checks five Argon2id
   digests on one to four lanes with exact and spare workspace, plus
   11 refusals. One additional call encrypts a single byte into a
   524,304-byte destination, the size of the peer session scratch space.
-  Checking the unchanged suffix exhausts the default 2,000,000 steps
-  in five checks. With 10,000,000 steps per check for that call alone,
-  all 470 checks held. Both runs matched the expected byte and unchanged
-  suffix. The compiler and interpreter defaults are unchanged.
+  The contract compares the whole unchanged suffix. The interpreter needed
+  a raised step limit for this call. The compiled driver has no such limit.
   To regenerate the retained digests with the pinned
   Rust reference, run the commands below with a populated Cargo cache.
 * [Lattice vectors](lattice.py) check the digests of both upstream
-  answer files before decoding them. The [driver](lattice.rs) checks
+  answer files before decoding them. The [driver](lattice.mkt) checks
   packing at widths 1 through 16, independent polynomial evaluation,
   rounding, ML-KEM-768 key and ciphertext operations including implicit
   rejection, and ML-DSA-65 verification including offset ranges.
@@ -724,12 +760,11 @@ They reject any additional gaps, including an old proof that reopened
 while a different obligation closed. The full trial still has to pass
 `--require-complete`.
 
-The [reference generator](shared.py) and [interpreter driver](shared.rs)
-compare the exact linked program with independent expected values.
-Pass `--driver FILE` to reuse a driver built against the frozen compiler
-libraries. The driver checks the source digest, all original tests and
-every example in the selected modules. It rejects a failed or undecided
-contract, a dropped report or an unexplored ghost branch.
+The [reference generator](shared.py) and [driver](shared.mkt) compare
+the exact linked program with independent expected values. Pass `--driver
+FILE` to reuse a driver built with the frozen compiler. The driver checks
+the source digest, and its tests program runs all original tests and
+every example of the linked modules. A false contract stops either one.
 
 * Each curve gets 64 boundary pairs and 64 deterministic samples. The
   oracle uses Python integers for comparison, addition, subtraction
@@ -768,10 +803,10 @@ contract, a dropped report or an unexplored ghost branch.
 * [Peer authority](authority.py) compares 112 calls including both
   frame sizes, peers differing in each of 48 positions, reversed
   sender and receiver, identical peers and short buffers. The
-  [driver](authority.rs) compares every destination byte. The unit
+  [driver](authority.mkt) compares every destination byte. The unit
   tests independently check both published commitment digests.
 
-These comparisons exercise public test data in the interpreter. They
+These comparisons exercise public test data. They
 do not run live network sessions, establish constant-time execution,
 or certify all inputs. The [source edits](controls.py) separately
 check the open proof IDs and diagnostic codes for each changed item.
@@ -779,9 +814,9 @@ check the open proof IDs and diagnostic codes for each changed item.
 ## Consensus and transfer regressions
 
 Run these commands with the complete client and peer exports. The first
-two commands need the corresponding coverage reports. The interpreter
-probes need only the exported source directories. Use `--driver FILE`
-with a probe to reuse its matching Rust executable.
+two commands need the corresponding coverage reports. The probes need
+only the exported source directories. Use `--driver FILE` with a probe
+to reuse its matching driver.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
@@ -868,11 +903,11 @@ the edit invalidated and whether the item kept its ordered IDs and classes.
 
 The linked probes check the contract verdicts and actual return values.
 
-* [Account selection](membership.rs) compares 169 searches against 32-byte
+* [Account selection](membership.mkt) compares 169 searches against 32-byte
   chunks of the declared prefix. It tries a difference at each byte,
   truncated input, a match just outside the prefix and a full scan with
   the only matching account in slot 127.
-* [Lookup selection](selection.rs) builds the framed bit string separately,
+* [Lookup selection](selection.mkt) builds the framed bit string separately,
   with a leading one before each octet, including the zero delimiter.
   It checks 4,739 bit positions and 604 packed requests in both programs.
   Each possible table byte appears on its own and in the second row.
@@ -880,7 +915,7 @@ The linked probes check the contract verdicts and actual return values.
   The client adds three requests whose encoded sizes straddle 65,536.
   Its [700 direct and 831 batch calls](#client-requests-and-header-boundaries) compare the entire destination and returned length
   with a JSON encoding, including the untouched suffix or refused buffer.
-* [Relay extraction](relay.rs) compares the returned Boolean and all 1,088
+* [Relay extraction](relay.mkt) compares the returned Boolean and all 1,088
   destination bytes in 1,107 calls. It tests truncated and extended frames,
   nonzero bytes just outside the interval and one set bit at each payload
   byte. Native replay establishes the copy at offset 214 and refusal for
@@ -899,22 +934,22 @@ not supply evidence to the native verifier.
 
 ### Committee and epoch readers
 
-The [committee probe](consensus.rs) executes ten original tests and
+The [committee probe](consensus.mkt) executes ten original tests and
 58 examples in `sumeragi`, `qc_wire`, `da_manifest` and `epoch_boundary`.
 It compares complete returned records, including the unused bitmap bytes.
 Both exports gave the same results.
 
-| Input | Cases | Accepted | Checks held |
-| --- | ---: | ---: | ---: |
-| Signer bitmap prefixes | 2,275 | 99 | 120,232 |
-| Global roster prefixes | 261 | 10 | 83,854 |
-| Certificate shapes | 615 | 21 | 6,589 |
-| Timeout shapes | 1,131 | 100 | 36,383 |
-| Compact certificates | 354 | 8 | 151,623 |
-| Result transcripts and spans | 55 | 6 | 214,921 |
-| Framed votes | 34 | 24 | 250,082 |
+| Input | Cases | Accepted |
+| --- | ---: | ---: |
+| Signer bitmap prefixes | 2,275 | 99 |
+| Global roster prefixes | 261 | 10 |
+| Certificate shapes | 615 | 21 |
+| Timeout shapes | 1,131 | 100 |
+| Compact certificates | 354 | 8 |
+| Result transcripts and spans | 55 | 6 |
+| Framed votes | 34 | 24 |
 
-The shape cases compare the result with a separate Rust implementation.
+The shape cases compare the result with a separate implementation in the driver.
 It enumerates the selected seats in roster order and takes the maximum
 of present reports. Cases include mismatched column lengths, equal
 maxima, reports beyond the current view and changes to each context byte.
@@ -932,19 +967,19 @@ SHA-256 commitments and the exact accepted payload range.
 The [epoch probe](epoch.py) uses nine pinned Rust fixture files for
 activation, cancellation and retention. It checks the incumbent and next
 epoch, context hashes, ordering, roster keys, proof bytes and roots. The
-[driver](epoch.rs) exercises 11 malformed epochs, ten malformed rosters,
+[driver](epoch.mkt) exercises 11 malformed epochs, ten malformed rosters,
 two unrelated pairs and one oversized context. Changing a proof byte
 changes the context hash and returned bytes. These private readers treat
 the proof as opaque. The probe stops before BLS admission and the public
-`successor` call. All 62 calls completed with 365,664 checks held per
-export, with a specification depth limit of 1,400.
+`successor` call. The 62 calls per export use a specification depth of
+1,400.
 
 ### Transfer instructions
 
 The [transfer probe](transfer.py) pins the 285-byte RPC fixture taken
 from the linked module. It executes eight tests and 24 examples, then
 checks 1,160 instruction and cursor cases, including every truncation and
-one low-bit edit per byte. The [driver](transfer.rs) compares 217 compact
+one low-bit edit per byte. The [driver](transfer.mkt) compares 217 compact
 amount encodings, 660 magnitude widths and framing edits, 396 compact
 fields and 2,772 tagged variants. It checks returned spans, rejection of
 truncations and extra bytes, and the cursor after a failed read. It also
@@ -969,21 +1004,20 @@ next offset on success and cursor limits on failure.
 
 Inputs exercise duplicate keys, reordered fields, invalid bytes outside
 the selected span, integer boundaries, malformed decimals, unpaired
-surrogates and the nesting limit. The [driver](genesis.rs) raises the
-specification recursion limit from 1,000 to 2,048 so the UTF-8 predicate
-can inspect a 1,066-byte duplicate context fixture. It recorded 1,554,516
-held checks per export with contracts enabled throughout.
+surrogates and the nesting limit. The [driver](genesis.mkt) raises the
+specification recursion limit from 1,024 to 2,048 so the UTF-8 predicate
+can inspect a 1,066-byte duplicate context fixture.
 
 ## BLAKE3 stream checks
 
 Regenerate the 48 [original BLAKE3 1.8.7 outputs](blake3_vectors.txt)
-from the repository root with either [bootstrapped compiler](../../../../selfhost/README.md#start-without-rust).
+from the repository root with either [bootstrapped compiler](../../../../toolchain/README.md#start-without-rust).
 These commands need no library checkout.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-sh "$study/blake3-reference.sh" target/selfhost/makoto-seed > reference.txt
-sh "$study/blake3-reference.sh" target/selfhost/makoto-checked > reference.txt
+sh "$study/blake3-reference.sh" target/toolchain/makoto-seed > reference.txt
+sh "$study/blake3-reference.sh" target/toolchain/makoto-checked > reference.txt
 ```
 
 The independent [Makoto reference](blake3_reference.mkt) processes whole
@@ -1001,8 +1035,8 @@ to the `libraries/blake3` directory of the
 
 ```sh
 export PATH=/usr/bin:/bin
-export BIN=$PWD/target/selfhost
-sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
+export BIN=$PWD/target/toolchain
+sh toolchain/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
 ```
 
 The runner identifies the exact package by its source lock. It runs
@@ -1016,26 +1050,25 @@ stream. The runner also requires rejection of a missing record, a
 duplicate and a change to byte 193. Set `SANITIZE=1` for address and
 undefined behavior checks.
 
-The historical [interpreter study](blake3.py) uses the complete patched
-library in a Makoto 0.2 consumer and checks its tree digest and the
-SHA-256 of the bundled vectors. Pass the matching prebuilt `--driver PATH`
-and an optional client or peer export. Use `--seed PATH` to regenerate
+The [stream study](blake3.py) runs that command on the package of the
+trial revision, or on the one in an optional client or peer export, and
+checks the SHA-256 of the bundled vectors. Use `--seed PATH` to regenerate
 the vectors or `--vectors DIR` to read a saved `reference.txt`. Both
 must match the bundled bytes exactly. Proof controls also require
-`--controls` and `--kamotsu PATH`. The remaining CI job runs `--controls`
-without a driver and still builds the original interpreter. The runtime
-check does not count interpreter steps or establish the source proofs.
+`--controls` and `--kamotsu PATH`. They use the complete patched library
+in a Makoto 0.2 consumer and check its tree digest. The runtime check does
+not establish the source proofs.
 
-The [driver](blake3.rs) matched 48 digest prefixes and 480 extended
-outputs for unkeyed streams and key derivation with empty and UTF-8
-contexts. It starts every destination byte at the complement of the
+The [streaming consumer](blake3_runtime.mkt) matches 48 digest prefixes
+and 480 extended outputs for unkeyed streams and key derivation with
+empty and UTF-8 contexts. It starts every destination byte at the complement of the
 expected value, checks counters after each input byte and continues each
 stream after finalization. Synthetic stack contents exercise 54 carry
 lengths, the last permitted byte and seven atomic refusals. Those
 synthetic checks concern counters and stack access only.
 
 The consumer replayed 666 of 678 obligations. Both original tests and
-12 examples passed with default interpreter limits. The proof tracks
+12 examples pass. The proof tracks
 occupied levels by the population count of completed chunks. Given a
 stream state, the contracts specify the final digest and every byte
 of the extended output. The specification checks each block together

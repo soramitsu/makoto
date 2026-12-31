@@ -1,0 +1,56 @@
+; At the return from the lookup, the actual input and the value
+; fetched from the vector are both live. The signature judgment
+; records the type of that input before the type pointer is cached.
+(def IcAnswer (-> KH MsDecode MsState MsWord MsWord Prop)
+  (fn h KH d MsDecode S MsState t MsWord v MsWord
+    (And (McLive S t)
+      (And (McLive S v) (KsLookup (MbSmall (KsType h)) (d S t) (d S v))))))
+(def IcReads (-> KH MsDecode RwMemory RwKey RwAddr MsState RwAddr BiI Prop)
+  (fn h KH d MsDecode m RwMemory key RwKey word RwAddr S MsState A RwAddr n BiI
+    (Pi t MsWord tag BiI x BiI i BiI v MsWord
+      (-> (RwView m (RwCompact key) S) (IcFields m word S t tag x)
+          (IlLookup A n tag x i v) (IcAnswer h d S t v)))))
+(thm IcLookup
+  (-> BiInj BiSep BiKeys (Pi h KH d MsDecode m RwMemory key RwKey word RwAddr
+      S MsState A RwAddr n BiI
+    (-> (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+        (McDecode d S) (BiLe n Pk11)
+        (Pi tag BiI x BiI i BiI v MsWord (-> (IlLookup A n tag x i v) (IcFound h d S i v)))
+        (IcReads h d m key word S A n))))
+  (fn inj BiInj sep BiSep keys BiKeys h KH d MsDecode m RwMemory key RwKey word RwAddr
+      S MsState A RwAddr n BiI dict (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      read (McDecode d S) le (BiLe n Pk11)
+      access (Pi tag BiI x BiI i BiI v MsWord (-> (IlLookup A n tag x i v) (IcFound h d S i v)))
+      t MsWord tag BiI x BiI i BiI v MsWord view (RwView m (RwCompact key) S)
+      fields (IcFields m word S t tag x) lookup (IlLookup A n tag x i v)
+    (let k (PzKey key word tag (word x))
+    (let code (IcDecoded inj sep (KsType h) d m key word S t A n tag x i v
+      dict read view fields le lookup)
+      (pair (McLive S t) (And (McLive S v) (KsLookup (MbSmall (KsType h)) (d S t) (d S v)))
+        (left (McLive S t) (RwEqual (McRow S t) k) (IcCompact m key word S t tag x view fields))
+        (IcDeclared inj sep keys h d S t A n tag x i v code lookup (access tag x i v lookup)))))))
+(thm IcBefore
+  (-> BiInj BiSep BiKeys (Pi h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      S MsState A RwAddr n BiI W MsState
+    (-> (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+        (BiLe n Pk11) (IpAccess h d m key flag S A n)
+        (IaLoad d m key flag S W) (McDecode d W) (IcReads h d m key word W A n))))
+  (fn inj BiInj sep BiSep keys BiKeys h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      S MsState A RwAddr n BiI W MsState
+      dict (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      bound (BiLe n Pk11) access (IpAccess h d m key flag S A n)
+      grow (IaLoad d m key flag S W) read (McDecode d W)
+    (IcLookup inj sep keys h d m key word W A n dict read bound
+      (fn tag BiI x BiI i BiI v MsWord (access W tag x i v grow)))))
+(def IcReady (-> KH MsDecode RwMemory RwKey RwAddr MsState RwAddr Prop)
+  (fn h KH d MsDecode m RwMemory key RwKey word RwAddr S MsState A RwAddr
+    (Pi W MsState (-> (McPrefix S W) (McDecode d W) (IcReads h d m key word W A Pk11)))))
+(thm IcLater
+  (-> BiInj BiSep BiKeys (Pi h KH d MsDecode m RwMemory key RwKey word RwAddr S MsState A RwAddr
+    (-> (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+        (PnReach d S) (IlAccess h d S A) (IcReady h d m key word S A))))
+  (fn inj BiInj sep BiSep keys BiKeys h KH d MsDecode m RwMemory key RwKey word RwAddr S MsState A RwAddr
+      dict (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      reach (PnReach d S) access (IlAccess h d S A) W MsState prefix (McPrefix S W) read (McDecode d W)
+    (IcLookup inj sep keys h d m key word W A Pk11 dict read (BiSelf Pk11)
+      (IgAccess h d S A W reach access prefix read))))

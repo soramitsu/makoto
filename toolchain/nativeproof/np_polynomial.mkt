@@ -1,0 +1,434 @@
+// Integer polynomials of a small degree as linear rows. A column for x*y can
+// always take the value x*y. Two premises that are not negative have a
+// product that is not negative, and it becomes a row only when the input
+// already names all of its monomials.
+use np_goal::Goal;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::high;
+use np_num::int_value;
+use np_num::join;
+use np_num::low;
+use np_rows::Branches;
+use np_rows::add_cell;
+use np_rows::open_branch;
+use np_rows::refuse;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_POW2;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::head;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+// A term of a polynomial: a monomial and the two words of its coefficient.
+// A monomial has up to three atoms, each 21 bits from the top one down, in
+// ascending order. So the order of the numbers is the order of the lists.
+pub const TERM: usize = 3;
+const ATOM: u64 = 2097152;
+const MAX_TERMS: usize = 32;
+const MAX_ATOMS: u64 = 128;
+const MAX_COLUMNS: usize = 64;
+const MAX_INPUT: usize = 96;
+const MAX_ROWS: usize = 128;
+// No polynomial.
+pub const NONE: usize = 18446744073709551615;
+
+// The terms of polynomial i end at ends[i], in the order of their monomials.
+pub struct Polys { pub cells: Vec<u64>, pub ends: Vec<u64> }
+pub fn no_polys() -> Polys uses alloc { let p = Polys { cells: vec_new(), ends: vec_new() }; p }
+
+struct Context {
+    vars: Table,
+    // The number of each opaque term plus one.
+    atoms: Table,
+    size: u64,
+    fuel: usize,
+    p: Polys,
+}
+
+pub fn start(p: &Polys, i: usize) -> usize { if i == 0 { 0 } else { p.ends[i-1] as usize } }
+pub fn end_of(p: &Polys, i: usize) -> usize { p.ends[i] as usize }
+pub fn keep(p: &mut Polys, v: &[u64]) -> usize uses alloc {
+    for i in 0usize..v.len() { push(&mut p.cells,v[i]); }
+    push(&mut p.ends,p.cells.len() as u64);
+    p.ends.len()-1
+}
+
+// Add c times a monomial. Answer false at a limit.
+pub fn place(v: &mut Vec<u64>, m: u64, c: i128) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < v.len() && v[i] < m { i += TERM; }
+    let mut known = false;
+    if i < v.len() { known = v[i] == m; }
+    if known {
+        let sum = np_num::add(join(v[i+1],v[i+2]),c);
+        if !sum.good { return false; }
+        v[i+1] = low(sum.v);
+        v[i+2] = high(sum.v);
+        if sum.v == 0 {
+            for j in i+TERM..v.len() { v[j-TERM] = v[j]; }
+            for k in 0usize..TERM { let gone = pop(&mut v); }
+        }
+    } else if c != 0 {
+        for k in 0usize..TERM { push(&mut v,0); }
+        let mut j = v.len();
+        while j > i+TERM { j -= 1; v[j] = v[j-TERM]; }
+        v[i] = m;
+        v[i+1] = low(c);
+        v[i+2] = high(c);
+    }
+    v.len() <= TERM*MAX_TERMS
+}
+
+pub fn coordinate(p: &mut Polys, m: u64, c: i128) -> usize uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    let fits = place(&mut v,m,c);
+    keep(&mut p,&v)
+}
+
+// a + sign*b
+pub fn sum(p: &mut Polys, a: usize, b: usize, sign: i128) -> usize uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    for i in start(&p,a)..end_of(&p,a) { push(&mut v,p.cells[i]); }
+    let mut i = start(&p,b);
+    while i < end_of(&p,b) {
+        let c = np_num::mul(join(p.cells[i+1],p.cells[i+2]),sign);
+        if !c.good { return NONE; }
+        if !place(&mut v,p.cells[i],c.v) { return NONE; }
+        i += TERM;
+    }
+    keep(&mut p,&v)
+}
+pub fn negative(p: &mut Polys, a: usize) -> usize uses alloc {
+    let zero = coordinate(&mut p,0,0);
+    sum(&mut p,zero,a,-1)
+}
+
+pub fn degree(m: u64) -> usize {
+    if m == 0 { return 0; }
+    if m % (ATOM*ATOM) == 0 { return 1; }
+    if m % ATOM == 0 { 2 } else { 3 }
+}
+pub fn atom_at(m: u64, i: usize) -> u64 { if i == 0 { m/(ATOM*ATOM) } else if i == 1 { m/ATOM%ATOM } else { m%ATOM } }
+pub fn atom(i: u64) -> u64 { i*ATOM*ATOM }
+pub fn pair(i: u64, j: u64) -> u64 { i*ATOM*ATOM+j*ATOM }
+
+// The product of two monomials with at most three atoms together.
+pub fn times(a: u64, b: u64) -> u64 {
+    let n = degree(a);
+    let k = degree(b);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut m = 0u64;
+    for at in 0usize..3 {
+        let mut x = 0u64;
+        if i < n && (j >= k || atom_at(a,i) <= atom_at(b,j)) { x = atom_at(a,i); i += 1; }
+        else if j < k { x = atom_at(b,j); j += 1; }
+        m = m*ATOM+x;
+    }
+    m
+}
+
+// Write the product into `v`, which is empty before.
+pub fn product(p: &Polys, a: usize, b: usize, v: &mut Vec<u64>) -> bool uses alloc {
+    let mut i = start(&p,a);
+    while i < end_of(&p,a) {
+        let mut j = start(&p,b);
+        while j < end_of(&p,b) {
+            if degree(p.cells[i])+degree(p.cells[j]) > 3 { return false; }
+            let c = np_num::mul(join(p.cells[i+1],p.cells[i+2]),join(p.cells[j+1],p.cells[j+2]));
+            if !c.good { return false; }
+            if !place(&mut v,times(p.cells[i],p.cells[j]),c.v) { return false; }
+            j += TERM;
+        }
+        i += TERM;
+    }
+    true
+}
+
+// Whether a term is an integer that a column can stand for.
+fn is_atom(c: &Context, d: &Definitions, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { let of = get(&c.vars,arg(&t,a,0)); return of != 0 && kind(&t,of) == INT_C; }
+    if k == INFIX { let op = arg(&t,a,0); return op == DIV || op == MOD; }
+    if k == CITE { return kind(&t,arg(&t,a,0)) == INT_C; }
+    if k != APP { return false; }
+    let f = arg(&t,a,0);
+    let n = count(&t,a)-1;
+    if kind(&t,f) == SPECFN { return np_defs::arity(&d,f) == n && kind(&t,np_defs::result_carrier(&d,f)) == INT_C; }
+    let h = head(&t,a);
+    if h == F_LEN || h == F_POW2 || h == F_BAND || h == F_BOR || h == F_BXOR || h == F_TDIV || h == F_TMOD { return true; }
+    if h != F_GET || n != 2 { return false; }
+    let s = arg(&t,a,1);
+    if kind(&t,s) != VAR { return false; }
+    let of = get(&c.vars,arg(&t,s,0));
+    of != 0 && kind(&t,of) == LIST_C && kind(&t,arg(&t,of,0)) == INT_C
+}
+
+// The polynomial of a term, or NONE.
+fn term(c: &mut Context, d: &Definitions, a: u64, depth: usize, t: &Terms) -> usize uses alloc {
+    if depth > 64 || c.fuel == 0 { return NONE; }
+    c.fuel -= 1;
+    let k = kind(&t,a);
+    if k == INT {
+        let n = int_value(&t,a);
+        return if n.good { coordinate(&mut c.p,0,n.v) } else { NONE };
+    }
+    if k == NEG {
+        let x = term(&mut c,&d,arg(&t,a,0),depth+1,&t);
+        return if x == NONE { NONE } else { negative(&mut c.p,x) };
+    }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        if op == ADD || op == SUB || op == MUL {
+            let x = term(&mut c,&d,left(&t,a),depth+1,&t);
+            if x == NONE { return NONE; }
+            let y = term(&mut c,&d,right(&t,a),depth+1,&t);
+            if y == NONE { return NONE; }
+            if op != MUL { return sum(&mut c.p,x,y,if op == ADD { 1i128 } else { -1i128 }); }
+            let mut v: Vec<u64> = vec_new();
+            return if product(&c.p,x,y,&mut v) { keep(&mut c.p,&v) } else { NONE };
+        }
+    }
+    if !is_atom(&c,&d,a,&t) || c.size > MAX_ATOMS { return NONE; }
+    let mut id = get(&c.atoms,a);
+    if id == 0 { c.size += 1; id = c.size; set(&mut c.atoms,a,id); }
+    coordinate(&mut c.p,atom(id),1)
+}
+
+fn strict(p: &mut Polys, a: usize) -> usize uses alloc {
+    let one = coordinate(&mut p,0,1);
+    sum(&mut p,a,one,-1)
+}
+fn opposite(op: u64) -> u64 {
+    if op == LE { return GT; }
+    if op == LT { return GE; }
+    if op == GE { return LT; }
+    if op == GT { return LE; }
+    if op == EQ { return NE; }
+    if op == NE { EQ } else { AND }
+}
+
+// The rows of a comparison with the given truth value, each a polynomial
+// that is not negative. The answer is the number of alternatives: one with
+// all rows, two with one row each, or 0 for another proposition.
+fn comparison(c: &mut Context, d: &Definitions, from: u64, yes: bool, rows: &mut Vec<u64>, t: &Terms) -> usize uses alloc {
+    let mut a = from;
+    let mut positive = yes;
+    while kind(&t,a) == NOT { a = arg(&t,a,0); positive = !positive; }
+    if kind(&t,a) != INFIX { return 0; }
+    let mut op = arg(&t,a,0);
+    if !positive { op = opposite(op); if op == AND { return 0; } }
+    let y = term(&mut c,&d,right(&t,a),0,&t);
+    if y == NONE { return 0; }
+    let x = term(&mut c,&d,left(&t,a),0,&t);
+    if x == NONE { return 0; }
+    let mut row = sum(&mut c.p,y,x,-1);
+    if row == NONE { return 0; }
+    if op == GE || op == GT { row = negative(&mut c.p,row); if row == NONE { return 0; } }
+    if op == LE || op == GE { push(&mut rows,row as u64); return 1; }
+    if op == LT || op == GT {
+        let less = strict(&mut c.p,row);
+        if less == NONE { return 0; }
+        push(&mut rows,less as u64);
+        return 1;
+    }
+    if op != EQ && op != NE { return 0; }
+    let mut other = negative(&mut c.p,row);
+    if other == NONE { return 0; }
+    if op == NE {
+        other = strict(&mut c.p,other);
+        if other == NONE { return 0; }
+        row = strict(&mut c.p,row);
+        if row == NONE { return 0; }
+    }
+    push(&mut rows,other as u64);
+    push(&mut rows,row as u64);
+    if op == EQ { 1 } else { 2 }
+}
+
+pub fn coefficient(p: &Polys, i: usize, m: u64) -> i128 {
+    let mut k = start(&p,i);
+    while k < end_of(&p,i) {
+        if p.cells[k] == m { return join(p.cells[k+1],p.cells[k+2]); }
+        k += TERM;
+    }
+    0
+}
+pub fn is_poly(p: &Polys, i: usize, v: &[u64]) -> bool {
+    let from = start(&p,i);
+    if end_of(&p,i)-from != v.len() { return false; }
+    for k in 0usize..v.len() { if p.cells[from+k] != v[k] { return false; } }
+    true
+}
+pub fn holds(p: &Polys, rows: &[u64], v: &[u64]) -> bool {
+    for i in 0usize..rows.len() { if is_poly(&p,rows[i] as usize,&v) { return true; } }
+    false
+}
+
+// Whether a product adds to the known monomials nothing but their relation.
+fn observed(v: &[u64], columns: &[u64]) -> bool {
+    let mut lifted = false;
+    let mut i = 0usize;
+    while i < v.len() {
+        if !contains(&columns,v[i]) { return false; }
+        if degree(v[i]) >= 2 { lifted = true; }
+        i += TERM;
+    }
+    lifted
+}
+
+// The matrix of one case. Leaving out other consequences only makes the
+// system weaker, so it never loses a counterexample.
+fn matrix(p: &mut Polys, input: &[u64], out: &mut Branches) -> bool uses alloc {
+    let mut rows = np_goal::duplicate(&input);
+    let mut columns: Vec<u64> = vec_new();
+    push(&mut columns,0);
+    for i in 0usize..rows.len() {
+        let mut k = start(&p,rows[i] as usize);
+        while k < end_of(&p,rows[i] as usize) {
+            if !contains(&columns,p.cells[k]) { push(&mut columns,p.cells[k]); }
+            k += TERM;
+        }
+    }
+    if columns.len() > MAX_COLUMNS+1 || rows.len() > MAX_INPUT { return false; }
+    np_map::sort(&mut columns);
+    let n = rows.len();
+    for i in 0usize..n {
+        for j in i..n {
+            if rows.len() >= MAX_ROWS { break; }
+            let mut v: Vec<u64> = vec_new();
+            if !product(&p,rows[i] as usize,rows[j] as usize,&mut v) { continue; }
+            if observed(&v,&columns) && !holds(&p,&rows,&v) { let own = keep(&mut p,&v); push(&mut rows,own as u64); }
+        }
+    }
+    for i in 0usize..columns.len() {
+        let m = columns[i];
+        if degree(m) == 2 && atom_at(m,0) == atom_at(m,1) && rows.len() < MAX_ROWS {
+            let own = coordinate(&mut p,m,1);
+            push(&mut rows,own as u64);
+        }
+    }
+    open_branch(&mut out,rows.len(),columns.len());
+    for i in 0usize..rows.len() {
+        for j in 0usize..columns.len() { add_cell(&mut out,coefficient(&p,rows[i] as usize,columns[j])); }
+    }
+    true
+}
+
+// The cases of a goal. The rows of case i end at ends[i].
+struct Cases { rows: Vec<u64>, ends: Vec<u64> }
+
+// Join every case with every alternative, unless there are too many.
+fn extend(cases: &mut Cases, rows: &[u64], alternatives: usize) uses alloc {
+    if cases.ends.len()*alternatives > 8 { return; }
+    let mut from = 0u64;
+    for i in 0usize..cases.ends.len() {
+        if cases.ends[i]-from > 84 { return; }
+        from = cases.ends[i];
+    }
+    let mut all: Vec<u64> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    from = 0;
+    for i in 0usize..cases.ends.len() {
+        for k in 0usize..alternatives {
+            for j in (from as usize)..(cases.ends[i] as usize) { push(&mut all,cases.rows[j]); }
+            for j in 0usize..rows.len() { if alternatives == 1 || j == k { push(&mut all,rows[j]); } }
+            push(&mut ends,all.len() as u64);
+        }
+        from = cases.ends[i];
+    }
+    cases.rows = all;
+    cases.ends = ends;
+}
+
+// Add the branches of a goal over products of its integers.
+pub fn lower(d: &Definitions, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let vars = np_goal::carriers(&g);
+    let atoms = new_table();
+    let polys = no_polys();
+    let mut c = Context { vars: vars, atoms: atoms, size: 0, fuel: 30000, p: polys };
+    let mut cases = Cases { rows: vec_new(), ends: vec_new() };
+    push(&mut cases.ends,0);
+    let mut first: Vec<u64> = vec_new();
+    let n = comparison(&mut c,&d,g.claim,false,&mut first,&t);
+    if n == 0 { return refuse(&mut out,b"unsupported polynomial conclusion",&mut t); }
+    extend(&mut cases,&first,n);
+    let mut todo: Vec<u64> = vec_new();
+    let mut i = g.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,g.hyps[i]); }
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if np_term::is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); continue; }
+        let mut rows: Vec<u64> = vec_new();
+        let k = comparison(&mut c,&d,a,true,&mut rows,&t);
+        if k > 0 { extend(&mut cases,&rows,k); }
+    }
+    let mut from = 0usize;
+    for j in 0usize..cases.ends.len() {
+        let to = cases.ends[j] as usize;
+        if !matrix(&mut c.p,&cases.rows[from..to],&mut out) { return refuse(&mut out,b"native proof limit: polynomial matrix",&mut t); }
+        from = to;
+    }
+    true
+}
+
+fn cases() -> bool uses alloc {
+    let a = atom(1);
+    let ab = times(a,atom(2));
+    let mut good = ab == pair(1,2) && times(atom(2),a) == ab && times(ab,a) == pair(1,1)+2 && times(0,ab) == ab;
+    good = good && degree(0) == 0 && degree(a) == 1 && degree(ab) == 2 && degree(times(ab,a)) == 3;
+    let mut p = no_polys();
+    // (x + 1)(x - 1) = x*x - 1, at the edge of the two words too.
+    let x = coordinate(&mut p,a,1);
+    let one = coordinate(&mut p,0,1);
+    let up = sum(&mut p,x,one,1);
+    let down = sum(&mut p,x,one,-1);
+    let mut v: Vec<u64> = vec_new();
+    good = good && product(&p,up,down,&mut v) && v.len() == 2*TERM;
+    let square = keep(&mut p,&v);
+    good = good && coefficient(&p,square,0) == -1 && coefficient(&p,square,times(a,a)) == 1 && coefficient(&p,square,a) == 0;
+    let least = coordinate(&mut p,a,np_num::MIN);
+    good = good && negative(&mut p,least) == NONE && sum(&mut p,least,x,-1) == NONE;
+    let more = sum(&mut p,least,x,1);
+    good && coefficient(&p,more,a) == np_num::MIN+1
+}
+#[test]
+fn polynomial_test() uses alloc { let good = cases(); assert good; }

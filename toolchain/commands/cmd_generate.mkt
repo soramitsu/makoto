@@ -1,0 +1,233 @@
+// kamotsu generate [--check | --inputs-digest]: run the generator that the
+// manifest pins and write, or compare, the sources it declares.
+//
+// A package without a source lock is read directly. With one, the root
+// comes from its package graph, and only an editable root is written.
+// `check_node` is the check that every compilation makes for each package
+// of its graph.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_graph::Loaded;
+use cmd_graph::member;
+use cmd_report::Reporter;
+use wasm_exec::Files;
+use wasm_generator::Recipe;
+
+pub const WRITE: usize = 0;
+pub const CHECK: usize = 1;
+pub const DIGEST: usize = 2;
+
+const KAMOTSU: [u8; 7] = b"Kamotsu";
+
+// The names in an array, sorted and without contents.
+fn names(d: &Doc, list: usize) -> Files uses alloc {
+    let mut all = cert_value::new();
+    let set = cert_value::table(&mut all);
+    let mut c = cert_value::first(&d,list);
+    while c != NONE {
+        let path = cert_value::text(&d,c);
+        if find(&all,set,&path) == NONE { cert_value::put_flag(&mut all,set,&path,true); }
+        c = cert_value::next(&d,c);
+    }
+    let mut out = wasm_exec::no_files();
+    let rows = cert_value::members(&all,set);
+    for i in 0usize..rows.len() { let path = cert_value::key(&all,rows[i]); wasm_exec::add_file(&mut out,&path,b""); }
+    out
+}
+
+fn recipe(d: &Doc, table: usize) -> Recipe uses alloc {
+    let tool = member(&d,table,b"tool");
+    let tool_sha256 = member(&d,table,b"tool_sha256");
+    let inputs = names(&d,find(&d,table,b"inputs"));
+    let inputs_sha256 = member(&d,table,b"inputs_sha256");
+    let outputs = names(&d,find(&d,table,b"outputs"));
+    Recipe { tool: tool, tool_sha256: tool_sha256, inputs: inputs, inputs_sha256: inputs_sha256, outputs: outputs }
+}
+
+// A file of a package in the graph.
+fn captured(t: &Loaded, name: &[u8], path: &[u8]) -> Vec<u8> uses alloc {
+    let whole = src_object::below(&name,&path);
+    match src_object::find(&t.g.files,&whole) { Some(at) => { return src_object::contents(&t.g.files,at); }, None => {}, }
+    cert_text::copy(b"")
+}
+
+// The captured inputs of the generator of a package.
+fn inputs(t: &Loaded, name: &[u8], made: &Recipe) -> Files uses alloc {
+    let mut out = wasm_exec::no_files();
+    for i in 0usize..wasm_exec::file_count(&made.inputs) {
+        let path = wasm_run::name(&made.inputs,i);
+        let data = captured(&t,&name,&path);
+        wasm_exec::add_file(&mut out,&path,&data);
+    }
+    out
+}
+
+// Replay the generator of a package, if it has one, against the captured
+// bytes. The answer says what is wrong, or nothing. No file is written.
+pub fn check_node(t: &Loaded, n: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let table = cmd_graph::of_manifest(&t,n,b"generator");
+    if cert_value::kind(&t.g.d,table) != cert_value::TABLE { return cert_text::copy(b""); }
+    let own = recipe(&t.g.d,table);
+    let files = inputs(&t,&name,&own);
+    let tool = captured(&t,&name,&own.tool);
+    let mut made = wasm_exec::no_files();
+    let problem = wasm_generator::execute(&own,&tool,&files,&mut made);
+    if problem.len() > 0 { return fill(b"generator for {}: {}",&name,&problem,b""); }
+    for i in 0usize..wasm_exec::file_count(&made) {
+        let path = wasm_run::name(&made,i);
+        let whole = src_object::below(&name,&path);
+        let same = match src_object::find(&t.g.files,&whole) {
+            Some(at) => { let data = src_object::contents(&t.g.files,at); wasm_generator::is_generated(&made,i,&data) },
+            None => false,
+        };
+        if !same { return fill(b"generated source `{}` in {} differs from the pinned generator's output; run `kamotsu generate` in its editable checkout",&path,&name,b""); }
+    }
+    cert_text::copy(b"")
+}
+
+fn refuse(r: &mut Reporter, words: &[u8]) -> i32 uses alloc,io { cmd_report::refuse(&mut r,b"K0003",&words); 1 }
+
+fn refuse_with(r: &mut Reporter, words: &[u8], name: &[u8], why: &[u8]) -> i32 uses alloc,io {
+    let text = fill(&words,&name,&why,b"");
+    refuse(&mut r,&text)
+}
+
+fn show_digest(r: &Reporter, files: &Files) -> i32 uses alloc,io {
+    let digest = wasm_generator::inputs_digest(&files);
+    if !r.json { let line = fill(b"{}\n",&digest,b"",b""); cmd_report::text(&r,&line); return 0; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"inputs_sha256",&digest);
+    cmd_report::record(&r,b"generator-inputs",&mut d,t);
+    0
+}
+
+// `updated` is below zero after a comparison.
+fn done(r: &Reporter, own: &Recipe, updated: i64) -> i32 uses alloc,io {
+    let count = wasm_exec::file_count(&own.outputs);
+    let mut total: Vec<u8> = vec_new();
+    cert_text::number(&mut total,count as u64);
+    let mut words: Vec<u8> = vec_new();
+    if updated < 0 { let text = fill(b"checked {} generated sources",&total,b"",b""); put(&mut words,&text); }
+    else { let text = fill(b"reproduced {} generated sources, updated ",&total,b"",b""); put(&mut words,&text); cert_text::signed(&mut words,updated); }
+    cmd_report::status(&r,&KAMOTSU,&words);
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"tool",&own.tool);
+    cert_value::put_text(&mut d,t,b"tool_sha256",&own.tool_sha256);
+    cert_value::put_text(&mut d,t,b"inputs_sha256",&own.inputs_sha256);
+    let list = cert_value::put_array(&mut d,t,b"outputs");
+    for i in 0usize..count { let path = wasm_run::name(&own.outputs,i); cert_value::push_text(&mut d,list,&path); }
+    if updated < 0 { let none = cert_value::null(&mut d); cert_value::member(&mut d,t,b"updated",none); }
+    else { cert_value::put_integer(&mut d,t,b"updated",updated); }
+    cmd_report::record(&r,b"generator",&mut d,t);
+    0
+}
+
+fn publish(r: &mut Reporter, dir: i64, own: &Recipe, made: &Files) -> i32 uses alloc,env,fs,io {
+    let outcome = wasm_files::publish_in(dir,&made);
+    if outcome.problem.len() > 0 { return refuse_with(&mut r,b"cannot publish generated sources: {}{}",b"",&outcome.problem); }
+    done(&r,&own,outcome.changed as i64)
+}
+
+fn rendered(list: &diag::Diagnostics, files: &diag::Sources) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    diag::render_all(&mut out,&list,&files);
+    out
+}
+
+// A root with a source lock. `dir` is the open package directory.
+fn in_graph(r: &mut Reporter, dir: i64, root: &[u8], mode: usize, d: &Doc, lock: usize) -> i32 uses alloc,env,fs,io,time {
+    let editable = src_lock::is_editable(&d,lock);
+    if mode == WRITE && !editable { return refuse(&mut r,b"this root uses immutable pinned sources; run generate --check here or generate in an editable checkout"); }
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let objects = src_graph::store(&root);
+    let mut good = true;
+    if editable {
+        // The outputs may be missing before the first run.
+        let mut from = src_graph::source(src_graph::MIXED,&objects,b"");
+        good = src_control::editable(&root,&d,lock,true,&mut from.known,&mut list,&mut files);
+        if good { good = src_control::complete(&d,lock,&objects,&mut from,&mut t.g,&mut list,&mut files); }
+    } else { good = src_control::load(&d,lock,&objects,&root,&mut t.g,&mut list,&mut files); }
+    if !good { let words = rendered(&list,&files); return refuse(&mut r,&words); }
+    let name = src_graph::root_name(&t.g);
+    let n = src_graph::node(&t.g,&name);
+    let table = cmd_graph::of_manifest(&t,n,b"generator");
+    if cert_value::kind(&t.g.d,table) != cert_value::TABLE { return refuse(&mut r,b"package has no [generator] declaration"); }
+    let own = recipe(&t.g.d,table);
+    let read = inputs(&t,&name,&own);
+    if mode == DIGEST { return show_digest(&r,&read); }
+    if mode == CHECK {
+        let problem = check_node(&t,n,&name);
+        if problem.len() > 0 {
+            let mut one = diag::diagnostics();
+            src_graph::refuse(&mut one,&problem);
+            let none = diag::sources();
+            let words = rendered(&one,&none);
+            return refuse(&mut r,&words);
+        }
+        return done(&r,&own,-1);
+    }
+    let tool = captured(&t,&name,&own.tool);
+    let mut made = wasm_exec::no_files();
+    let problem = wasm_generator::execute(&own,&tool,&read,&mut made);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    publish(&mut r,dir,&own,&made)
+}
+
+// A root without one. Every file is read from the open directory.
+fn alone(r: &mut Reporter, dir: i64, mode: usize) -> i32 uses alloc,env,fs,io {
+    let source = wasm_files::read_in(dir,b"Kamotsu.toml");
+    if source.problem.len() > 0 { return refuse_with(&mut r,b"cannot read {}: {}",b"Kamotsu.toml",&source.problem); }
+    let wrong = cert_json::utf8_problem(&source.data);
+    if wrong.len() > 0 { return refuse_with(&mut r,b"{}: {}",b"Kamotsu.toml",&wrong); }
+    let mut files = diag::sources();
+    let file = diag::add_source(&mut files,b"Kamotsu.toml",&source.data);
+    let mut list = diag::diagnostics();
+    let mut d = cert_value::new();
+    let m = cert_manifest::read(&source.data,file,&mut list,&mut d);
+    let mut good = m != NONE;
+    if good { good = cert_manifest::check_toolchain(&d,m,file,b"0.1.0",&mut list); }
+    if !good { let words = rendered(&list,&files); return refuse(&mut r,&words); }
+    let table = find(&d,m,b"generator");
+    if cert_value::kind(&d,table) != cert_value::TABLE { return refuse(&mut r,b"package has no [generator] declaration"); }
+    let own = recipe(&d,table);
+    if mode == DIGEST {
+        let mut read = wasm_exec::no_files();
+        let missing = wasm_files::collect_inputs_in(dir,&own,&mut read);
+        if missing.len() > 0 { return refuse(&mut r,&missing); }
+        return show_digest(&r,&read);
+    }
+    let mut made = wasm_exec::no_files();
+    let problem = wasm_files::generate_in(dir,&own,&mut made);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    if mode == WRITE { return publish(&mut r,dir,&own,&made); }
+    let differs = wasm_files::check_in(dir,&made);
+    if differs.len() > 0 { return refuse(&mut r,&differs); }
+    done(&r,&own,-1)
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], mode: usize) -> i32 uses alloc,env,fs,io,time {
+    // The directory stays open and locked until this returns. Outputs are
+    // written into the open directory, whatever its path names by then.
+    let held = wasm_files::lock(&root,mode == WRITE);
+    if held < 0 {
+        let why = host::message(held);
+        if held == -2 || held == -20 { return refuse(&mut r,&why); }
+        return refuse_with(&mut r,b"cannot lock package directory: {}{}",b"",&why);
+    }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let lock = src_control::read(&root,&mut d,&mut problem);
+    let mut status = 0i32;
+    if problem.len() > 0 { status = refuse(&mut r,&problem); }
+    else if lock != NONE { status = in_graph(&mut r,held,&root,mode,&d,lock); }
+    else { status = alone(&mut r,held,mode); }
+    let _closed = os_close(held);
+    status
+}

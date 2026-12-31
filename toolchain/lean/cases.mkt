@@ -1,0 +1,296 @@
+// The Lean backend for lean/check.sh, with the pinned Lean.
+//   lean-cases where                      the paths and digests of the tools
+//   lean-cases build KEEP WORKDIR DEFS GOALS [ID ...]
+//                                         KEEP is receipt, cache or live
+//   lean-cases withdraw BASE              removes the receipt of a base
+//   lean-cases produce BASE [ID SCRIPT NEW_OBJECT] ...
+//   lean-cases replay BASE [ID OBJECT] ...
+//   lean-cases constant NEW_OBJECT BASE_DIGEST ID GOAL_DIGEST NAME
+//   lean-cases universe NEW_OBJECT BASE_DIGEST ID GOAL_DIGEST NAME
+//   lean-cases budget NEW_OBJECT BASE_DIGEST ID GOAL_DIGEST NAME
+// `produce` and `replay` print one line for each goal: accepted and its
+// axioms, or the kind and the problem. Lines that start with two spaces are
+// notes. The status is 0 when the command could run at all. A live build has
+// no receipt, so no other program can use it. It checks True.intro as the
+// proof of its first goal and prints the answer.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::number;
+use cert_text::push;
+use cert_text::put;
+use ln_toolchain::Toolchain;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+fn has(i: usize) -> bool uses env { let mut words = [0u8;4096]; os_arg(i,&mut words) >= 0 }
+
+fn say(name: &[u8], words: &[u8]) uses alloc,io {
+    let mut line = copy(&name);
+    byte(&mut line,32);
+    put(&mut line,&words);
+    byte(&mut line,10);
+    print_bytes(&line);
+}
+
+// Every line of a text, indented.
+fn note(words: &[u8]) uses alloc,io {
+    let mut out = copy(b"  ");
+    for i in 0usize..words.len() { byte(&mut out,words[i]); if words[i] == 10 { put(&mut out,b"  "); } }
+    byte(&mut out,10);
+    print_bytes(&out);
+}
+
+fn stop(status: i32) uses env,io { let _end = host_calls::sys_exit(status); }
+
+fn show(list: &diag::Diagnostics) uses alloc,io {
+    let files = diag::sources();
+    for i in 0usize..diag::count(&list) {
+        let mut code: Vec<u8> = vec_new();
+        diag::put_code(&mut code,&list,i);
+        let mut words: Vec<u8> = vec_new();
+        diag::put_message(&mut words,&list,i);
+        say(&code,&words);
+        let mut all: Vec<u8> = vec_new();
+        diag::render(&mut all,&list,i,&files);
+        note(&all);
+    }
+}
+
+fn located(list: &mut diag::Diagnostics) -> Toolchain uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    ln_toolchain::locate(&carried,&mut list)
+}
+
+fn places(t: &Toolchain) uses alloc,io {
+    say(b"root",&t.root);
+    say(b"lean",&t.lean);
+    say(b"library",&t.library);
+    say(b"support",&t.support);
+    say(b"producer",&t.producer);
+    say(b"frontend",&t.frontend);
+    say(b"exporter",&t.exporter);
+    say(b"kernel",&t.kernel);
+    say(b"prelude",&t.prelude);
+    say(b"termination",&t.termination);
+    say(b"receipts",&t.receipts);
+}
+
+fn read(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let _wrong = ln_process::read_regular(&path,ln_evidence::LARGEST,&mut out);
+    out
+}
+
+fn build(t: &Toolchain, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let word = argument(2);
+    let keep = if rc_base::is(&word,b"cache") { ln_base::CACHE } else { if rc_base::is(&word,b"live") { ln_base::LIVE } else { ln_base::RECEIPT } };
+    let work = argument(3);
+    let defs_path = argument(4);
+    let goals_path = argument(5);
+    let defs = read(&defs_path);
+    let goals = read(&goals_path);
+    let mut ids = cert_text::list();
+    let mut i = 6usize;
+    while has(i) { let id = argument(i); push(&mut ids,&id); i += 1; }
+    let b = ln_base::build(&t,&work,&defs,&goals,&ids,keep,&mut list);
+    if !b.good { return false; }
+    say(b"directory",&b.directory);
+    say(b"base",&b.digest);
+    say(b"definitions",&b.definitions);
+    for n in 0usize..ln_base::goals(&b) { let digest = ln_base::goal_digest(&b,n); say(b"goal",&digest); }
+    if keep != ln_base::LIVE || ln_base::goals(&b) == 0 { return true; }
+    let id = argument(6);
+    let digest = ln_base::goal_digest(&b,0);
+    let first = object(b"constant",&b.digest,&id,&digest,b"True.intro");
+    let mut one = cert_text::list();
+    let mut objects = cert_text::list();
+    push(&mut one,&id);
+    push(&mut objects,&first);
+    let done = ln_driver::check_many(&t,&b,&one,&objects);
+    answers(&done);
+    true
+}
+
+fn withdraw(t: &Toolchain, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let directory = argument(2);
+    let b = ln_base::open(&t,&directory,&mut list);
+    if !b.good { return false; }
+    ln_base::revoke(&t,&b) == 1
+}
+
+fn answers(r: &ln_driver::Results) uses alloc,io {
+    for i in 0usize..ln_driver::count(&r) {
+        if r.kinds[i] == ln_verdict::ACCEPTED { let axioms = cert_text::entry(&r.axioms,i); say(b"accepted",&axioms); continue; }
+        let words = cert_text::entry(&r.problems,i);
+        let kind = rc_base::either(r.kinds[i] == ln_verdict::REJECTED,b"rejected",b"inconclusive");
+        say(&kind,&words);
+        let notes = cert_text::entry(&r.notes,i);
+        if notes.len() > 0 { note(&notes); }
+    }
+}
+
+fn milliseconds(start: i64) uses alloc,io,time {
+    let mut words: Vec<u8> = vec_new();
+    number(&mut words,(os_steady_ms()-start) as u64);
+    say(b"milliseconds",&words);
+}
+
+fn produce(t: &Toolchain, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let directory = argument(2);
+    let b = ln_base::open(&t,&directory,&mut list);
+    if !b.good { return false; }
+    let mut ids = cert_text::list();
+    let mut scripts = cert_text::list();
+    let mut i = 3usize;
+    while has(i+2) {
+        let id = argument(i);
+        let path = argument(i+1);
+        let script = read(&path);
+        push(&mut ids,&id);
+        push(&mut scripts,&script);
+        i += 3;
+    }
+    let start = os_steady_ms();
+    let made = ln_driver::produce_many(&t,&b,&ids,&scripts);
+    answers(&made);
+    milliseconds(start);
+    for n in 0usize..ln_driver::count(&made) {
+        if made.kinds[n] != ln_verdict::ACCEPTED { continue; }
+        let path = argument(5+3*n);
+        let object = cert_text::entry(&made.objects,n);
+        if host::write_new(&path,&object,0o644) < 0 { return false; }
+    }
+    true
+}
+
+fn replay(t: &Toolchain, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let directory = argument(2);
+    let b = ln_base::open(&t,&directory,&mut list);
+    if !b.good { return false; }
+    let mut ids = cert_text::list();
+    let mut objects = cert_text::list();
+    let mut i = 3usize;
+    while has(i+1) {
+        let id = argument(i);
+        let path = argument(i+1);
+        let object = read(&path);
+        push(&mut ids,&id);
+        push(&mut objects,&object);
+        i += 2;
+    }
+    let done = ln_driver::check_many(&t,&b,&ids,&objects);
+    answers(&done);
+    true
+}
+
+// The name table of a dotted name. The last entry is the whole name.
+fn names(out: &mut Vec<u8>, name: &[u8]) -> usize uses alloc {
+    put(&mut out,b"[[\"a\"]");
+    let mut from = 0usize;
+    let mut count = 0usize;
+    for i in 0usize..name.len()+1 {
+        if i < name.len() && name[i] != 46 { continue; }
+        put(&mut out,b",[\"s\",");
+        number(&mut out,count as u64);
+        put(&mut out,b",\"");
+        put(&mut out,&name[from..i]);
+        put(&mut out,b"\"]");
+        count += 1;
+        from = i+1;
+    }
+    count
+}
+
+const AUXILIARIES: usize = 16384;
+
+// Each declaration has the type of the first and the declaration before it
+// as its value. The first compares a list of a million cells, which costs
+// more than its share of the kernel's checks.
+fn budget_declarations(out: &mut Vec<u8>) uses alloc {
+    for k in 0usize..AUXILIARIES {
+        if k > 0 { byte(&mut out,44); }
+        put(&mut out,b"{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":");
+        number(&mut out,(k+5) as u64);
+        byte(&mut out,125);
+    }
+}
+
+fn budget_expressions(out: &mut Vec<u8>, last: usize) uses alloc {
+    put(&mut out,b"[\"c\",");
+    number(&mut out,last as u64);
+    put(&mut out,b",[]],[\"c\",");
+    number(&mut out,(last+2) as u64);
+    put(&mut out,b",[1]],[\"c\",");
+    number(&mut out,(last+3) as u64);
+    put(&mut out,b",[]],[\"a\",1,2],[\"n\",\"1000000\"],[\"a\",3,4]");
+    for k in 0usize..AUXILIARIES { put(&mut out,b",[\"x\","); number(&mut out,k as u64); put(&mut out,b",[]]"); }
+}
+
+fn object(kind: &[u8], base: &[u8], id: &[u8], goal: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let budget = rc_base::is(&kind,b"budget");
+    let universe = rc_base::is(&kind,b"universe");
+    let mut table: Vec<u8> = vec_new();
+    let last = names(&mut table,&name);
+    let mut out = cert_text::fill(b"{\"base\":\"{}\",\"decls\":[",&base,b"",b"");
+    if budget { budget_declarations(&mut out); }
+    put(&mut out,b"],\"evidence\":1,\"exprs\":[");
+    if budget { budget_expressions(&mut out,last); }
+    else {
+        put(&mut out,b"[\"c\",");
+        number(&mut out,last as u64);
+        if universe { put(&mut out,b",[0]]"); } else { put(&mut out,b",[]]"); }
+    }
+    let middle = cert_text::fill(b"],\"goal\":{\"digest\":\"{}\",\"id\":\"{}\"},\"levels\":[",&goal,&id,b"");
+    put(&mut out,&middle);
+    if budget { put(&mut out,b"[\"z\"],[\"s\",0]"); }
+    if universe { put(&mut out,b"[\"z\"]"); }
+    put(&mut out,b"],\"names\":");
+    put(&mut out,&table);
+    if budget {
+        put(&mut out,b",[\"s\",0,\"Eq\"],[\"s\",");
+        number(&mut out,(last+1) as u64);
+        put(&mut out,b",\"refl\"],[\"s\",0,\"Nat\"]");
+    }
+    put(&mut out,b"],\"profile\":\"saniwa/0.1\",\"proof\":");
+    number(&mut out,if budget { (AUXILIARIES+5) as u64 } else { 0u64 });
+    byte(&mut out,125);
+    out
+}
+
+fn make(kind: &[u8]) -> bool uses alloc,env,fs {
+    let path = argument(2);
+    let base = argument(3);
+    let id = argument(4);
+    let goal = argument(5);
+    let name = argument(6);
+    let bytes = object(&kind,&base,&id,&goal,&name);
+    host::write_new(&path,&bytes,0o644) >= 0
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let first = argument(1);
+    if rc_base::is(&first,&ln_measure::CHILD) { let good = ln_measure::child(); stop(if good { 0i32 } else { 1i32 }); return; }
+    if rc_base::is(&first,b"constant") || rc_base::is(&first,b"universe") || rc_base::is(&first,b"budget") {
+        let good = make(&first);
+        stop(if good { 0i32 } else { 1i32 });
+        return;
+    }
+    let mut list = diag::diagnostics();
+    let t = located(&mut list);
+    if !t.good { show(&list); stop(1); return; }
+    let mut good = true;
+    if rc_base::is(&first,b"where") { places(&t); }
+    else { if rc_base::is(&first,b"build") { good = build(&t,&mut list); }
+    else { if rc_base::is(&first,b"produce") { good = produce(&t,&mut list); }
+    else { if rc_base::is(&first,b"replay") { good = replay(&t,&mut list); }
+    else { if rc_base::is(&first,b"withdraw") { good = withdraw(&t,&mut list); }
+    else { good = false; } } } } }
+    if !good { show(&list); stop(1); }
+}

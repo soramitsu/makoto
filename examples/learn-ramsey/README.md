@@ -2,7 +2,8 @@
 
 This study counts 5-cliques and independent 5-sets in two-colourings of
 the complete graph on n vertices. A 43-vertex graph with neither would
-raise the lower bound for R(5,5). None was found here.
+raise the lower bound for R(5,5). None was found here. The lowest count
+found on 43 vertices is 2. The [conclusion](#conclusion) sums up the study.
 
 ## Method
 
@@ -36,7 +37,7 @@ The representative printed for n = 43 has red classes
 
 ## Learned proposals
 
-The [pool learner](../../selfhost/learn/pool.mkt) and the controls each
+The [pool learner](../../toolchain/learn/pool.mkt) and the controls each
 get 64 queries from the same 256 distinct canonical masks. The learner
 sees the class bits and the counts it has queried. One run uses the raw
 count and the other a base-2 logarithmic scale. The random control is an
@@ -145,7 +146,8 @@ graphs of up to six fixed vertices.
 Each branching search stops after 4,000,000 nodes. Any neighbourhoods
 left undecided would be missing from `covered`, and the pair would not
 count as `complete`. The largest search used 50,630 nodes. The
-[recorded output](pairs.csv) joins four separate runs. In it
+[recorded output](pairs.csv) joins four separate runs and keeps their
+common header once. In it
 `add_zero` and `add_one` count assignments by the 5-sets they add to
 those already left, so `add_one` on a row with `retained` 1 means a
 total of two. Use `--pairs 0` to `--pairs 3` for a single graph. Each
@@ -242,7 +244,8 @@ none.** The lowest count away from the known graphs is 6.
 
 This is weak evidence that no others exist. The [catalog audit](catalog/README.md)
 lists 48 published graphs outside the 280, and this search reached none
-of those either.
+of those either. The [repeating search](#search-with-repeating-colourings)
+below does reach them.
 
 The [search](src/fresh.mkt) starts from random colourings with a
 rotation symmetry. A rotation turns blocks of k vertices and fixes the
@@ -315,6 +318,99 @@ The settings were chosen after trial runs, which gave no count below 6
 except from the 43-vertex rotation. The [recorded output](fresh.csv)
 lists every final count. The run takes about 95 seconds of CPU.
 
+## Search with repeating colourings
+
+Run `target/learn-prizes/ramsey-study --shift` for a second search that is
+not given any known graph. **It found no new graph.** Its 51 different
+42-vertex graphs with no monochromatic 5-set are all published ones. No
+43-vertex graph had fewer than two monochromatic 5-sets.
+
+**It reached 8 of the 48 graphs that the search above missed**, and 43 of
+the 280. The 8 were first recognised by their keys. Replacing single
+vertices, starting from one of them, reaches the other 7 and gives 48
+graphs with exactly the 48 recorded keys. Equal keys do not prove that two
+graphs are the same. The graph whose rows are in [shift.csv](shift.csv) was
+therefore compared exactly with every record of the public file. Up to
+vertex names and colours it is row 93, which lies in the group of 48, so
+the 8 are published graphs too.
+
+The baseline without symmetry reached none of them in the same number of
+runs. Its lowest count was 100 on 42 vertices and 138 on 43.
+
+Moving both ends of an edge up by the shift keeps its colour while the
+edge stays inside the graph. This keeps what is left of a larger rotation
+after vertices are deleted, so one search covers the remains of many
+circulants. The [next section](#shifts-without-wraparound) gives the
+method and all seven rows. On 43 vertices, 36 runs ended at two
+monochromatic 5-sets. They gave one known graph 14 times and the other 22
+times.
+
+### Checks
+
+- Every 42-vertex graph with count 0 is compared with the 280 by an exact
+  search for a renaming.
+- A graph outside both groups would be extended to 43 vertices exactly, by
+  three routines, and printed as `NEW` with its rows. A 43-vertex count
+  below two would be counted in two ways and printed as `WITNESS`. A trial
+  copy with one wrong number among the 48 took the first path.
+- The single-edge search stores a count for every edge instead of
+  recomputing it. The tests check that it takes the same steps as the
+  earlier search and that its counts stay equal to fresh ones.
+- The tests also compare the edge classes with their definition, every
+  predicted change with a direct recount, and a small closure with all
+  assignments. A few fixed seeds must reach a published graph, and the
+  same seeds without symmetry must not. Copies with one deliberate error
+  fail these tests.
+
+### Limits
+
+The published graphs only name the results and never guide a run. The
+shifts and step limits were chosen in trials, partly by whether a trial
+reached the 48, so the choice favours the kinds of graphs already known.
+Three of the 5,000 reported runs repeat a starting colouring from a trial.
+They ended at 42, 92 and 113, so no good graph comes from them. The other
+runs draw colourings that no trial used.
+
+The baseline has the same runs and step limits, but one of its steps
+recolours one edge and not a whole class. A good graph that is far from
+every repeating colouring would be missed. Most of the 48 and the 280 were
+not reached directly either, so the search does not show that the
+published list is complete. The [recorded output](shift.csv) gives the key
+of every graph found. The run takes about 140 seconds of CPU.
+
+## Shifts without wraparound
+
+The [shift search](src/shift.mkt) starts from edge colors repeated
+when both labels increase by p and stay within the vertex set. Some
+arms also identify reflected edges. After 300 steps on these edge
+classes, retain one start per equivalence class within the arm.
+Release the symmetry and run up to 1,500 single-edge steps from
+each retained start. The unrestricted comparison uses single edges
+in both phases. These are equal step limits. Cost per step, restart
+counts and the number of distinct starts vary. The direct five-set
+counter checks every final score.
+
+| Order | Shift | Reflect | Trials | Starts | Best | Zero | Exactly two |
+|--:|--:|:--|--:|--:|--:|--:|--:|
+| 42 | 1 | no | 1,500 | 744 | 0 | 49 | 0 |
+| 42 | 2 | yes | 300 | 296 | 0 | 12 | 0 |
+| 42 | 2 | no | 100 | 100 | 62 | 0 | 0 |
+| 42 | 3 | yes | 100 | 100 | 0 | 1 | 0 |
+| 42 | unrestricted | no | 2,000 | 2,000 | 100 | 0 | 0 |
+| 43 | 1 | no | 500 | 322 | 2 | 0 | 36 |
+| 43 | unrestricted | no | 500 | 500 | 138 | 0 | 0 |
+
+The 62 zeroes give 51 distinct classes. Exact comparison recognized
+43 among the earlier 280. The remaining eight have keys from the
+[other component](catalog/result.txt). Closing them under single
+vertex replacements gave a connected collection with exactly the
+48 recorded keys. The [study runner](../learn-prizes/check.sh)
+checks all 48 reference keys against the catalog in order. A key
+match alone cannot certify isomorphism to an external representative.
+The two types found at count two on 43 vertices were already known.
+This recovery control improves coverage of known graphs and leaves
+the Ramsey bounds unchanged.
+
 ## Reproduce
 
 Run from the repository root with new output paths.
@@ -332,6 +428,11 @@ last line lists the rows of a 43-vertex graph with count 2 as decimal
 bit masks. The tests are silent and exit with status 0. Add `--diverse` or
 `--fresh` to reproduce [diverse.csv](diverse.csv) or [fresh.csv](fresh.csv).
 
+Use `--shift` for the seven additional trials. The complete run here
+took about 229 seconds of wall time on the shared machine. CPU times above
+vary with load. The final check, on a busy machine, used 113 seconds for
+`--fresh`, 49 for `--diverse` and 19 to 22 for each `--pairs` graph.
+
 ## Scope
 
 The table shows that no circulant on 42 to 45 vertices has count zero.
@@ -341,7 +442,22 @@ vertex names. Recolouring all edges at any one or two of its vertices
 cannot go below 2. Changes that touch three or more vertices at once and
 graphs further away remain open, so this does not show that 2 is
 the minimum. The search from different graphs covers only the 280 it
-reached. The search away from them samples a few symmetries and found
-nothing else. No part changes a bound on R(5,5). The 42-vertex graph
+reached. The shift experiment samples additional symmetries
+and recovers keys from the other component. No part changes a bound on R(5,5). The 42-vertex graph
 reproduces the size of the examples in the [prize statement](https://rstation.ai/problems/ramsey_5_5),
 which lists the launch bounds 43 through 46.
+
+## Conclusion
+
+The study found no 43-vertex graph with fewer than two monochromatic
+5-sets, so it does not raise the lower bound for R(5,5). Two graphs reach
+two, and they differ by one edge.
+
+A 43-vertex graph with none or one must contain a 42-vertex graph with
+none that is not on the published list of 328. No search here found such a
+42-vertex graph. The last search began with random colourings and reached
+both groups on the list, but nothing else.
+
+This is evidence and not a proof. The list has not been shown to be
+complete, and the known bounds on R(5,5) are unchanged. The study is
+closed with this negative result.

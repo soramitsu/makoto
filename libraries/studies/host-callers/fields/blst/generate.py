@@ -1,10 +1,22 @@
-"""Regenerate deterministic BLS test inputs and decisions from the pinned Rust implementation."""
+"""Regenerate the BLS decisions of the pinned Rust implementation around the archived signatures."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import runpy
 import subprocess
+
+FIXTURE_SHA256 = "168d6d7bdeb87d3b91c4887dbb5e62d8bbdffbe58a43f87307bfc5f4a1d4c6a8"
+
+
+def archived(path):
+    """Read the keys and signatures that blst 0.3.17 made. Its generator is no longer in this tree."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != FIXTURE_SHA256:
+        raise ValueError("Review the archived BLS signatures")
+    data = json.loads(raw)
+    committee = [bytes.fromhex(data["keys"][i][0]) for i in data["committee"]]
+    return committee, data["singles"], [row[:3] for row in data["groups"]]
 
 
 def decisions(reference, wire, count):
@@ -14,7 +26,7 @@ def decisions(reference, wire, count):
     return [value == b"1" for value in lines]
 
 
-def generate(conformance, reference, extra):
+def generate(conformance, reference, archive):
     original = runpy.run_path(str(conformance / "compare.py"))
     vectors = [*original["cases"](), *original["generated_cases"]([reference, "--generate"])]
     wire = b"".join(bytes([len(keys)]) + b"".join(keys) + msg + sig
@@ -24,21 +36,9 @@ def generate(conformance, reference, extra):
         if answer != row[-1]:
             raise ValueError(f"blst disagrees with {row[0]}")
 
-    committee, singles, groups = [], [], []
-    for line in subprocess.check_output([extra], text=True).splitlines():
-        kind, data = line.split(" ", 1)
-        if kind == "key":
-            committee.append(bytes.fromhex(data))
-        elif kind == "single":
-            msg, dst, aug, sig = data.split(" ")
-            singles.append([msg, dst, aug, sig])
-        elif kind == "group":
-            seats, digests, sig = data.rsplit(" ", 2)
-            seats = json.loads(seats)
-            unique = all(len(row) == len(set(row)) for row in seats)
-            groups.append([seats, digests, sig, unique])
-        else:
-            raise ValueError(f"unexpected vector type {kind}")
+    committee, singles, signed = archived(archive)
+    groups = [[seats, digests, sig, all(len(row) == len(set(row)) for row in seats)]
+              for seats, digests, sig in signed]
     if (len(vectors), len(set(committee)), len(singles), len(groups)) != (83, 31, 9, 10):
         raise ValueError("unexpected fixture counts")
 
@@ -61,10 +61,10 @@ def generate(conformance, reference, extra):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("conformance", "reference", "extra", "output"):
+    for arg in ("conformance", "reference", "archive", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
     args = parser.parse_args()
-    data = generate(args.conformance.resolve(), args.reference.resolve(), args.extra.resolve())
+    data = generate(args.conformance.resolve(), args.reference.resolve(), args.archive.resolve())
     raw = (json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")
     args.output.write_bytes(raw)
     print(f"{args.output} sha256={hashlib.sha256(raw).hexdigest()}")

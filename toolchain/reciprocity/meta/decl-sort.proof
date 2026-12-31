@@ -1,0 +1,465 @@
+; During body parsing every fresh compact row starts with empty
+; result slots and old memo slots are retained. Intern hits and global
+; reuses are represented by zero steps. New rows can depend on earlier
+; rows in the same parse, so do not assume a single McExtend V w.
+(def PyGrowth (-> MsDecode McInv Prop)
+  (fn d MsDecode P McInv
+    (Pi s MsState t MsState x MsWord
+      (-> (P s) (McFresh s t x) (McDecode d t) (McBlank t x)
+          (Pi y MsWord (-> (McLive s y) (McRetain s t y))) (P t)))))
+(def PyAlloc (-> MsDecode MsAct)
+  (fn d MsDecode V MsState w MsState (Pi P McInv (-> (P V) (PyGrowth d P) (P w)))))
+(thm PyStay
+  (Pi d MsDecode s MsState (PyAlloc d s s))
+  (fn d MsDecode s MsState P McInv initial (P s) step (PyGrowth d P) initial))
+(thm PyJoin
+  (Pi d MsDecode s MsState u MsState t MsState
+    (-> (PyAlloc d s u) (PyAlloc d u t) (PyAlloc d s t)))
+  (fn d MsDecode s MsState u MsState t MsState a (PyAlloc d s u) b (PyAlloc d u t)
+      P McInv initial (P s) step (PyGrowth d P)
+    (b P (a P initial step) step)))
+(thm PyPath
+  (Pi D KSig g KG d MsDecode V MsState w MsState
+    (-> (PyAlloc d V w) (MmPath D g d V w)))
+  (fn D KSig g KG d MsDecode V MsState w MsState body (PyAlloc d V w)
+      P McInv initial (P V) step (MxInductive (MmBasis D) g d P)
+    (body P initial (fn s MsState t MsState x MsWord start (P s)
+        fresh (McFresh s t x) dec (McDecode d t) blank (McBlank t x)
+        old (Pi y MsWord (-> (McLive s y) (McRetain s t y)))
+      (step s t start (MxClear (MmBasis D) g d s t dec (McNewRow s t x fresh blank old)))))))
+(thm PyPreserves
+  (Pi D KSig d MsDecode V MsState w MsState
+    (-> (MmReach D KNil d V) (PyAlloc d V w)
+        (And (MmReach D KNil d w) (PaExt d V w))))
+  (fn D KSig d MsDecode V MsState w MsState reach (MmReach D KNil d V) body (PyAlloc d V w)
+    (let path (PyPath D KNil d V w body)
+      (pair (MmReach D KNil d w) (PaExt d V w)
+        (MmAfter D KNil d V w reach path)
+        (fn x MsWord live (McLive V x)
+          (pair (McLive w x) (McSame (d w x) (d V x))
+            (McKeep V w (MxPrefixPath (MmBasis D) KNil d V w path) x live)
+            (MmUnchanged D KNil d V w reach path x live)))))))
+
+; A representation law for compact SORT keys, independent of runs.
+; Only the first payload is a level. The second payload is ignored.
+; A zero payload encodes the empty universe cut.
+(type PyLevels (-> MsWord UvCut))
+(def PySortCode (-> RwKey RwAddr PyLevels Prop)
+  (fn key RwKey word RwAddr levels PyLevels
+    (And (Pi P (-> UvCut Prop) (-> (P (levels McZero)) (P UvZero)))
+      (Pi a MsWord b MsWord
+        (let k (key (word Pk1) a b McZero)
+          (And (PzInert k) (McSame (PzBuild k) (KSort (levels a)))))))))
+(thm PyExtract
+  (Pi d MsDecode V MsState z MsWord m RwMemory key RwKey word RwAddr levels PyLevels
+    (-> (McLive V z) (McDecode d V) (RwView m (RwCompact key) V)
+        (PySortCode key word levels) (McWordEq ((m V z) Rw0) (word Pk1))
+        (McSame (d V z) (KSort (levels ((m V z) Rw1))))))
+  (fn d MsDecode V MsState z MsWord m RwMemory key RwKey word RwAddr levels PyLevels
+      live (McLive V z) dec (McDecode d V) rows (RwView m (RwCompact key) V)
+      codes (PySortCode key word levels) tag (McWordEq ((m V z) Rw0) (word Pk1))
+    (let a ((m V z) Rw1) (let b ((m V z) Rw2)
+    (let k (key (word Pk1) a b McZero)
+    (let G (McSame (d V z) (KSort (levels a)))
+      (codes G (fn zero (Pi P (-> UvCut Prop) (-> (P (levels McZero)) (P UvZero)))
+          lookup (Pi i MsWord j MsWord (let r (key (word Pk1) i j McZero)
+            (And (PzInert r) (McSame (PzBuild r) (KSort (levels i))))))
+        (lookup a b G (fn inert (PzInert k) term (McSame (PzBuild k) (KSort (levels a)))
+          (let found (tag (fn i MsWord (RwEqual (McRow V z) (key i a b McZero))) (rows z live))
+            (term (McSame (d V z))
+              (PzDecoded d V z k dec (pair (McLive V z) (RwEqual (McRow V z) k) live found)
+                inert)))))))))))))
+
+; synth(ty,0) returns b in state u. sort_of(b) calls head and reads
+; the tag and the first field at the returned handle z in V. No
+; normal form or inferred type is assumed as a semantic premise.
+(type PyTest (-> MsWord KT Prop))
+(def PyProbe (-> KSig MsDecode MsWord MsState MsState PyTest Prop)
+  (fn D KSig d MsDecode a MsWord U MsState V MsState test PyTest
+    (Pi g Prop (-> (Pi b MsWord u MsState z MsWord m RwMemory key RwKey word RwAddr levels PyLevels
+      (-> (MmReach D KNil d U) (MmInfer D KNil d a U b u) (MmHead D KNil d b u z V)
+          (RwView m (RwCompact key) V) (PySortCode key word levels)
+          (McWordEq ((m V z) Rw0) (word Pk1)) (test ((m V z) Rw1) (d u b)) g)) g))))
+(def PyAny PyTest (fn level MsWord actual KT MdTrue))
+(def PyZero (-> KT PyTest)
+  (fn ty KT level MsWord actual KT (And (McWordEq level McZero) (McSame actual ty))))
+(def PyType (-> KSig MsDecode MsWord MsState MsState Prop)
+  (fn D KSig d MsDecode a MsWord U MsState V MsState (PyProbe D d a U V PyAny)))
+(def PySort (-> KSig MsDecode MsWord MsState MsState MsState KT Prop)
+  (fn D KSig d MsDecode a MsWord U MsState V MsState w MsState ty KT
+    (And (PyProbe D d a U V (PyZero ty)) (PyAlloc d V w))))
+(thm PyProbeRead
+  (Pi D KSig d MsDecode a MsWord U MsState V MsState test PyTest
+    (-> (PyProbe D d a U V test)
+      (Pi g Prop (-> (Pi b MsWord u MsState z MsWord i UvCut raw MsWord
+        (-> (MmReach D KNil d U) (MmInfer D KNil d a U b u) (MmHead D KNil d b u z V)
+            (MmReach D KNil d V) (McSame (d V z) (KSort i))
+            (-> (McWordEq raw McZero) (McSame (d V z) (KSort UvZero)))
+            (test raw (d u b)) g)) g))))
+  (fn D KSig d MsDecode a MsWord U MsState V MsState test PyTest
+      probe (PyProbe D d a U V test)
+      g Prop use (Pi b MsWord u MsState z MsWord i UvCut raw MsWord
+        (-> (MmReach D KNil d U) (MmInfer D KNil d a U b u) (MmHead D KNil d b u z V)
+            (MmReach D KNil d V) (McSame (d V z) (KSort i))
+            (-> (McWordEq raw McZero) (McSame (d V z) (KSort UvZero)))
+            (test raw (d u b)) g))
+    (probe g (fn b MsWord u MsState z MsWord m RwMemory key RwKey word RwAddr levels PyLevels
+        start (MmReach D KNil d U) infer (MmInfer D KNil d a U b u) head (MmHead D KNil d b u z V)
+        rows (RwView m (RwCompact key) V) codes (PySortCode key word levels)
+        tag (McWordEq ((m V z) Rw0) (word Pk1)) accepted (test ((m V z) Rw1) (d u b))
+      (infer g (fn la (McLive U a) first (MmPath D KNil d U u) lb (McLive u b)
+          inference (MxOpen (MmBasis D) KNil d u McI a b)
+        (head g (fn prev (McLive u b) second (MmPath D KNil d u V) live (McLive V z)
+            reduction (MxOpen (MmBasis D) KNil d V McW b z)
+          (let reach (MmAfter D KNil d u V (MmAfter D KNil d U u start first) second)
+          (let raw ((m V z) Rw1)
+            (MxCoherent (MmBasis D) KNil d V reach g
+              (fn dec (McDecode d V) stable (McStable d V)
+                  good (McAll V (MxSound (MmBasis D) KNil d V))
+                (let sort (PyExtract d V z m key word levels live dec rows codes tag)
+                  (use b u z (levels raw) raw start infer head reach sort
+                    (fn eq (McWordEq raw McZero)
+                      (let P (fn i UvCut (McSame (d V z) (KSort i)))
+                        (codes (P UvZero)
+                          (fn zero (Pi F (-> UvCut Prop) (-> (F (levels McZero)) (F UvZero)))
+                              lookup (Pi x MsWord y MsWord (let k (key (word Pk1) x y McZero)
+                                (And (PzInert k) (McSame (PzBuild k) (KSort (levels x))))))
+                            (zero P (eq (fn v MsWord (P (levels v))) sort))))))
+                    accepted))))))))))))))
+(thm PyTypeSort
+  (Pi D KSig d MsDecode a MsWord U MsState V MsState
+    (-> (PyType D d a U V)
+      (Pi g Prop (-> (Pi i UvCut ty KT
+        (-> (MmReach D KNil d V) (MmSort i D d a U V ty) g)) g))))
+  (fn D KSig d MsDecode a MsWord U MsState V MsState run (PyType D d a U V)
+      g Prop give (Pi i UvCut ty KT (-> (MmReach D KNil d V) (MmSort i D d a U V ty) g))
+    (PyProbeRead D d a U V PyAny run g (fn b MsWord u MsState z MsWord i UvCut raw MsWord
+        start (MmReach D KNil d U) infer (MmInfer D KNil d a U b u) head (MmHead D KNil d b u z V)
+        reach (MmReach D KNil d V) sort (McSame (d V z) (KSort i))
+        zero (-> (McWordEq raw McZero) (McSame (d V z) (KSort UvZero))) seen MdTrue
+      (give i (d u b) reach
+        (fn p Prop use (Pi c MsWord q MsWord s MsState t MsState
+          (-> (MmReach D KNil d U) (MmInfer D KNil d a U c s) (MmHead D KNil d c s q t)
+              (McSame (d t q) (KSort i)) (MmPath D KNil d t V) (McSame (d s c) (d u b)) p))
+          (use b z u V start infer head sort (PyPath D KNil d V V (PyStay d V)) (PrId (d u b)))))))))
+(thm PySortProp
+  (Pi D KSig d MsDecode a MsWord U MsState V MsState w MsState ty KT
+    (-> (PySort D d a U V w ty) (MmProp D d a U w ty)))
+  (fn D KSig d MsDecode a MsWord U MsState V MsState w MsState ty KT sort (PySort D d a U V w ty)
+      p Prop use (Pi c MsWord q MsWord s MsState t MsState
+        (-> (MmReach D KNil d U) (MmInfer D KNil d a U c s) (MmHead D KNil d c s q t)
+            (McSame (d t q) (KSort UvZero)) (MmPath D KNil d t w) (McSame (d s c) ty) p))
+    (sort p (fn probe (PyProbe D d a U V (PyZero ty)) body (PyAlloc d V w)
+      (PyProbeRead D d a U V (PyZero ty) probe p
+        (fn b MsWord u MsState z MsWord i UvCut raw MsWord
+            start (MmReach D KNil d U) infer (MmInfer D KNil d a U b u) head (MmHead D KNil d b u z V)
+            reach (MmReach D KNil d V) level (McSame (d V z) (KSort i))
+            zero (-> (McWordEq raw McZero) (McSame (d V z) (KSort UvZero))) checked (PyZero ty raw (d u b))
+          (checked p (fn eq (McWordEq raw McZero) link (McSame (d u b) ty)
+            (use b z u V start infer head (zero eq) (PyPath D KNil d V w body) link)))))))))
+
+; Derive the allocation trace from compact parser operations. For a
+; fresh row the array write preserves all previously live slots,
+; including the weak-head and inferred-type fields at offsets 5 and 6.
+(def PyMade (-> MsDecode MsState MsWord MsState Prop)
+  (fn d MsDecode s MsState x MsWord t MsState (And (PyAlloc d s t) (McLive t x))))
+(thm PyKeep
+  (Pi d MsDecode s MsState t MsState (-> (PyAlloc d s t)
+    (Pi x MsWord (-> (McLive s x) (McLive t x)))))
+  (fn d MsDecode s MsState t MsState path (PyAlloc d s t) x MsWord live (McLive s x)
+    (path (fn u MsState (McLive u x)) live
+      (fn u MsState v MsState y MsWord prior (McLive u x)
+          fresh (McFresh u v y) dec (McDecode d v) blank (McBlank v y)
+          old (Pi j MsWord (-> (McLive u j) (McRetain u v j)))
+        (McKeep u v (McOld u v (McAllocate u v y fresh)) x prior)))))
+(thm PyArena
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      i BiI x MsWord y MsWord s MsState z MsWord t MsState
+    (-> (RwZero flag) (-> (McLive s McZero) (McOlder s (key (word i) x y McZero)))
+        (PnArena d m key flag word i x y s z t) (PyMade d s z t))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      i BiI x MsWord y MsWord s MsState z MsWord t MsState zero (RwZero flag)
+      older (-> (McLive s McZero) (McOlder s (key (word i) x y McZero)))
+      run (PnArena d m key flag word i x y s z t)
+    (let k (word i) (let term (key k x y McZero) (let result (PyMade d s)
+      (run (result z t)
+        (fn reach (PnReach d s) reserved (McLive s McZero)
+            pre (RwView m (RwCompact key) s) links (RwLinks m Rw7 s)
+            call (Pi P PnOut (-> (PnSmallHit m s k x y P)
+                        (PnSmallNew d m key flag s k x y P) (P z t)))
+          (call result
+            (fn first MsWord a MsWord ptr (RwPointer s first)
+                seek (RwSeek (m s) Rw7 (RwGateAt RwSGate k x y McZero) first a)
+              (pair (PyAlloc d s s) (McLive s a) (PyStay d s)
+                (left (McLive s a) (RwEqual (McRow s a) term)
+                  (RwNodeHit m key s k x y first a pre links ptr seek))))
+            (fn u MsState addr RwAddr n BiI l MsWord f MsWord p MsWord
+                size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+                end (RwLayout u addr (BiS n)) post (RwView m (RwCompact key) u)
+                before (RwMemos m Rw5 Rw6 flag s) after (RwMemos m Rw5 Rw6 flag u)
+                ptr (RwPointer s p) write (RwWrite m s u (addr n)
+                  (RwSStore k x y McZero l f p McZero McZero McZero)) read (McDecode d u)
+              (let a (addr n) (let row (RwSStore k x y McZero l f p McZero McZero McZero)
+                (RwNodeNew inj sep m key flag s u addr n k x y l f p McZero McZero McZero
+                  size safe start end pre post before after zero links ptr write (older reserved)
+                  (result a u)
+                  (fn fresh (McFresh s u a) hit (RwHit u a term) blank (RwBlank u a)
+                      edit (McEdit s u McNone) next (RwLinks m Rw7 u) pointer (RwPointer u a)
+                    (let prefix (McOld s u (McAllocate s u a fresh))
+                      (pair (PyAlloc d s u) (McLive u a)
+                        (fn P McInv initial (P s) step (PyGrowth d P)
+                          (step s u a initial fresh read
+                            (left (McBlank u a) (McFlagEq (McStateOf u a) McEmpty) blank)
+                            (fn j MsWord live (McLive s j)
+                              (RwKeep Rw5 Rw6 flag s u j (m s j) (before j live)
+                                (RwMemoAt m Rw5 Rw6 flag u j (m s j) after
+                                  (McKeep s u prefix j live) (RwPreserved m s u a row write j live))))))
+                        (left (McLive u a) (RwEqual (McRow u a) term) hit))))))))))))))))
+(def PyNodes (-> MsDecode PaNode Prop)
+  (fn d MsDecode node PaNode
+    (Pi i BiI x MsWord y MsWord s MsState z MsWord t MsState
+      (-> (McLive s x) (McLive s y) (node i x y s z t) (PyMade d s z t)))))
+(thm PyBinary
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+    (-> (RwZero flag) (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PyNodes d (PnArenaCall (PnArena d m key flag word))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      zero (RwZero flag) pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      i BiI x MsWord y MsWord s MsState z MsWord t MsState lx (McLive s x) ly (McLive s y)
+      run (PnArenaCall (PnArena d m key flag word) i x y s z t)
+    (let branch (fn j BiI F PaCtor code (PnCode key (word j) F)
+          (PyArena inj sep d m key flag word j x y s z t zero
+            (PnOlder s (key (word j) x y McZero) x y F (code x y) lx ly)))
+      (run (fn k BiI (PyMade d s z t)) (branch BpPi KPi pi) (branch BpLam KLam lam)
+        (branch BpLet KLet bind) (branch PaApp KApp app)))))
+
+(def PyAtoms (-> MsDecode PaRead Prop)
+  (fn d MsDecode read PaRead (Pi L PaCtx n MdName s MsState x MsWord t MsState
+    (-> (read L n s x t) (PyMade d s x t)))))
+(thm PyChoose
+  (Pi d MsDecode test PkTest yes PaRead no PaRead
+    (-> (PyAtoms d yes) (PyAtoms d no) (PyAtoms d (PkReadIf test yes no))))
+  (fn d MsDecode test PkTest yes PaRead no PaRead leftOk (PyAtoms d yes) rightOk (PyAtoms d no)
+      L PaCtx n MdName s MsState x MsWord t MsState run (PkReadIf test yes no L n s x t)
+    (let Y (yes L n s x t) (let Z (no L n s x t) (let P (test n)
+      (run (PyMade d s x t)
+        (fn known (And P Y) (leftOk L n s x t (right P Y known)))
+        (fn other (And (Not P) Z) (rightOk L n s x t (right (Not P) Z other)))))))))
+(def PyLeaves (-> MsDecode RwKey RwAddr PaNode Prop)
+  (fn d MsDecode key RwKey word RwAddr node PaNode
+    (Pi i BiI x MsWord s MsState z MsWord t MsState
+      (-> (PzInert (PzKey key word i x)) (node i x McZero s z t) (PyMade d s z t)))))
+(thm PyFixed
+  (Pi d MsDecode key RwKey word RwAddr node PaNode universe V
+    (-> (PyLeaves d key word node) (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+        (PyAtoms d (PkWrite PkSmallFixed (PzEmit node word PkSmallFixed)))))
+  (fn d MsDecode key RwKey word RwAddr node PaNode universe V leaf (PyLeaves d key word node)
+      dict (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+      L PaCtx n MdName s MsState z MsWord t MsState
+      run (PkWrite PkSmallFixed (PzEmit node word PkSmallFixed) L n s z t)
+    (run (PyMade d s z t)
+      (fn i BiI a BiI found (PkSmallFixed n i a) emit (PzEmit node word PkSmallFixed i a s z t)
+        (let k (PzKey key word i (word a))
+          (leaf i (word a) s z t
+            (left (PzInert k) (PkCodesAt universe i a (PzBuild k)) (dict n i a found))
+            (right (Pi p Prop (-> (Pi m MdName (-> (PkSmallFixed m i a) p)) p))
+              (node i (word a) McZero s z t) emit)))))))
+(thm PyLiteral
+  (-> BiInj (Pi d MsDecode key RwKey word RwAddr node PaNode
+    (-> (PyLeaves d key word node) (PvCompactCode key word)
+        (PyAtoms d (PdSmallRead (PvLiteral node word))))))
+  (fn inj BiInj d MsDecode key RwKey word RwAddr node PaNode leaf (PyLeaves d key word node)
+      codes (PvCompactCode key word) L PaCtx n MdName s MsState z MsWord t MsState
+      run (PdSmallRead (PvLiteral node word) L n s z t)
+    (let G (PyMade d s z t)
+      (run G (fn src ByteStream i BiI j BiI len BiI v BiI ni (BiNat i) lt (BiLt i j)
+          bytes (BnSlice src i j n) gate (PdSmallGate (src i) len)
+          scan (PdScan src i j len v) emit (node Pk5 (word v) McZero s z t)
+        (PdScanSound inj src i j len v scan G
+          (fn r MdName saved (BnSlice src i j r) size (BiNat len)
+              first (PdInitial src i j r len) digits (PdDigits r len v)
+            (let k (PzKey key word Pk5 (word v))
+              (leaf Pk5 (word v) s z t
+                (left (PzInert k) (Pi y V (-> (PdOrdinal v y) (McSame (KsLiteral y) (PzBuild k))))
+                  (codes v len r (PvLimit (src i) len (PdSmallGuards (src i) len gate)) digits))
+                emit)))))))))
+(thm PyNames
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames
+    (-> (PyLeaves d key word (PnArena d m key flag word)) (PzIndices key word)
+        (PyAtoms d (PzSmall d m key flag word base N)))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames leaf (PyLeaves d key word (PnArena d m key flag word))
+      indices (PzIndices key word) L PaCtx n MdName s MsState x MsWord t MsState
+      run (PzSmall d m key flag word base N L n s x t)
+    (let local (PzBound (PnArena d m key flag word) word) (let outer (PzReuse d base)
+    (let G (PyMade d s x t)
+      (run G (fn A PlTable u BiI T PlStack text ByteStream i BiI j BiI
+          packed (PzPacked PlSmallGlobal PlSmallBind A u T N L) nat (BiNat i) bytes (BnSlice text i j n)
+          choice (PtHit local outer text i j s x t T)
+        (choice G
+          (fn index BiI found (PlLocal T text i j index) call (local index s x t)
+            (let good (PlGood T N L) (let depths (PzDepths L)
+            (let facts (right (PlRows A u T) (And good depths)
+                  (PzSmallReady inj sep keys A u T N L packed))
+            (let value (PlNearest T N L text i j n index (left good depths facts) nat bytes found)
+            (let k (PzIndexKey key word index)
+              (leaf Pk2 (word index) s x t
+                (left (PzInert k) (BqIndex index (PzBuild k))
+                  (PzIndex key word indices index (right good depths facts n index value)))
+                call)))))))
+          (fn id MsWord a Prop b Prop found (PlGlobal T text i j id a b MdTrue)
+              call (outer id s x t)
+            (call (PyMade d s)
+              (fn live (McLive base id) keep (McPrefix base s) dec (McDecode d s)
+                (pair (PyAlloc d s s) (McLive s id) (PyStay d s) (McKeep base s keep id live)))))))))))))
+(thm PyAtomsOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V
+    (-> (RwZero flag) (PzIndices key word) (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+        (PvCompactCode key word) (PyAtoms d (PvCompactRead d m key flag word base N)))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V zero (RwZero flag) indices (PzIndices key word)
+      dict (PzDictionary key word word PkSmallFixed (PkCodesAt universe)) codes (PvCompactCode key word)
+    (let node (PnArena d m key flag word)
+    (let leaf (fn i BiI x MsWord s MsState z MsWord t MsState inert (PzInert (PzKey key word i x))
+          (PyArena inj sep d m key flag word i x McZero s z t zero (PzOld (PzKey key word i x) s inert)))
+    (let num (PdSmallRead (PvLiteral node word)) (let lookup (PzSmall d m key flag word base N)
+      (PyChoose d (PkKnown PkSmallFixed) (PkWrite PkSmallFixed (PzEmit node word PkSmallFixed))
+        (PkFallback num lookup)
+        (PyFixed d key word node universe leaf dict)
+        (PyChoose d PkDigit num lookup (PyLiteral inj d key word node leaf codes)
+          (PyNames inj sep keys d m key flag word base N leaf indices)))))))))
+
+; Compose actual child allocations. The application loop carries a
+; live accumulator even while the next argument extends the arena.
+(thm PySeries
+  (Pi d MsDecode s MsState u MsState x MsWord t MsState
+    (-> (PyAlloc d s u) (PyMade d u x t) (PyMade d s x t)))
+  (fn d MsDecode s MsState u MsState x MsWord t MsState first (PyAlloc d s u)
+      last (PyMade d u x t)
+    (pair (PyAlloc d s t) (McLive t x)
+      (PyJoin d s u t first (left (PyAlloc d u t) (McLive t x) last))
+      (right (PyAlloc d u t) (McLive t x) last))))
+(thm PyCombine
+  (Pi d MsDecode node PaNode i BiI s MsState x MsWord u MsState y MsWord v MsState z MsWord t MsState
+    (-> (PyNodes d node) (PyMade d s x u) (PyMade d u y v) (node i x y v z t) (PyMade d s z t)))
+  (fn d MsDecode node PaNode i BiI s MsState x MsWord u MsState y MsWord v MsState z MsWord t MsState
+      nodes (PyNodes d node) one (PyMade d s x u) two (PyMade d u y v) emit (node i x y v z t)
+    (let G (PyMade d s z t)
+      (one G (fn a (PyAlloc d s u) lx (McLive u x)
+        (two G (fn b (PyAlloc d u v) ly (McLive v y)
+          (PySeries d s v z t (PyJoin d s u v a b)
+            (nodes i x y v z t (PyKeep d u v b x lx) ly emit)))))))))
+(def PyTree (-> MsDecode PrTree)
+  (fn d MsDecode depth BiI L PaCtx mode BiI i BiI j BiI (PyMade d)))
+(def PyTail (-> MsDecode PrSpine)
+  (fn d MsDecode n BiI k BiI x MsWord s MsState j BiI y MsWord t MsState
+    (-> (McLive s x) (PyMade d s y t))))
+(thm PyEnd
+  (Pi d MsDecode s ByteStream z BiI (PrEnd s z (PyTail d)))
+  (fn d MsDecode s ByteStream z BiI n BiI k BiI x MsWord S MsState j BiI
+      close (BlAccept s z k BlClose j) nonempty (BiNe n BiZ) live (McLive S x)
+    (pair (PyAlloc d S S) (McLive S x) (PyStay d S) live)))
+(thm PyStep
+  (Pi d MsDecode s ByteStream z BiI node PaNode depth BiI L PaCtx
+    (-> (PyNodes d node) (PrNext s z node (PyTree d) depth L (PyTail d))))
+  (fn d MsDecode s ByteStream z BiI node PaNode depth BiI L PaCtx nodes (PyNodes d node)
+      n BiI k BiI h MsWord S MsState u BiI v BiI a MsWord T MsState b MsWord U MsState
+      j BiI y MsWord V MsState miss (BlReject s z k BlClose u) cap (BiLt n BpCap)
+      arg (PyMade d S a T) emit (PrApplyNode node PaApp h a T b U)
+      rest (PyTail d (BiS n) v b U j y V) live (McLive S h)
+    (PyCombine d node PaApp S h S a T b U nodes
+      (pair (PyAlloc d S S) (McLive S h) (PyStay d S) live) arg emit (PyMade d S y V)
+      (fn path (PyAlloc d S U) lb (McLive U b) (PySeries d S U y V path (rest lb))))))
+(thm PyRules
+  (Pi d MsDecode s ByteStream z BiI read PaRead node PaNode
+    (-> (PyAtoms d read) (PyNodes d node) (PrRules s z PkKey read node (PyTree d))))
+  (fn d MsDecode s ByteStream z BiI read PaRead node PaNode atoms (PyAtoms d read) nodes (PyNodes d node)
+      g Prop give (-> (PrAtom s z read (PyTree d)) (PrKey s z PkKey (PyTree d))
+        (PrApply s z PkKey node (PyTree d)) (PrFinal s z (PyTree d))
+        (PrMore s z node (PyTree d)) (PrNamed s z node (PyTree d)) g)
+    (give
+      (fn depth BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName S MsState x MsWord T MsState
+          entry (PsEntry s z depth i k) miss (BlReject s z k BlOpen u) word (BlWord s z u a j)
+          slice (BnSlice s a j n) (atoms L n S x T))
+      (fn depth BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI
+          S MsState x MsWord T MsState entry (PsEntry s z depth i k) open (BlAccept s z k BlOpen u)
+          skip (BlSkip s z u v) lt (BiLt v z) ne (BiNe (s v) BlOpen) token (BlWord s z v a b)
+          slice (BnSlice s a b n) key (PkKey n tag) term (PyMade d S x T) close (BlAccept s z w BlClose j) term)
+      (fn depth BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI
+          S MsState x MsWord T MsState y MsWord U MsState
+          entry (PsEntry s z depth i k) open (BlAccept s z k BlOpen u)
+          skip (BlSkip s z u v) lt (BiLt v z) head (PsHead s z PkKey v f)
+          term (PyMade d S x T) args (PrArgs s z node (PyTree d) depth L BiZ w x T j y U)
+        (term (PyMade d S y U) (fn path (PyAlloc d S T) live (McLive T x)
+          (PySeries d S T y U path
+            (args (PyTail d) (PyEnd d s z) (PyStep d s z node depth L nodes) live)))))
+      (fn depth BiI L PaCtx i BiI k BiI u BiI j BiI S MsState x MsWord T MsState
+          entry (PsEntry s z depth i k) term (PyMade d S x T) skip (BlSkip s z u j) close (BpHit s z j BlClose) term)
+      (fn depth BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI
+          S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+          entry (PsEntry s z depth i k) dom (PyMade d S x T) skip (BlSkip s z u v) cont (PsContinue s z m v)
+          cod (PyMade d T y U) make (PrArrowNode node m x y U h V)
+        (PyCombine d node BpPi S x T y U h V nodes dom cod make))
+      (fn depth BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+          S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+          entry (PsEntry s z depth i k) tag (BpBind m) word (BlWord s z k a b) slice (BnSlice s a b n)
+          dom (PyMade d S x T) skip (BlSkip s z u v) lt (BiLt v z) pick (BpNext s z m v next)
+          cod (PyMade d T y U) make (PrNamedNode node m x y U h V)
+        (PyCombine d node m S x T y U h V nodes dom cod make)))))
+
+(thm PyBody
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V
+    (-> (RwZero flag) (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PzIndices key word) (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+        (PvCompactCode key word)
+        (Pi s ByteStream z BiI depth BiI mode BiI i BiI j BiI A PlTable u BiI S MsState x MsWord
+            B PlTable v BiI T MsState H PlStack L PaCtx
+          (-> (BiNat z) (PzPacked PlSmallGlobal PlSmallBind A u H N L)
+              (PtCall s z PlSmallBind PkSmallBuiltin (PtCompact d m key flag word base)
+                (PnArenaCall (PnArena d m key flag word)) depth mode i j A u S x B v T)
+              (PyMade d S x T))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V zero (RwZero flag)
+      pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) dict (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+      codes (PvCompactCode key word) s ByteStream z BiI depth BiI mode BiI i BiI j BiI
+      A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState H PlStack L PaCtx
+      nz (BiNat z) active (PzPacked PlSmallGlobal PlSmallBind A u H N L)
+      run (PtCall s z PlSmallBind PkSmallBuiltin (PtCompact d m key flag word base)
+        (PnArenaCall (PnArena d m key flag word)) depth mode i j A u S x B v T)
+    (let node (PnArenaCall (PnArena d m key flag word))
+    (let read (PvCompactRead d m key flag word base N)
+      (PtProject inj sep s z PlSmallGlobal PlSmallBind PkSmallBuiltin
+        (PtCompact d m key flag word base) node N read depth mode i j A u S x B v T H L
+        nz (PtCompactOk inj sep keys d m key flag word base N) active run (PyMade d S x T)
+        (fn eq (BiEq u v) updates (PlUpdates u A B)
+            call (PrCall s z PkKey read node depth L mode i j S x T)
+          (call (PyTree d) (PyRules d s z read node
+            (PyAtomsOk inj sep keys d m key flag word base N universe zero indices dict codes)
+            (PyBinary inj sep d m key flag word zero pi lam bind app)))))))))
+(thm PyBodySort
+  (Pi D KSig d MsDecode a MsWord U MsState V MsState x MsWord w MsState ty KT
+    (-> (PyProbe D d a U V (PyZero ty)) (PyMade d V x w)
+        (And (MmProp D d a U w ty) (And (MmReach D KNil d w) (McLive w x)))))
+  (fn D KSig d MsDecode a MsWord U MsState V MsState x MsWord w MsState ty KT
+      probe (PyProbe D d a U V (PyZero ty)) made (PyMade d V x w)
+    (let alloc (left (PyAlloc d V w) (McLive w x) made)
+    (let valid (MmReach D KNil d w)
+      (pair (MmProp D d a U w ty) (And valid (McLive w x))
+        (PySortProp D d a U V w ty
+          (pair (PyProbe D d a U V (PyZero ty)) (PyAlloc d V w) probe alloc))
+        (pair valid (McLive w x)
+          (PyProbeRead D d a U V (PyZero ty) probe valid
+            (fn b MsWord u MsState z MsWord i UvCut raw MsWord
+                start (MmReach D KNil d U) infer (MmInfer D KNil d a U b u) head (MmHead D KNil d b u z V)
+                reach (MmReach D KNil d V) sort (McSame (d V z) (KSort i))
+                zero (-> (McWordEq raw McZero) (McSame (d V z) (KSort UvZero))) checked (PyZero ty raw (d u b))
+              (MmAfter D KNil d V w reach (PyPath D KNil d V w alloc))))
+          (right (PyAlloc d V w) (McLive w x) made)))))))

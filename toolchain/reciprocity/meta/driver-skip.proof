@@ -1,0 +1,108 @@
+; Both loops test a strict upper bound before loading a byte. A failed
+; test alone need not mean equality. Propagate the initial bound along
+; each edge to obtain an exact end position.
+(thm DgBound
+  (Pi i BiI z BiI (-> (BiLe i z) (Not (BiLt i z)) (BiEq i z)))
+  (fn i BiI z BiI le (BiLe i z) stop (Not (BiLt i z))
+    (RwSplit i z le (BiEq i z) (fn eq (BiEq i z) eq)
+      (fn lt (BiLt i z) (stop lt (BiEq i z))))))
+(def DgComment (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (Pi R (-> BiI Prop)
+      (-> (-> (Not (DgInner j z)) (R j))
+          (-> (DgInner j z) (BiEq (s j) DgLF) (R j))
+          (Pi k BiI (-> (DgInner k z) (BiNe (s k) DgLF) (R (DgStep k)) (R k)))
+          (R i)))))
+(thm DgLine
+  (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BiLt i z) (DgComment s z i j) (BlComment s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI lt (BiLt i z) line (DgComment s z i j)
+    (let within (BlBefore i z lt) (let nl (fn c BiI (BiEq c BlLF))
+      (pair (BiLe i z) (BlCommentLoop s z i j) within
+        (fn R (-> BiI Prop) done (-> (BlEnd s z j nl) (R j))
+            step (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlLF) (R (BiS k)) (R k)))
+          (line (fn k BiI (-> (BiLe k z) (R k)))
+            (fn out (Not (DgInner j z)) bound (BiLe j z)
+              (done (inl (BiEq j z) (And (BiLt j z) (nl (s j))) (DgBound j z bound out))))
+            (fn more (DgInner j z) lf (BiEq (s j) DgLF) bound (BiLe j z)
+              (done (inr (BiEq j z) (And (BiLt j z) (nl (s j)))
+                (pair (BiLt j z) (nl (s j)) more lf))))
+            (fn k BiI more (DgInner k z) other (BiNe (s k) DgLF)
+                next (-> (BiLe (DgStep k) z) (R (DgStep k))) bound (BiLe k z)
+              (step k more other (next more)))
+            within)))))))
+(thm DgLineBound
+  (Pi s ByteStream z BiI i BiI j BiI (-> (BlComment s z i j) (BiLe j z)))
+  (fn s ByteStream z BiI i BiI j BiI comment (BlComment s z i j)
+    (BlCommentSound s z i j comment (BiLe j z)
+      (fn b (BlBounds z i j) rest (And (BlInterval s i j BlNotNL) (BlEnd s z j BlNewline))
+        (right (BiLe i j) (BiLe j z) b)))))
+(def DgLoop (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (Pi R (-> BiI Prop)
+      (-> (-> (Not (DgMore j z)) (R j))
+          (-> (DgMore j z) (BiNe (s j) DgSemi) (Not (DgWhite (s j))) (R j))
+          (Pi k BiI m BiI (-> (DgMore k z) (BiEq (s k) DgSemi) (DgComment s z k m) (R m) (R k)))
+          (Pi k BiI (-> (DgMore k z) (BiNe (s k) DgSemi) (DgWhite (s k)) (R (DgNext k)) (R k)))
+          (R i)))))
+(def DgSkip (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI (And (BiLe i z) (DgLoop s z i j))))
+(thm DgProject
+  (Pi s ByteStream z BiI i BiI j BiI (-> (DgSkip s z i j) (BlSkip s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI call (DgSkip s z i j)
+    (call (BlSkip s z i j)
+      (fn bound (BiLe i z) loop (DgLoop s z i j)
+        (pair (BiLe i z) (BlSkipLoop s z i j) bound
+          (fn R (-> BiI Prop) done (-> (BlEnd s z j BlHalt) (R j))
+              comment (Pi k BiI m BiI (-> (BiLt k z) (BiEq (s k) BlSemi) (BlComment s z k m) (R m) (R k)))
+              white (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlSemi) (BlWhite (s k)) (R (BiS k)) (R k)))
+            (loop (fn k BiI (-> (BiLe k z) (R k)))
+              (fn out (Not (DgMore j z)) le (BiLe j z)
+                (done (inl (BiEq j z) (And (BiLt j z) (BlHalt (s j))) (DgBound j z le out))))
+              (fn lt (DgMore j z) no (BiNe (s j) DgSemi) visible (Not (DgWhite (s j))) le (BiLe j z)
+                (done (inr (BiEq j z) (And (BiLt j z) (BlHalt (s j)))
+                  (pair (BiLt j z) (BlHalt (s j)) lt
+                    (pair (BiNe (s j) BlSemi) (Not (BlWhite (s j))) no visible)))))
+              (fn k BiI m BiI lt (DgMore k z) mark (BiEq (s k) DgSemi) line (DgComment s z k m)
+                  next (-> (BiLe m z) (R m)) le (BiLe k z)
+                (let read (DgLine s z k m lt line)
+                  (comment k m lt mark read (next (DgLineBound s z k m read)))))
+              (fn k BiI lt (DgMore k z) no (BiNe (s k) DgSemi) blank (DgWhite (s k))
+                  next (-> (BiLe (DgNext k) z) (R (DgNext k))) le (BiLe k z)
+                (white k lt no blank (next lt)))
+              bound)))))))
+(thm DgSkipped
+  (Pi s ByteStream z BiI i BiI j BiI (-> (DgSkip s z i j) (BlSkipped s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI call (DgSkip s z i j)
+    (BlSkipSound s z i j (DgProject s z i j call))))
+
+; The caller need not supply an initial cursor bound. A successful
+; continuation either tests equality with the stop or consumes an open
+; parenthesis. In both cases the output cursor was in range. The first
+; loop test supplies the input bound on all other paths.
+(thm DgWithin
+  (Pi s ByteStream z BiI i BiI j BiI
+    (-> (DgLoop s z i j) (BiLe j z) (BlSkip s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI loop (DgLoop s z i j) bound (BiLe j z)
+    (DgProject s z i j (pair (BiLe i z) (DgLoop s z i j)
+      (loop (fn k BiI (BiLe k z))
+        (fn stop (Not (DgMore j z)) bound)
+        (fn lt (DgMore j z) no (BiNe (s j) DgSemi) visible (Not (DgWhite (s j))) bound)
+        (fn k BiI m BiI lt (DgMore k z) semi (BiEq (s k) DgSemi)
+            line (DgComment s z k m) next (BiLe m z) (BlBefore k z lt))
+        (fn k BiI lt (DgMore k z) no (BiNe (s k) DgSemi) blank (DgWhite (s k))
+            next (BiLe (DgNext k) z) (BlBefore k z lt)))
+      loop))))
+(thm DgStop
+  (Pi s ByteStream z BiI i BiI j BiI
+    (-> (DgLoop s z i j) (BiEq j z) (BlSkip s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI loop (DgLoop s z i j) end (BiEq j z)
+    (DgWithin s z i j loop (end (BiLe j) (BiSelf j)))))
+(thm DgOpen
+  (Pi s ByteStream z BiI i BiI j BiI t BiI k BiI
+    (-> (DgLoop s z i j) (BlAccept s z j t k) (BlSkip s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI t BiI k BiI loop (DgLoop s z i j) open (BlAccept s z j t k)
+    (DgWithin s z i j loop
+      (open (BiLe j z) (fn u BiI skip (BlSkip s z j u) lt (BiLt u z) token (BiEq (s u) t)
+          next (BiEq (BiS u) k)
+        (left (BiLe j z) (BlSkipLoop s z j u) skip))))))

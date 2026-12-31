@@ -59,6 +59,18 @@ if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
     RECEIPT_IDENTITY="$tmp/receipt_identity/target/debug/receipt_identity"
 fi
 export RECEIPT_IDENTITY
+# The production programs and their observers, for all stages as well.
+root=$(CDPATH='' cd ../.. && pwd -P)
+work=$tmp
+. "$here/production/tools.sh"
+production_makotoc
+production_emitter
+production_observer canonical_strings CANONICAL_STRINGS
+production_observer equations EQUATIONS
+production_observer execution EXECUTION_OBSERVER
+production_observer ground GROUND_OBSERVER
+production_observer layouts LAYOUT_OBSERVER
+production_observer linked_store LINKED_STORE
 bash audit/NativeProof/check_group.sh <<'SOURCES'
 bash audit/NativeProof/evidence_decoder.sh
 bash audit/NativeProof/evidence_wire.sh --controls

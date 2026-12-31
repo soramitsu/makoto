@@ -1,0 +1,420 @@
+// Well-formedness of data that is built only from well-formed inputs.
+//
+// A restricted form of a checked Core body is walked, and the conclusion
+// with every parameter hypothesis is generated again from the program. The
+// result is about ranges only: it says nothing about the keys or the
+// contents of a map or about a predicate of the user.
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINDER_ID;
+use core_ids::BINDER_TY;
+use core_ids::FIELDDEF_TY;
+use core_ids::LOCALDECL_TY;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::SPECARM_BODY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MAPEMPTY;
+use core_ids::SPECKIND_MAPINSERT;
+use core_ids::SPECKIND_MAPREMOVE;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQLIT;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_VIEW;
+use core_ids::SPECLET_0;
+use core_ids::SPECLET_1;
+use core_ids::SPECLET_2;
+use core_ids::SPECMATCH_0;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECSTRUCT_0;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_OPTION;
+use core_ids::TY_SEQ;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_types::same_type;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use np_goal::Goal;
+use np_term::F_MAP_EMPTY;
+use np_term::applies;
+use ob_render::FUEL;
+use ob_render::datum;
+use ob_render::new_env;
+use ob_render::spec_fn_term;
+use ob_render::wf;
+use ob_term::CDITE;
+use ob_term::DITE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::is_true;
+use ob_term::kind;
+use ob_term::push;
+use ob_term::var;
+use ob_unfold::Definitions;
+use ob_world::World;
+
+pub struct Rules {
+    // The start of each rule in `cells`, then the final length.
+    pub starts: Vec<usize>,
+    // The number of parameters, pairs of a binder and a carrier, the number
+    // of hypotheses, the hypotheses, and the claim.
+    pub cells: Vec<u64>,
+}
+
+const DEPTH: usize = 64;
+const NODES: usize = 32768;
+const MAX_RULES: usize = 64;
+
+struct Walk {
+    left_over: usize,
+    // The spec functions being checked, outermost first.
+    calls: Vec<u64>,
+    // Pairs of a bound identity and its type. The scope of the current
+    // function starts at `base`.
+    bound: Vec<u64>,
+    base: usize,
+}
+
+fn tick(x: &mut Walk, depth: usize) -> bool {
+    if depth > DEPTH || x.left_over == 0 { return false; }
+    x.left_over -= 1;
+    true
+}
+
+fn spec_def(w: &World, id: u64) -> u64 { item(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS),id as usize) }
+fn is_map(w: &World, ty: u64) -> bool { tag(&w.p,ty) == TY_MATHMAP }
+
+// A recursive map returns the empty map outside its domain.
+fn empty_outside(d: &Definitions, f: u64, t: &Terms) -> bool {
+    if !ob_unfold::is_countdown(&d,f) { return false; }
+    let row = ob_unfold::recursive_body(&d,f);
+    if row == 0 { return false; }
+    let a = ob_bodies::body_term(&d.bodies,row);
+    let mut other = 0u64;
+    if kind(&t,a) == DITE { other = arg(&t,a,3); }
+    if kind(&t,a) == CDITE { other = arg(&t,a,4); }
+    other != 0 && applies(&t,other,2) == F_MAP_EMPTY
+}
+
+fn function(w: &mut World, d: &Definitions, x: &mut Walk, id: u64, depth: usize) -> bool uses alloc {
+    let f = spec_def(&w,id);
+    let ret = get(&w.p,f,SPECFN_RET);
+    if !tick(&mut x,depth) || !same_type(&w.p,get(&w.p,get(&w.p,f,SPECFN_BODY),SPEC_TY),ret) || len(&w.p,get(&w.p,f,SPECFN_PARAMS)) > 32 { return false; }
+    let recursive = get(&w.p,f,SPECFN_RECURSIVE) != 0;
+    if np_map::contains(&x.calls,id) { return recursive && x.calls[x.calls.len()-1] == id; }
+    if recursive {
+        if !is_map(&w,ret) { return false; }
+        let mut own = 0u64;
+        match spec_fn_term(&mut w,id,0) { Some(v) => { own = v; }, None => { return false; }, }
+        if !empty_outside(&d,own,&w.t) { return false; }
+    }
+    push(&mut x.calls,id);
+    let base = x.base;
+    x.base = x.bound.len();
+    let specfn_body = get(&w.p,f,SPECFN_BODY);
+    let ok = data(&mut w,&d,&mut x,specfn_body,depth+1);
+    x.base = base;
+    let gone = np_map::pop(&mut x.calls);
+    ok
+}
+
+// Reading a list outside its range gives the default of the carrier, which
+// a fixed array of positive length or a refinement need not admit.
+fn default_ok(w: &World, x: &mut Walk, ty: u64, depth: usize) -> bool {
+    if !tick(&mut x,depth) { return false; }
+    let k = tag(&w.p,ty);
+    if k == TY_UNIT || k == TY_BOOL || k == TY_MATHINT || k == TY_BIGINT || k == TY_BIGUINT || k == TY_INT
+        || k == TY_SEQ || k == TY_VEC || k == TY_OPTION || k == TY_MATHMAP { return true; }
+    if k == TY_ARRAY { return get(&w.p,payload(&w.p,ty),ARRAYTY_1) == 0; }
+    if k != TY_STRUCT { return false; }
+    let def = item(&w.p,get(&w.p,w.p.root,PROGRAM_TYPES),payload(&w.p,ty) as usize);
+    if tag(&w.p,def) != TYPEDEF_STRUCT { return false; }
+    let fields = get(&w.p,payload(&w.p,def),STRUCTDEF_FIELDS);
+    for i in 0usize..len(&w.p,fields) { if !default_ok(&w,&mut x,get(&w.p,item(&w.p,fields,i),FIELDDEF_TY),depth+1) { return false; } }
+    true
+}
+
+fn same_ty(w: &World, a: u64, b: u64) -> bool { same_type(&w.p,a,b) }
+fn ty_of(w: &World, s: u64) -> u64 { get(&w.p,s,SPEC_TY) }
+
+fn arm(w: &mut World, d: &Definitions, x: &mut Walk, a: u64, inner: u64, ty: u64, depth: usize) -> bool uses alloc {
+    let p = get(&w.p,a,SPECARM_PATTERN);
+    let own = get(&w.p,a,SPECARM_BODY);
+    let mark = x.bound.len();
+    if tag(&w.p,p) == SPECPATTERN_SOME && payload(&w.p,p) != 0 {
+        let b = payload(&w.p,p)-1;
+        if !same_ty(&w,get(&w.p,b,BINDER_TY),inner) { return false; }
+        push(&mut x.bound,get(&w.p,b,BINDER_ID));
+        push(&mut x.bound,inner);
+    }
+    let ok = same_ty(&w,ty_of(&w,own),ty) && data(&mut w,&d,&mut x,own,depth);
+    while x.bound.len() > mark { let gone = np_map::pop(&mut x.bound); }
+    ok
+}
+
+fn all_data(w: &mut World, d: &Definitions, x: &mut Walk, list: u64, el: u64, depth: usize) -> bool uses alloc {
+    for i in 0usize..len(&w.p,list) {
+        let s = item(&w.p,list,i);
+        if !same_ty(&w,ty_of(&w,s),el) || !data(&mut w,&d,&mut x,s,depth) { return false; }
+    }
+    true
+}
+
+fn data(w: &mut World, d: &Definitions, x: &mut Walk, s: u64, depth: usize) -> bool uses alloc {
+    if !tick(&mut x,depth) || x.calls.len() == 0 { return false; }
+    let e = depth+1;
+    let f = spec_def(&w,x.calls[x.calls.len()-1]);
+    let node = get(&w.p,s,SPEC_KIND);
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    let ty = ty_of(&w,s);
+    let tk = tag(&w.p,ty);
+    if k == SPECKIND_LOCAL {
+        let ps = get(&w.p,f,SPECFN_PARAMS);
+        let locals = get(&w.p,f,SPECFN_LOCALS);
+        for i in 0usize..len(&w.p,ps) {
+            if item(&w.p,ps,i) == v { return v < len(&w.p,locals) as u64 && same_ty(&w,get(&w.p,item(&w.p,locals,v as usize),LOCALDECL_TY),ty); }
+        }
+        return false;
+    }
+    if k == SPECKIND_BOUND {
+        let mut i = x.bound.len();
+        while i > x.base { i -= 2; if x.bound[i] == v { return same_ty(&w,x.bound[i+1],ty); } }
+        return false;
+    }
+    if k == SPECKIND_IF {
+        let yes = get(&w.p,v,SPECTRIPLE_1);
+        let no = get(&w.p,v,SPECTRIPLE_2);
+        return same_ty(&w,ty_of(&w,yes),ty) && same_ty(&w,ty_of(&w,no),ty) && data(&mut w,&d,&mut x,yes,e) && data(&mut w,&d,&mut x,no,e);
+    }
+    if k == SPECKIND_LET {
+        // An unbounded integer has no range, so its value can be arbitrary.
+        let b = get(&w.p,v,SPECLET_0);
+        let value = get(&w.p,v,SPECLET_1);
+        let inner = get(&w.p,v,SPECLET_2);
+        let bt = get(&w.p,b,BINDER_TY);
+        if !same_ty(&w,bt,ty_of(&w,value)) || !same_ty(&w,ty_of(&w,inner),ty) { return false; }
+        if tag(&w.p,bt) != TY_MATHINT && !data(&mut w,&d,&mut x,value,e) { return false; }
+        push(&mut x.bound,get(&w.p,b,BINDER_ID));
+        push(&mut x.bound,bt);
+        let ok = data(&mut w,&d,&mut x,inner,e);
+        let g2 = np_map::pop(&mut x.bound);
+        let g1 = np_map::pop(&mut x.bound);
+        return ok;
+    }
+    if k == SPECKIND_MATCH {
+        let value = get(&w.p,v,SPECMATCH_0);
+        let arms = get(&w.p,v,SPECMATCH_1);
+        let vt = ty_of(&w,value);
+        if tag(&w.p,vt) != TY_OPTION || !data(&mut w,&d,&mut x,value,e) || len(&w.p,arms) != 2 { return false; }
+        let mut some = false;
+        let mut none = false;
+        for i in 0usize..2 {
+            let a = item(&w.p,arms,i);
+            let p = tag(&w.p,get(&w.p,a,SPECARM_PATTERN));
+            if p == SPECPATTERN_SOME { some = true; } else if p == SPECPATTERN_NONE { none = true; } else { return false; }
+            let inner_2 = payload(&w.p,vt);
+            if !arm(&mut w,&d,&mut x,a,inner_2,ty,e) { return false; }
+        }
+        return some && none;
+    }
+    if k == SPECKIND_CALL {
+        let id = get(&w.p,v,SPECCALL_0);
+        let xs = get(&w.p,v,SPECCALL_1);
+        if id >= len(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS)) as u64 { return false; }
+        let g = spec_def(&w,id);
+        let ps = get(&w.p,g,SPECFN_PARAMS);
+        if !same_ty(&w,get(&w.p,g,SPECFN_RET),ty) || len(&w.p,ps) != len(&w.p,xs) || !function(&mut w,&d,&mut x,id,e) { return false; }
+        // A recursive map tests all its parameter guards itself.
+        let recursive = get(&w.p,g,SPECFN_RECURSIVE) != 0;
+        let locals = get(&w.p,g,SPECFN_LOCALS);
+        for i in 0usize..len(&w.p,ps) {
+            let p = item(&w.p,ps,i);
+            let a = item(&w.p,xs,i);
+            if p >= len(&w.p,locals) as u64 || !same_ty(&w,get(&w.p,item(&w.p,locals,p as usize),LOCALDECL_TY),ty_of(&w,a)) { return false; }
+            if !recursive && !data(&mut w,&d,&mut x,a,e) { return false; }
+        }
+        return true;
+    }
+    if k == SPECKIND_FIELD {
+        let from = get(&w.p,v,SPECFIELD_0);
+        let i = get(&w.p,v,SPECFIELD_1);
+        let bt = core_types::base(&w.p,core_types::spec_field_base(&w.p,ty_of(&w,from)));
+        if tag(&w.p,bt) != TY_STRUCT { return false; }
+        let def = item(&w.p,get(&w.p,w.p.root,PROGRAM_TYPES),payload(&w.p,bt) as usize);
+        if tag(&w.p,def) != TYPEDEF_STRUCT { return false; }
+        let fields = get(&w.p,payload(&w.p,def),STRUCTDEF_FIELDS);
+        return i < len(&w.p,fields) as u64 && same_ty(&w,get(&w.p,item(&w.p,fields,i as usize),FIELDDEF_TY),ty) && data(&mut w,&d,&mut x,from,e);
+    }
+    if k == SPECKIND_VIEW {
+        let vt = ty_of(&w,v);
+        return tag(&w.p,vt) == TY_VEC && tk == TY_SEQ && same_ty(&w,payload(&w.p,vt),payload(&w.p,ty)) && data(&mut w,&d,&mut x,v,e);
+    }
+    if k == SPECKIND_SEQINDEX {
+        let xs = get(&w.p,v,SPECPAIR_0);
+        let lt = ty_of(&w,xs);
+        let lk = tag(&w.p,lt);
+        let mut el = 0u64;
+        if lk == TY_SEQ || lk == TY_VEC { el = payload(&w.p,lt); }
+        if lk == TY_ARRAY { el = get(&w.p,payload(&w.p,lt),ARRAYTY_0); }
+        return el != 0 && same_ty(&w,el,ty) && default_ok(&w,&mut x,ty,e) && data(&mut w,&d,&mut x,xs,e);
+    }
+    if k == SPECKIND_MAPEMPTY { return tk == TY_MATHMAP; }
+    if k == SPECKIND_MAPINSERT {
+        if tk != TY_MATHMAP { return false; }
+        let m = get(&w.p,v,SPECTRIPLE_0);
+        let key = get(&w.p,v,SPECTRIPLE_1);
+        let value = get(&w.p,v,SPECTRIPLE_2);
+        let both = payload(&w.p,ty);
+        return same_ty(&w,get(&w.p,both,MAPTY_0),ty_of(&w,key)) && same_ty(&w,get(&w.p,both,MAPTY_1),ty_of(&w,value)) && same_ty(&w,ty_of(&w,m),ty)
+            && data(&mut w,&d,&mut x,m,e) && data(&mut w,&d,&mut x,key,e) && data(&mut w,&d,&mut x,value,e);
+    }
+    if k == SPECKIND_MAPREMOVE {
+        let m = get(&w.p,v,SPECPAIR_0);
+        return tk == TY_MATHMAP && same_ty(&w,ty_of(&w,m),ty) && data(&mut w,&d,&mut x,m,e);
+    }
+    if k == SPECKIND_ARRAY {
+        if tk != TY_ARRAY || get(&w.p,payload(&w.p,ty),ARRAYTY_1) != len(&w.p,v) as u64 { return false; }
+        let arrayty_0 = get(&w.p,payload(&w.p,ty),ARRAYTY_0);
+        return all_data(&mut w,&d,&mut x,v,arrayty_0,e);
+    }
+    if k == SPECKIND_SEQLIT {
+        if (tk != TY_VEC && tk != TY_SEQ) || len(&w.p,v) > NODES { return false; }
+        let el = payload(&w.p,ty);
+        return all_data(&mut w,&d,&mut x,v,el,e);
+    }
+    if k == SPECKIND_STRUCT {
+        let id = get(&w.p,v,SPECSTRUCT_0);
+        let xs = get(&w.p,v,SPECSTRUCT_1);
+        if tk != TY_STRUCT || payload(&w.p,ty) != id { return false; }
+        let def = item(&w.p,get(&w.p,w.p.root,PROGRAM_TYPES),id as usize);
+        if tag(&w.p,def) != TYPEDEF_STRUCT { return false; }
+        let fields = get(&w.p,payload(&w.p,def),STRUCTDEF_FIELDS);
+        if len(&w.p,fields) != len(&w.p,xs) { return false; }
+        for i in 0usize..len(&w.p,xs) {
+            let a = item(&w.p,xs,i);
+            if !same_ty(&w,get(&w.p,item(&w.p,fields,i),FIELDDEF_TY),ty_of(&w,a)) || !data(&mut w,&d,&mut x,a,e) { return false; }
+        }
+        return true;
+    }
+    false
+}
+
+// ---- The rules --------------------------------------------------------------------
+
+fn generate(w: &mut World, f: u64, out: &mut Vec<u64>) -> Option<bool> uses alloc {
+    let mut env = new_env();
+    let mut params: Vec<u64> = vec_new();
+    let def = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let mut needs: Vec<u64> = vec_new();
+    push(&mut out,(params.len()/3) as u64);
+    let mut i = 0usize;
+    while i < params.len() {
+        push(&mut out,params[i]);
+        push(&mut out,params[i+1]);
+        let x = var(params[i],&mut w.t);
+        let h = wf(&mut w,params[i+2],x,0,span,FUEL)?;
+        if !is_true(&w.t,h) { push(&mut needs,h); }
+        i += 3;
+    }
+    let specfn_body = get(&w.p,f,SPECFN_BODY);
+    let raw = datum(&mut w,&mut env,specfn_body)?;
+    let specfn_ret = get(&w.p,f,SPECFN_RET);
+    let claim = wf(&mut w,specfn_ret,raw,0,span,FUEL)?;
+    push(&mut out,needs.len() as u64);
+    np_map::append(&mut out,&needs);
+    push(&mut out,claim);
+    Some(!is_true(&w.t,claim))
+}
+
+// The theorems of the program. A function that the walk refuses has none.
+pub fn structural_rules(w: &mut World, d: &Definitions) -> Rules uses alloc {
+    let mut r = Rules { starts: vec_new(), cells: vec_new() };
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    let mut maps = false;
+    for i in 0usize..len(&w.p,fns) { if is_map(&w,get(&w.p,item(&w.p,fns,i),SPECFN_RET)) { maps = true; } }
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let k = tag(&w.p,get(&w.p,f,SPECFN_RET));
+        if !maps || r.starts.len() == MAX_RULES || len(&w.p,get(&w.p,f,SPECFN_PARAMS)) > 32 || (k != TY_MATHMAP && k != TY_STRUCT) { continue; }
+        let mut own = 0u64;
+        match spec_fn_term(&mut w,i as u64,0) { Some(v) => { own = v; }, None => {}, }
+        if own == 0 || ob_bodies::body(&d.bodies,own) == 0 { continue; }
+        let mut x = Walk { left_over: NODES, calls: vec_new(), bound: vec_new(), base: 0 };
+        if !function(&mut w,&d,&mut x,i as u64,0) { continue; }
+        let mut row: Vec<u64> = vec_new();
+        let mut kept = false;
+        match generate(&mut w,f,&mut row) { Some(v) => { kept = v; }, None => {}, }
+        if !kept { continue; }
+        let ok = vec_try_reserve(&mut r.starts,1);
+        assert ok;
+        let part = r.cells.len();
+        vec_push(&mut r.starts,part);
+        np_map::append(&mut r.cells,&row);
+    }
+    r
+}
+
+fn rule_matches(r: &Rules, from: usize, g: &Goal, t: &Terms) -> bool uses alloc {
+    let n = r.cells[from] as usize;
+    let mut at = from+1;
+    let needs = r.cells[at+2*n] as usize;
+    if n != g.binders.len()/np_goal::BIND || needs > g.hyps.len() { return false; }
+    let mut s = ob_alpha::new_scope(4*NODES);
+    for i in 0usize..n {
+        if r.cells[at+1] != g.binders[np_goal::BIND*i+1] || !ob_alpha::relate(&mut s,r.cells[at],g.binders[np_goal::BIND*i]) { return false; }
+        at += 2;
+    }
+    at += 1;
+    for i in 0usize..needs { if !ob_alpha::same(&mut s,r.cells[at+i],g.hyps[i],0,&t) { return false; } }
+    ob_alpha::same(&mut s,r.cells[at+needs],g.claim,0,&t)
+}
+
+// Whether the goal is one of the theorems with all its hypotheses first.
+pub fn structural_result(r: &Rules, g: &Goal, t: &Terms) -> bool uses alloc {
+    for i in 0usize..r.starts.len() { if rule_matches(&r,r.starts[i],&g,&t) { return true; } }
+    false
+}

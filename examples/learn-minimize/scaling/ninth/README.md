@@ -41,7 +41,7 @@ the eight coordinate probes. Call that magnitude P.
   at least 4% of calls 14–256. The search made nine, one short.
   Continuing along that path gave a final record on call 2,560.
 
-The [updated rule](../../../../selfhost/learn/schedule.mkt)
+The [updated rule](../../../../toolchain/learn/schedule.mkt)
 uses the existing 128-call review above 512 movable axes when no switch
 is active or pending. It checks that a corner won, a probe gained P
 and beat both joint trials, and its record held through 64 despite a
@@ -50,7 +50,7 @@ usual spread and range tests must also pass. The search then starts
 halfway between the box midpoint and the measured winner, using the
 existing 64-batch cycle of balanced signs. No additional objective
 calls are used for the decision. See the [algorithm](../../../../docs/learn-minimize.md)
-and [synthetic boundary tests](../../../../selfhost/learn/schedule.mkt).
+and [synthetic boundary tests](../../../../toolchain/learn/schedule.mkt).
 
 On 2347 the first changed input was call 129. The best cost tied
 through 130 and improved on every call from 131 through 4,096.
@@ -304,7 +304,7 @@ targets. [Instances 2401–2410](other-new.csv.gz) reached 197 and 207.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `twins` and `ninth`.

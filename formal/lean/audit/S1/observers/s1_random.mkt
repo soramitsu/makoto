@@ -1,0 +1,1331 @@
+// The random functions of data_goal.md. Each choice takes one draw, and the
+// order of the draws is part of the published programs: a change to it makes
+// others.
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+use s1_build::ARRAY;
+use s1_build::BOOL;
+use s1_build::Fun;
+use s1_build::I32;
+use s1_build::INTS;
+use s1_build::NEST;
+use s1_build::OPTION;
+use s1_build::PAIR;
+use s1_build::SLICE;
+use s1_build::Types;
+use s1_build::U32;
+use s1_build::U8;
+use s1_build::UNIT;
+use s1_build::USIZE;
+use s1_build::again;
+use s1_build::among;
+use s1_build::has;
+use s1_build::insert;
+use s1_build::put_place;
+use s1_build::put_type;
+use s1_build::unite;
+use so_random::Random;
+
+// Deeper values, formulas and statements than this do not occur.
+const FUEL: usize = 200;
+// More locals than any function has.
+const STRIDE: usize = 4096;
+// How a parameter is passed.
+const VALUE: u8 = 0;
+const SHARED: u8 = 1;
+const EXCLUSIVE: u8 = 2;
+
+pub struct Gen {
+    pub dice: Random,
+    pub t: Types,
+    f: Fun,
+    ints: [usize; 2],
+    ret: usize,
+    params: Vec<usize>,
+    vars: Vec<usize>,
+    // For each loop around a statement: whether it can be left or repeated from
+    // there, and the locals with a value at every exit so far, STRIDE for each.
+    levels: [usize; 8],
+    exits: Vec<u8>,
+    depth: usize,
+    // Whether a formula may use `old`.
+    past: bool,
+    diverges: bool,
+    // The aggregate types of the function. Without them it is a scalar one.
+    parts: Vec<usize>,
+    // The functions that the body may call, itself last.
+    peers: Vec<usize>,
+    own: usize,
+    recursive: bool,
+    // The exclusive parameters, and those that are slices.
+    changes: Vec<usize>,
+    strips: Vec<usize>,
+    // Of each function of the program: whether it may diverge, its result, and
+    // from where to where its parameters are in the last two lists.
+    loose: Vec<usize>,
+    results: Vec<usize>,
+    from: Vec<usize>,
+    modes: Vec<u8>,
+    types: Vec<usize>,
+}
+
+pub fn new() -> Gen uses alloc {
+    let types = s1_build::start();
+    let fun = s1_build::empty();
+    Gen {
+        dice: Random { s: 0 }, t: types, f: fun, ints: [0usize; 2], ret: UNIT, params: vec_new(), vars: vec_new(), levels: [0usize; 8], exits: vec_new(), depth: 0,
+        past: false, diverges: false, parts: vec_new(), peers: vec_new(), own: 0, recursive: false, changes: vec_new(), strips: vec_new(),
+        loose: vec_new(), results: vec_new(), from: vec_new(), modes: vec_new(), types: vec_new(),
+    }
+}
+
+fn below(g: &mut Gen, n: usize) -> usize { so_random::below(&mut g.dice,n) }
+fn chance(g: &mut Gen, percent: usize) -> bool { so_random::chance(&mut g.dice,percent) }
+fn pick(g: &mut Gen, list: &[usize]) -> usize { let k = below(&mut g,list.len()); list[k] }
+// One of the words of a table.
+fn word(g: &mut Gen, table: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut n = 1usize;
+    for i in 0usize..table.len() { if table[i] == 32 { n += 1; } }
+    let k = below(&mut g,n);
+    core_types::put_word(&table,k as u64,&mut out);
+}
+fn put_local(g: &Gen, out: &mut Vec<u8>, l: usize) uses alloc { s1_build::put_local(&mut out,&g.f,l); }
+fn put_name(g: &Gen, out: &mut Vec<u8>, t: usize) uses alloc { put_type(&mut out,&g.t,t); }
+fn temp(g: &mut Gen, t: usize) -> usize uses alloc { s1_build::temp(&mut g.f,&g.t,t) }
+fn type_of(g: &Gen, l: usize) -> usize { g.f.types[l] }
+fn form(g: &Gen, t: usize) -> u8 { g.t.form[t] }
+fn fields(g: &mut Gen, t: usize, k: usize) -> Vec<usize> uses alloc { s1_build::fields(&mut g.t,t,k) }
+fn variants(g: &Gen, t: usize) -> usize { s1_build::variants(&g.t,t) }
+fn is_struct(t: usize) -> bool { t == PAIR || t == NEST }
+
+fn known(g: &Gen, init: &[u8], t: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for l in 0usize..init.len() { if init[l] == 1 && type_of(&g,l) == t { append_index(&mut out,l); } }
+    out
+}
+fn members(init: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for l in 0usize..init.len() { if init[l] == 1 { append_index(&mut out,l); } }
+    out
+}
+fn put_bool(out: &mut Vec<u8>, b: bool) uses alloc { if b { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
+
+// ---- Values --------------------------------------------------------------------
+
+const MOST: [u8; 183] = b"255 65535 4294967295 18446744073709551615 18446744073709551615 127 32767 2147483647 9223372036854775807 170141183460469231731687303715884105727 170141183460469231731687303715884105727";
+const NEAR: [u8; 183] = b"254 65534 4294967294 18446744073709551614 18446744073709551614 126 32766 2147483646 9223372036854775806 170141183460469231731687303715884105726 170141183460469231731687303715884105726";
+const LEAST: [u8; 97] = b"0 0 0 0 0 -128 -32768 -2147483648 -9223372036854775808 0 -170141183460469231731687303715884105728";
+
+fn put_constant(g: &mut Gen, t: usize, out: &mut Vec<u8>) uses alloc {
+    let k = below(&mut g,8);
+    if k < 4 { put_number(k as u64,&mut out); }
+    else if k == 4 { put(&mut out,b"7"); }
+    else if k == 5 { core_types::put_word(&MOST,t as u64,&mut out); }
+    else if k == 6 { core_types::put_word(&LEAST,t as u64,&mut out); }
+    else { core_types::put_word(&NEAR,t as u64,&mut out); }
+    put_name(&g,&mut out,t);
+}
+fn integer(g: &mut Gen, init: &[u8], t: usize, out: &mut Vec<u8>) uses alloc {
+    let have = known(&g,&init,t);
+    if have.len() == 0 || chance(&mut g,25) { put_constant(&mut g,t,&mut out); return; }
+    let l = pick(&mut g,&have);
+    put_local(&g,&mut out,l);
+}
+fn flag(g: &mut Gen, init: &[u8], out: &mut Vec<u8>) uses alloc {
+    let have = known(&g,&init,BOOL);
+    if have.len() == 0 || chance(&mut g,10) { let b = chance(&mut g,50); put_bool(&mut out,b); return; }
+    let l = pick(&mut g,&have);
+    put_local(&g,&mut out,l);
+}
+fn one_int(g: &mut Gen) -> usize { let k = below(&mut g,2); g.ints[k] }
+
+fn truth(g: &mut Gen, init: &[u8], out: &mut Vec<u8>) uses alloc {
+    if chance(&mut g,15) {
+        if chance(&mut g,50) { put(&mut out,b"(not "); flag(&mut g,&init,&mut out); put(&mut out,b")"); } else { flag(&mut g,&init,&mut out); }
+        return;
+    }
+    put(&mut out,b"(");
+    if chance(&mut g,10) {
+        word(&mut g,b"== !=",&mut out);
+        put(&mut out,b" ");
+        flag(&mut g,&init,&mut out);
+        put(&mut out,b" ");
+        flag(&mut g,&init,&mut out);
+    } else {
+        let t = one_int(&mut g);
+        word(&mut g,b"== != < <= > >=",&mut out);
+        put(&mut out,b" ");
+        integer(&mut g,&init,t,&mut out);
+        put(&mut out,b" ");
+        integer(&mut g,&init,t,&mut out);
+    }
+    put(&mut out,b")");
+}
+fn signed(t: usize) -> bool { (t > USIZE && t < 9) || t == 10 }
+fn arithmetic(g: &mut Gen, init: &[u8], t: usize, out: &mut Vec<u8>) uses alloc {
+    let k = below(&mut g,12);
+    if k == 0 { integer(&mut g,&init,t,&mut out); return; }
+    if k == 5 {
+        let have = known(&g,&init,t);
+        if have.len() == 0 { integer(&mut g,&init,t,&mut out); return; }
+        let l = pick(&mut g,&have);
+        put(&mut out,b"(load ");
+        put_local(&g,&mut out,l);
+        put(&mut out,b")");
+        return;
+    }
+    put(&mut out,b"(");
+    if k == 1 { put(&mut out,b"bitnot "); integer(&mut g,&init,t,&mut out); }
+    else if k == 2 && signed(t) { put(&mut out,b"neg "); integer(&mut g,&init,t,&mut out); }
+    else if k == 3 || k == 4 {
+        let from = one_int(&mut g);
+        let mut x: Vec<u8> = vec_new();
+        integer(&mut g,&init,from,&mut x);
+        if chance(&mut g,50) { put(&mut out,b"cast "); } else { put(&mut out,b"cast% "); }
+        put(&mut out,&x);
+        put(&mut out,b" ");
+        put_name(&g,&mut out,t);
+    } else if k == 6 || k == 7 { shift(&mut g,&init,t,&mut out); }
+    else {
+        word(&mut g,b"+ - * +% -% *% / % & | ^",&mut out);
+        put(&mut out,b" ");
+        integer(&mut g,&init,t,&mut out);
+        put(&mut out,b" ");
+        integer(&mut g,&init,t,&mut out);
+    }
+    put(&mut out,b")");
+}
+fn shift(g: &mut Gen, init: &[u8], t: usize, out: &mut Vec<u8>) uses alloc {
+    word(&mut g,b"<< <<% >>",&mut out);
+    put(&mut out,b" ");
+    let have = known(&g,&init,U32);
+    let mut amount: Vec<u8> = vec_new();
+    if have.len() == 0 || chance(&mut g,40) { word(&mut g,b"0u32 1u32 5u32 7u32 8u32 31u32 64u32 200u32",&mut amount); }
+    else { let l = pick(&mut g,&have); put_local(&g,&mut amount,l); }
+    integer(&mut g,&init,t,&mut out);
+    put(&mut out,b" ");
+    put(&mut out,&amount);
+}
+
+fn put_let(g: &Gen, l: usize, value: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b" (let ");
+    put_local(&g,&mut out,l);
+    put(&mut out,b" ");
+    put(&mut out,&value);
+    put(&mut out,b")");
+}
+// (store PLACE VALUE)
+fn put_store(place: &[u8], value: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b" (store ");
+    put_place(&mut out,&place);
+    put(&mut out,b" ");
+    put(&mut out,&value);
+    put(&mut out,b")");
+}
+fn name_of(g: &Gen, l: usize) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); put_local(&g,&mut out,l); out }
+fn store_local(g: &Gen, l: usize, value: &[u8], out: &mut Vec<u8>) uses alloc { let q = name_of(&g,l); put_store(&q,&value,&mut out); }
+
+fn compute(g: &mut Gen, init: &mut Vec<u8>, t: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut value: Vec<u8> = vec_new();
+    if t == BOOL { truth(&mut g,&init,&mut value); } else { arithmetic(&mut g,&init,t,&mut value); }
+    let l = temp(&mut g,t);
+    put_let(&g,l,&value,&mut out);
+    insert(&mut init,l);
+    l
+}
+
+// A value of any type, built through temporaries if no local has it. The
+// operand goes to `to` and the statements to `out`.
+fn value(g: &mut Gen, init: &mut Vec<u8>, t: usize, out: &mut Vec<u8>, to: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if t < INTS { integer(&mut g,&init,t,&mut to); return; }
+    if t == BOOL { flag(&mut g,&init,&mut to); return; }
+    let have = known(&g,&init,t);
+    if have.len() > 0 && chance(&mut g,60) { let l = pick(&mut g,&have); put_local(&g,&mut to,l); return; }
+    let mut rv: Vec<u8> = vec_new();
+    let kind = form(&g,t);
+    let of = g.t.of[t];
+    if kind == OPTION {
+        if chance(&mut g,30) { put(&mut rv,b"none"); }
+        else { put(&mut rv,b"(some "); value(&mut g,&mut init,of,&mut out,&mut rv,fuel-1); put(&mut rv,b")"); }
+    } else if kind == ARRAY {
+        let size = g.t.size[t];
+        if chance(&mut g,40) {
+            put(&mut rv,b"(repeat ");
+            value(&mut g,&mut init,of,&mut out,&mut rv,fuel-1);
+            put(&mut rv,b" ");
+            put_number(size as u64,&mut rv);
+        } else {
+            put(&mut rv,b"(array");
+            for i in 0usize..size { put(&mut rv,b" "); value(&mut g,&mut init,of,&mut out,&mut rv,fuel-1); }
+        }
+        put(&mut rv,b")");
+    } else {
+        let mut k = 0usize;
+        if is_struct(t) { put(&mut rv,b"(struct "); put_name(&g,&mut rv,t); }
+        else {
+            let n = variants(&g,t);
+            k = below(&mut g,n);
+            put(&mut rv,b"(variant ");
+            put_name(&g,&mut rv,t);
+            put(&mut rv,b" ");
+            put_number(k as u64,&mut rv);
+        }
+        let inner = fields(&mut g,t,k);
+        for i in 0usize..inner.len() { put(&mut rv,b" "); value(&mut g,&mut init,inner[i],&mut out,&mut rv,fuel-1); }
+        put(&mut rv,b")");
+    }
+    let l = temp(&mut g,t);
+    put_let(&g,l,&rv,&mut out);
+    insert(&mut init,l);
+    put_local(&g,&mut to,l);
+}
+
+// ---- Places ----------------------------------------------------------------------
+
+fn put_check(g: &Gen, k: usize, at: &[u8], q: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b" (check ");
+    put_local(&g,&mut out,k);
+    put(&mut out,b" ");
+    put(&mut out,&at);
+    put(&mut out,b" ");
+    put_place(&mut out,&q);
+    put(&mut out,b")");
+}
+fn put_index(g: &Gen, k: usize, q: &mut Vec<u8>) uses alloc { put(&mut q,b" ["); put_local(&g,&mut q,k); put(&mut q,b"]"); }
+fn put_field(i: usize, q: &mut Vec<u8>) uses alloc { put(&mut q,b" ."); put_number(i as u64,&mut q); }
+
+// A place within `root`, after its checks. Returns its type.
+fn place(g: &mut Gen, init: &mut Vec<u8>, root: usize, out: &mut Vec<u8>, q: &mut Vec<u8>) -> usize uses alloc {
+    let mut t = type_of(&g,root);
+    put_local(&g,&mut q,root);
+    while form(&g,t) == SLICE || chance(&mut g,75) {
+        let kind = form(&g,t);
+        if is_struct(t) {
+            let inner = fields(&mut g,t,0);
+            let i = below(&mut g,inner.len());
+            put_field(i,&mut q);
+            t = inner[i];
+        } else if kind == ARRAY || kind == SLICE {
+            let mut at: Vec<u8> = vec_new();
+            if kind == ARRAY && chance(&mut g,50) {
+                let size = g.t.size[t];
+                let i = below(&mut g,size+1);
+                put_number(i as u64,&mut at);
+                put(&mut at,b"usize");
+            } else { integer(&mut g,&init,USIZE,&mut at); }
+            let k = temp(&mut g,USIZE);
+            put_check(&g,k,&at,&q,&mut out);
+            insert(&mut init,k);
+            put_index(&g,k,&mut q);
+            t = g.t.of[t];
+        } else if variants(&g,t) > 0 {
+            let n = variants(&g,t);
+            let k = below(&mut g,n);
+            put(&mut out,b" (variant-check ");
+            put_place(&mut out,&q);
+            put(&mut out,b" ");
+            put_number(k as u64,&mut out);
+            put(&mut out,b")");
+            let inner = fields(&mut g,t,k);
+            if inner.len() == 0 { break; }
+            let i = below(&mut g,inner.len());
+            put(&mut q,b" ?");
+            put_number(k as u64,&mut q);
+            put_field(i,&mut q);
+            t = inner[i];
+        } else { break; }
+    }
+    t
+}
+
+// The candidates for a loan: a local, or a field of one. An entry is eight
+// times the local, and one more than the field.
+fn put_candidate(g: &Gen, c: usize, q: &mut Vec<u8>) uses alloc {
+    put_local(&g,&mut q,c/8);
+    if c%8 > 0 { put_field(c%8-1,&mut q); }
+}
+fn holds(g: &Gen, u: usize, t: usize) -> bool { (form(&g,u) == ARRAY || form(&g,u) == SLICE) && g.t.of[u] == t }
+// An element of one of `rows`, after its check.
+fn element(g: &mut Gen, init: &[u8], rows: &[usize], out: &mut Vec<u8>, q: &mut Vec<u8>) -> usize uses alloc {
+    let c = pick(&mut g,&rows);
+    put_candidate(&g,c,&mut q);
+    let k = temp(&mut g,USIZE);
+    let mut at: Vec<u8> = vec_new();
+    integer(&mut g,&init,USIZE,&mut at);
+    put_check(&g,k,&at,&q,&mut out);
+    put_index(&g,k,&mut q);
+    c/8
+}
+// A place of type `t`: a local, or a field or an element of one.
+fn lent(g: &mut Gen, init: &mut Vec<u8>, t: usize, out: &mut Vec<u8>, q: &mut Vec<u8>) uses alloc {
+    if form(&g,t) == SLICE {
+        let none: Vec<usize> = vec_new();
+        let of = g.t.of[t];
+        let l = strip(&mut g,&mut init,of,&none,false,&mut out,&mut q);
+        return;
+    }
+    let mut places: Vec<usize> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    let have = known(&g,&init,t);
+    for i in 0usize..have.len() { append_index(&mut places,8*have[i]); }
+    let all = members(&init);
+    for i in 0usize..all.len() {
+        let u = type_of(&g,all[i]);
+        if holds(&g,u,t) { append_index(&mut rows,8*all[i]); }
+        else if is_struct(u) {
+            let inner = fields(&mut g,u,0);
+            for k in 0usize..inner.len() {
+                if inner[k] == t { append_index(&mut places,8*all[i]+k+1); }
+                else if holds(&g,inner[k],t) { append_index(&mut rows,8*all[i]+k+1); }
+            }
+        }
+    }
+    if rows.len() > 0 && chance(&mut g,50) { let l = element(&mut g,&init,&rows,&mut out,&mut q); return; }
+    if places.len() > 0 && chance(&mut g,85) { let c = pick(&mut g,&places); put_candidate(&g,c,&mut q); return; }
+    if t <= BOOL { let l = compute(&mut g,&mut init,t,&mut out); put_local(&g,&mut q,l); }
+    else { value(&mut g,&mut init,t,&mut out,&mut q,FUEL); }
+}
+// A new variable with a value of type `t`.
+fn fresh(g: &mut Gen, init: &mut Vec<u8>, t: usize, out: &mut Vec<u8>, q: &mut Vec<u8>) -> usize uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    value(&mut g,&mut init,t,&mut out,&mut v,FUEL);
+    let z = s1_build::local_mut(&mut g.f,122,&g.t,t);
+    store_local(&g,z,&v,&mut out);
+    insert(&mut init,z);
+    put_local(&g,&mut q,z);
+    z
+}
+// A place of type `t` that the function may change, outside the locals `taken`.
+// Returns its local.
+fn given(g: &mut Gen, init: &mut Vec<u8>, t: usize, taken: &[usize], out: &mut Vec<u8>, q: &mut Vec<u8>) -> usize uses alloc {
+    if form(&g,t) == SLICE { let of = g.t.of[t]; return strip(&mut g,&mut init,of,&taken,true,&mut out,&mut q); }
+    let mut places: Vec<usize> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..g.vars.len()+g.changes.len() {
+        let l = if i < g.vars.len() { g.vars[i] } else { g.changes[i-g.vars.len()] };
+        if !has(&init,l) || among(&taken,l) { continue; }
+        let u = type_of(&g,l);
+        if u == t { append_index(&mut places,8*l); } else if holds(&g,u,t) { append_index(&mut rows,8*l); }
+        if !is_struct(u) { continue; }
+        let inner = fields(&mut g,u,0);
+        for k in 0usize..inner.len() {
+            if inner[k] == t { append_index(&mut places,8*l+k+1); }
+            else if holds(&g,inner[k],t) { append_index(&mut rows,8*l+k+1); }
+        }
+    }
+    if rows.len() > 0 && chance(&mut g,50) { return element(&mut g,&init,&rows,&mut out,&mut q); }
+    if places.len() > 0 && chance(&mut g,85) { let c = pick(&mut g,&places); put_candidate(&g,c,&mut q); return c/8; }
+    fresh(&mut g,&mut init,t,&mut out,&mut q)
+}
+// A slice or a whole array with elements of type `t`, which the function may
+// change if `write` holds. No local of `taken` has it.
+fn strip(g: &mut Gen, init: &mut Vec<u8>, t: usize, taken: &[usize], write: bool, out: &mut Vec<u8>, q: &mut Vec<u8>) -> usize uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let all = members(&init);
+    for i in 0usize..all.len() {
+        let l = all[i];
+        if among(&taken,l) || (write && !among(&g.vars,l) && !among(&g.changes,l)) { continue; }
+        let u = type_of(&g,l);
+        if holds(&g,u,t) { append_index(&mut rows,8*l); }
+        else if is_struct(u) {
+            let inner = fields(&mut g,u,0);
+            for k in 0usize..inner.len() { if form(&g,inner[k]) == ARRAY && g.t.of[inner[k]] == t { append_index(&mut rows,8*l+k+1); } }
+        }
+    }
+    if rows.len() > 0 && chance(&mut g,85) { let c = pick(&mut g,&rows); put_candidate(&g,c,&mut q); return c/8; }
+    let size = 1+below(&mut g,4);
+    let whole = s1_build::array(&mut g.t,t,size);
+    fresh(&mut g,&mut init,whole,&mut out,&mut q)
+}
+
+// ---- Specifications --------------------------------------------------------------
+
+// Whether the function has aggregates that a formula may be about.
+fn composed(g: &Gen) -> bool { g.parts.len()+g.strips.len() > 0 }
+fn put_view(out: &mut Vec<u8>, head: &[u8], e: &[u8]) uses alloc { put(&mut out,&head); put(&mut out,b" (view "); put(&mut out,&e); put(&mut out,b")"); }
+
+// A component of an aggregate as an expression, and its type. Enums end the
+// path. UNIT says that there is none.
+fn component(g: &mut Gen, over: &[usize], e: &mut Vec<u8>, fuel: usize) -> usize uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut have: Vec<usize> = vec_new();
+    for i in 0usize..over.len() { if among(&g.parts,type_of(&g,over[i])) || among(&g.strips,over[i]) { append_index(&mut have,over[i]); } }
+    if have.len() == 0 { return UNIT; }
+    let l = pick(&mut g,&have);
+    let mut t = type_of(&g,l);
+    // What comes before the local, from the inside, and what comes after it.
+    let mut heads: Vec<usize> = vec_new();
+    let mut rest: Vec<u8> = vec_new();
+    if g.past && among(&g.params,l) && chance(&mut g,20) { append_index(&mut heads,0); put(&mut rest,b")"); }
+    while chance(&mut g,80) {
+        if is_struct(t) {
+            let inner = fields(&mut g,t,0);
+            let i = below(&mut g,inner.len());
+            append_index(&mut heads,1);
+            put(&mut rest,b" ");
+            put_number(i as u64,&mut rest);
+            put(&mut rest,b" ");
+            put_name(&g,&mut rest,inner[i]);
+            put(&mut rest,b")");
+            t = inner[i];
+        } else if form(&g,t) == ARRAY || form(&g,t) == SLICE {
+            let mut at: Vec<u8> = vec_new();
+            if form(&g,t) == ARRAY {
+                if chance(&mut g,70) { let size = g.t.size[t]; let i = below(&mut g,size+1); put_number(i as u64,&mut at); }
+                else { let none: Vec<usize> = vec_new(); number(&mut g,&none,0,&mut at,fuel-1); }
+            } else if chance(&mut g,60) { let i = below(&mut g,4); put_number(i as u64,&mut at); }
+            else { number(&mut g,&over,0,&mut at,fuel-1); }
+            append_index(&mut heads,2);
+            put(&mut rest,b") ");
+            put(&mut rest,&at);
+            put(&mut rest,b")");
+            t = g.t.of[t];
+        } else { break; }
+    }
+    for i in 0usize..heads.len() {
+        let k = heads[heads.len()-1-i];
+        if k == 0 { put(&mut e,b"(old "); } else if k == 1 { put(&mut e,b"(field "); } else { put(&mut e,b"(at (view "); }
+    }
+    put_local(&g,&mut e,l);
+    put(&mut e,&rest);
+    t
+}
+fn wrapped(before: &[u8], text: &[u8], after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&before);
+    put(&mut out,&text);
+    put(&mut out,&after);
+    out
+}
+fn indexed(e: &[u8], at: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_view(&mut out,b"(at",&e);
+    put(&mut out,b" ");
+    put(&mut out,&at);
+    put(&mut out,b")");
+    out
+}
+// The same component as an integer. False if it is none.
+fn measured(g: &mut Gen, over: &[usize], out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut e: Vec<u8> = vec_new();
+    let t = component(&mut g,&over,&mut e,fuel-1);
+    if t < INTS { put(&mut out,b"(lift "); put(&mut out,&e); put(&mut out,b")"); return true; }
+    if form(&g,t) == ARRAY || form(&g,t) == SLICE { put_view(&mut out,b"(len",&e); put(&mut out,b")"); return true; }
+    if variants(&g,t) == 0 { return false; }
+    put(&mut out,b"(tag ");
+    put(&mut out,&e);
+    put(&mut out,b")");
+    true
+}
+// (QUANTIFIER (BINDER) (OP X V))
+fn put_quantified(all: bool, binder: &[u8], op: &[u8], x: &[u8], v: &[u8], out: &mut Vec<u8>) uses alloc {
+    if all { put(&mut out,b"(forall (("); } else { put(&mut out,b"(exists (("); }
+    put(&mut out,&binder);
+    put(&mut out,b")) (");
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    put(&mut out,&x);
+    put(&mut out,b" ");
+    put(&mut out,&v);
+    put(&mut out,b"))");
+}
+// A formula about the elements of `e` before `end`.
+fn elements(g: &mut Gen, e: &[u8], end: &[u8], of: usize, op: &[u8], out: &mut Vec<u8>) uses alloc {
+    let k = s1_build::bound(&mut g.f,107);
+    let x = indexed(&e,&k);
+    let mut v: Vec<u8> = vec_new();
+    literal(&mut g,of,&mut v,FUEL);
+    let mut binder = wrapped(b"",&k,b" 0 ");
+    put(&mut binder,&end);
+    let all = chance(&mut g,60);
+    if of == BOOL { put_quantified(all,&binder,b"<==>",&x,&v,&mut out); } else { put_quantified(all,&binder,&op,&x,&v,&mut out); }
+}
+// A formula about aggregates. False if there is none.
+fn about(g: &mut Gen, over: &[usize], depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut e: Vec<u8> = vec_new();
+    let t = component(&mut g,&over,&mut e,fuel-1);
+    if t == UNIT { return false; }
+    let mut op: Vec<u8> = vec_new();
+    word(&mut g,b"== !=",&mut op);
+    if t == BOOL { put(&mut out,&e); return true; }
+    let kind = form(&g,t);
+    let of = g.t.of[t];
+    let mut end: Vec<u8> = vec_new();
+    if kind == ARRAY && depth > 0 && chance(&mut g,70) {
+        put_number(g.t.size[t] as u64,&mut end);
+        elements(&mut g,&e,&end,of,&op,&mut out);
+        return true;
+    }
+    if kind == SLICE {
+        if chance(&mut g,70) { put_view(&mut end,b"(len",&e); put(&mut end,b")"); } else { put(&mut end,b"3"); }
+        elements(&mut g,&e,&end,of,&op,&mut out);
+        return true;
+    }
+    if t >= INTS && chance(&mut g,25) {
+        let x = s1_build::bound(&mut g.f,120);
+        let mut binder = wrapped(b"",&x,b" ");
+        put_name(&g,&mut binder,t);
+        let all = chance(&mut g,50);
+        put_quantified(all,&binder,&op,&x,&e,&mut out);
+        return true;
+    }
+    let mut v: Vec<u8> = vec_new();
+    literal(&mut g,t,&mut v,FUEL);
+    put_pair(&op,&e,&v,&mut out);
+    true
+}
+fn put_pair(op: &[u8], x: &[u8], y: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"(");
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    put(&mut out,&x);
+    put(&mut out,b" ");
+    put(&mut out,&y);
+    put(&mut out,b")");
+}
+
+// A closed expression of any type.
+fn literal(g: &mut Gen, t: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if t < INTS { let k = below(&mut g,3); put_number(k as u64,&mut out); put_name(&g,&mut out,t); return; }
+    if t == BOOL { let b = chance(&mut g,50); put_bool(&mut out,b); return; }
+    let kind = form(&g,t);
+    let of = g.t.of[t];
+    if kind == OPTION {
+        if chance(&mut g,40) { put(&mut out,b"(none "); put_name(&g,&mut out,of); } else { put(&mut out,b"(some "); literal(&mut g,of,&mut out,fuel-1); }
+    } else if kind == ARRAY {
+        let size = g.t.size[t];
+        if chance(&mut g,50) {
+            put(&mut out,b"(repeat ");
+            literal(&mut g,of,&mut out,fuel-1);
+            put(&mut out,b" ");
+            put_number(size as u64,&mut out);
+        } else {
+            put(&mut out,b"(array ");
+            put_name(&g,&mut out,of);
+            for i in 0usize..size { put(&mut out,b" "); literal(&mut g,of,&mut out,fuel-1); }
+        }
+    } else {
+        let mut k = 0usize;
+        if is_struct(t) { put(&mut out,b"(struct "); put_name(&g,&mut out,t); }
+        else {
+            let n = variants(&g,t);
+            k = below(&mut g,n);
+            put(&mut out,b"(variant ");
+            put_name(&g,&mut out,t);
+            put(&mut out,b" ");
+            put_number(k as u64,&mut out);
+        }
+        let inner = fields(&mut g,t,k);
+        for i in 0usize..inner.len() { put(&mut out,b" "); literal(&mut g,inner[i],&mut out,fuel-1); }
+    }
+    put(&mut out,b")");
+}
+
+fn of_class(g: &Gen, over: &[usize], whole: bool) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..over.len() { let t = type_of(&g,over[i]); if (whole && t < INTS) || (!whole && t == BOOL) { append_index(&mut out,over[i]); } }
+    out
+}
+fn leaf(g: &mut Gen, over: &[usize], out: &mut Vec<u8>) uses alloc {
+    let have = of_class(&g,&over,true);
+    if have.len() == 0 || chance(&mut g,25) {
+        let t = g.ints[0];
+        let k = below(&mut g,4);
+        if k > 1 { word(&mut g,b"0 1 -1 2 10 255",&mut out); return; }
+        if k == 0 { put(&mut out,b"(lift (max "); } else { put(&mut out,b"(lift (min "); }
+        put_name(&g,&mut out,t);
+        put(&mut out,b"))");
+        return;
+    }
+    let l = pick(&mut g,&have);
+    put(&mut out,b"(lift ");
+    if g.past && among(&g.params,l) && chance(&mut g,20) { put(&mut out,b"(old "); put_local(&g,&mut out,l); put(&mut out,b")"); } else { put_local(&g,&mut out,l); }
+    put(&mut out,b")");
+}
+// (where (BINDER) VALUE (OP BOUND BODY))
+fn put_where(b: &[u8], t: &[u8], v: &[u8], op: &[u8], body: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"(where (");
+    put(&mut out,&b);
+    put(&mut out,&t);
+    put(&mut out,b") ");
+    put(&mut out,&v);
+    put(&mut out,b" ");
+    put_pair(&op,&b,&body,&mut out);
+    put(&mut out,b")");
+}
+// An integer expression over some locals, at type `int`.
+fn number(g: &mut Gen, over: &[usize], depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if composed(&g) && chance(&mut g,35) { if measured(&mut g,&over,&mut out,fuel-1) { return; } }
+    if depth == 0 || chance(&mut g,30) { leaf(&mut g,&over,&mut out); return; }
+    let k = below(&mut g,10);
+    if k == 0 { put(&mut out,b"(neg "); number(&mut g,&over,depth-1,&mut out,fuel-1); put(&mut out,b")"); }
+    else if k == 1 {
+        put(&mut out,b"(ite ");
+        formula(&mut g,&over,depth-1,&mut out,fuel-1);
+        put(&mut out,b" ");
+        number(&mut g,&over,depth-1,&mut out,fuel-1);
+        put(&mut out,b" ");
+        number(&mut g,&over,depth-1,&mut out,fuel-1);
+        put(&mut out,b")");
+    } else if k == 2 {
+        let b = s1_build::bound(&mut g.f,107);
+        let mut v: Vec<u8> = vec_new();
+        let mut body: Vec<u8> = vec_new();
+        number(&mut g,&over,depth-1,&mut v,fuel-1);
+        number(&mut g,&over,depth-1,&mut body,fuel-1);
+        put_where(&b,b" int",&v,b"+",&body,&mut out);
+    } else if k < 5 { machine(&mut g,&over,depth,&mut out,fuel-1); }
+    else {
+        put(&mut out,b"(");
+        word(&mut g,b"+ - * / %",&mut out);
+        put(&mut out,b" ");
+        number(&mut g,&over,depth-1,&mut out,fuel-1);
+        put(&mut out,b" ");
+        number(&mut g,&over,depth-1,&mut out,fuel-1);
+        put(&mut out,b")");
+    }
+}
+fn argument(g: &mut Gen, over: &[usize], t: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut have: Vec<usize> = vec_new();
+    for i in 0usize..over.len() { if type_of(&g,over[i]) == t { append_index(&mut have,over[i]); } }
+    if have.len() == 0 || chance(&mut g,20) { word(&mut g,b"0 1 5",&mut out); put_name(&g,&mut out,t); return out; }
+    let l = pick(&mut g,&have);
+    put_local(&g,&mut out,l);
+    out
+}
+fn machine(g: &mut Gen, over: &[usize], depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let t = one_int(&mut g);
+    let a = argument(&mut g,&over,t);
+    let k = below(&mut g,9);
+    let mut x: Vec<u8> = vec_new();
+    put(&mut out,b"(lift (machine ");
+    if k == 0 { put(&mut out,b"BitNot"); }
+    else if k < 3 {
+        number(&mut g,&over,depth-1,&mut x,fuel-1);
+        if k == 1 { put(&mut out,b"CastWrap"); } else { put(&mut out,b"Cast"); }
+    } else if k < 5 { let amount = argument(&mut g,&over,U32); put(&mut x,&amount); word(&mut g,b"Shl ShlWrap Shr",&mut out); }
+    else { let b = argument(&mut g,&over,t); put(&mut x,&b); word(&mut g,b"BitAnd BitOr BitXor AddWrap SubWrap MulWrap",&mut out); }
+    put(&mut out,b" ");
+    put_name(&g,&mut out,t);
+    if k == 0 || k > 2 { put(&mut out,b" "); put(&mut out,&a); }
+    if k > 0 { put(&mut out,b" "); put(&mut out,&x); }
+    put(&mut out,b"))");
+}
+fn formula(g: &mut Gen, over: &[usize], depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if composed(&g) && chance(&mut g,35) { if about(&mut g,&over,depth,&mut out,fuel-1) { return; } }
+    if depth > 0 && chance(&mut g,45) {
+        let k = below(&mut g,8);
+        if k == 2 {
+            let b = s1_build::bound(&mut g.f,113);
+            let mut v: Vec<u8> = vec_new();
+            let mut body: Vec<u8> = vec_new();
+            formula(&mut g,&over,depth-1,&mut v,fuel-1);
+            formula(&mut g,&over,depth-1,&mut body,fuel-1);
+            put_where(&b,b" bool",&v,b"||",&body,&mut out);
+            return;
+        }
+        put(&mut out,b"(");
+        if k == 0 { put(&mut out,b"not"); }
+        else if k == 1 { put(&mut out,b"ite "); formula(&mut g,&over,depth-1,&mut out,fuel-1); }
+        else { word(&mut g,b"&& || ==> <==> == !=",&mut out); }
+        put(&mut out,b" ");
+        formula(&mut g,&over,depth-1,&mut out,fuel-1);
+        if k > 0 { put(&mut out,b" "); formula(&mut g,&over,depth-1,&mut out,fuel-1); }
+        put(&mut out,b")");
+        return;
+    }
+    let have = of_class(&g,&over,false);
+    if have.len() > 0 && chance(&mut g,30) { let l = pick(&mut g,&have); put_local(&g,&mut out,l); return; }
+    if chance(&mut g,5) { let b = chance(&mut g,50); put_bool(&mut out,b); return; }
+    put(&mut out,b"(");
+    word(&mut g,b"== != < <= > >=",&mut out);
+    put(&mut out,b" ");
+    number(&mut g,&over,depth,&mut out,fuel-1);
+    put(&mut out,b" ");
+    number(&mut g,&over,depth,&mut out,fuel-1);
+    put(&mut out,b")");
+}
+
+// ---- Statements --------------------------------------------------------------------
+
+// The members of `list` whose type is one of the aggregates.
+fn whole(g: &Gen, list: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len() { if among(&g.parts,type_of(&g,list[i])) { append_index(&mut out,list[i]); } }
+    out
+}
+fn put_read(head: &[u8], q: &[u8], out: &mut Vec<u8>) uses alloc { put(&mut out,&head); put_place(&mut out,&q); put(&mut out,b")"); }
+// A statement about aggregates. False if its end is out of reach.
+fn part(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let all = members(&init);
+    let have = whole(&g,&all);
+    let count = g.parts.len();
+    let one = below(&mut g,count);
+    let first = g.parts[one];
+    let mut v: Vec<u8> = vec_new();
+    let mut q: Vec<u8> = vec_new();
+    if have.len() == 0 || chance(&mut g,15) { value(&mut g,&mut init,first,&mut out,&mut v,FUEL); return true; }
+    let root = pick(&mut g,&have);
+    let k = below(&mut g,if depth == 0 { 8usize } else { 12usize });
+    if k < 2 {
+        let vars = whole(&g,&g.vars);
+        let x = pick(&mut g,&vars);
+        let t = type_of(&g,x);
+        value(&mut g,&mut init,t,&mut out,&mut v,FUEL);
+        store_local(&g,x,&v,&mut out);
+        insert(&mut init,x);
+    } else if k < 5 {
+        let mut t = place(&mut g,&mut init,root,&mut out,&mut q);
+        if form(&g,t) == ARRAY && chance(&mut g,50) { put_read(b"(len ",&q,&mut v); t = USIZE; }
+        else if variants(&g,t) > 0 && chance(&mut g,50) { put_read(b"(tag ",&q,&mut v); t = U32; }
+        else { put_read(b"(load ",&q,&mut v); }
+        let l = temp(&mut g,t);
+        put_let(&g,l,&v,&mut out);
+        insert(&mut init,l);
+    } else if k < 7 {
+        let mut own: Vec<usize> = vec_new();
+        for i in 0usize..have.len() { if among(&g.vars,have[i]) { append_index(&mut own,have[i]); } }
+        if own.len() == 0 { return true; }
+        let x = pick(&mut g,&own);
+        // The value first. It may use other checks.
+        let mut end: Vec<u8> = vec_new();
+        let t = place(&mut g,&mut init,x,&mut end,&mut q);
+        value(&mut g,&mut init,t,&mut out,&mut v,FUEL);
+        put(&mut out,&end);
+        put_store(&q,&v,&mut out);
+    } else if k == 7 {
+        let t = type_of(&g,root);
+        value(&mut g,&mut init,t,&mut out,&mut v,FUEL);
+        let l = temp(&mut g,BOOL);
+        let mut op: Vec<u8> = vec_new();
+        word(&mut g,b"== !=",&mut op);
+        let name = name_of(&g,root);
+        put_pair(&op,&name,&v,&mut q);
+        put_let(&g,l,&q,&mut out);
+        insert(&mut init,l);
+    } else { return cases(&mut g,&mut init,depth,&mut out,fuel-1); }
+    true
+}
+
+// The patterns of a `switch` on type `t`: their text, one after another, and
+// the locals that each binds.
+struct Heads { text: Vec<u8>, ends: Vec<usize>, locals: Vec<usize>, bound: Vec<usize> }
+fn close(h: &mut Heads) uses alloc { append_index(&mut h.ends,h.text.len()); append_index(&mut h.bound,h.locals.len()); }
+fn payload(g: &mut Gen, h: &mut Heads, t: usize, k: usize) uses alloc {
+    let inner = fields(&mut g,t,k);
+    if inner.len() == 0 {
+        if form(&g,t) == OPTION { put(&mut h.text,b"none"); return; }
+        put(&mut h.text,b"(v ");
+        put_number(k as u64,&mut h.text);
+        put(&mut h.text,b")");
+        return;
+    }
+    if form(&g,t) == OPTION { put(&mut h.text,b"(some"); } else { put(&mut h.text,b"(bind "); put_number(k as u64,&mut h.text); }
+    for i in 0usize..inner.len() {
+        if chance(&mut g,75) {
+            let l = s1_build::local(&mut g.f,101,&g.t,inner[i]);
+            append_index(&mut h.locals,l);
+            put(&mut h.text,b" ");
+            put_local(&g,&mut h.text,l);
+        } else { put(&mut h.text,b" _"); }
+    }
+    put(&mut h.text,b")");
+}
+fn heads(g: &mut Gen, t: usize) -> Heads uses alloc {
+    let mut h = Heads { text: vec_new(), ends: vec_new(), locals: vec_new(), bound: vec_new() };
+    append_index(&mut h.ends,0);
+    append_index(&mut h.bound,0);
+    if t == BOOL {
+        let first = chance(&mut g,50);
+        put_bool(&mut h.text,first);
+        close(&mut h);
+        put_bool(&mut h.text,!first);
+        close(&mut h);
+    } else if t < INTS {
+        // Only at i32, where the four numbers differ.
+        assert t == I32;
+        let n = 1+below(&mut g,4);
+        for i in 0usize..n { core_types::put_word(b"0 1 2147483647 -2147483648",i as u64,&mut h.text); close(&mut h); }
+    } else {
+        let n = variants(&g,t);
+        let first = below(&mut g,n);
+        for i in 0usize..n { payload(&mut g,&mut h,t,(first+i)%n); close(&mut h); }
+    }
+    h
+}
+// A `switch`, and whether its end can be reached.
+fn cases(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let all = members(&init);
+    let mut pool: Vec<usize> = vec_new();
+    for i in 0usize..all.len() { if variants(&g,type_of(&g,all[i])) > 0 { append_index(&mut pool,all[i]); } }
+    let mut on: Vec<u8> = vec_new();
+    let mut t = BOOL;
+    if pool.len() == 0 || chance(&mut g,15) {
+        if !chance(&mut g,50) { t = g.ints[0]; }
+        value(&mut g,&mut init,t,&mut out,&mut on,FUEL);
+    } else {
+        let l = pick(&mut g,&pool);
+        put_local(&g,&mut on,l);
+        t = type_of(&g,l);
+    }
+    let h = heads(&mut g,t);
+    let mut keep = h.ends.len()-1;
+    let rest = t < INTS || chance(&mut g,25);
+    if rest && t >= INTS { keep = 1+below(&mut g,keep-1); }
+    let mut after: Vec<u8> = vec_new();
+    let mut reached = false;
+    put(&mut out,b" (switch ");
+    put(&mut out,&on);
+    for i in 0usize..keep+(if rest { 1usize } else { 0usize }) {
+        let mut inner = again(&init);
+        put(&mut out,b" (");
+        if i == keep { put(&mut out,b"_"); }
+        else {
+            put(&mut out,&h.text[h.ends[i]..h.ends[i+1]]);
+            for k in h.bound[i]..h.bound[i+1] { insert(&mut inner,h.locals[k]); }
+        }
+        let mut end = true;
+        if chance(&mut g,75) { end = block(&mut g,&mut inner,depth-1,&mut out,fuel-1); }
+        put(&mut out,b")");
+        if !end { continue; }
+        if i < keep { for k in h.bound[i]..h.bound[i+1] { s1_build::remove(&mut inner,h.locals[k]); } }
+        if reached { s1_build::meet(&mut after,&inner); } else { unite(&mut after,&inner); }
+        reached = true;
+    }
+    put(&mut out,b")");
+    if reached { s1_build::become(&mut init,&after); }
+    reached
+}
+
+// A statement about a slice: its length, or an element that is read.
+fn row(g: &mut Gen, init: &mut Vec<u8>, out: &mut Vec<u8>) uses alloc {
+    let count = g.strips.len();
+    let one = below(&mut g,count);
+    let x = g.strips[one];
+    let mut v: Vec<u8> = vec_new();
+    let mut q: Vec<u8> = vec_new();
+    let mut t = USIZE;
+    if chance(&mut g,30) { put_local(&g,&mut q,x); put_read(b"(len ",&q,&mut v); }
+    else { t = place(&mut g,&mut init,x,&mut out,&mut q); put_read(b"(load ",&q,&mut v); }
+    let l = temp(&mut g,t);
+    put_let(&g,l,&v,&mut out);
+    insert(&mut init,l);
+}
+// A new value for an exclusive parameter or a part of it.
+fn change(g: &mut Gen, init: &mut Vec<u8>, out: &mut Vec<u8>) uses alloc {
+    let count = g.changes.len();
+    let one = below(&mut g,count);
+    let x = g.changes[one];
+    let mut later = again(&init);
+    let mut end: Vec<u8> = vec_new();
+    let mut q: Vec<u8> = vec_new();
+    let mut v: Vec<u8> = vec_new();
+    let t = place(&mut g,&mut later,x,&mut end,&mut q);
+    value(&mut g,&mut init,t,&mut out,&mut v,FUEL);
+    unite(&mut init,&later);
+    put(&mut out,&end);
+    put_store(&q,&v,&mut out);
+}
+// A call. Its result goes to a temporary, and sometimes on to a variable.
+// Nothing else in it names the local of an exclusive loan.
+fn reply(g: &mut Gen, init: &mut Vec<u8>, out: &mut Vec<u8>) uses alloc {
+    let count = g.peers.len();
+    let one = below(&mut g,count);
+    let peer = g.peers[one];
+    let mut taken: Vec<usize> = vec_new();
+    let mut places: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    append_index(&mut ends,0);
+    for i in g.from[peer]..g.from[peer+1] {
+        if g.modes[i] != EXCLUSIVE { continue; }
+        let mut q: Vec<u8> = vec_new();
+        let t = g.types[i];
+        let l = given(&mut g,&mut init,t,&taken,&mut out,&mut q);
+        append_index(&mut taken,l);
+        put_place(&mut places,&q);
+        append_index(&mut ends,places.len());
+    }
+    let mut rest = again(&init);
+    for i in 0usize..taken.len() { s1_build::remove(&mut rest,taken[i]); }
+    let mut args: Vec<u8> = vec_new();
+    let mut next = 0usize;
+    for i in g.from[peer]..g.from[peer+1] {
+        let t = g.types[i];
+        if i > g.from[peer] { put(&mut args,b" "); }
+        if g.modes[i] == SHARED {
+            let mut q: Vec<u8> = vec_new();
+            lent(&mut g,&mut rest,t,&mut out,&mut q);
+            put(&mut args,b"(& ");
+            put_place(&mut args,&q);
+            put(&mut args,b")");
+        } else if g.modes[i] == EXCLUSIVE {
+            put(&mut args,b"(&mut ");
+            put(&mut args,&places[ends[next]..ends[next+1]]);
+            put(&mut args,b")");
+            next += 1;
+        } else { value(&mut g,&mut rest,t,&mut out,&mut args,FUEL); }
+    }
+    unite(&mut init,&rest);
+    let ret = g.results[peer];
+    let mut dst = 0usize;
+    put(&mut out,b" (call ");
+    if ret == UNIT { put(&mut out,b"_"); } else { dst = temp(&mut g,ret); put_local(&g,&mut out,dst); }
+    put(&mut out,b" main::c");
+    put_number(peer as u64,&mut out);
+    put(&mut out,b" (");
+    put(&mut out,&args);
+    put(&mut out,b"))");
+    if peer == g.own { g.recursive = true; }
+    if ret == UNIT { return; }
+    insert(&mut init,dst);
+    let mut same: Vec<usize> = vec_new();
+    for i in 0usize..g.vars.len() { if type_of(&g,g.vars[i]) == ret { append_index(&mut same,g.vars[i]); } }
+    if same.len() > 0 && chance(&mut g,50) {
+        let x = pick(&mut g,&same);
+        let v = name_of(&g,dst);
+        store_local(&g,x,&v,&mut out);
+        insert(&mut init,x);
+    }
+}
+
+fn branch(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut a = again(&init);
+    let mut b = again(&init);
+    put(&mut out,b" (if ");
+    flag(&mut g,&init,&mut out);
+    put(&mut out,b" (");
+    let one = block(&mut g,&mut a,depth-1,&mut out,fuel-1);
+    put(&mut out,b") (");
+    let mut two = true;
+    if chance(&mut g,70) { two = block(&mut g,&mut b,depth-1,&mut out,fuel-1); }
+    put(&mut out,b"))");
+    if one && two { s1_build::meet(&mut a,&b); }
+    if one { s1_build::become(&mut init,&a); } else if two { s1_build::become(&mut init,&b); }
+    one || two
+}
+// A jump to one of the loops around the statement that can be left or repeated.
+fn jump(g: &mut Gen, init: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut open: Vec<usize> = vec_new();
+    for i in 0usize..g.depth { if g.levels[i] == 1 { append_index(&mut open,i); } }
+    if open.len() == 0 || !chance(&mut g,60) { return false; }
+    let i = pick(&mut g,&open);
+    if chance(&mut g,50) { for l in 0usize..STRIDE { if !has(&init,l) { g.exits[i*STRIDE+l] = 0; } } put(&mut out,b" (break "); } else { put(&mut out,b" (continue "); }
+    put_number((g.depth-1-i) as u64,&mut out);
+    put(&mut out,b")");
+    true
+}
+// Some statements, and whether their end can be reached.
+fn block(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let n = 1+below(&mut g,4);
+    for i in 0usize..n {
+        if g.peers.len() > 0 && chance(&mut g,35) { reply(&mut g,&mut init,&mut out); continue; }
+        if g.changes.len() > 0 && chance(&mut g,30) { change(&mut g,&mut init,&mut out); continue; }
+        if g.strips.len() > 0 && chance(&mut g,35) { row(&mut g,&mut init,&mut out); continue; }
+        if g.parts.len() > 0 && chance(&mut g,60) {
+            if !part(&mut g,&mut init,depth,&mut out,fuel-1) { return false; }
+            continue;
+        }
+        let k = below(&mut g,if depth == 0 { 5usize } else { 12usize });
+        if k < 2 {
+            let t = if chance(&mut g,30) { BOOL } else { one_int(&mut g) };
+            let l = compute(&mut g,&mut init,t,&mut out);
+        } else if k < 5 {
+            let one = below(&mut g,4);
+            let x = g.vars[one];
+            let t = type_of(&g,x);
+            let l = compute(&mut g,&mut init,t,&mut out);
+            let v = name_of(&g,l);
+            store_local(&g,x,&v,&mut out);
+            insert(&mut init,x);
+        } else if k < 7 { if !branch(&mut g,&mut init,depth,&mut out,fuel-1) { return false; } }
+        else if k < 9 { if !cycle(&mut g,&mut init,depth,&mut out,fuel-1) { return false; } }
+        else if k == 9 && chance(&mut g,25) { leave(&mut g,&mut init,&mut out); return false; }
+        else if k == 10 && chance(&mut g,10) { put(&mut out,b" (unreachable)"); return false; }
+        else if jump(&mut g,&init,&mut out) { return false; }
+    }
+    true
+}
+fn cycle(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let over = members(&init);
+    let mut says: Vec<u8> = vec_new();
+    let count = below(&mut g,3);
+    put(&mut says,b" (");
+    for i in 0usize..count { if i > 0 { put(&mut says,b" "); } formula(&mut g,&over,2,&mut says,FUEL); }
+    put(&mut says,b") (");
+    let least = if g.diverges { 0usize } else { 1usize };
+    let more = least+below(&mut g,2);
+    for i in 0usize..more { if i > 0 { put(&mut says,b" "); } number(&mut g,&over,1,&mut says,FUEL); }
+    put(&mut says,b")");
+    let level = g.depth;
+    assert level < 8;
+    while g.exits.len() < 8*STRIDE { append_byte(&mut g.exits,0); }
+    g.levels[level] = 0;
+    g.depth = level+1;
+    let mut inner = again(&init);
+    put(&mut out,b" (while (");
+    if chance(&mut g,25) {
+        let end = block(&mut g,&mut inner,depth-1,&mut out,fuel-1);
+        if !end {
+            g.depth = level;
+            put(&mut out,b") false");
+            put(&mut out,&says);
+            put(&mut out,b")");
+            return false;
+        }
+    }
+    let c = compute(&mut g,&mut inner,BOOL,&mut out);
+    put(&mut out,b") ");
+    put_local(&g,&mut out,c);
+    put(&mut out,&says);
+    g.levels[level] = 1;
+    assert inner.len() <= STRIDE;
+    for l in 0usize..STRIDE { g.exits[level*STRIDE+l] = if has(&inner,l) { 1u8 } else { 0u8 }; }
+    let mut within = again(&inner);
+    let end = block(&mut g,&mut within,depth-1,&mut out,fuel-1);
+    put(&mut out,b")");
+    g.depth = level;
+    s1_build::become(&mut init,&g.exits[level*STRIDE..level*STRIDE+STRIDE]);
+    true
+}
+fn leave(g: &mut Gen, init: &mut Vec<u8>, out: &mut Vec<u8>) uses alloc {
+    let t = g.ret;
+    if t == UNIT { put(&mut out,b" (return)"); return; }
+    let mut v: Vec<u8> = vec_new();
+    if among(&g.parts,t) { value(&mut g,&mut init,t,&mut out,&mut v,FUEL); } else { let l = compute(&mut g,&mut init,t,&mut out); put_local(&g,&mut v,l); }
+    put(&mut out,b" (return ");
+    put(&mut out,&v);
+    put(&mut out,b")");
+}
+
+// ---- Functions -----------------------------------------------------------------------
+
+fn pool(g: &mut Gen) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    append_index(&mut out,PAIR);
+    append_index(&mut out,NEST);
+    append_index(&mut out,s1_build::COLOR);
+    append_index(&mut out,s1_build::SHAPE);
+    append_index(&mut out,s1_build::array(&mut g.t,U8,3));
+    append_index(&mut out,s1_build::array(&mut g.t,I32,4));
+    append_index(&mut out,s1_build::array(&mut g.t,PAIR,2));
+    append_index(&mut out,s1_build::option(&mut g.t,I32));
+    append_index(&mut out,s1_build::option(&mut g.t,PAIR));
+    append_index(&mut out,s1_build::option(&mut g.t,s1_build::COLOR));
+    let flags = s1_build::array(&mut g.t,BOOL,2);
+    append_index(&mut out,s1_build::array(&mut g.t,flags,2));
+    append_index(&mut out,s1_build::array(&mut g.t,s1_build::SHAPE,2));
+    let maybe = s1_build::option(&mut g.t,U8);
+    append_index(&mut out,s1_build::array(&mut g.t,maybe,3));
+    let bytes = s1_build::array(&mut g.t,U8,2);
+    append_index(&mut out,s1_build::option(&mut g.t,bytes));
+    let bit = s1_build::option(&mut g.t,BOOL);
+    append_index(&mut out,s1_build::option(&mut g.t,bit));
+    out
+}
+fn of_slices(g: &mut Gen) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    append_index(&mut out,I32);
+    append_index(&mut out,U8);
+    append_index(&mut out,BOOL);
+    append_index(&mut out,PAIR);
+    append_index(&mut out,s1_build::array(&mut g.t,U8,3));
+    append_index(&mut out,s1_build::option(&mut g.t,I32));
+    append_index(&mut out,g.ints[0]);
+    out
+}
+fn put_mode(m: u8) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); if m == SHARED { put(&mut out,b"& "); } if m == EXCLUSIVE { put(&mut out,b"&mut "); } out }
+fn param(g: &mut Gen, name: u8, t: usize, m: u8) uses alloc {
+    let mode = put_mode(m);
+    let l = s1_build::param(&mut g.f,name,&g.t,t,&mode);
+    append_index(&mut g.params,l);
+    append_byte(&mut g.modes,m);
+    append_index(&mut g.types,t);
+    if m == EXCLUSIVE { append_index(&mut g.changes,l); }
+}
+fn mode(g: &mut Gen, loans: usize) -> u8 {
+    if loans == 0 { return VALUE; }
+    if loans == 1 { return if chance(&mut g,50) { SHARED } else { VALUE }; }
+    let k = below(&mut g,10);
+    if k < 4 { EXCLUSIVE } else if k < 6 { SHARED } else { VALUE }
+}
+fn aggregates(g: &mut Gen) uses alloc {
+    let all = pool(&mut g);
+    while g.parts.len() < 2 {
+        let t = pick(&mut g,&all);
+        if !among(&g.parts,t) { append_index(&mut g.parts,t); }
+    }
+}
+fn signature(g: &mut Gen, mixed: bool, loans: usize) uses alloc {
+    let one = below(&mut g,INTS);
+    g.ints[0] = one;
+    g.ints[1] = if chance(&mut g,50) { U32 } else { below(&mut g,INTS) };
+    if mixed {
+        g.ints[0] = I32;
+        g.ints[1] = if below(&mut g,3) == 1 { U8 } else { USIZE };
+        aggregates(&mut g);
+    }
+    let k = below(&mut g,6);
+    let mut ret = g.ints[0];
+    if k == 0 { ret = UNIT; } else if k == 1 { ret = BOOL; }
+    else if k < 4 && mixed { let which = below(&mut g,2); ret = g.parts[which]; }
+    g.ret = ret;
+    let mut modes: Vec<u8> = vec_new();
+    for i in 0usize..4+g.parts.len() { let m = mode(&mut g,loans); append_byte(&mut modes,m); }
+    let low = g.ints[0];
+    let high = g.ints[1];
+    param(&mut g,97,low,modes[0]);
+    param(&mut g,98,low,modes[1]);
+    param(&mut g,110,high,modes[2]);
+    param(&mut g,99,BOOL,modes[3]);
+    for i in 0usize..g.parts.len() { let t = g.parts[i]; param(&mut g,100+(i as u8),t,modes[4+i]); }
+    if loans > 2 {
+        let all = of_slices(&mut g);
+        let count = 1+below(&mut g,2);
+        for i in 0usize..count {
+            let of = pick(&mut g,&all);
+            let m = if chance(&mut g,60) { EXCLUSIVE } else { SHARED };
+            let t = s1_build::slice(&mut g.t,of);
+            append_index(&mut g.strips,g.params.len());
+            param(&mut g,115+(i as u8),t,m);
+        }
+    }
+    let x = s1_build::local_mut(&mut g.f,120,&g.t,low);
+    let y = s1_build::local_mut(&mut g.f,121,&g.t,high);
+    let z = s1_build::local_mut(&mut g.f,120,&g.t,low);
+    let go = s1_build::flag_mut(&mut g.f,&g.t);
+    append_index(&mut g.vars,x);
+    append_index(&mut g.vars,y);
+    append_index(&mut g.vars,z);
+    append_index(&mut g.vars,go);
+    for i in 0usize..g.parts.len() { let t = g.parts[i]; let l = s1_build::local_mut(&mut g.f,112+(i as u8),&g.t,t); append_index(&mut g.vars,l); }
+}
+fn clause(g: &mut Gen, head: &[u8], e: &[u8]) uses alloc { put(&mut g.f.clauses,&head); put(&mut g.f.clauses,&e); put(&mut g.f.clauses,b")"); }
+fn contract(g: &mut Gen) uses alloc {
+    let params = members_of(&g.params);
+    let needs = below(&mut g,3);
+    for i in 0usize..needs { let mut e: Vec<u8> = vec_new(); formula(&mut g,&params,2,&mut e,FUEL); clause(&mut g,b" (requires ",&e); }
+    g.past = true;
+    let gives = below(&mut g,3);
+    for i in 0usize..gives {
+        let mut e: Vec<u8> = vec_new();
+        formula(&mut g,&params,1,&mut e,FUEL);
+        if g.ret != UNIT && chance(&mut g,70) {
+            let mut first: Vec<u8> = vec_new();
+            let t = g.ret;
+            if t == BOOL { put(&mut first,b"result"); }
+            else if t < INTS { put(&mut first,b"(<= (lift result) "); number(&mut g,&params,1,&mut first,FUEL); put(&mut first,b")"); }
+            else { put(&mut first,b"(!= result "); literal(&mut g,t,&mut first,FUEL); put(&mut first,b")"); }
+            let mut both: Vec<u8> = vec_new();
+            put_pair(b"&&",&first,&e,&mut both);
+            clause(&mut g,b" (ensures ",&both);
+        } else { clause(&mut g,b" (ensures ",&e); }
+    }
+}
+fn members_of(list: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len() { append_index(&mut out,list[i]); }
+    out
+}
+fn clear(g: &mut Gen) uses alloc {
+    let f = s1_build::empty();
+    let params: Vec<usize> = vec_new();
+    let vars: Vec<usize> = vec_new();
+    let parts: Vec<usize> = vec_new();
+    let peers: Vec<usize> = vec_new();
+    let changes: Vec<usize> = vec_new();
+    let strips: Vec<usize> = vec_new();
+    g.f = f;
+    g.params = params;
+    g.vars = vars;
+    g.parts = parts;
+    g.peers = peers;
+    g.changes = changes;
+    g.strips = strips;
+    g.depth = 0;
+    g.past = false;
+    g.recursive = false;
+}
+
+// Forget the functions of the last program.
+pub fn program(g: &mut Gen) uses alloc {
+    let loose: Vec<usize> = vec_new();
+    let results: Vec<usize> = vec_new();
+    let from: Vec<usize> = vec_new();
+    let modes: Vec<u8> = vec_new();
+    let types: Vec<usize> = vec_new();
+    g.loose = loose;
+    g.results = results;
+    g.from = from;
+    g.modes = modes;
+    g.types = types;
+    append_index(&mut g.from,0);
+}
+
+// A random function. With `called` it may call the earlier ones of the program
+// and itself. With `loans` = 1 about half of its parameters are shared loans,
+// with 2 some are shared and some exclusive, and with 3 it also has slices.
+pub fn member(g: &mut Gen, name: &[u8], mixed: bool, loans: usize, called: bool) -> Vec<u8> uses alloc {
+    clear(&mut g);
+    signature(&mut g,mixed,loans);
+    g.diverges = chance(&mut g,30);
+    let me = g.results.len();
+    append_index(&mut g.loose,if g.diverges { 1usize } else { 0usize });
+    append_index(&mut g.results,g.ret);
+    append_index(&mut g.from,g.types.len());
+    g.own = me;
+    if called { for i in 0usize..me+1 { if g.diverges || g.loose[i] == 0 { append_index(&mut g.peers,i); } } }
+    contract(&mut g);
+    let mut init: Vec<u8> = vec_new();
+    for i in 0usize..g.params.len() { insert(&mut init,g.params[i]); }
+    let mut code: Vec<u8> = vec_new();
+    if block(&mut g,&mut init,3,&mut code,FUEL) { leave(&mut g,&mut init,&mut code); }
+    if g.recursive && !g.diverges {
+        g.past = false;
+        let params = members_of(&g.params);
+        let mut e: Vec<u8> = vec_new();
+        number(&mut g,&params,1,&mut e,FUEL);
+        clause(&mut g,b" (decreases ",&e);
+    }
+    s1_build::finish(&g.f,&name,g.ret,&g.t,g.diverges,&code)
+}

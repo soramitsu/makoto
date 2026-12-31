@@ -1,0 +1,29 @@
+// Takes the place of toolchain/release/rel_replay.mkt in the test program. It
+// reads what the proof checker of the reference answered for a release, so
+// that the steps after the replay can be compared with the reference. It
+// checks no proof and belongs in no program that decides about a release.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use diag::Diagnostics;
+
+const LIMIT: usize = 268435456;
+
+fn missing(list: &mut Diagnostics, path: &[u8], why: &[u8]) -> usize uses alloc {
+    let words = cert_text::fill(b"cannot read the recorded answers {}: {}",&path,&why,b"");
+    diag::error(&mut list,b"K0002",diag::generated(),&words);
+    NONE
+}
+
+pub fn verdicts(name: &[u8], s: &[u8], g: &Doc, goals: usize, evidence: &List, recorded: &[u8], q: &mut Doc, list: &mut Diagnostics) -> usize uses alloc, env, fs {
+    let bytes = match std::file_snapshot::read(&recorded,LIMIT) {
+        Ok(v) => v,
+        Err(e) => { let why = host::message(e); return missing(&mut list,&recorded,&why); },
+    };
+    let mut problem = cert_json::utf8_problem(&bytes);
+    let root = if problem.len() > 0 { NONE } else { cert_json::parse(&bytes,&mut q,&mut problem) };
+    if root == NONE { return missing(&mut list,&recorded,&problem); }
+    let mut bad: Vec<u8> = vec_new();
+    if !rel_assemble::check_outcomes(&g,goals,&q,root,&mut bad) { return missing(&mut list,&recorded,&bad); }
+    root
+}

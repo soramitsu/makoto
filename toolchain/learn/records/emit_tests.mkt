@@ -1,0 +1,120 @@
+use branches::Schema;
+use std::bytes::equal;
+
+// Only compare short, fixed fragments at candidate positions. Running
+// the full prefix invariant of bytes::find on a deeply nested body makes
+// the checked test quadratic in its indentation.
+fn occurrences(text: &[u8], fragment: &[u8]) -> usize {
+    if fragment.len() == 0 { return 0; }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i] == fragment[0] && std::bytes::starts_with(&text[i..text.len()],&fragment) {
+            count += 1;
+            i += fragment.len();
+        } else { i += 1; }
+    }
+    count
+}
+
+fn label(s: &Schema, routes: &[u64], j: usize, expected: &[u8], low: i64, high: i64)
+    -> Option<()> uses alloc {
+    let name = emit::column(&s,&routes,j)?;
+    let k = emit::bounds(&s,&routes,j)?;
+    assert equal(&name,&expected) && k.low == low && k.high == high;
+    Some(())
+}
+
+fn tree() -> Option<()> uses alloc {
+    let mut s = branches::start(branches::BOXED);
+    assert branches::add(&mut s,b"left",branches::LINK);
+    assert branches::add(&mut s,b"sample",branches::U8);
+    assert branches::add(&mut s,b"right",branches::LINK);
+    let routes = [1u64,2,4,3];
+    label(&s,&routes,0,b"root.sample",0,255)?;
+    label(&s,&routes,1,b"root.left?",0,1)?;
+    label(&s,&routes,2,b"root.left.sample",0,255)?;
+    label(&s,&routes,3,b"root.left.left?",0,1)?;
+    label(&s,&routes,4,b"root.left.left.sample",0,255)?;
+    label(&s,&routes,5,b"root.right?",0,1)?;
+    label(&s,&routes,6,b"root.right.sample",0,255)?;
+    let used = [true,false,true,false,true,false,true];
+    let c = emit::record(&s,&routes,b"x",b"learn",&used,b"branch",false)?;
+    assert c.ends.len() == 7 && equal(&c.expressions[0..c.ends[0]],b"((*x).sample as i64)");
+    assert occurrences(&c.code,b"let mut ") == 3;
+    assert occurrences(&c.code,b"return branch(&x);") == 5;
+    assert occurrences(&c.code,b"match (*learnnode2).right { Some(_)") == 1;
+    let none = [false;7];
+    let unused = emit::record(&s,&routes,b"x",b"learn",&none,b"branch",false)?;
+    assert occurrences(&unused.code,b"return branch(&x);") == 5;
+    assert occurrences(&unused.code,b".sample") == 0;
+    s.root = branches::DIRECT;
+    let direct = emit::record(&s,&routes,b"x",b"learn",&used,b"branch",true)?;
+    assert equal(&direct.expressions[0..direct.ends[0]],b"(x.sample as i64)");
+    assert occurrences(&direct.code,b"return branch") == 0;
+    Some(())
+}
+
+#[test]
+fn preorder_columns_and_unseen_branch_guards() uses alloc {
+    assert tree() == Some(());
+}
+
+fn rejects(s: &Schema, routes: &[u64]) -> bool uses alloc {
+    let name = emit::column(&s,&routes,0);
+    match name { Some(_) => false, None => true, }
+}
+
+fn history() -> Option<()> uses alloc {
+    let mut s = branches::start(branches::OPTIONAL);
+    assert branches::add(&mut s,b"next",branches::LINK);
+    assert branches::add(&mut s,b"sample",branches::I8);
+    assert branches::add(&mut s,b"active",branches::BOOL);
+    let routes = [1u64,2];
+    label(&s,&routes,0,b"root?",0,1)?;
+    label(&s,&routes,1,b"root.sample",-128,127)?;
+    label(&s,&routes,2,b"root.active",0,1)?;
+    label(&s,&routes,3,b"root.next?",0,1)?;
+    label(&s,&routes,4,b"root.next.sample",-128,127)?;
+    label(&s,&routes,5,b"root.next.active",0,1)?;
+    let used = [true;6];
+    let c = emit::record(&s,&routes,b"arg",b"learn",&used,b"history",false)?;
+    assert occurrences(&c.code,b" = 0i64;") == 6;
+    assert occurrences(&c.code,b" = 1i64;") == 2;
+    assert occurrences(&c.code,b".active { 1i64 } else { 0i64 }") == 2;
+    assert occurrences(&c.code,b"return history(&arg);") == 1;
+    let right = [1u64,3];
+    assert rejects(&s,&right);
+    assert branches::add(&mut s,b"tail",branches::LINK);
+    label(&s,&right,4,b"root.tail.sample",-128,127)?;
+    let out_of_order = [1u64,3,2];
+    let no_parent = [1u64,4];
+    let duplicate = [1u64,2,2];
+    let malformed = [1u64,u64::MAX];
+    assert rejects(&s,&out_of_order) && rejects(&s,&no_parent);
+    assert rejects(&s,&duplicate) && rejects(&s,&malformed);
+    Some(())
+}
+
+#[test]
+fn optional_presence_and_malformed_routes() uses alloc {
+    assert history() == Some(());
+}
+
+fn depth() -> Option<()> uses alloc {
+    let mut s = branches::start(branches::DIRECT);
+    assert branches::add(&mut s,b"child",branches::LINK);
+    let mut routes = [0u64;18];
+    routes[0] = 1;
+    for i in 1usize..18 { routes[i] = 2*routes[i-1]; }
+    assert rejects(&s,&routes[0..1]) && rejects(&s,&routes);
+    let used = [true;16];
+    let c = emit::record(&s,&routes[0..17],b"x",b"learn",&used,b"depth",false)?;
+    assert c.ends.len() == 16 && occurrences(&c.code,b"return depth(&x);") == 1;
+    Some(())
+}
+
+#[test]
+fn links_alone_use_the_full_coordinate_budget() uses alloc {
+    assert depth() == Some(());
+}

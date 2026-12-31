@@ -108,7 +108,7 @@ Set `prior` to the extracted Sail qualification, `s` to the dispatch
 qualification's `s1` directory, and `work` to a fresh scratch directory.
 Use Bash and Kamotsu built from this checkout. The offline
 comparison requires no Lean installation. Run
-`sh formal/lean/audit/S1/loan_cases/check.sh --rust` from the repository
+`sh formal/lean/audit/S1/loan_cases/check.sh --live` from the repository
 root to regenerate all three Core samples and check the 74 audit targets,
 33 required dependencies and 11 exclusions.
 

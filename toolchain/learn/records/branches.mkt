@@ -1,0 +1,146 @@
+// Fields in declaration order. Links carry no numeric payload. A missing
+// optional node contributes one zero presence bit and zeroes for its fields.
+pub const DIRECT: usize = 0;
+pub const BOXED: usize = 1;
+pub const OPTIONAL: usize = 2;
+pub const LINK: u64 = 0;
+pub const BOOL: u64 = 1;
+pub const I8: u64 = 2;
+pub const U8: u64 = 3;
+pub const I16: u64 = 4;
+pub const U16: u64 = 5;
+pub const I32: u64 = 6;
+pub const U32: u64 = 7;
+
+pub struct Schema {
+    pub root: usize,
+    pub tags: Vec<u64>,
+    pub names: Vec<u8>,
+    pub ends: Vec<usize>,
+}
+
+pub fn start(root: usize) -> Schema uses alloc {
+    Schema { root: root, tags: vec_new(), names: vec_new(), ends: vec_new() }
+}
+
+pub fn kind(tag: u64) -> Option<element::Kind> {
+    if tag == BOOL { return element::kind(b"bool"); }
+    if tag == I8 { return element::kind(b"i8"); }
+    if tag == U8 { return element::kind(b"u8"); }
+    if tag == I16 { return element::kind(b"i16"); }
+    if tag == U16 { return element::kind(b"u16"); }
+    if tag == I32 { return element::kind(b"i32"); }
+    if tag == U32 { return element::kind(b"u32"); }
+    None
+}
+
+pub fn name(s: &Schema, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= s.ends.len() { return None; }
+    let a = if i == 0 { 0usize } else { s.ends[i-1] };
+    let b = s.ends[i];
+    if a >= b || b > s.names.len() { return None; }
+    std::bytes::copy(&s.names[a..b])
+}
+
+fn field(text: &[u8]) -> bool {
+    text.len() > 0 && text.len() <= 512 && lex::ident(&text,0) && lex::end(&text,0) == text.len()
+}
+
+pub fn add(s: &mut Schema, text: &[u8], tag: u64) -> bool uses alloc {
+    if s.root > OPTIONAL || tag > U32 || !field(&text)
+        || s.tags.len() >= 18 || s.tags.len() != s.ends.len() { return false; }
+    let mut a = 0usize;
+    for i in 0usize..s.ends.len() {
+        let b = s.ends[i];
+        if b <= a || b > s.names.len() || std::bytes::equal(&s.names[a..b],&text) { return false; }
+        a = b;
+    }
+    if a != s.names.len() || !vec_try_reserve(&mut s.tags,1) || !vec_try_reserve(&mut s.ends,1)
+        || !std::bytes::append(&mut s.names,&text) { return false; }
+    let stop = s.names.len();
+    vec_push(&mut s.tags,tag);
+    vec_push(&mut s.ends,stop);
+    true
+}
+
+pub fn links(s: &Schema) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..s.tags.len() {
+        if s.tags[i] == LINK { count += 1; }
+    }
+    count
+}
+
+pub fn valid(s: &Schema) -> bool {
+    let n = s.tags.len();
+    if s.root > OPTIONAL || n == 0 || n > 18 || n != s.ends.len() { return false; }
+    let mut a = 0usize;
+    for i in 0usize..n {
+        let b = s.ends[i];
+        if s.tags[i] > U32 || b <= a || b > s.names.len() || !field(&s.names[a..b]) { return false; }
+        let mut p = 0usize;
+        for j in 0usize..i {
+            if std::bytes::equal(&s.names[p..s.ends[j]],&s.names[a..b]) { return false; }
+            p = s.ends[j];
+        }
+        a = b;
+    }
+    let k = links(&s);
+    a == s.names.len() && k > 0 && k <= 2 && n-k <= 16
+}
+
+// A required root saves one presence coordinate. Even a record made
+// entirely of links consumes a coordinate at every optional descendant.
+pub fn width(s: &Schema, nodes: usize) -> Option<usize> {
+    if nodes > 17 || !valid(&s) { return None; }
+    if nodes == 0 { return Some(0); }
+    let required = if s.root == OPTIONAL { 0usize } else { 1usize };
+    let n = nodes*(1+s.tags.len()-links(&s))-required;
+    if n > 16 { return None; }
+    Some(n)
+}
+
+// One header line for the private label batch. Names are checked Makoto
+// identifiers and the root and each field type take one decimal digit.
+pub fn encode(s: &Schema) -> Option<Vec<u8>> uses alloc {
+    if !valid(&s) { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::number(&mut out,s.root as u64);
+    let mut p = 0usize;
+    for i in 0usize..s.tags.len() {
+        std::byte_writer::number(&mut out,s.tags[i]);
+        std::byte_writer::put(&mut out,&s.names[p..s.ends[i]]);
+        std::byte_writer::put(&mut out,b",");
+        p = s.ends[i];
+    }
+    std::byte_writer::finish(out)
+}
+
+pub fn decode(header: &[u8]) -> Option<Schema> uses alloc {
+    if header.len() < 4 || header[0] < 48 || header[0] > 50 { return None; }
+    let mut s = start((header[0]-48) as usize);
+    let mut i = 1usize;
+    while i < header.len() {
+        let j = std::bytes::find(&header,b",",i);
+        if j == header.len() || j <= i+1 || header[i] < 48 || header[i] > 55 { return None; }
+        if !add(&mut s,&header[i+1..j],(header[i]-48) as u64) { return None; }
+        i = j+1;
+    }
+    if !valid(&s) { return None; }
+    Some(s)
+}
+
+#[test]
+fn required_root_and_union_width() uses alloc {
+    let mut s = start(DIRECT);
+    assert add(&mut s,b"sample",I8);
+    assert !valid(&s);
+    assert add(&mut s,b"active",BOOL);
+    assert add(&mut s,b"next",LINK);
+    assert !add(&mut s,b"next",LINK);
+    assert width(&s,5) == Some(14usize);
+    assert width(&s,6) == None;
+    s.root = OPTIONAL;
+    assert width(&s,5) == Some(15usize);
+    assert width(&s,6) == None;
+}

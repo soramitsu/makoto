@@ -1,0 +1,72 @@
+// Preserve signed coefficients and exact scale values in the public report.
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer128;
+use model::Model;
+use data::Layout;
+
+pub fn parameters(m: &Model, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    if !data::valid(&l,samples) || m.output != l.output || !model::valid(&m,&l.widths) { return None; }
+    let mut total = 0usize;
+    for j in 0usize..l.widths.len() { total += l.widths[j]; }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"{\"active_columns\":[");
+    for i in 0usize..m.axes.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,m.axes[i].column as u64);
+    }
+    put(&mut out,b"],\"active_features\":[");
+    for i in 0usize..m.axes.len() {
+        if i > 0 { put(&mut out,b","); }
+        let j = m.axes[i].column;
+        if l.names[j] >= l.names[j+1] || l.names[j+1] > l.display.len() { return None; }
+        let name = std::json_string::encode(&l.display[l.names[j]..l.names[j+1]])?;
+        put(&mut out,&name);
+    }
+    put(&mut out,b"],\"additional_queries\":");
+    number(&mut out,m.queries as u64);
+    put(&mut out,b",\"architecture\":\"learned\",\"family\":\"numeric-expansion\",\"input_bits\":");
+    number(&mut out,total as u64);
+    put(&mut out,b",\"max_error\":0,\"observations\":");
+    number(&mut out,(samples+m.queries) as u64);
+    put(&mut out,b",\"output_bits\":");
+    number(&mut out,m.output as u64);
+    put(&mut out,b",\"representation\":{\"axes\":[");
+    for i in 0usize..m.axes.len() {
+        if i > 0 { put(&mut out,b","); }
+        let a = m.axes[i];
+        put(&mut out,b"{\"column\":");
+        number(&mut out,a.column as u64);
+        put(&mut out,b",\"scales\":[");
+        for j in a.start..a.end {
+            if j > a.start { put(&mut out,b","); }
+            number(&mut out,m.scales[j]);
+        }
+        put(&mut out,b"]}");
+    }
+    put(&mut out,b"],\"intercept\":\"");
+    integer128(&mut out,m.intercept);
+    put(&mut out,b"\",\"terms\":[");
+    for i in 0usize..m.terms.len() {
+        if i > 0 { put(&mut out,b","); }
+        let t = m.terms[i];
+        put(&mut out,b"{\"coefficient\":\"");
+        integer128(&mut out,t.coefficient);
+        put(&mut out,b"\",\"factors\":[");
+        for j in t.start..t.end {
+            if j > t.start { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,m.factors[j].axis as u64);
+            put(&mut out,b",");
+            number(&mut out,m.factors[j].place as u64);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]}");
+    }
+    put(&mut out,b"]},\"scalar_coordinates\":");
+    number(&mut out,l.widths.len() as u64);
+    put(&mut out,b",\"training_rows\":");
+    number(&mut out,samples as u64);
+    put(&mut out,b"}");
+    std::byte_writer::finish(out)
+}

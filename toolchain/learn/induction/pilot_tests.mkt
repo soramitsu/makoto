@@ -1,0 +1,59 @@
+// The first record alone admits the first field. The second one
+// requires a comparison. Answer each newly requested intervention once.
+use program::Step;
+
+fn trial(mode: usize, table: &[usize], trace: &mut Vec<u64>) uses alloc {
+    let rows = [21u64,34, 77,3, 55,243, 27,0];
+    let labels = [21u64,3,55,0];
+    let widths = [8usize,8];
+    let mut answers = [0u64;4];
+    let mut calls = 0usize;
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    while true {
+        let status = interventions::resume_ranked(&rows,&labels,&widths,8,mode,2048,&table,
+                        &answers[0..calls],&mut trace,&mut stats,&mut code);
+        assert stats.work <= 2048;
+        if status != bank::OPEN {
+            assert stats.queries == calls && trace.len() == 2*calls;
+            if mode == 1 {
+                assert status == bank::WORK && code.len() == 0;
+                return;
+            }
+            assert status == bank::FOUND;
+            break;
+        }
+        assert code.len() == 0 && calls < answers.len() && trace.len() == 2*(calls+1);
+        let a = trace[2*calls];
+        let b = trace[2*calls+1];
+        answers[calls] = if a < b { a } else { b };
+        calls += 1;
+    }
+    for i in 0usize..labels.len() {
+        assert program::predict(&code,&rows[2*i..2*i+2]) == labels[i] as u128;
+    }
+    if mode == 2 {
+        assert stats.selected == 1 && stats.size_work > 0 && stats.size_work < stats.work;
+        let left = [8u64,4];
+        let right = [77u64,123];
+        assert program::predict(&code,&left) == 4;
+        assert program::predict(&code,&right) == 77;
+    }
+}
+
+#[test]
+fn short_trials_can_recover_an_order_test_at_a_tight_budget() uses alloc {
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let mut expected: Vec<u64> = vec_new();
+    trial(0,&table[0..0],&mut expected);
+    let requests = [0u64,0, 21,0, 0,34, 21,34];
+    assert expected.len() == requests.len();
+    for i in 0usize..requests.len() { assert expected[i] == requests[i]; }
+    for mode in 1usize..3 {
+        let mut trace: Vec<u64> = vec_new();
+        trial(mode,&table,&mut trace);
+        assert trace.len() == expected.len();
+        for i in 0usize..expected.len() { assert trace[i] == expected[i]; }
+    }
+}

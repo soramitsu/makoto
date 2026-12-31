@@ -1,0 +1,225 @@
+// Project the generated arena initializer. Bind its caller's zeroed
+// slot vectors and the exact slot allocation and push implementations
+// in the same translation unit. runread checks the rest of the caller.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use prooflex::same;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::agree;
+use cpattern::eat;
+use cpattern::function;
+use cpattern::gap;
+use cpattern::keep;
+use cpattern::lex;
+use cpattern::line;
+use cpattern::number;
+use cpattern::once;
+use cpattern::pass;
+use cpattern::shape;
+use cpattern::hygiene;
+
+struct Init {
+    bucket_start: usize, bucket_value: usize, data_start: usize, data_value: usize,
+    strict: bool, post: bool, stride: usize,
+}
+// All numbered references must name the same initializer, including
+// the separate call in the generated tests. Count top-level mentions
+// independently of matching the precise headers and bodies below.
+fn identity(s: &[u8], n: &mut Names) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut headers = 0usize;
+    let mut reserve = 0usize;
+    let mut push = 0usize;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 { pass(&s,&mut p)?; }
+        else {
+            let i = lex(&s,&mut p)?;
+            if function(&s[i..p.at],b"_initialize") {
+                if !agree(&s,&mut n,i,p.at,b"Xinitialize") { return None; }
+                if depth == 0 { headers += 1; }
+            }
+            if depth == 0 {
+                if same(&s[i..p.at],b"f_slot_vec_try_reserve") { reserve += 1; }
+                if same(&s[i..p.at],b"f_slot_vec_push") { push += 1; }
+            }
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || headers != 2 || reserve != 1 || push != 1 { return None; }
+    Some(())
+}
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans, r: &mut Init) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint8_t m_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_bool some; m_u8 value; } m_opt_unit;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_usize *data; m_usize len,cap; } m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    let start = once(&s,&mut n,&mut a,b"static m_bool f_slot_vec_try_reserve(m_slots *v,m_usize n){")?;
+    let mut p = Scan { at: start };
+    if !eat(&s,&mut p,&mut n,b"m_usize limit=SIZE_MAX/sizeof(*v->data);if(n>limit-v->len)return 0;")
+        || !eat(&s,&mut p,&mut n,b"m_usize needed=v->len+n;if(needed<=v->cap)return 1;")
+        || !eat(&s,&mut p,&mut n,b"if(v->cap<=limit/2 && needed<v->cap*2)needed=v->cap*2;")
+        || !eat(&s,&mut p,&mut n,b"m_usize *p=realloc(v->data,needed*sizeof(*p));if(!p)return 0;")
+        || !eat(&s,&mut p,&mut n,b"v->data=p;v->cap=needed;return 1;}") { return None; }
+    keep(&mut a,start,p.at)?;
+    let store = once(&s,&mut n,&mut a,b"static void f_slot_vec_push(m_slots *v,m_usize x){check(v->len")?;
+    p.at = store;
+    r.strict = eat(&s,&mut p,&mut n,b"<");
+    if !r.strict && !eat(&s,&mut p,&mut n,b"<=") { return None; }
+    if !eat(&s,&mut p,&mut n,b"v->cap);v->data[") { return None; }
+    r.post = eat(&s,&mut p,&mut n,b"v->len++");
+    if !r.post && !eat(&s,&mut p,&mut n,b"++v->len") { return None; }
+    if !eat(&s,&mut p,&mut n,b"]=x;}") { return None; }
+    keep(&mut a,store,p.at)
+}
+fn small(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let k = number(&s,&mut p,b"ULL")?;
+    if k > 6 { return None; }
+    Some(k)
+}
+fn initialize(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Init) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_slots *D1 = &v_a->field_buckets; m_usize D2 = 2097169ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D3 = f_slot_vec_try_reserve(T1,T2); m_bool D4 = !T3; m_bool D5 = T4;")
+        || !eat(&s,&mut p,&mut n,b"if (!T5) { m_slots *D6 = &v_a->field_data; m_usize D7 =") { return None; }
+    r.stride = number(&s,&mut p,b"ULL")?;
+    if r.stride != 8 || !eat(&s,&mut p,&mut n,b"; m_bool D8 = f_slot_vec_try_reserve(T6,T7); m_bool D9 = !T8; T5 = T9; }")
+        || !eat(&s,&mut p,&mut n,b"if (T5) { m_opt_unit D10 = (m_opt_unit){0}; return T10; } else { } { m_usize D11 =") {
+        return None;
+    }
+    r.bucket_start = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D12 = 2097169ULL; for(m_usize v_i=T11;;v_i++){ if(v_i>=T12)break;")
+        || !eat(&s,&mut p,&mut n,b"m_slots *D13 = &v_a->field_buckets; m_usize D14 =") { return None; }
+    r.bucket_value = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; f_slot_vec_push(T13,T14); } } { m_usize D15 =") { return None; }
+    r.data_start = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D16 =") || number(&s,&mut p,b"ULL")? != r.stride
+        || !eat(&s,&mut p,&mut n,b"; for(m_usize v_i=T15;;v_i++){ if(v_i>=T16)break;")
+        || !eat(&s,&mut p,&mut n,b"m_slots *D17 = &v_a->field_data; m_usize D18 =") { return None; }
+    r.data_value = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; f_slot_vec_push(T17,T18); } } m_opt_unit D19 = {.some=1}; return T19; }") {
+        return None;
+    }
+    Some(())
+}
+// Recognize the uninterrupted construction at outer depth in Xrun.
+// The call must take the address of this very record. No second call
+// or preprocessor branch is allowed anywhere in that function.
+fn construction(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"Rarena D31 = (Rarena){0}; m_slots D32 = {0}; T31.field_data = T32;")
+        && eat(&s,&mut p,&mut n,b"m_slots D33 = {0}; T31.field_buckets = T33; m_slots D34 = {0}; T31.field_rules = T34;")
+        && eat(&s,&mut p,&mut n,b"m_usize D35 = 0ULL; T31.field_fresh = T35; m_usize D36 = 200000000ULL; T31.field_budget = T36;")
+        && eat(&s,&mut p,&mut n,b"m_usize D37 = 0ULL; T31.field_want = T37; m_usize D38 = 0ULL; T31.field_got = T38;")
+        && eat(&s,&mut p,&mut n,b"m_usize D39 = 0ULL; T31.field_site = T39; Rarena v_a = T31; Rarena *D40 = &v_a;")
+        && eat(&s,&mut p,&mut n,b"m_opt_unit D41 = Xinitialize(T40);")
+}
+fn caller(s: &[u8], n: &mut Names, a: &mut Spans, after: usize) -> Option<()> {
+    for k in 0usize..240 { n.end[k] = 0; }
+    let run = once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s,m_bool v_cert){")?;
+    if run <= after { return None; }
+    let mut p = Scan { at: run };
+    let mut depth = 1usize;
+    let mut found = false;
+    let mut boundary = true;
+    while depth > 0 {
+        let i = lex(&s,&mut p)?;
+        if s[i] == 35 || function(&s[i..p.at],b"_initialize") { return None; }
+        if !found && depth == 1 && boundary && agree(&s,&mut n,i,p.at,b"Rarena") {
+            p.at = i;
+            if !construction(&s,&mut p,&mut n) { return None; }
+            keep(&mut a,i,p.at)?;
+            found = true;
+        } else {
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 { depth -= 1; }
+            boundary = s[i] == 59 || s[i] == 125;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+fn read(s: &[u8], r: &mut Init) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    identity(&s,&mut n)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    let proto = once(&s,&mut n,&mut a,b"m_opt_unit Xinitialize(Rarena *v_a);")?;
+    let body = once(&s,&mut n,&mut a,b"m_opt_unit Xinitialize(Rarena *v_a){")?;
+    if proto >= body { return None; }
+    let mut p = Scan { at: body };
+    initialize(&s,&mut p,&mut n,&mut r)?;
+    runtime(&s,&mut n,&mut a,&mut r)?;
+    for k in 0usize..a.count { if a.to[k] > body { return None; } }
+    keep(&mut a,body,p.at)?;
+    caller(&s,&mut n,&mut a,p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+
+fn value(name: &[u8], k: usize) uses io {
+    print_str("(def Ia"); print_bytes(&name); print_str(" BiI ");
+    if k == 0 { print_str("BiZ"); }
+    else if k == 8 { print_str("(BlP8 BiZ)"); }
+    else { print_str("Pk"); print_uint(k as u64); }
+    print_str(")\n");
+}
+fn emit(r: &Init) uses io {
+    value(b"BucketStart",r.bucket_start);
+    value(b"BucketValue",r.bucket_value);
+    value(b"DataStart",r.data_start);
+    value(b"DataValue",r.data_value);
+    print_str("(def IaRoom (-> BiI BiI Prop) ");
+    if r.strict { print_str("BiLt)\n"); } else { print_str("BiLe)\n"); }
+    print_str("(def IaAt (-> BiI BiI) ");
+    if r.post { print_str("(fn i BiI i))\n"); } else { print_str("BiS)\n"); }
+    value(b"Stride",r.stride);
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut r = Init { bucket_start: 0, bucket_value: 0, data_start: 0, data_value: 0,
+        strict: false, post: false, stride: 0 };
+    if read(&s,&mut r) == None { return 1; }
+    emit(&r);
+    0
+}
+
+#[test]
+fn bindings() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    assert identity(b"f_slot_vec_push f_slot_vec_try_reserve f_1_initialize f_1_initialize {f_1_initialize();}",&mut n) == Some(());
+    let mut m = Names { at: [0usize;256], end: [0usize;256] };
+    assert identity(b"f_slot_vec_push f_slot_vec_try_reserve f_1_initialize f_1_initialize {f_2_initialize();}",&mut m) == None;
+    let mut k = Names { at: [0usize;256], end: [0usize;256] };
+    assert identity(b"f_slot_vec_push f_slot_vec_try_reserve f_slot_vec_push f_1_initialize f_1_initialize",&mut k) == None;
+}
+#[test]
+fn starts() {
+    let mut p = Scan { at: 0 };
+    assert small(b"0ULL",&mut p) == Some(0usize);
+    p.at = 0;
+    assert small(b"00ULL",&mut p) == None;
+    p.at = 0;
+    assert small(b"1U",&mut p) == None;
+}

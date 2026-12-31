@@ -1,0 +1,433 @@
+// Reads the facts that certificates take from the canonical Core text of a
+// checked program, without building a tree of it. Core can be large and its
+// statements can nest deeper than a JSON reader accepts.
+//
+// Interface
+//   open(s, c) -> bool               index a text. false when it is no Core
+//   functions(c), name(s, c, i)      `module::name` of a function
+//   has(c, i, FLAG)                  PUBLIC, TEST, PARTIAL, INTRINSIC
+//   entry(c)                         the function main, or NONE
+//   reachable(s, c, library)         from the entry point, or from the public
+//                                    functions, in the order of the program
+//   contract(s, c, i)                the digest of an intrinsic's clauses
+//   reads_input(s, c), uses_scratch(s, c)
+//   examples(c), example_name(s, c, i), callee(s, c, i), is_positive(s, c, i)
+//   singletons(c), is_singleton(s, c, known, i)
+//                                    whether a function has one outcome only
+//   equations(s, c, i), is_model(s, c, i)
+//                                    how its contract was checked by cases
+//
+// The text comes from the front end in this process, and its digest is
+// compared with the certificate. A position outside the text stops the
+// program. All walks are loops, so that no input exhausts the stack.
+
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::put;
+
+pub const NONE: usize = 18446744073709551615;
+pub const PUBLIC: usize = 1;
+pub const TEST: usize = 2;
+pub const PARTIAL: usize = 4;
+pub const INTRINSIC: usize = 8;
+
+// Positions of the members of a function.
+const ROW: usize = 10;
+const NAME: usize = 0;
+const BODY: usize = 1;
+const ENSURES: usize = 2;
+const REQUIRES: usize = 3;
+const KIND: usize = 4;
+const LOCALS: usize = 5;
+const PARAMS: usize = 6;
+const RESULT: usize = 7;
+const FLAGS: usize = 8;
+// Only a program with contracts checked by cases has this member.
+const CASES: usize = 9;
+
+pub struct Core { rows: Vec<usize>, types: Vec<usize>, shown: Vec<usize>, start: usize }
+
+pub fn empty() -> Core uses alloc { Core { rows: vec_new(), types: vec_new(), shown: vec_new(), start: NONE } }
+
+fn text_end(s: &[u8], at: usize) -> usize {
+    let mut i = at+1;
+    while s[i] != 34 { if s[i] == 92 { i += 1; } i += 1; }
+    i+1
+}
+
+// The end of the value at a position.
+fn skip(s: &[u8], at: usize) -> usize {
+    if s[at] == 34 { return text_end(&s,at); }
+    let mut i = at;
+    if s[at] != 123 && s[at] != 91 {
+        while i < s.len() && s[i] != 44 && s[i] != 93 && s[i] != 125 { i += 1; }
+        return i;
+    }
+    let mut depth = 0usize;
+    while true {
+        let c = s[i];
+        if c == 34 { i = text_end(&s,i); continue; }
+        i += 1;
+        if c == 123 || c == 91 { depth += 1; }
+        if c == 125 || c == 93 { depth -= 1; if depth == 0 { break; } }
+    }
+    i
+}
+
+fn same(s: &[u8], at: usize, word: &[u8]) -> bool {
+    if at+word.len() > s.len() { return false; }
+    for i in 0usize..word.len() { if s[at+i] != word[i] { return false; } }
+    true
+}
+
+// Whether the text at a position is this word.
+fn is(s: &[u8], at: usize, word: &[u8]) -> bool {
+    s[at] == 34 && same(&s,at+1,&word) && s[at+1+word.len()] == 34
+}
+
+// The value of a member of the object at a position.
+fn member(s: &[u8], at: usize, name: &[u8]) -> usize {
+    if s[at] != 123 { return NONE; }
+    let mut i = at+1;
+    while s[i] != 125 {
+        let value = text_end(&s,i)+1;
+        if is(&s,i,&name) { return value; }
+        i = skip(&s,value);
+        if s[i] == 44 { i += 1; }
+    }
+    NONE
+}
+
+fn first(s: &[u8], at: usize) -> usize {
+    if at == NONE || s[at] != 91 || s[at+1] == 93 { return NONE; }
+    at+1
+}
+
+fn next(s: &[u8], at: usize) -> usize {
+    let end = skip(&s,at);
+    if s[end] == 44 { end+1 } else { NONE }
+}
+
+fn integer(s: &[u8], at: usize) -> usize {
+    let mut v = 0usize;
+    let mut i = at;
+    while s[i] >= 48 && s[i] <= 57 { v = v*10+(s[i]-48) as usize; i += 1; }
+    if i == at { NONE } else { v }
+}
+
+fn put_text(out: &mut Vec<u8>, s: &[u8], at: usize) uses alloc {
+    let end = text_end(&s,at);
+    let mut plain = true;
+    for i in at+1..end-1 { if s[i] == 92 { plain = false; } }
+    if plain { put(&mut out,&s[at+1..end-1]); return; }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::parse(&s[at..end],&mut d,&mut problem);
+    assert n != cert_value::NONE;
+    let words = cert_value::text(&d,n);
+    put(&mut out,&words);
+}
+
+fn put_name(out: &mut Vec<u8>, s: &[u8], at: usize) uses alloc {
+    put_text(&mut out,&s,member(&s,at,b"module"));
+    put(&mut out,b"::");
+    put_text(&mut out,&s,member(&s,at,b"name"));
+}
+
+fn list(s: &[u8], at: usize, out: &mut Vec<usize>) uses alloc {
+    let mut i = first(&s,at);
+    while i != NONE { cell(&mut out,i); i = next(&s,i); }
+}
+
+const MEMBERS: [u8; 54] = b"name body ensures requires intrinsic locals params ret";
+
+fn row(s: &[u8], at: usize, c: &mut Core) -> bool uses alloc {
+    let base = c.rows.len();
+    for k in 0usize..ROW { cell(&mut c.rows,NONE); }
+    c.rows[base+FLAGS] = 0;
+    if s[at] != 123 { return false; }
+    let mut i = at+1;
+    while s[i] != 125 {
+        let end = text_end(&s,i);
+        let value = end+1;
+        if is(&s,i,b"contract_cases") { c.rows[base+CASES] = value; }
+        match cert_text::word_index(&MEMBERS,&s[i+1..end-1]) { Some(k) => { c.rows[base+k] = value; }, None => {}, }
+        if s[value] == 116 {
+            if is(&s,i,b"public") { c.rows[base+FLAGS] |= PUBLIC; }
+            if is(&s,i,b"test") { c.rows[base+FLAGS] |= TEST; }
+            if is(&s,i,b"partial") { c.rows[base+FLAGS] |= PARTIAL; }
+        }
+        i = skip(&s,value);
+        if s[i] == 44 { i += 1; }
+    }
+    for k in 0usize..FLAGS { if c.rows[base+k] == NONE { return false; } }
+    if s[c.rows[base+KIND]] != 110 { c.rows[base+FLAGS] |= INTRINSIC; }
+    true
+}
+
+pub fn open(s: &[u8], c: &mut Core) -> bool uses alloc {
+    if s.len() < 2 || s[0] != 123 || skip(&s,0) != s.len() { return false; }
+    let mut found: Vec<usize> = vec_new();
+    list(&s,member(&s,0,b"fns"),&mut found);
+    for i in 0usize..found.len() { if !row(&s,found[i],&mut c) { return false; } }
+    let types = member(&s,0,b"types");
+    let shown = member(&s,0,b"examples");
+    let start = member(&s,0,b"entry");
+    if types == NONE || shown == NONE || start == NONE { return false; }
+    list(&s,types,&mut c.types);
+    list(&s,shown,&mut c.shown);
+    c.start = integer(&s,start);
+    c.start == NONE || c.start < functions(&c)
+}
+
+pub fn functions(c: &Core) -> usize { c.rows.len()/ROW }
+pub fn entry(c: &Core) -> usize { c.start }
+pub fn has(c: &Core, i: usize, flag: usize) -> bool { c.rows[i*ROW+FLAGS] & flag != 0 }
+
+pub fn name(s: &[u8], c: &Core, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_name(&mut out,&s,c.rows[i*ROW+NAME]);
+    out
+}
+
+/// The name of a function without its module.
+pub fn own_name(s: &[u8], c: &Core, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_text(&mut out,&s,member(&s,c.rows[i*ROW+NAME],b"name"));
+    out
+}
+
+// Visit the statements of a body. calls gets the functions that it calls,
+// spawns as a task or runs under a lock. The answer is whether a call lends a
+// scratch workspace. Specifications of any kind are not entered.
+fn walk(s: &[u8], body: usize, calls: &mut Vec<usize>) -> bool uses alloc {
+    let mut scratch = false;
+    let mut blocks: Vec<usize> = vec_new();
+    cell(&mut blocks,body);
+    let mut done = 0usize;
+    while done < blocks.len() {
+        let mut i = first(&s,blocks[done]);
+        done += 1;
+        while i != NONE {
+            let kind = member(&s,i,b"kind");
+            i = next(&s,i);
+            // A statement without operands is a plain text.
+            if s[kind] != 123 { continue; }
+            let tag = kind+1;
+            let v = text_end(&s,tag)+1;
+            if is(&s,tag,b"Call") {
+                let to = member(&s,member(&s,v,b"callee"),b"Fn");
+                cell(&mut calls,integer(&s,to));
+                let mut a = first(&s,member(&s,v,b"args"));
+                while a != NONE {
+                    if s[a] == 123 && is(&s,a+1,b"Scratch") { scratch = true; }
+                    a = next(&s,a);
+                }
+            } else if is(&s,tag,b"Spawn") || is(&s,tag,b"WithLock") {
+                cell(&mut calls,integer(&s,member(&s,v,b"callee")));
+            } else if is(&s,tag,b"If") {
+                cell(&mut blocks,member(&s,v,b"then_block"));
+                cell(&mut blocks,member(&s,v,b"else_block"));
+            } else if is(&s,tag,b"While") {
+                cell(&mut blocks,member(&s,v,b"head"));
+                cell(&mut blocks,member(&s,v,b"body"));
+            } else if is(&s,tag,b"Switch") {
+                let mut arm = first(&s,member(&s,v,b"arms"));
+                while arm != NONE { cell(&mut blocks,member(&s,arm,b"body")); arm = next(&s,arm); }
+            }
+        }
+    }
+    scratch
+}
+
+pub fn reachable(s: &[u8], c: &Core, library: bool) -> Vec<usize> uses alloc {
+    let n = functions(&c);
+    let mut seen: Vec<usize> = vec_new();
+    let mut left: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        cell(&mut seen,0);
+        if library && has(&c,i,PUBLIC) && !has(&c,i,TEST) && !has(&c,i,INTRINSIC) { cell(&mut left,i); }
+    }
+    if !library && c.start != NONE { cell(&mut left,c.start); }
+    let mut done = 0usize;
+    while done < left.len() {
+        let i = left[done];
+        done += 1;
+        if i >= n || seen[i] == 1 { continue; }
+        seen[i] = 1;
+        let body = c.rows[i*ROW+BODY];
+        if s[body] == 91 { let scratch = walk(&s,body,&mut left); }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n { if seen[i] == 1 { cell(&mut out,i); } }
+    out
+}
+
+pub fn uses_scratch(s: &[u8], c: &Core) -> bool uses alloc {
+    let mut calls: Vec<usize> = vec_new();
+    for i in 0usize..functions(&c) {
+        let body = c.rows[i*ROW+BODY];
+        if s[body] == 91 && walk(&s,body,&mut calls) { return true; }
+    }
+    false
+}
+
+/// The front end adds this record only for a program that reads its input.
+pub fn reads_input(s: &[u8], c: &Core) -> bool {
+    for i in 0usize..functions(&c) { if is(&s,c.rows[i*ROW+KIND],b"ReadByte") { return true; } }
+    false
+}
+
+// Copy a value without the members named span. They say where a clause is in
+// the files of one program, and the contract is the same in every program.
+fn put_plain(out: &mut Vec<u8>, s: &[u8], at: usize) uses alloc {
+    let end = skip(&s,at);
+    let mut i = at;
+    let mut comma = false;
+    while i < end {
+        if s[i] == 44 { comma = true; i += 1; continue; }
+        if s[i] == 125 || s[i] == 93 { comma = false; byte(&mut out,s[i]); i += 1; continue; }
+        if s[i] == 34 && is(&s,i,b"span") && s[i+6] == 58 { i = skip(&s,i+7); continue; }
+        // Nothing precedes the first member that stays.
+        let last = out[out.len()-1];
+        if comma && last != 123 && last != 91 { byte(&mut out,44); }
+        comma = false;
+        if s[i] == 34 {
+            let to = text_end(&s,i);
+            put(&mut out,&s[i..to]);
+            i = to;
+        } else { byte(&mut out,s[i]); i += 1; }
+    }
+}
+
+pub fn contract(s: &[u8], c: &Core, i: usize) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"{\"ensures\":");
+    put_plain(&mut out,&s,c.rows[i*ROW+ENSURES]);
+    put(&mut out,b",\"requires\":");
+    put_plain(&mut out,&s,c.rows[i*ROW+REQUIRES]);
+    byte(&mut out,125);
+    cert_digest::of(b"intrinsic_contract",&out)
+}
+
+pub fn examples(c: &Core) -> usize { c.shown.len() }
+
+pub fn example_name(s: &[u8], c: &Core, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_name(&mut out,&s,member(&s,c.shown[i],b"name"));
+    out
+}
+
+pub fn callee(s: &[u8], c: &Core, i: usize) -> usize { integer(&s,member(&s,c.shown[i],b"callee")) }
+pub fn is_positive(s: &[u8], c: &Core, i: usize) -> bool { s[member(&s,c.shown[i],b"positive")] == 116 }
+
+// What is known of each type: 0 nothing, 1 more than one value, 2 one value.
+pub fn singletons(c: &Core) -> Vec<usize> uses alloc {
+    let mut known: Vec<usize> = vec_new();
+    for i in 0usize..c.types.len() { cell(&mut known,0); }
+    known
+}
+
+// The fields of a struct, or the payload lists of an enum. NONE for an enum
+// without payloads.
+fn fields(s: &[u8], at: usize, tag: &[u8]) -> usize {
+    let v = member(&s,at,&tag);
+    if v == NONE { return NONE; }
+    if same(&tag,0,b"Struct") { return member(&s,v,b"fields"); }
+    member(&s,v,b"payloads")
+}
+
+fn one_form(s: &[u8], at: usize, tag: &[u8]) -> bool {
+    let v = member(&s,at,&tag);
+    if v == NONE { return false; }
+    if same(&tag,0,b"Struct") { return true; }
+    let only = first(&s,member(&s,v,b"variants"));
+    only != NONE && next(&s,only) == NONE
+}
+
+// A type has one value when it is empty of data, or has one form whose parts
+// have one value each. A type that fails makes every type around it fail, and
+// so does a cycle in malformed Core.
+fn only_value(s: &[u8], c: &Core, known: &mut Vec<usize>, of: usize) -> bool uses alloc {
+    // Pairs: a type, and its next field or NONE.
+    let mut open: Vec<usize> = vec_new();
+    let mut depth = 0usize;
+    let mut ty = of;
+    while true {
+        if ty != NONE {
+            let mut index = NONE;
+            let mut enumeration = false;
+            if s[ty] == 34 { if !is(&s,ty,b"Unit") { return false; } }
+            else if is(&s,ty+1,b"Array") {
+                let length = next(&s,first(&s,text_end(&s,ty+1)+1));
+                if s[length] != 48 { return false; }
+            } else if is(&s,ty+1,b"Struct") { index = integer(&s,text_end(&s,ty+1)+1); }
+            else if is(&s,ty+1,b"Enum") { index = integer(&s,text_end(&s,ty+1)+1); enumeration = true; }
+            else { return false; }
+            if index != NONE {
+                if index >= c.types.len() || known[index] == 1 { return false; }
+                let at = c.types[index];
+                let good = if enumeration { one_form(&s,at,b"Enum") } else { one_form(&s,at,b"Struct") };
+                if !good { return false; }
+                if known[index] == 0 {
+                    known[index] = 1;
+                    let mut from = if enumeration { fields(&s,at,b"Enum") } else { fields(&s,at,b"Struct") };
+                    // The payload lists of an enum are one level deeper.
+                    if enumeration && from != NONE { from = first(&s,from); }
+                    let part = if from == NONE { NONE } else { first(&s,from) };
+                    if 2*depth == open.len() { cell(&mut open,0); cell(&mut open,0); }
+                    open[2*depth] = index;
+                    open[2*depth+1] = part;
+                    depth += 1;
+                }
+            }
+        }
+        if depth == 0 { return true; }
+        let part = open[2*depth-1];
+        if part == NONE {
+            known[open[2*depth-2]] = 2;
+            depth -= 1;
+            ty = NONE;
+        } else {
+            open[2*depth-1] = next(&s,part);
+            // A field of a struct has a name, and a payload is its type.
+            ty = part;
+            if s[part] == 123 {
+                let named = member(&s,part,b"ty");
+                if named != NONE { ty = named; }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the result and every value behind a mutable reference have only
+/// one possible value.
+pub fn is_singleton(s: &[u8], c: &Core, known: &mut Vec<usize>, i: usize) -> bool uses alloc {
+    if !only_value(&s,&c,&mut known,c.rows[i*ROW+RESULT]) { return false; }
+    let mut locals: Vec<usize> = vec_new();
+    let mut p = first(&s,c.rows[i*ROW+PARAMS]);
+    while p != NONE {
+        if is(&s,member(&s,p,b"mode"),b"RefMut") {
+            if locals.len() == 0 { list(&s,c.rows[i*ROW+LOCALS],&mut locals); }
+            let local = integer(&s,member(&s,p,b"local"));
+            if local >= locals.len() { return false; }
+            if !only_value(&s,&c,&mut known,member(&s,locals[local],b"ty")) { return false; }
+        }
+        p = next(&s,p);
+    }
+    true
+}
+
+/// The equations that a function's contract was checked with by cases.
+/// A pin `model:..` names a definition instead of an equation.
+pub fn equations(s: &[u8], c: &Core, i: usize) -> usize uses alloc {
+    if c.rows[i*ROW+CASES] == NONE { return 0; }
+    let mut pins: Vec<usize> = vec_new();
+    list(&s,c.rows[i*ROW+CASES],&mut pins);
+    pins.len()
+}
+
+pub fn is_model(s: &[u8], c: &Core, i: usize) -> bool uses alloc {
+    if equations(&s,&c,i) != 1 { return false; }
+    same(&s,first(&s,c.rows[i*ROW+CASES])+1,b"model:")
+}

@@ -1,0 +1,109 @@
+// Write the C text of every emission mode for a list of Makoto modules, so
+// that two revisions of the compiler can be compared.
+//   emitted OUT_DIR FILE...
+// Prints one JSON line for each file: the paths it wrote, or the refusals.
+use core_types::put;
+use std::file_args::path_argument;
+
+fn member(line: &mut Vec<u8>, name: &[u8], text: &[u8]) uses alloc {
+    if line.len() > 1 { put(&mut line,b","); }
+    cg_text::quote(&name,&mut line);
+    put(&mut line,b":");
+    cg_text::quote(&text,&mut line);
+}
+
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    out
+}
+
+// A text goes to a file and its path to the line. A refusal goes to the line.
+fn store(line: &mut Vec<u8>, stem: &[u8], mode: &[u8], good: bool, text: &[u8], why: &[u8]) -> bool uses alloc,fs,io {
+    if !good {
+        let said = joined(b"refused: ",&why);
+        member(&mut line,&mode,&said);
+        return true;
+    }
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&stem);
+    put(&mut path,b".");
+    put(&mut path,&mode);
+    put(&mut path,b".c");
+    member(&mut line,&mode,&path);
+    let wrote = host::write_mode(&path,&text,420);
+    if wrote >= 0 { return true; }
+    eprint_bytes(b"emitted: cannot write ");
+    eprint_bytes(&path);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn modes(line: &mut Vec<u8>, stem: &[u8], p: &mut image::Image) -> Option<bool> uses alloc,fs,io {
+    let b = so_emit::back(&mut p)?;
+    let names = b"checked release arm64   library header  ";
+    let mut fine = true;
+    for i in 0usize..5 {
+        if i > 2 && b.modules.len() == 0 { break; }
+        let mut text: Vec<u8> = vec_new();
+        let mut why: Vec<u8> = vec_new();
+        let mut good = false;
+        if i < 3 {
+            let tune = if i == 2 { cg_unit::ARM64 } else { cg_unit::PORTABLE };
+            good = so_emit::program(&p,&b,i > 0,tune,&mut text,&mut why);
+        }
+        else if i == 3 { good = so_emit::library(&p,&b,&mut text,&mut why); }
+        else { good = so_emit::header(&p,&b,&mut text,&mut why); }
+        let mut end = 8*i;
+        while names[end] != 32 { end += 1; }
+        let kept = store(&mut line,&stem,&names[8*i..end],good,&text,&why);
+        if !kept { fine = false; }
+    }
+    Some(fine)
+}
+
+fn one(out: &[u8], path: &[u8]) -> Option<bool> uses alloc,env,fs,io {
+    let source = match std::fs::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    if !std::utf8::valid(&source) { return None; }
+    let name = std::path::file_name(&path)?;
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line,b"{");
+    member(&mut line,b"program",&name);
+    let mut fine = true;
+    let mut found = so_program::from_source(&source)?;
+    if found.good {
+        let folder = joined(&out,b"/");
+        let stem = joined(&folder,&name);
+        fine = modes(&mut line,&stem,&mut found.p)?;
+    } else { member(&mut line,b"refused",&found.why); }
+    put(&mut line,b"}\n");
+    print_bytes(&line);
+    Some(fine)
+}
+
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let out = path_argument(1)?;
+    let mut i = 2usize;
+    let mut status = 0u8;
+    let mut last = [0u8;1];
+    while os_arg(i,&mut last) != -2 {
+        let path = path_argument(i)?;
+        let good = match one(&out,&path) { Some(good) => good, None => {
+            eprint_bytes(b"emitted: cannot read ");
+            eprint_bytes(&path);
+            eprint_bytes(b"\n");
+            false
+        }, };
+        if !good { status = 1; }
+        i += 1;
+    }
+    Some(status)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(status) => status,
+        None => { eprint_bytes(b"usage: emitted OUT_DIR FILE...\n"); 2 },
+    }
+}

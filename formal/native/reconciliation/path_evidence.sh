@@ -34,7 +34,7 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$2" "$work/$1" >&2 || return 1
+    sh "$here/../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$2" "$work/$1" >&2 || return 1
     echo "$work/$1"
 }
 driver=${PATH_CONTROLS:-$(build path_controls "$here/path_controls")}

@@ -1,0 +1,212 @@
+// The static cryptography provider of a Windows program. Its libraries need
+// the SDK of Windows only when they are provisioned. A build reads the files
+// that provider.lock names, for the processor of the host.
+//
+// Interface
+//   measure(d, target, o, list)              the provider of the environment
+//   measure_at(d, root, target, o, list)     one in a directory
+//   stage(d, l, o, stage, list)              copy its files for the linker
+//   headers(o)                               what programs with it include
+//   winsock(o)                               more functions of ws2_32.dll
+//
+// A measurement is one of rc_host with every need, this library, and the
+// member `windows` that rc_windows describes.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::BUILD;
+use rc_base::IO;
+use rc_base::fail;
+use rc_base::is;
+use rc_base::member;
+use src_object::Object;
+
+pub const ID: [u8; 23] = b"windows-static-crypto/1";
+pub const FLAGS: [u8; 25] = b"-DMAKOTO_WINDOWS_CRYPTO=1";
+const VARIABLE: [u8; 21] = b"MAKOTO_WINDOWS_CRYPTO";
+// The sources that the files of a provider were made from.
+const SOURCES: [u8; 67] = b"providers.json bridge.c crypto.c host_crypto.c rt_abi.h tls.c tls.h";
+// The console functions of a program go through the bridge, because the C
+// runtime of the provider has its own.
+const CONSOLE: [u8; 98] = b"exit stdin stdout stderr fwrite fputs fflush fgetc ferror calloc free memcpy memmove memset memcmp";
+const EVERY_NEED: u64 = 15;
+
+fn source(o: &Object, name: &[u8]) -> Vec<u8> uses alloc {
+    if is(&name,b"providers.json") { return rc_archive::file(&o,b"recipe/providers.json"); }
+    if rc_base::ends(&name,b".h") { let staged = fill(b"include/{}",&name,b"",b""); return rc_win_services::text(&o,&staged); }
+    rc_win_services::text(&o,&name)
+}
+
+pub fn headers(o: &Object) -> Vec<u8> uses alloc {
+    let own = rc_win_services::headers(&o);
+    let words = source(&o,b"tls.h");
+    let made = rc_base::text_digest(&words);
+    let text = fill(b"{}\ntls.h {}\n",&own,&made,b"");
+    rc_base::text_digest(&text)
+}
+
+pub fn remap() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..15 {
+        let name = cert_text::word(&CONSOLE,i);
+        if i > 0 { byte(&mut out,32); }
+        let flag = fill(b"-D{}=mk_win_{}",&name,&name,b"");
+        put(&mut out,&flag);
+    }
+    out
+}
+
+// The lock that a provider of a target with these files must have.
+pub fn inventory(d: &Doc, linked: usize, target: usize, o: &Object) -> Vec<u8> uses alloc {
+    let name = rc_target::name_of(target);
+    let mut out = fill(b"makoto.windows-provider.v1\n{}\n",&name,b"",b"");
+    for i in 0usize..7 {
+        let file = cert_text::word(&SOURCES,i);
+        let words = source(&o,&file);
+        let made = rc_base::text_digest(&words);
+        let row = fill(b"{} {}\n",&file,&made,b"");
+        put(&mut out,&row);
+    }
+    let rows = cert_value::members(&d,linked);
+    for i in 0usize..rows.len() {
+        let path = cert_value::key(&d,rows[i]);
+        let made = cert_value::text(&d,rows[i]);
+        let row = fill(b"{} {}\n",&path,&made,b"");
+        put(&mut out,&row);
+    }
+    out
+}
+
+fn is_slash(b: u8) -> bool { b == 47 || b == 92 }
+
+// `C:\...`, or a share or device that starts with two slashes.
+pub fn is_absolute(path: &[u8]) -> bool {
+    if path.len() > 2 && cert_text::is_letter(path[0]) && path[1] == 58 { return is_slash(path[2]); }
+    path.len() > 2 && is_slash(path[0]) && is_slash(path[1]) && !is_slash(path[2])
+}
+
+fn starts_with_machine(data: &[u8], target: usize) -> bool {
+    let machine = if target == rc_target::WINDOWS_ARM64 { rc_pe::ARM64 } else { rc_pe::X86_64 };
+    data.len() > 1 && data[0] as usize == machine%256 && data[1] as usize == machine/256
+}
+
+pub fn measure_at(d: &mut Doc, root: &[u8], target: usize, o: &Object, list: &mut Diagnostics) -> usize uses alloc,fs {
+    let l = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,l,b"location",&root);
+    cert_value::put_table(&mut d,l,b"files");
+    let linked = cert_value::put_table(&mut d,l,b"archives");
+    let names = rc_win_services::provider_files(&o);
+    let mut i = 0usize;
+    while true {
+        let file = cert_text::word(&names,i);
+        if file.len() == 0 { break; }
+        i += 1;
+        let path = fill(b"lib/{}",&file,b"",b"");
+        let full = src_object::below(&root,&path);
+        let missing = fill(b"missing Windows provider input {}",&file,b"",b"");
+        let bytes = rc_base::read(&full,&missing,&mut list);
+        if !bytes.good { return NONE; }
+        if rc_base::ends(&file,b".lib") && !rc_base::starts(&bytes.data,b"!<arch>\n") { fail(&mut list,&BUILD,b"expected a regular Windows COFF archive"); return NONE; }
+        if rc_base::ends(&file,b".obj") && !starts_with_machine(&bytes.data,target) { fail(&mut list,&BUILD,b"Windows provider object targets the wrong machine"); return NONE; }
+        let made = rc_base::text_digest(&bytes.data);
+        cert_value::put_text(&mut d,linked,&path,&made);
+    }
+    let expected = inventory(&d,linked,target,&o);
+    let lock = src_object::below(&root,b"provider.lock");
+    if !rc_win_tools::holds(&lock,&expected) { fail(&mut list,&BUILD,b"Windows provider lock differs from the target, pinned sources or linked files"); return NONE; }
+    let made = rc_base::text_digest(&expected);
+    cert_value::put_text(&mut d,l,b"headers",&made);
+    let h = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,h,b"needs",EVERY_NEED as i64);
+    let libraries = cert_value::put_table(&mut d,h,b"libraries");
+    cert_value::member(&mut d,libraries,&ID,l);
+    cert_value::put_table(&mut d,h,b"units");
+    let own = cert_value::put_table(&mut d,h,b"windows");
+    let services = rc_win_services::headers(&o);
+    let all = headers(&o);
+    cert_value::put_text(&mut d,own,b"services",&services);
+    cert_value::put_text(&mut d,own,b"headers",&all);
+    h
+}
+
+// The provider in the directory with this absolute path. A program links it
+// only on the system it is for.
+pub fn measure_named(d: &mut Doc, named: &[u8], target: usize, o: &Object, list: &mut Diagnostics) -> usize uses alloc,fs {
+    let words = b"set MAKOTO_WINDOWS_CRYPTO to the absolute path of a provisioned native provider";
+    if !is_absolute(&named) || !rc_target::is_windows(target) { fail(&mut list,&rc_base::NO_RUNTIME,&words); return NONE; }
+    let root = match host::canonical(&named) { Ok(path) => path, Err(_) => { fail(&mut list,&rc_base::NO_RUNTIME,&words); return NONE; }, };
+    measure_at(&mut d,&root,target,&o,&mut list)
+}
+
+// The environment names the provider. It is never found by search.
+pub fn measure(d: &mut Doc, target: usize, o: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs {
+    let mut named: Vec<u8> = vec_new();
+    let _given = host::variable(&VARIABLE,&mut named);
+    measure_named(&mut d,&named,target,&o,&mut list)
+}
+
+// Copy the measured files to the names that the linker reads.
+pub fn stage(d: &Doc, l: usize, o: &Object, stage: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let root = member(&d,l,b"location");
+    let linked = find(&d,l,b"archives");
+    let names = rc_win_services::provider_files(&o);
+    let mut i = 0usize;
+    while true {
+        let file = cert_text::word(&names,i);
+        if file.len() == 0 { break; }
+        i += 1;
+        let path = fill(b"lib/{}",&file,b"",b"");
+        let full = src_object::below(&root,&path);
+        let bytes = rc_base::read(&full,b"missing measured Windows provider input",&mut list);
+        if !bytes.good { return false; }
+        let made = rc_base::text_digest(&bytes.data);
+        if !cert_value::text_is(&d,find(&d,linked,&path),&made) { return fail(&mut list,&BUILD,b"Windows provider changed after measurement"); }
+        let to = src_object::below(&stage,&file);
+        if !rc_base::write(&to,&bytes.data,b"could not stage a measured provider input",&mut list) { return false; }
+    }
+    true
+}
+
+fn lower(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..s.len() { byte(&mut out,if s[i] >= 65 && s[i] <= 90 { s[i]+32 } else { s[i] }); }
+    out
+}
+
+fn defines(definition: &[u8], name: &[u8]) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < definition.len() decreases definition.len()-at {
+        let mut end = at;
+        while end < definition.len() && definition[end] != 10 decreases definition.len()-end { end += 1; }
+        let line = rc_base::trimmed(&definition[at..end]);
+        if is(&line,&name) { return true; }
+        at = end+1;
+    }
+    false
+}
+
+// The functions of ws2_32.dll that only the provider imports, in the form
+// of a definition file.
+pub fn winsock(o: &Object) -> Vec<u8> uses alloc {
+    let base = rc_win_services::definition(&o,b"ws2_32");
+    let imports = rc_win_services::text(&o,b"provider-imports.txt");
+    let mut out = cert_text::copy(b"\n");
+    let mut i = 0usize;
+    while true {
+        let row = cert_text::line(&imports,i);
+        if row.len() == 0 { return out; }
+        i += 1;
+        let library = cert_text::word(&row,0);
+        let folded = lower(&library);
+        if !is(&folded,b"ws2_32.dll") || library.len() == row.len() { continue; }
+        let name = cert_text::copy(&row[library.len()+1..row.len()]);
+        if defines(&base,&name) { continue; }
+        let line = fill(b"    {}\n",&name,b"",b"");
+        put(&mut out,&line);
+    }
+    out
+}

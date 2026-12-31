@@ -1,0 +1,316 @@
+use affine::Bounds;
+
+// One hidden byte per vertex. A last-state readout has one nonzero
+// weight at the end of the root history and a unit divisor.
+fn pass(model: &mut [u64], depth: usize) {
+    model[0] = depth as u64;
+    for i in 0usize..depth { model[1+i] = beam::layer(0,1,0); }
+    model[9+depth] = 1;
+    model[11+depth] = 1;
+}
+
+fn chain() -> Option<()> uses alloc {
+    let graphs = [3u64,2,2,0, 0,0,0, 65536,0,131073,0,
+                  3,2,2,36, 36,0,0, 65536,0,131073,0,
+                  3,2,2,255, 255,0,0, 65536,0,131073,0];
+    let models = scalar::fit(&graphs,4)?;
+    assert models.len() >= scalar::WORDS;
+    let last = models.len()-scalar::WORDS;
+    assert models[last] == 2;
+    let held = [3u64,2,2,0, 78,0,0, 65536,0,131073,0];
+    assert scalar::predict(&held,&models[last..models.len()]) == Some(78u8);
+    Some(())
+}
+
+fn distant(distance: usize) -> Option<()> uses alloc {
+    let values = [0u64,13,51,143,255];
+    let mut graphs = [0u64;145];
+    for i in 0usize..values.len() {
+        let at = 29*i;
+        graphs[at] = 9;
+        graphs[at+1] = 8;
+        graphs[at+3] = values[i];
+        graphs[at+4+distance] = values[i];
+        for j in 0usize..8 { graphs[at+13+2*j] = (65537*j+1) as u64; }
+    }
+    let models = scalar::fit(&graphs,8)?;
+    let mut expected = [0u64;20];
+    pass(&mut expected,distance);
+    assert models.len() == scalar::WORDS;
+    for j in 0usize..scalar::WORDS { assert models[j] == expected[j]; }
+    // Nonzero features on both sides distinguish neighboring depths.
+    let held = [42u8,17,24,33,50,11,9,2,13];
+    for j in 0usize..held.len() { graphs[4+j] = held[j] as u64; }
+    assert scalar::predict(&graphs[0..29],&models) == Some(held[distance]);
+    Some(())
+}
+
+#[test]
+fn first_informative_hop() uses alloc {
+    assert chain() == Some(());
+    for distance in 1usize..9 { assert distant(distance) == Some(()); }
+}
+
+fn history() -> Option<()> uses alloc {
+    // A signed target can fall outside the range of any hidden byte.
+    let bounds = Bounds { low: -32768, high: 32767 };
+    let mut graphs = [0u64;176];
+    let mut labels = [0i64;16];
+    for i in 0usize..16 {
+        let x = i as u64;
+        let z = 255/(x+1);
+        let at = 11*i;
+        graphs[at] = 3; graphs[at+1] = 2;
+        labels[i] = (4+2*x+3*z) as i64 - (x*x) as i64;
+        graphs[at+4] = x; graphs[at+5] = x*x; graphs[at+6] = z;
+        graphs[at+7] = 1; graphs[at+9] = 65538;
+    }
+    let models = scalar::fit_bounded(&graphs,&labels,2,bounds)?;
+    assert models.len() >= scalar::WORDS;
+    let at = models.len()-scalar::WORDS;
+    assert models[at] == 2 && models[at+1] == beam::layer(0,1,0) && models[at+2] == models[at+1];
+    let readout = [2u64,u64::MAX,3,4,1];
+    for j in 0usize..5 { assert models[at+9+j] == readout[j]; }
+    let mut held = [3u64,2,0,0, 10,202,3, 1,0,65538,0];
+    // Compare the full function and the readout independently.
+    let middle = [202u8,21,3];
+    let expected = [-169i64,12,30];
+    for j in 0usize..3 {
+        held[5] = middle[j] as u64;
+        let row = [10u8,middle[j],3];
+        assert scalar::predict_bounded(&held,&models[at..models.len()],bounds) == Some(expected[j]);
+        assert affine::readout(&row,&models[at+9..at+14],bounds) == Some(expected[j]);
+        if j == 0 { assert scalar::predict(&held,&models[at..models.len()]) == Some(0u8); }
+    }
+    Some(())
+}
+
+#[test]
+fn signed_weights_on_all_three_root_readings() uses alloc {
+    assert history() == Some(());
+}
+
+fn fitted(g: &[u64]) -> Option<usize> uses alloc {
+    let models = scalar::fit(&g,2)?;
+    Some(models.len())
+}
+
+fn refused(g: &[u64]) -> bool uses alloc {
+    let mut model = [0u64;20];
+    pass(&mut model,1);
+    if scalar::predict(&g,&model) != None { return false; }
+    fitted(&g) == None
+}
+
+#[test]
+fn permutation_and_parallel_edge_limits() uses alloc {
+    let g = [3u64,5,0,0, 2,3,5, 65536,0,65536,0,65537,0,131073,0,2,0];
+    let swapped = [3u64,5,1,0, 5,2,3, 65536,0,2,0,131074,0,131073,0,131073,0];
+    let expected = [5u8,3,7];
+    for i in 0usize..3 {
+        let mut model = [0u64;20];
+        pass(&mut model,i+1);
+        assert scalar::predict(&g,&model) == Some(expected[i]);
+        assert scalar::predict(&swapped,&model) == Some(expected[i]);
+    }
+    let mut loops = [0u64;8199];
+    loops[0] = 1; loops[1] = 4096; loops[4] = 255;
+    let mut model = [0u64;20];
+    pass(&mut model,1);
+    model[1] = beam::layer(2,2,255);
+    assert scalar::predict(&loops[0..8197],&model) == Some(255u8);
+    model[1] = beam::layer(2,-2,255);
+    assert scalar::predict(&loops[0..8197],&model) == Some(0u8);
+    loops[1] = 4097;
+    assert refused(&loops);
+}
+
+#[test]
+fn invalid_graphs_and_readouts() uses alloc {
+    let empty = [0u64;4];
+    let root = [1u64,0,1,0,1];
+    let src = [1u64,1,0,0,1,1,0];
+    let dst = [1u64,1,0,0,1,65536,0];
+    let mut large = [0u64;4101];
+    large[0] = 4097;
+    assert refused(&empty) && refused(&root) && refused(&src) && refused(&dst) && refused(&large);
+    // Each graph carries exactly one label in its header.
+    let mut g = [1u64,0,0,256,8];
+    assert refused(&g) && refused(&g[0..3]);
+    g[3] = 0;
+    let mut model = [0u64;20];
+    pass(&mut model,1);
+    assert scalar::predict(&g,&model) == Some(0u8);
+    assert scalar::predict(&g,&model[0..19]) == None;
+    model[0] = 0;
+    assert scalar::predict(&g,&model) == None;
+    model[0] = 9;
+    assert scalar::predict(&g,&model) == None;
+    model[0] = 1;
+    let invalid = [0x80000000u64,beam::layer(3,1,0),beam::layer(2,2,255)+1,beam::layer(0,0,0)];
+    for i in 0usize..invalid.len() {
+        model[1] = invalid[i];
+        assert scalar::predict(&g,&model) == None;
+    }
+    pass(&mut model,1);
+    model[12] = 0;
+    assert scalar::predict(&g,&model) == None;
+    model[12] = 1;
+    model[9] = i64::MAX as u64;
+    assert scalar::predict(&g,&model) == None;
+}
+
+#[test]
+fn invalid_trace_keeps_the_output_untouched() {
+    let g = [1u64,1,0,0,8,0,0];
+    let mut path = [0u64;9];
+    for i in 0usize..9 { path[i] = beam::layer(0,1,0); }
+    let mut roots = [73u8;10];
+    assert scalar::trace(&g,&path,&mut roots) == None;
+    assert scalar::trace(&g,&path[0..8],&mut roots[0..8]) == None;
+    assert scalar::trace(&g[0..6],&path[0..1],&mut roots) == None;
+    path[7] = u64::MAX;
+    assert scalar::trace(&g,&path[0..8],&mut roots) == None;
+    for i in 0usize..roots.len() { assert roots[i] == 73; }
+}
+
+// A full-graph reference with signed arithmetic and a separate next
+// state. Scan the original edges at each receiver, without packing
+// weights or projecting the graph onto the root's neighborhood.
+fn reference(g: &[u64], own: &[i64], incoming: &[i64], bias: &[i64],
+             roots: &mut [u8], sums: &mut [u64]) {
+    let mut state = [0i64;13];
+    let mut next = [0i64;13];
+    for i in 0usize..13 { state[i] = g[4+i] as i64; }
+    for k in 0usize..9 {
+        roots[k] = state[0] as u8;
+        sums[k] = (state[0]+2*state[1]) as u64;
+        if k == 8 { break; }
+        for i in 0usize..13 {
+            let mut sum = 0i64;
+            for e in 0usize..16 {
+                let edge = g[17+2*e];
+                if edge/65536 == i as u64 { sum += state[(edge%65536) as usize]; }
+            }
+            let x = own[k]*state[i]+incoming[k]*sum+bias[k];
+            next[i] = if x < 0 { 0i64 } else if x > 255 { 255i64 } else { x };
+        }
+        for i in 0usize..13 { state[i] = next[i]; }
+    }
+}
+
+fn projected() -> Option<()> uses alloc {
+    let mut g = [0u64;49];
+    g[0] = 13; g[1] = 16;
+    let nodes = [4u64,18,1,7,41,21,5,233,11,42,90,211,255];
+    for i in 0usize..13 { g[4+i] = nodes[i]; }
+    for i in 0usize..10 { g[17+2*i] = (65537*i+1) as u64; }
+    let extra = [0u64,1,196609,786443,786444,720896];
+    for i in 0usize..6 { g[37+2*i] = extra[i]; }
+    let own = [1i64,-1,0,2,0,0,0,0];
+    let incoming = [1i64,2,1,-1,1,1,1,1];
+    let bias = [-7i64,37,0,18,0,0,0,0];
+    let mut expected = [0u8;9];
+    let mut sums = [0u64;9];
+    reference(&g,&own,&incoming,&bias,&mut expected,&mut sums);
+    let mut path = [0u64;8];
+    for i in 0usize..8 { path[i] = beam::layer(own[i],incoming[i],bias[i]); }
+    let ids = [0usize];
+    for limit in 1usize..9 {
+        // One extra ring supplies the incoming sum for the next trial.
+        let visible = data::neighborhoods(&g,&ids,1,limit+1)?;
+        assert visible[0] == (limit+2) as u64;
+        for depth in 0usize..(limit+1) {
+            let mut roots = [0u8;9];
+            let sum = scalar::trace(&visible,&path[0..depth],&mut roots[0..depth+1])?;
+            assert sum == sums[depth];
+            for k in 0usize..(depth+1) { assert roots[k] == expected[k]; }
+            if depth > 0 {
+                let mut model = [0u64;20];
+                pass(&mut model,depth);
+                for k in 0usize..depth { model[1+k] = path[k]; }
+                assert scalar::predict(&visible,&model) == Some(expected[depth]);
+                assert scalar::predict(&g,&model) == Some(expected[depth]);
+            }
+            if depth > 0 {
+                let mut model = [0u64;20];
+                pass(&mut model,depth);
+                for k in 0usize..depth { model[k+1] = path[k]; }
+                assert scalar::predict(&visible,&model) == Some(expected[depth]);
+                assert scalar::predict(&g,&model) == Some(expected[depth]);
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn every_projected_prefix_matches_full_graph() uses alloc {
+    assert projected() == Some(());
+}
+
+#[test]
+fn linear_seed_count_and_early_binary_paths() {
+    let entries = [0u64;108];
+    for n in 0usize..8 {
+        let mut paths = [u64::MAX;1024];
+        let count = beam::seeds(&entries,0,n,&mut paths);
+        if n >= 4 { assert count <= 2*(n+1); }
+        for i in 0usize..count {
+            for j in 0usize..n { assert beam::valid(paths[8*i+j]); }
+            assert paths[8*i+n] == u64::MAX;
+        }
+        // Through depth four each layer may include the vertex's own
+        // state or omit it. At later depths require the pure pass path.
+        let masks = if n < 4 { 1usize << (n as u32) } else { 1usize };
+        for mask in 0usize..masks {
+            let mut found = false;
+            for i in 0usize..count {
+                let mut same = true;
+                for j in 0usize..n {
+                    let own = ((mask >> (j as u32)) & 1) as i64;
+                    if paths[8*i+j] != beam::layer(own,1,0) { same = false; break; }
+                }
+                if same { found = true; break; }
+            }
+            assert found;
+        }
+    }
+}
+
+fn size(graphs: &[u64], labels: &[i64], bounds: Bounds) -> Option<usize> uses alloc {
+    let models = scalar::fit_bounded(&graphs,&labels,1,bounds)?;
+    Some(models.len())
+}
+
+#[test]
+fn wide_labels_must_match_the_graphs_and_the_declared_domain() uses alloc {
+    let g = [2u64,1,1,0, 7,1, 65536,0];
+    let labels = [-1i64,256];
+    let bounds = Bounds { low: -10, high: 10 };
+    assert size(&g,&labels[0..0],bounds) == None;
+    assert size(&g,&labels,bounds) == None;
+    assert size(&g,&labels[1..2],bounds) == None;
+    let reversed = Bounds { low: 2, high: -1 };
+    let low = Bounds { low: -2147483649, high: 0 };
+    let high = Bounds { low: -1, high: 4294967296 };
+    assert size(&g,&labels[0..1],reversed) == None;
+    assert size(&g,&labels[0..1],low) == None && size(&g,&labels[0..1],high) == None;
+}
+
+fn extremes() -> Option<()> uses alloc {
+    let g = [2u64,1,1,0, 0,0,65536,0, 2,1,1,0, 1,0,65536,0];
+    let bounds = Bounds { low: -2147483648, high: 4294967295 };
+    let labels = [bounds.low,bounds.high];
+    let models = scalar::fit_bounded(&g,&labels,1,bounds)?;
+    assert models.len() == scalar::WORDS;
+    for i in 0usize..2 {
+        assert scalar::predict_bounded(&g[8*i..8*i+8],&models,bounds) == Some(labels[i]);
+    }
+    Some(())
+}
+
+#[test]
+fn one_edge_can_span_the_full_supported_range() uses alloc {
+    assert extremes() == Some(());
+}

@@ -1,0 +1,463 @@
+; The active packed table has a globals-only prefix. Every write
+; records the actual byte slice of the row. Deeper writes can be
+; arbitrarily interleaved at or above the current length. This models
+; both a fresh append and restoration after parsing a nested binder.
+(type PzGlobal (-> ByteStream BiI BiI MsWord Prop PlCell))
+(type PzBind (-> ByteStream BiI BiI PlCell))
+(type PzHistory (-> PlTable BiI PlStack MdNames PaCtx Prop))
+(def PzDeclare (-> PzGlobal PzHistory Prop)
+  (fn decl PzGlobal R PzHistory
+    (Pi A PlTable u BiI T PlStack N MdNames s ByteStream a BiI b BiI m MdName x MsWord role Prop
+      (let c (decl s a b x role)
+        (-> (R A u T N PaEmpty) (BiNat a) (BnSlice s a b m)
+            (R (PlWrite A u c) (BiS u) (c T) (MdNew N m x role) PaEmpty))))))
+(def PzPush (-> PzBind PzHistory Prop)
+  (fn bind PzBind R PzHistory
+    (Pi A PlTable u BiI T PlStack N MdNames L PaCtx s ByteStream a BiI b BiI m MdName
+      (let c (bind s a b)
+        (-> (R A u T N L) (BiNat a) (BnSlice s a b m)
+            (R (PlWrite A u c) (BiS u) (c T) N (PaPush L m)))))))
+(def PzStale (-> PzHistory Prop)
+  (fn R PzHistory (Pi A PlTable u BiI T PlStack N MdNames L PaCtx B PlTable
+    (-> (R A u T N L) (PlUpdates u A B) (R B u T N L)))))
+(def PzPacked (-> PzGlobal PzBind PzHistory)
+  (fn decl PzGlobal bind PzBind A PlTable u BiI T PlStack N MdNames L PaCtx
+    (Pi R PzHistory (-> (Pi B PlTable (R B BiZ PlEmpty MdEmpty PaEmpty))
+          (PzDeclare decl R) (PzPush bind R) (PzStale R) (R A u T N L)))))
+(def PzDepths (-> PaCtx Prop)
+  (fn L PaCtx (Pi n MdName i BiI (-> (L n i) (BiNat i)))))
+(thm PzNone (PzDepths PaEmpty)
+  (fn n MdName i BiI impossible False (impossible (BiNat i))))
+(thm PzSuccessor
+  (Pi L PaCtx m MdName (-> (PzDepths L) (PzDepths (PaPush L m))))
+  (fn L PaCtx m MdName prev (PzDepths L) n MdName i BiI lookup (PaPush L m n i)
+    (let E (MnEq m n) (let F (PlOlder L n i)
+      (lookup (BiNat i)
+        (fn at (And E (BiEq BiZ i))
+          (right E (BiEq BiZ i) at BiNat (BiSelf BiZ)))
+        (fn before (And (Not E) F)
+          (right (Not E) F before (BiNat i)
+            (fn j BiI found (L n j) eq (BiEq (BiS j) i)
+              (eq BiNat (BiNext BiZ j (prev n j found)))))))))))
+(def PzView PzHistory
+  (fn A PlTable u BiI T PlStack N MdNames L PaCtx
+    (And (PlRows A u T) (And (PlGood T N L) (PzDepths L)))))
+(def PzReady (-> PzGlobal PzBind Prop)
+  (fn decl PzGlobal bind PzBind
+    (Pi A PlTable u BiI T PlStack N MdNames L PaCtx
+      (-> (PzPacked decl bind A u T N L) (PzView A u T N L)))))
+(thm PzSmallReady
+  (-> BiInj BiSep BiKeys (PzReady PlSmallGlobal PlSmallBind))
+  (fn inj BiInj sep BiSep keys BiKeys A PlTable u BiI T PlStack N MdNames L PaCtx
+      history (PzPacked PlSmallGlobal PlSmallBind A u T N L)
+    (history PzView
+      (fn B PlTable
+        (pair (PlRows B BiZ PlEmpty) (And (PlGood PlEmpty MdEmpty PaEmpty) (PzDepths PaEmpty))
+          (PlRowsStart B)
+          (pair (PlGood PlEmpty MdEmpty PaEmpty) (PzDepths PaEmpty) PlStart PzNone)))
+      (fn B PlTable i BiI S PlStack M MdNames s ByteStream a BiI b BiI m MdName x MsWord role Prop
+          prev (PzView B i S M PaEmpty) nat (BiNat a) slice (BnSlice s a b m)
+        (let c (PlSmallGlobal s a b x role)
+        (let G (PlGood S M PaEmpty) (let H (PlGood (c S) (MdNew M m x role) PaEmpty)
+        (let D (PzDepths PaEmpty)
+          (pair (PlRows (PlWrite B i c) (BiS i) (c S)) (And H D)
+            (PlInstall inj sep B i S c (left (PlRows B i S) (And G D) prev))
+            (pair H D (PlSmallDeclare inj sep keys S M s a b m x role
+              (left G D (right (PlRows B i S) (And G D) prev)) nat slice) PzNone)))))))
+      (fn B PlTable i BiI S PlStack M MdNames K PaCtx s ByteStream a BiI b BiI m MdName
+          prev (PzView B i S M K) nat (BiNat a) slice (BnSlice s a b m)
+        (let c (PlSmallBind s a b)
+        (let G (PlGood S M K) (let H (PlGood (c S) M (PaPush K m))
+        (let D (PzDepths K) (let E (PzDepths (PaPush K m))
+        (let old (right (PlRows B i S) (And G D) prev)
+          (pair (PlRows (PlWrite B i c) (BiS i) (c S)) (And H E)
+            (PlInstall inj sep B i S c (left (PlRows B i S) (And G D) prev))
+            (pair H E (PlSmallPush inj sep keys S M K s a b m (left G D old) nat slice)
+              (PzSuccessor K m (right G D old)))))))))))
+      (fn B PlTable i BiI S PlStack M MdNames K PaCtx C PlTable
+          prev (PzView B i S M K) updates (PlUpdates i B C)
+        (let rest (And (PlGood S M K) (PzDepths K))
+          (prev (PzView C i S M K) (fn rows (PlRows B i S) old rest
+            (pair (PlRows C i S) rest
+              (PlPreserve B C i S rows
+                (PlNested inj sep i B C (PlRowsNat B i S rows) updates))
+              old))))))))
+(thm PzJointReady
+  (-> BiInj BiSep BiKeys (PzReady PlJointGlobal PlJointBind))
+  PzSmallReady)
+
+; Name IDs and de Bruijn indices are data, never child handles.
+; All three unused projections of such keys point at zero.
+(def PzInert (-> McKey Prop)
+  (fn k McKey (Pi p Prop (-> (-> (McWordEq (McL k) McZero)
+    (McWordEq (McR k) McZero) (McWordEq (McB k) McZero) p) p))))
+(def PzBuild (-> McKey KT) (fn k McKey (McBuild k KTop KTop KTop)))
+(def PzExact (-> McKey MfResult) (fn k McKey x KT (McSame x (PzBuild k))))
+(thm PzOld
+  (Pi k McKey s MsState (-> (PzInert k) (McLive s McZero) (McOlder s k)))
+  (fn k McKey s MsState inert (PzInert k) zero (McLive s McZero)
+    (inert (McOlder s k)
+      (fn l (McWordEq (McL k) McZero) r (McWordEq (McR k) McZero) b (McWordEq (McB k) McZero)
+        (pair (McLive s (McL k)) (And (McLive s (McR k)) (McLive s (McB k)))
+          (McBack (McL k) McZero l (McLive s) zero)
+          (pair (McLive s (McR k)) (McLive s (McB k))
+            (McBack (McR k) McZero r (McLive s) zero)
+            (McBack (McB k) McZero b (McLive s) zero)))))))
+(thm PzDecoded
+  (Pi d MsDecode s MsState z MsWord k McKey
+    (-> (McDecode d s) (RwHit s z k) (PzInert k) (PzExact k (d s z))))
+  (fn d MsDecode s MsState z MsWord k McKey
+      read (McDecode d s) hit (RwHit s z k) inert (PzInert k)
+    (let zero (left (McSame (d s McZero) KTop)
+          (Pi x MsWord (-> (McLive s x) (McSame (d s x) (McView d s (McRow s x))))) read)
+    (let edge (fn x MsWord eq (McWordEq x McZero)
+          (McBack x McZero eq (fn y MsWord (McSame (d s y) KTop)) zero))
+    (let live (left (McLive s z) (RwEqual (McRow s z) k) hit)
+    (let key (right (McLive s z) (RwEqual (McRow s z) k) hit)
+      (inert (PzExact k (d s z))
+        (fn l (McWordEq (McL k) McZero) r (McWordEq (McR k) McZero) b (McWordEq (McB k) McZero)
+            P MfResult val (P (d s z))
+          (edge (McB k) b (fn x KT (P (McBuild k KTop KTop x)))
+            (edge (McR k) r (fn x KT (P (McBuild k KTop x (d s (McB k)))))
+              (edge (McL k) l (fn x KT (P (McBuild k x (d s (McR k)) (d s (McB k)))))
+                (key (fn j McKey (P (McView d s j))) (McUnfold d s z read live P val)))))))))))))
+(thm PzReturn
+  (Pi d MsDecode s MsState z MsWord t MsState k McKey
+    (-> (PnReach d s) (McPrefix s t) (McDecode d t) (RwHit t z k) (PzInert k)
+        (PaDone d s z t (PzExact k))))
+  (fn d MsDecode s MsState z MsWord t MsState k McKey
+      pre (PnReach d s) grow (McPrefix s t) read (McDecode d t)
+      hit (RwHit t z k) inert (PzInert k)
+    (let keep (right (McDecode d s) (McStable d s) (PnStable d s pre) t grow read)
+      (pair (PaExt d s t) (And (McLive t z) (PzExact k (d t z)))
+        (fn x MsWord live (McLive s x)
+          (pair (McLive t x) (McSame (d t x) (d s x))
+            (McKeep s t grow x live) (keep x live)))
+        (pair (McLive t z) (PzExact k (d t z))
+          (left (McLive t z) (RwEqual (McRow t z) k) hit)
+          (PzDecoded d t z k read hit inert))))))
+(def PzKey (-> RwKey RwAddr BiI MsWord McKey)
+  (fn key RwKey word RwAddr tag BiI payload MsWord
+    (key (word tag) payload McZero McZero)))
+(def PzLeaf (-> MsDecode RwKey RwAddr PaNode Prop)
+  (fn d MsDecode key RwKey word RwAddr node PaNode
+    (Pi tag BiI x MsWord s MsState z MsWord t MsState
+      (let k (PzKey key word tag x)
+        (-> (PzInert k) (node tag x McZero s z t) (PaDone d s z t (PzExact k)))))))
+
+(thm PzArena
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+    (-> (RwZero flag) (PzLeaf d key word (PnArena d m key flag word)))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      zero (RwZero flag) i BiI x MsWord s MsState z MsWord t MsState
+      inert (PzInert (PzKey key word i x)) run (PnArena d m key flag word i x McZero s z t)
+    (let k (word i) (let term (PzKey key word i x)
+    (let result (fn a MsWord u MsState (PaDone d s a u (PzExact term)))
+      (run (result z t)
+        (fn reach (PnReach d s) reserved (McLive s McZero)
+            pre (RwView m (RwCompact key) s) links (RwLinks m Rw7 s)
+            call (Pi P PnOut (-> (PnSmallHit m s k x McZero P)
+                        (PnSmallNew d m key flag s k x McZero P) (P z t)))
+          (call result
+            (fn first MsWord a MsWord ptr (RwPointer s first)
+                seek (RwSeek (m s) Rw7 (RwGateAt RwSGate k x McZero McZero) first a)
+              (PzReturn d s a s term reach (PnIdentity s)
+                (left (McDecode d s) (McStable d s) (PnStable d s reach))
+                (RwNodeHit m key s k x McZero first a pre links ptr seek) inert))
+            (fn u MsState addr RwAddr n BiI l MsWord f MsWord p MsWord
+                size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+                end (RwLayout u addr (BiS n)) post (RwView m (RwCompact key) u)
+                before (RwMemos m Rw5 Rw6 flag s) after (RwMemos m Rw5 Rw6 flag u)
+                ptr (RwPointer s p) write (RwWrite m s u (addr n)
+                  (RwSStore k x McZero McZero l f p McZero McZero McZero)) read (McDecode d u)
+              (let a (addr n)
+                (RwNodeNew inj sep m key flag s u addr n k x McZero l f p McZero McZero McZero
+                  size safe start end pre post before after zero links ptr write
+                  (PzOld term s inert reserved) (result a u)
+                  (fn fresh (McFresh s u a) hit (RwHit u a term) blank (RwBlank u a)
+                      edit (McEdit s u McNone) next (RwLinks m Rw7 u) pointer (RwPointer u a)
+                    (PzReturn d s a u term reach
+                      (McOld s u (McAllocate s u a fresh)) read hit inert)))))))))))))
+(thm PzGraph
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr
+    (PzLeaf d key word (PnGraph d m key word))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr
+      i BiI x MsWord s MsState z MsWord t MsState
+      inert (PzInert (PzKey key word i x)) run (PnGraph d m key word i x McZero s z t)
+    (let term (PzKey key word i x) (let row (PnGraphRow (word i) x McZero)
+    (let result (fn a MsWord u MsState (PaDone d s a u (PzExact term)))
+      (run result
+        (fn addr RwAddr n BiI u MsState reach (PnReach d s) reserved (McLive s McZero)
+            size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+            end (RwLayout u addr (BiS n)) pre (RwView m (RwArchive key) s)
+            post (RwView m (RwArchive key) u)
+            write (RwWrite m s u (addr n) row) read (McDecode d u)
+          (let a (addr n)
+          (let grow (RwLength inj sep s u addr n size safe start end)
+          (let fresh (RwNew m (RwArchive key) s u a row grow pre post write
+                         (PzOld term s inert reserved))
+            (grow (result a u)
+              (fn keep (Pi j MsWord (-> (McLive s j) (McLive u j))) unused (Not (McLive s a))
+                  live (McLive u a) range (Pi j MsWord (-> (McLive u j) (Or (McLive s j) (McWordEq a j))))
+                (PzReturn d s a u term reach
+                  (McOld s u (McAllocate s u a fresh)) read
+                  (pair (McLive u a) (RwEqual (McRow u a) term) live
+                    (RwKeyStore m (RwArchive key) u a row post live
+                      (RwWritten m s u a row write))) inert)))))))))))))
+
+; Both BOUND and VAR use tag 2. Their unused operand is zero.
+; Derive BqIndex by induction, from the equations of the index
+; decoder, without assuming an interpretation of successful lookup.
+(def PzIndexKey (-> RwKey RwAddr BiI McKey)
+  (fn key RwKey word RwAddr i BiI (PzKey key word Pk2 (word i))))
+(def PzIndices (-> RwKey RwAddr Prop)
+  (fn key RwKey word RwAddr
+    (let K (PzIndexKey key word)
+      (And (Pi i BiI (-> (BiNat i) (PzInert (K i))))
+        (And (McSame (PzBuild (K BiZ)) KTop)
+          (Pi i BiI (-> (BiNat i) (McSame (PzBuild (K (BiS i))) (KUp (PzBuild (K i)))))))))))
+(thm PzIndex
+  (Pi key RwKey word RwAddr (-> (PzIndices key word)
+    (Pi i BiI (-> (BiNat i)
+      (And (PzInert (PzIndexKey key word i)) (BqIndex i (PzBuild (PzIndexKey key word i))))))))
+  (fn key RwKey word RwAddr indices (PzIndices key word) i BiI nat (BiNat i)
+    (let K (PzIndexKey key word) (let A (fn j BiI (PzBuild (K j)))
+    (let P (fn j BiI (BqIndex j (A j)))
+    (let goal (And (PzInert (K i)) (P i))
+    (let Z (McSame (A BiZ) KTop)
+    (let S (Pi j BiI (-> (BiNat j) (McSame (A (BiS j)) (KUp (A j)))))
+      (indices goal
+        (fn inert (Pi j BiI (-> (BiNat j) (PzInert (K j)))) eq (And Z S)
+          (pair (PzInert (K i)) (P i) (inert i nat)
+            (right (BiNat i) (P i)
+              (nat (fn j BiI (And (BiNat j) (P j)))
+                (pair (BiNat BiZ) (P BiZ) (BiSelf BiZ)
+                  (McReverse (A BiZ) KTop (left Z S eq) (BqIndex BiZ) BqZero))
+                (fn j BiI prev (And (BiNat j) (P j))
+                  (let nj (left (BiNat j) (P j) prev)
+                    (pair (BiNat (BiS j)) (P (BiS j)) (BiNext BiZ j nj)
+                      (McReverse (A (BiS j)) (KUp (A j)) (right Z S eq j nj)
+                        (BqIndex (BiS j)) (BqSuc j (A j) (right (BiNat j) (P j) prev)))))))))))))))))))
+(type PzLocalCall (-> BiI MsState MsWord MsState Prop))
+(type PzOuterCall (-> MsWord MsState MsWord MsState Prop))
+(def PzBound (-> PaNode RwAddr PzLocalCall)
+  (fn node PaNode word RwAddr i BiI (node Pk2 (word i) McZero)))
+(def PzLocalOk (-> MsDecode PzLocalCall Prop)
+  (fn d MsDecode local PzLocalCall
+    (Pi i BiI s MsState x MsWord t MsState
+      (-> (BiNat i) (local i s x t) (PaDone d s x t (BqIndex i))))))
+(thm PzBoundOk
+  (Pi d MsDecode key RwKey word RwAddr node PaNode
+    (-> (PzLeaf d key word node) (PzIndices key word)
+        (PzLocalOk d (PzBound node word))))
+  (fn d MsDecode key RwKey word RwAddr node PaNode leaf (PzLeaf d key word node)
+      indices (PzIndices key word) i BiI s MsState x MsWord t MsState
+      nat (BiNat i) run (PzBound node word i s x t)
+    (let k (PzIndexKey key word i)
+      (PzIndex key word indices i nat (PaDone d s x t (BqIndex i))
+        (fn inert (PzInert k) index (BqIndex i (PzBuild k))
+          (PaMap d s x t (PzExact k) (BqIndex i) (leaf Pk2 (word i) s x t inert run)
+            (fn e KT h (PzExact k e)
+              (McReverse e (PzBuild k) h (BqIndex i) index))))))))
+(def PzOuterOk (-> MsDecode PzOuterCall MjMap Prop)
+  (fn d MsDecode outer PzOuterCall map MjMap
+    (Pi id MsWord s MsState x MsWord t MsState
+      (-> (outer id s x t) (PaDone d s x t (fn e KT (McSame e (map id))))))))
+; A small-kernel hit returns the existing live handle. Its meaning
+; was fixed at the end of the global prefix. Allocation since then
+; preserves that meaning through McPrefix and the decoder equations.
+(def PzReuse (-> MsDecode MsState PzOuterCall)
+  (fn d MsDecode base MsState id MsWord s MsState x MsWord t MsState
+    (Pi P PnOut (-> (-> (McLive base id) (McPrefix base s) (McDecode d s) (P id s))
+        (P x t)))))
+(thm PzReuseOk
+  (Pi d MsDecode base MsState
+    (-> (PnReach d base) (PzOuterOk d (PzReuse d base) (d base))))
+  (fn d MsDecode base MsState start (PnReach d base) id MsWord s MsState x MsWord t MsState
+      run (PzReuse d base id s x t)
+    (let result (fn e KT (McSame e (d base id)))
+      (run (fn z MsWord u MsState (PaDone d s z u result))
+        (fn live (McLive base id) keep (McPrefix base s) read (McDecode d s)
+          (pair (PaExt d s s) (And (McLive s id) (result (d s id))) (PaSelf d s)
+            (pair (McLive s id) (result (d s id))
+              (McKeep base s keep id live)
+              (right (McDecode d base) (McStable d base) (PnStable d base start)
+                s keep read id live))))))))
+; Joint lookup emits CST(name,0). Give each graph name the meaning
+; of exactly that constructor, independently of the spelling table.
+(def PzCst (-> PaNode PzOuterCall)
+  (fn node PaNode id MsWord (node Pk3 id McZero)))
+(def PzGlobalMap (-> RwKey RwAddr MjMap)
+  (fn key RwKey word RwAddr id MsWord (PzBuild (PzKey key word Pk3 id))))
+(thm PzCstOk
+  (Pi d MsDecode key RwKey word RwAddr node PaNode
+    (-> (PzLeaf d key word node) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PzOuterOk d (PzCst node) (PzGlobalMap key word))))
+  (fn d MsDecode key RwKey word RwAddr node PaNode leaf (PzLeaf d key word node)
+      inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      id MsWord s MsState x MsWord t MsState
+    (leaf Pk3 id s x t (inert id))))
+
+; Record both the selected global row and its term. Neither the
+; spelling nor the global address may be changed by the resolver.
+(def PzGlobals (-> MdNames MjMap PkGlobals)
+  (fn N MdNames map MjMap n MdName e KT
+    (Pi p Prop (-> (Pi id MsWord a Prop b Prop
+      (-> (N n id a b) (McSame e (map id)) p)) p))))
+(def PzScan (-> PzGlobal PzBind MdNames PzLocalCall PzOuterCall PaRead)
+  (fn decl PzGlobal bind PzBind N MdNames local PzLocalCall outer PzOuterCall
+      L PaCtx n MdName s MsState x MsWord t MsState
+    (Pi p Prop (-> (Pi A PlTable u BiI T PlStack text ByteStream i BiI j BiI
+      (-> (PzPacked decl bind A u T N L) (BiNat i) (BnSlice text i j n)
+        (Pi goal Prop
+          (-> (Pi index BiI (-> (PlLocal T text i j index) (local index s x t) goal))
+              (Pi id MsWord a Prop b Prop
+                (-> (PlGlobal T text i j id a b MdTrue) (outer id s x t) goal))
+              goal)) p)) p))))
+(thm PzResolve
+  (Pi decl PzGlobal bind PzBind N MdNames d MsDecode local PzLocalCall outer PzOuterCall map MjMap
+    (-> (PzReady decl bind) (PzLocalOk d local) (PzOuterOk d outer map)
+      (PaLeafOk d (PzScan decl bind N local outer) (PkLookup (PzGlobals N map)))))
+  (fn decl PzGlobal bind PzBind N MdNames d MsDecode local PzLocalCall outer PzOuterCall map MjMap
+      ready (PzReady decl bind) nearest (PzLocalOk d local) reuse (PzOuterOk d outer map)
+      L PaCtx n MdName s MsState x MsWord t MsState
+      call (PzScan decl bind N local outer L n s x t)
+    (let names (PzGlobals N map)
+    (let Q (PkLookup names L n) (let result (PaDone d s x t Q)
+      (call result
+        (fn A PlTable u BiI T PlStack text ByteStream i BiI j BiI
+            packed (PzPacked decl bind A u T N L) nat (BiNat i) query (BnSlice text i j n)
+            choice (Pi goal Prop
+              (-> (Pi index BiI (-> (PlLocal T text i j index) (local index s x t) goal))
+                  (Pi id MsWord a Prop b Prop
+                    (-> (PlGlobal T text i j id a b MdTrue) (outer id s x t) goal))
+                  goal))
+          (let G (PlGood T N L) (let D (PzDepths L)
+          (let spec (right (PlRows A u T) (And G D) (ready A u T N L packed))
+          (let good (left G D spec)
+            (choice result
+              (fn index BiI hit (PlLocal T text i j index) read (local index s x t)
+                (let found (PlNearest T N L text i j n index good nat query hit)
+                  (PaMap d s x t (BqIndex index) Q
+                    (nearest index s x t (right G D spec n index found) read)
+                    (fn e KT term (BqIndex index e)
+                      (inl (PkLocal L n e) (And (PlAbsent L n) (names n e))
+                        (fn p Prop use (Pi k BiI (-> (L n k) (BqIndex k e) p))
+                          (use index found term)))))))
+              (fn id MsWord a Prop b Prop hit (PlGlobal T text i j id a b MdTrue)
+                  read (outer id s x t)
+                (let scan (MnScan N n id a b MdTrue)
+                (let global (PlFallback T N L text i j n id a b MdTrue good nat query hit)
+                (let member (MnHit N n id a b (right (PlAbsent L n) scan global))
+                  (PaMap d s x t (fn e KT (McSame e (map id))) Q (reuse id s x t read)
+                    (fn e KT same (McSame e (map id))
+                      (inr (PkLocal L n e) (And (PlAbsent L n) (names n e))
+                        (pair (PlAbsent L n) (names n e) (left (PlAbsent L n) scan global)
+                          (fn p Prop use (Pi y MsWord r Prop bit Prop
+                              (-> (N n y r bit) (McSame e (map y)) p))
+                            (use id a b member same))))))))))))))))))))))
+
+(def PzSmall (-> MsDecode RwMemory RwKey RwFlag RwAddr MsState MdNames PaRead)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState N MdNames
+    (PzScan PlSmallGlobal PlSmallBind N
+      (PzBound (PnArena d m key flag word) word) (PzReuse d base))))
+(def PzJoint (-> MsDecode RwMemory RwKey RwAddr MdNames PaRead)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+    (let node (PnGraph d m key word)
+      (PzScan PlJointGlobal PlJointBind N (PzBound node word) (PzCst node)))))
+(thm PzSmallOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames
+    (-> (RwZero flag) (PzIndices key word) (PnReach d base)
+        (PaLeafOk d (PzSmall d m key flag word base N) (PkLookup (PzGlobals N (d base)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames zero (RwZero flag) indices (PzIndices key word) start (PnReach d base)
+    (let node (PnArena d m key flag word)
+      (PzResolve PlSmallGlobal PlSmallBind N d (PzBound node word) (PzReuse d base) (d base)
+        (PzSmallReady inj sep keys)
+        (PzBoundOk d key word node (PzArena inj sep d m key flag word zero) indices)
+        (PzReuseOk d base start)))))
+(thm PzJointOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+    (-> (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PaLeafOk d (PzJoint d m key word N) (PkLookup (PzGlobals N (PzGlobalMap key word)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+    (let node (PnGraph d m key word)
+    (let leaf (PzGraph inj sep d m key word)
+      (PzResolve PlJointGlobal PlJointBind N d (PzBound node word) (PzCst node)
+        (PzGlobalMap key word) (PzJointReady inj sep keys)
+        (PzBoundOk d key word node leaf indices) (PzCstOk d key word node leaf inert))))))
+
+; Fixed spellings also go through node. Supply an interpretation
+; of their raw keys, independently of the parser and the memory trace.
+; The compact payload projection is the word encoding. For joint
+; sorts it is the reader's sorts vector, indexed by the selected level.
+(def PzDictionary (-> RwKey RwAddr RwAddr PkTable PkCodes Prop)
+  (fn key RwKey word RwAddr payload RwAddr table PkTable codes PkCodes
+    (Pi n MdName tag BiI a BiI
+      (let k (PzKey key word tag (payload a))
+        (-> (table n tag a) (And (PzInert k) (codes tag a (PzBuild k))))))))
+(def PzEmit (-> PaNode RwAddr PkTable PkEmit)
+  (fn node PaNode payload RwAddr table PkTable tag BiI a BiI s MsState x MsWord t MsState
+    (And (Pi p Prop (-> (Pi n MdName (-> (table n tag a) p)) p))
+         (node tag (payload a) McZero s x t))))
+(thm PzFixed
+  (Pi d MsDecode key RwKey word RwAddr node PaNode payload RwAddr table PkTable codes PkCodes
+    (-> (PzLeaf d key word node) (PzDictionary key word payload table codes)
+        (PkEmitOk d (PzEmit node payload table) codes)))
+  (fn d MsDecode key RwKey word RwAddr node PaNode payload RwAddr table PkTable codes PkCodes
+      leaf (PzLeaf d key word node) dictionary (PzDictionary key word payload table codes)
+      tag BiI a BiI s MsState x MsWord t MsState call (PzEmit node payload table tag a s x t)
+    (let k (PzKey key word tag (payload a))
+    (let result (PaDone d s x t (codes tag a))
+      (call result (fn known (Pi p Prop (-> (Pi n MdName (-> (table n tag a) p)) p))
+          run (node tag (payload a) McZero s x t)
+        (known result (fn n MdName row (table n tag a)
+          (dictionary n tag a row result
+            (fn inert (PzInert k) spec (codes tag a (PzBuild k))
+              (PaMap d s x t (PzExact k) (codes tag a)
+                (leaf tag (payload a) s x t inert run)
+                (fn e KT eq (PzExact k e) (McReverse e (PzBuild k) eq (codes tag a) spec)))))))))))))
+(thm PzSmallAtoms
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames U V num PaRead numbers PkGlobals
+    (-> (RwZero flag) (PzIndices key word) (PnReach d base)
+        (PzDictionary key word word PkSmallFixed (PkCodesAt U))
+        (PaLeafOk d num (PkUnbound numbers))
+        (PaLeafOk d
+          (PkSmallRead (PzEmit (PnArena d m key flag word) word PkSmallFixed)
+            num (PzSmall d m key flag word base N))
+          (PkSmallLeaf U numbers (PzGlobals N (d base)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames U V num PaRead numbers PkGlobals
+      zero (RwZero flag) indices (PzIndices key word) start (PnReach d base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt U))
+      digits (PaLeafOk d num (PkUnbound numbers))
+    (let node (PnArena d m key flag word)
+      (PkSmallOk d U (PzEmit node word PkSmallFixed) num (PzSmall d m key flag word base N)
+        numbers (PzGlobals N (d base))
+        (PzFixed d key word node word PkSmallFixed (PkCodesAt U)
+          (PzArena inj sep d m key flag word zero) dictionary)
+        digits (PzSmallOk inj sep keys d m key flag word base N zero indices start)))))
+(thm PzJointAtoms
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr ext PaRead num PaRead paths PkGlobals numbers PkGlobals
+    (-> (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PzDictionary key word sorts PkJointFixed PkSortCodes)
+        (PaLeafOk d ext (PkUnbound paths)) (PaLeafOk d num (PkUnbound numbers))
+        (PaLeafOk d
+          (PkJointRead (PzEmit (PnGraph d m key word) sorts PkJointFixed)
+            ext num (PzJoint d m key word N))
+          (PkJointLeaf paths numbers (PzGlobals N (PzGlobalMap key word)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr ext PaRead num PaRead paths PkGlobals numbers PkGlobals
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PaLeafOk d ext (PkUnbound paths)) digits (PaLeafOk d num (PkUnbound numbers))
+    (let node (PnGraph d m key word)
+      (PkJointOk d (PzEmit node sorts PkJointFixed) ext num (PzJoint d m key word N)
+        paths numbers (PzGlobals N (PzGlobalMap key word))
+        (PzFixed d key word node sorts PkJointFixed PkSortCodes
+          (PzGraph inj sep d m key word) dictionary)
+        path digits (PzJointOk inj sep keys d m key word N indices inert)))))

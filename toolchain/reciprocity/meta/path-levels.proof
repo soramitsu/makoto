@@ -1,0 +1,300 @@
+; Joint external arguments. The operational state contains the current
+; cursor, physical pool length and actual array. Both the guard and the
+; final arity use subtraction from first, represented as first + n = k.
+(def PuTwo PdUnary (fn x BiI (BiS (BiS x))))
+(type PuState (-> BiI BiI RwAddr Prop))
+(def PuWrite (-> RwAddr BiI MsWord RwAddr Prop)
+  (fn old RwAddr k BiI v MsWord next RwAddr
+    (And (McWordEq (next k) v)
+         (Pi i BiI (-> (BiLt i k) (McWordEq (next i) (old i)))))))
+(def PuStep (-> ByteStream BiI RwAddr BiI PuState Prop)
+  (fn s ByteStream end BiI sorts RwAddr first BiI P PuState
+    (Pi j BiI k BiI old RwAddr n BiI d BiI next RwAddr
+      (-> (P j k old) (BiLt j end) (BiNe (BiS j) end)
+          (BiLe PxMin (s (BiS j))) (BiLe (s (BiS j)) PxMax)
+          (PdPlus first n k) (BiLt n PxLimit) (PdPlus PxBase d (s (BiS j)))
+          (PuWrite old k (sorts d) next)
+          (-> (BiLt (PuTwo j) end) (BiEq (s (PuTwo j)) PxNext))
+          (P (PuTwo j) (BiS k) next)))))
+(def PuLoop (-> ByteStream BiI BiI RwAddr RwAddr BiI BiI Prop)
+  (fn s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+    (Pi P PuState (-> (Pi old RwAddr (P at first old)) (PuStep s end sorts first P)
+      (Pi g Prop (-> (Pi j BiI k BiI
+        (-> (P j k pool) (Not (BiLt j end)) (PdPlus first count k) g)) g))))))
+
+; Invert a Peano addition. This also proves uniqueness of the value
+; read as levels.len() - first, without an arithmetic oracle.
+(thm PuPeel
+  (Pi a BiI n BiI k BiI (-> (PdPlus a n k) (Pi P (-> BiI BiI Prop)
+    (-> (P BiZ a) (Pi m BiI j BiI (-> (PdPlus a m j) (P (BiS m) (BiS j)))) (P n k)))))
+  (fn a BiI n BiI k BiI sum (PdPlus a n k) P (-> BiI BiI Prop)
+      base (P BiZ a) step (Pi m BiI j BiI (-> (PdPlus a m j) (P (BiS m) (BiS j))))
+    (right (PdPlus a n k) (P n k)
+      (sum (fn u BiI x BiI (And (PdPlus a u x) (P u x)))
+        (pair (PdPlus a BiZ a) (P BiZ a) (PdBase BiS a) base)
+        (fn u BiI x BiI old (And (PdPlus a u x) (P u x))
+          (let prev (left (PdPlus a u x) (P u x) old)
+            (pair (PdPlus a (BiS u) (BiS x)) (P (BiS u) (BiS x))
+              (PdNext BiS a u x prev) (step u x prev))))))))
+(thm PuDifferent
+  (-> BiInj BiSep (Pi a BiI n BiI k BiI
+    (-> (BiNat a) (PdPlus a n k) (BiNe (BiS k) a))))
+  (fn inj BiInj sep BiSep a BiI n BiI k BiI nat (BiNat a) sum (PdPlus a n k)
+      same (BiEq (BiS k) a)
+    (let ge (sum (fn i BiI x BiI (BiLe a x)) (BiSelf a) (fn i BiI (BiNext a)))
+      (BiStrict inj sep a nat (same (BiLt a) (BiUp a k ge))))))
+(thm PuCancel
+  (-> BiInj BiSep (Pi a BiI (-> (BiNat a)
+    (Pi n BiI k BiI (-> (PdPlus a n k) (Pi m BiI (-> (PdPlus a m k) (BiEq n m))))))))
+  (fn inj BiInj sep BiSep a BiI nat (BiNat a) n BiI k BiI sum (PdPlus a n k)
+    (let F (fn i BiI x BiI (Pi m BiI (-> (PdPlus a m x) (BiEq i m))))
+    (let state (fn i BiI x BiI (And (PdPlus a i x) (F i x)))
+      (right (PdPlus a n k) (F n k)
+        (sum state
+          (pair (PdPlus a BiZ a) (F BiZ a) (PdBase BiS a)
+            (fn m BiI h (PdPlus a m a)
+              (PuPeel a m a h (fn i BiI y BiI (-> (BiEq y a) (BiEq BiZ i)))
+                (fn eq (BiEq a a) (BiRefl BiZ))
+                (fn i BiI y BiI prev (PdPlus a i y) eq (BiEq (BiS y) a)
+                  (PuDifferent inj sep a i y nat prev eq (BiEq BiZ (BiS i))))
+                (BiRefl a))))
+          (fn i BiI x BiI old (state i x)
+            (old (state (BiS i) (BiS x)) (fn prev (PdPlus a i x) rec (F i x)
+              (pair (PdPlus a (BiS i) (BiS x)) (F (BiS i) (BiS x)) (PdNext BiS a i x prev)
+                (fn m BiI h (PdPlus a m (BiS x))
+                  (PuPeel a m (BiS x) h (fn j BiI y BiI (-> (BiEq (BiS x) y) (BiEq (BiS i) j)))
+                    (fn eq (BiEq (BiS x) a)
+                      (PuDifferent inj sep a i x nat prev eq (BiEq (BiS i) BiZ)))
+                    (fn j BiI y BiI prior (PdPlus a j y) eq (BiEq (BiS x) (BiS y))
+                      (BiSuccEq i j (rec j (BiSym x y (inj x y eq) (PdPlus a j) prior))))
+                    (BiRefl (BiS x))))))))))))))
+
+; The independent grammar specifies positions arithmetically. Argument
+; i starts at at+2*i. Its digit must designate sort d in [0,3] and the
+; word stored at first+i in the final pool must be exactly sorts[d].
+(def Pu31 BiI (BiS (BnTen (BnTen (BnTen BiZ)))))
+(def PuMark (-> BiI BiI Prop)
+  (fn i BiI b BiI
+    (Or (And (BiEq i BiZ) (BiEq b (BiS Pk57)))
+        (And (BiLt BiZ i) (BiEq b (BiS (BiS (BiS BlClose))))))))
+(def PuDigit (-> BiI BiI Prop)
+  (fn b BiI d BiI (And (BiNat d) (And (BiLe d Pk3) (BiEq b (PdAscii d))))))
+(def PuEntry (-> ByteStream BiI RwAddr RwAddr BiI BiI BiI Prop)
+  (fn s ByteStream at BiI sorts RwAddr pool RwAddr first BiI i BiI k BiI
+    (Pi g Prop (-> (Pi u BiI v BiI d BiI
+      (-> (PdIter PuTwo at i u) (PdPlus first i v) (BiLt v k)
+          (PuMark i (s u)) (PuDigit (s (BiS u)) d) (McWordEq (pool v) (sorts d)) g)) g))))
+(def PuContents (-> ByteStream BiI RwAddr RwAddr BiI BiI BiI Prop)
+  (fn s ByteStream at BiI sorts RwAddr pool RwAddr first BiI n BiI k BiI
+    (Pi i BiI (-> (BiLt i n) (PuEntry s at sorts pool first i k)))))
+(def PuArgs (-> ByteStream BiI BiI RwAddr RwAddr BiI BiI Prop)
+  (fn s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+    (Pi g Prop (-> (Pi k BiI
+      (-> (BiNat count) (BiLe count Pu31) (BiNat end) (PdIter PuTwo at count end)
+          (PdPlus first count k) (PuContents s at sorts pool first count k) g)) g))))
+
+(thm PuDigitOk
+  (-> BiInj (Pi b BiI d BiI
+    (-> (BiLe PxMin b) (BiLe b PxMax) (PdPlus PxBase d b) (PuDigit b d))))
+  (fn inj BiInj b BiI d BiI low (BiLe PxMin b) high (BiLe b PxMax) sub (PdPlus PxBase d b)
+    (let eq (sub (fn i BiI x BiI (BiEq x (PdAscii i))) (BiRefl Pk48)
+          (fn i BiI x BiI (BiSuccEq x (PdAscii i))))
+    (let drop (PdCancel8 inj) (let a (fn x BiI (BlP8 (BlP8 x)))
+    (let drop2 (fn x BiI y BiI h (BiLe (a x) (a y)) (drop x y (drop (BlP8 x) (BlP8 y) h)))
+    (let strip (fn x BiI y BiI h (BiLe (PdAscii x) (PdAscii y))
+        (drop2 x y (drop2 (a x) (a y) (drop2 (a (a x)) (a (a y)) h))))
+      (pair (BiNat d) (And (BiLe d Pk3) (BiEq b (PdAscii d)))
+        (strip BiZ d (eq (BiLe PxMin) low))
+        (pair (BiLe d Pk3) (BiEq b (PdAscii d))
+          (strip d Pk3 (eq (fn x BiI (BiLe x PxMax)) high)) eq)))))))))
+(thm PuKeep
+  (Pi s ByteStream at BiI sorts RwAddr old RwAddr next RwAddr first BiI i BiI k BiI x MsWord
+    (-> (PuEntry s at sorts old first i k) (PuWrite old k x next)
+        (PuEntry s at sorts next first i (BiS k))))
+  (fn s ByteStream at BiI sorts RwAddr old RwAddr next RwAddr first BiI i BiI k BiI x MsWord
+      entry (PuEntry s at sorts old first i k) write (PuWrite old k x next)
+      g Prop use (Pi u BiI v BiI d BiI
+        (-> (PdIter PuTwo at i u) (PdPlus first i v) (BiLt v (BiS k))
+            (PuMark i (s u)) (PuDigit (s (BiS u)) d) (McWordEq (next v) (sorts d)) g))
+    (entry g (fn u BiI v BiI d BiI cursor (PdIter PuTwo at i u) slot (PdPlus first i v)
+        lt (BiLt v k) mark (PuMark i (s u)) digit (PuDigit (s (BiS u)) d) value (McWordEq (old v) (sorts d))
+      (use u v d cursor slot (BiNext (BiS v) k lt) mark digit
+        (RwTrans (next v) (old v) (sorts d)
+          (right (McWordEq (next k) x)
+            (Pi j BiI (-> (BiLt j k) (McWordEq (next j) (old j)))) write v lt) value))))))
+(thm PuAppend
+  (-> BiInj (Pi s ByteStream at BiI sorts RwAddr old RwAddr next RwAddr first BiI
+      n BiI j BiI k BiI d BiI
+    (-> (PuContents s at sorts old first n k) (PdIter PuTwo at n j) (PdPlus first n k)
+        (PuMark n (s j)) (PuDigit (s (BiS j)) d) (PuWrite old k (sorts d) next)
+        (PuContents s at sorts next first (BiS n) (BiS k)))))
+  (fn inj BiInj s ByteStream at BiI sorts RwAddr old RwAddr next RwAddr first BiI
+      n BiI j BiI k BiI d BiI all (PuContents s at sorts old first n k)
+      cursor (PdIter PuTwo at n j) slot (PdPlus first n k) mark (PuMark n (s j))
+      digit (PuDigit (s (BiS j)) d) write (PuWrite old k (sorts d) next)
+      i BiI lt (BiLt i (BiS n))
+    (let F (fn u BiI (PuEntry s at sorts next first u (BiS k)))
+      (MtSplit i n (BiDown inj i n lt) (F i)
+        (fn eq (BiEq i n)
+          (BiSym i n eq F
+            (fn g Prop use (Pi u BiI v BiI t BiI
+              (-> (PdIter PuTwo at n u) (PdPlus first n v) (BiLt v (BiS k))
+                  (PuMark n (s u)) (PuDigit (s (BiS u)) t) (McWordEq (next v) (sorts t)) g))
+              (use j k d cursor slot (BiSelf (BiS k)) mark digit
+                (left (McWordEq (next k) (sorts d))
+                  (Pi v BiI (-> (BiLt v k) (McWordEq (next v) (old v)))) write)))))
+        (fn prior (BiLt i n)
+          (PuKeep s at sorts old next first i k (sorts d) (all i prior) write))))))
+
+; Induct on the writes. The cursor is still before end or exactly at
+; end. The delimiter test applies to the next pair of bytes.
+(def PuFacts (-> ByteStream BiI BiI RwAddr RwAddr BiI BiI BiI BiI Prop)
+  (fn s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI n BiI j BiI k BiI
+    (Pi g Prop (-> (-> (BiNat n) (BiLe n Pu31) (BiNat j) (BiLe j end)
+        (-> (BiLt j end) (PuMark n (s j))) (PdIter PuTwo at n j)
+        (PuContents s at sorts pool first n k) g) g))))
+(def PuInv (-> ByteStream BiI BiI RwAddr BiI PuState)
+  (fn s ByteStream at BiI end BiI sorts RwAddr first BiI j BiI k BiI pool RwAddr
+    (Pi n BiI (-> (PdPlus first n k) (PuFacts s at end sorts pool first n j k)))))
+(thm PuStart
+  (-> BiInj BiSep (Pi s ByteStream at BiI end BiI sorts RwAddr first BiI
+    (-> (BiNat at) (BiNat first)
+        (Or (BiEq at end) (And (BiLt at end) (BiEq (s at) PxColon)))
+        (Pi old RwAddr (PuInv s at end sorts first at first old)))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI end BiI sorts RwAddr first BiI
+      na (BiNat at) nf (BiNat first) begin (Or (BiEq at end) (And (BiLt at end) (BiEq (s at) PxColon)))
+      old RwAddr n BiI sum (PdPlus first n first)
+    (let bound (PdNextNat (BnTen (BnTen (BnTen BiZ)))
+          (PdTenNat (BnTen (BnTen BiZ)) (PdTenNat (BnTen BiZ) (PdTenNat BiZ (BiSelf BiZ)))))
+    (let F (fn m BiI (PuFacts s at end sorts old first m at first))
+    (let empty (fn i BiI lt (BiLt i BiZ)
+          (sep i (BiZeroOnly sep (BiS i) lt) (PuEntry s at sorts old first i first)))
+      (PuCancel inj sep first nf BiZ first (PdBase BiS first) n sum F
+        (fn g Prop use (-> (BiNat BiZ) (BiLe BiZ Pu31) (BiNat at) (BiLe at end)
+              (-> (BiLt at end) (PuMark BiZ (s at))) (PdIter PuTwo at BiZ at)
+              (PuContents s at sorts old first BiZ first) g)
+          (begin g
+            (fn same (BiEq at end)
+              (use (BiSelf BiZ) bound na (same (BiLe at) (BiSelf at))
+                (fn lt (BiLt at end) (BiStrict inj sep at na
+                  (BiSym at end same (BiLt at) lt) (PuMark BiZ (s at))))
+                (PdBase PuTwo at) empty))
+            (fn more (And (BiLt at end) (BiEq (s at) PxColon))
+              (more g (fn lt (BiLt at end) colon (BiEq (s at) PxColon)
+                (use (BiSelf BiZ) bound na
+                  (BiTrans at (BiS at) end (BiNext at at (BiSelf at)) lt)
+                  (fn ok (BiLt at end)
+                    (inl (And (BiEq BiZ BiZ) (BiEq (s at) PxColon))
+                         (And (BiLt BiZ BiZ) (BiEq (s at) PxNext))
+                         (pair (BiEq BiZ BiZ) (BiEq (s at) PxColon) (BiRefl BiZ) colon)))
+                  (PdBase PuTwo at) empty))))))))))))
+(thm PuAdvance
+  (-> BiInj BiSep (Pi s ByteStream at BiI end BiI sorts RwAddr first BiI
+    (-> (BiNat first) (PuStep s end sorts first (PuInv s at end sorts first)))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI end BiI sorts RwAddr first BiI nf (BiNat first)
+      j BiI k BiI old RwAddr n BiI d BiI next RwAddr prior (PuInv s at end sorts first j k old)
+      lt (BiLt j end) digitPresent (BiNe (BiS j) end)
+      low (BiLe PxMin (s (BiS j))) high (BiLe (s (BiS j)) PxMax)
+      sum (PdPlus first n k) room (BiLt n PxLimit) sub (PdPlus PxBase d (s (BiS j)))
+      push (PuWrite old k (sorts d) next)
+      comma (-> (BiLt (PuTwo j) end) (BiEq (s (PuTwo j)) PxNext))
+      m BiI after (PdPlus first m (BiS k))
+    (let F (fn i BiI (PuFacts s at end sorts next first i (PuTwo j) (BiS k)))
+    (let fits (MtSplit (BiS j) end lt (BiLe (PuTwo j) end)
+          (fn eq (BiEq (BiS j) end) (digitPresent eq (BiLe (PuTwo j) end)))
+          (fn ok (BiLt (BiS j) end) ok))
+      (PuCancel inj sep first nf (BiS n) (BiS k) (PdNext BiS first n k sum) m after F
+        (prior n sum (F (BiS n))
+          (fn nn (BiNat n) bound (BiLe n Pu31) nj (BiNat j) le (BiLe j end)
+              mark (-> (BiLt j end) (PuMark n (s j))) cursor (PdIter PuTwo at n j)
+              entries (PuContents s at sorts old first n k)
+              g Prop use (-> (BiNat (BiS n)) (BiLe (BiS n) Pu31) (BiNat (PuTwo j))
+                (BiLe (PuTwo j) end) (-> (BiLt (PuTwo j) end) (PuMark (BiS n) (s (PuTwo j))))
+                (PdIter PuTwo at (BiS n) (PuTwo j)) (PuContents s at sorts next first (BiS n) (BiS k)) g)
+            (use (PdNextNat n nn) room (PdNextNat (BiS j) (PdNextNat j nj)) fits
+              (fn more (BiLt (PuTwo j) end)
+                (let b (s (PuTwo j))
+                  (inr (And (BiEq (BiS n) BiZ) (BiEq b PxColon))
+                       (And (BiLt BiZ (BiS n)) (BiEq b PxNext))
+                       (pair (BiLt BiZ (BiS n)) (BiEq b PxNext) (BiUp BiZ n nn) (comma more)))))
+              (PdNext PuTwo at n j cursor)
+              (PuAppend inj s at sorts old next first n j k d entries cursor sum (mark lt)
+                (PuDigitOk inj (s (BiS j)) d low high sub) push)))))))))
+(thm PuSound
+  (-> BiInj BiSep (Pi s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+    (-> (BiNat at) (BiNat first)
+        (Or (BiEq at end) (And (BiLt at end) (BiEq (s at) PxColon)))
+        (PuLoop s at end sorts pool first count)
+        (PuArgs s at end sorts pool first count))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+      na (BiNat at) nf (BiNat first) begin (Or (BiEq at end) (And (BiLt at end) (BiEq (s at) PxColon)))
+      loop (PuLoop s at end sorts pool first count)
+      g Prop use (Pi k BiI
+        (-> (BiNat count) (BiLe count Pu31) (BiNat end) (PdIter PuTwo at count end)
+            (PdPlus first count k) (PuContents s at sorts pool first count k) g))
+    (loop (PuInv s at end sorts first)
+      (PuStart inj sep s at end sorts first na nf begin)
+      (PuAdvance inj sep s at end sorts first nf) g
+      (fn j BiI k BiI inv (PuInv s at end sorts first j k pool) stop (Not (BiLt j end))
+          sum (PdPlus first count k)
+        (inv count sum g
+          (fn nc (BiNat count) bound (BiLe count Pu31) nj (BiNat j) le (BiLe j end)
+              guard (-> (BiLt j end) (PuMark count (s j))) cursor (PdIter PuTwo at count j)
+              entries (PuContents s at sorts pool first count k)
+            (MtSplit j end le g
+              (fn eq (BiEq j end)
+                (use k nc bound (eq BiNat nj) (eq (PdIter PuTwo at count) cursor) sum entries))
+              (fn lt (BiLt j end) (stop lt g)))))))))
+
+(thm PuNoExcess
+  (-> BiInj BiSep (Pi s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+    (-> (BiLt Pu31 count) (Not (PuArgs s at end sorts pool first count)))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI end BiI sorts RwAddr pool RwAddr first BiI count BiI
+      excess (BiLt Pu31 count) args (PuArgs s at end sorts pool first count)
+    (args False (fn k BiI nc (BiNat count) bound (BiLe count Pu31) ne (BiNat end)
+        cursor (PdIter PuTwo at count end) sum (PdPlus first count k)
+        entries (PuContents s at sorts pool first count k)
+      (BiStrict inj sep count nc
+        (BiTrans (BiS count) (BiS Pu31) count (BiUp count Pu31 bound) excess))))))
+(thm PuEmpty
+  (-> BiInj BiSep (Pi s ByteStream at BiI sorts RwAddr pool RwAddr first BiI
+    (-> (BiNat at) (PuLoop s at at sorts pool first BiZ))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI sorts RwAddr pool RwAddr first BiI na (BiNat at)
+      P PuState base (Pi old RwAddr (P at first old)) step (PuStep s at sorts first P)
+      g Prop use (Pi j BiI k BiI (-> (P j k pool) (Not (BiLt j at)) (PdPlus first BiZ k) g))
+    (use at first (base pool) (BiStrict inj sep at na) (PdBase BiS first))))
+; For any initial offset the two bytes ":3" suffice, with the old
+; array as the prefix of the final array and sorts[3] at first.
+(thm PuThree
+  (-> BiInj BiSep (Pi s ByteStream at BiI sorts RwAddr pool RwAddr first BiI
+    (-> (BiNat at) (BiNat first) (BiEq (s at) (BiS Pk57))
+        (BiEq (s (BiS at)) (BiS Pk50)) (McWordEq (pool first) (sorts Pk3))
+        (PuArgs s at (PuTwo at) sorts pool first Pk1))))
+  (fn inj BiInj sep BiSep s ByteStream at BiI sorts RwAddr pool RwAddr first BiI
+      na (BiNat at) nf (BiNat first) colon (BiEq (s at) (BiS Pk57))
+      digit (BiEq (s (BiS at)) (BiS Pk50)) value (McWordEq (pool first) (sorts Pk3))
+    (let end (PuTwo at) (let ne (PdNextNat (BiS at) (PdNextNat at na))
+    (let lt (BiNext (BiS at) (BiS at) (BiSelf (BiS at)))
+    (let hi (BiS Pk50) (let shift (BiSym (s (BiS at)) hi digit)
+    (let room (BiUp BiZ (BnTen (BnTen (BnTen BiZ)))
+          (PdTenNat (BnTen (BnTen BiZ)) (PdTenNat (BnTen BiZ) (PdTenNat BiZ (BiSelf BiZ)))))
+      (PuSound inj sep s at end sorts pool first Pk1 na nf
+        (inr (BiEq at end) (And (BiLt at end) (BiEq (s at) PxColon))
+          (pair (BiLt at end) (BiEq (s at) PxColon) lt colon))
+        (fn P PuState base (Pi old RwAddr (P at first old)) step (PuStep s end sorts first P)
+            g Prop use (Pi j BiI k BiI
+              (-> (P j k pool) (Not (BiLt j end)) (PdPlus first Pk1 k) g))
+          (use end (BiS first)
+            (step at first pool BiZ Pk3 pool (base pool) lt
+              (BiDifferent inj sep (BiS at) end ne (BiSelf end))
+              (shift (BiLe PxMin) (BiNext Pk48 Pk50 (BiNext Pk48 Pk49 (BiNext Pk48 Pk48 (BiSelf Pk48)))))
+              (shift (fn b BiI (BiLe b PxMax)) (BiSelf hi))
+              (PdBase BiS first) room
+              (shift (PdPlus PxBase Pk3)
+                (PdNext BiS Pk48 Pk2 Pk50 (PdNext BiS Pk48 Pk1 Pk49
+                  (PdNext BiS Pk48 BiZ Pk48 (PdBase BiS Pk48)))))
+              (pair (McWordEq (pool first) (sorts Pk3))
+                (Pi i BiI (-> (BiLt i first) (McWordEq (pool i) (pool i))))
+                value (fn i BiI h (BiLt i first) (RwId (pool i))))
+              (fn h (BiLt end end) (BiStrict inj sep end ne h (BiEq (s end) PxNext))))
+            (BiStrict inj sep end ne) (PdNext BiS first BiZ first (PdBase BiS first)))))))))))))

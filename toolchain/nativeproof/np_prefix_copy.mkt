@@ -1,0 +1,387 @@
+// Facts that are enough for equal prefixes after a copied cell and for the
+// next value of a remainder. Every new part is a claim, also the bounds of
+// the changed cell.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::lit;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use np_term::subrange;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::SPECFN;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+// Whether a term has no binder or condition and at most `room` nodes.
+pub fn small(a: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR || k == INT || k == NAT || k == CONST || k == SPECFN || k == BFALSE || k == BTRUE { return true; }
+    if k == INFIX { if !small(arg(&t,a,1),&mut room,&t) { return false; } return small(arg(&t,a,2),&mut room,&t); }
+    if k == APP { for i in 0usize..count(&t,a) { if !small(arg(&t,a,i),&mut room,&t) { return false; } } return true; }
+    if k == PROJ || k == NEG { return small(arg(&t,a,0),&mut room,&t); }
+    false
+}
+fn is_small(a: u64, most: usize, t: &Terms) -> bool { let mut room = most; small(a,&mut room,&t) }
+
+// A small term with another term for a variable.
+fn placed(a: u64, id: u64, x: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { return if arg(&t,a,0) == id { x } else { a }; }
+    if k != APP && k != INFIX && k != PROJ && k != NEG { return a; }
+    let n = count(&t,a);
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let mut b = arg(&t,a,i);
+        if k == APP || (k == INFIX && i > 0) || (k != INFIX && i == 0) { b = placed(b,id,x,&mut t); }
+        push(&mut xs,b);
+    }
+    mk(k,&xs,&mut t)
+}
+fn uses_var(a: u64, id: u64, t: &mut Terms) -> bool uses alloc { let zero = num(0,&mut t); placed(a,id,zero,&mut t) != a }
+
+// The list of a prefix that starts at 0, or 0.
+fn prefix(a: u64, t: &Terms) -> u64 { if applies(&t,a,3) == F_SUBRANGE && is_int(&t,arg(&t,a,2),0) { arg(&t,a,1) } else { 0u64 } }
+fn first(s: u64, end: u64, t: &mut Terms) -> u64 uses alloc { let zero = num(0,&mut t); subrange(s,zero,end,&mut t) }
+fn is_list_var(a: u64, g: &Goal, t: &Terms) -> bool {
+    if kind(&t,a) != VAR { return false; }
+    for i in 0usize..binder_count(&g) {
+        if g.binders[BIND*i] != arg(&t,a,0) { continue; }
+        let c = g.binders[BIND*i+1];
+        if kind(&t,c) == LIST_C { if kind(&t,arg(&t,c,0)) == INT_C { return true; } }
+    }
+    false
+}
+// The term before the addition of one, or 0.
+fn after(a: u64, t: &Terms) -> u64 { if is_op(&t,a,ADD) && is_int(&t,right(&t,a),1) { left(&t,a) } else { 0u64 } }
+
+// ---- Universals on ranges -------------------------------------------------------------------------
+
+struct Range { id: u64, from: u64, to: u64, body: u64 }
+fn range_of(a: u64, t: &mut Terms) -> Range uses alloc {
+    if kind(&t,a) != FORALL { return Range { id: 0, from: 0, to: 0, body: 0 }; }
+    let none = Range { id: 0, from: 0, to: 0, body: 0 };
+    let id = arg(&t,a,0);
+    let p = arg(&t,a,2);
+    if kind(&t,arg(&t,a,1)) != INT_C || !is_op(&t,p,IMP) { return none; }
+    let guard = left(&t,p);
+    let body = right(&t,p);
+    if !is_op(&t,guard,AND) { return none; }
+    let low = left(&t,guard);
+    let high = right(&t,guard);
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) { return none; }
+    let from = left(&t,low);
+    let to = right(&t,high);
+    if !is_var(&t,right(&t,low),id) || !is_var(&t,left(&t,high),id) { return none; }
+    if !is_small(from,96,&t) || !is_small(to,96,&t) || !is_small(body,96,&t) { return none; }
+    let inside = uses_var(from,id,&mut t) || uses_var(to,id,&mut t);
+    if inside { return none; }
+    Range { id: id, from: from, to: to, body: body }
+}
+
+// If the property holds at the first index, the universals from it and from
+// the next index are the same, also for an empty range.
+pub fn tail_range(prior: u64, next: u64, t: &mut Terms) -> u64 uses alloc {
+    let p = range_of(prior,&mut t);
+    if p.body == 0 { return 0; }
+    let q = range_of(next,&mut t);
+    if q.body == 0 { return 0; }
+    if after(q.from,&t) != p.from || p.to != q.to { return 0; }
+    let b = ob_term::binder(b"range_probe",&mut t);
+    let probe = var(b,&mut t);
+    let u = placed(p.body,p.id,probe,&mut t);
+    let v = placed(q.body,q.id,probe,&mut t);
+    if u != v { return 0; }
+    placed(p.body,p.id,p.from,&mut t)
+}
+// Two formulas that differ in one such part.
+fn tail_fact(prior: u64, next: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 8 { return 0; }
+    if kind(&t,prior) == FORALL { return tail_range(prior,next,&mut t); }
+    if kind(&t,prior) != INFIX || kind(&t,next) != INFIX { return 0; }
+    let op = arg(&t,prior,0);
+    if op != arg(&t,next,0) || (op != IFF && op != AND && op != OR && op != IMP && op != EQ) { return 0; }
+    let l = left(&t,prior);
+    let r = right(&t,prior);
+    let x = left(&t,next);
+    let y = right(&t,next);
+    if l == x { return tail_fact(r,y,depth+1,&mut t); }
+    if r == y { return tail_fact(l,x,depth+1,&mut t); }
+    0
+}
+
+// ---- Lists whose cells are values of one function --------------------------------------------------
+
+// forall i, 0 <= i and i < end -> s[i] = f(x, i)
+struct Bytes { list: u64, end: u64, f: u64, x: u64 }
+fn byte_function(a: u64, t: &mut Terms) -> Bytes uses alloc {
+    let none = Bytes { list: 0, end: 0, f: 0, x: 0 };
+    if kind(&t,a) != FORALL { return none; }
+    let id = arg(&t,a,0);
+    let p = arg(&t,a,2);
+    if kind(&t,arg(&t,a,1)) != INT_C || !is_op(&t,p,IMP) { return none; }
+    let guard = left(&t,p);
+    let body = right(&t,p);
+    if !is_op(&t,guard,AND) || !is_op(&t,body,EQ) { return none; }
+    let low = left(&t,guard);
+    let high = right(&t,guard);
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) { return none; }
+    if !is_int(&t,left(&t,low),0) || !is_var(&t,right(&t,low),id) || !is_var(&t,left(&t,high),id) { return none; }
+    let end = right(&t,high);
+    let read = left(&t,body);
+    let value = right(&t,body);
+    if applies(&t,read,2) != F_GET || kind(&t,value) != APP || count(&t,value) != 3 { return none; }
+    let s = arg(&t,read,1);
+    let f = arg(&t,value,0);
+    let x = arg(&t,value,1);
+    if !is_var(&t,arg(&t,read,2),id) || !is_var(&t,arg(&t,value,2),id) || kind(&t,f) != SPECFN { return none; }
+    if !is_small(end,96,&t) || !is_small(s,96,&t) || !is_small(x,96,&t) { return none; }
+    let inside = uses_var(end,id,&mut t) || uses_var(s,id,&mut t) || uses_var(x,id,&mut t);
+    if inside { return none; }
+    Bytes { list: s, end: end, f: f, x: x }
+}
+fn ranges_in(a: u64, hyps: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 32 { return a; }
+    if is_op(&t,a,AND) {
+        let l = left(&t,a);
+        let r = right(&t,a);
+        let x = ranges_in(l,&hyps,depth+1,&mut t);
+        let y = ranges_in(r,&hyps,depth+1,&mut t);
+        return infix(AND,x,y,&mut t);
+    }
+    let own = byte_function(a,&mut t);
+    if own.list == 0 { return a; }
+    for i in 0usize..hyps.len() {
+        let known = byte_function(hyps[i],&mut t);
+        if known.list != own.list || known.f != own.f { continue; }
+        let parts = [le(own.end,known.end,&mut t), eq(known.x,own.x,&mut t)];
+        return conj(&parts,&mut t);
+    }
+    a
+}
+// The same function with an equal argument on a shorter range is enough.
+pub fn function_ranges(g: &mut Goal, t: &mut Terms) uses alloc {
+    if g.hyps.len() > 384 { return; }
+    let x = ranges_in(g.claim,&g.hyps,0,&mut t);
+    g.claim = x;
+}
+
+// ---- Copied cells ------------------------------------------------------------------------------------
+
+fn copied(dst: u64, src: u64, g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let b = prefix(src,&t);
+    if b == 0 { return 0; }
+    let end = arg(&t,src,3);
+    let updated = prefix(dst,&t);
+    if updated != 0 {
+        let hi = arg(&t,dst,3);
+        if applies(&t,updated,3) != F_UPDATE { return 0; }
+        let a = arg(&t,updated,1);
+        let i = arg(&t,updated,2);
+        let v = arg(&t,updated,3);
+        if !is_list_var(a,&g,&t) || !is_list_var(b,&g,&t) || hi != end || after(hi,&t) != i { return 0; }
+        // The prefixes before the write have all cells below i. At i the
+        // write puts the cell of the source.
+        let zero = num(0,&mut t);
+        let n = seq_len(a,&mut t);
+        let m = seq_len(b,&mut t);
+        let u = first(a,i,&mut t);
+        let w = first(b,i,&mut t);
+        let cell = seq_get(b,i,&mut t);
+        let parts = [le(zero,i,&mut t), lt(i,n,&mut t), lt(i,m,&mut t), eq(u,w,&mut t), eq(v,cell,&mut t)];
+        return conj(&parts,&mut t);
+    }
+    if !is_list_var(dst,&g,&t) { return 0; }
+    // A list is its prefix of its own length. The index of the known prefix
+    // can have another name than the returned number.
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let l = arg(&t,h,side);
+            let r = arg(&t,h,3-side);
+            let before = prefix(l,&t);
+            let other = prefix(r,&t);
+            if before == 0 || other == 0 || before != dst || arg(&t,l,3) != arg(&t,r,3) || !is_small(h,128,&t) { continue; }
+            let n = arg(&t,l,3);
+            let size = seq_len(dst,&mut t);
+            let parts = [eq(size,n,&mut t), eq(n,end,&mut t), eq(other,b,&mut t)];
+            return conj(&parts,&mut t);
+        }
+    }
+    0
+}
+
+// The Euclidean remainder of n+1 is 0 or one more than that of n. The
+// divisor is positive, and n can be negative.
+pub fn successor(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,MOD) { return 0; }
+    let d = int_value(&t,right(&t,a));
+    if !d.good || d.v < 2 || d.v > 256 { return 0; }
+    let n = left(&t,a);
+    let mut base = after(n,&t);
+    if base == 0 {
+        if !is_op(&t,n,ADD) { return 0; }
+        let x = after(right(&t,n),&t);
+        if x == 0 { return 0; }
+        let l = left(&t,n);
+        base = infix(ADD,l,x,&mut t);
+    }
+    let divisor = right(&t,a);
+    let one = num(1,&mut t);
+    let zero = num(0,&mut t);
+    let rest = infix(MOD,base,divisor,&mut t);
+    let next = infix(ADD,rest,one,&mut t);
+    let wraps = eq(next,divisor,&mut t);
+    mk3(ITE,wraps,zero,next,&mut t)
+}
+
+// A universal after a write at the end of its range.
+pub fn pointwise(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let a = g.claim;
+    if kind(&t,a) != FORALL { return 0; }
+    let j = arg(&t,a,0);
+    let p = arg(&t,a,2);
+    if kind(&t,arg(&t,a,1)) != INT_C || !is_small(p,128,&t) || !is_op(&t,p,IMP) { return 0; }
+    let guard = left(&t,p);
+    let body = right(&t,p);
+    if !is_op(&t,guard,AND) || !is_op(&t,body,EQ) { return 0; }
+    let low = left(&t,guard);
+    let high = right(&t,guard);
+    if !is_op(&t,high,LT) || !is_op(&t,low,LE) { return 0; }
+    let i = after(right(&t,high),&t);
+    if i == 0 || !is_int(&t,left(&t,low),0) || !is_var(&t,right(&t,low),j) || !is_var(&t,left(&t,high),j) || kind(&t,i) != VAR { return 0; }
+    let mut known = false;
+    for k in 0usize..binder_count(&g) { if g.binders[BIND*k] == arg(&t,i,0) && kind(&t,g.binders[BIND*k+1]) == INT_C { known = true; } }
+    if arg(&t,i,0) == j || !known { return 0; }
+    let read = left(&t,body);
+    let value = right(&t,body);
+    if applies(&t,read,2) != F_GET || !is_var(&t,arg(&t,read,2),j) { return 0; }
+    let list = arg(&t,read,1);
+    if applies(&t,list,3) != F_UPDATE { return 0; }
+    let base = arg(&t,list,1);
+    let v = arg(&t,list,3);
+    if arg(&t,list,2) != i || !is_list_var(base,&g,&t) || uses_var(v,j,&mut t) { return 0; }
+    let at = var(j,&mut t);
+    let cell = seq_get(base,at,&mut t);
+    let same = eq(cell,value,&mut t);
+    let below = lt(at,i,&mut t);
+    let both = infix(AND,low,below,&mut t);
+    let whole = imp(both,same,&mut t);
+    let c = arg(&t,a,1);
+    let prior = mk3(FORALL,j,c,whole,&mut t);
+    let zero = num(0,&mut t);
+    let n = seq_len(base,&mut t);
+    let last = placed(value,j,i,&mut t);
+    let parts = [prior, le(zero,i,&mut t), lt(i,n,&mut t), eq(v,last,&mut t)];
+    conj(&parts,&mut t)
+}
+
+// A bound on a quotient by a list length that a premise knows, or 0. `stop`
+// is set when no other rule may be used.
+fn quotient(g: &Goal, stop: &mut bool, t: &mut Terms) -> u64 uses alloc {
+    let a = g.claim;
+    if !is_op(&t,a,LT) { return 0; }
+    let q = left(&t,a);
+    let bound = right(&t,a);
+    if !is_op(&t,q,DIV) || kind(&t,right(&t,q)) != INT { return 0; }
+    let d = int_value(&t,right(&t,q));
+    if !d.good { stop = true; return 0; }
+    if d.v <= 0 || applies(&t,bound,1) != F_LEN { return 0; }
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            if arg(&t,h,side) != bound || kind(&t,arg(&t,h,3-side)) != INT { continue; }
+            let limit = int_value(&t,arg(&t,h,3-side));
+            if !limit.good { stop = true; return 0; }
+            let product = np_num::mul(limit.v,d.v);
+            if !product.good { stop = true; return 0; }
+            let n = left(&t,q);
+            let most = lit(product.v,&mut t);
+            let parts = [h, lt(n,most,&mut t)];
+            return conj(&parts,&mut t);
+        }
+    }
+    0
+}
+
+// A claim that is enough for the claim of the goal, or 0.
+pub fn sufficient(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    if g.hyps.len() > 256 || binder_count(&g) > 4096 { return 0; }
+    let cells = pointwise(&g,&mut t);
+    if cells != 0 { return cells; }
+    if is_op(&t,g.claim,IFF) && is_op(&t,right(&t,g.claim),AND) {
+        let mut i = g.hyps.len();
+        while i > 0 {
+            i -= 1;
+            let x = tail_fact(g.hyps[i],g.claim,0,&mut t);
+            if x != 0 { return x; }
+        }
+    }
+    if !is_small(g.claim,128,&t) { return 0; }
+    let mut stop = false;
+    let bound = quotient(&g,&mut stop,&mut t);
+    if stop || bound != 0 { return bound; }
+    if !is_op(&t,g.claim,EQ) { return 0; }
+    let l = left(&t,g.claim);
+    let r = right(&t,g.claim);
+    let mut x = copied(l,r,&g,&mut t);
+    if x != 0 { return x; }
+    x = copied(r,l,&g,&mut t);
+    if x != 0 { return x; }
+    x = successor(r,&mut t);
+    if x != 0 { return eq(l,x,&mut t); }
+    x = successor(l,&mut t);
+    if x != 0 { return eq(x,r,&mut t); }
+    0
+}

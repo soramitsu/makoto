@@ -1,0 +1,145 @@
+; These selectors bind all interfaces together. In particular the node
+; callback and the two uses of a global name share one decoding function.
+(def PwSelect (-> MsDecode PaRead PaNode PqReader)
+  (fn d MsDecode read PaRead node PaNode e MsDecode f PaRead g PaNode
+    (Pi P PqReader (-> (P d read node) (P e f g)))))
+(def PwJointSelect (-> MsDecode PaRead PaNode PzOuterCall PjReader)
+  (fn d MsDecode read PaRead node PaNode outer PzOuterCall e MsDecode f PaRead g PaNode h PzOuterCall
+    (Pi P PjReader (-> (P d read node outer) (P e f g h)))))
+(def PwCompact (-> MsDecode RwMemory RwKey RwFlag RwAddr MsState MdNames PqReader)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState N MdNames
+    (PwSelect d (PvCompactRead d m key flag word base N) (PnArenaCall (PnArena d m key flag word)))))
+(def PwGraph (-> MsDecode RwMemory RwKey RwAddr MdNames RwAddr ByteStream PaRead PjReader)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream ext PaRead
+    (let graph (PnGraph d m key word)
+      (PwJointSelect d (PvGraphRead d m key word N sorts pool ext) (PnGraphCall graph) (PzCst graph)))))
+(thm PwCompactMember
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState N MdNames
+    (PwCompact d m key flag word base N d (PvCompactRead d m key flag word base N)
+      (PnArenaCall (PnArena d m key flag word))))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState N MdNames
+      P PqReader evidence (P d (PvCompactRead d m key flag word base N)
+        (PnArenaCall (PnArena d m key flag word)))
+    evidence))
+(thm PwGraphMember
+  (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream ext PaRead
+    (PwGraph d m key word N sorts pool ext d (PvGraphRead d m key word N sorts pool ext)
+      (PnGraphCall (PnGraph d m key word)) (PzCst (PnGraph d m key word))))
+  (fn d MsDecode m RwMemory key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream ext PaRead
+      P PjReader evidence (P d (PvGraphRead d m key word N sorts pool ext)
+        (PnGraphCall (PnGraph d m key word)) (PzCst (PnGraph d m key word)))
+    evidence))
+(thm PwCompactOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames U V
+    (-> (RwZero flag)
+        (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PzIndices key word) (PnReach d base)
+        (PzDictionary key word word PkSmallFixed (PkCodesAt U)) (PvCompactCode key word)
+        (PqImplements (PwCompact d m key flag word base N)
+          (PkSmallLeaf U PdNumber (PzGlobals N (d base)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames U V zero (RwZero flag)
+      p (PnCode key (word BpPi) KPi) l (PnCode key (word BpLam) KLam)
+      b (PnCode key (word BpLet) KLet) a (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) start (PnReach d base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt U))
+      codes (PvCompactCode key word) e MsDecode read PaRead node PaNode
+      selected (PwCompact d m key flag word base N e read node)
+    (let A (PkSmallLeaf U PdNumber (PzGlobals N (d base)))
+      (selected (fn h MsDecode f PaRead g PaNode (PvReader h g f A))
+        (PvCompact inj sep keys d m key flag word base N U
+          zero p l b a indices start dictionary codes)))))
+(thm PwGraphOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+    (-> (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+        (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+        (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PzDictionary key word sorts PkJointFixed PkSortCodes)
+        (PaLeafOk d ext (PkUnbound paths)) (PvPoolCode key word pool)
+        (PjImplements (PwGraph d m key word N sorts pool ext)
+          (PkJointLeaf paths PdNumber (PzGlobals N (PzGlobalMap key word)))
+          (PzGlobalMap key word)))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+      p (PnCode key (word MaFour) KPi) l (PnCode key (word MaFive) KLam)
+      b (PnCode key (word PnLet) KLet) a (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PaLeafOk d ext (PkUnbound paths)) codes (PvPoolCode key word pool)
+      e MsDecode read PaRead node PaNode outer PzOuterCall
+      selected (PwGraph d m key word N sorts pool ext e read node outer)
+    (let graph (PnGraph d m key word) (let map (PzGlobalMap key word)
+    (let A (PkJointLeaf paths PdNumber (PzGlobals N map))
+      (selected (fn h MsDecode f PaRead g PaNode out PzOuterCall
+          (And (PvReader h g f A) (PzOuterOk h out map)))
+        (pair (PvReader d (PnGraphCall graph) (PvGraphRead d m key word N sorts pool ext) A)
+          (PzOuterOk d (PzCst graph) map)
+          (PvGraph inj sep keys d m key word N sorts pool ext paths
+            p l b a indices inert dictionary path codes)
+          (PzCstOk d key word graph (PzGraph inj sep d m key word) inert))))))))
+
+; The concrete instances can be used without passing proof of a reader
+; contract to the command loop or to the joint parse-and-allocate step.
+(thm PwCompactSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+        s ByteStream len BiI l BiI r BiI R BdReturn T KsTable N MdNames count BiI Q MtLog
+      (-> (RwZero flag)
+          (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+          (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+          (PzIndices key word) (PnReach d base)
+          (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+          (PvCompactCode key word)
+          (PqRun s len l r R (PwCompact d m key flag word base N) (MbSmall (KsType h)) T N count Q)
+          (Pi i BiI n MdName role Prop e MsDecode x MsWord a MsWord w MsState t MsState
+            (-> (Q i n role e x a w t)
+              (And (PqPlace s (BiS r) len
+                      (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d base))) n (e w a))
+                (And (KxJudgment (KsLookup T) (e w x) (e w a)) (MtClaim h (e w x) (e w a)))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState s ByteStream len BiI l BiI r BiI R BdReturn T KsTable N MdNames count BiI Q MtLog
+      zero (RwZero flag) pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) start (PnReach d base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      codes (PvCompactCode key word)
+    (PqSound th inf inj sep keys h rank bound s len l r R (PwCompact d m key flag word base N)
+      (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d base))) T N count Q
+      (PwCompactOk inj sep keys d m key flag word base N (KsType h)
+        zero pi lam bind app indices start dictionary codes))))
+(thm PwJointLink
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+    (-> (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+        (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+        (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PzDictionary key word sorts PkJointFixed PkSortCodes)
+        (PaLeafOk d ext (PkUnbound paths)) (PvPoolCode key word pool)
+        (Pi s ByteStream z BiI id MsWord c BiI e BiI S MsState a MsWord U MsState x MsWord W MsState
+          (-> (PrCall s z PkKey (PvGraphRead d m key word N sorts pool ext)
+                (PnGraphCall (PnGraph d m key word)) PfDepth PaEmpty PfMode c e S a U)
+              (PnGraph d m key word Pk3 id McZero U x W)
+              (And (BpParse s z c e)
+                (And (PqParsed s z (PkJointLeaf paths PdNumber (PzGlobals N (PzGlobalMap key word)))
+                       c e (d W a))
+                  (McSame (d W x) (PzGlobalMap key word id)))))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+      pi (PnCode key (word MaFour) KPi) lam (PnCode key (word MaFive) KLam)
+      bind (PnCode key (word PnLet) KLet) app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PaLeafOk d ext (PkUnbound paths)) codes (PvPoolCode key word pool)
+      s ByteStream z BiI id MsWord c BiI e BiI S MsState a MsWord U MsState x MsWord W MsState
+    (let graph (PnGraph d m key word) (let map (PzGlobalMap key word)
+      (PjLink s z (PwGraph d m key word N sorts pool ext)
+        (PkJointLeaf paths PdNumber (PzGlobals N map)) map d
+        (PvGraphRead d m key word N sorts pool ext) (PnGraphCall graph) (PzCst graph)
+        id c e S a U x W
+        (PwGraphOk inj sep keys d m key word N sorts pool ext paths
+          pi lam bind app indices inert dictionary path codes)
+        (PwGraphMember d m key word N sorts pool ext))))))

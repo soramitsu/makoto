@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compare the Rust host records, the Lean interpretation and the five
+# Compare the validator's host records, the Lean interpretation and the five
 # Windows inventory and trial transcripts, with a new proof directory.
 set -eu
 usage() {
@@ -41,13 +41,16 @@ export S1_CALLS
 pkg=$here/inventory/hosts
 mkdir "$tmp/hosts"
 sh "$pkg/build.sh" "$tmp/hosts"
+# Build the observer against a copy of the production modules.
 tree=$work/source
-sh "$root/formal/native/raw_runs/prepare_goal.sh" "$root" "$tree"
-"$S1_SITES" observer "$here/production.rs" >"$tree/crates/ukehi/examples/host_records.rs"
-(
-    cd "$tree"
-    CARGO_TARGET_DIR=$tree/target cargo run -q --locked --offline -j2 -p ukehi --example host_records -- "$work"
-)
+sh "$here/observers/freeze.sh" copy "$root" "$tree" toolchain/base toolchain/core toolchain/image \
+    toolchain/syntax toolchain/validate toolchain/front toolchain/obligations toolchain/nativeproof toolchain/interp
+if [ -z "${S1_PRODUCTION_OBSERVER:-}" ]; then
+    S1_PRODUCTION_OBSERVER=$tmp/production
+    sh "$tree/formal/lean/audit/S1/observers/build.sh" "${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}" \
+        "$S1_PRODUCTION_OBSERVER" production
+fi
+"$S1_PRODUCTION_OBSERVER" --hosts "$work"
 observe() {
     "$tmp/hosts/target/debug/s1_hosts" "$pkg/rules.json" "$work/hosts.json" \
         "$tree/std/intrinsics.spec.mkt" "$1"
@@ -87,6 +90,6 @@ for name in $names; do
     cmp "$inputs/$name.ukehi" "$tmp/$name.ukehi"
     cmp "$(archive "$name")" "$tmp/$name.zip"
 done
-cmp "$root/std/intrinsics.spec.mkt" "$tree/std/intrinsics.spec.mkt"
+sh "$here/observers/freeze.sh" check "$root" "$tree"
 cp "$tmp/sites" "$work/sites.txt"
 cat "$tmp/report"

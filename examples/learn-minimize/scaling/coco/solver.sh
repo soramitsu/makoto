@@ -53,9 +53,9 @@ sed -e "s/^const REVISION: i64 = 6;$/const REVISION: i64 = $revision;/" \
     -e "s/^fn pilot() -> usize { 0 }$/fn pilot() -> usize { $pilot }/" \
     "$here/solver.mkt" > "$tmp/main.mkt"
 grep -Fqx "fn pilot() -> usize { $pilot }" "$tmp/main.mkt"
-for name in $modules; do cp "$root/selfhost/learn/$name.mkt" "$tmp/"; done
+for name in $modules; do cp "$root/toolchain/learn/$name.mkt" "$tmp/"; done
 if [ "$policy" != current ]; then cp "$here/../regions/previous.mkt" "$tmp/regions.mkt"; fi
-sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" binary64 -- $modules > "$tmp/input"
+sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" binary64 -- $modules > "$tmp/input"
 if [ -n "${COCO_BUILD_LABEL:-}" ]; then
     for file in "$tmp/input" "$here/solver.c"; do
         digest=$(shasum -a 256 < "$file")

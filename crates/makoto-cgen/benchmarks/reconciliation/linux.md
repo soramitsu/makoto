@@ -1,23 +1,22 @@
 # Reconciliation on Linux
 
-`linux.py` cross-compiles the emitted C and both Rust references, then boots a
-single-CPU Linux guest with a disposable RAM filesystem. It attaches no disk
+`linux.py` cross-compiles the emitted C and the [Makoto driver](README.md#reproduce-locally),
+then boots a single-CPU Linux guest with a disposable RAM filesystem. It attaches no disk
 or network device. This checks the compiled code and C ABI on the selected
 target. The stage S0 Ofuda covers the sources and Core. The Linux checks
 provide separate test evidence and make no speed comparison.
 
 ## Run the check
 
-Use a [benchmark archive](README.md) from `run.py --archive` as `$INPUTS`.
-The driver checks the four input digests against `manifest.json` when present.
-For a historical run, save the verified release's C library output from
-`makotoc emit-c --library --release` in a fresh directory as `kernel.c`. Copy
-the matching `selfcheck.rs`, `oracles.rs` and `timing.rs` from the package's
-`selfcheck/` to that directory. Use identical files across architectures.
+Set `$KERNEL_C` to the verified release's C library output from
+`makotoc emit-c --library --release`, or to `kernel.c` in a
+[study or archived run](README.md). The script checks an archived file
+against the `manifest.json` beside it. Use the identical file across
+architectures.
 
-The host needs Python 3, Clang, Rust with the target's musl standard library
-and bundled linker, and QEMU system emulation for the chosen architecture.
-Supply the target's musl include directory, Linux kernel with initramfs and
+The host needs Python 3, the self-hosted toolchain, a C compiler that links
+static musl programs for the target, and QEMU system emulation for the chosen
+architecture. Supply the target's Linux kernel with initramfs and
 serial console support, and a static BusyBox with `sh`, `mount`, `uname` and
 `poweroff`. The local runs used Debian's `musl-dev`, `busybox-static` and
 versioned cloud kernel packages such as `linux-image-6.12.117+deb13-cloud-amd64`.
@@ -27,18 +26,18 @@ From the repository root, set `arch` to `aarch64` or `x86_64` and point the
 other variables at the chosen files. Supply a new output directory per run.
 
 ```sh
-python3 -B crates/makoto-cgen/benchmarks/reconciliation/linux.py "$INPUTS" \
-  --arch "$arch" --headers "$HEADERS" --kernel "$KERNEL" \
+python3 -B crates/makoto-cgen/benchmarks/reconciliation/linux.py "$KERNEL_C" \
+  --arch "$arch" --cc "zig cc -target $arch-linux-musl" --kernel "$KERNEL" \
   --busybox "$BUSYBOX" --out "linux-$arch"
 ```
 
 The default accelerator is TCG. On a matching host, add `--accel hvf` for
 macOS or `--accel kvm` for Linux. The driver prints versions, commands and
 SHA-256 digests. The output directory retains both executables, the shared
-Clang object, copied inputs, `initramfs.cpio` and `console.log`.
+kernel object, `kernel.c`, `initramfs.cpio` and `console.log`.
 
 On a slow emulator, `--million-only` selects just step 2 below. It builds
-one executable and skips the randomized corpus and broken-oracle control.
+one executable and skips the randomized corpus and the altered oracle.
 The driver checks a distinct transcript for this mode. A focused run cannot
 pass as the full suite.
 
@@ -48,16 +47,20 @@ pass as the full suite.
    overflow, invalid batches, time predicates and 600 randomized ledgers.
 2. For another million seeded retail receipts, each of 16 chunks must return
    its full accepted count and status zero. After every chunk, all seven
-   totals must agree across Makoto, the Rust columns and the Rust receipt
-   port. The final totals must also match independent prefix sums and the
+   totals must agree across the kernel, the column reference and the receipt
+   rules. The final totals must also match independent prefix sums and the
    pinned result in `linux.py`.
-3. The same C object links against a second build with the fixture's
-   `broken_oracle` flag. This changes one rejection in the Rust port and one
-   credit in the column reference. Its deterministic boundary run must
+3. The same C object links against a second build with the
+   [altered oracle](driver/control.mkt). This changes one rejection in the
+   receipt rules and one credit in the column reference. Its deterministic boundary run must
    report 8,208 mismatches in 6,664,493 checks and exit 1. The `MISMATCH`
    lines after `check-0` belong to this negative control.
 
 ## Local results on 2026-12-13
+
+These archived guests ran the retired Rust references with the same checks.
+[room_linux.py](room_linux.py) reads the retained guests as data.
+[payment_linux.py](payment_linux.py) can also boot its archived programs again.
 
 The archived `7f2d9dfc` tools replayed all 844 source obligations under
 `makoto-linear/4` in a local unreviewed rehearsal. Regenerating the C gave
@@ -85,20 +88,20 @@ mismatches and 8,208 detected discrepancies in the negative control.
 All seven exported functions in each guest binary matched the respective
 Clang object. Neither guest provided a native P4 timing result.
 
-The [P4 builder](p4_build.py) takes the **exact x86-64 object** from that
-guest run. It links it with two copies of the primary million-row harness,
+The [P4 pair](p4_build.py) holds the **exact x86-64 object** from that
+guest run. It was linked with two copies of the primary million-row harness,
 one for the original Rust columns and one for the strongest `difference`
 control. Both use Rust 1.97.1, optimization level 3, fat LTO and one
 codegen unit. The two static PIEs and their manifest were reproduced
-byte for byte in separate directories. The command for rebuilding the
-pair needs the matching musl Rust target and bundled linker.
+byte for byte in separate directories. The reader checks the retained pair
+against the archived sources, object and guest transcript. It cannot link
+the programs again.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 b=target/services-02/7f2d9dfc-grouped
 python3.12 -OB "$bench/room_linux.py" --archive "$b" --grouped
-python3.12 -OB "$bench/p4_build.py" --archive "$b" --check
-python3.12 -OB "$bench/p4_build.py" --archive "$b" --out fresh-pair
+python3.12 -OB "$bench/p4_build.py" --archive "$b"
 python3.12 -OB "$bench/p4_native_tests.py" --archive "$b"
 ```
 
@@ -144,19 +147,14 @@ PIE marker, absence of an interpreter and absence of required shared
 libraries. The original and matched Rust controls use the same harness
 and build flags as the grouped release.
 
-Use the retained validation inputs and two fresh output directories to
-repeat the cross-build. The Rust compiler needs its x86-64 Linux musl
-target. The offline checks use the archived object and the pinned guest
-transcript. They do not execute either Linux program.
+The offline checks use the archived object, the retained pair and the
+pinned guest transcript. They do not execute either Linux program.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 v=target/services-02/7f2d9dfc-validation
 python3.12 -OB "$bench/room_linux.py" --archive "$v" --count
 python3.12 -OB "$bench/p4_build.py" --archive "$v" --count --out count-p4
-python3.12 -OB "$bench/p4_build.py" --archive "$v" --count --out repeat-p4
-diff -rq count-p4 repeat-p4
-python3.12 -OB "$bench/p4_build.py" --archive "$v" --count --check --out count-p4
 python3.12 -OB "$bench/p4_native_tests.py" --archive "$v" --count --pair count-p4
 ```
 
@@ -176,7 +174,7 @@ python3.12 -OB p4_native.py p4 --count --out results > measured.json
 python3.12 -OB p4_native.py p4 --count --replay results --require-faster > recomputed.json
 ```
 
-The two cross-builds reproduced every file byte for byte. Native Linux
+The two archived cross-builds reproduced every file byte for byte. Native Linux
 performance remains unmeasured. Neither code size nor guest timings
 establish the P4 service threshold.
 

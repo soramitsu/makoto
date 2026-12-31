@@ -51,7 +51,7 @@ def vector_data():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built peer_bytes.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with peer_bytes.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -61,7 +61,7 @@ def main():
     for prefix in ("", "x"):
         expected[f"chacha20poly1305::{prefix}seal"] = 24
         expected[f"chacha20poly1305::{prefix}open"] = 36
-    run_comparisons("peer_bytes", args.driver, source / name, tree, vector_data(), expected)
+    run_comparisons("peer_bytes", args.driver, source / name, tree, vector_data(), expected, cases=(6, 30))
 
 
 if __name__ == "__main__":

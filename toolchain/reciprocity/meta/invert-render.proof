@@ -1,0 +1,69 @@
+; A property of a half-open interval, preserved for every suffix
+; beginning at a legal token boundary.
+(type IrSpan (-> ByteStream BiI BiI BiI Prop))
+(def IrRun (-> IbWord IrSpan Prop)
+  (fn w IbWord D IrSpan
+    (Pi s ByteStream z BiI i BiI t IlText
+      (-> (BiNat i) (BiNat z) (ItBoundary t) (w t s i z)
+        (Pi p Prop (-> (Pi j BiI (-> (BiLt i j) (BiLe j z) (t s j z) (D s z i j) p)) p))))))
+(def IrRender (-> IbWord IrSpan Prop)
+  (fn w IbWord D IrSpan (And (IrSize w) (IrRun w D))))
+(def IrMap (-> IrSpan IrSpan Prop)
+  (fn D IrSpan E IrSpan (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BiNat i) (BiNat z) (BiLt i j) (BiLe j z) (D s z i j) (E s z i j)))))
+(thm IrLift
+  (Pi w IbWord D IrSpan E IrSpan
+    (-> (IrRender w D) (IrMap D E) (IrRender w E)))
+  (fn w IbWord D IrSpan E IrSpan h (IrRender w D) f (IrMap D E)
+    (pair (IrSize w) (IrRun w E) (left (IrSize w) (IrRun w D) h)
+      (fn s ByteStream z BiI i BiI t IlText ni (BiNat i) nz (BiNat z)
+          boundary (ItBoundary t) obs (w t s i z) p Prop
+          give (Pi j BiI (-> (BiLt i j) (BiLe j z) (t s j z) (E s z i j) p))
+        (right (IrSize w) (IrRun w D) h s z i t ni nz boundary obs p
+          (fn j BiI lt (BiLt i j) le (BiLe j z) rest (t s j z) old (D s z i j)
+            (give j lt le rest (f s z i j ni nz lt le old))))))))
+(def IrName (-> MdName IrSpan)
+  (fn n MdName s ByteStream z BiI i BiI j BiI (ItToken s z i j n)))
+(thm IrToken
+  (-> BiInj BiSep (Pi w IbWord n MdName
+    (-> (ItSpells w n) (IrRender w (IrName n)))))
+  (fn inj BiInj sep BiSep w IbWord n MdName spell (ItSpells w n)
+    (pair (IrSize w) (IrRun w (IrName n)) (IrWord w n spell)
+      (fn s ByteStream z BiI i BiI t IlText ni (BiNat i) nz (BiNat z)
+          boundary (ItBoundary t) obs (w t s i z) p Prop
+          give (Pi j BiI (-> (BiLt i j) (BiLe j z) (t s j z) (ItToken s z i j n) p))
+        (ItRead inj sep w n s i z t spell boundary ni nz obs p
+          (fn j BiI tok (ItToken s z i j n) rest (t s j z)
+            (give j
+              (left (BiLt i j) (ItScan s z i j n)
+                (right (IyLetter (s i)) (And (BiLt i j) (ItScan s z i j n)) tok))
+              (IrSuffix t boundary s j z rest) rest tok)))))))
+(def IrPair (-> IrSpan IrSpan IrSpan)
+  (fn D IrSpan E IrSpan s ByteStream z BiI i BiI j BiI
+    (Pi p Prop (-> (Pi k BiI (-> (BiLt i k) (BiEq (s k) BlSpace) (BiLt (BiS k) j)
+      (D s z i k) (E s z (BiS k) j) p)) p))))
+(thm IrJoin
+  (Pi w IbWord v IbWord D IrSpan E IrSpan
+    (-> (IrRender w D) (IrRender v E) (IrRender (IbSpace w v) (IrPair D E))))
+  (fn w IbWord v IbWord D IrSpan E IrSpan a (IrRender w D) b (IrRender v E)
+    (let leftSize (left (IrSize w) (IrRun w D) a)
+    (let rightSize (left (IrSize v) (IrRun v E) b)
+      (pair (IrSize (IbSpace w v)) (IrRun (IbSpace w v) (IrPair D E))
+        (IrSpace w v leftSize rightSize)
+        (fn s ByteStream z BiI i BiI t IlText ni (BiNat i) nz (BiNat z)
+            boundary (ItBoundary t) obs (IbSpace w v t s i z) p Prop
+            give (Pi j BiI (-> (BiLt i j) (BiLe j z) (t s j z) (IrPair D E s z i j) p))
+          (let tail (IlByte BlSpace (v t))
+          (let bound (IrGap (v t) (rightSize t (IrSuffix t boundary)))
+            (right (IrSize w) (IrRun w D) a s z i tail ni nz bound obs p
+              (fn k BiI first (BiLt i k) le (BiLe k z) rest (tail s k z) one (D s z i k)
+                (rest p (fn gap (BiEq (s k) BlSpace) next (v t s (BiS k) z)
+                  (let nk (BiTrans BiZ i k ni (BlBefore i k first))
+                    (right (IrSize v) (IrRun v E) b s z (BiS k) t
+                      (BiNext BiZ k nk) nz boundary next p
+                      (fn j BiI last (BiLt (BiS k) j) limit (BiLe j z) r (t s j z) two (E s z (BiS k) j)
+                        (give j (BiTrans (BiS i) k j first
+                          (BlBefore k j (BlBefore (BiS k) j last))) limit r
+                          (fn g Prop take (Pi l BiI (-> (BiLt i l) (BiEq (s l) BlSpace)
+                              (BiLt (BiS l) j) (D s z i l) (E s z (BiS l) j) g))
+                            (take k first gap last one two))))))))))))))))))

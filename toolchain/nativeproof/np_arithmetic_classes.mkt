@@ -1,0 +1,401 @@
+// Arithmetic of the integer classes on every path that congruence leaves
+// open. A path that no rule refutes splits on a proposition, and each one
+// adds the inequalities that hold for one value of every class.
+//
+// The search in np_refute only decides where to stop. The evidence has to
+// refute all inequalities that come out.
+use np_classes::ATOM;
+use np_classes::Arena;
+use np_classes::Classes;
+use np_classes::NO_NODE;
+use np_classes::YES;
+use np_classes::assign;
+use np_classes::kid;
+use np_classes::kid_count;
+use np_classes::node_count;
+use np_classes::root;
+use np_classes::truth;
+use np_congruence::Pass;
+use np_grid::Grid;
+use np_grid::at;
+use np_grid::blank_row;
+use np_grid::drop_row;
+use np_grid::height;
+use np_grid::new_grid;
+use np_grid::same_row;
+use np_grid::write;
+use np_goal::Goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::set;
+use np_num::int_value;
+use np_order::OrderWork;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::open_branch;
+use np_rows::refuse;
+use np_term::F_LEN;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::constant;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+const MAX_COLUMNS: usize = 112;
+const MAX_ROWS: usize = 224;
+const MAX_PATHS: usize = 32;
+const MAX_SPLITS: usize = 6;
+
+// The integer classes of one path.
+struct Integers {
+    // Each node has its class, the mark of an integer class, and the column
+    // of the class or zero. The class of a literal has no column.
+    reps: Vec<u64>,
+    whole: Vec<u64>,
+    column: Vec<u64>,
+    // The classes with a column, and the classes of the literals with their
+    // values.
+    columns: Vec<u64>,
+    literals: Vec<u64>,
+    values: Grid,
+    // Position of the value of a literal class, plus one.
+    literal: Vec<u64>,
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut v,0); }
+    v
+}
+
+fn is_literal(p: &Integers, c: usize) -> bool { p.literal[c] != 0 }
+fn literal_value(p: &Integers, c: usize) -> i128 { at(&p.values,(p.literal[c]-1) as usize,0) }
+
+fn is_whole(a: &Arena, i: usize, scope: &Table, d: &Definitions, t: &Terms) -> bool {
+    let h = a.heads[i];
+    if h == ATOM {
+        let x = a.data[i];
+        if kind(&t,x) == VAR { return get(&scope,arg(&t,x,0)) != 0; }
+        return kind(&t,x) == INT;
+    }
+    if h != APP { return false; }
+    let f = kid(&a,i,0);
+    if a.heads[f] != ATOM { return false; }
+    let x = a.data[f];
+    if kind(&t,x) == SPECFN {
+        if np_defs::arity(&d,x) == np_defs::NONE { return false; }
+        return kind(&t,np_defs::result_carrier(&d,x)) == INT_C;
+    }
+    let name = constant(&t,x);
+    name == F_LEN || name == F_TDIV || name == F_TMOD
+}
+
+fn mark(p: &mut Integers, c: usize, more: &mut bool) { if p.whole[c] == 0 { p.whole[c] = 1; more = true; } }
+
+// The operands of integer operations and comparisons are integers.
+fn spread(a: &Arena, p: &mut Integers) {
+    for pass in 0usize..8 {
+        let mut more = false;
+        for i in 0usize..node_count(&a) {
+            let h = a.heads[i];
+            let mut arithmetic = h == NEG;
+            let mut comparison = false;
+            if h == INFIX { arithmetic = a.data[i] <= MOD; comparison = a.data[i] >= EQ && a.data[i] <= GE; }
+            if !arithmetic && !comparison { continue; }
+            let own = p.reps[i] as usize;
+            let mut any = arithmetic && p.whole[own] != 0;
+            for k in 0usize..kid_count(&a,i) { if p.whole[p.reps[kid(&a,i,k)] as usize] != 0 { any = true; } }
+            if !any { continue; }
+            for k in 0usize..kid_count(&a,i) { let c = p.reps[kid(&a,i,k)] as usize; mark(&mut p,c,&mut more); }
+            if arithmetic { mark(&mut p,own,&mut more); }
+        }
+        if !more { return; }
+    }
+}
+
+// Add w times the value of a class to a single row.
+fn plus(p: &Integers, r: &mut Grid, c: usize, w: i128) -> bool {
+    if w == 0 { return true; }
+    let mut column = p.column[c] as usize;
+    let mut v = w;
+    if is_literal(&p,c) {
+        let m = np_num::mul(literal_value(&p,c),w);
+        if !m.good { return false; }
+        column = 0;
+        v = m.v;
+    } else if column == 0 { return false; }
+    let sum = np_num::add(at(&r,0,column),v);
+    if !sum.good { return false; }
+    write(&mut r,0,column,sum.v);
+    true
+}
+
+// Make the row constant + x*a + y*b + z*c.
+fn sum(p: &Integers, constant: i128, a: usize, x: i128, b: usize, y: i128, c: usize, z: i128, r: &mut Grid) -> bool uses alloc {
+    blank_row(&mut r);
+    write(&mut r,0,0,constant);
+    if !plus(&p,&mut r,a,x) { return false; }
+    if !plus(&p,&mut r,b,y) { return false; }
+    plus(&p,&mut r,c,z)
+}
+
+// Add a row unless it says nothing or is there already.
+fn keep(rows: &mut Grid, r: &Grid) uses alloc {
+    let mut useful = at(&r,0,0) < 0;
+    for i in 1usize..r.width { if at(&r,0,i) != 0 { useful = true; } }
+    if !useful { return; }
+    let row = height(&rows);
+    np_map::append(&mut rows.cells,&r.cells);
+    let mut known = false;
+    for i in 0usize..row { if !known { known = same_row(&rows,i,row); } }
+    if known { drop_row(&mut rows); }
+}
+
+// The inequality constant + x*a + y*b + z*c >= 0, or the equation as two of
+// them. Answer false at a limit.
+fn add(p: &Integers, rows: &mut Grid, constant: i128, a: usize, x: i128, b: usize, y: i128, c: usize, z: i128, equality: bool) -> bool uses alloc {
+    let mut r = new_grid(rows.width);
+    if !sum(&p,constant,a,x,b,y,c,z,&mut r) { return false; }
+    if equality {
+        let mut other = new_grid(r.width);
+        blank_row(&mut other);
+        for i in 0usize..r.width {
+            let v = np_num::neg(at(&r,0,i));
+            if !v.good { return false; }
+            write(&mut other,0,i,v.v);
+        }
+        keep(&mut rows,&other);
+    }
+    keep(&mut rows,&r);
+    height(&rows) <= MAX_ROWS
+}
+
+// Find the integer classes and give each one that is no literal a column.
+fn classes(a: &Arena, c: &mut Classes, scope: &Table, d: &Definitions, p: &mut Integers, t: &Terms) -> bool uses alloc {
+    let n = node_count(&a);
+    for i in 0usize..n { let r = root(&mut c,i); push(&mut p.reps,r as u64); }
+    for i in 0usize..n {
+        if !is_whole(&a,i,&scope,&d,&t) { continue; }
+        let r = p.reps[i] as usize;
+        p.whole[r] = 1;
+        if a.heads[i] != ATOM { continue; }
+        if kind(&t,a.data[i]) != INT { continue; }
+        let v = int_value(&t,a.data[i]);
+        if !v.good { return false; }
+        let row = height(&p.values);
+        blank_row(&mut p.values);
+        write(&mut p.values,row,0,v.v);
+        push(&mut p.literals,r as u64);
+        p.literal[r] = (row as u64)+1;
+    }
+    spread(&a,&mut p);
+    for i in 0usize..n {
+        if p.whole[i] == 0 { continue; }
+        if p.literal[i] != 0 { continue; }
+        push(&mut p.columns,i as u64);
+        p.column[i] = p.columns.len() as u64;
+    }
+    p.columns.len() <= MAX_COLUMNS
+}
+
+// The rows of an equality or an order of two classes with a known value.
+fn comparison(p: &Integers, op: u64, yes: bool, a: usize, b: usize, rows: &mut Grid) -> bool uses alloc {
+    let mut low = a;
+    let mut high = b;
+    if (op == GE || op == GT) == yes { low = b; high = a; }
+    let strict = (op == LT || op == GT) == yes;
+    add(&p,&mut rows,if strict { -1i128 } else { 0i128 },low,-1,high,1,0,0,false)
+}
+
+// The rows of a quotient or a remainder by a positive literal.
+fn division(p: &Integers, op: u64, a: usize, b: usize, z: usize, quotients: &Table, rows: &mut Grid) -> bool uses alloc {
+    if !is_literal(&p,b) { return true; }
+    let d = literal_value(&p,b);
+    if d <= 0 { return true; }
+    if op == DIV {
+        if !add(&p,&mut rows,0,a,1,z,0-d,0,0,false) { return false; }
+        return add(&p,&mut rows,d-1,a,-1,z,d,0,0,false);
+    }
+    if !add(&p,&mut rows,0,z,1,0,0,0,0,false) { return false; }
+    if !add(&p,&mut rows,d-1,z,-1,0,0,0,0,false) { return false; }
+    let q = get(&quotients,key(a,b));
+    if q == 0 { return true; }
+    add(&p,&mut rows,0,a,1,z,-1,(q-1) as usize,0-d,true)
+}
+fn key(a: usize, b: usize) -> u64 { pair((a as u64)+1,(b as u64)+1) }
+
+// The rows of a node. The rows of two orders for a disequality go to
+// `apart`, for at most three of them.
+fn node(a: &Arena, c: &mut Classes, p: &Integers, i: usize, quotients: &Table, rows: &mut Grid, apart: &mut Grid) -> bool uses alloc {
+    let h = a.heads[i];
+    let z = p.reps[i] as usize;
+    if h == NEG {
+        if p.whole[z] == 0 { return true; }
+        return add(&p,&mut rows,0,z,1,p.reps[kid(&a,i,0)] as usize,1,0,0,true);
+    }
+    if h != INFIX { return true; }
+    let op = a.data[i];
+    let x = p.reps[kid(&a,i,0)] as usize;
+    let y = p.reps[kid(&a,i,1)] as usize;
+    if p.whole[x] == 0 || p.whole[y] == 0 { return true; }
+    if op == ADD { return add(&p,&mut rows,0,z,1,x,-1,y,-1,true); }
+    if op == SUB { return add(&p,&mut rows,0,z,1,x,-1,y,1,true); }
+    if op == MUL {
+        if is_literal(&p,x) { return add(&p,&mut rows,0,y,literal_value(&p,x),z,-1,0,0,true); }
+        if is_literal(&p,y) { return add(&p,&mut rows,0,x,literal_value(&p,y),z,-1,0,0,true); }
+        return true;
+    }
+    if op == DIV || op == MOD { return division(&p,op,x,y,z,&quotients,&mut rows); }
+    if op < EQ || op > GE { return true; }
+    let v = truth(&mut c,i);
+    if v == NO_NODE { return true; }
+    if op == EQ || op == NE {
+        if (v == YES) != (op == NE) || height(&apart) >= 6 { return true; }
+        let mut r = new_grid(rows.width);
+        if !sum(&p,-1,x,-1,y,1,0,0,&mut r) { return false; }
+        if !sum(&p,-1,y,-1,x,1,0,0,&mut r) { return false; }
+        np_map::append(&mut apart.cells,&r.cells);
+        return true;
+    }
+    comparison(&p,op,v == YES,x,y,&mut rows)
+}
+
+// Append branch i of `from` to `to`, with one more row unless `row` is past
+// the end of `extra`.
+fn copy_branch(from: &Branches, i: usize, extra: &Grid, row: usize, to: &mut Branches) uses alloc {
+    let n = from.list[BRANCH*i+1] as usize;
+    let columns = from.list[BRANCH*i+2] as usize;
+    let more = row < height(&extra);
+    open_branch(&mut to,if more { n+1 } else { n },columns);
+    let first = 2*(from.list[BRANCH*i] as usize);
+    np_map::append(&mut to.cells,&from.cells[first..first+2*n*columns]);
+    if more { np_map::append(&mut to.cells,&extra.cells[2*row*columns..2*(row+1)*columns]); }
+}
+
+// Split on the two orders of each disequality. Answer whether the search
+// refutes every part, and append the parts in a fixed order.
+fn refute_all(rows: &Grid, apart: &Grid, out: &mut Branches) -> bool uses alloc {
+    let mut all = no_branches();
+    open_branch(&mut all,height(&rows),rows.width);
+    np_map::append(&mut all.cells,&rows.cells);
+    let mut done: Vec<u64> = vec_new();
+    let mut unused: Vec<u64> = vec_new();
+    // The parts that are open start at `from`.
+    let mut from = 0usize;
+    for k in 0usize..height(&apart)/2 {
+        let to = branch_count(&all);
+        for i in from..to {
+            if np_refute::refute(&all,i,&mut unused) { push(&mut done,i as u64); continue; }
+            let mut parts = no_branches();
+            copy_branch(&all,i,&apart,2*k,&mut parts);
+            copy_branch(&all,i,&apart,2*k+1,&mut parts);
+            copy_branch(&parts,0,&apart,height(&apart),&mut all);
+            copy_branch(&parts,1,&apart,height(&apart),&mut all);
+        }
+        from = to;
+    }
+    let end = branch_count(&all);
+    for i in from..end { if !np_refute::refute(&all,i,&mut unused) { return false; } }
+    for i in 0usize..done.len() { copy_branch(&all,done[i] as usize,&apart,height(&apart),&mut out); }
+    for i in from..end { copy_branch(&all,i,&apart,height(&apart),&mut out); }
+    true
+}
+
+// The rules for a goal: its integer variables, the definitions, and whether
+// equations between the classes merge them.
+struct Rule { scope: Table, merging: bool }
+
+fn extract(a: &Arena, c: &mut Classes, rule: &Rule, d: &Definitions, out: &mut Branches, t: &Terms) -> bool uses alloc {
+    let n = node_count(&a);
+    let whole = zeros(n);
+    let column = zeros(n);
+    let literal = zeros(n);
+    let values = new_grid(1);
+    let mut p = Integers { reps: vec_new(), whole: whole, column: column, columns: vec_new(), literals: vec_new(), values: values, literal: literal };
+    if !classes(&a,&mut c,&rule.scope,&d,&mut p,&t) { return false; }
+    let mut quotients = new_table();
+    for i in 0usize..n {
+        if a.heads[i] != INFIX { continue; }
+        if a.data[i] != DIV || p.whole[p.reps[i] as usize] == 0 { continue; }
+        set(&mut quotients,key(p.reps[kid(&a,i,0)] as usize,p.reps[kid(&a,i,1)] as usize),p.reps[i]+1);
+    }
+    let mut rows = new_grid(p.columns.len()+1);
+    let mut apart = new_grid(p.columns.len()+1);
+    for i in 0usize..n { if !node(&a,&mut c,&p,i,&quotients,&mut rows,&mut apart) { return false; } }
+    if rule.merging { if np_equalities::propagate(&rows,&p.columns,&p.literals,&p.values,&mut c) { return false; } }
+    refute_all(&rows,&apart,&mut out)
+}
+
+struct Work { waiting: usize, order: OrderWork, pass: Pass }
+
+fn limit(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"native proof limit: arithmetic equality classes",&mut t) }
+
+// The branches of a path. `waiting` counts the paths that come later.
+fn follow(a: &Arena, before: &Classes, depth: usize, rule: &Rule, d: &Definitions, w: &mut Work, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut c = np_classes::copy_classes(&before);
+    let mut split = NO_NODE;
+    let mut open = true;
+    while open {
+        if branch_count(&out)+w.waiting >= MAX_PATHS { return limit(&mut out,&mut t); }
+        let state = np_congruence::propagate(&a,&mut c,&mut w.pass,&mut w.order,&t);
+        if state == np_congruence::IMPOSSIBLE { return np_rows::settled(&mut out); }
+        if state == np_congruence::LIMIT { return limit(&mut out,&mut t); }
+        split = w.pass.split;
+        c.changed = false;
+        let mut found = no_branches();
+        let closed = extract(&a,&mut c,&rule,&d,&mut found,&t);
+        if c.changed { continue; }
+        if closed {
+            let n = branch_count(&found);
+            if branch_count(&out)+n > MAX_PATHS { return limit(&mut out,&mut t); }
+            let none = new_grid(1);
+            for i in 0usize..n { copy_branch(&found,i,&none,0,&mut out); }
+            return true;
+        }
+        open = false;
+    }
+    if split == NO_NODE || depth >= MAX_SPLITS { return limit(&mut out,&mut t); }
+    let mut first = np_classes::copy_classes(&c);
+    assign(&mut first,split,true);
+    w.waiting += 1;
+    if !follow(&a,&first,depth+1,&rule,&d,&mut w,&mut out,&mut t) { return false; }
+    w.waiting -= 1;
+    assign(&mut c,split,false);
+    follow(&a,&c,depth+1,&rule,&d,&mut w,&mut out,&mut t)
+}
+
+pub fn matrices(d: &Definitions, g: &Goal, merging: bool, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut a = np_classes::new_arena(&mut t);
+    let mut c = np_classes::new_classes(0);
+    if !np_congruence::counterexample(&g,&mut a,&mut c,&mut t) { return limit(&mut out,&mut t); }
+    let pass = np_congruence::new_pass(&a,320000);
+    let mut w = Work { waiting: 0, order: OrderWork { left: 1000000 }, pass: pass };
+    let scope = np_goal::outer_of(&g,&t,INT_C);
+    let rule = Rule { scope: scope, merging: merging };
+    follow(&a,&c,0,&rule,&d,&mut w,&mut out,&mut t)
+}

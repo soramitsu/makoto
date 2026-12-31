@@ -1,0 +1,144 @@
+// All policies see the same eight bounded traces. Only the chosen
+// finalists can teach the next selection about the last rewrite.
+fn features(code: &[u8], raw: usize, p: usize, links: usize, n: usize) -> [usize;6] {
+    let mut mul = 0usize;
+    let mut div = 0usize;
+    for j in 0usize..code.len()/4 {
+        if code[j*4] == 42 { mul += 1; }
+        if code[j*4] == 47 { div += 1; }
+    }
+    let m = code.len()/4;
+    [m,raw-m,mul,div,n-links,p%2]
+}
+
+fn remember(points: &mut Vec<u64>, savings: &mut Vec<u64>, row: &[usize], saved: usize) -> bool uses alloc {
+    if row.len() != 6 || !vec_try_reserve(&mut points,6) ||
+       !vec_try_reserve(&mut savings,1) { return false; }
+    for j in 0usize..6 { vec_push(&mut points,row[j] as u64); }
+    vec_push(&mut savings,saved as u64);
+    true
+}
+
+fn predict(points: &[u64], savings: &[u64], row: &[usize], mid: usize) -> Option<usize> uses alloc {
+    if row.len() != 6 { return None; }
+    let scale = [500usize,16,160,60,64,3];
+    let mut spans: Vec<u128> = vec_new();
+    let mut input: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut spans,6) || !vec_try_reserve(&mut input,6) { return None; }
+    for j in 0usize..6 {
+        vec_push(&mut spans,scale[j] as u128); vec_push(&mut input,row[j] as u128);
+    }
+    let mut samples: Vec<u128> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut samples,points.len()) || !vec_try_reserve(&mut values,savings.len()) { return None; }
+    for i in 0usize..points.len() { vec_push(&mut samples,points[i] as u128); }
+    for i in 0usize..savings.len() { vec_push(&mut values,savings[i] as u128); }
+    let mut estimate = 0u128;
+    match history::predict(&spans,&samples,&values,&input) {
+        None => { return None; },
+        Some(value) => { estimate = value; }
+    }
+    let gain = if estimate > 6 { 6usize } else { estimate as usize };
+    if gain > mid { return Some(0usize); }
+    Some(mid-gain)
+}
+
+// 7 first only, 8 two shortest, 9 first and a random alternative,
+// 10 first and a prediction, 11 all, 12 two shortest. Policies 11
+// and 12 operate on the larger candidate graph with ratio edges.
+pub fn run(start: &[u64], goals: &[u64], limit: u64, graph: &chain::Forest,
+           policy: usize, id: usize, points: &mut Vec<u64>, savings: &mut Vec<u64>, trace: &mut [usize],
+           out: &mut [u8]) -> Option<usize> uses alloc {
+    if policy < 7 || policy > 12 || trace.len() < 28 || out.len() < 16384 ||
+       id == 0 || id > 1000 || !replay::valid(&start,&goals,limit) { return None; }
+    trace[0] = 0; trace[1] = 0; trace[2] = graph.count; trace[3] = graph.links;
+    if graph.count == 0 {
+        let reply = scatter::solve(&start,&goals,limit,3,&mut out)?;
+        return Some(reply[0]);
+    }
+    let hits = coverage::factors(&goals);
+    let mut traces: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut traces,131072) { return None; }
+    let mut begin = [0usize;8];
+    let mut code = [0u8;16384];
+    let mut used = [false;8];
+    let mut count = 0usize;
+    for p in 0usize..8 {
+        begin[p] = traces.len();
+        for j in 0usize..3 { trace[4+3*p+j] = 4097; }
+        match chain::branched(&start,&goals,limit,p,&hits,&graph,&mut code) {
+            None => { used[p] = true; },
+            Some(bytes) => {
+                let mid = links::checked(&start,&goals,limit,4097,&mut code[0..bytes])?;
+                if 4*mid > bytes { return None; }
+                trace[4+3*p] = bytes/4;
+                trace[5+3*p] = mid;
+                trace[6+3*p] = 4098;
+                for j in 0usize..4*mid { vec_push(&mut traces,code[j]); }
+                count += 1;
+            }
+        }
+    }
+    let mut best = 4097usize;
+    let mut rng = [(id as u64)+42];
+    let budget = if policy == 7 { 1usize } else { if policy == 11 { 8usize } else { 2usize } };
+    for turn in 0usize..budget {
+        if turn >= count { break; }
+        let mut pick = 8usize;
+        let mut top = 4097usize;
+        let mut low = 4097usize;
+        let mut ordinal = 0usize;
+        let mut draw = 0usize;
+        if turn == 1 && policy == 9 {
+            draw = (history::word(&mut rng)%((count-1) as u64)) as usize;
+        }
+        for p in 0usize..8 {
+            if used[p] { continue; }
+            let mid = trace[5+3*p];
+            let mut rank = mid;
+            if policy == 11 { rank = p; }
+            if turn == 1 && policy == 9 {
+                if ordinal == draw { pick = p; break; }
+                ordinal += 1;
+                continue;
+            }
+            if turn == 1 && policy == 10 {
+                let at = begin[p];
+                let row = features(&traces[at..at+4*mid],trace[4+3*p],p,graph.links,goals.len());
+                rank = predict(&points,&savings,&row,mid)?;
+            }
+            if rank < top || (rank == top && mid < low) {
+                pick = p; top = rank; low = mid;
+            }
+        }
+        if pick == 8 || used[pick] { return None; }
+        used[pick] = true;
+        let at = begin[pick];
+        let mid = trace[5+3*pick];
+        let row = features(&traces[at..at+4*mid],trace[4+3*pick],pick,graph.links,goals.len());
+        for j in 0usize..4*mid { code[j] = traces[at+j]; }
+        let cost = rewrite::polish(&start,&goals,limit,&mut code[0..4*mid])?;
+        if cost > mid || replay::score(&start,&goals,limit,&code[0..4*cost]) != Some(cost) { return None; }
+        if policy == 10 && !remember(&mut points,&mut savings,&row,mid-cost) { return None; }
+        trace[6+3*pick] = cost; trace[0] += 1; trace[1] = 10*trace[1]+pick+1;
+        if cost < best {
+            for j in 0usize..4*cost { out[j] = code[j]; }
+            best = cost;
+        }
+    }
+    if best == 4097 { return None; }
+    Some(best)
+}
+
+#[test]
+fn only_queried_savings() uses alloc {
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
+    let a = [20usize,3,4,2,5,1];
+    let b = [22usize,3,4,2,5,0];
+    assert predict(&points,&savings,&a,20) == None;
+    assert !remember(&mut points,&mut savings,&a[0..5],1);
+    assert remember(&mut points,&mut savings,&a,10) && remember(&mut points,&mut savings,&b,0);
+    assert predict(&points,&savings,&a,20) == Some(14usize);
+    assert predict(&points,&savings,&b,22) == Some(22usize);
+}

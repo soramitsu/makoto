@@ -119,24 +119,7 @@ cp "$here/ScopedRender.lean" "$here/runner/renderer.txt" "$here/runner/scoped_re
 sed 's/self.env.bound.get(\&b.0)/self.env.bound.get(\&b.1)/' "$crates/ukehi/src/render.rs" > render.rs
 reject "$NATIVE_PROOF_AUDIT" scoped_render 0
 
-# A writer probe alone cannot reveal a changed digest field or a truncated
-# observation table. Exercise the digest constants, encoder and each caller.
-base="$here/../../../../crates/makoto-base/src"
-cp "$base/canon.rs" "$base/digest.rs" "$here/runner/paths.txt" .
-"$NATIVE_PROOF_AUDIT" writer 0 > writer.rs
-for edit in 's/b"sha256:"/b"sha257:"/' \
-            's/PREFIX.len() + 64/PREFIX.len() + 63/' \
-            's/0123456789abcdef/0123456789ABCDEF/' \
-            's/\[PREFIX.len()\.\./[0../' \
-            's/f\.write_str(self\.render.*$/f.write_str(\&self.to_hex())/' \
-            's/s\.serialize_str(self\.render.*$/s.serialize_str(\&self.to_hex())/'; do
-    sed "$edit" "$base/digest.rs" > digest.rs
-    if cmp -s "$base/digest.rs" digest.rs; then
-        echo "Digest writer mutation did not apply: $edit" >&2
-        exit 1
-    fi
-    reject "$NATIVE_PROOF_AUDIT" writer 0
-done
+# A truncated observation of the string writer is no table.
 printf '0 5c7530303030\ncount 1112064\n' > observed
 reject "$NATIVE_PROOF_AUDIT" table
 

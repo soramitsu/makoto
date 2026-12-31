@@ -19,39 +19,52 @@ from report import CLOSED_TESTS, MODULAR, read_export
 from contracts import inventory as contract_inventory
 
 
-def compile_driver(work, name="trial"):
-    target = work / "target"
-    subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--lib",
-                    "-p", "kamotsu", "-p", "makoto-core", "-p", "makoto-interp", "-p", "ofuda", "-p", "ukehi",
-                    "--target-dir", target], cwd=WORKSPACE, check=True)
-    lib = target / "release"
+def compile_tools(work):
+    """Build the Makoto front end, goal generator, interpreter and package rules."""
+    subprocess.run(["sh", HERE.parents[1] / "core.sh", work / "tools",
+                    "makotoc", "core-obligations", "cases", "inspect"], check=True)
+    return work / "tools"
+
+
+def compile_driver(work, name, package, tree):
+    """Build NAME.mkt with the modules of one exported tree, and their original tests beside it."""
     # The work directory can already contain a package named after the driver.
-    binary = lib / name
-    args = ["rustc", "--edition=2021", "-Dwarnings", "-L", f"dependency={lib / 'deps'}"]
-    for crate in ("kamotsu", "makoto_core", "makoto_interp", "ofuda", "ukehi"):
-        args.extend(["--extern", f"{crate}={lib / ('lib' + crate + '.rlib')}"])
-    subprocess.run([*args, HERE / f"{name}.rs", "-o", binary], cwd=WORKSPACE, check=True)
+    (work / "drivers").mkdir(exist_ok=True)
+    binary = work / "drivers" / name
+    subprocess.run(["sh", HERE / "driver.sh", package, tree, binary, name], check=True)
     return binary
+
+
+def run_driver(driver, name, tree, data, work):
+    """Run the original tests, then require a false contract to stop the driver before using its answers."""
+    env = isolated_env(work)
+    # The transport tests need no peer. Deny any connection where the system can.
+    guard = []
+    if shutil.which("sandbox-exec"):
+        guard = ["sandbox-exec", "-p", "(version 1) (allow default) (deny network*)"]
+    subprocess.run([*guard, driver.with_name(driver.name + "-tests")], cwd=work, env=env,
+                   stdin=subprocess.DEVNULL, check=True)
+    control = subprocess.run([driver, "--contract-control"], cwd=work, env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True)
+    if control.returncode == 0 or control.stdout + control.stderr != b"Makoto runtime check failed\n":
+        raise ValueError("The driver does not enforce runtime contracts")
+    # Some contracts recurse once for each byte of a frame.
+    return subprocess.check_output(["sh", "-c", 'ulimit -s "$(ulimit -H -s)"; exec "$@"', "driver", driver, tree, name],
+                                   cwd=work, input=data, env=env).decode()
 
 
 def check_comparisons(output, expected, *, cases=None):
     """An empty or outdated prebuilt driver can exit successfully without running the cases."""
-    if cases is not None:
-        tests, examples = cases
-        summary, _, output = output.partition("\n")
-        if not re.fullmatch(rf"{tests} tests, {examples} examples and [1-9][0-9]* checks held", summary):
-            raise ValueError(f"Unexpected test and example counts: {summary!r}")
+    summary, _, output = output.partition("\n")
+    linked = re.fullmatch(r"([0-9]+) tests, ([0-9]+) examples", summary)
+    if not linked or (cases is not None and tuple(map(int, linked.groups())) != cases):
+        raise ValueError(f"Unexpected test and example counts: {summary!r}")
     matched = {}
     for line in output.splitlines():
-        result = re.fullmatch(r"(.+) matched ([1-9][0-9]*) (?:cases?|calls?) \([1-9][0-9]* checks held\)", line)
-        if result:
-            operation, count = result.groups()
-        elif result := re.fullmatch(r"([1-9][0-9]*) calls matched with [1-9][0-9]* checks held", line):
-            operation, count = "total", result[1]
-        elif cases is not None or "matched" in line:
+        result = re.fullmatch(r"(.+) matched ([1-9][0-9]*) (?:cases?|calls?)", line)
+        if not result:
             raise ValueError(f"Invalid comparison result {line}")
-        else:
-            continue
+        operation, count = result.groups()
         if operation in matched:
             raise ValueError(f"Duplicate comparison result for {operation}")
         matched[operation] = int(count)
@@ -60,18 +73,17 @@ def check_comparisons(output, expected, *, cases=None):
 
 
 def check_record_comparisons(output, expected):
-    """Reject a prebuilt record driver that ran a sample or skipped contracts."""
+    """Reject a prebuilt record driver that ran a sample of the cases."""
     summary = output.splitlines()[-1] if output else ""
-    if not re.fullmatch(re.escape(expected) + r"[1-9][0-9]* checks held\)", summary):
+    if summary != expected:
         raise ValueError(f"Expected full record comparison coverage, got {summary!r}")
 
 
 def run_comparisons(kind, binary, package, tree, data, expected, *, cases=None):
     with tempfile.TemporaryDirectory(prefix=f"{kind}-") as tmp:
         work = Path(tmp).resolve()
-        driver = binary.resolve() if binary else compile_driver(work, kind)
-        output = subprocess.check_output([driver, package, tree], cwd=work, input=data,
-                                         env=isolated_env(work)).decode()
+        driver = binary.resolve() if binary else compile_driver(work, kind, package, tree)
+        output = run_driver(driver, kind, tree, data, work)
         check_comparisons(output, expected, cases=cases)
         print(output, end="")
 
@@ -161,17 +173,26 @@ def regression_files(name, baseline):
     return [files[baseline]]
 
 
-def inspect(driver, directory, env, *, baseline=None, opened=None, profile=MODULAR):
+def check_paths(tools, directory, env):
+    subprocess.run(["sh", HERE / "inspect.sh", tools, directory, "iroha_config", "--check-paths"],
+                   env=env, stdin=subprocess.DEVNULL, check=True)
+
+
+def inspect(tools, directory, env, *, baseline=None, opened=None, profile=MODULAR):
     name, modules, tree, rows = read_export(directory, profile=profile)
-    inventory = [tree]
+    inventory = []
     for key, row in rows.items():
         status = "proved" if row["replayed"] else "open"
         inventory.append("\t".join([key, row["class"], row["goal_digest"], status]))
-    args = [driver, directory / name]
+    args = ["sh", HERE / "inspect.sh", tools, directory, name]
+    if profile == CLOSED_TESTS:
+        args.append("--closed-tests")
     if opened is not None:
         args.append("--open-goals")
+    if name == "iroha_config":
+        args.append("--run")
     result = subprocess.run(args, cwd=directory, env=env, text=True,
-                            input="\n".join(inventory) + "\n", stdout=subprocess.PIPE, check=True)
+                            input="".join(line + "\n" for line in inventory), stdout=subprocess.PIPE, check=True)
     lines = result.stdout.splitlines()
     if not lines or not lines[0].startswith(f"{name}\t{len(rows)} goals\t"):
         raise ValueError(f"Wrong diagnostic inventory for {name}")
@@ -191,7 +212,7 @@ def inspect(driver, directory, env, *, baseline=None, opened=None, profile=MODUL
             raise ValueError(f"Changed obligation count for {name}")
         check_baseline(rows, lines, contract, linked=name != "iroha_config")
         if name == "iroha_config":
-            subprocess.run([driver, directory / name, "--check-paths"], env=env, check=True)
+            check_paths(tools, directory, env)
     elif baseline:
         scopes = []
         for filename in regression_files(name, baseline):
@@ -202,7 +223,7 @@ def inspect(driver, directory, env, *, baseline=None, opened=None, profile=MODUL
             except ValueError as error:
                 raise ValueError(f"{name} {filename}: {error}") from error
         if name == "iroha_config":
-            subprocess.run([driver, directory / name, "--check-paths"], env=env, check=True)
+            check_paths(tools, directory, env)
         elif baseline == "all":
             check_linked(rows, lines, scopes, json.loads((HERE / f"linked-{name}.json").read_bytes()))
     reasons = Counter()
@@ -220,7 +241,7 @@ def main():
     parser.add_argument("export", nargs="+", type=Path, help="trial directories with coverage.json")
     parser.add_argument("--closed-tests", action="store_true",
                         help=f"require {CLOSED_TESTS} on all trial exports (default {MODULAR})")
-    parser.add_argument("--driver", type=Path, help="use a previously built trial.rs diagnostic")
+    parser.add_argument("--tools", type=Path, help="use the programs that core.sh built in this directory")
     parser.add_argument("--open-goals", type=Path, metavar="FILE",
                         help="write all open goals with their Core item kinds and source locations as TSV")
     parser.add_argument("--check-paths", action="store_true",
@@ -251,22 +272,16 @@ def main():
         parser.error("--check-paths does not measure proof coverage")
     with tempfile.TemporaryDirectory(prefix="makoto-host-study-") as tmp:
         work = Path(tmp).resolve()
-        if args.driver:
-            driver = work / "trial"
-            shutil.copy2(args.driver, driver)
-        else:
-            driver = compile_driver(work)
+        tools = args.tools.resolve() if args.tools else compile_tools(work)
         env = isolated_env(work)
-        env.setdefault("KAMOTSU_JOBS", "3")
         if args.check_paths:
             for directory in args.export:
-                subprocess.run([driver, directory.resolve() / "iroha_config", "--check-paths"],
-                               env=env, check=True)
+                check_paths(tools, directory.resolve(), env)
             return
         opened = [] if args.open_goals else None
         profile = CLOSED_TESTS if args.closed_tests else MODULAR
         incomplete = [d.name for d in args.export
-                      if inspect(driver, d.resolve(), env, baseline=args.baseline, opened=opened, profile=profile)]
+                      if inspect(tools, d.resolve(), env, baseline=args.baseline, opened=opened, profile=profile)]
         if args.open_goals:
             with args.open_goals.open("w", encoding="utf-8", newline="") as output:
                 writer = csv.writer(output, delimiter="\t", lineterminator="\n")

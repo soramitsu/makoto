@@ -1,0 +1,1869 @@
+// Write one program for the comparison of native code with the seed's C.
+// Standard input is a number, which selects the program, and a level: 0
+// for integers only, 1 for arrays, slices, vectors, constants, modules,
+// early exits from loops and up to sixteen parameters as well, and 2 also
+// for structs, options, enums, `match`, `?` and `for`. Every program is in the subset that both accept,
+// ends, and prints its variables often. Most operations cannot fault, and
+// a few can.
+
+const BOOL: usize = 0;
+const U64: usize = 4;
+const I8: usize = 6;
+const TYPES: usize = 10;
+const VARS: usize = 64;
+// A row for a function: its result, the parameter count and their types.
+// A type from TYPES on is a loan of a sequence: TYPES + 4 * element + loan.
+const ROW: usize = 18;
+const SLICE: usize = 0;
+const SLICE_MUT: usize = 1;
+const VEC: usize = 2;
+const VEC_MUT: usize = 3;
+// A sequence in scope: number, kind, element, the length of an array,
+// whether it may be written, and how far an enclosing call has lent it.
+// The sequence can be a field of a struct in scope, given last by the row
+// of the struct plus one and the field.
+const SEQ: usize = 8;
+const SEQS: usize = 24;
+const ARRAY: usize = 0;
+const LOAN: usize = 1;
+const VECTOR: usize = 2;
+const LOANED: usize = 3;
+// A struct in scope: number, struct, whether it may be written, how far it
+// is lent, and whether it is a local.
+const REC: usize = 5;
+const RECS: usize = 16;
+const OWNER: usize = 2;
+const ANY: usize = 3;
+// Structs as types of parameters and results: 60 + 3 * struct + loan, by
+// value, shared or exclusive. A result of type Option is 80 + the scalar
+// inside, or 90 for the first struct.
+const STRUCTS: usize = 60;
+const OPTIONS: usize = 80;
+const FREE: u64 = 0;
+const READABLE: u64 = 1;
+const LENT: u64 = 2;
+
+struct Gen {
+    state: u64,
+    // The visible variables: number, type and whether it is mutable.
+    names: [u64; 64],
+    types: [u64; 64],
+    mutable: [u64; 64],
+    count: usize,
+    named: u64,
+    seqs: [u64; 192],
+    seq_count: usize,
+    level: usize,
+    recs: [u64; 80],
+    rec_count: usize,
+    // For every struct the number of scalar fields and their types. Struct
+    // 2 also has a Vec<u8>, a Vec<u64> and struct 0.
+    fields: [u64; 24],
+    // The types that the variants of the enum hold.
+    held: [u64; 4],
+    // Enclosing loops of the statement.
+    inside: usize,
+    funcs: [u64; 108],
+    // The functions finished so far. Only they are called.
+    total: usize,
+    ret: usize,
+    // Calls left to write in this function, and enclosing loops.
+    calls: usize,
+    loops: usize,
+    marks: u64,
+    // Whether a literal must not be negative.
+    natural: bool,
+    // In a program with modules, how many functions are in module a, and
+    // the module that is being written: 1 for a, 2 for b.
+    split: usize,
+    module: usize,
+    // The constants: the type, and 16 more for a negative one.
+    consts: [u64; 8],
+    const_count: usize,
+    // Whether module b imports each constant and, from 8 on, function.
+    used: [u64; 16],
+}
+
+fn roll(g: &mut Gen, n: u64) -> u64 {
+    let mut x = g.state;
+    x = x ^ (x <<% 13u32);
+    x = x ^ (x >> 7u32);
+    x = x ^ (x <<% 17u32);
+    g.state = x;
+    return (x >> 11u32) % n;
+}
+
+fn pick(g: &mut Gen, n: usize) -> usize { roll(&mut g, n as u64) as usize }
+fn chance(g: &mut Gen, percent: u64) -> bool { roll(&mut g, 100) < percent }
+fn signed(ty: usize) -> bool { ty >= I8 }
+fn small(ty: usize) -> bool { ty == I8 || ty == I8 + 1 }
+
+fn type_name(ty: usize) uses io {
+    if ty == 0 { print_str("bool"); }
+    else if ty == 1 { print_str("u8"); }
+    else if ty == 2 { print_str("u16"); }
+    else if ty == 3 { print_str("u32"); }
+    else if ty == 4 { print_str("u64"); }
+    else if ty == 5 { print_str("usize"); }
+    else if ty == 6 { print_str("i8"); }
+    else if ty == 7 { print_str("i16"); }
+    else if ty == 8 { print_str("i32"); }
+    else { print_str("i64"); }
+}
+
+fn maximum(ty: usize) -> u64 {
+    if ty == 1 { return 255; }
+    if ty == 2 { return 65535; }
+    if ty == 3 { return 4294967295; }
+    if ty == 6 { return 127; }
+    if ty == 7 { return 32767; }
+    if ty == 8 { return 2147483647; }
+    if ty == 9 { return 9223372036854775807; }
+    return 18446744073709551615;
+}
+
+fn width(ty: usize) -> u64 {
+    if ty == 1 || ty == 6 { return 8; }
+    if ty == 2 || ty == 7 { return 16; }
+    if ty == 3 || ty == 8 { return 32; }
+    return 64;
+}
+
+fn literal(g: &mut Gen, ty: usize) uses io {
+    if ty == BOOL {
+        if chance(&mut g, 50) { print_str("true"); } else { print_str("false"); }
+        return;
+    }
+    let most = maximum(ty);
+    let what = pick(&mut g, 10);
+    let mut value = roll(&mut g, 13);
+    if what == 0 { value = most; }
+    else if what == 1 { value = most / 2 + roll(&mut g, 3); }
+    else if what == 2 { value = most - roll(&mut g, 5); }
+    else if what < 5 {
+        let high = roll(&mut g, 4294967296);
+        let low = roll(&mut g, 4294967296);
+        value = (high * 4294967296 + low) & most;
+    }
+    if signed(ty) && !g.natural && chance(&mut g, 40) {
+        print_str("(-");
+        if what == 0 { value = most + 1; }
+        print_uint(value);
+        type_name(ty);
+        print_str(")");
+        return;
+    }
+    print_uint(value);
+    type_name(ty);
+}
+
+// Constants and modules.
+
+fn exported(g: &Gen) uses io { if g.module == 1 { print_str("pub "); } }
+
+fn constants(g: &mut Gen) uses io {
+    let count = pick(&mut g, 7);
+    while g.const_count < count
+        decreases count - g.const_count
+    {
+        let ty = pick(&mut g, TYPES);
+        let k = g.const_count;
+        let mut kind = ty as u64;
+        exported(&g);
+        print_str("const K");
+        print_uint(k as u64);
+        print_str(": ");
+        type_name(ty);
+        print_str(" = ");
+        if signed(ty) && chance(&mut g, 40) {
+            kind += 16;
+            print_str("-");
+            let most = maximum(ty);
+            let value = if chance(&mut g, 30) { most + 1 } else { roll(&mut g, 100) + 1 };
+            print_uint(value);
+        } else {
+            let natural = g.natural;
+            g.natural = true;
+            literal(&mut g, ty);
+            g.natural = natural;
+        }
+        print_str(";\n");
+        g.consts[k] = kind;
+        g.const_count = k + 1;
+    }
+}
+
+// Write a constant of the type if there is one.
+fn constant(g: &mut Gen, ty: usize) -> bool uses io {
+    let count = g.const_count;
+    if count == 0 { return false; }
+    let start = pick(&mut g, count);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let k = (start + i) % count;
+        if g.consts[k] == ty as u64 || (!g.natural && g.consts[k] == ty as u64 + 16) {
+            if g.module == 2 && g.used[k] == 0 { print_str("a::"); }
+            print_str("K");
+            print_uint(k as u64);
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn import(what: &[u8]) uses io {
+    print_str("use a::");
+    print_bytes(&what);
+    print_str(";\n");
+}
+
+// Begin module b. It imports some names and writes the path of others.
+fn second(g: &mut Gen) uses io {
+    g.module = 2;
+    print_str("\n#file b\n");
+    import(b"mark");
+    if g.level > 1 {
+        import(b"P0");
+        import(b"P1");
+        import(b"P2");
+        import(b"mk0");
+        import(b"mk1");
+        import(b"mk2");
+        import(b"E");
+        import(b"me");
+        import(b"fallback");
+    }
+    let mut i: usize = 0;
+    while i < 8 + g.split
+        decreases 8 + g.split - i
+    {
+        if (i < g.const_count || i >= 8) && chance(&mut g, 50) {
+            g.used[i] = 1;
+            print_str("use a::");
+            if i < 8 { print_str("K"); print_uint(i as u64); } else { print_str("f"); print_uint((i - 8) as u64); }
+            print_str(";\n");
+        }
+        i += 1;
+    }
+}
+
+// A visible variable of the type, or VARS.
+fn find(g: &mut Gen, ty: usize, writable: bool) -> usize {
+    let count = g.count;
+    if count == 0 { return VARS; }
+    let start = pick(&mut g, count);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let v = (start + i) % count;
+        if g.types[v] == ty as u64 && (!writable || g.mutable[v] == 1) { return v; }
+        i += 1;
+    }
+    return VARS;
+}
+
+fn variable(number: u64) uses io {
+    print_str("v");
+    print_uint(number);
+}
+
+// Sequences.
+
+fn seq(g: &Gen, q: usize, what: usize) -> usize { g.seqs[q * SEQ + what] as usize }
+
+// Whether a sequence can hold elements of the type. The seed has no
+// arrays of the others.
+fn elemental(ty: usize) -> bool { ty < 6 || ty == 9 }
+fn growable(ty: usize) -> bool { elemental(ty) && ty != 2 }
+// The loans that the seed takes as parameters.
+fn lendable(ty: usize, loan: usize) -> bool {
+    if loan == SLICE { return elemental(ty); }
+    if loan == SLICE_MUT { return elemental(ty) && ty != BOOL; }
+    if loan == VEC { return ty == 4; }
+    return ty == 1 || ty == 4 || ty == 5 || ty == 9;
+}
+
+// A visible sequence with the element, or SEQS. TYPES stands for any.
+fn holder(g: &mut Gen, ty: usize, writable: bool, vector: bool) -> usize {
+    let count = g.seq_count;
+    if count == 0 { return SEQS; }
+    let start = pick(&mut g, count);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let q = (start + i) % count;
+        let fits = (ty == TYPES || seq(&g, q, 2) == ty) && (!vector || seq(&g, q, 1) >= VECTOR);
+        let state = g.seqs[q * SEQ + 5];
+        let free = state == FREE || state == READABLE && !writable;
+        if fits && free && (!writable || seq(&g, q, 4) == 1) { return q; }
+        i += 1;
+    }
+    return SEQS;
+}
+
+fn name(g: &Gen, q: usize) uses io {
+    variable(g.seqs[q * SEQ]);
+    if seq(&g, q, 6) != 0 {
+        print_str(".b");
+        print_uint(g.seqs[q * SEQ + 7]);
+    }
+}
+
+fn enlist(g: &mut Gen, kind: usize, ty: usize, length: usize, writable: bool) {
+    let at = g.seq_count * SEQ;
+    g.seqs[at] = g.named;
+    g.seqs[at + 1] = kind as u64;
+    g.seqs[at + 2] = ty as u64;
+    g.seqs[at + 3] = length as u64;
+    g.seqs[at + 4] = 0;
+    if writable { g.seqs[at + 4] = 1; }
+    g.seqs[at + 5] = FREE;
+    g.seqs[at + 6] = 0;
+    g.seq_count += 1;
+    g.named += 1;
+}
+
+fn length(g: &Gen, q: usize) uses io { name(&g, q); print_str(".len()"); }
+
+// An index that is nearly always below the length of an array.
+fn place(g: &mut Gen, q: usize) uses io {
+    let long = seq(&g, q, 3) as u64;
+    name(&g, q);
+    print_str("[");
+    let what = pick(&mut g, 100);
+    if what < 30 { print_uint(roll(&mut g, long)); }
+    else {
+        print_str("(");
+        expr(&mut g, 5, 1);
+        print_str(") % ");
+        if what > 97 { print_uint(long + 1); } else { print_uint(long); }
+        print_str("usize");
+    }
+    print_str("]");
+}
+
+// An element of a sequence, or something else if it is too short.
+fn element(g: &mut Gen, q: usize) uses io {
+    if seq(&g, q, 1) == ARRAY {
+        place(&mut g, q);
+        return;
+    }
+    if chance(&mut g, 2) {
+        name(&g, q);
+        print_str("[");
+        expr(&mut g, 5, 1);
+        print_str(" % (");
+        length(&g, q);
+        print_str(" + 1usize)]");
+        return;
+    }
+    let k = roll(&mut g, 4);
+    print_str("(if ");
+    length(&g, q);
+    print_str(" > ");
+    print_uint(k);
+    print_str(" { ");
+    name(&g, q);
+    print_str("[");
+    print_uint(k);
+    print_str("] } else { ");
+    let ty = seq(&g, q, 2);
+    g.natural = true;
+    literal(&mut g, ty);
+    g.natural = false;
+    print_str(" })");
+}
+
+// The rest of a loan of a sequence after &, whole or in part.
+fn part(g: &mut Gen, q: usize, writes: bool) uses io {
+    name(&g, q);
+    let mut what = pick(&mut g, 10);
+    // The seed lends a range of a sequence for writing if the length is only
+    // used as its end, and lends no range of a field with 64-bit elements.
+    if writes && seq(&g, q, 6) != 0 { what = 0; }
+    if writes && what > 5 && what < 9 { what = 5; }
+    if what < 5 { return; }
+    print_str("[");
+    if seq(&g, q, 1) == ARRAY {
+        let long = seq(&g, q, 3) as u64;
+        let low = roll(&mut g, long + 1);
+        let high = low + roll(&mut g, long + 1 - low);
+        print_uint(low);
+        print_str("..");
+        print_uint(high);
+    } else if what == 5 { print_str("0.."); length(&g, q); }
+    else if what == 6 { print_str("0.."); length(&g, q); print_str(" / 2"); }
+    else if what == 7 { length(&g, q); print_str(" / 2.."); length(&g, q); }
+    else if what == 8 { length(&g, q); print_str(".."); length(&g, q); }
+    else if chance(&mut g, 90) { print_str("0..0"); }
+    else {
+        print_uint(roll(&mut g, 3));
+        print_str("..");
+        print_uint(roll(&mut g, 4));
+    }
+    print_str("]");
+}
+
+// A field with the type, or 8.
+fn field_of(g: &Gen, kind: usize, ty: usize) -> usize {
+    let count = g.fields[kind * 8] as usize;
+    let mut i = count;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if g.fields[kind * 8 + 1 + i] == ty as u64 { return i; }
+    }
+    return 8;
+}
+
+// Write a field of a struct with the type, if there is one.
+fn member(g: &mut Gen, r: usize, ty: usize) -> bool uses io {
+    let mut kind = rec(&g, r, 1);
+    let deeper = kind == OWNER && chance(&mut g, 40);
+    if deeper { kind = 0; }
+    let i = field_of(&g, kind, ty);
+    if i == 8 { return false; }
+    variable(g.recs[r * REC]);
+    if deeper { print_str(".b2"); }
+    print_str(".a");
+    print_uint(i as u64);
+    return true;
+}
+
+// A value of a struct.
+fn record(g: &mut Gen, kind: usize, depth: usize) uses io {
+    let r = find_rec(&mut g, kind, false);
+    if kind != OWNER && r != RECS && chance(&mut g, 50) {
+        variable(g.recs[r * REC]);
+        return;
+    }
+    let f = callee(&mut g, STRUCTS + 3 * kind);
+    if f != TYPES {
+        let written = call(&mut g, f, depth);
+        if written { return; }
+    }
+    // A call in one argument could lend a struct that another one reads,
+    // which the seed refuses.
+    let calls = g.calls;
+    g.calls = 0;
+    print_str("mk");
+    print_uint(kind as u64);
+    print_str("(");
+    let count = g.fields[kind * 8] as usize;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { print_str(", "); }
+        let ty = g.fields[kind * 8 + 1 + i] as usize;
+        expr(&mut g, ty, depth);
+        i += 1;
+    }
+    if kind == OWNER {
+        print_str(", ");
+        record(&mut g, 0, 0);
+    }
+    print_str(")");
+    g.calls = calls;
+}
+
+fn atom(g: &mut Gen, ty: usize) uses io {
+    // The first arm of a conditional gives the seed its type.
+    if g.level > 0 && !g.natural && chance(&mut g, 30) {
+        if ty == 5 && chance(&mut g, 40) {
+            let any = holder(&mut g, TYPES, false, false);
+            if any != SEQS {
+                length(&g, any);
+                return;
+            }
+        }
+        let q = holder(&mut g, ty, false, false);
+        if q != SEQS {
+            element(&mut g, q);
+            return;
+        }
+    }
+    if g.level > 1 && chance(&mut g, 30) {
+        let r = find_rec(&mut g, ANY, false);
+        if r != RECS {
+            let written = member(&mut g, r, ty);
+            if written { return; }
+        }
+    }
+    if g.const_count > 0 && !g.natural && chance(&mut g, 20) {
+        let written = constant(&mut g, ty);
+        if written { return; }
+    }
+    let v = find(&mut g, ty, false);
+    if v == VARS || chance(&mut g, 25) { literal(&mut g, ty); } else { variable(g.names[v]); }
+}
+
+fn pair(g: &mut Gen, ty: usize, depth: usize, operator: &[u8]) uses io {
+    print_str("(");
+    expr(&mut g, ty, depth);
+    print_bytes(&operator);
+    expr(&mut g, ty, depth);
+    print_str(")");
+}
+
+// Structs.
+
+fn rec(g: &Gen, r: usize, what: usize) -> usize { g.recs[r * REC + what] as usize }
+
+// A visible struct, or RECS. ANY stands for any type.
+fn find_rec(g: &mut Gen, kind: usize, writable: bool) -> usize {
+    let count = g.rec_count;
+    if count == 0 { return RECS; }
+    let start = pick(&mut g, count);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let r = (start + i) % count;
+        let state = g.recs[r * REC + 3];
+        let free = state == FREE || state == READABLE && !writable;
+        if (kind == ANY || rec(&g, r, 1) == kind) && free && (!writable || rec(&g, r, 2) == 1) { return r; }
+        i += 1;
+    }
+    return RECS;
+}
+
+fn enlist_rec(g: &mut Gen, kind: usize, writable: bool, local: bool) {
+    let number = g.named;
+    let r = g.rec_count;
+    let at = r * REC;
+    g.recs[at] = number;
+    g.recs[at + 1] = kind as u64;
+    g.recs[at + 2] = 0;
+    if writable { g.recs[at + 2] = 1; }
+    g.recs[at + 3] = FREE;
+    g.recs[at + 4] = 0;
+    if local { g.recs[at + 4] = 1; }
+    g.rec_count += 1;
+    if kind == OWNER {
+        enlist(&mut g, VECTOR, 1, 0, writable);
+        let bytes = (g.seq_count - 1) * SEQ;
+        g.seqs[bytes] = number;
+        g.seqs[bytes + 6] = (r + 1) as u64;
+        g.seqs[bytes + 7] = 0;
+        enlist(&mut g, VECTOR, 4, 0, writable);
+        let words = (g.seq_count - 1) * SEQ;
+        g.seqs[words] = number;
+        g.seqs[words + 6] = (r + 1) as u64;
+        g.seqs[words + 7] = 1;
+    }
+    g.named = number + 1;
+}
+
+// Lend a struct with its sequences.
+fn mark_rec(g: &mut Gen, r: usize, state: u64) {
+    if g.recs[r * REC + 3] < state { g.recs[r * REC + 3] = state; }
+    let count = g.seq_count;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if g.seqs[i * SEQ + 6] == (r + 1) as u64 && g.seqs[i * SEQ + 5] < state { g.seqs[i * SEQ + 5] = state; }
+        i += 1;
+    }
+}
+
+// Lend a sequence, and the struct that has it.
+fn mark(g: &mut Gen, q: usize, state: u64) {
+    if g.seqs[q * SEQ + 5] < state { g.seqs[q * SEQ + 5] = state; }
+    let owner = seq(&g, q, 6);
+    if owner != 0 { mark_rec(&mut g, owner - 1, state); }
+}
+
+// Whether function f can be called here. If so, chosen gets a sequence or
+// struct for every loan, and those are marked as lent.
+fn arrange(g: &mut Gen, f: usize, chosen: &mut [usize]) -> bool {
+    let count = g.funcs[f * ROW + 1] as usize;
+    let mut round: usize = 0;
+    // Loans for writing come first. No other argument may use them.
+    while round < 2
+        decreases 2 - round
+    {
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            let ty = g.funcs[f * ROW + 2 + i] as usize;
+            if ty >= STRUCTS {
+                let loan = (ty - STRUCTS) % 3;
+                if loan != 0 && (loan == 2) == (round == 0) {
+                    let r = find_rec(&mut g, (ty - STRUCTS) / 3, loan == 2);
+                    if r == RECS { return false; }
+                    chosen[i] = r;
+                    mark_rec(&mut g, r, if loan == 2 { LENT } else { READABLE });
+                }
+            } else if ty >= TYPES {
+                let loan = (ty - TYPES) % 4;
+                let writes = loan == SLICE_MUT || loan == VEC_MUT;
+                if writes == (round == 0) {
+                    let vector = loan == VEC || loan == VEC_MUT;
+                    let mut q = holder(&mut g, (ty - TYPES) / 4, writes, vector);
+                    // The seed lends no Vec<i64> as a slice.
+                    if q != SEQS && !vector && (ty - TYPES) / 4 == 9 { if seq(&g, q, 1) >= VECTOR { q = SEQS; } }
+                    chosen[i] = q;
+                    if q != SEQS { mark(&mut g, q, if writes { LENT } else { READABLE }); }
+                    else if loan != SLICE || ty != TYPES + 4 { return false; }
+                }
+            }
+            i += 1;
+        }
+        round += 1;
+    }
+    return true;
+}
+
+fn lend(g: &mut Gen, loan: usize, q: usize) uses io {
+    if loan == SLICE_MUT || loan == VEC_MUT { print_str("&mut "); }
+    else if q == SEQS {
+        print_str("b\"");
+        let what = pick(&mut g, 3);
+        if what == 0 { print_str("a\\0\\xffz"); } else if what == 1 { print_str("some text"); }
+        print_str("\"");
+        return;
+    } else { print_str("&"); }
+    if loan == VEC || loan == VEC_MUT { name(&g, q); } else { part(&mut g, q, loan == SLICE_MUT); }
+}
+
+// Write a call of finished function f, unless it is impossible here.
+fn call(g: &mut Gen, f: usize, depth: usize) -> bool uses io {
+    let mut chosen: [usize; 16] = [SEQS; 16];
+    let seqs = g.seqs;
+    let recs = g.recs;
+    if !arrange(&mut g, f, &mut chosen) {
+        g.seqs = seqs;
+        g.recs = recs;
+        return false;
+    }
+    g.calls -= 1;
+    if g.module == 2 && f < g.split && g.used[8 + f] == 0 { print_str("a::"); }
+    print_str("f");
+    print_uint(f as u64);
+    print_str("(");
+    let count = g.funcs[f * ROW + 1] as usize;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { print_str(", "); }
+        let ty = g.funcs[f * ROW + 2 + i] as usize;
+        if ty >= STRUCTS {
+            let loan = (ty - STRUCTS) % 3;
+            if loan == 0 { record(&mut g, (ty - STRUCTS) / 3, depth); }
+            else {
+                if loan == 1 { print_str("&"); } else { print_str("&mut "); }
+                variable(g.recs[chosen[i] * REC]);
+            }
+        } else if ty >= TYPES {
+            let q = chosen[i];
+            lend(&mut g, (ty - TYPES) % 4, q);
+        } else { expr(&mut g, ty, depth); }
+        i += 1;
+    }
+    print_str(")");
+    g.seqs = seqs;
+    g.recs = recs;
+    return true;
+}
+
+// A finished function with the result, or TYPES if none may be called.
+fn callee(g: &mut Gen, ty: usize) -> usize {
+    let total = g.total;
+    if g.calls == 0 || g.loops > 1 || total == 0 { return TYPES; }
+    let f = pick(&mut g, total);
+    if g.funcs[f * ROW] == ty as u64 { return f; }
+    return TYPES;
+}
+
+fn condition(g: &mut Gen, depth: usize) uses io {
+    let what = pick(&mut g, 12);
+    if what < 6 {
+        let ty = pick(&mut g, TYPES - 1) + 1;
+        if what == 0 { pair(&mut g, ty, depth, b" == "); }
+        else if what == 1 { pair(&mut g, ty, depth, b" != "); }
+        else if what == 2 { pair(&mut g, ty, depth, b" < "); }
+        else if what == 3 { pair(&mut g, ty, depth, b" <= "); }
+        else if what == 4 { pair(&mut g, ty, depth, b" > "); }
+        else { pair(&mut g, ty, depth, b" >= "); }
+    } else if what == 6 { pair(&mut g, BOOL, depth, b" && "); }
+    else if what == 7 { pair(&mut g, BOOL, depth, b" || "); }
+    else if what == 8 { pair(&mut g, BOOL, depth, b" == "); }
+    else if what == 9 { pair(&mut g, BOOL, depth, b" != "); }
+    else if what == 10 {
+        print_str("(!");
+        expr(&mut g, BOOL, depth);
+        print_str(")");
+    } else {
+        // This prints when it is evaluated.
+        g.marks += 1;
+        print_str("mark(");
+        print_uint(g.marks);
+        print_str(", ");
+        expr(&mut g, BOOL, depth);
+        print_str(")");
+    }
+}
+
+fn conversion(g: &mut Gen, ty: usize, depth: usize) uses io {
+    let from = pick(&mut g, TYPES - 1) + 1;
+    print_str("(");
+    if chance(&mut g, 30) && (!signed(from) || signed(ty)) {
+        print_str("(");
+        expr(&mut g, from, depth);
+        print_str(" % 100");
+        type_name(from);
+        print_str(") as ");
+        type_name(ty);
+        print_str(")");
+        return;
+    }
+    expr(&mut g, from, depth);
+    if chance(&mut g, 1) { print_str(" as "); }
+    else { print_str(" as% "); }
+    type_name(ty);
+    print_str(")");
+}
+
+fn shift(g: &mut Gen, ty: usize, depth: usize) uses io {
+    print_str("(");
+    expr(&mut g, ty, depth);
+    if chance(&mut g, 50) { print_str(" >> "); }
+    else if chance(&mut g, 98) { print_str(" <<% "); }
+    else { print_str(" << "); }
+    let bits = width(ty);
+    if chance(&mut g, 60) {
+        print_uint(roll(&mut g, bits));
+        print_str("u32)");
+        return;
+    }
+    print_str("(");
+    expr(&mut g, 3, depth);
+    print_str(" % ");
+    print_uint(bits);
+    print_str("u32))");
+}
+
+// The divisor is never zero or minus one.
+fn division(g: &mut Gen, ty: usize, depth: usize) uses io {
+    print_str("(");
+    expr(&mut g, ty, depth);
+    if chance(&mut g, 50) { print_str(" / "); } else { print_str(" % "); }
+    print_str("(");
+    expr(&mut g, ty, depth);
+    if signed(ty) {
+        print_str(" % 5");
+        type_name(ty);
+        print_str(" + 6");
+    } else { print_str(" | 1"); }
+    type_name(ty);
+    print_str("))");
+}
+
+// Checked arithmetic that stays in range, for the types without wrapping
+// operators.
+fn halves(g: &mut Gen, ty: usize, depth: usize) uses io {
+    let what = pick(&mut g, 3);
+    print_str("(");
+    expr(&mut g, ty, depth);
+    if what == 0 { print_str(" / 2 + "); } else if what == 1 { print_str(" / 2 - "); } else { print_str(" % 11 * ("); }
+    expr(&mut g, ty, depth);
+    if what == 2 { print_str(" % 11))"); } else { print_str(" / 2)"); }
+}
+
+fn expr(g: &mut Gen, ty: usize, fuel: usize) uses io {
+    if fuel == 0 || chance(&mut g, 15) {
+        atom(&mut g, ty);
+        return;
+    }
+    let depth = fuel - 1;
+    let f = callee(&mut g, ty);
+    if f != TYPES && chance(&mut g, 50) {
+        let written = call(&mut g, f, depth);
+        if written { return; }
+    }
+    if ty == BOOL {
+        condition(&mut g, depth);
+        return;
+    }
+    let what = pick(&mut g, 20);
+    if what < 3 { conversion(&mut g, ty, depth); }
+    else if what < 6 { division(&mut g, ty, depth); }
+    else if what == 6 && chance(&mut g, 6) { pair(&mut g, ty, depth, b" + "); }
+    else if what == 7 && chance(&mut g, 6) { pair(&mut g, ty, depth, b" - "); }
+    else if what == 8 && chance(&mut g, 6) { pair(&mut g, ty, depth, b" * "); }
+    else if what < 10 && signed(ty) {
+        print_str("(-(");
+        expr(&mut g, ty, depth);
+        print_str(" / 2))");
+    }
+    else if small(ty) { halves(&mut g, ty, depth); }
+    else if what < 11 { shift(&mut g, ty, depth); }
+    else if what < 13 {
+        // The seed takes the type from the start of the first arm.
+        print_str("(if ");
+        expr(&mut g, BOOL, depth);
+        print_str(" { ");
+        g.natural = true;
+        atom(&mut g, ty);
+        g.natural = false;
+        print_str(" } else { ");
+        atom(&mut g, ty);
+        print_str(" })");
+    }
+    else if what < 14 || signed(ty) && what < 16 { pair(&mut g, ty, depth, b" +% "); }
+    else if what < 15 || signed(ty) && what < 18 { pair(&mut g, ty, depth, b" -% "); }
+    else if what < 16 || signed(ty) { pair(&mut g, ty, depth, b" *% "); }
+    else if what == 16 { pair(&mut g, ty, depth, b" & "); }
+    else if what == 17 { pair(&mut g, ty, depth, b" | "); }
+    else if what == 18 { pair(&mut g, ty, depth, b" ^ "); }
+    else {
+        print_str("(!");
+        expr(&mut g, ty, depth);
+        print_str(")");
+    }
+}
+
+// Statements.
+
+fn declare(g: &mut Gen, ty: usize, writable: bool) {
+    let i = g.count;
+    g.names[i] = g.named;
+    g.types[i] = ty as u64;
+    g.mutable[i] = 0;
+    if writable { g.mutable[i] = 1; }
+    g.count += 1;
+    g.named += 1;
+}
+
+fn show(ty: usize, number: u64) uses io {
+    if ty == BOOL { print_str("print_bool("); } else if signed(ty) { print_str("print_int("); } else { print_str("print_uint("); }
+    variable(number);
+    if ty != BOOL { if signed(ty) { print_str(" as i64"); } else { print_str(" as u64"); } }
+    print_str("); print_str(\" \");\n");
+}
+
+// A value with a known type, which may be a conditional.
+fn value(g: &mut Gen, ty: usize, depth: usize) uses io {
+    if small(ty) || !chance(&mut g, 25) {
+        expr(&mut g, ty, depth);
+        return;
+    }
+    print_str("if ");
+    expr(&mut g, BOOL, depth - 1);
+    print_str(" { ");
+    expr(&mut g, ty, depth - 1);
+    if chance(&mut g, 40) {
+        print_str(" } else if ");
+        expr(&mut g, BOOL, depth - 1);
+        print_str(" { ");
+        expr(&mut g, ty, depth - 1);
+    }
+    print_str(" } else { ");
+    expr(&mut g, ty, depth - 1);
+    print_str(" }");
+}
+
+fn binding(g: &mut Gen, ty: usize, depth: usize) uses io {
+    if g.count == VARS { return; }
+    let writable = chance(&mut g, 75);
+    let number = g.named;
+    print_str("let ");
+    if writable { print_str("mut "); }
+    variable(number);
+    print_str(": ");
+    type_name(ty);
+    print_str(" = ");
+    value(&mut g, ty, depth);
+    print_str(";\n");
+    declare(&mut g, ty, writable);
+    show(ty, number);
+}
+
+fn assignment(g: &mut Gen, ty: usize) uses io {
+    let v = find(&mut g, ty, true);
+    if v == VARS { return; }
+    let number = g.names[v];
+    variable(number);
+    let what = pick(&mut g, 8);
+    if ty == BOOL || small(ty) || what > 3 {
+        print_str(" = ");
+        value(&mut g, ty, 3);
+    } else if what == 0 { print_str(" >>= 1"); }
+    else if what == 1 { print_str(" %= 97"); }
+    else if what == 2 || signed(ty) { print_str(" /= 3"); }
+    else {
+        print_str(" ^= ");
+        expr(&mut g, ty, 2);
+    }
+    print_str(";\n");
+    show(ty, number);
+}
+
+// Declare an array or a vector.
+fn sequence(g: &mut Gen) uses io {
+    if g.seq_count == SEQS { return; }
+    let vector = chance(&mut g, 50);
+    let mut ty = pick(&mut g, TYPES);
+    if chance(&mut g, 40) { ty = 1; }
+    if !elemental(ty) || vector && !growable(ty) { ty = 4; }
+    let writable = vector || chance(&mut g, 85);
+    let mut long: usize = 0;
+    print_str("let ");
+    if writable { print_str("mut "); }
+    variable(g.named);
+    if vector {
+        print_str(": Vec<");
+        type_name(ty);
+        print_str("> = vec_new();\n");
+        enlist(&mut g, VECTOR, ty, 0, true);
+        return;
+    }
+    print_str(": [");
+    type_name(ty);
+    print_str("; ");
+    let twin = holder(&mut g, ty, false, false);
+    if twin != SEQS && chance(&mut g, 60) { if seq(&g, twin, 1) == ARRAY { long = seq(&g, twin, 3); } }
+    if long > 0 {
+        print_uint(long as u64);
+        print_str("] = ");
+        name(&g, twin);
+    } else if chance(&mut g, 50) {
+        long = pick(&mut g, 5) + 1;
+        print_uint(long as u64);
+        print_str("] = [");
+        let mut i: usize = 0;
+        while i < long
+            decreases long - i
+        {
+            if i > 0 { print_str(", "); }
+            expr(&mut g, ty, 1);
+            i += 1;
+        }
+        print_str("]");
+    } else {
+        long = pick(&mut g, 9) + 1;
+        if chance(&mut g, 10) { long += 700; }
+        print_uint(long as u64);
+        print_str("] = [");
+        let v = find(&mut g, ty, false);
+        if ty == BOOL || v == VARS { literal(&mut g, ty); } else { variable(g.names[v]); }
+        print_str("; ");
+        print_uint(long as u64);
+        print_str("]");
+    }
+    print_str(";\n");
+    enlist(&mut g, ARRAY, ty, long, writable);
+}
+
+// Print every element.
+fn dump(g: &mut Gen, q: usize) uses io {
+    let ty = seq(&g, q, 2);
+    let number = g.named;
+    g.named += 1;
+    print_str("let mut c");
+    print_uint(number);
+    print_str(": usize = 0;\nwhile c");
+    print_uint(number);
+    print_str(" < ");
+    length(&g, q);
+    print_str(" decreases ");
+    length(&g, q);
+    print_str(" - c");
+    print_uint(number);
+    print_str(" { ");
+    if ty == BOOL { print_str("print_bool("); } else if signed(ty) { print_str("print_int("); } else { print_str("print_uint("); }
+    name(&g, q);
+    print_str("[c");
+    print_uint(number);
+    print_str("]");
+    if ty != BOOL && ty != 4 && ty != 9 { print_str(" as u64"); }
+    print_str("); print_str(\",\"); c");
+    print_uint(number);
+    print_str(" += 1; }\n");
+}
+
+fn grow(g: &mut Gen, q: usize) uses io {
+    let ty = seq(&g, q, 2);
+    let mut what = pick(&mut g, 10);
+    let seqs = g.seqs;
+    let recs = g.recs;
+    // The seed takes no reads of the vector in the other arguments.
+    mark(&mut g, q, LENT);
+    let other = holder(&mut g, ty, false, false);
+    // It has no removal from a field with bytes.
+    if what > 2 && what < 5 && ty == 1 && seq(&g, q, 6) != 0 { what = 5; }
+    if what < 3 && (ty == 1 || ty > 3 && ty < 6 && other != SEQS) {
+        print_str("if vec_try_reserve(&mut ");
+        name(&g, q);
+        print_str(", ");
+        if other == SEQS {
+            print_str("11) { vec_extend_from_slice(&mut ");
+            name(&g, q);
+            print_str(", b\"\\x00 a \\\"text\\\"\"); }\n");
+            g.seqs = seqs;
+            g.recs = recs;
+            return;
+        }
+        length(&g, other);
+        print_str(") { vec_extend_from_slice(&mut ");
+        name(&g, q);
+        print_str(", &");
+        part(&mut g, other, false);
+        print_str("); }\n");
+        g.seqs = seqs;
+        g.recs = recs;
+        return;
+    }
+    if what < 5 {
+        let k = roll(&mut g, 3);
+        print_str("if ");
+        length(&g, q);
+        print_str(" > ");
+        print_uint(k);
+        print_str(" {\nlet r = vec_remove(&mut ");
+        name(&g, q);
+        print_str(", ");
+        print_uint(k);
+        print_str(");\n");
+        if ty == BOOL { print_str("print_bool(r"); } else if signed(ty) { print_str("print_int(r"); } else { print_str("print_uint(r as u64"); }
+        print_str("); print_str(\" \");\n}\n");
+        g.seqs = seqs;
+        g.recs = recs;
+        return;
+    }
+    // One element more than reserved needs room that is left over.
+    let count = pick(&mut g, 4);
+    let mut more = count;
+    if chance(&mut g, 1) { more += 1; }
+    print_str("if vec_try_reserve(&mut ");
+    name(&g, q);
+    print_str(", ");
+    print_uint(count as u64);
+    print_str(") {\n");
+    while more > 0
+        decreases more
+    {
+        more -= 1;
+        print_str("vec_push(&mut ");
+        name(&g, q);
+        print_str(", ");
+        expr(&mut g, ty, 2);
+        print_str(");\n");
+    }
+    print_str("}\n");
+    g.seqs = seqs;
+    g.recs = recs;
+}
+
+fn store(g: &mut Gen, q: usize) uses io {
+    let ty = seq(&g, q, 2);
+    let guarded = seq(&g, q, 1) != ARRAY;
+    if guarded {
+        let k = roll(&mut g, 4);
+        print_str("if ");
+        length(&g, q);
+        print_str(" > ");
+        print_uint(k);
+        print_str(" { ");
+        name(&g, q);
+        print_str("[");
+        print_uint(k);
+        print_str("]");
+    } else { place(&mut g, q); }
+    let what = pick(&mut g, 8);
+    if ty == 4 && what < 3 {
+        if what == 0 { print_str(" >>= 1;"); } else if what == 1 { print_str(" %= 1000;"); } else { print_str(" ^= 21;"); }
+    } else {
+        print_str(" = ");
+        expr(&mut g, ty, 2);
+        print_str(";");
+    }
+    if guarded { print_str(" }"); }
+    print_str("\n");
+}
+
+fn memory(g: &mut Gen) uses io {
+    let what = pick(&mut g, 12);
+    let q = holder(&mut g, TYPES, false, false);
+    if what < 4 || q == SEQS {
+        sequence(&mut g);
+        return;
+    }
+    if what < 7 {
+        let v = holder(&mut g, TYPES, true, true);
+        if v != SEQS {
+            grow(&mut g, v);
+            return;
+        }
+    }
+    if what < 10 {
+        let w = holder(&mut g, TYPES, true, false);
+        if w != SEQS {
+            // The seed refuses this for the bytes of a &mut Vec<u8>.
+            if seq(&g, w, 1) != LOANED || seq(&g, w, 2) != 1 {
+                store(&mut g, w);
+                return;
+            }
+        }
+    }
+    if seq(&g, q, 2) == 1 && chance(&mut g, 50) {
+        print_str("print_bytes(&");
+        part(&mut g, q, false);
+        print_str(");\n");
+        return;
+    }
+    dump(&mut g, q);
+}
+
+// Return whether control can reach the end. No statement may follow one
+// that never completes.
+fn body(g: &mut Gen, depth: usize, many: usize) -> bool uses io {
+    let count = g.count;
+    let seqs = g.seq_count;
+    let recs = g.rec_count;
+    let mut open = true;
+    print_str("{\n");
+    let mut left = pick(&mut g, many) + 1;
+    while left > 0 && open
+        decreases left
+    {
+        left -= 1;
+        open = statement(&mut g, depth);
+    }
+    if open && chance(&mut g, 6) {
+        leave(&mut g);
+        open = false;
+    }
+    print_str("}\n");
+    g.count = count;
+    g.seq_count = seqs;
+    g.rec_count = recs;
+    return open;
+}
+
+fn leave(g: &mut Gen) uses io {
+    let ty = g.ret;
+    if ty >= STRUCTS {
+        if ty < OPTIONS {
+            let kind = (ty - STRUCTS) / 3;
+            let r = find_rec(&mut g, kind, false);
+            print_str("return ");
+            if kind == OWNER && r != RECS && chance(&mut g, 60) {
+                if rec(&g, r, 4) == 1 {
+                    variable(g.recs[r * REC]);
+                    print_str(";\n");
+                    return;
+                }
+            }
+            record(&mut g, kind, 1);
+            print_str(";\n");
+            return;
+        }
+        if chance(&mut g, 30) {
+            print_str("return None;\n");
+            return;
+        }
+        print_str("return Some(");
+        if ty == OPTIONS + TYPES { record(&mut g, 0, 1); } else { expr(&mut g, ty - OPTIONS, 2); }
+        print_str(");\n");
+        return;
+    }
+    print_str("return ");
+    expr(&mut g, ty, 2);
+    print_str(";\n");
+}
+
+fn choice(g: &mut Gen, depth: usize) -> bool uses io {
+    print_str("if ");
+    expr(&mut g, BOOL, 2);
+    print_str(" ");
+    let mut open = body(&mut g, depth, 3);
+    if chance(&mut g, 30) {
+        print_str("else if ");
+        expr(&mut g, BOOL, 2);
+        print_str(" ");
+        let second = body(&mut g, depth, 2);
+        open = open || second;
+    }
+    if !chance(&mut g, 50) { return true; }
+    print_str("else ");
+    let last = body(&mut g, depth, 3);
+    return open || last;
+}
+
+// The measure of a loop whose counter stays below the limit. Most of them
+// descend. A variable that the loop assigns, or a negative one, can make
+// the check fail in a later round.
+fn measure(g: &mut Gen, counter: u64, limit: u64) uses io {
+    let what = pick(&mut g, 12);
+    if what == 0 { return; }
+    let ty = pick(&mut g, TYPES - 1) + 1;
+    let v = find(&mut g, ty, what == 11);
+    print_str(" decreases ");
+    if g.const_count > 0 && what != 11 && chance(&mut g, 40) {
+        g.natural = true;
+        let kind = pick(&mut g, I8 - 1) + 1;
+        let written = constant(&mut g, kind);
+        g.natural = false;
+        if written { print_str(" + "); }
+    }
+    if v == VARS || what < 5 {
+        print_uint(limit);
+        print_str(" - c");
+        print_uint(counter);
+        return;
+    }
+    let number = g.names[v];
+    if what < 9 {
+        print_str("(");
+        print_uint(limit + 1);
+        print_str(" - c");
+        print_uint(counter);
+        print_str(") * ");
+        variable(number);
+        if what == 6 { print_str(" * 18446744073709551615u64"); }
+        if what > 6 { print_str(" * "); variable(number); }
+        if what == 8 { print_str(" - 1"); }
+    } else if what < 11 {
+        variable(number);
+        if what == 9 { print_str(" * 3"); }
+        print_str(" + "); print_uint(limit);
+        print_str(" - c");
+        print_uint(counter);
+    } else { variable(number); print_str(" - 0"); }
+}
+
+// The counter is not in the table of variables, so that nothing else
+// assigns it.
+fn repeat(g: &mut Gen, depth: usize) uses io {
+    let number = g.named;
+    g.named += 1;
+    print_str("let mut c");
+    print_uint(number);
+    print_str(": u32 = 0;\nwhile c");
+    print_uint(number);
+    print_str(" < ");
+    let limit = roll(&mut g, 5);
+    print_uint(limit);
+    if chance(&mut g, 30) {
+        print_str(" && ");
+        g.loops += 1;
+        expr(&mut g, BOOL, 2);
+        g.loops -= 1;
+    }
+    measure(&mut g, number, limit);
+    print_str(" {\nc");
+    print_uint(number);
+    print_str(" += 1;\n");
+    g.loops += 1;
+    g.inside += 1;
+    let _ = body(&mut g, depth, 4);
+    g.inside -= 1;
+    g.loops -= 1;
+    print_str("}\n");
+}
+
+// Statements about structs, options and enums.
+
+fn new_record(g: &mut Gen, kind: usize) uses io {
+    if g.rec_count == RECS || g.seq_count + 2 > SEQS { return; }
+    let writable = chance(&mut g, 80);
+    print_str("let ");
+    if writable { print_str("mut "); }
+    variable(g.named);
+    print_str(" = ");
+    record(&mut g, kind, 2);
+    print_str(";\n");
+    enlist_rec(&mut g, kind, writable, true);
+}
+
+fn show_fields(g: &Gen, number: u64, kind: usize, deeper: bool) uses io {
+    let count = g.fields[kind * 8] as usize;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = g.fields[kind * 8 + 1 + i] as usize;
+        if ty == BOOL { print_str("print_bool("); } else if signed(ty) { print_str("print_int("); } else { print_str("print_uint("); }
+        variable(number);
+        if deeper { print_str(".b2"); }
+        print_str(".a");
+        print_uint(i as u64);
+        if ty != BOOL { if signed(ty) { print_str(" as i64"); } else { print_str(" as u64"); } }
+        print_str("); print_str(\"/\");\n");
+        i += 1;
+    }
+}
+
+fn change(g: &mut Gen, r: usize) uses io {
+    let kind = rec(&g, r, 1);
+    let what = pick(&mut g, 10);
+    if what < 2 {
+        variable(g.recs[r * REC]);
+        print_str(" = ");
+        record(&mut g, kind, 1);
+        print_str(";\n");
+        return;
+    }
+    if what == 2 && kind == OWNER {
+        variable(g.recs[r * REC]);
+        print_str(".b2 = ");
+        record(&mut g, 0, 1);
+        print_str(";\n");
+        return;
+    }
+    let count = g.fields[kind * 8] as usize;
+    let i = pick(&mut g, count);
+    let ty = g.fields[kind * 8 + 1 + i] as usize;
+    variable(g.recs[r * REC]);
+    print_str(".a");
+    print_uint(i as u64);
+    if ty != BOOL && what < 5 {
+        if what == 3 { print_str(" /= 3;\n"); } else { print_str(" %= 50;\n"); }
+        return;
+    }
+    print_str(" = ");
+    expr(&mut g, ty, 2);
+    print_str(";\n");
+}
+
+// Bind the value of an option whose type is that of a result.
+fn receive(g: &mut Gen, ty: usize) {
+    if ty == OPTIONS + TYPES { enlist_rec(&mut g, 0, false, true); }
+    else { declare(&mut g, ty - OPTIONS, false); }
+}
+
+// A finished function that returns an option, or TYPES.
+fn optional(g: &mut Gen) -> usize {
+    let total = g.total;
+    if g.calls == 0 || g.loops > 1 || total == 0 { return TYPES; }
+    let start = pick(&mut g, total);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        let f = (start + i) % total;
+        if g.funcs[f * ROW] >= OPTIONS as u64 { return f; }
+        i += 1;
+    }
+    return TYPES;
+}
+
+fn examine(g: &mut Gen, depth: usize) -> bool uses io {
+    let f = optional(&mut g);
+    if f == TYPES || g.count + 1 >= VARS || g.rec_count + 1 >= RECS { return true; }
+    let ty = g.funcs[f * ROW] as usize;
+    let count = g.count;
+    let recs = g.rec_count;
+    if g.ret >= OPTIONS && chance(&mut g, 50) {
+        print_str("let ");
+        variable(g.named);
+        print_str(" = ");
+        let written = call(&mut g, f, 1);
+        if !written { print_str("fallback()"); }
+        print_str("?;\n");
+        // The name of a function without arguments that fit stays unused.
+        if written { receive(&mut g, ty); } else { g.named += 1; }
+        return true;
+    }
+    print_str("match ");
+    let written = call(&mut g, f, 1);
+    if !written { print_str("fallback()"); }
+    print_str(" {\nSome(");
+    variable(g.named);
+    print_str(") => ");
+    if written { receive(&mut g, ty); } else { g.named += 1; }
+    let first = body(&mut g, depth, 3);
+    g.count = count;
+    g.rec_count = recs;
+    print_str("None => ");
+    let second = body(&mut g, depth, 2);
+    print_str("}\n");
+    return first || second;
+}
+
+fn variants(g: &mut Gen, depth: usize) -> bool uses io {
+    print_str("match me(");
+    let calls = g.calls;
+    g.calls = 0;
+    expr(&mut g, 4, 1);
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        print_str(", ");
+        let ty = g.held[i] as usize;
+        expr(&mut g, ty, 1);
+        i += 1;
+    }
+    print_str(") {\nE::A => ");
+    g.calls = calls;
+    let mut open = body(&mut g, depth, 2);
+    let count = g.count;
+    if g.count + 2 < VARS {
+        print_str("E::C(");
+        variable(g.named);
+        let one = g.held[1] as usize;
+        declare(&mut g, one, false);
+        print_str(", ");
+        variable(g.named);
+        let two = g.held[2] as usize;
+        declare(&mut g, two, false);
+        print_str(") => ");
+        let more = body(&mut g, depth, 3);
+        open = open || more;
+        g.count = count;
+        if chance(&mut g, 60) {
+            print_str("E::B(");
+            variable(g.named);
+            let ty = g.held[0] as usize;
+            declare(&mut g, ty, false);
+            print_str(") => ");
+            let third = body(&mut g, depth, 2);
+            open = open || third;
+            g.count = count;
+            print_str("E::D(");
+            variable(g.named);
+            let last = g.held[3] as usize;
+            declare(&mut g, last, false);
+            print_str(") => ");
+            let fourth = body(&mut g, depth, 2);
+            g.count = count;
+            print_str("}\n");
+            return open || fourth;
+        }
+    }
+    print_str("_ => ");
+    let rest = body(&mut g, depth, 2);
+    print_str("}\n");
+    return open || rest;
+}
+
+fn cases(g: &mut Gen, depth: usize) -> bool uses io {
+    let ty = pick(&mut g, 4) + 1;
+    print_str("match (");
+    expr(&mut g, ty, 2);
+    print_str(" % 5");
+    type_name(ty);
+    print_str(") {\n");
+    let mut open = false;
+    let mut k: u64 = roll(&mut g, 3);
+    while k < 5
+        decreases 5 - k
+    {
+        print_uint(k);
+        print_str(" => ");
+        let more = body(&mut g, depth, 2);
+        open = open || more;
+        k += 1 + roll(&mut g, 3);
+    }
+    print_str("_ => ");
+    let rest = body(&mut g, depth, 2);
+    print_str("}\n");
+    return open || rest;
+}
+
+fn count_up(g: &mut Gen, depth: usize) uses io {
+    let number = g.named;
+    g.named += 1;
+    print_str("for c");
+    print_uint(number);
+    print_str(" in 0..");
+    print_uint(roll(&mut g, 4));
+    print_str("usize {\nprint_uint(c");
+    print_uint(number);
+    print_str(" as u64);\n");
+    g.loops += 1;
+    g.inside += 1;
+    let _ = body(&mut g, depth, 3);
+    g.inside -= 1;
+    g.loops -= 1;
+    print_str("}\n");
+}
+
+fn shapes(g: &mut Gen, depth: usize) -> bool uses io {
+    let what = pick(&mut g, 16);
+    if what < 4 || depth == 0 && what > 8 {
+        let kind = pick(&mut g, 3);
+        new_record(&mut g, kind);
+        return true;
+    }
+    if what < 9 {
+        let r = find_rec(&mut g, ANY, true);
+        if r != RECS {
+            if what < 8 { change(&mut g, r); }
+            else {
+                show_fields(&g, g.recs[r * REC], rec(&g, r, 1), false);
+                if rec(&g, r, 1) == OWNER { show_fields(&g, g.recs[r * REC], 0, true); }
+            }
+        }
+        return true;
+    }
+    if what < 12 { return examine(&mut g, depth - 1); }
+    if what == 12 { return variants(&mut g, depth - 1); }
+    if what == 13 { return cases(&mut g, depth - 1); }
+    count_up(&mut g, depth - 1);
+    return true;
+}
+
+fn result_type(ty: usize) uses io {
+    if ty < STRUCTS { type_name(ty); return; }
+    if ty < OPTIONS {
+        print_str("P");
+        print_uint(((ty - STRUCTS) / 3) as u64);
+        return;
+    }
+    print_str("Option<");
+    if ty == OPTIONS + TYPES { print_str("P0"); } else { type_name(ty - OPTIONS); }
+    print_str(">");
+}
+
+// The seed takes no i8 and i16 in a struct.
+fn storable(g: &mut Gen) -> usize {
+    let ty = pick(&mut g, TYPES);
+    if small(ty) { return 4; }
+    return ty;
+}
+
+// The structs and the enum, with a function for each that makes one.
+fn types(g: &mut Gen) uses io {
+    let mut k: usize = 0;
+    while k < 3
+        decreases 3 - k
+    {
+        let count = pick(&mut g, 5) + 2;
+        g.fields[k * 8] = count as u64;
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            g.fields[k * 8 + 1 + i] = storable(&mut g) as u64;
+            i += 1;
+        }
+        if k < 2 { print_str("#[derive(Copy)]\n"); }
+        exported(&g);
+        print_str("struct P");
+        print_uint(k as u64);
+        print_str(" { ");
+        fields(&g, k, false);
+        print_str(" }\n");
+        exported(&g);
+        print_str("fn mk");
+        print_uint(k as u64);
+        print_str("(");
+        i = 0;
+        while i < count
+            decreases count - i
+        {
+            if i > 0 { print_str(", "); }
+            print_str("x");
+            print_uint(i as u64);
+            print_str(": ");
+            type_name(g.fields[k * 8 + 1 + i] as usize);
+            i += 1;
+        }
+        if k == OWNER { print_str(", p: P0"); }
+        print_str(") -> P");
+        print_uint(k as u64);
+        if k == OWNER { print_str(" uses alloc"); }
+        print_str(" { P");
+        print_uint(k as u64);
+        print_str(" { ");
+        fields(&g, k, true);
+        print_str(" } }\n");
+        k += 1;
+    }
+    let mut v: usize = 0;
+    while v < 4
+        decreases 4 - v
+    {
+        // The payload is a natural number, or a bool.
+        let mut ty = pick(&mut g, 6);
+        if ty == 2 { ty = 8; }
+        g.held[v] = ty as u64;
+        v += 1;
+    }
+    // An enum has room for 15 bytes.
+    if g.held[1] > 3 && g.held[2] > 3 && g.held[1] < 6 && g.held[2] < 6 { g.held[1] = 1; }
+    print_str("#[derive(Copy)]\n");
+    exported(&g);
+    print_str("enum E { A, B(");
+    type_name(g.held[0] as usize);
+    print_str("), C(");
+    type_name(g.held[1] as usize);
+    print_str(", ");
+    type_name(g.held[2] as usize);
+    print_str("), D(");
+    type_name(g.held[3] as usize);
+    print_str(") }\n");
+    exported(&g);
+    print_str("fn me(k: u64, x: ");
+    type_name(g.held[0] as usize);
+    print_str(", y: ");
+    type_name(g.held[1] as usize);
+    print_str(", z: ");
+    type_name(g.held[2] as usize);
+    print_str(", w: ");
+    type_name(g.held[3] as usize);
+    print_str(") -> E {\nif k % 4 == 0 { return E::A; }\nif k % 4 == 1 { return E::B(x); }\nif k % 4 == 2 { return E::C(y, z); }\nreturn E::D(w);\n}\n");
+    exported(&g);
+    print_str("fn fallback() -> Option<u64> { return Some(3); }\n");
+}
+
+fn fields(g: &Gen, k: usize, given: bool) uses io {
+    let count = g.fields[k * 8] as usize;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { print_str(", "); }
+        if !given { exported(&g); }
+        print_str("a");
+        print_uint(i as u64);
+        print_str(": ");
+        if given { print_str("x"); print_uint(i as u64); }
+        else { type_name(g.fields[k * 8 + 1 + i] as usize); }
+        if k == OWNER && i == 0 { if given { print_str(", b0: vec_new()"); } else { print_str(", "); exported(&g); print_str("b0: Vec<u8>"); } }
+        i += 1;
+    }
+    if k == OWNER { if given { print_str(", b1: vec_new(), b2: p"); } else { print_str(", "); exported(&g); print_str("b1: Vec<u64>, "); exported(&g); print_str("b2: P0"); } }
+}
+
+fn statement(g: &mut Gen, depth: usize) -> bool uses io {
+    if g.level > 0 && g.inside > 0 && chance(&mut g, 5) {
+        print_str("if ");
+        expr(&mut g, BOOL, 1);
+        if chance(&mut g, 50) { print_str(" { break; }\n"); } else { print_str(" { continue; }\n"); }
+        return true;
+    }
+    if g.level > 1 && chance(&mut g, 35) { return shapes(&mut g, depth); }
+    if g.level > 0 && chance(&mut g, 40) {
+        memory(&mut g);
+        return true;
+    }
+    let what = pick(&mut g, 20);
+    let ty = pick(&mut g, TYPES);
+    if what < 6 || depth == 0 && what < 12 { binding(&mut g, ty, 3); }
+    else if what < 12 || depth == 0 { assignment(&mut g, ty); }
+    else if what < 15 { return choice(&mut g, depth - 1); }
+    else if what < 17 { repeat(&mut g, depth - 1); }
+    else if what == 17 { return body(&mut g, depth - 1, 3); }
+    else if what == 18 { print_str("println();\n"); }
+    else { print_str("print_str(\"\\\"\\x41\\t\\\\誠\\n\");\n"); }
+    return true;
+}
+
+fn borrow(ty: usize, loan: usize) uses io {
+    if loan == SLICE_MUT || loan == VEC_MUT { print_str("&mut "); } else { print_str("&"); }
+    if loan == VEC || loan == VEC_MUT { print_str("Vec<"); } else { print_str("["); }
+    type_name(ty);
+    if loan == VEC || loan == VEC_MUT { print_str(">"); } else { print_str("]"); }
+}
+
+// Clauses of a function with this number of parameters. Some fail for a
+// few of the values. A measure has nothing to compare with unless the call
+// before left it behind, since no function calls itself.
+fn promises(g: &mut Gen, count: usize) uses io {
+    let mut number = count;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = g.funcs[g.total * ROW + 2 + i];
+        if ty > 0 && ty < I8 as u64 { number = i; }
+        i += 1;
+    }
+    let what = pick(&mut g, 6);
+    if number < count {
+        if what == 0 {
+            print_str("\nrequires ");
+            variable(number as u64);
+            print_str(" != ");
+            print_uint(roll(&mut g, 60) + 40);
+        }
+        if what == 1 || (what == 2 && g.ret >= TYPES) {
+            print_str("\nensures ");
+            variable(number as u64);
+            print_str(" != ");
+            print_uint(roll(&mut g, 50));
+        }
+        if what > 0 && what < 4 {
+            print_str("\ndecreases ");
+            variable(number as u64);
+        }
+    }
+    if what > 1 && what < 5 && g.ret > BOOL && g.ret < TYPES {
+        // Inline, so it is checked in a module as well.
+        print_str("\nensures result != ");
+        print_uint(roll(&mut g, 50));
+    }
+}
+
+fn function(g: &mut Gen, last: bool) uses io {
+    let f = g.total;
+    let at = f * ROW;
+    g.count = 0;
+    g.seq_count = 0;
+    g.rec_count = 0;
+    g.inside = 0;
+    g.named = 0;
+    g.loops = 0;
+    g.calls = 3;
+    g.ret = 1;
+    let mut count: usize = 0;
+    if !last {
+        g.ret = pick(&mut g, TYPES);
+        if g.level > 1 && chance(&mut g, 50) {
+            if small(g.ret) { g.ret = 4; }
+            if chance(&mut g, 20) { g.ret = TYPES; }
+            if g.ret == TYPES || chance(&mut g, 65) { g.ret += OPTIONS; } else {
+                let kind = pick(&mut g, 3);
+                g.ret = STRUCTS + 3 * kind;
+            }
+        }
+        count = pick(&mut g, 9);
+        if g.level > 0 && chance(&mut g, 40) { count += pick(&mut g, 9); }
+    }
+    if g.module > 0 { print_str("pub "); }
+    print_str("fn f");
+    print_uint(f as u64);
+    print_str("(");
+    g.funcs[at] = g.ret as u64;
+    g.funcs[at + 1] = count as u64;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { print_str(", "); }
+        let ty = pick(&mut g, TYPES);
+        g.funcs[at + 2 + i] = ty as u64;
+        variable(i as u64);
+        print_str(": ");
+        let structure = g.level > 1 && g.rec_count < 6 && chance(&mut g, 25);
+        if structure {
+            let kind = pick(&mut g, 3);
+            let mut loan = pick(&mut g, 3);
+            // The seed takes no owned struct by value.
+            if kind == OWNER && loan == 0 { loan = 1; }
+            g.funcs[at + 2 + i] = (STRUCTS + 3 * kind + loan) as u64;
+            if loan == 1 { print_str("&"); } else if loan == 2 { print_str("&mut "); }
+            print_str("P");
+            print_uint(kind as u64);
+            enlist_rec(&mut g, kind, loan == 2, false);
+            i += 1;
+            continue;
+        }
+        let mut loan: usize = 0;
+        if g.level > 0 { loan = pick(&mut g, 4); }
+        if g.level > 0 && lendable(ty, loan) && chance(&mut g, 60) {
+            g.funcs[at + 2 + i] = (TYPES + 4 * ty + loan) as u64;
+            borrow(ty, loan);
+            let kind = if loan > 1 { LOANED } else { LOAN };
+            enlist(&mut g, kind, ty, 0, loan == SLICE_MUT || loan == VEC_MUT);
+        } else {
+            type_name(ty);
+            declare(&mut g, ty, false);
+        }
+        i += 1;
+    }
+    print_str(") -> ");
+    result_type(g.ret);
+    if g.level > 0 { print_str(" uses io, alloc"); } else { print_str(" uses io"); }
+    promises(&mut g, count);
+    print_str(" {\n");
+    let mut open = true;
+    i = 0;
+    while i < 10 && open
+        decreases 10 - i
+    {
+        open = statement(&mut g, 3);
+        i += 1;
+    }
+    let ty = g.ret;
+    if open && (ty >= STRUCTS || chance(&mut g, 50)) { leave(&mut g); }
+    else if open {
+        expr(&mut g, ty, 3);
+        print_str("\n");
+    }
+    print_str("}\n");
+    g.total += 1;
+}
+
+fn main() uses io {
+    let mut number: u64 = 0;
+    let mut level: usize = 0;
+    let mut second = false;
+    let mut left: usize = 30;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        match read_byte() {
+            Some(byte) => {
+                if byte == 32 { second = true; }
+                else if byte >= 48 && byte <= 57 {
+                    let digit = (byte - 48) as u64;
+                    if second { level = digit as usize; } else { number = number *% 10 +% digit; }
+                }
+            }
+            None => { left = 0; }
+        }
+    }
+    let mut g = Gen {
+        state: 88172645463325252u64 ^ (number *% 11400714819323198485u64), names: [0u64; 64], types: [0u64; 64],
+        mutable: [0u64; 64], count: 0, named: 0, seqs: [0u64; 192], seq_count: 0, level: level,
+        recs: [0u64; 80], rec_count: 0, fields: [0u64; 24], held: [0u64; 4], inside: 0,
+        funcs: [0u64; 108], total: 0, ret: 0, calls: 0, loops: 0, marks: 0, natural: false,
+        split: 0, module: 0, consts: [0u64; 8], const_count: 0, used: [0u64; 16],
+    };
+    left = 8;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        let _ = roll(&mut g, 2);
+    }
+    left = pick(&mut g, 4) + 1;
+    if level > 0 && chance(&mut g, 50) {
+        g.split = pick(&mut g, left) + 1;
+        g.module = 1;
+        print_str("mod a;\nmod b;\n");
+        let path = chance(&mut g, 50);
+        if !path { print_str("use b::f"); print_uint(left as u64); print_str(";\n"); }
+        print_str("fn main() -> u8 uses io, alloc { ");
+        if path { print_str("b::"); }
+        print_str("f");
+        print_uint(left as u64);
+        print_str("() % 100 }\n\n#file a\n");
+    }
+    if level > 0 { constants(&mut g); }
+    exported(&g);
+    print_str("fn mark(name: u64, value: bool) -> bool uses io { print_uint(name); print_str(\";\"); value }\n");
+    if g.level > 1 { types(&mut g); }
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        if g.split > 0 && g.total == g.split { second(&mut g); }
+        function(&mut g, false);
+    }
+    if g.split > 0 && g.total == g.split { second(&mut g); }
+    function(&mut g, true);
+    if g.split > 0 { return; }
+    // Statuses above 128 could also be signals.
+    print_str("fn main() -> u8 uses io");
+    if g.level > 0 { print_str(", alloc"); }
+    print_str(" { f");
+    print_uint((g.total - 1) as u64);
+    print_str("() % 100 }\n");
+}

@@ -1,0 +1,171 @@
+// Questions the interpreter asks about types. The validator has already
+// checked every identity.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_REFINED;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_SEQ;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::TY_TASK;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHSET;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::REFINEDEF_BASE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_types::ty_child;
+use core_types::type_def;
+use core_types::payload_list;
+
+// The base of a refinement chain.
+pub fn strip(p: &Image, ty: u64) -> u64 {
+    let mut cur = ty;
+    while tag(&p,cur) == TY_REFINED {
+        let def = type_def(&p,payload(&p,cur));
+        if tag(&p,def) != TYPEDEF_REFINE { return cur; }
+        cur = get(&p,payload(&p,def),REFINEDEF_BASE);
+    }
+    cur
+}
+
+// The refinements that `to` has and `from` lacks, base to outermost.
+pub fn missing(p: &Image, from: u64, to: u64) -> Vec<u64> uses alloc {
+    let mut found: Vec<u64> = vec_new();
+    let mut cur = to;
+    while tag(&p,cur) == TY_REFINED {
+        let id = payload(&p,cur);
+        let def = type_def(&p,id);
+        if tag(&p,def) != TYPEDEF_REFINE { break; }
+        let mut have = false;
+        let mut other = from;
+        while tag(&p,other) == TY_REFINED && !have {
+            let d = type_def(&p,payload(&p,other));
+            if tag(&p,d) != TYPEDEF_REFINE { break; }
+            if payload(&p,other) == id { have = true; }
+            other = get(&p,payload(&p,d),REFINEDEF_BASE);
+        }
+        if !have { let ok = vec_try_reserve(&mut found,1); assert ok; vec_push(&mut found,id); }
+        cur = get(&p,payload(&p,def),REFINEDEF_BASE);
+    }
+    let mut out: Vec<u64> = vec_new();
+    let ok = vec_try_reserve(&mut out,found.len());
+    assert ok;
+    let mut i = found.len();
+    while i > 0 { i -= 1; vec_push(&mut out,found[i]); }
+    out
+}
+
+// What to look for in a type and everything it stores inline or owns.
+pub const REFINEMENT: u64 = 0;
+pub const LINEAR: u64 = 1;
+pub const STORAGE: u64 = 2;
+
+pub fn mentions(p: &Image, ty: u64, what: u64) -> bool uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    add(&mut todo,ty);
+    let mut next = 0usize;
+    while next < todo.len() {
+        let t = todo[next];
+        next += 1;
+        let k = tag(&p,t);
+        if what == REFINEMENT && (k == TY_REFINED || k == TY_MATHNAT) { return true; }
+        if what == LINEAR && k == TY_TASK { return true; }
+        if what == STORAGE && (k == TY_BOX || k == TY_VEC || k == TY_SHARED) { return true; }
+        if k == TY_ARRAY || k == TY_OPTION || k == TY_BOX || k == TY_VEC || k == TY_SHARED
+            || what == REFINEMENT && (k == TY_SLICE || k == TY_SEQ || k == TY_MATHSET) { add(&mut todo,ty_child(&p,t)); }
+        if what == REFINEMENT && k == TY_MATHMAP {
+            add(&mut todo,get(&p,payload(&p,t),MAPTY_0));
+            add(&mut todo,get(&p,payload(&p,t),MAPTY_1));
+        }
+        if k != TY_STRUCT && k != TY_ENUM && k != TY_REFINED { continue; }
+        let id = payload(&p,t);
+        let mut known = false;
+        for i in 0usize..seen.len() { if seen[i] == id { known = true; } }
+        if known { continue; }
+        add(&mut seen,id);
+        let def = type_def(&p,id);
+        let body = payload(&p,def);
+        if tag(&p,def) == TYPEDEF_STRUCT {
+            if what == LINEAR && get(&p,body,STRUCTDEF_LINEAR) == 1 { return true; }
+            let fields = get(&p,body,STRUCTDEF_FIELDS);
+            for i in 0usize..len(&p,fields) { add(&mut todo,get(&p,item(&p,fields,i),FIELDDEF_TY)); }
+        } else if tag(&p,def) == TYPEDEF_ENUM {
+            let rows = get(&p,body,ENUMDEF_PAYLOADS);
+            for i in 0usize..len(&p,rows) {
+                let row = item(&p,rows,i);
+                for j in 0usize..len(&p,row) { add(&mut todo,item(&p,row,j)); }
+            }
+        } else { add(&mut todo,get(&p,body,REFINEDEF_BASE)); }
+    }
+    false
+}
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+// Not a scalar and not unit.
+pub fn is_aggregate(p: &Image, ty: u64) -> bool {
+    let t = strip(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_ENUM { return enum_has_payloads(&p,payload(&p,t)); }
+    k == TY_ARRAY || k == TY_SLICE || k == TY_STRUCT || k == TY_OPTION || k == TY_VEC || k == TY_BOX || k == TY_SHARED
+}
+
+// Storage layouts of the named types, computed once: records can occur
+// exponentially often in a by-value type. 0 is unknown and 1 too large.
+pub struct Layouts { pub known: Vec<u64>, pub missing: u64 }
+
+pub fn layouts(p: &Image) -> Layouts uses alloc {
+    let mut m = Layouts { known: vec_new(), missing: 0 };
+    let n = len(&p,get(&p,p.root,core_ids::PROGRAM_TYPES));
+    for i in 0usize..n { add(&mut m.known,0); }
+    m
+}
+
+pub fn enum_has_payloads(p: &Image, id: u64) -> bool {
+    let def = type_def(&p,id);
+    if tag(&p,def) != TYPEDEF_ENUM { return false; }
+    let rows = get(&p,payload(&p,def),ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,rows) { if len(&p,item(&p,rows,i)) > 0 { return true; } }
+    false
+}
+
+pub fn variant_count(p: &Image, id: u64) -> usize {
+    let def = type_def(&p,id);
+    if tag(&p,def) != TYPEDEF_ENUM { return 0; }
+    len(&p,get(&p,payload(&p,def),ENUMDEF_VARIANTS))
+}
+
+// The payload types of a variant, or the field list of a struct (whose
+// items are FieldDef records).
+pub fn variant_types(p: &Image, id: u64, variant: u64) -> u64 {
+    payload_list(&p,payload(&p,type_def(&p,id)),variant)
+}
+pub fn struct_fields(p: &Image, id: u64) -> u64 {
+    let def = type_def(&p,id);
+    if tag(&p,def) != TYPEDEF_STRUCT { return 0; }
+    get(&p,payload(&p,def),STRUCTDEF_FIELDS)
+}
+pub fn field_type(p: &Image, fields: u64, i: usize) -> u64 { get(&p,item(&p,fields,i),FIELDDEF_TY) }

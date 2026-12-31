@@ -1,0 +1,265 @@
+// The shared store of native proof witnesses. A witness is only a hint: it
+// is replayed against the goal at hand before it counts, so nothing here
+// can make a proof pass.
+//
+// Each producer key has a directory, STORE/<64 hex digits>/evidence. The
+// lock on that directory covers one key from the lookup to the publication
+// of a new witness. Every file is named inside the open directory, so a
+// directory that is moved or replaced meanwhile receives nothing.
+//
+// Interface
+//   directory(root)                 the store below a cache root
+//   acquire(store, key)             lock the directory of a key
+//   read(slot, data)                HIT, MISS, REJECTED or UNAVAILABLE
+//   discard(slot), publish(slot, data), release(slot)
+//   trim_due(store, now)            whether to look at the size again
+//   trim(store, budget)             remove the oldest witnesses
+use cert_text::copy;
+use src_object::below;
+use std::little_endian::load64;
+
+pub const HIT: usize = 0;
+pub const MISS: usize = 1;
+pub const REJECTED: usize = 2;
+pub const DISABLED: usize = 3;
+pub const UNAVAILABLE: usize = 4;
+const STATUS: [u8; 38] = b"hit miss rejected disabled unavailable";
+
+pub fn status(code: usize) -> Vec<u8> uses alloc { cert_text::word(&STATUS,code) }
+
+pub const LARGEST: usize = 1048576;
+// Trimming reads every entry of a store that can hold hundreds of
+// thousands. What is written within this time may exceed the limit until
+// the next pass.
+const INTERVAL: u64 = 3600;
+const EVIDENCE: [u8; 8] = b"evidence";
+const STAGING: [u8; 8] = b".staging";
+
+const MISSING: i64 = -2;
+const INVALID: i64 = -22;
+const TOO_LARGE: i64 = -27;
+
+// `held` is the locked directory, or an error.
+pub struct Slot { pub held: i64, pub path: Vec<u8> }
+
+// The first write and every later read must name one store, also when a
+// parent is a link.
+pub fn directory(root: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = below(&root,b"witnesses/v2");
+    let _made = host::create_directories(&path);
+    let whole = match host::canonical(&path) { Ok(real) => real, Err(_) => { return path; }, };
+    whole
+}
+
+// 1 when `path` still names the open directory, 0 when it does not, or an
+// error. Trimming can remove an idle directory that another program waits
+// for.
+fn same_directory(held: i64, path: &[u8]) -> i64 uses fs {
+    let mut now = [0u8;80];
+    let there = host_calls::sys_stat(&path,false,&mut now);
+    if there == MISSING { return 0; }
+    if there < 0 { return there; }
+    if load64(&now,0) & 0o170000 != host::DIRECTORY { return INVALID; }
+    let mut own = [0u8;64];
+    let known = os_file_stat(held,&mut own);
+    if known < 0 { return known; }
+    if load64(&own,40) == load64(&now,24) && load64(&own,48) == load64(&now,32) { 1 } else { 0 }
+}
+
+fn open_key(store: &[u8], key: &[u8], create: bool) -> i64 uses fs {
+    let parent = host_calls::sys_folder(-1,&store,false);
+    if parent < 0 { return parent; }
+    let held = host_calls::sys_folder(parent,&key,create);
+    let _shut = os_close(parent);
+    held
+}
+
+pub fn acquire(store: &[u8], key: &[u8]) -> Slot uses alloc,fs {
+    let path = below(&store,&key);
+    while true {
+        let mut held = open_key(&store,&key,true);
+        if held == MISSING {
+            let made = host::create_directories(&store);
+            if made < 0 { return Slot { held: made, path: path }; }
+            held = open_key(&store,&key,true);
+        }
+        if held < 0 { return Slot { held: held, path: path }; }
+        let locked = host_calls::sys_hold(held,true);
+        let same = if locked < 0 { locked } else { same_directory(held,&path) };
+        if same == 1 { return Slot { held: held, path: path }; }
+        let _shut = os_close(held);
+        if same < 0 { return Slot { held: same, path: path }; }
+    }
+    Slot { held: INVALID, path: path }
+}
+
+// The lock of a key that nobody uses, or an error.
+fn try_lease(store: &[u8], key: &[u8]) -> Slot uses alloc,fs {
+    let path = below(&store,&key);
+    let held = open_key(&store,&key,false);
+    if held < 0 { return Slot { held: held, path: path }; }
+    let locked = host_calls::sys_hold(held,false);
+    let same = if locked < 0 { locked } else { same_directory(held,&path) };
+    if same == 1 { return Slot { held: held, path: path }; }
+    let _shut = os_close(held);
+    Slot { held: if same < 0 { same } else { MISSING }, path: path }
+}
+
+// What an error on the object means for the store.
+fn unread(code: i64) -> usize {
+    if code == MISSING { return MISS; }
+    if code == TOO_LARGE || code == INVALID { return REJECTED; }
+    UNAVAILABLE
+}
+
+// The witness of the key. A link, another kind of file or one that is too
+// large is refused unread.
+pub fn read(s: &Slot, data: &mut Vec<u8>) -> usize uses alloc,fs {
+    let mut words = [0u8;80];
+    let there = host_calls::sys_stat_in(s.held,&EVIDENCE,&mut words);
+    if there == MISSING { return MISS; }
+    if there < 0 { return UNAVAILABLE; }
+    if load64(&words,0) & 0o170000 != host::REGULAR { return REJECTED; }
+    if load64(&words,48) > LARGEST as u64 { return REJECTED; }
+    let bytes = match host::read_in(s.held,&EVIDENCE,LARGEST) {
+        Ok(all) => all,
+        Err(code) => { return unread(code); },
+    };
+    cert_text::put(&mut data,&bytes);
+    HIT
+}
+
+pub fn discard(s: &Slot) -> bool uses fs { host_calls::sys_unlink_in(s.held,&EVIDENCE) == 0 }
+
+fn written(h: i64, data: &[u8]) -> bool uses fs {
+    let mut at = 0usize;
+    while at < data.len() decreases data.len()-at {
+        let n = os_write(h,&data,at,data.len()-at);
+        if n <= 0 { return false; }
+        at += n as usize;
+    }
+    true
+}
+
+// Only the holder of the lock writes here. A publisher that crashed may
+// have left its unfinished file.
+pub fn publish(s: &Slot, data: &[u8]) -> bool uses fs {
+    let gone = host_calls::sys_unlink_in(s.held,&STAGING);
+    if gone < 0 && gone != MISSING { return false; }
+    let h = host_calls::sys_open_in(s.held,&STAGING,1,0o600);
+    if h < 0 { return false; }
+    let whole = written(h,&data);
+    let closed = os_close(h);
+    if !whole || closed < 0 { return false; }
+    host_calls::sys_rename_in(s.held,&STAGING,&EVIDENCE) == 0
+}
+
+// An open goal leaves no empty directory behind. A program that waits for
+// the lock looks at the directory again.
+pub fn release(s: &Slot) uses fs {
+    if s.held < 0 { return; }
+    let _staging = host_calls::sys_unlink_in(s.held,&STAGING);
+    let mut words = [0u8;80];
+    let there = host_calls::sys_stat_in(s.held,&EVIDENCE,&mut words);
+    if there == MISSING && same_directory(s.held,&s.path) == 1 { let _gone = host_calls::sys_rmdir(&s.path); }
+    let _shut = os_close(s.held);
+}
+
+// Whether the last pass began at least an hour before `now`. If so, record
+// that one begins. An unreadable or future time counts as due.
+pub fn trim_due(store: &[u8], now: u64) -> bool uses alloc,fs {
+    let marker = below(&store,b".trimmed");
+    let mut words = [0u8;80];
+    let there = host_calls::sys_stat(&marker,false,&mut words);
+    if there > 0 {
+        let last = load64(&words,56);
+        if last <= now && now-last < INTERVAL { return false; }
+    }
+    // Replace the marker instead of following a link to another file.
+    let _old = os_unlink(&marker,marker.len());
+    let h = host_calls::sys_create(&marker,0o666);
+    if h >= 0 { let _shut = os_close(h); }
+    true
+}
+
+fn is_key(name: &[u8]) -> bool {
+    if name.len() != 64 { return false; }
+    for i in 0usize..64 {
+        let b = name[i];
+        if !cert_text::is_digit(b) && !(b >= 97 && b <= 102) && !(b >= 65 && b <= 70) { return false; }
+    }
+    true
+}
+
+fn put_number(out: &mut Vec<u8>, value: u64, size: usize) uses alloc {
+    let mut shift = size*8;
+    while shift > 0 decreases shift { shift -= 8; cert_text::byte(&mut out,((value >> shift as u32) & 255) as u8); }
+}
+
+// Sorts by time, then by path.
+fn row(seconds: u64, nanoseconds: u64, name: &[u8], size: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_number(&mut out,seconds,8);
+    put_number(&mut out,nanoseconds,4);
+    cert_text::put(&mut out,&name);
+    put_number(&mut out,size,8);
+    out
+}
+
+fn size_of(row: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for i in 76usize..84 { out = (out << 8) | row[i] as u64; }
+    out
+}
+
+fn collect(store: &[u8], budget: u64) uses alloc,fs {
+    let found = match std::directory::names(&store,1048576) { Ok(names) => names, Err(_) => { return; }, };
+    let mut rows = cert_text::list();
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < found.len() decreases found.len()-i {
+        let name = copy(&found[i]);
+        i += 1;
+        if !is_key(&name) { continue; }
+        let path = below(&store,&name);
+        let mut words = [0u8;80];
+        let there = host_calls::sys_stat(&path,false,&mut words);
+        if there < 0 || load64(&words,0) & 0o170000 != host::DIRECTORY { continue; }
+        let file = below(&path,&EVIDENCE);
+        let stored = host_calls::sys_stat(&file,false,&mut words);
+        if stored < 0 {
+            // A publisher could have ended before it published. One that
+            // still runs holds the lock and keeps its file.
+            let idle = try_lease(&store,&name);
+            release(&idle);
+            continue;
+        }
+        if load64(&words,0) & 0o170000 != host::REGULAR { continue; }
+        let size = load64(&words,48);
+        total = if total > 18446744073709551615-size { 18446744073709551615 } else { total+size };
+        let one = row(load64(&words,56),load64(&words,64),&name,size);
+        cert_text::push(&mut rows,&one);
+    }
+    if total <= budget { return; }
+    let sorted = cert_text::sorted(&rows);
+    let count = cert_text::entries(&sorted);
+    let mut k = 0usize;
+    while k < count && total > budget decreases count-k {
+        let one = cert_text::entry(&sorted,k);
+        k += 1;
+        let s = try_lease(&store,&one[12..76]);
+        if s.held < 0 { continue; }
+        if discard(&s) { let size = size_of(&one); total = if size > total { 0 } else { total-size }; }
+        release(&s);
+    }
+}
+
+// Remove the oldest witnesses until the store is within its limit. A key in
+// use waits for a later pass, and so does everything while another program
+// trims: two that count at once could each remove more than necessary.
+pub fn trim(store: &[u8], budget: u64) uses alloc,fs {
+    let lock = host_calls::sys_lock(&store,false);
+    if lock < 0 { return; }
+    collect(&store,budget);
+    let _shut = os_close(lock);
+}

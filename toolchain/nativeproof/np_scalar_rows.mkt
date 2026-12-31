@@ -1,0 +1,136 @@
+// The branches of a condition about numbers. Calls with an integer result
+// and conditional integers stand for variables. Every equation about them
+// stays, so all their values remain in the arithmetic problem.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::carriers;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_rows::Branches;
+use np_rows::refuse_with;
+use np_term::NO_SLOT;
+use np_term::operands;
+use np_term::slot;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::CITE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::P_CTOR;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+struct Numbers { outer: Table, values: Table, count: usize, fresh: Vec<u64>, room: usize }
+
+fn number(a: u64, d: &Definitions, outer: &Table, depth: usize, t: &Terms) -> bool {
+    if depth > 24 { return false; }
+    let k = kind(&t,a);
+    if k == VAR { let c = get(&outer,arg(&t,a,0)); return if c == 0 { false } else { kind(&t,c) == INT_C }; }
+    if k == INT { return true; }
+    if k == CITE { return kind(&t,arg(&t,a,0)) == INT_C; }
+    if k == ITE { return number(arg(&t,a,1),&d,&outer,depth+1,&t) && number(arg(&t,a,2),&d,&outer,depth+1,&t); }
+    if k == MATCH {
+        let mut i = 1usize;
+        while i+1 < count(&t,a) {
+            let p = kind(&t,arg(&t,a,i));
+            if (p != P_CTOR && p != P_WILD) || !number(arg(&t,a,i+1),&d,&outer,depth+1,&t) { return false; }
+            i += 2;
+        }
+        return count(&t,a) > 1;
+    }
+    if k == INFIX { return arg(&t,a,0) <= MOD && number(arg(&t,a,1),&d,&outer,depth+1,&t) && number(arg(&t,a,2),&d,&outer,depth+1,&t); }
+    if k != APP || kind(&t,arg(&t,a,0)) != SPECFN { return false; }
+    if np_defs::arity(&d,arg(&t,a,0)) == np_defs::NONE { return false; }
+    kind(&t,np_defs::result_carrier(&d,arg(&t,a,0))) == INT_C
+}
+
+fn replace(p: &mut Numbers, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.room == 0 { return 0; }
+    p.room -= 1;
+    let k = kind(&t,a);
+    let call = k == APP && kind(&t,arg(&t,a,0)) == SPECFN;
+    if call || k == ITE || k == CITE || k == MATCH {
+        if number(a,&d,&p.outer,0,&t) {
+            if p.count > 48 { return 0; }
+            let known = get(&p.values,a);
+            if known != 0 { return known; }
+            let b = ob_term::binder(b"scalar_value",&mut t);
+            push(&mut p.fresh,b);
+            let v = ob_term::var(b,&mut t);
+            set(&mut p.values,a,v);
+            p.count += 1;
+            return v;
+        }
+    }
+    if k != INFIX && k != NEG && k != NOT && k != BNOT && k != APP { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        if k == APP && at == 0 { continue; }
+        let x = replace(&mut p,&d,xs[at],&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = carriers(&g);
+    let mut p = Numbers { outer: outer, values: new_table(), count: 0, fresh: vec_new(), room: 65536 };
+    let mut room = 65536usize;
+    let mut terms: Vec<u64> = vec_new();
+    push(&mut terms,g.claim);
+    np_map::append(&mut terms,&g.hyps);
+    for i in 0usize..terms.len() {
+        let x = np_frames::lengths(terms[i],&mut room,0,&mut t);
+        if x == 0 { return fail(&mut g,b"native proof limit: frame traversal",&mut t); }
+        terms[i] = x;
+    }
+    for i in 0usize..terms.len() {
+        let known = if i == 0 { 0u64 } else { np_frames::tested(terms[i],&mut t) };
+        let from = if known != 0 { known } else { terms[i] };
+        let x = replace(&mut p,&d,from,&mut t);
+        if x == 0 { return fail(&mut g,b"no applicable successful return decomposition",&mut t); }
+        terms[i] = x;
+    }
+    g.claim = terms[0];
+    for i in 1usize..terms.len() { g.hyps[i-1] = terms[i]; }
+    let c = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],c,PLAIN); }
+    if !np_conditionals::normalize(&mut g,&mut t) { return false; }
+    let vars = carriers(&g);
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let mut most = 192usize;
+        if np_frames::scalar_logic(g.hyps[i],&vars,&mut most,&t) { push(&mut kept,g.hyps[i]); }
+    }
+    g.hyps = kept;
+    np_premises::select(&mut g,64,56,&mut t)
+}
+
+pub fn scalar_rows(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&from);
+    if !prepare(&d,&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower(&g,&mut out,&mut t)
+}

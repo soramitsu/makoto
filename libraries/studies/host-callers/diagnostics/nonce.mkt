@@ -1,0 +1,94 @@
+// Modules: transaction
+// Transaction nonces in all three Norito layouts. The options are framed
+// here from integers, independently of the library encoder.
+use payload::Layout;
+
+fn layout(tag: usize) -> Layout {
+    if tag == 0 { return Layout::Fixed; }
+    if tag == 1 { return Layout::Compact; }
+    return Layout::Dense;
+}
+
+fn check(tag: usize, data: &[u8], at: usize, end: usize, width: usize, some: bool, want: u64, n: &mut usize) uses io {
+    let mut good: bool = false;
+    match transaction::trial_nonzero(&data, at, end, layout(tag), width) {
+        Some(v) => { good = some && v == want; }
+        None => { good = !some; }
+    }
+    trial::check(good, b"transaction::optional_nonzero", &mut n);
+}
+
+// Two unrelated bytes, the presence tag, the length, the little-endian
+// body and one unrelated byte. Return the length of the whole input.
+fn option(tag: usize, body: &[u8], out: &mut [u8; 32]) -> usize {
+    out[0] = 0x42;
+    out[1] = 0x22;
+    out[2] = 1;
+    let mut at: usize = 4;
+    out[3] = body.len() as u8;
+    if tag == 0 {
+        at = 11;
+        for i in 4usize..11 { out[i] = 0; }
+    }
+    for i in 0usize..body.len() { out[at + i] = body[i]; }
+    out[at + body.len()] = 0x7a;
+    return at + body.len() + 1;
+}
+
+fn wire(value: u64) -> [u8; 8] {
+    let mut out: [u8; 8] = [0; 8];
+    let mut rest: u64 = value;
+    for i in 0usize..8 {
+        out[i] = (rest % 256) as u8;
+        rest = rest / 256;
+    }
+    return out;
+}
+
+pub fn run() uses io {
+    let mut n: usize = 0;
+    for tag in 0usize..3 {
+        check(tag, b"\x00", 0, 1, 4, true, 0, &mut n);
+        check(tag, b"\x00\x00", 0, 2, 4, false, 0, &mut n);
+        check(tag, b"\x01", 0, 1, 4, false, 0, &mut n);
+        check(tag, b"\x02", 0, 1, 4, false, 0, &mut n);
+        check(tag, b"", 0, 0, 4, false, 0, &mut n);
+        check(tag, b"\x00", usize::MAX, 0, 4, false, 0, &mut n);
+        check(tag, b"\x00", 0, usize::MAX, 4, false, 0, &mut n);
+        let mut data: [u8; 32] = [0; 32];
+        let ones: [u8; 9] = [0x11; 9];
+        for width in 0usize..10 {
+            if width != 4 {
+                let size: usize = option(tag, &ones[0..width], &mut data);
+                check(tag, &data[0..size], 2, size - 1, 4, false, 0, &mut n);
+            }
+        }
+        for at in 0usize..4 {
+            let mut place: u64 = 1;
+            for i in 0..at { place = place * 256; }
+            for b in 0usize..256 {
+                let mut raw: [u8; 4] = [0; 4];
+                raw[at] = b as u8;
+                let size: usize = option(tag, &raw, &mut data);
+                check(tag, &data[0..size], 2, size - 1, 4, b != 0, b as u64 * place, &mut n);
+            }
+        }
+        let values: [u64; 6] = [0, 1, 0x7fffffff, 0x80000000, 0x12345678, 0xffffffff];
+        for i in 0usize..6 {
+            let raw: [u8; 8] = wire(values[i]);
+            let size: usize = option(tag, &raw[0..4], &mut data);
+            check(tag, &data[0..size], 2, size - 1, 4, values[i] != 0, values[i], &mut n);
+            check(tag, &data[0..size], 2, size, 4, false, 0, &mut n);
+            for end in 2..size - 1 {
+                check(tag, &data[0..size], 2, end, 4, false, 0, &mut n);
+            }
+        }
+        let wide: [u64; 4] = [0, 1, 0x123456789abcdef0, 18446744073709551615];
+        for i in 0usize..4 {
+            let raw: [u8; 8] = wire(wide[i]);
+            let size: usize = option(tag, &raw, &mut data);
+            check(tag, &data[0..size], 2, size - 1, 8, wide[i] != 0, wide[i], &mut n);
+        }
+    }
+    trial::matched(b"transaction::optional_nonzero", n);
+}

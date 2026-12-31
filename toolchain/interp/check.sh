@@ -1,0 +1,194 @@
+#!/bin/sh
+# Check the reference interpreter for Core.
+# usage: check.sh [--quick] [COMPILER]   (default target/toolchain/makoto-seed)
+#
+# --quick leaves out the operators at every pair of 8-bit operands.
+set -eu
+root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
+cd "$root"
+quick=
+if [ "${1:-}" = --quick ]; then quick=1; shift; fi
+compiler=${1:-target/toolchain/makoto-seed}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/core-run.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+fail() { echo "interp/check.sh: $*" >&2; exit 1; }
+here=toolchain/interp
+std="bytes decimal json sha256 byte_writer little_endian hex json_value json_string utf8 json_object json_text byte_index file_args file_buffer file_snapshot path fs"
+modules="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs
+    toolchain/image/image toolchain/image/core_ids toolchain/image/core_types"
+for m in print diag types spec flow profile body records graph items; do modules="$modules toolchain/validate/val_$m"; done
+for m in big heap types code eval sched body world state builtin exec run record report cover options show cases candidate normal model contract admit; do
+    modules="$modules $here/int_$m"
+done
+sh toolchain/build-tool.sh "$compiler" $here/main.mkt "$tmp/core-run" --std "$std" -- $modules
+sh toolchain/build-tool.sh "$compiler" $here/cases.mkt "$tmp/core-cases" --tests "$tmp/tests" \
+    --std "$std" -- $modules $here/int_facts $here/int_operators $here/int_tests
+
+# Run a command with a limit of processor time, so that a computation that does
+# not end is a failure and a busy machine is not.
+limited() {
+    seconds=$1; shift
+    (ulimit -t "$seconds"; exec "$@") < /dev/null
+}
+
+limited 20 "$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "unit tests"; }
+
+# What the reference's own tests state about its programs, and measures worked
+# out by hand. The programs of layout.txt have types of exponential size.
+for file in $here/cases/*.txt; do
+    case $file in */layout.txt) seconds=5 ;; *) seconds=60 ;; esac
+    limited $seconds "$tmp/core-cases" check "$file" || fail "$file (limit: $seconds s of processor time)"
+done
+
+# Integer operators against a second model.
+limited 60 "$tmp/core-cases" operators || fail "operators"
+if [ -z "$quick" ]; then limited 600 "$tmp/core-cases" operators bytes || fail "operators at every pair of bytes"; fi
+
+# Every #[test] function and companion example of the stored programs, with
+# the counts that the reference prints for them.
+golden=crates/makoto-core/tests/golden
+while read -r name count; do
+    limited 300 "$tmp/core-run" test "$golden/$name.core.json" > "$tmp/out" 2> "$tmp/err" || {
+        cat "$tmp/out" "$tmp/err" >&2; fail "$name"; }
+    grep "$count of $count tests and examples passed" "$tmp/out" "$tmp/err" > /dev/null || {
+        cat "$tmp/out" "$tmp/err" >&2; fail "$name: not $count tests"; }
+done < $here/cases/golden.counts
+
+# The command itself. `answers STATUS TEXT ARGUMENT...` states the exit status
+# and a line of the error stream.
+answers() {
+    want=$1; line=$2; shift 2
+    status=0
+    limited 60 "$tmp/core-run" "$@" > "$tmp/out" 2> "$tmp/err" || status=$?
+    if [ "$status" != "$want" ] || ! grep -F -x -e "$line" "$tmp/err" > /dev/null; then
+        cat "$tmp/out" "$tmp/err" >&2; fail "core-run $*: status $status, or not: $line"; fi
+}
+mask=$golden/mask.core.json
+answers 2 'error[K0001]: --alloc-fail-at counts allocations from 1' run $mask --alloc-fail-at 0
+answers 2 'error[K0001]: --sched-seed takes a non-negative integer, not `x`' test $mask --sched-seed x
+answers 2 "core-run: not a Core program: $here/check.sh" run $here/check.sh
+sed 's/"entry":[0-9]*/"entry":null/' $mask > "$tmp/bad.json"
+answers 1 'error[K0507]: the program has no entry point' run "$tmp/bad.json"
+sed 's/"entry":[0-9]*/"entry":0/' $mask > "$tmp/bad.json"
+answers 1 'error[K0507]: the program is not well-formed Core (1 diagnostics)' run "$tmp/bad.json"
+# A report makes its directory and replaces an older one.
+for turn in first second; do
+    limited 60 "$tmp/core-run" test $mask --coverage-report "$tmp/reports/new/cov.info" > "$tmp/out" 2> "$tmp/err" || {
+        cat "$tmp/out" "$tmp/err" >&2; fail "the $turn coverage report"; }
+    test -f "$tmp/reports/new/cov.info" || fail "no $turn coverage report"
+done
+
+# Coverage reports, against those of the reference for a package with a
+# library below it, from the package itself and from two directories above.
+stored=$here/cases/coverage
+report() {
+    want=$1; shift
+    limited 60 "$tmp/core-run" test "$@" --coverage-report "$tmp/cov.info" > "$tmp/out" 2> "$tmp/err" || {
+        cat "$tmp/out" "$tmp/err" >&2; fail "coverage of $*"; }
+    cmp "$tmp/cov.info" "$want" || fail "another coverage report: $*"
+}
+app="$stored/app.core.json --sources $stored/app --sources $stored/lib"
+own="--coverage-file src/main.mkt --coverage-file src/helper.mkt"
+report $stored/app.info $app
+report $stored/app.info $app --coverage-prefix '' $own
+report $stored/nested.info $app --coverage-prefix sub/covapp/ $own
+report $stored/lib.info $stored/lib.core.json --sources $stored/lib --coverage-file src/spare.mkt --coverage-file src/parity.mkt
+report /dev/null $app --coverage-file src/none.mkt
+answers 2 'core-run: --coverage-prefix and --coverage-file need --coverage-report' test $app $own
+answers 2 'core-run: --coverage-prefix and --coverage-file need --coverage-report' run $app $own
+answers 2 'core-run: no source text for --coverage-file src/parity.mkt' test $stored/app.core.json --sources $stored/app \
+    --coverage-report "$tmp/cov.info" --coverage-file src/parity.mkt
+answers 1 "error[K0002]: cannot write coverage report $tmp/cov.info: source path cannot be represented in LCOV" \
+    test $app --coverage-report "$tmp/cov.info" --coverage-prefix 'a
+b/'
+
+# The whole entry point of examples/parallel-map, which maps 65,535 words. Each
+# invariant speaks of the whole array, so the run does not evaluate contracts.
+# The lines with a statement, and those reached by the tests and examples and
+# by both runs, are those of the reference's own test. The entry point calls
+# both mapping functions and no test.
+parallel="$stored/parallel_map.core.json --sources examples/parallel-map --coverage-prefix examples/parallel-map/"
+table() {
+    awk -v main=" $1 " -v map=" $2 " '
+        function file(name, lines, reached,    row, n, i, hit, hits) {
+            print "SF:examples/parallel-map/src/" name
+            n = split(lines,row," "); hits = 0
+            for (i = 1; i <= n; i++) { hit = index(reached," " row[i] " ") > 0; hits += hit; print "DA:" row[i] "," hit }
+            print "LF:" n; print "LH:" hits; print "end_of_record"
+        }
+        BEGIN {
+            file("main.mkt","7 8 9 18 19 20 26 27 29 34 35 36 43 44 45",main)
+            file("map.mkt","2 3 10 11 12 13 14 20 21 22 28 29 30",map)
+        }'
+}
+table "18 19 20 26 27 29 34 35 36 43 44 45" "2 3 10 11 12 13 14 20 21 22 28 29 30" > "$tmp/suite.want"
+table "7 8 9 18 19 20 26 27 29" "2 3 10 11 12 13 14" > "$tmp/entry.want"
+table "7 8 9 18 19 20 26 27 29 34 35 36 43 44 45" "2 3 10 11 12 13 14 20 21 22 28 29 30" > "$tmp/both.want"
+report "$tmp/suite.want" $parallel
+grep -F '6 of 6 tests and examples passed' "$tmp/err" > /dev/null || { cat "$tmp/err" >&2; fail "tests of parallel-map"; }
+mv "$tmp/cov.info" "$tmp/suite"
+limited 60 "$tmp/core-run" run $parallel --skip-contracts --coverage-report "$tmp/entry" > "$tmp/out" 2> "$tmp/err" || {
+    cat "$tmp/out" "$tmp/err" >&2; fail "the entry point of parallel-map"; }
+[ ! -s "$tmp/out" ] || fail "parallel-map printed something"
+cmp "$tmp/entry" "$tmp/entry.want" || fail "another coverage report of the entry point"
+# A line counts if either run reached it.
+awk 'NR == FNR { if (/^DA:.*,1$/) reached[FNR] = 1; next }
+    /^SF:/ { hits = 0 }
+    /^DA:/ { if (/,1$/) reached[FNR] = 1; hit = FNR in reached; hits += hit; sub(/,.*/,""); $0 = $0 "," hit }
+    /^LH:/ { $0 = "LH:" hits }
+    { print }' "$tmp/entry" "$tmp/suite" > "$tmp/both"
+cmp "$tmp/both" "$tmp/both.want" || fail "another coverage report of both runs"
+# Without the option a run does evaluate contracts. Here `main` promises 1 and
+# returns 0, and its arrays have 3 elements.
+sed 's/65535/3/g; s/{"Int":"0"},"span":{"file":0,"hi":71,"lo":70}/{"Int":"1"},"span":{"file":0,"hi":71,"lo":70}/' \
+    $stored/parallel_map.core.json > "$tmp/bad.json"
+status=0
+limited 60 "$tmp/core-run" run "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err" || status=$?
+[ "$status" = 1 ] || { cat "$tmp/err" >&2; fail "a broken contract gave status $status"; }
+limited 60 "$tmp/core-run" run "$tmp/bad.json" --skip-contracts > "$tmp/out" 2> "$tmp/err" || {
+    cat "$tmp/err" >&2; fail "--skip-contracts evaluated a contract"; }
+answers 2 'core-run: unknown option --skip-contracts' test $mask --skip-contracts
+
+# Why a test run did not end with status 0. In late.core.json one test recurses
+# without end and one reads the clock, which only world.json has. The reference
+# passes 2 of its 3 tests with that file and stops with status 3 without it.
+late=$here/cases/reason/late.core.json
+reason() {
+    want=$1; text=$2; shift 2
+    rm -f "$tmp/reason"
+    status=0
+    limited 60 "$tmp/core-run" test "$@" --reason "$tmp/reason" > "$tmp/out" 2> "$tmp/err" || status=$?
+    [ "$status" = "$want" ] || { cat "$tmp/out" "$tmp/err" >&2; fail "status $status, not $want: $*"; }
+    if [ "$want" = 0 ]; then
+        if [ -e "$tmp/reason" ]; then fail "a reason for status 0: $*"; fi
+    else
+        printf %s "$text" | cmp - "$tmp/reason" || fail "another reason: $*"
+    fi
+}
+reason 1 '1 of 3 tests and examples failed' $late --world $here/cases/reason/world.json
+reason 3 'incomplete interpreter run' $late
+reason 0 '' $app
+reason 1 "cannot write coverage report $tmp/cov.info: source path cannot be represented in LCOV" \
+    $app --coverage-report "$tmp/cov.info" --coverage-prefix 'a
+b/'
+# A file that is already there stays as it is, and the status says so.
+echo older > "$tmp/reason"
+answers 3 "core-run: cannot write $tmp/reason" test $late --world $here/cases/reason/world.json --reason "$tmp/reason"
+[ "$(cat "$tmp/reason")" = older ] || fail "--reason replaced a file"
+answers 2 'core-run: unknown option --reason' run $late --reason "$tmp/reason"
+
+# The record of the options, once or not at all.
+record='{"alloc_fail":{"at":3},"kind":"interpreter-options","sched_seed":7,"schema":"makoto.kamotsu.message.v0","world":null}'
+for mode in run test; do
+    for told in '' --options-told; do
+        limited 60 "$tmp/core-run" $mode $app --message-format json --sched-seed 7 --alloc-fail-at 3 $told > "$tmp/out" 2> "$tmp/err" || {
+            cat "$tmp/out" "$tmp/err" >&2; fail "$mode $told"; }
+        # The output of the program need not end with a line feed.
+        count=$(grep -h -F -x -e "$record" "$tmp/out" "$tmp/err" | wc -l)
+        other=$(grep -h interpreter-options "$tmp/out" "$tmp/err" | wc -l)
+        if [ -z "$told" ]; then expected=1; else expected=0; fi
+        [ "$count" -eq $expected ] && [ "$other" -eq $expected ] || fail "$mode $told: $count records of the options"
+    done
+done
+echo "Core interpreter: every stored case and 8 stored programs"

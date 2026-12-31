@@ -43,9 +43,13 @@ if [[ -z ${LAYOUT_CASES:-} ]]; then
     LAYOUT_CASES="$work/tool/target/debug/layout_cases"
 fi
 bash "$proof/reserve_audit/check.sh" layout
-if [[ -z ${LAYOUT_OBSERVER:-} || -z ${LAYOUT_CACHE:-} ]]; then
-    # Inspect the private layout cache in a disposable copy of the actual
-    # implementation. Keep both observers on the very same Cargo artifacts.
+. "$proof/production/tools.sh"
+production_makotoc
+production_emitter
+production_observer layouts LAYOUT_OBSERVER
+if [[ -z ${LAYOUT_CACHE:-} ]]; then
+    # Inspect the private layout cache in a disposable copy of the Rust
+    # interpreter's implementation, which the Lean model of it describes.
     (cd "$root" && cargo "${cargo_args[@]}") > "$work/artifacts"
     {
         cat "$root/crates/makoto-interp/src/layout.rs"
@@ -53,9 +57,7 @@ if [[ -z ${LAYOUT_OBSERVER:-} || -z ${LAYOUT_CACHE:-} ]]; then
         cat "$proof/layout_cache.rs"
     } > "$work/cache.rs"
     sh "$proof/interpreter_driver.sh" --linked "$work/artifacts" "$work/cache.rs" "$work/cache"
-    sh "$proof/interpreter_driver.sh" --linked "$work/artifacts" "$proof/layout_cases.rs" "$work/observe"
     LAYOUT_CACHE="$work/cache"
-    LAYOUT_OBSERVER="$work/observe"
 fi
 cd "$work"
 export LEAN_PATH="$work:${LEAN_PATH:?run from lake env}"
@@ -78,10 +80,17 @@ done
 if [[ $models ]]; then export LEAN_PATH="$work:$models:$LEAN_PATH"; fi
 "$LAYOUT_CACHE" store.json
 "$LAYOUT_CASES" corpus > main.mkt
-"$LAYOUT_OBSERVER" build main.mkt .
+production_package "$work/layouts" layouts
+cp main.mkt layouts/src/
+"$MAKOTOC" emit-core --std "$root/std" layouts > emitted
+printf %s "$(cat emitted)" > core.json
+"$CORE_EMIT_C" core.json > checked.c
+"$CORE_EMIT_C" core.json --release > release.c
+# The C must be the emission of the Core whose types are measured.
+"$CORE_EMIT_C" store.json --release | cmp - process.c
 "$LAYOUT_CASES" prepare
-"$LAYOUT_OBSERVER" probe store.json store.elements process.c > store.sizes
-"$LAYOUT_OBSERVER" probe core.json generated.elements release.c > generated.sizes
+"$LAYOUT_OBSERVER" store.json store.elements > store.sizes
+"$LAYOUT_OBSERVER" core.json generated.elements > generated.sizes
 for i in 0 1 2 3 4 5 6 7; do
     if (( i >= 3 )); then cp "changed$i.c" changed.c; fi
     cc -std=c11 -O1 "probe$i.c" -o measure

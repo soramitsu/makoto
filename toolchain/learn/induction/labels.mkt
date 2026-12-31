@@ -1,0 +1,169 @@
+// Two fresh adaptive fits for each pair and query limit. Finish both
+// transcripts before letting the scoring code construct a test panel.
+mod program;
+mod costs;
+mod grammar;
+mod bank;
+mod search;
+mod fixtures;
+mod schedule;
+mod interventions;
+mod corpus;
+mod pairs;
+mod comparisons;
+mod queries;
+mod probes;
+mod hints;
+mod exploration;
+mod explore;
+mod patches;
+mod opaque;
+
+use program::Step;
+use pairs::Pair;
+use queries::Cache;
+
+fn reverse(i: u64, width: usize) -> u64 {
+    let mut x = i;
+    let mut v = 0u64;
+    let mut n = width;
+    while x != 0 && n != 0 {
+        n -= 1;
+        v = v | ((x & 1) << (n as u32));
+        x = x >> 1;
+    }
+    v
+}
+
+// Use the remaining allowance without changing the fitted model. Both
+// streams advance on duplicates, but only fresh pairs count as calls.
+fn blind(c: &mut Cache, width: usize, code: &[Step]) -> usize uses alloc {
+    let max = probes::mask(width);
+    let mut state = 0x243f6a8885a308d3u64;
+    let mut i = 0u64;
+    let mut misses = 0usize;
+    while queries::remaining(&c) != 0 {
+        let x = reverse(i,width);
+        let y = pairs::draw(&mut state,max);
+        i += 1;
+        let n = queries::size(&c);
+        let id = queries::get(&mut c,x,y);
+        if id == n && queries::wrong(&code,queries::row(&c,id)) { misses += 1; }
+    }
+    misses
+}
+
+struct Score {
+    checks: usize,
+    different: usize,
+    misses: usize,
+    alternate: usize,
+}
+
+fn score(p: &Pair, a: &[Step], b: &[Step]) -> Score uses alloc {
+    let mut panel = [0u64;10400];
+    let n = pairs::panel(&p,&mut panel);
+    let mut s = Score { checks: n, different: 0, misses: 0, alternate: 0 };
+    for i in 0usize..n {
+        let x = panel[2*i];
+        let y = panel[2*i+1];
+        let label = pairs::reference(&p,x,y);
+        assert pairs::teacher(&p,x,y) == label;
+        let other = pairs::alternate(p.kind,x,y,label);
+        if label != other { s.different += 1; }
+        if program::predict(&a,&panel[2*i..2*i+2]) != label as u128 { s.misses += 1; }
+        if program::predict(&b,&panel[2*i..2*i+2]) != other as u128 { s.alternate += 1; }
+    }
+    s
+}
+
+fn field(value: usize) uses io {
+    print_str(",");
+    print_uint(value as u64);
+}
+
+fn flag(value: bool) uses io {
+    if value { print_str(",true"); } else { print_str(",false"); }
+}
+
+fn compare(p: Pair, limit: usize, table: &[usize]) -> Option<()> uses alloc, io {
+    let mut rows = [0u64;128];
+    pairs::training(&p,&mut rows);
+    let mut a = queries::start(p,false,64+limit);
+    let mut b = queries::start(p,true,64+limit);
+    let mut left: Vec<Step> = vec_new();
+    let mut right: Vec<Step> = vec_new();
+    let first = opaque::fit(&mut a,p.width,&rows,&table,&mut left)?;
+    let extra = blind(&mut a,p.width,&left);
+    let second = opaque::fit(&mut b,p.width,&rows,&table,&mut right)?;
+    let other = blind(&mut b,p.width,&right);
+    let qa = first.stats.queries;
+    let qb = second.stats.queries;
+    assert qa <= limit && qb <= limit && queries::same(&a,&b,64);
+    let same = qa == qb && queries::same(&a,&b,64+qa);
+    let full = queries::same(&a,&b,64+limit);
+    let expression = patches::same(&left,&right)?;
+    if same { assert opaque::same(first,second) && expression; }
+    let s = score(&p,&left,&right);
+    assert s.different > 0;
+    if expression { assert s.misses+s.alternate >= s.different; }
+    if p.kind == 3 {
+        assert !same && !full && !expression;
+        assert s.misses == 0 && s.alternate == 0;
+    }
+    if p.kind == 0 { print_str("multi_wide"); }
+    else if p.kind == 1 { print_str("shared"); }
+    else if p.kind == 2 { print_str("mixed"); }
+    else { print_str("multi_tail"); }
+    field(p.width);
+    field(p.seed as usize);
+    field(limit);
+    field(64);
+    field(qa);
+    field(qb);
+    field(first.found);
+    field(s.checks);
+    field(s.different);
+    field(s.misses);
+    field(s.alternate);
+    flag(same);
+    flag(expression);
+    field(limit-qa);
+    field(extra);
+    field(other);
+    flag(full);
+    println();
+    Some(())
+}
+
+fn main() uses alloc, io {
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    print_str("case,width,seed,query_limit,training,queries,alternate_queries,found,checks,");
+    print_str("different_answers,misses,alternate_misses,same_transcript,same_expression,");
+    print_str("extra_queries,extra_misses,alternate_extra_misses,same_full_transcript");
+    println();
+    for i in 0usize..32 {
+        let p = pairs::fixture(i);
+        assert compare(p,65536,&table) == Some(());
+        assert compare(p,131072,&table) == Some(());
+    }
+}
+
+#[test]
+fn blind_probe_skips_an_existing_pair_and_advances_both_streams() uses alloc {
+    let p = pairs::fixture(16);
+    let mut c = queries::start(p,false,4);
+    let mut state = 0x243f6a8885a308d3u64;
+    let y = pairs::draw(&mut state,u64::MAX);
+    assert queries::get(&mut c,0,y) == 0;
+    let zero = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    assert blind(&mut c,64,&zero) == 3;
+    let want = [0u64,2,1,3];
+    for i in 1usize..4 {
+        let r = queries::row(&c,i);
+        assert r.x == (want[i] << 62);
+        assert r.y == pairs::draw(&mut state,u64::MAX);
+        assert reverse(i as u64,32) == (want[i] << 30);
+    }
+}
