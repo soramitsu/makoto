@@ -498,8 +498,11 @@ compiling it. The digest detects drift. Authenticate the checkout itself
 before trusting the starter or its digest.
 
 The bootstrap image is a generated translation of the Makoto compiler.
-The verified S0 compiler, its independently verified package driver and
-the self-compiled seed emitted identical bytes for this revision.
+The compiler built by S0 and the compiler rebuilt from the previous seed
+emitted identical C for this snapshot. The snapshot also reproduced itself.
+Full bootstrap qualification is pending. The [rule selector](source-pinned/share.binary)
+and [compiler](seed.qualification) pins still refer to earlier sources.
+
 To inspect the starter and compare an independent regeneration from
 the repository, use
 
