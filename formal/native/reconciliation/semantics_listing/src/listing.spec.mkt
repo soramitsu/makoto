@@ -1,0 +1,59 @@
+use std::byte_fields::Span;
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// The function definitions of a clang listing in file order. Each has a
+/// header line that ends in a brace and closes at the next line that is a
+/// single brace. A span holds the first byte and the byte after the
+/// closing line. Names refer to spans by position.
+pub struct Listing {
+    pub names: Pool,
+    pub spans: Vec<[usize;2]>,
+}
+
+/// Index every definition with a plain name. Repeated names are refused
+/// with a message.
+pub fn index(text: &[u8]) -> Option<Listing>
+    uses alloc,io
+    ensures match result { Some(l) => l.spans.len() <= text.len(), None => true, };
+example index(b"") admits Some(Listing { names:empty_pool(), spans:[] });
+example index(b"") forbids Some(Listing { names:empty_pool(), spans:[[0,1]] });
+
+/// The end of the line that contains from, without its newline.
+pub fn line_end(text: &[u8], from: usize) -> usize
+    ensures from <= text.len() ==> from <= result && result <= text.len()
+    ensures from > text.len() ==> result == from;
+example line_end(b"ab\nc",1) == 2;
+example line_end(b"ab\nc",3) == 4;
+example line_end(b"ab\nc",3) != 2;
+
+/// The end of a run of ASCII letters, digits, underscores and dots.
+pub fn name_end(text: &[u8], from: usize) -> usize
+    ensures from <= text.len() ==> from <= result && result <= text.len()
+    ensures from > text.len() ==> result == from;
+example name_end(b"@a.1(",1) == 4;
+example name_end(b"@a.1(",0) == 0;
+example name_end(b"@a.1(",1) != 0;
+
+/// Skip to the first @ in this line. Return the plain name after it when
+/// an argument list follows. This is the callee of a call instruction.
+pub fn callee(text: &[u8], from: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => from < s.start && s.start < s.end && s.end == s.next && s.next < text.len(),
+        None => true,
+    };
+example callee(b" call void @f.1(ptr)",6) == Some(Span { start:12, end:15, next:15 });
+example callee(b" call void %2(ptr @f)",6) == None;
+example callee(b" call\n@f(",5) == None;
+example callee(b" call void @f(",6) != Some(Span { start:6, end:13, next:13 });
+
+/// The next name between an @ and an argument list, on any line. A
+/// definition, a declaration and a direct call all have this form.
+pub fn named(text: &[u8], from: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => from < s.start && s.start < s.end && s.end == s.next && s.next < text.len(),
+        None => true,
+    };
+example named(b"ptr @x, ptr @f(",0) == Some(Span { start:13, end:14, next:14 });
+example named(b"ptr @x",0) == None;
+example named(b"@f(",0) != Some(Span { start:0, end:2, next:2 });

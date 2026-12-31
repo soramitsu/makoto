@@ -91,7 +91,7 @@ whole-model equivalence or general source soundness.
 
 ## Native evidence
 
-The [driver](operand_proofs.py) generates the [trial streams](count_trials/src/main.mkt) and links the repaired object with
+The [driver](operand_proofs.sh) generates the [trial streams](count_trials/src/main.mkt) and links the repaired object with
 the pinned runtime. It initializes a non-streaming EL3 state, enables
 SVE and sets ZCR_EL3 for each length. Each target runs for every
 applicable length, size and pattern with eight samples varying
@@ -141,10 +141,10 @@ packet="$e/qualification-sail-20261221"
 arm="$e/qualification-dispatch-20261221/arm64"
 root="$e/qualification-retry-20261221"
 operands="$e/qualification-operands-20261221"
-python3.12 -OBS "$d/operand_proofs.py" --run-effects --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-effects --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --object "$object" \
     --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/operand_proofs.py" --run-effects --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-effects --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --archive "$out"
 ```
 

@@ -10,7 +10,7 @@ of the initial memory is at the observed byte.
 The [frame host](../frame_contracts.sh) uses these projections to check
 both public writer outcomes and both offsets of the private word store.
 Makoto locates the three linked calls and the word store for the negative
-controls. The [independent ARM interpreter](../../core_verify.py) executes
+controls. The [independent ARM interpreter](../../core_observe.sh) executes
 the altered store. [The native frame observer](../../frame_trace) checks
 the missing calls. The
 [encoder host](../prepared_seal.sh) sends all 40 returned bytes,

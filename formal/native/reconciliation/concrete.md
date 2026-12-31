@@ -128,7 +128,7 @@ without the large packet.
 The [event reader](concrete_events/README.md) checks the direct and
 instrumented traces and builds the control stream. It reconstructs the
 main and typed-argument reports for both live and recorded data. The
-[host](concrete_replay.py) still invokes the C, Sail and Lean producers.
+[launcher](concrete_replay.sh) invokes the C, Sail and Lean producers.
 
 The [supplemental checker](concrete_runs/README.md) selects the 483
 remaining targets, checks each pair of terminal observations and compares
@@ -143,7 +143,7 @@ d=formal/native/reconciliation
 sh "$d/initial_bank/test.sh"
 sh "$d/concrete_runs/test.sh"
 sh "$d/concrete_events/test.sh"
-python3.12 -OBS "$d/semantics_packet.py" --stage concrete "$root" --jobs 3
+sh "$d/semantics_packet.sh" --stage concrete "$root" --jobs 3
 ```
 
 For fresh execution on the tested Apple silicon configuration use the
@@ -164,13 +164,13 @@ work=$(mktemp -d)
 set -- --packet "$packet" --arm "$arm" --effects "$effects" --joint "$joint" \
   --build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --switch "$switch" --z3 "$z3" --memo "$root/z3_problems"
-PYTHON=python3.12 sh "$d/concrete_replay.sh" "$@" --out "$work/replay"
-PYTHON=python3.12 sh "$d/concrete_supplement.sh" "$@" \
+sh "$d/concrete_replay.sh" "$@" --out "$work/replay"
+sh "$d/concrete_supplement.sh" "$@" \
   --replay "$work/replay" --out "$work/supplement"
-PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-arguments --packet "$packet" --arm "$arm" \
+sh "$d/concrete_replay.sh" --run-arguments --packet "$packet" --arm "$arm" \
   --switch "$switch" --z3 "$z3" --replay "$work/replay" --out "$work/arguments"
-python3.12 -OBS "$d/operand_proofs.py" --interaction --lean-bin "$leanbin" --out "$work/interaction"
-PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$work/replay/c-memory.txt" \
+sh "$d/operand_proofs.sh" --interaction --lean-bin "$leanbin" --out "$work/interaction"
+sh "$d/concrete_replay.sh" --run-ram --memory "$work/replay/c-memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 

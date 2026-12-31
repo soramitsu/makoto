@@ -1,0 +1,45 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use std::byte_fields::Span;
+
+/// One LLVM listing with its function bodies and top-level definitions.
+/// Rows hold a definition's key and the range after its equals sign.
+pub struct Listing {
+    pub text: Vec<u8>,
+    pub functions: Pool,
+    pub bodies: Vec<[usize;2]>,
+    pub keys: Pool,
+    pub rows: Vec<[usize;4]>,
+}
+
+pub spec fn empty_listing() -> Listing {
+    Listing { text:[],functions:empty_pool(),bodies:[],keys:empty_pool(),rows:[] }
+}
+
+/// Index a listing. A repeated function definition is an error.
+pub fn index(text: Vec<u8>) -> Option<Listing>
+    uses alloc,io
+    ensures match result { Some(l) => l.rows.len() <= l.text.len(), None => true, };
+example index([]) admits Some(empty_listing());
+example index([]) forbids Some(Listing {
+    text:[],functions:empty_pool(),bodies:[],keys:empty_pool(),rows:[[0,0,0,0]]
+});
+
+/// The range of one complete function, including the final newline.
+pub fn body(l: &Listing, name: &[u8]) -> Option<Span>
+    ensures match result { Some(s) => s.start < s.end && s.end <= l.text.len(), None => true, };
+example body(empty_listing(),b"f") admits None;
+example body(empty_listing(),b"f") forbids Some(Span { start:0, end:1, next:1 });
+
+/// The next definition of key at or after a row number. The span covers
+/// the text after the equals sign, and next is the following row number.
+pub fn definition(l: &Listing, key: &[u8], row: usize) -> Option<Span>
+    ensures match result { Some(s) => s.start <= s.end && s.end <= l.text.len(), None => true, };
+example definition(empty_listing(),b"@x",0) admits None;
+example definition(empty_listing(),b"@x",0) forbids Some(Span { start:0, end:1, next:1 });
+
+/// The only definition of key.
+pub fn single(l: &Listing, key: &[u8]) -> Option<Span>
+    ensures match result { Some(s) => s.start <= s.end && s.end <= l.text.len(), None => true, };
+example single(empty_listing(),b"@x") admits None;
+example single(empty_listing(),b"@x") forbids Some(Span { start:0, end:1, next:1 });

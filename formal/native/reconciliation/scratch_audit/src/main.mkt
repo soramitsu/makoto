@@ -1,0 +1,126 @@
+// Join the native readers of the scratch cell audit. Every mode reads JSON
+// documents of the previous step and prints the next one. body_scratch.sh
+// gives the order. A refusal without a text means that an input is malformed.
+mod audit;
+mod edits;
+mod records;
+mod tables;
+
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn data(index: usize) -> Option<Vec<u8>> uses alloc,env,fs { read_argument(index,268435456) }
+
+fn position(index: usize) -> Option<usize> uses alloc,env {
+    let n = argument(index,65535)?;
+    Some(n as usize)
+}
+
+// The steps for one row of the plan of controls.
+fn change(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"complete") {
+        let answers = data(2)?;
+        return edits::complete(&answers);
+    }
+    if equal(&mode,b"controls") {
+        let pairs = data(2)?;
+        let found = data(3)?;
+        let collected = data(4)?;
+        let jobs = data(5)?;
+        return edits::controls(&pairs,&found,&collected,&jobs);
+    }
+    let plan = data(2)?;
+    let index = position(3)?;
+    if equal(&mode,b"edited") { return edits::edited(&plan,index); }
+    if equal(&mode,b"job") { return edits::job(&plan,index); }
+    let other = data(4)?;
+    if equal(&mode,b"probe") { return edits::probe(&other,&plan,index,false); }
+    if equal(&mode,b"probe-nofold") { return edits::probe(&other,&plan,index,true); }
+    if equal(&mode,b"history") { return edits::history(&plan,index,&other); }
+    None
+}
+
+fn paths(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let targets = data(2)?;
+    let jobs = data(3)?;
+    let traces = data(4)?;
+    if equal(&mode,b"calls") { return audit::calls(&targets,&jobs,&traces); }
+    if equal(&mode,b"stopped") { return audit::stopped(&targets,&jobs,&traces,false); }
+    if equal(&mode,b"followed") { return audit::stopped(&targets,&jobs,&traces,true); }
+    let evidence = data(5)?;
+    audit::covered(&targets,&jobs,&traces,&evidence)
+}
+
+fn report() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let digest = path_argument(2)?;
+    let layout = data(3)?;
+    let programs = data(4)?;
+    let jobs = data(5)?;
+    let histories = data(6)?;
+    let ints = argument(7,1048576)?;
+    let bits = argument(8,1048576)?;
+    let labels = data(9)?;
+    let word = path_argument(10)?;
+    // "unchecked" and "checked" name no observations.
+    let checked = !equal(&word,b"unchecked");
+    let named = checked && !equal(&word,b"checked");
+    if !named { return audit::report(&digest,b"",&layout,&programs,&jobs,&histories,checked,&labels,ints,bits); }
+    audit::report(&digest,&word,&layout,&programs,&jobs,&histories,checked,&labels,ints,bits)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"rows") {
+        let pairs = data(2)?;
+        return audit::rows(&pairs);
+    }
+    if equal(&mode,b"headers") {
+        let pairs = data(2)?;
+        return audit::headers(&pairs);
+    }
+    if equal(&mode,b"functions") || equal(&mode,b"matched") {
+        let table = data(2)?;
+        let other = data(3)?;
+        if equal(&mode,b"matched") { return audit::matched(&table,&other); }
+        return audit::functions(&table,&other);
+    }
+    if equal(&mode,b"requests") {
+        let pairs = data(2)?;
+        let collected = data(3)?;
+        return audit::requests(&pairs,&collected);
+    }
+    if equal(&mode,b"decodes") || equal(&mode,b"decodes-nofold") {
+        let enums = data(2)?;
+        let pairs = data(3)?;
+        let found = data(4)?;
+        let collected = data(5)?;
+        return audit::decodes(&enums,&pairs,&found,&collected,equal(&mode,b"decodes-nofold"));
+    }
+    if equal(&mode,b"sites") {
+        let targets = data(2)?;
+        let pairs = data(3)?;
+        let table = data(4)?;
+        let collected = data(5)?;
+        let answers = data(6)?;
+        return audit::sites(&targets,&pairs,&table,&collected,&answers);
+    }
+    if equal(&mode,b"report") { return report(); }
+    if equal(&mode,b"calls") || equal(&mode,b"stopped") || equal(&mode,b"followed") || equal(&mode,b"covered") {
+        return paths(&mode);
+    }
+    change(&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(b) => b, None => { return usage(); }, };
+    match run(&mode) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => 1,
+    }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: scratch_audit MODE FILE...\n");
+    2
+}

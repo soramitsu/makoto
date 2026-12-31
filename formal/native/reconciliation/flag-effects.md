@@ -50,17 +50,17 @@ dispatch packet's `arm64` directory, `root` to the current packet and
 as in [the register guide](register-access.md), set `leanbin` to the
 Lean 4.30.0 bin directory and `gmp` to the GMP prefix. Use the matching
 Apple toolchain. Use Kamotsu and Makotoc built from this checkout.
-The Python 3.12 launcher stages files, invokes the shared C parser
-and runs the requested processes. The local test exercises small
+The shell launcher stages files and runs the requested processes. The
+C parser is [a Makoto reader](control_syntax/src/main.mkt). The local test exercises small
 fixtures. Archive mode checks the saved evidence without running Lean
 or the emulator. The final command rebuilds the proof and native driver.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/flag_group/test.sh"
-python3.12 -OBS "$d/terminal_boot.py" --flags --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --flags --packet "$packet" --arm "$arm" \
   --archive "$root/flag-effects"
-python3.12 -OBS "$d/terminal_boot.py" --flags --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --flags --packet "$packet" --arm "$arm" \
   --lean-bin "$leanbin" --object "$fixed_object" --gmp "$gmp" \
   --out "$work/flag-effects"
 ```

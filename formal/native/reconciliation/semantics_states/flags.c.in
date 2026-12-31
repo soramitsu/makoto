@@ -1,0 +1,81 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <gmp.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+typedef unsigned long long word;
+struct vec { size_t len; bool *data; };
+struct exc { int kind; union { int unit; char *text; }; };
+extern word zPSTATE[32], zEL0, zEventRegister, z__currentCond;
+extern struct vec zFeatureImpl;
+extern mpz_t zghz3561;
+extern struct exc *current_exception;
+extern char **throw_location;
+extern bool have_exception;
+@prototypes@
+static word *const cell[] = {@cells@};
+enum { CELLS = sizeof cell/sizeof *cell };
+#define SENTINEL 0x5a5a5a5a
+
+static int run(int f, word x, const word *c, int pending, int tag, const char *scratch, const char *features) {
+  for (int i = 0; i < 32; i++) zPSTATE[i] = 0xa5a5a5a5a5a5a500ull+i;
+  for (int i = 0; i < CELLS; i++) *cell[i] = c[i];
+  have_exception = pending;
+  current_exception = malloc(sizeof *current_exception);
+  current_exception->text = NULL;
+  current_exception->unit = SENTINEL;
+  current_exception->kind = tag;
+  if (tag == 2 || tag == 5) current_exception->text = strdup("old payload");
+  throw_location = malloc(sizeof *throw_location);
+  *throw_location = strdup("old place");
+  zFeatureImpl.len = strlen(features);
+  zFeatureImpl.data = malloc(zFeatureImpl.len);
+  for (size_t i = 0; i < zFeatureImpl.len; i++) zFeatureImpl.data[i] = features[i] == '1';
+  if (zFeatureImpl.len != 258 || mpz_init_set_str(zghz3561, scratch, 10)) return 3;
+  int r;
+  switch (f) {
+@calls@
+  default: return 3;
+  }
+  printf("%u", (unsigned)r);
+  for (int i = 0; i < CELLS; i++) printf(" %llu", *cell[i]);
+  tag = current_exception->kind;
+  printf(" %d %d ", have_exception, tag);
+  if (tag == 2 || tag == 5)
+    printf("%s", strcmp(current_exception->text, "old payload") ? current_exception->text : "old");
+  else if (current_exception->unit == SENTINEL) printf("-");
+  else printf("%d", current_exception->unit);
+  printf(" %s ", strcmp(*throw_location, "old place") ? *throw_location : "old");
+  mpz_out_str(stdout, 10, zghz3561);
+  printf("\n");
+  for (int i = 0; i < 32; i++) {
+    int used = 0;
+    for (int k = 0; k < CELLS; k++) used |= cell[k] == zPSTATE+i;
+    if (!used && zPSTATE[i] != 0xa5a5a5a5a5a5a500ull+i) return 4;
+  }
+  for (size_t i = 0; i < 258; i++) if (zFeatureImpl.data[i] != (features[i] == '1')) return 4;
+  fflush(stdout);
+  return 0;
+}
+
+int main(void) {
+  int f, mode, known, pending, tag;
+  word x, c[CELLS];
+  static char scratch[256], features[300];
+  while (scanf("%d %llu %d %d", &f, &x, &mode, &known) == 4) {
+    for (int i = 0; i < CELLS; i++) if (i != 5 && scanf("%llu", c+i) != 1) return 2;
+    c[5] = 0;
+    if (scanf("%d %d %255s %299s", &pending, &tag, scratch, features) != 4) return 2;
+    /* A failed Sail assertion calls exit(1), so each case has a process. */
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) return 5;
+    if (!child) _exit(run(f, x, c, pending, tag, scratch, features));
+    int s;
+    if (waitpid(child, &s, 0) != child || !WIFEXITED(s) || WEXITSTATUS(s) > 1) return 6;
+    if (WEXITSTATUS(s)) printf("aborted\n");
+  }
+  return 0;
+}

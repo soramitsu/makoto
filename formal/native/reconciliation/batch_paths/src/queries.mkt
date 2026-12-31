@@ -1,0 +1,459 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use solver_terms::Terms;
+use solver_terms::apply;
+use solver_terms::cone;
+use solver_terms::definition;
+use solver_terms::graph;
+use solver_terms::pair;
+use solver_terms::reference;
+use solver_terms::substitute;
+use solver_terms::terms;
+use batch_words::against;
+use batch_words::copied;
+use batch_words::every;
+use batch_words::flip;
+use batch_words::keep;
+use batch_words::word;
+use batch_machine::Machine;
+use batch_model::Layout;
+use batch_model::Model;
+use batch_model::Route;
+use batch_model::layout;
+use batch_model::model;
+use batch_model::obligations;
+use batch_routes::Walk;
+use batch_routes::advance;
+use batch_routes::follow;
+use batch_routes::refusal;
+use batch_routes::restart;
+use batch_routes::walk;
+use selectors::selection;
+
+// A batch has a few dozen paths. Stop far above any count of its cuts.
+const PATHS: usize = 1048576;
+const NONE: usize = 18446744073709551615;
+
+fn cut(at: Layout, h: usize) -> i64 {
+    if h == 0 { 0 } else if h == 1 { at.slow } else if h == 2 { at.regular } else { at.mixed }
+}
+
+fn known(raw: &[u8]) -> Option<Layout> uses io
+    ensures match result { Some(_) => raw.len() == 3956 || raw.len() == 4004 || raw.len() == 4032, None => true, }
+{
+    let at = layout(raw.len()/4);
+    if raw.len() % 4 != 0 || at.frame == 0 {
+        eprint_bytes(b"unexpected batch size\n");
+        return None;
+    }
+    Some(at)
+}
+
+// Append the claims of one path to the conditions of its loads. The
+// machine has a reason after a refusal, and the list has no meaning.
+fn claims(t: &mut Terms, m: &Model, s: &mut Machine, at: Layout, start: i64) -> Option<Vec<usize>> uses alloc {
+    let mut all = copied(&s.safety)?;
+    let route = Route { layout:at, start:start, end:s.at };
+    let made = obligations(&mut t,&m,&mut s,route,&mut all);
+    if made == None && s.reason.len() == 0 { return None; }
+    Some(all)
+}
+
+fn assumed(t: &mut Terms, m: &Model, s: &Machine, start: i64) -> Option<Vec<usize>> uses alloc {
+    let mut all = copied(&s.path)?;
+    if start != 0 {
+        let inside = pair(&mut t,b"bvult",m.index,m.lengths[0])?;
+        keep(&mut all,inside)?;
+    }
+    Some(all)
+}
+
+// The mixed loop has one of two additions inactive. Fix it before the
+// carries reach the solver, and include the complement of both cases.
+fn cases(t: &mut Terms, m: &Model, bad: usize, split: bool) -> Option<Vec<usize>> uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    if !split {
+        keep(&mut all,bad)?;
+        return Some(all);
+    }
+    let k = m.row[0];
+    let w = m.row[3];
+    let n = m.row[4];
+    let zero = word(&mut t,0,8)?;
+    let one = word(&mut t,1,8)?;
+    let from = [k,n];
+    let to = [zero,m.zero];
+    let first = substitute(&mut t,bad,&from,&to)?;
+    keep(&mut all,first)?;
+    let other_from = [k,w];
+    let other_to = [one,m.zero];
+    let second = substitute(&mut t,bad,&other_from,&other_to)?;
+    keep(&mut all,second)?;
+    let kind0 = against(&mut t,b"=",k,0)?;
+    let none = against(&mut t,b"=",n,0)?;
+    let quiet = [kind0,none];
+    let service = every(&mut t,&quiet)?;
+    let kind1 = against(&mut t,b"=",k,1)?;
+    let free = against(&mut t,b"=",w,0)?;
+    let paid = [kind1,free];
+    let payment = every(&mut t,&paid)?;
+    let either = pair(&mut t,b"or",service,payment)?;
+    let neither = flip(&mut t,either)?;
+    let rest = [bad,neither];
+    let third = every(&mut t,&rest)?;
+    keep(&mut all,third)?;
+    Some(all)
+}
+
+fn goals(t: &mut Terms, m: &Model, s: &mut Machine, at: Layout, start: i64) -> Option<Vec<usize>> uses alloc {
+    let wanted = claims(&mut t,&m,&mut s,at,start)?;
+    if s.reason.len() > 0 { return Some(wanted); }
+    let holds = every(&mut t,&wanted)?;
+    let fails = flip(&mut t,holds)?;
+    let mut facts = assumed(&mut t,&m,&s,start)?;
+    keep(&mut facts,fails)?;
+    let bad = every(&mut t,&facts)?;
+    cases(&mut t,&m,bad,start == at.mixed)
+}
+
+fn line(text: &[u8]) uses io {
+    print_bytes(b"(echo \"");
+    print_bytes(&text);
+    print_bytes(b"\")\n");
+}
+
+fn label(w: &Walk, end: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    integer(&mut out,w.start);
+    put(&mut out,b":");
+    number(&mut out,w.number as u64);
+    put(&mut out,b" -> ");
+    integer(&mut out,end);
+    finish(out)
+}
+
+fn question(t: &mut Terms, m: &Model, goal: usize, timeout: u64) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"(set-option :timeout ");
+    number(&mut out,timeout);
+    put(&mut out,b")\n(set-logic QF_BV)\n");
+    let root = [goal];
+    let order = cone(&mut t,&root)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let a = order[i];
+        if a == m.limit {
+            let name = reference(&t,a)?;
+            put(&mut out,b"(define-fun ");
+            put(&mut out,&name);
+            put(&mut out,b" () (_ BitVec 129) (_ bv340282366920938463463374607431768211456 129))\n");
+        } else {
+            let text = definition(&t,a)?;
+            put(&mut out,&text);
+        }
+    }
+    let name = reference(&t,goal)?;
+    put(&mut out,b"(assert ");
+    put(&mut out,&name);
+    put(&mut out,b")\n(check-sat)\n(get-info :reason-unknown)\n(reset)\n");
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn labeled(prefix: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+fn numbered(prefix: &[u8], n: usize) -> Option<()> uses alloc,io {
+    let text = labeled(&prefix,n)?;
+    line(&text);
+    Some(())
+}
+
+// The number of a count among the different ones seen so far.
+fn position(counts: &mut Vec<usize>, count: usize) -> Option<usize> uses alloc {
+    for i in 0usize..counts.len() { if counts[i] == count { return Some(i); } }
+    let last = counts.len();
+    keep(&mut counts,count)?;
+    Some(last)
+}
+
+fn refused(s: &Machine, raw: &[u8]) -> Option<()> uses alloc,io {
+    if s.reason.len() == 0 { return None; }
+    let text = refusal(&s,&raw)?;
+    let full = std::bytes::concat(b"refused ",&text)?;
+    line(&full);
+    Some(())
+}
+
+fn complete(w: &Walk) -> bool {
+    for i in 0usize..w.seen.len() { if w.seen[i] == 0 { return false; } }
+    true
+}
+
+pub fn script(raw: &[u8], timeout: u64, only: i64) -> Option<()> {
+    let at = known(&raw)?;
+    if timeout == 0 || timeout >= 2147483648 {
+        eprint_bytes(b"invalid solver timeout\n");
+        return None;
+    }
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut w = walk(raw.len()/4)?;
+    let mut counts: Vec<usize> = vec_new();
+    let mut total = 0usize;
+    for h in 0usize..4 {
+        let start = cut(at,h);
+        if only != -1 && only != start { continue; }
+        restart(&mut w,start);
+        let mut more = true;
+        let mut left = PATHS;
+        while more && left > 0
+            decreases left
+        {
+            left = left-1;
+            let mut s = follow(&mut t,&m,&mut w,&raw)?;
+            if s.sample != NONE {
+                let index = position(&mut counts,s.sample)?;
+                numbered(b"selector ",index)?;
+            }
+            if s.reason.len() > 0 { return refused(&s,&raw); }
+            if s.floor < 0i64 -% at.frame { line(b"refused stack bound"); return Some(()); }
+            let end = s.at;
+            let name = label(&w,end)?;
+            let list = goals(&mut t,&m,&mut s,at,start)?;
+            if s.reason.len() > 0 { return refused(&s,&raw); }
+            let title = std::bytes::concat(b"query ",&name)?;
+            for i in 0usize..list.len() {
+                if i >= list.len() { return None; }
+                line(&title);
+                question(&mut t,&m,list[i],timeout)?;
+                total = total +% 1;
+            }
+            more = advance(&mut w);
+        }
+        if more { eprint_bytes(b"too many paths\n"); return None; }
+    }
+    if only == -1 && !complete(&w) { line(b"refused unreached instructions"); return Some(()); }
+    numbered(b"done ",total)
+}
+
+fn wide_input(doc: &[u8], at: usize) -> bool {
+    let name = b"[\"input\",129]";
+    if at > doc.len() || doc.len()-at < name.len() { return false; }
+    for i in 0usize..name.len() {
+        if at+i >= doc.len() || doc[at+i] != name[i] { return false; }
+    }
+    true
+}
+
+// The literal 2^128 in the place of its name. No other constant of the
+// graph has 129 bits.
+fn exact(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut from = 0usize;
+    for i in 0usize..doc.len() {
+        if doc[i] != 91 || i < from || !wide_input(&doc,i) { continue; }
+        put(&mut out,&doc[from..i]);
+        put(&mut out,b"[\"literal\",129,\"");
+        for k in 0usize..8 { put(&mut out,b"0000000000000000"); }
+        put(&mut out,b"1\"]");
+        from = i +% 13;
+    }
+    if from < doc.len() { put(&mut out,&doc[from..doc.len()]); }
+    finish(out)
+}
+
+fn formula(t: &mut Terms, m: &Model, s: &mut Machine, at: Layout, start: i64) -> Option<Vec<u8>> uses alloc {
+    let mut roots = assumed(&mut t,&m,&s,start)?;
+    let first = roots.len();
+    let wanted = claims(&mut t,&m,&mut s,at,start)?;
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() { return None; }
+        keep(&mut roots,wanted[i])?;
+    }
+    let bounds = [first,roots.len()];
+    let doc = graph(&mut t,&roots,&bounds)?;
+    exact(&doc)
+}
+
+fn stopped(s: &Machine, raw: &[u8]) -> Option<()> uses alloc,io {
+    let why = refusal(&s,&raw)?;
+    print_bytes(b"refused ");
+    print_bytes(&why);
+    println();
+    Some(())
+}
+
+// The formula of a path holds for any sampled count. A line before it
+// names the count, whose sum the caller must check on its own.
+pub fn formulas(raw: &[u8]) -> Option<()> {
+    let at = known(&raw)?;
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut w = walk(raw.len()/4)?;
+    let mut counts: Vec<usize> = vec_new();
+    for h in 0usize..4 {
+        let start = cut(at,h);
+        restart(&mut w,start);
+        let mut more = true;
+        let mut left = PATHS;
+        while more && left > 0
+            decreases left
+        {
+            left = left-1;
+            let mut s = follow(&mut t,&m,&mut w,&raw)?;
+            if s.sample != NONE {
+                let index = position(&mut counts,s.sample)?;
+                let named = labeled(b"selector ",index)?;
+                print_bytes(&named);
+                println();
+            }
+            if s.reason.len() > 0 { return stopped(&s,&raw); }
+            let text = formula(&mut t,&m,&mut s,at,start)?;
+            if s.reason.len() > 0 { return stopped(&s,&raw); }
+            let mut out = writer();
+            integer(&mut out,start);
+            put(&mut out,b" ");
+            number(&mut out,w.number as u64);
+            put(&mut out,b" ");
+            integer(&mut out,s.at);
+            put(&mut out,b" ");
+            put(&mut out,&text);
+            put(&mut out,b"\n");
+            let row = finish(out)?;
+            print_bytes(&row);
+            more = advance(&mut w);
+        }
+        if more { eprint_bytes(b"too many paths\n"); return None; }
+    }
+    Some(())
+}
+
+pub fn circuit(raw: &[u8], index: usize, only: i64) -> Option<()> {
+    let at = known(&raw)?;
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut w = walk(raw.len()/4)?;
+    let mut counts: Vec<usize> = vec_new();
+    for h in 0usize..4 {
+        let start = cut(at,h);
+        if only != -1 && only != start { continue; }
+        restart(&mut w,start);
+        let mut more = true;
+        let mut left = PATHS;
+        while more && left > 0
+            decreases left
+        {
+            left = left-1;
+            let s = follow(&mut t,&m,&mut w,&raw)?;
+            if s.sample != NONE {
+                let found = position(&mut counts,s.sample)?;
+                if found == index { return selection(&mut t,&m,s.sample); }
+            }
+            if s.reason.len() > 0 { return None; }
+            more = advance(&mut w);
+        }
+        if more { eprint_bytes(b"too many paths\n"); return None; }
+    }
+    None
+}
+
+// The ends of the paths from one start, in the order of their first use.
+fn tally(ends: &mut Vec<usize>, counts: &mut Vec<usize>, end: i64) -> Option<()> uses alloc {
+    if end < -1 || end > 65536 { return None; }
+    let code = (end+1) as usize;
+    for i in 0usize..ends.len() {
+        if ends[i] == code && i < counts.len() { counts[i] = counts[i] +% 1; return Some(()); }
+    }
+    keep(&mut ends,code)?;
+    keep(&mut counts,1)
+}
+
+fn summary(out: &mut Writer, start: i64, ends: &[usize], counts: &[usize]) uses alloc {
+    if start != 0 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    integer(&mut out,start);
+    put(&mut out,b"\":{");
+    for i in 0usize..ends.len() {
+        if i >= counts.len() || ends[i] > 65537 { return; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        integer(&mut out,(ends[i] as i64)-1);
+        put(&mut out,b"\":");
+        number(&mut out,counts[i] as u64);
+    }
+    put(&mut out,b"}");
+}
+
+fn reached_words(w: &Walk) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..w.seen.len() {
+        if w.seen[i] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        number(&mut out,i as u64);
+        first = false;
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}
+
+pub fn report(raw: &[u8], version: &[u8], reached: bool) -> Option<()> {
+    let at = known(&raw)?;
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut w = walk(raw.len()/4)?;
+    let mut total = 0usize;
+    let mut out = writer();
+    put(&mut out,b"{\"frame_bytes\":");
+    integer(&mut out,at.frame);
+    put(&mut out,b",\"instructions\":");
+    number(&mut out,(raw.len()/4) as u64);
+    put(&mut out,b",\"paths\":{");
+    for h in 0usize..4 {
+        let start = cut(at,h);
+        let cost = if h == 3 { 3usize } else { 1usize };
+        restart(&mut w,start);
+        let mut ends: Vec<usize> = vec_new();
+        let mut counts: Vec<usize> = vec_new();
+        let mut more = true;
+        let mut left = PATHS;
+        while more && left > 0
+            decreases left
+        {
+            left = left-1;
+            let s = follow(&mut t,&m,&mut w,&raw)?;
+            if s.reason.len() > 0 { return None; }
+            tally(&mut ends,&mut counts,s.at)?;
+            total = total +% cost;
+            more = advance(&mut w);
+        }
+        if more { eprint_bytes(b"too many paths\n"); return None; }
+        summary(&mut out,start,&ends,&counts);
+    }
+    if reached { return reached_words(&w); }
+    if !complete(&w) { return None; }
+    put(&mut out,b"},\"unsat\":");
+    number(&mut out,total as u64);
+    put(&mut out,b",\"sha256\":\"");
+    let digest = std::sha256::hex(&raw);
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"solver\":\"");
+    put(&mut out,&version);
+    put(&mut out,b"\"}");
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}

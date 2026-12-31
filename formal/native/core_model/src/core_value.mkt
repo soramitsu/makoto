@@ -1,0 +1,331 @@
+// Values, buffers and term helpers shared by the two interpreters.
+use word_terms::terms;
+use word_terms::num;
+use word_terms::boolean;
+use word_terms::same;
+use word_terms::var;
+use word_terms::name;
+use word_terms::bind;
+use word_terms::op;
+use word_terms::choose;
+use word_terms::address;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+
+pub fn model(concrete: bool) -> Model {
+    Model { terms:terms(),reason:vec_new(),concrete:concrete,unfinished:boolean(false),items:vec_new(),
+            buffers:vec_new(),names:pool(),splits:vec_new(),fields:vec_new(),locals:vec_new() }
+}
+
+pub fn refuse(m: &mut Model, text: &[u8]) {
+    let bytes = copy(&text);
+    match bytes {
+        Some(data) => { m.reason = data; },
+        None => { m.reason = vec_new(); },
+    }
+}
+
+pub fn refusal(m: &mut Model) -> Vec<u8> {
+    let text = mem_replace(&mut m.reason,vec_new());
+    text
+}
+
+pub fn locals(m: &mut Model, n: usize) -> Option<Env> {
+    let at = m.locals.len();
+    let room = vec_try_reserve(&mut m.locals,n);
+    if !room { return None; }
+    for i in 0usize..n {
+        let more = vec_try_reserve(&mut m.locals,1);
+        if !more { return None; }
+        vec_push(&mut m.locals,nothing());
+    }
+    Some(Env { at:at,len:n })
+}
+
+pub fn copied(m: &mut Model, e: Env) -> Option<Env> {
+    let at = m.locals.len();
+    if e.len > at || e.at > at-e.len { return None; }
+    for i in e.at..e.at+e.len {
+        let more = vec_try_reserve(&mut m.locals,1);
+        if !more || i >= m.locals.len() { return None; }
+        let v = m.locals[i];
+        vec_push(&mut m.locals,v);
+    }
+    Some(Env { at:at,len:e.len })
+}
+
+pub fn known(m: &Model, e: Env, i: usize) -> Option<Value> {
+    if i >= e.len || e.at > usize::MAX-i { return None; }
+    let at = e.at+i;
+    if at >= m.locals.len() || m.locals[at].tag == 0 { return None; }
+    Some(m.locals[at])
+}
+
+pub fn set(m: &mut Model, e: Env, i: usize, v: Value) -> Option<()> {
+    if i >= e.len || e.at > usize::MAX-i { return None; }
+    let at = e.at+i;
+    if at >= m.locals.len() { return None; }
+    m.locals[at] = v;
+    Some(())
+}
+
+pub fn nothing() -> Value { Value { tag:0,word:boolean(false),at:0,len:0 } }
+
+pub fn term(w: Word) -> Value { Value { tag:1,word:w,at:0,len:0 } }
+
+pub fn marked(tag: u8, at: u64) -> Value { Value { tag:tag,word:boolean(false),at:at,len:0 } }
+
+pub fn pointer(displacement: Word) -> Value { Value { tag:8,word:displacement,at:0,len:0 } }
+
+pub fn is_literal(w: Word) -> bool { w.kind == 0 }
+
+pub fn is_number(w: Word, n: u64) -> bool { w.kind == 0 && w.high == 0 && w.literal == n }
+
+fn plain(a: Value, b: Value) -> bool
+    ensures result ==> a.tag == b.tag
+{
+    a.tag == b.tag && a.at == b.at && a.len == b.len && same(a.word,b.word)
+}
+
+pub fn same_value(m: &Model, a: Value, b: Value) -> bool {
+    if a.tag != b.tag { return false; }
+    if a.tag != 12 { return plain(a,b); }
+    if a.len != b.len { return false; }
+    match item(&m,a.at) {
+        Some(x) => match item(&m,b.at) { Some(y) => plain(x,y), None => false, },
+        None => false,
+    }
+}
+
+pub fn item(m: &Model, at: u64) -> Option<Value> {
+    if at >= m.items.len() as u64 { return None; }
+    let i = at as usize;
+    if i >= m.items.len() { return None; }
+    Some(m.items[i])
+}
+
+pub fn keep(m: &mut Model, values: &[Value]) -> Option<u64> {
+    let at = m.items.len() as u64;
+    for i in 0usize..values.len() {
+        let room = vec_try_reserve(&mut m.items,1);
+        if !room { return None; }
+        vec_push(&mut m.items,values[i]);
+    }
+    Some(at)
+}
+
+pub fn keep_one(m: &mut Model, value: Value) -> Option<u64> {
+    let at = m.items.len() as u64;
+    let room = vec_try_reserve(&mut m.items,1);
+    if !room { return None; }
+    vec_push(&mut m.items,value);
+    Some(at)
+}
+
+pub fn tuple(m: &mut Model, values: &[Value]) -> Option<Value> {
+    let at = keep(&mut m,&values)?;
+    Some(Value { tag:3,word:boolean(false),at:at,len:values.len() })
+}
+
+fn add_buffer(m: &mut Model, b: Buffer) -> Option<Value> uses alloc
+    ensures match result { Some(v) => v.tag == 2, None => true, }
+{
+    // Equal states share a number, so buffers compare by number.
+    let mut i = m.buffers.len();
+    while i > 0 decreases i {
+        i = i-1;
+        if i >= m.buffers.len() { return None; }
+        let x = m.buffers[i];
+        if x.source == b.source && x.prior == b.prior && x.mutable == b.mutable &&
+           same(x.length,b.length) && same(x.index,b.index) && same(x.byte,b.byte) {
+            return Some(marked(2,i as u64));
+        }
+    }
+    let at = m.buffers.len();
+    let room = vec_try_reserve(&mut m.buffers,1);
+    if !room { return None; }
+    vec_push(&mut m.buffers,b);
+    Some(marked(2,at as u64))
+}
+
+pub fn buffer(m: &mut Model, length: Word, mutable: bool, source: &[u8]) -> Option<Value> {
+    if source.len() == 0 { return None; }
+    let id = intern(&mut m.names,&source)?;
+    let none = boolean(false);
+    let v = add_buffer(&mut m,Buffer { length:length,mutable:mutable,source:id,prior:usize::MAX,index:none,byte:none })?;
+    Some(v)
+}
+
+pub fn contents(m: &Model, v: Value) -> Option<Buffer> {
+    if v.tag != 2 || v.at >= m.buffers.len() as u64 { return None; }
+    let i = v.at as usize;
+    if i >= m.buffers.len() { return None; }
+    Some(m.buffers[i])
+}
+
+pub fn load(m: &mut Model, v: Value, index: Word) -> Option<Word> {
+    if v.tag != 2 { return None; }
+    let last = contents(&m,v)?;
+    m.terms.memory = true;
+    let place = address(&mut m.terms,index)?;
+    let source = entry(&m.names,last.source)?;
+    if !equal(&source,b"initialBytes") {
+        let known = intern(&mut m.terms.extra_memories,&source)?;
+    }
+    let at = name(&m.terms,place)?;
+    let mut out = writer();
+    put(&mut out,&source);
+    put(&mut out,b" ");
+    put(&mut out,&at);
+    let expr = finish(out)?;
+    let mut byte = bind(&mut m.terms,&expr,8,0)?;
+    // Apply the stores from the oldest one.
+    let mut chain: Vec<usize> = vec_new();
+    let mut i = v.at as usize;
+    let mut left = m.buffers.len();
+    while left > 0 decreases left {
+        left = left-1;
+        if i >= m.buffers.len() { return None; }
+        let prior = m.buffers[i].prior;
+        if prior == usize::MAX { break; }
+        let room = vec_try_reserve(&mut chain,1);
+        if !room { return None; }
+        vec_push(&mut chain,i);
+        i = prior;
+    }
+    let mut n = chain.len();
+    while n > 0 invariant byte.width == 8 decreases n {
+        n = n-1;
+        if n >= chain.len() { return None; }
+        let k = chain[n];
+        if k >= m.buffers.len() { return None; }
+        let written = m.buffers[k];
+        let hit = op(&mut m.terms,index,b"==",written.index)?;
+        let next = choose(&mut m.terms,hit,written.byte,byte)?;
+        if next.width != 8 { return None; }
+        byte = next;
+    }
+    Some(byte)
+}
+
+pub fn store(m: &mut Model, v: Value, index: Word, byte: Word) -> Option<Value> {
+    if v.tag != 2 { return None; }
+    let last = contents(&m,v)?;
+    if !last.mutable || byte.width != 8 {
+        refuse(&mut m,b"invalid store into input slice");
+        return None;
+    }
+    let next = add_buffer(&mut m,Buffer { length:last.length,mutable:true,source:last.source,
+                                          prior:v.at as usize,index:index,byte:byte })?;
+    Some(next)
+}
+
+pub fn fresh(m: &mut Model, prefix: &[u8], n: u64, suffix: &[u8], width: u32) -> Option<Word> {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,n);
+    put(&mut out,&suffix);
+    let key = finish(out)?;
+    let w = var(&mut m.terms,&key,width,0)?;
+    Some(w)
+}
+
+pub fn apply(m: &mut Model, prefix: &[u8], a: Word, width: u32) -> Option<Word> {
+    let at = name(&m.terms,a)?;
+    let mut out = writer();
+    put(&mut out,&prefix);
+    put(&mut out,&at);
+    let expr = finish(out)?;
+    let w = bind(&mut m.terms,&expr,width,0)?;
+    Some(w)
+}
+
+pub fn concat(m: &mut Model, a: Word, b: Word) -> Option<Word> {
+    if a.width > 65535 || b.width > 65535 { return None; }
+    let high = name(&m.terms,a)?;
+    let low = name(&m.terms,b)?;
+    let mut out = writer();
+    put(&mut out,&high);
+    put(&mut out,b" ++ ");
+    put(&mut out,&low);
+    let expr = finish(out)?;
+    let w = bind(&mut m.terms,&expr,a.width+b.width,0)?;
+    Some(w)
+}
+
+pub fn join(m: &mut Model, parts: &[Word]) -> Option<Word> {
+    if parts.len() == 0 { return None; }
+    let mut acc = parts[0];
+    for i in 1usize..parts.len() {
+        if i >= parts.len() { return None; }
+        acc = concat(&mut m,acc,parts[i])?;
+    }
+    Some(acc)
+}
+
+pub fn join_bytes(m: &mut Model, bytes: &[Word]) -> Option<Word> {
+    if bytes.len() == 0 { return None; }
+    let mut i = bytes.len()-1;
+    let mut acc = bytes[i];
+    while i > 0 decreases i {
+        i = i-1;
+        if i >= bytes.len() { return None; }
+        acc = concat(&mut m,acc,bytes[i])?;
+    }
+    Some(acc)
+}
+
+pub fn extract(m: &mut Model, a: Word, start: u32, width: u32) -> Option<Word> {
+    let mut out = writer();
+    put(&mut out,b"BitVec.extractLsb' ");
+    number(&mut out,start as u64);
+    put(&mut out,b" ");
+    number(&mut out,width as u64);
+    put(&mut out,b" ");
+    let prefix = finish(out)?;
+    let w = apply(&mut m,&prefix,a,width)?;
+    Some(w)
+}
+
+pub fn truth(m: &mut Model, bit: Word) -> Option<Word> {
+    let w = op(&mut m.terms,bit,b"!=",num(0,bit.width))?;
+    Some(w)
+}
+
+pub fn to_bit(m: &mut Model, guard: Word) -> Option<Word> {
+    let w = choose(&mut m.terms,guard,num(1,1),num(0,1))?;
+    Some(w)
+}
+
+pub fn both(m: &mut Model, a: Word, b: Word) -> Option<Word> {
+    let w = op(&mut m.terms,a,b"&&",b)?;
+    Some(w)
+}
+
+pub fn either(m: &mut Model, a: Word, b: Word) -> Option<Word> {
+    let w = op(&mut m.terms,a,b"||",b)?;
+    Some(w)
+}
+
+pub fn outcomes(m: &mut Model, paths: &[Outcome], width: u32) -> Option<Outcome> {
+    let mut valid = boolean(false);
+    let mut value = num(0,width);
+    for i in 0usize..paths.len()
+        invariant valid.width == 0 && value.width == width
+    {
+        let path = paths[i];
+        let any = either(&mut m,valid,path.guard)?;
+        let next = choose(&mut m.terms,path.guard,path.value,value)?;
+        if any.width != 0 || next.width != width { return None; }
+        valid = any;
+        value = next;
+    }
+    Some(Outcome { guard:valid,value:value })
+}

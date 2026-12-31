@@ -103,11 +103,11 @@ Use the [join replay variables](inner-join.md), the `plain`,
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-availability --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-availability --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --plain "$plain" --guarded "$guarded" --builtin "$builtin" \
   --out "$replies" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-availability --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-availability --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --plain "$plain" --guarded "$guarded" --builtin "$builtin" \
   --archive "$replies"

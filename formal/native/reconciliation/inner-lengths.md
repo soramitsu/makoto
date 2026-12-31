@@ -127,9 +127,9 @@ packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 root="$base/qualification-retry-20261221"
 operands="$base/qualification-operands-20261221"
-python3.12 -OBS operand_proofs.py --run-lengths --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-lengths --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-lengths --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-lengths --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --archive "$out"
 ```
 

@@ -31,7 +31,7 @@ entry_tools() {
 
 compare() {
     jq -scS . "$1" "$2" >"$work/compare"
-    "$MAKOTO_MODULE_IDENTITY" compare "$work/compare" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/compare"
 }
 generation() {
     local report=$1
@@ -77,8 +77,8 @@ merge_imports() {
         cp "$dir/$rel.olean" "$target.olean"
         if [[ $dir = "$lib" ]]; then dir=$formal; fi
         cp "$dir/$rel.lean" "$target.lean"
-        "$suite" check-hash "$target.lean" "$source_hash" >/dev/null
-        "$suite" check-hash "$target.olean" "$object_hash" >/dev/null
+        confirm "$suite" check-hash "$target.lean" "$source_hash"
+        confirm "$suite" check-hash "$target.olean" "$object_hash"
     done <"$work/files"
     jq -cS '.[0]|map({key:.[0],value:.[2]})|from_entries' "$work/merge" >"$work/bound"
 }

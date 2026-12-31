@@ -7,7 +7,7 @@ fragments are never compiled or executed.
 
 The [packet plans](src/packets.mkt) specify the parent reports, input
 modules, source excerpts, negative goals and final report pins. The
-[trial driver](../integrated_float_trials.py) reads authenticated sources, runs
+[trial driver](../integrated_float_trials.sh) reads authenticated sources, runs
 the shared selector and arithmetic checks and passes both translations
 to the selected plan. It sends the resulting files and tables to the
 independent Lean replay and packet writer.

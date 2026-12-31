@@ -133,8 +133,9 @@ of the observations remain open. No whole-machine equality is claimed.
 Use the [809-module archive](decode-bodies.md) plus `arm64/branches.json`
 and `arm64/memory/` from this qualification. The branch report SHA-256
 is `036f49aa0b9d49d53930406a70b496b978c84c6548786d63b75fa657354be253`.
-The archived proof replay uses Python 3.12, Lean 4.30.0 and the
-Kamotsu built from this checkout. The [symbolic interpreter](branch_routes/src/machine.mkt),
+The archived proof replay uses jq, Lean 4.30.0 and the Kamotsu built
+from this checkout. `PROOF_READERS` may name a directory of readers built
+beforehand. The [symbolic interpreter](branch_routes/src/machine.mkt),
 [table checks](branch_tables/README.md)
 and [request checks](branch_trials/src/main.mkt) can also run without
 the archive. The request fixture binds a synthetic 29-step entry and
@@ -147,10 +148,15 @@ d=formal/native/reconciliation
 sh "$d/branch_routes/test.sh"
 sh "$d/branch_tables/test.sh"
 sh "$d/branch_trials/test.sh"
-MAKOTO_TEST_CORRESPONDENCE="$bundle" python3.12 -OB "$d/branch_helpers.py" --portable
-python3.12 -OB "$d/branch_helpers.py" --replay --bundle "$bundle" \
+MAKOTO_TEST_CORRESPONDENCE="$bundle" sh "$d/branch_helpers.sh" --portable
+sh "$d/branch_helpers.sh" --replay --bundle "$bundle" \
   --lean-bin "$LEAN_BIN" --jobs 6
 ```
+
+A changed input counts as refused only if a reader refused it. The
+[control test](branch_host_test.sh) checks that a missing or killed reader, a
+reply without a verdict and a failed copy stop the run. A program that ends
+with status 0 and prints nothing has failed as well.
 
 This rebuilds all 827 modules by default. Use `--replay --sources-only`
 without `--lean-bin` to authenticate the stored source and report data.
@@ -162,15 +168,15 @@ again, with 48 memory and 27 branch conclusions. Only reuse objects
 you have independently checked. Matching a source file cannot
 authenticate a compiled object.
 
-To rerun the C observation, use the [pinned toolchain and Python
-environment](grouped-arm64.md#sail-execution). Set `old` and `new` to
+To rerun the C observation, use the [pinned
+toolchain](grouped-arm64.md#sail-execution). Set `old` and `new` to
 the respective `arm-v9.4-a/src` directories in the table, `snapshot`
 to `armv9.c.gz`, `runtime` to the Sail 0.17.1 `lib` directory and
 `work` to a fresh temporary directory. Use the system Clang on
 little-endian Apple ARM64.
 
 ```sh
-"$py" -OB "$d/branch_helpers.py" --old "$old" --new "$new" \
+sh "$d/branch_helpers.sh" --old "$old" --new "$new" \
   --bundle "$bundle" --memory "$bundle/arm64/memory/memory-calls.json" \
   --snapshot "$snapshot" --runtime "$runtime" --gmp "$(brew --prefix gmp)" \
   --lean-bin "$LEAN_BIN" --jobs 6 --controls --out "$work/branches.json"

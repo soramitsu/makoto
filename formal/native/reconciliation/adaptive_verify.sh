@@ -44,7 +44,7 @@ bench=$here/../../../crates/makoto-cgen/benchmarks/reconciliation
 reader=${ADAPTIVE_RELEASE:-$(build_reader adaptive_release)}
 export ADAPTIVE_RELEASE="$reader"
 cp "$here/adaptive_release/pins.json" "$work/pins.json"
-run() { "$reader" "study-$1" "$work" "${2:--}" "${3:--}"; }
+run() { reply "$reader" "study-$1" "$work" "${2:--}" "${3:--}"; }
 if [[ $tools ]]; then
     replay=true
     for tool in kamotsu makotoc; do
@@ -52,7 +52,8 @@ if [[ $tools ]]; then
     done
     freeze_tools
     cp "$here/payment_links/study.json" "$work/study.json"
-    run tools >/dev/null
+    run tools >"$work/tools.answer"
+    [[ $(cat "$work/tools.answer") == true ]] || exit 1
     export BATCH_RELEASE=${BATCH_RELEASE:-$(build_reader batch_release)}
     export CLOSURE_CHECKS=${CLOSURE_CHECKS:-$(build_reader closure_checks)}
 fi
@@ -65,10 +66,10 @@ export BATCH_ADAPTER=${BATCH_ADAPTER:-$(build_reader batch_adapter)}
 set -- "$study" --candidate "$candidate/first/chain"
 if [[ $lean ]]; then set -- "$@" --lean-bin "$lean"; fi
 if [[ $changes == true ]]; then set -- "$@" --mutations; fi
-sh "$here/adaptive_caller.sh" "$@" >"$work/caller"
+reply sh "$here/adaptive_caller.sh" "$@" >"$work/caller"
 set -- --replay "$candidate"
 if [[ $peer ]]; then set -- "$@" --repeat-archive "$peer"; fi
-benchmark valid_first_checks "$@" >"$work/timing"
+reply benchmark valid_first_checks "$@" >"$work/timing"
 
 artifact=package/target/release/niue_fee_reconciliation
 echo '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/key"
@@ -77,13 +78,13 @@ for build in adaptive valid-first; do
     stage=$work/$build
     mkdir "$stage"
     run pins "$build" >"$stage/pins"
-    "$reader" release "$root" "$stage/pins" >"$stage/release"
+    reply "$reader" release "$root" "$stage/pins" >"$stage/release"
     for kind in slices chain; do
         dir=$candidate/first/$kind
         if [[ $build == adaptive ]]; then dir=$study/faster-$kind; fi
         run "$kind" "$build" "$dir" >"$stage/$kind"
-        "$TIMED_CLOSURE" caller-file "$dir/measure" >"$stage/$kind.measure"
-        "$MACHO_IMAGE" code "$stage/$kind.measure" "$work/key" >"$stage/$kind.code"
+        reply "$TIMED_CLOSURE" caller-file "$dir/measure" >"$stage/$kind.measure"
+        reply "$MACHO_IMAGE" code "$stage/$kind.measure" "$work/key" >"$stage/$kind.code"
         if [[ $tools ]]; then
             # Recheck the complete private inputs before using them.
             input=$stage/$kind.inputs
@@ -93,23 +94,23 @@ for build in adaptive valid-first; do
             run "$kind" "$build" "$input" >"$stage/recheck"
             cmp "$stage/$kind" "$stage/recheck" >&2
             caller_record "$input" >"$stage/$kind.record"
-            bash "$here/adaptive_replay.sh" image "$input" "$stage/$kind.record" >"$stage/$kind.image"
+            reply bash "$here/adaptive_replay.sh" image "$input" "$stage/$kind.record" >"$stage/$kind.image"
         fi
     done
     if [[ $tools ]]; then
-        bash "$here/adaptive_replay.sh" source "$root" "$tools" >"$stage/replay"
+        reply bash "$here/adaptive_replay.sh" source "$root" "$tools" >"$stage/replay"
     fi
     run body "$build" >"$stage/body"
     set -- --observations "$stage/body"
     if [[ $changes == true ]]; then set -- "$@" --mutations; fi
     if [[ $lrat == true ]]; then set -- "$@" --lrat "$root/lrat"; fi
-    "$python" -OB "$here/adaptive_proof.py" "$@" >"$stage/symbolic"
+    reply bash "$here/batch_paths.sh" "$@" >"$stage/symbolic"
 done
-"$reader" goals "$machine/adaptive/$artifact.ofuda" "$machine/valid-first/$artifact.ofuda" >"$work/goal_changes"
+reply "$reader" goals "$machine/adaptive/$artifact.ofuda" "$machine/valid-first/$artifact.ofuda" >"$work/goal_changes"
 if [[ $lrat == true ]]; then
     set -- --certify default --replay "$machine/core-rows"
     if [[ $changes == true ]]; then set -- "$@" --mutations; fi
-    bash "$here/adaptive_rows.sh" "$machine" "$@" >"$work/rows"
+    reply bash "$here/adaptive_rows.sh" "$machine" "$@" >"$work/rows"
 fi
 if [[ $delta ]]; then
     sh "$here/delta_verify.sh" --archive "$delta" --output "$work/proof" --lean-bin "$lean" --induction >&2
@@ -117,14 +118,12 @@ if [[ $delta ]]; then
     run delta >"$work/identity"
     read -r identity <"$work/identity"
     for build in adaptive valid-first; do
-        "$reader" shared "$delta/delta-run/$artifact" "$machine/$build/$artifact" "$identity" >"$work/$build/shared"
+        reply "$reader" shared "$delta/delta-run/$artifact" "$machine/$build/$artifact" "$identity" >"$work/$build/shared"
     done
     cmp "$work/adaptive/shared" "$work/valid-first/shared" >&2
     cp "$work/adaptive/shared" "$work/shared_core"
 fi
 run report >"$work/report"
+if [[ $gate ]]; then run gate >"$work/gate"; fi
 cat "$work/report"
-if [[ $gate ]]; then
-    run gate >"$work/gate"
-    [[ $(cat "$work/gate") == true ]] || exit 2
-fi
+if [[ $gate ]]; then [[ $(cat "$work/gate") == true ]] || exit 2; fi

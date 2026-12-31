@@ -41,7 +41,7 @@ described in [the branch audit](../thumb-condition.md).
   order of the calls that set the condition and start decoding. They
   emit the call indices and the combined Lean setup module, respectively.
 
-The [host](../thumb_condition.py) supplies the source definitions, parsed
+The [host](../thumb_condition.sh) supplies the source definitions, parsed
 programs, lowered trees and rendered terms from the existing wrapper
 readers. The test compares the new outputs to independently recorded
 values and checks all seven historical controls, nine additional program

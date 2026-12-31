@@ -1,0 +1,223 @@
+use access_state::blank_state;
+use access_state::refuse;
+use access_state::held;
+use access_state::hold;
+use access_state::load;
+use access_state::occupied;
+use access_state::differing;
+use access_walk::original;
+use access_walk::bind;
+use access_walk::evaluate;
+use runtime_paths::fetch;
+use runtime_paths::same;
+use runtime_paths::advance;
+use runtime_paths::stack_at;
+use runtime_paths::image_at;
+use instruction_effects::Effect;
+use instruction_effects::key_name;
+use instruction_operands::decode;
+use solver_terms::literal;
+use solver_terms::width;
+use std::bytes::append;
+use std::bytes::equal;
+
+const SP: usize = 31;
+const BASE: u64 = 4294967296;
+
+fn fail(f: &mut Frame, text: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut f.w.p,&text)?;
+    None
+}
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn cell(list: &[usize], at: usize) -> i64 { if at < list.len() { list[at] as% i64 } else { 0 } }
+
+fn value(f: &mut Frame, tag: i64, n: i64) -> Option<usize> uses alloc {
+    if tag == 0 { return literal(&mut f.w.p.s.terms,n as% u64,64); }
+    if tag == 1 { return stack_at(&mut f,n); }
+    if tag == 2 { return image_at(&mut f,n); }
+    if tag == 3 && n >= 0 && n < 31 { return original(&f.w,n as usize); }
+    let bad = refuse(&mut f.w.p,b"unknown handler operand")?;
+    None
+}
+
+// The row for a register, or the number of rows.
+fn position(rows: &[usize], key: usize) -> usize {
+    for i in 0usize..rows.len()/3 { if cell(&rows,3 *% i) == key as% i64 { return i; } }
+    rows.len()/3
+}
+
+fn preserved(key: usize) -> bool { (key >= 18 && key < 31) || (key >= 40 && key < 48) }
+
+fn matches(f: &mut Frame, s: &State, key: usize, expected: usize) -> Option<()> uses alloc,io {
+    let mut label: Vec<u8> = vec_new();
+    let first = append(&mut label,b"handler register ");
+    if !first { return None; }
+    let name = key_name(key)?;
+    let second = append(&mut label,&name);
+    if !second { return None; }
+    let a = held(&s,key)?;
+    same(&mut f,a,expected,&label)
+}
+
+pub fn handoff(f: &mut Frame, s: &State, rows: &[usize]) -> Option<()> {
+    if rows.len()%3 != 0 { return None; }
+    let mut agreed = s.facts.len() == 0;
+    for key in 0usize..66 {
+        let live = match held(&s,key) { Some(_) => true, None => false, };
+        if live != (preserved(key) || position(&rows,key) < rows.len()/3) { agreed = false; }
+    }
+    if !agreed { return fail(&mut f,b"handler live set"); }
+    for key in 18usize..48 {
+        if preserved(key) {
+            let i = position(&rows,key);
+            let mut expected = 0usize;
+            if i < rows.len()/3 { expected = value(&mut f,cell(&rows,3 *% i +% 1),cell(&rows,3 *% i +% 2))?; }
+            else { expected = original(&f.w,key)?; }
+            matches(&mut f,&s,key,expected)?;
+        }
+    }
+    for i in 0usize..rows.len()/3 {
+        let key = cell(&rows,3 *% i) as% usize;
+        if !preserved(key) {
+            let expected = value(&mut f,cell(&rows,3 *% i +% 1),cell(&rows,3 *% i +% 2))?;
+            matches(&mut f,&s,key,expected)?;
+        }
+    }
+    if rows.len()%3 != 0 { return None; }
+    Some(())
+}
+
+fn amended(f: &mut Frame, e: &mut Effect, edit: Edit) -> Option<()> uses alloc {
+    let n = e.writes.len();
+    if e.addresses.len() != n || e.values.len() != n || n == 0 { return None; }
+    let mut writes: Vec<usize> = vec_new();
+    let mut addresses: Vec<usize> = vec_new();
+    let mut values: Vec<usize> = vec_new();
+    let count = if edit.kind == 2 { n-1 } else { n };
+    for i in 0usize..count {
+        let k = if edit.kind == 1 { n -% 1 -% i } else { i };
+        if k >= e.writes.len() || k >= e.addresses.len() || k >= e.values.len() { return None; }
+        push(&mut writes,e.writes[k])?;
+        push(&mut addresses,e.addresses[k])?;
+        let mut a = e.values[k];
+        if edit.kind == 3 && i == 0 { a = literal(&mut f.w.p.s.terms,0,edit.width)?; }
+        push(&mut values,a)?;
+    }
+    e.writes = writes;
+    e.addresses = addresses;
+    e.values = values;
+    Some(())
+}
+
+fn named(word: u32, address: u64, kind: i64, target: i64) -> Option<bool> uses alloc {
+    let ins = decode(address,word)?;
+    let mut spelled = false;
+    if kind == 1 { spelled = equal(&ins.mnemonic,b"b"); }
+    if kind == 2 { spelled = equal(&ins.mnemonic,b"bl"); }
+    if kind == 3 { spelled = equal(&ins.mnemonic,b"tbnz"); }
+    if kind == 4 { spelled = equal(&ins.mnemonic,b"cbnz"); }
+    if ins.count == 0 || ins.count > 4 { return Some(false); }
+    let last = ins.count-1;
+    Some(spelled && ins.kind[last] == 2 && ins.value[last] == BASE +% (target as% u64))
+}
+
+// The row of an instruction, or the number of rows.
+fn listed(rows: &[usize], pc: i64) -> usize {
+    for i in 0usize..rows.len()/9 { if cell(&rows,9 *% i +% 1) == pc { return i; } }
+    rows.len()/9
+}
+
+fn transfers(f: &mut Frame, s: &State, e: &Effect, rows: &[usize], i: usize) -> Option<()> uses alloc,io {
+    let from = 9 *% i;
+    let loads = cell(&rows,from) != 0;
+    let size = cell(&rows,from +% 3);
+    let count = cell(&rows,from +% 4);
+    if count < 1 || count > 2 || size < 1 || size > 16 { return None; }
+    if e.writes.len() != count as usize { return fail(&mut f,b"handler transfer count"); }
+    let b = bind(&mut f.w,&s,&e,b"undefined register",false)?;
+    for j in 0usize..count as usize {
+        if j >= e.writes.len() || j >= e.addresses.len() || j >= e.values.len() { return None; }
+        let bits = width(&f.w.p.s.terms,e.values[j])?;
+        if (e.writes[j] == 0) != loads || bits != 8*(size as usize) { return fail(&mut f,b"handler transfer type"); }
+        let at = cell(&rows,from +% 2) +% (j as i64) *% size;
+        let expected = stack_at(&mut f,at)?;
+        let address = evaluate(&mut f.w,&b,e.addresses[j])?;
+        same(&mut f,address,expected,b"handler address")?;
+        let mut found = 0usize;
+        if loads { found = load(&mut f.w.p,&s,at,size as usize)?; }
+        else { found = evaluate(&mut f.w,&b,e.values[j])?; }
+        let wanted = value(&mut f,cell(&rows,from +% 5 +% 2 *% j),cell(&rows,from +% 6 +% 2 *% j))?;
+        narrow(&mut f,found,wanted,size as usize)?;
+    }
+    Some(())
+}
+
+// A row can compare a narrow transfer with a plain number.
+fn narrow(f: &mut Frame, found: usize, wanted: usize, size: usize) -> Option<()> uses alloc,io {
+    let mut expected = wanted;
+    if size < 8 && size > 0 { expected = solver_terms::extract(&mut f.w.p.s.terms,8*size-1,0,wanted)?; }
+    same(&mut f,found,expected,b"handler transfer value")
+}
+
+pub fn replay(f: &mut Frame, data: &[u8], plan: &Schedule, reached: &State, edit: Edit) -> Option<Counts> {
+    let count = plan.steps.len()/5;
+    if count == 0 || count > 4096 { return None; }
+    let mut s = blank_state()?;
+    for key in 18usize..48 {
+        if preserved(key) {
+            let a = original(&f.w,key)?;
+            hold(&mut s,key,a)?;
+        }
+    }
+    for i in 0usize..plan.before.len()/3 {
+        let a = value(&mut f,cell(&plan.before,3 *% i +% 1),cell(&plan.before,3 *% i +% 2))?;
+        hold(&mut s,cell(&plan.before,3 *% i) as% usize,a)?;
+    }
+    let bottom = cell(&plan.steps,5 *% (count-1) +% 2);
+    let mut loads = 0usize;
+    let mut stores = 0usize;
+    let mut depth = 0i64;
+    for i in 0usize..count {
+        let from = 5 *% i;
+        let pc = cell(&plan.steps,from);
+        depth = cell(&plan.steps,from +% 2);
+        if pc < 0 || pc > 1048576 { return None; }
+        let mut e = fetch(&mut f,&data,pc as usize)?;
+        if edit.kind != 0 && edit.index == i { amended(&mut f,&mut e,edit)?; }
+        let kind = cell(&plan.steps,from +% 3);
+        if kind != 0 {
+            let right = named(e.word,e.address,kind,cell(&plan.steps,from +% 4))?;
+            if !right { fail(&mut f,b"wrong handler edge")?; return None; }
+        }
+        let row = listed(&plan.transfers,pc);
+        if row < plan.transfers.len()/9 {
+            transfers(&mut f,&s,&e,&plan.transfers,row)?;
+            if cell(&plan.transfers,9 *% row) != 0 { loads = loads +% e.writes.len(); }
+            else { stores = stores +% e.writes.len(); }
+        } else if e.writes.len() != 0 { fail(&mut f,b"unexpected handler transfer")?; return None; }
+        let target = advance(&mut f,&mut s,&e,bottom,false)?;
+        let next = image_at(&mut f,cell(&plan.steps,from +% 1))?;
+        same(&mut f,target,next,b"handler successor")?;
+        if e.word >> 26 == 37 {
+            let link = held(&s,30)?;
+            let back = image_at(&mut f,pc +% 4)?;
+            same(&mut f,link,back,b"handler return address")?;
+        }
+        let top = held(&s,SP)?;
+        let level = stack_at(&mut f,depth)?;
+        same(&mut f,top,level,b"handler SP")?;
+    }
+    handoff(&mut f,&s,&plan.after)?;
+    let other = differing(&s,&reached);
+    if other == 1 { fail(&mut f,b"handler live bytes")?; return None; }
+    if other == 2 { fail(&mut f,b"handler byte or lane")?; return None; }
+    if depth > 0 || depth < -1024 || plan.steps.len() == 0 { return None; }
+    Some(Counts { loads:loads, stores:stores, depth:(0-depth) as usize, bytes:occupied(&s) })
+}

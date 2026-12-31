@@ -1,0 +1,385 @@
+// An arbitrary deterministic result per certified callee and argument tuple.
+use core_state::BUFFER;
+use core_state::DATA;
+use core_state::LANES;
+use core_state::SIZE;
+use core_state::WIDE;
+use core_value::nothing;
+use core_value::term;
+use core_value::marked;
+use core_value::refuse;
+use core_value::keep_one;
+use core_value::tuple;
+use core_value::contents;
+use core_value::buffer;
+use core_value::fresh;
+use core_value::truth;
+use core_value::both;
+use core_value::same_value;
+use core_value::is_number;
+use core_state::get;
+use core_state::place;
+use core_state::peek;
+use core_state::stack_read;
+use core_state::stack_write;
+use core_state::slot_store;
+use core_layout::members;
+use word_terms::num;
+use word_terms::boolean;
+use word_terms::same;
+use word_terms::op;
+use word_terms::inv;
+use word_terms::choose;
+use word_terms::resize;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn calls() -> Calls { Calls { callees:vec_new(),replies:vec_new(),invocations:0 } }
+
+pub fn payload_function(p: &Program, name: &[u8]) -> Option<usize> {
+    for i in 0usize..p.fns.len() {
+        if i >= p.fns.len() { return None; }
+        let id = field(&p.doc,p.fns[i],b"name");
+        if is_value(&p.doc,field(&p.doc,id,b"module"),b"\"payload\"") {
+            let text = string(&p.doc,field(&p.doc,id,b"name"))?;
+            if equal(&text,&name) { return Some(i); }
+        }
+    }
+    None
+}
+
+fn kind_of(name: &[u8]) -> Option<u8> {
+    if equal(&name,b"read_word") { return Some(0); }
+    if equal(&name,b"get_prefix") { return Some(1); }
+    if equal(&name,b"put_prefix") { return Some(2); }
+    if equal(&name,b"write_wide") { return Some(3); }
+    None
+}
+
+// The type of argument i in 1..4 for each kind.
+fn expected(d: &[u8], ty: usize, kind: u8, i: usize) -> bool {
+    if i == 0 { return is_value(&d,ty,b"{\"Slice\":{\"Int\":\"U8\"}}"); }
+    if (kind == 1 && i == 3) || (kind == 2 && i == 2) { return is_value(&d,ty,b"\"Bool\""); }
+    if (kind == 2 && i == 3) || (kind == 3 && i >= 2) { return is_value(&d,ty,b"{\"Int\":\"U64\"}"); }
+    is_value(&d,ty,b"{\"Int\":\"Usize\"}")
+}
+
+fn position(d: &[u8], pos: usize, i: usize) -> bool {
+    if i == 0 { return is_value(&d,pos,b"0"); }
+    if i == 1 { return is_value(&d,pos,b"1"); }
+    if i == 2 { return is_value(&d,pos,b"2"); }
+    i == 3 && is_value(&d,pos,b"3")
+}
+
+pub fn certify(m: &mut Model, c: &mut Calls, p: &Program, name: &[u8], address: u64) -> Option<()> {
+    let kind = kind_of(&name)?;
+    let id = payload_function(&p,&name)?;
+    if id >= p.fns.len() { return None; }
+    let f = p.fns[id];
+    let locals = array_offsets(&p.doc,field(&p.doc,f,b"locals"))?;
+    let params = array_offsets(&p.doc,field(&p.doc,f,b"params"))?;
+    let mut ok = locals.len() >= 4 && params.len() == 4 &&
+                 count(&p.doc,field(&p.doc,f,b"requires"))? == 0;
+    for i in 0usize..4usize {
+        if ok && i < locals.len() && i < params.len() {
+            let mode = field(&p.doc,params[i],b"mode");
+            let lent = if i != 0 { is_value(&p.doc,mode,b"\"Value\"") }
+                       else if kind >= 2 { is_value(&p.doc,mode,b"\"RefMut\"") }
+                       else { is_value(&p.doc,mode,b"\"Ref\"") };
+            ok = lent && position(&p.doc,field(&p.doc,params[i],b"local"),i) &&
+                 expected(&p.doc,field(&p.doc,locals[i],b"ty"),kind,i);
+        }
+    }
+    if !ok {
+        refuse(&mut m,b"callee argument types or preconditions");
+        return None;
+    }
+    let result_type = field(&p.doc,f,b"ret");
+    if result_type >= p.doc.len() || p.doc[result_type] != 123 { return None; }
+    let payload = field(&p.doc,result_type,b"Option");
+    if kind >= 2 {
+        if !is_value(&p.doc,payload,b"{\"Int\":\"Usize\"}") {
+            refuse(&mut m,b"write callee result");
+            return None;
+        }
+    } else {
+        if field(&p.doc,payload,b"Struct") >= p.doc.len() {
+            refuse(&mut m,b"read callee result");
+            return None;
+        }
+        let rows = members(&p,payload)?;
+        if rows.len() != 2 || !is_value(&p.doc,rows[0],b"{\"Int\":\"U64\"}") ||
+           !is_value(&p.doc,rows[1],b"{\"Int\":\"Usize\"}") {
+            refuse(&mut m,b"read callee result fields");
+            return None;
+        }
+    }
+    let room = vec_try_reserve(&mut c.callees,1);
+    if !room { return None; }
+    vec_push(&mut c.callees,Callee { id:id,kind:kind,address:address,source_used:false,target_used:false });
+    Some(())
+}
+
+pub fn abstracted(c: &Calls, id: usize) -> Option<usize> {
+    for k in 0usize..c.callees.len() {
+        if k >= c.callees.len() { return None; }
+        if c.callees[k].id == id { return Some(k); }
+    }
+    None
+}
+
+pub fn is_writer(c: &Calls, k: usize) -> bool { k < c.callees.len() && c.callees[k].kind >= 2 }
+
+fn matching(m: &Model, c: &Calls, r: Reply) -> Option<usize>
+    ensures match result { Some(i) => i < c.replies.len(), None => true, }
+{
+    for i in 0usize..c.replies.len() {
+        if i >= c.replies.len() { return None; }
+        let x = c.replies[i];
+        if x.callee == r.callee && same_value(&m,x.memory,r.memory) && same(x.at,r.at) &&
+           same(x.two,r.two) && same(x.three,r.three) { return Some(i); }
+    }
+    None
+}
+
+fn question(callee: usize, memory: Value, at: Word, two: Word, three: Word) -> Reply {
+    let none = boolean(false);
+    Reply { callee:callee,memory:memory,at:at,two:two,three:three,present:none,value:none,next:none,after:memory }
+}
+
+fn reply(m: &mut Model, c: &mut Calls, k: usize, q: Reply) -> Option<Reply> uses alloc {
+    if k >= c.callees.len() { return None; }
+    let writes = c.callees[k].kind >= 2;
+    let mut mutable = !writes;
+    let mut length = boolean(false);
+    match contents(&m,q.memory) {
+        Some(b) => { mutable = b.mutable; length = b.length; },
+        None => {},
+    }
+    if mutable != writes {
+        refuse(&mut m,b"callee buffer mutability");
+        return None;
+    }
+    match matching(&m,&c,q) {
+        Some(i) => { if i >= c.replies.len() { return None; } return Some(c.replies[i]); },
+        None => {},
+    }
+    let n = c.replies.len() as u64;
+    let present = fresh(&mut m,b"call",n,b"tag",1)?;
+    let value = fresh(&mut m,b"call",n,b"value",64)?;
+    let next = fresh(&mut m,b"call",n,b"next",64)?;
+    let mut after = q.memory;
+    if writes {
+        let mut out = writer();
+        put(&mut out,b"call");
+        number(&mut out,n);
+        put(&mut out,b"bytes");
+        let source = finish(out)?;
+        after = buffer(&mut m,length,true,&source)?;
+    }
+    let row = Reply { callee:q.callee,memory:q.memory,at:q.at,two:q.two,three:q.three,
+                      present:present,value:value,next:next,after:after };
+    let room = vec_try_reserve(&mut c.replies,1);
+    if !room { return None; }
+    vec_push(&mut c.replies,row);
+    Some(row)
+}
+
+pub fn source_call(m: &mut Model, c: &mut Calls, k: usize, arguments: &[Value]) -> Option<Outcomes> {
+    if arguments.len() != 4 || k >= c.callees.len() { return None; }
+    let writes = c.callees[k].kind >= 2;
+    c.callees[k].source_used = true;
+    if arguments[1].tag != 1 || arguments[2].tag != 1 || arguments[3].tag != 1 { return None; }
+    let row = reply(&mut m,&mut c,k,question(k,arguments[0],arguments[1].word,arguments[2].word,arguments[3].word))?;
+    let succeeded = truth(&mut m,row.present)?;
+    let mut payload = term(row.next);
+    if !writes { let pair = [term(row.value),term(row.next)]; payload = tuple(&mut m,&pair)?; }
+    let at = keep_one(&mut m,payload)?;
+    let refused = inv(&mut m.terms,succeeded)?;
+    Some(Outcomes { succeeded:succeeded,refused:refused,answer:marked(5,at),writes:writes,after:row.after })
+}
+
+fn deliver(m: &mut Model, s: &mut State, target: Value, at: i64, w: Word) -> Option<()> uses alloc {
+    if target.tag == 10 {
+        stack_write(&mut m,&mut s,(target.at as% i64) +% at,w.width,term(w))?;
+    } else {
+        slot_store(&mut m,&mut s,8,at,w)?;
+    }
+    Some(())
+}
+
+fn returned(m: &mut Model, s: &mut State, descriptor: i64, k: u64, row: Reply) -> Option<()> uses alloc {
+    let target = peek(&s,8);
+    if target.tag == 10 {
+        let at = target.at as% i64;
+        if !(descriptor +% 16 <= at || at +% 24 <= descriptor) {
+            refuse(&mut m,b"overlapping argument and return slots");
+            return None;
+        }
+    } else if target.tag != 9 {
+        refuse(&mut m,b"callee indirect return slot");
+        return None;
+    }
+    for j in 0u64..24u64 {
+        let mut key = writer();
+        number(&mut key,k);
+        put(&mut key,b"padding");
+        number(&mut key,j);
+        let text = finish(key)?;
+        let byte = labelled(&mut m,&text,8)?;
+        deliver(&mut m,&mut s,target,j as i64,byte)?;
+    }
+    let tag = resize(&mut m.terms,row.present,8)?;
+    deliver(&mut m,&mut s,target,0,tag)?;
+    for i in 1u64..3u64 {
+        let hit = truth(&mut m,row.present)?;
+        let mut key = writer();
+        number(&mut key,k);
+        put(&mut key,b"inactive");
+        number(&mut key,8*i);
+        let text = finish(key)?;
+        let other = labelled(&mut m,&text,64)?;
+        let raw = choose(&mut m.terms,hit,if i == 1 { row.value } else { row.next },other)?;
+        deliver(&mut m,&mut s,target,8*(i as i64),raw)?;
+    }
+    Some(())
+}
+
+// A variable called call followed by the given text.
+fn labelled(m: &mut Model, text: &[u8], width: u32) -> Option<Word> uses alloc {
+    let mut key = writer();
+    put(&mut key,b"call");
+    put(&mut key,&text);
+    let name = finish(key)?;
+    let w = word_terms::var(&mut m.terms,&name,width,0)?;
+    Some(w)
+}
+
+// Match the only earlier Core call on this memory, requiring equal arguments.
+fn corresponding(m: &mut Model, c: &Calls, q: Reply, prior: Word) -> Option<Matched> uses alloc {
+    match matching(&m,&c,q) {
+        Some(i) => { if i >= c.replies.len() { return None; } return Some(Matched { row:c.replies[i],guard:prior }); },
+        None => {},
+    }
+    let mut found = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..c.replies.len() invariant found <= i {
+        if i >= c.replies.len() { return None; }
+        if c.replies[i].callee == q.callee && same_value(&m,c.replies[i].memory,q.memory) {
+            found = found+1;
+            at = i;
+        }
+    }
+    if found != 1 || at >= c.replies.len() {
+        refuse(&mut m,b"no matching Core call on this memory");
+        return None;
+    }
+    let row = c.replies[at];
+    let first = op(&mut m.terms,q.at,b"==",row.at)?;
+    let a = both(&mut m,prior,first)?;
+    let second = op(&mut m.terms,q.two,b"==",row.two)?;
+    let b = both(&mut m,a,second)?;
+    let third = op(&mut m.terms,q.three,b"==",row.three)?;
+    let guard = both(&mut m,b,third)?;
+    Some(Matched { row:row,guard:guard })
+}
+
+#[derive(Copy)]
+struct Matched { row: Reply, guard: Word }
+
+fn target(c: &Calls, destination: u64) -> Option<usize>
+    ensures match result { Some(k) => k < c.callees.len(), None => true, }
+{
+    // As with a Python dictionary, a later entry replaces an earlier one.
+    let mut k = c.callees.len();
+    while k > 0 decreases k {
+        k = k-1;
+        if k >= c.callees.len() { return None; }
+        if c.callees[k].address == destination { return Some(k); }
+    }
+    None
+}
+
+pub fn invoke(m: &mut Model, c: &mut Calls, s: &mut State, destination: u64) -> Option<Word> {
+    let base = peek(&s,0);
+    let mut found = c.callees.len();
+    match target(&c,destination) { Some(k) => { found = k; }, None => {}, }
+    if found >= c.callees.len() || base.tag != 10 {
+        refuse(&mut m,b"unproved call target or ABI");
+        return None;
+    }
+    let kind = c.callees[found].kind;
+    c.callees[found].target_used = true;
+    let descriptor = base.at as% i64;
+    let data = stack_read(&mut m,&s,descriptor,64)?;
+    if data.tag != 8 || !is_number(data.word,0) {
+        refuse(&mut m,b"argument points to a different buffer");
+        return None;
+    }
+    let length = stack_read(&mut m,&s,descriptor +% 8,64)?;
+    if length.tag != 1 { return None; }
+    let memory = peek(&s,BUFFER);
+    if c.invocations == u64::MAX { return None; }
+    c.invocations = c.invocations+1;
+    let k = c.invocations;
+    let mut two = get(&mut m,&mut s,2,64)?;
+    let mut three = get(&mut m,&mut s,3,64)?;
+    let extent = contents(&m,memory)?;
+    let mut guard = op(&mut m.terms,length.word,b"==",extent.length)?;
+    if kind == 1 || kind == 2 {
+        let word = if kind == 1 { three } else { two };
+        let bit = resize(&mut m.terms,word,1)?;
+        let low = resize(&mut m.terms,word,32)?;
+        let again = resize(&mut m.terms,bit,32)?;
+        let exact = op(&mut m.terms,low,b"==",again)?;
+        guard = both(&mut m,guard,exact)?;
+        if kind == 1 { three = bit; } else { two = bit; }
+    }
+    let at = get(&mut m,&mut s,1,64)?;
+    let answer = corresponding(&mut m,&c,question(found,memory,at,two,three),guard)?;
+    let row = answer.row;
+    if kind >= 2 { place(&mut s,BUFFER,row.after)?; }
+    else { returned(&mut m,&mut s,descriptor,k,row)?; }
+    for i in 0usize..18usize {
+        let mut key = writer();
+        number(&mut key,k);
+        put(&mut key,b"clobber");
+        number(&mut key,i as u64);
+        let text = finish(key)?;
+        let any = labelled(&mut m,&text,64)?;
+        place(&mut s,i,term(any))?;
+    }
+    if kind >= 2 {
+        // The tag occupies the low byte, x1 contains the active payload.
+        let high = op(&mut m.terms,peek(&s,0).word,b"&&&",num(0xffffffffffffff00,64))?;
+        let low = resize(&mut m.terms,row.present,64)?;
+        let first = op(&mut m.terms,high,b"|||",low)?;
+        place(&mut s,0,term(first))?;
+        let hit = truth(&mut m,row.present)?;
+        let second = choose(&mut m.terms,hit,row.next,peek(&s,1).word)?;
+        place(&mut s,1,term(second))?;
+    }
+    place(&mut s,30,marked(11,u64::MAX))?;
+    place(&mut s,DATA,nothing())?;
+    place(&mut s,SIZE,nothing())?;
+    place(&mut s,WIDE,nothing())?;
+    place(&mut s,LANES,nothing())?;
+    if answer.guard.width != 0 { return None; }
+    Some(answer.guard)
+}
+
+pub fn covered(c: &Calls) -> bool {
+    for i in 0usize..c.callees.len() {
+        if i >= c.callees.len() { return false; }
+        if !c.callees[i].source_used || !c.callees[i].target_used { return false; }
+    }
+    true
+}

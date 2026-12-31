@@ -1,0 +1,424 @@
+// File and report operations shared by the proof archive drivers. An
+// archive is a flat directory with a report.json that lists the SHA-256
+// of every other file. The caller owns the digest of the report itself.
+mod documents;
+
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::fs::write_new;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn die(reason: &[u8], name: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Report the last component of the path, as the callers name their inputs.
+fn refuse(reason: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let name = std::path::file_name(&path)?;
+    die(&reason,&name)
+}
+
+// A link, a directory, a missing file and an oversized file all fail.
+fn load(path: &[u8], limit: usize, pin: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    match std::file_snapshot::read(&path,limit) {
+        Ok(data) => {
+            if pin.len() != 0 {
+                let digest = hex(&data);
+                if !equal(&digest,&pin) { return refuse(b"different bytes for ",&path); }
+            }
+            Some(data)
+        },
+        Err(_) => refuse(b"bad input ",&path),
+    }
+}
+
+fn child(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+// An argument that is empty or too long is present and fails later.
+fn absent(at: usize) -> bool uses env {
+    let mut word = [0u8;4096];
+    let n = os_arg(at,&mut word);
+    n == -2
+}
+
+// Only names directly below the archive are valid.
+fn flat(name: &[u8]) -> bool {
+    if name.len() == 0 || equal(&name,b".") || equal(&name,b"..") { return false; }
+    for i in 0usize..name.len() { if name[i] == 47 || name[i] == 0 { return false; } }
+    true
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = child(&root,&name)?;
+    match write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn listing(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let entries = match std::directory::names(&root,65536) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut items: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        std::json_array::add(&mut items,&entries[i],true)?;
+    }
+    let all = std::json_array::array(&items)?;
+    std::json_array::sorted_strings(&all,0,true)
+}
+
+fn create(path: &[u8]) -> Option<()> uses fs,io {
+    match std::fs::create_dir_new(&path) {
+        Ok(_) => Some(()),
+        Err(_) => { eprint_bytes(b"cannot create "); eprint_bytes(&path); eprint_bytes(b"\n"); None },
+    }
+}
+
+// Copy an authenticated archive into a new private directory. Print the
+// report, whose bytes match the pin.
+fn pinned(root: &[u8], pin: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let file = child(&root,b"report.json")?;
+    let report = load(&file,1048576,&pin)?;
+    let doc = compact(&report)?;
+    let top = index(&doc,0)?;
+    let files = index(&doc,get(&top,b"files")?)?;
+    create(&dest)?;
+    for i in 0usize..files.keys.len() {
+        if i >= files.keys.len() { return None; }
+        let a = files.keys[i].start;
+        let b = files.keys[i].end;
+        if a > b || b > files.names.len() { return None; }
+        if !flat(&files.names[a..b]) || equal(&files.names[a..b],b"report.json") {
+            return die(b"bad input ",&files.names[a..b]);
+        }
+        let digest = string(&doc,files.keys[i].value)?;
+        if digest.len() != 64 { return die(b"different bytes for ",&files.names[a..b]); }
+        let path = child(&root,&files.names[a..b])?;
+        let data = load(&path,16777216,&digest)?;
+        save(&dest,&files.names[a..b],&data)?;
+    }
+    save(&dest,b"report.json",&report)?;
+    Some(report)
+}
+
+// Lean modules as one JSON object from names to source or log text.
+// Compiler output is a text stream, so its line endings are normalized.
+fn texts(root: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let names = listing(&root)?;
+    let rows = std::json_value::array_offsets(&names,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        if name.len() <= suffix.len() || !ends_with(&name,&suffix) { continue; }
+        let path = child(&root,&name)?;
+        let data = load(&path,67108864,b"")?;
+        if equal(&suffix,b".log") {
+            let text = std::byte_fields::normalize_newlines(&data)?;
+            add(&mut members,&name[0..name.len()-suffix.len()],&text,true)?;
+        } else { add(&mut members,&name[0..name.len()-suffix.len()],&data,true)?; }
+    }
+    std::json_members::object(&members)
+}
+
+// The logs must name exactly the modules in the directory. Store each
+// one next to the other observations so that a checker can read it.
+fn logs(root: &[u8], data: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let doc = compact(&data)?;
+    let table = index(&doc,0)?;
+    let modules = texts(&root,b".lean")?;
+    let sources = index(&modules,0)?;
+    if sources.keys.len() != table.keys.len() { return die(b"proof module inventory",b""); }
+    create(&dest)?;
+    let mut out = writer();
+    for i in 0usize..sources.keys.len() {
+        if i >= sources.keys.len() { return None; }
+        let a = sources.keys[i].start;
+        let b = sources.keys[i].end;
+        if a > b || b > sources.names.len() { return None; }
+        let value = match get(&table,&sources.names[a..b]) {
+            Some(pos) => pos,
+            None => { return die(b"proof module inventory",b""); },
+        };
+        let text = string(&doc,value)?;
+        let file = std::bytes::concat(&sources.names[a..b],b".log")?;
+        save(&dest,&file,&text)?;
+        put(&mut out,&sources.names[a..b]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn digests(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let names = listing(&root)?;
+    let rows = std::json_value::array_offsets(&names,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        let path = child(&root,&name)?;
+        let data = load(&path,536870912,b"")?;
+        let digest = hex(&data);
+        add(&mut members,&name,&digest,true)?;
+    }
+    std::json_members::object(&members)
+}
+
+// Add the named documents and the digest of every present file to the
+// statistics. Write report.json last and print its digest.
+fn styled(style: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let colon = std::bytes::find(&style,b":",0);
+    if colon > style.len() { return None; }
+    let pretty = equal(&style[0..colon],b"pretty");
+    if !pretty && !equal(&style[0..colon],b"compact") { return None; }
+    if colon == style.len() { return documents::serialized(&data,pretty); }
+    documents::histogram(&data,pretty,&style[colon+1..style.len()])
+}
+
+// A style may name one member after a colon. Its keys are numbers.
+fn seal(style: &[u8], root: &[u8], stats: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let first = 5usize;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..256 {
+        if absent(first+2*i) { break; }
+        let name = path_argument(first+2*i)?;
+        let file = path_argument(first+2*i+1)?;
+        let data = load(&file,67108864,b"")?;
+        add(&mut members,&name,&data,false)?;
+    }
+    let files = digests(&root)?;
+    add(&mut members,b"files",&files,false)?;
+    let extra = std::json_members::object(&members)?;
+    let all = std::json_edit::disjoint_union(&stats,&extra)?;
+    let report = styled(&style,&all)?;
+    save(&root,b"report.json",&report)?;
+    let digest = hex(&report);
+    copy(&digest)
+}
+
+fn place(archive: bool, dest: &[u8], root: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let path = child(&root,&name)?;
+    let data = load(&path,536870912,b"")?;
+    if !archive { return save(&dest,&name,&data); }
+    let other = child(&dest,&name)?;
+    let prior = load(&other,16777216,b"")?;
+    if !equal(&prior,&data) {
+        eprint_bytes(b"changed ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+// Compare or create the destination. The report closes the comparison,
+// after every file it lists.
+fn publish(archive: bool, dest: &[u8], root: &[u8], pin: &[u8], exact: bool) -> Option<Vec<u8>>
+    uses alloc,fs,io
+{
+    let file = child(&root,b"report.json")?;
+    let report = load(&file,16777216,b"")?;
+    let digest = hex(&report);
+    if !equal(&digest,&pin) { return die(b"different proof report",b""); }
+    let names = listing(&root)?;
+    if archive && exact {
+        let found = match listing(&dest) {
+            Some(rows) => rows,
+            None => { return die(b"archive inventory",b""); },
+        };
+        if !equal(&found,&names) { return die(b"archive inventory",b""); }
+    }
+    if !archive { create(&dest)?; }
+    let rows = std::json_value::array_offsets(&names,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        if !equal(&name,b"report.json") { place(archive,&dest,&root,&name)?; }
+    }
+    place(archive,&dest,&root,b"report.json")?;
+    copy(b"ok\n")
+}
+
+// Lean modules in name order with their digests. The combination reader
+// compares these lines instead of the sources.
+fn manifest(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let names = listing(&root)?;
+    let rows = std::json_value::array_offsets(&names,0)?;
+    let suffix = b".lean";
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        if name.len() <= suffix.len() || !ends_with(&name,&suffix) { continue; }
+        for j in 0usize..name.len() {
+            if j >= name.len() { return None; }
+            if name[j] <= 32 || name[j] >= 127 { return die(b"invalid module name",b""); }
+        }
+        let path = child(&root,&name)?;
+        let data = load(&path,67108864,b"")?;
+        let digest = hex(&data);
+        if name.len() < suffix.len() { return None; }
+        put(&mut out,&name[0..name.len()-suffix.len()]);
+        put(&mut out,b" ");
+        put(&mut out,&digest);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// Write each member of an object as a sorted document of its own.
+fn spread(data: &[u8], pointer: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let doc = compact(&data)?;
+    let start = std::json_pointer::resolve(&doc,0,&pointer)?;
+    let table = index(&doc,start)?;
+    let mut out = writer();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() || !flat(&table.names[a..b]) { return None; }
+        let value = std::json_value::encoded(&doc,table.keys[i].value)?;
+        let text = documents::serialized(&value,false)?;
+        let file = std::bytes::concat(&table.names[a..b],b".json")?;
+        save(&dest,&file,&text)?;
+        put(&mut out,&file);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn limit(at: usize) -> Option<usize> uses env,alloc {
+    let text = path_argument(at)?;
+    let n = std::decimal::parse_u64(&text)?;
+    if n > usize::MAX as u64 { return None; }
+    Some(n as usize)
+}
+
+fn optional(at: usize) -> Option<Vec<u8>> uses env,alloc {
+    if absent(at) { return copy(b""); }
+    path_argument(at)
+}
+
+fn input(at: usize) -> Option<Vec<u8>> uses env,alloc,fs,io {
+    let path = path_argument(at)?;
+    load(&path,1073741824,b"")
+}
+
+// Collect the documents or texts named by the remaining arguments.
+fn collected(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let object = equal(&mode,b"object");
+    let named = object || equal(&mode,b"named");
+    let quote = named && !object || equal(&mode,b"strings");
+    let mut items: Vec<u8> = vec_new();
+    for i in 0usize..256 {
+        let first = if named { 2+2*i } else { 2+i };
+        if absent(first) { break; }
+        let word = path_argument(first)?;
+        if !named {
+            let data = load(&word,1073741824,b"")?;
+            std::json_array::add(&mut items,&data,quote)?;
+            continue;
+        }
+        let data = input(first+1)?;
+        if object {
+            add(&mut items,&word,&data,false)?;
+            continue;
+        }
+        let mut row: Vec<u8> = vec_new();
+        std::json_array::add(&mut row,&word,true)?;
+        std::json_array::add(&mut row,&data,true)?;
+        let pair = std::json_array::array(&row)?;
+        std::json_array::add(&mut items,&pair,false)?;
+    }
+    if object { return std::json_members::ordered_object(&items); }
+    std::json_array::array(&items)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"array") || equal(&mode,b"strings") || equal(&mode,b"object") || equal(&mode,b"named") {
+        return collected(&mode);
+    }
+    if equal(&mode,b"compact") || equal(&mode,b"pretty") {
+        let data = input(2)?;
+        return documents::serialized(&data,equal(&mode,b"pretty"));
+    }
+    let path = path_argument(2)?;
+    if equal(&mode,b"read") {
+        let bound = limit(3)?;
+        let pin = optional(4)?;
+        return load(&path,bound,&pin);
+    }
+    if equal(&mode,b"digest") {
+        let data = load(&path,1073741824,b"")?;
+        let value = hex(&data);
+        return copy(&value);
+    }
+    if equal(&mode,b"pinned") {
+        let pin = path_argument(3)?;
+        let dest = path_argument(4)?;
+        return pinned(&path,&pin,&dest);
+    }
+    if equal(&mode,b"manifest") { return manifest(&path); }
+    if equal(&mode,b"modules") {
+        let suffix = optional(3)?;
+        if suffix.len() == 0 { return texts(&path,b".lean"); }
+        return texts(&path,&suffix);
+    }
+    if equal(&mode,b"logs") {
+        let data = input(3)?;
+        let dest = path_argument(4)?;
+        return logs(&path,&data,&dest);
+    }
+    if equal(&mode,b"seal") {
+        let root = path_argument(3)?;
+        let stats = input(4)?;
+        return seal(&path,&root,&stats);
+    }
+    if equal(&mode,b"publish") {
+        let archive = equal(&path,b"archive");
+        if !archive && !equal(&path,b"out") { return None; }
+        let dest = path_argument(3)?;
+        let root = path_argument(4)?;
+        let pin = path_argument(5)?;
+        let scope = optional(6)?;
+        if scope.len() != 0 && !equal(&scope,b"partial") { return None; }
+        return publish(archive,&dest,&root,&pin,scope.len() == 0);
+    }
+    let data = input(2)?;
+    if equal(&mode,b"lines") {
+        let text = documents::lines(&data)?;
+        if text.len() == 0 { return die(b"multi-line control",b""); }
+        return Some(text);
+    }
+    if equal(&mode,b"overlay") {
+        let changes = input(3)?;
+        return std::json_members::overlay(&data,&changes);
+    }
+    let pointer = optional(3)?;
+    if equal(&mode,b"tables") {
+        let dest = path_argument(4)?;
+        return spread(&data,&pointer,&dest);
+    }
+    let value = match documents::select(&mode,&data,&pointer) {
+        Some(text) => text,
+        None => { return die(b"missing value ",&pointer); },
+    };
+    Some(value)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(word) => word, None => { return 2; }, };
+    match run(&mode) { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

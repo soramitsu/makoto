@@ -23,7 +23,7 @@ With the qualified inputs present, run
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_link.py" --decode \
+sh "$d/semantics_link.sh" --decode \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --integrated "$e/qualification-integrated-20261222" \
@@ -34,14 +34,14 @@ Archive mode authenticates the parent packets, rebuilds the source and C dispatc
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/semantics_link.py" --decode \
+sh "$d/semantics_link.sh" --decode \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \
   --integrated "$e/qualification-integrated-20261222" \
   --lean-bin "$(lean --print-prefix)/bin" --jobs 3 --out "$work/decode"
 ```
 
-Use Python 3.12 and Lean 4.30.0 with `leanchecker`. The fresh run checks 230 parent modules and 19 new modules. The 83 new declaration reports admit only the ordinary kernel dependencies `propext`, `Classical.choice` and `Quot.sound`. Eleven false claims exercise a shifted inner index, a swapped terminal, a missing IT dependency, equality at the SEE threshold, oversized encodings, the Thumb split and incorrect fault tags. The control run requires a false proposition diagnostic for each claim.
+Use Lean 4.30.0 with `leanchecker`. The driver runs `terminal_boot.sh` to rebuild and check the packet of the thirty terminal decoders. The fresh run checks 230 parent modules and 19 new modules. The 83 new declaration reports admit only the ordinary kernel dependencies `propext`, `Classical.choice` and `Quot.sound`. Eleven false claims exercise a shifted inner index, a swapped terminal, a missing IT dependency, equality at the SEE threshold, oversized encodings, the Thumb split and incorrect fault tags. The control run requires a false proposition diagnostic for each claim.
 
 ## Port checks
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import mixes
 import paired_stats
-from mixes import arm, archived_commands, digest, require
+from mixes import archived_commands, batch, digest, linked, require
 from run import check_timing
 
 RUNS = ("first", "repeat")
@@ -24,14 +24,15 @@ def files(root, names):
 
 def image(root, fixture, body, inputs):
     require(files(root, inputs) == inputs, "changed build inputs")
-    require(arm.linked(root / "measure") == body, "different linked batch")
+    require(linked(root / "measure") == body, "different linked batch")
     require(digest(root / "kernel.o") == fixture.obj, "different C object")
     return digest(root / "measure")
 
 
 def harness(path):
-    adapter = arm.adapter(path)
-    model, closure = arm.timing_lift(path)
+    adapter = json.loads(batch("adapter", path))
+    lift = json.loads(batch("lift", path))
+    model, closure = lift["source"], lift["report"]
     require(adapter["start"] == closure["wrapper"], "timing closure calls a different adapter")
     require(len(closure["calls"]) == 16, "expected sixteen calls")
     return adapter["expression"], model, closure["calls"]

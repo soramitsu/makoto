@@ -25,6 +25,21 @@ for edit in 's/65/66/' 's/, 0,/, 1,/'; do
 done
 sed '/^theorem entry/,$d' Ledger.lean >bad
 refuse "$bin" source Ledger.lean bad
+# The comparison proceeds in blocks of 256 bytes. Change the first and the
+# last byte of each block, and drop or add a final byte.
+for size in 1 255 256 257 512 513; do
+    awk -v size="$size" 'BEGIN {for (i=0; i<size; i++) printf "a"}' >left
+    test "$("$bin" source left left)" = ok
+    for at in 0 255 256 511 512; do
+        if [ "$at" -lt "$size" ]; then
+            awk -v size="$size" -v at="$at" 'BEGIN {for (i=0; i<size; i++) printf "%s", (i==at ? "b" : "a")}' >right
+            refuse "$bin" source left right
+        fi
+    done
+    { cat left; printf a; } >right
+    refuse "$bin" source left right
+    refuse "$bin" source right left
+done
 
 for module in Mask Codec Ledger Fill Search Divrem Transfer; do
     name=$(printf %s "$module" | LC_ALL=C tr '[:upper:]' '[:lower:]')

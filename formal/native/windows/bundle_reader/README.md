@@ -8,8 +8,8 @@ uncompressed lengths and SHA-256 digests. It accepts ZIP32 with at most
 one GiB of input and one GiB of total expanded data. No archive member
 name becomes a filesystem path.
 
-The [review host](../release_bundle.py) reads every member independently
-with Python's ZIP and zlib implementations. The two readers must agree
+The [review host](../release_bundle.sh) reads every member independently
+with `unzip`. The two readers must agree on the names, lengths and digests
 before the [review checker](../review_policy/src/bundles.mkt) inspects
 the member bytes. The workflow separately verifies each Ed25519 signature
 and authenticates the original archive.

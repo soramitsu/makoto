@@ -9,12 +9,12 @@ recorded inputs, model, log and length.
 ```sh
 d=formal/native/reconciliation
 sh "$d/compiler_inputs/test.sh"
-python3.12 -OB "$d/compiler_execution.py" --controls \
+sh "$d/compiler_execution.sh" --controls \
   --packet "$prior" --tests "$work/reads"
 ```
 
 The second command uses the [compiler qualification](../runtime-reads.md)
-archives. The observer checks their digests, then asks the independent
+archives and jq. The host checks their digests, then asks the independent
 [Arm command reader](../arm_sources/src/main.mkt) for both recipes.
 The [Makoto checker](src/main.mkt) builds test proposals from the
 parent command, checks the selected toolchain and rejects changes to

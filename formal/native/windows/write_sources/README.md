@@ -6,7 +6,7 @@ six failure scenarios, model imports, namespaces and proof stages. The
 and successor list, splits work into six-frame reductions and 36-frame
 modules, then constructs the graph union and proof report.
 [Diagnostic controls](src/controls.mkt) prepare the distinct pair arrival
-and stack-independence proofs. The [process host](../refine.py) invokes
+and stack-independence proofs. The [process host](../refine.sh) invokes
 Lean, leanchecker and the compiled enumerator, joins concurrent batches
 and publishes the reports after all checks succeed.
 
@@ -28,13 +28,12 @@ No fixture PE or archived Lean file runs during this comparison.
 
 Use a fresh directory for each checked schedule. Given a trusted Windows
 export and an existing entry proof archive, run the following with the
-pinned Lean toolchain and the matching release tools on PATH. The
-Python host still needs the Windows release and Core qualification tools.
+pinned Lean toolchain and the matching release tools on PATH.
 
 ```sh
 for arch in x86_64 aarch64; do
   for kind in writes diagnostics; do
-    python3 -B formal/native/windows/refine.py "$kind" "$arch" --jobs 2 \
+    sh formal/native/windows/refine.sh "$kind" "$arch" --jobs 2 \
       --inputs "target/windows-inputs/$arch" \
       --report "target/windows-proofs/$arch/results.json" \
       --output "target/windows-proofs/$arch/$kind"
@@ -42,7 +41,7 @@ for arch in x86_64 aarch64; do
 done
 ```
 
-The [cross-target check](../compare_targets.py) takes the recovered PE
+The [cross-target check](../compare_targets.sh) takes the recovered PE
 bytes, frames and links as inputs. It compares every regenerated source
 and binds the report to the exact parent bytes. Lean replay establishes
 the graph and schedule theorems. See the [Windows audit](../README.md)

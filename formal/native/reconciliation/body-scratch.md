@@ -1,26 +1,36 @@
 # Scratch storage in the reached generated C bodies
 
-[body_scratch.py](body_scratch.py) checks the generated C temporaries
+[body_scratch.sh](body_scratch.sh) checks the generated C temporaries
 used by 62 decoders and 35 execution routines. It regenerates the
-[body observations](decode_bodies.py) from the pinned Sail and C,
+[body observations](body_observations/README.md) from the pinned Sail and C,
 authenticates both the body source bundle and the observations, and
 compares the branch count for each distinct execution request.
 
 ## Reproduction
 
-Use the Python environment and source paths in the
-[adder audit](carry-body.md#reproduction), with `bundle` set to the
-directory containing the authenticated `trajectory.json`. Run from
-the repository root with Kamotsu built from this checkout on `PATH`
-or selected via `KAMOTSU`. Choose a new output file.
+Use the source paths in the [adder audit](carry-body.md#reproduction),
+with `bundle` set to the directory containing the authenticated
+`trajectory.json`. Run from the repository root with jq, Z3 5.5.0 and a
+Kamotsu built from this checkout on `PATH` or selected via `KAMOTSU`.
+Choose a new output file.
 
 ```sh
 d=formal/native/reconciliation
 work=$(mktemp -d)
-"$py" -OB "$d/body_scratch.py" --bundle "$bundle/trajectory.json" \
+sh "$d/body_scratch.sh" --bundle "$bundle/trajectory.json" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot" \
   --controls --out "$work/scratch.json"
 ```
+
+`--inputs DIR` checks an observation that another audit has already made.
+The directory has the files `pairs`, `found`, `collected`, `armv9.c` and
+`spans` of [observe.sh](body_observations/observe.sh). `found` has the
+decoder tables. The audit uses them to decode each word again and refuses a
+request with another tag or other arguments. With `evidence` the branch
+counts are compared too. A file `nofold` with the members `I` and `B` selects
+the unfolded emulator and its cell counts. [reader_checks](reader_checks/README.md)
+has to recognize the model and give the same counts. The caller checks its
+runtime helpers.
 
 The original run with controls produced SHA-256
 `4c8d5a49784be4e9a9a973f5bfb133c69cebb3fb8e77cca7a6f43a72a86964cc`.
@@ -32,7 +42,7 @@ The path enumeration can include mutually inconsistent choices. These
 counts describe the audit workload and do not count dynamic visits in
 the 20,069,979-step trajectory.
 
-To exercise the three native stages independently with Kamotsu and jq,
+To exercise the native stages independently with Kamotsu and jq,
 run these checks from the repository root.
 
 ```sh
@@ -40,18 +50,35 @@ d=formal/native/reconciliation
 sh "$d/scratch_layout/test.sh"
 sh "$d/scratch_programs/test.sh"
 sh "$d/scratch_paths/test.sh"
+sh "$d/scratch_audit/test.sh"
+sh "$d/body_execution/test.sh"
 ```
 
 The fixtures compare reference outputs, exercise the joint coverage
 thresholds with synthetic paths and reject 15 layout changes, 22 program
-changes and 17 altered histories and inventories. During migration the
+changes, 17 altered histories and inventories and 52 altered inputs of the
+driver. During migration the
 native stages matched the Python readers on a separate instruction
 sample. Its 62 decoders and 35 execution routines had identical layouts,
 typed accesses, counters and path digests over 242 decoder traces and
 5,905 execution paths. The comparison covered all eleven changes to C
 statements below, along with 199 layout, 382 program and 343 path variants.
+
+The complete driver was compared with the Python driver on a
+synthetic inventory with the shape of the pinned one. It has 971 sites,
+62 decoders, 35 routines and 808 distinct requests whose words were chosen
+from the pinned model. Both drivers followed 4,142 execution paths and
+wrote the same report, with and without the eleven changes and the prior
+observations. Starting from a bundle with these sites also gave that
+report, together with the digest of the observations. The words avoid nine
+vector comparisons with 16 lanes, which have 65,536 paths each. The
+inventory has 1,234 `sail_int` cells and 499 `lbits` cells, so the
+comparison ran a copy of the driver with those two counts and a path
+checker without the coverage thresholds of the pinned inventory. The
+driver as committed refuses it with `different managed cell counts`.
+
 Reproducing the published digest still requires the authenticated 971-site
-bundle. The sample selects different decoders.
+bundle. The samples select different decoders.
 
 ## Checked properties
 
@@ -66,7 +93,7 @@ respective functions and lifetime code. Eight further global names are
 shadowed by local access-descriptor or FPCR structs. The reader checks
 their declared types and scopes separately.
 
-The [decoder](decode_programs/src/paths.mkt) and [execution](execute_bodies.py) readers
+The [decoder](decode_programs/src/paths.mkt) and [execution](body_execution/README.md) readers
 choose the branches. The [typed reader](scratch_programs/src/main.mkt)
 associates each parsed C
 statement with its managed reads, output writes, lifetime actions and
@@ -119,7 +146,7 @@ a second overlapping element argument and a changed shadow type.
 
 ## Boundary
 
-This is an executable Makoto and Python audit of named cells and the normal
+This is an executable Makoto audit of named cells and the normal
 control paths under the restricted readers. It trusts the C extraction,
 helper signatures and value contracts. It assumes successful setup,
 allocation, copies and teardown, separate backing storage for distinct

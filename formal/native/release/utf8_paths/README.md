@@ -67,6 +67,17 @@ the private scanner against the same image and Core, and runs the four
 machine edits through the independent evaluator. Its receipt includes
 the source fingerprints for the host, interpreter, checker and Lean module.
 
+The public proof refuses inputs that change while it runs, also when its
+own copy changes in the same way, and a program that prints nothing. To
+test this with a matching signed archive, put the pinned Lean on PATH. A
+recorder replaces its proofs.
+
+    sh formal/native/release/utf8_paths/inputs.sh "$inputs"
+
+The [driver](../utf8_result.sh) needs Bash for process substitution and
+starts it when called through `sh`. Fingerprint names are relative to
+`formal/native`.
+
 ## Owned Text assignment
 
 Run the signed assignment against the same public receipt.
@@ -90,7 +101,7 @@ including the downstream links to the public receipt.
 ## All eight byte lanes
 
 The [lane checker](src/lanes.mkt) extends the assignments from the
-[independent Core interpreter](../../core_source.py) with a predicate
+[independent Core interpreter](../../core_model/) with a predicate
 for every byte. It looks back up to three bytes into the preceding word
 and tests the E0, ED, F0 and F4 second-byte restrictions. Lean checks
 the resulting theorem for all current and previous words whose previous

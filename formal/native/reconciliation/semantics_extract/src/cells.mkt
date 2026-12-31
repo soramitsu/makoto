@@ -1,0 +1,309 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use listing::called;
+use listing::digits_end;
+use listing::line_end;
+use listing::name_end;
+use note::filled;
+use note::push;
+use note::push_pair;
+use note::refuse;
+
+pub fn lifetime(name: &[u8]) -> bool {
+    if name.len() < 7 { return false; }
+    starts_with(&name,b"startup_") || starts_with(&name,b"finish_")
+}
+
+// The position after a literal, if the text has it at p.
+fn after(text: &[u8], p: usize, literal: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => q == p+literal.len() && q <= text.len(), None => true, }
+{
+    if p > text.len() || text.len()-p < literal.len() { return None; }
+    let end = p+literal.len();
+    if !equal(&text[p..end],&literal) { return None; }
+    Some(end)
+}
+
+pub fn cell_call(text: &[u8], from: usize, op: &[u8]) -> Option<[usize;5]> {
+    let head = after(&text,from,b"  call void @")?;
+    let kind = after(&text,head,&op)?;
+    let stop = name_end(&text,kind,false);
+    let cell = after(&text,stop,b"(ptr noundef @zghz3")?;
+    let end = digits_end(&text,cell);
+    let close = after(&text,end,b")")?;
+    if stop <= kind || end <= cell { return None; }
+    let parts = [kind,stop,cell,end,close];
+    Some(parts)
+}
+
+// The cells that a list of functions with one prefix handles. Rows hold the
+// cell and its type. Spans hold the function and the range of its rows.
+struct Phase { rows: Vec<[usize;2]>, functions: Vec<usize>, ends: Vec<usize> }
+
+fn joined(a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    finish(out)
+}
+
+// A body with one operation per line and one return.
+fn linear(phase: &mut Phase, cells: &mut Cells, body: &[u8], op: &[u8]) -> Option<bool> uses alloc {
+    let mut returns = 0usize;
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        let end = line_end(&body,p);
+        if end < p || end >= body.len() { return Some(false); }
+        match cell_call(&body[p..end],0,&op) {
+            Some(r) => {
+                if r[4] != end-p { return Some(false); }
+                let kind = intern(&mut cells.kinds,&body[p+r[0]..p+r[1]])?;
+                let cell = intern(&mut cells.names,&body[p+r[2]..p+r[3]])?;
+                push_pair(&mut phase.rows,[cell,kind])?;
+            },
+            None => {
+                if !equal(&body[p..end],b"  ret void") || returns > 0 { return Some(false); }
+                returns = 1;
+            },
+        }
+        p = end+1;
+    }
+    Some(returns == 1)
+}
+
+fn part(text: &[u8], funcs: &Listing, f: usize) -> Option<[usize;2]>
+    ensures match result { Some(s) => s[0] <= s[1] && s[1] <= text.len() && f < funcs.bodies.len(), None => true, }
+{
+    if f >= funcs.bodies.len() { return None; }
+    let span = funcs.bodies[f];
+    if span[0] > span[1] || span[1] > text.len() { return None; }
+    Some(span)
+}
+
+// Each function of the phase is called once before the first branch.
+fn unconditional(text: &[u8], funcs: &Listing, phase: &Phase, prefix: &[u8], root: &[u8]) -> Option<bool> uses alloc {
+    let f = locate(&funcs.names,&root)?;
+    let span = part(&text,&funcs,f)?;
+    let stop = find(&text[span[0]..span[1]],b"  br ",0);
+    let end = if stop <= span[1]-span[0] { span[0]+stop } else { span[1] };
+    if end < span[0] || end > text.len() { return None; }
+    let mut wanted = filled(funcs.bodies.len(),0)?;
+    for i in 0usize..phase.functions.len() {
+        let g = phase.functions[i];
+        if g >= wanted.len() { return None; }
+        wanted[g] = 1;
+    }
+    let mut seen = 0usize;
+    let mut p = 0usize;
+    while p < end-span[0]
+        decreases (end-span[0])-p
+    {
+        match called(&text[span[0]..end],p) {
+            Some(key) => {
+                if key.next <= p || key.end > end-span[0] || key.start > key.end { return None; }
+                if starts_with(&text[span[0]+key.start..span[0]+key.end],&prefix) {
+                    match locate(&funcs.names,&text[span[0]+key.start..span[0]+key.end]) {
+                        Some(g) => {
+                            if g >= wanted.len() { return None; }
+                            if wanted[g] != 1 || seen > 1099511627776 { return Some(false); }
+                            wanted[g] = 2;
+                            seen += 1;
+                        },
+                        None => { return Some(false); },
+                    }
+                }
+                p = key.next;
+            },
+            None => { break; },
+        }
+    }
+    Some(seen == phase.functions.len())
+}
+
+fn phase(text: &[u8], funcs: &Listing, cells: &mut Cells, prefix: &[u8], op: &[u8], root: &[u8]) -> Option<Phase>
+    uses alloc,io
+{
+    let mut out = Phase { rows: vec_new(), functions: vec_new(), ends: vec_new() };
+    for f in 0usize..funcs.bodies.len() {
+        let name = entry(&funcs.names,f)?;
+        if !starts_with(&name,&prefix) { continue; }
+        let span = part(&text,&funcs,f)?;
+        let good = linear(&mut out,&mut cells,&text[span[0]..span[1]],&op)?;
+        if !good { refuse(b"nonlinear lifetime ",&name); return None; }
+        push(&mut out.functions,f)?;
+        push(&mut out.ends,out.rows.len())?;
+    }
+    if !unconditional(&text,&funcs,&out,&prefix,&root)? {
+        refuse(b"lifetime not unconditional",b"");
+        return None;
+    }
+    Some(out)
+}
+
+fn range(phase: &Phase, i: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= phase.rows.len(), None => true, }
+{
+    if i >= phase.ends.len() { return None; }
+    let end = phase.ends[i];
+    let mut start = 0usize;
+    if i > 0 { start = phase.ends[i-1]; }
+    if start > end || end > phase.rows.len() { return None; }
+    let span = [start,end];
+    Some(span)
+}
+
+// Where the function with this number occurs in the phase.
+fn position(phase: &Phase, f: usize) -> Option<usize> {
+    for i in 0usize..phase.functions.len() { if phase.functions[i] == f { return Some(i); } }
+    None
+}
+
+fn opposite(a: &Phase, i: usize, b: &Phase, j: usize) -> Option<bool> {
+    let x = range(&a,i)?;
+    let y = range(&b,j)?;
+    let n = x[1]-x[0];
+    if y[1]-y[0] != n { return Some(false); }
+    for k in 0usize..n {
+        if x[0]+k >= a.rows.len() || y[1]-k > b.rows.len() || y[1] <= k { return None; }
+        let left = a.rows[x[0]+k];
+        let right = b.rows[y[1]-k-1];
+        if left[0] != right[0] || left[1] != right[1] { return Some(false); }
+    }
+    Some(true)
+}
+
+// Give the cells of one startup function to its owner.
+fn assign(cells: &mut Cells, start: &Phase, i: usize, f: usize) -> Option<bool> uses alloc {
+    let span = range(&start,i)?;
+    let none = usize::MAX;
+    for k in span[0]..span[1] {
+        if k >= start.rows.len() || k < span[0] { return None; }
+        let row = start.rows[k];
+        let cell = row[0];
+        if cell >= cells.owner.len() || cell >= cells.kind.len() || cell >= cells.place.len() { return None; }
+        if cells.owner[cell] != none { return Some(false); }
+        cells.owner[cell] = f;
+        cells.kind[cell] = row[1];
+        cells.place[cell] = k-span[0];
+    }
+    if f >= cells.owned.len() || span[1]-span[0] > 1099511627776 { return None; }
+    cells.owned[f] = span[1]-span[0]+1;
+    Some(true)
+}
+
+// Every reset and every other mention of a cell in one function.
+fn own(cells: &Cells, body: &[u8], f: usize, seen: &mut Vec<usize>) -> Option<bool> uses alloc {
+    if f >= cells.owned.len() { return None; }
+    let mut resets = 0usize;
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        if body[p] != 64 { p += 1; continue; }
+        if starts_with(&body[p..body.len()],b"@zghz3") && body.len()-p > 6 {
+            let end = digits_end(&body,p+6);
+            if end > p+6 && end <= body.len() {
+                match locate(&cells.names,&body[p+6..end]) {
+                    Some(cell) => {
+                        if cell >= cells.owner.len() { return None; }
+                        if cells.owner[cell] != f { return Some(false); }
+                    },
+                    None => { return Some(false); },
+                }
+            }
+        } else if p >= 12 && starts_with(&body[p..body.len()],b"@recreate_") {
+            match cell_call(&body,p-12,b"recreate_") {
+                Some(r) => {
+                    match locate(&cells.names,&body[r[2]..r[3]]) {
+                        Some(cell) => {
+                            if cell >= seen.len() || cell >= cells.kind.len() { return None; }
+                            let kind = locate(&cells.kinds,&body[r[0]..r[1]]);
+                            if kind != Some(cells.kind[cell]) || seen[cell] == f || resets > 1099511627776 {
+                                return Some(false);
+                            }
+                            seen[cell] = f;
+                            resets += 1;
+                        },
+                        None => { return Some(false); },
+                    }
+                },
+                None => (),
+            }
+        }
+        p += 1;
+    }
+    let size = cells.owned[f];
+    Some((size == 0 && resets == 0) || (size > 0 && resets == size-1))
+}
+
+pub fn lifetimes(text: &[u8], funcs: &Listing) -> Option<Cells> {
+    let none = usize::MAX;
+    let mut cells = Cells { names: pool(), kinds: pool(), kind: vec_new(), owner: vec_new(), place: vec_new(),
+                            owned: filled(funcs.bodies.len(),0)? };
+    let start = phase(&text,&funcs,&mut cells,b"startup_",b"create_",b"model_init")?;
+    let stop = phase(&text,&funcs,&mut cells,b"finish_",b"kill_",b"model_fini")?;
+    let count = size(&cells.names);
+    cells.kind = filled(count,none)?;
+    cells.owner = filled(count,none)?;
+    cells.place = filled(count,0)?;
+    // The order of the teardown functions is their order in the file.
+    let mut partner = filled(funcs.bodies.len(),none)?;
+    for i in 0usize..stop.functions.len() {
+        if i >= stop.functions.len() { return None; }
+        let f = stop.functions[i];
+        if f >= partner.len() { return None; }
+        partner[f] = i;
+    }
+    let mut pairs: Vec<usize> = vec_new();
+    for i in 0usize..start.functions.len() {
+        if i >= start.functions.len() { return None; }
+        let name = entry(&funcs.names,start.functions[i])?;
+        if name.len() < 8 { return None; }
+        let other = joined(b"finish_",&name[8..name.len()])?;
+        let mut at = none;
+        match locate(&funcs.names,&other) {
+            Some(f) => { if f < partner.len() { at = partner[f]; } },
+            None => (),
+        }
+        if at == none { refuse(b"unpaired startup",b""); return None; }
+        push(&mut pairs,at)?;
+    }
+    if stop.functions.len() != start.functions.len() { refuse(b"unpaired startup",b""); return None; }
+    for i in 0usize..start.functions.len() {
+        if i >= pairs.len() || i >= start.functions.len() { return None; }
+        let name = entry(&funcs.names,start.functions[i])?;
+        if name.len() < 8 { return None; }
+        let short = joined(b"",&name[8..name.len()])?;
+        let owner = locate(&funcs.names,&short);
+        let same = opposite(&start,i,&stop,pairs[i])?;
+        match owner {
+            Some(f) => {
+                if !same { refuse(b"teardown order ",&short); return None; }
+                let single = assign(&mut cells,&start,i,f)?;
+                if !single { refuse(b"two owners",b""); return None; }
+            },
+            None => { refuse(b"teardown order ",&short); return None; },
+        }
+    }
+    let mut seen = filled(count,none)?;
+    for f in 0usize..funcs.bodies.len() {
+        let name = entry(&funcs.names,f)?;
+        if lifetime(&name) { continue; }
+        let span = part(&text,&funcs,f)?;
+        let good = own(&cells,&text[span[0]..span[1]],f,&mut seen)?;
+        if !good { refuse(b"reset or owner ",&name); return None; }
+    }
+    if cells.owner.len() != cells.kind.len() || cells.place.len() != cells.owner.len() || cells.owned.len() != funcs.bodies.len() { return None; }
+    Some(cells)
+}

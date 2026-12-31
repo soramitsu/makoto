@@ -1,0 +1,84 @@
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_pool::encoded;
+use std::json_pool::load;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sail_syntax::Reader;
+use std::sail_syntax::block;
+use std::sail_syntax::complete;
+use std::sail_syntax::flatten;
+use std::sail_syntax::reader;
+
+fn say(why: &mut Vec<u8>, text: &[u8]) -> Option<usize> uses alloc {
+    if why.len() == 0 { append(&mut why,&text); }
+    None
+}
+
+// The two Sail matches become nested tests before the jumps are laid out.
+fn expanded(p: &mut Reader, body: usize, buffer: bool) -> Option<usize> uses alloc {
+    let raw = encoded(&p.terms,body)?;
+    let tests = sources::rewrite(&raw,buffer)?;
+    load(&mut p.terms,&tests)
+}
+
+fn code(p: &mut Reader, owner: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let body = block(&mut p)?;
+    if owner.len() == 0 {
+        let steps = flatten(&mut p,body)?;
+        if !complete(&p) { return say(&mut why,b"trailing accessor code"); }
+        return Some(steps);
+    }
+    if !complete(&p) { return say(&mut why,b"trailing profile input"); }
+    if !p.c && (equal(&owner,b"2") || equal(&owner,b"4")) {
+        let tests = expanded(&mut p,body,equal(&owner,b"4"))?;
+        return flatten(&mut p,tests);
+    }
+    flatten(&mut p,body)
+}
+
+// An empty owner marks the reader of one register field.
+fn steps(text: &[u8], c: bool, owner: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut p = reader(&text,c);
+    p.indexed = owner.len() != 0;
+    let found = code(&mut p,&owner,&mut why);
+    match found {
+        Some(id) => encoded(&p.terms,id),
+        None => { say(&mut why,&p.error); None },
+    }
+}
+
+fn replaced(doc: &[u8], rows: &[usize], index: usize, c: bool, programs: bool, why: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses alloc
+{
+    if index >= rows.len() { return None; }
+    let row = rows[index];
+    let parts = array_offsets(&doc,row)?;
+    if programs && parts.len() != 5 || parts.len() == 0 { return None; }
+    let last = parts[parts.len()-1];
+    let text = string(&doc,last)?;
+    let owner = if programs { std::json_value::encoded(&doc,parts[0])? } else { copy(b"")? };
+    let tree = steps(&text,c,&owner,&mut why)?;
+    std::json_edit::replace_value(&doc,last,&tree)
+}
+
+pub fn parsed(view: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if view.len() == 0 { return None; }
+    let mut doc = std::json_text::compact(&view)?;
+    let programs = array_offsets(&doc,field(&doc,0,b"programs"))?;
+    for i in 0usize..programs.len() {
+        // Each replacement moves the rows behind it.
+        let rows = array_offsets(&doc,field(&doc,0,b"programs"))?;
+        doc = replaced(&doc,&rows,i,c,true,&mut why)?;
+    }
+    if !c { return Some(doc); }
+    let layout = array_offsets(&doc,field(&doc,0,b"layout"))?;
+    for i in 0usize..layout.len() {
+        let rows = array_offsets(&doc,field(&doc,0,b"layout"))?;
+        doc = replaced(&doc,&rows,i,true,false,&mut why)?;
+    }
+    Some(doc)
+}

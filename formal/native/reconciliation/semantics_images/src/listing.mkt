@@ -1,0 +1,126 @@
+// The complete model listing has 325 MB and about 40,000 functions. One
+// pass records them. No instruction is read until a target reaches it.
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::find;
+use std::bytes::starts_with;
+use scan::start;
+use scan::name;
+use scan::literal;
+
+fn line_end(text: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < text.len() && text[p] != 10
+        invariant from <= p
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+// The name is the first global in the header that has a parameter list.
+fn header(line: &[u8]) -> Option<Span> {
+    if line.len() == 0 || line[line.len()-1] != 123 { return None; }
+    let mut p = 0usize;
+    while p < line.len()
+        decreases line.len()-p
+    {
+        if line[p] == 64 {
+            let mut c = start(p+1);
+            let key = name(&line,&mut c);
+            literal(&line,&mut c,b"(");
+            if c.ok { return Some(key); }
+        }
+        p += 1;
+    }
+    None
+}
+
+pub fn index(text: Vec<u8>) -> Option<Listing> {
+    let mut functions = pool();
+    let mut bodies: Vec<[usize;2]> = vec_new();
+    let mut keys = pool();
+    let mut rows: Vec<[usize;4]> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p || end > text.len() { return None; }
+        let first = text[p];
+        let mut next = if end < text.len() { end+1 } else { end };
+        if first == 100 && end < text.len() && starts_with(&text[p..end],b"define ") {
+            match header(&text[p..end]) {
+                Some(key) => {
+                    let stop = find(&text,b"\n}\n",end);
+                    if stop < text.len() {
+                        if key.start > key.end || key.end > end-p { return None; }
+                        let count = size(&functions);
+                        let id = intern(&mut functions,&text[p+key.start..p+key.end])?;
+                        if id != count {
+                            eprint_bytes(b"duplicate function ");
+                            eprint_bytes(&text[p+key.start..p+key.end]);
+                            eprint_bytes(b"\n");
+                            return None;
+                        }
+                        next = stop+3;
+                        let room = vec_try_reserve(&mut bodies,1);
+                        if !room { return None; }
+                        vec_push(&mut bodies,[p,next]);
+                    }
+                },
+                None => (),
+            }
+        } else if first == 37 || first == 64 {
+            let mut c = start(1);
+            let key = name(&text[p..end],&mut c);
+            literal(&text[p..end],&mut c,b" = ");
+            if c.ok {
+                if key.end > end-p || c.at > end-p { return None; }
+                let id = intern(&mut keys,&text[p..p+key.end])?;
+                let room = vec_try_reserve(&mut rows,1);
+                if !room { return None; }
+                vec_push(&mut rows,[id,p+c.at,end,0]);
+            }
+        }
+        if next <= p || next > text.len() { return None; }
+        p = next;
+    }
+    if rows.len() > text.len() { return None; }
+    Some(Listing { text: text, functions: functions, bodies: bodies, keys: keys, rows: rows })
+}
+
+pub fn body(l: &Listing, name: &[u8]) -> Option<Span> {
+    let id = locate(&l.functions,&name)?;
+    if id >= l.bodies.len() { return None; }
+    let row = l.bodies[id];
+    if row[0] >= row[1] || row[1] > l.text.len() { return None; }
+    Some(Span { start: row[0], end: row[1], next: row[1] })
+}
+
+pub fn definition(l: &Listing, key: &[u8], row: usize) -> Option<Span> {
+    let id = locate(&l.keys,&key)?;
+    let mut i = row;
+    while i < l.rows.len()
+        decreases l.rows.len()-i
+    {
+        let r = l.rows[i];
+        i += 1;
+        if r[0] == id {
+            if r[1] > r[2] || r[2] > l.text.len() { return None; }
+            return Some(Span { start: r[1], end: r[2], next: i });
+        }
+    }
+    None
+}
+
+pub fn single(l: &Listing, key: &[u8]) -> Option<Span> {
+    let first = definition(&l,&key,0)?;
+    match definition(&l,&key,first.next) {
+        Some(_) => None,
+        None => Some(first),
+    }
+}

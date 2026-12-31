@@ -1,6 +1,6 @@
 # Closed Text call domains
 
-The [Text fixture observer](../../package_closed.py) independently
+The [Text fixture observer](../../fixture_trace.sh) independently
 executes the two closed Core examples and records the concrete stack
 offsets, validator bytes and comparison operands. The [call checks](src/trace.mkt)
 bind the writer and validator signatures, verify the short-buffer branch
@@ -39,7 +39,7 @@ report on the first line and the complete Lean module on the rest.
 
 ## Private stack and return
 
-The [closed-example harness](../../package_closed.py) binds the probe,
+The [closed-example harness](../../fixture_trace.sh) binds the probe,
 guard and imported calls to the linked image. It passes those addresses,
 the Core signature and the instruction bytes to [the stack checker](src/stack.mkt).
 For `--closed` the checker verifies the Unit ABI and return sequence as

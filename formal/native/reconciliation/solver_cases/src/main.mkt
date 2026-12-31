@@ -1,0 +1,98 @@
+use solver_session::Session;
+use solver_session::session;
+use solver_session::simplify;
+use solver_session::decide;
+use solver_session::solver_version;
+use solver_terms::variable;
+use solver_terms::evaluate;
+use solver_terms::graph;
+use solver_terms::pair;
+use solver_text::read_term;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned128;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+
+// For each expression: its graph, its value for the given constants, and
+// the graph of the solver's simplified form after checking that the two
+// forms are equal.
+fn cases(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&raw)?;
+    let top = array_offsets(&doc,0)?;
+    if top.len() != 2 { return None; }
+    let second = top[1];
+    let mut s = session();
+    let version = solver_version(&mut s)?;
+    let mut ids: Vec<usize> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    let rows = array_offsets(&doc,top[0])?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let key = string(&doc,row[0])?;
+        let w = unsigned(&doc,row[1])?;
+        let value = unsigned128(&doc,row[2])?;
+        if w > 65536 { return None; }
+        let a = variable(&mut s.terms,&key,w as usize)?;
+        let more = vec_try_reserve(&mut ids,1);
+        if !more { return None; }
+        vec_push(&mut ids,a);
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,value);
+    }
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&version);
+    put(&mut out,b"\"");
+    let items = array_offsets(&doc,second)?;
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let text = string(&doc,items[i])?;
+        let a = read_term(&mut s.terms,&text,false)?;
+        let roots = [a];
+        let bounds = [1usize];
+        let before = graph(&mut s.terms,&roots,&bounds)?;
+        let value = evaluate(&mut s.terms,a,&ids,&values)?;
+        let r = simplify(&mut s,a)?;
+        let small = [r];
+        let after = graph(&mut s.terms,&small,&bounds)?;
+        let again = evaluate(&mut s.terms,r,&ids,&values)?;
+        let differs = pair(&mut s.terms,b"distinct",a,r)?;
+        let wrong = [differs];
+        let verdict = decide(&mut s,&wrong,500)?;
+        put(&mut out,b",\n[");
+        put(&mut out,&before);
+        put(&mut out,b",");
+        number128(&mut out,((value[1] as u128) <<% 64) | (value[0] as u128));
+        put(&mut out,b",");
+        put(&mut out,&after);
+        put(&mut out,b",");
+        number128(&mut out,((again[1] as u128) <<% 64) | (again[0] as u128));
+        put(&mut out,b",");
+        number(&mut out,verdict as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(1,16777216)?;
+    let path = path_argument(2)?;
+    let report = cases(&raw)?;
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"solver case failed\n"); 1 }, }
+}

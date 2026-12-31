@@ -1,6 +1,7 @@
 #!/bin/sh
 # Keep model observations outside the Lean build. Only fresh sources reach Lean.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 usage() {
     echo 'usage: retail_seed_audit.sh --evidence DIR --output DIR --lean-bin DIR [--jobs 1..5]'
@@ -10,12 +11,13 @@ usage() {
 case ${1:-} in --help|-h) usage; exit 0 ;; esac
 work=$(mktemp -d)
 work=$(CDPATH='' cd -- "$work" && pwd)
-trap 'rm -rf "$work"' EXIT
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
     mkdir "$work/$1"
     cp -R "$here/$1/src" "$here/$1/Kamotsu.toml" "$work/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2
+    "${KAMOTSU:-kamotsu}" --package "$work/$1" build >&2 || return 1
     echo "$work/$1/target/debug/$1"
 }
 reader=${SEED_PROJECT:-$(build seed_project)}
@@ -65,12 +67,14 @@ trace_report() {
 if [ "$control" = 1 ]; then
     # shellcheck source=seed_project/controls.sh
     . "$here/seed_project/controls.sh"
+    finished=yes
     exit 0
 fi
 
 # The shared observer talks to Unicorn, the grouped verifier and Sail adapters.
+# UNICORN_SDK names the Unicorn folder with include and lib.
 observe() {
-    "${PYTHON:-python3}" -OB "$here/vector_segmented.py" --seed-observe "$@"
+    sh "$here/vector_segmented.sh" --seed-observe "$@"
 }
 mode=0
 if [ -n "$archive" ]; then
@@ -130,3 +134,4 @@ while [ "$index" -le 16 ]; do
 done
 prove 17
 "$reader" complete "$work" "$output"
+finished=yes

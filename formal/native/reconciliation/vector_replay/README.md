@@ -5,7 +5,7 @@ jq, awk, xxd and shasum installed. An optional argument selects a frozen
 binary. The portable fixture covers the full number of selectors,
 groups, programs and observations with synthetic register bytes.
 
-The [shared host](../integrated_float_trials.py) accepts `--run-vectors`
+The [shared host](../integrated_float_trials.sh) accepts `--run-vectors`
 for [all three packet commands](../concrete-vector.md). It reads the
 authenticated inputs, runs the comparison and proof tools, and passes
 binary traces to the linked observers in live mode. It keeps at most

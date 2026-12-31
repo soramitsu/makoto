@@ -22,9 +22,9 @@ fresh directory. For an offline check use the extracted
 sh operand_sources/test.sh
 sh operand_atoms/test.sh
 sh operand_replay/test.sh
-python3 -OBS operand_proofs.py --run-operands --packet "$packet" --model "$fixed" \
+sh operand_proofs.sh --run-operands --packet "$packet" --model "$fixed" \
     --out "$out" --lean-bin "$LEAN_BIN"
-python3 -OBS operand_proofs.py --run-operands --packet "$packet" --model "$fixed" \
+sh operand_proofs.sh --run-operands --packet "$packet" --model "$fixed" \
     --archive "$archive"
 ```
 

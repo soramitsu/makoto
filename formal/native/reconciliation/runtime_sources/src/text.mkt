@@ -1,0 +1,163 @@
+// Searches and edits of long texts.
+use std::bytes::append;
+use std::signed_decimal::format_integer;
+
+pub fn wordy(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95
+}
+
+pub fn word_end(s: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < s.len() && wordy(s[i])
+        invariant at <= i
+        invariant at <= s.len() ==> i <= s.len()
+        decreases s.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn matches(s: &[u8], needle: &[u8], start: usize) -> bool
+    requires start + needle.len() <= s.len()
+{
+    for j in 0usize..needle.len() {
+        if s[start+j] != needle[j] { return false; }
+    }
+    true
+}
+
+pub fn at(s: &[u8], needle: &[u8], start: usize) -> bool {
+    if start > s.len() || needle.len() > s.len()-start { return false; }
+    matches(&s,&needle,start)
+}
+
+pub fn seek(s: &[u8], needle: &[u8], start: usize) -> usize {
+    if needle.len() == 0 || start >= s.len() || needle.len() > s.len()-start { return s.len(); }
+    let first = needle[0];
+    let last = s.len()-needle.len();
+    let mut i = start;
+    while i <= last
+        invariant start <= i
+        invariant last+needle.len() == s.len()
+        decreases s.len()-i
+    {
+        if s[i] == first && matches(&s,&needle,i) { return i; }
+        i += 1;
+    }
+    s.len()
+}
+
+pub fn occurrences(s: &[u8], needle: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut from = 0usize;
+    while from < s.len()
+        invariant n <= from
+        invariant from <= s.len()
+        decreases s.len()-from
+    {
+        let i = seek(&s,&needle,from);
+        if i < from || i >= s.len() || needle.len() == 0 || needle.len() > s.len()-i { return n; }
+        n += 1;
+        from = i+needle.len();
+    }
+    n
+}
+
+pub fn line_end(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i
+        invariant start <= s.len() ==> i <= s.len()
+        decreases s.len()-i
+    {
+        if s[i] == 10 { return i; }
+        i += 1;
+    }
+    i
+}
+
+pub fn line_start(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i > 0
+        invariant i <= from
+        decreases i
+    {
+        if i <= s.len() && s[i-1] == 10 { return i; }
+        i -= 1;
+    }
+    0
+}
+
+pub fn extend(out: &mut Vec<u8>, s: &[u8]) -> bool {
+    let before = out.len();
+    if s.len() > usize::MAX-before { return false; }
+    for i in 0usize..s.len() {
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return false; }
+        vec_push(&mut out,s[i]);
+    }
+    out.len() == before+s.len()
+}
+
+pub fn replace(s: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    while from < s.len()
+        decreases s.len()-from
+    {
+        let i = seek(&s,&before,from);
+        if i < from || i > s.len() { return None; }
+        let ok = extend(&mut out,&s[from..i]);
+        if !ok { return None; }
+        if i == s.len() || before.len() > s.len()-i { break; }
+        let ok = extend(&mut out,&after);
+        if !ok { return None; }
+        from = i+before.len();
+    }
+    Some(out)
+}
+
+pub fn quoted(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let mut single = false;
+    let mut double = false;
+    for i in 0usize..s.len() {
+        if s[i] == 39 { single = true; }
+        if s[i] == 34 { double = true; }
+    }
+    let mark = if single && !double { 34u8 } else { 39u8 };
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,mark);
+    for i in 0usize..s.len() {
+        let c = s[i];
+        let ok = if c == 10 { extend(&mut out,b"\\n") } else if c == 92 { extend(&mut out,b"\\\\") }
+                 else if c == 9 { extend(&mut out,b"\\t") } else if c == mark { extend(&mut out,b"\\'") }
+                 else { extend(&mut out,&s[i..i+1]) };
+        if !ok { return None; }
+    }
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,mark);
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn complain(before: &[u8], binary: bool, note: &mut Vec<u8>) -> Option<()> uses alloc {
+    let what = quoted(&before)?;
+    let ok = append(&mut note,b"expected 1 of ");
+    if binary { let ok = append(&mut note,b"b"); }
+    let ok = append(&mut note,&what);
+    Some(())
+}
+
+pub fn swap(s: &[u8], before: &[u8], after: &[u8], binary: bool, note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let n = occurrences(&s,&before);
+    if n != 1 || s.len() == 0 {
+        complain(&before,binary,&mut note)?;
+        return None;
+    }
+    replace(&s,&before,&after)
+}

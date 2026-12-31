@@ -1,14 +1,14 @@
 # Structured operands from Sail
 
 Use the [grouped prerequisites](../grouped-arm64.md#reproduction) and the
-[launcher](../vector_fields.sh). Set `py` to the Python interpreter containing
-the pinned Capstone and Z3 packages. Set `sail` to the pinned
-`instrs64.sail` and `e` to the evidence root.
+[launcher](../vector_fields.sh). Set `MAKOTO_DRIVER` to the self-hosted
+package driver, `sail` to the pinned `instrs64.sail` and `e` to the
+evidence root.
 
 ```sh
 d=formal/native/reconciliation
 for kind in chain slices; do
-  PYTHON="$py" sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
+  sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
     --kind "$kind" --sail "$sail" --mutations
 done
 ```
@@ -19,19 +19,20 @@ checks the measured batch address and digest. The
 [frame reader](../timed_closure/src/frames.mkt) checks the scalar digest,
 branch destination and stack depth. All selected bytes remain data.
 Trusted prebuilt packages may be supplied through `PATH_CONTROLS`,
-`MACHO_IMAGE`, `VECTOR_TRIALS`, `TIMED_CLOSURE`, `SAIL_MASKS` and
-`VECTOR_OPERANDS`. Otherwise Kamotsu builds the packages in temporary directories.
+`MACHO_IMAGE`, `VECTOR_TRIALS`, `TIMED_CLOSURE`, `SAIL_MASKS`,
+`SAIL_TRIALS` and `VECTOR_OPERANDS`. Otherwise the driver builds the
+packages in temporary directories.
 
 The [native driver](src/main.mkt) creates the exact word lists from the
 7,812-byte address and instruction packet. The independent
-[Capstone and Z3 observer](../vector_isa.py) exposes typed operands and
-the base increment for LD1R. The [Sail selector](../sail_masks) supplies
+[decoder](../sail_trials) gives typed operands and the base increment for
+LD1R. The [Sail selector](../sail_masks) supplies
 the first matching clause and its named fields. The
 [operand reconstruction](src/fields.mkt) consumes each named field once,
 checks constant selectors and rejects leftover fields. It computes
 register aliases, immediate masks, PC-relative targets, SIMD arrangements
 and indexed memory operands independently of
-[Capstone normalization](src/observed.mkt).
+[the normalization of the typed operands](src/observed.mkt).
 
 With `--mutations`, nineteen single-bit edits preserve the selected clause
 but must disagree with the original operand. Both decoders also see a BL

@@ -35,8 +35,9 @@ The [checked replay driver](checked_replay/) uses Kamotsu built from this
 checkout for the Makoto readers. Set `KAMOTSU` to its absolute path or
 put it on PATH. The separate `--kamotsu` argument selects the source
 verifier for the signed Ofuda. The [proof workers](checked_workers/) bind callee proofs in Makoto.
-Python still supplies the independent symbolic execution for scalar
-entries, closed fixtures and timed frames.
+The [Core observer](core_observer/README.md), the [closed fixture
+observer](closed_fixtures/README.md) and the [encoder frame
+interpreter](encoder_frame.sh) supply the independent symbolic execution.
 
 `coverage.json` binds the report to the presented image, Core and Ofuda. A successful ordinary run means every recorded check passed. `--require-entries` checks coverage of all concrete Core entries. An optional `--benchmark-log` checks every case on both clocks against the saved executable digest. `--replay-core` accepts a prior `core-proofs/core-results.json`, and `--replay-frame` accepts a prior `prepared-frame` directory. Both modes regenerate the obligations and check retained refutations against the new CNFs.
 
@@ -49,7 +50,7 @@ Kamotsu from this checkout. Put that compiler on PATH or set `KAMOTSU`
 to its absolute path. Use the matching archived verifier for the signed
 source evidence. The [entry reader](saniwa/native_entries/README.md)
 binds the retained ranges and guard observations to the signed Core.
-The independent Python interpreters still lift the requested scalar,
+The independent [Core observer](core_observer/README.md) lifts the requested scalar,
 width and CRC terms. Makoto emits the Lean propositions that Saniwa
 checks against each proof object.
 
@@ -346,12 +347,15 @@ formal/native/core_tables/test.sh
 formal/native/binding_controls/test.sh
 formal/native/copy_loop/test.sh
 formal/native/core_controls/test.sh
-python3 -B formal/native/core_binding.py --controls
+formal/native/binding_controls/run.sh
 formal/native/frame_obligations/test.sh
 formal/native/inventory/test.sh
 formal/native/image_controls/test.sh
 formal/native/signed_abi/test.sh
 formal/native/encoder_controls/test.sh
+formal/native/encoder_frames/test.sh
+formal/native/encoder_preflight/test.sh
+formal/native/core_equivalence/test.sh
 formal/native/diagnostics/test.sh
 formal/native/batch_controls/test.sh
 formal/native/portable_goals/test.sh
@@ -599,15 +603,15 @@ See the [measured results](../../docs/native-proof-tasks.md#store-replay-and-lin
 
 ```sh
 sh formal/native/text_copy.sh --mutations --image "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
-python3 formal/native/core_closed.py --mutations --object "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
+bash formal/native/core_closed.sh edits "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/span_calls.sh --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/core_verify.py --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
+bash formal/native/core_verify.sh --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
 sh formal/native/prepared.sh --mutations --image "$work/string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations "$work/string-benchmark"
+sh formal/native/encoder_frame.sh --mutations "$work/string-benchmark"
 sh formal/native/prepared.sh --mutations --release --image "$work/release-string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations --release "$work/release-string-benchmark"
+sh formal/native/encoder_frame.sh --mutations --release "$work/release-string-benchmark"
 sh formal/native/sha_mutations.sh "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/package_closed.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+bash formal/native/core_closed.sh mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/faults/mutations.sh --image "$archive/library.dylib" \
   --core "$archive/norito.core" --ofuda "$archive/norito.ofuda"
 composition_archive=$(jq -er .proof_directory \

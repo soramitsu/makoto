@@ -158,13 +158,14 @@ sh formal/native/reconciliation/dispatch_tables/test.sh
 sh formal/native/reconciliation/dispatch_trials/test.sh
 sh formal/native/reconciliation/dispatch_formals/test.sh
 sh formal/native/reconciliation/dispatch_links/test.sh
+sh formal/native/reconciliation/dispatch_drivers_test.sh
 sh formal/native/reconciliation/kernel_bundle/test.sh
 ```
 
 Set `packet` to the extracted dispatch packet, `prior` to the extracted
 `qualification-sail-20261221` inside its `base.zip`, and `field` to
 `qualification-field-20261220` inside the latter's `base.zip`.
-Use Python 3.12. Lean 4.30.0 and its `leanchecker` belong in `leanbin`.
+Lean 4.30.0 and its `leanchecker` belong in `leanbin`. The drivers need `jq`.
 Set `gmp` to a local GMP installation. Use the Apple C compiler on the
 tool path. Set `work` to a fresh directory.
 
@@ -176,9 +177,9 @@ stops the replay before the first worker starts.
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/dispatch_audit.py" "$prior" \
+sh "$d/dispatch_audit.sh" "$prior" \
   --lean-bin "$leanbin" --gmp "$gmp" --jobs 1 --out "$work/dispatch"
-python3.12 -OBS "$d/dispatch_audit.py" --retail --packet "$prior" --bundle "$field" \
+sh "$d/dispatch_audit.sh" --retail --packet "$prior" --bundle "$field" \
   --dispatch "$work/dispatch" --lean-bin "$leanbin" --out "$work/retail"
 ```
 
@@ -189,8 +190,8 @@ check the archived data and regenerate inputs without running Lean or C,
 use these commands.
 
 ```sh
-python3.12 -OBS "$d/dispatch_audit.py" "$prior" --archive "$packet/arm64/dispatch"
-python3.12 -OBS "$d/dispatch_audit.py" --retail --packet "$prior" --bundle "$field" \
+sh "$d/dispatch_audit.sh" "$prior" --archive "$packet/arm64/dispatch"
+sh "$d/dispatch_audit.sh" --retail --packet "$prior" --bundle "$field" \
   --dispatch "$packet/arm64/dispatch" --archive "$packet/arm64/retail"
 ```
 
@@ -203,10 +204,10 @@ the entire closure, including its parent modules. Replace `--lean-bin`,
 ```sh
 a="$packet/arm64"
 c="$a/compiler"
-python3.12 -OBS "$d/dispatch_audit.py" --signatures --packet "$prior" \
+sh "$d/dispatch_audit.sh" --signatures --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --archive "$c/formals"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/dispatch_audit.py" --bindings --packet "$prior" --arm "$a" \
+sh "$d/dispatch_audit.sh" --bindings --packet "$prior" --arm "$a" \
   --selection "$c/fixed/dispatch.json" --formals "$c/formals/formals.json" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/bindings"
 cmp "$work/bindings/report.json" "$c/bindings/report.json"
@@ -271,7 +272,7 @@ Both rejected it against the archive pin.
 
 ```sh
 sh "$d/decoder_edges/test.sh"
-python3.12 -OBS "$d/terminal_boot.py" --edges --packet "$prior" \
+sh "$d/terminal_boot.sh" --edges --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --formals "$c/formals/formals.json" \
   --lean-bin "$leanbin" --out "$work/edges"
 cmp "$work/edges/report.json" "$c/edges/report.json"

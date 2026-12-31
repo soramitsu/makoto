@@ -107,7 +107,7 @@ def manifest(base, fixture, out):
         if name in sources:
             require(digest(p) == sources[name], "changed input " + name)
         files[name] = digest(p)
-    require(mixes.arm.linked(out / "measure") == body, "changed linked batch")
+    require(mixes.linked(out / "measure") == body, "changed linked batch")
     return {
         "format": 1, "primary": digest(base / "manifest.json"), "linked_sha256": fixture.body,
         "command": mixes.archived_commands("thread")[1], "files": files,
@@ -147,7 +147,7 @@ def replay(base, fixture, out):
 def controls(base, fixture, out):
     """Alter only temporary copies and refresh each local file hash before replay."""
     replay(base, fixture, out)
-    batch = mixes.arm.linked(base / "measure")
+    batch = mixes.linked(base / "measure")
     changes = [
         ("opening", "snapshots.csv", lambda b: b.replace(b"0,whole,0,0,17,", b"0,whole,0,0,18,", 1),
          "wrong delta snapshot 0/whole"),

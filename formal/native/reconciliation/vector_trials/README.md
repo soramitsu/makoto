@@ -121,7 +121,7 @@ for the [C adapter](../vector_sail.c). `labels` reports the accepted
 counts and status codes for the short trials. `batches CODE` runs those
 12 trials. `all-batches CODE` runs the extended 253 cases. Each requires
 a 7,812-byte input with the batch PC, 422 words, fallback PC and 1,527
-words. The [host](../vector_sail.py) obtains these bytes from the matched
+words. The [host](../vector_sail.sh) obtains these bytes from the matched
 links. It forwards each length-delimited request to the adapter. The
 checker reads binary replies directly from the adapter's output.
 

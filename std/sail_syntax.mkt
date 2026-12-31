@@ -1,0 +1,1562 @@
+use std::byte_fields::quoted;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_pool::table;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::integer;
+use std::json_pool::length;
+use std::json_pool::size;
+use std::json_pool::tagged;
+use std::json_value::string;
+use std::utf8::prefix_end;
+use std::utf8::valid;
+
+// Nesting beyond this bound is refused. The recursion stops with it.
+const DEPTH: usize = 400;
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn letter(c: u8) -> bool {
+    c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn hexadecimal(c: u8) -> bool {
+    digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn doubled(a: u8, b: u8) -> bool {
+    (b == 61 && (a == 61 || a == 33 || a == 62 || a == 60)) || (a == 60 && b == 60)
+    || (a == 62 && b == 62) || (a == 61 && b == 62) || (a == 46 && b == 46)
+    || (a == 38 && b == 38) || (a == 124 && b == 124)
+}
+
+fn punctuation(c: u8) -> bool {
+    let set = b"!@&|(){}[],;=<>:.*+-";
+    for i in 0usize..set.len() {
+        if set[i] == c { return true; }
+    }
+    false
+}
+
+// The run of one class of digits. Radix 0 admits identifier bytes.
+fn run(s: &[u8], from: usize, radix: u8) -> usize
+    requires from <= s.len()
+    ensures from <= result && result <= s.len()
+{
+    let mut i = from;
+    while i < s.len()
+        invariant from <= i && i <= s.len()
+        decreases s.len()-i
+    {
+        let c = s[i];
+        let inside = if radix == 2 { c == 48 || c == 49 }
+            else if radix == 16 { hexadecimal(c) }
+            else if radix == 10 { digit(c) }
+            else { digit(c) || letter(c) };
+        if !inside { break; }
+        i += 1;
+    }
+    i
+}
+
+fn number(s: &[u8], from: usize) -> usize
+    requires from < s.len()
+    ensures from <= result && result <= s.len()
+{
+    if s[from] == 48 && s.len()-from > 2 {
+        let c = s[from+1];
+        if c == 98 || c == 66 {
+            let end = run(&s,from+2,2);
+            if end > from+2 { return end; }
+        }
+        if c == 120 {
+            let end = run(&s,from+2,16);
+            if end > from+2 { return end; }
+        }
+    }
+    run(&s,from,10)
+}
+
+fn blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+// The end of the word at a position, or the position for no word.
+fn word_end(s: &[u8], from: usize) -> usize
+    requires from < s.len()
+    ensures from <= result && result <= s.len()
+{
+    let c = s[from];
+    let rest = s.len()-from;
+    if blank(c) {
+        let mut i = from+1;
+        while i < s.len() && blank(s[i])
+            invariant from < i && i <= s.len()
+            decreases s.len()-i
+        {
+            i += 1;
+        }
+        return i;
+    }
+    if c == 47 {
+        if rest < 4 || s[from+1] != 42 { return from; }
+        let end = find(&s,b"*/",from+2);
+        if end >= s.len() || s.len()-end < 2 { return from; }
+        return end+2;
+    }
+    if c == 34 {
+        return match quoted(&s,from,34,92) {
+            Some(q) => {
+                if q.start > q.end || q.end > s.len() || q.next < from || q.next > s.len() { return from; }
+                for i in q.start..q.end {
+                    if i >= s.len() || s[i] == 10 { return from; }
+                }
+                q.next
+            },
+            None => from,
+        };
+    }
+    if digit(c) { return number(&s,from); }
+    if letter(c) { return run(&s,from,0); }
+    if c == 39 {
+        if rest < 2 || !letter(s[from+1]) { return from; }
+        return run(&s,from+1,0);
+    }
+    if rest >= 2 && doubled(c,s[from+1]) { return from+2; }
+    if punctuation(c) { return from+1; }
+    from
+}
+
+fn push(rows: &mut Vec<Vec<u8>>, row: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn keep(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+// Up to 32 characters identify the first text without a word.
+fn unsupported(s: &[u8], from: usize) -> Option<Vec<u8>> uses alloc {
+    if from > s.len() { return None; }
+    let end = prefix_end(&s[from..s.len()],32)?;
+    if end > s.len()-from { return None; }
+    concat(b"unsupported token near ",&s[from..from+end])
+}
+
+fn append(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { break; }
+        vec_push(&mut out,text[i]);
+    }
+}
+
+// Keep the first refusal.
+fn note(p: &mut Reader, reason: &[u8])
+    uses alloc
+    ensures p.pos == old(p).pos
+{
+    if p.error.len() == 0 { append(&mut p.error,&reason); }
+}
+
+// Read the words before the first text without a word and return its
+// position, or the length of the text.
+fn scan(s: &[u8], c: bool, words: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+    if !valid(&s) { return None; }
+    let mut i = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len()-i
+    {
+        let end = word_end(&s,i);
+        if end == i { return Some(i); }
+        if !blank(s[i]) && !(c && s[i] == 47) {
+            let word = copy(&s[i..end])?;
+            push(&mut words,word)?;
+        }
+        i = end;
+    }
+    let last = copy(b"<end>")?;
+    push(&mut words,last)?;
+    Some(s.len())
+}
+
+// The refusal is empty when every word was read.
+fn unread(s: &[u8], stop: Option<usize>) -> Option<Vec<u8>> uses alloc {
+    let end = match stop { Some(i) => i, None => { return copy(b"source text"); }, };
+    if end == s.len() { return copy(b""); }
+    unsupported(&s,end)
+}
+
+pub fn reader(text: &[u8], c: bool) -> Reader {
+    let mut p = Reader { c: c, execution: false, indexed: false, control: false, words: vec_new(),
+                         labels: vec_new(), pos: 0, width: None, error: vec_new(), terms: table() };
+    let stop = scan(&text,c,&mut p.words);
+    let reason = match unread(&text,stop) { Some(t) => t, None => { return p; }, };
+    append(&mut p.error,&reason);
+    p
+}
+
+// Remove Sail line comments, including those inside quotes.
+fn uncommented(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len()-i
+    {
+        let start = find(&text,b"//",i);
+        if start < i || start > text.len() { return None; }
+        put(&mut out,&text[i..start]);
+        if start == text.len() { break; }
+        let end = find(&text,b"\n",start);
+        if end <= start || end > text.len() { return None; }
+        i = end;
+    }
+    finish(out)
+}
+
+fn matches(words: &[Vec<u8>], from: usize, pattern: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < pattern.len()
+        invariant i <= pattern.len() && n <= i
+        decreases pattern.len()-i
+    {
+        let end = find(&pattern,b" ",i);
+        if end <= i || end > pattern.len() || from >= words.len() || n >= words.len()-from { return 0; }
+        if !equal(&words[from+n],&pattern[i..end]) { return 0; }
+        n += 1;
+        if end == pattern.len() { break; }
+        i = end+1;
+    }
+    n
+}
+
+// Accesses through the exception pointer and the optional stop opcode
+// become single words that no identifier in the source may use.
+fn access(words: &[Vec<u8>], from: usize, name: &mut Vec<u8>) -> usize uses alloc {
+    let patterns = b"- 1\n( * current_exception ) . variants . zError_SError\n( * current_exception ) . kind\n( * current_exception )\nz__emulator_termination_opcode . variants . zSomezIbzK\n";
+    let names = b"minusOne\nexceptionPayload\nexceptionTag\ncurrentException\nmagicValue\n";
+    let mut i = 0usize;
+    let mut j = 0usize;
+    for _k in 0usize..5 {
+        let a = find(&patterns,b"\n",i);
+        let b = find(&names,b"\n",j);
+        if a < i || a >= patterns.len() || b < j || b >= names.len() { return 0; }
+        let n = matches(&words,from,&patterns[i..a]);
+        if n > 0 {
+            match copy(&names[j..b]) { Some(t) => { name = t; }, None => { return 0; }, }
+            return n;
+        }
+        i = a+1;
+        j = b+1;
+    }
+    0
+}
+
+fn reserved(word: &[u8]) -> bool {
+    equal(&word,b"exceptionTag") || equal(&word,b"exceptionPayload") || equal(&word,b"currentException")
+    || equal(&word,b"minusOne") || equal(&word,b"magicValue")
+}
+
+fn accesses(words: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < words.len()
+        decreases words.len()-i
+    {
+        let mut name: Vec<u8> = vec_new();
+        let n = access(&words,i,&mut name);
+        if n == 0 || n > words.len()-i {
+            let word = copy(&words[i])?;
+            push(&mut out,word)?;
+            i += 1;
+        } else {
+            push(&mut out,name)?;
+            i += n;
+        }
+    }
+    Some(out)
+}
+
+// Reserved names are checked before the accesses introduce them.
+fn accessed(p: &mut Reader) -> Option<()> uses alloc {
+    if p.error.len() != 0 { return None; }
+    for i in 0usize..p.words.len() {
+        if i < p.words.len() && reserved(&p.words[i]) {
+            refuse(&mut p,b"reserved access name");
+            return None;
+        }
+    }
+    let words = accesses(&p.words);
+    match words {
+        Some(found) => { p.words = found; Some(()) },
+        None => { refuse(&mut p,b"source text"); None },
+    }
+}
+
+pub fn control(text: &[u8], c: bool) -> Reader {
+    let mut source: Vec<u8> = vec_new();
+    let mut stripped = false;
+    if !c && valid(&text) {
+        match uncommented(&text) { Some(t) => { source = t; stripped = true; }, None => (), }
+    }
+    // Invalid text keeps its comments and is refused by the reader.
+    let mut p = if stripped { reader(&source,c) } else { reader(&text,c) };
+    accessed(&mut p);
+    p.control = true;
+    p
+}
+
+// Words of a phrase are separated by single spaces.
+fn phrase(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let end = find(&text,b" ",i);
+        if end <= i || end > text.len() { return None; }
+        let word = copy(&text[i..end])?;
+        push(&mut out,word)?;
+        if end == text.len() { break; }
+        i = end+1;
+    }
+    Some(out)
+}
+
+// The last word marks the end and never takes part in a match.
+fn occurs(words: &[Vec<u8>], from: usize, phrase: &[Vec<u8>]) -> bool {
+    if phrase.len() == 0 || from >= words.len() || phrase.len() >= words.len()-from { return false; }
+    for i in 0usize..phrase.len() {
+        if i >= words.len()-from { return false; }
+        if !equal(&phrase[i],b"?") && !equal(&phrase[i],&words[from+i]) { return false; }
+    }
+    true
+}
+
+// The position in the phrase of the wildcard after the given one.
+fn wildcard(phrase: &[Vec<u8>], from: usize) -> usize {
+    let mut i = from;
+    while i < phrase.len() && !equal(&phrase[i],b"?")
+        decreases phrase.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+// A question mark in the new text stands for the next matched word.
+fn put_phrase(out: &mut Vec<Vec<u8>>, words: &[Vec<u8>], from: usize, before: &[Vec<u8>],
+              after: &[Vec<u8>]) -> Option<()> uses alloc
+{
+    let mut next = wildcard(&before,0);
+    for i in 0usize..after.len() {
+        let mut w = writer();
+        let text = copy(&after[i])?;
+        for j in 0usize..text.len() {
+            if j >= text.len() { return None; }
+            if text[j] == 63 {
+                if next >= before.len() || from >= words.len() || next >= words.len()-from { return None; }
+                put(&mut w,&words[from+next]);
+                next = wildcard(&before,next+1);
+            } else { put(&mut w,&text[j..j+1]); }
+        }
+        let word = finish(w)?;
+        push(&mut out,word)?;
+    }
+    Some(())
+}
+
+fn rewritten(out: &mut Vec<Vec<u8>>, words: &[Vec<u8>], from: &[Vec<u8>], to: &[Vec<u8>])
+    -> Option<()> uses alloc
+{
+    let mut i = 0usize;
+    while i < words.len()
+        decreases words.len()-i
+    {
+        if occurs(&words,i,&from) && from.len() != 0 && from.len() <= words.len()-i {
+            put_phrase(&mut out,&words,i,&from,&to)?;
+            i += from.len();
+        } else {
+            let word = copy(&words[i])?;
+            push(&mut out,word)?;
+            i += 1;
+        }
+    }
+    Some(())
+}
+
+pub fn substitute(p: &Reader, before: &[u8], after: &[u8]) -> Option<Reader> {
+    let from = phrase(&before)?;
+    let to = phrase(&after)?;
+    let mut q = Reader { c: p.c, execution: p.execution, indexed: p.indexed, control: p.control, words: vec_new(),
+                         labels: vec_new(), pos: 0, width: None, error: vec_new(), terms: table() };
+    append(&mut q.error,&p.error);
+    rewritten(&mut q.words,&p.words,&from,&to)?;
+    Some(q)
+}
+
+pub fn refuse(p: &mut Reader, reason: &[u8]) -> Option<usize> {
+    note(&mut p,&reason);
+    None
+}
+
+pub fn at(p: &Reader, offset: usize, word: &[u8]) -> bool {
+    if p.pos >= p.words.len() || offset >= p.words.len()-p.pos { return false; }
+    let i = p.pos+offset;
+    equal(&p.words[i],&word)
+}
+
+pub fn complete(p: &Reader) -> bool {
+    p.error.len() == 0 && at(&p,0,b"<end>")
+}
+
+pub fn optional(p: &mut Reader, word: &[u8]) -> bool {
+    if p.error.len() != 0 || !at(&p,0,&word) || p.pos >= p.words.len() { return false; }
+    p.pos += 1;
+    true
+}
+
+// The list is written the way the diagnostics always spelled it, with
+// the quotes that need no escape where the word allows it.
+fn put_word(out: &mut Writer, word: &[u8]) uses alloc {
+    let quote = if find(&word,b"'",0) < word.len() && find(&word,b"\"",0) == word.len() { 34u8 } else { 39u8 };
+    let hex = b"0123456789abcdef";
+    let mark = [quote];
+    put(&mut out,&mark);
+    for i in 0usize..word.len() {
+        let c = word[i];
+        if c == 92 { put(&mut out,b"\\\\"); }
+        else if c == quote { put(&mut out,b"\\"); put(&mut out,&word[i..i+1]); }
+        else if c == 10 { put(&mut out,b"\\n"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c < 32 || c == 127 {
+            put(&mut out,b"\\x");
+            let digits = [hex[(c/16) as usize],hex[(c%16) as usize]];
+            put(&mut out,&digits);
+        } else { put(&mut out,&word[i..i+1]); }
+    }
+    put(&mut out,&mark);
+}
+
+fn mismatch(p: &Reader, word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"expected ");
+    put(&mut out,&word);
+    put(&mut out,b", found [");
+    for i in 0usize..7 {
+        if p.pos >= p.words.len() || i >= p.words.len()-p.pos { break; }
+        if i != 0 { put(&mut out,b", "); }
+        let k = p.pos+i;
+        put_word(&mut out,&p.words[k]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn expect(p: &mut Reader, word: &[u8]) -> Option<()> {
+    let last = at(&p,0,b"<end>");
+    if !last {
+        let found = optional(&mut p,&word);
+        if found { return Some(()); }
+    }
+    let text = mismatch(&p,&word)?;
+    note(&mut p,&text);
+    None
+}
+
+pub fn take(p: &mut Reader) -> Option<Vec<u8>> {
+    if p.error.len() != 0 || p.pos >= p.words.len() { return None; }
+    if at(&p,0,b"<end>") {
+        note(&mut p,b"expected None, found ['<end>']");
+        return None;
+    }
+    let i = p.pos;
+    let word = copy(&p.words[i])?;
+    p.pos += 1;
+    Some(word)
+}
+
+pub fn identifier(p: &mut Reader) -> Option<Vec<u8>> {
+    let word = take(&mut p)?;
+    let from = if word.len() > 0 && word[0] == 39 { 1usize } else { 0usize };
+    if from >= word.len() || !letter(word[from]) {
+        let text = concat(b"bad identifier ",&word)?;
+        note(&mut p,&text);
+        return None;
+    }
+    copy(&word[from..word.len()])
+}
+
+fn word_text(p: &mut Reader, word: &[u8]) -> Option<usize> uses alloc {
+    std::json_pool::text(&mut p.terms,&word)
+}
+
+fn name(p: &mut Reader) -> Option<usize> uses alloc {
+    let word = identifier(&mut p)?;
+    word_text(&mut p,&word)
+}
+
+fn tree(p: &mut Reader, tag: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    tagged(&mut p.terms,&tag,&args)
+}
+
+fn tree1(p: &mut Reader, tag: &[u8], a: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    tree(&mut p,&tag,&args)
+}
+
+fn tree2(p: &mut Reader, tag: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    tree(&mut p,&tag,&args)
+}
+
+fn tree3(p: &mut Reader, tag: &[u8], a: usize, b: usize, c: usize) -> Option<usize> uses alloc {
+    let args = [a,b,c];
+    tree(&mut p,&tag,&args)
+}
+
+fn tree4(p: &mut Reader, tag: &[u8], a: usize, b: usize, c: usize, d: usize) -> Option<usize> uses alloc {
+    let args = [a,b,c,d];
+    tree(&mut p,&tag,&args)
+}
+
+fn leaf(p: &mut Reader, tag: &[u8], word: &[u8]) -> Option<usize> uses alloc {
+    let id = word_text(&mut p,&word)?;
+    tree1(&mut p,&tag,id)
+}
+
+fn list(p: &mut Reader, items: &[usize]) -> Option<usize> uses alloc {
+    array(&mut p.terms,&items)
+}
+
+fn list1(p: &mut Reader, a: usize) -> Option<usize> uses alloc {
+    let items = [a];
+    list(&mut p,&items)
+}
+
+fn list2(p: &mut Reader, a: usize, b: usize) -> Option<usize> uses alloc {
+    let items = [a,b];
+    list(&mut p,&items)
+}
+
+fn empty(p: &mut Reader) -> Option<usize> uses alloc {
+    let none: Vec<usize> = vec_new();
+    list(&mut p,&none)
+}
+
+fn flag(p: &mut Reader, value: bool) -> Option<usize> uses alloc {
+    if value { std::json_pool::load(&mut p.terms,b"true") } else { std::json_pool::load(&mut p.terms,b"false") }
+}
+
+fn first_byte(p: &Reader, offset: usize) -> u8 {
+    if p.pos >= p.words.len() || offset >= p.words.len()-p.pos { return 0; }
+    let i = p.pos+offset;
+    if p.words[i].len() == 0 { return 0; }
+    p.words[i][0]
+}
+
+// Looking past the last word ends the reading, as it always did.
+fn beyond(p: &mut Reader, offset: usize) -> Option<()> uses alloc {
+    if p.pos < p.words.len() && offset < p.words.len()-p.pos { return Some(()); }
+    note(&mut p,b"list index out of range");
+    None
+}
+
+fn macro_word(k: &[u8]) -> bool {
+    equal(&k,b"CONVERT_OF") || equal(&k,b"CREATE") || equal(&k,b"RECREATE")
+    || equal(&k,b"COPY") || equal(&k,b"KILL") || equal(&k,b"UNDEFINED")
+}
+
+fn macro_name(p: &mut Reader, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&key);
+    put(&mut out,b":");
+    expect(&mut p,b"(")?;
+    let done = optional(&mut p,b")");
+    if !done {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let word = identifier(&mut p)?;
+            put(&mut out,&word);
+            let more = optional(&mut p,b",");
+            if !more { break; }
+            put(&mut out,b":");
+        }
+        expect(&mut p,b")")?;
+    }
+    finish(out)
+}
+
+fn function_name(p: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let key = identifier(&mut p)?;
+    if !macro_word(&key) { return Some(key); }
+    macro_name(&mut p,&key)
+}
+
+fn variable(p: &mut Reader, key: &[u8]) -> Option<usize> uses alloc {
+    let field = optional(&mut p,b".");
+    if !field { return leaf(&mut p,b"var",&key); }
+    let part = identifier(&mut p)?;
+    let prefix = concat(&key,b".")?;
+    let whole = concat(&prefix,&part)?;
+    leaf(&mut p,b"var",&whole)
+}
+
+fn precedence(op: &[u8], c: bool) -> u8 {
+    let compare = equal(&op,b"<") || equal(&op,b">") || equal(&op,b"<=") || equal(&op,b">=");
+    let same = equal(&op,b"==") || equal(&op,b"!=");
+    if c {
+        if equal(&op,b"||") { return 1; }
+        if equal(&op,b"&&") { return 2; }
+        if equal(&op,b"|") { return 3; }
+        if equal(&op,b"&") { return 4; }
+        if same { return 5; }
+        if compare { return 6; }
+        if equal(&op,b"<<") || equal(&op,b">>") { return 7; }
+        if equal(&op,b"+") || equal(&op,b"-") { return 8; }
+        if equal(&op,b"*") { return 9; }
+        return 0;
+    }
+    if equal(&op,b"|") { return 1; }
+    if equal(&op,b"&") { return 2; }
+    if same || compare || equal(&op,b"in") { return 3; }
+    if equal(&op,b"@") { return 4; }
+    if equal(&op,b"<<") { return 5; }
+    if equal(&op,b"+") || equal(&op,b"-") { return 6; }
+    if equal(&op,b"*") { return 7; }
+    0
+}
+
+fn operator(p: &Reader) -> u8 {
+    if p.error.len() != 0 || p.pos >= p.words.len() { return 0; }
+    // "in" starts either a finite set constraint or a let body.
+    if at(&p,0,b"in") && (!at(&p,1,b"{") || !digit(first_byte(&p,2))) { return 0; }
+    let i = p.pos;
+    precedence(&p.words[i],p.c)
+}
+
+fn declares(p: &Reader) -> bool {
+    at(&p,0,b"enum") || at(&p,0,b"struct") || at(&p,0,b"unit") || at(&p,0,b"uint64_t")
+    || at(&p,0,b"sbits") || at(&p,0,b"fbits") || at(&p,0,b"int64_t") || at(&p,0,b"bool")
+    || at(&p,0,b"sail_int") || at(&p,0,b"lbits") || at(&p,0,b"sail_string")
+}
+
+fn type_name(p: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let kind = take(&mut p)?;
+    if !equal(&kind,b"enum") && !equal(&kind,b"struct") { return Some(kind); }
+    let own = identifier(&mut p)?;
+    let head = concat(&kind,b":")?;
+    concat(&head,&own)
+}
+
+fn declaration(p: &mut Reader) -> Option<usize> uses alloc {
+    let ty = type_name(&mut p)?;
+    let key = name(&mut p)?;
+    let kind = word_text(&mut p,&ty)?;
+    tree2(&mut p,b"declare",key,kind)
+}
+
+fn closed(p: &mut Reader, brace: bool) -> bool {
+    if brace { optional(&mut p,b"}") } else { optional(&mut p,b")") }
+}
+
+fn close(p: &mut Reader, brace: bool) -> Option<()> uses alloc {
+    if brace { expect(&mut p,b"}") } else { expect(&mut p,b")") }
+}
+
+fn names(p: &mut Reader, end: &[u8]) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    let done = optional(&mut p,&end);
+    if !done {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let id = name(&mut p)?;
+            keep(&mut ids,id)?;
+            let more = optional(&mut p,b",");
+            if !more { break; }
+        }
+        expect(&mut p,&end)?;
+    }
+    list(&mut p,&ids)
+}
+
+fn skip_words(p: &mut Reader, end: &[u8]) -> Option<()> uses alloc {
+    let done = optional(&mut p,&end);
+    if done { return Some(()); }
+    let mut fuel = p.words.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let word = take(&mut p)?;
+        if word.len() == 0 { return None; }
+        let more = optional(&mut p,b",");
+        if !more { break; }
+    }
+    expect(&mut p,&end)
+}
+
+fn expect_all(p: &mut Reader, words: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < words.len()
+        decreases words.len()-i
+    {
+        let end = find(&words,b" ",i);
+        if end <= i || end > words.len() { return None; }
+        expect(&mut p,&words[i..end])?;
+        if end == words.len() { break; }
+        i = end+1;
+    }
+    Some(())
+}
+
+fn word_of(p: &Reader, id: usize) -> Option<Vec<u8>> uses alloc {
+    let raw = encoded(&p.terms,id)?;
+    string(&raw,0)
+}
+
+fn child_text(p: &Reader, id: usize, index: usize) -> Option<Vec<u8>> uses alloc {
+    let k = get(&p.terms,id,index)?;
+    word_of(&p,k)
+}
+
+// A setter call receives the assigned value as its last argument.
+fn setter(p: &mut Reader, call: usize, value: usize) -> Option<usize> uses alloc {
+    let key = child_text(&p,call,1)?;
+    if !has_tag(&p.terms,call,b"call") || find(&key,b"_set",0) == key.len() {
+        return refuse(&mut p,b"expected setter");
+    }
+    let before = get(&p.terms,call,2)?;
+    let n = length(&p.terms,before)?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let id = get(&p.terms,before,i)?;
+        keep(&mut ids,id)?;
+    }
+    keep(&mut ids,value)?;
+    let args = list(&mut p,&ids)?;
+    let head = word_text(&mut p,&key)?;
+    tree2(&mut p,b"call",head,args)
+}
+
+// Undefined values take the width of the declaration in execution bodies.
+fn assigned(p: &mut Reader, value: usize, width: Option<usize>) -> Option<usize> uses alloc {
+    if !p.execution || p.c { return Some(value); }
+    match width {
+        Some(n) => {
+            let bare = leaf(&mut p,b"var",b"undefined")?;
+            if bare != value { return Some(value); }
+            tree1(&mut p,b"undef",n)
+        },
+        None => Some(value),
+    }
+}
+
+fn ends_in_value(p: &Reader, body: usize) -> bool uses alloc {
+    match length(&p.terms,body) {
+        Some(n) => {
+            if n == 0 { return false; }
+            match get(&p.terms,body,n-1) { Some(id) => has_tag(&p.terms,id,b"eval"), None => false, }
+        },
+        None => false,
+    }
+}
+
+fn leaf_var(p: &mut Reader, word: &[u8]) -> Option<usize> uses alloc { leaf(&mut p,b"var",&word) }
+
+fn local_labels(p: &mut Reader) -> Option<()> uses alloc {
+    let ids = names(&mut p,b";")?;
+    let n = length(&p.terms,ids)?;
+    for i in 0usize..n {
+        let label = child_text(&p,ids,i)?;
+        if known_label(&p,&label) {
+            refuse(&mut p,b"duplicate local label");
+            return None;
+        }
+        push(&mut p.labels,label)?;
+    }
+    Some(())
+}
+
+fn known_label(p: &Reader, label: &[u8]) -> bool {
+    for i in 0usize..p.labels.len() {
+        if equal(&p.labels[i],&label) { return true; }
+    }
+    false
+}
+
+fn declared_label(p: &Reader) -> bool {
+    if p.pos >= p.words.len() { return false; }
+    known_label(&p,&p.words[p.pos])
+}
+
+// A pair read. The type names the encoding and the 32-bit instruction.
+fn paired(p: &mut Reader) -> Option<bool> uses alloc {
+    if !at(&p,0,b"struct") { return Some(false); }
+    beyond(&mut p,1)?;
+    if !at(&p,1,b"ztuple_z8z5enumz0zz__InstrEnczCz0z5bv32z9") { return Some(false); }
+    beyond(&mut p,3)?;
+    Some(at(&p,3,b"="))
+}
+
+fn fixed_call(p: &mut Reader, name: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    let key = word_text(&mut p,&name)?;
+    let items = list(&mut p,&args)?;
+    tree2(&mut p,b"call",key,items)
+}
+
+// The only debug register update sets one named field to one.
+fn pipe_update(p: &mut Reader) -> Option<usize> uses alloc {
+    expect_all(&mut p,b"( ) = [ EDSCR_read ( ) with PipeAdv = 0b1 ]")?;
+    let none: Vec<usize> = vec_new();
+    let before = fixed_call(&mut p,b"EDSCR_read",&none)?;
+    let one = leaf(&mut p,b"lit",b"1")?;
+    let fields = [before,one];
+    let after = fixed_call(&mut p,b"withPipe",&fields)?;
+    let args = [after];
+    let write = fixed_call(&mut p,b"EDSCR_write",&args)?;
+    tree1(&mut p,b"eval",write)
+}
+
+// Statements contain expressions and conditional expressions contain
+// blocks. One function reads every production, so a single bound covers
+// the whole recursion.
+const EXPRESSION: u8 = 0;
+const VALUE: u8 = 1;
+const BLOCK: u8 = 2;
+const SAIL: u8 = 3;
+const GENERATED: u8 = 4;
+const ARM: u8 = 5;
+const TYPED: u8 = 6;
+const BINDING: u8 = 7;
+const PRIMARY: u8 = 8;
+const PARENTHESES: u8 = 9;
+const BRACES: u8 = 10;
+const ARMS: u8 = 11;
+const TYPED_NAMES: u8 = 12;
+const SLICE: u8 = 13;
+const HANDLERS: u8 = 14;
+const HANDLER: u8 = 15;
+const FLOW: u8 = 16;
+
+fn parse(p: &mut Reader, mode: u8, minimum: u8, depth: usize) -> Option<usize>
+    uses alloc
+    decreases depth
+{
+    if p.error.len() != 0 { return None; }
+    if depth == 0 { return refuse(&mut p,b"nested source limit"); }
+    let below = depth-1;
+
+    if mode == EXPRESSION {
+        let mut x = parse(&mut p,PRIMARY,0,below)?;
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let n = operator(&p);
+            if n == 0 || n < minimum || n > 9 { break; }
+            let op = take(&mut p)?;
+            let y = parse(&mut p,EXPRESSION,n+1,below)?;
+            x = tree2(&mut p,&op,x,y)?;
+        }
+        return Some(x);
+    }
+
+    // The bounds follow an opening bracket. One index is its own range.
+    if mode == SLICE {
+        let hi = parse(&mut p,EXPRESSION,0,below)?;
+        let mut lo = hi;
+        let range = optional(&mut p,b"..");
+        if range { lo = parse(&mut p,EXPRESSION,0,below)?; }
+        expect(&mut p,b"]")?;
+        return list2(&mut p,hi,lo);
+    }
+
+    if mode == PARENTHESES || mode == BRACES || mode == ARMS || mode == TYPED_NAMES || mode == HANDLERS {
+        let brace = mode == BRACES || mode == ARMS || mode == HANDLERS;
+        let part = if mode == ARMS { ARM } else if mode == HANDLERS { HANDLER } else if mode == TYPED_NAMES { TYPED } else { EXPRESSION };
+        let mut ids: Vec<usize> = vec_new();
+        let done = closed(&mut p,brace);
+        if !done {
+            let mut fuel = p.words.len();
+            while fuel > 0
+                decreases fuel
+            {
+                fuel -= 1;
+                let id = parse(&mut p,part,0,below)?;
+                keep(&mut ids,id)?;
+                let more = optional(&mut p,b",");
+                if !more { break; }
+            }
+            close(&mut p,brace)?;
+        }
+        return list(&mut p,&ids);
+    }
+
+    if mode == PRIMARY {
+        let open = optional(&mut p,b"(");
+        if open {
+            let unit = optional(&mut p,b")");
+            if unit { return leaf(&mut p,b"lit",b"0"); }
+            let x = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b")")?;
+            return Some(x);
+        }
+        let not = optional(&mut p,b"!");
+        if not {
+            let x = parse(&mut p,EXPRESSION,10,below)?;
+            return tree1(&mut p,b"not",x);
+        }
+        let reference = optional(&mut p,b"&");
+        if reference {
+            let id = name(&mut p)?;
+            return tree1(&mut p,b"ref",id);
+        }
+        let conditional = optional(&mut p,b"if");
+        if conditional {
+            if p.c { return refuse(&mut p,b"C expression if"); }
+            let test = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b"then")?;
+            let yes = parse(&mut p,VALUE,0,below)?;
+            expect(&mut p,b"else")?;
+            let no = parse(&mut p,VALUE,0,below)?;
+            return tree3(&mut p,b"if",test,yes,no);
+        }
+        let bracket = optional(&mut p,b"[");
+        if bracket {
+            let x = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b"]")?;
+            return Some(x);
+        }
+        let head = first_byte(&p,0);
+        if digit(head) || head == 34 {
+            let word = take(&mut p)?;
+            if head == 34 { return leaf(&mut p,b"string",&word); }
+            return leaf(&mut p,b"lit",&word);
+        }
+        let set = optional(&mut p,b"{");
+        if set {
+            let items = parse(&mut p,BRACES,0,below)?;
+            return tree1(&mut p,b"set",items);
+        }
+        let key = function_name(&mut p)?;
+        let mut x = 0usize;
+        let call = optional(&mut p,b"(");
+        if call {
+            let args = parse(&mut p,PARENTHESES,0,below)?;
+            let id = word_text(&mut p,&key)?;
+            x = tree2(&mut p,b"call",id,args)?;
+        } else {
+            x = variable(&mut p,&key)?;
+        }
+        let index = optional(&mut p,b"[");
+        if index {
+            let bounds = parse(&mut p,SLICE,0,below)?;
+            let hi = get(&p.terms,bounds,0)?;
+            let lo = get(&p.terms,bounds,1)?;
+            x = tree3(&mut p,b"slice",x,hi,lo)?;
+        }
+        return Some(x);
+    }
+
+    if mode == VALUE {
+        if !at(&p,0,b"{") { return parse(&mut p,EXPRESSION,0,below); }
+        let body = parse(&mut p,BLOCK,0,below)?;
+        if !ends_in_value(&p,body) {
+            let bare = empty(&mut p)?;
+            if bare == body { return refuse(&mut p,b"tuple index out of range"); }
+            return refuse(&mut p,b"missing block result");
+        }
+        return tree1(&mut p,b"block",body);
+    }
+
+    if mode == BLOCK {
+        expect(&mut p,b"{")?;
+        let mut ids: Vec<usize> = vec_new();
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let done = optional(&mut p,b"}");
+            if done { break; }
+            if p.c {
+                let rows = parse(&mut p,GENERATED,0,below)?;
+                let n = length(&p.terms,rows)?;
+                for i in 0usize..n {
+                    let id = get(&p.terms,rows,i)?;
+                    keep(&mut ids,id)?;
+                }
+            } else {
+                let row = parse(&mut p,SAIL,0,below)?;
+                keep(&mut ids,row)?;
+                let separator = optional(&mut p,b";");
+                if !separator && !at(&p,0,b"}") { return refuse(&mut p,b"missing Sail separator"); }
+            }
+        }
+        return list(&mut p,&ids);
+    }
+
+    // The declared width stays in the reader, where a nested declaration
+    // can replace it. Its absence differs from an empty argument list.
+    if mode == TYPED {
+        let id = name(&mut p)?;
+        p.width = None;
+        let typed = optional(&mut p,b":");
+        if typed {
+            let set = optional(&mut p,b"{");
+            if set { skip_words(&mut p,b"}")?; }
+            else {
+                let ty = identifier(&mut p)?;
+                let open = optional(&mut p,b"(");
+                if open {
+                    let args = parse(&mut p,PARENTHESES,0,below)?;
+                    if equal(&ty,b"bits") {
+                        let n = length(&p.terms,args)?;
+                        if n == 0 { return refuse(&mut p,b"not enough values to unpack (expected 1, got 0)"); }
+                        if n > 1 { return refuse(&mut p,b"too many values to unpack (expected 1)"); }
+                        p.width = get(&p.terms,args,0);
+                    }
+                }
+            }
+        }
+        return Some(id);
+    }
+
+    // A handler binds the payload or the whole exception, then tests it.
+    if mode == HANDLER {
+        let key = identifier(&mut p)?;
+        let mut bound: Vec<usize> = vec_new();
+        let mut test = std::json_pool::load(&mut p.terms,b"null")?;
+        let guarded = optional(&mut p,b"if");
+        let payload = equal(&key,b"Error_SError");
+        if !guarded && (payload || equal(&key,b"Error_ExceptionTaken")) {
+            expect(&mut p,b"(")?;
+            if payload {
+                let id = name(&mut p)?;
+                let value = leaf_var(&mut p,b"exceptionPayload")?;
+                let row = list2(&mut p,id,value)?;
+                keep(&mut bound,row)?;
+            }
+            expect(&mut p,b")")?;
+            let tag = leaf_var(&mut p,b"exceptionTag")?;
+            let wanted = leaf_var(&mut p,&key)?;
+            test = tree2(&mut p,b"==",tag,wanted)?;
+        } else {
+            let id = word_text(&mut p,&key)?;
+            let value = leaf_var(&mut p,b"currentException")?;
+            let row = list2(&mut p,id,value)?;
+            keep(&mut bound,row)?;
+            if guarded { test = parse(&mut p,EXPRESSION,0,below)?; }
+        }
+        expect(&mut p,b"=>")?;
+        let mut body = 0usize;
+        if at(&p,0,b"{") { body = parse(&mut p,BLOCK,0,below)?; }
+        else {
+            let row = parse(&mut p,SAIL,0,below)?;
+            body = list1(&mut p,row)?;
+        }
+        let bindings = list(&mut p,&bound)?;
+        let parts = [bindings,test,body];
+        return list(&mut p,&parts);
+    }
+
+    if mode == ARM && p.control && (at(&p,0,b"Some") || at(&p,0,b"None")) {
+        let present = at(&p,0,b"Some");
+        let word = take(&mut p)?;
+        if present { expect_all(&mut p,b"( magic ) =>")?; } else { expect_all(&mut p,b"( ) =>")?; }
+        let row = parse(&mut p,SAIL,0,below)?;
+        let body = list1(&mut p,row)?;
+        let pattern = word_text(&mut p,&word)?;
+        return list2(&mut p,pattern,body);
+    }
+
+    // Exceptions, early returns and the fixed statements of the step
+    // functions. Every other statement has its ordinary form.
+    if mode == FLOW {
+        let attempt = optional(&mut p,b"try");
+        if attempt {
+            let body = parse(&mut p,BLOCK,0,below)?;
+            expect_all(&mut p,b"catch {")?;
+            let handlers = parse(&mut p,HANDLERS,0,below)?;
+            return tree2(&mut p,b"try",body,handlers);
+        }
+        let update = optional(&mut p,b"EDSCR_write");
+        if update { return pipe_update(&mut p); }
+        let advance = optional(&mut p,b"_PC");
+        if advance {
+            expect_all(&mut p,b"= ( _PC + DIV ( ThisInstrLength ( ) , 8 ) ) [ 63 .. 0 ]")?;
+            let none: Vec<usize> = vec_new();
+            return tree(&mut p,b"advance",&none);
+        }
+        beyond(&mut p,1)?;
+        if at(&p,1,b".") {
+            let target = parse(&mut p,EXPRESSION,0,below)?;
+            if !has_tag(&p.terms,target,b"var") { return refuse(&mut p,b"invalid field assignment"); }
+            expect(&mut p,b"=")?;
+            let id = get(&p.terms,target,1)?;
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            let kind = flag(&mut p,false)?;
+            return tree3(&mut p,b"assign",id,value,kind);
+        }
+        let leave = optional(&mut p,b"return");
+        if leave {
+            expect(&mut p,b"(")?;
+            let mut value = leaf(&mut p,b"lit",b"0")?;
+            let both = optional(&mut p,b"(");
+            if both {
+                let a = parse(&mut p,EXPRESSION,0,below)?;
+                expect(&mut p,b",")?;
+                let b = parse(&mut p,EXPRESSION,0,below)?;
+                value = tree2(&mut p,b"pair",a,b)?;
+                expect(&mut p,b")")?;
+            } else if !at(&p,0,b")") { value = parse(&mut p,EXPRESSION,0,below)?; }
+            expect(&mut p,b")")?;
+            return tree1(&mut p,b"return",value);
+        }
+        let raise = optional(&mut p,b"throw");
+        if raise {
+            expect(&mut p,b"(")?;
+            let id = name(&mut p)?;
+            expect(&mut p,b")")?;
+            return tree1(&mut p,b"throw",id);
+        }
+        let stop = optional(&mut p,b"exit");
+        if stop {
+            expect_all(&mut p,b"( )")?;
+            let none: Vec<usize> = vec_new();
+            return tree(&mut p,b"exit",&none);
+        }
+        let say = optional(&mut p,b"print");
+        if say {
+            expect(&mut p,b"(")?;
+            let head = take(&mut p)?;
+            expect_all(&mut p,b"+ + bits_str ( magic ) + +")?;
+            let tail = take(&mut p)?;
+            expect(&mut p,b")")?;
+            let first = word_text(&mut p,&head)?;
+            let magic = leaf_var(&mut p,b"magic")?;
+            let last = word_text(&mut p,&tail)?;
+            return tree3(&mut p,b"print",first,magic,last);
+        }
+        return None;
+    }
+
+    if mode == ARM {
+        let mut pattern = 0usize;
+        let list_pattern = optional(&mut p,b"[");
+        if list_pattern { pattern = names(&mut p,b"]")?; }
+        else {
+            let word = take(&mut p)?;
+            pattern = word_text(&mut p,&word)?;
+        }
+        expect(&mut p,b"=>")?;
+        let mut body = 0usize;
+        if at(&p,0,b"{") { body = parse(&mut p,BLOCK,0,below)?; }
+        else {
+            let row = parse(&mut p,SAIL,0,below)?;
+            body = list1(&mut p,row)?;
+        }
+        return list2(&mut p,pattern,body);
+    }
+
+    if mode == SAIL {
+        if p.control && !at(&p,0,b"match") {
+            let start = p.pos;
+            let special = parse(&mut p,FLOW,0,below);
+            if special != None || p.error.len() != 0 || p.pos != start { return special; }
+        }
+        let each = optional(&mut p,b"foreach");
+        if each {
+            expect(&mut p,b"(")?;
+            let variable = name(&mut p)?;
+            expect(&mut p,b"from")?;
+            let start = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b"to")?;
+            let stop = parse(&mut p,EXPRESSION,0,below)?;
+            expect_all(&mut p,b"by 1 in inc )")?;
+            let body = parse(&mut p,BLOCK,0,below)?;
+            return tree4(&mut p,b"each",variable,start,stop,body);
+        }
+        if at(&p,0,b"(") && at(&p,1,b"PSTATE") {
+            expect_all(&mut p,b"( PSTATE . N @ PSTATE . Z @ PSTATE . C @ PSTATE . V ) =")?;
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            return tree1(&mut p,b"flags",value);
+        }
+        if !at(&p,0,b"if") {
+            beyond(&mut p,1)?;
+            if at(&p,1,b"[") {
+                let mut target = parse(&mut p,EXPRESSION,0,below)?;
+                // Active recording blocks can write through nested subscripts.
+                // Read the complete target before the projection cuts that path.
+                if p.indexed {
+                    let mut fuel = p.words.len();
+                    while fuel > 0
+                        decreases fuel
+                    {
+                        fuel -= 1;
+                        let index = optional(&mut p,b"[");
+                        if !index { break; }
+                        let bounds = parse(&mut p,SLICE,0,below)?;
+                        let hi = get(&p.terms,bounds,0)?;
+                        let lo = get(&p.terms,bounds,1)?;
+                        target = tree3(&mut p,b"slice",target,hi,lo)?;
+                    }
+                }
+                expect(&mut p,b"=")?;
+                let value = parse(&mut p,EXPRESSION,0,below)?;
+                return tree2(&mut p,b"replace",target,value);
+            }
+        }
+        let conditional = optional(&mut p,b"if");
+        if conditional {
+            let test = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b"then")?;
+            let yes = parse(&mut p,BLOCK,0,below)?;
+            let mut no = empty(&mut p)?;
+            let other = optional(&mut p,b"else");
+            if other {
+                if at(&p,0,b"{") { no = parse(&mut p,BLOCK,0,below)?; }
+                else {
+                    let row = parse(&mut p,SAIL,0,below)?;
+                    no = list1(&mut p,row)?;
+                }
+            }
+            return tree3(&mut p,b"if",test,yes,no);
+        }
+        let selection = optional(&mut p,b"match");
+        if selection {
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            expect(&mut p,b"{")?;
+            let cases = parse(&mut p,ARMS,0,below)?;
+            return tree2(&mut p,b"match",value,cases);
+        }
+        return parse(&mut p,BINDING,0,below);
+    }
+
+    if mode == BINDING {
+        let local = optional(&mut p,b"let");
+        if at(&p,0,b"(") && at(&p,1,b")") {
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            return tree1(&mut p,b"eval",value);
+        }
+        beyond(&mut p,1)?;
+        if at(&p,1,b"(") || (!local && (at(&p,1,b"}") || at(&p,1,b";"))) {
+            let mut value = parse(&mut p,EXPRESSION,0,below)?;
+            let write = optional(&mut p,b"=");
+            if write {
+                if !has_tag(&p.terms,value,b"call") { return refuse(&mut p,b"expected setter"); }
+                let key = child_text(&p,value,1)?;
+                if find(&key,b"_set",0) == key.len() { return refuse(&mut p,b"expected setter"); }
+                let stored = parse(&mut p,EXPRESSION,0,below)?;
+                value = setter(&mut p,value,stored)?;
+            }
+            return tree1(&mut p,b"eval",value);
+        }
+        let open = optional(&mut p,b"(");
+        if open {
+            let keys = parse(&mut p,TYPED_NAMES,0,below)?;
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            let mut body = empty(&mut p)?;
+            let scoped = optional(&mut p,b"in");
+            if scoped { body = parse(&mut p,BLOCK,0,below)?; }
+            return tree3(&mut p,b"tuple",keys,value,body);
+        }
+        let id = parse(&mut p,TYPED,0,below)?;
+        expect(&mut p,b"=")?;
+        let width = p.width;
+        let raw = parse(&mut p,EXPRESSION,0,below)?;
+        let value = assigned(&mut p,raw,width)?;
+        let kind = flag(&mut p,local)?;
+        return tree3(&mut p,b"assign",id,value,kind);
+    }
+
+    if mode != GENERATED { return None; }
+    if p.control {
+        let labels = optional(&mut p,b"__label__");
+        if labels {
+            local_labels(&mut p)?;
+            return empty(&mut p);
+        }
+        let pair = paired(&mut p)?;
+        if pair {
+            take(&mut p)?;
+            take(&mut p)?;
+            let id = name(&mut p)?;
+            expect_all(&mut p,b"= { . ztup0 =")?;
+            let first = parse(&mut p,EXPRESSION,0,below)?;
+            expect_all(&mut p,b", . ztup1 =")?;
+            let second = parse(&mut p,EXPRESSION,0,below)?;
+            expect_all(&mut p,b"} ;")?;
+            let kind = word_text(&mut p,b"struct:ztuple_z8z5enumz0zz__InstrEnczCz0z5bv32z9")?;
+            let declared = tree2(&mut p,b"declare",id,kind)?;
+            let value = tree2(&mut p,b"pair",first,second)?;
+            let local = flag(&mut p,false)?;
+            let assigned = tree3(&mut p,b"assign",id,value,local)?;
+            return list2(&mut p,declared,assigned);
+        }
+        beyond(&mut p,1)?;
+        if at(&p,1,b":") && !declared_label(&p) { return refuse(&mut p,b"undeclared label"); }
+    }
+    if at(&p,0,b"{") { return parse(&mut p,BLOCK,0,below); }
+    let labels = optional(&mut p,b"__label__");
+    if labels {
+        names(&mut p,b";")?;
+        return empty(&mut p);
+    }
+    beyond(&mut p,1)?;
+    if at(&p,1,b":") {
+        let id = name(&mut p)?;
+        expect(&mut p,b":")?;
+        expect(&mut p,b";")?;
+        let row = tree1(&mut p,b"label",id)?;
+        return list1(&mut p,row);
+    }
+    let conditional = optional(&mut p,b"if");
+    if conditional {
+        expect(&mut p,b"(")?;
+        let test = parse(&mut p,EXPRESSION,0,below)?;
+        expect(&mut p,b")")?;
+        let yes = parse(&mut p,GENERATED,0,below)?;
+        let mut no = empty(&mut p)?;
+        let other = optional(&mut p,b"else");
+        if other { no = parse(&mut p,GENERATED,0,below)?; }
+        let row = tree3(&mut p,b"if",test,yes,no)?;
+        return list1(&mut p,row);
+    }
+    let mut row = 0usize;
+    let jump = optional(&mut p,b"goto");
+    let mut leave = false;
+    if !jump { leave = optional(&mut p,b"return"); }
+    if jump {
+        let id = name(&mut p)?;
+        row = tree1(&mut p,b"goto",id)?;
+    } else if leave {
+        let value = parse(&mut p,EXPRESSION,0,below)?;
+        row = tree1(&mut p,b"return",value)?;
+    } else if declares(&p) {
+        row = declaration(&mut p)?;
+    } else {
+        let target = parse(&mut p,EXPRESSION,0,below)?;
+        let write = optional(&mut p,b"=");
+        if write {
+            if !has_tag(&p.terms,target,b"var") { return refuse(&mut p,b"nonlocal C assignment"); }
+            let id = get(&p.terms,target,1)?;
+            let value = parse(&mut p,EXPRESSION,0,below)?;
+            let kind = flag(&mut p,false)?;
+            row = tree3(&mut p,b"assign",id,value,kind)?;
+        } else { row = tree1(&mut p,b"eval",target)?; }
+    }
+    expect(&mut p,b";")?;
+    list1(&mut p,row)
+}
+
+fn checked(p: &Reader, id: usize) -> Option<usize>
+    ensures match result { Some(k) => k < entries(p.terms), None => true, }
+{
+    if p.error.len() != 0 || id >= size(&p.terms) { return None; }
+    Some(id)
+}
+
+pub fn expression(p: &mut Reader, minimum: u8) -> Option<usize> {
+    let id = parse(&mut p,EXPRESSION,minimum,DEPTH)?;
+    checked(&p,id)
+}
+
+pub fn statement(p: &mut Reader) -> Option<usize> {
+    let mode = if p.c { GENERATED } else { SAIL };
+    let id = parse(&mut p,mode,0,DEPTH)?;
+    checked(&p,id)
+}
+
+pub fn block(p: &mut Reader) -> Option<usize> {
+    let id = parse(&mut p,BLOCK,0,DEPTH)?;
+    checked(&p,id)
+}
+
+// Generated execution functions take machine and managed values. All
+// other C functions in this grammar take only machine words.
+fn parameter(p: &mut Reader, wide: bool) -> Option<usize> uses alloc {
+    if p.c && !wide { expect(&mut p,b"uint64_t")?; }
+    if p.c && wide {
+        let kind = take(&mut p)?;
+        if equal(&kind,b"enum") || equal(&kind,b"struct") {
+            let own = identifier(&mut p)?;
+            if own.len() == 0 { return None; }
+        }
+        else if !equal(&kind,b"int64_t") && !equal(&kind,b"uint64_t") && !equal(&kind,b"bool")
+            && !equal(&kind,b"sbits") && !equal(&kind,b"lbits") && !equal(&kind,b"sail_int") {
+            let text = concat(b"unsupported argument type ",&kind)?;
+            return refuse(&mut p,&text);
+        }
+    }
+    name(&mut p)
+}
+
+fn repeated(ids: &[usize]) -> bool {
+    for i in 0usize..ids.len() {
+        for j in 0usize..i {
+            if j < ids.len() && ids[j] == ids[i] { return true; }
+        }
+    }
+    false
+}
+
+pub fn definition(p: &mut Reader) -> Option<usize> {
+    if p.c { expect(&mut p,b"unit")?; } else { expect(&mut p,b"function")?; }
+    let key = identifier(&mut p)?;
+    expect(&mut p,b"(")?;
+    p.execution = starts_with(&key,b"execute_");
+    let wide = starts_with(&key,b"zexecute_");
+    let mut ids: Vec<usize> = vec_new();
+    let done = optional(&mut p,b")");
+    if !done {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let id = parameter(&mut p,wide)?;
+            keep(&mut ids,id)?;
+            let more = optional(&mut p,b",");
+            if !more { break; }
+        }
+        expect(&mut p,b")")?;
+    }
+    if !p.c { expect(&mut p,b"=")?; }
+    let body = block(&mut p)?;
+    if !complete(&p) { return refuse(&mut p,b"unconsumed function text"); }
+    if repeated(&ids) { return refuse(&mut p,b"repeated parameter"); }
+    let params = list(&mut p,&ids)?;
+    let id = word_text(&mut p,&key)?;
+    let parts = [id,params,body];
+    let out = array(&mut p.terms,&parts)?;
+    checked(&p,out)
+}
+
+// Kinds 1 and 2 hold a test and a jump with a known target. Kind 0 is a
+// statement and kind 3 a goto whose label is resolved at the end.
+struct Flow {
+    rows: Vec<[usize;4]>,
+    labels: Vec<[usize;2]>,
+}
+
+fn emit(f: &mut Flow, row: [usize;4]) -> Option<usize> uses alloc {
+    let n = f.rows.len();
+    let room = vec_try_reserve(&mut f.rows,1);
+    if !room { return None; }
+    vec_push(&mut f.rows,row);
+    Some(n)
+}
+
+fn destination(f: &Flow, label: usize) -> Option<usize> {
+    for i in 0usize..f.labels.len() {
+        if f.labels[i][0] == label { return Some(f.labels[i][1]); }
+    }
+    None
+}
+
+fn lower(p: &mut Reader, f: &mut Flow, body: usize, depth: usize) -> Option<()>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 { note(&mut p,b"nested source limit"); return None; }
+    let n = length(&p.terms,body)?;
+    for i in 0usize..n {
+        let row = get(&p.terms,body,i)?;
+        if has_tag(&p.terms,row,b"if") {
+            let test = get(&p.terms,row,1)?;
+            let yes = get(&p.terms,row,2)?;
+            let no = get(&p.terms,row,3)?;
+            let at = emit(&mut f,[1,test,0,0])?;
+            lower(&mut p,&mut f,yes,depth-1)?;
+            let skip = emit(&mut f,[2,0,0,0])?;
+            if at >= f.rows.len() { return None; }
+            let other = f.rows.len();
+            f.rows[at][2] = other;
+            lower(&mut p,&mut f,no,depth-1)?;
+            if skip >= f.rows.len() { return None; }
+            let end = f.rows.len();
+            f.rows[skip][2] = end;
+        } else if has_tag(&p.terms,row,b"label") {
+            let label = get(&p.terms,row,1)?;
+            if destination(&f,label) != None { note(&mut p,b"duplicate C label"); return None; }
+            let room = vec_try_reserve(&mut f.labels,1);
+            if !room { return None; }
+            let to = f.rows.len();
+            vec_push(&mut f.labels,[label,to]);
+        } else if has_tag(&p.terms,row,b"goto") {
+            let label = get(&p.terms,row,1)?;
+            emit(&mut f,[3,label,0,0])?;
+        } else { emit(&mut f,[0,row,0,0])?; }
+    }
+    Some(())
+}
+
+fn backward(p: &Reader, label: usize) -> bool uses alloc {
+    match word_of(&p,label) {
+        Some(key) => starts_with(&key,b"for_start_"),
+        None => false,
+    }
+}
+
+fn target(p: &mut Reader, f: &Flow, label: usize, from: usize) -> Option<usize> uses alloc {
+    match destination(&f,label) {
+        Some(to) => {
+            if to > from || (to < from && backward(&p,label)) { return Some(to); }
+        },
+        None => (),
+    }
+    refuse(&mut p,b"invalid C destination")
+}
+
+fn resolved(p: &mut Reader, f: &Flow, i: usize) -> Option<usize> uses alloc {
+    if i >= f.rows.len() { return None; }
+    let kind = f.rows[i][0];
+    let row = f.rows[i][1];
+    if kind == 0 { return Some(row); }
+    let mut to = f.rows[i][2];
+    if kind == 3 { to = target(&mut p,&f,row,i)?; }
+    let n = integer(&mut p.terms,to as BigInt)?;
+    if kind == 1 { return tree2(&mut p,b"test",row,n); }
+    tree1(&mut p,b"jump",n)
+}
+
+pub fn flatten(p: &mut Reader, body: usize) -> Option<usize> {
+    if p.error.len() != 0 { return None; }
+    let mut f = Flow { rows: vec_new(), labels: vec_new() };
+    lower(&mut p,&mut f,body,DEPTH)?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..f.rows.len() {
+        let id = resolved(&mut p,&f,i)?;
+        keep(&mut ids,id)?;
+    }
+    let out = list(&mut p,&ids)?;
+    checked(&p,out)
+}

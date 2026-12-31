@@ -36,8 +36,8 @@ leanchecker and LRAT replays run independently.
   the checked entry ranges to the signed postconditions and replays both
   public writers' rejection paths. The `changed-magic` and `word-change`
   controls edit the signed Core and linked store independently. The
-  [ARM interpreter](../../core_verify.py) supplies only the primitive and
-  word execution terms while its native port is in progress.
+  [ARM interpreter](../../core_observe.sh) supplies the primitive and
+  word execution terms.
 - `primitive-report`, `writer-report` and `word-report` record the generated
   Lean sources, mutation controls, DIMACS and LRAT digests. Each proof is
   compiled, checked by Lean and replayed before the driver publishes its

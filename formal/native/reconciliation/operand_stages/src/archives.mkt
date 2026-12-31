@@ -1,0 +1,252 @@
+// Projections of finished archives. The inputs carry a checked digest.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::byte_pool::Pool;
+
+fn is_count(doc: &[u8], pos: usize, wanted: u64) -> bool {
+    match unsigned(&doc,pos) { Some(n) => n == wanted, None => false, }
+}
+
+// The recorded return graph covers every unchecked execution call.
+pub fn return_counts(report: &[u8]) -> Option<bool> {
+    let doc = compact(&report)?;
+    let top = index(&doc,0)?;
+    let support = get(&top,b"support")?;
+    let calls = get(&top,b"calls")?;
+    let unchecked = get(&top,b"unchecked")?;
+    Some(is_count(&doc,support,872) && is_count(&doc,calls,11235) && is_count(&doc,unchecked,398))
+}
+
+pub fn entries(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&data)?;
+    let rows = member_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,rows[i].key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&doc,rows[i].value)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// One exit for each execution call, in the order of the joined labels.
+pub fn exits(graph: &[u8], paths: &[u8], labels: &[u8]) -> Option<Vec<u8>> {
+    let edges = compact(&graph)?;
+    let doc = compact(&paths)?;
+    let order = compact(&labels)?;
+    let table = index(&doc,0)?;
+    let rows = array_offsets(&order,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&edges);
+    put(&mut out,b",[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&order,std::json::item(&order,rows[i],0))?;
+        let ordinal = unsigned(&order,std::json::item(&order,rows[i],1))?;
+        let steps = get(&table,&key)?;
+        if ordinal > 65535 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,std::json::item(&doc,steps,ordinal as usize))?;
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// Names in the lookup requests are separated by white space.
+fn token(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        if name[i] <= 32 || name[i] >= 127 { return false; }
+    }
+    true
+}
+
+pub fn lookup_names(targets: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&targets)?;
+    let rows = member_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        if !token(&name) { return Some(vec_new()); }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn lookup_rows(headers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&headers)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,std::json::item(&doc,rows[i],1))?;
+        let calls = unsigned(&doc,std::json::item(&doc,rows[i],3))?;
+        if std::json::count(&doc,rows[i])? != 6 { return None; }
+        if !token(&name) { return Some(vec_new()); }
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        number(&mut out,calls);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn record(names: &mut Pool, counts: &mut Vec<u64>, name: &[u8]) -> Option<()> uses alloc {
+    let slot = std::byte_pool::intern(&mut names,&name)?;
+    if slot > counts.len() { return None; }
+    if slot == counts.len() {
+        let room = vec_try_reserve(&mut counts,1);
+        if !room { return None; }
+        vec_push(&mut counts,0);
+    }
+    if slot >= counts.len() || counts[slot] == u64::MAX { return None; }
+    counts[slot] += 1;
+    Some(())
+}
+
+// Count the strings in one column. A cell may hold a list of strings.
+pub fn tally(rows: &[u8], column: usize) -> Option<Vec<u8>> {
+    let doc = compact(&rows)?;
+    let items = array_offsets(&doc,0)?;
+    let mut names = std::byte_pool::pool();
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let width = std::json::count(&doc,items[i])?;
+        if width == 0 { return None; }
+        let at = if column == usize::MAX { width-1 } else { column };
+        let cell = std::json::item(&doc,items[i],at);
+        if cell >= doc.len() { return None; }
+        if doc[cell] != 91 {
+            let name = string(&doc,cell)?;
+            record(&mut names,&mut counts,&name)?;
+            continue;
+        }
+        let parts = array_offsets(&doc,cell)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            let name = string(&doc,parts[j])?;
+            record(&mut names,&mut counts,&name)?;
+        }
+    }
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        let name = std::byte_pool::entry(&names,i)?;
+        std::json_members::add_unsigned(&mut members,&name,counts[i])?;
+    }
+    std::json_members::object(&members)
+}
+
+// Count the different values in one column, or in the lists it holds.
+pub fn distinct(rows: &[u8], column: usize, nested: bool) -> Option<u64> {
+    let doc = compact(&rows)?;
+    let items = array_offsets(&doc,0)?;
+    let mut values = std::byte_pool::pool();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let cell = std::json::item(&doc,items[i],column);
+        if !nested {
+            let value = std::json_value::encoded(&doc,cell)?;
+            std::byte_pool::intern(&mut values,&value)?;
+            continue;
+        }
+        let parts = array_offsets(&doc,cell)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            let value = std::json_value::encoded(&doc,parts[j])?;
+            std::byte_pool::intern(&mut values,&value)?;
+        }
+    }
+    Some(std::byte_pool::size(&values) as u64)
+}
+
+fn truth(doc: &[u8], pos: usize) -> Option<bool> {
+    if std::json::is_value(&doc,pos,b"true") || std::json::is_value(&doc,pos,b"1") { return Some(true); }
+    if std::json::is_value(&doc,pos,b"false") || std::json::is_value(&doc,pos,b"0") { return Some(false); }
+    None
+}
+
+// The verdict rows hold whether a program needs a gate and is available.
+pub fn verdicts(bits: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&bits)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut programs = 0u64;
+    let mut gated = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 4294967295 { return None; }
+        if std::json::count(&doc,rows[i])? != 2 { return None; }
+        let plain = truth(&doc,std::json::item(&doc,rows[i],0))?;
+        let valid = truth(&doc,std::json::item(&doc,rows[i],1))?;
+        if programs == u64::MAX || gated == u64::MAX { return None; }
+        if valid { programs += 1; }
+        if valid && !plain { gated += 1; }
+    }
+    let mut members: Vec<u8> = vec_new();
+    std::json_members::add_unsigned(&mut members,b"programs",programs)?;
+    std::json_members::add_unsigned(&mut members,b"gated",gated)?;
+    std::json_members::object(&members)
+}
+
+// Bind each checked target program to its execution parameters.
+pub fn bindings(targets: &[u8], signatures: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&targets)?;
+    let info = compact(&signatures)?;
+    let programs = index(&doc,0)?;
+    let table = index(&info,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..programs.keys.len() {
+        if i >= programs.keys.len() { return None; }
+        let a = programs.keys[i].start;
+        let b = programs.keys[i].end;
+        if a > b || b > programs.names.len() { return None; }
+        let found = get(&table,&programs.names[a..b])?;
+        let row = index(&info,found)?;
+        let parameters = get(&row,b"parameters")?;
+        let name = std::json_string::encode_ascii(&programs.names[a..b])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&name);
+        put(&mut out,b",");
+        put_json(&mut out,&info,parameters)?;
+        put(&mut out,b",");
+        put_json(&mut out,&doc,programs.keys[i].value)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Change one cell of the first argument request. The three numbers grow
+// by one. The formal name becomes one that no row uses.
+pub fn moved(formals: &[u8], cell: usize) -> Option<Vec<u8>> {
+    let doc = compact(&formals)?;
+    let at = std::json::item(&doc,std::json::item(&doc,0,0),cell);
+    if cell == 3 { return std::json_edit::replace_value(&doc,at,b"\"datasize\""); }
+    let n = unsigned(&doc,at)?;
+    if n == u64::MAX { return None; }
+    let mut text = writer();
+    number(&mut text,n+1);
+    let value = finish(text)?;
+    std::json_edit::replace_value(&doc,at,&value)
+}

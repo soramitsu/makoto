@@ -1,0 +1,181 @@
+use packet::accepted;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::little_endian::load64;
+use std::little_endian::store64;
+
+const BASE: u64 = 0x13ffa0000;
+const SLOT: usize = 0x60c00;
+const COUNTER: usize = 0x60cd0;
+const TLS: u64 = 0x410000000;
+const SP: u64 = 0x30ffff5b0;
+const LEDGER: u64 = 0x30ffff4e0;
+const CAPTURE: u64 = 0x320000000;
+const HEADER: u64 = 0x320002000;
+const OUTPUT: u64 = 0x330000fa0;
+const RETURN: u64 = 0x340000000;
+const PLATFORM: u64 = 0x12345678;
+const ROWS: u64 = 1000000;
+const LIMIT: u64 = 16000;
+const SPANS: usize = 13;
+const REPLY: usize = 800;
+
+fn column(j: usize) -> u64 {
+    let origins = [0x201f0bdc0u64,0x20285ee00,0x20385ee00,0x20485ee00,0x20585ee00,0x20685ee00,0x20785ee00,0x208f0bdc0];
+    if j < 8 { origins[j] } else { 0 }
+}
+
+// One batch of 256 rows and one row more.
+fn extent(j: usize) -> usize { if j == 0 || j == 7 { 257 } else { 2056 } }
+
+fn high(count: u64) -> bool { count >= 0x8000000000000000 }
+
+fn stopped(count: u64) -> u64 { if high(count) { BASE +% 0x445c0 } else { TLS } }
+
+fn sized(image: &[u8]) -> bool ensures result == (image.len() >= 396512 && image.len() <= 1048576)
+{ image.len() >= 396512 && image.len() <= 1048576 }
+
+// The linked image with its resolver slot bound and this counter value.
+fn loaded(image: &[u8], count: u64) -> Option<Vec<u8>> uses alloc {
+    if !sized(&image) { return None; }
+    let mut data = copy(&image)?;
+    let slot = store64(&mut data,SLOT,TLS);
+    let word = store64(&mut data,COUNTER,count);
+    if !slot || !word || data.len() != image.len() { return None; }
+    Some(data)
+}
+
+fn span(out: &mut Writer, at: u64, length: usize) uses alloc {
+    let pair = [at,length as u64];
+    words64_le(&mut out,&pair);
+}
+
+// The objects before the call: the image, the stack below the thunk, the
+// result, the capture, the column headers and the first rows of a column.
+// Afterwards the stack counts only by its cleared ledger.
+fn spans(out: &mut Writer, image: usize, after: bool) uses alloc {
+    span(&mut out,BASE,image);
+    if after { span(&mut out,LEDGER,96); } else { span(&mut out,SP-1456,1456); }
+    span(&mut out,OUTPUT,96);
+    span(&mut out,CAPTURE,8);
+    span(&mut out,HEADER,192);
+    for j in 0usize..8 { span(&mut out,column(j),extent(j)); }
+}
+
+fn contents(out: &mut Writer, after: bool) uses alloc {
+    let stale = [0xa5u8;1456];
+    let clear = [0u8;1456];
+    if after { put(&mut out,&clear[0..96]); } else { put(&mut out,&stale); }
+    put(&mut out,&stale[0..96]);
+    let capture = [HEADER];
+    words64_le(&mut out,&capture);
+    for j in 0usize..8 {
+        let row = [ROWS,column(j),ROWS];
+        words64_le(&mut out,&row);
+    }
+    for j in 0usize..8 {
+        // Only the kind of the first row is invalid.
+        let first = [if j == 0 { 255u8 } else { 0u8 }];
+        put(&mut out,&first);
+        let mut left = extent(j) -% 1;
+        for step in 0usize..4 {
+            let n = if left > 1456 { 1456usize } else { left };
+            put(&mut out,&clear[0..n]);
+            left = left-n;
+        }
+    }
+}
+
+pub fn request(image: &[u8], count: u64) -> Option<Vec<u8>> {
+    let data = loaded(&image,count)?;
+    let mut out = writer();
+    let head = [BASE +% 0x3628,stopped(count),LIMIT,SPANS as u64,SPANS as u64];
+    words64_le(&mut out,&head);
+    for r in 0usize..97 {
+        let mut value = 0u64;
+        if r == 0 { value = CAPTURE; }
+        if r == 8 { value = OUTPUT; }
+        if r == 18 { value = PLATFORM; }
+        if r == 30 { value = RETURN; }
+        if r == 31 { value = SP; }
+        let word = [value];
+        words64_le(&mut out,&word);
+    }
+    spans(&mut out,data.len(),false);
+    spans(&mut out,data.len(),true);
+    put(&mut out,&data);
+    contents(&mut out,false);
+    let text = finish(out)?;
+    if !sized(&image) || text.len() <= image.len() { return None; }
+    Some(text)
+}
+
+fn refused(text: &[u8]) -> Option<Vec<u8>> uses io ensures result == None {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Registers follow the three words of the reply header.
+fn register(reply: &[u8], r: usize) -> u64 { if r < 33 { load64(&reply,24+8*r) } else { 0 } }
+
+fn expected(image: &[u8], count: u64) -> Option<Vec<u8>> uses alloc {
+    let data = loaded(&image,count +% 1)?;
+    let mut out = writer();
+    put(&mut out,&data);
+    contents(&mut out,true);
+    finish(out)
+}
+
+fn follows(reply: &[u8], memory: &[u8]) -> bool {
+    if reply.len() < REPLY || reply.len()-REPLY < memory.len() { return false; }
+    for i in 0usize..memory.len() { if reply[REPLY+i] != memory[i] { return false; } }
+    true
+}
+
+fn handed(reply: &[u8], count: u64) -> bool {
+    let steps = load64(&reply,8);
+    let link = BASE +% if high(count) { 0x21934 } else { 0x214ec };
+    steps > 0 && steps < LIMIT && load64(&reply,16) == stopped(count) && register(&reply,18) == PLATFORM
+        && register(&reply,31) == SP-816 && register(&reply,30) == link
+}
+
+fn arguments(reply: &[u8], count: u64) -> bool {
+    if high(count) { return register(&reply,1) == BASE +% 0x5287d; }
+    register(&reply,0) == BASE +% 0x60c00 && register(&reply,8) == SP-576 && register(&reply,19) == 1
+        && register(&reply,23) == 0
+}
+
+fn row(count: u64, steps: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"initial\":");
+    number(&mut out,count);
+    put(&mut out,b",\"final\":");
+    number(&mut out,count +% 1);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,steps);
+    put(&mut out,b",\"base\":\"0x");
+    hexadecimal(&mut out,BASE,1);
+    put(&mut out,b"\",\"stop\":\"0x");
+    hexadecimal(&mut out,stopped(count),1);
+    put(&mut out,b"\"}\n");
+    let text = finish(out)?;
+    if text.len() == 0 { None } else { Some(text) }
+}
+
+pub fn judge(image: &[u8], count: u64, reply: &[u8]) -> Option<Vec<u8>> {
+    let memory = expected(&image,count)?;
+    if image.len() < 396512 || memory.len() < image.len() { return None; }
+    if !accepted(&reply,BASE +% 0x3628,LIMIT,memory.len()) { return None; }
+    if !handed(&reply,count) { return refused(b"wrong Sail assertion handoff"); }
+    if !follows(&reply,&memory) { return refused(b"wrong Sail refusal memory"); }
+    if !arguments(&reply,count) { return refused(b"wrong Sail assertion arguments"); }
+    let text = row(count,load64(&reply,8))?;
+    if text.len() == 0 || reply.len() <= image.len() { None } else { Some(text) }
+}

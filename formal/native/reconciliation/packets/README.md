@@ -8,9 +8,16 @@ groups. Each group runs its commands in order. The `after` field in
 before the remaining groups start. Inner completion needs the first two
 groups. Effect coverage needs all three preceding groups.
 
-The [host](../semantics_packet.py) authenticates files and reads ZIPs,
-runs the selected local checks, and compares the generated inventories
-with the recorded bytes. It builds this package in a temporary directory.
+The [driver](../semantics_packet.sh) authenticates each parent ZIP before
+unpacking it, runs the selected local checks, and compares the generated
+inventories with the recorded bytes. A recipe names a check without its
+extension. The driver runs the shell file of that name, or the Python file
+while no shell driver exists. It builds its readers in a temporary directory,
+unless `PACKETS`, `PACKET_RECORDS`, `SAIL_ARCHIVE` and `EFFECT_INDEX` name
+executables built from this checkout.
+The [record reader](../packet_records/README.md) checks the release and
+assurance records, and [inputs.json](inputs.json) pins the eleven folders
+from which the effect inventory is rebuilt.
 The packet supplies data. Its contents cannot select a program or change
 the parent pins. The initial effect projection uses the existing
 [independent inventory](../effect_index/src/main.mkt). The [later tables](src/coverage.mkt)
@@ -29,7 +36,7 @@ For a packet matching the current checkout, put a matched `kamotsu` and
 
 ```sh
 r=formal/native/reconciliation
-python3.12 -OBS "$r/semantics_packet.py" --stage concrete "$PACKET" --jobs 3
+sh "$r/semantics_packet.sh" --stage concrete "$PACKET" --jobs 3
 ```
 
 The stages `retry`, `operands`, `inner` and `effects` support one or two
@@ -44,7 +51,7 @@ S1, vector, terminal and retail launchers. Both retail checks use
 [the runner](../integrated_runner.sh), first with `--observations`
 and then in its default independent replay mode. The retry group selects barriers,
 flags, register accessors, the feature bank and feature trials with
-explicit modes of [the terminal driver](../terminal_boot.py).
+explicit modes of [the terminal driver](../terminal_boot.sh).
 The concrete group runs the [supplement](../concrete_supplement.sh)
 with the recorded replay and its own archive. The test compares all three generated CSVs, including a quoted
 multiline field. It also exercises source changes, malformed

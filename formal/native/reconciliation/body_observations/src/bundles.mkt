@@ -1,0 +1,354 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::hex::parse_u64;
+use std::json_edit::disjoint_union;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::string;
+
+fn refused(reason: &[u8], detail: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn line(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() > 1, None => true, }
+{
+    if text.len() == 0 { return None; }
+    concat(&text,b"\n")
+}
+
+fn canonical(doc: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() > 1, None => true, }
+{
+    let sorted = sorted_ascii(&doc)?;
+    line(&sorted)
+}
+
+fn pinned(data: &[u8], hash: &[u8]) -> bool uses alloc {
+    let found = std::sha256::hex(&data);
+    equal(&found,&hash)
+}
+
+// The value of one member of the object, or None if there is none.
+fn found(doc: &[u8], key: &[u8]) -> Option<usize> uses alloc {
+    let rows = member_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        if equal(&name,&key) { return Some(rows[i].value); }
+    }
+    None
+}
+
+fn word(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn word_end(text: &[u8], pos: usize) -> usize
+    ensures result >= pos
+{
+    let mut at = pos;
+    while at < text.len() && word(text[at])
+        invariant pos <= at
+        decreases text.len()-at
+    {
+        at = at+1;
+    }
+    at
+}
+
+fn has(text: &[u8], pos: usize, part: &[u8]) -> bool {
+    if pos > text.len() || part.len() > text.len()-pos { return false; }
+    equal(&text[pos..pos+part.len()],&part)
+}
+
+// Addresses and words in the list of HiddenRegisters.sites.
+pub fn sites(files: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&files)?;
+    let at = found(&doc,b"HiddenRegisters")?;
+    let text = string(&doc,at)?;
+    let mut pos = find(&text,b"def sites :",0);
+    if pos >= text.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut some = false;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let start = find(&text,b"(0x",pos);
+        if start >= text.len() || start < pos || text.len()-start < 3 { break; }
+        let first = start+3;
+        let middle = word_end(&text,first);
+        if middle > first && middle < text.len() && has(&text,middle,b", 0x") && text.len()-middle >= 4 {
+            let second = middle+4;
+            let end = word_end(&text,second);
+            if end > second && end < text.len() && text[end] == 41 {
+                let pc = parse_u64(&text[first..middle])?;
+                let instruction = parse_u64(&text[second..end])?;
+                if some { put(&mut out,b","); }
+                some = true;
+                put(&mut out,b"[");
+                number(&mut out,pc);
+                put(&mut out,b",");
+                number(&mut out,instruction);
+                put(&mut out,b"]");
+            }
+        }
+        pos = first;
+    }
+    put(&mut out,b"]");
+    let list = finish(out)?;
+    line(&list)
+}
+
+// The trajectory rejects Reserved at classification. The other generated
+// tables are the ones that its bundle contains.
+pub fn tables(found_: &[u8], files: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&found_)?;
+    let base = compact(&files)?;
+    let top = array_offsets(&doc,0)?;
+    if top.len() != 3 { return None; }
+    let rows = member_offsets(&doc,top[0])?;
+    let mut reserved = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        if equal(&key,b"SailReserved") { reserved = true; continue; }
+        let text = string(&doc,rows[i].value)?;
+        let mut same = false;
+        match found(&base,&key) {
+            Some(at) => {
+                let other = string(&base,at)?;
+                same = equal(&text,&other);
+            },
+            None => {},
+        }
+        if !same { refused(b"trajectory uses different table ",&key)?; }
+    }
+    if !reserved { return None; }
+    line(b"true")
+}
+
+fn proofs() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"BodyPrimitives\",\"BodyPlan\",\"BodySites\",\"BodyTrajectory\"]")
+}
+
+fn carries() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"CarryBody\",\"CarryBodyProof\",\"CarryBodySail\",\"CarryBodyCells\",\"CarryBodyC\",\"CarryBodyChecked\",\"CarryBodySites\"]")
+}
+
+fn conditions() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"EffectLemmas\",\"EffectLogic\",\"EffectTrajectory\",\"ConditionCode\",\"ConditionProof\",\"ConditionSites\",\"ConditionTrajectory\",\"ConditionPrefix\",\"ConditionCensus\",\"ConditionBranches\",\"ConditionTransfers\",\"ConditionCoverage\"]")
+}
+
+fn local(root: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    std::lean_sources::selected(&root,&names,1048576)
+}
+
+// The generated programs and the carry proof with the checked-out proofs.
+pub fn sources(root: &[u8], rendered: &[u8], carry: &[u8]) -> Option<Vec<u8>> {
+    let first = compact(&rendered)?;
+    let second = compact(&carry)?;
+    let names = proofs()?;
+    let own = local(&root,&names)?;
+    let both = disjoint_union(&first,&second)?;
+    let all = disjoint_union(&both,&own)?;
+    canonical(&all)
+}
+
+pub fn effect_sources(root: &[u8], modules: &[u8], observed: &[u8]) -> Option<Vec<u8>> {
+    let first = compact(&modules)?;
+    let names = conditions()?;
+    let own = local(&root,&names)?;
+    let both = disjoint_union(&own,&first)?;
+    let mut out = writer();
+    put(&mut out,b"{\"ConditionObserved\":");
+    let text = std::json_string::encode_ascii(&observed)?;
+    put(&mut out,&text);
+    put(&mut out,b"}");
+    let last = finish(out)?;
+    let all = disjoint_union(&both,&last)?;
+    canonical(&all)
+}
+
+// Compare the checked-out proofs with the ones in the bundle.
+fn unchanged(root: &[u8], names: &[u8], files: &[u8], reason: &[u8]) -> Option<()> uses alloc,fs,io {
+    let own = local(&root,&names)?;
+    let rows = member_offsets(&own,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&own,rows[i].key)?;
+        let text = string(&own,rows[i].value)?;
+        let at = found(&files,&key)?;
+        let other = string(&files,at)?;
+        if !equal(&text,&other) { refused(&reason,&key)?; }
+    }
+    Some(())
+}
+
+fn joined(base: &[u8], files: &[u8], reason: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let first = compact(&base)?;
+    let rows = member_offsets(&files,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&files,rows[i].key)?;
+        match found(&first,&key) { Some(_) => { refused(&reason,b"")?; }, None => {}, }
+    }
+    disjoint_union(&first,&files)
+}
+
+pub fn with_bodies(root: &[u8], base: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let good = pinned(&raw,b"03a122631f4273a3f264a54cc119448675d3a88a915f05695dab22e4e3425be8");
+    if !good { refused(b"different body sources",b"")?; }
+    let files = compact(&raw)?;
+    let first = proofs()?;
+    let second = carries()?;
+    unchanged(&root,&first,&files,b"local body changed ")?;
+    unchanged(&root,&second,&files,b"local body changed ")?;
+    let all = joined(&base,&files,b"shadowed module")?;
+    line(&all)
+}
+
+pub fn with_effects(root: &[u8], base: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let good = pinned(&raw,b"701ab39c8482027a906ba924a10b802cd64479387a1b6b704928a9b05d53648f");
+    if !good { refused(b"different effect proofs",b"")?; }
+    let files = compact(&raw)?;
+    let names = conditions()?;
+    unchanged(&root,&names,&files,b"local effect proof changed ")?;
+    let all = joined(&base,&files,b"shadowed body proof")?;
+    line(&all)
+}
+
+// The closure of a root names existing modules once. It covers every
+// module if the counts agree.
+pub fn complete(files: &[u8], names: &[u8], reason: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&files)?;
+    let list = compact(&names)?;
+    let all = member_offsets(&doc,0)?;
+    let reached = array_offsets(&list,0)?;
+    if all.len() != reached.len() { refused(&reason,b"")?; }
+    let mut out = writer();
+    number(&mut out,all.len() as u64);
+    let text = finish(out)?;
+    line(&text)
+}
+
+// Reports of the modules in the base bundle, for the trajectory checker.
+pub fn base_reports(reports: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&reports)?;
+    let files = compact(&base)?;
+    let rows = member_offsets(&files,0)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let name = string(&files,rows[i].key)?;
+        let at = found(&doc,&name)?;
+        let key = encoded(&files,rows[i].key)?;
+        let text = encoded(&doc,at)?;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&text);
+    }
+    put(&mut out,b"}");
+    let all = finish(out)?;
+    canonical(&all)
+}
+
+fn effect(key: &[u8]) -> bool {
+    starts_with(&key,b"Effect") || starts_with(&key,b"Condition")
+}
+
+// The reports of the effect proofs, or of the other proofs outside base.
+fn chosen(doc: &[u8], files: &[u8], effects: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&doc,0)?;
+    let mut out = writer();
+    let mut some = false;
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let mut wanted = effect(&name);
+        if !effects {
+            let base = found(&files,&name);
+            wanted = !wanted && base == None;
+        }
+        if wanted {
+            if some { put(&mut out,b","); }
+            some = true;
+            let key = encoded(&doc,rows[i].key)?;
+            let text = encoded(&doc,rows[i].value)?;
+            put(&mut out,&key);
+            put(&mut out,b":");
+            put(&mut out,&text);
+        }
+    }
+    put(&mut out,b"}");
+    let all = finish(out)?;
+    canonical(&all)
+}
+
+fn stated(doc: &[u8], module: &[u8], theorem: &[u8]) -> Option<bool> uses alloc {
+    let at = found(&doc,&module)?;
+    let text = string(&doc,at)?;
+    let wanted = std::template::render_one(b"'NiuePay.@0@' depends on axioms: [propext, Classical.choice, Quot.sound]",
+                                           &theorem)?;
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let mut end = find(&text,b"\n",pos);
+        if end > text.len() || end < pos { end = text.len(); }
+        if equal(&text[pos..end],&wanted) { return Some(true); }
+        if end >= text.len() { break; }
+        pos = end+1;
+    }
+    Some(false)
+}
+
+fn required(doc: &[u8], module: &[u8], theorem: &[u8], reason: &[u8]) -> Option<()> uses alloc,io {
+    let good = stated(&doc,&module,&theorem)?;
+    if !good { refused(&reason,&theorem)?; }
+    Some(())
+}
+
+pub fn conclusions(reports: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&reports)?;
+    let files = compact(&base)?;
+    let first = chosen(&doc,&files,true)?;
+    let good = pinned(&first,b"a4862dbe1e48ec678d023aaffbb58c0e43c061333297707984b28bb502543d85");
+    if !good { refused(b"different effect reports",b"")?; }
+    required(&doc,b"EffectTrajectory",b"Effects.everyStep",b"missing effect conclusion ")?;
+    required(&doc,b"ConditionBranches",b"BranchCalls.sites",b"missing conclusion ")?;
+    required(&doc,b"ConditionTransfers",b"Transfers.everyStep",b"missing conclusion ")?;
+    required(&doc,b"ConditionPrefix",b"Prefix.arbitrary",b"missing conclusion ")?;
+    required(&doc,b"ConditionCoverage",b"Prefix.covered",b"missing conclusion ")?;
+    required(&doc,b"ConditionCoverage",b"Prefix.last",b"missing conclusion ")?;
+    required(&doc,b"ConditionTrajectory",b"Condition.retail",b"missing condition theorem ")?;
+    required(&doc,b"ConditionTrajectory",b"Condition.everyStep",b"missing condition theorem ")?;
+    let second = chosen(&doc,&files,false)?;
+    let same = pinned(&second,b"094171e9e7ce1f40b28a3f862be552dff79ba2c82acd512c26ed69a695fb5f73");
+    if !same { refused(b"different body reports",b"")?; }
+    required(&doc,b"BodySites",b"Body.faithful",b"missing theorem ")?;
+    required(&doc,b"BodySites",b"Body.verifiedEq",b"missing theorem ")?;
+    required(&doc,b"BodyTrajectory",b"Body.retail",b"missing theorem ")?;
+    required(&doc,b"BodyTrajectory",b"Body.everyStep",b"missing theorem ")?;
+    line(b"true")
+}

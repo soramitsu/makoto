@@ -77,6 +77,27 @@ fn check_fields(record: &[u8], expected: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
+// A retired script may be missing from the checkout. A copy that is still
+// there must be its last reviewed version. The current list of the group
+// pins the native files that replaced it.
+fn retired(local: &[u8], scripts: &[u8]) -> Option<()> uses alloc,fs {
+    let rows = member_offsets(&scripts,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&scripts,rows[i].key)?;
+        let pin = string(&scripts,rows[i].value)?;
+        let file = path(&local,&name)?;
+        match std::file_snapshot::read(&file,16777216) {
+            Ok(text) => {
+                let digest = hex(&text);
+                if !equal(&digest,&pin) { return None; }
+            },
+            Err(e) => { if e != -2 { return None; } },
+        }
+    }
+    Some(())
+}
+
 // Authenticate both generations. Check for extra source names as well as
 // changed files so an unreviewed module cannot enter a replacement package.
 fn readers(archive: &[u8], local: &[u8], files: &[u8], plan: &[u8], kind: &[u8])
@@ -85,6 +106,8 @@ fn readers(archive: &[u8], local: &[u8], files: &[u8], plan: &[u8], kind: &[u8])
     let group = field(&plan,&kind)?;
     let prior = field(&group,b"archived")?;
     let current = field(&group,b"current")?;
+    let gone = field(&group,b"retired")?;
+    retired(&local,&gone)?;
     check_fields(&files,&prior)?;
     if !verify(&archive,&prior,true,16777216) || !verify(&local,&current,false,16777216) {
         return None;
@@ -124,6 +147,9 @@ fn unchanged(local: &[u8], files: &[u8], plan: &[u8], scripts: &[u8], audit: boo
     let group = field(&plan,&kind)?;
     let replaced = field(&group,b"archived")?;
     let current = field(&group,b"current")?;
+    let gone = field(&group,b"retired")?;
+    let steps = field(&plan,b"steps")?;
+    let parsers = field(&steps,b"archived")?;
     let known = index(&files,0)?;
     let list = array_offsets(&scripts,0)?;
     let mut pins: Vec<u8> = vec_new();
@@ -133,7 +159,8 @@ fn unchanged(local: &[u8], files: &[u8], plan: &[u8], scripts: &[u8], audit: boo
         let reader = !audit || ends_with(&name,b".py") || ends_with(&name,b".c") ||
                      equal(&name,b"ThumbWidth.lean");
         if reader && !equal(&name,b"top_control.py") && !contains(&original,&name) &&
-           !contains(&replaced,&name) && !contains(&current,&name) {
+           !contains(&replaced,&name) && !contains(&current,&name) &&
+           !contains(&gone,&name) && !contains(&parsers,&name) {
             let known_name_at = get(&known,&name)?;
             let pin = string(&files,known_name_at)?;
             add(&mut pins,&name,&pin,true)?;
@@ -148,7 +175,7 @@ fn identities(mode: &[u8], archive: &[u8]) -> Option<()> uses alloc,fs,env {
     let local = path_argument(3)?;
     let raw = read_argument(4,65536)?;
     let sha = hex(&raw);
-    if !equal(&sha,b"34fdd6c93effe099d0213719be8210dab421052b177eeeedde564d7f52c10af2") {
+    if !equal(&sha,b"a84a6ed86427718a90871208eed51b1abfb808c1052d105ed43454f993d95215") {
         return None;
     }
     let plan = sorted_ascii(&raw)?;
@@ -156,6 +183,10 @@ fn identities(mode: &[u8], archive: &[u8]) -> Option<()> uses alloc,fs,env {
     let files = sorted_ascii(&saved)?;
     if equal(&mode,b"class-readers") {
         return readers(&archive,&local,&files,&plan,b"classifiers");
+    }
+    readers(&archive,&local,&files,&plan,b"steps")?;
+    if equal(&mode,b"variant-readers") {
+        return readers(&archive,&local,&files,&plan,b"variant");
     }
     if equal(&mode,b"dispatch") {
         return readers(&archive,&local,&files,&plan,b"dispatch");
@@ -179,10 +210,9 @@ fn prepared(archive: &[u8], local: &[u8]) -> Option<()> uses alloc,fs {
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         let name = copy(&entries[i])?;
-        // wrapper_depth authenticates the staged drivers, both
-        // native readers and their archived predecessors.
-        if !equal(&name,b"top_control.py") && !equal(&name,b"top_depth.json") &&
-           !equal(&name,b"top_variant.py") && !equal(&name,b"top_probes.mkt") &&
+        // wrapper_depth authenticates both staged native readers and
+        // their archived predecessors.
+        if !equal(&name,b"top_depth.json") && !equal(&name,b"top_probes.mkt") &&
            !equal(&name,b"top_probes.toml") && !equal(&name,b"top_probes.json") &&
            !equal(&name,b"wrapper_repair.mkt") && !equal(&name,b"wrapper_repair.toml") &&
            !equal(&name,b"wrapper_repair.json") && !equal(&name,b"wrapper_repair.lean.in") {
@@ -474,8 +504,8 @@ fn run() -> Option<()> uses alloc,env,fs {
         let local = path_argument(3)?;
         return prepared(&archive,&local);
     }
-    if equal(&mode,b"dispatch") || equal(&mode,b"audit") ||
-       equal(&mode,b"readers") || equal(&mode,b"class-readers") {
+    if equal(&mode,b"dispatch") || equal(&mode,b"audit") || equal(&mode,b"readers") ||
+       equal(&mode,b"class-readers") || equal(&mode,b"variant-readers") {
         return identities(&mode,&archive);
     }
     let saved = read_argument(3,4194304)?;

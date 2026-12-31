@@ -1,6 +1,6 @@
 # ARM wrapper correspondence after compiler repair
 
-The wrapper check in [top_variant.py](top_variant.py) reads an emission built with [the Sail 0.19 compiler patch](sail-runtime-reads.patch). The Arm model source stays at the same revision as the [original wrapper comparison](top-control.md). This receipt is independent of the earlier C edits. The historical wrapper proof supplies a reference for an additional equality check.
+The wrapper check in [top_variant.sh](top_variant.sh) reads an emission built with [the Sail 0.19 compiler patch](sail-runtime-reads.patch). The Arm model source stays at the same revision as the [original wrapper comparison](top-control.md). This receipt is independent of the earlier C edits. The historical wrapper proof supplies a reference for an additional equality check.
 
 The completed qualification indexed 15,387 definitions in 162,077,784 bytes and checked 85 integer and bit-vector scratch bindings in the selected definitions. All 121 proof dependency checks and all 12 leanchecker runs passed.
 
@@ -26,7 +26,7 @@ In the emitted instruction wrapper, a nonmatching exception now exits through th
 
 Within NiuePay.TopControl, patched_source proves that the new C trees equal the exposed source trees. Exposing the source splits out its two PC choices and drops its identity marker for unmatched propagation. The earlier eval_expose theorem proves this transformation preserves evaluation. The patched_unrestricted theorem yields equality of both executions for every external handler and depth, including thrown errors and termination. The checked guard used for the original emission is absent from this statement. The patched_corrected theorem separately compares with the manual wrapper repair.
 
-The patched_dispatch theorem composes the result with a pointwise decoder equality for all ISA names, words and SEE values, given common body and other-call handlers. The patched_step theorem gives a seven-level step bound when the external handler terminates. The theorem concerns the open wrapper programs. The remaining callees, compiler runtime contracts, Python readers and C implementations remain trust boundaries. The theorem does not establish whole-machine equivalence.
+The patched_dispatch theorem composes the result with a pointwise decoder equality for all ISA names, words and SEE values, given common body and other-call handlers. The patched_step theorem gives a seven-level step bound when the external handler terminates. The theorem concerns the open wrapper programs. The remaining callees, compiler runtime contracts, source readers and C implementations remain trust boundaries. The theorem does not establish whole-machine equivalence.
 
 ## Native controls
 
@@ -45,7 +45,7 @@ and the five edits that change a definition.
 Use the complete regenerated C emission, the matching Arm source tree, the authenticated 0.19 library, the previous final-corrected proof folder, the GNU GMP library prefix and Lean 4.30.0's executable directory. Each output directory must be new. Run from formal/native/reconciliation or the unpacked variant receipt. The receipt itself can serve as the reference because it includes all five pinned reference modules.
 
 ~~~bash
-python3 -OBS top_variant.py --arm "$arm" --model "$fixed" --runtime "$lib" \
+sh top_variant.sh --arm "$arm" --model "$fixed" --runtime "$lib" \
   --reference "$reference" --gmp "$gmp" --lean-bin "$lean_bin" \
   --output "$work/variant"
 ~~~
@@ -55,14 +55,16 @@ The checker reconstructs both programs from source, runs the native controls, co
 For an archive-only comparison, set packet to the unpacked original Sail qualification, fixed to the separate compiler output and receipt to the variant directory. Run from formal/native/reconciliation.
 The reader checks the archived depth driver and the current depth declarations
 against separate SHA-256 pins. It compares their module and theorem lists
-as data, without running the archived driver. It also authenticates
+as data, without running the archived driver. It also requires the pinned
+bytes of `top_variant.sh`, of its two shell hosts and of every file of the
+step reader in this checkout. It authenticates
 the original classifier script and verifies the current launcher,
 package and input adapter against separate hashes. All other prepared
 inputs still require identical bytes.
 
 ~~~bash
 sh wrapper_records/test.sh --class-archive "$receipt"
-python3 -OBS dispatch_archive.py "$packet" --variant "$receipt" --model "$fixed"
+sh dispatch_archive.sh "$packet" --variant "$receipt" --model "$fixed"
 ~~~
 
 The [Makoto archive checker](wrapper_records/README.md) checks the file digests, extracted trees, arithmetic, classifier tables, callback instrumentation and positive and negative claims. Kamotsu builds the readers locally. Replay does not compile or run the archived model or invoke Lean.
@@ -76,8 +78,8 @@ There are 33 handlers with zero decoded fields. Each accepts a Sail unit and an 
 The file formals.json maps the generated target symbol to ordered triples of source name, generated formal name and bit width. The vector is empty for the unit case. The companion bindings.json records the group, SEE tag, source file, source declaration name, C argument names, low-bit offsets, widths and any unit placeholder. These records establish signature and argument alignment. The handler implementation remains a separate proof obligation.
 
 ~~~bash
-python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --out "$work/formals"
-python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --archive "$work/formals"
+sh dispatch_audit.sh --signatures --packet "$packet" --model "$fixed" --out "$work/formals"
+sh dispatch_audit.sh --signatures --packet "$packet" --model "$fixed" --archive "$work/formals"
 ~~~
 
 Both commands re-read the model and run 22 negative controls, including equal-width permutations. The archived formal vectors have SHA-256 `abd527e3a207b3ec5f12d48bada309f4259748971247875646b60fc309156c7d`.

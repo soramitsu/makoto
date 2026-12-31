@@ -1,0 +1,182 @@
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+fn figure(note: &mut Vec<u8>, text: &[u8], n: usize) uses alloc {
+    let ok = append(&mut note,&text);
+    let line = std::decimal::digits(n as u64);
+    match line {
+        Some(digits) => { let ok = append(&mut note,&digits); },
+        None => { let ok = append(&mut note,b"?"); },
+    }
+}
+
+fn listed(plan: &[u8], label: &[u8]) -> Option<bool> uses alloc {
+    let names = array_offsets(&plan,field(&plan,0,b"insensitive"))?;
+    let mut found = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        if equal(&name,&label) { found = true; }
+    }
+    Some(found)
+}
+
+fn detected(doc: &[u8], row: usize, key: &[u8]) -> Option<bool> {
+    boolean(&doc,field(&doc,field(&doc,row,&key),b"detected"))
+}
+
+fn part(plan: &[u8], set: &[u8], basis: &[u8], doc: &[u8], row: usize, label: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+{
+    let counts = field(&doc,row,b"update_fbits");
+    let processes = unsigned(&doc,field(&doc,counts,b"processes"))?;
+    let clears = unsigned(&doc,field(&doc,counts,b"clears a set bit"))?;
+    let differ = unsigned(&doc,field(&doc,counts,b"bodies differ"))?;
+    let calls = unsigned(&doc,field(&doc,counts,b"calls"))?;
+    if processes == 0 || clears != 0 || differ != 0 {
+        say(&mut note,b"call on which the two bodies differ ",&set);
+        return None;
+    }
+    // A set that calls the helper and accepts both wrong bodies says
+    // nothing about it.
+    let broken = detected(&doc,row,b"broken")?;
+    let again = field(&doc,row,b"inverted") < doc.len();
+    let inverted = if again { detected(&doc,row,b"inverted")? } else { false };
+    let sensitive = broken || inverted;
+    let excused = listed(&plan,&label)?;
+    if sensitive == excused {
+        say(&mut note,b"wrong body ",&label);
+        return None;
+    }
+    if (calls > 0) != (again || broken) {
+        say(&mut note,b"wrong body runs ",&set);
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"inputs",&doc,field(&doc,row,b"inputs"))?;
+    add_value(&mut out,b"cases",&doc,field(&doc,row,b"cases"))?;
+    add(&mut out,b"comparison",b"equal",true)?;
+    add(&mut out,b"basis",&basis,true)?;
+    add_unsigned(&mut out,b"calls",calls)?;
+    add_unsigned(&mut out,b"bodiesDiffer",differ)?;
+    add_unsigned(&mut out,b"clearsSetBit",clears)?;
+    add_unsigned(&mut out,b"processes",processes)?;
+    if sensitive { add(&mut out,b"sensitive",b"true",false)?; }
+    else { add(&mut out,b"sensitive",b"false",false)?; }
+    object(&out)
+}
+
+pub fn settled(plan: &[u8], set: usize, raw: &[u8], out: &mut Vec<u8>, note: &mut Vec<u8>) -> Option<()> {
+    if set >= plan.len() || raw.len() == 0 { return None; }
+    let entry = array_offsets(&plan,set)?;
+    if entry.len() != 3 { return None; }
+    let name = string(&plan,entry[0])?;
+    let pin = string(&plan,entry[1])?;
+    let basis = string(&plan,entry[2])?;
+    let digest = std::sha256::hex(&raw);
+    if !equal(&digest,&pin) {
+        say(&mut note,b"different result ",&name);
+        return None;
+    }
+    let doc = sorted_ascii(&raw)?;
+    let parts = member_offsets(&doc,0)?;
+    let head = concat(&name,b" ")?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let title = string(&doc,parts[i].key)?;
+        let label = concat(&head,&title)?;
+        let row = part(&plan,&name,&basis,&doc,parts[i].value,&label,&mut note)?;
+        add(&mut out,&label,&row,false)?;
+    }
+    Some(())
+}
+
+pub fn counters(page: &[u8]) -> Option<Vec<u8>> {
+    if page.len() < 64 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add_unsigned(&mut out,b"calls",load64(&page,0))?;
+    add_unsigned(&mut out,b"clears a set bit",load64(&page,8))?;
+    add_unsigned(&mut out,b"bodies differ",load64(&page,16))?;
+    add_unsigned(&mut out,b"nonzero operand",load64(&page,24))?;
+    add_unsigned(&mut out,b"nonzero position",load64(&page,32))?;
+    add_unsigned(&mut out,b"bit above one",load64(&page,40))?;
+    add_unsigned(&mut out,b"position above 63",load64(&page,48))?;
+    add_unsigned(&mut out,b"processes",load64(&page,56))?;
+    object(&out)
+}
+
+pub fn same(label: &[u8], recorded: &[u8], observed: &[u8], note: &mut Vec<u8>) -> bool {
+    if equal(&recorded,&observed) { return true; }
+    let mut at = 0usize;
+    while at < recorded.len() && at < observed.len() && recorded[at] == observed[at]
+        decreases recorded.len()-at
+    {
+        at += 1;
+    }
+    say(&mut note,&label,b" differs from the record");
+    figure(&mut note,b" at byte ",at);
+    figure(&mut note,b" of ",recorded.len());
+    figure(&mut note,b" (",observed.len());
+    say(&mut note,b" observed)",b"");
+    false
+}
+
+fn hexadecimal(n: u8) -> u8 {
+    let low = n & 15;
+    if low < 10 { low+48 } else { low+87 }
+}
+
+fn one(out: &mut Vec<u8>, c: u8, mark: u8) -> bool uses alloc {
+    if c == 92 || c == mark { let pair = [92u8,c]; return append(&mut out,&pair); }
+    if c == 9 { return append(&mut out,b"\\t"); }
+    if c == 10 { return append(&mut out,b"\\n"); }
+    if c == 13 { return append(&mut out,b"\\r"); }
+    if c < 32 || c > 126 {
+        let code = [92u8,120,hexadecimal(c/16),hexadecimal(c%16)];
+        return append(&mut out,&code);
+    }
+    let plain = [c];
+    append(&mut out,&plain)
+}
+
+pub fn literal(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let end = if data.len() < limit { data.len() } else { limit };
+    let mut single = false;
+    let mut double = false;
+    for i in 0usize..end {
+        if i >= data.len() { return None; }
+        if data[i] == 39 { single = true; }
+        if data[i] == 34 { double = true; }
+    }
+    let mark = if single && !double { 34u8 } else { 39u8 };
+    let start = [98u8,mark];
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out,&start);
+    for i in 0usize..end {
+        if !ok || i >= data.len() { return None; }
+        ok = one(&mut out,data[i],mark);
+    }
+    if !ok { return None; }
+    let last = [mark];
+    let done = append(&mut out,&last);
+    if !done || out.len() < 3 { return None; }
+    Some(out)
+}

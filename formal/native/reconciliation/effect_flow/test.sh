@@ -1,6 +1,6 @@
 #!/bin/sh
 # Digests from the independent graph projector and Lean writer.
-# The pinned ARM input packet is exercised separately by effect_graph.py.
+# The pinned ARM input packet is exercised separately by effect_graph.sh.
 set -eu
 KAMOTSU=${KAMOTSU:-kamotsu}
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)

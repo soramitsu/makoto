@@ -1,0 +1,183 @@
+// Compare and collect values from two validated compact documents. A
+// missing value never compares equal and is never written.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_pointer::resolve;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+
+pub fn expect(label: &[u8], actual: &[u8], expected: &[u8]) -> Option<()> {
+    if actual.len() == 0 || !equal(&actual,&expected) {
+        eprint_bytes(b"reconciliation ");
+        eprint_bytes(&label);
+        eprint_bytes(b" changed\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn at(doc: &[u8], pointer: &[u8]) -> usize {
+    match resolve(&doc,0,&pointer) { Some(pos) => pos, None => doc.len(), }
+}
+
+pub fn get(doc: &[u8], pointer: &[u8]) -> Option<u64> {
+    let pos = at(&doc,&pointer);
+    unsigned(&doc,pos)
+}
+
+pub fn length(doc: &[u8], pointer: &[u8]) -> Option<u64> {
+    let pos = at(&doc,&pointer);
+    size(&doc,pos)
+}
+
+pub fn list(doc: &[u8], pointers: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mut items: Vec<u8> = vec_new();
+    let mut first = 0usize;
+    for i in 0usize..pointers.len() {
+        if pointers[i] != 32 && i+1 != pointers.len() { continue; }
+        let last = if pointers[i] == 32 { i } else { i+1 };
+        if first >= last || last > pointers.len() { return None; }
+        let at = resolve(&doc,0,&pointers[first..last])?;
+        std::json_array::add_value(&mut items,&doc,at)?;
+        first = i+1;
+    }
+    std::json_array::array(&items)
+}
+
+pub fn collect(out: &mut Vec<u8>, doc: &[u8], fields: &[u8]) -> Option<()> {
+    if doc.len() == 0 { return None; }
+    let before = out.len();
+    let mut first = 0usize;
+    for i in 0usize..fields.len()
+        invariant out.len() >= before
+    {
+        if fields[i] != 32 && i+1 != fields.len() { continue; }
+        let last = if fields[i] == 32 { i } else { i+1 };
+        if first >= last || last > fields.len() { return None; }
+        let split = find(&fields[first..last],b"=",0);
+        if split >= last-first { return None; }
+        let middle = first+split;
+        if middle >= last { return None; }
+        let at = resolve(&doc,0,&fields[middle+1..last])?;
+        add_value(&mut out,&fields[first..middle],&doc,at)?;
+        first = i+1;
+    }
+    Some(())
+}
+
+pub fn size(doc: &[u8], pos: usize) -> Option<u64> {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 123 {
+        let rows = member_offsets(&doc,pos)?;
+        return Some(rows.len() as u64);
+    }
+    let rows = array_offsets(&doc,pos)?;
+    Some(rows.len() as u64)
+}
+
+pub fn sum(doc: &[u8], pos: usize) -> Option<u64> {
+    let rows = array_offsets(&doc,pos)?;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,rows[i])?;
+        if n > u64::MAX-total { return None; }
+        total += n;
+    }
+    Some(total)
+}
+
+pub fn values(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    if doc[pos] != 123 { return std::json_value::encoded(&doc,pos); }
+    let rows = member_offsets(&doc,pos)?;
+    let mut items: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        std::json_array::add_value(&mut items,&doc,rows[i].value)?;
+    }
+    std::json_array::array(&items)
+}
+
+pub fn count(out: &mut Vec<u8>, name: &[u8], n: Option<u64>) -> Option<()> {
+    let value = n?;
+    let text = std::decimal::digits(value)?;
+    add(&mut out,&name,&text,false)
+}
+
+pub fn flag(out: &mut Vec<u8>, name: &[u8], yes: bool) -> Option<()> {
+    if yes { return add(&mut out,&name,b"true",false); }
+    add(&mut out,&name,b"false",false)
+}
+
+pub fn pretty(doc: &[u8]) -> Option<Vec<u8>> {
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&text,b"\n")
+}
+
+pub fn overlay(base: &[u8], members: &[u8]) -> Option<Vec<u8>> {
+    if members.len() == 0 { return copy(&base); }
+    let patch = std::json_members::object(&members)?;
+    std::json_edit::overlay(&base,&patch)
+}
+
+pub fn question(mode: &[u8], doc: &[u8], pointer: &[u8]) -> Option<Vec<u8>> {
+    let pos = if equal(&pointer,b".") { 0usize } else { at(&doc,&pointer) };
+    if equal(&mode,b"select") { return std::json_value::encoded(&doc,pos); }
+    if equal(&mode,b"text") { return std::json_value::string(&doc,pos); }
+    if equal(&mode,b"size") {
+        let n = size(&doc,pos)?;
+        return std::decimal::digits(n);
+    }
+    if equal(&mode,b"sum") {
+        let row = values(&doc,pos)?;
+        let n = sum(&row,0)?;
+        return std::decimal::digits(n);
+    }
+    let rows = member_offsets(&doc,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = std::json_value::string(&doc,rows[i].key)?;
+        let added = std::bytes::append(&mut out,&name);
+        if !added { return None; }
+        let ended = std::bytes::append(&mut out,b"\n");
+        if !ended { return None; }
+    }
+    Some(out)
+}
+
+pub fn labels(base: &[u8], lines: &[u8]) -> Option<Vec<u8>> {
+    let mut items: Vec<u8> = vec_new();
+    let rows = array_offsets(&base,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        std::json_array::add_value(&mut items,&base,rows[i])?;
+    }
+    let mut first = 0usize;
+    for i in 0usize..lines.len() {
+        if lines[i] != 10 { continue; }
+        if first > i { return None; }
+        std::json_array::add(&mut items,&lines[first..i],true)?;
+        first = i+1;
+    }
+    if first != lines.len() { return None; }
+    std::json_array::array(&items)
+}
+
+pub fn damaged(data: &[u8], flip: bool) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let mut out = copy(&data[0..data.len()-1])?;
+    if flip {
+        let last = [data[data.len()-1] ^ 1];
+        let added = std::bytes::append(&mut out,&last);
+        if !added { return None; }
+    }
+    Some(out)
+}

@@ -87,10 +87,10 @@ elif [ "$1" = literals ] || [ "$1" = closed ]; then
     else
         mode=units
         cp "$5" "$work/available"
-        "${PYTHON:-python3}" -IB "$native/core_closed.py" --effect-catalog >"$work/tests"
+        bash "$native/core_closed.sh" catalog >"$work/tests"
         "$checker" units "$work/tests" >"$work/names"
     fi
-    "${PYTHON:-python3}" -IB "$native/core_closed.py" --observe-effects "$mode" \
+    bash "$native/core_closed.sh" "$mode" \
         "$work/image" "$work/core" "$work/names" "$work/available" "$work/proofs" "$work/observed" >&2
     if [ "$mode" = literals ]; then
         {

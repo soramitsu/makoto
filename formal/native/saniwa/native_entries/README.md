@@ -15,7 +15,7 @@ The native image reader supplies the text section, symbol and export
 tables and the checked ranges for each retained Core ID. Makoto projects
 the [entry profile](../entries.json) onto those ranges and derives the
 closed Unit signatures, entry body and byte offsets. The independent
-[Core and ARM interpreters](../../core_verify.py) lift only the requested
+[Core and ARM interpreters](../../core_verify.sh) lift only the requested
 scalar, width or CRC entries. Makoto rejects missing, extra and reordered
 IDs before the [goal emitter](../../portable_goals/README.md) substitutes
 the terms into its Lean templates.

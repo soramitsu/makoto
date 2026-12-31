@@ -25,6 +25,8 @@ archive=$(realpath "$4")
 cp "$archive" "$work/source"
 reader=${MAKOTO_IMAGE_READER:-$(literal_build image)}
 project=${MAKOTO_TERM_PROJECTION:-$(literal_build release/term_projection)}
+MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
+export MAKOTO_CORE_OBSERVER
 "$reader" ranges "$work/image" "$work/core" >"$work/ranges"
 "$checker" routine "$mode" "$work/image" "$work/core" "$work/ranges" >"$work/routine"
 head -n 1 "$work/routine" >"$work/layout"
@@ -37,7 +39,7 @@ tail -n +2 "$work/packet" >"$stage/changed-store.macho"
 # The independent interpreter supplies terms for each image. Both the
 # original source and the wrong-store theorem are checked by Makoto.
 observe() {
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-frame "$mode-store" "$1" "$work/core" >"$work/terms"
+    MAKOTO_IMAGE_READER=$reader sh "$native/core_observe.sh" frame "$mode-store" "$1" "$work/core" >"$work/terms"
     jq -acjS --rawfile audit "$native/core_axioms.lean.inc" '.+{$audit}' "$work/terms" >"$work/request"
     "$project" word "$work/request"
 }

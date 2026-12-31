@@ -1,0 +1,160 @@
+// Sort JSON values as Python sorts tuples: numbers by value, strings by
+// Unicode scalar, arrays element by element. Mixed kinds are refused.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_value::string;
+use std::json_value::signed;
+use std::json_value::array_offsets;
+
+const LESS: u8 = 0;
+const SAME: u8 = 1;
+const MORE: u8 = 2;
+
+fn bytes(left: &[u8], right: &[u8]) -> u8 {
+    for i in 0usize..left.len() {
+        if i >= right.len() { return MORE; }
+        if left[i] < right[i] { return LESS; }
+        if left[i] > right[i] { return MORE; }
+    }
+    if left.len() < right.len() { return LESS; }
+    SAME
+}
+
+fn compare(doc: &[u8], a: usize, b: usize, fuel: usize) -> Option<u8> uses alloc decreases fuel {
+    if fuel == 0 || a >= doc.len() || b >= doc.len() { return None; }
+    if doc[a] == 34 && doc[b] == 34 {
+        let left = string(&doc,a)?;
+        let right = string(&doc,b)?;
+        return Some(bytes(&left,&right));
+    }
+    if doc[a] == 110 && doc[b] == 110 { return Some(SAME); }
+    if doc[a] == 91 && doc[b] == 91 {
+        let left = array_offsets(&doc,a)?;
+        let right = array_offsets(&doc,b)?;
+        for i in 0usize..left.len() {
+            if i >= left.len() { return None; }
+            if i >= right.len() { return Some(MORE); }
+            let answer = compare(&doc,left[i],right[i],fuel-1)?;
+            if answer != SAME { return Some(answer); }
+        }
+        if left.len() < right.len() { return Some(LESS); }
+        return Some(SAME);
+    }
+    let left = signed(&doc,a)?;
+    let right = signed(&doc,b)?;
+    if left < right { return Some(LESS); }
+    if left > right { return Some(MORE); }
+    Some(SAME)
+}
+
+// Merge two adjacent sorted runs. Equal values keep their order.
+fn merge(doc: &[u8], from: &[usize], out: &mut Vec<usize>, a: usize, b: usize, c: usize)
+    -> Option<()> uses alloc
+{
+    if a > c { return None; }
+    let mut i = a;
+    let mut j = b;
+    for _k in a..c {
+        if i > from.len() || j > from.len() { return None; }
+        let mut right = i >= b;
+        if !right && j < c {
+            if i >= from.len() || j >= from.len() { return None; }
+            let answer = compare(&doc,from[i],from[j],64)?;
+            right = answer == MORE;
+        }
+        let at = if right { j } else { i };
+        if at >= from.len() { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,from[at]);
+        if right { j += 1; } else { i += 1; }
+    }
+    Some(())
+}
+
+fn pass(doc: &[u8], from: &[usize], width: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut a = 0usize;
+    if width == 0 || width > 1073741824 || from.len() > 1073741824 { return None; }
+    while a < from.len()
+        decreases from.len()-a
+    {
+        let left = from.len()-a;
+        let b = if left > width { a+width } else { from.len() };
+        let more = from.len()-b;
+        let c = if more > width { b+width } else { from.len() };
+        merge(&doc,&from,&mut out,a,b,c)?;
+        if c <= a { return None; }
+        a = c;
+    }
+    Some(out)
+}
+
+pub fn sorted(value: &[u8]) -> Option<Vec<u8>> {
+    let mut items = array_offsets(&value,0)?;
+    let mut width = 1usize;
+    for _i in 0usize..32 {
+        if width >= items.len() { break; }
+        let next = pass(&value,&items,width)?;
+        for k in 0usize..next.len() {
+            if k >= next.len() || k >= items.len() { return None; }
+            items[k] = next[k];
+        }
+        if width > 536870912 { return None; }
+        width *= 2;
+    }
+    if width < items.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&value,items[i])?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Display pairs of a name and a number as Python displays a Counter, with
+// the largest number first.
+pub fn counter(value: &[u8]) -> Option<Vec<u8>> {
+    let items = array_offsets(&value,0)?;
+    let mut out = writer();
+    put(&mut out,b"Counter(");
+    if items.len() == 0 {
+        put(&mut out,b")");
+        return finish(out);
+    }
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let width = std::json::count(&value,items[i])?;
+        if width != 2 { return None; }
+        let n = std::json_value::unsigned(&value,std::json::item(&value,items[i],1))?;
+        if n == u64::MAX { return None; }
+        let room = vec_try_reserve(&mut counts,1);
+        if !room { return None; }
+        vec_push(&mut counts,n+1);
+    }
+    put(&mut out,b"{");
+    for i in 0usize..items.len() {
+        let mut best = items.len();
+        for j in 0usize..items.len() {
+            if j >= counts.len() { return None; }
+            if counts[j] == 0 { continue; }
+            if best >= counts.len() || counts[j] > counts[best] { best = j; }
+        }
+        if best >= items.len() || best >= counts.len() { return None; }
+        counts[best] = 0;
+        if i > 0 { put(&mut out,b", "); }
+        let name = std::json_value::encoded(&value,std::json::item(&value,items[best],0))?;
+        let label = std::json_display::diagnostic(&name)?;
+        put(&mut out,&label);
+        put(&mut out,b": ");
+        put_json(&mut out,&value,std::json::item(&value,items[best],1))?;
+    }
+    put(&mut out,b"})");
+    finish(out)
+}

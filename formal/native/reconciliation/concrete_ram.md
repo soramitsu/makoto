@@ -16,7 +16,7 @@ and run from the repository root
 d=formal/native/reconciliation
 q=target/services-02/qualification-concrete-20261222
 ram="$q/ram"
-PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" --archive "$ram"
+sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" --archive "$ram"
 ```
 
 The [full execution replay](concrete_replay.sh) checks the native
@@ -31,7 +31,7 @@ lists, then compare all files against the report. To rerun Lean and
 
 ```sh
 work=$(mktemp -d)
-PYTHON=python3.12 sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" \
+sh "$d/concrete_replay.sh" --run-ram --memory "$ram/memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 

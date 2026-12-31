@@ -1,0 +1,184 @@
+// Character classes and bracket matching for the C text that Sail emits.
+// The accepted alphabet is ASCII, so a byte is a character.
+use std::bytes::copy;
+
+pub fn wordy(c: u8) -> bool {
+    (c >= 48 && c <= 57) || c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn word_end(s: &[u8], at: usize) -> usize {
+    let mut p = at;
+    while p < s.len() && wordy(s[p])
+        invariant p >= at
+        invariant p == at || p <= s.len()
+        decreases s.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+pub fn name_end(s: &[u8], at: usize) -> usize {
+    if at >= s.len() || s[at] != 122 { return at; }
+    let mut p = word_end(&s,at);
+    if p-at < 2 { return at; }
+    while p < s.len() && s[p] == 46
+        invariant p > at
+        invariant p <= s.len()
+        decreases s.len()-p
+    {
+        let q = word_end(&s,p+1);
+        if q <= p+1 { return p; }
+        p = q;
+    }
+    p
+}
+
+pub fn named(s: &[u8]) -> bool {
+    s.len() > 0 && name_end(&s,0) == s.len()
+}
+
+pub fn callee_end(s: &[u8], at: usize) -> usize {
+    let first = word_end(&s,at);
+    if first == at || first >= s.len() || s[first] != 40 { return at; }
+    let one = word_end(&s,first+1);
+    if one <= first+1 || one >= s.len() { return first; }
+    let mut last = one;
+    if s[one] == 44 && s.len()-one > 2 && s[one+1] == 32 {
+        let two = word_end(&s,one+2);
+        if two <= one+2 || two >= s.len() { return first; }
+        last = two;
+    }
+    if s[last] == 41 && s.len()-last > 1 && s[last+1] == 40 { return last+1; }
+    first
+}
+
+pub fn close(s: &[u8], at: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let mut i = at;
+    while i < s.len()
+        invariant i >= at
+        decreases s.len()-i
+    {
+        if depth > 1000000000 || depth < -1000000000 { return None; }
+        if s[i] == 40 { depth += 1; } else if s[i] == 41 { depth -= 1; }
+        if depth == 0 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn blank(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+pub fn strip(s: &[u8], start: usize, end: usize) -> Span {
+    let mut from = start;
+    while from < end && blank(s[from])
+        invariant start <= from && from <= end
+        decreases end-from
+    {
+        from += 1;
+    }
+    let mut to = end;
+    while to > from && blank(s[to-1])
+        invariant from <= to && to <= end
+        decreases to
+    {
+        to -= 1;
+    }
+    Span { start: from, end: to, next: to }
+}
+
+fn part(s: &[u8], start: usize, end: usize) -> Option<Vec<u8>> uses alloc {
+    if start > end || end > s.len() { return None; }
+    let x = strip(&s,start,end);
+    copy(&s[x.start..x.end])
+}
+
+pub fn split(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if s.len() == 0 { return Some(out); }
+    let mut depth = 0i64;
+    let mut start = 0usize;
+    for i in 0usize..s.len()
+        invariant start <= i
+    {
+        if depth > 1000000000 || depth < -1000000000 { return None; }
+        let c = s[i];
+        if c == 40 || c == 91 || c == 123 { depth += 1; }
+        else if c == 41 || c == 93 || c == 125 { depth -= 1; }
+        if c == 44 && depth == 0 {
+            let item = part(&s,start,i)?;
+            let ready = vec_try_reserve(&mut out,1);
+            if !ready { return None; }
+            vec_push(&mut out,item);
+            start = i+1;
+        }
+    }
+    let last = part(&s,start,s.len())?;
+    if last.len() > 0 {
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,last);
+    }
+    Some(out)
+}
+
+pub fn word_at(s: &[u8], text: &[u8], start: usize) -> usize {
+    let mut from = start;
+    while from < s.len()
+        invariant from >= start
+        decreases s.len()-from
+    {
+        let i = seek(&s,&text,from);
+        if i < from || i >= s.len() { return s.len(); }
+        if i == 0 || !wordy(s[i-1]) { return i; }
+        from = i+1;
+    }
+    s.len()
+}
+
+pub fn plain(s: &[u8]) -> bool {
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c > 126 || (c < 32 && c != 10 && c != 9) { return false; }
+    }
+    true
+}
+
+pub fn extend(out: &mut Vec<u8>, data: &[u8]) -> bool {
+    let before = out.len();
+    if data.len() > usize::MAX-before { return false; }
+    for i in 0usize..data.len() {
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return false; }
+        vec_push(&mut out,data[i]);
+    }
+    out.len() == before+data.len()
+}
+
+fn matches(s: &[u8], needle: &[u8], at: usize) -> bool
+    requires at + needle.len() <= s.len()
+{
+    for j in 0usize..needle.len() {
+        if s[at+j] != needle[j] { return false; }
+    }
+    true
+}
+
+pub fn seek(s: &[u8], needle: &[u8], start: usize) -> usize {
+    if needle.len() == 0 || start >= s.len() || needle.len() > s.len()-start { return s.len(); }
+    let first = needle[0];
+    let last = s.len()-needle.len();
+    let mut i = start;
+    while i <= last
+        invariant start <= i
+        invariant last+needle.len() == s.len()
+        decreases s.len()-i
+    {
+        if s[i] == first && matches(&s,&needle,i) { return i; }
+        i += 1;
+    }
+    s.len()
+}

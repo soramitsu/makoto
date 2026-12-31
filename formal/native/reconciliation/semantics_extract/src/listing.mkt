@@ -1,0 +1,201 @@
+// The complete model listing has 325 MB and about 40,000 functions. One
+// pass records them. The text stays with the caller.
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+pub fn line_end(text: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < text.len() && text[p] != 10
+        invariant from <= p
+        invariant from > text.len() || p <= text.len()
+        invariant p > text.len() ==> p == from
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+fn member(c: u8, dots: bool) -> bool {
+    (dots && c == 46) || c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn name_end(text: &[u8], from: usize, dots: bool) -> usize {
+    let mut p = from;
+    while p < text.len() && member(text[p],dots)
+        invariant from <= p
+        invariant from > text.len() || p <= text.len()
+        invariant p > text.len() ==> p == from
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+pub fn digits_end(text: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < text.len() && text[p] >= 48 && text[p] <= 57
+        invariant from <= p
+        invariant from > text.len() || p <= text.len()
+        invariant p > text.len() ==> p == from
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+fn word_at(text: &[u8], p: usize) -> bool {
+    p < text.len() && text.len()-p >= 6 && text[p] == 32 && text[p+1] == 99 && text[p+2] == 97 &&
+        text[p+3] == 108 && text[p+4] == 108 && text[p+5] == 32
+}
+
+// The name after the first @ in this line, with its argument list. At
+// least one character separates it from the start.
+fn target(text: &[u8], from: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => from < s.start && s.start < s.end && s.end < s.next && s.next <= text.len(),
+        None => true,
+    }
+{
+    let mut p = from;
+    while p < text.len() && text[p] != 10 && text[p] != 64
+        invariant from <= p
+        decreases text.len()-p
+    {
+        p += 1;
+    }
+    if p <= from || p >= text.len() || text[p] != 64 { return None; }
+    let end = name_end(&text,p+1,true);
+    if end <= p+1 || end >= text.len() || text[end] != 40 { return None; }
+    Some(Span { start: p+1, end: end, next: end+1 })
+}
+
+pub fn called(text: &[u8], from: usize) -> Option<Span> {
+    let mut p = from;
+    while p < text.len()
+        invariant from <= p
+        decreases text.len()-p
+    {
+        if text[p] == 32 && word_at(&text,p) && text.len()-p > 6 {
+            match target(&text,p+6) {
+                Some(key) => { return Some(key); },
+                None => (),
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
+pub fn call_count(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < text.len()
+        invariant n <= p
+        invariant p <= text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 32 && word_at(&text,p) && text.len()-p >= 6 {
+            n += 1;
+            p += 6;
+        } else {
+            p += 1;
+        }
+    }
+    n
+}
+
+fn record(spans: &mut Vec<[usize;2]>, row: [usize;2]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut spans,1);
+    if !room { return None; }
+    vec_push(&mut spans,row);
+    Some(())
+}
+
+// The name in a header line that starts at p and ends before end.
+fn header(text: &[u8], p: usize, end: usize) -> Option<Span> {
+    if p >= end || end > text.len() || end-p < 12 { return None; }
+    if text[end-1] != 123 || !starts_with(&text[p..end],b"define ") { return None; }
+    let mut q = p+8;
+    while q < end
+        invariant p+8 <= q
+        decreases end-q
+    {
+        if text[q] == 64 {
+            let stop = name_end(&text,q+1,true);
+            if stop > q+1 && stop < end && end-stop > 2 && text[stop] == 40 {
+                return Some(Span { start: q+1, end: stop, next: stop+1 });
+            }
+        }
+        q += 1;
+    }
+    None
+}
+
+// Every line that starts with define must have been recorded.
+fn defined(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < text.len()
+        invariant n <= p
+        invariant p <= text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 10 && text.len()-p >= 8 && text[p+1] == 100 && starts_with(&text[p+1..text.len()],b"define ") {
+            n += 1;
+        }
+        p += 1;
+    }
+    n
+}
+
+fn plain(text: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 13 { return false; }
+        p += 1;
+    }
+    true
+}
+
+pub fn index(text: &[u8]) -> Option<Listing> {
+    let mut names = pool();
+    let mut bodies: Vec<[usize;2]> = vec_new();
+    if !plain(&text) { eprint_bytes(b"carriage return\n"); return None; }
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let end = line_end(&text,p);
+        if end < p { return None; }
+        if end >= text.len() { break; }
+        let mut next = end+1;
+        match header(&text,p,end) {
+            Some(key) => {
+                let close = find(&text,b"\n}",end);
+                if close >= end && close < text.len() && key.start <= key.end && key.end <= text.len() {
+                    let count = size(&names);
+                    let id = intern(&mut names,&text[key.start..key.end])?;
+                    if id != count { eprint_bytes(b"missed definition\n"); return None; }
+                    record(&mut bodies,[end+1,close+1])?;
+                    let last = line_end(&text,close+1);
+                    if last >= text.len() { break; }
+                    if last < next { return None; }
+                    next = last+1;
+                }
+            },
+            None => (),
+        }
+        p = next;
+    }
+    if bodies.len() != defined(&text) { eprint_bytes(b"missed definition\n"); return None; }
+    if bodies.len() > text.len() { return None; }
+    Some(Listing { names: names, bodies: bodies })
+}

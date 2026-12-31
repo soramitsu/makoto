@@ -36,10 +36,10 @@ three stages and four size encodings.
   each inline a false zero-size choice. The other nine helpers must
   return the single assigned boolean or 64-bit value.
 
-The [memory host](../integrated_proof.py) authenticates the inputs,
+The [memory host](../integrated_proof.sh) authenticates the inputs,
 compares the independent Sail and C dispatch projections, and passes the
 tables and exact function bodies to Makoto. The [joint proof
-host](../integrated_proof.py) reads the same setup tables.
+host](../integrated_proof.sh) reads the same setup tables.
 
 ## Comparison with the previous reader
 

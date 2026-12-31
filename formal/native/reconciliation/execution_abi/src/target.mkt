@@ -1,0 +1,185 @@
+use std::byte_fields::identifier;
+use std::byte_fields::identifier_before;
+use std::byte_fields::line;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::item;
+use std::json_object::get;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+
+fn require(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn keep(rows: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,value);
+    Some(())
+}
+
+pub fn definition(spans: &[u8], table: &Index, name: &[u8], limit: usize) -> Option<[usize;2]> {
+    let row = get(&table,&name)?;
+    if row >= spans.len() { return None; }
+    let start = unsigned(&spans,item(&spans,row,0))?;
+    let stop = unsigned(&spans,item(&spans,row,1))?;
+    if start >= stop || stop > limit as u64 { return None; }
+    Some([start as usize,stop as usize])
+}
+
+fn generated(name: &[u8]) -> bool {
+    (name.len() > 9 && starts_with(&name,b"zexecute_")) || (name.len() > 8 && starts_with(&name,b"zdecode_"))
+}
+
+// The two length functions are the only other routines with these names.
+fn outside(name: &[u8]) -> bool {
+    equal(&name,b"zdecode_max_smeveclen") || equal(&name,b"zdecode_max_sveveclen")
+}
+
+fn inventory(spans: &[u8], names: &Pool) -> Option<bool> uses alloc {
+    let rows = member_offsets(&spans,0)?;
+    let mut others = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&spans,rows[i].key)?;
+        if !starts_with(&name,b"zexecute_") && !starts_with(&name,b"zdecode_") { continue; }
+        if outside(&name) {
+            if others >= rows.len() { return None; }
+            others += 1;
+            continue;
+        }
+        if let None = locate(&names,&name) { return Some(false); }
+    }
+    Some(others == 2 && size(&names) == 3939+2573)
+}
+
+// Count every use of the name of an execution routine.
+fn references(model: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    while pos < model.len()
+        invariant total <= pos
+        decreases model.len()-pos
+    {
+        let hit = find(&model,b"zexecute_",pos);
+        if hit >= model.len() { break; }
+        if hit < pos || hit > model.len()-9 { return None; }
+        pos = hit+9;
+        if let Some(_) = identifier_before(&model,hit) { continue; }
+        let name = identifier(&model,hit)?;
+        if name.start != hit { return None; }
+        if name.end > hit+9 { total += 1; }
+    }
+    Some(total)
+}
+
+pub fn prototypes(model: &[u8], spans: &[u8], table: &Index) -> Option<Prototypes> {
+    if model.len() == 0 { return None; }
+    let mut all = Prototypes { names:pool(),starts:vec_new(),stops:vec_new() };
+    let mut pos = 0usize;
+    while pos < model.len() decreases model.len()-pos {
+        let hit = find(&model,b"unit z",pos);
+        if hit >= model.len() { break; }
+        if hit < pos || hit > model.len()-6 { return None; }
+        let row = line(&model,hit)?;
+        pos = row.next;
+        if hit > 0 && model[hit-1] != 10 { continue; }
+        let name = identifier(&model,hit+5)?;
+        if name.start != hit+5 || !generated(&model[name.start..name.end]) { continue; }
+        if name.end >= row.end { continue; }
+        let first = name.end+1;
+        if row.end-first < 2 || model[name.end] != 40 || model[row.end-1] != 59 || model[row.end-2] != 41 { continue; }
+        let last = row.end-2;
+        if find(&model[first..last],b";",0) < last-first { continue; }
+        let key = copy(&model[name.start..name.end])?;
+        let at = definition(&spans,&table,&key,model.len());
+        let early = match at { Some(range) => row.end < range[0], None => false, };
+        require(early,b"missing or late C declaration")?;
+        let before = size(&all.names);
+        let id = intern(&mut all.names,&key)?;
+        let repeated = concat(b"duplicate name ",&key)?;
+        require(id == before,&repeated)?;
+        keep(&mut all.starts,first)?;
+        keep(&mut all.stops,last)?;
+    }
+    let complete = inventory(&spans,&all.names)?;
+    require(complete,b"incomplete prototype inventory")?;
+    let named = references(&model)?;
+    require(named == 2*2573+11235,b"unaccounted C execution reference")?;
+    if all.starts.len() != all.stops.len() { return None; }
+    Some(all)
+}
+
+pub fn head(text: &[u8], name: &[u8]) -> Option<[usize;4]> {
+    let start = render_one(b"unit @0@(",&name)?;
+    let why = b"unexpected C header";
+    require(starts_with(&text,&start) && ends_with(&text,b"\n}"),&why)?;
+    let first = start.len();
+    if first >= text.len() || text.len() < 6 { return None; }
+    let end = find(&text,b")\n{\n",first);
+    let last = text.len()-2;
+    require(end > first && end < text.len() && find(&text,b"\n",first) == end+1 && find(&text,b";",first) > end,&why)?;
+    if end <= first || end >= text.len() || text.len()-end < 4 { return None; }
+    require(end+4 <= last,&why)?;
+    if end+4 > last { return None; }
+    Some([first,end,end+4,last])
+}
+
+pub fn enumerations(model: &[u8]) -> Option<Vec<u8>> {
+    if model.len() == 0 { return None; }
+    let mut out = std::byte_writer::writer();
+    let mut some = false;
+    let mut pos = 0usize;
+    while pos < model.len() decreases model.len()-pos {
+        let hit = find(&model,b"enum z",pos);
+        if hit >= model.len() { break; }
+        if hit < pos || hit > model.len()-6 { return None; }
+        let row = line(&model,hit)?;
+        pos = row.next;
+        if hit > 0 && model[hit-1] != 10 { continue; }
+        let name = identifier(&model,hit+5)?;
+        if name.start != hit+5 || name.end-name.start < 2 || name.end > row.end { continue; }
+        let rest = copy(&model[name.end..row.end])?;
+        if rest.len() < 6 || !starts_with(&rest,b" { ") || !ends_with(&rest,b"};") { continue; }
+        if some { std::byte_writer::put(&mut out,b"\n"); }
+        some = true;
+        std::byte_writer::put(&mut out,&model[hit..row.end]);
+    }
+    std::byte_writer::finish(out)
+}
+
+pub fn calls(text: &[u8]) -> Option<Vec<usize>> {
+    let mut rows: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let hit = find(&text,b" = zexecute_",pos);
+        if hit >= text.len() { break; }
+        if hit < pos || hit > text.len()-12 { return None; }
+        pos = hit+3;
+        let slot = match identifier_before(&text,hit) { Some(s) => s, None => { continue; }, };
+        if slot.end-slot.start < 2 || text[slot.start] != 122 { continue; }
+        let name = identifier(&text,hit+3)?;
+        if name.start != hit+3 || name.end-name.start < 10 || name.end >= text.len() || text[name.end] != 40 { continue; }
+        let first = name.end+1;
+        let last = find(&text,b";",first);
+        if last >= text.len() || last <= first || last-first < 2 || text[last-1] != 41 { continue; }
+        if find(&text[first..last],b"\n",0) < last-first { continue; }
+        keep(&mut rows,slot.start)?;
+    }
+    if rows.len() > text.len() { return None; }
+    Some(rows)
+}

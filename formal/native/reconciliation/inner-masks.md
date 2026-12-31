@@ -71,7 +71,7 @@ set `leanbin` to the directory containing Lean and `leanchecker` 4.30.0.
 ```sh
 root=target/services-02
 check_inner_masks() {
-  python3.12 -OBS formal/native/reconciliation/operand_proofs.py --run-masks \
+  sh formal/native/reconciliation/operand_proofs.sh --run-masks \
     --packet "$root/qualification-sail-20261221" \
     --arm "$root/qualification-dispatch-20261221/arm64" \
     --root "$root/qualification-retry-20261221" \

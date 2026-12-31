@@ -1,0 +1,263 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use listing::callee;
+
+fn push(rows: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,n);
+    Some(())
+}
+
+fn push_pair(rows: &mut Vec<[usize;2]>, row: [usize;2]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn push_body(rows: &mut Vec<[usize;3]>, row: [usize;3]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn push_mark(rows: &mut Vec<bool>, value: bool) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,value);
+    Some(())
+}
+
+fn flags(n: usize) -> Option<Vec<bool>> uses alloc {
+    let mut out: Vec<bool> = vec_new();
+    for i in 0usize..n { push_mark(&mut out,false)?; }
+    if out.len() != n { return None; }
+    Some(out)
+}
+
+// A number for the name, with an empty row if the name is new.
+fn node(g: &mut Graph, seen: &mut Vec<usize>, name: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut g.names,&name)?;
+    if id == g.first.len() {
+        push_pair(&mut g.first,[0,0])?;
+        push_body(&mut g.bodies,[0,0,0])?;
+        push(&mut seen,0)?;
+    }
+    if id >= g.first.len() { return None; }
+    Some(id)
+}
+
+// Copy a body without the numbers of its attribute groups.
+fn plain(text: &[u8], from: usize, end: usize) -> Option<Vec<u8>> uses alloc {
+    if from > end || end > text.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = from;
+    while p < end
+        decreases end-p
+    {
+        let mut next = p+1;
+        if text[p] == 32 && end-p >= 3 && text[p+1] == 35 && text[p+2] >= 48 && text[p+2] <= 57 {
+            next = p+3;
+            while next < end && text[next] >= 48 && text[next] <= 57
+                invariant p < next
+                decreases end-next
+            {
+                next += 1;
+            }
+        } else {
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,text[p]);
+        }
+        if next <= p { return None; }
+        p = next;
+    }
+    Some(out)
+}
+
+// Every direct call or invoke on a line of this body.
+fn callees(g: &mut Graph, seen: &mut Vec<usize>, text: &[u8], stamp: usize) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let mut next = p+1;
+        let c = text[p];
+        let skip = if c == 99 && starts_with(&text[p..text.len()],b"call") { 4usize }
+            else if c == 105 && starts_with(&text[p..text.len()],b"invoke") { 6usize }
+            else { 0usize };
+        if skip > 0 && text.len()-p > skip {
+            match callee(&text,p+skip) {
+                Some(key) => {
+                    if key.start >= key.end || key.end > text.len() { return None; }
+                    let id = node(&mut g,&mut seen,&text[key.start..key.end])?;
+                    if id >= seen.len() { return None; }
+                    if seen[id] != stamp {
+                        seen[id] = stamp;
+                        push(&mut g.calls,id)?;
+                    }
+                    next = key.end;
+                },
+                None => (),
+            }
+        }
+        if next <= p { return None; }
+        p = next;
+    }
+    Some(())
+}
+
+pub fn graph(texts: &[Vec<u8>], lists: &[Listing]) -> Option<Graph> {
+    let mut g = Graph { names: pool(), bodies: vec_new(), first: vec_new(), calls: vec_new() };
+    if texts.len() != lists.len() || texts.len() > 3 { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    let mut stamp = 0usize;
+    for t in 0usize..lists.len() {
+        if t >= texts.len() { return None; }
+        for f in 0usize..lists[t].spans.len() {
+            let span = lists[t].spans[f];
+            let name = entry(&lists[t].names,f)?;
+            let id = node(&mut g,&mut seen,&name)?;
+            if id >= g.bodies.len() || span[0] > span[1] || span[1] > texts[t].len() { return None; }
+            let known = g.bodies[id];
+            if known[0] != 0 {
+                let other = known[0]-1;
+                if other >= texts.len() { return None; }
+                let left = plain(&texts[other],known[1],known[2])?;
+                let right = plain(&texts[t],span[0],span[1])?;
+                if !equal(&left,&right) {
+                    eprint_bytes(b"two functions ");
+                    eprint_bytes(&name);
+                    eprint_bytes(b"\n");
+                    return None;
+                }
+                continue;
+            }
+            g.bodies[id] = [t+1,span[0],span[1]];
+            if stamp > 1099511627776 { return None; }
+            stamp += 1;
+            let start = g.calls.len();
+            callees(&mut g,&mut seen,&texts[t][span[0]..span[1]],stamp)?;
+            if id >= g.first.len() { return None; }
+            g.first[id] = [start,g.calls.len()];
+        }
+    }
+    if g.bodies.len() != g.first.len() { return None; }
+    Some(g)
+}
+
+pub fn below(g: &Graph, roots: &[usize]) -> Option<Vec<usize>> {
+    let mut seen = flags(g.first.len())?;
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..roots.len() {
+        let id = roots[i];
+        if id >= seen.len() { return None; }
+        if !seen[id] {
+            seen[id] = true;
+            push(&mut order,id)?;
+        }
+    }
+    let mut p = 0usize;
+    let mut fuel = g.first.len();
+    while fuel > 0 && p < order.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        let id = order[p];
+        p += 1;
+        if id >= g.first.len() { return None; }
+        let range = g.first[id];
+        if range[0] > range[1] || range[1] > g.calls.len() { return None; }
+        for k in range[0]..range[1] {
+            if k >= g.calls.len() { return None; }
+            let next = g.calls[k];
+            if next >= seen.len() { return None; }
+            if !seen[next] {
+                seen[next] = true;
+                push(&mut order,next)?;
+            }
+        }
+    }
+    if p < order.len() || order.len() > g.first.len() { return None; }
+    Some(order)
+}
+
+// Sort the calls by callee, then walk them against their direction.
+pub fn above(g: &Graph, marked: &[bool]) -> Option<Vec<bool>> {
+    let n = g.first.len();
+    if marked.len() != n { return None; }
+    let mut starts: Vec<usize> = vec_new();
+    for i in 0usize..n { push(&mut starts,0)?; }
+    for k in 0usize..g.calls.len() {
+        let to = g.calls[k];
+        if to >= starts.len() { return None; }
+        let count = starts[to];
+        if count > 1099511627776 { return None; }
+        starts[to] = count+1;
+    }
+    let mut total = 0usize;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let count = starts[i];
+        if total > 1099511627776 || count > 1099511627776 { return None; }
+        starts[i] = total;
+        total = total+count;
+    }
+    let mut callers: Vec<usize> = vec_new();
+    let mut place: Vec<usize> = vec_new();
+    for k in 0usize..g.calls.len() { push(&mut callers,0)?; }
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        push(&mut place,starts[i])?;
+    }
+    for i in 0usize..n {
+        if i >= g.first.len() { return None; }
+        let range = g.first[i];
+        if range[0] > range[1] || range[1] > g.calls.len() { return None; }
+        for k in range[0]..range[1] {
+            if k >= g.calls.len() { return None; }
+            let to = g.calls[k];
+            if to >= place.len() { return None; }
+            let at = place[to];
+            if at >= callers.len() { return None; }
+            callers[at] = i;
+            place[to] = at+1;
+        }
+    }
+    let mut out = flags(n)?;
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..marked.len() {
+        if i >= out.len() { return None; }
+        if marked[i] {
+            out[i] = true;
+            push(&mut order,i)?;
+        }
+    }
+    let mut p = 0usize;
+    let mut fuel = n;
+    while fuel > 0 && p < order.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        let id = order[p];
+        p += 1;
+        if id >= starts.len() || id >= place.len() || starts[id] > place[id] { return None; }
+        for k in starts[id]..place[id] {
+            if k >= callers.len() { return None; }
+            let from = callers[k];
+            if from >= out.len() { return None; }
+            if !out[from] {
+                out[from] = true;
+                push(&mut order,from)?;
+            }
+        }
+    }
+    if p < order.len() || out.len() != n { return None; }
+    Some(out)
+}

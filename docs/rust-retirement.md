@@ -175,6 +175,16 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 87 now.
 | `http1` | `corpus.py`, `fuzz.py`, `harness.py`, `reference.py` | [test.sh](../libraries/http1/conformance/test.sh) and a [Makoto reference](../libraries/http1/conformance/reference) with the calls and answers of the Python one | |
 | `conformance/codecs`, `conformance/hashes` | `compare.py` in each | [codecs](../libraries/conformance/codecs/compare.sh) and [hashes](../libraries/conformance/hashes/compare.sh) scripts with the earlier Makoto references | |
 
+## Python tools in formal verification
+
+No Python file remains under `formal/`. The Core, ARM64, Arm model, S1 and
+Windows audits run Makoto readers from POSIX shell. Lean, `leanchecker`, the
+RUP readers, Z3 and the emulators are still separate programs. The
+[verification ledger](native-proof-tasks.md#verification-drivers-without-python-on-2026-12-31)
+lists the drivers, how each was compared with its Python original, and the
+archives that have not been replayed yet. The remaining Python programs are
+benchmark drivers under `crates/`, scripts and library studies.
+
 ## Repeat the checks
 
 Start at the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust),

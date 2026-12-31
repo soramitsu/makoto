@@ -18,7 +18,7 @@ id=$(jq -er '.[0]' "$work/ids")
 "$signed" "$mode" "$work/changed-core" "$id" >"$work/changed-post"
 
 if [[ $mode = start ]]; then
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-initializer "$work"
+    sh "$native/core_observe.sh" initializer "$work"
     "$project" encoder "$work/initializer-0" >"$work/initial"
     : >"$work/models"
     for i in {1..8}; do

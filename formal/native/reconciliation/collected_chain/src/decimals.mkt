@@ -1,0 +1,93 @@
+// Exact decimal expansions have far more digits than std::float_parse
+// accepts. Scale the ratio of two big integers and round once.
+use std::big_bits::bit_length;
+
+const SIGN: u64 = 0x8000000000000000;
+
+struct Ratio {
+    top: BigUint,
+    bottom: BigUint,
+}
+
+fn exponent(text: &[u8], start: usize) -> Option<usize> {
+    if start >= text.len() || text.len()-start > 3 { return None; }
+    let mut value = 0usize;
+    for i in start..text.len()
+        invariant value <= 100000
+    {
+        let c = text[i];
+        if c < 48 || c > 57 || value > 1000 { return None; }
+        value = 10*value+(c-48) as usize;
+    }
+    if value > 400 { return None; }
+    Some(value)
+}
+
+fn ratio(text: &[u8], start: usize) -> Option<Ratio> {
+    if start >= text.len() { return None; }
+    let mut top: BigUint = 0;
+    let mut bottom: BigUint = 1;
+    let mut digit = false;
+    let mut dot = false;
+    for i in start..text.len()
+        invariant bottom > 0
+    {
+        let c = text[i];
+        if c == 46 {
+            if dot || !digit { return None; }
+            dot = true;
+        } else if c == 101 || c == 69 {
+            let less = i+1 < text.len() && text[i+1] == 45;
+            let signed = less || i+1 < text.len() && text[i+1] == 43;
+            let from = if signed { i+2 } else { i+1 };
+            let places = exponent(&text,from)?;
+            if !digit { return None; }
+            for j in 0usize..places
+                invariant bottom > 0
+            {
+                if less { bottom *= 10; } else { top *= 10; }
+            }
+            return Some(Ratio { top: top, bottom: bottom });
+        } else {
+            if c < 48 || c > 57 { return None; }
+            top = top*10+(c-48) as BigUint;
+            if dot { bottom *= 10; }
+            digit = true;
+        }
+    }
+    if !digit { return None; }
+    Some(Ratio { top: top, bottom: bottom })
+}
+
+pub fn binary64(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 1200 { return None; }
+    let negative = text[0] == 45;
+    let value = ratio(&text,if negative { 1 } else { 0 })?;
+    let sign = if negative { SIGN } else { 0u64 };
+    if value.top == 0 { return Some(sign); }
+    let a = bit_length(value.top);
+    let b = bit_length(value.bottom);
+    if a > 10000 || b > 10000 { return None; }
+    // The quotient has 53 or 54 bits, or fewer below the normal range.
+    let mut e = if 1022+a > b+1 { 1022+a-b } else { 1usize };
+    for k in 0usize..2usize {
+        if e < 1 || e > 2046 { return None; }
+        let up = if e < 1075 { (1075-e) as u32 } else { 0u32 };
+        let down = if e > 1075 { (e-1075) as u32 } else { 0u32 };
+        let top = value.top << up;
+        let bottom = value.bottom << down;
+        if bottom == 0 { return None; }
+        let q = top/bottom;
+        let r = top%bottom;
+        if q >= 9007199254740992 { e += 1; }
+        else {
+            if q > 9007199254740991 { return None; }
+            let mut bits = (e as u64 -% 1) *% 4503599627370496 +% (q as u64);
+            let odd = q%2 == 1;
+            if r*2 > bottom || r*2 == bottom && odd { bits = bits +% 1; }
+            if bits >= 0x7ff0000000000000 { return None; }
+            return Some(bits | sign);
+        }
+    }
+    None
+}

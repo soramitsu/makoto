@@ -35,7 +35,7 @@ publishing partial output.
 * `lean PATTERNS PRELUDE CONCLUSION` emits the independent Lean checks
   in batches of 24. The host submits the source with the range proof.
 
-The [graph host](../effect_graph.py) authenticates the parents with `--conversion`,
+The [graph host](../effect_graph.sh) authenticates the parents with `--conversion`,
 invokes the model toolchain and checks the complete archive. The
 [observer](trial.c.in) compares GMP's range predicate against the
 conversion round trip, including the negative cases.

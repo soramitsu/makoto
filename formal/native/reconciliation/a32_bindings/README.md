@@ -28,7 +28,7 @@ file containing the concatenated Sail sources.
   against the selection, then totals statement visits and conversions
   and records helper digests.
 
-The [packet host](../integrated_proof.py) uses `--run-a32` to replay these
+The [packet host](../integrated_proof.sh) uses `--run-a32` to replay these
 checks alongside the independent [instruction](../a32_reader/src/main.mkt)
 and [runtime](../a32_trials/src/main.mkt) readers. The [A32 guide](../effect-a32.md)
 lists the full archive inputs and limitations.

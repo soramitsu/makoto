@@ -1,0 +1,87 @@
+use access_walk::Walk;
+use access_walk::unused;
+use access_state::State;
+use access_state::Prover;
+use access_state::nowhere;
+use access_state::waiting;
+
+/// The assertions of suffix_results with the terms that they mention.
+pub struct Rules {
+    pub active: bool,
+    pub join: usize,
+    pub checked: usize,
+    pub mixed: usize,
+    pub regular: usize,
+    pub opening: [usize;12],
+    pub live: [usize;12],
+    pub post: [usize;12],
+    pub row: [usize;8],
+    pub code: usize,
+    starts: Vec<usize>,
+    cuts: Vec<usize>,
+    sites: Vec<usize>,
+    names: Vec<usize>,
+    lemmas: Vec<usize>,
+    splits: Vec<usize>,
+    pub widths: Vec<usize>,
+}
+
+pub spec fn silent() -> Rules {
+    Rules { active:false, join:18446744073709551615, checked:18446744073709551615, mixed:18446744073709551615,
+        regular:18446744073709551615, opening:[0,0,0,0,0,0,0,0,0,0,0,0], live:[0,0,0,0,0,0,0,0,0,0,0,0],
+        post:[0,0,0,0,0,0,0,0,0,0,0,0], row:[0,0,0,0,0,0,0,0], code:0, starts:[], cuts:[], sites:[], names:[],
+        lemmas:[], splits:[], widths:[] }
+}
+
+spec fn speaking() -> Rules {
+    Rules { active:true, join:0, checked:0, mixed:0, regular:0, opening:[0,0,0,0,0,0,0,0,0,0,0,0],
+        live:[0,0,0,0,0,0,0,0,0,0,0,0], post:[0,0,0,0,0,0,0,0,0,0,0,0], row:[0,0,0,0,0,0,0,0], code:0,
+        starts:[], cuts:[], sites:[], names:[], lemmas:[], splits:[], widths:[] }
+}
+
+/// The rules of an access check, which compares no arithmetic.
+pub fn unruled() -> Rules uses alloc
+    ensures !result.active;
+example unruled() admits silent();
+example unruled() forbids speaking();
+
+/// Read the plan of suffix_results. The equations of the ledger come
+/// from batch_model, which does not share code with the plan. A carry
+/// identity must be proved before its instances may be used.
+pub fn read_rules(w: &mut Walk, r: &mut Rules, plan: &[u8]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => r.active && plan.len() > 0, None => true, };
+example read_rules(unused() => unused(),silent() => silent(),b"") admits None;
+example read_rules(unused() => unused(),silent() => silent(),b"") forbids Some(());
+
+/// Put the named terms of a cut into its registers and spill slots.
+pub fn install(p: &mut Prover, r: &Rules, s: &mut State, pc: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => r.starts.len() > 0, None => true, };
+example install(waiting() => waiting(),silent(),nowhere() => nowhere(),0) admits None;
+example install(waiting() => waiting(),silent(),nowhere() => nowhere(),0) forbids Some(());
+
+/// Whether the places of a cut hold exactly the terms put there.
+pub fn installed(p: &mut Prover, r: &Rules, s: &State, pc: usize) -> Option<bool> uses alloc,io
+    ensures match result { Some(yes) => !yes || r.starts.len() > 0, None => true, };
+example installed(waiting() => waiting(),silent(),nowhere(),0) admits Some(false);
+example installed(waiting() => waiting(),silent(),nowhere(),0) forbids Some(true);
+
+/// Refute the negation of a claim under the facts of a path. The answer
+/// is the number of questions. Mode 1 asks directly, mode 2 also uses
+/// the carry identities and mode 3 asks two normalized rows and the
+/// complement of both.
+pub fn claimed(w: &mut Walk, r: &Rules, s: &State, route: [usize;2], claim: usize, mode: usize) -> Option<usize> uses alloc,io
+    ensures match result { Some(n) => n == 1 || n == 3, None => true, };
+example claimed(unused() => unused(),silent(),nowhere(),[0,0],0,1) admits None;
+example claimed(unused() => unused(),silent(),nowhere(),[0,0],0,1) forbids Some(0);
+
+/// Require the claims of the plan where a path from root ends.
+pub fn equate(w: &mut Walk, r: &Rules, s: &State, root: usize, end: usize, merged: bool) -> Option<usize> uses alloc,io
+    ensures match result { Some(n) => n == 1 || n == 3, None => true, };
+example equate(unused() => unused(),silent(),nowhere(),0,0,false) admits None;
+example equate(unused() => unused(),silent(),nowhere(),0,0,false) forbids Some(0);
+
+/// The mode of the claims between two cuts, or 0.
+pub fn mode(r: &Rules, root: usize, end: usize) -> usize
+    ensures result <= 3;
+example mode(silent(),0,0) admits 0;
+example mode(silent(),0,0) forbids 4;

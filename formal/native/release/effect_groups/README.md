@@ -43,7 +43,7 @@ sh "$effects" frames "$image" "$core" "$definitions" "$out/frames"
 
 The [checker](src/main.mkt) reads the native observations and
 [Saniwa mutation receipts](../../saniwa/verify.sh). The independent
-[Core verifier](../../core_verify.py) and [closed interpreter](../../core_closed.py)
+[Core verifier](../../core_verify.sh) and [closed interpreter](../../core_closed.sh)
 provide the symbolic executions. Each Makoto command emits JSON on
 success. A failed worker blocks publication.
 

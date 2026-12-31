@@ -1,0 +1,229 @@
+// Changed runtime bodies and changed Lean text, and where they fail.
+use plan::cell;
+use plan::find;
+use plan::rows;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use text::at;
+use text::line_end;
+use text::line_start;
+use text::occurrences;
+use text::replace;
+use text::seek;
+use text::swap;
+use text::word_end;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+fn strict(plan: &[u8]) -> bool { seek(&plan,b"\"strict\":true",0) < plan.len() }
+
+pub fn wrong(plan: &[u8], source: &[u8], name: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let i = find(&plan,b"wrong",&name)?;
+    if plan.len() == 0 || i >= rows(&plan,b"wrong") { return None; }
+    let before = cell(&plan,b"wrong",i,1)?;
+    let after = cell(&plan,b"wrong",i,2)?;
+    if strict(&plan) { return swap(&source,&before,&after,true,&mut note); }
+    if occurrences(&source,&before) == 0 {
+        say(&mut note,b"inactive wrong body ",&name);
+        return None;
+    }
+    replace(&source,&before,&after)
+}
+
+// The range of a theorem, up to the first empty line after it.
+fn theorem(plan: &[u8], index: usize, module: &[u8]) -> Option<[usize; 2]> uses alloc
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] < module.len() && index < plan.len(), None => true, }
+{
+    if index >= plan.len() { return None; }
+    let name = cell(&plan,b"edits",index,1)?;
+    let start = concat(b"\ntheorem ",&name)?;
+    let head = concat(&start,b" ")?;
+    let from = seek(&module,&head,0);
+    if from >= module.len() { return None; }
+    let to = seek(&module,b"\n\n",from+1);
+    if to >= module.len() || to < from+1 { return None; }
+    Some([from+1,to])
+}
+
+pub fn edited(plan: &[u8], index: usize, module: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if index >= plan.len() { return None; }
+    let before = cell(&plan,b"edits",index,2)?;
+    let after = cell(&plan,b"edits",index,3)?;
+    let kind = cell(&plan,b"edits",index,4)?;
+    if equal(&kind,b"definition") { return swap(&module,&before,&after,false,&mut note); }
+    let range = theorem(&plan,index,&module)?;
+    let from = range[0];
+    let to = range[1];
+    if from > to || to > module.len() { return None; }
+    let block = swap(&module[from..to],&before,&after,false,&mut note)?;
+    let half = concat(&module[0..from],&block)?;
+    concat(&half,&module[to..module.len()])
+}
+
+fn feeds(s: &[u8], to: usize) -> usize
+    ensures result <= to
+{
+    let mut n = 0usize;
+    for i in 0usize..to
+        invariant n <= i
+    {
+        if i < s.len() && s[i] == 10 { n += 1; }
+    }
+    n
+}
+
+pub fn lines(plan: &[u8], index: usize, module: &[u8]) -> Option<[usize; 2]> {
+    let range = theorem(&plan,index,&module)?;
+    let first = feeds(&module,range[0]);
+    let last = feeds(&module,range[1]);
+    if first > last || last >= module.len() { return None; }
+    Some([first+1,last+1])
+}
+
+// The line number of an error line of the compiler, or 0.
+fn error_line(log: &[u8], from: usize, to: usize, target: &[u8]) -> usize {
+    if from > to || to > log.len() || !at(&log,&target,from) || target.len() > to-from { return 0; }
+    let dot = from+target.len();
+    if !at(&log,b".lean:",dot) { return 0; }
+    let start = dot+6;
+    let colon = word_end(&log,start);
+    if start >= colon || colon >= log.len() { return 0; }
+    let line = parse_u64(&log[start..colon]);
+    let n = match line { Some(k) => k, None => 0u64, };
+    let next = colon+1;
+    let end = word_end(&log,next);
+    if log[colon] != 58 || next >= end || end > log.len() || !at(&log,b": error",end) { return 0; }
+    let column = parse_u64(&log[next..end]);
+    let known = match column { Some(k) => true, None => false, };
+    if known { n as usize } else { 0 }
+}
+
+// The three numbers that a refusal shows.
+fn shown(errors: &[usize], ordered: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(b"[")?;
+    let mut last = 0usize;
+    for i in 0usize..3 {
+        if i >= errors.len() { break; }
+        let mut n = errors[i];
+        if ordered {
+            // The next number in order, with repetitions.
+            let mut smaller = 0usize;
+            n = usize::MAX;
+            for k in 0usize..errors.len() {
+                let mut before = 0usize;
+                for j in 0usize..errors.len()
+                    invariant before <= j
+                {
+                    if errors[j] < errors[k] || (errors[j] == errors[k] && j < k) { before += 1; }
+                }
+                if before == i { n = errors[k]; }
+            }
+        }
+        let text = digits(n as u64)?;
+        if i > 0 { let ok = append(&mut out,b", "); }
+        let ok = append(&mut out,&text);
+        if !ok { return None; }
+    }
+    let ok = append(&mut out,b"]");
+    if !ok { return None; }
+    Some(out)
+}
+
+pub fn rejected(plan: &[u8], index: usize, module: &[u8], target: &[u8], log: &[u8], failed: bool, note: &mut Vec<u8>) -> Option<()> {
+    let range = lines(&plan,index,&module)?;
+    let name = cell(&plan,b"edits",index,1)?;
+    let kind = cell(&plan,b"edits",index,4)?;
+    let mut errors: Vec<usize> = vec_new();
+    let mut least = usize::MAX;
+    let mut i = 0usize;
+    while i < log.len()
+        decreases log.len()-i
+    {
+        let end = line_end(&log,i);
+        if end < i { return None; }
+        let n = error_line(&log,i,end,&target);
+        if n > 0 {
+            let ready = vec_try_reserve(&mut errors,1);
+            if !ready { return None; }
+            vec_push(&mut errors,n);
+            if n < least { least = n; }
+        }
+        i = if end < log.len() { end+1 } else { end };
+    }
+    if !failed || errors.len() == 0 || least < range[0] || least > range[1] || index >= plan.len() {
+        say(&mut note,&kind,b" control ");
+        say(&mut note,&name,b" not rejected in place ");
+        let list = shown(&errors,!strict(&plan))?;
+        let a = digits(range[0] as u64)?;
+        let b = digits(range[1] as u64)?;
+        say(&mut note,&list,b" ");
+        say(&mut note,&a,b"-");
+        say(&mut note,&b,b"");
+        return None;
+    }
+    if strict(&plan) && !unproved(&name,&log)? {
+        say(&mut note,b"control was admitted ",&name);
+        return None;
+    }
+    Some(())
+}
+
+// The compiler reports the dependencies of the changed theorem, and its
+// first line about the theorem has the axiom of a missing proof.
+fn unproved(name: &[u8], log: &[u8]) -> Option<bool> uses alloc {
+    let dot = concat(b".",&name)?;
+    let short = concat(&dot,b"'")?;
+    let long = concat(&short,b" depends on axioms: [")?;
+    if seek(&log,&long,0) >= log.len() { return Some(false); }
+    let i = seek(&log,&short,0);
+    if i >= log.len() { return Some(false); }
+    let start = line_start(&log,i);
+    let end = line_end(&log,i);
+    if start > end || end > log.len() { return None; }
+    Some(seek(&log[start..end],b"sorryAx",0) < end-start)
+}
+
+fn other(line: &[u8], note: &mut Vec<u8>) uses alloc {
+    say(&mut note,b"other diagnostic ",&line);
+}
+
+pub fn place(source: &[u8], line: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let start = 7usize;
+    let colon = word_end(&line,start);
+    if !at(&line,b"sail.c:",0) || colon <= start || colon >= line.len() { other(&line,&mut note); return None; }
+    let found = parse_u64(&line[start..colon]);
+    let n = match found { Some(k) => k, None => 0u64, };
+    let end = word_end(&line,colon+1);
+    if n == 0 || line[colon] != 58 || end <= colon+1 || !at(&line,b": runtime error: shift exponent 64 is too large for 64-bit type",end) {
+        other(&line,&mut note);
+        return None;
+    }
+    // The last line up to the diagnostic with a type, a name and a list.
+    let mut name: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut row = 0u64;
+    while i < source.len()
+        invariant row <= n
+        decreases source.len()-i
+    {
+        if row >= n { break; }
+        let one = word_end(&source,i);
+        if one > i && one < source.len() && source[one] == 32 {
+            let two = word_end(&source,one+1);
+            if two > one+1 && two < source.len() && source[two] == 40 { name = copy(&source[one+1..two])?; }
+        }
+        let stop = line_end(&source,i);
+        if stop < i { return None; }
+        i = if stop < source.len() { stop+1 } else { stop };
+        row += 1;
+    }
+    if name.len() == 0 { return None; }
+    Some(name)
+}

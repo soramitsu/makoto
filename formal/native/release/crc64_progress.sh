@@ -2,6 +2,7 @@
 # Replay the linked CRC proof and every termination module. The native
 # checker derives both the loop ranks and the archive manifest.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: crc64_progress.sh --image IMAGE (--core CORE | --timed) --out DIR [--replay FILE]'; }
 bad() { usage >&2; exit 2; }
 image='' core='' destination='' previous='' timed=no
@@ -36,7 +37,8 @@ else
 fi
 native=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/crc64-progress.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+finished=
+trap 'rm -rf "$work"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 work=$(CDPATH='' cd "$work" && pwd -P)
 # shellcheck source=formal/native/release/literal_tools.sh
@@ -47,15 +49,15 @@ observation=observe mode=prove
 crc64_collect
 crc64_verify
 rank=${MAKOTO_CRC_RANK:-$(literal_build release/crc_rank)}
-"$rank" scan "$work/code" > "$work/scan"
+literal_result "$work/scan" "$rank" scan "$work/code"
 jq -cjs '.[0]+{loops:.[1].loops}' "$work/meta" "$work/scan" > "$work/loops"
-"$machine" progress "$work/code" "$work/table" "$work/loops" "$work/seed" > "$work/trace"
+literal_result "$work/trace" "$machine" progress "$work/code" "$work/table" "$work/loops" "$work/seed"
 if [ -n "$core" ]; then
     tables=${MAKOTO_CORE_TABLES:-$(literal_build core_tables)}
     cp "$core" "$work/core"
-    "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
-    "$tables" select "$work/core" "$native/crc64_machine/wrapper.json" \
-        "$work/ranges" "$work/image" > "$work/selection"
+    literal_result "$work/ranges" "$reader" ranges "$work/image" "$work/core"
+    literal_result "$work/selection" "$tables" select "$work/core" "$native/crc64_machine/wrapper.json" \
+        "$work/ranges" "$work/image"
 else
     : > "$work/core"
     : > "$work/selection"
@@ -69,8 +71,8 @@ if [ -n "$previous" ]; then
     fi
 fi
 cat "$release/crc64_progress.lean.inc" "$release/crc_rank/$model.lean.inc" > "$work/template"
-"$rank" "$kind" "$work/code" "$work/report" "$work/template" "$work/selection" \
-    "$work/image" "$work/core" "$work/trace" > "$work/packet"
+literal_result "$work/packet" "$rank" "$kind" "$work/code" "$work/report" "$work/template" "$work/selection" \
+    "$work/image" "$work/core" "$work/trace"
 jq -cej '.report' "$work/packet" > "$work/fresh"
 stage=$work/proof
 mkdir "$stage"
@@ -118,7 +120,7 @@ else
     jq -ej '.source' "$work/packet" > "$stage/Crc64Progress.lean"
     compile_module Crc64Progress audit
 fi
-"$rank" archive "$work/fresh" "$stage" "$@" > "$work/progress.json" || {
+literal_result "$work/progress.json" "$rank" archive "$work/fresh" "$stage" "$@" || {
     echo 'stale CRC64 progress evidence' >&2
     exit 1
 }
@@ -126,3 +128,4 @@ mkdir -p "$destination"
 cp -R "$stage/." "$destination/"
 mv "$work/progress.json" "$destination/progress.json"
 printf 'Proved CRC64 loop and caller progress: %s\n' "$(jq '.loop_sites | length' "$work/fresh")"
+finished=yes

@@ -1,0 +1,159 @@
+/// Compare two canonical encodings. A difference or a missing value names
+/// the label on standard error, in the wording of the archive reports.
+pub fn expect(label: &[u8], actual: &[u8], expected: &[u8]) -> Option<()>
+    uses alloc,io
+    ensures match result { Some(_) => actual.len() > 0 && actual.len() == expected.len(), None => true, };
+
+example expect(b"rows",b"[1]",b"[1]") admits Some(());
+example expect(b"rows",b"[1]",b"[2]") admits None;
+example expect(b"rows",b"",b"") forbids Some(());
+
+/// The offset selected by a JSON pointer, or the document length.
+pub fn at(doc: &[u8], pointer: &[u8]) -> usize
+    uses alloc
+    ensures result <= doc.len();
+
+example at(b"{\"a\":[5]}",b"/a/0") admits 6;
+example at(b"{\"a\":[5]}",b"/b") admits 9;
+example at(b"{}",b"/a") forbids 3;
+
+/// Read the unsigned integer at a JSON pointer.
+pub fn get(doc: &[u8], pointer: &[u8]) -> Option<u64>
+    uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+
+example get(b"{\"a\":[5]}",b"/a/0") admits Some(5);
+example get(b"{\"a\":[5]}",b"/a") admits None;
+example get(b"",b"/a") forbids Some(0);
+
+/// Count the elements or members at a JSON pointer.
+pub fn length(doc: &[u8], pointer: &[u8]) -> Option<u64>
+    uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+
+example length(b"{\"a\":[5]}",b"/a") admits Some(1);
+example length(b"{\"a\":[5]}",b"/b") admits None;
+example length(b"",b"") forbids Some(0);
+
+/// Read the values at space-separated JSON pointers into one array.
+/// Every pointer must select a value of the compact document.
+pub fn list(doc: &[u8], pointers: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => doc.len() > 0 && out.len() >= 2, None => true, };
+
+example list(b"{\"a\":1,\"b\":[2]}",b"/b/0 /a") admits Some([91,50,44,49,93]);
+example list(b"{\"a\":1}",b"/a /c") admits None;
+example list(b"{\"a\":1}",b"/a  /a") admits None;
+example list(b"{}",b"/a") forbids Some([]);
+
+/// Append NAME=POINTER members, in the given order, to a member list.
+pub fn collect(out: &mut Vec<u8>, doc: &[u8], fields: &[u8]) -> Option<()>
+    uses alloc
+    ensures out.len() >= old(out).len()
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+
+example collect([] => [34,120,34,58,49],b"{\"a\":1}",b"x=/a") admits Some(());
+example collect([] => [34,120,34,58,49],b"{\"a\":1}",b"x=/a y=/b") admits None;
+example collect([] => [],b"{\"a\":1}",b"/a") admits None;
+example collect([49] => [],b"{}",b"x=/a") forbids None;
+
+/// The number of elements of an array or members of an object.
+pub fn size(doc: &[u8], pos: usize) -> Option<u64>
+    uses alloc
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example size(b"[1,[2,3]]",0) admits Some(2);
+example size(b"{\"a\":1}",0) admits Some(1);
+example size(b"1",0) admits None;
+example size(b"[]",2) forbids Some(0);
+
+/// Add an array of unsigned integers. Refuse overflow and other values.
+pub fn sum(doc: &[u8], pos: usize) -> Option<u64>
+    uses alloc
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example sum(b"[1,2,3]",0) admits Some(6);
+example sum(b"[18446744073709551615,1]",0) admits None;
+example sum(b"[true]",0) admits None;
+example sum(b"[]",2) forbids Some(0);
+
+/// The member values of an object in document order. An array is copied.
+pub fn values(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example values(b"{\"a\":3,\"b\":4}",0) admits Some([91,51,44,52,93]);
+example values(b"[1]",0) admits Some([91,49,93]);
+example values(b"[1]",3) forbids Some([]);
+
+/// Append one decimal member. A missing number refuses the report.
+pub fn count(out: &mut Vec<u8>, name: &[u8], n: Option<u64>) -> Option<()>
+    uses alloc
+    ensures out.len() >= old(out).len()
+    ensures match result { Some(_) => out.len() > old(out).len(), None => true, };
+
+example count([] => [34,110,34,58,55],b"n",Some(7)) admits Some(());
+example count([] => [],b"n",None) admits None;
+example count([] => [],b"n",Some(7)) forbids Some(());
+
+/// Append one Boolean member.
+pub fn flag(out: &mut Vec<u8>, name: &[u8], yes: bool) -> Option<()>
+    uses alloc
+    ensures out.len() >= old(out).len()
+    ensures match result { Some(_) => out.len() > old(out).len(), None => true, };
+
+example flag([] => [34,110,34,58,116,114,117,101],b"n",true) admits Some(());
+example flag([] => [],b"n",false) forbids Some(());
+
+/// Sort every object, indent by two spaces and end with a line feed.
+pub fn pretty(doc: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() >= 1, None => true, };
+
+example pretty(b"{\"b\":1,\"a\":[]}") admits
+    Some([123,10,32,32,34,97,34,58,32,91,93,44,10,32,32,34,98,34,58,32,49,10,125,10]);
+example pretty(b"[") admits None;
+example pretty(b"1") forbids Some([]);
+
+/// Replace or append the listed members. An empty list copies the base.
+pub fn overlay(base: &[u8], members: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => members.len() == 0 || base.len() > 0, None => true, };
+
+example overlay(b"{\"a\":1}",b"\"b\":2") admits Some([123,34,97,34,58,49,44,34,98,34,58,50,125]);
+example overlay(b"{}",b"") admits Some([123,125]);
+example overlay(b"",b"\"b\":2") forbids Some([]);
+
+/// Answer one question about the value at a pointer, where "." is the
+/// root: its encoding, decoded text, size, member sum or member names.
+/// Names follow document order, each with a line feed.
+pub fn question(mode: &[u8], doc: &[u8], pointer: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => doc.len() > 0, None => true, };
+
+example question(b"select",b"{\"a\":[1]}",b"/a") admits Some([91,49,93]);
+example question(b"size",b"[1,2]",b".") admits Some([50]);
+example question(b"text",b"[\"x\"]",b"/0") admits Some([120]);
+example question(b"sum",b"{\"a\":{\"b\":3,\"c\":4}}",b"/a") admits Some([55]);
+example question(b"names",b"{\"b\":0,\"a\":0}",b".") admits Some([98,10,97,10]);
+example question(b"text",b"[1]",b"/0") admits None;
+example question(b"select",b"",b".") forbids Some([]);
+
+/// Extend an array of labels with the lines of a file.
+pub fn labels(base: &[u8], lines: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => base.len() > 0 && out.len() >= 2, None => true, };
+
+example labels(b"[\"a\"]",b"b\n") admits Some([91,34,97,34,44,34,98,34,93]);
+example labels(b"[]",b"b") admits None;
+example labels(b"",b"") forbids Some([]);
+
+/// Change the lowest bit of the last byte, or remove that byte.
+pub fn damaged(data: &[u8], flip: bool) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() == if flip { data.len() } else { data.len()-1 }, None => true, };
+
+example damaged(b"ab",true) admits Some([97,99]);
+example damaged(b"ab",false) admits Some([97]);
+example damaged(b"",true) admits None;
+example damaged(b"a",false) forbids Some([97]);

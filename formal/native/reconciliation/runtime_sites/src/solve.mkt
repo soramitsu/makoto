@@ -1,0 +1,708 @@
+// Finite sets of values for lengths and counts. Every quantity takes the
+// union of its assignments, repeated until nothing changes. Large and
+// slowly growing sets are widened to all numbers.
+use std::bytes::equal;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use algebra::coefficient;
+use algebra::factors;
+use algebra::halves;
+use algebra::known;
+use algebra::monomial;
+use algebra::same;
+use algebra::size;
+use algebra::terms;
+use algebra::whole;
+use algebra::EDIV;
+use algebra::EMOD;
+use algebra::MAX;
+use algebra::MIN;
+use algebra::SHL_INT;
+use algebra::SHR_INT;
+use algebra::SHL;
+use algebra::SHR;
+use algebra::POW2;
+use algebra::UINT;
+use plan::expression;
+use program::body;
+use program::count;
+use stack::Stack;
+use stack::push;
+use stack::pop;
+use stack::stack;
+use words::filled;
+use words::get;
+use words::grow;
+use words::note;
+use words::set;
+use words::twice;
+use text::close;
+use text::seek;
+use text::split;
+use trace::assignment;
+use trace::parameter;
+use trace::sources;
+use trace::trace;
+
+const DEEP: usize = 4000;
+
+fn operand(p: &Program, src: &[u8], s: &mut State, polys: &mut Vec<usize>, f: usize, args: &[Vec<u8>], i: usize, length: bool)
+    -> Option<()> uses alloc
+{
+    if i >= args.len() { return None; }
+    let plan = expression(&args[i],length)?;
+    let r = trace(&p,&src,&mut s,f,&plan,length)?;
+    let ok = note(&mut polys,r);
+    if !ok { return None; }
+    Some(())
+}
+
+// The operands that a precondition speaks about, by helper number.
+fn operands(p: &Program, src: &[u8], s: &mut State, polys: &mut Vec<usize>, h: usize, f: usize, args: &[Vec<u8>])
+    -> Option<()> uses alloc
+{
+    if h == 0 || h == 2 { operand(&p,&src,&mut s,&mut polys,f,&args,0,true)?; }
+    if h == 0 { operand(&p,&src,&mut s,&mut polys,f,&args,1,true)?; }
+    if h == 1 {
+        operand(&p,&src,&mut s,&mut polys,f,&args,1,false)?;
+        operand(&p,&src,&mut s,&mut polys,f,&args,2,true)?;
+    }
+    if h == 2 || h == 14 { operand(&p,&src,&mut s,&mut polys,f,&args,2,false)?; }
+    if h == 11 { operand(&p,&src,&mut s,&mut polys,f,&args,0,false)?; }
+    if h == 11 || h == 12 || h == 13 { operand(&p,&src,&mut s,&mut polys,f,&args,1,false)?; }
+    if h == 15 { operand(&p,&src,&mut s,&mut polys,f,&args,1,true)?; }
+    if h >= 3 && h <= 10 {
+        for i in 0usize..args.len() { operand(&p,&src,&mut s,&mut polys,f,&args,i,true)?; }
+    }
+    Some(())
+}
+
+pub fn uses_of(p: &Program, src: &[u8], s: &mut State) -> Option<Uses> {
+    let mut rows: Vec<usize> = vec_new();
+    let mut polys: Vec<usize> = vec_new();
+    for h in 0usize..16usize {
+        for i in 0usize..p.helped.len()/3 {
+            if p.helped[3*i] != h { continue; }
+            let f = p.helped[3*i+1];
+            let at = p.helped[3*i+2];
+            if at == 0 || at > p.bodies.len() || f >= p.functions.len()/6 { return None; }
+            let end = close(&p.bodies,at-1)?;
+            if end < at || end >= p.functions[6*f+5] { return None; }
+            let args = split(&p.bodies[at..end])?;
+            let first = polys.len();
+            operands(&p,&src,&mut s,&mut polys,h,f,&args)?;
+            if polys.len() < first { return None; }
+            let ok = note(&mut rows,h);
+            if !ok { return None; }
+            let ok = note(&mut rows,f);
+            if !ok { return None; }
+            let ok = note(&mut rows,first);
+            if !ok { return None; }
+            let ok = note(&mut rows,polys.len()-first);
+            if !ok { return None; }
+        }
+    }
+    if rows.len()%4 != 0 { return None; }
+    let made = Uses { rows: rows, polys: polys };
+    Some(made)
+}
+
+// Add a polynomial to the equations of an atom unless it is there.
+fn distinct(s: &State, rows: &mut Vec<usize>, first: usize, q: usize) -> bool uses alloc {
+    let end = if first < rows.len() { rows.len() } else { first };
+    for i in first..end {
+        if i < rows.len() && same(&s.table,rows[i],q) { return true; }
+    }
+    let ok = note(&mut rows,q);
+    ok
+}
+
+// Append every polynomial that atom a can take: the operands of an
+// operation, the arguments at all calls of a parameter's function, and
+// the assignments of a variable.
+fn equations(p: &Program, src: &[u8], s: &mut State, rows: &mut Vec<usize>, a: usize) -> Option<()> uses alloc {
+    if a >= s.table.atoms.len()/4 { return None; }
+    let first = rows.len();
+    let tag = s.table.atoms[4*a];
+    let f = s.table.atoms[4*a+1];
+    if tag > 1 {
+        for j in 0usize..s.table.atoms[4*a+2] {
+            if f >= s.table.args.len() || j >= s.table.args.len()-f { return None; }
+            let ok = note(&mut rows,s.table.args[f+j]);
+            if !ok { return None; }
+        }
+        return Some(());
+    }
+    let length = s.table.atoms[4*a+3] == 1;
+    let v = entry(&s.table.names,s.table.atoms[4*a+2])?;
+    let place = parameter(&p,f,&v);
+    if place > 1 {
+        if f >= p.first.len() { return None; }
+        let dot = seek(&v,b".",0);
+        let mut c = p.first[f];
+        for step in 0usize..p.calls.len()/3 {
+            if c == 0 { break; }
+            if c > p.calls.len()/3 { return None; }
+            let g = p.calls[3*c-3];
+            let at = p.calls[3*c-2];
+            if at == 0 || at > p.bodies.len() { return None; }
+            let end = close(&p.bodies,at-1)?;
+            if end < at || g >= p.functions.len()/6 || end >= p.functions[6*g+5] { return None; }
+            let args = split(&p.bodies[at..end])?;
+            if place-2 >= args.len() { return None; }
+            let text = if dot < v.len() { std::bytes::concat(&args[place-2],&v[dot..v.len()])? } else { std::bytes::copy(&args[place-2])? };
+            let plan = expression(&text,length)?;
+            let q = trace(&p,&src,&mut s,g,&plan,length)?;
+            let ok = distinct(&s,&mut rows,first,q);
+            if !ok { return None; }
+            c = p.calls[3*c-1];
+        }
+    }
+    if tag == 0 {
+        let ds = sources(&p,&mut s,f,&v)?;
+        for i in 0usize..ds.len()/2 {
+            if 2*i+1 >= ds.len() { return None; }
+            let plan = assignment(&s,ds[2*i],ds[2*i+1] == 1,&v,length)?;
+            let q = trace(&p,&src,&mut s,f,&plan,length)?;
+            let ok = distinct(&s,&mut rows,first,q);
+            if !ok { return None; }
+        }
+    }
+    Some(())
+}
+
+// Enter the atoms of a polynomial that are new.
+fn discover(s: &State, p: usize, met: &mut Vec<usize>, todo: &mut Stack) -> bool uses alloc {
+    for i in 0usize..terms(&s.table,p) {
+        let m = match monomial(&s.table,p,i) { Some(k) => k, None => 0, };
+        let range = match factors(&s.table,m) { Some(r) => r, None => [0,0], };
+        for k in range[0]..range[1] {
+            if k >= s.table.members.len() { return false; }
+            let a = s.table.members[k];
+            let ok = grow(&mut met,size(&s.table));
+            if !ok { return false; }
+            if a >= met.len() { return false; }
+            if met[a] == 0 {
+                met[a] = 1;
+                let ok = push(&mut todo,a);
+                if !ok { return false; }
+            }
+        }
+    }
+    true
+}
+
+// Collect the quantities of a polynomial. The result is false if it, or
+// an operand inside it, is unknown.
+fn gather(t: &Table, p: usize, found: &mut Vec<usize>, depth: usize) -> Option<bool> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    if !known(&t,p) { return Some(false); }
+    for i in 0usize..terms(&t,p) {
+        let m = monomial(&t,p,i)?;
+        let range = factors(&t,m)?;
+        for k in range[0]..range[1] {
+            if k >= t.members.len() { return None; }
+            let a = t.members[k];
+            if a >= t.atoms.len()/4 { return None; }
+            let tag = t.atoms[4*a];
+            if tag > 1 && tag <= (POW2 as usize)+2 {
+                let first = t.atoms[4*a+1];
+                for j in 0usize..t.atoms[4*a+2] {
+                    if first >= t.args.len() || j >= t.args.len()-first { return None; }
+                    let ok = gather(&t,t.args[first+j],&mut found,depth-1)?;
+                    if !ok { return Some(false); }
+                }
+            } else {
+                let mut new = true;
+                for j in 0usize..found.len() {
+                    if found[j] == a { new = false; }
+                }
+                if new {
+                    let ok = note(&mut found,a);
+                    if !ok { return None; }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+// The quotient rounded down.
+fn floor(a: BigInt, b: BigInt) -> BigInt
+    requires b > 0
+{
+    let q = a/b;
+    if a < 0 && q*b != a { q-1 } else { q }
+}
+
+// Total extensions outside the C domain only widen the set of values.
+fn apply(code: usize, a: BigInt, b: BigInt) -> BigInt {
+    if code == EDIV as usize {
+        if b == 0 { return 0; }
+        return if b > 0 { floor(a,b) } else { -floor(a,-b) };
+    }
+    if code == EMOD as usize {
+        if b == 0 { return a; }
+        let d = if b > 0 { b } else { -b };
+        return a-d*floor(a,d);
+    }
+    if code == MAX as usize { return if a >= b { a } else { b }; }
+    if code == MIN as usize { return if a <= b { a } else { b }; }
+    if code == SHL_INT as usize {
+        if b < 0 || b >= 200 { return 0; }
+        return a << (b as u32);
+    }
+    if code == SHL as usize {
+        if b < 0 || b >= 64 { return 1000000000; }
+        return a << (b as u32);
+    }
+    if code == SHR_INT as usize || code == SHR as usize {
+        if b < 0 { return 0; }
+        if b > 4294967295 { return if a < 0 { -1 } else { 0 }; }
+        return a >> (b as u32);
+    }
+    if a < 0 || a >= 200 { return 0; }
+    let one: BigInt = 1;
+    one << (a as u32)
+}
+
+fn evaluate(t: &Table, p: usize, env: &[usize], depth: usize) -> Option<BigInt> decreases depth {
+    if depth == 0 { return None; }
+    let mut total: BigInt = 0;
+    for i in 0usize..terms(&t,p) {
+        let m = monomial(&t,p,i)?;
+        let mut v = coefficient(&t,p,i)?;
+        let range = factors(&t,m)?;
+        for k in range[0]..range[1] {
+            if k >= t.members.len() { return None; }
+            let a = t.members[k];
+            if a >= t.atoms.len()/4 || a >= env.len()/2 { return None; }
+            let tag = t.atoms[4*a];
+            if tag > 1 && tag <= (POW2 as usize)+2 {
+                let first = t.atoms[4*a+1];
+                let n = t.atoms[4*a+2];
+                if first >= t.args.len() || n == 0 || n > 2 || n > t.args.len()-first { return None; }
+                let x = evaluate(&t,t.args[first],&env,depth-1)?;
+                // An operation on one operand ignores the second.
+                let y = evaluate(&t,t.args[first+n-1],&env,depth-1)?;
+                v = v*apply(tag-2,x,y);
+            } else {
+                v = v*whole(env[2*a],env[2*a+1]);
+            }
+        }
+        total = total+v;
+    }
+    Some(total)
+}
+
+fn byte(n: usize, i: u32) -> u8
+    requires i < 8
+{
+    ((n >> (56-8*i)) & 255) as u8
+}
+
+// Sixteen bytes whose byte order is the order of the numbers.
+fn mark(out: &mut Vec<u8>, n: BigInt) -> bool uses alloc {
+    let w = match halves(n) { Some(r) => r, None => { return false; }, };
+    let high = w[1] ^ 9223372036854775808usize;
+    for i in 0u32..16u32 {
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return false; }
+        vec_push(&mut out,if i < 8 { byte(high,i) } else { byte(w[0],i-8) });
+    }
+    true
+}
+
+fn word(s: &[u8], at: usize) -> usize
+    requires at + 8 <= s.len()
+{
+    let mut n = 0usize;
+    for i in 0usize..8usize { n = ((n & 72057594037927935usize) << 8) | (s[at+i] as usize); }
+    n
+}
+
+// Read the numbers of all keys in ascending order.
+fn listed(keys: &Pool, out: &mut Vec<usize>) -> Option<()> uses alloc {
+    let ids = ordered(&keys)?;
+    for i in 0usize..ids.len() {
+        let key = entry(&keys,get(&ids,i))?;
+        for k in 0usize..key.len()/16 {
+            if 16*k+16 > key.len() { return None; }
+            let ok = note(&mut out,word(&key,16*k+8));
+            if !ok { return None; }
+            let ok = note(&mut out,word(&key,16*k) ^ 9223372036854775808usize);
+            if !ok { return None; }
+        }
+    }
+    Some(())
+}
+
+// The quantities in the order of their texts.
+fn ranked(rank: &[usize], found: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut least = 0usize;
+    for step in 0usize..found.len() {
+        let mut best = usize::MAX;
+        let mut at = found.len();
+        for i in 0usize..found.len() {
+            if found[i] >= rank.len() { return None; }
+            let r = rank[found[i]];
+            if r >= least && r < best { best = r; at = i; }
+        }
+        if at >= found.len() || best == usize::MAX { return None; }
+        let ok = note(&mut out,found[at]);
+        if !ok { return None; }
+        least = best+1;
+    }
+    Some(out)
+}
+
+// Enter all tuples of values into a pool. The result is false without a
+// finite set, and with a limit also once there are more tuples than that.
+fn tuples(t: &Table, sets: &Sets, ps: &[usize], env: &mut [usize], keys: &mut Pool, limit: usize) -> Option<bool> uses alloc {
+    let mut found: Vec<usize> = vec_new();
+    for i in 0usize..ps.len() {
+        let ok = gather(&t,ps[i],&mut found,DEEP)?;
+        if !ok { return Some(false); }
+    }
+    let atoms = ranked(&sets.rank,&found)?;
+    let mut n = 1usize;
+    for i in 0usize..atoms.len()
+        invariant n <= PRODUCT
+    {
+        let a = get(&atoms,i);
+        if a >= sets.open.len() || a >= sets.from.len() || a >= sets.to.len() || sets.open[a] == 2 { return None; }
+        if sets.open[a] == 1 { return Some(false); }
+        if sets.from[a] > sets.to[a] || sets.to[a] > sets.values.len() { return None; }
+        let size = (sets.to[a]-sets.from[a])/2;
+        if size > PRODUCT { return Some(false); }
+        n = n*size;
+        if n > PRODUCT { return Some(false); }
+    }
+    let mut at = filled(atoms.len(),0)?;
+    for step in 0usize..n {
+        for i in 0usize..atoms.len() {
+            let a = get(&atoms,i);
+            if i >= at.len() || a >= sets.from.len() || a >= env.len()/2 { return None; }
+            let first = sets.from[a];
+            let k = at[i];
+            if first >= sets.values.len() || k >= (sets.values.len()-first)/2 { return None; }
+            let low = set(&mut env,2*a,get(&sets.values,first+2*k));
+            let high = set(&mut env,2*a+1,get(&sets.values,first+2*k+1));
+        }
+        let mut key: Vec<u8> = vec_new();
+        for i in 0usize..ps.len() {
+            let v = evaluate(&t,ps[i],&env,DEEP)?;
+            let ok = mark(&mut key,v);
+            if !ok { return None; }
+        }
+        let id = intern(&mut keys,&key)?;
+        if id >= limit { return Some(false); }
+        // Advance the last quantity first.
+        let mut i = atoms.len();
+        while i > 0
+            invariant i <= atoms.len()
+            decreases i
+        {
+            i -= 1;
+            let a = get(&atoms,i);
+            if i >= at.len() || a >= sets.from.len() || a >= sets.to.len() || sets.from[a] > sets.to[a] { return None; }
+            let size = (sets.to[a]-sets.from[a])/2;
+            if size > 0 && at[i] < size-1 { at[i] += 1; break; }
+            at[i] = 0;
+        }
+    }
+    Some(true)
+}
+
+pub fn joint(t: &Table, sets: &Sets, ps: &[usize]) -> Option<Tuples> {
+    let mut env = filled(twice(size(&t)),0)?;
+    let mut keys = pool();
+    let known = tuples(&t,&sets,&ps,&mut env,&mut keys,usize::MAX)?;
+    let mut words: Vec<usize> = vec_new();
+    if known { listed(&keys,&mut words)?; }
+    Some(Tuples { known: known, width: ps.len(), words: words })
+}
+
+// The polynomials that each atom can take, as ranges of rows.
+struct Equations {
+    from: Vec<usize>,
+    to: Vec<usize>,
+    rows: Vec<usize>,
+}
+
+fn copied(s: &Sets, a: usize, out: &mut Vec<usize>) -> bool uses alloc {
+    if a >= s.from.len() || a >= s.to.len() || s.from[a] > s.to[a] || s.to[a] > s.values.len() { return false; }
+    for i in s.from[a]..s.to[a] {
+        if i >= s.values.len() { return false; }
+        let ok = note(&mut out,s.values[i]);
+        if !ok { return false; }
+    }
+    true
+}
+
+// One polynomial without coefficients or partners: the quantity itself.
+fn alone(t: &Table, p: usize) -> Option<usize> {
+    if terms(&t,p) != 1 { return None; }
+    let n = coefficient(&t,p,0)?;
+    let m = monomial(&t,p,0)?;
+    let range = factors(&t,m)?;
+    if n != 1 || range[1]-range[0] != 1 || range[0] >= t.members.len() { return None; }
+    let a = t.members[range[0]];
+    if a >= t.atoms.len()/4 { return None; }
+    if t.atoms[4*a] > 1 && t.atoms[4*a] <= (POW2 as usize)+2 { return None; }
+    Some(a)
+}
+
+// The least and greatest value of one operand: whether it is finite,
+// whether it has a value, and the four words of the two numbers.
+fn extremes(t: &Table, sets: &Sets, p: usize, env: &mut [usize]) -> Option<Vec<usize>> uses alloc {
+    let one = [p];
+    let mut keys = pool();
+    let known = tuples(&t,&sets,&one,&mut env,&mut keys,CAP)?;
+    let mut words: Vec<usize> = vec_new();
+    if !known { return Some(words); }
+    let ok = note(&mut words,1);
+    if !ok { return None; }
+    listed(&keys,&mut words)?;
+    Some(words)
+}
+
+fn span(out: &mut Vec<usize>, low: BigInt, count: usize) -> bool uses alloc {
+    for i in 0usize..count {
+        let w = match halves(low+(i as BigInt)) { Some(r) => r, None => { return false; }, };
+        let ok = note(&mut out,w[0]);
+        if !ok { return false; }
+        let ok = note(&mut out,w[1]);
+        if !ok { return false; }
+    }
+    true
+}
+
+// 2^n for a small n.
+fn largest(n: usize) -> usize {
+    let sizes = [1usize,2,4,8,16,32,64,128,256];
+    if n < 9 { sizes[n] } else { 0 }
+}
+
+// The next set of a choice: any value up to an operand's largest vector
+// of eight bits, or any value of a range.
+fn choice(t: &Table, sets: &Sets, code: usize, p: usize, q: usize, env: &mut [usize], out: &mut Vec<usize>) -> Option<bool> uses alloc {
+    let x = extremes(&t,&sets,p,&mut env)?;
+    let y = extremes(&t,&sets,q,&mut env)?;
+    if x.len() == 0 || y.len() == 0 { return Some(false); }
+    if x.len() < 3 || y.len() < 3 { return Some(true); }
+    let top = whole(y[y.len()-2],y[y.len()-1]);
+    if code == UINT as usize {
+        if top < 0 || top > 8 { return Some(false); }
+        let ok = span(&mut out,0,largest(top as usize));
+        if !ok { return None; }
+        return Some(true);
+    }
+    let low = whole(x[1],x[2]);
+    if top-low >= CAP as BigInt { return Some(false); }
+    if top < low { return Some(true); }
+    let ok = span(&mut out,low,(top-low+1) as usize);
+    if !ok { return None; }
+    Some(true)
+}
+
+// The next set of one atom. The result is false for all numbers.
+fn advance(t: &Table, sets: &Sets, e: &Equations, a: usize, env: &mut [usize], out: &mut Vec<usize>) -> Option<bool> uses alloc {
+    if a >= t.atoms.len()/4 || a >= e.from.len() || a >= e.to.len() { return None; }
+    let tag = t.atoms[4*a];
+    let from = e.from[a];
+    let to = e.to[a];
+    if from > to || to > e.rows.len() { return None; }
+    if tag > 1 {
+        if tag <= (POW2 as usize)+2 { return Some(true); }
+        if from >= to { return None; }
+        let ok = choice(&t,&sets,tag-2,e.rows[from],e.rows[to-1],&mut env,&mut out)?;
+        return Some(ok);
+    }
+    if from == to { return Some(false); }
+    if to-from == 1 {
+        // The common case of one source needs no evaluation.
+        let single = match alone(&t,e.rows[from]) { Some(b) => b, None => usize::MAX, };
+        if single < sets.open.len() && sets.open[single] < 2 {
+            if sets.open[single] == 1 { return Some(false); }
+            let ok = copied(&sets,single,&mut out);
+            if !ok { return None; }
+            return Some(true);
+        }
+    }
+    let mut keys = pool();
+    for i in from..to {
+        if i >= e.rows.len() { return None; }
+        let one = [e.rows[i]];
+        let ok = tuples(&t,&sets,&one,&mut env,&mut keys,CAP)?;
+        if !ok { return Some(false); }
+    }
+    listed(&keys,&mut out)?;
+    Some(true)
+}
+
+fn unchanged(s: &Sets, a: usize, fresh: &[usize]) -> bool {
+    if a >= s.from.len() || a >= s.to.len() || s.from[a] > s.to[a] || s.to[a] > s.values.len() { return false; }
+    if s.to[a]-s.from[a] != fresh.len() { return false; }
+    let first = s.from[a];
+    for i in 0usize..fresh.len() {
+        if i >= s.values.len()-first || s.values[first+i] != fresh[i] { return false; }
+    }
+    true
+}
+
+// Whether a quantity in the equations of an atom changed last time.
+fn stirred(changed: &[usize], needs: &[usize], from: usize, to: usize) -> bool {
+    if from > to || to > needs.len() { return true; }
+    for i in from..to {
+        if i >= needs.len() || needs[i] >= changed.len() || changed[needs[i]] == 1 { return true; }
+    }
+    false
+}
+
+fn system(p: &Program, src: &[u8], s: &mut State, u: &Uses, order: &mut Vec<usize>) -> Option<Equations> uses alloc {
+    let mut met: Vec<usize> = vec_new();
+    let mut todo = stack();
+    for i in 0usize..u.polys.len() {
+        let ok = discover(&s,u.polys[i],&mut met,&mut todo);
+        if !ok { return None; }
+    }
+    let mut from: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    // The list grows during the walk. Its length limits the rounds.
+    for step in 0usize..1000000000usize {
+        if todo.depth == 0 { break; }
+        let a = pop(&mut todo)?;
+        let first = rows.len();
+        equations(&p,&src,&mut s,&mut rows,a)?;
+        let last = rows.len();
+        let ok = grow(&mut from,size(&s.table));
+        if !ok { return None; }
+        let ok = grow(&mut to,size(&s.table));
+        if !ok { return None; }
+        if a >= from.len() || a >= to.len() { return None; }
+        from[a] = first;
+        to[a] = last;
+        if first > last { return None; }
+        for i in first..last {
+            if i >= rows.len() { return None; }
+            let ok = discover(&s,rows[i],&mut met,&mut todo);
+            if !ok { return None; }
+        }
+    }
+    if todo.depth > 0 { return None; }
+    let ok = grow(&mut from,size(&s.table));
+    if !ok { return None; }
+    let ok = grow(&mut to,size(&s.table));
+    if !ok { return None; }
+    let ids = ordered(&s.table.keys)?;
+    for i in 0usize..ids.len() {
+        let a = get(&ids,i);
+        if a < met.len() && met[a] == 1 {
+            let ok = note(&mut order,a);
+            if !ok { return None; }
+        }
+    }
+    let made = Equations { from: from, to: to, rows: rows };
+    Some(made)
+}
+
+pub fn solve(p: &Program, src: &[u8], s: &mut State, u: &Uses) -> Option<Sets> {
+    let mut order: Vec<usize> = vec_new();
+    let e = system(&p,&src,&mut s,&u,&mut order)?;
+    let count = size(&s.table);
+    let mut rank = filled(count,usize::MAX)?;
+    let mut open = filled(count,2)?;
+    let mut changed = filled(count,0)?;
+    let mut needs: Vec<usize> = vec_new();
+    let mut need_from = filled(count,0)?;
+    let mut need_to = filled(count,0)?;
+    for i in 0usize..order.len() {
+        let a = get(&order,i);
+        if a >= rank.len() || a >= open.len() || a >= changed.len() || a >= e.from.len() || a >= e.to.len()
+            || a >= need_from.len() || a >= need_to.len() { return None; }
+        rank[a] = i;
+        open[a] = 0;
+        changed[a] = 1;
+        need_from[a] = needs.len();
+        if e.from[a] > e.to[a] { return None; }
+        for k in e.from[a]..e.to[a] {
+            if k >= e.rows.len() { return None; }
+            let mut found: Vec<usize> = vec_new();
+            let ok = gather(&s.table,e.rows[k],&mut found,DEEP)?;
+            for j in 0usize..found.len() {
+                let ok = note(&mut needs,get(&found,j));
+                if !ok { return None; }
+            }
+        }
+        let ok = set(&mut need_to,a,needs.len());
+    }
+    let from = filled(count,0)?;
+    let to = filled(count,0)?;
+    let mut env = filled(twice(count),0)?;
+    let mut sets = Sets { order: order, rank: rank, from: from, to: to, open: open, values: vec_new(), rounds: 0 };
+    let mut again = true;
+    let mut round = 0usize;
+    while again && round < 1000000usize
+        decreases 1000000-round
+    {
+        round += 1;
+        again = false;
+        // All sets of a round come from the sets of the round before, so
+        // the widened result does not depend on the order of the atoms.
+        let mut next = filled(count,0)?;
+        let mut later: Vec<usize> = vec_new();
+        for i in 0usize..sets.order.len() {
+            let a = get(&sets.order,i);
+            if a >= sets.open.len() || a >= need_from.len() || a >= need_to.len() || a >= next.len() { return None; }
+            if sets.open[a] == 1 { continue; }
+            if round > 1 && !stirred(&changed,&needs,need_from[a],need_to[a]) { continue; }
+            let mut fresh: Vec<usize> = vec_new();
+            let ok = advance(&s.table,&sets,&e,a,&mut env,&mut fresh)?;
+            let differs = !unchanged(&sets,a,&fresh);
+            if !ok || (round > ROUNDS && differs) {
+                next[a] = 2;
+            } else if differs {
+                next[a] = 1;
+                let ok = note(&mut later,fresh.len());
+                if !ok { return None; }
+                for k in 0usize..fresh.len() {
+                    let ok = note(&mut later,get(&fresh,k));
+                    if !ok { return None; }
+                }
+            }
+        }
+        let mut at = 0usize;
+        for i in 0usize..sets.order.len() {
+            let a = get(&sets.order,i);
+            if a >= next.len() || a >= changed.len() || a >= sets.open.len() || a >= sets.from.len() || a >= sets.to.len() { return None; }
+            changed[a] = 0;
+            if next[a] > 0 {
+                again = true;
+                changed[a] = 1;
+                if next[a] == 2 {
+                    sets.open[a] = 1;
+                } else {
+                    if at >= later.len() { return None; }
+                    let n = later[at];
+                    if n >= later.len()-at { return None; }
+                    sets.from[a] = sets.values.len();
+                    for k in 0usize..n {
+                        let ok = note(&mut sets.values,get(&later,at+1+k));
+                        if !ok { return None; }
+                    }
+                    let ok = set(&mut sets.to,a,sets.values.len());
+                    at += n+1;
+                }
+            }
+        }
+    }
+    if again || round > 1000000 { return None; }
+    sets.rounds = round;
+    Some(sets)
+}

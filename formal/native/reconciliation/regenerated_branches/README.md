@@ -2,13 +2,13 @@
 
 Use Kamotsu built from this checkout. The portable test checks both
 branch projections, restart corrections and control observations. The
-second command uses the [vector audit environment](../regenerated-run.md)
-to exercise the real file and packet readers on temporary examples.
+second command runs the file and [packet readers](../run_records/README.md)
+on temporary examples. It needs jq.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/regenerated_branches/test.sh"
-"$py" -OB "$d/regenerated_run.py" --controls
+sh "$d/regenerated_run.sh" --controls
 ```
 
 The [Makoto decoder](src/main.mkt) reads instruction words at scheduled
@@ -23,8 +23,8 @@ Rejoining process recordings preserves taken samples and adjusts only
 the three kind bits of fallthroughs. The program reports how many
 samples changed in each segment.
 
-The [observer](../regenerated_run.py) collects results for 57 changed
+The [driver](../regenerated_run.sh) collects results for 57 changed
 inputs, including the build records, control words, branch samples
-and packet stream. It also checks packets on both sides of the 4 MiB
-reader boundary. Running the controls alone does not qualify a model
+and packet stream. It also splits a stream of 120,000 packets that spans
+many reads. Running the controls alone does not qualify a model
 build or a retained recording.

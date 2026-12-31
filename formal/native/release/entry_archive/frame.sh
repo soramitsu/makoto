@@ -75,7 +75,7 @@ while IFS=$'\t' read -r name object_hash source_hash; do
     rel=${name//.//}
     dir=
     for folder in "${search[@]}"; do
-        if [[ -f $folder/$rel.olean ]] && "$suite" check-hash "$folder/$rel.olean" "$object_hash" >/dev/null 2>&1; then
+        if [[ -f $folder/$rel.olean ]] && confirm "$suite" check-hash "$folder/$rel.olean" "$object_hash" 2>/dev/null; then
             dir=$folder
             break
         fi
@@ -87,7 +87,7 @@ while IFS=$'\t' read -r name object_hash source_hash; do
     dirname "$dir/$rel.olean" >"$work/origins/$name"
     if [[ $dir = "$lib" ]]; then dir=$formal; fi
     cp "$dir/$rel.lean" "$target.lean"
-    "$suite" check-hash "$target.lean" "$source_hash" >/dev/null
+    confirm "$suite" check-hash "$target.lean" "$source_hash"
     case $name in
         audit.*|Makoto.*)
             mkdir -p "$generated/${rel%/*}"

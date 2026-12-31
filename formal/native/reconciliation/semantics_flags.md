@@ -122,7 +122,7 @@ reader accepts that path only in its exact form and treats it as a stop.
 
 ## Checks
 
-The [driver](semantics_flags.py) starts from the pinned LLVM listings, the C
+The [driver](semantics_flags.sh) starts from the pinned LLVM listings, the C
 model, the Sail sources and the reports of the earlier proofs.
 
 * Each of the five Sail decode clauses, the feature tests, `InITBlock` and the
@@ -148,8 +148,8 @@ of the body report. `--archive` compares all of it with the present sources.
 
 ## Trusted parts
 
-* The Lean kernel and the reader `semantics_flags_image.py`, which turns LLVM
-  text into the program data. It rejects every line outside its grammar.
+* The Lean kernel and the [LLVM reader](semantics_images/README.md), which turns
+  the text into the program data. It rejects every line outside its grammar.
 * The meaning that `SemanticsFlagMachine` and `SemanticsFlagMemory` give to
   LLVM instructions and to `malloc`, `free`, `realloc`, `strlen`,
   `__strcpy_chk` and `llvm.objectsize`.
@@ -198,7 +198,7 @@ decoder.
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_flags.py" \
+sh "$d/semantics_flags.sh" \
   --semantics "$e/qualification-semantics-20261222" \
   --integrated "$e/qualification-integrated-20261222" \
   --packet "$e/qualification-sail-20261221" \

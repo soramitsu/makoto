@@ -1,0 +1,473 @@
+// Registers, private stack bytes and pointer-preserving spills.
+use core_value::Split;
+use core_value::nothing;
+use core_value::term;
+use core_value::marked;
+use core_value::pointer;
+use core_value::refuse;
+use core_value::item;
+use core_value::keep_one;
+use core_value::same_value;
+use core_value::fresh;
+use core_value::extract;
+use core_value::join_bytes;
+use core_value::contents;
+use word_terms::num;
+use word_terms::boolean;
+use word_terms::resize;
+use std::bit_fields::sign_extend;
+
+pub fn state() -> Option<State> {
+    let mut regs: Vec<Value> = vec_new();
+    let room = vec_try_reserve(&mut regs,REGISTERS);
+    if !room { return None; }
+    for i in 0usize..REGISTERS invariant regs.len() == i invariant capacity(regs) >= REGISTERS {
+        vec_push(&mut regs,if i < NEGATIVE { nothing() } else { term(boolean(false)) });
+    }
+    let f = Flow { slotted:false,framed:false,mark:0,stage:0,paired:0,pc:0 };
+    Some(State { regs:regs,slot:vec_new(),cells:vec_new(),counts:vec_new(),flow:f })
+}
+
+pub fn pending() -> Pending {
+    Pending { flows:vec_new(),sizes:vec_new(),values:vec_new(),counts:vec_new() }
+}
+
+pub fn suspend(p: &mut Pending, s: &State) -> Option<()> {
+    if s.regs.len() != REGISTERS { return None; }
+    let a = vec_try_reserve(&mut p.values,REGISTERS);
+    if !a { return None; }
+    vec_extend_from_slice(&mut p.values,&s.regs);
+    let b = vec_try_reserve(&mut p.values,s.slot.len());
+    if !b { return None; }
+    vec_extend_from_slice(&mut p.values,&s.slot);
+    let c = vec_try_reserve(&mut p.values,s.cells.len());
+    if !c { return None; }
+    vec_extend_from_slice(&mut p.values,&s.cells);
+    let d = vec_try_reserve(&mut p.counts,s.counts.len());
+    if !d { return None; }
+    vec_extend_from_slice(&mut p.counts,&s.counts);
+    let e = vec_try_reserve(&mut p.sizes,1);
+    if !e { return None; }
+    vec_push(&mut p.sizes,[s.slot.len(),s.cells.len(),s.counts.len()]);
+    let f = vec_try_reserve(&mut p.flows,1);
+    if !f { return None; }
+    vec_push(&mut p.flows,s.flow);
+    Some(())
+}
+
+// Move the last n values into an empty vector, keeping their order.
+fn unload(from: &mut Vec<Value>, n: usize) -> Option<Vec<Value>> uses alloc {
+    if n > from.len() { return None; }
+    let at = from.len()-n;
+    let mut out: Vec<Value> = vec_new();
+    for i in at..from.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room || i >= from.len() { return None; }
+        vec_push(&mut out,from[i]);
+    }
+    let mut left = n;
+    while left > 0 decreases left {
+        left = left-1;
+        let size = from.len();
+        if size == 0 { return None; }
+        let gone = vec_remove(&mut from,size-1);
+    }
+    Some(out)
+}
+
+fn recount(from: &mut Vec<u32>, n: usize) -> Option<Vec<u32>> uses alloc {
+    if n > from.len() { return None; }
+    let at = from.len()-n;
+    let mut out: Vec<u32> = vec_new();
+    for i in at..from.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room || i >= from.len() { return None; }
+        vec_push(&mut out,from[i]);
+    }
+    let mut left = n;
+    while left > 0 decreases left {
+        left = left-1;
+        let size = from.len();
+        if size == 0 { return None; }
+        let gone = vec_remove(&mut from,size-1);
+    }
+    Some(out)
+}
+
+pub fn take_up(p: &mut Pending, s: &mut State) -> Option<bool> {
+    if p.flows.len() == 0 { return Some(false); }
+    let top = p.flows.len();
+    let end = p.sizes.len();
+    if end == 0 { return None; }
+    let flow = vec_remove(&mut p.flows,top-1);
+    let pair = vec_remove(&mut p.sizes,end-1);
+    let cells = unload(&mut p.values,pair[1])?;
+    let slot = unload(&mut p.values,pair[0])?;
+    let regs = unload(&mut p.values,REGISTERS)?;
+    s.cells = cells;
+    s.slot = slot;
+    s.regs = regs;
+    // A finished path has given its counts away, so size them again.
+    let counts = recount(&mut p.counts,pair[2])?;
+    s.counts = counts;
+    s.flow = flow;
+    Some(true)
+}
+
+pub fn peek(s: &State, r: usize) -> Value {
+    if r >= s.regs.len() { return nothing(); }
+    s.regs[r]
+}
+
+pub fn place(s: &mut State, r: usize, v: Value) -> Option<()> {
+    if r >= s.regs.len() { return None; }
+    s.regs[r] = v;
+    Some(())
+}
+
+pub fn get(m: &mut Model, s: &mut State, r: usize, bits: u32) -> Option<Word> {
+    if r == 31 { return Some(num(0,bits)); }
+    if r >= 18 && !(s.flow.framed && r >= 19 && r < 30) {
+        refuse(&mut m,b"reserved or callee-saved register");
+        return None;
+    }
+    if peek(&s,r).tag == 0 {
+        let any = fresh(&mut m,b"scratch",r as u64,b"",64)?;
+        place(&mut s,r,term(any))?;
+    }
+    let v = peek(&s,r);
+    if v.tag != 1 {
+        refuse(&mut m,b"object pointer arithmetic");
+        return None;
+    }
+    let w = resize(&mut m.terms,v.word,bits)?;
+    Some(w)
+}
+
+pub fn put(m: &mut Model, s: &mut State, r: usize, w: Word) -> Option<()> {
+    if r >= 18 && r < 31 && !(s.flow.framed && r >= 19 && r < 30) {
+        refuse(&mut m,b"reserved or callee-saved register write");
+        return None;
+    }
+    if r == 31 { return Some(()); }
+    let full = resize(&mut m.terms,w,64)?;
+    place(&mut s,r,term(full))?;
+    Some(())
+}
+
+pub fn stack_write(m: &mut Model, s: &mut State, at: i64, bits: u32, v: Value) -> Option<()> {
+    if !s.flow.framed { return None; }
+    let n = (bits/8) as usize;
+    if at < 0 || n > s.cells.len() || at as u64 > (s.cells.len()-n) as u64 {
+        refuse(&mut m,b"out-of-frame stack store");
+        return None;
+    }
+    let base = at as usize;
+    if v.tag != 1 {
+        if bits != 64 {
+            refuse(&mut m,b"partially stored address");
+            return None;
+        }
+        let id = keep_one(&mut m,v)?;
+        for j in 0usize..8usize {
+            let p = base +% j;
+            if p >= s.cells.len() { return None; }
+            s.cells[p] = Value { tag:12,word:boolean(false),at:id,len:j };
+        }
+        return Some(());
+    }
+    let w = v.word;
+    if w.width != bits {
+        refuse(&mut m,b"stack store width");
+        return None;
+    }
+    let literal = m.concrete && w.kind == 0;
+    let whole = ((w.high as u128) <<% 64) | (w.literal as u128);
+    let mut first = 0u64;
+    for j in 0usize..n {
+        let mut part = num(0,8);
+        if literal {
+            if j >= 16 { return None; }
+            part = num(whole >> (8*(j as u32)),8);
+        } else {
+            if j > 65535 { return None; }
+            part = extract(&mut m,w,8*(j as u32),8)?;
+            if m.concrete {
+                let id = keep_one(&mut m,term(part))?;
+                if j == 0 { first = id; }
+            }
+        }
+        let p = base +% j;
+        if p >= s.cells.len() { return None; }
+        s.cells[p] = term(part);
+    }
+    if m.concrete && !literal {
+        // Joining the identical complete sequence of little-endian byte
+        // projections reconstructs the original symbolic register.
+        if first > usize::MAX as u64 { return None; }
+        let room = vec_try_reserve(&mut m.splits,1);
+        if !room { return None; }
+        vec_push(&mut m.splits,Split { first:first as usize,count:n,whole:w });
+    }
+    Some(())
+}
+
+fn whole(m: &Model, cells: &[Value], base: usize, n: usize) -> Option<Word> {
+    let mut i = m.splits.len();
+    while i > 0 decreases i {
+        i = i-1;
+        if i >= m.splits.len() { return None; }
+        let split = m.splits[i];
+        if split.count == n {
+            let mut j = 0usize;
+            while j < n decreases n-j {
+                let p = base +% j;
+                if p >= cells.len() { return None; }
+                match item(&m,(split.first +% j) as u64) {
+                    Some(x) => { if !same_value(&m,x,cells[p]) { break; } },
+                    None => { return None; },
+                }
+                j = j+1;
+            }
+            if j >= n { return Some(split.whole); }
+        }
+    }
+    None
+}
+
+pub fn stack_read(m: &mut Model, s: &State, at: i64, bits: u32) -> Option<Value> {
+    if !s.flow.framed { return None; }
+    let n = (bits/8) as usize;
+    if at < 0 || n > s.cells.len() || at as u64 > (s.cells.len()-n) as u64 {
+        refuse(&mut m,b"out-of-frame stack load");
+        return None;
+    }
+    let base = at as usize;
+    if n == 0 || base >= s.cells.len() { return None; }
+    let first = s.cells[base];
+    if first.tag == 12 {
+        let mut complete = bits == 64;
+        for j in 0usize..n {
+            let p = base +% j;
+            if p >= s.cells.len() { return None; }
+            let wanted = Value { tag:12,word:first.word,at:first.at,len:j };
+            if !same_value(&m,wanted,s.cells[p]) { complete = false; }
+        }
+        if !complete {
+            refuse(&mut m,b"fragmented saved register");
+            return None;
+        }
+        return item(&m,first.at);
+    }
+    let mut bytes: Vec<Word> = vec_new();
+    let mut literal = m.concrete && n <= 16;
+    let mut total = 0u128;
+    for j in 0usize..n {
+        let p = base +% j;
+        if p >= s.cells.len() { return None; }
+        let c = s.cells[p];
+        if c.tag != 1 {
+            refuse(&mut m,b"partially numeric stack load");
+            return None;
+        }
+        if c.word.kind != 0 { literal = false; }
+        if j < 16 { total = total | ((c.word.literal as u128) <<% (8*(j as u32))); }
+        let room = vec_try_reserve(&mut bytes,1);
+        if !room { return None; }
+        vec_push(&mut bytes,c.word);
+    }
+    match whole(&m,&s.cells,base,n) {
+        Some(w) => { return Some(term(w)); },
+        None => {},
+    }
+    if literal { return Some(term(num(total,bits))); }
+    let w = join_bytes(&mut m,&bytes)?;
+    Some(term(w))
+}
+
+pub fn slot_store(m: &mut Model, s: &mut State, base: usize, at: i64, w: Word) -> Option<()> {
+    if peek(&s,base).tag != 9 {
+        refuse(&mut m,b"store outside indirect return slot");
+        return None;
+    }
+    if !s.flow.slotted { return None; }
+    let n = (w.width/8) as usize;
+    if at < 0 || n > s.slot.len() || at as u64 > (s.slot.len()-n) as u64 {
+        refuse(&mut m,b"out-of-bounds return slot store");
+        return None;
+    }
+    for j in 0usize..n {
+        if j > 65535 { return None; }
+        let part = extract(&mut m,w,8*(j as u32),8)?;
+        let p = (at as usize) +% j;
+        if p >= s.slot.len() { return None; }
+        s.slot[p] = term(part);
+    }
+    Some(())
+}
+
+fn saved(s: &State) -> bool {
+    for r in 19usize..31usize {
+        let v = peek(&s,r);
+        if v.tag != 11 || v.at != r as u64 { return false; }
+    }
+    true
+}
+
+fn frame(m: &mut Model, s: &mut State, imm: u32) -> Option<()> uses alloc {
+    if s.flow.framed || imm == 0 || imm > 4096 || imm%16 != 0 {
+        refuse(&mut m,b"unsupported stack allocation");
+        return None;
+    }
+    let mut cells: Vec<Value> = vec_new();
+    for j in 0u32..imm {
+        let byte = fresh(&mut m,b"stack",j as u64,b"",8)?;
+        let room = vec_try_reserve(&mut cells,1);
+        if !room { return None; }
+        vec_push(&mut cells,term(byte));
+    }
+    s.cells = cells;
+    s.flow.framed = true;
+    for r in 19usize..31usize { place(&mut s,r,marked(11,r as u64))?; }
+    Some(())
+}
+
+// The displacement of a stack pointer, with SP itself at zero.
+fn origin(s: &State, r: usize) -> Option<i64> {
+    if r == 31 { return Some(0); }
+    let v = peek(&s,r);
+    if v.tag == 10 { Some(v.at as% i64) } else { None }
+}
+
+fn single(m: &mut Model, s: &mut State, w: u32, base: i64) -> Option<()> uses alloc {
+    let d = (w & 31) as usize;
+    let n = 1u32 <<% (w >> 30);
+    let mut at = base +% (((w >> 10) & 4095) *% n) as i64;
+    if (w & 0x3f800000) != 0x39000000 {
+        at = base +% sign_extend(((w >> 12) & 511) as u64,9)?;
+    }
+    if (w >> 22) & 1 == 0 {
+        let v = get(&mut m,&mut s,d,8*%n)?;
+        stack_write(&mut m,&mut s,at,8*%n,term(v))?;
+        return Some(());
+    }
+    let v = stack_read(&mut m,&s,at,8*%n)?;
+    if v.tag == 1 {
+        put(&mut m,&mut s,d,v.word)?;
+        return Some(());
+    }
+    if n != 8 || d >= 18 {
+        refuse(&mut m,b"stack pointer load register");
+        return None;
+    }
+    place(&mut s,d,v)?;
+    Some(())
+}
+
+fn pair(m: &mut Model, s: &mut State, w: u32, base: i64) -> Option<()> uses alloc {
+    let d = (w & 31) as usize;
+    let t = ((w >> 10) & 31) as usize;
+    let at = base +% (sign_extend(((w >> 15) & 127) as u64,7)? *% 8);
+    if (w >> 22) & 1 != 0 {
+        if d == t || d == 18 || t == 18 {
+            refuse(&mut m,b"invalid stack pair load");
+            return None;
+        }
+        let a = stack_read(&mut m,&s,at,64)?;
+        if d != 31 { place(&mut s,d,a)?; }
+        let b = stack_read(&mut m,&s,at +% 8,64)?;
+        if t != 31 { place(&mut s,t,b)?; }
+        return Some(());
+    }
+    let mut a = peek(&s,d);
+    if a.tag == 0 { let w0 = get(&mut m,&mut s,d,64)?; a = term(w0); }
+    stack_write(&mut m,&mut s,at,64,a)?;
+    let mut b = peek(&s,t);
+    if b.tag == 0 { let w1 = get(&mut m,&mut s,t,64)?; b = term(w1); }
+    stack_write(&mut m,&mut s,at +% 8,64,b)?;
+    Some(())
+}
+
+pub fn stack_step(m: &mut Model, s: &mut State, w: u32) -> Option<bool> {
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let imm = (w >> 10) & 4095;
+    if (w & 0xffc003ff) == 0xd10003ff {
+        frame(&mut m,&mut s,imm)?;
+        return Some(true);
+    }
+    if !s.flow.framed { return Some(false); }
+    if (w & 0xffc003ff) == 0x910003ff {
+        if imm as usize != s.cells.len() || !saved(&s) {
+            refuse(&mut m,b"unrestored callee-saved register, LR or SP");
+            return None;
+        }
+        s.flow.framed = false;
+        s.cells = vec_new();
+        for r in 19usize..31usize { place(&mut s,r,nothing())?; }
+        return Some(true);
+    }
+    let base = origin(&s,n);
+    let top = w & 0xffc00000;
+    if top == 0x91000000 {
+        match base {
+            Some(at) => {
+                if d == 18 || d == 30 || d == 31 {
+                    refuse(&mut m,b"stack pointer destination");
+                    return None;
+                }
+                place(&mut s,d,marked(10,(at +% imm as i64) as% u64))?;
+                return Some(true);
+            },
+            None => {},
+        }
+    }
+    if (w & 0xffe0ffe0) == 0xaa0003e0 {
+        let from = ((w >> 16) & 31) as usize;
+        if d == 18 || d == 30 || d == 31 || from == 18 || from == 30 {
+            refuse(&mut m,b"saved register move");
+            return None;
+        }
+        let mut v = peek(&s,from);
+        if v.tag == 0 { let any = get(&mut m,&mut s,from,64)?; v = term(any); }
+        place(&mut s,d,v)?;
+        return Some(true);
+    }
+    if top == 0x3dc00000 && peek(&s,n).tag == 2 {
+        if imm != 0 || d != 0 {
+            refuse(&mut m,b"SIMD descriptor read");
+            return None;
+        }
+        let b = contents(&m,peek(&s,n))?;
+        place(&mut s,WIDE,nothing())?;
+        place(&mut s,DATA,pointer(num(0,64)))?;
+        place(&mut s,SIZE,term(b.length))?;
+        return Some(true);
+    }
+    match base {
+        Some(at) => {
+            if top == 0x3d800000 {
+                if d != 0 || peek(&s,DATA).tag == 0 {
+                    refuse(&mut m,b"uninitialized SIMD descriptor spill");
+                    return None;
+                }
+                let off = at +% (16*%imm) as i64;
+                let low = peek(&s,DATA);
+                let high = peek(&s,SIZE);
+                stack_write(&mut m,&mut s,off,64,low)?;
+                stack_write(&mut m,&mut s,off +% 8,64,high)?;
+                return Some(true);
+            }
+            if (w & 0xff800000) == 0xa9000000 {
+                pair(&mut m,&mut s,w,at)?;
+                return Some(true);
+            }
+            if (w & 0x3f800000) == 0x39000000 || (w & 0x3fa00c00) == 0x38000000 {
+                single(&mut m,&mut s,w,at)?;
+                return Some(true);
+            }
+        },
+        None => {},
+    }
+    Some(false)
+}

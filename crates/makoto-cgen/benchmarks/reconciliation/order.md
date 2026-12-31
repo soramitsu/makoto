@@ -62,7 +62,9 @@ causes exit code 2 after writing the per-block results.
 ```sh
 work=$(mktemp -d)
 export KAMOTSU="$(command -v kamotsu)"
-python3.12 -OB formal/native/reconciliation/qualify_collected.py --consistency \
+sh formal/native/toolchain.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
+PYTHON=python3.12 sh formal/native/reconciliation/qualify_collected.sh --consistency \
   --evidence target/services-02 --output "$work/comparisons"
 ```
 
