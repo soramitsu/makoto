@@ -195,23 +195,6 @@ for request in file inputs release; do
     silent packet_records $request "no answer from packet_records $request" $semantics "$(at semantics)"
 done
 
-packet=$model/packets/qualification-assurance-20261224
-refuse 1 'invalid Sail archive or source binding' $assurance "$packet"
-cp "$model/x5" "$model/repo/src/x5"
-drive assurance $assurance "$packet" --jobs 1
-silent sail_archive files 'no answer from sail_archive files' $assurance "$packet"
-silent packets parents 'no answer from packets parents' $assurance "$packet"
-for request in current reports assurance real restored; do
-    silent packet_records $request "no answer from packet_records $request" $assurance "$packet"
-done
-cp "$packet/SHA256SUMS" "$work/sums"
-hold "$packet/superseded/src/x5"
-echo y >"$packet/superseded/src/x5"
-reseal "$packet"
-refuse 1 'changed source src/x5' $assurance "$packet"
-back "$packet/superseded/src/x5"
-cp "$work/sums" "$packet/SHA256SUMS"
-
 # A jq that ends with status 0 and prints nothing must not make a check
 # disappear. Silence the first call of each kind, one per run. A kind that
 # an earlier driver showed is not repeated.
@@ -256,6 +239,25 @@ silent_jq() { # DRIVER ARGUMENTS
 silent_jq $semantics --stage retry "$(at retry)" --jobs 1
 silent_jq $semantics --stage effects "$own"
 silent_jq $semantics "$(at semantics)" --jobs 1
+
+packet=$model/packets/qualification-assurance-20261224
+refuse 1 'invalid Sail archive or source binding' $assurance "$packet"
+# The packets above need the first version of this file.
+cp "$model/x5" "$model/repo/src/x5"
+drive assurance $assurance "$packet" --jobs 1
+silent sail_archive files 'no answer from sail_archive files' $assurance "$packet"
+silent packets parents 'no answer from packets parents' $assurance "$packet"
+for request in current reports assurance real restored; do
+    silent packet_records $request "no answer from packet_records $request" $assurance "$packet"
+done
+cp "$packet/SHA256SUMS" "$work/sums"
+hold "$packet/superseded/src/x5"
+echo y >"$packet/superseded/src/x5"
+reseal "$packet"
+refuse 1 'changed source src/x5' $assurance "$packet"
+back "$packet/superseded/src/x5"
+cp "$work/sums" "$packet/SHA256SUMS"
+
 silent_jq $assurance "$packet" --jobs 1
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'a silent jq left temporary files' >&2; exit 1; }
 diff "$here/calls.txt" "$work/calls.txt" >&2
