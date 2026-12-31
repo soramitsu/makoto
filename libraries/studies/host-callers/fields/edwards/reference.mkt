@@ -1,0 +1,384 @@
+// Edwards and Montgomery arithmetic for the comparison, independent of the
+// library. A field element has eight 32-bit digits below p = 2^255 - 19. A
+// product is the full 16-digit integer, folded with 2^256 = 38 (mod p). Points
+// use projective coordinates without the library's product coordinate, and
+// their branches depend on the public vectors.
+
+pub fn zero() -> [u64; 8] {
+    return [0; 8];
+}
+
+pub fn small(n: u64) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    out[0] = n % 4294967296;
+    out[1] = n / 4294967296;
+    return out;
+}
+
+const PRIME: [u64; 8] = [
+    4294967277, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 2147483647,
+];
+
+fn below_prime(a: &[u64; 8]) -> bool {
+    for i in 0usize..8 {
+        let at = 7 - i;
+        if a[at] != PRIME[at] { return a[at] < PRIME[at]; }
+    }
+    false
+}
+
+// The canonical digits of a + 2^256 * high.
+fn settle(a: &[u64; 8], high: u64) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for i in 0usize..8 { out[i] = a[i]; }
+    let mut over = high;
+    for turn in 0usize..3 {
+        let mut carry = 38 * over;
+        for i in 0usize..8 {
+            let sum = out[i] + carry;
+            out[i] = sum % 4294967296;
+            carry = sum / 4294967296;
+        }
+        over = carry;
+    }
+    assert over == 0;
+    // The remaining 256 bits hold p at most twice.
+    for turn in 0usize..2 {
+        let done = below_prime(&out);
+        if !done {
+            let mut borrow: u64 = 0;
+            for i in 0usize..8 {
+                let next = 4294967296 + out[i] - PRIME[i] - borrow;
+                out[i] = next % 4294967296;
+                borrow = 1 - next / 4294967296;
+            }
+        }
+    }
+    return out;
+}
+
+pub fn plus(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+    let mut sum = [0u64; 8];
+    let mut carry: u64 = 0;
+    for i in 0usize..8 {
+        let next = a[i] + b[i] + carry;
+        sum[i] = next % 4294967296;
+        carry = next / 4294967296;
+    }
+    return settle(&sum, carry);
+}
+
+pub fn negative(a: &[u64; 8]) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    let mut borrow: u64 = 0;
+    for i in 0usize..8 {
+        let next = 4294967296 + PRIME[i] - a[i] - borrow;
+        out[i] = next % 4294967296;
+        borrow = 1 - next / 4294967296;
+    }
+    return settle(&out, 0);
+}
+
+pub fn minus(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+    let other = negative(&b);
+    return plus(&a, &other);
+}
+
+pub fn times(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+    let mut wide = [0u64; 16];
+    for i in 0usize..8 {
+        let mut carry: u64 = 0;
+        for j in 0usize..8 {
+            let next = wide[i + j] + a[i] * b[j] + carry;
+            wide[i + j] = next % 4294967296;
+            carry = next / 4294967296;
+        }
+        wide[i + 8] = carry;
+    }
+    let mut low = [0u64; 8];
+    let mut over: u64 = 0;
+    for i in 0usize..8 {
+        let next = wide[i] + 38 * wide[i + 8] + over;
+        low[i] = next % 4294967296;
+        over = next / 4294967296;
+    }
+    return settle(&low, over);
+}
+
+// p - 2, (p + 3) / 8 = 2^252 - 2 and (p - 1) / 4 = 2^253 - 5
+const INVERSE: [u64; 8] = [
+    4294967275, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 2147483647,
+];
+const ROOT: [u64; 8] = [
+    4294967294, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 268435455,
+];
+const QUARTER: [u64; 8] = [
+    4294967291, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 536870911,
+];
+
+fn bit(digits: &[u64; 8], at: usize) -> bool {
+    (digits[at / 32] >> ((at % 32) as u32)) & 1 == 1
+}
+
+fn power(a: &[u64; 8], exponent: &[u64; 8]) -> [u64; 8] {
+    let mut out = small(1);
+    for i in 0usize..256 {
+        out = times(&out, &out);
+        if bit(&exponent, 255 - i) { out = times(&out, &a); }
+    }
+    return out;
+}
+
+/// The inverse, or zero for zero.
+pub fn invert(a: &[u64; 8]) -> [u64; 8] {
+    return power(&a, &INVERSE);
+}
+
+/// Little-endian digits of 32 bytes, which may reach 2^256.
+pub fn digits(data: &[u8; 32]) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for i in 0usize..32 { out[i / 4] = out[i / 4] | ((data[i] as u64) << ((8 * (i % 4)) as u32)); }
+    return out;
+}
+
+/// The field element of an integer below 2^256.
+pub fn element(value: &[u64; 8]) -> [u64; 8] {
+    return settle(&value, 0);
+}
+
+pub fn bytes(a: &[u64; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = ((a[i / 4] >> ((8 * (i % 4)) as u32)) & 255) as u8; }
+    return out;
+}
+
+// ---- Points -----------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct Point {
+    x: [u64; 8],
+    y: [u64; 8],
+    z: [u64; 8],
+}
+
+/// The curve constant d = -121665 / 121666, a square root of -1 and the point
+/// with y = 4 / 5 and an even x.
+#[derive(Copy)]
+pub struct Curve {
+    d: [u64; 8],
+    root: [u64; 8],
+    pub base: Point,
+}
+
+pub fn neutral() -> Point {
+    let one = small(1);
+    let none = small(0);
+    return Point { x: none, y: one, z: one };
+}
+
+/// Add any two points. The formulas have no exception because d is not a square.
+pub fn add(c: &Curve, p: &Point, q: &Point) -> Point {
+    let a = times(&p.z, &q.z);
+    let b = times(&a, &a);
+    let xx = times(&p.x, &q.x);
+    let yy = times(&p.y, &q.y);
+    let cross = times(&xx, &yy);
+    let e = times(&c.d, &cross);
+    let f = minus(&b, &e);
+    let g = plus(&b, &e);
+    let left = plus(&p.x, &p.y);
+    let right = plus(&q.x, &q.y);
+    let both = times(&left, &right);
+    let part = minus(&both, &xx);
+    let mixed = minus(&part, &yy);
+    let af = times(&a, &f);
+    let ag = times(&a, &g);
+    let sum = plus(&xx, &yy);
+    let x = times(&af, &mixed);
+    let y = times(&ag, &sum);
+    let z = times(&f, &g);
+    return Point { x: x, y: y, z: z };
+}
+
+pub fn opposite(p: &Point) -> Point {
+    let x = negative(&p.x);
+    return Point { x: x, y: p.y, z: p.z };
+}
+
+pub fn same(p: &Point, q: &Point) -> bool {
+    let a = times(&p.x, &q.z);
+    let b = times(&q.x, &p.z);
+    let c = times(&p.y, &q.z);
+    let d = times(&q.y, &p.z);
+    a == b && c == d
+}
+
+/// A multiple of a point by any integer below 2^256.
+pub fn scale(c: &Curve, n: &[u64; 8], p: &Point) -> Point {
+    let mut out = neutral();
+    for i in 0usize..256 {
+        out = add(&c, &out, &out);
+        if bit(&n, 255 - i) { out = add(&c, &out, &p); }
+    }
+    return out;
+}
+
+/// The y coordinate with the parity of x in the highest bit.
+pub fn encode(p: &Point) -> [u8; 32] {
+    let inverse = invert(&p.z);
+    let x = times(&p.x, &inverse);
+    let y = times(&p.y, &inverse);
+    let mut out = bytes(&y);
+    out[31] = out[31] + 128 * ((x[0] % 2) as u8);
+    return out;
+}
+
+/// Decode as in RFC 8032, section 5.1.3. A strict decoder refuses y of p and
+/// above and a zero x with a sign. Otherwise y is reduced and that sign ignored.
+pub fn decode(c: &Curve, data: &[u8; 32], strict: bool) -> Option<Point> {
+    let sign = (data[31] / 128) as u64;
+    let mut raw = digits(&data);
+    raw[7] = raw[7] % 2147483648;
+    let y = element(&raw);
+    if strict && y != raw { return None; }
+    let one = small(1);
+    let square = times(&y, &y);
+    let over = minus(&square, &one);
+    let part = times(&c.d, &square);
+    let under = plus(&part, &one);
+    let inverse = invert(&under);
+    let wanted = times(&over, &inverse);
+    let mut x = power(&wanted, &ROOT);
+    let mut found = times(&x, &x);
+    if found != wanted {
+        x = times(&x, &c.root);
+        found = times(&x, &x);
+        if found != wanted { return None; }
+    }
+    let none = small(0);
+    if strict && x == none && sign == 1 { return None; }
+    if x[0] % 2 != sign { x = negative(&x); }
+    Some(Point { x: x, y: y, z: one })
+}
+
+pub fn curve() -> Option<Curve> {
+    let two = small(2);
+    let top = small(121665);
+    let bottom = small(121666);
+    let part = negative(&top);
+    let under = invert(&bottom);
+    let d = times(&part, &under);
+    let root = power(&two, &QUARTER);
+    let start = neutral();
+    let mut c = Curve { d: d, root: root, base: start };
+    let four = small(4);
+    let five = small(5);
+    let fifth = invert(&five);
+    let y = times(&four, &fifth);
+    let encoded = bytes(&y);
+    let base = decode(&c, &encoded, true)?;
+    c.base = base;
+    Some(c)
+}
+
+// ---- Predicates -------------------------------------------------------------
+
+/// The order of the base point: 2^252 + 27742317777372353535851937790883648493.
+pub const ORDER: [u64; 8] = [1559614445, 1477600026, 2734136534, 350157278, 0, 0, 0, 268435456];
+
+/// A canonical encoding of a point of exactly this order.
+pub fn admitted(c: &Curve, key: &[u8; 32]) -> bool {
+    let decoded = decode(&c, &key, true);
+    let point = match decoded { Some(p) => p, None => { return false; } };
+    let none = neutral();
+    let trivial = same(&point, &none);
+    let multiple = scale(&c, &ORDER, &point);
+    let closed = same(&multiple, &none);
+    closed && !trivial
+}
+
+/// S * B = R + k * A for a scalar S below the order, a strict R and two points
+/// outside the subgroup of order eight. K is the reduced challenge.
+pub fn equation(c: &Curve, key: &[u8; 32], nonce: &[u8; 32], scalar: &[u8; 32], k: &[u8; 32]) -> bool {
+    let s = digits(&scalar);
+    let mut below = false;
+    let mut decided = false;
+    for i in 0usize..8 {
+        let at = 7 - i;
+        if !decided && s[at] != ORDER[at] {
+            below = s[at] < ORDER[at];
+            decided = true;
+        }
+    }
+    if !below { return false; }
+    let first = decode(&c, &key, false);
+    let signer = match first { Some(p) => p, None => { return false; } };
+    let second = decode(&c, &nonce, true);
+    let point = match second { Some(p) => p, None => { return false; } };
+    let none = neutral();
+    let eight = small(8);
+    let a = scale(&c, &eight, &signer);
+    let b = scale(&c, &eight, &point);
+    if same(&a, &none) { return false; }
+    if same(&b, &none) { return false; }
+    let left = scale(&c, &s, &c.base);
+    let challenge = digits(&k);
+    let multiple = scale(&c, &challenge, &signer);
+    let right = add(&c, &point, &multiple);
+    same(&left, &right)
+}
+
+/// The Montgomery ladder of RFC 7748, following a pair with difference u.
+pub fn montgomery(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32] {
+    let mut n = digits(&scalar);
+    n[0] = n[0] - n[0] % 8;
+    n[7] = n[7] % 1073741824 + 1073741824;
+    let mut raw = digits(&coordinate);
+    raw[7] = raw[7] % 2147483648;
+    let u = element(&raw);
+    let factor = small(121666);
+    let mut x = small(1);
+    let mut z = small(0);
+    let mut y = u;
+    let mut w = small(1);
+    for i in 0usize..255 {
+        let one = bit(&n, 254 - i);
+        if one {
+            let a = x;
+            let b = z;
+            x = y;
+            z = w;
+            y = a;
+            w = b;
+        }
+        let left = times(&x, &y);
+        let right = times(&z, &w);
+        let across = times(&z, &y);
+        let back = times(&x, &w);
+        let sum = plus(&x, &z);
+        let gap = minus(&x, &z);
+        let high = times(&sum, &sum);
+        let low = times(&gap, &gap);
+        let delta = minus(&high, &low);
+        let part = times(&factor, &delta);
+        let inner = plus(&low, &part);
+        x = times(&high, &low);
+        z = times(&delta, &inner);
+        let straight = minus(&left, &right);
+        let twisted = minus(&across, &back);
+        y = times(&straight, &straight);
+        let squared = times(&twisted, &twisted);
+        w = times(&u, &squared);
+        if one {
+            let a = x;
+            let b = z;
+            x = y;
+            z = w;
+            y = a;
+            w = b;
+        }
+    }
+    let inverse = invert(&z);
+    let out = times(&x, &inverse);
+    return bytes(&out);
+}

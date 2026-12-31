@@ -1,23 +1,26 @@
 # Field arithmetic and streaming digests
 
 These are [trial dependencies](../sources.toml) of the client, configuration
-reader and peer. To reproduce the component checks, use Python 3.11 or
-newer, a C11 compiler and local Git objects for the pinned `blst`, `sha2`,
-`curve25519_dalek` and `blake2` libraries. From the workspace root run
+reader and peer. To reproduce the component checks, use a C11 compiler, the
+Makoto tools and local Git objects for the pinned `blst`, `sha2`,
+`curve25519_dalek` and `blake2` libraries. Export each library as the catalog
+has it and an `--original` host program with the trial patches. With `KAMOTSU`
+set to the prover, run from the workspace root
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu -p makotoc
-bin=${CARGO_TARGET_DIR:-target}/release
-python3 -B libraries/studies/host-callers/fields/check.py \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc" --controls --sanitize
+study=libraries/studies/host-callers
+work=$(mktemp -d)
+python3 -B "$study/export.py" --original iroha "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+for name in blst curve25519_dalek blake2; do
+    python3 -B libraries/checkout.py --export-release "$name" "$work/$name"
+    sh "$study/fields/check.sh" "$KAMOTSU" "$work/proofs" "$name" "$work/$name" "$work/iroha" --controls --sanitize
+done
 ```
 
-Omit `--sanitize` outside Apple ARM64. Use `--package` with one of the
-three library names to select it. For the optional Dalek comparison pass
-`--reference` with the [separately built Rust executable](edwards/README.md).
-The [runner](check.py) freezes both tools, works on temporary exports,
-hides Lean and elan and disables the evidence cache.
+Omit `--sanitize` outside Apple ARM64. The [runner](check.sh) works on
+temporary copies, hides Lean and elan and disables the evidence cache.
 
 ## Complete sources under a 0.2 consumer
 
@@ -26,7 +29,7 @@ full machine-word slice bound. An empty 0.2 main would exercise a smaller
 domain. Each dependency stays at 0.1 with every public operation and every
 original test. The checkout test compares public signatures, struct fields
 and test bodies against the pinned originals. Only BLAKE2 adds proof blocks and
-loop invariants inside the tests. The [comparison](../../blake2_tests.py)
+loop invariants inside the tests. The [comparison](blake2/original.awk)
 removes those annotations before checking the original statements.
 
 | Dependency | Before | Trial | Open assertions | Previously open IDs replayed | Open IDs retired |
@@ -65,7 +68,7 @@ have separate source inventories and release gates.
   These contracts prove both stream widths across a full block, the
   fork and personalized digests. Of 27 original assertions, only the
   split range comparison remains open. The table counts reused IDs.
-  The [statement comparison](blake2/adapter.py) also tracks checks
+  The [statement comparison](blake2/linked.awk) also tracks checks
   that moved past new proof steps.
 
 ## Execution and isolated releases
@@ -73,25 +76,26 @@ have separate source inventories and release gates.
 The separate runtime probes execute all 24 test bodies with their original
 assertion expressions as Boolean checks. Passing these checks supplies
 finite examples only. It leaves all 12 open proof obligations in the three
-linked inventories above.
+linked inventories above. The [example run](../diagnostics/examples.mkt) of the
+client export executes the BLS and BLAKE2 tests too, with every contract checked.
 
-* The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
+* The [BLS probe](blst/compare.sh) evaluates 12 conditions across seven
   tests. The isolated library omits only `basic_field_arithmetic`,
   `frobenius_squared_cycles_and_conjugates_the_quadratic_extension` and
   `hash_to_curve_consumes_only_the_initialized_prefix`. It keeps all
   eight public operations, helpers, 16 examples, four fully replayed tests
   and the SHA-2 dependency. The isolated release passes 48 cases and
   replays 1,030 obligations. Its locked rebuild reproduces 1,033 files.
-  The [C comparison](blst/README.md) checks 40,762 results across public
+  The [comparison](blst/README.md) checks 40,762 results across public
   verification and private arithmetic.
-* The [Edwards binary](edwards/README.md) evaluates nine conditions in
-  seven tests. It compares 2,550 arithmetic outputs to Python integers
-  and checks 102 encoding boundaries and 100 known predicate pairs. The optional Rust executable
-  supplies all 255 predicate pairs. No Edwards library release is claimed.
-* The [BLAKE2 probe](blake2/runtime.py) checks 27 assertion sites across
+* The [Edwards comparison](edwards/README.md) evaluates nine conditions in
+  seven tests. It compares 2,550 arithmetic outputs to exact integers
+  and checks 102 encoding boundaries, 100 known predicate pairs and all 255
+  pairs of its reference. No Edwards library release is claimed.
+* The [BLAKE2 probe](blake2/runtime.awk) checks 27 assertion sites across
   ten tests and verifies their 946 individual visits. A separate
   [comparison library](blake2/README.md) exposes three fixed-array
-  functions through checked output-buffer adapters. The C comparison
+  functions through checked output-buffer adapters. The comparison
   includes 17,344 digest results.
 
 For each isolated release the runner requires the same cases in the
@@ -101,7 +105,7 @@ verification and a byte-identical locked rebuild. These are local,
 unreviewed S0 releases. The controls check six BLS, seventeen Edwards and fifteen
 BLAKE2 source edits with exact diagnostic and obligation inventories.
 Edwards controls run through the full 0.2 consumer. The [evidence
-controls](evidence.py) zero a witness branch in each release and recompute
+controls](../../zero.sh) zero a witness branch in each release and recompute
 the evidence address and Ofuda reference. The changed witness must fail
 arithmetic replay.
 

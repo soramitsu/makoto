@@ -1,26 +1,24 @@
 # BLAKE2 digest and streaming proofs
 
-From the workspace root, use Python 3.11 or newer, a C11 compiler and the
-[upstream revision](../../../../export-sources.toml) in `libraries/blake2`.
+Run the [checks of the three libraries](../README.md) with `blake2`. The
+[runner](../check.sh) compares an export of the
+[upstream revision](../../../../export-sources.toml) with one that has the
+[trial patch](../../sources.toml). Lean and elan are hidden and the evidence
+cache is disabled. To run only the tests and the digest comparison, set
+`BLAKE2` to the trial export of `blake2` and `BIN` to the Makoto tools.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize
+sh libraries/studies/host-callers/fields/blake2/compare.sh "$BLAKE2"
 ```
-
-Pass `--kamotsu PATH --makotoc PATH` for a separate target directory.
-Omit `--sanitize` outside Apple ARM64. The [runner](../check.py) checks both
-the upstream tree and the [trial patch](../../sources.toml) in temporary
-exports. Lean and elan are hidden and the evidence cache is disabled.
 
 ## Linked proofs
 
 The 0.2 consumer uses the time capability and depends on the original 0.1
 module. All thirteen public functions have paired examples. The patch
 keeps the ten upstream tests and their 27 assertions. Inside the tests it
-adds loop invariants and seven proof blocks. The [test comparison](../../../blake2_tests.py)
+adds loop invariants and seven proof blocks. The [test comparison](original.awk)
 restores the original statements, including the existing loop bound.
-The [obligation comparison](adapter.py) maps each moved statement to
+The [obligation comparison](linked.awk) maps each [moved statement](moved.tsv) to
 its new ID, even when a proof step reuses its old ID.
 
 The digest specification follows a message from its little-endian words
@@ -70,7 +68,7 @@ pushes and checks rejection of two invalid calls. For a successful
 update across several blocks, the contract still specifies acceptance
 and byte count. A proof of the resulting digest is missing.
 
-Fifteen false edits target capacity, word placement, the pending offset,
+[Fifteen false edits](controls.tsv) target capacity, word placement, the pending offset,
 digest inputs, block increments, feed-forward, the high counter word,
 personalization, the final block flag, output writes and all four
 newly proved test assertions. The controls check the exact open IDs and
@@ -78,7 +76,7 @@ K0201 diagnostics.
 
 ## Isolated runtime comparison
 
-The [runtime probe](runtime.py) runs all ten original test bodies with
+The [runtime probe](runtime.awk) runs all ten original test bodies with
 their 27 assertions converted to Boolean checks. It counts visits to each
 site and checks all 946 evaluations, including 385 single-byte appends
 and 11 splits across range updates. A wrong result exits with the index
@@ -86,7 +84,7 @@ of the failing test. A separate edit fills one byte too few when
 crossing a partial block. This preserves the byte count, so the
 comparison must catch it in the range-update test.
 
-A separate 0.2 comparison library keeps the thirteen public functions,
+A separate 0.2 [comparison library](adapter.sh) keeps the thirteen public functions,
 their contracts and all 26 examples. It adds three output-buffer
 adapters for the fixed-array results and six [examples](paired.mkt.in).
 Each adapter must copy the entire specified digest on success and
@@ -99,8 +97,8 @@ nine tests pass in the interpreter, checked native code, ASan and TSan.
 The unreviewed release verifies with no assumptions or capabilities.
 A cold locked rebuild reproduces 1,171 files including the lock.
 
-The [independent comparison](compare.py) checks generated C against
-Python `hashlib` in 17,344 cases. These include all 15 literal expected
+The [independent comparison](compare.mkt) checks the library against
+[another implementation](digests.mkt) of RFC 7693 in 17,344 cases. These include all 15 literal expected
 digests from the original source, BLAKE2b widths 1 through 64, prefixes,
 both stream widths, personalizations, forked states and BLAKE2s-256.
 At both stream widths the comparison flips each of the 128 personalization

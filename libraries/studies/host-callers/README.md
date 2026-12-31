@@ -536,15 +536,15 @@ checks in the configuration export.
 
 ## Field and digest checks
 
-Run `python3 -B libraries/studies/host-callers/fields/check.py --controls`
-for the [three dependency checks](fields/). The same 0.2 consumer uses
+Run the [three dependency checks](fields/README.md) with
+`libraries/studies/host-callers/fields/check.sh`. The same 0.2 consumer uses
 the full slice domain for each pinned library and its trial revision.
 The isolated study left seven BLS assertions, four Edwards assertions and one
 BLAKE2 assertion open. They replay in the strengthened linked exports. All safety obligations in these three modules replay.
 All 24 original tests remain in the complete host trials.
 
-The study also executes the test conditions separately, checks the C
-and native results against independent implementations, and verifies
+The study also executes the test conditions separately, compares the
+compiled functions with independent implementations, and verifies
 two isolated releases. Use `--module bls_min_pk --module edwards --module
 blake2` with `report.py` to examine these same modules in a complete
 caller.

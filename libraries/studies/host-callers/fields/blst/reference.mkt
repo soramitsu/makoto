@@ -1,0 +1,252 @@
+// Exact integers modulo the BLS12-381 prime, polynomials for its extension of
+// degree twelve, message expansion and the random numbers of the cases. Nothing
+// here comes from the library.
+use std::bytes::append;
+use std::mt19937::next_word;
+use std::mt19937::seed;
+use std::sha256::digest;
+
+/// The prime from the curve parameter -PARAMETER.
+pub fn prime() -> BigUint {
+    let z: BigUint = 0xd201000000010000;
+    let square = z * z;
+    (z + 1) * (z + 1) * (square * square - square + 1) / 3 - z
+}
+
+/// The Montgomery radix.
+pub fn radix() -> BigUint {
+    let one: BigUint = 1;
+    one << 384
+}
+
+pub fn power(base: BigUint, exponent: BigUint, modulus: BigUint) -> BigUint {
+    let mut out: BigUint = 1;
+    let mut square = base % modulus;
+    let mut left = exponent;
+    while left > 0
+        decreases left
+    {
+        if left % 2 == 1 { out = out * square % modulus; }
+        square = square * square % modulus;
+        left = left / 2;
+    }
+    out
+}
+
+pub fn from_digits(digits: &[u32; 12]) -> BigUint {
+    let mut n: BigUint = 0;
+    let mut i: usize = 12;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        n = n * 4294967296 + (digits[i] as BigUint);
+    }
+    n
+}
+
+pub fn to_digits(value: BigUint) -> [u32; 12] {
+    let mut out = [0u32; 12];
+    let mut left = value;
+    for i in 0usize..12 {
+        out[i] = (left % 4294967296) as u32;
+        left = left / 4294967296;
+    }
+    assert left == 0;
+    return out;
+}
+
+/// The big-endian number of SIZE bytes at START.
+pub fn from_bytes(data: &[u8], start: usize, size: usize) -> BigUint {
+    let mut n: BigUint = 0;
+    for i in 0..size { n = n * 256 + (data[start + i] as BigUint); }
+    n
+}
+
+// ---- Polynomials ------------------------------------------------------------
+
+/// Multiply polynomials in w with w^12 = 2 w^6 - 2. Then i = w^6 - 1 has the
+/// square -1. The library groups the coefficients in a tower of extensions.
+pub fn poly_mul(a: [BigUint; 12], b: [BigUint; 12], p: BigUint) -> [BigUint; 12] {
+    let zero: BigUint = 0;
+    let mut c: [BigUint; 23] = [zero; 23];
+    for i in 0usize..12 {
+        for j in 0usize..12 { c[i + j] = c[i + j] + a[i] * b[j]; }
+    }
+    let mut k: usize = 22;
+    while k > 11
+        decreases k
+    {
+        let top = c[k] % p;
+        c[k - 6] = c[k - 6] + 2 * top;
+        c[k - 12] = c[k - 12] + 2 * (p - top);
+        k -= 1;
+    }
+    let mut out: [BigUint; 12] = [zero; 12];
+    for i in 0usize..12 { out[i] = c[i] % p; }
+    return out;
+}
+
+/// The images of 1, w, ..., w^11 under the Frobenius map, one after another.
+pub fn images(p: BigUint) -> [BigUint; 144] {
+    let zero: BigUint = 0;
+    let one: BigUint = 1;
+    let mut w: [BigUint; 12] = [zero; 12];
+    w[1] = one;
+    // w^p from the highest bit of p down
+    let mut wp: [BigUint; 12] = [zero; 12];
+    wp[0] = one;
+    let mut bit = one << 380;
+    while bit > 0
+        decreases bit
+    {
+        let square = poly_mul(wp, wp, p);
+        for i in 0usize..12 { wp[i] = square[i]; }
+        if p / bit % 2 == 1 {
+            let next = poly_mul(wp, w, p);
+            for i in 0usize..12 { wp[i] = next[i]; }
+        }
+        bit = bit / 2;
+    }
+    let mut out: [BigUint; 144] = [zero; 144];
+    let mut image: [BigUint; 12] = [zero; 12];
+    image[0] = one;
+    for i in 0usize..12 {
+        for j in 0usize..12 { out[12 * i + j] = image[j]; }
+        let next = poly_mul(image, wp, p);
+        for j in 0usize..12 { image[j] = next[j]; }
+    }
+    return out;
+}
+
+pub fn frobenius(a: [BigUint; 12], images: [BigUint; 144], p: BigUint) -> [BigUint; 12] {
+    let zero: BigUint = 0;
+    let mut out: [BigUint; 12] = [zero; 12];
+    for i in 0usize..12 {
+        let mut sum: BigUint = 0;
+        for j in 0usize..12 { sum = sum + a[j] * images[12 * j + i]; }
+        out[i] = sum % p;
+    }
+    return out;
+}
+
+/// The Montgomery digits of the tower with the coefficients of 1, w^2, w^4, w,
+/// w^3 and w^5 over the quadratic extension.
+pub fn as_tower(a: [BigUint; 12], p: BigUint) -> [u32; 144] {
+    let order: [usize; 6] = [0, 2, 4, 1, 3, 5];
+    let mut out = [0u32; 144];
+    for at in 0usize..6 {
+        let i = order[at];
+        let real = to_digits((a[i] + a[i + 6]) * radix() % p);
+        let imaginary = to_digits(a[i + 6] * radix() % p);
+        for j in 0usize..12 {
+            out[24 * at + j] = real[j];
+            out[24 * at + 12 + j] = imaginary[j];
+        }
+    }
+    return out;
+}
+
+// ---- Message expansion ------------------------------------------------------
+
+fn hash(data: &[u8]) -> [u8; 32] {
+    match digest(&data) {
+        Some(out) => out,
+        None => [0u8; 32],
+    }
+}
+
+/// expand_message_xmd of RFC 9380 with SHA-256, a tag that is short enough and
+/// 256 bytes of output. The prefix comes before the message.
+pub fn expand(message: &[u8], tag: &[u8], prefix: &[u8]) -> [u8; 256] uses alloc {
+    let blank = [0u8; 64];
+    // 256 bytes of output, and the domain tag zero
+    let request: [u8; 3] = [1, 0, 0];
+    let size: [u8; 1] = [(tag.len() % 256) as u8];
+    let mut first: Vec<u8> = vec_new();
+    let a = append(&mut first, &blank);
+    let b = append(&mut first, &prefix);
+    let c = append(&mut first, &message);
+    let d = append(&mut first, &request);
+    let e = append(&mut first, &tag);
+    let f = append(&mut first, &size);
+    assert a && b && c && d && e && f;
+    let start = hash(&first);
+    let mut last = [0u8; 32];
+    let mut out = [0u8; 256];
+    for i in 0usize..8 {
+        let mut block: Vec<u8> = vec_new();
+        let room = vec_try_reserve(&mut block, 33);
+        assert room;
+        for j in 0usize..32 { vec_push(&mut block, last[j] ^ start[j]); }
+        vec_push(&mut block, (i + 1) as u8);
+        let g = append(&mut block, &tag);
+        let h = append(&mut block, &size);
+        assert g && h;
+        last = hash(&block);
+        for j in 0usize..32 { out[32 * i + j] = last[j]; }
+    }
+    return out;
+}
+
+// ---- Random numbers ---------------------------------------------------------
+
+/// The generator of Python's random.Random.
+pub struct Random {
+    state: [u32; 624],
+    at: [usize; 1],
+}
+
+pub fn random(key: u32) -> Random {
+    let mut state = [0u32; 624];
+    seed(&mut state, key);
+    Random { state: state, at: [0] }
+}
+
+fn word(r: &mut Random) -> u32 {
+    let at = r.at[0];
+    let out = next_word(&mut r.state, at);
+    r.at[0] = (at + 1) % 624;
+    out
+}
+
+/// randrange(P) for a prime of 381 bits.
+pub fn below(r: &mut Random, p: BigUint) -> BigUint {
+    let mut n = p;
+    let mut tries: usize = 256;
+    while n >= p && tries > 0
+        decreases tries
+    {
+        let mut digits = [0u32; 12];
+        for i in 0usize..12 { digits[i] = word(&mut r); }
+        digits[11] = digits[11] >> 3;
+        n = from_digits(&digits);
+        tries -= 1;
+    }
+    assert n < p;
+    n
+}
+
+/// randbytes(SIZE)
+pub fn random_bytes(r: &mut Random, size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    assert room;
+    let mut left = size;
+    while left > 0
+        decreases left
+    {
+        let mut n = word(&mut r);
+        let mut bytes: usize = 4;
+        if left < 4 {
+            n = n >> ((32 - 8 * left) as u32);
+            bytes = left;
+        }
+        for i in 0..bytes {
+            vec_push(&mut out, (n % 256) as u8);
+            n = n / 256;
+        }
+        left -= bytes;
+    }
+    return out;
+}

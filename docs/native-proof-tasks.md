@@ -27412,8 +27412,10 @@ sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 sh "$study/rs16/check.sh" target/release/kamotsu "$work/proofs" "$work/iroha_config" --sanitize --controls
-python3 -B "$study/fields/check.py" --package curve25519_dalek --controls
-python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize
+python3 -B libraries/checkout.py --export-release curve25519_dalek "$work/curve25519_dalek"
+sh "$study/fields/check.sh" "target/release/kamotsu" "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh "$study/fields/check.sh" "target/release/kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 ```
 
 Repeat the first diagnostic with `--require-complete` and a fresh
@@ -27882,8 +27884,8 @@ sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
 python3 -B "$study/writers/check.py" --makotoc "$bin/makotoc"
 sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
-python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh "$study/fields/check.sh" "$bin/kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package subtle --sanitize
 ```
 
@@ -27948,8 +27950,8 @@ sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 sh "$study/diagnostics/blake3.sh" "$work/iroha" --controls "$bin/kamotsu" "$work/proofs"
-python3 -B "$study/fields/check.py" --package curve25519_dalek --controls \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+python3 -B libraries/checkout.py --export-release curve25519_dalek "$work/curve25519_dalek"
+sh "$study/fields/check.sh" "$bin/kamotsu" "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
 sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
 
@@ -28068,8 +28070,9 @@ for name in sm3 keccak
 do
     KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
 done
-python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize \
-    --kamotsu "$kamotsu" --makotoc "$PWD/target/release/makotoc"
+sh libraries/studies/proofs.sh "$work/proofs"
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh libraries/studies/host-callers/fields/check.sh "$kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 ```
 
 This milestone changes library code and contracts, with no new proof
@@ -28222,10 +28225,12 @@ four execution modes and refused readdressed zero-weight evidence.
 Run the following on Apple ARM64 with a matching compiler build.
 
 ```sh
+sh libraries/studies/proofs.sh "$work/proofs"
 for package in blst blake2
 do
-    python3 -B libraries/studies/host-callers/fields/check.py --package "$package" \
-        --kamotsu "$kamotsu" --makotoc "$PWD/target/release/makotoc" --controls --sanitize
+    python3 -B libraries/checkout.py --export-release "$package" "$work/$package"
+    sh libraries/studies/host-callers/fields/check.sh "$kamotsu" "$work/proofs" "$package" \
+        "$work/$package" "$work/iroha" --controls --sanitize
 done
 ```
 
@@ -28738,17 +28743,11 @@ and base digests. For each release run `bash evidence_read.sh` and
 `bash statement_syntax.sh --package PATH --ofuda FILE` in
 `formal/lean/audit/NativeProof`.
 
-After [building both tools](#library-host-effects), run the following
-from the workspace root. The [study instructions](../libraries/studies/host-callers/fields/)
-give the Lean commands and optional Rust comparison. Repeat the
+After [building the prover](#library-host-effects), run the
+[commands of the study](../libraries/studies/host-callers/fields/README.md)
+from the workspace root. The same page gives the Lean commands. Repeat the
 [complete exports](../libraries/studies/host-callers/README.md#reproduce-the-trials)
 for the [package release gates](#remaining-library-migrations).
-
-```sh
-bin=${CARGO_TARGET_DIR:-target}/release
-python3 -B libraries/studies/host-callers/fields/check.py --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-```
 
 [Source audit scope](native-proof-soundness.md) ·
 [ARM64 qualification](arm64-qualification-inventory.md)

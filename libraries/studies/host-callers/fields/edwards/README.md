@@ -1,17 +1,15 @@
 # Edwards arithmetic comparison
 
-[The adapter](compare.py) checks the SHA-256 pins of the complete Edwards
-source, its interface and the upstream comparison files. It copies the six
-executable functions, their helpers, the group order and the private
-specification predicates into a temporary 0.2 binary. The function bodies
-are unchanged. Their visibility is private in this binary.
-[The driver](driver.mkt) uses the host clock to select the wide slice
-domain. It runs under a checked native build with the embedded
-`makoto-linear/4` profile.
+[The script](compare.sh) checks the SHA-256 pins of the complete Edwards
+source and its interface. It compiles a copy of the module, its seven tests
+and [accessors](access.mkt) for the private field functions with
+[the comparison](compare.mkt). The function bodies are unchanged. The
+expected answers come from [another implementation](reference.mkt) with
+eight 32-bit digits and projective points.
 
 ## What the full library proves
 
-The [wide 0.2 consumer](../check.py) replays 983 of 987 obligations.
+The [wide 0.2 consumer](../check.sh) replays 983 of 987 obligations.
 All six operations have contracts and paired examples. Five of the nine
 original test assertions replay. Four remain open, covering point addition
 and order, decompression of the basepoint, compression of the identity
@@ -64,7 +62,7 @@ It assumes that the implementation uses the modeled packing, shifts,
 masks and coefficient indices. The native checker independently verifies
 the Makoto contracts.
 
-The runner's 17 source edits include changing the low limb of the
+The [17 source edits](controls.tsv) include changing the low limb of the
 subtraction bias, replacing the convolution factor 19 with 18 and
 reversing each original field assertion. Other edits change coordinate
 and scalar bounds, encoding, shifts, borrow propagation, word selection,
@@ -72,47 +70,33 @@ a multiplicand, the final fold and two test vectors. Every edit must
 retain the original item's ordered obligation IDs and reopen exactly
 the expected goals with K0201.
 
-## What the private binary checks
+## What the runtime tests check
 
-In the temporary binary each original test returns a Boolean, with a failed
-assertion returning false. All seven results must pass. The binary replays
-974 obligations. It retains the six public functions' postconditions and
-evaluates the nine test assertions at runtime. These runtime checks do
-not qualify a library release or establish constant-time machine code.
+All seven original tests run first, with their nine assertions evaluated.
+These runtime checks do not qualify a library release or establish
+constant-time machine code.
 
 ## Running the comparison
 
-Use Python 3.11 or later on the native compiler's host. Point `PACKAGE`
-at the complete candidate directory containing `src/edwards.mkt` and
-`conformance/`. Point `KAMOTSU` at the frozen compiler. From this directory
-run the following to use only Python and the local Makoto toolchain.
+Point `PACKAGE` at the trial export of `curve25519_dalek` and `BIN` at the
+Makoto tools. From this directory run
 
 ```sh
-python3 -B compare.py --kamotsu "$KAMOTSU" --package "$PACKAGE"
+sh compare.sh "$PACKAGE"
 ```
 
-For a separate comparison with Rust Dalek 5.0.0, use the same package's
-locked Rust project with its dependencies cached. The recorded run used
-Rust 1.97.1. Keep the Cargo target outside the package.
-
-```sh
-set -eu
-out=$(mktemp -d)
-CARGO_BUILD_JOBS=2 cargo build --release --locked --offline \
-  --manifest-path "$PACKAGE/conformance/Cargo.toml" --target-dir "$out"
-python3 -B compare.py --kamotsu "$KAMOTSU" --package "$PACKAGE" \
-  --reference "$out/release/curve-reference"
-```
-
-The adapter invokes Makoto with three jobs, an isolated home, no evidence
-cache and the system tool path. Lean and elan are unnecessary.
+The default build [leaves out](../../plain.awk) the contracts and loop
+invariants of the scratch copy, as a release does. With `CHECKED=1` it
+evaluates them all, which takes much longer. `SANITIZE=1` adds the address and
+undefined behavior sanitizers.
 
 ## What is compared
 
 Each run combines 148 upstream vectors, 43 scalar and encoding boundary
-rows, and 64 deterministic SHA-512 samples. For all 255 rows Python checks
-every output byte of four operations against exact integers, affine
-Edwards arithmetic and a Montgomery ladder. Six more results per row cover
+rows, and 64 deterministic SHA-512 samples. [The cases](cases.mkt) have the
+SHA-256 of the input that the earlier Python tool wrote. For all 255 rows the
+reference checks every output byte of four operations with exact integers,
+projective Edwards arithmetic and a Montgomery ladder. Six more results per row cover
 normalization of one wide and two narrow field inputs, addition,
 subtraction and multiplication of the canonical operands. Field vectors
 include full u64 lanes, full u32 lanes, the modulus boundary, a second
@@ -120,11 +104,12 @@ carry out of bit 255 and each lane in isolation.
 
 An additional 102 encodings exercise the last canonical value, all
 19 values at or above the modulus and a cleared bit in each of bytes
-1 through 31. Both sign bits are tested in every case. Python reduces
+1 through 31. Both sign bits are tested in every case. The reference reduces
 the coordinate independently and compares all 32 output bytes.
 
-Both modes check the 100 upstream known answers for prime-order key
-admission and the verification equation. The Rust run additionally checks
-both predicates on **all 255 rows**. The adapter rejects twelve independent
+The comparison checks the 100 upstream known answers for prime-order key
+admission and the verification equation. The reference also decides both
+predicates on **all 255 rows**. An earlier run compared the same 255 rows with
+Rust Dalek 5.0.0. The program rejects twelve independent
 changes to a known-answer row, one per predicate and one high byte in each
 of the ten 32-byte outputs.

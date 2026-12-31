@@ -1,0 +1,745 @@
+// Compare the BLS12-381 library with exact integers and the reference vectors.
+//   compare FIXTURES
+// It prints the number of checks of each kind as JSON. Exit status 1 reports a
+// difference or a missing check and 2 a wrong command or other vectors.
+use bls_min_pk::DecodedRoster;
+use reference::from_bytes;
+use reference::power;
+use reference::prime;
+use reference::radix;
+use reference::to_digits;
+use std::bytes::append;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::sha256::hex;
+
+const PIN: [u8; 64] = b"168d6d7bdeb87d3b91c4887dbb5e62d8bbdffbe58a43f87307bfc5f4a1d4c6a8";
+const MAX: usize = 18446744073709551615;
+const DST: [u8; 43] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+// ---- Checks -----------------------------------------------------------------
+
+const DUPLICATE: usize = 0;
+const EXTENT: usize = 1;
+const COORDINATES: usize = 2;
+const DIFF: usize = 3;
+const DIGIT: usize = 4;
+const BLANK: usize = 5;
+const EXPAND: usize = 6;
+const TOWER: usize = 7;
+const SQUARE: usize = 8;
+const WIDE: usize = 9;
+const FROBENIUS: usize = 10;
+const TWICE: usize = 11;
+const GE: usize = 12;
+const MUL: usize = 13;
+const PLUS: usize = 14;
+const PUSH: usize = 15;
+const REFUSED: usize = 16;
+const COUNT: usize = 17;
+const SUB: usize = 18;
+const VALID: usize = 19;
+const VERIFY: usize = 20;
+const AGGREGATE: usize = 21;
+const GROUPS: usize = 22;
+const PREFIX: usize = 23;
+const SELECTED: usize = 24;
+
+// A new case of one kind must not hide a lost one of another.
+const EXPECTED: [u64; 25] = [
+    1, 5, 31, 7377, 625, 1, 220, 432, 432, 772, 432, 432, 7377,
+    7377, 7377, 31, 6, 31, 7377, 205, 38, 83, 28, 45, 27,
+];
+
+fn print_label(at: usize) uses io {
+    match at {
+        0 => { print_bytes(b"aggregate_duplicate"); }
+        1 => { print_bytes(b"aggregate_extent"); }
+        2 => { print_bytes(b"coordinates"); }
+        3 => { print_bytes(b"diff"); }
+        4 => { print_bytes(b"digit"); }
+        5 => { print_bytes(b"empty_roster"); }
+        6 => { print_bytes(b"expand"); }
+        7 => { print_bytes(b"f12_mul"); }
+        8 => { print_bytes(b"f12_sq"); }
+        9 => { print_bytes(b"field_from_wide"); }
+        10 => { print_bytes(b"frobenius"); }
+        11 => { print_bytes(b"frobenius_squared"); }
+        12 => { print_bytes(b"ge"); }
+        13 => { print_bytes(b"mul"); }
+        14 => { print_bytes(b"plus"); }
+        15 => { print_bytes(b"push_key"); }
+        16 => { print_bytes(b"push_refused"); }
+        17 => { print_bytes(b"roster_count"); }
+        18 => { print_bytes(b"sub"); }
+        19 => { print_bytes(b"valid_key"); }
+        20 => { print_bytes(b"verify"); }
+        21 => { print_bytes(b"verify_aggregate"); }
+        22 => { print_bytes(b"verify_groups"); }
+        23 => { print_bytes(b"verify_prefix"); }
+        _ => { print_bytes(b"verify_selected"); }
+    }
+}
+
+struct Tally {
+    count: [u64; 25],
+    failed: bool,
+}
+
+// Count one check. Name the first that differs with its place among its kind.
+fn expect(t: &mut Tally, label: usize, same: bool) uses io {
+    t.count[label] = t.count[label] + 1;
+    if !same && !t.failed {
+        t.failed = true;
+        print_label(label);
+        print_bytes(b" check ");
+        print_uint(t.count[label]);
+        print_bytes(b" differs\n");
+    }
+}
+
+fn report(t: &Tally) -> bool uses io {
+    if t.failed { return false; }
+    let mut same = true;
+    let mut total: u64 = 0;
+    for i in 0usize..25 {
+        total += t.count[i];
+        if t.count[i] != EXPECTED[i] {
+            same = false;
+            print_bytes(b"Expected ");
+            print_uint(EXPECTED[i]);
+            print_bytes(b" checks of ");
+            print_label(i);
+            print_bytes(b", ran ");
+            print_uint(t.count[i]);
+            print_bytes(b"\n");
+        }
+    }
+    if !same { return false; }
+    print_bytes(b"{");
+    for i in 0usize..25 {
+        if i == VALID {
+            print_bytes(b"\"total\": ");
+            print_uint(total);
+            print_bytes(b", ");
+        }
+        print_bytes(b"\"");
+        print_label(i);
+        print_bytes(b"\": ");
+        print_uint(t.count[i]);
+        if i < 24 { print_bytes(b", "); }
+    }
+    print_bytes(b"}\n");
+    true
+}
+
+// ---- Fields -----------------------------------------------------------------
+
+fn digits_equal(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn field_pair(t: &mut Tally, a: BigUint, b: BigUint, inverse: BigUint) uses io {
+    let p = prime();
+    let r = radix();
+    let x = to_digits(a);
+    let y = to_digits(b);
+    let out = bls_min_pk::field_results(&x, &y);
+    let least: u32 = if a >= b { 1 } else { 0 };
+    let raw = to_digits((a + r - b) % r);
+    let sum = to_digits((a + b) % p);
+    let difference = to_digits((a + p - b) % p);
+    let product = to_digits(a * b * inverse % p);
+    expect(&mut t, GE, out[0] == least);
+    let same_raw = digits_equal(&out[1..13], &raw);
+    expect(&mut t, DIFF, same_raw);
+    let same_sum = digits_equal(&out[13..25], &sum);
+    expect(&mut t, PLUS, same_sum);
+    let same_difference = digits_equal(&out[25..37], &difference);
+    expect(&mut t, SUB, same_difference);
+    let same_product = digits_equal(&out[37..49], &product);
+    expect(&mut t, MUL, same_product);
+}
+
+fn wide_offsets(t: &mut Tally, data: &[u8; 256]) uses io {
+    for at in 0usize..193 {
+        let expected = to_digits(from_bytes(&data, at, 64) * radix() % prime());
+        let out = bls_min_pk::wide_field(&data, at);
+        let same = digits_equal(&out, &expected);
+        expect(&mut t, WIDE, same);
+    }
+}
+
+fn check_arithmetic(t: &mut Tally) uses io, alloc {
+    let edges: [u32; 5] = [0, 1, 2147483648, 4294967294, 4294967295];
+    for i in 0usize..625 {
+        let a = edges[i / 125];
+        let b = edges[i / 25 % 5];
+        let digit = edges[i / 5 % 5];
+        let carry = edges[i % 5];
+        let expected = (a as u128) * (b as u128) + (digit as u128) + (carry as u128);
+        let out = bls_min_pk::digit_product(a, b, digit, carry);
+        expect(&mut t, DIGIT, out as u128 == expected);
+    }
+
+    let p = prime();
+    let r = radix();
+    let zero: BigUint = 0;
+    let one: BigUint = 1;
+    // Both sides of zero, the prime, its half and each power of 2^32
+    let mut edge: [BigUint; 73] = [zero; 73];
+    edge[1] = one;
+    edge[2] = p - 1;
+    edge[3] = p - 2;
+    edge[4] = p / 2;
+    edge[5] = r % p;
+    edge[6] = r * r % p;
+    let mut unit = one;
+    for i in 0usize..11 {
+        unit = unit * 4294967296;
+        for step in 0usize..3 {
+            let n = unit + (step as BigUint) - 1;
+            edge[7 + 6 * i + 2 * step] = n;
+            edge[8 + 6 * i + 2 * step] = p - n;
+        }
+    }
+    for i in 1usize..73 {
+        let mut at = i;
+        while at > 0 && edge[at] < edge[at - 1]
+            decreases at
+        {
+            let n = edge[at];
+            edge[at] = edge[at - 1];
+            edge[at - 1] = n;
+            at -= 1;
+        }
+    }
+    for i in 1usize..73 { assert edge[i - 1] < edge[i]; }
+    let inverse = power(r, p - 2, p);
+    assert r * inverse % p == 1;
+    for i in 0usize..73 {
+        for j in 0usize..73 { field_pair(&mut t, edge[i], edge[j], inverse); }
+    }
+    let mut rng = reference::random(0xb15381);
+    for i in 0usize..2048 {
+        let a = reference::below(&mut rng, p);
+        let b = reference::below(&mut rng, p);
+        field_pair(&mut t, a, b, inverse);
+    }
+    let mut data = [0u8; 256];
+    wide_offsets(&mut t, &data);
+    for i in 0usize..256 { data[i] = 255; }
+    wide_offsets(&mut t, &data);
+    for i in 0usize..256 { data[i] = i as u8; }
+    wide_offsets(&mut t, &data);
+    let bytes = reference::random_bytes(&mut rng, 256);
+    for i in 0usize..256 { data[i] = bytes[i]; }
+    wide_offsets(&mut t, &data);
+}
+
+fn check_tower(t: &mut Tally, label: usize, x: &[u32; 144], y: &[u32; 144], expected: &[u32; 144]) uses io {
+    let out = bls_min_pk::tower_result(match label {
+        7 => 0usize,
+        8 => 1usize,
+        10 => 2usize,
+        _ => 3usize,
+    }, &x, &y);
+    for i in 0usize..12 {
+        let same = digits_equal(&out[12 * i..12 * i + 12], &expected[12 * i..12 * i + 12]);
+        expect(&mut t, label, same);
+    }
+}
+
+fn check_extension(t: &mut Tally) uses io {
+    let p = prime();
+    let zero: BigUint = 0;
+    let one: BigUint = 1;
+    let images = reference::images(p);
+    // Zero, one, w, all p - 1 and 32 random polynomials
+    let mut all: [BigUint; 432] = [zero; 432];
+    all[12] = one;
+    all[25] = one;
+    for i in 36usize..48 { all[i] = p - 1; }
+    let mut rng = reference::random(0xf12);
+    for i in 48usize..432 { all[i] = reference::below(&mut rng, p); }
+    for i in 0usize..36 {
+        let mut a: [BigUint; 12] = [zero; 12];
+        let mut b: [BigUint; 12] = [zero; 12];
+        for j in 0usize..12 {
+            a[j] = all[12 * i + j];
+            b[j] = all[12 * ((i + 35) % 36) + j];
+        }
+        let x = reference::as_tower(a, p);
+        let y = reference::as_tower(b, p);
+        let product = reference::poly_mul(a, b, p);
+        let square = reference::poly_mul(a, a, p);
+        let image = reference::frobenius(a, images, p);
+        let second = reference::frobenius(image, images, p);
+        let product_digits = reference::as_tower(product, p);
+        let square_digits = reference::as_tower(square, p);
+        let image_digits = reference::as_tower(image, p);
+        let second_digits = reference::as_tower(second, p);
+        check_tower(&mut t, TOWER, &x, &y, &product_digits);
+        check_tower(&mut t, SQUARE, &x, &y, &square_digits);
+        check_tower(&mut t, FROBENIUS, &x, &y, &image_digits);
+        check_tower(&mut t, TWICE, &x, &y, &second_digits);
+    }
+}
+
+fn check_expansion(t: &mut Tally) uses io, alloc {
+    let sizes: [usize; 11] = [0, 1, 31, 32, 55, 56, 63, 64, 65, 129, 1025];
+    let tags: [usize; 5] = [0, 1, 43, 254, 255];
+    let mut rng = reference::random(0x9380);
+    for i in 0usize..110 {
+        let size = sizes[i / 10];
+        let message = reference::random_bytes(&mut rng, size);
+        let dst = reference::random_bytes(&mut rng, tags[i / 2 % 5]);
+        let prefix = reference::random_bytes(&mut rng, 64 * (i % 2));
+        let expected = reference::expand(&message, &dst, &prefix);
+        let exact = bls_min_pk::expanded(&message, size, &dst, &prefix);
+        expect(&mut t, EXPAND, exact == expected);
+        let longer = joined(&message, b"\xffignored");
+        let bounded = bls_min_pk::expanded(&longer, size, &dst, &prefix);
+        expect(&mut t, EXPAND, bounded == expected);
+    }
+}
+
+// ---- Vectors ----------------------------------------------------------------
+
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let first = append(&mut out, &a);
+    let second = append(&mut out, &b);
+    assert first && second;
+    return out;
+}
+
+// The hexadecimal string at AT
+fn bytes_at(text: &[u8], at: usize) -> Vec<u8> uses alloc {
+    let limit = end(&text, at);
+    assert at + 2 <= limit && text[at] == 34;
+    let mut out: Vec<u8> = vec_new();
+    if limit == at + 2 { return out; }
+    let given = decode(&text[at + 1..limit - 1]);
+    match given {
+        Some(data) => { out = data; }
+        None => { assert false; }
+    }
+    return out;
+}
+
+fn true_at(text: &[u8], at: usize) -> bool {
+    assert at < text.len() && (text[at] == 116 || text[at] == 102);
+    text[at] == 116
+}
+
+fn number_at(text: &[u8], at: usize) -> usize {
+    let limit = end(&text, at);
+    assert at < limit && limit <= at + 9;
+    let mut n: usize = 0;
+    for i in at..limit {
+        assert text[i] >= 48 && text[i] <= 57;
+        n = 10 * n + (text[i] - 48) as usize;
+    }
+    n
+}
+
+// The places of the values of the array at AT
+fn values(text: &[u8], at: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert at < text.len() && text[at] == 91;
+    let mut next = at + 1;
+    while next < text.len() && text[next] != 93
+        decreases text.len() - next
+    {
+        let room = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, next);
+        let limit = end(&text, next);
+        assert next < limit && limit < text.len();
+        next = if text[limit] == 44 { limit + 1 } else { limit };
+    }
+    return out;
+}
+
+fn key_at(data: &[u8], index: usize) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for i in 0usize..48 { out[i] = data[48 * index + i]; }
+    return out;
+}
+
+fn digest_of(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = data[i]; }
+    return out;
+}
+
+fn signature_of(data: &[u8]) -> [u8; 96] {
+    assert data.len() == 96;
+    let mut out = [0u8; 96];
+    for i in 0usize..96 { out[i] = data[i]; }
+    return out;
+}
+
+fn flipped(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = joined(&data, b"");
+    out[0] = out[0] ^ 1;
+    return out;
+}
+
+// Append the keys that the array of numbers at AT selects.
+fn select(text: &[u8], at: usize, keys: &[u8], out: &mut Vec<u8>) uses alloc {
+    let places = values(&text, at);
+    for i in 0usize..places.len() {
+        let index = number_at(&text, places[i]);
+        let done = append(&mut out, &keys[48 * index..48 * index + 48]);
+        assert done;
+    }
+}
+
+fn check_signatures(t: &mut Tally, text: &[u8], keys: &[u8], committee: &[u8]) uses io, alloc {
+    let rows = values(&text, field(&text, 0, b"keys"));
+    for i in 0usize..rows.len() {
+        let key = key_at(&keys, i);
+        let ok = bls_min_pk::valid_key(&key);
+        let wanted = true_at(&text, item(&text, rows[i], 1));
+        expect(&mut t, VALID, ok == wanted);
+    }
+    let cases = values(&text, field(&text, 0, b"aggregates"));
+    for i in 0usize..cases.len() {
+        let name = item(&text, cases[i], 0);
+        let mut data: Vec<u8> = vec_new();
+        select(&text, item(&text, cases[i], 1), &keys, &mut data);
+        let message = bytes_at(&text, item(&text, cases[i], 2));
+        assert message.len() == 32;
+        let digest = digest_of(&message);
+        let raw = bytes_at(&text, item(&text, cases[i], 3));
+        let signature = signature_of(&raw);
+        let wanted = true_at(&text, item(&text, cases[i], 4));
+        let ok = bls_min_pk::verify_aggregate(&data, data.len(), &digest, &signature);
+        expect(&mut t, AGGREGATE, ok == wanted);
+        if starts(&text, name, b"\"verify") && data.len() == 48 {
+            let key = key_at(&data, 0);
+            let single = bls_min_pk::verify(&key, &digest, &signature, &DST, b"");
+            expect(&mut t, VERIFY, single == wanted);
+        }
+        if starts(&text, name, b"\"3 signers\"") {
+            let longer = joined(&data, b"extra");
+            let bounded = bls_min_pk::verify_aggregate(&longer, data.len(), &digest, &signature);
+            expect(&mut t, EXTENT, bounded);
+            let used: [usize; 4] = [0, data.len() - 1, data.len() + 48, MAX];
+            for j in 0usize..4 {
+                let wrong = bls_min_pk::verify_aggregate(&data, used[j], &digest, &signature);
+                expect(&mut t, EXTENT, !wrong);
+            }
+        }
+    }
+
+    let key = key_at(&committee, 0);
+    let singles = values(&text, field(&text, 0, b"singles"));
+    for i in 0usize..singles.len() {
+        let message = bytes_at(&text, item(&text, singles[i], 0));
+        let dst = bytes_at(&text, item(&text, singles[i], 1));
+        let prefix = bytes_at(&text, item(&text, singles[i], 2));
+        let raw = bytes_at(&text, item(&text, singles[i], 3));
+        let signature = signature_of(&raw);
+        let ok = bls_min_pk::verify(&key, &message, &signature, &dst, &prefix);
+        expect(&mut t, VERIFY, ok);
+        let n = message.len();
+        let longer = joined(&message, b"ignored");
+        let bounded = bls_min_pk::verify_prefix(&key, &longer, n, &signature, &dst, &prefix);
+        expect(&mut t, PREFIX, bounded);
+        let past = bls_min_pk::verify_prefix(&key, &message, n + 1, &signature, &dst, &prefix);
+        expect(&mut t, PREFIX, !past);
+        let other = joined(&message, b"+");
+        let more = bls_min_pk::verify_prefix(&key, &other, n + 1, &signature, &dst, &prefix);
+        expect(&mut t, PREFIX, !more);
+        let domain = flipped(&dst);
+        let separated = bls_min_pk::verify_prefix(&key, &message, n, &signature, &domain, &prefix);
+        expect(&mut t, PREFIX, !separated);
+        let augmented = joined(&prefix, b"+");
+        let shifted = bls_min_pk::verify_prefix(&key, &message, n, &signature, &dst, &augmented);
+        expect(&mut t, PREFIX, !shifted);
+    }
+}
+
+fn starts(text: &[u8], at: usize, wanted: &[u8]) -> bool {
+    if at + wanted.len() > text.len() { return false; }
+    for i in 0usize..wanted.len() { if text[at + i] != wanted[i] { return false; } }
+    true
+}
+
+fn group(
+    t: &mut Tally,
+    wanted: bool,
+    keys: &[u8],
+    key_bytes: usize,
+    lengths: &[usize],
+    groups: usize,
+    digests: &[u8],
+    digest_bytes: usize,
+    signature: &[u8; 96],
+) uses io {
+    let ok = bls_min_pk::verify_groups(&keys, key_bytes, &lengths, groups, &digests, digest_bytes, &signature);
+    expect(&mut t, GROUPS, ok == wanted);
+}
+
+fn check_groups(t: &mut Tally, text: &[u8], committee: &[u8]) uses io, alloc {
+    let cases = values(&text, field(&text, 0, b"groups"));
+    for i in 0usize..cases.len() {
+        let at = item(&text, cases[i], 0);
+        let rows = values(&text, at);
+        let n = rows.len();
+        let mut keys: Vec<u8> = vec_new();
+        let mut lengths: Vec<usize> = vec_new();
+        for j in 0usize..n {
+            let before = keys.len();
+            select(&text, rows[j], &committee, &mut keys);
+            let room = vec_try_reserve(&mut lengths, 1);
+            assert room;
+            vec_push(&mut lengths, (keys.len() - before) / 48);
+        }
+        let digests = bytes_at(&text, item(&text, cases[i], 1));
+        let raw = bytes_at(&text, item(&text, cases[i], 2));
+        let sig = signature_of(&raw);
+        let valid = true_at(&text, item(&text, cases[i], 3));
+        let nk = keys.len();
+        let nd = digests.len();
+        group(&mut t, valid, &keys, nk, &lengths, n, &digests, nd, &sig);
+        if !valid {
+            // Repeated signer. The Rust pairing still accepts this signature.
+            let digest = digest_of(&digests);
+            let ok = bls_min_pk::verify_aggregate(&keys, nk, &digest, &sig);
+            expect(&mut t, DUPLICATE, !ok);
+        } else if starts(&text, at, b"[[0,1,2]],") {
+            // The signature still verifies if the same digest is processed twice.
+            let twice = joined(&digests, &digests);
+            let split: [usize; 2] = [2, 1];
+            group(&mut t, false, &keys, nk, &split, 2, &twice, 64, &sig);
+        } else if starts(&text, at, b"[[0]],") {
+            // The second group sums to the identity. Its pairing factor would be one.
+            let mut opposite = joined(&committee[48..96], &committee[48..96]);
+            opposite[48] = opposite[48] ^ 32;
+            let more = joined(&keys, &opposite);
+            let other = flipped(&digests);
+            let both = joined(&digests, &other);
+            let split: [usize; 2] = [1, 2];
+            group(&mut t, false, &more, 144, &split, 2, &both, 64, &sig);
+        } else if starts(&text, at, b"[[0,1],[2]],") {
+            let longer = joined(&keys, b"!");
+            let trailing = joined(&digests, b"!");
+            let tail: [usize; 3] = [2, 1, MAX];
+            // Unused tails
+            group(&mut t, true, &longer, nk, &tail, n, &trailing, nd, &sig);
+            let changed = flipped(&digests);
+            group(&mut t, false, &keys, nk, &lengths, n, &changed, nd, &sig);
+            let swapped = joined(&digests[32..64], &digests[0..32]);
+            group(&mut t, false, &keys, nk, &lengths, n, &swapped, nd, &sig);
+            // Other boundaries, an empty group, a group that is too long, an unused key
+            let splits: [usize; 8] = [1, 2, 3, 0, 2, MAX, 1, 1];
+            for j in 0usize..4 {
+                group(&mut t, false, &keys, nk, &splits[2 * j..2 * j + 2], n, &digests, nd, &sig);
+            }
+            // Too few lengths, nothing at all and one group of two
+            group(&mut t, false, &keys, nk, &lengths[0..1], n, &digests, nd, &sig);
+            group(&mut t, false, &keys, 0, &lengths, 0, &digests, 0, &sig);
+            group(&mut t, false, &keys, nk, &lengths, 1, &digests, nd, &sig);
+            group(&mut t, false, &keys, nk - 1, &lengths, n, &digests, nd, &sig);
+            group(&mut t, false, &keys, nk + 48, &lengths, n, &digests, nd, &sig);
+            group(&mut t, false, &keys, nk, &lengths, n, &digests, nd - 1, &sig);
+            group(&mut t, false, &keys, nk, &lengths, n, &digests[0..32], nd, &sig);
+            let blank = [0u8; 96];
+            group(&mut t, false, &keys, nk, &lengths, n, &digests, nd, &blank);
+            let zeros = [0u8; 48];
+            let invalid = joined(&keys[0..96], &zeros);
+            group(&mut t, false, &invalid, nk, &lengths, n, &digests, nd, &sig);
+        }
+    }
+}
+
+// ---- Roster -----------------------------------------------------------------
+
+fn snapshot(roster: &DecodedRoster) -> [u64; 745] {
+    let mut out = [0u64; 745];
+    for i in 0usize..744 { out[i] = bls_min_pk::roster_digit(&roster, i); }
+    out[744] = bls_min_pk::roster_count(&roster) as u64;
+    return out;
+}
+
+fn selected(
+    t: &mut Tally,
+    wanted: bool,
+    roster: &DecodedRoster,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) uses io {
+    let before = snapshot(&roster);
+    let ok = bls_min_pk::verify_selected(&roster, &bitmap, used, &digest, &signature);
+    let after = snapshot(&roster);
+    expect(&mut t, SELECTED, ok == wanted && before == after);
+}
+
+fn refused(t: &mut Tally, roster: &mut DecodedRoster, key: &[u8; 48]) uses io {
+    let before = snapshot(&roster);
+    let ok = bls_min_pk::push_key(&mut roster, &key);
+    let after = snapshot(&roster);
+    expect(&mut t, REFUSED, !ok && before == after);
+}
+
+// Decode a compressed point of y^2 = x^3 + 4. Compare its Montgomery digits.
+fn same_coordinates(roster: &DecodedRoster, seat: usize, key: &[u8; 48]) -> bool {
+    let p = prime();
+    let one: BigUint = 1;
+    let x = from_bytes(&key, 0, 48) % (one << 381);
+    let mut y = power(x * x * x + 4, (p + 1) / 4, p);
+    if (2 * y > p) != (key[0] & 32 != 0) { y = p - y; }
+    let first = to_digits(x * radix() % p);
+    let second = to_digits(y * radix() % p);
+    for i in 0usize..12 {
+        if bls_min_pk::roster_digit(&roster, 12 * seat + i) != first[i] as u64 { return false; }
+        if bls_min_pk::roster_digit(&roster, 372 + 12 * seat + i) != second[i] as u64 { return false; }
+    }
+    true
+}
+
+fn check_roster(t: &mut Tally, text: &[u8], committee: &[u8], spare: &[u8; 48]) uses io, alloc {
+    let mut roster = bls_min_pk::empty_roster();
+    let none = bls_min_pk::roster_count(&roster);
+    expect(&mut t, BLANK, none == 0);
+    let cases = values(&text, field(&text, 0, b"groups"));
+    // The first case is a signature of the first member.
+    assert starts(&text, item(&text, cases[0], 0), b"[[0]],");
+    let message = bytes_at(&text, item(&text, cases[0], 1));
+    let raw = bytes_at(&text, item(&text, cases[0], 2));
+    let digest = digest_of(&message);
+    let sig = signature_of(&raw);
+
+    selected(&mut t, false, &roster, b"", 0, &digest, &sig);
+    for i in 0usize..committee.len() / 48 {
+        let key = key_at(&committee, i);
+        let n = i + 1;
+        let added = bls_min_pk::push_key(&mut roster, &key);
+        expect(&mut t, PUSH, added);
+        let count = bls_min_pk::roster_count(&roster);
+        expect(&mut t, COUNT, count == n);
+        let same = same_coordinates(&roster, i, &key);
+        expect(&mut t, COORDINATES, same);
+        if n == 1 || (n % 8 <= 1 && n < 26) {
+            let used = (n + 7) / 8;
+            let bits: [u8; 5] = [1, 0, 0, 0, 0];
+            selected(&mut t, true, &roster, &bits[0..used], used, &digest, &sig);
+            selected(&mut t, false, &roster, &bits[0..used + 1], used + 1, &digest, &sig);
+        }
+        if n == 1 {
+            // A duplicate, a malformed key and the point at infinity
+            refused(&mut t, &mut roster, &key);
+            let mut wrong = [0u8; 48];
+            refused(&mut t, &mut roster, &wrong);
+            wrong[0] = 192;
+            refused(&mut t, &mut roster, &wrong);
+            for half in 0usize..2 {
+                // A digit outside its range
+                let digit = bls_min_pk::roster_digit(&roster, 372 * half);
+                bls_min_pk::set_roster_digit(&mut roster, 372 * half, digit | 4294967296);
+                selected(&mut t, false, &roster, b"\x01", 1, &digest, &sig);
+                refused(&mut t, &mut roster, &spare);
+                bls_min_pk::set_roster_digit(&mut roster, 372 * half, digit);
+            }
+        }
+    }
+
+    // The roster is full.
+    refused(&mut t, &mut roster, &spare);
+    for i in 0usize..cases.len() {
+        let rows = values(&text, item(&text, cases[i], 0));
+        let valid = true_at(&text, item(&text, cases[i], 3));
+        if valid && rows.len() == 1 {
+            let mut bitmap: [u8; 5] = [0, 0, 0, 0, 255];
+            let seats = values(&text, rows[0]);
+            for j in 0usize..seats.len() {
+                let seat = number_at(&text, seats[j]);
+                bitmap[seat / 8] = bitmap[seat / 8] | ((1u8) << ((seat % 8) as u32));
+            }
+            let signed = bytes_at(&text, item(&text, cases[i], 1));
+            let made = bytes_at(&text, item(&text, cases[i], 2));
+            let own_digest = digest_of(&signed);
+            let own_signature = signature_of(&made);
+            selected(&mut t, true, &roster, &bitmap, 4, &own_digest, &own_signature);
+        }
+    }
+    // No seat, a spare bit, another signer, a short bitmap and a wrong width
+    selected(&mut t, false, &roster, b"\0\0\0\0", 4, &digest, &sig);
+    selected(&mut t, false, &roster, b"\x01\0\0\x80", 4, &digest, &sig);
+    selected(&mut t, false, &roster, b"\x02\0\0\0", 4, &digest, &sig);
+    selected(&mut t, false, &roster, b"\x01\0\0", 4, &digest, &sig);
+    selected(&mut t, false, &roster, b"\x01\0\0\0", 3, &digest, &sig);
+    bls_min_pk::set_roster_count(&mut roster, 32);
+    selected(&mut t, false, &roster, b"\x01\0\0\0", 4, &digest, &sig);
+}
+
+fn check_vectors(t: &mut Tally, text: &[u8]) uses io, alloc {
+    let rows = values(&text, field(&text, 0, b"keys"));
+    let mut keys: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        let key = bytes_at(&text, item(&text, rows[i], 0));
+        assert key.len() == 48;
+        let done = append(&mut keys, &key);
+        assert done;
+    }
+    let mut committee: Vec<u8> = vec_new();
+    select(&text, field(&text, 0, b"committee"), &keys, &mut committee);
+    // The first valid key outside the committee
+    let mut spare = [0u8; 48];
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if !found && true_at(&text, item(&text, rows[i], 1)) {
+            spare = key_at(&keys, i);
+            found = true;
+            for j in 0usize..committee.len() / 48 {
+                let member = key_at(&committee, j);
+                if member == spare { found = false; }
+            }
+        }
+    }
+    assert found;
+    check_signatures(&mut t, &text, &keys, &committee);
+    check_groups(&mut t, &text, &committee);
+    check_roster(&mut t, &text, &committee, &spare);
+}
+
+fn main() -> u8 uses io, alloc, env, fs {
+    let given = read_argument(1, 1048576);
+    let raw: Vec<u8> = match given {
+        Some(data) => data,
+        None => {
+            print_bytes(b"usage: compare FIXTURES\n");
+            return 2;
+        }
+    };
+    let found = hex(&raw);
+    if found != PIN {
+        print_bytes(b"Other vectors than the pinned ones\n");
+        return 2;
+    }
+    let mut text: Vec<u8> = vec_new();
+    let packed = compact(&raw);
+    match packed {
+        Some(data) => { text = data; }
+        None => { return 2; }
+    }
+    let mut t = Tally { count: [0; 25], failed: false };
+    check_arithmetic(&mut t);
+    check_extension(&mut t);
+    check_expansion(&mut t);
+    check_vectors(&mut t, &text);
+    let same = report(&t);
+    if same { 0 } else { 1 }
+}
