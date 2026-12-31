@@ -3,6 +3,7 @@
 # compare every table. This script authenticates their inputs, runs Lean
 # and compares the finished archive with its recorded digest.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
@@ -114,6 +115,7 @@ combine() {
     done
     printf '%s' "$stage" >"$tmp/stage"
     proof_call "$tmp/mask" operand_audit combine "$tmp/stage" "$tmp/request"
+    [ "$(wc -c <"$tmp/mask")" -eq "$(grep -c '' "$tmp/paths")" ] || proof_die 'module selection'
     { cat "$tmp/mask"; echo; } | fold -w 1 | paste -d' ' - "$tmp/paths" >"$tmp/kept"
     while read -r keep path; do
         case $keep in
@@ -290,7 +292,10 @@ resolve() {
 }
 
 # table NAME FILE stores one sorted document in the new archive.
-table() { proof_archive compact "$2" >"$data/$1.json"; }
+table() {
+    [ ! -e "$data/$1.json" ] || proof_die 'duplicate filename'
+    proof_archive compact "$2" >"$data/$1.json"
+}
 
 same_model() { [ "$(proof_value "$parent/$1/report.json" /model)" = "$model" ] || proof_die "$2"; }
 
@@ -307,7 +312,8 @@ plain_stage() {
     availability
     proof_pinned join "$(option join)" "$(pin join)"
     same_model join 'incompatible join'
-    [ "$(proof_value "$parent/join/report.json" /parents/sites)" = "$(pin sites)" ] ||
+    digest=$(pin sites) || exit 1
+    [ "$(proof_value "$parent/join/report.json" /parents/sites)" = "$digest" ] ||
         proof_die 'incompatible join'
     shared join 'conflicting module'
     site_split "$parent/join"
@@ -334,7 +340,8 @@ guarded_stage() {
     proof_pinned paths "$(option paths)" "$(pin paths)"
     same_model sites parents
     same_model plain parents
-    [ "$(proof_value "$parent/plain/report.json" /join)" = "$(pin join)" ] || proof_die parents
+    digest=$(pin join) || exit 1
+    [ "$(proof_value "$parent/plain/report.json" /join)" = "$digest" ] || proof_die parents
     for name in sites plain paths; do shared "$name" 'conflicting module'; done
     resolve guards plain "$parent/sites/headers.json"
     cp "$here/InnerGuarded.lean" "$data/"
@@ -527,9 +534,8 @@ arguments_stage() {
     for cell in 0 1 2 3; do
         project moved "$tmp/changed" "$data/formals.json" "$cell"
         proof_archive compact "$tmp/changed" >"$tmp/moved"
-        if [ "$(proof_archive digest "$tmp/moved")" = "$formals" ]; then
-            proof_die 'accepted changed argument request'
-        fi
+        digest=$(proof_archive digest "$tmp/moved") || exit 1
+        [ "$digest" != "$formals" ] || proof_die 'accepted changed argument request'
     done
     proof_call "$tmp/ArgumentRows.lean" binding_tables arguments "$data/formals.json" \
         "$parent/selectors/OperandCorpus.lean" "$parent/selectors/ScalarCorpus.lean" \

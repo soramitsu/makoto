@@ -23,7 +23,8 @@ dimension_cases() {
     proof_call "$tmp/profiles" execution_abi signature "$tmp/request"
     proof_archive strings "$sme" >"$tmp/file"
     rows "$1" map "$tmp/labels" '{"key":"$/0","target":"$d/{b/{/0}/0}/1",
-        "fields":["$!each","$f/{/0}/args",["$","$f/{^/0}/slices/{@}"]],"parameters":["$!each","$p/{@}/0",["$/0","$/3"]],"domains":"$p/{@}/1",
+        "fields":["$!entries",["$!pairs","$f/{/0}/args","$f/{/0}/slices"]],
+        "parameters":["$!each","$p/{@}/0",["$/0","$/3"]],"domains":"$p/{@}/1",
         "dims":"$p/{@}/2","site":"$s/{/0}","line":["$!add",["$!count",["$!at",["$!split",
         ["$!text",["$!replace","$/0","zdecode_","function decode_"]," "],"$t/0"],"/0"],"\n"],4],
         "scratch":["$!object",["$!each",["$!where",["$!lines","$x/{/0}"],["$!any",
@@ -51,6 +52,7 @@ dimension_row() {
         "$c/indices","$p/2"]' c "$1" h "$tmp/head" n "$tmp/calls" p "$tmp/parsed"
     proof_call "$2" operand_inventory :dimension "$tmp/request"
     [ "$(proof_json "$2" /size_slot)" != null ] || return 0
+    holds 'missing C call' '["$!equal","$n/#","$c/site/calls/#"]' n "$tmp/calls" c "$1"
     rows "$tmp/before" one '["$!each","$c/site/calls",[["$!text","int64_t ","$/1/1",";"],
         ["$!at",["$!split",["$!text","$n/{@}/0"," = ","$n/{@}/1","(","$n/{@}/2",");"],"$c/code"],"/0"],
         "$/1/0","$/1/1"]]' c "$1" n "$tmp/calls"

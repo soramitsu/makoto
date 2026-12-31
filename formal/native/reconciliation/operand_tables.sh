@@ -32,6 +32,14 @@ attempt() {
     set -e
 }
 
+# same_count A B REASON requires two arrays or objects of equal size. Two
+# failed reads would also be equal strings, so each one is checked first.
+same_count() {
+    counted_first=$(proof_archive count "$1") || exit 1
+    counted_second=$(proof_archive count "$2") || exit 1
+    [ "$counted_first" = "$counted_second" ] || proof_die "$3"
+}
+
 # text FILE POINTER prints one decoded string.
 text() { proof_archive text "$1" "$2"; }
 
@@ -190,8 +198,10 @@ immediate_sources() {
     proof_call "$tmp/sources" reply_rows helper-sources "$tmp/request" "$arm/text" "$arm/model.c"
     proof_json "$tmp/sources" /0 >"$work/immediate/sail.json"
     proof_json "$tmp/sources" /1 >"$work/immediate/orders.json"
-    project names "$tmp/orders" "$work/immediate/orders.json"
-    holds 'unexpected immediate enums' '["$!equal","$o","$p/immediate_enums"]' o "$tmp/orders" p "$programs"
+    proof_json "$programs" /immediate_enums >"$tmp/enums"
+    proof_archive lines "$tmp/enums" >"$tmp/expected"
+    project lookup-names "$tmp/actual" "$work/immediate/orders.json"
+    cmp -s "$tmp/expected" "$tmp/actual" || proof_die 'unexpected immediate enums'
     rows "$tmp/labels" one '["$!chain",["$!each",["$!chain","$p/immediate","$p/immediate_extra"],
         ["$",["$!text","z","$"]]],[["","zReservedEncoding"]]]' p "$programs"
     pieces "$tmp/bodies" "$tmp/labels"
@@ -204,8 +214,7 @@ immediate_sources() {
 # operand_rows MODE ROWS OUTPUT makes one observation for each row.
 operand_rows() {
     proof_call "$3" operand_sources "$1" "$2"
-    [ "$(proof_archive count "$3")" = "$(proof_archive count "$2")" ] ||
-        proof_die 'missing operand observations'
+    same_count "$3" "$2" 'missing operand observations'
 }
 
 # events MODE LISTS OUTPUT classifies the events of at most 128 decoders
@@ -217,8 +226,9 @@ events() {
     mkdir "$tmp/events"
     while [ "$start" -lt "$total" ]; do
         rows "$tmp/part" slice "$2" "$start" 128
-        proof_call "$tmp/events/$(printf '%06d' "$start")" inner_events "$1" "$tmp/part" \
-            "$here/inner_events/events.json"
+        label=$(printf '%06d' "$start")
+        proof_call "$tmp/events/$label" inner_events "$1" "$tmp/part" "$here/inner_events/events.json"
+        same_count "$tmp/events/$label" "$tmp/part" 'missing decoder events'
         start=$((start + 128))
     done
     rows "$3" gather "$tmp/events"/*
@@ -256,8 +266,7 @@ conditions() {
 # projections HISTORIES OUTPUT gives a trace and its sorted needs each.
 projections() {
     proof_call "$tmp/projected" write_traces project "$1"
-    [ "$(proof_archive count "$tmp/projected")" = "$(proof_archive count "$1")" ] ||
-        proof_die 'missing write projection'
+    same_count "$tmp/projected" "$1" 'missing write projection'
     rows "$2" map "$tmp/projected" '["$/0",["$!sort","$/1"]]'
 }
 

@@ -22,8 +22,7 @@ decoder_corpus() {
         d "$parent/dispatch/bindings.json" c "$corpus/code.json"
     proof_archive array "$tmp/rows" "$parent/sites/labels.json" >"$tmp/request"
     proof_call "$corpus/adapted" inner_events corpus "$tmp/request" "$here/inner_events/events.json"
-    [ "$(proof_archive count "$corpus/adapted")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing adapted decoder'
+    same_count "$corpus/adapted" "$corpus/keys.json" 'missing adapted decoder'
     rows "$corpus/source.json" one '"$a/*/0"' a "$corpus/adapted"
     rows "$corpus/target.json" map "$corpus/adapted" \
         '["$!if",["$!equal","$/2",null],"$c/{k/{@}}","$/2"]' c "$corpus/code.json" k "$corpus/keys.json"
@@ -41,8 +40,7 @@ observed_sail() {
     rows "$tmp/calls" map "$tmp/scans" '["$!default","$/1/#calls",[]]'
     rows "$tmp/names" map "$tmp/calls" '"$/*/2"'
     events source "$tmp/names" "$tmp/tagged"
-    [ "$(proof_archive count "$tmp/tagged")" = "$(proof_archive count "$tmp/calls")" ] ||
-        proof_die 'missing source events'
+    same_count "$tmp/tagged" "$tmp/calls" 'missing source events'
     rows "$corpus/observed.json" map "$tmp/tagged" \
         '["$!each","$",[["$/1","$/2"],"$c/{^@}/{/0}/0","$c/{^@}/{/0}/1"]]' c "$tmp/calls"
 }
@@ -87,8 +85,7 @@ flow_stage() {
     observed_c
     proof_pinned paths "$(option paths)" "$(pin paths)"
     syntax c "$corpus/target.json" "$tmp/scans"
-    [ "$(proof_archive count "$parent/paths/events.json")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing path events'
+    same_count "$parent/paths/events.json" "$corpus/keys.json" 'missing path events'
     rows "$tmp/labelled" map "$parent/paths/events.json" '"$"'
     rows "$tmp/inputs" map "$corpus/keys.json" '["$",["$!lines","$q/{@}/0"],
         ["$!each","$g/{@}",[["$/1","$/2"],"$q/{^@}/1/{/0}","$/0"]],
@@ -222,7 +219,8 @@ selector_batch() {
     rows "$batch/pruned" one '["$!each",["$!where",["$!each","$s",["$@","$/3/#"]],["$!more","$/1",0]],"$/0"]' \
         s "$batch/samples"
     echo '{}' >"$batch/reduced"
-    for index in $(proof_archive compact "$batch/pruned" | tr -d '[]' | tr ',' ' '); do
+    proof_archive compact "$batch/pruned" >"$batch/indices" || exit 1
+    for index in $(tr -d '[]' <"$batch/indices" | tr ',' ' '); do
         rows "$batch/one" one "[\"\$s/$index/1\"]" s "$batch/samples"
         syntax prepare "$batch/one" "$batch/ready"
         rows "$batch/request" one '["$c/0",["$!lines","$r/0"]]' c "$batch/one" r "$batch/ready"
@@ -242,14 +240,13 @@ selector_batch() {
     rows "$batch/messages" map "$batch/request" \
         '["$/0","$/1","$/2","$/3","$/4","$/5",["$/6","$/7","$/8"]]'
     selector records "$batch/messages" "$batch/found"
-    [ "$(proof_archive count "$batch/found")" = "$(proof_archive count "$batch/samples")" ] ||
-        proof_die 'missing selector record'
+    same_count "$batch/found" "$batch/samples" 'missing selector record'
     selector_history
 }
 
 # selector_history adds the origin of every computed length. A length that
 # is read directly from VL or SVL has none.
-selector_origin_history() {
+selector_history() {
     decoder_bindings "$batch"
     rows "$batch/open" one '["$!each",["$!where",["$!each","$f",["$@","$/0/mode"]],
         ["$!not",["$!in","$/1",["VL","SVL"]]]],["$/0","$/1",["$!if",["$!equal","$/1","insert"],"idxdsize",
@@ -285,11 +282,11 @@ selector_origin_history() {
 }
 
 origin_history() {
-    rows "$batch/request" one "[\"\$!with\",[\"\$f/$2\",\"\$t/$2/0/{\$f/$2/1}\",\"\$t/$2/0/{\$f/$2/1}/#\"],
+    rows "$batch/request" one "[\"\$!with\",[\"\$f/$2\",\"\$t/$2/0/{f/$2/1}\",\"\$t/$2/0/{f/$2/1}/#\"],
         [\"\$!if\",[\"\$!equal\",\"\$/2\",1],[\"\$o/$1/1\",\"\$o/$1/2\",[\"\$!encode\",\"\$o/$1/2\"],\"\$/0/1\",
             \"\$/0/0/emitted/at\",\"\$/0/0/source/at\",\"\$/0/0/gated\",
             [\"\$!each\",\"\$r/$1/0/0\",[\"\$/1\",\"\$/2\",\"\$/4\"]],
-            [\"\$/1/0/1\",\"\$/1/0/2\",\"\$/1/0/0\"],[\"\$!default\",\"\$s/$2/3/{\$o/$1/2}/#\",0],
+            [\"\$/1/0/1\",\"\$/1/0/2\",\"\$/1/0/0\"],[\"\$!default\",\"\$s/$2/3/{o/$1/2}/#\",0],
             [\"\$!any\",[\"\$!has\",\"\$c/$2/0\",[\"\$!text\",\"&\",[\"\$!encode\",\"\$o/$1/2\"]]]],
             \"\$p/$1/0\",\"\$p/$1/1\"],\"\$refused/\"]]" \
         f "$batch/found" t "$batch/targets" o "$batch/open" r "$batch/resolved" s "$batch/sails" \
@@ -303,7 +300,11 @@ insertion() {
     rows "$batch/request" one "[[\"insert\",\"\$w/$2\",[[\"zesizze\",\"\$f/$2/0/emitted/at\"]]]]" \
         w "$batch/flows" f "$batch/found"
     conditions trees "$batch/request" "$batch/trees"
-    rows "$batch/request" one "[\"insert\",\"\$f/$2/zimm4\",\"\$f/$2/zimm5\",\"\$g\",\"\$s/$2/6/size\",
+    for width in size esize; do
+        holds "unresolved source operand $width" \
+            "[\"\$!not\",[\"\$!equal\",[\"\$!default\",\"\$s/$2/6/$width\",null],null]]" s "$batch/sails"
+    done
+    rows "$batch/request" one "[\"insert\",\"\$f/$2/zimm4\",\"\$f/$2/zimm5\",\"\$g/2\",\"\$s/$2/6/size\",
         \"\$s/$2/6/esize\",\"\$t/0/0\",\"\$r/$1/0/1\"]" f "$batch/fields" g "$batch/guard" \
         s "$batch/sails" t "$batch/trees" r "$batch/resolved"
 }
@@ -338,7 +339,8 @@ selector_helpers() {
 }
 
 # selector_controls OUTPUT DIRECTORY changes one sample of each kind of
-# length at a time. Every change must be refused.
+# length at a time. Every change must be refused, and the unchanged
+# samples must pass the same comparison.
 selector_controls() {
     rows "$tmp/modes" one '["$!chain",["$!each","$r",["$/0/mode","$@"]],
         ["$!each",["$!where",["$!each","$r",["$/0/gated","$@"]],"$/0"],["gated","$/1"]]]' r "$2/records"
@@ -346,12 +348,15 @@ selector_controls() {
         m "$tmp/modes" s "$2/samples"
     proof_archive array "$2/chosen" "$here/length_selectors/edits.json" >"$tmp/request"
     selector mutations "$tmp/request" "$2/edits"
+    mkdir "$2/edit"
+    rows "$2/edit/samples" one '["$!each",["$!entries","$s"],"$/1"]' s "$2/chosen"
+    (selector_batch "$2/edit")
     total=$(proof_archive count "$2/edits")
     edit=0
     while [ "$edit" -lt "$total" ]; do
         rm -rf "$2/edit"
         mkdir "$2/edit"
-        rows "$2/edit/samples" one "[\"\$!with\",[\"\$e/$edit\",\"\$s/{\$e/$edit/1}\"],
+        rows "$2/edit/samples" one "[\"\$!with\",[\"\$e/$edit\",\"\$s/{e/$edit/1}\"],
             [[\"\$!each\",\"\$/1\",[\"\$!if\",[\"\$!equal\",\"\$@\",\"\$^/0/2\"],\"\$^/0/3\",\"\$\"]]]]" \
             e "$2/edits" s "$2/chosen"
         attempt selector_batch "$2/edit"
@@ -572,8 +577,7 @@ path_inputs() {
     rows "$tmp/labelled" one '["$!pairs","$k","$o"]' k "$corpus/keys.json" o "$corpus/observed.json"
     rows "$tmp/arms" map "$tmp/labelled" '"$"'
     proof_call "$corpus/erased" decoder_exits flags "$tmp/arms" "$here/inner_events/events.json"
-    [ "$(proof_archive count "$corpus/erased")" = "$(proof_archive count "$corpus/keys.json")" ] ||
-        proof_die 'missing erased arms'
+    same_count "$corpus/erased" "$corpus/keys.json" 'missing erased arms'
 }
 
 # aligned_events DIRECTORY pairs the live source events with the C
@@ -581,6 +585,8 @@ path_inputs() {
 # arrays: keys, observed, erased, generated and scans. The result is pairs.
 insert=zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert
 aligned_events() {
+    holds 'missing erased arms' '["$!every",["$!each","$o",["$/#","$e/{@}/#"]],["$!equal","$/0","$/1"]]' \
+        o "$1/observed" e "$1/erased"
     rows "$1/live" map "$1/keys" '["$!with",[["$!equal","$","'"$insert"'"],
             ["$!if",["$!more","$o/{@}/#",0],["$!at","$o/{@}",["$!text","/",["$!minus","$o/{@}/#",1],"/2"]],null]],
         ["$!each",["$!where",["$!each","$o/{@}",["$","$e/{^@}/{@}"]],["$!not","$/1"]],
@@ -794,7 +800,8 @@ observe_stage() {
     total=$(proof_archive count "$tmp/edits")
     edit=0
     while [ "$edit" -lt "$total" ]; do
-        holds 'empty mutation' "[\"\$!has\",\"\$c/0\",\"\$e/$edit/1\"]" c "$tmp/gate.code" e "$tmp/edits"
+        holds 'empty mutation' "[\"\$!all\",[\"\$!has\",\"\$c/0\",\"\$e/$edit/1\"],
+            [\"\$!not\",[\"\$!equal\",\"\$e/$edit/1\",\"\$e/$edit/2\"]]]" c "$tmp/gate.code" e "$tmp/edits"
         rows "$tmp/gate.changed" one "[[\"\$!replace\",\"\$c/0\",\"\$e/$edit/1\",\"\$e/$edit/2\"]]" \
             c "$tmp/gate.code" e "$tmp/edits"
         reject "$(text "$tmp/edits" "/$edit/0")" observation_gate "$tmp/gate.changed" "$tmp/changed"
@@ -871,11 +878,13 @@ requests_stage() {
     contract "$tmp/oracles" "$tmp/terms"
     rows "$tmp/summary" one '["$!merge","$h",{"paths":"$p/paths/report","observe":"$p/observe/report",
         "oracles":"$o"}]' h "$tmp/header" p "$stages" o "$tmp/oracles"
-    proof_reader json_rows
     proof_json "$tmp/header" /counts >"$tmp/counts"
+    proof_reader json_rows
     counted=$("$reader" counter "$tmp/counts")
-    listed=$("$reader" python "$tmp/header" | sed "s/'counts': {[^}]*}/'counts': $counted/")
+    listed=$("$reader" python "$tmp/header")
+    listed=$(printf '%s' "$listed" | sed "s/'counts': {[^}]*}/'counts': $counted/")
     listed=${listed#?}
-    echo "{'paths': '$(pin paths)', 'observe': '$(pin observe)', ${listed%?}, 'oracles': $("$reader" python "$tmp/oracles")}"
+    oracles=$("$reader" python "$tmp/oracles")
+    echo "{'paths': '$(pin paths)', 'observe': '$(pin observe)', ${listed%?}, 'oracles': $oracles}"
     seal 1 '' <"$tmp/summary"
 }

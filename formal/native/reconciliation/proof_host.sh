@@ -19,6 +19,10 @@ proof_die() {
 # finished=yes at the end of each successful route. Without the final mark
 # the trap reports a failure. A driver that never sets `finished` keeps the
 # status of the shell.
+#
+# Bash also clears `set -e` inside $( ) unless it runs in POSIX mode. After
+# `set -eu` a driver writes
+#   [ -z "${BASH_VERSION:-}" ] || set -o posix
 proof_start() {
     work=$(mktemp -d)
     work=$(CDPATH='' cd -- "$work" && pwd -P)

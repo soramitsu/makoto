@@ -25,7 +25,8 @@ trial() {
     mkdir "$root"
     trial_runtime "$root"
     object=$(option object)
-    [ "$(proof_archive digest "$object")" = "$(proof_value "$boot" /object)" ] || proof_die 'wrong Arm object'
+    digest=$(proof_value "$boot" /object) || exit 1
+    [ "$(proof_archive digest "$object")" = "$digest" ] || proof_die 'wrong Arm object'
     object=$(CDPATH='' cd -- "$(dirname "$object")" && pwd -P)/${object##*/}
     gmp=$(CDPATH='' cd -- "$(option gmp)" && pwd -P) || exit 1
     clang=/usr/bin/clang
@@ -39,7 +40,7 @@ trial() {
     # The limit is processor time.
     (
         cd "$root" || exit 1
-        ulimit -t 120
+        ulimit -t 120 || exit 1
         exec ./features
     ) <"${3:-/dev/null}" >"$2" 2>"$tmp/diagnostics" || proof_die 'native trial did not finish'
     [ ! -s "$tmp/diagnostics" ] || proof_die 'unexpected native diagnostics'
@@ -48,12 +49,13 @@ trial() {
 }
 
 # native_trial SOURCE OUTPUT [INPUT] runs a trial or takes its result from
-# the issued archive. The digest of the executable is $work/executable.
+# the issued archive, of at most $limit bytes. The digest of the executable
+# is $work/executable.
 native_trial() {
     if given archive; then
         proof_recorded "$(option archive)" "$(plan report)"
         proof_json "$tmp/recorded" /executable >"$work/executable"
-        proof_archive read "$(option archive)/observed.bin" 1048576 >"$2" || exit 1
+        proof_archive read "$(option archive)/observed.bin" "${limit:-1048576}" >"$2" || exit 1
     else trial "$@"
     fi
 }

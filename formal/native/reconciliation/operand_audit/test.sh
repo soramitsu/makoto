@@ -2,6 +2,7 @@
 # From the repository root, pass the absolute Lean bin directory for a
 # real dependency audit and the eight original false claims.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 finished=

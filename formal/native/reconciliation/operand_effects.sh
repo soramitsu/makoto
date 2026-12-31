@@ -95,6 +95,11 @@ count_controls() {
     : >"$tmp/rejected"
     proof_call "$counted/mutations" count_sites mutations "$counted/examples"
     total=$(proof_archive count "$counted/mutations")
+    # The unchanged texts of the first target must pass.
+    proof_json "$counted/examples" /0/1 >"$tmp/changed.text"
+    changed_effect 0 true "$tmp/changed.text"
+    proof_json "$counted/examples" /0/2 >"$tmp/changed.text"
+    changed_effect 0 false "$tmp/changed.text"
     edit=0
     while [ "$edit" -lt "$total" ]; do
         proof_json "$counted/mutations" "/$edit/3" >"$tmp/changed.text"
@@ -124,7 +129,7 @@ count_controls() {
 counts=$here/reply_tables/counts.json
 trap_count() {
     proof_call "$tmp/traps" count_trials traps "$data/traps.bin"
-    [ "$(cat "$tmp/traps")" = 65 ] || proof_die 'unexpected trap count'
+    echo 65 | cmp -s - "$tmp/traps" || proof_die 'unexpected trap count'
 }
 
 effects_stage() {
@@ -179,6 +184,7 @@ effects_stage() {
     proof_archive array "$data/calls.json" "$data/counts.json" >"$tmp/request"
     proof_call "$data/InnerRows.lean" count_chain effects "$tmp/request" "$here/count_chain/InnerRows.lean.in"
     if given archive; then
+        limit=16777216
         native_trial "$data/effects.c" "$data/observed.bin"
         proof_archive read "$(option archive)/traps.bin" 1048576 >"$data/traps.bin" || exit 1
     else
@@ -246,13 +252,19 @@ changed_access() {
 # enable_transfers.
 access_controls() {
     echo '[]' >"$tmp/none"
+    # The unchanged texts must pass the comparisons that refuse the edits.
+    "$2" "$tmp/changed.reply" "$access/sail.json" "$access/c.json" "$tmp/none"
+    [ "$2" != enable_programs ] ||
+        enable_transfers "$tmp/changed.reply" "$access/sail.json" "$access/c.json"
     total=$(proof_archive count "$1")
     edit=0
     while [ "$edit" -lt "$total" ]; do
         side=$(text "$1" "/$edit/0")
         key=$(text "$1" "/$edit/1")
         if [ "$side" = Sail ]; then language=sail; else language=c; fi
-        holds "unused mutation $key" "[\"\$!has\",\"\$t/$key\",\"\$e/$edit/2\"]" t "$access/$language.json" e "$1"
+        unused="unused mutation $key"
+        [ "$2" != system_rules ] || unused="unused edit $(text "$1" "/$edit/2")"
+        holds "$unused" "[\"\$!has\",\"\$t/$key\",\"\$e/$edit/2\"]" t "$access/$language.json" e "$1"
         rows "$tmp/edited" one "[\"\$!replace-all\",\"\$t/$key\",\"\$e/$edit/2\",\"\$e/$edit/3\"]" \
             t "$access/$language.json" e "$1"
         check=$2
@@ -286,9 +298,9 @@ enable_stage() {
     rows "$tmp/names" one "[\"\$!chain\",\"\$h\",[$enable_exits],\"\$r\"]" h "$access/helpers" r "$access/reads"
     rows "$tmp/labels" map "$tmp/names" '["$",["$!text","z","$"]]'
     pieces "$access/c.json" "$tmp/labels"
-    rows "$tmp/fields" map "$here/enable_matrix/fields.json" '["$/0","$/1"]'
+    rows "$tmp/registers" map "$here/enable_matrix/fields.json" '["$/0","$/1"]'
     rows "$tmp/fields" one '["$!flatten",["$!each","$f",["$!each",["$!entries","$/1"],
-        ["$^/0","$/0","$/1/0","$/1/1"]]]]' f "$tmp/fields"
+        ["$^/0","$/0","$/1/0","$/1/1"]]]]' f "$tmp/registers"
     rows "$tmp/labels" map "$tmp/fields" '[["$!text","$/0"," ","$/1"],["$!text","z_get_","$/0","_Type_","$/1"]]'
     pieces "$tmp/getters" "$tmp/labels"
     rows "$tmp/request" one '["$n",["$!each","$f",["$!chain","$",["$g/{l/{@}/0}"]]]]' n "$tmp/names" \

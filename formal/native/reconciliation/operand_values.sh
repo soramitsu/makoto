@@ -43,7 +43,7 @@ grammars() {
         done <"$tmp/tree.files"
         printf ']'
     } >"$1"
-    [ "$(proof_archive count "$1")" = "$(proof_archive count "$2")" ] || proof_die 'missing helper body'
+    same_count "$1" "$2" 'missing helper body'
 }
 
 # trees OUTPUT NAMES BODIES sail|c gives [name, parameters, body, pointer].
@@ -67,8 +67,7 @@ program() {
         if [ "$4" = c ]; then flag=true; else flag=false; fi
         rows "$tmp/request" map "$3" "[\"\$\",\"\$r/{}\",$flag]" r "$2"
         proof_call "$tmp/bodies" reply_tables "$5" "$tmp/request"
-        [ "$(proof_archive count "$tmp/bodies")" = "$(proof_archive count "$3")" ] ||
-            proof_die 'missing helper body'
+        same_count "$tmp/bodies" "$3" 'missing helper body'
     else rows "$tmp/bodies" map "$3" '"$r/{}"' r "$2"
     fi
     trees "$1" "$3" "$tmp/bodies" "$4"
@@ -167,8 +166,7 @@ replies_stage() {
         [ "$(proof_value "$parent/writes/report.json" /runtime)" = "$runtime_hash" ] ||
         proof_die 'wrong runtime or repaired C'
     proof_call "$tmp/contracts" write_traces contracts "$parent/writes/traces.json"
-    [ "$(proof_archive count "$tmp/contracts")" = "$(proof_archive count "$parent/writes/traces.json")" ] ||
-        proof_die 'missing reply inventory'
+    same_count "$tmp/contracts" "$parent/writes/traces.json" 'missing reply inventory'
     rows "$tmp/request" one '["$t","$b",["$!each","$c",["$!sort","$"]],"$p/requests"]' \
         t "$parent/writes/traces.json" b "$parent/writes/bindings.json" c "$tmp/contracts" p "$programs"
     proof_call "$tmp/records" reply_rows sites "$tmp/request"
@@ -425,6 +423,8 @@ write_batch() {
         "$p/{^@}/1/#calls/{/0}/1","$t/{^@}/3/{/0}","$/6"]]]]' r "$batch/refs" p "$batch/paths" \
         t "$batch/targets"
     conditions histories "$batch/records" "$batch/histories" "$audit/tags"
+    holds 'missing write history' '["$!every",["$!each","$r",["$/#","$h/{@}/#"]],["$!equal","$/0","$/1"]]' \
+        r "$batch/refs" h "$batch/histories"
     # A decoder can contain unsupported expressions in unrelated
     # assignments. A missing tree stays null, so its traversal fails.
     rows "$batch/asked" one '["$!each",["$!where",["$!each","$r",["$@","$/*/1"]],["$!in",-1,"$/1"]],"$/0"]' \
@@ -491,7 +491,7 @@ write_gates() {
     holds 'ungated call' '["$!every","$g",["$!equal","$",[["condition"]]]]' g "$tmp/gated"
 }
 
-# write_sample changes one reduction. projected_edit SAIL C resolves it again.
+# projected_edit SAIL C resolves the sample reduction again after a change.
 projected_edit() {
     rm -rf "$work/edit"
     mkdir "$work/edit"
@@ -516,6 +516,10 @@ write_controls() {
     rows "$tmp/request" one '["$s/0","$s/1"]' s "$audit/sample"
     proof_call "$audit/edits" write_traces edits "$tmp/request"
     total=$(proof_archive count "$audit/edits")
+    # The unchanged sample must pass the route that refuses the edits.
+    rows "$tmp/edit.sail" one '["$s/0"]' s "$audit/sample"
+    rows "$tmp/edit.c" one '["$s/1"]' s "$audit/sample"
+    (projected_edit "$tmp/edit.sail" "$tmp/edit.c")
     edit=0
     while [ "$edit" -lt "$total" ]; do
         for side in 0 1; do
@@ -713,7 +717,8 @@ helper_inputs() {
             c "$tmp/fragments" f "$tmp/features"
     done
     rows "$tmp/modules" one '["$!each",["$!entries","$f/modules"],["$!join"," ","$"]]' f "$tmp/features"
-    proof_archive lines "$tmp/modules" >"$tmp/names"
+    : >"$tmp/names"
+    [ "$(proof_archive count "$tmp/modules")" = 0 ] || proof_archive lines "$tmp/modules" >"$tmp/names"
     while read -r name digest; do
         [ -n "$name" ] || continue
         proof_archive read "$features/$name.lean" 2097152 "$digest" >/dev/null || exit 1
@@ -753,15 +758,24 @@ helper_records() {
         [[["$!if",["$!equal","$/4","anonymous"],"trace","named"],"$/2","$/3","$/1"]]]' \
         s "$helped/sails" t "$helped/targets"
     operand_rows query "$tmp/request" "$helped/second"
-    # A C tree may only use writes before the call.
-    holds 'unordered or missing writes' '["$!every",["$!each","$r",["$a/{@}/0","$a/{@}/1","$/6/0",
+    # A C tree may only use writes before the call. The first bad row gives
+    # the reason.
+    rows "$tmp/late" one '["$!where",["$!each",["$!each","$r",["$a/{@}/0","$a/{@}/1","$/6/0",
             ["$!equal",["$!default","$/6/2",null],["id","datasize"]]]],
         ["$!with",["$!if",["$!equal","$/2","asl"],"zis_unsigned",
             ["$!if",["$!all",["$!equal","$/2","vfp_imm"],["$!not","$/3"]],"zesizze",null]],
-            ["$!any",["$!equal","$",null],["$!with",["$t/{^/0}/0/{}","$t/{^/0}/3/{^/1}"],
-                ["$!all",["$!more","$/0/#",0],["$!more","$/1",["$!at","$/0",
-                    ["$!text","/",["$!minus","$/0/#",1],"/0"]]]]]]]]' r "$helped/rows" \
-        a "$helped/places" t "$helped/targets"
+            ["$!if",["$!equal","$",null],null,
+            ["$!if",["$!all",["$!equal","$","zesizze"],
+                ["$!equal",["$!default","$s/{^/0}/6/esize",null],null]],"unresolved source operand esize",
+            ["$!with",[["$!default","$t/{^/0}/0/{}",[]],"$t/{^/0}/3/{^/1}",
+                    ["$!default","$t/{^/0}/4/{}",null],
+                    ["$!default","$t/{^/0}/6/{}",["$!text","unresolved operand ","$"]],
+                    ["$!text","unordered or missing writes ","$"]],
+                ["$!if",["$!not",["$!all",["$!more","$/0/#",0],["$!more","$/1",["$!at","$/0",
+                    ["$!text","/",["$!minus","$/0/#",1],"/0"]]]]],"$/4",
+                    ["$!if",["$!equal","$/2",null],"$/3",null]]]]]]],["$!not",["$!equal","$",null]]]' \
+        r "$helped/rows" a "$helped/places" t "$helped/targets" s "$helped/sails"
+    [ "$(proof_archive count "$tmp/late")" = 0 ] || proof_die "$(text "$tmp/late" /0)"
     rows "$tmp/widths.used" one '["$!each",["$!runs",["$!sort",["$!each",
         ["$!where","$r",["$!equal","$/6/0","vfp_imm"]],["$/0",["$!if",["$!equal","$/6/2",["id","datasize"]],
             "fixed","scalable"]]]]],"$/0"]' r "$helped/rows"
@@ -961,11 +975,12 @@ carry_stage() {
         total=$(proof_archive count "$work/sites")
     done
     echo ']' >>"$tmp/transfers"
-    rows "$work/transfers" one '["$!object",["$!each",["$!group","$t"],["$/0","$/1/0"]]]' t "$tmp/transfers"
+    rows "$work/transfers" one '["$!object",["$!each",["$!entries",["$!group","$t"]],["$/0","$/1/0"]]]' t "$tmp/transfers"
     carry_controls "$work/controls"
     proof_json "$work/carry" /1 >"$tmp/banks"
     table patterns "$tmp/banks"
     proof_call "$tmp/wires" operand_trials carry "$data/patterns.json"
+    [ "$(wc -c <"$tmp/wires")" -eq 262144 ] || proof_die 'different native expansion'
     model_interface "$tmp/layout"
     proof_call "$data/carry.c" reply_rows carry-c "$arm/model.c" "$tmp/layout" "$here/reply_rows/carry.c.in"
     from=writes

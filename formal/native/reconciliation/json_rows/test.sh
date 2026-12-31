@@ -2,6 +2,7 @@
 # Compare templates with results recorded from the Python expressions that
 # they replace in the operand driver. Usage: test.sh [EXECUTABLE]
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
