@@ -30,16 +30,16 @@ more observations arrive and adjusts the remaining strides.
 
 Each example on this page is a complete program. Save it as `mine.mkt`,
 then build and run it from the repository root with a
-[bootstrapped seed](../selfhost/README.md#start-without-rust).
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/mine" ./mine.mkt
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/mine" ./mine.mkt
 "$work/mine"
 ```
 
 A program can use any module in the [extrema
-folder](../selfhost/learn/extrema). List each `mod` after the ones it
+folder](../toolchain/learn/extrema). List each `mod` after the ones it
 depends on. An invalid argument, such as an empty recording or a zero
 budget, stops the program at an assertion.
 
@@ -47,7 +47,7 @@ budget, stops the program at an assertion.
 
 If the 256 sensors encode one unsigned number, store its 32 bytes in
 **most significant byte first** order. One active high bit can outweigh
-all 255 lower bits together. The [`packed`](../selfhost/learn/extrema/packed.mkt)
+all 255 lower bits together. The [`packed`](../toolchain/learn/extrema/packed.mkt)
 module compares all 256 bits, including the last bit when every earlier
 bit ties.
 
@@ -85,12 +85,12 @@ The count search below gives every sensor equal weight.
 
 Fit a model when you have at least two complete past recordings with a
 common time origin. Keep the recording you plan to search out of training.
-The [`sensors`](../selfhost/learn/extrema/sensors.mkt) program learns
+The [`sensors`](../toolchain/learn/extrema/sensors.mkt) program learns
 from three synthetic recordings, then compares every method on a fourth.
 Its arguments are the direction and the number of calls.
 
 ```sh
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/sensors" sensors
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/sensors" sensors
 "$work/sensors" max 256
 ```
 
@@ -138,7 +138,7 @@ the same budget before relying on a learned preference.
 
 ### Learning the split and regional bonus by budget
 
-Use [`tuned::fit`](../selfhost/learn/extrema/tuned.mkt) when the query cap
+Use [`tuned::fit`](../toolchain/learn/extrema/tuned.mkt) when the query cap
 is known. The plan stores the cap and the refitted model. `tuned::pilot`
 gives the number of calls before the first offset and `plan.bonus` the
 extra weight in eighths.
@@ -204,7 +204,7 @@ to measure changes in aggregate value.
 Pass `tuned::PHASED` in place of `tuned::SPLIT` for recordings with a shared
 sampling interval and time origin. The search uses the same fitted plan,
 query cap, lag ranks and regional bonus. The
-[`phases`](../selfhost/learn/extrema/phases.mkt) module changes where the
+[`phases`](../toolchain/learn/extrema/phases.mkt) module changes where the
 pilot looks. `tuned::uniform(&plan, tuned::PHASED, len)` gives the number of
 uniform calls.
 
@@ -263,7 +263,7 @@ recordings. Search rounds the number of phase starts down and fills
 any shortage from unused times. The score estimates the value of
 starting positions and omits interactions with lag follow-ups. Measure
 actual winners on separate recordings to assess transfer. In the
-[`sensors`](../selfhost/learn/extrema/sensors.mkt) example with 256 calls,
+[`sensors`](../toolchain/learn/extrema/sensors.mkt) example with 256 calls,
 the peaks recur at five phases of 1,024. The learner picks a period of
 4,096 with 16 positions, which leaves out some of the 20 places where
 they fall. It finds the best reading in 2 of 101 searches. The fixed
@@ -331,7 +331,7 @@ same calls. The two inner copies stand in for the device.
 
 ## Binary sensor counts
 
-Use the [`search`](../selfhost/learn/extrema/search.mkt) module when each
+Use the [`search`](../toolchain/learn/extrema/search.mkt) module when each
 query reads 256 binary sensors at one zero-based time and returns the
 number of active sensors, from 0 to 256.
 
@@ -339,8 +339,8 @@ Try the [five synthetic recordings](#synthetic-recordings) from the repository
 root.
 
 ```sh
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/panel" panel
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/transits" transits
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/panel" panel
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/transits" transits
 "$work/panel"
 "$work/transits"
 ```
@@ -427,7 +427,7 @@ independent trial.
 | Best reading | `search::policy(minimum, budget, budget, seed)` | At the full budget. Set it to the recording length for an exact answer. |
 | Threshold | `p.threshold = search::score(minimum, count)` | On the first count at or beyond the threshold. On a miss the best reading is still available. |
 | Top or bottom 1% | A budget of `chance::rank_budget(len, 1, 95)` | After up to 299 reads, for a 95% chance of a count in that tail, with ties counted favorably |
-| Certified gap | [`bounded::run`](../selfhost/learn/extrema/bounded.mkt) with a change of 2 and a gap of 1 | With a guaranteed change of at most two counts per tick, once no unread time can improve the answer by more than one count |
+| Certified gap | [`bounded::run`](../toolchain/learn/extrema/bounded.mkt) with a change of 2 and a gap of 1 | With a guaranteed change of at most two counts per tick, once no unread time can improve the answer by more than one count |
 
 All of them respect the budget and stop at exhaustion or the physical
 limit (256 for maxima, 0 for minima). `r.stop` names the reason. Only
@@ -507,7 +507,7 @@ fn main() -> u8 uses alloc, io {
 }
 ```
 
-[`counts`](../selfhost/learn/extrema/counts.mkt) also has the steps
+[`counts`](../toolchain/learn/extrema/counts.mkt) also has the steps
 `start`, `more`, `next` and `tell` for a device. The
 [transfer benchmark](learn-extrema-transfer.md) applies the same models to
 relative ranks.
@@ -526,7 +526,7 @@ It spends three quarters of the budget rounded up on uniform exploration.
 The remaining calls go to the highest-ranked proposals from all readings
 so far. Every call counts toward the cap. Only the initial draws are
 uniform. Until a physical limit or exhaustion proves the answer, a better
-reading may remain. The [`lag`](../selfhost/learn/extrema/lag.mkt) module
+reading may remain. The [`lag`](../toolchain/learn/extrema/lag.mkt) module
 accepts up to 131,070 calls per search.
 
 ### Learning positions or phases
@@ -557,7 +557,7 @@ at the same budget before adopting this method.
 
 ### Choosing regions for a query budget
 
-Use [`budgeted::fit`](../selfhost/learn/extrema/budgeted.mkt) when the
+Use [`budgeted::fit`](../toolchain/learn/extrema/budgeted.mkt) when the
 objective is the best sensor count after a known number of calls. Refit
 for each new direction or budget and reuse the plan across searches.
 
@@ -630,7 +630,7 @@ individual methods on the same fitted data, pass `learned::REGION` or
 
 ## Learning a count threshold
 
-[`calibrate::tails`](../selfhost/learn/extrema/calibrate.mkt) counts, for
+[`calibrate::tails`](../toolchain/learn/extrema/calibrate.mkt) counts, for
 one complete training recording, how many times reach each score. Given a
 cap and a desired probability in percent, `calibrate::strictest` finds the
 highest score that meets the probability on that recording. Take the lowest
@@ -676,7 +676,7 @@ a new hit rate.
 
 ## Measuring sustained signals
 
-Both scans in [`scan`](../selfhost/learn/extrema/scan.mkt) read every tick
+Both scans in [`scan`](../toolchain/learn/extrema/scan.mkt) read every tick
 once in time order.
 
 - `scan::peak(width)` keeps the best of the last `width` readings. Push one
@@ -691,7 +691,7 @@ once in time order.
   threshold in count-ticks. Equal readings at the threshold count toward
   duration and contribute zero to this sum.
 
-The [transit example](../selfhost/learn/extrema/transits.mkt)
+The [transit example](../toolchain/learn/extrema/transits.mkt)
 fits a low-count threshold on three light curves and searches a fourth.
 It then scans that held-out curve separately to evaluate the rule, list dips
 lasting at least five ticks and locate the darkest five-tick window. These
@@ -699,10 +699,10 @@ full scans cost additional reads.
 
 ## Synthetic recordings
 
-The [generator](../selfhost/learn/extrema/recordings.mkt) uses
+The [generator](../toolchain/learn/extrema/recordings.mkt) uses
 seeded integer arithmetic. Each series is an illustrative process in active
 channels per tick. The tick duration is arbitrary. The
-[search example](../selfhost/learn/extrema/panel.mkt) uses 4,096
+[search example](../toolchain/learn/extrema/panel.mkt) uses 4,096
 ticks and recording seed 42. Its 1% rank plan uses 299 uniform draws and
 leaves 213 reads for nearby observations. Export the same panel with
 
@@ -721,14 +721,14 @@ leaves 213 reads for nearby observations. Export the same panel with
 ## Benchmarks
 
 ```sh
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/policies" policies
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/windows" windows
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/policies" policies
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/windows" windows
 "$work/policies" > search.csv
 "$work/windows" > windows.csv
-sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/check.sh target/toolchain/makoto-seed
 ```
 
-The [search benchmark](../selfhost/learn/extrema/policies.mkt)
+The [search benchmark](../toolchain/learn/extrema/policies.mkt)
 runs both directions at caps of 64 and 512 reads on 4,096 and 65,536 ticks.
 Each comparison pairs the same 65 recordings (seeds 42 through 106) with
 the same search seeds (0 through 64). Uniform and refined look for the best count.
@@ -759,7 +759,7 @@ change limit was available, bounded search certified the exact maximum in
 an average of 68.62 calls for tides and 93.28 for gates in this panel.
 These measurements describe the synthetic trials only.
 
-The [window benchmark](../selfhost/learn/extrema/windows.mkt)
+The [window benchmark](../toolchain/learn/extrema/windows.mkt)
 checks every count and tie position against independent slice scans for
 widths 16 and 256 on 65,536 ticks. It reports the median time per window
 over five passes for each implementation. Times vary with hardware and load.

@@ -13,19 +13,19 @@ Run from the repository root with a system C11 compiler.
 sh examples/learn-reciprocity/check.sh
 ```
 
-The [check](check.sh) uses `target/selfhost/makoto-seed` when available.
+The [check](check.sh) uses `target/toolchain/makoto-seed` when available.
 Otherwise it verifies the pinned snapshot digest and builds the seed in
 a temporary directory. Set `MAKOTO_SEED` to use another self-hosted compiler
 or `SANITIZE=1` to run the tests and study with AddressSanitizer and UBSan.
 
 ## Check both laws for every prime
 
-Run the full [Makoto dependent checker](../../selfhost/reciprocity/native.md)
+Run the full [Makoto dependent checker](../../toolchain/reciprocity/native.md)
 with the pinned Artin proof data at `target/reciprocity/exports/norm.ndjson`.
 Set `MAKOTO_FOUNDATIONS_DIR` to the parent of `exports/` to use another
 location. The file is 1,182,060,104 bytes. The offline replay bundle
 includes it. It can also be copied from a previous build of the
-[foundations](../../selfhost/reciprocity/foundations.md).
+[foundations](../../toolchain/reciprocity/foundations.md).
 
 ```sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
@@ -50,7 +50,7 @@ No Lean executable, library installation, learner or network is needed.
 
 ## Focused checks
 
-The [metatheory replay](../../selfhost/reciprocity/metatheory.md) checks
+The [metatheory replay](../../toolchain/reciprocity/metatheory.md) checks
 the soundness of a formal calculus and selected parts of the two
 implementations. The full implementation proof remains open. This
 command has no dependency on an archive.
@@ -59,7 +59,7 @@ command has no dependency on an archive.
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 ```
 
-The smaller [dependent kernel](../../selfhost/reciprocity/kernel.mkt)
+The smaller [dependent kernel](../../toolchain/reciprocity/kernel.mkt)
 runs these checks with no proof archive.
 
 ```sh
@@ -97,7 +97,7 @@ The full profile also replays unramified Artin reciprocity, including
 its norm-kernel statement, with the Lean 4.36 kernel as a backend.
 Makoto reads both theorem types directly from the exports and compares
 them with the archived [Artin](norm.type) and [Euler](euler.type) types.
-See the [proofs and trust boundary](../../selfhost/reciprocity/foundations.md)
+See the [proofs and trust boundary](../../toolchain/reciprocity/foundations.md)
 for the statements, evidence format, dependency sizes and pins.
 
 ```sh
@@ -113,7 +113,7 @@ replays both exports offline and verifies the prime certificate.
 
 ## Earlier specialized prime certificate
 
-The [Makoto checker](../../selfhost/reciprocity/replay.mkt) replays the
+The [Makoto checker](../../toolchain/reciprocity/replay.mkt) replays the
 [certificate](prime.proof) under `makoto-prime-laws/1`. Use `verify` to
 check the archive directly, or `prove` to learn and produce a fresh copy.
 
@@ -132,7 +132,7 @@ sh "$example/check.sh" verify "$work/prime.proof"
   expansion gives the same count from the eta product. Direct checks
   at 2, 3 and 23 give zero, zero and two distinct roots.
 
-The [derivations and trust boundary](../../selfhost/reciprocity/README.md)
+The [derivations and trust boundary](../../toolchain/reciprocity/README.md)
 explain the universal steps and standard theorems, including unramified
 Artin reciprocity. The standalone checker uses no learner code and has
 no upper bound on the prime in either conclusion.

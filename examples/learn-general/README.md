@@ -2,7 +2,7 @@
 
 The `photometry` library has four reference functions. Each module also exports a
 `preview` function that initially calls the reference. The
-[learner](../../selfhost/learn/general/learn.sh) replaces a preview in a separate
+[learner](../../toolchain/learn/general/learn.sh) replaces a preview in a separate
 source package. It is written in Makoto and runs the new body on every possible
 input to check the original contract. The generated package needs no model runtime.
 
@@ -47,14 +47,14 @@ isolated pairs, thresholds and interior intervals. Both suites include
 each label and receives no input IDs or teacher source. Its teacher
 interface is stronger than the label-only `adaptive+opaque` baseline.
 The [wide-input comparison](../../docs/learn-adaptive.md#black-box-probes-for-opaque-teachers)
-includes 96 [Makoto panels](../../selfhost/learn/induction/wide.mkt)
+includes 96 [Makoto panels](../../toolchain/learn/induction/wide.mkt)
 and separates discovery from successful fitting.
 
 Use `adaptive.py --multiple` to compare 32 more teachers with three or
 four isolated exceptions each. This suite supplies no input values.
 With `--previous PATH`, the previous compiler must support `feedback`,
 `guided` and `opaque`. The [results and reproduction commands](../../docs/learn-adaptive.md#multiple-isolated-exceptions)
-include the matching [Makoto study](../../selfhost/learn/induction/multiple.mkt).
+include the matching [Makoto study](../../toolchain/learn/induction/multiple.mkt).
 Use the [self-hosted build instructions](../../docs/learn-adaptive.md#reproduce)
 to run its CSV reports separately from the CLI comparisons.
 
@@ -253,17 +253,17 @@ the CLI comparison. The Rust example accepts `--twenty-one-six`,
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. They need the
-[self-hosted tools](../../selfhost/README.md) and a C11 compiler. The first
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler. The first
 command uses only [five input and output pairs](calibration.json). The second
 runs the reference on all 256 byte values. Both find the line `2 * level + 10`.
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/general/learn.sh \
+sh toolchain/learn/general/learn.sh \
   --examples examples/learn-general/calibration.json \
   --max-error 1 --out "$out/pairs"
-sh selfhost/learn/general/learn.sh examples/learn-general \
+sh toolchain/learn/general/learn.sh examples/learn-general \
   --item calibration::corrected --max-error 1 --out "$out/teacher"
 cat "$out/pairs/src/model.mkt" "$out/teacher/src/calibration.mkt"
 ```
@@ -288,11 +288,11 @@ to the calibration formula for every input.
 ## Inspect a selected architecture
 
 ```sh
-sh selfhost/learn/general/learn.sh examples/learn-general \
+sh toolchain/learn/general/learn.sh examples/learn-general \
   --item contrast::distance --as contrast::preview --compare \
   --out "$out/contrast"
 cat "$out/contrast/src/contrast.mkt" "$out/contrast/learn.json"
-sh selfhost/learn/general/learn.sh "$out/contrast" \
+sh toolchain/learn/general/learn.sh "$out/contrast" \
   --item calibration::corrected --as calibration::preview \
   --max-error 1 --out "$out/both"
 cat "$out/both/src/calibration.mkt" "$out/both/learn.json"
@@ -314,7 +314,7 @@ explains how the next input depends on earlier outputs.
 
 ```sh
 sh examples/learn-general/probes.sh
-sh selfhost/learn/geometry/build.sh target/selfhost/makoto-seed "$out/study" study
+sh toolchain/learn/geometry/build.sh target/toolchain/makoto-seed "$out/study" study
 "$out/study" --feedback
 ```
 
@@ -330,7 +330,7 @@ calibration lines were exact on 128 inputs and differed by one on the other
 128. A smaller training set can still be slower to fit because the sampler
 scores the entire remaining pool before each query.
 
-The [Makoto study](../../selfhost/learn/geometry/study.mkt) isolates
+The [Makoto study](../../toolchain/learn/geometry/study.mkt) isolates
 the effect of feedback. It compares a tree fitted on
 adaptive probes with the same fitter using positions chosen by distance
 alone. It scores every possible cut and isolated spike on a byte, then both

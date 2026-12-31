@@ -4,7 +4,7 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 if [ -d "$here/archives" ]; then here=$(CDPATH='' cd "$here/archives" && pwd -P); fi
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 count=${1:-}
 usage() {
     echo "usage: layout.sh 1|6 --prior horizon5 --previous trough7|bend8 --out $(if [ "$count" = 1 ]; then echo CSV; else echo DIRECTORY; fi)"

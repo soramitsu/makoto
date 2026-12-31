@@ -13,7 +13,7 @@ problems, the gain was much smaller at one evaluation per search on average.
 The target closes half the gap between the initial midpoint cost and
 COCO's known optimum on BBOB large-scale function 16. The search sees
 the box, measured costs and, for early return, a cost ceiling. The
-[optimizer](../../../../selfhost/learn/schedule.mkt)
+[optimizer](../../../../toolchain/learn/schedule.mkt)
 receives no benchmark identifier or known optimum.
 
 | D | Instance | First hit | Gap closed at 1,024, previous → updated | At 4,096 | First changed input | First lower best cost |
@@ -89,7 +89,7 @@ previous fitted centers had lost to the best probe of the second
 batch. Every third-batch probe lost to the second center. Once the
 full fourth fit beat the second batch's best probe, the update kept
 the even better preview and changed directions around it. The
-[tests](../../../../selfhost/learn/projection.mkt) also
+[tests](../../../../toolchain/learn/projection.mkt) also
 cover a flat partial fit that skips the preview. An ordinary probe on
 call 128 cannot trigger this rule.
 
@@ -313,7 +313,7 @@ tied on all 122,880 best values with 70 fixed and 77 scaled hits.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `rescue` and `sweep`.

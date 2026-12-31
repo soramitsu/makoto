@@ -39,7 +39,7 @@ and their compatibility with the Artin map.
 
 [atlasidentities.proof](atlasidentities.proof) contains the ordinary
 proof terms for the coordinate identities. See the
-[regeneration instructions](../../../selfhost/reciprocity/ring.md) for
+[regeneration instructions](../../../toolchain/reciprocity/ring.md) for
 [atlas.ring](atlas.ring). Native replay uses the stored proofs.
 
 ## From ideal representatives to norm forms

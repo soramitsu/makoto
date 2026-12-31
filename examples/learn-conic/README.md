@@ -8,16 +8,16 @@ that checks contracts then runs the proposed source on every byte pair
 against the [contract](src/rotated.spec.mkt).
 
 The learner is written in Makoto. It needs the
-[self-hosted tools](../../selfhost/README.md) and a C11 compiler.
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler.
 
 ## Try it
 
 Run from the Makoto repository root.
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/conic/learn.sh examples/learn-conic \
+sh toolchain/learn/conic/learn.sh examples/learn-conic \
   --item rotated::classify --as rotated::preview --probes 48 --out "$out/rotated"
 cat "$out/rotated/src/rotated.mkt" "$out/rotated/learn.json"
 ```
@@ -62,12 +62,12 @@ sh examples/learn-conic/benchmark.sh --probes 48 --report "$out/conic.json"
 | [Rotated ellipse](src/rotated.mkt) | 101, 146 | 2, 1, 1 | 6,241 | 38 | 65,536 |
 | [Saddle](src/saddle.mkt) | 117, 131 | 0, 1, 0 | 2,304 | 44 | 65,536 |
 
-A [study program](../../selfhost/learn/conic/study.mkt) compares the sampler
+A [study program](../../toolchain/learn/conic/study.mkt) compares the sampler
 with the earlier geometry sampler on known boundaries.
 
 ```sh
 study="$out/study"
-sh selfhost/learn/conic/build.sh target/selfhost/makoto-seed "$study" study
+sh toolchain/learn/conic/build.sh target/toolchain/makoto-seed "$study" study
 "$study" > "$out/grid.csv"
 "$study" --holdout > "$out/extra.csv"
 "$study" --paths > "$out/paths.csv"

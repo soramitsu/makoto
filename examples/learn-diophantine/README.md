@@ -86,7 +86,7 @@ of numerator magnitude and denominator, require the product of input
 heights to be at most 2¹²¹ for triples and 2⁴⁵ for pairs. These bounds
 keep the intermediate arithmetic within signed 128 bits.
 
-[Makoto Learn](../../selfhost/learn/pool.mkt) chooses up to 32 distinct
+[Makoto Learn](../../toolchain/learn/pool.mkt) chooses up to 32 distinct
 candidates per row from all regular fourths and reduced nonzero slopes
 of height at most 6. Features are numerator and denominator bit lengths,
 sign and whether the regular construction generated the candidate. The last
@@ -1462,8 +1462,8 @@ set -eu
 umask 077
 e=evidence/diophantine
 dir=$(mktemp -d)
-sh selfhost/maintainer/reference-input.sh examples/learn-diophantine/pair-check/main.mkt "$dir/src" -- > "$dir/input"
-target/selfhost/makoto-seed < "$dir/input" > "$dir/tool.c"
+sh toolchain/maintainer/reference-input.sh examples/learn-diophantine/pair-check/main.mkt "$dir/src" -- > "$dir/input"
+target/toolchain/makoto-seed < "$dir/input" > "$dir/tool.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$dir/tool.c" -o "$dir/tests"
 "$dir/tests"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$dir/tool.c" -o "$dir/tool"
@@ -2451,8 +2451,8 @@ shasum -a 256 "$dir/wedges-input.csv"
 "$work/search" --wedges < "$dir/wedges-input.csv" > "$dir/wedges.txt"
 grep '^new,' "$dir/wedges.txt" | cut -d, -f6-11 | sed 's/^/+,/' > "$dir/sixes.csv"
 src=examples/learn-diophantine/validation/check-six.mkt
-sh selfhost/maintainer/reference-input.sh "$src" "$dir/six-src" -- > "$dir/six.frame"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$dir/six.frame" > "$dir/six.c"
+sh toolchain/maintainer/reference-input.sh "$src" "$dir/six-src" -- > "$dir/six.frame"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$dir/six.frame" > "$dir/six.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$dir/six.c" -o "$dir/six-tests"
 "$dir/six-tests"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$dir/six.c" -o "$dir/six-check"

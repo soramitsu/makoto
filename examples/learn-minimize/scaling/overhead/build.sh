@@ -5,7 +5,7 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-learn=$root/selfhost/learn
+learn=$root/toolchain/learn
 # Emit revision, diagnostic and COCO policy. A diagnostic is a distinct
 # build of a particular policy. Only the nominal policy supplies costs.
 profile() {
@@ -102,7 +102,7 @@ build_slot() (
         "$here/overhead/slot.mkt" > "$tmp/main.mkt"
     grep -Fqx "const REVISION: i64 = $1;" "$tmp/main.mkt"
     grep -Fqx "fn variant() -> usize { $2 }" "$tmp/main.mkt"
-    sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/$side-src" binary64 -- $modules > "$tmp/$side.input"
+    sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/$side-src" binary64 -- $modules > "$tmp/$side.input"
     "$seed" < "$tmp/$side.input" > "$tmp/$side.c"
     # Private copies of generated symbols keep code layout independent.
     sed -E "s/f_[0-9]+_run_slot/bench_${side}/g; s/f_([0-9]+)_/${side}_f_\\1_/g; s/f_main/${side}_entry/g; s/mk_zmag_/${side}_zmag_/g" \

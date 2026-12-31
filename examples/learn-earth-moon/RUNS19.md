@@ -210,7 +210,7 @@ For a focused run from the project root after bootstrapping the seed,
 umask 077
 d=$(mktemp -d)
 p=examples/learn-earth-moon/runs19
-target/selfhost/makoto-seed < "$p/main.mkt" > "$d/study.c"
+target/toolchain/makoto-seed < "$p/main.mkt" > "$d/study.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$d/study.c" -o "$d/tests"
 "$d/tests"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$d/study.c" -o "$d/study"

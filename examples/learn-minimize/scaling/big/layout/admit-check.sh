@@ -7,7 +7,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-admission.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 2 ]; then
-    sh "$root/selfhost/learn/big/build.sh" "$1" "$tmp/layout" layout "$root/selfhost"
+    sh "$root/toolchain/learn/big/build.sh" "$1" "$tmp/layout" layout "$root/toolchain"
     set -- "$1" "$2" "$tmp/layout"
 fi
 [ -x "$3" ] || exit 2
@@ -97,7 +97,7 @@ MKT
 "$MAKOTO_SEED" < "$tmp/frame" > "$tmp/program.c"
 
 admit() {
-    sh "$root/selfhost/learn/big/admit.sh" "$dir" "$lock" "$@"
+    sh "$root/toolchain/learn/big/admit.sh" "$dir" "$lock" "$@"
 }
 
 accept() {

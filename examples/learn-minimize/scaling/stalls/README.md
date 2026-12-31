@@ -19,7 +19,7 @@ the hit rate on unseen problems**.
 
 ## Why the two searches missed
 
-The [optimizer](../../../../selfhost/learn/later.mkt)
+The [optimizer](../../../../toolchain/learn/later.mkt)
 uses only the input ranges and measured feedback. The changes reuse two
 existing decision points. They add no objective calls and require no
 knowledge of function identity, instance number, optimum or budget.
@@ -250,7 +250,7 @@ workload.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `continuation` and `stalls`.

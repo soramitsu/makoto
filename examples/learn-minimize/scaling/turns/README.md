@@ -19,7 +19,7 @@ tied at the other 1,494.
 
 The target is halfway from the cost of the box midpoint to the COCO
 optimum. Only the benchmark knows that optimum. The
-[optimizer](../../../../selfhost/learn/early.mkt)
+[optimizer](../../../../toolchain/learn/early.mkt)
 uses observed costs and the input box. Its decisions are independent
 of the budget, problem name and instance. We selected these rules and
 step sizes using the cases above and subsequent development runs.
@@ -292,7 +292,7 @@ at the fixed cap and 77 with the scaled budget.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `plateau` and `turns`.

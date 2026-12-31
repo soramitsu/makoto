@@ -48,7 +48,7 @@ if [ "$mode" = --all ]; then
     left=$source right=-
 else
     left=$work/previous.so right=$work/current.so
-    seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+    seed=${MAKOTO_SEED:-$here/../../../target/toolchain/makoto-seed}
     abi=box
     if [ "$runtime" = --legacy-previous ]; then abi=grid; fi
     sh "$here/coco/solver.sh" "$seed" "$left" "$source" "$abi"

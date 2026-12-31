@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 2 ] && [ "$1" = --seed ]; then
     root=$(CDPATH='' cd "$here/../../.." && pwd)
-    sh "$root/selfhost/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/src" \
         bytes decimal fs sha256 utf8 -- > "$tmp/input"
     "$2" < "$tmp/input" > "$tmp/check.c"
     check=$tmp/check_timings

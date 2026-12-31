@@ -39,7 +39,7 @@ six. Continuing the same search made little further progress.
 | 1822 | 2.85 | 4.12 | 16, 40, 52 | 85, 106 | 1.84 |
 | 1845 | 3.62 | 4.87 | 26, 55 | 99, 122 | 1.29 |
 
-The [new check](../../../../selfhost/learn/schedule.mkt)
+The [new check](../../../../toolchain/learn/schedule.mkt)
 uses observations already available at 128 calls. With 288–384 movable
 axes and no pending switch, look for two new lows at least eight calls
 apart in each window and at most five new lows in total. Each window
@@ -306,7 +306,7 @@ The runs do not support a claim that all workloads got faster.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `rebound` and `rescue`.

@@ -15,7 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-from strict_scalar import (FLAGS, ROOT as MAKOTO, SANITIZE, SEED, SELFHOST, bind,
+from strict_scalar import (FLAGS, ROOT as MAKOTO, SANITIZE, SEED, TOOLCHAIN, bind,
                            bind_clocks, bind_observe, reference_source, run)
 sys.path.insert(0, str(HERE.parent / "conformance"))
 
@@ -184,7 +184,7 @@ def driver_source(tmp, seed, batch):
     workload = "batch_workload" if batch else "string_workload"
     shutil.copyfile(HERE / f"{workload}.mkt", local / "workload.mkt")
     source = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", local / "typed_driver.mkt", tmp / "driver-src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", local / "typed_driver.mkt", tmp / "driver-src",
         "bytes", "decimal", "little_endian", "utf8", "leb128", "--", *modules, "workload",
     ])
     program = bind_observe(bind_clocks(subprocess.check_output([seed], input=source).decode()))

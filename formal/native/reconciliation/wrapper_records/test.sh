@@ -6,7 +6,7 @@ trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ] || [ "$1" = --class-archive ]; then
     bin="$dir/wrapper_records"
-    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
+    sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
     shift

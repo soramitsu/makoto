@@ -161,8 +161,8 @@ links [`cost::loss` and `cost::distance`](../examples/learn-bigint/src/cost.mkt)
 and [`network::influence`](../examples/learn-minimize/README.md#search-directed-graphs).
 Select one with `--item`. The default is `cost::loss`.
 It and the [inspector](../examples/learn-minimize/inspect.sh) use a
-[bootstrapped seed](../selfhost/README.md) and a C11 compiler on a
-64-bit POSIX host. Set `MAKOTO_SEED` to select a seed outside `target/selfhost`.
+[bootstrapped seed](../toolchain/README.md) and a C11 compiler on a
+64-bit POSIX host. Set `MAKOTO_SEED` to select a seed outside `target/toolchain`.
 
 ```sh
 run="$(mktemp -d)/run.json"
@@ -183,13 +183,13 @@ restores that side of the type's range. Omitting the option on resume
 keeps the saved bounds. For a numeric pool, use `--inputs FILE` with 2 to
 4,096 distinct numeric rows in at most 16 MiB. Give one entry per scalar
 in parameter, field and array index order. Quote integers outside the range
-from `i64::MIN` through `u64::MAX`. The [argument reader](../selfhost/learn/big/exact.mkt)
+from `i64::MIN` through `u64::MAX`. The [argument reader](../toolchain/learn/big/exact.mkt)
 checks every coordinate and the target against the declared types before
 search. The JSON summary reports the effective span of each axis, including
 the full range of each candidate column. An open box side gives a null span.
 
 For `samples::energy`, pass `--inputs FILE` with 2 to 4,096 byte arrays
-in at most 16 MiB. The [sequence reader](../selfhost/learn/big/sequence.mkt)
+in at most 16 MiB. The [sequence reader](../toolchain/learn/big/sequence.mkt)
 accepts up to 4,096 bytes per row and 262,144 in total. The solver ranks
 rows by length, first and last byte, minimum, maximum, nonzero count and
 sum. Empty rows have seven zero features. The reported spans cover those
@@ -209,7 +209,7 @@ example stages a development compiler from the pinned sources. It does
 not qualify signed vector parameters for package proofs or releases.
 
 For `history::score`, supply 2 to 4,096 histories in at most 16 MiB.
-The [reader](../selfhost/learn/big/recursive.mkt) accepts one to eight
+The [reader](../toolchain/learn/big/recursive.mkt) accepts one to eight
 nodes per history. Each node has a `value` from 0 to 255 and a `tail`
 containing the next node or `null`. The deepest row determines the
 number of features. The root contributes its value and each additional
@@ -221,14 +221,14 @@ For `network::influence`, supply 2 to 4,096 graphs in at most 16 MiB.
 Each object must contain exactly `nodes`, `edges` and `root`. Use 1 to
 4,096 byte values, at most 4,096 ordered pairs of node indices and a
 valid root index. The total number of nodes plus twice the number of
-edges must fit within 262,144 across all graphs. The [graph reader](../selfhost/learn/big/graph.mkt)
+edges must fit within 262,144 across all graphs. The [graph reader](../toolchain/learn/big/graph.mkt)
 counts nodes, edges, the root value, outgoing edges, incoming edges and
 self-loops. The final two features sum the values at outgoing destinations
 and incoming sources. Calls and rechecks use the original graph. The
 digest ignores object key order and preserves every array's order.
 
 The linked example follows the package command's solver selection.
-Machine types use the [fixed-width solver](../selfhost/learn/big/fixed.mkt)
+Machine types use the [fixed-width solver](../toolchain/learn/big/fixed.mkt)
 unless you supply `--guide`, `--save` or `--resume`. Those options and
 arbitrary-precision types select the exact solver, even with narrow bounds.
 For `calibration::level --at-most 0`, the fixed-width solver measures
@@ -321,7 +321,7 @@ be used as a checkpoint or as package proof evidence.
 
 The [self-hosted check](../examples/learn-minimize/README.md#check-an-objective-in-a-frozen-package)
 asks `makoto-package locked` for one resolved source stream. The seed
-compiles those bytes before the [admission code](../selfhost/learn/big/admission.mkt)
+compiles those bytes before the [admission code](../toolchain/learn/big/admission.mkt)
 reads the same bytes. A source lock alone says nothing about whether
 the package compiles. The generated C is discarded. No package code runs.
 
@@ -354,7 +354,7 @@ model identity, proof replay and release verification remain separate.
 
 [`search.sh --locked`](../examples/learn-minimize/README.md#search-a-frozen-library)
 repeats admission for the exact stream it compiles. The
-[linker](../selfhost/learn/big/frozen.mkt) accepts flat modules with the
+[linker](../toolchain/learn/big/frozen.mkt) accepts flat modules with the
 resolver's empty library entry point. It places a typed forwarding function
 inside each selected module, so private functions keep their visibility.
 The search supplies the entry point. Module names must be distinct from
@@ -373,7 +373,7 @@ rank rows. If every prediction fails, the solver can still measure the
 rows. For a box, failure at the origin ends the initial guide search.
 The measured search continues.
 
-The [worker](../selfhost/learn/big/isolated.mkt) handles one request at a
+The [worker](../toolchain/learn/big/isolated.mkt) handles one request at a
 time over an anonymous socket pair. Each request and reply is limited to
 16 MiB of decimal JSON. A failed check, an unavailable worker or an
 incomplete or oversized message leaves that prediction unavailable. The
@@ -1361,7 +1361,7 @@ untargeted search. A miss costs the full 256 calls.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+sh toolchain/learn/build.sh target/toolchain/makoto-seed "$work/minimize"
 "$work/minimize" --ranges |
     examples/learn-minimize/scaling/ranges.sh -
 ```
@@ -1382,7 +1382,7 @@ the new search does worse.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+sh toolchain/learn/build.sh target/toolchain/makoto-seed "$work/minimize"
 "$work/minimize" --landscapes > landscapes.csv
 ```
 
@@ -1392,7 +1392,7 @@ The [benchmark](../crates/makoto-learn/examples/minimize_big.mkt) compares
 three searches with 256 calls each. *Random* samples uniformly between two
 bounds and picks a random scale for open sides. *Previous* runs an
 [independent port of the earlier search](../crates/makoto-learn/examples/minimize_big/legacy.mkt).
-*Current* uses the [joint search](../selfhost/learn/big/joint.mkt)
+*Current* uses the [joint search](../toolchain/learn/big/joint.mkt)
 described above.
 
 There are 5,796 instances with a minimum, 12 for each family, dimension and
@@ -1762,7 +1762,7 @@ CSV files up to 64 MiB each after decompression. With no arguments it
 reads the published trials, guides and pools in the scaling archive.
 
 ```sh
-PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
 examples/learn-minimize/scaling/big_trials.sh
 sh examples/learn-minimize/scaling/big/report/check.sh
 ```
@@ -1804,13 +1804,13 @@ and compare all three studies directly, or `--full pools` for just one.
 
 ### Checking resumed box searches
 
-The [self-hosted tests](../selfhost/learn/big/replay.mkt) build against
-[independent objectives](../selfhost/learn/big/replay_score.mkt). To run
+The [self-hosted tests](../toolchain/learn/big/replay.mkt) build against
+[independent objectives](../toolchain/learn/big/replay_score.mkt). To run
 them separately with a bootstrapped seed, use a private build directory.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/big/build.sh "${MAKOTO_SEED:-target/selfhost/makoto-seed}" \
+sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" \
     "$work/replay" replay-tests
 "$work/replay"
 ```
@@ -1830,7 +1830,7 @@ the failed measurement.
 
 ### Checking candidate searches
 
-The same command tests the [finite candidate search](../selfhost/learn/big/candidates.mkt).
+The same command tests the [finite candidate search](../toolchain/learn/big/candidates.mkt).
 Pass a flat array of rows, its width, a fresh call budget and optional
 target and floor to `candidates::new`. If using a guide, score every row
 once and pass only successful indices and scores to `candidates::guide`.
@@ -1847,7 +1847,7 @@ The index at that position identifies the original row.
 
 ### Validating saved measurements for replay
 
-The [saved-search module](../selfhost/learn/big/saved.mkt) prepares
+The [saved-search module](../toolchain/learn/big/saved.mkt) prepares
 histories for both solvers. The caller must supply the item, teacher
 digest, input and output types and type ranges from the checked program.
 For pools, also supply the current domain description, including the
@@ -1865,7 +1865,7 @@ candidate digest, and the current rows in original order.
   result for that input rejects the history. An empty history needs no
   call. Other costs remain unverified.
 
-The [replay fixtures](../selfhost/learn/big/saved_tests.mkt) exercise
+The [replay fixtures](../toolchain/learn/big/saved_tests.mkt) exercise
 these library calls directly. The standalone inspector has no access to
 the checked program and performs only the file checks described above.
 
@@ -1892,7 +1892,7 @@ The [history tests](../examples/learn-minimize/scaling/big/history-check.sh)
 check the pool digest, presence bits, depth limit, repeated rows,
 checkpoint changes and byte-for-byte replay.
 The full search build below needs `patch` to prepare its
-[development compiler](../selfhost/maintainer/signed-bytes/README.md).
+[development compiler](../toolchain/maintainer/signed-bytes/README.md).
 The [graph checks](../examples/learn-minimize/scaling/big/graph-check.sh)
 cover edge direction, parallel edges, self-loops, reordered keys, changed
 edges, invalid vertex indices and size limits.
@@ -1902,9 +1902,9 @@ the guide on resume and rejection of a prediction saved as a measurement.
 
 ```sh
 work=$(mktemp -d)
-seed=${MAKOTO_SEED:-target/selfhost/makoto-seed}
-sh selfhost/learn/big/build.sh "$seed" "$work/search" search
-sh selfhost/learn/big/build.sh "$seed" "$work/inspect" inspect
+seed=${MAKOTO_SEED:-target/toolchain/makoto-seed}
+sh toolchain/learn/big/build.sh "$seed" "$work/search" search
+sh toolchain/learn/big/build.sh "$seed" "$work/inspect" inspect
 sh examples/learn-minimize/scaling/big/checkpoint-check.sh "$work/search" "$work/inspect"
 sh examples/learn-minimize/scaling/big/typed-check.sh "$work/search" "$work/inspect"
 sh examples/learn-minimize/scaling/big/machine-check.sh "$work/search" "$work/inspect"
@@ -1917,16 +1917,16 @@ sh examples/learn-minimize/scaling/big/graph-check.sh "$work/search" "$work/insp
 sh examples/learn-minimize/scaling/big/guide-check.sh "$work/search" "$work/inspect"
 ```
 
-The [layout tool](../selfhost/learn/big/layout.mkt) reads the same frozen
+The [layout tool](../toolchain/learn/big/layout.mkt) reads the same frozen
 modules as the search build. It uses the compiler's companion checker
-and symbol resolver. The [adapter generator](../selfhost/learn/big/shape.mkt)
+and symbol resolver. The [adapter generator](../toolchain/learn/big/shape.mkt)
 keeps the declared parameter types in `input_types` and derives a separate list
 of scalar types for bounds and numeric rows. For `pixels::opaque` that
 means one `[u8; 3]` parameter and three byte coordinates. The generated
 Makoto call passes the reconstructed array by shared reference.
 For a single `&[u8]` parameter the generated call borrows the selected
 row directly. The checkpoint records one `[u8]` input type.
-For the borrowed history, the [linker](../selfhost/learn/big/links.mkt)
+For the borrowed history, the [linker](../toolchain/learn/big/links.mkt)
 expands the closed module into eight record types. It preserves the
 [scoring expression](../examples/learn-recursive/src/history.mkt) and
 [companion](../examples/learn-recursive/src/history.spec.mkt). The checkpoint
@@ -1944,8 +1944,8 @@ more than 256 coordinates. The seed also limits which array and reference
 types it can compile. A failed build never invokes the legacy command.
 These checks do not establish the package's proofs or release identity.
 
-The [recorder](../selfhost/learn/big/recorder.mkt) encodes each completed
-row once. The [writer](../selfhost/learn/big/checkpoint.mkt) writes a new
+The [recorder](../toolchain/learn/big/recorder.mkt) encodes each completed
+row once. The [writer](../toolchain/learn/big/checkpoint.mkt) writes a new
 sibling in the open destination directory. The first publication of a
 new file uses a hard link and refuses an occupied name. Updates check
 the previous file's identity and use a single rename. Use one writer per
@@ -1993,14 +1993,14 @@ produce enough distinct rows.
 ## Results under a 64-call budget
 
 Run the [Makoto benchmark](../crates/makoto-learn/examples/minimize.mkt)
-from the repository root. The [self-hosted solver](../selfhost/learn/minimize.mkt)
+from the repository root. The [self-hosted solver](../toolchain/learn/minimize.mkt)
 proposes a point, then the benchmark records the measured cost and checks
 the stopping rule. Only measured points can win. Use the
-[bootstrap instructions](../selfhost/README.md) to build the seed first.
+[bootstrap instructions](../toolchain/README.md) to build the seed first.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
+sh toolchain/learn/build.sh target/toolchain/makoto-seed "$work/minimize"
 "$work/minimize"
 ```
 

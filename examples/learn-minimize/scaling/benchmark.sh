@@ -53,7 +53,7 @@ coco_plan "$here" "$tmp" bench
 driver=$tmp/bench_plan
 "$driver" "$scaled" "$dimensions" "$functions" "$instances" > "$tmp/plan" || usage 2 >&2
 "$here/build-results.sh" "$tmp"
-seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$here/../../../target/toolchain/makoto-seed}
 COCO_BUILD_LABEL=$policy sh "$here/coco/solver.sh" "$seed" "$tmp/learn.so" "$policy"
 runtime=normal
 if [ "${RETRACED:-0}" = 1 ]; then runtime=retraced; fi

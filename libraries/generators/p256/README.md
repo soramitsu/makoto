@@ -7,12 +7,12 @@ input and writes it back with the four generated regions replaced. A source
 with missing, repeated or reordered regions produces no output.
 
 Run these commands from the repository root with the
-[self-hosted tools](../../../selfhost/README.md#start-without-rust) and a
+[self-hosted tools](../../../toolchain/README.md#start-without-rust) and a
 writable scratch directory in `WORK`.
 
 ```sh
 src=libraries/generators/p256
-target/selfhost/makoto-package build "$src" > "$WORK/p256.c"
+target/toolchain/makoto-package build "$src" > "$WORK/p256.c"
 cc -std=c11 -O1 "$WORK/p256.c" -o "$WORK/p256"
 sh "$src/test.sh" "$WORK/p256" libraries/p256
 "$WORK/p256" < libraries/p256/src/p256.mkt > "$WORK/p256.mkt"

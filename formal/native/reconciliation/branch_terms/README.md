@@ -13,7 +13,7 @@ the four packages. The portable shell checks need jq and shasum.
 d=formal/native/reconciliation
 work=$(mktemp -d)
 export MAKOTO_DRIVER="$work/driver"
-sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
 for p in sail_snapshot branch_archive operand_checks branch_terms
 do
     sh "$d/$p/test.sh"

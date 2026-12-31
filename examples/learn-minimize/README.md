@@ -4,7 +4,7 @@ The [self-hosted search](search.sh) calls eleven Makoto functions from
 this checkout. Give it a budget and an optional cost ceiling. It returns
 the best input it measured and leaves the source and package lock alone.
 Run the commands from the repository root with a C11 compiler and a
-[bootstrapped seed](../../selfhost/README.md) in `target/selfhost` or
+[bootstrapped seed](../../toolchain/README.md) in `target/toolchain` or
 at `$MAKOTO_SEED`. The [package command](#search-a-checked-package)
 also supports other objectives and guides.
 
@@ -89,7 +89,7 @@ uses the source digest of this checkout.
 ## Search records and arrays
 
 Give one coordinate per scalar, in parameter, field and array index
-order. The [layout tool](../../selfhost/learn/big/layout.mkt) reads the
+order. The [layout tool](../../toolchain/learn/big/layout.mkt) reads the
 function declarations at build time and generates the Makoto calls.
 
 | Item | Declared argument | Coordinates |
@@ -148,14 +148,14 @@ sh examples/learn-minimize/search.sh --item window::drift \
 ```
 
 The winning row has index 2 and cost −255. This command takes extra
-build time because it stages a [development compiler](../../selfhost/maintainer/signed-bytes/build.sh)
+build time because it stages a [development compiler](../../toolchain/maintainer/signed-bytes/build.sh)
 with support for shared `Vec<i8>` parameters in a temporary directory.
 It requires `patch` and leaves the qualified compiler and package tools
 unchanged. For repeated runs, build once and use the resulting executable.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/big/build.sh "${MAKOTO_SEED:-target/selfhost/makoto-seed}" "$work/search" search
+sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" "$work/search" search
 "$work/search" --item window::drift --inputs "$data" --probes 3
 ```
 
@@ -250,14 +250,14 @@ checked model identity. The inspector reads both formats.
 
 ## Check an objective in a frozen package
 
-The [admission check](../../selfhost/learn/big/admit.sh) uses the
+The [admission check](../../toolchain/learn/big/admit.sh) uses the
 self-hosted package driver and seed. From the repository root, create
 a new source lock and check the 128-bit calibration objective.
 
 ```sh
 work=$(mktemp -d)
-target/selfhost/makoto-package freeze examples/learn-minimize "$work/source.lock"
-sh selfhost/learn/big/admit.sh examples/learn-minimize "$work/source.lock" calibration::level
+target/toolchain/makoto-package freeze examples/learn-minimize "$work/source.lock"
+sh toolchain/learn/big/admit.sh examples/learn-minimize "$work/source.lock" calibration::level
 ```
 
 The expected line is `eligible calibration::level`. Reuse the same
@@ -294,7 +294,7 @@ entry point described in [Evaluating a frozen library](../../docs/learn-minimize
 The [locked runner](../../docs/learn-minimize.md#evaluating-a-frozen-library)
 needs the bootstrapped `makoto-seed`, `makoto-package` and `makoto-checked`.
 Set `MAKOTO_SEED`, `MAKOTO_PACKAGE` and `MAKOTO_CHECKED` to select their paths
-outside `target/selfhost`. Its reports identify the resolved source stream.
+outside `target/toolchain`. Its reports identify the resolved source stream.
 Package proofs and releases still require the checked package workflow.
 
 For repeated measurements, build the runner once and vary the search
@@ -302,7 +302,7 @@ options. The build checks the source lock. The resulting executable
 continues using those frozen functions even if the package changes.
 
 ```sh
-sh selfhost/learn/big/build.sh target/selfhost/makoto-seed "$work/level" \
+sh toolchain/learn/big/build.sh target/toolchain/makoto-seed "$work/level" \
     search-locked examples/learn-minimize "$work/source.lock" calibration::level
 "$work/level" --item calibration::level --probes 4 --at-most 0
 "$work/level" --item calibration::level --probes 8 --json

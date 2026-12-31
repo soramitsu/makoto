@@ -25,7 +25,7 @@ All 14 missed by 6–145 calls. At 1,024 evaluations they had closed
 47.39–49.97% of the gap. Their [longer runs](extension640.csv.gz)
 showed continuing progress. The useful change was to respond earlier
 to what the first joint probes and the preceding sweep had measured.
-The [optimizer](../../../../selfhost/learn/later.mkt)
+The [optimizer](../../../../toolchain/learn/later.mkt)
 uses no problem identifiers or target information for these choices.
 
 **Seven started joint probes after 64 calls.** A batch normally tests
@@ -266,7 +266,7 @@ gzip -dc range14/paths.csv.gz | cmp - "$work/paths.csv"
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `reconsider` and `range14`.

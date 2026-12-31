@@ -26,13 +26,13 @@ specifies the maximum.
 ## Fit all three functions
 
 Start in the repository root. The first command needs only the
-[self-hosted tools](../../selfhost/README.md) and a C11 compiler. It fits 1,024
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler. It fits 1,024
 of the 16,777,216 inputs, then runs the result and the original on all of them.
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/general/learn.sh examples/learn-shapes \
+sh toolchain/learn/general/learn.sh examples/learn-shapes \
   --item channels::brightest --as channels::preview \
   --samples 1024 --compare --out "$out/channels"
 cat "$out/channels/src/channels.mkt" "$out/channels/learn.json"

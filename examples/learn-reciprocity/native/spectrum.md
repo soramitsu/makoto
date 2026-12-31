@@ -105,7 +105,7 @@ GOAL
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh kernel "$d/check"
 ```
 
-The [ring writer](../../../selfhost/reciprocity/ring.md) maps
+The [ring writer](../../../toolchain/reciprocity/ring.md) maps
 [spectrum.ring](spectrum.ring) to
 [spectrumidentities.proof](spectrumidentities.proof). Changing 2 to
 5 in the first divisibility condition or replacing the index factor

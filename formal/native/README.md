@@ -380,14 +380,14 @@ formal/native/release/benchmark.sh --image "$work/release-string-benchmark" \
 The dynamic-library benchmark exercises a C entry that supplies a 16-byte schema to the same proved Makoto program as the executable. Its linker emits distinct ARM64 bytes. The library checker rebuilds the shared object, resolves the exported address in the Mach-O export trie, loads it through dyld and checks the complete encoder on those bytes. The source replay binds the signed package to the emitted Core. Both emission steps replay the consumer’s 2,838 obligations. A separate receipt compares the timed and proved libraries byte for byte and recomputes the paired measurements from their original CSV files. [Library checker](release/prepared_adapter/README.md) · [Measurement binding](release/prepared_timings/src/main.mkt) · [Build and timing commands](../../examples/norito/benchmark/typed.md#prepared-string-entry-points-on-darwin-arm64)
 
 ```sh
-sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
+sh formal/native/release/prepared_library_timings.sh --seed target/toolchain/makoto-seed \
   --proof "$proofs/prepared-library.json" --timings "$timings/fixed-prevalidated.json" \
   --out "$proofs/verified-timings.json"
 ```
 
 In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. The launcher uses `jq` and the seed to stage the receipts and build the Makoto reader. Use `--kamotsu PATH` for a package build. It reads both libraries as data. The reader checks every process and pair across 26 cases for each route. It divides each pair of binary64 times before taking the median and preserves ties and losses.
 
-The self-hosted runs bind the same Makoto driver input, CRC source and seed identity to the two measurements. The checker verifies each guard sum and the original three-call report alongside the fixed-schema receipt. Historical Rust measurements keep their own reference identity and columns. Mixing the two formats fails. Run `sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed` for disposable fixtures and negative controls.
+The self-hosted runs bind the same Makoto driver input, CRC source and seed identity to the two measurements. The checker verifies each guard sum and the original three-call report alongside the fixed-schema receipt. Historical Rust measurements keep their own reference identity and columns. Mixing the two formats fails. Run `sh formal/native/release/prepared_timings/test.sh --seed target/toolchain/makoto-seed` for disposable fixtures and negative controls.
 
 Speedups are measured properties of the selected host, corpus and call interface. The native proof establishes the returned length, frame bytes, checksum, memory effects and termination throughout its ABI domain.
 

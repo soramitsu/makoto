@@ -36,7 +36,7 @@ The representative printed for n = 43 has red classes
 
 ## Learned proposals
 
-The [pool learner](../../selfhost/learn/pool.mkt) and the controls each
+The [pool learner](../../toolchain/learn/pool.mkt) and the controls each
 get 64 queries from the same 256 distinct canonical masks. The learner
 sees the class bits and the counts it has queried. One run uses the raw
 count and the other a base-2 logarithmic scale. The random control is an

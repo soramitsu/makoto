@@ -2,7 +2,7 @@
 
 ## Run with the self-hosted compiler
 
-Start with a [bootstrapped seed](../../../selfhost/README.md#start-without-rust),
+Start with a [bootstrapped seed](../../../toolchain/README.md#start-without-rust),
 Python 3 and Clang. The [launcher](literal.py) uses the pinned Norito and
 simdutf8 sources. Use `--seed PATH` to select a different compiler.
 

@@ -13,7 +13,7 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 PACKAGE = HERE.parent
 MAKOTO = PACKAGE.parents[1]
-SELFHOST = MAKOTO / "selfhost"
+TOOLCHAIN = MAKOTO / "toolchain"
 IROHA = "89227f74182d469837296ccf2ff4a7c2b44abbef"
 # Recovered from the original 142-case Iroha comparison. Pin the inputs,
 # historical checked program and responses independently of the new oracle.
@@ -209,17 +209,17 @@ def seed_driver(seed, tmp, vectors, library):
                 raise RuntimeError(f"duplicate module {path.name} in Norito closure")
             shutil.copyfile(path, target)
     return build_seed(seed, tmp / "driver", [
-        SELFHOST / "input.sh", src, "payload", "encoder", "frame", "literal", "collections",
+        TOOLCHAIN / "input.sh", src, "payload", "encoder", "frame", "literal", "collections",
         "sha256", "text", "sha2", "sha512", "simdutf8",
     ])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=MAKOTO / "target/selfhost/makoto-seed")
+    parser.add_argument("--seed", type=Path, default=MAKOTO / "target/toolchain/makoto-seed")
     parser.add_argument("--iroha", type=Path, help="also check the historical Iroha revision is available")
-    backends = ("selfhost", "interpreter", "native", "release")
-    parser.add_argument("--backend", choices=["all", *backends], default="selfhost")
+    backends = ("toolchain", "interpreter", "native", "release")
+    parser.add_argument("--backend", choices=["all", *backends], default="toolchain")
     parser.add_argument("--kamotsu", type=Path, help="existing executable for interpreter and checked native comparisons")
     parser.add_argument("--makotoc", type=Path, help="existing compiler for the release comparison")
     parser.add_argument("--norito", type=Path, help="compare a specific Makoto Norito checkout")
@@ -236,11 +236,11 @@ def main():
     if args.iroha:
         run(["git", "-C", args.iroha, "cat-file", "-e", IROHA + "^{commit}"])
     seed = args.seed.resolve(strict=True)
-    library = args.norito.resolve(strict=True) if args.norito else SELFHOST / "norito-pinned/norito"
+    library = args.norito.resolve(strict=True) if args.norito else TOOLCHAIN / "norito-pinned/norito"
     with tempfile.TemporaryDirectory(prefix="norito-compare-") as tmp:
         tmp = Path(tmp).resolve()
         oracle = build_seed(seed, tmp / "reference", [
-            SELFHOST / "maintainer/reference-input.sh", HERE / "reference.mkt", tmp / "reference-src",
+            TOOLCHAIN / "maintainer/reference-input.sh", HERE / "reference.mkt", tmp / "reference-src",
             "bytes", "utf8", "decimal", "hex", "sha256", "crc64_xz", "little_endian", "leb128",
             "--", "reference_frames", "reference_decode", "reference_literals",
         ], tests=True)
@@ -251,13 +251,13 @@ def main():
         historical = program(vectors).encode()
         if sha256(historical).hexdigest() != PROGRAM:
             raise RuntimeError("changed checked Norito conformance program")
-        if selections != ("selfhost",):
+        if selections != ("toolchain",):
             write_probe_manifest(tmp, norito=library)
             src = tmp / "src"
             src.mkdir()
             (src / "main.mkt").write_bytes(historical)
         for backend in selections:
-            if backend == "selfhost":
+            if backend == "toolchain":
                 cmd = [seed_driver(seed, tmp, vectors, library)]
             elif backend == "interpreter":
                 cmd = [kamotsu, "run"]

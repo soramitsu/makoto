@@ -1,0 +1,270 @@
+// List the obligations of a Core program.
+//
+//   core-obligations [--rules=1|2] [--sources=DIR] [FORM] FILE
+//
+// The forms are the list of `makotoc obligations` (the default), --json for
+// its JSON records, --definitions and --goals for the generated Lean
+// modules, --ledger for the assumptions, and --archive for the framed
+// statements read by toolchain/tools: the definitions, then the identity and
+// the statement of each obligation, each ended by a NUL. Locations name a
+// line and column when DIR holds the sources and a byte offset otherwise.
+// A program that is refused prints an error and no part of the list.
+use std::bytes::equal;
+use std::file_args::path_argument;
+use core_ids::PROGRAM_FILES;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_LO;
+use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_ROW;
+use ob_items::OB_SPAN;
+use ob_items::OB_WHAT;
+use ob_ledger::Ledger;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::copy;
+use ob_world::World;
+use ob_world::name_text;
+use ob_world::program_text;
+
+const LIST: u64 = 0;
+const JSON: u64 = 1;
+const ARCHIVE: u64 = 2;
+const DEFINITIONS: u64 = 3;
+const GOALS: u64 = 4;
+const ASSUMPTIONS: u64 = 5;
+
+struct Options { form: u64, rules: u64, sources: Vec<u8>, path: Vec<u8> }
+
+// The starts of the lines of each source file, for locations.
+struct Sources { known: bool, bytes: Vec<u8>, starts: Vec<usize> }
+
+fn after(text: &[u8], prefix: &[u8]) -> bool { text.len() > prefix.len() && equal(&text[0..prefix.len()],&prefix) }
+
+fn options() -> Option<Options> uses alloc,env {
+    let mut o = Options { form: LIST, rules: 1, sources: vec_new(), path: vec_new() };
+    for i in 1usize..6 {
+        let a = path_argument(i)?;
+        if equal(&a,b"--json") { o.form = JSON; continue; }
+        if equal(&a,b"--archive") { o.form = ARCHIVE; continue; }
+        if equal(&a,b"--definitions") { o.form = DEFINITIONS; continue; }
+        if equal(&a,b"--goals") { o.form = GOALS; continue; }
+        if equal(&a,b"--ledger") { o.form = ASSUMPTIONS; continue; }
+        if equal(&a,b"--rules=1") { o.rules = 1; continue; }
+        if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if after(&a,b"--sources=") { cat(&mut o.sources,&a[10..a.len()]); continue; }
+        if a[0] == 45 { return None; }
+        let mut tail = [0u8;1];
+        if os_arg(i+1,&mut tail) != -2 { return None; }
+        cat(&mut o.path,&a);
+        return Some(o);
+    }
+    None
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+fn load_sources(w: &World, root: &[u8], s: &mut Sources) -> Option<()> uses alloc,fs {
+    let files = image::get(&w.p,w.p.root,PROGRAM_FILES);
+    let ok = vec_try_reserve(&mut s.starts,image::len(&w.p,files)+1);
+    assert ok;
+    vec_push(&mut s.starts,0usize);
+    for i in 0usize..image::len(&w.p,files) {
+        let label = program_text(&w,image::item(&w.p,files,i));
+        let mut path = copy(&root);
+        cat(&mut path,b"/");
+        cat(&mut path,&label);
+        let text = read_file(&path)?;
+        cat(&mut s.bytes,&text);
+        vec_push(&mut s.starts,s.bytes.len());
+    }
+    s.known = true;
+    Some(())
+}
+
+// The path, line and column of the start of a span. Columns count Unicode
+// scalar values from 1.
+fn location(w: &World, s: &Sources, span: u64, out: &mut Vec<u8>) uses alloc {
+    let files = image::get(&w.p,w.p.root,PROGRAM_FILES);
+    if span == 0 || image::get(&w.p,span,SPAN_FILE) >= image::len(&w.p,files) as u64 { cat(&mut out,b"<generated>"); return; }
+    let file = image::get(&w.p,span,SPAN_FILE) as usize;
+    let lo = image::get(&w.p,span,SPAN_LO);
+    let label = program_text(&w,image::item(&w.p,files,file));
+    cat(&mut out,&label);
+    if !s.known { cat(&mut out,b"@"); cat_number(&mut out,lo); return; }
+    let mut line = 1u64;
+    let mut col = 1u64;
+    let end = s.starts[file+1];
+    let mut i = s.starts[file];
+    let stop = i+(lo as usize);
+    while i < stop && i < end {
+        if s.bytes[i] == 10 { line += 1; col = 1; }
+        else if s.bytes[i] < 128 || s.bytes[i] >= 192 { col += 1; }
+        i += 1;
+    }
+    cat(&mut out,b":");
+    cat_number(&mut out,line);
+    cat(&mut out,b":");
+    cat_number(&mut out,col);
+}
+
+fn row_json(w: &World, l: &Ledger, row: u64, out: &mut Vec<u8>) uses alloc {
+    cat(&mut out,b"[");
+    let mut any = false;
+    if row != 0 {
+        for k in 0usize..l.width {
+            if l.sets[((row-1) as usize)*l.width+k] == 0 { continue; }
+            if any { cat(&mut out,b","); }
+            any = true;
+            let id = name_text(&w,l.entries[ob_ledger::LEDGER*k+1]);
+            quoted(&mut out,&id);
+        }
+    }
+    cat(&mut out,b"]");
+}
+
+// Build the output of one form and the status line.
+fn produce(w: &mut World, form: u64, s: &Sources, out: &mut Vec<u8>, status: &mut Vec<u8>) -> Option<()> uses alloc {
+    let o = ob_items::enumerate(&mut w)?;
+    let l = ob_ledger::ledger(&mut w);
+    let count = o.list.len()/OB;
+    let defs = ob_defs::defs_text(&mut w)?;
+    if form == DEFINITIONS { cat(&mut out,&defs); return Some(()); }
+    if form == ASSUMPTIONS {
+        for k in 0usize..l.width {
+            let at = ob_ledger::LEDGER*k;
+            if l.entries[at] == ob_ledger::LEDGER_AXIOM { cat(&mut out,b"axiom "); } else { cat(&mut out,b"assume "); }
+            let id = name_text(&w,l.entries[at+1]);
+            let text = name_text(&w,l.entries[at+3]);
+            cat(&mut out,&id);
+            cat(&mut out,b" ");
+            location(&w,&s,l.entries[at+2],&mut out);
+            cat(&mut out,b" ");
+            cat(&mut out,&text);
+            cat(&mut out,b"\n");
+        }
+        return Some(());
+    }
+    if form == GOALS { ob_goals::goals_prologue(&mut out); }
+    if form == ARCHIVE { cat(&mut out,&defs); cat(&mut out,b"\x00"); }
+    let definitions = ob_goals::digest_of(b"definitions",&defs)?;
+    let mut prelude: Vec<u8> = vec_new();
+    ob_goals::prelude_digest(&mut prelude);
+    let rules = w.rules;
+    for k in 0usize..count {
+        let at = OB*k;
+        let text = ob_goals::goal_statement(&mut w,&o,k)?;
+        let id = name_text(&w,o.list[at+OB_ID]);
+        if form == GOALS { ob_goals::goal_block(&mut out,k+1,&text); continue; }
+        if form == ARCHIVE {
+            cat(&mut out,&id);
+            cat(&mut out,b"\x00");
+            cat(&mut out,&text);
+            cat(&mut out,b"\x00");
+            continue;
+        }
+        let digest = ob_goals::goal_digest(rules,&prelude,&definitions,&text)?;
+        let span = o.list[at+OB_SPAN];
+        if form == LIST {
+            cat(&mut out,b"G");
+            cat_number(&mut out,(k+1) as u64);
+            cat(&mut out,b" ");
+            cat(&mut out,&id);
+            cat(&mut out,b" ");
+            ob_state::class_name(o.list[at+OB_CLASS],&mut out);
+            cat(&mut out,b" ");
+            location(&w,&s,span,&mut out);
+            cat(&mut out,b" sha256:");
+            cat(&mut out,&digest);
+            cat(&mut out,b"\n");
+            continue;
+        }
+        let what = name_text(&w,o.list[at+OB_WHAT]);
+        cat(&mut out,b"{\"claim\":");
+        quoted(&mut out,&what);
+        cat(&mut out,b",\"class\":\"");
+        ob_state::class_name(o.list[at+OB_CLASS],&mut out);
+        cat(&mut out,b"\",\"depends_on\":");
+        row_json(&w,&l,o.list[at+OB_ROW],&mut out);
+        cat(&mut out,b",\"goal\":\"sha256:");
+        cat(&mut out,&digest);
+        cat(&mut out,b"\",\"id\":");
+        quoted(&mut out,&id);
+        cat(&mut out,b",\"kind\":\"obligation\",\"number\":");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b",\"schema\":\"makoto.kamotsu.message.v0\",\"span\":");
+        let mut where_text: Vec<u8> = vec_new();
+        location(&w,&s,span,&mut where_text);
+        if equal(&where_text,b"<generated>") { cat(&mut out,b"null"); } else { quoted(&mut out,&where_text); }
+        cat(&mut out,b"}\n");
+    }
+    if form == GOALS { ob_goals::goals_footer(&mut out); }
+    cat(&mut status,b"generated ");
+    cat_number(&mut status,count as u64);
+    cat(&mut status,b" obligations (definitions sha256:");
+    cat(&mut status,&definitions);
+    cat(&mut status,b"); ledger: ");
+    cat_number(&mut status,l.width as u64);
+    cat(&mut status,b" entries");
+    Some(())
+}
+
+fn explain(w: &World, s: &Sources) uses alloc,io {
+    let mut m: Vec<u8> = vec_new();
+    let code = name_text(&w,w.code);
+    let text = name_text(&w,w.message);
+    cat(&mut m,b"error[");
+    cat(&mut m,&code);
+    cat(&mut m,b"]: ");
+    cat(&mut m,&text);
+    if w.span != 0 { cat(&mut m,b"\n  at "); location(&w,&s,w.span,&mut m); }
+    if w.item != 0 {
+        let own = name_text(&w,w.item);
+        cat(&mut m,b"\n  in ");
+        cat(&mut m,&own);
+    }
+    cat(&mut m,b"\n");
+    eprint_bytes(&m);
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let o = options()?;
+    let input = read_file(&o.path)?;
+    let mut w = ob_world::load(&input,o.rules)?;
+    let mut s = Sources { known: false, bytes: vec_new(), starts: vec_new() };
+    if o.sources.len() > 0 { load_sources(&w,&o.sources,&mut s)?; }
+    let mut out: Vec<u8> = vec_new();
+    let mut status: Vec<u8> = vec_new();
+    let mut good = false;
+    match produce(&mut w,o.form,&s,&mut out,&mut status) { Some(_) => { good = true; }, None => {}, }
+    if !good { explain(&w,&s); return None; }
+    if o.form == LIST {
+        eprint_bytes(b"       Ukehi  ");
+        eprint_bytes(&status);
+        eprint_bytes(b"\n");
+    }
+    print_bytes(&out);
+    if o.form == JSON {
+        print_bytes(b"{\"component\":\"Ukehi\",\"kind\":\"status\",\"message\":");
+        let mut text: Vec<u8> = vec_new();
+        quoted(&mut text,&status);
+        print_bytes(&text);
+        print_bytes(b",\"schema\":\"makoto.kamotsu.message.v0\"}\n");
+    }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"core-obligations: refused\n"); assert false; },
+    }
+}

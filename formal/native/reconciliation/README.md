@@ -2248,7 +2248,7 @@ revision 2 controls each accept one otherwise valid payment.
 The standalone [fixture](capture_rows/test.sh) and
 [measured-code test](measured_code/test.sh) use the self-hosted
 [reader build](receipt_build.sh), a C11 compiler and `jq`. The second
-test also uses `xxd`. Run `sh selfhost/bootstrap.sh --snapshot` from
+test also uses `xxd`. Run `sh toolchain/bootstrap.sh --snapshot` from
 the repository root or set `MAKOTO_TOOLS` to an existing build.
 The first fixture checks the independent 50,036,761-byte stream, its
 24,944-byte report and all 33 report mutations. The bounded caller's
@@ -2364,8 +2364,8 @@ Set `v` to the extracted `7f2d9dfc-delta-seeded` directory. Use a trusted
 checkout and new output paths. Offline checks treat the archive as data.
 The fresh proof build needs Lean 4.30.0, `leanchecker` and LLVM.
 For the seed, refill and push probes, first run
-`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot` at the repository
-root. The [build script](receipt_build.sh) uses `target/selfhost` or the
+`PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot` at the repository
+root. The [build script](receipt_build.sh) uses `target/toolchain` or the
 directory named by `MAKOTO_TOOLS`. It compiles only local Makoto sources
 with the seed and the system C11 compiler. The measured images supply data.
 

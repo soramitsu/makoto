@@ -101,5 +101,5 @@ and an index formula that works for **any** basis of a nonzero ideal.
 
 Run `PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native`
 from the repository root with the [proof data](../README.md) present.
-The [kernel notes](../../../selfhost/reciprocity/native.md) list the
+The [kernel notes](../../../toolchain/reciprocity/native.md) list the
 foundational assumptions and explain how replay checks each body.

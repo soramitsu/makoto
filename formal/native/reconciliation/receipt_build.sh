@@ -3,7 +3,7 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-tools=${MAKOTO_TOOLS:-$root/target/selfhost}
+tools=${MAKOTO_TOOLS:-$root/target/toolchain}
 name=${1:?expected reader or probe name}
 out=${2:?expected new executable path}
 test ! -e "$out" && test ! -L "$out" || exit 2
@@ -22,7 +22,7 @@ case $name in
             push) digest=74c128b8082200a455efc10640528b5165fa4ab6d12701c60bc6b2a737734cab ;;
         esac
         if [ "$name" = push ]; then
-            sh "$root/selfhost/maintainer/reference-input.sh" "$3" "$tmp/src" \
+            sh "$root/toolchain/maintainer/reference-input.sh" "$3" "$tmp/src" \
                 file_buffer little_endian -- >"$tmp/input"
         else
             cp "$3" "$tmp/input"

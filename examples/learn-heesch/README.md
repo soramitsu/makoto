@@ -87,7 +87,7 @@ in one seven-cell case, two coronas. See the [method and evidence](SURVIVORS.md)
 
 ### Ranking with Learn
 
-[The ranking](src/rank.mkt) gives the [finite-pool search](../../selfhost/learn/pool.mkt)
+[The ranking](src/rank.mkt) gives the [finite-pool search](../../toolchain/learn/pool.mkt)
 eight shape features and a cost of seven minus the checked coronas. The
 table shows mean probes over 32 shuffled orders until the first
 eight-cell shape with two coronas, out of 388 candidates.

@@ -70,13 +70,13 @@ umask 077
 test "$(shasum -a 256 < known.g6 | cut -d' ' -f1)" = 067902e853d87b49bcef0d1d4c0e3bbadd238ee18bc65341b079a3ca4780eccb
 work=$(mktemp -d)
 cp examples/learn-ramsey/catalog/main.mkt "$work/"
-for m in real point history pool; do cp "selfhost/learn/$m.mkt" "$work/"; done
+for m in real point history pool; do cp "toolchain/learn/$m.mkt" "$work/"; done
 for m in circulant direct flip study attach pairs diverse; do
   cp "examples/learn-ramsey/src/$m.mkt" "$work/"
 done
-sh selfhost/maintainer/reference-input.sh "$work/main.mkt" "$work/src" \
+sh toolchain/maintainer/reference-input.sh "$work/main.mkt" "$work/src" \
   binary64 bytes fs -- real point history pool circulant direct flip study attach pairs diverse > "$work/input"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$work/input" > "$work/app.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$work/input" > "$work/app.c"
 cc -std=c11 -O2 -DMAKOTO_TEST "$work/app.c" -o "$work/tests"
 "$work/tests"
 cc -std=c11 -O2 "$work/app.c" -o "$work/audit"
@@ -218,15 +218,15 @@ umask 077
 test "$(shasum -a 256 < known.g6 | cut -d' ' -f1)" = 067902e853d87b49bcef0d1d4c0e3bbadd238ee18bc65341b079a3ca4780eccb
 work=$(mktemp -d)
 d=examples/learn-ramsey/catalog
-seed=${MAKOTO_SEED:-target/selfhost/makoto-seed}
-for m in real point history pool; do cp "selfhost/learn/$m.mkt" "$work/"; done
+seed=${MAKOTO_SEED:-target/toolchain/makoto-seed}
+for m in real point history pool; do cp "toolchain/learn/$m.mkt" "$work/"; done
 for m in circulant direct flip study attach pairs diverse; do
   cp "examples/learn-ramsey/src/$m.mkt" "$work/"
 done
 cp "$d/overlap.mkt" "$work/main.mkt"
 cat "$d/overlap.mkt" "$d/controls.mkt" > "$work/combined.mkt"
 for key in main combined; do
-  sh selfhost/maintainer/reference-input.sh "$work/$key.mkt" "$work/$key.src" \
+  sh toolchain/maintainer/reference-input.sh "$work/$key.mkt" "$work/$key.src" \
     binary64 bytes fs -- real point history pool circulant direct flip study attach pairs diverse > "$work/$key.input"
   "$seed" < "$work/$key.input" > "$work/$key.c"
 done
@@ -238,7 +238,7 @@ for part in 0 1 2 3 4 5 6 7; do
 done
 cat "$work"/part?.csv > "$work/overlap.csv"
 cmp "$work/overlap.csv" "$d/overlap.csv"
-sh selfhost/maintainer/reference-input.sh "$d/summary.mkt" "$work/summary.src" -- > "$work/summary.input"
+sh toolchain/maintainer/reference-input.sh "$d/summary.mkt" "$work/summary.src" -- > "$work/summary.input"
 "$seed" < "$work/summary.input" > "$work/summary.c"
 cc -std=c11 -O2 "$work/summary.c" -o "$work/summary"
 "$work/summary" < "$work/overlap.csv" > "$work/overlap.txt"

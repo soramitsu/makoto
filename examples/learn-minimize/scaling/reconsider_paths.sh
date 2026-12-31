@@ -4,7 +4,7 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 if [ -d "$here/archives" ]; then here=$(cd "$here/archives" && pwd -P); fi
 root=$(cd "$here/../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 previous='' out='' cache='' study=reconsider sample=0
 usage() {
     echo 'usage: reconsider_paths.sh --previous POLICY --out FILE [--cache DIR] [--study NAME] [--check-sample]'

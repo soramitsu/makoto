@@ -35,14 +35,14 @@ def compare(label: str, command: list, expected: list[bytes]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=ROOT / "target/selfhost/makoto-seed")
+    parser.add_argument("--seed", type=Path, default=ROOT / "target/toolchain/makoto-seed")
     parser.add_argument("--kamotsu", type=Path, help="also compare an existing Kamotsu executable")
     parser.add_argument("--backend", choices=("both", "interpreter", "native"),
                         help="select a legacy Kamotsu comparison")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-codecs-") as directory:
         work = Path(directory)
-        oracle = ROOT / "selfhost/maintainer/codecs.mkt"
+        oracle = ROOT / "toolchain/maintainer/codecs.mkt"
         build(subprocess.check_output([args.seed], input=oracle.read_bytes()), work / "reference")
         lines = subprocess.check_output([work / "reference"])
         if hashlib.sha256(lines).hexdigest() != REFERENCE or len(lines.splitlines()) != len(RECORDS):
@@ -57,7 +57,7 @@ def main() -> None:
                 if suffix == ".proof.mkt" and not source.exists():
                     continue
                 shutil.copyfile(source, work / source.name)
-        source = subprocess.check_output(["sh", ROOT / "selfhost/input.sh", work, *modules])
+        source = subprocess.check_output(["sh", ROOT / "toolchain/input.sh", work, *modules])
         if source.splitlines().count(b"#[test]") < 8:
             raise ValueError("Missing codec tests in the linked input")
         generated = subprocess.check_output([args.seed], input=source)

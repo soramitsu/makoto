@@ -363,7 +363,7 @@ starting graph.
   independently for closed oriented faces, one cyclic link per vertex,
   connectedness and Euler characteristic two. Any shared edge is kept
   only in the first layer.
-- [The study](src/main.mkt) gives [Learn’s pool solver](../../selfhost/learn/pool.mkt)
+- [The study](src/main.mkt) gives [Learn’s pool solver](../../toolchain/learn/pool.mkt)
   four features. They count retained Sulanke edges, degree shortfall
   below nine, edges and triangles. Each exact measurement updates the
   nearest-neighbor ranking. The objective favors higher chromatic number,

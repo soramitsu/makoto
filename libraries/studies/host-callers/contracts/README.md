@@ -45,13 +45,13 @@ change the digest. A matching definition alone cannot establish compliance
 with a separate protocol or cryptographic standard.
 
 To review an already validated Core image, use the self-hosted
-[model writer](../../../../selfhost/learn/identity/src/graph.mkt).
+[model writer](../../../../toolchain/learn/identity/src/graph.mkt).
 This example checks the 11 pins present in the Norito fixture. Run it
 from the repository root after bootstrapping.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/identity/build.sh target/selfhost/makoto-seed "$work/identity"
+sh toolchain/learn/identity/build.sh target/toolchain/makoto-seed "$work/identity"
 mkdir "$work/graphs"
 pins=libraries/studies/host-callers/contracts/models.tsv
 core=crates/makoto-core/tests/golden/norito.core.json

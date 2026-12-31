@@ -16,7 +16,7 @@ Its export and proof are separate from the ten packages.
 ## Portable self-hosted controls
 
 Run these controls from the checkout root on a POSIX host with a C11
-compiler, jq, shasum, unzip and xxd. The [package driver](../selfhost.sh)
+compiler, jq, shasum, unzip and xxd. The [package driver](../toolchain.sh)
 checks the bootstrap snapshot digest and embeds this checkout's standard
 library. Use one driver for all tests in a run. Prepare a fresh driver
 after changing the standard library.
@@ -27,7 +27,7 @@ after changing the standard library.
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   export MAKOTO_DRIVER="$work/driver"
-  sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+  sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
   for test in bundle_reader bundle_zip entry_sources projection pe_reader report_checks comparison; do
     sh "formal/native/windows/$test/test.sh"
   done
@@ -64,7 +64,7 @@ following loop in the same subshell after preparing the driver.
 ```sh
 for observer in provider_cases sdk_cases; do
   package="formal/native/windows/$observer"
-  sh formal/native/selfhost.sh "$MAKOTO_DRIVER" "$package" "$work/$observer"
+  sh formal/native/toolchain.sh "$MAKOTO_DRIVER" "$package" "$work/$observer"
   sh "$package/test.sh" "$work/$observer"
 done
 ```
@@ -402,7 +402,7 @@ sh formal/native/windows/byte_order.sh --windows x86_64
 
 Windows uses a [generated snapshot](byte_order.inc) containing the test
 and the portable subset of the seed runtime it needs. After
-[bootstrapping](../../../selfhost/README.md#start-without-rust) on POSIX,
+[bootstrapping](../../../toolchain/README.md#start-without-rust) on POSIX,
 run `sh formal/native/windows/byte_order.sh` to compare the snapshot byte for
 byte, reject an unbound identity function and test the host instruction.
 Set `SEED` to use another compiler. After changing the Makoto control,

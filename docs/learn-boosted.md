@@ -13,7 +13,7 @@ kept the ReLU. The specialized families remain useful.
 
 ## Held-out combinations
 
-The [Makoto study](../selfhost/learn/boosted/study.mkt) enumerates
+The [Makoto study](../toolchain/learn/boosted/study.mkt) enumerates
 the 4,096 readings of six sensors with values 0 through 3. A sensor is
 high if it reads at least 2. For each held-out task it trains on the
 2,048 readings with an even number of high sensors. The other half
@@ -27,10 +27,10 @@ boosted models individually. Every number below comes from integer
 predictions after refitting. The sample limit applies to observations.
 The unseen rows never participate in fitting, selection or refitting.
 
-The [search](../selfhost/learn/boosted/trials.mkt) fits each family once
+The [search](../toolchain/learn/boosted/trials.mkt) fits each family once
 on the shuffled training prefix and again on all supplied readings. It
 reserves the last fifth of the permutation for validation before refitting.
-The [ensemble](../selfhost/learn/boosted/ensemble.mkt) saves independent
+The [ensemble](../toolchain/learn/boosted/ensemble.mkt) saves independent
 snapshots at two, four and eight stages for both depth limits. The direct
 request can return a single tree. Automatic selection considers an
 ensemble only when at least two trees survive quantization.
@@ -132,14 +132,14 @@ ReLU won. This is why the ensemble competes with the other fitters.
 ## Reproduce
 
 Run the standalone study from the repository root with a
-[bootstrapped seed](../selfhost/README.md#start-without-rust).
-The [check](../selfhost/learn/boosted/check.sh) runs an
-[independent fit](../selfhost/learn/boosted/reference.mkt) on small grids
-and compares all 80 CSV rows with the [regression report](../selfhost/learn/boosted/expected.csv).
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
+The [check](../toolchain/learn/boosted/check.sh) runs an
+[independent fit](../toolchain/learn/boosted/reference.mkt) on small grids
+and compares all 80 CSV rows with the [regression report](../toolchain/learn/boosted/expected.csv).
 Set `SANITIZE=1` for address and undefined behavior checks.
 
 ```sh
-sh selfhost/learn/boosted/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/boosted/check.sh target/toolchain/makoto-seed
 ```
 
 For the separate historical CLI comparison, set `before` to the saved

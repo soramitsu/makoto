@@ -71,7 +71,7 @@ or refit on rows selected by disagreement with the first predictions.
 two exact searches on integer tables. One infers the smallest supported
 modulus. The other looks for a unique affine rule using the coefficients
 of a product of two Dedekind eta functions. A separate
-[proof checker](../../../selfhost/reciprocity/README.md) replays
+[proof checker](../../../toolchain/reciprocity/README.md) replays
 certificates for the two all-prime statements.
 [Affine hulls](hulls/README.md) learns whole-word maps from observed
 XOR differences. It can intersect up to three maps in each of two

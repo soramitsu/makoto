@@ -18,7 +18,7 @@ for name do
     esac
     names="$names$name "
 done
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 test -x "$seed" || { echo "Set MAKOTO_SEED or bootstrap the snapshot first." >&2; exit 1; }
 mkdir -p "$root/target/learn-prizes"
 run=$(mktemp -d "$root/target/learn-prizes/run.XXXXXXXX")
@@ -38,7 +38,7 @@ cp "$here/build.sh" "$here/check.sh" "$run/"
 wedge_check() (
     set -eu
     src=$root/examples/learn-diophantine/validation/check-six.mkt
-    sh "$root/selfhost/maintainer/reference-input.sh" "$src" "$d/six-src" -- > six.input
+    sh "$root/toolchain/maintainer/reference-input.sh" "$src" "$d/six-src" -- > six.input
     "$MAKOTO_SEED" < six.input > six.c
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
     if [ "${SANITIZE:-0}" = 1 ]; then
@@ -64,7 +64,7 @@ moon_check() (
     label=$1
     src=$root/examples/learn-earth-moon/$label
     if [ "$label" = twelve ]; then src=$root/examples/learn-earth-moon/host/twelve; fi
-    sh "$root/selfhost/maintainer/reference-input.sh" "$src/main.mkt" "$d/src" -- > "$label.input"
+    sh "$root/toolchain/maintainer/reference-input.sh" "$src/main.mkt" "$d/src" -- > "$label.input"
     rm "$d/src/main.mkt"
     rmdir "$d/src"
     "$MAKOTO_SEED" < "$label.input" > "$label.c"
@@ -260,7 +260,7 @@ elf_choose() (
     mkdir selector
     cp "$src/validation/choose.mkt" selector/main.mkt
     cp "$src/src/wire.mkt" "$src/src/replay.mkt" selector/
-    sh "$root/selfhost/maintainer/reference-input.sh" selector/main.mkt selector/src bytes csv decimal fs -- replay wire > choose.input
+    sh "$root/toolchain/maintainer/reference-input.sh" selector/main.mkt selector/src bytes csv decimal fs -- replay wire > choose.input
     "$MAKOTO_SEED" < choose.input > choose.c
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
     if [ "${SANITIZE:-0}" = 1 ]; then

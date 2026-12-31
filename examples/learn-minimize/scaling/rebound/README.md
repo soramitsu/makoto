@@ -18,7 +18,7 @@ With enough time to hit the target, the previous optimizer used
 A hit closes half the gap from the initial midpoint cost to the known
 optimum. These four were the [previous study's misses](../recall/README.md).
 We used them to select the rules below, so they are development cases.
-The [optimizer](../../../../selfhost/learn/later.mkt)
+The [optimizer](../../../../toolchain/learn/later.mkt)
 uses only the box, random stream and observations. The harness supplies
 the target for early stopping and uses the optimum for scoring.
 
@@ -298,7 +298,7 @@ targets and 77 of 80 with a scaled budget.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `recall` and `rebound`.

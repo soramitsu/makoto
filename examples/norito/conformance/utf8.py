@@ -10,7 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-SELFHOST = ROOT / "selfhost"
+TOOLCHAIN = ROOT / "toolchain"
 KERNEL = ROOT / "crates/makoto-cgen/src"
 
 
@@ -44,7 +44,7 @@ static m_bool native_utf8(m_slice data, m_usize start, m_usize end) {{
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=ROOT / "target/selfhost/makoto-seed")
+    parser.add_argument("--seed", type=Path, default=ROOT / "target/toolchain/makoto-seed")
     parser.add_argument("--library", type=Path, help="test this simdutf8 package directly (implies --source)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--source", action="store_true", help="use the Makoto word loop without native substitution")
@@ -52,13 +52,13 @@ def main():
     args = parser.parse_args()
     if args.library and args.portable:
         parser.error("--library tests Makoto source and cannot select the portable C kernel")
-    library = args.library or SELFHOST / "norito-pinned/simdutf8"
+    library = args.library or TOOLCHAIN / "norito-pinned/simdutf8"
     with tempfile.TemporaryDirectory(prefix="norito-utf8-") as directory:
         tmp = Path(directory)
         shutil.copyfile(HERE / "utf8.mkt", tmp / "main.mkt")
         for name in ("simdutf8.mkt", "simdutf8.spec.mkt"):
             shutil.copyfile(library / "src" / name, tmp / name)
-        source = subprocess.check_output(["sh", SELFHOST / "input.sh", tmp, "simdutf8"])
+        source = subprocess.check_output(["sh", TOOLCHAIN / "input.sh", tmp, "simdutf8"])
         generated = subprocess.check_output([args.seed], input=source).decode("utf-8")
         (tmp / "test.c").write_text(generated if args.source or args.library else native_probe(generated))
         binary = tmp / "differential"

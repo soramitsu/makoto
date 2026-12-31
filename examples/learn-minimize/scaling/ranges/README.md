@@ -13,7 +13,7 @@ a guarantee for arbitrary functions.
 
 ## Reproduce
 
-Run from the repository root with a [self-hosted seed](../../../../selfhost/README.md).
+Run from the repository root with a [self-hosted seed](../../../../toolchain/README.md).
 The [Makoto example](../../../../crates/makoto-learn/examples/minimize/ranges.mkt)
 uses the [earlier policy](../regions/previous.mkt) for this archive.
 Omit `previous` to run the current solver against `regions/ranges.csv.gz`.
@@ -22,7 +22,7 @@ the [archived trials](trials.csv.gz) alone, run the last command.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize" previous
+sh toolchain/learn/build.sh target/toolchain/makoto-seed "$work/minimize" previous
 "$work/minimize" --ranges > "$work/trials.csv"
 gzip -dc examples/learn-minimize/scaling/ranges/trials.csv.gz | cmp - "$work/trials.csv"
 sh examples/learn-minimize/scaling/ranges.sh "$work/trials.csv"
@@ -37,7 +37,7 @@ can be compared directly. Search proposals use floating point internally,
 so check for differences on other toolchains or architectures.
 
 ```sh
-sh selfhost/learn/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/check.sh target/toolchain/makoto-seed
 (cd examples/learn-minimize/scaling && ./summary/check.sh)
 ```
 

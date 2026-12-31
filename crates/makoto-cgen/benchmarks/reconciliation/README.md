@@ -141,7 +141,7 @@ executables and clocks, and the readers here still check them as data. A
 new run compares two programs compiled from Makoto, so its ratios cannot
 be set against the archived ones.
 
-Build the toolchain with `sh selfhost/bootstrap.sh --snapshot`. Then check
+Build the toolchain with `sh toolchain/bootstrap.sh --snapshot`. Then check
 and time one emitted kernel. `KERNEL` is the output of
 `makotoc emit-c --library --release`.
 

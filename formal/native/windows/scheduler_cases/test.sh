@@ -20,7 +20,7 @@ build() {
         printf '%s\n' "$work/$1/target/debug/$1.exe"
         return
     fi
-    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+    sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
         "$windows/$1" "$work/$1" >&2 || return 1
     printf '%s\n' "$work/$1"
 }

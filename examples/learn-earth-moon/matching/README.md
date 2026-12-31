@@ -55,7 +55,7 @@ Run from the repository or bundle root using the pinned seed.
 ```sh
 umask 077
 work=$(mktemp -d)
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < examples/learn-earth-moon/matching/main.mkt > "$work/main.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < examples/learn-earth-moon/matching/main.mkt > "$work/main.c"
 cc -std=c11 -O2 -DMAKOTO_TEST "$work/main.c" -o "$work/test"
 "$work/test"
 cc -std=c11 -O2 "$work/main.c" -o "$work/main"

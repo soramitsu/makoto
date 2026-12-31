@@ -3,9 +3,9 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 tmp=${1:?expected a private build directory}
-sh "$root/selfhost/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/summary-src" \
+sh "$root/toolchain/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/summary-src" \
     bytes csv decimal fs -- > "$tmp/summary.input"
 "$seed" < "$tmp/summary.input" > "$tmp/summary.c"
 set --

@@ -9,7 +9,7 @@ is better. Only the official evaluation can establish a leaderboard position.
 
 ## Replay
 
-Run from the repository root with the [self-hosted seed](../../selfhost/README.md).
+Run from the repository root with the [self-hosted seed](../../toolchain/README.md).
 
 ```sh
 umask 077
@@ -142,10 +142,10 @@ run the following from the same directory.
 ```sh
 cp examples/learn-squares/audit/main.mkt examples/learn-squares/src/angle.mkt \
   examples/learn-squares/src/geometry.mkt \
-  examples/learn-squares/src/replay.mkt selfhost/learn/real.mkt "$work/"
-sh selfhost/maintainer/reference-input.sh "$work/main.mkt" "$work/src" \
+  examples/learn-squares/src/replay.mkt toolchain/learn/real.mkt "$work/"
+sh toolchain/maintainer/reference-input.sh "$work/main.mkt" "$work/src" \
   binary64 bytes csv decimal fs -- angle geometry real replay > "$work/compare.input"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$work/compare.input" > "$work/compare.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$work/compare.input" > "$work/compare.c"
 cc -std=c11 -O2 -DMAKOTO_TEST "$work/compare.c" -o "$work/check-tests"
 "$work/check-tests"
 cc -std=c11 -O2 "$work/compare.c" -o "$work/compare"

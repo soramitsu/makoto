@@ -16,16 +16,16 @@ laws=${3:-$here/prime.laws}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-reciprocity.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 if [ -z "${MAKOTO_SEED:-}" ] && [ ! -x "$seed" ]; then
     # A fresh checkout has only the pinned C11 translation.
-    gzip -dc "$root/selfhost/seed.c.gz" > "$tmp/seed.c"
+    gzip -dc "$root/toolchain/seed.c.gz" > "$tmp/seed.c"
     if command -v sha256sum >/dev/null 2>&1; then
         hash=$(sha256sum < "$tmp/seed.c")
     else
         hash=$(shasum -a 256 < "$tmp/seed.c")
     fi
-    test "${hash%% *}" = "$(cat "$root/selfhost/seed.sha256")"
+    test "${hash%% *}" = "$(cat "$root/toolchain/seed.sha256")"
     seed=$tmp/makoto-seed
     "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$tmp/seed.c" -o "$seed"
 fi
@@ -35,7 +35,7 @@ build_program() {
     stage=$2
     cp "$3" "$stage/main.mkt"
     shift 3
-    sh "$root/selfhost/input.sh" "$stage" "$@" > "$tmp/input"
+    sh "$root/toolchain/input.sh" "$stage" "$@" > "$tmp/input"
     "$seed" < "$tmp/input" > "$tmp/$name.c"
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
     if [ "${SANITIZE:-0}" = 1 ]; then
@@ -55,7 +55,7 @@ verify_proof() {
     "$tmp/replay" < "$tmp/request"
 }
 
-kernel=$root/selfhost/reciprocity
+kernel=$root/toolchain/reciprocity
 case "$mode" in
     test|metatheory)
         mkdir "$tmp/meta-src"
@@ -101,7 +101,7 @@ case "$mode" in
             build_program inductive "$tmp/terms-src" "$kernel/inductive.mkt" universe levelread graph indcheck boundary
             sh "$here/inductive-test.sh" "$tmp"
         fi
-        cp "$root/selfhost/tools/digest.mkt" "$root/selfhost/tools/digest.spec.mkt" "$tmp/closure-src/"
+        cp "$root/toolchain/tools/digest.mkt" "$root/toolchain/tools/digest.spec.mkt" "$tmp/closure-src/"
         build_program closure "$tmp/closure-src" "$kernel/closure.mkt" digest
         cp "$kernel/backward.mkt" "$tmp/statement-src/"
         build_program statement "$tmp/statement-src" "$kernel/statement.mkt" backward
@@ -153,7 +153,7 @@ fi
 
 if [ "$mode" = foundations ] || [ "$mode" = rebuild ] || [ "$mode" = test ]; then
     mkdir "$tmp/closure-src" "$tmp/artin-src" "$tmp/statement-src"
-    cp "$root/selfhost/tools/digest.mkt" "$root/selfhost/tools/digest.spec.mkt" "$tmp/closure-src/"
+    cp "$root/toolchain/tools/digest.mkt" "$root/toolchain/tools/digest.spec.mkt" "$tmp/closure-src/"
     build_program closure "$tmp/closure-src" "$kernel/closure.mkt" digest
     cp "$kernel/paths.mkt" "$tmp/artin-src/"
     build_program artin "$tmp/artin-src" "$kernel/artin.mkt" paths

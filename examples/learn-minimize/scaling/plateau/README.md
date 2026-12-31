@@ -16,7 +16,7 @@ closed 50% on call 455 and 77.45% by call 4,096.
 
 The four cases came from the [previous study](../stalls/README.md).
 We used their trajectories to develop the new checks and select
-existing probe scales. The [optimizer](../../../../selfhost/learn/schedule.mkt)
+existing probe scales. The [optimizer](../../../../toolchain/learn/schedule.mkt)
 uses the search history and input ranges. It receives no instance
 numbers, function names or benchmark optima. Changing the budget
 preserves the prefix of the search.
@@ -330,7 +330,7 @@ scaled hits on each version.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `stalls` and `plateau`.

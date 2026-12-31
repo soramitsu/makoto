@@ -30,7 +30,7 @@ trap 'exit 1' HUP INT TERM
 tool() {
     src=$here/$1
     if [ "$1" = image ]; then src=$here/../image; fi
-    sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$dir/$1" >&2 || return 1
+    sh "$here/../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$dir/$1" >&2 || return 1
     echo "$dir/$1"
 }
 native=${VECTOR_OPERANDS:-$(tool vector_operands)}

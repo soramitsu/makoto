@@ -70,7 +70,7 @@ test "$(digest "$dir/ordered")" = c76679c82f707f3d82c4cd092ee915dddc744be6ee7e1b
 if "$bin" check-chunks "$dir/columns"; then exit 1; fi
 
 # Repack the pinned columns independently of the reader's batch offsets.
-tools=${MAKOTO_TOOLS:-$here/../../../../target/selfhost}
+tools=${MAKOTO_TOOLS:-$here/../../../../target/toolchain}
 "$tools/makoto-seed" <"$here/pack.mkt" >"$dir/pack.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
     -Werror=incompatible-pointer-types "$dir/pack.c" -o "$dir/pack"

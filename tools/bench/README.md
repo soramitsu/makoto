@@ -39,7 +39,7 @@ the workflow. Use the defaults and a quiet host for measurements.
   that compares originals and learned functions with independent formulas on
   every input and times both. It needs only the self-hosted tools.
 * The geometry, conic and radial examples use a
-  [separate launcher](../../selfhost/learn/plane/compare.sh) that needs only
+  [separate launcher](../../toolchain/learn/plane/compare.sh) that needs only
   the self-hosted tools. It checks all byte pairs and measures no times.
 * The [stopping-function driver](../../examples/learn-function-table/bench/src/main.mkt)
   calls the freshly fitted Makoto functions directly and times them with

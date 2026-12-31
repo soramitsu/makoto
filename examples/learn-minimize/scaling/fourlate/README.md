@@ -27,7 +27,7 @@ First hits beyond 1,024 are measured in longer runs.
 After local search, Learn can probe many coordinates together. A batch
 uses 16 probes to fit a new center. A provisional center can guide the
 next batch before Learn spends a call measuring it. The new
-[reviews](../../../../selfhost/learn/early.mkt) use the
+[reviews](../../../../toolchain/learn/early.mkt) use the
 ordering of costs already paid for. They change the next proposals
 without adding a measurement. Each new set of directions uses eight
 positive and eight negative signs per coordinate.
@@ -244,7 +244,7 @@ targets. [Instances 2501–2510](other-new.csv.gz) reached 190 and 209.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `ninth` and `fourlate`.

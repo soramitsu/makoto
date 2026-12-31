@@ -977,13 +977,13 @@ held checks per export with contracts enabled throughout.
 ## BLAKE3 stream checks
 
 Regenerate the 48 [original BLAKE3 1.8.7 outputs](blake3_vectors.txt)
-from the repository root with either [bootstrapped compiler](../../../../selfhost/README.md#start-without-rust).
+from the repository root with either [bootstrapped compiler](../../../../toolchain/README.md#start-without-rust).
 These commands need no library checkout.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-sh "$study/blake3-reference.sh" target/selfhost/makoto-seed > reference.txt
-sh "$study/blake3-reference.sh" target/selfhost/makoto-checked > reference.txt
+sh "$study/blake3-reference.sh" target/toolchain/makoto-seed > reference.txt
+sh "$study/blake3-reference.sh" target/toolchain/makoto-checked > reference.txt
 ```
 
 The independent [Makoto reference](blake3_reference.mkt) processes whole
@@ -1001,8 +1001,8 @@ to the `libraries/blake3` directory of the
 
 ```sh
 export PATH=/usr/bin:/bin
-export BIN=$PWD/target/selfhost
-sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
+export BIN=$PWD/target/toolchain
+sh toolchain/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"
 ```
 
 The runner identifies the exact package by its source lock. It runs

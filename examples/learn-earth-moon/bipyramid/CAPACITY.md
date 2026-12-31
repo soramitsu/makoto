@@ -89,7 +89,7 @@ umask 077
 w=$(mktemp -d)
 src=examples/learn-earth-moon/bipyramid
 for unit in capacity capcheck; do
-    "${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$src/$unit.mkt" > "$w/$unit.c"
+    "${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$src/$unit.mkt" > "$w/$unit.c"
     cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$w/$unit.c" -o "$w/$unit"
 done
 "$w/capacity" > "$w/faces"

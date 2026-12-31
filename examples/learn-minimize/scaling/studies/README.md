@@ -3,7 +3,7 @@
 Run these commands in `examples/learn-minimize/scaling`. The
 [measurement launchers](#live-measurements) use the self-hosted seed,
 C11 and C++17. Build the seed with
-`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot` from the repository
+`PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot` from the repository
 root or set `MAKOTO_SEED` to its absolute path.
 
 The separate archive report commands below still use a current `kamotsu`
@@ -77,11 +77,11 @@ original reports. Only the tests read them.
 ## Historical path replay
 
 Run the following commands in `examples/learn-minimize/scaling`. The
-[history launcher](../historical.sh) selects [Makoto search policies](../../../../selfhost/learn/minimize.mkt)
+[history launcher](../historical.sh) selects [Makoto search policies](../../../../toolchain/learn/minimize.mkt)
 by name. For path comparisons and isolated timings, use a C11 compiler
-and the self-hosted seed. The default is `target/selfhost/makoto-seed`
+and the self-hosted seed. The default is `target/toolchain/makoto-seed`
 under the repository root. Build it with
-`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot` from that root,
+`PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot` from that root,
 or set `MAKOTO_SEED` to an existing executable's absolute path.
 
 | `--study` | `--previous` | Reference problems |

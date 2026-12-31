@@ -19,9 +19,9 @@ if [ -e "$out" ] || [ -L "$out" ]; then
     echo "refusing to replace $out" >&2
     exit 1
 fi
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 if [ ! -x "$seed" ]; then
-    echo "Build the snapshot with sh selfhost/bootstrap.sh --snapshot or set MAKOTO_SEED." >&2
+    echo "Build the snapshot with sh toolchain/bootstrap.sh --snapshot or set MAKOTO_SEED." >&2
     exit 1
 fi
 src=$root/examples/learn-$name/src
@@ -37,12 +37,12 @@ esac
 for module in $modules; do
     case "$module" in
         real|point|history|pool|line|blocks|regions|schedule|early|later|projection|minimize)
-            cp "$root/selfhost/learn/$module.mkt" "$tmp/" ;;
+            cp "$root/toolchain/learn/$module.mkt" "$tmp/" ;;
         *) test -f "$src/$module.mkt" || { echo "missing module $module" >&2; exit 1; } ;;
     esac
 done
 # Inputs are module names only, and order is significant to the seed.
-sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" $standard -- $modules > "$tmp/input"
+sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" $standard -- $modules > "$tmp/input"
 if [ -n "${MAKOTO_PRIZE_INPUT:-}" ]; then
     (set -C; cat "$tmp/input" > "$MAKOTO_PRIZE_INPUT")
 fi

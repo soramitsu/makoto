@@ -12,7 +12,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "benchmark"))
-from strict_scalar import SANITIZE, SEED, SELFHOST, bind
+from strict_scalar import SANITIZE, SEED, TOOLCHAIN, bind
 
 # Both original 7,044-case comparisons at Iroha 89227f74 have this digest.
 ARCHIVE = "be446dc149de46366ed4124d06971e5be5a69fcb134fcaedd41b8239d3f84db8"
@@ -116,7 +116,7 @@ def writer_entries(ids):
 
 def writer_program(stage, seed):
     source = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", HERE / "public_string_abi.mkt", stage / "src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", HERE / "public_string_abi.mkt", stage / "src",
         "bytes", "crc64_xz", "leb128", "little_endian", "utf8", "--", "aligned_string", "writer_api",
     ])
     program = subprocess.check_output([seed], input=source).decode()

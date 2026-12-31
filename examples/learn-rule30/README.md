@@ -166,7 +166,7 @@ the single Makoto file. Use these commands to rebuild and check it.
 
 ```sh
 work=$(mktemp -d)
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < examples/learn-rule30/audit/main.mkt > "$work/audit.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < examples/learn-rule30/audit/main.mkt > "$work/audit.c"
 cc -std=c11 -O2 -DMAKOTO_TEST "$work/audit.c" -o "$work/tests"
 "$work/tests"
 cc -std=c11 -O2 "$work/audit.c" -o "$work/audit"

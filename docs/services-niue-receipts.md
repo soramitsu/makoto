@@ -22,7 +22,7 @@ incorrect object, and allocation or scratch-space failures fail the test.
 
 ## Reproduction
 
-Use Python 3.12, a C11 compiler and a [self-hosted seed](../selfhost/README.md#start-without-rust).
+Use Python 3.12, a C11 compiler and a [self-hosted seed](../toolchain/README.md#start-without-rust).
 Both comparisons accept `--seed PATH` and write reports only to new files.
 The typed comparison reads a single historical JSON fixture from a local
 Niue Payments repository. Use `--fixture FILE` instead for a standalone copy.
@@ -30,7 +30,7 @@ Both routes check the same fixture and corpus digests.
 
 ```sh
 work=$(mktemp -d)
-sh scripts/services-json/build.sh "$PWD/target/selfhost/makoto-seed" "$work" tests
+sh scripts/services-json/build.sh "$PWD/target/toolchain/makoto-seed" "$work" tests
 python3.12 -IB scripts/services-json/test_receipt.py
 python3.12 -IB scripts/services-json/test_reference.py
 python3.12 -IB scripts/check-services-json-receipt.py \

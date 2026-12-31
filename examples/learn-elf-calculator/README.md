@@ -53,7 +53,7 @@ held-out set of twenty synthetic puzzles enriched for additive sequences.
 
 ## Reproduce
 
-From the repository root with a [bootstrapped seed](../../selfhost/README.md),
+From the repository root with a [bootstrapped seed](../../toolchain/README.md),
 run the following commands.
 
 ```sh
@@ -1508,7 +1508,7 @@ set -eu
 umask 077
 work=$(mktemp -d)
 sh examples/learn-prizes/build.sh elf-calculator "$work/elf"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < examples/learn-elf-calculator/validation/holdout.mkt > "$work/gen.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < examples/learn-elf-calculator/validation/holdout.mkt > "$work/gen.c"
 cc -std=c11 -O1 -fwrapv -fno-strict-aliasing "$work/gen.c" -o "$work/gen"
 "$work/gen" > "$work/holdout-input.csv"
 for arm in stride mix scatter stream relay; do
@@ -1548,8 +1548,8 @@ src=examples/learn-elf-calculator
 mkdir "$work/pair"
 cp "$src/validation/choose.mkt" "$work/pair/main.mkt"
 cp "$src/src/wire.mkt" "$src/src/replay.mkt" "$work/pair/"
-sh selfhost/maintainer/reference-input.sh "$work/pair/main.mkt" "$work/input" bytes csv decimal fs -- replay wire > "$work/choose.input"
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$work/choose.input" > "$work/choose.c"
+sh toolchain/maintainer/reference-input.sh "$work/pair/main.mkt" "$work/input" bytes csv decimal fs -- replay wire > "$work/choose.input"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$work/choose.input" > "$work/choose.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$work/choose.c" -o "$work/choose"
 "$work/choose" "$work/holdout-input.csv" "$work/stride.csv" "$work/mix.csv" "$work/combined.csv"
 "$work/elf" --check-example "$work/holdout-input.csv" "$work/combined.csv"
@@ -1791,7 +1791,7 @@ All results here are synthetic.
 
 ## How it works
 
-[Search](src/search.mkt) asks the self-hosted [Learn pool](../../selfhost/learn/pool.mkt)
+[Search](src/search.mkt) asks the self-hosted [Learn pool](../../toolchain/learn/pool.mkt)
 for a radix, a reuse policy and ascending or descending target order.
 [Construction](src/chain.mkt) tries a one-instruction calculation first.
 It then decomposes an unmet target backwards, reserving operands until

@@ -7,7 +7,7 @@ tmp=${2:?expected private slot build directory}
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
 cp "$here/columns.mkt" "$tmp/columns.mkt"
-sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/columns.mkt" "$tmp/columns-src" \
+sh "$root/toolchain/maintainer/reference-input.sh" "$tmp/columns.mkt" "$tmp/columns-src" \
     binary64 -- real point history > "$tmp/columns.input"
 "$seed" < "$tmp/columns.input" > "$tmp/columns.c"
 "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing "$tmp/columns.c" -o "$tmp/columns"

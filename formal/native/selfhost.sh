@@ -22,7 +22,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$1" = --prepare ]; then
     seed=$2
-    host=$root/selfhost
+    host=$root/toolchain
     if [ "$seed" = snapshot ]; then
         gzip -dc "$host/seed.c.gz" > "$work/seed.c"
         if command -v sha256sum >/dev/null 2>&1; then

@@ -11,7 +11,7 @@ and the grid argument below.
 Run from the repository root. The commands create a private directory.
 
 ```sh
-export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/selfhost/makoto-seed}"
+export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/toolchain/makoto-seed}"
 work=$(mktemp -d)
 sh examples/learn-prizes/build.sh heesch "$work/tests" tests
 "$work/tests"

@@ -28,13 +28,13 @@ the separate status of the Millennium Prize Problems.
 ## Reproduce and inspect
 
 Run from the repository root. For a fresh seed, follow the
-[self-hosted instructions](../../selfhost/README.md). An explicit
+[self-hosted instructions](../../toolchain/README.md). An explicit
 `MAKOTO_SEED` may point to an existing self-hosted compiler.
 
 ```sh
-PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
-gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
-sh selfhost/learn/check.sh "$PWD/target/selfhost/makoto-seed"
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
+gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
+sh toolchain/learn/check.sh "$PWD/target/toolchain/makoto-seed"
 sh examples/learn-prizes/check.sh
 SANITIZE=1 EXTENDED=0 sh examples/learn-prizes/check.sh
 ```
@@ -79,8 +79,8 @@ external file. It uses McKay's public graph6 data.
 
 Each run uses a private compiler copy and records the compiler input of
 each study. The [build adapter](build.sh) delegates staging to
-[reference-input.sh](../../selfhost/maintainer/reference-input.sh), using
-the [Learn pool](../../selfhost/learn/pool.mkt) and the selected standard
+[reference-input.sh](../../toolchain/maintainer/reference-input.sh), using
+the [Learn pool](../../toolchain/learn/pool.mkt) and the selected standard
 library modules. Tests and the study must use byte-identical framed
 Makoto input. A C11 compiler builds Makoto's own output. No hand-written
 C, Rust, Python solver or external optimizer is needed.

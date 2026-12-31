@@ -150,9 +150,9 @@ from Makoto's integer error budget. It needs no general solver.
 
 ### Comparison with the greedy fitter
 
-The [Makoto survey](../selfhost/learn/trees/survey.mkt) compares
-[greedy trees](../selfhost/learn/trees/greedy.mkt) with
-[error-bounded trees](../selfhost/learn/trees/bounded.mkt) for byte outputs.
+The [Makoto survey](../toolchain/learn/trees/survey.mkt) compares
+[greedy trees](../toolchain/learn/trees/greedy.mkt) with
+[error-bounded trees](../toolchain/learn/trees/bounded.mkt) for byte outputs.
 The tree columns count feasible trees after identical subtrees collapse.
 The pruning control keeps the first two levels of each feasible
 tree and asks if a constant can replace each deeper subtree within budget.
@@ -174,20 +174,20 @@ This argues for trying the inexpensive one-coordinate change first.
 
 **Pruning closed none of the 11,166 missed shallow fits** in the middle
 row. Across all 65,536 tables, the segmented candidate beat the leading
-automatic candidate on [static cost](../selfhost/learn/trees/cost.mkt)
+automatic candidate on [static cost](../toolchain/learn/trees/cost.mkt)
 14,676 times. Only **3,465** of those wins also kept both maximum and total
 absolute error at or below the baseline. The corresponding counts were 6
 and 6 for bands, 0 and 0 for XOR. All candidates compared met the requested
 budget on the supplied rows.
 
-From the repository root, use a [bootstrapped seed](../selfhost/README.md#start-without-rust).
+From the repository root, use a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 The check prints the full CSV after comparing it against the published results.
 
 ```sh
-sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/trees/check.sh target/toolchain/makoto-seed
 ```
 
-The [automatic baseline](../selfhost/learn/trees/ranking.mkt) ranks
+The [automatic baseline](../toolchain/learn/trees/ranking.mkt) ranks
 constant, affine, greedy tree and rectified network fits by cost, then
 held-out total error, maximum error and total error. A tie on all four
 leaves the reported counters unchanged. The baseline excludes both

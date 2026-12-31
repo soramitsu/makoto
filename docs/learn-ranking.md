@@ -61,8 +61,8 @@ ranking can still miss a solution that size ordering finds.
 
 ## Equal-budget search
 
-The [Makoto study](../selfhost/learn/induction/study.mkt) builds its
-[operator table](../selfhost/learn/induction/corpus.mkt) from 46 separate
+The [Makoto study](../toolchain/learn/induction/study.mkt) builds its
+[operator table](../toolchain/learn/induction/corpus.mkt) from 46 separate
 size-ordered fits. It fits each composition from 64 deterministic rows
 and checks that all three rankings issue the same sequence of interventions, including
 on failed searches. For two byte inputs the test grid covers the entire
@@ -174,15 +174,15 @@ All twelve finished with the reported rejections when rerun with 30 seconds.
 
 ## Reproduction
 
-Run the [standalone check](../selfhost/learn/induction/check.sh) with the
-[bootstrapped seed](../selfhost/README.md#start-without-rust). It runs
+Run the [standalone check](../toolchain/learn/induction/check.sh) with the
+[bootstrapped seed](../toolchain/README.md#start-without-rust). It runs
 the module tests and compares all twelve deterministic CSV columns with
-the [reference rows](../selfhost/learn/induction/expected.csv).
+the [reference rows](../toolchain/learn/induction/expected.csv).
 The last column measures the median of three rotated fits in nanoseconds.
 The historical timings above belong to the earlier build.
 
 ```sh
-sh selfhost/learn/induction/check.sh target/selfhost/makoto-seed > search.csv
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed > search.csv
 ```
 
 For the separate CLI comparison, point `bin` at the directory containing

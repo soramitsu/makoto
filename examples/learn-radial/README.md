@@ -7,16 +7,16 @@ integer arithmetic and comparisons. The caller supplies neither the degree
 nor the number of cutoffs.
 
 The learner is written in Makoto. It needs the
-[self-hosted tools](../../selfhost/README.md) and a C11 compiler.
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler.
 
 ## Try it
 
 Run from the Makoto repository root.
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/radial/learn.sh examples/learn-radial \
+sh toolchain/learn/radial/learn.sh examples/learn-radial \
     --item frame::classify --as frame::preview --probes 48 --out "$out/frame"
 cat "$out/frame/src/frame.mkt" "$out/frame/learn.json"
 ```
@@ -47,7 +47,7 @@ complete contract, but it is a run and not a proof certificate.
 
 ```sh
 sh examples/learn-radial/benchmark.sh --probes 48 --report "$out/radial.json"
-sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$out/panel" panel
+sh toolchain/learn/radial/build.sh target/toolchain/makoto-seed "$out/panel" panel
 "$out/panel" --paths --models > "$out/prefixes.csv"
 ```
 
@@ -75,7 +75,7 @@ for the degree and threshold limits and the meaning of the stop reason.
 
 ## Inspect the probes for hidden regions
 
-The [panel program](../../selfhost/learn/radial/panel.mkt) is written in
+The [panel program](../../toolchain/learn/radial/panel.mkt) is written in
 Makoto. It prints results to standard output and probe histories to standard
 error. The original panel has 32 byte functions. The fresh panel adds 32 with
 different centers and cutoff spacing, plus four thin bands. Without a panel
@@ -103,8 +103,8 @@ possibilities. The first different response ends this phase.
 
 ```sh
 trainer="$out/cover"
-sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$trainer" cover
-"$trainer" | cmp - selfhost/learn/radial/plan.mkt
+sh toolchain/learn/radial/build.sh target/toolchain/makoto-seed "$trainer" cover
+"$trainer" | cmp - toolchain/learn/radial/plan.mkt
 "$trainer" --csv > "$out/cover.csv"
 "$trainer" --static > "$out/initial-ranking.csv"
 ```
@@ -114,13 +114,13 @@ a probe, the number it distinguishes and the number still unresolved.
 They start after the nine shared probes. The static control ranks all
 later points once, using the scores after those nine probes.
 
-The [trainer](../../selfhost/learn/radial/cover.mkt) is written in Makoto
-and needs only the [self-hosted seed](../../selfhost/README.md#start-without-rust)
+The [trainer](../../toolchain/learn/radial/cover.mkt) is written in Makoto
+and needs only the [self-hosted seed](../../toolchain/README.md#start-without-rust)
 and a C11 compiler. To check every probe order, including the
 [clipped one](../../docs/learn.md#search-for-clipped-or-intact-thin-bands), run
 
 ```sh
-sh selfhost/learn/radial/check.sh target/selfhost/makoto-seed
+sh toolchain/learn/radial/check.sh target/toolchain/makoto-seed
 ```
 
 With a cap of 96, the four `thin` cases in `--fresh` first changed label

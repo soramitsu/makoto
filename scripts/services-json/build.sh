@@ -30,14 +30,14 @@ if [ "$mode" != tests ]; then
     mkdir "$client"
     cat "$here/client.mkt" "$here/receipt.mkt" > "$client/main.mkt"
     cp "$root"/libraries/serde_json/src/*.mkt "$client/"
-    sh "$root/selfhost/input.sh" "$client" json_scan json_read json_write json_float \
+    sh "$root/toolchain/input.sh" "$client" json_scan json_read json_write json_float \
         json_serde json_canon json_message json_debug > "$work/client.mkt"
     compile client
 fi
 
 for oracle in $oracles
 do
-    sh "$root/selfhost/maintainer/reference-input.sh" "$here/$oracle.mkt" "$work/$oracle-src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$here/$oracle.mkt" "$work/$oracle-src" \
         bytes utf8 json_string json_text json decimal json_value byte_index json_object \
         hex little_endian byte_writer json_order -- wire > "$work/reference.mkt"
     compile reference

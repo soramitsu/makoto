@@ -13,9 +13,9 @@ case ${1-} in
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
-bin=${BIN:-$root/target/selfhost}
+bin=${BIN:-$root/target/toolchain}
 if [ ! -x "$bin/makoto-package" ]; then
-    echo 'Build the Makoto tools with sh selfhost/bootstrap.sh --snapshot first.' >&2
+    echo 'Build the Makoto tools with sh toolchain/bootstrap.sh --snapshot first.' >&2
     exit 1
 fi
 ledger=$here/target/debug/proof_ledger

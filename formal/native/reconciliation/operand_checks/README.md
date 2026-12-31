@@ -6,7 +6,7 @@ With the [self-hosted driver](../branch_terms/README.md) and the
 ```sh
 d=formal/native/reconciliation
 export MAKOTO_DRIVER="$(mktemp -d)/driver"
-sh formal/native/selfhost.sh --prepare snapshot "$MAKOTO_DRIVER"
+sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
 sh "$d/operand_checks/test.sh"
 PYTHON="$py" sh "$d/branch_operands.sh" --controls
 ```

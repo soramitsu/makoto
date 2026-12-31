@@ -299,9 +299,9 @@ following commands repeat the test and the comparison.
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/maintainer/reference-input.sh examples/learn-earth-moon/split18/main.mkt \
+sh toolchain/maintainer/reference-input.sh examples/learn-earth-moon/split18/main.mkt \
   "$work/src" -- > "$work/input"
-target/selfhost/makoto-seed < "$work/input" > "$work/app.c"
+target/toolchain/makoto-seed < "$work/input" > "$work/app.c"
 cc -std=c11 -O2 -fwrapv -DMAKOTO_TEST "$work/app.c" -o "$work/tests"
 "$work/tests"
 cc -std=c11 -O2 -fwrapv "$work/app.c" -o "$work/check"

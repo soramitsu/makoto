@@ -3,24 +3,24 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 runner=$here/../minimize_big.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 stage=$tmp/development
-sh "$root/selfhost/maintainer/signed-bytes/build.sh" "$seed" "$stage" check
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout "$stage"
+sh "$root/toolchain/maintainer/signed-bytes/build.sh" "$seed" "$stage" check
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/layout" layout "$stage"
 sh "$here/layout/check.sh" "$tmp/layout"
 sh "$here/layout/links-check.sh" "$tmp/layout" "$seed" "$stage/checked"
 for mode in tests replay-tests plan-tests search-tests checked-tests trace-tests; do
-    sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode" "$stage"
+    sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode" "$stage"
     "$tmp/$mode"
 done
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/inspect" inspect
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/inspect" inspect
 sh "$here/inspect-check.sh" "$tmp/inspect"
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search "$stage"
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/search" search "$stage"
 sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/machine-check.sh" "$tmp/search" "$tmp/inspect"
@@ -33,7 +33,7 @@ sh "$here/graph-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/guide-check.sh" "$tmp/search" "$tmp/inspect"
 # Inspection reads a saved trace without loading the package or measuring
 # a point. Keep the exact report for an empty run, including the guide.
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/learn" trace
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/learn" trace
 cat > "$tmp/saved" <<'JSON'
 {"item":"cost::loss","guide":"cost::near","schema":"makoto.learn.observations.v1",
  "domain":{"kind":"box","min":["-3"],"max":[null]},"teacher_model":"m",

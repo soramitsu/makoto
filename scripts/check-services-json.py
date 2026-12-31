@@ -15,7 +15,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT / "scripts/services-json"
 SOURCE = ROOT / "libraries/serde_json"
-SEED = ROOT / "target/selfhost/makoto-seed"
+SEED = ROOT / "target/toolchain/makoto-seed"
 sys.path.insert(0, str(SOURCE / "conformance"))
 import compare as corpus
 

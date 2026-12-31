@@ -2,7 +2,7 @@
 
 Supply a prebuilt driver and an optional client or peer export. To check the
 independent reference or the compiled runtime, run blake3-reference.sh or
-selfhost/maintainer/vectors.sh --blake3-stream instead.
+toolchain/maintainer/vectors.sh --blake3-stream instead.
 """
 import argparse
 import hashlib

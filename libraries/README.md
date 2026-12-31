@@ -16,8 +16,8 @@ of the missing external dependency. These commands need the standalone
 toolchain, a C11 compiler and Unix build tools.
 
 ```sh
-export BIN="$PWD/target/selfhost"
-sh selfhost/maintainer/current-sources.sh "$CLONES" "$WORK/ports" --ports --local-locale
+export BIN="$PWD/target/toolchain"
+sh toolchain/maintainer/current-sources.sh "$CLONES" "$WORK/ports" --ports --local-locale
 sh libraries/standalone/kit.sh "$WORK/ports" "$WORK/out"
 "$WORK/out/verify-libraries" "$WORK/out/makoto-libraries"
 ```

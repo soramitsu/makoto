@@ -22,7 +22,7 @@ def _driver():
     work = tempfile.TemporaryDirectory(prefix="makoto-driver-")
     atexit.register(work.cleanup)
     driver = Path(work.name) / "driver"
-    host = Path(__file__).resolve().with_name("selfhost.sh")
+    host = Path(__file__).resolve().with_name("toolchain.sh")
     subprocess.run(["sh", host, "--prepare", "snapshot", driver], check=True)
     return driver
 
@@ -82,7 +82,7 @@ def _checker(package, *, binary=None):
         return source / "target" / "debug" / (name + ".exe")
     output = Path(work.name) / name
     # These executables consume observations. They do not qualify releases.
-    subprocess.run(["sh", root / "selfhost.sh", "--ordinary", _driver(), source, output],
+    subprocess.run(["sh", root / "toolchain.sh", "--ordinary", _driver(), source, output],
                    check=True, stdout=subprocess.DEVNULL)
     return output
 
@@ -909,7 +909,7 @@ def binding_controls():
         staged_build = command[1:] == ["--package", stage, "build"]
     else:
         stage = exe.parent / "formal/native/windows/core_sources"
-        staged_build = command == ["sh", HERE / "selfhost.sh", "--ordinary", _driver(), stage, exe]
+        staged_build = command == ["sh", HERE / "toolchain.sh", "--ordinary", _driver(), stage, exe]
     library = stage.parents[1] / "core_tree"
     staging = [stage.parent.name, stage.name, staged_build,
                (stage / "../../core_tree").samefile(library), library != HERE / "core_tree"]

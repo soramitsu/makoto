@@ -166,7 +166,7 @@ fell from eight to seven.
 
 ## Search at equal budgets
 
-The [Makoto study](../selfhost/learn/induction/study.mkt)
+The [Makoto study](../toolchain/learn/induction/study.mkt)
 includes the [original twelve tasks](learn-ranking.md#equal-budget-search),
 three guarded byte functions, five 32-bit or 64-bit compositions and
 `xor_half`. It uses identical 64-row observations with counterexample
@@ -230,12 +230,12 @@ fit.
 
 ## Generated counterexamples on wide inputs
 
-The [wide stress test](../selfhost/learn/induction/wide.mkt)
+The [wide stress test](../toolchain/learn/induction/wide.mkt)
 hides effects from 64 training rows. It holds adaptive ranking fixed
 and runs each teacher on two widths (32 and 64) and four seeds. The
-driver evaluates a [checked graph](../selfhost/learn/induction/comparisons.mkt)
+driver evaluates a [checked graph](../toolchain/learn/induction/comparisons.mkt)
 for each teacher. It compares every training, probe and panel label with
-both the typed Makoto teacher and an [independent reference](../selfhost/learn/induction/pairs.mkt).
+both the typed Makoto teacher and an [independent reference](../toolchain/learn/induction/pairs.mkt).
 Only guided mode can inspect static comparison operands.
 The independent panel is never supplied to the learner. The
 original panel has 5,123 targeted pairs including equal values, neighbors,
@@ -354,7 +354,7 @@ previous outcomes, including 22/22 with adaptive ranking and auto.
 
 ## Black-box probes for opaque teachers
 
-The [Makoto benchmark](../selfhost/learn/induction/multiple.mkt)
+The [Makoto benchmark](../toolchain/learn/induction/multiple.mkt)
 runs ten configurations on the same 96 tasks. It retains the original 56
 and adds five families at two widths and four seeds, with independent
 random streams. The learner sees 64 training rows and a callback.
@@ -505,9 +505,9 @@ checks with comparison feedback.
 
 ### Multiple isolated exceptions
 
-The [Makoto driver](../selfhost/learn/induction/multiple.mkt) runs
+The [Makoto driver](../toolchain/learn/induction/multiple.mkt) runs
 `--multiple`, `--multiple --bit`, `--fresh` and `--parity-case`. It builds
-a [typed graph](../selfhost/learn/induction/comparisons.mkt) for each
+a [typed graph](../toolchain/learn/induction/comparisons.mkt) for each
 teacher and checks the word widths, guard operands and branch types.
 Guided search collects constants from comparisons in this graph.
 Full feedback records operand orderings only at comparisons reached
@@ -605,7 +605,7 @@ proof obligations open on 12. Reproduce this comparison with
 `adaptive.py --multiple --controls --trials 1 --probe-trials 1`, selecting
 the `multi_wide`, `shared` and `mixed` families from its report.
 
-The [paired-teacher audit](../selfhost/learn/induction/labels.mkt)
+The [paired-teacher audit](../toolchain/learn/induction/labels.mkt)
 holds every exceptional input fixed and permutes which output bits flip
 there. It preserves the boundary answer in the mixed family. Each side
 gets its own fresh fit with the same 64 training inputs, an empty
@@ -613,7 +613,7 @@ vocabulary and a scalar callback. The audit compares the full ordered
 sequence of inputs and answers, search counters and emitted expressions.
 It separately spends any unused calls on distinct blind probes, without
 changing the expression. Scoring uses the original panel after both runs.
-The [Makoto teachers](../selfhost/learn/induction/pairs.mkt) use separate
+The [Makoto teachers](../toolchain/learn/induction/pairs.mkt) use separate
 `u32` and `u64` functions. A coordinate lookup checks their answers on
 every request and every panel row.
 
@@ -715,7 +715,7 @@ and counters matched. The compiler builds include unrelated standard
 library changes. The Rust comparison used the same driver and teacher
 dependencies with both versions of the learner.
 
-The [self-hosted reports](../selfhost/learn/induction/wide.txt) reproduce
+The [self-hosted reports](../toolchain/learn/induction/wide.txt) reproduce
 all four updated call totals. Enabling `--bit` leaves the 960 original
 rows unchanged and adds 96 passing parity rows. The current schedule
 uses 186,755 calls and 100,019 bits. Replaying the earlier schedule
@@ -913,8 +913,8 @@ search.
 | Full orderings | 512/512 | 1,664/1,664 | 584,046 |
 | Guided | 512/512 | 1,664/1,664 | 483,968 |
 
-The [current results](../selfhost/learn/induction/multiple.txt) include
-the later refinements to the [one-bit sweep](../selfhost/learn/induction/bit_sweep.mkt).
+The [current results](../toolchain/learn/induction/multiple.txt) include
+the later refinements to the [one-bit sweep](../toolchain/learn/induction/bit_sweep.mkt).
 On the same 512 teachers it used 509,485 calls and 149,201 bits. Full
 feedback reproduced the 584,046 calls above. Both policies passed all
 2,643,456 checks. The current parity replay of seed 2049 used 1,173 calls
@@ -4509,7 +4509,7 @@ measure agreement on the tested inputs.
 ### Recovering eleven hidden pairs
 
 <<<<<<< HEAD
-The [Makoto study](../selfhost/learn/induction/multiple.mkt) replays the
+The [Makoto study](../toolchain/learn/induction/multiple.mkt) replays the
 archived teachers with the current search schedule. It advances each
 coordinate stream across both widths before selecting a focused panel.
 The eleven teachers missed by build `8081edca` now pass in both modes.
@@ -4524,7 +4524,7 @@ parity and 12,587 calls and 37,890 orderings for full feedback.
 Each of the three parity misses in `--nineteen-holdout` left two
 incorrect predictions. They occurred at 64-bit seeds 130023 and
 131079 and 32-bit seed 131024. All three used four isolated guards.
-The [per-suite results](../selfhost/learn/induction/archive.txt)
+The [per-suite results](../toolchain/learn/induction/archive.txt)
 retain the failures. These checks measure agreement on the panels.
 They do not qualify source proofs or releases.
 
@@ -5729,23 +5729,23 @@ the artifact, Ofuda and lock byte for byte in a locked rebuild.
 ## Reproduce
 
 Run the induction studies from the repository root with a
-[bootstrapped seed](../selfhost/README.md#start-without-rust).
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
-sh selfhost/learn/induction/check.sh target/selfhost/makoto-seed > search.csv
-sh selfhost/learn/induction/labels-check.sh target/selfhost/makoto-seed > labels.csv
-sh selfhost/learn/induction/multiple-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed > search.csv
+sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed > labels.csv
+sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed
 ```
 
 The last check includes five representative sweeps. To check all 71
 sweeps and compare the 111 focused replays with their parent panels,
 append `--archive` after the seed path. The full check runs four
-independent processes. See the [expected counts and CSV checksums](../selfhost/learn/induction/archive.txt).
+independent processes. See the [expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
 
 For individual reports, choose an unused output path for the executable.
 
 ```sh
-sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed counterexamples target/multiple-study
+sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed counterexamples target/multiple-study
 target/multiple-study > wide.csv
 target/multiple-study --bit > wide-bit.csv
 target/multiple-study --multiple > multiple.csv

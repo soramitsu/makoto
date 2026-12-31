@@ -95,7 +95,7 @@ The ordinary and sanitizer builds must each match the expected file.
 set -eu
 w=$(mktemp -d)
 d=examples/learn-earth-moon/bipyramid
-seed=${MAKOTO_SEED:-target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-target/toolchain/makoto-seed}
 "$seed" < "$d/main.mkt" > "$w/study.c"
 for mode in normal sanitized; do
     set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing
@@ -186,7 +186,7 @@ For a quick replay of the witness alone, from the repository root run
 set -eu
 w=$(mktemp -d)
 d=examples/learn-earth-moon/bipyramid
-"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$d/check.mkt" > "$w/check.c"
+"${MAKOTO_SEED:-target/toolchain/makoto-seed}" < "$d/check.mkt" > "$w/check.c"
 cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$w/check.c" -o "$w/check"
 "$w/check" < "$d/faces.txt"
 sed '$d' "$d/faces.txt" > "$w/short"

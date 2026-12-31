@@ -7,15 +7,15 @@ and fallback. Applications run ordinary Makoto code with no training step.
 
 ## Inspect the generated functions
 
-Run these commands from the repository root. The [Makoto learner](../../selfhost/learn/general/learn.sh)
-fits the channel conversion with the [self-hosted tools](../../selfhost/README.md)
+Run these commands from the repository root. The [Makoto learner](../../toolchain/learn/general/learn.sh)
+fits the channel conversion with the [self-hosted tools](../../toolchain/README.md)
 and a C11 compiler. The search index still needs the Rust package manager and its
 [native prerequisites](../../README.md#build-from-source).
 
 ```sh
-sh selfhost/bootstrap.sh --snapshot
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-sh selfhost/learn/general/learn.sh examples/learn \
+sh toolchain/learn/general/learn.sh examples/learn \
   --item tone::exact --as tone::preview --max-error 1 \
   --compare --out "$out/tone"
 

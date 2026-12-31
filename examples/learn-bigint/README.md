@@ -6,14 +6,14 @@ exact integer. Work on a copy, starting from the repository root.
 
 ## Evaluate the original with the self-hosted tools
 
-After [bootstrapping](../../selfhost/README.md#start-without-rust), run
-these commands from the repository root. The [evaluator](../../selfhost/learn/evaluate/README.md)
+After [bootstrapping](../../toolchain/README.md#start-without-rust), run
+these commands from the repository root. The [evaluator](../../toolchain/learn/evaluate/README.md)
 checks the locked library and uses its named constants directly.
 
 ```bash
-sh selfhost/learn/general/learn.sh examples/learn-bigint --evaluate \
+sh toolchain/learn/general/learn.sh examples/learn-bigint --evaluate \
     --item cost::calculate --input '["0","0"]'
-sh selfhost/learn/general/learn.sh examples/learn-bigint --evaluate \
+sh toolchain/learn/general/learn.sh examples/learn-bigint --evaluate \
     --item cost::distance --input '"1606938044258990275541962092341162602522202993782792835301393"'
 ```
 
