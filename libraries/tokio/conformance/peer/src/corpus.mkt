@@ -1,0 +1,324 @@
+// The name cases: known answers, random names and hosts, and certificates.
+use der::append;
+use der::duplicate_san;
+use der::overstate_abcd;
+use der::verdict;
+use der::E_BAD_REFERENCE;
+use der::E_CERT_MALFORMED;
+use der::E_NAME_MISMATCH;
+use der::E_NO_SAN;
+use der::E_SAN_DUPLICATE;
+use der::NAME_OK;
+use names::host_kind;
+use names::matches;
+use names::valid_dns_id;
+use random::Random;
+use random::random;
+use random::range;
+use random::text;
+use random::three_tenths;
+
+/// The operations of the harness.
+const MATCH: u8 = 1;
+const HOST: u8 = 2;
+const LEAF: u8 = 3;
+
+/// The records for the harness, and for each one a line with the answer and
+/// the source of the case.
+pub struct Corpus {
+    pub records: Vec<u8>,
+    pub answers: Vec<u8>,
+    pub count: u64,
+}
+
+fn signed(out: &mut Vec<u8>, n: i64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    if n < 0 { append(&mut text, b"-"); }
+    let size = if n < 0 { (0 - n) as u64 } else { n as u64 };
+    let done = std::bytes::append_decimal(&mut text, size);
+    assert done;
+    append(&mut out, &text);
+}
+
+fn hex(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let digits = b"0123456789abcdef";
+    for i in 0usize..data.len() {
+        let pair = [digits[(data[i] / 16) as usize], digits[(data[i] % 16) as usize]];
+        append(&mut out, &pair);
+    }
+}
+
+fn field(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    assert data.len() <= 16384;
+    let size = [(data.len() % 256) as u8, (data.len() / 256) as u8];
+    append(&mut out, &size);
+    append(&mut out, &data);
+}
+
+/// Add one record. The answer line ends in the first 80 bytes of the inputs.
+fn add(c: &mut Corpus, op: u8, a: &[u8], b: &[u8], want: i64, label: &[u8]) uses alloc {
+    let head = [op];
+    append(&mut c.records, &head);
+    field(&mut c.records, &a);
+    field(&mut c.records, &b);
+    signed(&mut c.answers, want);
+    append(&mut c.answers, b"\t");
+    append(&mut c.answers, &label);
+    append(&mut c.answers, b"\t");
+    let shown = if a.len() < 80 { a.len() } else { 80usize };
+    hex(&mut c.answers, &a[0..shown]);
+    append(&mut c.answers, b"\t");
+    hex(&mut c.answers, &b);
+    append(&mut c.answers, b"\n");
+    c.count += 1;
+}
+
+fn pair(c: &mut Corpus, p: &[u8], r: &[u8], want: bool, label: &[u8]) uses alloc {
+    let same = matches(&p, &r);
+    assert same == want;
+    add(&mut c, MATCH, &p, &r, if want { 1 } else { 0 }, &label);
+}
+
+fn name(word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if word.len() == 1 && word[0] == 45 { return Some(vec_new()); }
+    std::hex::decode(&word)
+}
+
+/// rustls-webpki's own table: lines of two names in hexadecimal, or `-` for
+/// the empty name, and the answer. Return the number of lines.
+pub fn table(c: &mut Corpus, rows: &[u8]) -> Option<u64> uses alloc {
+    let mut lines = 0u64;
+    let mut at = 0usize;
+    while at < rows.len()
+        decreases rows.len() - at
+    {
+        let one = std::bytes::find(&rows, b" ", at);
+        let two = std::bytes::find(&rows, b" ", one + 1);
+        if two + 2 >= rows.len() || rows[two + 2] != 10 { return None; }
+        let p = name(&rows[at..one])?;
+        let r = name(&rows[one + 1..two])?;
+        pair(&mut c, &p, &r, rows[two + 1] == 49, b"webpki table");
+        at = two + 3;
+        lines += 1;
+    }
+    Some(lines)
+}
+
+fn by_hand(c: &mut Corpus) uses alloc {
+    let label = b"hand";
+    pair(&mut c, b"f*.example.test", b"foo.example.test", false, &label);
+    pair(&mut c, b"*.example.test", b"a.example.test", true, &label);
+    pair(&mut c, b"*.example.test", b"a.b.example.test", false, &label);
+    pair(&mut c, b"*.example.test", b"example.test", false, &label);
+    pair(&mut c, b"localhost", b"LOCALHOST", true, &label);
+    pair(&mut c, b"localhost", b"localhost.", true, &label);
+    pair(&mut c, b"localhost.", b"localhost", false, &label);
+    let long = [97u8; 64];
+    let mut fits: Vec<u8> = vec_new();
+    append(&mut fits, &long[0..63]);
+    append(&mut fits, b".test");
+    pair(&mut c, &fits, &fits, true, &label);
+    let mut over: Vec<u8> = vec_new();
+    append(&mut over, &long);
+    append(&mut over, b".test");
+    pair(&mut c, &over, &over, false, &label);
+    pair(&mut c, b"*.a.b", b".a.b", false, &label);
+    pair(&mut c, b"*.a.b", b"*.a.b", false, &label);
+    pair(&mut c, b"127.0.0.1", b"127.0.0.1", false, &label);
+    pair(&mut c, b"a-.b", b"a-.b", false, &label);
+    pair(&mut c, b"-a.b", b"-a.b", false, &label);
+    pair(&mut c, b"a_b.c", b"A_B.C", true, &label);
+    pair(&mut c, b"*.*.a.b", b"x.y.a.b", false, &label);
+}
+
+fn random_names(c: &mut Corpus, r: &mut Random, count: usize) uses alloc {
+    for i in 0usize..count {
+        let mut presented: Vec<u8> = vec_new();
+        let n = range(&mut r, 0, 11);
+        text(&mut r, &mut presented, b"aAbz09-_.*:x", n);
+        let mut reference: Vec<u8> = vec_new();
+        let m = range(&mut r, 0, 11);
+        text(&mut r, &mut reference, b"aAbz09-_.*:x", m);
+        let derived = three_tenths(&mut r);
+        if derived {
+            // The presented name with every star replaced by one letter,
+            // one to three times.
+            let letters = b"abc";
+            let k = range(&mut r, 0, 3);
+            let times = range(&mut r, 1, 4);
+            let run = [letters[k]; 3];
+            let mut filled: Vec<u8> = vec_new();
+            for j in 0usize..presented.len() {
+                if presented[j] == 42 { append(&mut filled, &run[0..times]); }
+                else { append(&mut filled, &presented[j..j + 1]); }
+            }
+            random_pair(&mut c, &presented, &filled);
+        } else {
+            random_pair(&mut c, &presented, &reference);
+        }
+    }
+}
+
+fn random_pair(c: &mut Corpus, p: &[u8], r: &[u8]) uses alloc {
+    let want = matches(&p, &r);
+    add(&mut c, MATCH, &p, &r, if want { 1 } else { 0 }, b"random");
+}
+
+fn host(c: &mut Corpus, h: &[u8], label: &[u8]) uses alloc {
+    let want = host_kind(&h);
+    add(&mut c, HOST, &h, b"", want, &label);
+}
+
+fn hosts(c: &mut Corpus) uses alloc {
+    // The names between spaces, after the empty name.
+    let words = b"localhost 127.0.0.1 0.0.0.0 255.255.255.255 256.0.0.1 01.2.3.4 1.2.3 1.2.3.4.5 127.1 ::1 :: ::: 1:: ::ffff:127.0.0.1 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:9 1:2:3:4:5:6:7:: 1:2:3:4:5:6:7::8 fe80::1%en0 [::1] 12345:: 1:2:3:4:5:6:1.2.3.4 1:2:3:4:5:6:7:1.2.3.4 ::1.2.3.4 ::01.2.3.4 a.b a..b localhost. LONG 1.2.3.a ABCD::EF abcde::1 :1 1: 1::2::3 ";
+    host(&mut c, b"", b"host table");
+    let long = [120u8; 254];
+    let mut at = 0usize;
+    while at < words.len()
+        decreases words.len() - at
+    {
+        let end = std::bytes::find(&words, b" ", at);
+        let is_long = std::bytes::equal(&words[at..end], b"LONG");
+        if is_long { host(&mut c, &long, b"host table"); }
+        else { host(&mut c, &words[at..end], b"host table"); }
+        at = end + 1;
+    }
+}
+
+fn random_hosts(c: &mut Corpus, r: &mut Random, count: usize) uses alloc {
+    let parts = [0u64, 1, 9, 10, 99, 100, 199, 255, 256, 999];
+    for i in 0usize..count {
+        let mut h: Vec<u8> = vec_new();
+        let n = range(&mut r, 0, 21);
+        text(&mut r, &mut h, b"0123456789.:abcdefABCDEFgx%", n);
+        let dotted = three_tenths(&mut r);
+        if dotted {
+            let mut quad: Vec<u8> = vec_new();
+            let m = range(&mut r, 3, 6);
+            for j in 0usize..m {
+                if j > 0 { append(&mut quad, b"."); }
+                let k = range(&mut r, 0, 10);
+                let done = std::bytes::append_decimal(&mut quad, parts[k]);
+                assert done;
+            }
+            host(&mut c, &quad, b"host random");
+        } else {
+            host(&mut c, &h, b"host random");
+        }
+    }
+}
+
+pub fn without_certificates(c: &mut Corpus, r: &mut Random, count: usize) uses alloc {
+    by_hand(&mut c);
+    random_names(&mut c, &mut r, count);
+    hosts(&mut c);
+    random_hosts(&mut c, &mut r, count);
+}
+
+/// The names that every certificate is asked for, each ended by a space. The
+/// one before the last three words is empty.
+const REFERENCES: usize = 19;
+fn reference(k: usize) -> Vec<u8> uses alloc {
+    let words = b"localhost LOCALHOST foo.example.test a.example.test a.b.example.test www.example.test mail.example.test crit.example.test uri.example.test _srv.example.test x.test example.test example.test. host7.example.test last.example.test 127.0.0.1  abcd localhost. ";
+    let mut at = 0usize;
+    for i in 0usize..k { at = std::bytes::find(&words, b" ", at) + 1; }
+    let end = std::bytes::find(&words, b" ", at);
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &words[at..end]);
+    return out;
+}
+
+/// The answer from the names that openssl read out of the certificate, one
+/// on each line. Without the extension `listed` is false.
+fn from_openssl(listed: bool, dns: &[u8], reference: &[u8]) -> i64 {
+    let valid = valid_dns_id(&reference, false);
+    if !valid { return E_BAD_REFERENCE; }
+    if !listed { return E_NO_SAN; }
+    let mut at = 0usize;
+    while at < dns.len()
+        decreases dns.len() - at
+    {
+        let end = std::bytes::find(&dns, b"\n", at);
+        let found = matches(&dns[at..end], &reference);
+        if found { return NAME_OK; }
+        at = end + 1;
+    }
+    E_NAME_MISMATCH
+}
+
+/// The cases for one certificate.
+pub fn certificate(c: &mut Corpus, r: &mut Random, count: usize, label: &[u8], der: &[u8], listed: bool, dns: &[u8]) uses alloc {
+    let mut source: Vec<u8> = vec_new();
+    append(&mut source, b"openssl ");
+    append(&mut source, &label);
+    for k in 0usize..REFERENCES {
+        let asked = reference(k);
+        let want = from_openssl(listed, &dns, &asked);
+        // The reader must agree with openssl's own reading.
+        let read = verdict(&der, &asked, false);
+        assert read == want;
+        add(&mut c, LEAF, &der, &asked, want, &source);
+    }
+    if listed {
+        let twice = duplicate_san(&der);
+        let read = verdict(&twice, b"localhost", false);
+        assert read == E_SAN_DUPLICATE;
+        let mut doubled: Vec<u8> = vec_new();
+        append(&mut doubled, b"duplicate SAN ");
+        append(&mut doubled, &label);
+        add(&mut c, LEAF, &twice, b"localhost", read, &doubled);
+    }
+    let step = if der.len() < 128 { 1usize } else { der.len() / 64 };
+    let mut cut = 0usize;
+    while cut < der.len()
+        decreases der.len() - cut
+    {
+        let want = verdict(&der[0..cut], b"localhost", false);
+        add(&mut c, LEAF, &der[0..cut], b"localhost", want, b"truncated");
+        cut += step;
+    }
+    for i in 0usize..count / 50 {
+        let mut changed: Vec<u8> = vec_new();
+        append(&mut changed, &der);
+        let edits = range(&mut r, 1, 5);
+        for j in 0usize..edits {
+            // Python draws the new byte before the position.
+            let byte = range(&mut r, 0, 256);
+            let at = range(&mut r, 0, der.len());
+            changed[at] = byte as u8;
+        }
+        let k = range(&mut r, 0, REFERENCES);
+        let asked = reference(k);
+        let want = verdict(&changed, &asked, false);
+        add(&mut c, LEAF, &changed, &asked, want, b"mutated");
+    }
+}
+
+/// A malformed entry after or before the matching name. tls_names reads the
+/// whole list and refuses both. rustls-webpki stops at the first match, so it
+/// accepts the one after it.
+pub fn malformed_entry(c: &mut Corpus, der: &[u8], after: bool) uses alloc {
+    let bad = overstate_abcd(&der);
+    let whole = verdict(&bad, b"localhost", false);
+    assert whole == E_CERT_MALFORMED;
+    let first = verdict(&bad, b"localhost", true);
+    if after {
+        assert first == NAME_OK;
+        add(&mut c, LEAF, &bad, b"localhost", whole, b"decision-a malformed after match");
+    } else {
+        assert first == E_CERT_MALFORMED;
+        add(&mut c, LEAF, &bad, b"localhost", whole, b"decision-a malformed before match");
+    }
+}
+
+/// A reference with a final dot against the certificate for localhost.
+pub fn final_dot(c: &mut Corpus, der: &[u8]) uses alloc {
+    let want = verdict(&der, b"localhost.", false);
+    assert want == NAME_OK;
+    add(&mut c, LEAF, &der, b"localhost.", want, b"trailing-dot-b leaf_dns_verdict");
+}
+
+pub fn final_dot_host(c: &mut Corpus) uses alloc {
+    host(&mut c, b"localhost.", b"trailing-dot-b host_kind");
+}
