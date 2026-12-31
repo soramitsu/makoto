@@ -60,6 +60,7 @@ replay_plans() {
         float_plans
     ) || exit 1
 }
+# shellcheck disable=SC2034
 host_plans=replay_plans
 opt_evidence='' opt_gmp='' opt_out='' opt_temp='' opt_archive=''
 host_options 'evidence gmp out temp set' '' 'evidence gmp out set' "$@" ${names:+"--set=$names"}
@@ -504,9 +505,14 @@ case $1 in
         joint_set "$1" ;;
 esac
 measured=$(sha "$work/set.json")
+# The file is sorted. The printed rows keep the order of the runs.
+[ -e "$work/order" ] || listed 'keys_unsorted[]' "$work/set.json" >"$work/order"
+rows=$(jq -r --rawfile order "$work/order" '["calls","clears a set bit","bodies differ","nonzero operand",
+    "nonzero position","bit above one","position above 63","processes"] as $slots|
+    ($order|split("\n")[:-1]) as $names|if ($names|sort)!=keys then error("printed rows") else . end|
+    "{"+([$names[] as $name|"\($name|tojson): {"+(.[$name].update_fbits as $c|
+    [$slots[]|"\(tojson): \($c[.])"]|join(", "))+"}"]|join(", "))+"}"' "$work/set.json")
+[ -n "$rows" ] || proof_die 'missing rows'
 cp "$work/set.json" "$opt_out/$published"
-printf '%s %s ' "$1" "$measured"
-jq -r '["calls","clears a set bit","bodies differ","nonzero operand","nonzero position","bit above one",
-    "position above 63","processes"] as $slots|"{"+([to_entries[]|"\(.key|tojson): {"+
-    (.value.update_fbits as $c|[$slots[]|"\(tojson): \($c[.])"]|join(", "))+"}"]|join(", "))+"}"' "$work/set.json"
+printf '%s %s %s\n' "$1" "$measured" "$rows"
 finished=yes

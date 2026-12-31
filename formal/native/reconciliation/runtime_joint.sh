@@ -106,6 +106,7 @@ observe_suite() {
         coverage:$coverage[0]}' --arg inputs "$input_pin" --slurpfile coverage "$suite/coverage"
     variants "$trial" whole
     mv "$work/set.json" "$work/rows/$trial.json"
+    echo "$trial" >>"$work/order"
     calls=$(jq -e .calls "$work/counted.json")
     shown=$(spoken "$work/broken.json")
     echo "$trial $calls $shown"
@@ -302,6 +303,7 @@ retail_build() {
         --slurpfile broken "$work/broken.json" --slurpfile report "$issued/$retail-report.json" \
         '{($name):{result:$result[0],update_fbits:$counts[0],broken:$broken[0],inputs:$report[0].boot_sha256,cases:1,
             steps:$report[0].steps}}' >"$work/rows/$retail.json"
+    echo "$retail" >>"$work/order"
 }
 
 # retail_run BODY runs the image in $work/BODY. The two limits hold for the

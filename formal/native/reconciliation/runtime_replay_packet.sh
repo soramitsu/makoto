@@ -31,7 +31,7 @@ replay=$here/runtime_runs/replay.json
 evidence=$opt_evidence
 
 # The issued report predates the migration. Check present sources separately.
-readers=0aab0da2118ade4b86caeb9cb071d4e5b1181f3368deca14c6b3fde58f30f489
+readers=ba8cc25c69b3c8438bd672264c962b9fecfea163183d52304e7c6dacc73b413b
 take "$here/runtime_evidence/readers.json" "$work/readers.json" 1048576 "$readers"
 proof_call "$work/sources" runtime_evidence readers "$work/readers.json" "$here"
 

@@ -110,7 +110,6 @@ DRIVER
 runtimes=$tmp/bodies
 gmp=$tmp/gmp
 concrete_seconds=1
-cp "$tmp/bodies/$1.c" "$tmp/bodies/broken.c"
 staged() {
     folder=$work/links/trial
     mkdir -p "$folder"
@@ -157,6 +156,8 @@ states() { traces other; }
 statuses() { traces status; }
 crashes() { traces crash; }
 vanishes() { traces nowhere; }
+# BODY is the wrong body and RUN the function that runs it.
+cp "$tmp/bodies/$1.c" "$tmp/bodies/broken.c"
 wrong broken "$2"
 cat "$work/wrong.json"
 finished=yes
@@ -166,7 +167,7 @@ grep -q '^wrong() {' "$tmp/driver.sh"
 
 # The retail image: a program writes opening.bin, control.bin and nothing to
 # steps.log. BROKEN and CANDIDATE name the programs of the two runs.
-sed '/^wrong broken/,$d' "$tmp/driver.sh" >"$tmp/retail.sh"
+sed '/^# BODY is/,$d' "$tmp/driver.sh" >"$tmp/retail.sh"
 cat >>"$tmp/retail.sh" <<'DRIVER'
 issued=$work/issued
 mkdir "$issued" "$work/rows"
@@ -258,11 +259,11 @@ answers() {
         exit 1
     fi
 }
-# stops BODY RUN TEXT: no answer, and TEXT in the diagnostics.
+# stops BODY RUN TEXT [OTHER]: no answer, and TEXT or OTHER in the diagnostics.
 stops() {
     run "$1" "$2"
     if [ "$code" != 1 ] || [ -s "$tmp/out" ] || ! grep -Fq -e 'the broken body was not tested, status 1' "$tmp/err" ||
-        ! grep -Fq -e "$3" "$tmp/err"; then
+        ! grep -Fq -e "$3" -e "${4:-$3}" "$tmp/err"; then
         echo "$shell $1 $2: expected \"$3\", found status $code $(cat "$tmp/out" "$tmp/err")" >&2
         exit 1
     fi
@@ -332,7 +333,8 @@ for shell in $shells; do
     answers right true 'difference of a state' states
     answers right true 'conversion trial exit 3' statuses
     stops right crashes 'conversion trial exit -6'
-    stops right vanishes 'conversion trial exit 127'
+    # exec ends bash 3.2 with status 126 here and other shells with 127.
+    stops right vanishes 'conversion trial exit 126' 'conversion trial exit 127'
     retails clean clean false 'exit status 0, 0 of 3 streams differ'
     retails other clean true 'exit status 0, 1 of 3 streams differ'
     retails status clean true 'exit status 3, 0 of 3 streams differ'
