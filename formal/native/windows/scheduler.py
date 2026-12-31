@@ -14,7 +14,8 @@ import receipt
 import refine
 from core_binding import encoded, run_checker
 
-WINDOWS = Path(__file__).resolve().parents[3] / "crates/makoto-cgen/src/recipe/windows"
+ROOT = Path(__file__).resolve().parents[3]
+WINDOWS = ROOT / "crates/makoto-cgen/src/recipe/windows"
 
 
 def require(ok, message):
@@ -207,7 +208,7 @@ def check(clang, arch):
 
 
 def compile_object(clang, arch):
-    recipe = WINDOWS.with_suffix(".rs").read_bytes()
+    recipe = (ROOT / "toolchain/recipe/rc_windows.mkt").read_bytes()
     flags = json.loads(run_checker("windows/scheduler_cases", ["recipe"], [recipe], trailing=[arch]))
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
