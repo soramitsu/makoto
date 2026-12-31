@@ -45,54 +45,52 @@ cat "$sail" >"$dir/instrs64.sail"
 cd "$dir"
 bodies image
 model
-"$tools/image_fields" verify image >integrity.json
+reader integrity.json image_fields verify image
 edits=none
 if [ "$mutations" = yes ]; then edits=audit; fi
 sh "$here/handler.sh" "$z3" "$tools" image "$edits" >handler.json
+wrote handler.json
 
 # Every site of the six regions, for the module that Lean checks.
-"$tools/relocation" plan >plan.json
+reader plan.json relocation plan
 session runtime_observer decoded decoded.json image plan.json
 accepted decoded.json
-"$tools/relocation" table image decoded.json "$here/../relocation/RelocatedTable.lean.in" >RelocatedTable.lean
+reader RelocatedTable.lean relocation table image decoded.json "$here/../relocation/RelocatedTable.lean.in"
 
 # Sail decodes the twenty words of the counter. SLEIGH executes them.
 jq -c --slurpfile names "$here/../sail_masks/spellings.json" \
     '{scope: "counter", words: [.counter[] | .[1:3]], spellings: ($names[0] + {"525": "ldadd", "90": "blr"})}' \
     decoded.json >words.json
-"$tools/sail_masks" decode instrs64.sail words.json >sail.json
-"$tools/relocation" fields sail.json >masks.json
-"$tools/runtime_observer" words image plan.json >words
+reader sail.json sail_masks decode instrs64.sail words.json
+reader masks.json relocation fields sail.json
+reader words runtime_observer words image plan.json
 sleigh words pcode
 session runtime_observer extension extension.json image plan.json pcode
 jq -c '.graph[:1]' extension.json >graph.json
-"$tools/symbolic_circuit" expression sleigh graph.json >problem.cnf
-if [ -n "$cadical" ]; then
-    sh "$here/../path_evidence.sh" --problem problem.cnf --produce "$proof" \
-        --cadical "$cadical" --timeout 600 >receipt.json
-else
-    sh "$here/../path_evidence.sh" --problem problem.cnf --replay "$proof" >receipt.json
-fi
+reader problem.cnf symbolic_circuit expression sleigh graph.json
+certificate "$proof" 600
 echo '[true,[]]' >request.json
 addresses request.json layout-report.json
 if [ "$mutations" = yes ]; then
     jq -c .rejected extension.json >counter.json
-    "$tools/relocation" controls counter.json >rejected.json
+    reader rejected.json relocation controls counter.json
 else
     echo '{}' >rejected.json
 fi
-jq -c --arg image "$(digest image)" --arg sail "$(digest instrs64.sail)" --slurpfile model model.json \
+image=$(digest image)
+decoder=$(digest instrs64.sail)
+jq -c --arg image "$image" --arg sail "$decoder" --slurpfile model model.json \
     --slurpfile integrity integrity.json --slurpfile handler handler.json --slurpfile layout layout-report.json \
     --slurpfile masks masks.json --slurpfile receipt receipt.json --slurpfile rejected rejected.json \
     '{image_sha256: $image, verified_image: $integrity[0].image_sha256, handler: $handler[0],
       layout: $layout[0], sail: $sail, sla: $model[0].sla, first_masks: $masks[0], pending: .pending,
       costs: .costs, certificate: $receipt[0], rejected: $rejected[0]}' extension.json >observations.json
-"$tools/relocation" report image observations.json >result.json
+reader result.json relocation report image observations.json
 
 # The generated modules replace LinkedMachImage and RelocatedTable. The
 # handler reader checks the import order and the site table.
 mkdir "$output"
-"$tools/projection" image-source image >LinkedMachImage.lean
+reader LinkedMachImage.lean projection image-source image
 jq -r '["LinkedMach", "LinkedMachImage"] + (.prints | keys_unsorted) |
     reduce .[] as $name ([]; if index($name) then . else . + [$name] end) | .[]' plan.json >names
 : >modules
@@ -109,11 +107,13 @@ while read -r name; do
 done <names
 jq -cjs 'add' modules >sources
 jq -Rn '[inputs | [., true]]' names >inventory.json
-"$tools/handler_checks" inventory inventory.json "$@" >/dev/null
-"$tools/image_fields" source LinkedMachImage.lean image closure adapter batch >/dev/null
-"$tools/handler_checks" table image RelocatedTable.lean >/dev/null
+reader verdict handler_checks inventory inventory.json "$@"
+reader verdict image_fields source LinkedMachImage.lean image closure adapter batch
+reader verdict handler_checks table image RelocatedTable.lean
 jq -cj .prints plan.json >prints
 sh "$here/../projection/compile.sh" "$dir" "$output" "$lean" "$tools/projection" "$tools/lean_schedule" >compiled.json
+wrote compiled.json
+wrote version
 jq -S --rawfile version version --slurpfile modules compiled.json \
     '. + {lean: ($version | rtrimstr("\n")), modules: $modules[0]}' result.json
 finished=yes

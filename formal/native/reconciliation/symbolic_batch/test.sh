@@ -32,7 +32,8 @@ jq -c '.selectors[]' report.json >selectors
 test -s selectors
 while read -r row; do
     printf '%s\n' "$row" >selector.json
-    "$tools/symbolic_circuit" selector base selector.json >/dev/null
+    "$tools/symbolic_circuit" selector base selector.json >selected
+    test -s selected
 done <selectors
 
 # An edit without a counterexample stops the audit with its reason.

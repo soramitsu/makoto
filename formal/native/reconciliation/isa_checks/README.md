@@ -9,6 +9,12 @@ It also checks that the programs below refuse a file that is not the
 linked image, another SLEIGH model and a list of edited words that does
 not have 13 different places.
 
+[`silent.sh`](silent.sh) needs no solver and no driver. It runs the shell
+programs below, `engine.sh` and `tools.sh` with stand-ins for every
+program that they start. Then it silences one call at a time. A program
+that ends with 0 and prints nothing must stop the script without a
+report. Run it after a change to one of them. It takes a few minutes.
+
 The shell programs here answer the requests again with the native readers
 and the Z3 command line. They replace `isa_crosscheck.py`,
 `isa_crosscheck_paths.py`, `isa_sleigh.py` and the commands of

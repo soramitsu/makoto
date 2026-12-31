@@ -46,28 +46,25 @@ cd "$dir"
 
 # path_schedule chooses the paths from the destinations and matches the
 # terms of the selector sum with the 256 pairs of neighbors.
-"$tools/symbolic_batch" edges batch >edges.json
-"$tools/path_schedule" plan edges.json >plan.json
+reader edges.json symbolic_batch edges batch
+reader plan.json path_schedule plan edges.json
 session symbolic_batch selector terms.json batch plan.json
-"$tools/path_schedule" pairs terms.json >order.json
+reader order.json path_schedule pairs terms.json
 session symbolic_batch replay graphs.json batch plan.json order.json
 jq -r '.[][2]' plan.json >labels
 : >receipts
 while read -r label; do
     jq -c --arg label "$label" '.[$label][:1]' graphs.json >graph.json
-    "$tools/symbolic_circuit" expression paths graph.json >problem.cnf
+    reader problem.cnf symbolic_circuit expression paths graph.json
     echo "Checking $label" >&2
-    if [ -n "$cadical" ]; then
-        sh "$here/../path_evidence.sh" --problem problem.cnf --produce "$proof/$label" \
-            --cadical "$cadical" --timeout "$timeout" >receipt.json
-    else
-        sh "$here/../path_evidence.sh" --problem problem.cnf --replay "$proof/$label" >receipt.json
-    fi
+    certificate "$proof/$label" "$timeout"
     jq -c --arg label "$label" '[$label] + .' receipt.json >>receipts
 done <labels
 jq -cs . receipts >receipts.json
-"$tools/path_schedule" report edges.json receipts.json >report.json
-xargs "$PATH_CONTROLS" inventory "$proof" <labels >/dev/null
-jq --arg image "$(digest image)" --arg batch "$(digest batch)" \
+reader report.json path_schedule report edges.json receipts.json
+inventory "$proof" labels
+image=$(digest image)
+batch=$(digest batch)
+jq --arg image "$image" --arg batch "$batch" \
     '. + {image_sha256: $image, batch_sha256: $batch}' report.json
 finished=yes

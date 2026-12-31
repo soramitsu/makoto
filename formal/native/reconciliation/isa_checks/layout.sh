@@ -22,8 +22,13 @@ cat "$3" >"$dir/image"
 cat "$4" >"$dir/safety.json"
 cd "$dir"
 bodies image
-for name in closure adapter batch; do "$tools/runtime_observer" operands "$name" "$name"; done >operands
-jq -c --arg image "$(digest image)" --slurpfile operands operands \
+: >operands
+for name in closure adapter batch; do
+    reader found runtime_observer operands "$name" "$name"
+    cat found >>operands
+done
+image=$(digest image)
+jq -c --arg image "$image" --slurpfile operands operands \
     '[., $image, ($operands | add)]' safety.json >request.json
 addresses request.json report.json
 jq . report.json

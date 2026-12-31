@@ -21,10 +21,10 @@ trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 if [ "$#" -gt 2 ]; then cat "$3" >"$dir/image"; fi
 cd "$dir"
-if [ "$#" -gt 2 ]; then bodies image; else "$tools/handler_checks" fixture >image; fi
-"$tools/handler_checks" steps >steps.json
-"$tools/handler_checks" requests audit >audit.json
-"$tools/handler_checks" requests stack >stack.json
+if [ "$#" -gt 2 ]; then bodies image; else reader image handler_checks fixture; fi
+reader steps.json handler_checks steps
+reader audit.json handler_checks requests audit
+reader stack.json handler_checks requests stack
 case $suite in
     none) echo '[]' >audit.json; echo '[]' >stack.json ;;
     audit) echo '[]' >stack.json ;;
@@ -33,7 +33,7 @@ jq -cs add audit.json stack.json >edits.json
 session runtime_observer assertion observed.json image steps.json edits.json
 accepted observed.json
 jq -cj '.[0]' observed.json >trace.json
-"$tools/handler_checks" bind image trace.json >identity
+reader identity handler_checks bind image trace.json
 
 # An edit that changes the trace is refused by the native trace reader.
 jq -c '.[2][]' observed.json >answers
@@ -48,9 +48,9 @@ while IFS='	' read -r edit answer; do
             case $edit in
                 '["target",'*)
                     printf '%s' "$edit" | jq -c '.[1:]' >mask.json
-                    "$tools/runtime_observer" patch image mask.json >changed ;;
+                    reader changed runtime_observer patch image mask.json ;;
             esac
-            if "$tools/handler_checks" bind changed other.json >accepted 2>refusal; then echo null >>failures
+            if reader accepted handler_checks bind changed other.json 2>refusal; then echo null >>failures
             else jq -Rsc 'rtrimstr("\n")' refusal >>failures
             fi ;;
         *) printf '%s\n' "$answer" >>failures ;;
@@ -59,7 +59,7 @@ done <rows
 jq -cs --slurpfile seen observed.json --slurpfile audit audit.json \
     --arg suite "$suite" '($audit[0] | length) as $n | [$seen[0][1], .[:$n], .[$n:]] |
     .[:{none: 1, audit: 2, stack: 3}[$suite]]' failures >results.json
-"$tools/handler_checks" report image trace.json results.json >report.json
+reader report.json handler_checks report image trace.json results.json
 # The Python command put a space after each separator. No string has one.
 jq -Sc . report.json >sorted.json
 sed 's/,/, /g; s/:/: /g' sorted.json

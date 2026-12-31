@@ -21,16 +21,17 @@ cat "$3" >"$dir/image"
 cd "$dir"
 bodies image
 : >edits.json
-if [ "$#" = 4 ]; then "$tools/isa_checks" access-edits batch adapter closure >edits.json; fi
+if [ "$#" = 4 ]; then reader edits.json isa_checks access-edits batch adapter closure; fi
 spans
-"$tools/isa_checks" span-result spans.json >names.json
+reader names.json isa_checks span-result spans.json
 session access_observer access observed.json batch adapter closure edits.json
 # A refusal takes the place of a report.
 jq -r '.[:2][] | strings' observed.json >refused
 if [ -s refused ]; then cat refused >&2; exit 1; fi
 solver_version
-jq -c --arg image "$(digest image)" --arg z3 "$version" --slurpfile spans spans.json \
+image=$(digest image)
+jq -c --arg image "$image" --arg z3 "$version" --slurpfile spans spans.json \
     '[$image, $z3, $spans[0]] + .' observed.json >answers.json
-"$tools/isa_checks" access-report batch answers.json >report.json
+reader report.json isa_checks access-report batch answers.json
 jq . report.json
 finished=yes

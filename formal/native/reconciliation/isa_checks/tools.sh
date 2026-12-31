@@ -30,4 +30,6 @@ for name in "$@"; do
             sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
                 "$here/$name" "$tools/$name" >&2 ;;
     esac
+    # A compiler that ends with 0 and writes nothing did not build it.
+    if [ ! -x "$tools/$name" ]; then echo "no program $name" >&2; exit 1; fi
 done
