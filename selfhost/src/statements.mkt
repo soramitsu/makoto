@@ -11,6 +11,7 @@ use emit::atomic_item;
 use symbols::slot_option;
 use symbols::record_field_in;
 use symbols::scalar_record;
+use symbols::scalar_word;
 use symbols::atomic_state;
 use symbols::same_module;
 use symbols::byte_record;
@@ -1125,6 +1126,81 @@ fn unpack_gate(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, t
     return true;
 }
 
+fn field_count(catalog: &[u64], s: &[u8], kind: usize) -> usize {
+    if kind < 100 { return 65536; }
+    let mut p = next(&s, next(&s, kind - 100));
+    let mut count = 0usize;
+    while p < s.len() && !at(&s, p, b"}")
+        decreases s.len() - p
+    {
+        let prior = p;
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        p = after_type_in(&catalog, &s, param_annotation(&s, p));
+        if at(&s, p, b",") { p = next(&s, p); }
+        if p <= prior || count >= 65535 { return 65536; }
+        count += 1;
+    }
+    return count;
+}
+
+// Bind every scalar field of a plain record. Check the whole pattern
+// before the source is evaluated. A call runs exactly once and lends its
+// arguments shared, as for a pair. A local must be Copy, since the source
+// name stays readable afterwards.
+fn unpack_record(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, kind: usize) -> bool uses io {
+    let first = next(&s, next(&s, next(&s, p)));
+    let mut item = first;
+    let mut count = 0usize;
+    while item < stop && !at(&s, item, b"}")
+        decreases stop - item
+    {
+        if !ident(&s, item) || at(&s, item, b"_") || lookup_in(&catalog, &s, owner, p, item) < s.len() { return false; }
+        let field = projection_field_in(&catalog, &s, kind, item);
+        if field >= s.len() || scalar_word(&s, param_annotation(&s, field)) == 0 { return false; }
+        let mut prior = first;
+        while prior < item
+            decreases item - prior
+        {
+            if same_token(&s, prior, item) { return false; }
+            let step = next(&s, prior);
+            if step <= prior { return false; }
+            prior = step;
+        }
+        let mut after = next(&s, item);
+        if at(&s, after, b",") { after = next(&s, after); }
+        else if !at(&s, after, b"}") { return false; }
+        if after <= item || count >= 65535 { return false; }
+        item = after;
+        count += 1;
+    }
+    let eq = next(&s, item);
+    let value = next(&s, eq);
+    let open = next(&s, value);
+    if !at(&s, item, b"}") || !at(&s, eq, b"=") || !ident(&s, value) || count != field_count(&catalog, &s, kind) { return false; }
+    let call = at(&s, open, b"(");
+    if call {
+        let close = closing(&s, open);
+        if next(&s, close) != stop || !shared_call(&s, open, close)
+            || expr(&catalog, &s, owner, value, stop, kind, 128) != kind { return false; }
+    } else if open != stop || owned_record_in(&catalog, &s, kind) || local_type(&catalog, &s, owner, value) != kind { return false; }
+    item = first;
+    while item < stop && !at(&s, item, b"}")
+        decreases stop - item
+    {
+        emit_type(scalar_word(&s, param_annotation(&s, projection_field_in(&catalog, &s, kind, item))));
+        variable(&s, item);
+        print_str("=");
+        if call { temp(value, stop); } else { variable(&s, value); }
+        emit_projection(&s, item, false);
+        print_str(";\n");
+        let mut after = next(&s, item);
+        if at(&s, after, b",") { after = next(&s, after); }
+        if after <= item { return false; }
+        item = after;
+    }
+    return true;
+}
+
 fn unpack_owner(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize) -> bool uses io {
     let name = next(&s, p);
     let open = next(&s, name);
@@ -2193,7 +2269,11 @@ fn declaration(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize) -
     }
     let mut name: usize = next(&s, p);
     if at(&s, name, b"(") { return unpack_pair(&catalog, &s, owner, p, stop); }
-    if at(&s, next(&s, name), b"{") { return unpack_owner(&catalog, &s, owner, p, stop); }
+    if at(&s, next(&s, name), b"{") {
+        let kind = type_code_in(&catalog, &s, name);
+        if scalar_record(&s, kind) && !linear_in(&catalog, &s, kind) { return unpack_record(&catalog, &s, owner, p, stop, kind); }
+        return unpack_owner(&catalog, &s, owner, p, stop);
+    }
     if at(&s, name, b"_") {
         // Evaluate once, including checked calls and mutations. Restrict
         // discards to scalars and fallible unit calls with no owner.

@@ -1588,16 +1588,18 @@ fn indexed_element(s: &[u8], first: usize, limit: usize, name: usize, source: us
     return unify(3, want);
 }
 
-fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize, want: usize,
-    start: usize, sep: usize, high: usize, bracket: usize, subloan: bool,
-    flags: bool, half: bool, narrow: bool, words: bool, positions: bool) -> usize uses io {
+// An omitted start is zero. It has an empty span, which no written
+// operand can share, so its temporary needs no other name.
+fn range_start(start: usize, sep: usize) uses io {
+    if start < sep { return; }
+    define(6, start, sep);
+    print_str("0;\n");
+}
+
+// Print the live storage behind a borrowed range. An omitted end is the
+// length of this same view, so the range check covers both spellings.
+fn range_view(s: &[u8], name: usize, source: usize, subloan: bool, flags: bool, half: bool, narrow: bool, words: bool) uses io {
     if subloan {
-        define(want, first, limit);
-        if want == 49 { print_str("mut16("); }
-        else if want == 21 { print_str("mut32("); }
-        else if want == 17 { print_str("mut_bytes("); }
-        else if want == 16777508 { print_str("mut_i64s("); }
-        else { print_str("mut_words("); }
         if source == 8 {
             print_str("(m_bytes){buf_");
             token(&s, name);
@@ -1610,33 +1612,55 @@ fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize,
             variable(&s, name);
             print_str(")");
         } else { variable(&s, name); }
+        return;
+    }
+    if source == 51 || source == 69 || source == 16777508 { print_str("I64S("); }
+    else if flags { print_str("FLAGS("); }
+    else if half { print_str("U16S("); }
+    else if narrow { print_str("U32S("); }
+    else if words { print_str("WORDS("); }
+    else {
+        byte_view(&s, name, source);
+        return;
+    }
+    variable(&s, name);
+    print_str(")");
+}
+
+fn slice_range(s: &[u8], first: usize, limit: usize, name: usize, source: usize, want: usize,
+    start: usize, sep: usize, high: usize, bracket: usize, subloan: bool,
+    flags: bool, half: bool, narrow: bool, words: bool, positions: bool) -> usize uses io {
+    if high == bracket {
+        define(6, high, bracket);
+        range_view(&s, name, source, subloan, flags, half, narrow, words);
+        print_str(".len;\n");
+    }
+    if subloan {
+        define(want, first, limit);
+        if want == 49 { print_str("mut16("); }
+        else if want == 21 { print_str("mut32("); }
+        else if want == 17 { print_str("mut_bytes("); }
+        else if want == 16777508 { print_str("mut_i64s("); }
+        else { print_str("mut_words("); }
     } else if source == 51 || source == 69 || source == 16777508 {
         define(69, first, limit);
-        print_str("i64_range(I64S(");
-        variable(&s, name);
-        print_str(")");
+        print_str("i64_range(");
     } else if flags {
         define(62, first, limit);
-        print_str("flag_range(FLAGS(");
-        variable(&s, name);
-        print_str(")");
+        print_str("flag_range(");
     } else if half || narrow {
         if (half && want != 48) || (narrow && want != 20) { return 0; }
         define(want, first, limit);
-        if half { print_str("range16(U16S("); } else { print_str("range32(U32S("); }
-        variable(&s, name);
-        print_str(")");
+        if half { print_str("range16("); } else { print_str("range32("); }
     } else if words {
         if (positions && want != 36) || (!positions && want != 11) { return 0; }
         define(want, first, limit);
-        print_str("words_range(WORDS(");
-        variable(&s, name);
-        print_str(")");
+        print_str("words_range(");
     } else {
         define(7, first, limit);
         print_str("range(");
-        byte_view(&s, name, source);
     }
+    range_view(&s, name, source, subloan, flags, half, narrow, words);
     print_str(",");
     temp(start, sep);
     print_str(",");
@@ -2906,6 +2930,12 @@ fn field_range(catalog: &[u64], s: &[u8], first: usize, limit: usize, name: usiz
         // lend the live elements, never the length or spare capacity.
         let access = next(&s, first);
         if !at(&s, first, b"&") { return 0; }
+        if next(&s, sep) == close {
+            define(6, close, close);
+            variable(&s, name);
+            emit_projection(&s, field, loan_target(source) != 0);
+            print_str(".len;\n");
+        }
         if at(&s, access, b"mut") {
             if next(&s, access) != name || kind != 15 || want != 17 { return 0; }
             define(want, first, limit);
@@ -2924,6 +2954,11 @@ fn field_range(catalog: &[u64], s: &[u8], first: usize, limit: usize, name: usiz
         temp(next(&s, sep), close);
         print_str(");\n");
         return want;
+    }
+    if next(&s, sep) == close {
+        define(6, close, close);
+        print_uint(array_len_in(&catalog, &s, ann));
+        print_str(";\n");
     }
     define(want, first, limit);
     if at(&s, next(&s, first), b"mut") {
@@ -6637,6 +6672,11 @@ fn record_access(s: &[u8], first: usize, limit: usize, name: usize, post: usize,
     }
     if sequence_item(want) != element || series_kind(want) >= 3 { return 0; }
     if exclusive != (series_kind(want) == 2) || (exclusive && series_kind(source) == 1) { return 0; }
+    if post < limit && high == end {
+        define(6, high, end);
+        collection(&s, name, source);
+        print_str("len;\n");
+    }
     if post < limit {
         print_str("check(");
         temp(start, sep);
@@ -6699,6 +6739,13 @@ fn slot_access(s: &[u8], first: usize, limit: usize, name: usize, post: usize, s
         if element == 5 {
             if (exclusive && want != 33) || (!exclusive && want != 11) { return 0; }
         } else if (exclusive && want != 37) || (!exclusive && want != 36) { return 0; }
+        if post < limit && high == end {
+            define(6, high, end);
+            print_str("slot_view(");
+            if source == 98 || source == 55 || source == 57 || source == 90 { print_str("*"); }
+            variable(&s, name);
+            print_str(").len;\n");
+        }
         define(want, first, limit);
         if post < limit {
             if exclusive { print_str("mut_words("); } else { print_str("words_range("); }
@@ -12428,8 +12475,9 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
                     let start: usize = next(&s, post);
                     let sep: usize = boundary(&s, start, close);
                     if sep >= close || !at(&s, sep, b"..") { return 0; }
-                    if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
-                    if type_expression(&catalog, &s, owner, next(&s, sep), close, 6, depth, binder) != 6 { return 0; }
+                    range_start(start, sep);
+                    if start < sep && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
+                    if next(&s, sep) < close && type_expression(&catalog, &s, owner, next(&s, sep), close, 6, depth, binder) != 6 { return 0; }
                     return field_range(&catalog, &s, first, limit, base, member, declared, source_type, want, post, sep, close);
                 }
             } else if at(&s, post, b"[") {
@@ -13385,12 +13433,14 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
             if dot != limit && (borrow || dot >= limit || !at(&s, dot, b".") || sequence_item(source) == 0) { return 0; }
             start = next(&s, post);
             sep = boundary(&s, start, end);
-            if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
+            let from_zero: bool = borrow && start == sep && at(&s, sep, b"..");
+            if from_zero { range_start(start, sep); }
+            if !from_zero && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) != 6 { return 0; }
             if borrow {
                 if sep == end { return record_reference(&s, first, limit, name, start, end, source, want, exclusive); }
                 if sep >= end || !at(&s, sep, b"..") { return 0; }
                 high = next(&s, sep);
-                if type_expression(&catalog, &s, owner, high, end, 6, depth, binder) != 6 { return 0; }
+                if high < end && type_expression(&catalog, &s, owner, high, end, 6, depth, binder) != 6 { return 0; }
             } else if sep != end { return 0; }
             if dot != limit {
                 let field = next(&s, dot);
@@ -13448,11 +13498,13 @@ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit:
         if bracket >= limit || next(&s, bracket) != limit { return 0; }
         let start = next(&s, post);
         let sep = boundary(&s, start, bracket);
-        if type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) == 0 { return 0; }
+        let from_zero: bool = borrow && start == sep && at(&s, sep, b"..");
+        if from_zero { range_start(start, sep); }
+        if !from_zero && type_expression(&catalog, &s, owner, start, sep, 6, depth, binder) == 0 { return 0; }
         if borrow {
             if !at(&s, sep, b"..") { return 0; }
             let high = next(&s, sep);
-            if type_expression(&catalog, &s, owner, high, bracket, 6, depth, binder) == 0 { return 0; }
+            if high < bracket && type_expression(&catalog, &s, owner, high, bracket, 6, depth, binder) == 0 { return 0; }
         }
     }
     return buffer_operation(&catalog, &s, owner, first, rest, limit, binder, want, borrow, name, source, post);

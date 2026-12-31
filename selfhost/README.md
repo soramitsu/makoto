@@ -637,6 +637,9 @@ exit. A failed runtime check exits with 101.
   value is legal. A reached observation of the wrong variant traps. The
   [subslice tests](extent-test.sh) permit a final `a.len()` endpoint
   on the same borrowed array while rejecting a second use in the call.
+  The [open range tests](open-range-test.sh) cover borrows that omit a
+  bound. A missing start is zero, a missing end is the length of the
+  same storage, and the usual bounds check still applies.
   The [numeric tests](number-test.sh) cover octal literals, separators,
   malformed digits and overflow. Expressions can infer `u128` for unsuffixed
   literals above `u64::MAX`. Array lengths still require `usize` values. The [wide tests](wide-test.sh) cover high-bit comparisons,
@@ -811,6 +814,11 @@ copyable nominal values, projections, optional results, and closed
 examples. Run `BIN=target/selfhost sh selfhost/maintainer/uint.sh` from
 the checkout to compile the locked `std/uint` package in both modes.
 It runs 73 checked examples and changes a proposed sum to test refusal.
+The [record unpacking tests](record-unpack-test.sh) bind every scalar
+field of a plain record from one direct call or one Copy local, for
+example `let Out { n, ok } = step(x);`. Renamed fields, `..`, nested
+patterns, exclusive arguments and fields that own storage remain outside
+this form.
 The [record index checks](record-index-test.sh) exercise aliases and
 name resolution across modules with identically named records.
 

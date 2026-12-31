@@ -14,6 +14,7 @@ use symbols::resource_member;
 use symbols::enum_loan;
 use symbols::enum_record;
 use symbols::linear_in;
+use symbols::scalar_record;
 use symbols::owned_record_in;
 use symbols::atomic_state;
 use symbols::sequence_item;
@@ -801,6 +802,24 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
     if at(&s, sep, b",") || at(&s, sep, b")") {
         let f = pair_source(&catalog, &s, decl);
         if f < s.len() { return binding_component(result_type_in(&catalog, &s, f), at(&s, sep, b",")); }
+    }
+    // The names of a plain record come from one direct call or from one
+    // Copy local. Every field is an inline scalar, so no binding retains
+    // or duplicates storage that belongs to the source.
+    let origin = record_value(&s, sep);
+    if origin < s.len() {
+        let mut plain = 0usize;
+        if at(&s, next(&s, origin), b"(") {
+            plain = result_type_in(&catalog, &s, find_fn(&catalog, &s, origin));
+        } else {
+            plain = infer(&catalog, &s, owner, lookup_in(&catalog, &s, owner, origin, origin), fuel - 1);
+            if owned_record_in(&catalog, &s, plain) { plain = 0; }
+        }
+        if scalar_record(&s, plain) && !linear_in(&catalog, &s, plain) {
+            let field = projection_field_in(&catalog, &s, plain, decl);
+            if field >= s.len() { return 0; }
+            return type_code_in(&catalog, &s, param_annotation(&s, field));
+        }
     }
     if record_binding(&s, sep) {
         let mut right = sep;
@@ -1648,6 +1667,29 @@ pub fn loans(s: &[u8], first: usize, close: usize) -> bool {
 // A tuple pattern ends in a parenthesis, a record in a closing brace.
 fn record_binding(s: &[u8], sep: usize) -> bool {
     return at(&s, sep, b"}") || at(&s, sep, b",") && at(&s, next(&s, next(&s, sep)), b"}");
+}
+
+// Find the initializer of `let Name { a, b } = value`, starting at the
+// token after any of its names. A match arm has no equals sign there.
+fn record_value(s: &[u8], sep: usize) -> usize {
+    let mut p = sep;
+    while p < s.len() && at(&s, p, b",")
+        decreases s.len() - p
+    {
+        let item = next(&s, p);
+        if item <= p { return s.len(); }
+        if at(&s, item, b"}") { p = item; }
+        else {
+            let after = next(&s, item);
+            if !ident(&s, item) || after <= p { return s.len(); }
+            p = after;
+        }
+    }
+    let eq = next(&s, p);
+    let value = next(&s, eq);
+    if !at(&s, p, b"}") || !at(&s, eq, b"=") || !ident(&s, value) { return s.len(); }
+    if !at(&s, next(&s, value), b"(") && !at(&s, next(&s, value), b";") { return s.len(); }
+    return value;
 }
 
 fn capture_separator(s: &[u8], sep: usize) -> bool {
