@@ -41,7 +41,7 @@ for file in "$tmp"/answers/*.requests; do
         fail "other answers for $name"; }
     programs=$((programs+1)); requests=$((requests+$(wc -l < "$file")))
 done
-[ "$programs $requests" = "470 10567" ] || fail "the archive has $programs programs and $requests requests"
+[ "$programs $requests" = "499 11135" ] || fail "the archive has $programs programs and $requests requests"
 
 # A request or an image that is not well-formed gets no answer at all.
 refuse() {
