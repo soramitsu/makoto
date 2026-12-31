@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# Bash keeps set -e in command substitutions only in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 finished=

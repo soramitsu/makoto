@@ -3,6 +3,8 @@
 # theorems. The native readers own the parsed trees, controls and reports.
 # This file selects inputs and launches Clang and Lean.
 set -efu
+# Bash keeps set -e in command substitutions only in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 # shellcheck source=formal/native/reconciliation/proof_host.sh
 . "$here/proof_host.sh"
@@ -65,15 +67,12 @@ if [ -n "$runtime" ]; then
 fi
 if [ -n "$trace" ]; then trace=$(step_folder "$(dirname "$trace")")/$(basename "$trace"); fi
 plan=$here/step_control/plan.json
-repair=$here/wrapper_repair/plan.json
-probes=$here/top_probes/abi.json
-step_pin "$repair" 14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33
-step_pin "$probes" 094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412
-step_control agreement "$probes" "$repair"
+step_inputs
 step_new "$output"
 
 # The packet of the first program: trees, bindings, spans and controls.
 step_control compare "$plan" "$arm/src" "$model" "$out" "$work/data"
+step_judged "$out/controls.json"
 for file in TopControl.lean TopPaths.lean TopRepair.lean TopDepth.lean top_depth.json \
             top_probe.h top_control.sh step_host.sh proof_host.sh; do
     cp "$here/$file" "$out/$file"
@@ -84,7 +83,11 @@ mkdir "$work/bad"
 printf 'wrong A64 callee' >"$work/bad/0.label"
 mv "$work/data/negative.lean" "$work/bad/0"
 negatives=1
-current=$model
+if [ -n "$runtime" ] && [ -z "$corrected" ]; then
+    # The probe is made from the bytes that were compared.
+    current=$work/data/model.c
+    step_pin "$model" "$(proof_value "$plan" /model)" "$current"
+fi
 if [ -n "$corrected" ]; then
     # Apply the two edits to a private copy and prove all fourteen trees.
     step_emission "$model" "$out/correction.patch" "$work/data/model.c"
@@ -128,16 +131,16 @@ if [ -n "$runtime" ]; then
         head -c 200 "$work/tmp/diagnostic" >&2
         exit 1
     fi
-    step_quote "$(step_digest "$out/native.txt")" >"$work/tmp/trace"
-    step_quote "$(step_digest "$probe/top_model.c")" >"$work/tmp/instrumented"
-    step_quote "$("$clang" --version | head -n 1)" >"$work/tmp/compiler"
+    step_sum "$work/tmp/trace" "$out/native.txt"
+    step_sum "$work/tmp/instrumented" "$probe/top_model.c"
+    step_compiler "$work/tmp/compiler"
     proof_json "$work/data/patches.json" /declarations >"$work/tmp/declarations"
     proof_archive count "$work/tmp/declarations" >"$work/tmp/callbacks"
     set -- callbacks "$work/tmp/callbacks" runtime "$work/runtime.json" \
         model_with_callbacks "$work/tmp/instrumented" trace "$work/tmp/trace" compiler "$work/tmp/compiler"
 elif [ -n "$trace" ]; then
     cp "$trace" "$out/native.txt"
-    step_quote "$(step_digest "$out/native.txt")" >"$work/tmp/trace"
+    step_sum "$work/tmp/trace" "$out/native.txt"
     step_quote 'read supplied observations only' >"$work/tmp/mode"
     set -- trace "$work/tmp/trace" mode "$work/tmp/mode"
 fi

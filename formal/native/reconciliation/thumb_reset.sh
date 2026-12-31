@@ -4,6 +4,8 @@
 # readers own every parsed value and report. This file launches Clang,
 # the machines and Lean.
 set -efu
+# Bash keeps set -e in command substitutions only in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 # shellcheck source=formal/native/reconciliation/proof_host.sh
 . "$here/proof_host.sh"
@@ -61,13 +63,13 @@ data=$work/data
 plan=$here/thumb_trials/plan.json
 reset=$here/step_control/reset.json
 model=$(step_folder "$(dirname "$model")")/$(basename "$model")
-step_pin "$plan" 6351a12087a3f337139a274ce4818c7c55c09fb9890934d1adc431f02a39830b
-step_pin "$here/top_probes/abi.json" 094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412
-step_pin "$here/wrapper_repair/plan.json" 14e6b953c59fccb835bb9c4074e69bd496c217a88583c8a642857d08ca5b6c33
+step_inputs
+step_trials
 if [ -n "$runtime" ]; then
     runtime=$(step_folder "$runtime")
     gmp=$(step_folder "$gmp")
     clang=$(step_folder "$(dirname "$clang")")/$(basename "$clang")
+    step_timer
 fi
 
 # observe MACHINE OUTPUT runs every case of the plan in a fresh process.
@@ -82,7 +84,7 @@ observe() {
         status=0
         # The arguments are decimal numbers.
         # shellcheck disable=SC2086
-        "$machine" $args </dev/null >"$streams/$n" 2>"$streams.log" || status=$?
+        step_limited "$machine" $args </dev/null >"$streams/$n" 2>"$streams.log" || status=$?
         [ "$status" = 0 ] || proof_die "reset machine status $status for $args"
         if [ -s "$streams.log" ]; then
             printf 'unexpected diagnostic ' >&2
@@ -120,7 +122,8 @@ if [ -n "$object" ]; then
     probe=$data/probe
     mkdir "$probe"
     step_runtime "$runtime" "$probe"
-    step_control abi "$model" >"$probe/thumb_abi.h"
+    cp "$model" "$data/model.c"
+    step_control abi "$data/model.c" >"$probe/thumb_abi.h"
     cp "$here/thumb_machine.c" "$probe/"
     cp "$object" "$probe/model.o"
     # shellcheck disable=SC2086
@@ -128,8 +131,10 @@ if [ -n "$object" ]; then
         -L "$gmp/lib" -lgmp -lz -o machine)
     observe "$probe/machine" "$data/observations.json"
     cp "$data/observations.json" "$out/observations.json"
-    step_list "$(step_digest "$model")" "$(step_digest "$probe/model.o")" \
-        "$(step_digest "$out/observations.json")" >"$data/hashes"
+    step_sum "$data/hash1" "$data/model.c"
+    step_sum "$data/hash2" "$probe/model.o"
+    step_sum "$data/hash3" "$out/observations.json"
+    proof_archive array "$data/hash1" "$data/hash2" "$data/hash3" >"$data/hashes"
     step_read "$data/profile" thumb_trials profile "$plan" "$data/hashes"
     step_control pretty "$data/profile" >"$out/report.json"
     step_control spaced "$data/profile" | tr '"' "'"
@@ -166,7 +171,7 @@ if [ -z "$collection" ]; then
         step_match "$folder/observations" "$(proof_value "$plan" "/profiles/$1")" "wrong input $1.json"
         cp "$folder/observations" "$out/$1.json"
         printf '%s %s complete reset trials\n' "$1" "$(proof_archive count "$out/$1.json")"
-        step_quote_at "$folder/digest" "$(step_digest "$folder/armv9.o")"
+        step_sum "$folder/digest" "$folder/armv9.o"
     }
     if [ "$jobs" = 2 ]; then
         (build original) & first=$!
@@ -183,7 +188,7 @@ if [ -z "$collection" ]; then
         extended "$data/build-extended/digest" >"$data/objects"
     proof_json "$reset" /models >"$data/models"
     for key in cases fields profiles; do proof_json "$plan" "/$key" >"$data/$key"; done
-    step_quote "$("$clang" --version | head -n 1)" >"$data/compiler"
+    step_compiler "$data/compiler"
     proof_archive object model "$data/models" objects "$data/objects" runtime "$work/runtime.json" \
         observations "$data/profiles" compiler "$data/compiler" cases "$data/cases" \
         fields "$data/fields" >"$data/collected"
@@ -200,12 +205,16 @@ step_new "$output"
 proof_json "$reset" /models >"$data/models"
 proof_json "$here/top_probes/abi.json" /runtime >"$data/runtime"
 proof_archive object model "$data/models" runtime "$data/runtime" >"$data/config"
-step_read "$data/manifest" thumb_width manifest "$plan" "$data/config" "$collection/collection.json"
+cp "$collection/collection.json" "$data/collection.json"
+step_read "$data/manifest" thumb_width manifest "$plan" "$data/config" "$data/collection.json"
 step_control pinned "$collection" "$data/manifest"
+proof_json "$reset" /sources >"$data/sources"
+[ "$(proof_archive count "$data/sources")" = 7 ] || proof_die 'Sail source inventory'
+mkdir "$data/arm"
 set --
 for name in fetch.sail v8_base.sail instrs32.sail elfmain.sail prelude.sail impdefs.sail reset.sail; do
-    step_pin "$arm/src/$name" "$(proof_value "$reset" "/sources/$name")"
-    set -- "$@" "$arm/src/$name"
+    step_pin "$arm/src/$name" "$(proof_value "$reset" "/sources/$name")" "$data/arm/$name"
+    set -- "$@" "$data/arm/$name"
 done
 step_read "$data/uses" thumb_width sail "$@"
 versions
@@ -226,12 +235,12 @@ for name in original wrapper extended; do
     step_control split "$data/$name.rest" "$data/$name.a64" "$data/$name.pc"
     step_read "$data/$name.choices" thumb_width choices "$data/$name.c" "$data/$name.a32" \
         "$data/$name.a64" "$data/$name.pc"
-    step_pin "$collection/$name.json" "$(proof_value "$plan" "/profiles/$name")"
+    step_pin "$collection/$name.json" "$(proof_value "$plan" "/profiles/$name")" "$data/$name.json"
     set -- "$@" "$name" "$data/$name.choices"
 done
 proof_archive object "$@" >"$data/choices"
-proof_archive object original "$collection/original.json" wrapper "$collection/wrapper.json" \
-    extended "$collection/extended.json" >"$data/traces"
+proof_archive object original "$data/original.json" wrapper "$data/wrapper.json" \
+    extended "$data/extended.json" >"$data/traces"
 step_read "$data/inputs" thumb_width emit "$plan" "$data/choices" "$data/traces"
 proof_json "$data/inputs" /differences >"$data/differences"
 step_control pretty "$data/differences" >"$out/differences.json"
@@ -257,8 +266,7 @@ for file in thumb_reset.sh thumb_machine.c step_host.sh proof_host.sh; do cp "$h
 step_quote "$version" >"$data/version"
 for key in edits distinct summary; do proof_json "$data/inputs" "/$key" >"$data/$key"; done
 proof_archive object lean "$data/version" axioms "$data/ledger" false_observations "$data/edits" >"$data/proof"
-step_quote "$(step_digest "$collection/collection.json")" >"$data/collected"
-proof_json "$reset" /sources >"$data/sources"
+step_sum "$data/collected" "$data/collection.json"
 proof_json "$plan" /profiles >"$data/profiles"
 proof_archive object collection "$data/collected" model "$data/models" sources "$data/sources" \
     choices "$data/choices" source_width_uses "$data/uses" trace "$data/profiles" \

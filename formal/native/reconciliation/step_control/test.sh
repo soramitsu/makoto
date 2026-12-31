@@ -2,6 +2,8 @@
 # Compare every reader with the values recorded by the prior readers.
 # Usage: test.sh [EXECUTABLE]
 set -eu
+# Bash keeps set -e in command substitutions only in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 finished=
