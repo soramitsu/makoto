@@ -1,5 +1,5 @@
 // Conformance driver for the ciborium package. Reads records from standard input and
-// prints one line per record (compare.py builds the records and checks the lines).
+// prints one line per record. The program in reference/ writes the records and the lines.
 //
 // Record: mode, max_depth, max_items (two bytes big-endian), length (two bytes
 // big-endian), then that many bytes of CBOR.
@@ -8,9 +8,9 @@
 //   mode bit 2  also re-encode the item with the encoder and print it in hex
 //   mode bit 3  also look the map up: text key "authData" and integer keys 1, 3, -1, -2
 //
-// Line: `err <reason>`, or `ok <end> <value>` with the value in reference.py's `dump`
-// format, read back through `cbor::child`, followed by ` <hex>` (bit 2) and by
-// ` <lookup>` for each looked-up key (bit 3): `-` when absent, else the value's start.
+// Line: `err <reason>`, or `ok <end> <value>` with the value read back through
+// `cbor::child`, followed by ` <hex>` (bit 2) and by ` <lookup>` for each looked-up key
+// (bit 3): `-` when absent, else the value's start.
 
 use cbor::item;
 use cbor::exact;
@@ -90,11 +90,11 @@ fn print_hex(data: &[u8], start: usize, end: usize) -> bool
     true
 }
 
-// The value of `it` in reference.py's dump format; containers are read with `child`.
-fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
+// The value of `it` as `u7`, `n0`, `b<hex>`, `t<hex>`, `F`, `T`, `N`, `[a,b]` or `{k:v}`.
+// Containers are read with `child`.
+fn dump(data: &[u8], it: Item, levels: usize, lim: Limits) -> bool
     uses io
-    requires depth <= 70
-    decreases 70 - depth
+    decreases levels
 {
     if it.major == 0 || it.major == 1 {
         if it.major == 0 {
@@ -123,7 +123,7 @@ fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
         }
         return true;
     }
-    if depth >= 70 || it.arg > 1000000 || (it.major != 4 && it.major != 5) {
+    if levels == 0 || it.arg > 1000000 || (it.major != 4 && it.major != 5) {
         return false;
     }
     let map: bool = it.major == 5;
@@ -134,7 +134,7 @@ fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
     }
     let mut k: u64 = 0;
     while k < it.arg
-        invariant depth < 70 && it.arg <= 1000000
+        invariant levels > 0 && it.arg <= 1000000
         decreases it.arg - k
     {
         if k > 0 {
@@ -148,7 +148,7 @@ fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
                 return false;
             }
         };
-        if !dump(&data, c, depth + 1, lim) {
+        if !dump(&data, c, levels - 1, lim) {
             return false;
         }
         if map {
@@ -160,7 +160,7 @@ fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
                     return false;
                 }
             };
-            if !dump(&data, v, depth + 1, lim) {
+            if !dump(&data, v, levels - 1, lim) {
                 return false;
             }
         }
@@ -234,14 +234,17 @@ fn print_found(found: Result<Item, Error>)
     }
 }
 
+fn decode(mode: u8, data: &[u8], lim: Limits) -> Result<Item, Error> {
+    if mode / 2 % 2 == 1 {
+        return exact(&data, 0, data.len(), lim);
+    }
+    item(&data, 0, data.len(), lim)
+}
+
 fn record(mode: u8, data: &[u8], lim: Limits, out: &mut [u8])
     uses io
 {
-    let decoded: Result<Item, Error> = if mode / 2 % 2 == 1 {
-        exact(&data, 0, data.len(), lim)
-    } else {
-        item(&data, 0, data.len(), lim)
-    };
+    let decoded: Result<Item, Error> = decode(mode, &data, lim);
     let it: Item = match decoded {
         Ok(it) => it,
         Err(e) => {
@@ -254,7 +257,7 @@ fn record(mode: u8, data: &[u8], lim: Limits, out: &mut [u8])
     print_str("ok ");
     print_uint(it.end as u64);
     print_str(" ");
-    if !dump(&data, it, 0, lim) {
+    if !dump(&data, it, 70, lim) {
         print_str("!dump");
     }
     if mode / 4 % 2 == 1 {

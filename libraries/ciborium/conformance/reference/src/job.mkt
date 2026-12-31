@@ -1,0 +1,95 @@
+// Runs an input in four modes under five limits and writes the records or
+// the answers.
+use cbor_model::put_byte;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::hex::decode;
+
+const LARGEST: usize = 16384;
+const MODES: [u8; 4] = [14, 7, 12, 5];
+const DEPTHS: [usize; 5] = [8, 16, 2, 0, 64];
+const ITEMS: [usize; 5] = [64, 256, 3, 64, 1000];
+
+/// What to make of an input: run it in every way, run each shorter prefix in
+/// every way, or run it once under the limits of the gateway.
+pub const WHOLE: u8 = 0;
+pub const PREFIXES: u8 = 1;
+pub const GATEWAY: u8 = 2;
+
+pub struct Job {
+    pub records: bool,
+    pub wrong: bool,
+    pub use_as: u8,
+    inputs: usize,
+    lines: usize,
+    accepted: usize,
+}
+
+/// Run an input once.
+pub fn record(job: &mut Job, data: &[u8], mode: u8, depth: usize, items: usize) uses io, alloc
+    requires depth <= 64
+{
+    let line = answers::answer(&data, mode, depth, items);
+    job.lines += 1;
+    if line[0] == 111 { job.accepted += 1; }
+    if job.records {
+        let n = data.len();
+        let head = [mode, depth as u8, (items / 256) as u8, (items % 256) as u8, (n / 256) as u8, (n % 256) as u8];
+        print_bytes(&head);
+        print_bytes(&data);
+    } else {
+        print_bytes(&line);
+        print_bytes(b"\n");
+    }
+}
+
+fn every_way(job: &mut Job, data: &[u8]) uses io, alloc {
+    job.inputs += 1;
+    if data.len() > LARGEST { return; }
+    for m in 0usize..4 {
+        for l in 0usize..5 { record(&mut job, &data, MODES[m], DEPTHS[l], ITEMS[l]); }
+    }
+}
+
+pub fn input(job: &mut Job, data: &[u8]) uses io, alloc {
+    if job.use_as == WHOLE { every_way(&mut job, &data); }
+    if job.use_as == PREFIXES {
+        for n in 0usize..data.len() { every_way(&mut job, &data[0..n]); }
+    }
+    if job.use_as == GATEWAY {
+        job.inputs += 1;
+        record(&mut job, &data, answers::EXACT, 8, 64);
+    }
+}
+
+pub fn hex_input(job: &mut Job, hex: &[u8]) uses io, alloc {
+    let read = decode(&hex);
+    match read { Some(v) => { input(&mut job, &v); } None => { job.wrong = true; } }
+}
+
+pub fn report(job: &mut Job, name: &[u8]) uses io, alloc {
+    let mut out = writer();
+    put(&mut out, &name);
+    put(&mut out, b": ");
+    number(&mut out, job.inputs as u64);
+    put(&mut out, b" inputs, ");
+    number(&mut out, job.lines as u64);
+    put(&mut out, b" records, ");
+    number(&mut out, job.accepted as u64);
+    put(&mut out, b" accepted\n");
+    let text = take(&mut out);
+    match text { Some(v) => { eprint_bytes(&v); } None => {} }
+    job.inputs = 0;
+    job.lines = 0;
+    job.accepted = 0;
+}
+
+pub fn job(records: bool) -> Job {
+    Job { records: records, wrong: false, use_as: WHOLE, inputs: 0, lines: 0, accepted: 0 }
+}
+
+pub fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() { put_byte(&mut out, data[i]); }
+}

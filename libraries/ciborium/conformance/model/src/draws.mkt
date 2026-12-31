@@ -1,0 +1,74 @@
+// The draws of Python's random.Random that the cases use.
+use std::mt19937::seed;
+use std::mt19937::next_word;
+use std::mt19937::fraction53;
+use std::mt19937::below_power_of_two;
+
+pub struct Draws {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+pub fn draws(key: u32) -> Draws {
+    let mut r = Draws { state: [0u32; 624], cursor: [0] };
+    seed(&mut r.state, key);
+    return r;
+}
+
+/// randrange(limit), and the index drawn by choice() from limit values
+pub fn below(r: &mut Draws, limit: usize) -> usize
+    ensures result < limit
+{
+    std::mt19937::below(&mut r.state, &mut r.cursor, limit)
+}
+
+/// randrange(2**bits)
+pub fn power(r: &mut Draws, bits: u32) -> u64
+    requires bits <= 64
+{
+    match below_power_of_two(&mut r.state, &mut r.cursor, bits) {
+        Some(v) => (v % 18446744073709551616) as u64,
+        None => 0,
+    }
+}
+
+/// random() as a multiple of 2**-53
+pub fn roll(r: &mut Draws) -> u64 {
+    fraction53(&mut r.state, &mut r.cursor)
+}
+
+/// roll < percent / 100
+pub fn under(rolled: u64, percent: u64) -> bool
+    requires percent <= 100
+{
+    rolled < percent * 9007199254740992 / 100
+}
+
+/// random() < percent / 100
+pub fn chance(r: &mut Draws, percent: u64) -> bool
+    requires percent <= 100
+{
+    let rolled = roll(&mut r);
+    under(rolled, percent)
+}
+
+/// randbytes(n): whole words in little-endian order, then the high bits of
+/// one more word.
+pub fn bytes(r: &mut Draws, n: usize) -> Vec<u8> uses alloc
+    ensures result.len() == n
+{
+    let mut out: Vec<u8> = vec_new();
+    let fits = vec_try_reserve(&mut out, n);
+    if !fits { return out; }
+    let mut word: u32 = 0;
+    for i in 0usize..n {
+        if i % 4 == 0 {
+            word = next_word(&mut r.state, r.cursor[0]);
+            r.cursor[0] = (r.cursor[0] + 1) % 624;
+            if n - i < 4 { word = word >> ((32 - 8 * (n - i)) as u32); }
+        }
+        vec_push(&mut out, (word % 256) as u8);
+        word = word / 256;
+    }
+    return out;
+}

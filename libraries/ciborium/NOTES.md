@@ -158,9 +158,10 @@ Dropped contracts (weaker than first written):
 
 ## Conformance
 
-`conformance/reference.py` is an independent decoder and encoder written from RFC 8949 and
-the gateway's rules, using the standard library only. `conformance/compare.py` builds the
-Makoto driver in `conformance/` and compares every output line exactly:
+[model](conformance/model) is an independent decoder and encoder written in Makoto from
+RFC 8949 and the gateway's rules. [reference](conformance/reference) uses it to write
+the inputs and the lines that the [driver](conformance/src/main.mkt) must print.
+[compare.sh](conformance/compare.sh) compares them exactly:
 - decision and refusal reason;
 - end position;
 - decoded value, read back through `child`;
@@ -170,15 +171,24 @@ Makoto driver in `conformance/` and compares every output line exactly:
 Each input is run under 4 modes (canonical, exact, prefix) and 5 limit pairs
 ((8,64), (16,256), (2,3), (0,64), (64,1000)).
 
-    K=target/head-d5d61bd/kamotsu
-    $K --package libraries/ciborium/conformance build
-    python3.12 libraries/ciborium/conformance/compare.py --kamotsu $K --skip-build
+The gateway's known answers also run once under its own limits.
 
-`compare.py` also times one map with its large value in the first entry and in the last,
+The script also times one map with its large value in the first entry and in the last,
 and fails if the first order costs more than 4 times the second. The ratio was 11.6 for
-the check before 2026-12-31 and is 1.0 to 1.1 now.
+the check before 2026-12-31 and is 1.0 to 1.1 now. With the self-hosted compiler
+(2027-01-01) the old check has 6.7 in the ordinary and 19.0 in the checked build, and the
+present one 1.0 and 1.2.
 
-Last run (2026-12-31), with seed 20261218 and 4000 random values:
+```sh
+sh libraries/ciborium/conformance/compare.sh    # from the repository root
+```
+
+`BIN` names the directory of the [self-hosted tools](../../toolchain/README.md) and
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer. The script builds the
+driver with and without the companion contracts. It pins the SHA-256 digests of all
+records and lines, which are those of the Python reference that this one replaced
+(`reference.py` and `compare.py` in this directory at revision `81332960b`, seed
+20261218, Python 3.12).
 
 | Corpus | Inputs | Records | Accepted | Mismatches |
 | --- | --- | --- | --- | --- |
@@ -190,7 +200,8 @@ Last run (2026-12-31), with seed 20261218 and 4000 random values:
 | Truncated prefixes | 212 | 4240 | 20 | 0 |
 | Random | 4000 | 80000 | 70282 | 0 |
 | Random mutated | 4000 | 80000 | 25185 | 0 |
-| Total | 9222 | 184440 | | 0 |
+| Gateway known answers under the gateway's limits | 9 | 9 | 2 | 0 |
+| Total | 9231 | 184449 | | 0 |
 
 ## Verification
 
