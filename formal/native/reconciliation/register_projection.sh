@@ -21,16 +21,27 @@ proof_start
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 
+# Both template files have to be the reviewed ones in every command, also
+# in one that reads only the other file.
+modes=aafbca4ffdd526a232f09b7a9678103460eee8e1aa16831bed6648c3181930b8
+library=0dbeeb86705461f8609184cc039eb897d3c992b13619cfa15570968aa292b209
+proof_archive read "$here/register_paths/modes.json" 1048576 "$modes" >"$work/data/modes.json" || exit 1
+proof_archive read "$here/register_paths/library.json" 1048576 "$library" >"$work/data/library.json" || exit 1
+
 # Ask the path checker about each group of mode functions. Null stands for
-# its refusal. Any other failure ends the run.
+# its refusal. Any other failure ends the run. The checker gives the same
+# reason for a file that it cannot read, so both have to be there.
 answer() {
     proof_reader register_paths
     printf '[' >"$work/tmp/answers"
     between=
     while read -r form group; do
-        printf '%s' "$group" >"$work/tmp/group"
+        printf '%s' "$group" >"$work/tmp/group" || exit 1
+        if [ ! -s "$work/tmp/group" ] || [ ! -s "$work/data/modes.json" ]; then
+            proof_die 'missing input of the register path checker'
+        fi
         code=0
-        "$reader" "$form" "$here/register_paths/modes.json" "$work/tmp/group" \
+        "$reader" "$form" "$work/data/modes.json" "$work/tmp/group" \
             >"$work/tmp/answer" 2>"$work/tmp/refusal" || code=$?
         printf '%s' "$between" >>"$work/tmp/answers"
         between=,
@@ -51,13 +62,13 @@ project)
     proof_call "$work/tmp/parts" register_tables parts "$2" "$3" "$4" "$work/tmp/spans"
     proof_call "$work/tmp/modes" register_tables modes "$work/tmp/parts"
     answer "$work/tmp/modes"
-    proof_call "$work/tmp/runtime" register_paths project "$here/register_paths/library.json" \
+    proof_call "$work/tmp/runtime" register_paths project "$work/data/library.json" \
         "$5/sail.c" "$5/sail_failure.c" "$5/sail.h"
     proof_call "$work/tmp/out" register_tables project "$work/tmp/parts" "$work/tmp/answers" "$work/tmp/runtime"
     ;;
 witness)
     proof_call "$work/tmp/runtime" register_tables runtime "$2"
-    proof_call "$work/tmp/verified" register_paths verify "$here/register_paths/library.json" "$work/tmp/runtime"
+    proof_call "$work/tmp/verified" register_paths verify "$work/data/library.json" "$work/tmp/runtime"
     proof_call "$work/tmp/out" register_tables witness "$2" "$3"
     ;;
 trials)

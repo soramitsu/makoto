@@ -81,7 +81,7 @@ reader_files() {
     done
 }
 
-# current_readers OUTPUT
+# current_readers OUTPUT reads the files as they are now.
 current_readers() {
     proof_reader security_packet
     (
@@ -93,8 +93,8 @@ current_readers() {
     ) >"$1" || exit 1
     [ -s "$1" ] || proof_die 'missing manifest or reader pin'
 }
-current_readers "$work/tmp/current"
 if [ -n "$readers" ]; then
+    current_readers "$work/tmp/current"
     cat "$work/tmp/current"
     echo
     finished=yes
@@ -102,8 +102,10 @@ if [ -n "$readers" ]; then
 fi
 
 # The historical identities count only after every current reader matched.
+# Each comparison takes the digests again, since a run can last for hours.
 printf %s "$manifest" >"$work/tmp/pin"
 issued_readers() {
+    current_readers "$work/tmp/current"
     proof_archive read "$here/security_packet/readers.json" 262144 "$table" >"$work/tmp/table" || exit 1
     proof_call "$work/tmp/issued" compiler_views readers "$work/tmp/table" "$work/tmp/current"
 }
@@ -114,10 +116,27 @@ proof_value "$pins" /model >"$work/tmp/model"
 proof_json "$pins" /leanchecker >"$work/tmp/modules"
 modules=$(proof_archive lines "$work/tmp/modules")
 
+# judged OUTPUT PACKAGE ARGUMENT... asks a reader about the packet itself.
+# Its refusal ends the run with the status in `refusal`, which the controls
+# set to 3. A reader that did not run says nothing about the packet.
+refusal=1
+judged() {
+    reply=$1
+    proof_reader "$2"
+    shift 2
+    state=0
+    "$reader" "$@" >"$reply" 2>"$work/reason" || state=$?
+    if [ "$state" = 0 ] && [ -s "$reply" ]; then return 0; fi
+    cat "$work/reason" >&2
+    if [ "$state" != 1 ] || [ ! -s "$work/reason" ]; then proof_die 'the packet check did not run'; fi
+    exit "$refusal"
+}
+
 # checked MANIFEST KIND OUTPUT with the kind issued or current
 checked() {
     issued_readers
-    proof_call "$3" compiler_views "$2" "$work/tmp/table" "$work/tmp/current" "$1" "$work/tmp/pin"
+    [ -s "$1" ] || proof_die 'missing manifest'
+    judged "$3" compiler_views "$2" "$work/tmp/table" "$work/tmp/current" "$1" "$work/tmp/pin"
 }
 
 # load DIRECTORY KIND COPY authenticates each file while it is copied.
@@ -137,7 +156,7 @@ load() {
 
 # lean_sources PACKET DIRECTORY writes every module from its record.
 lean_sources() {
-    mkdir "$2"
+    mkdir "$2" || exit 1
     for module in AddressFlow EmulatorCallbacks AddressContext AddressRegisters \
         ArmSecurity ArmSecurityEffects ArmSecurityFlow; do
         proof_archive read "$here/$module.lean" 1048576 >"$2/$module.lean" || exit 1
@@ -174,10 +193,11 @@ digests() {
     ) >"$2" || exit 1
 }
 
-# summary DIRECTORY READERS OUTPUT
+# summary DIRECTORY KIND OUTPUT with the kind issued or current
 summary() {
     digests "$1" "$work/tmp/digests"
-    proof_call "$3" security_packet summary "$pins" "$work/tmp/replay-plan" "$2" "$work/tmp/digests" \
+    if [ "$2" = issued ]; then issued_readers; else current_readers "$work/tmp/current"; fi
+    proof_call "$3" security_packet summary "$pins" "$work/tmp/replay-plan" "$work/tmp/$2" "$work/tmp/digests" \
         "$1/security.json" "$1/native.json"
 }
 
@@ -189,10 +209,9 @@ expected() {
 # verify DIRECTORY KIND checks a private copy and sets `verdict`.
 verify() {
     checked "$1/manifest.json" "$2" "$work/tmp/checked"
-    identities=$work/tmp/$2
-    summary "$1" "$identities" "$work/tmp/summary"
+    summary "$1" "$2" "$work/tmp/summary"
     malformed "$1/security.json" "$work/tmp/refused"
-    proof_call "$work/tmp/verdict" security_packet check "$pins" "$work/tmp/checked" "$work/tmp/digests" \
+    judged "$work/tmp/verdict" security_packet check "$pins" "$work/tmp/checked" "$work/tmp/digests" \
         "$work/tmp/summary" "$1/security.json" "$work/tmp/refused"
     rm -rf "$work/lean"
     lean_sources "$1" "$work/lean"
@@ -204,12 +223,17 @@ verify() {
     verdict="$(proof_archive digest "$1/manifest.json") $(cat "$work/tmp/verdict")"
 }
 
-# refused DIRECTORY KIND LABEL tells whether a changed packet is refused.
+# refused DIRECTORY KIND LABEL REASON tells whether a check of the packet
+# refuses a changed one, and for this reason. A failed copy, a missing reader
+# or a changed reader file is no refusal and ends the run.
 refused() {
-    code=0
-    (verify "$1" "$2") >/dev/null 2>"$work/refusal" || code=$?
-    if [ "$code" = 0 ]; then return 1; fi
-    if [ "$code" != 1 ] || [ ! -s "$work/refusal" ]; then proof_die "no reason for the refusal of $3"; fi
+    state=0
+    (refusal=3 && verify "$1" "$2") >/dev/null 2>"$work/refusal" || state=$?
+    if [ "$state" = 0 ]; then return 1; fi
+    if [ "$state" != 3 ] || [ "$(cat "$work/refusal")" != "$4" ]; then
+        cat "$work/refusal" >&2
+        proof_die "no check refused $3"
+    fi
 }
 
 # packet_controls DIRECTORY KIND sets `rejected` to the number of changes.
@@ -219,24 +243,27 @@ packet_controls() {
     proof_archive lines "$work/tmp/altered" >"$work/tmp/names" || exit 1
     rejected=0
     while read -r name; do
-        rm -rf "$work/altered"
-        cp -R "$1" "$work/altered"
+        rm -rf "$work/altered" || exit 1
+        cp -R "$1" "$work/altered" || exit 1
         [ -f "$work/altered/$name" ] || proof_die "missing packet file $name"
-        printf ' ' >>"$work/altered/$name"
-        if ! refused "$work/altered" "$2" "$name"; then proof_die "accepted altered file $name"; fi
+        printf ' ' >>"$work/altered/$name" || exit 1
+        case $name in
+            manifest.json) reason='invalid compiler observations' ;;
+            *) reason='changed packet file' ;;
+        esac
+        if ! refused "$work/altered" "$2" "$name" "$reason"; then proof_die "accepted altered file $name"; fi
         rejected=$((rejected + 1))
     done <"$work/tmp/names"
     [ "$rejected" -gt 0 ] || proof_die 'missing packet controls'
     # A consistent packet for a program without its reads is not an issued one.
-    rm -rf "$work/altered"
-    cp -R "$1" "$work/altered"
+    rm -rf "$work/altered" || exit 1
+    cp -R "$1" "$work/altered" || exit 1
     proof_json "$work/tmp/packet" /1 >"$work/tmp/revised" || exit 1
     canonical "$work/tmp/revised" "$work/altered/security.json"
     proof_call "$work/altered/SecurityTables.lean" translation_tables security witness "$work/altered/security.json"
-    identities=$work/tmp/$2
-    summary "$work/altered" "$identities" "$work/tmp/forged"
-    cp "$work/tmp/forged" "$work/altered/manifest.json"
-    if ! refused "$work/altered" "$2" 'the revised program'; then
+    summary "$work/altered" "$2" "$work/tmp/forged"
+    cp "$work/tmp/forged" "$work/altered/manifest.json" || exit 1
+    if ! refused "$work/altered" "$2" 'the revised program' 'invalid compiler observations'; then
         proof_die 'accepted unissued program and manifest'
     fi
     rejected=$((rejected + 1))
@@ -251,7 +278,7 @@ canonical() {
 same() {
     proof_json "$1" "$2" >"$work/tmp/left" || exit 1
     if [ "$#" = 4 ]; then proof_json "$3" "$4" >"$work/tmp/right" || exit 1
-    else cp "$3" "$work/tmp/right"
+    else cp "$3" "$work/tmp/right" || exit 1
     fi
     proof_archive compact "$work/tmp/left" >"$work/tmp/left.json" || exit 1
     proof_archive compact "$work/tmp/right" >"$work/tmp/right.json" || exit 1
@@ -381,7 +408,7 @@ build() {
     proof_call "$work/tmp/spans" compiler_views index "$code"
     proof_call "$work/tmp/parts" register_tables security-parts "$base" "$work/data/impdefs.sail" "$code" "$work/tmp/spans"
     proof_call "$work/tmp/register-parts" register_tables parts "$base" "$work/data/impdefs.sail" "$code" "$work/tmp/spans"
-    for package in compiler_views register_paths register_tables; do
+    for package in compiler_views proof_archive register_paths register_tables; do
         proof_reader "$package"
         [ -x "$work/readers/$package" ] || ln -s "$(CDPATH='' cd -- "$(dirname "$reader")" && pwd)/$package" "$work/readers/$package"
     done
@@ -417,7 +444,7 @@ build() {
     lean_sources "$packet" "$work/sources"
     cp "$work/sources"/*.lean "$packet/"
     cold "$work/sources" "$packet"
-    summary "$packet" "$work/tmp/current" "$work/tmp/new"
+    summary "$packet" current "$work/tmp/new"
     cp "$work/tmp/new" "$packet/manifest.json"
 }
 

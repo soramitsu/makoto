@@ -34,3 +34,11 @@ shasum -a 256 "$d/security_packet/readers.json"  # the value of table= in securi
 Run `sh formal/native/reconciliation/security_packet/test.sh` with `KAMOTSU`
 pointing to a compiler built from this checkout, or pass a built executable.
 The test needs jq. Its expected values come from the Python replay driver.
+
+With `--controls` the driver changes one file at a time. Only the comparison
+of the manifest or of the packet may refuse such a change, and only with its
+own reason. A failed copy, a reader that does not run or a reader file that
+changed meanwhile ends the run. [driver_test.sh](driver_test.sh) checks this
+with stand-ins for the readers, and that both drivers pin their inputs in
+each command. It needs jq and no built reader. It runs the drivers with `sh`
+and `bash`, or with the shells that you name.
