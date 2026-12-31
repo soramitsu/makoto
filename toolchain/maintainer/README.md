@@ -175,7 +175,7 @@ production dependencies, update export pins or prove the libraries.
   implementation](locale/) implements only the interface exercised by
   `ue_language`. It has its own identity. Its rules come from the local
   `ue_language.spec.mkt` and the reference models in
-  `libraries/serde_urlencoded/conformance/compare.py`. The
+  `libraries/serde_urlencoded/conformance/reference`. The
   [language fixture](locale-test.sh) first checks refusal without that
   sibling. It copies the implementation inside the isolated directory and
   runs 17 checks with the original consumer and language parser.

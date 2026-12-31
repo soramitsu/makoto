@@ -1,0 +1,406 @@
+// The cases of small letters, Debug texts and trimming.
+use characters::add_code;
+use characters::codes;
+use characters::scalar;
+use draws::Random;
+use draws::below;
+use draws::chance;
+use draws::choose;
+use lists::add;
+use lists::add_byte;
+use lists::item;
+use run::Run;
+use text::DEBUG;
+use text::FULL;
+use text::LOWER;
+use text::LOWER_FIXED;
+use text::TRIM;
+use unicode::Unicode;
+
+const TEXT: u8 = 6;
+const CODES: usize = 0x110000;
+
+/// One record: the operation, the room in three bytes and the text.
+fn case(run: &mut Run, u: &Unicode, operation: u8, room: usize, text: &[u8]) uses io, alloc {
+    if run.action == run::RECORDS {
+        let mut payload: Vec<u8> = vec_new();
+        add_byte(&mut payload, operation);
+        add_byte(&mut payload, (room / 65536) as u8);
+        add_byte(&mut payload, (room / 256 % 256) as u8);
+        add_byte(&mut payload, (room % 256) as u8);
+        add(&mut payload, &text);
+        run::record(TEXT, &payload);
+    }
+    if run.action == run::ANSWERS {
+        let line = text::line(&u, operation, room, &text);
+        run::answer(&line);
+    }
+}
+
+// ---- The answers of Rust's tests ----
+
+fn known_lower(run: &mut Run, u: &Unicode, text: &[u8], want: &[u8]) uses io, alloc {
+    case(&mut run, &u, LOWER, FULL, &text);
+    case(&mut run, &u, LOWER_FIXED, FULL, &text);
+    if run.action == run::KNOWN {
+        let all = codes(&text);
+        let small = text::lower(&u, &all);
+        run::check(&mut run, &small, &want);
+    }
+}
+
+fn known_debug(run: &mut Run, u: &Unicode, text: &[u8], want: &[u8]) uses io, alloc {
+    case(&mut run, &u, DEBUG, FULL, &text);
+    if run.action == run::KNOWN {
+        let all = codes(&text);
+        let quoted = text::debug(&u, &all);
+        run::check(&mut run, &quoted, &want);
+    }
+}
+
+/// The driver has no str::escape_debug, so it writes the Debug text of these.
+fn known_escapes(run: &mut Run, u: &Unicode, text: &[u8], want: &[u8]) uses io, alloc {
+    case(&mut run, &u, DEBUG, FULL, &text);
+    if run.action == run::KNOWN {
+        let all = codes(&text);
+        let escapes = text::escape_debug(&u, &all);
+        run::check(&mut run, &escapes, &want);
+    }
+}
+
+fn known_trim(run: &mut Run, u: &Unicode, text: &[u8], want: &[u8]) uses io, alloc {
+    case(&mut run, &u, TRIM, FULL, &text);
+    if run.action == run::KNOWN {
+        let all = codes(&text);
+        let span = text::trim(&u, &all);
+        run::check(&mut run, &text[span.start..span.end], &want);
+    }
+}
+
+fn repeated(text: &[u8], times: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..times { add(&mut out, &text); }
+    out
+}
+
+/// to_lowercase in alloctests/tests/str.rs. Two longer texts follow in `known`.
+fn word_letters(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_lower(&mut run, &u, b"", b"");
+    known_lower(&mut run, &u, b"A\xc3\x89\xc7\x85a\xc3\xa9 ", b"a\xc3\xa9\xc7\x86a\xc3\xa9 ");  // AÉǅaé  -> aéǆaé
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3", b"\xce\xb1\xcf\x82");  // ΑΣ -> ας
+    known_lower(&mut run, &u, b"\xce\x91'\xce\xa3", b"\xce\xb1'\xcf\x82");  // Α'Σ -> α'ς
+    known_lower(&mut run, &u, b"\xce\x91''\xce\xa3", b"\xce\xb1''\xcf\x82");  // Α''Σ -> α''ς
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3 \xce\x91", b"\xce\xb1\xcf\x82 \xce\xb1");  // ΑΣ Α -> ας α
+    known_lower(&mut run, &u, b"\xce\x91'\xce\xa3 \xce\x91", b"\xce\xb1'\xcf\x82 \xce\xb1");  // Α'Σ Α -> α'ς α
+    known_lower(&mut run, &u, b"\xce\x91''\xce\xa3 \xce\x91", b"\xce\xb1''\xcf\x82 \xce\xb1");  // Α''Σ Α -> α''ς α
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3' \xce\x91", b"\xce\xb1\xcf\x82' \xce\xb1");  // ΑΣ' Α -> ας' α
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3'' \xce\x91", b"\xce\xb1\xcf\x82'' \xce\xb1");  // ΑΣ'' Α -> ας'' α
+    known_lower(&mut run, &u, b"\xce\x91'\xce\xa3' \xce\x91", b"\xce\xb1'\xcf\x82' \xce\xb1");  // Α'Σ' Α -> α'ς' α
+    known_lower(&mut run, &u, b"\xce\x91''\xce\xa3'' \xce\x91", b"\xce\xb1''\xcf\x82'' \xce\xb1");  // Α''Σ'' Α -> α''ς'' α
+    known_lower(&mut run, &u, b"\xce\x91 \xce\xa3", b"\xce\xb1 \xcf\x83");  // Α Σ -> α σ
+    known_lower(&mut run, &u, b"\xce\x91 '\xce\xa3", b"\xce\xb1 '\xcf\x83");  // Α 'Σ -> α 'σ
+    known_lower(&mut run, &u, b"\xce\x91 ''\xce\xa3", b"\xce\xb1 ''\xcf\x83");  // Α ''Σ -> α ''σ
+    known_lower(&mut run, &u, b"\xce\xa3", b"\xcf\x83");  // Σ -> σ
+    known_lower(&mut run, &u, b"'\xce\xa3", b"'\xcf\x83");  // 'Σ -> 'σ
+    known_lower(&mut run, &u, b"''\xce\xa3", b"''\xcf\x83");  // ''Σ -> ''σ
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3\xce\x91", b"\xce\xb1\xcf\x83\xce\xb1");  // ΑΣΑ -> ασα
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3'\xce\x91", b"\xce\xb1\xcf\x83'\xce\xb1");  // ΑΣ'Α -> ασ'α
+    known_lower(&mut run, &u, b"\xce\x91\xce\xa3''\xce\x91", b"\xce\xb1\xcf\x83''\xce\xb1");  // ΑΣ''Α -> ασ''α
+    known_lower(&mut run, &u, b"abcdefghijklmno\xce\xa3", b"abcdefghijklmno\xcf\x82");  // abcdefghijklmnoΣ -> abcdefghijklmnoς
+    known_lower(&mut run, &u, b"abcdefghijklmnop\xce\xa3", b"abcdefghijklmnop\xcf\x82");  // abcdefghijklmnopΣ -> abcdefghijklmnopς
+    known_lower(&mut run, &u, b"abcdefghijklmnopq\xce\xa3", b"abcdefghijklmnopq\xcf\x82");  // abcdefghijklmnopqΣ -> abcdefghijklmnopqς
+}
+
+/// test_to_lowercase in coretests/tests/char.rs
+fn single_letters(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_lower(&mut run, &u, b"A", b"a");
+    known_lower(&mut run, &u, b"\xc3\x96", b"\xc3\xb6");  // Ö -> ö
+    known_lower(&mut run, &u, b"\xc3\x9f", b"\xc3\x9f");  // ß -> ß
+    known_lower(&mut run, &u, b"\xc3\x9c", b"\xc3\xbc");  // Ü -> ü
+    known_lower(&mut run, &u, b"\xf0\x9f\x92\xa9", b"\xf0\x9f\x92\xa9");  // 💩 -> 💩
+    known_lower(&mut run, &u, b"\xce\xa3", b"\xcf\x83");  // Σ -> σ
+    known_lower(&mut run, &u, b"\xce\xa4", b"\xcf\x84");  // Τ -> τ
+    known_lower(&mut run, &u, b"\xce\x99", b"\xce\xb9");  // Ι -> ι
+    known_lower(&mut run, &u, b"\xce\x93", b"\xce\xb3");  // Γ -> γ
+    known_lower(&mut run, &u, b"\xce\x9c", b"\xce\xbc");  // Μ -> μ
+    known_lower(&mut run, &u, b"\xce\x91", b"\xce\xb1");  // Α -> α
+    known_lower(&mut run, &u, b"\xc7\x85", b"\xc7\x86");  // ǅ -> ǆ
+    known_lower(&mut run, &u, b"\xef\xac\x81", b"\xef\xac\x81");  // ﬁ -> ﬁ
+    known_lower(&mut run, &u, b"\xc4\xb0", b"i\xcc\x87");  // İ -> i̇
+}
+
+/// format!("{:?}") in alloctests/tests/fmt.rs
+fn debug_texts(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_debug(&mut run, &u, b"true", b"\"true\"");
+    known_debug(&mut run, &u, b"foo\nbar", b"\"foo\\nbar\"");
+    known_debug(&mut run, &u, b"foo\n\"bar\"\r\n'baz'\t\\qux\\", b"\"foo\\n\\\"bar\\\"\\r\\n'baz'\\t\\\\qux\\\\\"");
+    known_debug(&mut run, &u, b"foo\x00bar\x01baz\x7fqux", b"\"foo\\0bar\\u{1}baz\\u{7f}qux\"");
+}
+
+/// test_escape_debug in coretests/tests/char.rs
+fn escaped_characters(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_escapes(&mut run, &u, b"\n", b"\\n");
+    known_escapes(&mut run, &u, b"\r", b"\\r");
+    known_escapes(&mut run, &u, b"'", b"\\'");
+    known_escapes(&mut run, &u, b"\"", b"\\\"");
+    known_escapes(&mut run, &u, b" ", b" ");
+    known_escapes(&mut run, &u, b"a", b"a");
+    known_escapes(&mut run, &u, b"~", b"~");
+    known_escapes(&mut run, &u, b"\xc3\xa9", b"\xc3\xa9");  // é -> é
+    known_escapes(&mut run, &u, b"\xe6\x96\x87", b"\xe6\x96\x87");  // 文 -> 文
+    known_escapes(&mut run, &u, b"\x00", b"\\0");
+    known_escapes(&mut run, &u, b"\x1f", b"\\u{1f}");
+    known_escapes(&mut run, &u, b"\x7f", b"\\u{7f}");
+    known_escapes(&mut run, &u, b"\xc2\x80", b"\\u{80}");  // \u{80} -> \u{80}
+    known_escapes(&mut run, &u, b"\xc3\xbf", b"\xc3\xbf");  // ÿ -> ÿ
+    known_escapes(&mut run, &u, b"\xc4\x9b", b"\xc4\x9b");  // ě -> ě
+    known_escapes(&mut run, &u, b"\xf0\x9d\x92\xb6", b"\xf0\x9d\x92\xb6");  // 𝒶 -> 𝒶
+    known_escapes(&mut run, &u, b"\xcc\x81", b"\\u{301}");  // ́ -> \u{301}
+    known_escapes(&mut run, &u, b"\xe2\x80\x8b", b"\\u{200b}");  // \u{200b} -> \u{200b}
+    known_escapes(&mut run, &u, b"\xee\x80\x80", b"\\u{e000}");  // \u{e000} -> \u{e000}
+    known_escapes(&mut run, &u, b"\xf4\x80\x80\x80", b"\\u{100000}");  // \u{100000} -> \u{100000}
+    known_escapes(&mut run, &u, b"\xef\xbe\x9e", b"\xef\xbe\x9e");  // ﾞ -> ﾞ
+    known_escapes(&mut run, &u, b"\xef\xbe\x9f", b"\xef\xbe\x9f");  // ﾟ -> ﾟ
+}
+
+/// test_escape_debug in alloctests/tests/str.rs
+fn escaped_texts(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_escapes(&mut run, &u, b"abc", b"abc");
+    known_escapes(&mut run, &u, b"a c", b"a c");
+    known_escapes(&mut run, &u, b"\xc3\xa9\xc3\xa8\xc3\xaa", b"\xc3\xa9\xc3\xa8\xc3\xaa");  // éèê -> éèê
+    known_escapes(&mut run, &u, b"\x00\r\n\t", b"\\0\\r\\n\\t");
+    known_escapes(&mut run, &u, b"'\"\\", b"\\'\\\"\\\\");
+    known_escapes(&mut run, &u, b"\x7f\xc3\xbf", b"\\u{7f}\xc3\xbf");  // \u{7f}ÿ -> \u{7f}ÿ
+    known_escapes(&mut run, &u, b"\xc4\x80\xef\xbf\xbf", b"\xc4\x80\\u{ffff}");  // Ā\u{ffff} -> Ā\u{ffff}
+    known_escapes(&mut run, &u, b"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", b"\xf0\x90\x80\x80\\u{10ffff}");  // 𐀀\u{10ffff} -> 𐀀\u{10ffff}
+    known_escapes(&mut run, &u, b"ab\xe2\x80\x8b", b"ab\\u{200b}");  // ab\u{200b} -> ab\u{200b}
+    known_escapes(&mut run, &u, b"\xf4\x8d\x93\xaa\r", b"\\u{10d4ea}\\r");  // \u{10d4ea}\u{d} -> \u{10d4ea}\r
+    known_escapes(&mut run, &u, b"\xcc\x81a\xcc\x81b\xc3\xa9\xee\x80\x80", b"\\u{301}a\xcc\x81b\xc3\xa9\\u{e000}");  // ́ábé\u{e000} -> \u{301}ábé\u{e000}
+}
+
+/// test_trim in alloctests/tests/str.rs
+fn trimmed(run: &mut Run, u: &Unicode) uses io, alloc {
+    known_trim(&mut run, &u, b"", b"");
+    known_trim(&mut run, &u, b"a", b"a");
+    known_trim(&mut run, &u, b"    ", b"");
+    known_trim(&mut run, &u, b"    blah     ", b"blah");
+    known_trim(&mut run, &u, b"\nwut   \xe3\x80\x80  ", b"wut");  // \u{a}wut   \u{3000}   -> wut
+    known_trim(&mut run, &u, b" hey dude ", b"hey dude");
+}
+
+fn known(run: &mut Run, u: &Unicode) uses io, alloc {
+    word_letters(&mut run, &u);
+    let dotted = repeated(b"\xc4\xb0", 512);
+    let dotted_small = repeated(b"i\xcc\x87", 512);
+    known_lower(&mut run, &u, &dotted, &dotted_small);
+    let capitals = repeated(b"A", 511);
+    let letters = repeated(b"a", 511);
+    known_lower(&mut run, &u, &capitals, &letters);
+    single_letters(&mut run, &u);
+    debug_texts(&mut run, &u);
+    escaped_characters(&mut run, &u);
+    escaped_texts(&mut run, &u);
+    trimmed(&mut run, &u);
+}
+
+// ---- Random texts ----
+
+const SIGMA: usize = 30;
+const WHITE: usize = 26;
+const EDGES: usize = 5;
+
+/// Add a part that matters near a sigma (the first SIGMA), White_Space and near
+/// misses (the next WHITE), or a character with an escape of its own.
+fn add_part(out: &mut Vec<u8>, index: usize) uses alloc {
+    let sigma = b"\xce\xa3|\xce\x91|\xce\xb1|'|.| |\xcc\x81|\xc2\xad|a|A|1|\xca\xb0|\xcd\x85|\xe1\xb4\xac|\xcf\x82|\xcf\x83|:|^|`|\xe2\x80\x99|\xcc\x87|\xc4\xb0|\xf0\x9d\x90\x80|\xe2\x85\xa0|\xe2\x92\xb6|\xc7\x85|\xc2\xaa|\xc2\xb7|\xe1\xbe\x88|\xe2\x80\x8d";
+    let white = b" |\t|\n|\x0b|\x0c|\r|\xc2\x85|\xc2\xa0|\xe1\x9a\x80|\xe2\x80\x80|\xe2\x80\x85|\xe2\x80\x8a|\xe2\x80\xa8|\xe2\x80\xa9|\xe2\x80\xaf|\xe2\x81\x9f|\xe3\x80\x80|\xe2\x80\x8b|\xe1\xa0\x8e|\xef\xbb\xbf|\x1c|\x1f|a|\xc3\xa9|\xcc\x81|x y";
+    let edges = b"\0|\"|\\|\xee\x80\x80|\xf4\x8f\xbf\xbf";
+    if index < SIGMA {
+        let at = item(&sigma, 124, index);
+        add(&mut out, &sigma[at.start..at.end]);
+    } else if index < SIGMA + WHITE {
+        let at = item(&white, 124, index - SIGMA);
+        add(&mut out, &white[at.start..at.end]);
+    } else {
+        let at = item(&edges, 124, index - SIGMA - WHITE);
+        add(&mut out, &edges[at.start..at.end]);
+    }
+}
+
+/// randint(0, most) parts from `first` on.
+fn parts(r: &mut Random, first: usize, size: usize, most: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = below(&mut r, most + 1);
+    for i in 0usize..n {
+        let k = below(&mut r, size);
+        add_part(&mut out, first + k);
+    }
+    out
+}
+
+fn one(code: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_code(&mut out, code);
+    out
+}
+
+/// A text with bytes that are not UTF-8 between its characters, or random bytes.
+fn damaged(r: &mut Random) -> Vec<u8> uses alloc {
+    let good = parts(&mut r, 0, SIGMA + WHITE, 5);
+    let mut cut = below(&mut r, good.len() + 1);
+    while cut > 0 && cut < good.len() && good[cut] >= 0x80 && good[cut] <= 0xbf
+        decreases cut
+    {
+        cut -= 1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &good[0..cut]);
+    choose(&mut out, &mut r, b"\x80|\xbf|\xc0\x80|\xc1\xbf|\xc2|\xe0\x80\x80|\xe0\x9f\xbf|\xed\xa0\x80|\xed\xbf\xbf|\xf0\x80\x80\x80|\xf0\x8f\xbf\xbf|\xf4\x90\x80\x80|\xf5\x80\x80\x80|\xff|\xfe|\xe2\x82|\xf0\x9f\x98|\xc3(");
+    add(&mut out, &good[cut..good.len()]);
+    let random = chance(&mut r, draws::P30);
+    if !random { return out; }
+    let mut bytes: Vec<u8> = vec_new();
+    let n = 1 + below(&mut r, 8);
+    for i in 0usize..n {
+        let byte = below(&mut r, 256) as u8;
+        add_byte(&mut bytes, byte);
+    }
+    bytes
+}
+
+// ---- All cases ----
+
+/// Every scalar value, 512 in a record.
+fn every_code(run: &mut Run, u: &Unicode) uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    let mut held = 0usize;
+    for code in 0usize..CODES {
+        if scalar(code) {
+            add_code(&mut text, code);
+            held += 1;
+        }
+        if held == 512 || (held > 0 && code + 1 == CODES) {
+            case(&mut run, &u, DEBUG, FULL, &text);
+            case(&mut run, &u, LOWER, FULL, &text);
+            text = vec_new();
+            held = 0;
+        }
+    }
+}
+
+/// Single letters: all with a small letter, the first codes of their images,
+/// the sigmas, the dotted and dotless i, and every `step`th code.
+fn single_codes(run: &mut Run, u: &Unicode, step: usize) uses io, alloc {
+    let mut wanted: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut wanted, CODES);
+    assert ready;
+    for code in 0usize..CODES {
+        if code % step == 0 { vec_push(&mut wanted, 1); } else { vec_push(&mut wanted, 0); }
+    }
+    for code in 0x80usize..CODES {
+        if unicode::has_small(&u, code) {
+            wanted[code] = 1;
+            let small = unicode::small(&u, code);
+            wanted[small] = 1;
+        }
+    }
+    wanted[0x3a3] = 1;
+    wanted[0x3c2] = 1;
+    wanted[0x3c3] = 1;
+    wanted[0x130] = 1;
+    wanted[0x131] = 1;
+    for code in 0usize..CODES {
+        if wanted[code] == 1 && scalar(code) {
+            let text = one(code);
+            case(&mut run, &u, LOWER_FIXED, FULL, &text);
+        }
+    }
+}
+
+fn debug_code(run: &mut Run, u: &Unicode, code: usize) uses io, alloc {
+    if !scalar(code) { return; }
+    let text = one(code);
+    case(&mut run, &u, DEBUG, FULL, &text);
+}
+
+/// Both sides of each end of the ranges that decide an escape.
+fn escape_edges(run: &mut Run, u: &Unicode) uses io, alloc {
+    for k in 0usize..5 {
+        let property = unicode::escape_property(k);
+        for i in 0usize..u.row.len() {
+            if u.row[i] == property {
+                debug_code(&mut run, &u, u.first[i] - 1);
+                debug_code(&mut run, &u, u.first[i]);
+                debug_code(&mut run, &u, u.last[i]);
+                debug_code(&mut run, &u, u.last[i] + 1);
+            }
+        }
+    }
+}
+
+fn trim_cases(run: &mut Run, u: &Unicode, r: &mut Random, scale: usize, step: usize) uses io, alloc {
+    for i in 0usize..3000 * scale {
+        let text = parts(&mut r, SIGMA, WHITE, 8);
+        case(&mut run, &u, TRIM, FULL, &text);
+    }
+    for code in 0usize..CODES {
+        let near = code == 0x200b || code == 0x180e || code == 0xfeff;
+        if code % step == 0 && scalar(code) && (near || code % 4099 == 0 || unicode::white_space(&u, code)) {
+            let mut text = one(code);
+            add_byte(&mut text, 120);
+            add_code(&mut text, code);
+            case(&mut run, &u, TRIM, FULL, &text);
+        }
+    }
+}
+
+fn result_size(u: &Unicode, small: bool, all: &[usize]) -> usize uses alloc {
+    if small {
+        let lowered = text::lower(&u, &all);
+        return lowered.len();
+    }
+    let quoted = text::debug(&u, &all);
+    quoted.len()
+}
+
+/// Room for the result, for one byte less, for nothing, and for the longest
+/// result of a text of this size.
+fn room_cases(run: &mut Run, u: &Unicode, r: &mut Random, scale: usize) uses io, alloc {
+    for i in 0usize..1000 * scale {
+        let text = parts(&mut r, 0, SIGMA + WHITE + EDGES, 6);
+        let small = below(&mut r, 2) == 0;
+        let operation = if small { LOWER } else { DEBUG };
+        let all = codes(&text);
+        let need = result_size(&u, small, &all);
+        let less = if need > 0 { need - 1 } else { 0 };
+        let most = if small { 2 * text.len() } else { 6 * text.len() + 2 };
+        case(&mut run, &u, operation, need, &text);
+        case(&mut run, &u, operation, less, &text);
+        case(&mut run, &u, operation, 0, &text);
+        case(&mut run, &u, operation, most, &text);
+    }
+}
+
+pub fn all(run: &mut Run, u: &Unicode, seed: u32, scale: usize) uses io, alloc {
+    known(&mut run, &u);
+    if run.action == run::KNOWN { return; }
+    let mut r = draws::random(seed);
+    let full = scale > 1;
+    let step = if full { 13usize } else { 97 };
+    let trim_step = if full { 1usize } else { 7 };
+    every_code(&mut run, &u);
+    single_codes(&mut run, &u, step);
+    escape_edges(&mut run, &u);
+    for i in 0usize..4000 * scale {
+        let text = parts(&mut r, 0, SIGMA, 9);
+        case(&mut run, &u, LOWER, FULL, &text);
+        case(&mut run, &u, LOWER_FIXED, FULL, &text);
+    }
+    trim_cases(&mut run, &u, &mut r, scale, trim_step);
+    for i in 0usize..2000 * scale {
+        let text = damaged(&mut r);
+        let operation = 1 + below(&mut r, 4) as u8;
+        case(&mut run, &u, operation, FULL, &text);
+    }
+    room_cases(&mut run, &u, &mut r, scale);
+}

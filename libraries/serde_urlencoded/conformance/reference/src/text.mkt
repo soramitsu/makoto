@@ -1,0 +1,170 @@
+// Rust 1.99.1's str::to_lowercase, Debug for str and str::trim.
+use characters::add_code;
+use characters::codes;
+use characters::valid;
+use lists::Span;
+use lists::add;
+use lists::add_byte;
+use lists::add_hex;
+use lists::add_number;
+use lists::same;
+use unicode::Unicode;
+
+pub const LOWER: u8 = 1;
+pub const LOWER_FIXED: u8 = 2;
+pub const DEBUG: u8 = 3;
+pub const TRIM: u8 = 4;
+/// The size that lets the driver use all its room.
+pub const FULL: usize = 0xffffff;
+
+// ---- Small letters ----
+
+/// Whether the letters before or after a sigma make it the end of a word: the
+/// next code that is not case-ignorable is cased.
+fn cased_before(u: &Unicode, text: &[usize], index: usize) -> bool {
+    let mut i = index;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if !unicode::case_ignorable(&u, text[i]) { return unicode::cased(&u, text[i]); }
+    }
+    false
+}
+
+fn cased_after(u: &Unicode, text: &[usize], index: usize) -> bool {
+    for i in index + 1..text.len() {
+        if !unicode::case_ignorable(&u, text[i]) { return unicode::cased(&u, text[i]); }
+    }
+    false
+}
+
+pub fn lower(u: &Unicode, text: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..text.len() {
+        let code = text[i];
+        if code == 0x3a3 && cased_before(&u, &text, i) && !cased_after(&u, &text, i) {
+            add_code(&mut out, 0x3c2);
+        } else {
+            let first = unicode::small(&u, code);
+            add_code(&mut out, first);
+            let second = unicode::small_second(&u, code);
+            if second != 0 { add_code(&mut out, second); }
+        }
+    }
+    out
+}
+
+// ---- Debug ----
+
+fn add_escape(out: &mut Vec<u8>, code: usize) uses alloc {
+    add(&mut out, b"\\u{");
+    let mut shift = 20u32;
+    while shift > 0 && (code >> shift) == 0
+        decreases shift
+    {
+        shift -= 4;
+    }
+    let digits = shift / 4 + 1;
+    for k in 0u32..digits {
+        let digit = ((code >> (shift - 4 * k)) % 16) as u8;
+        let c = if digit < 10 { 48 + digit } else { 87 + digit };
+        add_byte(&mut out, c);
+    }
+    add_byte(&mut out, 125);
+}
+
+/// str::escape_debug. The Debug text of a string has the same escapes, except
+/// that it keeps the single quote and escapes each mark that extends a
+/// character. The other escapes only a first one.
+fn add_escapes(out: &mut Vec<u8>, u: &Unicode, text: &[usize], debug: bool) uses alloc {
+    for i in 0usize..text.len() {
+        let code = text[i];
+        let short = match code { 0 => 48u8, 9 => 116, 10 => 110, 13 => 114, 34 => 34, 39 => 39, 92 => 92, _ => 0 };
+        if short != 0 && (code != 39 || !debug) {
+            add_byte(&mut out, 92);
+            add_byte(&mut out, short);
+        } else if unicode::escaped(&u, code, debug || i == 0) {
+            add_escape(&mut out, code);
+        } else {
+            add_code(&mut out, code);
+        }
+    }
+}
+
+pub fn escape_debug(u: &Unicode, text: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_escapes(&mut out, &u, &text, false);
+    out
+}
+
+pub fn debug(u: &Unicode, text: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_byte(&mut out, 34);
+    add_escapes(&mut out, &u, &text, true);
+    add_byte(&mut out, 34);
+    out
+}
+
+// ---- Trim ----
+
+/// The offsets in bytes of the text without White_Space at its ends. A text of
+/// only White_Space ends where it is.
+pub fn trim(u: &Unicode, text: &[usize]) -> Span uses alloc {
+    let mut size = 0usize;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut started = false;
+    for i in 0usize..text.len() {
+        let mut one: Vec<u8> = vec_new();
+        add_code(&mut one, text[i]);
+        if !unicode::white_space(&u, text[i]) {
+            if !started { start = size; }
+            started = true;
+            end = size + one.len();
+        }
+        size += one.len();
+    }
+    if !started { return Span { start: size, end: size }; }
+    Span { start: start, end: end }
+}
+
+// ---- The driver's lines ----
+
+fn add_result(out: &mut Vec<u8>, bytes: &[u8], room: usize) uses alloc {
+    if room != FULL && bytes.len() > room {
+        add(&mut out, b"NO");
+        return;
+    }
+    add(&mut out, b"OK ");
+    add_hex(&mut out, &bytes);
+}
+
+pub fn line(u: &Unicode, operation: u8, room: usize, text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_byte(&mut out, 84);
+    add_byte(&mut out, 48 + operation);
+    add_byte(&mut out, 32);
+    let readable = valid(&text);
+    if !readable {
+        if operation == LOWER_FIXED { add(&mut out, b"2"); } else { add(&mut out, b"NO"); }
+        return out;
+    }
+    let points = codes(&text);
+    if operation == LOWER {
+        let small = lower(&u, &points);
+        add_result(&mut out, &small, room);
+    } else if operation == LOWER_FIXED {
+        let small = lower(&u, &points);
+        if same(&small, &text) { add(&mut out, b"0"); } else { add(&mut out, b"1"); }
+    } else if operation == DEBUG {
+        let quoted = debug(&u, &points);
+        add_result(&mut out, &quoted, room);
+    } else {
+        let span = trim(&u, &points);
+        add_number(&mut out, span.start as u64);
+        add_byte(&mut out, 32);
+        add_number(&mut out, span.end as u64);
+    }
+    out
+}

@@ -10977,14 +10977,7 @@ cp toolchain/Kotowari.toml "$port/locale/"
 a="$port/locale/target/release/niue_locale"
 "$KAMOTSU" --package "$port/locale" verify --unreviewed "$a.ofuda" "$a" --policy "$port/locale/Kotowari.toml"
 "$KAMOTSU" --package "$port/locale" build --release --locked --unreviewed
-mkdir -p "$port/serde_urlencoded/conformance/target/debug"
-cp libraries/serde_urlencoded/conformance/compare.py "$port/serde_urlencoded/conformance/"
-cp -R libraries/language_tags/conformance "$port/language_tags/"
-for mode in seed checked
-do
-    cp "$port/conformance-$mode" "$port/serde_urlencoded/conformance/target/debug/serde_urlencoded_vectors"
-    python3 -IB "$port/serde_urlencoded/conformance/compare.py"
-done
+BIN="$BIN" SANITIZE=1 sh libraries/serde_urlencoded/conformance/compare.sh
 ```
 
 A later compiler candidate saved scalar fields for proof use without

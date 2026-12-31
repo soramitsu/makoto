@@ -1,0 +1,411 @@
+// The rules of form_urlencoded 1.2.3, Rust 1.99.1's integer and bool parsing,
+// serde 1.0.229's derived structs and the error texts of actix-web 4.15.
+use characters::lossy;
+use lists::Span;
+use lists::add;
+use lists::add_byte;
+use lists::add_hex;
+use lists::add_number;
+use lists::count;
+use lists::find;
+use lists::item;
+use lists::same;
+
+pub const MAX_INPUT: usize = 131072;
+/// The most fields of a struct.
+const FIELDS: usize = 16;
+
+// ---- Pairs ----
+
+fn hex_value(c: u8) -> usize {
+    if c >= 48 && c <= 57 { return (c - 48) as usize; }
+    if c >= 65 && c <= 70 { return (c - 55) as usize; }
+    if c >= 97 && c <= 102 { return (c - 87) as usize; }
+    16
+}
+
+/// A plus is a space, a percent sign with two hex digits is a byte, and then
+/// the bytes are read as UTF-8.
+pub fn decode(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let mut c = text[i];
+        let mut size = 1usize;
+        if c == 43 { c = 32; }
+        if c == 37 && i + 2 < text.len() {
+            let high = hex_value(text[i + 1]);
+            let low = hex_value(text[i + 2]);
+            if high < 16 && low < 16 {
+                c = (high * 16 + low) as u8;
+                size = 3;
+            }
+        }
+        add_byte(&mut out, c);
+        i += size;
+    }
+    lossy(&out)
+}
+
+/// The place of the byte, or `end`.
+fn place(text: &[u8], start: usize, end: usize, byte: u8) -> usize {
+    for i in start..end { if text[i] == byte { return i; } }
+    end
+}
+
+#[derive(Copy)]
+pub struct Pair {
+    pub key: Span,
+    pub value: Span,
+    pub next: usize,
+    pub found: bool,
+}
+
+/// form_urlencoded::parse: the next part between ampersands that is not empty.
+pub fn next_pair(text: &[u8], from: usize) -> Pair {
+    let n = text.len();
+    let mut start = from;
+    while start < n && text[start] == 38
+        decreases n - start
+    {
+        start += 1;
+    }
+    let end = place(&text, start, n, 38);
+    let equals = place(&text, start, end, 61);
+    let value = if equals < end { equals + 1 } else { end };
+    Pair {
+        key: Span { start: start, end: equals },
+        value: Span { start: value, end: end },
+        next: end,
+        found: start < n,
+    }
+}
+
+pub fn pairs_line(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    add(&mut out, b"P");
+    if text.len() > MAX_INPUT {
+        add(&mut out, b" L");
+        return;
+    }
+    let mut pair = next_pair(&text, 0);
+    while pair.found
+        decreases text.len() - pair.key.start
+    {
+        add_byte(&mut out, 32);
+        add_number(&mut out, pair.key.start as u64);
+        add_byte(&mut out, 44);
+        add_number(&mut out, pair.key.end as u64);
+        add_byte(&mut out, 44);
+        add_number(&mut out, pair.value.start as u64);
+        add_byte(&mut out, 44);
+        add_number(&mut out, pair.value.end as u64);
+        add_byte(&mut out, 44);
+        let key = decode(&text[pair.key.start..pair.key.end]);
+        add_hex(&mut out, &key);
+        add_byte(&mut out, 44);
+        let value = decode(&text[pair.value.start..pair.value.end]);
+        add_hex(&mut out, &value);
+        pair = next_pair(&text, pair.next);
+    }
+}
+
+// ---- Numbers ----
+
+// The errors of str::parse, with the numbers that the driver prints.
+const EMPTY: u8 = 1;
+const INVALID: u8 = 2;
+const LARGE: u8 = 3;
+const SMALL: u8 = 4;
+const NOT_BOOL: u8 = 5;
+
+#[derive(Copy)]
+struct Number {
+    error: u8,
+    negative: bool,
+    size: u128,
+}
+
+fn no_number(error: u8) -> Number {
+    Number { error: error, negative: false, size: 0 }
+}
+
+/// from_ascii_radix for an integer type of `bits` bits.
+fn integer(text: &[u8], bits: u32, signed: bool) -> Number {
+    let n = text.len();
+    if n == 0 { return no_number(EMPTY); }
+    let sign = text[0] == 43 || (text[0] == 45 && signed);
+    if n == 1 && (text[0] == 43 || text[0] == 45) { return no_number(INVALID); }
+    let negative = sign && text[0] == 45;
+    let most = if !signed { (1u128 << bits) - 1 } else if negative { 1u128 << (bits - 1) } else { (1u128 << (bits - 1)) - 1 };
+    let error = if negative { SMALL } else { LARGE };
+    let mut size = 0u128;
+    let start = if sign { 1usize } else { 0 };
+    for i in start..n {
+        if text[i] < 48 || text[i] > 57 { return no_number(INVALID); }
+        size = size * 10 + (text[i] - 48) as u128;
+        if size > most { return no_number(error); }
+    }
+    Number { error: 0, negative: negative && size > 0, size: size }
+}
+
+fn add_value(out: &mut Vec<u8>, n: Number) uses alloc {
+    if n.negative { add_byte(&mut out, 45); }
+    add_number(&mut out, n.size as u64);
+}
+
+fn boolean(text: &[u8]) -> u64 {
+    if same(&text, b"true") { return 1; }
+    if same(&text, b"false") { 0 } else { 2 }
+}
+
+pub fn scalars_line(out: &mut Vec<u8>, input: &[u8]) uses alloc {
+    let text = decode(&input);
+    add(&mut out, b"S");
+    for kind in 0u32..8 {
+        let number = integer(&text, 8u32 << (kind % 4), kind >= 4);
+        add_byte(&mut out, 32);
+        add_number(&mut out, number.error as u64);
+        add_byte(&mut out, 58);
+        add_value(&mut out, number);
+    }
+    add_byte(&mut out, 32);
+    let truth = boolean(&text);
+    add_number(&mut out, truth);
+}
+
+// ---- Structs ----
+
+/// A struct as a service derives Deserialize for it. The fields are one text
+/// with a space between them. Each is NAME:KIND, a question mark if it is an
+/// Option, and the variants of an enum with commas between them.
+pub struct Schema {
+    /// 1 for web::Query, 2 for web::Form, 0 for the bare error text.
+    pub frame: u8,
+    pub deny_unknown: bool,
+    pub fields: Vec<u8>,
+}
+
+// The kinds 1 to 5 are u64, u8, u32, i64 and i32.
+const STRING: u8 = 0;
+const BOOL: u8 = 6;
+pub const ENUM: u8 = 7;
+
+#[derive(Copy)]
+pub struct Field {
+    pub name: Span,
+    pub kind: u8,
+    pub optional: bool,
+    pub variants: Span,
+}
+
+pub fn field(fields: &[u8], index: usize) -> Field {
+    let at = item(&fields, 32, index);
+    let colon = place(&fields, at.start, at.end, 58);
+    let optional = colon + 2 < at.end && fields[colon + 2] == 63;
+    let variants = if optional { colon + 3 } else { colon + 2 };
+    Field {
+        name: Span { start: at.start, end: colon },
+        kind: fields[colon + 1] - 48,
+        optional: optional,
+        variants: Span { start: variants, end: at.end },
+    }
+}
+
+/// The names of the fields with commas between them.
+fn names(fields: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = count(&fields, 32);
+    for i in 0usize..n {
+        let f = field(&fields, i);
+        if i > 0 { add_byte(&mut out, 44); }
+        add(&mut out, &fields[f.name.start..f.name.end]);
+    }
+    out
+}
+
+fn add_quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    add_byte(&mut out, 96);
+    add(&mut out, &text);
+    add_byte(&mut out, 96);
+}
+
+/// serde's text for a name that is not in the list: `kind` is field or variant.
+fn unknown(out: &mut Vec<u8>, kind: &[u8], name: &[u8], list: &[u8]) uses alloc {
+    add(&mut out, b"unknown ");
+    add(&mut out, &kind);
+    add_byte(&mut out, 32);
+    add_quoted(&mut out, &name);
+    let n = count(&list, 44);
+    if n == 0 {
+        add(&mut out, b", there are no ");
+        add(&mut out, &kind);
+        add_byte(&mut out, 115);
+        return;
+    }
+    add(&mut out, b", expected ");
+    if n > 2 { add(&mut out, b"one of "); }
+    for i in 0usize..n {
+        if i > 0 && n == 2 { add(&mut out, b" or "); }
+        if i > 0 && n > 2 { add(&mut out, b", "); }
+        let at = item(&list, 44, i);
+        add_quoted(&mut out, &list[at.start..at.end]);
+    }
+}
+
+fn number_error(out: &mut Vec<u8>, error: u8) uses alloc {
+    match error {
+        1 => add(&mut out, b"cannot parse integer from empty string"),
+        2 => add(&mut out, b"invalid digit found in string"),
+        3 => add(&mut out, b"number too large to fit in target type"),
+        4 => add(&mut out, b"number too small to fit in target type"),
+        _ => add(&mut out, b"provided string was not `true` or `false`"),
+    }
+}
+
+fn read_variant(out: &mut Vec<u8>, error: &mut Vec<u8>, variants: &[u8], text: &[u8]) -> bool uses alloc {
+    let which = find(&variants, 44, &text);
+    if which == count(&variants, 44) {
+        unknown(&mut error, b"variant", &text, &variants);
+        return false;
+    }
+    add_number(&mut out, which as u64);
+    true
+}
+
+/// Read one value. Returns whether it is right, and writes its text for the
+/// driver's line or the error.
+fn read_value(out: &mut Vec<u8>, error: &mut Vec<u8>, f: Field, fields: &[u8], text: &[u8]) -> bool uses alloc {
+    if f.kind == STRING {
+        add_byte(&mut out, 115);
+        add_hex(&mut out, &text);
+        return true;
+    }
+    if f.kind == BOOL {
+        let value = boolean(&text);
+        if value == 2 {
+            number_error(&mut error, NOT_BOOL);
+            return false;
+        }
+        add_number(&mut out, value);
+        return true;
+    }
+    if f.kind == ENUM {
+        let known = read_variant(&mut out, &mut error, &fields[f.variants.start..f.variants.end], &text);
+        return known;
+    }
+    let bits = if f.kind == 1 || f.kind == 4 { 64u32 } else if f.kind == 2 { 8 } else { 32 };
+    let number = integer(&text, bits, f.kind >= 4);
+    if number.error != 0 {
+        number_error(&mut error, number.error);
+        return false;
+    }
+    add_value(&mut out, number);
+    true
+}
+
+/// serde's visit_map: read the pairs in order, stop at the first error, then
+/// look for missing fields in the order of the struct. Returns whether the
+/// struct is built, and writes the values with a space before each or the error.
+fn read_struct(out: &mut Vec<u8>, error: &mut Vec<u8>, schema: &Schema, input: &[u8]) -> bool uses alloc {
+    let n = count(&schema.fields, 32);
+    let list = names(&schema.fields);
+    let mut values: Vec<u8> = vec_new();
+    let mut start = [0usize; 16];
+    let mut end = [0usize; 16];
+    assert n <= FIELDS;
+    let mut pair = next_pair(&input, 0);
+    while pair.found
+        decreases input.len() - pair.key.start
+    {
+        let key = decode(&input[pair.key.start..pair.key.end]);
+        let i = find(&list, 44, &key);
+        if i < n {
+            // A value that was read is never an empty text.
+            if end[i] > 0 {
+                add(&mut error, b"duplicate field ");
+                add_quoted(&mut error, &key);
+                return false;
+            }
+            let value = decode(&input[pair.value.start..pair.value.end]);
+            let f = field(&schema.fields, i);
+            start[i] = values.len();
+            let right = read_value(&mut values, &mut error, f, &schema.fields, &value);
+            if !right { return false; }
+            end[i] = values.len();
+        } else if schema.deny_unknown {
+            unknown(&mut error, b"field", &key, &list);
+            return false;
+        }
+        pair = next_pair(&input, pair.next);
+    }
+    for i in 0usize..n {
+        let f = field(&schema.fields, i);
+        add_byte(&mut out, 32);
+        if end[i] > 0 { add(&mut out, &values[start[i]..end[i]]); }
+        else if f.optional { add_byte(&mut out, 45); }
+        else {
+            add(&mut error, b"missing field ");
+            add_quoted(&mut error, &schema.fields[f.name.start..f.name.end]);
+            return false;
+        }
+    }
+    true
+}
+
+pub fn typed_line(out: &mut Vec<u8>, schema: &Schema, input: &[u8]) uses alloc {
+    if input.len() > MAX_INPUT {
+        add(&mut out, b"D L");
+        return;
+    }
+    let mut values: Vec<u8> = vec_new();
+    let mut error: Vec<u8> = vec_new();
+    let built = read_struct(&mut values, &mut error, &schema, &input);
+    if built {
+        add(&mut out, b"D OK");
+        add(&mut out, &values);
+        return;
+    }
+    let mut message: Vec<u8> = vec_new();
+    if schema.frame == 1 { add(&mut message, b"Query deserialize error: "); }
+    if schema.frame == 2 { add(&mut message, b"Parse error: "); }
+    add(&mut message, &error);
+    if schema.frame == 2 { add_byte(&mut message, 46); }
+    add(&mut out, b"D ERR ");
+    add_hex(&mut out, &message);
+}
+
+// ---- The driver's record of a struct ----
+
+fn add_flag(out: &mut Vec<u8>, flag: bool) uses alloc {
+    if flag { add_byte(&mut out, 1); } else { add_byte(&mut out, 0); }
+}
+
+/// Two bytes for the size, then the list with spaces between the items.
+fn add_list(out: &mut Vec<u8>, list: &[u8]) uses alloc {
+    add_byte(&mut out, (list.len() / 256) as u8);
+    add_byte(&mut out, (list.len() % 256) as u8);
+    for i in 0usize..list.len() {
+        let c = if list[i] == 44 { 32u8 } else { list[i] };
+        add_byte(&mut out, c);
+    }
+}
+
+pub fn typed_payload(schema: &Schema, input: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = count(&schema.fields, 32);
+    add_byte(&mut out, schema.frame);
+    add_flag(&mut out, schema.deny_unknown);
+    add_byte(&mut out, n as u8);
+    let list = names(&schema.fields);
+    add_list(&mut out, &list);
+    for i in 0usize..n {
+        let f = field(&schema.fields, i);
+        add_byte(&mut out, f.kind);
+        add_flag(&mut out, f.optional);
+        add_list(&mut out, &schema.fields[f.variants.start..f.variants.end]);
+    }
+    add(&mut out, &input);
+    out
+}

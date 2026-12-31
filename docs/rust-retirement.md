@@ -171,7 +171,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 43 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 41 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 43 now.
 | `p256` | `bench.py`, `compare.py`, `crate_vectors.py`, `ct_check.py`, `p256_ref.py`, `stack_residue.py` | [compare.sh](../libraries/p256/conformance/compare.sh) with archived answers of OpenSSL, a model and the crate, [bench.sh](../libraries/p256/conformance/bench.sh), and the [machine-code check and stack probe](../libraries/p256/conformance/ct) with archived release C | the stack probe in C, which was inside `stack_residue.py`, because Makoto cannot read memory that it did not write. New release C after a change of `src/p256.mkt` still needs the Rust compiler |
 | `ciborium` | `compare.py`, `reference.py` | [compare.sh](../libraries/ciborium/conformance/compare.sh) with a [Makoto reference](../libraries/ciborium/conformance/reference) on an independent [CBOR model](../libraries/ciborium/conformance/model) | |
 | `webauthn` | `compare.py`, `reference.py` | [compare.sh](../libraries/webauthn/conformance/compare.sh) with a [Makoto reference](../libraries/webauthn/conformance/reference) for both verifiers, on top of the [CBOR model](../libraries/ciborium/conformance/model) of `ciborium` | |
+| `serde_urlencoded` | `compare.py`, `compare_text.py` | [compare.sh](../libraries/serde_urlencoded/conformance/compare.sh) with a [Makoto reference](../libraries/serde_urlencoded/conformance/reference) that also runs the crates' own expectations | |
 
 ## Python tools in formal verification
 
