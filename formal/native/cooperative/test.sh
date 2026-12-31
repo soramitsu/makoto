@@ -30,21 +30,23 @@ awk 'BEGIN {
     split("5000 2550 625 420 256 256 256", n)
     for (i=1; i<=7; i++) for (j=0; j<n[i]; j++) print substr("shapklr", i, 1), j
 }' >"$tmp/rows"
-cp "$tmp/rows" "$tmp/rust.txt"
-cp "$tmp/rows" "$tmp/lean.txt"
-"$bin" transcripts "$tmp" "$tmp" >"$tmp/result"
+mkdir "$tmp/makoto" "$tmp/lean"
+cp "$tmp/rows" "$tmp/makoto/makoto.txt"
+cp "$tmp/rows" "$tmp/lean/lean.txt"
+transcripts() { "$bin" transcripts "$tmp/makoto" "$tmp/lean" "$@"; }
+transcripts >"$tmp/result"
 echo "9363 observations Counter({'s': 5000, 'h': 2550, 'a': 625, 'p': 420, 'k': 256, 'l': 256, 'r': 256})" |
     cmp - "$tmp/result"
+reject transcripts extra
 for k in s h a p k l r; do
-    sed "s/^$k 0$/$k 1/" "$tmp/rows" >"$tmp/lean.txt"
-    reject "$bin" transcripts "$tmp" "$tmp"
+    sed "s/^$k 0$/$k 1/" "$tmp/rows" >"$tmp/lean/lean.txt"
+    reject transcripts
 done
 for edit in '1d' '1s/^s/h/' '1s/^s/x/' '1s/ //'; do
-    sed "$edit" "$tmp/rows" >"$tmp/lean.txt"
-    cp "$tmp/lean.txt" "$tmp/rust.txt"
-    reject "$bin" transcripts "$tmp" "$tmp"
+    sed "$edit" "$tmp/rows" >"$tmp/lean/lean.txt"
+    cp "$tmp/lean/lean.txt" "$tmp/makoto/makoto.txt"
+    reject transcripts
 done
-reject "$bin" transcripts "$tmp" "$tmp" extra
 echo 'Checked 9,363 observations, seven changed answers, four invalid pairs and an extra argument.'
 
 # These are the digests that the pinned report has for the program and for
