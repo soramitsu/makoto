@@ -1917,7 +1917,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-112,843 statements, including rules for byte offsets, nested writes,
+112,873 statements, including rules for byte offsets, nested writes,
 integer vectors and linked lemmas. The [standard library survey](../docs/native-proof-tasks.md#independent-library-and-release-replay-on-2026-12-30)
 matched 3,252 ordered statements across 23 of 118 imports. The other
 95 imports still need translation or proof support. The

@@ -628,6 +628,11 @@ fn cast_hint(catalog: &[u64], s: &[u8], owner: usize, decl: usize, op: usize) ->
     return type_code_in(&catalog, &s, target);
 }
 
+fn indexed_record_field(kind: usize) -> bool {
+    return kind == 15 || kind == 54 || kind == 56 || kind == 91 || kind == 70
+        || kind == 73 || kind == 75 || kind == 16777504 || kind == 93 || vector_element(kind) != 0;
+}
+
 // Proof-only machine scalars occupy the unused gap between record
 // and enum identifiers. No executable type can name a saved value.
 fn field_hint(catalog: &[u64], s: &[u8], owner: usize, decl: usize, method: usize, kind: usize) -> usize {
@@ -791,6 +796,12 @@ fn removed_member(catalog: &[u64], s: &[u8], root: usize, field: usize) -> usize
     return 0;
 }
 
+fn record_binding_type(catalog: &[u64], s: &[u8], kind: usize, decl: usize) -> usize {
+    let field = projection_field_in(&catalog, &s, kind, decl);
+    if field >= s.len() { return 0; }
+    return type_code_in(&catalog, &s, param_annotation(&s, field));
+}
+
 pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) -> usize {
     if decl >= s.len() || fuel == 0 { return 0; }
     let sep: usize = next(&s, decl);
@@ -799,7 +810,8 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
         if at(&s, typed, b"Seq") && ghost_name(&catalog, &s, owner, decl) { return 53; }
         return formal_type(&catalog, &s, typed);
     }
-    if at(&s, sep, b",") || at(&s, sep, b")") {
+    let capture: bool = capture_separator(&s, sep);
+    if capture {
         let f = pair_source(&catalog, &s, decl);
         if f < s.len() { return binding_component(result_type_in(&catalog, &s, f), at(&s, sep, b",")); }
     }
@@ -816,9 +828,7 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
             if owned_record_in(&catalog, &s, plain) { plain = 0; }
         }
         if scalar_record(&s, plain) && !linear_in(&catalog, &s, plain) {
-            let field = projection_field_in(&catalog, &s, plain, decl);
-            if field >= s.len() { return 0; }
-            return type_code_in(&catalog, &s, param_annotation(&s, field));
+            return record_binding_type(&catalog, &s, plain, decl);
         }
     }
     if record_binding(&s, sep) {
@@ -829,9 +839,7 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
         let binding = lookup_in(&catalog, &s, owner, value, value);
         let kind = infer(&catalog, &s, owner, binding, fuel - 1);
         if !linear_in(&catalog, &s, kind) && !at(&s, next(&s, binding), b"}") { return 0; }
-        let field = projection_field_in(&catalog, &s, kind, decl);
-        if field >= s.len() { return 0; }
-        return type_code_in(&catalog, &s, param_annotation(&s, field));
+        return record_binding_type(&catalog, &s, kind, decl);
     }
     if at(&s, sep, b"in") {
         // Keep the induction variable at the width of a suffixed lower
@@ -843,7 +851,6 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
         }
         return 6;
     }
-    let capture: bool = capture_separator(&s, sep);
     if !capture && !at(&s, sep, b"=") { return 0; }
     let mut p: usize = next(&s, sep);
     if !capture && ident(&s, p) && at(&s, next(&s, p), b"[") {
@@ -1283,7 +1290,7 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
                         if kind == 73 || kind == 75 { return 6; }
                         return 3;
                     }
-                    if kind == 15 || kind == 54 || kind == 56 || kind == 91 || kind == 70 || kind == 73 || kind == 75 || kind == 16777504 || kind == 93 || vector_element(kind) != 0 {
+                    if indexed_record_field(kind) {
                         if at(&s, tail, b"[") { return indexed_type(kind); }
                         if at(&s, tail, b".") && at(&s, next(&s, tail), b"len") {
                             let open = next(&s, next(&s, tail));
