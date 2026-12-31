@@ -5,6 +5,8 @@
 # passes their documents on, runs the linked programs and Lean and compares
 # the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: integrated_proof.sh --packet DIR --arm DIR --effects DIR [--jobs N] OUTPUT'
@@ -18,18 +20,13 @@ usage() {
 }
 # shellcheck source=effect_host.sh
 . "$here/effect_host.sh"
+# shellcheck source=memory_trials.sh
+. "$here/memory_trials.sh"
 stage=$work/stage
 data=$work/data
 mkdir "$stage"
 bindings=$here/a32_bindings/bindings.json
 scalar=$here/scalar_selection/profile.json
-memory=$here/memory_receipt/profile.json
-choices=$here/choice_trials/choices.json
-
-# source_file NAME prints the path of a checked Arm source.
-source_file() {
-    printf '%s/arm/%03d' "$stage" "$(jq --arg name "$1" 'index($name)+1' "$stage/names.json")"
-}
 
 # The helpers that both A32 readers use, as $stage/helpers.{sail,c}.
 a32_helpers() {
@@ -57,7 +54,8 @@ a32_arithmetic() {
 
 # a32_shifts OUTPUT SAIL C
 a32_shifts() {
-    [ "$(proof_value "$2" /Bit)" = 'function Bit(b) = b[0]' ] || proof_die 'wrong source bit selector'
+    selector=$(proof_value "$2" /Bit) || exit 1
+    [ "$selector" = 'function Bit(b) = b[0]' ] || refuse 'wrong source bit selector'
     proof_json "$bindings" /shifts >"$1.names"
     jq -c '.+["Bit","__id"]' "$1.names" >"$1.compiled"
     paired_helpers "$1" shifts "$2" "$3" "$1.names" "$1.compiled"
@@ -67,7 +65,7 @@ a32_shifts() {
 # a32_project OUTPUT KEY SIGNATURE SAIL C projects one instruction.
 a32_project() {
     set -- "$1" "$2" "$3" "$4" "$5" "$1.part"
-    { printf 'function __body() = {'; cat "$4"; printf '}'; } >"$6.text"
+    { printf 'function __body() = {' && cat "$4" && printf '}'; } >"$6.text" || exit 1
     helper_tree "$6.sail" __body "$6.text" false :flat-s
     proof_call "$6.prepared" a32_reader prepare "$5"
     printf '%s' "$2" >"$6.key"
@@ -92,6 +90,7 @@ a32_inputs() {
     done
     arm_sources "$opt_packet" "$stage"
     effect_declarations "$stage"
+    same "$(stage_pin formals/model)" "$(joint_pin combined original)" || proof_die 'wrong C model'
     arm_model "$opt_arm" "$stage"
     signatures=$parent/formals/signatures.json
     jq -c --slurpfile plan "$bindings" '[to_entries[]|select(.value.file==$plan[0].file)|.key]' \
@@ -135,7 +134,7 @@ a32_rows() {
         proof_call "$example.json" json_packets merge "$example.projection" "$example.bodies"
         set -- "$@" "$example.json"
     done <"$stage/selected.rows"
-    proof_archive array "$@" >"$stage/rows.json"
+    archive_answer array "$@" >"$stage/rows.json"
 }
 
 # Every edit of an instruction, a helper or the runtime must be refused.
@@ -146,30 +145,37 @@ a32_controls() {
         json "$example.pair" '[%1,%2]' "$example.sail" "$example.c"
         set -- "$@" "$example.pair"
     done
-    proof_archive array "$@" >"$stage/pairs"
+    archive_answer array "$@" >"$stage/pairs"
     json "$stage/request" '[$1,[$2,$3]]' "$stage/pairs" "$stage/helpers.sail" "$stage/helpers.c"
     proof_call "$stage/changed" a32_bindings controls "$bindings" "$stage/request"
     proof_call "$stage/changes" json_packets lines "$stage/changed"
+    refused=0
     while read -r row; do
         printf '%s\n' "$row" >"$stage/change"
-        if (a32_control) >/dev/null 2>&1; then proof_die "accepted $(proof_value "$stage/change" /1)"; fi
+        control a32_control
+        [ "$accepted" = false ] || proof_die "accepted $(proof_value "$stage/change" /1)"
         rm -f "$stage"/control.*
+        refused=$((refused+1))
     done <"$stage/changes"
     { cat "$stage/lib/sail.c"; printf ' '; } >"$stage/changed.c"
     refuses a32_runtime repair "$stage/changed.c" || proof_die 'accepted runtime'
+    refused=$((refused+1))
     jq -c '[.[][1]]|group_by(.)|map({(.[0]):length})|add+{runtime:1}' "$stage/changed" >"$stage/controls"
-    [ "$(jq -c '[([.[]]|add),.runtime]' "$stage/controls")" = '[357,1]' ] || proof_die 'different mutation coverage'
+    [ "$refused $(jq -c '[([.[]]|add),.runtime]' "$stage/controls")" = '357 [357,1]' ] ||
+        proof_die 'different mutation coverage'
 }
 a32_control() {
     side=$(proof_json "$stage/change" /2)
     proof_call "$stage/control.edit" json_packets text "$stage/change" /4
-    if [ "$(proof_json "$stage/change" /3)" = null ]; then
-        example=$stage/examples/$(printf %03d "$(proof_json "$stage/change" /0)")
+    name=$(proof_json "$stage/change" /3)
+    if [ "$name" = null ]; then
+        index=$(proof_json "$stage/change" /0)
+        example=$stage/examples/$(printf %03d "$index")
+        key=$(cat "$example.key")
         cp "$example.sail" "$stage/control.0"
         cp "$example.c" "$stage/control.1"
         cp "$stage/control.edit" "$stage/control.$side"
-        a32_project "$stage/control.reply" "$(cat "$example.key")" "$example.signature" \
-            "$stage/control.0" "$stage/control.1"
+        a32_project "$stage/control.reply" "$key" "$example.signature" "$stage/control.0" "$stage/control.1"
         return
     fi
     name=$(proof_value "$stage/change" /3)
@@ -197,7 +203,8 @@ a32() {
     proof_call "$data/arith-shiftr.patch" a32_runtime patch "$stage/lib/sail.c"
     a32_controls
     for file in "$parent"/join/*.lean; do proof_place "$file" "${file##*/}"; done
-    for name in $(jq -r '.modules[]' "$bindings"); do proof_place "$here/$name.lean" "$name.lean"; done
+    modules=$(listed '.modules[]' "$bindings")
+    for name in $modules; do proof_place "$here/$name.lean" "$name.lean"; done
     proof_call "$data/EffectA32Rows.lean" wire_tables program "$stage/wires" \
         "$here/wire_tables/EffectA32Rows.lean.in" "$stage/rows.json" "$stage/calls"
     pin=$(proof_value "$bindings" /report)
@@ -239,7 +246,7 @@ a32_trials() {
             counts='{"blocked":28,"excluded":7360,"normal":70319,"pc":448,"regression":1}'
             repaired=
         fi
-        [ "$(proof_archive compact "$stage/$name/metadata")" = "$counts" ] || proof_die 'different native domain'
+        [ "$(archive_answer compact "$stage/$name/metadata")" = "$counts" ] || proof_die 'different native domain'
         if [ -n "$opt_archive" ]; then take "$opt_archive/$name.bin" "$data/$name.bin" 16777216
         else
             boot_link "$opt_packet" "$opt_object" "$opt_gmp" "${opt_clang:-/usr/bin/clang}" trial \
@@ -267,16 +274,16 @@ a32_receipt() {
         "$(stage_pin effects/report)" >"$stage/parents"
     jq -c --slurpfile joint "$(joint_profile combined)" '.runtime+{"sail.c":$joint[0].originalRuntime}' \
         "$(joint_profile policy)" >"$stage/runtime"
-    json "$stage/more" "{\"file\":\$1/file,\"targets\":$(proof_archive count "$stage/rows.json"),
-        \"excluded\":\$1/vmrs,\"calls\":$(proof_archive count "$stage/calls"),\"programs\":57,\"arguments\":675,
+    json "$stage/more" "{\"file\":\$1/file,\"targets\":$(archive_answer count "$stage/rows.json"),
+        \"excluded\":\$1/vmrs,\"calls\":$(archive_answer count "$stage/calls"),\"programs\":57,\"arguments\":675,
         \"native\":{\"baseline\":\$2,\"clamped\":\$3},\"executables\":\$4,\"runtime\":\$5,
         \"corrected\":\$6/runtime/sail.c,\"controls\":\$7,\"normal_shifts\":1025,\"rejected_rrx\":255,
         \"modules\":$((modules)),\"boundary\":\$8}" "$bindings" "$stage/baseline/facts" "$stage/clamped/facts" \
         "$stage/executables" "$stage/runtime" "$(joint_profile policy)" "$stage/controls" "$stage/boundary"
     proof_call "$stage/report" json_packets merge "$stage/facts" "$stage/parents" "$stage/more"
-    proof_archive modules "$work/logs" .log >"$work/logs.json"
+    archive_answer modules "$work/logs" .log >"$work/logs.json"
     printf '%s' "$audited" >"$work/tmp/audited.json"
-    proof_archive seal pretty "$data" "$stage/report" logs "$work/logs.json" \
+    archive_answer seal pretty "$data" "$stage/report" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" >/dev/null || exit 1
 }
 
@@ -310,11 +317,13 @@ scalar_calls() { proof_call "$2" choice_trials calls "$1"; }
 scalar_programs() {
     trace_words
     take "$opt_integrated/targets.csv" "$stage/inventory" 2097152 "$(proof_value "$scalar" /inventory)"
-    proof_call "$stage/pool" scalar_selection pool "$scalar" "$stage/inventory"
+    proof_call "$stage/reply" scalar_selection pool "$scalar" "$stage/inventory"
+    proof_call "$stage/pool" json_packets keys "$stage/reply"
     proof_call "$stage/rows" json_packets rows "$stage/pool" - "$parent/values/targets.json"
     proof_call "$stage/pooled" json_packets object "$stage/rows"
     scalar_calls "$stage/pooled" "$stage/calls"
-    proof_call "$stage/selected" scalar_selection select "$scalar" "$stage/inventory" "$stage/calls"
+    proof_call "$stage/chosen" scalar_selection select "$scalar" "$stage/inventory" "$stage/calls"
+    proof_call "$stage/selected" json_packets keys "$stage/chosen"
     effect_declarations "$stage"
     enums=$here/scalar_samples/enums.json
     base=$(source_file src/v8_base.sail)
@@ -331,7 +340,7 @@ scalar_programs() {
         "$stage/sail.json" "$stage/c.json" "$stage/sail.traces" "$stage/c.traces" "$parent/values/targets.json"
     proof_call "$stage/lines" json_packets lines "$stage/rows"
     effect_named "$stage/selected" "$stage/lines" "$stage/bodies"
-    json "$stage/request" '[$1,$2]' "$stage/selected" "$stage/bodies"
+    json "$stage/request" '[$1,$2]' "$stage/chosen" "$stage/bodies"
     proof_call "$stage/reply" scalar_selection readback "$scalar" "$stage/request"
     proof_split "$stage/reply" "$stage/index" "$stage/wire"
 }
@@ -389,10 +398,9 @@ scalar_edits() {
         else mode=scalar-helpers table=$stage/scalar.sail key=$name; fi
         json "$stage/part" "{\"$key\":\$1/2}" "$stage/edit"
         proof_call "$stage/table" json_packets merge "$table" "$stage/part"
-        if (scalar_compare "$stage/trial" "$stage/table" "$compiled" "$mode") 2>"$stage/refusal"; then
-            proof_die "accepted changed $name"
-        fi
-        [ "$(cat "$stage/refusal")" = "$(proof_value "$stage/edit" /3)" ] || proof_die "wrong scalar refusal $name"
+        control scalar_compare "$stage/trial" "$stage/table" "$compiled" "$mode"
+        [ "$accepted" = false ] || proof_die "accepted changed $name"
+        same "$(cat "$work/refusal")" "$(proof_value "$stage/edit" /3)" || proof_die "wrong scalar refusal $name"
         rm -f "$stage"/trial.*
         edits=$((edits+1))
     done <"$stage/edit.rows"
@@ -413,8 +421,9 @@ scalar_execution() {
 scalar_lean() {
     proof_lean "$opt_lean_bin"
     mkdir "$work/runner"
-    cp "$data/inputs.bin" "$data/outputs.bin" "$data/ConcreteScalarRunner.lean" "$work/runner/"
-    for name in $(jq -r '.modules[]' "$scalar") ConcreteScalarRows; do
+    cp "$data/inputs.bin" "$data/outputs.bin" "$blobs/ConcreteScalarRunner.lean" "$work/runner/"
+    modules=$(listed '.modules[]' "$scalar")
+    for name in $modules ConcreteScalarRows; do
         cp "$stage/modules/$name.lean" "$work/runner/"
         scalar_command -o "$name.olean" "$name.lean" >/dev/null
     done
@@ -465,7 +474,7 @@ scalars() {
     scalar_sample "$data/driver.c" driver "$here/scalar_samples/driver.c.in" "$enums" "$stage/abi" "$model"
     scalar_sample "$data/inputs.bin" inputs
     proof_call "$stage/states" scalar_eval "$stage/wire" "$enums" "$data/inputs.bin"
-    size=$((272*192*$(proof_archive count "$stage/wire")))
+    size=$((272*192*$(archive_answer count "$stage/wire")))
     head -c "$size" "$stage/states" >"$stage/expected"
     tail -c "+$((size+1))" "$stage/states" >"$stage/dynamic"
     scalar_calls "$stage/programs" "$stage/static"
@@ -473,31 +482,34 @@ scalars() {
     proof_call "$stage/receipt" scalar_selection report "$scalar" "$stage/request"
     proof_json "$stage/receipt" /1 >"$stage/facts"
     mkdir "$stage/modules"
-    for name in $(jq -r '.modules[]' "$scalar"); do cp "$here/$name.lean" "$stage/modules/"; done
+    modules=$(listed '.modules[]' "$scalar")
+    for name in $modules; do cp "$here/$name.lean" "$stage/modules/"; done
     proof_call "$stage/modules/ConcreteScalarRows.lean" scalar_rows "$stage/wire"
-    cp "$here/ConcreteScalarRunner.lean" "$data/ConcreteScalarRunner.lean"
+    blobs=$stage/blobs
+    mkdir "$blobs"
+    cp "$here/ConcreteScalarRunner.lean" "$blobs/"
     if [ -n "$opt_archive" ]; then take "$opt_archive/outputs.bin" "$data/outputs.bin" 16777216
     else scalar_execution; fi
     scalar_sample "$stage/difference" difference "$stage/expected" "$data/outputs.bin"
-    [ "$(proof_archive count "$stage/difference")" = 0 ] || proof_die "$(jq -r '"(\u0027\(.[0])\u0027, \(.[1]), [" +
+    [ "$(archive_answer count "$stage/difference")" = 0 ] || proof_die "$(jq -r '"(\u0027\(.[0])\u0027, \(.[1]), [" +
         (.[2]|map("("+(map(tostring)|join(", "))+")")|join(", "))+"])"' "$stage/difference")"
     if [ -n "$opt_archive" ]; then take "$opt_archive/execution.txt" "$data/execution.txt" 1024
     else scalar_lean; fi
-    [ "$(cat "$data/execution.txt")" = "$(proof_json "$stage/facts" /states) states matched" ] ||
-        proof_die 'wrong Lean replay'
+    printf '%s states matched\n' "$(proof_json "$stage/facts" /states)" >"$stage/matched"
+    cmp -s "$stage/matched" "$data/execution.txt" || proof_die 'wrong Lean replay'
     scalar_mismatches
     scalar_receipt
 }
 
 # One flipped bit of the post-states must be found at its exact place.
 scalar_mismatches() {
-    post=$(proof_archive count "$scalar" /post)
+    post=$(archive_answer count "$scalar" /post)
     i=0
     while [ "$i" -lt "$post" ]; do
         proof_call "$stage/reply" scalar_selection mismatch "$scalar" "$stage/names" "$stage/expected" "$i"
         proof_split "$stage/reply" "$stage/detail" "$stage/changed"
         scalar_sample "$stage/difference" difference "$stage/expected" "$stage/changed"
-        [ "$(cat "$stage/difference")" = "$(cat "$stage/detail")" ] || proof_die 'wrong scalar mismatch location'
+        same "$(cat "$stage/difference")" "$(cat "$stage/detail")" || proof_die 'wrong scalar mismatch location'
         i=$((i+1))
         edits=$((edits+1))
     done
@@ -509,8 +521,8 @@ scalar_receipt() {
         "$(stage_pin formals/report)" "$(effect_pin graph)" "$(effect_pin values)" \
         "$(proof_value "$scalar" /inventory)" >"$stage/parents"
     printf '{"saturation":%s,"bankRoutes":%s,"mutations":%s}\n' \
-        "$(proof_archive count "$stage/helpers" /0/saturate)" \
-        "$(proof_archive count "$stage/helpers" /1/routes)" "$edits" >"$stage/more"
+        "$(archive_answer count "$stage/helpers" /0/saturate)" \
+        "$(archive_answer count "$stage/helpers" /1/routes)" "$edits" >"$stage/more"
     proof_call "$stage/report" json_packets merge "$stage/facts" "$stage/parents" "$stage/more"
     json "$stage/tables" '{"targets":$1/0,"programs":$2,"helperRows":$3/0,"banks":$3/1}' "$stage/receipt" \
         "$stage/programs" "$stage/helpers"
@@ -518,149 +530,6 @@ scalar_receipt() {
     for file in "$stage"/modules/*.lean; do proof_place "$file" "${file##*/}"; done
     jq -r '"\(.targets) integer bodies, \(.states) post-states"' "$stage/report"
     seal_report "$(proof_value "$scalar" /report)" "$stage/report" "$scalar" 1 ''
-}
-
-# receipt OUTPUT MODE FILE... for the reader of the memory trials.
-receipt() {
-    receipt_output=$1
-    receipt_mode=$2
-    shift 2
-    proof_call "$receipt_output" memory_receipt "$receipt_mode" "$memory" "$@"
-}
-
-# Compare both dispatchers for the load and store group and follow every
-# MOPS opcode to its handler. Leave labels, words, effects, resume and
-# choices in $stage and the setup rows of the four handlers.
-memory_tables() {
-    proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
-    sail=$(source_file src/instrs64.sail)
-    decoder_clauses "$stage"
-    decoder_unit "$stage/group" A64_LoadStore "$spans" "$model"
-    decoder_unit "$stage/root" A64 "$spans" "$model"
-    proof_json "$stage/dispatch" /0/A64_LoadStore >"$stage/load"
-    json "$stage/request" '[$1,$2/0,$3/1/A64_LoadStore,$2/1,$3/2/A64,$4/0,$4/1]' "$stage/load" \
-        "$stage/group" "$stage/dispatch" "$stage/root"
-    receipt "$stage/routes" routes "$stage/request"
-    jq -c '[.[].target|select(contains("mcpymset"))]|unique' "$stage/load" >"$stage/names"
-    proof_call "$stage/decoders" joint_build bodies "$stage/names" "$spans" "$model"
-    proof_call "$stage/reply" mops_dispatch labels "$sail" "$stage/load" "$parent/mops/sites.json" \
-        "$stage/decoders"
-    proof_json "$stage/reply" /0 >"$stage/labels"
-    proof_json "$stage/reply" /1 >"$stage/selectors"
-    proof_call "$stage/opcodes" mops_trials opcodes "$stage/selectors"
-    proof_call "$stage/words" mops_dispatch paths "$stage/routes" "$stage/load" "$stage/selectors" "$stage/opcodes"
-    proof_call "$stage/names" mops_dispatch names
-    proof_call "$stage/helpers" joint_build bodies "$stage/names" "$spans" "$model"
-    proof_call "$stage/choices" mops_dispatch choices "$(source_file src/mem.sail)" \
-        "$(source_file src/stubs.sail)" "$stage/helpers" "$model"
-    memory_setup
-}
-
-memory_setup() {
-    proof_json "$choices" /targets >"$stage/names"
-    proof_call "$stage/handlers" joint_build bodies "$stage/names" "$spans" "$model"
-    mkdir "$stage/setup"
-    i=0
-    for kind in cpy cpyf set setg; do
-        row=$stage/setup/$i
-        target=$(proof_value "$choices" "/targets/$i")
-        proof_call "$row.sail" mops_dispatch function "$target" "$sail"
-        proof_call "$row.source" mops_setup source "$kind" "$row.sail"
-        proof_call "$row.c" json_packets text "$stage/handlers" "/$target"
-        proof_call "$row.extract" mops_setup extract "$kind" "$row.c"
-        proof_call "$row.evaluate" mops_setup evaluate "$kind" "$row.c"
-        json "$row.first" '{"source":$1/0}' "$row.source"
-        json "$row.second" '{"source":$1/1}' "$row.source"
-        proof_call "$row.effect" json_packets merge "$row.extract" "$row.first"
-        proof_call "$row.gate" json_packets merge "$row.evaluate" "$row.second"
-        i=$((i+1))
-    done
-    proof_archive array "$stage"/setup/*.effect >"$stage/effects"
-    proof_archive array "$stage"/setup/*.gate >"$stage/resume"
-}
-
-# memory_equations DIR renders the setup and continuation modules.
-memory_equations() {
-    proof_call "$1/IntegratedMemoryExtracted.lean" mops_setup setup-lean "$stage/effects" \
-        "$here/mops_setup/IntegratedMemoryExtracted.lean.in"
-    proof_call "$1/IntegratedMemoryGate.lean" mops_setup gate-lean "$stage/resume" \
-        "$here/mops_setup/IntegratedMemoryGate.lean.in"
-}
-
-# memory_source OUTPUT MODEL TEMPLATE writes an observer for one model.
-memory_source() {
-    model_layout "$2" "$1.abi"
-    proof_call "$1" mops_observer driver "$here/mops_observer/$3" "$1.abi" "$2"
-    rm "$1.abi"
-}
-memory_observer() { proof_call "$1" mops_observer instrument "$here/mops_observer/access.c.in" "$2"; }
-
-# memory_link KIND BUILD DIR links the clean and the monitored observer.
-# DIR holds the source of that build.
-memory_link() {
-    folder=$work/links/$1
-    mkdir -p "$folder"
-    joint_verify "$1" "$2" "$3"
-    program=$(joint_link "$1" "$opt_gmp" "$data/driver.c" "$3" "$folder") || exit 1
-    mv "$program" "$folder/clean"
-    memory_observer "$stage/observer" "$stage/lib/rts.c"
-    cmp -s "$stage/observer" "$data/observer.c" || proof_die 'observer drift'
-    cp "$data/observer.c" "$folder/rts.c"
-    program=$(joint_link_trial "$folder" "$opt_gmp" monitored) || exit 1
-    printf '{"clean":"%s","monitored":"%s"}\n' "$(sha "$folder/clean")" "$(sha "$program")" >"$stage/linked"
-    json "$stage/expected" "\$1/links/$1" "$memory"
-    cmp -s "$stage/linked" "$stage/expected" || proof_die "different native link $(show "$stage/linked")"
-}
-
-# Run each planned request against its pair of links. A failed launch is
-# reported only when no earlier reply differs.
-memory_replies() {
-    jq -r '.[]|"\(.[0]) \(.[1]) \(.[2])"' "$stage/jobs" | awk '{printf "%05d %s\n",NR-1,$0}' >"$stage/schedule"
-    mkdir "$work/replies"
-    xargs -n 4 -P 3 sh -c '
-        cd "$1/replies" || exit 255
-        tail -c "+$(($5+1))" "$2" | head -c "$(($6-$5))" >"$3.input"
-        for name in monitored clean; do
-            program=$1/links/$4/$name
-            code=0
-            cat "$3.input" | if [ "$name" = clean ]; then (ulimit -t 5; exec "$program")
-            else (ulimit -t 5; exec "$program" "$3.events"); fi >"$3.$name" 2>"$3.error" || code=$?
-            if [ "$code" != 0 ] || [ -s "$3.error" ]; then
-                { printf "%s %s " "$name" "$code"; head -c 160 "$3.error"; echo; } >"$3.failed"
-                exit 0
-            fi
-        done' sh "$work" "$stage/packet" <"$stage/schedule" || proof_die 'incomplete memory trials'
-    count=$(($(wc -l <"$stage/schedule")))
-    failure=
-    for name in "$work"/replies/*.failed; do
-        [ -e "$name" ] || break
-        failure=$name
-        count=${name##*/}
-        count=$(printf '%s' "${count%.failed}" | sed 's/^0*//')
-        count=${count:-0}
-        break
-    done
-    proof_call "$stage/replies" joint_sites frames "$work/replies" "$count" clean monitored events
-    memory_compare
-    [ -z "$failure" ] || proof_die "$(cat "$failure")"
-}
-
-# The archived runtime controls keep the first 240 characters of the
-# earlier message, so name the trial in the same form.
-memory_compare() {
-    proof_reader memory_receipt
-    if "$reader" compare "$memory" "$stage/packet" "$stage/replies" >/dev/null 2>"$stage/refusal"; then return; fi
-    message=$(sed -n 1p "$stage/refusal")
-    label=$(printf '%s\n' "$message" |
-        sed -nE 's/^(combined|policy) (clean state|monitored state|access) trial [0-9]+ record .*$/\2/p')
-    if [ -z "$label" ]; then
-        [ -z "$failure" ] || proof_die "$(cat "$failure")"
-        proof_die "$(cat "$stage/refusal")"
-    fi
-    [ "$label" != 'monitored state' ] || proof_die 'different architectural observations'
-    detail=${message#* trial }
-    proof_call "$stage/message" joint_sites refusal "$stage/trials" "${label##* }" "${detail%% *}" "${detail#* }"
-    proof_die "$(cat "$stage/message")"
 }
 
 # Reset-to-MOPS trials of both joint builds.
@@ -676,6 +545,7 @@ memory_run() {
         "$(proof_value "$choices" /report)" "$(joint_pin combined object)" "$(joint_pin policy object)" >"$stage/pins"
     json "$stage/parents" '[$1/combined,$1/policy,$1/previous,$1/objects]' "$memory"
     cmp -s "$stage/pins" "$stage/parents" || proof_die 'different memory parents'
+    joint_refusal='wrong MOPS policy'
     joint_both
     [ "$(jq -r '.Unpredictable_MOPSOVERLAP31' "$stage/rules.json")" = Constraint_UNDEF ] ||
         proof_die 'wrong MOPS policy'
@@ -684,18 +554,9 @@ memory_run() {
     memory_source "$stage/driver" "$stage/armv9.c" driver.c.in
     cmp -s "$data/driver.c" "$stage/driver" || proof_die 'different observation ABI'
     memory_observer "$data/observer.c" "$stage/lib/rts.c"
-    proof_call "$stage/packet" mops_trials generate "$stage/selectors" "$stage/words"
-    receipt "$stage/reply" prepare "$stage/packet"
-    proof_split "$stage/reply" "$stage/header" "$data/IntegratedMemoryObserved.lean"
-    proof_json "$stage/header" /1/trials >"$stage/trials"
-    proof_json "$stage/header" /2 >"$stage/report"
-    proof_json "$stage/header" /3 >"$stage/jobs"
+    memory_requests
     [ -z "$opt_out" ] || memory_native
-    jq -r '.[0]|to_entries[]|"\(.key) \(.value[0]) \(.value[1])"' "$stage/header" >"$stage/ranges"
-    while read -r name first last; do
-        absent "$data/$name" || proof_die 'duplicate filename'
-        span "$stage/packet" "$first" "$last" >"$data/$name"
-    done <"$stage/ranges"
+    memory_blobs "$data"
     proof_json "$stage/report" /counts >"$stage/counts"
     echo "Memory $(show "$stage/counts") distinct setup outcomes $(proof_json "$stage/report" /samples)"
     memory_equations "$data"
@@ -724,8 +585,12 @@ memory_native() {
     done
     cp "$model" "$stage/combined/armv9.c"
     cp "$stage/armv9.c" "$stage/policy/armv9.c"
-    memory_link combined "$opt_build" "$stage/combined"
-    memory_link policy "$opt_policy_build" "$stage/policy"
+    joint_load combined "$opt_build" "$stage/combined" 'combined input drift'
+    joint_verify policy "$opt_policy_build" "$stage/policy"
+    for kind in combined policy; do
+        memory_link "$kind" "$stage/$kind"
+        memory_linked "$kind"
+    done
     memory_replies
 }
 
@@ -747,14 +612,14 @@ generated() {
     jq -c '[to_entries[]|["z__Decode"+.key,.value[1],.value[0][3]]]' "$2/native" >"$2/request"
     proof_call "$2/spans" helper_bindings regions "$2/request" "$1"
     jq -c '[.[][2]]' "$2/native" >"$2/bounds"
-    [ "$(proof_archive compact "$2/spans")" = "$(proof_archive compact "$2/bounds")" ] ||
+    same "$(archive_answer compact "$2/spans")" "$(archive_answer compact "$2/bounds")" ||
         proof_die 'different scratch region'
     jq -c 'def named(f): with_entries(select(f)|.value|=.[0]); [
         (named(.value[0][1]!=null)|map_values(.[0])),(named(.value[0][1]!=null)|map_values(.[1])),
         (named(.value[0][1]==null)|map_values(.[0])),([.[][0]|select(.[1]!=null)|.[2][]]|unique|length)]' \
         "$2/native" >"$2/tables"
     jq -c '[.[][0]|select(.[1]!=null)|.[2][]]|unique' "$2/native" >"$2/tags"
-    jq -r 'to_entries[]|"\(.key) \(.value[2][0]) \(.value[2][1])"' "$2/native" >"$2/groups"
+    listed 'to_entries[]|"\(.key) \(.value[2][0]) \(.value[2][1])"' "$2/native" >"$2/groups"
     while read -r name first last; do
         span "$1" "$first" "$last" >"$2/regions/$name"
     done <"$2/groups"
@@ -777,24 +642,24 @@ choices_run() {
     choice_artifacts
     pin=$(proof_value "$memory" /choice)
     if [ -n "$opt_archive" ]; then
-        proof_archive read "$opt_archive/report.json" 1048576 "$pin" >"$stage/recorded" || exit 1
+        take "$opt_archive/report.json" "$stage/recorded" 1048576 "$pin"
         proof_logs "$stage/recorded" "$stage/modules" "$work/logs"
         proof_json "$stage/recorded" /executables >"$stage/links"
     else
         proof_lean "$opt_lean_bin"
         proof_replay "$stage/modules" "$work/proof" "${opt_jobs:-3}"
         proof_json "$stage/facts" /negative >"$stage/negative"
-        proof_reject "$work/proof" "$(proof_value "$here/overlap_choices/claims.json" /imports)" "$stage/negative"
+        rejected "$work/proof" "$(proof_value "$here/overlap_choices/claims.json" /imports)" "$stage/negative"
         mv "$work/proof/logs" "$work/logs"
         choice_links
     fi
     proof_validate "$stage/modules" "$work/logs"
-    proof_archive modules "$work/logs" .log >"$stage/logs"
+    archive_answer modules "$work/logs" .log >"$stage/logs"
     json "$stage/request" "[\$1,$audited,\$2,\$3,{\"choices.patch\":#4,\"trial.c\":#5,\"observations.json\":#6,
         \"SemanticsChoices.lean\":#7}]" "$stage/facts" "$stage/logs" "$stage/links" "$data/choices.patch" \
         "$data/trial.c" "$data/observations.json" "$data/SemanticsChoices.lean"
-    receipt "$stage/receipt" seal "$stage/request"
-    proof_archive compact "$stage/receipt" >"$data/report.json"
+    memory_reply "$stage/receipt" seal "$stage/request"
+    archive_answer compact "$stage/receipt" >"$data/report.json"
     deliver "$pin"
     if [ -n "$opt_archive" ]; then
         echo 'Authenticated policy choice proof and 10 reset trials. No Lean or native execution.'
@@ -807,7 +672,7 @@ choices_run() {
 choice_modules() {
     proof_call "$stage/reply" overlap_choices edit "$stage/rules.json" "$stage/armv9.c"
     proof_split "$stage/reply" "$stage/edit" "$stage/variant.c"
-    [ "$(sha "$stage/variant.c")" = "$(proof_value "$memory" /variant)" ] || proof_die 'policy edit drift'
+    same "$(sha "$stage/variant.c")" "$(proof_value "$memory" /variant)" || proof_die 'policy edit drift'
     proof_pinned constraints "$opt_choices/constraints" "$(joint_pin policy constraints)"
     proof_pinned lookup "$opt_choices/lookup" "$(stage_pin policy/report)"
     decoder_clauses "$stage"
@@ -830,14 +695,16 @@ choice_modules() {
     proof_call "$stage/names" json_packets keys "$stage/decoders"
     proof_call "$stage/list" json_packets texts "$stage/decoders" "$stage/texts"
     set -- "$stage"/texts/*
-    for name in $(jq -r '.[]' "$stage/names"); do
+    names=$(listed '.[]' "$stage/names")
+    for name in $names; do
         cp "$1" "$stage/candidates/$name.lean"
         shift
     done
     for name in Dispatch SailFields SemanticsChoices; do cp "$here/$name.lean" "$stage/candidates/"; done
-    proof_archive modules "$stage/candidates" >"$stage/sources"
+    archive_answer modules "$stage/candidates" >"$stage/sources"
     proof_call "$stage/closure" dispatch_tables closure SemanticsChoices "$stage/sources"
-    for name in $(jq -r '.[]' "$stage/closure"); do
+    names=$(listed '.[]' "$stage/closure")
+    for name in $names; do
         cp "$stage/candidates/$name.lean" "$stage/modules/" || proof_die 'invalid dispatch modules'
     done
 }
@@ -849,7 +716,7 @@ choice_artifacts() {
     printf '[%s]' "$(cat "$stage/edit")" >"$stage/patch"
     proof_call "$data/choices.patch" json_packets text "$stage/patch" /0
     proof_call "$stage/samples" overlap_choices samples
-    proof_archive compact "$stage/samples" >"$data/observations.json"
+    archive_answer compact "$stage/samples" >"$data/observations.json"
     proof_place "$stage/modules/SemanticsChoices.lean" SemanticsChoices.lean
     set --
     list=
@@ -858,11 +725,12 @@ choice_artifacts() {
         list="$list,\"${name%.lean}\":\"$(sha "$file")\""
     done
     printf '{%s}\n' "${list#,}" >"$stage/digests"
-    receipt "$stage/facts" choice "$here/overlap_choices/claims.json" "$stage/uses" "$stage/digests"
+    memory_reply "$stage/facts" choice "$here/overlap_choices/claims.json" "$stage/uses" "$stage/digests"
 }
 
 # Compile the other choice and reset both programs with every case.
 choice_links() {
+    joint_verify policy "$opt_policy_build" "$stage"
     mkdir "$stage/variant"
     cp "$stage/variant.c" "$stage/variant/armv9.c"
     cp "$stage"/lib/*.h "$stage/variant/"
@@ -870,7 +738,6 @@ choice_links() {
     (cd "$stage/variant" && /usr/bin/clang -I "$include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c) ||
         proof_die 'model compilation failed'
     take "$stage/variant/armv9.o" "$stage/alternate.o" 134217728 "$(proof_value "$memory" /alternate_object)"
-    joint_verify policy "$opt_policy_build" "$stage"
     choice_native policy "$stage/armv9.o"
     choice_native alternate "$stage/alternate.o"
     printf '{"policy":"%s","alternate":"%s"}\n' "$(cat "$stage/policy.sha")" "$(cat "$stage/alternate.sha")" \
@@ -888,14 +755,15 @@ choice_native() {
     json "$stage/request" "\$1/$1" "$data/observations.json"
     proof_call "$stage/words" overlap_choices trials "$stage/request"
     count=0
-    for word in $(jq -r '.[]' "$stage/words"); do
+    words=$(listed 'keys_unsorted[]' "$stage/words")
+    for word in $words; do
         reply=$folder/replies/$(printf %05d "$count")
         (cd "$folder" && ulimit -t 30 && exec "$program" "$word") >"$reply.out" 2>"$reply.error" ||
             proof_die 'native trial failed'
         count=$((count+1))
     done
     proof_call "$stage/replies" joint_sites frames "$folder/replies" "$count" out error
-    receipt "$stage/accepted" resets "$stage/words" "$stage/replies"
+    memory_reply "$stage/accepted" resets "$stage/words" "$stage/replies"
     sha "$program" >"$stage/$1.sha"
 }
 
@@ -912,7 +780,8 @@ projections() {
     trace_bodies c "$stage/targets" "$stage/c.json" "$stage/c.traces"
     mkdir "$stage/loops"
     i=0
-    for target in $(jq -r '.[]' "$stage/targets"); do
+    names=$(listed '.[]' "$stage/targets")
+    for target in $names; do
         loop=$stage/loops/$i
         proof_json "$parent/values/targets.json" "/$target" >"$loop.program"
         for language in sail c; do
@@ -930,7 +799,7 @@ projections() {
     done
     joined "$stage/arms" "$stage"/loops/*.sail.rows
     joined "$stage/controls" "$stage"/loops/*.controls
-    proof_archive array "$stage"/loops/*.pin >"$stage/pin.list"
+    archive_answer array "$stage"/loops/*.pin >"$stage/pin.list"
     proof_call "$stage/pin.lines" json_packets lines "$stage/pin.list"
     effect_named "$stage/targets" "$stage/pin.lines" "$stage/pins"
     proof_call "$stage/rows" json_packets rows "$stage/targets" - "$parent/values/targets.json"
@@ -949,12 +818,13 @@ joined() {
 # Compare the shift, choice and tag sites of the repaired model with the
 # parents that proved each repair.
 candidates() {
+    joint_refusal='different constraint profile'
     joint_both
     proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
     proof_pinned a32 "$opt_effects/a32" "$(proof_value "$bindings" /report)"
     if ! cmp -s "$parent/mops/choices.patch" "$stage/choices.patch" ||
         ! cmp -s "$parent/a32/arith-shiftr.patch" "$stage/arith-shiftr.patch" ||
-        [ "$(proof_value "$parent/a32/report.json" /model)" != "$(stage_pin formals/model)" ]; then
+        ! same "$(proof_value "$parent/a32/report.json" /model)" "$(stage_pin formals/model)"; then
         proof_die 'wrong repairs'
     fi
     proof_call "$stage/valid" a32_runtime validate "$stage/lib/sail.c"
@@ -972,7 +842,7 @@ candidates() {
     proof_call "$stage/alignment" choice_trials alignment "$choices" "$stage/bodies"
     a32_helpers "$spans" "$model"
     a32_shifts "$stage/wires" "$stage/helpers.sail" "$stage/helpers.c"
-    proof_archive compact "$stage/wires" >"$stage/wires.json"
+    archive_answer compact "$stage/wires" >"$stage/wires.json"
     cmp -s "$stage/wires.json" "$parent/a32/wires.json" || proof_die 'different shift selectors'
     memory_tables
     projections
@@ -990,8 +860,12 @@ joint() {
     proof_call "$data/IntegratedRows.lean" mops_loops lean "$stage/arms" "$here/mops_loops/IntegratedRows.lean.in"
     proof_call "$data/IntegratedBank.lean" wire_tables bind "$stage/wires" \
         "$here/wire_tables/IntegratedBank.lean.in" "$parent/a32/EffectA32Rows.lean"
-    for name in $(jq -r '.modules[]' "$plan"); do proof_place "$here/$name.lean" "$name.lean"; done
-    amounts=$(proof_archive count "$stage/wires" /0/2)
+    modules=$(listed '.modules[]' "$plan")
+    for name in $modules; do
+        absent "$data/$name.lean" || proof_die 'duplicate module'
+        proof_place "$here/$name.lean" "$name.lean"
+    done
+    amounts=$(archive_answer count "$stage/wires" /0/2)
     joint_facts >"$stage/report"
     echo "Models $(proof_json "$stage/report" /targets) arms $(proof_json "$stage/report" /arms)" \
         "negative edits $(proof_json "$stage/report" /mutations)"
@@ -1009,9 +883,9 @@ joint_facts() {
     printf '"graph":"%s","values":"%s","mops":"%s","signatures":"%s",' "$(effect_pin graph)" \
         "$(effect_pin values)" "$(proof_value "$choices" /report)" "$(stage_pin formals/report)"
     printf '"targets":%s,"loops":8,"tagLoops":2,"arms":%s,"asrSites":%s,"asrAmounts":%s,"selectors":%s,"mutations":%s}\n' \
-        "$(proof_archive count "$stage/programs")" "$(proof_archive count "$stage/arms")" \
-        "$(proof_archive count "$stage/shifts")" "$amounts" "$((33*amounts))" \
-        "$(proof_archive count "$stage/controls")"
+        "$(archive_answer count "$stage/programs")" "$(archive_answer count "$stage/arms")" \
+        "$(archive_answer count "$stage/shifts")" "$amounts" "$((33*amounts))" \
+        "$(archive_answer count "$stage/controls")"
 }
 
 case ${1:-} in

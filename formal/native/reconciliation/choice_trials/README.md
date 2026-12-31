@@ -34,7 +34,7 @@ writing a partial result.
   four-word event in the supplied binary. The answer stream stays in the
   checker. The observer receives only requests.
 
-The [packet host](../integrated_build.py) selects this computation with
+The [packet host](../integrated_build.sh) selects this computation with
 `--run-mops`. It authenticates inputs, runs Clang and the Lean checks,
 and seals or compares the nine files described in the [replay guide](../effect-mops.md).
 The original report digest remains mandatory.

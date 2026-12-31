@@ -32,7 +32,7 @@ also checks source identity, reply scope and the setup equations.
   actual positions. The template keeps the independent cursor model
   and the proof of `projection`. Each input file is limited to 1 MiB.
 
-The [host](../integrated_proof.py) independently reads the Sail and C
+The [host](../integrated_proof.sh) independently reads the Sail and C
 bodies, checks the earlier size-choice and memory-width conditions,
 and compares each projected arm across the two languages.
 

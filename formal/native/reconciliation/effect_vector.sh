@@ -4,6 +4,8 @@
 # passes their documents on, runs the fixed object and Lean, and compares
 # the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: effect_vector.sh --packet DIR --arm DIR --root DIR --operands DIR --inner DIR OUTPUT'
@@ -51,8 +53,10 @@ each() {
         for name do
             if [ "$mode" = syntax ]; then set -- "$PWD.keys/$name" "$name"
             else set -- "$mode" "$name" ${more:+"$more"}; fi
-            if "$bin" "$@" >"$name.out" 2>"$name.log" && [ -s "$name.out" ]; then continue; fi
-            if [ "$refused" = keep ]; then echo null >"$name.out"; continue; fi
+            code=0
+            "$bin" "$@" >"$name.out" 2>"$name.log" || code=$?
+            if [ "$code" = 0 ] && [ -s "$name.out" ]; then continue; fi
+            if [ "$refused:$code" = keep:1 ]; then echo null >"$name.out" || exit 255; continue; fi
             if [ -s "$name.log" ]; then cat "$name.log" >&2; else echo "invalid Core inputs" >&2; fi
             exit 255
         done' "$reader" "$3" "$4" "${5:-}") 2>"$work/reason" ||
@@ -212,13 +216,13 @@ launch() {
         "$data/driver.c" "$stage/inputs" "$stage/observed"
 }
 recorded() {
-    proof_archive read "$opt_archive/report.json" 1048576 "$1" >"$stage/recorded" || exit 1
+    take "$opt_archive/report.json" "$stage/recorded" 1048576 "$1"
     linked=$(proof_value "$stage/recorded" /executable)
 }
 
 # The first records of a run are the traps of each disabled target.
 separate() {
-    border=$((($(proof_archive count "$stage/rows")+1)*42*8))
+    border=$((($(archive_answer count "$stage/rows")+1)*42*8))
     head -c "$border" "$stage/observed" >"$data/$1"
     tail -c "+$((border+1))" "$stage/observed" >"$data/observed.bin"
 }
@@ -227,7 +231,7 @@ run_trials() {
     host_options 'packet arm vector object gmp clang archive out' '' 'packet arm vector' "$@"
     proof_pinned vector "$opt_vector" "$(vector_pin vector)"
     cp "$parent/vector/rows.json" "$stage/rows"
-    rows=$(proof_archive count "$stage/rows")
+    rows=$(archive_answer count "$stage/rows")
     if [ "$(proof_value "$parent/vector/report.json" /model)" != "$model" ] || [ "$rows" != 281 ] ||
         [ "$(proof_json "$parent/vector/report.json" /targets)" != 281 ]; then
         proof_die 'different proof inputs'
@@ -247,14 +251,14 @@ run_trials() {
     proof_call "$stage/results" vector_tables verify-vector "$stage/labels" "$stage/expected" \
         "$data/observed.bin" "$data/traps.bin"
     [ "$(proof_json "$stage/results" /targets)" = "$rows" ] || proof_die 'incomplete trials'
-    calls=$(proof_archive count "$stage/labels")
+    calls=$(archive_answer count "$stage/labels")
     printf '{"vector":"%s","model":"%s","object":"%s","calls":%s,"disabled":%s,"inputs":"%s","executable":"%s"}\n' \
         "$(vector_pin vector)" "$model" "$(proof_value "$effect_plan" /object)" "$calls" "$rows" \
         "$(sha "$stage/inputs")" "$linked" >"$stage/facts"
     json "$stage/runtime.json" '{"runtime":$1}' "$stage/runtime"
     proof_call "$stage/report" json_packets merge "$stage/results" "$stage/facts" "$stage/runtime.json"
-    identity=$(proof_archive seal compact "$data" "$stage/report")
-    echo "Vector native $identity $calls enabled, $rows disabled, $(proof_archive count "$stage/results" /controls) controls"
+    identity=$(archive_answer seal compact "$data" "$stage/report")
+    echo "Vector native $identity $calls enabled, $rows disabled, $(archive_answer count "$stage/results" /controls) controls"
     deliver "$(vector_pin trials)"
 }
 
@@ -276,7 +280,7 @@ specialized() {
     arm_inputs
     if [ "$kind" = predicate ]; then proof_call "$stage/catalog" vector_reader catalog
     else echo null >"$stage/catalog"; fi
-    base=$stage/arm/$(printf %03d "$(jq 'index("src/v8_base.sail")+1' "$stage/names.json")")
+    base=$(source_file src/v8_base.sail)
     proof_call "$stage/keys" effect_vectors select "$kind" "$plan" "$parent/vector/targets.json" \
         "$stage/signatures.json" "$stage/declarations.json" "$stage/catalog" "$base" "$stage/original.c"
     proof_call "$stage/c.json" joint_build bodies "$stage/keys" "$stage/original.spans" "$stage/original.c"
@@ -376,7 +380,9 @@ stage_changes() {
 
 # flip FILE OFFSET prints FILE with the lowest bit of one byte changed.
 flip() {
-    byte=$(span "$1" "$2" "$(($2+1))" | od -An -tu1)
+    span "$1" "$2" "$(($2+1))" >"$stage/byte" || exit 1
+    byte=$(od -An -tu1 "$stage/byte") || exit 1
+    [ -n "$byte" ] || proof_die 'missing trial byte'
     span "$1" 0 "$2"
     # The format is the octal escape of the changed byte.
     # shellcheck disable=SC2059
@@ -447,6 +453,12 @@ search_trace() {
     proof_json "$stage/$1.terms" /1 >"$3"
 }
 
+# The checks of one changed body.
+search_control() {
+    search_trace "$1" "$stage/changed" "$stage/after"
+    proof_call "$stage/again" effect_programs search-bind "$search" "$stage/after" "$here/EffectSearch.lean"
+}
+
 search_program() {
     proof_call "$stage/body.sail" json_packets text "$stage/sail.json" "/$target"
     proof_call "$stage/body.c" json_packets text "$stage/c.json" "/$target"
@@ -455,17 +467,14 @@ search_program() {
     cmp -s "$stage/left" "$stage/right" || proof_die 'unmatched bodies'
     proof_call "$stage/bound" effect_programs search-bind "$search" "$stage/left" "$here/EffectSearch.lean"
     proof_call "$stage/edits" effect_programs search-edits "$search" "$stage/body.sail" "$stage/body.c"
-    changes=$(proof_archive count "$search" /mutations)
-    [ "$(proof_archive count "$stage/edits")" = "$changes" ] || proof_die 'missing changed body'
+    changes=$(archive_answer count "$search" /mutations)
+    [ "$(archive_answer count "$stage/edits")" = "$changes" ] || proof_die 'missing changed body'
     i=0
     while [ "$i" -lt "$changes" ]; do
         if [ "$(proof_json "$search" "/mutations/$i/0")" = true ]; then language=c; else language=sail; fi
         proof_call "$stage/changed" json_packets text "$stage/edits" "/$i"
-        if (search_trace "$language" "$stage/changed" "$stage/after" &&
-            proof_call "$stage/again" effect_programs search-bind "$search" "$stage/after" "$here/EffectSearch.lean") \
-            2>/dev/null; then
-            proof_die "accepted edit $(proof_value "$search" "/mutations/$i/1")"
-        fi
+        control search_control "$language"
+        [ "$accepted" = false ] || proof_die "accepted edit $(proof_value "$search" "/mutations/$i/1")"
         i=$((i+1))
     done
 }
@@ -506,7 +515,7 @@ run_search() {
         cp "$stage/observed" "$data/observed.bin"
     fi
     proof_call "$stage/offsets" vector_tables verify-search "$stage/expected" "$data/observed.bin"
-    sites=$(proof_archive count "$stage/arguments")
+    sites=$(archive_answer count "$stage/arguments")
     printf '{"target":"%s","model":"%s","join":"%s","signatures":"%s","sail":"%s","c":"%s","sites":%s,"arguments":%s,"expressions":37,"changes":%s,"native":5120,"disabled":1,"inputs":"%s","object":"%s","executable":"%s"}\n' \
         "$target" "$model" "$(stage_pin join/report)" "$signatures" "$(sha "$stage/body.sail")" \
         "$(sha "$stage/body.c")" "$sites" "$(jq 'map(.[1]|length)|add // 0' "$stage/arguments")" "$changes" \

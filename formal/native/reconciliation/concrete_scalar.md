@@ -35,7 +35,7 @@ arm="$q/qualification-dispatch-20261221/arm64"
 effects="$q/qualification-effects-20261221"
 integrated="$q/qualification-integrated-20261222"
 scalar="$q/qualification-concrete-20261222/scalar"
-python3.12 -OBS "$d/integrated_proof.py" --run-scalars --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --run-scalars --packet "$packet" --arm "$arm" \
   --effects "$effects" --integrated "$integrated" --archive "$scalar"
 ```
 
@@ -52,7 +52,7 @@ on Apple silicon with GMP installed. Run
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_proof.py" --run-scalars --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --run-scalars --packet "$packet" --arm "$arm" \
   --effects "$effects" --integrated "$integrated" \
   --build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/scalar"

@@ -36,12 +36,12 @@ packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 effects="$q/qualification-effects-20261221"
 archive="$q/qualification-integrated-20261222/memory"
-python3.12 -OBS "$d/integrated_proof.py" --run-memory --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --run-memory --packet "$packet" --arm "$arm" \
   --effects "$effects" --archive "$archive"
 ```
 
 For a fresh native run use the outputs of
-[the combined build](integrated_build.py) and the policy build with
+[the combined build](integrated_build.sh) and the policy build with
 their original macOS ARM64 toolchain and GMP. Set `leanbin` to the
 Lean 4.30.0 `bin` directory. The trial links use `/usr/bin/clang`.
 The fresh run invokes Lean and `leanchecker` and checks that Lean
@@ -49,7 +49,7 @@ rejects each of 14 false claims.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_proof.py" --run-memory --packet "$packet" --arm "$arm" \
+sh "$d/integrated_proof.sh" --run-memory --packet "$packet" --arm "$arm" \
   --effects "$effects" --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/memory"
@@ -113,7 +113,7 @@ require separate semantics for a whole-handler equivalence proof.
 
 ## Whole-object execution
 
-[The host](integrated_proof.py) starts a fresh process per program per
+[The host](integrated_proof.sh) starts a fresh process per program per
 link. The [generated driver](mops_observer/README.md) runs `model_init`,
 selects option B when requested
 and calls `z__InitSystem`. It seeds only instruction RAM, data RAM and

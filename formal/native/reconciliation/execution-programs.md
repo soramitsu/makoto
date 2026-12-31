@@ -313,7 +313,7 @@ For the [memory-loop driver](effect-mops.md), `object` is the repaired
 Arm object and `gmp` is the LP64 GMP prefix.
 
 ```bash
-python3.12 -OBS "$d/integrated_build.py" --run-mops "${inputs[@]}" \
+sh "$d/integrated_build.sh" --run-mops "${inputs[@]}" \
   --values "$out/values" --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --out "$out/mops"
 ```
 

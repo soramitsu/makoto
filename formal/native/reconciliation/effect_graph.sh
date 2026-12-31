@@ -3,6 +3,8 @@
 # decoders. The readers named below check each table. This script passes
 # their documents on, runs Lean and compares the archive.
 set -eu
+# Bash ignores a failure inside $( ) unless it follows POSIX.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: effect_graph.sh --packet DIR --arm DIR --inner DIR OUTPUT'
@@ -103,7 +105,7 @@ values() {
 value_controls() {
     edits=$here/effect_scope/edits.json
     rejects=$here/effect_scope/rejects.json
-    [ "$(proof_archive count "$edits") $(proof_archive count "$rejects")" = '9 4' ] || proof_die 'value controls'
+    [ "$(archive_answer count "$edits") $(archive_answer count "$rejects")" = '9 4' ] || proof_die 'value controls'
     mkdir "$stage/control"
     control=$stage/control/current
     set --
@@ -119,9 +121,12 @@ value_controls() {
         proof_call "$control.keys" json_packets keys "$control.texts"
         effect_named "$control.keys" "$control.lines" "$control.tree"
         proof_json "$stage/pairs" "/$key/$side" >"$control.before"
-        if (effect_terms "$language" "$stage" "$control.keys" "$control.tree" "$control.terms") 2>/dev/null &&
-            proof_json "$control.terms" /1 >"$control.after" && cmp -s "$control.before" "$control.after"; then
-            proof_die "undetected $(proof_value "$control.edit" /2)"
+        control effect_terms "$language" "$stage" "$control.keys" "$control.tree" "$control.terms"
+        if [ "$accepted" = true ]; then
+            proof_json "$control.terms" /1 >"$control.after"
+            if same_file "$control.before" "$control.after"; then
+                proof_die "undetected $(proof_value "$control.edit" /2)"
+            fi
         fi
         rm -f "$control.terms"
         json "$stage/control/$i" '[$1/0,$1/2,$1/3]' "$control.edit"
@@ -134,7 +139,7 @@ value_controls() {
             proof_die "accepted $(proof_value "$stage/control/reject$i" /0)"
         set -- "$@" "$stage/control/reject$i"
     done
-    proof_archive array "$@" >"$stage/controls"
+    archive_answer array "$@" >"$stage/controls"
 }
 
 # Check the fixed-width evidence of the value projection.
@@ -157,8 +162,8 @@ words() {
         json "$stage/packet" '[$1,$2,$3]' "$stage/widths" "$parent/values/actions.json" "$stage/rows"
         printf '["zCPYSizzeChoice","zSETSizzeChoice"]' >"$stage/names"
         proof_call "$stage/bodies" joint_build bodies "$stage/names" "$stage/original.spans" "$stage/original.c"
-        stubs=$(jq -r 'index("src/stubs.sail")+1' "$stage/names.json")
-        json "$stage/choices" '[%1,$2]' "$stage/arm/$(printf %03d "$stubs")" "$stage/bodies"
+        stubs=$(source_file src/stubs.sail)
+        json "$stage/choices" '[%1,$2]' "$stubs" "$stage/bodies"
         set -- Runtime "$stage/choices"
     else
         proof_call "$stage/rows" json_packets rows "$stage/compared" - "$stage/c.json"
@@ -200,7 +205,7 @@ ranges() {
     parents runtime values
     effect_inputs "$opt_packet" "$opt_arm" "$opt_inner" "$stage"
     proof_call "$stage/compared" json_packets keys "$parent/values/targets.json"
-    proof_archive strings "$stage"/arm/* >"$stage/source"
+    archive_answer strings "$stage"/arm/* >"$stage/source"
     proof_call "$stage/bodies" json_packets column "$stage/compared" "$stage/c.json"
     json "$stage/packet" '[$1,$2]' "$stage/source" "$stage/bodies"
     proof_call "$stage/total" effect_bounds inventory "$stage/packet"
@@ -260,7 +265,7 @@ conversion() {
             "$data/trial.c" "$data/inputs.txt" "$stage/observed"
         cmp -s "$stage/observed" "$data/results.txt" || proof_die 'native conversion mismatch'
     else
-        proof_archive read "$opt_archive/report.json" 65536 "$pin" >"$stage/recorded" || exit 1
+        take "$opt_archive/report.json" "$stage/recorded" 65536 "$pin"
         linked=$(proof_value "$stage/recorded" /exe)
     fi
     printf '["%s","%s","%s","%s"]\n' "$(proof_value "$effect_plan" /object)" "$linked" \
@@ -282,7 +287,7 @@ joint() {
         "$(joint_pin policy model)"
     proof_split "$stage/reply" "$data/definitions.json" "$stage/partition"
     rm -rf "$stage/joint" "$stage/reply"
-    echo "Identical C definitions $(proof_archive count "$data/definitions.json")"
+    echo "Identical C definitions $(archive_answer count "$data/definitions.json")"
     proof_json "$stage/partition" /0 >"$stage/c.json"
     proof_json "$stage/partition" /2 >"$stage/compared"
     effect_parse "$stage"
@@ -330,7 +335,7 @@ joint_counts() {
         proof_call "$stage/count$#" count_sites target "$stage/request"
         set -- "$@" "$stage/count$#"
     done <"$stage/prior"
-    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else proof_archive array "$@" >"$stage/earlier"; fi
+    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else archive_answer array "$@" >"$stage/earlier"; fi
 }
 
 case ${1:-} in
