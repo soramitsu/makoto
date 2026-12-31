@@ -23,7 +23,7 @@ is written. No timed program is run.
 
 ```sh
 e=target/services-02
-python3.12 -OB "$d/qualify_collected.py" --relink --evidence "$e"
+sh "$d/qualify_collected.sh" --relink --evidence "$e"
 PYTHON=python3.12 sh "$d/qualify_collected.sh" --consistency --evidence "$e" --output "$work/history"
 PYTHON=python3.12 sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/grouped"
 PYTHON=python3.12 sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/replicas"

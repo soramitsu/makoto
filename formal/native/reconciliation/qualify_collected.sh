@@ -2,9 +2,10 @@
 # Reproduce the pinned NiuePay chain qualification in a new directory.
 #
 # No supplied solver report or Lean object is accepted. The timing modes
-# replay retained trials without running the timed links. The complete
-# qualification builds with the frozen compiler pair in --tools. The two
-# benchmark readers are Python programs of the benchmark itself.
+# replay retained trials without running the timed links. --relink compiles
+# both grouped links again with Clang and rustc. The complete qualification
+# builds with the frozen compiler pair in --tools. The two benchmark readers
+# are Python programs of the benchmark itself.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
@@ -12,6 +13,7 @@ usage() {
     echo '       qualify_collected.sh --consistency --evidence DIR [--output NEW]'
     echo '       qualify_collected.sh --grouped --evidence DIR [--output NEW]'
     echo '       qualify_collected.sh --replicas --evidence DIR --output NEW [--study DIR]'
+    echo '       qualify_collected.sh --relink --evidence DIR'
     echo '       qualify_collected.sh --evidence DIR --tools DIR --lean-bin DIR --output NEW'
     echo '         --unicorn-sdk DIR [--sail FILE --engine DIR] [--z3 FILE]'
 }
@@ -23,7 +25,7 @@ sdk='' engine='' z3=''
 while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h) usage; exit 0 ;;
-        --controls|--consistency|--grouped|--replicas) [ -z "$mode" ] || invalid; mode=${1#--}; shift; continue ;;
+        --controls|--consistency|--grouped|--replicas|--relink) [ -z "$mode" ] || invalid; mode=${1#--}; shift; continue ;;
         --*=*) flag=${1%%=*} value=${1#*=}; shift ;;
         --*) [ "$#" -ge 2 ] || invalid
             case $2 in -*) invalid ;; esac
@@ -52,6 +54,9 @@ case $mode in
         [ -n "$evidence" ] || invalid
         [ -z "$tools$lean$sail$sdk$engine$z3" ] || invalid 'the timing checks need only the archives'
         [ "$mode" != replicas ] || [ -n "$output" ] || invalid '--replicas requires --output' ;;
+    relink)
+        [ -n "$evidence" ] || invalid
+        [ -z "$output$tools$lean$sail$sdk$engine$z3" ] || invalid '--relink takes only --evidence' ;;
     *)  mode=full
         [ -n "$evidence" ] || invalid
         { [ -n "$tools" ] && [ -n "$lean" ] && [ -n "$output" ]; } ||
@@ -187,10 +192,111 @@ if [ "$mode" = controls ]; then
     exit 0
 fi
 
-fields=${IMAGE_FIELDS:-$(compiled image_fields)}
 image=${MACHO_IMAGE:-$(compiled image)}
 printf '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' \
     >"$work/selectors"
+
+# version PROGRAM ; the first line that a compiler prints, as a JSON text.
+version() {
+    "$1" --version >"$work/heard" || return 1
+    [ -s "$work/heard" ] || refuse "no version of $1"
+    head -n 1 "$work/heard" >"$work/first" || return 1
+    jq -Rc . "$work/first"
+}
+# compile FOLDER RECORD COMMAND... ; keep the command and run it there.
+compile() {
+    folder=$1 record=$2
+    shift 2
+    sep='['
+    for one; do printf '%s"%s"' "$sep" "$one"; sep=,; done >"$record"
+    printf ']' >>"$record"
+    (cd "$folder" && "$@" >&2) || refuse "$1 failed"
+}
+# timed LINK ; the digest of the timed call around the batch.
+timed() {
+    ask_checker "$stack" caller-select "$1" "$work/index" >"$work/callers"
+    ask_checker "$image" code "$1" "$work/callers" >"$work/bodies"
+    ask_checker "$joins" body "$work/bodies" 0 >"$work/closure"
+    ask_checker "$joins" body "$work/bodies" 1 >"$work/adapter"
+    ask_checker "$joins" body "$work/bodies" 2 >"$work/batch"
+    start=$(item "$work/bodies" '[0,0]')
+    wrapper=$(item "$work/bodies" '[1,0]')
+    target=$(item "$work/bodies" '[2,0]')
+    panic=$(item "$work/bodies" '[3,0]')
+    depth=$(ask_checker "$stack" frame "$work/batch")
+    if [ "$depth" = 0 ]; then
+        printf '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$work/names"
+        ask_checker "$image" code "$1" "$work/names" >"$work/pair"
+        ask_checker "$joins" body "$work/pair" 1 >"$work/scalar"
+        scalar=$(item "$work/pair" '[1,0]')
+        depth=$(ask_checker "$stack" grouped-frame "$work/batch" "$work/scalar" "$target" "$scalar")
+    fi
+    ask_checker "$adapter" project "$wrapper" "$target" "$work/adapter" >"$work/guard"
+    ask_checker "$stack" lift "$work/closure" "$start" "$wrapper" "$panic" "$here/Timed.lean.in" "$depth" >"$work/lifted"
+    ask_checker "$joins" harness "$work/guard" "$work/lifted" >"$work/timed"
+}
+# rebuild KIND ; compile one grouped study from its retained sources and
+# compare the link with both retained ones. The files are authenticated
+# before each compiler reads them and once more after the link.
+rebuild() {
+    dir=$work/$1
+    mkdir "$dir"
+    cp "$work/kernel" "$dir/kernel.c"
+    for part in main.rs oracles.rs selfcheck.rs timing.rs; do
+        "$paths" file "$evidence/niuepay-vector/$1/$part" 524288 >"$dir/$part" 2>/dev/null || refuse 'invalid driver'
+    done
+    ask_checker "$joins" inputs "$1" >"$work/pins"
+    ask_checker "$reports" relink-sources "$work/pins" "$plan" "$dir" >"$work/ok"
+    compile "$dir" "$work/compiler" clang -std=c11 -O3 -fwrapv -fno-strict-aliasing -fno-builtin -c kernel.c -o kernel.o
+    ask_checker "$reports" relink-object "$work/pins" "$plan" "$dir" >"$work/ok"
+    compile "$dir" "$work/linker" rustc --edition=2021 --cfg inline_port --cfg thread_cpu -C opt-level=3 \
+        -C codegen-units=1 -C lto=fat -C link-arg=kernel.o main.rs -o measure
+    ask_checker "$reports" relink-object "$work/pins" "$plan" "$dir" >"$work/ok"
+    link=$dir/measure
+    { [ -f "$link" ] && [ ! -L "$link" ]; } || refuse 'missing or indirect measure'
+    ask_checker "$image" index "$link" >"$work/index"
+    printf '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","*_4main6corpus10ref_record"]' >"$work/names"
+    ask_checker "$image" code "$link" "$work/names" >"$work/code"
+    : >"$work/timed"
+    if [ "$1" = chain ]; then timed "$link"; fi
+    ask_checker "$joins" linked "$1" "$link" "$work/index" "$work/code" "$work/timed" >"$work/identity"
+    for base in niuepay-vector niuepay-vector-rebuild; do
+        ask_checker "$image" relink "$evidence/$base/$1/measure" "$link" "$work/selectors" >"$work/$base"
+    done
+    list "$work/niuepay-vector" "$work/niuepay-vector-rebuild" >"$work/images"
+    item "$work/pins" '["inputs"]' >"$work/inputs"
+    printf '"%s"' "$1" >"$work/kind"
+    printf '"%s"' "$(digest "$link")" >"$work/rebuilt"
+    printf '"%s"' "$(cat "$work/identity")" >"$work/function"
+    members kind "$work/kind" inputs "$work/inputs" images "$work/images" rebuilt "$work/rebuilt" \
+        batch "$work/function" compiler "$work/compiler" linker "$work/linker" >"$work/record"
+    ask_checker "$reports" relink "$work/record" "$plan" >"$work/$1.report"
+}
+if [ "$mode" = relink ]; then
+    reports=${STUDY_REPORTS:-$(compiled study_reports)}
+    stack=${TIMED_CLOSURE:-$(compiled timed_closure)}
+    adapter=${BATCH_ADAPTER:-$(compiled batch_adapter)}
+    paths=${PATH_CONTROLS:-$(tool path_controls)}
+    grouping=${GROUPED_SOURCE:-$(tool grouped_source)}
+    digest() {
+        if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
+        else shasum -a 256 "$1" | cut -c1-64
+        fi
+    }
+    version clang >"$work/clang"
+    version rustc >"$work/rustc"
+    "$paths" file "$evidence/niuepay-machine/collected/kernel.c" 65536 >"$work/emitted" 2>/dev/null || refuse 'invalid emitted C'
+    ask_checker "$grouping" "$work/emitted" 41930ec098fd8b8d4d531bd22d15e8990cfc7ccc5668a635fe8fd79f7c51e306 \
+        "$bench/blocked.h" c72aab979864ca77757d742c94b8b2e78ddc5f9be32acc59b18bfb97ab4a4c29 >"$work/kernel"
+    rebuild chain
+    rebuild slices
+    members clang "$work/clang" rustc "$work/rustc" >"$work/versions"
+    members versions "$work/versions" chain "$work/chain.report" slices "$work/slices.report" >"$work/report"
+    ask_checker "$joins" shown "$work/report"
+    finished=yes
+    exit 0
+fi
+fields=${IMAGE_FIELDS:-$(compiled image_fields)}
 # replayed FIRST SAMPLES OUT ; the benchmark reads both builds of one study.
 replayed() { "$python" -OB "$bench/order_gate.py" "$1" "$1-rebuild" --samples "$2" >"$3"; }
 # fresh TRIAL ROOT ; no window of 120 pairs may return in a later study.

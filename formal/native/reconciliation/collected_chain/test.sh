@@ -136,10 +136,43 @@ while [ "$i" -lt "$count" ]; do
     i=$((i+1))
 done
 
+# A rebuilt link. The pins are those of the measured links, so this small
+# image has to be refused. relink_test.sh accepts one with other pins.
+"$program" inputs chain >inputs
+jq -e '.kind=="chain" and (.inputs|keys)==["kernel.c","kernel.o","main.rs","oracles.rs","selfcheck.rs","timing.rs"]
+    and ([.inputs[]|test("^[0-9a-f]{64}$")]|all)' inputs >/dev/null || fail 'different inputs'
+"$program" inputs slices >other
+[ "$(jq -c --slurpfile a inputs '[.inputs|to_entries[]|select(.value!=$a[0].inputs[.key]).key]' other)" = '["main.rs"]' ] ||
+    fail 'different inputs of the slices'
+denied 'unknown link' inputs edge
+printf '%s' '{"sections":[["__TEXT","__text",4096,8,2]],"text":0}' >index
+printf 'xx01234567' >image
+printf '%s' '[[4096,"3031"],[4098,"3233"]]' >code
+: >timed
+"$program" body code 1 >body
+[ "$(cat body)" = 23 ] || fail 'different body'
+denied '' body code 2
+denied 'different linked instructions' linked chain image index code timed
+denied 'different linked instructions' linked slices image index code timed
+denied 'unknown link' linked edge image index code timed
+printf 'xx0123456' >short
+denied '' linked slices short index code timed
+printf '%s' '{"start":"0x1000","expression":"x"}' >adapter
+jq -nc '{report:{wrapper:"0x1000",calls:[range(16)|[.,0,1]]},source:"y"}' >lifted
+"$program" harness adapter lifted >digest
+{ printf '["x", "y", ['; i=0; while [ "$i" -lt 16 ]; do
+    [ "$i" = 0 ] || printf ', '
+    printf '[%s, 0, 1]' "$i"; i=$((i+1)); done; printf ']]'; } >text
+[ "$(cat digest)" = "$(digest text)" ] || fail 'different digest of the timed call'
+jq -c '.report.wrapper="0x1004"' lifted >edited
+denied 'timing closure calls a different adapter' harness adapter edited
+jq -c '.report.calls|=.[1:]' lifted >edited
+denied 'expected sixteen calls' harness adapter edited
+
 # The driver refuses incomplete arguments before it builds anything.
 usage() {
     code=0
-    sh "$here/../qualify_collected.sh" "$@" >denied.out 2>denied.reason || code=$?
+    "${BASH:-sh}" "$here/../qualify_collected.sh" "$@" >denied.out 2>denied.reason || code=$?
     if [ "$code" != 2 ] || [ -s denied.out ]; then fail "accepted arguments: $*"; fi
 }
 usage
@@ -149,6 +182,10 @@ usage --grouped --evidence . --tools .
 usage --replicas --evidence .
 usage --grouped --evidence . --output new --study .
 usage --evidence . --tools . --lean-bin .
-usage --relink --evidence .
+usage --relink
+usage --relink --consistency --evidence .
+usage --relink --evidence . --output new
+usage --relink --evidence . --tools .
+usage --relink --evidence . --study .
 finished=yes
 echo 'collected chain tests passed'

@@ -16,10 +16,15 @@ source and the same clocks. It proves nothing about the machine code itself.
   The driver compares it with the exit status of `blocked.py`.
 * [decimals.mkt](src/decimals.mkt) rounds an exact decimal expansion to
   binary64. `shown` prints a report as Python's `json` module does.
+* [rebuild.mkt](src/rebuild.mkt) pins the inputs and the code of the two
+  grouped links for `--relink`. `inputs` prints the digests of one link,
+  `linked` compares a fresh link, and `harness` computes the digest of the
+  timed call. The digests are those of `blocked.py`.
 * `item` prints one member of a document.
 
 ```sh
 sh formal/native/reconciliation/collected_chain/test.sh
+sh formal/native/reconciliation/collected_chain/relink_test.sh
 sh formal/native/reconciliation/qualify_collected.sh --controls
 ```
 
@@ -41,6 +46,12 @@ The joins, both clock readers and both gates ran unchanged. The fixtures
 therefore test how reports are read and joined. They don't show that the
 replaced parts accept the measured links.
 
+`relink_test.sh` runs the mode `--relink` on synthetic links. Shell scripts
+answer in place of Clang and rustc, and a copy of the driver, the plan and
+this package gets the digests of the stand-ins. It needs Apple clang to
+assemble the links. It doesn't show that a real compiler reproduces the
+retained links.
+
 ## Replaying archives
 
 ```sh
@@ -49,6 +60,7 @@ e=target/services-02
 sh "$d/qualify_collected.sh" --consistency --evidence "$e" --output "$work/history"
 sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/grouped"
 sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/replicas"
+sh "$d/qualify_collected.sh" --relink --evidence "$e"
 sh "$d/qualify_collected.sh" --evidence "$e" --tools "$tools" --lean-bin "$LEAN_BIN" \
     --unicorn-sdk "$sdk" --engine "$work/engine" --sail "$sail" --output "$work/chain"
 ```
@@ -59,5 +71,6 @@ timed program. `PYTHON` runs the benchmark readers `order_gate.py` and
 the engine of [pcode_effects](../pcode_effects/README.md). Set `ISA_TOOLS` to
 the output of [isa_checks/tools.sh](../isa_checks/tools.sh) to reuse it.
 
-`qualify_collected.py --relink` compiles both links again with Clang and
-rustc. It has no native replacement.
+`--relink` compiles both links again with the `clang` and `rustc` of `PATH`,
+from the retained C and Rust sources. It compares each result with the pins
+and with both retained links, and prints the report without running a link.
