@@ -29,7 +29,7 @@ locked() {
     cmp "$tmp/source" "$tmp/locked" || fail drift
     [ "$(grep -c '^#file ' "$tmp/locked")" -eq 43 ] || fail modules
     [ "$(grep -c '^#spec ' "$tmp/locked")" -eq 43 ] || fail specifications
-    [ "$(grep -c '^#proof ' "$tmp/locked")" -eq 5 ] || fail proofs
+    [ "$(grep -c '^#proof ' "$tmp/locked")" -eq 7 ] || fail proofs
     [ "$(grep -c '^example ' "$tmp/locked")" -eq 1034 ] || fail examples
     [ "$(grep -c '^#\[test\]' "$tmp/locked")" -eq 22 ] || fail tests
 }
