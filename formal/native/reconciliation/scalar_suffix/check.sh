@@ -18,7 +18,7 @@ dir=$(mktemp -d)
 # An early end must not look like success, even where sh reports status 0.
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 . "$here/tools.sh"
 read -r start base kind <"$from/place"
 scalar=${SCALAR_SUFFIX:-$(tool scalar_suffix)}
@@ -34,14 +34,12 @@ linked_call() {
 # decides which comparison each summand belongs to.
 fragment() {
     state=$(cat "$1.state") || return 1
-    if "$checks" selector <"$1.wire" >"$dir/bound" 2>"$dir/said"; then
-        answered "$dir/bound" || return 1
-        cmp -s "$1.replies" "$dir/bound" || { echo 'incomplete selector'; return; }
-        if test "$state" = stopped; then echo 'incomplete selector'; return; fi
-    else
-        head -n 1 "$dir/said" | grep . || echo 'missing selector state'
-        return
-    fi
+    code=0
+    "$checks" selector <"$1.wire" >"$dir/bound" 2>"$dir/said" || code=$?
+    if test "$code" != 0; then refusal "$code" || return 1; return; fi
+    answered "$dir/bound" || return 1
+    cmp -s "$1.replies" "$dir/bound" || { echo 'incomplete selector'; return; }
+    if test "$state" = stopped; then echo 'incomplete selector'; return; fi
     summed "$1"
 }
 

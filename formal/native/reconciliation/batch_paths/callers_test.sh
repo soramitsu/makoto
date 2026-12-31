@@ -9,7 +9,7 @@ dir=$(mktemp -d)
 # Only a run that reaches its end may report success.
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 # shellcheck source=silent.sh
 . "$here/batch_paths/silent.sh"
 

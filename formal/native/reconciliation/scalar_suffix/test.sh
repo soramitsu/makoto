@@ -10,7 +10,7 @@ here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 . "$here/tools.sh"
 if test "$#" = 1; then SCALAR_SUFFIX=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1"); fi
 SCALAR_SUFFIX=${SCALAR_SUFFIX:-$(tool scalar_suffix)}
@@ -64,6 +64,22 @@ while read -r suite pc word reason; do
     count=$((count+1))
 done <"$here/fixtures/refusals.txt"
 test "$count" = 12
+
+# A question that Z3 leaves open, as after its time limit, is no refusal
+# of the words. The stand-in takes the verdict from one question.
+cat >"$dir/open" <<'S'
+#!/bin/sh
+if [ "$1" != -in ]; then exec "$SOLVER" "$@"; fi
+"$SOLVER" "$@" | awk -v n="$OPEN" '/^(un)?sat$/ && ++i == n { $0 = "unknown" } { print; fflush() }'
+S
+chmod +x "$dir/open"
+head -c 6108 "$dir/code" >"$work/scalar"
+undecided() {
+    refused "$3" env SOLVER="$(command -v "${Z3:-z3}")" OPEN="$2" Z3="$dir/open" sh "$here/check.sh" "$1" "$work"
+}
+undecided access 1 'inconclusive suffix range'
+undecided access 2 'inconclusive suffix address'
+undecided selector 113 'inconclusive selector contribution'
 
 # A call to another address and a batch outside the two pinned images.
 head -c 6108 "$dir/code" >"$work/scalar"
@@ -131,6 +147,11 @@ mkdir -p "$dir/root/chain" "$dir/root/slices"
 cp "$dir/code" "$dir/root/chain/measure"
 cp "$dir/code" "$dir/root/slices/measure"
 silent 'sh bash' ' (retained|check) ' "$host" --controls "$dir/root"
+# Neither a time limit of a reader nor an open question refuses a change.
+export ENDING=ALRM
+silent 'sh bash' '^(VECTOR_CHECKS selector|PATH_SCHEDULE) ' "$here/check.sh" selector "$work" --mutations
+grep -q '^a reader ended with status 142 and no refusal$' "$dir/reason"
+unset ENDING
 for suite in '' --result --selector; do silent 'sh bash' ' 1$' "$host" $suite --controls; done
 echo "Checked 36 observations, 3 reports with 31 edits, 12 changed words and $(silenced) silent calls."
 finished=yes

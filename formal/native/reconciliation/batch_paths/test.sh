@@ -10,7 +10,7 @@ dir=$(mktemp -d)
 # Only a run that reaches its end may report success.
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 build() {
     sh "$here/../../selfhost.sh" --ordinary \
         "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/../$1" "$dir/$1" >&2 || return 1
@@ -231,6 +231,16 @@ head -c 3952 "$dir/payment" >"$dir/short"
 refuse 'unexpected batch size' bash "$host" --observations "$dir/short"
 refuse 'invalid solver timeout' bash "$host" --observations "$dir/payment" --timeout 0
 
+# A host that is stopped has not refused anything.
+printf '#!/bin/sh\nkill -s TERM "$PPID"\n' >"$dir/stop"
+chmod +x "$dir/stop"
+for shell in sh bash; do
+    status=0
+    BATCH_PATHS=$dir/stop "$shell" "$host" --circuit-controls >"$dir/out" 2>"$dir/error" || status=$?
+    [[ $status == 143 && ! -s $dir/out ]] || { echo "status $status for a stopped host" >&2; exit 1; }
+    same 'stopped by a signal' "$(cat "$dir/error")" 'stopped host'
+done
+
 # No call of a reader, a host or the solver may pass without an answer.
 . "$here/silent.sh"
 printf '#!/bin/sh\necho %s\n' "'"'{"controls":[["edit","before","after"]],"expression":"row","statements":3}'"'" >"$dir/model"
@@ -258,6 +268,11 @@ chmod +x "$dir/model"
     jq -c '.[1]|=.[:1]' "$dir/layout" >"$dir/request"
     silent 'sh bash' . "$host" --observations "$dir/payment"
     silent 'sh bash' . "$host" --sample-graph "$dir/payment" "$dir/request" --mutations
+    # A reader that ends by its time limit has not refused the edit.
+    export ENDING=ALRM
+    silent 'sh bash' . "$host" --sample-graph "$dir/payment" "$dir/request" --mutations
+    grep -q '^a reader ended with status 142 and no refusal$' "$dir/reason"
+    unset ENDING
     silent 'sh bash' ' 1$' "$host" --circuit-controls
     silent 'sh bash' '( 1|path_evidence .* 2)$' "$linked/batch_paths.sh" --image "$dir/payment" --replay "$dir/evidence" --mutations
     silent 'sh bash' . "$linked/batch_paths.sh" --row-formula adaptive "$dir/payment" "$dir/evidence" --mutations

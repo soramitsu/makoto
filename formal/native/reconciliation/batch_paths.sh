@@ -118,20 +118,22 @@ native BATCH_PATHS batch_paths
 paths=$BATCH_PATHS
 z3=${Z3:-z3}
 
-# Run a reader. A silent refusal has the wording of the launcher. A reader
-# that ends with 0 and says nothing leaves a mark for the controls.
+# Run a reader. Only status 1 with a text is a refusal. A reader that says
+# nothing, is missing or ends by a signal or a time limit leaves a mark.
 ask() {
     local status=0
     "$@" >"$work/answer" 2>"$work/reason" || status=$?
     if [[ $status != 0 || ! -s $work/answer ]]; then
-        if [[ $status == 0 ]]; then : >"$work/silent"; fi
+        if [[ $status != 1 || ! -s $work/reason ]]; then
+            echo "a reader ended with status $status and no refusal" >"$work/broken"
+        fi
         if [[ -s $work/reason ]]; then cat "$work/reason" >&2; else echo 'invalid Core inputs' >&2; fi
         return 1
     fi
     cat "$work/answer"
 }
-# A control expects a refusal. No answer at all is a broken reader.
-spoken() { [[ ! -e $work/silent ]] || die 'invalid Core inputs'; }
+# A control expects a refusal. A broken reader has not refused anything.
+spoken() { [[ ! -e $work/broken ]] || die "$(cat "$work/broken")"; }
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum <"$1" | cut -c1-64
     else shasum -a 256 <"$1" | cut -c1-64
@@ -141,7 +143,8 @@ circuit() { native SYMBOLIC_CIRCUIT symbolic_circuit || return 1; ask "$SYMBOLIC
 # The answer to a complete sum of the 256 comparisons is null.
 whole() {
     circuit selector "$work/count" >"$work/sum" || return 1
-    [[ $(cat "$work/sum") == null ]] || { say 'invalid Core inputs'; return 1; }
+    [[ $(cat "$work/sum") == null ]] ||
+        { echo 'invalid answer to a complete sum' >"$work/broken"; say 'invalid Core inputs'; return 1; }
 }
 # Check that one count of the paths is that sum.
 counted() {
@@ -301,6 +304,8 @@ lrat_audit() {
 circuit_controls() {
     local kind data result sep=''
     native ADAPTIVE_CHECKS adaptive_checks
+    # A failed build inside a control would look like a refusal.
+    native SYMBOLIC_CIRCUIT symbolic_circuit
     ask "$ADAPTIVE_CHECKS" requests >"$work/requests"
     ask "$paths" observe "$work/requests" >"$work/observations"
     printf '[' >"$work/observed"
@@ -338,7 +343,7 @@ row_formula() {
         # With every symbol bound the gate builder must reduce the whole
         # proposition to a single, fixed literal.
         ask "$paths" field "$work/projection" controls >"$work/controls"
-        total=$(number "$paths" size "$work/controls")
+        total=$(number ask "$paths" size "$work/controls")
         for ((n=0;n<total;n++)); do
             ask "$paths" field "$work/controls" "$n" >"$work/control"
             label=$(ask "$paths" field "$work/control" 0)
@@ -369,16 +374,16 @@ sampled() {
 }
 sample_graph() {
     local body=$1 n total fields pc word outcomes='' text
-    total=$(number "$paths" size "$2")
+    total=$(number ask "$paths" size "$2")
     [[ $total == 2 ]] || die 'invalid sample request'
     ask "$paths" field "$2" 0 >"$work/layout"
     ask "$paths" field "$2" 1 >"$work/edits"
     sampled "$body" >"$work/shared"
     if [[ $changes ]]; then
-        total=$(number "$paths" size "$work/edits")
+        total=$(number ask "$paths" size "$work/edits")
         for ((n=0;n<total;n++)); do
             ask "$paths" field "$work/edits" "$n" >"$work/edit"
-            fields=$(number "$paths" size "$work/edit")
+            fields=$(number ask "$paths" size "$work/edit")
             [[ $fields == 3 ]] || die 'invalid sample request'
             pc=$(ask "$paths" field "$work/edit" 1)
             word=$(ask "$paths" field "$work/edit" 2)
@@ -408,7 +413,7 @@ observations() {
     # The report counts the queries again. Z3 must have refuted as many.
     printf '%s' "$part" >"$work/batch"
     proved=$(cat "$work/proved")
-    reported=$(number "$paths" field "$work/batch" unsat)
+    reported=$(number ask "$paths" field "$work/batch" unsat)
     [[ $proved == "$reported" ]] || die 'different query count'
     printf '{"batch":%s' "$part" >"$work/observed"
     if [[ $changes ]]; then

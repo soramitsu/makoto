@@ -4,7 +4,8 @@
 #
 # quiet NAME PROGRAM writes the wrapper $dir/quiet/NAME. A call is named by
 # the program, its request and the number of equal calls. The wrapper gives
-# no answer to the call in SILENT and passes any other call on.
+# no answer to the call in SILENT and passes any other call on. With ENDING
+# this call ends by that signal, as after a time limit.
 quiet() {
     mkdir -p "$dir/quiet"
     cat >"$dir/quiet/$1" <<S
@@ -15,7 +16,10 @@ while ! mkdir "$dir/calls/$1 \${request##*/} \$n" 2>/dev/null; do
     n=\$((n+1))
     [ "\$n" -lt 1000 ] || exit 1
 done
-if [ "$1 \${request##*/} \$n" = "\$SILENT" ]; then exit 0; fi
+if [ "$1 \${request##*/} \$n" = "\$SILENT" ]; then
+    [ -z "\${ENDING:-}" ] || kill -s "\$ENDING" "\$\$"
+    exit 0
+fi
 exec "$2" "\$@"
 S
     chmod +x "$dir/quiet/$1"

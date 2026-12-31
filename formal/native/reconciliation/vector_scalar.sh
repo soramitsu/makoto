@@ -34,7 +34,7 @@ dir=$(mktemp -d)
 # An early end must not look like success, even where sh reports status 0.
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 . "$here/tools.sh"
 scalar=${SCALAR_SUFFIX:-$(tool scalar_suffix)}
 export SCALAR_SUFFIX="$scalar"

@@ -129,7 +129,17 @@ ask() {
     fi
     cat "$work/answer"
 }
-same() { cmp -s "$1" "$2" || die "$3"; }
+# Only a difference is a refusal. A comparison that did not take place is
+# a failed run.
+same() {
+    local status=0
+    cmp -s "$1" "$2" || status=$?
+    case $status in
+        0) ;;
+        1) die "$3" ;;
+        *) die "cannot compare $(basename "$1")" ;;
+    esac
+}
 # A retained report must have the bytes of the regenerated record.
 compare() {
     "$check" pretty "$2" >"$work/pretty"
