@@ -85,7 +85,8 @@ changed_effect() {
     if [ "$2" = true ]; then source_effect "$3" "$tmp/effect"
     else
         proof_json "$counted/rows" "/$1/parameters" >"$tmp/parameters"
-        generated_effect "$(text "$counted/rows" "/$1/target")" "$3" "$tmp/parameters" "$tmp/effect"
+        changed_target=$(text "$counted/rows" "/$1/target")
+        generated_effect "$changed_target" "$3" "$tmp/parameters" "$tmp/effect"
         holds 'wrong operation' "[\"\$!equal\",\"\$e/0\",\"\$r/$1/source\"]" e "$tmp/effect" r "$counted/rows"
     fi
 }
@@ -104,8 +105,10 @@ count_controls() {
     while [ "$edit" -lt "$total" ]; do
         proof_json "$counted/mutations" "/$edit/3" >"$tmp/changed.text"
         rows "$tmp/side" one "[\"\$!if\",\"\$m/$edit/1\",true,false]" m "$counted/mutations"
-        reject "$(text "$counted/mutations" "/$edit/2")" changed_effect \
-            "$(proof_json "$counted/mutations" "/$edit/0")" "$(cat "$tmp/side")" "$tmp/changed.text"
+        row=$(proof_json "$counted/mutations" "/$edit/0")
+        side=$(cat "$tmp/side")
+        label=$(text "$counted/mutations" "/$edit/2")
+        reject "$label" changed_effect "$row" "$side" "$tmp/changed.text"
         edit=$((edit + 1))
         total=$(proof_archive count "$counted/mutations")
     done
@@ -269,7 +272,7 @@ access_controls() {
             t "$access/$language.json" e "$1"
         check=$2
         case ",$enable_exits," in *",\"$key\","*) [ "$2" != enable_programs ] || check=enable_transfers ;; esac
-        attempt changed_access "$check" "$side" "$key" "$tmp/edited"
+        proof_attempt changed_access "$check" "$side" "$key" "$tmp/edited"
         [ "$status" != 0 ] || proof_die "accepted $key $(text "$1" "/$edit/2")"
         edit=$((edit + 1))
         total=$(proof_archive count "$1")

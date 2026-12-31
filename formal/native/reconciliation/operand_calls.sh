@@ -35,7 +35,8 @@ origin() {
 traced() {
     printf '%s\n' "$1" >"$tmp/trace.in"
     proof_call "$tmp/trace" operand_sources query "$tmp/trace.in"
-    [ "$(proof_archive count "$tmp/trace")" = 1 ] || proof_die 'missing operand observations'
+    traces=$(proof_archive count "$tmp/trace")
+    [ "$traces" = 1 ] || proof_die 'missing operand observations'
 }
 exchanged() { traced "$1"; origin "$2" >/dev/null; }
 
@@ -43,9 +44,8 @@ exchanged() { traced "$1"; origin "$2" >/dev/null; }
 rejection() {
     refusal=$1
     shift
-    attempt "$@"
+    proof_attempt "$@"
     [ "$status" != 0 ] || proof_die 'accepted changed operand'
-    [ -s "$tmp/refusal" ] || echo 'invalid Core inputs' >"$tmp/refusal"
     cp "$tmp/refusal" "$refusal"
 }
 
@@ -148,7 +148,8 @@ call_boundary() {
     trace_requests "$tmp/edge.row" "$tmp/edge.traces" "$tmp/edge.sail" "$tmp/edge.target"
     traced "$(cat "$tmp/edge.traces")"
     origin_requests "$tmp/edge.row" "$tmp/edge.origins" "$tmp/edge.sail" "$tmp/edge.target"
-    rejection "$tmp/edge.reason" origin "$(cat "$tmp/edge.origins")"
+    line=$(cat "$tmp/edge.origins")
+    rejection "$tmp/edge.reason" origin "$line"
     proof_archive strings "$tmp/edge.reason" >"$tmp/strings"
     rows "$work/edge" one '{"old":["$!object","$e/0/2"],"new":["$!object","$e/0/3/0"],
         "rejection":["$!strip","$r/0"],"same_values":true}' e "$tmp/edges" r "$tmp/strings"
@@ -200,11 +201,14 @@ reread() {
 }
 reread_pair() {
     reread "$@"
-    exchanged "$(cat "$tmp/again.traces")" "$(cat "$tmp/again.origins")"
+    trace=$(cat "$tmp/again.traces")
+    line=$(cat "$tmp/again.origins")
+    exchanged "$trace" "$line"
 }
 reread_trace() {
     reread "$@"
-    traced "$(cat "$tmp/again.traces")"
+    trace=$(cat "$tmp/again.traces")
+    traced "$trace"
 }
 classify_slot() { proof_call "$tmp/classified" operand_atoms classify "$1"; }
 

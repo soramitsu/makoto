@@ -517,10 +517,11 @@ selectors_stage() {
         after=$(printf '%s' "${edit#*:}" | tr @ :)
         project replace "$tmp/moved" "$source" "$before" "$after"
         proof_reader operand_audit
-        if "$reader" selectors "$tmp/moved" >/dev/null 2>"$work/reason"; then
-            proof_die "accepted changed location $before"
-        fi
-        grep -q 'invalid operand proof' "$work/reason" || proof_die 'unexpected selector failure'
+        status=0
+        "$reader" selectors "$tmp/moved" >/dev/null 2>"$work/reason" || status=$?
+        [ "$status" != 0 ] || proof_die "accepted changed location $before"
+        [ "$status" = 1 ] && grep -q 'invalid operand proof' "$work/reason" ||
+            proof_die 'unexpected selector failure'
     done
     supplement_seal extension
 }

@@ -369,6 +369,14 @@ for step in 'proof_call' 'step_read' 'dispatch_call'; do
 done
 dispatch_done
 END
+controlled 0 '' <<'END'
+ulimit -f 64
+code=0
+(echo first >&2; proof_attempt sh -c 'echo second >&2; exit 3') 2>"$work/tmp/refusal" || code=$?
+[ "$code" = 1 ]
+[ "$(wc -c <"$work/tmp/refusal")" -lt 200 ]
+dispatch_done
+END
 # A program that takes too long ends at its limit with a status above 128.
 controlled 0 '' <<'END'
 clang=cc
@@ -396,6 +404,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 198 ] || fail "ran $total cases"
+[ "$total" = 200 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes

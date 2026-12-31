@@ -7,9 +7,44 @@
 # this checkout. A missing reader is built once per run, with the
 # self-hosted driver in MAKOTO_DRIVER or with KAMOTSU.
 
+# A refusal ends a driver with status 1. Under proof_attempt it has the
+# status 65, so that a failed copy, a missing tool or a killed reader is not
+# taken for the refusal of a changed input.
+refusing=
+
 proof_die() {
     printf '%s\n' "$1" >&2
+    exit "${refusing:-1}"
+}
+
+# proof_fail REASON ends a run that could not do its work. The mark reaches
+# proof_attempt even where a test drops the status of its $( ).
+proof_fail() {
+    : >"$work/broken"
+    printf '%s\n' "$1" >&2
     exit 1
+}
+
+# proof_attempt COMMAND... checks a changed input in a subshell. It sets
+# `status` to 0, or to 65 for a refusal, whose reason is in
+# $work/tmp/refusal. Any other end stops the driver. Call it as a plain
+# statement, since a condition would disable set -e in the command.
+proof_attempt() {
+    set +e
+    (
+        set -e
+        refusing=65
+        "$@"
+    ) >/dev/null 2>"$work/tmp/refusal"
+    status=$?
+    set -e
+    if [ ! -e "$work/broken" ]; then
+        [ "$status" != 0 ] || return 0
+        # A full disk leaves no reason.
+        [ "$status" != 65 ] || [ ! -s "$work/tmp/refusal" ] || return 0
+    fi
+    proof_told "$work/tmp/refusal"
+    proof_die "a check of a changed input ended with status $status"
 }
 
 # Create the private directory. The caller installs no other EXIT trap.
@@ -40,13 +75,16 @@ proof_reader() {
     reader=$work/readers/$1
     [ ! -x "$reader" ] || return 0
     if [ -n "${MAKOTO_DRIVER:-}" ]; then
-        sh "$here/../selfhost.sh" --ordinary "$MAKOTO_DRIVER" "$here/$1" "$reader" >&2 || exit 1
+        sh "$here/../selfhost.sh" --ordinary "$MAKOTO_DRIVER" "$here/$1" "$reader" >&2 ||
+            proof_fail "cannot build $1"
         return
     fi
-    mkdir -p "$work/packages/$1"
-    cp -R "$here/$1/src" "$here/$1/Kamotsu.toml" "$work/packages/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$work/packages/$1" build >&2 || exit 1
-    mv "$work/packages/$1/target/debug/$1" "$reader"
+    {
+        mkdir -p "$work/packages/$1" &&
+            cp -R "$here/$1/src" "$here/$1/Kamotsu.toml" "$work/packages/$1/" &&
+            "${KAMOTSU:-kamotsu}" --package "$work/packages/$1" build >&2 &&
+            mv "$work/packages/$1/target/debug/$1" "$reader"
+    } || proof_fail "cannot build $1"
     rm -rf "$work/packages/$1"
 }
 
@@ -59,21 +97,32 @@ proof_told() {
 }
 
 # proof_call OUTPUT PACKAGE ARGUMENT...
-# An observation is never empty. Report the reason given by the reader.
+# An observation is never empty. Report the reason given by the reader. For
+# a changed input only the status 1 of the reader is a refusal.
 proof_call() {
     reply=$1
+    call_name=$2
     proof_reader "$2"
     shift 2
-    if ! "$reader" "$@" >"$reply" 2>"$work/reason" || [ ! -s "$reply" ]; then
-        if [ -s "$work/reason" ]; then proof_told "$work/reason"; exit 1; fi
-        proof_die 'invalid Core inputs'
-    fi
+    # A reply that cannot be written ends here, not as an answer.
+    : >"$reply"
+    : >"$work/reason"
+    call_status=0
+    "$reader" "$@" >"$reply" 2>"$work/reason" || call_status=$?
+    [ "$call_status" != 0 ] || [ ! -s "$reply" ] || return 0
+    if [ -s "$work/reason" ]; then proof_told "$work/reason"; else echo 'invalid Core inputs' >&2; fi
+    [ -z "$refusing" ] || [ "$call_status" = 1 ] ||
+        proof_fail "$call_name ended with status $call_status and no answer"
+    exit "${refusing:-1}"
 }
 
 # The archive operations print their own refusals.
 proof_archive() {
     proof_reader proof_archive
-    "$reader" "$@"
+    call_status=0
+    "$reader" "$@" || call_status=$?
+    [ "$call_status" -le 1 ] || proof_fail "proof_archive ended with status $call_status"
+    [ "$call_status" = 0 ] || return "${refusing:-1}"
 }
 
 # proof_value FILE POINTER prints a decoded string, proof_json one value.

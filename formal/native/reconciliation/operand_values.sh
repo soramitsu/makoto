@@ -20,7 +20,8 @@ grammars() {
             if [ "$4" = c ]; then printf 'z%s' "$name" >"$tmp/key"; else printf ':%s' "${grammar:-helper-s}" >"$tmp/key"; fi
             proof_call "$tmp/tree" helper_syntax "$tmp/key" "$tmp/helper"
             if [ "$4" != c ]; then
-                [ "$(text "$tmp/tree" /0)" = "$name" ] || proof_die "wrong source $name"
+                named=$(text "$tmp/tree" /0)
+                [ "$named" = "$name" ] || proof_die "wrong source $name"
             fi
             if [ -z "$known" ]; then
                 mv "$tmp/tree" "$parsed/$4.$name.tree"
@@ -151,7 +152,7 @@ reply_controls() {
         proof_json "$tmp/changes" "/$control" >"$tmp/change"
         proof_archive object "$key" "$tmp/change" >"$tmp/changed"
         proof_archive overlay "$work/replies/$language.json" "$tmp/changed" >"$tmp/raw"
-        attempt changed_probe "$control" "$tmp/raw" "$language" "$kind"
+        proof_attempt changed_probe "$control" "$tmp/raw" "$language" "$kind"
         [ "$status" != 0 ] || proof_die "accepted $(text "$tmp/rules" "/$control/0")"
         control=$((control + 1))
     done
@@ -625,9 +626,8 @@ refused() {
     prefix=$1
     label=$2
     shift 2
-    attempt "$@"
+    proof_attempt "$@"
     [ "$status" != 0 ] || proof_die "$prefix $label"
-    [ -s "$tmp/refusal" ] || echo 'invalid Core inputs' >"$tmp/refusal"
     printf '%s' "$label" >"$tmp/label"
     proof_archive strings "$tmp/label" "$tmp/refusal" >"$tmp/pair"
     rows "$tmp/line" lines "$tmp/pair" '"$"'
@@ -667,8 +667,10 @@ changed_helpers() {
     rule=0
     while [ "$rule" -lt "$total" ]; do
         proof_json "$4" "/$rule" >"$tmp/rule.text"
-        refused "$2" "$(text "$3" "/$rule/0")" changed_pair "$1" "$(proof_json "$3" "/$rule/1")" \
-            "$(text "$3" "/$rule/2")" "$tmp/rule.text"
+        changed_label=$(text "$3" "/$rule/0")
+        changed_side=$(proof_json "$3" "/$rule/1")
+        changed_name=$(text "$3" "/$rule/2")
+        refused "$2" "$changed_label" changed_pair "$1" "$changed_side" "$changed_name" "$tmp/rule.text"
         rule=$((rule + 1))
         total=$(proof_archive count "$3")
     done
