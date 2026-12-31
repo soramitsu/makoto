@@ -1272,8 +1272,8 @@ snapshots and proof companions. The [HTTP/1 tests](http1-test.sh) exercise
 ten modules, option propagation, mutable index slices, range loops,
 `continue` and guarded proof assertions. All run in both modes.
 The optional `sh toolchain/maintainer/conformance.sh target/toolchain`
-command in a repository checkout also runs three original Python 3.12
-reference suites. With the pinned external exports, run
+command in a repository checkout also compares the three libraries with
+independent references written in Makoto. With the pinned external exports, run
 `sh toolchain/maintainer/linked.sh CATALOG` to check the source locks
 and run the original `adler2`, `memchr`, `unicode_ident`, `hex`, `base64`,
 `num_bigint`, `byteorder`, `subtle`, `http` and `httparse` tests in both

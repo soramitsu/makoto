@@ -171,7 +171,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 40 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 39 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -196,6 +196,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 40 now.
 | `ciborium` | `compare.py`, `reference.py` | [compare.sh](../libraries/ciborium/conformance/compare.sh) with a [Makoto reference](../libraries/ciborium/conformance/reference) on an independent [CBOR model](../libraries/ciborium/conformance/model) | |
 | `webauthn` | `compare.py`, `reference.py` | [compare.sh](../libraries/webauthn/conformance/compare.sh) with a [Makoto reference](../libraries/webauthn/conformance/reference) for both verifiers, on top of the [CBOR model](../libraries/ciborium/conformance/model) of `ciborium` | |
 | `serde_urlencoded` | `compare.py`, `compare_text.py` | [compare.sh](../libraries/serde_urlencoded/conformance/compare.sh) with a [Makoto reference](../libraries/serde_urlencoded/conformance/reference) that also runs the crates' own expectations | |
+| `ipaddr` | `compare.py` | [compare.sh](../libraries/ipaddr/conformance/compare.sh) with a [Makoto reference](../libraries/ipaddr/conformance/reference) that transcribes Python's `ipaddress` | |
 
 ## Python tools in formal verification
 

@@ -1,0 +1,777 @@
+// Records for the ipaddr harness and the lines it must print. The address
+// functions transcribe CPython 3.12.16's ipaddress module, and the socket
+// parser follows the grammar of Rust's core::net. They share no code with the
+// library. The random records repeat CPython's generator with seed 20261218.
+//
+//   ipaddr_reference records    records for the harness
+//   ipaddr_reference check      compare the harness output, print the counts
+//
+// One rule differs from Python on purpose: a zone id is refused, as in Rust.
+use std::bytes::equal;
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::fraction53;
+
+// Slots of the hash table. The corpus fills less than half of them.
+const SLOTS: usize = 8388608;
+// The first fraction53 value whose quotient by 2^53 is not below 0.3.
+const THREE_TENTHS: u64 = 2702159776422298;
+// Words of an IPv6 text that hold no group.
+const EMPTY: u32 = 65536;
+const INVALID: u32 = 65537;
+
+#[derive(Copy)]
+struct Address {
+    family: u64,
+    hi: u64,
+    lo: u64,
+}
+
+// Every text once, in the order of its first use.
+struct Items {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    slots: Vec<usize>,
+}
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+// ---- Texts ----
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn add_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, byte);
+}
+
+fn add_number(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at: usize = 20;
+    let mut rest = value;
+    while rest > 0 || at == 20
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    add(&mut out, &digits[at..20]);
+}
+
+// At least `width` lowercase hexadecimal digits.
+fn add_hex(out: &mut Vec<u8>, value: u32, width: usize) uses alloc {
+    let symbols = b"0123456789abcdef";
+    let mut digits = [48u8; 4];
+    let mut at: usize = 4;
+    let mut rest = value;
+    while rest > 0 || 4 - at < width
+        decreases at
+    {
+        at -= 1;
+        digits[at] = symbols[(rest % 16) as usize];
+        rest = rest / 16;
+    }
+    add(&mut out, &digits[at..4]);
+}
+
+fn uppercase(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 97 && c <= 122 { add_byte(&mut out, c - 32); } else { add_byte(&mut out, c); }
+    }
+    return out;
+}
+
+// The first position of a byte, or the length.
+fn position(text: &[u8], byte: u8) -> usize {
+    for i in 0usize..text.len() { if text[i] == byte { return i; } }
+    text.len()
+}
+
+// ---- ipaddress ----
+
+fn refused() -> Address {
+    Address { family: 0, hi: 0, lo: 0 }
+}
+
+fn octet(text: &[u8]) -> u64 {
+    let n = text.len();
+    if n == 0 || n > 3 || (n > 1 && text[0] == 48) { return 256; }
+    let mut value: u64 = 0;
+    for i in 0usize..n {
+        if text[i] < 48 || text[i] > 57 { return 256; }
+        value = value * 10 + (text[i] - 48) as u64;
+    }
+    value
+}
+
+fn parse_v4(text: &[u8]) -> Address {
+    let mut value: u64 = 0;
+    let mut start: usize = 0;
+    let mut parts: usize = 0;
+    for i in 0usize..text.len() + 1 {
+        if i == text.len() || text[i] == 46 {
+            let part = octet(&text[start..i]);
+            parts += 1;
+            if part > 255 || parts > 4 { return refused(); }
+            value = value * 256 + part;
+            start = i + 1;
+        }
+    }
+    if parts != 4 { return refused(); }
+    Address { family: 4, hi: 0, lo: value }
+}
+
+fn hextet(text: &[u8]) -> u32 {
+    if text.len() == 0 { return EMPTY; }
+    if text.len() > 4 { return INVALID; }
+    let mut value: u32 = 0;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 48 && c <= 57 { value = value * 16 + (c - 48) as u32; }
+        else if c >= 97 && c <= 102 { value = value * 16 + (c - 87) as u32; }
+        else if c >= 65 && c <= 70 { value = value * 16 + (c - 55) as u32; }
+        else { return INVALID; }
+    }
+    value
+}
+
+fn parse_v6(text: &[u8]) -> Address {
+    if text.len() > 45 { return refused(); }
+    let mut words = [0u32; 12];
+    let mut n: usize = 0;
+    let mut start: usize = 0;
+    for i in 0usize..text.len() {
+        if text[i] == 58 {
+            if n == 8 { return refused(); }
+            words[n] = hextet(&text[start..i]);
+            n += 1;
+            start = i + 1;
+        }
+    }
+    // At least two colons.
+    if n < 2 { return refused(); }
+    if position(&text[start..text.len()], 46) < text.len() - start {
+        let last = parse_v4(&text[start..text.len()]);
+        if last.family == 0 { return refused(); }
+        words[n] = (last.lo / 65536) as u32;
+        words[n + 1] = (last.lo % 65536) as u32;
+        n += 2;
+    } else {
+        words[n] = hextet(&text[start..text.len()]);
+        n += 1;
+    }
+    if n > 9 { return refused(); }
+    for i in 0usize..n { if words[i] == INVALID { return refused(); } }
+    joined(&words, n)
+}
+
+// The address of 3 to 9 words. An empty inner word is the only "::".
+fn joined(words: &[u32], n: usize) -> Address {
+    let mut skip: usize = 0;
+    for i in 1usize..n - 1 {
+        if words[i] == EMPTY {
+            if skip != 0 { return refused(); }
+            skip = i;
+        }
+    }
+    let mut before = n;
+    let mut after: usize = 0;
+    if skip != 0 {
+        before = skip;
+        after = n - skip - 1;
+        if words[0] == EMPTY {
+            if before != 1 { return refused(); }
+            before = 0;
+        }
+        if words[n - 1] == EMPTY {
+            if after != 1 { return refused(); }
+            after = 0;
+        }
+        if before + after > 7 { return refused(); }
+    } else if n != 8 || words[0] == EMPTY || words[7] == EMPTY {
+        return refused();
+    }
+    let mut groups = [0u32; 8];
+    for i in 0usize..before { groups[i] = words[i]; }
+    for i in 0usize..after { groups[8 - after + i] = words[n - after + i]; }
+    from_groups(&groups)
+}
+
+fn from_groups(groups: &[u32]) -> Address {
+    let mut hi: u64 = 0;
+    let mut lo: u64 = 0;
+    for i in 0usize..4 {
+        hi = hi * 65536 + groups[i] as u64;
+        lo = lo * 65536 + groups[i + 4] as u64;
+    }
+    Address { family: 6, hi: hi, lo: lo }
+}
+
+fn group(a: &Address, i: usize) -> u32 {
+    let half = if i < 4 { a.hi } else { a.lo };
+    ((half >> ((3 - i % 4) as u32 * 16)) % 65536) as u32
+}
+
+fn mapped(a: &Address) -> Address {
+    if a.family != 6 || a.hi != 0 || a.lo / 4294967296 != 65535 { return refused(); }
+    Address { family: 4, hi: 0, lo: a.lo % 4294967296 }
+}
+
+fn add_dotted(out: &mut Vec<u8>, value: u64) uses alloc {
+    for i in 0usize..4 {
+        if i > 0 { add_byte(&mut out, 46); }
+        add_number(&mut out, (value >> ((3 - i) as u32 * 8)) % 256);
+    }
+}
+
+fn add_groups(out: &mut Vec<u8>, a: &Address, from: usize, to: usize, width: usize) uses alloc {
+    for i in from..to {
+        if i > from { add_byte(&mut out, 58); }
+        add_hex(&mut out, group(&a, i), width);
+    }
+}
+
+// str() of an address. The first longest run of two or more zero groups
+// becomes "::".
+fn add_text(out: &mut Vec<u8>, a: &Address) uses alloc {
+    if a.family == 0 { return; }
+    if a.family == 4 {
+        add_dotted(&mut out, a.lo);
+        return;
+    }
+    if a.hi == 0 && a.lo / 4294967296 == 65535 {
+        add(&mut out, b"::ffff:");
+        add_dotted(&mut out, a.lo % 4294967296);
+        return;
+    }
+    let mut best: usize = 0;
+    let mut longest: usize = 1;
+    let mut run: usize = 0;
+    for i in 0usize..8 {
+        if group(&a, i) == 0 { run += 1; } else { run = 0; }
+        if run > longest {
+            longest = run;
+            best = i + 1 - run;
+        }
+    }
+    if longest == 1 {
+        add_groups(&mut out, &a, 0, 8, 1);
+        return;
+    }
+    add_groups(&mut out, &a, 0, best, 1);
+    add(&mut out, b"::");
+    add_groups(&mut out, &a, best + longest, 8, 1);
+}
+
+// ---- Sockets ----
+
+const NO_NUMBER: u64 = u64::MAX;
+
+// A decimal number of any length up to the limit.
+fn decimal(text: &[u8], limit: u64) -> u64 {
+    if text.len() == 0 { return NO_NUMBER; }
+    let mut value: u64 = 0;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return NO_NUMBER; }
+        value = value * 10 + (text[i] - 48) as u64;
+        if value > limit { return NO_NUMBER; }
+    }
+    value
+}
+
+struct Socket {
+    family: u64,
+    hi: u64,
+    lo: u64,
+    port: u64,
+    scope: u64,
+}
+
+fn at_port(host: &Address, port: u64, scope: u64) -> Socket {
+    if host.family == 0 || port == NO_NUMBER || scope == NO_NUMBER {
+        return Socket { family: 0, hi: 0, lo: 0, port: 0, scope: 0 };
+    }
+    Socket { family: host.family, hi: host.hi, lo: host.lo, port: port, scope: scope }
+}
+
+fn socket(text: &[u8]) -> Socket {
+    let n = text.len();
+    let none = refused();
+    if n == 0 || text[0] != 91 {
+        let colon = position(&text, 58);
+        if colon == n { return at_port(&none, 0, 0); }
+        let host = parse_v4(&text[0..colon]);
+        let port = decimal(&text[colon + 1..n], 65535);
+        return at_port(&host, port, 0);
+    }
+    let close = position(&text, 93);
+    if close >= n - 1 || text[close + 1] != 58 { return at_port(&none, 0, 0); }
+    let percent = position(&text[0..close], 37);
+    let mut scope: u64 = 0;
+    if percent < close { scope = decimal(&text[percent + 1..close], 4294967295); }
+    let host = parse_v6(&text[1..percent]);
+    let port = decimal(&text[close + 2..n], 65535);
+    at_port(&host, port, scope)
+}
+
+// ---- Expected lines ----
+
+fn add_address(out: &mut Vec<u8>, a: &Address) uses alloc {
+    add_number(&mut out, a.family);
+    add_byte(&mut out, 32);
+    add_number(&mut out, a.hi);
+    add_byte(&mut out, 32);
+    add_number(&mut out, a.lo);
+}
+
+fn add_flag(out: &mut Vec<u8>, set: bool) uses alloc {
+    if set { add_byte(&mut out, 49); } else { add_byte(&mut out, 48); }
+}
+
+// Loopback, unspecified, private, link local and unique local.
+fn add_flags(out: &mut Vec<u8>, a: &Address) uses alloc {
+    let four = a.family == 4;
+    let six = a.family == 6;
+    let top = a.lo / 16777216;
+    let sixteen = a.lo / 65536;
+    let first = a.hi >> 48;
+    add_flag(&mut out, (four && top == 127) || (six && a.hi == 0 && a.lo == 1));
+    add_flag(&mut out, (four || six) && a.hi == 0 && a.lo == 0);
+    add_flag(&mut out, four && (top == 10 || sixteen / 16 == 0xac1 || sixteen == 0xc0a8));
+    add_flag(&mut out, (four && sixteen == 0xa9fe) || (six && first / 64 == 0x3fa));
+    add_flag(&mut out, six && first / 512 == 0x7e);
+}
+
+fn expected(text: &[u8]) -> Vec<u8> uses alloc {
+    let v4 = parse_v4(&text);
+    let v6 = parse_v6(&text);
+    let a = if v4.family != 0 { v4 } else { v6 };
+    let mut spelled: Vec<u8> = vec_new();
+    add_text(&mut spelled, &a);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"P ");
+    add_address(&mut out, &a);
+    add(&mut out, b" V4 ");
+    add_number(&mut out, v4.family);
+    add(&mut out, b" V6 ");
+    add_number(&mut out, v6.family);
+    add(&mut out, b" C ");
+    if equal(&spelled, &text) { add_address(&mut out, &a); } else { add(&mut out, b"0 0 0"); }
+    add(&mut out, b" F ");
+    for i in 0usize..spelled.len() {
+        add_number(&mut out, spelled[i] as u64);
+        add_byte(&mut out, 44);
+    }
+    add(&mut out, b" L ");
+    add_flags(&mut out, &a);
+    add(&mut out, b" M ");
+    let inner = mapped(&a);
+    add_address(&mut out, &inner);
+    add(&mut out, b" K ");
+    let plain = if inner.family != 0 { inner } else { a };
+    add_address(&mut out, &plain);
+    add(&mut out, b" S ");
+    let s = socket(&text);
+    let host = Address { family: s.family, hi: s.hi, lo: s.lo };
+    add_address(&mut out, &host);
+    add_byte(&mut out, 32);
+    add_number(&mut out, s.port);
+    add_byte(&mut out, 32);
+    add_number(&mut out, s.scope);
+    return out;
+}
+
+// ---- Corpus ----
+
+fn start_of(items: &Items, i: usize) -> usize {
+    if i == 0 { return 0; }
+    items.ends[i - 1]
+}
+
+fn item(items: &mut Items, text: &[u8]) uses alloc {
+    if text.len() > 255 { return; }
+    let mut hash: u64 = 14695981039346656037;
+    for i in 0usize..text.len() { hash = (hash ^ (text[i] as u64)) *% 1099511628211; }
+    let mut at = ((hash ^ (hash >> 32)) % (SLOTS as u64)) as usize;
+    let mut left = SLOTS;
+    while items.slots[at] != 0
+        decreases left
+    {
+        let id = items.slots[at] - 1;
+        let start = start_of(&items, id);
+        let end = items.ends[id];
+        if equal(&items.bytes[start..end], &text) { return; }
+        at = (at + 1) % SLOTS;
+        left -= 1;
+    }
+    let end = items.bytes.len() + text.len();
+    let ready = vec_try_reserve(&mut items.ends, 1);
+    assert ready;
+    vec_push(&mut items.ends, end);
+    add(&mut items.bytes, &text);
+    items.slots[at] = items.ends.len();
+}
+
+// The bounds of field i of a list. Every field ends with a bar.
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn field(list: &[u8], i: usize) -> Span {
+    let mut start: usize = 0;
+    let mut left = i;
+    for j in 0usize..list.len() {
+        if list[j] == 124 {
+            if left == 0 { return Span { start: start, end: j }; }
+            left -= 1;
+            start = j + 1;
+        }
+    }
+    assert false;
+    Span { start: 0, end: 0 }
+}
+
+fn add_field(out: &mut Vec<u8>, list: &[u8], i: usize) uses alloc {
+    let span = field(&list, i);
+    add(&mut out, &list[span.start..span.end]);
+}
+
+fn add_list(items: &mut Items, list: &[u8]) uses alloc {
+    let mut start: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 124 {
+            item(&mut items, &list[start..i]);
+            start = i + 1;
+        }
+    }
+}
+
+// Every dotted text whose parts come from the list.
+fn dotted(items: &mut Items, list: &[u8], fields: usize, parts: usize) uses alloc {
+    let mut total: usize = 1;
+    for i in 0usize..parts { total = total * fields; }
+    for i in 0usize..total {
+        let mut text: Vec<u8> = vec_new();
+        let mut unit = total;
+        for j in 0usize..parts {
+            unit = unit / fields;
+            if j > 0 { add_byte(&mut text, 46); }
+            add_field(&mut text, &list, i / unit % fields);
+        }
+        item(&mut items, &text);
+    }
+}
+
+fn spellings(items: &mut Items, r: &mut Random, groups: &[u32]) uses alloc {
+    let a = from_groups(&groups);
+    let mut canonical: Vec<u8> = vec_new();
+    add_text(&mut canonical, &a);
+    item(&mut items, &canonical);
+    let mut exploded: Vec<u8> = vec_new();
+    add_groups(&mut exploded, &a, 0, 8, 4);
+    item(&mut items, &exploded);
+    let mut plain: Vec<u8> = vec_new();
+    add_groups(&mut plain, &a, 0, 8, 1);
+    item(&mut items, &plain);
+    let upper = uppercase(&canonical);
+    item(&mut items, &upper);
+    if fraction53(&mut r.state, &mut r.cursor) >= THREE_TENTHS { return; }
+    let wide = uppercase(&exploded);
+    item(&mut items, &wide);
+    // Every run of zero groups, not only the canonical one.
+    for start in 0usize..8 {
+        let mut end = start;
+        while end < 8 && groups[end] == 0
+            decreases 8 - end
+        {
+            end += 1;
+            let mut text: Vec<u8> = vec_new();
+            add_groups(&mut text, &a, 0, start, 1);
+            add(&mut text, b"::");
+            add_groups(&mut text, &a, end, 8, 1);
+            item(&mut items, &text);
+        }
+    }
+    let mut embedded: Vec<u8> = vec_new();
+    add_groups(&mut embedded, &a, 0, 6, 1);
+    add_byte(&mut embedded, 58);
+    add_dotted(&mut embedded, a.lo % 4294967296);
+    item(&mut items, &embedded);
+    let mut bracketed: Vec<u8> = vec_new();
+    add_byte(&mut bracketed, 91);
+    add(&mut bracketed, &canonical);
+    add_byte(&mut bracketed, 93);
+    item(&mut items, &bracketed);
+    add(&mut canonical, b"%1");
+    item(&mut items, &canonical);
+}
+
+fn sockets(items: &mut Items) uses alloc {
+    let hosts = b"1.2.3.4|0.0.0.0|127.0.0.1|255.255.255.255|[::1]|[::]|[fe80::1%2]|[::ffff:1.2.3.4]|[2001:db8::1]|[::1%]|[1.2.3.4]|::1|[::1|";
+    let ports = b"|0|80|080|65535|65536|99999|+1|-1|8a|000000000000443|4294967296|";
+    for i in 0usize..13 {
+        let mut host: Vec<u8> = vec_new();
+        add_field(&mut host, &hosts, i);
+        item(&mut items, &host);
+        for j in 0usize..12 {
+            let mut text: Vec<u8> = vec_new();
+            add(&mut text, &host);
+            add_byte(&mut text, 58);
+            add_field(&mut text, &ports, j);
+            item(&mut items, &text);
+        }
+    }
+}
+
+// Every insertion, replacement and deletion of one byte.
+fn changes(items: &mut Items, text: &[u8]) uses alloc {
+    let alphabet = b"0123456789abcdefABCDEF:.%[]x -/g";
+    let n = text.len();
+    for i in 0usize..n + 1 {
+        for j in 0usize..alphabet.len() {
+            let mut longer: Vec<u8> = vec_new();
+            add(&mut longer, &text[0..i]);
+            add_byte(&mut longer, alphabet[j]);
+            add(&mut longer, &text[i..n]);
+            item(&mut items, &longer);
+            if i < n {
+                let mut other: Vec<u8> = vec_new();
+                add(&mut other, &text);
+                other[i] = alphabet[j];
+                item(&mut items, &other);
+            }
+        }
+        if i < n {
+            let mut shorter: Vec<u8> = vec_new();
+            add(&mut shorter, &text[0..i]);
+            add(&mut shorter, &text[i + 1..n]);
+            item(&mut items, &shorter);
+        }
+    }
+}
+
+fn change_valid(items: &mut Items, r: &mut Random) uses alloc {
+    let mut valid: Vec<usize> = vec_new();
+    for i in 0usize..items.ends.len() {
+        let start = start_of(&items, i);
+        let end = items.ends[i];
+        let v4 = parse_v4(&items.bytes[start..end]);
+        let v6 = parse_v6(&items.bytes[start..end]);
+        if v4.family != 0 || v6.family != 0 {
+            let ready = vec_try_reserve(&mut valid, 1);
+            assert ready;
+            vec_push(&mut valid, i);
+        }
+    }
+    let mut left = valid.len();
+    while left > 1
+        decreases left
+    {
+        let j = draw(&mut r, left);
+        left -= 1;
+        slice_swap(&mut valid, left, j);
+    }
+    for i in 0usize..1500 {
+        let id = valid[i];
+        let start = start_of(&items, id);
+        let end = items.ends[id];
+        let mut text: Vec<u8> = vec_new();
+        add(&mut text, &items.bytes[start..end]);
+        changes(&mut items, &text);
+    }
+    changes(&mut items, b"[::1]:80");
+    changes(&mut items, b"1.2.3.4:80");
+    changes(&mut items, b"[fe80::1%7]:443");
+}
+
+fn corpus() -> Items uses alloc {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, 20261218);
+    let mut items = Items { bytes: vec_new(), ends: vec_new(), slots: vec_new() };
+    let ready = vec_try_reserve(&mut items.slots, SLOTS);
+    assert ready;
+    for i in 0usize..SLOTS { vec_push(&mut items.slots, 0); }
+    published(&mut items);
+    let octets = b"0|1|9|10|99|100|199|200|249|250|255|256|300|999|1000|00|01|001|010|0255||-1|+1|a|0x1| 1|1 |\xb2|";
+    dotted(&mut items, &octets, 28, 4);
+    dotted(&mut items, &octets, 28, 3);
+    for i in 0usize..20000 {
+        let mut text: Vec<u8> = vec_new();
+        for j in 0usize..5 {
+            if j > 0 { add_byte(&mut text, 46); }
+            let which = draw(&mut r, 28);
+            add_field(&mut text, &octets, which);
+        }
+        item(&mut items, &text);
+    }
+    let values = [0u32, 1, 0xffff, 0x1234, 0xabcd, 0x10, 0xf00, 0x7f];
+    for i in 0usize..60000 {
+        let mut groups = [0u32; 8];
+        for j in 0usize..8 {
+            let which = draw(&mut r, 8);
+            groups[j] = values[which];
+        }
+        spellings(&mut items, &mut r, &groups);
+    }
+    mapped_forms(&mut items);
+    sockets(&mut items);
+    change_valid(&mut items, &mut r);
+    let alphabet = b"0123456789abcdefABCDEF:.%[]x -/g";
+    for i in 0usize..100000 {
+        let n = draw(&mut r, 48);
+        let mut text: Vec<u8> = vec_new();
+        for j in 0usize..n {
+            let which = draw(&mut r, 32);
+            add_byte(&mut text, alphabet[which]);
+        }
+        item(&mut items, &text);
+    }
+    for i in 0usize..2000 {
+        let n = draw(&mut r, 50);
+        let mut text: Vec<u8> = vec_new();
+        for j in 0usize..n {
+            let byte = draw(&mut r, 256);
+            add_byte(&mut text, byte as u8);
+        }
+        item(&mut items, &text);
+    }
+    return items;
+}
+
+// Mapped and compatible IPv4 addresses. The four spellings of one address
+// come before the next address.
+fn mapped_forms(items: &mut Items) uses alloc {
+    let octets = b"0|1|127|255|";
+    let prefixes = b"::ffff:|::|::FFFF:|0:0:0:0:0:ffff:|";
+    for i in 0usize..256 {
+        for j in 0usize..4 {
+            let mut text: Vec<u8> = vec_new();
+            add_field(&mut text, &prefixes, j);
+            add_field(&mut text, &octets, i / 64);
+            add_byte(&mut text, 46);
+            add_field(&mut text, &octets, i / 16 % 4);
+            add_byte(&mut text, 46);
+            add_field(&mut text, &octets, i / 4 % 4);
+            add_byte(&mut text, 46);
+            add_field(&mut text, &octets, i % 4);
+            item(&mut items, &text);
+        }
+    }
+}
+
+// The texts of core/tests/net/parser.rs and ip_addr.rs, and the cases of the
+// client_ip library.
+fn published(items: &mut Items) uses alloc {
+    add_list(&mut items, b"127.0.0.1|255.255.255.255|0.0.0.0|256.0.0.1|255.0.0|255.0.0.1.2|");
+    add_list(&mut items, b"255.0..1|127.0.0.1:123|127.0.0.01|0127.0.0.1|1.2.3.4.|1..2.3||.|");
+    add_list(&mut items, b"1.2.3.4/8|0:0:0:0:0:0:0:0|1:02:003:0004:0005:0006:0007:0008|0:0:0:0:0:0:0:1|");
+    add_list(&mut items, b"::1|::|2a02:6b8::11:11|::ffff:192.0.2.128|::192.0.2.128|1:2:3:4:5:6:7:8:9|");
+    add_list(&mut items, b"1:2:3:4:5:6:7|1:2:3:4:5:6:7:8:|:1:2:3:4:5:6:7:8|1:2:3:4:5:6:1.2.3.4|");
+    add_list(&mut items, b"1:2:3:4:5:1.2.3.4|1:2:3:4:5:6:7:1.2.3.4|::1.2.3.4|::1.2.3.04|::01.2.3.4|");
+    add_list(&mut items, b"1::2::3|1:::2|:::|1:2:3:4::|::1:2:3:4:5:6:7|1:2:3:4:5:6:7::|::1:2:3:4:5:6:7:8|");
+    add_list(&mut items, b"1:2:3:4:5:6:7:8::|1::2:3:4:5:6:7:8|1.2.3.4::|fe80::1%eth0|fe80::1%1|");
+    add_list(&mut items, b"::12345|::0x1|::ABCD|FE80::1|1:2:3:4:5:6:1.2.3.04|[::1]:8080|[::1%3]:80|");
+    add_list(&mut items, b"[::1%]:80|[::1]|[::1]:|1.2.3.4:0|1.2.3.4:65535|1.2.3.4:65536|1.2.3.4:00080|");
+    add_list(&mut items, b"1.2.3.4:+80|1.2.3.4:|[::ffff:1.2.3.4]:443|[1::2:]:80|[1:2::3:4x]:80|");
+    add_list(&mut items, b"localhost:80|0.0.0.0:3000|[::]:0|[::1%4294967295]:1|[::1%4294967296]:1|");
+    add_list(&mut items, b"1.2.3.4:000000000000000000080|10.1.2.3|172.16.0.1|172.31.255.255|");
+    add_list(&mut items, b"172.32.0.0|192.168.0.1|169.254.1.1|fe80::|febf::1|fec0::1|fc00::1|");
+    add_list(&mut items, b"fdff::1|fe00::1|::ffff:127.0.0.1|::ffff:0:0|::ffff:0.0.0.0|::ffff:ffff:ffff|");
+    add_list(&mut items, b"64:ff9b::1.2.3.4|2001:db8::1|2001:DB8::1|2001:db8:0:0:1:0:0:1|2001:db8::1:0:0:1|");
+    add_list(&mut items, b"2001:0db8::1|1:0:0:1:0:0:0:1|0:0:1:0:0:1:0:0|1:0:1:0:1:0:1:0| 1.2.3.4|");
+    add_list(&mut items, b"1.2.3.4 |127.0.0.1,::1|");
+}
+
+// ---- Modes ----
+
+fn print_records(items: &Items) uses io {
+    for i in 0usize..items.ends.len() {
+        let start = start_of(&items, i);
+        let end = items.ends[i];
+        let head = [(end - start) as u8];
+        print_bytes(&head);
+        print_bytes(&items.bytes[start..end]);
+    }
+}
+
+// Read one line of standard input.
+fn line() -> Vec<u8> uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..4096 {
+        match read_byte() {
+            Some(b) => {
+                if b == 10 { return out; }
+                add_byte(&mut out, b);
+            }
+            None => { return out; }
+        }
+    }
+    return out;
+}
+
+fn check(items: &Items) -> bool uses io, alloc {
+    let mut addresses: u64 = 0;
+    for i in 0usize..items.ends.len() {
+        let start = start_of(&items, i);
+        let end = items.ends[i];
+        let want = expected(&items.bytes[start..end]);
+        let got = line();
+        if !equal(&got, &want) {
+            eprint_bytes(b"The results differ for \"");
+            eprint_bytes(&items.bytes[start..end]);
+            eprint_bytes(b"\"\ngot  ");
+            eprint_bytes(&got);
+            eprint_bytes(b"\nwant ");
+            eprint_bytes(&want);
+            eprint_bytes(b"\n");
+            return false;
+        }
+        if want[2] != 48 { addresses += 1; }
+    }
+    if read_byte() != None {
+        eprint_bytes(b"The harness printed more than one line per record.\n");
+        return false;
+    }
+    print_str("inputs ");
+    print_uint(items.ends.len() as u64);
+    print_str("\naddresses ");
+    print_uint(addresses);
+    println();
+    true
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut mode = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut mode);
+    let more = os_arg(2, &mut extra);
+    let checking = n == 5 && equal(&mode[0..5], b"check");
+    if more != -2 || !(checking || (n == 7 && equal(&mode[0..7], b"records"))) {
+        eprint_bytes(b"usage: ipaddr_reference records | check\n");
+        return 2;
+    }
+    let items = corpus();
+    if checking {
+        let matched = check(&items);
+        if !matched { return 1; }
+        return 0;
+    }
+    print_records(&items);
+    0
+}
