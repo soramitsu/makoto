@@ -1645,9 +1645,149 @@ the earlier results. They do not estimate gains on competition data.
 On the earlier 20 and 24 puzzles, Span reproduced the Stride files
 byte for byte at 9,983 and 12,449 instructions respectively.
 The same option is available as `--practice-span` and `--solve-span`
-for authorized files. Next test mixtures with missing targets and
-several competing differences. A less frequent step might cost
-fewer instructions to construct.
+for authorized files.
+
+## Joining several repeated differences
+
+[Forest](src/forest.mkt) builds one graph on the sorted targets.
+It considers lists of 16 through 128 targets with minimum above
+4,096. From the positive differences with at least three occurrences
+it keeps up to 32, in descending frequency and then increasing
+difference. For each subset under consideration, a pair separated
+by one to four multiples of a selected difference has an edge with
+weight ten minus the number of steps. Visit edges by increasing
+step count, adding one whenever it joins distinct components.
+This gives a maximum-weight forest for that choice of differences.
+The weight estimates avoided starts. It does not include the cost
+of making a step or the value of a particular start.
+
+Add the difference giving the greatest increase in weight, with
+shortlist order breaking ties. Stop at an increase below 16 or
+after four selections. Bridge stops after one. Require at least
+five links and at least one per six targets. If these tests fail
+or the solver cannot realize the forest, use Scatter. For each of
+the eight dictionary settings in Learn order, [the generator](src/chain.mkt)
+pins each step and chooses a root in each component, preferring
+banked values and then the shortest plan found. It walks the tree
+using addition and subtraction. Intermediate values stay between
+the endpoints. Visiting the largest subtree last bounds the number
+of pending parent registers by the integer part of log₂ of the
+target count. Each earlier child has fewer than half its parent's
+subtree vertices. There is also a bound of one plus the number of
+branch vertices with degree at least three. Reserve the smaller
+bound and cap the dictionary at 43. Check the emitted program,
+rewrite and replay. Use `--example-forest` or `--example-bridge`
+for synthetic batches. Both suffixes also work with `--practice`
+and `--solve` for authorized files.
+
+### A hidden comparison on competing differences
+
+A separate generator author committed a [24-puzzle batch](validation/rivals.mkt)
+before seeing any results. The solver, comparisons and budget were
+frozen before seeing the generator or puzzles. Each family has
+39, 58, 81 and 104 targets across four examples and covers all four
+profiles for magnitude, bank size and limit. These are marginal
+balances. The six families are competing strides, noisy interleaves,
+rays with a common origin, grids with holes, unstructured draws and
+irregular products. Every planted difference occurs at least
+⌊n/6⌋ times. In the last two families no difference occurs more
+than three times in a row of targets. The file has SHA-256
+`3113edb1b0bac651ba6e0a9ab34aaf1f0fffdb73143f9a928c2f346e741a4cf8`.
+
+Each strategy had 900 seconds for the file, including both runs and
+selection for a serial pair. The single run times below exclude the
+separate replay. Host contention varied. The equal ceiling permits
+different amounts of work.
+
+| Strategy | Instructions | Elapsed seconds |
+| --- | ---: | ---: |
+| Span | 7,975 | 9.67 |
+| Forest | 7,015 | 7.94 |
+| Bridge | 7,872 | 8.28 |
+| Mix | 7,985 | 9.66 |
+| Stride | 7,975 | 7.95 |
+| Scatter | 7,985 | 12.33 |
+| Forest with Mix | 6,962 | 20.73 |
+| Span with Mix | 7,781 | 17.83 |
+| Bridge with Mix | 7,546 | 19.31 |
+
+Forest saved 960 instructions against Span, with 13 wins,
+eight ties and three losses. The losses were on examples 4, 9 and
+17. The extra Mix run saved a further 53 instructions. On earlier
+examples available during development, Bridge and Forest scored
+7,414 and 7,118 on the first 16, 10,053 and 8,511 on the next 20,
+12,899 and 12,239 on the prior 24, and 1,899 each on the eight
+targeted cases. Those are retrospective comparisons.
+
+### Four probes per eligible puzzle
+
+On another [independently generated batch](validation/order.mkt)
+we froze the solver and primary comparison before inspecting the
+35 puzzles. All 2,492 targets are distinct and disjoint from the
+1,692 in the preceding batch. Five additive families cover broken
+progressions, clusters, translated ratio pairs, repeated shapes
+and uneven walks. Two controls use ratio pairs and product grids.
+Each family includes 36, 52, 68, 88 and 112 targets and five
+profiles each of bank, scale, limit and step size. The first five
+families balance each pair of profiles. The input SHA-256 is
+`4ac804b9ab8714962dc7eb91f05dad9ee10d60f712f335cf3bb0b0d0adf55466`.
+
+The planner chose Forest on 25 puzzles. The ten controls all took
+the identical Scatter fallback. For eligible rows the audit fails
+if the selected settings give no program. The reference exhausted
+the eight settings. All other arms tried four distinct settings
+starting at zero. Shuffle used descending Fisher–Yates on settings
+1 through 7 with state 42 plus the example number and multiplier
+48,271 modulo 2,147,483,647. Learn uses the original features.
+Width replaces the parity feature with the flag for the narrower
+residue search used by the first two settings (14 versus 22). Each arm had 900
+seconds. Times are one observation on a shared machine.
+
+| Audit suffix | Zero-based order | Instructions | Elapsed seconds |
+| --- | --- | ---: | ---: |
+| forest | Learn, all eight | 9,082 | 14.77 |
+| first | 0,1,2,3 | 9,127 | 10.14 |
+| balanced | 0,5,3,4 | 9,132 | 10.99 |
+| shuffle | 0 then shuffled | 9,146 | 8.17 |
+| learn | Learn, four | 9,117 | 7.73 |
+| width | Learn with the changed feature | 9,121 | 7.31 |
+
+The primary comparison saved **15 instructions** for Learn over
+balanced. Learn won nine, tied 22 and lost four. This small
+difference on one synthetic batch does not show general superiority.
+The eight-setting output matched the earlier Forest executable
+byte for byte. The earlier interpreter accepted every answer and
+rejected a truncated file in both experiments.
+
+A shorter sweep sometimes wins. On example 2, the first four
+settings retained setting 1 at 97 instructions and the final
+rewrite reduced it to 95. The eight-setting sweep had already
+found setting 5 at 96, so setting 1 never received that final
+rewrite. In a follow-up, `--audit-finish` tried every setting in
+index order, ran the bounded rewrite without an incumbent cutoff,
+then polished and replayed each program independently. It used
+**9,066** on these 35 puzzles and **6,997** on the preceding 24.
+These results use extra work and both batches had already been
+inspected. Test a policy that spends its last rewrite on a close
+runner-up on new examples before changing the production solver.
+
+The [runner](../learn-prizes/check.sh) regenerates both inputs,
+runs all arms and checks the answers. To replay an individual
+experiment, use a new file path in a private run directory.
+
+```sh
+./study --audit-learn order-input.csv new-learn.csv > new-learn.log
+./study --check-example order-input.csv new-learn.csv
+./study --audit-finish order-input.csv new-finish.csv > new-finish.log
+./study --check-example order-input.csv new-finish.csv
+```
+
+Each `row` record gives the example number, probe count, sequence
+of **one-based** digits, step count, link count and final cost.
+Each `probe` record in Finish gives the example number, one-based
+probe, raw cost, bounded rewrite cost and polished cost. A failed
+construction receives 4,097. No audit flag accepts scored IDs.
+All results here are synthetic.
 
 ## How it works
 

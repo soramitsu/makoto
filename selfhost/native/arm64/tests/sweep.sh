@@ -2,7 +2,8 @@
 # Check every operator at every type, exhaustively for 8-bit operands.
 #   sh sweep.sh SEED BACKEND WORK
 # WORK keeps the references, so that another backend can be checked later
-# without building them again.
+# without building them again. ONLY is the start of the names of the
+# operators to check, all by default.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 seed=$1 backend=$2 work=$3
@@ -42,4 +43,4 @@ trap 'exit 1' HUP INT TERM
 "$cc" "$out/sweep.o" "$work/reference.o" "$work/monitor.o" -o "$out/sweep"
 nm "$out/sweep" | awk '$3 == "_mk_entry" { entry = $1 } $3 ~ /^_mk_f[0-9]+$/ { at[substr($3, 6)] = $1; n++ }
     END { print entry; for (i = 0; i < n; i++) print at[i] }' > "$out/addresses"
-"$out/sweep" < "$out/addresses"
+"$out/sweep" ${ONLY:+"$ONLY"} < "$out/addresses"

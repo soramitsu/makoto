@@ -1,6 +1,6 @@
 #!/bin/sh
-# This test needs the local projection sources and two small, independent
-# adapter fixtures. The measured archive and pinned rustc are optional.
+# This test needs two small, independent adapter fixtures. Set MEASURED_RUN
+# to a measured delta-run directory to identify its sources too.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
@@ -22,21 +22,21 @@ reject() {
     test ! -s "$dir/out"
 }
 
-bench=$here/../../../../crates/makoto-cgen/benchmarks/reconciliation
-cp "$bench/projection.rs" "$dir/"
-test "$("$bin" reserve "$dir" "$here")" = 8
-cmp "$dir/failure.rs" "$here/failure.rs"
-test "$(grep -c 'super::FAIL.load' "$dir/reserve.rs")" = 8
-reject reserve "$dir" "$here"
-rm "$dir/reserve.rs" "$dir/failure.rs"
-printf ' ' >>"$dir/projection.rs"
-reject reserve "$dir" "$here"
-test ! -e "$dir/reserve.rs"
-reject reference delta "$dir/projection.rs" "$bench"
-printf '%s\n' '212428800 [27, 56, 72, 80, 6, 15, 0, 6]' >"$dir/actual"
-test "$("$bin" cases "$dir/actual")" = true
-printf '\n' >>"$dir/actual"
-reject cases "$dir/actual"
+# The measured archive is optional. These checks cover its refusals.
+mkdir "$dir/run"
+for name in main.rs oracles.rs timing.rs kernel.c selfcheck.rs; do printf 'x\n' >"$dir/run/$name"; done
+for stage in boundary allocation bridge lifetime; do
+    reject sources "$stage" "$dir/run"
+    grep -Fxq 'changed projection source selfcheck.rs' "$dir/error"
+done
+reject sources unknown "$dir/run"
+rm "$dir/run/selfcheck.rs"
+ln -s main.rs "$dir/run/selfcheck.rs"
+reject sources boundary "$dir/run"
+grep -Fxq 'missing or indirect projection input selfcheck.rs' "$dir/error"
+if [ "${MEASURED_RUN:+set}" ]; then
+    "$bin" sources boundary "$MEASURED_RUN" | grep -Fq '"projection_run.rs":"e02198e697f51dce3f18809687f54bd0171724b72156169ba0fd36c77e8fabb7"'
+fi
 
 check_call() {
     body=$(tr -d '\n' <"$here/../batch_adapter/fixtures/$1.hex")
@@ -60,4 +60,4 @@ printf '["host","rustc"]' >"$dir/fields"
 "$bin" labels "$dir/counts" "$dir/fields" >"$dir/labels"
 test "$("$bin" summary bridge-controls "$dir/labels")" = "Code changes {'adapter': 2464, 'kernel': 11328} report changes 2"
 reject summary lifetime "$dir/labels"
-echo 'Checked eight reservation edits, both BL directions, refusal counts and report summaries.'
+echo 'Checked changed and indirect sources, both BL directions, refusal counts and report summaries.'

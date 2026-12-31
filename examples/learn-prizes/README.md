@@ -10,9 +10,9 @@ the separate status of the Millennium Prize Problems.
 
 | Goal | Evidence so far | Next experiment or dependency |
 | --- | --- | --- |
-| [Elf Calculator](../learn-elf-calculator/README.md#charging-both-searches-to-one-budget) • minimize valid program length | Stride with Mix used **12,448** instructions on 24 fresh synthetic puzzles, against 12,576 with either other partner. All 128 saved instructions came from one row. On eight targeted cases, [Span](../learn-elf-calculator/README.md#finding-every-step-that-covers-half-the-targets) improved 2,243 to 2,039. | Test rival steps with missing values and noise. Account eligibility and access to all 1,000 scored IDs remain unconfirmed. |
-| [Rational septuple](../learn-diophantine/README.md#testing-three-compatible-additions) • satisfy all 21 pairs | No completion of 2,316 more triples with four additions all of reduced height ≤ 100,000. No seventh of height ≤ 10⁹ for the 14 signed sixes. Regular ranking found two incident pairs in 942 of 1,056 possible pools, versus 667 with Learn breaking ties. | Follow the 972 outside occurrences. Test extensions of the 1,759 wedges. [Replay](../learn-diophantine/README.md#replaying-integer-witnesses) each candidate. |
-| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | At order 19 the [A reduction](../learn-earth-moon/NINETEEN-A.md) leaves critical orders 11, 16 and 17. [B](../learn-earth-moon/FOUR-TRIPLES.md) needs at least four independent triples after deleting any absent required vertex, two sharing a pair. The proposed minimum of 38 for these seven connected patterns is unchanged. Best graph requires nine colors. | Classify arrangements of four triples and test eight-colorings. Review the hand proofs and check prior work before making any novelty claim. External review needs permission. |
+| [Elf Calculator](../learn-elf-calculator/README.md#joining-several-repeated-differences) • minimize valid program length | Forest used 7,015 instructions versus Span's 7,975 on 24 hidden synthetic puzzles. Forest with Mix used 6,962. On a separate 35, four-probe Learn used 9,117 versus the balanced order's 9,132. Rewriting all eight candidates in a follow-up used 9,066. | Compare selective final rewrites on new inputs. Eligibility and access to all 1,000 scored IDs are unconfirmed. |
+| [Rational septuple](../learn-diophantine/README.md#closing-open-paths-and-testing-934-additional-sextuples) • satisfy all 21 pairs | Replayed 1,759 paths, then generated 934 additional sextuples from a published family. Verified all 14,010 pairs. None extended through reduced height 10¹⁰. Learn found 47 fifths versus 85 for source then height. | Try the unused root ratios, deduplicate against the enlarged catalog and [replay](../learn-diophantine/README.md#replaying-integer-witnesses) every candidate. |
+| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | At order 19 on A, a [triangle-free deletion](../learn-earth-moon/RAINBOW19.md) at a prescribed nonedge forces the two sets to agree or [differ by one vertex](../learn-earth-moon/UNEQUAL19.md), with exactly one missing edge in each unequal set. [B](../learn-earth-moon/FOUR-TRIPLES.md) needs four independent triples after deleting any absent required vertex. Best graph still needs nine colors. | Test layer assignments with the new component restrictions. The proposed lower bound of 38 for these seven connected patterns is unchanged. Check prior work and arrange expert review with permission. |
 
 ## Other active studies
 
@@ -46,11 +46,11 @@ default studies. The extended run checks the additional sextuple families,
 paired sixths, residue graphs, quartic families, two-point searches,
 compositions of two square conditions, three- and four-anchor graphs,
 new triples from the fifths and fourths, joins and extensions of five-cliques,
-second-hit rankings, three compatible additions and
-compatible regular fifths,
+second-hit rankings, three compatible additions, open paths,
+the standalone square checks for 934 sextuples and compatible regular fifths,
 bounded searches for arbitrary extensions of the regular and quartic families,
 reverse candidates, graph audits, seven- and eight-position walks, separate edges,
-the order-11 and order-12 coloring tests, both order-19 restrictions,
+the order-11 and order-12 coloring tests, the order-19 restrictions on both sides including the palette check,
 the pentagonal bipyramid,
 six degree patterns, small critical graphs and clique partitions, flips,
 lifts, attachments, coupled cores, joint Ramsey reattachments and
@@ -60,7 +60,8 @@ row-pair and alternating-trace experiments, and equal-work Collatz runs.
 It also compares the Elf dictionary, joint search, reuse, indexed,
 basis, linked, adaptive, routed, shared-intermediate, register reuse,
 rewrite, eight-setting solvers, nested scheduling, products with
-varying offsets, repeated steps, the rank bound and the two-file selector.
+varying offsets, repeated steps, the rank bound, multiple steps, probe ordering, final rewrites
+and the two-file selector.
 It replays the synthetic sets and the Elf example.
 It exports and scores rectangular and tilted packings and runs the
 angle, wide-patch and boundary searches. It tests rejection of a partial Elf input in
@@ -114,8 +115,10 @@ its controls timed out by name and by application identifier. No additional Clau
 attributed to the new studies. Local agents generated the Elf
 comparison batches, developed the latest septuple search, wrote the
 order-19 A reduction, reviewed the cut proofs and wrote independent
-surface checkers. Codex built Stride, Span, the order-19 B search,
-the two constructions and the combined tests.
+surface checkers. Codex built Stride, Span, Forest, the order-19 B search,
+the two constructions and the combined tests. Local work also
+covered the order-19 palette reduction, its review and the
+additional contraction and edge-count arguments.
 Independent local work covered those reviews and comparisons, the Rule 30
 alternation study, the Ramsey reattachment check and the extra grid trials.
 The edition 17 Heesch and Ramsey additions were present in the

@@ -40,6 +40,12 @@ is attained. For vertices with at least seven core neighbors the
 six extremal constructions. These local results need no cut assumption.
 At order 19 the [side A reduction](NINETEEN-A.md) leaves critical
 subgraphs of orders 11,16 and 17 after deleting a prescribed nonedge.
+If deleting a vertex p incident to a prescribed nonedge leaves a
+[triangle-free complement](RAINBOW19.md), every missing edge of
+that prescribed set meets p. The other set must coincide or
+differ by p alone. In the [unequal case](UNEQUAL19.md), each set
+has exactly one missing edge, and all independent triples share
+the same two vertices.
 On side B, removal of any absent required vertex would have to
 leave [at least four independent triples](FOUR-TRIPLES.md), with
 [two sharing a pair](MORE-TRIPLES.md). This uses the [zero-triple enumeration](RUNS19.md)

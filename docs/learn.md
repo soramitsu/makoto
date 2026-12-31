@@ -2922,6 +2922,35 @@ for `Vec<[u8; K]>` or false for contiguous bytes in row order. Setting
 `fallible` wraps the vector in `Result` and reports allocation failure
 as `Err(AllocError)`. The plain vector returns empty on failure.
 
+### Generate a counted stream
+
+Pass the result of `stream::fit_graph` or `stream::fit_tree` to
+[`counts::fitted`](../selfhost/learn/writers/counts.mkt). The generated
+function takes the encoded context bytes, packed input and an optional
+step count. Its count helper checks the framing and computes the selected
+statistic. The encoder remains responsible for validating the graph or
+tree. An absent required step count or arithmetic overflow returns
+`None` from the helper. A negative offset can reduce a valid count to
+`Some(0)`. [`length_record::readout`](../selfhost/learn/writers/length_record.mkt)
+writes the count and decoder together in the stream record.
+
+For a complete tree use
+[`direct::postorder_tree`](../selfhost/learn/writers/direct.mkt).
+Each row contains signed payloads stored as `u64` bit patterns, then
+one or two child indices. Use `u64::MAX` for a missing child. The
+function requires a single tree in postorder. It checks every payload
+and child link even when the predicted length is zero. It computes the
+hidden channels used by either decoder head, including dependencies
+through both children. A chain needs only its previous state. Binary
+trees reuse stack slots as subtrees are consumed.
+
+For graph decoders that depend only on position, `direct::graph`
+can skip message passing. It still checks column lengths, size limits
+and both endpoints of every edge. Supply a teacher name to pass
+malformed inputs back to the original function. An empty name selects
+the optimized candidate's independent failure path. An all-input
+equivalence check still needs a separate reference with the encoder.
+
 Run `sh selfhost/learn/writers/check.sh target/selfhost/makoto-seed`
 to compile and replay the generated functions. To inspect the samples,
 build the driver in a fresh directory.
@@ -2932,12 +2961,14 @@ sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed writers "$out/writ
 "$out/write" --records
 "$out/write" --source > "$out/rules.mkt"
 "$out/write" --loops > "$out/loops.mkt"
+"$out/write" --counts > "$out/counts.mkt"
 "$out/write" --arrays > "$out/arrays.mkt"
 ```
 
 The seed executes the flat byte form, including the fallible cases.
 The syntax parser checks fixed-width rows from one through eight
-channels. The seed cannot yet execute `Vec<[u8; K]>` returns.
+channels and recursive `Option<Box<Branch>>` fields. The seed cannot
+yet execute these recursive records or `Vec<[u8; K]>` returns.
 
 These checks exercise the Makoto writers directly. A package using
 `--prove-equivalent` still goes through Kamotsu's sequence emitter and

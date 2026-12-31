@@ -1,11 +1,11 @@
 # Soundness of native dependent replay
 
-**The implementation proof is open.** The strongest checked results
-cover the small certificate loop, the archive checker and joint replay
-under hypotheses about their calls and storage. They establish semantic
-typing and consistency under explicit foundational assumptions. It
-remains to derive those call and storage hypotheses from every successful
-execution on the original bytes.
+**The implementation proof is open.** For the modeled small certificate
+loop, archive and joint paths, the independent checker now derives typing
+judgments and proves their semantic validity under the stated assumptions.
+The missing implication is from successful production execution on the
+original bytes to those models. In particular, a term's byte range does
+not determine how its arena handle decodes.
 
 ## Replay
 
@@ -28,8 +28,8 @@ obligation.
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 1,121 theorems and 386 required conclusions. The suite
-rejected 134 invalid inputs, including changed source operands, altered
+each checked 1,305 theorems and 484 required conclusions. The suite
+rejected 176 invalid inputs, including changed source operands, altered
 mathematical rules, malformed frames and invalid proof terms. The number
 of theorems gives no measure of production path coverage.
 
@@ -50,14 +50,46 @@ a query in either earlier section and naming a definition as a theorem.
 
 | Path | Main checked conclusion | Input still required |
 | --- | --- | --- |
-| Small certificate | [MtCertificate](meta/certificates.goal) splits the history at a checked theorem of the specified name and handle. Its requested type denotes a proposition, inhabited by the checked term and by the empty proof. [MtNoFalse](meta/phases.goal) excludes a request for `∀ P : Prop, P`. | `MtCert`, a three-section derivation over parsed declarations, reverse lookup, sort queries and body checks. |
-| Archive | [MmSound and MmNoFalse](meta/memory.goal) establish membership and exclude the same falsehood through the stateful check on a valid declaration sequence. | `MmSequence` with the specified starting signature, `MmRun` and a decoder. The archive's inductive blocks still need a construction in this signature. |
-| Joint | [MjJoint and MjNoFalse](meta/joint.goal) establish membership and exclude falsehood for each requested type. `MjProvenance` traces queries through the translated table. | `MjRun` with the combined starting signature, including the map between global identifiers and terms. |
+| Small certificate | [KxSelected and KxCertificate](meta/refinement.goal) locate the name and type in the request section and derive typing and membership for every logged request. [MtCertificate](meta/certificates.goal) traces its handle to a checked theorem. | [BdRun](meta/sections.proof) on an indexed byte stream, including a parse return relation, lookup, projected sort and body calls and history updates. |
+| Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
+| Joint | [KtAccepted and KtRequested](meta/archive-typing.goal) derive typing for the imported bodies, requested constants, propositions and sealed proofs. [MaJoint](meta/archive.goal) derives semantic validity and excludes an absurd request. | `MaAccepted` with the archive premises above and `MaSuffix` for the three translated sections. The latter includes name probes, graph writes, calls on those rows and a map from identifiers to terms. |
 
-Each statement is a conditional theorem. In particular, `MtCert` is a
-relation on tables and a request log. It does not call the production
-executable or contain the input byte array. A nonempty result for a log
-does not establish that the production reader built that log.
+These statements quantify over successful traces. The independent
+checker does not execute the production kernels. For example,
+[BdNonempty](meta/sections.goal) proves that the trace log includes
+ordinal zero and that the ordinals below the final count select unique
+rows. It still takes a trace. A proof that the executable constructs
+such a log must also account for the actual storage behind each row.
+
+### From calls to typing
+
+[KxRules](meta/elaboration.proof) extends the explicit-substitution
+calculus with conversion of a typed subject, a rule discharging a
+parameter over a closed domain, equations for sorts and the
+[structural equations](meta/traversal.proof) for opening and closing.
+The equations use full recursive traversal. `KxFromOpen` and
+`KxFromClose` remove the implementation's metadata shortcuts before
+using the equations. The rules are stated without inference, comparison
+or check calls. `KxHas` and `KxEqual` quantify over all relations
+satisfying those rules. This is an extension of `KHas` and `KEqual`.
+Conservativity over the smaller calculus has not been established.
+
+* [KxRefine](meta/refinement.goal) interprets all four kinds of completed
+  call tree in any such pair of relations. [Applications and lets](meta/expressions.goal)
+  convert the opened result to explicit substitution. [Binder proofs](meta/parameters.goal)
+  transport bounded universe cuts through finite representatives and
+  discharge the local at the same value in both the body and its type.
+  The translation uses no set-model assumption.
+* [KxSound, KxAgreement and KxConsistency](meta/elaboration.goal)
+  separately check typing, conversion and consistency in the set model.
+  The premise for a local variable holds for each member of the domain
+  by splitting a fitting stack and using closed quotation. `KxCertificate`
+  applies these results to the inferred proposition and checked term
+  after establishing the prefix signature's validity.
+* [KtWeaken](meta/archive-typing.goal) transports derivations to a larger
+  signature. This allows the archive proof to retain both the prefix at
+  a declaration and its typing in the final signature. `KtSeal` uses
+  the actual sort path and conversion to universe zero.
 
 ## What is proved
 
@@ -174,6 +206,39 @@ is still open. These local lemmas do not assert that a complete
 
 ## What depends on source
 
+* [frameread.mkt](frameread.mkt) translates the two marker scans
+  separately. [BfExact and BfAgree](meta/framing.goal) establish
+  exactly two ordered NUL positions and agreement between the scans.
+  [lexread.mkt](lexread.mkt) projects comments, whitespace, words and
+  token acceptance. The two sources must yield identical definitions.
+  [The lexer proofs](meta/lexing.goal) bound the consumed positions,
+  prove the restrictions on word bytes and recover the 160-byte limit.
+  [spellread.mkt](spellread.mkt) reads the three declaration keywords
+  and the two byte comparisons. [Spelling](meta/spelling.goal) uses a
+  structural tree of bytes and proves both directions of comparison
+  against that representation. No hash is used as name equality.
+* [parseread.mkt](parseread.mkt) projects the small reader's recursive
+  cursor changes. [BpCallBounds](meta/parse.goal) proves strict progress
+  and the upper bound at all modes and depths. This includes restoring
+  lookahead and scanning a nonempty sequence of arguments. The projection
+  allows any of the supported keyword tags in the keyword branch and
+  omits built-in rejection, allocation and term construction.
+  [The cursor induction](meta/cursors.goal) tracks a lower bound and
+  converts the post-call counter comparisons to phase permissions.
+  [BdCertificate](meta/sections.goal) combines the three sections.
+  `BdLocated` exposes the `check` token, name, type parse interval,
+  returned handle and closing parenthesis within the final section.
+  The return relation `R` is an input to this theorem.
+* [archiveread.mkt](archiveread.mkt) reads the archive declaration
+  loop, block loop, tag dispatch, level-zero test and check operands.
+  [MaCoverage and MaFamilies](meta/archive.goal) account for the indices
+  from one to the respective exclusive bounds. `MaAdvance` represents
+  the history update on the decoded tag. Its link to the graph storage
+  remains open. [graphread.mkt](graphread.mkt) reads the fields and tags
+  selected by `graph::define`. `MaDefined` connects those writes to the
+  declaration check for a given row. `MaCompose` joins a verified
+  imported prefix to the three translated sections. `MaJoint` obtains
+  validity of the imported table from the archive proof.
 * [reflect.mkt](reflect.mkt) reads each `check` body, including the
   two different argument orders for equality. It also locates the APP,
   LET, PI and LAM arms in `synth` and `infer`. It emits [definitions](meta/guards.proof)
@@ -241,14 +306,17 @@ is still open. These local lemmas do not assert that a complete
 
 ## Open implementation obligations
 
-1. Connect byte offsets, NUL markers, token boundaries, scopes,
-   shadowing and the active global vector prefix to the scan and phase
-   models. Prove counter bounds, correct decoding and continuity of
-   states between declarations. Include imported syntax, universe
-   tables, the [joint translator](joint.mkt) and the exact separately
-   requested conclusions. Establish arena initialization, storage
-   projections, freshness, cache updates and resets from the actual
-   instructions.
+1. Derive the successful reader traces from the input and program
+   states. Prove that the cursor projection and the handle returned by
+   `parse` describe the same syntax, including mode selection by spelling,
+   binder scope, shadowing and restoration of the active name prefix.
+   Connect the packed lookup rows and their byte comparisons to
+   `MnScan`. Include the plain small-kernel mode, imported syntax,
+   universe tables and [joint translator](joint.mkt). Prove counter
+   bounds, continuity of states, graph and arena initialization,
+   storage projections, freshness, cache updates and resets. In
+   particular, show how the appended joint graph and the subsequent
+   archive loop describe the very same rows in the same order.
 2. Construct a finite derivation from every successful [small](kernel.mkt)
    and [archive](terms.mkt) call. Account for all return paths, including
    reductions on well-typed arguments, fresh-local comparison, binder

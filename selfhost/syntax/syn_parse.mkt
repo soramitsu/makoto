@@ -3522,6 +3522,45 @@ fn quantifier(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
 
 // ---- Files -----------------------------------------------------------------
 
+fn ends(path: &[u8], tail: &[u8]) -> bool {
+    if path.len() < tail.len() { return false; }
+    let from = path.len() - tail.len();
+    let mut i = 0usize;
+    while i < tail.len() {
+        if path[from + i] != tail[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The file name of a path without the ending of its role, packed.
+fn stem(path: &[u8]) -> usize {
+    let mut from = path.len();
+    while from > 0 && path[from - 1] != 47 { from -= 1; }
+    let mut to = path.len();
+    if ends(&path, b".spec.mkt") { to -= 9; } else if ends(&path, b".proof.mkt") { to -= 10; } else { to -= 4; }
+    syn_ast::pack(from, to)
+}
+
+// The role that a file name gives: `m.mkt`, `m.spec.mkt` or `m.proof.mkt`.
+// ANY_ROLE if it is not the name of a source.
+pub fn role_of(path: &[u8]) -> usize {
+    if !ends(&path, b".mkt") { return ANY_ROLE; }
+    let name = stem(&path);
+    if name & 4294967295 >= name >> 32 { return ANY_ROLE; }
+    if ends(&path, b".spec.mkt") { return syn_ast::ROLE_SPEC; }
+    if ends(&path, b".proof.mkt") { return syn_ast::ROLE_PROOF; }
+    syn_ast::ROLE_IMPL
+}
+
+// The module `m` of a file name that has a role.
+pub fn module_of(path: &[u8]) -> Vec<u8> uses alloc {
+    let name = stem(&path);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &path[name & 4294967295..name >> 32]);
+    out
+}
+
 pub fn parser() -> Parser uses alloc {
     let tree = syn_ast::ast();
     let lexed = syn_lex::tokens();

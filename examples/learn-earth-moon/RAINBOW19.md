@@ -7,7 +7,11 @@ in S with at least one nonneighbor in S. Suppose the complement D
 of A − p is triangle-free. Then **every missing edge of S meets p**.
 There are at least four nonneighbors of p outside S. The degree of
 p in A is between eight and twelve. At degree eight there is exactly
-one missing edge in S, and the two prescribed sets coincide.
+one missing edge in S. The two prescribed sets coincide at degrees
+eight and twelve. At degrees nine through eleven any difference
+must replace p alone, and all independent triples of A share
+the same two vertices in that case. A [further edge count](UNEQUAL19.md)
+then forces exactly one missing edge in each set.
 
 These restrictions concern one possible kind of deletion. They
 do not exclude A at order nineteen or prove any order bound on a
@@ -156,7 +160,9 @@ bound even if they cannot be used simultaneously.
 | 68 | 9 | 216 | 0 | — | 0 |
 | 69 | 0 | 0 | 0 | — | 0 |
 
-The program also checks that no larger E occurs. The zero in
+The marked count distinguishes orientations at E = 65 and counts
+unordered edges for E > 65. The program also checks that no
+larger E occurs. The zero in
 the maximum column of the text output is a placeholder for an
 empty set. Thus **S − p is independent in D**, which gives the
 claimed star of missing edges in A.
@@ -208,16 +214,84 @@ while preserving its contacts with B. Contracting the connected
 B in both layers would give a biplanar nine-clique, as in the
 [split argument](PENDANTS.md#the-split-in-each-layer).
 
-The second prescribed set supplies another test. If p belongs to
-W then in every perfect matching using a Y pair, all vertices of
-the symmetric difference of S and W must pair within that difference
-as at degree eight. If p lies outside W, no perfect matching can
-have two Y pairs since changing p would change the palette of S alone.
-Moreover each edge in D[Y] has exactly one endpoint in W − S.
-Indeed use any such edge for p and apply equality of the palettes
-and distinctness on W. Thus two Y pairs in some perfect matching
-force p to belong to W. These tests do not yet settle whether
-W = S for d ≥ 9.
+## How the two prescribed sets can differ
+
+For a fixed D,Y call a perfect matching usable if it contains
+a Y pair. Make a graph D⁰ on all eighteen vertices, retaining
+each edge with at least one endpoint in X that occurs in some
+usable matching.
+For a vertex v of D put
+
+```text
+b(v) = 1 if v belongs to W − S,
+      −1 if v belongs to S − W,
+       0 otherwise.
+```
+
+On each edge uv of D⁰ we have **b(u)+b(v) = 0**. Use a matching
+containing that edge and give p the color of a Y pair. The color
+on u,v occurs only there. It must occur equally often on both
+prescribed sets, since their palettes agree and neither has a
+repeated color. In particular a component with any change must
+change at every one of its vertices. Even allowing disjoint
+eight-sets would permit changes at only sixteen vertices.
+
+### Checking the components
+
+At d ≥ 9 the program tries an isolate of D[Y] and chooses the
+remaining members of Y among its nonneighbors. Vertices with the
+same open neighborhood can be permuted without changing the graph,
+so the fixed isolate is taken first in its group and the selected
+vertices form an initial segment of each group. Different choices
+of the fixed isolate may still count the same Y. Retain cases
+where D[Y] has an edge, X has no independent eight, and an
+independent seven for S − p is possible. The last test chooses
+any isolate of D[Y] as a member, then looks for six independent
+nonneighbors outside all endpoints of D[Y] edges. This need not
+use the isolate first chosen to generate Y.
+
+For an edge uv outside D[Y], try each Y pair avoiding u,v
+and test the remaining fourteen vertices for a perfect matching.
+The procedure `components` joins the current components of u
+and v on success. Already connected vertices need no such test.
+Across the eligible placements the result is always one component
+of order eighteen, or one of order seventeen and a singleton z.
+
+Thus if **W differs from S**, only the singleton z can change
+among the vertices of D. Since S and W have equal size and p
+belongs to S, necessarily W = (S − p) ∪ {z}. In any coloring
+the two vertices p and z have the same color by palette equality
+on the seven shared vertices. Every D[Y] edge can be used as the
+pair sharing p's color, so **all these edges contain z**.
+
+The code tests whether z touches every other endpoint of an
+edge in D[Y]. This suffices for the star condition since a pair
+of neighbors of z cannot be adjacent in a triangle-free graph.
+
+The last screen asks whether such a replacement can avoid a
+clique on W. There must be a D neighbor of z in S − p because
+that seven is independent in D. Choose an isolate in Q and this
+neighbor, which must lie in X. Require the two to be nonadjacent
+in D and find five independent common nonneighbors outside
+the chosen pair and the endpoints of D[Y] edges. The screen
+counts a placement once if any such choices work.
+
+| d | Eligible | Disconnected | Other than 17 and 1 among disconnected | Replacement possible in test | With six common nonneighbors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9 | 150,188 | 107,890 | 0 | 3,668 | 2,738 |
+| 10 | 27,842 | 24,697 | 0 | 1,014 | 560 |
+| 11 | 1,647 | 1,577 | 0 | 56 | 0 |
+| 12 | 32 | 32 | 0 | 0 | 0 |
+
+All surviving replacements have **five or six common nonneighbors**
+of p,z in A, precisely the neighbors of z inside D[Y]. The program
+also checks 9 ≤ deg_A(z) = 17−deg_D(z) ≤ 11. All independent
+triples are p,z together with one of those common nonneighbors.
+Thus the complement of A − z is triangle-free as well. Applying
+the same result to z in W shows that six common nonneighbors
+require both endpoint degrees to be at most ten. The test leaves
+open whether any of these replacements is possible in the
+actual two layers.
 
 ## Reproduction
 
@@ -248,7 +322,9 @@ Controls test incompatible and compatible pairs on a six-cycle,
 a synthetic placement that passes after eliminating an independent
 eight, and the five-cycle with part sizes 6,4,2,2,4. This last
 graph has 68 edges and allows stars with one and two leaves in
-the parameter test. A separate exploratory check of the same
-table chose the independent seven first, then tried its subsets
+the parameter test. It tests a singleton component and the failure
+of the replacement test. An eighteen-cycle checks two path components
+and the effect of restricting the usable matchings. A separate
+exploratory check of the leaf counts chose the independent seven first, then tried its subsets
 as Q. The program here uses only the Q-first search. The checks
 do not certify the hand proof or the generator's completeness.

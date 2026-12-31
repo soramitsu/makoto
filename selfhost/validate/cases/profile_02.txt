@@ -1,0 +1,836 @@
+; The tests of crates/makoto-validate/src/validate/profile_02.rs: the 0.2
+; additions to Core (kotowari/03-core.md section 6). Each group accepts a small
+; program that uses the new nodes and then breaks one rule at a time. The
+; fixtures S2-4, S2-11, S2-14 and S2-21 of ch. 09 have their Core part here.
+
+; ---- Effects of the samples ------------------------------------------------
+
+case the sample tagged_union
+from tagged_union
+expect full ok
+case the sample owned_values
+from owned_values
+expect full ok
+case the sample threads
+from threads
+expect full ok
+case the sample shared_value
+from shared_value
+expect full ok
+case the sample loop_exits
+from loop_exits
+expect full ok
+case main without an effect of tagged_union
+from tagged_union
+- (fn main::main () () (uses Io)
++ (fn main::main () ()
+expect partial E0909 uses `io`, not in the effects of main::main
+case build without an effect of owned_values
+from owned_values
+- (fn main::build ((n u8)) (Vec u8) (uses Alloc)
++ (fn main::build ((n u8)) (Vec u8)
+expect partial E0909 uses `alloc`, not in the effects of main::build
+case main without the first effect of owned_values
+from owned_values
+- (uses Io Alloc)
++ (uses Alloc)
+expect partial E0909 uses `io`, not in the effects of main::main
+case main without the second effect of owned_values
+from owned_values
+- (uses Io Alloc)
++ (uses Io)
+expect partial E0909 uses `alloc`, not in the effects of main::main
+case main without the first effect of threads
+from threads
+- (uses Io Alloc Thread)
++ (uses Alloc Thread)
+expect partial E0909 uses `io`, not in the effects of main::main
+case main without the second effect of threads
+from threads
+- (uses Io Alloc Thread)
++ (uses Io Thread)
+expect partial E0909 uses `alloc`, not in the effects of main::main
+case main without the third effect of threads
+from threads
+- (uses Io Alloc Thread)
++ (uses Io Alloc)
+expect partial E0909 uses `thread`, not in the effects of main::main
+case main without the first effect of shared_value
+from shared_value
+- (uses Io Alloc)
++ (uses Alloc)
+expect partial E0909 uses `io`, not in the effects of main::main
+case main without the second effect of shared_value
+from shared_value
+- (uses Io Alloc)
++ (uses Io)
+expect partial E0909 uses `alloc`, not in the effects of main::main
+case main without an effect of loop_exits
+from loop_exits
+- (uses Io)
+expect partial E0909 uses `io`, not in the effects of main::main
+
+; ---- Types -----------------------------------------------------------------
+
+base types
+(package types)
+(struct main::Holder (x {ROW}))
+(fn main::unused ((x & {ROW})) () (do (return)))
+end
+case the types of 0.2
+from types
+| ok | u128
+| ok | i128
+| ok | (Box u8)
+| ok | (Vec u8)
+| ok | (Shared u8)
+| ok | (Mutex (Vec u8))
+| ok | (Atomic u32)
+| ok | (Task ())
+| ok | (Option (Vec u8))
+| ok | (Array (Box u8) 2)
+case recursion through Box and Vec
+(package types)
+(enum main::List Nil (Cons u8 (Box main::List)))
+(struct main::Tree (kids (Vec main::Tree)))
+expect partial ok
+base only_param
+(package types)
+(fn main::unused ((x & {ROW})) () (do (return)))
+end
+case types that 0.2 does not form
+from only_param
+| E0901 content of `Atomic` | (Atomic bool)
+| E0901 only behind a loan | (Box (Slice u8))
+| E0901 specification-only | (MathMap int bool)
+| E0901 specification-only | (MathSet u8)
+case recursion through Option
+(package types)
+(struct main::Loop (next (Option main::Loop)))
+expect partial E0901 contains itself by value
+case recursion through an array
+(package types)
+(enum main::Loop (A (Array main::Loop 1)))
+expect partial E0901 contains itself by value
+case a struct that is Copy and linear
+(package types)
+(struct main::Both copy linear)
+expect partial E0901 both Copy and linear
+
+; ---- Variants --------------------------------------------------------------
+
+; fn inner(x: Shape) -> u8: `match x { Byte(v) => v, _ => 0 }` lowered with
+; Tag, a Switch on the tag and a VariantCheck at the head of the projecting arm.
+base variants
+(package variants)
+(enum main::Shape Empty (Byte u8))
+(fn main::inner ((x main::Shape)) u8 (temp t0 u32) (temp t1 u8) (temp t2 main::Shape)
+    (do {ROW}))
+end
+; S2-4 (Core part).
+case a variant projection below its check
+from variants
+with ROW (let t0 (tag x)) (switch t0 (1 (variant-check x 1) (let t1 (load (x ?1 .0))) (return t1)) (_ (return 0u8)))
+expect partial ok
+print enum main::Shape { Empty, Byte(u8) }
+print tag(x#0)
+print variant_check(x#0 is main::Shape::Byte)
+print load x#0.<Byte>.0
+case variant projections, patterns and constructors
+from variants
+| E0920 no `VariantCheck` | (let t0 (tag x)) (switch t0 (1 (let t1 (load (x ?1 .0))) (return t1)) (_ (return 0u8)))
+| E0920 no `VariantCheck` | (let t0 (tag x)) (switch t0 (1 (variant-check x 0) (let t1 (load (x ?1 .0))) (return t1)) (_ (return 0u8)))
+| E0920 not an enum or Option | (let t0 (tag x)) (switch t0 (1 (variant-check t0 1) (let t1 (load (x ?1 .0))) (return t1)) (_ (return 0u8)))
+| E0920 does not exist | (let t0 (tag x)) (switch t0 (1 (variant-check x 7) (let t1 (load (x ?1 .0))) (return t1)) (_ (return 0u8)))
+| ok | (switch x ((bind 1 t1) (return t1)) ((bind 0) (return 0u8)))
+| E0908 does not fit | (switch x ((bind 1) (return 0u8)) (_ (return 0u8)))
+| ok | (let t2 (variant main::Shape 1 7u8)) (return 0u8)
+| E0902 payload fields | (let t2 (variant main::Shape 1)) (return 0u8)
+
+; ---- Ranges ----------------------------------------------------------------
+
+base ranges
+(package ranges)
+(fn main::takes ((s & (Slice u8))) () (do (return)))
+(fn main::f ((a & (Slice u8))) () (temp t0 usize) (temp t1 usize) (temp t2 usize) (temp t3 usize)
+    (do {ROW} (return)))
+end
+case a loan of a checked range
+from ranges
+with ROW (range-check a 0usize 0usize t0 t1) (call _ main::takes ((& a [t0..t1])))
+expect partial ok
+print let (%t0#1, %t1#2) = range_check(0usize <= 0usize <= len(a#0))
+print call main::takes(&a#0[%t0#1..%t1#2])
+case ranges that are not the checked ends
+from ranges
+| E0921 not the checked ends | (let t2 0usize) (let t3 0usize) (call _ main::takes ((& a [t2..t3])))
+| E0921 not the checked ends | (range-check a 0usize 0usize t0 t1) (call _ main::takes ((& a [t1..t0])))
+| E0921 one local | (range-check a 0usize 0usize t0 t0)
+
+; ---- Loop exits ------------------------------------------------------------
+
+base loops
+(package loops)
+(fn main::f () () (do {ROW}))
+end
+case a loop that breaks
+from loops
+with ROW (while () true () (0) (break 0)) (return)
+expect partial ok
+print break 0
+case the depth of loop exits
+from loops
+| ok | (while () true () (0) (continue 0)) (return)
+| ok | (while () true () (0) (while () true () (0) (break 1))) (return)
+| E0922 does not name an enclosing loop | (while () true () (0) (break 1)) (return)
+| E0922 does not name an enclosing loop | (break 0)
+| E0922 inside that loop's head | (while ((break 0)) false () (0)) (return)
+| E0907 never completes normally | (while () true () (0) (break 0) (return)) (return)
+
+; ---- Drops and moves -------------------------------------------------------
+
+base drops
+(package drops)
+(fn main::f ((c bool)) () (temp t0 (Vec u8)) (temp t1 (Vec u8)) (temp t2 u8) (mut m (Vec u8))
+    (do {ROW} (return)))
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+end
+; S2-11 (Core part).
+case a drop of an owned value
+from drops
+with ROW (call t0 @builtin::vec_new<u8> ()) (drop t0)
+expect partial ok
+print drop %t0#1
+case owned values are dropped once on every path
+from drops
+| E0923 may still be initialised at `Return` | (call t0 @builtin::vec_new<u8> ())
+| E0923 not definitely initialized | (call t0 @builtin::vec_new<u8> ()) (drop t0) (drop t0)
+| E0923 may still be initialised | (call t0 @builtin::vec_new<u8> ()) (if c ((drop t0)) ())
+| ok | (call t0 @builtin::vec_new<u8> ()) (if c ((drop t0)) ((drop t0)))
+| E0923 Copy place | (let t2 1u8) (drop t2)
+| E0923 before it is overwritten | (call t0 @builtin::vec_new<u8> ()) (let m (move t0)) (call t1 @builtin::vec_new<u8> ()) (store m (move t1)) (drop m)
+| E0923 not definitely initialized | (call t0 @builtin::vec_new<u8> ()) (let m (move t0)) (drop t0) (drop m)
+| E0904 not definitely initialized (or was moved) | (call t0 @builtin::vec_new<u8> ()) (let m (move t0)) (let t1 (move t0)) (drop m) (drop t1)
+| ok | (call t0 @builtin::vec_new<u8> ()) (let m (move t0)) (call t1 @builtin::vec_new<u8> ()) (drop m) (store m (move t1)) (drop m)
+
+base linear
+(package linear)
+(struct main::Token linear (id u8))
+(fn main::mint () {T} (temp t0 main::Token)
+    (do (let t0 (struct main::Token 1u8)) {ROW}))
+end
+case a linear value that is moved out
+from linear
+with T main::Token
+with ROW (return (move t0))
+expect partial ok
+print struct main::Token linear { id: u8 }
+case a linear value that is not moved out
+from linear
+with T ()
+| E0923 linear local | (return)
+| E0923 never dropped | (drop t0) (return)
+
+; Dropping affine fields cannot consume a linear wrapper.
+base linear_fields
+(package linear_fields)
+(struct main::Ticket linear (bytes (Vec u8)))
+(struct main::Envelope (ticket main::Ticket))
+(fn main::consume ((x main::Ticket) (split bool)) () (temp t0 (Vec u8))
+    (do
+        (if split ((let t0 (unpack (move x))) (drop t0))
+            ((let t0 (unpack (move x))) (drop t0)))
+        (return)))
+(fn main::forward ((nested main::Envelope)) main::Envelope (do (return (move nested))))
+(fn main::replace ((dst &mut main::Ticket) (fresh main::Ticket)) () (temp t0 (Vec u8))
+    (do (let t0 (unpack (move fresh))) (drop t0) (return)))
+(struct main::Tagged linear (bytes (Vec u8)) (tag bool))
+; A surviving sibling keeps the wrapper available for a projected write.
+(fn main::refill ((owner &mut main::Tagged) (replacement (Vec u8))) ()
+    (do (drop (owner .0)) (store (owner .0) (move replacement)) (return)))
+end
+case linear wrappers of owned fields
+from linear_fields
+expect partial ok
+case a field dropped in place of its linear owner
+from linear_fields
+- (if split ((let t0 (unpack (move x))) (drop t0))
++ (if split ((drop (x .0)))
+expect partial E0923 linear local
+case a nested field dropped in place of its linear owner
+from linear_fields
+- (fn main::forward ((nested main::Envelope)) main::Envelope (do (return (move nested))))
++ (fn main::forward ((nested main::Envelope)) () (do (drop (nested .0 .0)) (return)))
+expect partial E0923 linear local
+case a linear value overwritten after a drop of its field
+from linear_fields
+- (do (let t0 (unpack (move fresh))) (drop t0) (return))
++ (do (drop (dst .0)) (store dst (move fresh)) (return))
+expect partial E0923 may still hold a value
+case a linear value refilled after a drop of its only field
+from linear_fields
+- (do (let t0 (unpack (move fresh))) (drop t0) (return))
++ (do (let t0 (unpack (move fresh))) (drop (dst .0)) (store (dst .0) (move t0)) (return))
+expect partial E0904 is not definitely initialized
+
+base nested_drops
+(package nested_drops)
+(struct main::Pair (left (Vec u8)) (right (Vec u8)))
+(struct main::Outer (pair main::Pair) (tail (Vec u8)))
+(fn main::dispose ((x main::Outer) (split bool)) () (do {ROW} (return)))
+end
+case dropping every nested field consumes the owner
+from nested_drops
+| ok | (if split ((drop (x .0 .0)) (drop (x .1)) (drop (x .0 .1))) ((drop x)))
+| E0923 may still be initialised | (drop (x .0 .0)) (drop (x .1))
+| E0923 which was dropped | (drop (x .0 .0)) (drop (x .0 .1)) (drop (x .0)) (drop (x .1))
+| E0923 which was dropped | (if split ((drop (x .0 .0))) ()) (drop x)
+; The union of the holes covers every leaf, but one of the two vectors in the
+; pair still needs a destructor on each path.
+| E0923 may still be initialised | (if split ((drop (x .0 .0))) ((drop (x .0 .1)))) (drop (x .1))
+
+base refill
+(package refill)
+(struct main::Pair (left (Vec u8)) (right (Vec u8)))
+(fn main::replace ((x &mut main::Pair) (value (Vec u8)) (split bool) (inner bool)) ()
+    (do {ROW} (store (x .0) (move value)) (return)))
+end
+case refilling an owned field needs a drop on every incoming edge
+from refill
+| ok | (if split ((drop (x .0))) ((drop (x .0))))
+; An early return cannot reach the assignment.
+| ok | (if split ((drop (x .0))) ((drop value) (return)))
+| E0923 not dropped on every path | (if split ((drop (x .0))) ())
+| E0923 not dropped on every path | (if split ((drop (x .0))) ((if inner () ((drop (x .0))))))
+| E0923 not dropped on every path | (while () split () (0) (drop (x .0)) (break 0))
+
+; ---- Tasks and locks -------------------------------------------------------
+
+base tasks
+(package tasks)
+(fn main::worker ((x u8)) u8 (do (return x)))
+(fn main::main () () (uses Alloc Thread)
+    (temp t0 u8) (temp t1 (Option (Task u8))) (temp t2 (Task u8)) (temp t3 u8)
+    (do
+        (let t0 1u8)
+        (spawn t1 main::worker t0)
+        (switch (move t1) (none (return)) ((bind 1 t2) (call t3 @builtin::task_join<u8> ((move t2))) (return)))))
+(fn main::body ((c &mut u8)) () (do (store c 1u8) (return)))
+(fn main::locker ((m & (Mutex u8))) () (uses Thread) (do (lock _ m main::body) (return)))
+(fn @builtin::task_join<u8> ((t (Task u8))) u8 pub (uses Thread) (op Sync TaskJoin))
+end
+; S2-14 (Core part).
+case a task and a lock
+from tasks
+expect partial ok
+print = spawn main::worker(%t0#0)
+print with_lock main::body(&mut lock m#0)
+case a spawn without its effect
+from tasks
+- (uses Alloc Thread)
++ (uses Alloc)
+expect partial E0909 uses `thread`
+case a task with a borrowed parameter
+from tasks
+- (x u8)
++ (x & u8)
+expect partial E0924 `Value` parameter
+case a handle of another result
+from tasks
+- (Option (Task u8))
++ (Option (Task bool))
+expect partial E0924 spawn destination has type
+; The task handle is linear: it must be consumed.
+case a handle that is lost
+from tasks
+- (switch (move t1) (none (return)) ((bind 1 t2) (call t3 @builtin::task_join<u8> ((move t2))) (return)))
++ (return)
+expect partial E0923 linear local
+case a handle that a wildcard would drop
+from tasks
+- (switch (move t1) (none (return)) ((bind 1 t2) (call t3 @builtin::task_join<u8> ((move t2))) (return)))
++ (switch (move t1) (_ (return)))
+expect partial E0923 wildcard arm would drop a linear scrutinee
+case a lock body with an effect
+from tasks
+- (fn main::body ((c &mut u8)) ()
++ (fn main::body ((c &mut u8)) () (uses Io)
+expect partial E0924 contained in {alloc}
+case a partial lock body
+from tasks
+- (fn main::body ((c &mut u8)) ()
++ (fn main::body ((c &mut u8)) () partial
+expect partial E0924 must be total
+case a lock without its effect
+from tasks
+- (fn main::locker ((m & (Mutex u8))) () (uses Thread)
++ (fn main::locker ((m & (Mutex u8))) ()
+expect partial E0909 uses `thread`
+case a lock of another type
+from tasks
+- (m & (Mutex u8))
++ (m & u8)
+expect partial E0924 not a `Mutex`
+case a mutex reached through Shared
+from tasks
+- (m & (Mutex u8))
++ (m & (Shared (Mutex u8)))
+- (lock _ m main::body)
++ (lock _ (m *) main::body)
+expect partial ok
+case a lock body for another content
+from tasks
+- (m & (Mutex u8))
++ (m & (Mutex u32))
+expect partial E0924 the lock content has type `u32`
+case a lock body that takes the content by value
+from tasks
+- (c &mut u8)
++ (c u8)
+expect partial E0924 must be `&mut` of the lock content
+
+case the target and the arguments of a task
+from tasks
+- (spawn t1 main::worker t0)
++ (spawn t1 {ROW})
+| E0900 spawned fn | #10
+| E0924 a task runs a function with a body | @builtin::println
+| E0924 main::worker takes 1 | main::worker
+| E0924 argument 0 has type `bool`, the parameter `u8` | main::worker true
+case the target and the arguments of a lock
+from tasks
+- (lock _ m main::body)
++ (lock _ m {ROW})
+| E0900 lock body fn | #10
+| E0924 a lock body is a function with a body | @builtin::println
+| E0924 takes 0 arguments after the content, given 1 | main::body 1u8
+
+base locked_ranges
+(package locked_ranges)
+(fn main::update ((counter &mut u32) (data &mut ({T} u8))) () (do (return)))
+(fn main::length ((mutex & (Mutex u32)) (v &mut (Vec u8))) usize (uses Thread)
+    (temp t0 usize) (temp t1 usize) (temp t2 usize)
+    (do
+        (range-check v 0usize 1usize t0 t1)
+        (lock _ mutex main::update (&mut v))
+        (let t2 (len (v [t0..t1])))
+        (return t2)))
+end
+case a checked range survives a loan that keeps the length
+from locked_ranges
+with T Slice
+expect partial ok
+case a checked range lapses after a loan of the Vec
+from locked_ranges
+with T Vec
+expect partial E0921 may have changed since its range check
+
+; ---- Shared values ---------------------------------------------------------
+
+base shared
+(package shared)
+(fn main::bump ((x &mut u8)) () (do (return)))
+(fn main::read ((s &mut (Shared u8))) u8 (temp t0 u8) (do {ROW}))
+end
+; S2-21 (Core part).
+case a read through Shared
+from shared
+with ROW (let t0 (load (s *))) (return t0)
+expect partial ok
+print load s#0.*
+case shared values are read-only
+from shared
+| E0927 through a `Deref` of `Shared` | (store (s *) 1u8) (return 0u8)
+| E0927 exclusive loan through a `Deref` of `Shared` | (call _ main::bump ((&mut s *))) (return 0u8)
+
+; ---- Partial functions -----------------------------------------------------
+
+; A total function may spawn a partial one: it does not wait for it.
+base partial
+(package partial)
+(fn main::spin () () {P} (do (while () true () ()) (return)))
+(fn main::caller () () (uses Alloc Thread) (temp t0 (Option (Task ()))) (temp t1 (Task ()))
+    (do {ROW}))
+(fn @builtin::task_detach<()> ((t (Task ()))) () pub (uses Thread) (op Sync TaskDetach))
+end
+case a spawned partial function
+from partial
+with P partial
+with ROW (spawn t0 main::spin) (switch (move t0) (none (return)) ((bind 1 t1) (call _ @builtin::task_detach<()> ((move t1))) (return)))
+expect partial ok
+print main::spin() -> () [partial]
+case a call of a partial function
+from partial
+with P partial
+with ROW (call _ main::spin ()) (return)
+expect partial E0926 calls the partial function
+case a total function with an endless loop
+from partial
+with P 
+with ROW (spawn t0 main::spin) (switch (move t0) (none (return)) ((bind 1 t1) (call _ @builtin::task_detach<()> ((move t1))) (return)))
+expect partial E0918 without `decreases`
+
+; ---- Records of the intrinsics ---------------------------------------------
+
+base records
+(package records)
+(fn main::f () () (temp t0 (Vec u8))
+    (do (call t0 @builtin::vec_new<u8> ()) (drop t0) (return)))
+end
+case the record of an instance
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+expect partial ok
+case a record of another name
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+< "name":"vec_new<u8>"
+> "name":"vec_new<u16>"
+expect partial E0925 must be named so
+case a record with another effect
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (uses Alloc) (op Heap VecNew))
+expect partial E0925 effects must be []
+case a record with another result
+from records
+(fn @builtin::vec_new<u8> () (Vec bool) pub (op Heap VecNew))
+expect partial E0925 must be named so
+case a record with an ordinary clause
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (ensures true) (op Heap VecNew))
+expect partial E0925 origin `Intrinsic`
+case a record with a clause of the library
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (ensures true Intrinsic) (op Heap VecNew))
+expect partial ok
+case a record that is never called
+from records
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (value u8)) () pub (op Heap VecPush))
+expect partial E0925 never called
+case records out of order
+from records
+(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (value u8)) () pub (op Heap VecPush))
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+expect partial E0925 strictly increasing order
+case a copying record for a type that is not Copy
+(package records)
+(fn main::f ((v &mut (Vec (Box u8))) (s & (Slice (Box u8)))) ()
+    (do (call _ @builtin::vec_extend_from_slice<Box<u8>> ((&mut v) (& s))) (return)))
+(fn @builtin::vec_extend_from_slice<Box<u8>> ((v &mut (Vec (Box u8))) (s & (Slice (Box u8)))) () pub (op Heap VecExtendFromSlice))
+expect partial E0925 not an admissible type argument
+; A 0.2 host operation in its 0.2 form is charged to its effect.
+base clock
+(package records)
+(fn main::f () () (uses Io Time) (temp t0 i64) (do (call t0 @builtin::os_unix_ms ()) (return)))
+(fn @builtin::os_unix_ms () i64 pub (uses {EFFECT}) (op Host UnixMs))
+end
+case the 0.2 record of a host operation
+from clock
+with EFFECT Time
+expect partial ok
+case the 0.1 record of a host operation of 0.2
+from clock
+with EFFECT Io
+expect partial E0925 not the 0.2 record of host operation
+case the record of an operation without type parameters
+(package records)
+(fn main::f () () (uses Thread) (do (call _ @builtin::task_yield ()) (return)))
+(fn @builtin::task_yield () () pub (uses Thread) (op Sync TaskYield))
+expect partial ok
+
+; Intrinsics that may discard their input refuse linear payloads.
+base discard_new
+(package discard)
+(struct main::Token linear (id u8))
+(fn main::f ((x {T})) (Option ({C} {T})) (uses Alloc) (temp t0 (Option ({C} {T})))
+    (do (call t0 @builtin::{OP}_try_new<{NAME}> ({ARG})) (return (move t0))))
+(fn @builtin::{OP}_try_new<{NAME}> ((value {T})) (Option ({C} {T})) pub (uses Alloc) (op Heap {C}TryNew))
+end
+base discard_truncate
+(package discard)
+(struct main::Token linear (id u8))
+(fn main::f ((v &mut (Vec {T}))) () (do (call _ @builtin::vec_truncate<{NAME}> ((&mut v) 0usize)) (return)))
+(fn @builtin::vec_truncate<{NAME}> ((v &mut (Vec {T})) (n usize)) () pub (op Heap VecTruncate))
+end
+case box_try_new of u8
+from discard_new
+with C Box
+with OP box
+with T u8
+with NAME u8
+with ARG x
+expect partial ok
+case shared_try_new of u8
+from discard_new
+with C Shared
+with OP shared
+with T u8
+with NAME u8
+with ARG x
+expect partial ok
+case vec_truncate of u8
+from discard_truncate
+with T u8
+with NAME u8
+expect partial ok
+case box_try_new of Option<Box<u8>>
+from discard_new
+with C Box
+with OP box
+with T (Option (Box u8))
+with NAME Option<Box<u8>>
+with ARG (move x)
+expect partial ok
+case shared_try_new of Option<Box<u8>>
+from discard_new
+with C Shared
+with OP shared
+with T (Option (Box u8))
+with NAME Option<Box<u8>>
+with ARG (move x)
+expect partial ok
+case vec_truncate of Option<Box<u8>>
+from discard_truncate
+with T (Option (Box u8))
+with NAME Option<Box<u8>>
+expect partial ok
+case box_try_new of main::Token
+from discard_new
+with C Box
+with OP box
+with T main::Token
+with NAME main::Token
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case shared_try_new of main::Token
+from discard_new
+with C Shared
+with OP shared
+with T main::Token
+with NAME main::Token
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case vec_truncate of main::Token
+from discard_truncate
+with T main::Token
+with NAME main::Token
+expect partial E0925 not an admissible type argument
+case box_try_new of Option<Box<main::Token>>
+from discard_new
+with C Box
+with OP box
+with T (Option (Box main::Token))
+with NAME Option<Box<main::Token>>
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case shared_try_new of Option<Box<main::Token>>
+from discard_new
+with C Shared
+with OP shared
+with T (Option (Box main::Token))
+with NAME Option<Box<main::Token>>
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case vec_truncate of Option<Box<main::Token>>
+from discard_truncate
+with T (Option (Box main::Token))
+with NAME Option<Box<main::Token>>
+expect partial E0925 not an admissible type argument
+case box_try_new of Task<u8>
+from discard_new
+with C Box
+with OP box
+with T (Task u8)
+with NAME Task<u8>
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case shared_try_new of Task<u8>
+from discard_new
+with C Shared
+with OP shared
+with T (Task u8)
+with NAME Task<u8>
+with ARG (move x)
+expect partial E0925 not an admissible type argument
+case vec_truncate of Task<u8>
+from discard_truncate
+with T (Task u8)
+with NAME Task<u8>
+expect partial E0925 not an admissible type argument
+
+; ---- Loans of parts --------------------------------------------------------
+
+base parts
+(package loans)
+(struct main::Pair copy (l u8) (r u8))
+(fn main::two ((a &mut u8) (b &mut u8)) () (do (return)))
+(fn main::f () () (mut p main::Pair) (mut a (Array u8 2)) (temp t0 usize) (temp t1 usize)
+    (do
+        (let p (struct main::Pair 1u8 2u8))
+        (let a (array 1u8 2u8))
+        (check t0 0usize a)
+        (check t1 1usize a)
+        (call _ main::two ({ROW}))
+        (return)))
+end
+; Two elements of one array are disjoint only dynamically (the obligation
+; `disjoint` of Ukehi).
+case loans of parts are disjoint by path
+from parts
+| ok | (&mut p .0) (&mut p .1)
+| ok | (&mut a [t0]) (&mut a [t1])
+| E0905 overlap | (&mut p .0) (&mut p .0)
+| E0905 overlap | (&mut a [t0]) (&mut a [t0])
+
+base vecs
+(package vecs)
+(fn main::f ((v &mut (Vec u8))) u8 (temp t0 usize) (temp t1 u8) (temp t2 u8) (temp t3 usize)
+    (do {ROW}))
+(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (value u8)) () pub (op Heap VecPush))
+end
+case a checked index lapses when the length may change
+from vecs
+| ok | (check t0 0usize v) (let t1 (load (v [t0]))) (let t3 (len v)) (call _ @builtin::vec_push<u8> ((&mut v) t1)) (return t1)
+| E0916 may have changed | (check t0 0usize v) (let t1 (load (v [t0]))) (call _ @builtin::vec_push<u8> ((&mut v) t1)) (let t2 (load (v [t0]))) (return t2)
+
+base values
+(package values)
+(const main::K (Array u8 2) (array u8 1u8 2u8))
+(fn main::reader ((s & (Slice {T}))) () (do (return)))
+(fn main::f () () (temp t0 u128) (temp t1 (Array u8 3))
+    (do
+        (let t0 340282366920938463463374607431768211455u128)
+        (let t1 "abc")
+        (call _ main::reader ((&const main::K)))
+        (return)))
+end
+case wide integers, byte arrays and loans of constants
+from values
+with T u8
+expect partial ok
+print call main::reader(&const main::K)
+case a loan of a constant of another type
+from values
+with T bool
+expect partial E0905 constant main::K
+
+; ---- The 0.1 gate ----------------------------------------------------------
+
+case a struct with an Option field and an array of structs
+(package shapes)
+(struct main::S copy (o (Option u8)))
+(fn main::f ((a & (Array main::S 2))) () (do (return)))
+expect partial ok
+expect profile E0928 field `o`
+expect profile E0928 elements of the non-scalar type
+case a byte string outside print_str and a loan of an array element
+(package shapes)
+(fn main::g ((x & u8)) () (do (return)))
+(fn main::f () () (var a (Array u8 3)) (temp t0 usize)
+    (do (let a "abc") (check t0 0usize a) (call _ main::g ((& a [t0]))) (return)))
+expect partial ok
+expect profile E0928 a byte-string constant outside the argument of print_str
+expect profile E0928 argument 0: a loan of an array element
+case a program inside the 0.1 profile
+(package shapes)
+(struct main::P copy (x u8) (a (Array u8 2)))
+(fn main::f ((p & main::P) (o (Option u8))) () (do (return)))
+expect partial ok
+expect profile ok
+
+; ---- Aliases ---------------------------------------------------------------
+
+; Two checked indices of one container may be equal at run time. Every fact
+; about an element lapses when any element of the container may have changed,
+; whatever its index is called. The callees may change every part of what they
+; borrow. In `act`, t0 and t1 are checked indices and t2..t3 a checked range.
+base aliases
+(package aliases)
+(enum main::Pair (Both (Option u8) (Option u8)) Neither)
+(fn main::clear ((s &mut (Slice (Option u8)))) () (do (return)))
+(fn main::empty ((s &mut (Slice (Vec u8)))) () (do (return)))
+(fn main::set ((s &mut (Option u8))) () (do (return)))
+(fn main::bytes ((s &mut (Slice u8))) () (do (return)))
+(fn main::act ((a (Array {E} 2)) (i usize) (j usize) (extra {X})) u8 (mut l (Array {E} 2))
+    (temp t0 usize) (temp t1 usize) (temp t2 usize) (temp t3 usize) {TEMPS}
+    (do (let l {A}) (check t0 i l) (check t1 j l) (range-check l i j t2 t3) {ROW}))
+end
+case a variant check lapses after a write of an element
+from aliases
+with E (Option u8)
+with X (Option u8)
+with A a
+with TEMPS (temp t4 u8)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (store (l [t1]) extra) (let t4 (load (l [t0] ?1 .0))) (return t4)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (store (l [t0]) extra) (let t4 (load (l [t0] ?1 .0))) (return t4)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (store (l [t1]) extra) (store (l [t0] ?1 .0) 9u8) (return 0u8)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (store (l [t0]) extra) (store (l [t0] ?1 .0) 9u8) (return 0u8)
+; The same through a loan of an element, a range of elements or the array.
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (call _ main::set ((&mut l [t1]))) (let t4 (load (l [t0] ?1 .0))) (return t4)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (call _ main::clear ((&mut l [t2..t3]))) (let t4 (load (l [t0] ?1 .0))) (return t4)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (call _ main::clear ((&mut l))) (let t4 (load (l [t0] ?1 .0))) (return t4)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (call _ main::set ((&mut l [t0]))) (let t4 (load (l [t0] ?1 .0))) (return t4)
+case a box freed through the other index
+from aliases
+with E (Option (Box u8))
+with X (Option (Box u8))
+with A (move a)
+with TEMPS (temp t4 u8)
+| E0920 or the place was written since | (variant-check (l [t0]) 1) (drop (l [t1])) (store (l [t1]) (move extra)) (let t4 (load (l [t0] ?1 .0 *))) (drop l) (return t4)
+case a write below an element dropped through the other index
+from aliases
+with E (Box u8)
+with X (Box u8)
+with A (move a)
+with TEMPS (temp t4 u8)
+| E0904 which was dropped | (drop (l [t0])) (store (l [t1] *) 77u8) (store (l [t0]) (move extra)) (let t4 (load (l [t1] *))) (drop l) (return t4)
+case the length of a Vec element
+from aliases
+with E (Vec u8)
+with X (Vec u8)
+with A (move a)
+with TEMPS (temp t4 usize) (temp t5 u8)
+| E0916 may have changed since the bounds check | (check t4 i (l [t0])) (drop (l [t1])) (store (l [t1]) (move extra)) (let t5 (load (l [t0] [t4]))) (drop l) (return t5)
+| E0916 may have changed since the bounds check | (check t4 i (l [t0])) (call _ main::empty ((&mut l [t2..t3]))) (drop extra) (let t5 (load (l [t0] [t4]))) (drop l) (return t5)
+; A loan of a Vec element as a slice keeps every length.
+| ok | (check t4 i (l [t0])) (call _ main::bytes ((&mut l [t1]))) (let t5 (load (l [t0] [t4]))) (drop l) (drop extra) (return t5)
+case different fields never overlap
+from aliases
+with E main::Pair
+with X (Option u8)
+with A a
+with TEMPS (temp t4 u8)
+| ok | (variant-check (l [t0]) 0) (variant-check (l [t1]) 0) (variant-check (l [t0] ?0 .0) 1) (store (l [t1] ?0 .1) extra) (let t4 (load (l [t0] ?0 .0 ?1 .0))) (return t4)
+
+; A later bounds check of a Vec must not revive an index checked against an
+; earlier length. The front end checks the index of `v[i] = e` before it
+; evaluates `e`, so a source program reaches this when `e` replaces `v` and
+; then indexes it. `act` checks v at i and as i..j, runs a change, then uses the
+; older index or range.
+base lengths
+(package lengths)
+(fn main::bytes ((s &mut (Slice u8))) () (do (return)))
+(fn main::resize ((s &mut (Vec u8))) () (do (return)))
+(fn main::act ((v &mut (Vec u8)) (i usize) (j usize) (c bool)) u8
+    (temp t0 usize) (temp t1 usize) (temp t2 usize) (temp t3 u8) (temp t4 usize) (temp t5 usize) (temp t6 usize)
+    (do (check t0 i v) (range-check v i j t1 t2) {ROW} {USE}))
+end
+case an older index after a new bounds check
+from lengths
+with USE (let t3 (load (v [t0]))) (return t3)
+| E0916 may have changed since the bounds check | (call _ main::resize ((&mut v)))
+| E0916 may have changed since the bounds check | (call _ main::resize ((&mut v))) (check t4 0usize v)
+| E0916 may have changed since the bounds check | (call _ main::resize ((&mut v))) (range-check v 0usize 0usize t5 t6)
+; The change on one path only, with a new check on both.
+| E0916 may have changed since the bounds check | (if c ((call _ main::resize ((&mut v))) (check t4 0usize v)) ((check t5 0usize v)))
+; Writes and loans of elements keep the length.
+| ok | (check t4 0usize v) (store (v [t4]) 9u8) (call _ main::bytes ((&mut v)))
+case an older range after a new range check
+from lengths
+with USE (call _ main::bytes ((&mut v [t1..t2]))) (return 0u8)
+| E0921 since its range check | (call _ main::resize ((&mut v)))
+| E0921 since its range check | (call _ main::resize ((&mut v))) (check t4 0usize v)
+| E0921 since its range check | (call _ main::resize ((&mut v))) (range-check v 0usize 0usize t5 t6)
+| E0921 since its range check | (if c ((call _ main::resize ((&mut v))) (check t4 0usize v)) ((check t5 0usize v)))
+| ok | (check t4 0usize v) (store (v [t4]) 9u8) (call _ main::bytes ((&mut v)))

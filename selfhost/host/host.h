@@ -226,7 +226,12 @@ m_i64 HOST_MKDIR(m_slice path, m_u32 mode) {
     return rc ? rc : mkdir(name, (mode_t)(mode & 0777)) ? -errno : 0;
 }
 
-m_i64 HOST_LOCK(m_slice path, m_bool wait) {
+m_i64 HOST_EXIT(m_i32 status) {
+    if (fflush(NULL) && !status) status = 1;
+    exit((int)status);
+}
+
+static m_i64 take_lock(m_slice path, int kind) {
     char name[4096];
     int rc = tool_path(name, path);
     if (rc) return rc;
@@ -234,7 +239,7 @@ m_i64 HOST_LOCK(m_slice path, m_bool wait) {
     if (!i) return -EMFILE;
     int fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     int bad = fd < 0;
-    while (!bad && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)))
+    while (!bad && flock(fd, kind))
         if (errno != EINTR) bad = 1;
     FILE *file = bad ? NULL : fdopen(fd, "rb");
     if (!file) {
@@ -247,6 +252,10 @@ m_i64 HOST_LOCK(m_slice path, m_bool wait) {
     stream_mode[i] = 0;
     return publish_handle(i);
 }
+
+m_i64 HOST_LOCK(m_slice path, m_bool wait) { return take_lock(path, LOCK_EX | (wait ? 0 : LOCK_NB)); }
+
+m_i64 HOST_SHARE(m_slice path, m_bool wait) { return take_lock(path, LOCK_SH | (wait ? 0 : LOCK_NB)); }
 
 m_i64 HOST_CREATE(m_slice path, m_u32 mode) {
     char name[4096];
@@ -344,6 +353,26 @@ m_i64 HOST_PROCESSORS(void) {
 }
 
 m_i64 HOST_TERMINAL(m_u32 stream) { return stream < 3 && isatty((int)stream) ? 1 : 0; }
+
+// build-tool.sh --embed names a list of byte values here.
+#ifdef HOST_EMBEDDED_FILE
+static const unsigned char embedded_file[] = {
+#include HOST_EMBEDDED_FILE
+};
+#endif
+
+m_i64 HOST_EMBEDDED(m_u64 at, m_bytes out) {
+#ifdef HOST_EMBEDDED_FILE
+    if (at > sizeof embedded_file) return -EINVAL;
+    size_t rest = sizeof embedded_file - (size_t)at;
+    size_t count = rest < out.len ? rest : (size_t)out.len;
+    if (count) memcpy(out.data, embedded_file + at, count);
+    return (m_i64)count;
+#else
+    (void)at, (void)out;
+    return -ENOENT;
+#endif
+}
 
 m_i64 HOST_MESSAGE(m_i64 code, m_bytes out) {
     if (code >= 0 || code < -4095) return -EINVAL;

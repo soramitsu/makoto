@@ -72,16 +72,17 @@ case $1 in
         gzip -dc "$self/seed.c.gz" > "$work/pinned.c"
         [ "$(digest < "$work/pinned.c")" = "$(cat "$self/seed.sha256")" ] || { echo 'seed.c.gz is not the pinned snapshot' >&2; exit 1; }
         sh "$self/input.sh" "$self/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/input"
-        status=0
-        "$2" < "$work/input" > "$work/seed.c" 2> "$work/error" || status=$?
-        if [ "$status" -ne 0 ] || ! cmp -s "$work/seed.c" "$work/pinned.c"; then
-            echo "the native compiler does not write the pinned snapshot: status $status, $(head -c 200 "$work/error") $(cmp "$work/seed.c" "$work/pinned.c" 2>&1 | sed 's,/[^ ]*/,,g')" >&2
-            if [ "$#" = 3 ] && "$3" < "$work/input" 2> /dev/null | cmp -s - "$work/seed.c"; then
-                echo 'the C build writes the same, so the snapshot is not that of this source' >&2
+        # Compare while it writes, to stop at the first wrong byte.
+        { status=0; "$2" < "$work/input" 2> "$work/error" || status=$?; echo "$status" > "$work/status"; } |
+            cmp - "$work/pinned.c" > "$work/difference" 2>&1 || :
+        if [ -s "$work/difference" ] || [ "$(cat "$work/status")" != 0 ] || [ -s "$work/error" ]; then
+            echo "the native compiler does not write the pinned snapshot: status $(cat "$work/status"), $(head -c 200 "$work/error") $(sed 's,/[^ ]*/,,g' "$work/difference")" >&2
+            if [ "$#" = 3 ] && ! "$3" < "$work/input" 2> /dev/null | cmp -s - "$work/pinned.c"; then
+                echo 'the C build does not write it either, so the snapshot is not that of this source' >&2
             fi
             exit 1
         fi
-        echo "the native compiler writes the pinned snapshot, $(wc -c < "$work/seed.c" | tr -d ' ') bytes" ;;
+        echo "the native compiler writes the pinned snapshot, $(wc -c < "$work/pinned.c" | tr -d ' ') bytes" ;;
     tools)
         [ "$#" = 4 ] || usage
         pair "$2" "$3"

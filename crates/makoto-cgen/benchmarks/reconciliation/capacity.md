@@ -63,7 +63,9 @@ Start from the pinned NiuePay fixture and the [original](README.md),
 [carry](../../../../formal/native/reconciliation/README.md#comparing-the-two-releases)
 and [payment](payment.md) runs of the same tool pair.
 Use new output directories. The release compiler pair is in `TOOLS` and
-the maintainer Lean 4.30.0 bin directory is in `LEAN_BIN`.
+the maintainer Lean 4.30.0 bin directory is in `LEAN_BIN`. The first two
+commands build and time a new release with the [Makoto driver](README.md#reproduce-locally).
+The rest read the archived `room-run`.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
@@ -71,7 +73,7 @@ audit=formal/native/reconciliation
 fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/room.py" --checkout "$fixture" room-package
 python3.12 -OB "$bench/run.py" room-package --tools "$TOOLS" \
-  --thread-cpu --samples 120 --mutations --archive room-run
+  --samples 120 --mutations --out new-room
 bash "$audit/carry_run.sh" --variant room --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output replay.json
 bash "$audit/room_archive.sh" --controls --archive room-run --tools "$TOOLS" \
@@ -83,7 +85,7 @@ bash "$audit/room_verify.sh" --archive room-run --tools "$TOOLS" \
   --lean-bin "$LEAN_BIN" --output room-proof
 sh "$audit/column_tests.sh" --imports room-proof \
   --lean-bin "$LEAN_BIN" --output memory-controls
-python3.12 -OB "$bench/room_controls.py" room-run --room --out edges
+python3.12 -OB "$bench/room_controls.py" edge --baseline room-run
 ```
 
 Alternatively, `python3.12 -OB "$bench/room.py" batch-run room-package --mutants "$fixture/rejection/mutants.py"`
@@ -95,17 +97,21 @@ on a fresh copy with `python3.12 -OB room-package/rejection/mutants.py --kamotsu
 
 The primary test chains 16 calls for one million rows. The additional
 [distribution runs](mixes.md) reset the initial totals for each slice.
-Use three Rust controls. The first uses the original checked `u128` loop.
-The second also uses [payment validation](matched.rs). The third gives
-Rust the [same batch bound](room.rs), checked fallback and payment shortcut.
-All controls use the same eight columns. Every build checks the Makoto
-object and linked batch bytes before recording samples.
+The archive has three Rust controls. The first uses the original checked
+`u128` loop. The second also uses payment validation. The third gives Rust
+the same batch bound, checked fallback and payment shortcut. Their Makoto
+counterparts are the `original`, `matched` and `headroom`
+[references](driver/reference.mkt). All controls use the same eight columns.
+Each archived build checked the Makoto object and linked batch bytes before
+recording samples. To time the three references again, run
+`sh "$bench/driver/study.sh" --references "original matched headroom" new-room/kernel.c new-trials`.
+The commands below check the archived trials.
 
 ```sh
 for run in first repeat; do
-  python3.12 -OB "$bench/mixes.py" room-run --room --out "orig-$run" --samples 120
-  python3.12 -OB "$bench/mixes.py" room-run --room --matched --out "matched-$run" --samples 120
-  python3.12 -OB "$bench/mixes.py" room-run --room --headroom --out "headroom-$run" --samples 120
+  python3.12 -OB "$bench/mixes.py" room-run --room --replay "orig-$run"
+  python3.12 -OB "$bench/mixes.py" room-run --room --matched --replay "matched-$run"
+  python3.12 -OB "$bench/mixes.py" room-run --room --headroom --replay "headroom-$run"
 done
 python3.12 -OB "$bench/mixes_controls.py" room-run orig-first --room
 python3.12 -OB "$bench/mixes_controls.py" room-run matched-first --room --matched
@@ -152,7 +158,6 @@ executable. Each cycle covers all permutations of the three implementations.
 The offline reader checks all 240 trials and rejects duplicate data.
 
 ```sh
-python3.12 -OB "$bench/room_chain.py" room-run --out chain
 python3.12 -OB "$bench/room_chain.py" room-run --replay chain --require-faster
 bash "$audit/room_archive.sh" --archive room-run --chain chain
 ```
@@ -187,13 +192,15 @@ repeat on a quiet host before making a deployment decision.
 
 ## Controls and portability
 
-The [boundary driver](room_checks.rs.in) compared 4,674 batches covering
+The boundary driver compared 4,674 batches covering
 3,742,517 accepted rows. It exercised both sides of every capacity threshold
 and codes 0 through 6. The main run separately checks shape failures.
 Each Rust control agreed with independent Python totals on 112 states.
 Both specialized Rust controls also matched 9,437,184 original validation
 decisions and passed all 17,867,493 regression checks. A deliberately
-altered reference failed the preflight in each case.
+altered reference failed the preflight in each case. The driver's
+`capacity`, `selector` and `decisions` modes repeat these comparisons
+against each reference.
 
 The [projection controls](../../../../formal/native/reconciliation/archive_mutations/src/main.mkt)
 rejected 21 changes to the guard, carry, remaining count, contract,

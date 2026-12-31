@@ -1,0 +1,240 @@
+// Canonical text of contract values. A case is typed by the signature of the
+// function, independent of local numbers and of the order of linked modules:
+//
+//   (a,b)  arguments, also a struct      #2  #2(a,b)  enum variants
+//   -5  true  ()  None  Some(v)          [a;3,b]  a sequence with runs
+//
+// The reader accepts only what the writer produces.
+use image::Image;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_types::put;
+use core_types::ty_child;
+use int_heap::Heap;
+use int_heap::V;
+
+// Values in one tuple, counting repeated elements each time.
+pub const ROOM: usize = 262144;
+const DEEPEST: usize = 64;
+const LONGEST: usize = 65535;
+
+// ---- Writing --------------------------------------------------------------------------
+
+fn put_tuple(h: &mut Heap, v: V, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    put(&mut out,b"(");
+    for i in 0usize..int_heap::len(&h,v.d) {
+        if i != 0 { put(&mut out,b","); }
+        let x = int_heap::at(&h,v.d,i);
+        if !put_value(&mut h,x,&mut out,fuel-1) { return false; }
+    }
+    put(&mut out,b")");
+    true
+}
+
+// False for a value that no case can hold, such as a vector.
+pub fn put_value(h: &mut Heap, v: V, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    let k = v.t & 31;
+    if int_heap::is_int(v) { int_heap::put_int(&mut h,v,&mut out); return true; }
+    if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } return true; }
+    if k == int_heap::UNIT { put(&mut out,b"()"); return true; }
+    if k == int_heap::NONE { put(&mut out,b"None"); return true; }
+    if k == int_heap::SOME {
+        put(&mut out,b"Some(");
+        let x = int_heap::at(&h,v.d,0);
+        if !put_value(&mut h,x,&mut out,fuel-1) { return false; }
+        put(&mut out,b")");
+        return true;
+    }
+    if k == int_heap::ENUM || k == int_heap::VARIANT {
+        put(&mut out,b"#");
+        int_heap::put_word(&mut out,int_eval::tag_of(&h,v));
+        return k == int_heap::ENUM || put_tuple(&mut h,v,&mut out,fuel-1);
+    }
+    if k == int_heap::STRUCT { return put_tuple(&mut h,v,&mut out,fuel-1); }
+    if k != int_heap::ARRAY { return false; }
+    put(&mut out,b"[");
+    let n = int_heap::len(&h,v.d);
+    let mut i = 0usize;
+    while i < n {
+        if i != 0 { put(&mut out,b","); }
+        let x = int_heap::at(&h,v.d,i);
+        let mut j = i+1;
+        while j < n {
+            let y = int_heap::at(&h,v.d,j);
+            if !int_heap::same(&mut h,x,y) { break; }
+            j += 1;
+        }
+        if !put_value(&mut h,x,&mut out,fuel-1) { return false; }
+        if j-i > 1 { put(&mut out,b";"); int_heap::put_word(&mut out,(j-i) as u64); }
+        i = j;
+    }
+    put(&mut out,b"]");
+    true
+}
+
+pub const FUEL: usize = 4096;
+
+// The values of a sequence block as one tuple.
+pub fn encode(h: &mut Heap, values: V, out: &mut Vec<u8>) -> bool uses alloc { put_tuple(&mut h,values,&mut out,FUEL) }
+
+// ---- Reading -------------------------------------------------------------------------
+
+pub struct Reader { pub at: usize, pub room: usize }
+
+pub fn take(r: &mut Reader, s: &[u8], word: &[u8]) -> bool {
+    if s.len()-r.at < word.len() { return false; }
+    for i in 0usize..word.len() { if s[r.at+i] != word[i] { return false; } }
+    r.at += word.len();
+    true
+}
+
+// The end of a run of signs and digits, or the start for one that is too
+// long.
+fn digits(r: &Reader, s: &[u8]) -> usize {
+    let mut end = r.at;
+    while end < s.len() && (s[end] == 45 || s[end] >= 48 && s[end] <= 57) { end += 1; }
+    if end-r.at > 40 { r.at } else { end }
+}
+
+fn small_number(r: &mut Reader, s: &[u8]) -> Option<u64> {
+    let end = digits(&r,&s);
+    let from = r.at;
+    r.at = end;
+    std::decimal::parse_u64(&s[from..end])
+}
+
+const MISSING: V = V { t: int_heap::EMPTY, d: 0 };
+
+fn tuple(r: &mut Reader, h: &mut Heap, p: &Image, s: &[u8], types: u64, named: bool, kind: u64, depth: usize) -> V uses alloc
+    decreases 2*(DEEPEST+2-depth)+1
+{
+    let n = len(&p,types);
+    let d = if n == 0 { 0u64 } else { int_heap::block(&mut h,2*n,0) };
+    let out = V { t: kind, d: d };
+    let mut good = take(&mut r,&s,b"(");
+    let mut i = 0usize;
+    while good && i < n {
+        if i != 0 { good = take(&mut r,&s,b","); }
+        if good {
+            let ty = if named { int_types::field_type(&p,types,i) } else { item(&p,types,i) };
+            let x = value(&mut r,&mut h,&p,&s,ty,depth);
+            if x.t == int_heap::EMPTY { good = false; }
+            else {
+                int_heap::set(&mut h,d,i,x);
+                h.cells[(d as usize)+int_heap::LEN] = (i+1) as u64;
+            }
+        }
+        i += 1;
+    }
+    if good && take(&mut r,&s,b")") { return out; }
+    int_heap::release(&mut h,out);
+    MISSING
+}
+
+// A value of a type, or an empty one. `EMPTY` is never a value.
+pub fn value(r: &mut Reader, h: &mut Heap, p: &Image, s: &[u8], ty: u64, depth: usize) -> V uses alloc
+    decreases 2*(DEEPEST+2-depth)
+{
+    if r.room == 0 || depth > DEEPEST { return MISSING; }
+    r.room -= 1;
+    let t = int_types::strip(&p,ty);
+    let g = tag(&p,t);
+    let a = payload(&p,t);
+    if g == TY_UNIT { return if take(&mut r,&s,b"()") { int_heap::plain(int_heap::UNIT) } else { MISSING }; }
+    if g == TY_BOOL {
+        if take(&mut r,&s,b"true") { return int_heap::boolean(true); }
+        return if take(&mut r,&s,b"false") { int_heap::boolean(false) } else { MISSING };
+    }
+    if g == TY_INT {
+        let end = digits(&r,&s);
+        let from = r.at;
+        r.at = end;
+        return match int_heap::parse(&mut h,a,&s[from..end]) { Some(v) => v, None => MISSING, };
+    }
+    if g == TY_OPTION {
+        if take(&mut r,&s,b"None") { return int_heap::plain(int_heap::NONE); }
+        if !take(&mut r,&s,b"Some(") { return MISSING; }
+        let x = value(&mut r,&mut h,&p,&s,a,depth+1);
+        if x.t == int_heap::EMPTY { return x; }
+        if take(&mut r,&s,b")") { return int_heap::wrap_one(&mut h,int_heap::SOME,x); }
+        int_heap::release(&mut h,x);
+        return MISSING;
+    }
+    if g == TY_STRUCT { return tuple(&mut r,&mut h,&p,&s,int_types::struct_fields(&p,a),true,int_heap::STRUCT | (a << 32),depth+1); }
+    if g == TY_ENUM {
+        if !take(&mut r,&s,b"#") { return MISSING; }
+        let k = match small_number(&mut r,&s) { Some(k) => k, None => { return MISSING; }, };
+        if k >= int_types::variant_count(&p,a) as u64 { return MISSING; }
+        let types = int_types::variant_types(&p,a,k);
+        if len(&p,types) == 0 { return V { t: int_heap::ENUM | (a << 32), d: k }; }
+        let v = tuple(&mut r,&mut h,&p,&s,types,false,int_heap::VARIANT | (a << 32),depth+1);
+        if v.t != int_heap::EMPTY { h.cells[(v.d as usize)+int_heap::EXTRA] = k; }
+        return v;
+    }
+    if g != TY_ARRAY && g != TY_SLICE { return MISSING; }
+    if !take(&mut r,&s,b"[") { return MISSING; }
+    let one = ty_child(&p,t);
+    let mut out = int_heap::plain(int_heap::ARRAY);
+    let mut good = true;
+    while good && !(r.at < s.len() && s[r.at] == 93) {
+        if out.d != 0 && !take(&mut r,&s,b",") { good = false; break; }
+        let before = r.room;
+        let x = value(&mut r,&mut h,&p,&s,one,depth+1);
+        if x.t == int_heap::EMPTY { good = false; break; }
+        let mut n = 1u64;
+        if take(&mut r,&s,b";") { n = match small_number(&mut r,&s) { Some(n) => n, None => 0u64, }; }
+        let have = int_heap::len(&h,out.d);
+        let used = before-r.room;
+        if n == 0 || n > LONGEST as u64 || have+(n as usize) > LONGEST || used > before/(n as usize) { good = false; }
+        else {
+            r.room = before-used*(n as usize);
+            for i in 0u64..n {
+                int_heap::retain(&mut h,x);
+                out = int_heap::push(&mut h,out,x);
+            }
+        }
+        int_heap::release(&mut h,x);
+    }
+    if good && take(&mut r,&s,b"]") { return out; }
+    int_heap::release(&mut h,out);
+    MISSING
+}
+
+// The arguments of a function from the text of a case, as the elements of
+// one block. Refuses anything the writer would have written differently.
+pub fn decode(h: &mut Heap, p: &Image, types: &[u64], s: &[u8]) -> V uses alloc {
+    let mut r = Reader { at: 0, room: ROOM };
+    let mut out = int_heap::plain(int_heap::ARRAY);
+    let mut good = take(&mut r,&s,b"(");
+    let mut i = 0usize;
+    while good && i < types.len() {
+        if i != 0 { good = take(&mut r,&s,b","); }
+        if good {
+            let x = value(&mut r,&mut h,&p,&s,types[i],0);
+            if x.t == int_heap::EMPTY { good = false; } else { out = int_heap::push(&mut h,out,x); }
+        }
+        i += 1;
+    }
+    if good && take(&mut r,&s,b")") && r.at == s.len() {
+        let mut again: Vec<u8> = vec_new();
+        if encode(&mut h,out,&mut again) && std::byte_index::compare(&again,&s) == 0 { return out; }
+    }
+    int_heap::release(&mut h,out);
+    MISSING
+}

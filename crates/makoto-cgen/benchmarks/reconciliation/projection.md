@@ -1,28 +1,19 @@
 # Bounded receipt projection
 
-[projection.rs](projection.rs) provides an opt-in Rust caller for the
-Makoto reconciliation library. It uses the existing typed receipt
-conversion and safe `ffi::record_batch` wrapper. The compiler, proof
-profile and emitted kernel have not changed.
+[caller.mkt](driver/caller.mkt) is a bounded caller for the reconciliation
+library, written in Makoto. The results below come from an opt-in Rust
+caller with the same rules. It used the existing typed receipt conversion
+and safe `ffi::record_batch` wrapper. That program is retired, and its
+archive keeps the source. The compiler, proof profile and emitted kernel
+have not changed.
 
 The caller takes a length, a width from 1 through 65,535 and an indexed
 producer of owned or borrowed receipts. After all eight reservations
 succeed, it fills one batch, submits the live slices and resets their
 lengths for reuse. It never needs to retain a full list of receipts.
-For an existing slice `rows` the call inside the NiuePay self-check is
-
-```rust
-let (accepted, code) = projection::record(
-    &mut totals, rows.len(), projection::LIMIT, |i| &rows[i],
-)?;
-```
-
-Use `mod projection;` next to the self-check's `push_row` and `ffi`.
-The result uses `TryReserveError` for allocation failure. All reservations
-precede the first producer call and the first ledger change. An invalid
+All reservations precede the first producer call and the first ledger change. An invalid
 width returns `(0, 7)`, even with empty input. A valid empty batch
-succeeds with `(0, 0)`. Earlier batches stay committed if the producer
-panics. Producer errors and durable checkpointing are the caller's
+succeeds with `(0, 0)`. Producer errors and durable checkpointing are the caller's
 responsibility.
 
 ## Retrying safely
@@ -46,15 +37,15 @@ only the active fields. This adapter provides no memory erasure guarantee.
 
 ## Allocation and refusal checks
 
-The benchmark and probes share a [Makoto source preparer](../../../../formal/native/reconciliation/projection_inputs/README.md).
-It checks each variant of the optimized Rust loop and takes the checked
-reference from the original measured source. It also stages the
-reservation-failure tests in a private build directory.
+The benchmark and probes share a [Makoto reader](../../../../formal/native/reconciliation/projection_inputs/README.md)
+of the archived sources. It identifies the optimized Rust loop by digest and
+takes the checked reference from the original measured source. The driver's
+[observer](driver/observer.c) refuses each reservation in turn.
 
 The [relink audit](../../../../formal/native/reconciliation/README.md#relinked-bounded-caller)
 keeps a new Apple ARM64 executable built from the study inputs.
 Its timed entry point expects the retail generator to finish and
-asserts `(len, 0)`. Use `projection::record` for the fallible result.
+asserts `(len, 0)`.
 The exercise retries only after checking that first result against
 the reference. A successful retry allocation can use fresh buffers.
 
@@ -191,18 +182,18 @@ repeat and workloads beyond this seed remain open.
 Use the extracted `7f2d9dfc-delta-projection` directory as `v`. Run
 from a trusted checkout with a current Kamotsu on PATH. The native
 [projection reader](../../../../formal/native/reconciliation/capture_rows/src/projection.mkt)
-regenerates all expected live bytes. A fresh execution requires the pinned Apple ARM64 toolchain
-and a new output path. The source hashes and the rebuilt Makoto C
-object are checked before timing. A new timing run will have new clocks.
+regenerates all expected live bytes. The replay reads the archive as data.
+The driver test runs the bounded caller, its refusals and its six altered
+copies. A driver study also times it.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection.py" --run "$run" --replay "$v/study" --pairs 40
-python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
-python3.12 -OB "$bench/projection.py" --run "$run" --out new-study --pairs 40
+sh "$bench/driver/test.sh" "$run/kernel.c"
+sh "$bench/driver/study.sh" --pairs 40 --references delta "$run/kernel.c" new-study
 ```
 
 The [proof notes](../../../../formal/native/reconciliation/README.md#bounded-receipt-projection)

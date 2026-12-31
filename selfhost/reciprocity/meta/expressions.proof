@@ -1,0 +1,95 @@
+; Project just the declarative rules needed by application and let.
+; These branches do not require any rules for discharging fresh locals.
+(thm KxExpressionRules
+  (Pi D KSig R KRel E KRel G Prop (-> (KxRules D R E)
+    (-> (KElim R) (KLocal R) (KConv R E) (KSym E) (KxSubject R E) (KxOpen E) G) G))
+  (fn D KSig R KRel E KRel G Prop rules (KxRules D R E)
+      use (-> (KElim R) (KLocal R) (KConv R E) (KSym E) (KxSubject R E) (KxOpen E) G)
+    (rules G (fn core (KRules D R E) subject (KxSubject R E) fresh (KxFresh R)
+        first (KxOpening E) second (KxClosing E) sort (KxSort E) lift (KxLift E)
+      (core G (fn name (KUse D R) lookup (KLookup R) shift (KShift R) asc (KAscend R)
+          form (KForm R) intro (KIntro R) elim (KElim R) local (KLocal R) conv (KConv R E)
+          refl (KRefl E) sym (KSym E) trans (KTrans E) level (KLevelEq E)
+          pi (KCong KPi E) lam (KCong KLam E) app (KApplyCong E) beta (KBeta R E)
+          zeta (KZeta E) eta (KEta R E) irrel (KIrrel R E)
+        (use elim local conv sym subject (KxFromOpen E first))))))))
+
+; Elimination types the application at the explicit substitution. The
+; graph operation returns an opened type, so conversion runs backwards.
+(thm KxApplyOpened
+  (Pi R KRel E KRel (-> (KElim R) (KConv R E) (KSym E) (KxOpen E)
+    (Pi g KG x KT y KT ft KT a KT b KT z KT
+      (-> (R g x ft) (E g ft (KPi a b)) (R g y a) (MfGraphOpen b y z)
+          (R g (KApp x y) z)))))
+  (fn R KRel E KRel elim (KElim R) conv (KConv R E) sym (KSym E) open (KxOpen E)
+      g KG x KT y KT ft KT a KT b KT z KT
+      f (R g x ft) head (E g ft (KPi a b)) arg (R g y a) sub (MfGraphOpen b y z)
+    (conv g (KApp x y) (KSub b y) z
+      (elim g a b x y (conv g x ft (KPi a b) f head) arg)
+      (sym g z (KSub b y) (open g b y z sub)))))
+(thm KxApps
+  (Pi D KSig R KRel E KRel
+    (-> (KxRules D R E) (And (MrApp MfSmallApp R E E) (MrApp MfArchiveApp R E R))))
+  (fn D KSig R KRel E KRel rules (KxRules D R E)
+    (let A (MrApp MfSmallApp R E E)
+    (let B (MrApp MfArchiveApp R E R)
+      (KxExpressionRules D R E (And A B) rules
+        (fn elim (KElim R) local (KLocal R) conv (KConv R E) sym (KSym E)
+            subject (KxSubject R E) open (KxOpen E)
+          (let apply (KxApplyOpened R E elim conv sym open)
+            (pair A B
+              (fn g KG x KT y KT z KT run (MfSmallApp (R g) (E g) (E g) MfGraphOpen x y z)
+                (let G (R g (KApp x y) z)
+                (let k (fn a KT b KT
+                    (MfSeq (R g y) (fn arg KT (MfNeed (E g a arg) (MfGraphOpen b y)))))
+                  (run G (fn ft KT f (R g x ft) prod (MfProduct (E g ft) k z)
+                    (prod G (fn a KT b KT head (E g ft (KPi a b)) next (k a b z)
+                      (next G (fn arg KT ty (R g y arg) rest (MfNeed (E g a arg) (MfGraphOpen b y) z)
+                        (rest G (fn eq (E g a arg) sub (MfGraphOpen b y z)
+                          (apply g x y ft a b z f head
+                            (conv g y arg a ty (sym g a arg eq)) sub))))))))))))
+              (fn g KG x KT y KT z KT run (MfArchiveApp (R g) (E g) (R g) MfGraphOpen x y z)
+                (let G (R g (KApp x y) z)
+                (let k (fn a KT b KT (MfNeed (R g y a) (MfGraphOpen b y)))
+                  (run G (fn ft KT f (R g x ft) prod (MfProduct (E g ft) k z)
+                    (prod G (fn a KT b KT head (E g ft (KPi a b)) next (k a b z)
+                      (next G (fn ty (R g y a) sub (MfGraphOpen b y z)
+                        (apply g x y ft a b z f head ty sub))))))))))))))))))
+
+; For a let the opened term, rather than its type, is the result of
+; the graph operation. Convert the subject before introducing the let.
+(thm KxLetOpened
+  (Pi R KRel E KRel (-> (KLocal R) (KxSubject R E) (KxOpen E)
+    (Pi g KG x KT y KT z KT a KT
+      (-> (R g x a) (MfSeq (MfGraphOpen y x) (R g) z) (R g (KLet x y) z)))))
+  (fn R KRel E KRel local (KLocal R) subject (KxSubject R E) open (KxOpen E)
+      g KG x KT y KT z KT a KT ty (R g x a) body (MfSeq (MfGraphOpen y x) (R g) z)
+    (body (R g (KLet x y) z) (fn t KT sub (MfGraphOpen y x t) got (R g t z)
+      (local g a z x y ty (subject g t (KSub y x) z got (open g y x t sub)))))))
+; Both annotation arms yield an actual typing for the value. In the
+; unannotated arm the type is the witness returned by inference.
+(thm KxLets
+  (Pi D KSig R KRel E KRel (-> (KxRules D R E) (And (MrLet R) (MrLocal R R))))
+  (fn D KSig R KRel E KRel rules (KxRules D R E)
+    (KxExpressionRules D R E (And (MrLet R) (MrLocal R R)) rules
+      (fn elim (KElim R) local (KLocal R) conv (KConv R E) sym (KSym E)
+          subject (KxSubject R E) open (KxOpen E)
+        (let bind (KxLetOpened R E local subject open)
+          (pair (MrLet R) (MrLocal R R)
+            (fn g KG x KT y KT z KT run (MfSmallLet (R g) MfGraphOpen x y z)
+              (run (R g (KLet x y) z) (bind g x y z)))
+            (fn g KG sort MfResult none Prop x KT y KT z KT ty KT
+                run (MfArchiveLet (R g) (R g) sort MfGraphOpen none x y z ty)
+              (let G (R g (KLet y z) ty)
+              (let found (Pi p Prop (-> (Pi a KT (-> (R g y a) p)) p))
+                (run G (fn ann (MfAnnotation none (R g y) (sort x) (R g y x))
+                    body (MfSeq (MfGraphOpen z y) (R g) ty)
+                  (ann G
+                    (fn absent (And none found)
+                      (right none found absent G (fn a KT arg (R g y a)
+                        (bind g y z ty a arg body))))
+                    (fn present (And (Not none) (And (sort x) (R g y x)))
+                      (bind g y z ty x
+                        (right (sort x) (R g y x)
+                          (right (Not none) (And (sort x) (R g y x)) present))
+                        body))))))))))))))

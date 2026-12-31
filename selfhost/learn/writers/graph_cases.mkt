@@ -1,0 +1,243 @@
+// Build the fixtures once in network::predict's packed format. Only
+// ordinary slice arguments and expected bytes enter the emitted tests.
+fn pass(net: &mut [u64], width: usize, attrs: usize, depth: usize) {
+    net[357] = width as u64;
+    net[358] = attrs as u64;
+    net[359] = width as u64;
+    net[360] = depth as u64;
+    net[352] = 256;
+    for i in 0usize..width {
+        net[9*i] = 256;
+        for k in 0usize..depth { net[80+36*k+5*i] = 256; }
+    }
+}
+
+fn emit(label: &[u8], net: &[u64], teacher: &[u8]) -> Option<()> uses alloc, io {
+    let body = graph_writer::scalar(&label,&net,&teacher,false)?;
+    print_bytes(&body);
+    if graph_plan::gatherable(&net) {
+        let mut name = std::bytes::copy(b"gather_")?;
+        if !std::bytes::append(&mut name,&label) { return None; }
+        let direct = graph_writer::scalar(&name,&net,&teacher,true)?;
+        print_bytes(&direct);
+    }
+    Some(())
+}
+
+// The large fixtures repeat one value in almost every row. Initialize
+// from the middle row and emit only changes. Empty columns use [0..0].
+pub fn column(name: &[u8], g: &[u64], start: usize, step: usize, n: usize,
+          shift: u32, endpoint: bool) uses io {
+    let mask = if endpoint { 65535u64 } else { 255u64 };
+    let fill = if n == 0 { 0u64 } else { (g[start+step*(n/2)] >> shift) & mask };
+    print_str("let mut ");
+    print_bytes(&name);
+    print_str(" = [");
+    print_uint(fill);
+    if endpoint { print_str("u32;"); } else { print_str("u8;"); }
+    print_uint(if n == 0 { 1u64 } else { n as u64 });
+    print_str("];\n");
+    for i in 0usize..n {
+        let x = (g[start+step*i] >> shift) & mask;
+        if x == fill { continue; }
+        print_bytes(&name);
+        print_str("[");
+        print_uint(i as u64);
+        print_str("] = ");
+        print_uint(x);
+        print_str(";\n");
+    }
+}
+
+fn call(label: &[u8], net: &[u64], g: &[u64], gather: bool, extra: bool, y: u8) uses io {
+    print_str("expect_scalar(");
+    if gather { print_str("gather_"); }
+    print_bytes(&label);
+    print_str("(&v0,&v1");
+    if net[357] == 4 { print_str(",&v2,&v3"); }
+    if g[1] == 0 { print_str(",&src[0..0],&dst[0..0]"); }
+    else { print_str(",&src,&dst"); }
+    if net[358] == 2 {
+        if extra { print_str(",&extra"); }
+        else if g[1] == 0 { print_str(",&e0[0..0]"); }
+        else { print_str(",&e0"); }
+        if g[1] == 0 { print_str(",&e1[0..0]"); }
+        else { print_str(",&e1"); }
+    }
+    print_str(",");
+    print_uint(g[2]);
+    print_str("u32),");
+    print_uint(y as u64);
+    print_str("u8);\n");
+}
+
+fn replay(label: &[u8], index: usize, net: &[u64], g: &[u64], valid: bool)
+          -> Option<()> uses io {
+    let prediction = network::predict(&g,&net);
+    if valid == (prediction == None) { return None; }
+    let y = match prediction { Some(value) => value, None => 239u8, };
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    print_str("#[test]\nfn check_");
+    print_bytes(&label);
+    print_str("_");
+    print_uint(index as u64);
+    print_str("() uses alloc {\n");
+    column(b"v0",&g,4,1,n,0,false);
+    column(b"v1",&g,4,1,n,8,false);
+    if net[357] == 4 {
+        column(b"v2",&g,4,1,n,16,false);
+        column(b"v3",&g,4,1,n,24,false);
+    }
+    column(b"src",&g,4+n,2,m,0,true);
+    column(b"dst",&g,4+n,2,m,16,true);
+    if net[358] == 2 {
+        column(b"e0",&g,5+n,2,m,0,false);
+        column(b"e1",&g,5+n,2,m,8,false);
+        print_str("let extra = [1u8;");
+        print_uint(g[1]+1);
+        print_str("];\n");
+    }
+    call(&label,&net,&g,false,false,y);
+    if net[358] == 2 { call(&label,&net,&g,false,true,239); }
+    if graph_plan::gatherable(&net) {
+        call(&label,&net,&g,true,false,y);
+        if net[358] == 2 { call(&label,&net,&g,true,true,239); }
+    }
+    print_str("}\n");
+    Some(())
+}
+
+fn cancellation() -> Option<()> uses alloc, io {
+    let mut net = [255u64;361];
+    pass(&mut net,2,0,2);
+    net[81] = 254;
+    let mut g = [0u64;612];
+    g[0] = 4; g[1] = 302; g[2] = 2;
+    g[4] = 0xffff; g[7] = 0x2953;
+    for j in 0usize..300 { g[8+2*j] = 65536; }
+    g[608] = 65539; g[610] = 131073;
+    // (300 * 255 + 83) - (300 * 255 + 41) survives both layers.
+    if network::predict(&g,&net) != Some(42u8) { return None; }
+    emit(b"cancel",&net,b"fallback2_0")?;
+    replay(b"cancel",0,&net,&g,true)
+}
+
+fn crossed() -> Option<()> uses alloc, io {
+    let mut net = [255u64;361];
+    pass(&mut net,4,2,8);
+    net[24] = 256; net[26] = 253;
+    net[32] = 256; net[33] = 254; net[40] = 253; net[41] = 256;
+    net[49] = 256; net[56] = 256;
+    net[353] = 254; net[354] = 257; net[355] = 254; net[356] = 298;
+    // Five synchronous rotations must each preserve the old vector.
+    for k in 1usize..6 {
+        let base = 64+36*k;
+        for c in 0usize..4 {
+            net[base+4*c+(c+3)%4] = 256;
+            net[base+16+5*c] = 255;
+        }
+        net[base+32] = 253; net[base+34] = 256; net[base+35] = 254;
+    }
+    net[324] = 256; net[325] = 254;
+    emit(b"crossed",&net,b"fallback4_2")?;
+    let sizes = [4usize,64,65];
+    let edges = [65536u64,0x0104,131073,0x0205,196610,0x0301,196611,0x0101,65539,0x0102];
+    for i in 0usize..sizes.len() {
+        let n = sizes[i];
+        let mut g = [0u64;79];
+        g[0] = n as u64; g[1] = 5; g[2] = 3;
+        g[4] = 0x0b1c2534;
+        for j in 1usize..n { g[4+j] = 0x03070104; }
+        for j in 0usize..edges.len() { g[4+n+j] = edges[j]; }
+        replay(b"crossed",n,&net,&g[0..14+n],true)?;
+    }
+    Some(())
+}
+
+fn signed_depths() -> Option<()> uses alloc, io {
+    let mut net = [255u64;361];
+    pass(&mut net,2,2,8);
+    net[1] = 257; net[8] = 256; net[9] = 254;
+    net[32] = 256; net[33] = 254; net[40] = 256;
+    net[353] = 254;
+    // Appending the fifth edge makes vertex 3 an invalid source.
+    let mut g = [3u64,4,2,0,0x20c6,0x0b09,1,65536,0x4905,65536,0x4009,
+                 131073,0x0408,2,0x0302,3,0];
+    for depth in 1usize..9 {
+        net[360] = depth as u64;
+        let mut label = std::bytes::copy(b"signed_depth")?;
+        if !std::bytes::append_decimal(&mut label,depth as u64) { return None; }
+        emit(&label,&net,b"fallback2_2")?;
+        g[1] = 4;
+        replay(&label,0,&net,&g[0..15],true)?;
+        g[1] = 5;
+        replay(&label,1,&net,&g,false)?;
+    }
+    Some(())
+}
+
+fn isolated(label: &[u8], net: &[u64], answer: u8) -> Option<()> uses alloc, io {
+    emit(&label,&net,b"fallback2_0")?;
+    let mut g = [0u64;73];
+    g[0] = 65; g[2] = 64;
+    for i in 0usize..65 { g[4+i] = 0x0e0b; }
+    if network::predict(&g[0..69],&net) != Some(answer) { return None; }
+    replay(&label,0,&net,&g[0..69],true)?;
+    g[1] = 1; g[69] = 65536;
+    replay(&label,1,&net,&g[0..71],true)?;
+    g[1] = 2; g[71] = 1+99*65536;
+    replay(&label,2,&net,&g,false)?;
+    g[1] = 1; g[69] = 99+64*65536;
+    replay(&label,3,&net,&g[0..71],false)
+}
+
+fn isolation() -> Option<()> uses alloc, io {
+    let mut net = [255u64;361];
+    pass(&mut net,2,0,2);
+    net[96] = 286; net[97] = 252;
+    net[104] = 257; net[105] = 256;
+    net[352] = 255; net[353] = 256;
+    isolated(b"isolated",&net,62)?;
+    net[65] = 256;
+    isolated(b"self_input",&net,90)
+}
+
+fn boundary() -> Option<()> uses alloc, io {
+    let mut net = [255u64;361];
+    pass(&mut net,2,2,2);
+    net[32] = 256; net[33] = 254; net[40] = 256;
+    net[68] = 256; net[84] = 254; net[117] = 254;
+    net[356] = 295;
+    if !graph_plan::gatherable(&net) { return None; }
+    emit(b"two_hop",&net,b"fallback2_2")?;
+    let sizes = [0usize,1,3,16,17];
+    let pairs = [65536u64,131073,2,131074];
+    let mut g = [0u64;41];
+    g[0] = 3; g[2] = 2;
+    g[4] = 0x0911; g[5] = 0x0b02; g[6] = 0x0907;
+    for j in 0usize..17 {
+        g[7+2*j] = pairs[j%4];
+        g[8+2*j] = 512+(j as u64);
+    }
+    for i in 0usize..sizes.len() {
+        let n = sizes[i];
+        g[1] = n as u64;
+        replay(b"two_hop",n,&net,&g[0..7+2*n],true)?;
+    }
+    net[101] = 256;
+    if graph_plan::gatherable(&net) { return None; }
+    Some(())
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    print_str("fn fallback2_0(v0: &[u8], v1: &[u8], src: &[u32], dst: &[u32], root: u32) -> u8 { 239u8 }\n");
+    print_str("fn fallback2_2(v0: &[u8], v1: &[u8], src: &[u32], dst: &[u32], e0: &[u8], e1: &[u8], root: u32) -> u8 { 239u8 }\n");
+    print_str("fn fallback4_2(v0: &[u8], v1: &[u8], v2: &[u8], v3: &[u8], src: &[u32], dst: &[u32], e0: &[u8], e1: &[u8], root: u32) -> u8 { 239u8 }\n");
+    print_str("fn expect_scalar(got: u8, expected: u8) { assert got == expected; }\n");
+    cancellation()?;
+    crossed()?;
+    signed_depths()?;
+    isolation()?;
+    boundary()
+}

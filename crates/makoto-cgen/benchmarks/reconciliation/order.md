@@ -174,12 +174,14 @@ run="$e/niuepay-collected-arch"
 python3.12 -OB "$b/order_gate.py" "$run" "$run-rebuild" --samples 120 --require-faster
 ```
 
-For two new builds choose empty destinations under a fresh parent.
+For fresh blocks in both orders use the [Makoto driver](README.md#reproduce-locally).
+Its reader reports both orders of every block.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OB "$b/order_gate.py" "$work/original" "$work/rebuild" --samples 120 \
-  --measure --base "$e/niuepay-valid-first" --kernel "$e/niuepay-machine/collected/kernel.c"
+sh "$b/driver/study.sh" --samples 120 --references valid-first \
+  "$e/niuepay-machine/collected/kernel.c" "$work/study"
+python3.12 -OB "$b/paired_stats.py" --csv "$work/study/valid-first/first-mixes.csv" --markdown
 ```
 
 The [independent machine audit](../../../../formal/native/reconciliation/README.md#independent-arm64-qualification)

@@ -1,0 +1,91 @@
+// The last of eight passes subtracts the second incoming channel
+// from the first. Readout three then compares the two clipped states.
+fn model(m: &mut [u64]) {
+    m[357] = 2; m[358] = 0; m[359] = 2; m[360] = 8;
+    m[0] = 256; m[9] = 256;
+    for k in 0usize..8 {
+        m[80+36*k] = 256; m[85+36*k] = 256;
+    }
+    m[81+36*7] = 254;
+    m[352] = 256;
+    m[362] = 256;
+    m[366] = 256; m[367] = 254; m[370] = 274;
+    m[396] = 3;
+}
+
+fn fields() -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,3) { return None; }
+    let a = std::bytes::copy(b"supply")?;
+    let b = std::bytes::copy(b"demand")?;
+    let c = std::bytes::copy(b"balance")?;
+    vec_push(&mut names,a);
+    vec_push(&mut names,b);
+    vec_push(&mut names,c);
+    Some(names)
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    let mut net = [255u64;397];
+    model(&mut net);
+    let names = fields()?;
+    let root = graph_writer::multi(b"at_root",&net,b"no_root",b"Totals",&names,None)?;
+    let columns = graph_writer::multi(b"at_nodes",&net,b"no_nodes",b"NodeTotals",&names,Some(4usize))?;
+    let empty: Vec<Vec<u8>> = vec_new();
+    let packed = graph_writer::multi(b"at_array",&net,b"no_array",b"",&empty,None)?;
+    print_str("struct Totals { supply: u8, demand: u8, balance: u8 }\n");
+    print_str("struct NodeTotals { supply: [u8; 4], demand: [u8; 4], balance: [u8; 4] }\n");
+    print_str("fn no_root(a: &[u8], b: &[u8], src: &[u32], dst: &[u32], root: u32) -> Totals { Totals { supply: 0u8, demand: 0u8, balance: 0u8 } }\n");
+    print_str("fn no_nodes(a: &[u8], b: &[u8], src: &[u32], dst: &[u32]) -> NodeTotals { NodeTotals { supply: [0u8;4], demand: [0u8;4], balance: [0u8;4] } }\n");
+    print_str("fn no_array(a: &[u8], b: &[u8], src: &[u32], dst: &[u32], root: u32) -> [u8; 3] { [0u8;3] }\n");
+    print_bytes(&root);
+    print_bytes(&columns);
+    print_bytes(&packed);
+    net[396] = 1;
+    let first = graph_writer::multi(b"at_supply",&net,b"no_supply",b"",&empty,Some(4usize))?;
+    print_str("fn no_supply(a: &[u8], b: &[u8], src: &[u32], dst: &[u32]) -> [u8; 4] { [0u8;4] }\n");
+    print_bytes(&first);
+    Some(())
+}
+
+fn reference() -> Option<()> uses alloc {
+    let mut net = [255u64;397];
+    model(&mut net);
+    let g = [3u64,3,1,0, 0x0315,0x0e0b,0x1451, 65536,0,131073,0,2,0];
+    let root = network::predict_multi(&g,&net,false)?;
+    let nodes = network::predict_multi(&g,&net,true)?;
+    let first = [61u8,20,60];
+    let all = [0u8,14,5, 61,20,60, 18,3,34];
+    assert std::bytes::equal(&root,&first);
+    assert std::bytes::equal(&nodes,&all);
+    Some(())
+}
+
+fn rejected(net: &[u64], ty: &[u8], names: &[Vec<u8>], cap: Option<usize>) -> bool uses alloc {
+    let body = graph_writer::multi(b"predict",&net,b"teacher",&ty,&names,cap);
+    match body { Some(_) => false, None => true, }
+}
+
+fn invalid() -> Option<()> uses alloc {
+    let mut net = [255u64;397];
+    model(&mut net);
+    let names = fields()?;
+    assert rejected(&net,b"Totals",&names,Some(4097usize));
+    assert rejected(&net,b"Totals",&names,Some(0usize));
+    let mut duplicate: Vec<Vec<u8>> = vec_new();
+    assert rejected(&net,b"Totals",&duplicate,None);
+    assert rejected(&net,b"Totals()",&names,None);
+    assert rejected(&net,b"",&duplicate,Some(4usize));
+    if !vec_try_reserve(&mut duplicate,3) { return None; }
+    for i in 0usize..3 {
+        let same = std::bytes::copy(b"supply")?;
+        vec_push(&mut duplicate,same);
+    }
+    assert rejected(&net,b"Totals",&duplicate,None);
+    Some(())
+}
+
+#[test]
+fn signed_outputs_share_eight_layers_at_a_root_and_every_vertex() uses alloc {
+    assert reference() == Some(()) && invalid() == Some(());
+}

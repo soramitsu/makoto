@@ -44,7 +44,8 @@ static void drop(size_t i) {
     }
 }
 
-static void start(void) {
+// Every program leaves a record, also one that never allocates.
+__attribute__((constructor)) static void start(void) {
     if (target >= 0) return;
     const char *fail = getenv("HEAP_FAIL"), *name = getenv("HEAP_LOG");
     target = fail ? atol(fail) : 0;

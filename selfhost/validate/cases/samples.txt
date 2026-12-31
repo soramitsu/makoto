@@ -1,0 +1,506 @@
+; The shared sample programs. Each is a complete binary package, and every
+; feature of Core that the 0.1 and 0.2 profiles add occurs in one of them.
+; The comments give the source that the Core stands for.
+
+; spec fn sorted(a: Seq<u32>) -> bool {
+;     forall |i in 0..a.len(), j in i..a.len()| a[i] <= a[j] }
+; fn binary_search(data: &[u32], target: u32) -> Option<usize>
+;     requires sorted(data)
+;     ensures match result { Some(k) => k < data.len() && data[k] == target,
+;                            None => forall |i in 0..data.len()| data[i] != target }
+; { let mut lo: usize = 0; let mut hi: usize = data.len();
+;   while lo < hi invariant lo <= hi <= data.len()
+;       invariant forall |i in 0..lo| data[i] < target
+;       invariant forall |i in hi..data.len()| data[i] > target
+;       decreases hi - lo
+;   { let mid = lo + (hi - lo) / 2; let v = data[mid];
+;     if v < target { lo = mid + 1; } else if v > target { hi = mid; }
+;     else { return Some(mid); } }
+;   None }
+base search
+(package search)
+(spec main::sorted ((a (Seq u32))) bool pub sealed
+    (is (forall ((i$0 0 (len a)) (j$1 i$0 (len a))) (<= (lift (at a i$0)) (lift (at a j$1))))))
+(fn main::binary_search ((data & (Slice u32)) (target u32)) (Option usize) pub
+    (requires (main::sorted (view data)) SpecFile)
+    (ensures (match result
+        ((some (k$0 usize)) (&& (< (lift k$0) (len (view data))) (== (at (view data) (lift k$0)) target)))
+        (none (forall ((i$1 0 (len (view data)))) (!= (at (view data) i$1) target)))) SpecFile)
+    (mut lo usize) (temp t0 usize) (mut hi usize) (temp t1 bool) (temp t2 usize) (temp t3 usize)
+    (var mid usize) (temp t4 usize) (var v u32) (temp t5 bool) (temp t6 usize) (temp t7 bool)
+    (temp t8 (Option usize)) (temp t9 (Option usize))
+    (do
+        (let lo 0usize)
+        (let t0 (len data))
+        (let hi t0)
+        (while ((let t1 (< lo hi))) t1
+            ((where (chain$2 int) (lift lo) (where (chain$3 int) (lift hi) (where (chain$4 int) (len (view data))
+                (&& (<= chain$2 chain$3) (<= chain$3 chain$4)))))
+             (forall ((i$5 0 (lift lo))) (< (lift (at (view data) i$5)) (lift target)))
+             (forall ((i$6 (lift hi) (len (view data)))) (> (lift (at (view data) i$6)) (lift target))))
+            ((- (lift hi) (lift lo)))
+            (let t2 (- hi lo))
+            (let t3 (/ t2 2usize))
+            (let mid (+ lo t3))
+            (check t4 mid data)
+            (let v (load (data [t4])))
+            (let t5 (< v target))
+            (if t5
+                ((let t6 (+ mid 1usize))
+                 (store lo t6))
+                ((let t7 (> v target))
+                 (if t7
+                    ((store hi mid))
+                    ((let t8 (some mid)) (return t8))))))
+        (let t9 none)
+        (return t9)))
+(fn main::print_result ((r (Option usize))) () (uses Io)
+    (var k usize) (temp t0 u64)
+    (do
+        (switch r
+            ((some k) (let t0 (cast k u64)) (call _ print_uint (t0)))
+            (none (call _ print_str ("none"))))
+        (call _ println ())
+        (return)))
+(fn main::main () () (uses Io)
+    (var a (Array u32 6)) (var e (Array u32 0))
+    (temp t0 (Option usize)) (temp t1 (Option usize)) (temp t2 (Option usize)) (temp t3 (Option usize)) (temp t4 (Option usize))
+    (do
+        (let a (array 1u32 3u32 5u32 7u32 9u32 11u32))
+        (let e (array))
+        (call t0 main::binary_search ((& a) 7u32))
+        (call _ main::print_result (t0))
+        (call t1 main::binary_search ((& a) 4u32))
+        (call _ main::print_result (t1))
+        (call t2 main::binary_search ((& a) 1u32))
+        (call _ main::print_result (t2))
+        (call t3 main::binary_search ((& a) 11u32))
+        (call _ main::print_result (t3))
+        (call t4 main::binary_search ((& e) 4u32))
+        (call _ main::print_result (t4))
+        (return)))
+(entry main::main)
+(fn main::test_search () () test
+    (var a (Array u32 4)) (temp t0 (Option usize)) (var r (Option usize))
+    (do
+        (let a (array 2u32 4u32 6u32 8u32))
+        (call t0 main::binary_search ((& a) 6u32))
+        (let r t0)
+        (assert (== r (some 2usize)))
+        (return)))
+(example main::binary_search ((array u32 1u32 3u32 5u32) 3u32) == (some 1usize))
+(example main::binary_search ((array u32 1u32 3u32 5u32) 4u32) != (some 0usize))
+(example main::binary_search ((array u32) 4u32) == (none usize))
+end
+
+; fn transfer(from: &mut u64, to: &mut u64, amount: u64) -> bool
+;     ensures result ==> from == old(from) - amount && to == old(to) + amount
+;     ensures !result ==> from == old(from) && to == old(to)
+;     ensures result <==> old(from) >= amount && old(to) + amount <= u64::MAX
+;     ensures from + to == old(from) + old(to)
+; { if from < amount { return false; }
+;   if to > u64::MAX - amount { return false; }
+;   from = from - amount; to = to + amount; true }
+base transfer
+(package transfer)
+(fn main::transfer ((from &mut u64) (to &mut u64) (amount u64)) bool pub
+    (ensures (==> result (&& (== (lift from) (- (lift (old from)) (lift amount))) (== (lift to) (+ (lift (old to)) (lift amount))))))
+    (ensures (==> (not result) (&& (== from (old from)) (== to (old to)))))
+    (ensures (<==> result (&& (>= (lift (old from)) (lift amount)) (<= (+ (lift (old to)) (lift amount)) (lift (max u64))))))
+    (ensures (== (+ (lift from) (lift to)) (+ (lift (old from)) (lift (old to)))))
+    (temp t0 bool) (temp t1 u64) (temp t2 bool) (temp t3 u64) (temp t4 u64)
+    (do
+        (let t0 (< from amount))
+        (if t0 ((return false)) ())
+        (let t1 (- 18446744073709551615u64 amount))
+        (let t2 (> to t1))
+        (if t2 ((return false)) ())
+        (let t3 (- from amount))
+        (store from t3)
+        (let t4 (+ to amount))
+        (store to t4)
+        (return true)))
+(fn main::main () () (uses Io)
+    (mut a u64)
+    (mut b u64)
+    (mut c u64)
+    (temp t0 bool) (temp t1 bool) (temp t2 bool)
+    (do
+        (let a 100u64)
+        (let b 5u64)
+        (let c 18446744073709551614u64)
+        (call t0 main::transfer ((&mut a) (&mut b) 30u64))
+        (call _ print_bool (t0)) (call _ println ())
+        (call _ print_uint (a)) (call _ println ())
+        (call _ print_uint (b)) (call _ println ())
+        (call t1 main::transfer ((&mut a) (&mut b) 1000u64))
+        (call _ print_bool (t1)) (call _ println ())
+        (call _ print_uint (a)) (call _ println ())
+        (call _ print_uint (b)) (call _ println ())
+        (call t2 main::transfer ((&mut a) (&mut c) 10u64))
+        (call _ print_bool (t2)) (call _ println ())
+        (call _ print_uint (a)) (call _ println ())
+        (call _ print_uint (c)) (call _ println ())
+        (return)))
+(entry main::main)
+(fn main::test_conserves () () test
+    (mut x u64) (mut y u64) (temp t0 bool) (var ok bool)
+    (do
+        (let x 50u64)
+        (let y 50u64)
+        (call t0 main::transfer ((&mut x) (&mut y) 20u64))
+        (let ok t0)
+        (assert ok)
+        (assert (== (+ (lift x) (lift y)) 100))
+        (return)))
+(example main::transfer ((100u64 => 70u64) (5u64 => 35u64) 30u64) == true)
+(example main::transfer ((100u64 => 70u64) (5u64 => 35u64) 30u64) != false)
+(example main::transfer ((10u64 => 10u64) (5u64 => 5u64) 30u64) == false)
+(example main::transfer ((100u64 => 71u64) (5u64 => 35u64) 30u64) != true)
+end
+
+; One function for each operation that can fault, called in range by main.
+base faults
+(package faults)
+(fn main::add_i32 ((a i32) (b i32)) i32 pub (temp t0 i32) (do (let t0 (+ a b)) (return t0)))
+(fn main::sub_i32 ((a i32) (b i32)) i32 pub (temp t0 i32) (do (let t0 (- a b)) (return t0)))
+(fn main::mul_u8 ((a u8) (b u8)) u8 pub (temp t0 u8) (do (let t0 (* a b)) (return t0)))
+(fn main::neg_i32 ((a i32)) i32 pub (temp t0 i32) (do (let t0 (neg a)) (return t0)))
+(fn main::div_i32 ((a i32) (b i32)) i32 pub (temp t0 i32) (do (let t0 (/ a b)) (return t0)))
+(fn main::rem_i32 ((a i32) (b i32)) i32 pub (temp t0 i32) (do (let t0 (% a b)) (return t0)))
+(fn main::shl_u32 ((a u32) (k u32)) u32 pub (temp t0 u32) (do (let t0 (<< a k)) (return t0)))
+(fn main::shl_wrap_u32 ((a u32) (k u32)) u32 pub (temp t0 u32) (do (let t0 (<<% a k)) (return t0)))
+(fn main::shr_i64 ((a i64) (k u32)) i64 pub (temp t0 i64) (do (let t0 (>> a k)) (return t0)))
+(fn main::cast_i32_u8 ((a i32)) u8 pub (temp t0 u8) (do (let t0 (cast a u8)) (return t0)))
+(fn main::load_u32 ((a & (Slice u32)) (i usize)) u32 pub (temp t0 usize) (temp t1 u32)
+    (do (check t0 i a) (let t1 (load (a [t0]))) (return t1)))
+(fn main::store_u32 ((a &mut (Slice u32)) (i usize) (v u32)) () pub (temp t0 usize)
+    (do (check t0 i a) (store (a [t0]) v) (return)))
+(fn main::never () () pub (do (unreachable)))
+(fn main::main () () (uses Io)
+    (temp t0 i32) (temp t1 i64) (temp t2 i32) (temp t3 i64) (temp t4 u8) (temp t5 u64)
+    (temp t6 i32) (temp t7 i64) (temp t8 i32) (temp t9 i64) (temp t10 i32) (temp t11 i64)
+    (temp t12 u32) (temp t13 u64) (temp t14 u32) (temp t15 u64) (temp t16 u32) (temp t17 u64)
+    (temp t18 i64) (temp t19 i64) (temp t20 u8) (temp t21 u64) (mut arr (Array u32 3))
+    (temp t22 u32) (temp t23 u64) (temp t24 u32) (temp t25 u64)
+    (do
+        (call t0 main::add_i32 (3i32 4i32)) (let t1 (cast t0 i64)) (call _ print_int (t1)) (call _ println ())
+        (call t2 main::sub_i32 (1i32 4i32)) (let t3 (cast t2 i64)) (call _ print_int (t3)) (call _ println ())
+        (call t4 main::mul_u8 (15u8 17u8)) (let t5 (cast t4 u64)) (call _ print_uint (t5)) (call _ println ())
+        (call t6 main::neg_i32 (5i32)) (let t7 (cast t6 i64)) (call _ print_int (t7)) (call _ println ())
+        (call t8 main::div_i32 (-7i32 2i32)) (let t9 (cast t8 i64)) (call _ print_int (t9)) (call _ println ())
+        (call t10 main::rem_i32 (7i32 -3i32)) (let t11 (cast t10 i64)) (call _ print_int (t11)) (call _ println ())
+        (call t12 main::shl_u32 (1u32 4u32)) (let t13 (cast t12 u64)) (call _ print_uint (t13)) (call _ println ())
+        (call t14 main::shl_wrap_u32 (2147483649u32 3u32)) (let t15 (cast t14 u64)) (call _ print_uint (t15)) (call _ println ())
+        (call t16 main::shl_u32 (1u32 31u32)) (let t17 (cast t16 u64)) (call _ print_uint (t17)) (call _ println ())
+        (call t18 main::shr_i64 (-7i64 1u32)) (let t19 (cast t18 i64)) (call _ print_int (t19)) (call _ println ())
+        (call t20 main::cast_i32_u8 (200i32)) (let t21 (cast t20 u64)) (call _ print_uint (t21)) (call _ println ())
+        (let arr (array 10u32 20u32 30u32))
+        (call t22 main::load_u32 ((& arr) 1usize)) (let t23 (cast t22 u64)) (call _ print_uint (t23)) (call _ println ())
+        (call _ main::store_u32 ((&mut arr) 2usize 9u32))
+        (call t24 main::load_u32 ((& arr) 2usize)) (let t25 (cast t24 u64)) (call _ print_uint (t25)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; fn fact(n: u64) -> u64 requires n <= 20 ensures result >= 1 decreases n
+; { if n == 0 { return 1; } let r = fact(n - 1); n * r }
+base factorial
+(package factorial)
+(fn main::fact ((n u64)) u64
+    (requires (<= (lift n) 20))
+    (ensures (>= (lift result) 1))
+    (decreases (lift n))
+    (temp t0 bool) (temp t1 u64) (temp t2 u64) (var r u64) (temp t3 u64)
+    (do
+        (let t0 (== n 0u64))
+        (if t0 ((return 1u64)) ())
+        (let t1 (- n 1u64))
+        (call t2 main::fact (t1))
+        (let r t2)
+        (let t3 (* n r))
+        (return t3)))
+(fn main::main () () (uses Io)
+    (temp t0 u64) (temp t1 u64) (temp t2 u64)
+    (do
+        (call t0 main::fact (0u64)) (call _ print_uint (t0)) (call _ println ())
+        (call t1 main::fact (5u64)) (call _ print_uint (t1)) (call _ println ())
+        (call t2 main::fact (20u64)) (call _ print_uint (t2)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; Structs, arrays, options, enums, moves and write-back through loans.
+base aggregates
+(package aggregates)
+(struct main::Point copy (x i32) (y i32))
+(struct main::Buf (data (Array u8 4)) (fill u8))
+(enum main::Color Red Green Blue)
+(fn main::bump ((p &mut main::Point)) () (temp t0 i32) (temp t1 i32)
+    (do (let t0 (load (p .0))) (let t1 (+ t0 1i32)) (store (p .0) t1) (return)))
+(fn main::fill ((buf &mut (Slice u8)) (v u8)) ()
+    (mut i usize) (temp t0 usize) (temp t1 bool) (temp t2 usize) (temp t3 usize)
+    (do
+        (let i 0usize)
+        (while ((let t0 (len buf)) (let t1 (< i t0))) t1
+            ((<= (lift i) (len (view buf))))
+            ((- (len (view buf)) (lift i)))
+            (check t2 i buf)
+            (store (buf [t2]) v)
+            (let t3 (+ i 1usize))
+            (store i t3))
+        (return)))
+(fn main::code ((c main::Color)) u8
+    (do (switch c ((v 0) (return 1u8)) ((v 1) (return 2u8)) (_ (return 3u8)))))
+(fn main::or_zero ((o (Option u8))) u8 (var x u8)
+    (do (switch o ((some x) (return x)) (none (return 0u8)))))
+(fn main::main () u8 (uses Io)
+    (var p main::Point) (mut q main::Point) (mut pc main::Point)
+    (temp t0 i32) (temp t1 i32) (temp t2 i32) (temp t3 i32) (temp t4 i64) (temp t5 i64)
+    (temp t6 (Array u8 4)) (var b main::Buf) (mut b2 main::Buf) (temp t7 u8)
+    (temp t8 usize) (temp t9 u8) (temp t10 usize) (temp t11 u8) (temp t12 u64) (temp t13 u64)
+    (var z (Array u32 0)) (temp t14 usize) (temp t15 u64)
+    (temp t16 main::Color) (temp t17 u8) (temp t18 u64) (temp t19 main::Color) (temp t20 u8) (temp t21 u64)
+    (temp t22 (Option u8)) (temp t23 (Option u8)) (temp t24 u8) (temp t25 u8) (temp t26 u64) (temp t27 u64)
+    (do
+        (let p (struct main::Point 0i32 2i32))
+        (let q p)
+        (let pc p)
+        (call _ main::bump ((&mut pc)))
+        (call _ main::bump ((&mut q)))
+        (let t0 (load (q .0)))
+        (let t1 (+ t0 9i32))
+        (store (q .0) t1)
+        (let t2 (load (pc .0)))
+        (let t4 (cast t2 i64)) (call _ print_int (t4))
+        (call _ print_str (" "))
+        (let t3 (load (q .0)))
+        (let t5 (cast t3 i64)) (call _ print_int (t5))
+        (call _ println ())
+        (let t6 (repeat 0u8 4))
+        (let b (struct main::Buf t6 7u8))
+        (let b2 (move b))
+        (let t7 (load (b2 .1)))
+        (call _ main::fill ((&mut b2 .0) t7))
+        (check t8 0usize (b2 .0))
+        (let t9 (load (b2 .0 [t8])))
+        (let t12 (cast t9 u64)) (call _ print_uint (t12))
+        (call _ print_str (" "))
+        (check t10 3usize (b2 .0))
+        (let t11 (load (b2 .0 [t10])))
+        (let t13 (cast t11 u64)) (call _ print_uint (t13))
+        (call _ println ())
+        (let z (array))
+        (let t14 (len z))
+        (let t15 (cast t14 u64)) (call _ print_uint (t15))
+        (call _ println ())
+        (let t16 (variant main::Color 1))
+        (call t17 main::code (t16))
+        (let t18 (cast t17 u64)) (call _ print_uint (t18))
+        (call _ println ())
+        (let t19 (variant main::Color 2))
+        (call t20 main::code (t19))
+        (let t21 (cast t20 u64)) (call _ print_uint (t21))
+        (call _ println ())
+        (let t22 (some 5u8))
+        (call t24 main::or_zero (t22))
+        (let t26 (cast t24 u64)) (call _ print_uint (t26))
+        (call _ print_str (" "))
+        (let t23 none)
+        (call t25 main::or_zero (t23))
+        (let t27 (cast t25 u64)) (call _ print_uint (t27))
+        (call _ println ())
+        (call _ print_int (-42i64))
+        (call _ print_str ("\ta\"b\\\x00\xff"))
+        (call _ println ())
+        (return 200u8)))
+(entry main::main)
+end
+
+; One operation at one type.
+base operation
+(package operation)
+(fn main::op ({PARAMS}) {R} (temp t0 {R}) (do (let t0 {OP}) (return t0)))
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+
+; enum Shape { Empty, Byte(u8), Pair(u8, u8) }
+; fn first(s: &Shape) -> u8 {
+;     match s { Shape::Byte(v) => *v, Shape::Pair(a, _) => *a, _ => 0 } }
+; fn arity(s: Shape) -> u8 { match s { Shape::Empty => 0, Shape::Byte(_) => 1,
+;     Shape::Pair(a, _) => { let _ = a; 2 } } }
+base tagged_union
+(package tagged_union)
+(enum main::Shape Empty (Byte u8) (Pair u8 u8))
+(fn main::first ((s & main::Shape)) u8 (temp t0 u32) (temp t1 u8) (temp t2 u8)
+    (do
+        (let t0 (tag s))
+        (switch t0
+            (1 (variant-check s 1) (let t1 (load (s ?1 .0))) (return t1))
+            (2 (variant-check s 2) (let t2 (load (s ?2 .0))) (return t2))
+            (_ (return 0u8)))))
+(fn main::arity ((s main::Shape)) u8 (var a u8)
+    (do (switch s ((v 0) (return 0u8)) ((bind 1 _) (return 1u8)) ((bind 2 a _) (return 2u8)))))
+(fn main::main () () (uses Io)
+    (temp t0 main::Shape) (temp t1 main::Shape) (temp t2 main::Shape)
+    (temp t3 u8) (temp t4 u64) (temp t5 u8) (temp t6 u64) (temp t7 u8) (temp t8 u64) (temp t9 u8) (temp t10 u64)
+    (do
+        (let t0 (variant main::Shape 0))
+        (let t1 (variant main::Shape 1 7u8))
+        (let t2 (variant main::Shape 2 5u8 9u8))
+        (call t3 main::first ((& t0))) (let t4 (cast t3 u64)) (call _ print_uint (t4)) (call _ println ())
+        (call t5 main::first ((& t1))) (let t6 (cast t5 u64)) (call _ print_uint (t6)) (call _ println ())
+        (call t7 main::first ((& t2))) (let t8 (cast t7 u64)) (call _ print_uint (t8)) (call _ println ())
+        (call t9 main::arity (t2)) (let t10 (cast t9 u64)) (call _ print_uint (t10)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; fn build(n: u8) -> Vec<u8> uses alloc { let mut v = vec_new();
+;     if vec_try_reserve(&mut v, 2) { vec_push(&mut v, n); vec_push(&mut v, 0); } v }
+; fn main() uses io, alloc { let v = build(4); print v.len();
+;     if 0 < v.len() { print v[0]; }
+;     match box_try_new(9u8) { None => print_str("none"), Some(b) => print *b } }
+base owned_values
+(package owned_values)
+(fn main::build ((n u8)) (Vec u8) (uses Alloc)
+    (mut v (Vec u8)) (temp t0 (Vec u8)) (temp t1 bool)
+    (do
+        (call t0 @builtin::vec_new<u8> ())
+        (let v (move t0))
+        (call t1 @builtin::vec_try_reserve<u8> ((&mut v) 2usize))
+        (if t1
+            ((call _ @builtin::vec_push<u8> ((&mut v) n))
+             (call _ @builtin::vec_push<u8> ((&mut v) 0u8)))
+            ())
+        (return (move v))))
+(fn main::main () ()
+    (uses Io Alloc)
+    (temp t0 (Vec u8)) (temp t1 usize) (temp t2 bool) (temp t3 usize) (temp t4 u8) (temp t5 (Option (Box u8)))
+    (var b (Box u8)) (temp t6 u8) (temp t7 u64) (temp t8 u64) (temp t9 u64)
+    (do
+        (call t0 main::build (4u8))
+        (let t1 (len t0))
+        (let t7 (cast t1 u64)) (call _ print_uint (t7)) (call _ println ())
+        (let t2 (< 0usize t1))
+        (if t2
+            ((check t3 0usize t0)
+             (let t4 (load (t0 [t3])))
+             (let t8 (cast t4 u64)) (call _ print_uint (t8)) (call _ println ()))
+            ())
+        (drop t0)
+        (call t5 @builtin::box_try_new<u8> (9u8))
+        (switch (move t5)
+            (none (call _ print_str ("none")) (call _ println ()))
+            ((bind 1 b) (let t6 (unbox (move b))) (let t9 (cast t6 u64)) (call _ print_uint (t9)) (call _ println ())))
+        (return)))
+(fn @builtin::box_try_new<u8> ((value u8)) (Option (Box u8)) pub (uses Alloc) (op Heap BoxTryNew))
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (value u8)) () pub (op Heap VecPush))
+(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (additional usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(entry main::main)
+end
+
+; fn double(x: u8) -> u8 { x.wrapping_add(x) }
+; fn bump(c: &mut u32) { *c = c.wrapping_add(1); }
+; fn main() uses io, alloc, thread {
+;     match spawn double(21) { None => print_str("no task"), Some(t) => print task_join(t) }
+;     let m = mutex_new(0u32); with_lock(&m, bump); with_lock(&m, bump);
+;     print mutex_into_inner(m);
+;     let a = atomic_new(5u32); atomic_fetch_add_wrap(&a, 3); print atomic_into_inner(a); }
+base threads
+(package threads)
+(fn main::double ((x u8)) u8 (temp t0 u8) (do (let t0 (+% x x)) (return t0)))
+(fn main::bump ((c &mut u32)) () (temp t0 u32) (temp t1 u32)
+    (do (let t0 (load c)) (let t1 (+% t0 1u32)) (store c t1) (return)))
+(fn main::main () ()
+    (uses Io Alloc Thread)
+    (temp t0 (Option (Task u8))) (var t (Task u8)) (temp t1 u8) (temp t2 (Mutex u32)) (temp t3 u32) (temp t4 (Atomic u32))
+    (temp t5 u32) (temp t6 u32) (temp t7 u64) (temp t8 u64) (temp t9 u64)
+    (do
+        (spawn t0 main::double 21u8)
+        (switch (move t0)
+            (none (call _ print_str ("no task")) (call _ println ()))
+            ((bind 1 t) (call t1 @builtin::task_join<u8> ((move t))) (let t7 (cast t1 u64)) (call _ print_uint (t7)) (call _ println ())))
+        (call t2 @builtin::mutex_new<u32> (0u32))
+        (lock _ t2 main::bump)
+        (lock _ t2 main::bump)
+        (call t3 @builtin::mutex_into_inner<u32> ((move t2)))
+        (let t8 (cast t3 u64)) (call _ print_uint (t8)) (call _ println ())
+        (call t4 @builtin::atomic_new<u32> (5u32))
+        (call t5 @builtin::atomic_fetch_add_wrap<u32> ((& t4) 3u32))
+        (call t6 @builtin::atomic_into_inner<u32> ((move t4)))
+        (let t9 (cast t6 u64)) (call _ print_uint (t9)) (call _ println ())
+        (return)))
+(fn @builtin::atomic_fetch_add_wrap<u32> ((a & (Atomic u32)) (value u32)) u32 pub (uses Thread) (op Sync AtomicFetchAddWrap))
+(fn @builtin::atomic_into_inner<u32> ((a (Atomic u32))) u32 pub (op Sync AtomicIntoInner))
+(fn @builtin::atomic_new<u32> ((value u32)) (Atomic u32) pub (op Sync AtomicNew))
+(fn @builtin::mutex_into_inner<u32> ((m (Mutex u32))) u32 pub (op Sync MutexIntoInner))
+(fn @builtin::mutex_new<u32> ((value u32)) (Mutex u32) pub (op Sync MutexNew))
+(fn @builtin::task_join<u8> ((t (Task u8))) u8 pub (uses Thread) (op Sync TaskJoin))
+(entry main::main)
+end
+
+; fn read(s: &Shared<u8>) -> u8 { **s }
+; fn main() uses io, alloc { match shared_try_new(5u8) { None => print_str("none"),
+;     Some(s) => { let c = shared_clone(&s); print read(&c); } } }
+base shared_value
+(package shared_value)
+(fn main::read ((s & (Shared u8))) u8 (temp t0 u8) (do (let t0 (load (s *))) (return t0)))
+(fn main::main () ()
+    (uses Io Alloc)
+    (temp t0 (Option (Shared u8))) (var s (Shared u8)) (temp t1 (Shared u8)) (temp t2 u8) (temp t3 u64)
+    (do
+        (call t0 @builtin::shared_try_new<u8> (5u8))
+        (switch (move t0)
+            (none (call _ print_str ("none")) (call _ println ()))
+            ((bind 1 s)
+                (call t1 @builtin::shared_clone<u8> ((& s)))
+                (call t2 main::read ((& t1)))
+                (let t3 (cast t2 u64)) (call _ print_uint (t3)) (call _ println ())
+                (drop t1)
+                (drop s)))
+        (return)))
+(fn @builtin::shared_clone<u8> ((s & (Shared u8))) (Shared u8) pub (op Heap SharedClone))
+(fn @builtin::shared_try_new<u8> ((value u8)) (Option (Shared u8)) pub (uses Alloc) (op Heap SharedTryNew))
+(entry main::main)
+end
+
+; const K: [u8; 2] = [5, 6];
+; partial fn nonzero_prefix(a: &[u8]) -> usize { let mut i: usize = 0;
+;     while true { if i >= a.len() { break; } if a[i] == 0 { break; } i = i + 1; continue; } i }
+; partial fn main() uses io { let a = [3u8, 1, 0, 2];
+;     print nonzero_prefix(&a[1..4]); print nonzero_prefix(&K); }
+base loop_exits
+(package loop_exits)
+(const main::K (Array u8 2) (array u8 5u8 6u8))
+(fn main::nonzero_prefix ((a & (Slice u8))) usize partial
+    (mut i usize) (temp t0 usize) (temp t1 bool) (temp t2 usize) (temp t3 u8) (temp t4 bool) (temp t5 usize)
+    (do
+        (let i 0usize)
+        (while () true () ()
+            (let t0 (len a))
+            (let t1 (>= i t0))
+            (if t1 ((break 0)) ())
+            (check t2 i a)
+            (let t3 (load (a [t2])))
+            (let t4 (== t3 0u8))
+            (if t4 ((break 0)) ())
+            (let t5 (+ i 1usize))
+            (store i t5)
+            (continue 0))
+        (return i)))
+(fn main::main () () partial
+    (uses Io)
+    (var a (Array u8 4)) (temp t0 usize) (temp t1 usize) (temp t2 usize) (temp t3 usize) (temp t4 u64) (temp t5 u64)
+    (do
+        (let a (array 3u8 1u8 0u8 2u8))
+        (range-check a 1usize 4usize t0 t1)
+        (call t2 main::nonzero_prefix ((& a [t0..t1])))
+        (let t4 (cast t2 u64)) (call _ print_uint (t4)) (call _ println ())
+        (call t3 main::nonzero_prefix ((&const main::K)))
+        (let t5 (cast t3 u64)) (call _ print_uint (t5)) (call _ println ())
+        (return)))
+(entry main::main)
+end

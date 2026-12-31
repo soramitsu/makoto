@@ -64,6 +64,17 @@ case $name in
                     grep -Fq 'std::file_snapshot::read(' "$tmp/$extra.mkt"
                     sed "s/std::file_snapshot::read(/$module::read(/g" "$tmp/$extra.mkt" >"$tmp/pkg/src/$extra.mkt"
                 fi ;;
+            image)
+                # The embedded library predates the sorted address lookup.
+                for ext in mkt spec.mkt; do
+                    cp "$root/std/word_search.$ext" "$tmp/pkg/src/word_search.$ext"
+                done
+                mv "$tmp/pkg/src/main.mkt" "$tmp/main.mkt"
+                grep -Fq 'std::word_search::find_sorted64(' "$tmp/main.mkt"
+                {
+                    echo 'mod word_search;'
+                    sed 's/std::word_search::/word_search::/g' "$tmp/main.mkt"
+                } >"$tmp/pkg/src/main.mkt" ;;
         esac
         "$tools/makoto-package" lock "$tmp/pkg" >"$tmp/lock"
         "$tools/makoto-package" locked "$tmp/pkg" "$tmp/lock" >"$tmp/input" ;;

@@ -66,32 +66,38 @@ fn complain(a: &[u8], b: &[u8]) uses io {
 
 fn complain_of(o: &Options) uses io { complain(&o.message,b""); }
 
-fn command() -> Option<Command> uses alloc, env, fs, io {
-    let mode = path_argument(1)?;
-    let mut c = Command { test: is(&mode,b"test"), json: false, steps: false, file: path_argument(2)?, coverage: vec_new(),
-        sources: vec_new(), options: int_options::options() };
-    if !c.test && !is(&mode,b"run") { return None; }
+fn blank() -> Command uses alloc {
+    Command { test: false, json: false, steps: false, file: vec_new(), coverage: vec_new(), sources: vec_new(), options: int_options::options() }
+}
+
+// Read the command line. False after a message or for a wrong form.
+fn read_command(c: &mut Command) -> bool uses alloc, env, fs, io {
+    let mode = match path_argument(1) { Some(s) => s, None => { return false; }, };
+    c.test = is(&mode,b"test");
+    if !c.test && !is(&mode,b"run") { return false; }
+    let file = match path_argument(2) { Some(s) => s, None => { return false; }, };
+    put(&mut c.file,&file);
     let mut i = 3usize;
     while true {
         let mut tail = [0u8;1];
         if os_arg(i,&mut tail) == -2 { break; }
-        let flag = path_argument(i)?;
+        let flag = match path_argument(i) { Some(s) => s, None => { return false; }, };
         i += 1;
         if is(&flag,b"--steps") && !c.test { c.steps = true; continue; }
         let mut value: Vec<u8> = vec_new();
-        if os_arg(i,&mut tail) != -2 { let given = path_argument(i)?; put(&mut value,&given); }
+        if os_arg(i,&mut tail) != -2 { let given = match path_argument(i) { Some(s) => s, None => { return false; }, }; put(&mut value,&given); }
         let how = int_options::accept(&mut c.options,&flag,&value);
-        if how == int_options::REFUSED { complain_of(&c.options); return None; }
+        if how == int_options::REFUSED { complain_of(&c.options); return false; }
         i += 1;
         if how == int_options::ACCEPTED { continue; }
-        if value.len() == 0 { complain(b"a value is missing after ",&flag); return None; }
+        if value.len() == 0 { complain(b"a value is missing after ",&flag); return false; }
         if is(&flag,b"--message-format") && is(&value,b"json") { c.json = true; }
         else if is(&flag,b"--message-format") && is(&value,b"human") { c.json = false; }
         else if is(&flag,b"--sources") { put(&mut c.sources,&value); put(&mut c.sources,b"\0"); }
         else if is(&flag,b"--coverage-report") && c.test && c.coverage.len() == 0 { put(&mut c.coverage,&value); }
-        else { complain(b"unknown option ",&flag); return None; }
+        else { complain(b"unknown option ",&flag); return false; }
     }
-    Some(c)
+    true
 }
 
 fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
@@ -374,8 +380,6 @@ fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -
     let mut at = 0usize;
     let mut texts: Vec<u8> = vec_new();
     let mut k = 0usize;
-    while k < constants.bad.len()+constants.undecided.len() { k += 3; }
-    k = 0;
     while k < constants.bad.len() {
         let end = constants.bad[k+2] as usize;
         error(&mut r,&p,&s,&int_show::INTERPRETER,constants.bad[k+1],&constants.text[at..end]);
@@ -406,15 +410,8 @@ fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -
     0
 }
 
-fn main() -> u8 uses alloc, env, fs, io {
-    let c = match command() {
-        Some(c) => c,
-        None => { complain(b"usage: core-run run|test FILE [options]",b""); return USAGE; },
-    };
-    let p = match load(&c.file) {
-        Some(p) => p,
-        None => { complain(b"not a Core program: ",&c.file); return USAGE; },
-    };
+fn work(c: &Command) -> Option<u8> uses alloc, fs, io {
+    let p = load(&c.file)?;
     let s = load_sources(&p,&c.sources);
     let mut r = int_report::report(c.json,!c.test);
     show_options(&mut r,&c.options);
@@ -422,5 +419,12 @@ fn main() -> u8 uses alloc, env, fs, io {
     int_options::apply(&c.options,&mut x);
     let status = if c.test { test(&mut x,&p,&s,&mut r,&c.coverage) } else { run(&mut x,&p,&s,&mut r,c.steps) };
     int_report::flush(&mut r);
+    Some(status)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut c = blank();
+    if !read_command(&mut c) { complain(b"usage: core-run run|test FILE [options]",b""); return USAGE; }
+    let status = match work(&c) { Some(status) => status, None => { complain(b"not a Core program: ",&c.file); return USAGE; }, };
     status
 }

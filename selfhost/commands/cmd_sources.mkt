@@ -1,0 +1,618 @@
+// The commands that choose, acquire and pack exact sources:
+//   registry digest | diff
+//   fetch
+//   bundle export
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use std::byte_index::compare;
+
+pub const SUCCESS: i32 = 0;
+pub const FAILURE: i32 = 1;
+pub const USAGE: i32 = 2;
+const SOURCE: [u8; 5] = b"K0003";
+
+// What the arguments of fetch and update selected. A file kind is 0 for
+// none, CATALOG or INDEX.
+const CATALOG: usize = 1;
+const INDEX: usize = 2;
+
+pub struct Request {
+    pub file: usize, pub path: Vec<u8>,
+    // {expected?, previous?, root?, version?, apply?, cert_dir?, pins, packages}
+    pub d: Doc, pub at: usize,
+    pub online: bool, pub preview: bool
+}
+
+fn has(d: &Doc, table: usize, name: &[u8]) -> bool { find(&d,table,&name) != NONE }
+
+fn member(d: &Doc, table: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let n = find(&d,table,&name);
+    if n == NONE { return cert_text::copy(b""); }
+    text(&d,n)
+}
+
+fn is(words: &[u8], other: &[u8]) -> bool { compare(&words,&other) == 0 }
+
+// The argument after a flag, unless it is missing, empty or another flag.
+fn value(args: &cert_text::List, i: usize) -> Vec<u8> uses alloc {
+    if i+1 >= cert_text::entries(&args) { return cert_text::copy(b""); }
+    let words = cert_text::entry(&args,i+1);
+    if words.len() > 0 && words[0] == 45 { return cert_text::copy(b""); }
+    words
+}
+
+fn equals(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < s.len() && s[i] != 61 decreases s.len()-i { i += 1; }
+    i
+}
+
+// Record one `--pin NAME=VERSION`. The reason when it is refused.
+fn pin(q: &mut Request, words: &[u8]) -> Vec<u8> uses alloc {
+    let split = equals(&words);
+    if split >= words.len() { return cert_text::copy(b"--pin requires NAME=VERSION"); }
+    let name = cert_text::copy(&words[0..split]);
+    let version = cert_text::copy(&words[split+1..words.len()]);
+    if !cert_names::is_package_name(&name) || !cert_names::is_version(&version) {
+        return cert_text::copy(b"--pin requires a package name and an exact MAJOR.MINOR.PATCH version");
+    }
+    let pins = find(&q.d,q.at,b"pins");
+    let known = find(&q.d,pins,&name);
+    if known == NONE { cert_value::put_text(&mut q.d,pins,&name,&version); return cert_text::copy(b""); }
+    if cert_value::text_is(&q.d,known,&version) { return cert_text::copy(b""); }
+    fill(b"conflicting --pin versions for {}",&name,b"",b"")
+}
+
+// What an option of these commands takes, as `name|command|missing`. Each
+// may be given once. The first name is the member that holds it.
+const OPTIONS: [u8; 386] = b"--previous-index previous * --previous-index takes the snapshot recorded in the existing lock\n--expect-index expected * --expect-index requires a sha256 digest\n--version version fetch --version takes a root version range\n--root root fetch --root takes a package name\n--apply apply update --apply takes the reviewed proposal digest\n--cert-dir cert_dir update --cert-dir takes a directory";
+
+// The parts of an option's row: 1 the member, 2 the command, 3 the message.
+fn part(row: &[u8], which: usize) -> Vec<u8> uses alloc {
+    let mut start = 0usize;
+    let mut n = 0usize;
+    while n < which decreases which-n {
+        while start < row.len() && row[start] != 32 decreases row.len()-start { start += 1; }
+        if start < row.len() { start += 1; }
+        n += 1;
+    }
+    let mut end = start;
+    if which == 3 { end = row.len(); }
+    while end < row.len() && row[end] != 32 decreases row.len()-end { end += 1; }
+    cert_text::copy(&row[start..end])
+}
+
+// Apply one option that takes a value. Nothing when it was accepted, or the
+// reason to refuse it.
+fn option(q: &mut Request, command: &[u8], arg: &[u8], words: &[u8]) -> Vec<u8> uses alloc {
+    let unexpected = fill(b"unexpected argument `{}` for `{}`",&arg,&command,b"");
+    let mut i = 0usize;
+    while i < 6 decreases 6-i {
+        let row = cert_text::line(&OPTIONS,i);
+        i += 1;
+        let flag = part(&row,0);
+        if !is(&flag,&arg) { continue; }
+        let name = part(&row,1);
+        let only = part(&row,2);
+        if !is(&only,b"*") && !is(&only,&command) { return unexpected; }
+        if has(&q.d,q.at,&name) { return unexpected; }
+        let bad = words.len() == 0 || (is(&name,b"expected") && !cert_digest::is_digest(&words));
+        if bad { return part(&row,3); }
+        cert_value::put_text(&mut q.d,q.at,&name,&words);
+        return cert_text::copy(b"");
+    }
+    unexpected
+}
+
+fn empty_request() -> Request uses alloc {
+    let mut d = cert_value::new();
+    let at = cert_value::table(&mut d);
+    cert_value::put_table(&mut d,at,b"pins");
+    cert_value::put_table(&mut d,at,b"packages");
+    Request { file: 0, path: vec_new(), d: d, at: at, online: false, preview: false }
+}
+
+// Read the arguments of fetch or update. Nothing, or the usage message.
+fn arguments(q: &mut Request, command: &[u8], args: &cert_text::List) -> Vec<u8> uses alloc {
+    let update = is(&command,b"update");
+    let count = cert_text::entries(&args);
+    let mut catalog: Vec<u8> = vec_new();
+    let mut index: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        if is(&arg,b"--online") && !q.online { q.online = true; i += 1; continue; }
+        if is(&arg,b"--preview") && update && !q.preview { q.preview = true; i += 1; continue; }
+        if update && (arg.len() == 0 || arg[0] != 45) {
+            let packages = find(&q.d,q.at,b"packages");
+            if find(&q.d,packages,&arg) != NONE { return fill(b"`{}` is named twice; name each package to update once",&arg,b"",b""); }
+            cert_value::put_text(&mut q.d,packages,&arg,b"");
+            i += 1;
+            continue;
+        }
+        let words = value(&args,i);
+        let mut why: Vec<u8> = vec_new();
+        if is(&arg,b"--catalog") && catalog.len() == 0 {
+            if words.len() == 0 { put(&mut why,b"--catalog takes a file"); }
+            put(&mut catalog,&words);
+        } else if is(&arg,b"--index") && index.len() == 0 {
+            if words.len() == 0 { put(&mut why,b"--index takes a file"); }
+            put(&mut index,&words);
+        } else if is(&arg,b"--pin") {
+            let said = pin(&mut q,&words);
+            put(&mut why,&said);
+        } else {
+            let said = option(&mut q,&command,&arg,&words);
+            put(&mut why,&said);
+        }
+        if why.len() > 0 { return why; }
+        i += 2;
+    }
+    if catalog.len() > 0 && index.len() > 0 { return cert_text::copy(b"choose one of --catalog and --index"); }
+    let pins = find(&q.d,q.at,b"pins");
+    let named = has(&q.d,q.at,b"expected") || has(&q.d,q.at,b"previous") || has(&q.d,q.at,b"version") || cert_value::size(&q.d,pins) > 0;
+    if index.len() == 0 && named { return cert_text::copy(b"--expect-index, --previous-index, --version and --pin require --index"); }
+    if index.len() > 0 { q.file = INDEX; put(&mut q.path,&index); }
+    else if catalog.len() > 0 { q.file = CATALOG; put(&mut q.path,&catalog); }
+    let packages = find(&q.d,q.at,b"packages");
+    src_strict::sort_names(&mut q.d,pins);
+    src_strict::sort_names(&mut q.d,packages);
+    nothing()
+}
+
+fn nothing() -> Vec<u8> uses alloc { cert_text::copy(b"") }
+
+// Read an index, which must be the reviewed one when a digest is given.
+fn read_index(path: &[u8], expected: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let index = src_index::read(&path,&mut m,&mut problem);
+    if index == NONE { return NONE; }
+    let digest = member(&m,index,b"digest");
+    if expected.len() == 0 || is(&expected,&digest) { return index; }
+    let words = fill(b"registry index digest differs: expected {}, found {}",&expected,&digest,b"");
+    put(&mut problem,&words);
+    NONE
+}
+
+fn same_registry(m: &Doc, index: usize, d: &Doc, selection: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let held = member(&d,selection,b"name");
+    let given = member(&m,index,b"registry");
+    if is(&held,&given) { return true; }
+    let words = fill(b"the source lock selects registry `{}`, supplied index is `{}`",&held,&given,b"");
+    put(&mut problem,&words);
+    false
+}
+
+// Compare two indexes and report how they differ. An extension is reported
+// only on request. NONE with the reason, 1 for an extension, 0 otherwise.
+fn compare_indexes(r: &Reporter, a: &Doc, before: usize, b: &Doc, now: usize, always: bool, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let mut d = cert_value::new();
+    let report = cert_value::table(&mut d);
+    let changes = src_index::diff(&a,before,&b,now,&mut d,&mut problem);
+    if changes == NONE { return NONE; }
+    let mut extends = true;
+    let mut c = first(&d,changes);
+    while c != NONE {
+        if src_index::rewrites(&d,c) { extends = false; }
+        c = next(&d,c);
+    }
+    let verdict = if extends { 1usize } else { 0usize };
+    if extends && !always { return verdict; }
+    let was = member(&a,before,b"digest");
+    let is_now = member(&b,now,b"digest");
+    if !r.json {
+        c = first(&d,changes);
+        while c != NONE {
+            let mut line: Vec<u8> = vec_new();
+            src_index::put_change(&mut line,&d,c);
+            cert_text::byte(&mut line,10);
+            cmd_report::text(&r,&line);
+            c = next(&d,c);
+        }
+        let mut words = cert_text::copy(b"rewrites");
+        if extends { words = cert_text::copy(b"extends"); }
+        let line = fill(b"{} {} {}\n",&is_now,&words,&was);
+        cmd_report::text(&r,&line);
+        return verdict;
+    }
+    let registry = member(&a,before,b"registry");
+    cert_value::put_text(&mut d,report,b"registry",&registry);
+    cert_value::put_text(&mut d,report,b"old",&was);
+    cert_value::put_text(&mut d,report,b"new",&is_now);
+    cert_value::put_flag(&mut d,report,b"extends",extends);
+    cert_value::member(&mut d,report,b"changes",changes);
+    cmd_report::record(&r,b"registry-diff",&mut d,report);
+    verdict
+}
+
+fn registry(r: &mut Reporter, args: &cert_text::List) -> i32 uses alloc,env,fs,io {
+    let count = cert_text::entries(&args);
+    let mut op: Vec<u8> = vec_new();
+    if count > 0 { let words = cert_text::entry(&args,0); put(&mut op,&words); }
+    let mut problem: Vec<u8> = vec_new();
+    if count == 2 && is(&op,b"digest") {
+        let path = cert_text::entry(&args,1);
+        let mut m = cert_value::new();
+        let index = src_index::read(&path,&mut m,&mut problem);
+        if index == NONE { cmd_report::refuse(&mut r,&SOURCE,&problem); return FAILURE; }
+        let digest = member(&m,index,b"digest");
+        if !r.json { let line = fill(b"{}\n",&digest,b"",b""); cmd_report::text(&r,&line); return SUCCESS; }
+        let name = member(&m,index,b"registry");
+        let mut d = cert_value::new();
+        let t = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,t,b"registry",&name);
+        cert_value::put_text(&mut d,t,b"index_digest",&digest);
+        cmd_report::record(&r,b"registry-index",&mut d,t);
+        return SUCCESS;
+    }
+    if count == 3 && is(&op,b"diff") {
+        let left = cert_text::entry(&args,1);
+        let right = cert_text::entry(&args,2);
+        let mut a = cert_value::new();
+        let mut b = cert_value::new();
+        let before = src_index::read(&left,&mut a,&mut problem);
+        if before == NONE { cmd_report::refuse(&mut r,&SOURCE,&problem); return FAILURE; }
+        let now = src_index::read(&right,&mut b,&mut problem);
+        if now == NONE { cmd_report::refuse(&mut r,&SOURCE,&problem); return FAILURE; }
+        let verdict = compare_indexes(&r,&a,before,&b,now,true,&mut problem);
+        if verdict == NONE { cmd_report::refuse(&mut r,&SOURCE,&problem); return FAILURE; }
+        if verdict == 1 { return SUCCESS; }
+        return FAILURE;
+    }
+    cmd_help::usage(b"use registry digest <index.toml> or registry diff <old> <new>");
+    USAGE
+}
+
+// How much of the registry's history a check of an existing lock covered.
+fn coverage(q: &Request, d: &Doc, lock: usize, out: &mut Doc, table: usize) uses alloc {
+    let records = cert_value::size(&d,find(&d,lock,b"packages"));
+    cert_value::put_integer(&mut out,table,b"locked_records",records as i64);
+    cert_value::put_flag(&mut out,table,b"full_history",has(&q.d,q.at,b"previous"));
+}
+
+fn show_coverage(r: &Reporter, q: &Request, d: &Doc, lock: usize) uses alloc,io {
+    let mut out = cert_value::new();
+    let t = cert_value::table(&mut out);
+    coverage(&q,&d,lock,&mut out,t);
+    if r.json { cmd_report::record(&r,b"registry-coverage",&mut out,t); return; }
+    let mut line = cert_text::copy(b"Checked ");
+    cert_text::signed(&mut line,cert_value::value(&out,find(&out,t,b"locked_records")));
+    put(&mut line,b" locked records. ");
+    if has(&q.d,q.at,b"previous") { put(&mut line,b"The full history was checked against the previous index.\n"); }
+    else { put(&mut line,b"The history of unselected versions was not checked.\n"); }
+    cmd_report::text(&r,&line);
+}
+
+// Check a lock against the snapshot that it was resolved with, and the new
+// index as its extension.
+fn continues(r: &Reporter, q: &Request, m: &Doc, index: usize, d: &Doc, lock: usize, selection: usize, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let previous = member(&q.d,q.at,b"previous");
+    let mut p = cert_value::new();
+    let prior = src_index::read(&previous,&mut p,&mut problem);
+    if prior == NONE { return false; }
+    let held = member(&d,selection,b"index_digest");
+    let found = member(&p,prior,b"digest");
+    if !is(&held,&found) {
+        let words = fill(b"{} is not the snapshot this lock was resolved against: expected {}, found {}",&previous,&held,&found);
+        put(&mut problem,&words);
+        return false;
+    }
+    let named = same_registry(&p,prior,&d,selection,&mut problem);
+    if !named { return false; }
+    let verdict = compare_indexes(&r,&p,prior,&m,index,false,&mut problem);
+    if verdict == NONE { return false; }
+    if verdict == 0 {
+        let now = member(&m,index,b"digest");
+        let words = fill(b"registry index {} rewrites the previous snapshot {}",&now,&found,b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    // An extension keeps every earlier pin, so the old snapshot vouches for
+    // both sides.
+    let good = src_index::check_lock(&p,prior,&d,lock,&mut problem);
+    show_coverage(&r,&q,&d,lock);
+    good
+}
+
+// Read what the request names: {name: pin} of a catalog, or an index that
+// fits the existing lock. NONE with the reason.
+fn snapshot(r: &Reporter, q: &Request, d: &Doc, lock: usize, m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io {
+    let mut selection = NONE;
+    if lock != NONE { selection = find(&d,lock,b"registry"); }
+    if q.file == CATALOG {
+        if selection != NONE { put(&mut problem,b"this registry root requires --index for changes to its selection"); return NONE; }
+        return src_catalog::read(&q.path,&mut m,&mut problem);
+    }
+    let expected = member(&q.d,q.at,b"expected");
+    let index = read_index(&q.path,&expected,&mut m,&mut problem);
+    if index == NONE { return NONE; }
+    if lock == NONE {
+        if has(&q.d,q.at,b"previous") {
+            let words = fill(b"--previous-index requires an existing registry {}",&src_lock::FILE,b"",b"");
+            put(&mut problem,&words);
+            return NONE;
+        }
+        if expected.len() > 0 { return index; }
+        put(&mut problem,b"supply --expect-index with the digest of the reviewed registry index");
+        return NONE;
+    }
+    if selection == NONE {
+        put(&mut problem,b"this exact-pin root has no registry selection; fetch the registry root into a separate directory");
+        return NONE;
+    }
+    if has(&q.d,q.at,b"previous") {
+        let good = continues(&r,&q,&m,index,&d,lock,selection,&mut problem);
+        if !good { return NONE; }
+    } else {
+        let named = same_registry(&m,index,&d,selection,&mut problem);
+        if !named { return NONE; }
+        let good = src_index::check_lock(&m,index,&d,lock,&mut problem);
+        show_coverage(&r,&q,&d,lock);
+        if !good { return NONE; }
+    }
+    let held = member(&d,selection,b"index_digest");
+    let found = member(&m,index,b"digest");
+    if expected.len() > 0 || is(&held,&found) { return index; }
+    let head = fill(b"registry index digest differs from {}: ",&src_lock::FILE,b"",b"");
+    let tail = fill(b"expected {}, found {}; supply --expect-index after review",&held,&found,b"");
+    put(&mut problem,&head);
+    put(&mut problem,&tail);
+    NONE
+}
+
+// Get every object of a lock into the store.
+fn replay(q: &Request, d: &Doc, lock: usize, store: &[u8], folder: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let mut p = first(&d,find(&d,lock,b"packages"));
+    while p != NONE && problem.len() == 0 {
+        let name = key(&d,p);
+        let pin = src_lock::pin(&d,p);
+        let mut local: Vec<u8> = vec_new();
+        if folder.len() > 0 { let place = src_object::below(&folder,&name); put(&mut local,&place); }
+        let _object = src_git::fetch(&store,&name,&pin,&local,q.online,&mut problem);
+        p = next(&d,p);
+    }
+}
+
+fn plain(out: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if out.len() > 0 { return; }
+    let words = fill(&template,&a,&b,&c);
+    put(&mut out,&words);
+}
+
+// Whether the existing lock may be replayed for these arguments.
+fn may_replay(q: &Request, d: &Doc, lock: usize, m: &Doc, at: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let root = src_lock::root(&d,lock);
+    let asked = member(&q.d,q.at,b"root");
+    if has(&q.d,q.at,b"root") && !is(&asked,&root) {
+        plain(&mut problem,b"{} selects root `{}`",&src_lock::FILE,&root,b"");
+        return false;
+    }
+    if has(&q.d,q.at,b"version") {
+        let range = member(&q.d,q.at,b"version");
+        let selection = find(&d,lock,b"registry");
+        let mut same = false;
+        if selection != NONE { let held = member(&d,selection,b"root_requirement"); same = is(&held,&range); }
+        if !same { plain(&mut problem,b"root version requirement differs from {}",&src_lock::FILE,b"",b""); return false; }
+    }
+    if q.file == CATALOG {
+        let mut p = first(&d,find(&d,lock,b"packages"));
+        while p != NONE {
+            let name = key(&d,p);
+            let offered = find(&m,at,&name);
+            if offered != NONE && !src_index::same_pin(&d,p,&m,offered) {
+                plain(&mut problem,b"catalog pin for `{}` differs from {}; preview the change with `kamotsu update {} --preview`",&name,&src_lock::FILE,&name);
+                return false;
+            }
+            p = next(&d,p);
+        }
+    }
+    if q.file == INDEX { return src_control::replays(&d,lock,&q.d,find(&q.d,q.at,b"pins"),&mut problem); }
+    true
+}
+
+// The reason not to use a directory's own manifest as the root, or nothing.
+fn editable_refusal(control: &[u8], q: &Request, held: bool) -> Vec<u8> uses alloc {
+    let manifest = src_object::below(&control,b"Kamotsu.toml");
+    if has(&q.d,q.at,b"root") || has(&q.d,q.at,b"version") {
+        return fill(b"{} selects the editable root; omit --root and --version",&manifest,b"",b"");
+    }
+    if held || q.file == INDEX { return nothing(); }
+    fill(b"{} contains an editable Kamotsu.toml; use `kamotsu fetch --index FILE --expect-index DIGEST` for registry dependencies, or choose a separate directory for pinned sources",&control,b"",b"")
+}
+
+// Make the first lock of a control directory. Its table in `next_lock`.
+fn initial(q: &Request, control: &[u8], store: &[u8], folder: &[u8], m: &Doc, at: usize, g: &src_graph::Graph, editable: bool, made: &mut Doc, passed: &mut Doc, problem: &mut Vec<u8>) -> usize
+    uses alloc,env,fs,time
+{
+    let manifest = src_object::below(&control,b"Kamotsu.toml");
+    if !editable && host::present(&manifest) {
+        plain(&mut problem,b"{} contains an editable Kamotsu.toml; choose a separate directory for pinned sources",&control,b"",b"");
+        return NONE;
+    }
+    if !editable && !has(&q.d,q.at,b"root") {
+        plain(&mut problem,b"initial fetch requires --root to create {}",&src_lock::FILE,b"",b"");
+        return NONE;
+    }
+    if !editable && q.file == CATALOG {
+        let root = member(&q.d,q.at,b"root");
+        return src_fetch::resolve_catalog(&m,at,&root,&store,&folder,q.online,&mut made,&mut problem);
+    }
+    if q.file != INDEX {
+        plain(&mut problem,b"initial fetch requires --catalog or --index; root version ranges require --index",b"",b"",b"");
+        return NONE;
+    }
+    let mut root: Vec<u8> = vec_new();
+    let mut range = cert_text::copy(b"");
+    if editable { let name = src_graph::root_name(&g); put(&mut root,&name); }
+    else {
+        let name = member(&q.d,q.at,b"root");
+        put(&mut root,&name);
+        if has(&q.d,q.at,b"version") { let words = member(&q.d,q.at,b"version"); put(&mut range,&words); } else { put(&mut range,b"*"); }
+    }
+    let mut request = cert_value::new();
+    let wants = src_fetch::request(&mut request);
+    let pins = find(&request,wants,b"pins");
+    let mut p = first(&q.d,find(&q.d,q.at,b"pins"));
+    while p != NONE {
+        let name = key(&q.d,p);
+        let version = text(&q.d,p);
+        cert_value::put_text(&mut request,pins,&name,&version);
+        p = next(&q.d,p);
+    }
+    if editable { src_fetch::put_editable(&g,&mut request,wants); }
+    let mut locked = cert_value::new();
+    let none = cert_value::table(&mut locked);
+    let mut index = cert_value::new();
+    let top = cert_value::graft(&mut index,&m,at);
+    let objects = cert_text::copy(&store);
+    let checkouts = cert_text::copy(&folder);
+    let reviewed = cert_text::copy(b"");
+    let kind = if editable { src_solve::EDITABLE } else { src_solve::ROOT_RANGE };
+    let t = src_solve::Task { index: index, at: top, locked: locked, held: none, request: request, wants: wants, root: root, range: range,
+        kind: kind, bounds: false, store: objects, folder: checkouts, online: q.online, reviewed: reviewed };
+    if editable { return src_fetch::resolve_editable(&t,&g,&mut made,&mut passed,&mut problem); }
+    src_fetch::resolve_registry(&t,&mut made,&mut passed,&mut problem)
+}
+
+// Verify the graph of a lock from the store. An editable root uses the
+// packages in `from` that were captured before the selection.
+fn verified(d: &Doc, lock: usize, store: &[u8], control: &[u8], from: &mut src_graph::Source, editable: bool, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut g = src_graph::graph();
+    if !editable { return src_control::check(&d,lock,&store,&control,&mut g,&mut problem); }
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = src_control::complete(&d,lock,&store,&mut from,&mut g,&mut list,&mut files);
+    if !good { diag::render_all(&mut problem,&list,&files); }
+    good
+}
+
+fn report(r: &Reporter, q: &Request, before: &Doc, previous: usize, d: &Doc, lock: usize, passed: &Doc) uses alloc,io {
+    let root = src_lock::root(&d,lock);
+    let digest = src_lock::digest(&d,lock);
+    let packages = find(&d,lock,b"packages");
+    let mut count: Vec<u8> = vec_new();
+    cert_text::number(&mut count,cert_value::size(&d,packages) as u64);
+    let line = fill(b"verified {} exact sources for {} ({})",&count,&root,&digest);
+    cmd_report::status(&r,b"Kamotsu",&line);
+    let registry = find(&d,lock,b"registry");
+    let mut out = cert_value::new();
+    let t = cert_value::table(&mut out);
+    cert_value::put_text(&mut out,t,b"root",&root);
+    let pins = cert_value::graft(&mut out,&d,packages);
+    cert_value::member(&mut out,t,b"packages",pins);
+    cert_value::put_text(&mut out,t,b"source_lock",&digest);
+    if q.file == INDEX && previous != NONE {
+        let c = cert_value::put_table(&mut out,t,b"registry_coverage");
+        coverage(&q,&before,previous,&mut out,c);
+    }
+    if registry != NONE {
+        let selection = cert_value::graft(&mut out,&d,registry);
+        cert_value::member(&mut out,t,b"registry",selection);
+        let list = cert_value::put_array(&mut out,t,b"bypassed");
+        let mut b = if cert_value::count(&passed) == 0 { NONE } else { first(&passed,0) };
+        while b != NONE {
+            let name = member(&passed,b,b"name");
+            let version = member(&passed,b,b"version");
+            let reason = member(&passed,b,b"reason");
+            let entry = cert_value::table(&mut out);
+            cert_value::push(&mut out,list,entry);
+            cert_value::put_text(&mut out,entry,b"name",&name);
+            cert_value::put_text(&mut out,entry,b"version",&version);
+            cert_value::put_text(&mut out,entry,b"reason",&reason);
+            if !r.json { let words = fill(b"bypassed {}@{}: {}\n",&name,&version,&reason); cmd_report::text(&r,&words); }
+            b = next(&passed,b);
+        }
+        let mut v = if r.json { NONE } else { first(&d,find(&d,registry,b"versions")) };
+        while v != NONE {
+            let name = key(&d,v);
+            let version = text(&d,v);
+            let words = fill(b"{} {}\n",&name,&version,b"");
+            cmd_report::text(&r,&words);
+            v = next(&d,v);
+        }
+    }
+    cmd_report::record(&r,b"fetch",&mut out,t);
+}
+
+fn fetch(r: &Reporter, control: &[u8], q: &Request, problem: &mut Vec<u8>) uses alloc,env,fs,io,time {
+    let mut there = false;
+    match host::look(&control,true) { Ok(f) => { there = f.kind == host::DIRECTORY; }, Err(_) => { there = false; }, }
+    if !there { plain(&mut problem,b"source control directory {} does not exist",&control,b"",b""); return; }
+    let mut before = cert_value::new();
+    let previous = src_control::read(&control,&mut before,&mut problem);
+    if problem.len() > 0 { return; }
+    let manifest = src_object::below(&control,b"Kamotsu.toml");
+    let held = previous != NONE && src_lock::is_editable(&before,previous);
+    let editable = held || (previous == NONE && q.file != CATALOG && host::present(&manifest));
+    let store = src_graph::store(&control);
+    let mut from = src_graph::source(src_graph::MIXED,&store,b"");
+    if editable {
+        let why = editable_refusal(&control,&q,held);
+        if why.len() > 0 { put(&mut problem,&why); return; }
+        let mut list = diag::diagnostics();
+        let mut files = diag::sources();
+        let captured = src_control::editable(&control,&before,previous,true,&mut from.known,&mut list,&mut files);
+        if !captured { diag::render_all(&mut problem,&list,&files); return; }
+    }
+    let mut m = cert_value::new();
+    let mut at = NONE;
+    let mut folder: Vec<u8> = vec_new();
+    if q.file != 0 {
+        at = snapshot(&r,&q,&before,previous,&mut m,&mut problem);
+        if at == NONE { return; }
+        let place = src_fetch::parent(&q.path);
+        put(&mut folder,&place);
+    }
+    let mut passed = cert_value::new();
+    if previous != NONE {
+        let may = may_replay(&q,&before,previous,&m,at,&mut problem);
+        if !may { return; }
+        if editable { let made = src_graph::ensure_store(&store,&mut problem); if !made { return; } }
+        replay(&q,&before,previous,&store,&folder,&mut problem);
+        if problem.len() > 0 { return; }
+        let good = verified(&before,previous,&store,&control,&mut from,editable,&mut problem);
+        if !good { return; }
+        let same = src_control::install(&control,&before,previous,&before,previous,&mut problem);
+        if same { report(&r,&q,&before,previous,&before,previous,&passed); }
+        return;
+    }
+    let mut made = cert_value::new();
+    let lock = initial(&q,&control,&store,&folder,&m,at,&from.known,editable,&mut made,&mut passed,&mut problem);
+    if lock == NONE { return; }
+    let good = verified(&made,lock,&store,&control,&mut from,editable,&mut problem);
+    if !good { return; }
+    let installed = src_control::install(&control,&before,previous,&made,lock,&mut problem);
+    if installed { report(&r,&q,&before,previous,&made,lock,&passed); }
+}
+
+// Run one of the commands with the arguments after its name.
+pub fn run(r: &mut Reporter, control: &[u8], command: &[u8], args: &cert_text::List) -> i32 uses alloc,env,fs,io,time {
+    if is(&command,b"registry") { return registry(&mut r,&args); }
+    let mut problem: Vec<u8> = vec_new();
+    if is(&command,b"bundle") {
+        let count = cert_text::entries(&args);
+        let mut op: Vec<u8> = vec_new();
+        if count > 0 { let words = cert_text::entry(&args,0); put(&mut op,&words); }
+        if count != 2 || !is(&op,b"export") {
+            cmd_help::usage(b"use bundle export <new-dir> or bundle verify <dir> [--expect-source-lock <digest>]");
+            return USAGE;
+        }
+        let dest = cert_text::entry(&args,1);
+        cmd_bundle::export(&r,&control,&dest,&mut problem);
+    } else {
+        let mut q = empty_request();
+        let why = arguments(&mut q,&command,&args);
+        if why.len() > 0 { cmd_help::usage(&why); return USAGE; }
+        fetch(&r,&control,&q,&mut problem);
+    }
+    if problem.len() == 0 { return SUCCESS; }
+    cmd_report::refuse(&mut r,&SOURCE,&problem);
+    FAILURE
+}

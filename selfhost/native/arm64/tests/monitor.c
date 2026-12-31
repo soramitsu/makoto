@@ -112,7 +112,8 @@ static void compare(const struct row *r, function *subject, uint64_t a, uint64_t
     if (++failures == 20) exit(1);
 }
 
-int main(void) {
+// With an argument, run only the functions whose names start with it.
+int main(int argc, char **argv) {
     static uint64_t first[1 << 16], second[1 << 16];
     // The symbol table of this executable: _mk_entry, then every _mk_f<id>.
     unsigned long long entry, at;
@@ -121,6 +122,7 @@ int main(void) {
     for (int i = 0; i < ROWS; i++) {
         const struct row *r = &rows[i];
         if (scanf("%llx", &at) != 1) return 2;
+        if (argc > 1 && strncmp(r->name, argv[1], strlen(argv[1]))) continue;
         function *subject = (function *)((uintptr_t)mk_entry + (uintptr_t)(at - entry));
         // Both have to take the same values if they are one register.
         int one = r->second == NONE || r->side != NEITHER;

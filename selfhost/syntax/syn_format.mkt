@@ -1770,3 +1770,52 @@ pub fn format(p: &mut Parser, out: &mut Vec<u8>, text: &[u8], file: usize) -> bo
     put(&mut out, &done);
     true
 }
+
+// ---- Tests of the parts ----------------------------------------------------
+
+#[test]
+fn rendering_collapses_newlines_and_trims() uses alloc {
+    let p = syn_parse::parser();
+    let mut o = printer(&p, b"a  b // c;");
+    open(&mut o, GROUP);
+    emit(&mut o, WORD, syn_ast::pack(0, 3));
+    hard(&mut o);
+    hard(&mut o);
+    emit(&mut o, BLANK, 0);
+    emit(&mut o, BLANK, 0);
+    emit(&mut o, WORD, syn_ast::pack(3, 4));
+    emit(&mut o, SUFFIX, syn_ast::pack(5, 9));
+    emit(&mut o, WORD, syn_ast::pack(9, 10));
+    o.open[0] = o.open[0] | 1;
+    let _ = vec_remove(&mut o.open, 0);
+    emit(&mut o, END, 0);
+    o.doc[1] = 1;
+    let out = render(&o);
+    let same = equal(&out, b"a\n\nb; // c\n");
+    assert same;
+}
+
+#[test]
+fn only_trailing_commas_and_split_closers_are_free() uses alloc {
+    let text = b"a,>>=x || b,>=y, \"\xc3\xa9\", b\">>=\",";
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &text, 1);
+    let mut out: Vec<u8> = vec_new();
+    let mut at = settle(&t, Place { token: 0, byte: 0 });
+    while syn_lex::kind(&t, at.token) != syn_lex::EOF {
+        let range = piece(&t, at);
+        put(&mut out, &text[range & 4294967295..range >> 32]);
+        put(&mut out, b" ");
+        at = settle(&t, advance(&t, at));
+    }
+    let same = equal(&out, b"a > > = x | | b > = y , \"\xc3\xa9\" , b\">>=\" , ");
+    assert same;
+    // A type argument list that is closed by `>>`, and one by `> >`.
+    let joined = b"x: Seq<Seq<int>>= e";
+    let apart = b"x: Seq<Seq<int> > = e";
+    let one = syn_lex::lex(&mut tree, &mut list, &joined, 1);
+    let two = syn_lex::lex(&mut tree, &mut list, &apart, 1);
+    assert same_tokens(&one, &joined, &two, &apart);
+    assert !same_tokens(&one, &joined, &t, &text);
+}

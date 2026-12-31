@@ -11,7 +11,7 @@ core=${CORE:-$here/../core}
 json=${JSON:-$here}
 src=$here/../../src
 set --
-for name in core layout scope typing items value clause build wellformed; do set -- "$@" "$core/$name"; done
-for name in canon sections print; do set -- "$@" "$json/$name"; done
+for name in core layout ctext scope typing items value clause build wellformed; do set -- "$@" "$core/$name"; done
+for name in canon sections print writer; do set -- "$@" "$json/$name"; done
 for name in scan modules symbols tokens number emit lex; do set -- "$@" "$src/$name"; done
 exec sh "$here/../../build-tool.sh" "$seed" "$json/main.mkt" "$out" --std sha256 -- "$@"

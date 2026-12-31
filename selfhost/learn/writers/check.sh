@@ -21,6 +21,8 @@ reject --source-extra
 reject --records --source
 reject --loops --arrays
 reject --counts --records
+reject --graphs --source
+reject --graph
 reject --count
 reject ''
 "$tmp/write" --source > "$tmp/code.mkt"
@@ -46,6 +48,12 @@ cat "$here/count_replay.mkt" "$here/direct_replay.mkt" "$here/fold_replay.mkt" >
 "${CC:-cc}" "$@" -DMAKOTO_TEST "$tmp/counts.c" -o "$tmp/counts"
 "$tmp/counts"
 
+"$tmp/write" --graphs > "$tmp/graphs.mkt"
+cat "$here/graph_replay.mkt" >> "$tmp/graphs.mkt"
+"$seed" < "$tmp/graphs.mkt" > "$tmp/graphs.c"
+"${CC:-cc}" "$@" -DMAKOTO_TEST "$tmp/graphs.c" -o "$tmp/graphs"
+"$tmp/graphs"
+
 # The seed executes flat bytes. Check the fixed-width row declarations
 # and parse both forms with the independent Makoto syntax modules.
 "$tmp/write" --arrays > "$tmp/arrays.mkt"
@@ -68,6 +76,7 @@ sh "$root/selfhost/input.sh" "$tmp/parse" utf8 diag $mods > "$tmp/input"
 "$tmp/parser" < "$tmp/arrays.mkt"
 "$tmp/parser" < "$tmp/loops.mkt"
 "$tmp/parser" < "$tmp/counts.mkt"
+"$tmp/parser" < "$tmp/graphs.mkt"
 printf '%s\n' 'fn broken() -> Vec<[u8; 2> uses alloc { vec_new() }' > "$tmp/bad.mkt"
 status=0
 "$tmp/parser" < "$tmp/bad.mkt" 2> "$tmp/error" || status=$?

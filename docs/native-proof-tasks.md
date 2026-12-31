@@ -17,20 +17,27 @@ The [independent Makoto checker](../selfhost/reciprocity/meta.mkt)
 checks higher-order natural deduction without the theorem archive or
 Lean. The [soundness ledger](../selfhost/reciprocity/metatheory.md)
 describes the assumptions, source translations and open work.
-The checked model covers semantic typing and conversion, consistency,
-declaration chains, binder traversal, level graphs, primitive types and
-selected successful program paths. The first open implementation step
-is to derive the row, signature and call-tree invariants from actual
-production input and state transitions. The full implementation proof
-remains open for both kernels and joint replay.
+The [typing refinement](../selfhost/reciprocity/meta/refinement.goal)
+derives declarative typing from modeled calls and locates each logged
+small-kernel request in the final byte section. The
+[archive typing proof](../selfhost/reciprocity/meta/archive-typing.goal)
+covers ordinary and sealed bodies and joint requests, with weakening
+to the final signature. Semantic validity additionally requires a
+model of the starting signature. The first open implementation step
+is to show that each production parse returns a handle decoding to the
+syntax at its byte range, including binders and restored name scopes.
+The storage, recursive call and inductive block obligations remain open
+for the full implementation theorem.
 
 ```sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 ```
 
-The sanitizer run replayed 774 theorems with 204 required conclusions
-and rejected 73 invalid inputs.
+Normal and sanitizer runs each replayed 1,305 theorems with 484
+required conclusions and rejected 176 invalid inputs. These counts
+measure the size of the independent checker suite. Executable path
+coverage remains an open proof obligation.
 
 ## Standalone prime root counts
 

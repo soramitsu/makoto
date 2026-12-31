@@ -15,11 +15,7 @@ independent reference before deleting the implementation that supplied it.
 | `crc16_kernel.rs` and `crc64_kernel.rs` | [Kernel tests](../crates/makoto-cgen/tests/kernel_tests.mkt) | Original independent bitwise C references, native and portable, optimized and sanitized |
 | Codecs `reference.rs` | [Independent Makoto reference](../selfhost/maintainer/codecs.mkt) and [consumer](../libraries/conformance/codecs/src/main.mkt) | All six records match the original 6,026 bytes |
 | Hashes `reference.rs` | [Makoto drivers](../selfhost/maintainer/hashes) and [independent vectors](../libraries/conformance/hashes/reference.txt) | All 88 records match the original 28,814 bytes |
-<<<<<<< HEAD
-| Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/stream_blake3.py). Pinned, sanitized and rebuilt-seed runs agreed. Changes to the message or fixture failed before output. |
-=======
-| Host study `blake3_reference.rs` | [One-shot Makoto reference](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [archived outputs](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) | 48 records and 18,867 bytes in both compiler modes under sanitizers. Changed, missing, duplicate and relabeled records were refused. The separate interpreter study remains open. |
->>>>>>> origin/master
+| Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/stream_blake3.py). Runs in both compiler modes agreed, also under sanitizers and with a rebuilt seed. A changed message and changed, missing, duplicate and relabeled records failed before output. The separate interpreter study remains open. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -61,6 +57,8 @@ independent reference before deleting the implementation that supplied it.
 | Learn example `structured_outputs.rs` | [Joint graph and tree study](../selfhost/learn/structured_outputs.mkt) | All ten workloads passed. Reusing dot products and stopping losing trials early preserved all 2,020 model words. Across six alternating runs of each Makoto build on ARM64 macOS at `-O2`, the median fit for all vertices of 32 rings with three outputs fell from 105.45 to 90.16 ms. |
 | Learn example `learned_length.rs` | [Count rules](../selfhost/learn/length/gate.mkt), [graph](../selfhost/learn/length/graph.mkt) and [tree](../selfhost/learn/length/tree.mkt) | Candidate order matched independent enumeration for 169 length pairs. Tests cover silent senders, repeated rows, invalid graphs, cross-tree links and empty results. All 14 workloads checked the bytes against independent labels, up to 524,284 rows. |
 | Learn `length` grouped graph and tree prediction | [Owned rows](../selfhost/learn/emissions.mkt) and [graph checks](../selfhost/learn/length/graph_tests.mkt) | All 96 graph configurations matched dense propagation and independent equations. Tests include repeated rows, silent children, invalid links and all eight channel counts. The [graph](../crates/kamotsu/src/commands/learn/structured/outputs.rs) and [tree](../crates/kamotsu/src/commands/learn/structured/fold/vector.rs) commands still need fitting and flat output. |
+| Learn `length/tests.rs` and its registration | [Graph](../selfhost/learn/length/graph_tests.mkt), [tree](../selfhost/learn/length/tree.mkt) and [gate](../selfhost/learn/length/gate.mkt) checks | The seed and sanitized checked build passed the seven ported cases and 14 study rows. Checks include two graph layers, silent senders, 169 independently enumerated gate targets and a tree of depth 262,144. The command still needs the production length models. |
+| Learn fold emitter test in `structured/fold/vector.rs` | [Channel dependencies](../selfhost/learn/writers/fold_plan.mkt), [fold writer](../selfhost/learn/writers/fold_writer.mkt) and [replay](../selfhost/learn/writers/fold_replay.mkt) | The original cross-child test and all 4,096 combinations of three-channel dependencies and root sets passed. Full and pruned folds agreed with independent signed and clipped examples. The production emitter still uses `live_channels`. |
 | Learn `sequence::stream` grouped prediction and `collect_rows` | [Stream collector](../selfhost/learn/stream/stream.mkt) and [tests](../selfhost/learn/stream/stream_tests.mkt) | Graph and tree rows matched independent alternating formulas through 65,537 and 513 rows respectively. Both refused `usize::MAX` collections. The lazy iterator still served requests at that horizon. |
 | Learn grouped graph and tree prediction in `sequence::{stop,predicate,function}` and `stop::rows` | [Thresholds](../selfhost/learn/stop/stop.mkt), [predicates](../selfhost/learn/predicate/predicate.mkt) and [full-position rules](../selfhost/learn/function/function.mkt) | Seed and sanitized checked builds passed the threshold, predicate, full-position and generalization studies. Tests cover zero and truncated output, malformed rules, loops, forests and held-out inputs. The flat and forest collectors still serve Kamotsu. |
 | Learn example `structured.rs` | [Scalar graph search](../selfhost/learn/structured/scalar.mkt), [node and edge projections](../selfhost/learn/structured/attributes.mkt) and [affine tree rule](../selfhost/learn/structured/fold.mkt) | Checked 144 sparse graphs, 80 unseen chains, 32 unseen threshold examples and 262,144 linked nodes. Restricting each trial to reachable features preserved all 344 model words and another 2,752 across all 16 channel subsets. Across six alternating runs of each Makoto build on ARM64 macOS at `-O2`, the median attributed fit fell from 267.72 to 64.56 ms. |
@@ -118,15 +116,9 @@ seconds on each of three runs with the same C11 optimization flags.
 Both versions reproduced the original bytes and digest.
 
 The [bootstrap job](../.github/workflows/kamotsu-package-tests.yml) runs the
-<<<<<<< HEAD
-payment and UTF-8 checks, all 12 kernel builds, the BLAKE3 vector check,
-the wide division benchmark and the byte order control.
-It also runs both service references' unit tests,
-=======
 payment and UTF-8 checks, all 12 kernel builds, the BLAKE3 reference in
 both compiler modes, the wide division benchmark
 and the byte order control. It also runs both service references' unit tests,
->>>>>>> origin/master
 the response checks, the full generic corpus, Norito conformance and the
 scalar, dense frame, literal and typed benchmarks. It checks the map, public
 reader and sweep reports as well. The Norito launchers no longer need the
@@ -218,24 +210,13 @@ Native Windows execution remains with CI.
 The linked ARM64 helper text matched the two pinned hashes. Lean 4.30.0
 and leanchecker replayed the arithmetic, word equations and lifted traces
 from those instruction bytes. All 16 mutation controls were rejected.
-<<<<<<< HEAD
-The complete [ARM audit](../formal/native/wide_division_arm.py) now runs
-with the [Mach-O reader](../formal/native/image/src/main.mkt) compiled by
-the seed. Lean checked 21 dependency reports for the division model,
-10 for the ARM model and 24 for the lifted checks. The separate Rust
-observer used by the compiler audit remains.
-
-```sh
-MAKOTO_TOOLS="$PWD/target/selfhost" python3.12 -B formal/native/wide_division_arm.py \
-  --lean-bin "$LEAN_BIN" --mutations
-```
-=======
 The [ARM audit](../formal/native/wide_division_arm/check.sh) now lifts the
 paths in Makoto and uses the [Mach-O reader](../formal/native/image/src/main.mkt).
 Both tools need a Kamotsu built from this checkout. The seed rejected the
 reader's `Image` record and the installed Kamotsu 0.1 could not build its
 0.2 manifest. The separate Rust observer used by the compiler audit remains.
->>>>>>> origin/master
+With the earlier Python driver, Lean checked 21 dependency reports for the
+division model, 10 for the ARM model and 24 for the lifted checks.
 
 The [service comparisons](services-niue-receipts.md) ran on macOS ARM64 in a
 standalone directory with the verified seed, Python 3.12 and a pinned receipt
@@ -776,7 +757,6 @@ entry point before enabling the worker.
 The example's source digest is distinct from Kamotsu's checked
 model identity. Its runs cannot qualify a package release.
 
-<<<<<<< HEAD
 The [scalar admission check](../selfhost/learn/big/admit.sh) compiles
 one locked package stream with the seed and passes the same bytes to
 the [Makoto resolver](../selfhost/learn/big/admission.mkt). The
@@ -897,14 +877,6 @@ also links the original reservation implementation. Next, isolate the
 fresh capture observer's calls to the pinned object. Keep the object,
 layout and source identity checks and the independent model separate.
 
-## Remaining inventory
-
-Starting from 1,236 Rust sources, 145 verified removals and two new formal
-observers leave 1,093 to retire. The removals include 12 Learn radial,
-four conic, five geometry and 61 extrema files. The inline map reference
-and individual functions removed from shared files are separate from
-this file count. The merge at `d7023caf` brought in
-=======
 A second [candidate driver](../selfhost/learn/big/checked_candidates.mkt)
 checks every row and measurement against its declared range. Its
 [tests](../selfhost/learn/big/checked_candidate_tests.mkt) also cover the
@@ -915,10 +887,11 @@ session driver and the standalone inspector, keeping their refusal cases.
 
 ## Remaining inventory
 
-Starting from 1,236 Rust sources, 57 verified removals and two new formal
-observers leave 1,181 to retire. The inline map reference is separate
-from this file count. The merge at `d7023caf` brought in
->>>>>>> origin/master
+Starting from 1,236 Rust sources, 151 verified removals and two new formal
+observers leave 1,087 to retire. The removals include 12 Learn radial,
+four conic, five geometry and 61 extrema files. The inline map reference
+and individual functions removed from shared files are separate from
+this file count. The merge at `d7023caf` brought in
 `validator_nested.rs` and `validator_service.rs` under `formal/lean/audit/S1`.
 There are also 57 Rust templates and fragments, including the two
 `.rs.txt` files used by the stream emitter. Counts include non-ignored
@@ -926,21 +899,17 @@ untracked files and exclude deleted paths and ignored build artifacts.
 
 | Directory | `.rs` | `.rs.in`, `.rs.inc`, `.rs.txt` | Callers to migrate |
 | --- | ---: | ---: | --- |
-<<<<<<< HEAD
-| `crates/` | 983 | 10 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
+| `crates/` | 977 | 10 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
 | `formal/` | 73 | 47 | Lean observers, search tools and platform qualification |
-=======
-| `crates/` | 1,068 | 10 | Compiler, package commands, proof tools, tests, benchmarks and emitters |
-| `formal/` | 76 | 47 | Lean observers, search tools and platform qualification |
->>>>>>> origin/master
 | `libraries/` | 37 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/selfhost/makoto-seed`
 to verify the unkeyed and two derive-key modes at 16 lengths each.
 The [probe](../libraries/studies/host-callers/diagnostics/README.md#blake3-stream-checks)
-accepts `--seed` in place of `--deps`. It still checks the bundled SHA-256
-and accepts saved vectors. The separate [interpreter driver](../libraries/studies/host-callers/diagnostics/blake3.rs)
+regenerates them with `--seed` or reads saved ones, and checks the bundled
+SHA-256. It needs a previously built interpreter driver (`--driver`) unless
+only `--controls` is given. The separate [interpreter driver](../libraries/studies/host-callers/diagnostics/blake3.rs)
 and proof controls still depend on Kamotsu.
 
 Learn has retired all standalone Rust examples, benchmarks and integration tests in
@@ -1386,7 +1355,7 @@ still calls `Predicate::fit` for its byte-tree fallback. The graph and
 tree commands also use callback fits.
 
 Five sequence test files, three embedded test modules and two standalone
-emitter tests have moved to Makoto. The Learn inventory now has 93 Rust files in
+emitter tests have moved to Makoto. The Learn inventory now has 92 Rust files in
 `crates/makoto-learn`, 103 under `crates/kamotsu/src/commands/learn`
 and 28 under `crates/kamotsu/tests/learn`. This count excludes the
 top-level Kamotsu test driver. The [decoder](../selfhost/learn/sequence/decoder.mkt)
@@ -1419,10 +1388,23 @@ checked block tails and [paired stamped rows](../selfhost/learn/writers/stamped.
 The [syntax check](../selfhost/learn/writers/parse_rows.mkt) covers
 `Vec<[u8; K]>` for K from one to eight. The seed cannot execute that
 return type yet. The seed and checked writers produced byte-identical
-output in all four modes.
+output in all five modes.
 
-Next, port the [graph and tree count writers](../crates/kamotsu/src/commands/learn/sequence/stream.rs)
-and compare their results with [count prediction](../selfhost/learn/stream/count.mkt).
+The [count writers](../selfhost/learn/writers/counts.mkt) emit packed,
+column and recursive record helpers. Run the driver with `--counts`
+for 35 comparisons with [count prediction](../selfhost/learn/stream/count.mkt).
+The [direct writer](../selfhost/learn/writers/direct.mkt) checks graph
+columns and endpoints even for position-only output. It validates one
+postorder tree and computes only the hidden channels reachable from the
+decoder. Unary and binary streams matched the Makoto predictor. Replay
+rejected a wrong feature, an off-by-one endpoint check, an ignored child
+index and a wrong channel. Boxed recursive records have syntax checks only.
+
+Next, port the pooled graph encoder for streams that depend on context.
+Retain the teacher fallback for ordinary candidates and the separate
+reference traversal for all-input checks. The
+[legacy count helpers](../crates/kamotsu/src/commands/learn/sequence/stream.rs)
+still serve both package emitters.
 The [graph](../crates/kamotsu/src/commands/learn/hidden_emit/outputs.rs)
 and [fold](../crates/kamotsu/src/commands/learn/structured/fold/vector.rs)
 commands still need the legacy emitters until their package, allocation
@@ -1464,7 +1446,6 @@ done | awk -F/ '
 
 ## Next ports and completion criteria
 
-<<<<<<< HEAD
 Stage compiler changes in a private copy. Keep the qualified compiler
 and package inputs, seed image, verification rules and release evidence
 unchanged.
@@ -1493,6 +1474,13 @@ Keep the Kamotsu command, its `makoto.learn.evaluate.v1` format and
 [independent tests](../crates/kamotsu/tests/learn/exact.rs) until those
 paths agree. No Rust file is retired for this partial port.
 
+The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md)
+can now check streaming output and counter behavior with
+`sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"`.
+The Makoto reference replaces the vector generator. Keep the separate
+interpreter driver until its step counts, held checks, unknowns and
+per-goal proof controls can be reproduced from the checked program.
+
 1. Extend [objective admission](../crates/kamotsu/src/commands/learn/fit.rs)
    to the checked program's call graph. The locked scalar runner handles
    literal ranges. Dynamic bounds, termination checks for other loops,
@@ -1507,43 +1495,28 @@ paths agree. No Rust file is retired for this partial port.
    [sequence](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
    and [graph](../crates/kamotsu/src/commands/learn/dynamic/graph.rs)
    encoders also serve other element types and synthesis.
-=======
-The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md)
-can now check streaming output and counter behavior with
-`sh selfhost/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"`.
-The Makoto reference replaces the vector generator. Keep the separate
-interpreter driver until its step counts, held checks, unknowns and
-per-goal proof controls can be reproduced from the checked program.
-
-1. Port [sequence candidates](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
+   Port [sequence candidates](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
    for [`samples::energy`](../examples/learn-shapes/src/samples.mkt).
    Keep the original rows and indices for calls and replay, including
    distinct rows with the same features. Connect the other encoders,
    [guides](../crates/kamotsu/src/commands/learn/minimize/guide.rs), checked
    package layouts and checked model identity to the
    [session](../selfhost/learn/big/session.mkt).
->>>>>>> origin/master
    The [Kamotsu command](../crates/kamotsu/src/commands/learn/minimize.rs)
    still uses the [legacy layout](../crates/kamotsu/src/commands/learn/shape.rs),
    [guide checks](../crates/kamotsu/src/commands/learn/minimize/guide.rs),
    [conversions](../crates/kamotsu/src/commands/learn/minimize/exact.rs),
    [session](../crates/kamotsu/src/commands/learn/minimize/session.rs),
    [trace reader and writer](../crates/kamotsu/src/commands/learn/minimize/trace.rs)
-<<<<<<< HEAD
    and [Rust library](../crates/makoto-learn/src/minimize/big.rs).
    [Flag selection](../crates/kamotsu/src/commands/learn/benchmark.rs)
    also calls the machine pool solver. Preserve its independent paired
    confirmation. Match the checked package layout, model identity,
    [command tests](../crates/kamotsu/tests/learn/minimize.rs), diagnostics
    and reports before switching callers and retiring the library.
-=======
-   and [Rust library](../crates/makoto-learn/src/minimize/big.rs). Compare
-   the [command tests](../crates/kamotsu/tests/learn/minimize.rs), diagnostics
-   and reports before switching those callers and retiring the library.
    Preserve the [library cases](../crates/makoto-learn/src/minimize/big/tests.rs),
    including unbounded intervals, signed thresholds, original pool indices
    and refusal of invalid inputs even when the search never queries them.
->>>>>>> origin/master
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.

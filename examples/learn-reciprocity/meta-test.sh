@@ -43,7 +43,7 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     substitution quotation recursor flow paths guards admission evaluator cache rows environment \
     signature branches locals machine witness telescopes-kt bootstrap memory status flags comparison spine names \
     declarations scan joint phases certificates head offdomain bytes framing lexing spelling parse \
-    cursors sections graph archive; do
+    cursors sections graph archive traversal elaboration expressions parameters refinement archive-typing; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -170,6 +170,16 @@ mutate final-counter 's/(MtExit proofs (BiLt BiZ count))/(MtExit proofs MdTrue)/
 mutate pending '/^(def McPending /s/Prop d))/Prop b))/'
 mutate future '/^(def MxStep /,/^(def MxClosed/s/(MxComplete D g read s)/(MxComplete D g read t)/'
 mutate stale '/^(def MmSort /,/^(thm MmAdvance/s/(read v z)/(read u z)/'
+mutate query-start '/^(def BdStages /,/^(def BdRun /s/MjRequest (BiS r)/MjRequest r/'
+mutate query-handle '/^(def BdUse /,/^(def BdLocated /s/(R c e a)/(R b c a)/'
+mutate counter-change '/^(def BcAsk /,/^(def BcLoop /s/(MtGate k (BiLt i (BiS i)))/(MtGate k (BiLt i i))/'
+mutate substitution '/^(def KxOpening /,/^(def KxClosing /s/(KSub x z)/(KSub z x)/'
+mutate argument 's/(open g b y z sub)/(open g b x z sub)/'
+mutate parameter 's/(close g v y b cl)/(close g v x b cl)/'
+mutate closed-domain '/^(def KxFresh /,/^(def KxOpen /s/(MlClosed a)/(MlClosed b)/'
+mutate query-type '/^(thm KxRequest$/,/^(thm KxSelected$/s/(KxProposition D d a s w ty prop)/(KxProposition D d x s w ty prop)/'
+mutate archive-sort 's/(level KNil i UvZero zero)/(level KNil UvZero i zero)/'
+mutate archive-body 's/(MjCall T flag a x U run)/(MjCall T flag x a U run)/'
 mutate seal-level '/^(def MmSealLevel /,/^(def MmSequence/s/(UvSame i UvZero)/(UvSame i i)/'
 mutate power 's/(P (VNext i) (ANMul r m))/(P (VNext i) (ANAdd r m))/'
 mutate seal-sort 's/(MrReduce (KsLookup T) KNil ty (KSort UvZero))/(MrReduce (KsLookup T) KNil ty ty)/'

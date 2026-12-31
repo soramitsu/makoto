@@ -1,8 +1,8 @@
 // Write one program for the comparison of native code with the seed's C.
 // Standard input is a number, which selects the program, and a level: 0
-// for integers only, 1 for arrays, slices, vectors, early exits from loops
-// and up to sixteen parameters as well, and 2 also for structs, options,
-// enums, `match`, `?` and `for`. Every program is in the subset that both accept,
+// for integers only, 1 for arrays, slices, vectors, constants, modules,
+// early exits from loops and up to sixteen parameters as well, and 2 also
+// for structs, options, enums, `match`, `?` and `for`. Every program is in the subset that both accept,
 // ends, and prints its variables often. Most operations cannot fault, and
 // a few can.
 
@@ -73,6 +73,15 @@ struct Gen {
     marks: u64,
     // Whether a literal must not be negative.
     natural: bool,
+    // In a program with modules, how many functions are in module a, and
+    // the module that is being written: 1 for a, 2 for b.
+    split: usize,
+    module: usize,
+    // The constants: the type, and 16 more for a negative one.
+    consts: [u64; 8],
+    const_count: usize,
+    // Whether module b imports each constant and, from 8 on, function.
+    used: [u64; 16],
 }
 
 fn roll(g: &mut Gen, n: u64) -> u64 {
@@ -146,6 +155,99 @@ fn literal(g: &mut Gen, ty: usize) uses io {
     }
     print_uint(value);
     type_name(ty);
+}
+
+// Constants and modules.
+
+fn exported(g: &Gen) uses io { if g.module == 1 { print_str("pub "); } }
+
+fn constants(g: &mut Gen) uses io {
+    let count = pick(&mut g, 7);
+    while g.const_count < count
+        decreases count - g.const_count
+    {
+        let ty = pick(&mut g, TYPES);
+        let k = g.const_count;
+        let mut kind = ty as u64;
+        exported(&g);
+        print_str("const K");
+        print_uint(k as u64);
+        print_str(": ");
+        type_name(ty);
+        print_str(" = ");
+        if signed(ty) && chance(&mut g, 40) {
+            kind += 16;
+            print_str("-");
+            let most = maximum(ty);
+            let value = if chance(&mut g, 30) { most + 1 } else { roll(&mut g, 100) + 1 };
+            print_uint(value);
+        } else {
+            let natural = g.natural;
+            g.natural = true;
+            literal(&mut g, ty);
+            g.natural = natural;
+        }
+        print_str(";\n");
+        g.consts[k] = kind;
+        g.const_count = k + 1;
+    }
+}
+
+// Write a constant of the type if there is one.
+fn constant(g: &mut Gen, ty: usize) -> bool uses io {
+    let count = g.const_count;
+    if count == 0 { return false; }
+    let start = pick(&mut g, count);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let k = (start + i) % count;
+        if g.consts[k] == ty as u64 || (!g.natural && g.consts[k] == ty as u64 + 16) {
+            if g.module == 2 && g.used[k] == 0 { print_str("a::"); }
+            print_str("K");
+            print_uint(k as u64);
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn import(what: &[u8]) uses io {
+    print_str("use a::");
+    print_bytes(&what);
+    print_str(";\n");
+}
+
+// Begin module b. It imports some names and writes the path of others.
+fn second(g: &mut Gen) uses io {
+    g.module = 2;
+    print_str("\n#file b\n");
+    import(b"mark");
+    if g.level > 1 {
+        import(b"P0");
+        import(b"P1");
+        import(b"P2");
+        import(b"mk0");
+        import(b"mk1");
+        import(b"mk2");
+        import(b"E");
+        import(b"me");
+        import(b"fallback");
+    }
+    let mut i: usize = 0;
+    while i < 8 + g.split
+        decreases 8 + g.split - i
+    {
+        if (i < g.const_count || i >= 8) && chance(&mut g, 50) {
+            g.used[i] = 1;
+            print_str("use a::");
+            if i < 8 { print_str("K"); print_uint(i as u64); } else { print_str("f"); print_uint((i - 8) as u64); }
+            print_str(";\n");
+        }
+        i += 1;
+    }
 }
 
 // A visible variable of the type, or VARS.
@@ -388,6 +490,10 @@ fn atom(g: &mut Gen, ty: usize) uses io {
             if written { return; }
         }
     }
+    if g.const_count > 0 && !g.natural && chance(&mut g, 20) {
+        let written = constant(&mut g, ty);
+        if written { return; }
+    }
     let v = find(&mut g, ty, false);
     if v == VARS || chance(&mut g, 25) { literal(&mut g, ty); } else { variable(g.names[v]); }
 }
@@ -534,6 +640,7 @@ fn call(g: &mut Gen, f: usize, depth: usize) -> bool uses io {
         return false;
     }
     g.calls -= 1;
+    if g.module == 2 && f < g.split && g.used[8 + f] == 0 { print_str("a::"); }
     print_str("f");
     print_uint(f as u64);
     print_str("(");
@@ -1097,6 +1204,13 @@ fn measure(g: &mut Gen, counter: u64, limit: u64) uses io {
     let ty = pick(&mut g, TYPES - 1) + 1;
     let v = find(&mut g, ty, what == 11);
     print_str(" decreases ");
+    if g.const_count > 0 && what != 11 && chance(&mut g, 40) {
+        g.natural = true;
+        let kind = pick(&mut g, I8 - 1) + 1;
+        let written = constant(&mut g, kind);
+        g.natural = false;
+        if written { print_str(" + "); }
+    }
     if v == VARS || what < 5 {
         print_uint(limit);
         print_str(" - c");
@@ -1428,11 +1542,14 @@ fn types(g: &mut Gen) uses io {
             i += 1;
         }
         if k < 2 { print_str("#[derive(Copy)]\n"); }
+        exported(&g);
         print_str("struct P");
         print_uint(k as u64);
         print_str(" { ");
         fields(&g, k, false);
-        print_str(" }\nfn mk");
+        print_str(" }\n");
+        exported(&g);
+        print_str("fn mk");
         print_uint(k as u64);
         print_str("(");
         i = 0;
@@ -1469,7 +1586,9 @@ fn types(g: &mut Gen) uses io {
     }
     // An enum has room for 15 bytes.
     if g.held[1] > 3 && g.held[2] > 3 && g.held[1] < 6 && g.held[2] < 6 { g.held[1] = 1; }
-    print_str("#[derive(Copy)]\nenum E { A, B(");
+    print_str("#[derive(Copy)]\n");
+    exported(&g);
+    print_str("enum E { A, B(");
     type_name(g.held[0] as usize);
     print_str("), C(");
     type_name(g.held[1] as usize);
@@ -1477,7 +1596,9 @@ fn types(g: &mut Gen) uses io {
     type_name(g.held[2] as usize);
     print_str("), D(");
     type_name(g.held[3] as usize);
-    print_str(") }\nfn me(k: u64, x: ");
+    print_str(") }\n");
+    exported(&g);
+    print_str("fn me(k: u64, x: ");
     type_name(g.held[0] as usize);
     print_str(", y: ");
     type_name(g.held[1] as usize);
@@ -1485,7 +1606,9 @@ fn types(g: &mut Gen) uses io {
     type_name(g.held[2] as usize);
     print_str(", w: ");
     type_name(g.held[3] as usize);
-    print_str(") -> E {\nif k % 4 == 0 { return E::A; }\nif k % 4 == 1 { return E::B(x); }\nif k % 4 == 2 { return E::C(y, z); }\nreturn E::D(w);\n}\nfn fallback() -> Option<u64> { return Some(3); }\n");
+    print_str(") -> E {\nif k % 4 == 0 { return E::A; }\nif k % 4 == 1 { return E::B(x); }\nif k % 4 == 2 { return E::C(y, z); }\nreturn E::D(w);\n}\n");
+    exported(&g);
+    print_str("fn fallback() -> Option<u64> { return Some(3); }\n");
 }
 
 fn fields(g: &Gen, k: usize, given: bool) uses io {
@@ -1495,15 +1618,16 @@ fn fields(g: &Gen, k: usize, given: bool) uses io {
         decreases count - i
     {
         if i > 0 { print_str(", "); }
+        if !given { exported(&g); }
         print_str("a");
         print_uint(i as u64);
         print_str(": ");
         if given { print_str("x"); print_uint(i as u64); }
         else { type_name(g.fields[k * 8 + 1 + i] as usize); }
-        if k == OWNER && i == 0 { if given { print_str(", b0: vec_new()"); } else { print_str(", b0: Vec<u8>"); } }
+        if k == OWNER && i == 0 { if given { print_str(", b0: vec_new()"); } else { print_str(", "); exported(&g); print_str("b0: Vec<u8>"); } }
         i += 1;
     }
-    if k == OWNER { if given { print_str(", b1: vec_new(), b2: p"); } else { print_str(", b1: Vec<u64>, b2: P0"); } }
+    if k == OWNER { if given { print_str(", b1: vec_new(), b2: p"); } else { print_str(", "); exported(&g); print_str("b1: Vec<u64>, "); exported(&g); print_str("b2: P0"); } }
 }
 
 fn statement(g: &mut Gen, depth: usize) -> bool uses io {
@@ -1562,6 +1686,7 @@ fn function(g: &mut Gen, last: bool) uses io {
         count = pick(&mut g, 9);
         if g.level > 0 && chance(&mut g, 40) { count += pick(&mut g, 9); }
     }
+    if g.module > 0 { print_str("pub "); }
     print_str("fn f");
     print_uint(f as u64);
     print_str("(");
@@ -1649,6 +1774,7 @@ fn main() uses io {
         mutable: [0u64; 64], count: 0, named: 0, seqs: [0u64; 192], seq_count: 0, level: level,
         recs: [0u64; 80], rec_count: 0, fields: [0u64; 24], held: [0u64; 4], inside: 0,
         funcs: [0u64; 108], total: 0, ret: 0, calls: 0, loops: 0, marks: 0, natural: false,
+        split: 0, module: 0, consts: [0u64; 8], const_count: 0, used: [0u64; 16],
     };
     left = 8;
     while left > 0
@@ -1657,16 +1783,33 @@ fn main() uses io {
         left -= 1;
         let _ = roll(&mut g, 2);
     }
+    left = pick(&mut g, 4) + 1;
+    if level > 0 && chance(&mut g, 50) {
+        g.split = pick(&mut g, left) + 1;
+        g.module = 1;
+        print_str("mod a;\nmod b;\n");
+        let path = chance(&mut g, 50);
+        if !path { print_str("use b::f"); print_uint(left as u64); print_str(";\n"); }
+        print_str("fn main() -> u8 uses io, alloc { ");
+        if path { print_str("b::"); }
+        print_str("f");
+        print_uint(left as u64);
+        print_str("() % 100 }\n\n#file a\n");
+    }
+    if level > 0 { constants(&mut g); }
+    exported(&g);
     print_str("fn mark(name: u64, value: bool) -> bool uses io { print_uint(name); print_str(\";\"); value }\n");
     if g.level > 1 { types(&mut g); }
-    left = pick(&mut g, 4) + 1;
     while left > 0
         decreases left
     {
         left -= 1;
+        if g.split > 0 && g.total == g.split { second(&mut g); }
         function(&mut g, false);
     }
+    if g.split > 0 && g.total == g.split { second(&mut g); }
     function(&mut g, true);
+    if g.split > 0 { return; }
     // Statuses above 128 could also be signals.
     print_str("fn main() -> u8 uses io");
     if g.level > 0 { print_str(", alloc"); }

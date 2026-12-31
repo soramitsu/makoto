@@ -169,6 +169,97 @@ fn stars(d:&[usize],degree:usize,q:usize,n:usize,options:usize,out:&mut [usize])
         stars(&d,degree,q|v,n|adj,p&(262143^adj),&mut out);
     }
 }
+// D0 retains only edges outside D[Y] that occur with some edge of D[Y]
+// in a perfect matching. Each current component is a mask shared by
+// every vertex in it. Edges internal to a component need no test.
+fn components(d:&[usize],y:usize,c:&mut [usize],cache:&mut [usize]) {
+    for i in 0usize..18 {c[i]=bit(i);}
+    for i in 0usize..18 {
+        let mut rem=d[i]&(262144-bit(i+1));
+        if (y&bit(i))!=0 {rem=rem&(262143^y);}
+        while rem!=0 {
+            let j=pos(rem^(rem&(rem-1)));rem=rem&(rem-1);
+            if c[i]==c[j] {continue;}
+            let f=bit(i)|bit(j);
+            if supported(&d,y&(262143^f),f,&mut cache) {
+                let joined=c[i]|c[j];
+                for t in 0usize..18 {if (joined&bit(t))!=0 {c[t]=joined;}}
+                if joined==262143 {return;}
+            }
+        }
+    }
+}
+// Test whether S minus p can be an independent seven in D containing
+// an isolate of D[Y] and, when z is specified, a neighbor of z.
+fn seven(d:&[usize],marked:usize,iso:usize,z:usize)->bool {
+    let mut a=iso;
+    while a!=0 {
+        let q=a^(a&(a-1));a=a^q;
+        let pool=262143^(marked|q|d[pos(q)]);
+        if z==0 {
+            if independent(&d,pool,6) {return true;}
+        } else {
+            let mut b=d[pos(z)]&pool;
+            while b!=0 {
+                let r=b^(b&(b-1));b=b^r;
+                if independent(&d,pool&(262143^(r|d[pos(r)])),5) {return true;}
+            }
+        }
+    }
+    false
+}
+fn palette(d:&[usize],y:usize,cache:&mut [usize],out:&mut [usize],e:usize) {
+    let mut marked=0usize;
+    for i in 0usize..18 {
+        if (y&bit(i))!=0 && (y&d[i])!=0 {marked=marked|bit(i);}
+    }
+    let iso=y^marked;
+    if marked==0 || iso==0 || independent(&d,262143^y,8) {return;}
+    if !seven(&d,marked,iso,0) {return;}
+    let a=e-65;
+    out[120+a]+=1;
+    let mut c=[0usize;18];
+    components(&d,y,&mut c,&mut cache);
+    if c[0]==262143 {return;}
+    out[130+a]+=1;
+    let mut largest=0usize;
+    for i in 0usize..18 {if size(c[i])>size(largest) {largest=c[i];}}
+    if size(largest)!=17 {out[140+a]+=1;return;}
+    // An unequal prescription would replace p by the singleton z.
+    // Every Y edge must contain z, and the new set cannot be a clique.
+    let z=262143^largest;
+    if (z&marked)==0 || (d[pos(z)]&marked)!=(marked^z) {return;}
+    if !seven(&d,marked,iso,z) {return;}
+    out[150+a]+=1;
+    let degree=17-size(d[pos(z)]);
+    let common=size(marked)-1;
+    assert degree>=9 && degree<=11 && (common==5 || common==6);
+    if common==6 {out[160+a]+=1;}
+}
+// Fix an isolate in Y. Equal open neighborhoods are interchangeable,
+// so an initial segment of each group suffices. Different choices
+// of the fixed isolate can count the same Y.
+fn add_y(d:&[usize],prior:&[usize],y:usize,p:usize,left:usize,
+         cache:&mut [usize],out:&mut [usize],e:usize) {
+    if left==0 {palette(&d,y,&mut cache,&mut out,e);return;}
+    let mut t=p;
+    while size(t)>=left {
+        let a=t^(t&(t-1));t=t^a;
+        if (prior[pos(a)]&y)!=prior[pos(a)] {continue;}
+        add_y(&d,&prior,y|a,t,left-1,&mut cache,&mut out,e);
+    }
+}
+fn palettes(d:&[usize],e:usize,out:&mut [usize]) {
+    let mut prior=[0usize;18];
+    let mut cache=[0usize;16384];
+    for i in 0usize..18 {
+        for j in 0usize..i {if d[i]==d[j] {prior[i]=prior[i]|bit(j);}}
+    }
+    for i in 0usize..18 {
+        if prior[i]!=0 {continue;}
+        add_y(&d,&prior,bit(i),262143^(d[i]|bit(i)),73-e,&mut cache,&mut out,e);
+    }
+}
 fn study(d:&[usize],e:usize,out:&mut [usize]){
     let mut cache=[0usize;16384];
     for i in 0usize..18 {
@@ -191,6 +282,7 @@ fn look(h:&[usize],rows:&[usize],e:usize,out:&mut [usize]) {
     assert e<=68;
     study(&d,e,&mut out);
     stars(&d,e-56,0,0,262143,&mut out);
+    palettes(&d,e,&mut out);
 }
 fn rowsearch(h:&[usize],sets:&[usize],used:&mut [usize],rows:&mut [usize],
              pos:usize,start:usize,remain:usize,out:&mut [usize]) {
@@ -310,6 +402,15 @@ fn main()->u8 uses io {
             if any {println();}
         }
     }
+    print_str("# degree eligible disconnected split_other replacement six_common");println();
+    for a in 0usize..4 {
+        print_uint((a+9) as u64);
+        for j in 12usize..17 {print_str(" ");print_uint(counts[10*j+a] as u64);}
+        println();
+        assert counts[120+a]>counts[130+a] || a==3;
+        assert counts[130+a]>0 && counts[140+a]==0;
+        if a==3 {assert counts[150+a]==0;} else {assert counts[150+a]>0;}
+    }
     0
 }
 
@@ -382,4 +483,30 @@ fn dense_control(){
     let mut check=[0usize;600];
     stars(&d,12,0,0,262143,&mut check);
     assert check[516]==1 && check[526]==1 && check[536]==0;
+
+    let mut cache=[0usize;16384];
+    let mut c=[0usize;18];
+    let y=q|end|bit(0);
+    components(&d,y,&mut c,&mut cache);
+    assert c[0]==1 && c[1]==262142;
+    assert seven(&d,end|bit(0),q,0) && !seven(&d,end|bit(0),q,bit(0));
+}
+
+#[test]
+fn component_controls(){
+    // Both perfect matchings of this cycle qualify, one via 01 and
+    // the other via 56. Removing those two edges leaves two paths.
+    let mut d=[0usize;18];
+    for i in 0usize..18 {link(&mut d,i,(i+1)%18);}
+    let mut cache=[0usize;16384];
+    let mut c=[0usize;18];
+    let y=3usize|bit(5)|bit(6);
+    components(&d,y,&mut c,&mut cache);
+    for i in 1usize..6 {assert c[i]==62;}
+    assert c[0]==(262143^62) && c[17]==c[0] && c[6]==c[0];
+    // With only 01 available, only one of the two matchings remains.
+    components(&d,3,&mut c,&mut cache);
+    assert c[0]==1 && c[1]==2 && c[2]==12 && c[3]==12;
+    assert seven(&d,3,bit(3),bit(0));
+    assert !seven(&d,3,bit(3),bit(1));
 }

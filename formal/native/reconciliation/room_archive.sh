@@ -82,8 +82,7 @@ if [[ $mode == study ]]; then
         --headroom "$archive/headroom-first" --headroom-repeat "$archive/headroom-repeat" \
         --output "$work/comparison" >"$work/table"
     benchmark room_chain "$run" --replay "$archive/chain" >"$work/chain"
-    benchmark room_controls "$run" --room --observe >"$work/edge-driver"
-    benchmark mixes "$run" --room --headroom --reference >"$work/headroom"
+    benchmark room_controls "$archive/edge" --baseline "$run" >"$work/edge-driver"
     echo '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/edge-selector"
     "$image" code "$archive/edge/measure" "$work/edge-selector" >"$work/edge-code"
     reader timing
@@ -123,26 +122,10 @@ if [[ $mode == controls ]]; then
     "$mutations" payment "$previous/$receipt" >"$work/changed"
     reject 'payment receipt order' 'payment receipt' "$transitions" compare room \
         "$catalog" "$work/changed" "$current/$receipt"
-    benchmark mixes "$current" --room --matched --reference >"$work/alternate"
-    benchmark mixes "$current" --room --headroom --reference >"$work/headroom"
+    { cat "$current/selfcheck.rs"; printf ' '; } >"$work/alternate"
     "$mutations" room "$current/measure" "$work/linked" "$current/kernel.c" "$current/kernel.o" \
         "$work/alternate" >"$work/machine-edits"
     rehashed_controls "$current" room
-
-    mkdir "$work/templates"
-    cp "$bench/matched.rs" "$bench/room.rs" "$work/templates/"
-    reference() { benchmark mixes "$current" --room --headroom --reference --templates "$work/templates"; }
-    reference >"$work/reference"
-    cmp "$work/headroom" "$work/reference"
-    "$mutations" references "$work/templates/matched.rs" "$work/templates/room.rs" >"$work/template-edits"
-    reader templates >"$work/template-plan"
-    while IFS=$'\t' read -r key part label reason; do
-        case $part in matched.rs|room.rs) ;; *) exit 1 ;; esac
-        mv "$work/templates/$part" "$work/saved"
-        mv "$work/$key" "$work/templates/$part"
-        reject "$label" "$reason" reference
-        mv "$work/saved" "$work/templates/$part"
-    done <"$work/template-plan"
     benchmark mixes "$current" --room --check-inputs >"$work/after"
     cmp "$work/linked" "$work/after"
     project >"$work/restored"

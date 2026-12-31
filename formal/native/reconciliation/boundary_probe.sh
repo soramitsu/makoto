@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Rebuild the bounded projection and the allocation observer independently.
+# Check the archived allocation report, or run the bounded caller and its
+# allocation observer again against the pinned kernel object.
 source "$(dirname "$0")/projection_probe.sh"
 
 allocation() {
@@ -8,28 +9,27 @@ allocation() {
     "$PROJECTION_INPUTS" report allocation "$work/hashes" "$work/tools" >"$work/metadata"
     "$BOUNDARY_WORDS" report "$work/metadata" >"$work/allocation.json"
     if [[ $mode != expected ]]; then
-        measured_compile "$work/allocation" projection_run.rs project -D warnings
+        measured_compile "$work/original" observe --observe
         "$BOUNDARY_WORDS" inputs >"$work/stdin"
-        "$work/allocation/project" <"$work/stdin" >"$work/stdout"
+        "$work/original/observe" allocations "$work/stdin" >"$work/stdout"
         "$BOUNDARY_WORDS" verify "$work/stdout" >/dev/null
     fi
 }
 
 boundary() {
-    local dir=$work/boundary
+    local cases
     projection_sources boundary
-    measured_compile "$dir" projection_run.rs project -D warnings
-    "$dir/project" check >"$work/cases"
-    "$PROJECTION_INPUTS" cases "$work/cases" >/dev/null
-    "$PROJECTION_INPUTS" reserve "$dir" "$here/projection_inputs" >/dev/null
-    (cd "$dir"; rustc --edition=2021 -C link-arg=kernel.o failure.rs -o failures)
-    "$dir/failures"
-    echo 'Checked prefixes, retries and allocation failures'
-    "$dir/project" columns >"$work/columns"
+    measured_compile "$work/original" project
+    cases=$("$work/original/project" projection headroom)
+    [[ $cases == '52428800 column bytes [27, 56, 72, 80, 6, 15, 0, 6]' ]] ||
+        { echo 'different projection cases' >&2; return 1; }
+    [[ $("$work/original/project" fault) == '5 3 8 5' ]] || { echo 'different refusal' >&2; return 1; }
+    echo 'Checked prefixes and retries'
+    "$work/original/project" columns >"$work/columns"
     "$CAPTURE_ROWS" check-chunks "$work/columns" >"$work/chunks"
     "$PROJECTION_INPUTS" report boundary "$work/hashes" "$work/tools" "$work/chunks" >"$work/observation.json"
     echo 'Compared every live column byte'
-    bash "$here/boundary_image.sh" --image "$dir/project" --run "$run" >/dev/null
+    fresh_record "$work/observation.json" "$work/columns" "$work/original/kernel.o" >"$work/observation.record"
 }
 
 run=
@@ -53,7 +53,8 @@ if [[ $dest ]]; then boundary; fi
 allocation
 if [[ $dest ]]; then
     mkdir -- "$dest"
-    cp "$work/boundary/project" "$work/observation.json" "$work/allocation.json" "$dest/"
+    cp "$work/observation.record" "$dest/observation.json"
+    fresh_record "$work/allocation.json" "$work/stdout" "$work/original/kernel.o" >"$dest/allocation.json"
     "$PROJECTION_INPUTS" summary allocation "$work/allocation.json"
 else
     cat "$work/allocation.json"

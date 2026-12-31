@@ -4,6 +4,15 @@
 //   lock FILE                    a Kamotsu.lock
 //   ofuda FILE                   a certificate
 //   digest KIND FILE             the digest of the bytes
+//   policy ROLE FILE             the record and digest of a Kotowari.toml.
+//                                ROLE is package, package-01 or verifier
+//   package-policy DIRECTORY     those of a package and its manifest
+//   verdict OFUDA FACTS [POLICY] the floor, then the verifier policy or the
+//                                strict one. FACTS is a JSON table with
+//                                outside, rebuild and signed
+//   evidence DIRECTORY [OFUDA [LIMIT]]
+//                                the objects, checked against a certificate
+//   copy-evidence DIRECTORY NEW  read them and write them again
 //   sources DIRECTORY            the candidate sources and their roles
 //   inventory DIRECTORY [MODULE ...]
 //                                the inventory for these `mod` declarations
@@ -67,17 +76,167 @@ fn input(r: &Report, k: usize) -> Vec<u8> uses alloc, env, fs, io {
     bytes
 }
 
+// One number for each command below.
+const COMMANDS: [u8; 105] = b"manifest lock ofuda digest policy package-policy verdict evidence copy-evidence sources inventory compare";
+
 fn run(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
     let command = word(r.first);
-    if equal(&command,b"manifest") { return manifest(&mut r,&mut out); }
-    if equal(&command,b"lock") { return lock(&mut r,&mut out); }
-    if equal(&command,b"ofuda") { return ofuda(&mut r,&mut out); }
-    if equal(&command,b"digest") { return digest(&r,&mut out); }
-    if equal(&command,b"sources") { return sources(&mut r,&mut out); }
-    if equal(&command,b"inventory") { return inventory(&mut r,&mut out); }
-    if equal(&command,b"compare") { return compare(&mut r,&mut out); }
-    eprint_bytes(b"usage: manifest FILE | lock FILE | ofuda FILE | digest KIND FILE | sources DIRECTORY | inventory DIRECTORY [MODULE ...] | compare FIRST SECOND [PARTS]\n");
+    let k = match cert_text::word_index(&COMMANDS,&command) { Some(i) => i, None => 99, };
+    if k == 0 { return manifest(&mut r,&mut out); }
+    if k == 1 { return lock(&mut r,&mut out); }
+    if k == 2 { return ofuda(&mut r,&mut out); }
+    if k == 3 { return digest(&r,&mut out); }
+    if k == 4 { return policy(&mut r,&mut out); }
+    if k == 5 { return package_policy(&mut r,&mut out); }
+    if k == 6 { return verdict(&mut r,&mut out); }
+    if k == 7 { return evidence(&mut r,&mut out); }
+    if k == 8 { return copy_evidence(&mut r,&mut out); }
+    if k == 9 { return sources(&mut r,&mut out); }
+    if k == 10 { return inventory(&mut r,&mut out); }
+    if k == 11 { return compare(&mut r,&mut out); }
+    eprint_bytes(b"usage: COMMAND ARGUMENTS. The commands are ");
+    eprint_bytes(&COMMANDS);
+    eprint_bytes(b"\n");
     false
+}
+
+fn put_policy(out: &mut Vec<u8>, d: &cert_value::Doc, p: usize) uses alloc {
+    cert_value::put_canonical(&mut out,&d,p);
+    byte(&mut out,10);
+    let text = cert_policy::digest(&d,p);
+    put(&mut out,&text);
+    byte(&mut out,10);
+}
+
+fn policy(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let kind = word(r.first+1);
+    let bytes = input(&r,2);
+    let file = diag::add_source(&mut r.files,b"Kotowari.toml",&bytes);
+    let role = if equal(&kind,b"verifier") { cert_policy::VERIFIER } else { cert_policy::PACKAGE };
+    let is_02 = !equal(&kind,b"package-01");
+    let mut d = cert_value::new();
+    let p = cert_policy::read(&bytes,file,role,is_02,&mut r.list,&mut d);
+    if p == NONE { return false; }
+    put_policy(&mut out,&d,p);
+    true
+}
+
+fn package_policy(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let root = word(r.first+1);
+    let mut s = cert_sources::snapshot();
+    if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
+    let mut m = cert_value::new();
+    let mut d = cert_value::new();
+    let mut model = NONE;
+    let mut own = NONE;
+    for i in 0usize..cert_sources::count(&s) {
+        let path = cert_sources::path(&s,i);
+        let bytes = cert_sources::contents(&s,i);
+        if equal(&path,b"Kamotsu.toml") {
+            let file = diag::add_source(&mut r.files,&path,&bytes);
+            model = cert_manifest::read(&bytes,file,&mut r.list,&mut m);
+            if model == NONE { return false; }
+        }
+        if equal(&path,b"Kotowari.toml") {
+            let file = diag::add_source(&mut r.files,&path,&bytes);
+            let is_02 = cert_value::text_is(&m,cert_value::find(&m,model,b"language"),b"0.2.0");
+            own = cert_policy::read(&bytes,file,cert_policy::PACKAGE,is_02,&mut r.list,&mut d);
+            if own == NONE { return false; }
+        }
+    }
+    let p = cert_policy::package(&mut d,&m,model,own);
+    put_policy(&mut out,&d,p);
+    true
+}
+
+// JSON that was written by hand, in any layout.
+fn json(r: &Report, k: usize, d: &mut cert_value::Doc) -> usize uses alloc, env, fs, io {
+    let bytes = input(&r,k);
+    let mut problem = cert_json::utf8_problem(&bytes);
+    let root = if problem.len() > 0 { NONE } else { cert_json::parse(&bytes,&mut d,&mut problem) };
+    if root == NONE {
+        eprint_bytes(&problem);
+        eprint_bytes(b"\n");
+    }
+    root
+}
+
+fn is_facts(f: &cert_value::Doc, facts: usize) -> bool uses alloc {
+    if cert_value::kind(&f,facts) != cert_value::TABLE || cert_value::size(&f,facts) != 3 { return false; }
+    for k in 0usize..2 {
+        let name = cert_text::word(b"outside signed",k);
+        let list = cert_value::find(&f,facts,&name);
+        if list == NONE || cert_value::kind(&f,list) != cert_value::ARRAY { return false; }
+        let nodes = cert_value::children(&f,list);
+        for i in 0usize..nodes.len() { if cert_value::kind(&f,nodes[i]) != cert_value::STRING { return false; } }
+    }
+    let rebuild = cert_value::find(&f,facts,b"rebuild");
+    rebuild != NONE && (cert_value::text_is(&f,rebuild,b"reproduced") || cert_value::text_is(&f,rebuild,b"differed")
+        || cert_value::text_is(&f,rebuild,b"pending"))
+}
+
+fn verdict(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let bytes = input(&r,1);
+    let mut o = cert_value::new();
+    let root = cert_ofuda::read(&bytes,&mut r.list,&mut o);
+    if root == NONE { return false; }
+    let mut f = cert_value::new();
+    let facts = json(&r,2,&mut f);
+    if facts == NONE { return false; }
+    if !is_facts(&f,facts) { eprint_bytes(b"the facts are a table with outside, rebuild and signed\n"); return false; }
+    let mut d = cert_value::new();
+    let path = word(r.first+3);
+    let mut p = NONE;
+    if path.len() == 0 { p = cert_policy::strict(&mut d); }
+    else {
+        let source = input(&r,3);
+        let file = diag::add_source(&mut r.files,&path,&source);
+        p = cert_policy::read(&source,file,cert_policy::VERIFIER,true,&mut r.list,&mut d);
+        if p == NONE { return false; }
+    }
+    let mut found = cert_verdict::reasons();
+    cert_verdict::floor(&o,root,&f,facts,&mut found);
+    cert_verdict::evaluate(&d,p,&o,root,&f,facts,&mut found);
+    let n = cert_verdict::count(&found);
+    for i in 0usize..n { cert_verdict::report(&found,i,b"",&mut r.list); }
+    if n == 0 { put(&mut out,b"pass\n"); } else if cert_verdict::only_pending(&found) { put(&mut out,b"pending\n"); } else { put(&mut out,b"fail\n"); }
+    n == 0
+}
+
+fn evidence(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let dir = word(r.first+1);
+    let given = word(r.first+2);
+    let limit = word(r.first+3);
+    let mut b = cert_evidence::bundle();
+    let mut o = cert_value::new();
+    let mut root = NONE;
+    if given.len() > 0 {
+        let bytes = input(&r,2);
+        root = cert_ofuda::read(&bytes,&mut r.list,&mut o);
+        if root == NONE { return false; }
+    }
+    if limit.len() > 0 {
+        let most = match cert_names::parse_decimal(&limit) { Some(v) => v as usize, None => { eprint_bytes(b"LIMIT is a number\n"); return false; }, };
+        if !cert_evidence::read_selected(&dir,&o,root,most,&mut b,&mut r.list) { return false; }
+    } else if !cert_evidence::read(&dir,&mut b,&mut r.list) { return false; }
+    for i in 0usize..cert_evidence::count(&b) {
+        let name = cert_evidence::digest(&b,i);
+        let bytes = cert_evidence::object(&b,i);
+        put(&mut out,&name);
+        byte(&mut out,32);
+        cert_text::number(&mut out,bytes.len() as u64);
+        byte(&mut out,10);
+    }
+    if root != NONE { cert_evidence::check(&b,&o,root,&mut r.list); }
+    diag::count(&r.list) == 0
+}
+
+fn copy_evidence(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let dir = word(r.first+1);
+    let to = word(r.first+2);
+    let mut b = cert_evidence::bundle();
+    if !cert_evidence::read(&dir,&mut b,&mut r.list) { return false; }
+    cert_evidence::write(&b,&to,&mut r.list)
 }
 
 fn manifest(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {

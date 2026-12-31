@@ -27,7 +27,7 @@ checks every byte of both instruction sections and pins the Rust control.
 ## Apple M1 Ultra on 2026-12-18
 
 Both builds passed 18/18 elapsed blocks against the
-[matched safe Rust loop](valid_first_rust.rs.in). Each row spans four
+matched safe Rust loop. Each row spans four
 blocks of 120 paired samples. Each arm processes one million synthetic
 receipts. A block passes with a median paired elapsed ratio below one
 and at least 61 elapsed wins. The ratios divide Makoto time by Rust
@@ -97,10 +97,11 @@ for csv in "$run"/*/*/trials.csv "$run-rebuild"/*/*/trials.csv; do
 done
 ```
 
-For a fresh pair, follow the [frozen release procedure](residual.md#replay)
-with `collected.py` in place of `residual.py`. Run `--measure` twice
-into different new directories and replay them together. The driver checks
-1,960 selector batches and 2,406 snapshots before collecting samples.
+For a fresh kernel, follow the [frozen release procedure](residual.md#replay)
+with `collected.py` in place of `residual.py`, then run the
+[driver study](README.md#reproduce-locally) twice into different new
+directories. It checks 1,960 selector batches and 2,406 snapshots before
+collecting samples.
 The [machine audit](../../../../formal/native/reconciliation/README.md#collected-first-fees-and-linked-caller)
 also binds the repeat's mapped sections to the pinned release.
 This experiment does not change compiler defaults or a deployed service.

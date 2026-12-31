@@ -17,8 +17,8 @@ modules=
 for name in syn_unicode syn_codes syn_ast syn_lex syn_check syn_parse syn_profile; do
     modules="$modules selfhost/syntax/$name"
 done
-for name in codes state core body flow init calls gate derives load env sema declare checks \
-    state_test body_test init_test load_test; do
+for name in codes state big core body flow init calls gate derives load env sema declare checks \
+    state_test big_test body_test init_test load_test; do
     modules="$modules selfhost/front/fr_$name"
 done
 # The module names have no spaces.

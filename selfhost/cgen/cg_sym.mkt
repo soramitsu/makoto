@@ -1,0 +1,918 @@
+// One loop iteration in terms of the values that start it.
+//
+// Sums are modulo 2^64. They stand only for values of an unsigned 64-bit
+// type, whose arithmetic wraps in the same way in a release. A value that
+// changes to another type loses its sum. Only an unsigned conversion to 64
+// bits starts a new one.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::REFINEDEF_BASE;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_INT;
+use core_ids::TY_REFINED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_VEC;
+use core_ids::UNOP_NOT;
+
+// ---- Terms and sums --------------------------------------------------------
+
+// Records of the analysis of one loop. A term is a kind and one or two
+// numbers, and equal terms share an identity. Every other record is a
+// position in `d`.
+pub struct Pool { pub d: Vec<u64>, pub terms: Vec<u64>, pub f: u64, pub n: usize }
+
+pub const LOCAL: u64 = 0;
+// A chain of struct fields, and the length of a sequence, by their place.
+pub const FIELD: u64 = 1;
+pub const LENGTH: u64 = 2;
+// low + (high-low)/2 for two sums. It lies in low..high unless that is empty.
+pub const MIDDLE: u64 = 3;
+
+const MINUS_ONE: u64 = 18446744073709551615;
+
+pub fn pool(p: &Image, f: u64) -> Pool uses alloc { Pool { d: vec_new(), terms: vec_new(), f: f, n: cg_core::local_count(&p,f) } }
+
+pub fn term_kind(q: &Pool, t: u64) -> u64 { q.terms[(3*t) as usize] }
+pub fn term_part(q: &Pool, t: u64) -> u64 { q.terms[(3*t) as usize+1] }
+pub fn term_other(q: &Pool, t: u64) -> u64 { q.terms[(3*t) as usize+2] }
+
+pub fn term(p: &Image, q: &mut Pool, kind: u64, a: u64, b: u64) -> u64 uses alloc {
+    let count = q.terms.len()/3;
+    for i in 0usize..count {
+        if q.terms[3*i] != kind { continue; }
+        let x = q.terms[3*i+1];
+        let y = q.terms[3*i+2];
+        let equal = if kind == LOCAL { x == a }
+            else { if kind == MIDDLE { same_sum(&q,x,a) && same_sum(&q,y,b) } else { cg_core::same_place(&p,x,a) } };
+        if equal { return i as u64; }
+    }
+    push(&mut q.terms,kind);
+    push(&mut q.terms,a);
+    push(&mut q.terms,b);
+    count as u64
+}
+
+// A sum is its constant, the number of terms, and each term with its factor.
+pub fn constant(q: &Pool, s: u64) -> u64 { q.d[s as usize] }
+pub fn size(q: &Pool, s: u64) -> usize { q.d[(s+1) as usize] as usize }
+pub fn term_at(q: &Pool, s: u64, i: usize) -> u64 { q.d[s as usize+2+2*i] }
+pub fn factor_at(q: &Pool, s: u64, i: usize) -> u64 { q.d[s as usize+3+2*i] }
+
+pub fn constant_sum(q: &mut Pool, c: u64) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,c);
+    push(&mut q.d,0);
+    at
+}
+pub fn term_sum(q: &mut Pool, t: u64) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,0);
+    push(&mut q.d,1);
+    push(&mut q.d,t);
+    push(&mut q.d,1);
+    at
+}
+pub fn local_sum(p: &Image, q: &mut Pool, id: u64) -> u64 uses alloc {
+    let t = term(&p,&mut q,LOCAL,id,0);
+    term_sum(&mut q,t)
+}
+
+// a + b*by
+pub fn combine(q: &mut Pool, a: u64, b: u64, factor: u64) -> u64 uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..size(&q,a) { push(&mut list,term_at(&q,a,i)); push(&mut list,factor_at(&q,a,i)); }
+    for i in 0usize..size(&q,b) {
+        let t = term_at(&q,b,i);
+        let k = factor_at(&q,b,i) *% factor;
+        let mut j = 0usize;
+        while j < list.len() && list[j] != t { j += 2; }
+        if j < list.len() { list[j+1] = list[j+1] +% k; } else { push(&mut list,t); push(&mut list,k); }
+    }
+    let total = constant(&q,a) +% (constant(&q,b) *% factor);
+    let at = constant_sum(&mut q,total);
+    let mut n = 0u64;
+    let mut j = 0usize;
+    while j < list.len() {
+        if list[j+1] != 0 { push(&mut q.d,list[j]); push(&mut q.d,list[j+1]); n += 1; }
+        j += 2;
+    }
+    q.d[(at+1) as usize] = n;
+    at
+}
+pub fn plus(q: &mut Pool, a: u64, b: u64) -> u64 uses alloc { combine(&mut q,a,b,1) }
+pub fn minus(q: &mut Pool, a: u64, b: u64) -> u64 uses alloc { combine(&mut q,a,b,MINUS_ONE) }
+pub fn scaled(q: &mut Pool, a: u64, factor: u64) -> u64 uses alloc {
+    let zero = constant_sum(&mut q,0);
+    combine(&mut q,zero,a,factor)
+}
+
+pub fn same_sum(q: &Pool, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    let n = size(&q,a);
+    if constant(&q,a) != constant(&q,b) || n != size(&q,b) { return false; }
+    for i in 0usize..n {
+        let mut j = 0usize;
+        while j < n && term_at(&q,b,j) != term_at(&q,a,i) { j += 1; }
+        if j == n || factor_at(&q,b,j) != factor_at(&q,a,i) { return false; }
+    }
+    true
+}
+pub fn is_zero(q: &Pool, s: u64) -> bool { size(&q,s) == 0 && constant(&q,s) == 0 }
+
+// The local plus one that a sum consists of, or 0.
+pub fn local_of(q: &Pool, s: u64) -> u64 {
+    if size(&q,s) != 1 || constant(&q,s) != 0 || factor_at(&q,s,0) != 1 { return 0; }
+    let t = term_at(&q,s,0);
+    if term_kind(&q,t) == LOCAL { term_part(&q,t)+1 } else { 0 }
+}
+
+// ---- Accesses and limits ---------------------------------------------------
+
+// An access is the place of a sequence and the sum of its subscript.
+pub fn access(q: &mut Pool, place: u64, index: u64) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,place);
+    push(&mut q.d,index);
+    at
+}
+pub fn access_place(q: &Pool, a: u64) -> u64 { q.d[a as usize] }
+pub fn access_index(q: &Pool, a: u64) -> u64 { q.d[a as usize+1] }
+pub fn same_access(p: &Image, q: &Pool, a: u64, b: u64) -> bool {
+    a == b || (cg_core::same_place(&p,access_place(&q,a),access_place(&q,b)) && same_sum(&q,access_index(&q,a),access_index(&q,b)))
+}
+
+// Every iteration needs low < high, or only low != high.
+pub fn limit(q: &mut Pool, low: u64, high: u64, ordered: bool) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,low);
+    push(&mut q.d,high);
+    push(&mut q.d,if ordered { 1 } else { 0 });
+    at
+}
+pub fn low(q: &Pool, l: u64) -> u64 { q.d[l as usize] }
+pub fn high(q: &Pool, l: u64) -> u64 { q.d[l as usize+1] }
+pub fn ordered(q: &Pool, l: u64) -> bool { q.d[l as usize+2] == 1 }
+pub fn same_limit(q: &Pool, a: u64, b: u64) -> bool {
+    a == b || (ordered(&q,a) == ordered(&q,b) && same_sum(&q,low(&q,a),low(&q,b)) && same_sum(&q,high(&q,a),high(&q,b)))
+}
+// Whether a sum is the middle of the interval that a limit describes.
+pub fn is_middle_of(q: &Pool, s: u64, l: u64) -> bool {
+    if size(&q,s) != 1 || constant(&q,s) != 0 || factor_at(&q,s,0) != 1 || !ordered(&q,l) { return false; }
+    let t = term_at(&q,s,0);
+    term_kind(&q,t) == MIDDLE && same_sum(&q,term_part(&q,t),low(&q,l)) && same_sum(&q,term_other(&q,t),high(&q,l))
+}
+
+// ---- Lists -----------------------------------------------------------------
+
+// A shared list grows at its head: position plus one of [value, rest], or 0.
+pub fn cons(q: &mut Pool, value: u64, rest: u64) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,value);
+    push(&mut q.d,rest);
+    at+1
+}
+pub fn first(q: &Pool, list: u64) -> u64 { q.d[(list-1) as usize] }
+pub fn rest(q: &Pool, list: u64) -> u64 { q.d[list as usize] }
+pub fn has_limit(q: &Pool, list: u64, l: u64) -> bool {
+    let mut at = list;
+    while at != 0 { if same_limit(&q,first(&q,at),l) { return true; } at = rest(&q,at); }
+    false
+}
+fn has_access(p: &Image, q: &Pool, list: u64, a: u64) -> bool {
+    let mut at = list;
+    while at != 0 { if same_access(&p,&q,first(&q,at),a) { return true; } at = rest(&q,at); }
+    false
+}
+// The values in the order in which they were added.
+pub fn sequence(q: &Pool, list: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut at = list;
+    while at != 0 { push(&mut out,0); at = rest(&q,at); }
+    at = list;
+    let mut i = out.len();
+    while at != 0 { i -= 1; out[i] = first(&q,at); at = rest(&q,at); }
+    out
+}
+
+// ---- Values ----------------------------------------------------------------
+
+// A value is its kind and 16 times a payload. 0 stands for no value.
+pub const OTHER: u64 = 1;
+// An unsigned 64-bit integer. The payload is a sum.
+pub const SUM: u64 = 2;
+// A term of a narrower unsigned type, whose own arithmetic wraps earlier.
+pub const NARROW: u64 = 3;
+// A checked subscript of a byte sequence, and the byte itself: an access.
+const INDEX: u64 = 4;
+const BYTE: u64 = 5;
+pub const TRUTH: u64 = 6;
+// The operand that holds another constant.
+pub const CONSTANT: u64 = 7;
+// Twice a limit, plus one if it holds and not if it fails.
+pub const TEST: u64 = 8;
+// Half of a sum, rounded down.
+const HALF: u64 = 9;
+// The integer that this iteration first gave to a local.
+const FIRST: u64 = 10;
+// Two such locals and the set of orders they can have.
+pub const ORDERED: u64 = 11;
+
+pub fn value(kind: u64, part: u64) -> u64 { kind+16*part }
+pub fn value_kind(v: u64) -> u64 { v % 16 }
+pub fn value_part(v: u64) -> u64 { v / 16 }
+
+fn same_value(p: &Image, q: &Pool, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    if a == 0 || b == 0 || value_kind(a) != value_kind(b) { return false; }
+    let k = value_kind(a);
+    let x = value_part(a);
+    let y = value_part(b);
+    if k == SUM || k == HALF { return same_sum(&q,x,y); }
+    if k == INDEX || k == BYTE { return same_access(&p,&q,x,y); }
+    if k == TEST { return x % 2 == y % 2 && same_limit(&q,x/2,y/2); }
+    if k == ORDERED { return q.d[x as usize] == q.d[y as usize] && q.d[x as usize+1] == q.d[y as usize+1] && q.d[x as usize+2] == q.d[y as usize+2]; }
+    if k == CONSTANT {
+        return cg_core::is_int(&p,x) && cg_core::is_int(&p,y) && cg_core::int_type(&p,x) == cg_core::int_type(&p,y) && cg_core::int_value(&p,x) == cg_core::int_value(&p,y);
+    }
+    false
+}
+
+// Sets of orders. The bits stand for less, equal and greater.
+fn orders_of(op: u64) -> u64 {
+    if op == BINOP_LT { 1 } else { if op == BINOP_EQ { 2 } else { if op == BINOP_LE { 3 }
+        else { if op == BINOP_GT { 4 } else { if op == BINOP_NE { 5 } else { if op == BINOP_GE { 6 } else { 0 } } } } } }
+}
+// The same facts about the two values in the other sequence.
+pub fn reversed(set: u64) -> u64 { (set % 2)*4 + (set / 2 % 2)*2 + set / 4 }
+
+// ---- States ----------------------------------------------------------------
+
+// A state is a window of a list, so that a path can be copied: these fields,
+// then the value and the marks of each local.
+const ORDER: usize = 0;
+const OPEN: usize = 1;
+const PURE: usize = 2;
+pub const LIMITS: usize = 3;
+pub const STREAMS: usize = 4;
+pub const READS: usize = 6;
+pub const FACTS: usize = 7;
+pub const ORDERS: usize = 8;
+const VALUES: usize = 9;
+
+// Read before the iteration wrote it, bound in it, and kept for the next.
+pub const ENTRY: u64 = 1;
+pub const BOUND: u64 = 2;
+pub const CARRIED: u64 = 4;
+
+// Orders of the two compared bytes.
+const EQUAL: u64 = 0;
+const LESS: u64 = 1;
+const GREATER: u64 = 2;
+
+pub fn stride(q: &Pool) -> usize { VALUES+2*q.n }
+// Append a state. An open one leaves the comparisons undecided.
+pub fn fresh(q: &Pool, st: &mut Vec<u64>, order: u64, open: bool) uses alloc {
+    push(&mut st,order);
+    push(&mut st,if open { 1 } else { 0 });
+    push(&mut st,1);
+    for _i in 0usize..VALUES-3+2*q.n { push(&mut st,0); }
+}
+pub fn duplicate(st: &mut Vec<u64>, at: usize, n: usize) uses alloc {
+    for i in 0usize..n { let v = st[at+i]; push(&mut st,v); }
+}
+pub fn held(st: &[u64], at: usize, id: u64) -> u64 { st[at+VALUES+id as usize] }
+pub fn set(st: &mut [u64], at: usize, id: u64, v: u64) { st[at+VALUES+id as usize] = v; }
+pub fn marked(q: &Pool, st: &[u64], at: usize, id: u64, mark: u64) -> bool { st[at+VALUES+q.n+id as usize] / mark % 2 == 1 }
+fn mark_local(q: &Pool, st: &mut [u64], at: usize, id: u64, mark: u64) {
+    let i = at+VALUES+q.n+id as usize;
+    if st[i] / mark % 2 == 0 { st[i] += mark; }
+}
+fn is_open(st: &[u64], at: usize) -> bool { st[at+OPEN] == 1 }
+fn is_exact(st: &[u64], at: usize) -> bool { st[at+ORDER] == EQUAL && st[at+OPEN] == 0 }
+
+// The width of an unsigned integer type of up to 64 bits, or 0.
+fn word(p: &Image, ty: u64) -> u64 {
+    if ty == 0 || tag(&p,ty) != TY_INT || cg_types::signed(payload(&p,ty)) { return 0; }
+    let n = cg_types::bits(payload(&p,ty));
+    if n <= 64 { n } else { 0 }
+}
+fn base(p: &Image, ty: u64) -> u64 {
+    let mut t = ty;
+    for _i in 0usize..64 {
+        if tag(&p,t) != TY_REFINED { return t; }
+        t = get(&p,cg_types::def(&p,payload(&p,t)),REFINEDEF_BASE);
+    }
+    t
+}
+// The type of a local or of a chain of struct fields, or 0.
+fn field_type(p: &Image, q: &Pool, place: u64) -> u64 {
+    let mut ty = cg_core::local_type(&p,q.f,cg_core::place_local(&p,place));
+    let list = cg_core::projections(&p,place);
+    for i in 0usize..len(&p,list) {
+        let step = item(&p,list,i);
+        if tag(&p,step) != PROJ_FIELD || tag(&p,ty) != TY_STRUCT { return 0; }
+        let fields = get(&p,cg_types::def(&p,payload(&p,ty)),STRUCTDEF_FIELDS);
+        if payload(&p,step) as usize >= len(&p,fields) { return 0; }
+        ty = get(&p,item(&p,fields,payload(&p,step) as usize),FIELDDEF_TY);
+    }
+    ty
+}
+
+// Read something that keeps its value from the start of the iteration.
+fn entry(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, id: u64, kind: u64, part: u64, ty: u64) -> u64 uses alloc {
+    if held(&st,at,id) != 0 { return OTHER; }
+    mark_local(&q,&mut st,at,id,ENTRY);
+    let n = word(&p,ty);
+    if n == 0 { return OTHER; }
+    let t = term(&p,&mut q,kind,part,0);
+    if n < 64 { return value(NARROW,t); }
+    let s = term_sum(&mut q,t);
+    value(SUM,s)
+}
+fn local(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, id: u64) -> u64 uses alloc {
+    let v = held(&st,at,id);
+    // A checked index is only a subscript of the place it was checked for.
+    if value_kind(v) == INDEX { return OTHER; }
+    if v != 0 { return v; }
+    let ty = cg_core::local_type(&p,q.f,id);
+    entry(&p,&mut q,&mut st,at,id,LOCAL,id,ty)
+}
+pub fn operand(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, o: u64) -> u64 uses alloc {
+    if cg_core::is_copy(&p,o) { return local(&p,&mut q,&mut st,at,payload(&p,o)); }
+    if !cg_core::is_const(&p,o) { return if is_open(&st,at) { OTHER } else { 0 }; }
+    let c = payload(&p,o);
+    if tag(&p,c) == CONSTVAL_BOOL { return value(TRUTH,payload(&p,c)); }
+    if cg_core::is_int(&p,o) {
+        let ty = cg_core::int_type(&p,o);
+        if !cg_types::signed(ty) && cg_types::bits(ty) == 64 {
+            match cg_core::int_value(&p,o) {
+                Some(n) => { let s = constant_sum(&mut q,n as% u64); return value(SUM,s); },
+                None => {},
+            }
+        }
+    }
+    value(CONSTANT,o)
+}
+
+fn load(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, place: u64) -> u64 uses alloc {
+    let list = cg_core::projections(&p,place);
+    let id = cg_core::place_local(&p,place);
+    if list == 0 { return local(&p,&mut q,&mut st,at,id); }
+    let last = item(&p,list,len(&p,list)-1);
+    if tag(&p,last) != PROJ_INDEX {
+        let ty = field_type(&p,&q,place);
+        return entry(&p,&mut q,&mut st,at,id,FIELD,place,ty);
+    }
+    let v = held(&st,at,payload(&p,last));
+    if value_kind(v) == INDEX && cg_core::is_element_of(&p,place,access_place(&q,value_part(v))) { return value(BYTE,value_part(v)); }
+    OTHER
+}
+
+// Whether a type is a sequence. A checked subscript needs an element.
+fn is_sequence(p: &Image, ty: u64, filled: bool) -> bool {
+    if ty == 0 { return false; }
+    let k = tag(&p,ty);
+    k == TY_SLICE || k == TY_VEC || (k == TY_ARRAY && (!filled || get(&p,payload(&p,ty),ARRAYTY_1) != 0))
+}
+fn element(p: &Image, ty: u64) -> u64 { if tag(&p,ty) == TY_ARRAY { get(&p,payload(&p,ty),ARRAYTY_0) } else { payload(&p,ty) } }
+
+// The access plus one of a sequence whose storage and length cannot change
+// in the iteration, or 0.
+fn subscript(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, place: u64, index: u64) -> u64 uses alloc {
+    let id = cg_core::place_local(&p,place);
+    if value_kind(index) != SUM || !is_sequence(&p,field_type(&p,&q,place),true) || held(&st,at,id) != 0 { return 0; }
+    mark_local(&q,&mut st,at,id,ENTRY);
+    access(&mut q,place,value_part(index))+1
+}
+
+// Whether a release can fault here. Its other arithmetic wraps, and its
+// casts truncate.
+fn faults(p: &Image, q: &Pool, op: u64, x: u64, y: u64) -> bool {
+    let shift = op == BINOP_SHL || op == BINOP_SHLWRAP || op == BINOP_SHR;
+    if op != BINOP_DIV && op != BINOP_REM && !shift { return false; }
+    let n = match cg_core::int_value(&p,y) { Some(n) => n, None => { return true; }, };
+    if !shift { return n <= 0; }
+    let mut bits = 0u64;
+    if cg_core::is_read(&p,x) {
+        let ty = base(&p,cg_core::local_type(&p,q.f,payload(&p,x)));
+        if tag(&p,ty) == TY_INT { bits = cg_types::bits(payload(&p,ty)); }
+    } else { if cg_core::is_int(&p,x) { bits = cg_types::bits(cg_core::int_type(&p,x)); } }
+    n < 0 || n >= bits as i128
+}
+
+// The value as the type of `id` represents it. Big integers never wrap, so
+// arithmetic on them would leave the sums behind. A conversion keeps the
+// order of bytes and of loaded values.
+fn typed(p: &Image, q: &Pool, id: u64, v: u64) -> u64 {
+    let ty = base(&p,cg_core::local_type(&p,q.f,id));
+    let k = value_kind(v);
+    let n = word(&p,ty);
+    if (k == SUM || k == HALF) && n != 64 { return OTHER; }
+    if k == NARROW && (n == 0 || n == 64) { return OTHER; }
+    if k == CONSTANT && cg_core::is_int(&p,value_part(v)) && !cg_core::is_int_type(&p,ty,cg_core::int_type(&p,value_part(v))) { return OTHER; }
+    v
+}
+
+fn rvalue(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, rv: u64) -> u64 uses alloc {
+    let k = tag(&p,rv);
+    let r = payload(&p,rv);
+    if k == RVALUE_USE || k == RVALUE_COERCE { return operand(&p,&mut q,&mut st,at,r); }
+    if k == RVALUE_LOAD { return load(&p,&mut q,&mut st,at,r); }
+    if k == RVALUE_LEN {
+        let id = cg_core::place_local(&p,r);
+        if !is_sequence(&p,field_type(&p,&q,r),false) || held(&st,at,id) != 0 { return OTHER; }
+        mark_local(&q,&mut st,at,id,ENTRY);
+        let t = term(&p,&mut q,LENGTH,r,0);
+        let s = term_sum(&mut q,t);
+        return value(SUM,s);
+    }
+    if k == RVALUE_UNARY {
+        let v = operand(&p,&mut q,&mut st,at,get(&p,r,RVUNARY_ARG));
+        if v == 0 { return 0; }
+        if get(&p,r,RVUNARY_OP) != UNOP_NOT { return OTHER; }
+        let part = value_part(v);
+        if value_kind(v) == TRUTH { return value(TRUTH,1-part); }
+        if value_kind(v) == TEST { return value(TEST,if part % 2 == 1 { part-1 } else { part+1 }); }
+        if value_kind(v) == ORDERED {
+            let pair = part as usize;
+            let a = q.d[pair];
+            let b = q.d[pair+1];
+            let set = 7-q.d[pair+2];
+            return ordered_value(&mut q,a,b,set);
+        }
+        return OTHER;
+    }
+    if k == RVALUE_CAST {
+        let v = operand(&p,&mut q,&mut st,at,get(&p,r,RVCAST_ARG));
+        if v == 0 { return 0; }
+        let to = get(&p,r,RVCAST_TO);
+        let whole = !cg_types::signed(to) && cg_types::bits(to) == 64;
+        if value_kind(v) == SUM && whole { return v; }
+        if value_kind(v) == NARROW && whole { let s = term_sum(&mut q,value_part(v)); return value(SUM,s); }
+        // Every byte keeps its value, and so its order, in these types.
+        if value_kind(v) == BYTE && (to == INTTY_U8 || cg_types::bits(to) > 8) { return v; }
+        return OTHER;
+    }
+    // Other values can consume an operand, allocate or fault.
+    if k != RVALUE_BINARY { return 0; }
+    let op = get(&p,r,RVBINARY_OP);
+    let left = get(&p,r,RVBINARY_LHS);
+    let right = get(&p,r,RVBINARY_RHS);
+    if !is_open(&st,at) && faults(&p,&q,op,left,right) { return 0; }
+    let x = operand(&p,&mut q,&mut st,at,left);
+    if x == 0 { return 0; }
+    let y = operand(&p,&mut q,&mut st,at,right);
+    if y == 0 { return 0; }
+    binary(&p,&mut q,&mut st,at,op,x,y)
+}
+
+fn ordered_value(q: &mut Pool, a: u64, b: u64, set: u64) -> u64 uses alloc {
+    let at = q.d.len() as u64;
+    push(&mut q.d,a);
+    push(&mut q.d,b);
+    push(&mut q.d,set);
+    value(ORDERED,at)
+}
+
+fn binary(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, op: u64, x: u64, y: u64) -> u64 uses alloc {
+    let a = value_kind(x);
+    let b = value_kind(y);
+    let s = value_part(x);
+    let t = value_part(y);
+    let add = op == BINOP_ADD || op == BINOP_ADDWRAP;
+    let sums = a == SUM && b == SUM;
+    if sums && add { let r = plus(&mut q,s,t); return value(SUM,r); }
+    if sums && (op == BINOP_SUB || op == BINOP_SUBWRAP) { let r = minus(&mut q,s,t); return value(SUM,r); }
+    if sums && (op == BINOP_MUL || op == BINOP_MULWRAP) {
+        if size(&q,t) == 0 { let k = constant(&q,t); let r = scaled(&mut q,s,k); return value(SUM,r); }
+        if size(&q,s) == 0 { let k = constant(&q,s); let r = scaled(&mut q,t,k); return value(SUM,r); }
+    }
+    if sums && op == BINOP_DIV && is_open(&st,at) && size(&q,t) == 0 && constant(&q,t) == 2 { return value(HALF,s); }
+    if add && ((a == SUM && b == HALF) || (a == HALF && b == SUM)) {
+        let start = if a == SUM { s } else { t };
+        let distance = if a == SUM { t } else { s };
+        let stop = plus(&mut q,start,distance);
+        let m = term(&p,&mut q,MIDDLE,start,stop);
+        let r = term_sum(&mut q,m);
+        return value(SUM,r);
+    }
+    let set = orders_of(op);
+    if set == 0 { return OTHER; }
+    if sums { return tested(&mut q,&mut st,at,op,s,t); }
+    if a == BYTE && b == BYTE { return compared(&p,&q,&mut st,at,set,s,t); }
+    if a == FIRST && b == FIRST && s != t { return ordered_value(&mut q,s,t,set); }
+    OTHER
+}
+
+// Skipped iterations stay strictly inside each tested limit.
+fn tested(q: &mut Pool, st: &mut Vec<u64>, at: usize, op: u64, x: u64, y: u64) -> u64 uses alloc {
+    let swap = op == BINOP_GT || op == BINOP_LE;
+    let is_ordered = op != BINOP_NE && op != BINOP_EQ;
+    let holds = op == BINOP_LT || op == BINOP_GT || op == BINOP_NE;
+    let l = if swap { limit(&mut q,y,x,is_ordered) } else { limit(&mut q,x,y,is_ordered) };
+    let bit = if holds { 1u64 } else { 0u64 };
+    if is_open(&st,at) { return value(TEST,2*l+bit); }
+    if !has_limit(&q,st[at+LIMITS],l) { let before = st[at+LIMITS]; st[at+LIMITS] = cons(&mut q,l,before); }
+    value(TRUTH,bit)
+}
+
+fn compared(p: &Image, q: &Pool, st: &mut Vec<u64>, at: usize, set: u64, x: u64, y: u64) -> u64 {
+    if same_access(&p,&q,x,y) || is_open(&st,at) { return OTHER; }
+    let mut order = st[at+ORDER];
+    if st[at+STREAMS] == 0 {
+        st[at+STREAMS] = x+1;
+        st[at+STREAMS+1] = y+1;
+    } else {
+        let a = st[at+STREAMS]-1;
+        let b = st[at+STREAMS+1]-1;
+        if !(same_access(&p,&q,a,x) && same_access(&p,&q,b,y)) {
+            if !(same_access(&p,&q,a,y) && same_access(&p,&q,b,x)) { return OTHER; }
+            if order != EQUAL { order = if order == LESS { GREATER } else { LESS }; }
+        }
+    }
+    let bit = if order == LESS { set % 2 } else { if order == EQUAL { set / 2 % 2 } else { set / 4 } };
+    value(TRUTH,bit)
+}
+
+pub fn bind(q: &Pool, st: &mut [u64], at: usize, id: u64, v: u64) {
+    mark_local(&q,&mut st,at,id,BOUND);
+    set(&mut st,at,id,v);
+}
+// Write a whole local that can hold its value into the next iteration.
+pub fn assign(q: &Pool, st: &mut [u64], at: usize, id: u64, v: u64) {
+    if !marked(&q,&st,at,id,BOUND) { mark_local(&q,&mut st,at,id,CARRIED); }
+    set(&mut st,at,id,v);
+}
+
+pub fn by_reference(p: &Image, f: u64, id: u64) -> bool {
+    let mode = cg_core::mode_of(&p,f,id);
+    mode != cg_core::NOT_PARAM && mode != PARAMMODE_VALUE
+}
+
+// A binding, a bounds check or an assignment of a whole local. False means
+// that the iteration cannot be followed.
+pub fn step(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, s: u64) -> bool uses alloc {
+    let k = cg_core::kind(&p,s);
+    let r = cg_core::part(&p,s);
+    if k == STMTKIND_LET {
+        let id = cg_core::dst(&p,s);
+        let mut v = rvalue(&p,&mut q,&mut st,at,get(&p,r,STMTLET_RV));
+        if v == 0 {
+            if is_exact(&st,at) { return false; }
+            st[at+PURE] = 0;
+            v = OTHER;
+        }
+        v = typed(&p,&q,id,v);
+        if is_open(&st,at) && (v == OTHER || value_kind(v) == BYTE) && tag(&p,cg_core::local_type(&p,q.f,id)) == TY_INT { v = value(FIRST,id); }
+        bind(&q,&mut st,at,id,v);
+        return true;
+    }
+    if k == STMTKIND_BOUNDSCHECK {
+        let place = get(&p,r,STMTBOUNDSCHECK_PLACE);
+        let index = operand(&p,&mut q,&mut st,at,get(&p,r,STMTBOUNDSCHECK_INDEX));
+        if index == 0 { return false; }
+        let a = subscript(&p,&mut q,&mut st,at,place,index);
+        if !is_open(&st,at) {
+            let known = a != 0 && has_access(&p,&q,st[at+READS],a-1);
+            if !known {
+                if !is_exact(&st,at) { st[at+PURE] = 0; }
+                else {
+                    if a == 0 { return false; }
+                    let before = st[at+READS];
+                    st[at+READS] = cons(&mut q,a-1,before);
+                }
+            }
+        }
+        let ty = field_type(&p,&q,place);
+        let bytes = is_sequence(&p,ty,false) && cg_core::is_int_type(&p,element(&p,ty),INTTY_U8);
+        bind(&q,&mut st,at,get(&p,r,STMTBOUNDSCHECK_DST),if a != 0 && bytes { value(INDEX,a-1) } else { OTHER });
+        return true;
+    }
+    if k != STMTKIND_ASSIGN || !cg_core::is_whole(&p,get(&p,r,STMTASSIGN_PLACE)) { return false; }
+    let v = operand(&p,&mut q,&mut st,at,get(&p,r,STMTASSIGN_SRC));
+    if v == 0 { return false; }
+    let id = cg_core::place_local(&p,get(&p,r,STMTASSIGN_PLACE));
+    if by_reference(&p,q.f,id) {
+        if is_exact(&st,at) { return false; }
+        st[at+PURE] = 0;
+    }
+    assign(&q,&mut st,at,id,v);
+    true
+}
+
+// ---- Whole iterations ------------------------------------------------------
+
+// How a block ends: not followed, at its end, with the next iteration, or
+// out of the loop with 8 times the returned value.
+const LOST: u64 = 0;
+pub const NEXT: u64 = 1;
+pub const AGAIN: u64 = 2;
+pub const LEAVE: u64 = 3;
+
+fn block(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, list: u64, fuel: usize) -> u64
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return LOST; }
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        let k = cg_core::kind(&p,s);
+        let r = cg_core::part(&p,s);
+        if k == STMTKIND_LET || k == STMTKIND_BOUNDSCHECK || (k == STMTKIND_ASSIGN && cg_core::is_whole(&p,get(&p,r,STMTASSIGN_PLACE))) {
+            let done = step(&p,&mut q,&mut st,at,s);
+            if !done { return LOST; }
+        } else if k == STMTKIND_IF {
+            let v = operand(&p,&mut q,&mut st,at,get(&p,r,STMTIF_COND));
+            if v == 0 { return LOST; }
+            if value_kind(v) == TRUTH {
+                let arm = if value_part(v) == 1 { get(&p,r,STMTIF_THEN_BLOCK) } else { get(&p,r,STMTIF_ELSE_BLOCK) };
+                let flow = block(&p,&mut q,&mut st,at,arm,fuel-1);
+                if flow != NEXT { return flow; }
+                continue;
+            }
+            if is_exact(&st,at) { return LOST; }
+            // The skip only pays off if no path resumes the traversal.
+            let other = st.len();
+            let n = stride(&q);
+            duplicate(&mut st,at,n);
+            let a = block(&p,&mut q,&mut st,at,get(&p,r,STMTIF_THEN_BLOCK),fuel-1);
+            let b = block(&p,&mut q,&mut st,other,get(&p,r,STMTIF_ELSE_BLOCK),fuel-1);
+            if a % 8 == LEAVE && b % 8 == LEAVE { cg_text::cut(&mut st,other); return LEAVE; }
+            if a % 8 == LEAVE && b == NEXT { for j in 0usize..n { st[at+j] = st[other+j]; } }
+            else if a == NEXT && b == NEXT { join(&p,&q,&mut st,at,other); }
+            else if !(a == NEXT && b % 8 == LEAVE) { return LOST; }
+            cg_text::cut(&mut st,other);
+            // The result now depends on a value that is not known here.
+            st[at+PURE] = 0;
+        } else if k == STMTKIND_RETURN {
+            let o = get(&p,r,STMTRETURN_VALUE);
+            if o == 0 { return LEAVE; }
+            let mut v = operand(&p,&mut q,&mut st,at,o-1);
+            if v == 0 { return LOST; }
+            // Keep the type of a literal, which a sum does not record.
+            if cg_core::is_const(&p,o-1) && value_kind(v) == SUM { v = value(CONSTANT,o-1); }
+            return if st[at+PURE] == 1 { LEAVE+8*v } else { LEAVE };
+        } else if k == STMTKIND_BREAK || k == STMTKIND_UNREACHABLE { return LEAVE; }
+        else if k == STMTKIND_CONTINUE { return if get(&p,r,LOOPJUMP_DEPTH) == 0 { AGAIN } else { LEAVE }; }
+        else if k == STMTKIND_GHOST { continue; }
+        else if is_exact(&st,at) { return LOST; }
+        else if k == STMTKIND_ASSIGN || k == STMTKIND_DROP { st[at+PURE] = 0; }
+        else if k == STMTKIND_CALL {
+            st[at+PURE] = 0;
+            let id = cg_core::call_dst(&p,s);
+            if id != 0 { bind(&q,&mut st,at,id-1,OTHER); }
+        } else { return LOST; }
+    }
+    NEXT
+}
+
+// Keep the values on which two paths agree.
+fn join(p: &Image, q: &Pool, st: &mut Vec<u64>, at: usize, other: usize) {
+    for i in 0usize..q.n {
+        let id = i as u64;
+        if !same_value(&p,&q,held(&st,at,id),held(&st,other,id)) { set(&mut st,at,id,OTHER); }
+    }
+}
+
+// One complete iteration from the test in the head.
+fn run(p: &Image, q: &mut Pool, st: &mut Vec<u64>, at: usize, s: u64) -> u64 uses alloc {
+    let start = block(&p,&mut q,&mut st,at,cg_core::head(&p,s),64);
+    if start != NEXT { return LOST; }
+    let v = operand(&p,&mut q,&mut st,at,cg_core::cond(&p,s));
+    if v == 0 { return LOST; }
+    if value_kind(v) == TRUTH {
+        if value_part(v) == 0 { return LEAVE; }
+        return block(&p,&mut q,&mut st,at,cg_core::loop_body(&p,s),64);
+    }
+    if is_exact(&st,at) { return LOST; }
+    let flow = block(&p,&mut q,&mut st,at,cg_core::loop_body(&p,s),64);
+    if flow % 8 == LEAVE { LEAVE } else { LOST }
+}
+
+// ---- A common prefix -------------------------------------------------------
+
+// A loop that compares two byte streams and only advances its cursors while
+// the bytes are equal. Every limit that an equal iteration tests and each of
+// its subscripts bound the skip.
+pub struct Plan {
+    pub ok: bool,
+    // Pairs of a cursor and its step, 1 or minus one.
+    pub cursors: Vec<u64>,
+    pub limits: Vec<u64>,
+    pub left: u64,
+    pub right: u64,
+    // The other subscripts, each fixed or advancing by one: access and step.
+    pub reads: Vec<u64>,
+    // What a first difference does: return a value for a smaller and one for
+    // a larger left byte, return a sum, or run the original iteration.
+    pub exit: u64,
+    pub less: u64,
+    pub greater: u64,
+}
+pub const RESUME: u64 = 0;
+pub const VALUES_EXIT: u64 = 1;
+pub const POSITION: u64 = 2;
+
+fn no_plan() -> Plan uses alloc {
+    Plan { ok: false, cursors: vec_new(), limits: vec_new(), left: 0, right: 0, reads: vec_new(), exit: RESUME, less: 0, greater: 0 }
+}
+
+// The change of a sum when every cursor advances by its own step.
+fn change(q: &Pool, s: u64, cursors: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..size(&q,s) {
+        let t = term_at(&q,s,i);
+        if term_kind(&q,t) != LOCAL { continue; }
+        let mut j = 0usize;
+        while j < cursors.len() && cursors[j] != term_part(&q,t) { j += 2; }
+        if j < cursors.len() { total = total +% (factor_at(&q,s,i) *% cursors[j+1]); }
+    }
+    total
+}
+fn is_cursor(cursors: &[u64], id: u64) -> bool {
+    let mut j = 0usize;
+    while j < cursors.len() { if cursors[j] == id { return true; } j += 2; }
+    false
+}
+
+fn is_scalar_constant(p: &Image, v: u64) -> bool { value_kind(v) == TRUTH || (value_kind(v) == CONSTANT && cg_core::is_int(&p,value_part(v))) }
+
+pub fn analyze(p: &Image, q: &mut Pool, s: u64) -> Plan uses alloc {
+    let mut st: Vec<u64> = vec_new();
+    fresh(&q,&mut st,EQUAL,false);
+    let flow = run(&p,&mut q,&mut st,0,s);
+    if (flow != NEXT && flow != AGAIN) || st[STREAMS] == 0 { return no_plan(); }
+    let left = st[STREAMS]-1;
+    let right = st[STREAMS+1]-1;
+
+    // The next iteration starts from the same values except for the cursors.
+    let mut cursors: Vec<u64> = vec_new();
+    for i in 0usize..q.n {
+        let id = i as u64;
+        if !marked(&q,&st,0,id,CARRIED) { continue; }
+        let next = held(&st,0,id);
+        if value_kind(next) != SUM { return no_plan(); }
+        let before = local_sum(&p,&mut q,id);
+        let d = minus(&mut q,value_part(next),before);
+        let factor = constant(&q,d);
+        if size(&q,d) != 0 || (factor != 1 && factor != MINUS_ONE) || marked(&q,&st,0,id,BOUND) { return no_plan(); }
+        push(&mut cursors,id);
+        push(&mut cursors,factor);
+    }
+    for i in 0usize..q.n {
+        let id = i as u64;
+        if marked(&q,&st,0,id,ENTRY) && marked(&q,&st,0,id,BOUND) && !is_cursor(&cursors,id) { return no_plan(); }
+    }
+    if change(&q,access_index(&q,left),&cursors) != 1 || change(&q,access_index(&q,right),&cursors) != 1 { return no_plan(); }
+    // Each distance shrinks by exactly one, so its entry value counts the
+    // iterations.
+    let limits = sequence(&q,st[LIMITS]);
+    if limits.len() == 0 { return no_plan(); }
+    for i in 0usize..limits.len() {
+        let a = change(&q,low(&q,limits[i]),&cursors);
+        let b = change(&q,high(&q,limits[i]),&cursors);
+        if !(a == 1 && b == 0) && !(a == 0 && b == MINUS_ONE) { return no_plan(); }
+    }
+    let all = sequence(&q,st[READS]);
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..all.len() {
+        if same_access(&p,&q,all[i],left) || same_access(&p,&q,all[i],right) { continue; }
+        let factor = change(&q,access_index(&q,all[i]),&cursors);
+        if factor > 1 { return no_plan(); }
+        push(&mut reads,all[i]);
+        push(&mut reads,factor);
+    }
+
+    let mut results = [0u64;2];
+    for i in 0usize..2 {
+        let mut other: Vec<u64> = vec_new();
+        fresh(&q,&mut other,if i == 0 { LESS } else { GREATER },false);
+        other[LIMITS] = st[LIMITS];
+        other[STREAMS] = st[STREAMS];
+        other[STREAMS+1] = st[STREAMS+1];
+        other[READS] = st[READS];
+        let end = run(&p,&mut q,&mut other,0,s);
+        if end % 8 != LEAVE { return no_plan(); }
+        // A limit that no equal iteration tests has not been established.
+        if other[LIMITS] == st[LIMITS] { results[i] = end / 8; }
+    }
+    let a = results[0];
+    let b = results[1];
+    let mut exit = RESUME;
+    if is_scalar_constant(&p,a) && is_scalar_constant(&p,b) { exit = VALUES_EXIT; }
+    else if value_kind(a) == SUM && value_kind(b) == SUM && same_sum(&q,value_part(a),value_part(b)) && cg_core::is_int_type(&p,get(&p,q.f,FUNC_RET),INTTY_USIZE) { exit = POSITION; }
+    Plan { ok: true, cursors: cursors, limits: limits, left: left, right: right, reads: reads, exit: exit, less: a, greater: b }
+}
+
+// ---- Text ------------------------------------------------------------------
+
+// The C text of a sum.
+pub fn sum_text(p: &Image, u: &mut Unit, q: &Pool, s: u64) -> Option<u64> uses alloc {
+    let mut text = 0u64;
+    let mut parts = 0usize;
+    for i in 0usize..size(&q,s) {
+        let t = term_at(&q,s,i);
+        let k = factor_at(&q,s,i);
+        let kind = term_kind(&q,t);
+        if kind == MIDDLE { cg_unit::bad(&mut u,b"the middle of an interval has no entry value"); return None; }
+        let mut v = 0u64;
+        if kind == LENGTH { let l = cg_expr::length(&p,&mut u,term_part(&q,t))?; v = l.text; }
+        else {
+            let r = if kind == LOCAL { cg_expr::slot(&p,&mut u,term_part(&q,t))? } else { cg_expr::place(&p,&mut u,term_part(&q,t))? };
+            let b = cg_types::kind(&u.ty,r.ty);
+            let whole = b == TY_INT && !cg_types::signed(cg_types::inner(&u.ty,r.ty)) && cg_types::bits(cg_types::inner(&u.ty,r.ty)) == 64;
+            v = if whole { r.text } else { f1(&mut u.t,b"(uint64_t)#",r.text) };
+        }
+        let mut one = v;
+        if k != 1 && !(k == MINUS_ONE && parts != 0) {
+            let n = num(&mut u.t,k);
+            one = f2(&mut u.t,b"UINT64_C(#) * #",n,v);
+        }
+        if parts == 0 { text = one; }
+        else if k == MINUS_ONE { text = f2(&mut u.t,b"# - #",text,one); }
+        else { text = f2(&mut u.t,b"# + #",text,one); }
+        parts += 1;
+    }
+    if constant(&q,s) != 0 || parts == 0 {
+        let n = num(&mut u.t,constant(&q,s));
+        text = if parts == 0 { f1(&mut u.t,b"UINT64_C(#)",n) } else { f2(&mut u.t,b"# + UINT64_C(#)",text,n) };
+    }
+    // Only a text with a space needs parentheses.
+    let mut spaced = false;
+    for i in cg_text::start(text)..cg_text::end(text) { if u.t.d[i] == 32 { spaced = true; } }
+    Some(if spaced { f1(&mut u.t,b"(#)",text) } else { text })
+}

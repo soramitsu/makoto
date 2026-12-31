@@ -59,7 +59,7 @@ while IFS=$'\t' read -r key part label reason; do
 done <"$work/span-plan"
 projection_controls grouped
 witness_name
-benchmark mixes "$current" --grouped --difference --reference >"$work/alternate"
+{ cat "$current/selfcheck.rs"; printf ' '; } >"$work/alternate"
 "$mutations" grouped "$current/measure" "$work/body" "$current/$witness" \
     "$work/alternate" "$previous/kernel.o" "$witness" >"$work/machine-edits"
 rehashed_controls "$current" grouped

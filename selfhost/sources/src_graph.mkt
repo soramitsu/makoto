@@ -3,8 +3,8 @@
 // from the root with the place of every declaration on it.
 //
 // A graph is a document:
-//   nodes  {name: {name, at, directory, manifest, edges, paths, missing,
-//           parent, via, active}} in order of discovery
+//   nodes  {name: {name, at, directory, manifest, policy, edges, paths,
+//           missing, parent, via, active}} in order of discovery
 //   order  the names, dependencies before their consumers
 // `at` is the directory the package was found by and `directory` the one that
 // messages show. An edge is {package, path} or {package, registry, version}
@@ -41,6 +41,8 @@ pub const LOCAL: usize = 3;
 pub const EDITABLE: usize = 4;
 // The editable packages in `known`, and the pinned sources of their lock.
 pub const MIXED: usize = 5;
+// The packages in `known` alone, by name.
+pub const KNOWN: usize = 6;
 
 pub struct Source {
     pub kind: usize,
@@ -53,8 +55,11 @@ pub struct Source {
     pub lock: usize,
     // Whether the root may lack the outputs of its generator.
     pub generate: bool,
-    // Packages that were captured before.
-    pub known: Graph
+    // Packages that were captured before. A LOCAL source reads the others.
+    pub known: Graph,
+    // {name: directory} in `d` that a LOCAL source selects whatever a
+    // declaration says, or NONE.
+    pub swaps: usize
 }
 
 // A source of one kind, whose selection is still empty.
@@ -180,6 +185,14 @@ pub fn graph() -> Graph uses alloc {
 }
 
 pub fn node(g: &Graph, name: &[u8]) -> usize { find(&g.d,g.nodes,&name) }
+
+// Give a package that was read on its own its place in a graph.
+pub fn attach(g: &mut Graph, n: usize) uses alloc {
+    let name = text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"name"));
+    cert_value::put_text(&mut g.d,n,b"name",&name);
+    let nodes = g.nodes;
+    cert_value::member(&mut g.d,nodes,&name,n);
+}
 
 fn member(g: &Graph, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&g.d,find(&g.d,n,&name)) }
 
@@ -351,7 +364,9 @@ fn from_object(g: &mut Graph, name: &[u8], o: &src_object::Object, problem: &mut
     let sealed = cert_sources::seal(&mut snapshot,&mut list);
     if !sealed { diag::render_all(&mut problem,&list,&files); return NONE; }
     let source = file(&g,&name,b"Kamotsu.toml");
-    let good = metadata(&mut g,n,&source,&mut list,&mut files);
+    let policy = file(&g,&name,b"Kotowari.toml");
+    let ruled = has_path(&g,n,b"Kotowari.toml");
+    let good = metadata(&mut g,n,&source,&policy,ruled,&mut list,&mut files);
     if !good { diag::render_all(&mut problem,&list,&files); return NONE; }
     let generator = find(&g.d,find(&g.d,n,b"manifest"),b"generator");
     if cert_value::kind(&g.d,generator) == cert_value::NULL { return n; }
@@ -407,22 +422,46 @@ fn file(g: &Graph, name: &[u8], path: &[u8]) -> Vec<u8> uses alloc {
     }
 }
 
-// Read the manifest and list what it declares, with the place of each.
-fn metadata(g: &mut Graph, n: usize, source: &[u8], list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc {
-    if !std::utf8::valid(&source) {
-        let bad = cert_text::fault(&source,0);
-        let mut words = cert_text::copy(b"`Kamotsu.toml` is not UTF-8 (invalid byte at offset ");
-        cert_text::number(&mut words,bad.at as u64);
-        byte(&mut words,41);
-        refuse(&mut list,&words);
-        return false;
+// Whether a file of a package is text. Its place in `files` goes to `id`.
+fn decoded(name: &[u8], source: &[u8], id: &mut [usize], list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc {
+    if std::utf8::valid(&source) {
+        let added = diag::add_source(&mut files,&name,&source);
+        id[0] = added;
+        return true;
     }
-    let id = diag::add_source(&mut files,b"Kamotsu.toml",&source);
-    let m = cert_manifest::read(&source,id,&mut list,&mut g.d);
-    if m == NONE { return false; }
-    let runs = cert_manifest::check_toolchain(&g.d,m,id,b"0.1.0",&mut list);
-    if !runs { return false; }
+    let bad = cert_text::fault(&source,0);
+    let mut words = fill(b"`{}` is not UTF-8 (invalid byte at offset ",&name,b"",b"");
+    cert_text::number(&mut words,bad.at as u64);
+    byte(&mut words,41);
+    refuse(&mut list,&words);
+    false
+}
+
+// Read the manifest and the policy of a package, and list what the manifest
+// declares with the place of each. `policy` is read only when `ruled` says that there is one. Its
+// rules are those of the language that the manifest text names, even when
+// the manifest has errors.
+fn metadata(g: &mut Graph, n: usize, source: &[u8], policy: &[u8], ruled: bool, list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc {
+    let before = diag::count(&list);
+    let mut id = [0usize;1];
+    let mut m = NONE;
+    let known = decoded(b"Kamotsu.toml",&source,&mut id,&mut list,&mut files);
+    let place_id = id[0];
+    if known {
+        m = cert_manifest::read(&source,place_id,&mut list,&mut g.d);
+        if m != NONE { let _runs = cert_manifest::check_toolchain(&g.d,m,place_id,b"0.1.0",&mut list); }
+    }
+    let mut p = cert_value::new();
+    let mut own = NONE;
+    if ruled {
+        let good = decoded(b"Kotowari.toml",&policy,&mut id,&mut list,&mut files);
+        if good { own = cert_policy::read(&policy,id[0],cert_policy::PACKAGE,cert_manifest::is_02(&source),&mut list,&mut p); }
+    }
+    if m == NONE || diag::count(&list) > before { return false; }
+    let rules = cert_policy::package(&mut p,&g.d,m,own);
+    let kept = cert_value::graft(&mut g.d,&p,rules);
     cert_value::member(&mut g.d,n,b"manifest",m);
+    cert_value::member(&mut g.d,n,b"policy",kept);
     let edges = cert_value::put_array(&mut g.d,n,b"edges");
     let mut p = first(&g.d,find(&g.d,m,b"dependencies"));
     while p != NONE {
@@ -437,7 +476,7 @@ fn metadata(g: &mut Graph, n: usize, source: &[u8], list: &mut Diagnostics, file
             cert_value::put_text(&mut g.d,e,&what,&words);
             c = next(&g.d,c);
         }
-        let place = diag::position(&files,id,cert_value::get(&g.d,p,cert_value::LO));
+        let place = diag::position(&files,place_id,cert_value::get(&g.d,p,cert_value::KEY_LO));
         cert_value::put_integer(&mut g.d,e,b"line",place.line as i64);
         cert_value::put_integer(&mut g.d,e,b"column",place.column as i64);
         p = next(&g.d,p);
@@ -495,18 +534,23 @@ fn generator_file(directory: &[u8], path: &[u8], why: &mut Vec<u8>) -> Vec<u8> u
         }
         at = end+1;
     }
-    if reason.len() == 0 {
-        match std::file_snapshot::read(&whole,GENERATOR_LIMIT+1) {
-            Ok(data) => { if data.len() <= GENERATOR_LIMIT { return data; } put(&mut reason,b"generator file exceeds 32 MiB"); },
-            Err(code) => {
-                if code == -27 { put(&mut reason,b"generator file exceeds 32 MiB"); }
-                else { let words = host::message(code); put(&mut reason,&words); }
-            },
-        }
-    }
+    let nothing = cert_text::copy(b"");
+    if reason.len() > 0 { unreadable(&path,&reason,&mut why); return nothing; }
+    let data = match std::file_snapshot::read(&whole,GENERATOR_LIMIT) {
+        Ok(d) => d,
+        Err(code) => {
+            if code == -27 { put(&mut reason,b"generator file exceeds 32 MiB"); }
+            else { let words = host::message(code); put(&mut reason,&words); }
+            unreadable(&path,&reason,&mut why);
+            return nothing;
+        },
+    };
+    data
+}
+
+fn unreadable(path: &[u8], reason: &[u8], why: &mut Vec<u8>) uses alloc {
     let words = fill(b"cannot read generator file {}: {}",&path,&reason,b"");
     put(&mut why,&words);
-    cert_text::copy(b"")
 }
 
 // Capture a generator file of a directory. Its size.
@@ -626,7 +670,7 @@ fn agrees(g: &Graph, s: &Source, n: usize, name: &[u8], dir: &[u8], problem: &mu
 }
 
 // Read the package in a directory. NONE with the reasons in `list`.
-fn local(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &mut Sources) -> usize uses alloc,env,fs {
+pub fn local(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &mut Sources) -> usize uses alloc,env,fs {
     let mut found = diag::diagnostics();
     let mut snapshot = cert_sources::snapshot();
     let whole = cert_sources::scan(&dir,&mut snapshot,&mut found);
@@ -643,7 +687,13 @@ fn local(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &
     let n = cert_value::table(&mut g.d);
     let row = match cert_sources::find(&snapshot,b"Kamotsu.toml") { Some(i) => i, None => { return NONE; }, };
     let source = cert_sources::contents(&snapshot,row);
-    let good = metadata(&mut g,n,&source,&mut list,&mut files);
+    let mut policy: Vec<u8> = vec_new();
+    let mut ruled = false;
+    match cert_sources::find(&snapshot,b"Kotowari.toml") {
+        Some(i) => { let words = cert_sources::contents(&snapshot,i); put(&mut policy,&words); ruled = true; },
+        None => {},
+    }
+    let good = metadata(&mut g,n,&source,&policy,ruled,&mut list,&mut files);
     if !good { return NONE; }
     let name = text(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"name"));
     let paths = cert_value::put_array(&mut g.d,n,b"paths");
@@ -699,12 +749,12 @@ pub fn keep_lock(g: &mut Graph, name: &[u8], data: &[u8]) uses alloc {
 }
 
 // Take over a package that an earlier graph captured, with all its files.
-fn adopt(g: &mut Graph, from: &Graph, m: usize, at: &[u8]) -> usize uses alloc {
+pub fn adopt(g: &mut Graph, from: &Graph, m: usize, at: &[u8]) -> usize uses alloc {
     let name = text(&from.d,find(&from.d,m,b"name"));
     let n = cert_value::table(&mut g.d);
     let mut i = 0usize;
-    while i < 5 decreases 5-i {
-        let part = cert_text::word(b"directory manifest edges paths missing",i);
+    while i < 6 decreases 6-i {
+        let part = cert_text::word(b"directory manifest policy edges paths missing",i);
         let made = cert_value::graft(&mut g.d,&from.d,find(&from.d,m,&part));
         cert_value::member(&mut g.d,n,&part,made);
         i += 1;
@@ -814,6 +864,11 @@ fn language(g: &Graph, n: usize) -> Vec<u8> uses alloc {
 // for a declaration that is left open.
 fn local_target(g: &Graph, s: &Source, dir: &[u8], e: usize, why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
     let nothing = cert_text::copy(b"");
+    if s.swaps != NONE {
+        let package = member(&g,e,b"package");
+        let other = find(&s.d,s.swaps,&package);
+        if other != NONE { return text(&s.d,other); }
+    }
     let path = find(&g.d,e,b"path");
     if path == NONE {
         if s.kind == EDITABLE { return nothing; }
@@ -825,16 +880,18 @@ fn local_target(g: &Graph, s: &Source, dir: &[u8], e: usize, why: &mut Vec<u8>) 
     let words = text(&g.d,path);
     let full = src_object::below(&dir,&words);
     if s.kind == EDITABLE { return editable_path(&s.control,&full,&mut why); }
-    match host::canonical(&full) {
+    let real = match host::canonical(&full) {
         Ok(p) => p,
-        Err(code) => { let shown = host::message(code); put(&mut why,&shown); nothing },
-    }
+        Err(code) => { let shown = host::message(code); put(&mut why,&shown); return nothing; },
+    };
+    real
 }
 
 // The directory that an edge selects, or nothing with the reason.
 fn target(g: &Graph, s: &Source, dir: &[u8], e: usize, why: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
     if s.kind == LOCAL || s.kind == EDITABLE { return local_target(&g,&s,&dir,e,&mut why); }
     let package = member(&g,e,b"package");
+    if s.kind == KNOWN { return package; }
     // An editable package of a mixed graph was resolved when it was captured.
     if s.kind == MIXED && find(&s.d,s.pins,&dir) == NONE { return package; }
     let path = find(&g.d,e,b"path");
@@ -907,10 +964,19 @@ fn is_usable(g: &Graph, n: usize, name: &[u8], dir: &[u8], parent: usize, e: usi
 
 // Read the package at `dir`. NONE with the reasons in `list`.
 fn read(g: &mut Graph, s: &Source, dir: &[u8], list: &mut Diagnostics, files: &mut Sources) -> usize uses alloc,env,fs,time {
-    if s.kind == LOCAL || s.kind == EDITABLE { return local(&mut g,&s,&dir,&mut list,&mut files); }
-    if s.kind == MIXED {
+    if s.kind == LOCAL || s.kind == EDITABLE {
+        let m = at_directory(&s.known,&dir);
+        if m != NONE { return adopt(&mut g,&s.known,m,&dir); }
+        return local(&mut g,&s,&dir,&mut list,&mut files);
+    }
+    if s.kind == MIXED || s.kind == KNOWN {
         let m = node(&s.known,&dir);
         if m != NONE { return adopt(&mut g,&s.known,m,&dir); }
+        if s.kind == KNOWN {
+            let words = fill(b"{} does not select `{}`",&src_lock::FILE,&dir,b"");
+            refuse(&mut list,&words);
+            return NONE;
+        }
     }
     let mut problem: Vec<u8> = vec_new();
     let mut n = pinned(&mut g,&s,&dir,&mut problem);

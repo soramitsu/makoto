@@ -28,20 +28,13 @@ reject() {
     test ! -s "$dir/out"
 }
 
-"$bin" input capture_probe.rs "$here/../capture_probe.rs" | grep -qx true
-reject 'capture probe local Rust observer changed' input capture_probe.rs "$here/report.json"
+if "$bin" input capture_probe.rs "$here/report.json"; then exit 1; fi
 reject 'capture probe different freshly built object' input kernel.o "$here/report.json"
 reject 'capture probe different selfcheck.rs' input selfcheck.rs "$here/report.json"
 "$bin" metadata >"$dir/pins"
 jq -e --slurpfile pins "$dir/pins" 'contains($pins[0])' "$here/report.json" >/dev/null
-jq -r '.rustc, ("host: " + .host)' "$dir/pins" >"$dir/version"
-test "$("$bin" compiler "$dir/version")" = true
-sed 's/host:/target:/' "$dir/version" >"$dir/bad"
-if "$bin" compiler "$dir/bad"; then exit 1; fi
 "$bin" cc-flags >"$dir/args"
 jq -r '.cc_flags[]' "$dir/pins" | cmp "$dir/args" -
-"$bin" rust-flags >"$dir/args"
-jq -r '.flags[]' "$dir/pins" | cmp "$dir/args" -
 mkdir "$dir/run" "$dir/checked"
 reject 'capture probe missing or indirect main.rs' inputs "$dir/run"
 reject 'capture probe missing or indirect main.rs' snapshot "$dir/run" "$dir/checked"

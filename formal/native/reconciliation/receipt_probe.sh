@@ -178,7 +178,6 @@ measured_probe() {
             # independently pin every source again before editing its bytes.
             capture_root=$run
             "$checker" inputs "$capture_root" >/dev/null
-            "$checker" input capture_probe.rs "$here/capture_probe.rs" >/dev/null
         fi
     fi
     if [[ $report ]]; then cp "$report" "$work/report"; fi
@@ -195,7 +194,11 @@ measured_probe() {
             cmp "$work/report" "$work/independent"
         fi
     fi
-    if [[ $output ]]; then (set -C; cat "$work/report" >"$output"); fi
+    if [[ $output && $kind == capture ]]; then
+        (set -C; cat "$work/record" >"$output")
+    elif [[ $output ]]; then
+        (set -C; cat "$work/report" >"$output")
+    fi
     case $mode in
         checked) cat "$work/report" ;;
         labels)

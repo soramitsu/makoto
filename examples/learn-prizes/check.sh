@@ -35,6 +35,30 @@ cp "$here/build.sh" "$here/check.sh" "$run/"
     uname -sm
 } > "$run/environment"
 # Independent single-file enumerations and certificate generators.
+wedge_check() (
+    set -eu
+    src=$root/examples/learn-diophantine/validation/check-six.mkt
+    sh "$root/selfhost/maintainer/reference-input.sh" "$src" "$d/six-src" -- > six.input
+    "$MAKOTO_SEED" < six.input > six.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST six.c -o six.tests
+    ./six.tests
+    "${CC:-cc}" "$@" six.c -o six.study
+    grep '^new,' wedges.txt | cut -d, -f6-11 | sed 's/^/+,/' > sixes.csv
+    ./six.study < sixes.csv > roots.csv
+    grep -qx 'sixes=934' roots.csv
+    sed '1s/^+,1896131266184921529\//+,1896131266184921530\//' sixes.csv > bad-six.csv
+    if ./six.study < bad-six.csv > bad-six.log 2>&1; then exit 1; fi
+    grep -qx 'invalid six' bad-six.log
+    sed '$d' wedges-input.csv > wedges-short.csv
+    if ./study --wedges < wedges-short.csv > wedges-short.log 2>&1; then exit 1; fi
+    grep -qx 'invalid wedge rows' wedges-short.log
+    rm six.c six.tests six.study "$d/six-src/main.mkt"
+    rmdir "$d/six-src"
+)
 moon_check() (
     set -eu
     label=$1
@@ -53,7 +77,7 @@ moon_check() (
     "${CC:-cc}" "$@" "$label.c" -o "$label.study"
     "./$label.study" > "$label.txt"
     rm "$label.c" "$label.tests" "$label.study"
-    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ]; then
+    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ] || [ "$label" = rainbow19 ]; then
         cmp "$src/expected.txt" "$label.txt"
     elif [ "$label" = twelve ]; then
         grep -q ' survivors=0$' "$label.txt"
@@ -192,6 +216,44 @@ elf_rivals() (
     grep -q 'invalid inputs' rivals-choose-refused.log
     test ! -e rivals-invalid.csv
 )
+elf_order() (
+    set -eu
+    src=$root/examples/learn-elf-calculator/validation/order.mkt
+    "$MAKOTO_SEED" < "$src" > order.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST order.c -o order.tests
+    ./order.tests
+    "${CC:-cc}" "$@" order.c -o order.gen
+    ./order.gen > order-input.csv
+    rm order.c order.tests order.gen
+    for arm in forest first balanced shuffle learn width; do
+        set -- ./study "--audit-$arm" order-input.csv "order-$arm.csv"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" > "order-$arm.log" 2> "order-$arm.time"
+        tail -1 "order-$arm.log" > "order-$arm.txt"
+        ./study --check-example order-input.csv "order-$arm.csv" > "order-$arm-replay.txt"
+        cmp "order-$arm.txt" "order-$arm-replay.txt"
+    done
+    sed '$d' order-forest.csv > order-short.csv
+    if ./study --check-example order-input.csv order-short.csv > order-refused.log 2>&1; then exit 1; fi
+    grep -q 'invalid batch' order-refused.log
+)
+elf_finish() (
+    set -eu
+    for batch in order rivals; do
+        set -- ./study --audit-finish "$batch-input.csv" "$batch-finish.csv"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" > "$batch-finish.log" 2> "$batch-finish.time"
+        tail -1 "$batch-finish.log" > "$batch-finish.txt"
+        ./study --check-example "$batch-input.csv" "$batch-finish.csv" > "$batch-finish-replay.txt"
+        cmp "$batch-finish.txt" "$batch-finish-replay.txt"
+    done
+)
 elf_choose() (
     set -eu
     src=$root/examples/learn-elf-calculator
@@ -217,6 +279,8 @@ elf_choose() (
     done
     elf_blind
     elf_rivals
+    elf_order
+    elf_finish
     rm choose.c choose.tests choose.study
     rm -r selector
 )
@@ -299,6 +363,7 @@ study() (
                 moon_check core12
                 moon_check core11pair
                 moon_check nineteen-a
+                moon_check rainbow19
                 moon_check runs19
                 moon_check bipyramid
                 bipyramid_check
@@ -363,6 +428,14 @@ study() (
                 "$d/study" --local-powers > local-powers.txt
                 if "$d/study" --local-powers extra > local-powers-refused.log 2>&1; then exit 1; fi
                 grep -q 'usage:' local-powers-refused.log
+                {
+                    cat fans-input.csv
+                    grep -E '^(beyond|trial),' fans.txt
+                    grep '^six,' fans.txt
+                    grep '^row,' local-powers.txt | cut -d, -f1-5
+                } > wedges-input.csv
+                "$d/study" --wedges < wedges-input.csv > wedges.txt
+                wedge_check
                 if "$d/study" --quartic-slopes extra > quartic-slopes-refused.log 2>&1; then exit 1; fi
                 grep -q 'usage:' quartic-slopes-refused.log
                 if "$d/study" --slopes extra > slopes-refused.log 2>&1; then exit 1; fi

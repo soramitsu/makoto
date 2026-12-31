@@ -20,7 +20,7 @@ else:
     import arm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crates/makoto-cgen/benchmarks/reconciliation"))
-from run import compile_commands
+import mixes
 import order_gate
 import blocked
 
@@ -285,37 +285,34 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
     return summary
 
 
-def relink(evidence):
-    """Rebuild both grouped links without executing the retained programs."""
+def objects(evidence):
+    """Rebuild the C object behind both grouped links and compare the retained pairs.
+
+    The links also contain a retired benchmark driver. Its sources are checked
+    against the pinned digests and both links are read as data.
+    """
     from tempfile import TemporaryDirectory
     import core_binding
-    compiler,linker = compile_commands(True)
-    versions = {exe:subprocess.check_output([exe,"--version"],text=True).splitlines()[0]
-                for exe in ("clang","rustc")}
-    report = dict(versions=versions)
+    compiler = mixes.archived_commands("thread")[0]
+    version = subprocess.check_output([compiler[0],"--version"],text=True).splitlines()[0]
+    report = dict(versions={compiler[0]:version})
     for kind in ("chain","slices"):
         expected = blocked.matched.inputs(kind,blocked.BUILD)
         archive = evidence/"niuepay-vector"/kind
-        with TemporaryDirectory(prefix="grouped-rebuild-") as scratch:
+        with TemporaryDirectory(prefix="grouped-object-") as scratch:
             folder = Path(scratch)/kind
             folder.mkdir()
             (folder/"kernel.c").write_bytes(blocked.kernel(evidence))
             for name in ("main.rs","oracles.rs","selfcheck.rs","timing.rs"):
                 (folder/name).write_bytes(core_binding.read_regular(archive/name,0x80000,"invalid driver"))
-            pins = dict(kind=kind,inputs=expected)
-            for stage,command in (("sources",compiler),("object",linker)):
-                arm.run_checker("reconciliation/study_reports",["relink-"+stage],
-                                   [arm.encoded(pins),arm.encoded(PLAN)],trailing=[folder])
-                subprocess.run(command,check=True,cwd=folder)
-            rebuilt = blocked.matched.image(folder,blocked.BUILD)
-            images = [arm.compare_images(evidence/base/kind/"measure",folder/"measure")
-                      for base in ("niuepay-vector","niuepay-vector-rebuild")]
-            # Preserve field order in the published comparison and input ledgers.
-            record = dict(pins,images=images,rebuilt=rebuilt,batch=blocked.BUILD.batch[kind],
-                          compiler=compiler,linker=linker)
-            raw = json.dumps(record,separators=(",",":"),allow_nan=False).encode()
-            report[kind] = json.loads(arm.run_checker("reconciliation/study_reports",["relink"],
-                                                        [raw,arm.encoded(PLAN)]))
+            pins = [arm.encoded(dict(kind=kind,inputs=expected)),arm.encoded(PLAN)]
+            arm.run_checker("reconciliation/study_reports",["relink-sources"],pins,trailing=[folder])
+            subprocess.run(compiler,check=True,cwd=folder)
+            arm.run_checker("reconciliation/study_reports",["relink-object"],pins,trailing=[folder])
+        links = [evidence/base/kind/"measure" for base in ("niuepay-vector","niuepay-vector-rebuild")]
+        images = [blocked.matched.mixes.digest(link) for link in links]
+        require(images == [pair[kind] for pair in IMAGES],"changed grouped image")
+        report[kind] = dict(inputs=expected,compiler=compiler,images=arm.compare_images(*links))
     return report
 
 
@@ -525,7 +522,8 @@ if __name__ == "__main__":
         raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--relink", action="store_true", help="rebuild both grouped links without timing")
+    modes.add_argument("--objects", action="store_true",
+                       help="rebuild the C object of both grouped links and compare the retained pairs")
     modes.add_argument("--consistency", action="store_true", help="replay all five collected studies")
     modes.add_argument("--grouped", action="store_true", help="replay both retained grouped studies")
     modes.add_argument("--replicas", action="store_true", help="check four grouped studies and links")
@@ -537,10 +535,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.study and not args.replicas:
         parser.error("--study requires --replicas")
-    if args.relink:
+    if args.objects:
         if args.tools or args.lean_bin or args.sail or args.output:
-            parser.error("--relink takes only --evidence")
-        print(json.dumps(relink(args.evidence),indent=2))
+            parser.error("--objects takes only --evidence")
+        print(json.dumps(objects(args.evidence),indent=2))
         raise SystemExit
     if args.grouped or args.replicas or args.consistency:
         if args.tools or args.lean_bin or args.sail:

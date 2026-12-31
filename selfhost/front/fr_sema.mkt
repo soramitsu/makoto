@@ -357,10 +357,11 @@ pub fn force_type(e: &mut Env, t: usize, place: Span) -> bool uses alloc {
     let body = define_type(&mut e, t);
     // A cycle found inside has already marked the entry.
     if h(&e, at, fr_state::TYPE_STATE) == fr_state::FAILED { return false; }
-    let ok = match body {
-        Some(b) => { set(&mut e, at, fr_state::TYPE_KIND, b.kind); set(&mut e, at, fr_state::TYPE_BODY, b.body); true },
-        None => false,
-    };
+    let mut ok = false;
+    match body {
+        Some(b) => { set(&mut e, at, fr_state::TYPE_KIND, b.kind); set(&mut e, at, fr_state::TYPE_BODY, b.body); ok = true; },
+        None => {},
+    }
     fr_state::settle(&mut e, at, fr_state::TYPE_STATE, ok);
     ok
 }
@@ -566,14 +567,18 @@ pub fn enum_variants(e: &mut Env, id: u64) -> usize uses alloc {
         if h(&e, s, fr_state::SYNTH_INFO) != 0 { return h(&e, s, fr_state::SYNTH_INFO); }
         let types = h(&e, s, fr_state::SYNTH_TYPES);
         let one = item(&e, types, 0);
-        let good = [synth_field(&mut e, 0, one)];
+        let field = synth_field(&mut e, 0, one);
+        let good = [field];
         let one = item(&e, types, 1);
-        let bad = [synth_field(&mut e, 0, one)];
+        let field = synth_field(&mut e, 0, one);
+        let bad = [field];
         let good_fields = list(&mut e, &good);
         let bad_fields = list(&mut e, &bad);
         let ok_word = text(&mut e, b"Ok");
         let err_word = text(&mut e, b"Err");
-        let both = [variant_info(&mut e, ok_word, syn_ast::SHAPE_TUPLE, good_fields), variant_info(&mut e, err_word, syn_ast::SHAPE_TUPLE, bad_fields)];
+        let first = variant_info(&mut e, ok_word, syn_ast::SHAPE_TUPLE, good_fields);
+        let second = variant_info(&mut e, err_word, syn_ast::SHAPE_TUPLE, bad_fields);
+        let both = [first, second];
         let info = list(&mut e, &both);
         set(&mut e, s, fr_state::SYNTH_INFO, info);
         return info;
@@ -1559,7 +1564,8 @@ fn ensure_record(e: &mut Env, t: usize, g: usize) -> bool uses alloc {
     let r = record_bindings(&mut e, t, g);
     e.active_records -= 1;
     let mut bindings = 0usize;
-    let mut ok = match r { Some(b) => { bindings = b; true }, None => false, };
+    let mut ok = false;
+    match r { Some(b) => { bindings = b; ok = true; }, None => {}, }
     let mut depth = 1usize;
     if ok {
         // Earlier instances and aliases are not on the active stack.

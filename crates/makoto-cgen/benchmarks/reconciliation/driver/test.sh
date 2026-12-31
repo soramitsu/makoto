@@ -68,8 +68,9 @@ pin 54b736583206f14b9c2e3c86842edf865e9285f6b73a89bb95e4ad7a546d41a6 "$work/colu
 line '5 3 8 5' "$("$run" fault)" 'bounded caller refusal'
 
 # Controls. Each must fail, or return its own wrong result.
-sh "$here/build.sh" --control "$work/control" "$work/kernel.o"
-if "$work/control" check > "$work/broken"; then fail 'accepted the oracle with known errors'; fi
+# The boundary sets alone must expose the altered oracle.
+sh "$here/build.sh" --control "$work/control" "$work/kernel.o" -O1
+if "$work/control" check 0 0 > "$work/broken"; then fail 'accepted the oracle with known errors'; fi
 line 'total 6664493 checks, 8208 mismatches' "$(grep '^total ' "$work/broken")" 'oracle control'
 if "$work/control" mixes 4 original "$work/broken-mixes" "$work/broken-trials" > /dev/null 2>&1; then
     fail 'accepted wrong retail totals'

@@ -3,10 +3,11 @@
 #   sh check.sh SEED [WORK]
 # JOBS limits the parallel jobs, 3 by default. WORK keeps the logs and
 # programs. By default it is a temporary directory that a passing run
-# removes. LAST is the number of random programs, 40 by default.
+# removes. LAST is the number of random programs, 40 by default, and NICE
+# the priority to run at, 10 by default.
 set -eu
 jobs=${JOBS:-3}
-[ "$#" -ge 1 ] || { sed -n '2,6s/^# *//p' "$0" >&2; exit 2; }
+[ "$#" -ge 1 ] || { sed -n '2,7s/^# *//p' "$0" >&2; exit 2; }
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 seed=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 case $(uname -sm) in 'Darwin arm64') ;; *) echo 'This check needs an arm64 Mac.' >&2; exit 2 ;; esac
@@ -18,7 +19,7 @@ if [ "$#" -ge 2 ]; then
 else
     work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-arm64-check.XXXXXXXX")
 fi
-renice -n 10 $$ > /dev/null 2>&1 || true
+renice -n "${NICE:-10}" $$ > /dev/null 2>&1 || true
 
 sh "$here/build.sh" tool "$seed" "$work/arm64"
 # The checks do not depend on each other. The mutations use the references

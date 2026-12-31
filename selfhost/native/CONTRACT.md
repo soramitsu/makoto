@@ -325,6 +325,7 @@ message:
 | One slot, one global, all globals together | below 2 GiB each |
 | One frame, counted with 8 bytes for every register | below 2 GiB |
 | A position | below 2^32 |
+| Blocks of one function times its registers, in groups of 64 | 2^31 |
 | The Flow text | 512 MiB |
 
 If the backend itself runs out of memory, that is an assertion fault of the

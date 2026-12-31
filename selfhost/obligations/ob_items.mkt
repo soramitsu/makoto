@@ -143,7 +143,7 @@ pub const OB_FACTS: usize = 8;
 pub const OB_CLAIM: usize = 9;
 pub const OB_SITE: usize = 10;
 
-pub struct Obligations { pub list: Vec<u64>, marks: Vec<u64> }
+pub struct Obligations { pub list: Vec<u64> }
 
 fn plain_ident(w: &mut World, id: u64, what: &[u8], span: u64) -> Option<()> uses alloc {
     let n = ob_world::ident(&mut w,id,&what,span)?;
@@ -534,7 +534,7 @@ fn example_item(w: &mut World, e: u64) -> Option<()> uses alloc {
 }
 
 // Number the drafts of an item and append them to the list.
-fn close_item(w: &mut World, o: &mut Obligations, named: u64, kind: u64, row: u64) -> Option<()> uses alloc {
+fn close_item(w: &mut World, o: &mut Obligations, marks: &mut Vec<u64>, named: u64, kind: u64, row: u64) -> Option<()> uses alloc {
     let n = w.drafts.len()/DRAFT;
     // A stable order by key: raise order within a key.
     let mut order: Vec<usize> = vec_new();
@@ -575,8 +575,8 @@ fn close_item(w: &mut World, o: &mut Obligations, named: u64, kind: u64, row: u6
         cat(&mut text,b".");
         cat_number(&mut text,count);
         let id = name(&text,&mut w.t);
-        while o.marks.len() <= id as usize { push(&mut o.marks,0); }
-        if o.marks[id as usize] != 0 {
+        while marks.len() <= id as usize { push(&mut marks,0); }
+        if marks[id as usize] != 0 {
             let mut m: Vec<u8> = vec_new();
             cat(&mut m,b"two obligations have the identity `");
             cat(&mut m,&text);
@@ -584,7 +584,7 @@ fn close_item(w: &mut World, o: &mut Obligations, named: u64, kind: u64, row: u6
             fail(&mut w,b"U0003",span,&m);
             return None;
         }
-        o.marks[id as usize] = 1;
+        marks[id as usize] = 1;
         let mut place_of = 0u64;
         if key != DECL && key != END { place_of = key; }
         let xs = [id, class as u64, kind, row, span, w.drafts[d+3], w.drafts[d+4], w.drafts[d+5], w.drafts[d+6], w.drafts[d+7], place_of];
@@ -592,7 +592,7 @@ fn close_item(w: &mut World, o: &mut Obligations, named: u64, kind: u64, row: u6
         assert ok;
         vec_extend_from_slice(&mut o.list,&xs);
     }
-    w.drafts = vec_new();
+    while w.drafts.len() > 0 { let end = w.drafts.len()-1; let gone = vec_remove(&mut w.drafts,end); }
     Some(())
 }
 
@@ -634,25 +634,34 @@ fn admit(w: &mut World) -> Option<()> uses alloc {
 
 // Distinct names in ascending order, separated by commas.
 fn sorted_names(w: &World, names: &[u64], out: &mut Vec<u8>) uses alloc {
-    let mut last: Vec<u8> = vec_new();
-    let mut count = 0usize;
+    let mut last = 0u64;
     for round in 0usize..names.len() {
-        let mut best: Vec<u8> = vec_new();
-        let mut found = false;
+        let mut best = 0u64;
         for i in 0usize..names.len() {
-            let text = name_text(&w,names[i]);
-            if count > 0 && std::byte_index::compare(&text,&last) <= 0 { continue; }
-            if !found || std::byte_index::compare(&text,&best) < 0 { best = copy(&text); found = true; }
+            if last != 0 && !before(&w,last,names[i]) { continue; }
+            if best == 0 || before(&w,names[i],best) { best = names[i]; }
         }
-        if !found { return; }
-        if count > 0 { cat(&mut out,b", "); }
-        cat(&mut out,&best);
-        last = copy(&best);
-        count += 1;
+        if best == 0 { return; }
+        if last != 0 { cat(&mut out,b", "); }
+        let text = name_text(&w,best);
+        cat(&mut out,&text);
+        last = best;
     }
+}
+fn before(w: &World, a: u64, b: u64) -> bool uses alloc {
+    let x = name_text(&w,a);
+    let y = name_text(&w,b);
+    std::byte_index::compare(&x,&y) < 0
 }
 
 pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
+    let mut o = Obligations { list: vec_new() };
+    fill(&mut w,&mut o)?;
+    Some(o)
+}
+
+// The same into a given list, for a caller that goes on after a refusal.
+pub fn fill(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc {
     admit(&mut w)?;
     let root = w.p.root;
     let types = get(&w.p,root,PROGRAM_TYPES);
@@ -672,7 +681,7 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         else { fail(&mut w,b"U0009",span,b"contract cases and models are not supported by this generator"); }
         return None;
     }
-    let mut o = Obligations { list: vec_new(), marks: vec_new() };
+    let mut marks: Vec<u64> = vec_new();
     for i in 0usize..len(&w.p,types) {
         let d = item(&w.p,types,i);
         if tag(&w.p,d) != TYPEDEF_REFINE { continue; }
@@ -683,7 +692,7 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         w.item = shown;
         let named = item_name(&mut w,label,span)?;
         refinement_type(&mut w,r)?;
-        close_item(&mut w,&mut o,named,REFINEMENT_ITEM,0)?;
+        close_item(&mut w,&mut o,&mut marks,named,REFINEMENT_ITEM,0)?;
     }
     for i in 0usize..len(&w.p,spec_fns) {
         let f = item(&w.p,spec_fns,i);
@@ -693,7 +702,7 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         w.item = shown;
         let named = callable_name(&mut w,label,span)?;
         spec_function(&mut w,i as u64,f)?;
-        close_item(&mut w,&mut o,named,SPEC_ITEM,0)?;
+        close_item(&mut w,&mut o,&mut marks,named,SPEC_ITEM,0)?;
     }
     for i in 0usize..len(&w.p,lemmas) {
         let l = item(&w.p,lemmas,i);
@@ -706,7 +715,7 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         let assumed = get(&w.p,l,LEMMA_BODY) == 0;
         let kind = if assumed { AXIOM_ITEM } else { LEMMA_ITEM };
         let row = if assumed { 0u64 } else { (nf+i+1) as u64 };
-        close_item(&mut w,&mut o,named,kind,row)?;
+        close_item(&mut w,&mut o,&mut marks,named,kind,row)?;
     }
     for i in 0usize..nf {
         let f = item(&w.p,fns,i);
@@ -717,7 +726,7 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         w.item = shown;
         let named = callable_name(&mut w,label,span)?;
         function_item(&mut w,i as u64,f)?;
-        close_item(&mut w,&mut o,named,FUNCTION_ITEM,(i+1) as u64)?;
+        close_item(&mut w,&mut o,&mut marks,named,FUNCTION_ITEM,(i+1) as u64)?;
     }
     for i in 0usize..len(&w.p,examples) {
         let e = item(&w.p,examples,i);
@@ -727,8 +736,8 @@ pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
         w.item = shown;
         let named = example_name(&mut w,label,span)?;
         example_item(&mut w,e)?;
-        close_item(&mut w,&mut o,named,EXAMPLE_ITEM,0)?;
+        close_item(&mut w,&mut o,&mut marks,named,EXAMPLE_ITEM,0)?;
     }
     w.item = 0;
-    Some(o)
+    Some(())
 }

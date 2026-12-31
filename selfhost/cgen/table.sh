@@ -12,7 +12,8 @@ OPTIMIZE=${OPTIMIZE:--O1} sh "$root/selfhost/build-tool.sh" "$seed" "$root/selfh
 src=$root/crates/makoto-cgen/src
 set -- "${2:-check}"
 "$tmp/table" "$root/selfhost/cgen/fragments.c" "$src/utf8.c" "$src/crc64.c" "$src/copy_crc.c" "$src/crc16.c" \
-    "$src/sha256.c" "$src/sha256/byte_pair.c" "$src/sha256/arm64.h" "$src/unroll.h" "$src/checked_product.h" \
+    "$src/sha256.c" "$src/sha256/byte_pair.c" "$src/sha256/arm64.h" \
+    "$src/sha256/rounds.metal" "$src/unroll.h" "$src/checked_product.h" \
     "$src/checked_sum.h" "$src/bigint.h" "$src/env_lookup.h" "$src/test_world.c" "$src/stream_prefix.h" \
     "$src/parallel.c" > "$tmp/cg_files.mkt"
 case $1 in

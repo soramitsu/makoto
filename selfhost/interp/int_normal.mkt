@@ -1,0 +1,177 @@
+// Deterministic reduction of closed tests. Only the direct assertions of a
+// test take part: contracts of its callees, loop invariants and all other
+// obligations keep their own proofs. The goal generator and the interpreter
+// share `closed_assertions`, which inspects the program before any run.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use int_state::Exec;
+use int_state::RUNNING;
+
+// Bounds of a proof. No option or default of the interpreter changes them.
+pub const MAX_STEPS: u64 = 100000000;
+pub const MAX_CALL_DEPTH: u64 = 2000;
+pub const MAX_SPEC_STEPS: u64 = 2000000;
+pub const MAX_SPEC_DEPTH: u64 = 1000;
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+fn mark(seen: &mut Vec<u64>, k: u64) -> bool uses alloc {
+    let w = (k/64) as usize;
+    int_heap::grow(&mut seen,w+1);
+    let bit = 1u64 << ((k%64) as u32);
+    if seen[w] & bit != 0 { return false; }
+    seen[w] = seen[w] | bit;
+    true
+}
+
+// Walk every branch of the transitive calls of `root`, reachable or not.
+// Some host operations have no effect, so every intrinsic is refused. For a
+// test, `sites` receives one bit per site of a direct assertion.
+fn scan(p: &Image, root: u64, test: bool, sites: &mut Vec<u64>) -> bool uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let mut functions: Vec<u64> = vec_new();
+    let mut seen: Vec<u64> = vec_new();
+    let mut blocks: Vec<u64> = vec_new();
+    add(&mut functions,root);
+    let first = mark(&mut seen,root);
+    let mut left = 1usize;
+    while left > 0 {
+        left -= 1;
+        let id = vec_remove(&mut functions,left);
+        if id >= len(&p,fns) as u64 { return false; }
+        let f = item(&p,fns,id as usize);
+        if !test && get(&p,f,core_ids::FUNC_TEST) == 1 { return false; }
+        if get(&p,f,core_ids::FUNC_PARTIAL) == 1 || len(&p,get(&p,f,core_ids::FUNC_EFFECTS)) > 0 || get(&p,f,core_ids::FUNC_INTRINSIC) != 0 { return false; }
+        let body = get(&p,f,core_ids::FUNC_BODY);
+        if body == 0 { return false; }
+        add(&mut blocks,body-1);
+        let mut waiting = 1usize;
+        while waiting > 0 {
+            waiting -= 1;
+            let block = vec_remove(&mut blocks,waiting);
+            for i in 0usize..len(&p,block) {
+                let s = item(&p,block,i);
+                let kind = get(&p,s,core_ids::STMT_KIND);
+                let k = tag(&p,kind);
+                let a = payload(&p,kind);
+                if k == core_ids::STMTKIND_CALL {
+                    let target = payload(&p,get(&p,a,core_ids::STMTCALL_CALLEE));
+                    if test && target == root { return false; }
+                    let args = get(&p,a,core_ids::STMTCALL_ARGS);
+                    for j in 0usize..len(&p,args) { if tag(&p,item(&p,args,j)) == core_ids::ARG_SCRATCH { return false; } }
+                    if mark(&mut seen,target) { add(&mut functions,target); left += 1; }
+                }
+                else if k == core_ids::STMTKIND_IF {
+                    let yes = get(&p,a,core_ids::STMTIF_THEN_BLOCK);
+                    let no = get(&p,a,core_ids::STMTIF_ELSE_BLOCK);
+                    add(&mut blocks,yes);
+                    add(&mut blocks,no);
+                    waiting += 2;
+                }
+                else if k == core_ids::STMTKIND_SWITCH {
+                    let arms = get(&p,a,core_ids::STMTSWITCH_ARMS);
+                    for j in 0usize..len(&p,arms) {
+                        let arm = get(&p,item(&p,arms,j),core_ids::SWITCHARM_BODY);
+                        add(&mut blocks,arm);
+                        waiting += 1;
+                    }
+                }
+                else if k == core_ids::STMTKIND_WHILE {
+                    let head = get(&p,a,core_ids::STMTWHILE_HEAD);
+                    let inner = get(&p,a,core_ids::STMTWHILE_BODY);
+                    add(&mut blocks,head);
+                    add(&mut blocks,inner);
+                    waiting += 2;
+                }
+                else if k == core_ids::STMTKIND_GHOST {
+                    if test && id == root {
+                        if tag(&p,a) != core_ids::GHOSTKIND_ASSERT { return false; }
+                        let new = mark(&mut sites,get(&p,s,core_ids::STMT_SITE));
+                    }
+                }
+                else if k == core_ids::STMTKIND_SPAWN || k == core_ids::STMTKIND_WITHLOCK { return false; }
+            }
+        }
+    }
+    true
+}
+
+// The sites of the direct assertions of a closed test in ascending order,
+// or false when the test is left to modular verification. This says nothing
+// about truth, termination or how often a site is reached.
+pub fn closed_assertions(p: &Image, root: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if root >= len(&p,fns) as u64 { return false; }
+    let f = item(&p,fns,root as usize);
+    if get(&p,f,core_ids::FUNC_TEST) == 0 || len(&p,get(&p,f,core_ids::FUNC_PARAMS)) > 0 { return false; }
+    if tag(&p,get(&p,f,core_ids::FUNC_RET)) != core_ids::TY_UNIT || len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) > 0 { return false; }
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    for i in 0usize..len(&p,locals) { if get(&p,item(&p,locals,i),core_ids::LOCALDECL_GHOST) == 1 { return false; } }
+    let mut sites: Vec<u64> = vec_new();
+    if !scan(&p,root,true,&mut sites) { return false; }
+    for w in 0usize..sites.len() {
+        for bit in 0u32..64 { if (sites[w] >> bit) & 1 == 1 { add(&mut out,64*(w as u64)+(bit as u64)); } }
+    }
+    true
+}
+
+// Whether a finite equation about a function can be checked without a host,
+// outside state, a test body or the allocation oracle.
+pub fn pure_closure(p: &Image, root: u64) -> bool uses alloc {
+    let mut sites: Vec<u64> = vec_new();
+    scan(&p,root,false,&mut sites)
+}
+
+// Set the bounds of a proof. Contracts are not checked and nothing is
+// printed or lent.
+pub fn bounds(x: &mut Exec, max_steps: u64, max_spec_steps: u64) {
+    x.max_steps = max_steps;
+    x.max_call_depth = MAX_CALL_DEPTH;
+    x.explicit_depth = true;
+    x.max_output = 0;
+    x.max_workspace = 0;
+    x.max_records = 1;
+    x.check = false;
+    x.live = false;
+    x.e.max_steps = max_spec_steps;
+    x.e.max_depth = MAX_SPEC_DEPTH;
+    x.sched_seed = 0;
+    x.alloc_mode = int_state::NEVER_FAILS;
+}
+
+// Reduce a closed test from its only entry state under the current bounds.
+// On success `steps` counts the statements and `visits` the true evaluations
+// of each direct assertion by site. A site not reached stays at zero.
+pub fn reduce(x: &mut Exec, p: &Image, test: u64) -> bool uses alloc, io {
+    int_state::reset(&mut x);
+    int_heap::drain(&mut x.visits);
+    let nothing: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,test,&nothing,&nothing,&mut message);
+    if frame == 0 { return false; }
+    x.reduce = test+1;
+    let done = int_run::call(&mut x,&p,frame,false);
+    x.reduce = 0;
+    x.e.strict = false;
+    done && x.stop == RUNNING && x.returned.t & 31 == int_heap::UNIT && x.conformance.len() == 0 && x.dropped == 0
+        && x.allocations == 0 && x.s.spawned == 0
+}
+
+// Reduce a test of a valid program within the bounds of a proof. False for
+// unsupported Core, a fault, an exhausted bound or a direct assertion that
+// does not reduce to true. Success says nothing about calls with inputs
+// other than those made by this test.
+pub fn normalize(x: &mut Exec, p: &Image, test: u64) -> bool uses alloc, io {
+    let mut sites: Vec<u64> = vec_new();
+    if !closed_assertions(&p,test,&mut sites) { return false; }
+    bounds(&mut x,MAX_STEPS,MAX_SPEC_STEPS);
+    reduce(&mut x,&p,test)
+}

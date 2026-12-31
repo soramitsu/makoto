@@ -186,6 +186,15 @@ fn reads(c: &Core, p: &mut Plan, x: usize) {
     else if what == core::SWITCH { note(&c, &mut p, core::scrutinee(&c, x), x); }
 }
 
+// Refuse the statements that have no canonical form here. Core does not
+// record the condition of an assert, only a local with its value. A loop
+// without a measure is one over a range or in a partial function.
+fn check_statement(c: &Core, p: &mut Plan, x: usize) {
+    let what = core::kind(&c, x);
+    if what == core::ASSERT { let _ = refuse(&mut p, core::first(&c, x), ASSERTION); }
+    if what == core::WHILE && core::measure(&c, x) == NONE { let _ = refuse(&mut p, core::first(&c, x), LANGUAGE); }
+}
+
 fn survey(c: &Core, p: &mut Plan, f: usize) uses alloc {
     let count = core::local_count(&c, f);
     p.f = f;
@@ -202,6 +211,7 @@ fn survey(c: &Core, p: &mut Plan, f: usize) uses alloc {
         decreases last - x
     {
         reads(&c, &mut p, x);
+        check_statement(&c, &mut p, x);
         x += 1;
     }
 }
@@ -575,6 +585,13 @@ fn conditional(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8], x: usi
     let first = core::first(&c, x);
     let limit = core::limit(&c, x);
     let test = operand(&c, &mut d, &mut p, core::cond(&c, x));
+    // A return may stand at the end of an arm that has a value.
+    let sign = before_token(&b, &s, first);
+    if at(&s, sign, b"return") && core::func_ret(&c, p.f) != core::UNIT {
+        let r = temporary(&mut d, &p, core::func_ret(&c, p.f), first, limit);
+        if arms(&c, &mut d, &mut p, &b, &s, x, test, into, r) { let _ = pass_on(&mut d, &mut p, r, CALLER, into, sign, closed(&b, &s, limit)); }
+        return false;
+    }
     if sink != NOWHERE && core::next(&c, x) == NONE {
         let ty = sink_type(&c, &d, &p, sink);
         let r = temporary(&mut d, &p, ty, first, limit);
@@ -590,12 +607,6 @@ fn conditional(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8], x: usi
         p.to[l] = r as u64;
         if !at(&s, first, b"if") { p.short[l] = 1; }
         return arms(&c, &mut d, &mut p, &b, &s, x, test, into, r);
-    }
-    let sign = before_token(&b, &s, first);
-    if at(&s, sign, b"return") && core::func_ret(&c, p.f) != core::UNIT {
-        let r = temporary(&mut d, &p, core::func_ret(&c, p.f), first, limit);
-        if arms(&c, &mut d, &mut p, &b, &s, x, test, into, r) { let _ = pass_on(&mut d, &mut p, r, CALLER, into, sign, closed(&b, &s, limit)); }
-        return false;
     }
     if at(&s, sign, b"=") && y != NONE {
         let l = core::dst(&c, y);
@@ -710,10 +721,6 @@ fn bounds(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8], x: usize, i
 
 fn repeat(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8], x: usize, into: usize) uses alloc {
     let first = core::first(&c, x);
-    if core::measure(&c, x) == NONE {
-        let _ = refuse(&mut p, first, LANGUAGE);
-        return;
-    }
     let y = add(&mut d, &p, into, core::WHILE, first, core::limit(&c, x));
     let head = core::add_block(&mut d);
     let body = core::add_block(&mut d);
@@ -746,7 +753,6 @@ fn block(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8], from: usize,
         else if what == core::RETURN { reached = give_back(&c, &mut d, &mut p, &b, &s, x, into, sink); }
         else if what == core::BOUNDS { bounds(&c, &mut d, &mut p, &b, &s, x, into); }
         else if what == core::SWITCH { reached = select(&c, &mut d, &mut p, &b, &s, x, into, sink); }
-        else if what == core::ASSERT { let _ = refuse(&mut p, core::first(&c, x), ASSERTION); }
         else { let _ = refuse(&mut p, core::first(&c, x), LANGUAGE); }
         x = core::next(&c, x);
     }
@@ -997,6 +1003,7 @@ pub fn program(c: &Core, d: &mut Core, p: &mut Plan, b: &Scope, s: &[u8]) -> boo
         decreases count - f
     {
         signature(&c, &mut d, &b, &s, f);
+        if f < core::INTRINSICS { core::begin(&mut d, f); }
         f += 1;
     }
     d.entry = c.entry;

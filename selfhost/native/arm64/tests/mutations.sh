@@ -16,7 +16,8 @@ number=0 jobs=${JOBS:-3}
 missed() { echo "$1"; echo "$1" >> "$work/missed.$job"; }
 
 # mutant NAME FILE OLD NEW CHECK MESSAGE. OLD occurs once in FILE. CHECK
-# is a script, or for cases.sh the part of cases.awk or random.
+# is a script, for sweep.sh with a colon and the start of the names, or
+# for cases.sh the part of cases.awk or random.
 mutant() {
     number=$((number + 1))
     # The jobs share the cases.
@@ -32,18 +33,21 @@ mutant() {
             print
         }
         END { exit n != 1 }' "$here/../$2" > "$dir/source/$2" || { missed "$1: the text to change is not in $2 once"; return 0; }
-    SOURCE=$dir/source OPTIMIZE=-O1 sh "$here/../build.sh" tool "$seed" "$dir/arm64" || { missed "$1: the changed backend does not build"; return 0; }
+    SOURCE=$dir/source OPTIMIZE=-O0 sh "$here/../build.sh" tool "$seed" "$dir/arm64" || { missed "$1: the changed backend does not build"; return 0; }
     set -- "$1" "$5" "$6"
     status=0
+    # A wrong branch can make an endless loop. Stop it after a minute of
+    # processor time or a file of 1 GiB.
+    (ulimit -t 60 -f 2097152
     case $2 in
-        sweep) sh "$here/sweep.sh" "$seed" "$dir/arm64" "$sweep" ;;
+        sweep:*) ONLY=${2#sweep:} sh "$here/sweep.sh" "$seed" "$dir/arm64" "$sweep" ;;
         programs)
             cp "$programs"/*.reference "$programs/runtime.o" "$programs/faults.o" "$programs/stack.o" "$programs/interpret" "$dir/check"
             sh "$here/programs.sh" "$seed" "$dir/arm64" "$dir/check" ;;
         random) PARTS='' FIRST=101 LAST=130 sh "$here/cases.sh" "$seed" "$dir/arm64" "$dir/check" ;;
         memory | blocks | calls | faults) PARTS=$2 LAST=0 sh "$here/cases.sh" "$seed" "$dir/arm64" "$dir/check" ;;
-        *) LARGE=0 SOURCE=$dir/source sh "$here/$2.sh" "$seed" "$dir/arm64" "$dir/check" ;;
-    esac > "$dir/log" 2>&1 || status=$?
+        *) LARGE=0 OPTIMIZE=-O0 SOURCE=$dir/source sh "$here/$2.sh" "$seed" "$dir/arm64" "$dir/check" ;;
+    esac) > "$dir/log" 2>&1 || status=$?
     [ "$status" -ne 0 ] || { missed "$1: the check $2 did not notice"; return 0; }
     grep -qE "$3" "$dir/log" || { missed "$1: the check $2 failed in another way"; head -5 "$dir/log"; return 0; }
     echo "$1: $(grep -m 1 -E "$3" "$dir/log" | cut -c1-100)"
@@ -55,21 +59,21 @@ mutant() {
 all() {
     result='another result or output' fault='another fault'
     # Arithmetic.
-    mutant signed-order generate.mkt '{ return encode::LT; }' '{ return encode::LO; }' sweep '^lt_i8.*got 0'
-    mutant carry generate.mkt 'if subtract { encode::LO } else { encode::HS }' 'if subtract { encode::LO } else { encode::LO }' sweep '^add_u64.*got'
-    mutant minimum generate.mkt 'ADDS_IMMEDIATE, ZERO, m, 1' 'ADDS_IMMEDIATE, ZERO, m, 2' sweep '^div_i64.*got 0 .*chapter 01 101'
-    mutant quotient generate.mkt 'if signed(t) && width(t) < 64 && !checked' 'if false' sweep '^div_i8.*got 0 .*chapter 01 101'
-    mutant divisor generate.mkt 'w.value[second] != usize::MAX;' 'w.value[second] != 0;' sweep '^div_i(8|16|32|64)_of.*|^div_i(8|16|32|64)_by.*got 0'
-    mutant shift-bound generate.mkt 'fault_if(&mut w, encode::HS, 0, flow::SHIFT);' 'fault_if(&mut w, encode::HI, 0, flow::SHIFT);' sweep '^shl_u8.*chapter 01 101'
-    mutant shift-loss generate.mkt 'put(&mut w, encode::shift_right(17, 16, count, signed(t)));' 'put(&mut w, encode::shift_right(17, 16, count, false));' sweep '^shl_i64_by'
-    mutant high-product generate.mkt 'encode::SMULH' 'encode::UMULH' sweep '^mul_i64.*got'
-    mutant cast-sign generate.mkt '(from == U64 && signed(to))' '(from == flow::VOID)' sweep '^cast_u64_i64.*got 0 .*chapter 01 101'
-    mutant cast-range generate.mkt 'if width(to) < 64 { fits(&mut w, n, to); }' 'if width(to) < 32 { fits(&mut w, n, to); }' sweep '^cast_[a-z0-9]*_[iu]32.*got 0 .*chapter 01 101'
-    mutant extension generate.mkt 'if width(t) < 64 { put(&mut w, encode::extend(d, d,' 'if width(t) < 32 { put(&mut w, encode::extend(d, d,' sweep '^addw_[iu]32'
-    mutant narrow-sign encode.mkt 'if signed { size + 4 }' 'if signed { size }' sweep '^add_i8.*got'
-    mutant power generate.mkt 'encode::extend(d, n, power, false)' 'encode::extend(d, n, power + 1, false)' sweep '^rem_u8_by'
-    mutant swapped-branch generate.mkt 'leap(&mut w, condition ^ 1, x, m)' 'leap(&mut w, condition, x, m)' sweep '^eq_.*_taken'
-    mutant fused-value generate.mkt 'if user & LAST_A == 0 {' 'if false {' sweep '^eq_.*_used|refused|runtime check'
+    mutant signed-order generate.mkt '{ return encode::LT; }' '{ return encode::LO; }' sweep:lt_ '^lt_i8.*got 0'
+    mutant carry generate.mkt 'if subtract { encode::LO } else { encode::HS }' 'if subtract { encode::LO } else { encode::LO }' sweep:add_ '^add_u64.*got'
+    mutant minimum generate.mkt 'ADDS_IMMEDIATE, ZERO, m, 1' 'ADDS_IMMEDIATE, ZERO, m, 2' sweep:div_ '^div_i64.*got 0 .*chapter 01 101'
+    mutant quotient generate.mkt 'if signed(t) && width(t) < 64 && !checked' 'if false' sweep:div_ '^div_i8.*got 0 .*chapter 01 101'
+    mutant divisor generate.mkt 'w.value[second] != usize::MAX;' 'w.value[second] != 0;' sweep:div_i '^div_i(8|16|32|64)_of.*|^div_i(8|16|32|64)_by.*got 0'
+    mutant shift-bound generate.mkt 'fault_if(&mut w, encode::HS, 0, flow::SHIFT);' 'fault_if(&mut w, encode::HI, 0, flow::SHIFT);' sweep:shl_ '^shl_u8.*chapter 01 101'
+    mutant shift-loss generate.mkt 'put(&mut w, encode::shift_right(17, 16, count, signed(t)));' 'put(&mut w, encode::shift_right(17, 16, count, false));' sweep:shl_ '^shl_i64_by'
+    mutant high-product generate.mkt 'encode::SMULH' 'encode::UMULH' sweep:mul_ '^mul_i64.*got'
+    mutant cast-sign generate.mkt '(from == U64 && signed(to))' '(from == flow::VOID)' sweep:cast_ '^cast_u64_i64.*got 0 .*chapter 01 101'
+    mutant cast-range generate.mkt 'if width(to) < 64 { fits(&mut w, n, to); }' 'if width(to) < 32 { fits(&mut w, n, to); }' sweep:cast_ '^cast_[a-z0-9]*_[iu]32.*got 0 .*chapter 01 101'
+    mutant extension generate.mkt 'if width(t) < 64 { put(&mut w, encode::extend(d, d,' 'if width(t) < 32 { put(&mut w, encode::extend(d, d,' sweep:addw_ '^addw_[iu]32'
+    mutant narrow-sign encode.mkt 'if signed { size + 4 }' 'if signed { size }' sweep:add_ '^add_i8.*got'
+    mutant power generate.mkt 'encode::extend(d, n, power, false)' 'encode::extend(d, n, power + 1, false)' sweep:rem_ '^rem_u8_by'
+    mutant swapped-branch generate.mkt 'leap(&mut w, condition ^ 1, x, m)' 'leap(&mut w, condition, x, m)' sweep:eq_ '^eq_.*_taken'
+    mutant fused-value generate.mkt 'if user & LAST_A == 0 {' 'if false {' sweep:eq_ '^eq_.*_used|refused|runtime check'
     # Values in machine registers and homes.
     mutant last-use generate.mkt '&b.carried, n, open, y) { code = code | LAST_B; }' '&b.carried, n, false, y) { code = code | LAST_B; }' random "$result|$fault|status|refused"
     mutant last-block generate.mkt '% 256 <= flow::BRANCH;' '% 256 <= flow::JUMP;' random "$result|$fault|status|refused"

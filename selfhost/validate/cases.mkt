@@ -11,8 +11,11 @@
 //   from NAME            start from this base program
 //   (...                 a line that starts with ( or a space adds to the program
 //   each X a b c         repeat the case with {X} replaced by a, then b, then c
-//   - OLD                OLD occurs once in the program and is replaced by the
-//   + NEW                following + lines, or removed
+//   with X TEXT          replace {X} by the rest of the line
+//   | CODE TEXT | NEW    repeat the case for each such line with {ROW} replaced
+//                        by NEW and the line `expect partial CODE TEXT` added
+//   - OLD                OLD must occur once in the program and is replaced by
+//   + NEW                the following + lines, or removed
 //   at PLACE             the lines after `;[PLACE` and before `;]PLACE` are
 //                        replaced by the following lines, which start with a space
 //   gen N TEXT           add N lines of TEXT with {i} counting from 0, {j} from 1
@@ -27,9 +30,12 @@
 //   line TEXT            a line of the listing is TEXT, apart from its indent
 //   omits TEXT           the listing does not contain TEXT
 //   summaries            each If, Switch and While prints on one line in a message
-//   kinds N WORDS        the properties of type N among copy drop linear handle
+//   kinds N +WORD -WORD  type N has or lacks copy, drop, linear or handle
 //   checks N a b c       the refinements that type N's predicate depends on
 //   ; ...                a comment
+//
+// A TEXT that ends with $ must be the end of the message. The files of one run
+// share their base programs.
 use image::Image;
 use image::get;
 use image::item;
@@ -124,7 +130,10 @@ fn verdict(p: &Image, mode: &[u8]) -> Vec<u8> uses alloc {
 
 // Whether one diagnostic line has a code and a text.
 fn fits(line: &[u8], code: &[u8], text: &[u8]) -> bool {
-    starts(&line,0,b"error[") && starts(&line,6,&code) && holds(&line,&text)
+    if !starts(&line,0,b"error[") || !starts(&line,6,&code) { return false; }
+    let size = text.len();
+    if size == 0 || text[size-1] != 36 { return holds(&line,&text); }
+    size-1 <= line.len() && starts(&line,line.len()+1-size,&text[0usize..size-1])
 }
 
 fn report(t: &mut Tally, title: &[u8], what: &[u8], more: &[u8]) uses alloc, io {
@@ -204,7 +213,7 @@ fn summaries(p: &Image, listing: &[u8]) -> bool uses alloc {
     controls > 0
 }
 
-// The properties of a type definition, in the order of the directive.
+// Whether a type definition has the properties marked + and lacks those marked -.
 fn kinds(p: &mut Image, line: &[u8]) -> bool uses alloc {
     let a = rest(&line,1);
     let b = rest(&line,2);
@@ -214,14 +223,20 @@ fn kinds(p: &mut Image, line: &[u8]) -> bool uses alloc {
     let kind = if form == core_ids::TYPEDEF_STRUCT { core_ids::TY_STRUCT } else if form == core_ids::TYPEDEF_ENUM { core_ids::TY_ENUM } else { core_ids::TY_REFINED };
     let ty = core_types::ty_one(&mut p,kind,n as u64);
     let v = val_types::start(&p);
-    let mut found: Vec<u8> = vec_new();
-    if val_types::is_copy(&p,&v,ty) { put(&mut found,b"copy "); }
-    if val_types::needs_drop(&p,&v,ty) { put(&mut found,b"drop "); }
-    if val_types::is_linear(&p,&v,ty) { put(&mut found,b"linear "); }
-    if val_types::contains_handle(&p,&v,ty,1000000) { put(&mut found,b"handle "); }
-    let size = found.len();
-    let end = if size == 0 { 0usize } else { size-1 };
-    equal(&found[0usize..end],&line[b..line.len()])
+    let copy = val_types::is_copy(&p,&v,ty);
+    let drops = val_types::needs_drop(&p,&v,ty);
+    let linear = val_types::is_linear(&p,&v,ty);
+    let handle = val_types::contains_handle(&p,&v,ty,1000000);
+    let mut at = b;
+    while at < line.len() {
+        let end = word_end(&line,at);
+        let word = cut(&line,at+1,end);
+        let has = if equal(&word,b"copy") { copy } else if equal(&word,b"drop") { drops }
+            else if equal(&word,b"linear") { linear } else { assert equal(&word,b"handle"); handle };
+        if has != (line[at] == 43) { return false; }
+        at = end+1;
+    }
+    true
 }
 
 fn checks(p: &Image, line: &[u8]) -> bool uses alloc {
@@ -393,22 +408,54 @@ fn known(line: &[u8]) -> bool {
     starts(&line,0,b"case ") || starts(&line,0,b"from ") || starts(&line,0,b"each ") || starts(&line,0,b"at ") || starts(&line,0,b"gen ")
 }
 
-// Expand the first `each` line that is left, or run the case.
+// Run a case once for each line that starts with a bar.
+fn rows(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally) uses alloc, io {
+    let mut common: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < c.len() {
+        let end = line_end(&c,at);
+        if c[at] != 124 { put(&mut common,&c[at..end]); put(&mut common,b"\n"); }
+        at = end+1;
+    }
+    at = 0;
+    while at < c.len() {
+        let end = line_end(&c,at);
+        if c[at] == 124 {
+            let line = cut(&c,at,end);
+            let bar = seek(&line,2,b" | ");
+            assert bar != NONE;
+            let program = replace_all(&base,b"{ROW}",&line[bar+3..line.len()]);
+            let mut one: Vec<u8> = vec_new();
+            put(&mut one,&common);
+            put(&mut one,b"expect partial ");
+            put(&mut one,&line[2usize..bar]);
+            run_case(&s,ty,&program,&one,&mut tally);
+        }
+        at = end+1;
+    }
+}
+
+fn run_case(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally) uses alloc, io {
+    match one(&s,ty,&base,&c,&mut tally) {
+        Some(_) => {},
+        None => { report(&mut tally,&c[5usize..line_end(&c,0)],b"the case could not be built",&c); },
+    }
+}
+
+// Expand the first `each` or `with` line that is left, or run the case.
 fn expand(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally, fuel: usize) uses alloc, io
     decreases fuel
 {
     assert fuel > 0;
     let mut at = 0usize;
-    while at < c.len() && !starts(&c,at,b"each ") { at = line_end(&c,at)+1; }
+    while at < c.len() && !starts(&c,at,b"each ") && !starts(&c,at,b"with ") { at = line_end(&c,at)+1; }
     if at >= c.len() {
-        match one(&s,ty,&base,&c,&mut tally) {
-            Some(_) => {},
-            None => { report(&mut tally,&c[5usize..line_end(&c,0)],b"the case could not be built",b""); },
-        }
+        if seek(&c,0,b"\n| ") != NONE { rows(&s,ty,&base,&c,&mut tally); } else { run_case(&s,ty,&base,&c,&mut tally); }
         return;
     }
     let end = line_end(&c,at);
     let line = cut(&c,at,end);
+    let whole = starts(&line,0,b"with ");
     let n = rest(&line,1);
     let mut name: Vec<u8> = vec_new();
     put(&mut name,b"{");
@@ -418,8 +465,10 @@ fn expand(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut T
     put(&mut left,&c[0usize..at]);
     if end < c.len() { put(&mut left,&c[end+1..c.len()]); }
     let mut v = rest(&line,2);
-    while v < line.len() {
-        let to = word_end(&line,v);
+    let mut first = true;
+    while v < line.len() || (first && whole) {
+        first = false;
+        let to = if whole { line.len() } else { word_end(&line,v) };
         let b = replace_all(&base,&name,&line[v..to]);
         let d = replace_all(&left,&name,&line[v..to]);
         expand(&s,ty,&b,&d,&mut tally,fuel-1);
@@ -492,13 +541,16 @@ fn run() -> Option<()> uses alloc,env,fs,io {
     }
     if !equal(&mode,b"run") { return None; }
     let mut tally = Tally { cases: 0, checks: 0, failed: 0 };
+    let mut all: Vec<u8> = vec_new();
     let mut k = 2usize;
     let mut tail = [0u8;1];
     while os_arg(k,&mut tail) != -2 {
         let t = load(k)?;
-        cases(&s,ty,&t,&mut tally);
+        put(&mut all,&t);
+        put(&mut all,b"\n");
         k += 1;
     }
+    cases(&s,ty,&all,&mut tally);
     print_uint(tally.cases as u64);
     print_str(" cases, ");
     print_uint(tally.checks as u64);

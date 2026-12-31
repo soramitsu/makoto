@@ -1,0 +1,337 @@
+; The tests of crates/makoto-validate/src/validate/malformed.rs: trees that
+; well-typed source cannot produce.
+
+; ---- Expressions -----------------------------------------------------------
+
+base expression
+(package expressions)
+(struct main::Pair copy (left u8) (right u8))
+(enum main::Light Red Green)
+(spec main::value () {ROW})
+end
+case a field of a struct
+from expression
+with ROW u8 (is (field (struct main::Pair 1u8 1u8) 1 u8))
+expect partial ok
+; The type written on a node does not override the type its parts give it.
+case expression annotations
+from expression
+| E0903 canonical decimal | u8 (is (lit 01 u8))
+| E0903 out of range | u8 (is (lit 256 u8))
+| E0903 negative nat literal | nat (is (lit -1 nat))
+| E0903 integer literal must have type | bool (is (lit 1 bool))
+| E0903 unit literal | u8 (is (: u8 ()))
+| E0903 only machine integers | int (is (lift true))
+| E0903 same type | u8 (is (coerce u8 1u8))
+| E0903 changes the base type | bool (is (coerce bool 1u8))
+| E0903 changes the base type | u8 (is (coerce u8 ()))
+| E0903 operand of negation | int (is (neg 1u8))
+| E0903 equality between | bool (is (== 1u8 true))
+| E0903 takes 2 operands | u8 (is (machine AddWrap u8 1u8))
+| E0903 non-struct | u8 (is (field 1u8 0 u8))
+| E0903 no field 2 | u8 (is (field (struct main::Pair 1u8 1u8) 2 u8))
+| E0903 non-array | u8 (is (: u8 (view 1u8)))
+| E0903 non-sequence | int (is (len 1u8))
+| E0903 index of a non-sequence | u8 (is (: u8 (at 1u8 0)))
+| E0903 update of a non-sequence | u8 (is (update 1u8 0 1u8))
+| E0903 subrange of a non-sequence | u8 (is (sub 1u8 0 1))
+| E0903 push onto a non-sequence | u8 (is (push 1u8 1u8))
+| E0903 concat of a non-sequence | u8 (is (concat 1u8 1u8))
+| E0903 empty sequence | u8 (is (: u8 (empty u8)))
+| E0903 sequence literal | u8 (is (: u8 (seq u8 1u8)))
+| E0903 2 fields, given 1 | main::Pair (is (struct main::Pair 1u8))
+| E0903 non-struct type | u8 (is (: u8 (struct main::Light)))
+| E0903 array literal | u8 (is (: u8 (array u8 1u8)))
+| E0903 repeat whose type | u8 (is (: u8 (repeat 1u8 1)))
+| E0903 Some of a non-Option | u8 (is (: u8 (some 1u8)))
+| E0903 None of a non-Option | u8 (is (: u8 (none u8)))
+| E0903 non-enum | u8 (is (: u8 (variant main::Pair 0)))
+| E0903 no variant 2 | main::Light (is (variant main::Light 2))
+
+case a quantified variable
+from expression
+with ROW bool (is (forall ((i$0 0 2)) (<= 0 i$0)))
+expect partial ok
+; The identity, the scope and the range of a binder are separate checks.
+case binders and specification contexts
+from expression
+| E0903 not in scope | bool (is (&& (forall ((i$0 0 2)) (<= 0 i$0)) (<= 0 i$0)))
+| E0903 without binders | bool (is (exists () true))
+| E0903 bound twice | bool (is (forall ((i$0 0 2) (i$0 0 2)) true))
+| E0903 outside a quantifier | bool (is (where (i$0 0 2) 0 true))
+| E0903 must have type int | bool (is (forall ((i$0 bool 0 2)) true))
+| E0903 differs from the binder | bool (is (forall ((i$0 0 2)) (: bool i$0)))
+| E0903 bound to | bool (is (where (value$1 bool) 1 true))
+| E0913 outside a refinement | u8 (is (: u8 self))
+| E0913 allowed only | u8 (is (: u8 result))
+| E0913 not allowed here | int (is (old 0))
+| E0900 does not exist | u8 (is (: u8 #0))
+| E0900 does not exist | u8 (is (: u8 (#7)))
+| E0903 takes 0 arguments | u8 (is (: u8 (#0 0)))
+
+; ---- Types -----------------------------------------------------------------
+
+base parameter
+(package types)
+(struct main::Owned)
+(fn main::unused ((x {ROW})) () (do (return)))
+end
+case the types of unused parameters
+from parameter
+| E0901 exceeds 65535 | (Array u8 65536)
+| E0901 only behind a loan | (Array (Slice u8) 1)
+| E0901 only behind a loan | (Slice u8)
+| E0901 specification-only | (Option int)
+| E0901 struct definition | (Struct #9)
+| E0901 enum definition | (Enum #9)
+| E0901 refinement definition | (Refined #9)
+| E0901 specification-only | int
+| E0901 specification-only | (Seq u8)
+
+; ---- Loans -----------------------------------------------------------------
+
+base loans
+(package loans)
+(refine main::Digit u8 (<= (lift self) 9))
+(fn main::read ((x & u8)) () (do (return)))
+(fn main::write ((x &mut u8)) () (do (return)))
+(fn main::caller ((n &mut main::Digit) (other & bool) (fact ghost u8)) () (var later u8)
+    (do (call _ {ROW}) (return)))
+end
+case a shared loan of a refined value
+from loans
+with ROW main::read ((& n))
+expect partial ok
+; Only a shared loan is weakened, and the root is checked all the same.
+case loans that do not fit
+from loans
+| E0905 exactly the formal type | main::write ((&mut n))
+| E0906 not writable | main::write ((&mut other))
+| E0905 referent type | main::read ((& other))
+| E0911 ghost local is lent | main::read ((& fact))
+| E0904 not definitely initialized | main::read ((& later))
+| E0900 root #99 | main::read ((& #99))
+| E0902 index into | main::read ((& n [other]))
+| E0905 parameter mode | main::read ((&mut n))
+| E0902 takes 1 executable | main::read ()
+| E0900 callee fn #99 | #99 ()
+
+; ---- Operators -------------------------------------------------------------
+
+base operators
+(package operators)
+(fn main::caller ((x u8) (fact ghost u8)) u8 (var later u8) (temp t0 u8)
+    (do (let t0 {ROW}) (return t0)))
+end
+case a copy
+from operators
+with ROW x
+expect partial ok
+case operands that do not fit a destination of the right type
+from operators
+| E0902 whose type is Copy | (move x)
+| E0911 ghost local | fact
+| E0904 not definitely initialized | later
+| E0900 operand local #99 | #99
+| E0902 out of range | (lit 256 u8)
+| E0902 has type `[u8; 1]` | "x"
+| E0902 same type | (coerce x)
+| E0902 changes the base | (coerce true)
+| E0902 changes the base type | (coerce ())
+| E0902 signed machine integer | (neg x)
+| E0902 non-integer | (bitnot true)
+| E0902 arithmetic on | (+ true false)
+| E0902 shift of | (<< true 1u32)
+| E0902 ordered comparison | (< true false)
+| E0902 cast of | (cast true u8)
+| E0902 field 0 | (load (x .0))
+| E0900 place root #99 | (load #99)
+| E0911 place root | (load fact)
+| E0904 not definitely initialized | (load later)
+| E0902 index into | (load (x [x]))
+
+; ---- Checked indices -------------------------------------------------------
+
+base indices
+(package indices)
+(fn main::read ((a & (Slice u8)) (b & (Slice u8)) (i usize) (byte u8) (fact ghost usize)) u8
+    (var later usize) (temp t0 usize) (temp t1 u8)
+    (do {CHECK} {LOAD} (return t1)))
+end
+case a load at a checked index
+from indices
+with CHECK (check t0 i a)
+with LOAD (let t1 (load (a [t0])))
+expect partial ok
+case indices that were not checked for the array
+from indices
+with CHECK (check t0 i a)
+with LOAD {ROW}
+| E0916 not a checked index | (let t1 (load (b [t0])))
+| E0916 not a checked index | (let t1 (load (a [i])))
+| E0902 not a usize | (let t1 (load (a [byte])))
+| E0911 ghost local | (let t1 (load (a [fact])))
+| E0904 not definitely initialized | (let t1 (load (a [later])))
+| E0900 index local #99 | (let t1 (load (a [#99])))
+| E0916 BoundsCheck | (let t0 i)
+| E0902 index into | (let t1 (load (a [t0] [i])))
+| E0906 not writable | (store (a [t0]) byte)
+case bounds checks that do not fit
+from indices
+with CHECK {ROW}
+with LOAD (let t1 (load (a [t0])))
+| E0916 not an array, slice or Vec | (check t0 i byte)
+| E0916 immutable temporary | (check later i a)
+| E0916 not a checked index | (check t0 i (a [i]))
+
+; ---- The program as a whole ------------------------------------------------
+
+base identity
+(package identity)
+(file "src/main.mkt")
+(fn main::main () () (at {FILE} 0 10) (do (return)))
+(entry main::main)
+end
+case an entry, the console records and spans in files
+from identity
+with FILE 0
+expect full ok
+case a program without an entry
+from identity
+with FILE 0
+- (entry main::main)
+expect partial ok
+expect full E0900 no entry point
+case an entry out of range
+from identity
+with FILE 0
+- (entry main::main)
++ (entry #99)
+expect full E0900 does not exist
+case an entry of another name
+from identity
+with FILE 0
+- (entry main::main)
++ (entry #0)
+expect full E0900 must be `main::main`
+case a span in no file
+from identity
+with FILE 99
+expect partial E0900 does not lie in a file
+case an empty module name
+from identity
+with FILE 0
+< {"module":"main","name":"main"}
+> {"module":"","name":"main"}
+expect partial E0900 empty module
+case a console record of another name
+from identity
+with FILE 0
+< "name":"print_int"
+> "name":"renamed"
+expect partial E0914 not the exact record
+case a program without functions
+(bare)
+(package identity)
+(file "src/main.mkt")
+(entry #5)
+expect partial E0914 must be the record
+
+; ---- Statement order -------------------------------------------------------
+
+base scope
+(package scope)
+(fn main::f ((x bool) (fact ghost bool)) () (var local bool) (ghost saved bool)
+    (do (let local x) (set saved true) {ROW} (return)))
+end
+case an assertion on a ghost local
+from scope
+with ROW (assert saved)
+expect partial ok
+case statements that initialise or read the wrong local
+from scope
+| E0904 already definitely initialized | (let local x)
+| E0904 destination of an initialization | (let x local)
+| E0911 ghost local | (let fact x)
+| E0900 does not exist | (let #99 x)
+| E0911 assigned by an executable statement | (store saved true)
+| E0911 assigns executable local | (set x true)
+| E0904 assigns parameter | (set fact true)
+| E0900 ghost let destination | (set #99 true)
+| E0904 already initialized | (set saved true)
+| E0903 differs from the local | (assert (== (: u8 x) 1u8))
+| E0913 only parameters | (assert (old local))
+| E0900 lemma #99 | (use-lemma #99)
+| E0900 unfolds spec function | (assert true (unfold #99))
+| E0907 statement follows | (return)
+| E0907 returns () | (return local)
+
+; ---- Loans and nested reads ------------------------------------------------
+
+base snapshots
+(package snapshots)
+(fn main::consume ((x &mut u8) (property ghost bool)) () (do (return)))
+(fn main::check ((x &mut u8)) ()
+    (do
+        (call _ main::consume ((&mut x))
+            (where (xs$0 (Seq u8))
+                (match (some (ite true {ROW} (min u8)))
+                    ((some _) (seq u8 1u8))
+                    (none (empty u8)))
+                (== (len xs$0) 1)))
+        (return)))
+end
+case a lent value read under old
+from snapshots
+with ROW (old x)
+expect partial ok
+case a lent value read deep in a ghost argument
+from snapshots
+| E0905 is lent `&mut` or moved | x
+
+; ---- Loop heads ------------------------------------------------------------
+
+base head
+(package head)
+(fn main::choose () u8 (do {ROW}))
+end
+case a loop head that returns on every path
+from head
+with ROW (while ((return 7u8)) false (true) (1))
+expect partial ok
+case loop heads that cannot continue
+from head
+| E0918 head never completes | (while ((return 7u8)) true () (1))
+| E0918 body must be empty | (while ((return 7u8)) false () (1) (return 7u8))
+| E0918 without `decreases` | (while ((return 7u8)) false () ())
+| E0903 not an int | (while ((return 7u8)) false () (true))
+| E0907 without a value | (return)
+
+; ---- Call results ----------------------------------------------------------
+
+base destinations
+(package destinations)
+(fn main::read ((n & u8)) u8 (do (return n)))
+(fn main::caller ((x u8)) u8 (temp t0 u8) (var ordinary u8)
+    (do {CALL} (return t0)))
+end
+case a call into a fresh temporary
+from destinations
+with CALL (call t0 main::read ((& x)))
+expect partial ok
+case calls into other locals
+from destinations
+with CALL {ROW}
+| E0917 fresh immutable temporary | (call ordinary main::read ((& x)))
+| E0905 root of an argument | (call x main::read ((& x)))
+| E0902 call has no destination | (call _ main::read ((& x)))
+case a temporary that two statements initialise
+from destinations
+with CALL (let t0 x) (call t0 main::read ((& x)))
+expect partial E0917 initialized by another statement
+case a mutable temporary
+from destinations
+with CALL (call t0 main::read ((& x)))
+< "mutable":false,"origin":{"Temp":0}
+> "mutable":true,"origin":{"Temp":0}
+expect partial E0917 temporary

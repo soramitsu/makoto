@@ -1,53 +1,6 @@
 // A positional readout can discard the entire encoder. Raw count
 // statistics and validation still apply, even for a zero-length result.
 use std::bytes::append;
-use std::bytes::append_decimal;
-use counts::Layout;
-
-fn graph_args(out: &mut Vec<u8>, shape: &Layout, steps: bool, declaration: bool)
-              -> bool uses alloc {
-    if !counts::columns(&mut out,shape.fields,false,declaration) { return false; }
-    if declaration {
-        if !append(&mut out,b", dst: &[u32]") { return false; }
-    } else if !append(&mut out,b", &dst") { return false; }
-    for i in 0usize..shape.edges {
-        if declaration {
-            if !append(&mut out,b", e") { return false; }
-        } else if !append(&mut out,b", &e") { return false; }
-        if !append_decimal(&mut out,i as u64) || (declaration && !append(&mut out,b": &[u8]")) {
-            return false;
-        }
-    }
-    if !steps { return true; }
-    if declaration { return append(&mut out,b", steps: usize"); }
-    append(&mut out,b", steps")
-}
-
-fn invalid(out: &mut Vec<u8>, shape: &Layout, teacher: &[u8], steps: bool, fallible: bool)
-           -> bool uses alloc {
-    if teacher.len() == 0 { return blocks::failure(&mut out,fallible); }
-    append(&mut out,b" { return ") && append(&mut out,&teacher) && append(&mut out,b"(")
-        && graph_args(&mut out,&shape,steps,false) && append(&mut out,b"); }\n")
-}
-
-fn guards(out: &mut Vec<u8>, shape: &Layout, teacher: &[u8], steps: bool, fallible: bool)
-          -> bool uses alloc {
-    if !append(&mut out,b"if v0.len() == 0 || v0.len() > 4096 || src.len() > 4096 || src.len() != dst.len()") {
-        return false;
-    }
-    for i in 1usize..shape.fields {
-        if !append(&mut out,b" || v") || !append_decimal(&mut out,i as u64)
-            || !append(&mut out,b".len() != v0.len()") { return false; }
-    }
-    for i in 0usize..shape.edges {
-        if !append(&mut out,b" || e") || !append_decimal(&mut out,i as u64)
-            || !append(&mut out,b".len() != src.len()") { return false; }
-    }
-    invalid(&mut out,&shape,&teacher,steps,fallible)
-        && append(&mut out,b"let mut j = 0usize;\nwhile j < src.len()\ninvariant j <= src.len()\ndecreases src.len() - j {\n")
-        && append(&mut out,b"if (src[j] as usize) >= v0.len() || (dst[j] as usize) >= v0.len()")
-        && invalid(&mut out,&shape,&teacher,steps,fallible) && append(&mut out,b"j += 1;\n}\n")
-}
 
 fn header(out: &mut Vec<u8>, label: &[u8]) -> bool uses alloc {
     append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,b"(")
@@ -60,25 +13,25 @@ fn rows(out: &mut Vec<u8>, decoder: &[u64], array: bool, fallible: bool, optimiz
         && materialize::known(&mut out,&decoder,array,fallible,optimize,false)
 }
 
-// An empty teacher selects the independent malformed-input branch for
-// the optimized candidate. The all-input reference must still run its
-// own hidden traversal and cannot be obtained from this shortcut.
+// Empty teacher selects the independent failure path. Keep the
+// traversal in the all-input reference, even with zero context weights.
 pub fn graph(label: &[u8], model: &[u64], teacher: &[u8], steps: bool,
              array: bool, fallible: bool, optimize: bool) -> Option<Vec<u8>> uses alloc {
     let shape = counts::layout(&model)?;
-    if shape.links != 0 || !rollout::positional(&model[shape.start..model.len()]) { return None; }
+    if shape.links != 0 { return None; }
+    let positional = rollout::positional(&model[shape.start..model.len()]);
+    let traverse = !positional || (teacher.len() == 0 && !optimize);
     let horizon = model[0] == count::HORIZON;
     if horizon && !steps { return None; }
-    if teacher.len() == 0 {
-        if !optimize { return None; }
-    } else if !loops::item(&teacher) || std::bytes::equal(&label,&teacher)
+    if teacher.len() != 0 && (!loops::item(&teacher) || std::bytes::equal(&label,&teacher)
         || (std::bytes::starts_with(&teacher,&label)
-            && std::bytes::equal(&teacher[label.len()..teacher.len()],b"_count")) { return None; }
+            && std::bytes::equal(&teacher[label.len()..teacher.len()],b"_count"))) { return None; }
     let mut out = counts::graph(&label,&model[0..sequence::COUNT],shape.fields)?;
-    if !header(&mut out,&label) || !graph_args(&mut out,&shape,steps,true)
+    if !header(&mut out,&label) || !graph_input::args(&mut out,&shape,steps,false,true)
         || !materialize::signature(&mut out,model[shape.start+1] as usize,array,fallible)
-        || !guards(&mut out,&shape,&teacher,steps,fallible)
+        || !graph_input::guards(&mut out,&shape,&teacher,steps,false,4096,fallible,None)
         || !counts::call(&mut out,&label,shape.fields,b"",horizon,fallible)
+        || (traverse && !propagation::pool(&mut out,&model[sequence::COUNT..shape.start],optimize))
         || !rows(&mut out,&model[shape.start..model.len()],array,fallible,optimize) { return None; }
     Some(out)
 }

@@ -15,7 +15,6 @@ use cg_unit::text;
 use cg_unit::begin;
 use cg_unit::begin_text;
 use cg_unit::end;
-use cg_expr::operand;
 use cg_expr::operand_text;
 use cg_expr::text_of;
 use cg_expr::place;
@@ -23,12 +22,10 @@ use cg_expr::slice_parts;
 use cg_text::lit;
 use cg_text::num;
 use cg_text::named;
-use cg_text::cat;
 use cg_text::f1;
 use cg_text::f2;
 use cg_text::f3;
 use cg_text::f4;
-use cg_text::f5;
 use cg_text::f6;
 use core_ids::ARG_CONST;
 use core_ids::ARG_MUT;
@@ -1052,6 +1049,14 @@ pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) ->
         return console(&p,&mut u,k,args);
     }
     if cg_core::real_params(&p,f) != len(&p,args) { bad(&mut u,b"call arity mismatch"); return None; }
+    if u.cur.fold && target_id != 0 && id == u.cur.index {
+        let ty = cg_types::local(&mut u.ty,&p,f,0);
+        let record = loan_02(&p,&mut u,item(&p,args,0),ty)?;
+        let fuel = operand_text(&p,&mut u,payload(&p,item(&p,args,1)))?;
+        let target = text_of(&p,&mut u,target_id-1)?;
+        cg_fold::suspend(&mut u,site,record,fuel,target);
+        return Some(());
+    }
     let mut lent = false;
     for i in 0usize..len(&p,args) { if tag(&p,item(&p,args,i)) == ARG_SCRATCH { lent = true; } }
     if lent { begin_text(&mut u,b""); }
@@ -1061,7 +1066,9 @@ pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) ->
     let memo = if row == 0 { 0 } else { cg_memo::cached(&u.reuse,row) };
     let shared = forwarded(&mut u,row,&mut list);
     let n = num(&mut u.t,id);
-    let value = if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) };
+    let projected = cg_hints::is_direct(&u.hints,u.cur.index,site);
+    let value = if projected { f2(&mut u.t,b"mk_project_fn#(#)",n,list) }
+        else { if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) } };
     let target = if target_id == 0 { 0 } else { text_of(&p,&mut u,target_id-1)? };
     if memo != 0 {
         let i = num(&mut u.t,memo-1);

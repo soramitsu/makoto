@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Build or replay the bounded NiuePay caller for the pinned deferred kernel.
+"""Replay the bounded NiuePay caller study for the pinned deferred kernel.
 
-Use a trusted local checkout. --run points to delta-run. An offline
-replay never imports archived source or launches retained programs.
+Use a trusted local checkout. --run points to delta-run. The replay never
+imports archived source or launches retained programs. driver/test.sh runs
+the bounded caller itself, and driver/study.sh times it.
 """
 import argparse
 from functools import lru_cache
 import hashlib
 import json
-import os
 from pathlib import Path
-import platform
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -20,11 +18,9 @@ sys.path.insert(0, str(HERE))
 import mixes
 import projection_stats as stats
 
-AUDIT = HERE.parents[3] / "formal/native/reconciliation"
 INPUTS = "reconciliation/projection_inputs"
 OBSERVATION = "b3ded634681ce67d3aae28efd165e9c9cacaad2fbd6cd753f6251979ac4da49a"
 WIDTH = 65535
-CHECK = b"212428800 [27, 56, 72, 80, 6, 15, 0, 6]\n"
 COUNTS = [27, 56, 72, 80, 6, 15, 0, 6]
 RESULTS = {"elapsed.csv", "cpu.csv", "observation.json", "timings.json"}
 require = mixes.require
@@ -47,41 +43,21 @@ def toolchain():
 
 
 def sources(run):
+    """Identify the five measured inputs and the archived control sources."""
     with TemporaryDirectory(prefix="measured-sources-") as tmp:
-        base, dest = Path(tmp) / "snapshot", Path(tmp) / "comparison"
-        base.mkdir()
-        dest.mkdir()
-        mixes.arm.run_checker(CAPTURE, ["snapshot", run, base], [])
-        hashes = json.loads(mixes.arm.run_checker(
-            INPUTS, ["sources", "boundary", base, HERE, AUDIT, dest], []))
-        return {name: (dest / name).read_bytes() for name in hashes}
+        mixes.arm.run_checker(CAPTURE, ["snapshot", run, tmp], [])
+        return json.loads(mixes.arm.run_checker(INPUTS, ["sources", "boundary", tmp], []))
 
 
-def compile_in(work, files):
-    pins = toolchain()
-    mixes.arm.run_checker(CAPTURE, ["compiler"], [subprocess.check_output(["rustc", "-vV"])])
-    for name, data in files.items():
-        (work / name).write_bytes(data)
-    subprocess.run(["clang", *pins["cc_flags"], "-c", "kernel.c", "-o", "kernel.o"], cwd=work, check=True)
-    mixes.arm.run_checker(CAPTURE, ["input", "kernel.o"], [(work / "kernel.o").read_bytes()])
-    subprocess.run(["rustc", *pins["flags"], "-D", "warnings", "projection_run.rs", "-o", "project"],
-                   cwd=work, check=True)
-    return work / "project"
-
-
-def columns(stream=None):
-    if stream is None:
-        data = mixes.arm.run_checker(CAPTURE, ["chunks"], [])
-    else:
-        data = mixes.arm.run_checker(CAPTURE, ["check-chunks"], [stream.read(50_001_153)])
-    record = json.loads(data)
+def columns():
+    record = json.loads(mixes.arm.run_checker(CAPTURE, ["chunks"], []))
     require(record["sums"] == list(stats.SUMS), "different seven totals")
     return record
 
 
 def observation(files, report):
     pins = toolchain()
-    return {"source_sha256": {k: digest(b) for k,b in files.items()}, "rustc": pins["rustc"],
+    return {"source_sha256": files, "rustc": pins["rustc"],
             "host": pins["host"], "object_sha256": pins["kernel_object_sha256"],
             "checks": {"outcomes_by_code": COUNTS, "retry_cases": sum(COUNTS[1:6]),
                        "huge_length_reads": 7, "reservation_failures": 8},
@@ -120,66 +96,12 @@ def replay(run, out, pairs, independent=False):
     return record, analysis
 
 
-def reserve_controls(work):
-    mixes.arm.run_checker(INPUTS, ["reserve", work, AUDIT / "projection_inputs"], [])
-    subprocess.run(["rustc","--edition=2021","-C","link-arg=kernel.o","failure.rs","-o","failures"],
-                   cwd=work,check=True)
-    subprocess.run([work/"failures"], check=True)
-
-
-def exercise(work, files, program):
-    require(subprocess.check_output([program, "check"]) == CHECK, "different projection cases")
-    reserve_controls(work)
-    print("Checked prefixes, retries and allocation failures", flush=True)
-    with (work / "columns").open("w+b") as stream:
-        subprocess.run([program, "columns"], stdout=stream, check=True)
-        stream.seek(0)
-        record = observation(files, columns(stream))
-    require(digest(encode(record)) == OBSERVATION, "different fresh observation")
-    print("Compared every live column byte", flush=True)
-    return record
-
-
-def build(run, out, pairs=None):
-    require(pairs is None or 8 <= pairs <= 120 and pairs % 4 == 0,
-            "choose a multiple of four from 8 through 120")
-    require(not out.exists(), "choose a new output path")
-    files = sources(run)
-    with TemporaryDirectory(prefix="bounded-caller-") as tmp:
-        work = Path(tmp)
-        program = compile_in(work, files)
-        print("Compiled pinned object and matched Rust", flush=True)
-        report = exercise(work, files, program)
-        if pairs is None:
-            with out.open("xb") as dest:
-                dest.write(encode(report))
-            return report, None
-        print("Load before", os.getloadavg(), platform.machine(), flush=True)
-        timed = subprocess.run([program, "time", str(pairs)], capture_output=True, check=True)
-        print("Load after", os.getloadavg(), flush=True)
-        out.mkdir()
-        (out / "elapsed.csv").write_bytes(timed.stdout)
-        (out / "cpu.csv").write_bytes(timed.stderr)
-        (out / "observation.json").write_bytes(encode(report))
-        (out / "timings.json").write_bytes(encode(clocks(out, pairs)))
-    return replay(run, out, pairs)
-
-
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run", type=Path, required=True)
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--out", type=Path, help="new study directory with both clocks")
-    mode.add_argument("--observe", type=Path, help="fresh correctness report without timing")
-    mode.add_argument("--replay", type=Path, help="existing study directory to read as data")
+    p.add_argument("--replay", type=Path, required=True, help="study directory to read as data")
     p.add_argument("--pairs", type=int, default=40)
     args = p.parse_args()
-    if args.replay:
-        data, result = replay(args.run, args.replay, args.pairs, True)
-    elif args.observe:
-        data, result = build(args.run, args.observe)
-    else:
-        data, result = build(args.run, args.out, args.pairs)
+    data, result = replay(args.run, args.replay, args.pairs, True)
     print("Checked", data["live_bytes"], "bytes and", sum(COUNTS), "cases")
-    if result is not None:
-        print(json.dumps(result, indent=2, sort_keys=True))
+    print(json.dumps(result, indent=2, sort_keys=True))

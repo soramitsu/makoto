@@ -1,0 +1,115 @@
+// kamotsu: the package tool. Global options may stand anywhere, and the
+// first other argument is the command.
+use cert_text::put;
+use cmd_report::Reporter;
+use std::byte_index::compare;
+
+fn is(words: &[u8], other: &[u8]) -> bool { compare(&words,&other) == 0 }
+
+struct Options {
+    // 0 to go on, 1 after the help text, 2 after a usage message
+    stop: usize,
+    json: bool, classroom: bool,
+    // The argument that names the package directory, or 0.
+    package: usize,
+    rest: cert_text::List
+}
+
+// The words of an argument. None when there is no such argument, or when it
+// is longer than a path can be.
+fn argument(i: usize) -> Option<Vec<u8>> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return None; }
+    Some(cert_text::copy(&words[0..n as usize]))
+}
+
+fn refused(o: &mut Options, message: &[u8]) uses alloc,io {
+    cmd_help::usage(&message);
+    o.stop = 2;
+}
+
+fn is_fetch(o: &Options) -> bool uses alloc {
+    if cert_text::entries(&o.rest) == 0 { return false; }
+    let words = cert_text::entry(&o.rest,0);
+    is(&words,b"fetch")
+}
+
+// Take one global option or argument. How many words it used.
+fn take(o: &mut Options, i: usize, arg: &[u8], value: &[u8], last: bool) -> usize uses alloc,io {
+    if is(&arg,b"--classroom") {
+        if o.classroom { refused(&mut o,b"supply --classroom once"); }
+        o.classroom = true;
+        return 1;
+    }
+    if is(&arg,b"--message-format") {
+        o.json = is(&value,b"json");
+        if !o.json && !is(&value,b"human") { refused(&mut o,b"--message-format takes `human` or `json`"); }
+        return 2;
+    }
+    if is(&arg,b"--package") {
+        if last { refused(&mut o,b"--package takes a directory"); return 2; }
+        o.package = i+1;
+        return 2;
+    }
+    // After a command a bare `help` is an operand.
+    let first = cert_text::entries(&o.rest) == 0;
+    if is(&arg,b"-h") || is(&arg,b"--help") || (is(&arg,b"help") && first) {
+        let words = cmd_help::text();
+        print_bytes(&words);
+        o.stop = 1;
+        return 1;
+    }
+    cert_text::push(&mut o.rest,&arg);
+    1
+}
+
+fn options() -> Options uses alloc,env,io {
+    let rest = cert_text::list();
+    let mut o = Options { stop: 0, json: false, classroom: false, package: 0, rest: rest };
+    let mut i = 1usize;
+    while o.stop == 0 {
+        let arg = match argument(i) { Some(words) => words, None => { return o; }, };
+        let mut value: Vec<u8> = vec_new();
+        let mut last = false;
+        match argument(i+1) { Some(words) => { put(&mut value,&words); }, None => { last = true; }, }
+        let used = take(&mut o,i,&arg,&value,last);
+        i += used;
+    }
+    o
+}
+
+fn dispatch(r: &mut Reporter, root: &[u8], command: &[u8], args: &cert_text::List) -> i32 uses alloc,env,fs,io,time {
+    if is(&command,b"fetch") || is(&command,b"bundle") || is(&command,b"registry") {
+        return cmd_sources::run(&mut r,&root,&command,&args);
+    }
+    let words = cert_text::fill(b"unknown command `{}`",&command,b"",b"");
+    cmd_help::usage(&words);
+    2
+}
+
+fn leave(status: i32) uses env,io { let _never = host_calls::sys_exit(status); }
+
+fn main() uses alloc,env,fs,io,time {
+    let o = options();
+    if o.stop == 1 { return; }
+    if o.stop == 2 { leave(2); return; }
+    let count = cert_text::entries(&o.rest);
+    if count == 0 { cmd_help::usage(b"no command given"); leave(2); return; }
+    let command = cert_text::entry(&o.rest,0);
+    let mut args = cert_text::list();
+    let mut i = 1usize;
+    while i < count decreases count-i {
+        let words = cert_text::entry(&o.rest,i);
+        cert_text::push(&mut args,&words);
+        i += 1;
+    }
+    let mut r = cmd_report::reporter(o.json,o.classroom);
+    let mut package: Vec<u8> = vec_new();
+    if o.package == 0 { put(&mut package,b"."); }
+    else { match argument(o.package) { Some(words) => { put(&mut package,&words); }, None => {}, } }
+    let mut root = cert_text::copy(b"");
+    match host::canonical(&package) { Ok(p) => { put(&mut root,&p); }, Err(_) => { put(&mut root,&package); }, }
+    let status = dispatch(&mut r,&root,&command,&args);
+    if status != 0 { leave(status); }
+}

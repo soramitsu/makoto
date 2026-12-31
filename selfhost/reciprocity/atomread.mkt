@@ -1,0 +1,283 @@
+// Extract the keyword, fixed atom, primitive and reserved spelling
+// tables. Verify the exact control and fallback calls, including the
+// distinct global layouts. Joint sort payloads are logical indices
+// into p.sorts, not graph level handles. Only definitions are emitted.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::token;
+use prooflex::skip;
+
+struct Table {
+    small: bool, lo: [usize;31], hi: [usize;31], tag: [usize;23], arg: [usize;23],
+}
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,&header) {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+fn signature(s: &[u8], header: &[u8], expected: &[u8]) -> Option<()> {
+    let start = locate(&s,&header)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,&expected) { return None; }
+    Some(())
+}
+fn tags(s: &[u8], small: bool) -> Option<()> {
+    signature(&s,b"const SORT",b":usize=1;")?;
+    if small {
+        signature(&s,b"const PI",b":usize=8;")?;
+        signature(&s,b"const LAM",b":usize=9;")?;
+        signature(&s,b"const LET",b":usize=11;")?;
+        signature(&s,b"const PRIM",b":usize=13;")?;
+        signature(&s,b"const NAT",b":usize=4;")?;
+        signature(&s,b"const SUCC",b":usize=6;")?;
+        signature(&s,b"const REC",b":usize=7;")?;
+        signature(&s,b"const LIT",b":usize=5;")?;
+        signature(&s,b"const BOUND",b":usize=2;")?;
+    } else {
+        signature(&s,b"const PI",b":usize=4;")?;
+        signature(&s,b"const LAM",b":usize=5;")?;
+        signature(&s,b"const LET",b":usize=17;")?;
+        signature(&s,b"const CST",b":usize=3;")?;
+        signature(&s,b"const NUM",b":usize=9;")?;
+        signature(&s,b"const VAR",b":usize=2;")?;
+    }
+    signature(&s,b"fn same",b"(x:&[u8],y:&[u8])->bool{if x.len()!=y.len(){return false;}for i in 0usize..x.len(){if x[i]!=y[i]{return false;}}true}")?;
+    Some(())
+}
+fn literal(s: &[u8], p: &mut Scan, a: &mut Table, slot: usize) -> Option<()> {
+    let start = p.at;
+    let open = token(&s,&mut p)?;
+    if open != start || s[open] != 34 || p.at <= open+2 || p.at > open+18 { return None; }
+    let end = p.at-1;
+    for j in open+1..end {
+        let c = s[j];
+        if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)
+            && !(c >= 48 && c <= 57) && c != 45 && c != 62 { return None; }
+    }
+    let first = if slot < 4 { 0usize } else { if slot < 23 { 4usize } else { 23usize } };
+    for j in first..slot {
+        if same(&s[open+1..end],&s[a.lo[j]..a.hi[j]]) { return None; }
+    }
+    a.lo[slot] = open+1;
+    a.hi[slot] = end;
+    Some(())
+}
+fn number(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at-i > 2 || (p.at-i == 2 && s[i] == 48) { return None; }
+    let mut v = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        v = v*10+(s[j] as usize)-48;
+    }
+    Some(v)
+}
+fn keys(s: &[u8], a: &mut Table) -> Option<()> {
+    let start = locate(&s,b"fn keyword")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(x:&[u8])->usize{") { return None; }
+    for i in 0usize..4 {
+        if !matches(&s,&mut p,b"if same(&x,b") { return None; }
+        literal(&s,&mut p,&mut a,i)?;
+        if !matches(&s,&mut p,b"){return") { return None; }
+        if matches(&s,&mut p,b"PI") { a.tag[i] = 8; }
+        else if matches(&s,&mut p,b"LAM") { a.tag[i] = 9; }
+        else if matches(&s,&mut p,b"LET") { a.tag[i] = 11; }
+        else if matches(&s,&mut p,b"99") { a.tag[i] = 99; }
+        else { return None; }
+        if !matches(&s,&mut p,b";}") { return None; }
+    }
+    if !matches(&s,&mut p,b"0}") { return None; }
+    Some(())
+}
+fn primitives(s: &[u8], a: &mut Table) -> Option<()> {
+    let start = locate(&s,b"fn primitive")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(x:&[u8])->usize{") { return None; }
+    for i in 4usize..15 {
+        if !matches(&s,&mut p,b"if same(&x,b") { return None; }
+        literal(&s,&mut p,&mut a,i)?;
+        if !matches(&s,&mut p,b"){return") { return None; }
+        let v = number(&s,&mut p)?;
+        if v == 0 || !matches(&s,&mut p,b";}") { return None; }
+        a.tag[i] = 13;
+        a.arg[i] = v;
+    }
+    if !matches(&s,&mut p,b"0}") { return None; }
+    Some(())
+}
+fn reserved(s: &[u8], a: &mut Table) -> Option<()> {
+    let start = locate(&s,b"fn builtin")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(x:&[u8])->bool{") { return None; }
+    let end = if a.small { 31usize } else { 27usize };
+    for i in 23usize..end {
+        if !matches(&s,&mut p,b"same(&x,b") { return None; }
+        literal(&s,&mut p,&mut a,i)?;
+        if !matches(&s,&mut p,b")||") { return None; }
+    }
+    if !matches(&s,&mut p,b"(x[0]>=48&&x[0]<=57)||") { return None; }
+    if a.small {
+        if !matches(&s,&mut p,b"keyword(&x)!=0||primitive(&x)!=0}") { return None; }
+    } else if !matches(&s,&mut p,b"x[0]==64||keyword(&x)!=0}") { return None; }
+    Some(())
+}
+fn fixed(s: &[u8], p: &mut Scan, a: &mut Table) -> Option<()> {
+    let end = if a.small { 23usize } else { 19usize };
+    for i in 15usize..end {
+        if !matches(&s,&mut p,b"if same(&name,b") { return None; }
+        literal(&s,&mut p,&mut a,i)?;
+        if !matches(&s,&mut p,b"){return node(&mut a,") { return None; }
+        if matches(&s,&mut p,b"SORT,") { a.tag[i] = 1; }
+        else if a.small && matches(&s,&mut p,b"NAT,") { a.tag[i] = 4; }
+        else if a.small && matches(&s,&mut p,b"SUCC,") { a.tag[i] = 6; }
+        else if a.small && matches(&s,&mut p,b"REC,") { a.tag[i] = 7; }
+        else { return None; }
+        let indexed = !a.small && matches(&s,&mut p,b"p.sorts[");
+        let n = number(&s,&mut p)?;
+        if indexed {
+            if n == 0 || n > 3 || !matches(&s,&mut p,b"]") { return None; }
+        } else if !a.small && n != 0 { return None; }
+        a.arg[i] = n;
+        if !matches(&s,&mut p,b",0);}") { return None; }
+    }
+    Some(())
+}
+fn numeric(s: &[u8], p: &mut Scan, small: bool) -> Option<()> {
+    if !matches(&s,&mut p,b"if name[0]>=48&&name[0]<=57{if name.len()>9||(name[0]==48&&name.len()>1)") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"{return None;}let mut v=0usize;for i in 0usize..name.len(){")
+            || !matches(&s,&mut p,b"if name[i]<48||name[i]>57{return None;}v=v*10+((name[i]-48) as usize);}")
+            || !matches(&s,&mut p,b"return node(&mut a,LIT,v,0);}") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"||!vec_try_reserve(&mut a.bytes,name.len()){return None;}let start=a.bytes.len();")
+            || !matches(&s,&mut p,b"for i in 0usize..name.len(){if name[i]<48||name[i]>57{return None;}vec_push(&mut a.bytes,name[i]);}")
+            || !matches(&s,&mut p,b"return node(&mut a,NUM,start,name.len());}") { return None; }
+    }
+    Some(())
+}
+fn parse(s: &[u8], a: &mut Table) -> Option<()> {
+    let start = locate(&s,b"fn atom")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,a:&mut") { return None; }
+    a.small = matches(&s,&mut p,b"Arena");
+    if !a.small && !matches(&s,&mut p,b"Graph") { return None; }
+    if !matches(&s,&mut p,b",name:&[u8])->Option<usize> uses alloc{") { return None; }
+    tags(&s,a.small)?;
+    keys(&s,&mut a)?;
+    reserved(&s,&mut a)?;
+    if a.small {
+        primitives(&s,&mut a)?;
+        if !matches(&s,&mut p,b"let id=primitive(&name);if id!=0{return node(&mut a,PRIM,id,0);}") { return None; }
+    } else if !matches(&s,&mut p,b"if name[0]==64{return external(&mut a,&p,&name);}") { return None; }
+    fixed(&s,&mut p,&mut a)?;
+    numeric(&s,&mut p,a.small)?;
+    if !matches(&s,&mut p,b"let i=lookup(&s,&p,&name);if i>=p.used{return None;}") { return None; }
+    if a.small {
+        if !matches(&s,&mut p,b"if i<p.globals{return Some(p.names[4*i+2]);}node(&mut a,BOUND,p.used-1-i,0)}") { return None; }
+    } else if !matches(&s,&mut p,b"if i<p.globals{return node(&mut a,CST,p.names[3*i+2],0);}node(&mut a,VAR,p.used-1-i,0)}") { return None; }
+    Some(())
+}
+
+fn nat(n: usize) uses io {
+    for i in 0usize..n/10 { print_str("(BnTen "); }
+    for i in 0usize..n%10 { print_str("(BiS "); }
+    print_str("BiZ");
+    for i in 0usize..(n/10+n%10) { print_str(")"); }
+}
+fn name(s: &[u8], a: &Table, slot: usize) uses io {
+    let lo = a.lo[slot];
+    let hi = a.hi[slot];
+    for i in lo..hi { print_str("(BnPut "); }
+    print_str("BnNil");
+    for i in lo..hi {
+        print_str(" ");
+        nat(s[i] as usize);
+        print_str(")");
+    }
+}
+fn prefix(small: bool) uses io {
+    if small { print_str("(def PkSmall"); } else { print_str("(def PkJoint"); }
+}
+fn emit(s: &[u8], a: &Table) uses io {
+    prefix(a.small);
+    print_str("Key (-> MdName BiI Prop) (fn n MdName tag BiI (Pi P (-> MdName BiI Prop) (->\n");
+    for i in 0usize..4 {
+        print_str("  (P "); name(&s,&a,i); print_str(" ");
+        if a.tag[i] == 8 { print_str("BpPi"); }
+        else if a.tag[i] == 9 { print_str("BpLam"); }
+        else if a.tag[i] == 11 { print_str("BpLet"); }
+        else { print_str("BpArrow"); }
+        print_str(")\n");
+    }
+    print_str("  (P n tag)))))\n");
+    let lo = if a.small { 4usize } else { 15usize };
+    let hi = if a.small { 23usize } else { 19usize };
+    prefix(a.small);
+    print_str("Fixed (-> MdName BiI BiI Prop) (fn n MdName k BiI x BiI\n (Pi P (-> MdName BiI BiI Prop) (->\n");
+    for i in lo..hi {
+        print_str("  (P "); name(&s,&a,i);
+        print_str(" "); nat(a.tag[i]); print_str(" "); nat(a.arg[i]); print_str(")\n");
+    }
+    print_str("  (P n k x)))))\n");
+    prefix(a.small);
+    print_str("Reserved (-> MdName Prop) (fn n MdName (Pi P (-> MdName Prop) (->\n");
+    let end = if a.small { 31usize } else { 27usize };
+    for i in 23usize..end {
+        print_str("  (P "); name(&s,&a,i); print_str(")\n");
+    }
+    if a.small {
+        for i in 4usize..15 { print_str("  (P "); name(&s,&a,i); print_str(")\n"); }
+    }
+    print_str("  (P n)))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut a = Table { small: false, lo: [0usize;31], hi: [0usize;31], tag: [0usize;23], arg: [0usize;23] };
+    if parse(&s,&mut a) == None { return 1; }
+    emit(&s,&a);
+    0
+}
+
+#[test]
+fn keyword_bytes() {
+    let mut a = Table { small: false, lo: [0usize;31], hi: [0usize;31], tag: [0usize;23], arg: [0usize;23] };
+    let mut p = Scan { at: 0 };
+    assert literal(b"\"Pi\"",&mut p,&mut a,0) == Some(());
+    p.at = 0;
+    assert literal(b"\"Pi\"",&mut p,&mut a,1) == None;
+    p.at = 0;
+    assert literal(b"\"\\x50i\"",&mut p,&mut a,0) == None;
+    p.at = 0;
+    assert number(b"09",&mut p) == None;
+    p.at = 0;
+    assert number(b"11",&mut p) == Some(11usize);
+}

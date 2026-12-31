@@ -142,19 +142,17 @@ fn joined_clauses(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses all
     }
 }
 
-fn inserted(list: &Vec<u64>, x: u64) -> Vec<u64> uses alloc {
-    let mut out: Vec<u64> = vec_new();
-    let mut done = false;
-    for i in 0usize..list.len() {
-        if !done && list[i] >= x { if list[i] > x { push(&mut out,x); } done = true; }
-        push(&mut out,list[i]);
-    }
-    if !done { push(&mut out,x); }
-    out
+// Add a member to an ascending list without duplicates.
+fn add_member(list: &mut Vec<u64>, x: u64) uses alloc {
+    for i in 0usize..list.len() { if list[i] == x { return; } }
+    push(&mut list,x);
+    let mut i = list.len()-1;
+    while i > 0 && list[i-1] > x { list[i] = list[i-1]; i -= 1; }
+    list[i] = x;
 }
 
 // The entries and calls of one row. `direct` collects row and identity.
-fn scan(w: &mut World, l: &mut Ledger, row: u64, named: u64, locals: u64, body: u64, steps: u64, direct: &mut Vec<u64>) uses alloc {
+fn scan(w: &mut World, l: &mut Ledger, row: u64, named: u64, locals: u64, body: u64, steps: u64, direct: &mut Vec<u64>, calls: &mut Vec<u64>) uses alloc {
     let mut walk = Walk { steps: vec_new(), callees: vec_new() };
     if body != 0 { walk_block(&w.p,body-1,&mut walk,FUEL); }
     if steps != 0 { walk_steps(&w.p,steps-1,&mut walk,FUEL); }
@@ -188,8 +186,8 @@ fn scan(w: &mut World, l: &mut Ledger, row: u64, named: u64, locals: u64, body: 
                     push(&mut direct,row);
                     push(&mut direct,name(&text,&mut w.t));
                 } else {
-                    let next = inserted(&called,(len(&w.p,fns) as u64)+k);
-                    called = next;
+                    let member = (len(&w.p,fns) as u64)+k;
+                    add_member(&mut called,member);
                 }
             }
         }
@@ -199,10 +197,9 @@ fn scan(w: &mut World, l: &mut Ledger, row: u64, named: u64, locals: u64, body: 
         let k = walk.callees[j];
         if k >= len(&w.p,fns) as u64 { continue; }
         if get(&w.p,item(&w.p,fns,k as usize),FUNC_INTRINSIC) != 0 { continue; }
-        let next = inserted(&called,k);
-        called = next;
+        add_member(&mut called,k);
     }
-    for j in 0usize..called.len() { if called[j] != row { push(&mut l.calls,called[j]); } }
+    for j in 0usize..called.len() { if called[j] != row { push(&mut calls,called[j]); } }
 }
 
 fn close(l: &mut Ledger, row: usize, fuel: usize) uses alloc decreases fuel {
@@ -230,6 +227,7 @@ pub fn ledger(w: &mut World) -> Ledger uses alloc {
     let nl = len(&w.p,lemmas);
     let mut direct: Vec<u64> = vec_new();
     let mut lemma_calls: Vec<u64> = vec_new();
+    let mut fn_calls: Vec<u64> = vec_new();
     let mut ends: Vec<usize> = vec_new();
     let ready = vec_try_reserve(&mut ends,nl);
     assert ready;
@@ -254,12 +252,10 @@ pub fn ledger(w: &mut World) -> Ledger uses alloc {
             let at = get(&w.p,d,LEMMA_SPAN);
             add_entry(&mut l,LEDGER_AXIOM,id,at,shown);
         }
-        scan(&mut w,&mut l,(nf+i) as u64,named,locals,0,body,&mut direct);
-        vec_push(&mut ends,l.calls.len());
+        scan(&mut w,&mut l,(nf+i) as u64,named,locals,0,body,&mut direct,&mut lemma_calls);
+        vec_push(&mut ends,lemma_calls.len());
     }
     // Rows of functions come first.
-    for i in 0usize..l.calls.len() { push(&mut lemma_calls,l.calls[i]); }
-    l.calls = vec_new();
     let room = vec_try_reserve(&mut l.starts,nf+nl+1);
     assert room;
     vec_push(&mut l.starts,0usize);
@@ -269,12 +265,13 @@ pub fn ledger(w: &mut World) -> Ledger uses alloc {
             let named = get(&w.p,d,FUNC_NAME);
             let locals = get(&w.p,d,FUNC_LOCALS);
             let body = get(&w.p,d,FUNC_BODY);
-            scan(&mut w,&mut l,i as u64,named,locals,body,0,&mut direct);
+            scan(&mut w,&mut l,i as u64,named,locals,body,0,&mut direct,&mut fn_calls);
         }
-        let part = l.calls.len();
+        let part = fn_calls.len();
         vec_push(&mut l.starts,part);
     }
-    let shift = l.calls.len();
+    let shift = fn_calls.len();
+    for i in 0usize..shift { push(&mut l.calls,fn_calls[i]); }
     for i in 0usize..lemma_calls.len() { push(&mut l.calls,lemma_calls[i]); }
     for i in 0usize..nl { vec_push(&mut l.starts,ends[i]+shift); }
     l.width = l.entries.len()/LEDGER;

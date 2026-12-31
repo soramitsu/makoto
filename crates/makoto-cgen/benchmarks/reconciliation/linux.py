@@ -32,7 +32,7 @@ if [ -x /control ]; then
 fi
 busybox poweroff -f
 """
-INIT = ARCHIVED_INIT.replace(b"\n/check\n", b"\n@CHECK@\n").replace(b"    /control\n", b"    /control check\n")
+INIT = ARCHIVED_INIT.replace(b"\n/check\n", b"\n@CHECK@\n").replace(b"    /control\n", b"    /control check 0 0\n")
 
 
 def initramfs(out, busybox, binaries, init=ARCHIVED_INIT):

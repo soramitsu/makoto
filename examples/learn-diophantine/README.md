@@ -2332,3 +2332,154 @@ numerator, a repeated occurrence, an unreduced value, a wrong trial
 and a wrong row type all returned 1 with no output on stdout. An extra
 argument returned 2. The ordinary and test builds had identical framed
 source.
+
+## Closing open paths and testing 934 additional sextuples
+
+The [wedge study](src/wedges.mkt) found 934 sextuples outside its
+comparison set. For each sextuple the direct search excluded seventh
+entries of reduced height at most 10¹⁰. This leaves larger entries
+open. All 934 came from a published family, so the count measures
+coverage relative to the earlier searches and says nothing about
+priority.
+
+### Searching the original paths
+
+Rebuild the signed input graph of [the fan study](#testing-three-compatible-additions).
+Match the ordered triples of that graph to the saved fan rows. Check
+the 972 reported outside occurrences against all three anchors,
+their absence from the graph, reduced height at most 100,000 and
+the recorded direct, common and total pool sizes. Combine each
+trial's saved outside values with its common neighbors in graph order
+and apply the same regular completion rules up to the 15-input cap.
+This uses saved rows for the direct search. The digest below binds
+the input to the recorded run. The parser alone cannot establish
+completeness or rule out every substitution.
+
+For a triple a,b,c and an open path with center d and leaves x,y
+in its pool, the four anchors a,b,c,d form a clique. Both leaves fit
+all four but fail against each other. Enumerating by center and
+unordered pair of leaves gives 1,759 paths. Test the following
+proposals in order, skipping zero, existing entries, poles and
+duplicates within each path.
+
+1. Apply the regular fifth equation to the four anchors and the
+   regular fourth equation to each three-subset.
+2. Put F(t) equal to the product of 1+at over the four anchors.
+   Interpolate a quadratic Q through the square-root ordinates at
+   x, y and zero. Try all four relative signs. Take the remaining
+   root of Q²−F by [Vieta's formula](src/triangles.mkt) when this
+   polynomial has degree four.
+3. Repeat the interpolation for each three-subset, using zero
+   and then the omitted anchor as the third abscissa.
+
+Test each candidate against all four anchors individually. For each
+successful fifth test the edges to the two leaves and to all other
+successful fifths. The distinctness and counts here are per path,
+so the same values can recur across paths.
+
+| Source | Proposals | Additional fifths |
+| --- | ---: | ---: |
+| Regular equations | 13,617 | 190 |
+| Four-anchor interpolation | 5,439 | 0 |
+| Three-anchor interpolation | 49,266 | 0 |
+
+None of 380 new pairs closed a six-clique. Each ranking queried three
+distinct proposals per path after a shared shuffle with initial seed
+42. A query observes how many of four anchors fit. Makoto Learn uses
+the two bit lengths, sign and proposal source, with loss equal to the
+number of failed edges. The last policy ranks by the three sources in
+table order, then by height. All ties use the shared shuffle.
+The oracle labels are precomputed for the exhaustive search and
+revealed only on selection. This compares query budgets, with no
+wall-time claim.
+
+| Ranking | Fifth hits in 5,277 queries |
+| --- | ---: |
+| Makoto Learn | 47 |
+| Shuffle | 12 |
+| Height | 83 |
+| Source then height | 85 |
+
+### Using root ratios as parameters
+
+For each outside occurrence x on a,b,c take the three nonnegative
+rational roots of 1+ax, 1+bx and 1+cx. Form each ratio of distinct
+nonzero roots with the larger on top and keep the lowest reduced
+height, in anchor-pair order on a tie. Use that ratio as the parameter
+of the [Piezas construction](#domain-and-checks), evaluating the
+homogeneous polynomials with arbitrary-precision integers. This
+choice samples the family. It does not require the generated sextuple
+to retain any of the four inputs.
+
+All 972 proposals yielded six distinct nonzero entries with 15 valid
+pairs. Identify sextuples up to permutation and simultaneous negation,
+comparing the actual reduced fractions. Of 949 distinct results, 15
+occurred in the comparison set. That set has 2,857 distinct sextuples
+from the 14 signed fan results, 2,209 [quartic](#a-two-parameter-search-for-multiple-sixths)
+results reconstructed from the local-powers report and 698 earlier
+[family rows](src/additional.mkt). The `new` records give the index
+of the outside occurrence in file order, the parameter, and all six
+entries. The path index is zero for this route.
+
+For each of the 934 additional sextuples, the [prime-power search](src/powers.mkt)
+tested the complete reduced height box through 10¹⁰. It visited
+1,582,696 classes and 804,284 nonzero probes with no primitive
+survivor. For result numbers 1, 51, 101 and so on through 901,
+the [prime-only search](src/projective.mkt) agreed on the overlapping
+box through 10⁷. Both share the projective strip traversal.
+The separate regular fourth, fifth and sixth equations on all
+applicable subsets produced 51,370 seventh proposals. Their pair
+scores were 15 for 9,340 proposals, 18 for 26,152 and 19 for
+15,878. None reached 20 or 21.
+
+### Replay and independent square checks
+
+Use the study binary from [Reproduce](#reproduce). Set `dir` to a
+private output directory containing the cascade, fans and local-powers
+reports. Run from the repository root.
+
+```sh
+set -eu
+umask 077
+{
+    grep -E '^(beyond|trial),' "$dir/cascade.txt"
+    grep -E '^(beyond|trial),' "$dir/fans.txt"
+    grep '^six,' "$dir/fans.txt"
+    grep '^row,' "$dir/local-powers.txt" | cut -d, -f1-5
+} > "$dir/wedges-input.csv"
+shasum -a 256 "$dir/wedges-input.csv"
+"$work/search" --wedges < "$dir/wedges-input.csv" > "$dir/wedges.txt"
+grep '^new,' "$dir/wedges.txt" | cut -d, -f6-11 | sed 's/^/+,/' > "$dir/sixes.csv"
+src=examples/learn-diophantine/validation/check-six.mkt
+sh selfhost/maintainer/reference-input.sh "$src" "$dir/six-src" -- > "$dir/six.frame"
+"${MAKOTO_SEED:-target/selfhost/makoto-seed}" < "$dir/six.frame" > "$dir/six.c"
+cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -DMAKOTO_TEST "$dir/six.c" -o "$dir/six-tests"
+"$dir/six-tests"
+cc -std=c11 -O2 -fwrapv -fno-strict-aliasing "$dir/six.c" -o "$dir/six-check"
+"$dir/six-check" < "$dir/sixes.csv" > "$dir/roots.csv"
+tail -1 "$dir/roots.csv"
+shasum -a 256 "$dir/wedges.txt" "$dir/roots.csv"
+```
+
+The recorded input SHA-256 is
+`2e1bcb737541b754379cb2ef5e3504dc692d04b308e3fd880d6f08dd1460a3ec`.
+The study report SHA-256 is
+`58b7f2ca3ab38a578487783201804dc4f5517f6d7afaf8d021fc4b8945478fee`.
+The [six-column checker](validation/check-six.mkt) reuses the parser,
+base-four root extraction, integer bounds and arithmetic controls of
+[the standalone pair checker](pair-check/main.mkt), with a separate
+reader enforcing six distinct nonzero reduced rationals. It imports
+no search code. The leading plus marker permits strict detection of
+end of input between rows. For each row it outputs the exact integer
+roots of (a+b)b, with a the product of numerators and b the product
+of denominators. Pair order is (2,1), (3,1), (3,2) and so on up to
+(6,5). Require successful exit and a final `sixes=934`. The 14,010
+roots and final count have SHA-256
+`1514f85f52591cf011c8dce2173bec879035be387560ea3a792a989fe2d63519`.
+Increasing the first numerator by one was rejected. The study tests
+also check the root ratio for 1,3,8,120 against the small-integer
+formula, reject a repeated member, and recover a withheld member
+of an earlier 20-pair control.
+
+A next experiment is to try the other ratios of the three roots,
+deduplicating against the full 934 and the earlier comparison set.

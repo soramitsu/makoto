@@ -3,7 +3,6 @@ use image::Image;
 use image::get;
 use image::item;
 use image::len;
-use image::tag;
 use image::payload;
 use cg_unit::Unit;
 use cg_unit::bad;
@@ -24,7 +23,6 @@ use cg_text::f1;
 use cg_text::f2;
 use cg_text::f3;
 use cg_text::f4;
-use cg_text::f5;
 use core_ids::FUNC_CLEAR_REGISTERS;
 use core_ids::FUNC_INLINE_ALWAYS;
 use core_ids::FUNC_NAME;
@@ -37,56 +35,21 @@ use core_ids::HOSTOP_WIPE;
 use core_ids::INTRINSIC_HEAP;
 use core_ids::INTRINSIC_HOST;
 use core_ids::INTTY_U8;
-use core_ids::PARAMMODE_GHOST;
 use core_ids::PARAMMODE_REF;
 use core_ids::PARAMMODE_REFMUT;
-use core_ids::PARAMMODE_VALUE;
 use core_ids::PROGRAM_ENTRY;
 use core_ids::PROGRAM_FILES;
 use core_ids::QNAME_MODULE;
 use core_ids::QNAME_NAME;
 use core_ids::STMTKIND_WHILE;
-use core_ids::TY_SLICE;
 use core_ids::TY_UNIT;
 
 // The [runtime] table of the manifest, compiled into the generated main.
 pub struct Runtime { pub workers: u64, pub stack: u64, pub handles: u64 }
 
-fn is_slice(p: &Image, u: &mut Unit, ty: u64) -> bool uses alloc { cg_types::is_slice_base(&mut u.ty,&p,ty) }
-
-fn result_type(p: &Image, u: &mut Unit, f: u64) -> Option<u64> uses alloc {
-    let ty = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
-    if cg_types::is(&u.ty,ty,TY_SLICE) { unsupported(&mut u,b"returning a slice"); return None; }
-    cg_layout::name(&p,&mut u,ty)
-}
-
-// The C parameter list without parentheses, or 0 when it is empty.
-fn parameters(p: &Image, u: &mut Unit, f: u64, public: bool) -> Option<u64> uses alloc {
-    let mut list = 0u64;
-    for i in 0usize..cg_core::param_count(&p,f) {
-        let mode = cg_core::param_mode(&p,f,i);
-        if mode == PARAMMODE_GHOST { continue; }
-        let id = cg_core::param_local(&p,f,i);
-        let ty = cg_types::local(&mut u.ty,&p,f,id);
-        let slice = is_slice(&p,&mut u,ty);
-        if slice && mode == PARAMMODE_VALUE { unsupported(&mut u,b"slices passed by value"); return None; }
-        let c = cg_layout::name(&p,&mut u,ty)?;
-        // An exclusive loan is the only access path to its referent for the
-        // call. Slice descriptors are copied on entry instead.
-        let star = if mode == PARAMMODE_VALUE { lit(&mut u.t,b"") }
-            else { if !public && u.layout.restrict && mode == PARAMMODE_REFMUT && !slice { lit(&mut u.t,b"*restrict ") }
-            else { lit(&mut u.t,b"*") } };
-        let constant = cg_text::either(&mut u.t,public && mode == PARAMMODE_REF,b"const ",b"");
-        let n = num(&mut u.t,id);
-        let one = f4(&mut u.t,b"## #v#",constant,c,star,n);
-        list = if list == 0 { one } else { f2(&mut u.t,b"#, #",list,one) };
-    }
-    Some(list)
-}
-
 fn signature(p: &Image, u: &mut Unit, f: u64, name: u64, memos: usize, inline: bool, clears: bool) -> Option<u64> uses alloc {
-    let answer = result_type(&p,&mut u,f)?;
-    let mut list = parameters(&p,&mut u,f,false)?;
+    let answer = cg_abi::result_type(&p,&mut u,f)?;
+    let mut list = cg_abi::parameters(&p,&mut u,f,false)?;
     for i in 0usize..memos {
         let memo = named(&mut u.t,b"mk_predicate_cache *cache",i as u64);
         list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
@@ -129,7 +92,7 @@ fn declare_locals(p: &Image, u: &mut Unit) -> Option<bool> uses alloc {
     for k in 0usize..slots.len() {
         let id = slots[k];
         let ty = cg_types::local(&mut u.ty,&p,f,id);
-        let slice = is_slice(&p,&mut u,ty);
+        let slice = cg_abi::is_slice(&p,&mut u,ty);
         if slice { unsupported(&mut u,b"local slice bindings"); return None; }
         let c = cg_layout::name(&p,&mut u,ty)?;
         let is_managed = cg_own::managed(&p,&mut u.ty,ty);
@@ -193,7 +156,7 @@ fn enter(p: &Image, u: &mut Unit, body: u64) -> Option<()> uses alloc {
         if is_managed { push(&mut u.cur.owned,i as u64); }
     }
     if u.cur.owned.len() == 0 { return Some(()); }
-    let c = result_type(&p,&mut u,f)?;
+    let c = cg_abi::result_type(&p,&mut u,f)?;
     let s = f1(&mut u.t,b"# mk_result = {0};",c);
     line(&mut u,s);
     Some(())
@@ -260,7 +223,7 @@ fn known(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
     } else if u.release && k == cg_identity::SHA_PREFIX {
         u.sha256 = true;
         let f = u.cur.f;
-        let c = result_type(&p,&mut u,f)?;
+        let c = cg_abi::result_type(&p,&mut u,f)?;
         let slot = f1(&mut u.t,b"# mk_prefix = {0};",c);
         line(&mut u,slot);
         begin_text(&mut u,b"if (mk_sha256_available && mk_sha256_try_prefix(v0->data, v1->data, v2, mk_prefix.data))");
@@ -297,15 +260,19 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     cg_text::cut(&mut u.cur.owned,0);
     let services = u.profile_02 && cg_profile::func_02(&p,&mut u.ty,f);
     u.cur.plain = !services;
-    let inline = u.release && get(&p,f,FUNC_CLEAR_REGISTERS) != 1 && get(&p,f,FUNC_INLINE_ALWAYS) == 1;
+    let inline = u.release && get(&p,f,FUNC_CLEAR_REGISTERS) != 1
+        && (get(&p,f,FUNC_INLINE_ALWAYS) == 1 || cg_hints::is_inline(&u.hints,index));
+    u.cur.inferred = cg_hints::loop_site(&u.hints,index);
     let name = named(&mut u.t,b"mk_fn",index);
     let clears = get(&p,f,FUNC_CLEAR_REGISTERS) == 1;
     let head = signature(&p,&mut u,f,name,0,inline,clears)?;
     declare(&mut u,head);
     begin(&mut u,head);
     let memos = cg_memo::count(&u.reuse,index);
-    if memos != 0 {
-        // The ordinary entry starts with empty memos.
+    let projected = cg_hints::is_projected(&u.hints,index);
+    if memos != 0 || projected {
+        // The ordinary entry starts with empty memos. A caller that uses one
+        // element of the result inlines the body.
         let mut list = 0u64;
         for i in 0usize..cg_core::real_params(&p,f) {
             let v = named(&mut u.t,b"v",cg_core::param_local(&p,f,cg_core::real_param(&p,f,i)));
@@ -315,8 +282,8 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
             let memo = lit(&mut u.t,b"&(mk_predicate_cache){0}");
             list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
         }
-        let inner = named(&mut u.t,b"mk_reuse_fn",index);
-        let body_head = signature(&p,&mut u,f,inner,memos,inline,false)?;
+        let inner = if projected { named(&mut u.t,b"mk_project_fn",index) } else { named(&mut u.t,b"mk_reuse_fn",index) };
+        let body_head = signature(&p,&mut u,f,inner,memos,inline || projected,false)?;
         declare(&mut u,body_head);
         let forward = f2(&mut u.t,b"return #(#);",inner,list);
         line(&mut u,forward);
@@ -330,7 +297,7 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
         if mode != PARAMMODE_REF && mode != PARAMMODE_REFMUT { continue; }
         let id = cg_core::param_local(&p,f,i);
         let ty = cg_types::local(&mut u.ty,&p,f,id);
-        let slice = is_slice(&p,&mut u,ty);
+        let slice = cg_abi::is_slice(&p,&mut u,ty);
         if !slice { continue; }
         let c = cg_layout::name(&p,&mut u,ty)?;
         let n = num(&mut u.t,id);
@@ -341,6 +308,10 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     }
     if !cg_core::has_body(&p,f) { bad(&mut u,b"missing function body"); return None; }
     let body = cg_core::body(&p,f);
+    if u.library && u.release && memos == 0 && !projected {
+        let exact = cg_exact::replace(&p,&mut u,services);
+        if exact { end(&mut u); return Some(false); }
+    }
     let flat = cg_walk::flatten(&p,body);
     if u.cur.plain { constants(&p,&mut u,&flat); }
     if u.release {
@@ -353,9 +324,12 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     }
     let grouped = declare_locals(&p,&mut u)?;
     if !u.profile_02 { known(&p,&mut u)?; }
+    u.cur.fold = u.profile_02 && cg_fold::analyze(&p,&mut u);
+    if u.cur.fold { cg_fold::start(&p,&mut u)?; }
     enter(&p,&mut u,body)?;
     cg_emit::body(&p,&mut u,body)?;
     leave(&p,&mut u)?;
+    if u.cur.fold { cg_fold::finish(&mut u); }
     end(&mut u);
     Some(grouped)
 }
@@ -572,8 +546,9 @@ fn uses_operation(p: &Image, k: u64, op: u64) -> bool {
 
 const HOST_COUNT: usize = 52;
 
-fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> Option<()> uses alloc {
+fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
     if !package_files(&p) { bad(&mut u,b"expected package-relative Core file paths"); return None; }
+    if u.library { cg_abi::check(&p,&mut u,&modules)?; u.span = 0; }
     u.profile_02 = cg_profile::uses_02(&p,&mut u.ty);
     u.layout.restrict = u.profile_02;
     for i in 0usize..cg_core::fn_count(&p) {
@@ -607,6 +582,7 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> O
         u.reuse = cg_reuse::analyze(&p);
         if u.reuse.slots.len() != 0 { put(&mut u.declarations,b"typedef struct { uint8_t ready, value; } mk_predicate_cache;\n"); }
     }
+    if !u.profile_02 && u.release { u.hints = cg_hints::analyze(&p,&mut u.ty,&u.reuse); }
     // Library callers and host operations may share stdin.
     u.standalone = !u.library && !host && !hosted;
     let mut grouped = false;
@@ -616,7 +592,10 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> O
         if shared { grouped = true; }
     }
     u.span = 0;
-    if hosted { runtime_main(&p,&mut u,threads,&runtime)?; } else { plain_main(&p,&mut u,host)?; }
+    if u.library {
+        if host { unsupported(&mut u,b"native library using a process-initialized host runtime"); return None; }
+        cg_abi::exports(&p,&mut u,&modules,big)?;
+    } else { if hosted { runtime_main(&p,&mut u,threads,&runtime)?; } else { plain_main(&p,&mut u,host)?; } }
 
     let mut fixed: Vec<u8> = vec_new();
     if u.utf8 { cg_files::add(&mut fixed,b"utf8.c"); put(&mut fixed,b"\n"); }
@@ -625,6 +604,9 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> O
     if u.sha256 {
         cg_files::add(&mut fixed,b"sha256.c");
         if contains(&u.code,b"mk_sha256_pair_bytes(") { cg_files::add(&mut fixed,b"sha256/byte_pair.c"); }
+    }
+    if contains(&u.code,b"mk_order_bytes(") || contains(&u.code,b"mk_same_bytes(") || contains(&u.code,b"mk_shared_bytes(") {
+        cg_files::add(&mut fixed,b"stream_prefix.h");
     }
     if u.unroll { cg_files::add(&mut fixed,b"unroll.h"); }
     if contains(&u.code,b"mk_i_mul_fails(") { cg_files::add(&mut fixed,b"checked_product.h"); }
@@ -713,5 +695,14 @@ fn copies(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
 
 // Append the C text of a program. False leaves the failure in the unit.
 pub fn translate(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> bool uses alloc {
-    match unit_text(&p,&mut u,&runtime,&mut out) { Some(_) => true, None => false, }
+    if get(&p,p.root,PROGRAM_ENTRY) == 0 { unsupported(&mut u,b"library packages"); return false; }
+    let none = [0u64;1];
+    match unit_text(&p,&mut u,&runtime,&none[0..0],false,&mut out) { Some(_) => true, None => false, }
+}
+
+// Append the C text of a library. `big` tells that its interface mentions
+// big integers, see cg_abi::header.
+pub fn library(p: &Image, u: &mut Unit, modules: &[u64], big: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    let runtime = Runtime { workers: 0, stack: 256, handles: 65536 };
+    match unit_text(&p,&mut u,&runtime,&modules,big,&mut out) { Some(_) => true, None => false, }
 }

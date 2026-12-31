@@ -1,0 +1,307 @@
+// Total scalar folds over borrowed records without C recursion. A self-call
+// saves its live slots and jumps back to the entry. Each suspended record is
+// a pointer into the shared tree. An optional output vector is the same loan
+// in every frame, so only its descriptor survives a push.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::line;
+use cg_unit::text;
+use cg_unit::begin_text;
+use cg_unit::end;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::EFFECT_ALLOC;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_RET;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_VARIANT;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_STRUCT;
+use core_ids::TY_VEC;
+
+// u8 or an array of one to eight of them.
+fn byte_row(p: &Image, ty: u64) -> bool {
+    if cg_core::is_int_type(&p,ty,INTTY_U8) { return true; }
+    if tag(&p,ty) != TY_ARRAY { return false; }
+    let n = get(&p,payload(&p,ty),ARRAYTY_1);
+    n >= 1 && n <= 8 && cg_core::is_int_type(&p,get(&p,payload(&p,ty),ARRAYTY_0),INTTY_U8)
+}
+
+fn is_plain(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_INT || tag(&p,ty) == TY_BOOL }
+
+fn has_param(p: &Image, f: u64, i: usize, mode: u64) -> bool {
+    cg_core::param_local(&p,f,i) == i as u64 && cg_core::param_mode(&p,f,i) == mode
+}
+
+// 0 for another kind of function, 1 without and 2 with an output vector.
+fn shape(p: &Image, f: u64) -> u64 {
+    let n = cg_core::param_count(&p,f);
+    if (n != 2 && n != 3) || !has_param(&p,f,0,PARAMMODE_REF) || !has_param(&p,f,1,PARAMMODE_VALUE) { return 0; }
+    let stream = n == 3;
+    if stream {
+        let ty = cg_core::local_type(&p,f,2);
+        if !has_param(&p,f,2,PARAMMODE_REFMUT) || tag(&p,ty) != TY_VEC || !byte_row(&p,payload(&p,ty)) { return 0; }
+    }
+    let effects = get(&p,f,FUNC_EFFECTS);
+    if len(&p,effects) != 0 && !(stream && len(&p,effects) == 1 && item(&p,effects,0) == EFFECT_ALLOC) { return 0; }
+    if !is_plain(&p,get(&p,f,FUNC_RET)) || get(&p,f,FUNC_PARTIAL) == 1 || len(&p,get(&p,f,FUNC_DECREASES)) == 0
+        || tag(&p,cg_core::local_type(&p,f,0)) != TY_STRUCT || !cg_core::is_int_type(&p,cg_core::local_type(&p,f,1),INTTY_U64) { return 0; }
+    for i in n..cg_core::local_count(&p,f) {
+        let ty = cg_core::local_type(&p,f,i as u64);
+        if !cg_core::is_ghost(&p,f,i as u64) && !is_plain(&p,ty) && !(stream && byte_row(&p,ty)) { return 0; }
+    }
+    if stream { 2 } else { 1 }
+}
+
+fn output_slot(p: &Image, arg: u64) -> bool { tag(&p,arg) == ARG_MUT && cg_core::is_root(&p,payload(&p,arg),2) }
+
+// The record argument has to be the payload of an optional boxed child.
+fn is_child(p: &Image, arg: u64) -> bool {
+    if tag(&p,arg) != ARG_SHARED { return false; }
+    let place = payload(&p,arg);
+    let projs = cg_core::projections(&p,place);
+    cg_core::place_local(&p,place) == 0 && len(&p,projs) == 4 && tag(&p,item(&p,projs,0)) == PROJ_FIELD
+        && tag(&p,item(&p,projs,1)) == PROJ_VARIANT && payload(&p,item(&p,projs,1)) == 1
+        && tag(&p,item(&p,projs,2)) == PROJ_FIELD && payload(&p,item(&p,projs,2)) == 0 && tag(&p,item(&p,projs,3)) == PROJ_DEREF
+}
+
+fn copy_flags(from: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..from.len() { push(&mut out,from[i]); }
+    out
+}
+fn join(to: &mut Vec<u64>, from: &[u64]) uses alloc { for i in 0usize..from.len() { if from[i] == 1 { to[i] = 1; } } }
+
+// Slots live before the statements, from those live after them. The table
+// gets a row [site, count, slots] for each self-call, without its result,
+// which arrives when the call resumes.
+fn scan(p: &Image, id: u64, stream: bool, list: u64, after: &[u64], out: &mut Vec<u64>, fuel: usize) -> Option<Vec<u64>>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut live = copy_flags(&after);
+    let mut reads: Vec<u64> = vec_new();
+    let mut i = len(&p,list);
+    while i > 0 {
+        i -= 1;
+        let s = item(&p,list,i);
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_LET { live[cg_core::dst(&p,s) as usize] = 0; }
+        else if k == STMTKIND_RETURN {
+            if get(&p,cg_core::part(&p,s),STMTRETURN_VALUE) == 0 { return None; }
+            for j in 0usize..live.len() { live[j] = 0; }
+        } else if k == STMTKIND_IF {
+            let left = scan(&p,id,stream,get(&p,cg_core::part(&p,s),STMTIF_THEN_BLOCK),&live,&mut out,fuel-1)?;
+            let right = scan(&p,id,stream,get(&p,cg_core::part(&p,s),STMTIF_ELSE_BLOCK),&live,&mut out,fuel-1)?;
+            for j in 0usize..live.len() { live[j] = 0; }
+            join(&mut live,&left);
+            join(&mut live,&right);
+        } else if k == STMTKIND_SWITCH {
+            let arms = get(&p,cg_core::part(&p,s),STMTSWITCH_ARMS);
+            let before = copy_flags(&live);
+            for j in 0usize..live.len() { live[j] = 0; }
+            for a in 0usize..len(&p,arms) {
+                let one = scan(&p,id,stream,get(&p,item(&p,arms,a),SWITCHARM_BODY),&before,&mut out,fuel-1)?;
+                join(&mut live,&one);
+            }
+        } else if k == STMTKIND_CALL {
+            let args = cg_core::args(&p,s);
+            let target = payload(&p,get(&p,cg_core::part(&p,s),STMTCALL_CALLEE));
+            let dst = cg_core::call_dst(&p,s);
+            if dst != 0 && target == id {
+                if len(&p,args) != (if stream { 3 } else { 2 }) || !is_child(&p,item(&p,args,0)) || tag(&p,item(&p,args,1)) != ARG_VALUE { return None; }
+                if stream {
+                    if !output_slot(&p,item(&p,args,2)) { return None; }
+                    // Every frame uses exactly the same output pointer.
+                    live[2] = 0;
+                }
+                live[(dst-1) as usize] = 0;
+                if !add_row(&mut out,cg_core::site(&p,s),&live) { return None; }
+            } else {
+                let op = cg_core::intrinsic(&p,cg_core::func(&p,target));
+                if !stream || len(&p,args) != 2 || !output_slot(&p,item(&p,args,0)) || tag(&p,item(&p,args,1)) != ARG_VALUE
+                    || op == 0 || tag(&p,op-1) != INTRINSIC_HEAP { return None; }
+                let heap = payload(&p,op-1);
+                if heap != HEAPOP_VECTRYRESERVE && heap != HEAPOP_VECPUSH { return None; }
+                if dst != 0 { live[(dst-1) as usize] = 0; }
+            }
+        } else if k != STMTKIND_VARIANTCHECK && k != STMTKIND_GHOST { return None; }
+        cg_walk::inputs(&p,s,&mut reads);
+        for j in 0usize..reads.len() { live[(reads[j]/2) as usize] = 1; }
+    }
+    Some(live)
+}
+
+fn add_row(out: &mut Vec<u64>, site: u64, live: &[u64]) -> bool uses alloc {
+    if row(&out,site) != 0 { return false; }
+    push(&mut out,site);
+    let at = out.len();
+    push(&mut out,0);
+    for i in 0usize..live.len() { if live[i] == 1 { push(&mut out,i as u64); out[at] += 1; } }
+    true
+}
+// The position plus one of the row of a site, or 0.
+fn row(t: &[u64], site: u64) -> usize {
+    let mut i = 0usize;
+    while i < t.len() { if t[i] == site { return i+1; } i += (t[i+1] as usize)+2; }
+    0
+}
+// The position plus one of the row after `site`, in the order of sites. With
+// `from` 0 this is the first one.
+fn next_row(t: &[u64], from: usize) -> usize {
+    let mut best = 0usize;
+    let mut i = 0usize;
+    while i < t.len() {
+        if (from == 0 || t[i] > t[from-1]) && (best == 0 || t[i] < t[best-1]) { best = i+1; }
+        i += (t[i+1] as usize)+2;
+    }
+    best
+}
+
+// Whether the current function is a fold. Its rows go to the unit.
+pub fn analyze(p: &Image, u: &mut Unit) -> bool uses alloc {
+    cg_text::cut(&mut u.cur.resumes,0);
+    let f = u.cur.f;
+    let form = shape(&p,f);
+    if form == 0 || !cg_core::has_body(&p,f) { return false; }
+    let mut none: Vec<u64> = vec_new();
+    for _i in 0usize..cg_core::local_count(&p,f) { push(&mut none,0); }
+    let mut rows: Vec<u64> = vec_new();
+    match scan(&p,u.cur.index,form == 2,cg_core::body(&p,f),&none,&mut rows,64) { Some(_) => {}, None => { return false; }, }
+    u.cur.resumes = rows;
+    u.cur.resumes.len() != 0
+}
+
+pub fn start(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
+    text(&mut u,b"/* Explicit continuation stack for a borrowed tree fold. */");
+    let f = u.cur.f;
+    let mut saved: Vec<u64> = vec_new();
+    for _i in 0usize..cg_core::local_count(&p,f) { push(&mut saved,0); }
+    let mut i = 0usize;
+    while i < u.cur.resumes.len() {
+        let n = u.cur.resumes[i+1] as usize;
+        for k in 0usize..n { saved[u.cur.resumes[i+2+k] as usize] = 1; }
+        i += n+2;
+    }
+    let mut fields = lit(&mut u.t,b"uint32_t site;");
+    for id in 0usize..saved.len() {
+        if saved[id] == 0 { continue; }
+        let ty = cg_types::local(&mut u.ty,&p,f,id as u64);
+        let c = cg_layout::name(&p,&mut u,ty)?;
+        let n = num(&mut u.t,id as u64);
+        let one = if id == 0 { f2(&mut u.t,b"# *v#;",c,n) } else { f2(&mut u.t,b"# v#;",c,n) };
+        fields = f2(&mut u.t,b"# #",fields,one);
+    }
+    let frame = f1(&mut u.t,b"struct mk_fold_frame { # } mk_local[32], *mk_stack = mk_local;",fields);
+    line(&mut u,frame);
+    // Pages never move, and the first 32 frames never allocate.
+    text(&mut u,b"struct mk_page { struct mk_page *prev; struct mk_fold_frame frames[256]; } *mk_page = NULL;");
+    text(&mut u,b"size_t mk_depth = 0;");
+    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    let c = cg_layout::name(&p,&mut u,ret)?;
+    let slot = f1(&mut u.t,b"# mk_result;",c);
+    line(&mut u,slot);
+    text(&mut u,b"mk_descend: ;");
+    Some(())
+}
+
+pub fn suspend(u: &mut Unit, site: u64, record: u64, fuel: u64, target: u64) uses alloc {
+    begin_text(&mut u,b"if (mk_depth == (mk_page ? 256 : 32))");
+    text(&mut u,b"struct mk_page *next = calloc(1, sizeof(*next));");
+    text(&mut u,b"if (!next) exit(EXIT_FAILURE);");
+    text(&mut u,b"next->prev = mk_page;");
+    text(&mut u,b"mk_page = next;");
+    text(&mut u,b"mk_stack = next->frames;");
+    text(&mut u,b"mk_depth = 0;");
+    end(&mut u);
+    let n = num(&mut u.t,site);
+    let set = f1(&mut u.t,b"mk_stack[mk_depth].site = #;",n);
+    line(&mut u,set);
+    let at = row(&u.cur.resumes,site);
+    assert at != 0;
+    for k in 0usize..u.cur.resumes[at] as usize {
+        let id = num(&mut u.t,u.cur.resumes[at+1+k]);
+        let save = f2(&mut u.t,b"mk_stack[mk_depth].v# = v#;",id,id);
+        line(&mut u,save);
+    }
+    text(&mut u,b"++mk_depth;");
+    // The fuel is a literal or a slot. The record is a path from v0 that
+    // does not read v1.
+    let next = f1(&mut u.t,b"v1 = #;",fuel);
+    line(&mut u,next);
+    let child = f1(&mut u.t,b"v0 = #;",record);
+    line(&mut u,child);
+    text(&mut u,b"goto mk_descend;");
+    let resume = f2(&mut u.t,b"mk_resume#: # = mk_result;",n,target);
+    line(&mut u,resume);
+}
+
+pub fn finish(u: &mut Unit) uses alloc {
+    text(&mut u,b"mk_ascend: ;");
+    begin_text(&mut u,b"if (!mk_depth)");
+    text(&mut u,b"if (!mk_page) return mk_result;");
+    text(&mut u,b"struct mk_page *old = mk_page;");
+    text(&mut u,b"mk_page = old->prev;");
+    text(&mut u,b"free(old);");
+    text(&mut u,b"mk_stack = mk_page ? mk_page->frames : mk_local;");
+    text(&mut u,b"mk_depth = mk_page ? 256 : 32;");
+    end(&mut u);
+    text(&mut u,b"--mk_depth;");
+    begin_text(&mut u,b"switch (mk_stack[mk_depth].site)");
+    let mut at = next_row(&u.cur.resumes,0);
+    while at != 0 {
+        let n = num(&mut u.t,u.cur.resumes[at-1]);
+        let head = f1(&mut u.t,b"case #:",n);
+        line(&mut u,head);
+        for k in 0usize..u.cur.resumes[at] as usize {
+            let id = num(&mut u.t,u.cur.resumes[at+1+k]);
+            let restore = f2(&mut u.t,b"    v# = mk_stack[mk_depth].v#;",id,id);
+            line(&mut u,restore);
+        }
+        let go = f1(&mut u.t,b"    goto mk_resume#;",n);
+        line(&mut u,go);
+        at = next_row(&u.cur.resumes,at);
+    }
+    text(&mut u,b"default: exit(EXIT_FAILURE);");
+    end(&mut u);
+}

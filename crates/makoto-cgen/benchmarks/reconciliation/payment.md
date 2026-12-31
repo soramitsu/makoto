@@ -40,8 +40,9 @@ checks this particular build separately.
 
 ## Reproduce
 
-Use Python 3.12 and the matching frozen compiler pair for the Apple ARM64
-fixture. The preparation command reads the pinned NiuePay sources, check
+Use Python 3.12 and the matching frozen compiler pair. The first two
+commands build and time a release with the [Makoto driver](README.md#reproduce-locally).
+The others read the archived `pay-run`. The preparation command reads the pinned NiuePay sources, check
 drivers and manifest. It creates a new directory, upgrades toolchain pins
 on the copy and leaves the original checkout intact. A different source
 tree or Rust reference stops preparation.
@@ -51,10 +52,10 @@ bench=crates/makoto-cgen/benchmarks/reconciliation
 fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/pay.py" --checkout "$fixture" pay-package
 python3.12 -OB "$bench/run.py" pay-package --tools "$TOOLS" --samples 120 \
-  --thread-cpu --mutations --archive pay-run
+  --references "original matched" --mutations --out new-pay
 for name in first repeat; do
-  python3.12 -OB "$bench/mixes.py" pay-run --pay --out "$name" --samples 120
-  python3.12 -OB "$bench/mixes.py" pay-run --pay --matched --out "matched-$name" --samples 120
+  python3.12 -OB "$bench/mixes.py" pay-run --pay --replay "$name"
+  python3.12 -OB "$bench/mixes.py" pay-run --pay --matched --replay "matched-$name"
 done
 python3.12 -OB "$bench/mixes_controls.py" pay-run first --pay
 python3.12 -OB "$bench/mixes_controls.py" pay-run matched-first --pay --matched
@@ -64,9 +65,8 @@ python3.12 -OB "$bench/compare.py" pay-run --first first --repeat repeat \
 
 For an archived [original run](README.md), replace the preparation step
 with `python3.12 -OB "$bench/pay.py" batch-run pay-package --mutants "$fixture/rejection/mutants.py"`.
-Both paths produced identical packages. Each `mixes.py` command also accepts
-`--replay DIR` in place of `--out DIR --samples 120`. Replay reads the
-binary and trials without executing the archived program.
+Both paths produced identical packages. Replay reads the archived
+binary and trials without executing the program.
 
 [compare.py](compare.py) checks compiler versions, target, linked batch
 bytes, Rust reference identity, trial ordering, distinct trial files and
@@ -74,11 +74,11 @@ the recomputed timing summaries. It reports every profile. With
 `--require-faster` it exits 2 if the primary gate or any profile fails.
 Winning requires both a strict majority of elapsed wins and a lower median
 paired time ratio. Thread CPU is reported separately. The original and
-[matched](matched.rs) Rust versions use the same transactional
-`checked_add` updates. The matched version also gets the specialized
-payment check. Its [control](matched_checks.rs.in) compares 9,437,184
-validation decisions with the original across all kind and flag bytes,
-amount boundaries and assessment combinations.
+matched Rust versions use the same transactional `checked_add` updates.
+The matched version also gets the specialized payment check. Its control
+compared 9,437,184 validation decisions with the original across all kind
+and flag bytes, amount boundaries and assessment combinations. The driver's
+`decisions` mode repeats them for each [reference](driver/reference.mkt).
 
 ## Results on 13 December 2026
 

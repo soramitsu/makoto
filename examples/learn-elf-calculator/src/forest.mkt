@@ -98,23 +98,66 @@ fn plan(xs: &[u64], budget: usize) -> chain::Forest {
 
 fn sweep(start: &[u64], goals: &[u64], limit: u64, s: &chain::Forest,
          out: &mut [u8]) -> Option<usize> uses alloc {
+    let mut trace = [0usize;4];
+    measure(&start,&goals,limit,&s,0,0,&mut trace,&mut out)
+}
+
+// Policy 0 is the original sweep. Policies 1..5 are order controls.
+// Policy 6 compares the polished cost of all eight independent candidates.
+fn measure(start: &[u64], goals: &[u64], limit: u64, s: &chain::Forest,
+           policy: usize, id: usize, trace: &mut [usize], out: &mut [u8])
+           -> Option<usize> uses alloc {
     let hits = coverage::factors(&goals);
     let mut rows: Vec<u128> = vec_new();
     let mut costs: Vec<u128> = vec_new();
     if !vec_try_reserve(&mut rows,32) || !vec_try_reserve(&mut costs,8) { return None; }
-    for i in 0usize..32 { vec_push(&mut rows,sprint::feature(i) as u128); }
+    for i in 0usize..32 {
+        let mut x = sprint::feature(i);
+        if policy == 5 && i%4 == 3 {
+            x = if i/4 < 2 { 1usize } else { 0usize };
+        }
+        vec_push(&mut rows,x as u128);
+    }
     let mut learner = pool::new(&rows,4);
     let mut best = 4097usize;
     let mut least = 0usize;
     let mut high = 0usize;
     let mut code = [0u8;16384];
-    for i in 0usize..8 {
-        let p = pool::next(&mut learner,&rows,&costs,least,high as u128)?;
+    let budget = if policy == 0 || policy == 6 { 8usize } else { 4usize };
+    let mut order = [0usize,1,2,3,4,5,6,7];
+    if policy == 2 { order = [0usize,5,3,4,1,2,6,7]; }
+    if policy == 3 {
+        let mut seed = 42+(id as u64);
+        let mut j = 7usize;
+        while j > 1 {
+            seed = (seed*48271)%2147483647;
+            let k = 1+(seed as usize)%j;
+            let tmp = order[k]; order[k] = order[j]; order[j] = tmp;
+            j -= 1;
+        }
+    }
+    let mut seen = [false;8];
+    for i in 0usize..budget {
+        let mut p = order[i];
+        if policy == 0 || policy == 4 || policy == 5 {
+            p = pool::next(&mut learner,&rows,&costs,least,high as u128)?;
+        }
+        if p >= 8 || seen[p] { return None; }
+        seen[p] = true;
+        trace[0] += 1; trace[1] = 10*trace[1]+1+p;
         let mut cost = 4097usize;
+        if policy == 6 { for j in 0usize..3 { trace[4+3*p+j] = 4097; } }
         match chain::branched(&start,&goals,limit,p,&hits,&s,&mut code) {
             None => {},
             Some(bytes) => {
-                cost = links::checked(&start,&goals,limit,best,&mut code[0..bytes])?;
+                let cutoff = if policy == 6 { 4097usize } else { best };
+                cost = links::checked(&start,&goals,limit,cutoff,&mut code[0..bytes])?;
+                if policy == 6 {
+                    trace[4+3*p] = bytes/4; trace[5+3*p] = cost;
+                    cost = rewrite::polish(&start,&goals,limit,&mut code[0..4*cost])?;
+                    trace[6+3*p] = cost;
+                    if replay::score(&start,&goals,limit,&code[0..4*cost]) != Some(cost) { return None; }
+                }
                 if cost < best {
                     for j in 0usize..4*cost { out[j] = code[j]; }
                     best = cost; least = i;
@@ -125,9 +168,25 @@ fn sweep(start: &[u64], goals: &[u64], limit: u64, s: &chain::Forest,
         vec_push(&mut costs,cost as u128);
     }
     if best == 4097 { return None; }
-    let score = rewrite::polish(&start,&goals,limit,&mut out[0..4*best])?;
+    let score = if policy == 6 { best } else {
+        rewrite::polish(&start,&goals,limit,&mut out[0..4*best])?
+    };
     if replay::score(&start,&goals,limit,&out[0..4*score]) != Some(score) { return None; }
     Some(score)
+}
+
+// Apply the same graph and fallback to all probe orders. Do not
+// silently replace failed trials on an eligible graph with Scatter.
+pub fn assess(start: &[u64], goals: &[u64], limit: u64, policy: usize, id: usize,
+              trace: &mut [usize], out: &mut [u8]) -> Option<usize> uses alloc {
+    if out.len() < 16384 || trace.len() < 4 || policy > 6 ||
+       (policy == 6 && trace.len() < 28) || id == 0 || id > 1000 ||
+       !replay::valid(&start,&goals,limit) { return None; }
+    let s = plan(&goals,4);
+    trace[0] = 0; trace[1] = 0; trace[2] = s.count; trace[3] = s.links;
+    if s.count > 0 { return measure(&start,&goals,limit,&s,policy,id,&mut trace,&mut out); }
+    let reply = scatter::solve(&start,&goals,limit,3,&mut out)?;
+    Some(reply[0])
 }
 
 pub fn solve(start: &[u64], goals: &[u64], limit: u64, budget: usize, out: &mut [u8])
@@ -185,5 +244,54 @@ fn square_and_negative_controls() uses alloc {
     match sweep(&full,&goals,limit,&multi,&mut code) {
         None => { assert false; },
         Some(n) => { assert replay::score(&full,&goals,limit,&code[0..4*n]) == Some(n); }
+    }
+}
+
+#[test]
+fn branched_rejections_and_probe_order() uses alloc {
+    let mut goals = [0u64;25];
+    for i in 0usize..25 {
+        let x = if i%5 < 2 { i%5 } else { i%5+3 };
+        goals[i] = 70001+(x as u64)*37+((i/5) as u64)*1013;
+    }
+    let start = [1u64,goals[12],37,1013];
+    let steps = [37u64,1013];
+    let mut b = connect(&goals,&steps);
+    assert b.links == 24 && b.hops[23] == 4;
+    let mut code = [0u8;16384];
+    let limit = goals[24];
+    let hits = coverage::factors(&goals);
+    match chain::branched(&start,&goals,limit,0,&hits,&b,&mut code) {
+        None => { assert false; },
+        Some(length) => { assert replay::score(&start,&goals,limit,&code[0..length]) == Some(length/4); }
+    }
+    b.hops[0] = 5;
+    assert chain::branched(&start,&goals,limit,0,&hits,&b,&mut code) == None;
+    b.hops[0] = 1; b.channel[0] = b.count;
+    assert chain::branched(&start,&goals,limit,0,&hits,&b,&mut code) == None;
+    b.channel[0] = 0; b.group[0] = 128;
+    assert chain::branched(&start,&goals,limit,0,&hits,&b,&mut code) == None;
+    let mut log = [0usize;4];
+    assert assess(&start,&goals,limit,6,1,&mut log,&mut code) == None;
+    match assess(&start,&goals,limit,2,1,&mut log,&mut code) {
+        None => { assert false; },
+        Some(n) => { assert replay::score(&start,&goals,limit,&code[0..4*n]) == Some(n); }
+    }
+    assert log[0] == 4 && log[1] == 1645 && log[2] >= 2 && log[3] == 24;
+    let mut detail = [0usize;28];
+    assert assess(&start,&goals,limit,7,1,&mut detail,&mut code) == None;
+    match assess(&start,&goals,limit,6,1,&mut detail,&mut code) {
+        None => { assert false; },
+        Some(n) => {
+            assert detail[0] == 8 && detail[1] == 12345678;
+            assert replay::score(&start,&goals,limit,&code[0..4*n]) == Some(n);
+            let mut found = false;
+            for i in 0usize..8 {
+                assert detail[4+3*i] >= detail[5+3*i] && detail[5+3*i] >= detail[6+3*i];
+                assert detail[6+3*i] >= n;
+                if detail[6+3*i] == n { found = true; }
+            }
+            assert found;
+        }
     }
 }

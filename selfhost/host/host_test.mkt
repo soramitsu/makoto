@@ -129,7 +129,32 @@ fn files(work: &[u8]) -> Option<()> uses alloc,env,fs,io {
     assert again > 0;
     number(os_close(again));
     number(host_calls::sys_lock(&tree,true));
+    // Any number of holders share it, and none of them alone.
+    let one_share = host_calls::sys_share(&outside,false);
+    let two_share = host_calls::sys_share(&outside,true);
+    assert one_share > 0 && two_share > 0;
+    assert host_calls::sys_lock(&outside,false) < 0;
+    number(os_close(one_share));
+    number(os_close(two_share));
+    let alone = host_calls::sys_lock(&outside,false);
+    assert alone > 0;
+    assert host_calls::sys_share(&outside,false) < 0;
+    number(os_close(alone));
     Some(())
+}
+
+// Print the file built into this program, seven bytes at a time.
+fn embedded() uses env,io {
+    let mut piece = [0u8;7];
+    let mut at = 0u64;
+    let mut left = 1000usize;
+    while left > 0 decreases left {
+        let count = host_calls::sys_embedded(at,&mut piece);
+        if count <= 0 { number(count); return; }
+        print_bytes(&piece[0..count as usize]);
+        at += count as u64;
+        left -= 1;
+    }
 }
 
 fn words(code: i64) uses alloc,env,io {
@@ -140,6 +165,11 @@ fn words(code: i64) uses alloc,env,io {
 
 fn main() uses alloc,env,fs,io,time {
     let work = match path_argument(1) { Some(p) => p, None => { return; }, };
+    // A second argument asks for one thing: `embedded` for the file built
+    // into the program, anything else for an exit status.
+    let size = match path_argument(2) { Some(word) => word.len(), None => 0usize, };
+    if size == 8 { embedded(); return; }
+    if size > 0 { print_bytes(b"last words"); number(host_calls::sys_exit(7)); }
     programs(&work);
     words(-2);
     words(-21);

@@ -137,6 +137,22 @@ def measured(stage, run, path, independent=False, *, controls=False):
     return json.loads(result.stdout)
 
 
+def repeated(fresh, raw, what):
+    """Read the record of a Makoto driver run that repeated a retained report.
+
+    The probe writes it only after the driver reproduced the transcript behind
+    that report with the pinned kernel object.
+    """
+    fields = ("archived_report_sha256", "driver_sha256", "kernel_object_sha256", "transcript_sha256")
+    record = json.loads(fresh.read_bytes())
+    require(isinstance(record, dict) and sorted(record) == list(fields) and all(
+        isinstance(value, str) and len(value) == 64 and not value.strip("0123456789abcdef")
+        for value in record.values()), what)
+    require(record["archived_report_sha256"] == projection.digest(raw)
+            and record["kernel_object_sha256"] == projection.toolchain()["kernel_object_sha256"], what)
+    return record
+
+
 def capture_observation(previous, path, independent=False, fresh=None):
     data = measured("capture", previous / RUN, path, independent)
     compare(path, data)
@@ -157,7 +173,7 @@ def capture_observation(previous, path, independent=False, fresh=None):
     expect("generated defects", sorted(edits), [(i, d) for i in (0, 48) for d in range(13)])
     expect("unchanged valid payments", sorted(case["defect"] for case in changes["noops"]), [9, 10])
     if fresh is not None:
-        require(fresh.read_bytes() == path.read_bytes(), "different fresh probe")
+        repeated(fresh, path.read_bytes(), "different fresh probe")
     return {"retail_rows": retail["rows"], "live_bytes": retail["bytes"], "retail_totals": retail["sums"],
             "kernel_object_sha256": data["kernel_object_sha256"], "capacities": retail["capacities"],
             "growth_checks": len(data["growth_rows_byte_capacity_word_capacity"]),
@@ -195,8 +211,8 @@ def study(root, source, observed):
     expect("workload seed", source["seed"], projection.SEED)
     expect("receipt count", source["rows"], projection.ROWS)
     if observed is not None:
-        require(observed.read_bytes() == (root / "study/observation.json").read_bytes(),
-                "different fresh projection observation")
+        repeated(observed / "observation.json", (root / "study/observation.json").read_bytes(),
+                 "different fresh projection observation")
     return {"cases": sum(report["checks"]["outcomes_by_code"]), "checks": report["checks"],
             "old_payload_capacity": report["old_payload_capacity"],
             "new_payload_capacity": report["new_payload_capacity"],
@@ -481,7 +497,7 @@ def bridge_observation(root, machine, compiled=None):
     report = observer("bridge", run, "--report", root / "bridge.json", "--checked")
     require(raw == projection.encode(report), "changed bridge report")
     if compiled is not None:
-        require(compiled.read_bytes() == raw, "different compiled observation")
+        repeated(compiled, raw, "different compiled observation")
     for name, sha in machine["normalized"].items():
         expect(name + " relocation", report["instructions"][name]["normalized_sha256"], sha)
     controls = observer("bridge", run, "--report", root / "bridge.json", "--labels")
@@ -505,7 +521,7 @@ def lifetime_observation(root, drops=None):
     report = observer("lifetime", run, "--report", root / "lifetime.json", "--checked")
     require(raw == projection.encode(report), "changed lifetime report")
     if drops is not None:
-        require(drops.read_bytes() == raw, "different release observation")
+        repeated(drops, raw, "different release observation")
     controls = observer("lifetime", run, "--report", root / "lifetime.json", "--labels")
     expect("changed fields", len(controls["changed_fields"]), 14)
     expect("capacity masks", [p["drops"] for p in report["profiles"].values()], [256]*5)
@@ -635,10 +651,10 @@ def check(root, rebuilt=None, observed=None, generator_report=None, replay=None,
                      "retry": sum(machine["retry"]["rejected_bits"].values())}
             current.update(project_sha256=digest, allocation=allocation, single_bit_controls=edits)
             if observed is not None:
-                sha, newer = boundary_observation(previous, observed)
-                expect("fresh allocation and projection", newer, allocation)
-                current["fresh"] = dict(project_sha256=sha, identical_file=sha == digest,
-                                        matched_sections=len(machine["sections"]))
+                expect("fresh observation files", sorted(inventory(observed)), ["allocation.json", "observation.json"])
+                current["fresh"] = {
+                    name: repeated(observed / (name + ".json"), (folder / "observed" / (name + ".json")).read_bytes(),
+                                   "different fresh " + name) for name in ("allocation", "observation")}
             result.update(boundary=current, projection=old["projection"], study_cases=old["study"]["cases"],
                           object_sha256=old["study"]["object_sha256"])
         elif at in IMAGES:
@@ -646,11 +662,6 @@ def check(root, rebuilt=None, observed=None, generator_report=None, replay=None,
             result = {**old, **result, at: current}
             if at == "refill":
                 del result["projection"]
-        if image is not None and observed is not None:
-            other, details = generated(at, observed / "project", previous)
-            require(other == modules and details == machine, "different fresh " + at + " image")
-            if at != "boundary":
-                current["fresh_image_match"] = True
         if at == stage and rebuilt is not None:
             if at == "lifetime":
                 require(not rebuilt.resolve().is_relative_to(folder.resolve()),

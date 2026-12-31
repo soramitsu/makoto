@@ -1,17 +1,24 @@
-// The --matched mode. First sort every way to put bumps and dents on every
-// hexagon tile of up to five cells. Then rank larger tiles by their checked
-// coronas and compare that with a shuffled order under equal limits.
-const COVERED: usize = 5;
-// Wanted coronas, steps while relations are open, steps once all are known,
-// copies per period, steps per lattice and sets per shape.
-const DEPTH: usize = 3;
+// The --matched mode. First sort every marking of every small hexagon tile,
+// family by family. Then climb from tile to tile by checked coronas on a
+// larger size, and compare that with a shuffled order under equal limits.
+//
+// Steps per corona search while relations are open and once all are known,
+// copies per period, steps per lattice, and sets per shape.
 const STEPS: usize = 150;
 const LAST: usize = 20000;
 const COPIES: usize = 8;
 const LATTICE: usize = 300;
 const BUDGET: usize = 100000;
+// Coronas looked for, and steps per depth for a single marked tile.
 pub const CAP: usize = 7;
-pub const DEEP: usize = 3000;
+const DEEP: usize = 3000;
+// The ranked and the shuffled order: cells, probes, steps per depth, tiles
+// remembered, and one fresh tile in so many probes.
+const CLIMB: usize = 6;
+const PROBES: usize = 20000;
+const QUICK: usize = 500;
+const MEMORY: usize = 128;
+const FRESH: usize = 16;
 
 pub fn comma(x: usize) uses io { print_str(","); print_uint(x as u64); }
 
@@ -70,4 +77,150 @@ pub fn draw(key: u128, n: usize, marks: &[usize]) uses io {
             else { print_str("."); }
         }
     }
+}
+
+fn title(family: usize) uses io {
+    if family == edges::PAIRS { print_str("bumps_dents"); }
+    else if family == edges::TURNS { print_str("halves_rotations"); }
+    else { print_str("halves_all"); }
+}
+
+fn seen(codes: &[u64], code: u128) -> bool {
+    for i in 0usize..codes.len()/2 { if point::get(&codes, i) == code { return true; } }
+    false
+}
+
+// Sort every marking of every hole-free shape of one size. Markings with the
+// wanted coronas and no tiling, and the undecided ones, join the finds.
+pub fn cover(n: usize, family: usize, depth: usize, f: &mut marked::Field, finds: &mut Finds,
+         loud: bool) uses io, alloc {
+    let list = larger::complete(n);
+    let mut sums = [0usize; 9];
+    let mut deepest = [0usize; 8];
+    for x in 0usize..list.len()/2 {
+        let key = point::get(&list, x);
+        if !hex::hole_free(key, n) { continue; }
+        let mut t = sift::new(key, n, family, depth, STEPS, LAST, COPIES, LATTICE, BUDGET);
+        let mut state = [0usize; 120];
+        let mut marks = [0usize; 60];
+        sift::start(key, n, family, &mut state);
+        sift::explore(&mut t, &mut f, &state);
+        let mut codes: Vec<u64> = vec_new();
+        let sets = t.out.len()/sift::WIDTH;
+        let open = t.open.len()/sift::WIDTH;
+        for c in 0usize..sets+open {
+            for i in 0usize..sift::WIDTH {
+                state[i] = if c < sets { t.out[c*sift::WIDTH+i] } else { t.open[(c-sets)*sift::WIDTH+i] };
+            }
+            let groups = sift::choose(&state, n, 0, &mut marks);
+            // At most 64 members of a set are listed. All have the coronas.
+            for pick in 0usize..(if groups > 6 { 64usize } else { 1usize << (groups as u32) }) {
+                sift::choose(&state, n, pick, &mut marks);
+                let code = marked::canonical(key, n, &marks);
+                if seen(&codes, code) { continue; }
+                assert vec_try_reserve(&mut codes, 2);
+                vec_push(&mut codes, code as% u64);
+                vec_push(&mut codes, (code >> 64) as u64);
+                let r = edges::probe(&mut f, key, n, &marks, family, DEEP, CAP);
+                sums[8] += 1;
+                deepest[r.depth] += 1;
+                add(&mut finds, key, n, &marks, family, &r);
+            }
+        }
+        sums[0] += 1;
+        sums[1] += t.nodes;
+        sums[2] += t.tilers;
+        sums[3] += t.empty;
+        sums[4] += t.blind;
+        sums[5] += t.missed;
+        sums[6] += open;
+        sums[7] += sets;
+    }
+    if !loud { return; }
+    title(family);
+    comma(n); comma(depth);
+    for i in 0usize..9 { comma(sums[i]); }
+    for i in 1usize..8 { comma(deepest[i]); }
+    println();
+}
+
+// One order over marked tiles of one size. Both orders draw fresh tiles in
+// the same way. The ranked one mostly changes a mark or two on a tile it has
+// already measured, chosen by checked coronas and then by the most tiles
+// that stood at once. Tilers are dropped and never remembered.
+pub fn order(n: usize, family: usize, ranked: bool, probes: usize, rng: &mut [u64],
+         f: &mut marked::Field, finds: &mut Finds, loud: bool) uses io, alloc {
+    let list = larger::complete(n);
+    let mut keys: Vec<u64> = vec_new();
+    let mut codes: Vec<u64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    let mut score: Vec<usize> = vec_new();
+    let mut marks = [0usize; 60];
+    let mut hist = [0usize; 8];
+    let mut tilers = 0usize;
+    let mut best = 0usize;
+    let mut first = 0usize;
+    let mut steps = 0usize;
+    let mut done = 0usize;
+    while done < probes {
+        let mut key = 0u128;
+        if !ranked || score.len() < MEMORY || done % FRESH == 0 {
+            key = point::get(&list, (history::word(&mut rng) % ((list.len()/2) as u64)) as usize);
+            if !hex::hole_free(key, n) { continue; }
+            let extra = 2*((history::word(&mut rng) & 1) as usize);
+            let dents = 3 + (history::word(&mut rng) % (n as u64)) as usize;
+            if !edges::random(key, n, family, dents, extra, &mut rng, &mut marks) { continue; }
+        } else {
+            // The best of three remembered tiles is the parent.
+            let mut p = 0usize;
+            for i in 0usize..3 {
+                let x = (history::word(&mut rng) % (score.len() as u64)) as usize;
+                if i == 0 || score[x] > score[p] { p = x; }
+            }
+            key = point::get(&keys, p);
+            for i in 0usize..6*n { marks[i] = rows[edges::ROW*p+i]; }
+            edges::mutate(key, n, family, &mut rng, &mut marks);
+        }
+        let code = marked::canonical(key, n, &marks);
+        let mut known = false;
+        for i in 0usize..score.len() {
+            if point::get(&codes, i) == code && point::get(&keys, i) == key { known = true; }
+        }
+        done += 1;
+        if known { continue; }
+        let r = edges::probe(&mut f, key, n, &marks, family, QUICK, CAP);
+        steps += r.steps;
+        if r.depth >= 1 && edges::excess(&marks, n) == 0 {
+            let tile = marked::described(key, n, &marks);
+            let w = edges::tiling(&f, &tile, family != edges::TURNS, 1, COPIES, LATTICE);
+            if w.copies != 0 { tilers += 1; continue; }
+        }
+        hist[r.depth] += 1;
+        if r.depth > best || first == 0 { best = r.depth; first = done; }
+        if r.depth >= 2 { add(&mut finds, key, n, &marks, family, &r); }
+        let value = 10000*r.depth + r.most;
+        if !ranked { continue; }
+        let mut at = score.len();
+        if at == MEMORY {
+            at = 0;
+            for i in 1usize..MEMORY { if score[i] < score[at] { at = i; } }
+            if score[at] > value { continue; }
+        } else {
+            assert vec_try_reserve(&mut keys, 2) && vec_try_reserve(&mut codes, 2);
+            assert vec_try_reserve(&mut score, 1) && vec_try_reserve(&mut rows, edges::ROW);
+            for i in 0usize..2 { vec_push(&mut keys, 0u64); vec_push(&mut codes, 0u64); }
+            for i in 0usize..edges::ROW { vec_push(&mut rows, 0usize); }
+            vec_push(&mut score, 0usize);
+        }
+        score[at] = value;
+        point::set(&mut keys, at, key);
+        point::set(&mut codes, at, code);
+        for i in 0usize..6*n { rows[edges::ROW*at+i] = marks[i]; }
+    }
+    if !loud { return; }
+    if ranked { print_str("ranked,"); } else { print_str("shuffled,"); }
+    title(family);
+    comma(n); comma(probes); comma(tilers);
+    for i in 0usize..8 { comma(hist[i]); }
+    comma(best); comma(first); comma(steps); println();
 }

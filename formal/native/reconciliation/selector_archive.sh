@@ -113,7 +113,7 @@ rehashed_controls() {
             reject "$label" "$reason" benchmark mixes "$root" "--$flag" --check-inputs
             if [[ $flag == room && $part == selfcheck.rs ]]; then
                 reject 'original Rust reference' 'different Rust reference' \
-                    benchmark mixes "$root" --room --headroom --reference
+                    benchmark mixes "$root" --room --headroom --check-inputs
             fi
         fi
         restore "$root" "$part"

@@ -1,0 +1,159 @@
+// The checked package that review, release and verification work on. The
+// front end and the package graph produce it as one table of a cert_value
+// document. This file is the definition of that input.
+//
+// Interface
+//   check(k, p, problem) -> bool     whether p has exactly the shape below
+//   is_02(k, p), is_library(k, p)
+//
+// Fields of the table. A digest is `sha256:` and 64 digits.
+//   name, version        text of the manifest
+//   kind                 "bin" or "lib"
+//   language             "0.1.0" or "0.2.0"
+//   proof_profile        null, or the text of the manifest
+//   policy               the package policy, cert_policy::package
+//   capabilities         {granted, reachable, used}, each a list of
+//                        capabilities in canonical order
+//   dependencies         one table for each linked package, by name:
+//                          name, modules (sorted), policy, capabilities, tree
+//   interfaces           {digest, module} by module, for each module with a
+//                        spec file, linked ones included
+//   contracts            {function, sealed} for each public executable
+//                        declaration that is no test, templates included, by
+//                        module and name. sealed says that a spec file
+//                        declares its contract
+//   unsealed             the public functions of the program whose contract is
+//                        in no spec file, in the order of Core
+//   traits               null, or the digest of the public trait
+//                        implementations, or {unresolved: NAME}
+//   tree, files          the source inventory of cert_inventory
+//   source_lock          null, or {digest, editable} of Kamotsu.sources.lock
+//   runtime              null, or {max_handles, task_stack_kib, workers} of
+//                        a 0.2 binary that needs the runtime
+//   components           {digest, id} by id: the measured runtime inputs
+//   examples             {callee, example, positive} in source order. callee
+//                        is an index into the functions of Core
+//
+// The canonical Core text is a separate input, because it can be large.
+
+use cert_text::line;
+use cert_text::word;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::kind;
+use cert_value::next;
+
+// NAME KIND, where a kind is a list of letters: n null, s text, d digest,
+// f flag, i integer, t table, a list, w a list of texts without repetition in
+// ascending order.
+const FIELDS: [u8; 0] = b"capabilities t\ncomponents a\ncontracts a\ndependencies a\nexamples a\nfiles a\ninterfaces a\nkind s\nlanguage s\nname s\npolicy t\nproof_profile ns\nruntime nt\nsource_lock nt\ntraits ndt\ntree d\nunsealed a\nversion s";
+const CAPABILITIES: [u8; 0] = b"granted w\nreachable w\nused w";
+const DEPENDENCY: [u8; 0] = b"capabilities t\nmodules w\nname s\npolicy t\ntree d";
+const INTERFACE: [u8; 0] = b"digest d\nmodule s";
+const CONTRACT: [u8; 0] = b"function s\nsealed f";
+const FILE: [u8; 0] = b"digest d\npath s\nrole s";
+const COMPONENT: [u8; 0] = b"digest d\nid s";
+const EXAMPLE: [u8; 0] = b"callee i\nexample s\npositive f";
+const RUNTIME: [u8; 0] = b"max_handles i\ntask_stack_kib i\nworkers i";
+const LOCK: [u8; 0] = b"digest d\neditable f";
+const UNRESOLVED: [u8; 0] = b"unresolved s";
+
+fn ascending(k: &Doc, list: usize) -> bool {
+    let mut n = first(&k,list);
+    let mut last = NONE;
+    while n != NONE {
+        if kind(&k,n) != cert_value::STRING { return false; }
+        if last != NONE && cert_value::compare_text(&k,last,&k,n) >= 0 { return false; }
+        last = n;
+        n = next(&k,n);
+    }
+    true
+}
+
+fn fits(k: &Doc, n: usize, letter: u8) -> bool uses alloc {
+    let have = kind(&k,n);
+    if letter == 110 { return have == cert_value::NULL; }
+    if letter == 115 { return have == cert_value::STRING; }
+    if letter == 102 { return have == cert_value::BOOL; }
+    if letter == 105 { return have == cert_value::INTEGER; }
+    if letter == 116 { return have == cert_value::TABLE; }
+    if letter == 97 { return have == cert_value::ARRAY; }
+    if letter == 119 { return have == cert_value::ARRAY && ascending(&k,n); }
+    if have != cert_value::STRING { return false; }
+    let text = cert_value::text(&k,n);
+    cert_digest::is_digest(&text)
+}
+
+fn say(problem: &mut Vec<u8>, place: &[u8], name: &[u8]) uses alloc {
+    if problem.len() == 0 { *problem = cert_text::fill(b"the package input is malformed at `{}{}`",&place,&name,b""); }
+}
+
+/// Whether a table has exactly the fields of a shape.
+pub fn shaped(k: &Doc, t: usize, shape: &[u8], place: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if t == NONE || kind(&k,t) != cert_value::TABLE { say(&mut problem,&place,b""); return false; }
+    let mut i = 0usize;
+    while true {
+        let row = line(&shape,i);
+        if row.len() == 0 { break; }
+        let name = word(&row,0);
+        let kinds = word(&row,1);
+        let n = find(&k,t,&name);
+        let mut good = false;
+        if n != NONE { for j in 0usize..kinds.len() { if fits(&k,n,kinds[j]) { good = true; } } }
+        if !good { say(&mut problem,&place,&name); return false; }
+        i += 1;
+    }
+    if cert_value::size(&k,t) != i { say(&mut problem,&place,b"an unknown field"); return false; }
+    true
+}
+
+// Every row of a list has a shape. The named field ascends unless it is empty.
+fn rows(k: &Doc, list: usize, shape: &[u8], order: &[u8], place: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut n = first(&k,list);
+    let mut last = NONE;
+    while n != NONE {
+        if !shaped(&k,n,&shape,&place,&mut problem) { return false; }
+        if order.len() > 0 {
+            let name = find(&k,n,&order);
+            if last != NONE && cert_value::compare_text(&k,last,&k,name) >= 0 { say(&mut problem,&place,&order); return false; }
+            last = name;
+        }
+        n = next(&k,n);
+    }
+    true
+}
+
+pub fn check(k: &Doc, p: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !shaped(&k,p,&FIELDS,b"",&mut problem) { return false; }
+    if !shaped(&k,find(&k,p,b"capabilities"),&CAPABILITIES,b"capabilities.",&mut problem) { return false; }
+    let is_kind = cert_value::text_is(&k,find(&k,p,b"kind"),b"bin") || cert_value::text_is(&k,find(&k,p,b"kind"),b"lib");
+    if !is_kind { say(&mut problem,b"",b"kind"); return false; }
+    let known = is_02(&k,p) || cert_value::text_is(&k,find(&k,p,b"language"),b"0.1.0");
+    if !known { say(&mut problem,b"",b"language"); return false; }
+    let linked = find(&k,p,b"dependencies");
+    if !rows(&k,linked,&DEPENDENCY,b"name",b"dependencies.",&mut problem) { return false; }
+    let mut n = first(&k,linked);
+    while n != NONE {
+        if !shaped(&k,find(&k,n,b"capabilities"),&CAPABILITIES,b"dependencies.capabilities.",&mut problem) { return false; }
+        n = next(&k,n);
+    }
+    if !rows(&k,find(&k,p,b"interfaces"),&INTERFACE,b"module",b"interfaces.",&mut problem) { return false; }
+    if !rows(&k,find(&k,p,b"contracts"),&CONTRACT,b"",b"contracts.",&mut problem) { return false; }
+    if !rows(&k,find(&k,p,b"files"),&FILE,b"path",b"files.",&mut problem) { return false; }
+    if !rows(&k,find(&k,p,b"components"),&COMPONENT,b"id",b"components.",&mut problem) { return false; }
+    if !rows(&k,find(&k,p,b"examples"),&EXAMPLE,b"",b"examples.",&mut problem) { return false; }
+    let names = cert_value::children(&k,find(&k,p,b"unsealed"));
+    for i in 0usize..names.len() { if kind(&k,names[i]) != cert_value::STRING { say(&mut problem,b"",b"unsealed"); return false; } }
+    let runtime = find(&k,p,b"runtime");
+    if kind(&k,runtime) == cert_value::TABLE && !shaped(&k,runtime,&RUNTIME,b"runtime.",&mut problem) { return false; }
+    let lock = find(&k,p,b"source_lock");
+    if kind(&k,lock) == cert_value::TABLE && !shaped(&k,lock,&LOCK,b"source_lock.",&mut problem) { return false; }
+    let traits = find(&k,p,b"traits");
+    if kind(&k,traits) == cert_value::TABLE && !shaped(&k,traits,&UNRESOLVED,b"traits.",&mut problem) { return false; }
+    true
+}
+
+pub fn is_02(k: &Doc, p: usize) -> bool { cert_value::text_is(&k,find(&k,p,b"language"),b"0.2.0") }
+pub fn is_library(k: &Doc, p: usize) -> bool { cert_value::text_is(&k,find(&k,p,b"kind"),b"lib") }

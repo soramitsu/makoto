@@ -1,0 +1,123 @@
+// The --plain mode. Turn marked tiles into plain polyhexes and search each of
+// those from scratch. A plain shape may fit in ways the marks forbid, so the
+// marked result decides nothing here. The marked patch is only replayed as a
+// control of the conversion.
+//
+// Steps per corona search for one corona, two coronas and later depths,
+// then for the level-by-level search, and copies and steps for tilings.
+const SHALLOW: usize = 400;
+const MIDDLE: usize = 1500;
+const DEEP: usize = 4000;
+const PLAIN: usize = 1500;
+const COPIES: usize = 8;
+const LATTICE: usize = 200;
+// Cells per period at most, and shapes that get the long study.
+const PERIOD: usize = 640;
+
+pub struct Study {
+    // Coronas replayed by the checker, and how the next depth ended.
+    pub coronas: usize,
+    pub outcome: usize,
+    pub steps: usize,
+    pub loose: bool,
+    // The level-by-level search at the same depth, holes allowed.
+    pub plain: usize,
+    pub plain_steps: usize,
+    // Copies per period of a checked tiling, or zero, and the lattices.
+    pub copies: usize,
+    pub tried: usize,
+    pub cut: usize,
+    // An exhausted search that allows holes found no cover.
+    pub refuted: bool,
+}
+
+// The checker must refuse the patch one corona deeper, without a tile, with
+// a tile twice, and with one cell moved.
+fn sound(shape: &[usize], cells: &[usize], depth: usize) -> bool uses alloc {
+    let size = cells.len();
+    let one = shape.len();
+    if !check::covered(&shape, &cells, depth) || check::covered(&shape, &cells, depth+1) { return false; }
+    if check::covered(&shape, &cells[0..size-one], depth) { return false; }
+    let mut bad: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut bad, size);
+    for i in 0usize..size { vec_push(&mut bad, if i < size-one { cells[i] } else { cells[i-(size-one)] }); }
+    if check::covered(&shape, &bad, depth) { return false; }
+    for i in 0usize..size { bad[i] = cells[i]; }
+    bad[size-1] += 1;
+    !check::covered(&shape, &bad, depth)
+}
+
+// Factor multiplies the step limits. low and high bound the copies.
+pub fn study(shape: &[usize], factor: usize, copies: usize, cap: usize) -> Study uses alloc {
+    let mut r = Study { coronas: 0, outcome: corona::REACHED, steps: 0, loose: false,
+                        plain: corona::LIMIT, plain_steps: 0, copies: 0, tried: 0, cut: 0,
+                        refuted: false };
+    let mut s = wide::new(&shape);
+    for target in 1usize..cap+1 {
+        let limit = factor*(if target == 1 { SHALLOW } else if target == 2 { MIDDLE } else { DEEP });
+        r.outcome = wide::run(&mut s, target, limit);
+        r.steps = s.steps;
+        r.loose = s.loose;
+        if r.outcome != corona::REACHED { break; }
+        let cells = wide::placed(&s.patch[0..s.kept]);
+        assert sound(&shape, &cells, target);
+        r.coronas = target;
+    }
+    if r.outcome != corona::REACHED {
+        let mut p = level::new(&shape, r.coronas+1, factor*PLAIN, false);
+        r.plain = level::run(&mut p);
+        r.plain_steps = p.nodes;
+        // Two finished searches may never disagree.
+        if r.outcome == corona::EXHAUSTED && !r.loose { assert r.plain != corona::REACHED; }
+        if r.plain == corona::EXHAUSTED { assert p.deep == r.coronas; }
+    }
+    r.refuted = (r.outcome == corona::EXHAUSTED && !r.loose) || r.plain == corona::EXHAUSTED;
+    // A finite corona number needs no period search, but a tiling found for
+    // a refuted shape would expose a wrong search. Try the smallest periods.
+    let high = if r.refuted { 2usize } else { copies };
+    let mut c = wide::cycles(&s, LATTICE);
+    for k in 1usize..high+1 {
+        if k*(shape.len()/2) > PERIOD { break; }
+        let hit = cycle::find(&mut c, k);
+        r.tried += c.tried;
+        r.cut += c.cut;
+        if hit {
+            let place = cycle::tiles(&c);
+            let cells = wide::repeated(&s, &place);
+            assert check::covered_periodic(&shape, &cells, c.a, c.b, c.d);
+            r.copies = k;
+            break;
+        }
+    }
+    if r.refuted { assert r.copies == 0; }
+    r
+}
+
+pub fn draw(shape: &[usize]) uses io {
+    for i in 0usize..shape.len()/2 {
+        if i > 0 { print_str(" "); }
+        print_uint(shape[2*i] as u64);
+        print_str(":");
+        print_uint(shape[2*i+1] as u64);
+    }
+}
+
+pub fn heading() uses io {
+    print_str("cells,spans,coronas,next_depth,steps,loose_cover,plain_next_depth,plain_steps,");
+    print_str("lattices,lattices_cut,tiling_copies,verdict");
+}
+
+pub fn line(shape: &[usize], r: &Study) uses io, alloc {
+    print_uint((shape.len()/2) as u64);
+    matching::comma(wide::spans(&shape));
+    matching::comma(r.coronas);
+    matching::name(r.outcome);
+    matching::comma(r.steps);
+    if r.loose { print_str(",yes"); } else { print_str(",no"); }
+    matching::name(r.plain);
+    matching::comma(r.plain_steps); matching::comma(r.tried); matching::comma(r.cut); matching::comma(r.copies);
+    if r.copies != 0 { print_str(",tiles"); }
+    else if r.refuted { print_str(",exact_no_tiling"); }
+    else if r.outcome == corona::EXHAUSTED { print_str(",exact_tiling_open"); }
+    else { print_str(",open"); }
+}

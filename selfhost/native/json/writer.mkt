@@ -1,0 +1,123 @@
+// From a framed source to the text of its canonical Core and its digest.
+// The first line of the input is
+//   #package NAME
+// and the framed source follows. The text goes to standard output and its
+// digest to standard error, as from makotoc emit-core.
+use core::Core;
+use core::NONE;
+use scope::Scope;
+
+const LIMIT: usize = 16777216;
+
+pub fn read(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut left = LIMIT + 1;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        match read_byte() {
+            Some(byte) => {
+                let ready = vec_try_reserve(&mut source, 1);
+                assert ready;
+                vec_push(&mut source, byte);
+            }
+            None => { return true; }
+        }
+    }
+    eprint_bytes(b"json: the source exceeds 16 MiB\n");
+    return false;
+}
+
+// The length of the first line with its end if it names a package, or 0. A
+// name is a letter and then letters, digits, underscores or hyphens,
+// at most 64 bytes in all.
+pub fn heading(source: &[u8]) -> usize {
+    let word = b"#package ";
+    let mut i: usize = 0;
+    while i < 9
+        decreases 9 - i
+    {
+        if i >= source.len() || source[i] != word[i] { return 0; }
+        i += 1;
+    }
+    while i < source.len()
+        decreases source.len() - i
+    {
+        let c = source[i];
+        if c == 10 {
+            if i == 9 || i > 73 { return 0; }
+            return i + 1;
+        }
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        if !letter && (i == 9 || (c != 95 && c != 45 && (c < 48 || c > 57))) { return 0; }
+        i += 1;
+    }
+    return 0;
+}
+
+fn position(at: usize) uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    print::append_count(&mut text, at);
+    eprint_bytes(b"json: byte ");
+    eprint_bytes(&text);
+    eprint_bytes(b": ");
+}
+
+// Positions in messages count from the line after the package.
+pub fn refused(at: usize, why: usize) -> u8 uses io, alloc {
+    position(at);
+    canon::explain(why);
+    eprint_bytes(b"\n");
+    if why == canon::BROKEN { return 3; }
+    return 1;
+}
+
+// Build and check the Core of a source. A status other than 0 has a
+// message on standard error.
+pub fn prepare(c: &mut Core, b: &mut Scope, source: &[u8]) -> u8 uses io, alloc {
+    let mut y = layout::blank();
+    if !build::program(&mut c, &mut y, &mut b, &source) {
+        position(b.at);
+        scope::explain(b.why);
+        eprint_bytes(b"\n");
+        return 1;
+    }
+    let fault = wellformed::check(&c, source.len());
+    if fault != 0 {
+        eprint_bytes(b"json: ill-formed Core: ");
+        wellformed::explain(fault);
+        eprint_bytes(b"\n");
+        return 3;
+    }
+    return 0;
+}
+
+// Write the canonical text of c and its digest, or refuse.
+pub fn write(c: &Core, b: &Scope, source: &[u8], package: &[u8]) -> u8 uses io, alloc {
+    let mut page = print::blank();
+    sections::find(&mut page.rows, &b, &source);
+    let other = sections::companion(&page.rows);
+    if other != NONE {
+        let start = sections::start(&page.rows, other);
+        if sections::kind(&page.rows, other) == sections::SPEC { return refused(start, canon::COMPANION); }
+        return refused(start, canon::PROOF);
+    }
+    let mut d = core::empty();
+    let mut p = canon::blank();
+    if !canon::program(&c, &mut d, &mut p, &b, &source) {
+        let place = p.at;
+        return refused(place, p.why);
+    }
+    if !print::writable(&d) { return refused(0, canon::TYPES); }
+    print::program(&mut page, &d, &b, &source, &package);
+    let mut bound: Vec<u8> = vec_new();
+    sections::append(&mut bound, b"makoto.core.v1\x00");
+    sections::append(&mut bound, &page.out);
+    let digest = std::sha256::hex(&bound);
+    print_bytes(&page.out);
+    println();
+    eprint_bytes(b"Core sha256:");
+    eprint_bytes(&digest);
+    eprint_bytes(b"\n");
+    return 0;
+}

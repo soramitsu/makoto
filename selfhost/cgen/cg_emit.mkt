@@ -24,12 +24,12 @@ use cg_expr::place;
 use cg_int::Operation;
 use cg_text::lit;
 use cg_text::num;
-use cg_text::named;
 use cg_text::f1;
 use cg_text::f2;
 use cg_text::f3;
 use cg_text::f4;
 use cg_text::f5;
+use cg_text::f6;
 use core_ids::ARG_MUT;
 use core_ids::ARG_SHARED;
 use core_ids::ARG_VALUE;
@@ -159,6 +159,8 @@ const LOOP_BODY: u64 = 12;
 const BYTE_SCAN: u64 = 13;
 // Go back to the proved sites a..b.
 const RANGE: u64 = 14;
+// Both versions of a loop inside the other branch of a cursor test.
+const GUARDED: u64 = 15;
 
 pub fn later(u: &mut Unit, op: u64, a: u64, b: u64, c: u64) uses alloc {
     push(&mut u.cur.todo,op);
@@ -560,6 +562,11 @@ fn close(u: &mut Unit) uses alloc {
 fn returned(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
     let v = get(&p,cg_core::part(&p,s),STMTRETURN_VALUE);
     let ret = if v == 0 { lit(&mut u.t,b"(mk_unit){0}") } else { operand_text(&p,&mut u,v-1)? };
+    if u.cur.fold {
+        let up = f1(&mut u.t,b"mk_result = #; goto mk_ascend;",ret);
+        line(&mut u,up);
+        return Some(());
+    }
     if u.cur.owned.len() == 0 {
         if v != 0 { cg_expr::own(&p,&mut u,v-1)?; }
         let s2 = f1(&mut u.t,b"return #;",ret);
@@ -657,6 +664,12 @@ fn labelled_loop(p: &Image, u: &mut Unit, s: u64) uses alloc {
 
 fn traversal(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
     let f = u.cur.f;
+    // The recipes for executables admit only their fixed preludes.
+    if u.library && u.release && u.cur.route == 0 && !u.cur.fold {
+        let skips = cg_skip::prefix(&p,&mut u,s)?;
+        // Only a first difference or a stream out of range is left.
+        if skips { later(&mut u,LOOP,s,0,0); return Some(()); }
+    }
     let plain = if u.profile_02 { cg_profile::plain_loop(&p,&mut u.ty,f,cg_core::head(&p,s),cg_core::loop_body(&p,s)) } else { true };
     let flag = if plain { 1u64 } else { 0u64 };
     if !u.cur.plain && !plain { later(&mut u,LOOP,s,flag,0); return Some(()); }
@@ -671,11 +684,41 @@ fn traversal(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
     }
     let special = is_special(&p,&mut u,s);
     let checks = cg_range::analyze(&p,&mut u,s,special);
-    if !checks.found { later(&mut u,LOOP,s,flag,0); return Some(()); }
-    // Both versions run the same Core. Only the first one skips the sites
-    // that the guard proves.
-    let from = u.cur.in_range.len();
-    for i in 0usize..checks.sites.len() { push(&mut u.cur.in_range,checks.sites[i]); }
+    // A specialized loop has its own guards and leaves a short scalar tail.
+    if plain && u.release && u.cur.route == 0 && !special && !cg_group::is_comparison(&p,f,s) {
+        let more = cg_cursor::analyze(&p,&mut u,s,&checks.sites)?;
+        if more.guard != 0 {
+            let both = if checks.guard == 0 { more.guard } else { f2(&mut u.t,b"# && #",checks.guard,more.guard) };
+            let head = f1(&mut u.t,b"if (#)",both);
+            begin(&mut u,head);
+            later(&mut u,END,0,0,0);
+            later(&mut u,GUARDED,s,flag,0);
+            later(&mut u,ELSE,0,0,0);
+            later(&mut u,END,0,0,0);
+            within(&mut u,&checks.sites,&more.sites,s,flag);
+            return Some(());
+        }
+    }
+    guarded(&mut u,&checks,s,flag);
+    Some(())
+}
+
+// Emit a loop next, without the checks of these sites.
+fn within(u: &mut Unit, first: &[u64], second: &[u64], s: u64, flag: u64) uses alloc {
+    let a = u.cur.range_from as u64;
+    let b = u.cur.range_to as u64;
+    later(&mut u,RANGE,a,b,0);
+    later(&mut u,LOOP,s,flag,0);
+    u.cur.range_from = u.cur.in_range.len();
+    for i in 0usize..first.len() { push(&mut u.cur.in_range,first[i]); }
+    for i in 0usize..second.len() { push(&mut u.cur.in_range,second[i]); }
+    u.cur.range_to = u.cur.in_range.len();
+}
+
+// Select between a loop without the covered checks and the original loop.
+// Both versions run the same Core.
+fn guarded(u: &mut Unit, checks: &cg_range::Checks, s: u64, flag: u64) uses alloc {
+    if !checks.found { later(&mut u,LOOP,s,flag,0); return; }
     if checks.guard != 0 {
         let head = f1(&mut u.t,b"if (#)",checks.guard);
         begin(&mut u,head);
@@ -684,13 +727,13 @@ fn traversal(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
         later(&mut u,ELSE,0,0,0);
         later(&mut u,END,0,0,0);
     }
-    let a = u.cur.range_from as u64;
-    let b = u.cur.range_to as u64;
-    later(&mut u,RANGE,a,b,0);
-    later(&mut u,LOOP,s,flag,0);
-    u.cur.range_from = from;
-    u.cur.range_to = u.cur.in_range.len();
-    Some(())
+    let none = [0u64;1];
+    within(&mut u,&checks.sites,&none[0..0],s,flag);
+}
+fn guarded_again(p: &Image, u: &mut Unit, s: u64, flag: u64) uses alloc {
+    let special = is_special(&p,&mut u,s);
+    let checks = cg_range::analyze(&p,&mut u,s,special);
+    guarded(&mut u,&checks,s,flag);
 }
 
 fn is_special(p: &Image, u: &mut Unit, s: u64) -> bool uses alloc {
@@ -902,6 +945,7 @@ pub fn body(p: &Image, u: &mut Unit, list: u64) -> Option<()> uses alloc {
         else if op == CLOSE { close(&mut u); }
         else if op == ARM { arm(&p,&mut u,a,b as usize)?; }
         else if op == LOOP { if b == 1 { loop_groups(&p,&mut u,a)?; } else { labelled_loop(&p,&mut u,a); } }
+        else if op == GUARDED { guarded_again(&p,&mut u,a,b); }
         else if op == LOOP_COMPARE { loop_compare(&p,&mut u,a)?; }
         else if op == COMPARE_REST { cg_group::compare_rest(&p,&mut u,a)?; }
         else if op == LOOP_SCAN { loop_scan(&p,&mut u,a); }

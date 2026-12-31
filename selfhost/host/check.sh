@@ -9,7 +9,10 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/host-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 std="bytes little_endian path fs directory file_args decimal"
-OPTIMIZE=-O1 sh selfhost/build-tool.sh "$compiler" selfhost/host/host_test.mkt "$tmp/test" --std "$std" --host &
+# Every byte value, and a length that no buffer size divides.
+awk 'BEGIN { for (i = 0; i < 1021; i++) printf "%c", i % 128 }' > "$tmp/data"
+printf '\200\377\000\n"\\' >> "$tmp/data"
+OPTIMIZE=-O1 sh selfhost/build-tool.sh "$compiler" selfhost/host/host_test.mkt "$tmp/test" --std "$std" --embed "$tmp/data" &
 plain=$!
 SANITIZE=1 OPTIMIZE=-O1 sh selfhost/build-tool.sh "$compiler" selfhost/host/host_test.mkt "$tmp/checked" \
     --std "$std" --host
@@ -68,17 +71,30 @@ $(LC_ALL=C cat "$work" 2>&1 | sed 's/.*: //') (os error 21)
 0
 0
 -2
+0
+0
+0
 END
     (umask 022; HOST_KEEP=k HOST_DROP=1 HOST_DROPPED=2 "$tmp/$1" "$work" > "$tmp/$1.got")
     diff "$tmp/$1.want" "$tmp/$1.got"
+    status=0
+    last=$("$tmp/$1" "$work" exit) || status=$?
+    [ "$status" = 7 ] && [ "$last" = "last words" ]
+}
+# The first program holds a file and the second was built without one.
+contents() {
+    "$tmp/test" "$tmp" embedded > "$tmp/copy"
+    { cat "$tmp/data"; echo 0; } | cmp - "$tmp/copy"
+    [ "$("$tmp/checked" "$tmp" embedded)" = -2 ]
 }
 run test & plain=$!
 run checked
 wait "$plain"
+contents
 
 # A program without exactly one of each call is refused.
 printf 'int main(void) { return 0; }\n' > "$tmp/none.c"
 if sh selfhost/host/bind.sh "$tmp/none.c" "$tmp/bound.c" 2> "$tmp/err"; then
     echo "check.sh: bound a program without host calls" >&2; exit 1; fi
 grep -q 'expected one host call named sys_spawn, found 0' "$tmp/err"
-echo "Host calls: 12 programs, 25 file operations, an exclusive lock and an unbound program refused"
+echo "Host calls: 12 programs, 25 file operations, exclusive and shared locks, an exit status, an embedded file and an unbound program refused"

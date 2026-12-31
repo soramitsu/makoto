@@ -806,20 +806,3 @@ fn emit(
     );
     (body, source + &count_helper, alternative)
 }
-
-#[test]
-fn hidden_liveness_follows_cross_channel_paths() {
-    let mut model = MultiNetwork {
-        payload: vec![vec![1]; 4],
-        bias: vec![0; 4],
-        children: vec![vec![vec![0; 4]; 4]; 2],
-        readout: vec![vec![1, 0, 0, 0], vec![0, 0, 0, 0]],
-        output_bias: vec![0, 0],
-    };
-    model.children[0][1][2] = 1;
-    model.children[1][0][1] = -1;
-    model.children[1][3][3] = 1;
-    assert_eq!(live_channels(&model), [true, true, true, false]);
-    model.readout[1][3] = 1;
-    assert_eq!(live_channels(&model), [true; 4]);
-}

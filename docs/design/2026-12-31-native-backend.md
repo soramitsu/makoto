@@ -4,7 +4,7 @@
 
 Makoto programs reach machine code through generated C and the host's C compiler. This document proposes a second route that goes from Core straight to an ARM64 object file, says what stays in C, and gives the order of work. The C route stays. Nothing here changes a release until the owner accepts the decision in section 1.
 
-Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `selfhost/README.md` had uncommitted edits when read, so their lines refer to the working tree. The plan itself rests on reading and on small probe programs run through a seed built earlier. The states of N1 and N2 were added after their checks had run.
+Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `selfhost/README.md` had uncommitted edits when read, so their lines refer to the working tree. The plan itself rests on reading and on small probe programs run through a seed built earlier. The states of the stages were added after their checks had run.
 
 ## Where things stand
 
@@ -15,11 +15,12 @@ Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `selfhost
 - The seed starts from generated C and needs only a C compiler. Two generations must then agree byte for byte in C and in the executable (`selfhost/bootstrap.sh:28-47`, `79-92`).
 - [Chapter 05 §7.2](../../kotowari/05-toolchain.md#72-path-to-verified-code-generation-future) already names this route as the future path to verified code: Core, then a small control-flow IR, then a limited AArch64 subset, checked against each other (`05-toolchain.md:2413-2419`).
 
-**Built on the same day, experimental**, under the [stage 1 contract](../../selfhost/native/CONTRACT.md)
+**Built on the same day, experimental**, under the [contract](../../selfhost/native/CONTRACT.md) between the parts ([overview](../../selfhost/native/README.md))
 
-- Typed Core in Makoto for a scalar subset, with a C emitter whose output equals the seed's on the test corpus ([core](../../selfhost/native/core/README.md)).
-- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS.
-- The lowering between them. A Makoto source file in the subset becomes an executable without generated C for the program. The link shim and the system linker remain. `sh selfhost/native/check.sh SEED` compares such programs with the seed's C build.
+- Typed Core in Makoto, with a C emitter whose output equals the seed's ([core](../../selfhost/native/core/README.md)). This holds for the whole of `selfhost/src`: its C, written from Core, is the pinned snapshot.
+- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS ([arm64](../../selfhost/native/arm64/README.md)).
+- The lowering between them. A Makoto program in the subset becomes an executable without generated C for the program. `sh selfhost/native/check.sh SEED` compares such programs with the seed's C build.
+- One runtime object in C and scripts that link and verify an executable ([runtime](../../selfhost/native/runtime/README.md)).
 
 None of it is part of the qualified toolchain.
 
@@ -75,9 +76,9 @@ Still open: the canonical JSON writer with its comparison to `makotoc emit-core`
 
 `makotoc emit-core` proves the package before it prints (`05-toolchain.md:41-46`). A program that faults at run time can therefore be compared only with the seed.
 
-### N2. Scalar ARM64 (built, one part open)
+### N2. Scalar ARM64 (built)
 
-Still open: faults carry no site or class yet.
+Every fault carries a class and a source position. The runtime ignores both, because the seed prints one message for all faults. A test runtime prints them, and `tests/classes.sh` checks 20 kinds of fault.
 
 Loops with `decreases` run with the same check as the seed's C. It needed no new Flow instruction. A measure that could need more than 1024 bits is refused. The Core builder still refuses measures with division, conditionals, `as int` or a cast of a sum. Of about 6,900 `decreases` clauses in this repository that use only variables and literals, 21 have one of these forms or list two measures. Clauses with `len()`, fields or calls come with N3.
 
@@ -150,6 +151,17 @@ S3 does not need one either. Chapter 05 §7.2 validates "the actual link image",
 ### N7. Linux and Windows
 
 - **Entry.** N5 on macOS. Nothing in Flow may name a target.
+- **What names macOS today.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
+
+| Part | macOS today | Linux ARM64 | Linux x86-64 | Windows |
+| --- | --- | --- | --- | --- |
+| Instructions, `arm64/generate.mkt` and `encode.mkt` | ARM64 | The same | A second selector and encoder. Overflow comes from the flags there, and 128-bit products from one instruction | Either |
+| Stack probes, `PAGE` in `generate.mkt` | 16 KiB pages, touched in order | Pages of 4, 16 or 64 KiB, so probe every 4 KiB | 4 KiB | 4 KiB, and in order, because Windows commits the stack one guard page at a time |
+| Calls | AAPCS64. The backend already gives each stack argument eight bytes, which is the standard rule and not Apple's | The same | Six argument registers | Four registers and 32 bytes of shadow space on x86-64. `x18` belongs to the system on ARM64, and the backend never touches it |
+| Object, `arm64/object.mkt` | Mach-O, symbols with an underscore | ELF, with a note that the stack is not executable | ELF | COFF, with unwind data for every function that has a frame |
+| Runtime object | `imports.txt` holds names of Apple's C library such as `___srget` and `___stdinp` | A list for musl | A list for musl | Binary mode for the standard streams, and a thread that reserves 256 MiB. There is no SIGPIPE |
+| `link.sh` and `verify.sh` | Apple's linker, ad-hoc signature, section flags of Mach-O | LLD, static musl, no signature | The same | LLD |
+
 - **Order.** Linux ARM64 first: the same instructions with an ELF writer and the standard ABI in place of Apple's. Linux x86-64 next, which needs a second instruction selector. Windows last, on both processors, because it adds PE objects, its own calling conventions and its own stack probes.
 - **Deliver.** One object writer and ABI per target. Keep LLD and static musl on Linux and LLD on Windows, as the recipes do now (`05-toolchain.md:2445-2464`).
 - **Test.** N2 to N5 on the target itself, plus the image checks the recipe already performs.

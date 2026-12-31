@@ -243,6 +243,41 @@ pub fn generate(data: &[u8], out: &mut Vec<u8>, mode: usize, strategy: usize) ->
     Some(total)
 }
 
+// Example IDs only. Trace uses one-based digits so that the initial
+// zero-based probe 0 remains visible even in an integer column.
+pub fn budget(data: &[u8], out: &mut Vec<u8>, policy: usize) -> Option<usize> uses io, alloc {
+    let mut puzzles = [0u64;1001];
+    let mut layout = Layout { width: 2, order: [0u8;8] };
+    let count = index(&data,true,EXAMPLES,&mut puzzles,&mut layout)?;
+    if count == 0 || !add(&mut out,b"id,program\n") { return None; }
+    let mut start = [0u64;48];
+    let mut targets = [0u64;4144];
+    let mut raw = [0u8;16384];
+    let mut total = 0usize;
+    for k in 1usize..1001 {
+        if puzzles[k] == 0 { continue; }
+        let p = parse(&data,puzzles[k] as usize,&layout,&mut start,&mut targets)?;
+        let mut trace = [0usize;28];
+        let cost = forest::assess(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut trace,&mut raw)?;
+        let text = wire::cell(&raw[0..4*cost])?;
+        if !add(&mut out,&data[p.from..p.to]) || !add(&mut out,b",") ||
+           !add(&mut out,&text) || !add(&mut out,b"\n") { return None; }
+        if policy == 6 {
+            for i in 0usize..trace[0] {
+                print_str("probe,"); print_uint(k as u64); print_str(","); print_uint((i+1) as u64);
+                for j in 0usize..3 { print_str(","); print_uint(trace[4+3*i+j] as u64); }
+                print_str("\n");
+            }
+        }
+        print_str("row,"); print_uint(k as u64);
+        for j in 0usize..4 { print_str(","); print_uint(trace[j] as u64); }
+        print_str(","); print_uint(cost as u64); print_str("\n");
+        total += cost;
+    }
+    if check(&data,&out,EXAMPLES)? != total { return None; }
+    Some(total)
+}
+
 #[test]
 fn toy_round_trip_and_private_id_boundaries() uses alloc {
     let data = b"id,starting_values,targets,value_limit,registers\r\nexample_0001,[3],\"[1, 2, 5, 8]\",9,48\r\n";
